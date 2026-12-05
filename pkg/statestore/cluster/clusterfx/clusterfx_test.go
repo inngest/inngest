@@ -43,7 +43,6 @@ func testEngineOpts() []engine.Option {
 		engine.WithArenaBytes(4 << 20),
 		engine.WithMaxOverflowBytes(8 << 20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 	}
 }
 

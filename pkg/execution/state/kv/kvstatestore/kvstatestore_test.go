@@ -123,7 +123,6 @@ func newTestCluster(t *testing.T, useMemEngine bool) *testCluster {
 				engine.WithArenaBytes(4 << 20),
 				engine.WithMaxOverflowBytes(8 << 20),
 				engine.WithMaxRuns(128),
-				engine.WithAuxMaxEntries(256),
 			},
 		})
 		if err != nil {

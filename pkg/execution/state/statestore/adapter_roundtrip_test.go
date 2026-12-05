@@ -22,6 +22,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	"github.com/inngest/inngest/pkg/execution/state/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/oklog/ulid/v2"
@@ -83,19 +84,21 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	}
 	redisSvc := redis_state.MustRunServiceV2(mgr)
 
-	eng, err := engine.New(
-		engine.WithClock(clock),
-		engine.WithArenaBytes(32<<20),
-		engine.WithMaxRuns(4096),
-		engine.WithPoisonOnFree(true),
-		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
-	)
+	emb, err := cluster.NewEmbedded(ctx, cluster.EmbeddedConfig{
+		KeyTTL: 24 * time.Hour,
+		Clock:  clock,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(32 << 20),
+			engine.WithMaxRuns(4096),
+			engine.WithPoisonOnFree(true),
+		},
+	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("cluster.NewEmbedded: %v", err)
 	}
-	t.Cleanup(func() { _ = eng.Close() })
-	engSvc := statestore.NewEngineService(eng)
+	t.Cleanup(func() { _ = emb.Close() })
+	eng := emb.RunEngine()
+	engSvc := statestore.New(emb.Client())
 
 	newID := func() statev2.ID {
 		return statev2.ID{
@@ -434,7 +437,7 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 			rDup2.Metadata.ID.RunID, rErr, eDup2.Metadata.ID.RunID, eErr, id1.RunID)
 	}
 
-	// 7. ClaimFinalization + LookupIdempotency + Delete parity.
+	// 7. ClaimFinalization (no-op on statestore) + LookupIdempotency + Delete parity.
 	finMD := statev2.Metadata{ID: id1, Config: statev2.Config{Idempotency: "fin-direct-k"}}
 	rC1, _, rErr := statev2.TryClaimFinalization(ctx, redisSvc, finMD)
 	eC1, _, eErr := statev2.TryClaimFinalization(ctx, engSvc, finMD)
@@ -443,8 +446,8 @@ func TestEngineVsRedisDirectParity(t *testing.T) {
 	}
 	rC2, _, _ := statev2.TryClaimFinalization(ctx, redisSvc, finMD)
 	eC2, _, _ := statev2.TryClaimFinalization(ctx, engSvc, finMD)
-	if rC2.Claimed() || eC2.Claimed() {
-		t.Fatalf("ClaimFinalization dup: redis=%v engine=%v, want false", rC2.Claimed(), eC2.Claimed())
+	if rC2.Claimed() || !eC2.Claimed() {
+		t.Fatalf("ClaimFinalization dup: redis=%v (want false) engine=%v (want true no-op)", rC2.Claimed(), eC2.Claimed())
 	}
 	_ = rC1.Release(ctx)
 	_ = eC1.Release(ctx)
@@ -475,7 +478,6 @@ func TestEngineFullFieldRoundTrip(t *testing.T) {
 		engine.WithArenaBytes(32<<20),
 		engine.WithPoisonOnFree(true),
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -743,7 +745,6 @@ func TestEngineEventsNormalizationAndNilCases(t *testing.T) {
 		engine.WithArenaBytes(16<<20),
 		engine.WithPoisonOnFree(true),
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -903,19 +904,21 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 			redisSvc := redis_state.MustRunServiceV2(mgr)
 			redisInc := redisSvc.(statev2.MetadataSizeIncrementer)
 
-			eng, err := engine.New(
-				engine.WithClock(clock),
-				engine.WithArenaBytes(32<<20),
-				engine.WithMaxRuns(1024),
-				engine.WithPoisonOnFree(true),
-				engine.WithKeyTTL(24*time.Hour),
-				engine.WithClaimTTL(24*time.Hour),
-			)
+			emb, err := cluster.NewEmbedded(ctx, cluster.EmbeddedConfig{
+				KeyTTL: 24 * time.Hour,
+				Clock:  clock,
+				EngineOpts: []engine.Option{
+					engine.WithArenaBytes(32 << 20),
+					engine.WithMaxRuns(1024),
+					engine.WithPoisonOnFree(true),
+				},
+			})
 			if err != nil {
-				t.Fatalf("engine.New: %v", err)
+				t.Fatalf("cluster.NewEmbedded: %v", err)
 			}
-			t.Cleanup(func() { _ = eng.Close() })
-			engSvc := statestore.NewEngineService(eng)
+			t.Cleanup(func() { _ = emb.Close() })
+			eng := emb.RunEngine()
+			engSvc := statestore.New(emb.Client())
 
 			acct := rng.NewUUID()
 			env := rng.NewUUID()
@@ -1354,8 +1357,8 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 						}
 						rC, _, rErr := statev2.TryClaimFinalization(ctx, redisSvc, md)
 						eC, _, eErr := statev2.TryClaimFinalization(ctx, engSvc, md)
-						if !sameErr(rErr, eErr) || rC.Claimed() != eC.Claimed() {
-							t.Fatalf("seed=%d op=%d ClaimFinalization: redis=(%v,%v) engine=(%v,%v)", seed, op, rC.Claimed(), rErr, eC.Claimed(), eErr)
+						if eErr != nil || !eC.Claimed() {
+							t.Fatalf("seed=%d op=%d ClaimFinalization no-op engine=(%v,%v), want (true,nil)", seed, op, eC.Claimed(), eErr)
 						}
 						if rErr == nil && rC.Claimed() {
 							claims = append(claims, claimPair{r: rC, e: eC})
@@ -1410,6 +1413,17 @@ func TestEngineVsRedisDirectFuzz(t *testing.T) {
 					if rErr, eErr := redisSvc.Delete(ctx, r.id), engSvc.Delete(ctx, r.id); !sameErr(rErr, eErr) {
 						t.Fatalf("seed=%d op=%d Delete: redis=%v engine=%v", seed, op, rErr, eErr)
 					}
+					if r.live && r.idemKey != "" {
+						// Wait briefly for async outbox tombstone delivery to the embedded IdemShard
+						// so subsequent LookupIdempotency / Create sees parity with synchronous Redis.
+						deadline := time.Now().Add(2 * time.Second)
+						for time.Now().Before(deadline) {
+							if ent, _ := engSvc.LookupIdempotency(ctx, r.id, r.idemKey); ent != nil && ent.IsTombstone {
+								break
+							}
+							time.Sleep(time.Millisecond)
+						}
+					}
 					r.live = false
 					assertRunParity(op, "Delete", r.id)
 				}
@@ -1453,7 +1467,6 @@ func TestEmptyMailboxNameDoesNotWakeOnUntaggedStep(t *testing.T) {
 	eng, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)

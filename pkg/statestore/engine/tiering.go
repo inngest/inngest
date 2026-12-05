@@ -277,8 +277,8 @@ func indexFlagsFromColdMeta(cm *decodedColdMeta) uint8 {
 }
 
 // coldSummary is the decoded cold.Summary of a cold run.  recovery builds the
-// RunIndexEntry and the live idempotency key of the run from it, so recovery
-// reads the block footers and not the metadata of every run.
+// RunIndexEntry of the run from it, so recovery reads the block footers and
+// not the metadata of every run.
 //
 // the cold.Summary layout is little endian.
 //
@@ -293,8 +293,8 @@ func indexFlagsFromColdMeta(cm *decodedColdMeta) uint8 {
 //	[19]     coldSummary* flags
 //	[20..24) StartedAtDelta
 //	[24..32) FlushedLSN
-//	[32..40) idempotency key expiry in unix ms
-//	[40..56) idempotency key digest
+//	[32..40) reserved (historical idempotency key expiry in unix ms)
+//	[40..56) reserved
 type coldSummary struct {
 	stateSize       uint32
 	lastTouchSec    uint32
@@ -307,29 +307,21 @@ type coldSummary struct {
 	startedAtDelta  uint32
 	flushedLSN      uint64
 	idemExpiresAtMS int64
-	idemKey         idemKey
-	hasIdem         bool
-	// readMeta marks a run that Migrate wrote.  more keys than the one in
-	// the summary can map to it, so recovery reads its metadata.
-	readMeta bool
 }
 
 // flags in byte 19 of cold.Summary.  a record without coldSummaryValid has no
 // summary, and recovery reads its metadata.
 const (
-	coldSummaryValid    uint8 = 1 << 0
-	coldSummaryReadMeta uint8 = 1 << 1
-	coldSummaryHasIdem  uint8 = 1 << 2
+	coldSummaryValid uint8 = 1 << 0
 )
 
 // newColdSummary returns the summary of the run that cm describes.
-// keys are the opaque TTL keys decoded from cm.MetaAux.
-func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, keys metaAuxKeys, keyTTLMS int64) coldSummary {
+func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, keyTTLMS int64) coldSummary {
 	expMS := cm.IdemExpiresAtMS
 	if expMS <= 0 && cm.CreatedAtMS > 0 && keyTTLMS > 0 {
 		expMS = cm.CreatedAtMS + keyTTLMS
 	}
-	sum := coldSummary{
+	return coldSummary{
 		stateSize:       cm.StateSize,
 		lastTouchSec:    cm.LastTouchSec,
 		metadataSize:    clampUint32Cache(cm.MetadataSize),
@@ -341,13 +333,7 @@ func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, keys metaAuxKeys, keyT
 		startedAtDelta:  startedAtDeltaSec(runID, cm.StartedAtMS, cm.HdrFlags&hdrFlagStartedAtSet != 0),
 		flushedLSN:      cm.FlushedLSN,
 		idemExpiresAtMS: expMS,
-		readMeta:        cm.HdrFlags&hdrFlagMigrated != 0 || len(keys.PrevKeys) > 0 || len(keys.LocalKeys) > 1,
 	}
-	if !sum.readMeta && len(keys.LocalKeys) == 1 {
-		sum.hasIdem = true
-		sum.idemKey = idemKey(keys.LocalKeys[0])
-	}
-	return sum
 }
 
 func (sum *coldSummary) encode() cold.Summary {
@@ -361,18 +347,10 @@ func (sum *coldSummary) encode() cold.Summary {
 	b[16] = sum.flags
 	b[17] = sum.deferCount
 	b[18] = sum.pendingCount
-	f := coldSummaryValid
-	if sum.readMeta {
-		f |= coldSummaryReadMeta
-	}
-	if sum.hasIdem {
-		f |= coldSummaryHasIdem
-	}
-	b[19] = f
+	b[19] = coldSummaryValid
 	le.PutUint32(b[20:24], sum.startedAtDelta)
 	le.PutUint64(b[24:32], sum.flushedLSN)
 	le.PutUint64(b[32:40], uint64(sum.idemExpiresAtMS))
-	copy(b[40:56], sum.idemKey[:])
 	return b
 }
 
@@ -383,7 +361,7 @@ func decodeColdSummary(b *cold.Summary) (coldSummary, bool) {
 		return coldSummary{}, false
 	}
 	le := binary.LittleEndian
-	sum := coldSummary{
+	return coldSummary{
 		stateSize:       le.Uint32(b[0:4]),
 		lastTouchSec:    le.Uint32(b[4:8]),
 		metadataSize:    le.Uint32(b[8:12]),
@@ -395,11 +373,7 @@ func decodeColdSummary(b *cold.Summary) (coldSummary, bool) {
 		startedAtDelta:  le.Uint32(b[20:24]),
 		flushedLSN:      le.Uint64(b[24:32]),
 		idemExpiresAtMS: int64(le.Uint64(b[32:40])),
-		hasIdem:         f&coldSummaryHasIdem != 0,
-		readMeta:        f&coldSummaryReadMeta != 0,
-	}
-	copy(sum.idemKey[:], b[40:56])
-	return sum, true
+	}, true
 }
 
 func coldMetaToRecordMeta(cm *decodedColdMeta) (statestore.RecordMeta, error) {
@@ -804,7 +778,7 @@ func (e *Engine) buildColdRunDataLocked(
 	if err != nil {
 		return nil, err
 	}
-	sum := newColdSummary(hdr.RunID, cm, auxKeys, e.keyTTL.Milliseconds())
+	sum := newColdSummary(hdr.RunID, cm, e.keyTTL.Milliseconds())
 	return &cold.ColdRunData{
 		RunID:       hdr.RunID,
 		Generation:  gen,
@@ -881,7 +855,7 @@ func (e *Engine) extractHotDeltaSnapshotLocked(
 		Pending:         pendingBytes,
 		Inbox:           inboxBytes,
 	}
-	sum := newColdSummary(hdr.RunID, cm, auxKeys, e.keyTTL.Milliseconds())
+	sum := newColdSummary(hdr.RunID, cm, e.keyTTL.Milliseconds())
 	return &hotDeltaSnapshot{
 		coldMeta:   cm,
 		summary:    sum.encode(),
@@ -1654,814 +1628,6 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	return e.flushRunsBatch(ids, false, 0, 0)
 }
 
-// SpillAux spills aged (>= auxSpillAge) or high-occupancy (>70% full stripe)
-// hot idempotency and finalization-claim entries to the NVMe auxSpillStore
-// using a durable-first protocol (write + Fdatasync + Rename + SyncDir BEFORE
-// removing exact-matching entries from hot mmap), then O(1)-prunes expired
-// 24h spill segment files.
-func (e *Engine) SpillAux() (idemSpilled, claimsSpilled int, err error) {
-	e.lifecycleMu.RLock(0)
-	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
-		return 0, 0, ErrEngineClosed
-	}
-	if e.auxSpill == nil || e.persistencePaused() {
-		return 0, 0, nil
-	}
-
-	e.auxSpillMu.Lock()
-	defer e.auxSpillMu.Unlock()
-
-	if err := e.drainPendingClaimReleaseOverridesLocked(); err != nil {
-		return 0, 0, err
-	}
-
-	nowMS := e.nowMS()
-	sweepCutoff := e.sweepCutoffMS()
-	idemTTLMS := e.keyTTL.Milliseconds()
-	claimTTLMS := e.claimTTL.Milliseconds()
-	if claimTTLMS <= 0 {
-		claimTTLMS = idemTTLMS
-	}
-	spillAgeMS := e.auxSpillAge.Milliseconds()
-	var spillCutoffExpMS int64
-	if spillAgeMS >= idemTTLMS {
-		spillCutoffExpMS = nowMS
-	} else {
-		spillCutoffExpMS = nowMS + (idemTTLMS - spillAgeMS)
-	}
-	var claimSpillCutoffExpMS int64
-	if spillAgeMS >= claimTTLMS {
-		claimSpillCutoffExpMS = nowMS
-	} else {
-		claimSpillCutoffExpMS = nowMS + (claimTTLMS - spillAgeMS)
-	}
-
-	// 1. Snapshot candidate idem entries without mutating hot mmap yet.
-	commitTracking := e.commitTrackingEnabled.Load()
-	var committedLSN uint64
-	if commitTracking {
-		committedLSN = e.committedLSN.Load()
-	}
-	var (
-		idemCands  []spilledIdemEntry
-		maxIdemLSN uint64
-	)
-	for i := range e.idem.stripes {
-		st := &e.idem.stripes[i]
-		if st.liveCount.Load() == 0 {
-			continue
-		}
-		st.mu.Lock()
-		if len(st.slots) > 0 {
-			st.sweepAllExpiredLocked(sweepCutoff)
-			live := int(st.liveCount.Load())
-			capSlots := len(st.slots)
-			drainTarget := 0
-			if live*10 > capSlots*7 {
-				drainTarget = live - capSlots/2
-				if drainTarget < 1 {
-					drainTarget = 1
-				}
-			}
-			taken := 0
-			cur := st.fifoHead
-			for cur != NilSlot {
-				ent := &st.slots[cur]
-				if ent.occupied && sweepCutoff < ent.expiresAtMS {
-					if ent.expiresAtMS <= spillCutoffExpMS || taken < drainTarget {
-						if !commitTracking || ent.walLSN <= committedLSN {
-							if ent.walLSN > maxIdemLSN {
-								maxIdemLSN = ent.walLSN
-							}
-							idemCands = append(idemCands, spilledIdemEntry{
-								Key:         ent.keyDigest,
-								RunID:       ent.runID,
-								ExpiresAtMS: ent.expiresAtMS,
-								IsTombstone: ent.isTombstone,
-							})
-							taken++
-						}
-					} else {
-						// FIFO is ordered by ascending expiresAtMS; remaining entries are newer.
-						break
-					}
-				}
-				if ent.fifoNext == 0 {
-					break
-				}
-				cur = ent.fifoNext - 1
-			}
-		}
-		st.mu.Unlock()
-	}
-
-	// 2. Durably persist idem spill segment, then remove exact matches from hot mmap.
-	if len(idemCands) > 0 {
-		if commitTracking {
-			if err := e.persistCommittedBeforeAuxWrite(maxIdemLSN, committedLSN); err != nil {
-				return 0, 0, err
-			}
-		}
-		if err := e.auxSpill.SpillIdem(idemCands); err != nil {
-			return 0, 0, err
-		}
-		if maxIdemLSN > 0 {
-			advanceAtomicMax(&e.auxSpillMaxLSN, maxIdemLSN)
-		}
-		for _, cand := range idemCands {
-			st := e.idem.stripeForKey(cand.Key)
-			st.mu.Lock()
-			if len(st.slots) > 0 {
-				if slot := st.findSlotLocked(cand.Key); slot != NilSlot {
-					cur := &st.slots[slot]
-					if cur.occupied &&
-						cur.keyDigest == cand.Key &&
-						cur.runID == cand.RunID &&
-						cur.expiresAtMS == cand.ExpiresAtMS &&
-						cur.isTombstone == cand.IsTombstone {
-						st.freeSlotLocked(slot)
-						idemSpilled++
-					}
-				}
-			}
-			st.mu.Unlock()
-		}
-	}
-
-	// 3. Snapshot candidate claim entries and mark spilling=true so a concurrent
-	// Release keeps the slot pinned with released=true until we emit the
-	// IsReleased:true override to auxSpillStore.
-	commitTracking = e.commitTrackingEnabled.Load()
-	if commitTracking {
-		committedLSN = e.committedLSN.Load()
-	}
-	var (
-		claimCands  []spilledClaimEntry
-		maxClaimLSN uint64
-	)
-	for i := range e.claims.stripes {
-		st := &e.claims.stripes[i]
-		if st.liveCount.Load() == 0 {
-			continue
-		}
-		st.mu.Lock()
-		if len(st.slots) > 0 {
-			st.sweepAllExpiredLocked(sweepCutoff)
-			live := int(st.liveCount.Load())
-			capSlots := len(st.slots)
-			drainTarget := 0
-			if live*10 > capSlots*7 {
-				drainTarget = live - capSlots/2
-				if drainTarget < 1 {
-					drainTarget = 1
-				}
-			}
-			taken := 0
-			cur := st.fifoHead
-			for cur != NilSlot {
-				ent := &st.slots[cur]
-				if ent.occupied && !ent.released && sweepCutoff < ent.expiresAtMS {
-					if ent.expiresAtMS <= claimSpillCutoffExpMS || taken < drainTarget {
-						if !commitTracking || ent.walLSN <= committedLSN {
-							ent.spilling = true
-							if ent.walLSN > maxClaimLSN {
-								maxClaimLSN = ent.walLSN
-							}
-							claimCands = append(claimCands, spilledClaimEntry{
-								Key:         ent.keyDigest,
-								Token:       ent.token,
-								ExpiresAtMS: ent.expiresAtMS,
-								IsReleased:  false,
-							})
-							taken++
-						}
-					} else {
-						break
-					}
-				}
-				if ent.fifoNext == 0 {
-					break
-				}
-				cur = ent.fifoNext - 1
-			}
-		}
-		st.mu.Unlock()
-	}
-
-	// 4. Durably persist claim spill segment, emit IsReleased:true overrides for
-	// any claims concurrently released/replaced during the write, then free slots.
-	if len(claimCands) > 0 {
-		if commitTracking {
-			if err := e.persistCommittedBeforeAuxWrite(maxClaimLSN, committedLSN); err != nil {
-				e.rollbackSpillingClaims(claimCands)
-				return idemSpilled, claimsSpilled, err
-			}
-		}
-		removed, _, err := e.commitSpilledClaimsLocked(claimCands, nil)
-		claimsSpilled = removed
-		if err != nil {
-			return idemSpilled, claimsSpilled, err
-		}
-		if maxClaimLSN > 0 {
-			advanceAtomicMax(&e.auxSpillMaxLSN, maxClaimLSN)
-		}
-	}
-
-	// 5. O(1)-delete expired 24h spill segment files.
-	if _, pErr := e.auxSpill.PruneExpired(sweepCutoff); pErr != nil {
-		return idemSpilled, claimsSpilled, pErr
-	}
-	return idemSpilled, claimsSpilled, nil
-}
-
-// spillIdemStripeIfConfigured durably drains the oldest 50% of unexpired
-// entries from hot idemStore stripe stripeIdx (plus piggybacks any other stripe
-// currently >70% full into the same coalesced NVMe segment to avoid per-stripe
-// small-file proliferation). Caller must hold lifecycleMu.RLock and MUST NOT
-// hold any idemStripe.mu, sp.mu, or walCkptMu.
-func (e *Engine) spillIdemStripeIfConfigured(stripeIdx int) (int, error) {
-	return e.spillIdemStripeAt(stripeIdx, e.sweepCutoffMS())
-}
-
-// spillIdemStripeAt drains stripeIdx without reading the local clock when
-// sweepNowMS == 0 (used by apply/replay paths).
-func (e *Engine) spillIdemStripeAt(stripeIdx int, sweepNowMS int64) (int, error) {
-	if e.auxSpill == nil || stripeIdx < 0 || stripeIdx >= len(e.idem.stripes) {
-		return 0, nil
-	}
-	e.auxSpillMu.Lock()
-	defer e.auxSpillMu.Unlock()
-
-	commitTracking := e.commitTrackingEnabled.Load()
-	var committedLSN uint64
-	if commitTracking {
-		committedLSN = e.committedLSN.Load()
-	}
-	st := &e.idem.stripes[stripeIdx]
-	st.mu.Lock()
-	if len(st.slots) == 0 {
-		st.mu.Unlock()
-		return 0, ErrEngineClosed
-	}
-	if sweepNowMS > 0 {
-		st.sweepAllExpiredLocked(sweepNowMS)
-	}
-	live := int(st.liveCount.Load())
-	if live*2 <= len(st.slots) {
-		// Another goroutine already spilled or expired entries freed space.
-		avail := len(st.slots) - live
-		st.mu.Unlock()
-		return avail, nil
-	}
-	target := live / 2
-	if target < 1 {
-		target = 1
-	}
-	cands := make([]spilledIdemEntry, 0, target)
-	var maxLSN uint64
-	cur := st.fifoHead
-	for cur != NilSlot && len(cands) < target {
-		ent := &st.slots[cur]
-		if ent.occupied && (sweepNowMS == 0 || sweepNowMS < ent.expiresAtMS) && (!commitTracking || ent.walLSN <= committedLSN) {
-			if ent.walLSN > maxLSN {
-				maxLSN = ent.walLSN
-			}
-			cands = append(cands, spilledIdemEntry{
-				Key:         ent.keyDigest,
-				RunID:       ent.runID,
-				ExpiresAtMS: ent.expiresAtMS,
-				IsTombstone: ent.isTombstone,
-			})
-		}
-		if ent.fifoNext == 0 {
-			break
-		}
-		cur = ent.fifoNext - 1
-	}
-	st.mu.Unlock()
-
-	// Coalesce any other stripes exceeding 70% occupancy into this same segment
-	// so uniform burst churn writes one large sorted segment instead of 1024 tiny ones.
-	for i := range e.idem.stripes {
-		if i == stripeIdx {
-			continue
-		}
-		ost := &e.idem.stripes[i]
-		if int(ost.liveCount.Load())*10 <= len(ost.slots)*7 {
-			continue
-		}
-		ost.mu.Lock()
-		if len(ost.slots) > 0 {
-			if sweepNowMS > 0 {
-				ost.sweepAllExpiredLocked(sweepNowMS)
-			}
-			oLive := int(ost.liveCount.Load())
-			if oLive*10 > len(ost.slots)*7 {
-				drain := oLive - len(ost.slots)/2
-				if drain < 1 {
-					drain = 1
-				}
-				taken := 0
-				ocur := ost.fifoHead
-				for ocur != NilSlot && taken < drain {
-					ent := &ost.slots[ocur]
-					if ent.occupied && (sweepNowMS == 0 || sweepNowMS < ent.expiresAtMS) && (!commitTracking || ent.walLSN <= committedLSN) {
-						if ent.walLSN > maxLSN {
-							maxLSN = ent.walLSN
-						}
-						cands = append(cands, spilledIdemEntry{
-							Key:         ent.keyDigest,
-							RunID:       ent.runID,
-							ExpiresAtMS: ent.expiresAtMS,
-							IsTombstone: ent.isTombstone,
-						})
-						taken++
-					}
-					if ent.fifoNext == 0 {
-						break
-					}
-					ocur = ent.fifoNext - 1
-				}
-			}
-		}
-		ost.mu.Unlock()
-	}
-
-	if len(cands) == 0 {
-		return 0, nil
-	}
-	if commitTracking {
-		if err := e.persistCommittedBeforeAuxWrite(maxLSN, committedLSN); err != nil {
-			return 0, err
-		}
-	}
-	if err := e.auxSpill.SpillIdem(cands); err != nil {
-		return 0, err
-	}
-	if maxLSN > 0 {
-		advanceAtomicMax(&e.auxSpillMaxLSN, maxLSN)
-	}
-
-	removedTarget := 0
-	for _, cand := range cands {
-		cst := e.idem.stripeForKey(cand.Key)
-		cst.mu.Lock()
-		if len(cst.slots) > 0 {
-			if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
-				cur := &cst.slots[slot]
-				if cur.occupied &&
-					cur.keyDigest == cand.Key &&
-					cur.runID == cand.RunID &&
-					cur.expiresAtMS == cand.ExpiresAtMS &&
-					cur.isTombstone == cand.IsTombstone {
-					cst.freeSlotLocked(slot)
-					if cst == st {
-						removedTarget++
-					}
-				}
-			}
-		}
-		cst.mu.Unlock()
-	}
-	if removedTarget == 0 {
-		st.mu.Lock()
-		if len(st.slots) > 0 {
-			removedTarget = len(st.slots) - int(st.liveCount.Load())
-		}
-		st.mu.Unlock()
-	}
-	return removedTarget, nil
-}
-
-// spillClaimStripeIfConfigured durably drains the oldest 50% of unexpired
-// claims from hot claimStore stripe stripeIdx (plus piggybacks any other stripe
-// currently >70% full into the same coalesced NVMe segment). Caller must hold
-// lifecycleMu.RLock and MUST NOT hold any claimStripe.mu, sp.mu, or walCkptMu.
-func (e *Engine) spillClaimStripeIfConfigured(stripeIdx int) (int, error) {
-	return e.spillClaimStripeAt(stripeIdx, e.sweepCutoffMS())
-}
-
-// spillClaimStripeAt drains stripeIdx without reading the local clock when
-// sweepNowMS == 0 (used by apply/replay paths).
-func (e *Engine) spillClaimStripeAt(stripeIdx int, sweepNowMS int64) (int, error) {
-	if e.auxSpill == nil || stripeIdx < 0 || stripeIdx >= len(e.claims.stripes) {
-		return 0, nil
-	}
-	e.auxSpillMu.Lock()
-	defer e.auxSpillMu.Unlock()
-
-	if err := e.drainPendingClaimReleaseOverridesLocked(); err != nil {
-		return 0, err
-	}
-
-	commitTracking := e.commitTrackingEnabled.Load()
-	var committedLSN uint64
-	if commitTracking {
-		committedLSN = e.committedLSN.Load()
-	}
-	st := &e.claims.stripes[stripeIdx]
-	st.mu.Lock()
-	if len(st.slots) == 0 {
-		st.mu.Unlock()
-		return 0, ErrEngineClosed
-	}
-	if sweepNowMS > 0 {
-		st.sweepAllExpiredLocked(sweepNowMS)
-	}
-	live := int(st.liveCount.Load())
-	if live*2 <= len(st.slots) {
-		avail := len(st.slots) - live
-		st.mu.Unlock()
-		return avail, nil
-	}
-	target := live / 2
-	if target < 1 {
-		target = 1
-	}
-	cands := make([]spilledClaimEntry, 0, target)
-	var maxLSN uint64
-	cur := st.fifoHead
-	for cur != NilSlot && len(cands) < target {
-		ent := &st.slots[cur]
-		if ent.occupied && !ent.released && (sweepNowMS == 0 || sweepNowMS < ent.expiresAtMS) && (!commitTracking || ent.walLSN <= committedLSN) {
-			ent.spilling = true
-			if ent.walLSN > maxLSN {
-				maxLSN = ent.walLSN
-			}
-			cands = append(cands, spilledClaimEntry{
-				Key:         ent.keyDigest,
-				Token:       ent.token,
-				ExpiresAtMS: ent.expiresAtMS,
-				IsReleased:  false,
-			})
-		}
-		if ent.fifoNext == 0 {
-			break
-		}
-		cur = ent.fifoNext - 1
-	}
-	st.mu.Unlock()
-
-	for i := range e.claims.stripes {
-		if i == stripeIdx {
-			continue
-		}
-		ost := &e.claims.stripes[i]
-		if int(ost.liveCount.Load())*10 <= len(ost.slots)*7 {
-			continue
-		}
-		ost.mu.Lock()
-		if len(ost.slots) > 0 {
-			if sweepNowMS > 0 {
-				ost.sweepAllExpiredLocked(sweepNowMS)
-			}
-			oLive := int(ost.liveCount.Load())
-			if oLive*10 > len(ost.slots)*7 {
-				drain := oLive - len(ost.slots)/2
-				if drain < 1 {
-					drain = 1
-				}
-				taken := 0
-				ocur := ost.fifoHead
-				for ocur != NilSlot && taken < drain {
-					ent := &ost.slots[ocur]
-					if ent.occupied && !ent.released && (sweepNowMS == 0 || sweepNowMS < ent.expiresAtMS) && (!commitTracking || ent.walLSN <= committedLSN) {
-						ent.spilling = true
-						if ent.walLSN > maxLSN {
-							maxLSN = ent.walLSN
-						}
-						cands = append(cands, spilledClaimEntry{
-							Key:         ent.keyDigest,
-							Token:       ent.token,
-							ExpiresAtMS: ent.expiresAtMS,
-							IsReleased:  false,
-						})
-						taken++
-					}
-					if ent.fifoNext == 0 {
-						break
-					}
-					ocur = ent.fifoNext - 1
-				}
-			}
-		}
-		ost.mu.Unlock()
-	}
-
-	if len(cands) == 0 {
-		return 0, nil
-	}
-	if commitTracking {
-		if err := e.persistCommittedBeforeAuxWrite(maxLSN, committedLSN); err != nil {
-			e.rollbackSpillingClaims(cands)
-			return 0, err
-		}
-	}
-	_, removedTarget, err := e.commitSpilledClaimsLocked(cands, st)
-	if err != nil {
-		return 0, err
-	}
-	if maxLSN > 0 {
-		advanceAtomicMax(&e.auxSpillMaxLSN, maxLSN)
-	}
-	if removedTarget == 0 {
-		st.mu.Lock()
-		if len(st.slots) > 0 {
-			removedTarget = len(st.slots) - int(st.liveCount.Load())
-		}
-		st.mu.Unlock()
-	}
-	return removedTarget, nil
-}
-
-// commitSpilledClaimsLocked persists cands (whose hot slots were previously
-// marked spilling=true) to e.auxSpill and reconciles any concurrent Release or
-// re-claim that occurred while SpillClaims was in flight.
-//
-// Any slot that was released during SpillClaims stays pinned in hot claimStore
-// (with released=true, so ClaimFinalization immediately overwrites it in RAM
-// without consulting auxSpill) until the IsReleased:true override segment is
-// durably persisted, eliminating the window where a released claim could be
-// observed as held on disk. Caller must hold e.auxSpillMu.Lock().
-func (e *Engine) rollbackSpillingClaims(cands []spilledClaimEntry) {
-	var failedOverrides []spilledClaimEntry
-	for _, cand := range cands {
-		cst := e.claims.stripeFor(cand.Key)
-		cst.mu.Lock()
-		retainOverride := false
-		clearSpillingRelease := false
-		if !e.claims.closed.Load() && len(cst.slots) > 0 {
-			if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
-				cur := &cst.slots[slot]
-				if cur.occupied && cur.keyDigest == cand.Key {
-					if cur.token == cand.Token {
-						cur.spilling = false
-						if cur.released && !cur.spilling && cur.overridePending == 0 {
-							if cur.everSpilled && e.auxSpill != nil {
-								// An earlier spill already persisted this token to
-								// auxSpill; keep the slot pinned and retain an
-								// IsReleased:true override until drained.
-								retainOverride = true
-							} else {
-								cst.freeSlotLocked(slot)
-								clearSpillingRelease = true
-							}
-						}
-					} else {
-						if cur.overridePending > 0 {
-							cur.overridePending--
-						}
-						if cur.released && !cur.spilling && cur.overridePending == 0 && !cur.everSpilled {
-							cst.freeSlotLocked(slot)
-						}
-						if e.auxSpill != nil && e.auxSpill.MayContainClaim(cand.Key, 0) {
-							retainOverride = true
-						} else {
-							clearSpillingRelease = true
-						}
-					}
-				}
-			} else if e.auxSpill != nil && e.auxSpill.MayContainClaim(cand.Key, 0) {
-				retainOverride = true
-			} else {
-				clearSpillingRelease = true
-			}
-		} else {
-			clearSpillingRelease = true
-		}
-		cst.mu.Unlock()
-		if retainOverride {
-			failedOverrides = append(failedOverrides, spilledClaimEntry{
-				Key:         cand.Key,
-				Token:       cand.Token,
-				ExpiresAtMS: cand.ExpiresAtMS,
-				IsReleased:  true,
-			})
-		} else if clearSpillingRelease {
-			e.clearSpillingClaimRelease(cand.Key, cand.Token)
-		}
-	}
-	if len(failedOverrides) > 0 {
-		e.retainFailedClaimReleaseOverrides(failedOverrides)
-	}
-}
-
-func (e *Engine) commitSpilledClaimsLocked(cands []spilledClaimEntry, trackStripe *claimStripe) (removed int, removedInTrack int, err error) {
-	if len(cands) == 0 {
-		return 0, 0, nil
-	}
-	if err := e.auxSpill.SpillClaims(cands); err != nil {
-		e.rollbackSpillingClaims(cands)
-		return 0, 0, err
-	}
-
-	var releasedOverrides []spilledClaimEntry
-	for _, cand := range cands {
-		cst := e.claims.stripeFor(cand.Key)
-		cst.mu.Lock()
-		needOverride := true
-		if len(cst.slots) > 0 {
-			if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
-				cur := &cst.slots[slot]
-				if cur.occupied && cur.keyDigest == cand.Key {
-					if cur.token == cand.Token && !cur.released {
-						// a claim with releasePending stays hot, so its release
-						// writes IsReleased to the aux spill store after commit.
-						if cur.expiresAtMS == cand.ExpiresAtMS && !cur.releasePending {
-							cst.freeSlotLocked(slot)
-							removed++
-							if cst == trackStripe {
-								removedInTrack++
-							}
-						} else {
-							// Claim was renewed to a later expiry while spilling:
-							// keep the renewed entry hot in RAM and mark it
-							// everSpilled so a future Release emits an
-							// IsReleased override without invalidating the
-							// active claim token in auxSpill.
-							cur.spilling = false
-							cur.everSpilled = true
-						}
-						needOverride = false
-					} else if cur.token == cand.Token {
-						cur.spilling = false
-						cur.overridePending++
-					}
-					// If cur.token != cand.Token, ClaimFinalization already
-					// transferred spilling into overridePending++ when it
-					// replaced cand.Token.
-				}
-			}
-		}
-		cst.mu.Unlock()
-		if !needOverride {
-			continue
-		}
-		// Slot was released while spilling, replaced by a newer claim token,
-		// or already freed: emit an IsReleased:true override for cand.Token
-		// before freeing any pinned released=true slot.
-		releasedOverrides = append(releasedOverrides, spilledClaimEntry{
-			Key:         cand.Key,
-			Token:       cand.Token,
-			ExpiresAtMS: cand.ExpiresAtMS,
-			IsReleased:  true,
-		})
-	}
-
-	if len(releasedOverrides) > 0 {
-		maxRelLSN := e.maxSpillingClaimReleaseLSN(releasedOverrides)
-		var ovErr error
-		if e.commitTrackingEnabled.Load() && maxRelLSN > 0 {
-			ovErr = e.persistCommittedBeforeAuxWrite(maxRelLSN, e.committedLSN.Load())
-		}
-		if ovErr == nil {
-			ovErr = e.auxSpill.SpillClaims(releasedOverrides)
-		}
-		if ovErr != nil {
-			e.retainFailedClaimReleaseOverrides(releasedOverrides)
-			for _, ov := range releasedOverrides {
-				cst := e.claims.stripeFor(ov.Key)
-				cst.mu.Lock()
-				if len(cst.slots) > 0 {
-					if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
-						cur := &cst.slots[slot]
-						if cur.occupied && cur.keyDigest == ov.Key {
-							if cur.overridePending > 0 {
-								cur.overridePending--
-							}
-							if cur.token == ov.Token {
-								cur.spilling = false
-								cur.everSpilled = true
-							} else if cur.released && !cur.spilling && cur.overridePending == 0 && !cur.everSpilled {
-								cst.freeSlotLocked(slot)
-								removed++
-								if cst == trackStripe {
-									removedInTrack++
-								}
-							}
-						}
-					}
-				}
-				cst.mu.Unlock()
-			}
-			return removed, removedInTrack, ovErr
-		}
-		if maxRelLSN > 0 {
-			advanceAtomicMax(&e.auxSpillMaxLSN, maxRelLSN)
-		}
-		e.clearSpillingClaimReleases(releasedOverrides)
-		for _, ov := range releasedOverrides {
-			cst := e.claims.stripeFor(ov.Key)
-			cst.mu.Lock()
-			if len(cst.slots) > 0 {
-				if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
-					cur := &cst.slots[slot]
-					if cur.occupied && cur.keyDigest == ov.Key {
-						if cur.overridePending > 0 {
-							cur.overridePending--
-						}
-						if cur.released && !cur.spilling && cur.overridePending == 0 && (cur.token == ov.Token || !cur.everSpilled) {
-							cst.freeSlotLocked(slot)
-							removed++
-							if cst == trackStripe {
-								removedInTrack++
-							}
-						}
-					}
-				}
-			}
-			cst.mu.Unlock()
-		}
-	}
-	return removed, removedInTrack, nil
-}
-
-// restoreIdemWithSpill restores an idempotency entry into e.idem during
-// recovery, spilling the target stripe to e.auxSpill on demand if full.
-func (e *Engine) restoreIdemWithSpill(ik idemKey, runID ulid.ULID, isTombstone bool, expiresAtMS int64, walLSN uint64, recordNowMS int64) error {
-	for {
-		err := e.idem.restoreKeyWithLSN(ik, runID, isTombstone, expiresAtMS, walLSN, recordNowMS)
-		if !errors.Is(err, ErrIdemFull) || e.auxSpill == nil {
-			return err
-		}
-		spilled, sErr := e.spillIdemStripeAt(auxStripeIndex(ik), 0)
-		if sErr != nil {
-			return sErr
-		}
-		if spilled == 0 {
-			return err
-		}
-	}
-}
-
-// restoreDeleteTombstoneWithSpill writes a tombstone recorded in RecDeleteRun.
-// the live Delete wrote it only where the key was free or already pointed at
-// runID, so an entry of another run found here is replaced.  without that the
-// key points at a different run after recovery than before the crash.
-func (e *Engine) restoreDeleteTombstoneWithSpill(ik idemKey, runID ulid.ULID, expiresAtMS int64, walLSN uint64, recordNowMS int64) error {
-	st := e.idem.stripeForKey(ik)
-	st.mu.Lock()
-	if len(st.slots) > 0 {
-		if slot := st.findSlotLocked(ik); slot != NilSlot && st.slots[slot].runID != runID {
-			st.freeSlotLocked(slot)
-		}
-	}
-	st.mu.Unlock()
-	return e.restoreIdemWithSpill(ik, runID, true, expiresAtMS, walLSN, recordNowMS)
-}
-
-// replayClaimWithSpill restores a finalization claim into e.claims during WAL
-// recovery, spilling the target stripe to e.auxSpill on demand if full.
-func (e *Engine) replayClaimWithSpill(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64) error {
-	_, err := e.replayClaimWithSpillChecked(ck, token, expiresAtMS, walLSN)
-	return err
-}
-
-func (e *Engine) replayClaimWithSpillChecked(ck claimKey, token uint64, expiresAtMS int64, walLSN uint64) (deferred bool, err error) {
-	// follower apply applies only committed records.  a restart and a rebuild
-	// also replay records above the commit point.
-	commitLSN := uint64(math.MaxUint64)
-	if e.inWALRecovery.Load() && e.commitTrackingEnabled.Load() {
-		commitLSN = e.committedLSN.Load()
-		// An uncommitted re-claim with a new token (for example after an
-		// uncommitted release of an older committed claim) must not overwrite
-		// the committed hot claim or its walLSN before it commits. Defer it in
-		// WAL order behind the pending release so snapshots and WAL reclaim
-		// continue to see the committed claim until this record commits.
-		if walLSN > commitLSN && (e.claims.hasDifferentLiveToken(ck, token) || e.hasAwaitingClaimOpBefore(ck, walLSN)) {
-			e.awaitClaimReplayCommit(ck, token, expiresAtMS, walLSN)
-			return true, nil
-		}
-	} else if e.hasAwaitingClaimOpBefore(ck, walLSN) {
-		e.awaitClaimReplayCommit(ck, token, expiresAtMS, walLSN)
-		return true, nil
-	}
-	for {
-		err := e.claims.replayClaim(ck, token, expiresAtMS, walLSN, commitLSN)
-		if err == nil && e.auxSpill != nil && e.auxSpill.MayContainClaim(ck, 0) {
-			// a snapshot flush can have written this claim to the aux spill
-			// store.  without everSpilled, a release frees only the hot claim.
-			st := e.claims.stripeFor(ck)
-			st.mu.Lock()
-			if slot := st.findSlotLocked(ck); slot != NilSlot && st.slots[slot].token == token {
-				st.slots[slot].everSpilled = true
-			}
-			st.mu.Unlock()
-		}
-		if !errors.Is(err, ErrClaimFull) || e.auxSpill == nil {
-			return false, err
-		}
-		spilled, sErr := e.spillClaimStripeAt(auxStripeIndex(ck), 0)
-		if sErr != nil {
-			return false, sErr
-		}
-		if spilled == 0 {
-			return false, err
-		}
-	}
-}
-
 // maybeSealIdleColdBlock seals the active cold write-block if it has remained
 // open for at least flushAgeSec so sparse/idle blocks become eligible for
 // defragmentation and reclamation.
@@ -3114,7 +2280,8 @@ func (e *Engine) clearUnpersistedColdDelete(runID ulid.ULID, gen uint32, lsn uin
 
 // canReclaimTombstone reports whether a tombstoned RunIndex slot may be
 // reclaimed. cold.Store owns HasOnDiskBlocks(runID) and MaxTombstoneGen(runID),
-// and idemStore + auxSpillStore own 24h idempotency tombstones, so RunIndex
+// so RunIndex slots are safe to recycle once their tombstone TTL expires and
+// any cold-delete tombstone is persisted.
 // tombstone slots never need to stay pinned by WAL retention or cold blocks;
 // only an explicit user hook or an in-flight Delete (coldTombPending) pins a
 // RunIndex tombstone slot.

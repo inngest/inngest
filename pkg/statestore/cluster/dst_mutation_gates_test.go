@@ -1309,7 +1309,6 @@ func TestExpandInSyncAmbiguousErrorsPreserveCommitHold(t *testing.T) {
 				engine.WithReclaimHookWithLSN(n1Rec.Hook),
 
 				engine.WithKeyTTL(24*time.Hour),
-				engine.WithClaimTTL(24*time.Hour),
 			)
 			require.NoError(t, err)
 			n1Rep, err := cluster.NewReplica(cluster.ReplicaConfig{

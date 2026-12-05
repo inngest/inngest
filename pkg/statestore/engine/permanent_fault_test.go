@@ -37,14 +37,12 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 			clk := sim.NewSimClock(time.Unix(1_760_500_000, 0))
 			walFS := sim.NewSimFS(sim.NewRand(uint64(9600 + idx*10 + 1)))
 			coldFS := sim.NewSimFS(sim.NewRand(uint64(9600 + idx*10 + 2)))
-			auxFS := sim.NewSimFS(sim.NewRand(uint64(9600 + idx*10 + 3)))
 
 			eng, err := New(
 				WithClock(clk),
 				WithShardID(1),
 				WithArenaBytes(4<<20),
 				WithMaxRuns(256),
-				WithAuxMaxEntries(512),
 				WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048)),
 				WithColdStore(
 					coldFS,
@@ -54,12 +52,9 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 					// signals the cold store to abort defrag pacing.
 					cold.WithDefragMaxBytesPerSec(1),
 				),
-				WithAuxSpillStore(auxFS),
 				WithBackgroundMaintenance(40*time.Millisecond),
 				WithFlushAge(10*time.Millisecond),
-				WithAuxSpillAge(10*time.Millisecond),
 				WithKeyTTL(24*time.Hour),
-				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -121,9 +116,6 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 				if _, err := engAppendItem(ctx, eng, hotIDs[i], "s1", bytes.Repeat([]byte(`"hot-step"`), 64), 0); err != nil {
 					t.Fatalf("AppendItem(hot %d): %v", i, err)
 				}
-				if _, _, err := engAcquireLease(ctx, eng, makeFenceTestClaimKey(hotIDs[i], fmt.Sprintf("claim-%d", i))); err != nil {
-					t.Fatalf("AcquireLease(hot %d): %v", i, err)
-				}
 			}
 			if err := eng.FlushWAL(); err != nil {
 				t.Fatalf("FlushWAL: %v", err)
@@ -147,14 +139,12 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 			}
 			time.Sleep(15 * time.Millisecond)
 
-			// Arm sticky permanent write + sync errors on WAL, cold, and aux FileStores.
+			// Arm sticky permanent write + sync errors on WAL and cold FileStores.
 			// NEVER call ClearFaults() before Engine.Close()!
 			walFS.InjectPermanentWriteError(tc.faultErr)
 			walFS.InjectPermanentSyncError(tc.faultErr)
 			coldFS.InjectPermanentWriteError(tc.faultErr)
 			coldFS.InjectPermanentSyncError(tc.faultErr)
-			auxFS.InjectPermanentWriteError(tc.faultErr)
-			auxFS.InjectPermanentSyncError(tc.faultErr)
 
 			// Trigger active cold flush, aux spill, cold tombstone flush, defrag, and
 			// WAL writes concurrently while permanent faults are armed.
@@ -188,11 +178,6 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 					return eng.FlushRun(hotIDs[iter%len(hotIDs)])
 				}
 				_, err := eng.FlushAgedRuns()
-				return err
-			})
-			// Aux spill worker.
-			launch(func(_ int) error {
-				_, _, err := eng.SpillAux()
 				return err
 			})
 			// Cold tombstone flush worker.
@@ -273,9 +258,6 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 			}
 			if open := coldFS.Stats().OpenHandles; open != 0 {
 				t.Fatalf("leaked coldFS handles after Engine.Close(): got %d, want 0", open)
-			}
-			if open := auxFS.Stats().OpenHandles; open != 0 {
-				t.Fatalf("leaked auxFS handles after Engine.Close(): got %d, want 0", open)
 			}
 		})
 	}

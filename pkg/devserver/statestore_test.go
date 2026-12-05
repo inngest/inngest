@@ -14,7 +14,7 @@ import (
 	execstatestore "github.com/inngest/inngest/pkg/execution/state/statestore"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
@@ -115,17 +115,27 @@ func TestNewRedisStateEmbeddedStatestoreInMemory(t *testing.T) {
 
 	svc, isStatestore := runSvc.(*execstatestore.Service)
 	require.True(t, isStatestore, "UseStatestore=true should wire *execstatestore.Service as sv2.RunService")
-	eng := svc.Engine()
-	require.NotNil(t, eng)
+	client := svc.Client()
+	require.NotNil(t, client)
 
 	ctx := t.Context()
 	cs := testCreateState(ulid.Make())
+	cs.Metadata.Config.Idempotency = "dev-idem-mem"
 	id := cs.Metadata.ID
 
 	// Create
 	created, err := runSvc.Create(ctx, cs)
 	require.NoError(t, err)
 	require.Equal(t, id, created.Metadata.ID)
+
+	// Explicit idempotency key dedup across distinct RunIDs via IdemShard.
+	dupCS := testCreateState(ulid.Make())
+	dupCS.Metadata.ID.Tenant = id.Tenant
+	dupCS.Metadata.ID.FunctionID = id.FunctionID
+	dupCS.Metadata.Config.Idempotency = "dev-idem-mem"
+	dupState, err := runSvc.Create(ctx, dupCS)
+	require.ErrorIs(t, err, state.ErrIdentifierExists)
+	require.Equal(t, id.RunID, dupState.Metadata.ID.RunID)
 
 	// SaveStep
 	stepPayload := []byte(`{"data":"embedded-step"}`)
@@ -172,22 +182,42 @@ func TestNewRedisStateEmbeddedStatestoreInMemory(t *testing.T) {
 	_, err = pauseMgr.PauseByID(ctx, idx, pauseID)
 	require.Error(t, err, "pause associated with deleted run should be removed by pause deleter")
 
-	// Clean shutdown via Fx OnStop closes the embedded engine.
+	// Post-delete idempotency tombstone must propagate to the embedded IdemShard.
+	require.Eventually(t, func() bool {
+		ent, lErr := runSvc.LookupIdempotency(ctx, id, "dev-idem-mem")
+		return lErr == nil && ent != nil && ent.IsTombstone && ent.RunID == id.RunID
+	}, 5*time.Second, 10*time.Millisecond, "expected idempotency tombstone after Delete")
+
+	tombCS := testCreateState(ulid.Make())
+	tombCS.Metadata.ID.Tenant = id.Tenant
+	tombCS.Metadata.ID.FunctionID = id.FunctionID
+	tombCS.Metadata.Config.Idempotency = "dev-idem-mem"
+	_, err = runSvc.Create(ctx, tombCS)
+	require.ErrorIs(t, err, state.ErrIdentifierTombstone)
+
+	// Clean shutdown via Fx OnStop closes the embedded cluster.
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelStop()
 	require.NoError(t, app.Stop(stopCtx))
 
-	_, err = eng.RecordExists(ctx, id.RunID)
-	require.True(t, errors.Is(err, engine.ErrEngineClosed), "expected engine to be closed after app.Stop, got %v", err)
+	_, err = client.RecordExists(ctx, id.RunID)
+	require.True(t, errors.Is(err, cluster.ErrPeerUnavailable), "expected cluster to be closed after app.Stop, got %v", err)
 }
 
 func TestNewRedisStateEmbeddedStatestoreWithDir(t *testing.T) {
 	dir := t.TempDir()
 	cs := testCreateState(ulid.Make())
+	cs.Metadata.Config.Idempotency = "dev-idem-persist-live"
 	id := cs.Metadata.ID
 	stepPayload := []byte(`{"data":"persisted-step"}`)
 
-	// First lifecycle: create and save a step, then stop cleanly.
+	delCS := testCreateState(ulid.Make())
+	delCS.Metadata.ID.Tenant = id.Tenant
+	delCS.Metadata.ID.FunctionID = id.FunctionID
+	delCS.Metadata.Config.Idempotency = "dev-idem-persist-del"
+	delID := delCS.Metadata.ID
+
+	// First lifecycle: create live + deleted runs and save a step, then stop cleanly.
 	app1, runSvc1, _ := newTestRunStateApp(t, StartOpts{
 		UseStatestore: true,
 		StatestoreDir: dir,
@@ -200,15 +230,22 @@ func TestNewRedisStateEmbeddedStatestoreWithDir(t *testing.T) {
 	require.NoError(t, err)
 	_, err = runSvc1.SaveStep(ctx, id, "step-persist", stepPayload)
 	require.NoError(t, err)
+	_, err = runSvc1.Create(ctx, delCS)
+	require.NoError(t, err)
+	require.NoError(t, runSvc1.Delete(ctx, delID))
+	require.Eventually(t, func() bool {
+		ent, lErr := runSvc1.LookupIdempotency(ctx, delID, "dev-idem-persist-del")
+		return lErr == nil && ent != nil && ent.IsTombstone && ent.RunID == delID.RunID
+	}, 5*time.Second, 10*time.Millisecond, "expected idempotency tombstone before restart")
 
 	stopCtx1, cancelStop1 := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelStop1()
 	require.NoError(t, app1.Stop(stopCtx1))
 
-	_, err = svc1.Engine().RecordExists(ctx, id.RunID)
-	require.True(t, errors.Is(err, engine.ErrEngineClosed))
+	_, err = svc1.Client().RecordExists(ctx, id.RunID)
+	require.True(t, errors.Is(err, cluster.ErrPeerUnavailable))
 
-	// Second lifecycle against the same StatestoreDir recovers persisted state.
+	// Second lifecycle against the same StatestoreDir recovers persisted run and idem state.
 	app2, runSvc2, _ := newTestRunStateApp(t, StartOpts{
 		UseStatestore: true,
 		StatestoreDir: dir,
@@ -223,6 +260,21 @@ func TestNewRedisStateEmbeddedStatestoreWithDir(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, id, loaded.Metadata.ID)
 	require.JSONEq(t, string(stepPayload), string(loaded.Steps["step-persist"]))
+
+	// Live explicit idempotency key and deleted tombstone must both persist across restart.
+	dupLive := testCreateState(ulid.Make())
+	dupLive.Metadata.ID.Tenant = id.Tenant
+	dupLive.Metadata.ID.FunctionID = id.FunctionID
+	dupLive.Metadata.Config.Idempotency = "dev-idem-persist-live"
+	_, err = runSvc2.Create(ctx, dupLive)
+	require.ErrorIs(t, err, state.ErrIdentifierExists)
+
+	dupDel := testCreateState(ulid.Make())
+	dupDel.Metadata.ID.Tenant = id.Tenant
+	dupDel.Metadata.ID.FunctionID = id.FunctionID
+	dupDel.Metadata.Config.Idempotency = "dev-idem-persist-del"
+	_, err = runSvc2.Create(ctx, dupDel)
+	require.ErrorIs(t, err, state.ErrIdentifierTombstone)
 
 	require.NoError(t, runSvc2.Delete(ctx, id))
 	exists, err := runSvc2.Exists(ctx, id)

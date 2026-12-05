@@ -43,26 +43,6 @@ type repID struct {
 	AccountID  uuid.UUID
 }
 
-type repClaimSpec struct {
-	ID  repID
-	Key string
-}
-
-type repLease struct {
-	acquired bool
-	token    uint64
-	release  func(context.Context) error
-}
-
-func (l repLease) Claimed() bool { return l.acquired }
-
-func (l repLease) Release(ctx context.Context) error {
-	if l.release == nil {
-		return nil
-	}
-	return l.release(ctx)
-}
-
 func repDigestExplicit(domain byte, acct uuid.UUID, key string) statestore.Key128 {
 	buf := make([]byte, 1+16+len(key))
 	buf[0] = domain
@@ -89,13 +69,6 @@ func repDigestImplicit(domain byte, acct, fn uuid.UUID, id ulid.ULID) statestore
 	binary.LittleEndian.PutUint64(out[8:16], h2)
 	out[0] = (out[0] & 0xFC) | 0x01
 	return out
-}
-
-func repClaimKey(spec repClaimSpec) statestore.Key128 {
-	if spec.Key != "" {
-		return repDigestExplicit(0x03, spec.ID.AccountID, spec.Key)
-	}
-	return repDigestImplicit(0x04, spec.ID.AccountID, spec.ID.FunctionID, spec.ID.RunID)
 }
 
 func repRecordKeys(id repID, idemKey string) statestore.RecordKeys {
@@ -205,38 +178,6 @@ func extLoadPending(ctx context.Context, eng *engine.Engine, id repID) ([]string
 	return sec.Pending, nil
 }
 
-func extLookupIdem(ctx context.Context, eng *engine.Engine, id repID, key string) (statestore.TTLKeyResult, error) {
-	return eng.LookupLocalKey(ctx, repDigestExplicit(0x01, id.AccountID, key))
-}
-
-func extAcquireClaim(ctx context.Context, eng *engine.Engine, spec repClaimSpec) (repLease, uint64, error) {
-	ck := repClaimKey(spec)
-	lease, err := eng.AcquireLease(ctx, ck)
-	if err != nil {
-		return repLease{}, 0, err
-	}
-	if !lease.Acquired {
-		return repLease{}, 0, nil
-	}
-	tok := lease.Token
-	return repLease{
-		acquired: true,
-		token:    tok,
-		release: func(relCtx context.Context) error {
-			return eng.ReleaseLease(relCtx, ck, tok)
-		},
-	}, tok, nil
-}
-
-func extClaim(ctx context.Context, eng *engine.Engine, spec repClaimSpec) (repLease, error) {
-	c, _, err := extAcquireClaim(ctx, eng, spec)
-	return c, err
-}
-
-func extReleaseClaim(ctx context.Context, eng *engine.Engine, spec repClaimSpec, token uint64) error {
-	return eng.ReleaseLease(ctx, repClaimKey(spec), token)
-}
-
 func repMetaPatch(auxVer *int64, forcePlan, hasAI bool) statestore.MetaPatch {
 	p := statestore.MetaPatch{
 		AuxVersion:    auxVer,
@@ -283,12 +224,10 @@ func TestSharedWAL_EightEnginesConcurrentCrashAndReclaim(t *testing.T) {
 			engine.WithShardID(shardID),
 			engine.WithArenaBytes(4<<20),
 			engine.WithMaxRuns(1024),
-			engine.WithAuxMaxEntries(2048),
 			engine.WithColdStore(coldFSs[i], cold.WithSyncIO(true)),
 			engine.WithSharedWAL(coord),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("new engine shard %d: %v", shardID, err)
@@ -413,12 +352,10 @@ func TestSharedWAL_EightEnginesConcurrentCrashAndReclaim(t *testing.T) {
 			engine.WithShardID(shardID),
 			engine.WithArenaBytes(4<<20),
 			engine.WithMaxRuns(1024),
-			engine.WithAuxMaxEntries(2048),
 			engine.WithColdStore(crashedColdFSs[i], cold.WithSyncIO(true)),
 			engine.WithSharedWAL(recCoord),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("restart shard %d: %v", shardID, err)
@@ -456,11 +393,9 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 		engine.WithShardID(7),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -479,10 +414,6 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if _, err := extAppendItem(ctx, eng, id, "s1", []byte(`"ok"`), 0); err != nil {
 		t.Fatalf("SaveStep: %v", err)
 	}
-	claim, err := extClaim(ctx, eng, repClaimSpec{ID: id})
-	if err != nil || !claim.Claimed() {
-		t.Fatalf("ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
-	}
 
 	term, lastLSN, prefixHash, err := eng.Fence()
 	if err != nil {
@@ -492,7 +423,7 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 		t.Fatalf("expected IsFenced() == true")
 	}
 	wTerm, wDur, wStaged, wHash := eng.WALState()
-	if term != 3 || lastLSN != 3 || prefixHash == 0 {
+	if term != 3 || lastLSN != 2 || prefixHash == 0 {
 		t.Fatalf("unexpected Fence return: term=%d lastLSN=%d hash=0x%x", term, lastLSN, prefixHash)
 	}
 	if wTerm != term || wDur != lastLSN || wStaged != lastLSN || wHash != prefixHash {
@@ -551,12 +482,6 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 	if err := eng.DeleteMailboxWait(ctx, id.RunID, "i", "w1"); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("DeleteMailboxWait expected ErrFenced, got %v", err)
 	}
-	if _, err := extClaim(ctx, eng, repClaimSpec{ID: id2}); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("ClaimFinalization expected ErrFenced, got %v", err)
-	}
-	if err := claim.Release(ctx); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("Release expected ErrFenced, got %v", err)
-	}
 
 	// Unfence at term 4 and verify mutations succeed and stamp term 4.
 	eng.Unfence(4)
@@ -567,8 +492,8 @@ func TestFenceUnfence_RejectsAllMutationsAndReturnsWALState(t *testing.T) {
 		t.Fatalf("SaveStep after Unfence: %v", err)
 	}
 	wTerm, wDur, _, _ = eng.WALState()
-	if wTerm != 4 || wDur != 4 {
-		t.Fatalf("WALState after Unfence write: term=%d dur=%d, want 4,4", wTerm, wDur)
+	if wTerm != 4 || wDur != 3 {
+		t.Fatalf("WALState after Unfence write: term=%d dur=%d, want 4,3", wTerm, wDur)
 	}
 }
 
@@ -587,7 +512,6 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(512),
-		engine.WithAuxMaxEntries(1024),
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
@@ -603,7 +527,6 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -618,12 +541,10 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(512),
-		engine.WithAuxMaxEntries(1024),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -698,19 +619,6 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	migReq3.Items = []statestore.KeyedBlob{{ID: "ms1", Data: []byte(`{"mig":true}`)}}
 	if err := extMigrate(ctx, prim, migReq3); err != nil {
 		t.Fatalf("Migrate id3: %v", err)
-	}
-
-	// ClaimFinalization + Release on id3, and active claim on id1.
-	c1, err := extClaim(ctx, prim, repClaimSpec{ID: id1})
-	if err != nil || !c1.Claimed() {
-		t.Fatalf("ClaimFinalization id1: %v", err)
-	}
-	c3, err := extClaim(ctx, prim, repClaimSpec{ID: id3})
-	if err != nil || !c3.Claimed() {
-		t.Fatalf("ClaimFinalization id3: %v", err)
-	}
-	if err := c3.Release(ctx); err != nil {
-		t.Fatalf("Release id3: %v", err)
 	}
 
 	// Advance committedLSN on primary so primary reads work.
@@ -802,17 +710,6 @@ func TestApplyReplicated_FullMutationParityUnderRace(t *testing.T) {
 	if pDel[0].RunID != id2.RunID || fDel[0].RunID != id2.RunID || pDel[0].GlobalKey.Key != "idem-2" || fDel[0].GlobalKey.Key != "idem-2" {
 		t.Fatalf("recent delete mismatch: prim=%+v foll=%+v", pDel[0], fDel[0])
 	}
-
-	// Unfence follower and verify claim state parity (id1 still claimed, id3 released).
-	foll.Unfence(2)
-	fc1, err := extClaim(ctx, foll, repClaimSpec{ID: id1})
-	if err != nil || fc1.Claimed() {
-		t.Fatalf("expected id1 to remain claimed on follower, claimed=%v err=%v", fc1.Claimed(), err)
-	}
-	fc3, err := extClaim(ctx, foll, repClaimSpec{ID: id3})
-	if err != nil || !fc3.Claimed() {
-		t.Fatalf("expected released id3 to be claimable on follower, claimed=%v err=%v", fc3.Claimed(), err)
-	}
 }
 
 func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
@@ -833,7 +730,6 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
@@ -851,7 +747,6 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -986,7 +881,6 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 		engine.WithShardID(5),
 		engine.WithArenaBytes(8<<20),
 		engine.WithMaxRuns(512),
-		engine.WithAuxMaxEntries(1024),
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
@@ -1002,7 +896,6 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -1031,9 +924,6 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 	}
 	if _, err := prim.RecordMailboxWait(ctx, ids[2].RunID, statestore.MailboxWait{Mailbox: "in", WaitID: "w1"}); err != nil {
 		t.Fatalf("RecordMailboxWait: %v", err)
-	}
-	if _, err := extClaim(ctx, prim, repClaimSpec{ID: ids[3]}); err != nil {
-		t.Fatalf("ClaimFinalization: %v", err)
 	}
 	if err := extDelete(ctx, prim, ids[5]); err != nil {
 		t.Fatalf("Delete ids[5]: %v", err)
@@ -1074,12 +964,10 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 		engine.WithShardID(5),
 		engine.WithArenaBytes(8<<20),
 		engine.WithMaxRuns(512),
-		engine.WithAuxMaxEntries(1024),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -1113,26 +1001,6 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 		}
 		if err := foll.FinalizeColdBlock(blk.Filename); err != nil {
 			t.Fatalf("FinalizeColdBlock %s: %v", blk.Filename, err)
-		}
-	}
-	for _, seg := range snap.AuxSegments {
-		var off int64
-		for off < seg.Size {
-			want := min(int64(len(buf)), seg.Size-off)
-			n, rErr := prim.ReadAuxSegmentChunk(seg.Filename, off, buf[:want])
-			if rErr != nil && !errors.Is(rErr, io.EOF) {
-				t.Fatalf("ReadAuxSegmentChunk %s: %v", seg.Filename, rErr)
-			}
-			if n == 0 {
-				break
-			}
-			if err := foll.WriteAuxSegmentChunk(seg.Filename, off, buf[:n]); err != nil {
-				t.Fatalf("WriteAuxSegmentChunk %s: %v", seg.Filename, err)
-			}
-			off += int64(n)
-		}
-		if err := foll.FinalizeAuxSegment(seg.Filename); err != nil {
-			t.Fatalf("FinalizeAuxSegment %s: %v", seg.Filename, err)
 		}
 	}
 	snap.Unpin()
@@ -1178,16 +1046,6 @@ func TestCatchupSnapshot_ThreePhaseTransferAndPostSnapshotReplay(t *testing.T) {
 			t.Fatalf("state mismatch for %s", id.RunID)
 		}
 	}
-	// Verify deleted run's idempotency tombstone transferred via auxSpill!
-	idemEnt, err := extLookupIdem(ctx, foll, ids[5], "snap-k-5")
-	if err != nil || idemEnt.Status != statestore.TTLKeyTombstone {
-		t.Fatalf("expected deleted idempotency tombstone for snap-k-5 on follower, got %+v err=%v", idemEnt, err)
-	}
-	// Verify finalization claim transferred via auxSpill!
-	fc, err := extClaim(ctx, foll, repClaimSpec{ID: ids[3]})
-	if err != nil || fc.Claimed() {
-		t.Fatalf("expected ids[3] finalization claim to remain held on follower: claimed=%v err=%v", fc.Claimed(), err)
-	}
 }
 
 func TestRebuildFromWAL_DropsUncommittedWrites(t *testing.T) {
@@ -1201,12 +1059,10 @@ func TestRebuildFromWAL_DropsUncommittedWrites(t *testing.T) {
 		engine.WithShardID(2),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1279,12 +1135,10 @@ func TestDrainBufferedHotRuns_WithDrainLimiter(t *testing.T) {
 		engine.WithShardID(3),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithWALDelay(time.Second)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1332,7 +1186,6 @@ func TestRebuildFromWAL_DeleteAndMigrateWithReclaimHookNoDeadlock(t *testing.T) 
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		// Synchronously invoke release() (which acquires lifecycleMu.RLock) to
 		// catch any re-entrant RLock self-deadlock during RebuildFromWAL.
@@ -1342,7 +1195,6 @@ func TestRebuildFromWAL_DeleteAndMigrateWithReclaimHookNoDeadlock(t *testing.T) 
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1401,11 +1253,9 @@ func TestRebuildFromWAL_ZeroDropsAllUncommittedWrites(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1462,27 +1312,21 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(noopHook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
 	}
 	defer func() { _ = eng.Close() }()
 
-	// Create a run, commit it, flush it to cold, and acquire a finalization claim
-	// so ReclaimWAL has an unexpired aux entry requiring RecCheckpoint.
+	// Create a run, commit it, and flush it to cold.
 	id1 := makeRepRunID(620)
 	if _, err := extCreate(ctx, eng, makeRepCreateState(id1, "fence-k1")); err != nil {
 		t.Fatalf("Create: %v", err)
-	}
-	if _, err := extClaim(ctx, eng, repClaimSpec{ID: id1}); err != nil {
-		t.Fatalf("ClaimFinalization: %v", err)
 	}
 	_, curDur, _, _ := eng.WALState()
 	eng.SetCommittedLSN(curDur)
@@ -1531,9 +1375,6 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	if _, err := extExists(ctx, eng, id2); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("Exists while fenced err=%v, want ErrFenced", err)
 	}
-	if _, err := extLookupIdem(ctx, eng, id2, "fence-k2"); !errors.Is(err, engine.ErrFenced) {
-		t.Fatalf("LookupIdempotency while fenced err=%v, want ErrFenced", err)
-	}
 	if _, err := eng.LoadSections(ctx, id2.RunID, statestore.SectionMeta); !errors.Is(err, engine.ErrFenced) {
 		t.Fatalf("LoadSections while fenced err=%v, want ErrFenced", err)
 	}
@@ -1559,75 +1400,6 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 	}
 }
 
-func TestLookupIdempotency_CommittedOnlyVisibility(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-	walFS := sim.NewSimFS(sim.NewRand(9105))
-
-	staged := make(chan uint64, 1)
-	release := make(chan struct{})
-	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
-		staged <- rec.LSN
-		<-release
-		return nil
-	})
-
-	eng, err := engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
-		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
-		engine.WithReplicationHook(hook),
-
-		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("new engine: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	id1 := makeRepRunID(630)
-	createDone := make(chan error, 1)
-	go func() {
-		_, cErr := extCreate(ctx, eng, makeRepCreateState(id1, "comm-idem-k1"))
-		createDone <- cErr
-	}()
-
-	lsn := <-staged
-
-	// LookupIdempotency must block while lsn > CommittedLSN.
-	lookupDone := make(chan statestore.TTLKeyResult, 1)
-	lookupErr := make(chan error, 1)
-	go func() {
-		ent, lErr := extLookupIdem(ctx, eng, id1, "comm-idem-k1")
-		lookupErr <- lErr
-		lookupDone <- ent
-	}()
-
-	select {
-	case <-lookupDone:
-		t.Fatal("LookupIdempotency returned before Create committed")
-	case <-time.After(25 * time.Millisecond):
-	}
-
-	eng.SetCommittedLSN(lsn)
-	close(release)
-
-	if err := <-createDone; err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := <-lookupErr; err != nil {
-		t.Fatalf("LookupIdempotency err: %v", err)
-	}
-	ent := <-lookupDone
-	if ent.Status != statestore.TTLKeyExists || ent.Value != id1.RunID {
-		t.Fatalf("unexpected LookupIdempotency result: %+v", ent)
-	}
-}
-
 func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -1645,12 +1417,10 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -1705,12 +1475,10 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -1786,12 +1554,10 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -1883,88 +1649,6 @@ func TestLoadExecutionStateRaw_AtomicAllTiersAndMissingRun(t *testing.T) {
 	verify("cold+delta", 2)
 }
 
-func TestFinalizationClaim_FailoverReleaseByID(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-	primWALFS := sim.NewSimFS(sim.NewRand(9112))
-	follWALFS := sim.NewSimFS(sim.NewRand(9113))
-	primWAL, err := wal.Open(primWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
-	if err != nil {
-		t.Fatalf("open prim wal: %v", err)
-	}
-	primCoord := wal.NewNodeWALCoordinator(primWAL, clk)
-	defer func() { _ = primCoord.Close() }()
-
-	prim, err := engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
-		engine.WithClaimTTL(10*time.Minute),
-		engine.WithSharedWAL(primCoord),
-
-		engine.WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("new primary: %v", err)
-	}
-	defer func() { _ = prim.Close() }()
-
-	foll, err := engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
-		engine.WithClaimTTL(10*time.Minute),
-		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
-
-		engine.WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("new follower: %v", err)
-	}
-	defer func() { _ = foll.Close() }()
-
-	md := repClaimSpec{ID: makeRepRunID(660), Key: "claim-failover-k"}
-	claim, token, err := extAcquireClaim(ctx, prim, md)
-	if err != nil || !claim.Claimed() || token == 0 {
-		t.Fatalf("ClaimFinalizationWithToken: claimed=%v token=%d err=%v", claim.Claimed(), token, err)
-	}
-
-	// Replicate WAL records from primary to follower.
-	var recs []wal.Record
-	if err := primWAL.ReplayShard(1, 1, func(r wal.Record) error {
-		cp := r
-		cp.Payload = append([]byte(nil), r.Payload...)
-		recs = append(recs, cp)
-		return nil
-	}); err != nil {
-		t.Fatalf("ReplayShard: %v", err)
-	}
-	if err := foll.ApplyReplicated(recs); err != nil {
-		t.Fatalf("ApplyReplicated: %v", err)
-	}
-
-	// Failover: follower becomes new primary. Wrong token must NOT release.
-	if err := extReleaseClaim(ctx, foll, md, token+999); err != nil {
-		t.Fatalf("ReleaseFinalizationByID wrong token: %v", err)
-	}
-	if dup, err := extClaim(ctx, foll, md); err != nil || dup.Claimed() {
-		t.Fatalf("claim should still be held after a release with the wrong token: claimed=%v err=%v", dup.Claimed(), err)
-	}
-
-	// Release on new primary by (md, token) without any local handle map!
-	if err := extReleaseClaim(ctx, foll, md, token); err != nil {
-		t.Fatalf("ReleaseFinalizationByID valid token: %v", err)
-	}
-	reacq, newTok, err := extAcquireClaim(ctx, foll, md)
-	if err != nil || !reacq.Claimed() || newTok <= token {
-		t.Fatalf("expected re-acquire after failover release: claimed=%v newTok=%d oldTok=%d err=%v", reacq.Claimed(), newTok, token, err)
-	}
-}
-
 func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -1982,11 +1666,9 @@ func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -1998,11 +1680,9 @@ func TestDeleteWithInfo_CapturesPrimaryAndPrevIdemKeys(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -2073,13 +1753,11 @@ func TestDelete_CallerCtxCancelStillQueuesFencedColdTombstone(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -2135,12 +1813,10 @@ func TestFinishWALFailsClosedWhenCommitTrackingActiveWithoutHook(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -2189,13 +1865,11 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -2288,11 +1962,9 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new prim: %v", err)
@@ -2332,13 +2004,11 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithFlushAge(time.Second),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -2386,12 +2056,10 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("reopen follower: %v", err)
@@ -2436,13 +2104,11 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -2510,12 +2176,10 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -2547,27 +2211,6 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 			t.Fatalf("FinalizeColdBlock: %v", err)
 		}
 	}
-	for _, seg := range snap.AuxSegments {
-		var off int64
-		for off < seg.Size {
-			n, rErr := prim.ReadAuxSegmentChunk(seg.Filename, off, buf)
-			if n > 0 {
-				if wErr := foll.WriteAuxSegmentChunk(seg.Filename, off, buf[:n]); wErr != nil {
-					t.Fatalf("WriteAuxSegmentChunk: %v", wErr)
-				}
-				off += int64(n)
-			}
-			if errors.Is(rErr, io.EOF) {
-				break
-			}
-			if rErr != nil {
-				t.Fatalf("ReadAuxSegmentChunk: %v", rErr)
-			}
-		}
-		if err := foll.FinalizeAuxSegment(seg.Filename); err != nil {
-			t.Fatalf("FinalizeAuxSegment: %v", err)
-		}
-	}
 
 	term, _, _, ph := prim.WALState()
 	if err := foll.ResetFromColdSnapshot(term, delLSN, ph); err != nil {
@@ -2590,12 +2233,10 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(primColdFS, cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -2648,14 +2289,12 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithFlushAge(time.Second),
 		engine.WithBackgroundMaintenance(time.Millisecond),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -2708,9 +2347,6 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		if res, err := foll.DefragStep(); err != nil || res.BlockID != 0 || res.RecordsRelocated != 0 {
 			t.Fatalf("DefragStep during install = (%+v, %v), want zero/nil", res, err)
 		}
-		if ni, nc, err := foll.SpillAux(); err != nil || ni != 0 || nc != 0 {
-			t.Fatalf("SpillAux during install = (%d, %d, %v), want (0, 0, nil)", ni, nc, err)
-		}
 		if err := foll.WriteColdBlockChunk(blk.Filename, int64(half), raw[half:]); err != nil {
 			t.Fatalf("WriteColdBlockChunk part 2: %v", err)
 		}
@@ -2751,174 +2387,9 @@ func TestSnapshotInstallPausesBackgroundMaintenanceAndTombstoneFlush(t *testing.
 		t.Fatalf("second WipeColdAndAuxForInstall: %v", err)
 	}
 	foll.AbortSnapshotInstall()
-	// After abort, calling SpillAux/FlushTombstones must execute without error.
+	// After abort, calling FlushTombstones must execute without error.
 	if err := foll.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones after AbortSnapshotInstall: %v", err)
-	}
-}
-
-func TestFinalizationClaimTokenNoReuseAfterFullReclaimAndSpillReleaseTOCTOU(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-	walFS := sim.NewSimFS(sim.NewRand(9230))
-	coldFS := sim.NewSimFS(sim.NewRand(9231))
-
-	// Part A: Claim token must never reset to 1 or repeat across restart after
-	// full WAL reclamation and claim expiry/pruning.
-	eng1, err := engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
-		engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
-		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithClaimTTL(time.Hour),
-		engine.WithAuxSpillAge(time.Minute),
-
-		engine.WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("new eng1: %v", err)
-	}
-
-	id1 := makeRepRunID(760)
-	md1 := repClaimSpec{ID: id1}
-	c1, tok1, err := extAcquireClaim(ctx, eng1, md1)
-	if err != nil || !c1.Claimed() || tok1 == 0 {
-		t.Fatalf("ClaimFinalizationWithToken 1: claimed=%v tok=%d err=%v", c1.Claimed(), tok1, err)
-	}
-	// Advance past claim TTL, spill/prune aux, rotate and reclaim WAL completely.
-	clk.Advance(2 * time.Hour)
-	if _, _, err := eng1.SpillAux(); err != nil {
-		t.Fatalf("SpillAux: %v", err)
-	}
-	for i := 0; i < 16; i++ {
-		rid := makeRepRunID(uint64(770 + i))
-		if _, err := extCreate(ctx, eng1, makeRepCreateState(rid, fmt.Sprintf("pad-%d", i))); err != nil {
-			t.Fatalf("Create pad %d: %v", i, err)
-		}
-		if err := eng1.FlushRun(rid.RunID); err != nil {
-			t.Fatalf("FlushRun pad %d: %v", i, err)
-		}
-	}
-	if _, err := eng1.ReclaimWAL(0); err != nil {
-		t.Fatalf("ReclaimWAL: %v", err)
-	}
-	if err := eng1.Close(); err != nil {
-		t.Fatalf("close eng1: %v", err)
-	}
-
-	// Reopen on the same FS after full reclaim + expiry.
-	clk.Advance(time.Second)
-	eng2, err := engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
-		engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
-		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithClaimTTL(time.Hour),
-		engine.WithAuxSpillAge(time.Minute),
-
-		engine.WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("reopen eng2: %v", err)
-	}
-	c2, tok2, err := extAcquireClaim(ctx, eng2, md1)
-	if err != nil || !c2.Claimed() {
-		t.Fatalf("ClaimFinalizationWithToken 2: claimed=%v tok=%d err=%v", c2.Claimed(), tok2, err)
-	}
-	if tok2 <= tok1 || tok2 == 1 {
-		t.Fatalf("claim token reused or regressed across restart: tok1=%d tok2=%d", tok1, tok2)
-	}
-	if err := eng2.Close(); err != nil {
-		t.Fatalf("close eng2: %v", err)
-	}
-
-	// Part B: Stale ReleaseFinalizationByID paused in finishWAL must not
-	// invalidate a newer claim in hot RAM or auxSpill.
-	walFS2 := sim.NewSimFS(sim.NewRand(9232))
-	coldFS2 := sim.NewSimFS(sim.NewRand(9233))
-	relEntered := make(chan struct{}, 1)
-	relUnblock := make(chan struct{})
-	var pauseRelease atomic.Bool
-
-	var eng3 *engine.Engine
-	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
-		if rec.Type == wal.RecReleaseFinalization && pauseRelease.Load() {
-			relEntered <- struct{}{}
-			<-relUnblock
-		}
-		eng3.SetCommittedLSN(rec.LSN)
-		return nil
-	})
-	eng3, err = engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
-		engine.WithWALStore(walFS2, wal.WithPerShardLSN(true)),
-		engine.WithColdStore(coldFS2, cold.WithSyncIO(true)),
-		engine.WithClaimTTL(time.Hour),
-		engine.WithAuxSpillAge(time.Minute),
-		engine.WithReplicationHook(hook),
-
-		engine.WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("new eng3: %v", err)
-	}
-	defer func() { _ = eng3.Close() }()
-
-	mdT := repClaimSpec{ID: makeRepRunID(790)}
-	firstClaim, firstTok, err := extAcquireClaim(ctx, eng3, mdT)
-	if err != nil || !firstClaim.Claimed() {
-		t.Fatalf("initial ClaimFinalizationWithToken: claimed=%v err=%v", firstClaim.Claimed(), err)
-	}
-	// Age past auxSpillAge (1m) but stay well within claimTTL (1h), then spill to auxSpill.
-	clk.Advance(2 * time.Minute)
-	if _, nClaims, err := eng3.SpillAux(); err != nil || nClaims != 1 {
-		t.Fatalf("SpillAux expected 1 claim spilled, got (%d, %v)", nClaims, err)
-	}
-
-	// Start ReleaseFinalizationByID(firstTok) and pause it inside finishWAL.
-	pauseRelease.Store(true)
-	relErrCh := make(chan error, 1)
-	go func() {
-		relErrCh <- extReleaseClaim(ctx, eng3, mdT, firstTok)
-	}()
-	<-relEntered
-	pauseRelease.Store(false)
-
-	// While Release(firstTok) is paused, firstTok expires and a new caller
-	// acquires secondTok and spills it to auxSpill.
-	clk.Advance(2 * time.Hour)
-	secondClaim, secondTok, err := extAcquireClaim(ctx, eng3, mdT)
-	if err != nil || !secondClaim.Claimed() || secondTok <= firstTok {
-		t.Fatalf("re-claim after expiry: claimed=%v secondTok=%d firstTok=%d err=%v", secondClaim.Claimed(), secondTok, firstTok, err)
-	}
-	clk.Advance(2 * time.Minute)
-	if _, nClaims, err := eng3.SpillAux(); err != nil || nClaims != 1 {
-		t.Fatalf("second SpillAux expected 1 claim spilled, got (%d, %v)", nClaims, err)
-	}
-
-	// Now unblock the stale Release(firstTok).
-	close(relUnblock)
-	if err := <-relErrCh; err != nil {
-		t.Fatalf("stale ReleaseFinalizationByID: %v", err)
-	}
-
-	// The newer claim (secondTok) MUST still be held!
-	contender, err := extClaim(ctx, eng3, mdT)
-	if err != nil {
-		t.Fatalf("contender ClaimFinalization: %v", err)
-	}
-	if contender.Claimed() {
-		t.Fatalf("stale ReleaseFinalizationByID(%d) invalidated newer spilled claim (%d)", firstTok, secondTok)
 	}
 }
 
@@ -2978,13 +2449,11 @@ func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -3034,119 +2503,6 @@ func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 	}
 }
 
-func TestFlushDirtyForSnapshot_ReleaseHotClaimClearsAuxSpill(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-	walFS := sim.NewSimFS(sim.NewRand(9301))
-	coldFS := sim.NewSimFS(sim.NewRand(9302))
-
-	var (
-		eng          *engine.Engine
-		pauseRelease atomic.Bool
-	)
-	relEntered := make(chan struct{}, 1)
-	relUnblock := make(chan struct{})
-	hook := repHookFunc(func(_ context.Context, rec wal.Record) error {
-		if rec.Type == wal.RecReleaseFinalization && pauseRelease.Load() {
-			relEntered <- struct{}{}
-			<-relUnblock
-		}
-		eng.SetCommittedLSN(rec.LSN)
-		return nil
-	})
-
-	var err error
-	eng, err = engine.New(
-		engine.WithClock(clk),
-		engine.WithShardID(1),
-		engine.WithArenaBytes(4<<20),
-		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
-		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
-		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithClaimTTL(24*time.Hour),
-		engine.WithReplicationHook(hook),
-
-		engine.WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("new engine: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	// Part A: acquire hot claim -> FlushDirtyForSnapshot mirrors it to auxSpill
-	// -> ReleaseFinalizationByID must emit IsReleased:true to auxSpill so the
-	// next ClaimFinalization succeeds instead of hitting a stale spilled entry.
-	md := repClaimSpec{ID: makeRepRunID(810)}
-	c1, tok1, err := extAcquireClaim(ctx, eng, md)
-	if err != nil || !c1.Claimed() {
-		t.Fatalf("initial ClaimFinalizationWithToken: claimed=%v tok=%d err=%v", c1.Claimed(), tok1, err)
-	}
-	_, snapLSN, _, _ := eng.WALState()
-	if err := eng.FlushDirtyForSnapshot(ctx, snapLSN, 0); err != nil {
-		t.Fatalf("FlushDirtyForSnapshot: %v", err)
-	}
-
-	if err := extReleaseClaim(ctx, eng, md, tok1); err != nil {
-		t.Fatalf("ReleaseFinalizationByID: %v", err)
-	}
-
-	c2, tok2, err := extAcquireClaim(ctx, eng, md)
-	if err != nil || !c2.Claimed() {
-		t.Fatalf("ClaimFinalization after snapshot+release failed (stale auxSpill claim): claimed=%v tok=%d err=%v", c2.Claimed(), tok2, err)
-	}
-
-	// Part B: with commit tracking enabled, while a release of a
-	// snapshot-mirrored hot claim is paused in finishWAL before commit, a
-	// concurrent ClaimFinalization must not re-acquire until the release
-	// commits.
-	_, snapLSN2, _, _ := eng.WALState()
-	if err := eng.FlushDirtyForSnapshot(ctx, snapLSN2, 0); err != nil {
-		t.Fatalf("FlushDirtyForSnapshot 2: %v", err)
-	}
-	var unblockOnce sync.Once
-	unblock := func() { unblockOnce.Do(func() { close(relUnblock) }) }
-	defer unblock()
-	pauseRelease.Store(true)
-	relErrCh := make(chan error, 1)
-	go func() {
-		relErrCh <- extReleaseClaim(ctx, eng, md, tok2)
-	}()
-	<-relEntered
-	pauseRelease.Store(false)
-
-	early, _, err := extAcquireClaim(ctx, eng, md)
-	if err != nil {
-		t.Fatalf("concurrent claim during uncommitted release: %v", err)
-	}
-	if early.Claimed() {
-		t.Fatalf("concurrent ClaimFinalization succeeded before mirrored release (tok=%d) committed", tok2)
-	}
-	unblock()
-	if err := <-relErrCh; err != nil {
-		t.Fatalf("paused ReleaseFinalizationByID: %v", err)
-	}
-
-	c3, tok3, err := extAcquireClaim(ctx, eng, md)
-	if err != nil || !c3.Claimed() || tok3 <= tok2 {
-		t.Fatalf("re-claim after committed release: claimed=%v tok3=%d tok2=%d err=%v", c3.Claimed(), tok3, tok2, err)
-	}
-	contender, err := extClaim(ctx, eng, md)
-	if err != nil {
-		t.Fatalf("contender ClaimFinalization: %v", err)
-	}
-	if contender.Claimed() {
-		t.Fatalf("older release (tok=%d) invalidated newer claim (tok=%d)", tok2, tok3)
-	}
-	if err := c3.Release(ctx); err != nil {
-		t.Fatalf("release c3: %v", err)
-	}
-	c4, err := extClaim(ctx, eng, md)
-	if err != nil || !c4.Claimed() {
-		t.Fatalf("re-claim after releasing c3 failed: claimed=%v err=%v", c4.Claimed(), err)
-	}
-}
-
 func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -3161,7 +2517,6 @@ func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithPoisonOnFree(true),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithReclaimHook(func(_ ulid.ULID, _ uint32, release func()) {
@@ -3171,7 +2526,6 @@ func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -3249,13 +2603,11 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithSharedWAL(coord),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -3278,13 +2630,13 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 		t.Fatalf("EffectiveSafeLSN before rewind = (%d, %v), want (%d, true)", safeBefore, ok, committedLSN+1)
 	}
 
-	// Stage a durable but uncommitted claim release/claim beyond committedLSN;
+	// Stage a durable but uncommitted write beyond committedLSN;
 	// CheckpointLSN must stay capped at committedLSN+1 rather than advancing
 	// past committed state.
 	blockHook.Store(true)
-	mdUncommitted := repClaimSpec{ID: makeRepRunID(831)}
-	if _, err := extClaim(ctx, eng, mdUncommitted); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled for uncommitted claim, got %v", err)
+	uncommittedID := makeRepRunID(831)
+	if _, err := extCreate(ctx, eng, makeRepCreateState(uncommittedID, "ckpt-uncommitted")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for uncommitted create, got %v", err)
 	}
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL: %v", err)
@@ -3310,23 +2662,20 @@ func TestCheckpointLSNCappedByCommittedAndRebuildResetsCoordinator(t *testing.T)
 		engine.WithShardID(2),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithSharedWAL(coord),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine shard 2: %v", err)
 	}
 	defer func() { _ = eng2.Close() }()
-	md2 := repClaimSpec{ID: makeRepRunID(832)}
-	claim2, err := extClaim(ctx, eng2, md2)
-	if err != nil {
-		t.Fatalf("ClaimFinalization shard 2: %v", err)
+	id2 := makeRepRunID(832)
+	if _, err := extCreate(ctx, eng2, makeRepCreateState(id2, "ckpt-k2")); err != nil {
+		t.Fatalf("Create shard 2: %v", err)
 	}
-	if err := claim2.Release(ctx); err != nil {
-		t.Fatalf("Release shard 2: %v", err)
+	if err := extDelete(ctx, eng2, id2); err != nil {
+		t.Fatalf("Delete shard 2: %v", err)
 	}
 	if _, err := eng2.ReclaimWAL(0); err != nil {
 		t.Fatalf("ReclaimWAL shard 2: %v", err)
@@ -3366,12 +2715,10 @@ func TestFinishWALWrapsErrorsWithMutationOutcomeUnknown(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -3455,13 +2802,11 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(8<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9410)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9411)), cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -3519,12 +2864,10 @@ func TestFlushDirtyForSnapshotHandlesConcurrentInFlightLSN(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(8<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9412)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9413)), cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -3610,7 +2953,6 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9420)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9421)), cold.WithSyncIO(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
@@ -3626,7 +2968,6 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -3654,12 +2995,10 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithSharedWAL(fcoord),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -3701,12 +3040,10 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 		engine.WithSharedWAL(fcoord2),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("reopen follower: %v", err)
@@ -3720,9 +3057,7 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		t.Fatalf("step s1 lost after restart: got %v", steps)
 	}
 
-	// Part B: ReclaimWAL during snapshot install is a no-op and must never
-	// spill stale claims into the wiped auxSpill directory.
-	auxFS := sim.NewSimFS(sim.NewRand(9424))
+	// Part B: ReclaimWAL during snapshot install is a no-op.
 	instW, err := wal.Open(sim.NewSimFS(sim.NewRand(9425)), wal.WithClock(clk), wal.WithPerShardLSN(true))
 	if err != nil {
 		t.Fatalf("open install wal: %v", err)
@@ -3734,49 +3069,34 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(instCoord),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9426)), cold.WithSyncIO(true)),
-		engine.WithAuxSpillStore(auxFS),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new install engine: %v", err)
 	}
 	defer func() { _ = instEng.Close() }()
-	md := repClaimSpec{ID: makeRepRunID(9425)}
-	if _, err := extCreate(ctx, instEng, makeRepCreateState(md.ID, "")); err != nil {
+	instID := makeRepRunID(9425)
+	if _, err := extCreate(ctx, instEng, makeRepCreateState(instID, "")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if c, err := extClaim(ctx, instEng, md); err != nil || !c.Claimed() {
-		t.Fatalf("ClaimFinalization: claimed=%v err=%v", c.Claimed(), err)
-	}
-	if err := instEng.FlushRun(md.ID.RunID); err != nil {
+	if err := instEng.FlushRun(instID.RunID); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
 	if err := instEng.WipeColdAndAuxForInstall(); err != nil {
 		t.Fatalf("WipeColdAndAuxForInstall: %v", err)
 	}
-	beforeFiles, _ := auxFS.List()
 	if n, err := instEng.ReclaimWAL(0); err != nil || n != 0 {
 		t.Fatalf("ReclaimWAL during install = (%d, %v), want (0, nil)", n, err)
-	}
-	afterFiles, _ := auxFS.List()
-	if !reflect.DeepEqual(beforeFiles, afterFiles) {
-		t.Fatalf("ReclaimWAL during install modified aux files: before=%v after=%v", beforeFiles, afterFiles)
 	}
 	if err := instEng.ResetFromColdSnapshot(0, 0, 0); err != nil {
 		t.Fatalf("ResetFromColdSnapshot: %v", err)
 	}
-	cAfter, err := extClaim(ctx, instEng, md)
-	if err != nil || !cAfter.Claimed() {
-		t.Fatalf("stale claim survived snapshot install: claimed=%v err=%v", cAfter.Claimed(), err)
-	}
 
-	// Part C: Primary with commitTrackingEnabled and no auxSpill must NOT
-	// append un-replicated RecCheckpoint records during ReclaimWAL.
+	// Part C: Primary with commitTrackingEnabled must NOT append un-replicated
+	// records during ReclaimWAL.
 	var noAuxEng *engine.Engine
 	noAuxHook := repHookFunc(func(_ context.Context, rec wal.Record) error {
 		noAuxEng.SetCommittedLSN(rec.LSN)
@@ -3788,21 +3108,15 @@ func TestFollowerReclaimWALCappedByAppliedLSNAndSkipsDuringInstall(t *testing.T)
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(noAuxWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(2048)),
 		engine.WithReplicationHook(noAuxHook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new wal-only engine: %v", err)
 	}
 	defer func() { _ = noAuxEng.Close() }()
-	claimMD := repClaimSpec{ID: makeRepRunID(9428)}
-	if c, err := extClaim(ctx, noAuxEng, claimMD); err != nil || !c.Claimed() {
-		t.Fatalf("ClaimFinalization: claimed=%v err=%v", c.Claimed(), err)
-	}
 	// Write enough records to rotate a WAL segment, then call ReclaimWAL.
 	for i := 0; i < 16; i++ {
 		rid := makeRepRunID(uint64(9430 + i))
@@ -3838,12 +3152,10 @@ func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(primCoord),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9441)), cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -3875,12 +3187,10 @@ func TestCatchupColdFlushedLSNDedupPersistsAcrossRestart(t *testing.T) {
 			engine.WithShardID(1),
 			engine.WithArenaBytes(4<<20),
 			engine.WithMaxRuns(256),
-			engine.WithAuxMaxEntries(512),
 			engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 			engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open follower: %v", err)
@@ -3959,12 +3269,10 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 			engine.WithShardID(1),
 			engine.WithArenaBytes(8<<20),
 			engine.WithMaxRuns(256),
-			engine.WithAuxMaxEntries(512),
 			engine.WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open engine: %v", err)
@@ -4066,12 +3374,10 @@ func TestUncommittedIdempotentResponseWaitsForCommit(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9460)), wal.WithPerShardLSN(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -4211,7 +3517,6 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9470)), wal.WithPerShardLSN(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 			if err := waitWAL(); err != nil {
@@ -4226,7 +3531,6 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -4255,13 +3559,11 @@ func TestPerRunApplyReplicatedFlushExclusionAllowsUnrelatedRunsToFlush(t *testin
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(bWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9474)), cold.WithSyncIO(true)),
 		engine.WithFlushAge(time.Second),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -4317,12 +3619,10 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9480)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9481)), cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -4350,12 +3650,10 @@ func TestResetFromColdSnapshotPreservesDeletedRecentTombstonesAndDropsLive(t *te
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9482)), wal.WithPerShardLSN(true)),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(9483)), cold.WithSyncIO(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -4419,7 +3717,6 @@ func TestSetCommittedLSNMonotonicConcurrent(t *testing.T) {
 		engine.WithArenaBytes(1<<20),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)
@@ -4534,11 +3831,9 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithSharedWAL(primCoord),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -4580,11 +3875,9 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithSharedWAL(follCoord),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -4611,11 +3904,9 @@ func TestApplyReplicated_AlwaysFsyncsRegardlessOfWALDelay(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(128),
-		engine.WithAuxMaxEntries(256),
 		engine.WithWALStore(follFS, wal.WithPerShardLSN(true)),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("recover follower after crash: %v", err)
@@ -4672,12 +3963,10 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 			engine.WithShardID(1),
 			engine.WithArenaBytes(4<<20),
 			engine.WithMaxRuns(128),
-			engine.WithAuxMaxEntries(256),
 			engine.WithWALStore(fs, wal.WithPerShardLSN(true)),
 			engine.WithReplicationHook(hook),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("new engine: %v", err)
@@ -4744,12 +4033,10 @@ func TestFinishWAL_LocalSyncReplicationHookAndPlainHookOrdering(t *testing.T) {
 			engine.WithShardID(1),
 			engine.WithArenaBytes(4<<20),
 			engine.WithMaxRuns(128),
-			engine.WithAuxMaxEntries(256),
 			engine.WithWALStore(fs, wal.WithPerShardLSN(true)),
 			engine.WithReplicationHook(hook),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("new engine: %v", err)
@@ -4796,7 +4083,6 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9601)), wal.WithPerShardLSN(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 			if err := waitWAL(); err != nil {
@@ -4807,7 +4093,6 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new p1: %v", err)
@@ -4843,13 +4128,10 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(folWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
 		engine.WithColdStore(folColdFS, cold.WithSyncIO(true)),
-		engine.WithAuxSpillAge(time.Second),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new fol: %v", err)
@@ -4880,15 +4162,11 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		t.Fatalf("Exists(run3) = (%v, %v), want (false, nil)", ex, err)
 	}
 
-	// CheckpointLSN and ReclaimWAL must never advance past AppliedLSN (1), and
-	// SpillAux must never touch uncommitted run2/run3.
+	// CheckpointLSN and ReclaimWAL must never advance past AppliedLSN (1).
 	if cp := fol.CheckpointLSN(); cp > 2 {
 		t.Fatalf("fol.CheckpointLSN() = %d, must be <= 2 while AppliedLSN==1", cp)
 	}
 	clk.Advance(5 * time.Second)
-	if _, _, err := fol.SpillAux(); err != nil {
-		t.Fatalf("fol.SpillAux: %v", err)
-	}
 	if _, err := fol.ReclaimWAL(0); err != nil {
 		t.Fatalf("fol.ReclaimWAL: %v", err)
 	}
@@ -4921,7 +4199,6 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(p2WALFS, wal.WithPerShardLSN(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 			if err := waitWAL(); err != nil {
@@ -4932,7 +4209,6 @@ func TestEngineDeferredFollowerApplyAndWALOnlyTruncation(t *testing.T) {
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new p2: %v", err)
@@ -5046,7 +4322,6 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(pWALFS, wal.WithPerShardLSN(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 			if err := waitWAL(); err != nil {
@@ -5057,7 +4332,6 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -5070,7 +4344,6 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 	run6 := makeRepRunID(9706)
 	run7 := makeRepRunID(9707)
 	run8 := makeRepRunID(9708)
-	claimMD := repClaimSpec{ID: run1}
 
 	if _, err := extCreate(ctx, prim, makeRepCreateState(run1, "idem-k1")); err != nil {
 		t.Fatalf("prim Create run1: %v", err)
@@ -5084,9 +4357,8 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		t.Fatalf("prim Delete run2: %v", err)
 	}
 	prim.SetCommittedLSN(3)
-	claim, err := extClaim(ctx, prim, claimMD)
-	if err != nil || !claim.Claimed() {
-		t.Fatalf("prim ClaimFinalization: claimed=%v err=%v", claim.Claimed(), err)
+	if _, err := extAppendItem(ctx, prim, run1, "step-0", []byte(`{"pre":true}`), 0); err != nil {
+		t.Fatalf("prim SaveStep run1 step-0: %v", err)
 	}
 	prim.SetCommittedLSN(4)
 	if _, err := extAppendItem(ctx, prim, run1, "step-1", []byte(`{"ok":true}`), 0); err != nil {
@@ -5120,13 +4392,10 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 			engine.WithShardID(1),
 			engine.WithArenaBytes(4<<20),
 			engine.WithMaxRuns(256),
-			engine.WithAuxMaxEntries(512),
 			engine.WithWALStore(folWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(4096)),
 			engine.WithColdStore(folColdFS, cold.WithSyncIO(true)),
-			engine.WithAuxSpillAge(time.Hour),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open follower: %v", err)
@@ -5208,28 +4477,17 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 		}
 	}
 
-	// Verify live idempotency key "idem-k1" survived.
-	dup1 := makeRepRunID(9791)
-	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup1, "idem-k1")); !errors.Is(err, statestore.ErrAlreadyExists) {
-		t.Fatalf("reopened Create dup idem-k1 = %v, want ErrIdentifierExists", err)
+	// Verify run1 duplicate RunID returns ErrAlreadyExists.
+	if _, err := extCreate(ctx, reopened, makeRepCreateState(run1, "idem-k1")); !errors.Is(err, statestore.ErrAlreadyExists) {
+		t.Fatalf("reopened Create dup run1 = %v, want ErrAlreadyExists", err)
 	}
 
-	// Verify idempotency tombstone "idem-k2" survived.
-	dup2 := makeRepRunID(9792)
-	if _, err := extCreate(ctx, reopened, makeRepCreateState(dup2, "idem-k2")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("reopened Create tombstoned idem-k2 = %v, want ErrIdentifierTombstone", err)
+	// Verify deleted run2 tombstone survived in RunIndex.
+	if _, err := extCreate(ctx, reopened, makeRepCreateState(run2, "idem-k2")); !errors.Is(err, statestore.ErrTombstoned) {
+		t.Fatalf("reopened Create tombstoned run2 = %v, want ErrTombstoned", err)
 	}
 
-	// Verify active finalization claim survived.
-	claim2, err := extClaim(ctx, reopened, claimMD)
-	if err != nil {
-		t.Fatalf("reopened ClaimFinalization: %v", err)
-	}
-	if claim2.Claimed() {
-		t.Fatalf("reopened ClaimFinalization unexpectedly succeeded; committed claim at LSN 4 was lost")
-	}
-
-	// Verify that even without a cold store or auxSpill, TruncateUnappliedSuffix
+	// Verify that even without a cold store, TruncateUnappliedSuffix
 	// succeeds using RecShardTruncate, preserves committed runs <= anchorLSN,
 	// and discards uncommitted runs > anchorLSN across crash & reopen.
 	walOnlyFS := sim.NewSimFS(sim.NewRand(9709))
@@ -5240,11 +4498,9 @@ func TestTruncateUnappliedSuffixFlushesCommittedPrefixBeforeCrash(t *testing.T) 
 			engine.WithShardID(1),
 			engine.WithArenaBytes(4<<20),
 			engine.WithMaxRuns(64),
-			engine.WithAuxMaxEntries(128),
 			engine.WithWALStore(walOnlyFS, wal.WithPerShardLSN(true)),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("open walOnlyFol: %v", err)
@@ -5395,7 +4651,6 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					engine.WithShardID(1),
 					engine.WithArenaBytes(16<<20),
 					engine.WithMaxRuns(64),
-					engine.WithAuxMaxEntries(128),
 					engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 					engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 						if err := waitWAL(); err != nil {
@@ -5414,7 +4669,6 @@ func TestSaveDeferAndSaveRejectedDeferDupWaitForCommit(t *testing.T) {
 					}),
 
 					engine.WithKeyTTL(24*time.Hour),
-					engine.WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("new eng: %v", err)
@@ -5541,7 +4795,6 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(pWALFS, wal.WithPerShardLSN(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 			if err := waitWAL(); err != nil {
@@ -5552,7 +4805,6 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -5582,13 +4834,11 @@ func TestPendingReplicatedCapsAppliedAndCheckpointAcrossTermBarrierAndReclaim(t 
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(fWALFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		engine.WithColdStore(fColdFS, cold.WithSyncIO(true)),
 		engine.WithCommitTracking(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new follower: %v", err)
@@ -5749,13 +4999,11 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		engine.WithShardID(1),
 		engine.WithArenaBytes(8<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -5898,12 +5146,10 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 			engine.WithShardID(1),
 			engine.WithArenaBytes(8<<20),
 			engine.WithMaxRuns(256),
-			engine.WithAuxMaxEntries(512),
 			engine.WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 			engine.WithColdStore(follColdFS, cold.WithSyncIO(true)),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if fErr != nil {
 			t.Fatalf("new follower: %v", fErr)

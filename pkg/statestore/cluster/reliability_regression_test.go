@@ -1838,7 +1838,6 @@ func TestHigherTermBatchCancelsInFlightPromotion(t *testing.T) {
 		engine.WithSharedWAL(wc),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()
@@ -1937,7 +1936,6 @@ func TestWaitCommittedFailsClosedWithoutReplicator(t *testing.T) {
 		engine.WithArenaBytes(1<<20),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()
@@ -2316,7 +2314,6 @@ func TestReplicaStopCancelsInFlightTombstoneReemit(t *testing.T) {
 		engine.WithSharedWAL(wc),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()

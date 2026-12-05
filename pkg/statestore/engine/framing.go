@@ -1412,17 +1412,6 @@ func encodeMetaAuxInto(dst []byte, body []byte, keys metaAuxKeys) ([]byte, error
 	return buf, nil
 }
 
-// patchMetaAuxIdemExpiresAt updates the fixed-offset IdemExpiresAtMS field in
-// place without changing the encoded MetaAux byte length. Returns false if the
-// buffer does not have metaAuxBitIdemExpiresAt set.
-func patchMetaAuxIdemExpiresAt(buf []byte, expMS int64) bool {
-	if len(buf) < metaAuxHeaderSize+8 || buf[0] != metaAuxVersion || buf[1]&metaAuxBitIdemExpiresAt == 0 {
-		return false
-	}
-	binary.LittleEndian.PutUint64(buf[metaAuxHeaderSize:metaAuxHeaderSize+8], uint64(expMS))
-	return true
-}
-
 // extractMetaAuxKeys parses the leading key section of MetaAux. It accepts
 // either the full MetaAux buffer or a prefix slice containing at least
 // metaAuxHeaderSize + keySectionLen bytes (e.g., chunk 0 of a multi-chunk blob).

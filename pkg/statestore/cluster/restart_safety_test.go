@@ -45,7 +45,6 @@ func primaryRunRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(8100)), wal.WithPerShardLSN(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 			if err := waitWAL(); err != nil {
@@ -56,7 +55,6 @@ func primaryRunRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = prim.Close() }()
@@ -83,14 +81,12 @@ func openFollowerEngine(t *testing.T, clk *sim.SimClock, walFS, coldFS *sim.SimF
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	return eng

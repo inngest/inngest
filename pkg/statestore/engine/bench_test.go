@@ -67,7 +67,6 @@ func TestOffHeapGCProof(t *testing.T) {
 			WithArenaBytes(192<<20),
 			WithMaxRuns(16384),
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -145,11 +144,8 @@ func TestOffHeapGCProof(t *testing.T) {
 			WithClock(clock),
 			WithArenaBytes(32<<20),
 			WithMaxRuns(16384),
-			WithMaxIdemEntries(131072),
-			WithMaxClaimEntries(131072),
 			WithTombstoneTTL(time.Second),
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -167,9 +163,6 @@ func TestOffHeapGCProof(t *testing.T) {
 			key := fmt.Sprintf("warm-%d", i)
 			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, key, evt)); err != nil {
 				t.Fatalf("warmup Create %d: %v", i, err)
-			}
-			if _, err := eng.AcquireLease(ctx, testClaimKey128(acct, fn, id, key)); err != nil {
-				t.Fatalf("warmup AcquireLease %d: %v", i, err)
 			}
 			if err := engDelete(ctx, eng, id); err != nil {
 				t.Fatalf("warmup Delete %d: %v", i, err)
@@ -193,10 +186,6 @@ func TestOffHeapGCProof(t *testing.T) {
 			}
 			if _, err := eng.CreateRecord(ctx, makeBenchCreateReq(id, acct, fn, idemKey, evt)); err != nil {
 				t.Fatalf("Create %d: %v", i, err)
-			}
-			lease, err := eng.AcquireLease(ctx, testClaimKey128(acct, fn, id, idemKey))
-			if err != nil || !lease.Acquired {
-				t.Fatalf("AcquireLease %d = (%v, %v), want (true, nil)", i, lease.Acquired, err)
 			}
 			if err := engDelete(ctx, eng, id); err != nil {
 				t.Fatalf("Delete %d: %v", i, err)
@@ -235,7 +224,6 @@ func makeBenchEngine(b *testing.B) (*Engine, *sim.SimClock, *sim.Rand) {
 		WithMaxRuns(131072),
 		WithPreFault(true),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)
@@ -499,7 +487,6 @@ func makeParallelBenchEngine(b *testing.B) (*Engine, *atomicBenchClock) {
 		WithTombstoneTTL(time.Second),
 		WithPreFault(true),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		b.Fatalf("New: %v", err)

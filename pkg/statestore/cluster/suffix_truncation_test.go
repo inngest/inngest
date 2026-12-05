@@ -539,14 +539,11 @@ func TestPostRestartDivergedSuffixTruncatedCleanly(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(1024),
-		engine.WithAuxMaxEntries(2048),
 		engine.WithColdStore(savedColdFS, cold.WithSyncIO(true)),
-		engine.WithAuxSpillStore(savedAuxFS),
 		engine.WithSharedWAL(wcRestart),
 		engine.WithReclaimHookWithLSN(recRestart.Hook),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	repRestart, err := cluster.NewReplica(cluster.ReplicaConfig{

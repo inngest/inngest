@@ -1590,7 +1590,6 @@ func TestKVGetLargeValueShortCircuitsControlLaneBeforeEncode(t *testing.T) {
 			engine.WithArenaBytes(2 << 20),
 			engine.WithMaxOverflowBytes(4 << 20),
 			engine.WithMaxRuns(64),
-			engine.WithAuxMaxEntries(128),
 		},
 	})
 	if err != nil {

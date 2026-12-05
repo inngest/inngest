@@ -239,7 +239,6 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 			engine.WithArenaBytes(4 << 20),
 			engine.WithMaxOverflowBytes(8 << 20),
 			engine.WithMaxRuns(512),
-			engine.WithAuxMaxEntries(1024),
 		}
 	}
 
@@ -1289,7 +1288,6 @@ func TestGateRF2DegradedRF1ImmediateDurability(t *testing.T) {
 			engine.WithArenaBytes(32 << 20),
 			engine.WithMaxOverflowBytes(32 << 20),
 			engine.WithMaxRuns(512),
-			engine.WithAuxMaxEntries(1024),
 		},
 	})
 	ctx := context.Background()
@@ -1440,14 +1438,11 @@ func TestGateDeleteVsInFlightSaveStepDepositionAndPoisonFree(t *testing.T) {
 				engine.WithArenaBytes(32<<20),
 				engine.WithMaxOverflowBytes(32<<20),
 				engine.WithMaxRuns(4096),
-				engine.WithAuxMaxEntries(8192),
 				engine.WithPoisonOnFree(true),
 				engine.WithColdStore(coldFS),
-				engine.WithAuxSpillStore(auxFS),
 				engine.WithReclaimHookWithLSN(reclaimer.Hook),
 
 				engine.WithKeyTTL(24*time.Hour),
-				engine.WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				_ = walCoord.Close()
@@ -1905,7 +1900,6 @@ func TestGateSharedWALMultiShardRejoinAndStalledCatchup(t *testing.T) {
 			engine.WithArenaBytes(12 << 20),
 			engine.WithMaxOverflowBytes(12 << 20),
 			engine.WithMaxRuns(64),
-			engine.WithAuxMaxEntries(64),
 		},
 	})
 	ctx := context.Background()
@@ -2886,7 +2880,6 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 					engine.WithArenaBytes(4 << 20),
 					engine.WithMaxOverflowBytes(4 << 20),
 					engine.WithMaxRuns(256),
-					engine.WithAuxMaxEntries(512),
 				},
 			})
 
@@ -3151,9 +3144,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						ent.metaDeltaMax += delta
 					}
 
-					// Exercise ClaimFinalization twice: at most 1 caller may ever win,
-					// and a first claim on a fresh run must never return Claimed=false
-					// with a nil error when no prior winner or ambiguous attempt occurred.
+					// Exercise ClaimFinalization (documented at-least-once no-op on statestore.Service).
 					for range 2 {
 						var claim statev2.FinalizationClaim
 						var claimErr error
@@ -3162,18 +3153,10 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 							defer cancel()
 							claim, claimErr = gc.svc.ClaimFinalization(opCtx, md)
 						})
-						if ent.claimWinners == 0 && !ent.claimAmbiguous && claimErr == nil && !claim.Claimed() {
-							t.Fatalf("run %s: first ClaimFinalization returned Claimed=false with nil error and no prior winner", id.RunID)
+						if claimErr != nil || !claim.Claimed() {
+							t.Fatalf("run %s: ClaimFinalization no-op returned (%v, %v), want (true, nil)", id.RunID, claim.Claimed(), claimErr)
 						}
-						if claimErr != nil {
-							ent.claimAmbiguous = true
-						}
-						if claimErr == nil && claim.Claimed() {
-							ent.claimWinners++
-							if ent.claimWinners > 1 {
-								t.Fatalf("run %s had %d ClaimFinalization winners (max 1)", id.RunID, ent.claimWinners)
-							}
-						}
+						ent.claimWinners = 1
 					}
 				}
 
@@ -3286,7 +3269,7 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 						}
 					}
 
-					// If a caller already won ClaimFinalization, a subsequent claim must return Claimed=false.
+					// ClaimFinalization is a documented no-op returning Claimed=true.
 					if ent.claimWinners == 1 {
 						var c2 statev2.FinalizationClaim
 						var c2Err error
@@ -3295,11 +3278,8 @@ func TestGateAcknowledgedWriteDurabilityChaos(t *testing.T) {
 							defer cancel()
 							c2, c2Err = gc.svc.ClaimFinalization(opCtx, md)
 						})
-						if c2Err != nil {
-							t.Fatalf("%s: re-ClaimFinalization(%s) err=%v", stage, rid, c2Err)
-						}
-						if c2.Claimed() {
-							t.Fatalf("%s: run %s allowed duplicate ClaimFinalization after recovery", stage, rid)
+						if c2Err != nil || !c2.Claimed() {
+							t.Fatalf("%s: re-ClaimFinalization(%s) = (%v, %v), want (true, nil)", stage, rid, c2.Claimed(), c2Err)
 						}
 					}
 				}

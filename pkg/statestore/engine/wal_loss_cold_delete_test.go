@@ -83,42 +83,6 @@ func TestWALLostNeedsCatchupSurvivesRestarts(t *testing.T) {
 	requireNeedsCatchupMarker(t, m, false, "open after the catchup install")
 }
 
-// the aux spill store has a committed claim and the cold store has no block.
-// a normal restart keeps the claim.  when the WAL is lost, the open deletes
-// the aux segments and reports NeedsCatchup.
-func TestWALLostWithAuxOnlyNeedsCatchup(t *testing.T) {
-	ctx := context.Background()
-	seed := uint64(11200)
-	m := newFencedMarkerTestEngine(t, seed)
-	runID := makeFenceTestRunID(seed + 1)
-	claim, _, err := engAcquireLease(ctx, m.eng, makeFenceTestClaimKey(runID, ""))
-	if err != nil || !claim.Claimed() {
-		t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
-	}
-	token := m.claimToken(t, runID)
-	_, committed, _, _ := m.eng.WALState()
-	if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
-		t.Fatalf("FlushDirtyForSnapshot: %v", err)
-	}
-	if st := m.eng.cold.Stats(); st.AllocatedColdBlocks != 0 {
-		t.Fatalf("cold blocks = %d, want 0", st.AllocatedColdBlocks)
-	}
-
-	m.restart(t)
-	requireNeedsCatchupMarker(t, m, false, "open with the WAL")
-	requireAuxClaimActive(t, m.eng, runID, token, "after a restart with the WAL")
-	if err := m.eng.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	m.walFS = sim.NewSimFS(sim.NewRand(seed + 9))
-	m.eng = m.open(t, true)
-	requireNeedsCatchupMarker(t, m, true, "open after the WAL is lost")
-	if st := m.eng.auxSpill.Stats(); st.IdemSegments+st.ClaimSegments != 0 {
-		t.Fatalf("aux segments after the open = %d idem, %d claim, want 0", st.IdemSegments, st.ClaimSegments)
-	}
-}
-
 // setupSecondColdDelete makes a cold run, migrates it with a failed wait,
 // commits the Migrate with a write on another run, and flushes the migrated
 // run to cold again.  the Migrate cold delete still waits.
@@ -823,7 +787,9 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 		// Return without calling waitLocal so local WAL durability stays < delLSN.
 		return errors.New("skip local sync")
 	}))
-	_, _ = m.eng.CreateRecord(ctx, makeFenceTestCreateState(idTarget, "del-pin-recreate"))
+	recreateReq := makeFenceTestCreateState(idTarget, "del-pin-recreate")
+	recreateReq.ReplaceIfExists = true
+	_, _ = m.eng.CreateRecord(ctx, recreateReq)
 
 	// Verify Create reused the slot (run is now TierHot with ColdLoc==0, so
 	// syncMeta no longer carries coldTombPending or DeleteLSN).

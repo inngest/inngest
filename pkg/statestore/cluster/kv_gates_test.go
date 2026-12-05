@@ -1355,7 +1355,6 @@ func (sc *kvSimCluster) createAndStartNode(id, bootID string) error {
 			engine.WithArenaBytes(4 << 20),
 			engine.WithMaxOverflowBytes(8 << 20),
 			engine.WithMaxRuns(128),
-			engine.WithAuxMaxEntries(256),
 		},
 	}
 

@@ -133,9 +133,7 @@ func newTestReplicaNode(
 		engine.WithArenaBytes(arenaBytes),
 		engine.WithMaxOverflowBytes(32<<20),
 		engine.WithMaxRuns(1024),
-		engine.WithAuxMaxEntries(2048),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithAuxSpillStore(auxFS),
 		engine.WithSharedWAL(walCoord),
 		engine.WithReclaimHookWithLSN(reclaimer.Hook),
 		// the same commit tracking and start fence as Node.mountShard, so a
@@ -144,7 +142,6 @@ func newTestReplicaNode(
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		_ = walCoord.Close()
@@ -364,14 +361,6 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 				}
 				if len(sec.MailboxWaits.Waits) != 1 {
 					t.Fatalf("follower %s mailbox waits mismatch: %+v err=%v", f.id, sec.MailboxWaits, err)
-				}
-				// Finalization claim must already be held on follower.
-				c2, err := extClaim(ctx, f.eng, statev2.Metadata{ID: id1})
-				if err != nil {
-					t.Fatalf("follower %s ClaimFinalization: %v", f.id, err)
-				}
-				if c2.Claimed() {
-					t.Fatalf("follower %s should see finalization already claimed", f.id)
 				}
 				// Deleted run id2 must not exist on follower.
 				exists, err := f.eng.RecordExists(ctx, id2.RunID)

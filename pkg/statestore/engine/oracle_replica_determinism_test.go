@@ -10,9 +10,7 @@ import (
 	"io"
 	"maps"
 	"regexp"
-	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,8 +28,7 @@ var (
 	detSeedFlag   = flag.Uint64("statestore.det.seed", 0, "run only this seed of TestOracleReplicaDeterminism")
 	detOpsFlag    = flag.Int("statestore.det.ops", 0, "operations per seed of TestOracleReplicaDeterminism, 0 picks 400 to 1000")
 	detFaultsFlag = flag.Bool("statestore.det.faults", true, "inject I/O errors and crash points into the followers of TestOracleReplicaDeterminism")
-	detNoClaims   = flag.Bool("statestore.det.noclaims", false, "leave claims out of the compared state, to find other differences")
-	detTraceFlag  = flag.String("statestore.det.trace", "", "key, such as k2, or run, such as r11, whose state on every node is logged after each operation")
+	detTraceFlag  = flag.String("statestore.det.trace", "", "run, such as r11, whose state on every node is logged after each operation")
 	detSkipFlag   = flag.String("statestore.det.skip", "", "comma list of follower actions to leave out: restart, snapshot, skew, inbatch, background")
 )
 
@@ -70,8 +67,8 @@ type detNode struct {
 	skew    time.Duration
 	pinMS   int64
 
-	walFS, coldFS, auxFS *sim.SimFS
-	plan                 *faultPlan
+	walFS, coldFS *sim.SimFS
+	plan          *faultPlan
 
 	// sent is the last LSN in the WAL of a follower.  commit is the leader
 	// commit point that the follower got.
@@ -181,14 +178,13 @@ func (h *detHarness) newNode(name string, primary bool) *detNode {
 		primary: primary,
 		walFS:   sim.NewSimFS(h.rng.Derive(name + "-wal")),
 		coldFS:  sim.NewSimFS(h.rng.Derive(name + "-cold")),
-		auxFS:   sim.NewSimFS(h.rng.Derive(name + "-aux")),
 		plan:    &faultPlan{},
 	}
 }
 
 // openNode opens the engine of n the way cluster/node.go opens a run shard:
-// a WAL coordinator, a reclaim hook, commit tracking, a fenced start, a cold
-// store and an aux spill store.
+// a WAL coordinator, a reclaim hook, commit tracking, a fenced start, and a cold
+// store.
 func (h *detHarness) openNode(n *detNode) {
 	h.t.Helper()
 	n.plan.reset()
@@ -201,10 +197,6 @@ func (h *detHarness) openNode(n *detNode) {
 		h.fail("%s: wal.Open: %v", n.name, err)
 	}
 	n.coord = wal.NewNodeWALCoordinator(w, n.clk)
-	spillAge := time.Second
-	if h.long {
-		spillAge = time.Hour
-	}
 	opts := []Option{
 		WithClock(n.clk),
 		WithShardID(1),
@@ -215,13 +207,9 @@ func (h *detHarness) openNode(n *detNode) {
 		WithCommitTracking(true),
 		WithStartFenced(true),
 		WithColdStore(newFaultFS(n.coldFS, "cold", n.plan), cold.WithSyncIO(true)),
-		WithAuxSpillStore(newFaultFS(n.auxFS, "aux", n.plan)),
 		WithArenaBytes(16 << 20),
 		WithMaxRuns(512),
-		WithAuxMaxEntries(1024),
-		WithAuxSpillAge(spillAge),
 		WithKeyTTL(24 * time.Hour),
-		WithClaimTTL(2 * time.Hour),
 		WithFlushAge(time.Second),
 	}
 	if n.primary {
@@ -269,8 +257,8 @@ func (h *detHarness) rerun() string {
 	if h.ops == 0 {
 		return "rerun: go test ./pkg/statestore/engine -run " + h.t.Name()
 	}
-	return fmt.Sprintf("rerun: go test ./pkg/statestore/engine -run TestOracleReplicaDeterminism -statestore.det.seed=%d -statestore.det.ops=%d -statestore.det.faults=%v -statestore.det.noclaims=%v -statestore.det.skip=%q",
-		h.seed, h.ops, *detFaultsFlag, *detNoClaims, *detSkipFlag)
+	return fmt.Sprintf("rerun: go test ./pkg/statestore/engine -run TestOracleReplicaDeterminism -statestore.det.seed=%d -statestore.det.ops=%d -statestore.det.faults=%v -statestore.det.skip=%q",
+		h.seed, h.ops, *detFaultsFlag, *detSkipFlag)
 }
 
 func (h *detHarness) fail(format string, args ...any) {
@@ -307,9 +295,7 @@ func (h *detHarness) failDiverged(n *detNode, keys []string, msg string) {
 
 func (h *detHarness) stateAt(lsn uint64) *oracleState {
 	s := &oracleState{
-		runs:   make(map[ulid.ULID]*oracleRun),
-		idem:   make(map[string]oracleIdem),
-		claims: make(map[ulid.ULID]oracleClaim),
+		runs: make(map[ulid.ULID]*oracleRun),
 	}
 	for _, ef := range h.log {
 		if ef.lsn > lsn {
@@ -336,22 +322,6 @@ func hashOracleState(s *oracleState) uint64 {
 		for _, sk := range sortedKeys(r.steps) {
 			_, _ = fmt.Fprintf(f, "  step %s=%s\n", sk, r.steps[sk])
 		}
-	}
-	for _, k := range sortedKeys(s.idem) {
-		im := s.idem[k]
-		_, _ = fmt.Fprintf(f, "idem %s run=%s tomb=%v exp=%d\n", k, im.runID.String(), im.tomb, im.expiresAtMS)
-	}
-	claimIDs := make([]string, 0, len(s.claims))
-	claimByStr := make(map[string]oracleClaim, len(s.claims))
-	for id, c := range s.claims {
-		k := id.String()
-		claimIDs = append(claimIDs, k)
-		claimByStr[k] = c
-	}
-	sort.Strings(claimIDs)
-	for _, k := range claimIDs {
-		c := claimByStr[k]
-		_, _ = fmt.Fprintf(f, "claim %s tok=%d exp=%d rel=%v\n", k, c.token, c.expiresAtMS, c.released)
 	}
 	return f.Sum64()
 }
@@ -396,10 +366,6 @@ func (h *detHarness) newID() ulid.ULID {
 	id := h.rng.NewULID(uint64(h.clk.NowMS()))
 	h.ids = append(h.ids, id)
 	return id
-}
-
-func (h *detHarness) claimKey128(id ulid.ULID) statestore.Key128 {
-	return testClaimKey128(h.acct, h.fn, id, "")
 }
 
 // pick returns a known run, a recent one in most cases.
@@ -561,51 +527,6 @@ func (h *detHarness) clientOp() {
 			err = e.DeleteMailboxWait(ctx, id, ib, wid)
 		}
 		h.clientDone(fmt.Sprintf("Inbox(%s,%s,%s)", h.runName(id), ib, wid), err, []error{statestore.ErrNotFound}, nil)
-	case r < 740:
-		id, ok := h.pick()
-		if !ok {
-			return
-		}
-		_, _, err := engAcquireLease(ctx, e, h.claimKey128(id))
-		var (
-			token uint64
-			exp   int64
-		)
-		if len(h.opLSNs) == 1 {
-			_, tok, expMS, dErr := decodeWALClaimFinalization(h.recs[h.opLSNs[0]].Payload)
-			if dErr != nil {
-				h.fail("decode claim record: %v", dErr)
-			}
-			token, exp = tok, expMS
-		}
-		runID := id
-		h.clientDone(fmt.Sprintf("Claim(%s) token %d", h.runName(runID), token), err, nil, func(s *oracleState) {
-			s.claims[runID] = oracleClaim{
-				token:       token,
-				expiresAtMS: exp,
-			}
-		})
-	case r < 840:
-		tail := h.stateAt(h.tail)
-		var held []ulid.ULID
-		for _, id := range h.ids {
-			if _, ok := tail.claimHeld(id); ok {
-				held = append(held, id)
-			}
-		}
-		if len(held) == 0 {
-			return
-		}
-		id := held[h.rng.IntN(len(held))]
-		token, _ := tail.claimHeld(id)
-		err := e.ReleaseLease(ctx, h.claimKey128(id), token)
-		runID := id
-		h.clientDone(fmt.Sprintf("Release(%s,%d)", h.runName(runID), token), err, nil, func(s *oracleState) {
-			if c, ok := s.claims[runID]; ok && c.token == token {
-				c.released = true
-				s.claims[runID] = c
-			}
-		})
 	default:
 		tail := h.stateAt(h.tail)
 		id, ok := h.pick()
@@ -628,14 +549,6 @@ func (h *detHarness) opCreate(id ulid.ULID, key string) {
 	req.Meta.StartedAtMS = time.Unix(1_700_000_000, 0).UTC().UnixMilli()
 	h.opLSNs = h.opLSNs[:0]
 	_, err := h.P.eng.CreateRecord(h.ctx, req)
-	var idemExpMS int64
-	if len(h.opLSNs) == 1 && key != "" {
-		dec, dErr := decodeWALCreateRun(h.recs[h.opLSNs[0]].Payload)
-		if dErr != nil {
-			h.fail("decode create record: %v", dErr)
-		}
-		idemExpMS = dec.IdemExpiresAtMS
-	}
 	desc := fmt.Sprintf("Create(%s,%q)", h.runName(id), key)
 	h.clientDone(desc, err, []error{statestore.ErrAlreadyExists, statestore.ErrTombstoned}, func(s *oracleState) {
 		s.runs[id] = &oracleRun{
@@ -643,12 +556,6 @@ func (h *detHarness) opCreate(id ulid.ULID, key string) {
 			fnVer: fnVer,
 			key:   key,
 			steps: map[string]string{},
-		}
-		if key != "" {
-			s.idem[key] = oracleIdem{
-				runID:       id,
-				expiresAtMS: idemExpMS,
-			}
 		}
 	})
 }
@@ -669,27 +576,6 @@ func (h *detHarness) opSaveStep(id ulid.ULID) {
 func (h *detHarness) opDelete(id ulid.ULID) {
 	h.opLSNs = h.opLSNs[:0]
 	err := engDelete(h.ctx, h.P.eng, id)
-	var (
-		delNowMS int64
-		delExpMS int64
-	)
-	if len(h.opLSNs) == 1 {
-		dec, dErr := decodeWALDeleteRun(h.recs[h.opLSNs[0]].Payload)
-		if dErr != nil {
-			h.fail("decode delete record: %v", dErr)
-		}
-		delNowMS = dec.NowMS
-		delExpMS = dec.IdemExpiresAtMS
-		if dec.GlobalKey.Key != "" {
-			ik := explicitIdemKey(h.acct, dec.GlobalKey.Key)
-			for _, tb := range dec.Tombs {
-				if tb.Key == ik && tb.ExpiresAtMS > 0 {
-					delExpMS = tb.ExpiresAtMS
-					break
-				}
-			}
-		}
-	}
 	runID := id
 	h.clientDone(fmt.Sprintf("Delete(%s)", h.runName(runID)), err, nil, func(s *oracleState) {
 		r := s.runs[runID]
@@ -697,21 +583,6 @@ func (h *detHarness) opDelete(id ulid.ULID) {
 			return
 		}
 		r.live = false
-		if r.key == "" {
-			return
-		}
-		cur, ok := s.idem[r.key]
-		switch {
-		case ok && cur.runID == runID && delNowMS < cur.expiresAtMS:
-			cur.tomb = true
-			s.idem[r.key] = cur
-		case r.migrated && (!ok || delNowMS >= cur.expiresAtMS):
-			s.idem[r.key] = oracleIdem{
-				runID:       runID,
-				tomb:        true,
-				expiresAtMS: delExpMS,
-			}
-		}
 	})
 }
 
@@ -774,16 +645,13 @@ func (h *detHarness) background(n *detNode) (string, error) {
 	case r < 30:
 		_, err := e.FlushAgedRuns()
 		return "FlushAgedRuns", err
-	case r < 50:
+	case r < 55:
 		n1, err := e.ReclaimWAL(0)
 		if err == nil {
 			_, err = n.coord.Reclaim(0)
 		}
 		return fmt.Sprintf("ReclaimWAL=%d", n1), err
-	case r < 65:
-		i, c, err := e.SpillAux()
-		return fmt.Sprintf("SpillAux=%d,%d", i, c), err
-	case r < 77:
+	case r < 75:
 		return "FlushTombstones", e.FlushTombstones()
 	case r < 85:
 		_, err := e.DefragStep()
@@ -806,7 +674,7 @@ func (h *detHarness) armFaults(n *detNode) {
 		return
 	}
 	if h.faultRNG.IntN(2) == 0 {
-		kind := []string{"aux-write", "cold-write", "fsync", "rename"}[h.faultRNG.IntN(4)]
+		kind := []string{"cold-write", "fsync", "rename"}[h.faultRNG.IntN(3)]
 		n.plan.arm(kind, 1, 0)
 		return
 	}
@@ -938,11 +806,8 @@ func (h *detHarness) armInBatch(n *detNode) {
 		var name string
 		var err error
 		switch {
-		case which < 6:
+		case which < 7:
 			name, err = "FlushTombstones", n.eng.FlushTombstones()
-		case which < 8:
-			_, _, err = n.eng.SpillAux()
-			name = "SpillAux"
 		default:
 			_, err = n.eng.FlushAgedRuns()
 			name = "FlushAgedRuns"
@@ -976,7 +841,6 @@ func (h *detHarness) crashRestart(n *detNode, why string) {
 	h.note("%s hard crash (%s)", n.name, why)
 	h.stats["crash"]++
 	hardCrash(h.t, n.eng, n.clk.processClock, n.walFS, n.coldFS, sim.PowerLossDropAll)
-	n.auxFS.Crash(sim.PowerLossDropAll)
 	h.reopen(n, why)
 }
 
@@ -1010,9 +874,7 @@ func (h *detHarness) reopen(n *detNode, why string) {
 	if durable > n.eng.CommittedLSN() {
 		n.eng.SetCommittedLSN(durable)
 	}
-	// claims are left out here.  a read of a claim applies the parked claim
-	// operations, and that would hide a release that arrives later.
-	h.checkModel(n, durable, false, "after "+why)
+	h.checkModel(n, durable, "after "+why)
 }
 
 // snapshot replaces n with a fresh engine that installs a catchup snapshot of
@@ -1040,7 +902,6 @@ func (h *detHarness) snapshot(n *detNode) {
 	_ = n.coord.Close()
 	n.walFS = sim.NewSimFS(h.rng.Derive(fmt.Sprintf("%s-wal-%d", n.name, h.opN)))
 	n.coldFS = sim.NewSimFS(h.rng.Derive(fmt.Sprintf("%s-cold-%d", n.name, h.opN)))
-	n.auxFS = sim.NewSimFS(h.rng.Derive(fmt.Sprintf("%s-aux-%d", n.name, h.opN)))
 	h.openNode(n)
 	fresh := n.eng
 	if err := fresh.WipeColdAndAuxForInstall(); err != nil {
@@ -1071,23 +932,13 @@ func (h *detHarness) snapshot(n *detNode) {
 			h.fail("FinalizeColdBlock %s: %v", name, err)
 		}
 	}
-	for _, seg := range snap.AuxSegments {
-		name := seg.Filename
-		if err := copyFile(seg.Size, func(off int64, b []byte) (int, error) { return src.ReadAuxSegmentChunk(name, off, b) },
-			func(off int64, b []byte) error { return fresh.WriteAuxSegmentChunk(name, off, b) }); err != nil {
-			h.fail("copy aux segment %s: %v", name, err)
-		}
-		if err := fresh.FinalizeAuxSegment(name); err != nil {
-			h.fail("FinalizeAuxSegment %s: %v", name, err)
-		}
-	}
 	snap.Unpin()
 	if err := fresh.ResetFromColdSnapshot(snapRec.Term, snapLSN, snapRec.PrefixHash); err != nil {
 		h.fail("ResetFromColdSnapshot(%d): %v", snapLSN, err)
 	}
 	n.sent, n.commit = snapLSN, snapLSN
 	fresh.UnfenceFollower(h.term)
-	h.note("%s snapshot install at %d (%d cold blocks, %d aux segments), replay to %d", n.name, snapLSN, len(snap.ColdBlocks), len(snap.AuxSegments), upTo)
+	h.note("%s snapshot install at %d (%d cold blocks), replay to %d", n.name, snapLSN, len(snap.ColdBlocks), upTo)
 	h.stats["snapshot"]++
 	h.syncNode(n)
 	h.compareNode(n, "after snapshot install")
@@ -1095,8 +946,6 @@ func (h *detHarness) snapshot(n *detNode) {
 
 // detMaxSkew is the largest skew of a follower clock.
 const detMaxSkew = 10 * time.Minute
-
-var detExpRE = regexp.MustCompile(`exp=(\d+)`)
 
 // setSkew moves the wall clock of a follower.  most moves stay within 90 s
 // of the primary.  some jump up to detMaxSkew, in either direction.
@@ -1118,66 +967,8 @@ func stepHash(v []byte) string {
 	return fmt.Sprintf("%dB:%x", len(v), f.Sum64())
 }
 
-// detClaim is the claim of ck at refMS as AcquireLease sees it, with
-// its stored token and expiry.
-func detClaim(e *Engine, ck claimKey, refMS int64) string {
-	if err := e.applyCommittedClaimReleases(); err != nil {
-		return fmt.Sprintf("claim err=%v", err)
-	}
-	if ent, ok := oracleHotClaim(e, ck); ok {
-		if ent.released || refMS >= ent.expiresAtMS {
-			return "claim free"
-		}
-		return fmt.Sprintf("claim token=%d exp=%d", ent.token, ent.expiresAtMS)
-	}
-	if e.auxSpill == nil {
-		return "claim free"
-	}
-	sp, found, err := e.auxSpill.LookupClaim(ck, refMS)
-	switch {
-	case err != nil:
-		return fmt.Sprintf("claim err=%v", err)
-	case !found:
-		return "claim free"
-	}
-	return fmt.Sprintf("claim token=%d exp=%d", sp.Token, sp.ExpiresAtMS)
-}
-
-// detIdem is the stored idempotency entry of key at refMS.
-func (h *detHarness) detIdem(e *Engine, key string, refMS int64) string {
-	ik := explicitIdemKey(h.acct, key)
-	st := e.idem.stripeForKey(ik)
-	st.mu.Lock()
-	hot := st.getActiveLocked(ik, refMS)
-	var s string
-	if hot != nil {
-		s = fmt.Sprintf("run=%s tomb=%v exp=%d", h.runName(hot.runID), hot.isTombstone, hot.expiresAtMS)
-	}
-	st.mu.Unlock()
-	if s != "" {
-		return s
-	}
-	if e.auxSpill != nil {
-		sp, found, err := e.auxSpill.LookupIdem(ik, refMS)
-		if err != nil {
-			return fmt.Sprintf("err=%v", err)
-		}
-		if found {
-			return fmt.Sprintf("run=%s tomb=%v exp=%d", h.runName(sp.RunID), sp.IsTombstone, sp.ExpiresAtMS)
-		}
-	}
-	res, err := e.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, key))
-	switch {
-	case err != nil:
-		return fmt.Sprintf("err=%v", err)
-	case res.Status == statestore.TTLKeyNotFound:
-		return "none"
-	}
-	return fmt.Sprintf("run=%s tomb=%v exp=?", h.runName(res.Value), res.Status == statestore.TTLKeyTombstone)
-}
-
-// dump returns the committed state of n at refMS, one block for each run and
-// each key.  every node is read at the same reference time.
+// dump returns the committed state of n at refMS, one block for each run.
+// every node is read at the same reference time.
 func (h *detHarness) dump(n *detNode, refMS int64) ([]string, map[string]string) {
 	e := n.eng
 	if _, d, _, _ := e.WALState(); e.CommittedLSN() < e.AppliedLSN() || e.CommittedLSN() < d {
@@ -1197,9 +988,6 @@ func (h *detHarness) dump(n *detNode, refMS int64) ([]string, map[string]string)
 		var b strings.Builder
 		live, err := e.RecordExists(ctx, id)
 		fmt.Fprintf(&b, "exists=%v err=%v", live, err)
-		if !*detNoClaims {
-			fmt.Fprintf(&b, "; %s", detClaim(e, claimKey(h.claimKey128(id)), refMS))
-		}
 		if live {
 			md, _, err := engLoadMeta(ctx, e, id)
 			fmt.Fprintf(&b, "; md body=%q rv=%d fl=%d start=%d msz=%d err=%v", string(md.Body),
@@ -1231,11 +1019,6 @@ func (h *detHarness) dump(n *detNode, refMS int64) ([]string, map[string]string)
 			fmt.Fprintf(&b, "; events=%d err=%v", len(evs), err)
 		}
 		blocks[name] = b.String()
-	}
-	for _, k := range h.keys {
-		name := "key " + k
-		order = append(order, name)
-		blocks[name] = h.detIdem(e, k, refMS)
 	}
 	return order, blocks
 }
@@ -1276,24 +1059,9 @@ func (h *detHarness) compareDump(n *detNode, where string, refMS int64, pOrder [
 	}
 	for _, k := range pOrder {
 		if pBlocks[k] != blocks[k] {
-			var detail string
-			for i, id := range h.ids {
-				if k == fmt.Sprintf("r%d", i) {
-					ck := claimKey(h.claimKey128(id))
-					h.P.pinMS, n.pinMS = refMS, refMS
-					detail = fmt.Sprintf("\n  claim detail: primary %s\n  claim detail: %s %s", claimDebug(h.P.eng, ck), n.name, claimDebug(n.eng, ck))
-					h.P.pinMS, n.pinMS = 0, 0
-				}
-			}
-			for _, m := range detExpRE.FindAllStringSubmatch(pBlocks[k]+" "+blocks[k], -1) {
-				if exp, _ := strconv.ParseInt(m[1], 10, 64); exp > refMS && exp <= refMS+detMaxSkew.Milliseconds() {
-					detail += "\n  the entry expires within the largest follower skew of the reference time, so a follower clock decided it"
-					break
-				}
-			}
 			h.failDiverged(n, []string{strings.TrimPrefix(k, "key ")}, fmt.Sprintf(
-				"%s: %s differs from the primary at lsn %d, reference time %d (skew %v)\nfirst diverging key: %s\n  primary: %s\n  %s: %s%s",
-				where, n.name, h.tail, refMS, n.skew, k, pBlocks[k], n.name, blocks[k], detail))
+				"%s: %s differs from the primary at lsn %d, reference time %d (skew %v)\nfirst diverging key: %s\n  primary: %s\n  %s: %s",
+				where, n.name, h.tail, refMS, n.skew, k, pBlocks[k], n.name, blocks[k]))
 		}
 	}
 	h.fail("%s: %s differs from the primary, but no block differs", where, n.name)
@@ -1307,7 +1075,7 @@ func (h *detHarness) checkpoint(where string) {
 		h.syncNode(n)
 	}
 	refMS := h.clk.NowMS()
-	h.checkModel(h.P, h.tail, true, where)
+	h.checkModel(h.P, h.tail, where)
 	pOrder, pBlocks := h.dump(h.P, refMS)
 	for _, n := range h.F {
 		h.compareDump(n, where, refMS, pOrder, pBlocks)
@@ -1315,9 +1083,8 @@ func (h *detHarness) checkpoint(where string) {
 	h.stats["checkpoint"]++
 }
 
-// checkModel compares the runs, steps, idempotency keys and, with claims,
-// the claims of n with the model at lsn using exact WAL-recorded expiries.
-func (h *detHarness) checkModel(n *detNode, lsn uint64, claims bool, where string) {
+// checkModel compares the runs and steps of n with the model at lsn.
+func (h *detHarness) checkModel(n *detNode, lsn uint64, where string) {
 	h.t.Helper()
 	want := h.stateAt(lsn)
 	if wantHash, recorded := h.prefixHash[lsn]; recorded {
@@ -1362,38 +1129,6 @@ func (h *detHarness) checkModel(n *detNode, lsn uint64, claims bool, where strin
 					where, n.name, name, stepSummary(got), err, stepSummary(w.steps), lsn))
 			}
 		}
-		if !claims || *detNoClaims {
-			continue
-		}
-		ck := claimKey(h.claimKey128(id))
-		got := detClaim(e, ck, refMS)
-		wantClaim := "claim free"
-		if c, ok := want.claims[id]; ok && !c.released && refMS < c.expiresAtMS {
-			wantClaim = fmt.Sprintf("claim token=%d exp=%d", c.token, c.expiresAtMS)
-		}
-		if got != wantClaim {
-			h.failDiverged(n, []string{name}, fmt.Sprintf("%s: %s %s %s, model %s at lsn %d (%s)", where, n.name, name, got, wantClaim, lsn, claimDebug(e, ck)))
-		}
-	}
-	for _, k := range h.keys {
-		w, ok := want.idem[k]
-		wantLive := ok && refMS < w.expiresAtMS
-		res, err := e.LookupLocalKey(ctx, testKey128Explicit(h.acct, k))
-		present := res.Status != statestore.TTLKeyNotFound
-		isTomb := res.Status == statestore.TTLKeyTombstone
-		switch {
-		case err != nil:
-			h.failDiverged(n, []string{k}, fmt.Sprintf("%s: %s key %s: %v", where, n.name, k, err))
-		case !present && wantLive:
-			h.failDiverged(n, []string{k, h.runName(w.runID)}, fmt.Sprintf("%s: %s key %s missing, model %s tomb=%v exp=%d at lsn %d (ref %d, idem spill watermark %d)",
-				where, n.name, k, h.runName(w.runID), w.tomb, w.expiresAtMS, lsn, refMS, e.auxSpill.IdemWatermarkExpMS()))
-		case present && !wantLive:
-			h.failDiverged(n, []string{k, h.runName(res.Value)}, fmt.Sprintf("%s: %s key %s is %s tomb=%v, model has none at lsn %d (ref %d)",
-				where, n.name, k, h.runName(res.Value), isTomb, lsn, refMS))
-		case present && (res.Value != w.runID || isTomb != w.tomb):
-			h.failDiverged(n, []string{k, h.runName(res.Value), h.runName(w.runID)}, fmt.Sprintf("%s: %s key %s is %s tomb=%v, model %s tomb=%v at lsn %d", where, n.name, k,
-				h.runName(res.Value), isTomb, h.runName(w.runID), w.tomb, lsn))
-		}
 	}
 	h.stats["model"]++
 }
@@ -1430,12 +1165,9 @@ func (h *detHarness) trace() {
 		for i, id := range h.ids {
 			if fmt.Sprintf("r%d", i) == *detTraceFlag {
 				ent, _ := n.eng.IndexLookup(id)
-				h.note("trace %s %s: tier=%d gen=%d maxTombGen=%d %s", n.name, *detTraceFlag, ent.TierState, ent.Generation,
-					n.eng.cold.MaxTombstoneGen(id), detClaim(n.eng, claimKey(h.claimKey128(id)), refMS))
+				h.note("trace %s %s: tier=%d gen=%d maxTombGen=%d", n.name, *detTraceFlag, ent.TierState, ent.Generation,
+					n.eng.cold.MaxTombstoneGen(id))
 			}
-		}
-		if slices.Contains(h.keys, *detTraceFlag) {
-			h.note("trace %s %s: %s", n.name, *detTraceFlag, h.detIdem(n.eng, *detTraceFlag, refMS))
 		}
 		n.pinMS = 0
 	}

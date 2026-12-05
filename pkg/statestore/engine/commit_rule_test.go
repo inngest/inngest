@@ -23,7 +23,6 @@ func commitRuleRecords(t *testing.T, clk *sim.SimClock, id repID) []wal.Record {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(4100)), wal.WithPerShardLSN(true)),
 		engine.WithMutationObserver(func(rec wal.Record, waitWAL func() error) error {
 			if err := waitWAL(); err != nil {
@@ -34,7 +33,6 @@ func commitRuleRecords(t *testing.T, clk *sim.SimClock, id repID) []wal.Record {
 		}),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new primary: %v", err)
@@ -68,14 +66,12 @@ func openCommitRuleFollower(t *testing.T, clk *sim.SimClock, walFS, coldFS *sim.
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("open follower: %v", err)

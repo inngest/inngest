@@ -22,12 +22,10 @@ func TestWritePermitFollowerRefusesClientWrites(t *testing.T) {
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithWALStore(sim.NewSimFS(sim.NewRand(9481)), wal.WithPerShardLSN(true)),
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("new engine: %v", err)

@@ -913,70 +913,28 @@ func (c *Client) DeleteRecord(ctx context.Context, req statestore.DeleteRecordRe
 	return outErr
 }
 
-// LookupKey queries the authoritative IdemShard (when configured) for ref or
-// falls back to the RunShard specified in fallback to return any active TTL
-// key entry or tombstone.
-func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, fallback *statestore.LocalKeyFallback) (statestore.TTLKeyResult, error) {
+// LookupKey queries the authoritative IdemShard (when configured) for ref to
+// return any active TTL key entry or tombstone.
+func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, _ *statestore.LocalKeyFallback) (statestore.TTLKeyResult, error) {
+	if ref.Key == "" {
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+	}
 	tbl, err := c.ensureTable(ctx)
 	if err != nil {
 		return statestore.TTLKeyResult{}, err
 	}
-
-	if ref.Key != "" && len(tbl.IdemShardIDs) > 0 {
-		var resp IdemClaimResp
-		_, err := c.routeAndCall(
-			ctx,
-			c.routeIdemFunc(ref.Namespace, ref.Key),
-			MsgIdemLookup,
-			func(_ []byte, hdr ClientHeader) ([]byte, error) {
-				return EncodeIdemLookupReq(IdemLookupReq{
-					Header:    hdr,
-					Namespace: ref.Namespace,
-					Key:       ref.Key,
-				}), nil
-			},
-			false,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeIdemClaimResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
-		)
-		if err != nil {
-			return statestore.TTLKeyResult{}, err
-		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return statestore.TTLKeyResult{}, wErr
-		}
-		switch resp.Status {
-		case IdemClaimExists:
-			return statestore.TTLKeyResult{Status: statestore.TTLKeyExists, Value: resp.RunID}, nil
-		case IdemClaimTombstone:
-			return statestore.TTLKeyResult{Status: statestore.TTLKeyTombstone, Value: resp.RunID}, nil
-		case IdemClaimNotFound:
-			if fallback == nil || fallback.RouteID == (ulid.ULID{}) {
-				return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
-			}
-		}
-	}
-
-	if fallback == nil || fallback.RouteID == (ulid.ULID{}) {
+	if len(tbl.IdemShardIDs) == 0 {
 		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
 	}
 
 	var resp IdemClaimResp
 	_, err = c.routeAndCall(
 		ctx,
-		c.routeRunFunc(fallback.RouteID),
+		c.routeIdemFunc(ref.Namespace, ref.Key),
 		MsgIdemLookup,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeIdemLookupReq(IdemLookupReq{
 				Header:    hdr,
-				RouteID:   fallback.RouteID,
-				LocalKey:  fallback.Key,
 				Namespace: ref.Namespace,
 				Key:       ref.Key,
 			}), nil
@@ -997,10 +955,14 @@ func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, fal
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
 		return statestore.TTLKeyResult{}, wErr
 	}
-	return statestore.TTLKeyResult{
-		Status: statestore.TTLKeyStatus(resp.Status),
-		Value:  resp.RunID,
-	}, nil
+	switch resp.Status {
+	case IdemClaimExists:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyExists, Value: resp.RunID}, nil
+	case IdemClaimTombstone:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyTombstone, Value: resp.RunID}, nil
+	default:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+	}
 }
 
 // --- SubRecord operations ---
@@ -1161,80 +1123,17 @@ func (c *Client) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 
 // --- Fencing Lease operations ---
 
-// AcquireLease acquires a first-writer-wins fencing lease for key on the shard
-// owning routeID. The lease survives record Delete until released or expired.
-func (c *Client) AcquireLease(ctx context.Context, routeID ulid.ULID, key statestore.Key128) (statestore.Lease, error) {
-	var resp FinalizationClaimResp
-	_, err := c.routeAndCallWithPolicy(
-		ctx,
-		c.routeRunFunc(routeID),
-		MsgFinalizationClaim,
-		func(_ []byte, hdr ClientHeader) ([]byte, error) {
-			return EncodeFinalizationClaimReq(FinalizationClaimReq{
-				Header:  hdr,
-				SubOp:   FinalizationClaimAcquire,
-				RouteID: routeID,
-				Key:     key,
-			})
-		},
-		false,
-		false,
-		func(b []byte) (error, error) {
-			var decErr error
-			resp, decErr = DecodeFinalizationClaimResp(b)
-			if decErr != nil {
-				return nil, decErr
-			}
-			return DecodeWireError(resp.Err), nil
-		},
-	)
-	if err != nil {
-		return statestore.Lease{}, err
-	}
-	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return statestore.Lease{}, wErr
-	}
-	return statestore.Lease{
-		Token:       resp.HandleID,
-		Acquired:    resp.Claimed,
-		ExpiresAtMS: resp.ExpiresAtMS,
-	}, nil
+// AcquireLease is a documented no-op retained for executor compatibility.
+// Finalization is at-least-once and durable per-run claim leases
+// (claimStore/auxSpill) were removed from the Run engine to eliminate off-heap
+// memory bloat and WAL checkpoint complexity.
+func (c *Client) AcquireLease(_ context.Context, _ ulid.ULID, _ statestore.Key128) (statestore.Lease, error) {
+	return statestore.Lease{Acquired: true}, nil
 }
 
-// ReleaseLease durably releases the fencing lease identified by (routeID, key)
-// if its active fencing token matches token.
-func (c *Client) ReleaseLease(ctx context.Context, routeID ulid.ULID, key statestore.Key128, token uint64) error {
-	if token == 0 {
-		return nil
-	}
-	var resp FinalizationClaimResp
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(routeID),
-		MsgFinalizationClaim,
-		func(_ []byte, hdr ClientHeader) ([]byte, error) {
-			return EncodeFinalizationClaimReq(FinalizationClaimReq{
-				Header:   hdr,
-				SubOp:    FinalizationClaimRelease,
-				RouteID:  routeID,
-				Key:      key,
-				HandleID: token,
-			})
-		},
-		false,
-		func(b []byte) (error, error) {
-			var decErr error
-			resp, decErr = DecodeFinalizationClaimResp(b)
-			if decErr != nil {
-				return nil, decErr
-			}
-			return DecodeWireError(resp.Err), nil
-		},
-	)
-	if err != nil {
-		return err
-	}
-	return DecodeWireError(resp.Err)
+// ReleaseLease is a documented no-op paired with AcquireLease.
+func (c *Client) ReleaseLease(_ context.Context, _ ulid.ULID, _ statestore.Key128, _ uint64) error {
+	return nil
 }
 
 // --- Live Admin RPCs ---

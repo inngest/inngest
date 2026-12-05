@@ -28,7 +28,6 @@ func TestEngineLargeRunAndSpannedStepConservation(t *testing.T) {
 		WithPoisonOnFree(true),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -144,10 +143,10 @@ func TestEngineLargeRunAndSpannedStepConservation(t *testing.T) {
 	}
 }
 
-func TestEnginePhantomIdempotencyRecoveryAndCRCDetection(t *testing.T) {
+func TestEngineStepFrameCRCDetection(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(555)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -157,18 +156,13 @@ func TestEnginePhantomIdempotencyRecoveryAndCRCDetection(t *testing.T) {
 	acct := rng.NewUUID()
 	fn := rng.NewUUID()
 
-	phantomRunID := rng.NewULID(uint64(clock.NowMS()))
-	eng.idem.seedClaim(acct, "phantom-k", phantomRunID, clock.NowMS())
-
-	// Create with a different RunID and the same idempotency key must recover
-	// by creating under phantomRunID and succeeding.
-	callerRunID := rng.NewULID(uint64(clock.NowMS()))
-	sec, err := eng.CreateRecord(ctx, testCreateReqFor(callerRunID, acct, fn, "phantom-k", []byte(`{"name":"evt"}`)))
+	runID := rng.NewULID(uint64(clock.NowMS()))
+	sec, err := eng.CreateRecord(ctx, testCreateReqFor(runID, acct, fn, "crc-k", []byte(`{"name":"evt"}`)))
 	if err != nil {
-		t.Fatalf("CreateRecord phantom recovery err = %v, want nil", err)
+		t.Fatalf("CreateRecord err = %v, want nil", err)
 	}
-	if sec.Meta.ID != phantomRunID {
-		t.Fatalf("recovered RunID = %v, want %v", sec.Meta.ID, phantomRunID)
+	if sec.Meta.ID != runID {
+		t.Fatalf("RunID = %v, want %v", sec.Meta.ID, runID)
 	}
 
 	// Verify CRC32C detects bit-rot in BOTH an inline step frame (HeadChunk)
@@ -177,7 +171,7 @@ func TestEnginePhantomIdempotencyRecoveryAndCRCDetection(t *testing.T) {
 	if _, err := engAppendItem(ctx, eng, recoveredID, "crc-step", []byte(`{"v":123}`), 0); err != nil {
 		t.Fatalf("AppendItem: %v", err)
 	}
-	ent, ok := eng.IndexLookup(phantomRunID)
+	ent, ok := eng.IndexLookup(runID)
 	if !ok {
 		t.Fatalf("IndexLookup missing")
 	}
@@ -227,7 +221,6 @@ func TestEngineConcurrentStressRace(t *testing.T) {
 		WithPoisonOnFree(true),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -295,13 +288,6 @@ func TestEngineConcurrentStressRace(t *testing.T) {
 				_, _ = engLoadAll(ctx, eng, sh)
 				_ = eng.UpdateRecordMeta(ctx, sh, testMetaPatch(2, time.Time{}, false, true))
 
-				claim, err := engClaim(ctx, eng, testClaimKey128(acct, fn, id, ""))
-				if err != nil {
-					errCh <- fmt.Errorf("AcquireLease: %w", err)
-					return
-				}
-				_ = claim.Release(ctx)
-
 				if err := engDelete(ctx, eng, id); err != nil {
 					errCh <- fmt.Errorf("DeleteRecord: %w", err)
 					return
@@ -343,7 +329,6 @@ func TestEngineConcurrentCloseLifecycleSafety(t *testing.T) {
 			}),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -473,7 +458,6 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 			WithPoisonOnFree(true),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -580,7 +564,6 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 			WithPoisonOnFree(true),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -642,7 +625,6 @@ func TestEngineOOMAtomicityAndInPlacePendingCompaction(t *testing.T) {
 			WithPoisonOnFree(true),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -695,7 +677,6 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 		WithPoisonOnFree(true),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -710,7 +691,6 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 	const rounds = 150
 	for r := 0; r < rounds; r++ {
 		idemKey := fmt.Sprintf("race-idem-%d", r)
-		localKey := testKey128Explicit(acct, idemKey)
 		origID := rootRng.NewULID(uint64(time.Now().UnixMilli()))
 		if _, err := eng.CreateRecord(ctx, testCreateReqFor(origID, acct, fn, idemKey, []byte(`{"name":"race/evt"}`))); err != nil {
 			t.Fatalf("round %d Create: %v", r, err)
@@ -734,15 +714,14 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 			}
 		}()
 
-		// Competing CreateRecord + LookupLocalKey goroutines with the same key.
+		// Competing CreateRecord goroutines for the same RunID must never
+		// resurrect the run once Delete tombstones its RunIndex slot.
 		for c := 0; c < creators; c++ {
-			crng := rootRng.Derive(fmt.Sprintf("r%d-c%d", r, c))
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				<-start
-				dupID := crng.NewULID(uint64(time.Now().UnixMilli()))
-				sec, err := eng.CreateRecord(ctx, testCreateReqFor(dupID, acct, fn, idemKey, []byte(`{"name":"race/dup"}`)))
+				sec, err := eng.CreateRecord(ctx, testCreateReqFor(origID, acct, fn, idemKey, []byte(`{"name":"race/dup"}`)))
 				switch {
 				case err == nil:
 					s := fmt.Sprintf("round %d RESURRECTION: Create succeeded with RunID=%v while Delete raced!", r, sec.Meta.ID)
@@ -761,7 +740,6 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 					s := fmt.Sprintf("round %d unexpected Create err: %v", r, err)
 					fail.CompareAndSwap(nil, &s)
 				}
-				_, _ = eng.LookupLocalKey(ctx, localKey)
 			}()
 		}
 
@@ -774,10 +752,6 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 		if ok, err := eng.RecordExists(ctx, origID); err != nil || ok {
 			t.Fatalf("round %d run still exists after Delete: ok=%v err=%v", r, ok, err)
 		}
-		res, err := eng.LookupLocalKey(ctx, localKey)
-		if err != nil || res.Status != statestore.TTLKeyTombstone || res.Value != origID {
-			t.Fatalf("round %d post-Delete LookupLocalKey = (%+v, %v), want tombstone for %v", r, res, err, origID)
-		}
 	}
 
 	if err := sim.VerifyConservation(eng); err != nil {
@@ -788,7 +762,7 @@ func TestEngineConcurrentDeleteVsCreateNoResurrection(t *testing.T) {
 func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9500)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(false), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(false), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -984,7 +958,7 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(9600)
-	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1034,7 +1008,7 @@ func TestEngineVisitStepChunksZeroCopy(t *testing.T) {
 func TestEngineSmallRunSingleChunk(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(7001)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1153,7 +1127,7 @@ func TestEngineSmallRunSingleChunk(t *testing.T) {
 func TestEngineMediumRunStepMemoryEfficiency(t *testing.T) {
 	clock := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(7002)
-	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1216,7 +1190,6 @@ func TestEngineFullCapacity(t *testing.T) {
 		WithPoisonOnFree(false),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1270,7 +1243,6 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 			WithPoisonOnFree(true),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1279,17 +1251,15 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 
 		acct := rng.NewUUID()
 		fn := rng.NewUUID()
-		phantomRunID := rng.NewULID(uint64(clock.NowMS()))
-		eng.idem.seedClaim(acct, "scylla-phantom", phantomRunID, clock.NowMS())
 
 		id := rng.NewULID(uint64(clock.NowMS()) + 1)
-		req := testCreateReqFor(id, acct, fn, "scylla-phantom", []byte(`{"name":"scylla/evt"}`))
+		req := testCreateReqFor(id, acct, fn, "scylla-k", []byte(`{"name":"scylla/evt"}`))
 		req.Items = []statestore.KeyedBlob{{ID: "s-out", Data: []byte(`"done"`)}}
 		req.ItemInputs = []statestore.KeyedBlob{{ID: "s-in", Data: []byte(`{"x":7}`)}}
 
 		sec, err := eng.CreateRecord(ctx, req)
-		if err != nil || sec.Meta.ID != phantomRunID {
-			t.Fatalf("phantom recovery = (%v, %v), want (%v, nil)", sec.Meta.ID, err, phantomRunID)
+		if err != nil || sec.Meta.ID != id {
+			t.Fatalf("CreateRecord = (%v, %v), want (%v, nil)", sec.Meta.ID, err, id)
 		}
 		recID := sec.Meta.ID
 
@@ -1328,7 +1298,7 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 	t.Run("DeferCapsInboxCoalesceTokenFencingAnd64BitInts", func(t *testing.T) {
 		clock := sim.NewSimClock(time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC))
 		rng := sim.NewRand(9102)
-		eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+		eng, err := New(WithClock(clock), WithArenaBytes(32<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -1441,25 +1411,6 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 			t.Fatalf("20-count cap must NOT write sentinel")
 		}
 
-		// AcquireLease token fencing after 24h expiry.
-		ck := testClaimKey128(acct, fn, id, "scylla-fence")
-		c1, err := engClaim(ctx, eng, ck)
-		if err != nil || !c1.Claimed() {
-			t.Fatalf("Claim 1 failed: (%v, %v)", c1.Claimed(), err)
-		}
-		clock.Advance(testDefaultKeyTTL + time.Second)
-		c2, err := engClaim(ctx, eng, ck)
-		if err != nil || !c2.Claimed() {
-			t.Fatalf("Claim 2 after 24h expiry failed: (%v, %v)", c2.Claimed(), err)
-		}
-		// Late release of c1 must NOT release c2.
-		_ = c1.Release(ctx)
-		c3, _ := engClaim(ctx, eng, ck)
-		if c3.Claimed() {
-			t.Fatalf("late c1.Release clobbered c2")
-		}
-		_ = c2.Release(ctx)
-
 		if err := engDelete(ctx, eng, id); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
@@ -1478,8 +1429,6 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 			WithMaxRuns(16),
 			WithNumSprigs(1),
 			WithTombstoneTTL(time.Second),
-			WithMaxIdemEntries(256),
-			WithMaxClaimEntries(256),
 			WithMaxOverflowBytes(4<<20), // allow at most 1 x 4 MB overflow slab
 			WithPreFault(true),
 			WithCanReclaimTombstone(func(_ uint32, _ *RunIndexEntry) bool {
@@ -1487,7 +1436,6 @@ func TestEngineScyllaParityEdgeCases(t *testing.T) {
 			}),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1540,7 +1488,6 @@ func TestEngineStepsAfterOver4MiBSpannedStep(t *testing.T) {
 		WithPoisonOnFree(true),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1637,7 +1584,7 @@ func TestEngineLargePendingSetRemoval(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(10003)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1719,7 +1666,7 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
 	rng := sim.NewRand(10005)
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1739,7 +1686,10 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 		return req
 	}
 
-	// 1. Create(r1, "K") -> Migrate(r1, "K2") -> Delete(r1) -> +6m -> Create(r2, "K").
+	// 1. Create(r1, "K") -> Migrate(r1, "K2") -> DeleteWithInfo(r1):
+	//    - Emits GlobalKey="K2" and PrevGlobalKeys=["K"] for ShardKindIdem.
+	//    - RunIndex tombstone blocks Create(r1) within tombstoneTTLSec (5m) and
+	//      allows reuse after expiry.
 	r1 := makeID()
 	st1, err := eng.CreateRecord(ctx, makeCreate(r1, "K"))
 	if err != nil {
@@ -1748,44 +1698,30 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 	if _, err := eng.CreateRecord(ctx, makeMigrate(r1, "K2", st1.Events)); err != nil {
 		t.Fatalf("Migrate r1 K->K2: %v", err)
 	}
-	// While r1 is still live, Create(r2, "K") must still return ErrAlreadyExists with r1!
-	if dupSt, err := eng.CreateRecord(ctx, makeCreate(makeID(), "K")); !errors.Is(err, statestore.ErrAlreadyExists) || dupSt.Meta.ID != r1 {
-		t.Fatalf("Create(r2, K) while live = (%v, %v), want (%v, ErrAlreadyExists)", dupSt.Meta.ID, err, r1)
+	if dupSt, err := eng.CreateRecord(ctx, makeCreate(r1, "K2")); !errors.Is(err, statestore.ErrAlreadyExists) || dupSt.Meta.ID != r1 {
+		t.Fatalf("Create(r1, K2) while live = (%v, %v), want (%v, ErrAlreadyExists)", dupSt.Meta.ID, err, r1)
 	}
-	if err := engDelete(ctx, eng, r1); err != nil {
+	infos, err := eng.DeleteRecordWithInfo(ctx, statestore.DeleteRecordReq{ID: r1})
+	if err != nil {
 		t.Fatalf("Delete r1: %v", err)
 	}
-	// Advance past 5-minute RunIndex tombstone retention (still well within 24h idem TTL).
+	if len(infos) != 1 || infos[0].GlobalKey.Key != "K2" || len(infos[0].PrevGlobalKeys) != 1 || infos[0].PrevGlobalKeys[0].Key != "K" {
+		t.Fatalf("DeleteRecordWithInfo = %+v, want GlobalKey=K2 PrevGlobalKeys=[K]", infos)
+	}
+	// Within 5-minute RunIndex tombstone TTL, recreating r1 returns ErrTombstoned.
+	if tombSt, err := eng.CreateRecord(ctx, makeCreate(r1, "K3")); !errors.Is(err, statestore.ErrTombstoned) || tombSt.TombstoneID != r1 {
+		t.Fatalf("Create(r1, K3) within 5m tombstone = (%v, %v), want (%v, ErrTombstoned)", tombSt.TombstoneID, err, r1)
+	}
+	// Advance past 5-minute RunIndex tombstone TTL -> slot reuse is allowed.
 	clock.Advance(6 * time.Minute)
-
-	r2 := makeID()
-	tombSt, err := eng.CreateRecord(ctx, makeCreate(r2, "K"))
-	if !errors.Is(err, statestore.ErrTombstoned) || tombSt.TombstoneID != r1 {
-		t.Fatalf("Create(r2, K) after Migrate+Delete+6m = (%v, %v), want (%v, ErrTombstoned)",
-			tombSt.TombstoneID, err, r1)
-	}
-	if ex, _ := eng.RecordExists(ctx, r1); ex {
-		t.Fatalf("RecordExists(r1) = true after Create(r2, K); deleted run r1 was resurrected!")
-	}
-	if ex, _ := eng.RecordExists(ctx, r2); ex {
-		t.Fatalf("RecordExists(r2) = true, want false")
-	}
-	// New key "K2" must ALSO return ErrTombstoned, while recreating r1
-	// with a brand-new key "K3" is allowed.
-	if _, err := eng.CreateRecord(ctx, makeCreate(makeID(), "K2")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create(K2) after Delete+6m err = %v, want ErrTombstoned", err)
-	}
 	if _, err := eng.CreateRecord(ctx, makeCreate(r1, "K3")); err != nil {
-		t.Fatalf("Create(r1, K3) after Delete+6m err = %v, want nil", err)
+		t.Fatalf("Create(r1, K3) after 5m tombstone expiry err = %v, want nil", err)
 	}
 	if err := engDelete(ctx, eng, r1); err != nil {
 		t.Fatalf("Delete recreated r1: %v", err)
 	}
 
-	// 2. Chained Migrate key changes (A -> B -> C) -> Delete -> +6m:
-	//    - "chain-A" (registered by Create) and "chain-C" (current key at Delete) are tombstoned.
-	//    - "chain-B" (transient Migrate key never registered in idemStore and overwritten
-	//      before Delete) must NOT be claimed or tombstoned by rc.
+	// 2. Chained Migrate key changes (A -> B -> C) -> DeleteWithInfo preserves all prior global keys.
 	rc := makeID()
 	stC, err := eng.CreateRecord(ctx, makeCreate(rc, "chain-A"))
 	if err != nil {
@@ -1796,234 +1732,22 @@ func TestEngineMigrateKeyChangeDeleteNoResurrection(t *testing.T) {
 			t.Fatalf("Migrate %s: %v", nextK, err)
 		}
 	}
-	if err := engDelete(ctx, eng, rc); err != nil {
+	chainInfos, err := eng.DeleteRecordWithInfo(ctx, statestore.DeleteRecordReq{ID: rc})
+	if err != nil {
 		t.Fatalf("Delete chain: %v", err)
 	}
-	clock.Advance(6 * time.Minute)
-	for _, k := range []string{"chain-A", "chain-C"} {
-		if _, err := eng.CreateRecord(ctx, makeCreate(makeID(), k)); !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("Create(%s) after chained Migrate+Delete+6m err = %v, want ErrTombstoned", k, err)
-		}
-	}
-	if _, err := eng.CreateRecord(ctx, makeCreate(makeID(), "chain-B")); err != nil {
-		t.Fatalf("Create(chain-B) after transient Migrate overwrite err = %v, want nil", err)
+	if len(chainInfos) != 1 || chainInfos[0].GlobalKey.Key != "chain-C" || len(chainInfos[0].PrevGlobalKeys) != 2 {
+		t.Fatalf("chained DeleteRecordWithInfo = %+v, want GlobalKey=chain-C and 2 PrevGlobalKeys", chainInfos)
 	}
 
-	// 3. Migrated-only runs (never created via Create) -> Delete -> +6m -> ErrTombstoned.
-	rmExp := makeID()
-	if _, err := eng.CreateRecord(ctx, makeMigrate(rmExp, "mig-only-exp", [][]byte{[]byte(`{"name":"mig/only"}`)})); err != nil {
-		t.Fatalf("Migrate rmExp: %v", err)
-	}
-	rmEmpty := makeID()
-	if _, err := eng.CreateRecord(ctx, makeMigrate(rmEmpty, "", [][]byte{[]byte(`{"name":"mig/empty"}`)})); err != nil {
-		t.Fatalf("Migrate rmEmpty: %v", err)
-	}
-	if err := engDelete(ctx, eng, rmExp); err != nil {
-		t.Fatalf("Delete rmExp: %v", err)
-	}
-	if err := engDelete(ctx, eng, rmEmpty); err != nil {
-		t.Fatalf("Delete rmEmpty: %v", err)
-	}
-	clock.Advance(6 * time.Minute)
-
-	if st, err := eng.CreateRecord(ctx, makeCreate(makeID(), "mig-only-exp")); !errors.Is(err, statestore.ErrTombstoned) || st.TombstoneID != rmExp {
-		t.Fatalf("Create(mig-only-exp) after Delete+6m = (%v, %v), want (%v, ErrTombstoned)",
-			st.TombstoneID, err, rmExp)
-	}
-	if st, err := eng.CreateRecord(ctx, makeCreate(rmEmpty, "")); !errors.Is(err, statestore.ErrTombstoned) || st.TombstoneID != rmEmpty {
-		t.Fatalf("Create(rmEmpty, '') after Delete+6m = (%v, %v), want (%v, ErrTombstoned)",
-			st.TombstoneID, err, rmEmpty)
-	}
-
-	// 4. Advance past 24h TTL -> keys expire cleanly and Create succeeds.
-	clock.Advance(testDefaultKeyTTL + time.Second)
-	idFresh := makeID()
-	if _, err := eng.CreateRecord(ctx, makeCreate(idFresh, "K")); err != nil {
-		t.Fatalf("Create(K) after 24h expiry: %v", err)
-	}
-	if err := engDelete(ctx, eng, idFresh); err != nil {
-		t.Fatalf("Delete idFresh: %v", err)
-	}
 	if err := sim.VerifyConservation(eng); err != nil {
 		t.Fatalf("VerifyConservation: %v", err)
 	}
 }
 
-// TestEngineAuxCapacityRefusesWithoutEvictingLive fills idemStore and
-// claimStore stripes with unexpired entries.  Extra CreateRecord and
-// AcquireLease calls fail with ErrIdemFull or ErrClaimFull and count in
-// RejectedFull, no live entry is evicted, and no chunk or index slot leaks.
-// The stores accept new entries again once the old entries expire after 24h.
-func TestEngineAuxCapacityRefusesWithoutEvictingLive(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(10006)
-	eng, err := New(
-		WithClock(clock),
-		WithArenaBytes(16<<20),
-		WithMaxRuns(1024),
-		WithMaxIdemEntries(64),
-		WithMaxClaimEntries(64),
-		WithPoisonOnFree(true),
-
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	acct := rng.NewUUID()
-	fn := rng.NewUUID()
-	evt := []byte(`{"name":"aux/cap"}`)
-
-	// --- Part A: idemStore fail-closed ---
-	// Target keys hashing into stripe 0 so the test fills a stripe to 100%
-	// deterministically regardless of auxStripes count (e.g. 64 or 1024).
-	idemStripeCap := len(eng.idem.stripes[0].slots)
-	idemStripeKeys := make([]string, 0, idemStripeCap+8)
-	for seq := 0; len(idemStripeKeys) < idemStripeCap+8; seq++ {
-		k := fmt.Sprintf("idem-cap-%d", seq)
-		if auxStripeIndex(explicitIdemKey(acct, k)) == 0 {
-			idemStripeKeys = append(idemStripeKeys, k)
-		}
-	}
-
-	type liveRec struct {
-		id  ulid.ULID
-		key string
-	}
-	var created []liveRec
-	var rejectedIdemKey string
-
-	for i, key := range idemStripeKeys {
-		id := rng.NewULID(uint64(clock.NowMS()) + uint64(i))
-		_, err := eng.CreateRecord(ctx, testCreateReqFor(id, acct, fn, key, evt))
-		if errors.Is(err, ErrIdemFull) {
-			if rejectedIdemKey == "" {
-				rejectedIdemKey = key
-			}
-			// Rejected Create must NOT leave a stale RunIndex entry!
-			if ex, exErr := eng.RecordExists(ctx, id); exErr != nil || ex {
-				t.Fatalf("RecordExists after ErrIdemFull = (%v, %v), want (false, nil)", ex, exErr)
-			}
-			continue
-		}
-		if err != nil {
-			t.Fatalf("Create %d unexpected err: %v", i, err)
-		}
-		created = append(created, liveRec{id: id, key: key})
-	}
-
-	if len(created) != idemStripeCap {
-		t.Fatalf("created = %d, want exact stripe capacity %d", len(created), idemStripeCap)
-	}
-	if rejectedIdemKey == "" {
-		t.Fatalf("expected ErrIdemFull rejections once stripe 0 filled (stats=%+v)", eng.IdemStats())
-	}
-	ist := eng.IdemStats()
-	if ist.RejectedFull < 8 {
-		t.Fatalf("IdemStats().RejectedFull = %d, want >= 8 (stats=%+v)", ist.RejectedFull, ist)
-	}
-	// Exact chunk & run conservation: rejected Creates must leak 0 chunks and 0 index entries.
-	rs := eng.ResourceStats()
-	if rs.LiveRuns != int64(len(created)) || rs.AllocatedHotChunks != int64(len(created)) {
-		t.Fatalf("ResourceStats mismatch after ErrIdemFull: %+v, want LiveRuns=%d Chunks=%d",
-			rs, len(created), len(created))
-	}
-
-	// Verify 100% of previously created unexpired keys are STILL live and return ErrAlreadyExists.
-	for _, rec := range created {
-		dupID := rng.NewULID(uint64(clock.NowMS()) + 99999)
-		st, err := eng.CreateRecord(ctx, testCreateReqFor(dupID, acct, fn, rec.key, evt))
-		if !errors.Is(err, statestore.ErrAlreadyExists) || st.Meta.ID != rec.id {
-			t.Fatalf("existing unexpired key %q was evicted! Create = (%v, %v), want (%v, ErrAlreadyExists)",
-				rec.key, st.Meta.ID, err, rec.id)
-		}
-	}
-
-	// --- Part B: claimStore fail-closed ---
-	claimStripeCap := len(eng.claims.stripes[0].slots)
-	claimStripeKeys := make([]string, 0, claimStripeCap+8)
-	for seq := 0; len(claimStripeKeys) < claimStripeCap+8; seq++ {
-		k := fmt.Sprintf("claim-cap-%d", seq)
-		if auxStripeIndex(explicitClaimKey(acct, k)) == 0 {
-			claimStripeKeys = append(claimStripeKeys, k)
-		}
-	}
-
-	var claimedKeys []statestore.Key128
-	var rejectedClaimKey statestore.Key128
-	hasRejectedClaim := false
-
-	for i, key := range claimStripeKeys {
-		rid := rng.NewULID(uint64(clock.NowMS()) + uint64(i))
-		ck := testClaimKey128(acct, fn, rid, key)
-		c, err := engClaim(ctx, eng, ck)
-		if errors.Is(err, ErrClaimFull) {
-			if c.Claimed() {
-				t.Fatalf("AcquireLease returned Claimed()==true with ErrClaimFull")
-			}
-			if !hasRejectedClaim {
-				rejectedClaimKey = ck
-				hasRejectedClaim = true
-			}
-			continue
-		}
-		if err != nil || !c.Claimed() {
-			t.Fatalf("AcquireLease %d = (%v, %v), want (true, nil)", i, c.Claimed(), err)
-		}
-		claimedKeys = append(claimedKeys, ck)
-	}
-	if len(claimedKeys) != claimStripeCap {
-		t.Fatalf("claimed = %d, want exact stripe capacity %d", len(claimedKeys), claimStripeCap)
-	}
-	if !hasRejectedClaim {
-		t.Fatalf("expected ErrClaimFull rejections once stripe 0 filled (stats=%+v)", eng.ClaimStats())
-	}
-	if cst := eng.ClaimStats(); cst.RejectedFull < 8 {
-		t.Fatalf("ClaimStats().RejectedFull = %d, want >= 8 (stats=%+v)", cst.RejectedFull, cst)
-	}
-
-	// Verify 100% of active unexpired claims remain held (zero double claims!).
-	for i, ck := range claimedKeys {
-		c, err := engClaim(ctx, eng, ck)
-		if err != nil || c.Claimed() {
-			t.Fatalf("existing unexpired claim #%d was evicted! got (%v, %v), want (false, nil)",
-				i, c.Claimed(), err)
-		}
-	}
-
-	// --- Part C: Advance 24h + 1s -> both idemStore and claimStore sweep expired entries & succeed ---
-	clock.Advance(testDefaultKeyTTL + time.Second)
-
-	freshID := rng.NewULID(uint64(clock.NowMS()))
-	if _, err := eng.CreateRecord(ctx, testCreateReqFor(freshID, acct, fn, rejectedIdemKey, evt)); err != nil {
-		t.Fatalf("Create after 24h expiry err = %v, want nil", err)
-	}
-	created = append(created, liveRec{id: freshID, key: rejectedIdemKey})
-
-	cAfter, err := engClaim(ctx, eng, rejectedClaimKey)
-	if err != nil || !cAfter.Claimed() {
-		t.Fatalf("AcquireLease after 24h expiry = (%v, %v), want (true, nil)", cAfter.Claimed(), err)
-	}
-	_ = cAfter.Release(ctx)
-
-	for _, rec := range created {
-		if err := engDelete(ctx, eng, rec.id); err != nil {
-			t.Fatalf("Delete %s: %v", rec.id, err)
-		}
-	}
-	if err := sim.VerifyConservation(eng); err != nil {
-		t.Fatalf("VerifyConservation: %v", err)
-	}
-}
-
-// TestEngineSqueezeBoxFuzz hammers Engine under tight memory, index, overflow,
-// and aux capacities across 3 time scales (+ms, +6m, +25h), Migrate key changes,
-// bimodal payloads, and ReleaseIdleMemory, asserting strict global safety
-// invariants and exact quiescence conservation.
+// TestEngineSqueezeBoxFuzz exercises RunIndex and SlabAllocator under tight
+// capacity limits, verifying capacity errors are atomic and quiescence
+// invariants hold with exact conservation.
 func TestEngineSqueezeBoxFuzz(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC))
@@ -2033,13 +1757,9 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 		WithClock(clock),
 		WithMaxRuns(64),
 		WithArenaBytes(16<<20),
-		WithMaxIdemEntries(256),
-		WithMaxClaimEntries(256),
 		WithMaxOverflowBytes(8<<20),
 		WithPoisonOnFree(true),
-
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2048,37 +1768,19 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 
 	acct := rng.NewUUID()
 	fn := rng.NewUUID()
-	ttlMS := testDefaultKeyTTL.Milliseconds()
 
 	isCapacityErr := func(err error) bool {
 		return errors.Is(err, ErrOutOfMemory) ||
-			errors.Is(err, ErrIndexFull) ||
-			errors.Is(err, ErrIdemFull) ||
-			errors.Is(err, ErrClaimFull)
+			errors.Is(err, ErrIndexFull)
 	}
 
-	type idemShadow struct {
-		runID       ulid.ULID
-		expiresAtMS int64
-		tombstoned  bool
-	}
-	type claimShadow struct {
-		claim       testLease
-		expiresAtMS int64
-	}
 	type runShadow struct {
-		id         ulid.ULID
-		live       bool
-		migrated   bool
-		currentKey string
-		allKeys    []string
+		id   ulid.ULID
+		live bool
 	}
 
 	runs := make(map[ulid.ULID]*runShadow)
 	var runOrder []ulid.ULID
-	idemMap := make(map[string]*idemShadow)
-	claimMap := make(map[string]*claimShadow)
-	deletedRunExp := make(map[ulid.ULID]int64)
 
 	const (
 		ops       = 1500
@@ -2090,7 +1792,6 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 	}
 
 	for op := 0; op < ops; op++ {
-		// 3 time scales: +ms, +6 min (past RunIndex 5m tombstone), +25h (past 24h idem/claim TTL).
 		tRoll := rng.IntN(100)
 		switch {
 		case tRoll < 4:
@@ -2102,68 +1803,24 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 		}
 		nowMS := clock.NowMS()
 
-		// Prune expired shadow entries.
-		for k, s := range idemMap {
-			if nowMS >= s.expiresAtMS {
-				delete(idemMap, k)
-			}
-		}
-		for k, c := range claimMap {
-			if nowMS >= c.expiresAtMS {
-				delete(claimMap, k)
-			}
-		}
-		for rid, exp := range deletedRunExp {
-			if nowMS >= exp {
-				delete(deletedRunExp, rid)
-			}
-		}
-
 		roll := rng.IntN(100)
 		switch {
 		case len(runOrder) == 0 || roll < 22:
-			// Create with explicit key.
 			key := pickKey()
 			id := rng.NewULID(uint64(nowMS))
-			st, err := eng.CreateRecord(ctx, testCreateReqFor(id, acct, fn, key, []byte(fmt.Sprintf(`{"op":%d,"k":%q}`, op, key))))
+			_, err := eng.CreateRecord(ctx, testCreateReqFor(id, acct, fn, key, []byte(fmt.Sprintf(`{"op":%d,"k":%q}`, op, key))))
 			if isCapacityErr(err) {
 				if ex, _ := eng.RecordExists(ctx, id); ex {
 					t.Fatalf("op %d: Create capacity err=%v left live run %s", op, err, id)
 				}
 				continue
 			}
-			active := idemMap[key]
-			if active != nil {
-				// Global safety invariants:
-				//   - Never 2 live runs for same unexpired key.
-				//   - Never resurrection after Delete within 24h.
-				if err == nil {
-					t.Fatalf("op %d: Create(%s, key=%q) succeeded while unexpired shadow active: %+v", op, id, key, active)
-				}
-				if active.tombstoned {
-					if !errors.Is(err, statestore.ErrTombstoned) {
-						t.Fatalf("op %d: Create(tombstoned key=%q) err = %v, want ErrTombstoned", op, key, err)
-					}
-					if orig, ok := runs[active.runID]; ok && !orig.live {
-						if ex, _ := eng.RecordExists(ctx, orig.id); ex {
-							t.Fatalf("op %d: deleted run %s resurrected!", op, orig.id)
-						}
-					}
-				} else if orig, ok := runs[active.runID]; ok && orig.live {
-					if !errors.Is(err, statestore.ErrAlreadyExists) || st.Meta.ID != active.runID {
-						t.Fatalf("op %d: Create(live key=%q) = (%v, %v), want (%v, ErrAlreadyExists)",
-							op, key, st.Meta.ID, err, active.runID)
-					}
-				}
-				continue
-			}
 			if err != nil {
 				t.Fatalf("op %d: Create(%s, key=%q) unexpected err: %v", op, id, key, err)
 			}
-			rs := &runShadow{id: id, live: true, currentKey: key, allKeys: []string{key}}
+			rs := &runShadow{id: id, live: true}
 			runs[id] = rs
 			runOrder = append(runOrder, id)
-			idemMap[key] = &idemShadow{runID: id, expiresAtMS: nowMS + ttlMS}
 
 		case roll < 44:
 			// AppendItem with bimodal payloads (tiny 64B or medium/large 8KB..512KB).
@@ -2208,8 +1865,8 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 				}
 			}
 
-		case roll < 68:
-			// Migrate overwriting an existing live or tombstoned run with a changed key!
+		case roll < 70:
+			// Migrate overwriting an existing live or tombstoned run.
 			rs := runs[runOrder[rng.IntN(len(runOrder))]]
 			newKey := pickKey()
 			req := testCreateReqFor(rs.id, acct, fn, newKey, []byte(fmt.Sprintf(`{"mig":%d}`, op)))
@@ -2221,73 +1878,15 @@ func TestEngineSqueezeBoxFuzz(t *testing.T) {
 			if err != nil {
 				t.Fatalf("op %d: Migrate unexpected err: %v", op, err)
 			}
-			if rs.live && rs.currentKey != "" && rs.currentKey != newKey {
-				rs.allKeys = append(rs.allKeys, newKey)
-			} else if !rs.live {
-				// Revived tombstoned run with fresh key list.
-				rs.allKeys = []string{newKey}
-				delete(deletedRunExp, rs.id)
-			}
 			rs.live = true
-			rs.migrated = true
-			rs.currentKey = newKey
 
-		case roll < 82:
-			// Delete a run and update shadow tombstones.
+		case roll < 92:
+			// Delete a run.
 			rs := runs[runOrder[rng.IntN(len(runOrder))]]
 			if err := engDelete(ctx, eng, rs.id); err != nil {
 				t.Fatalf("op %d: Delete unexpected err: %v", op, err)
 			}
-			if rs.live {
-				rs.live = false
-				tombAny := false
-				for _, k := range rs.allKeys {
-					if cur, ok := idemMap[k]; ok && cur.runID == rs.id {
-						cur.tombstoned = true
-						tombAny = true
-					} else if rs.migrated && !ok {
-						// Best-effort tombstone on migrated key; only track if idemStore actually stored it.
-						if res, _ := eng.LookupLocalKey(ctx, testKey128Explicit(acct, k)); res.Status == statestore.TTLKeyTombstone && res.Value == rs.id {
-							idemMap[k] = &idemShadow{runID: rs.id, expiresAtMS: nowMS + ttlMS, tombstoned: true}
-						}
-					}
-				}
-				if rs.migrated || tombAny {
-					deletedRunExp[rs.id] = nowMS + ttlMS
-				}
-			}
-
-		case roll < 96:
-			// AcquireLease / Release invariant: NEVER 2 active claims for same unexpired key.
-			ck := fmt.Sprintf("sq-claim-%d", rng.IntN(keyDomain))
-			if existing, ok := claimMap[ck]; ok && rng.Chance(0.35) {
-				if err := existing.claim.Release(ctx); err != nil {
-					t.Fatalf("op %d: Claim.Release: %v", op, err)
-				}
-				delete(claimMap, ck)
-				continue
-			}
-			rid := rng.NewULID(uint64(nowMS))
-			c, err := engClaim(ctx, eng, testClaimKey128(acct, fn, rid, ck))
-			if isCapacityErr(err) {
-				if c.Claimed() {
-					t.Fatalf("op %d: AcquireLease returned Claimed()==true with %v", op, err)
-				}
-				continue
-			}
-			if err != nil {
-				t.Fatalf("op %d: AcquireLease unexpected err: %v", op, err)
-			}
-			if _, held := claimMap[ck]; held {
-				if c.Claimed() {
-					t.Fatalf("op %d: DOUBLE CLAIM on unexpired key %q!", op, ck)
-				}
-			} else {
-				if !c.Claimed() {
-					t.Fatalf("op %d: expected AcquireLease(%q) to succeed", op, ck)
-				}
-				claimMap[ck] = &claimShadow{claim: c, expiresAtMS: nowMS + ttlMS}
-			}
+			rs.live = false
 
 		default:
 			// Periodically exercise ReleaseIdleMemory under PoisonOnFree.
@@ -2319,7 +1918,6 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 			WithPoisonOnFree(true),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2392,7 +1990,7 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				clock := sim.NewSimClock(time.Date(2026, 10, 9, 1, 0, 0, 0, time.UTC))
 				rng := sim.NewRand(10010)
-				eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+				eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 				if err != nil {
 					t.Fatalf("New: %v", err)
 				}
@@ -2523,7 +2121,6 @@ func TestEngineSaveStepAndConsumePauseNoUAFUnderPoison(t *testing.T) {
 		WithPoisonOnFree(true),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2608,130 +2205,15 @@ func TestEngineSaveStepAndConsumePauseNoUAFUnderPoison(t *testing.T) {
 	}
 }
 
-// TestEngineEmptyKeyDeleteUsesSingleIdemSlot verifies empty-key runs use
-// implicitIdemKey(acct, fn, runID) so Create + Delete flips the single slot
-// in-place (LiveEntries == 1, NOT 2), blocks empty-key recreation with
-// ErrTombstoned, and allows recreation with a brand-new explicit key.
-func TestEngineEmptyKeyDeleteUsesSingleIdemSlot(t *testing.T) {
-	ctx := context.Background()
-	rng := sim.NewRand(8001)
-	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	id := rng.NewULID(uint64(clock.NowMS()))
-	acct := rng.NewUUID()
-	fn := rng.NewUUID()
-	if _, err := eng.CreateRecord(ctx, testCreateReqFor(id, acct, fn, "", []byte(`{"name":"empty-key-1slot"}`))); err != nil {
-		t.Fatalf("CreateRecord: %v", err)
-	}
-	if got := eng.IdemStats().LiveEntries; got != 1 {
-		t.Fatalf("IdemStats().LiveEntries after Create = %d, want 1", got)
-	}
-	// Duplicate Create with empty key sees live entry -> ErrAlreadyExists.
-	if _, err := eng.CreateRecord(ctx, testCreateReqFor(id, acct, fn, "", []byte(`{"name":"dup"}`))); !errors.Is(err, statestore.ErrAlreadyExists) {
-		t.Fatalf("dup Create = %v, want ErrAlreadyExists", err)
-	}
-
-	// Delete flips the EXACT same slot in-place: LiveEntries MUST remain 1 (NOT 2)!
-	if err := engDelete(ctx, eng, id); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
-	if got := eng.IdemStats().LiveEntries; got != 1 {
-		t.Fatalf("IdemStats().LiveEntries after empty-key Delete = %d, want 1 (allocated 2 slots!)", got)
-	}
-
-	// Recreating same RunID with empty key MUST return ErrTombstoned.
-	if _, err := eng.CreateRecord(ctx, testCreateReqFor(id, acct, fn, "", []byte(`{"name":"resurrect-empty"}`))); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create(r1, '') after empty-key Delete = %v, want ErrTombstoned", err)
-	}
-
-	// Recreating same RunID with a brand-new explicit key is ALLOWED.
-	if _, err := eng.CreateRecord(ctx, testCreateReqFor(id, acct, fn, "K2", []byte(`{"name":"recreate-new-key"}`))); err != nil {
-		t.Fatalf("Create(r1, K2) after empty-key Delete = %v, want nil", err)
-	}
-}
-
-// TestEngineWithAuxMaxEntriesAndDeleteFailClosed checks that WithAuxMaxEntries
-// sizes idemStore and claimStore apart from WithMaxRuns.  Delete returns
-// ErrIdemFull before it changes RunIndex when the tombstone stripe is full of
-// unexpired entries.
-func TestEngineWithAuxMaxEntriesAndDeleteFailClosed(t *testing.T) {
-	ctx := context.Background()
-	rng := sim.NewRand(8002)
-	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-
-	eng, err := New(
-		WithClock(clock),
-		WithArenaBytes(16<<20),
-		WithMaxRuns(1024),
-		WithAuxMaxEntries(4096),
-		WithPoisonOnFree(true),
-
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	if eng.IdemStats().Capacity != eng.ClaimStats().Capacity {
-		t.Fatalf("WithAuxMaxEntries mismatch: idem=%d claim=%d", eng.IdemStats().Capacity, eng.ClaimStats().Capacity)
-	}
-	if eng.IdemStats().Capacity >= int64(defaultAuxMaxEntries) {
-		t.Fatalf("WithAuxMaxEntries(4096) did not reduce capacity below default: got %d", eng.IdemStats().Capacity)
-	}
-
-	acct, fn := rng.NewUUID(), rng.NewUUID()
-
-	// Install a migrated-only run with explicit key "mig-full-key" (not yet in idemStore).
-	targetID := rng.NewULID(uint64(clock.NowMS()))
-	targetKey := "mig-full-key"
-	req := testCreateReqFor(targetID, acct, fn, targetKey, []byte(`{"name":"atomic-del"}`))
-	req.ReplaceIfExists = true
-	if _, err := eng.CreateRecord(ctx, req); err != nil {
-		t.Fatalf("Migrate target: %v", err)
-	}
-
-	// Fill targetKey's idem stripe completely with unexpired entries.
-	targetStripeIdx := auxStripeIndex(explicitIdemKey(acct, targetKey))
-	st := &eng.idem.stripes[targetStripeIdx]
-	st.mu.Lock()
-	for int(st.liveCount.Load()) < len(st.slots) {
-		k := explicitIdemKey(acct, fmt.Sprintf("fill-%d", st.liveCount.Load()))
-		k[8] = byte(targetStripeIdx)
-		k[9] = byte(targetStripeIdx >> 8)
-		if _, err := st.tryPutLocked(k, rng.NewULID(uint64(clock.NowMS())), false, clock.NowMS()); err != nil {
-			st.mu.Unlock()
-			t.Fatalf("fill stripe: %v", err)
-		}
-	}
-	st.mu.Unlock()
-
-	// Delete MUST fail closed with ErrIdemFull WITHOUT deleting the live run!
-	if err := engDelete(ctx, eng, targetID); !errors.Is(err, ErrIdemFull) {
-		t.Fatalf("Delete on full target stripe = %v, want ErrIdemFull", err)
-	}
-	ex, err := eng.RecordExists(ctx, targetID)
-	if err != nil || !ex {
-		t.Fatalf("run was half-deleted despite ErrIdemFull: exists=%v err=%v", ex, err)
-	}
-}
-
 // TestEngineConcurrentMigrateDeleteMarkerConsistency verifies concurrent
-// Migrate and Delete on the same RunID remain race-free and keep RunIndex and
-// idempotency state mutually consistent.
+// Migrate and Delete on the same RunID remain race-free and keep RunIndex
+// consistent.
 func TestEngineConcurrentMigrateDeleteMarkerConsistency(t *testing.T) {
 	ctx := context.Background()
 	rng := sim.NewRand(8003)
 	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 
-	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+	eng, err := New(WithClock(clock), WithArenaBytes(16<<20), WithPoisonOnFree(true), WithKeyTTL(24*time.Hour))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -2785,15 +2267,10 @@ func TestEngineNewRejectsNonPositiveTTLs(t *testing.T) {
 		name string
 		opts []Option
 	}{
-		{name: "both_omitted", opts: nil},
-		{name: "key_ttl_omitted", opts: []Option{WithClaimTTL(5 * time.Minute)}},
-		{name: "claim_ttl_omitted", opts: []Option{WithKeyTTL(24 * time.Hour)}},
-		{name: "key_ttl_zero", opts: []Option{WithKeyTTL(0), WithClaimTTL(5 * time.Minute)}},
-		{name: "key_ttl_negative", opts: []Option{WithKeyTTL(-time.Second), WithClaimTTL(5 * time.Minute)}},
-		{name: "claim_ttl_zero", opts: []Option{WithKeyTTL(24 * time.Hour), WithClaimTTL(0)}},
-		{name: "claim_ttl_negative", opts: []Option{WithKeyTTL(24 * time.Hour), WithClaimTTL(-time.Second)}},
-		{name: "key_ttl_overridden_to_zero", opts: []Option{WithKeyTTL(24 * time.Hour), WithKeyTTL(0), WithClaimTTL(5 * time.Minute)}},
-		{name: "claim_ttl_overridden_to_negative", opts: []Option{WithKeyTTL(24 * time.Hour), WithClaimTTL(5 * time.Minute), WithClaimTTL(-time.Minute)}},
+		{name: "key_ttl_omitted", opts: nil},
+		{name: "key_ttl_zero", opts: []Option{WithKeyTTL(0)}},
+		{name: "key_ttl_negative", opts: []Option{WithKeyTTL(-time.Second)}},
+		{name: "key_ttl_overridden_to_zero", opts: []Option{WithKeyTTL(24 * time.Hour), WithKeyTTL(0)}},
 	}
 
 	for _, tc := range cases {

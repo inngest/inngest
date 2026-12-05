@@ -41,7 +41,6 @@ func hardeningEngineOpts() []engine.Option {
 		engine.WithArenaBytes(16 << 20),
 		engine.WithMaxOverflowBytes(16 << 20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 	}
 }
 

@@ -452,7 +452,6 @@ func (bc *benchPebbleCluster) openNode(id, bootID string, cacheBytes int64) (*cl
 			engine.WithArenaBytes(4 << 20),
 			engine.WithMaxOverflowBytes(8 << 20),
 			engine.WithMaxRuns(128),
-			engine.WithAuxMaxEntries(256),
 		},
 	})
 }

@@ -44,7 +44,6 @@ func smallEngineOptsForCLI() []engine.Option {
 		engine.WithArenaBytes(8 << 20),
 		engine.WithMaxOverflowBytes(16 << 20),
 		engine.WithMaxRuns(512),
-		engine.WithAuxMaxEntries(1024),
 	}
 }
 

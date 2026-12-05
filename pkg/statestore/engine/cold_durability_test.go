@@ -67,7 +67,6 @@ func (h *crashEnv) open() {
 		WithArenaBytes(64 << 20),
 		WithMaxRuns(16 << 10),
 		WithKeyTTL(24 * time.Hour),
-		WithClaimTTL(24 * time.Hour),
 		WithWALStore(h.walFS, wal.WithSegmentBytes(256<<10)),
 		WithColdStore(h.coldStore, cold.WithSyncIO(true)),
 	}
@@ -245,14 +244,9 @@ func TestDeleteTombstoneWaitsForWAL(t *testing.T) {
 		h.mustStep(r1, []byte(`"durable"`))
 		return
 	}
-	res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, "K"))
-	if err != nil || res.Status != statestore.TTLKeyTombstone || res.Value != r1 {
-		t.Fatalf("key of deleted run = (%+v, %v), want a tombstone for %s", res, err, r1)
-	}
-	r2 := h.newID()
-	sec, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(r2, h.acct, h.fn, "K", []byte(`{"name":"again"}`)))
-	if !errors.Is(err, statestore.ErrTombstoned) || sec.TombstoneID != r1 {
-		t.Fatalf("Create with the key of deleted run = (%s, %v), want ErrTombstoned for %s", sec.TombstoneID, err, r1)
+	// Run was durably deleted; verify it is no longer present.
+	if _, err := engLoadAll(h.ctx, h.eng, r1); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("LoadAll(deleted run) = %v, want ErrNotFound", err)
 	}
 }
 

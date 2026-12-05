@@ -58,6 +58,10 @@ type NodeConfig struct {
 	WALDir         string
 	WALFS          sys.FileStore
 	ShardFSFactory ShardFSFactory
+	// InMemory runs the node without WAL, cold storage, or disk snapshots when
+	// WALFS, WALDir, and DataDir are all unset. Intended for single-node
+	// embedded/dev-server clusters.
+	InMemory bool
 
 	Clock       sys.Clock
 	Coordinator Coordinator
@@ -71,7 +75,9 @@ type NodeConfig struct {
 	WireLZ4Threshold   int
 	ReportInterval     time.Duration
 
-	KeyTTL   time.Duration
+	KeyTTL time.Duration
+	// ClaimTTL is deprecated and ignored; durable per-run claim leases were
+	// removed from the Run engine.
 	ClaimTTL time.Duration
 
 	EngineOpts []engine.Option
@@ -263,49 +269,50 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if cfg.NodeID == "" {
 		return nil, errors.New("cluster: NodeConfig.NodeID is required")
 	}
-	if cfg.RF != 0 && cfg.RF != 2 && cfg.RF != 3 {
-		return nil, fmt.Errorf("%w: NodeConfig.RF must be 2 or 3, got %d", ErrInvalidCommand, cfg.RF)
+	if cfg.RF != 0 && cfg.RF != 1 && cfg.RF != 2 && cfg.RF != 3 {
+		return nil, fmt.Errorf("%w: NodeConfig.RF must be between 1 and 3, got %d", ErrInvalidCommand, cfg.RF)
 	}
 	if cfg.KeyTTL <= 0 || cfg.KeyTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.KeyTTL must be > 0 (got %v): %w", cfg.KeyTTL, statestore.ErrInvalidArg)
-	}
-	if cfg.ClaimTTL <= 0 || cfg.ClaimTTL.Milliseconds() <= 0 {
-		return nil, fmt.Errorf("cluster: NodeConfig.ClaimTTL must be > 0 (got %v): %w", cfg.ClaimTTL, statestore.ErrInvalidArg)
 	}
 	if err := cfg.validateKVConfig(); err != nil {
 		return nil, err
 	}
 	cfg = cfg.withDefaults()
 
-	walFS := cfg.WALFS
-	if walFS == nil {
-		walDir := cfg.WALDir
-		if walDir == "" && cfg.DataDir != "" {
-			walDir = filepath.Join(cfg.DataDir, "wal")
+	var walCoord *wal.NodeWALCoordinator
+	pureInMemory := cfg.InMemory && cfg.WALFS == nil && cfg.WALDir == "" && cfg.DataDir == ""
+	if !pureInMemory {
+		walFS := cfg.WALFS
+		if walFS == nil {
+			walDir := cfg.WALDir
+			if walDir == "" && cfg.DataDir != "" {
+				walDir = filepath.Join(cfg.DataDir, "wal")
+			}
+			if walDir == "" {
+				return nil, errors.New("cluster: NodeConfig requires WALFS, WALDir, or DataDir")
+			}
+			var err error
+			walFS, err = sys.NewOSFileStore(walDir)
+			if err != nil {
+				return nil, fmt.Errorf("cluster: open wal dir %q: %w", walDir, err)
+			}
 		}
-		if walDir == "" {
-			return nil, errors.New("cluster: NodeConfig requires WALFS, WALDir, or DataDir")
-		}
-		var err error
-		walFS, err = sys.NewOSFileStore(walDir)
-		if err != nil {
-			return nil, fmt.Errorf("cluster: open wal dir %q: %w", walDir, err)
-		}
-	}
 
-	walOpts := []wal.Option{
-		wal.WithPerShardLSN(true),
-		wal.WithClock(cfg.Clock),
-		wal.WithLZ4(!cfg.DisableLZ4WAL),
+		walOpts := []wal.Option{
+			wal.WithPerShardLSN(true),
+			wal.WithClock(cfg.Clock),
+			wal.WithLZ4(!cfg.DisableLZ4WAL),
+		}
+		if cfg.WALSegmentBytes > 0 {
+			walOpts = append(walOpts, wal.WithSegmentBytes(cfg.WALSegmentBytes))
+		}
+		w, err := wal.Open(walFS, walOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("cluster: open node wal: %w", err)
+		}
+		walCoord = wal.NewNodeWALCoordinator(w, cfg.Clock)
 	}
-	if cfg.WALSegmentBytes > 0 {
-		walOpts = append(walOpts, wal.WithSegmentBytes(cfg.WALSegmentBytes))
-	}
-	w, err := wal.Open(walFS, walOpts...)
-	if err != nil {
-		return nil, fmt.Errorf("cluster: open node wal: %w", err)
-	}
-	walCoord := wal.NewNodeWALCoordinator(w, cfg.Clock)
 
 	var catchupLimiter *wal.DrainLimiter
 	if cfg.CatchupBandwidthBytesPerSec > 0 {
@@ -834,11 +841,10 @@ func (n *Node) walReclaimLoop(ctx context.Context) {
 
 // ReclaimSharedWAL advances per-shard WAL checkpoints across all mounted run
 // and idempotency shards and reclaims obsolete sealed segments from the node's
-// shared WAL.
+// shared WAL. When running purely in memory (walCoord == nil), it still sweeps
+// expired keys from mounted IdemStores so long-running dev servers do not leak
+// expired entries.
 func (n *Node) ReclaimSharedWAL() (int, error) {
-	if n.walCoord == nil {
-		return 0, nil
-	}
 	n.mu.RLock()
 	if n.closed {
 		n.mu.RUnlock()
@@ -849,6 +855,15 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		replicas = append(replicas, ms)
 	}
 	n.mu.RUnlock()
+
+	if n.walCoord == nil {
+		for _, ms := range replicas {
+			if ms.idem != nil {
+				ms.idem.SweepExpired()
+			}
+		}
+		return 0, nil
+	}
 
 	parentCtx := n.nodeCtx
 	if parentCtx == nil {
@@ -1250,7 +1265,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 }
 
 func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
-	coldFS, auxFS, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
+	coldFS, _, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
 	if err != nil {
 		return nil, err
 	}
@@ -1307,18 +1322,16 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		opts = append(opts,
 			engine.WithClock(n.clock),
 			engine.WithShardID(sr.ShardID),
-			engine.WithSharedWAL(n.walCoord),
 			engine.WithReclaimHookWithLSN(reclaimer.Hook),
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),
 			engine.WithKeyTTL(n.cfg.KeyTTL),
-			engine.WithClaimTTL(n.cfg.ClaimTTL),
 		)
+		if n.walCoord != nil {
+			opts = append(opts, engine.WithSharedWAL(n.walCoord))
+		}
 		if coldFS != nil {
 			opts = append(opts, engine.WithColdStore(coldFS, cold.WithSyncIO(true)))
-		}
-		if auxFS != nil {
-			opts = append(opts, engine.WithAuxSpillStore(auxFS))
 		}
 
 		eng, err := engine.New(opts...)
@@ -1498,6 +1511,9 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 	if n.cfg.ShardFSFactory != nil {
 		return n.cfg.ShardFSFactory(shardID, kind)
 	}
+	if n.cfg.InMemory && n.cfg.DataDir == "" {
+		return nil, nil, nil, nil
+	}
 	if n.cfg.DataDir == "" {
 		return nil, nil, nil, fmt.Errorf("cluster: NodeConfig requires ShardFSFactory or DataDir for shard %d", shardID)
 	}
@@ -1511,10 +1527,6 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "cold"))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("cluster: open cold dir for shard %d: %w", shardID, err)
-		}
-		auxFS, err = sys.NewOSFileStore(filepath.Join(base, "aux"))
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("cluster: open aux dir for shard %d: %w", shardID, err)
 		}
 	case ShardKindIdem:
 		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "idem"))
@@ -1974,6 +1986,11 @@ func (n *Node) checkClockSkew(tbl *Table, rep *Replica, runID ulid.ULID) error {
 		return nil
 	}
 	raftNowMS := rep.RaftLeaderNowMS()
+	if n.cfg.RF == 1 && n.coord != nil && n.coord.IsLeader() {
+		if localNowMS := n.clock.NowMS(); localNowMS > raftNowMS {
+			raftNowMS = localNowMS
+		}
+	}
 	if raftNowMS <= 0 {
 		return &NotPrimaryError{
 			ShardID: rep.ShardID(),
@@ -2565,24 +2582,17 @@ func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, paylo
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
 
+	// Rolling-upgrade safety: durable per-run claim leases were removed from the
+	// Run engine (finalization is at-least-once), so older clients sending
+	// Acquire/Release RPCs receive no-op success responses.
 	switch req.SubOp {
 	case FinalizationClaimAcquire:
-		lease, err := ms.eng.AcquireLease(ctx, req.Key)
-		err = n.mapFencedError(req.Header.ShardID, err)
-		out.wireErr = err
-		if err != nil {
-			return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), out, nil
-		}
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Claimed:     lease.Acquired,
-			HandleID:    lease.Token,
-			ExpiresAtMS: lease.ExpiresAtMS,
+			Claimed: true,
 		}), out, nil
 
 	case FinalizationClaimRelease:
-		relErr := n.mapFencedError(req.Header.ShardID, ms.eng.ReleaseLease(ctx, req.Key, req.HandleID))
-		out.wireErr = relErr
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(relErr)}), out, nil
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{}), out, nil
 
 	default:
 		err = fmt.Errorf("%w: unknown finalization claim sub-op %d", ErrInvalidMessage, req.SubOp)
@@ -2625,39 +2635,28 @@ func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLook
 		return msgID, b, out, nil
 	}
 
-	// Fallback when looking up directly on a run shard (e.g., when the cluster
-	// has no dedicated idempotency shards or for migrated runs).
+	// Non-idem shards no longer store local idempotency keys; return NotFound
+	// for rolling-upgrade callers routed to a run shard, or ErrWrongShard if the
+	// shard is not mounted here.
+	if ms == nil {
+		out := clientRPCOutcome{
+			shardKind: ShardKindIdem,
+			tenant:    req.Namespace,
+			namespace: "idem",
+			key:       req.Key,
+		}
+		_, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
+		out.wireErr = err
+		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
+	}
 	out := clientRPCOutcome{
-		shardKind: ShardKindRun,
+		ms:        ms,
+		shardKind: ms.kind,
 		tenant:    req.Namespace,
 		namespace: "run",
 		key:       req.Key,
 	}
-	if out.key == "" && req.RouteID != (ulid.ULID{}) {
-		out.runID = req.RouteID
-		out.hasRunID = true
-	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, false)
-	out.ms = ms
-	if err != nil {
-		out.wireErr = err
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
-	}
-	res, err := ms.eng.LookupLocalKey(ctx, req.LocalKey)
-	if err = recheckRead(ms, err); err != nil {
-		err = n.mapFencedError(req.Header.ShardID, err)
-		out.wireErr = err
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
-	}
-	var b []byte
-	if res.Status == statestore.TTLKeyNotFound {
-		b = EncodeIdemClaimResp(IdemClaimResp{Status: IdemClaimNotFound})
-	} else {
-		b = EncodeIdemClaimResp(IdemClaimResp{
-			RunID:  res.Value,
-			Status: IdemClaimStatus(res.Status),
-		})
-	}
+	b := EncodeIdemClaimResp(IdemClaimResp{Status: IdemClaimNotFound})
 	out.readBytes = int64(len(b))
 	return msgID, b, out, nil
 }

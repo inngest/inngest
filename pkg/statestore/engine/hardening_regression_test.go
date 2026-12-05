@@ -10,10 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
-	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
@@ -23,21 +21,16 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(9401))
 	coldFS := sim.NewSimFS(sim.NewRand(9402))
-	auxFS := sim.NewSimFS(sim.NewRand(9403))
 
 	eng, err := New(
 		WithClock(clk),
 		WithShardID(1),
 		WithArenaBytes(4<<20),
 		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(auxFS),
 		WithFlushAge(5*time.Second),
-		WithAuxSpillAge(5*time.Second),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -71,9 +64,6 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 			t.Fatalf("AppendItem(B, %d): %v", i, err)
 		}
 	}
-	if _, _, err := engAcquireLease(ctx, eng, makeFenceTestClaimKey(idB, "claim-b")); err != nil {
-		t.Fatalf("AcquireLease(B): %v", err)
-	}
 	if err := eng.FlushWAL(); err != nil {
 		t.Fatalf("FlushWAL: %v", err)
 	}
@@ -98,12 +88,9 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 		t.Fatalf("ApplyReplicatedWithCommit during snapshot install err = %v, want ErrFenced", err)
 	}
 
-	// Write partial cold block and aux segment files to simulate an aborted mid-transfer.
+	// Write partial cold block file to simulate an aborted mid-transfer.
 	if err := eng.WriteColdBlockChunk("blk-000009.dat", 0, make([]byte, cold.PageSize)); err != nil {
 		t.Fatalf("WriteColdBlockChunk: %v", err)
-	}
-	if err := eng.WriteAuxSegmentChunk("aux-idem-00000009.seg", 0, make([]byte, auxSpillPageSize)); err != nil {
-		t.Fatalf("WriteAuxSegmentChunk: %v", err)
 	}
 
 	// Abort the snapshot install.
@@ -126,18 +113,9 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 			t.Fatalf("partial cold block file %s survived AbortSnapshotInstall; files=%v", name, coldNames)
 		}
 	}
-	auxNames, err := auxFS.List()
-	if err != nil {
-		t.Fatalf("auxFS.List: %v", err)
-	}
-	for _, name := range auxNames {
-		if strings.HasPrefix(name, "aux-") {
-			t.Fatalf("partial aux segment file %s survived AbortSnapshotInstall; files=%v", name, auxNames)
-		}
-	}
 
-	// Advance clock well past flushAge and auxSpillAge and run EVERY maintenance,
-	// flush, spill, defrag, drain, and WAL reclaim path.
+	// Advance clock well past flushAge and run EVERY maintenance,
+	// flush, defrag, drain, and WAL reclaim path.
 	clk.Advance(time.Hour)
 	eng.runMaintenanceOnce()
 	eng.tombFlushPass()
@@ -152,9 +130,6 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	}
 	if n, err := eng.FlushForWALBudget(); err != nil || n != 0 {
 		t.Fatalf("FlushForWALBudget after abort = (%d, %v), want (0, nil)", n, err)
-	}
-	if ni, nc, err := eng.SpillAux(); err != nil || ni != 0 || nc != 0 {
-		t.Fatalf("SpillAux after abort = (%d, %d, %v), want (0, 0, nil)", ni, nc, err)
 	}
 	if err := eng.FlushTombstones(); err != nil {
 		t.Fatalf("FlushTombstones after abort: %v", err)
@@ -185,15 +160,6 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	for _, name := range coldNames {
 		if strings.HasPrefix(name, "blk-") {
 			t.Fatalf("cold block %s created after AbortSnapshotInstall; risks ColdLoc ABA with %v", name, coldLocA)
-		}
-	}
-	auxNames, err = auxFS.List()
-	if err != nil {
-		t.Fatalf("auxFS.List after maintenance: %v", err)
-	}
-	for _, name := range auxNames {
-		if strings.HasPrefix(name, "aux-") {
-			t.Fatalf("aux segment %s created after AbortSnapshotInstall", name)
 		}
 	}
 	walStatsAfter := eng.WALStats()
@@ -241,7 +207,6 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 				WithShardID(1),
 				WithArenaBytes(4<<20),
 				WithMaxRuns(256),
-				WithAuxMaxEntries(512),
 				WithWALStore(walFS, wal.WithPerShardLSN(true)),
 				WithColdStore(
 					coldFS,
@@ -254,7 +219,6 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 				WithBackgroundMaintenance(50*time.Millisecond),
 				WithFlushAge(24*time.Hour),
 				WithKeyTTL(24*time.Hour),
-				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -334,133 +298,6 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 	}
 }
 
-type failOnceAuxSpillFS struct {
-	sys.FileStore
-	failNextOpen atomic.Bool
-}
-
-func (f *failOnceAuxSpillFS) Open(name string) (sys.File, error) {
-	if strings.HasPrefix(name, "aux-idem-") && f.failNextOpen.CompareAndSwap(true, false) {
-		return nil, sim.ErrInjectedIO
-	}
-	return f.FileStore.Open(name)
-}
-
-func TestApplyReplicatedCreateRunRetryPreservesLocalIdemKeys(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-
-	primWALFS := sim.NewSimFS(sim.NewRand(9421))
-	prim, err := New(
-		WithClock(clk),
-		WithShardID(1),
-		WithArenaBytes(4<<20),
-		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
-		WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New primary: %v", err)
-	}
-	defer func() { _ = prim.Close() }()
-
-	// Create a run with two distinct local idempotency keys on primary.
-	runID := makeFenceTestRunID(100)
-	req := makeFenceTestCreateState(runID, "retry-idem-primary")
-	localKeyA := statestore.Key128{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 1, 2, 3, 4, 5, 6, 7, 8}
-	localKeyB := statestore.Key128{0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 8, 7, 6, 5, 4, 3, 2, 1}
-	req.Keys.LocalKeys = []statestore.Key128{localKeyA, localKeyB}
-	if _, err := prim.CreateRecord(ctx, req); err != nil {
-		t.Fatalf("primary CreateRecord: %v", err)
-	}
-	if err := prim.FlushWAL(); err != nil {
-		t.Fatalf("primary FlushWAL: %v", err)
-	}
-
-	var recs []wal.Record
-	if err := prim.wal.ReplayShard(1, 0, func(rec wal.Record) error {
-		recs = append(recs, cloneEngineWALRecord(rec))
-		return nil
-	}); err != nil {
-		t.Fatalf("primary ReplayShard: %v", err)
-	}
-	if len(recs) != 1 || recs[0].Type != wal.RecCreateRun {
-		t.Fatalf("expected 1 RecCreateRun record, got %d", len(recs))
-	}
-	createRec := recs[0]
-
-	// Configure follower with a tiny hot idem table (capacity 1 per stripe) and an
-	// auxSpillFS that fails once when spilling the stripe containing localKeyA.
-	follWALFS := sim.NewSimFS(sim.NewRand(9422))
-	follAuxBase := sim.NewSimFS(sim.NewRand(9423))
-	follAuxFS := &failOnceAuxSpillFS{FileStore: follAuxBase}
-	foll, err := New(
-		WithClock(clk),
-		WithShardID(1),
-		WithArenaBytes(4<<20),
-		WithMaxRuns(256),
-		WithAuxMaxEntries(1), // 1 slot per stripe -> filling localKeyA's stripe forces aux spill on restore
-		WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
-		WithAuxSpillStore(follAuxFS),
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New follower: %v", err)
-	}
-	defer func() { _ = foll.Close() }()
-
-	// Fill every slot in localKeyA's stripe in follower's hot idemStore with unrelated
-	// active keys so restoreIdemWithSpill(localKeyA) must spill to auxSpill.
-	targetStripe := auxStripeIndex(idemKey(localKeyA))
-	stripeSlots := len(foll.idem.stripes[targetStripe].slots)
-	for n := 0; n < stripeSlots; n++ {
-		var fillerKey idemKey
-		copy(fillerKey[8:16], localKeyA[8:16])
-		fillerKey[0] = byte(n + 1)
-		fillerKey[1] = byte((n + 1) >> 8)
-		fillerKey[7] = 0x5a
-		if fillerKey == idemKey(localKeyA) || fillerKey == idemKey(localKeyB) {
-			fillerKey[6] ^= 0xff
-		}
-		if err := foll.idem.restoreKeyWithLSN(fillerKey, makeFenceTestRunID(uint64(900+n)), false, clk.NowMS()+time.Hour.Milliseconds(), 0, clk.NowMS()); err != nil {
-			t.Fatalf("seed filler idem key %d: %v", n, err)
-		}
-	}
-
-	// Inject a single auxSpill open failure so the first apply of RecCreateRun creates
-	// the run record in RunIndex and then fails inside restoreIdemWithSpill.
-	follAuxFS.failNextOpen.Store(true)
-	err = foll.ApplyReplicatedWithCommit([]wal.Record{createRec}, createRec.LSN)
-	if !errors.Is(err, sim.ErrInjectedIO) {
-		t.Fatalf("first ApplyReplicatedWithCommit err = %v, want ErrInjectedIO", err)
-	}
-	if exists, err := foll.RecordExists(ctx, runID); err != nil || !exists {
-		t.Fatalf("expected run record to exist after partial first apply: exists=%v err=%v", exists, err)
-	}
-
-	// Retry draining the pending RecCreateRun record; CreateRecord now returns
-	// statestore.ErrAlreadyExists, yet BOTH local idempotency keys must still be restored.
-	if err := foll.ApplyReplicatedWithCommit(nil, createRec.LSN); err != nil {
-		t.Fatalf("retry ApplyReplicatedWithCommit: %v", err)
-	}
-
-	for name, lk := range map[string]statestore.Key128{"localKeyA": localKeyA, "localKeyB": localKeyB} {
-		dupID := makeFenceTestRunID(200)
-		dupReq := makeFenceTestCreateState(dupID, "dup-check")
-		dupReq.Keys.LocalKeys = []statestore.Key128{lk}
-		sec, err := foll.CreateRecord(ctx, dupReq)
-		if !errors.Is(err, statestore.ErrAlreadyExists) {
-			t.Fatalf("CreateRecord with %s err = %v, want ErrAlreadyExists (local idem key was lost on retry!)", name, err)
-		}
-		if sec.Meta.ID != runID {
-			t.Fatalf("CreateRecord with %s resolved to run %s, want %s", name, sec.Meta.ID, runID)
-		}
-	}
-}
-
 func TestApplyReplicatedPreWALValidatesCorruptPayload(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -473,7 +310,6 @@ func TestApplyReplicatedPreWALValidatesCorruptPayload(t *testing.T) {
 		WithMaxRuns(256),
 		WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New primary: %v", err)
@@ -504,7 +340,6 @@ func TestApplyReplicatedPreWALValidatesCorruptPayload(t *testing.T) {
 		WithMaxRuns(256),
 		WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New follower: %v", err)
@@ -609,7 +444,6 @@ func TestCreateRecordReuseTombstonePreservesFirstUnflushedLSNOnUncommittedReplay
 			WithCommitTracking(true),
 			WithReplicationHook(hook),
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -752,7 +586,6 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 		WithCommitTracking(true),
 		WithReplicationHook(hook),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)

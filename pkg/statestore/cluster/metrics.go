@@ -343,8 +343,6 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 	case errors.Is(err, statestore.ErrLimitExceeded),
 		errors.Is(err, statestore.ErrAggregateExceeded),
 		errors.Is(err, kvstore.ErrFull),
-		errors.Is(err, engine.ErrIdemFull),
-		errors.Is(err, engine.ErrClaimFull),
 		errors.Is(err, engine.ErrIndexFull),
 		errors.Is(err, engine.ErrOutOfMemory):
 		return statusLimitExceeded, rejLimitExceeded, true
@@ -933,11 +931,6 @@ func (n *Node) flushShardAndStorageMetrics(
 		coldFlushesDelta int64
 		coldFlushBytes   int64
 		coldDefragsDelta int64
-		auxIdemSegs      int64
-		auxClaimSegs     int64
-		auxIdemEntries   int64
-		auxClaimEntries  int64
-		auxDiskBytes     int64
 
 		tableVersion     int64
 		degraded         bool
@@ -1042,13 +1035,6 @@ func (n *Node) flushShardAndStorageMetrics(
 					coldBlocksAlloc += cs.AllocatedColdBlocks
 					coldBlocksJumbo += cs.AllocatedJumboBlocks
 					coldBlocksFree += cs.FreeBlocks
-
-					as := ms.eng.AuxSpillStats()
-					auxIdemSegs += int64(as.IdemSegments)
-					auxClaimSegs += int64(as.ClaimSegments)
-					auxIdemEntries += as.IdemEntries
-					auxClaimEntries += as.ClaimEntries
-					auxDiskBytes += as.DiskBytes
 				}
 			}
 			if !open {
@@ -1197,12 +1183,6 @@ func (n *Node) flushShardAndStorageMetrics(
 	counter(metrics.IncrStatestoreColdFlushesCounter, coldFlushesDelta, map[string]any{"result": "ok"})
 	counter(metrics.IncrStatestoreColdFlushBytesCounter, coldFlushBytes, nil)
 	counter(metrics.IncrStatestoreColdDefragsCounter, coldDefragsDelta, map[string]any{"result": "ok"})
-
-	gauge(metrics.GaugeStatestoreAuxSpillSegments, auxIdemSegs, map[string]any{"kind": "idem"})
-	gauge(metrics.GaugeStatestoreAuxSpillSegments, auxClaimSegs, map[string]any{"kind": "claim"})
-	gauge(metrics.GaugeStatestoreAuxSpillEntries, auxIdemEntries, map[string]any{"kind": "idem"})
-	gauge(metrics.GaugeStatestoreAuxSpillEntries, auxClaimEntries, map[string]any{"kind": "claim"})
-	gauge(metrics.GaugeStatestoreAuxSpillDiskBytes, auxDiskBytes, nil)
 }
 
 func estimateLagBytes(ackedLSN, lagLSN uint64, ts TailStats) int64 {

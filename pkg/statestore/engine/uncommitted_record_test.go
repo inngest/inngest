@@ -60,12 +60,9 @@ func (m *markerTestEngine) open(t *testing.T, startFenced bool) *Engine {
 		WithShardID(1),
 		WithArenaBytes(16 << 20),
 		WithMaxRuns(512),
-		WithAuxMaxEntries(1024),
 		WithWALStore(m.walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		WithColdStore(m.coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(m.auxFS),
 		WithKeyTTL(24 * time.Hour),
-		WithClaimTTL(2 * time.Hour),
 		WithCommitTracking(true),
 		WithReplicationHook(hook),
 	}
@@ -201,49 +198,6 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		}
 		if len(st.Events) != 1 || !strings.Contains(string(st.Events[0]), "test/event") {
 			t.Fatalf("events after rollback = %s, want the created event", st.Events)
-		}
-	})
-
-	t.Run("renew claim replayed at restart", func(t *testing.T) {
-		ctx := context.Background()
-		m := newMarkerTestEngine(t, 9125)
-		id := makeFenceTestRunID(9126)
-		ck128 := makeFenceTestClaimKey(id, "")
-		claim, _, err := engAcquireLease(ctx, m.eng, ck128)
-		if err != nil || !claim.Claimed() {
-			t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
-		}
-		ck := claimKey(ck128)
-		st := m.eng.claims.stripeFor(ck)
-		st.mu.Lock()
-		token := st.slots[st.findSlotLocked(ck)].token
-		st.mu.Unlock()
-		m.fillCommittedWAL(t, ctx, 9127)
-		term, committed, _, hash := m.eng.WALState()
-
-		m.commit.Store(false)
-		err = writeClaimRenewRecord(ctx, m.eng, id, token, m.clk.NowMS()+(3*time.Hour).Milliseconds())
-		requireOutcomeUnknown(t, "write renew record", err)
-		if err := m.eng.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-
-		m.eng = m.open(t, true)
-		if got := m.eng.CommittedLSN(); got != committed {
-			t.Fatalf("CommittedLSN after restart = %d, want %d", got, committed)
-		}
-		m.eng.Unfence(term)
-		if _, err := m.eng.ReclaimWAL(0); err != nil {
-			t.Fatalf("ReclaimWAL: %v", err)
-		}
-
-		m.rollBackTo(t, term, committed, hash)
-		other, _, err := engAcquireLease(ctx, m.eng, ck128)
-		if err != nil {
-			t.Fatalf("AcquireLease after rollback: %v", err)
-		}
-		if other.Claimed() {
-			t.Fatalf("a second AcquireLease took the committed claim after rollback of its replayed renew")
 		}
 	})
 }

@@ -25,10 +25,6 @@ func makeFenceTestRunID(seed uint64) ulid.ULID {
 	return ulid.MustNew(1_700_000_000_000+seed, nil)
 }
 
-func makeFenceTestClaimKey(id ulid.ULID, idemKey string) statestore.Key128 {
-	return testClaimKey128(fenceTestAcct, fenceTestFn, id, idemKey)
-}
-
 func makeFenceTestCreateState(id ulid.ULID, idemKey string) statestore.CreateRecordReq {
 	return statestore.CreateRecordReq{
 		ID: id,
@@ -54,22 +50,17 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(7101))
 	coldFS := sim.NewSimFS(sim.NewRand(7102))
-	auxFS := sim.NewSimFS(sim.NewRand(7103))
 
 	eng, err := New(
 		WithClock(clk),
 		WithShardID(1),
 		WithArenaBytes(4<<20),
 		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(auxFS),
 		WithFlushAge(10*time.Second),
-		WithAuxSpillAge(10*time.Second),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -103,21 +94,18 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 		t.Fatalf("SealActiveColdBlock: %v", err)
 	}
 
-	// 2. Create a hot run + a finalization claim, and delete coldToDelete so
+	// 2. Create a hot run, and delete coldToDelete so
 	// a cold tombstone is queued and unpersisted.
 	hotID := makeFenceTestRunID(4)
 	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(hotID, "hot-k")); err != nil {
 		t.Fatalf("Create hotID: %v", err)
 	}
-	if _, _, err := engAcquireLease(ctx, eng, makeFenceTestClaimKey(hotID, "")); err != nil {
-		t.Fatalf("AcquireLease: %v", err)
-	}
 	if err := engDelete(ctx, eng, coldToDelete); err != nil {
 		t.Fatalf("Delete coldToDelete: %v", err)
 	}
 
-	// Fence BEFORE advancing time past flushAge / auxSpillAge so background
-	// maintenance sees eligible hot runs, aged aux entries, pending cold
+	// Fence BEFORE advancing time past flushAge so background
+	// maintenance sees eligible hot runs, pending cold
 	// tombstones, defrag candidates, and sealed WAL segments all while fenced.
 	if _, _, _, err := eng.Fence(); err != nil {
 		t.Fatalf("Fence: %v", err)
@@ -132,7 +120,6 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	clk.Advance(time.Minute)
 
 	coldBefore := eng.ColdStats()
-	auxBefore := eng.AuxSpillStats()
 	walBefore := eng.WALStats()
 
 	// Run both maintenanceLoop's body and tombFlushLoop's body while fenced.
@@ -151,7 +138,7 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 		t.Fatal("waitTombFlushPass deadlocked while engine was fenced")
 	}
 
-	// Assert NO persistent cold, tombstone, auxSpill, defrag, or WAL reclaim
+	// Assert NO persistent cold, tombstone, defrag, or WAL reclaim
 	// mutations occurred while fenced.
 	if ent, ok := eng.IndexLookup(hotID); !ok || ent.TierState != TierHot {
 		t.Fatalf("hotID flushed while fenced: ok=%v tier=%v, want TierHot", ok, ent.TierState)
@@ -162,10 +149,6 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	coldAfter := eng.ColdStats()
 	if coldAfter.PwriteCount != coldBefore.PwriteCount || coldAfter.BytesWritten != coldBefore.BytesWritten || coldAfter.DefraggedBlocks != coldBefore.DefraggedBlocks {
 		t.Fatalf("cold store mutated while fenced: before=%+v after=%+v", coldBefore, coldAfter)
-	}
-	auxAfter := eng.AuxSpillStats()
-	if auxAfter.IdemSegments != auxBefore.IdemSegments || auxAfter.ClaimSegments != auxBefore.ClaimSegments || auxAfter.IdemEntries != auxBefore.IdemEntries || auxAfter.ClaimEntries != auxBefore.ClaimEntries {
-		t.Fatalf("auxSpill mutated while fenced: before=%+v after=%+v", auxBefore, auxAfter)
 	}
 	walAfter := eng.WALStats()
 	if walAfter.ReclaimedSegments != walBefore.ReclaimedSegments || walAfter.DurableLSN != walBefore.DurableLSN {
@@ -183,137 +166,8 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	if got := eng.cold.PendingTombstones(); got != 0 {
 		t.Fatalf("pending cold tombstones after Unfence = %d, want 0", got)
 	}
-	auxUnfenced := eng.AuxSpillStats()
-	if auxUnfenced.IdemEntries == 0 || auxUnfenced.ClaimEntries == 0 {
-		t.Fatalf("expected auxSpill entries after Unfence maintenance, got %+v", auxUnfenced)
-	}
 	if got := eng.ColdStats().DefraggedBlocks; got == 0 {
 		t.Fatalf("expected DefragStep to defrag sparse sealed block after Unfence, got DefraggedBlocks=0")
-	}
-}
-
-func TestSpillAux_CommitTrackingSkipsUncommittedEntries(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-	walFS := sim.NewSimFS(sim.NewRand(7201))
-	auxFS := sim.NewSimFS(sim.NewRand(7202))
-
-	var eng *Engine
-	commitEnabled := true
-	hook := fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
-		if commitEnabled {
-			eng.SetCommittedLSN(rec.LSN)
-		}
-		return nil
-	})
-
-	var err error
-	eng, err = New(
-		WithClock(clk),
-		WithShardID(1),
-		WithArenaBytes(4<<20),
-		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
-		WithWALStore(walFS, wal.WithPerShardLSN(true)),
-		WithAuxSpillStore(auxFS),
-		WithAuxSpillAge(10*time.Second),
-		WithReplicationHook(hook),
-
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	// Committed run + committed claim (LSN <= committedLSN).
-	committedID := makeFenceTestRunID(10)
-	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(committedID, "idem-committed")); err != nil {
-		t.Fatalf("Create committed: %v", err)
-	}
-	committedClaimK128 := makeFenceTestClaimKey(committedID, "claim-committed")
-	if _, _, err := engAcquireLease(ctx, eng, committedClaimK128); err != nil {
-		t.Fatalf("AcquireLease committed: %v", err)
-	}
-
-	// Uncommitted run + uncommitted claim (LSN > committedLSN).
-	commitEnabled = false
-	uncommittedID := makeFenceTestRunID(11)
-	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(uncommittedID, "idem-uncommitted")); err != nil {
-		t.Fatalf("Create uncommitted: %v", err)
-	}
-	uncommittedClaimK128 := makeFenceTestClaimKey(uncommittedID, "claim-uncommitted")
-	if _, _, err := engAcquireLease(ctx, eng, uncommittedClaimK128); err != nil {
-		t.Fatalf("AcquireLease uncommitted: %v", err)
-	}
-
-	// Capture uncommitted idem expiry before SpillAux.
-	uncommittedIdemKey := explicitIdemKey(fenceTestAcct, "idem-uncommitted")
-	committedIdemKey := explicitIdemKey(fenceTestAcct, "idem-committed")
-	uncommittedClaimKey := claimKey(uncommittedClaimK128)
-	committedClaimKey := claimKey(committedClaimK128)
-
-	uncommittedExpMS := eng.idem.stripeForKey(uncommittedIdemKey).getActiveLocked(uncommittedIdemKey, clk.NowMS()).expiresAtMS
-
-	// Age past auxSpillAge + watermark margin and call SpillAux.
-	clk.Advance(2 * time.Minute)
-	idemSpilled, claimSpilled, err := eng.SpillAux()
-	if err != nil {
-		t.Fatalf("SpillAux: %v", err)
-	}
-	if idemSpilled != 1 || claimSpilled != 1 {
-		t.Fatalf("SpillAux = (idem=%d, claim=%d), want (1, 1)", idemSpilled, claimSpilled)
-	}
-
-	nowMS := clk.NowMS()
-	// Committed entries must be present in auxSpill.
-	if _, found, err := eng.auxSpill.LookupIdem(committedIdemKey, nowMS); err != nil || !found {
-		t.Fatalf("committed idem missing from auxSpill: found=%v err=%v", found, err)
-	}
-	if _, found, err := eng.auxSpill.LookupClaim(committedClaimKey, nowMS); err != nil || !found {
-		t.Fatalf("committed claim missing from auxSpill: found=%v err=%v", found, err)
-	}
-
-	// Uncommitted entries must NEVER leak into auxSpill and must remain in hot RAM.
-	if _, found, err := eng.auxSpill.LookupIdem(uncommittedIdemKey, nowMS); err != nil || found {
-		t.Fatalf("uncommitted idem leaked to auxSpill: found=%v err=%v", found, err)
-	}
-	if _, found, err := eng.auxSpill.LookupClaim(uncommittedClaimKey, nowMS); err != nil || found {
-		t.Fatalf("uncommitted claim leaked to auxSpill: found=%v err=%v", found, err)
-	}
-	if eng.idem.LiveCount() != 1 {
-		t.Fatalf("hot idem LiveCount = %d, want 1 (uncommitted entry kept hot)", eng.idem.LiveCount())
-	}
-	if eng.claims.LiveCount() != 1 {
-		t.Fatalf("hot claim LiveCount = %d, want 1 (uncommitted claim kept hot)", eng.claims.LiveCount())
-	}
-	if wm := eng.auxSpill.IdemWatermarkExpMS(); wm >= uncommittedExpMS {
-		t.Fatalf("IdemWatermarkExpMS = %d overtook skipped uncommitted entry expiry %d", wm, uncommittedExpMS)
-	}
-
-	// On-demand stripe spill must also skip uncommitted entries when a stripe
-	// is filled with uncommitted keys.
-	stripeIdx := auxStripeIndex(uncommittedIdemKey)
-	st := &eng.idem.stripes[stripeIdx]
-	capSlots := len(st.slots)
-	for i := 0; int(st.liveCount.Load()) < capSlots; i++ {
-		k := fmt.Sprintf("fill-uncommitted-%d", i)
-		ik := explicitIdemKey(fenceTestAcct, k)
-		if auxStripeIndex(ik) != stripeIdx {
-			continue
-		}
-		id := makeFenceTestRunID(uint64(100 + i))
-		if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id, k)); err != nil {
-			t.Fatalf("fill stripe Create %d: %v", i, err)
-		}
-	}
-	spilledN, err := eng.spillIdemStripeIfConfigured(stripeIdx)
-	if err != nil {
-		t.Fatalf("spillIdemStripeIfConfigured: %v", err)
-	}
-	if spilledN != 0 {
-		t.Fatalf("spillIdemStripeIfConfigured spilled %d uncommitted entries, want 0", spilledN)
 	}
 }
 
@@ -330,12 +184,10 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 		WithShardID(1),
 		WithArenaBytes(4<<20),
 		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -358,20 +210,9 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 		t.Fatal("ResetFromColdSnapshot cleared commitTrackingEnabled to false")
 	}
 
-	// Apply replicated claim + enough records to seal a WAL segment so
-	// ReclaimWAL would append RecCheckpoint if commitTrackingEnabled had been cleared.
-	claimID := makeFenceTestRunID(20)
-	ck := claimKey(makeFenceTestClaimKey(claimID, ""))
-	expMS := clk.NowMS() + int64(time.Hour/time.Millisecond)
-	recs := []wal.Record{
-		{
-			Type:    wal.RecClaimFinalization,
-			ShardID: 1,
-			Term:    2,
-			LSN:     6,
-			Payload: encodeWALClaimFinalization(ck, 1, expMS),
-		},
-	}
+	// Apply enough replicated records to seal a WAL segment so ReclaimWAL runs
+	// without appending any unexpected WAL records.
+	var recs []wal.Record
 	for i := 0; i < 12; i++ {
 		rid := makeFenceTestRunID(uint64(30 + i))
 		payload, err := encodeWALSaveStep(clk.NowMS(), rid, "s1", bytes.Repeat([]byte(`"z"`), 40), 0, "")
@@ -382,7 +223,7 @@ func TestResetAndRebuildPreserveCommitTrackingAndSkipRecCheckpoint(t *testing.T)
 			Type:    wal.RecSaveStep,
 			ShardID: 1,
 			Term:    2,
-			LSN:     uint64(7 + i),
+			LSN:     uint64(6 + i),
 			Payload: payload,
 		})
 	}
@@ -430,21 +271,16 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(7401))
 	coldFS := sim.NewSimFS(sim.NewRand(7402))
-	auxFS := sim.NewSimFS(sim.NewRand(7403))
 
 	eng, err := New(
 		WithClock(clk),
 		WithShardID(1),
 		WithArenaBytes(4<<20),
 		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(auxFS),
-		WithAuxSpillAge(time.Second),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -488,14 +324,10 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 		WithShardID(1),
 		WithArenaBytes(4<<20),
 		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(auxFS),
-		WithAuxSpillAge(time.Second),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
@@ -520,142 +352,6 @@ func TestRebuildFromWAL_RejectsPersistedStatePastMaxLSNAndLatchesNeedsCatchup(t 
 	if !eng2.NeedsCatchup() {
 		t.Fatal("expected NeedsCatchup() == true latched after post-wipe RebuildFromWAL failure")
 	}
-
-	// Part D: AuxSpill past maxLSN also rejects bounded RebuildFromWAL.
-	walFS2 := sim.NewSimFS(sim.NewRand(7411))
-	auxFS2 := sim.NewSimFS(sim.NewRand(7412))
-	eng3, err := New(
-		WithClock(clk),
-		WithShardID(1),
-		WithArenaBytes(4<<20),
-		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
-		WithWALStore(walFS2, wal.WithPerShardLSN(true)),
-		WithAuxSpillStore(auxFS2),
-		WithAuxSpillAge(time.Second),
-
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New eng3: %v", err)
-	}
-	defer func() { _ = eng3.Close() }()
-
-	idA := makeFenceTestRunID(50)
-	if _, err := eng3.CreateRecord(ctx, makeFenceTestCreateState(idA, "aux-rb-1")); err != nil {
-		t.Fatalf("Create idA: %v", err)
-	}
-	_, lsnA, _, _ := eng3.WALState()
-	idB := makeFenceTestRunID(51)
-	if _, err := eng3.CreateRecord(ctx, makeFenceTestCreateState(idB, "aux-rb-2")); err != nil {
-		t.Fatalf("Create idB: %v", err)
-	}
-	clk.Advance(time.Minute)
-	if idemSpilled, _, err := eng3.SpillAux(); err != nil || idemSpilled < 2 {
-		t.Fatalf("SpillAux eng3 = (%d, %v), want >= 2", idemSpilled, err)
-	}
-	if err := eng3.RebuildFromWAL(lsnA); !errors.Is(err, ErrNeedCatchup) {
-		t.Fatalf("RebuildFromWAL(%d) after SpillAux past %d = %v, want ErrNeedCatchup", lsnA, lsnA, err)
-	}
-}
-
-func TestCommitSpilledClaimsRenewDoesNotEmitSpuriousReleaseOverride(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Unix(1_760_700_000, 0))
-	walFS := sim.NewSimFS(sim.NewRand(7501))
-	auxFS := sim.NewSimFS(sim.NewRand(7502))
-
-	eng, err := New(
-		WithClock(clk),
-		WithShardID(1),
-		WithArenaBytes(4<<20),
-		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
-		WithWALStore(walFS, wal.WithPerShardLSN(true)),
-		WithAuxSpillStore(auxFS),
-		WithClaimTTL(10*time.Minute),
-
-		WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	ck128 := makeFenceTestClaimKey(makeFenceTestRunID(70), "")
-	claim, _, err := engAcquireLease(ctx, eng, ck128)
-	if err != nil || !claim.Claimed() {
-		t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
-	}
-	ck := claimKey(ck128)
-	st := eng.claims.stripeFor(ck)
-	st.mu.Lock()
-	slot := st.findSlotLocked(ck)
-	if slot == NilSlot {
-		st.mu.Unlock()
-		t.Fatalf("expected hot claim slot")
-	}
-	origToken := st.slots[slot].token
-	origExp := st.slots[slot].expiresAtMS
-	// Simulate spill in progress on this claim.
-	st.slots[slot].spilling = true
-	st.mu.Unlock()
-
-	// a replayed renew record of the same token extends the expiry while the
-	// spill is in flight.
-	clk.Advance(time.Minute)
-	if err := eng.claims.replayClaim(ck, origToken, clk.NowMS()+(30*time.Minute).Milliseconds(), 0, 0); err != nil {
-		t.Fatalf("replayClaim renew while spilling: %v", err)
-	}
-
-	// Complete the in-flight spill for the pre-renewal snapshot.
-	eng.auxSpillMu.Lock()
-	removed, _, err := eng.commitSpilledClaimsLocked([]spilledClaimEntry{{
-		Key:         ck,
-		Token:       origToken,
-		ExpiresAtMS: origExp,
-		IsReleased:  false,
-	}}, nil)
-	eng.auxSpillMu.Unlock()
-	if err != nil {
-		t.Fatalf("commitSpilledClaimsLocked: %v", err)
-	}
-	if removed != 0 {
-		t.Fatalf("expected renewed hot claim to stay in RAM (removed=0), got %d", removed)
-	}
-
-	// Verify hot slot has spilling==false, everSpilled==true, released==false,
-	// and auxSpill does NOT contain a spurious IsReleased:true override.
-	st.mu.Lock()
-	slot = st.findSlotLocked(ck)
-	if slot == NilSlot {
-		st.mu.Unlock()
-		t.Fatalf("renewed hot claim slot unexpectedly freed")
-	}
-	ent := st.slots[slot]
-	st.mu.Unlock()
-	if ent.spilling || !ent.everSpilled || ent.released || ent.overridePending != 0 {
-		t.Fatalf("unexpected hot claim flags after concurrent renew+spill: spilling=%v everSpilled=%v released=%v overridePending=%d",
-			ent.spilling, ent.everSpilled, ent.released, ent.overridePending)
-	}
-
-	nowMS := clk.NowMS()
-	spilled, found, err := eng.auxSpill.LookupClaim(ck, nowMS)
-	if err != nil {
-		t.Fatalf("LookupClaim: %v", err)
-	}
-	if !found || spilled.Token != origToken || spilled.IsReleased {
-		t.Fatalf("auxSpill claim corrupted by spurious release override: found=%v entry=%+v", found, spilled)
-	}
-
-	// A real ReleaseLease afterwards MUST emit IsReleased:true because everSpilled==true.
-	if err := eng.ReleaseLease(ctx, ck128, origToken); err != nil {
-		t.Fatalf("ReleaseLease: %v", err)
-	}
-	if _, foundAfter, err := eng.auxSpill.LookupClaim(ck, nowMS); err != nil || foundAfter {
-		t.Fatalf("expected spilled claim to be released after ReleaseLease: found=%v err=%v", foundAfter, err)
-	}
 }
 
 func TestFlushDirtyForSnapshotRecordsTombstoneLSNForRebuildGuard(t *testing.T) {
@@ -669,12 +365,10 @@ func TestFlushDirtyForSnapshotRecordsTombstoneLSNForRebuildGuard(t *testing.T) {
 		WithShardID(1),
 		WithArenaBytes(4<<20),
 		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -710,23 +404,17 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 	clk := sim.NewSimClock(time.Unix(1_760_720_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(7521))
 	coldFS := sim.NewSimFS(sim.NewRand(7522))
-	auxFS := sim.NewSimFS(sim.NewRand(7523))
 
-	// Boot 1: Create + flush a cold run and spill an active claim at committed LSNs,
-	// then write uncommitted Delete (cold tombstone) and ReleaseFinalization (spilled claim)
-	// directly to WAL without committing or advancing wal.ckpt.
+	// Boot 1: Create + flush a cold run at committed LSN, then write an
+	// uncommitted Delete (cold tombstone) directly to WAL without committing
+	// or advancing wal.ckpt.
 	eng1, err := New(
 		WithClock(clk),
 		WithShardID(1),
 		WithArenaBytes(4<<20),
 		WithMaxRuns(256),
-		WithAuxMaxEntries(512),
 		WithWALStore(walFS, wal.WithPerShardLSN(true)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(auxFS),
-		WithAuxSpillAge(time.Second),
-		WithClaimTTL(time.Hour),
-
 		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
@@ -737,59 +425,40 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 	if _, err := eng1.CreateRecord(ctx, makeFenceTestCreateState(runID, "restart-leak-1")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	claimCK128 := makeFenceTestClaimKey(runID, "")
-	claim, _, err := engAcquireLease(ctx, eng1, claimCK128)
-	if err != nil || !claim.Claimed() {
-		t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
-	}
-	ck := claimKey(claimCK128)
-	st := eng1.claims.stripeFor(ck)
-	st.mu.Lock()
-	claimToken := st.slots[st.findSlotLocked(ck)].token
-	st.mu.Unlock()
-
 	if err := eng1.FlushRun(runID); err != nil {
 		t.Fatalf("FlushRun: %v", err)
-	}
-	clk.Advance(5 * time.Second)
-	if _, claimsSpilled, err := eng1.SpillAux(); err != nil || claimsSpilled == 0 {
-		t.Fatalf("SpillAux: claims=%d err=%v", claimsSpilled, err)
 	}
 	_, committedAnchorLSN, _, committedAnchorHash := eng1.WALState()
 	if err := eng1.wal.SetCheckpoint(1, committedAnchorLSN+1); err != nil {
 		t.Fatalf("SetCheckpoint: %v", err)
 	}
 
-	// Append an uncommitted RecReleaseFinalization for the spilled claim directly
-	// to the WAL (above checkpoint), then crash without committing.
-	uncommittedRelPayload := encodeWALReleaseFinalization(ck, claimToken)
+	// Append an uncommitted RecDeleteRun for the cold run directly to the WAL
+	// (above checkpoint), then crash without committing.
+	uncommittedDelPayload := encodeWALDeleteRun(clk.NowMS(), runID, false, 2, nil, statestore.GlobalKeyRef{}, 0, nil)
 	if _, err := eng1.wal.AppendSync(wal.Record{
-		Type:    wal.RecReleaseFinalization,
+		Type:    wal.RecDeleteRun,
 		ShardID: 1,
 		Term:    1,
-		Payload: uncommittedRelPayload,
+		Payload: uncommittedDelPayload,
 	}); err != nil {
-		t.Fatalf("AppendSync uncommitted release: %v", err)
+		t.Fatalf("AppendSync uncommitted delete: %v", err)
 	}
 	_ = eng1.Close()
 
 	// Boot 2 & Boot 3: Reopen with WithCommitTracking(true) and WithStartFenced(true).
-	// Uncommitted release must NOT leak IsReleased:true into auxSpill across restarts!
+	// Uncommitted delete must NOT flush cold tombstones across restarts!
 	for boot := 2; boot <= 3; boot++ {
 		engN, err := New(
 			WithClock(clk),
 			WithShardID(1),
 			WithArenaBytes(4<<20),
 			WithMaxRuns(256),
-			WithAuxMaxEntries(512),
 			WithWALStore(walFS, wal.WithPerShardLSN(true)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
-			WithAuxSpillStore(auxFS),
 			WithCommitTracking(true),
 			WithStartFenced(true),
-
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("boot %d New: %v", boot, err)
@@ -804,16 +473,8 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 		if reclaimed, err := engN.ReclaimWAL(0); err != nil || reclaimed != 0 {
 			t.Fatalf("boot %d: ReclaimWAL while fenced = (%d, %v), want (0, nil)", boot, reclaimed, err)
 		}
-		// Verify auxSpill still holds the committed claim (no leaked IsReleased:true).
-		spilled, found, err := engN.auxSpill.LookupClaim(ck, clk.NowMS())
-		if err != nil {
-			t.Fatalf("boot %d: LookupClaim: %v", boot, err)
-		}
-		if !found || spilled.Token != claimToken || spilled.IsReleased {
-			t.Fatalf("boot %d: uncommitted release leaked to auxSpill: found=%v entry=%+v", boot, found, spilled)
-		}
 		if boot == 3 {
-			// TruncateWAL back to committedAnchorLSN + RebuildFromWAL must preserve the claim!
+			// TruncateWAL back to committedAnchorLSN + RebuildFromWAL must preserve the cold run!
 			if err := engN.TruncateWAL(1, committedAnchorLSN, committedAnchorHash); err != nil {
 				t.Fatalf("boot 3 TruncateWAL: %v", err)
 			}
@@ -821,12 +482,8 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 				t.Fatalf("boot 3 RebuildFromWAL: %v", err)
 			}
 			engN.Unfence(2)
-			dup, _, err := engAcquireLease(ctx, engN, claimCK128)
-			if err != nil {
-				t.Fatalf("boot 3 AcquireLease after rollback: %v", err)
-			}
-			if dup.Claimed() {
-				t.Fatalf("boot 3: committed claim was lost due to leaked uncommitted release")
+			if ex, err := engN.RecordExists(ctx, runID); err != nil || !ex {
+				t.Fatalf("boot 3: committed cold run lost after rollback: exists=%v err=%v", ex, err)
 			}
 		}
 		_ = engN.Close()
@@ -838,7 +495,6 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	clk := sim.NewSimClock(time.Unix(1_760_800_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(7601))
 	coldFS := sim.NewSimFS(sim.NewRand(7602))
-	auxFS := sim.NewSimFS(sim.NewRand(7603))
 
 	var eng1 *Engine
 	commitEnabled := true
@@ -855,16 +511,11 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		WithShardID(1),
 		WithArenaBytes(8<<20),
 		WithMaxRuns(512),
-		WithAuxMaxEntries(1024),
 		WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
-		WithAuxSpillStore(auxFS),
 		WithFlushAge(10*time.Second),
-		WithAuxSpillAge(10*time.Second),
-		WithClaimTTL(2*time.Hour),
 		WithCommitTracking(true),
 		WithReplicationHook(hook),
-
 		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
@@ -877,19 +528,8 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if _, err := eng1.CreateRecord(ctx, makeFenceTestCreateState(runA, "pin-run-a")); err != nil {
 		t.Fatalf("Create runA: %v", err)
 	}
-	// LSN 2: Committed finalization claim on Run A, later spilled to auxSpill.
-	claimCKA128 := makeFenceTestClaimKey(runA, "")
-	claimRes, _, err := engAcquireLease(ctx, eng1, claimCKA128)
-	if err != nil || !claimRes.Claimed() {
-		t.Fatalf("AcquireLease runA: claimed=%v err=%v", claimRes.Claimed(), err)
-	}
-	claimKeyA := claimKey(claimCKA128)
-	stA := eng1.claims.stripeFor(claimKeyA)
-	stA.mu.Lock()
-	claimTokenA := stA.slots[stA.findSlotLocked(claimKeyA)].token
-	stA.mu.Unlock()
 
-	// LSN 3..500: Committed Run B + step + metadata updates so Run B's LastMutLSN == 500.
+	// LSN 2..500: Committed Run B + step + metadata updates so Run B's LastMutLSN == 500.
 	runB := makeFenceTestRunID(202)
 	if _, err := eng1.CreateRecord(ctx, makeFenceTestCreateState(runB, "cold-run-b")); err != nil {
 		t.Fatalf("Create runB: %v", err)
@@ -897,7 +537,7 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if _, err := engAppendItem(ctx, eng1, runB, "s-1", []byte(`{"ok":true}`), 0); err != nil {
 		t.Fatalf("AppendItem runB: %v", err)
 	}
-	for ver := 5; ver <= 500; ver++ {
+	for ver := 4; ver <= 500; ver++ {
 		if err := eng1.UpdateRecordMeta(ctx, runB, testMetaPatch(int64(ver), time.Unix(1_760_800_000, 0).UTC(), false, false)); err != nil {
 			t.Fatalf("UpdateRecordMeta %d: %v", ver, err)
 		}
@@ -917,11 +557,6 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if got := eng1.wal.PersistedCommittedLSN(1); got < 500 {
 		t.Fatalf("PersistedCommittedLSN after FlushRun(runB@500) = %d, want >= 500", got)
 	}
-	// Spill Run A's committed claim (LSN=2) to auxSpill while keeping Run A hot.
-	clk.Advance(20 * time.Second)
-	if _, claimsSpilled, err := eng1.SpillAux(); err != nil || claimsSpilled == 0 {
-		t.Fatalf("SpillAux committed claim: claims=%d err=%v", claimsSpilled, err)
-	}
 	if _, err := eng1.ReclaimWAL(0); err != nil {
 		t.Fatalf("ReclaimWAL: %v", err)
 	}
@@ -929,10 +564,10 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		t.Fatalf("expected Run A at LSN=1 to pin wal.Checkpoint <= 1, got %d", got)
 	}
 
-	// Now stage uncommitted LSN 501..505 (commitEnabled=false so committedLSN stays 500).
+	// Now stage uncommitted LSN 501..503 (commitEnabled=false so committedLSN stays 500).
 	commitEnabled = false
 	runC := makeFenceTestRunID(203)
-	// LSN 501: uncommitted Create (hot run + idem).
+	// LSN 501: uncommitted Create (hot run).
 	if _, err := eng1.CreateRecord(ctx, makeFenceTestCreateState(runC, "uncommitted-run-c")); err != nil {
 		t.Fatalf("Create runC (LSN 501): %v", err)
 	}
@@ -940,23 +575,14 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if _, err := engAppendItem(ctx, eng1, runC, "s-uncommitted", []byte(`"draft"`), 0); err != nil {
 		t.Fatalf("AppendItem runC (LSN 502): %v", err)
 	}
-	// LSN 503: uncommitted ClaimFinalization on Run C.
-	claimCKC128 := makeFenceTestClaimKey(runC, "")
-	if cRes, _, err := engAcquireLease(ctx, eng1, claimCKC128); err != nil || !cRes.Claimed() {
-		t.Fatalf("AcquireLease runC (LSN 503): claimed=%v err=%v", cRes.Claimed(), err)
-	}
-	// LSN 504: uncommitted Delete of cold Run B (queues pending cold tombstone).
+	// LSN 503: uncommitted Delete of cold Run B (queues pending cold tombstone).
 	if err := engDelete(ctx, eng1, runB); err != nil {
-		t.Fatalf("Delete runB (LSN 504): %v", err)
-	}
-	// LSN 505: uncommitted ReleaseFinalization of Run A's spilled claim.
-	if err := eng1.ReleaseLease(ctx, claimCKA128, claimTokenA); err != nil {
-		t.Fatalf("ReleaseLease runA (LSN 505): %v", err)
+		t.Fatalf("Delete runB (LSN 503): %v", err)
 	}
 
 	_, durAfterUncommitted, _, _ := eng1.WALState()
-	if durAfterUncommitted != 505 {
-		t.Fatalf("durAfterUncommitted = %d, want 505", durAfterUncommitted)
+	if durAfterUncommitted != 503 {
+		t.Fatalf("durAfterUncommitted = %d, want 503", durAfterUncommitted)
 	}
 	if got := eng1.CommittedLSN(); got != 500 {
 		t.Fatalf("eng1 CommittedLSN = %d, want 500", got)
@@ -968,27 +594,18 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		t.Fatalf("Close eng1: %v", err)
 	}
 
-	uncommittedIdemKeyC := explicitIdemKey(fenceTestAcct, "uncommitted-run-c")
-	uncommittedClaimKeyC := claimKey(claimCKC128)
-
 	// Verify across TWO restarts that e.CommittedLSN() restores cleanly to 500
-	// (never 505!) and uncommitted LSN 501..505 never touch cold, tombstones,
-	// or auxSpill.
+	// (never 503!) and uncommitted LSN 501..503 never touch cold or tombstones.
 	for boot := 2; boot <= 3; boot++ {
 		engN, err := New(
 			WithClock(clk),
 			WithShardID(1),
 			WithArenaBytes(8<<20),
 			WithMaxRuns(512),
-			WithAuxMaxEntries(1024),
 			WithWALStore(walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(512)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
-			WithAuxSpillStore(auxFS),
 			WithFlushAge(10*time.Second),
-			WithAuxSpillAge(10*time.Second),
-			WithClaimTTL(2*time.Hour),
 			WithCommitTracking(true),
-
 			WithKeyTTL(24*time.Hour),
 		)
 		if err != nil {
@@ -998,8 +615,8 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		if got := engN.CommittedLSN(); got != 500 {
 			t.Fatalf("boot %d: CommittedLSN() = %d, want 500", boot, got)
 		}
-		if got := engN.DurableLSN(); got != 505 {
-			t.Fatalf("boot %d: DurableLSN() = %d, want 505", boot, got)
+		if got := engN.DurableLSN(); got != 503 {
+			t.Fatalf("boot %d: DurableLSN() = %d, want 503", boot, got)
 		}
 		if got := engN.wal.Checkpoint(1); got > 1 {
 			t.Fatalf("boot %d: wal.Checkpoint(1) = %d, want <= 1", boot, got)
@@ -1008,8 +625,8 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 			t.Fatalf("boot %d: PersistedCommittedLSN(1) = %d, want 500", boot, got)
 		}
 
-		// Advance clock past flushAge and auxSpillAge and exercise flush /
-		// tombstone / spill paths. Uncommitted 501..505 must never persist.
+		// Advance clock past flushAge and exercise flush / tombstone paths.
+		// Uncommitted 501..503 must never persist.
 		clk.Advance(time.Minute)
 		if err := engN.FlushRun(runC); err != nil {
 			t.Fatalf("boot %d FlushRun(runC): %v", boot, err)
@@ -1018,9 +635,6 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 			t.Fatalf("boot %d FlushTombstones: %v", boot, err)
 		}
 		engN.tombFlushPass()
-		if _, _, err := engN.SpillAux(); err != nil {
-			t.Fatalf("boot %d SpillAux: %v", boot, err)
-		}
 		if boot == 3 {
 			// Also run a full maintenance pass (including FlushAgedRuns) on boot 3.
 			engN.runMaintenanceOnce()
@@ -1039,23 +653,9 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		if got := engN.coldMaxFlushedLSN.Load(); got > 500 {
 			t.Fatalf("boot %d: coldMaxFlushedLSN = %d > 500 (uncommitted state leaked to cold)", boot, got)
 		}
-		if got := engN.auxSpillMaxLSN.Load(); got > 500 {
-			t.Fatalf("boot %d: auxSpillMaxLSN = %d > 500 (uncommitted state leaked to auxSpill)", boot, got)
-		}
-		nowMS := clk.NowMS()
-		if _, found, err := engN.auxSpill.LookupIdem(uncommittedIdemKeyC, nowMS); err != nil || found {
-			t.Fatalf("boot %d: uncommitted idem leaked to auxSpill: found=%v err=%v", boot, found, err)
-		}
-		if _, found, err := engN.auxSpill.LookupClaim(uncommittedClaimKeyC, nowMS); err != nil || found {
-			t.Fatalf("boot %d: uncommitted claim leaked to auxSpill: found=%v err=%v", boot, found, err)
-		}
-		spilledA, foundA, err := engN.auxSpill.LookupClaim(claimKeyA, nowMS)
-		if err != nil || !foundA || spilledA.Token != claimTokenA || spilledA.IsReleased {
-			t.Fatalf("boot %d: committed spilled claim A corrupted by uncommitted release: found=%v entry=%+v err=%v", boot, foundA, spilledA, err)
-		}
 
 		if boot == 3 {
-			// Roll back uncommitted suffix 501..505 to persisted commit point 500.
+			// Roll back uncommitted suffix 501..503 to persisted commit point 500.
 			if err := engN.TruncateWAL(1, 500, hashAt500); err != nil {
 				t.Fatalf("boot 3 TruncateWAL(500): %v", err)
 			}
@@ -1077,13 +677,6 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 			}
 			if ex, err := engN.RecordExists(ctx, runC); err != nil || ex {
 				t.Fatalf("boot 3 after rollback: uncommitted runC should be gone: exists=%v err=%v", ex, err)
-			}
-			dupClaim, _, err := engAcquireLease(ctx, engN, claimCKA128)
-			if err != nil {
-				t.Fatalf("boot 3 AcquireLease runA after rollback: %v", err)
-			}
-			if dupClaim.Claimed() {
-				t.Fatalf("boot 3: committed spilled claim A was lost after rollback")
 			}
 		}
 
