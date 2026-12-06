@@ -67,4 +67,16 @@ type (
 	QueueCold [25]struct{}
 	// QueueColdIO protects ODirectFIFOWheelStore file handle LRU cache.
 	QueueColdIO [26]struct{}
+	// QueueColdIndex guards ColdIndex (PebbleColdIndex / MemColdIndex)
+	// metadata, snapshot pins, and flush state; acquired under QueueColdGate,
+	// QueueCommit -> QueueStripe, or QueueTracker; never acquires any Table or
+	// coldqueue lock.
+	QueueColdIndex [27]struct{}
+	// QueuePtrRegistry is a strict leaf RWMutex for pointerRegistry
+	// (ptrByHash + scopeToPtrs), readable from coldqueue callbacks; never
+	// acquires any other lock.
+	QueuePtrRegistry [28]struct{}
+	// QueueTombLeaf is a strict leaf RWMutex for tombstones + coldSuperseded,
+	// readable from coldqueue callbacks; never acquires any other lock.
+	QueueTombLeaf [29]struct{}
 )

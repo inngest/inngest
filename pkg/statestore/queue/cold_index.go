@@ -1,0 +1,160 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+)
+
+// Common sentinel errors returned by ColdIndex implementations.
+var (
+	ErrColdIndexClosed           = errors.New("statestore/queue: cold index closed")
+	ErrColdIndexCorrupt          = errors.New("statestore/queue: corrupt cold index record")
+	ErrColdIndexInvalidArg       = errors.New("statestore/queue: invalid cold index argument")
+	ErrColdIndexInstallNotActive = errors.New("statestore/queue: cold index snapshot install is not active")
+)
+
+// EpochRange represents an inclusive range [From, To] of aborted spill epochs.
+// Entries written during an aborted epoch (for example, spilled before a crash
+// without being committed into a 0x13 checkpoint) are invisible to reads and
+// reclaimed lazily on subsequent deletes or compactions.
+type EpochRange struct {
+	From uint64
+	To   uint64
+}
+
+// IsEpochAborted reports whether epoch falls within any inclusive range in aborted.
+func IsEpochAborted(epoch uint64, aborted []EpochRange) bool {
+	for _, r := range aborted {
+		if epoch >= r.From && epoch <= r.To {
+			return true
+		}
+	}
+	return false
+}
+
+// IsValidColdIdxEpoch reports whether epoch is visible under the explicit
+// upper bound maxValid and aborted epoch ranges.
+//
+// Callers always pass an explicit maxValid (e.g., currentSpillEpoch at runtime
+// or committedEpoch on recovery): maxValid == 0 means no valid epochs exist yet.
+func IsValidColdIdxEpoch(epoch, maxValid uint64, aborted []EpochRange) bool {
+	return epoch > 0 && epoch <= maxValid && !IsEpochAborted(epoch, aborted)
+}
+
+// ColdIndexEntry describes one spilled queue item indexed in ColdIndex.
+//
+// GetItem returns the full entry including ItemID. ItemsByGroup scans the
+// compact group index and leaves ItemID nil.
+type ColdIndexEntry struct {
+	ItemIDHash  ItemKey
+	GroupID     [16]byte
+	PointerHash coldqueue.PointerHash
+	AtMS        int64
+	EnqueueLSN  uint64
+	MutLSN      uint64
+	ColdLoc     coldqueue.ColdLocHint
+	IsWheel     bool
+	SpillEpoch  uint64
+	ItemID      []byte
+}
+
+// ColdIndexDeleteKey identifies the item and group index records to purge for
+// an item when deleting entries up to a maximum spill epoch.
+type ColdIndexDeleteKey struct {
+	ItemIDHash ItemKey
+	GroupID    [16]byte
+}
+
+// ColdIndexSnapshotFile describes one file exported by ColdIndex as part of a
+// 2-family catchup snapshot (SnapshotFamilyAux).
+type ColdIndexSnapshotFile struct {
+	Name string
+	Size int64
+}
+
+// ColdIndex is a durable secondary index for cold-spilled queue items, keyed
+// append-only by (ItemIDHash, ^SpillEpoch) and (GroupID, ItemIDHash, ^SpillEpoch)
+// so re-spills in newer epochs never overwrite committed older epochs and crash
+// recovery rolls back uncommitted epochs solely via (maxValidEpoch, aborted).
+type ColdIndex interface {
+	// PutBatch writes item ('i') and group ('g') records tagged with spillEpoch
+	// and updates MaxWrittenEpoch in one atomic un-synced batch.
+	// spillEpoch must be > 0.
+	PutBatch(spillEpoch uint64, entries []ColdIndexEntry) error
+
+	// DeleteKeys removes 'i' and 'g' records for each key whose
+	// spillEpoch <= maxSpillEpoch so deferred deletes never touch entries
+	// written in newer epochs.
+	DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error
+
+	// GetItem returns the newest valid entry for itemKey with
+	// IsValidColdIdxEpoch(entry.SpillEpoch, maxValidEpoch, aborted).
+	// Callers always pass an explicit maxValidEpoch (0 means no valid epochs).
+	GetItem(itemKey ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error)
+
+	// ItemsByGroup returns the newest valid entry per ItemIDHash in groupID,
+	// deduplicated by ItemIDHash and ordered by ItemIDHash ascending.
+	// Compact group records omit ItemID (returned entries have ItemID == nil).
+	// Callers always pass an explicit maxValidEpoch (0 means no valid epochs).
+	ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([]ColdIndexEntry, error)
+
+	// Flush persists all buffered writes to durable storage, respecting ctx
+	// cancellation and surfacing background storage errors.
+	Flush(ctx context.Context) error
+
+	// MaxWrittenEpoch returns the highest spillEpoch passed to PutBatch and
+	// observed by this index (persisted across reopens).
+	MaxWrittenEpoch() uint64
+
+	// RecordCommittedEpoch records the latest checkpoint-committed spill epoch
+	// in index metadata (made durable by the subsequent Flush).
+	RecordCommittedEpoch(committedEpoch uint64) error
+
+	// BackgroundError returns the most recent asynchronous storage error (e.g.
+	// Pebble flush/compaction error), or nil if none is active.
+	BackgroundError() error
+
+	// PinSnapshotWithHandle flushes and pins an immutable point-in-time snapshot
+	// of the index for catchup transfer (SnapshotFamilyAux). Multiple pins may
+	// overlap; each pin stays readable until its returned unpin callback runs.
+	PinSnapshotWithHandle() (pinID uint64, files []ColdIndexSnapshotFile, unpin func(), err error)
+
+	// ReadSnapshotChunkForPin reads up to len(buf) bytes from file name at byte
+	// offset off inside the active snapshot pinID.
+	ReadSnapshotChunkForPin(pinID uint64, name string, off int64, buf []byte) (int, error)
+
+	// WipeForInstall closes/clears local index state and prepares a staging
+	// area for receiving snapshot files via WriteSnapshotChunk/FinalizeSnapshotFile.
+	WipeForInstall() error
+
+	// WriteSnapshotChunk writes data at byte offset off of snapshot file name
+	// in the active install staging area. Safe to call concurrently across
+	// distinct files from multiple goroutines.
+	WriteSnapshotChunk(name string, off int64, data []byte) error
+
+	// FinalizeSnapshotFile fsyncs and finalizes snapshot file name in the active
+	// install staging area, creating an empty file if name received no
+	// WriteSnapshotChunk calls (e.g. 0-byte Pebble markers and log files).
+	FinalizeSnapshotFile(name string) error
+
+	// CommitSnapshotInstall atomically swaps the staged snapshot into place and
+	// reopens the index from the installed files.
+	CommitSnapshotInstall() error
+
+	// AbortSnapshotInstall discards any staged snapshot install state.
+	AbortSnapshotInstall() error
+
+	// Close releases all index resources and cleans up any active pins or
+	// staging directories. Safe to call multiple times.
+	Close() error
+}
+
+func validColdIndexSnapshotFilename(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\")
+}
