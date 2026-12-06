@@ -560,9 +560,11 @@ func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in 
 	// checkpoint cut (preventing post-crash orphan cold copies from resurrecting
 	// ahead of later spills and inverting LaneNormal FIFO order).
 	activeSharedSynced := make(map[uint32]uint16)
-	for ak, w := range s.activeShared {
-		if ak.vshard == vshard && w != nil {
-			activeSharedSynced[w.blockID] = w.syncedSlot
+	for _, activeMap := range []map[sharedActiveKey]*sharedBlockWriter{s.activeSharedFIFO, s.activeSharedWheel} {
+		for ak, w := range activeMap {
+			if ak.vshard == vshard && w != nil {
+				activeSharedSynced[w.blockID] = w.syncedSlot
+			}
 		}
 	}
 	activeDedFlushed := make(map[uint32]uint16)

@@ -566,8 +566,10 @@ func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
 	s.wheel = make(map[wheelBucketKey]*wheelBucketState)
 	s.wheelSeqWatermarks = make(map[wheelBucketKey]uint64)
 	s.wheelSeqWatermarkBlockEpoch = make(map[wheelBucketKey]uint64)
-	s.activeShared = make(map[sharedActiveKey]*sharedBlockWriter)
-	s.allocatingShared = make(map[sharedActiveKey]chan struct{})
+	s.activeSharedFIFO = make(map[sharedActiveKey]*sharedBlockWriter)
+	s.activeSharedWheel = make(map[sharedActiveKey]*sharedBlockWriter)
+	s.allocatingSharedFIFO = make(map[sharedActiveKey]chan struct{})
+	s.allocatingSharedWheel = make(map[sharedActiveKey]chan struct{})
 	s.stagingHead = nil
 	s.stagingTail = nil
 	s.stagingCount = 0
@@ -809,52 +811,54 @@ func (s *ODirectFIFOWheelStore) registerRecoveredDedicatedLocked(
 		ownerKind = SlotOwnerWheel
 	}
 	seg := &coldSegRef{
-		blockID:       hdr.BlockID,
-		blockEpoch:    hdr.BlockEpoch,
-		blockType:     hdr.BlockType,
-		seqNum:        hdr.SeqNum,
-		vshard:        hdr.VShardID,
-		ownerKind:     ownerKind,
-		ptr:           hdr.PointerHash,
-		lane:          hdr.LaneID,
-		wheelLevel:    hdr.WheelLevel,
-		bucketTimeSec: hdr.BucketTimeSec,
-		minAtMS:       minAtMS,
-		maxAtMS:       maxAtMS,
-		minGroupTS:    minGroupTS,
-		maxGroupTS:    maxGroupTS,
-		minEnqueueLSN: minLSN,
-		maxEnqueueLSN: maxLSN,
-		totalItems:    totalItems,
-		validBytes:    validBytes,
-		usedPages:     usedPages,
-		sealed:        true,
-		live:          true,
+		blockID:         hdr.BlockID,
+		blockEpoch:      hdr.BlockEpoch,
+		blockType:       hdr.BlockType,
+		seqNum:          hdr.SeqNum,
+		vshard:          hdr.VShardID,
+		ownerKind:       ownerKind,
+		ptr:             hdr.PointerHash,
+		lane:            hdr.LaneID,
+		wheelLevel:      hdr.WheelLevel,
+		bucketTimeSec:   hdr.BucketTimeSec,
+		minAtMS:         minAtMS,
+		maxAtMS:         maxAtMS,
+		minGroupTS:      minGroupTS,
+		maxGroupTS:      maxGroupTS,
+		minEnqueueLSN:   minLSN,
+		maxEnqueueLSN:   maxLSN,
+		scrubBarrierLSN: hdr.ScrubBarrierLSN,
+		totalItems:      totalItems,
+		validBytes:      validBytes,
+		usedPages:       usedPages,
+		sealed:          true,
+		live:            true,
 	}
 	meta := &BlockMeta{
-		BlockID:       hdr.BlockID,
-		BlockEpoch:    hdr.BlockEpoch,
-		BlockType:     hdr.BlockType,
-		State:         BlockStateSealed,
-		VShard:        hdr.VShardID,
-		PointerHash:   hdr.PointerHash,
-		Lane:          hdr.LaneID,
-		Flags:         hdr.Flags,
-		WheelLevel:    hdr.WheelLevel,
-		BucketTimeSec: hdr.BucketTimeSec,
-		SeqNum:        hdr.SeqNum,
-		CreatedAtMS:   s.clock.NowMS(),
-		MinAtMS:       minAtMS,
-		MaxAtMS:       maxAtMS,
-		MinGroupTS:    minGroupTS,
-		MaxGroupTS:    maxGroupTS,
-		MinEnqueueLSN: minLSN,
-		MaxEnqueueLSN: maxLSN,
-		TotalItems:    int32(totalItems),
-		LiveItems:     int32(totalItems),
-		ValidBytes:    validBytes,
-		UsedPages:     usedPages,
-		Seg:           seg,
+		BlockID:         hdr.BlockID,
+		BlockEpoch:      hdr.BlockEpoch,
+		BlockType:       hdr.BlockType,
+		State:           BlockStateSealed,
+		VShard:          hdr.VShardID,
+		PointerHash:     hdr.PointerHash,
+		Lane:            hdr.LaneID,
+		Flags:           hdr.Flags,
+		WheelLevel:      hdr.WheelLevel,
+		BucketTimeSec:   hdr.BucketTimeSec,
+		SeqNum:          hdr.SeqNum,
+		CreatedAtMS:     s.clock.NowMS(),
+		MinAtMS:         minAtMS,
+		MaxAtMS:         maxAtMS,
+		MinGroupTS:      minGroupTS,
+		MaxGroupTS:      maxGroupTS,
+		MinEnqueueLSN:   minLSN,
+		MaxEnqueueLSN:   maxLSN,
+		ScrubBarrierLSN: hdr.ScrubBarrierLSN,
+		TotalItems:      int32(totalItems),
+		LiveItems:       int32(totalItems),
+		ValidBytes:      validBytes,
+		UsedPages:       usedPages,
+		Seg:             seg,
 	}
 	s.blocks[hdr.BlockID] = meta
 
@@ -929,7 +933,7 @@ func (s *ODirectFIFOWheelStore) recoverSharedSlabBlockLocked(
 					}
 					s.attachRecoveredSharedSlotLocked(meta, uint16(i), parked, e.OwnerKind, e.LaneOrLevel, e.VShard,
 						e.PointerHash, e.BucketTimeSec, e.SeqNum, e.MinAtMS, e.MaxAtMS, e.MinGroupTS, e.MaxGroupTS,
-						minLSN, e.MaxEnqueueLSN, uint32(e.ItemCount), int64(e.ValidBytes))
+						minLSN, e.MaxEnqueueLSN, e.ScrubBarrierLSN, uint32(e.ItemCount), int64(e.ValidBytes))
 				}
 				s.blocks[hdr.BlockID] = meta
 				return nil
@@ -1014,7 +1018,7 @@ func (s *ODirectFIFOWheelStore) recoverSharedSlabBlockLocked(
 	for i, sh := range validHdrs {
 		s.attachRecoveredSharedSlotLocked(meta, uint16(i), parked, sh.OwnerKind, sh.LaneOrLevel, sh.VShard,
 			sh.PointerHash, sh.BucketTimeSec, sh.SeqNum, sh.MinAtMS, sh.MaxAtMS, sh.MinGroupTS, sh.MaxGroupTS,
-			sh.MinEnqueueLSN, sh.MaxEnqueueLSN, sh.ItemCount, int64(sh.ValidBytes))
+			sh.MinEnqueueLSN, sh.MaxEnqueueLSN, sh.ScrubBarrierLSN, sh.ItemCount, int64(sh.ValidBytes))
 	}
 	s.blocks[hdr.BlockID] = meta
 	return nil
@@ -1032,36 +1036,41 @@ func (s *ODirectFIFOWheelStore) attachRecoveredSharedSlotLocked(
 	seqNum uint64,
 	minAtMS, maxAtMS int64,
 	minGroupTS, maxGroupTS int64,
-	minLSN, maxLSN uint64,
+	minLSN, maxLSN, scrubBarrierLSN uint64,
 	itemCount uint32,
 	validBytes int64,
 ) {
 	seg := &coldSegRef{
-		blockID:       meta.BlockID,
-		blockEpoch:    meta.BlockEpoch,
-		blockType:     BlockTypeFIFOSharedSlab,
-		slotIdx:       slotIdx,
-		seqNum:        seqNum,
-		vshard:        vshard,
-		ownerKind:     ownerKind,
-		parked:        parked,
-		minAtMS:       minAtMS,
-		maxAtMS:       maxAtMS,
-		minGroupTS:    minGroupTS,
-		maxGroupTS:    maxGroupTS,
-		minEnqueueLSN: minLSN,
-		maxEnqueueLSN: maxLSN,
-		totalItems:    itemCount,
-		validBytes:    validBytes,
-		sealed:        true,
-		live:          true,
+		blockID:         meta.BlockID,
+		blockEpoch:      meta.BlockEpoch,
+		blockType:       BlockTypeFIFOSharedSlab,
+		slotIdx:         slotIdx,
+		seqNum:          seqNum,
+		vshard:          vshard,
+		ownerKind:       ownerKind,
+		parked:          parked,
+		minAtMS:         minAtMS,
+		maxAtMS:         maxAtMS,
+		minGroupTS:      minGroupTS,
+		maxGroupTS:      maxGroupTS,
+		minEnqueueLSN:   minLSN,
+		maxEnqueueLSN:   maxLSN,
+		scrubBarrierLSN: scrubBarrierLSN,
+		totalItems:      itemCount,
+		validBytes:      validBytes,
+		sealed:          true,
+		live:            true,
 	}
 	if ownerKind == SlotOwnerFIFO {
+		meta.SharedOwnerKind = SlotOwnerFIFO
 		seg.ptr = ptr
 		seg.lane = LaneID(laneOrLevel)
 		st := s.getOrCreateFIFOLocked(vshard, seg.ptr, seg.lane, parked)
 		st.segs = append(st.segs, seg)
 	} else {
+		if meta.SharedOwnerKind == 0 {
+			meta.SharedOwnerKind = SlotOwnerWheel
+		}
 		seg.wheelLevel = laneOrLevel
 		seg.bucketTimeSec = bucketTimeSec
 		wb := s.getOrCreateWheelBucketLocked(vshard, seg.wheelLevel, seg.bucketTimeSec)

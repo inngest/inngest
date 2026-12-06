@@ -394,7 +394,14 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 	// Seal the active 0x11 shared block as well so both the 0x11 prefix and the
 	// 0x12 dedicated wheel block are sealed scrub candidates.
 	s.mu.Lock()
-	for _, w := range s.activeShared {
+	var activeWriters []*sharedBlockWriter
+	for _, w := range s.activeSharedFIFO {
+		activeWriters = append(activeWriters, w)
+	}
+	for _, w := range s.activeSharedWheel {
+		activeWriters = append(activeWriters, w)
+	}
+	for _, w := range activeWriters {
 		if err := s.sealSharedWriterLocked(w); err != nil {
 			s.mu.Unlock()
 			t.Fatalf("seal active shared: %v", err)

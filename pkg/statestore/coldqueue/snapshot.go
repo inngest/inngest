@@ -137,11 +137,14 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 				}
 			}
 
-			// 2. Collect and seal all active 0x11 shared writers so future writes allocate
-			// new blocks and never mutate any block pinned by this snapshot
-			// (disk writes & Fdatasync run strictly outside s.mu).
+			// 2. Collect and seal all active 0x11 shared writers (FIFO + Wheel pools)
+			// so future writes allocate new blocks and never mutate any block pinned by
+			// this snapshot (disk writes & Fdatasync run strictly outside s.mu).
 			var sharedWriters []*sharedBlockWriter
-			for _, w := range s.activeShared {
+			for _, w := range s.activeSharedFIFO {
+				sharedWriters = append(sharedWriters, w)
+			}
+			for _, w := range s.activeSharedWheel {
 				sharedWriters = append(sharedWriters, w)
 			}
 			for _, w := range sharedWriters {
@@ -164,7 +167,7 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 			if err := s.checkOpenLocked(); err != nil {
 				return err
 			}
-			if s.stagingHead == nil && len(s.activeShared) == 0 && s.dedicatedHead == nil {
+			if s.stagingHead == nil && len(s.activeSharedFIFO) == 0 && len(s.activeSharedWheel) == 0 && s.dedicatedHead == nil {
 				return nil
 			}
 		}

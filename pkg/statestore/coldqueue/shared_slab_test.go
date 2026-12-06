@@ -40,7 +40,7 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 
 		// Locate the active 0x11 shared block ID.
 		st.mu.Lock()
-		w := st.activeShared[sharedActiveKey{vshard: 0, parked: false}]
+		w := st.activeSharedFIFO[sharedActiveKey{vshard: 0, parked: false}]
 		if w == nil {
 			st.mu.Unlock()
 			t.Fatal("expected active 0x11 shared writer after slot 0 flush")
@@ -169,7 +169,7 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 		}
 
 		st.mu.Lock()
-		sharedBlockID := st.activeShared[sharedActiveKey{vshard: 0, parked: false}].blockID
+		sharedBlockID := st.activeSharedFIFO[sharedActiveKey{vshard: 0, parked: false}].blockID
 		st.mu.Unlock()
 
 		item1 := makeTestItem(200, PointerHashFromUint64(20), now+2, now, 2, 512)

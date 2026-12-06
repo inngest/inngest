@@ -46,9 +46,10 @@ func (s *ODirectFIFOWheelStore) DefragStep(
 }
 
 // DefragStepItems compacts sparse sealed 0x11/0x10/0x12 blocks and (when
-// opts.MaxDeadLSN > 0) scrubs up to opts.MaxScrubBlocks sealed blocks whose
-// minimum live segment LSN <= opts.MaxDeadLSN, using ItemTombstoneCheck and
-// reporting exact per-pointer dropped counts and DroppedKeys.
+// opts.MaxDeadLSN > 0 or opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0)
+// scrubs up to opts.MaxScrubBlocks sealed blocks whose effective minimum live
+// segment LSN qualifies, using ItemTombstoneCheck and reporting exact
+// per-pointer dropped counts and DroppedKeys.
 func (s *ODirectFIFOWheelStore) DefragStepItems(
 	ctx context.Context,
 	opts DefragOptions,
@@ -63,15 +64,21 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 	if maxScrub <= 0 {
 		maxScrub = defaultDefragMaxScrubBlk
 	}
+	var scrubBarrier uint64
+	if isDead != nil {
+		scrubBarrier = opts.ScrubBarrierLSN
+	}
 
 	type defragCand struct {
-		blockID   uint32
-		scrubOnly bool
+		blockID    uint32
+		scrubOnly  bool
+		ageRewrite bool
 	}
 	type scrubCand struct {
-		blockID   uint32
-		blockType BlockType
-		minLSN    uint64
+		blockID    uint32
+		blockType  BlockType
+		minLSN     uint64
+		ageRewrite bool
 	}
 
 	// Collect candidate block IDs under s.mu (deterministic order).
@@ -80,6 +87,17 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		s.mu.Unlock()
 		return stats, err
 	}
+
+	// Age-based rewrite may need to seal low-traffic active 0x11 shared blocks
+	// or active 0x10/0x12 dedicated buffers holding old segments so they enter
+	// the normal sealed-block defrag rewrite path and advance MinLiveSegmentLSN.
+	if isDead != nil && opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0 {
+		if err := s.sealAgedActiveWritersLocked(opts.MinAgeRewriteLSN, opts.ScrubBarrierLSN, maxScrub); err != nil {
+			s.mu.Unlock()
+			return stats, err
+		}
+	}
+
 	var sharedCands []defragCand
 	var dedCands []defragCand
 	var scrubCands []scrubCand
@@ -94,35 +112,51 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 				meta.LiveSlots*4 < SharedSlotsPerBlock &&
 				opts.NowMS-meta.CreatedAtMS >= defragSharedMinAgeMS {
 				sharedCands = append(sharedCands, defragCand{blockID: id})
-			} else if opts.MaxDeadLSN > 0 && isDead != nil && meta.LiveSlots > 0 {
-				var minLiveLSN uint64
+			} else if isDead != nil && meta.LiveSlots > 0 &&
+				(opts.MaxDeadLSN > 0 || (opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0)) {
+				var effMinLSN uint64
 				for _, sl := range meta.Slots {
-					if sl != nil && sl.live && sl.consumedIdx < sl.totalItems &&
-						sl.minEnqueueLSN > 0 && sl.minEnqueueLSN != math.MaxUint64 {
-						if minLiveLSN == 0 || sl.minEnqueueLSN < minLiveLSN {
-							minLiveLSN = sl.minEnqueueLSN
+					if sl != nil && sl.live && sl.consumedIdx < sl.totalItems {
+						if lsn := sl.effectiveMinLSN(); lsn > 0 {
+							if effMinLSN == 0 || lsn < effMinLSN {
+								effMinLSN = lsn
+							}
 						}
 					}
 				}
-				if minLiveLSN > 0 && minLiveLSN <= opts.MaxDeadLSN {
-					scrubCands = append(scrubCands, scrubCand{
-						blockID:   id,
-						blockType: BlockTypeFIFOSharedSlab,
-						minLSN:    minLiveLSN,
-					})
+				if effMinLSN > 0 {
+					deadScrub := opts.MaxDeadLSN > 0 && effMinLSN <= opts.MaxDeadLSN
+					ageRewrite := opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0 &&
+						effMinLSN < opts.MinAgeRewriteLSN && effMinLSN < opts.ScrubBarrierLSN
+					if deadScrub || ageRewrite {
+						scrubCands = append(scrubCands, scrubCand{
+							blockID:    id,
+							blockType:  BlockTypeFIFOSharedSlab,
+							minLSN:     effMinLSN,
+							ageRewrite: ageRewrite,
+						})
+					}
 				}
 			}
 		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
 			if meta.TotalItems > 0 && meta.LiveItems*10 < meta.TotalItems {
 				dedCands = append(dedCands, defragCand{blockID: id})
-			} else if opts.MaxDeadLSN > 0 && isDead != nil &&
-				meta.MinEnqueueLSN > 0 && meta.MinEnqueueLSN != math.MaxUint64 &&
-				meta.MinEnqueueLSN <= opts.MaxDeadLSN {
-				scrubCands = append(scrubCands, scrubCand{
-					blockID:   id,
-					blockType: meta.BlockType,
-					minLSN:    meta.MinEnqueueLSN,
-				})
+			} else if isDead != nil && meta.Seg != nil && meta.Seg.live && meta.Seg.consumedIdx < meta.Seg.totalItems &&
+				(opts.MaxDeadLSN > 0 || (opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0)) {
+				effMinLSN := meta.Seg.effectiveMinLSN()
+				if effMinLSN > 0 {
+					deadScrub := opts.MaxDeadLSN > 0 && effMinLSN <= opts.MaxDeadLSN
+					ageRewrite := opts.MinAgeRewriteLSN > 0 && opts.ScrubBarrierLSN > 0 &&
+						effMinLSN < opts.MinAgeRewriteLSN && effMinLSN < opts.ScrubBarrierLSN
+					if deadScrub || ageRewrite {
+						scrubCands = append(scrubCands, scrubCand{
+							blockID:    id,
+							blockType:  meta.BlockType,
+							minLSN:     effMinLSN,
+							ageRewrite: ageRewrite,
+						})
+					}
+				}
 			}
 		}
 	}
@@ -141,10 +175,15 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 			scrubCands = scrubCands[:maxScrub]
 		}
 		for _, sc := range scrubCands {
+			cand := defragCand{
+				blockID:    sc.blockID,
+				scrubOnly:  !sc.ageRewrite,
+				ageRewrite: sc.ageRewrite,
+			}
 			if sc.blockType == BlockTypeFIFOSharedSlab {
-				sharedCands = append(sharedCands, defragCand{blockID: sc.blockID, scrubOnly: true})
+				sharedCands = append(sharedCands, cand)
 			} else {
-				dedCands = append(dedCands, defragCand{blockID: sc.blockID, scrubOnly: true})
+				dedCands = append(dedCands, cand)
 			}
 		}
 	}
@@ -153,7 +192,7 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		ok, err := s.defragSharedBlock(ctx, cand.blockID, cand.scrubOnly, isDead, &stats)
+		ok, err := s.defragSharedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, isDead, &stats)
 		if err != nil {
 			return stats, err
 		}
@@ -166,7 +205,7 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		ok, err := s.defragDedicatedBlock(ctx, cand.blockID, cand.scrubOnly, isDead, &stats)
+		ok, err := s.defragDedicatedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, isDead, &stats)
 		if err != nil {
 			return stats, err
 		}
@@ -188,7 +227,7 @@ func (s *ODirectFIFOWheelStore) defragCopyRecoverableLocked(seg *coldSegRef) boo
 	return seg.consumedIdx == 0 || s.checkpointCutIncludesSegLocked(seg) || s.checkpointNamesSegLocked(seg)
 }
 
-func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, scrubOnly bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
+func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
 	type slotSnap struct {
 		seg         *coldSegRef
 		slotIdx     uint16
@@ -318,7 +357,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 		return false, nil
 	}
 
-	if scrubOnly && totalSurviving > 0 && totalDropped == 0 {
+	if scrubOnly && !ageRewrite && totalSurviving > 0 && totalDropped == 0 {
 		meta.ReadPins--
 		s.maybeRecycleDeferredLocked(meta)
 		s.mu.Unlock()
@@ -367,7 +406,11 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 			recordDefragDropped(stats, orig.ownerKind, res.dropped)
 			continue
 		}
-		newSeg, err := s.writeCompactedSharedSlotLocked(orig, res.surviving)
+		newBarrier := orig.scrubBarrierLSN
+		if scrubBarrierLSN > newBarrier {
+			newBarrier = scrubBarrierLSN
+		}
+		newSeg, err := s.writeCompactedSharedSlotLocked(orig, res.surviving, newBarrier)
 		if newSeg != nil {
 			// Re-verify orig wasn't concurrently consumed/retired while writeCompactedSharedSlotLocked unlocked s.mu.
 			curMeta, exists := s.blocks[blockID]
@@ -440,7 +483,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	return freed, nil
 }
 
-func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, scrubOnly bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
+func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
 	// Step 1: Pin source 0x10/0x12 block and snapshot state.
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
@@ -567,7 +610,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 		return freed, nil
 	}
 
-	if scrubOnly && len(dropped) == 0 {
+	if scrubOnly && !ageRewrite && len(dropped) == 0 {
 		meta.ReadPins--
 		s.maybeRecycleDeferredLocked(meta)
 		s.mu.Unlock()
@@ -581,11 +624,15 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 		return false, nil
 	}
 
+	newBarrier := orig.scrubBarrierLSN
+	if scrubBarrierLSN > newBarrier {
+		newBarrier = scrubBarrierLSN
+	}
 	var newSeg *coldSegRef
 	if survivingBytes <= SharedSlotPayloadCap {
-		newSeg, err = s.writeCompactedSharedSlotLocked(orig, surviving)
+		newSeg, err = s.writeCompactedSharedSlotLocked(orig, surviving, newBarrier)
 	} else {
-		newSeg, err = s.writeCompactedDedicatedBlockLocked(orig, surviving)
+		newSeg, err = s.writeCompactedDedicatedBlockLocked(orig, surviving, newBarrier)
 	}
 	if err != nil {
 		if newSeg != nil {
@@ -661,12 +708,12 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	return freed, nil
 }
 
-func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef, items []ColdItem) (*coldSegRef, error) {
+func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef, items []ColdItem, scrubBarrierLSN uint64) (*coldSegRef, error) {
 	if orig.ownerKind == SlotOwnerFIFO && orig.lane == LanePriority && len(items) > 1 {
 		sort.Slice(items, func(i, j int) bool { return comparePriorityItems(items[i], items[j]) })
 	}
 	parked := orig.ownerKind == SlotOwnerFIFO && orig.parked
-	w, err := s.getOrOpenSharedWriterLocked(orig.vshard, parked)
+	w, err := s.getOrOpenSharedWriterLocked(orig.vshard, orig.ownerKind, parked)
 	if err != nil {
 		return nil, err
 	}
@@ -719,23 +766,24 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 	}
 
 	encodeSharedSlot(buf, SharedSlotHeader{
-		OwnerKind:     orig.ownerKind,
-		LaneOrLevel:   laneOrLevel,
-		VShard:        orig.vshard,
-		BlockEpoch:    w.blockEpoch,
-		PointerHash:   orig.ptr,
-		BucketTimeSec: orig.bucketTimeSec,
-		SeqNum:        orig.seqNum, // preserve exact SeqNum!
-		MinAtMS:       minAtMS,
-		MaxAtMS:       maxAtMS,
-		MinGroupTS:    minGroupTS,
-		MaxGroupTS:    maxGroupTS,
-		MinEnqueueLSN: minLSN,
-		MaxEnqueueLSN: maxLSN,
-		ItemCount:     uint32(len(items)),
-		ValidBytes:    uint32(payloadLen),
-		SlotIdx:       slotIdx,
-		Flags:         slotFlags,
+		OwnerKind:       orig.ownerKind,
+		LaneOrLevel:     laneOrLevel,
+		VShard:          orig.vshard,
+		BlockEpoch:      w.blockEpoch,
+		PointerHash:     orig.ptr,
+		BucketTimeSec:   orig.bucketTimeSec,
+		SeqNum:          orig.seqNum, // preserve exact SeqNum!
+		MinAtMS:         minAtMS,
+		MaxAtMS:         maxAtMS,
+		MinGroupTS:      minGroupTS,
+		MaxGroupTS:      maxGroupTS,
+		MinEnqueueLSN:   minLSN,
+		MaxEnqueueLSN:   maxLSN,
+		ItemCount:       uint32(len(items)),
+		ValidBytes:      uint32(payloadLen),
+		SlotIdx:         slotIdx,
+		Flags:           slotFlags,
+		ScrubBarrierLSN: scrubBarrierLSN,
 	})
 
 	destMeta, ok := s.blocks[w.blockID]
@@ -748,20 +796,21 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 		lsnSpan = uint32(maxLSN - minLSN)
 	}
 	newEntry := SlotDirEntry{
-		OwnerKind:     orig.ownerKind,
-		LaneOrLevel:   laneOrLevel,
-		VShard:        orig.vshard,
-		ItemCount:     uint16(len(items)),
-		ValidBytes:    uint16(payloadLen),
-		PointerHash:   orig.ptr,
-		BucketTimeSec: orig.bucketTimeSec,
-		SeqNum:        orig.seqNum,
-		MinAtMS:       minAtMS,
-		MaxAtMS:       maxAtMS,
-		MinGroupTS:    minGroupTS,
-		MaxGroupTS:    maxGroupTS,
-		MaxEnqueueLSN: maxLSN,
-		LSNSpan:       lsnSpan,
+		OwnerKind:       orig.ownerKind,
+		LaneOrLevel:     laneOrLevel,
+		VShard:          orig.vshard,
+		ItemCount:       uint16(len(items)),
+		ValidBytes:      uint16(payloadLen),
+		PointerHash:     orig.ptr,
+		BucketTimeSec:   orig.bucketTimeSec,
+		SeqNum:          orig.seqNum,
+		MinAtMS:         minAtMS,
+		MaxAtMS:         maxAtMS,
+		MinGroupTS:      minGroupTS,
+		MaxGroupTS:      maxGroupTS,
+		MaxEnqueueLSN:   maxLSN,
+		LSNSpan:         lsnSpan,
+		ScrubBarrierLSN: scrubBarrierLSN,
 	}
 
 	shouldSeal := slotIdx+1 >= SharedSlotsPerBlock
@@ -896,28 +945,29 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 	// Record slot in meta.Slots BEFORE handling Page 1023 seal result so a
 	// Page-1023 write/fsync error on slot 61 never orphans slot 61.
 	newSeg := &coldSegRef{
-		blockID:       w.blockID,
-		blockEpoch:    w.blockEpoch,
-		blockType:     BlockTypeFIFOSharedSlab,
-		slotIdx:       slotIdx,
-		seqNum:        orig.seqNum,
-		vshard:        orig.vshard,
-		ownerKind:     orig.ownerKind,
-		ptr:           orig.ptr,
-		lane:          orig.lane,
-		wheelLevel:    orig.wheelLevel,
-		bucketTimeSec: orig.bucketTimeSec,
-		parked:        parked,
-		minAtMS:       minAtMS,
-		maxAtMS:       maxAtMS,
-		minGroupTS:    minGroupTS,
-		maxGroupTS:    maxGroupTS,
-		minEnqueueLSN: minLSN,
-		maxEnqueueLSN: maxLSN,
-		totalItems:    uint32(len(items)),
-		validBytes:    int64(payloadLen),
-		sealed:        true,
-		live:          true,
+		blockID:         w.blockID,
+		blockEpoch:      w.blockEpoch,
+		blockType:       BlockTypeFIFOSharedSlab,
+		slotIdx:         slotIdx,
+		seqNum:          orig.seqNum,
+		vshard:          orig.vshard,
+		ownerKind:       orig.ownerKind,
+		ptr:             orig.ptr,
+		lane:            orig.lane,
+		wheelLevel:      orig.wheelLevel,
+		bucketTimeSec:   orig.bucketTimeSec,
+		parked:          parked,
+		minAtMS:         minAtMS,
+		maxAtMS:         maxAtMS,
+		minGroupTS:      minGroupTS,
+		maxGroupTS:      maxGroupTS,
+		minEnqueueLSN:   minLSN,
+		maxEnqueueLSN:   maxLSN,
+		scrubBarrierLSN: scrubBarrierLSN,
+		totalItems:      uint32(len(items)),
+		validBytes:      int64(payloadLen),
+		sealed:          true,
+		live:            true,
 	}
 	curDestMeta.Slots[slotIdx] = newSeg
 	curDestMeta.TotalSlots++
@@ -950,9 +1000,10 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 			if curDestMeta.State == BlockStateActive {
 				curDestMeta.State = BlockStateSealed
 			}
+			activeMap, _ := s.sharedPoolLocked(w.ownerKind)
 			ak := sharedActiveKey{vshard: orig.vshard, parked: parked}
-			if s.activeShared[ak] == w {
-				delete(s.activeShared, ak)
+			if activeMap[ak] == w {
+				delete(activeMap, ak)
 			}
 			if curDestMeta.activeWriter == w {
 				curDestMeta.activeWriter = nil
@@ -972,7 +1023,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 	return newSeg, nil
 }
 
-func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSegRef, items []ColdItem) (*coldSegRef, error) {
+func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSegRef, items []ColdItem, scrubBarrierLSN uint64) (*coldSegRef, error) {
 	if orig.ownerKind == SlotOwnerFIFO && orig.lane == LanePriority && len(items) > 1 {
 		sort.Slice(items, func(i, j int) bool { return comparePriorityItems(items[i], items[j]) })
 	}
@@ -1001,21 +1052,23 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 	var hdr BlockHeader
 	if orig.ownerKind == SlotOwnerWheel {
 		hdr = BlockHeader{
-			BlockType:     BlockTypeWheelBucket,
-			VShardID:      orig.vshard,
-			WheelLevel:    orig.wheelLevel,
-			BucketTimeSec: orig.bucketTimeSec,
-			SeqNum:        orig.seqNum,
-			PrevBlockID:   NoPrevBlockID,
+			BlockType:       BlockTypeWheelBucket,
+			VShardID:        orig.vshard,
+			WheelLevel:      orig.wheelLevel,
+			BucketTimeSec:   orig.bucketTimeSec,
+			SeqNum:          orig.seqNum,
+			PrevBlockID:     NoPrevBlockID,
+			ScrubBarrierLSN: scrubBarrierLSN,
 		}
 	} else {
 		hdr = BlockHeader{
-			BlockType:   BlockTypeFIFODedicated,
-			LaneID:      orig.lane,
-			VShardID:    orig.vshard,
-			PointerHash: orig.ptr,
-			SeqNum:      orig.seqNum,
-			PrevBlockID: NoPrevBlockID,
+			BlockType:       BlockTypeFIFODedicated,
+			LaneID:          orig.lane,
+			VShardID:        orig.vshard,
+			PointerHash:     orig.ptr,
+			SeqNum:          orig.seqNum,
+			PrevBlockID:     NoPrevBlockID,
+			ScrubBarrierLSN: scrubBarrierLSN,
 		}
 	}
 	meta, err := s.allocateBlockLocked(hdr)
@@ -1026,22 +1079,23 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 		return nil, ErrNeedsCatchup
 	}
 	seg := &coldSegRef{
-		blockID:       meta.BlockID,
-		blockEpoch:    meta.BlockEpoch,
-		blockType:     hdr.BlockType,
-		seqNum:        orig.seqNum,
-		vshard:        orig.vshard,
-		ownerKind:     orig.ownerKind,
-		ptr:           orig.ptr,
-		lane:          orig.lane,
-		wheelLevel:    orig.wheelLevel,
-		bucketTimeSec: orig.bucketTimeSec,
-		minAtMS:       EmptyWatermarkMS,
-		maxAtMS:       math.MinInt64,
-		minGroupTS:    math.MaxInt64,
-		maxGroupTS:    0,
-		minEnqueueLSN: math.MaxUint64,
-		live:          true,
+		blockID:         meta.BlockID,
+		blockEpoch:      meta.BlockEpoch,
+		blockType:       hdr.BlockType,
+		seqNum:          orig.seqNum,
+		vshard:          orig.vshard,
+		ownerKind:       orig.ownerKind,
+		ptr:             orig.ptr,
+		lane:            orig.lane,
+		wheelLevel:      orig.wheelLevel,
+		bucketTimeSec:   orig.bucketTimeSec,
+		minAtMS:         EmptyWatermarkMS,
+		maxAtMS:         math.MinInt64,
+		minGroupTS:      math.MaxInt64,
+		maxGroupTS:      0,
+		minEnqueueLSN:   math.MaxUint64,
+		scrubBarrierLSN: scrubBarrierLSN,
+		live:            true,
 	}
 	meta.Seg = seg
 	var db *dedicatedBuf
@@ -1107,4 +1161,76 @@ func (s *ODirectFIFOWheelStore) replaceSegLocked(orig, replacement *coldSegRef) 
 		}
 		wb.tier2Bytes = computeWheelTier2BytesLocked(wb)
 	}
+}
+
+// sealAgedActiveWritersLocked seals up to limit low-traffic active 0x11 shared
+// writers and active 0x10/0x12 dedicated buffers holding segments older than
+// minAgeRewriteLSN (and below scrubBarrierLSN) so DefragStepItems can rewrite
+// them with ScrubBarrierLSN and advance MinLiveSegmentLSN. Caller holds s.mu.
+func (s *ODirectFIFOWheelStore) sealAgedActiveWritersLocked(minAgeRewriteLSN, scrubBarrierLSN uint64, limit int) error {
+	if limit <= 0 {
+		return nil
+	}
+	sealed := 0
+
+	var agedShared []*sharedBlockWriter
+	for _, pool := range []map[sharedActiveKey]*sharedBlockWriter{s.activeSharedFIFO, s.activeSharedWheel} {
+		for _, w := range pool {
+			if w == nil || w.nextSlot == 0 {
+				continue
+			}
+			meta := s.blocks[w.blockID]
+			if meta == nil || meta.State != BlockStateActive || meta.PinnedCount > 0 || meta.ReadPins > 0 {
+				continue
+			}
+			for _, sl := range meta.Slots {
+				if sl != nil && sl.live && sl.consumedIdx < sl.totalItems {
+					if eff := sl.effectiveMinLSN(); eff > 0 && eff < minAgeRewriteLSN && eff < scrubBarrierLSN {
+						agedShared = append(agedShared, w)
+						break
+					}
+				}
+			}
+		}
+	}
+	sort.Slice(agedShared, func(i, j int) bool { return agedShared[i].blockID < agedShared[j].blockID })
+	for _, w := range agedShared {
+		if sealed >= limit {
+			return nil
+		}
+		if err := s.sealSharedWriterLocked(w); err != nil {
+			return err
+		}
+		sealed++
+	}
+
+	var agedDed []*dedicatedBuf
+	for _, wb := range s.wheel {
+		if wb != nil && wb.dedicated != nil && !wb.dedicated.detached && wb.dedicated.seg != nil && wb.dedicated.seg.live {
+			if eff := wb.dedicated.seg.effectiveMinLSN(); eff > 0 && eff < minAgeRewriteLSN && eff < scrubBarrierLSN {
+				agedDed = append(agedDed, wb.dedicated)
+			}
+		}
+	}
+	for _, st := range s.fifos {
+		if st != nil && st.dedicated != nil && !st.dedicated.detached && st.dedicated.seg != nil && st.dedicated.seg.live {
+			if eff := st.dedicated.seg.effectiveMinLSN(); eff > 0 && eff < minAgeRewriteLSN && eff < scrubBarrierLSN {
+				agedDed = append(agedDed, st.dedicated)
+			}
+		}
+	}
+	sort.Slice(agedDed, func(i, j int) bool { return agedDed[i].blockID < agedDed[j].blockID })
+	for _, db := range agedDed {
+		if sealed >= limit {
+			return nil
+		}
+		if db.detached {
+			continue
+		}
+		if err := s.flushDedicatedLocked(db, true); err != nil {
+			return err
+		}
+		sealed++
+	}
+	return nil
 }

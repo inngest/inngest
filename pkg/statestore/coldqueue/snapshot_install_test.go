@@ -342,7 +342,7 @@ func TestOffLockIOFencedByCloseAndWipeForInstall(t *testing.T) {
 			t.Fatalf("FlushUpTo: %v", err)
 		}
 		st.mu.Lock()
-		w := st.activeShared[sharedActiveKey{vshard: 0, parked: false}]
+		w := st.activeSharedFIFO[sharedActiveKey{vshard: 0, parked: false}]
 		srcBlockID := w.blockID
 		if err := st.sealSharedWriterLocked(w); err != nil {
 			st.mu.Unlock()

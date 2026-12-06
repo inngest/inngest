@@ -89,12 +89,13 @@ type coldSegRef struct {
 	bucketTimeSec int64
 	parked        bool
 
-	minAtMS       int64
-	maxAtMS       int64
-	minGroupTS    int64
-	maxGroupTS    int64
-	minEnqueueLSN uint64
-	maxEnqueueLSN uint64
+	minAtMS         int64
+	maxAtMS         int64
+	minGroupTS      int64
+	maxGroupTS      int64
+	minEnqueueLSN   uint64
+	maxEnqueueLSN   uint64
+	scrubBarrierLSN uint64
 
 	totalItems      uint32
 	consumedIdx     uint32
@@ -108,27 +109,45 @@ type coldSegRef struct {
 	live            bool
 }
 
+// effectiveMinLSN returns max(minEnqueueLSN, scrubBarrierLSN) for seg, treating
+// uninitialized math.MaxUint64 as 0.
+func (seg *coldSegRef) effectiveMinLSN() uint64 {
+	if seg == nil {
+		return 0
+	}
+	minLSN := seg.minEnqueueLSN
+	if minLSN == math.MaxUint64 {
+		minLSN = 0
+	}
+	if seg.scrubBarrierLSN > minLSN {
+		return seg.scrubBarrierLSN
+	}
+	return minLSN
+}
+
 // BlockMeta is the in-memory BlockTable entry for one physical 4 MiB block.
 type BlockMeta struct {
-	BlockID       uint32
-	BlockEpoch    uint64
-	BlockType     BlockType
-	State         BlockState
-	VShard        VShardID
-	PointerHash   PointerHash
-	Lane          LaneID
-	Flags         uint8
-	WheelLevel    uint8
-	BucketTimeSec int64
-	SeqNum        uint64
-	CreatedAtMS   int64
+	BlockID         uint32
+	BlockEpoch      uint64
+	BlockType       BlockType
+	SharedOwnerKind uint8 // SlotOwnerFIFO or SlotOwnerWheel for 0x11 shared blocks
+	State           BlockState
+	VShard          VShardID
+	PointerHash     PointerHash
+	Lane            LaneID
+	Flags           uint8
+	WheelLevel      uint8
+	BucketTimeSec   int64
+	SeqNum          uint64
+	CreatedAtMS     int64
 
-	MinAtMS       int64
-	MaxAtMS       int64
-	MinGroupTS    int64
-	MaxGroupTS    int64
-	MinEnqueueLSN uint64
-	MaxEnqueueLSN uint64
+	MinAtMS         int64
+	MaxAtMS         int64
+	MinGroupTS      int64
+	MaxGroupTS      int64
+	MinEnqueueLSN   uint64
+	MaxEnqueueLSN   uint64
+	ScrubBarrierLSN uint64
 
 	TotalItems int32
 	LiveItems  int32
@@ -191,6 +210,7 @@ type stagingSlab struct {
 
 // sharedBlockWriter tracks an active 0x11 block receiving 64 KiB slots.
 type sharedBlockWriter struct {
+	ownerKind    uint8 // SlotOwnerFIFO or SlotOwnerWheel
 	vshard       VShardID
 	parked       bool
 	blockID      uint32
@@ -346,9 +366,11 @@ type ODirectFIFOWheelStore struct {
 	wheelSeqWatermarks          map[wheelBucketKey]uint64
 	wheelSeqWatermarkBlockEpoch map[wheelBucketKey]uint64
 
-	// Shared 0x11 active writers (segregated by vshard + parked flag)
-	activeShared     map[sharedActiveKey]*sharedBlockWriter
-	allocatingShared map[sharedActiveKey]chan struct{}
+	// Shared 0x11 active writers segregated by owner pool (FIFO vs Wheel) and vshard+parked.
+	activeSharedFIFO      map[sharedActiveKey]*sharedBlockWriter
+	activeSharedWheel     map[sharedActiveKey]*sharedBlockWriter
+	allocatingSharedFIFO  map[sharedActiveKey]chan struct{}
+	allocatingSharedWheel map[sharedActiveKey]chan struct{}
 
 	// Tier-1 staging slab LRU
 	stagingHead  *stagingSlab
@@ -467,8 +489,10 @@ func Open(opts Options) (*ODirectFIFOWheelStore, error) {
 		wheel:                       make(map[wheelBucketKey]*wheelBucketState),
 		wheelSeqWatermarks:          make(map[wheelBucketKey]uint64),
 		wheelSeqWatermarkBlockEpoch: make(map[wheelBucketKey]uint64),
-		activeShared:          make(map[sharedActiveKey]*sharedBlockWriter),
-		allocatingShared:      make(map[sharedActiveKey]chan struct{}),
+		activeSharedFIFO:      make(map[sharedActiveKey]*sharedBlockWriter),
+		activeSharedWheel:     make(map[sharedActiveKey]*sharedBlockWriter),
+		allocatingSharedFIFO:  make(map[sharedActiveKey]chan struct{}),
+		allocatingSharedWheel: make(map[sharedActiveKey]chan struct{}),
 		ckptBlocks:            make(map[VShardID][]uint32),
 		ckptData:              make(map[VShardID]CheckpointData),
 		ckptSeq:               make(map[VShardID]uint64),
@@ -784,23 +808,34 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 		hdr.PrevBlockID = NoPrevBlockID
 	}
 
+	var sharedOwnerKind uint8
+	if hdr.BlockType == BlockTypeFIFOSharedSlab {
+		if hdr.Flags&BlockFlagSharedWheel != 0 {
+			sharedOwnerKind = SlotOwnerWheel
+		} else {
+			sharedOwnerKind = SlotOwnerFIFO
+		}
+	}
+
 	meta := &BlockMeta{
-		BlockID:       blockID,
-		BlockEpoch:    epoch,
-		BlockType:     hdr.BlockType,
-		State:         BlockStateAllocating,
-		VShard:        hdr.VShardID,
-		PointerHash:   hdr.PointerHash,
-		Lane:          hdr.LaneID,
-		Flags:         hdr.Flags,
-		WheelLevel:    hdr.WheelLevel,
-		BucketTimeSec: hdr.BucketTimeSec,
-		SeqNum:        hdr.SeqNum,
-		MinAtMS:       EmptyWatermarkMS,
-		MaxAtMS:       math.MinInt64,
-		MinGroupTS:    math.MaxInt64,
-		MaxGroupTS:    0,
-		MinEnqueueLSN: math.MaxUint64,
+		BlockID:         blockID,
+		BlockEpoch:      epoch,
+		BlockType:       hdr.BlockType,
+		SharedOwnerKind: sharedOwnerKind,
+		State:           BlockStateAllocating,
+		VShard:          hdr.VShardID,
+		PointerHash:     hdr.PointerHash,
+		Lane:            hdr.LaneID,
+		Flags:           hdr.Flags,
+		WheelLevel:      hdr.WheelLevel,
+		BucketTimeSec:   hdr.BucketTimeSec,
+		SeqNum:          hdr.SeqNum,
+		MinAtMS:         EmptyWatermarkMS,
+		MaxAtMS:         math.MinInt64,
+		MinGroupTS:      math.MaxInt64,
+		MaxGroupTS:      0,
+		MinEnqueueLSN:   math.MaxUint64,
+		ScrubBarrierLSN: hdr.ScrubBarrierLSN,
 	}
 	s.blocks[blockID] = meta
 
@@ -911,6 +946,13 @@ func (s *ODirectFIFOWheelStore) isCheckpointPinnedLocked(meta *BlockMeta) bool {
 	return false
 }
 
+func (s *ODirectFIFOWheelStore) sharedPoolLocked(ownerKind uint8) (map[sharedActiveKey]*sharedBlockWriter, map[sharedActiveKey]chan struct{}) {
+	if ownerKind == SlotOwnerWheel {
+		return s.activeSharedWheel, s.allocatingSharedWheel
+	}
+	return s.activeSharedFIFO, s.allocatingSharedFIFO
+}
+
 func (s *ODirectFIFOWheelStore) isSharedWriterBusyLocked(meta *BlockMeta) bool {
 	if meta == nil || meta.BlockType != BlockTypeFIFOSharedSlab {
 		return false
@@ -919,7 +961,10 @@ func (s *ODirectFIFOWheelStore) isSharedWriterBusyLocked(meta *BlockMeta) bool {
 		return true
 	}
 	ak := sharedActiveKey{vshard: meta.VShard, parked: (meta.Flags & BlockFlagParked) != 0}
-	if w, exists := s.activeShared[ak]; exists && w.blockID == meta.BlockID && w.ioBusy {
+	if w, exists := s.activeSharedFIFO[ak]; exists && w.blockID == meta.BlockID && w.ioBusy {
+		return true
+	}
+	if w, exists := s.activeSharedWheel[ak]; exists && w.blockID == meta.BlockID && w.ioBusy {
 		return true
 	}
 	return false
@@ -970,8 +1015,11 @@ func (s *ODirectFIFOWheelStore) freeBlockLocked(blockID uint32, deferUntilCkpt b
 	// If this was an active 0x11 writer, detach it.
 	if meta.BlockType == BlockTypeFIFOSharedSlab {
 		ak := sharedActiveKey{vshard: meta.VShard, parked: (meta.Flags & BlockFlagParked) != 0}
-		if w, exists := s.activeShared[ak]; exists && w.blockID == blockID {
-			delete(s.activeShared, ak)
+		if w, exists := s.activeSharedFIFO[ak]; exists && w.blockID == blockID {
+			delete(s.activeSharedFIFO, ak)
+		}
+		if w, exists := s.activeSharedWheel[ak]; exists && w.blockID == blockID {
+			delete(s.activeSharedWheel, ak)
 		}
 		meta.activeWriter = nil
 	}
@@ -1095,12 +1143,14 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 	}
 
 	meta.BlockType = BlockTypeFree
+	meta.SharedOwnerKind = 0
 	meta.BlockEpoch = freeEpoch
 	meta.State = BlockStateFree
 	meta.UsedPages = 0
 	meta.ValidBytes = 0
 	meta.TotalItems = 0
 	meta.TotalSlots = 0
+	meta.ScrubBarrierLSN = 0
 	meta.CkptPinnedSeq = 0
 	meta.RecycleAfterCkptSeq = 0
 	s.freeBlocks = append(s.freeBlocks, blockID)
@@ -1117,7 +1167,7 @@ func (s *ODirectFIFOWheelStore) pruneWatermarksLocked(vshard VShardID) {
 	if len(s.popWatermarks) == 0 && len(s.wheelSeqWatermarks) == 0 {
 		return
 	}
-	var minSharedEpoch uint64
+	var minSharedFIFOEpoch uint64
 	var minWheelOrSharedEpoch uint64
 	var hasDedicatedFIFO map[ptrLaneKey]struct{}
 	for _, meta := range s.blocks {
@@ -1128,11 +1178,15 @@ func (s *ODirectFIFOWheelStore) pruneWatermarksLocked(vshard VShardID) {
 		switch meta.BlockType {
 		case BlockTypeFIFOSharedSlab:
 			if meta.BlockEpoch > 0 {
-				if minSharedEpoch == 0 || meta.BlockEpoch < minSharedEpoch {
-					minSharedEpoch = meta.BlockEpoch
+				if meta.SharedOwnerKind != SlotOwnerWheel {
+					if minSharedFIFOEpoch == 0 || meta.BlockEpoch < minSharedFIFOEpoch {
+						minSharedFIFOEpoch = meta.BlockEpoch
+					}
 				}
-				if minWheelOrSharedEpoch == 0 || meta.BlockEpoch < minWheelOrSharedEpoch {
-					minWheelOrSharedEpoch = meta.BlockEpoch
+				if meta.SharedOwnerKind != SlotOwnerFIFO {
+					if minWheelOrSharedEpoch == 0 || meta.BlockEpoch < minWheelOrSharedEpoch {
+						minWheelOrSharedEpoch = meta.BlockEpoch
+					}
 				}
 			}
 		case BlockTypeWheelBucket:
@@ -1158,7 +1212,7 @@ func (s *ODirectFIFOWheelStore) pruneWatermarksLocked(vshard VShardID) {
 			continue
 		}
 		sharedEpoch := s.popWatermarkSharedEpoch[k]
-		if sharedEpoch == 0 || minSharedEpoch == 0 || minSharedEpoch > sharedEpoch {
+		if sharedEpoch == 0 || minSharedFIFOEpoch == 0 || minSharedFIFOEpoch > sharedEpoch {
 			delete(s.popWatermarks, k)
 			delete(s.popWatermarkBlockEpoch, k)
 			delete(s.popWatermarkSharedEpoch, k)
@@ -1189,9 +1243,10 @@ func coldIndexKeyOf(it ColdItem) ColdIndexKey {
 	}
 }
 
-// MinLiveSegmentLSN returns the minimum non-zero minEnqueueLSN across all
-// active/sealed data blocks (0x10/0x11/0x12), live RAM staging slabs, and
-// open dedicated buffers belonging to vshard (0 if none).
+// MinLiveSegmentLSN returns the minimum non-zero effective min LSN
+// (max(minEnqueueLSN, scrubBarrierLSN)) across all active/sealed data blocks
+// (0x10/0x11/0x12), live RAM staging slabs, and open dedicated buffers
+// belonging to vshard (0 if none).
 func (s *ODirectFIFOWheelStore) MinLiveSegmentLSN(vshard VShardID) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1215,12 +1270,12 @@ func (s *ODirectFIFOWheelStore) minLiveSegmentLSNLocked(vshard VShardID) uint64 
 		switch meta.BlockType {
 		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
 			if meta.Seg != nil && meta.Seg.live && meta.Seg.consumedIdx < meta.Seg.totalItems {
-				consider(meta.Seg.minEnqueueLSN)
+				consider(meta.Seg.effectiveMinLSN())
 			}
 		case BlockTypeFIFOSharedSlab:
 			for _, sl := range meta.Slots {
 				if sl != nil && sl.live && sl.consumedIdx < sl.totalItems {
-					consider(sl.minEnqueueLSN)
+					consider(sl.effectiveMinLSN())
 				}
 			}
 		}
@@ -1232,15 +1287,19 @@ func (s *ODirectFIFOWheelStore) minLiveSegmentLSNLocked(vshard VShardID) uint64 
 	}
 	for _, st := range s.fifos {
 		if st.vshard == vshard && st.dedicated != nil && !st.dedicated.detached && st.dedicated.totalItems > 0 {
-			if st.dedicated.seg == nil || (st.dedicated.seg.live && st.dedicated.seg.consumedIdx < st.dedicated.seg.totalItems) {
+			if st.dedicated.seg == nil {
 				consider(st.dedicated.minEnqueueLSN)
+			} else if st.dedicated.seg.live && st.dedicated.seg.consumedIdx < st.dedicated.seg.totalItems {
+				consider(st.dedicated.seg.effectiveMinLSN())
 			}
 		}
 	}
 	for _, wb := range s.wheel {
 		if wb.vshard == vshard && wb.dedicated != nil && !wb.dedicated.detached && wb.dedicated.totalItems > 0 {
-			if wb.dedicated.seg == nil || (wb.dedicated.seg.live && wb.dedicated.seg.consumedIdx < wb.dedicated.seg.totalItems) {
+			if wb.dedicated.seg == nil {
 				consider(wb.dedicated.minEnqueueLSN)
+			} else if wb.dedicated.seg.live && wb.dedicated.seg.consumedIdx < wb.dedicated.seg.totalItems {
+				consider(wb.dedicated.seg.effectiveMinLSN())
 			}
 		}
 	}

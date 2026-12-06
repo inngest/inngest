@@ -17,6 +17,11 @@ import (
 const (
 	// DefaultOverlayBytes is the default overlay memory budget (64 MiB).
 	DefaultOverlayBytes int64 = 64 << 20
+	// DefaultDefragAgeRewriteLSNWindow is the default LSN age threshold beyond
+	// which MaintainCold allows DefragStepItems to rewrite 100%-live old sealed
+	// blocks (e.g. long-lived L3 wheel segments) with ScrubBarrierLSN so they
+	// cannot pin MinLiveSegmentLSN and block tombstone GC indefinitely.
+	DefaultDefragAgeRewriteLSNWindow uint64 = 100_000
 )
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when
@@ -60,9 +65,10 @@ type TableOptions struct {
 	MinKHot                 int
 	L0SlotMaxBytes          int64
 	MaxParkTTLMS            int64
-	DefaultProvisionalTTLMS int64
-	DefaultLeaseTTLMS       int64
-	PoisonOnFree            bool
+	DefaultProvisionalTTLMS   int64
+	DefaultLeaseTTLMS         int64
+	DefragAgeRewriteLSNWindow uint64
+	PoisonOnFree              bool
 }
 
 type pointerState struct {
@@ -268,8 +274,9 @@ type Table struct {
 	maxKHot          int
 	minKHot          int
 	maxParkTTLMS     int64
-	defaultProvTTLMS int64
-	defaultLeaseTTL  int64
+	defaultProvTTLMS          int64
+	defaultLeaseTTL           int64
+	defragAgeRewriteLSNWindow uint64
 
 	arena     *Arena
 	l0        *l0Wheel
@@ -418,6 +425,9 @@ func NewTable(o TableOptions) (*Table, error) {
 	if o.DefaultLeaseTTLMS <= 0 {
 		o.DefaultLeaseTTLMS = DefaultLeaseTTLMS
 	}
+	if o.DefragAgeRewriteLSNWindow == 0 {
+		o.DefragAgeRewriteLSNWindow = DefaultDefragAgeRewriteLSNWindow
+	}
 
 	tracker, err := newGroupJobTracker()
 	if err != nil {
@@ -449,8 +459,9 @@ func NewTable(o TableOptions) (*Table, error) {
 		maxKHot:          o.MaxKHot,
 		minKHot:          o.MinKHot,
 		maxParkTTLMS:     o.MaxParkTTLMS,
-		defaultProvTTLMS: o.DefaultProvisionalTTLMS,
-		defaultLeaseTTL:  o.DefaultLeaseTTLMS,
+		defaultProvTTLMS:          o.DefaultProvisionalTTLMS,
+		defaultLeaseTTL:           o.DefaultLeaseTTLMS,
+		defragAgeRewriteLSNWindow: o.DefragAgeRewriteLSNWindow,
 		arena:            NewArena(o.ArenaMaxBytes, o.PoisonOnFree),
 		l0:               newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:           newInProgStore(),

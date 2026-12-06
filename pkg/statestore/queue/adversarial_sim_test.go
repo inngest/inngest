@@ -3185,3 +3185,152 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		t.Fatalf("P2 batch B drained %d/%d items", len(gotBatchB), len(p2BatchBWant))
 	}
 }
+
+// TestSim_AgeBasedDefragUnblocksTombstoneGCWithOldL3Wheel proves end-to-end
+// that a 100%-live long-lived L3 wheel block (e.g. a 30-day sleep) does NOT
+// pin MinLiveSegmentLSN forever: MaintainCold triggers age-based DefragStepItems
+// rewrite stamping ScrubBarrierLSN, unblocking GCTombstones while keeping the
+// surviving L3 wheel item's EnqueueLSN intact across checkpoint + crash recovery.
+func TestSim_AgeBasedDefragUnblocksTombstoneGCWithOldL3Wheel(t *testing.T) {
+	ctx := context.Background()
+	sfs := sim.NewSimFS(sim.NewRand(77091))
+	sfs.SetRequireAlignedIO(coldqueue.PageSize)
+	clk := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:             sfs,
+		Clock:          clk,
+		SyncIO:         true,
+		MaxOpenHandles: 32,
+	})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	defer func() { _ = cold.Close() }()
+
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{
+		VShard:                    1,
+		Log:                       log,
+		Clock:                     clk,
+		Cold:                      cold,
+		MaxKHot:                   4,
+		MinKHot:                   2,
+		DefragAgeRewriteLSNWindow: 20,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	now := clk.NowMS()
+	l3AtMS := now + (30 * 24 * time.Hour).Milliseconds()
+	l3Ptr := perfTestPtr(1, 1, 1, 1, 1)
+	l3GID := [16]byte{0xA1}
+
+	// Spill enough large far-future L3 items to seal a 0x12 wheel block at low LSN.
+	bigPayload := bytes.Repeat([]byte("L"), 60*1024)
+	const l3Count = 72 // > 4 MiB so at least one 0x12 wheel block seals cleanly
+	for i := range l3Count {
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: l3Ptr,
+			GroupID: l3GID,
+			ItemID:  []byte(fmt.Sprintf("l3-old-%03d", i)),
+			AtMS:    l3AtMS + int64(i)*1000,
+			Payload: bigPayload,
+		}); err != nil {
+			t.Fatalf("Enqueue L3 %d: %v", i, err)
+		}
+	}
+	if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
+		t.Fatalf("initial SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+	initialMinLSN := cold.MinLiveSegmentLSN(1)
+	if initialMinLSN == 0 || initialMinLSN > uint64(l3Count) {
+		t.Fatalf("expected initial MinLiveSegmentLSN in [1..%d], got %d", l3Count, initialMinLSN)
+	}
+
+	// Create 30 newer canceled items (advancing LSN past DefragAgeRewriteLSNWindow=20).
+	hotPtr := perfTestPtr(1, 1, 1, 2, 1)
+	hotGID := [16]byte{0xB2}
+	for i := range 30 {
+		resp, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: hotPtr,
+			GroupID: hotGID,
+			ItemID:  []byte(fmt.Sprintf("short-%02d", i)),
+			AtMS:    now + 1000 + int64(i),
+			Payload: []byte("short"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue short %d: %v", i, err)
+		}
+		if err := tbl.CancelItem(ctx, CancelItemReq{
+			ItemIDHash: resp.ItemIDHash,
+			GroupID:    hotGID,
+			Pointer:    hotPtr,
+		}); err != nil {
+			t.Fatalf("CancelItem short %d: %v", i, err)
+		}
+	}
+	persistedLSN := log.LastLSN()
+	if _, wrote, err := tbl.SpillAndCheckpoint(ctx, persistedLSN); err != nil || !wrote {
+		t.Fatalf("second SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+
+	// Before MaintainCold age-rewrite, MinLiveSegmentLSN is still pinned by the old L3 block.
+	if _, itCount, _, _, _ := tbl.tombstones.Counts(); itCount < 30 {
+		t.Fatalf("expected >= 30 item tombstones before age-rewrite, got %d", itCount)
+	}
+
+	// Run MaintainCold passes with walOldestRetainedLSN = persistedLSN.
+	// Age-based DefragStepItems rewrites the old sealed L3 block(s) with
+	// ScrubBarrierLSN = persistedLSN, advancing MinLiveSegmentLSN and unblocking GCTombstones.
+	for range 8 {
+		if _, err := tbl.MaintainCold(ctx, clk.NowMS(), persistedLSN, 0); err != nil {
+			t.Fatalf("MaintainCold: %v", err)
+		}
+	}
+	// Checkpoint + one more MaintainCold so any newly unsealed/rewritten blocks flush & GC completes.
+	if _, wrote, err := tbl.SpillAndCheckpoint(ctx, persistedLSN); err != nil || !wrote {
+		t.Fatalf("post-rewrite SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+	if _, err := tbl.MaintainCold(ctx, clk.NowMS(), persistedLSN, 0); err != nil {
+		t.Fatalf("post-checkpoint MaintainCold: %v", err)
+	}
+
+	afterMinLSN := cold.MinLiveSegmentLSN(1)
+	if afterMinLSN != persistedLSN {
+		t.Fatalf("expected age-based DefragStepItems to advance MinLiveSegmentLSN to persistedLSN=%d (from %d), got %d", persistedLSN, initialMinLSN, afterMinLSN)
+	}
+	// GCTombstones reclaims all tombstones strictly < safeLSN (= min(walOldestRetainedLSN, minLiveColdSegLSN) = persistedLSN),
+	// so at least 29 of the 30 tombstones (all except the final cancel at LSN == persistedLSN) must be GC'd.
+	if _, itCount, _, _, _ := tbl.tombstones.Counts(); itCount > 1 {
+		t.Fatalf("expected GCTombstones to reclaim all tombstones < persistedLSN=%d, got %d remaining", persistedLSN, itCount)
+	}
+
+	// Crash + recover and verify MinLiveSegmentLSN stays advanced and all 72 L3 items survive!
+	_ = tbl.Close()
+	_ = cold.Close()
+	sfs.Crash(sim.PowerLossDropAll)
+
+	cold2, err := coldqueue.Open(coldqueue.Options{
+		FS:             sfs,
+		Clock:          clk,
+		SyncIO:         true,
+		MaxOpenHandles: 32,
+	})
+	if err != nil {
+		t.Fatalf("coldqueue reopen: %v", err)
+	}
+	defer func() { _ = cold2.Close() }()
+	if err := cold2.Recover(ctx); err != nil {
+		t.Fatalf("cold2.Recover: %v", err)
+	}
+	if got := cold2.MinLiveSegmentLSN(1); got != afterMinLSN {
+		t.Fatalf("recovered MinLiveSegmentLSN = %d, want %d", got, afterMinLSN)
+	}
+	if cs := cold2.Stats(); cs.LiveItems != l3Count {
+		t.Fatalf("recovered cold LiveItems = %d, want %d", cs.LiveItems, l3Count)
+	}
+}

@@ -239,9 +239,11 @@ type TrimWheelStats struct {
 
 // DefragOptions configures one DefragStepItems maintenance pass.
 type DefragOptions struct {
-	NowMS          int64
-	MaxDeadLSN     uint64
-	MaxScrubBlocks int
+	NowMS            int64
+	MaxDeadLSN       uint64
+	MaxScrubBlocks   int
+	MinAgeRewriteLSN uint64
+	ScrubBarrierLSN  uint64
 }
 
 // DefragStats summarizes one DefragStepItems maintenance pass.

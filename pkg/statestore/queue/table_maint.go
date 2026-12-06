@@ -432,12 +432,29 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 	// 3. Bounded defrag pass across 0x10/0x11/0x12 blocks (persisted tombstones only).
 	if hasMaint && ctx.Err() == nil {
+		var minAgeRewriteLSN, scrubBarrierLSN uint64
+		if persistedLSN > 0 {
+			scrubBarrierLSN = persistedLSN
+			if t.defragAgeRewriteLSNWindow > 0 && persistedLSN > t.defragAgeRewriteLSNWindow {
+				minAgeRewriteLSN = persistedLSN - t.defragAgeRewriteLSNWindow
+			}
+			// Trigger age-based rewrite earlier if tombstones are accumulating
+			// behind walOldestRetainedLSN so 0x13 checkpoints stay bounded.
+			if walOldestRetainedLSN > 0 && walOldestRetainedLSN <= persistedLSN {
+				g, it, p, r, sup := t.tombstones.Counts()
+				if g+it+p+r+sup >= 4096 && walOldestRetainedLSN > minAgeRewriteLSN {
+					minAgeRewriteLSN = walOldestRetainedLSN
+				}
+			}
+		}
 		dStats, err := maintStore.DefragStepItems(
 			ctx,
 			coldqueue.DefragOptions{
-				NowMS:          nowMS,
-				MaxDeadLSN:     min(t.tombstones.MaxDeadLSN(), persistedLSN),
-				MaxScrubBlocks: 4,
+				NowMS:            nowMS,
+				MaxDeadLSN:       min(t.tombstones.MaxDeadLSN(), persistedLSN),
+				MinAgeRewriteLSN: minAgeRewriteLSN,
+				ScrubBarrierLSN:  scrubBarrierLSN,
+				MaxScrubBlocks:   4,
 			},
 			t.makeWheelCopyCheckUpTo(persistedLSN),
 		)

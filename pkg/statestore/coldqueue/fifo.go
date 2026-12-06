@@ -1010,7 +1010,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 	defer releaseSlabPop()
 
 	parked := slab.ownerKind == SlotOwnerFIFO && slab.parked
-	w, err := s.getOrOpenSharedWriterLocked(slab.vshard, parked)
+	w, err := s.getOrOpenSharedWriterLocked(slab.vshard, slab.ownerKind, parked)
 	if err != nil {
 		return nil, err
 	}
@@ -1333,9 +1333,10 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			if curMeta.State == BlockStateActive {
 				curMeta.State = BlockStateSealed
 			}
+			activeMap, _ := s.sharedPoolLocked(w.ownerKind)
 			ak := sharedActiveKey{vshard: w.vshard, parked: parked}
-			if s.activeShared[ak] == w {
-				delete(s.activeShared, ak)
+			if activeMap[ak] == w {
+				delete(activeMap, ak)
 			}
 			if curMeta.activeWriter == w {
 				curMeta.activeWriter = nil
@@ -1375,13 +1376,19 @@ func (s *ODirectFIFOWheelStore) detachStagingSlabLocked(slab *stagingSlab) {
 	s.removeStagingLRULocked(slab)
 }
 
-func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, parked bool) (*sharedBlockWriter, error) {
+func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, ownerKind uint8, parked bool) (*sharedBlockWriter, error) {
+	if ownerKind == SlotOwnerWheel {
+		parked = false
+	} else {
+		ownerKind = SlotOwnerFIFO
+	}
+	activeMap, allocMap := s.sharedPoolLocked(ownerKind)
 	ak := sharedActiveKey{vshard: vshard, parked: parked}
 	for {
 		if err := s.checkOpenLocked(); err != nil {
 			return nil, err
 		}
-		if w, ok := s.activeShared[ak]; ok {
+		if w, ok := activeMap[ak]; ok {
 			if w.ioBusy {
 				ch := w.ioDone
 				s.mu.Unlock()
@@ -1390,7 +1397,7 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 				continue
 			}
 			if m, exists := s.blocks[w.blockID]; !exists || m.State != BlockStateActive {
-				delete(s.activeShared, ak)
+				delete(activeMap, ak)
 				continue
 			}
 			// in simulation only, seal a partly used 0x11 block early.  the next
@@ -1406,7 +1413,7 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 			}
 			continue
 		}
-		if ch, ok := s.allocatingShared[ak]; ok {
+		if ch, ok := allocMap[ak]; ok {
 			s.mu.Unlock()
 			<-ch
 			s.mu.Lock()
@@ -1415,11 +1422,14 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 
 		allocGen := s.resetGen
 		allocCh := make(chan struct{})
-		s.allocatingShared[ak] = allocCh
+		allocMap[ak] = allocCh
 
 		var flags uint8
 		if parked {
-			flags = BlockFlagParked
+			flags |= BlockFlagParked
+		}
+		if ownerKind == SlotOwnerWheel {
+			flags |= BlockFlagSharedWheel
 		}
 		hdr := BlockHeader{
 			BlockType:   BlockTypeFIFOSharedSlab,
@@ -1428,8 +1438,8 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 			PrevBlockID: NoPrevBlockID,
 		}
 		meta, err := s.allocateBlockLocked(hdr)
-		if s.resetGen == allocGen && s.allocatingShared[ak] == allocCh {
-			delete(s.allocatingShared, ak)
+		if s.resetGen == allocGen && allocMap[ak] == allocCh {
+			delete(allocMap, ak)
 		}
 		close(allocCh)
 		if err != nil {
@@ -1438,14 +1448,16 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, par
 		if s.resetGen != allocGen {
 			return nil, ErrNeedsCatchup
 		}
+		meta.SharedOwnerKind = ownerKind
 		w := &sharedBlockWriter{
+			ownerKind:  ownerKind,
 			vshard:     vshard,
 			parked:     parked,
 			blockID:    meta.BlockID,
 			blockEpoch: meta.BlockEpoch,
 		}
 		meta.activeWriter = w
-		s.activeShared[ak] = w
+		activeMap[ak] = w
 		return w, nil
 	}
 }
@@ -1569,6 +1581,7 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 	if w == nil {
 		return nil
 	}
+	activeMap, _ := s.sharedPoolLocked(w.ownerKind)
 	ak := sharedActiveKey{vshard: w.vshard, parked: w.parked}
 
 	for w.ioBusy {
@@ -1587,8 +1600,8 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		meta.State == BlockStatePendingRecycle ||
 		meta.State == BlockStateRecycling ||
 		meta.State == BlockStateSealed {
-		if s.activeShared[ak] == w {
-			delete(s.activeShared, ak)
+		if activeMap[ak] == w {
+			delete(activeMap, ak)
 		}
 		if ok && meta.activeWriter == w {
 			meta.activeWriter = nil
@@ -1596,8 +1609,8 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		return nil
 	}
 	if w.nextSlot == 0 {
-		if s.activeShared[ak] == w {
-			delete(s.activeShared, ak)
+		if activeMap[ak] == w {
+			delete(activeMap, ak)
 		}
 		if meta.activeWriter == w {
 			meta.activeWriter = nil
@@ -1709,8 +1722,8 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		if metaExists && curMeta == meta && curMeta.State == BlockStateActive {
 			curMeta.State = BlockStateSealed
 		}
-		if s.activeShared[ak] == w {
-			delete(s.activeShared, ak)
+		if activeMap[ak] == w {
+			delete(activeMap, ak)
 		}
 		if metaExists && curMeta == meta && curMeta.activeWriter == w {
 			curMeta.activeWriter = nil
@@ -3305,11 +3318,13 @@ func (s *ODirectFIFOWheelStore) minUnflushedLSNLocked(vshard VShardID) uint64 {
 			consider(wb.dedicated.unflushedMinLSN)
 		}
 	}
-	for ak, w := range s.activeShared {
-		if ak.vshard == vshard && w.syncedSlot < w.nextSlot {
-			for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
-				if meta, ok := s.blocks[w.blockID]; ok && meta.Slots[slot] != nil {
-					consider(meta.Slots[slot].minEnqueueLSN)
+	for _, activeMap := range []map[sharedActiveKey]*sharedBlockWriter{s.activeSharedFIFO, s.activeSharedWheel} {
+		for ak, w := range activeMap {
+			if ak.vshard == vshard && w.syncedSlot < w.nextSlot {
+				for slot := w.syncedSlot; slot < w.nextSlot; slot++ {
+					if meta, ok := s.blocks[w.blockID]; ok && meta.Slots[slot] != nil {
+						consider(meta.Slots[slot].minEnqueueLSN)
+					}
 				}
 			}
 		}
@@ -3387,19 +3402,21 @@ func (s *ODirectFIFOWheelStore) flushVShardUpToLocked(ctx context.Context, vshar
 		}
 	}
 
-	// 2. Fdatasync any active 0x11 shared blocks for vshard that have unsynced slots
-	// (or complete sealing if a prior Page-1023 seal on slot 61 failed).
-	for _, parked := range []bool{false, true} {
-		ak := sharedActiveKey{vshard: vshard, parked: parked}
-		w, ok := s.activeShared[ak]
-		if !ok {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := s.syncSharedWriterLocked(w); err != nil {
-			return err
+	// 2. Fdatasync any active 0x11 shared blocks (FIFO + Wheel pools) for vshard
+	// that have unsynced slots (or complete sealing if a prior Page-1023 seal on slot 61 failed).
+	for _, activeMap := range []map[sharedActiveKey]*sharedBlockWriter{s.activeSharedFIFO, s.activeSharedWheel} {
+		for _, parked := range []bool{false, true} {
+			ak := sharedActiveKey{vshard: vshard, parked: parked}
+			w, ok := activeMap[ak]
+			if !ok {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.syncSharedWriterLocked(w); err != nil {
+				return err
+			}
 		}
 	}
 

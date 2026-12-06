@@ -30,11 +30,11 @@ func TestWheelDeferredReinsertSameSharedBlockSurvivesCrash(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	// Keep a sibling live slot in the active 0x11 shared block so block B stays
+	// Keep a sibling live wheel slot in the active wheel 0x11 shared block so block B stays
 	// live (not recycled) when slot S_old is retired.
-	anchor := makeTestItem(1, PointerHashFromUint64(900), now, now, 1, 256)
-	if _, err := s.AppendFIFO(1, PointerHashFromUint64(900), LaneNormal, false, []ColdItem{anchor}); err != nil {
-		t.Fatalf("AppendFIFO anchor: %v", err)
+	anchor := makeTestItem(1, PointerHashFromUint64(900), now+2*86400*1000, now, 1, 256)
+	if _, err := s.PutFuture(1, []ColdItem{anchor}); err != nil {
+		t.Fatalf("PutFuture anchor: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
 		t.Fatalf("FlushUpTo anchor: %v", err)

@@ -1623,3 +1623,378 @@ func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
 		}
 	})
 }
+
+// TestSeparate0x11SharedPoolsWheelDoesNotPinFIFOPopWatermarks verifies that
+// FIFO and Wheel 0x11 shared slabs use strictly separate active pools and that
+// a long-lived L3 wheel item in a wheel 0x11 block (epoch E1) NEVER pins
+// transient FIFO popWatermarks once the FIFO 0x11 blocks recycle.
+func TestSeparate0x11SharedPoolsWheelDoesNotPinFIFOPopWatermarks(t *testing.T) {
+	ctx := context.Background()
+	s, fs, clk := openMaintenanceTestStore(t, 4401, 1<<20)
+	now := clk.NowMS()
+	const vshard VShardID = 1
+
+	// 1. Put a long-lived L3 wheel item (365 days out) into the wheel 0x11 pool.
+	wheelAtMS := now + 365*86400*1000
+	wheelItem := makeTestItem(1, PointerHashFromUint64(9001), wheelAtMS, now, 10, 512)
+	if _, err := s.PutFuture(vshard, []ColdItem{wheelItem}); err != nil {
+		t.Fatalf("PutFuture L3 wheel item: %v", err)
+	}
+	if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+		t.Fatalf("FlushUpTo wheel item: %v", err)
+	}
+
+	s.mu.Lock()
+	wheelWriter := s.activeSharedWheel[sharedActiveKey{vshard: vshard, parked: false}]
+	if wheelWriter == nil {
+		s.mu.Unlock()
+		t.Fatal("expected wheel item to allocate an activeSharedWheel writer")
+	}
+	if s.activeSharedFIFO[sharedActiveKey{vshard: vshard, parked: false}] != nil {
+		s.mu.Unlock()
+		t.Fatal("wheel PutFuture must not allocate an activeSharedFIFO writer")
+	}
+	wheelBlockID := wheelWriter.blockID
+	wheelMeta := s.blocks[wheelBlockID]
+	if wheelMeta == nil || wheelMeta.SharedOwnerKind != SlotOwnerWheel {
+		s.mu.Unlock()
+		t.Fatalf("expected wheel 0x11 block %d SharedOwnerKind=SlotOwnerWheel, got %+v", wheelBlockID, wheelMeta)
+	}
+	wheelEpoch := wheelMeta.BlockEpoch
+	s.mu.Unlock()
+
+	// 2. Append, flush, and pop 50 transient FIFO pointers in the 0x11 FIFO pool,
+	// then write a checkpoint so their FIFO 0x11 block(s) physically recycle.
+	const numPtrs = 50
+	lsn := uint64(100)
+	for i := 0; i < numPtrs; i++ {
+		ptr := PointerHashFromUint64(uint64(10000 + i))
+		lsn++
+		it := makeTestItem(uint64(10000+i), ptr, now+int64(i), now, lsn, 512)
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, []ColdItem{it}); err != nil {
+			t.Fatalf("AppendFIFO ptr %d: %v", i, err)
+		}
+	}
+	if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+		t.Fatalf("FlushUpTo FIFO items: %v", err)
+	}
+
+	s.mu.Lock()
+	fifoWriter := s.activeSharedFIFO[sharedActiveKey{vshard: vshard, parked: false}]
+	if fifoWriter == nil {
+		s.mu.Unlock()
+		t.Fatal("expected FIFO items to allocate an activeSharedFIFO writer")
+	}
+	if fifoWriter.blockID == wheelBlockID {
+		s.mu.Unlock()
+		t.Fatalf("FIFO shared block %d collided with Wheel shared block %d", fifoWriter.blockID, wheelBlockID)
+	}
+	fifoMeta := s.blocks[fifoWriter.blockID]
+	if fifoMeta == nil || fifoMeta.SharedOwnerKind != SlotOwnerFIFO {
+		s.mu.Unlock()
+		t.Fatalf("expected FIFO 0x11 block %d SharedOwnerKind=SlotOwnerFIFO, got %+v", fifoWriter.blockID, fifoMeta)
+	}
+	s.mu.Unlock()
+
+	// Pop all 50 transient FIFO pointers.
+	for i := 0; i < numPtrs; i++ {
+		ptr := PointerHashFromUint64(uint64(10000 + i))
+		var dst []ColdItem
+		ps, err := s.PopFIFO(ctx, vshard, ptr, LaneNormal, 10, 1<<20, nil, &dst)
+		if err != nil {
+			t.Fatalf("PopFIFO ptr %d: %v", i, err)
+		}
+		if ps.ItemsPopped != 1 || len(dst) != 1 {
+			t.Fatalf("PopFIFO ptr %d: got %d items, want 1", i, ps.ItemsPopped)
+		}
+	}
+
+	// Write a 0x13 checkpoint so deferred-free FIFO 0x11 block(s) physically recycle
+	// and trigger pruneWatermarksLocked.
+	if err := s.WriteCheckpoint(ctx, vshard, CheckpointData{
+		CheckpointLSN:      lsn,
+		PersistedCommitLSN: lsn,
+		Payload:            []byte("separate-0x11-pools"),
+	}); err != nil {
+		t.Fatalf("WriteCheckpoint: %v", err)
+	}
+
+	// Verify the old L3 wheel 0x11 block (epoch E1) is STILL live, yet ALL 50
+	// transient FIFO popWatermarks pruned completely to 0!
+	s.mu.Lock()
+	if curWheel := s.blocks[wheelBlockID]; curWheel == nil || curWheel.BlockEpoch != wheelEpoch ||
+		(curWheel.State != BlockStateActive && curWheel.State != BlockStateSealed) || curWheel.LiveSlots != 1 {
+		s.mu.Unlock()
+		t.Fatalf("expected L3 wheel 0x11 block %d (epoch %d) to remain live with 1 slot, got %+v", wheelBlockID, wheelEpoch, curWheel)
+	}
+	if len(s.popWatermarks) != 0 || len(s.popWatermarkBlockEpoch) != 0 || len(s.popWatermarkSharedEpoch) != 0 {
+		wmLen := len(s.popWatermarks)
+		epLen := len(s.popWatermarkBlockEpoch)
+		shLen := len(s.popWatermarkSharedEpoch)
+		s.mu.Unlock()
+		t.Fatalf("L3 wheel 0x11 block pinned FIFO popWatermarks: popWatermarks=%d blockEpoch=%d sharedEpoch=%d (want 0/0/0)",
+			wmLen, epLen, shLen)
+	}
+	s.mu.Unlock()
+
+	// Crash + recover and confirm recovered wheel 0x11 block still infers
+	// SharedOwnerKind=SlotOwnerWheel, popWatermarks remain empty, and L3 item drains intact.
+	_ = s.Close()
+	fs.Crash(sim.PowerLossDropAll)
+
+	s2, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer s2.Close()
+	if err := s2.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	s2.mu.Lock()
+	recWheel := s2.blocks[wheelBlockID]
+	if recWheel == nil || recWheel.SharedOwnerKind != SlotOwnerWheel {
+		s2.mu.Unlock()
+		t.Fatalf("recovered wheel 0x11 block %d lost SharedOwnerKind=SlotOwnerWheel: %+v", wheelBlockID, recWheel)
+	}
+	if len(s2.popWatermarks) != 0 {
+		wmLen := len(s2.popWatermarks)
+		s2.mu.Unlock()
+		t.Fatalf("recovered popWatermarks=%d, want 0", wmLen)
+	}
+	s2.mu.Unlock()
+
+	var promoted []ColdItem
+	adv, err := s2.AdvanceWheelWithStats(ctx, vshard, wheelAtMS+1000, CascadeBudget{MaxItems: 100}, nil, func(batch []ColdItem, _ bool) error {
+		promoted = append(promoted, batch...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("AdvanceWheelWithStats after recovery: %v", err)
+	}
+	if adv.Promoted != 1 || len(promoted) != 1 {
+		t.Fatalf("expected 1 L3 wheel item promoted after recovery, got promoted=%d len=%d", adv.Promoted, len(promoted))
+	}
+	assertItemsEqual(t, promoted[0], wheelItem)
+}
+
+// TestDefragAgeBasedRewriteAdvancesMinLiveSegmentLSNAcrossCrash verifies that
+// DefragStepItems with MinAgeRewriteLSN + ScrubBarrierLSN rewrites 100%-live old
+// sealed 0x12 dedicated blocks and 0x11 shared-slab slots, advancing
+// MinLiveSegmentLSN() to ScrubBarrierLSN without mutating ColdItem.EnqueueLSN,
+// and that the persisted ScrubBarrierLSN survives WriteCheckpoint + SimFS.Crash +
+// Recover across both unsealed 0x11 (SharedSlotHeader), sealed 0x11 (SlotDirEntry),
+// and sealed 0x12 (BlockHeader) paths.
+func TestDefragAgeBasedRewriteAdvancesMinLiveSegmentLSNAcrossCrash(t *testing.T) {
+	ctx := context.Background()
+	s, fs, clk := openMaintenanceTestStore(t, 4402, 1<<20)
+	now := clk.NowMS()
+	const vshard VShardID = 1
+	ptr := PointerHashFromUint64(4402)
+
+	// Put 2 large L3 items (> SharedSlotPayloadCap each) into day+2 so they open
+	// a dedicated 0x12 block and stay > SharedSlotPayloadCap (0x12 -> 0x12) on rewrite.
+	day2 := ((now / 86400000) + 2) * 86400000
+	dedItems := []ColdItem{
+		makeTestItem(5001, ptr, day2+1000, now, 10, SharedSlotPayloadCap+100),
+		makeTestItem(5002, ptr, day2+2000, now, 10, SharedSlotPayloadCap+100),
+	}
+	if _, err := s.PutFuture(vshard, dedItems); err != nil {
+		t.Fatalf("PutFuture L3 0x12 items: %v", err)
+	}
+
+	// Put 2 small L3 items into day+3 so they land in a 0x11 wheel shared slot.
+	day3 := ((now / 86400000) + 3) * 86400000
+	sharedItems := []ColdItem{
+		makeTestItem(5003, ptr, day3+1000, now, 10, 512),
+		makeTestItem(5004, ptr, day3+2000, now, 10, 512),
+	}
+	if _, err := s.PutFuture(vshard, sharedItems); err != nil {
+		t.Fatalf("PutFuture L3 0x11 items: %v", err)
+	}
+
+	if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+		t.Fatalf("FlushUpTo initial L3 items: %v", err)
+	}
+
+	// Seal both the active 0x12 dedicated block and the active 0x11 wheel shared block.
+	s.mu.Lock()
+	var dbs []*dedicatedBuf
+	for db := s.dedicatedHead; db != nil; db = db.lruNext {
+		dbs = append(dbs, db)
+	}
+	for _, db := range dbs {
+		if err := s.flushDedicatedLocked(db, true); err != nil {
+			s.mu.Unlock()
+			t.Fatalf("seal 0x12 block: %v", err)
+		}
+	}
+	var writers []*sharedBlockWriter
+	for _, w := range s.activeSharedWheel {
+		writers = append(writers, w)
+	}
+	for _, w := range writers {
+		if err := s.sealSharedWriterLocked(w); err != nil {
+			s.mu.Unlock()
+			t.Fatalf("seal 0x11 wheel block: %v", err)
+		}
+	}
+	s.mu.Unlock()
+
+	if got := s.MinLiveSegmentLSN(vshard); got != 10 {
+		t.Fatalf("initial MinLiveSegmentLSN=%d, want 10", got)
+	}
+
+	// Run age-based DefragStepItems with 100%-live isDead (returns false for every item).
+	// Both the sealed 0x12 block and the sealed 0x11 wheel block must be rewritten!
+	ds, err := s.DefragStepItems(ctx, DefragOptions{
+		NowMS:            now,
+		MinAgeRewriteLSN: 1000,
+		ScrubBarrierLSN:  5000,
+		MaxScrubBlocks:   8,
+	}, func(*ColdItem) bool { return false })
+	if err != nil {
+		t.Fatalf("DefragStepItems age-rewrite: %v", err)
+	}
+	if ds.BlocksReclaimed != 2 {
+		t.Fatalf("expected 2 blocks reclaimed (0x12 + 0x11), got %+v", ds)
+	}
+	if len(ds.DroppedKeys) != 0 {
+		t.Fatalf("expected 0 dropped keys on 100%%-live rewrite, got %d", len(ds.DroppedKeys))
+	}
+	if got := s.MinLiveSegmentLSN(vshard); got != 5000 {
+		t.Fatalf("MinLiveSegmentLSN after age-rewrite=%d, want 5000", got)
+	}
+
+	// Re-running DefragStepItems with the same threshold & barrier must be a no-op (no rewrite loop).
+	ds2, err := s.DefragStepItems(ctx, DefragOptions{
+		NowMS:            now,
+		MinAgeRewriteLSN: 1000,
+		ScrubBarrierLSN:  5000,
+		MaxScrubBlocks:   8,
+	}, func(*ColdItem) bool { return false })
+	if err != nil {
+		t.Fatalf("DefragStepItems repeat: %v", err)
+	}
+	if ds2.BlocksReclaimed != 0 {
+		t.Fatalf("expected 0 blocks reclaimed on repeat pass, got %+v", ds2)
+	}
+
+	// Crash #1: checkpoint while replacement 0x11 block is STILL UNSEALED
+	// (verifies SharedSlotHeader.ScrubBarrierLSN on unsealed 0x11 + BlockHeader.ScrubBarrierLSN on 0x12).
+	if err := s.WriteCheckpoint(ctx, vshard, CheckpointData{
+		CheckpointLSN:      5000,
+		PersistedCommitLSN: 5000,
+		Payload:            []byte("age-rewrite-unsealed-0x11"),
+	}); err != nil {
+		t.Fatalf("WriteCheckpoint #1: %v", err)
+	}
+	_ = s.Close()
+	fs.Crash(sim.PowerLossDropAll)
+
+	s2, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Reopen #1: %v", err)
+	}
+	if err := s2.Recover(ctx); err != nil {
+		t.Fatalf("Recover #1: %v", err)
+	}
+	if got := s2.MinLiveSegmentLSN(vshard); got != 5000 {
+		_ = s2.Close()
+		t.Fatalf("MinLiveSegmentLSN after crash #1 (unsealed 0x11 + sealed 0x12)=%d, want 5000", got)
+	}
+
+	// Crash #2: trigger a second age-rewrite to ScrubBarrierLSN=9000, explicitly SEAL
+	// the replacement 0x11 block so SlotDirEntry.ScrubBarrierLSN is written to Pages 1022..1023,
+	// checkpoint, crash, and recover!
+	ds3, err := s2.DefragStepItems(ctx, DefragOptions{
+		NowMS:            now,
+		MinAgeRewriteLSN: 6000,
+		ScrubBarrierLSN:  9000,
+		MaxScrubBlocks:   8,
+	}, func(*ColdItem) bool { return false })
+	if err != nil {
+		_ = s2.Close()
+		t.Fatalf("DefragStepItems second age-rewrite: %v", err)
+	}
+	if ds3.BlocksReclaimed != 2 {
+		_ = s2.Close()
+		t.Fatalf("expected 2 blocks reclaimed on second age-rewrite, got %+v", ds3)
+	}
+	s2.mu.Lock()
+	var w2s []*sharedBlockWriter
+	for _, w := range s2.activeSharedWheel {
+		w2s = append(w2s, w)
+	}
+	for _, w := range w2s {
+		if err := s2.sealSharedWriterLocked(w); err != nil {
+			s2.mu.Unlock()
+			_ = s2.Close()
+			t.Fatalf("seal replacement 0x11 wheel block: %v", err)
+		}
+	}
+	s2.mu.Unlock()
+
+	if got := s2.MinLiveSegmentLSN(vshard); got != 9000 {
+		_ = s2.Close()
+		t.Fatalf("MinLiveSegmentLSN after second age-rewrite=%d, want 9000", got)
+	}
+	if err := s2.WriteCheckpoint(ctx, vshard, CheckpointData{
+		CheckpointLSN:      9000,
+		PersistedCommitLSN: 9000,
+		Payload:            []byte("age-rewrite-sealed-0x11"),
+	}); err != nil {
+		_ = s2.Close()
+		t.Fatalf("WriteCheckpoint #2: %v", err)
+	}
+	_ = s2.Close()
+	fs.Crash(sim.PowerLossDropAll)
+
+	s3, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Reopen #2: %v", err)
+	}
+	defer s3.Close()
+	if err := s3.Recover(ctx); err != nil {
+		t.Fatalf("Recover #2: %v", err)
+	}
+	if got := s3.MinLiveSegmentLSN(vshard); got != 9000 {
+		t.Fatalf("MinLiveSegmentLSN after crash #2 (sealed 0x11 SlotDir + sealed 0x12)=%d, want 9000", got)
+	}
+
+	// Drain all 4 items via AdvanceWheel and verify every surviving item kept EnqueueLSN == 10 untouched!
+	var promoted []ColdItem
+	adv, err := s3.AdvanceWheelWithStats(ctx, vshard, day3+10_000, CascadeBudget{MaxItems: 100}, nil, func(batch []ColdItem, _ bool) error {
+		promoted = append(promoted, batch...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("AdvanceWheelWithStats drain: %v", err)
+	}
+	wantAll := append(append([]ColdItem(nil), dedItems...), sharedItems...)
+	if adv.Promoted != len(wantAll) || len(promoted) != len(wantAll) {
+		t.Fatalf("drained %d items (promoted=%d), want %d", len(promoted), adv.Promoted, len(wantAll))
+	}
+	wantByKey := make(map[ItemKey]ColdItem, len(wantAll))
+	for _, it := range wantAll {
+		wantByKey[it.ItemIDHash] = it
+	}
+	seen := make(map[ItemKey]bool, len(promoted))
+	for _, it := range promoted {
+		want, ok := wantByKey[it.ItemIDHash]
+		if !ok {
+			t.Fatalf("unexpected promoted item %s", it.ItemIDHash)
+		}
+		if seen[it.ItemIDHash] {
+			t.Fatalf("duplicate promoted item %s", it.ItemIDHash)
+		}
+		seen[it.ItemIDHash] = true
+		assertItemsEqual(t, it, want)
+		if it.EnqueueLSN != 10 {
+			t.Fatalf("surviving item %s had mutated EnqueueLSN=%d, want 10", it.ItemIDHash, it.EnqueueLSN)
+		}
+	}
+	if st := s3.Stats(); st.LiveItems != 0 {
+		t.Fatalf("final LiveItems=%d, want 0", st.LiveItems)
+	}
+}
