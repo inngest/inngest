@@ -121,7 +121,7 @@ func (q *clientWriteQueue) enqueue(
 			putFrameBuf(item.bp, item.poolClass)
 			return false, streamErrFn()
 		}
-		if q.canceled[item.reqID] {
+		if item.isChunk && q.canceled[item.reqID] {
 			q.mu.Unlock()
 			putFrameBuf(item.bp, item.poolClass)
 			if err := ctx.Err(); err != nil {
@@ -150,19 +150,24 @@ func (q *clientWriteQueue) enqueue(
 	}
 }
 
-// pop removes the next frame to write to the socket, prioritizing queued cancel
-// frames ahead of data frames and atomically recording wire-start state for
-// popped data frames so cancelRequest can never overtake an unsent frame/chunk.
-func (q *clientWriteQueue) pop() (writeItem, bool) {
+// popBatch removes up to maxItems frames in a single lock acquisition. If any
+// priority cancel frames are queued, it pops only cancels so they flush ahead
+// of queued data frames. Wire-start state is tracked only for chunked requests;
+// non-chunked single-frame requests determine Case 1 vs Case 3 directly from
+// whether their single frame is still queued in q.data.
+func (q *clientWriteQueue) popBatch(dst []writeItem, maxItems int) []writeItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
-		return writeItem{}, false
+	if q.closed || maxItems <= 0 {
+		return dst
 	}
 	if q.cancelHead < len(q.cancels) {
-		item := q.cancels[q.cancelHead]
-		q.cancels[q.cancelHead] = writeItem{}
-		q.cancelHead++
+		for len(dst) < maxItems && q.cancelHead < len(q.cancels) {
+			item := q.cancels[q.cancelHead]
+			q.cancels[q.cancelHead] = writeItem{}
+			q.cancelHead++
+			dst = append(dst, item)
+		}
 		if q.cancelHead == len(q.cancels) {
 			if cap(q.cancels) > 256 {
 				q.cancels = nil
@@ -171,12 +176,33 @@ func (q *clientWriteQueue) pop() (writeItem, bool) {
 			}
 			q.cancelHead = 0
 		}
-		return item, true
+		return dst
 	}
-	if q.dataHead < len(q.data) {
+	poppedData := 0
+	for len(dst) < maxItems && q.dataHead < len(q.data) {
 		item := q.data[q.dataHead]
+		// Pop at most one chunked frame per batch so priority cancels can
+		// preempt between consecutive 1 MiB chunks on bulk streams, while
+		// non-chunked small frames still drain up to maxItems under one lock.
+		if item.isChunk && poppedData > 0 {
+			break
+		}
 		q.data[q.dataHead] = writeItem{}
 		q.dataHead++
+		if item.isChunk {
+			if item.isFinal {
+				q.reqState[item.reqID] = reqStateWireDone
+			} else {
+				q.reqState[item.reqID] = reqStateWireStarted
+			}
+		}
+		dst = append(dst, item)
+		poppedData++
+		if item.isChunk {
+			break
+		}
+	}
+	if poppedData > 0 {
 		if q.dataHead == len(q.data) {
 			if cap(q.data) > 512 {
 				q.data = nil
@@ -185,22 +211,9 @@ func (q *clientWriteQueue) pop() (writeItem, bool) {
 			}
 			q.dataHead = 0
 		}
-		if item.isFinal {
-			q.reqState[item.reqID] = reqStateWireDone
-		} else {
-			q.reqState[item.reqID] = reqStateWireStarted
-		}
 		q.signalSpaceLocked()
-		return item, true
 	}
-	return writeItem{}, false
-}
-
-func (q *clientWriteQueue) hasPendingCancel() bool {
-	q.mu.Lock()
-	has := !q.closed && q.cancelHead < len(q.cancels)
-	q.mu.Unlock()
-	return has
+	return dst
 }
 
 // cancelRequest atomically drops all unsent queued frames belonging to reqID
@@ -212,6 +225,7 @@ func (q *clientWriteQueue) cancelRequest(
 	reqID uint64,
 	msgID uint8,
 	baseFlags uint8,
+	isChunked bool,
 	failFn func(error),
 ) bool {
 	q.mu.Lock()
@@ -219,7 +233,9 @@ func (q *clientWriteQueue) cancelRequest(
 		q.mu.Unlock()
 		return false
 	}
-	q.canceled[reqID] = true
+	if isChunked {
+		q.canceled[reqID] = true
+	}
 
 	// Remove all unsent frames of reqID while preserving FIFO order of all
 	// other requests.
@@ -246,21 +262,31 @@ func (q *clientWriteQueue) cancelRequest(
 		}
 	}
 
-	state := q.reqState[reqID]
-	delete(q.reqState, reqID)
-
 	var cancelFlags uint8
-	switch state {
-	case reqStateNone:
-		// Case 1: canceled before first frame/chunk hit the wire.
-		q.mu.Unlock()
-		return false
-	case reqStateWireStarted:
-		// Case 2: canceled midway through a chunked request.
-		cancelFlags = baseFlags | flagChunk | flagFinalChunk | flagCancel
-	case reqStateWireDone:
-		// Case 3: all frames were already popped for wire write.
+	if !isChunked {
+		if removed > 0 {
+			// Case 1: single frame dropped before writeLoop popped it.
+			q.mu.Unlock()
+			return false
+		}
+		// Case 3: single frame already popped for wire write.
 		cancelFlags = baseFlags | flagCancel
+	} else {
+		state := q.reqState[reqID]
+		delete(q.reqState, reqID)
+
+		switch state {
+		case reqStateNone:
+			// Case 1: canceled before first chunk hit the wire.
+			q.mu.Unlock()
+			return false
+		case reqStateWireStarted:
+			// Case 2: canceled midway through a chunked request.
+			cancelFlags = baseFlags | flagChunk | flagFinalChunk | flagCancel
+		case reqStateWireDone:
+			// Case 3: all chunks were already popped for wire write.
+			cancelFlags = baseFlags | flagCancel
+		}
 	}
 
 	bp, class := getFrameBuf(frameHeaderSize)
@@ -1342,9 +1368,10 @@ func (cs *clientStream) clientWriteLoop() {
 	}
 
 	wakeCh := cs.writeQ.wakeCh()
+	var batchBuf [64]writeItem
 	for {
-		item, ok := cs.writeQ.pop()
-		if !ok {
+		batch := cs.writeQ.popBatch(batchBuf[:0], len(batchBuf))
+		if len(batch) == 0 {
 			select {
 			case <-cs.closed:
 				return
@@ -1353,26 +1380,16 @@ func (cs *clientStream) clientWriteLoop() {
 			}
 		}
 
-		refreshDeadline()
-		if err := cs.writeOne(item); err != nil {
-			cs.fail(broken(err))
-			return
-		}
-
-		for drained := 0; drained < 64; drained++ {
-			if item.isCancel && !cs.writeQ.hasPendingCancel() {
-				break
-			}
-			next, more := cs.writeQ.pop()
-			if !more {
-				break
-			}
+		for i := range batch {
 			refreshDeadline()
-			if err := cs.writeOne(next); err != nil {
+			if err := cs.writeOne(batch[i]); err != nil {
+				for j := i + 1; j < len(batch); j++ {
+					putFrameBuf(batch[j].bp, batch[j].poolClass)
+				}
 				cs.fail(broken(err))
 				return
 			}
-			item = next
+			batch[i] = writeItem{}
 		}
 
 		if err := cs.bw.Flush(); err != nil {
@@ -1424,7 +1441,7 @@ func (cs *clientStream) enqueueClientMessage(
 			return sentAny, cs.err()
 		case <-ctx.Done():
 			if sentAny {
-				if cs.writeQ.cancelRequest(reqID, msgID, baseFlags, cs.fail) {
+				if cs.writeQ.cancelRequest(reqID, msgID, baseFlags, true, cs.fail) {
 					cs.stats.cancelFramesSent.Add(1)
 				}
 			}
@@ -1468,7 +1485,7 @@ func (cs *clientStream) enqueueClientMessage(
 			isFinal:   isFinal,
 		}, cs.err); err != nil {
 			if sentAny && ctx.Err() != nil {
-				if cs.writeQ.cancelRequest(reqID, msgID, baseFlags, cs.fail) {
+				if cs.writeQ.cancelRequest(reqID, msgID, baseFlags, true, cs.fail) {
 					cs.stats.cancelFramesSent.Add(1)
 				}
 			}
@@ -1600,7 +1617,11 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, w
 	reqID := cs.nextReqID.Add(1)
 	cs.pending[reqID] = w
 	cs.pendingMu.Unlock()
-	defer cs.writeQ.finishReq(reqID)
+
+	isChunked := cs.lane != laneControl && len(payload) > cs.chunkThreshold
+	if isChunked {
+		defer cs.writeQ.finishReq(reqID)
+	}
 
 	sentAny, err := cs.enqueueClientMessage(ctx, msgID, reqID, 0, payload)
 	if err != nil {
@@ -1626,7 +1647,7 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, w
 		case <-ctx.Done():
 			releaseTimer(timer)
 			if cs.cancelPending(reqID, w) {
-				if cs.writeQ.cancelRequest(reqID, msgID, 0, cs.fail) {
+				if cs.writeQ.cancelRequest(reqID, msgID, 0, isChunked, cs.fail) {
 					cs.stats.cancelFramesSent.Add(1)
 				}
 			}
@@ -1634,7 +1655,7 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, w
 		case <-timer.C:
 			releaseTimer(timer)
 			if cs.cancelPending(reqID, w) {
-				if cs.writeQ.cancelRequest(reqID, msgID, 0, cs.fail) {
+				if cs.writeQ.cancelRequest(reqID, msgID, 0, isChunked, cs.fail) {
 					cs.stats.cancelFramesSent.Add(1)
 				}
 			}
@@ -1652,7 +1673,7 @@ func (cs *clientStream) call(ctx context.Context, msgID uint8, payload []byte, w
 		return res.msgID, res.payload, release, true, res.err
 	case <-ctx.Done():
 		if cs.cancelPending(reqID, w) {
-			if cs.writeQ.cancelRequest(reqID, msgID, 0, cs.fail) {
+			if cs.writeQ.cancelRequest(reqID, msgID, 0, isChunked, cs.fail) {
 				cs.stats.cancelFramesSent.Add(1)
 			}
 		}

@@ -117,7 +117,7 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 			t.Fatalf("enqueue other: ok=%v err=%v", ok, err)
 		}
 
-		sentCancel := q.cancelRequest(42, 1, 0, nil)
+		sentCancel := q.cancelRequest(42, 1, 0, true, nil)
 		if sentCancel {
 			t.Fatal("expected zero cancel frames when canceled before first chunk hit the wire")
 		}
@@ -136,13 +136,13 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		}
 
 		// Only reqID=99 should remain.
-		item, ok := q.pop()
-		if !ok || item.reqID != 99 || item.isCancel {
-			t.Fatalf("expected only reqID=99 data frame, got ok=%v item=%+v", ok, item)
+		items := q.popBatch(nil, 4)
+		if len(items) != 1 || items[0].reqID != 99 || items[0].isCancel {
+			t.Fatalf("expected only reqID=99 data frame, got %+v", items)
 		}
-		putFrameBuf(item.bp, item.poolClass)
+		putFrameBuf(items[0].bp, items[0].poolClass)
 
-		if _, more := q.pop(); more {
+		if more := q.popBatch(nil, 4); len(more) != 0 {
 			t.Fatal("expected queue to be empty after popping reqID=99")
 		}
 	})
@@ -180,38 +180,38 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 			t.Fatalf("enqueue other: %v", err)
 		}
 
-		// Simulate writeLoop popping Chunk 1 of reqID=77.
-		first, ok := q.pop()
-		if !ok || first.reqID != 77 || first.isFinal {
-			t.Fatalf("expected non-final Chunk 1 of reqID=77, got ok=%v item=%+v", ok, first)
+		// Simulate writeLoop popping Chunk 1 of reqID=77 (chunked pop stops at 1).
+		firstBatch := q.popBatch(nil, 8)
+		if len(firstBatch) != 1 || firstBatch[0].reqID != 77 || firstBatch[0].isFinal {
+			t.Fatalf("expected single non-final Chunk 1 of reqID=77, got %+v", firstBatch)
 		}
-		putFrameBuf(first.bp, first.poolClass)
+		putFrameBuf(firstBatch[0].bp, firstBatch[0].poolClass)
 
 		// Cancel reqID=77 midway: chunks 2..4 must be dropped atomically and
 		// flagChunk|flagFinalChunk|flagCancel must jump ahead of reqID=88.
-		if !q.cancelRequest(77, 1, 0, nil) {
+		if !q.cancelRequest(77, 1, 0, true, nil) {
 			t.Fatal("expected chunk-cancel frame to be queued")
 		}
 
-		cancelItem, ok := q.pop()
-		if !ok || !cancelItem.isCancel || cancelItem.reqID != 77 {
-			t.Fatalf("expected priority chunk-cancel for reqID=77 next, got ok=%v item=%+v", ok, cancelItem)
+		cancelBatch := q.popBatch(nil, 8)
+		if len(cancelBatch) != 1 || !cancelBatch[0].isCancel || cancelBatch[0].reqID != 77 {
+			t.Fatalf("expected priority chunk-cancel for reqID=77 next, got %+v", cancelBatch)
 		}
-		flags := (*cancelItem.bp)[13]
+		flags := (*cancelBatch[0].bp)[13]
 		wantFlags := flagChunk | flagFinalChunk | flagCancel
 		if flags != wantFlags {
 			t.Fatalf("cancel flags = 0x%x, want 0x%x", flags, wantFlags)
 		}
-		putFrameBuf(cancelItem.bp, cancelItem.poolClass)
+		putFrameBuf(cancelBatch[0].bp, cancelBatch[0].poolClass)
 
 		// Next item must be reqID=88 (no continuation chunks of reqID=77!).
-		next, ok := q.pop()
-		if !ok || next.reqID != 88 || next.isCancel {
-			t.Fatalf("expected reqID=88 after cancel, got ok=%v item=%+v", ok, next)
+		nextBatch := q.popBatch(nil, 8)
+		if len(nextBatch) != 1 || nextBatch[0].reqID != 88 || nextBatch[0].isCancel {
+			t.Fatalf("expected reqID=88 after cancel, got %+v", nextBatch)
 		}
-		putFrameBuf(next.bp, next.poolClass)
+		putFrameBuf(nextBatch[0].bp, nextBatch[0].poolClass)
 
-		if _, more := q.pop(); more {
+		if more := q.popBatch(nil, 8); len(more) != 0 {
 			t.Fatal("expected no remaining items after reqID=88")
 		}
 	})
@@ -236,30 +236,69 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		}
 
 		// Pop reqID=10 (unchunked final frame), leaving reqID=20 queued.
-		it10, ok := q.pop()
-		if !ok || it10.reqID != 10 {
-			t.Fatalf("expected reqID=10, got ok=%v item=%+v", ok, it10)
+		b10 := q.popBatch(nil, 1)
+		if len(b10) != 1 || b10[0].reqID != 10 {
+			t.Fatalf("expected reqID=10, got %+v", b10)
 		}
-		putFrameBuf(it10.bp, it10.poolClass)
+		putFrameBuf(b10[0].bp, b10[0].poolClass)
 
-		// Cancel reqID=10: must queue non-chunk flagCancel ahead of reqID=20.
-		if !q.cancelRequest(10, 1, 0, nil) {
+		// Non-chunked pop must not populate per-request state maps.
+		q.mu.Lock()
+		if len(q.reqState) != 0 || len(q.canceled) != 0 {
+			q.mu.Unlock()
+			t.Fatalf("expected zero map entries for non-chunked frames, got reqState=%d canceled=%d", len(q.reqState), len(q.canceled))
+		}
+		q.mu.Unlock()
+
+		// Cancel reqID=10 (already popped): must queue non-chunk flagCancel ahead of reqID=20.
+		if !q.cancelRequest(10, 1, 0, false, nil) {
 			t.Fatal("expected flagCancel to be queued")
 		}
-		cancelItem, ok := q.pop()
-		if !ok || !cancelItem.isCancel || cancelItem.reqID != 10 {
-			t.Fatalf("expected flagCancel for reqID=10, got ok=%v item=%+v", ok, cancelItem)
+		// Cancel reqID=20 (still queued): must drop silently with zero cancel frames.
+		if q.cancelRequest(20, 1, 0, false, nil) {
+			t.Fatal("expected queued non-chunked reqID=20 to drop silently without cancel frame")
 		}
-		if flags := (*cancelItem.bp)[13]; flags != flagCancel {
+		cancelBatch := q.popBatch(nil, 4)
+		if len(cancelBatch) != 1 || !cancelBatch[0].isCancel || cancelBatch[0].reqID != 10 {
+			t.Fatalf("expected flagCancel for reqID=10, got %+v", cancelBatch)
+		}
+		if flags := (*cancelBatch[0].bp)[13]; flags != flagCancel {
 			t.Fatalf("cancel flags = 0x%x, want 0x%x", flags, flagCancel)
 		}
-		putFrameBuf(cancelItem.bp, cancelItem.poolClass)
+		putFrameBuf(cancelBatch[0].bp, cancelBatch[0].poolClass)
 
-		it20, ok := q.pop()
-		if !ok || it20.reqID != 20 {
-			t.Fatalf("expected reqID=20 next, got ok=%v item=%+v", ok, it20)
+		if rest := q.popBatch(nil, 4); len(rest) != 0 {
+			t.Fatalf("expected empty queue after dropping reqID=20, got %+v", rest)
 		}
-		putFrameBuf(it20.bp, it20.poolClass)
+	})
+
+	t.Run("popBatch drains multiple non-chunked frames under one lock", func(t *testing.T) {
+		q := newClientWriteQueue(32, maxCancelQueueCap)
+		defer q.close()
+		closed := make(chan struct{})
+		for id := uint64(1); id <= 8; id++ {
+			bp, cls := getFrameBuf(frameHeaderSize + 8)
+			encodeFrameHeader((*bp)[:frameHeaderSize+8], 8, 1, id, 0)
+			if _, err := q.enqueue(context.Background(), closed, writeItem{
+				bp:        bp,
+				n:         frameHeaderSize + 8,
+				poolClass: cls,
+				reqID:     id,
+				isFinal:   true,
+			}, func() error { return ErrStreamBroken }); err != nil {
+				t.Fatalf("enqueue %d: %v", id, err)
+			}
+		}
+		batch := q.popBatch(nil, 64)
+		if len(batch) != 8 {
+			t.Fatalf("popBatch len = %d, want 8", len(batch))
+		}
+		for i, it := range batch {
+			if it.reqID != uint64(i+1) {
+				t.Fatalf("batch[%d].reqID = %d, want %d", i, it.reqID, i+1)
+			}
+			putFrameBuf(it.bp, it.poolClass)
+		}
 	})
 }
 
