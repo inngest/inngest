@@ -244,6 +244,11 @@ type DefragOptions struct {
 	MaxScrubBlocks   int
 	MinAgeRewriteLSN uint64
 	ScrubBarrierLSN  uint64
+	// CanStampScrubBarrier, when non-nil, is queried after evaluating isDead
+	// across a candidate block's items and before stamping ScrubBarrierLSN on
+	// replacement blocks/slots. Returning false keeps each original segment's
+	// scrubBarrierLSN instead of advancing it.
+	CanStampScrubBarrier func() bool
 }
 
 // DefragStats summarizes one DefragStepItems maintenance pass.

@@ -3334,3 +3334,426 @@ func TestSim_AgeBasedDefragUnblocksTombstoneGCWithOldL3Wheel(t *testing.T) {
 		t.Fatalf("recovered cold LiveItems = %d, want %d", cs.LiveItems, l3Count)
 	}
 }
+
+// TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad
+// verifies two crash-safety and liveness invariants of ColdIndex.ScrubStep:
+//   - Part A: ScrubStep MUST evaluate isDead at min(persistedLSN, ckptLSN) so a
+//     post-checkpoint MutateItemByID on a cold item X is never stripped from
+//     PebbleColdIndex before the next 0x13 checkpoint commits; on power loss
+//     before C2, WAL replay of Mutate(X) finds X in Pebble and succeeds.
+//   - Part B: After BulkCancel prunes P1 and checkpoint C2 commits, continuous
+//     foreground traffic on P2 (appliedLSN > ckptLSN) must NOT livelock
+//     ScrubStep: P1's dead Pebble keys are deleted via ckptLiveColdPtrs and
+//     unscrubbedDropLSN clears to 0 while P2 stays live in cold.
+func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t *testing.T) {
+	t.Run("PartA_PostCkptMutatePreservedAcrossScrubAndCrash", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC))
+		walFS := sim.NewSimFS(sim.NewRand(88101))
+		coldFS := sim.NewSimFS(sim.NewRand(88102))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+		idxFS := vfs.NewMem()
+		const idxDir = "/sim-coldidx-scrub-postckpt-mutate"
+		cache := pebble.NewCache(4 << 20)
+		defer cache.Unref()
+
+		var (
+			w       *wal.WAL
+			cq      *coldqueue.ODirectFIFOWheelStore
+			coldIdx *PebbleColdIndex
+			sh      *Shard
+		)
+		closeStack := func() {
+			if sh != nil {
+				_ = sh.Close()
+				sh = nil
+			}
+			if coldIdx != nil {
+				_ = coldIdx.Close()
+				coldIdx = nil
+			}
+			if cq != nil {
+				_ = cq.Close()
+				cq = nil
+			}
+			if w != nil {
+				_ = w.Close()
+				w = nil
+			}
+		}
+		defer closeStack()
+
+		openStack := func() {
+			var err error
+			w, err = wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatalf("wal.Open: %v", err)
+			}
+			cq, err = coldqueue.Open(coldqueue.Options{
+				FS:                    coldFS,
+				Clock:                 clk,
+				SyncIO:                true,
+				PromoteThresholdBytes: 4096,
+				MaxStagingBytes:       256 << 10,
+			})
+			if err != nil {
+				t.Fatalf("coldqueue.Open: %v", err)
+			}
+			coldIdx, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
+				Dir:           idxDir,
+				FS:            idxFS,
+				Cache:         cache,
+				MemTableBytes: 2 << 20,
+			})
+			if err != nil {
+				t.Fatalf("OpenPebbleColdIndex: %v", err)
+			}
+			sh, err = OpenShard(ctx, ShardOptions{
+				ShardID:     1,
+				VShard:      1,
+				WAL:         w,
+				Cold:        cq,
+				ColdIndex:   coldIdx,
+				Clock:       clk,
+				AutoPersist: true,
+				MaxKHot:     2,
+				MinKHot:     2,
+			})
+			if err != nil {
+				t.Fatalf("OpenShard: %v", err)
+			}
+		}
+
+		openStack()
+		tbl := sh.Table()
+		nowMS := clk.NowMS()
+		ptrSeed := perfTestPtr(8, 1, 1, 1, 1)
+		gidSeed := perfBenchULID(uint64(nowMS), 1)
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptrSeed,
+			GroupID: gidSeed,
+			ItemID:  []byte("seed-item"),
+			AtMS:    nowMS + 100,
+			Payload: []byte("seed"),
+		}); err != nil {
+			t.Fatalf("Enqueue seed: %v", err)
+		}
+		if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
+			t.Fatalf("FlushAndCheckpoint(C0): %v", err)
+		}
+
+		// Write an uncommitted PebbleColdIndex epoch and crash so reopen records
+		// an aborted epoch range, ensuring ScrubStep runs after C1.
+		uncommittedEp := tbl.currentSpillEpoch.Load()
+		abortedEnt := makeTestColdEntry("aborted-before-c1", 700, 0xaaaa, nowMS+50, 1, 1, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+		if err := coldIdx.PutBatch(uncommittedEp, []ColdIndexEntry{abortedEnt}); err != nil {
+			t.Fatalf("PutBatch uncommitted epoch %d: %v", uncommittedEp, err)
+		}
+		if err := coldIdx.Flush(ctx); err != nil {
+			t.Fatalf("Flush uncommitted epoch %d: %v", uncommittedEp, err)
+		}
+		walFS.Crash(sim.PowerLossDropAll)
+		coldFS.Crash(sim.PowerLossDropAll)
+		closeStack()
+
+		openStack()
+		tbl = sh.Table()
+		if _, ab := tbl.coldIdxReadState(); !IsEpochAborted(uncommittedEp, ab) {
+			t.Fatalf("expected aborted epoch %d after reopen, got %+v", uncommittedEp, ab)
+		}
+
+		// Enqueue 4 items on ptrX so 2 stay hot and 2 spill to cold at C1.
+		ptrX := perfTestPtr(8, 1, 1, 2, 1)
+		gidX := perfBenchULID(uint64(nowMS+1_000), 2)
+		payload := bytes.Repeat([]byte("x"), 256)
+		var xKeys []ItemKey
+		for i := range 4 {
+			r, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptrX,
+				GroupID: gidX,
+				ItemID:  []byte(fmt.Sprintf("item-x-%02d", i)),
+				AtMS:    nowMS + 1_000 + int64(i)*100,
+				Payload: payload,
+			})
+			if err != nil {
+				t.Fatalf("Enqueue item-x-%02d: %v", i, err)
+			}
+			xKeys = append(xKeys, r.ItemIDHash)
+		}
+		if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
+			t.Fatalf("FlushAndCheckpoint(C1): %v", err)
+		}
+		c1LSN := tbl.CheckpointLSN()
+		xKey := xKeys[3]
+		if gi, err := tbl.GetItem(ctx, xKey); err != nil || gi.Location != ItemLocCold {
+			t.Fatalf("expected X to be cold at C1, got loc=%v err=%v", gi.Location, err)
+		}
+
+		// Mutate X at LSN > C1 (marking its C1 cold copy superseded in DRAM).
+		mutatedAtMS := nowMS + 500
+		if err := tbl.MutateItemByID(ctx, MutateItemByIDReq{
+			ItemIDHash:   xKey,
+			HasAtMS:      true,
+			NewAtMS:      mutatedAtMS,
+			UnleasedOnly: true,
+		}); err != nil {
+			t.Fatalf("MutateItemByID(X): %v", err)
+		}
+		if tbl.persistedCommitLSN.Load() <= c1LSN {
+			t.Fatalf("expected persistedCommitLSN (%d) > C1 (%d)", tbl.persistedCommitLSN.Load(), c1LSN)
+		}
+
+		// Run MaintainCold BEFORE C2: ScrubStep MUST run (for the aborted epoch)
+		// and flush Pebble, yet MUST preserve X's C1 Pebble key because X's
+		// mutation LSN > ckptLSN (C1).
+		mStats, err := sh.MaintainCold(ctx, clk.NowMS(), 0)
+		if err != nil {
+			t.Fatalf("MaintainCold: %v", err)
+		}
+		if mStats.ColdIdxScrubPasses != 1 {
+			t.Fatalf("expected MaintainCold to complete 1 ColdIndex scrub pass for aborted epoch, got %d", mStats.ColdIdxScrubPasses)
+		}
+		if _, foundAborted, err := coldIdx.GetItem(abortedEnt.ItemIDHash, tbl.currentSpillEpoch.Load(), nil); err != nil || foundAborted {
+			t.Fatalf("expected aborted pre-C1 key scrubbed, got found=%v err=%v", foundAborted, err)
+		}
+
+		// Crash BEFORE C2 and recover from C1 + WAL replay of Mutate(X).
+		walFS.Crash(sim.PowerLossDropAll)
+		coldFS.Crash(sim.PowerLossDropAll)
+		closeStack()
+
+		openStack()
+		tbl = sh.Table()
+
+		gi, err := tbl.GetItem(ctx, xKey)
+		if err != nil {
+			t.Fatalf("GetItem(X) after crash+replay failed (lost post-C1 mutation!): %v", err)
+		}
+		if gi.AtMS != mutatedAtMS {
+			t.Fatalf("GetItem(X) AtMS after replay = %d, want %d", gi.AtMS, mutatedAtMS)
+		}
+		if !bytes.Equal(gi.Payload, payload) {
+			t.Fatalf("GetItem(X) Payload mismatch after replay")
+		}
+		grp, err := tbl.ItemsByGroup(ctx, gidX)
+		if err != nil {
+			t.Fatalf("ItemsByGroup(gidX) after replay: %v", err)
+		}
+		if len(grp.Items) != 4 {
+			t.Fatalf("ItemsByGroup(gidX) returned %d items after replay, want 4", len(grp.Items))
+		}
+		foundX := false
+		for _, it := range grp.Items {
+			if it.ItemIDHash == xKey {
+				foundX = true
+				if it.AtMS != mutatedAtMS {
+					t.Fatalf("ItemsByGroup(gidX) X.AtMS = %d, want %d", it.AtMS, mutatedAtMS)
+				}
+			}
+		}
+		if !foundX {
+			t.Fatalf("ItemsByGroup(gidX) missing mutated item X after crash+replay")
+		}
+	})
+
+	t.Run("PartB_BulkCancelScrubClearsUnderContinuousLoad", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+		coldFS := sim.NewSimFS(sim.NewRand(88201))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+		cold, err := coldqueue.Open(coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 4096,
+			MaxStagingBytes:       256 << 10,
+		})
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		defer func() { _ = cold.Close() }()
+
+		idxFS := vfs.NewMem()
+		cache := pebble.NewCache(4 << 20)
+		defer cache.Unref()
+		rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/sim-coldidx-scrub-bulkcancel-load",
+			FS:            idxFS,
+			Cache:         cache,
+			MemTableBytes: 2 << 20,
+		})
+		if err != nil {
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+		defer func() { _ = rawIdx.Close() }()
+		cappedIdx := &cappedScrubColdIndex{ColdIndex: rawIdx, maxKeys: 4}
+
+		const vshard coldqueue.VShardID = 1
+		ll := NewLocalLog()
+		ll.AutoCommit = true
+		ll.AutoPersist = true
+		tbl, err := NewTable(TableOptions{
+			VShard:    vshard,
+			Log:       ll,
+			Clock:     clk,
+			Cold:      cold,
+			ColdIndex: cappedIdx,
+			MaxKHot:   2,
+			MinKHot:   2,
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		defer func() { _ = tbl.Close() }()
+		ll.BindTable(tbl)
+
+		ptr1 := perfTestPtr(9, 1, 1, 10, 1)
+		ptr2 := perfTestPtr(9, 1, 1, 20, 1)
+		nowMS := clk.NowMS()
+		gid1 := perfBenchULID(uint64(nowMS-20_000), 1)
+		gid2 := perfBenchULID(uint64(nowMS-5_000), 2)
+		payload := bytes.Repeat([]byte("load-scrub-"), 24)
+
+		const perPtr = 14
+		p1Set := make(map[ItemKey]struct{}, perPtr)
+		p2Set := make(map[ItemKey]struct{}, perPtr)
+		for i := range perPtr {
+			r1, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr1,
+				GroupID: gid1,
+				ItemID:  []byte(fmt.Sprintf("p1-load-%02d", i)),
+				AtMS:    nowMS + int64(i+1),
+				Payload: payload,
+			})
+			if err != nil {
+				t.Fatalf("Enqueue P1[%d]: %v", i, err)
+			}
+			p1Set[r1.ItemIDHash] = struct{}{}
+
+			r2, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr2,
+				GroupID: gid2,
+				ItemID:  []byte(fmt.Sprintf("p2-load-%02d", i)),
+				AtMS:    nowMS + int64(i+1),
+				Payload: payload,
+			})
+			if err != nil {
+				t.Fatalf("Enqueue P2[%d]: %v", i, err)
+			}
+			p2Set[r2.ItemIDHash] = struct{}{}
+		}
+
+		// C1 spills both P1 and P2 into cold + PebbleColdIndex.
+		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, ll.LastLSN()); err != nil || !wrote {
+			t.Fatalf("SpillAndCheckpoint(C1): wrote=%v err=%v", wrote, err)
+		}
+
+		// BulkCancel prunes P1 from ptrReg and raises unscrubbedDropLSN.
+		if err := tbl.BulkCancel(ctx, BulkCancelReq{
+			GroupScope: ptr1.Scope.L4,
+			StartMS:    nowMS - 25_000,
+			EndMS:      nowMS - 15_000,
+		}); err != nil {
+			t.Fatalf("BulkCancel(P1): %v", err)
+		}
+		// C2 commits after BulkCancel so P1 has 0 cold items at C2 while P2 stays live.
+		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, ll.LastLSN()); err != nil || !wrote {
+			t.Fatalf("SpillAndCheckpoint(C2): wrote=%v err=%v", wrote, err)
+		}
+		if _, registered := tbl.ptrReg.Lookup(ptr1.PointerHash()); registered {
+			t.Fatalf("expected BulkCancel + C2 to prune P1 from ptrReg")
+		}
+		if tbl.unscrubbedDropLSN.Load() == 0 {
+			t.Fatalf("expected unscrubbedDropLSN > 0 after BulkCancel")
+		}
+		c2LSN := tbl.CheckpointLSN()
+
+		// Continuously enqueue new traffic on P2 (appliedLSN > ckptLSN on every tick)
+		// while running MaintainCold: ScrubStep must still delete P1's dead Pebble
+		// keys and clear unscrubbedDropLSN == 0 with zero livelock.
+		totalPasses := 0
+		totalDeleted := 0
+		for tick := range 40 {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr2,
+				GroupID: gid2,
+				ItemID:  []byte(fmt.Sprintf("p2-live-load-%02d", tick)),
+				AtMS:    nowMS + 10_000 + int64(tick),
+				Payload: payload,
+			}); err != nil {
+				t.Fatalf("Enqueue continuous P2[%d]: %v", tick, err)
+			}
+			if tbl.appliedLSN.Load() <= c2LSN {
+				t.Fatalf("expected appliedLSN (%d) > C2 (%d) under continuous load", tbl.appliedLSN.Load(), c2LSN)
+			}
+			st, err := tbl.MaintainCold(ctx, clk.NowMS(), 0, 0)
+			if err != nil {
+				t.Fatalf("MaintainCold tick %d: %v", tick, err)
+			}
+			totalDeleted += st.ColdIdxScrubbedKeys
+			totalPasses += st.ColdIdxScrubPasses
+			if totalPasses > 0 {
+				break
+			}
+		}
+
+		if totalPasses != 1 {
+			t.Fatalf("expected 1 completed scrub pass under continuous load, got %d", totalPasses)
+		}
+		if totalDeleted == 0 {
+			t.Fatalf("expected ScrubStep to delete P1's dead Pebble keys, got 0")
+		}
+		if got := tbl.unscrubbedDropLSN.Load(); got != 0 {
+			t.Fatalf("expected unscrubbedDropLSN == 0 under continuous load, got %d", got)
+		}
+		if tbl.appliedLSN.Load() <= c2LSN {
+			t.Fatalf("expected appliedLSN (%d) > ckptLSN (%d) throughout scrub", tbl.appliedLSN.Load(), c2LSN)
+		}
+		if tbl.Stats().ColdItemCount == 0 {
+			t.Fatalf("expected P2 to remain live in cold after scrubbing P1")
+		}
+
+		// Verify via raw Pebble scan that ZERO P1 'i' or 'g' keys remain while P2's remain intact.
+		rawIdx.mu.RLock()
+		it, err := rawIdx.db.NewIter(nil)
+		if err != nil {
+			rawIdx.mu.RUnlock()
+			t.Fatalf("raw pebble NewIter: %v", err)
+		}
+		var p1I, p1G, p2I, p2G int
+		for ok := it.First(); ok; ok = it.Next() {
+			pk := it.Key()
+			switch pk[0] {
+			case coldIdxPrefixItem:
+				var ik ItemKey
+				copy(ik[:], pk[1:17])
+				if _, hit := p1Set[ik]; hit {
+					p1I++
+				} else if _, hit := p2Set[ik]; hit {
+					p2I++
+				}
+			case coldIdxPrefixGroup:
+				var ik ItemKey
+				copy(ik[:], pk[17:33])
+				if _, hit := p1Set[ik]; hit {
+					p1G++
+				} else if _, hit := p2Set[ik]; hit {
+					p2G++
+				}
+			}
+		}
+		iterErr := it.Error()
+		_ = it.Close()
+		rawIdx.mu.RUnlock()
+		if iterErr != nil {
+			t.Fatalf("raw pebble iter error: %v", iterErr)
+		}
+		if p1I != 0 || p1G != 0 {
+			t.Fatalf("raw Pebble still contains dead BulkCanceled P1 keys under continuous load: i=%d g=%d", p1I, p1G)
+		}
+		if p2I == 0 || p2G == 0 || p2I != p2G {
+			t.Fatalf("expected P2 cold keys intact in raw Pebble, got i=%d g=%d", p2I, p2G)
+		}
+	})
+}

@@ -1396,7 +1396,7 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, own
 				s.mu.Lock()
 				continue
 			}
-			if m, exists := s.blocks[w.blockID]; !exists || m.State != BlockStateActive {
+			if m, exists := s.blocks[w.blockID]; !exists || m.State != BlockStateActive || m.BlockEpoch != w.blockEpoch || m.activeWriter != w {
 				delete(activeMap, ak)
 				continue
 			}
@@ -1448,7 +1448,11 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, own
 		if s.resetGen != allocGen {
 			return nil, ErrNeedsCatchup
 		}
-		meta.SharedOwnerKind = ownerKind
+		if ownerKind == SlotOwnerWheel {
+			meta.SharedOwnerKind = sharedKindWheel
+		} else {
+			meta.SharedOwnerKind = sharedKindFIFO
+		}
 		w := &sharedBlockWriter{
 			ownerKind:  ownerKind,
 			vshard:     vshard,
@@ -1466,6 +1470,8 @@ func (s *ODirectFIFOWheelStore) syncSharedWriterLocked(w *sharedBlockWriter) err
 	if w == nil {
 		return nil
 	}
+	activeMap, _ := s.sharedPoolLocked(w.ownerKind)
+	ak := sharedActiveKey{vshard: w.vshard, parked: w.parked}
 	for w.ioBusy {
 		ch := w.ioDone
 		s.mu.Unlock()
@@ -1482,7 +1488,10 @@ func (s *ODirectFIFOWheelStore) syncSharedWriterLocked(w *sharedBlockWriter) err
 		return nil
 	}
 	meta, ok := s.blocks[w.blockID]
-	if !ok || meta.State != BlockStateActive {
+	if !ok || meta.State != BlockStateActive || meta.BlockEpoch != w.blockEpoch || meta.activeWriter != w {
+		if activeMap[ak] == w {
+			delete(activeMap, ak)
+		}
 		return nil
 	}
 
@@ -1596,14 +1605,13 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 
 	meta, ok := s.blocks[w.blockID]
 	if !ok ||
-		meta.State == BlockStateFree ||
-		meta.State == BlockStatePendingRecycle ||
-		meta.State == BlockStateRecycling ||
-		meta.State == BlockStateSealed {
+		meta.BlockEpoch != w.blockEpoch ||
+		meta.activeWriter != w ||
+		meta.State != BlockStateActive {
 		if activeMap[ak] == w {
 			delete(activeMap, ak)
 		}
-		if ok && meta.activeWriter == w {
+		if ok && meta.BlockEpoch == w.blockEpoch && meta.activeWriter == w {
 			meta.activeWriter = nil
 		}
 		return nil

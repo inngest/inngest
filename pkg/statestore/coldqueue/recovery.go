@@ -1062,15 +1062,13 @@ func (s *ODirectFIFOWheelStore) attachRecoveredSharedSlotLocked(
 		live:            true,
 	}
 	if ownerKind == SlotOwnerFIFO {
-		meta.SharedOwnerKind = SlotOwnerFIFO
+		meta.SharedOwnerKind |= sharedKindFIFO
 		seg.ptr = ptr
 		seg.lane = LaneID(laneOrLevel)
 		st := s.getOrCreateFIFOLocked(vshard, seg.ptr, seg.lane, parked)
 		st.segs = append(st.segs, seg)
 	} else {
-		if meta.SharedOwnerKind == 0 {
-			meta.SharedOwnerKind = SlotOwnerWheel
-		}
+		meta.SharedOwnerKind |= sharedKindWheel
 		seg.wheelLevel = laneOrLevel
 		seg.bucketTimeSec = bucketTimeSec
 		wb := s.getOrCreateWheelBucketLocked(vshard, seg.wheelLevel, seg.bucketTimeSec)

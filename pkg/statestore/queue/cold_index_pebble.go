@@ -210,7 +210,10 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, er
 		MemTableSize:       p.opts.MemTableBytes,
 		EventListener: &pebble.EventListener{
 			FlushEnd: func(info pebble.FlushInfo) {
-				if info.Err != nil {
+				// Pebble reports an unexported "pebble: empty table" sentinel to
+				// FlushEnd when flushing an empty/fully-shadowed memtable (it is
+				// never passed to BackgroundError and is not a storage error).
+				if info.Err != nil && info.Err.Error() != "pebble: empty table" {
 					errCopy := info.Err
 					p.lastFlushErr.Store(&errCopy)
 					select {

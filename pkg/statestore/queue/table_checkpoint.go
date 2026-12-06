@@ -375,6 +375,16 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	if cutEpoch > t.committedSpillEpoch.Load() {
 		t.committedSpillEpoch.Store(cutEpoch)
 	}
+	var ckptLiveColdPtrs map[coldqueue.PointerHash]struct{}
+	for i := range snap.Pointers {
+		if snap.Pointers[i].ColdCount > 0 {
+			if ckptLiveColdPtrs == nil {
+				ckptLiveColdPtrs = make(map[coldqueue.PointerHash]struct{})
+			}
+			ckptLiveColdPtrs[snap.Pointers[i].Pointer.PointerHash()] = struct{}{}
+		}
+	}
+	t.ckptLiveColdPtrs = ckptLiveColdPtrs
 
 	t.cmu.Lock()
 	if !t.closed.Load() && t.restoreGen.Load() == restoreGen && applied > t.checkpointLSN.Load() {
@@ -473,6 +483,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.pendingIdxDeletes = nil
 	t.hasPendingIdxDeletes.Store(false)
 	t.committedSpillEpoch.Store(0)
+	t.ckptLiveColdPtrs = nil
 	t.resetColdScrubLocked()
 	t.unscrubbedDropLSN.Store(0)
 
@@ -666,6 +677,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			t.l0.SetParked(pm.Pointer, pm.WakeAtMS)
 		}
 		if ps.coldCount > 0 {
+			if t.ckptLiveColdPtrs == nil {
+				t.ckptLiveColdPtrs = make(map[coldqueue.PointerHash]struct{})
+			}
+			t.ckptLiveColdPtrs[pm.Pointer.PointerHash()] = struct{}{}
 			st.markColdDirtyLocked(pm.Pointer.PointerHash())
 			t.coldItemCount.Add(ps.coldCount)
 			t.backlogSize.Add(ps.coldCount)

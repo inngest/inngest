@@ -192,7 +192,7 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		ok, err := s.defragSharedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, isDead, &stats)
+		ok, err := s.defragSharedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, opts.CanStampScrubBarrier, isDead, &stats)
 		if err != nil {
 			return stats, err
 		}
@@ -205,7 +205,7 @@ func (s *ODirectFIFOWheelStore) DefragStepItems(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		ok, err := s.defragDedicatedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, isDead, &stats)
+		ok, err := s.defragDedicatedBlock(ctx, cand.blockID, cand.scrubOnly, cand.ageRewrite, scrubBarrier, opts.CanStampScrubBarrier, isDead, &stats)
 		if err != nil {
 			return stats, err
 		}
@@ -227,7 +227,7 @@ func (s *ODirectFIFOWheelStore) defragCopyRecoverableLocked(seg *coldSegRef) boo
 	return seg.consumedIdx == 0 || s.checkpointCutIncludesSegLocked(seg) || s.checkpointNamesSegLocked(seg)
 }
 
-func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
+func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, canStampScrubBarrier func() bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
 	type slotSnap struct {
 		seg         *coldSegRef
 		slotIdx     uint16
@@ -326,6 +326,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 		totalSurviving += len(live)
 		results = append(results, slotResult{snap: rr.snap, surviving: live, dropped: dropped})
 	}
+	canStampBarrier := canStampScrubBarrier == nil || canStampScrubBarrier()
 
 	// Step 3: Under s.mu, write surviving slots to a fresh 0x11 block, swap chain pointers,
 	// yield before retiring source, and retire the old 0x11 block in O(1).
@@ -407,7 +408,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 			continue
 		}
 		newBarrier := orig.scrubBarrierLSN
-		if scrubBarrierLSN > newBarrier {
+		if canStampBarrier && scrubBarrierLSN > newBarrier {
 			newBarrier = scrubBarrierLSN
 		}
 		newSeg, err := s.writeCompactedSharedSlotLocked(orig, res.surviving, newBarrier)
@@ -483,7 +484,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	return freed, nil
 }
 
-func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
+func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, scrubOnly, ageRewrite bool, scrubBarrierLSN uint64, canStampScrubBarrier func() bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
 	// Step 1: Pin source 0x10/0x12 block and snapshot state.
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
@@ -568,6 +569,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 		surviving = append(surviving, it)
 		survivingBytes += sz
 	}
+	canStampBarrier := canStampScrubBarrier == nil || canStampScrubBarrier()
 
 	// Step 3: Under s.mu, verify no concurrent mutation, write compacted replacement,
 	// swap chain reference, yield before retiring source, and retire the old block in O(1).
@@ -625,7 +627,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	}
 
 	newBarrier := orig.scrubBarrierLSN
-	if scrubBarrierLSN > newBarrier {
+	if canStampBarrier && scrubBarrierLSN > newBarrier {
 		newBarrier = scrubBarrierLSN
 	}
 	var newSeg *coldSegRef

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -447,16 +448,18 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				}
 			}
 		}
+		var defragInconclusive atomic.Bool
 		dStats, err := maintStore.DefragStepItems(
 			ctx,
 			coldqueue.DefragOptions{
-				NowMS:            nowMS,
-				MaxDeadLSN:       min(t.tombstones.MaxDeadLSN(), persistedLSN),
-				MinAgeRewriteLSN: minAgeRewriteLSN,
-				ScrubBarrierLSN:  scrubBarrierLSN,
-				MaxScrubBlocks:   4,
+				NowMS:                nowMS,
+				MaxDeadLSN:           min(t.tombstones.MaxDeadLSN(), persistedLSN),
+				MinAgeRewriteLSN:     minAgeRewriteLSN,
+				ScrubBarrierLSN:      scrubBarrierLSN,
+				CanStampScrubBarrier: func() bool { return !defragInconclusive.Load() },
+				MaxScrubBlocks:       4,
 			},
-			t.makeWheelCopyCheckUpTo(persistedLSN),
+			t.makeWheelCopyCheckUpToTracked(persistedLSN, &defragInconclusive),
 		)
 		recordErr(err)
 		stats.DefragReclaimed += dStats.BlocksReclaimed
@@ -531,9 +534,13 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			_, aborted := t.coldIdxReadState()
 			dropLSN := t.unscrubbedDropLSN.Load()
 			ckptLSN := t.checkpointLSN.Load()
-			canScrubDrop := dropLSN > 0 && persistedLSN >= dropLSN && ckptLSN >= dropLSN && committedEpoch > 0
-			canScrubAborted := committedEpoch > 0 && hasAbortedUpTo(aborted, committedEpoch)
-			if canScrubDrop || canScrubAborted {
+			// Never evaluate isDead above ckptLSN: on power loss before the next
+			// 0x13 checkpoint, coldqueue rolls back to ckptLSN and WAL replays
+			// (ckptLSN, DurableLSN] against PebbleColdIndex.
+			scrubSafeLSN := min(persistedLSN, ckptLSN)
+			canScrubDrop := dropLSN > 0 && scrubSafeLSN >= dropLSN
+			canScrubAborted := hasAbortedUpTo(aborted, committedEpoch)
+			if ckptLSN > 0 && committedEpoch > 0 && scrubSafeLSN > 0 && (canScrubDrop || canScrubAborted) {
 				t.coldScrubActive = true
 				t.coldScrubDeferred = false
 				if canScrubDrop {
@@ -542,7 +549,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 					t.coldScrubTargetDropLSN = 0
 				}
 				t.coldScrubMaxEpoch = committedEpoch
-				t.coldScrubPersistedLSN = persistedLSN
+				t.coldScrubPersistedLSN = scrubSafeLSN
 				t.coldScrubCursor = ColdIndexScrubCursor{}
 				if len(aborted) > 0 {
 					t.coldScrubAborted = append([]EpochRange(nil), aborted...)
@@ -553,24 +560,29 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		}
 
 		if t.coldScrubActive {
-			scrubPersistedLSN := t.coldScrubPersistedLSN
+			scrubSafeLSN := t.coldScrubPersistedLSN
 			isDead := func(e ColdIndexEntry) bool {
 				mutLSN := e.MutLSN
 				if mutLSN < e.EnqueueLSN {
 					mutLSN = e.EnqueueLSN
 				}
-				ptr, ok := t.ptrReg.Lookup(e.PointerHash)
-				if !ok {
-					if t.tombstones.IsColdItemDeadUpTo([16]byte{}, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubPersistedLSN) {
-						return true
-					}
-					if t.committed.Load() <= scrubPersistedLSN && t.appliedLSN.Load() <= scrubPersistedLSN {
-						return true
-					}
-					t.coldScrubDeferred = true
-					return false
+				if ptr, ok := t.ptrReg.Lookup(e.PointerHash); ok {
+					return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN)
 				}
-				return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubPersistedLSN)
+				if t.tombstones.IsColdItemDeadUpTo([16]byte{}, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN) {
+					return true
+				}
+				if _, liveAtCkpt := t.ckptLiveColdPtrs[e.PointerHash]; !liveAtCkpt {
+					// Pointer had zero cold items at the latest committed 0x13
+					// checkpoint (e.g. BulkCancel/CancelPointer/drained before
+					// ckptLSN), so deleting its ep <= committedEpoch key is
+					// crash-safe even while foreground traffic advances appliedLSN.
+					return true
+				}
+				// Pointer was live in cold at ckptLSN and pruned afterwards;
+				// defer deletion until the next 0x13 checkpoint commits.
+				t.coldScrubDeferred = true
+				return false
 			}
 
 			sStats, sErr := t.coldIdx.ScrubStep(

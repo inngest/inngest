@@ -125,12 +125,20 @@ func (seg *coldSegRef) effectiveMinLSN() uint64 {
 	return minLSN
 }
 
+const (
+	// SharedOwnerKind bitmask values for 0x11 shared blocks. A legacy/pre-split
+	// recovered block may hold both FIFO and Wheel slots and therefore have both
+	// bits set so watermark pruning stays conservative for both pools.
+	sharedKindFIFO  uint8 = 1 << 0
+	sharedKindWheel uint8 = 1 << 1
+)
+
 // BlockMeta is the in-memory BlockTable entry for one physical 4 MiB block.
 type BlockMeta struct {
 	BlockID         uint32
 	BlockEpoch      uint64
 	BlockType       BlockType
-	SharedOwnerKind uint8 // SlotOwnerFIFO or SlotOwnerWheel for 0x11 shared blocks
+	SharedOwnerKind uint8 // bitmask of sharedKindFIFO | sharedKindWheel for 0x11 shared blocks
 	State           BlockState
 	VShard          VShardID
 	PointerHash     PointerHash
@@ -811,9 +819,9 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 	var sharedOwnerKind uint8
 	if hdr.BlockType == BlockTypeFIFOSharedSlab {
 		if hdr.Flags&BlockFlagSharedWheel != 0 {
-			sharedOwnerKind = SlotOwnerWheel
+			sharedOwnerKind = sharedKindWheel
 		} else {
-			sharedOwnerKind = SlotOwnerFIFO
+			sharedOwnerKind = sharedKindFIFO
 		}
 	}
 
@@ -1178,12 +1186,12 @@ func (s *ODirectFIFOWheelStore) pruneWatermarksLocked(vshard VShardID) {
 		switch meta.BlockType {
 		case BlockTypeFIFOSharedSlab:
 			if meta.BlockEpoch > 0 {
-				if meta.SharedOwnerKind != SlotOwnerWheel {
+				if meta.SharedOwnerKind == 0 || meta.SharedOwnerKind&sharedKindFIFO != 0 {
 					if minSharedFIFOEpoch == 0 || meta.BlockEpoch < minSharedFIFOEpoch {
 						minSharedFIFOEpoch = meta.BlockEpoch
 					}
 				}
-				if meta.SharedOwnerKind != SlotOwnerFIFO {
+				if meta.SharedOwnerKind == 0 || meta.SharedOwnerKind&sharedKindWheel != 0 {
 					if minWheelOrSharedEpoch == 0 || meta.BlockEpoch < minWheelOrSharedEpoch {
 						minWheelOrSharedEpoch = meta.BlockEpoch
 					}

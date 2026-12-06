@@ -712,8 +712,13 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					s.mu.Unlock()
 				}
 
-				var liveItems []ColdItem
-				var localSkippedKeys []ColdIndexKey
+				type cascadeEntry struct {
+					origIdx    uint32
+					skipped    bool
+					skippedKey ColdIndexKey
+					item       ColdItem
+				}
+				var entries []cascadeEntry
 				endIdx := int(consumedIdx)
 				budgetHit := false
 				for idx := int(consumedIdx); idx < len(items); idx++ {
@@ -724,9 +729,16 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						break
 					}
 					if isCanceled != nil && isCanceled(&items[idx]) {
-						localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
+						entries = append(entries, cascadeEntry{
+							origIdx:    uint32(idx),
+							skipped:    true,
+							skippedKey: coldIndexKeyOf(it),
+						})
 					} else {
-						liveItems = append(liveItems, it)
+						entries = append(entries, cascadeEntry{
+							origIdx: uint32(idx),
+							item:    it,
+						})
 					}
 					cascadedItems++
 					cascadedBytes += itBytes
@@ -752,16 +764,21 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				}
 				if s.resetGen == snapGen {
 					s.bytesRead += bytesRead
-					if m, ok := s.blocks[blockID]; ok && m == origMeta {
-						m.ReadPins--
-					}
 				}
-				if err := s.checkOpenLocked(); err != nil {
+				// Keep origMeta.ReadPins held across the putWheelItemLocked loop so
+				// off-lock destination flushes cannot allow origMeta to recycle under us.
+				releasePin := func() {
 					if s.resetGen == snapGen {
 						if m, ok := s.blocks[blockID]; ok && m == origMeta {
+							if m.ReadPins > 0 {
+								m.ReadPins--
+							}
 							s.maybeRecycleDeferredLocked(m)
 						}
 					}
+				}
+				if err := s.checkOpenLocked(); err != nil {
+					releasePin()
 					s.mu.Unlock()
 					return cascadedItems, cascadedBytes, false, err
 				}
@@ -769,43 +786,80 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					s.mu.Unlock()
 					return cascadedItems, cascadedBytes, false, ErrNeedsCatchup
 				}
-				for _, it := range liveItems {
-					childSec := bucketTimeSecFor(dstLevel, it.AtMS)
-					if _, err := s.putWheelItemLocked(vshard, dstLevel, childSec, it, -1, nil, nil); err != nil {
-						if s.resetGen == snapGen {
+				if !seg.live {
+					releasePin()
+					s.mu.Unlock()
+					continue
+				}
+
+				var skippedSoFar []ColdIndexKey
+				lastCompletedIdx := int(consumedIdx)
+				commitPartial := func() {
+					if s.resetGen == snapGen && seg.live && lastCompletedIdx > int(consumedIdx) {
+						prevConsumed := seg.consumedIdx
+						if uint32(lastCompletedIdx) > prevConsumed {
+							seg.consumedIdx = uint32(lastCompletedIdx)
 							if m, ok := s.blocks[blockID]; ok && m == origMeta {
-								s.maybeRecycleDeferredLocked(m)
+								m.decLiveItemsLocked(int32(seg.consumedIdx - prevConsumed))
 							}
 						}
+					}
+					recordWheelSkip(stats, skippedSoFar)
+				}
+
+				for _, ent := range entries {
+					if !seg.live {
+						break
+					}
+					if ent.origIdx < seg.consumedIdx {
+						if int(ent.origIdx)+1 > lastCompletedIdx {
+							lastCompletedIdx = int(ent.origIdx) + 1
+						}
+						continue
+					}
+					if ent.skipped {
+						skippedSoFar = append(skippedSoFar, ent.skippedKey)
+						lastCompletedIdx = int(ent.origIdx) + 1
+						continue
+					}
+					childSec := bucketTimeSecFor(dstLevel, ent.item.AtMS)
+					if _, err := s.putWheelItemLocked(vshard, dstLevel, childSec, ent.item, -1, nil, nil); err != nil {
+						commitPartial()
+						releasePin()
+						s.mu.Unlock()
+						return cascadedItems, cascadedBytes, false, err
+					}
+					if s.resetGen != snapGen {
+						recordWheelSkip(stats, skippedSoFar)
+						s.mu.Unlock()
+						return cascadedItems, cascadedBytes, false, ErrNeedsCatchup
+					}
+					lastCompletedIdx = int(ent.origIdx) + 1
+					if err := s.checkOpenLocked(); err != nil {
+						commitPartial()
+						releasePin()
 						s.mu.Unlock()
 						return cascadedItems, cascadedBytes, false, err
 					}
 				}
 				if s.resetGen == snapGen && seg.live {
-					processed := len(liveItems) + len(localSkippedKeys)
-					if uint32(endIdx) > seg.consumedIdx {
+					prevConsumed := seg.consumedIdx
+					if uint32(endIdx) > prevConsumed {
 						seg.consumedIdx = uint32(endIdx)
+						if m, ok := s.blocks[blockID]; ok && m == origMeta {
+							m.decLiveItemsLocked(int32(seg.consumedIdx - prevConsumed))
+						}
 					}
 					if m, ok := s.blocks[blockID]; ok && m == origMeta {
-						if processed > 0 {
-							m.decLiveItemsLocked(int32(processed))
-						}
-						if endIdx >= len(items) || seg.consumedIdx >= seg.totalItems || (seg.blockType == BlockTypeWheelBucket && m.LiveItems <= 0) {
-							if seg.totalItems > seg.consumedIdx {
-								seg.consumedIdx = seg.totalItems
-							}
+						if seg.consumedIdx >= seg.totalItems {
 							s.retireSegLocked(seg)
-						} else if nextMinAtMS != EmptyWatermarkMS {
+						} else if seg.consumedIdx == uint32(endIdx) && nextMinAtMS != EmptyWatermarkMS {
 							seg.minAtMS = nextMinAtMS
 						}
 					}
-					recordWheelSkip(stats, localSkippedKeys)
 				}
-				if s.resetGen == snapGen {
-					if m, ok := s.blocks[blockID]; ok && m == origMeta {
-						s.maybeRecycleDeferredLocked(m)
-					}
-				}
+				recordWheelSkip(stats, skippedSoFar)
+				releasePin()
 				s.mu.Unlock()
 				if budgetHit {
 					return cascadedItems, cascadedBytes, true, nil
@@ -844,12 +898,13 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				slab.popDone = popDone
 				s.mu.Unlock()
 
-				type indexedItem struct {
-					idx  uint32
-					item ColdItem
+				type cascadeEntry struct {
+					origIdx    uint32
+					skipped    bool
+					skippedKey ColdIndexKey
+					item       ColdItem
 				}
-				var liveItems []indexedItem
-				var localSkippedKeys []ColdIndexKey
+				var entries []cascadeEntry
 				endIdx := int(consumedIdx)
 				budgetHit := false
 				for idx := int(consumedIdx); idx < len(items); idx++ {
@@ -860,9 +915,16 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						break
 					}
 					if isCanceled != nil && isCanceled(&items[idx]) {
-						localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
+						entries = append(entries, cascadeEntry{
+							origIdx:    uint32(idx),
+							skipped:    true,
+							skippedKey: coldIndexKeyOf(it),
+						})
 					} else {
-						liveItems = append(liveItems, indexedItem{idx: uint32(idx), item: it})
+						entries = append(entries, cascadeEntry{
+							origIdx: uint32(idx),
+							item:    it,
+						})
 					}
 					cascadedItems++
 					cascadedBytes += itBytes
@@ -900,27 +962,54 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					s.mu.Unlock()
 					return cascadedItems, cascadedBytes, false, ErrNeedsCatchup
 				}
-				for _, li := range liveItems {
-					childSec := bucketTimeSecFor(dstLevel, li.item.AtMS)
-					if _, err := s.putWheelItemLocked(vshard, dstLevel, childSec, li.item, -1, nil, nil); err != nil {
+				var skippedSoFar []ColdIndexKey
+				for _, ent := range entries {
+					if slab.detached {
+						break
+					}
+					if ent.origIdx < slab.consumedIdx {
+						continue
+					}
+					if ent.skipped {
+						skippedSoFar = append(skippedSoFar, ent.skippedKey)
+						if ent.origIdx+1 > slab.consumedIdx {
+							slab.consumedIdx = ent.origIdx + 1
+						}
+						continue
+					}
+					childSec := bucketTimeSecFor(dstLevel, ent.item.AtMS)
+					if _, err := s.putWheelItemLocked(vshard, dstLevel, childSec, ent.item, -1, nil, nil); err != nil {
+						recordWheelSkip(stats, skippedSoFar)
 						releasePop()
 						s.mu.Unlock()
 						return cascadedItems, cascadedBytes, false, err
 					}
-					if li.idx+1 > slab.consumedIdx {
-						slab.consumedIdx = li.idx + 1
+					if s.resetGen != snapGen {
+						recordWheelSkip(stats, skippedSoFar)
+						releasePop()
+						s.mu.Unlock()
+						return cascadedItems, cascadedBytes, false, ErrNeedsCatchup
+					}
+					if !slab.detached && ent.origIdx+1 > slab.consumedIdx {
+						slab.consumedIdx = ent.origIdx + 1
+					}
+					if err := s.checkOpenLocked(); err != nil {
+						recordWheelSkip(stats, skippedSoFar)
+						releasePop()
+						s.mu.Unlock()
+						return cascadedItems, cascadedBytes, false, err
 					}
 				}
-				if uint32(endIdx) > slab.consumedIdx {
+				if !slab.detached && uint32(endIdx) > slab.consumedIdx {
 					slab.consumedIdx = uint32(endIdx)
 				}
-				recordWheelSkip(stats, localSkippedKeys)
+				recordWheelSkip(stats, skippedSoFar)
 				if curWB := s.wheel[wheelBucketKey{vshard: vshard, level: srcLevel, bucketTimeSec: bsec}]; curWB != nil && curWB.staging == slab {
 					if slab.consumedIdx >= slab.itemCount {
 						s.detachStagingSlabLocked(slab)
 						curWB.tier2Bytes = computeWheelTier2BytesLocked(curWB)
 						s.maybePruneWheelBucketLocked(curWB)
-					} else if nextMinAtMS != EmptyWatermarkMS {
+					} else if slab.consumedIdx == uint32(endIdx) && nextMinAtMS != EmptyWatermarkMS {
 						slab.minAtMS = nextMinAtMS
 					}
 				}

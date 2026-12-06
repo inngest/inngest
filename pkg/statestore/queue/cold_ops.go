@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -1017,18 +1018,43 @@ func (t *Table) makeWheelCopyCheck() coldqueue.ItemTombstoneCheck {
 // maintenance (TrimDeadWheel, DefragStepItems) that ignores unpersisted
 // tombstones/rules/superseded entries committed above maxTombLSN.
 func (t *Table) makeWheelCopyCheckUpTo(maxTombLSN uint64) coldqueue.ItemTombstoneCheck {
+	return t.makeWheelCopyCheckUpToTracked(maxTombLSN, nil)
+}
+
+// makeWheelCopyCheckUpToTracked is like makeWheelCopyCheckUpTo, but sets
+// inconclusive when an unregistered pointer cannot be proven dead at
+// maxTombLSN (e.g. a BulkCancelRule requires Scope.L4 while newer unpersisted
+// commits are still in flight). Callers such as DefragStepItems MUST NOT stamp
+// ScrubBarrierLSN when inconclusive is set, preventing dead items from being
+// copied forward under a higher barrier and resurrected after tombstone GC.
+func (t *Table) makeWheelCopyCheckUpToTracked(maxTombLSN uint64, inconclusive *atomic.Bool) coldqueue.ItemTombstoneCheck {
 	if maxTombLSN == 0 {
-		return func(_ *coldqueue.ColdItem) bool { return false }
+		return func(_ *coldqueue.ColdItem) bool {
+			if inconclusive != nil {
+				inconclusive.Store(true)
+			}
+			return false
+		}
 	}
 	return func(ci *coldqueue.ColdItem) bool {
+		mutLSN := coldItemMutLSN(ci)
 		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
 		if !ok {
+			if t.tombstones.IsColdItemDeadUpTo([16]byte{}, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN, maxTombLSN) {
+				return true
+			}
 			// Only treat an unregistered pointer as dead once all committed and
 			// applied mutations (including any in-flight CancelPointer) are
 			// durably persisted.
-			return t.committed.Load() <= maxTombLSN && t.appliedLSN.Load() <= maxTombLSN
+			if t.committed.Load() <= maxTombLSN && t.appliedLSN.Load() <= maxTombLSN {
+				return true
+			}
+			if inconclusive != nil {
+				inconclusive.Store(true)
+			}
+			return false
 		}
-		return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci), maxTombLSN)
+		return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN, maxTombLSN)
 	}
 }
 

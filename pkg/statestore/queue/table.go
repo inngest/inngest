@@ -318,6 +318,11 @@ type Table struct {
 	pendingIdxDeletes    []pendingIdxDeleteBatch
 	hasPendingIdxDeletes atomic.Bool
 	// Cursor-resumable ColdIndex background scrub pass state (guarded by coldGateMu).
+	// ckptLiveColdPtrs records the exact set of PointerHashes with ColdCount > 0
+	// at the latest committed 0x13 checkpoint so ScrubStep never deletes keys for
+	// pointers pruned after the checkpoint, while immediately reclaiming keys
+	// for pointers already empty/dropped at the checkpoint under continuous load.
+	ckptLiveColdPtrs       map[coldqueue.PointerHash]struct{}
 	coldScrubActive        bool
 	coldScrubDeferred      bool
 	coldScrubTargetDropLSN uint64
@@ -1149,6 +1154,7 @@ func (t *Table) Close() error {
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(false)
 	t.stormPromotedInFlight = nil
+	t.ckptLiveColdPtrs = nil
 	t.resetColdScrubLocked()
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
