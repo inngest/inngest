@@ -272,7 +272,7 @@ func EncodeReplBatch(m ReplBatchMsg) []byte {
 }
 
 func encodeReplBatchInto(dst []byte, m ReplBatchMsg) []byte {
-	hint := 72
+	hint := 73
 	for i := range m.Records {
 		hint += 33 + len(m.Records[i].Payload)
 	}
@@ -290,6 +290,9 @@ func encodeReplBatchInto(dst []byte, m ReplBatchMsg) []byte {
 	w.putUint64(m.TruncateToLSN)
 	w.putUint64(m.TruncateToTerm)
 	w.putUint64(m.TruncateToHash)
+	if m.Pipelined {
+		w.putBool(true)
+	}
 	return w.buf
 }
 
@@ -343,6 +346,11 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 		if m.TruncateToHash, err = r.getUint64(); err != nil {
 			return m, err
 		}
+		if r.remaining() > 0 {
+			if m.Pipelined, err = r.getBool(); err != nil {
+				return m, err
+			}
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -352,9 +360,14 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 
 // EncodeReplAck encodes a ReplAckMsg to compact binary form.
 func EncodeReplAck(m ReplAckMsg) []byte {
+	hasTruncate := m.NeedTruncate || len(m.Anchors) > 0
+	hasQueueWait := m.QueueWaitLatencyUS > 0
 	hint := 72 + len(m.ErrMsg) + len(m.BootID)
-	if m.NeedTruncate || len(m.Anchors) > 0 {
+	if hasTruncate || hasQueueWait {
 		hint += 5 + len(m.Anchors)*24
+	}
+	if hasQueueWait {
+		hint += 8
 	}
 	w := newBinWriter(hint)
 	w.putUint32(m.ShardID)
@@ -368,10 +381,10 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 	w.putUint64(m.PrefixHash)
 	w.putUint64(m.ApplyLatencyUS)
 	w.putString(m.ErrMsg)
-	if m.BootID != "" || m.NeedTruncate || len(m.Anchors) > 0 {
+	if m.BootID != "" || hasTruncate || hasQueueWait {
 		w.putString(m.BootID)
 	}
-	if m.NeedTruncate || len(m.Anchors) > 0 {
+	if hasTruncate || hasQueueWait {
 		w.putBool(m.NeedTruncate)
 		w.putUint32(uint32(len(m.Anchors)))
 		for _, a := range m.Anchors {
@@ -379,6 +392,9 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 			w.putUint64(a.Term)
 			w.putUint64(a.PrefixHash)
 		}
+	}
+	if hasQueueWait {
+		w.putUint64(m.QueueWaitLatencyUS)
 	}
 	return w.buf
 }
@@ -452,6 +468,11 @@ func DecodeReplAck(b []byte) (ReplAckMsg, error) {
 				}
 				m.Anchors[i] = a
 			}
+		}
+	}
+	if r.remaining() > 0 {
+		if m.QueueWaitLatencyUS, err = r.getUint64(); err != nil {
+			return m, err
 		}
 	}
 	if err := r.checkDone(); err != nil {

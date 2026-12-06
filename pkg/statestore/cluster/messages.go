@@ -233,25 +233,31 @@ type ReplBatchMsg struct {
 	TruncateToTerm     uint64
 	TruncateToHash     uint64
 	Records            []wal.Record
+	// Pipelined marks a non-head batch dispatched while an earlier batch for the
+	// same (shard, peer) is already in flight. Followers treat reorder wait
+	// timeouts on pipelined batches as retryable (NeedCatchup: false) so delayed
+	// or overlay-rejected predecessors never latch f.needsCatchup.
+	Pipelined bool
 }
 
 // ReplAckMsg acknowledges a ReplBatchMsg or reports a term/LSN/hash mismatch
 // (including recent durable anchors for in-band suffix truncation).
 type ReplAckMsg struct {
-	ShardID        uint32
-	Epoch          uint64
-	Term           uint64
-	OK             bool
-	NeedCatchup    bool
-	NeedTruncate   bool
-	LastTerm       uint64
-	DurableLSN     uint64
-	AppliedLSN     uint64
-	PrefixHash     uint64
-	ApplyLatencyUS uint64
-	ErrMsg         string
-	BootID         string
-	Anchors        []LogAnchor
+	ShardID            uint32
+	Epoch              uint64
+	Term               uint64
+	OK                 bool
+	NeedCatchup        bool
+	NeedTruncate       bool
+	LastTerm           uint64
+	DurableLSN         uint64
+	AppliedLSN         uint64
+	PrefixHash         uint64
+	ApplyLatencyUS     uint64
+	QueueWaitLatencyUS uint64
+	ErrMsg             string
+	BootID             string
+	Anchors            []LogAnchor
 }
 
 // CatchupBlockInfo describes one pinned cold block file in a catchup snapshot.

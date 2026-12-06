@@ -250,6 +250,7 @@ type replicaPrimarySnap struct {
 	catchupStarting    bool
 	catchupDoneWaitCh  chan struct{}
 	deposeWaitCh       chan struct{}
+	batchAbortGen      uint64
 	epoch              uint64
 	term               uint64
 	primaryNode        string
@@ -785,6 +786,11 @@ func (r *Replica) publishSnapshots() {
 			}
 		}
 	}
+	transitioning := r.promoting || r.deposeWaitCh != nil || r.catchupStarting || r.mode != ModeFollower
+	var batchAbortGen uint64
+	if r.follower != nil && !transitioning {
+		batchAbortGen = r.follower.AbortGen()
+	}
 	r.primarySnap.Store(&replicaPrimarySnap{
 		mode:               r.mode,
 		promoting:          r.promoting,
@@ -793,6 +799,7 @@ func (r *Replica) publishSnapshots() {
 		catchupStarting:    r.catchupStarting,
 		catchupDoneWaitCh:  r.catchupDoneWaitCh,
 		deposeWaitCh:       r.deposeWaitCh,
+		batchAbortGen:      batchAbortGen,
 		epoch:              r.epoch,
 		term:               r.term,
 		primaryNode:        r.primaryNode,
@@ -803,6 +810,9 @@ func (r *Replica) publishSnapshots() {
 		inSync:             slices.Clone(r.inSync),
 		replicator:         r.replicator,
 	})
+	if r.follower != nil && transitioning {
+		r.follower.AbortOrderWaiters()
+	}
 	// Close any retired catchupDoneWaitCh strictly after publishing the new
 	// primarySnap so waiters waking on <-catchupDoneWait always observe the
 	// post-transition mode on their subsequent primarySnap.Load().
@@ -4599,7 +4609,8 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 		// catchup that began since then refuses the batch here, and a task
 		// that begins later waits in waitBatchesOutside until it returns.
 		r.batchGate.RLock()
-		if ps2 := r.primarySnap.Load(); ps2 == nil || ps2.deposeWaitCh != nil || ps2.promoting || ps2.catchupStarting || ps2.mode != mode {
+		ps2 := r.primarySnap.Load()
+		if ps2 == nil || ps2.deposeWaitCh != nil || ps2.promoting || ps2.catchupStarting || ps2.mode != mode {
 			r.batchGate.RUnlock()
 			errMsg := "replica promotion in progress"
 			if ps2 != nil && ps2.deposeWaitCh != nil {
@@ -4615,6 +4626,7 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				ErrMsg:  errMsg,
 			}), nil
 		}
+		abortToken := ps2.batchAbortGen
 		if unhealthyErr := r.storeUnhealthy(); unhealthyErr != nil {
 			r.batchGate.RUnlock()
 			walTerm, durLSN, ph := r.durableWALState()
@@ -4632,7 +4644,7 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
 			}), nil
 		}
-		ack := r.follower.HandleBatch(req)
+		ack := r.follower.HandleBatchWithToken(ctx, req, abortToken)
 		r.batchGate.RUnlock()
 		if ack.OK && r.store.IsFenced() && !r.NeedsCatchup() && !r.HasPlannedTransfer(0) && r.Mode() == ModeFollower {
 			r.unfenceFollowerOnLoop(ctx)

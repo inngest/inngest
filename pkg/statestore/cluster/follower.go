@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -27,12 +28,13 @@ type followerStore interface {
 }
 
 const (
-	followerHistoryLimit       = 4096
-	followerAnchorRingLimit    = 128
-	followerAckAnchorsMax      = 32
-	defaultFollowerReorderWait = 50 * time.Millisecond
-	simFollowerReorderWallCap  = 15 * time.Millisecond
-	maxFollowerReorderGapLSN   = 4096
+	followerHistoryLimit           = 4096
+	followerAnchorRingLimit        = 128
+	followerAckAnchorsMax          = 32
+	defaultFollowerReorderWait     = 50 * time.Millisecond
+	defaultFollowerBulkReorderWait = 300 * time.Millisecond
+	simFollowerReorderWallCap      = 15 * time.Millisecond
+	maxFollowerReorderGapLSN       = 4096
 )
 
 type appliedMeta struct {
@@ -59,6 +61,7 @@ type Follower struct {
 	needsCatchup            bool
 	applyDiverged           bool
 	truncating              bool
+	abortGen                uint64
 	orderWaitCh             chan struct{}
 	applyLat                *latencyWindow
 	recentHistory           map[uint64]appliedMeta
@@ -83,6 +86,7 @@ type Follower struct {
 	atomicNeedsCatchup  atomic.Bool
 	atomicApplyDiverged atomic.Bool
 	atomicApplyP99US    atomic.Uint64
+	atomicAbortGen      atomic.Uint64
 }
 
 func (f *Follower) syncAtomicsLocked() {
@@ -101,6 +105,32 @@ func (f *Follower) notifyOrderWaitersLocked() {
 	}
 }
 
+// AbortGen returns the current role-transition abort generation captured at
+// Replica batch admission to bind waitForReorderLocked cancellation.
+func (f *Follower) AbortGen() uint64 {
+	if g := f.atomicAbortGen.Load(); g != 0 {
+		return g
+	}
+	return 1
+}
+
+// AbortOrderWaiters bumps abortGen and wakes any goroutines parked in
+// waitForReorderLocked (and immediately rejects handlers admitted under an
+// earlier generation) so promotions, depositions, and catchup starts never
+// block on reorder timeouts.
+func (f *Follower) AbortOrderWaiters() uint64 {
+	f.mu.Lock()
+	if f.abortGen == 0 {
+		f.abortGen = 1
+	}
+	f.abortGen++
+	gen := f.abortGen
+	f.atomicAbortGen.Store(gen)
+	f.notifyOrderWaitersLocked()
+	f.mu.Unlock()
+	return gen
+}
+
 // NewFollower creates a Follower receiver bound to store and clock.
 func NewFollower(shardID uint32, store followerStore, clock sys.Clock) *Follower {
 	if clock == nil {
@@ -110,10 +140,12 @@ func NewFollower(shardID uint32, store followerStore, clock sys.Clock) *Follower
 		shardID:       shardID,
 		clock:         clock,
 		store:         store,
+		abortGen:      1,
 		orderWaitCh:   make(chan struct{}),
 		applyLat:      newLatencyWindow(defaultLatencyWindowDuration),
 		recentHistory: make(map[uint64]appliedMeta),
 	}
+	f.atomicAbortGen.Store(1)
 	f.SyncFromStore()
 	return f
 }
@@ -743,16 +775,62 @@ func (f *Follower) canWaitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) 
 	return firstLSN-(f.durableLSN+1) <= maxFollowerReorderGapLSN
 }
 
+func isBulkReplBatch(batch ReplBatchMsg) bool {
+	total := 72
+	for i := range batch.Records {
+		total += 33 + len(batch.Records[i].Payload)
+		if total > MaxSmallFrameBytes {
+			return true
+		}
+	}
+	return false
+}
+
 // waitForReorderLocked briefly waits (releasing f.mu) for preceding pipelined
 // batches to advance f.durableLSN up to firstLSN-1. Returns an early error ack
-// if truncation, divergence, or a higher term occurred while waiting.
-func (f *Follower) waitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) (ReplAckMsg, bool) {
+// if role transition, ctx cancellation, truncation, divergence, stale term, or
+// a pipelined-batch timeout occurred while waiting.
+func (f *Follower) waitForReorderLocked(ctx context.Context, batch ReplBatchMsg, firstLSN uint64, abortToken uint64) (ReplAckMsg, bool) {
+	roleChangingAck := func() ReplAckMsg {
+		return ReplAckMsg{
+			ShardID:    f.shardID,
+			Epoch:      f.epoch,
+			Term:       f.term,
+			OK:         false,
+			LastTerm:   f.lastTerm,
+			DurableLSN: f.durableLSN,
+			AppliedLSN: f.appliedLSN,
+			PrefixHash: f.prefixHash,
+			ErrMsg:     "replica role changing",
+		}
+	}
+	if abortToken != 0 && f.abortGen != abortToken {
+		return roleChangingAck(), true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ReplAckMsg{
+			ShardID:    f.shardID,
+			Epoch:      f.epoch,
+			Term:       f.term,
+			OK:         false,
+			LastTerm:   f.lastTerm,
+			DurableLSN: f.durableLSN,
+			AppliedLSN: f.appliedLSN,
+			PrefixHash: f.prefixHash,
+			ErrMsg:     ctx.Err().Error(),
+		}, true
+	}
 	if !f.canWaitForReorderLocked(batch, firstLSN) {
 		return ReplAckMsg{}, false
 	}
 
+	waitDur := defaultFollowerReorderWait
+	if isBulkReplBatch(batch) {
+		waitDur = defaultFollowerBulkReorderWait
+	}
+
 	clockExpired := make(chan struct{})
-	clockTimer := f.clock.AfterFunc(defaultFollowerReorderWait, func() {
+	clockTimer := f.clock.AfterFunc(waitDur, func() {
 		close(clockExpired)
 	})
 	defer clockTimer.Stop()
@@ -767,23 +845,49 @@ func (f *Follower) waitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) (Re
 		defer wallTimer.Stop()
 	}
 
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
 	for f.canWaitForReorderLocked(batch, firstLSN) {
+		if abortToken != 0 && f.abortGen != abortToken {
+			return roleChangingAck(), true
+		}
 		if f.orderWaitCh == nil {
 			f.orderWaitCh = make(chan struct{})
 		}
 		waitCh := f.orderWaitCh
 		f.mu.Unlock()
-		var timedOut bool
+		var (
+			timedOut    bool
+			ctxCanceled bool
+		)
 		select {
 		case <-waitCh:
+		case <-ctxDone:
+			ctxCanceled = true
 		case <-clockExpired:
 			timedOut = true
 		case <-wallCh:
 			timedOut = true
 		}
 		f.mu.Lock()
-		if timedOut {
-			break
+		if abortToken != 0 && f.abortGen != abortToken {
+			return roleChangingAck(), true
+		}
+		if ctxCanceled {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     ctx.Err().Error(),
+			}, true
 		}
 		if f.truncating {
 			return ReplAckMsg{
@@ -825,6 +929,23 @@ func (f *Follower) waitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) (Re
 				ErrMsg:     ErrTermStale.Error(),
 			}, true
 		}
+		if timedOut {
+			if batch.Pipelined && firstLSN > f.durableLSN+1 && !f.needsCatchup && !f.applyDiverged && !f.truncating {
+				return ReplAckMsg{
+					ShardID:     f.shardID,
+					Epoch:       f.epoch,
+					Term:        f.term,
+					OK:          false,
+					NeedCatchup: false,
+					LastTerm:    f.lastTerm,
+					DurableLSN:  f.durableLSN,
+					AppliedLSN:  f.appliedLSN,
+					PrefixHash:  f.prefixHash,
+					ErrMsg:      fmt.Sprintf("pipelined lsn gap (retry): got %d, local durable %d", firstLSN, f.durableLSN),
+				}, true
+			}
+			break
+		}
 	}
 	return ReplAckMsg{}, false
 }
@@ -832,6 +953,13 @@ func (f *Follower) waitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) (Re
 // HandleBatch validates and applies one ReplBatchMsg, returning a structured
 // ReplAckMsg.
 func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
+	return f.HandleBatchWithToken(context.Background(), batch, 0)
+}
+
+// HandleBatchWithToken validates and applies one ReplBatchMsg while honoring
+// ctx cancellation and role-transition abortToken during reorder waits.
+func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg, abortToken uint64) ReplAckMsg {
+	enterMono := f.clock.MonoNow()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	prevDurable, prevTerm, prevEpoch := f.durableLSN, f.term, f.epoch
@@ -1132,7 +1260,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	// Allow a bounded in-order wait when a pipelined batch arrives ahead of
 	// an earlier in-flight batch from the same term.
 	if firstLSN > f.durableLSN+1 {
-		if earlyAck, ok := f.waitForReorderLocked(batch, firstLSN); ok {
+		if earlyAck, ok := f.waitForReorderLocked(ctx, batch, firstLSN, abortToken); ok {
 			return earlyAck
 		}
 		prevDurable, prevTerm, prevEpoch = f.durableLSN, f.term, f.epoch
@@ -1140,6 +1268,20 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	}
 	// Check for LSN gap above local durable WAL state.
 	if firstLSN > f.durableLSN+1 {
+		if batch.Pipelined && batch.TruncateToLSN == 0 && !f.needsCatchup && !f.applyDiverged && !f.truncating && (f.term == 0 || batch.Term == f.term) {
+			return ReplAckMsg{
+				ShardID:     f.shardID,
+				Epoch:       f.epoch,
+				Term:        f.term,
+				OK:          false,
+				NeedCatchup: false,
+				LastTerm:    f.lastTerm,
+				DurableLSN:  f.durableLSN,
+				AppliedLSN:  f.appliedLSN,
+				PrefixHash:  f.prefixHash,
+				ErrMsg:      fmt.Sprintf("pipelined lsn gap (retry): got %d, local durable %d", firstLSN, f.durableLSN),
+			}
+		}
 		f.needsCatchup = true
 		return ReplAckMsg{
 			ShardID:     f.shardID,
@@ -1293,6 +1435,7 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	}
 
 	startMono := f.clock.MonoNow()
+	queueWaitUS := uint64(max(startMono-enterMono, 0) / time.Microsecond)
 	if f.store != nil {
 		// the WAL append checks the prefix hash chain from the local tip.  when
 		// it succeeds, the local WAL up to the last record of the batch matches
@@ -1385,14 +1528,15 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 	}
 
 	return ReplAckMsg{
-		ShardID:        f.shardID,
-		Epoch:          f.epoch,
-		Term:           f.term,
-		OK:             true,
-		LastTerm:       f.lastTerm,
-		DurableLSN:     f.durableLSN,
-		AppliedLSN:     f.appliedLSN,
-		PrefixHash:     f.prefixHash,
-		ApplyLatencyUS: applyUS,
+		ShardID:            f.shardID,
+		Epoch:              f.epoch,
+		Term:               f.term,
+		OK:                 true,
+		LastTerm:           f.lastTerm,
+		DurableLSN:         f.durableLSN,
+		AppliedLSN:         f.appliedLSN,
+		PrefixHash:         f.prefixHash,
+		ApplyLatencyUS:     applyUS,
+		QueueWaitLatencyUS: queueWaitUS,
 	}
 }
