@@ -615,3 +615,55 @@ func TestCoordinatorIsolationWhenReplHandlersSaturated(t *testing.T) {
 	close(releaseRepl)
 	replWG.Wait()
 }
+
+func TestBulkChunkThreshold1MiBAndUnchunkedRecvPool(t *testing.T) {
+	if BulkChunkThreshold != 1<<20 {
+		t.Fatalf("BulkChunkThreshold = %d, want %d", BulkChunkThreshold, 1<<20)
+	}
+
+	srv, addr := startEchoServer(t, Config{}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		return msgID, payload, nil
+	})
+	cli := New(Config{})
+	defer func() { _ = cli.Close() }()
+
+	// Unchunked bulk frame (512 KiB: > MaxSmallFrameBytes, <= BulkChunkThreshold)
+	// uses bulkRecvPools without chunking.
+	p512 := makePattern(512<<10, 3)
+	respID, resp, release, err := cli.CallBulkPooled(context.Background(), addr, 1, p512)
+	if err != nil {
+		t.Fatalf("CallBulkPooled 512K: %v", err)
+	}
+	if respID != 1 || !bytes.Equal(resp, p512) {
+		release()
+		t.Fatalf("512K mismatch: id=%d len=%d", respID, len(resp))
+	}
+	release()
+	if got := cli.Stats().ChunksSent; got != 0 {
+		t.Fatalf("expected 0 chunks sent for 512 KiB payload, got %d", got)
+	}
+
+	// 1.5 MiB payload (> 1 MiB BulkChunkThreshold) chunks into 2 chunks.
+	p1536 := makePattern(1536<<10, 9)
+	respID, resp, release, err = cli.CallBulkPooled(context.Background(), addr, 1, p1536)
+	if err != nil {
+		t.Fatalf("CallBulkPooled 1.5M: %v", err)
+	}
+	if respID != 1 || !bytes.Equal(resp, p1536) {
+		release()
+		t.Fatalf("1.5M mismatch: id=%d len=%d", respID, len(resp))
+	}
+	release()
+	if got := cli.Stats().ChunksSent; got != 2 {
+		t.Fatalf("expected 2 chunks sent for 1.5 MiB payload, got %d", got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.MetricsSnapshot().BulkRecvBytesUsed != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.MetricsSnapshot().BulkRecvBytesUsed; got != 0 {
+		t.Fatalf("server BulkRecvBytesUsed = %d, want 0", got)
+	}
+}
+

@@ -27,8 +27,8 @@ const (
 	MaxBulkFrameBytes = 40 << 20
 
 	// BulkChunkThreshold is the payload size above which bulk messages are
-	// automatically streamed in chunks to bound per-connection buffer memory (4 MiB).
-	BulkChunkThreshold = 4 << 20
+	// automatically streamed in chunks to bound per-connection buffer memory (1 MiB).
+	BulkChunkThreshold = 1 << 20
 
 	// BulkChunkSize is the maximum payload slice per chunk frame (1 MiB).
 	BulkChunkSize = 1 << 20

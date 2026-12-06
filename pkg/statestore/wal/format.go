@@ -47,9 +47,18 @@ const (
 	// maxDecodableBatchRawBytes caps single-batch allocation during recovery so
 	// a corrupted RawLen header cannot trigger an OOM panic.
 	maxDecodableBatchRawBytes = 128 << 20
+	// DefaultLZ4MaxBatchBytes is the default upper bound (1 MiB) on raw batch
+	// size eligible for LZ4 compression so single-threaded LZ4 flush time stays
+	// bounded and does not stall sibling shards sharing a WAL.
+	DefaultLZ4MaxBatchBytes int = 1 << 20
+
 	// minLZ4BatchBytes skips LZ4 compression attempts on tiny batch frames
 	// where compression overhead rarely pays off.
 	minLZ4BatchBytes = 512
+	// lz4SampleThresholdBytes enables the fast 16 KiB head-sample pre-check
+	// above 256 KiB so incompressible large payloads bypass full-batch LZ4.
+	lz4SampleThresholdBytes = 256 << 10
+	lz4SampleBytes          = 16 << 10
 	// maxSegmentBytes caps segment size so uint32 shard offsets in the footer
 	// cannot overflow.
 	maxSegmentBytes int64 = math.MaxUint32 - (64 << 20)
@@ -498,11 +507,21 @@ type batchHeader struct {
 }
 
 type batchEncoderScratch struct {
-	rawBuf       []byte
-	rawBufPool   *[]byte
-	frameBuf     []byte
-	frameBufPool *[]byte
-	lz4Comp      lz4.Compressor
+	rawBuf           []byte
+	rawBufPool       *[]byte
+	frameBuf         []byte
+	frameBufPool     *[]byte
+	sampleBuf        []byte
+	lz4Comp          lz4.Compressor
+	lz4MaxBatchBytes int
+}
+
+func (s *batchEncoderScratch) ensureSampleBuf(needed int) []byte {
+	if cap(s.sampleBuf) >= needed {
+		return s.sampleBuf[:needed]
+	}
+	s.sampleBuf = make([]byte, needed)
+	return s.sampleBuf
 }
 
 func (s *batchEncoderScratch) ensureRawBuf(needed int) []byte {
@@ -616,7 +635,22 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 	}
 	sc.rawBuf = raw
 
-	tryLZ4 := useLZ4 && len(raw) >= minLZ4BatchBytes
+	maxLZ4 := sc.lz4MaxBatchBytes
+	if maxLZ4 <= 0 {
+		maxLZ4 = DefaultLZ4MaxBatchBytes
+	}
+	tryLZ4 := useLZ4 && len(raw) >= minLZ4BatchBytes && len(raw) <= maxLZ4
+	if tryLZ4 && len(raw) > lz4SampleThresholdBytes {
+		sample := raw[:lz4SampleBytes]
+		sampleBound := lz4.CompressBlockBound(len(sample))
+		sampleDst := sc.ensureSampleBuf(sampleBound)
+		sn, serr := sc.lz4Comp.CompressBlock(sample, sampleDst)
+		// Skip full-batch LZ4 if the 16 KiB head sample fails to shrink below
+		// 90% of its input size (compressed ratio > 0.90).
+		if serr != nil || sn == 0 || sn*10 > len(sample)*9 {
+			tryLZ4 = false
+		}
+	}
 	bound := 0
 	if tryLZ4 {
 		bound = lz4.CompressBlockBound(len(raw))

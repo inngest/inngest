@@ -63,6 +63,7 @@ type walConfig struct {
 	segmentBytes         int64
 	maxBatchBytes        int
 	lz4Enabled           bool
+	lz4MaxBatchBytes     int
 	walDelay             time.Duration
 	perShardLSN          bool
 	emitPrefixHashV2Flag bool
@@ -73,8 +74,9 @@ func defaultConfig() walConfig {
 		clock:         nil, // resolved to sys.NewRealClock() in Open
 		segmentBytes:  DefaultSegmentBytes,
 		maxBatchBytes: DefaultMaxBatchBytes,
-		lz4Enabled:    true,
-		walDelay:      0,
+		lz4Enabled:       true,
+		lz4MaxBatchBytes: DefaultLZ4MaxBatchBytes,
+		walDelay:         0,
 	}
 }
 
@@ -121,6 +123,22 @@ func WithMaxBatchBytes(n int) Option {
 func WithLZ4(enabled bool) Option {
 	return func(cfg *walConfig) {
 		cfg.lz4Enabled = enabled
+	}
+}
+
+// WithLZ4MaxBatchBytes sets the maximum raw batch size (in bytes) eligible for
+// LZ4 compression. Larger batches are written uncompressed directly to keep
+// single-threaded WAL flush latency bounded (default DefaultLZ4MaxBatchBytes = 1 MiB).
+func WithLZ4MaxBatchBytes(n int) Option {
+	return func(cfg *walConfig) {
+		if n <= 0 {
+			cfg.lz4MaxBatchBytes = DefaultLZ4MaxBatchBytes
+			return
+		}
+		if n > maxDecodableBatchRawBytes {
+			n = maxDecodableBatchRawBytes
+		}
+		cfg.lz4MaxBatchBytes = n
 	}
 }
 
@@ -381,6 +399,7 @@ type WAL struct {
 	segmentBytes         int64
 	maxBatchBytes        int
 	lz4Enabled           bool
+	lz4MaxBatchBytes     int
 	perShardLSN          bool
 	emitPrefixHashV2Flag bool
 	walDelayNS           atomic.Int64
@@ -530,6 +549,7 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 		segmentBytes:         cfg.segmentBytes,
 		maxBatchBytes:        cfg.maxBatchBytes,
 		lz4Enabled:           cfg.lz4Enabled,
+		lz4MaxBatchBytes:     cfg.lz4MaxBatchBytes,
 		perShardLSN:          cfg.perShardLSN,
 		emitPrefixHashV2Flag: cfg.emitPrefixHashV2Flag,
 		nextSegID:            1,
@@ -2878,6 +2898,7 @@ func (w *WAL) leadFlushLocked() error {
 	activeSegID := w.active.id
 	batchOff := w.active.writeOff
 	lz4Enabled := w.lz4Enabled
+	lz4MaxBatchBytes := w.lz4MaxBatchBytes
 	perShardLSN := w.perShardLSN
 	emitPrefixHashV2Flag := w.emitPrefixHashV2Flag
 
@@ -2953,6 +2974,7 @@ func (w *WAL) leadFlushLocked() error {
 	w.mu.Unlock()
 
 	var ioErr error
+	w.encScratch.lz4MaxBatchBytes = lz4MaxBatchBytes
 	frame, rawLen, compressed, encErr := encodeBatchFrameFullWithScratch(activeSegID, batch, batchCommits, lz4Enabled, perShardLSN, emitPrefixHashV2Flag, &w.encScratch)
 	if len(batchPooled) > 0 {
 		// Payloads are now copied into encScratch.rawBuf (or encoding failed).

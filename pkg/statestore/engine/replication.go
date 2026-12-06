@@ -1432,20 +1432,40 @@ func (e *Engine) appendReplicatedToWALLocked(recs []wal.Record) error {
 	// Follower ApplyReplicated must always flush and Fdatasync before returning
 	// regardless of WALDelay so follower acknowledgments reflect durable disk state.
 	const forceSync = true
-	var lastSA wal.StagedAppend
-	hasStaged := false
 
+	flushChunk := func(chunk []wal.Record) error {
+		if len(chunk) == 0 {
+			return nil
+		}
+		sa, err := e.wal.AppendBatchStaged(chunk, forceSync)
+		if err != nil {
+			return err
+		}
+		return e.wal.WaitDurable(sa)
+	}
+
+	// Fast path: every record belongs to this shard and none is a reset.
+	fast := true
+	for i := range recs {
+		if recs[i].ShardID != e.shardID || recs[i].Type == wal.RecShardReset {
+			fast = false
+			break
+		}
+	}
+	if fast {
+		return flushChunk(recs)
+	}
+
+	var chunk []wal.Record
 	for _, rec := range recs {
 		if rec.ShardID != e.shardID {
 			continue
 		}
 		if rec.Type == wal.RecShardReset {
-			if hasStaged {
-				if err := e.wal.WaitDurable(lastSA); err != nil {
-					return err
-				}
-				hasStaged = false
+			if err := flushChunk(chunk); err != nil {
+				return err
 			}
+			chunk = chunk[:0]
 			if e.walCoord != nil {
 				var resetCkpt uint64
 				if rec.LSN > 0 {
@@ -1458,17 +1478,9 @@ func (e *Engine) appendReplicatedToWALLocked(recs []wal.Record) error {
 			}
 			continue
 		}
-		sa, err := e.wal.AppendStagedSync(rec, forceSync)
-		if err != nil {
-			return err
-		}
-		lastSA = sa
-		hasStaged = true
+		chunk = append(chunk, rec)
 	}
-	if hasStaged {
-		return e.wal.WaitDurable(lastSA)
-	}
-	return nil
+	return flushChunk(chunk)
 }
 
 // applyWALRecord decodes and applies a single WAL record to in-memory engine

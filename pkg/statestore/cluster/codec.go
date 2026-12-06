@@ -11,34 +11,62 @@ import (
 
 // Binary encoding helpers for compact, allocation-light wire codecs.
 
-const maxPooledBinBufCap = 64 << 10
+// Tiered encoding buffer pools covering small control frames up through
+// coalesced 4 MiB bulk replication batches without pinning buffers > 4 MiB.
+var binBufMaxCaps = [4]int{
+	64 << 10,
+	256 << 10,
+	1 << 20,
+	4 << 20,
+}
 
-var binBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 512)
-		return &b
-	},
+var binBufPools = [4]sync.Pool{
+	{New: func() any { b := make([]byte, 0, 512); return &b }},
+	{New: func() any { b := make([]byte, 0, 256<<10); return &b }},
+	{New: func() any { b := make([]byte, 0, 1<<20); return &b }},
+	{New: func() any { b := make([]byte, 0, 4<<20); return &b }},
+}
+
+func binBufClass(size int) int {
+	for i, maxCap := range binBufMaxCaps {
+		if size <= maxCap {
+			return i
+		}
+	}
+	return -1
 }
 
 func acquireBinBuf(capHint int) *[]byte {
-	bp := binBufPool.Get().(*[]byte)
-	if cap(*bp) < capHint {
-		*bp = make([]byte, 0, capHint)
-	} else {
-		*bp = (*bp)[:0]
+	if cls := binBufClass(capHint); cls >= 0 {
+		bp := binBufPools[cls].Get().(*[]byte)
+		if cap(*bp) < capHint {
+			*bp = make([]byte, 0, capHint)
+		} else {
+			*bp = (*bp)[:0]
+		}
+		return bp
 	}
-	return bp
+	b := make([]byte, 0, capHint)
+	return &b
 }
 
 func releaseBinBuf(bp *[]byte) {
 	if bp == nil {
 		return
 	}
-	if cap(*bp) > maxPooledBinBufCap {
+	c := cap(*bp)
+	if c == 0 {
+		return
+	}
+	cls := binBufClass(c)
+	if cls < 0 {
+		return
+	}
+	if cls > 0 && c < binBufMaxCaps[cls-1] {
 		return
 	}
 	*bp = (*bp)[:0]
-	binBufPool.Put(bp)
+	binBufPools[cls].Put(bp)
 }
 
 type binWriter struct {

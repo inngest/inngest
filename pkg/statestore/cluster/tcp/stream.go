@@ -991,16 +991,26 @@ func (s *streamBase) readNextMessage(
 				}
 				charged = bodyLen
 			}
-			var body []byte
+			var (
+				body []byte
+				bp   *[]byte
+				cls  = -1
+			)
 			if bodyLen > 0 {
-				body = make([]byte, bodyLen)
+				if s.lane == laneBulk && bodyLen > MaxSmallFrameBytes {
+					bp, cls = getBulkRecvBuf(bodyLen)
+					body = (*bp)[:bodyLen]
+				} else {
+					body = make([]byte, bodyLen)
+				}
 				if err = s.readBody(body); err != nil {
+					putBulkRecvBuf(bp, cls)
 					s.bulkRecvBudget.release(int64(charged))
 					return 0, 0, 0, nil, nil, -1, 0, err
 				}
 			}
 			s.counter.received.Add(int64(frameLenSize + frameLen))
-			return msgID, reqID, flags, body, nil, -1, charged, nil
+			return msgID, reqID, flags, body, bp, cls, charged, nil
 		}
 
 		// Multi-chunk transfers are only allowed on bulk streams so control
@@ -1113,16 +1123,26 @@ func (s *streamBase) readNextMessage(
 					}
 					charged = firstDataLen
 				}
-				var buf []byte
+				var (
+					buf []byte
+					bp  *[]byte
+					cls = -1
+				)
 				if firstDataLen > 0 {
-					buf = make([]byte, firstDataLen)
+					if firstDataLen > MaxSmallFrameBytes {
+						bp, cls = getBulkRecvBuf(firstDataLen)
+						buf = (*bp)[:firstDataLen]
+					} else {
+						buf = make([]byte, firstDataLen)
+					}
 					if err = s.readBody(buf); err != nil {
+						putBulkRecvBuf(bp, cls)
 						s.bulkRecvBudget.release(int64(charged))
 						return 0, 0, 0, nil, nil, -1, 0, err
 					}
 				}
 				s.counter.received.Add(int64(frameLenSize + frameLen))
-				return msgID, reqID, flags, buf, nil, -1, charged, nil
+				return msgID, reqID, flags, buf, bp, cls, charged, nil
 			}
 
 			totalSize := int(rawTotal)
