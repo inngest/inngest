@@ -194,6 +194,7 @@ type Config struct {
 	StepInterval    time.Duration
 	MetricsInterval time.Duration
 	WALSegmentBytes       int64
+	WALDelay              time.Duration
 	DisableLZ4WAL         bool
 	TopKSampleRate        int64
 	MaxConcurrentCatchups int
@@ -399,6 +400,9 @@ func (c Config) Validate() error {
 	}
 	if c.WALSegmentBytes < 0 {
 		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.WALSegmentBytes)
+	}
+	if c.WALDelay < 0 {
+		return fmt.Errorf("clusterfx: WALDelay must be >= 0, got %s", c.WALDelay)
 	}
 	if c.TopKSampleRate < 0 {
 		return fmt.Errorf("clusterfx: TopKSampleRate must be >= 0, got %d", c.TopKSampleRate)
@@ -901,6 +905,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		Controller:      s.ctrl,
 		Transport:       tr,
 		WALSegmentBytes: cfg.WALSegmentBytes,
+		WALDelay:        cfg.WALDelay,
 		DisableLZ4WAL:   cfg.DisableLZ4WAL,
 		ReportInterval:  cfg.ReportInterval,
 		KeyTTL:              cfg.KeyTTL,

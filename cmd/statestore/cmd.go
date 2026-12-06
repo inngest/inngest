@@ -313,6 +313,11 @@ func nodeCommand() *cli.Command {
 				Sources: env("DISABLE_LZ4_WAL"),
 				Usage:   "Disable LZ4 compression on the node's shared WAL.",
 			},
+			&cli.DurationFlag{
+				Name:    "wal-delay",
+				Sources: env("WAL_DELAY"),
+				Usage:   "WAL group-commit linger delay (0 = immediate per-batch Fdatasync).",
+			},
 			&cli.IntFlag{
 				Name:    "max-concurrent-catchups",
 				Value:   cluster.DefaultMaxConcurrentCatchups,
@@ -425,6 +430,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		MaxDrift:          cmd.Duration("max-drift"),
 		MetricsInterval:       cmd.Duration("metrics-interval"),
 		DisableLZ4WAL:         cmd.Bool("disable-lz4-wal"),
+		WALDelay:              cmd.Duration("wal-delay"),
 		MaxConcurrentCatchups: cmd.Int("max-concurrent-catchups"),
 		MountConcurrency:      cmd.Int("mount-concurrency"),
 		SkipDrain:             cmd.Bool("skip-drain"),

@@ -125,6 +125,7 @@ type NodeConfig struct {
 	Transport   RPCTransport
 
 	WALSegmentBytes    int64
+	WALDelay           time.Duration
 	WALKeepReplayBytes int64
 	LZ4WAL             bool
 	DisableLZ4WAL      bool
@@ -505,6 +506,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		}
 		if cfg.WALSegmentBytes > 0 {
 			walOpts = append(walOpts, wal.WithSegmentBytes(cfg.WALSegmentBytes))
+		}
+		if cfg.WALDelay > 0 {
+			walOpts = append(walOpts, wal.WithWALDelay(cfg.WALDelay))
 		}
 		w, err := wal.Open(walFS, walOpts...)
 		if err != nil {
