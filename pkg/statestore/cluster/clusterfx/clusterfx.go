@@ -193,10 +193,12 @@ type Config struct {
 	MaxDrift        time.Duration
 	StepInterval    time.Duration
 	MetricsInterval time.Duration
-	WALSegmentBytes int64
-	DisableLZ4WAL   bool
-	TopKSampleRate  int64
-	EngineOpts      []engine.Option
+	WALSegmentBytes       int64
+	DisableLZ4WAL         bool
+	TopKSampleRate        int64
+	MaxConcurrentCatchups int
+	MountConcurrency      int
+	EngineOpts            []engine.Option
 	TuneRaft        func(*raft.Config)
 	SkipDrain       bool
 
@@ -401,6 +403,12 @@ func (c Config) Validate() error {
 	if c.TopKSampleRate < 0 {
 		return fmt.Errorf("clusterfx: TopKSampleRate must be >= 0, got %d", c.TopKSampleRate)
 	}
+	if c.MaxConcurrentCatchups < 0 {
+		return fmt.Errorf("clusterfx: MaxConcurrentCatchups must be >= 0 (got %d): %w", c.MaxConcurrentCatchups, statestore.ErrInvalidArg)
+	}
+	if c.MountConcurrency < 0 {
+		return fmt.Errorf("clusterfx: MountConcurrency must be >= 0 (got %d): %w", c.MountConcurrency, statestore.ErrInvalidArg)
+	}
 	if c.LoopbackOnly {
 		if !tcp.IsLoopbackAddr(c.BindAddr) {
 			return fmt.Errorf("clusterfx: %w: BindAddr %q", tcp.ErrLoopbackOnly, c.BindAddr)
@@ -525,6 +533,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.KVMemTableBytes == 0 {
 		c.KVMemTableBytes = cluster.DefaultKVMemTableBytes
+	}
+	if c.MaxConcurrentCatchups == 0 {
+		c.MaxConcurrentCatchups = cluster.DefaultMaxConcurrentCatchups
 	}
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
@@ -904,10 +915,12 @@ func (s *Store) startLocked(ctx context.Context) error {
 		EngineOpts:           cfg.EngineOpts,
 		IdemPebbleCacheBytes: cfg.IdemPebbleCacheBytes,
 		KVUseMemEngine:       cfg.KVUseMemEngine,
-		KVCacheBytes:    cfg.KVCacheBytes,
-		KVMemTableBytes: cfg.KVMemTableBytes,
-		AckTimeout:      cfg.AckTimeout,
-		TopKSampleRate:  cfg.TopKSampleRate,
+		KVCacheBytes:          cfg.KVCacheBytes,
+		KVMemTableBytes:       cfg.KVMemTableBytes,
+		MaxConcurrentCatchups: cfg.MaxConcurrentCatchups,
+		MountConcurrency:      cfg.MountConcurrency,
+		AckTimeout:            cfg.AckTimeout,
+		TopKSampleRate:        cfg.TopKSampleRate,
 	}
 	node, err := cluster.NewNode(nodeCfg)
 	if err != nil {

@@ -224,12 +224,25 @@ func TestConfigValidate(t *testing.T) {
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "IdemPebbleCacheBytes")
 
-		// Auto-derivation of RunIndexBudgetBytes and IdemPebbleCacheBytes defaults.
+		cfg = validBase()
+		cfg.MaxConcurrentCatchups = -1
+		err = cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "MaxConcurrentCatchups")
+
+		cfg = validBase()
+		cfg.MountConcurrency = -1
+		err = cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "MountConcurrency")
+
+		// Auto-derivation of RunIndexBudgetBytes, IdemPebbleCacheBytes, and MaxConcurrentCatchups defaults.
 		cfg = validBase()
 		require.NoError(t, cfg.Validate())
 		def := cfg.withDefaults()
 		require.Equal(t, cluster.DefaultAutoRunIndexBudgetBytes(), def.RunIndexBudgetBytes)
 		require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, def.IdemPebbleCacheBytes)
+		require.Equal(t, cluster.DefaultMaxConcurrentCatchups, def.MaxConcurrentCatchups)
 
 		kvOnly := validBase()
 		kvOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)

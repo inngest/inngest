@@ -188,7 +188,10 @@ type ReplicaConfig struct {
 	CatchupStallTimeout     time.Duration
 	CatchupFlushBytesPerSec int64
 	CatchupLimiter          *wal.DrainLimiter
-	CatchupFSFactory        func() (sys.FileStore, error)
+	// CatchupSem optionally bounds node-wide concurrent catchups across shards.
+	// Nil means unlimited.
+	CatchupSem       chan struct{}
+	CatchupFSFactory func() (sys.FileStore, error)
 
 	// Re-emission of recent deleted idempotency tombstones on promotion.
 	TombstoneRescanWindow time.Duration

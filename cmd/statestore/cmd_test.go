@@ -57,6 +57,8 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
 	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
+	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.MaxConcurrentCatchups)
+	require.Zero(t, cfg.MountConcurrency)
 	require.Zero(t, cfg.RunMaxRuns)
 	require.Zero(t, cfg.RunIndexBudgetBytes)
 	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.KeyTTL)
@@ -110,6 +112,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--pprof",
 		"--skip-drain",
 		"--disable-lz4-wal",
+		"--max-concurrent-catchups", "6",
+		"--mount-concurrency", "3",
 	)
 	require.NoError(t, err)
 	require.Zero(t, code)
@@ -153,6 +157,8 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.True(t, cfg.Pprof)
 	require.True(t, cfg.SkipDrain)
 	require.True(t, cfg.DisableLZ4WAL)
+	require.Equal(t, 6, cfg.MaxConcurrentCatchups)
+	require.Equal(t, 3, cfg.MountConcurrency)
 }
 
 func TestCommandShardKinds(t *testing.T) {
@@ -180,6 +186,8 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
 	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
+	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.MaxConcurrentCatchups)
+	require.Zero(t, cfg.MountConcurrency)
 	require.Zero(t, cfg.RunMaxRuns)
 	require.Zero(t, cfg.RunIndexBudgetBytes)
 
@@ -197,6 +205,8 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
 	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
+	require.Equal(t, cluster.DefaultMaxConcurrentCatchups, cfg.MaxConcurrentCatchups)
+	require.Zero(t, cfg.MountConcurrency)
 	require.Zero(t, cfg.RunMaxRuns)
 	require.Zero(t, cfg.RunIndexBudgetBytes)
 
@@ -490,6 +500,8 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"RUN_MAINT_INTERVAL", "-1s")
 	t.Setenv(envPrefix+"RUN_INDEX_BUDGET_BYTES", "536870912")
 	t.Setenv(envPrefix+"IDEM_PEBBLE_CACHE_BYTES", "33554432")
+	t.Setenv(envPrefix+"MAX_CONCURRENT_CATCHUPS", "8")
+	t.Setenv(envPrefix+"MOUNT_CONCURRENCY", "5")
 
 	cfg, code, err := parseNodeConfig(t, "node")
 	require.NoError(t, err)
@@ -507,6 +519,8 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, -time.Second, cfg.RunMaintInterval)
 	require.Equal(t, int64(536870912), cfg.RunIndexBudgetBytes)
 	require.Equal(t, int64(33554432), cfg.IdemPebbleCacheBytes)
+	require.Equal(t, 8, cfg.MaxConcurrentCatchups)
+	require.Equal(t, 5, cfg.MountConcurrency)
 }
 
 func TestExitCode(t *testing.T) {

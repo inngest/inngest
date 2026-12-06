@@ -282,26 +282,38 @@ func (n *Node) mountedPebbleKVCount() int {
 	return count
 }
 
-func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig) error {
+func (n *Node) usesPebbleKV() bool {
+	return !n.cfg.KVUseMemEngine && (n.cfg.DataDir != "" || n.cfg.KVPebbleFS != nil)
+}
+
+func (n *Node) validatePebbleKVShardMount(sr ShardRow, targetPebbleKVCount int) error {
+	if err := ValidateKVCacheBudget(
+		n.cfg.KVCacheBytes,
+		int64(n.cfg.KVMemTableBytes),
+		targetPebbleKVCount,
+		n.cfg.KVMinBlockCacheBytes,
+	); err != nil {
+		return fmt.Errorf("cluster: mount kv shard %d: %w", sr.ShardID, err)
+	}
+	return nil
+}
+
+func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig, skipBudgetCheck bool) error {
 	var (
 		backend  KVSnapshotEngine
 		isPebble bool
 	)
-	if n.cfg.KVUseMemEngine || (n.cfg.DataDir == "" && n.cfg.KVPebbleFS == nil) {
+	if !n.usesPebbleKV() {
 		if kvFS != nil {
 			backend = NewMemKVSnapshotterWithFS(nil, kvFS)
 		} else {
 			backend = NewMemKVSnapshotter(nil)
 		}
 	} else {
-		mountedPebbleKV := n.mountedPebbleKVCount()
-		if err := ValidateKVCacheBudget(
-			n.cfg.KVCacheBytes,
-			int64(n.cfg.KVMemTableBytes),
-			mountedPebbleKV+1,
-			n.cfg.KVMinBlockCacheBytes,
-		); err != nil {
-			return fmt.Errorf("cluster: mount kv shard %d: %w", sr.ShardID, err)
+		if !skipBudgetCheck {
+			if err := n.validatePebbleKVShardMount(sr, n.mountedPebbleKVCount()+1); err != nil {
+				return err
+			}
 		}
 		pfs := n.cfg.KVPebbleFS
 		if pfs == nil {

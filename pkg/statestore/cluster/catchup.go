@@ -1059,12 +1059,20 @@ func (r *Replica) handleCatchupChunk(req CatchupChunkReqMsg, family SnapshotFile
 	}
 
 	if req.Filename == "" && req.Length == 0 {
-		// Lightweight replay progress keepalive: refresh the session watchdog
-		// only when the follower reports strictly advancing LSN progress so a
-		// wedged replay still trips ErrCatchupStalled.
+		// Lightweight progress/install keepalive:
+		//   - During Phase 3 WAL replay (once lastReplayLSN > snapLSN), refresh
+		//     the watchdog only when the follower reports strictly advancing LSN
+		//     progress so a wedged replay still trips ErrCatchupStalled.
+		//   - During snapshot install (ResetFromSnapshot / idem.Restore), replay
+		//     has not advanced past snapLSN yet; allow periodic heartbeats at
+		//     Offset == snapLSN to keep the session alive while local disk
+		//     recovery runs.
 		nowMono := r.cfg.Clock.MonoNow()
 		sess.mu.Lock()
 		if req.Offset > sess.lastReplayLSN {
+			sess.lastReplayLSN = req.Offset
+			sess.lastActivityMono = nowMono
+		} else if req.Offset == int64(sess.snapLSN) && sess.lastReplayLSN <= int64(sess.snapLSN) {
 			sess.lastReplayLSN = req.Offset
 			sess.lastActivityMono = nowMono
 		}
@@ -1404,6 +1412,28 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		return errors.New("cluster: catchup requires isolated catchup FileStore")
 	}
 
+	// Acquire a node-wide catchup concurrency slot BEFORE entering replica
+	// catchup state or starting a primary catchup session so queued shards do
+	// not consume primary sessions, stall timeout windows, or replica task slots.
+	if sem := r.cfg.CatchupSem; sem != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-r.evStopCh:
+			return ErrReplicaClosed
+		default:
+		}
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-r.evStopCh:
+			return ErrReplicaClosed
+		}
+	}
+
 	catchupStartMono := r.cfg.Clock.MonoNow()
 	var (
 		transferStarted  bool
@@ -1691,16 +1721,26 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		if err := catchupCtx.Err(); err != nil {
 			return err
 		}
-		if err := r.snap.ResetFromSnapshot(startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
-			return fmt.Errorf("cluster: reset from cold snapshot: %w", err)
+		resetErr := func() error {
+			stopKeepalive := r.startCatchupInstallKeepalive(catchupCtx, primaryAddr, startResp.SessionID, startResp.SnapLSN)
+			defer stopKeepalive()
+			return r.snap.ResetFromSnapshot(startResp.Term, startResp.SnapLSN, startResp.PrefixHash)
+		}()
+		if resetErr != nil {
+			return fmt.Errorf("cluster: reset from cold snapshot: %w", resetErr)
 		}
 		installDone = true
 	} else if r.idem != nil {
 		r.follower.SetNeedsCatchup(true)
 		_, _, _, _ = r.store.Fence()
 		r.recordFence("catchup")
-		if err := r.idem.Restore(startResp.IdemSnapshot, startResp.Term, startResp.SnapLSN, startResp.PrefixHash); err != nil {
-			return fmt.Errorf("cluster: restore idem snapshot: %w", err)
+		restoreErr := func() error {
+			stopKeepalive := r.startCatchupInstallKeepalive(catchupCtx, primaryAddr, startResp.SessionID, startResp.SnapLSN)
+			defer stopKeepalive()
+			return r.idem.Restore(startResp.IdemSnapshot, startResp.Term, startResp.SnapLSN, startResp.PrefixHash)
+		}()
+		if restoreErr != nil {
+			return fmt.Errorf("cluster: restore idem snapshot: %w", restoreErr)
 		}
 	} else {
 		return ErrSnapshotUnsupported
@@ -2065,8 +2105,55 @@ func (b *catchupReplayBatcher) Flush() error {
 	return b.maybeReportProgress(b.lastLSN)
 }
 
+func (r *Replica) catchupInstallKeepaliveInterval() time.Duration {
+	timeout := r.cfg.CatchupStallTimeout
+	if timeout <= 0 {
+		timeout = defaultCatchupStallTimeout
+	}
+	interval := min(timeout/3, 2*time.Second)
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	return interval
+}
+
+// startCatchupInstallKeepalive spawns a lightweight background heartbeat while
+// ResetFromSnapshot or idem.Restore is rebuilding local state from the copied
+// snapshot. The returned stop function cancels and joins the goroutine and
+// must be called before Phase 3 replay or returning from runCatchup.
+func (r *Replica) startCatchupInstallKeepalive(
+	parentCtx context.Context,
+	primaryAddr string,
+	sessionID uint64,
+	snapLSN uint64,
+) (stop func()) {
+	if r.cfg.Transport == nil || primaryAddr == "" {
+		return func() {}
+	}
+	interval := r.catchupInstallKeepaliveInterval()
+	kaCtx, kaCancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if err := sleepClock(kaCtx, r.cfg.Clock, interval); err != nil {
+				return
+			}
+			if err := r.sendCatchupReplayKeepalive(kaCtx, primaryAddr, sessionID, snapLSN); err != nil {
+				if kaCtx.Err() != nil || errors.Is(err, ErrCatchupAborted) {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		kaCancel()
+		<-done
+	}
+}
+
 func (r *Replica) sendCatchupReplayKeepalive(ctx context.Context, primaryAddr string, sessionID, appliedLSN uint64) error {
-	if r.cfg.Transport == nil || primaryAddr == "" || appliedLSN == 0 {
+	if r.cfg.Transport == nil || primaryAddr == "" {
 		return nil
 	}
 	timeout := r.cfg.CatchupStallTimeout

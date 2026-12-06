@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -48,7 +49,15 @@ const (
 	// DefaultIdemPebbleCacheBytes is the default shared Pebble block cache size
 	// across disk-backed IdemStore shards on a node (64 MiB).
 	DefaultIdemPebbleCacheBytes int64 = 64 << 20
+
+	// DefaultMaxConcurrentCatchups is the default node-wide limit on
+	// simultaneous shard catchups when NodeConfig.MaxConcurrentCatchups == 0.
+	DefaultMaxConcurrentCatchups = 4
 )
+
+func defaultMountConcurrency() int {
+	return min(8, max(runtime.GOMAXPROCS(0), 2))
+}
 
 // ValidateRunIndexBudget verifies that the combined initial off-heap RunIndex
 // mmap footprint for replicasPerNode mounted Run shards (configured with
@@ -161,7 +170,15 @@ type NodeConfig struct {
 	KVPebbleFS                 vfs.FS
 
 	CatchupBandwidthBytesPerSec int64
-	AckTimeout                  time.Duration
+	// MaxConcurrentCatchups bounds the number of shard replicas on this node
+	// executing catchup simultaneously. Zero defaults to
+	// DefaultMaxConcurrentCatchups (4); negative values are rejected.
+	MaxConcurrentCatchups int
+	// MountConcurrency bounds the number of newly assigned shards mounted in
+	// parallel during ReconcileTable. Zero defaults to min(8, max(GOMAXPROCS, 2));
+	// 1 disables parallel mounting; negative values are rejected.
+	MountConcurrency        int
+	AckTimeout              time.Duration
 	SlowFollowerThresholdUS     uint64
 	SlowFollowerDuration        time.Duration
 
@@ -271,6 +288,12 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.IdemPebbleCacheBytes == 0 {
 		c.IdemPebbleCacheBytes = DefaultIdemPebbleCacheBytes
+	}
+	if c.MaxConcurrentCatchups == 0 {
+		c.MaxConcurrentCatchups = DefaultMaxConcurrentCatchups
+	}
+	if c.MountConcurrency == 0 {
+		c.MountConcurrency = defaultMountConcurrency()
 	}
 	return c.withKVDefaults()
 }
@@ -382,6 +405,7 @@ type Node struct {
 	transport      RPCTransport
 	walCoord       *wal.NodeWALCoordinator
 	catchupLimiter *wal.DrainLimiter
+	catchupSem     chan struct{}
 	runIndexBudget *engine.RunIndexBudget
 	registered     atomic.Bool
 
@@ -440,6 +464,12 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	if cfg.KeyTTL <= 0 || cfg.KeyTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.KeyTTL must be > 0 (got %v): %w", cfg.KeyTTL, statestore.ErrInvalidArg)
+	}
+	if cfg.MaxConcurrentCatchups < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.MaxConcurrentCatchups must be >= 0 (got %d): %w", cfg.MaxConcurrentCatchups, statestore.ErrInvalidArg)
+	}
+	if cfg.MountConcurrency < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.MountConcurrency must be >= 0 (got %d): %w", cfg.MountConcurrency, statestore.ErrInvalidArg)
 	}
 	if err := cfg.validateRunConfig(); err != nil {
 		return nil, err
@@ -501,6 +531,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		transport:       cfg.Transport,
 		walCoord:        walCoord,
 		catchupLimiter:  catchupLimiter,
+		catchupSem:      make(chan struct{}, cfg.MaxConcurrentCatchups),
 		runIndexBudget:  runIndexBudget,
 		replicas:        make(map[uint32]*mountedShard),
 		lastShardLeases: make(map[uint32]cachedShardLease),
@@ -1366,21 +1397,46 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.unmountShard(ms, true)
 	}
 
-	// Mount newly assigned shards and reconcile all assigned shards.
+	// Collect newly assigned shards (assigned is already in deterministic
+	// ShardID order) and mount them concurrently with bounded parallelism.
+	var toMount []ShardRow
+	for _, sr := range assigned {
+		if existing[sr.ShardID] == nil {
+			toMount = append(toMount, sr)
+		}
+	}
+
+	var (
+		newlyMounted map[uint32]*mountedShard
+		mountErrs    map[uint32]error
+	)
+	if len(toMount) > 0 {
+		var closedDuringMount bool
+		newlyMounted, mountErrs, closedDuringMount = n.mountShardsParallel(toMount)
+		if closedDuringMount {
+			return ErrReplicaClosed
+		}
+		for sid, ms := range newlyMounted {
+			existing[sid] = ms
+		}
+	}
+
+	// Reconcile all assigned shards in deterministic ShardID order.
 	var firstErr error
 	mountedAny := false
 	wakeReport := false
 	for _, sr := range assigned {
+		if err, failed := mountErrs[sr.ShardID]; failed {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
 		ms := existing[sr.ShardID]
 		if ms == nil {
-			var err error
-			ms, err = n.mountShard(sr)
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
+			continue
+		}
+		if _, wasNew := newlyMounted[sr.ShardID]; wasNew {
 			mountedAny = true
 			if leaderNowMS > 0 {
 				ms.replica.OnReportAckTagged(0, 0, 0, 0, leaderNowMS)
@@ -1484,36 +1540,188 @@ func (n *Node) mountedRunCount() int {
 	return count
 }
 
+func (n *Node) isClosed() bool {
+	n.mu.RLock()
+	closed := n.closed
+	n.mu.RUnlock()
+	return closed
+}
+
+func (n *Node) validateRunShardMount(sr ShardRow, targetRunCount int) error {
+	maxRuns, initialRuns, numSprigs, arenaBytes := n.cfg.effectiveRunSizing()
+	if n.cfg.RunIndexBudgetBytes > 0 {
+		if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		}
+	} else if initialRuns > 0 {
+		if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		}
+	} else {
+		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		}
+	}
+	if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
+		return fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+	}
+	if n.cfg.RunIndexBudgetBytes > 0 {
+		if err := ValidateRunIndexBudgetWithInitial(
+			n.cfg.RunIndexBudgetBytes,
+			maxRuns,
+			initialRuns,
+			numSprigs,
+			targetRunCount,
+		); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+		}
+	}
+	return nil
+}
+
+type shardMountOutcome struct {
+	ms  *mountedShard
+	err error
+}
+
+// mountShardsParallel validates per-shard memory budgets in deterministic
+// ShardID order, opens the eligible shards concurrently using a bounded worker
+// pool, and inserts the successfully opened shards into n.replicas in
+// deterministic ShardID order. If the node closes while mounting is in flight,
+// all newly opened shards are stopped and closed cleanly.
+func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*mountedShard, mountErrs map[uint32]error, closed bool) {
+	// Pre-validate sizing and cumulative node budgets in deterministic ShardID
+	// order BEFORE creating shard directories or launching concurrent workers
+	// so parallel mounts cannot bypass RunIndex or KV cache budget caps.
+	existingRun := n.mountedRunCount()
+	existingPebbleKV := n.mountedPebbleKVCount()
+	usesPebbleKV := n.usesPebbleKV()
+	plannedRun := 0
+	plannedPebbleKV := 0
+
+	mountErrs = make(map[uint32]error)
+	tasks := make([]ShardRow, 0, len(toMount))
+	for _, sr := range toMount {
+		switch sr.Kind {
+		case ShardKindRun:
+			if err := n.validateRunShardMount(sr, existingRun+plannedRun+1); err != nil {
+				mountErrs[sr.ShardID] = err
+				continue
+			}
+			plannedRun++
+		case ShardKindKV:
+			if usesPebbleKV {
+				if err := n.validatePebbleKVShardMount(sr, existingPebbleKV+plannedPebbleKV+1); err != nil {
+					mountErrs[sr.ShardID] = err
+					continue
+				}
+				plannedPebbleKV++
+			}
+		}
+		tasks = append(tasks, sr)
+	}
+
+	if len(tasks) == 0 {
+		return nil, mountErrs, false
+	}
+
+	workers := n.cfg.MountConcurrency
+	if workers <= 0 {
+		workers = defaultMountConcurrency()
+	}
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+
+	outcomes := make([]shardMountOutcome, len(tasks))
+	runTask := func(idx int) {
+		if n.isClosed() {
+			outcomes[idx] = shardMountOutcome{err: ErrReplicaClosed}
+			return
+		}
+		ms, err := n.openShardForMount(tasks[idx], true)
+		outcomes[idx] = shardMountOutcome{ms: ms, err: err}
+	}
+
+	if workers <= 1 {
+		for i := range tasks {
+			runTask(i)
+		}
+	} else {
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(tasks) {
+						return
+					}
+					runTask(idx)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	mounted = make(map[uint32]*mountedShard, len(tasks))
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		for _, out := range outcomes {
+			if out.ms != nil {
+				out.ms.replica.Stop()
+				_ = out.ms.closeStore()
+			}
+		}
+		return nil, nil, true
+	}
+	for i, sr := range tasks {
+		out := outcomes[i]
+		if out.err != nil {
+			mountErrs[sr.ShardID] = out.err
+			continue
+		}
+		n.replicas[sr.ShardID] = out.ms
+		mounted[sr.ShardID] = out.ms
+	}
+	n.mu.Unlock()
+	return mounted, mountErrs, false
+}
+
 func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
-	// Validate effective RunIndex sizing and memory budget BEFORE creating
-	// per-shard directories or performing any disk I/O in openShardFS.
-	if sr.Kind == ShardKindRun {
-		maxRuns, initialRuns, numSprigs, arenaBytes := n.cfg.effectiveRunSizing()
-		if n.cfg.RunIndexBudgetBytes > 0 {
-			if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
-				return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+	ms, err := n.openShardForMount(sr, false)
+	if err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		ms.replica.Stop()
+		_ = ms.closeStore()
+		return nil, ErrReplicaClosed
+	}
+	n.replicas[sr.ShardID] = ms
+	n.mu.Unlock()
+	return ms, nil
+}
+
+func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedShard, error) {
+	// Validate effective RunIndex / KV cache sizing and memory budgets BEFORE
+	// creating per-shard directories or performing any disk I/O in openShardFS.
+	if !skipBudgetCheck {
+		switch sr.Kind {
+		case ShardKindRun:
+			if err := n.validateRunShardMount(sr, n.mountedRunCount()+1); err != nil {
+				return nil, err
 			}
-		} else if initialRuns > 0 {
-			if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
-				return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
-			}
-		} else {
-			if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
-				return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
-			}
-		}
-		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
-			return nil, fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
-		}
-		if n.cfg.RunIndexBudgetBytes > 0 {
-			if err := ValidateRunIndexBudgetWithInitial(
-				n.cfg.RunIndexBudgetBytes,
-				maxRuns,
-				initialRuns,
-				numSprigs,
-				n.mountedRunCount()+1,
-			); err != nil {
-				return nil, fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+		case ShardKindKV:
+			if n.usesPebbleKV() {
+				if err := n.validatePebbleKVShardMount(sr, n.mountedPebbleKVCount()+1); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -1559,6 +1767,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		SlowFollowerDuration:    n.cfg.SlowFollowerDuration,
 		CatchupFlushBytesPerSec: n.cfg.CatchupBandwidthBytesPerSec,
 		CatchupLimiter:          n.catchupLimiter,
+		CatchupSem:              n.catchupSem,
 		CatchupFSFactory: func() (sys.FileStore, error) {
 			return catchupFS, nil
 		},
@@ -1679,7 +1888,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		repCfg.IdemStore = idem
 
 	case ShardKindKV:
-		if err := n.mountKVShard(sr, coldFS, ms, &repCfg); err != nil {
+		if err := n.mountKVShard(sr, coldFS, ms, &repCfg, true); err != nil {
 			return nil, err
 		}
 
@@ -1693,16 +1902,6 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		return nil, fmt.Errorf("cluster: create replica shard %d: %w", sr.ShardID, err)
 	}
 	ms.replica = rep
-
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
-		rep.Stop()
-		_ = ms.closeStore()
-		return nil, ErrReplicaClosed
-	}
-	n.replicas[sr.ShardID] = ms
-	n.mu.Unlock()
 	return ms, nil
 }
 
