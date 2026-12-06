@@ -224,7 +224,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 		case OpExtendLease:
 			t.applyExtendLeaseLocked(lsn, m, out)
 		case OpAckLease:
-			acked, _ := t.applyAckLeaseLocked(m, false)
+			acked, _ := t.applyAckLeaseLocked(m, false, false)
 			if out != nil {
 				if acked {
 					out.acked = true
@@ -282,9 +282,22 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 			if err := t.applyMutateItemByIDLocked(lsn, m, out); err != nil {
 				return out, err
 			}
+		case OpReleaseSingleton:
+			t.applyReleaseSingletonLocked(m, out)
 		}
 	}
 	return out, nil
+}
+
+func (t *Table) applyReleaseSingletonLocked(m *Mutation, out *applyOutcome) {
+	prevGID, released := t.singletons.ReleaseRunID(
+		singletonLockKey{ScopeL4: m.GroupScope, KeyHash: m.SingletonKeyHash},
+		m.GroupID,
+	)
+	if out != nil {
+		out.singletonPrevGroupID = prevGID
+		out.singletonReleased = released
+	}
 }
 
 // applyCommitLeaseLocked applies CommitLease(P, [S1..Sn]) all-or-nothing:
@@ -486,6 +499,11 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		}
 	}
 	if logicalErr == nil {
+		if err := t.singletons.ValidateCommitLease(ackMut.ItemIDHash, ackEntry.GroupID, succs); err != nil {
+			logicalErr = err
+		}
+	}
+	if logicalErr == nil {
 		t.trackerMu.Lock()
 		trackerGrowErr = t.tracker.EnsureCapacity(len(succs))
 		t.trackerMu.Unlock()
@@ -528,7 +546,17 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	// 4. All validations and allocations succeeded: commit Ack(P) + PriorityHints + Enqueue(S1..Sn).
 	// Defer pruning ackedPtr until after all successor items are inserted so
 	// same-pointer CommitLease preserves per-bucket telemetry (EWMA, sketches).
-	acked, ackedPtr := t.applyAckLeaseLocked(ackMut, true)
+	// If any successor keeps ackEntry.GroupID's singleton lock alive, defer
+	// removing ackMut.ItemIDHash from singletons until after successors are
+	// recorded so the lock is never transiently dropped between steps.
+	deferSingletonRemove := false
+	for i := range succs {
+		if succs[i].GroupID == ackEntry.GroupID && (succs[i].HasSingletonKey || succs[i].TrackSingleton) {
+			deferSingletonRemove = true
+			break
+		}
+	}
+	acked, ackedPtr := t.applyAckLeaseLocked(ackMut, true, deferSingletonRemove)
 	if !acked {
 		for _, h := range handles {
 			_ = t.arena.Free(h)
@@ -547,6 +575,9 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	for i := range succs {
 		obsHash, obsSample := rec.enqueueObsAt(i)
 		t.commitPreallocatedEnqueueLocked(lsn, &succs[i], handles[i], encLens[i], obsHash, obsSample)
+	}
+	if deferSingletonRemove {
+		t.singletons.OnItemRemoved(ackMut.ItemIDHash)
 	}
 	ackSt := t.stripeOf(ackedPtr)
 	ackSt.mu.Lock()
@@ -626,6 +657,13 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 	}
 	if obsRawKeyHash != 0 {
 		ps.observeRawKeyLocked(obsRawKeyHash, obsKeySample)
+	}
+	if m.HasSingletonKey || m.TrackSingleton {
+		t.singletons.OnEnqueue(
+			singletonLockKey{ScopeL4: m.Pointer.Scope.L4, KeyHash: m.SingletonKeyHash},
+			m.HasSingletonKey, m.TrackSingleton,
+			m.GroupID, m.ItemIDHash, m.Pointer.Scope, m.Pointer.PointerHash(), m.AtMS, lsn,
+		)
 	}
 	newDepth := ps.backlog()
 	st.mu.Unlock()
@@ -809,6 +847,18 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return nil
 		}
 	}
+	// Check singleton lock AFTER duplicate, seenRing, and tombstone checks so
+	// duplicate/idempotent/canceled retries never acquire or leak a lock.
+	if m.HasSingletonKey {
+		lk := singletonLockKey{ScopeL4: m.Pointer.Scope.L4, KeyHash: m.SingletonKeyHash}
+		if err := t.singletons.CheckCanAcquire(lk, m.GroupID); err != nil {
+			st.mu.Unlock()
+			if out != nil {
+				out.err = err
+			}
+			return nil
+		}
+	}
 	t.trackerMu.Lock()
 	if err := t.tracker.EnsureCapacity(1); err != nil {
 		t.trackerMu.Unlock()
@@ -908,6 +958,13 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	}
 	if obsRawKeyHash != 0 {
 		ps.observeRawKeyLocked(obsRawKeyHash, obsKeySample)
+	}
+	if m.HasSingletonKey || m.TrackSingleton {
+		t.singletons.OnEnqueue(
+			singletonLockKey{ScopeL4: m.Pointer.Scope.L4, KeyHash: m.SingletonKeyHash},
+			m.HasSingletonKey, m.TrackSingleton,
+			m.GroupID, m.ItemIDHash, m.Pointer.Scope, m.Pointer.PointerHash(), m.AtMS, lsn,
+		)
 	}
 	newDepth := ps.backlog()
 	st.mu.Unlock()

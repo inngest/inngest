@@ -3905,6 +3905,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueSemantics.tla", "QueueSemantics_BugUnparkWipesFreshPark.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugScavengeBurnsAttempt.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugScavengeIgnoresDropLimit.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugSingletonSkipRemove.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugSingletonAcquireBeforeSeenRing.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugPartialCommitLease.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg"},
 	}

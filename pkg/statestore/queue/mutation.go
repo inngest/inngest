@@ -20,6 +20,7 @@ const (
 	OpPauseScope       Op = 14
 	OpUnpauseScope     Op = 15
 	OpMutateItemByID   Op = 16
+	OpReleaseSingleton Op = 17
 )
 
 // Mutation is one resolved queue state change written to the WAL by the primary
@@ -79,4 +80,7 @@ type Mutation struct {
 	MutateResetAttempt      bool
 	MutateHasSnapshot       bool
 	MutateUnleasedOnly      bool
+	SingletonKeyHash        [16]byte
+	HasSingletonKey         bool
+	TrackSingleton          bool
 }

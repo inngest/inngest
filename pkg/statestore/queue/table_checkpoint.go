@@ -272,6 +272,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		SeenEntries:           seenEntries,
 	}
 	snap.ScopePriorities, snap.PausedScopes = t.scopeCtrl.Snapshot()
+	snap.Singletons = t.singletons.Snapshot()
 
 	// Snapshot L0 (including inTransit L0 promotions) BEFORE scanning stripes
 	// so any item promoted L0 -> HeadWindow during the scan is deduplicated
@@ -626,6 +627,12 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	if t.arena.maxBytes > 0 && totalArenaNeeded > t.arena.maxBytes {
 		return ErrArenaFull
 	}
+	if len(snap.Singletons) > 0 {
+		probe := newSingletonTracker()
+		if err := probe.Restore(snap.Singletons); err != nil {
+			return err
+		}
+	}
 
 	// 1. Clear all existing volatile DRAM state & free off-heap ArenaHandles.
 	t.qmu.Lock()
@@ -689,6 +696,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.tombstones.Clear()
 	t.telemetry.Clear()
 	t.seenRing.Clear()
+	t.singletons.Clear()
 	t.scopeCtrl.Clear()
 
 	t.backlogSize.Store(0)
@@ -1001,7 +1009,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 
 	// 8. Only after all items, tombstones, and leases are cleanly restored,
-	//    restore seenRing, scopeControl, LSN watermarks, and lease counter.
+	//    restore seenRing, singletons, scopeControl, LSN watermarks, and lease counter.
+	if err := t.singletons.Restore(snap.Singletons); err != nil {
+		return err
+	}
 	t.seenRing.Restore(snap.SeenEntries, snap.SeenMaxSec)
 	t.scopeCtrl.Restore(snap.ScopePriorities, snap.PausedScopes)
 	t.checkpointLSN.Store(ckpt.CheckpointLSN)

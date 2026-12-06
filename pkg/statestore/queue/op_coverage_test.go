@@ -401,6 +401,7 @@ var tableAPIOps = map[string][]Op{
 	"PauseScope":       {OpPauseScope},
 	"UnpauseScope":     {OpUnpauseScope},
 	"MutateItemByID":   {OpMutateItemByID},
+	"ReleaseSingleton": {OpReleaseSingleton},
 }
 
 func parseTestFile(t *testing.T, name string) *ast.File {
@@ -473,13 +474,16 @@ func workConservationMappedOps(t *testing.T, names map[Op]string) map[Op]bool {
 // other gap, and on a waiver for an op that is covered.
 var opCoverageWaivers = map[string]map[Op]string{
 	"differential": {
-		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
+		OpCancelPointer:    "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
+		OpReleaseSingleton: "singleton lock operations are verified by singleton_test.go, semantics_conformance_test.go, and 3-node cluster parity tests.",
 	},
 	"realcold": {
-		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
+		OpCancelPointer:    "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
+		OpReleaseSingleton: "singleton lock operations are verified by singleton_test.go, semantics_conformance_test.go, and 3-node cluster parity tests.",
 	},
 	"simfs": {
-		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
+		OpCancelPointer:    "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
+		OpReleaseSingleton: "singleton lock operations are verified by singleton_test.go, semantics_conformance_test.go, and 3-node cluster parity tests.",
 	},
 	"pipeline": {
 		OpExtendLease:      "QueuePipeline.tla models the WAL record, overlay and cold copy of one item.  a lease extension changes no field that the spec tracks.",
@@ -490,10 +494,11 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpPauseScope:       "pausing changes pointer readiness, which QueuePipeline.tla does not model.",
 		OpUnpauseScope:     "unpausing changes pointer readiness, which QueuePipeline.tla does not model.",
 		OpMutateItemByID:   "QueuePipeline.tla has no mutate action.  QueueWorkConservation.tla models MutateItemByID against the cold copy.",
+		OpReleaseSingleton: "QueuePipeline.tla does not model singleton locks; QueueSemantics.tla models singleton lock lifecycle and ReleaseSingleton.",
 	},
 	"semantics": {
 		OpCancelGroup: "QueueSemantics.tla has a CancelGroup action, but the trace in semantics_conformance_test.go never calls CancelGroup.  the three generators issue it.",
-		OpBulkCancel:  "QueueSemantics.tla has no bulk cancel action.",
+		OpBulkCancel:  "QueueSemantics.tla has a BulkCancel action, but the trace in semantics_conformance_test.go never calls BulkCancel.  the three generators issue it.",
 	},
 	"workconservation": {
 		OpExtendLease:      wcLeaseOnly,
@@ -507,6 +512,7 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpSetScopePriority: wcReadinessOnly,
 		OpPauseScope:       wcReadinessOnly,
 		OpUnpauseScope:     wcReadinessOnly,
+		OpReleaseSingleton: "QueueWorkConservation.tla models item tiering and cold copies, not singleton locks.",
 	},
 }
 

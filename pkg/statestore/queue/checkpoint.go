@@ -89,6 +89,7 @@ type ckptSnapshot struct {
 	SeenEntries           []seenRingEntry
 	ScopePriorities       []ckptScopePriority
 	PausedScopes          []ckptPausedScope
+	Singletons            []SingletonSnapshotEntry
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -277,6 +278,25 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 			dst = append(dst, 0)
 		}
 		dst = binary.LittleEndian.AppendUint64(dst, ps.Version)
+	}
+
+	// Atomic singleton locks (52 bytes/header + 112 bytes/item)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.Singletons)))
+	for _, se := range s.Singletons {
+		dst = append(dst, se.ScopeL4[:]...)
+		dst = append(dst, se.KeyHash[:]...)
+		dst = append(dst, se.GroupID[:]...)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(se.Items)))
+		for _, it := range se.Items {
+			dst = append(dst, it.ItemIDHash[:]...)
+			dst = append(dst, it.Scope.L1[:]...)
+			dst = append(dst, it.Scope.L2[:]...)
+			dst = append(dst, it.Scope.L3[:]...)
+			dst = append(dst, it.Scope.L4[:]...)
+			dst = append(dst, it.PointerHash[:]...)
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(it.AtMS))
+			dst = binary.LittleEndian.AppendUint64(dst, it.EnqueueLSN)
+		}
 	}
 
 	return dst
@@ -817,6 +837,82 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 				return nil, errBadCheckpoint
 			}
 			s.PausedScopes[i].Version = ver
+		}
+	}
+
+	// Atomic singleton locks (min 52 bytes/entry: scopeL4(16) + keyHash(16) + groupID(16) + itemCount(4))
+	if n, ok = readU32(); !ok {
+		return nil, errBadCheckpoint
+	}
+	if uint64(n)*52 > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	if n > 0 {
+		s.Singletons = make([]SingletonSnapshotEntry, n)
+		for i := range s.Singletons {
+			sl4, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.Singletons[i].ScopeL4[:], sl4)
+			kh, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.Singletons[i].KeyHash[:], kh)
+			gid, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.Singletons[i].GroupID[:], gid)
+			itemCnt, ok := readU32()
+			if !ok || uint64(itemCnt)*112 > uint64(len(p)-off) {
+				return nil, errBadCheckpoint
+			}
+			if itemCnt > 0 {
+				items := make([]SingletonSnapshotItem, itemCnt)
+				for j := range items {
+					ih, ok := readBytes(16)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					copy(items[j].ItemIDHash[:], ih)
+					l1, ok := readBytes(16)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					copy(items[j].Scope.L1[:], l1)
+					l2, ok := readBytes(16)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					copy(items[j].Scope.L2[:], l2)
+					l3, ok := readBytes(16)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					copy(items[j].Scope.L3[:], l3)
+					l4, ok := readBytes(16)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					copy(items[j].Scope.L4[:], l4)
+					ph, ok := readBytes(16)
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					copy(items[j].PointerHash[:], ph)
+					atU, ok := readU64()
+					if !ok {
+						return nil, errBadCheckpoint
+					}
+					items[j].AtMS = int64(atU)
+					if items[j].EnqueueLSN, ok = readU64(); !ok {
+						return nil, errBadCheckpoint
+					}
+				}
+				s.Singletons[i].Items = items
+			}
 		}
 	}
 

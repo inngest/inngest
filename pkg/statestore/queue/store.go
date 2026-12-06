@@ -25,6 +25,7 @@ var (
 	ErrMutationOutcomeUnknown = errors.New("statestore/queue: mutation outcome unknown")
 	ErrSuffixAlreadyApplied   = errors.New("statestore/queue: truncation anchor already applied")
 	ErrNeedCatchup            = errors.New("statestore/queue: cold or applied state exceeds rollback LSN; catchup required")
+	ErrSingletonExists        = errors.New("statestore/queue: singleton lock already held by another group")
 )
 
 const (
@@ -70,6 +71,22 @@ type EnqueueReq struct {
 	// PriorityScopeLevel selects the scope level for PriorityHint (defaults to
 	// ScopeLevelL4 when 0 and PriorityHint > 0).
 	PriorityScopeLevel uint8
+	// SingletonKeyHash optionally carries the 128-bit hash of the singleton key
+	// scoped by Pointer.Scope.L4 when HasSingletonKey is true.
+	SingletonKeyHash [16]byte
+	// HasSingletonKey acquires/verifies the atomic singleton lock
+	// (Pointer.Scope.L4, SingletonKeyHash) -> GroupID inside the WAL apply.
+	HasSingletonKey bool
+	// TrackSingleton marks non-system items so follow-up steps of a
+	// lock-holding GroupID are tracked until all live items complete/cancel.
+	TrackSingleton bool
+}
+
+// ReleaseSingletonReq atomically releases a singleton lock scoped by ScopeL4.
+type ReleaseSingletonReq struct {
+	ScopeL4         [16]byte
+	KeyHash         [16]byte
+	ExpectedGroupID [16]byte // if non-zero, CAS release only if currently held by ExpectedGroupID; if zero, unconditional release
 }
 
 // EnqueueResp is returned by Enqueue and CommitLease.
@@ -547,6 +564,8 @@ type QueueStore interface {
 	TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot
 	InspectBucket(ptr PointerKey) (BucketInspection, bool)
 	InspectItem(ctx context.Context, itemIDHash ItemKey) (ItemInspection, error)
+	GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool)
+	ReleaseSingleton(ctx context.Context, req ReleaseSingletonReq) ([16]byte, bool, error)
 	Stats() QueueStats
 	Close() error
 }

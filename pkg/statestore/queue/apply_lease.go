@@ -401,7 +401,7 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 	out.err = ErrInvalidLease
 }
 
-func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool) (bool, PointerKey) {
+func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool, deferSingletonRemove bool) (bool, PointerKey) {
 	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
 	if !ok {
 		return false, PointerKey{}
@@ -423,6 +423,10 @@ func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool) (bool, Pointer
 	t.trackerMu.Lock()
 	t.tracker.RemoveItem(m.ItemIDHash)
 	t.trackerMu.Unlock()
+
+	if !deferSingletonRemove {
+		t.singletons.OnItemRemoved(m.ItemIDHash)
+	}
 
 	// Record post-ack idempotency atomically while QueueStripe is locked so there
 	// is zero window between lease removal and seenRing visibility.
@@ -503,7 +507,7 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 			IsScavenge:       true,
 			IdempotencyTTLMS: MaxSeenRingTTLMS,
 		}
-		if acked, _ := t.applyAckLeaseLocked(&drop, false); acked {
+		if acked, _ := t.applyAckLeaseLocked(&drop, false, false); acked {
 			t.scavengeDropped.Add(1)
 			if out != nil {
 				out.scavenged++
@@ -607,6 +611,7 @@ func (t *Table) reinsertFromInProgLocked(
 		}
 	}
 	if canceled {
+		t.singletons.OnItemRemoved(removed.ItemIDHash)
 		_ = t.arena.Free(removed.ArenaHandle)
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 			t.updatePointerReadinessLocked(psOld, &events)
@@ -761,6 +766,11 @@ func (t *Table) reinsertFromInProgLocked(
 			StateFlags:  jobFlagInHot,
 		})
 		t.trackerMu.Unlock()
+	}
+	// Requeue/unclaim is a move, NOT a removal: preserve singleton membership
+	// and update pointer/timestamp metadata if the item moved.
+	if movePtr || atMS != removed.AtMS {
+		t.singletons.OnItemMoved(entry.ItemIDHash, targetPtr.Scope, targetPtr.PointerHash(), atMS)
 	}
 	newDepth := ps.backlog()
 	t.updatePointerReadinessLocked(ps, &events)

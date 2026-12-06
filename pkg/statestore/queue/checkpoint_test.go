@@ -934,25 +934,32 @@ func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 		t.Fatalf("expected error on unsupported checkpoint version")
 	}
 
-	// 1. Corrupt SeenEntries count (last 12 bytes are: SeenCount(4) + ScopePrioCount(4) + PausedCount(4)).
+	// 1. Corrupt SeenEntries count (last 16 bytes are: SeenCount(4) + ScopePrioCount(4) + PausedCount(4) + SingletonsCount(4)).
 	corruptSeen := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptSeen[len(corruptSeen)-12:len(corruptSeen)-8], 0x7fffffff)
+	binary.LittleEndian.PutUint32(corruptSeen[len(corruptSeen)-16:len(corruptSeen)-12], 0x7fffffff)
 	if _, err := decodeCheckpointPayload(corruptSeen); err == nil {
 		t.Fatalf("expected error on huge SeenEntries count")
 	}
 
 	// 2. Corrupt ScopePriorities count.
 	corruptPrio := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptPrio[len(corruptPrio)-8:len(corruptPrio)-4], 0x7fffffff)
+	binary.LittleEndian.PutUint32(corruptPrio[len(corruptPrio)-12:len(corruptPrio)-8], 0x7fffffff)
 	if _, err := decodeCheckpointPayload(corruptPrio); err == nil {
 		t.Fatalf("expected error on huge ScopePriorities count")
 	}
 
 	// 3. Corrupt PausedScopes count.
 	corruptPaused := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptPaused[len(corruptPaused)-4:], 0x7fffffff)
+	binary.LittleEndian.PutUint32(corruptPaused[len(corruptPaused)-8:len(corruptPaused)-4], 0x7fffffff)
 	if _, err := decodeCheckpointPayload(corruptPaused); err == nil {
 		t.Fatalf("expected error on huge PausedScopes count")
+	}
+
+	// 3b. Corrupt Singletons count.
+	corruptSingletons := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint32(corruptSingletons[len(corruptSingletons)-4:], 0x7fffffff)
+	if _, err := decodeCheckpointPayload(corruptSingletons); err == nil {
+		t.Fatalf("expected error on huge Singletons count")
 	}
 
 	// 4. Reject Explicit byte > 1 in ScopePriorities.
@@ -965,8 +972,8 @@ func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 		Explicit: true,
 	}}
 	rawPrio := encodeCheckpointPayload(&withPrio)
-	// Layout at end: Level(1)+Priority(2)+Version(8)+Explicit(1)+ScopeID(16) + PausedCount(4).
-	expIdx := len(rawPrio) - 4 - 16 - 1
+	// Layout at end: Level(1)+Priority(2)+Version(8)+Explicit(1)+ScopeID(16) + PausedCount(4) + SingletonsCount(4).
+	expIdx := len(rawPrio) - 8 - 16 - 1
 	if rawPrio[expIdx] != 1 {
 		t.Fatalf("unexpected Explicit byte offset: got %d, want 1", rawPrio[expIdx])
 	}

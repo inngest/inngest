@@ -166,7 +166,9 @@ CONSTANTS
   BugClaimSpinsOnUnclaimablePointer,          \* ClaimWork leaves an unclaimable pointer selectable with no transient wait
   BugStaleClaimEvictsFreshReady,              \* Stale empty/parked ClaimBatchResp evicts a newer ready pointer from hub
   BugScavengeBurnsAttempt,                    \* ApplyScavenge increments attempt for a confirmed lease expiry
-  BugScavengeIgnoresDropLimit                 \* ApplyScavenge requeues an item at ScavengeDropLimit
+  BugScavengeIgnoresDropLimit,                \* ApplyScavenge requeues an item at ScavengeDropLimit
+  BugSingletonSkipRemove,                     \* AckLease skips removing item from singletonRunItems
+  BugSingletonAcquireBeforeSeenRing           \* RetryDuplicateEnqueue acquires singleton lock before checking seenRing
 
 VARIABLES
   sequential,
@@ -199,7 +201,10 @@ VARIABLES
   hubWaiting,
   hubVer,
   staleClaimPending,
-  staleClaimSnapVer
+  staleClaimSnapVer,
+  singletonLock,
+  singletonRunKey,
+  singletonRunItems
 
 vars == <<sequential, now, nextToken, nextEnq, item, execLease, backlogSize,
           parked, parkStart, parkedUntil, pointerReady, pendingScavenge,
@@ -208,9 +213,12 @@ vars == <<sequential, now, nextToken, nextEnq, item, execLease, backlogSize,
           scopePaused, claimedWhilePaused, seenRing, durableSeen,
           dupEnqSucceeded, provLeaseCount, claimSpinCount,
           activePointerListed, hubHasPtr, hubWaiting, hubVer,
-          staleClaimPending, staleClaimSnapVer>>
+          staleClaimPending, staleClaimSnapVer,
+          singletonLock, singletonRunKey, singletonRunItems>>
 
 Items == 1..MaxItems
+SingletonKeys == {"k1"}
+SingletonRuns == {"r1", "r2"}
 
 Max(a, b) == IF a > b THEN a ELSE b
 Min(a, b) == IF a < b THEN a ELSE b
@@ -322,6 +330,33 @@ NextHubVer(curVer, wasReady, readyNow, pending) ==
   THEN Min(curVer + 1, MaxHubVer)
   ELSE curVer
 
+\* Singleton lock helpers: IsLiveItem holds iff item i is live and un-tombstoned.
+IsLiveItem(m, i) ==
+  m[i].loc \in {"head", "cold", "inprog"} /\ ~m[i].tombstoned
+
+SingletonNextRunItems(S) ==
+  [r \in SingletonRuns |-> singletonRunItems[r] \ S]
+
+SingletonNextRunKey(nextRI) ==
+  [r \in SingletonRuns |->
+     IF nextRI[r] = {} THEN "none" ELSE singletonRunKey[r]]
+
+SingletonNextLock(nextRI) ==
+  [k \in SingletonKeys |->
+     LET owner == singletonLock[k] IN
+     IF owner = "none" THEN "none"
+     ELSE IF nextRI[owner] = {} THEN "none"
+     ELSE owner]
+
+SingletonRemove(S) ==
+  LET nextRI == SingletonNextRunItems(S) IN
+  /\ singletonRunItems' = nextRI
+  /\ singletonRunKey'   = SingletonNextRunKey(nextRI)
+  /\ singletonLock'     = SingletonNextLock(nextRI)
+
+SingletonUnchanged ==
+  UNCHANGED <<singletonLock, singletonRunKey, singletonRunItems>>
+
 Init ==
   /\ sequential \in {TRUE, FALSE}
   /\ now = 0
@@ -354,6 +389,9 @@ Init ==
   /\ hubVer = 0
   /\ staleClaimPending = FALSE
   /\ staleClaimSnapVer = 0
+  /\ singletonLock = [k \in SingletonKeys |-> "none"]
+  /\ singletonRunKey = [r \in SingletonRuns |-> "none"]
+  /\ singletonRunItems = [r \in SingletonRuns |-> {}]
 
 -----------------------------------------------------------------------------
 \* enqueue and hot/cold tier movement.
@@ -385,22 +423,52 @@ Enqueue ==
                            !.inColdSeg = toCold]
              m2 == [item EXCEPT ![i] = newItem]
              readyNow == ShouldBeReady(m2, parked, scopePaused, now)
+             \* Singleton enqueue mode:
+             \*   "none": non-singleton or system item (does not acquire or track)
+             \*   "track": acquire k1 for r1 when free, or track follow-up / same-run
+             \*            non-system item under the current lock holder.
+             \*   (Attempts by a different run to acquire a held k1 are rejected
+             \*    by EnqueueSingletonConflict without mutating state.)
+             sglModes == IF ~staleClaimPending THEN {"none", "track"} ELSE {"none"}
          IN
-         /\ item' = m2
-         /\ nextEnq' = nextEnq + 1
-         /\ backlogSize' = backlogSize + 1
-         /\ pointerReady' = readyNow
-         /\ activePointerListed' = ListedOf(m2, parked, readyNow)
-         /\ HubAfter(m2, readyNow)
-         /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
-         /\ UNCHANGED <<sequential, now, nextToken, execLease, parked,
-                        parkStart, parkedUntil, pendingScavenge, pendingClaim,
-                        pendingUnpark, staleMutationOccurred,
-                        renewedLeaseEvicted, claimedWhileParked,
-                        prematureUnparkOccurred, scopePaused,
-                        claimedWhilePaused, seenRing, durableSeen,
-                        dupEnqSucceeded, provLeaseCount,
-                        staleClaimPending, staleClaimSnapVer>>
+         \E sglMode \in sglModes :
+           /\ item' = m2
+           /\ nextEnq' = nextEnq + 1
+           /\ backlogSize' = backlogSize + 1
+           /\ pointerReady' = readyNow
+           /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+           /\ HubAfter(m2, readyNow)
+           /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+           /\ IF sglMode = "track" THEN
+                IF singletonLock["k1"] = "none" THEN
+                  /\ singletonLock'     = [singletonLock EXCEPT !["k1"] = "r1"]
+                  /\ singletonRunKey'   = [singletonRunKey EXCEPT !["r1"] = "k1"]
+                  /\ singletonRunItems' = [singletonRunItems EXCEPT !["r1"] = singletonRunItems["r1"] \cup {i}]
+                ELSE
+                  LET holder == singletonLock["k1"] IN
+                  /\ UNCHANGED <<singletonLock, singletonRunKey>>
+                  /\ singletonRunItems' = [singletonRunItems EXCEPT ![holder] = singletonRunItems[holder] \cup {i}]
+              ELSE
+                SingletonUnchanged
+           /\ UNCHANGED <<sequential, now, nextToken, execLease, parked,
+                          parkStart, parkedUntil, pendingScavenge, pendingClaim,
+                          pendingUnpark, staleMutationOccurred,
+                          renewedLeaseEvicted, claimedWhileParked,
+                          prematureUnparkOccurred, scopePaused,
+                          claimedWhilePaused, seenRing, durableSeen,
+                          dupEnqSucceeded, provLeaseCount,
+                          staleClaimPending, staleClaimSnapVer>>
+
+\* EnqueueSingletonConflict models another run attempting to enqueue with a
+\* singleton key already held by a different run -> rejected (ErrSingletonExists).
+EnqueueSingletonConflict ==
+  /\ ~staleClaimPending
+  /\ nextEnq <= MaxItems
+  /\ \E k \in SingletonKeys :
+       /\ singletonLock[k] # "none"
+       /\ \E r \in SingletonRuns :
+            /\ r # singletonLock[k]
+            /\ UNCHANGED vars
 
 \* SpillHeadToCold spills the tail (latest) item from headWindow into coldFIFO.
 SpillHeadToCold ==
@@ -416,7 +484,8 @@ SpillHeadToCold ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
-                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* RefillColdToHead pops the earliest item from coldFIFO into headWindow, or
 \* discards a dead (canceled/deleted) cold item and performs the single-
@@ -450,7 +519,8 @@ RefillColdToHead ==
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 -----------------------------------------------------------------------------
 \* claim (stage vs apply), confirm, extend, ack, unclaim+park, and park pointer.
@@ -487,7 +557,8 @@ ObserveClaim ==
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ApplyClaim re-checks ~parked, ~scopePaused, sequential InProgSet = {}, head
 \* eligibility, and ordering at apply time.  if a concurrent ParkPointer /
@@ -552,7 +623,8 @@ ApplyClaim ==
                  pendingScavenge, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, prematureUnparkOccurred, scopePaused,
                  seenRing, durableSeen, dupEnqSucceeded,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ConfirmLease promotes a provisional lease to a confirmed lease with LeaseTTL.
 ConfirmLease ==
@@ -578,7 +650,8 @@ ConfirmLease ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ExtendLease extends expiresAt for a matching active lease token (Option A:
 \* may commit even after ObserveScavenge observed now >= expiresAt, before
@@ -605,7 +678,8 @@ ExtendLease ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
-                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* AckLease completes an in-progress item if the leaseToken matches (Option A),
 \* records it in durable seenRing, unparks the pointer, and re-activates
@@ -645,6 +719,9 @@ AckLease ==
              /\ seenRing' = IF finalLoc = "done" THEN seenRing \cup {i} ELSE seenRing
              /\ durableSeen' = IF finalLoc = "done" THEN durableSeen \cup {i} ELSE durableSeen
              /\ provLeaseCount' = IF wasProv THEN provLeaseCount - 1 ELSE provLeaseCount
+             /\ IF BugSingletonSkipRemove
+                THEN SingletonUnchanged
+                ELSE SingletonRemove({i})
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, backlogSize,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
@@ -698,6 +775,9 @@ UnclaimAndPark ==
                /\ hubHasPtr' = FALSE
                /\ hubWaiting' = FALSE
                /\ provLeaseCount' = IF wasProv THEN provLeaseCount - 1 ELSE provLeaseCount
+               \* Requeue is a move (preserves singleton membership); drop of
+               \* canceled item removes it from singletonRunItems.
+               /\ IF requeue THEN SingletonUnchanged ELSE SingletonRemove({i})
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
@@ -732,7 +812,8 @@ ParkPointer ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, hubVer,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 -----------------------------------------------------------------------------
 \* executor crash / GC pause, zombie stale-token attempts, and lease scavenge
@@ -751,7 +832,8 @@ ExecutorDieOrPause ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
-                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* zombie executor wakes up with a stale token and tries to Ack.
 \* normally rejected; BugStaleTokenAck erroneously accepts it.
@@ -787,9 +869,11 @@ StaleZombieAck ==
                /\ seenRing' = seenRing \cup {i}
                /\ durableSeen' = durableSeen \cup {i}
                /\ provLeaseCount' = IF wasProv THEN provLeaseCount - 1 ELSE provLeaseCount
+               /\ SingletonRemove({i})
              ELSE
                \* stale token properly rejected; no state change to item.
                /\ execLease' = [execLease EXCEPT ![e] = IdleExec]
+               /\ SingletonUnchanged
                /\ UNCHANGED <<item, backlogSize, pointerReady,
                               activePointerListed, hubHasPtr, hubWaiting, hubVer,
                               staleMutationOccurred, seenRing, durableSeen,
@@ -818,7 +902,8 @@ StaleZombieExtend ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
-                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* zombie executor wakes up with a stale token and tries to Unclaim -> rejected.
 StaleZombieUnclaim ==
@@ -838,7 +923,8 @@ StaleZombieUnclaim ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
-                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ObserveScavenge observes an expired lease (now >= expiresAt) and stages a
 \* pending scavenge (item, token) without immediately removing the lease.
@@ -859,7 +945,8 @@ ObserveScavenge ==
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ApplyScavenge re-checks now >= item[i].expiresAt /\ item[i].token = tok at
 \* apply time.  if ExtendLease or ConfirmLease committed first and raised
@@ -931,8 +1018,12 @@ ApplyScavenge ==
                             ELSE provLeaseCount
        /\ seenRing' = IF dropAtLimit THEN seenRing \cup {i} ELSE seenRing
        /\ durableSeen' = IF dropAtLimit THEN durableSeen \cup {i} ELSE durableSeen
+       \* Scavenge requeue is a move (preserves singleton membership);
+       \* ScavengeDrop (at ScavengeDropLimit) or canceled drop removes it.
+       /\ IF requeue THEN SingletonUnchanged ELSE SingletonRemove({i})
      ELSE
        /\ pendingScavenge' = NoPendingScavenge
+       /\ SingletonUnchanged
        /\ UNCHANGED <<item, backlogSize, pointerReady, activePointerListed,
                       hubHasPtr, hubWaiting, hubVer, execLease, renewedLeaseEvicted,
                       provLeaseCount, claimSpinCount, seenRing, durableSeen>>
@@ -976,6 +1067,7 @@ CancelItem ==
           /\ activePointerListed' = ListedOf(m2, parked, readyNow)
           /\ HubAfter(m2, readyNow)
           /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+          /\ SingletonRemove({i})
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
@@ -1000,6 +1092,34 @@ CancelGroup ==
      /\ activePointerListed' = ListedOf(m2, parked, readyNow)
      /\ HubAfter(m2, readyNow)
      /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+     /\ SingletonRemove(targets)
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
+                 parkStart, parkedUntil, pendingScavenge, pendingClaim,
+                 pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, staleClaimPending, staleClaimSnapVer>>
+
+\* BulkCancel models applyBulkCancelLocked matching all live un-tombstoned items
+\* in scope/time range, atomically removing them from singletonRunItems.
+BulkCancel ==
+  /\ ~staleClaimPending
+  /\ LET targets == {i \in Items : item[i].loc \in {"head", "cold", "inprog"}
+                                   /\ ~item[i].tombstoned}
+         decTargets == IF BugDoubleDecrementColdCancel
+                       THEN {i \in targets : item[i].loc \in {"head", "cold"}}
+                       ELSE {i \in targets : item[i].loc = "head"}
+         m2 == [i \in Items |-> IF i \in targets THEN CancelOne(item[i]) ELSE item[i]]
+         readyNow == ShouldBeReady(m2, parked, scopePaused, now)
+     IN
+     /\ targets # {}
+     /\ item' = m2
+     /\ backlogSize' = backlogSize - Cardinality(decTargets)
+     /\ pointerReady' = readyNow
+     /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+     /\ HubAfter(m2, readyNow)
+     /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+     /\ SingletonRemove(targets)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
@@ -1044,6 +1164,7 @@ CancelPointer ==
      /\ hubHasPtr' = FALSE
      /\ hubWaiting' = FALSE
      /\ provLeaseCount' = 0
+     /\ SingletonRemove({i \in Items : item[i].loc \in {"head", "cold", "inprog"} \/ item[i].inColdSeg})
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
@@ -1084,6 +1205,7 @@ UnleasedDelete ==
        /\ durableSeen' = IF BugUnleasedDeleteLosesIdempotency
                          THEN durableSeen
                          ELSE durableSeen \cup {i}
+       /\ SingletonRemove({i})
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
@@ -1105,7 +1227,8 @@ TakeCheckpoint ==
                  claimedWhilePaused, seenRing, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
-                 staleClaimSnapVer>>
+                 staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* CrashRestart models a process restart that rebuilds the Table from the last
 \* checkpoint and then replays the WAL tail.  the seen ring after the restart
@@ -1121,17 +1244,25 @@ CrashRestart ==
                  claimedWhilePaused, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
-                 staleClaimSnapVer>>
+                 staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* RetryDuplicateEnqueue models a retry Enqueue of an item that was acked or
 \* deleted without a lease.  Table.Enqueue rejects the item when the seen ring
-\* holds it.  otherwise the duplicate goes into the queue again.
+\* holds it BEFORE touching singletonLock.  BugSingletonAcquireBeforeSeenRing
+\* erroneously acquires singletonLock before checking seenRing.
 RetryDuplicateEnqueue ==
   /\ ~staleClaimPending
   /\ ~dupEnqSucceeded
   /\ \E i \in Items :
        /\ (item[i].loc = "done" \/ (item[i].loc = "canceled" /\ ~item[i].tombstoned))
        /\ dupEnqSucceeded' = (i \notin seenRing)
+       /\ IF BugSingletonAcquireBeforeSeenRing /\ i \in seenRing /\ singletonLock["k1"] = "none" THEN
+            /\ singletonLock'   = [singletonLock EXCEPT !["k1"] = "r2"]
+            /\ singletonRunKey' = [singletonRunKey EXCEPT !["r2"] = "k1"]
+            /\ UNCHANGED singletonRunItems
+          ELSE
+            SingletonUnchanged
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
@@ -1140,6 +1271,27 @@ RetryDuplicateEnqueue ==
                  claimedWhilePaused, seenRing, durableSeen, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting,
                  hubVer, staleClaimPending, staleClaimSnapVer>>
+
+\* ReleaseSingleton models CAS (expected = owner) or unconditional (expected = "none")
+\* release of a singleton lock, atomically clearing its run key and tracked items.
+ReleaseSingleton ==
+  /\ ~staleClaimPending
+  /\ \E k \in SingletonKeys :
+       /\ singletonLock[k] # "none"
+       /\ LET owner == singletonLock[k] IN
+          \E expected \in {owner, "none"} :
+            /\ singletonLock'     = [singletonLock EXCEPT ![k] = "none"]
+            /\ singletonRunKey'   = [singletonRunKey EXCEPT ![owner] = "none"]
+            /\ singletonRunItems' = [singletonRunItems EXCEPT ![owner] = {}]
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer>>
 
 -----------------------------------------------------------------------------
 \* scope pause / unpause, dispatch no-spin check, and 2-step stale ClaimWork race.
@@ -1161,7 +1313,8 @@ PauseScope ==
                  prematureUnparkOccurred, claimedWhilePaused, seenRing,
                  durableSeen, dupEnqSucceeded, provLeaseCount, claimSpinCount,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
-                 staleClaimSnapVer>>
+                 staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 UnpauseScope ==
   /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
@@ -1178,7 +1331,8 @@ UnpauseScope ==
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, claimedWhilePaused, seenRing,
                  durableSeen, dupEnqSucceeded, provLeaseCount,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ClaimWorkPollUnclaimable is one ClaimWork pass in
 \* pkg/execution/queue/ssqueue/local_client.go that gets an empty ClaimBatch
@@ -1211,7 +1365,8 @@ ClaimWorkPollUnclaimable ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, activePointerListed, hubVer,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* StartStaleClaim models Worker B receiving an empty/paused/parked
 \* ClaimBatchResp at snapshot version hubVer before reconciling readyHub.
@@ -1235,7 +1390,8 @@ StartStaleClaim ==
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
-                 hubHasPtr, hubWaiting, hubVer>>
+                 hubHasPtr, hubWaiting, hubVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* FinishStaleClaim models Worker B reconciling that stale ClaimBatchResp into
 \* readyHub. Clean design only clears hubHasPtr if hubVer = staleClaimSnapVer
@@ -1255,7 +1411,8 @@ FinishStaleClaim ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provLeaseCount, claimSpinCount, activePointerListed>>
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 -----------------------------------------------------------------------------
 \* virtual clock advance, conditional unpark (stage vs apply), and instant wake.
@@ -1280,7 +1437,8 @@ AdvanceTime ==
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provLeaseCount, staleClaimPending, staleClaimSnapVer>>
+                 provLeaseCount, staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ObserveExpiredPark observes an expired park (parked /\ now >= parkedUntil)
 \* and stages pendingUnpark.  a concurrent ParkPointer or UnclaimAndPark may
@@ -1299,7 +1457,8 @@ ObserveExpiredPark ==
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 \* ApplyConditionalUnpark re-checks parked /\ now >= parkedUntil at apply time.
 \* if a fresh ParkPointer or UnclaimAndPark moved parkedUntil > now, it drops
@@ -1331,7 +1490,8 @@ ApplyConditionalUnpark ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, scopePaused, claimedWhilePaused,
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
-                 staleClaimPending, staleClaimSnapVer>>
+                 staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 WakePointer ==
   /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
@@ -1349,16 +1509,17 @@ WakePointer ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provLeaseCount, staleClaimPending, staleClaimSnapVer>>
+                 provLeaseCount, staleClaimPending, staleClaimSnapVer,
+                 singletonLock, singletonRunKey, singletonRunItems>>
 
 Next ==
-  \/ Enqueue \/ SpillHeadToCold \/ RefillColdToHead
+  \/ Enqueue \/ EnqueueSingletonConflict \/ SpillHeadToCold \/ RefillColdToHead
   \/ ObserveClaim \/ ApplyClaim \/ ConfirmLease \/ ExtendLease
   \/ AckLease \/ UnclaimAndPark \/ ParkPointer
   \/ ExecutorDieOrPause \/ StaleZombieAck \/ StaleZombieExtend \/ StaleZombieUnclaim
   \/ ObserveScavenge \/ ApplyScavenge
-  \/ CancelItem \/ CancelGroup \/ CancelPointer \/ UnleasedDelete
-  \/ TakeCheckpoint \/ CrashRestart \/ RetryDuplicateEnqueue
+  \/ CancelItem \/ CancelGroup \/ BulkCancel \/ CancelPointer \/ UnleasedDelete
+  \/ TakeCheckpoint \/ CrashRestart \/ RetryDuplicateEnqueue \/ ReleaseSingleton
   \/ PauseScope \/ UnpauseScope \/ ClaimWorkPollUnclaimable
   \/ StartStaleClaim \/ FinishStaleClaim
   \/ AdvanceTime \/ ObserveExpiredPark \/ ApplyConditionalUnpark \/ WakePointer
@@ -1489,4 +1650,18 @@ InvHubNeverStrandsReadyPointer ==
 NoRequeueAtScavengeDropLimit ==
   \A i \in Items :
     item[i].loc \in {"head", "cold", "inprog"} => item[i].confirmedScavenges < ScavengeDropLimit
+
+\* 20. singleton lock bijection and exact correspondence with live tracked items:
+\*     a lock is held by r iff singletonRunItems[r] is non-empty, and
+\*     singletonLock[k] = r <=> singletonRunKey[r] = k.
+SingletonLockMatchesLiveItems ==
+  /\ \A k \in SingletonKeys, r \in SingletonRuns :
+       (singletonLock[k] = r) <=> (singletonRunKey[r] = k)
+  /\ \A r \in SingletonRuns :
+       (singletonRunKey[r] # "none") <=> (singletonRunItems[r] # {})
+
+\* 21. every tracked singleton item is live (not acked, canceled, deleted, or dropped).
+SingletonItemsSubsetOfLive ==
+  \A r \in SingletonRuns :
+    \A i \in singletonRunItems[r] : IsLiveItem(item, i)
 =============================================================================

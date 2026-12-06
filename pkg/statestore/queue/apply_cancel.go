@@ -12,6 +12,7 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 	if err := t.tombstones.AddGroup(m.GroupID, lsn); err != nil {
 		return err
 	}
+	t.singletons.OnCancelGroup(m.GroupID)
 	t.trackerMu.Lock()
 	preRefs := t.tracker.RemoveGroup(m.GroupID)
 	var inTransitDec map[PointerKey]int64
@@ -79,6 +80,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 	if err := t.tombstones.AddItem(m.ItemIDHash, lsn); err != nil {
 		return err
 	}
+	t.singletons.OnItemRemoved(m.ItemIDHash)
 	t.trackerMu.Lock()
 	it, inTransit := t.inTransitCold[m.ItemIDHash]
 	removedInTransit := inTransit && !it.FromSpill
@@ -203,6 +205,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 	if err := t.tombstones.AddPointer(ptrHash, lsn); err != nil {
 		return err
 	}
+	t.singletons.OnCancelPointer(ptrHash)
 
 	var events []ReadyEvent
 	st := t.stripeOf(m.Pointer)
@@ -311,6 +314,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		EndMS:      m.EndMS,
 		CancelLSN:  lsn,
 	})
+	t.singletons.OnBulkCancel(m.GroupScope, m.StartMS, m.EndMS, lsn)
 	ptrs := t.ptrReg.PointersByGroupScope(m.GroupScope)
 
 	var inTransitDec map[PointerKey]int64

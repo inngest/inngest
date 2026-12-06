@@ -51,6 +51,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 						deletedEntry, hwDeleted = ps.hw.DeleteByID(m.ItemIDHash)
 					}
 					t.tracker.RemoveItem(m.ItemIDHash)
+					t.singletons.OnItemRemoved(m.ItemIDHash)
 					if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
 						t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
 					} else {
@@ -88,6 +89,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				}
 				removedRef, _, found := t.tracker.RemoveItem(m.ItemIDHash)
 				if found {
+					t.singletons.OnItemRemoved(m.ItemIDHash)
 					// Record post-delete idempotency atomically right after RemoveItem
 					// while trackerMu is locked (seenRing.mu is a strict leaf lock) ONLY
 					// when the item actually existed and was deleted.
@@ -119,6 +121,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				if !it.FromSpill {
 					delete(t.inTransitCold, m.ItemIDHash)
 				}
+				t.singletons.OnItemRemoved(m.ItemIDHash)
 				if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
 					t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
 				} else {
@@ -169,6 +172,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					}
 					return err
 				}
+				t.singletons.OnItemRemoved(m.ItemIDHash)
 				if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
 					t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
 				} else {
@@ -381,6 +385,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				})
 			}
 			t.trackerMu.Unlock()
+			if m.MutateHasAtMS {
+				t.singletons.OnItemMoved(m.ItemIDHash, curPtr.Scope, curPtr.PointerHash(), entry.AtMS)
+			}
 			newDepth := ps.backlog()
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()
@@ -466,6 +473,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				})
 				t.trackerMu.Unlock()
 			}
+			if m.MutateHasAtMS {
+				t.singletons.OnItemMoved(m.ItemIDHash, ptr.Scope, ptr.PointerHash(), e.AtMS)
+			}
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()
 			t.emitEvents(events)
@@ -527,6 +537,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				})
 				t.trackerMu.Unlock()
 				t.updatePointerReadinessLocked(ps, &events)
+			}
+			if m.MutateHasAtMS {
+				t.singletons.OnItemMoved(m.ItemIDHash, ptr.Scope, ptr.PointerHash(), e.AtMS)
 			}
 			st.mu.Unlock()
 			t.emitEvents(events)
@@ -624,6 +637,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				})
 				t.trackerMu.Unlock()
 			}
+			t.singletons.OnItemMoved(m.ItemIDHash, cur.Pointer.Scope, cur.Pointer.PointerHash(), entry.AtMS)
 			newDepth := ps.backlog()
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()

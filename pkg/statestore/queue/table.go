@@ -300,11 +300,12 @@ type Table struct {
 	defragAgeRewriteLSNWindow uint64
 	leaseTokenPrefix          uint64
 
-	arena     *Arena
-	l0        *l0Wheel
-	inProg    *inProgStore
-	seenRing  *seenRing
-	scopeCtrl *scopeControl
+	arena      *Arena
+	l0         *l0Wheel
+	inProg     *inProgStore
+	seenRing   *seenRing
+	singletons *singletonTracker
+	scopeCtrl  *scopeControl
 	telemetry *telemetryTracker
 	ptrReg    *pointerRegistry
 
@@ -500,6 +501,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		l0:               newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:           newInProgStore(),
 		seenRing:         newSeenRing(),
+		singletons:       newSingletonTracker(),
 		scopeCtrl:        newScopeControl(),
 		telemetry:        newTelemetryTracker(),
 		ptrReg:           newPointerRegistry(),

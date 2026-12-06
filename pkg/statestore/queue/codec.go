@@ -19,8 +19,13 @@ const (
 	mutFlagProvisionalExpiry uint8 = 1 << 6
 	mutFlagConfirmedScavenge uint8 = 1 << 7
 
-	// OpEnqueue-specific flag reusing bit 0 (unused by OpEnqueue).
-	mutFlagEnqueueHasAttempt uint8 = 1 << 0
+	// OpEnqueue-specific flags reusing bits unused by OpEnqueue.
+	mutFlagEnqueueHasAttempt      uint8 = 1 << 0
+	mutFlagEnqueueHasSingletonKey uint8 = 1 << 1
+	mutFlagEnqueueTrackSingleton  uint8 = 1 << 2
+
+	// OpReleaseSingleton-specific flag.
+	mutFlagReleaseHasExpected uint8 = 1 << 0
 
 	// OpClaim-specific flags reusing bits unused by OpClaim.
 	mutFlagHasExpectedMutLSN uint8 = 1 << 1
@@ -56,10 +61,14 @@ func mutationWireLen(m *Mutation) int {
 	switch m.Op {
 	case OpEnqueue:
 		// op(1) + ptr(84) + groupID(16) + itemHash(16) + atMS(8) + nowMS(8) + flags(2) + bits(1)
-		// + idLen(2) + id + ckLen(4) + ck + plLen(4) + pl + [attempt(4) if Attempt != 0]
+		// + idLen(2) + id + ckLen(4) + ck + plLen(4) + pl
+		// + [attempt(4) if Attempt != 0] + [singletonKeyHash(16) if HasSingletonKey]
 		n := 1 + pointerKeyWireLen + 16 + 16 + 8 + 8 + 2 + 1 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
 		if m.Attempt != 0 {
 			n += 4
+		}
+		if m.HasSingletonKey {
+			n += 16
 		}
 		return n
 	case OpClaim:
@@ -166,6 +175,14 @@ func mutationWireLen(m *Mutation) int {
 			n += pointerKeyWireLen + 16 + 8 + 2 + 4 + 4 + 4 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
 		}
 		return n
+	case OpReleaseSingleton:
+		// op(1) + scopeL4(16) + keyHash(16) + bits(1) + [expectedGroupID(16) if non-zero]
+		n := 1 + 16 + 16 + 1
+		var zero [16]byte
+		if m.GroupID != zero {
+			n += 16
+		}
+		return n
 	default:
 		return 1
 	}
@@ -201,6 +218,12 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		if m.Attempt != 0 {
 			enqBits |= mutFlagEnqueueHasAttempt
 		}
+		if m.HasSingletonKey {
+			enqBits |= mutFlagEnqueueHasSingletonKey
+		}
+		if m.TrackSingleton {
+			enqBits |= mutFlagEnqueueTrackSingleton
+		}
 		dst = append(dst, enqBits)
 		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.ItemID)))
 		dst = append(dst, m.ItemID...)
@@ -210,6 +233,9 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		dst = append(dst, m.Payload...)
 		if m.Attempt != 0 {
 			dst = binary.LittleEndian.AppendUint32(dst, m.Attempt)
+		}
+		if m.HasSingletonKey {
+			dst = append(dst, m.SingletonKeyHash[:]...)
 		}
 	case OpClaim:
 		m.Pointer.encodeCanonical(&ptrBuf)
@@ -444,6 +470,18 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Payload)))
 			dst = append(dst, m.Payload...)
 		}
+	case OpReleaseSingleton:
+		dst = append(dst, m.GroupScope[:]...)
+		dst = append(dst, m.SingletonKeyHash[:]...)
+		var bits uint8
+		var zero [16]byte
+		if m.GroupID != zero {
+			bits |= mutFlagReleaseHasExpected
+		}
+		dst = append(dst, bits)
+		if m.GroupID != zero {
+			dst = append(dst, m.GroupID[:]...)
+		}
 	}
 	return dst
 }
@@ -493,11 +531,13 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 2
 		enqBits := p[off]
 		off++
-		if enqBits&^(mutFlagSequential|mutFlagEnqueueHasAttempt) != 0 {
+		if enqBits&^(mutFlagSequential|mutFlagEnqueueHasAttempt|mutFlagEnqueueHasSingletonKey|mutFlagEnqueueTrackSingleton) != 0 {
 			return 0, false
 		}
 		m.Sequential = enqBits&mutFlagSequential != 0
 		hasAttempt := enqBits&mutFlagEnqueueHasAttempt != 0
+		m.HasSingletonKey = enqBits&mutFlagEnqueueHasSingletonKey != 0
+		m.TrackSingleton = enqBits&mutFlagEnqueueTrackSingleton != 0
 
 		idLen := int(binary.LittleEndian.Uint16(p[off:]))
 		off += 2
@@ -535,6 +575,13 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 			}
 			m.Attempt = binary.LittleEndian.Uint32(p[off:])
 			off += 4
+		}
+		if m.HasSingletonKey {
+			if len(p)-off < 16 {
+				return 0, false
+			}
+			copy(m.SingletonKeyHash[:], p[off:off+16])
+			off += 16
 		}
 		return off, true
 
@@ -1017,6 +1064,29 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 				m.Payload = p[off : off+plLen : off+plLen]
 				off += plLen
 			}
+		}
+		return off, true
+
+	case OpReleaseSingleton:
+		const fixed = 16 + 16 + 1
+		if len(p)-off < fixed {
+			return 0, false
+		}
+		copy(m.GroupScope[:], p[off:off+16])
+		off += 16
+		copy(m.SingletonKeyHash[:], p[off:off+16])
+		off += 16
+		bits := p[off]
+		off++
+		if bits&^mutFlagReleaseHasExpected != 0 {
+			return 0, false
+		}
+		if bits&mutFlagReleaseHasExpected != 0 {
+			if len(p)-off < 16 {
+				return 0, false
+			}
+			copy(m.GroupID[:], p[off:off+16])
+			off += 16
 		}
 		return off, true
 

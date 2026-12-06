@@ -61,16 +61,18 @@ type obuf struct {
 // populated synchronously inside applyRecordLocked and published via
 // overlayRec.outcome before the overlay reference is released.
 type applyOutcome struct {
-	err                 error
-	existingGroupID     [16]byte
-	claimed             []ClaimedItem
-	scavenged           int
-	provisionalRequeued int
-	confirmedRequeued   int
-	droppedCanceled     int
-	scavengeDropped     int
-	scavengedIDs        []ItemKey
-	acked               bool
+	err                  error
+	existingGroupID      [16]byte
+	claimed              []ClaimedItem
+	scavenged            int
+	provisionalRequeued  int
+	confirmedRequeued    int
+	droppedCanceled      int
+	scavengeDropped      int
+	scavengedIDs         []ItemKey
+	acked                bool
+	singletonPrevGroupID [16]byte
+	singletonReleased    bool
 }
 
 // enqueueObs carries non-replicated DRAM per-bucket key-observability sideband

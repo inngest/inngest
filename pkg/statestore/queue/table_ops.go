@@ -24,6 +24,12 @@ func (t *Table) validateEnqueueReq(req *EnqueueReq) (ItemKey, error) {
 	if len(req.Payload) > MaxItemPayloadBytes {
 		return ItemKey{}, fmt.Errorf("statestore/queue: Payload too large: %w", ErrInvalidArg)
 	}
+	if req.HasSingletonKey {
+		var zero [16]byte
+		if req.GroupID == zero {
+			return ItemKey{}, fmt.Errorf("statestore/queue: HasSingletonKey requires non-zero GroupID: %w", ErrInvalidArg)
+		}
+	}
 	return HashItemID(req.ItemID), nil
 }
 
@@ -70,18 +76,21 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 
 	nowMS := t.stampedNowMS()
 	mut := Mutation{
-		Op:             OpEnqueue,
-		Pointer:        req.Pointer,
-		GroupID:        req.GroupID,
-		ItemIDHash:     itemHash,
-		ItemID:         req.ItemID,
-		ConstraintKeys: req.ConstraintKeys,
-		Payload:        req.Payload,
-		AtMS:           req.AtMS,
-		NowMS:          nowMS,
-		Flags:          req.Flags,
-		Attempt:        req.Attempt,
-		Sequential:     req.Sequential || (req.PointerFlags&PointerFlagSequential != 0),
+		Op:               OpEnqueue,
+		Pointer:          req.Pointer,
+		GroupID:          req.GroupID,
+		ItemIDHash:       itemHash,
+		ItemID:           req.ItemID,
+		ConstraintKeys:   req.ConstraintKeys,
+		Payload:          req.Payload,
+		AtMS:             req.AtMS,
+		NowMS:            nowMS,
+		Flags:            req.Flags,
+		Attempt:          req.Attempt,
+		Sequential:       req.Sequential || (req.PointerFlags&PointerFlagSequential != 0),
+		SingletonKeyHash: req.SingletonKeyHash,
+		HasSingletonKey:  req.HasSingletonKey,
+		TrackSingleton:   req.TrackSingleton,
 	}
 
 	var muts []Mutation
@@ -246,6 +255,17 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 			rec.refs = 1
 			t.releaseOverlayRec(rec)
 			return EnqueueResp{}, ErrCanceled
+		}
+	}
+	// Fast-fail singleton lock conflict AFTER duplicate, seenRing, and tombstone
+	// checks (authoritatively re-checked inside applyEnqueueLocked under cmu).
+	if req.HasSingletonKey {
+		lk := singletonLockKey{ScopeL4: req.Pointer.Scope.L4, KeyHash: req.SingletonKeyHash}
+		if err := t.singletons.CheckCanAcquire(lk, req.GroupID); err != nil {
+			st.mu.Unlock()
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return EnqueueResp{ItemIDHash: itemHash}, err
 		}
 	}
 
@@ -984,19 +1004,25 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 			}
 		}
 		muts = append(muts, Mutation{
-			Op:             OpEnqueue,
-			Pointer:        req.Next[i].Pointer,
-			GroupID:        req.Next[i].GroupID,
-			ItemIDHash:     h,
-			ItemID:         req.Next[i].ItemID,
-			ConstraintKeys: req.Next[i].ConstraintKeys,
-			Payload:        req.Next[i].Payload,
-			AtMS:           req.Next[i].AtMS,
-			NowMS:          nowMS,
-			Flags:          req.Next[i].Flags,
-			Attempt:        req.Next[i].Attempt,
-			Sequential:     req.Next[i].Sequential || (req.Next[i].PointerFlags&PointerFlagSequential != 0),
+			Op:               OpEnqueue,
+			Pointer:          req.Next[i].Pointer,
+			GroupID:          req.Next[i].GroupID,
+			ItemIDHash:       h,
+			ItemID:           req.Next[i].ItemID,
+			ConstraintKeys:   req.Next[i].ConstraintKeys,
+			Payload:          req.Next[i].Payload,
+			AtMS:             req.Next[i].AtMS,
+			NowMS:            nowMS,
+			Flags:            req.Next[i].Flags,
+			Attempt:          req.Next[i].Attempt,
+			Sequential:       req.Next[i].Sequential || (req.Next[i].PointerFlags&PointerFlagSequential != 0),
+			SingletonKeyHash: req.Next[i].SingletonKeyHash,
+			HasSingletonKey:  req.Next[i].HasSingletonKey,
+			TrackSingleton:   req.Next[i].TrackSingleton,
 		})
+	}
+	if err := t.singletons.ValidateCommitLease(req.Ack.ItemIDHash, ackedCur.GroupID, muts[1:]); err != nil {
+		return nil, err
 	}
 	muts = append(muts, prioMuts...)
 	var reservedArena int64
@@ -1632,4 +1658,43 @@ func (t *Table) MutateItemByID(ctx context.Context, req MutateItemByIDReq) error
 		return nil
 	}
 	return errMutateStaleSnapshot
+}
+
+// ReleaseSingleton atomically releases the singleton lock (req.ScopeL4, req.KeyHash)
+// via a replicated WAL mutation. When req.ExpectedGroupID is non-zero, release
+// performs a CAS check against the current owner. Returns the released owner's
+// GroupID and true if a lock was released, or (zero, false, nil) if not held
+// or CAS mismatched.
+func (t *Table) ReleaseSingleton(ctx context.Context, req ReleaseSingletonReq) ([16]byte, bool, error) {
+	if t.closed.Load() {
+		return [16]byte{}, false, ErrClosed
+	}
+	mut := Mutation{
+		Op:               OpReleaseSingleton,
+		GroupScope:       req.ScopeL4,
+		SingletonKeyHash: req.KeyHash,
+		GroupID:          req.ExpectedGroupID,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return [16]byte{}, false, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil {
+		if out.err != nil {
+			return [16]byte{}, false, out.err
+		}
+		return out.singletonPrevGroupID, out.singletonReleased, nil
+	}
+	return [16]byte{}, false, nil
 }

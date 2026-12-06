@@ -1525,4 +1525,173 @@ func TestQueueSemanticsConform(t *testing.T) {
 
 		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
 	})
+
+	// Scenario 8: Atomic singleton lock lifecycle (acquire -> conflict ->
+	// follow-up step tracking -> ack step 1 keeps lock -> requeue keeps lock ->
+	// ReleaseSingleton CAS mismatch & match -> re-acquire -> ack releases ->
+	// seenRing duplicate retry does NOT re-acquire lock).
+	t.Run("singleton_atomic_lifecycle", func(t *testing.T) {
+		h := newQSHarness(t, 7004, false)
+		defer h.close()
+
+		sglKeyHash := HashSingletonKey("conform-sgl-k1")
+		scopeL4 := h.ptr.Scope.L4
+		run1 := makeGroupIDWithTS(h.clk.NowMS(), 1)
+		run2 := makeGroupIDWithTS(h.clk.NowMS(), 2)
+
+		observeWithSingleton := func(action string) {
+			t.Helper()
+			if err := h.tbl.VerifySingletonInvariants(); err != nil {
+				t.Fatalf("VerifySingletonInvariants after %q: %v", action, err)
+			}
+			h.observe(action)
+			last := &h.observations[len(h.observations)-1]
+			owner, held := h.tbl.GetSingletonRunID(scopeL4, sglKeyHash)
+			lockOwner := "none"
+			r1Key, r2Key := "none", "none"
+			r1Items := []int{}
+			r2Items := []int{}
+			if held {
+				switch owner {
+				case run1:
+					lockOwner = "r1"
+					r1Key = "k1"
+				case run2:
+					lockOwner = "r2"
+					r2Key = "k1"
+				}
+				for _, entry := range h.tbl.SingletonSnapshot() {
+					if entry.ScopeL4 == scopeL4 && entry.KeyHash == sglKeyHash {
+						for _, si := range entry.Items {
+							for idx := 0; idx < qsConformMaxItems; idx++ {
+								if h.items[idx] != nil && h.items[idx].hash == si.ItemIDHash {
+									if entry.GroupID == run1 {
+										r1Items = append(r1Items, idx+1)
+									} else if entry.GroupID == run2 {
+										r2Items = append(r2Items, idx+1)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			last.State["singletonLock"] = map[string]string{"k1": lockOwner}
+			last.State["singletonRunKey"] = map[string]string{"r1": r1Key, "r2": r2Key}
+			last.State["singletonRunItems"] = map[string][]int{"r1": r1Items, "r2": r2Items}
+		}
+
+		observeWithSingleton("") // Init
+
+		// Enqueue item 1 for run1 acquiring singleton key k1.
+		h.enqCount++
+		id1 := []byte("sgl-item-1")
+		resp1, err := h.tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:          h.ptr,
+			ItemID:           id1,
+			GroupID:          run1,
+			AtMS:             h.baseMS,
+			Payload:          []byte("sgl-p1"),
+			SingletonKeyHash: sglKeyHash,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue sgl item 1: %v", err)
+		}
+		h.items[0] = &qsTrackedItem{id: id1, hash: resp1.ItemIDHash, gid: run1, atTick: 0}
+		observeWithSingleton("Enqueue")
+
+		// Another run (run2) attempting the same singleton key is rejected.
+		if _, err := h.tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:          h.ptr,
+			ItemID:           []byte("sgl-conflict"),
+			GroupID:          run2,
+			AtMS:             h.baseMS,
+			Payload:          []byte("conflict"),
+			SingletonKeyHash: sglKeyHash,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		}); !errors.Is(err, ErrSingletonExists) {
+			t.Fatalf("expected ErrSingletonExists for run2 conflict, got %v", err)
+		}
+		observeWithSingleton("EnqueueSingletonConflict")
+
+		// Enqueue follow-up step item 2 for run1 (TrackSingleton: true, no key).
+		h.enqCount++
+		id2 := []byte("sgl-item-2")
+		resp2, err := h.tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:        h.ptr,
+			ItemID:         id2,
+			GroupID:        run1,
+			AtMS:           h.baseMS,
+			Payload:        []byte("sgl-p2"),
+			TrackSingleton: true,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue sgl follow-up item 2: %v", err)
+		}
+		h.items[1] = &qsTrackedItem{id: id2, hash: resp2.ItemIDHash, gid: run1, atTick: 0}
+		observeWithSingleton("Enqueue")
+
+		// Claim & Ack item 1 -> lock MUST remain held by run1 (item 2 still live).
+		_, tok1, _ := h.claimObserved(ctx, "e1", 1, ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		if err := h.tbl.AckLease(ctx, AckLeaseReq{
+			ItemIDHash:       resp1.ItemIDHash,
+			LeaseToken:       tok1,
+			ClientID:         "e1",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease item 1: %v", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		observeWithSingleton("AckLease")
+		if owner, held := h.tbl.GetSingletonRunID(scopeL4, sglKeyHash); !held || owner != run1 {
+			t.Fatalf("lock must stay held by run1 after acking item 1: held=%v owner=%x", held, owner)
+		}
+
+		// CAS ReleaseSingleton mismatch (run2) must NOT release; match (run1) MUST release.
+		if _, rel, err := h.tbl.ReleaseSingleton(ctx, ReleaseSingletonReq{
+			ScopeL4:         scopeL4,
+			KeyHash:         sglKeyHash,
+			ExpectedGroupID: run2,
+		}); err != nil || rel {
+			t.Fatalf("CAS mismatch ReleaseSingleton: rel=%v err=%v", rel, err)
+		}
+		prev, rel, err := h.tbl.ReleaseSingleton(ctx, ReleaseSingletonReq{
+			ScopeL4:         scopeL4,
+			KeyHash:         sglKeyHash,
+			ExpectedGroupID: run1,
+		})
+		if err != nil || !rel || prev != run1 {
+			t.Fatalf("CAS match ReleaseSingleton: prev=%x rel=%v err=%v", prev, rel, err)
+		}
+		observeWithSingleton("ReleaseSingleton")
+
+		// Retrying acked item 1 with HasSingletonKey MUST hit seenRing (ErrIdempotentDuplicate)
+		// and MUST NOT acquire the now-free singleton lock!
+		if _, err := h.tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:          h.ptr,
+			ItemID:           id1,
+			GroupID:          run2,
+			AtMS:             h.baseMS,
+			Payload:          []byte("retry-sgl-p1"),
+			SingletonKeyHash: sglKeyHash,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		}); !errors.Is(err, ErrIdempotentDuplicate) {
+			t.Fatalf("expected ErrIdempotentDuplicate on seenRing retry, got %v", err)
+		}
+		if _, held := h.tbl.GetSingletonRunID(scopeL4, sglKeyHash); held {
+			t.Fatalf("seenRing retry must NOT acquire singleton lock")
+		}
+		observeWithSingleton("RetryDuplicateEnqueue")
+
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
 }
