@@ -19,8 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
-// opCounts counts WAL mutations by the op byte written to the WAL.  wire op
-// OpRequeueV2 decodes as OpRequeue, so the count uses the raw byte.
+// opCounts counts WAL mutations by the op byte written to the WAL.
 type opCounts [256]int
 
 func (c *opCounts) addPayload(p []byte) {
@@ -382,7 +381,6 @@ func opProbeMutation(op Op, itemHash uint64, gid [16]byte, ptr PointerKey) Mutat
 		NowMS:         1,
 		EnqueueLSN:    1,
 		LeaseToken:    1,
-		HasAttempt:    op == OpRequeueV2,
 		StartMS:       1,
 		EndMS:         2,
 		WakeAtMS:      1,
@@ -391,19 +389,6 @@ func opProbeMutation(op Op, itemHash uint64, gid [16]byte, ptr PointerKey) Mutat
 		Priority:      1,
 		MutateHasAtMS: op == OpMutateItemByID,
 	}
-}
-
-// decodedOp returns the op that DecodeMutations reports for wire op v.  spec
-// trace mappings read decoded mutations, so wire op OpRequeueV2 reaches them
-// as OpRequeue.
-func decodedOp(v Op) Op {
-	m := opProbeMutation(v, 1, [16]byte{1}, makePtr(1, 0, 1))
-	buf := AppendMutation(nil, &m)
-	var d Mutation
-	if _, ok := decodeMutation(&d, buf); ok {
-		return d.Op
-	}
-	return v
 }
 
 // tableAPIOps lists the WAL ops that each Table method can write.  the gate
@@ -417,7 +402,7 @@ var tableAPIOps = map[string][]Op{
 	"AckLease":         {OpAckLease},
 	"CommitLease":      {OpAckLease, OpEnqueue},
 	"UnclaimAndPark":   {OpUnclaim, OpParkBucket},
-	"Requeue":          {OpRequeue, OpRequeueV2},
+	"Requeue":          {OpRequeue},
 	"Scavenge":         {OpRequeue, OpAckLease},
 	"CancelGroup":      {OpCancelGroup},
 	"CancelItem":       {OpCancelItem},
@@ -523,7 +508,6 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpCancelGroup:   "QueueSemantics.tla has a CancelGroup action, but the trace in semantics_conformance_test.go never calls CancelGroup.  the three generators issue it.",
 		OpCancelPointer: "QueueSemantics.tla has no pointer cancel action.",
 		OpBulkCancel:    "QueueSemantics.tla has no bulk cancel action.",
-		OpRequeueV2:     "the trace in semantics_conformance_test.go has no leased Requeue.  Scavenge writes OpRequeue without an explicit Attempt.",
 	},
 	"workconservation": {
 		OpExtendLease:      wcLeaseOnly,
@@ -594,7 +578,7 @@ func TestOpCoverageGate(t *testing.T) {
 	gid := [16]byte{9}
 	consumers := map[string]func(op Op) bool{
 		"pipeline": func(op Op) bool {
-			m := opProbeMutation(decodedOp(op), 77, gid, ptr)
+			m := opProbeMutation(op, 77, gid, ptr)
 			_, mapped, _ := qpSpecOpForMutation(&m, 77, gid, ptr)
 			return mapped
 		},
@@ -602,7 +586,7 @@ func TestOpCoverageGate(t *testing.T) {
 	sem := semanticsMappedOps(t)
 	consumers["semantics"] = func(op Op) bool { return sem[op] }
 	wc := workConservationMappedOps(t, names)
-	consumers["workconservation"] = func(op Op) bool { return wc[decodedOp(op)] }
+	consumers["workconservation"] = func(op Op) bool { return wc[op] }
 	for name, c := range generators {
 		c := c
 		consumers[name] = func(op Op) bool { return c[op] > 0 }

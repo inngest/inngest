@@ -3,7 +3,6 @@ package queue
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -178,81 +177,87 @@ func TestArenaReadPackedItemCopy_NoUAFUnderConcurrentFreeAndUnmap(t *testing.T) 
 	}
 }
 
-// TestCodec_OpRequeueBackwardCompatibleWireFormat verifies P0 #2:
-// OpRequeue (Op = 6) keeps its 1-byte uint8 flags wire format, while
-// OpRequeue with HasAttempt=true encodes via OpRequeueV2 (Op = 17) with
-// 2-byte uint16 flags and decodes seamlessly back to OpRequeue.
-func TestCodec_OpRequeueBackwardCompatibleWireFormat(t *testing.T) {
+// TestCodec_OpRequeueWireFormat verifies that OpRequeue encodes and decodes
+// cleanly with its 2-byte uint16 flags both with and without Attempt, and
+// rejects unknown flag bits.
+func TestCodec_OpRequeueWireFormat(t *testing.T) {
 	ptr := makePtr(7, 8, 999)
-	var ptrBuf [pointerKeyWireLen]byte
-	ptr.encodeCanonical(&ptrBuf)
+	pl := []byte("requeue-payload")
 
-	// 1. Hand-craft a legacy 1-byte-flags OpRequeue (Op = 6) payload.
-	var legacy []byte
-	legacy = append(legacy, byte(OpRequeue))
-	legacy = binary.LittleEndian.AppendUint64(legacy, 0x1122334455667788) // ItemIDHash
-	legacy = binary.LittleEndian.AppendUint64(legacy, 42)                 // LeaseToken
-	legacy = binary.LittleEndian.AppendUint64(legacy, 123456789)          // AtMS
-	legacy = binary.LittleEndian.AppendUint64(legacy, 123450000)          // NowMS
-	legacyBits := mutFlagHasPointer | mutFlagHasFlags | mutFlagReplacePayload | mutFlagHasExpectedExpiry | mutFlagHasExpectedLeaseVersion | mutFlagIsScavenge
-	legacy = append(legacy, legacyBits) // 1-byte uint8 flags!
-	legacy = append(legacy, ptrBuf[:]...)
-	legacy = binary.LittleEndian.AppendUint16(legacy, 0xABCD) // Flags
-	pl := []byte("legacy-requeue-payload")
-	legacy = binary.LittleEndian.AppendUint32(legacy, uint32(len(pl)))
-	legacy = append(legacy, pl...)
-	legacy = binary.LittleEndian.AppendUint64(legacy, 123400000) // ExpectedExpiresAtMS
-	legacy = binary.LittleEndian.AppendUint32(legacy, 3)         // ExpectedLeaseVersion
+	base := Mutation{
+		Op:                      OpRequeue,
+		ItemIDHash:              0x1122334455667788,
+		LeaseToken:              42,
+		AtMS:                    123456789,
+		NowMS:                   123450000,
+		HasPointer:              true,
+		Pointer:                 ptr,
+		HasFlags:                true,
+		Flags:                   0xABCD,
+		ReplacePayload:          true,
+		Payload:                 pl,
+		ExpectedExpiresAtMS:     123400000,
+		HasExpectedLeaseVersion: true,
+		ExpectedLeaseVersion:    3,
+		IsScavenge:              true,
+	}
 
-	dec, err := DecodeMutations(nil, legacy)
+	// 1. Without Attempt (HasAttempt=false).
+	enc := AppendMutation(nil, &base)
+	if enc[0] != byte(OpRequeue) {
+		t.Fatalf("encoded opcode=%d, want OpRequeue (%d)", enc[0], OpRequeue)
+	}
+	if mutationWireLen(&base) != len(enc) {
+		t.Fatalf("mutationWireLen=%d != encoded len=%d", mutationWireLen(&base), len(enc))
+	}
+	dec, err := DecodeMutations(nil, enc)
 	if err != nil {
-		t.Fatalf("DecodeMutations(legacy OpRequeue): %v", err)
+		t.Fatalf("DecodeMutations(OpRequeue): %v", err)
 	}
 	if len(dec) != 1 {
 		t.Fatalf("got %d mutations, want 1", len(dec))
 	}
 	m := dec[0]
 	if m.Op != OpRequeue || m.HasAttempt || m.Attempt != 0 {
-		t.Fatalf("legacy OpRequeue mismatch: Op=%d HasAttempt=%v Attempt=%d", m.Op, m.HasAttempt, m.Attempt)
+		t.Fatalf("OpRequeue mismatch: Op=%d HasAttempt=%v Attempt=%d", m.Op, m.HasAttempt, m.Attempt)
 	}
-	if m.ItemIDHash != 0x1122334455667788 || m.LeaseToken != 42 || m.AtMS != 123456789 || m.NowMS != 123450000 {
-		t.Fatalf("legacy OpRequeue scalar mismatch: %+v", m)
+	if m.ItemIDHash != base.ItemIDHash || m.LeaseToken != base.LeaseToken || m.AtMS != base.AtMS || m.NowMS != base.NowMS {
+		t.Fatalf("OpRequeue scalar mismatch: %+v", m)
 	}
-	if !m.HasPointer || m.Pointer != ptr || !m.HasFlags || m.Flags != 0xABCD || !m.ReplacePayload || !bytes.Equal(m.Payload, pl) {
-		t.Fatalf("legacy OpRequeue optional fields mismatch: %+v", m)
+	if !m.HasPointer || m.Pointer != ptr || !m.HasFlags || m.Flags != base.Flags || !m.ReplacePayload || !bytes.Equal(m.Payload, pl) {
+		t.Fatalf("OpRequeue optional fields mismatch: %+v", m)
 	}
-	if m.ExpectedExpiresAtMS != 123400000 || !m.HasExpectedLeaseVersion || m.ExpectedLeaseVersion != 3 || !m.IsScavenge {
-		t.Fatalf("legacy OpRequeue scavenge fields mismatch: %+v", m)
-	}
-
-	// Re-encoding m (HasAttempt=false) must produce byte-for-byte identical legacy Op=6 bytes.
-	reEnc := AppendMutation(nil, &m)
-	if !bytes.Equal(reEnc, legacy) {
-		t.Fatalf("re-encoded OpRequeue differs from legacy bytes: got %d bytes (op=%d), want %d bytes (op=%d)",
-			len(reEnc), reEnc[0], len(legacy), legacy[0])
-	}
-	if mutationWireLen(&m) != len(reEnc) {
-		t.Fatalf("mutationWireLen=%d != encoded len=%d", mutationWireLen(&m), len(reEnc))
+	if m.ExpectedExpiresAtMS != base.ExpectedExpiresAtMS || !m.HasExpectedLeaseVersion || m.ExpectedLeaseVersion != base.ExpectedLeaseVersion || !m.IsScavenge {
+		t.Fatalf("OpRequeue scavenge fields mismatch: %+v", m)
 	}
 
-	// 2. OpRequeue with HasAttempt=true must encode as OpRequeueV2 (Op = 17)
-	//    and decode seamlessly to OpRequeue with HasAttempt=true, Attempt=9.
-	mV2 := m
-	mV2.HasAttempt = true
-	mV2.Attempt = 9
-	encV2 := AppendMutation(nil, &mV2)
-	if encV2[0] != byte(OpRequeueV2) {
-		t.Fatalf("encoded opcode=%d, want OpRequeueV2 (%d)", encV2[0], OpRequeueV2)
+	// 2. With Attempt (HasAttempt=true).
+	withAttempt := base
+	withAttempt.HasAttempt = true
+	withAttempt.Attempt = 9
+	encAtt := AppendMutation(nil, &withAttempt)
+	if encAtt[0] != byte(OpRequeue) {
+		t.Fatalf("encoded opcode=%d, want OpRequeue (%d)", encAtt[0], OpRequeue)
 	}
-	if mutationWireLen(&mV2) != len(encV2) {
-		t.Fatalf("mutationWireLen(V2)=%d != encoded len=%d", mutationWireLen(&mV2), len(encV2))
+	if mutationWireLen(&withAttempt) != len(encAtt) {
+		t.Fatalf("mutationWireLen(HasAttempt)=%d != encoded len=%d", mutationWireLen(&withAttempt), len(encAtt))
 	}
-	decV2, err := DecodeMutations(nil, encV2)
+	if len(encAtt) != len(enc)+4 {
+		t.Fatalf("expected 4 extra bytes for Attempt, got %d vs %d", len(encAtt), len(enc))
+	}
+	decAtt, err := DecodeMutations(nil, encAtt)
 	if err != nil {
-		t.Fatalf("DecodeMutations(OpRequeueV2): %v", err)
+		t.Fatalf("DecodeMutations(OpRequeue with Attempt): %v", err)
 	}
-	if len(decV2) != 1 || decV2[0].Op != OpRequeue || !decV2[0].HasAttempt || decV2[0].Attempt != 9 {
-		t.Fatalf("decoded OpRequeueV2 mismatch: %+v", decV2)
+	if len(decAtt) != 1 || decAtt[0].Op != OpRequeue || !decAtt[0].HasAttempt || decAtt[0].Attempt != 9 {
+		t.Fatalf("decoded OpRequeue with Attempt mismatch: %+v", decAtt)
+	}
+
+	// 3. Unknown high flag bit must be rejected.
+	bad := append([]byte(nil), enc...)
+	bad[1+8+8+8+8+1] |= 0x80
+	if _, err := DecodeMutations(nil, bad); err == nil {
+		t.Fatal("DecodeMutations accepted unknown OpRequeue flag bit")
 	}
 }
 

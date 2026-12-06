@@ -12,21 +12,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
-	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
 const (
-	// Kept for legacy integration_fault_test.go; pipeline_conformance_test.go uses queue.Shard.
-	recQueueOp = DefaultQueueRecordType
-
 	queuePipelineConformMaxLSN      = 8
 	queuePipelineConformHiddenSteps = 4
 	queueConformShardID             = uint32(7)
@@ -81,208 +76,6 @@ func queueSpecDir(t testing.TB) string {
 		t.Fatal("runtime.Caller failed")
 	}
 	return filepath.Join(filepath.Dir(file), "spec")
-}
-
-// walQueueLog is kept for integration_fault_test.go; TestQueuePipelineConform
-// drives the real queue.Shard lifecycle owner exclusively.
-type walQueueLog struct {
-	stageMu lockrank.Mutex[lockrank.QueueStage]
-
-	mu          sync.Mutex
-	w           *wal.WAL
-	shardID     uint32
-	term        uint64
-	table       *Table
-	autoCommit  bool
-	autoPersist bool
-	fenced      bool
-}
-
-func newWALQueueLog(w *wal.WAL, shardID uint32, term uint64, autoCommit, autoPersist bool) *walQueueLog {
-	return &walQueueLog{
-		w:           w,
-		shardID:     shardID,
-		term:        term,
-		autoCommit:  autoCommit,
-		autoPersist: autoPersist,
-	}
-}
-
-func (l *walQueueLog) BindTable(t *Table) {
-	l.mu.Lock()
-	l.table = t
-	l.mu.Unlock()
-}
-
-func (l *walQueueLog) SetWAL(w *wal.WAL) {
-	l.stageMu.Lock()
-	l.mu.Lock()
-	l.w = w
-	l.mu.Unlock()
-	l.stageMu.Unlock()
-}
-
-func (l *walQueueLog) SetFenced(fenced bool) {
-	l.mu.Lock()
-	l.fenced = fenced
-	l.mu.Unlock()
-}
-
-func (l *walQueueLog) IsFenced() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.fenced
-}
-
-func (l *walQueueLog) Stage(payload []byte) (Staged, error) {
-	l.stageMu.Lock()
-	defer l.stageMu.Unlock()
-
-	l.mu.Lock()
-	w := l.w
-	shardID := l.shardID
-	term := l.term
-	fenced := l.fenced
-	l.mu.Unlock()
-
-	if fenced {
-		return Staged{}, errors.New("statestore/queue: shard is fenced")
-	}
-	if w == nil {
-		return Staged{}, ErrClosed
-	}
-	cp := make([]byte, len(payload))
-	copy(cp, payload)
-	sa, err := w.AppendStaged(wal.Record{
-		Type:    recQueueOp,
-		ShardID: shardID,
-		Term:    term,
-		Payload: cp,
-	}, true)
-	if err != nil {
-		return Staged{}, err
-	}
-	return Staged{
-		LSN:    sa.LSN,
-		Append: sa,
-	}, nil
-}
-
-func (l *walQueueLog) Finish(ctx context.Context, s Staged) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	l.mu.Lock()
-	w := l.w
-	shardID := l.shardID
-	autoCommit := l.autoCommit
-	autoPersist := l.autoPersist
-	tbl := l.table
-	l.mu.Unlock()
-
-	if w == nil {
-		return ErrClosed
-	}
-	if err := w.WaitDurable(s.Append); err != nil {
-		return err
-	}
-	if autoCommit {
-		w.RecordCommittedLSN(shardID, s.LSN)
-		if tbl != nil {
-			tbl.AdvanceCommit(s.LSN)
-		}
-		if autoPersist {
-			if err := w.PersistCommittedLSN(shardID, s.LSN); err != nil {
-				return err
-			}
-			if tbl != nil {
-				tbl.SetPersistedCommitLSN(s.LSN)
-			}
-		}
-	}
-	return nil
-}
-
-func (l *walQueueLog) WaitCommitted(ctx context.Context, lsn uint64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	l.mu.Lock()
-	w := l.w
-	shardID := l.shardID
-	l.mu.Unlock()
-	if w == nil {
-		return ErrClosed
-	}
-	if w.CommittedLSN(shardID) >= lsn {
-		return nil
-	}
-	return ctx.Err()
-}
-
-func (l *walQueueLog) AdvanceCommit(lsn uint64) {
-	l.mu.Lock()
-	w := l.w
-	shardID := l.shardID
-	tbl := l.table
-	l.mu.Unlock()
-	if w != nil {
-		w.RecordCommittedLSN(shardID, lsn)
-	}
-	if tbl != nil {
-		tbl.AdvanceCommit(lsn)
-	}
-}
-
-func (l *walQueueLog) PersistCommit(lsn uint64) error {
-	l.mu.Lock()
-	w := l.w
-	shardID := l.shardID
-	tbl := l.table
-	l.mu.Unlock()
-	if w == nil {
-		return ErrClosed
-	}
-	if err := w.PersistCommittedLSN(shardID, lsn); err != nil {
-		return err
-	}
-	if tbl != nil {
-		tbl.SetPersistedCommitLSN(lsn)
-	}
-	return nil
-}
-
-func (l *walQueueLog) ReclaimWAL(ckptLSN uint64, expectedResetGen uint64) error {
-	l.mu.Lock()
-	w := l.w
-	shardID := l.shardID
-	l.mu.Unlock()
-	if w == nil {
-		return ErrClosed
-	}
-	return w.WriteCheckpointsGuarded(
-		map[uint32]uint64{shardID: ckptLSN + 1},
-		map[uint32]uint64{shardID: expectedResetGen},
-		func(_ uint32, cand uint64) (uint64, bool) {
-			if l.IsFenced() {
-				return 0, false
-			}
-			return cand, true
-		},
-	)
-}
-
-func (l *walQueueLog) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
-	l.stageMu.Lock()
-	defer l.stageMu.Unlock()
-	l.mu.Lock()
-	w := l.w
-	shardID := l.shardID
-	l.mu.Unlock()
-	if w == nil {
-		return ErrClosed
-	}
-	return w.AppendShardTruncate(shardID, targetTerm, targetLSN, targetHash)
 }
 
 // ============================================================================
@@ -721,7 +514,7 @@ func qpSpecOpForMutation(m *Mutation, trackedHash uint64, trackedGID [16]byte, p
 		return "Ack", true, m.ItemIDHash == trackedHash
 	case OpUnclaim:
 		return "Unclaim", true, m.ItemIDHash == trackedHash
-	case OpRequeue, OpRequeueV2:
+	case OpRequeue:
 		return "Requeue", true, m.ItemIDHash == trackedHash
 	case OpCancelItem:
 		return "Cancel", true, m.ItemIDHash == trackedHash

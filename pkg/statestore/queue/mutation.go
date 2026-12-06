@@ -20,7 +20,6 @@ const (
 	OpPauseScope       Op = 14
 	OpUnpauseScope     Op = 15
 	OpMutateItemByID   Op = 16
-	OpRequeueV2        Op = 17
 )
 
 // Mutation is one resolved queue state change written to the WAL by the primary

@@ -61,10 +61,8 @@ const (
 	SlotHeaderMagic uint32 = 0x51534C31
 	// SlotDirMagic is "QSD1".
 	SlotDirMagic uint32 = 0x51534431
-	// CheckpointMagic is "QCK1" (v1, without LiveBlockCuts).
+	// CheckpointMagic is "QCK1".
 	CheckpointMagic uint32 = 0x51434B31
-	// CheckpointMagicV2 is "QCK2" (v2, includes exact per-block LiveBlockCuts).
-	CheckpointMagicV2 uint32 = 0x51434B32
 	// CheckpointCommitMagic is "QCC1" written to Page 1023 of 0x13 blocks on commit.
 	CheckpointCommitMagic uint32 = 0x51434331
 	// InstallMarkerMagic is "CQIN".
@@ -741,8 +739,7 @@ func decodeSlotDirPage(page []byte, expectedEpoch uint64) (uint16, []SlotDirEntr
 
 // Checkpoint binary framing for single- or multi-block chained 0x13 QueueCheckpointMeta blocks.
 const (
-	ckptHeaderSize      = 48
-	ckptHeaderSizeV2    = 52
+	ckptHeaderSize      = 52
 	popOffsetEncSize    = 46
 	fastFwdEncSize      = 24
 	retiredSlotEncSize  = 16
@@ -752,20 +749,11 @@ const (
 )
 
 func encodeCheckpointStream(seqNum uint64, ckpt CheckpointData) ([]byte, uint32, uint32, error) {
-	useV2 := ckpt.HasBlockCuts || len(ckpt.LiveBlockCuts) > 0
-	hdrSize := ckptHeaderSize
-	magic := CheckpointMagic
-	cutBytes := int64(0)
-	if useV2 {
-		hdrSize = ckptHeaderSizeV2
-		magic = CheckpointMagicV2
-		cutBytes = int64(len(ckpt.LiveBlockCuts)) * liveBlockCutEncSize
-	}
-	bodyLen := int64(hdrSize) +
+	bodyLen := int64(ckptHeaderSize) +
 		int64(len(ckpt.PopOffsets))*popOffsetEncSize +
 		int64(len(ckpt.WheelFastForwards))*fastFwdEncSize +
 		int64(len(ckpt.RetiredSlots))*retiredSlotEncSize +
-		cutBytes +
+		int64(len(ckpt.LiveBlockCuts))*liveBlockCutEncSize +
 		int64(len(ckpt.Payload)) + 4
 	maxBytes := int64(ckptMaxChunks) * int64(ckptChunkCapacity)
 	if bodyLen > maxBytes || bodyLen > math.MaxUint32 {
@@ -773,7 +761,7 @@ func encodeCheckpointStream(seqNum uint64, ckpt CheckpointData) ([]byte, uint32,
 	}
 	buf := make([]byte, int(bodyLen))
 
-	binary.LittleEndian.PutUint32(buf[0:4], magic)
+	binary.LittleEndian.PutUint32(buf[0:4], CheckpointMagic)
 	binary.LittleEndian.PutUint64(buf[4:12], seqNum)
 	binary.LittleEndian.PutUint64(buf[12:20], ckpt.CheckpointLSN)
 	binary.LittleEndian.PutUint64(buf[20:28], ckpt.PersistedCommitLSN)
@@ -782,11 +770,9 @@ func encodeCheckpointStream(seqNum uint64, ckpt CheckpointData) ([]byte, uint32,
 	binary.LittleEndian.PutUint32(buf[36:40], uint32(len(ckpt.Payload)))
 	binary.LittleEndian.PutUint32(buf[40:44], uint32(bodyLen))
 	binary.LittleEndian.PutUint32(buf[44:48], uint32(len(ckpt.RetiredSlots)))
-	if useV2 {
-		binary.LittleEndian.PutUint32(buf[48:52], uint32(len(ckpt.LiveBlockCuts)))
-	}
+	binary.LittleEndian.PutUint32(buf[48:52], uint32(len(ckpt.LiveBlockCuts)))
 
-	off := hdrSize
+	off := ckptHeaderSize
 	for _, po := range ckpt.PopOffsets {
 		binary.LittleEndian.PutUint16(buf[off:off+2], uint16(po.VShard))
 		binary.LittleEndian.PutUint64(buf[off+2:off+10], uint64(po.PointerHash))
@@ -816,14 +802,12 @@ func encodeCheckpointStream(seqNum uint64, ckpt CheckpointData) ([]byte, uint32,
 		binary.LittleEndian.PutUint16(buf[off+14:off+16], 0)
 		off += retiredSlotEncSize
 	}
-	if useV2 {
-		for _, lc := range ckpt.LiveBlockCuts {
-			binary.LittleEndian.PutUint32(buf[off:off+4], lc.BlockID)
-			binary.LittleEndian.PutUint64(buf[off+4:off+12], lc.BlockEpoch)
-			binary.LittleEndian.PutUint16(buf[off+12:off+14], lc.ValidLimit)
-			binary.LittleEndian.PutUint16(buf[off+14:off+16], 0)
-			off += liveBlockCutEncSize
-		}
+	for _, lc := range ckpt.LiveBlockCuts {
+		binary.LittleEndian.PutUint32(buf[off:off+4], lc.BlockID)
+		binary.LittleEndian.PutUint64(buf[off+4:off+12], lc.BlockEpoch)
+		binary.LittleEndian.PutUint16(buf[off+12:off+14], lc.ValidLimit)
+		binary.LittleEndian.PutUint16(buf[off+14:off+16], 0)
+		off += liveBlockCutEncSize
 	}
 	copy(buf[off:off+len(ckpt.Payload)], ckpt.Payload)
 	off += len(ckpt.Payload)
@@ -838,18 +822,7 @@ func decodeCheckpointStream(buf []byte, expectedSeq uint64, expectedCRC uint32) 
 		return CheckpointData{}, fmt.Errorf("%w: short checkpoint payload", ErrCorruptData)
 	}
 	magic := binary.LittleEndian.Uint32(buf[0:4])
-	var hdrSize int
-	var hasBlockCuts bool
-	switch magic {
-	case CheckpointMagic:
-		hdrSize = ckptHeaderSize
-	case CheckpointMagicV2:
-		hdrSize = ckptHeaderSizeV2
-		hasBlockCuts = true
-		if len(buf) < ckptHeaderSizeV2+4 {
-			return CheckpointData{}, fmt.Errorf("%w: short v2 checkpoint payload", ErrCorruptData)
-		}
-	default:
+	if magic != CheckpointMagic {
 		return CheckpointData{}, fmt.Errorf("%w: bad checkpoint magic 0x%x", ErrCorruptData, magic)
 	}
 	seq := binary.LittleEndian.Uint64(buf[4:12])
@@ -863,18 +836,15 @@ func decodeCheckpointStream(buf []byte, expectedSeq uint64, expectedCRC uint32) 
 	payloadLen := int(binary.LittleEndian.Uint32(buf[36:40]))
 	totalBytes := int(binary.LittleEndian.Uint32(buf[40:44]))
 	retiredCount := int(binary.LittleEndian.Uint32(buf[44:48]))
-	cutCount := 0
-	if hasBlockCuts {
-		cutCount = int(binary.LittleEndian.Uint32(buf[48:52]))
-	}
+	cutCount := int(binary.LittleEndian.Uint32(buf[48:52]))
 
-	expectedTotal := int64(hdrSize) +
+	expectedTotal := int64(ckptHeaderSize) +
 		int64(popCount)*popOffsetEncSize +
 		int64(ffCount)*fastFwdEncSize +
 		int64(retiredCount)*retiredSlotEncSize +
 		int64(cutCount)*liveBlockCutEncSize +
 		int64(payloadLen) + 4
-	if expectedTotal != int64(totalBytes) || totalBytes > len(buf) || totalBytes < hdrSize+4 {
+	if expectedTotal != int64(totalBytes) || totalBytes > len(buf) || totalBytes < ckptHeaderSize+4 {
 		return CheckpointData{}, fmt.Errorf("%w: invalid checkpoint lengths", ErrCorruptData)
 	}
 	wantCRC := binary.LittleEndian.Uint32(buf[totalBytes-4 : totalBytes])
@@ -883,7 +853,7 @@ func decodeCheckpointStream(buf []byte, expectedSeq uint64, expectedCRC uint32) 
 		return CheckpointData{}, fmt.Errorf("%w: checkpoint CRC mismatch", ErrCorruptData)
 	}
 
-	off := hdrSize
+	off := ckptHeaderSize
 	var popOffsets []PopOffsetEntry
 	if popCount > 0 {
 		popOffsets = make([]PopOffsetEntry, popCount)
@@ -952,7 +922,6 @@ func decodeCheckpointStream(buf []byte, expectedSeq uint64, expectedCRC uint32) 
 		WheelFastForwards:  fastForwards,
 		RetiredSlots:       retiredSlots,
 		LiveBlockCuts:      liveBlockCuts,
-		HasBlockCuts:       hasBlockCuts,
 		Payload:            payload,
 	}, nil
 }
@@ -1035,7 +1004,6 @@ func cloneCheckpointData(in CheckpointData) CheckpointData {
 	out := CheckpointData{
 		CheckpointLSN:      in.CheckpointLSN,
 		PersistedCommitLSN: in.PersistedCommitLSN,
-		HasBlockCuts:       in.HasBlockCuts,
 	}
 	if len(in.PopOffsets) > 0 {
 		out.PopOffsets = make([]PopOffsetEntry, len(in.PopOffsets))

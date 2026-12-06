@@ -1123,7 +1123,7 @@ func (s *ODirectFIFOWheelStore) checkpointCutIncludesSegLocked(seg *coldSegRef) 
 		return false
 	}
 	ckpt, ok := s.ckptData[seg.vshard]
-	if !ok || !ckpt.HasBlockCuts {
+	if !ok {
 		return false
 	}
 	cuts := ckpt.LiveBlockCuts
@@ -1328,10 +1328,6 @@ func (s *ODirectFIFOWheelStore) PruneToCheckpoint(ctx context.Context, vshard VS
 	}
 
 	ckpt, hasCkpt := s.ckptData[vshard]
-	if hasCkpt && !ckpt.HasBlockCuts {
-		// Legacy v1 checkpoint without per-block cut metadata.
-		return nil
-	}
 
 	type cutKey struct {
 		blockID    uint32

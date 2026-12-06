@@ -547,7 +547,6 @@ func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in 
 		return cuts[i].BlockEpoch < cuts[j].BlockEpoch
 	})
 	out.LiveBlockCuts = cuts
-	out.HasBlockCuts = true
 
 	return out
 }

@@ -210,7 +210,6 @@ type CheckpointData struct {
 	WheelFastForwards  []WheelFastForwardEntry
 	RetiredSlots       []RetiredSlotEntry
 	LiveBlockCuts      []LiveBlockCut
-	HasBlockCuts       bool
 	Payload            []byte
 }
 

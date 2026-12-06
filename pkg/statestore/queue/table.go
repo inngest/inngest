@@ -3593,7 +3593,7 @@ func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool,
 	// an already-acked or already-canceled item.
 	isScavengeBatch := false
 	for i := range muts {
-		if (muts[i].Op == OpRequeue || muts[i].Op == OpRequeueV2 || muts[i].Op == OpAckLease) && muts[i].IsScavenge {
+		if (muts[i].Op == OpRequeue || muts[i].Op == OpAckLease) && muts[i].IsScavenge {
 			isScavengeBatch = true
 			break
 		}
@@ -3640,7 +3640,7 @@ func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool,
 				}
 				return out, err
 			}
-		case OpRequeue, OpRequeueV2:
+		case OpRequeue:
 			if err := t.applyRequeueLocked(lsn, m, out); err != nil {
 				return out, err
 			}

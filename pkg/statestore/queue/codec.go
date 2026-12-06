@@ -26,9 +26,7 @@ const (
 	mutFlagHasExpectedMutLSN uint8 = 1 << 1
 	mutFlagHasLookaheadMS    uint8 = 1 << 2
 
-	// OpRequeue / OpRequeueV2-specific flags.
-	// OpRequeue (Op = 6) uses 1-byte uint8 bits (bits 0..7 only);
-	// OpRequeueV2 (Op = 17) uses 2-byte uint16 bits including mutFlagRequeueHasAttempt.
+	// OpRequeue-specific flags (2-byte uint16 bits field).
 	mutFlagIsScavenge              uint8  = 1 << 0
 	mutFlagHasExpectedExpiry       uint8  = 1 << 1
 	mutFlagHasExpectedLeaseVersion uint8  = 1 << 5
@@ -92,18 +90,13 @@ func mutationWireLen(m *Mutation) int {
 	case OpUnclaim:
 		// op(1) + ptr(84) + itemHash(8) + leaseToken(8) + atMS(8) + nowMS(8)
 		return 1 + pointerKeyWireLen + 8 + 8 + 8 + 8
-	case OpRequeue, OpRequeueV2:
-		// OpRequeue:   op(1) + itemHash(8) + leaseToken(8) + atMS(8) + nowMS(8) + bits(1)
-		// OpRequeueV2: op(1) + itemHash(8) + leaseToken(8) + atMS(8) + nowMS(8) + bits(2)
+	case OpRequeue:
+		// op(1) + itemHash(8) + leaseToken(8) + atMS(8) + nowMS(8) + bits(2)
 		// + [ptr(84) if HasPointer] + [flags(2) if HasFlags] + [plLen(4)+pl if ReplacePayload]
 		// + [expectedExpiresAtMS(8) if ExpectedExpiresAtMS != 0]
 		// + [expectedLeaseVersion(4) if HasExpectedLeaseVersion]
-		// + [attempt(4) if OpRequeueV2 && HasAttempt]
-		useV2 := m.Op == OpRequeueV2 || m.HasAttempt
-		n := 1 + 8 + 8 + 8 + 8 + 1
-		if useV2 {
-			n++
-		}
+		// + [attempt(4) if HasAttempt]
+		n := 1 + 8 + 8 + 8 + 8 + 2
 		if m.HasPointer {
 			n += pointerKeyWireLen
 		}
@@ -119,7 +112,7 @@ func mutationWireLen(m *Mutation) int {
 		if m.HasExpectedLeaseVersion {
 			n += 4
 		}
-		if useV2 && m.HasAttempt {
+		if m.HasAttempt {
 			n += 4
 		}
 		return n
@@ -191,12 +184,8 @@ func AppendMutations(dst []byte, muts []Mutation) []byte {
 // dst has sufficient capacity.
 func AppendMutation(dst []byte, m *Mutation) []byte {
 	var ptrBuf [pointerKeyWireLen]byte
-	wireOp := m.Op
-	if wireOp == OpRequeue && m.HasAttempt {
-		wireOp = OpRequeueV2
-	}
-	dst = append(dst, byte(wireOp))
-	switch wireOp {
+	dst = append(dst, byte(m.Op))
+	switch m.Op {
 	case OpEnqueue:
 		m.Pointer.encodeCanonical(&ptrBuf)
 		dst = append(dst, ptrBuf[:]...)
@@ -298,54 +287,6 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
 	case OpRequeue:
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
-		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		var bits uint8
-		if m.HasPointer {
-			bits |= mutFlagHasPointer
-		}
-		if m.HasFlags {
-			bits |= mutFlagHasFlags
-		}
-		if m.ReplacePayload {
-			bits |= mutFlagReplacePayload
-		}
-		if m.ProvisionalExpiry {
-			bits |= mutFlagProvisionalExpiry
-		}
-		if m.ConfirmedScavenge {
-			bits |= mutFlagConfirmedScavenge
-		}
-		if m.IsScavenge {
-			bits |= mutFlagIsScavenge
-		}
-		if m.ExpectedExpiresAtMS != 0 {
-			bits |= mutFlagHasExpectedExpiry
-		}
-		if m.HasExpectedLeaseVersion {
-			bits |= mutFlagHasExpectedLeaseVersion
-		}
-		dst = append(dst, bits)
-		if m.HasPointer {
-			m.Pointer.encodeCanonical(&ptrBuf)
-			dst = append(dst, ptrBuf[:]...)
-		}
-		if m.HasFlags {
-			dst = binary.LittleEndian.AppendUint16(dst, m.Flags)
-		}
-		if m.ReplacePayload {
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Payload)))
-			dst = append(dst, m.Payload...)
-		}
-		if m.ExpectedExpiresAtMS != 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(m.ExpectedExpiresAtMS))
-		}
-		if m.HasExpectedLeaseVersion {
-			dst = binary.LittleEndian.AppendUint32(dst, m.ExpectedLeaseVersion)
-		}
-	case OpRequeueV2:
 		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
@@ -769,13 +710,8 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 8
 		return off, true
 
-	case OpRequeue, OpRequeueV2:
-		isV2 := m.Op == OpRequeueV2
-		m.Op = OpRequeue
-		fixed := 8 + 8 + 8 + 8 + 1
-		if isV2 {
-			fixed = 8 + 8 + 8 + 8 + 2
-		}
+	case OpRequeue:
+		const fixed = 8 + 8 + 8 + 8 + 2
 		if len(p)-off < fixed {
 			return 0, false
 		}
@@ -790,17 +726,11 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 8
 		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
 		off += 8
-		var bits uint16
-		if isV2 {
-			bits = binary.LittleEndian.Uint16(p[off:])
-			off += 2
-			const allowedRequeueV2Bits = uint16(mutFlagHasPointer|mutFlagHasFlags|mutFlagReplacePayload|mutFlagProvisionalExpiry|mutFlagConfirmedScavenge|mutFlagIsScavenge|mutFlagHasExpectedExpiry|mutFlagHasExpectedLeaseVersion) | mutFlagRequeueHasAttempt
-			if bits&^allowedRequeueV2Bits != 0 {
-				return 0, false
-			}
-		} else {
-			bits = uint16(p[off])
-			off++
+		bits := binary.LittleEndian.Uint16(p[off:])
+		off += 2
+		const allowedRequeueBits = uint16(mutFlagHasPointer|mutFlagHasFlags|mutFlagReplacePayload|mutFlagProvisionalExpiry|mutFlagConfirmedScavenge|mutFlagIsScavenge|mutFlagHasExpectedExpiry|mutFlagHasExpectedLeaseVersion) | mutFlagRequeueHasAttempt
+		if bits&^allowedRequeueBits != 0 {
+			return 0, false
 		}
 		m.HasPointer = bits&uint16(mutFlagHasPointer) != 0
 		m.HasFlags = bits&uint16(mutFlagHasFlags) != 0
@@ -810,7 +740,7 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		m.IsScavenge = bits&uint16(mutFlagIsScavenge) != 0
 		hasExpectedExpiry := bits&uint16(mutFlagHasExpectedExpiry) != 0
 		m.HasExpectedLeaseVersion = bits&uint16(mutFlagHasExpectedLeaseVersion) != 0
-		m.HasAttempt = isV2 && bits&mutFlagRequeueHasAttempt != 0
+		m.HasAttempt = bits&mutFlagRequeueHasAttempt != 0
 		if m.HasPointer {
 			if len(p)-off < pointerKeyWireLen {
 				return 0, false
