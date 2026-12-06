@@ -8,9 +8,16 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
+
+func isFollowerClosedErr(err error) bool {
+	return errors.Is(err, engine.ErrEngineClosed) ||
+		errors.Is(err, stqueue.ErrClosed) ||
+		errors.Is(err, ErrReplicaClosed)
+}
 
 // followerStore is the minimal replication apply interface shared by
 // *engine.Engine and *IdemStore.
@@ -1093,6 +1100,19 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		commitLSN := f.commitLimitLocked(batch)
 		if f.store != nil && commitLSN > f.appliedLSN {
 			if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
+				if isFollowerClosedErr(err) {
+					return ReplAckMsg{
+						ShardID:    f.shardID,
+						Epoch:      f.epoch,
+						Term:       f.term,
+						OK:         false,
+						LastTerm:   f.lastTerm,
+						DurableLSN: f.durableLSN,
+						AppliedLSN: f.appliedLSN,
+						PrefixHash: f.prefixHash,
+						ErrMsg:     err.Error(),
+					}
+				}
 				f.applyDiverged = true
 				f.needsCatchup = true
 				return ReplAckMsg{
@@ -1220,6 +1240,19 @@ func (f *Follower) HandleBatch(batch ReplBatchMsg) ReplAckMsg {
 		commitLSN := f.commitLimitLocked(batch)
 		if f.store != nil && commitLSN > f.appliedLSN {
 			if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
+				if isFollowerClosedErr(err) {
+					return ReplAckMsg{
+						ShardID:    f.shardID,
+						Epoch:      f.epoch,
+						Term:       f.term,
+						OK:         false,
+						LastTerm:   f.lastTerm,
+						DurableLSN: f.durableLSN,
+						AppliedLSN: f.appliedLSN,
+						PrefixHash: f.prefixHash,
+						ErrMsg:     err.Error(),
+					}
+				}
 				f.applyDiverged = true
 				f.needsCatchup = true
 				return ReplAckMsg{

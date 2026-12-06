@@ -1,11 +1,14 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -41,6 +44,10 @@ const (
 	// DefaultClaimWorkLimit is the default node-wide concurrent ClaimWork
 	// long-poll admission limit (D8).
 	DefaultClaimWorkLimit = 512
+
+	queueLoopConcurrency    = 8
+	queueLeaderShardTimeout = 2 * time.Second
+	queueMaintShardTimeout  = 10 * time.Second
 )
 
 // ValidateQueueColdIndexMemTableBytes verifies that memTableBytes is either 0
@@ -171,6 +178,13 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS, _ sys.FileStore, ms *mounted
 		isPebble bool
 	)
 	if useMemColdIdx {
+		if !n.cfg.QueueUseMemCold && n.cfg.DataDir != "" {
+			slog.Warn("cluster: queue shard mounted with in-memory cold index alongside on-disk cold store; cold index will not persist across restarts",
+				"node_id", n.cfg.NodeID,
+				"shard_id", sr.ShardID,
+				"data_dir", n.cfg.DataDir,
+			)
+		}
 		coldIdx = stqueue.NewMemColdIndex()
 	} else {
 		pfs := n.cfg.QueuePebbleFS
@@ -370,55 +384,76 @@ func (n *Node) queueLeaderLoop(ctx context.Context) {
 
 func (n *Node) runQueueLeaderPass(ctx context.Context) {
 	shards := n.mountedQueueShards()
+	if len(shards) == 0 {
+		return
+	}
+	sem := make(chan struct{}, min(queueLoopConcurrency, len(shards)))
+	var wg sync.WaitGroup
 	for _, ms := range shards {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
-			continue
-		}
-		nowMS := n.clock.NowMS()
-		err := ms.queue.WithTable(func(tbl *stqueue.Table) error {
-			if _, pErr := tbl.PromoteDue(ctx, nowMS); pErr != nil && !isIgnorableQueueLoopErr(pErr) {
-				slog.Warn("cluster: queue PromoteDue failed",
-					"node_id", n.cfg.NodeID,
-					"shard_id", ms.shardID,
-					"err", pErr,
-				)
+		wg.Add(1)
+		go func(ms *mountedShard) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
 			}
-			if ctx.Err() != nil || ms.queue.IsFenced() {
+			if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
+				return
+			}
+			shardCtx, cancel := context.WithTimeout(ctx, queueLeaderShardTimeout)
+			defer cancel()
+			nowMS := ms.queue.EffectiveNowMS(n.clock.NowMS())
+			err := ms.queue.WithTable(func(tbl *stqueue.Table) error {
+				if _, pErr := tbl.PromoteDue(shardCtx, nowMS); pErr != nil && !isIgnorableQueueLoopErr(pErr) {
+					slog.Warn("cluster: queue PromoteDue failed",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"err", pErr,
+					)
+				}
+				if shardCtx.Err() != nil || ms.queue.IsFenced() {
+					return nil
+				}
+				if _, uErr := tbl.UnparkExpired(shardCtx, nowMS); uErr != nil && !isIgnorableQueueLoopErr(uErr) {
+					slog.Warn("cluster: queue UnparkExpired failed",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"err", uErr,
+					)
+				}
+				if shardCtx.Err() != nil || ms.queue.IsFenced() {
+					return nil
+				}
+				if _, sErr := tbl.Scavenge(shardCtx, stqueue.ScavengeReq{}); sErr != nil && !isIgnorableQueueLoopErr(sErr) {
+					slog.Warn("cluster: queue Scavenge failed",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"err", sErr,
+					)
+				}
 				return nil
-			}
-			if _, uErr := tbl.UnparkExpired(ctx, nowMS); uErr != nil && !isIgnorableQueueLoopErr(uErr) {
-				slog.Warn("cluster: queue UnparkExpired failed",
+			})
+			if err != nil && !isIgnorableQueueLoopErr(err) {
+				slog.Warn("cluster: queue leader pass failed",
 					"node_id", n.cfg.NodeID,
 					"shard_id", ms.shardID,
-					"err", uErr,
+					"err", err,
 				)
 			}
-			if ctx.Err() != nil || ms.queue.IsFenced() {
-				return nil
+			if hub := ms.queue.ReadyHub(); hub != nil {
+				hub.ReleaseExpiredDeferrals(nowMS)
 			}
-			if _, sErr := tbl.Scavenge(ctx, stqueue.ScavengeReq{}); sErr != nil && !isIgnorableQueueLoopErr(sErr) {
-				slog.Warn("cluster: queue Scavenge failed",
-					"node_id", n.cfg.NodeID,
-					"shard_id", ms.shardID,
-					"err", sErr,
-				)
+			if replay := ms.queue.ClaimWorkReplay(); replay != nil {
+				replay.PruneExpired(nowMS)
 			}
-			return nil
-		})
-		if err != nil && !isIgnorableQueueLoopErr(err) {
-			slog.Warn("cluster: queue leader pass failed",
-				"node_id", n.cfg.NodeID,
-				"shard_id", ms.shardID,
-				"err", err,
-			)
-		}
-		if hub := ms.queue.ReadyHub(); hub != nil {
-			hub.ReleaseExpiredDeferrals(nowMS)
-		}
+		}(ms)
 	}
+	wg.Wait()
 }
 
 // queueMaintLoop periodically runs bounded cold-storage maintenance
@@ -466,21 +501,43 @@ func (n *Node) queueMaintLoop(ctx context.Context) {
 
 func (n *Node) runQueueMaintPass(ctx context.Context) {
 	shards := n.mountedQueueShards()
+	if len(shards) == 0 {
+		return
+	}
+	sem := make(chan struct{}, min(queueLoopConcurrency, len(shards)))
+	var wg sync.WaitGroup
 	for _, ms := range shards {
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if ms.queue == nil || ms.queue.NeedsCatchup() {
 			continue
 		}
-		if _, err := ms.queue.MaintainCold(ctx, n.clock.NowMS()); err != nil && !isIgnorableQueueLoopErr(err) {
-			slog.Warn("cluster: queue MaintainCold failed",
-				"node_id", n.cfg.NodeID,
-				"shard_id", ms.shardID,
-				"err", err,
-			)
-		}
+		wg.Add(1)
+		go func(ms *mountedShard) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if ms.queue == nil || ms.queue.NeedsCatchup() {
+				return
+			}
+			shardCtx, cancel := context.WithTimeout(ctx, queueMaintShardTimeout)
+			defer cancel()
+			nowMS := ms.queue.EffectiveNowMS(n.clock.NowMS())
+			if _, err := ms.queue.MaintainCold(shardCtx, nowMS); err != nil && !isIgnorableQueueLoopErr(err) {
+				slog.Warn("cluster: queue MaintainCold failed",
+					"node_id", n.cfg.NodeID,
+					"shard_id", ms.shardID,
+					"err", err,
+				)
+			}
+		}(ms)
 	}
+	wg.Wait()
 }
 
 // --- Queue Client RPC Validation & Dispatch (128..191) ---
@@ -843,6 +900,22 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			Err:  EncodeWireError(err),
 			Resp: res,
 		})
+		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+			// ClaimBatch already bounds claimed batches at overlayMaxPayload/2
+			// (16 MiB < 32 MiB MaxQueueBulkResponseBytes < 40 MiB
+			// tcp.MaxBulkFrameBytes). Guard defensively so an oversized wire
+			// response never triggers a post-commit tcp.ErrFrameTooLarge.
+			slog.Warn("cluster: QueueClaimWork response exceeded MaxQueueBulkResponseBytes",
+				"node_id", n.cfg.NodeID,
+				"shard_id", req.Header.ShardID,
+				"encoded_bytes", len(b),
+				"max_bytes", queueBulkResponseMaxBytes(),
+			)
+			b, encErr = EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+				Err: EncodeWireError(fmt.Errorf("cluster: QueueClaimWork response size %d exceeds max bulk response size %d: %w",
+					len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)),
+			})
+		}
 		return msgID, b, encErr
 
 	case MsgQueueCommitLease:
@@ -1003,6 +1076,11 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
+		var zeroScope [16]byte
+		if req.Req.Pointer == nil && req.Req.GroupScope == zeroScope {
+			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(stqueue.ErrInvalidArg)})
+			return msgID, b, encErr
+		}
 		ms, _, err := n.validateQueueShardByGroup(req.Header, wakeGroupScope(req.Req), true)
 		if err != nil {
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
@@ -1071,6 +1149,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		if err = recheckRead(ms, err); err != nil {
 			res = stqueue.ItemsByGroupResp{}
 		} else {
+			res.Items = filterItemsByGroupCursor(res.Items, req.HasAfterCursor, req.AfterItemIDHash)
 			res.Items, truncated = truncateItemsByGroup(res.Items, queueBulkResponseMaxBytes())
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1157,6 +1236,8 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		})
 		if err = recheckRead(ms, err); err != nil {
 			snap = stqueue.TopKSnapshot{}
+		} else {
+			boundTelemetrySnapshot(&snap, queueBulkResponseMaxBytes())
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{
@@ -1183,6 +1264,8 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		})
 		if err = recheckRead(ms, err); err != nil {
 			snap = stqueue.ClientDeathSnapshot{}
+		} else {
+			boundClientDeathSnapshot(&snap, queueBulkResponseMaxBytes())
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{
@@ -1213,6 +1296,8 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		if err = recheckRead(ms, err); err != nil {
 			ins = stqueue.BucketInspection{}
 			found = false
+		} else if found {
+			boundBucketInspection(&ins, queueBulkResponseMaxBytes())
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{
@@ -1484,6 +1569,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		if err = recheckRead(ms, err); err != nil {
 			ptrs = nil
 		} else {
+			ptrs = filterListPointersCursor(ptrs, req.HasAfterCursor, req.AfterPointerHash)
 			ptrs, truncated = truncateListPointers(ptrs, queueBulkResponseMaxBytes())
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1514,6 +1600,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		if err = recheckRead(ms, err); err != nil {
 			events = nil
 		} else {
+			events = filterReadyPointersCursor(events, req.HasAfterCursor, req.AfterPointerHash)
 			events, truncated = truncateReadyPointers(events, queueBulkResponseMaxBytes())
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1598,6 +1685,60 @@ func truncateReadyPointers(events []stqueue.ReadyEvent, maxBytes int) ([]stqueue
 	return events, false
 }
 
+func filterListPointersCursor(ptrs []stqueue.PointerSummary, hasCursor bool, afterHash [16]byte) []stqueue.PointerSummary {
+	if len(ptrs) == 0 {
+		return ptrs
+	}
+	slices.SortFunc(ptrs, func(a, b stqueue.PointerSummary) int {
+		ha := a.Pointer.PointerHash()
+		hb := b.Pointer.PointerHash()
+		return bytes.Compare(ha[:], hb[:])
+	})
+	if !hasCursor {
+		return ptrs
+	}
+	idx := sort.Search(len(ptrs), func(i int) bool {
+		h := ptrs[i].Pointer.PointerHash()
+		return bytes.Compare(h[:], afterHash[:]) > 0
+	})
+	return ptrs[idx:]
+}
+
+func filterReadyPointersCursor(events []stqueue.ReadyEvent, hasCursor bool, afterHash [16]byte) []stqueue.ReadyEvent {
+	if len(events) == 0 {
+		return events
+	}
+	slices.SortFunc(events, func(a, b stqueue.ReadyEvent) int {
+		ha := a.Pointer.PointerHash()
+		hb := b.Pointer.PointerHash()
+		return bytes.Compare(ha[:], hb[:])
+	})
+	if !hasCursor {
+		return events
+	}
+	idx := sort.Search(len(events), func(i int) bool {
+		h := events[i].Pointer.PointerHash()
+		return bytes.Compare(h[:], afterHash[:]) > 0
+	})
+	return events[idx:]
+}
+
+func filterItemsByGroupCursor(items []stqueue.GroupJobSummary, hasCursor bool, afterKey stqueue.ItemKey) []stqueue.GroupJobSummary {
+	if len(items) == 0 {
+		return items
+	}
+	slices.SortFunc(items, func(a, b stqueue.GroupJobSummary) int {
+		return bytes.Compare(a.ItemIDHash[:], b.ItemIDHash[:])
+	})
+	if !hasCursor {
+		return items
+	}
+	idx := sort.Search(len(items), func(i int) bool {
+		return bytes.Compare(items[i].ItemIDHash[:], afterKey[:]) > 0
+	})
+	return items[idx:]
+}
+
 func truncateItemsByGroup(items []stqueue.GroupJobSummary, maxBytes int) ([]stqueue.GroupJobSummary, bool) {
 	if len(items) <= 1 {
 		return items, false
@@ -1610,4 +1751,144 @@ func truncateItemsByGroup(items []stqueue.GroupJobSummary, maxBytes int) ([]stqu
 		total += queueGroupJobSummaryWireSize
 	}
 	return items, false
+}
+
+func trimTopKeySliceToBudget(entries []stqueue.TopKeyEntry, budget int) ([]stqueue.TopKeyEntry, int) {
+	if len(entries) == 0 || budget <= 4 {
+		return nil, 4
+	}
+	used := 4
+	for i := range entries {
+		sz := queueTopKeyEntryMinWireSize + len(entries[i].KeySample)
+		if used+sz > budget {
+			return entries[:i], used
+		}
+		used += sz
+	}
+	return entries, used
+}
+
+func trimBucketRankingSliceToBudget(entries []stqueue.BucketRankingEntry, budget int) ([]stqueue.BucketRankingEntry, int) {
+	if len(entries) == 0 || budget <= 4 {
+		return nil, 4
+	}
+	used := 4
+	for i := range entries {
+		sz, err := bucketRankingEntryWireSize(&entries[i])
+		if err != nil || used+sz > budget {
+			return entries[:i], used
+		}
+		used += sz
+	}
+	return entries, used
+}
+
+func boundBucketInspection(ins *stqueue.BucketInspection, maxBytes int) {
+	if ins == nil || maxBytes <= 0 {
+		return
+	}
+	// WireError(2) + Found(1) + BucketRankingEntry + Priority(2) + Paused(1)
+	fixed := 2 + 1 + queueBucketRankingMinWireSize - 4 + len(ins.BurndownSource) + 2 + 1
+	budget := maxBytes - fixed
+	if budget < 4 {
+		ins.TopKeys = nil
+		return
+	}
+	ins.TopKeys, _ = trimTopKeySliceToBudget(ins.TopKeys, budget)
+}
+
+func boundClientDeathSnapshot(snap *stqueue.ClientDeathSnapshot, maxBytes int) {
+	if snap == nil || maxBytes <= 0 {
+		return
+	}
+	// Reserve header (WireError(2) + 4 slice counts = 18 bytes).
+	rem := maxBytes - 2
+	if rem < 16 {
+		snap.TopDeadClients = nil
+		snap.TopProvisionalDeathClients = nil
+		snap.TopZombieClients = nil
+		snap.Clients = nil
+		return
+	}
+	var used int
+	snap.TopDeadClients, used = trimTopKeySliceToBudget(snap.TopDeadClients, max(rem/4, 4))
+	rem -= used
+	snap.TopProvisionalDeathClients, used = trimTopKeySliceToBudget(snap.TopProvisionalDeathClients, max(rem/3, 4))
+	rem -= used
+	snap.TopZombieClients, used = trimTopKeySliceToBudget(snap.TopZombieClients, max(rem/2, 4))
+	rem -= used
+	if rem <= 4 {
+		snap.Clients = nil
+		return
+	}
+	used = 4
+	for i := range snap.Clients {
+		sz := queueClientDeathEntryMinWireSize + len(snap.Clients[i].ClientID)
+		if used+sz > rem {
+			snap.Clients = snap.Clients[:i]
+			return
+		}
+		used += sz
+	}
+}
+
+func boundTelemetrySnapshot(s *stqueue.TopKSnapshot, maxBytes int) {
+	if s == nil || maxBytes <= 0 {
+		return
+	}
+	// Fixed header size of QueueTelemetrySnapshotResp (WireError(2) + fixed scalars + HLL + histograms + 10 slice counts).
+	fixed := 2 + 8 + stqueue.HLLRegisters + 8*5 + 5*16*8 + 10*4
+	if maxBytes <= fixed {
+		s.TopAccounts = nil
+		s.TopEnvs = nil
+		s.TopFunctions = nil
+		s.TopHotKeys = nil
+		s.TopDeadClients = nil
+		s.TopBucketsByDepth = nil
+		s.TopBucketsByCardinality = nil
+		s.TopBucketsByBurndown = nil
+		s.EnvLittlesLaw = nil
+		s.FunctionLittlesLaw = nil
+		return
+	}
+	rem := maxBytes - fixed
+
+	trimFixed := func(n, elemSize int) int {
+		if n <= 0 || elemSize <= 0 || rem <= 0 {
+			return 0
+		}
+		maxN := rem / elemSize
+		if n > maxN {
+			n = maxN
+		}
+		rem -= n * elemSize
+		return n
+	}
+
+	s.TopAccounts = s.TopAccounts[:trimFixed(len(s.TopAccounts), queueAccountTrafficWireSize)]
+	s.TopEnvs = s.TopEnvs[:trimFixed(len(s.TopEnvs), queueEnvTrafficWireSize)]
+	s.TopFunctions = s.TopFunctions[:trimFixed(len(s.TopFunctions), queueFunctionTrafficWireSize)]
+	s.TopHotKeys = s.TopHotKeys[:trimFixed(len(s.TopHotKeys), queueHotKeyTrafficWireSize)]
+
+	usedClients := 0
+	for i := range s.TopDeadClients {
+		sz := queueClientTrafficMinWireSize + len(s.TopDeadClients[i].ClientID)
+		if usedClients+sz > rem {
+			s.TopDeadClients = s.TopDeadClients[:i]
+			break
+		}
+		usedClients += sz
+	}
+	rem -= usedClients
+
+	var used int
+	s.TopBucketsByDepth, used = trimBucketRankingSliceToBudget(s.TopBucketsByDepth, rem+4)
+	rem -= max(used-4, 0)
+	s.TopBucketsByCardinality, used = trimBucketRankingSliceToBudget(s.TopBucketsByCardinality, rem+4)
+	rem -= max(used-4, 0)
+	s.TopBucketsByBurndown, used = trimBucketRankingSliceToBudget(s.TopBucketsByBurndown, rem+4)
+	rem -= max(used-4, 0)
+
+	s.EnvLittlesLaw = s.EnvLittlesLaw[:trimFixed(len(s.EnvLittlesLaw), queueLittlesLawWireSize)]
+	s.FunctionLittlesLaw = s.FunctionLittlesLaw[:trimFixed(len(s.FunctionLittlesLaw), queueLittlesLawWireSize)]
 }

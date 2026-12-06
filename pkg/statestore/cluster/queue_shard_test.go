@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
@@ -836,4 +838,180 @@ func TestQueueShardFollowerArenaFullRecoveryThroughFollower(t *testing.T) {
 		return opErr
 	}))
 	require.Equal(t, int64(totalItems+1), qs.Table().Stats().BacklogSize)
+}
+
+func TestQueueShardResyncSerializationLegacyPinCloseAndFollowerClosedNoLatch(t *testing.T) {
+	ctx := context.Background()
+	clk := sys.NewRealClock()
+	const shardID uint32 = 91
+
+	walFS := sim.NewSimFS(sim.NewRand(9101))
+	coldFS := sim.NewSimFS(sim.NewRand(9102))
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer wc.Close()
+
+	cold, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: false})
+	require.NoError(t, err)
+
+	qs, err := OpenQueueShard(QueueShardConfig{
+		ShardID:        shardID,
+		Clock:          clk,
+		WALCoord:       wc,
+		WAL:            w,
+		ColdStore:      cold,
+		ColdIndex:      stqueue.NewMemColdIndex(),
+		StartFenced:    true,
+		CommitTracking: true,
+		DeferApply:     true,
+	})
+	require.NoError(t, err)
+
+	// 1. Rapid concurrent Fence/Unfence/UnfenceFollower flapping must never
+	// leave ReadyHub stuck resyncing or spawn unbounded resync goroutines (A-P1-7 / H2).
+	var flapWG sync.WaitGroup
+	for g := range 4 {
+		flapWG.Add(1)
+		go func(worker int) {
+			defer flapWG.Done()
+			for i := uint64(1); i <= 40; i++ {
+				term := uint64(worker)*1000 + i*2
+				qs.Unfence(term)
+				if i%4 == 0 {
+					qs.UnfenceFollower(term + 1)
+				} else {
+					_, _, _, _ = qs.Fence()
+				}
+			}
+		}(g)
+	}
+	flapWG.Wait()
+
+	// Settle unfenced and assert ReadyHub NEVER gets stuck resyncing.
+	qs.Unfence(9999)
+	queueWaitUntil(t, 3*time.Second, nil, func() bool {
+		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+	}, "ReadyHub resync completion after concurrent Fence/Unfence flapping")
+
+	// Settle fenced and assert ReadyHub clears resyncing immediately.
+	_, _, _, fErr := qs.Fence()
+	require.NoError(t, fErr)
+	require.False(t, qs.ReadyHub().IsResyncing(), "ReadyHub must not be stuck resyncing after Fence")
+
+	// Unfence once cleanly again before snapshot pin test, and commit one
+	// barrier record so the pinned snapshot has non-zero LSN.
+	qs.Unfence(10000)
+	queueWaitUntil(t, 3*time.Second, nil, func() bool {
+		return !qs.ReadyHub().IsResyncing()
+	}, "ReadyHub resync completion after clean Unfence")
+	barrierLSN, bErr := qs.AppendTermBarrier(10000)
+	require.NoError(t, bErr)
+	qs.SetCommittedLSN(barrierLSN)
+	require.NoError(t, qs.FlushPendingReplicatedContext(ctx))
+
+	// 2. PinSnapshot via legacy API without calling unpin; Close() MUST invoke
+	// all remaining legacy pin unpin callbacks (C-P1-8).
+	require.NoError(t, qs.FlushForSnapshot(ctx, barrierLSN, 0))
+	_, _, _, pinErr := qs.PinSnapshot(barrierLSN)
+	require.NoError(t, pinErr)
+	require.NotZero(t, qs.MinActiveSnapLSN())
+
+	// 3. S-P1-3: Follower.HandleBatch on a closed QueueShard must NOT latch
+	// applyDiverged or needsCatchup on heartbeat/overlap ApplyReplicatedWithCommit(nil, commitLSN).
+	f := NewFollower(shardID, qs, clk)
+	f.mu.Lock()
+	f.term = 100
+	f.durableLSN = 5
+	f.appliedLSN = 1
+	f.mu.Unlock()
+
+	require.NoError(t, qs.Close())
+	require.Zero(t, qs.MinActiveSnapLSN(), "Close must invoke remaining legacy snapshot unpin callbacks")
+
+	hbAck := f.HandleBatch(ReplBatchMsg{
+		ShardID:            shardID,
+		Epoch:              1,
+		Term:               100,
+		PrevLSN:            5,
+		LeaderCommittedLSN: 5,
+	})
+	require.False(t, hbAck.OK)
+	require.False(t, hbAck.NeedCatchup, "closed store error on heartbeat must not set NeedCatchup")
+	require.False(t, f.NeedsCatchup(), "closed store error must not latch Follower.needsCatchup")
+	require.False(t, f.atomicApplyDiverged.Load(), "closed store error must not latch Follower.applyDiverged")
+}
+
+func TestQueueShardUnfenceClearsClaimReplayCache(t *testing.T) {
+	clk := sys.NewRealClock()
+	const shardID uint32 = 92
+
+	walFS := sim.NewSimFS(sim.NewRand(9201))
+	coldFS := sim.NewSimFS(sim.NewRand(9202))
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	defer wc.Close()
+
+	cold, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: false})
+	require.NoError(t, err)
+
+	qs, err := OpenQueueShard(QueueShardConfig{
+		ShardID:        shardID,
+		Clock:          clk,
+		WALCoord:       wc,
+		WAL:            w,
+		ColdStore:      cold,
+		ColdIndex:      stqueue.NewMemColdIndex(),
+		StartFenced:    false,
+		CommitTracking: true,
+		DeferApply:     true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = qs.Close() }()
+
+	nonce := stqueue.ClaimWorkNonceKey{
+		OwnerID: testBytes16(0xA5),
+		Seq:     77,
+	}
+	nowMS := clk.NowMS()
+	staleResp := stqueue.ClaimWorkResp{
+		Items: []stqueue.ClaimedItem{
+			{
+				ItemID:           []byte("stale-replayed-item"),
+				ItemIDHash:       stqueue.HashItemID([]byte("stale-replayed-item")),
+				LeaseToken:       (uint64(shardID) << 44) | 1,
+				LeaseExpiresAtMS: nowMS + 60_000,
+			},
+		},
+	}
+
+	// Fence clears existing entries.
+	qs.ClaimWorkReplay().Record(nonce, staleResp, nowMS+60_000, nowMS)
+	require.Equal(t, 1, qs.ClaimWorkReplay().Len())
+	_, _, _, err = qs.Fence()
+	require.NoError(t, err)
+	require.Equal(t, 0, qs.ClaimWorkReplay().Len())
+
+	// Simulate an in-flight ClaimWork racing right after Fence() cleared the
+	// cache and recording a stale entry while the shard is fenced.
+	qs.ClaimWorkReplay().Record(nonce, staleResp, nowMS+60_000, nowMS)
+	require.Equal(t, 1, qs.ClaimWorkReplay().Len())
+
+	// Unfence for the next term MUST clear the replay cache before allowing
+	// primary writes/ClaimWork so no stale entry survives into the new term.
+	qs.Unfence(2)
+	require.Equal(t, 0, qs.ClaimWorkReplay().Len(), "Unfence must clear claimReplay cache before new term begins")
+	_, found := qs.ClaimWorkReplay().Lookup(nonce, nowMS)
+	require.False(t, found, "stale replay entry must not survive Unfence into next term")
+
+	queueWaitUntil(t, 3*time.Second, nil, func() bool {
+		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+	}, "ReadyHub resync completion after Unfence")
 }

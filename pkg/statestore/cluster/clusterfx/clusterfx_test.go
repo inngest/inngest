@@ -677,6 +677,7 @@ func TestRaftRejectsPlaintextAndNonMTLS(t *testing.T) {
 		BindAddr:   "127.0.0.1:0",
 		RaftAddr:   "127.0.0.1:0",
 		DataDir:    t.TempDir(),
+		ShardCount: 1,
 		KeyTTL:     24 * time.Hour,
 		ClaimTTL:   24 * time.Hour,
 		ServerTLS:  oneWayServerTLS,

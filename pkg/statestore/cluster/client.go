@@ -21,9 +21,11 @@ import (
 )
 
 const (
-	defaultClientMaxRetries   = 5
-	defaultClientRetryBackoff = 20 * time.Millisecond
-	maxClientRetryBackoff     = 250 * time.Millisecond
+	defaultClientMaxRetries         = 12
+	defaultClientRetryBackoff       = 20 * time.Millisecond
+	maxClientRetryBackoff           = 250 * time.Millisecond
+	defaultIdempotentAttemptTimeout = 5 * time.Second
+	defaultRefreshCandidateTimeout  = 2 * time.Second
 )
 
 var (
@@ -74,6 +76,7 @@ type Client struct {
 	leaderAddr string
 
 	claimWorkSeq   atomic.Uint64
+	controlVersion atomic.Uint64
 	defaultOwnerID [16]byte
 }
 
@@ -169,7 +172,9 @@ func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		respID, respBytes, err := c.transport.Call(ctx, addr, MsgGetTableReq, reqBytes)
+		candCtx, candCancel := context.WithTimeout(ctx, defaultRefreshCandidateTimeout)
+		respID, respBytes, err := c.transport.Call(candCtx, addr, MsgGetTableReq, reqBytes)
+		candCancel()
 		if err != nil {
 			lastErr = err
 			continue
@@ -388,6 +393,19 @@ func (c *Client) routeAndCallWithPolicy(
 	idempotent bool,
 	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
 ) ([]byte, error) {
+	return c.routeAndCallWithAttemptTimeout(ctx, route, msgID, buildPayload, forceBulk, idempotent, nil, decodeErr)
+}
+
+func (c *Client) routeAndCallWithAttemptTimeout(
+	ctx context.Context,
+	route func(tbl *Table) (ShardRow, bool),
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	attemptTimeoutFn func() time.Duration,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) ([]byte, error) {
 	backoff := c.retryBackoff
 	var (
 		hintAddr string
@@ -472,23 +490,60 @@ func (c *Client) routeAndCallWithPolicy(
 			// lane post-commit.
 			callBulk = true
 		}
-		respID, respBytes, rpcErr := c.callNode(ctx, targetAddr, msgID, payload, callBulk, idempotent)
+
+		callCtx := ctx
+		var cancelAttempt context.CancelFunc
+		var perAttemptTimeout time.Duration
+		if attemptTimeoutFn != nil {
+			perAttemptTimeout = attemptTimeoutFn()
+		} else if idempotent && msgID != MsgQueueClaimWork && c.maxRetries > 1 {
+			perAttemptTimeout = defaultIdempotentAttemptTimeout
+		}
+		if perAttemptTimeout > 0 {
+			callCtx, cancelAttempt = context.WithTimeout(ctx, perAttemptTimeout)
+		}
+		respID, respBytes, rpcErr := c.callNode(callCtx, targetAddr, msgID, payload, callBulk, idempotent)
+		var attemptCause error
+		if cancelAttempt != nil {
+			if callCtx.Err() != nil && ctx.Err() == nil {
+				attemptCause = callCtx.Err()
+			}
+			cancelAttempt()
+		}
 		*bp = payload[:0]
 		releaseBinBuf(bp)
 		if rpcErr != nil {
 			if ctx.Err() != nil {
+				if !idempotent && !isPreSendDialError(rpcErr) {
+					causeErr := rpcErr
+					if !errors.Is(causeErr, ctx.Err()) {
+						causeErr = fmt.Errorf("%w: %w", ctx.Err(), rpcErr)
+					}
+					if !errors.Is(causeErr, engine.ErrMutationOutcomeUnknown) {
+						return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, causeErr)
+					}
+					return nil, causeErr
+				}
 				return nil, ctx.Err()
+			}
+			// Non-idempotent mutations (e.g. Create, IncrementMetadataSize,
+			// ClaimFinalization, Inbox writes, QueueEnqueue, etc.) may only
+			// retry on pre-send dial failures where no request bytes were
+			// transmitted; never retry on ambiguous post-send transport errors
+			// (including tcp.ErrClosed, tcp.ErrFrameTooLarge on response, or
+			// RemoteError) where the server may have already committed the
+			// mutation.
+			if !idempotent && !isPreSendDialError(rpcErr) {
+				if !errors.Is(rpcErr, engine.ErrMutationOutcomeUnknown) {
+					return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, rpcErr)
+				}
+				return nil, rpcErr
 			}
 			if isFatalTransportError(rpcErr) {
 				return nil, rpcErr
 			}
-			// Non-idempotent mutations (e.g. Create, IncrementMetadataSize,
-			// ClaimFinalization, Inbox writes) may only retry on pre-send dial
-			// failures where no request bytes were transmitted; never retry on
-			// ambiguous post-send transport errors where the server may have
-			// already committed the mutation.
-			if !idempotent && !isPreSendDialError(rpcErr) {
-				return nil, rpcErr
+			if attemptCause != nil && errors.Is(attemptCause, context.DeadlineExceeded) {
+				rpcErr = attemptCause
 			}
 			lastErr = rpcErr
 			_, _ = c.RefreshTable(ctx)

@@ -3901,3 +3901,74 @@ func TestKVShardFinishWithReplicationHookAcrossTruncate(t *testing.T) {
 		})
 	}
 }
+
+func TestKVShardOverlayFullCommitDeadlockBreaksAndDrains(t *testing.T) {
+	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		k1 := kvTestKey(t, kvstore.KindValue, "ov_deadlock", "k1")
+		k2 := kvTestKey(t, kvstore.KindValue, "ov_deadlock", "k2")
+		k3 := kvTestKey(t, kvstore.KindValue, "ov_deadlock", "k3")
+		k4 := kvTestKey(t, kvstore.KindValue, "ov_deadlock", "k4")
+
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+			for _, k := range []kvstore.Key{k1, k2, k3, k4} {
+				_, err := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: bytes.Repeat([]byte("d"), 1500)})
+				require.NoError(t, err)
+			}
+		})
+		require.Len(t, recs, 4)
+
+		var pressureHits atomic.Int64
+		hf := newKVBackendHarness(t, kind, 8391)
+		f, fCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(8390)), hf.newBackend(t), func(c *KVShardConfig) {
+			c.CommitTracking = true
+			c.DeferEngineApply = true
+			c.OverlayBytes = 5 << 10
+			c.OnOverlayPressure = func() { pressureHits.Add(1) }
+		})
+		defer func() {
+			_ = f.Close()
+			_ = fCoord.Close()
+		}()
+		_, err := f.AppendTermBarrier(1)
+		require.NoError(t, err)
+
+		// Fill follower overlay to 100% with UNCOMMITTED records (leaderCommittedLSN = 0).
+		require.NoError(t, f.ApplyReplicatedWithCommit(recs[:1], 0))
+		require.NoError(t, f.ApplyReplicatedWithCommit(recs[1:2], 0))
+		durableBefore := f.DurableLSN()
+		require.Equal(t, recs[1].LSN, durableBefore)
+		require.Zero(t, f.CommittedLSN(), "precondition: overlay filled while uncommitted")
+		require.Zero(t, fCoord.WAL().CommittedLSN(f.ShardID()))
+
+		// Next batch exceeds overlay budget while leaderCommittedLSN advances past
+		// the already-durable WAL prefix. Must return ErrOverlayFull AND still
+		// advance CommittedLSN + WAL.CommittedLSN on the durable prefix so the
+		// commit-persist/applier loop can drain the overlay instead of deadlocking.
+		pressureBefore := pressureHits.Load()
+		err = f.ApplyReplicatedWithCommit(recs[2:3], recs[2].LSN)
+		require.ErrorIs(t, err, kvstore.ErrOverlayFull)
+		require.Equal(t, durableBefore, f.DurableLSN(), "rejected batch must not append to WAL")
+		require.Equal(t, durableBefore, f.CommittedLSN(), "CommittedLSN must advance on already-durable prefix before returning ErrOverlayFull")
+		require.Equal(t, durableBefore, fCoord.WAL().CommittedLSN(f.ShardID()), "WAL.RecordCommittedLSN must record durable prefix commit")
+		require.Greater(t, pressureHits.Load(), pressureBefore, "OnOverlayPressure must fire to wake commit-persist loop")
+
+		// Persist the recorded commit watermark and wake the background applier;
+		// the overlay must drain to 0 without any separate commit-only heartbeat.
+		require.NoError(t, fCoord.WAL().PersistCommittedAll())
+		f.NotifyPersistedCommit()
+		require.Eventually(t, func() bool {
+			return f.Table().OverlayBytes() == 0 && f.EngineAppliedLSN() >= durableBefore
+		}, 3*time.Second, 2*time.Millisecond, "applier must drain committed overlay prefix")
+
+		// Retry the previously rejected batch: must now succeed cleanly.
+		require.NoError(t, f.ApplyReplicatedWithCommit(recs[2:], recs[3].LSN))
+		require.Equal(t, recs[3].LSN, f.DurableLSN())
+		require.Equal(t, recs[3].LSN, f.CommittedLSN())
+
+		_, val, err := f.Table().Get(ctx, k4, nil)
+		require.NoError(t, err)
+		require.Equal(t, bytes.Repeat([]byte("d"), 1500), val)
+	})
+}

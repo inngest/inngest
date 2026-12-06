@@ -191,8 +191,10 @@ type QueueScavengeResp struct {
 }
 
 type QueueItemsByGroupReq struct {
-	Header ClientHeader
-	Req    stqueue.ItemsByGroupReq
+	Header          ClientHeader
+	Req             stqueue.ItemsByGroupReq
+	HasAfterCursor  bool
+	AfterItemIDHash stqueue.ItemKey
 }
 
 type QueueItemsByGroupResp struct {
@@ -334,9 +336,11 @@ type QueueScopeStatsResp struct {
 }
 
 type QueueListPointersReq struct {
-	Header ClientHeader
-	Scope  stqueue.ScopePath
-	Level  uint8
+	Header           ClientHeader
+	Scope            stqueue.ScopePath
+	Level            uint8
+	HasAfterCursor   bool
+	AfterPointerHash [16]byte
 }
 
 type QueueListPointersResp struct {
@@ -346,7 +350,9 @@ type QueueListPointersResp struct {
 }
 
 type QueueReadyPointersReq struct {
-	Header ClientHeader
+	Header           ClientHeader
+	HasAfterCursor   bool
+	AfterPointerHash [16]byte
 }
 
 type QueueReadyPointersResp struct {

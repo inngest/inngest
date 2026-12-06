@@ -71,7 +71,15 @@ type queueLegacyPinKey struct {
 type queueLegacyPin struct {
 	pinID uint64
 	files map[queueLegacyPinKey]struct{}
+	unpin func()
 }
+
+const (
+	queueResyncBaseBackoff = 2 * time.Millisecond
+	queueResyncMaxBackoff  = 50 * time.Millisecond
+)
+
+var errQueueResyncAborted = errors.New("cluster: queue ReadyHub resync aborted")
 
 // QueueShard is a thin cluster adapter over *stqueue.Shard that exposes queue
 // shards through the cluster Replica, Follower, WAL reclamation, and 2-family
@@ -85,13 +93,16 @@ type QueueShard struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// D6 off-actor ReadyHub resync coordination. resyncMu is only held briefly
-	// around checking resyncClosed + resyncWG.Add(1) and never while calling
-	// into stqueue.Shard, stqueue.Table, or ReadyHub.
-	resyncGen    atomic.Uint64
-	resyncMu     sync.Mutex
-	resyncClosed bool
-	resyncWG     sync.WaitGroup
+	// D6 off-actor ReadyHub resync coordination. resyncMu serializes lifecycle
+	// updates to resyncGen, resyncClosed, resyncRunning, and hub.SetResyncing /
+	// hub.SetPriorityResolver without ever being held while calling into
+	// stqueue.Shard, stqueue.Table, or waiting on resyncWG.
+	resyncGen     atomic.Uint64
+	resyncMu      sync.Mutex
+	resyncClosed  bool
+	resyncRunning bool
+	resyncWake    chan struct{}
+	resyncWG      sync.WaitGroup
 
 	// legacyPinMu tracks pins opened via the handle-free PinSnapshot API so
 	// ReadSnapshotChunk can route to ReadSnapshotChunkForPin. Never held while
@@ -180,6 +191,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		claimReplay: stqueue.NewClaimWorkReplayCache(0),
 		ctx:         ctx,
 		cancel:      cancel,
+		resyncWake:  make(chan struct{}, 1),
 	}, nil
 }
 
@@ -357,6 +369,24 @@ func (s *QueueShard) LastCheckpointLSN() uint64 {
 	return s.shard.LastCheckpointLSN()
 }
 
+// EffectiveNowMS returns rawNowMS clamped monotonically at or above the active
+// Table's highest applied WAL timestamp when available, ensuring leader passes
+// and maintenance ticks never regress timestamps after failover onto a lagging
+// host clock.
+func (s *QueueShard) EffectiveNowMS(rawNowMS int64) int64 {
+	if s == nil || s.shard == nil {
+		return rawNowMS
+	}
+	if tbl := s.shard.Table(); tbl != nil {
+		if provider, ok := any(tbl).(interface{ LastAppliedNowMS() int64 }); ok {
+			if appliedNow := provider.LastAppliedNowMS(); appliedNow > rawNowMS {
+				return appliedNow
+			}
+		}
+	}
+	return rawNowMS
+}
+
 // ============================================================================
 // followerStore, commitTrackedStore, contextFlushPendingStore, healthCheckStore
 // ============================================================================
@@ -449,12 +479,52 @@ func (s *QueueShard) UnhealthyError() error {
 // shardStore & WAL reclamation
 // ============================================================================
 
+func (s *QueueShard) signalResyncWakeLocked() {
+	if s.resyncWake == nil {
+		return
+	}
+	select {
+	case s.resyncWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *QueueShard) sleepResyncBackoff(d time.Duration) error {
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	if d <= 0 {
+		return nil
+	}
+	fired := make(chan struct{})
+	timer := s.clock.AfterFunc(d, func() {
+		close(fired)
+	})
+	defer timer.Stop()
+	select {
+	case <-fired:
+		return nil
+	case <-s.resyncWake:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
 // Fence blocks new primary WAL staging, closes FenceCh, wakes commit waiters,
-// drains in-flight WAL staging, flushes the WAL, clears ReadyHub resyncing,
-// wakes parked ReadyHub waiters, and returns the durable (term, lastLSN,
-// prefixHash).
+// drains in-flight WAL staging, flushes the WAL, clears ReadyHub resyncing and
+// priority resolver, wakes parked ReadyHub waiters, and returns the durable
+// (term, lastLSN, prefixHash).
 func (s *QueueShard) Fence() (term, lastLSN, prefixHash uint64, err error) {
-	s.resyncGen.Add(1)
+	s.resyncMu.Lock()
+	gen := s.resyncGen.Add(1)
+	if s.hub != nil {
+		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
+	}
+	s.signalResyncWakeLocked()
+	s.resyncMu.Unlock()
+
 	if s.claimReplay != nil {
 		s.claimReplay.Clear()
 	}
@@ -462,93 +532,195 @@ func (s *QueueShard) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	if s.claimReplay != nil {
 		s.claimReplay.Clear()
 	}
-	if s.hub != nil {
+
+	s.resyncMu.Lock()
+	if s.hub != nil && (s.resyncGen.Load() == gen || s.shard.IsFenced()) {
 		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
 		s.hub.WakeAll()
 	}
+	s.resyncMu.Unlock()
 	return term, lastLSN, prefixHash, mapQueueError(err)
 }
 
 // Unfence sets the replication term, re-enables primary writes, and starts an
 // off-actor atomic ReadyHub resync (D6) without blocking the replica actor.
 func (s *QueueShard) Unfence(newTerm uint64) {
-	gen := s.resyncGen.Add(1)
+	s.resyncMu.Lock()
+	if s.resyncClosed || s.ctx.Err() != nil {
+		if s.hub != nil {
+			s.hub.SetResyncing(false)
+		}
+		s.resyncMu.Unlock()
+		return
+	}
+	// Mark ReadyHub resyncing BEFORE unfencing the shard so no ClaimWork can
+	// observe stale ready state, and bump resyncGen AFTER s.shard.Unfence
+	// completes (still under resyncMu) so the resync loop can never observe
+	// IsFenced() == true for this generation before Unfence has finished.
 	if s.hub != nil {
 		s.hub.SetResyncing(true)
 	}
+	if s.claimReplay != nil {
+		s.claimReplay.Clear()
+	}
 	s.shard.Unfence(newTerm)
-	if s.hub == nil || s.shard.IsFenced() || s.ctx.Err() != nil {
-		if s.hub != nil && s.resyncGen.Load() == gen {
+	s.resyncGen.Add(1)
+	if s.hub == nil || s.shard.IsFenced() {
+		if s.hub != nil {
 			s.hub.SetResyncing(false)
 		}
-		return
-	}
-	s.resyncMu.Lock()
-	if s.resyncClosed {
 		s.resyncMu.Unlock()
-		if s.resyncGen.Load() == gen {
-			s.hub.SetResyncing(false)
-		}
 		return
 	}
-	s.resyncWG.Add(1)
+	if !s.resyncRunning {
+		s.resyncRunning = true
+		s.resyncWG.Add(1)
+		go s.runReadyHubResyncLoop()
+	}
+	s.signalResyncWakeLocked()
 	s.resyncMu.Unlock()
-	go s.runReadyHubResync(gen)
+}
+
+func (s *QueueShard) runReadyHubResyncLoop() {
+	defer s.resyncWG.Done()
+
+	var handledGen uint64
+	for {
+		s.resyncMu.Lock()
+		curGen := s.resyncGen.Load()
+		if s.resyncClosed || s.ctx.Err() != nil || curGen == handledGen {
+			if s.hub != nil && (s.resyncClosed || s.shard.IsFenced()) {
+				s.hub.SetResyncing(false)
+			}
+			s.resyncRunning = false
+			s.resyncMu.Unlock()
+			return
+		}
+		handledGen = curGen
+		s.resyncMu.Unlock()
+
+		s.runReadyHubResync(curGen)
+	}
 }
 
 func (s *QueueShard) runReadyHubResync(gen uint64) {
-	defer s.resyncWG.Done()
-	defer func() {
-		if s.resyncGen.Load() == gen {
-			s.hub.SetResyncing(false)
-		}
-	}()
-
-	const maxAttempts = 200
-	for attempt := range maxAttempts {
-		if s.ctx.Err() != nil || s.resyncGen.Load() != gen || s.shard.IsFenced() {
+	backoff := queueResyncBaseBackoff
+	attempt := 0
+	for {
+		if s.ctx.Err() != nil || s.resyncGen.Load() != gen {
 			return
 		}
+		if s.shard.IsFenced() {
+			s.resyncMu.Lock()
+			if s.hub != nil && s.resyncGen.Load() == gen && s.shard.IsFenced() {
+				s.hub.SetResyncing(false)
+			}
+			s.resyncMu.Unlock()
+			return
+		}
+		if s.shard.UnhealthyError() != nil {
+			s.resyncMu.Lock()
+			if s.hub != nil && s.resyncGen.Load() == gen {
+				s.hub.SetResyncing(false)
+			}
+			s.resyncMu.Unlock()
+			return
+		}
+
+		synced := false
 		err := s.shard.WithTable(func(tbl *stqueue.Table) error {
 			if s.ctx.Err() != nil || s.resyncGen.Load() != gen || s.shard.IsFenced() {
-				return nil
+				return errQueueResyncAborted
 			}
 			tbl.SyncReadyHub(s.hub)
+			synced = true
 			return nil
 		})
-		if err == nil {
+		if err == nil && synced {
+			s.resyncMu.Lock()
+			if s.hub != nil {
+				if s.resyncGen.Load() == gen && !s.resyncClosed && !s.shard.IsFenced() {
+					s.hub.SetResyncing(false)
+				} else if s.resyncClosed || s.shard.IsFenced() {
+					// Clear any priority resolver rebound if Fence/Close raced
+					// concurrently with tbl.SyncReadyHub.
+					s.hub.SetPriorityResolver(nil)
+					s.hub.SetResyncing(false)
+				}
+			}
+			s.resyncMu.Unlock()
 			return
 		}
-		if !errors.Is(err, stqueue.ErrFenced) {
+		if errors.Is(err, errQueueResyncAborted) || s.ctx.Err() != nil || s.resyncGen.Load() != gen {
+			if s.shard.IsFenced() {
+				s.resyncMu.Lock()
+				if s.hub != nil && s.resyncGen.Load() == gen && s.shard.IsFenced() {
+					s.hub.SetResyncing(false)
+				}
+				s.resyncMu.Unlock()
+			}
 			return
 		}
-		// Direct callers outside Replica promotion may invoke Unfence before
-		// AppliedLSN reaches unfenceAppliedFloor; wake the applier and retry
-		// briefly while still the active unfenced resync generation.
+		if s.shard.IsFenced() {
+			s.resyncMu.Lock()
+			if s.hub != nil && s.resyncGen.Load() == gen && s.shard.IsFenced() {
+				s.hub.SetResyncing(false)
+			}
+			s.resyncMu.Unlock()
+			return
+		}
+		if errors.Is(err, stqueue.ErrClosed) || s.shard.UnhealthyError() != nil {
+			s.resyncMu.Lock()
+			if s.hub != nil && s.resyncGen.Load() == gen {
+				s.hub.SetResyncing(false)
+			}
+			s.resyncMu.Unlock()
+			return
+		}
+
+		// Keep retrying with capped backoff (2ms -> 50ms) until SyncReadyHub
+		// succeeds, the generation changes, the shard fences, closes, or
+		// becomes fatally unhealthy. Never clear SetResyncing(false) on a
+		// healthy unfenced active generation unless SyncReadyHub succeeded.
 		s.shard.NotifyPersistedCommit()
-		if attempt < 8 {
+		attempt++
+		if attempt <= 8 {
 			runtime.Gosched()
 			continue
 		}
-		if err := sleepClock(s.ctx, s.clock, 2*time.Millisecond); err != nil {
+		if sleepErr := s.sleepResyncBackoff(backoff); sleepErr != nil {
 			return
 		}
+		backoff = min(backoff*2, queueResyncMaxBackoff)
 	}
 }
 
 // UnfenceFollower clears the fenced flag for a follower while keeping primary
-// client writes blocked until the next Unfence, cancelling any pending resync
-// and waking ReadyHub waiters.
+// client writes blocked until the next Unfence, cancelling any pending resync,
+// clearing the ReadyHub priority resolver, and waking ReadyHub waiters.
 func (s *QueueShard) UnfenceFollower(newTerm uint64) {
-	s.resyncGen.Add(1)
+	s.resyncMu.Lock()
+	gen := s.resyncGen.Add(1)
+	if s.hub != nil {
+		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
+	}
+	s.signalResyncWakeLocked()
+	s.resyncMu.Unlock()
+
 	s.shard.UnfenceFollower(newTerm)
 	if s.claimReplay != nil {
 		s.claimReplay.Clear()
 	}
-	if s.hub != nil {
+
+	s.resyncMu.Lock()
+	if s.hub != nil && s.resyncGen.Load() == gen {
 		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
 		s.hub.WakeAll()
 	}
+	s.resyncMu.Unlock()
 }
 
 // IsFenced reports whether primary writes are currently fenced.
@@ -720,13 +892,6 @@ func (s *QueueShard) PinSnapshot(minSnapLSN uint64) (actualSnapLSN uint64, files
 	for _, f := range files {
 		fileSet[queueLegacyPinKey{family: f.Family, name: f.Name}] = struct{}{}
 	}
-	s.legacyPinMu.Lock()
-	s.legacyPins = append(s.legacyPins, queueLegacyPin{
-		pinID: pinID,
-		files: fileSet,
-	})
-	s.legacyPinMu.Unlock()
-
 	var once sync.Once
 	unpin = func() {
 		once.Do(func() {
@@ -743,6 +908,15 @@ func (s *QueueShard) PinSnapshot(minSnapLSN uint64) (actualSnapLSN uint64, files
 			}
 		})
 	}
+
+	s.legacyPinMu.Lock()
+	s.legacyPins = append(s.legacyPins, queueLegacyPin{
+		pinID: pinID,
+		files: fileSet,
+		unpin: unpin,
+	})
+	s.legacyPinMu.Unlock()
+
 	return actualSnapLSN, files, unpin, nil
 }
 
@@ -773,10 +947,27 @@ func (s *QueueShard) ReadSnapshotChunk(family SnapshotFileFamily, name string, o
 // NeedsCatchup, and wipes local cold storage and ColdIndex to prepare for
 // snapshot chunk transfer.
 func (s *QueueShard) WipeForInstall() error {
+	s.resyncMu.Lock()
+	gen := s.resyncGen.Add(1)
+	if s.hub != nil {
+		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
+	}
+	s.signalResyncWakeLocked()
+	s.resyncMu.Unlock()
+
 	if s.claimReplay != nil {
 		s.claimReplay.Clear()
 	}
-	return mapQueueError(s.shard.WipeForInstall())
+	err := s.shard.WipeForInstall()
+
+	s.resyncMu.Lock()
+	if s.hub != nil && s.resyncGen.Load() == gen {
+		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
+	}
+	s.resyncMu.Unlock()
+	return mapQueueError(err)
 }
 
 // WriteSnapshotChunk writes one chunk of a snapshot file in the specified
@@ -804,10 +995,27 @@ func (s *QueueShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string
 // fresh Table from the installed 0x13 checkpoint, and removes the install
 // marker.
 func (s *QueueShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
+	s.resyncMu.Lock()
+	gen := s.resyncGen.Add(1)
+	if s.hub != nil {
+		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
+	}
+	s.signalResyncWakeLocked()
+	s.resyncMu.Unlock()
+
 	if s.claimReplay != nil {
 		s.claimReplay.Clear()
 	}
-	return mapQueueError(s.shard.ResetFromSnapshot(s.ctx, term, snapLSN, prefixHash))
+	err := s.shard.ResetFromSnapshot(s.ctx, term, snapLSN, prefixHash)
+
+	s.resyncMu.Lock()
+	if s.hub != nil && s.resyncGen.Load() == gen {
+		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
+	}
+	s.resyncMu.Unlock()
+	return mapQueueError(err)
 }
 
 // AbortSnapshotInstall aborts an in-progress snapshot install while keeping
@@ -820,21 +1028,40 @@ func (s *QueueShard) AbortSnapshotInstall() {
 // *stqueue.Shard (closing Table, ColdQueueStore, and ColdIndex, and
 // unregistering from WALCoord without closing the shared WAL).
 func (s *QueueShard) Close() error {
-	s.resyncGen.Add(1)
-	s.cancel()
 	s.resyncMu.Lock()
+	s.resyncGen.Add(1)
 	s.resyncClosed = true
+	if s.hub != nil {
+		s.hub.SetResyncing(false)
+		s.hub.SetPriorityResolver(nil)
+	}
+	s.signalResyncWakeLocked()
 	s.resyncMu.Unlock()
+
+	s.cancel()
 	if s.hub != nil {
 		s.hub.Close()
 	}
 	s.resyncWG.Wait()
+	if s.hub != nil {
+		s.hub.SetPriorityResolver(nil)
+	}
 	if s.claimReplay != nil {
 		s.claimReplay.Clear()
 	}
-	err := s.shard.Close()
+
+	// Invoke all remaining legacy snapshot unpin callbacks before closing the
+	// underlying shard so active snapshot pins are cleanly released.
 	s.legacyPinMu.Lock()
+	pins := s.legacyPins
 	s.legacyPins = nil
 	s.legacyPinMu.Unlock()
+	for _, p := range pins {
+		if p.unpin != nil {
+			p.unpin()
+		}
+	}
+
+	err := s.shard.Close()
 	return mapQueueError(err)
 }

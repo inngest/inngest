@@ -111,6 +111,57 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		qOnly.QueueUseMemColdIndex = true
 		require.NoError(t, qOnly.Validate())
 	})
+
+	t.Run("heterogeneous role-scoped ShardKinds conservatively budgets full shardCount", func(t *testing.T) {
+		// 10-node cluster with 48 queue shards and 512 MiB KVCacheBytes:
+		// Role-scoped --shard-kinds queue node may host up to all 48 replicas
+		// (e.g. only 2 queue nodes in a 10-node cluster):
+		// 48 * 2 * 4 MiB + 256 MiB = 640 MiB > 512 MiB -> must be rejected by Validate().
+		cfg := base()
+		cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
+		cfg.BootstrapExpect = 10
+		cfg.ReplicationFactor = 2
+		cfg.QueueShardCount = 48
+		cfg.KVCacheBytes = 512 << 20
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "shared pebble kv cache")
+
+		// Sizing KVCacheBytes for all 48 replicas (640 MiB) passes.
+		cfg.KVCacheBytes = 640 << 20
+		require.NoError(t, cfg.Validate())
+
+		// Homogeneous cluster (ShardKinds == 0 or all kinds) divides by BootstrapExpect:
+		// ceil(48*2/10) = 10 replicas/node -> 10 * 2 * 4 MiB + 256 MiB = 336 MiB <= 512 MiB.
+		cfg.KVCacheBytes = 512 << 20
+		cfg.ShardKinds = 0
+		require.NoError(t, cfg.Validate())
+		cfg.ShardKinds = allShardKindSet
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("rejects bootstrap node with zero shards across all kinds", func(t *testing.T) {
+		cfg := base()
+		cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
+		cfg.QueueShardCount = 0
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "at least one shard")
+
+		// Non-bootstrap / join / seeds nodes are still allowed to have 0 shards.
+		noBoot := cfg
+		noBoot.NoBootstrap = true
+		require.NoError(t, noBoot.Validate())
+
+		joinNode := cfg
+		joinNode.Join = []string{"127.0.0.1:9001"}
+		require.NoError(t, joinNode.Validate())
+
+		seedsNode := cfg
+		seedsNode.RaftAddr = ""
+		seedsNode.Seeds = []string{"127.0.0.1:9001"}
+		require.NoError(t, seedsNode.Validate())
+	})
 }
 
 func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
@@ -132,6 +183,15 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		ShardKinds: cluster.NewShardKindSet(cluster.ShardKindRun),
 	}).transportConfig(logger.VoidLogger())
 	require.Zero(t, nonQueueTCP.MaxConcurrentBulkHandlers)
+
+	// Zero-valued ShardKinds with QueueShardCount == 0 (existing Run/Idem/KV-only
+	// clusters) must not be bumped to queue bulk handler concurrency.
+	defaultNonQueueTCP := (Config{
+		ShardCount:     16,
+		IdemShardCount: 4,
+		KVShardCount:   4,
+	}).transportConfig(logger.VoidLogger())
+	require.Zero(t, defaultNonQueueTCP.MaxConcurrentBulkHandlers)
 
 	// Bootstrap a 3-node cluster with QueueShardCount=2 and KVShardCount=1.
 	const claimWorkLimit = 600

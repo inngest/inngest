@@ -451,8 +451,17 @@ func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bo
 	}
 	for _, sh := range shards {
 		sid := sh.ShardID()
-		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) && !sh.HasPendingApply() {
-			return true
+		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
+			// QueueShard cold spills are gated on persistedCommitLSN, so even
+			// when HasPendingApply() is true (e.g. follower apply blocked on
+			// ErrArenaFull waiting to spill), persisting wal.ckpt immediately
+			// unblocks spill and apply.
+			if _, isQueue := sh.(*QueueShard); isQueue {
+				return true
+			}
+			if !sh.HasPendingApply() {
+				return true
+			}
 		}
 	}
 	return false

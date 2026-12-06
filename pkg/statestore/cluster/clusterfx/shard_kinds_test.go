@@ -48,9 +48,18 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg.KVCacheBytes = 0
 	cfg.BootstrapExpect = 3
 	cfg.ReplicationFactor = 2
+	// Role-scoped KV-only node cannot assume all 3 cluster nodes accept KV:
+	// conservatively estimates 24 replicas -> 24*40 MiB + 256 MiB = 1216 MiB > 1 GiB.
+	require.ErrorContains(t, cfg.Validate(), "kv cache")
+
+	// Homogeneous node (ShardKinds == 0 or all kinds) divides by BootstrapExpect:
 	// ceil(24*2/3) = 16 replicas/node -> 16*40 MiB + 256 MiB = 896 MiB <= 1 GiB.
+	cfg.ShardKinds = 0
+	require.NoError(t, cfg.Validate())
+	cfg.ShardKinds = allShardKindSet
 	require.NoError(t, cfg.Validate())
 
+	cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
 	cfg.BootstrapExpect = 0
 	cfg.ReplicationFactor = 1
 	cfg.KVUseMemEngine = true

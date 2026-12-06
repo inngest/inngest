@@ -49,6 +49,13 @@ const (
 // routing table.
 var ErrRemoved = errors.New("clusterfx: node was removed from cluster")
 
+var allShardKindSet = cluster.NewShardKindSet(
+	cluster.ShardKindRun,
+	cluster.ShardKindIdem,
+	cluster.ShardKindKV,
+	cluster.ShardKindQueue,
+)
+
 // PeerConfig describes one Raft cluster member in the initial bootstrap
 // topology.
 type PeerConfig struct {
@@ -126,8 +133,9 @@ type Config struct {
 	NoBootstrap bool
 
 	// ShardCount is the number of run shards to initialize on cluster
-	// bootstrap. When ShardCount, IdemShardCount, KVShardCount, and
-	// QueueShardCount are all zero, automatic table initialization is disabled.
+	// bootstrap. At least one of ShardCount, IdemShardCount, KVShardCount, or
+	// QueueShardCount must be > 0 on a bootstrap node (when NoBootstrap is
+	// false and Join and Seeds are empty).
 	ShardCount int
 	// IdemShardCount is the number of idempotency shards to initialize on
 	// cluster bootstrap.
@@ -271,6 +279,9 @@ func (c Config) Validate() error {
 	if c.BootstrapExpect < 0 {
 		return fmt.Errorf("clusterfx: BootstrapExpect must be >= 0, got %d", c.BootstrapExpect)
 	}
+	if !c.NoBootstrap && len(c.Join) == 0 && len(c.Seeds) == 0 && c.effectiveBootstrapExpect() > 0 && !c.hasBootstrapShards() {
+		return fmt.Errorf("clusterfx: bootstrap node requires at least one shard (set ShardCount, IdemShardCount, KVShardCount, or QueueShardCount, or set NoBootstrap/Join/Seeds to join an existing cluster): %w", statestore.ErrInvalidArg)
+	}
 	if c.hasBootstrapShards() && ((c.RaftAddr != "" && !c.NoBootstrap) || c.BootstrapExpect > 0) {
 		expect := c.effectiveBootstrapExpect()
 		rf := c.effectiveRF()
@@ -398,6 +409,10 @@ func (c Config) effectiveRF() int {
 	return 1
 }
 
+func (c Config) isRoleScoped() bool {
+	return c.ShardKinds != 0 && c.ShardKinds != allShardKindSet
+}
+
 func (c Config) estimateReplicasPerNode(shardCount int) int {
 	if shardCount <= 0 {
 		return 0
@@ -407,6 +422,13 @@ func (c Config) estimateReplicasPerNode(shardCount int) int {
 	// Validate at least one replica here and enforce the exact count at mount time.
 	if (c.RaftAddr == "" || c.NoBootstrap || len(c.Join) > 0) && c.BootstrapExpect == 0 && len(c.Peers) == 0 {
 		return 1
+	}
+	// In a heterogeneous role-scoped cluster (ShardKinds restricted to a subset
+	// of kinds), BootstrapExpect counts total cluster nodes rather than nodes
+	// accepting this shard kind. Conservatively assume this node may host up to
+	// one replica per shard of this kind.
+	if c.isRoleScoped() {
+		return shardCount
 	}
 	rf := c.effectiveRF()
 	nodes := c.effectiveBootstrapExpect()
@@ -446,8 +468,11 @@ func (c Config) transportConfig(logr logger.Logger) tcp.Config {
 	}
 	// Reserve headroom above ClaimWorkLimit on the bulk lane so parked
 	// ClaimWork long-polls cannot starve snapshots, catchup, or KV/Queue bulk
-	// reads (Stage 5 D8).
-	if c.QueueShardCount > 0 || c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+	// reads (Stage 5 D8). Only enable when queue shards are configured or the
+	// node explicitly advertises Queue in a non-zero ShardKinds set so
+	// Run/Idem/KV-only clusters with zero-valued ShardKinds keep the default
+	// bulk handler concurrency.
+	if c.QueueShardCount > 0 || (c.ShardKinds != 0 && c.ShardKinds.Accepts(cluster.ShardKindQueue)) {
 		effectiveClaimWorkLimit := c.ClaimWorkLimit
 		if effectiveClaimWorkLimit <= 0 {
 			effectiveClaimWorkLimit = cluster.DefaultClaimWorkLimit

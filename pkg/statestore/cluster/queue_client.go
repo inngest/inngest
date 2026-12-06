@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,14 +17,37 @@ import (
 )
 
 const (
-	claimWorkLimitMinBackoff = 50 * time.Millisecond
-	claimWorkLimitMaxBackoff = 200 * time.Millisecond
-	queueFanoutConcurrency   = 8
+	claimWorkLimitMinBackoff   = 50 * time.Millisecond
+	claimWorkLimitBaseBackoff  = 100 * time.Millisecond
+	claimWorkLimitMaxBackoff   = 1500 * time.Millisecond
+	claimWorkAttemptHeadroom   = 750 * time.Millisecond
+	minClaimWorkAttemptTimeout = 1 * time.Second
+	queueFanoutConcurrency     = 8
 )
 
-func claimWorkLimitBackoff() time.Duration {
-	span := claimWorkLimitMaxBackoff - claimWorkLimitMinBackoff
-	return claimWorkLimitMinBackoff + time.Duration(randv2.Int64N(int64(span)+1))
+func claimWorkLimitBackoff(capDur time.Duration) time.Duration {
+	if capDur <= 0 {
+		return 0
+	}
+	// Full jitter over [1ms, capDur] with exponential cap progression
+	// (100ms -> 200ms -> 400ms -> 800ms -> 1500ms).
+	minDur := min(time.Millisecond, capDur)
+	span := capDur - minDur
+	if span <= 0 {
+		return minDur
+	}
+	return minDur + time.Duration(randv2.Int64N(int64(span)+1))
+}
+
+func (c *Client) nextControlVersion() uint64 {
+	now := uint64(max(c.clock.NowMS(), 1))
+	for {
+		prev := c.controlVersion.Load()
+		next := max(now, prev+1)
+		if c.controlVersion.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
 }
 
 func mapQueueClientErr(err error) error {
@@ -155,6 +179,30 @@ func (c *Client) callQueueLease(
 ) error {
 	if leaseToken == 0 {
 		return stqueue.ErrInvalidArg
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// QueueShardIDs is fixed at cluster init (D4). Validate the embedded
+	// 20-bit shard ID against the cached table (performing at most one refresh
+	// if the table is not yet cached) so forged or corrupted lease tokens never
+	// thrash the coordinator on every call.
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return err
+		}
+		tbl = refreshed
+	}
+	if tbl == nil {
+		return ErrShardNotFound
+	}
+	if _, ok := tbl.RouteQueueLease(leaseToken); !ok {
+		return ErrShardNotFound
 	}
 	return c.callQueue(
 		ctx,
@@ -297,7 +345,7 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 			rem = 0
 		}
 		if hasCtxDL {
-			untilDL := ctxDL.Sub(c.clock.Now()) - stqueue.DefaultClaimWorkMargin
+			untilDL := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin
 			if untilDL < 0 {
 				untilDL = 0
 			}
@@ -316,6 +364,7 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 		return rem
 	}
 
+	limitBackoffCap := claimWorkLimitBaseBackoff
 	overlayBackoff := c.retryBackoff
 	outerRetryBackoff := c.retryBackoff
 	nonBlockingRetries := 0
@@ -326,8 +375,9 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 		}
 
 		var (
-			routeMissing bool
-			resp         QueueClaimWorkResp
+			routeMissing   bool
+			resp           QueueClaimWorkResp
+			attemptMaxWait time.Duration
 		)
 		route := func(tbl *Table) (ShardRow, bool) {
 			if tbl == nil {
@@ -345,7 +395,8 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 
 		buildPayload := func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			attemptReq := req
-			attemptReq.MaxWait = computeMaxWait()
+			attemptMaxWait = computeMaxWait()
+			attemptReq.MaxWait = attemptMaxWait
 			b, err := appendQueueClaimWorkReq(dst, QueueClaimWorkReq{
 				Header: hdr,
 				Req:    attemptReq,
@@ -360,6 +411,19 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 			return b, nil
 		}
 
+		attemptTimeoutFn := func() time.Duration {
+			d := attemptMaxWait + claimWorkAttemptHeadroom
+			if d < minClaimWorkAttemptTimeout {
+				d = minClaimWorkAttemptTimeout
+			}
+			if hasCtxDL {
+				if until := time.Until(ctxDL); until > 0 && until < d {
+					d = until
+				}
+			}
+			return d
+		}
+
 		decodeErr := func(b []byte) (error, error) {
 			var decErr error
 			resp, decErr = DecodeQueueClaimWorkResp(b)
@@ -369,7 +433,7 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 			return DecodeWireError(resp.Err), nil
 		}
 
-		_, err := c.routeAndCallWithPolicy(ctx, route, MsgQueueClaimWork, buildPayload, true, true, decodeErr)
+		_, err := c.routeAndCallWithAttemptTimeout(ctx, route, MsgQueueClaimWork, buildPayload, true, true, attemptTimeoutFn, decodeErr)
 		if err != nil {
 			if ctx.Err() != nil {
 				return stqueue.ClaimWorkResp{}, ctx.Err()
@@ -407,22 +471,23 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 				if rem <= 0 {
 					return stqueue.ClaimWorkResp{}, wErr
 				}
-				sleepDur = min(claimWorkLimitBackoff(), rem)
+				sleepDur = min(claimWorkLimitBackoff(limitBackoffCap), rem)
 			} else {
 				if nonBlockingRetries >= c.maxRetries {
 					return stqueue.ClaimWorkResp{}, wErr
 				}
-				if hasCtxDL && ctxDL.Sub(c.clock.Now()) <= stqueue.DefaultClaimWorkMargin {
+				if hasCtxDL && time.Until(ctxDL) <= stqueue.DefaultClaimWorkMargin {
 					return stqueue.ClaimWorkResp{}, wErr
 				}
 				nonBlockingRetries++
-				sleepDur = claimWorkLimitBackoff()
+				sleepDur = claimWorkLimitBackoff(limitBackoffCap)
 				if hasCtxDL {
-					if avail := ctxDL.Sub(c.clock.Now()) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+					if avail := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
 						sleepDur = avail
 					}
 				}
 			}
+			limitBackoffCap = min(limitBackoffCap*2, claimWorkLimitMaxBackoff)
 			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
 				return stqueue.ClaimWorkResp{}, sleepErr
 			}
@@ -441,13 +506,13 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 				if nonBlockingRetries >= c.maxRetries {
 					return stqueue.ClaimWorkResp{}, wErr
 				}
-				if hasCtxDL && ctxDL.Sub(c.clock.Now()) <= stqueue.DefaultClaimWorkMargin {
+				if hasCtxDL && time.Until(ctxDL) <= stqueue.DefaultClaimWorkMargin {
 					return stqueue.ClaimWorkResp{}, wErr
 				}
 				nonBlockingRetries++
 				sleepDur = overlayBackoff
 				if hasCtxDL {
-					if avail := ctxDL.Sub(c.clock.Now()) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+					if avail := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
 						sleepDur = avail
 					}
 				}
@@ -465,6 +530,9 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 
 // QueueConfirmLease confirms a provisional lease on the shard encoded in
 // req.LeaseToken >> 44 and returns the server-committed LeaseExpiresAtMS (D11).
+// ConfirmLease is strictly idempotent for a fixed LeaseToken, so retries across
+// a primary failover safely confirm the same active lease (or return
+// ErrInvalidLease if expired/acked) without cancelling in-flight work.
 func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
 	var resp QueueConfirmLeaseResp
 	err := c.callQueueLease(
@@ -478,7 +546,7 @@ func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLease
 			})
 		},
 		false,
-		false,
+		true,
 		func(b []byte) (error, error) {
 			var decErr error
 			resp, decErr = DecodeQueueConfirmLeaseResp(b)
@@ -499,7 +567,10 @@ func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLease
 
 // QueueExtendLease extends (and optionally confirms) an active lease on the
 // shard encoded in req.LeaseToken >> 44 and returns the server-committed
-// LeaseExpiresAtMS (D11).
+// LeaseExpiresAtMS (D11). ExtendLease is strictly idempotent for a fixed
+// LeaseToken, so retries across a primary failover safely extend the same
+// active lease (or return ErrInvalidLease if expired/acked) without cancelling
+// in-flight work.
 func (c *Client) QueueExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error) {
 	var resp QueueExtendLeaseResp
 	err := c.callQueueLease(
@@ -513,7 +584,7 @@ func (c *Client) QueueExtendLease(ctx context.Context, req stqueue.ExtendLeaseRe
 			})
 		},
 		false,
-		false,
+		true,
 		func(b []byte) (error, error) {
 			var decErr error
 			resp, decErr = DecodeQueueExtendLeaseResp(b)
@@ -818,6 +889,9 @@ func scatterGatherQueue[T any](
 		return fn(ctx, remaining[0])
 	}
 
+	sgCtx, sgCancel := context.WithCancel(ctx)
+	defer sgCancel()
+
 	vals := make([]T, len(remaining))
 	errs := make([]error, len(remaining))
 	found := make([]bool, len(remaining))
@@ -831,17 +905,21 @@ func scatterGatherQueue[T any](
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
-				errs[idx] = ctx.Err()
+			case <-sgCtx.Done():
+				errs[idx] = sgCtx.Err()
 				return
 			}
-			v, callErr := fn(ctx, shardID)
+			v, callErr := fn(sgCtx, shardID)
 			if callErr != nil {
 				errs[idx] = callErr
 				return
 			}
 			vals[idx] = v
 			found[idx] = true
+			// Short-circuit immediately on any healthy shard hit: cancel
+			// sibling shard RPCs so a failing-over or unavailable unrelated
+			// shard never stalls or fails the lookup.
+			sgCancel()
 		}(i, sid)
 	}
 	wg.Wait()
@@ -986,7 +1064,7 @@ func (c *Client) QueueCancelPointer(ctx context.Context, ptr stqueue.PointerKey)
 			})
 		},
 		false,
-		true,
+		false,
 		func(b []byte) (error, error) {
 			var decErr error
 			resp, decErr = DecodeQueueCancelPointerResp(b)
@@ -1004,7 +1082,7 @@ func (c *Client) QueueCancelPointer(ctx context.Context, ptr stqueue.PointerKey)
 
 // QueueCancelGroup cancels all items belonging to req.GroupID. When
 // req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
-// when zero, it fans out idempotently across all queue shards (D7/D11).
+// when zero, it fans out across all queue shards (D7/D11).
 func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupReq) error {
 	var zeroScope [16]byte
 	if req.GroupScope != zeroScope {
@@ -1020,7 +1098,7 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 				})
 			},
 			false,
-			true,
+			false,
 			func(b []byte) (error, error) {
 				var decErr error
 				resp, decErr = DecodeQueueCancelGroupResp(b)
@@ -1053,7 +1131,7 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 				})
 			},
 			false,
-			true,
+			false,
 			func(b []byte) (error, error) {
 				var decErr error
 				resp, decErr = DecodeQueueCancelGroupResp(b)
@@ -1073,7 +1151,7 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 
 // QueueBulkCancel installs a BulkCancelRule for [req.StartMS, req.EndMS]. When
 // req.GroupScope is non-zero, it routes to that L4 shard; when zero, it fans
-// out idempotently to all queue shards (D7).
+// out to all queue shards (D7).
 func (c *Client) QueueBulkCancel(ctx context.Context, req stqueue.BulkCancelReq) error {
 	if req.EndMS < req.StartMS {
 		return stqueue.ErrInvalidArg
@@ -1092,7 +1170,7 @@ func (c *Client) QueueBulkCancel(ctx context.Context, req stqueue.BulkCancelReq)
 				})
 			},
 			false,
-			true,
+			false,
 			func(b []byte) (error, error) {
 				var decErr error
 				resp, decErr = DecodeQueueBulkCancelResp(b)
@@ -1125,7 +1203,7 @@ func (c *Client) QueueBulkCancel(ctx context.Context, req stqueue.BulkCancelReq)
 				})
 			},
 			false,
-			true,
+			false,
 			func(b []byte) (error, error) {
 				var decErr error
 				resp, decErr = DecodeQueueBulkCancelResp(b)
@@ -1157,7 +1235,7 @@ func (c *Client) QueueParkBucket(ctx context.Context, req stqueue.ParkBucketReq)
 			})
 		},
 		false,
-		true,
+		false,
 		func(b []byte) (error, error) {
 			var decErr error
 			resp, decErr = DecodeQueueParkBucketResp(b)
@@ -1176,6 +1254,10 @@ func (c *Client) QueueParkBucket(ctx context.Context, req stqueue.ParkBucketReq)
 // QueueWakeGroup unparks req.Pointer or all parked pointers under req.GroupScope
 // on the single queue shard owning that L4 group scope (D7).
 func (c *Client) QueueWakeGroup(ctx context.Context, req stqueue.WakeGroupReq) error {
+	var zeroScope [16]byte
+	if req.Pointer == nil && req.GroupScope == zeroScope {
+		return stqueue.ErrInvalidArg
+	}
 	var resp QueueWakeGroupResp
 	err := c.callQueueRoute(
 		ctx,
@@ -1256,45 +1338,71 @@ func (c *Client) QueueScavenge(ctx context.Context, req stqueue.ScavengeReq) (st
 	return merged, nil
 }
 
-// QueueItemsByGroup returns tracked live items for req.GroupID. When
-// req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
+// QueueItemsByGroup returns tracked live items for req.GroupID, transparently
+// auto-paginating per shard when a shard response hits MaxQueueBulkResponseBytes.
+// When req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
 // when zero, it fans out across all queue shards and concatenates items (D7/D11).
 func (c *Client) QueueItemsByGroup(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error) {
+	fetchPages := func(
+		callPage func(ctx context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error,
+	) (stqueue.ItemsByGroupResp, error) {
+		var (
+			merged         = stqueue.ItemsByGroupResp{GroupID: req.GroupID}
+			hasAfterCursor bool
+			afterKey       stqueue.ItemKey
+		)
+		for {
+			var resp QueueItemsByGroupResp
+			if err := callPage(ctx, QueueItemsByGroupReq{
+				Req:             req,
+				HasAfterCursor:  hasAfterCursor,
+				AfterItemIDHash: afterKey,
+			}, &resp); err != nil {
+				return stqueue.ItemsByGroupResp{}, err
+			}
+			if wErr := DecodeWireError(resp.Err); wErr != nil {
+				return stqueue.ItemsByGroupResp{}, mapQueueClientErr(wErr)
+			}
+			if resp.GroupID != ([16]byte{}) {
+				merged.GroupID = resp.GroupID
+			}
+			merged.Items = append(merged.Items, resp.Items...)
+			if !resp.Truncated || len(resp.Items) == 0 {
+				return merged, nil
+			}
+			lastKey := resp.Items[len(resp.Items)-1].ItemIDHash
+			if hasAfterCursor && bytes.Compare(lastKey[:], afterKey[:]) <= 0 {
+				merged.Truncated = true
+				return merged, nil
+			}
+			hasAfterCursor = true
+			afterKey = lastKey
+		}
+	}
+
 	var zeroScope [16]byte
 	if req.GroupScope != zeroScope {
-		var resp QueueItemsByGroupResp
-		err := c.callQueueRoute(
-			ctx,
-			req.GroupScope,
-			MsgQueueItemsByGroup,
-			func(dst []byte, hdr ClientHeader) ([]byte, error) {
-				return appendQueueItemsByGroupReq(dst, QueueItemsByGroupReq{
-					Header: hdr,
-					Req:    req,
-				})
-			},
-			true,
-			true,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeQueueItemsByGroupResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
-		)
-		if err != nil {
-			return stqueue.ItemsByGroupResp{}, err
-		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return stqueue.ItemsByGroupResp{}, mapQueueClientErr(wErr)
-		}
-		return stqueue.ItemsByGroupResp{
-			GroupID:   resp.GroupID,
-			Items:     resp.Items,
-			Truncated: resp.Truncated,
-		}, nil
+		return fetchPages(func(pctx context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error {
+			return c.callQueueRoute(
+				pctx,
+				req.GroupScope,
+				MsgQueueItemsByGroup,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueItemsByGroupReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueItemsByGroupResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
 	}
 
 	shardIDs, err := c.queueShardIDs(ctx)
@@ -1302,39 +1410,27 @@ func (c *Client) QueueItemsByGroup(ctx context.Context, req stqueue.ItemsByGroup
 		return stqueue.ItemsByGroupResp{}, err
 	}
 	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (stqueue.ItemsByGroupResp, error) {
-		var resp QueueItemsByGroupResp
-		callErr := c.callQueueShardID(
-			sctx,
-			shardID,
-			MsgQueueItemsByGroup,
-			func(dst []byte, hdr ClientHeader) ([]byte, error) {
-				return appendQueueItemsByGroupReq(dst, QueueItemsByGroupReq{
-					Header: hdr,
-					Req:    req,
-				})
-			},
-			true,
-			true,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeQueueItemsByGroupResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
-		)
-		if callErr != nil {
-			return stqueue.ItemsByGroupResp{}, callErr
-		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return stqueue.ItemsByGroupResp{}, mapQueueClientErr(wErr)
-		}
-		return stqueue.ItemsByGroupResp{
-			GroupID:   resp.GroupID,
-			Items:     resp.Items,
-			Truncated: resp.Truncated,
-		}, nil
+		return fetchPages(func(_ context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error {
+			return c.callQueueShardID(
+				sctx,
+				shardID,
+				MsgQueueItemsByGroup,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueItemsByGroupReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueItemsByGroupResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
 	})
 	if err != nil {
 		return stqueue.ItemsByGroupResp{}, err
@@ -1606,6 +1702,9 @@ func (c *Client) QueueSetScopePriority(ctx context.Context, req stqueue.SetScope
 		(req.Level != stqueue.ScopeLevelPointer && req.ScopeID == zeroScope) {
 		return stqueue.ErrInvalidArg
 	}
+	if req.Version == 0 {
+		req.Version = c.nextControlVersion()
+	}
 	if req.Level == stqueue.ScopeLevelPointer || req.Level == stqueue.ScopeLevelL4 {
 		l4 := req.ScopeID
 		if req.Level == stqueue.ScopeLevelPointer {
@@ -1681,6 +1780,9 @@ func (c *Client) QueuePauseScope(ctx context.Context, req stqueue.PauseScopeReq)
 	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelL4 || req.ScopeID == zeroScope {
 		return stqueue.ErrInvalidArg
 	}
+	if req.Version == 0 {
+		req.Version = c.nextControlVersion()
+	}
 	if req.Level == stqueue.ScopeLevelL4 {
 		var resp QueuePauseScopeResp
 		err := c.callQueueRoute(
@@ -1751,6 +1853,9 @@ func (c *Client) QueueUnpauseScope(ctx context.Context, req stqueue.PauseScopeRe
 	var zeroScope [16]byte
 	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelL4 || req.ScopeID == zeroScope {
 		return stqueue.ErrInvalidArg
+	}
+	if req.Version == 0 {
+		req.Version = c.nextControlVersion()
 	}
 	if req.Level == stqueue.ScopeLevelL4 {
 		var resp QueueUnpauseScopeResp
@@ -2070,45 +2175,71 @@ func (c *Client) QueueScopeStats(ctx context.Context, scope stqueue.ScopePath, l
 	return merged, nil
 }
 
-// QueueListPointers lists active pointer summaries matching (scope, level).
-// ScopeLevelL4 with non-zero scope.L4 routes to 1 shard; level 0 and L1..L3 fan
-// out across all shards and concatenate summaries (D7).
+// QueueListPointers lists active pointer summaries matching (scope, level),
+// transparently auto-paginating per shard when a response hits
+// MaxQueueBulkResponseBytes. ScopeLevelL4 with non-zero scope.L4 routes to 1
+// shard; level 0 and L1..L3 fan out across all shards and concatenate summaries (D7).
 func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error) {
 	if level != 0 && (level < stqueue.ScopeLevelL1 || level > stqueue.ScopeLevelL4) {
 		return nil, nil
 	}
+	fetchPages := func(
+		callPage func(wireReq QueueListPointersReq, resp *QueueListPointersResp) error,
+	) ([]stqueue.PointerSummary, error) {
+		var (
+			all              []stqueue.PointerSummary
+			hasAfterCursor   bool
+			afterPointerHash [16]byte
+		)
+		for {
+			var resp QueueListPointersResp
+			if err := callPage(QueueListPointersReq{
+				Scope:            scope,
+				Level:            level,
+				HasAfterCursor:   hasAfterCursor,
+				AfterPointerHash: afterPointerHash,
+			}, &resp); err != nil {
+				return nil, err
+			}
+			if wErr := DecodeWireError(resp.Err); wErr != nil {
+				return nil, mapQueueClientErr(wErr)
+			}
+			all = append(all, resp.Pointers...)
+			if !resp.Truncated || len(resp.Pointers) == 0 {
+				return all, nil
+			}
+			lastHash := [16]byte(resp.Pointers[len(resp.Pointers)-1].Pointer.PointerHash())
+			if hasAfterCursor && bytes.Compare(lastHash[:], afterPointerHash[:]) <= 0 {
+				return all, nil
+			}
+			hasAfterCursor = true
+			afterPointerHash = lastHash
+		}
+	}
+
 	var zeroScope [16]byte
 	if level == stqueue.ScopeLevelL4 && scope.L4 != zeroScope {
-		var resp QueueListPointersResp
-		err := c.callQueueRoute(
-			ctx,
-			scope.L4,
-			MsgQueueListPointers,
-			func(dst []byte, hdr ClientHeader) ([]byte, error) {
-				return appendQueueListPointersReq(dst, QueueListPointersReq{
-					Header: hdr,
-					Scope:  scope,
-					Level:  level,
-				})
-			},
-			true,
-			true,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeQueueListPointersResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
-		)
-		if err != nil {
-			return nil, err
-		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return nil, mapQueueClientErr(wErr)
-		}
-		return resp.Pointers, nil
+		return fetchPages(func(wireReq QueueListPointersReq, resp *QueueListPointersResp) error {
+			return c.callQueueRoute(
+				ctx,
+				scope.L4,
+				MsgQueueListPointers,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueListPointersReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueListPointersResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
 	}
 
 	shardIDs, err := c.queueShardIDs(ctx)
@@ -2116,36 +2247,27 @@ func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath,
 		return nil, err
 	}
 	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) ([]stqueue.PointerSummary, error) {
-		var resp QueueListPointersResp
-		callErr := c.callQueueShardID(
-			sctx,
-			shardID,
-			MsgQueueListPointers,
-			func(dst []byte, hdr ClientHeader) ([]byte, error) {
-				return appendQueueListPointersReq(dst, QueueListPointersReq{
-					Header: hdr,
-					Scope:  scope,
-					Level:  level,
-				})
-			},
-			true,
-			true,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeQueueListPointersResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
-		)
-		if callErr != nil {
-			return nil, callErr
-		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return nil, mapQueueClientErr(wErr)
-		}
-		return resp.Pointers, nil
+		return fetchPages(func(wireReq QueueListPointersReq, resp *QueueListPointersResp) error {
+			return c.callQueueShardID(
+				sctx,
+				shardID,
+				MsgQueueListPointers,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueListPointersReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueListPointersResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -2157,40 +2279,61 @@ func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath,
 	return merged, nil
 }
 
-// QueueReadyPointers fans out across all queue shards and concatenates ready
-// pointer snapshots (D7).
+// QueueReadyPointers fans out across all queue shards, transparently
+// auto-paginating per shard when a response hits MaxQueueBulkResponseBytes,
+// and concatenates ready pointer snapshots (D7).
 func (c *Client) QueueReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error) {
 	shardIDs, err := c.queueShardIDs(ctx)
 	if err != nil {
 		return nil, err
 	}
 	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) ([]stqueue.ReadyEvent, error) {
-		var resp QueueReadyPointersResp
-		callErr := c.callQueueShardID(
-			sctx,
-			shardID,
-			MsgQueueReadyPointers,
-			func(dst []byte, hdr ClientHeader) ([]byte, error) {
-				return appendQueueReadyPointersReq(dst, QueueReadyPointersReq{Header: hdr})
-			},
-			true,
-			true,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeQueueReadyPointersResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
+		var (
+			all              []stqueue.ReadyEvent
+			hasAfterCursor   bool
+			afterPointerHash [16]byte
 		)
-		if callErr != nil {
-			return nil, callErr
+		for {
+			var resp QueueReadyPointersResp
+			callErr := c.callQueueShardID(
+				sctx,
+				shardID,
+				MsgQueueReadyPointers,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					return appendQueueReadyPointersReq(dst, QueueReadyPointersReq{
+						Header:           hdr,
+						HasAfterCursor:   hasAfterCursor,
+						AfterPointerHash: afterPointerHash,
+					})
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					resp, decErr = DecodeQueueReadyPointersResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+			if callErr != nil {
+				return nil, callErr
+			}
+			if wErr := DecodeWireError(resp.Err); wErr != nil {
+				return nil, mapQueueClientErr(wErr)
+			}
+			all = append(all, resp.Events...)
+			if !resp.Truncated || len(resp.Events) == 0 {
+				return all, nil
+			}
+			lastHash := [16]byte(resp.Events[len(resp.Events)-1].Pointer.PointerHash())
+			if hasAfterCursor && bytes.Compare(lastHash[:], afterPointerHash[:]) <= 0 {
+				return all, nil
+			}
+			hasAfterCursor = true
+			afterPointerHash = lastHash
 		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return nil, mapQueueClientErr(wErr)
-		}
-		return resp.Events, nil
 	})
 	if err != nil {
 		return nil, err

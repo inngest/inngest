@@ -1634,6 +1634,37 @@ func (s *KVShard) appendReplicatedToWALLocked(recs []wal.Record) error {
 	return flushChunk(batch)
 }
 
+// advanceCommitOnOverlayFullLocked advances the commit watermark on the
+// already-durable WAL prefix before returning kvstore.ErrOverlayFull so a
+// follower whose overlay filled with uncommitted records still learns the
+// leader's commit point and can persist/apply and drain its overlay instead of
+// deadlocking on repeated rejected resends.
+func (s *KVShard) advanceCommitOnOverlayFullLocked(leaderCommittedLSN uint64) {
+	maxLSN := s.walLastLSN.Load()
+	if s.wal != nil {
+		if dur := s.DurableLSN(); dur > maxLSN {
+			maxLSN = dur
+		}
+	}
+	commitTarget := min(leaderCommittedLSN, maxLSN)
+	if commitTarget > 0 {
+		if commitTarget > s.committedLSN.Load() {
+			s.advanceCommittedWatermarkOnly(commitTarget)
+		} else {
+			if tbl := s.table.Load(); tbl != nil {
+				tbl.AdvanceCommit(commitTarget)
+			}
+			if s.wal != nil {
+				s.wal.RecordCommittedLSN(s.shardID, commitTarget)
+			}
+		}
+	}
+	if s.onOverlayPressure != nil {
+		s.onOverlayPressure()
+	}
+	s.NotifyPersistedCommit()
+}
+
 // ApplyReplicatedWithCommit durably appends recs into the local WAL, adds
 // RecKVOp records to the table overlay (never directly to the engine), and
 // advances the commit watermark up to min(leaderCommittedLSN, durableLSN).
@@ -1667,9 +1698,7 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 						return err
 					}
 					if !ok {
-						if s.onOverlayPressure != nil {
-							s.onOverlayPressure()
-						}
+						s.advanceCommitOnOverlayFullLocked(leaderCommittedLSN)
 						return kvstore.ErrOverlayFull
 					}
 				}
@@ -1681,8 +1710,8 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 		}
 
 		if err := s.applyWALRecordsLocked(recs, s.deferEngineApply); err != nil {
-			if errors.Is(err, kvstore.ErrOverlayFull) && s.onOverlayPressure != nil {
-				s.onOverlayPressure()
+			if errors.Is(err, kvstore.ErrOverlayFull) {
+				s.advanceCommitOnOverlayFullLocked(leaderCommittedLSN)
 			}
 			return err
 		}

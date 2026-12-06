@@ -2553,38 +2553,62 @@ func (r *Replica) completePromotion(
 	// retrying bounded drain timeouts until the drain completes or this replica
 	// is deposed, so a slow drain never permanently fences the sole in-sync
 	// replica in ModeInit.
-	sim.BuggifyYield("replica.promote.before_flush_pending")
-	flushBackoff := 50 * time.Millisecond
-	for {
-		err := r.flushPendingReplicatedOnPromote(ctx, promoteCtx)
-		if err == nil {
-			break
-		}
-		if !retryTransientConfirm ||
-			!errors.Is(err, context.DeadlineExceeded) ||
-			r.storeUnhealthy() != nil ||
-			ctx.Err() != nil ||
-			promoteCtx.Err() != nil {
-			return fmt.Errorf("cluster: flush pending replicated on promotion: %w", err)
-		}
-		if r.cfg.Coordinator != nil {
-			if latestTbl := r.cfg.Coordinator.Table(); latestTbl != nil && latestTbl.Version >= tbl.Version {
-				if row, ok := latestTbl.Shard(r.shardID); !ok || row.Primary != r.nodeID || row.Term != promotedTerm {
-					return ErrTermStale
+	drainPendingReplicated := func() error {
+		flushBackoff := 50 * time.Millisecond
+		for {
+			err := r.flushPendingReplicatedOnPromote(ctx, promoteCtx)
+			if err == nil {
+				return nil
+			}
+			if !retryTransientConfirm ||
+				!errors.Is(err, context.DeadlineExceeded) ||
+				r.storeUnhealthy() != nil ||
+				ctx.Err() != nil ||
+				promoteCtx.Err() != nil {
+				return fmt.Errorf("cluster: flush pending replicated on promotion: %w", err)
+			}
+			if r.cfg.Coordinator != nil {
+				if latestTbl := r.cfg.Coordinator.Table(); latestTbl != nil && latestTbl.Version >= tbl.Version {
+					if row, ok := latestTbl.Shard(r.shardID); !ok || row.Primary != r.nodeID || row.Term != promotedTerm {
+						return ErrTermStale
+					}
 				}
 			}
+			if sleepErr := sleepClock(ctx, r.cfg.Clock, flushBackoff); sleepErr != nil {
+				return sleepErr
+			}
+			flushBackoff = min(flushBackoff*2, 250*time.Millisecond)
 		}
-		if sleepErr := sleepClock(ctx, r.cfg.Clock, flushBackoff); sleepErr != nil {
-			return sleepErr
-		}
-		flushBackoff = min(flushBackoff*2, 250*time.Millisecond)
+	}
+
+	sim.BuggifyYield("replica.promote.before_flush_pending")
+	if err := drainPendingReplicated(); err != nil {
+		return err
 	}
 	if enableCommitForward != nil {
 		enableCommitForward()
 	}
 	syncCommitted := max(curLSN, rep.CommittedLSN())
+	advancedCommit := false
 	if syncCommitted > r.store.CommittedLSN() {
 		r.store.SetCommittedLSN(syncCommitted)
+		advancedCommit = true
+	}
+	// After SetCommittedLSN advances commit across the newly-committed
+	// uncommitted suffix and term barrier, drain again before posting
+	// evPromoteComplete / calling Unfence so PrimaryAppliedCoversCommitted
+	// (AppliedLSN >= CommittedLSN && LastApplyError == nil) holds prior to
+	// unfencing.
+	needPostCommitDrain := advancedCommit || r.store.AppliedLSN() < r.store.CommittedLSN()
+	if !needPostCommitDrain {
+		if qs, ok := r.store.(*QueueShard); ok && qs.HasPendingApply() {
+			needPostCommitDrain = true
+		}
+	}
+	if needPostCommitDrain {
+		if err := drainPendingReplicated(); err != nil {
+			return err
+		}
 	}
 
 	sim.BuggifyYield("replica.promote.before_complete_event")

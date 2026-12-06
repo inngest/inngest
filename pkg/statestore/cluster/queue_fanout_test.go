@@ -648,14 +648,20 @@ func TestQueueFanoutBulkTruncationPagination(t *testing.T) {
 	queueBulkResponseMaxBytesOverride.Store(9 * 1024)
 	t.Cleanup(func() { queueBulkResponseMaxBytesOverride.Store(0) })
 
-	var collected []string
-	fromMS := int64(0)
-	pages := 0
+	var (
+		collected      []string
+		hasAfterCursor bool
+		afterAtMS      int64
+		afterItemHash  stqueue.ItemKey
+		pages          int
+	)
 	for {
 		page, err := c.QueuePeekPointer(ctx, stqueue.PeekPointerReq{
-			Pointer:  ptr0,
-			FromMS:   fromMS,
-			MaxItems: 100,
+			Pointer:         ptr0,
+			MaxItems:        100,
+			HasAfterCursor:  hasAfterCursor,
+			AfterAtMS:       afterAtMS,
+			AfterItemIDHash: afterItemHash,
 		})
 		require.NoError(t, err)
 		require.NotEmpty(t, page.Items, "truncated page must always return >= 1 item for forward progress")
@@ -667,7 +673,10 @@ func TestQueueFanoutBulkTruncationPagination(t *testing.T) {
 			break
 		}
 		require.LessOrEqual(t, len(page.Items), 2)
-		fromMS = page.Items[len(page.Items)-1].AtMS + 1
+		last := page.Items[len(page.Items)-1]
+		hasAfterCursor = true
+		afterAtMS = last.AtMS
+		afterItemHash = last.ItemIDHash
 	}
 	require.GreaterOrEqual(t, pages, 3, "must paginate across multiple truncated pages")
 	require.Equal(t, wantIDs, collected)
@@ -682,18 +691,33 @@ func TestQueueFanoutBulkTruncationPagination(t *testing.T) {
 	require.Len(t, singlePage.Items, 1)
 	require.True(t, singlePage.Truncated)
 
-	// Verify ItemsByGroup also truncates cleanly when response exceeds the ceiling.
-	// 5 GroupJobSummary items = 23 + 5*151 = 778 bytes > 350 bytes ceiling -> 2 items fit.
+	// Verify raw single-RPC ItemsByGroup truncates cleanly when response exceeds the ceiling,
+	// while Client.QueueItemsByGroup transparently auto-paginates to return all 5 items.
+	// 5 GroupJobSummary items = 23 + 5*151 = 778 bytes > 350 bytes ceiling -> 2 items per page.
 	queueBulkResponseMaxBytesOverride.Store(350)
-	truncGroup, err := c.QueueItemsByGroup(ctx, stqueue.ItemsByGroupReq{
+	sr0, ok := tbl.Shard(shardIDs[0])
+	require.True(t, ok)
+	rawGrpReq, err := EncodeQueueItemsByGroupReq(QueueItemsByGroupReq{
+		Header: ClientHeader{ShardID: shardIDs[0], Epoch: sr0.Epoch, TableVersion: tbl.Version},
+		Req:    stqueue.ItemsByGroupReq{GroupID: gid, GroupScope: g0},
+	})
+	require.NoError(t, err)
+	_, rawGrpBytes, err := tc.clientTr.CallBulk(ctx, tc.addrs[sr0.Primary], MsgQueueItemsByGroup, rawGrpReq)
+	require.NoError(t, err)
+	rawGrpResp, err := DecodeQueueItemsByGroupResp(rawGrpBytes)
+	require.NoError(t, err)
+	require.True(t, rawGrpResp.Truncated)
+	require.Len(t, rawGrpResp.Items, 2)
+
+	allGroup, err := c.QueueItemsByGroup(ctx, stqueue.ItemsByGroupReq{
 		GroupID:    gid,
 		GroupScope: g0,
 	})
 	require.NoError(t, err)
-	require.True(t, truncGroup.Truncated)
-	require.Len(t, truncGroup.Items, 2)
+	require.False(t, allGroup.Truncated)
+	require.Len(t, allGroup.Items, numItems)
 
-	// Verify ListPointers and ReadyPointers truncation helpers bound responses while returning >= 1 item.
+	// Verify ListPointers and ReadyPointers auto-paginate across truncated pages.
 	for i := range 3 {
 		p := makeQueuePointerForGroup(g0, uint64(100+i), uint64(200+i))
 		_, err := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
@@ -705,16 +729,169 @@ func TestQueueFanoutBulkTruncationPagination(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	// Header(7) + 1*160 = 167 <= 200 < Header(7) + 2*160 = 327 -> truncates to 1 pointer on shard 0.
+	// Header(7) + 1*160 = 167 <= 200 < Header(7) + 2*160 = 327 -> 1 pointer per wire page.
 	queueBulkResponseMaxBytesOverride.Store(200)
-	truncPtrs, err := c.QueueListPointers(ctx, ptr0.Scope, stqueue.ScopeLevelL4)
+	allPtrs, err := c.QueueListPointers(ctx, ptr0.Scope, stqueue.ScopeLevelL4)
 	require.NoError(t, err)
-	require.Len(t, truncPtrs, 1)
+	require.Len(t, allPtrs, 4)
 
-	// Header(7) + 1*128 = 135 <= 200 < Header(7) + 2*128 = 263 -> truncates to 1 ready event on shard 0.
-	truncReady, err := c.QueueReadyPointers(ctx)
+	// Header(7) + 1*128 = 135 <= 200 < Header(7) + 2*128 = 263 -> 1 ready event per wire page.
+	allReady, err := c.QueueReadyPointers(ctx)
 	require.NoError(t, err)
-	require.Len(t, truncReady, 1)
+	require.Len(t, allReady, 3)
+}
+
+func TestQueueFanoutAutoPaginationComplete(t *testing.T) {
+	tc := newQueueTCPCluster(t, 3, 3, 2)
+	ctx := context.Background()
+	c := tc.client
+
+	shardIDs := c.QueueShardIDs()
+	require.Len(t, shardIDs, 3)
+	tbl := tc.coord.Table()
+
+	// Seed 12 distinct pointers across all 3 shards (4 per shard), all due
+	// immediately and sharing one GroupID so ListPointers, ReadyPointers, and
+	// ItemsByGroup (both fan-out and single-shard) all span multiple pages.
+	sharedGID := testBytes16(0xB7)
+	wantPtrs := make(map[stqueue.PointerKey]bool, 12)
+	wantItemHashes := make(map[stqueue.ItemKey]bool, 12)
+	var firstScope [16]byte
+	var firstScopeHashes []stqueue.ItemKey
+
+	for sIdx, sid := range shardIDs {
+		scope := findQueueGroupForShard(t, tbl, sid, uint64(700+sIdx*31))
+		if sIdx == 0 {
+			firstScope = scope
+		}
+		for pIdx := range 4 {
+			ptr := makeQueuePointerForGroup(scope, uint64(10+pIdx), uint64(500+sIdx*10+pIdx))
+			res, err := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(fmt.Sprintf("autopage-s%d-p%d", sIdx, pIdx)),
+				GroupID: sharedGID,
+				AtMS:    tc.clk.NowMS() - 100,
+				Payload: []byte("autopage-payload"),
+			})
+			require.NoError(t, err)
+			wantPtrs[ptr] = true
+			wantItemHashes[res.ItemIDHash] = true
+			if sIdx == 0 {
+				firstScopeHashes = append(firstScopeHashes, res.ItemIDHash)
+			}
+		}
+	}
+
+	// Count RPC calls per message ID across all node handlers to prove multi-page pagination occurred.
+	var listRPCs, readyRPCs, groupRPCs atomic.Int32
+	tc.handlerMu.Lock()
+	for id, h := range tc.handlers {
+		orig := h
+		tc.handlers[id] = func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			switch msgID {
+			case MsgQueueListPointers:
+				listRPCs.Add(1)
+			case MsgQueueReadyPointers:
+				readyRPCs.Add(1)
+			case MsgQueueItemsByGroup:
+				groupRPCs.Add(1)
+			}
+			return orig(hctx, msgID, payload)
+		}
+	}
+	tc.handlerMu.Unlock()
+
+	// Force tiny 512-byte bulk ceiling so every shard requires multiple pages.
+	queueBulkResponseMaxBytesOverride.Store(512)
+	t.Cleanup(func() { queueBulkResponseMaxBytesOverride.Store(0) })
+
+	// 1. QueueListPointers (fan-out across all 3 shards) returns 100% of 12 pointers with zero drops or duplicates.
+	ptrs, err := c.QueueListPointers(ctx, stqueue.ScopePath{}, 0)
+	require.NoError(t, err)
+	require.Len(t, ptrs, len(wantPtrs))
+	gotPtrs := make(map[stqueue.PointerKey]bool, len(ptrs))
+	for _, p := range ptrs {
+		require.False(t, gotPtrs[p.Pointer], "duplicate pointer %v from QueueListPointers", p.Pointer)
+		gotPtrs[p.Pointer] = true
+	}
+	require.Equal(t, wantPtrs, gotPtrs)
+	require.Greater(t, int(listRPCs.Load()), len(shardIDs), "QueueListPointers must issue multiple pages per shard")
+
+	// 2. QueueReadyPointers (fan-out across all 3 shards) returns 100% of 12 ready events.
+	readyEvs, err := c.QueueReadyPointers(ctx)
+	require.NoError(t, err)
+	require.Len(t, readyEvs, len(wantPtrs))
+	gotReady := make(map[stqueue.PointerKey]bool, len(readyEvs))
+	for _, ev := range readyEvs {
+		require.False(t, gotReady[ev.Pointer], "duplicate ready event %v from QueueReadyPointers", ev.Pointer)
+		gotReady[ev.Pointer] = true
+	}
+	require.Equal(t, wantPtrs, gotReady)
+	require.Greater(t, int(readyRPCs.Load()), len(shardIDs), "QueueReadyPointers must issue multiple pages per shard")
+
+	// 3. QueueItemsByGroup (fan-out across all 3 shards) returns 100% of 12 items with !Truncated.
+	allGrp, err := c.QueueItemsByGroup(ctx, stqueue.ItemsByGroupReq{GroupID: sharedGID})
+	require.NoError(t, err)
+	require.False(t, allGrp.Truncated)
+	require.Len(t, allGrp.Items, len(wantItemHashes))
+	gotItems := make(map[stqueue.ItemKey]bool, len(allGrp.Items))
+	for _, it := range allGrp.Items {
+		require.False(t, gotItems[it.ItemIDHash], "duplicate item %x from QueueItemsByGroup", it.ItemIDHash)
+		gotItems[it.ItemIDHash] = true
+	}
+	require.Equal(t, wantItemHashes, gotItems)
+	require.Greater(t, int(groupRPCs.Load()), len(shardIDs), "QueueItemsByGroup must issue multiple pages per shard")
+
+	// 4. QueueItemsByGroup (single-shard L4 hint) also paginates cleanly with tiny 300-byte ceiling.
+	queueBulkResponseMaxBytesOverride.Store(300)
+	singleGrp, err := c.QueueItemsByGroup(ctx, stqueue.ItemsByGroupReq{
+		GroupID:    sharedGID,
+		GroupScope: firstScope,
+	})
+	require.NoError(t, err)
+	require.False(t, singleGrp.Truncated)
+	require.Len(t, singleGrp.Items, len(firstScopeHashes))
+
+	// 5. S-P1-6: QueueWakeGroup rejects zero Pointer == nil && GroupScope == zero with ErrInvalidArg.
+	require.ErrorIs(t, c.QueueWakeGroup(ctx, stqueue.WakeGroupReq{}), stqueue.ErrInvalidArg)
+
+	// 6. H4 scatterGatherQueue immediate-hit short-circuiting: QueueGetItem
+	// without a hint succeeds immediately when the item lives on healthy shard A
+	// even while shard B is blackholed/failing over!
+	targetItemHash := firstScopeHashes[0]
+	unavailableSID := shardIDs[1]
+	srUnavail, ok := tbl.Shard(unavailableSID)
+	require.True(t, ok)
+
+	unblockStalled := make(chan struct{})
+	t.Cleanup(func() { close(unblockStalled) })
+	var shardBCanceled atomic.Bool
+
+	tc.handlerMu.Lock()
+	origUnavailHandler := tc.handlers[srUnavail.Primary]
+	tc.handlers[srUnavail.Primary] = func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == MsgQueueGetItem {
+			req, decErr := DecodeQueueGetItemReq(payload)
+			if decErr == nil && req.Header.ShardID == unavailableSID {
+				select {
+				case <-hctx.Done():
+					shardBCanceled.Store(true)
+					return 0, nil, hctx.Err()
+				case <-unblockStalled:
+					return 0, nil, ErrPeerUnavailable
+				}
+			}
+		}
+		return origUnavailHandler(hctx, msgID, payload)
+	}
+	tc.handlerMu.Unlock()
+
+	getStart := time.Now()
+	gotItem, getErr := c.QueueGetItem(ctx, stqueue.GetItemReq{ItemIDHash: targetItemHash})
+	getElapsed := time.Since(getStart)
+	require.NoError(t, getErr, "scatter-gather QueueGetItem must succeed immediately on healthy shard A while shard B is unavailable")
+	require.Equal(t, targetItemHash, gotItem.ItemIDHash)
+	require.Less(t, getElapsed, 2*time.Second, "scatter-gather hit must short-circuit without waiting for stalled shard B (elapsed=%v)", getElapsed)
 }
 
 func TestQueueFanoutPartialFailureConvergence(t *testing.T) {

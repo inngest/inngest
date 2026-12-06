@@ -2491,10 +2491,12 @@ func EncodeQueueItemsByGroupReq(req QueueItemsByGroupReq) ([]byte, error) {
 }
 
 func appendQueueItemsByGroupReq(dst []byte, req QueueItemsByGroupReq) ([]byte, error) {
-	w := newBinWriterInto(dst, queueClientHeaderSize+32)
+	w := newBinWriterInto(dst, queueClientHeaderSize+32+1+queueItemKeyWireSize)
 	w.putClientHeader(req.Header)
 	w.putBytes16(req.Req.GroupID)
 	w.putBytes16(req.Req.GroupScope)
+	w.putBool(req.HasAfterCursor)
+	w.putItemKey(req.AfterItemIDHash)
 	return w.buf, nil
 }
 
@@ -2509,6 +2511,12 @@ func DecodeQueueItemsByGroupReq(b []byte) (QueueItemsByGroupReq, error) {
 		return req, err
 	}
 	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.HasAfterCursor, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.AfterItemIDHash, err = r.getItemKey(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -3771,10 +3779,11 @@ func EncodeQueuePauseScopeReq(req QueuePauseScopeReq) ([]byte, error) {
 }
 
 func appendQueuePauseScopeReq(dst []byte, req QueuePauseScopeReq) ([]byte, error) {
-	w := newBinWriterInto(dst, queueClientHeaderSize+1+16)
+	w := newBinWriterInto(dst, queueClientHeaderSize+1+16+8)
 	w.putClientHeader(req.Header)
 	w.putUint8(req.Req.Level)
 	w.putBytes16(req.Req.ScopeID)
+	w.putUint64(req.Req.Version)
 	return w.buf, nil
 }
 
@@ -3789,6 +3798,9 @@ func DecodeQueuePauseScopeReq(b []byte) (QueuePauseScopeReq, error) {
 		return req, err
 	}
 	if req.Req.ScopeID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.Version, err = r.getUint64(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -3823,10 +3835,11 @@ func EncodeQueueUnpauseScopeReq(req QueueUnpauseScopeReq) ([]byte, error) {
 }
 
 func appendQueueUnpauseScopeReq(dst []byte, req QueueUnpauseScopeReq) ([]byte, error) {
-	w := newBinWriterInto(dst, queueClientHeaderSize+1+16)
+	w := newBinWriterInto(dst, queueClientHeaderSize+1+16+8)
 	w.putClientHeader(req.Header)
 	w.putUint8(req.Req.Level)
 	w.putBytes16(req.Req.ScopeID)
+	w.putUint64(req.Req.Version)
 	return w.buf, nil
 }
 
@@ -3841,6 +3854,9 @@ func DecodeQueueUnpauseScopeReq(b []byte) (QueueUnpauseScopeReq, error) {
 		return req, err
 	}
 	if req.Req.ScopeID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.Version, err = r.getUint64(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -4013,12 +4029,15 @@ func EncodeQueuePeekPointerReq(req QueuePeekPointerReq) ([]byte, error) {
 }
 
 func appendQueuePeekPointerReq(dst []byte, req QueuePeekPointerReq) ([]byte, error) {
-	w := newBinWriterInto(dst, queueClientHeaderSize+queuePointerKeyWireSize+24)
+	w := newBinWriterInto(dst, queueClientHeaderSize+queuePointerKeyWireSize+24+1+8+queueItemKeyWireSize)
 	w.putClientHeader(req.Header)
 	w.putPointerKey(req.Req.Pointer)
 	w.putInt64(req.Req.FromMS)
 	w.putInt64(req.Req.UntilMS)
 	w.putInt64(int64(req.Req.MaxItems))
+	w.putBool(req.Req.HasAfterCursor)
+	w.putInt64(req.Req.AfterAtMS)
+	w.putItemKey(req.Req.AfterItemIDHash)
 	return w.buf, nil
 }
 
@@ -4043,6 +4062,15 @@ func DecodeQueuePeekPointerReq(b []byte) (QueuePeekPointerReq, error) {
 		return req, err
 	}
 	req.Req.MaxItems = int(maxItems)
+	if req.Req.HasAfterCursor, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.Req.AfterAtMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.AfterItemIDHash, err = r.getItemKey(); err != nil {
+		return req, err
+	}
 	if err := r.checkDone(); err != nil {
 		return req, err
 	}
@@ -4199,10 +4227,12 @@ func EncodeQueueListPointersReq(req QueueListPointersReq) ([]byte, error) {
 }
 
 func appendQueueListPointersReq(dst []byte, req QueueListPointersReq) ([]byte, error) {
-	w := newBinWriterInto(dst, queueClientHeaderSize+queueScopePathWireSize+1)
+	w := newBinWriterInto(dst, queueClientHeaderSize+queueScopePathWireSize+1+1+16)
 	w.putClientHeader(req.Header)
 	w.putScopePath(req.Scope)
 	w.putUint8(req.Level)
+	w.putBool(req.HasAfterCursor)
+	w.putBytes16(req.AfterPointerHash)
 	return w.buf, nil
 }
 
@@ -4217,6 +4247,12 @@ func DecodeQueueListPointersReq(b []byte) (QueueListPointersReq, error) {
 		return req, err
 	}
 	if req.Level, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.HasAfterCursor, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.AfterPointerHash, err = r.getBytes16(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -4284,8 +4320,10 @@ func EncodeQueueReadyPointersReq(req QueueReadyPointersReq) ([]byte, error) {
 }
 
 func appendQueueReadyPointersReq(dst []byte, req QueueReadyPointersReq) ([]byte, error) {
-	w := newBinWriterInto(dst, queueClientHeaderSize)
+	w := newBinWriterInto(dst, queueClientHeaderSize+1+16)
 	w.putClientHeader(req.Header)
+	w.putBool(req.HasAfterCursor)
+	w.putBytes16(req.AfterPointerHash)
 	return w.buf, nil
 }
 
@@ -4294,6 +4332,12 @@ func DecodeQueueReadyPointersReq(b []byte) (QueueReadyPointersReq, error) {
 	var req QueueReadyPointersReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.HasAfterCursor, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.AfterPointerHash, err = r.getBytes16(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {

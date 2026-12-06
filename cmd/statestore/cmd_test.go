@@ -56,6 +56,9 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, dataDir, cfg.DataDir)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
+	require.Equal(t, cluster.DefaultKVCacheBytes, cfg.KVCacheBytes)
+	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.KVMemTableBytes)
+	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.QueueColdIndexMemTableBytes)
 	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.KeyTTL)
 	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.ClaimTTL)
 	require.Equal(t, 30*time.Second, cfg.DrainTimeout)
@@ -175,7 +178,14 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
 
-	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv")...)
+	// Bootstrapping with --shard-kinds kv and no --kv-shards produces 0 shards and must fail.
+	_, code, err = parseNodeConfig(t, base("--shard-kinds", "kv")...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "at least one shard")
+
+	// With --no-bootstrap, a kv-only joiner node may have 0 local bootstrap shards.
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv", "--no-bootstrap")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
@@ -271,7 +281,7 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem), cfg.ShardKinds)
 
 	t.Setenv(envPrefix+"SHARD_KINDS", "kv")
-	cfg, code, err = parseNodeConfig(t, base()...)
+	cfg, code, err = parseNodeConfig(t, base("--no-bootstrap")...)
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindKV), cfg.ShardKinds)
@@ -315,6 +325,43 @@ func TestCommandQueueFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, code)
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV, cluster.ShardKindQueue), cfg.ShardKinds)
+	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.QueueColdIndexMemTableBytes)
+
+	// Bootstrapping --shard-kinds queue without --queue-shards must fail fast.
+	_, code, err = parseNodeConfig(t, base("--shard-kinds", "queue")...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "at least one shard")
+
+	// Non-bootstrap queue-only node without --queue-shards is valid.
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "queue", "--no-bootstrap")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, 0, cfg.QueueShardCount)
+	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.QueueColdIndexMemTableBytes)
+
+	// Heterogeneous --shard-kinds queue budget check catches undersized --kv-cache-bytes.
+	_, code, err = parseNodeConfig(t, base(
+		"--shard-kinds", "queue",
+		"--bootstrap-expect", "10",
+		"--queue-shards", "48",
+		"--kv-cache-bytes", fmt.Sprintf("%d", int64(512<<20)),
+	)...)
+	require.Error(t, err)
+	require.Equal(t, 2, code)
+	require.ErrorContains(t, err, "shared pebble kv cache")
+
+	// Verify --kv-cache-bytes flag help documents the shared KV + Queue formula.
+	var kvCacheUsage string
+	for _, f := range nodeCommand().Flags {
+		if f.Names()[0] == "kv-cache-bytes" {
+			kvCacheUsage = f.(*cli.Int64Flag).Usage
+			break
+		}
+	}
+	require.Contains(t, kvCacheUsage, "kv-memtable-bytes")
+	require.Contains(t, kvCacheUsage, "queue-cold-index-memtable-bytes")
+	require.Contains(t, kvCacheUsage, "256 MiB")
 
 	t.Run("env overrides", func(t *testing.T) {
 		t.Setenv(envPrefix+"QUEUE_SHARDS", "3")

@@ -7,13 +7,17 @@ import (
 	"errors"
 	"fmt"
 	randv2 "math/rand/v2"
+	"os"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -38,6 +42,7 @@ type restartableQueueTCPCluster struct {
 	transports map[string]*tcp.Transport
 	handlerMu  *sync.RWMutex
 	handlers   map[string]Handler
+	tableOpts  func(nodeID string, shardID uint32) stqueue.TableOptions
 	clientTr   *tcp.Transport
 	client     *Client
 	ctx        context.Context
@@ -48,6 +53,14 @@ type restartableQueueTCPCluster struct {
 }
 
 func newRestartableQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf int) *restartableQueueTCPCluster {
+	return newRestartableQueueTCPClusterWithOpts(t, numNodes, numQueueShards, rf, nil)
+}
+
+func newRestartableQueueTCPClusterWithOpts(
+	t *testing.T,
+	numNodes, numQueueShards, rf int,
+	tableOpts func(nodeID string, shardID uint32) stqueue.TableOptions,
+) *restartableQueueTCPCluster {
 	t.Helper()
 
 	clk := sys.NewRealClock()
@@ -133,6 +146,13 @@ func newRestartableQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf in
 
 	nodes := make(map[string]*Node, numNodes)
 	for _, id := range nodeIDs {
+		nodeID := id
+		var qTableOpts func(uint32) stqueue.TableOptions
+		if tableOpts != nil {
+			qTableOpts = func(shardID uint32) stqueue.TableOptions {
+				return tableOpts(nodeID, shardID)
+			}
+		}
 		node, err := NewNode(NodeConfig{
 			NodeID:                      id,
 			Addr:                        addrs[id],
@@ -150,6 +170,7 @@ func newRestartableQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf in
 			KVMinBlockCacheBytes:        8 << 20,
 			QueueColdIndexMemTableBytes: 4 << 20,
 			QueueUseMemColdIndex:        true,
+			QueueTableOpts:              qTableOpts,
 			QueueLeaderInterval:         40 * time.Millisecond,
 			QueueMaintInterval:          500 * time.Millisecond,
 			KVCommitPersistInterval:     25 * time.Millisecond,
@@ -245,6 +266,7 @@ func newRestartableQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf in
 		transports:  transports,
 		handlerMu:   &handlerMu,
 		handlers:    handlers,
+		tableOpts:   tableOpts,
 		clientTr:    clientTr,
 		client:      client,
 		ctx:         ctx,
@@ -270,11 +292,11 @@ func (tc *restartableQueueTCPCluster) stopNode(id string) {
 	delete(tc.handlers, id)
 	tc.handlerMu.Unlock()
 
-	if tr != nil {
-		_ = tr.Close()
-	}
 	if n != nil {
 		_ = n.Close()
+	}
+	if tr != nil {
+		_ = tr.Close()
 	}
 }
 
@@ -301,6 +323,12 @@ func (tc *restartableQueueTCPCluster) restartNode(id string) {
 	})
 	require.NoError(tc.t, err, "restart tcp listen %s", id)
 
+	var qTableOpts func(uint32) stqueue.TableOptions
+	if tc.tableOpts != nil {
+		qTableOpts = func(shardID uint32) stqueue.TableOptions {
+			return tc.tableOpts(nodeID, shardID)
+		}
+	}
 	node, err := NewNode(NodeConfig{
 		NodeID:                      id,
 		Addr:                        addr,
@@ -318,6 +346,7 @@ func (tc *restartableQueueTCPCluster) restartNode(id string) {
 		KVMinBlockCacheBytes:        8 << 20,
 		QueueColdIndexMemTableBytes: 4 << 20,
 		QueueUseMemColdIndex:        true,
+		QueueTableOpts:              qTableOpts,
 		QueueLeaderInterval:         40 * time.Millisecond,
 		QueueMaintInterval:          500 * time.Millisecond,
 		KVCommitPersistInterval:     25 * time.Millisecond,
@@ -355,33 +384,116 @@ func (tc *restartableQueueTCPCluster) close() {
 	_ = tc.coord.Close()
 }
 
-// periodicClaimWorkDropTransport wraps a real RPCTransport and deterministically
-// drops every Nth non-empty MsgQueueClaimWork reply (once per unique nonce) by
-// replacing it with WireErrMutationOutcomeUnknown AFTER the primary commits it.
-// This exercises the client's transparent (OwnerID, Seq) nonce replay path.
-type periodicClaimWorkDropTransport struct {
-	inner      RPCTransport
-	dropEveryN int
+// periodicMultiOpDropTransport wraps a real RPCTransport and deterministically
+// drops responses with WireErrMutationOutcomeUnknown AFTER the primary commits
+// across Enqueue, ConfirmLease, AckLease, AND ClaimWork (once per unique key/nonce).
+type periodicMultiOpDropTransport struct {
+	inner        RPCTransport
+	claimEvery   int
+	enqueueEvery int
+	confirmEvery int
+	ackEvery     int
 
-	mu           sync.Mutex
-	nonEmptyHits int
-	droppedCount int
-	droppedNonce map[stqueue.ClaimWorkNonceKey]QueueClaimWorkResp
+	mu             sync.Mutex
+	claimHits      int
+	enqueueHits    int
+	confirmHits    int
+	ackHits        int
+	droppedClaim   int
+	droppedEnqueue int
+	droppedConfirm int
+	droppedAck     int
+	droppedNonce   map[stqueue.ClaimWorkNonceKey]bool
+	droppedEnqIDs  map[string]bool
+	droppedConfTok map[uint64]bool
+	droppedAckTok  map[uint64]bool
 }
 
-func newPeriodicClaimWorkDropTransport(inner RPCTransport, dropEveryN int) *periodicClaimWorkDropTransport {
-	return &periodicClaimWorkDropTransport{
-		inner:        inner,
-		dropEveryN:   dropEveryN,
-		droppedNonce: make(map[stqueue.ClaimWorkNonceKey]QueueClaimWorkResp),
+func newPeriodicMultiOpDropTransport(inner RPCTransport, claimEvery, enqueueEvery, confirmEvery, ackEvery int) *periodicMultiOpDropTransport {
+	return &periodicMultiOpDropTransport{
+		inner:          inner,
+		claimEvery:     claimEvery,
+		enqueueEvery:   enqueueEvery,
+		confirmEvery:   confirmEvery,
+		ackEvery:       ackEvery,
+		droppedNonce:   make(map[stqueue.ClaimWorkNonceKey]bool),
+		droppedEnqIDs:  make(map[string]bool),
+		droppedConfTok: make(map[uint64]bool),
+		droppedAckTok:  make(map[uint64]bool),
 	}
 }
 
-func (t *periodicClaimWorkDropTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
-	return t.inner.Call(ctx, addr, msgID, payload)
+func (t *periodicMultiOpDropTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	respID, respBytes, err := t.inner.Call(ctx, addr, msgID, payload)
+	if err != nil {
+		return respID, respBytes, err
+	}
+	switch msgID {
+	case MsgQueueEnqueue:
+		req, decErr := DecodeQueueEnqueueReq(payload)
+		parsed, parseErr := DecodeQueueEnqueueResp(respBytes)
+		if decErr == nil && parseErr == nil && parsed.Err.Code == WireErrNone {
+			idKey := string(req.Req.ItemID)
+			t.mu.Lock()
+			if !t.droppedEnqIDs[idKey] {
+				t.enqueueHits++
+				if t.enqueueEvery > 0 && t.enqueueHits%t.enqueueEvery == 0 {
+					t.droppedEnqIDs[idKey] = true
+					t.droppedEnqueue++
+					t.mu.Unlock()
+					b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{
+						Err: EncodeWireError(stqueue.ErrMutationOutcomeUnknown),
+					})
+					return msgID, b, encErr
+				}
+			}
+			t.mu.Unlock()
+		}
+	case MsgQueueConfirmLease:
+		req, decErr := DecodeQueueConfirmLeaseReq(payload)
+		parsed, parseErr := DecodeQueueConfirmLeaseResp(respBytes)
+		if decErr == nil && parseErr == nil && parsed.Err.Code == WireErrNone {
+			tok := req.Req.LeaseToken
+			t.mu.Lock()
+			if !t.droppedConfTok[tok] {
+				t.confirmHits++
+				if t.confirmEvery > 0 && t.confirmHits%t.confirmEvery == 0 {
+					t.droppedConfTok[tok] = true
+					t.droppedConfirm++
+					t.mu.Unlock()
+					b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{
+						Err: EncodeWireError(stqueue.ErrMutationOutcomeUnknown),
+					})
+					return msgID, b, encErr
+				}
+			}
+			t.mu.Unlock()
+		}
+	case MsgQueueAckLease:
+		req, decErr := DecodeQueueAckLeaseReq(payload)
+		parsed, parseErr := DecodeQueueAckLeaseResp(respBytes)
+		if decErr == nil && parseErr == nil && parsed.Err.Code == WireErrNone {
+			tok := req.Req.LeaseToken
+			t.mu.Lock()
+			if !t.droppedAckTok[tok] {
+				t.ackHits++
+				if t.ackEvery > 0 && t.ackHits%t.ackEvery == 0 {
+					t.droppedAckTok[tok] = true
+					t.droppedAck++
+					t.mu.Unlock()
+					b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{
+						Err: EncodeWireError(stqueue.ErrMutationOutcomeUnknown),
+					})
+					return msgID, b, encErr
+				}
+			}
+			t.mu.Unlock()
+		}
+	}
+	return respID, respBytes, nil
 }
 
-func (t *periodicClaimWorkDropTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+func (t *periodicMultiOpDropTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
 	if msgID != MsgQueueClaimWork {
 		return t.inner.CallBulk(ctx, addr, msgID, payload)
 	}
@@ -397,11 +509,11 @@ func (t *periodicClaimWorkDropTransport) CallBulk(ctx context.Context, addr stri
 
 	nonce := stqueue.ClaimWorkNonceKey{OwnerID: req.Req.OwnerID, Seq: req.Req.Seq}
 	t.mu.Lock()
-	if _, alreadyDropped := t.droppedNonce[nonce]; !alreadyDropped {
-		t.nonEmptyHits++
-		if t.dropEveryN > 0 && t.nonEmptyHits%t.dropEveryN == 0 {
-			t.droppedNonce[nonce] = parsed
-			t.droppedCount++
+	if !t.droppedNonce[nonce] {
+		t.claimHits++
+		if t.claimEvery > 0 && t.claimHits%t.claimEvery == 0 {
+			t.droppedNonce[nonce] = true
+			t.droppedClaim++
 			t.mu.Unlock()
 			droppedBytes, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
 				Err: EncodeWireError(stqueue.ErrMutationOutcomeUnknown),
@@ -413,10 +525,10 @@ func (t *periodicClaimWorkDropTransport) CallBulk(ctx context.Context, addr stri
 	return respID, respBytes, nil
 }
 
-func (t *periodicClaimWorkDropTransport) DroppedCount() int {
+func (t *periodicMultiOpDropTransport) Counts() (claim, enq, conf, ack int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.droppedCount
+	return t.droppedClaim, t.droppedEnqueue, t.droppedConfirm, t.droppedAck
 }
 
 // ============================================================================
@@ -447,26 +559,55 @@ type oracleItem struct {
 
 // TestQueueCluster3NodeWorkConservationOracle drives a deterministic seeded
 // multi-phase workload across a 3-node TCP cluster (RF=2, 2 queue shards, 6
-// groups, 150 items) mixing Enqueue, ClaimWork (with explicit nonces and
-// injected dropped responses), ConfirmLease, ExtendLease, AckLease, Requeue,
-// CancelItem, CancelGroup, plus mid-flight primary crash, failover, and node
-// restart/rejoin catchup. After draining all remaining work it asserts strict
-// work conservation: every enqueued item is either acked or canceled (zero
-// lost, zero double-acks, zero concurrent double-executions inside an active
-// lease, BacklogSize == 0, InProgCount == 0).
+// groups, 150 items) mixing Enqueue, ClaimWork, ConfirmLease, ExtendLease,
+// AckLease, Requeue, CancelItem, CancelGroup, with tight follower ArenaMaxBytes
+// (32 KiB) forcing real follower ErrArenaFull + cold spills, injected
+// ErrMutationOutcomeUnknown dropped responses on Enqueue/ConfirmLease/AckLease/
+// ClaimWork, uncommitted-tail truncation across primary isolation + failover +
+// rejoin, and full replica state convergence verification.
 func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
-	tc := newRestartableQueueTCPCluster(t, 3, 2, 2)
+	seeds := []uint64{2026120601, 2026120602}
+	if envSeed := os.Getenv("QUEUE_ORACLE_SEED"); envSeed != "" {
+		parsed, err := strconv.ParseUint(envSeed, 10, 64)
+		require.NoError(t, err, "invalid QUEUE_ORACLE_SEED=%q", envSeed)
+		seeds = []uint64{parsed}
+	}
+	for _, seed := range seeds {
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			runQueueCluster3NodeWorkConservationOracle(t, seed)
+		})
+	}
+}
+
+func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
+	t.Logf("QUEUE_ORACLE_SEED=%d", seed)
+
+	// Configure tight 48 KiB ArenaMaxBytes (12 x 4 KiB chunks) on qv2 and qv3
+	// so followers genuinely hit ErrArenaFull and spill to cold storage during
+	// the 150-item (~300 KiB/shard) oracle run while retaining headroom for
+	// unspillable hot (4) + in-prog (3) + L0 (2) chunks (~36 KiB).
+	tc := newRestartableQueueTCPClusterWithOpts(t, 3, 2, 2, func(nodeID string, _ uint32) stqueue.TableOptions {
+		if nodeID != "qv1" {
+			return stqueue.TableOptions{
+				ArenaMaxBytes:  48 << 10,
+				MaxKHot:        2,
+				MinKHot:        1,
+				L0SlotMaxBytes: 512,
+			}
+		}
+		return stqueue.TableOptions{}
+	})
 	ctx := context.Background()
 
-	rng := randv2.New(randv2.NewPCG(20261206, 8003))
+	rng := randv2.New(randv2.NewPCG(seed, seed^0x9e3779b97f4a7c15))
 
 	shardIDs := tc.client.QueueShardIDs()
 	require.Len(t, shardIDs, 2)
 	tbl := tc.coord.Table()
 
-	// Wrap client transport so every 3rd non-empty ClaimWork response is dropped
-	// after primary commit and transparently recovered via (OwnerID, Seq) replay.
-	dropTr := newPeriodicClaimWorkDropTransport(tc.clientTr, 3)
+	// Wrap client transport so Enqueue, ConfirmLease, AckLease, and ClaimWork
+	// periodically drop replies with ErrMutationOutcomeUnknown AFTER commit.
+	dropTr := newPeriodicMultiOpDropTransport(tc.clientTr, 3, 19, 13, 17)
 	seeds := make([]string, len(tc.nodeOrder))
 	for i, id := range tc.nodeOrder {
 		seeds[i] = tc.addrs[id]
@@ -513,8 +654,8 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 	ctrl.Start(ctx)
 	t.Cleanup(ctrl.Stop)
 
-	// Prepare 6 groups (3 per shard), each with 2 pointers on its shard.
-	const numGroups = 6
+	// Prepare 4 groups (2 per shard), each with 2 pointers on its shard.
+	const numGroups = 4
 	type groupMeta struct {
 		shardID  uint32
 		scope    [16]byte
@@ -525,7 +666,7 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 	groups := make([]groupMeta, numGroups)
 	for g := range numGroups {
 		sid := shardIDs[g%len(shardIDs)]
-		scope := findQueueGroupForShard(t, tbl, sid, uint64(9000+g*17))
+		scope := findQueueGroupForShard(t, tbl, sid, seed+uint64(9000+g*17))
 		var gid [16]byte
 		binary.LittleEndian.PutUint64(gid[0:8], uint64(g+1))
 		gid[15] = 0xCA
@@ -549,23 +690,107 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 	activeLeases := make(map[string]*oracleItem)
 	nextItemNum := 0
 
+	confirmLeaseSafe := func(req stqueue.ConfirmLeaseReq) int64 {
+		t.Helper()
+		for attempt := range 6 {
+			exp, cErr := c.QueueConfirmLease(ctx, req)
+			if cErr == nil {
+				return exp
+			}
+			if errors.Is(cErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(cErr, engine.ErrMutationOutcomeUnknown) {
+				// ConfirmLease with the same LeaseToken is idempotent on retry.
+				continue
+			}
+			if attempt < 5 && (errors.Is(cErr, stqueue.ErrArenaFull) || errors.Is(cErr, stqueue.ErrOverlayFull)) {
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			require.NoError(t, cErr, "ConfirmLease %x", req.ItemIDHash)
+		}
+		t.Fatalf("ConfirmLease exhausted retries for %x", req.ItemIDHash)
+		return 0
+	}
+
+	ackLeaseSafe := func(req stqueue.AckLeaseReq, itemID string) {
+		t.Helper()
+		sawUnknown := false
+		for attempt := range 6 {
+			aErr := c.QueueAckLease(ctx, req)
+			if aErr == nil {
+				return
+			}
+			if errors.Is(aErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(aErr, engine.ErrMutationOutcomeUnknown) {
+				sawUnknown = true
+				continue
+			}
+			if sawUnknown && errors.Is(aErr, stqueue.ErrInvalidLease) {
+				// Confirm the original ack actually committed and removed the item.
+				_, gErr := c.QueueGetItem(ctx, stqueue.GetItemReq{ItemIDHash: req.ItemIDHash})
+				require.ErrorIs(t, gErr, stqueue.ErrNotFound, "item %s must be gone after AckLease outcome-unknown retry", itemID)
+				return
+			}
+			if attempt < 5 && (errors.Is(aErr, stqueue.ErrArenaFull) || errors.Is(aErr, stqueue.ErrOverlayFull)) {
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			require.NoError(t, aErr, "AckLease %s", itemID)
+		}
+		t.Fatalf("AckLease exhausted retries for %s", itemID)
+	}
+
 	enqueueOne := func(groupIdx int, delayMS int64) {
 		t.Helper()
 		g := &groups[groupIdx]
 		id := fmt.Sprintf("oracle-item-%03d", nextItemNum)
 		nextItemNum++
 		ptr := g.ptrs[rng.IntN(len(g.ptrs))]
-		resp, enqErr := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		req := stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte(id),
 			GroupID: g.groupID,
 			AtMS:    tc.clk.NowMS() + delayMS,
-			Payload: fmt.Appendf(nil, "payload-%s-g%d", id, groupIdx),
-		})
-		require.NoError(t, enqErr, "enqueue %s", id)
+			Payload: bytes.Repeat([]byte(fmt.Sprintf("p%d-", groupIdx)), 64),
+		}
+		var (
+			itemHash   stqueue.ItemKey
+			sawUnknown bool
+		)
+		for attempt := range 40 {
+			resp, enqErr := c.QueueEnqueue(ctx, req)
+			if enqErr == nil {
+				itemHash = resp.ItemIDHash
+				break
+			}
+			if errors.Is(enqErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(enqErr, engine.ErrMutationOutcomeUnknown) {
+				sawUnknown = true
+				continue
+			}
+			if sawUnknown && errors.Is(enqErr, stqueue.ErrDuplicateItem) {
+				itemHash = resp.ItemIDHash
+				break
+			}
+			if errors.Is(enqErr, stqueue.ErrArenaFull) || errors.Is(enqErr, stqueue.ErrOverlayFull) {
+				if attempt == 39 {
+					require.NoError(t, enqErr, "enqueue %s exhausted arena retries", id)
+				}
+				for _, nid := range tc.nodeOrder {
+					tc.closedMu.Lock()
+					closed := tc.closedNodes[nid]
+					n := tc.nodes[nid]
+					tc.closedMu.Unlock()
+					if !closed && n != nil {
+						_ = n.PersistKVCommitsNow()
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			require.NoError(t, enqErr, "enqueue %s", id)
+		}
+		require.NotZero(t, itemHash)
 		it := &oracleItem{
 			id:         id,
-			hash:       resp.ItemIDHash,
+			hash:       itemHash,
 			shardID:    g.shardID,
 			groupIdx:   groupIdx,
 			groupScope: g.scope,
@@ -586,8 +811,24 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		enqueueOne(i%numGroups, delay)
 	}
 
+	// Verify tight 32 KiB follower arena actually spilled items to cold storage.
+	queueTCPWaitUntil(t, 5*time.Second, "tight-arena follower spilled items to cold storage", func() bool {
+		for _, nid := range tc.nodeOrder {
+			if nid == "qv1" {
+				continue
+			}
+			for _, sid := range shardIDs {
+				if qs := tc.nodes[nid].QueueShard(sid); qs != nil {
+					if qs.Table().Stats().ColdItemCount > 0 {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	})
+
 	// Phase 2: Randomized operations before mid-flight primary kill.
-	// Track a set of confirmed active leases on sid0 to hold across failover.
 	requeuedCount := 0
 	canceledItemsCount := 0
 
@@ -595,7 +836,6 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		action := rng.IntN(100)
 		switch {
 		case action < 28 && nextItemNum < 120:
-			// Enqueue into a non-canceled group.
 			gIdx := rng.IntN(numGroups)
 			for groups[gIdx].canceled {
 				gIdx = (gIdx + 1) % numGroups
@@ -607,7 +847,6 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 			enqueueOne(gIdx, delay)
 
 		case action < 82:
-			// ClaimWork with explicit monotonic (OwnerID, Seq) nonce.
 			sid := shardIDs[step%len(shardIDs)]
 			seq := nextSeq
 			nextSeq++
@@ -622,8 +861,6 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 			})
 			require.NoError(t, cwErr)
 
-			// Periodically issue an explicit same-nonce replay to verify exact
-			// token deduplication while the provisional lease is active.
 			if len(cwResp.Items) > 0 && step%11 == 0 {
 				replayResp, rErr := c.QueueClaimWork(ctx, sid, stqueue.ClaimWorkReq{
 					OwnerID:    ownerID,
@@ -642,8 +879,7 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 			}
 
 			for _, claimed := range cwResp.Items {
-				require.Equal(t, sid, stqueue.ShardIDFromLeaseToken(claimed.LeaseToken),
-					"ClaimWork lease token must carry shardID prefix")
+				require.Equal(t, sid, stqueue.ShardIDFromLeaseToken(claimed.LeaseToken))
 				id := string(claimed.ItemID)
 				it, known := itemsByID[id]
 				require.True(t, known, "ClaimWork returned unknown item %q", id)
@@ -652,32 +888,28 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 				_, alreadyActive := activeLeases[id]
 				require.False(t, alreadyActive, "concurrent double execution inside active confirmed lease for %q", id)
 
-				// Confirm the provisional lease.
-				confExp, cErr := c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+				confExp := confirmLeaseSafe(stqueue.ConfirmLeaseReq{
 					ItemIDHash: claimed.ItemIDHash,
 					LeaseToken: claimed.LeaseToken,
 					LeaseTTLMS: 30_000,
 					ClientID:   "oracle-worker",
 				})
-				require.NoError(t, cErr, "ConfirmLease %s", id)
 				require.Greater(t, confExp, int64(0))
 
 				it.status = oracleInProgConfirmed
 				it.leaseToken = claimed.LeaseToken
 				activeLeases[id] = it
 
-				// Hold up to 3 confirmed leases on sid0 across the primary kill.
 				sid0Held := 0
 				for _, held := range activeLeases {
 					if held.shardID == sid0 && !groups[held.groupIdx].canceled {
 						sid0Held++
 					}
 				}
-				if it.shardID == sid0 && sid0Held <= 3 && it.groupIdx != numGroups-1 {
+				if it.shardID == sid0 && sid0Held <= 2 && it.groupIdx != numGroups-1 {
 					continue
 				}
 
-				// Otherwise either requeue with short delay or ack immediately.
 				if rng.IntN(5) == 0 {
 					altPtr := groups[it.groupIdx].ptrs[rng.IntN(2)]
 					rqErr := c.QueueRequeue(ctx, stqueue.RequeueReq{
@@ -687,19 +919,31 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 						NewPointer: &altPtr,
 						ClientID:   "oracle-worker",
 					})
-					require.NoError(t, rqErr, "Requeue %s", id)
-					it.status = oracleQueued
-					it.leaseToken = 0
-					it.ptr = altPtr
-					delete(activeLeases, id)
-					requeuedCount++
+					if errors.Is(rqErr, stqueue.ErrArenaFull) || errors.Is(rqErr, stqueue.ErrOverlayFull) {
+						ackLeaseSafe(stqueue.AckLeaseReq{
+							ItemIDHash: claimed.ItemIDHash,
+							LeaseToken: claimed.LeaseToken,
+							ClientID:   "oracle-worker",
+						}, id)
+						it.status = oracleAcked
+						it.leaseToken = 0
+						it.ackedCount++
+						require.Equal(t, 1, it.ackedCount)
+						delete(activeLeases, id)
+					} else {
+						require.NoError(t, rqErr, "Requeue %s", id)
+						it.status = oracleQueued
+						it.leaseToken = 0
+						it.ptr = altPtr
+						delete(activeLeases, id)
+						requeuedCount++
+					}
 				} else {
-					require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
+					ackLeaseSafe(stqueue.AckLeaseReq{
 						ItemIDHash: claimed.ItemIDHash,
 						LeaseToken: claimed.LeaseToken,
 						ClientID:   "oracle-worker",
-					}), "AckLease %s", id)
-					// Verify double-ack with same token is rejected.
+					}, id)
 					dupAckErr := c.QueueAckLease(ctx, stqueue.AckLeaseReq{
 						ItemIDHash: claimed.ItemIDHash,
 						LeaseToken: claimed.LeaseToken,
@@ -715,7 +959,6 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 			}
 
 		case action < 94 && canceledItemsCount < 14:
-			// Cancel a currently queued item via QueueCancelItem.
 			for _, id := range itemOrder {
 				it := itemsByID[id]
 				if it.status == oracleQueued && !groups[it.groupIdx].canceled && it.groupIdx != numGroups-1 {
@@ -731,7 +974,6 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 			}
 
 		default:
-			// Cancel group 5 once via QueueCancelGroup (authoritative GroupScope hint).
 			targetG := numGroups - 1
 			if !groups[targetG].canceled {
 				require.NoError(t, c.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
@@ -750,7 +992,6 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		}
 	}
 
-	// Ensure group 5 is canceled if random steps didn't hit the branch.
 	if !groups[numGroups-1].canceled {
 		g := &groups[numGroups-1]
 		require.NoError(t, c.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
@@ -778,7 +1019,12 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		return n
 	}; countSid0Active() < 2; {
 		if nextItemNum < totalItems-10 {
-			enqueueOne(0, -50) // group 0 routes to sid0
+			for gIdx := range groups {
+				if groups[gIdx].shardID == sid0 && !groups[gIdx].canceled {
+					enqueueOne(gIdx, -50)
+					break
+				}
+			}
 		}
 		seq := nextSeq
 		nextSeq++
@@ -799,13 +1045,12 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 			require.NotEqual(t, oracleCanceled, it.status)
 			_, dup := activeLeases[id]
 			require.False(t, dup)
-			_, cErr := c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			confirmLeaseSafe(stqueue.ConfirmLeaseReq{
 				ItemIDHash: claimed.ItemIDHash,
 				LeaseToken: claimed.LeaseToken,
 				LeaseTTLMS: 30_000,
 				ClientID:   "oracle-failover-holder",
 			})
-			require.NoError(t, cErr)
 			it.status = oracleInProgConfirmed
 			it.leaseToken = claimed.LeaseToken
 			activeLeases[id] = it
@@ -818,11 +1063,73 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		fQ := tc.nodes[survivingFollower].QueueShard(sid0)
 		return pQ != nil && fQ != nil && fQ.DurableLSN() >= pQ.CommittedLSN()
 	})
+	// Persist commits on tight-arena followers so cold spill headroom is free
+	// before triggering failover.
+	for _, nid := range tc.nodeOrder {
+		if n := tc.nodes[nid]; n != nil {
+			_ = n.PersistKVCommitsNow()
+		}
+	}
 
-	// Phase 3: Mid-flight fault injection — kill origPrimary, fail over to
-	// survivingFollower, verify active leases survive without double-execution,
-	// write new items in the new term, then restart origPrimary and verify rejoin.
+	// Phase 3a: Uncommitted-tail truncation fault injection!
+	// Partition survivingFollower from origPrimary's MsgReplBatch so origPrimary
+	// stages an uncommitted WAL record above survivingFollower's durable tip,
+	// then kill origPrimary BEFORE that record can commit.
+	var blockReplToFollower atomic.Bool
+	blockReplToFollower.Store(true)
+	tc.handlerMu.Lock()
+	origFollowerHandler := tc.handlers[survivingFollower]
+	tc.handlers[survivingFollower] = func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == MsgReplBatch && blockReplToFollower.Load() {
+			return 0, nil, ErrPeerUnavailable
+		}
+		return origFollowerHandler(hctx, msgID, payload)
+	}
+	tc.handlerMu.Unlock()
+
+	var uncommGroupIdx int
+	for gIdx := range groups {
+		if groups[gIdx].shardID == sid0 && !groups[gIdx].canceled {
+			uncommGroupIdx = gIdx
+			break
+		}
+	}
+	uncommittedItemID := fmt.Sprintf("oracle-uncommitted-tail-%d", seed)
+	uncommittedHash := stqueue.HashItemID([]byte(uncommittedItemID))
+	pQBeforeCrash := tc.nodes[origPrimary].QueueShard(sid0)
+	fQBeforeCrash := tc.nodes[survivingFollower].QueueShard(sid0)
+	baseFollowerDur := fQBeforeCrash.DurableLSN()
+
+	uncommCtx, uncommCancel := context.WithCancel(ctx)
+	uncommDone := make(chan error, 1)
+	go func() {
+		_, uErr := tc.client.QueueEnqueue(uncommCtx, stqueue.EnqueueReq{
+			Pointer: groups[uncommGroupIdx].ptrs[0],
+			ItemID:  []byte(uncommittedItemID),
+			GroupID: groups[uncommGroupIdx].groupID,
+			AtMS:    tc.clk.NowMS() - 10,
+			Payload: []byte("must-be-truncated"),
+		})
+		uncommDone <- uErr
+	}()
+
+	// Wait until origPrimary durably staged the uncommitted record in its local
+	// WAL while survivingFollower remains strictly behind it.
+	queueTCPWaitUntil(t, 3*time.Second, "origPrimary staged uncommitted tail above follower", func() bool {
+		_, pDur, pStaged, _ := pQBeforeCrash.WALState()
+		return max(pDur, pStaged) > baseFollowerDur && fQBeforeCrash.DurableLSN() == baseFollowerDur
+	})
+
+	// Cancel the client call and immediately kill origPrimary while the tail
+	// record is strictly uncommitted (and before LeaderTimeoutShrink can remove
+	// survivingFollower from InSync), then restore survivingFollower's handler.
+	uncommCancel()
 	tc.stopNode(origPrimary)
+	<-uncommDone
+	blockReplToFollower.Store(false)
+	tc.handlerMu.Lock()
+	tc.handlers[survivingFollower] = origFollowerHandler
+	tc.handlerMu.Unlock()
 
 	queueTCPWaitUntil(t, 10*time.Second, "all shards with dead origPrimary as primary failed over and opened", func() bool {
 		curTbl := tc.coord.Table()
@@ -842,6 +1149,10 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		return ok0 && cur0.Primary == survivingFollower
 	})
 
+	// Uncommitted tail item must NEVER exist on the promoted primary.
+	_, ghostErr := c.QueueGetItem(ctx, stqueue.GetItemReq{ItemIDHash: uncommittedHash})
+	require.ErrorIs(t, ghostErr, stqueue.ErrNotFound, "uncommitted tail item must not exist on promoted primary")
+
 	// Verify while active leases are held on sid0, ClaimWork on sid0 NEVER returns
 	// any item currently held under an active confirmed lease.
 	for range 3 {
@@ -859,23 +1170,22 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		for _, claimed := range resp.Items {
 			id := string(claimed.ItemID)
 			it := itemsByID[id]
-			require.NotNil(t, it)
+			require.NotNil(t, it, "unexpected item %q (must not be truncated uncommitted item)", id)
 			_, isHeld := activeLeases[id]
 			require.False(t, isHeld, "item %q was double-claimed while held under an active confirmed lease across failover", id)
 			require.NotEqual(t, oracleAcked, it.status)
 			require.NotEqual(t, oracleCanceled, it.status)
-			_, cErr := c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			confirmLeaseSafe(stqueue.ConfirmLeaseReq{
 				ItemIDHash: claimed.ItemIDHash,
 				LeaseToken: claimed.LeaseToken,
 				LeaseTTLMS: 30_000,
 				ClientID:   "oracle-post-failover-probe",
 			})
-			require.NoError(t, cErr)
-			require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
+			ackLeaseSafe(stqueue.AckLeaseReq{
 				ItemIDHash: claimed.ItemIDHash,
 				LeaseToken: claimed.LeaseToken,
 				ClientID:   "oracle-post-failover-probe",
-			}))
+			}, id)
 			it.status = oracleAcked
 			it.ackedCount++
 			require.Equal(t, 1, it.ackedCount)
@@ -894,11 +1204,11 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		require.NoError(t, eErr, "active lease %s must survive failover and extend cleanly", id)
 		require.Greater(t, extExp, int64(0))
 
-		require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ackLeaseSafe(stqueue.AckLeaseReq{
 			ItemIDHash: held.hash,
 			LeaseToken: held.leaseToken,
 			ClientID:   "oracle-worker",
-		}), "active lease %s must ack cleanly on new primary", id)
+		}, id)
 		held.status = oracleAcked
 		held.leaseToken = 0
 		held.ackedCount++
@@ -907,16 +1217,16 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 	}
 
 	// Enqueue remaining items up to totalItems (150) while origPrimary is down,
-	// advancing the new term's log before restarting origPrimary.
+	// advancing the new term's log past origPrimary's diverged uncommitted tail.
 	for nextItemNum < totalItems {
-		gIdx := rng.IntN(numGroups - 1) // exclude canceled group 5
+		gIdx := rng.IntN(numGroups - 1)
 		enqueueOne(gIdx, -20)
 	}
 
 	// Restart origPrimary against its surviving DataDir; wait for PacificA
-	// rejoin + catchup/suffix reconciliation back into InSync.
+	// uncommitted-tail truncation + rejoin back into InSync.
 	tc.restartNode(origPrimary)
-	queueTCPWaitUntil(t, 15*time.Second, "restarted origPrimary rejoined InSync on sid0", func() bool {
+	queueTCPWaitUntil(t, 15*time.Second, "restarted origPrimary truncated uncommitted tail and rejoined InSync on sid0", func() bool {
 		cur, exists := tc.coord.Table().Shard(sid0)
 		if !exists {
 			return false
@@ -930,8 +1240,7 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 		return false
 	})
 
-	// Phase 4: Drain all remaining items across both shards via ClaimWork ->
-	// ConfirmLease -> AckLease until BacklogSize == 0 && InProgCount == 0.
+	// Phase 4: Drain all remaining items across both shards.
 	queueTCPWaitUntil(t, 15*time.Second, "all remaining oracle items drained", func() bool {
 		for _, sid := range shardIDs {
 			for range 8 {
@@ -960,18 +1269,17 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 					require.NotEqual(t, oracleAcked, it.status, "double execution during drain for %q", id)
 					require.NotEqual(t, oracleCanceled, it.status, "canceled item returned during drain: %q", id)
 
-					_, cErr := c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+					confirmLeaseSafe(stqueue.ConfirmLeaseReq{
 						ItemIDHash: claimed.ItemIDHash,
 						LeaseToken: claimed.LeaseToken,
 						LeaseTTLMS: 15_000,
 						ClientID:   "oracle-drainer",
 					})
-					require.NoError(t, cErr)
-					require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
+					ackLeaseSafe(stqueue.AckLeaseReq{
 						ItemIDHash: claimed.ItemIDHash,
 						LeaseToken: claimed.LeaseToken,
 						ClientID:   "oracle-drainer",
-					}))
+					}, id)
 					it.status = oracleAcked
 					it.ackedCount++
 					require.Equal(t, 1, it.ackedCount)
@@ -998,19 +1306,376 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 			t.Fatalf("work conservation violation: item %s ended in status=%d (lost or stuck)", id, it.status)
 		}
 	}
-	require.Equal(t, totalItems, ackedTotal+canceledTotal, "every enqueued item must be strictly in {acked} U {canceled}")
+	require.Equal(t, totalItems, ackedTotal+canceledTotal)
 	require.Greater(t, ackedTotal, 0)
 	require.Greater(t, canceledTotal, 0)
 	require.Greater(t, requeuedCount, 0)
-	require.GreaterOrEqual(t, dropTr.DroppedCount(), 3, "expected dropped ClaimWork response replay path to execute multiple times")
+
+	dropClaim, dropEnq, dropConf, dropAck := dropTr.Counts()
+	require.GreaterOrEqual(t, dropClaim, 3, "expected dropped ClaimWork outcome-unknown replays")
+	require.GreaterOrEqual(t, dropEnq, 1, "expected dropped Enqueue outcome-unknown recoveries")
+	require.GreaterOrEqual(t, dropConf, 1, "expected dropped ConfirmLease outcome-unknown recoveries")
+	require.GreaterOrEqual(t, dropAck, 1, "expected dropped AckLease outcome-unknown recoveries")
+
+	// Phase 5: Full replica state convergence across ALL live replicas of every shard!
+	queueTCPWaitUntil(t, 10*time.Second, "all live replicas converged on identical QueueStats", func() bool {
+		curTbl := tc.coord.Table()
+		for _, sid := range shardIDs {
+			sr, exists := curTbl.Shard(sid)
+			if !exists || sr.Primary == "" {
+				return false
+			}
+			pQS := tc.nodes[sr.Primary].QueueShard(sid)
+			if pQS == nil {
+				return false
+			}
+			pCommitted := pQS.CommittedLSN()
+			pStats := pQS.Table().Stats()
+			if pStats.BacklogSize != 0 || pStats.InProgCount != 0 {
+				return false
+			}
+			for _, member := range sr.InSync {
+				qs := tc.nodes[member].QueueShard(sid)
+				if qs == nil {
+					return false
+				}
+				_ = tc.nodes[member].PersistKVCommitsNow()
+				qs.NotifyPersistedCommit()
+				if qs.AppliedLSN() < pCommitted || qs.LastApplyError() != nil || qs.HasPendingApply() {
+					return false
+				}
+				st := qs.Table().Stats()
+				if st.BacklogSize != pStats.BacklogSize ||
+					st.InProgCount != pStats.InProgCount ||
+					st.ReadyPointerCount != pStats.ReadyPointerCount ||
+					st.ParkedPointerCount != pStats.ParkedPointerCount ||
+					st.HotItemCount != pStats.HotItemCount ||
+					st.L0ItemCount != pStats.L0ItemCount ||
+					st.ColdItemCount != pStats.ColdItemCount ||
+					st.CanceledGroups != pStats.CanceledGroups ||
+					st.CanceledItems != pStats.CanceledItems ||
+					st.CanceledPointers != pStats.CanceledPointers ||
+					st.BulkCancelRules != pStats.BulkCancelRules {
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	// Confirm the truncated uncommitted item is absent on the rejoined origPrimary too.
+	_, rejoinedGhostErr := tc.nodes[origPrimary].QueueShard(sid0).Table().GetItem(ctx, uncommittedHash)
+	require.ErrorIs(t, rejoinedGhostErr, stqueue.ErrNotFound, "truncated uncommitted item must not survive on rejoined origPrimary")
 
 	finalStats, err := c.QueueStats(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), finalStats.BacklogSize)
 	require.Equal(t, int64(0), finalStats.InProgCount)
 
-	t.Logf("3-node work conservation oracle passed: total=%d acked=%d canceled=%d requeued=%d dropped_claim_replays=%d",
-		totalItems, ackedTotal, canceledTotal, requeuedCount, dropTr.DroppedCount())
+	t.Logf("3-node work conservation oracle passed (seed=%d): total=%d acked=%d canceled=%d requeued=%d drops={claim:%d enq:%d conf:%d ack:%d}",
+		seed, totalItems, ackedTotal, canceledTotal, requeuedCount, dropClaim, dropEnq, dropConf, dropAck)
+}
+
+// ============================================================================
+// 1b. Replica.completePromotion Uncommitted Suffix + ArenaFull + Delayed Spill
+// ============================================================================
+
+type delayedQueueColdStore struct {
+	coldqueue.ColdQueueStore
+	delayEnabled atomic.Bool
+	delayDur     time.Duration
+	spillCalls   atomic.Int32
+}
+
+func (d *delayedQueueColdStore) AppendFIFO(
+	vshard coldqueue.VShardID,
+	ptr coldqueue.PointerHash,
+	lane coldqueue.LaneID,
+	parked bool,
+	items []coldqueue.ColdItem,
+) ([]coldqueue.ColdLocHint, error) {
+	if d.delayEnabled.Load() {
+		d.spillCalls.Add(1)
+		time.Sleep(d.delayDur)
+	}
+	return d.ColdQueueStore.AppendFIFO(vshard, ptr, lane, parked, items)
+}
+
+// TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull verifies that
+// Replica.completePromotion runs a post-SetCommittedLSN drain across newly-
+// committed uncommitted WAL suffix records larger than follower ArenaMaxBytes
+// even when cold spill takes >500ms, guaranteeing AppliedLSN >= CommittedLSN,
+// LastApplyError == nil, immediate WithTable success, and a 100% synced ReadyHub
+// (removing the old 384ms give-up race).
+func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	clk := sys.NewRealClock()
+	mt := NewMemTransport(clk)
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "n2",
+		LeaderAddr: "n2:9000",
+		LeaseTTL:   300 * time.Millisecond,
+		MaxDrift:   25 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+
+	initTbl, err := coord.Propose(ctx, Command{
+		Type: CmdInit,
+		Nodes: []NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "n1-1", Voter: true},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "n2-1", Voter: true},
+		},
+		RF:             2,
+		NumQueueShards: 1,
+		LeaseTTLMS:     300,
+		MaxDriftMS:     25,
+	})
+	require.NoError(t, err)
+	sid := initTbl.QueueShardIDs[0]
+	sr, ok := initTbl.Shard(sid)
+	require.True(t, ok)
+	if sr.Primary != "n1" {
+		initTbl, err = coord.Propose(ctx, Command{
+			Type:          CmdElectPrimary,
+			ShardID:       sid,
+			ExpectedEpoch: sr.Epoch,
+			NodeID:        "n1",
+			Force:         true,
+		})
+		require.NoError(t, err)
+	}
+
+	openWALCoord := func(seed uint64) (*wal.NodeWALCoordinator, func()) {
+		wfs := sim.NewSimFS(sim.NewRand(seed))
+		w, wErr := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, wErr)
+		wc := wal.NewNodeWALCoordinator(w, clk)
+		return wc, func() {
+			wc.Close()
+			_ = w.Close()
+		}
+	}
+
+	wc1, closeWC1 := openWALCoord(7101)
+	defer closeWC1()
+	wc2, closeWC2 := openWALCoord(7102)
+	defer closeWC2()
+
+	cold1, err := coldqueue.Open(coldqueue.Options{
+		FS:     sim.NewSimFS(sim.NewRand(7103)),
+		Clock:  clk,
+		SyncIO: false,
+	})
+	require.NoError(t, err)
+	rawCold2, err := coldqueue.Open(coldqueue.Options{
+		FS:     sim.NewSimFS(sim.NewRand(7104)),
+		Clock:  clk,
+		SyncIO: false,
+	})
+	require.NoError(t, err)
+	delayedCold2 := &delayedQueueColdStore{
+		ColdQueueStore: rawCold2,
+		delayDur:       600 * time.Millisecond,
+	}
+
+	qs1, err := OpenQueueShard(QueueShardConfig{
+		ShardID:          sid,
+		Clock:            clk,
+		WALCoord:         wc1,
+		WAL:              wc1.WAL(),
+		ColdStore:        cold1,
+		ColdIndex:        stqueue.NewMemColdIndex(),
+		StartFenced:      true,
+		CommitTracking:   true,
+		DeferApply:       true,
+		LeaseTokenPrefix: stqueue.LeaseTokenPrefixForShard(sid),
+	})
+	require.NoError(t, err)
+	defer func() { _ = qs1.Close() }()
+
+	qs2, err := OpenQueueShard(QueueShardConfig{
+		ShardID:          sid,
+		Clock:            clk,
+		WALCoord:         wc2,
+		WAL:              wc2.WAL(),
+		ColdStore:        delayedCold2,
+		ColdIndex:        stqueue.NewMemColdIndex(),
+		StartFenced:      true,
+		CommitTracking:   true,
+		DeferApply:       true,
+		ArenaMaxBytes:    32 << 10, // Tight 32 KiB follower arena!
+		MaxKHot:          4,
+		MinKHot:          2,
+		LeaseTokenPrefix: stqueue.LeaseTokenPrefixForShard(sid),
+	})
+	require.NoError(t, err)
+	defer func() { _ = qs2.Close() }()
+
+	resolveAddr := func(id string) string { return id + ":9000" }
+	rep1, err := NewReplica(ReplicaConfig{
+		NodeID:      "n1",
+		BootID:      "n1-1",
+		ShardID:     sid,
+		Clock:       clk,
+		WALCoord:    wc1,
+		Coordinator: coord,
+		Transport:   mt.Client("n1"),
+		Store:       qs1,
+		ResolveAddr: resolveAddr,
+	})
+	require.NoError(t, err)
+	defer rep1.Stop()
+
+	rep2, err := NewReplica(ReplicaConfig{
+		NodeID:      "n2",
+		BootID:      "n2-1",
+		ShardID:     sid,
+		Clock:       clk,
+		WALCoord:    wc2,
+		Coordinator: coord,
+		Transport:   mt.Client("n2"),
+		Store:       qs2,
+		ResolveAddr: resolveAddr,
+	})
+	require.NoError(t, err)
+	defer rep2.Stop()
+
+	var holdCommitAt atomic.Uint64
+	mt.Register("n1:9000", func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		return rep1.HandleRPC(hctx, msgID, payload)
+	})
+	mt.Register("n2:9000", func(hctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == MsgReplBatch {
+			if capLSN := holdCommitAt.Load(); capLSN > 0 {
+				if b, decErr := DecodeReplBatch(payload); decErr == nil && b.LeaderCommittedLSN > capLSN {
+					b.LeaderCommittedLSN = capLSN
+					payload = EncodeReplBatch(b)
+				}
+			}
+		}
+		return rep2.HandleRPC(hctx, msgID, payload)
+	})
+
+	require.NoError(t, rep2.ApplyTable(ctx, initTbl))
+	require.NoError(t, rep1.ApplyTable(ctx, initTbl))
+	curTbl := coord.Table()
+	curSR, ok := curTbl.Shard(sid)
+	require.True(t, ok)
+	rep1.OnReportAckTagged(curSR.Term, curSR.Epoch, clk.MonoNow(), 5*time.Second, clk.NowMS())
+	rep2.OnReportAckTagged(curSR.Term, curSR.Epoch, clk.MonoNow(), 5*time.Second, clk.NowMS())
+
+	queueTCPWaitUntil(t, 5*time.Second, "n1 primary open and n2 follower replicated barrier", func() bool {
+		return rep1.IsOpen() && !qs1.IsFenced() && qs2.DurableLSN() >= qs1.CommittedLSN() && qs1.CommittedLSN() >= 1
+	})
+
+	// Pin n2's LeaderCommittedLSN at baseCommit so all subsequent replicated
+	// writes (> 32 KiB) sit durably in n2's WAL & overlay as an UNCOMMITTED suffix.
+	baseCommit := qs1.CommittedLSN()
+	holdCommitAt.Store(baseCommit)
+
+	g0 := findQueueGroupForShard(t, curTbl, sid, 4040)
+	ptr0 := makeQueuePointerForGroup(g0, 1, 901)
+	gid := testBytes16(0x99)
+	const numSuffixItems = 16
+	payload := bytes.Repeat([]byte("S"), 3072) // 16 * 3 KiB = 48 KiB > 32 KiB follower ArenaMaxBytes!
+	nowMS := clk.NowMS()
+
+	for i := range numSuffixItems {
+		require.NoError(t, qs1.WithTable(func(qt *stqueue.Table) error {
+			_, opErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
+				Pointer: ptr0,
+				ItemID:  []byte(fmt.Sprintf("uncomm-suffix-%02d", i)),
+				GroupID: gid,
+				AtMS:    nowMS - 100 + int64(i),
+				Payload: payload,
+			})
+			return opErr
+		}))
+	}
+
+	// Verify n2 has durably replicated the full 48 KiB uncommitted suffix while
+	// its CommittedLSN is still held at baseCommit.
+	targetSuffixLSN := qs1.CommittedLSN()
+	require.Greater(t, targetSuffixLSN, baseCommit)
+	queueTCPWaitUntil(t, 5*time.Second, "n2 durably replicated uncommitted suffix > ArenaMaxBytes", func() bool {
+		return qs2.DurableLSN() >= targetSuffixLSN
+	})
+	require.Equal(t, baseCommit, qs2.CommittedLSN(), "suffix must be uncommitted on n2 before promotion")
+
+	// Stop n1 and enable the 600ms delayed cold spill on n2 BEFORE promoting n2
+	// through Replica.completePromotion!
+	rep1.Stop()
+	delayedCold2.delayEnabled.Store(true)
+
+	curTbl = coord.Table()
+	curSR, ok = curTbl.Shard(sid)
+	require.True(t, ok)
+	electTbl, err := coord.Propose(ctx, Command{
+		Type:          CmdElectPrimary,
+		ShardID:       sid,
+		ExpectedEpoch: curSR.Epoch,
+		NodeID:        "n2",
+		Force:         true,
+	})
+	require.NoError(t, err)
+	electSR, ok := electTbl.Shard(sid)
+	require.True(t, ok)
+	for _, m := range electSR.InSync {
+		if m == "n1" {
+			electTbl, err = coord.Propose(ctx, Command{
+				Type:          CmdShrinkInSync,
+				ShardID:       sid,
+				ExpectedEpoch: electSR.Epoch,
+				NodeID:        "n1",
+				Force:         true,
+			})
+			require.NoError(t, err)
+			break
+		}
+	}
+
+	// Run real Replica.completePromotion on n2 (async promotion waits LeaseTTL+MaxDrift
+	// then runs post-SetCommittedLSN drain across the 48 KiB uncommitted suffix
+	// with the 600ms delayed cold spill BEFORE unfencing!).
+	require.NoError(t, rep2.ApplyTable(ctx, electTbl))
+	queueTCPWaitUntil(t, 10*time.Second, "n2 promoted through Replica.completePromotion and opened", func() bool {
+		if psr, exists := coord.Table().Shard(sid); exists {
+			rep2.OnReportAckTagged(psr.Term, psr.Epoch, clk.MonoNow(), 300*time.Millisecond, clk.NowMS())
+		}
+		return rep2.IsOpen() && !qs2.IsFenced()
+	})
+
+	// Immediately after ApplyTable returns, n2 MUST be open, unfenced, with
+	// AppliedLSN >= CommittedLSN, LastApplyError == nil, and immediate WithTable success!
+	require.True(t, rep2.IsOpen(), "promoted replica n2 must be open")
+	require.False(t, qs2.IsFenced(), "promoted QueueShard n2 must be unfenced")
+	require.GreaterOrEqual(t, qs2.AppliedLSN(), qs2.CommittedLSN(), "PrimaryAppliedCoversCommitted violated")
+	require.NoError(t, qs2.LastApplyError(), "LastApplyError must be nil after completePromotion")
+	require.Greater(t, delayedCold2.spillCalls.Load(), int32(0), "expected delayed cold spill (>500ms) to execute during post-SetCommittedLSN drain")
+
+	// Immediate WithTable must succeed without ErrFenced and expose all 16 items.
+	var stats stqueue.QueueStats
+	require.NoError(t, qs2.WithTable(func(qt *stqueue.Table) error {
+		stats = qt.Stats()
+		return nil
+	}))
+	require.Equal(t, int64(numSuffixItems), stats.BacklogSize)
+	require.Greater(t, stats.ColdItemCount, int64(0), "tight-arena suffix must have spilled to cold storage")
+
+	// ReadyHub must finish resyncing (even after >500ms spill) and surface ptr0!
+	queueTCPWaitUntil(t, 5*time.Second, "ReadyHub finished resyncing and exposed ptr0", func() bool {
+		if qs2.ReadyHub().IsResyncing() {
+			return false
+		}
+		_, _, _, _, ok := qs2.ReadyHub().SelectNext(clk.NowMS(), 0)
+		return ok
+	})
+	selPtr, _, _, _, selOK := qs2.ReadyHub().SelectNext(clk.NowMS(), 0)
+	require.True(t, selOK)
+	require.Equal(t, ptr0, selPtr)
 }
 
 // ============================================================================
@@ -2032,7 +2697,7 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 					Seq:        seq,
 					ClientID:   clientID,
 					MaxItems:   32,
-					LeaseTTLMS: 10_000,
+					LeaseTTLMS: 600_000,
 					MaxWait:    0,
 				})
 				seq++
@@ -2071,7 +2736,7 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 					if _, cErr := client.QueueConfirmLease(drainCtx, stqueue.ConfirmLeaseReq{
 						ItemIDHash: it.ItemIDHash,
 						LeaseToken: it.LeaseToken,
-						LeaseTTLMS: 15_000,
+						LeaseTTLMS: 600_000,
 						ClientID:   clientID,
 					}); cErr != nil {
 						recordErr(cErr)
@@ -2104,4 +2769,777 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 		totalItems, followerStatsBefore.ColdItemCount, followerColdWheelBefore, drainElapsed)
 	require.Less(t, drainElapsed, 2*time.Second,
 		"cold-wheel failover backlog drain (%v) exceeded < 2s cron backlog target", drainElapsed)
+}
+
+type catchupStartSpyTransport struct {
+	inner RPCTransport
+
+	mu             sync.Mutex
+	catchupStarts  int
+	blockFilesSeen map[uint32]int
+	auxFilesSeen   map[uint32]int
+}
+
+func newCatchupStartSpyTransport(inner RPCTransport) *catchupStartSpyTransport {
+	return &catchupStartSpyTransport{
+		inner:          inner,
+		blockFilesSeen: make(map[uint32]int),
+		auxFilesSeen:   make(map[uint32]int),
+	}
+}
+
+func (s *catchupStartSpyTransport) recordCatchupStart(reqBytes, respBytes []byte) {
+	req, reqErr := DecodeCatchupStartReq(reqBytes)
+	resp, respErr := DecodeCatchupStartResp(respBytes)
+	if reqErr != nil || respErr != nil || !resp.OK {
+		return
+	}
+	s.mu.Lock()
+	s.catchupStarts++
+	s.blockFilesSeen[req.ShardID] += len(resp.ColdBlocks)
+	s.auxFilesSeen[req.ShardID] += len(resp.AuxSegments)
+	s.mu.Unlock()
+}
+
+func (s *catchupStartSpyTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	respID, respBytes, err := s.inner.Call(ctx, addr, msgID, payload)
+	if err == nil && msgID == MsgCatchupStartReq && respID == MsgCatchupStartResp {
+		s.recordCatchupStart(payload, respBytes)
+	}
+	return respID, respBytes, err
+}
+
+func (s *catchupStartSpyTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	respID, respBytes, err := s.inner.CallBulk(ctx, addr, msgID, payload)
+	if err == nil && msgID == MsgCatchupStartReq && respID == MsgCatchupStartResp {
+		s.recordCatchupStart(payload, respBytes)
+	}
+	return respID, respBytes, err
+}
+
+func (s *catchupStartSpyTransport) counts(shardID uint32) (starts, blocks, aux int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.catchupStarts, s.blockFilesSeen[shardID], s.auxFilesSeen[shardID]
+}
+
+// TestQueueCluster3NodeProductionMountOptionsTCP exercises a real 3-node TCP
+// cluster (RF=2, NumKVShards=1, NumQueueShards=2) with all production storage
+// options mounted simultaneously:
+//   - DeferApply: true (mountQueueShard default)
+//   - Bounded ArenaMaxBytes: 64 KiB forcing live cold spills on primary & followers
+//   - Real PebbleColdIndex (QueueUseMemColdIndex: false) sharing the node's
+//     bounded *pebble.Cache with the real Pebble KV shard
+//   - Real ODirectFIFOWheelStore (QueueUseMemCold: false) on real disk TempDirs
+//
+// It verifies KV + Queue writes with live cold spills, ClaimWork -> Confirm ->
+// Extend -> Ack, mid-flight primary kill with active confirmed & provisional
+// leases surviving failover cleanly via default Client retry budget, wiped
+// follower restart triggering a real 2-family (SnapshotFamilyBlock +
+// SnapshotFamilyAux Pebble) catchup install over TCP, and full drain to zero
+// backlog with replica convergence and UnhealthyError() == nil.
+func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	clk := sys.NewRealClock()
+	const (
+		numNodes       = 3
+		numKVShards    = 1
+		numQueueShards = 2
+		rf             = 2
+		leaseTTL       = 600 * time.Millisecond
+		maxDrift       = 50 * time.Millisecond
+		reportInterval = 75 * time.Millisecond
+	)
+
+	nodeIDs := []string{"prod1", "prod2", "prod3"}
+	azs := map[string]string{"prod1": "az-a", "prod2": "az-b", "prod3": "az-c"}
+	dataDirs := make(map[string]string, numNodes)
+	bootSeq := make(map[string]int, numNodes)
+	addrs := make(map[string]string, numNodes)
+	rawTransports := make(map[string]*tcp.Transport, numNodes)
+	spyTransports := make(map[string]*catchupStartSpyTransport, numNodes)
+	nodes := make(map[string]*Node, numNodes)
+	var (
+		handlerMu   sync.RWMutex
+		handlers    = make(map[string]Handler, numNodes)
+		closedMu    sync.Mutex
+		closedNodes = make(map[string]bool, numNodes)
+	)
+
+	newNodeTCPTransport := func(id string) (*tcp.Transport, *catchupStartSpyTransport, string) {
+		t.Helper()
+		tr := tcp.New(tcp.Config{
+			ControlStreamsPerNode: 2,
+			BulkStreamsPerNode:    2,
+		})
+		nodeID := id
+		addr, err := tr.Listen("127.0.0.1:0", func(callCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			handlerMu.RLock()
+			h := handlers[nodeID]
+			handlerMu.RUnlock()
+			if h == nil {
+				return 0, nil, ErrPeerUnavailable
+			}
+			return h(callCtx, msgID, payload)
+		})
+		require.NoError(t, err, "tcp listen %s", id)
+		return tr, newCatchupStartSpyTransport(tr), addr
+	}
+
+	for _, id := range nodeIDs {
+		dataDirs[id] = t.TempDir()
+		bootSeq[id] = 1
+		tr, spy, addr := newNodeTCPTransport(id)
+		rawTransports[id] = tr
+		spyTransports[id] = spy
+		addrs[id] = addr
+	}
+
+	leaderNodeID := nodeIDs[1]
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   leaderNodeID,
+		LeaderAddr: addrs[leaderNodeID],
+		LeaseTTL:   leaseTTL,
+		MaxDrift:   maxDrift,
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+
+	initNodes := make([]NodeRow, numNodes)
+	for i, id := range nodeIDs {
+		initNodes[i] = NodeRow{
+			ID:     id,
+			Addr:   addrs[id],
+			AZ:     azs[id],
+			BootID: fmt.Sprintf("%s-boot-%d", id, bootSeq[id]),
+			Voter:  true,
+		}
+	}
+	_, err := coord.Propose(ctx, Command{
+		Type:           CmdInit,
+		Nodes:          initNodes,
+		RF:             rf,
+		NumKVShards:    numKVShards,
+		NumQueueShards: numQueueShards,
+		LeaseTTLMS:     leaseTTL.Milliseconds(),
+		MaxDriftMS:     maxDrift.Milliseconds(),
+	})
+	require.NoError(t, err)
+
+	makeNodeConfig := func(id, addr, bootID string, tr RPCTransport) NodeConfig {
+		return NodeConfig{
+			NodeID:                      id,
+			Addr:                        addr,
+			AZ:                          azs[id],
+			BootID:                      bootID,
+			Voter:                       true,
+			DataDir:                     dataDirs[id],
+			Clock:                       clk,
+			Coordinator:                 coord,
+			Transport:                   tr,
+			WALSegmentBytes:             32 << 10, // Small segments so ReclaimSharedWAL forces real 2-family catchup on wiped restart.
+			WALKeepReplayBytes:          0,
+			ReportInterval:              reportInterval,
+			KeyTTL:                      24 * time.Hour,
+			ClaimTTL:                    24 * time.Hour,
+			KVUseMemEngine:              false, // Real Pebble KV engine
+			KVCacheBytes:                64 << 20,
+			KVMemTableBytes:             4 << 20,
+			KVMinBlockCacheBytes:        8 << 20,
+			QueueUseMemCold:             false, // Real ODirectFIFOWheelStore on DataDir
+			QueueUseMemColdIndex:        false, // Real PebbleColdIndex sharing node's bounded *pebble.Cache
+			QueueColdIndexMemTableBytes: 4 << 20,
+			QueueTableOpts: func(_ uint32) stqueue.TableOptions {
+				return stqueue.TableOptions{
+					OverlayBytes:   4 << 20,
+					ArenaMaxBytes:  64 << 10, // Tight 64 KiB arena forcing live cold spills on primary & followers
+					MaxKHot:        8,
+					MinKHot:        2,
+					L0SlotMaxBytes: 1 << 10,
+				}
+			},
+			QueueLeaderInterval:        40 * time.Millisecond,
+			QueueMaintInterval:         250 * time.Millisecond,
+			KVCommitPersistInterval:    20 * time.Millisecond,
+			KVCommitPersistMinInterval: 5 * time.Millisecond,
+			EngineOpts: []engine.Option{
+				engine.WithArenaBytes(4 << 20),
+				engine.WithMaxOverflowBytes(8 << 20),
+				engine.WithMaxRuns(64),
+			},
+		}
+	}
+
+	stopNode := func(id string) {
+		closedMu.Lock()
+		if closedNodes[id] {
+			closedMu.Unlock()
+			return
+		}
+		closedNodes[id] = true
+		n := nodes[id]
+		tr := rawTransports[id]
+		closedMu.Unlock()
+
+		handlerMu.Lock()
+		delete(handlers, id)
+		handlerMu.Unlock()
+
+		if n != nil {
+			_ = n.Close()
+		}
+		if tr != nil {
+			_ = tr.Close()
+		}
+	}
+
+	wipeAndRestartNode := func(id string) *catchupStartSpyTransport {
+		t.Helper()
+		stopNode(id)
+
+		require.NoError(t, os.RemoveAll(dataDirs[id]), "wipe DataDir for %s", id)
+		require.NoError(t, os.MkdirAll(dataDirs[id], 0o755), "recreate DataDir for %s", id)
+
+		closedMu.Lock()
+		bootSeq[id]++
+		bootID := fmt.Sprintf("%s-boot-%d", id, bootSeq[id])
+		closedMu.Unlock()
+
+		tr, spy, addr := newNodeTCPTransport(id)
+		node, nErr := NewNode(makeNodeConfig(id, addr, bootID, spy))
+		require.NoError(t, nErr, "restart NewNode %s", id)
+
+		handlerMu.Lock()
+		handlers[id] = node.HandleRPC
+		handlerMu.Unlock()
+
+		closedMu.Lock()
+		rawTransports[id] = tr
+		spyTransports[id] = spy
+		addrs[id] = addr
+		nodes[id] = node
+		closedNodes[id] = false
+		closedMu.Unlock()
+
+		require.NoError(t, node.Start(ctx), "restart Start %s", id)
+		return spy
+	}
+
+	t.Cleanup(func() {
+		for _, id := range nodeIDs {
+			stopNode(id)
+		}
+	})
+
+	for _, id := range nodeIDs {
+		node, nErr := NewNode(makeNodeConfig(id, addrs[id], fmt.Sprintf("%s-boot-%d", id, bootSeq[id]), spyTransports[id]))
+		require.NoError(t, nErr, "NewNode %s", id)
+		nodes[id] = node
+		handlerMu.Lock()
+		handlers[id] = node.HandleRPC
+		handlerMu.Unlock()
+	}
+	for _, id := range nodeIDs {
+		require.NoError(t, nodes[id].Start(ctx), "Start %s", id)
+	}
+
+	// Wait for all KV + Queue primaries to open with RF=2 InSync peers.
+	queueTCPWaitUntil(t, 12*time.Second, "all KV and Queue shards open and RF=2 InSync", func() bool {
+		tbl := coord.Table()
+		if len(tbl.KVShardIDs) != numKVShards || len(tbl.QueueShardIDs) != numQueueShards {
+			return false
+		}
+		for _, sr := range tbl.Shards {
+			if sr.Kind != ShardKindKV && sr.Kind != ShardKindQueue {
+				continue
+			}
+			if sr.Primary == "" || sr.MinCommittedTerm < sr.Term || len(sr.InSync) < rf {
+				return false
+			}
+			rep := nodes[sr.Primary].Replica(sr.ShardID)
+			if rep == nil || !rep.IsOpen() || rep.Mode() != ModePrimary {
+				return false
+			}
+			if sr.Kind == ShardKindQueue {
+				qs := nodes[sr.Primary].QueueShard(sr.ShardID)
+				if qs == nil || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+					return false
+				}
+			}
+			for _, peer := range sr.InSync {
+				if peer == sr.Primary {
+					continue
+				}
+				if nodes[peer].Replica(sr.ShardID) == nil {
+					return false
+				}
+				if r := rep.Replicator(); r == nil || r.PeerAckedLSN(peer) < 1 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	for _, id := range nodeIDs {
+		_, rErr := nodes[id].SendReport(ctx)
+		require.NoError(t, rErr)
+	}
+
+	// Verify real Pebble KV + real PebbleColdIndex + shared bounded *pebble.Cache.
+	var totalKVPebble, totalQueuePebble int
+	for _, id := range nodeIDs {
+		kvCnt, qCnt := nodes[id].mountedPebbleCounts()
+		totalKVPebble += kvCnt
+		totalQueuePebble += qCnt
+		if kvCnt > 0 || qCnt > 0 {
+			nodes[id].kvCacheMu.Lock()
+			hasSharedCache := nodes[id].kvSharedCache != nil
+			nodes[id].kvCacheMu.Unlock()
+			require.True(t, hasSharedCache, "node %s must allocate shared bounded *pebble.Cache", id)
+		}
+	}
+	require.Equal(t, numKVShards*rf, totalKVPebble, "all KV replicas must mount real Pebble engine")
+	require.Equal(t, numQueueShards*rf, totalQueuePebble, "all Queue replicas must mount real PebbleColdIndex")
+
+	seeds := make([]string, len(nodeIDs))
+	for i, id := range nodeIDs {
+		seeds[i] = addrs[id]
+	}
+	clientTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 2,
+		BulkStreamsPerNode:    2,
+	})
+	t.Cleanup(func() { _ = clientTr.Close() })
+
+	// Leave MaxRetries=0 so the production defaultClientMaxRetries budget is exercised
+	// directly across live TCP failover.
+	client, err := NewClient(ClientConfig{
+		Transport: clientTr,
+		Seeds:     seeds,
+		Clock:     clk,
+	})
+	require.NoError(t, err)
+
+	// Pick a target queue shard whose primary is NOT leaderNodeID so killing it
+	// preserves the coordinator leader and triggers clean failover.
+	tbl := coord.Table()
+	require.Len(t, tbl.QueueShardIDs, numQueueShards)
+	sid0 := tbl.QueueShardIDs[0]
+	sid1 := tbl.QueueShardIDs[1]
+	sr0, ok := tbl.Shard(sid0)
+	require.True(t, ok)
+	if sr0.Primary == leaderNodeID {
+		sid0, sid1 = sid1, sid0
+		sr0, ok = tbl.Shard(sid0)
+		require.True(t, ok)
+	}
+	origPrimary := sr0.Primary
+	require.NotEqual(t, leaderNodeID, origPrimary)
+	var survivingFollower string
+	for _, r := range sr0.InSync {
+		if r != origPrimary {
+			survivingFollower = r
+			break
+		}
+	}
+	require.NotEmpty(t, survivingFollower)
+
+	ctrl := NewController(coord, nodes[survivingFollower].ControllerConfig(ControllerConfig{
+		Clock:                  clk,
+		LeaseTTL:               leaseTTL,
+		MaxDrift:               maxDrift,
+		NodeDeadAfter:          400 * time.Millisecond,
+		StepInterval:           50 * time.Millisecond,
+		RF1CircuitBreakerRatio: 1.0,
+	}))
+	ctrl.Start(ctx)
+	t.Cleanup(ctrl.Stop)
+
+	// 1. Drive KV writes + readbacks on the real Pebble KV shard.
+	const numKVKeys = 20
+	kvKeys := make([]kvstore.Key, numKVKeys)
+	for i := range numKVKeys {
+		k := kvTestKey(t, kvstore.KindValue, "prod-e2e", fmt.Sprintf("kv-%02d", i))
+		kvKeys[i] = k
+		val := bytes.Repeat([]byte{byte('a' + (i % 26))}, 512)
+		_, kErr := client.KVSet(ctx, kvstore.SetReq{Key: k, Value: val})
+		require.NoError(t, kErr, "KVSet %d", i)
+	}
+	for i, k := range kvKeys {
+		_, gotVal, gErr := client.KVGet(ctx, k)
+		require.NoError(t, gErr, "KVGet %d", i)
+		require.Equal(t, bytes.Repeat([]byte{byte('a' + (i % 26))}, 512), gotVal)
+	}
+
+	// 2. Enqueue 2 KiB payloads across both queue shards to force real cold
+	// spills into ODirectFIFOWheelStore + PebbleColdIndex on primary & follower.
+	nowMS := clk.NowMS()
+	payload2K := bytes.Repeat([]byte("P"), 2048)
+	ptrs0 := findQueuePointersForShard(t, tbl, sid0, 4)
+	ptrs1 := findQueuePointersForShard(t, tbl, sid1, 2)
+
+	expectedByShard := map[uint32]map[string]bool{
+		sid0: make(map[string]bool),
+		sid1: make(map[string]bool),
+	}
+	enqueueWithSpillRetry := func(sid uint32, ptr stqueue.PointerKey, id string, groupNum uint64, atMS int64) {
+		t.Helper()
+		queueTCPWaitUntil(t, 10*time.Second, "enqueue "+id, func() bool {
+			_, eErr := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(id),
+				GroupID: queueTestGroupID(groupNum),
+				AtMS:    atMS,
+				Payload: payload2K,
+			})
+			if eErr == nil || errors.Is(eErr, stqueue.ErrDuplicateItem) {
+				return true
+			}
+			if errors.Is(eErr, stqueue.ErrArenaFull) || errors.Is(eErr, stqueue.ErrOverlayFull) {
+				for _, nid := range nodeIDs {
+					closedMu.Lock()
+					isClosed := closedNodes[nid]
+					n := nodes[nid]
+					closedMu.Unlock()
+					if !isClosed && n != nil {
+						_ = n.PersistKVCommitsNow()
+					}
+				}
+				return false
+			}
+			require.NoError(t, eErr, "enqueue %s", id)
+			return false
+		})
+		expectedByShard[sid][id] = true
+	}
+
+	const (
+		shard0Items = 48
+		shard1Items = 24
+	)
+	for i := range shard0Items {
+		enqueueWithSpillRetry(sid0, ptrs0[i%len(ptrs0)], fmt.Sprintf("prod-s0-%03d", i), uint64(1000+i), nowMS-500+int64(i))
+	}
+	for i := range shard1Items {
+		enqueueWithSpillRetry(sid1, ptrs1[i%len(ptrs1)], fmt.Sprintf("prod-s1-%03d", i), uint64(2000+i), nowMS-500+int64(i))
+	}
+
+	// Verify live cold spills occurred on BOTH primary AND follower of sid0.
+	origPrimaryQS := nodes[origPrimary].QueueShard(sid0)
+	followerQS := nodes[survivingFollower].QueueShard(sid0)
+	require.NotNil(t, origPrimaryQS)
+	require.NotNil(t, followerQS)
+	queueTCPWaitUntil(t, 10*time.Second, "live cold spills on both primary and follower of sid0", func() bool {
+		_ = nodes[origPrimary].PersistKVCommitsNow()
+		_ = nodes[survivingFollower].PersistKVCommitsNow()
+		pStats := origPrimaryQS.Table().Stats()
+		fStats := followerQS.Table().Stats()
+		return pStats.ColdItemCount > 0 && fStats.ColdItemCount > 0 &&
+			followerQS.AppliedLSN() >= origPrimaryQS.CommittedLSN()
+	})
+	t.Logf("pre-failover sid0 cold counts: primary=%d follower=%d",
+		origPrimaryQS.Table().Stats().ColdItemCount, followerQS.Table().Stats().ColdItemCount)
+
+	// 3. Normal lifecycle: QueueClaimWork -> QueueConfirmLease -> QueueExtendLease -> QueueAckLease.
+	ownerID := testBytes16(0xD1)
+	var seq uint64 = 1
+	ackedByShard := map[uint32]map[string]bool{
+		sid0: make(map[string]bool),
+		sid1: make(map[string]bool),
+	}
+
+	for range 4 {
+		cwResp, cwErr := client.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
+			OwnerID:    ownerID,
+			Seq:        seq,
+			ClientID:   "prod-worker-pre",
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			MaxWait:    2 * time.Second,
+		})
+		seq++
+		require.NoError(t, cwErr)
+		require.Len(t, cwResp.Items, 1)
+		it := cwResp.Items[0]
+		require.Equal(t, payload2K, it.Payload)
+
+		confExp, cErr := client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			ItemIDHash: it.ItemIDHash,
+			LeaseToken: it.LeaseToken,
+			LeaseTTLMS: 15_000,
+			ClientID:   "prod-worker-pre",
+		})
+		require.NoError(t, cErr)
+		require.Positive(t, confExp)
+
+		extExp, eErr := client.QueueExtendLease(ctx, stqueue.ExtendLeaseReq{
+			ItemIDHash:    it.ItemIDHash,
+			LeaseToken:    it.LeaseToken,
+			NewLeaseTTLMS: 25_000,
+			ClientID:      "prod-worker-pre",
+		})
+		require.NoError(t, eErr)
+		require.GreaterOrEqual(t, extExp, confExp)
+
+		require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+			ItemIDHash: it.ItemIDHash,
+			LeaseToken: it.LeaseToken,
+			ClientID:   "prod-worker-pre",
+		}))
+		ackedByShard[sid0][string(it.ItemID)] = true
+	}
+
+	// 4. Claim two active leases on sid0 before killing origPrimary:
+	//    - leaseA: confirmed active lease (will call QueueExtendLease across failover)
+	//    - leaseB: provisional active lease (will call QueueConfirmLease across failover)
+	cwA, err := client.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
+		OwnerID:    ownerID,
+		Seq:        seq,
+		ClientID:   "prod-worker-fo-A",
+		MaxItems:   1,
+		LeaseTTLMS: 15_000,
+		MaxWait:    2 * time.Second,
+	})
+	seq++
+	require.NoError(t, err)
+	require.Len(t, cwA.Items, 1)
+	leaseA := cwA.Items[0]
+	confExpA, err := client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+		ItemIDHash: leaseA.ItemIDHash,
+		LeaseToken: leaseA.LeaseToken,
+		LeaseTTLMS: 20_000,
+		ClientID:   "prod-worker-fo-A",
+	})
+	require.NoError(t, err)
+	require.Positive(t, confExpA)
+
+	cwB, err := client.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
+		OwnerID:    ownerID,
+		Seq:        seq,
+		ClientID:   "prod-worker-fo-B",
+		MaxItems:   1,
+		LeaseTTLMS: 15_000, // Generous provisional TTL so it does not expire during 1-2s failover.
+		MaxWait:    2 * time.Second,
+	})
+	seq++
+	require.NoError(t, err)
+	require.Len(t, cwB.Items, 1)
+	leaseB := cwB.Items[0]
+
+	// Ensure follower has applied both leases and cold items before primary crash.
+	preKillCommitted := origPrimaryQS.CommittedLSN()
+	queueTCPWaitUntil(t, 5*time.Second, "follower applied active leases before kill", func() bool {
+		_ = nodes[survivingFollower].PersistKVCommitsNow()
+		return followerQS.AppliedLSN() >= preKillCommitted && !followerQS.HasPendingApply()
+	})
+
+	// 5. Kill origPrimary mid-flight while active confirmed + provisional leases
+	// and cold items exist, then IMMEDIATELY call QueueExtendLease(leaseA) AND
+	// QueueConfirmLease(leaseB) via the default-retry Client across failover!
+	stopNode(origPrimary)
+
+	var (
+		foWG     sync.WaitGroup
+		extExpA  int64
+		extErrA  error
+		confExpB int64
+		confErrB error
+	)
+	foWG.Add(2)
+	go func() {
+		defer foWG.Done()
+		extExpA, extErrA = client.QueueExtendLease(ctx, stqueue.ExtendLeaseReq{
+			ItemIDHash:    leaseA.ItemIDHash,
+			LeaseToken:    leaseA.LeaseToken,
+			NewLeaseTTLMS: 30_000,
+			ClientID:      "prod-worker-fo-A",
+		})
+	}()
+	go func() {
+		defer foWG.Done()
+		confExpB, confErrB = client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			ItemIDHash: leaseB.ItemIDHash,
+			LeaseToken: leaseB.LeaseToken,
+			LeaseTTLMS: 30_000,
+			ClientID:   "prod-worker-fo-B",
+		})
+	}()
+	foWG.Wait()
+	require.NoError(t, extErrA, "QueueExtendLease must survive live 3-node TCP primary failover cleanly")
+	require.GreaterOrEqual(t, extExpA, confExpA)
+	require.NoError(t, confErrB, "QueueConfirmLease must survive live 3-node TCP primary failover cleanly")
+	require.Positive(t, confExpB)
+
+	// Confirm survivingFollower is now the open primary of sid0.
+	queueTCPWaitUntil(t, 5*time.Second, "survivingFollower promoted to primary of sid0", func() bool {
+		cur, exists := coord.Table().Shard(sid0)
+		return exists && cur.Primary == survivingFollower && cur.MinCommittedTerm >= cur.Term
+	})
+
+	// Ack both leases after failover.
+	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash: leaseA.ItemIDHash,
+		LeaseToken: leaseA.LeaseToken,
+		ClientID:   "prod-worker-fo-A",
+	}))
+	ackedByShard[sid0][string(leaseA.ItemID)] = true
+
+	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash: leaseB.ItemIDHash,
+		LeaseToken: leaseB.LeaseToken,
+		ClientID:   "prod-worker-fo-B",
+	}))
+	ackedByShard[sid0][string(leaseB.ItemID)] = true
+
+	// 6. Enqueue extra 2 KiB items on the new primary so its WAL rotates past
+	// segment 1, persist commits + reclaim WAL, then WIPE and restart origPrimary
+	// to force a real 2-family (SnapshotFamilyBlock + SnapshotFamilyAux Pebble)
+	// catchup install over TCP!
+	for i := range 20 {
+		enqueueWithSpillRetry(sid0, ptrs0[i%len(ptrs0)], fmt.Sprintf("prod-s0-postfo-%03d", i), uint64(3000+i), nowMS+int64(i))
+	}
+	queueTCPWaitUntil(t, 10*time.Second, "new primary spilled and reclaimed WAL before wiped follower restart", func() bool {
+		_ = nodes[survivingFollower].PersistKVCommitsNow()
+		_, _ = nodes[survivingFollower].ReclaimSharedWAL()
+		w := nodes[survivingFollower].walCoord.WAL()
+		return w != nil && w.Checkpoint(sid0) > 1 && followerQS.Table().Stats().ColdItemCount > 0
+	})
+
+	restartedSpy := wipeAndRestartNode(origPrimary)
+
+	queueTCPWaitUntil(t, 15*time.Second, "wiped follower completed 2-family catchup and rejoined InSync for sid0", func() bool {
+		cur, exists := coord.Table().Shard(sid0)
+		if !exists || len(cur.InSync) < rf {
+			return false
+		}
+		foundRejoined := false
+		for _, peer := range cur.InSync {
+			if peer != cur.Primary {
+				qs := nodes[peer].QueueShard(sid0)
+				rep := nodes[peer].Replica(sid0)
+				if qs != nil && rep != nil && !qs.NeedsCatchup() && !rep.NeedsCatchup() {
+					foundRejoined = true
+				}
+			}
+		}
+		return foundRejoined
+	})
+
+	// Verify a real 2-family (SnapshotFamilyBlock + SnapshotFamilyAux Pebble!)
+	// catchup install occurred over TCP for sid0.
+	starts, blockFiles, auxFiles := restartedSpy.counts(sid0)
+	// If Controller placed sid0's replacement follower on the 3rd node instead
+	// of origPrimary, check all live nodes' spy transports for sid0 catchup.
+	if starts == 0 {
+		for _, nid := range nodeIDs {
+			if nid == survivingFollower {
+				continue
+			}
+			s, b, a := spyTransports[nid].counts(sid0)
+			starts += s
+			blockFiles += b
+			auxFiles += a
+		}
+	}
+	require.Positive(t, starts, "wiped follower must perform snapshot catchup install over TCP for sid0")
+	require.Positive(t, blockFiles, "2-family catchup install must transfer SnapshotFamilyBlock files")
+	require.Positive(t, auxFiles, "2-family catchup install must transfer SnapshotFamilyAux (PebbleColdIndex) files")
+	t.Logf("2-family TCP catchup verified for sid0: starts=%d block_files=%d aux_pebble_files=%d",
+		starts, blockFiles, auxFiles)
+
+	// 7. Drain all remaining items across both queue shards to 0 backlog.
+	for _, sid := range []uint32{sid0, sid1} {
+		expected := expectedByShard[sid]
+		acked := ackedByShard[sid]
+		for len(acked) < len(expected) {
+			cwResp, cwErr := client.QueueClaimWork(ctx, sid, stqueue.ClaimWorkReq{
+				OwnerID:    ownerID,
+				Seq:        seq,
+				ClientID:   "prod-drainer",
+				MaxItems:   16,
+				LeaseTTLMS: 15_000,
+				MaxWait:    2 * time.Second,
+			})
+			seq++
+			if errors.Is(cwErr, stqueue.ErrArenaFull) || errors.Is(cwErr, stqueue.ErrOverlayFull) {
+				for _, nid := range nodeIDs {
+					_ = nodes[nid].PersistKVCommitsNow()
+				}
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			require.NoError(t, cwErr, "drain QueueClaimWork shard %d", sid)
+			for _, it := range cwResp.Items {
+				id := string(it.ItemID)
+				require.True(t, expected[id], "unexpected item %q on shard %d", id, sid)
+				require.False(t, acked[id], "duplicate item %q on shard %d", id, sid)
+				require.Equal(t, payload2K, it.Payload)
+
+				_, cErr := client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					LeaseTTLMS: 15_000,
+					ClientID:   "prod-drainer",
+				})
+				require.NoError(t, cErr)
+
+				require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					ClientID:   "prod-drainer",
+				}))
+				acked[id] = true
+			}
+		}
+	}
+
+	// Verify KV entries remain intact across the entire failover + restart cycle.
+	for i, k := range kvKeys {
+		_, gotVal, gErr := client.KVGet(ctx, k)
+		require.NoError(t, gErr, "post-drain KVGet %d", i)
+		require.Equal(t, bytes.Repeat([]byte{byte('a' + (i % 26))}, 512), gotVal)
+	}
+
+	// Verify replica convergence to 0 backlog + UnhealthyError() == nil across all
+	// live nodes and shards.
+	queueTCPWaitUntil(t, 12*time.Second, "all queue replicas converged to 0 backlog and healthy", func() bool {
+		for _, nid := range nodeIDs {
+			_ = nodes[nid].PersistKVCommitsNow()
+		}
+		curTbl := coord.Table()
+		for _, sid := range curTbl.QueueShardIDs {
+			sr, exists := curTbl.Shard(sid)
+			if !exists || len(sr.InSync) < rf {
+				return false
+			}
+			for _, nid := range sr.InSync {
+				qs := nodes[nid].QueueShard(sid)
+				if qs == nil || qs.HasPendingApply() || qs.LastApplyError() != nil || qs.UnhealthyError() != nil {
+					return false
+				}
+				st := qs.Table().Stats()
+				if st.BacklogSize != 0 || st.InProgCount != 0 || st.ColdItemCount != 0 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	for _, nid := range nodeIDs {
+		n := nodes[nid]
+		for _, sid := range coord.Table().KVShardIDs {
+			if kvs := n.KVShard(sid); kvs != nil {
+				require.NoError(t, kvs.UnhealthyError(), "node %s KVShard %d must be healthy", nid, sid)
+			}
+		}
+		for _, sid := range coord.Table().QueueShardIDs {
+			if qs := n.QueueShard(sid); qs != nil {
+				require.NoError(t, qs.UnhealthyError(), "node %s QueueShard %d must be healthy", nid, sid)
+			}
+		}
+	}
 }

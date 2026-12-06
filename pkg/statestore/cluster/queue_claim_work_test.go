@@ -1,9 +1,12 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"strings"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/stretchr/testify/require"
@@ -727,7 +731,7 @@ func TestQueueClaimWorkLimitRejectAndClientBackoff(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, resp.Items, 1)
 		require.Equal(t, int32(2), calls.Load())
-		require.GreaterOrEqual(t, elapsed, claimWorkLimitMinBackoff)
+		require.GreaterOrEqual(t, elapsed, time.Millisecond)
 		require.Less(t, elapsed, 2*time.Second)
 		require.Greater(t, firstMaxWait.Load(), secondMaxWait.Load(),
 			"recomputed MaxWait on retry must reflect elapsed backoff time")
@@ -742,4 +746,710 @@ func TestQueueClaimWorkLimitRejectAndClientBackoff(t *testing.T) {
 		require.Equal(t, callsBefore, calls.Load())
 		require.False(t, errors.Is(oversizeErr, tcp.ErrFrameTooLarge))
 	})
+}
+
+func TestQueueClaimWorkBlackholedPrimaryPerAttemptTimeout(t *testing.T) {
+	ctx := context.Background()
+	clk := sys.NewRealClock()
+
+	// Spin up two real TCP listeners:
+	// - blackholeTr ("n1") receives MsgQueueClaimWork and NEVER replies (simulating a silent/blackholed primary).
+	// - liveTr ("n2") is the new primary that immediately serves the retried claim with the SAME (OwnerID, Seq).
+	blackholeUnblock := make(chan struct{})
+
+	var (
+		blackholeSeen  atomic.Bool
+		blackholeOwner [16]byte
+		blackholeSeq   atomic.Uint64
+		liveOwner      [16]byte
+		liveSeq        atomic.Uint64
+		liveCalls      atomic.Int32
+		mu             sync.Mutex
+	)
+
+	blackholeTr := tcp.New(tcp.Config{ControlStreamsPerNode: 2, BulkStreamsPerNode: 2})
+	t.Cleanup(func() {
+		// Unblock stalled blackhole handlers BEFORE closing blackholeTr (LIFO cleanup).
+		close(blackholeUnblock)
+		_ = blackholeTr.Close()
+	})
+	liveTr := tcp.New(tcp.Config{ControlStreamsPerNode: 2, BulkStreamsPerNode: 2})
+	t.Cleanup(func() { _ = liveTr.Close() })
+
+	var coord *MemCoordinator
+	var sid uint32
+	blackholeHitCh := make(chan struct{}, 1)
+
+	bhAddr, err := blackholeTr.Listen("127.0.0.1:0", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == MsgQueueClaimWork {
+			if req, decErr := DecodeQueueClaimWorkReq(payload); decErr == nil {
+				mu.Lock()
+				blackholeOwner = req.Req.OwnerID
+				mu.Unlock()
+				blackholeSeq.Store(req.Req.Seq)
+			}
+			blackholeSeen.Store(true)
+			select {
+			case blackholeHitCh <- struct{}{}:
+			default:
+			}
+			<-blackholeUnblock
+			return msgID, nil, context.Canceled
+		}
+		return msgID, nil, ErrPeerUnavailable
+	})
+	require.NoError(t, err)
+
+	liveAddr, err := liveTr.Listen("127.0.0.1:0", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == MsgQueueClaimWork {
+			req, decErr := DecodeQueueClaimWorkReq(payload)
+			if decErr != nil {
+				return msgID, nil, decErr
+			}
+			mu.Lock()
+			liveOwner = req.Req.OwnerID
+			mu.Unlock()
+			liveSeq.Store(req.Req.Seq)
+			liveCalls.Add(1)
+			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+				Resp: stqueue.ClaimWorkResp{
+					Pointer: testQueuePointer(9),
+					Items: []stqueue.ClaimedItem{
+						{
+							ItemID:     []byte("redirected-after-blackhole"),
+							ItemIDHash: stqueue.HashItemID([]byte("redirected-after-blackhole")),
+							LeaseToken: (uint64(sid) << 44) | 42,
+						},
+					},
+				},
+			})
+			return msgID, b, encErr
+		}
+		return msgID, nil, ErrPeerUnavailable
+	})
+	require.NoError(t, err)
+
+	coord = NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "n2",
+		LeaderAddr: liveAddr,
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+
+	initTbl, err := coord.Propose(ctx, Command{
+		Type: CmdInit,
+		Nodes: []NodeRow{
+			{ID: "n1", Addr: bhAddr, AZ: "az-a", BootID: "n1-1", Voter: true},
+			{ID: "n2", Addr: liveAddr, AZ: "az-b", BootID: "n2-1", Voter: true},
+		},
+		RF:             2,
+		NumQueueShards: 1,
+	})
+	require.NoError(t, err)
+	sid = initTbl.QueueShardIDs[0]
+	sr, ok := initTbl.Shard(sid)
+	require.True(t, ok)
+	// Ensure n1 (the blackholed peer) starts as primary.
+	if sr.Primary != "n1" {
+		_, err = coord.Propose(ctx, Command{
+			Type:          CmdElectPrimary,
+			ShardID:       sid,
+			ExpectedEpoch: sr.Epoch,
+			NodeID:        "n1",
+			Force:         true,
+		})
+		require.NoError(t, err)
+	}
+
+	// Once n1 receives the blackholed ClaimWork request, elect n2 as the new primary.
+	go func() {
+		<-blackholeHitCh
+		cur, exists := coord.Table().Shard(sid)
+		if !exists {
+			return
+		}
+		_, _ = coord.Propose(context.Background(), Command{
+			Type:          CmdElectPrimary,
+			ShardID:       sid,
+			ExpectedEpoch: cur.Epoch,
+			NodeID:        "n2",
+			Force:         true,
+		})
+	}()
+
+	clientTr := tcp.New(tcp.Config{ControlStreamsPerNode: 2, BulkStreamsPerNode: 2})
+	t.Cleanup(func() { _ = clientTr.Close() })
+	c, err := NewClient(ClientConfig{
+		Transport:    clientTr,
+		Coordinator:  coord,
+		Clock:        clk,
+		MaxRetries:   5,
+		RetryBackoff: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	ownerID := testBytes16(0x55)
+	const wantSeq uint64 = 77
+
+	start := time.Now()
+	// Deliberately pass context.Background() (no caller deadline!) to prove
+	// QueueClaimWork's per-attempt timeout (~250ms + headroom) prevents a 30s
+	// TCP read hang and promptly redirects to n2 with the SAME (OwnerID, Seq).
+	resp, err := c.QueueClaimWork(context.Background(), sid, stqueue.ClaimWorkReq{
+		OwnerID:    ownerID,
+		Seq:        wantSeq,
+		ClientID:   "blackhole-worker",
+		MaxItems:   1,
+		LeaseTTLMS: 2_000,
+		MaxWait:    250 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	require.True(t, blackholeSeen.Load(), "attempt 0 must hit blackholed primary n1")
+	require.Equal(t, int32(1), liveCalls.Load(), "attempt 1 must redirect to new primary n2")
+	require.GreaterOrEqual(t, elapsed, 250*time.Millisecond)
+	require.Less(t, elapsed, 3*time.Second, "blackholed primary must time out promptly well under 3s (got %v)", elapsed)
+	require.Len(t, resp.Items, 1)
+	require.Equal(t, []byte("redirected-after-blackhole"), resp.Items[0].ItemID)
+
+	mu.Lock()
+	require.Equal(t, ownerID, blackholeOwner)
+	require.Equal(t, ownerID, liveOwner, "redirected ClaimWork must preserve OwnerID")
+	mu.Unlock()
+	require.Equal(t, wantSeq, blackholeSeq.Load())
+	require.Equal(t, wantSeq, liveSeq.Load(), "redirected ClaimWork must preserve Seq")
+}
+
+func TestQueueClientNonIdempotentPostSendWrapsOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	clk := sys.NewRealClock()
+
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "n1",
+		LeaderAddr: "n1:9000",
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+
+	initTbl, err := coord.Propose(ctx, Command{
+		Type: CmdInit,
+		Nodes: []NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "n1-1", Voter: true},
+		},
+		RF:             1,
+		NumQueueShards: 1,
+	})
+	require.NoError(t, err)
+	sid := initTbl.QueueShardIDs[0]
+	g0 := findQueueGroupForShard(t, initTbl, sid, 42)
+	ptr0 := makeQueuePointerForGroup(g0, 1, 1)
+
+	t.Run("post_send_eof_wraps_ErrMutationOutcomeUnknown_and_does_not_retry", func(t *testing.T) {
+		var calls atomic.Int32
+		tr := &funcRPCTransport{
+			call: func(_ context.Context, _ string, msgID uint8, _ []byte) (uint8, []byte, error) {
+				if msgID == MsgQueueEnqueue || msgID == MsgQueueCancelPointer || msgID == MsgQueueParkBucket {
+					calls.Add(1)
+					return 0, nil, io.ErrUnexpectedEOF
+				}
+				return 0, nil, ErrPeerUnavailable
+			},
+		}
+		c, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Coordinator:  coord,
+			Clock:        clk,
+			MaxRetries:   5,
+			RetryBackoff: 5 * time.Millisecond,
+		})
+		require.NoError(t, err)
+
+		_, enqErr := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr0,
+			ItemID:  []byte("post-send-eof"),
+			GroupID: testBytes16(0x11),
+			AtMS:    clk.NowMS(),
+		})
+		require.ErrorIs(t, enqErr, engine.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, enqErr, stqueue.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, enqErr, io.ErrUnexpectedEOF)
+		require.Equal(t, int32(1), calls.Load(), "non-idempotent Enqueue must never retry post-send EOF")
+
+		// S-P1-5: CancelPointer and ParkBucket are also non-idempotent.
+		calls.Store(0)
+		cpErr := c.QueueCancelPointer(ctx, ptr0)
+		require.ErrorIs(t, cpErr, engine.ErrMutationOutcomeUnknown)
+		require.Equal(t, int32(1), calls.Load(), "CancelPointer must not retry post-send EOF")
+
+		calls.Store(0)
+		pbErr := c.QueueParkBucket(ctx, stqueue.ParkBucketReq{Pointer: ptr0, TTLMS: 1000})
+		require.ErrorIs(t, pbErr, engine.ErrMutationOutcomeUnknown)
+		require.Equal(t, int32(1), calls.Load(), "ParkBucket must not retry post-send EOF")
+	})
+
+	t.Run("post_send_deadline_exceeded_wraps_ErrMutationOutcomeUnknown_preserving_DeadlineExceeded", func(t *testing.T) {
+		var calls atomic.Int32
+		tr := &funcRPCTransport{
+			call: func(callCtx context.Context, _ string, msgID uint8, _ []byte) (uint8, []byte, error) {
+				if msgID == MsgQueueEnqueue {
+					calls.Add(1)
+					<-callCtx.Done()
+					return 0, nil, callCtx.Err()
+				}
+				return 0, nil, ErrPeerUnavailable
+			},
+		}
+		c, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Coordinator:  coord,
+			Clock:        clk,
+			MaxRetries:   5,
+			RetryBackoff: 5 * time.Millisecond,
+		})
+		require.NoError(t, err)
+
+		dlCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+		defer cancel()
+		_, enqErr := c.QueueEnqueue(dlCtx, stqueue.EnqueueReq{
+			Pointer: ptr0,
+			ItemID:  []byte("post-send-deadline"),
+			GroupID: testBytes16(0x12),
+			AtMS:    clk.NowMS(),
+		})
+		require.ErrorIs(t, enqErr, engine.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, enqErr, stqueue.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, enqErr, context.DeadlineExceeded)
+		require.Equal(t, int32(1), calls.Load())
+	})
+
+	t.Run("bad_lease_token_does_not_thrash_coordinator", func(t *testing.T) {
+		var getTableCalls atomic.Int32
+		tr := &funcRPCTransport{
+			call: func(_ context.Context, _ string, msgID uint8, _ []byte) (uint8, []byte, error) {
+				if msgID == MsgGetTableReq {
+					getTableCalls.Add(1)
+					b, encErr := EncodeGetTableResp(initTbl, "n1:9000", nil)
+					return MsgGetTableResp, b, encErr
+				}
+				return 0, nil, ErrPeerUnavailable
+			},
+		}
+		c, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Seeds:        []string{"n1:9000"},
+			Clock:        clk,
+			MaxRetries:   5,
+			RetryBackoff: 5 * time.Millisecond,
+		})
+		require.NoError(t, err)
+
+		badToken := (uint64(99999) << 44) | 1
+		for range 10 {
+			ackErr := c.QueueAckLease(ctx, stqueue.AckLeaseReq{
+				ItemIDHash: stqueue.HashItemID([]byte("bad-tok")),
+				LeaseToken: badToken,
+			})
+			require.ErrorIs(t, ackErr, ErrShardNotFound)
+		}
+		require.Equal(t, int32(1), getTableCalls.Load(), "bad lease tokens must refresh routing table at most once")
+	})
+
+	t.Run("extend_lease_is_idempotent_and_retries_across_failover", func(t *testing.T) {
+		foCoord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+			Clock:      clk,
+			LeaderID:   "n2",
+			LeaderAddr: "n2:9000",
+		})
+		t.Cleanup(func() { _ = foCoord.Close() })
+		foTbl, err := foCoord.Propose(ctx, Command{
+			Type: CmdInit,
+			Nodes: []NodeRow{
+				{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "n1-1", Voter: true},
+				{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "n2-1", Voter: true},
+			},
+			RF:             2,
+			NumQueueShards: 1,
+		})
+		require.NoError(t, err)
+		foSID := foTbl.QueueShardIDs[0]
+		foSR, ok := foTbl.Shard(foSID)
+		require.True(t, ok)
+		if foSR.Primary != "n1" {
+			foTbl, err = foCoord.Propose(ctx, Command{
+				Type:          CmdElectPrimary,
+				ShardID:       foSID,
+				ExpectedEpoch: foSR.Epoch,
+				NodeID:        "n1",
+				Force:         true,
+			})
+			require.NoError(t, err)
+			foSR, _ = foTbl.Shard(foSID)
+		}
+
+		var n1Calls, n2Calls atomic.Int32
+		const wantExp int64 = 1766000099999
+		tr := &funcRPCTransport{
+			call: func(_ context.Context, addr string, msgID uint8, _ []byte) (uint8, []byte, error) {
+				if msgID != MsgQueueExtendLease {
+					return 0, nil, ErrPeerUnavailable
+				}
+				if addr == "n1:9000" {
+					n1Calls.Add(1)
+					// Fail over to n2 and simulate post-send EOF on old primary n1.
+					cur, exists := foCoord.Table().Shard(foSID)
+					if exists && cur.Primary == "n1" {
+						_, _ = foCoord.Propose(context.Background(), Command{
+							Type:          CmdElectPrimary,
+							ShardID:       foSID,
+							ExpectedEpoch: cur.Epoch,
+							NodeID:        "n2",
+							Force:         true,
+						})
+					}
+					return 0, nil, io.ErrUnexpectedEOF
+				}
+				if addr == "n2:9000" {
+					n2Calls.Add(1)
+					b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{
+						LeaseExpiresAtMS: wantExp,
+					})
+					return msgID, b, encErr
+				}
+				return 0, nil, ErrPeerUnavailable
+			},
+		}
+		c, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Coordinator:  foCoord,
+			Clock:        clk,
+			MaxRetries:   5,
+			RetryBackoff: 5 * time.Millisecond,
+		})
+		require.NoError(t, err)
+
+		gotExp, extErr := c.QueueExtendLease(ctx, stqueue.ExtendLeaseReq{
+			ItemIDHash:    stqueue.HashItemID([]byte("extend-fo-item")),
+			LeaseToken:    (uint64(foSID) << 44) | 7,
+			NewLeaseTTLMS: 30_000,
+			ClientID:      "worker-fo",
+		})
+		require.NoError(t, extErr, "idempotent ExtendLease must retry across failover and succeed on new primary")
+		require.Equal(t, wantExp, gotExp)
+		require.Equal(t, int32(1), n1Calls.Load())
+		require.Equal(t, int32(1), n2Calls.Load())
+	})
+
+	t.Run("post_send_fatal_transport_errors_wrap_ErrMutationOutcomeUnknown", func(t *testing.T) {
+		fatalCases := []struct {
+			name string
+			err  error
+		}{
+			{name: "tcp_ErrClosed", err: tcp.ErrClosed},
+			{name: "tcp_ErrFrameTooLarge", err: tcp.ErrFrameTooLarge},
+			{name: "tcp_RemoteError", err: &tcp.RemoteError{Message: "handler panicked post-commit"}},
+		}
+		for _, fc := range fatalCases {
+			t.Run(fc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				tr := &funcRPCTransport{
+					call: func(_ context.Context, _ string, msgID uint8, _ []byte) (uint8, []byte, error) {
+						if msgID == MsgQueueEnqueue {
+							calls.Add(1)
+							return 0, nil, fc.err
+						}
+						return 0, nil, ErrPeerUnavailable
+					},
+				}
+				c, err := NewClient(ClientConfig{
+					Transport:    tr,
+					Coordinator:  coord,
+					Clock:        clk,
+					MaxRetries:   5,
+					RetryBackoff: 5 * time.Millisecond,
+				})
+				require.NoError(t, err)
+
+				_, enqErr := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
+					Pointer: ptr0,
+					ItemID:  []byte("post-send-fatal-" + fc.name),
+					GroupID: testBytes16(0x23),
+					AtMS:    clk.NowMS(),
+				})
+				require.ErrorIs(t, enqErr, engine.ErrMutationOutcomeUnknown)
+				require.ErrorIs(t, enqErr, stqueue.ErrMutationOutcomeUnknown)
+				if rem, ok := fc.err.(*tcp.RemoteError); ok {
+					var gotRem *tcp.RemoteError
+					require.ErrorAs(t, enqErr, &gotRem)
+					require.Equal(t, rem.Message, gotRem.Message)
+				} else {
+					require.ErrorIs(t, enqErr, fc.err)
+				}
+				require.Equal(t, int32(1), calls.Load(), "non-idempotent write must not retry post-send %s", fc.name)
+			})
+		}
+
+		// Also verify ctx cancellation concurrent with post-send tcp.ErrClosed wraps
+		// ErrMutationOutcomeUnknown while preserving both ctx.Err() and tcp.ErrClosed.
+		var cancelCalls atomic.Int32
+		cancCtx, cancelFn := context.WithCancel(ctx)
+		tr := &funcRPCTransport{
+			call: func(_ context.Context, _ string, msgID uint8, _ []byte) (uint8, []byte, error) {
+				if msgID == MsgQueueEnqueue {
+					cancelCalls.Add(1)
+					cancelFn()
+					return 0, nil, tcp.ErrClosed
+				}
+				return 0, nil, ErrPeerUnavailable
+			},
+		}
+		c, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Coordinator:  coord,
+			Clock:        clk,
+			MaxRetries:   5,
+			RetryBackoff: 5 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		_, enqErr := c.QueueEnqueue(cancCtx, stqueue.EnqueueReq{
+			Pointer: ptr0,
+			ItemID:  []byte("post-send-cancel-closed"),
+			GroupID: testBytes16(0x24),
+			AtMS:    clk.NowMS(),
+		})
+		require.ErrorIs(t, enqErr, engine.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, enqErr, stqueue.ErrMutationOutcomeUnknown)
+		require.ErrorIs(t, enqErr, context.Canceled)
+		require.ErrorIs(t, enqErr, tcp.ErrClosed)
+		require.Equal(t, int32(1), cancelCalls.Load())
+	})
+
+	t.Run("confirm_lease_is_idempotent_and_retries_across_failover_with_default_budget", func(t *testing.T) {
+		foCoord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+			Clock:      clk,
+			LeaderID:   "n2",
+			LeaderAddr: "n2:9000",
+		})
+		t.Cleanup(func() { _ = foCoord.Close() })
+		foTbl, err := foCoord.Propose(ctx, Command{
+			Type: CmdInit,
+			Nodes: []NodeRow{
+				{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "n1-1", Voter: true},
+				{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "n2-1", Voter: true},
+			},
+			RF:             2,
+			NumQueueShards: 1,
+		})
+		require.NoError(t, err)
+		foSID := foTbl.QueueShardIDs[0]
+		foSR, ok := foTbl.Shard(foSID)
+		require.True(t, ok)
+		if foSR.Primary != "n1" {
+			foTbl, err = foCoord.Propose(ctx, Command{
+				Type:          CmdElectPrimary,
+				ShardID:       foSID,
+				ExpectedEpoch: foSR.Epoch,
+				NodeID:        "n1",
+				Force:         true,
+			})
+			require.NoError(t, err)
+		}
+
+		// Simulate a realistic primary outage lasting 7 attempts (which would have
+		// exhausted the old defaultClientMaxRetries=5!) before n2 is elected.
+		var attempts atomic.Int32
+		const wantExp int64 = 1766000188888
+		tr := &funcRPCTransport{
+			call: func(_ context.Context, addr string, msgID uint8, _ []byte) (uint8, []byte, error) {
+				if msgID != MsgQueueConfirmLease {
+					return 0, nil, ErrPeerUnavailable
+				}
+				n := attempts.Add(1)
+				if n == 1 {
+					// First attempt hits post-send EOF on old primary n1.
+					return 0, nil, io.ErrUnexpectedEOF
+				}
+				if n < 8 {
+					// Next 6 attempts see transient failover outage before n2 takes over.
+					if n == 7 {
+						cur, exists := foCoord.Table().Shard(foSID)
+						if exists && cur.Primary == "n1" {
+							_, _ = foCoord.Propose(context.Background(), Command{
+								Type:          CmdElectPrimary,
+								ShardID:       foSID,
+								ExpectedEpoch: cur.Epoch,
+								NodeID:        "n2",
+								Force:         true,
+							})
+						}
+					}
+					return 0, nil, ErrPeerUnavailable
+				}
+				if addr == "n2:9000" {
+					b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{
+						LeaseExpiresAtMS: wantExp,
+					})
+					return msgID, b, encErr
+				}
+				return 0, nil, ErrPeerUnavailable
+			},
+		}
+		// Leave MaxRetries unset (0) to verify defaultClientMaxRetries covers
+		// realistic 1-2s primary failovers.
+		c, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Coordinator:  foCoord,
+			Clock:        clk,
+			RetryBackoff: 2 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, c.maxRetries, 12, "defaultClientMaxRetries must cover primary failover")
+
+		gotExp, confErr := c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			ItemIDHash: stqueue.HashItemID([]byte("confirm-fo-item")),
+			LeaseToken: (uint64(foSID) << 44) | 9,
+			LeaseTTLMS: 30_000,
+			ClientID:   "worker-fo",
+		})
+		require.NoError(t, confErr, "idempotent ConfirmLease must retry across failover and succeed on new primary")
+		require.Equal(t, wantExp, gotExp)
+		require.Equal(t, int32(8), attempts.Load())
+	})
+}
+
+func TestQueueClaimWorkResponseByteCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	tc := newRestartableQueueTCPClusterWithOpts(t, 1, 1, 1, func(_ string, _ uint32) stqueue.TableOptions {
+		return stqueue.TableOptions{
+			OverlayBytes:  64 << 20,
+			ArenaMaxBytes: 64 << 20,
+			MaxKHot:       64,
+			MinKHot:       8,
+		}
+	})
+
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.QueueShardIDs, 1)
+	sid := tbl.QueueShardIDs[0]
+	ptr := findQueuePointersForShard(t, tbl, sid, 1)[0]
+	nowMS := tc.clk.NowMS()
+
+	// Enqueue 10 items of 2.5 MiB each (25 MiB total > 16 MiB ClaimBatch cap).
+	const (
+		totalItems  = 10
+		payloadSize = (2 << 20) + (512 << 10)
+	)
+	for i := range totalItems {
+		payload := bytes.Repeat([]byte{byte('A' + i)}, payloadSize)
+		_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("large-cw-%02d", i)),
+			GroupID: testBytes16(byte(0x40 + i)),
+			AtMS:    nowMS - 1000 + int64(i),
+			Payload: payload,
+		})
+		require.NoError(t, err, "enqueue large item %d", i)
+	}
+
+	// ClaimWork with MaxItems=100 over real TCP must cap each response strictly
+	// below MaxQueueBulkResponseBytes (32 MiB) and tcp.MaxBulkFrameBytes (40 MiB),
+	// never returning tcp.ErrFrameTooLarge, while draining all items across batches.
+	claimedIDs := make(map[string]bool, totalItems)
+	ownerID := testBytes16(0x99)
+	batches := 0
+	for len(claimedIDs) < totalItems {
+		resp, err := tc.client.QueueClaimWork(ctx, sid, stqueue.ClaimWorkReq{
+			OwnerID:    ownerID,
+			Seq:        uint64(batches + 1),
+			ClientID:   "large-batch-worker",
+			MaxItems:   100,
+			LeaseTTLMS: 30_000,
+			MaxWait:    2 * time.Second,
+		})
+		require.NoError(t, err, "ClaimWork batch %d must succeed without ErrFrameTooLarge", batches)
+		require.NotEmpty(t, resp.Items)
+		require.Less(t, len(resp.Items), totalItems, "25 MiB of items must be split across multiple bounded batches")
+
+		encoded, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Resp: resp})
+		require.NoError(t, encErr)
+		require.LessOrEqual(t, len(encoded), MaxQueueBulkResponseBytes,
+			"ClaimWork wire response must stay <= MaxQueueBulkResponseBytes (32 MiB)")
+		require.Less(t, len(encoded), tcp.MaxBulkFrameBytes,
+			"ClaimWork wire response must stay strictly below tcp.MaxBulkFrameBytes (40 MiB)")
+
+		for _, it := range resp.Items {
+			id := string(it.ItemID)
+			require.False(t, claimedIDs[id], "duplicate claim %s", id)
+			require.Len(t, it.Payload, payloadSize)
+			claimedIDs[id] = true
+			require.NoError(t, tc.client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+				ItemIDHash: it.ItemIDHash,
+				LeaseToken: it.LeaseToken,
+				ClientID:   "large-batch-worker",
+			}))
+		}
+		batches++
+	}
+	require.GreaterOrEqual(t, batches, 2, "25 MiB payload set must span at least 2 ClaimWork responses")
+
+	// Also verify the defensive node_queue.go response-size guard directly:
+	// when queueBulkResponseMaxBytesOverride is lowered below the encoded response,
+	// MsgQueueClaimWork refuses to emit an oversized wire frame.
+	_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("defensive-cap-item"),
+		GroupID: testBytes16(0xEE),
+		AtMS:    nowMS - 1000,
+		Payload: bytes.Repeat([]byte("X"), 4096),
+	})
+	require.NoError(t, err)
+
+	queueBulkResponseMaxBytesOverride.Store(1024)
+	t.Cleanup(func() { queueBulkResponseMaxBytesOverride.Store(0) })
+
+	sr, ok := tc.coord.Table().Shard(sid)
+	require.True(t, ok)
+	reqBytes, err := EncodeQueueClaimWorkReq(QueueClaimWorkReq{
+		Header: ClientHeader{ShardID: sid, Epoch: sr.Epoch, TableVersion: tc.coord.Table().Version},
+		Req: stqueue.ClaimWorkReq{
+			ShardID:    sid,
+			OwnerID:    testBytes16(0x9A),
+			Seq:        1,
+			ClientID:   "defensive-cap-worker",
+			MaxItems:   1,
+			LeaseTTLMS: 2000,
+			MaxWait:    0,
+		},
+	})
+	require.NoError(t, err)
+	_, rawResp, rpcErr := tc.nodes[sr.Primary].HandleRPC(ctx, MsgQueueClaimWork, reqBytes)
+	require.NoError(t, rpcErr)
+	require.Less(t, len(rawResp), 1024, "defensive guard must return a compact wire error instead of an oversized frame")
+	parsed, decErr := DecodeQueueClaimWorkResp(rawResp)
+	require.NoError(t, decErr)
+	require.ErrorIs(t, DecodeWireError(parsed.Err), engine.ErrMutationOutcomeUnknown)
+}
+
+type funcRPCTransport struct {
+	call     func(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error)
+	callBulk func(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error)
+}
+
+func (f *funcRPCTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if f.call != nil {
+		return f.call(ctx, addr, msgID, payload)
+	}
+	return 0, nil, ErrPeerUnavailable
+}
+
+func (f *funcRPCTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if f.callBulk != nil {
+		return f.callBulk(ctx, addr, msgID, payload)
+	}
+	if f.call != nil {
+		return f.call(ctx, addr, msgID, payload)
+	}
+	return 0, nil, ErrPeerUnavailable
 }

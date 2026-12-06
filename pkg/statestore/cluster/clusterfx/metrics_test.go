@@ -115,6 +115,7 @@ func TestMetricsConfig(t *testing.T) {
 			BindAddr:   "127.0.0.1:9001",
 			RaftAddr:   "127.0.0.1:9002",
 			DataDir:    t.TempDir(),
+			ShardCount: 1,
 			KeyTTL:     24 * time.Hour,
 			ClaimTTL:   24 * time.Hour,
 			EngineOpts: testEngineOpts(),

@@ -172,7 +172,7 @@ func nodeCommand() *cli.Command {
 				Name:    "kv-cache-bytes",
 				Value:   cluster.DefaultKVCacheBytes,
 				Sources: env("KV_CACHE_BYTES"),
-				Usage:   "Shared Pebble block and memtable cache size in bytes across mounted KV shards and queue cold indexes.",
+				Usage:   "Shared Pebble block and memtable cache size in bytes across mounted KV shards and queue cold indexes (must cover kvReplicas*2*kv-memtable-bytes + queueReplicas*2*queue-cold-index-memtable-bytes + 256 MiB min block cache).",
 			},
 			&cli.IntFlag{
 				Name:    "kv-memtable-bytes",
@@ -188,7 +188,7 @@ func nodeCommand() *cli.Command {
 			},
 			&cli.IntFlag{
 				Name:    "queue-cold-index-memtable-bytes",
-				Value:   0,
+				Value:   cluster.DefaultQueueColdIndexMemTableBytes,
 				Sources: env("QUEUE_COLD_INDEX_MEMTABLE_BYTES"),
 				Usage:   "Per-shard Pebble memtable size in bytes for mounted queue cold indexes (0 for default, or 1 MiB to < 4 GiB).",
 			},

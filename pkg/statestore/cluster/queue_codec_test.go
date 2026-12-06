@@ -1027,6 +1027,12 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 			Header: hdr,
 			Req:    stqueue.ItemsByGroupReq{GroupID: gid1, GroupScope: scope1},
 		}, EncodeQueueItemsByGroupReq, DecodeQueueItemsByGroupReq)
+		assertCodecRoundTrip(t, "ItemsByGroupReq/cursor", QueueItemsByGroupReq{
+			Header:          hdr,
+			Req:             stqueue.ItemsByGroupReq{GroupID: gid1, GroupScope: scope1},
+			HasAfterCursor:  true,
+			AfterItemIDHash: itemHash2,
+		}, EncodeQueueItemsByGroupReq, DecodeQueueItemsByGroupReq)
 		assertCodecRoundTrip(t, "ItemsByGroupResp/ok", QueueItemsByGroupResp{
 			GroupID:   gid1,
 			Truncated: true,
@@ -1247,14 +1253,14 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 	t.Run("PauseScope_and_UnpauseScope_and_IsScopePaused", func(t *testing.T) {
 		assertCodecRoundTrip(t, "PauseScopeReq", QueuePauseScopeReq{
 			Header: hdr,
-			Req:    stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL1, ScopeID: scope1},
+			Req:    stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL1, ScopeID: scope1, Version: 1766000012345},
 		}, EncodeQueuePauseScopeReq, DecodeQueuePauseScopeReq)
 		assertCodecRoundTrip(t, "PauseScopeResp/ok", QueuePauseScopeResp{}, EncodeQueuePauseScopeResp, DecodeQueuePauseScopeResp)
 		assertCodecRoundTrip(t, "PauseScopeResp/err", QueuePauseScopeResp{Err: sampleWireErr}, EncodeQueuePauseScopeResp, DecodeQueuePauseScopeResp)
 
 		assertCodecRoundTrip(t, "UnpauseScopeReq", QueueUnpauseScopeReq{
 			Header: hdr,
-			Req:    stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL4, ScopeID: scope1},
+			Req:    stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL4, ScopeID: scope1, Version: 1766000012346},
 		}, EncodeQueueUnpauseScopeReq, DecodeQueueUnpauseScopeReq)
 		assertCodecRoundTrip(t, "UnpauseScopeResp/ok", QueueUnpauseScopeResp{}, EncodeQueueUnpauseScopeResp, DecodeQueueUnpauseScopeResp)
 		assertCodecRoundTrip(t, "UnpauseScopeResp/err", QueueUnpauseScopeResp{Err: sampleWireErr}, EncodeQueueUnpauseScopeResp, DecodeQueueUnpauseScopeResp)
@@ -1285,6 +1291,18 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 			Header: hdr,
 			Req:    stqueue.PeekPointerReq{Pointer: ptr1, FromMS: 1000, UntilMS: 9000, MaxItems: 128},
 		}, EncodeQueuePeekPointerReq, DecodeQueuePeekPointerReq)
+		assertCodecRoundTrip(t, "PeekPointerReq/cursor", QueuePeekPointerReq{
+			Header: hdr,
+			Req: stqueue.PeekPointerReq{
+				Pointer:         ptr1,
+				FromMS:          1000,
+				UntilMS:         9000,
+				MaxItems:        128,
+				HasAfterCursor:  true,
+				AfterAtMS:       5000,
+				AfterItemIDHash: itemHash2,
+			},
+		}, EncodeQueuePeekPointerReq, DecodeQueuePeekPointerReq)
 		assertCodecRoundTrip(t, "PeekPointerResp/ok", QueuePeekPointerResp{
 			Items:     []stqueue.StoredItem{sampleStoredItem},
 			Truncated: true,
@@ -1314,6 +1332,13 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 		assertCodecRoundTrip(t, "ListPointersReq", QueueListPointersReq{
 			Header: hdr, Scope: ptr1.Scope, Level: stqueue.ScopeLevelL1,
 		}, EncodeQueueListPointersReq, DecodeQueueListPointersReq)
+		assertCodecRoundTrip(t, "ListPointersReq/cursor", QueueListPointersReq{
+			Header:           hdr,
+			Scope:            ptr1.Scope,
+			Level:            stqueue.ScopeLevelL1,
+			HasAfterCursor:   true,
+			AfterPointerHash: [16]byte(ptr2.PointerHash()),
+		}, EncodeQueueListPointersReq, DecodeQueueListPointersReq)
 		assertCodecRoundTrip(t, "ListPointersResp/ok", QueueListPointersResp{
 			Truncated: true,
 			Pointers: []stqueue.PointerSummary{
@@ -1340,6 +1365,11 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 
 	t.Run("ReadyPointers", func(t *testing.T) {
 		assertCodecRoundTrip(t, "ReadyPointersReq", QueueReadyPointersReq{Header: hdr}, EncodeQueueReadyPointersReq, DecodeQueueReadyPointersReq)
+		assertCodecRoundTrip(t, "ReadyPointersReq/cursor", QueueReadyPointersReq{
+			Header:           hdr,
+			HasAfterCursor:   true,
+			AfterPointerHash: [16]byte(ptr2.PointerHash()),
+		}, EncodeQueueReadyPointersReq, DecodeQueueReadyPointersReq)
 		assertCodecRoundTrip(t, "ReadyPointersResp/ok", QueueReadyPointersResp{
 			Truncated: true,
 			Events: []stqueue.ReadyEvent{
