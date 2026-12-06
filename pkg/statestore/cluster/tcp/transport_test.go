@@ -905,6 +905,7 @@ func TestMidChunkCancelUnderBackpressureTearsDownAndRedials(t *testing.T) {
 		BulkStreamsPerNode: 1,
 		BulkChunkThreshold: 1 << 20,
 		BulkChunkSize:      1 << 20,
+		WriteTimeout:       120 * time.Millisecond,
 	})
 	defer func() { _ = cli.Close() }()
 
@@ -945,10 +946,15 @@ func TestMidChunkCancelUnderBackpressureTearsDownAndRedials(t *testing.T) {
 		t.Fatalf("expected DeadlineExceeded on backpressured mid-chunk cancel, got %v", err)
 	}
 
-	// Because writeCh was saturated when enqueueChunkCancel ran, the stream must
-	// have been failed so the peer sees EOF and releases all reassembly buffers.
+	// Because the proxy remains paused past WriteTimeout while chunks and the
+	// cancel frame cannot flush to the socket, the stalled stream must tear down
+	// so the peer sees EOF and releases all partial reassembly buffers.
+	failDeadline := time.Now().Add(2 * time.Second)
+	for !cs1.isFailed() && time.Now().Before(failDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !cs1.isFailed() {
-		t.Fatal("expected bulk clientStream to fail when cancel frame hits full writeCh backpressure")
+		t.Fatal("expected stalled bulk clientStream to fail after WriteTimeout")
 	}
 
 	unpause()
@@ -1761,9 +1767,13 @@ func TestSaturatedClientHandlersDoNotStarveReplication(t *testing.T) {
 	t.Run("priority ranges and defaults", func(t *testing.T) {
 		for id := 0; id <= 255; id++ {
 			msgID := uint8(id)
-			wantCtrl := (msgID >= 1 && msgID <= 31) || (msgID >= 64 && msgID <= 95)
+			wantCtrl := msgID >= 1 && msgID <= 31
 			if got := isPriorityControlMsg(msgID); got != wantCtrl {
 				t.Fatalf("isPriorityControlMsg(%d) = %v, want %v", msgID, got, wantCtrl)
+			}
+			wantCoord := msgID >= 64 && msgID <= 95
+			if got := isCoordinatorMsg(msgID); got != wantCoord {
+				t.Fatalf("isCoordinatorMsg(%d) = %v, want %v", msgID, got, wantCoord)
 			}
 			wantBulk := msgID >= 1 && msgID <= 31
 			if got := isPriorityBulkMsg(msgID); got != wantBulk {
@@ -1774,6 +1784,9 @@ func TestSaturatedClientHandlersDoNotStarveReplication(t *testing.T) {
 		def := (Config{}).withDefaults()
 		if def.MaxConcurrentReplHandlers != 512 {
 			t.Fatalf("default MaxConcurrentReplHandlers = %d, want 512", def.MaxConcurrentReplHandlers)
+		}
+		if def.MaxConcurrentCoordHandlers != defaultMaxConcurrentCoordHandlers {
+			t.Fatalf("default MaxConcurrentCoordHandlers = %d, want %d", def.MaxConcurrentCoordHandlers, defaultMaxConcurrentCoordHandlers)
 		}
 		small := (Config{MaxConcurrentHandlers: 4}).withDefaults()
 		if small.MaxConcurrentReplHandlers != 256 {

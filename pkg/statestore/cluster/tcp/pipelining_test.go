@@ -1,0 +1,617 @@
+package tcp
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestKeyedStreamAffinity(t *testing.T) {
+	_, addr := startEchoServer(t, Config{}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		return msgID, payload, nil
+	})
+
+	cli := New(Config{
+		ControlStreamsPerNode: 4,
+		BulkStreamsPerNode:    DefaultBulkStreamsPerNode,
+	})
+	defer func() { _ = cli.Close() }()
+
+	if DefaultBulkStreamsPerNode != 8 {
+		t.Fatalf("DefaultBulkStreamsPerNode = %d, want 8", DefaultBulkStreamsPerNode)
+	}
+
+	ctx := context.Background()
+	// Key 2 on control lane must dial only control slot 2%4 = 2.
+	for i := 0; i < 8; i++ {
+		respID, resp, err := cli.CallKeyed(ctx, addr, 2, 1, []byte("ctrl-key-2"))
+		if err != nil || respID != 1 || string(resp) != "ctrl-key-2" {
+			t.Fatalf("CallKeyed iter %d failed: id=%d resp=%q err=%v", i, respID, resp, err)
+		}
+	}
+
+	cli.peersMu.RLock()
+	pool := cli.peers[addr]
+	cli.peersMu.RUnlock()
+	if pool == nil {
+		t.Fatal("expected peer pool")
+	}
+	for i := range pool.control {
+		got := pool.control[i].stream.Load()
+		if i == 2 && got == nil {
+			t.Fatalf("expected control slot 2 to be dialed")
+		}
+		if i != 2 && got != nil {
+			t.Fatalf("expected control slot %d to remain undialed, got %p", i, got)
+		}
+	}
+
+	// Key 5 on bulk lane must dial only bulk slot 5%8 = 5.
+	for i := 0; i < 4; i++ {
+		respID, resp, err := cli.CallBulkKeyed(ctx, addr, 5, 1, []byte("bulk-key-5"))
+		if err != nil || respID != 1 || string(resp) != "bulk-key-5" {
+			t.Fatalf("CallBulkKeyed iter %d failed: id=%d resp=%q err=%v", i, respID, resp, err)
+		}
+	}
+	for i := range pool.bulk {
+		got := pool.bulk[i].stream.Load()
+		if i == 5 && got == nil {
+			t.Fatalf("expected bulk slot 5 to be dialed")
+		}
+		if i != 5 && got != nil {
+			t.Fatalf("expected bulk slot %d to remain undialed, got %p", i, got)
+		}
+	}
+
+	// Keys 0..7 distribute across all 8 bulk streams.
+	for key := uint64(0); key < uint64(DefaultBulkStreamsPerNode); key++ {
+		if _, _, err := cli.CallBulkKeyed(ctx, addr, key, 1, []byte("spread")); err != nil {
+			t.Fatalf("CallBulkKeyed(key=%d) failed: %v", key, err)
+		}
+	}
+	for i := range pool.bulk {
+		if pool.bulk[i].stream.Load() == nil {
+			t.Fatalf("expected bulk slot %d to be dialed", i)
+		}
+	}
+}
+
+func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
+	t.Run("cancel before first chunk popped drops all chunks and sends zero cancels", func(t *testing.T) {
+		q := newClientWriteQueue(32, maxCancelQueueCap)
+		defer q.close()
+
+		closed := make(chan struct{})
+		for chunk := 0; chunk < 4; chunk++ {
+			bp, cls := getFrameBuf(frameHeaderSize + 16)
+			encodeFrameHeader((*bp)[:frameHeaderSize+16], 16, 1, 42, flagChunk)
+			ok, err := q.enqueue(context.Background(), closed, writeItem{
+				bp:        bp,
+				n:         frameHeaderSize + 16,
+				poolClass: cls,
+				reqID:     42,
+				isChunk:   true,
+				isFinal:   chunk == 3,
+			}, func() error { return ErrStreamBroken })
+			if !ok || err != nil {
+				t.Fatalf("enqueue chunk %d: ok=%v err=%v", chunk, ok, err)
+			}
+		}
+
+		// Queue another request behind reqID=42 to verify its FIFO order is preserved.
+		bpOther, clsOther := getFrameBuf(frameHeaderSize + 8)
+		encodeFrameHeader((*bpOther)[:frameHeaderSize+8], 8, 1, 99, 0)
+		if ok, err := q.enqueue(context.Background(), closed, writeItem{
+			bp:        bpOther,
+			n:         frameHeaderSize + 8,
+			poolClass: clsOther,
+			reqID:     99,
+			isFinal:   true,
+		}, func() error { return ErrStreamBroken }); !ok || err != nil {
+			t.Fatalf("enqueue other: ok=%v err=%v", ok, err)
+		}
+
+		sentCancel := q.cancelRequest(42, 1, 0, nil)
+		if sentCancel {
+			t.Fatal("expected zero cancel frames when canceled before first chunk hit the wire")
+		}
+
+		// Racing chunk enqueue for canceled reqID=42 must be rejected.
+		bpLate, clsLate := getFrameBuf(frameHeaderSize + 16)
+		if ok, err := q.enqueue(context.Background(), closed, writeItem{
+			bp:        bpLate,
+			n:         frameHeaderSize + 16,
+			poolClass: clsLate,
+			reqID:     42,
+			isChunk:   true,
+			isFinal:   true,
+		}, func() error { return ErrStreamBroken }); ok || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected late chunk enqueue for canceled req to fail with Canceled, got ok=%v err=%v", ok, err)
+		}
+
+		// Only reqID=99 should remain.
+		item, ok := q.pop()
+		if !ok || item.reqID != 99 || item.isCancel {
+			t.Fatalf("expected only reqID=99 data frame, got ok=%v item=%+v", ok, item)
+		}
+		putFrameBuf(item.bp, item.poolClass)
+
+		if _, more := q.pop(); more {
+			t.Fatal("expected queue to be empty after popping reqID=99")
+		}
+	})
+
+	t.Run("cancel midway through chunked request drops unsent chunks and prioritizes chunk-cancel", func(t *testing.T) {
+		q := newClientWriteQueue(32, maxCancelQueueCap)
+		defer q.close()
+
+		closed := make(chan struct{})
+		for chunk := 0; chunk < 4; chunk++ {
+			bp, cls := getFrameBuf(frameHeaderSize + 16)
+			encodeFrameHeader((*bp)[:frameHeaderSize+16], 16, 1, 77, flagChunk)
+			if _, err := q.enqueue(context.Background(), closed, writeItem{
+				bp:        bp,
+				n:         frameHeaderSize + 16,
+				poolClass: cls,
+				reqID:     77,
+				isChunk:   true,
+				isFinal:   chunk == 3,
+			}, func() error { return ErrStreamBroken }); err != nil {
+				t.Fatalf("enqueue chunk %d: %v", chunk, err)
+			}
+		}
+
+		// Enqueue another shard's data frame behind reqID=77.
+		bpOther, clsOther := getFrameBuf(frameHeaderSize + 16)
+		encodeFrameHeader((*bpOther)[:frameHeaderSize+16], 16, 1, 88, 0)
+		if _, err := q.enqueue(context.Background(), closed, writeItem{
+			bp:        bpOther,
+			n:         frameHeaderSize + 16,
+			poolClass: clsOther,
+			reqID:     88,
+			isFinal:   true,
+		}, func() error { return ErrStreamBroken }); err != nil {
+			t.Fatalf("enqueue other: %v", err)
+		}
+
+		// Simulate writeLoop popping Chunk 1 of reqID=77.
+		first, ok := q.pop()
+		if !ok || first.reqID != 77 || first.isFinal {
+			t.Fatalf("expected non-final Chunk 1 of reqID=77, got ok=%v item=%+v", ok, first)
+		}
+		putFrameBuf(first.bp, first.poolClass)
+
+		// Cancel reqID=77 midway: chunks 2..4 must be dropped atomically and
+		// flagChunk|flagFinalChunk|flagCancel must jump ahead of reqID=88.
+		if !q.cancelRequest(77, 1, 0, nil) {
+			t.Fatal("expected chunk-cancel frame to be queued")
+		}
+
+		cancelItem, ok := q.pop()
+		if !ok || !cancelItem.isCancel || cancelItem.reqID != 77 {
+			t.Fatalf("expected priority chunk-cancel for reqID=77 next, got ok=%v item=%+v", ok, cancelItem)
+		}
+		flags := (*cancelItem.bp)[13]
+		wantFlags := flagChunk | flagFinalChunk | flagCancel
+		if flags != wantFlags {
+			t.Fatalf("cancel flags = 0x%x, want 0x%x", flags, wantFlags)
+		}
+		putFrameBuf(cancelItem.bp, cancelItem.poolClass)
+
+		// Next item must be reqID=88 (no continuation chunks of reqID=77!).
+		next, ok := q.pop()
+		if !ok || next.reqID != 88 || next.isCancel {
+			t.Fatalf("expected reqID=88 after cancel, got ok=%v item=%+v", ok, next)
+		}
+		putFrameBuf(next.bp, next.poolClass)
+
+		if _, more := q.pop(); more {
+			t.Fatal("expected no remaining items after reqID=88")
+		}
+	})
+
+	t.Run("cancel after all frames popped queues flagCancel ahead of other queued data", func(t *testing.T) {
+		q := newClientWriteQueue(32, maxCancelQueueCap)
+		defer q.close()
+
+		closed := make(chan struct{})
+		for _, id := range []uint64{10, 20} {
+			bp, cls := getFrameBuf(frameHeaderSize + 8)
+			encodeFrameHeader((*bp)[:frameHeaderSize+8], 8, 1, id, 0)
+			if _, err := q.enqueue(context.Background(), closed, writeItem{
+				bp:        bp,
+				n:         frameHeaderSize + 8,
+				poolClass: cls,
+				reqID:     id,
+				isFinal:   true,
+			}, func() error { return ErrStreamBroken }); err != nil {
+				t.Fatalf("enqueue %d: %v", id, err)
+			}
+		}
+
+		// Pop reqID=10 (unchunked final frame), leaving reqID=20 queued.
+		it10, ok := q.pop()
+		if !ok || it10.reqID != 10 {
+			t.Fatalf("expected reqID=10, got ok=%v item=%+v", ok, it10)
+		}
+		putFrameBuf(it10.bp, it10.poolClass)
+
+		// Cancel reqID=10: must queue non-chunk flagCancel ahead of reqID=20.
+		if !q.cancelRequest(10, 1, 0, nil) {
+			t.Fatal("expected flagCancel to be queued")
+		}
+		cancelItem, ok := q.pop()
+		if !ok || !cancelItem.isCancel || cancelItem.reqID != 10 {
+			t.Fatalf("expected flagCancel for reqID=10, got ok=%v item=%+v", ok, cancelItem)
+		}
+		if flags := (*cancelItem.bp)[13]; flags != flagCancel {
+			t.Fatalf("cancel flags = 0x%x, want 0x%x", flags, flagCancel)
+		}
+		putFrameBuf(cancelItem.bp, cancelItem.poolClass)
+
+		it20, ok := q.pop()
+		if !ok || it20.reqID != 20 {
+			t.Fatalf("expected reqID=20 next, got ok=%v item=%+v", ok, it20)
+		}
+		putFrameBuf(it20.bp, it20.poolClass)
+	})
+}
+
+func TestMidChunkCancelOverRealTCPPreservesSharedStream(t *testing.T) {
+	bulkBlocked := make(chan struct{})
+	releaseBulk := make(chan struct{})
+
+	srv, addr := startEchoServer(t, Config{
+		BulkChunkThreshold: 1 << 20,
+		BulkChunkSize:      1 << 20,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == 1 && string(payload) == "hold" {
+			select {
+			case <-bulkBlocked:
+			default:
+				close(bulkBlocked)
+			}
+			select {
+			case <-releaseBulk:
+				return 1, []byte("held-ok"), nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
+		return msgID, payload, nil
+	})
+
+	// Proxy that can briefly pause forwarding from client->server so a chunked
+	// request cancels midway with remaining chunks in flight, then unpauses
+	// cleanly to verify the shared stream survives with zero ErrStreamBroken.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	var (
+		proxyWG   sync.WaitGroup
+		pause     atomic.Bool
+		unpauseCh = make(chan struct{})
+		unpOnce   sync.Once
+	)
+	unpause := func() { unpOnce.Do(func() { close(unpauseCh) }) }
+	defer func() {
+		unpause()
+		_ = proxyLn.Close()
+		proxyWG.Wait()
+	}()
+
+	proxyWG.Add(1)
+	go func() {
+		defer proxyWG.Done()
+		for {
+			cliConn, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			srvConn, err := net.Dial("tcp", addr)
+			if err != nil {
+				_ = cliConn.Close()
+				return
+			}
+			proxyWG.Add(2)
+			go func() {
+				defer proxyWG.Done()
+				defer func() { _ = srvConn.Close() }()
+				buf := make([]byte, 32<<10)
+				for {
+					if pause.Load() {
+						<-unpauseCh
+					}
+					n, rerr := cliConn.Read(buf)
+					if n > 0 {
+						if _, werr := srvConn.Write(buf[:n]); werr != nil {
+							return
+						}
+					}
+					if rerr != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer proxyWG.Done()
+				defer func() { _ = cliConn.Close() }()
+				_, _ = io.Copy(cliConn, srvConn)
+			}()
+		}
+	}()
+	proxyAddr := proxyLn.Addr().String()
+
+	cli := New(Config{
+		BulkStreamsPerNode: 1,
+		BulkChunkThreshold: 1 << 20,
+		BulkChunkSize:      1 << 20,
+	})
+	defer func() { _ = cli.Close() }()
+
+	if _, resp, err := cli.CallBulkKeyed(context.Background(), proxyAddr, 1, 1, []byte("warm")); err != nil || string(resp) != "warm" {
+		t.Fatalf("warmup failed: resp=%q err=%v", resp, err)
+	}
+	cli.peersMu.RLock()
+	cs1 := cli.peers[proxyAddr].bulk[0].stream.Load()
+	cli.peersMu.RUnlock()
+
+	holdDone := make(chan error, 1)
+	go func() {
+		_, resp, err := cli.CallBulkKeyed(context.Background(), proxyAddr, 1, 1, []byte("hold"))
+		if err == nil && string(resp) != "held-ok" {
+			err = errors.New("unexpected hold response")
+		}
+		holdDone <- err
+	}()
+	<-bulkBlocked
+
+	// Pause client->server forwarding and launch a 16 MiB chunked transfer that
+	// cancels after 50ms. Because writeQ has a dedicated cancelQueue, canceling
+	// drops unsent chunks and sends a clean chunk-cancel without killing cs1.
+	pause.Store(true)
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err = cli.CallBulkKeyed(cancelCtx, proxyAddr, 1, 2, makePattern(16<<20, 9))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+
+	unpause()
+	close(releaseBulk)
+
+	// Shared stream must stay healthy and hold request must complete without ErrStreamBroken!
+	if holdErr := <-holdDone; holdErr != nil {
+		t.Fatalf("concurrent request on shared stream failed after mid-chunk cancel: %v", holdErr)
+	}
+	if cs1.isFailed() {
+		t.Fatal("shared bulk clientStream was unexpectedly failed on healthy mid-chunk cancel")
+	}
+
+	// Next large chunked request on the exact same stream must succeed cleanly.
+	verifyPayload := makePattern(5<<20, 31)
+	respID, resp, err := cli.CallBulkKeyed(context.Background(), proxyAddr, 1, 2, verifyPayload)
+	if err != nil {
+		t.Fatalf("post-cancel CallBulkKeyed failed: %v", err)
+	}
+	if respID != 2 || !bytes.Equal(resp, verifyPayload) {
+		t.Fatalf("post-cancel mismatch: id=%d len=%d", respID, len(resp))
+	}
+
+	cli.peersMu.RLock()
+	csAfter := cli.peers[proxyAddr].bulk[0].stream.Load()
+	cli.peersMu.RUnlock()
+	if csAfter != cs1 {
+		t.Fatalf("expected same healthy clientStream to be reused (before=%p after=%p)", cs1, csAfter)
+	}
+
+	// Verify server bulk receive budget returned to 0 after cancel + completion.
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.MetricsSnapshot().BulkRecvBytesUsed != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.MetricsSnapshot().BulkRecvBytesUsed; got != 0 {
+		t.Fatalf("server BulkRecvBytesUsed = %d, want 0", got)
+	}
+}
+
+func TestSplitReplAndNormalBulkPendingBudgets(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
+
+	cfg := (Config{}).withDefaults()
+	var (
+		stats transportStats
+		wg    sync.WaitGroup
+	)
+	ss := newServerStream(
+		serverConn,
+		laneBulk,
+		cfg,
+		&stats,
+		func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			return msgID, payload, nil
+		},
+		make(chan struct{}, 4),
+		make(chan struct{}, 4),
+		make(chan struct{}, 4),
+		nil,
+		nil,
+		&wg,
+	)
+	defer func() {
+		ss.closeStream()
+		_ = clientConn.Close()
+		wg.Wait()
+	}()
+
+	if want := max(8<<20, cfg.MaxBulkFrameBytes/4); ss.normalPending.maxBytes != want {
+		t.Fatalf("normalPending.maxBytes = %d, want %d", ss.normalPending.maxBytes, want)
+	}
+	if want := max(32<<20, cfg.MaxBulkFrameBytes); ss.replPending.maxBytes != want {
+		t.Fatalf("replPending.maxBytes = %d, want %d", ss.replPending.maxBytes, want)
+	}
+}
+
+func TestNodeWideBulkRecvBudgetAcrossStreamsAndPeers(t *testing.T) {
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+
+	// 8 MiB node-wide bulk recv budget shared across all streams and peers.
+	srv, addr := startEchoServer(t, Config{
+		MaxNodeBulkRecvBytes:      8 << 20,
+		BulkChunkThreshold:        1 << 20,
+		BulkChunkSize:             1 << 20,
+		MaxConcurrentBulkHandlers: 8,
+		MaxConcurrentReplHandlers: 8,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == 1 {
+			entered <- struct{}{}
+			select {
+			case <-release:
+				return 1, []byte("ok"), nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
+		return msgID, []byte("ok"), nil
+	})
+
+	cli1 := New(Config{BulkStreamsPerNode: 2, BulkChunkThreshold: 1 << 20, BulkChunkSize: 1 << 20})
+	cli2 := New(Config{BulkStreamsPerNode: 2, BulkChunkThreshold: 1 << 20, BulkChunkSize: 1 << 20})
+	defer func() { _ = cli1.Close() }()
+	defer func() { _ = cli2.Close() }()
+
+	// Peer 1 holds 4 MiB, Peer 2 holds 4 MiB -> 8 MiB total (fills node budget).
+	p4 := makePattern(4<<20, 5)
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() {
+		_, _, err := cli1.CallBulkKeyed(context.Background(), addr, 0, 1, p4)
+		done1 <- err
+	}()
+	go func() {
+		_, _, err := cli2.CallBulkKeyed(context.Background(), addr, 1, 1, p4)
+		done2 <- err
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("holder %d did not enter handler", i)
+		}
+	}
+
+	if got := srv.MetricsSnapshot().BulkRecvBytesUsed; got != 8<<20 {
+		t.Fatalf("BulkRecvBytesUsed = %d, want %d", got, 8<<20)
+	}
+
+	// A 3rd bulk request (2 MiB, chunked) on another stream must be rejected
+	// with ErrOverloaded because the node-wide budget is exhausted.
+	_, _, err := cli1.CallBulkKeyed(context.Background(), addr, 1, 2, makePattern(2<<20, 7))
+	if !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("expected ErrOverloaded when node bulk recv budget exhausted, got %v", err)
+	}
+
+	// An unchunked bulk request (512 KiB) must also be rejected with ErrOverloaded.
+	_, _, err = cli2.CallBulkKeyed(context.Background(), addr, 0, 2, makePattern(512<<10, 9))
+	if !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("expected ErrOverloaded for unchunked bulk when budget exhausted, got %v", err)
+	}
+
+	close(release)
+	if err := <-done1; err != nil {
+		t.Fatalf("holder 1 failed: %v", err)
+	}
+	if err := <-done2; err != nil {
+		t.Fatalf("holder 2 failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.MetricsSnapshot().BulkRecvBytesUsed != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.MetricsSnapshot().BulkRecvBytesUsed; got != 0 {
+		t.Fatalf("BulkRecvBytesUsed after completion = %d, want 0", got)
+	}
+
+	// Subsequent bulk request succeeds once budget is released.
+	if _, resp, err := cli1.CallBulkKeyed(context.Background(), addr, 1, 2, makePattern(2<<20, 11)); err != nil || string(resp) != "ok" {
+		t.Fatalf("post-release CallBulkKeyed failed: resp=%q err=%v", resp, err)
+	}
+}
+
+func TestCoordinatorIsolationWhenReplHandlersSaturated(t *testing.T) {
+	const replSlots = 2
+	replEntered := make(chan struct{}, replSlots)
+	releaseRepl := make(chan struct{})
+
+	srv, addr := startEchoServer(t, Config{
+		MaxConcurrentReplHandlers:  replSlots,
+		MaxConcurrentCoordHandlers: 4,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID >= 1 && msgID <= 31 {
+			replEntered <- struct{}{}
+			select {
+			case <-releaseRepl:
+				return msgID, []byte("repl-ok"), nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
+		if msgID >= 64 && msgID <= 95 {
+			return msgID, []byte("coord-ok"), nil
+		}
+		return msgID, payload, nil
+	})
+
+	cli := New(Config{ControlStreamsPerNode: 1})
+	defer func() { _ = cli.Close() }()
+
+	// Saturate 100% of replHandlerSem with blocked replication RPCs.
+	var replWG sync.WaitGroup
+	for i := 0; i < replSlots; i++ {
+		replWG.Add(1)
+		go func() {
+			defer replWG.Done()
+			_, _, _ = cli.CallKeyed(context.Background(), addr, 0, 1, []byte("repl-block"))
+		}()
+	}
+	for i := 0; i < replSlots; i++ {
+		select {
+		case <-replEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("repl holder %d never entered", i)
+		}
+	}
+
+	if snap := srv.MetricsSnapshot(); snap.ReplSlotsInUse != replSlots {
+		t.Fatalf("ReplSlotsInUse = %d, want %d", snap.ReplSlotsInUse, replSlots)
+	}
+
+	// Coordinator RPCs (msgID 64..95) on the EXACT SAME control stream must
+	// execute immediately on coordHandlerSem while replHandlerSem is 100% full.
+	for _, coordID := range []uint8{64, 72, 95} {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		respID, resp, err := cli.CallKeyed(ctx, addr, 0, coordID, []byte("coord-ping"))
+		cancel()
+		if err != nil {
+			t.Fatalf("coordinator RPC msgID=%d failed while replHandlerSem saturated: %v", coordID, err)
+		}
+		if respID != coordID || string(resp) != "coord-ok" {
+			t.Fatalf("coordinator RPC msgID=%d mismatch: id=%d resp=%q", coordID, respID, resp)
+		}
+	}
+
+	close(releaseRepl)
+	replWG.Wait()
+}

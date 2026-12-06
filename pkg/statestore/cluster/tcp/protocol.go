@@ -39,22 +39,24 @@ const (
 
 	// DefaultBulkStreamsPerNode is the default number of pooled bulk streams
 	// dialed per remote node.
-	DefaultBulkStreamsPerNode = 4
+	DefaultBulkStreamsPerNode = 8
 )
 
 const (
-	defaultDialTimeout               = 3 * time.Second
-	defaultReadTimeout               = 30 * time.Second
-	defaultWriteTimeout              = 10 * time.Second
-	defaultKeepAlivePeriod           = 15 * time.Second
-	defaultAuthTimeout               = 5 * time.Second
-	defaultMaxConcurrentHandlers     = 2048
-	defaultMaxConcurrentReplHandlers = 256
-	defaultMaxConcurrentBulkHandlers = 256
-	dialFailureCooldown              = 15 * time.Millisecond
-	chunkCancelTimeout               = 10 * time.Millisecond
-	maxActiveReassemblies            = 64
-	maxRejectedChunks                = 1024
+	defaultDialTimeout                = 3 * time.Second
+	defaultReadTimeout                = 30 * time.Second
+	defaultWriteTimeout               = 10 * time.Second
+	defaultKeepAlivePeriod            = 15 * time.Second
+	defaultAuthTimeout                = 5 * time.Second
+	defaultMaxConcurrentHandlers      = 2048
+	defaultMaxConcurrentReplHandlers  = 256
+	defaultMaxConcurrentCoordHandlers = 128
+	defaultMaxConcurrentBulkHandlers  = 256
+	defaultMaxNodeBulkRecvBytes       = 256 << 20
+	dialFailureCooldown               = 15 * time.Millisecond
+	chunkCancelTimeout                = 10 * time.Millisecond
+	maxActiveReassemblies             = 64
+	maxRejectedChunks                 = 1024
 
 	// Wire frame layout:
 	//   [0:4]   uint32 BE frameLen = 10 + len(chunkBody)
@@ -92,7 +94,8 @@ const (
 	bulkBufSize    = 128 << 10
 
 	controlWriteQueueCap = 256
-	bulkWriteQueueCap    = 8
+	bulkWriteQueueCap    = 32
+	maxCancelQueueCap    = 1024
 	// maxOverloadQueue caps pending ErrOverloaded replies per server stream
 	// (16,384 * 16 B = 256 KiB). Exceeding it fails the stream instead of
 	// silently dropping replies.
@@ -332,10 +335,16 @@ func encodeFrameHeader(dst []byte, bodyLen int, msgID uint8, reqID uint64, flags
 }
 
 // isPriorityControlMsg reports whether msgID belongs to the replication/catchup
-// (1..31) or coordinator/routing (64..95) ranges so saturated client/admin RPC
-// handlers cannot starve latency-sensitive control traffic.
+// (1..31) range so saturated client/admin RPC handlers cannot starve
+// latency-sensitive replication traffic.
 func isPriorityControlMsg(msgID uint8) bool {
-	return (msgID >= 1 && msgID <= 31) || (msgID >= 64 && msgID <= 95)
+	return msgID >= 1 && msgID <= 31
+}
+
+// isCoordinatorMsg reports whether msgID belongs to the coordinator/routing
+// (64..95) range so replication bursts cannot starve coordinator/lease RPCs.
+func isCoordinatorMsg(msgID uint8) bool {
+	return msgID >= 64 && msgID <= 95
 }
 
 // isPriorityBulkMsg reports whether msgID belongs to the replication/catchup

@@ -39,9 +39,14 @@ type Config struct {
 	AcceptedAuthTokens        []string
 	LoopbackOnly              bool
 	Logger                    logger.Logger
-	MaxConcurrentHandlers     int
-	MaxConcurrentReplHandlers int
-	MaxConcurrentBulkHandlers int
+	MaxConcurrentHandlers      int
+	MaxConcurrentReplHandlers  int
+	MaxConcurrentCoordHandlers int
+	MaxConcurrentBulkHandlers  int
+	// MaxNodeBulkRecvBytes bounds total in-flight bulk receive memory
+	// (reassembly + pending + active handlers) across all server streams and
+	// peers on this Transport. Zero uses defaultMaxNodeBulkRecvBytes (256 MiB).
+	MaxNodeBulkRecvBytes int64
 }
 
 func (c Config) withDefaults() Config {
@@ -78,8 +83,14 @@ func (c Config) withDefaults() Config {
 	if c.MaxConcurrentReplHandlers <= 0 {
 		c.MaxConcurrentReplHandlers = max(defaultMaxConcurrentReplHandlers, c.MaxConcurrentHandlers/4)
 	}
+	if c.MaxConcurrentCoordHandlers <= 0 {
+		c.MaxConcurrentCoordHandlers = defaultMaxConcurrentCoordHandlers
+	}
 	if c.MaxConcurrentBulkHandlers <= 0 {
 		c.MaxConcurrentBulkHandlers = min(c.MaxConcurrentHandlers, defaultMaxConcurrentBulkHandlers)
+	}
+	if c.MaxNodeBulkRecvBytes <= 0 {
+		c.MaxNodeBulkRecvBytes = defaultMaxNodeBulkRecvBytes
 	}
 	return c
 }
@@ -161,8 +172,10 @@ type Transport struct {
 	refusals           *clusternet.RefusalLog
 	controlHandlerSem  chan struct{}
 	replHandlerSem     chan struct{}
+	coordHandlerSem    chan struct{}
 	bulkHandlerSem     chan struct{}
 	replBulkHandlerSem chan struct{}
+	nodeBulkRecvBudget *nodeBulkRecvBudget
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -205,8 +218,10 @@ func New(cfg Config) *Transport {
 		refusals:           clusternet.NewRefusalLogWithMessage(cfg.Logger, clusternet.DefaultRefusalLogInterval, refusalLogMessage),
 		controlHandlerSem:  make(chan struct{}, cfg.MaxConcurrentHandlers),
 		replHandlerSem:     make(chan struct{}, cfg.MaxConcurrentReplHandlers),
+		coordHandlerSem:    make(chan struct{}, cfg.MaxConcurrentCoordHandlers),
 		bulkHandlerSem:     make(chan struct{}, cfg.MaxConcurrentBulkHandlers),
 		replBulkHandlerSem: make(chan struct{}, replBulkCap),
+		nodeBulkRecvBudget: newNodeBulkRecvBudget(cfg.MaxNodeBulkRecvBytes),
 		baseCtx:            ctx,
 		baseCancel:         cancel,
 		peers:              make(map[string]*peerPool),
@@ -339,9 +354,11 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 	}
 	handlerSem := t.controlHandlerSem
 	replHandlerSem := t.replHandlerSem
+	var bulkRecvBudget *nodeBulkRecvBudget
 	if lane == laneBulk {
 		handlerSem = t.bulkHandlerSem
 		replHandlerSem = t.replBulkHandlerSem
+		bulkRecvBudget = t.nodeBulkRecvBudget
 	}
 	ss := newServerStream(
 		out,
@@ -351,6 +368,8 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		handler,
 		handlerSem,
 		replHandlerSem,
+		t.coordHandlerSem,
+		bulkRecvBudget,
 		t.removeServerStream,
 		&t.wg,
 	)
@@ -380,7 +399,34 @@ func (t *Transport) Call(ctx context.Context, addr string, msgID uint8, payload 
 	} else {
 		t.stats.controlRequests.Add(1)
 	}
-	respID, respPayload, _, err := t.callLane(ctx, addr, lane, msgID, payload, false)
+	respID, respPayload, _, err := t.callLane(ctx, addr, lane, false, 0, msgID, payload, false, nil)
+	return respID, respPayload, err
+}
+
+// CallKeyed sends an RPC request to addr using a stream deterministically
+// selected from key so pipelined RPCs sharing a key (e.g. ShardID) preserve
+// stream affinity. Payloads > MaxSmallFrameBytes are routed over the bulk lane.
+func (t *Transport) CallKeyed(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte) (uint8, []byte, error) {
+	return t.CallKeyedOrdered(ctx, addr, key, msgID, payload, nil)
+}
+
+// CallKeyedOrdered is like CallKeyed, invoking onEnqueued (if non-nil) once the
+// request frames have been committed to the underlying stream's send queue.
+func (t *Transport) CallKeyedOrdered(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte, onEnqueued func()) (uint8, []byte, error) {
+	if t.closed.Load() {
+		return 0, nil, ErrClosed
+	}
+	if len(payload) > t.cfg.MaxBulkFrameBytes {
+		return 0, nil, ErrFrameTooLarge
+	}
+	lane := laneControl
+	if len(payload) > t.cfg.MaxSmallFrameBytes {
+		lane = laneBulk
+		t.stats.bulkRequests.Add(1)
+	} else {
+		t.stats.controlRequests.Add(1)
+	}
+	respID, respPayload, _, err := t.callLane(ctx, addr, lane, true, key, msgID, payload, false, onEnqueued)
 	return respID, respPayload, err
 }
 
@@ -394,7 +440,27 @@ func (t *Transport) CallBulk(ctx context.Context, addr string, msgID uint8, payl
 		return 0, nil, ErrFrameTooLarge
 	}
 	t.stats.bulkRequests.Add(1)
-	respID, respPayload, _, err := t.callLane(ctx, addr, laneBulk, msgID, payload, false)
+	respID, respPayload, _, err := t.callLane(ctx, addr, laneBulk, false, 0, msgID, payload, false, nil)
+	return respID, respPayload, err
+}
+
+// CallBulkKeyed sends an RPC request explicitly over a bulk stream selected
+// deterministically from key.
+func (t *Transport) CallBulkKeyed(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte) (uint8, []byte, error) {
+	return t.CallBulkKeyedOrdered(ctx, addr, key, msgID, payload, nil)
+}
+
+// CallBulkKeyedOrdered is like CallBulkKeyed, invoking onEnqueued (if non-nil)
+// once the request frames have been committed to the underlying stream's send queue.
+func (t *Transport) CallBulkKeyedOrdered(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte, onEnqueued func()) (uint8, []byte, error) {
+	if t.closed.Load() {
+		return 0, nil, ErrClosed
+	}
+	if len(payload) > t.cfg.MaxBulkFrameBytes {
+		return 0, nil, ErrFrameTooLarge
+	}
+	t.stats.bulkRequests.Add(1)
+	respID, respPayload, _, err := t.callLane(ctx, addr, laneBulk, true, key, msgID, payload, false, onEnqueued)
 	return respID, respPayload, err
 }
 
@@ -410,10 +476,10 @@ func (t *Transport) CallBulkPooled(ctx context.Context, addr string, msgID uint8
 		return 0, nil, noopRelease, ErrFrameTooLarge
 	}
 	t.stats.bulkRequests.Add(1)
-	return t.callLane(ctx, addr, laneBulk, msgID, payload, true)
+	return t.callLane(ctx, addr, laneBulk, false, 0, msgID, payload, true, nil)
 }
 
-func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID uint8, payload []byte, wantPooled bool) (uint8, []byte, func(), error) {
+func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, keyed bool, key uint64, msgID uint8, payload []byte, wantPooled bool, onEnqueued func()) (uint8, []byte, func(), error) {
 	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
 		return 0, nil, noopRelease, fmt.Errorf("%w: dial address %q", ErrLoopbackOnly, addr)
 	}
@@ -423,10 +489,20 @@ func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID
 	}
 	var slot *streamSlot
 	if lane == laneControl {
-		idx := (pool.ctrlIdx.Add(1) - 1) % uint64(len(pool.control))
+		var idx uint64
+		if keyed {
+			idx = key % uint64(len(pool.control))
+		} else {
+			idx = (pool.ctrlIdx.Add(1) - 1) % uint64(len(pool.control))
+		}
 		slot = &pool.control[idx]
 	} else {
-		idx := (pool.bulkIdx.Add(1) - 1) % uint64(len(pool.bulk))
+		var idx uint64
+		if keyed {
+			idx = key % uint64(len(pool.bulk))
+		} else {
+			idx = (pool.bulkIdx.Add(1) - 1) % uint64(len(pool.bulk))
+		}
 		slot = &pool.bulk[idx]
 	}
 
@@ -437,7 +513,7 @@ func (t *Transport) callLane(ctx context.Context, addr string, lane uint8, msgID
 		if err != nil {
 			return 0, nil, noopRelease, err
 		}
-		respMsgID, respPayload, release, sentAny, err := cs.call(ctx, msgID, payload, wantPooled)
+		respMsgID, respPayload, release, sentAny, err := cs.call(ctx, msgID, payload, wantPooled, onEnqueued)
 		if err == nil {
 			return respMsgID, respPayload, release, nil
 		}

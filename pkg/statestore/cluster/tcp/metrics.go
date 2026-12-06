@@ -114,10 +114,14 @@ type TransportMetricsSnapshot struct {
 	ControlSlotsCap    int
 	ReplSlotsInUse     int
 	ReplSlotsCap       int
+	CoordSlotsInUse    int
+	CoordSlotsCap      int
 	BulkSlotsInUse     int
 	BulkSlotsCap       int
 	ReplBulkSlotsInUse int
 	ReplBulkSlotsCap   int
+	BulkRecvBytesUsed  int64
+	BulkRecvBytesLimit int64
 }
 
 // TransportMetricDeltas holds counter increments observed since the previous
@@ -138,6 +142,11 @@ type TransportMetricDeltas struct {
 // counters and live connection/handler-slot gauges.
 func (t *Transport) MetricsSnapshot() TransportMetricsSnapshot {
 	sent, recv := t.stats.totalBytes()
+	var bulkRecvUsed, bulkRecvLimit int64
+	if t.nodeBulkRecvBudget != nil {
+		bulkRecvUsed = t.nodeBulkRecvBudget.used.Load()
+		bulkRecvLimit = t.nodeBulkRecvBudget.limit
+	}
 	return TransportMetricsSnapshot{
 		Connections:        t.stats.connections.Load(),
 		SentBytes:          sent,
@@ -153,10 +162,14 @@ func (t *Transport) MetricsSnapshot() TransportMetricsSnapshot {
 		ControlSlotsCap:    cap(t.controlHandlerSem),
 		ReplSlotsInUse:     len(t.replHandlerSem),
 		ReplSlotsCap:       cap(t.replHandlerSem),
+		CoordSlotsInUse:    len(t.coordHandlerSem),
+		CoordSlotsCap:      cap(t.coordHandlerSem),
 		BulkSlotsInUse:     len(t.bulkHandlerSem),
 		BulkSlotsCap:       cap(t.bulkHandlerSem),
 		ReplBulkSlotsInUse: len(t.replBulkHandlerSem),
 		ReplBulkSlotsCap:   cap(t.replBulkHandlerSem),
+		BulkRecvBytesUsed:  bulkRecvUsed,
+		BulkRecvBytesLimit: bulkRecvLimit,
 	}
 }
 

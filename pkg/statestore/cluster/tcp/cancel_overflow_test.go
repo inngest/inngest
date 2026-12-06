@@ -720,6 +720,8 @@ func TestPipeInterleavedCancelDuringRejectedMultiChunk(t *testing.T) {
 		make(chan struct{}, 1),
 		make(chan struct{}, 1),
 		nil,
+		nil,
+		nil,
 		&wg,
 	)
 	defer func() {
@@ -1158,7 +1160,7 @@ func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
 			pendingWG.Add(1)
 			go func(n int) {
 				defer pendingWG.Done()
-				_, _, _, _, _ = cs.call(pendingCtx, normalMsgID, fmt.Appendf(nil, "pending-%d", n), false)
+				_, _, _, _, _ = cs.call(pendingCtx, normalMsgID, fmt.Appendf(nil, "pending-%d", n), false, nil)
 			}(i)
 		}
 		waitForPendingCount(t, srv, pendingCount)
@@ -1178,7 +1180,7 @@ func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
 			burstWG.Add(1)
 			go func(idx int) {
 				defer burstWG.Done()
-				_, _, _, _, errs[idx] = cs.call(burstCtx, normalMsgID, fmt.Appendf(nil, "cap-%d", idx), false)
+				_, _, _, _, errs[idx] = cs.call(burstCtx, normalMsgID, fmt.Appendf(nil, "cap-%d", idx), false, nil)
 			}(i)
 		}
 
@@ -1252,6 +1254,8 @@ func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
 			},
 			make(chan struct{}, 1),
 			make(chan struct{}, 1),
+			nil,
+			nil,
 			nil,
 			&wg,
 		)
@@ -1370,7 +1374,7 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 		reassembly := make(map[uint64]*reassemblyEntry)
 		rejectedChunks := make(map[uint64]int)
 		reassemblyBytes := 0
-		_, _, _, _, _, _, err := sb.readNextMessage(
+		_, _, _, _, _, _, _, err := sb.readNextMessage(
 			reassembly,
 			&reassemblyBytes,
 			rejectedChunks,
@@ -1434,6 +1438,8 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 			},
 			make(chan struct{}, 1),
 			make(chan struct{}, 1),
+			nil,
+			nil,
 			nil,
 			&wg,
 		)
