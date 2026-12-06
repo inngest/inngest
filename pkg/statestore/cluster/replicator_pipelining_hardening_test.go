@@ -1128,3 +1128,351 @@ func (s *overlayRejectOnceStore) SetCommittedLSN(lsn uint64) {
 	s.committed = lsn
 	s.mu.Unlock()
 }
+
+func TestReplicatorMediumPayloadBulkCoalescingAndSmallLanePreservation(t *testing.T) {
+	t.Run("backlogged 64KiB and 128KiB records coalesce onto Bulk while single records stay on Control", func(t *testing.T) {
+		clk := sys.NewRealClock()
+		mt := NewMemTransport(clk)
+		const shardID = uint32(91)
+		fol := NewFollower(shardID, nil, clk)
+		fol.UpdateMembership(1, 1)
+
+		var (
+			mu        sync.Mutex
+			bulkCalls int
+			ctrlCalls int
+			maxRecs   int
+			maxBytes  int
+		)
+		mt.SetDropHook(func(_, _ string, _ uint8, payload []byte, isBulk bool) error {
+			mu.Lock()
+			if isBulk {
+				bulkCalls++
+			} else {
+				ctrlCalls++
+			}
+			if len(payload) > maxBytes {
+				maxBytes = len(payload)
+			}
+			mu.Unlock()
+			return nil
+		})
+		mt.Register("node-2", func(_ context.Context, _ uint8, payload []byte) (uint8, []byte, error) {
+			batch, err := DecodeReplBatch(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			mu.Lock()
+			if len(batch.Records) > maxRecs {
+				maxRecs = len(batch.Records)
+			}
+			mu.Unlock()
+			return MsgReplAck, EncodeReplAck(fol.HandleBatch(batch)), nil
+		})
+
+		tail := NewTail(0, 0)
+		// 1. Single 128 KiB record under low load -> must stay on Control lane (<= 256 KiB).
+		rec1 := makeInternalWALRec(shardID, 1, 1, 0, bytes.Repeat([]byte("a"), 128<<10))
+		tail.Append(rec1)
+
+		rep := NewReplicator(ReplicatorConfig{
+			ShardID:                 shardID,
+			NodeID:                  "node-1",
+			Epoch:                   1,
+			Term:                    1,
+			Replicas:                []string{"node-1", "node-2"},
+			InSync:                  []string{"node-1", "node-2"},
+			Clock:                   clk,
+			Transport:               mt,
+			Tail:                    tail,
+			MaxInFlightBatches:      4,
+			MaxInFlightBulkBatches:  2,
+			MaxInFlightBytes:        8 << 20,
+			MaxBulkBatchBytes:       4 << 20,
+			BulkCoalesceRecordBytes: DefaultNodeBulkCoalesceRecordBytes,
+		})
+		defer rep.Stop()
+		rep.SetHeadLSN(1)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := rep.WaitCommitted(ctx, 1); err != nil {
+			t.Fatalf("WaitCommitted(1): %v", err)
+		}
+		mu.Lock()
+		if bulkCalls != 0 || ctrlCalls == 0 {
+			mu.Unlock()
+			t.Fatalf("single 128 KiB record: bulkCalls=%d ctrlCalls=%d, want bulk=0 ctrl>0", bulkCalls, ctrlCalls)
+		}
+		mu.Unlock()
+
+		// 2. Backlog 8 × 128 KiB records (1 MiB total) -> must coalesce into Bulk (> 256 KiB).
+		mt.Partition("node-1", "node-2")
+		ph := rec1.PrefixHash
+		for lsn := uint64(2); lsn <= 9; lsn++ {
+			rec := makeInternalWALRec(shardID, 1, lsn, ph, bytes.Repeat([]byte("b"), 128<<10))
+			ph = rec.PrefixHash
+			tail.Append(rec)
+		}
+		rep.SetHeadLSN(9)
+		mt.Heal("node-1", "node-2")
+		if err := rep.WaitCommitted(ctx, 9); err != nil {
+			t.Fatalf("WaitCommitted(9): %v", err)
+		}
+		mu.Lock()
+		if bulkCalls == 0 || maxRecs < 4 || maxBytes <= MaxSmallFrameBytes {
+			mu.Unlock()
+			t.Fatalf("backlogged 128 KiB burst: bulkCalls=%d maxRecs=%d maxBytes=%d, want bulk>0 maxRecs>=4 maxBytes>256KiB", bulkCalls, maxRecs, maxBytes)
+		}
+		bulkBeforeSmall := bulkCalls
+		mu.Unlock()
+
+		// 3. Backlog 12 × 32 KiB records (384 KiB total, each <= 64 KiB) -> MUST remain on Control!
+		mt.Partition("node-1", "node-2")
+		for lsn := uint64(10); lsn <= 21; lsn++ {
+			rec := makeInternalWALRec(shardID, 1, lsn, ph, bytes.Repeat([]byte("c"), 32<<10))
+			ph = rec.PrefixHash
+			tail.Append(rec)
+		}
+		rep.SetHeadLSN(21)
+		mt.Heal("node-1", "node-2")
+		if err := rep.WaitCommitted(ctx, 21); err != nil {
+			t.Fatalf("WaitCommitted(21): %v", err)
+		}
+		mu.Lock()
+		if bulkCalls != bulkBeforeSmall {
+			mu.Unlock()
+			t.Fatalf("32 KiB records must stay on Control lane: bulkCalls went %d -> %d", bulkBeforeSmall, bulkCalls)
+		}
+		mu.Unlock()
+	})
+
+	t.Run("live 128KiB ramp behind in-flight Control B1 drains and upgrades to Bulk", func(t *testing.T) {
+		clk := sys.NewRealClock()
+		mt := NewMemTransport(clk)
+		const shardID = uint32(93)
+		fol := NewFollower(shardID, nil, clk)
+		fol.UpdateMembership(1, 1)
+
+		b1Started := make(chan struct{}, 1)
+		b1Release := make(chan struct{})
+		var (
+			mu          sync.Mutex
+			callCount   int
+			bulkCalls   int
+			b2Recs      int
+			b2WasBulk   bool
+			seenCtrlB2  bool
+		)
+		mt.SetDropHook(func(_, _ string, _ uint8, payload []byte, isBulk bool) error {
+			mu.Lock()
+			if isBulk {
+				bulkCalls++
+			}
+			mu.Unlock()
+			return nil
+		})
+		mt.Register("node-2", func(_ context.Context, _ uint8, payload []byte) (uint8, []byte, error) {
+			batch, err := DecodeReplBatch(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			isBulk := len(payload) > MaxSmallFrameBytes
+			mu.Lock()
+			callCount++
+			n := callCount
+			if n == 2 {
+				b2Recs = len(batch.Records)
+				b2WasBulk = isBulk
+			} else if n > 1 && !isBulk {
+				seenCtrlB2 = true
+			}
+			mu.Unlock()
+			if n == 1 {
+				select {
+				case b1Started <- struct{}{}:
+				default:
+				}
+				<-b1Release
+			}
+			return MsgReplAck, EncodeReplAck(fol.HandleBatch(batch)), nil
+		})
+
+		tail := NewTail(0, 0)
+		rec1 := makeInternalWALRec(shardID, 1, 1, 0, bytes.Repeat([]byte("r"), 128<<10))
+		tail.Append(rec1)
+
+		rep := NewReplicator(ReplicatorConfig{
+			ShardID:                      shardID,
+			NodeID:                       "node-1",
+			Epoch:                        1,
+			Term:                         1,
+			Replicas:                     []string{"node-1", "node-2"},
+			InSync:                       []string{"node-1", "node-2"},
+			Clock:                        clk,
+			Transport:                    mt,
+			Tail:                         tail,
+			MaxInFlightBatches:           4,
+			MaxInFlightBulkBatches:       2,
+			MaxInFlightBytes:             8 << 20,
+			MaxBulkBatchBytes:            4 << 20,
+			BulkCoalesceRecordBytes:      DefaultNodeBulkCoalesceRecordBytes,
+			PipelineMinControlBatchBytes: DefaultNodePipelineMinControlBatchBytes,
+			AckTimeout:                   2 * time.Second,
+		})
+		defer rep.Stop()
+		rep.SetHeadLSN(1)
+
+		select {
+		case <-b1Started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("B1 did not start")
+		}
+
+		// While B1 (Control, 128 KiB) is in flight, enqueue LSN 2..9 (8 × 128 KiB = 1 MiB).
+		// Replicator must NOT pipeline LSN 2..4 onto Control; it must drain B1 and
+		// coalesce LSN 2..9 into a single Bulk batch.
+		ph := rec1.PrefixHash
+		for lsn := uint64(2); lsn <= 9; lsn++ {
+			rec := makeInternalWALRec(shardID, 1, lsn, ph, bytes.Repeat([]byte("s"), 128<<10))
+			ph = rec.PrefixHash
+			tail.Append(rec)
+		}
+		rep.SetHeadLSN(9)
+
+		// Give peerLoop a brief window to prove it did NOT pipeline onto Control.
+		time.Sleep(30 * time.Millisecond)
+		mu.Lock()
+		if callCount != 1 {
+			mu.Unlock()
+			t.Fatalf("expected Control pipeline to drain before upgrading 128 KiB burst to Bulk; got %d calls while B1 in flight", callCount)
+		}
+		mu.Unlock()
+
+		close(b1Release)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := rep.WaitCommitted(ctx, 9); err != nil {
+			t.Fatalf("WaitCommitted(9): %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !b2WasBulk || bulkCalls == 0 || b2Recs != 8 || seenCtrlB2 {
+			t.Fatalf("expected B2 to upgrade to single 8-record Bulk batch, got b2WasBulk=%v bulkCalls=%d b2Recs=%d seenCtrlB2=%v", b2WasBulk, bulkCalls, b2Recs, seenCtrlB2)
+		}
+	})
+}
+
+func TestReplicatorPipelineMinControlBatchBytesCoalescesSmallWrites(t *testing.T) {
+	clk := sys.NewRealClock()
+	mt := NewMemTransport(clk)
+	const shardID = uint32(92)
+	fol := NewFollower(shardID, nil, clk)
+	fol.UpdateMembership(1, 1)
+
+	b1Entered := make(chan struct{}, 1)
+	b1Release := make(chan struct{})
+	b2Entered := make(chan struct{}, 1)
+
+	var (
+		mu      sync.Mutex
+		calls   int
+		b2Count int
+	)
+	mt.Register("node-2", func(_ context.Context, _ uint8, payload []byte) (uint8, []byte, error) {
+		batch, err := DecodeReplBatch(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		mu.Lock()
+		calls++
+		callNo := calls
+		if callNo == 2 {
+			b2Count = len(batch.Records)
+		}
+		mu.Unlock()
+		if callNo == 1 {
+			select {
+			case b1Entered <- struct{}{}:
+			default:
+			}
+			<-b1Release
+		} else if callNo == 2 {
+			select {
+			case b2Entered <- struct{}{}:
+			default:
+			}
+		}
+		return MsgReplAck, EncodeReplAck(fol.HandleBatch(batch)), nil
+	})
+
+	tail := NewTail(0, 0)
+	// Single 1 KiB write on an idle peer must dispatch immediately despite 32 KiB floor.
+	rec1 := makeInternalWALRec(shardID, 1, 1, 0, bytes.Repeat([]byte("x"), 1024))
+	tail.Append(rec1)
+
+	rep := NewReplicator(ReplicatorConfig{
+		ShardID:                      shardID,
+		NodeID:                       "node-1",
+		Epoch:                        1,
+		Term:                         1,
+		Replicas:                     []string{"node-1", "node-2"},
+		InSync:                       []string{"node-1", "node-2"},
+		Clock:                        clk,
+		Transport:                    mt,
+		Tail:                         tail,
+		MaxInFlightBatches:           4,
+		PipelineMinControlBatchBytes: DefaultNodePipelineMinControlBatchBytes,
+		AckTimeout:                   2 * time.Second,
+	})
+	defer rep.Stop()
+	rep.SetHeadLSN(1)
+
+	select {
+	case <-b1Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle 1 KiB batch did not dispatch immediately")
+	}
+
+	// While B1 is in flight, add 5 × 1 KiB records (< 32 KiB floor): must NOT launch tiny B2.
+	ph := rec1.PrefixHash
+	for lsn := uint64(2); lsn <= 6; lsn++ {
+		rec := makeInternalWALRec(shardID, 1, lsn, ph, bytes.Repeat([]byte("y"), 1024))
+		ph = rec.PrefixHash
+		tail.Append(rec)
+	}
+	rep.SetHeadLSN(6)
+
+	select {
+	case <-b2Entered:
+		t.Fatal("pipelined Control batch launched below 32 KiB coalescing floor")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Add 32 more × 1 KiB records (now >= 32 KiB): B2 must launch immediately as a coalesced batch!
+	for lsn := uint64(7); lsn <= 38; lsn++ {
+		rec := makeInternalWALRec(shardID, 1, lsn, ph, bytes.Repeat([]byte("z"), 1024))
+		ph = rec.PrefixHash
+		tail.Append(rec)
+	}
+	rep.SetHeadLSN(38)
+
+	select {
+	case <-b2Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pipelined Control batch did not launch after crossing 32 KiB floor")
+	}
+
+	close(b1Release)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rep.WaitCommitted(ctx, 38); err != nil {
+		t.Fatalf("WaitCommitted(38): %v", err)
+	}
+	mu.Lock()
+	gotB2 := b2Count
+	mu.Unlock()
+	if gotB2 < 30 {
+		t.Fatalf("B2 coalesced %d records, want >= 30", gotB2)
+	}
+}

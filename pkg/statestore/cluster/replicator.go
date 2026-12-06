@@ -36,6 +36,18 @@ const (
 	DefaultReplMaxInFlightBytes = 8 << 20
 	// DefaultReplMaxBulkBatchBytes is the default bulk coalescing cap (4 MiB).
 	DefaultReplMaxBulkBatchBytes = 4 << 20
+	// DefaultNodeBulkCoalesceRecordBytes is the production per-record threshold
+	// (64 KiB) above which consecutive records whose single-record encoded frame
+	// exceeds 64 KiB (including exact 64 KiB and 128 KiB payloads) may coalesce
+	// past MaxSmallFrameBytes onto the Bulk TCP lane (up to MaxBulkBatchBytes).
+	// Smaller records (encoded <= 64 KiB, e.g., 1-32 KiB) always stay <=
+	// MaxSmallFrameBytes on Control.
+	DefaultNodeBulkCoalesceRecordBytes = 64 << 10
+	// DefaultNodePipelineMinControlBatchBytes is the minimum pending byte size
+	// (32 KiB) required before launching an additional pipelined Control batch
+	// while a Control batch is already in flight. Idle peers always dispatch
+	// immediately regardless of size so low-load latency is unaffected.
+	DefaultNodePipelineMinControlBatchBytes = 32 << 10
 	// DefaultSlowFollowerFloorBytesPerSec is the baseline network transfer rate
 	// (64 MiB/s) used for small-frame SLA wire-time normalization.
 	DefaultSlowFollowerFloorBytesPerSec uint64 = 64 << 20
@@ -89,6 +101,8 @@ type ReplicatorConfig struct {
 	MaxInFlightBulkBatches       int
 	MaxInFlightBytes             int
 	MaxBulkBatchBytes            int
+	BulkCoalesceRecordBytes      int
+	PipelineMinControlBatchBytes int
 	NodeByteBudget               *ReplByteBudget
 	SlowFollowerFloorBytesPerSec uint64
 	AckTimeout                   time.Duration
@@ -146,6 +160,15 @@ func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 		if explicitSmallBatch && c.MaxBulkBatchBytes > c.MaxBatchBytes {
 			c.MaxBulkBatchBytes = c.MaxBatchBytes
 		}
+	}
+	if c.BulkCoalesceRecordBytes <= 0 || c.BulkCoalesceRecordBytes > MaxSmallFrameBytes {
+		c.BulkCoalesceRecordBytes = MaxSmallFrameBytes
+	}
+	if c.MaxBulkBatchBytes <= MaxSmallFrameBytes {
+		c.BulkCoalesceRecordBytes = MaxSmallFrameBytes
+	}
+	if c.PipelineMinControlBatchBytes < 0 {
+		c.PipelineMinControlBatchBytes = 0
 	}
 	if c.SlowFollowerFloorBytesPerSec == 0 {
 		c.SlowFollowerFloorBytesPerSec = DefaultSlowFollowerFloorBytesPerSec
@@ -2218,16 +2241,17 @@ func (r *Replicator) leaderCommittedForPeer() uint64 {
 	return leaderCommitted
 }
 
-func (r *Replicator) fetchRecordsForDispatch(nextLSN uint64, effectiveBulkCap int, singleRecordOnly bool) ([]wal.Record, bool) {
+func (r *Replicator) fetchRecordsForDispatch(nextLSN uint64, effectiveBulkCap int, singleRecordOnly bool, disallowBulk bool) ([]wal.Record, bool) {
 	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
 	if !ok || len(recs) == 0 {
 		return recs, ok
 	}
 	// Fast path: small records never trigger a second Tail.Range lookup.
-	// Re-fetch up to effectiveBulkCap only when the head record is bulk
-	// (> MaxSmallFrameBytes) and coalescing is permitted.
-	if !singleRecordOnly && effectiveBulkCap > r.cfg.MaxBatchBytes &&
-		(len(recs[0].Payload) > MaxSmallFrameBytes || replBatchHeaderBytes+1+replRecordHeaderBytes+len(recs[0].Payload) > MaxSmallFrameBytes) {
+	// Re-fetch up to effectiveBulkCap only when the head record is eligible for
+	// bulk coalescing (> BulkCoalesceRecordBytes) and bulk coalescing is permitted.
+	bulkThresh := r.cfg.BulkCoalesceRecordBytes
+	if !singleRecordOnly && !disallowBulk && effectiveBulkCap > r.cfg.MaxBatchBytes &&
+		(len(recs[0].Payload) > bulkThresh || replBatchHeaderBytes+1+replRecordHeaderBytes+len(recs[0].Payload) > bulkThresh) {
 		recs, ok = r.cfg.Tail.Range(nextLSN, effectiveBulkCap)
 	}
 	return recs, ok
@@ -2240,6 +2264,7 @@ func (r *Replicator) sliceDataBatch(
 	remainingBytes int,
 	hasInFlight bool,
 	singleRecordOnly bool,
+	disallowBulk bool,
 ) ([]wal.Record, int, bool) {
 	if len(recs) > r.cfg.MaxBatchRecords {
 		recs = recs[:r.cfg.MaxBatchRecords]
@@ -2248,15 +2273,14 @@ func (r *Replicator) sliceDataBatch(
 	// Account for optional 1-byte Pipelined wire flag in exact size accounting.
 	firstSingleEncoded := replBatchHeaderBytes + 1 + replRecordHeaderBytes + len(recs[0].Payload)
 	encodedBytes := firstSingleEncoded
-	// Classify bulk strictly by single-record payload/frame size so coalesced
-	// small writes stay on the control lane and remain included in follower P99
-	// SLA latency tracking.
-	isBulk := len(recs[0].Payload) > MaxSmallFrameBytes || firstSingleEncoded > MaxSmallFrameBytes
+	singleRecordIsBulk := len(recs[0].Payload) > MaxSmallFrameBytes || firstSingleEncoded > MaxSmallFrameBytes
 	if singleRecordOnly {
-		return recs[:1], encodedBytes, isBulk
+		return recs[:1], encodedBytes, singleRecordIsBulk
 	}
 
-	if isBulk {
+	bulkThresh := r.cfg.BulkCoalesceRecordBytes
+	eligibleBulkCoalesce := singleRecordIsBulk || (!disallowBulk && (len(recs[0].Payload) > bulkThresh || firstSingleEncoded > bulkThresh))
+	if eligibleBulkCoalesce {
 		// Cap bulk coalescing at min(MaxBulkBatchBytes, MaxInFlightBytes, NodeByteBudget.Limit)
 		// so a peer configured for a smaller in-flight or node cap never coalesces past it.
 		coalesceCap := min(maxBulkBytes, maxInFlightBytes)
@@ -2269,7 +2293,7 @@ func (r *Replicator) sliceDataBatch(
 			coalesceCap = min(coalesceCap, remainingBytes)
 		}
 		if encodedBytes > coalesceCap {
-			return recs[:1], encodedBytes, true
+			return recs[:1], encodedBytes, singleRecordIsBulk
 		}
 		keep := 1
 		for keep < len(recs) {
@@ -2280,7 +2304,10 @@ func (r *Replicator) sliceDataBatch(
 			encodedBytes += recSize
 			keep++
 		}
-		return recs[:keep], encodedBytes, true
+		// Classify the final batch strictly by wire frame size (> MaxSmallFrameBytes)
+		// so single 64-128 KiB records under low load stay on Control & SLA while
+		// coalesced multi-record bursts (> 256 KiB) route over the Bulk TCP lane.
+		return recs[:keep], encodedBytes, singleRecordIsBulk || encodedBytes > MaxSmallFrameBytes
 	}
 
 	maxSmall := min(r.cfg.MaxBatchBytes, MaxSmallFrameBytes, maxInFlightBytes)
@@ -2635,19 +2662,54 @@ func (r *Replicator) tryDispatchPipelinedData(
 	if r.cfg.Transport == nil {
 		return false, true
 	}
+	pendingBytes, firstPayloadLen, okPending := r.cfg.Tail.PendingInfo(nextLSN)
+	if !okPending {
+		// Evicted from Tail: stop waking until in-flight batches drain and
+		// dispatchOrHeartbeatWhenIdle handles NeedCatchup cleanly.
+		return false, true
+	}
+	if pendingBytes == 0 {
+		return false, false
+	}
+	bulkThresh := r.cfg.BulkCoalesceRecordBytes
+	headBulkEligible := firstPayloadLen > bulkThresh || replBatchHeaderBytes+1+replRecordHeaderBytes+firstPayloadLen > bulkThresh
+
 	var (
 		recs []wal.Record
 		ok   bool
 	)
 	if wantBulk {
+		if !headBulkEligible {
+			// Head record is small (<= bulkThresh) so it can never form a Bulk
+			// batch; stop waking until the in-flight Bulk batch drains.
+			return false, true
+		}
+		if bulkThresh < MaxSmallFrameBytes && pendingBytes+replBatchHeaderBytes+1 <= MaxSmallFrameBytes {
+			// 64-128 KiB burst is still accumulating past MaxSmallFrameBytes to
+			// qualify for Bulk; wait for more writes without calling Tail.Range.
+			return false, false
+		}
 		effectiveBulkCap := min(r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, remainingBytes)
 		if r.cfg.NodeByteBudget != nil {
 			if nodeLim := r.cfg.NodeByteBudget.Limit(); nodeLim > 0 && int64(effectiveBulkCap) > nodeLim {
 				effectiveBulkCap = int(nodeLim)
 			}
 		}
-		recs, ok = r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, false)
+		recs, ok = r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, false, false)
 	} else {
+		// If a 64-255 KiB burst ramps up behind an in-flight Control head batch
+		// and Bulk coalescing past MaxSmallFrameBytes is enabled, drain Control
+		// instead of permanently trapping the stream on 1-3 record Control batches.
+		if headBulkEligible && bulkThresh < MaxSmallFrameBytes &&
+			r.cfg.MaxBulkBatchBytes > MaxSmallFrameBytes && r.cfg.MaxInFlightBytes > MaxSmallFrameBytes {
+			return false, true
+		}
+		if r.cfg.PipelineMinControlBatchBytes > 0 && pendingBytes < r.cfg.PipelineMinControlBatchBytes {
+			// Wait until enough small writes accumulate before launching an extra
+			// pipelined Control batch so high-RPS 1-16 KiB traffic stays coalesced
+			// instead of shattering into tiny 1-record follower fsyncs.
+			return false, false
+		}
 		recs, ok = r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
 	}
 	if !ok || len(recs) == 0 {
@@ -2656,7 +2718,7 @@ func (r *Replicator) tryDispatchPipelinedData(
 	if recs[0].LSN > firstInFlightLSN && recs[0].LSN-firstInFlightLSN > maxFollowerReorderGapLSN {
 		return false, true
 	}
-	recs, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, remainingBytes, true, false)
+	recs, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, remainingBytes, true, false, !wantBulk)
 	if wantBulk && !isBulk {
 		return false, true
 	}
@@ -2720,7 +2782,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 			effectiveBulkCap = int(nodeLim)
 		}
 	}
-	recs, ok := r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, retrying)
+	recs, ok := r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, retrying, false)
 	if !ok {
 		// Peer fell behind the bounded DRAM tail; request catchup rate-limited
 		// and escalate to hard shrink/abort if the peer is in InSync or Expanding.
@@ -2795,7 +2857,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		return false, s, nb, false, false
 	}
 
-	sliced, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, retrying)
+	sliced, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, retrying, false)
 	dispatched, blocked := r.enqueueAndSpawnDataBatch(
 		p,
 		genCtx,
@@ -2815,7 +2877,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	if !dispatched && blocked && len(sliced) > 1 {
 		// Tight node budget rejected a multi-record batch: retry once with a
 		// single record so normal or oversized-slot progress never livelocks.
-		single, singleBytes, singleBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, true)
+		single, singleBytes, singleBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, true, false)
 		dispatched, blocked = r.enqueueAndSpawnDataBatch(
 			p,
 			genCtx,

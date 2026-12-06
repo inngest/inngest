@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -48,10 +49,12 @@ type Tail struct {
 	maxRecords int
 
 	// Circular buffer storage.
-	ring  []wal.Record
-	head  int
-	count int
-	bytes int
+	ring         []wal.Record
+	ringCumStart []uint64
+	totalEncoded uint64
+	head         int
+	count        int
+	bytes        int
 
 	// Out-of-order reorder buffer for concurrent writers arriving slightly
 	// ahead of maxLSN+1.
@@ -227,15 +230,21 @@ func (t *Tail) pushLocked(rec wal.Record) {
 			t.popOldestLocked()
 		} else {
 			grown := make([]wal.Record, newCap)
+			grownCum := make([]uint64, newCap)
 			for i := range t.count {
-				grown[i] = t.ring[(t.head+i)%len(t.ring)]
+				src := (t.head + i) % len(t.ring)
+				grown[i] = t.ring[src]
+				grownCum[i] = t.ringCumStart[src]
 			}
 			t.ring = grown
+			t.ringCumStart = grownCum
 			t.head = 0
 		}
 	}
 	idx := (t.head + t.count) % len(t.ring)
 	t.ring[idx] = rec
+	t.ringCumStart[idx] = t.totalEncoded
+	t.totalEncoded += uint64(len(rec.Payload) + 33)
 	t.count++
 	t.bytes += tailRecordSize(rec)
 }
@@ -320,6 +329,37 @@ func (t *Tail) Range(fromLSN uint64, maxBytes int) ([]wal.Record, bool) {
 		totalBytes += sz
 	}
 	return out, true
+}
+
+// PendingInfo returns in O(1) the total approximate encoded byte size of all
+// contiguous records starting at fromLSN and the payload length of the record
+// at fromLSN. It returns (0, 0, true) when caught up (fromLSN == maxLSN+1) and
+// (0, 0, false) when fromLSN has been evicted or lies beyond maxLSN+1.
+func (t *Tail) PendingInfo(fromLSN uint64) (pendingBytes int, firstPayloadLen int, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if fromLSN == 0 {
+		fromLSN = 1
+	}
+	if t.count == 0 {
+		if fromLSN == t.maxLSN+1 {
+			return 0, 0, true
+		}
+		return 0, 0, false
+	}
+	if fromLSN == t.maxLSN+1 {
+		return 0, 0, true
+	}
+	if fromLSN < t.minLSN || fromLSN > t.maxLSN+1 {
+		return 0, 0, false
+	}
+	idx := (t.head + int(fromLSN-t.minLSN)) % len(t.ring)
+	diff := t.totalEncoded - t.ringCumStart[idx]
+	if diff > math.MaxInt {
+		diff = math.MaxInt
+	}
+	return int(diff), len(t.ring[idx].Payload), true
 }
 
 // PrevStateFor returns the (prevLSN, prevPrefixHash) immediately preceding lsn

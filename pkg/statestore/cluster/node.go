@@ -193,7 +193,9 @@ type NodeConfig struct {
 	ReplMaxInFlightBulkBatches int
 	ReplMaxInFlightBytes       int
 	ReplMaxBulkBatchBytes      int
-	ReplNodeByteBudgetBytes    int64
+	ReplBulkCoalesceRecordBytes      int
+	ReplPipelineMinControlBatchBytes int
+	ReplNodeByteBudgetBytes          int64
 
 	// TopKSampleRate configures 1-in-N non-error sampling on per-shard rolling
 	// Top-K trackers (errors are always recorded 1-in-1). Values <= 0 default
@@ -316,6 +318,12 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.ReplMaxBulkBatchBytes == 0 {
 		c.ReplMaxBulkBatchBytes = DefaultReplMaxBulkBatchBytes
+	}
+	if c.ReplBulkCoalesceRecordBytes == 0 {
+		c.ReplBulkCoalesceRecordBytes = DefaultNodeBulkCoalesceRecordBytes
+	}
+	if c.ReplPipelineMinControlBatchBytes == 0 {
+		c.ReplPipelineMinControlBatchBytes = DefaultNodePipelineMinControlBatchBytes
 	}
 	if c.ReplNodeByteBudgetBytes == 0 {
 		c.ReplNodeByteBudgetBytes = DefaultNodeReplByteBudgetBytes()
@@ -515,6 +523,12 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	if cfg.ReplMaxBulkBatchBytes < 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxBulkBatchBytes must be >= 0 (got %d): %w", cfg.ReplMaxBulkBatchBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplBulkCoalesceRecordBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplBulkCoalesceRecordBytes must be >= 0 (got %d): %w", cfg.ReplBulkCoalesceRecordBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplPipelineMinControlBatchBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplPipelineMinControlBatchBytes must be >= 0 (got %d): %w", cfg.ReplPipelineMinControlBatchBytes, statestore.ErrInvalidArg)
 	}
 	if cfg.ReplNodeByteBudgetBytes < 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.ReplNodeByteBudgetBytes must be >= 0 (got %d): %w", cfg.ReplNodeByteBudgetBytes, statestore.ErrInvalidArg)
@@ -1821,11 +1835,13 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 			default:
 			}
 		},
-		MaxInFlightBatches:      n.cfg.ReplMaxInFlightBatches,
-		MaxInFlightBulkBatches:  n.cfg.ReplMaxInFlightBulkBatches,
-		MaxInFlightBytes:        replMaxInFlightBytes,
-		MaxBulkBatchBytes:       n.cfg.ReplMaxBulkBatchBytes,
-		ReplNodeByteBudget:      n.replByteBudget,
+		MaxInFlightBatches:           n.cfg.ReplMaxInFlightBatches,
+		MaxInFlightBulkBatches:       n.cfg.ReplMaxInFlightBulkBatches,
+		MaxInFlightBytes:             replMaxInFlightBytes,
+		MaxBulkBatchBytes:            n.cfg.ReplMaxBulkBatchBytes,
+		BulkCoalesceRecordBytes:      n.cfg.ReplBulkCoalesceRecordBytes,
+		PipelineMinControlBatchBytes: n.cfg.ReplPipelineMinControlBatchBytes,
+		ReplNodeByteBudget:           n.replByteBudget,
 		AckTimeout:              n.cfg.AckTimeout,
 		SlowFollowerThresholdUS: n.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:    n.cfg.SlowFollowerDuration,

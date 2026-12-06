@@ -179,6 +179,8 @@ type ReplicaConfig struct {
 	MaxInFlightBulkBatches       int
 	MaxInFlightBytes             int
 	MaxBulkBatchBytes            int
+	BulkCoalesceRecordBytes      int
+	PipelineMinControlBatchBytes int
 	ReplNodeByteBudget           *ReplByteBudget
 	SlowFollowerFloorBytesPerSec uint64
 	AckTimeout                   time.Duration
@@ -2380,6 +2382,8 @@ func (r *Replica) setupPromotionReplicator(
 		MaxInFlightBulkBatches:       r.cfg.MaxInFlightBulkBatches,
 		MaxInFlightBytes:             r.cfg.MaxInFlightBytes,
 		MaxBulkBatchBytes:            r.cfg.MaxBulkBatchBytes,
+		BulkCoalesceRecordBytes:      r.cfg.BulkCoalesceRecordBytes,
+		PipelineMinControlBatchBytes: r.cfg.PipelineMinControlBatchBytes,
 		NodeByteBudget:               r.cfg.ReplNodeByteBudget,
 		SlowFollowerFloorBytesPerSec: r.cfg.SlowFollowerFloorBytesPerSec,
 		AckTimeout:                   r.cfg.AckTimeout,
