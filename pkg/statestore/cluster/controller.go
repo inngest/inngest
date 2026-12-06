@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,6 +79,22 @@ const (
 	// DefaultKVAntiFlapHealthyLatencyUS is the healthy recovery ceiling
 	// (250 ms, 50% hysteresis) before re-expanding a shrunk KV follower into ISR.
 	DefaultKVAntiFlapHealthyLatencyUS uint64 = DefaultKVSlowFollowerThresholdUS / 2
+
+	// -------------------------------------------------------------------------
+	// Voluntary replica rebalancing defaults
+	// -------------------------------------------------------------------------
+
+	// DefaultReplicaRebalanceSettle is how long all eligible nodes in a
+	// shard-kind pool must remain continuously live and healthy (with every
+	// shard of that kind fully healthy) before voluntary RF+1 replica moves
+	// start, preventing churn during transient restarts or rolling deploys.
+	DefaultReplicaRebalanceSettle = 15 * time.Second
+	// DefaultReplicaRebalanceInterval is the minimum pacing interval between
+	// starting voluntary RF+1 replica moves within a shard kind.
+	DefaultReplicaRebalanceInterval = 3 * time.Second
+	// DefaultMaxConcurrentReplicaMoves caps in-flight voluntary RF+1 moves per
+	// shard kind so snapshot catch-up never swamps cluster disk or network I/O.
+	DefaultMaxConcurrentReplicaMoves = 1
 )
 
 type leaseBookProvider interface {
@@ -125,6 +142,10 @@ type ControllerConfig struct {
 	PrimaryRebalanceSettle         time.Duration
 	PrimaryRebalanceInterval       time.Duration
 	DisablePrimaryRebalance        bool
+	ReplicaRebalanceSettle         time.Duration
+	ReplicaRebalanceInterval       time.Duration
+	MaxConcurrentReplicaMoves      int
+	DisableReplicaRebalance        bool
 	TransferPrimaryFunc            TransferPrimaryFunc
 	PrimaryShrinkFunc              PrimaryShrinkFunc
 	AllowUnfencedTransferForTest   bool
@@ -203,6 +224,15 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 	if cfg.PrimaryRebalanceInterval <= 0 {
 		cfg.PrimaryRebalanceInterval = 3 * time.Second
 	}
+	if cfg.ReplicaRebalanceSettle <= 0 {
+		cfg.ReplicaRebalanceSettle = DefaultReplicaRebalanceSettle
+	}
+	if cfg.ReplicaRebalanceInterval <= 0 {
+		cfg.ReplicaRebalanceInterval = DefaultReplicaRebalanceInterval
+	}
+	if cfg.MaxConcurrentReplicaMoves <= 0 {
+		cfg.MaxConcurrentReplicaMoves = DefaultMaxConcurrentReplicaMoves
+	}
 	return cfg
 }
 
@@ -214,6 +244,11 @@ type shardNodeKey struct {
 type termTimer struct {
 	term  uint64
 	since time.Duration
+}
+
+type replicaMovePlan struct {
+	fromNode string
+	toNode   string
 }
 
 type slowFollowerTimer struct {
@@ -251,6 +286,12 @@ type Controller struct {
 	lastShrinkAt              map[shardNodeKey]time.Duration
 	nodeDeadSince             map[string]time.Duration
 	shardHealthySince         map[uint32]termTimer
+	replicaRebalanceTerm      uint64
+	activeReplicaMoves        map[uint32]replicaMovePlan
+	replicaPoolHealthySince   map[ShardKind]termTimer
+	replicaPoolEligibleKey    map[ShardKind]string
+	lastReplicaMoveStartedAt  map[ShardKind]time.Duration
+	hasStartedReplicaMove     map[ShardKind]bool
 	lastRebalanceAt           time.Duration
 	hasRebalanced             bool
 	lastRebalanceShardID      uint32
@@ -278,8 +319,13 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		slowFollowerSince:     map[shardNodeKey]slowFollowerTimer{},
 		shrinkHistory:         map[string][]time.Duration{},
 		lastShrinkAt:          map[shardNodeKey]time.Duration{},
-		nodeDeadSince:         map[string]time.Duration{},
-		shardHealthySince:     map[uint32]termTimer{},
+		nodeDeadSince:            map[string]time.Duration{},
+		shardHealthySince:        map[uint32]termTimer{},
+		activeReplicaMoves:       map[uint32]replicaMovePlan{},
+		replicaPoolHealthySince:  map[ShardKind]termTimer{},
+		replicaPoolEligibleKey:   map[ShardKind]string{},
+		lastReplicaMoveStartedAt: map[ShardKind]time.Duration{},
+		hasStartedReplicaMove:    map[ShardKind]bool{},
 	}
 }
 
@@ -858,6 +904,28 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	}
 
 	if syncBudgetExceeded() {
+		return nil
+	}
+
+	// Automatic paced, AZ-aware voluntary replica rebalancing: drives any
+	// in-flight voluntary RF+1 moves to completion and starts new moves when a
+	// shard-kind pool is fully healthy, settled, and skewed by >= 2 replicas.
+	var err error
+	t, err = c.rebalanceReplicas(
+		ctx,
+		t,
+		reports,
+		nowMono,
+		leaderTerm,
+		proposeCmd,
+		syncBudgetExceeded,
+		nodeSyncFailed,
+		markFailedSyncNode,
+	)
+	if err != nil {
+		return err
+	}
+	if t == nil || syncBudgetExceeded() {
 		return nil
 	}
 
@@ -1986,9 +2054,684 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 func (c *Controller) clearRebalanceHealth() {
 	c.mu.Lock()
 	clear(c.shardHealthySince)
+	clear(c.activeReplicaMoves)
+	clear(c.replicaPoolHealthySince)
+	clear(c.replicaPoolEligibleKey)
+	clear(c.lastReplicaMoveStartedAt)
+	clear(c.hasStartedReplicaMove)
 	c.lastRebalanceShardID = 0
 	c.lastRebalanceTargetTerm = 0
 	c.mu.Unlock()
+}
+
+type replicaMoveCandidate struct {
+	found      bool
+	shardID    uint32
+	fromNode   string
+	toNode     string
+	azDelta    int
+	afterAZs   int
+	diff       int
+	fromCount  int
+	toCount    int
+	nonPrimary bool
+}
+
+func (a replicaMoveCandidate) betterThan(b replicaMoveCandidate) bool {
+	if !a.found {
+		return false
+	}
+	if !b.found {
+		return true
+	}
+	if a.azDelta != b.azDelta {
+		return a.azDelta > b.azDelta
+	}
+	if a.afterAZs != b.afterAZs {
+		return a.afterAZs > b.afterAZs
+	}
+	if a.diff != b.diff {
+		return a.diff > b.diff
+	}
+	if a.fromCount != b.fromCount {
+		return a.fromCount > b.fromCount
+	}
+	if a.toCount != b.toCount {
+		return a.toCount < b.toCount
+	}
+	if a.nonPrimary != b.nonPrimary {
+		return a.nonPrimary
+	}
+	if a.shardID != b.shardID {
+		return a.shardID < b.shardID
+	}
+	if a.fromNode != b.fromNode {
+		return a.fromNode < b.fromNode
+	}
+	return a.toNode < b.toNode
+}
+
+func distinctAZCount(t *Table, replicas []string) int {
+	seen := make([]string, 0, len(replicas))
+	for _, id := range replicas {
+		node, ok := t.Nodes[id]
+		if !ok || node.AZ == "" {
+			continue
+		}
+		if !slices.Contains(seen, node.AZ) {
+			seen = append(seen, node.AZ)
+		}
+	}
+	return len(seen)
+}
+
+func distinctAZCountAfterMove(t *Table, replicas []string, fromNode, toNode string) int {
+	seen := make([]string, 0, len(replicas))
+	for _, id := range replicas {
+		if id == fromNode {
+			id = toNode
+		}
+		node, ok := t.Nodes[id]
+		if !ok || node.AZ == "" {
+			continue
+		}
+		if !slices.Contains(seen, node.AZ) {
+			seen = append(seen, node.AZ)
+		}
+	}
+	return len(seen)
+}
+
+func distinctAZCountWithout(t *Table, replicas []string, removeNode string) int {
+	seen := make([]string, 0, len(replicas))
+	for _, id := range replicas {
+		if id == removeNode {
+			continue
+		}
+		node, ok := t.Nodes[id]
+		if !ok || node.AZ == "" {
+			continue
+		}
+		if !slices.Contains(seen, node.AZ) {
+			seen = append(seen, node.AZ)
+		}
+	}
+	return len(seen)
+}
+
+func eligibleNodePoolKey(t *Table, eligible []string) string {
+	var b strings.Builder
+	for i, id := range eligible {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(id)
+		b.WriteByte('=')
+		if n, ok := t.Nodes[id]; ok {
+			b.WriteString(n.BootID)
+		}
+	}
+	return b.String()
+}
+
+// pickFallbackReplicaMove deterministically chooses (fromNode, toNode) for an
+// in-flight RF+1 voluntary move whose in-memory plan was lost (for example
+// after coordinator leader failover). If an overloaded replica has already been
+// shrunk out of InSync while >= RF peers remain in sync, it is prioritized for
+// removal so the move completes cleanly without deadlocking.
+func (c *Controller) pickFallbackReplicaMove(
+	t *Table,
+	sh ShardRow,
+	replicaCounts map[string]int,
+) (string, string) {
+	if len(sh.Replicas) < 2 {
+		return "", ""
+	}
+	minShardCount := math.MaxInt
+	for _, rid := range sh.Replicas {
+		if cnt := replicaCounts[rid]; cnt < minShardCount {
+			minShardCount = cnt
+		}
+	}
+
+	isAlreadyShrunk := func(rid string) bool {
+		return !slices.Contains(sh.InSync, rid) &&
+			!slices.Contains(sh.Expanding, rid) &&
+			rid != sh.Primary &&
+			len(sh.InSync) >= t.RF &&
+			replicaCounts[rid] > minShardCount
+	}
+
+	fromNode := ""
+	fromShrunk := false
+	fromCount := -1
+	fromRemAZs := -1
+	fromNonPrimary := false
+	for _, rid := range sh.Replicas {
+		shrunk := isAlreadyShrunk(rid)
+		cnt := replicaCounts[rid]
+		remAZs := distinctAZCountWithout(t, sh.Replicas, rid)
+		nonPrimary := rid != sh.Primary
+		better := fromNode == "" ||
+			(shrunk != fromShrunk && shrunk) ||
+			(shrunk == fromShrunk && cnt > fromCount) ||
+			(shrunk == fromShrunk && cnt == fromCount && remAZs > fromRemAZs) ||
+			(shrunk == fromShrunk && cnt == fromCount && remAZs == fromRemAZs && nonPrimary != fromNonPrimary && nonPrimary) ||
+			(shrunk == fromShrunk && cnt == fromCount && remAZs == fromRemAZs && nonPrimary == fromNonPrimary && rid < fromNode)
+		if better {
+			fromNode = rid
+			fromShrunk = shrunk
+			fromCount = cnt
+			fromRemAZs = remAZs
+			fromNonPrimary = nonPrimary
+		}
+	}
+	if fromNode == "" {
+		return "", ""
+	}
+
+	toNode := ""
+	toInSync := false
+	toCount := math.MaxInt
+	for _, rid := range sh.Replicas {
+		if rid == fromNode {
+			continue
+		}
+		inSync := slices.Contains(sh.InSync, rid)
+		cnt := replicaCounts[rid]
+		better := false
+		if toNode == "" {
+			better = true
+		} else if fromShrunk && inSync != toInSync {
+			better = inSync
+		} else if cnt != toCount {
+			better = cnt < toCount
+		} else {
+			better = rid < toNode
+		}
+		if better {
+			toNode = rid
+			toInSync = inSync
+			toCount = cnt
+		}
+	}
+	return fromNode, toNode
+}
+
+// rebalanceReplicas performs paced, AZ-aware, zero-RF-dip voluntary replica
+// rebalancing independently per ShardKind using PlanMoveShard.
+func (c *Controller) rebalanceReplicas(
+	ctx context.Context,
+	t *Table,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+	leaderTerm uint64,
+	proposeCmd func(Command) (*Table, error),
+	syncBudgetExceeded func() bool,
+	nodeSyncFailed func(string) bool,
+	markFailedSyncNode func(string, error),
+) (*Table, error) {
+	if c.cfg.DisableReplicaRebalance || t == nil || len(t.Shards) == 0 || t.RF <= 0 {
+		return t, nil
+	}
+	if graceUntil, isLeader := c.coordGraceState(); !isLeader || nowMono < graceUntil {
+		c.clearRebalanceHealth()
+		return t, nil
+	}
+	if syncBudgetExceeded() {
+		return t, nil
+	}
+
+	c.mu.Lock()
+	if c.replicaRebalanceTerm != leaderTerm {
+		c.replicaRebalanceTerm = leaderTerm
+		clear(c.activeReplicaMoves)
+		clear(c.replicaPoolHealthySince)
+		clear(c.replicaPoolEligibleKey)
+		clear(c.lastReplicaMoveStartedAt)
+		clear(c.hasStartedReplicaMove)
+	}
+	c.mu.Unlock()
+
+	byKind := make(map[ShardKind][]uint32, 3)
+	for _, sid := range sortedShardIDs(t) {
+		sh := t.Shards[sid]
+		byKind[sh.Kind] = append(byKind[sh.Kind], sid)
+	}
+
+	for _, kind := range [3]ShardKind{ShardKindRun, ShardKindIdem, ShardKindKV} {
+		kindShardIDs := byKind[kind]
+		if len(kindShardIDs) == 0 {
+			c.mu.Lock()
+			delete(c.replicaPoolHealthySince, kind)
+			delete(c.replicaPoolEligibleKey, kind)
+			c.mu.Unlock()
+			continue
+		}
+
+		rawCounts := make(map[string]int, len(t.Nodes))
+		for _, sid := range kindShardIDs {
+			for _, rid := range t.Shards[sid].Replicas {
+				rawCounts[rid]++
+			}
+		}
+
+		// Step A: Complete in-flight voluntary RF+1 moves for this shard kind.
+		for _, sid := range kindShardIDs {
+			if syncBudgetExceeded() {
+				return t, nil
+			}
+			sh, exists := t.Shards[sid]
+			if !exists {
+				c.mu.Lock()
+				delete(c.activeReplicaMoves, sid)
+				c.mu.Unlock()
+				continue
+			}
+			if len(c.replicasNeedingReplacement(t, sh, nowMono)) > 0 {
+				c.mu.Lock()
+				delete(c.activeReplicaMoves, sid)
+				c.mu.Unlock()
+				continue
+			}
+			if len(sh.Replicas) <= t.RF {
+				c.mu.Lock()
+				delete(c.activeReplicaMoves, sid)
+				c.mu.Unlock()
+				continue
+			}
+
+			allReplicasHealthy := true
+			for _, rid := range sh.Replicas {
+				n, ok := t.Nodes[rid]
+				if !ok || n.Removed || n.Degraded || n.Drain || !n.ShardKinds.Accepts(kind) || !c.isNodeLive(t, reports, rid, nowMono) {
+					allReplicasHealthy = false
+					break
+				}
+			}
+			if !allReplicasHealthy {
+				continue
+			}
+
+			c.mu.Lock()
+			plan, hasPlan := c.activeReplicaMoves[sid]
+			c.mu.Unlock()
+
+			fromNode, toNode := plan.fromNode, plan.toNode
+			validPlan := hasPlan &&
+				fromNode != "" &&
+				toNode != "" &&
+				fromNode != toNode &&
+				slices.Contains(sh.Replicas, fromNode) &&
+				slices.Contains(sh.Replicas, toNode)
+			if !validPlan {
+				fromNode, toNode = c.pickFallbackReplicaMove(t, sh, rawCounts)
+				if fromNode == "" || toNode == "" {
+					continue
+				}
+				c.mu.Lock()
+				c.activeReplicaMoves[sid] = replicaMovePlan{fromNode: fromNode, toNode: toNode}
+				c.mu.Unlock()
+			}
+
+			cmd, ok := c.PlanMoveShard(t, sh.ShardID, fromNode, toNode)
+			if !ok {
+				continue
+			}
+			if cmd.Type == CmdShrinkInSync {
+				if c.cfg.PrimaryShrinkFunc == nil || nodeSyncFailed(sh.Primary) {
+					continue
+				}
+				if err := c.cfg.PrimaryShrinkFunc(ctx, sh.Primary, cmd.ShardID, cmd.NodeID, sh.Term, sh.Epoch); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					markFailedSyncNode(sh.Primary, err)
+					if syncBudgetExceeded() {
+						return t, nil
+					}
+					continue
+				}
+				if cur := c.coord.Table(); cur != nil {
+					t = cur
+				}
+				if syncBudgetExceeded() {
+					return t, nil
+				}
+				// Immediately follow a successful voluntary shrink with
+				// CmdRemoveReplica so a healthy live primary does not race to
+				// re-expand fromNode back into InSync before the next step.
+				if removeCmd, ok := c.PlanMoveShard(t, sh.ShardID, fromNode, toNode); ok && removeCmd.Type == CmdRemoveReplica {
+					next, err := proposeCmd(removeCmd)
+					if err == nil {
+						if next != nil {
+							t = next
+						}
+						rawCounts[removeCmd.NodeID]--
+						if curSh, stillExists := t.Shards[sid]; !stillExists || len(curSh.Replicas) <= t.RF {
+							c.mu.Lock()
+							delete(c.activeReplicaMoves, sid)
+							c.mu.Unlock()
+						}
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					} else if errors.Is(err, ErrNotLeader) {
+						c.clearRebalanceHealth()
+						return nil, nil
+					}
+				}
+				continue
+			}
+			if cmd.Type == CmdTransferPrimary {
+				if rep, hasRep := reports[cmd.ToNode]; hasRep {
+					if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
+						continue
+					}
+				}
+				if c.cfg.TransferPrimaryFunc != nil {
+					if nodeSyncFailed(cmd.FromNode) {
+						continue
+					}
+					if err := c.cfg.TransferPrimaryFunc(ctx, cmd.FromNode, cmd.ShardID, cmd.ToNode, sh.Term); err == nil {
+						c.mu.Lock()
+						delete(c.initPrimarySince, cmd.ShardID)
+						delete(c.unhealthyPrimarySince, cmd.ShardID)
+						delete(c.slowPrimarySince, cmd.ShardID)
+						c.mu.Unlock()
+						if cur := c.coord.Table(); cur != nil {
+							t = cur
+						}
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					} else {
+						markFailedSyncNode(cmd.FromNode, err)
+					}
+					if syncBudgetExceeded() {
+						return t, nil
+					}
+					continue
+				}
+				if !c.cfg.AllowUnfencedTransferForTest {
+					continue
+				}
+				cmd.ProposerNodeID = cmd.FromNode
+				cmd.ProposerBootID = sh.PrimaryBootID
+			}
+
+			next, err := proposeCmd(cmd)
+			if err == nil {
+				if cmd.Type == CmdTransferPrimary {
+					c.mu.Lock()
+					delete(c.initPrimarySince, cmd.ShardID)
+					delete(c.unhealthyPrimarySince, cmd.ShardID)
+					delete(c.slowPrimarySince, cmd.ShardID)
+					c.mu.Unlock()
+				}
+				if next != nil {
+					t = next
+				}
+				if cmd.Type == CmdRemoveReplica {
+					rawCounts[cmd.NodeID]--
+					if curSh, stillExists := t.Shards[sid]; !stillExists || len(curSh.Replicas) <= t.RF {
+						c.mu.Lock()
+						delete(c.activeReplicaMoves, sid)
+						c.mu.Unlock()
+					}
+				}
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			} else if errors.Is(err, ErrNotLeader) {
+				c.clearRebalanceHealth()
+				return nil, nil
+			}
+		}
+
+		if syncBudgetExceeded() {
+			return t, nil
+		}
+
+		// Step B: Verify full pool health and settle timer, then start at most
+		// one new voluntary move for this shard kind if under the concurrency cap.
+		eligible := make([]string, 0, len(t.Nodes))
+		eligibleSet := make(map[string]bool, len(t.Nodes))
+		poolHealthy := true
+		for id, n := range t.Nodes {
+			if n.Removed || !n.ShardKinds.Accepts(kind) {
+				continue
+			}
+			if n.Drain || n.Degraded || !c.isNodeLive(t, reports, id, nowMono) || !c.reportBootMatches(t, reports, id) {
+				poolHealthy = false
+				break
+			}
+			eligible = append(eligible, id)
+			eligibleSet[id] = true
+		}
+		slices.Sort(eligible)
+
+		inFlight := 0
+		var inFlightFrom map[uint32]string
+		if poolHealthy {
+			for _, sid := range kindShardIDs {
+				sh, exists := t.Shards[sid]
+				if !exists {
+					continue
+				}
+				if len(c.replicasNeedingReplacement(t, sh, nowMono)) > 0 {
+					poolHealthy = false
+					break
+				}
+				if len(sh.InSync) < t.RF ||
+					sh.Primary == "" ||
+					sh.MinCommittedTerm < sh.Term ||
+					!t.IsPrimaryBootCurrent(sh.ShardID) ||
+					!c.isNodeLive(t, reports, sh.Primary, nowMono) ||
+					!c.reportBootMatches(t, reports, sh.Primary) {
+					poolHealthy = false
+					break
+				}
+				for _, rid := range sh.Replicas {
+					if !eligibleSet[rid] {
+						poolHealthy = false
+						break
+					}
+				}
+				if !poolHealthy {
+					break
+				}
+				if len(sh.Replicas) > t.RF {
+					inFlight++
+					if inFlightFrom == nil {
+						inFlightFrom = make(map[uint32]string)
+					}
+					c.mu.Lock()
+					plan, hasPlan := c.activeReplicaMoves[sid]
+					c.mu.Unlock()
+					if hasPlan && slices.Contains(sh.Replicas, plan.fromNode) {
+						inFlightFrom[sid] = plan.fromNode
+					} else if fromNode, _ := c.pickFallbackReplicaMove(t, sh, rawCounts); fromNode != "" {
+						inFlightFrom[sid] = fromNode
+					}
+				}
+			}
+		}
+		if poolHealthy {
+			c.mu.Lock()
+			for _, sid := range kindShardIDs {
+				if _, ok := c.slowPrimarySince[sid]; ok {
+					poolHealthy = false
+					break
+				}
+				if _, ok := c.initPrimarySince[sid]; ok {
+					poolHealthy = false
+					break
+				}
+				if _, ok := c.unhealthyPrimarySince[sid]; ok {
+					poolHealthy = false
+					break
+				}
+			}
+			c.mu.Unlock()
+		}
+
+		poolKey := eligibleNodePoolKey(t, eligible)
+		c.mu.Lock()
+		if !poolHealthy || len(eligible) <= t.RF {
+			delete(c.replicaPoolHealthySince, kind)
+			delete(c.replicaPoolEligibleKey, kind)
+			c.mu.Unlock()
+			continue
+		}
+		entry, exists := c.replicaPoolHealthySince[kind]
+		if !exists || entry.term != leaderTerm || c.replicaPoolEligibleKey[kind] != poolKey {
+			entry = termTimer{term: leaderTerm, since: nowMono}
+			c.replicaPoolHealthySince[kind] = entry
+			c.replicaPoolEligibleKey[kind] = poolKey
+		}
+		settled := nowMono-entry.since >= c.cfg.ReplicaRebalanceSettle
+		intervalElapsed := !c.hasStartedReplicaMove[kind] || nowMono-c.lastReplicaMoveStartedAt[kind] >= c.cfg.ReplicaRebalanceInterval
+		c.mu.Unlock()
+
+		if !settled || !intervalElapsed || inFlight >= c.cfg.MaxConcurrentReplicaMoves || c.cfg.PrimaryShrinkFunc == nil {
+			continue
+		}
+
+		// Compute effective per-node replica counts after accounting for
+		// in-flight voluntary moves' outgoing replicas so concurrent moves do
+		// not double-drain a donor node.
+		effectiveCounts := make(map[string]int, len(eligible))
+		for _, id := range eligible {
+			effectiveCounts[id] = 0
+		}
+		totalReplicas := 0
+		for _, sid := range kindShardIDs {
+			sh := t.Shards[sid]
+			skipFrom := inFlightFrom[sid]
+			for _, rid := range sh.Replicas {
+				if rid == skipFrom {
+					continue
+				}
+				if eligibleSet[rid] {
+					effectiveCounts[rid]++
+					totalReplicas++
+				}
+			}
+		}
+
+		minCount := math.MaxInt
+		maxCount := 0
+		for _, id := range eligible {
+			cnt := effectiveCounts[id]
+			if cnt < minCount {
+				minCount = cnt
+			}
+			if cnt > maxCount {
+				maxCount = cnt
+			}
+		}
+		if maxCount-minCount < 2 {
+			continue
+		}
+
+		targetLow := totalReplicas / len(eligible)
+		targetHigh := (totalReplicas + len(eligible) - 1) / len(eligible)
+		isDonor := func(nodeID string) bool {
+			if maxCount > targetHigh {
+				return effectiveCounts[nodeID] > targetHigh
+			}
+			return effectiveCounts[nodeID] == targetHigh
+		}
+		isReceiver := func(nodeID string) bool {
+			if minCount < targetLow {
+				return effectiveCounts[nodeID] < targetLow
+			}
+			return effectiveCounts[nodeID] == targetLow
+		}
+		canTransferPrimary := c.cfg.TransferPrimaryFunc != nil || c.cfg.AllowUnfencedTransferForTest
+
+		selectBest := func(strictDonorReceiver bool) replicaMoveCandidate {
+			var best replicaMoveCandidate
+			for _, sid := range kindShardIDs {
+				sh := t.Shards[sid]
+				if len(sh.Replicas) != t.RF {
+					continue
+				}
+				beforeAZs := distinctAZCount(t, sh.Replicas)
+				for _, fromNode := range sh.Replicas {
+					if strictDonorReceiver && !isDonor(fromNode) {
+						continue
+					}
+					if fromNode == sh.Primary && !canTransferPrimary {
+						continue
+					}
+					fromC := effectiveCounts[fromNode]
+					for _, toNode := range eligible {
+						if strictDonorReceiver && !isReceiver(toNode) {
+							continue
+						}
+						if slices.Contains(sh.Replicas, toNode) {
+							continue
+						}
+						toC := effectiveCounts[toNode]
+						diff := fromC - toC
+						if diff < 2 {
+							continue
+						}
+						afterAZs := distinctAZCountAfterMove(t, sh.Replicas, fromNode, toNode)
+						cand := replicaMoveCandidate{
+							found:      true,
+							shardID:    sid,
+							fromNode:   fromNode,
+							toNode:     toNode,
+							azDelta:    afterAZs - beforeAZs,
+							afterAZs:   afterAZs,
+							diff:       diff,
+							fromCount:  fromC,
+							toCount:    toC,
+							nonPrimary: fromNode != sh.Primary,
+						}
+						if cand.betterThan(best) {
+							best = cand
+						}
+					}
+				}
+			}
+			return best
+		}
+
+		best := selectBest(true)
+		if !best.found {
+			best = selectBest(false)
+		}
+		if !best.found {
+			continue
+		}
+
+		cmd, ok := c.PlanMoveShard(t, best.shardID, best.fromNode, best.toNode)
+		if !ok {
+			continue
+		}
+		next, err := proposeCmd(cmd)
+		if err == nil {
+			if next != nil {
+				t = next
+			}
+			c.mu.Lock()
+			c.activeReplicaMoves[best.shardID] = replicaMovePlan{
+				fromNode: best.fromNode,
+				toNode:   best.toNode,
+			}
+			c.lastReplicaMoveStartedAt[kind] = c.cfg.Clock.MonoNow()
+			c.hasStartedReplicaMove[kind] = true
+			c.mu.Unlock()
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		} else if errors.Is(err, ErrNotLeader) {
+			c.clearRebalanceHealth()
+			return nil, nil
+		}
+	}
+
+	return t, nil
 }
 
 type rebalanceEdge struct {
@@ -2507,6 +3250,11 @@ func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
 	for sid, entry := range c.shardHealthySince {
 		if shard, ok := t.Shards[sid]; !ok || shard.Term != entry.term {
 			delete(c.shardHealthySince, sid)
+		}
+	}
+	for sid := range c.activeReplicaMoves {
+		if shard, ok := t.Shards[sid]; !ok || len(shard.Replicas) <= t.RF {
+			delete(c.activeReplicaMoves, sid)
 		}
 	}
 	for k, entry := range c.slowFollowerSince {
