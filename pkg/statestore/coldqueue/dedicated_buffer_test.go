@@ -38,13 +38,13 @@ func TestEvictDedicatedDoesNotDeadlockOnNonSealingFlush(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	now := clk.NowMS()
-	item1 := makeTestItem(1, 10, now+1, now, 1, 70<<10)
-	if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{item1}); err != nil {
+	item1 := makeTestItem(1, PointerHashFromUint64(10), now+1, now, 1, 70<<10)
+	if _, err := st.AppendFIFO(0, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{item1}); err != nil {
 		t.Fatalf("AppendFIFO ptr=10: %v", err)
 	}
 
 	st.mu.Lock()
-	db1 := st.fifos[ptrLaneKey{vshard: 0, ptr: 10, lane: LaneNormal}].dedicated
+	db1 := st.fifos[ptrLaneKey{vshard: 0, ptr: PointerHashFromUint64(10), lane: LaneNormal}].dedicated
 	if db1 == nil {
 		st.mu.Unlock()
 		t.Fatal("expected dedicated buffer for ptr=10")
@@ -78,10 +78,10 @@ func TestEvictDedicatedDoesNotDeadlockOnNonSealingFlush(t *testing.T) {
 	}
 
 	// Goroutine 2 appends >64 KiB item to ptr=20, forcing evictOneDedicatedLocked -> s.dedicatedWait.
-	item2 := makeTestItem(2, 20, now+2, now, 2, 70<<10)
+	item2 := makeTestItem(2, PointerHashFromUint64(20), now+2, now, 2, 70<<10)
 	appendDone := make(chan error, 1)
 	go func() {
-		_, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{item2})
+		_, err := st.AppendFIFO(0, PointerHashFromUint64(20), LaneNormal, false, []ColdItem{item2})
 		appendDone <- err
 	}()
 
@@ -124,10 +124,10 @@ func TestEvictDedicatedDoesNotDeadlockOnNonSealingFlush(t *testing.T) {
 
 	// Verify both items are intact.
 	var out1, out2 []ColdItem
-	if _, err := st.PopFIFO(ctx, 0, 10, LaneNormal, 10, 0, nil, &out1); err != nil || len(out1) != 1 || out1[0].ItemIDHash != item1.ItemIDHash {
+	if _, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &out1); err != nil || len(out1) != 1 || out1[0].ItemIDHash != item1.ItemIDHash {
 		t.Fatalf("PopFIFO ptr=10 got len=%d err=%v", len(out1), err)
 	}
-	if _, err := st.PopFIFO(ctx, 0, 20, LaneNormal, 10, 0, nil, &out2); err != nil || len(out2) != 1 || out2[0].ItemIDHash != item2.ItemIDHash {
+	if _, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(20), LaneNormal, 10, 0, nil, &out2); err != nil || len(out2) != 1 || out2[0].ItemIDHash != item2.ItemIDHash {
 		t.Fatalf("PopFIFO ptr=20 got len=%d err=%v", len(out2), err)
 	}
 }
@@ -152,7 +152,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		expected := make(map[ItemKey]ColdItem, totalItems)
 		for i := 0; i < totalItems; i++ {
 			lsn := uint64(i + 1)
-			it := makeTestItem(lsn, 42, now+int64(i), now, lsn, 512)
+			it := makeTestItem(lsn, PointerHashFromUint64(42), now+int64(i), now, lsn, 512)
 			expected[it.ItemIDHash] = it
 		}
 
@@ -168,8 +168,8 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 			defer appendDone.Store(true)
 			for i := 0; i < totalItems; i++ {
 				lsn := uint64(i + 1)
-				it := makeTestItem(lsn, 42, now+int64(i), now, lsn, 512)
-				if _, err := s.AppendFIFO(1, 42, LaneNormal, false, []ColdItem{it}); err != nil {
+				it := makeTestItem(lsn, PointerHashFromUint64(42), now+int64(i), now, lsn, 512)
+				if _, err := s.AppendFIFO(1, PointerHashFromUint64(42), LaneNormal, false, []ColdItem{it}); err != nil {
 					t.Errorf("AppendFIFO: %v", err)
 					return
 				}
@@ -182,7 +182,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 			defer wg.Done()
 			for i := 0; !appendDone.Load() || i < 20; i++ {
 				_ = s.FlushUpTo(ctx, 1, math.MaxUint64)
-				otherPtr := PointerHash(1000 + (i % 8))
+				otherPtr := PointerHashFromUint64(uint64(1000 + (i % 8)))
 				it := makeTestItem(uint64(10000+i), otherPtr, now, now, uint64(10000+i), 256)
 				_, _ = s.AppendFIFO(1, otherPtr, LaneNormal, false, []ColdItem{it})
 				if i > 200 {
@@ -200,7 +200,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 			emptyRounds := 0
 			for {
 				var batch []ColdItem
-				ps, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 3, 0, func(_ *ColdItem) bool {
+				ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(42), LaneNormal, 3, 0, func(_ *ColdItem) bool {
 					time.Sleep(50 * time.Microsecond)
 					return false
 				}, &batch)
@@ -252,7 +252,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		var initItems []ColdItem
 		for i := 0; i < 40; i++ {
 			lsn := uint64(i + 1)
-			it := makeTestItem(lsn, 77, targetMS+int64(i%3)*60*1000, now, lsn, 2048)
+			it := makeTestItem(lsn, PointerHashFromUint64(77), targetMS+int64(i%3)*60*1000, now, lsn, 2048)
 			initItems = append(initItems, it)
 			wantIDs.Store(it.ItemIDHash, true)
 		}
@@ -271,7 +271,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 			<-startCh
 			for i := 0; i < extra; i++ {
 				lsn := uint64(1000 + i)
-				it := makeTestItem(lsn, 77, targetMS+int64(i%3)*60*1000, now, lsn, 2048)
+				it := makeTestItem(lsn, PointerHashFromUint64(77), targetMS+int64(i%3)*60*1000, now, lsn, 2048)
 				wantIDs.Store(it.ItemIDHash, true)
 				if _, err := s.PutFuture(1, []ColdItem{it}); err != nil {
 					t.Errorf("concurrent PutFuture %d: %v", i, err)
@@ -326,9 +326,9 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		// Align baseSec to whole second; put one item at +100ms (due at +500ms) and one at +800ms
 		// (same L0 second bucket, NOT yet due at +500ms -> goes into deferredSameBucket!).
 		baseSecMS := (now/1000 + 2) * 1000
-		itDue := makeTestItem(1, 88, baseSecMS+100, now, 1, 256)
-		itDeferred := makeTestItem(2, 88, baseSecMS+800, now, 2, 256)
-		itDue2 := makeTestItem(3, 88, baseSecMS+200, now, 3, 256)
+		itDue := makeTestItem(1, PointerHashFromUint64(88), baseSecMS+100, now, 1, 256)
+		itDeferred := makeTestItem(2, PointerHashFromUint64(88), baseSecMS+800, now, 2, 256)
+		itDue2 := makeTestItem(3, PointerHashFromUint64(88), baseSecMS+200, now, 3, 256)
 
 		// Put itDeferred + itDue into slot 0 (flushed), and itDue2 into RAM staging!
 		if _, err := s.PutFuture(1, []ColdItem{itDeferred, itDue}); err != nil {
@@ -404,10 +404,10 @@ func TestDedicatedBufferCapEnforced(t *testing.T) {
 	peakBufs := 0
 	for p := uint64(1); p <= numPtrs; p++ {
 		payload := bytes.Repeat([]byte{byte(p + 0x20)}, 128<<10)
-		expectedFIFO[PointerHash(p)] = payload
-		_, err := st.AppendFIFO(0, PointerHash(p), LaneNormal, false, []ColdItem{{
+		expectedFIFO[PointerHashFromUint64(uint64(p))] = payload
+		_, err := st.AppendFIFO(0, PointerHashFromUint64(uint64(p)), LaneNormal, false, []ColdItem{{
 			ItemIDHash:  ItemKeyFromUint64(p),
-			PointerHash: PointerHash(p),
+			PointerHash: PointerHashFromUint64(uint64(p)),
 			AtMS:        baseMS + int64(p),
 			EnqueueLSN:  p,
 			Payload:     payload,
@@ -437,7 +437,7 @@ func TestDedicatedBufferCapEnforced(t *testing.T) {
 		atMS := baseMS + int64(w+1)*60_000
 		if _, err := st.PutFuture(0, []ColdItem{{
 			ItemIDHash:  idKey,
-			PointerHash: PointerHash(id),
+			PointerHash: PointerHashFromUint64(uint64(id)),
 			AtMS:        atMS,
 			EnqueueLSN:  id,
 			Payload:     payload,
@@ -484,14 +484,14 @@ func TestDedicatedBufferCapEnforced(t *testing.T) {
 
 	for p := uint64(1); p <= numPtrs; p++ {
 		var dst []ColdItem
-		stats, err := st2.PopFIFO(ctx, 0, PointerHash(p), LaneNormal, 10, 0, nil, &dst)
+		stats, err := st2.PopFIFO(ctx, 0, PointerHashFromUint64(uint64(p)), LaneNormal, 10, 0, nil, &dst)
 		if err != nil {
 			t.Fatalf("PopFIFO ptr=%d after recovery: %v", p, err)
 		}
 		if stats.ItemsPopped != 1 || len(dst) != 1 {
 			t.Fatalf("PopFIFO ptr=%d got popped=%d len=%d; want 1", p, stats.ItemsPopped, len(dst))
 		}
-		if dst[0].ItemIDHash != ItemKeyFromUint64(p) || !bytes.Equal(dst[0].Payload, expectedFIFO[PointerHash(p)]) {
+		if dst[0].ItemIDHash != ItemKeyFromUint64(p) || !bytes.Equal(dst[0].Payload, expectedFIFO[PointerHashFromUint64(uint64(p))]) {
 			t.Fatalf("PopFIFO ptr=%d payload/id mismatch", p)
 		}
 	}
@@ -539,16 +539,16 @@ func TestReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 	bigPayload := bytes.Repeat([]byte("A"), 128<<10)
 	smallPayload := bytes.Repeat([]byte("b"), 2000)
 	items := make([]ColdItem, 0, 201)
-	items = append(items, ColdItem{ItemIDHash: ItemKeyFromUint64(1), PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: bigPayload})
+	items = append(items, ColdItem{ItemIDHash: ItemKeyFromUint64(1), PointerHash: PointerHashFromUint64(1), AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: bigPayload})
 	for i := uint64(2); i <= 201; i++ {
-		items = append(items, ColdItem{ItemIDHash: ItemKeyFromUint64(i), PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: i, Payload: smallPayload})
+		items = append(items, ColdItem{ItemIDHash: ItemKeyFromUint64(i), PointerHash: PointerHashFromUint64(1), AtMS: clk.NowMS(), EnqueueLSN: i, Payload: smallPayload})
 	}
-	if _, err := st.AppendFIFO(0, 1, LaneNormal, false, items); err != nil {
+	if _, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, items); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
 	// Force seal so PopFIFO reads from disk via readDiskDedicatedChunk.
 	st.mu.Lock()
-	db := st.fifos[ptrLaneKey{vshard: 0, ptr: 1, lane: LaneNormal}].dedicated
+	db := st.fifos[ptrLaneKey{vshard: 0, ptr: PointerHashFromUint64(1), lane: LaneNormal}].dedicated
 	if err := st.flushDedicatedLocked(db, true); err != nil {
 		st.mu.Unlock()
 		t.Fatalf("flushDedicatedLocked: %v", err)
@@ -557,14 +557,14 @@ func TestReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 
 	// Pop 1st item (128 KiB): starts at 4 pages and doubles up cleanly to decode full 128 KiB item.
 	var out1 []ColdItem
-	ps1, err := st.PopFIFO(ctx, 0, 1, LaneNormal, 1, 0, nil, &out1)
+	ps1, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(1), LaneNormal, 1, 0, nil, &out1)
 	if err != nil || ps1.ItemsPopped != 1 || !bytes.Equal(out1[0].Payload, bigPayload) {
 		t.Fatalf("PopFIFO big item got popped=%d err=%v", ps1.ItemsPopped, err)
 	}
 
 	// Pop 2nd item (2 KiB, maxItems=1): must read ONLY 4 pages (16 KiB), not 64 pages (256 KiB)!
 	var out2 []ColdItem
-	ps2, err := st.PopFIFO(ctx, 0, 1, LaneNormal, 1, 0, nil, &out2)
+	ps2, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(1), LaneNormal, 1, 0, nil, &out2)
 	if err != nil || ps2.ItemsPopped != 1 || out2[0].ItemIDHash != ItemKeyFromUint64(2) {
 		t.Fatalf("PopFIFO small item got popped=%d err=%v", ps2.ItemsPopped, err)
 	}
@@ -574,7 +574,7 @@ func TestReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 
 	// Pop 32 items (maxItems=32): must start at 16 pages (64 KiB), not 64 pages (256 KiB).
 	var out32 []ColdItem
-	ps32, err := st.PopFIFO(ctx, 0, 1, LaneNormal, 32, 0, nil, &out32)
+	ps32, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(1), LaneNormal, 32, 0, nil, &out32)
 	if err != nil || ps32.ItemsPopped != 32 {
 		t.Fatalf("PopFIFO 32 items got popped=%d err=%v", ps32.ItemsPopped, err)
 	}
@@ -617,7 +617,7 @@ func TestDedicatedRAMPopIsOBatchNotON2(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		const ptr PointerHash = 42
+		var ptr = PointerHashFromUint64(42)
 		baseMS := clk.NowMS()
 
 		// Append 1 seed item (lands in staging slab), then append all 4,000 items
@@ -855,7 +855,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 	t.Run("PopFIFO_DedicatedRAM_NormalAndPriority", func(t *testing.T) {
 		for _, lane := range []LaneID{LaneNormal, LanePriority} {
 			st, clk := newStore(t, 601+uint64(lane), 1)
-			const ptr PointerHash = 10
+			var ptr = PointerHashFromUint64(10)
 			baseMS := clk.NowMS()
 			// Large payload (> SharedSlotPayloadCap) promotes directly to dedicated RAM buffer.
 			big := bytes.Repeat([]byte("r"), 70<<10)
@@ -888,7 +888,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 
 	t.Run("PopFIFO_DedicatedRAM_PartiallyFlushed", func(t *testing.T) {
 		st, clk := newStore(t, 610, 1)
-		const ptr PointerHash = 11
+		var ptr = PointerHashFromUint64(11)
 		baseMS := clk.NowMS()
 		big := bytes.Repeat([]byte("f"), 70<<10)
 		if _, err := st.AppendFIFO(0, ptr, LaneNormal, false, []ColdItem{
@@ -939,7 +939,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 
 	t.Run("PopFIFO_StagingSlab", func(t *testing.T) {
 		st, clk := newStore(t, 603, defaultPromoteThresholdBytes)
-		const ptr PointerHash = 20
+		var ptr = PointerHashFromUint64(20)
 		baseMS := clk.NowMS()
 		if _, err := st.AppendFIFO(0, ptr, LaneNormal, false, []ColdItem{
 			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: ptr, AtMS: baseMS, EnqueueLSN: 1, Payload: []byte("p1")},
@@ -968,9 +968,9 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		st, clk := newStore(t, 604, defaultPromoteThresholdBytes)
 		baseMS := clk.NowMS()
 		// ptr 30 -> 0x11 shared disk segment
-		if _, err := st.AppendFIFO(0, 30, LaneNormal, false, []ColdItem{
-			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: 30, AtMS: baseMS, EnqueueLSN: 1, Payload: []byte("shared1")},
-			{ItemIDHash: ItemKeyFromUint64(2), PointerHash: 30, AtMS: baseMS + 1, EnqueueLSN: 2, Payload: []byte("shared2")},
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(30), LaneNormal, false, []ColdItem{
+			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: PointerHashFromUint64(30), AtMS: baseMS, EnqueueLSN: 1, Payload: []byte("shared1")},
+			{ItemIDHash: ItemKeyFromUint64(2), PointerHash: PointerHashFromUint64(30), AtMS: baseMS + 1, EnqueueLSN: 2, Payload: []byte("shared2")},
 		}); err != nil {
 			t.Fatalf("AppendFIFO shared: %v", err)
 		}
@@ -978,14 +978,14 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 			t.Fatalf("FlushUpTo shared: %v", err)
 		}
 		// ptr 31 -> sealed 0x10 dedicated disk segment
-		if _, err := st.AppendFIFO(0, 31, LaneNormal, false, []ColdItem{
-			{ItemIDHash: ItemKeyFromUint64(3), PointerHash: 31, AtMS: baseMS, EnqueueLSN: 3, Payload: bytes.Repeat([]byte("d"), 70<<10)},
-			{ItemIDHash: ItemKeyFromUint64(4), PointerHash: 31, AtMS: baseMS + 1, EnqueueLSN: 4, Payload: []byte("ded2")},
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(31), LaneNormal, false, []ColdItem{
+			{ItemIDHash: ItemKeyFromUint64(3), PointerHash: PointerHashFromUint64(31), AtMS: baseMS, EnqueueLSN: 3, Payload: bytes.Repeat([]byte("d"), 70<<10)},
+			{ItemIDHash: ItemKeyFromUint64(4), PointerHash: PointerHashFromUint64(31), AtMS: baseMS + 1, EnqueueLSN: 4, Payload: []byte("ded2")},
 		}); err != nil {
 			t.Fatalf("AppendFIFO dedicated: %v", err)
 		}
 		st.mu.Lock()
-		db := st.fifos[ptrLaneKey{vshard: 0, ptr: 31, lane: LaneNormal}].dedicated
+		db := st.fifos[ptrLaneKey{vshard: 0, ptr: PointerHashFromUint64(31), lane: LaneNormal}].dedicated
 		if err := st.flushDedicatedLocked(db, true); err != nil {
 			st.mu.Unlock()
 			t.Fatalf("seal dedicated: %v", err)
@@ -995,14 +995,14 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		var callsShared, callsDedicated atomic.Int64
 		runWithDeadline(t, "PopFIFO_DiskShared", func() {
 			var out []ColdItem
-			ps, err := st.PopFIFO(ctx, 0, 30, LaneNormal, 10, 0, makeReentrantCheck(st, 30, LaneNormal, true, &callsShared), &out)
+			ps, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(30), LaneNormal, 10, 0, makeReentrantCheck(st, PointerHashFromUint64(30), LaneNormal, true, &callsShared), &out)
 			if err != nil || ps.ItemsPopped != 1 || ps.ItemsSkipped != 1 {
 				t.Errorf("PopFIFO disk shared got popped=%d skipped=%d err=%v", ps.ItemsPopped, ps.ItemsSkipped, err)
 			}
 		})
 		runWithDeadline(t, "PopFIFO_DiskDedicated", func() {
 			var out []ColdItem
-			ps, err := st.PopFIFO(ctx, 0, 31, LaneNormal, 10, 0, makeReentrantCheck(st, 31, LaneNormal, true, &callsDedicated), &out)
+			ps, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(31), LaneNormal, 10, 0, makeReentrantCheck(st, PointerHashFromUint64(31), LaneNormal, true, &callsDedicated), &out)
 			if err != nil || ps.ItemsPopped != 1 || ps.ItemsSkipped != 1 {
 				t.Errorf("PopFIFO disk dedicated got popped=%d skipped=%d err=%v", ps.ItemsPopped, ps.ItemsSkipped, err)
 			}
@@ -1022,7 +1022,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		// 3. L2 staging slab item (cascades L2 -> L1)
 		// 4. L1 disk 0x11 item (flushed via FlushUpTo)
 		if _, err := st.PutFuture(0, []ColdItem{
-			{ItemIDHash: ItemKeyFromUint64(101), PointerHash: 1, AtMS: baseMS + 120_000, EnqueueLSN: 1, Payload: []byte("disk-l1")},
+			{ItemIDHash: ItemKeyFromUint64(101), PointerHash: PointerHashFromUint64(1), AtMS: baseMS + 120_000, EnqueueLSN: 1, Payload: []byte("disk-l1")},
 		}); err != nil {
 			t.Fatalf("PutFuture disk-l1: %v", err)
 		}
@@ -1030,10 +1030,10 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 			t.Fatalf("FlushUpTo wheel: %v", err)
 		}
 		if _, err := st.PutFuture(0, []ColdItem{
-			{ItemIDHash: ItemKeyFromUint64(102), PointerHash: 1, AtMS: baseMS + 180_000, EnqueueLSN: 2, Payload: []byte("ram-staging-l1")},
-			{ItemIDHash: ItemKeyFromUint64(103), PointerHash: 1, AtMS: baseMS + 240_000, EnqueueLSN: 3, Payload: big},
-			{ItemIDHash: ItemKeyFromUint64(104), PointerHash: 1, AtMS: baseMS + 4_000_000, EnqueueLSN: 4, Payload: []byte("ram-staging-l2")},
-			{ItemIDHash: ItemKeyFromUint64(105), PointerHash: 1, AtMS: baseMS + 4_060_000, EnqueueLSN: 5, Payload: big},
+			{ItemIDHash: ItemKeyFromUint64(102), PointerHash: PointerHashFromUint64(1), AtMS: baseMS + 180_000, EnqueueLSN: 2, Payload: []byte("ram-staging-l1")},
+			{ItemIDHash: ItemKeyFromUint64(103), PointerHash: PointerHashFromUint64(1), AtMS: baseMS + 240_000, EnqueueLSN: 3, Payload: big},
+			{ItemIDHash: ItemKeyFromUint64(104), PointerHash: PointerHashFromUint64(1), AtMS: baseMS + 4_000_000, EnqueueLSN: 4, Payload: []byte("ram-staging-l2")},
+			{ItemIDHash: ItemKeyFromUint64(105), PointerHash: PointerHashFromUint64(1), AtMS: baseMS + 4_060_000, EnqueueLSN: 5, Payload: big},
 		}); err != nil {
 			t.Fatalf("PutFuture ram wheel: %v", err)
 		}
@@ -1044,7 +1044,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 			p, sk, err := st.AdvanceWheel(
 				ctx, 0, baseMS+5_000_000,
 				CascadeBudget{MaxItems: 100},
-				makeReentrantCheck(st, 1, LaneNormal, true, &calls),
+				makeReentrantCheck(st, PointerHashFromUint64(1), LaneNormal, true, &calls),
 				func(batch []ColdItem, _ bool) error {
 					for _, it := range batch {
 						promotedIDs = append(promotedIDs, it.ItemIDHash)
@@ -1086,7 +1086,7 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		const ptr PointerHash = 77
+		var ptr = PointerHashFromUint64(77)
 		baseMS := clk.NowMS()
 		if _, err := st.AppendFIFO(0, ptr, LanePriority, false, []ColdItem{
 			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: ptr, AtMS: baseMS - 1_000_000, EnqueueLSN: 1, Payload: []byte("seed")},
@@ -1171,7 +1171,7 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		const ptr PointerHash = 88
+		var ptr = PointerHashFromUint64(88)
 		baseMS := clk.NowMS()
 		huge1 := bytes.Repeat([]byte("H"), 320<<10) // > 78 pages (> 64-page RAM chunk cap!)
 		small := bytes.Repeat([]byte("x"), 512)
@@ -1225,7 +1225,7 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		const ptr PointerHash = 99
+		var ptr = PointerHashFromUint64(99)
 		baseMS := clk.NowMS()
 		makeItem := func(id uint64, sz int) ColdItem {
 			p := bytes.Repeat([]byte{byte(id)}, sz)

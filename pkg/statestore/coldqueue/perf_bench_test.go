@@ -32,8 +32,8 @@ func BenchmarkAdvanceWheelByteCap(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
 		items := []ColdItem{
-			{ItemIDHash: ItemKeyFromUint64(uint64(i*2 + 1)), PointerHash: 1, AtMS: futureMS, EnqueueLSN: uint64(i*2 + 1), Payload: payload},
-			{ItemIDHash: ItemKeyFromUint64(uint64(i*2 + 2)), PointerHash: 1, AtMS: futureMS, EnqueueLSN: uint64(i*2 + 2), Payload: payload},
+			{ItemIDHash: ItemKeyFromUint64(uint64(i*2 + 1)), PointerHash: PointerHashFromUint64(1), AtMS: futureMS, EnqueueLSN: uint64(i*2 + 1), Payload: payload},
+			{ItemIDHash: ItemKeyFromUint64(uint64(i*2 + 2)), PointerHash: PointerHashFromUint64(1), AtMS: futureMS, EnqueueLSN: uint64(i*2 + 2), Payload: payload},
 		}
 		if _, err := st.PutFuture(0, items); err != nil {
 			b.Fatalf("PutFuture: %v", err)
@@ -87,9 +87,9 @@ func BenchmarkDedicatedBufferCapWith128KBItems(b *testing.B) {
 		}
 		b.StartTimer()
 		for p := uint64(1); p <= 8; p++ {
-			_, err := st.AppendFIFO(0, PointerHash(p), LaneNormal, false, []ColdItem{{
+			_, err := st.AppendFIFO(0, PointerHashFromUint64(uint64(p)), LaneNormal, false, []ColdItem{{
 				ItemIDHash:  ItemKeyFromUint64(p),
-				PointerHash: PointerHash(p),
+				PointerHash: PointerHashFromUint64(uint64(p)),
 				AtMS:        clk.NowMS(),
 				EnqueueLSN:  p,
 				Payload:     payload,

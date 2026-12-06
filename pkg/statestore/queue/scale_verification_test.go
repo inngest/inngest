@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -1720,6 +1721,135 @@ func TestScale_ItemKey128BitAndExactItemID(t *testing.T) {
 	if outColdCol.err != nil || gotColdCol != baseBacklog+1 {
 		t.Fatalf("cold synthetic collision with distinct ItemID was falsely dropped: out=%+v backlog=%d want %d",
 			outColdCol, gotColdCol, baseBacklog+1)
+	}
+}
+
+// TestScale_PointerHash128Bit verifies that PointerKey.PointerHash() produces
+// full 128-bit xxh3.Hash128 identity (both upper and lower 64 bits non-zero,
+// distinct from 64-bit truncation) and preserves full 128-bit fidelity through
+// comparison, PointerTombstone checkpoints, and PebbleColdIndex.
+func TestScale_PointerHash128Bit(t *testing.T) {
+	samplePtrs := []PointerKey{
+		perfTestPtr(1, 1, 1, 100, 1),
+		perfTestPtr(2, 3, 4, 200, 0xdeadbeefcafebabe),
+		makePtr(7, 42, 0x123456789abcdef0),
+		makePtr(255, math.MaxUint64, math.MaxUint64-1),
+	}
+	seen := make(map[coldqueue.PointerHash]PointerKey, len(samplePtrs))
+	for _, p := range samplePtrs {
+		got := p.PointerHash()
+		var buf [pointerKeyWireLen]byte
+		p.encodeCanonical(&buf)
+		want128 := xxh3.Hash128(buf[:])
+		var want coldqueue.PointerHash
+		binary.BigEndian.PutUint64(want[0:8], want128.Hi)
+		binary.BigEndian.PutUint64(want[8:16], want128.Lo)
+		if len(got) != 16 || got != want {
+			t.Fatalf("PointerKey.PointerHash() = %x, want xxh3.Hash128 %x", got, want)
+		}
+		if got.IsZero() {
+			t.Fatalf("PointerKey.PointerHash() unexpectedly zero")
+		}
+		hi := binary.BigEndian.Uint64(got[0:8])
+		lo := binary.BigEndian.Uint64(got[8:16])
+		if hi == 0 || lo == 0 {
+			t.Fatalf("PointerKey.PointerHash() unexpectedly zero-padded in 64-bit half: hi=%x lo=%x", hi, lo)
+		}
+		if got == coldqueue.PointerHashFromUint64(lo) {
+			t.Fatalf("PointerKey.PointerHash() collapsed to low 64-bit truncation")
+		}
+		if got == coldqueue.PointerHashFromUint64(p.RouteHash()) {
+			t.Fatalf("PointerKey.PointerHash() collapsed to 64-bit RouteHash")
+		}
+		if prev, dup := seen[got]; dup {
+			t.Fatalf("distinct PointerKeys collided on 128-bit PointerHash %s: %+v vs %+v", got, prev, p)
+		}
+		seen[got] = p
+	}
+
+	// Two synthetic 128-bit PointerHashes sharing identical low 64 bits MUST compare distinct.
+	var pLowSameA, pLowSameB coldqueue.PointerHash
+	binary.BigEndian.PutUint64(pLowSameA[0:8], 0x1111111111111111)
+	binary.BigEndian.PutUint64(pLowSameA[8:16], 0xdeadbeefcafebabe)
+	binary.BigEndian.PutUint64(pLowSameB[0:8], 0x2222222222222222)
+	binary.BigEndian.PutUint64(pLowSameB[8:16], 0xdeadbeefcafebabe)
+	if pLowSameA == pLowSameB || pLowSameA.Compare(pLowSameB) >= 0 || !pLowSameA.Less(pLowSameB) {
+		t.Fatalf("128-bit PointerHashes differing only in upper 64 bits failed distinct ordering: a=%s b=%s",
+			pLowSameA, pLowSameB)
+	}
+
+	// Verify full 128-bit PointerHash round-trips through checkpoint PointerTombs
+	// without losing the upper 64 bits.
+	snap := &ckptSnapshot{
+		NextLeaseToken: 1,
+		PointerTombs: []PointerTombstone{
+			{Key: pLowSameA, CancelLSN: 11, Epoch: 1},
+			{Key: pLowSameB, CancelLSN: 22, Epoch: 2},
+		},
+	}
+	raw := encodeCheckpointPayload(snap)
+	dec, err := decodeCheckpointPayload(raw)
+	if err != nil {
+		t.Fatalf("decodeCheckpointPayload(128-bit PointerTombs): %v", err)
+	}
+	if len(dec.PointerTombs) != 2 || dec.PointerTombs[0].Key != pLowSameA || dec.PointerTombs[1].Key != pLowSameB {
+		t.Fatalf("128-bit PointerTombs checkpoint round-trip mismatch: got %+v", dec.PointerTombs)
+	}
+
+	// Verify full 128-bit PointerHash round-trips through PebbleColdIndex ('i' and 'g' values).
+	cache := pebble.NewCache(2 << 20)
+	defer cache.Unref()
+	coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/scale-ptrhash-coldidx",
+		FS:            vfs.NewMem(),
+		Cache:         cache,
+		MemTableBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
+	defer func() { _ = coldIdx.Close() }()
+
+	gid := makeGroupIDWithTS(1_700_000_000_000, 1)
+	eA := ColdIndexEntry{
+		ItemIDHash:  HashItemID([]byte("ptrhash-a")),
+		GroupID:     gid,
+		PointerHash: pLowSameA,
+		AtMS:        1_700_000_000_001,
+		EnqueueLSN:  1,
+		MutLSN:      1,
+		ItemID:      []byte("ptrhash-a"),
+	}
+	eB := ColdIndexEntry{
+		ItemIDHash:  HashItemID([]byte("ptrhash-b")),
+		GroupID:     gid,
+		PointerHash: pLowSameB,
+		AtMS:        1_700_000_000_002,
+		EnqueueLSN:  2,
+		MutLSN:      2,
+		ItemID:      []byte("ptrhash-b"),
+	}
+	if err := coldIdx.PutBatch(1, []ColdIndexEntry{eA, eB}); err != nil {
+		t.Fatalf("PutBatch: %v", err)
+	}
+	gotA, okA, err := coldIdx.GetItem(eA.ItemIDHash, 1, nil)
+	if err != nil || !okA || gotA.PointerHash != pLowSameA {
+		t.Fatalf("GetItem(eA): ok=%v err=%v ptr=%s want %s", okA, err, gotA.PointerHash, pLowSameA)
+	}
+	gotB, okB, err := coldIdx.GetItem(eB.ItemIDHash, 1, nil)
+	if err != nil || !okB || gotB.PointerHash != pLowSameB {
+		t.Fatalf("GetItem(eB): ok=%v err=%v ptr=%s want %s", okB, err, gotB.PointerHash, pLowSameB)
+	}
+	byGrp, err := coldIdx.ItemsByGroup(gid, 1, nil)
+	if err != nil || len(byGrp) != 2 {
+		t.Fatalf("ItemsByGroup: len=%d err=%v", len(byGrp), err)
+	}
+	grpPtrs := map[ItemKey]coldqueue.PointerHash{}
+	for _, g := range byGrp {
+		grpPtrs[g.ItemIDHash] = g.PointerHash
+	}
+	if grpPtrs[eA.ItemIDHash] != pLowSameA || grpPtrs[eB.ItemIDHash] != pLowSameB {
+		t.Fatalf("ItemsByGroup 128-bit PointerHash mismatch: got %+v", grpPtrs)
 	}
 }
 

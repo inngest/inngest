@@ -30,8 +30,8 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 
 		now := clk.NowMS()
 		// 1. Write slot 0 (ptr=10) into active 0x11 shared block and flush.
-		item0 := makeTestItem(100, 10, now+1, now, 1, 512)
-		if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{item0}); err != nil {
+		item0 := makeTestItem(100, PointerHashFromUint64(10), now+1, now, 1, 512)
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{item0}); err != nil {
 			t.Fatalf("AppendFIFO ptr=10: %v", err)
 		}
 		if err := st.FlushUpTo(ctx, 0, 1); err != nil {
@@ -49,9 +49,9 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 		st.mu.Unlock()
 
 		// 2. Stage ptr=20 in RAM (will become slot 1 in sharedBlockID when flushed).
-		item1 := makeTestItem(200, 20, now+2, now, 2, 512)
-		item2 := makeTestItem(201, 20, now+3, now, 3, 512)
-		if _, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{item1, item2}); err != nil {
+		item1 := makeTestItem(200, PointerHashFromUint64(20), now+2, now, 2, 512)
+		item2 := makeTestItem(201, PointerHashFromUint64(20), now+3, now, 3, 512)
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(20), LaneNormal, false, []ColdItem{item1, item2}); err != nil {
 			t.Fatalf("AppendFIFO ptr=20: %v", err)
 		}
 
@@ -86,7 +86,7 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 
 		// 5. While slot 1 is mid-write off s.mu, drain slot 0 (ptr=10) completely!
 		var drained0 []ColdItem
-		ps0, err := st.PopFIFO(ctx, 0, 10, LaneNormal, 10, 0, nil, &drained0)
+		ps0, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &drained0)
 		if err != nil {
 			close(slot1Release)
 			t.Fatalf("PopFIFO ptr=10: %v", err)
@@ -135,14 +135,14 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 
 		// ptr=10 (slot 0) must stay empty.
 		var check0 []ColdItem
-		psCheck0, err := st2.PopFIFO(ctx, 0, 10, LaneNormal, 10, 0, nil, &check0)
+		psCheck0, err := st2.PopFIFO(ctx, 0, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &check0)
 		if err != nil || !psCheck0.ColdEmpty || len(check0) != 0 {
 			t.Fatalf("ptr=10 resurrected after reopen: len=%d empty=%v err=%v", len(check0), psCheck0.ColdEmpty, err)
 		}
 
 		// ptr=20 (slot 1) must deliver BOTH items intact!
 		var got1 []ColdItem
-		ps1, err := st2.PopFIFO(ctx, 0, 20, LaneNormal, 10, 0, nil, &got1)
+		ps1, err := st2.PopFIFO(ctx, 0, PointerHashFromUint64(20), LaneNormal, 10, 0, nil, &got1)
 		if err != nil || len(got1) != 2 || !ps1.ColdEmpty {
 			t.Fatalf("PopFIFO ptr=20 after reopen got len=%d empty=%v err=%v; want 2 items", len(got1), ps1.ColdEmpty, err)
 		}
@@ -160,8 +160,8 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 		defer func() { _ = st.Close() }()
 
 		now := clk.NowMS()
-		item0 := makeTestItem(100, 10, now+1, now, 1, 512)
-		if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{item0}); err != nil {
+		item0 := makeTestItem(100, PointerHashFromUint64(10), now+1, now, 1, 512)
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{item0}); err != nil {
 			t.Fatalf("AppendFIFO ptr=10: %v", err)
 		}
 		if err := st.FlushUpTo(ctx, 0, 1); err != nil {
@@ -172,8 +172,8 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 		sharedBlockID := st.activeShared[sharedActiveKey{vshard: 0, parked: false}].blockID
 		st.mu.Unlock()
 
-		item1 := makeTestItem(200, 20, now+2, now, 2, 512)
-		if _, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{item1}); err != nil {
+		item1 := makeTestItem(200, PointerHashFromUint64(20), now+2, now, 2, 512)
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(20), LaneNormal, false, []ColdItem{item1}); err != nil {
 			t.Fatalf("AppendFIFO ptr=20: %v", err)
 		}
 
@@ -204,7 +204,7 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 
 		// Drain slot 0 via PopFIFO while slot 1 write is paused.
 		var drained0 []ColdItem
-		if _, err := st.PopFIFO(ctx, 0, 10, LaneNormal, 10, 0, nil, &drained0); err != nil {
+		if _, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &drained0); err != nil {
 			close(slot1Release)
 			t.Fatalf("PopFIFO ptr=10: %v", err)
 		}
@@ -229,7 +229,7 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 			t.Fatalf("retry FlushUpTo ptr=20: %v", err)
 		}
 		var got1 []ColdItem
-		ps1, err := st.PopFIFO(ctx, 0, 20, LaneNormal, 10, 0, nil, &got1)
+		ps1, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(20), LaneNormal, 10, 0, nil, &got1)
 		if err != nil || len(got1) != 1 || got1[0].ItemIDHash != item1.ItemIDHash || !ps1.ColdEmpty {
 			t.Fatalf("PopFIFO ptr=20 retry got len=%d empty=%v err=%v", len(got1), ps1.ColdEmpty, err)
 		}
@@ -252,9 +252,9 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	itemsA := make([]ColdItem, totalA)
 	for i := 0; i < totalA; i++ {
 		lsn := uint64(1 + i)
-		itemsA[i] = makeTestItem(lsn, 100, now+int64(i), now, lsn, 4000)
+		itemsA[i] = makeTestItem(lsn, PointerHashFromUint64(100), now+int64(i), now, lsn, 4000)
 	}
-	hintsA, err := s.AppendFIFO(1, 100, LaneNormal, false, itemsA)
+	hintsA, err := s.AppendFIFO(1, PointerHashFromUint64(100), LaneNormal, false, itemsA)
 	if err != nil {
 		t.Fatalf("AppendFIFO ptr A: %v", err)
 	}
@@ -328,9 +328,9 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	itemsB := make([]ColdItem, totalB)
 	for i := 0; i < totalB; i++ {
 		lsn := uint64(5000 + i)
-		itemsB[i] = makeTestItem(lsn, 200, now+int64(i), now, lsn, 4000)
+		itemsB[i] = makeTestItem(lsn, PointerHashFromUint64(200), now+int64(i), now, lsn, 4000)
 	}
-	hintsB, err := s.AppendFIFO(1, 200, LaneNormal, false, itemsB)
+	hintsB, err := s.AppendFIFO(1, PointerHashFromUint64(200), LaneNormal, false, itemsB)
 	if err != nil {
 		t.Fatalf("AppendFIFO ptr B: %v", err)
 	}
@@ -362,7 +362,7 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	if live, ok := s.BlockLiveItems(blockID, newEpoch); !ok || live != liveBefore {
 		t.Fatalf("BlockLiveItems with new epoch %d: got (%d, %v), want (%d, true)", newEpoch, live, ok, liveBefore)
 	}
-	if _, found, err := s.ReadItemAt(ctx, 1, 200, itemsA[staleItemIdx].ItemIDHash, itemsA[staleItemIdx].EnqueueLSN, 0, 0, hintsA[staleItemIdx]); err != nil || found {
+	if _, found, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(200), itemsA[staleItemIdx].ItemIDHash, itemsA[staleItemIdx].EnqueueLSN, 0, 0, hintsA[staleItemIdx]); err != nil || found {
 		t.Fatalf("ReadItemAt with stale hint on ptr B: found=%v err=%v, want false, nil", found, err)
 	}
 
@@ -379,7 +379,7 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	// 4. Drain pointer B and verify ALL totalB items are 100% intact and claimable!
 	var poppedB []ColdItem
 	for {
-		ps, err := s.PopFIFO(ctx, 1, 200, LaneNormal, 200, 0, nil, &poppedB)
+		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(200), LaneNormal, 200, 0, nil, &poppedB)
 		if err != nil {
 			t.Fatalf("PopFIFO ptr B: %v", err)
 		}
@@ -413,12 +413,12 @@ func TestMidChainSharedSlotDropDoesNotResurrectOnRecover(t *testing.T) {
 
 	// Append 3 separate slots for the SAME pointer into 1 shared 0x11 block,
 	// with distinct GroupTS ranges so we can O(1) drop ONLY the middle slot!
-	it0 := makeTestItem(1, 333, now+1, 1000, 1, 512)
-	it1 := makeTestItem(2, 333, now+2, 5000, 2, 512)
-	it2 := makeTestItem(3, 333, now+3, 9000, 3, 512)
+	it0 := makeTestItem(1, PointerHashFromUint64(333), now+1, 1000, 1, 512)
+	it1 := makeTestItem(2, PointerHashFromUint64(333), now+2, 5000, 2, 512)
+	it2 := makeTestItem(3, PointerHashFromUint64(333), now+3, 9000, 3, 512)
 
 	for _, it := range []ColdItem{it0, it1, it2} {
-		if _, err := s.AppendFIFO(1, 333, LaneNormal, false, []ColdItem{it}); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(333), LaneNormal, false, []ColdItem{it}); err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -430,7 +430,7 @@ func TestMidChainSharedSlotDropDoesNotResurrectOnRecover(t *testing.T) {
 	}
 
 	// Drop middle slot (GroupTS=5000) while slot 0 (SeqNum=1) and slot 2 (SeqNum=3) stay live!
-	_, dropped, err := s.DropBlocksInGroupTSRange(1, 333, 4000, 6000)
+	_, dropped, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(333), 4000, 6000)
 	if err != nil || dropped != 1 {
 		t.Fatalf("DropBlocksInGroupTSRange: dropped=%d err=%v, want 1", dropped, err)
 	}
@@ -463,7 +463,7 @@ func TestMidChainSharedSlotDropDoesNotResurrectOnRecover(t *testing.T) {
 
 	var got []ColdItem
 	for {
-		ps, err := s2.PopFIFO(ctx, 1, 333, LaneNormal, 10, 0, nil, &got)
+		ps, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(333), LaneNormal, 10, 0, nil, &got)
 		if err != nil {
 			t.Fatalf("PopFIFO after recover: %v", err)
 		}
@@ -513,8 +513,8 @@ func TestSealSharedWriterAndSlot61Page1023FsyncErrorSafety(t *testing.T) {
 
 	// Fill 61 slots (0..60) into one 0x11 shared block.
 	for p := 1; p <= SharedSlotsPerBlock-1; p++ {
-		it := makeTestItem(uint64(p), PointerHash(p), now+int64(p), now, uint64(p), 512)
-		if _, err := s.AppendFIFO(1, PointerHash(p), LaneNormal, false, []ColdItem{it}); err != nil {
+		it := makeTestItem(uint64(p), PointerHashFromUint64(uint64(p)), now+int64(p), now, uint64(p), 512)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(uint64(p)), LaneNormal, false, []ColdItem{it}); err != nil {
 			t.Fatalf("AppendFIFO %d: %v", p, err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -525,8 +525,8 @@ func TestSealSharedWriterAndSlot61Page1023FsyncErrorSafety(t *testing.T) {
 	// Append slot 61 (62nd slot, triggers Page-1023 seal) and inject a write error
 	// on Page 1023 (the 2nd Pwrite: slot 61 Pwrite succeeds, Page 1023 Pwrite fails?
 	// Use InjectSyncError(1) right after slot 61 Fdatasync by failing the Page-1023 Pwrite!).
-	it62 := makeTestItem(62, PointerHash(62), now+62, now, 62, 512)
-	if _, err := s.AppendFIFO(1, PointerHash(62), LaneNormal, false, []ColdItem{it62}); err != nil {
+	it62 := makeTestItem(62, PointerHashFromUint64(62), now+62, now, 62, 512)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(62), LaneNormal, false, []ColdItem{it62}); err != nil {
 		t.Fatalf("AppendFIFO 62: %v", err)
 	}
 	// First Fdatasync is for slot 61 data (succeeds if we inject 1 write error? No, InjectWriteError hits slot 61 first).
@@ -544,14 +544,14 @@ func TestSealSharedWriterAndSlot61Page1023FsyncErrorSafety(t *testing.T) {
 
 	// Now write 1 item into a brand-new 0x11 block, inject sync error on PinSnapshotWithHandle
 	// (hits sealSharedWriterLocked), retry PinSnapshotWithHandle, then Crash(PowerLossDropAll)!
-	it63 := makeTestItem(63, PointerHash(63), now+63, now, 63, 512)
-	if _, err := s.AppendFIFO(1, PointerHash(63), LaneNormal, false, []ColdItem{it63}); err != nil {
+	it63 := makeTestItem(63, PointerHashFromUint64(63), now+63, now, 63, 512)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(63), LaneNormal, false, []ColdItem{it63}); err != nil {
 		t.Fatalf("AppendFIFO 63: %v", err)
 	}
 	// Allocate and write slot 0 without syncing yet (FlushUpTo on slot 0 is avoided by flushing via PinSnapshot).
 	// First flush slab to slot 0 (which allocates block + Page 0 Fdatasync, leaving slot 0 unsynced).
 	s.mu.Lock()
-	slab63 := s.fifos[ptrLaneKey{vshard: 1, ptr: 63, lane: LaneNormal}].staging
+	slab63 := s.fifos[ptrLaneKey{vshard: 1, ptr: PointerHashFromUint64(63), lane: LaneNormal}].staging
 	if _, err := s.flushStagingSlabLocked(slab63, false); err != nil {
 		s.mu.Unlock()
 		t.Fatalf("flushStagingSlabLocked 63: %v", err)
@@ -582,7 +582,7 @@ func TestSealSharedWriterAndSlot61Page1023FsyncErrorSafety(t *testing.T) {
 	}
 	for p := 1; p <= 63; p++ {
 		var dst []ColdItem
-		if _, err := s2.PopFIFO(ctx, 1, PointerHash(p), LaneNormal, 10, 0, nil, &dst); err != nil {
+		if _, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(uint64(p)), LaneNormal, 10, 0, nil, &dst); err != nil {
 			t.Fatalf("PopFIFO ptr %d: %v", p, err)
 		}
 		if len(dst) != 1 {

@@ -5,6 +5,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/zeebo/xxh3"
 )
 
 const (
@@ -92,9 +93,16 @@ func (p PointerKey) Slot() uint16 {
 	return uint16(p.RouteHash() & (SlotCount - 1))
 }
 
-// PointerHash returns the 64-bit coldqueue.PointerHash for p.
+// PointerHash returns the deterministic 128-bit coldqueue.PointerHash for p
+// (xxh3.Hash128 over the canonical 84-byte encoding, zero heap allocations).
 func (p PointerKey) PointerHash() coldqueue.PointerHash {
-	return coldqueue.PointerHash(p.RouteHash())
+	var buf [pointerKeyWireLen]byte
+	p.encodeCanonical(&buf)
+	h := xxh3.Hash128(buf[:])
+	var out coldqueue.PointerHash
+	binary.BigEndian.PutUint64(out[0:8], h.Hi)
+	binary.BigEndian.PutUint64(out[8:16], h.Lo)
+	return out
 }
 
 // StripeIndex returns the lock-stripe index in [0, 255] derived from high hash

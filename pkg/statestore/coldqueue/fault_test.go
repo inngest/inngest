@@ -65,7 +65,7 @@ func runCrashLoopForSeed(t *testing.T, seed uint64, mode sim.PowerLossMode) {
 	var lsn uint64 = 1
 
 	for round := 0; round < 8; round++ {
-		ptr := PointerHash(1 + (round % 3))
+		ptr := PointerHashFromUint64(uint64(1 + (round % 3)))
 		if durableExpected[ptr] == nil {
 			durableExpected[ptr] = make(map[ItemKey]ColdItem)
 		}
@@ -189,8 +189,8 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 
 		// Fill a sealed 0x11 block (62 slots from 62 pointers).
 		for p := 1; p <= SharedSlotsPerBlock; p++ {
-			it := makeTestItem(uint64(p), PointerHash(p), clk.NowMS(), clk.NowMS(), uint64(p), 512)
-			if _, err := s.AppendFIFO(1, PointerHash(p), LaneNormal, false, []ColdItem{it}); err != nil {
+			it := makeTestItem(uint64(p), PointerHashFromUint64(uint64(p)), clk.NowMS(), clk.NowMS(), uint64(p), 512)
+			if _, err := s.AppendFIFO(1, PointerHashFromUint64(uint64(p)), LaneNormal, false, []ColdItem{it}); err != nil {
 				t.Fatalf("AppendFIFO 0x11: %v", err)
 			}
 			if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -201,9 +201,9 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 		// Fill a sealed 0x10 dedicated block (> 4 MiB).
 		var big []ColdItem
 		for i := 0; i < 1200; i++ {
-			big = append(big, makeTestItem(uint64(1000+i), 9999, clk.NowMS(), clk.NowMS(), uint64(1000+i), 4000))
+			big = append(big, makeTestItem(uint64(1000+i), PointerHashFromUint64(9999), clk.NowMS(), clk.NowMS(), uint64(1000+i), 4000))
 		}
-		if _, err := s.AppendFIFO(1, 9999, LaneNormal, false, big); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(9999), LaneNormal, false, big); err != nil {
 			t.Fatalf("AppendFIFO 0x10: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -291,7 +291,7 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 		}
 		var dst []ColdItem
 		for {
-			ps, err := s.PopFIFO(ctx, 1, 9999, LaneNormal, 500, 0, nil, &dst)
+			ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(9999), LaneNormal, 500, 0, nil, &dst)
 			if err != nil {
 				t.Fatalf("PopFIFO after seal-footer fallback: %v", err)
 			}
@@ -306,13 +306,14 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 
 	t.Run("SlotDirectoryBitRot", func(t *testing.T) {
 		fs, clk, sharedID, _, _ := setup(t)
-		fs.InjectBitRot(blockFileName(sharedID), int64(SealFooterPageIdx)*PageSize+30, 0x40)
+		fs.InjectBitRot(blockFileName(sharedID), int64(SlotDirStartPageIdx)*PageSize+30, 0x40)
 		// Verify decodeSlotDirPage directly rejects the flipped bit with ErrCorruptData.
 		f, err := fs.Open(blockFileName(sharedID))
 		if err != nil {
 			t.Fatalf("Open block file: %v", err)
 		}
-		var page0, page1023 [PageSize]byte
+		var page0 [PageSize]byte
+		var slotDir [SlotDirSize]byte
 		if _, err := f.Pread(page0[:], 0); err != nil {
 			t.Fatalf("Pread page0: %v", err)
 		}
@@ -320,11 +321,11 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decodeBlockHeaderPage: %v", err)
 		}
-		if _, err := f.Pread(page1023[:], int64(SealFooterPageIdx)*PageSize); err != nil {
-			t.Fatalf("Pread page1023: %v", err)
+		if _, err := f.Pread(slotDir[:], int64(SlotDirStartPageIdx)*PageSize); err != nil {
+			t.Fatalf("Pread slotDir: %v", err)
 		}
 		_ = f.Close()
-		if _, _, err := decodeSlotDirPage(page1023[:], hdr.BlockEpoch); !errors.Is(err, ErrCorruptData) {
+		if _, _, err := decodeSlotDirPage(slotDir[:], hdr.BlockEpoch); !errors.Is(err, ErrCorruptData) {
 			t.Fatalf("expected ErrCorruptData from decodeSlotDirPage on bit-rot, got %v", err)
 		}
 		// Recover must safely fall back to forward-scanning CRC32C-verified Slots 0..61.
@@ -338,7 +339,7 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 		}
 		for p := 1; p <= SharedSlotsPerBlock; p++ {
 			var dst []ColdItem
-			if _, err := s.PopFIFO(ctx, 1, PointerHash(p), LaneNormal, 10, 0, nil, &dst); err != nil {
+			if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(uint64(p)), LaneNormal, 10, 0, nil, &dst); err != nil {
 				t.Fatalf("PopFIFO ptr %d after slot-dir fallback: %v", p, err)
 			}
 			if len(dst) != 1 {
@@ -361,7 +362,7 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 		}
 		var dst []ColdItem
 		for {
-			ps, err := s.PopFIFO(ctx, 1, 9999, LaneNormal, 100, 0, nil, &dst)
+			ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(9999), LaneNormal, 100, 0, nil, &dst)
 			if errors.Is(err, ErrCorruptData) {
 				return // Detected!
 			}
@@ -387,7 +388,7 @@ func TestBitRotDetectionAcrossAllStructures(t *testing.T) {
 			t.Fatalf("Recover: %v", err)
 		}
 		var dst []ColdItem
-		if _, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 10, 0, nil, &dst); !errors.Is(err, ErrCorruptData) {
+		if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(1), LaneNormal, 10, 0, nil, &dst); !errors.Is(err, ErrCorruptData) {
 			t.Fatalf("expected ErrCorruptData on 0x11 slot bit-rot, got %v", err)
 		}
 	})
@@ -433,9 +434,9 @@ func TestEIO_ENOSPC_AndFsyncgateRetrySafety(t *testing.T) {
 			t.Fatalf("Open: %v", err)
 		}
 
-		item1 := makeTestItem(1, 55, clk.NowMS(), clk.NowMS(), 1, 512)
-		item2 := makeTestItem(2, 55, clk.NowMS()+1, clk.NowMS(), 2, 512)
-		if _, err := s.AppendFIFO(1, 55, LaneNormal, false, []ColdItem{item1}); err != nil {
+		item1 := makeTestItem(1, PointerHashFromUint64(55), clk.NowMS(), clk.NowMS(), 1, 512)
+		item2 := makeTestItem(2, PointerHashFromUint64(55), clk.NowMS()+1, clk.NowMS(), 2, 512)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(55), LaneNormal, false, []ColdItem{item1}); err != nil {
 			t.Fatalf("AppendFIFO 1: %v", err)
 		}
 		// Flush once so the 0x11 block is already allocated & durable.
@@ -444,7 +445,7 @@ func TestEIO_ENOSPC_AndFsyncgateRetrySafety(t *testing.T) {
 		}
 
 		// Append item2 and inject a single Fdatasync error (Linux fsyncgate clears pending dirty pages!).
-		if _, err := s.AppendFIFO(1, 55, LaneNormal, false, []ColdItem{item2}); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(55), LaneNormal, false, []ColdItem{item2}); err != nil {
 			t.Fatalf("AppendFIFO 2: %v", err)
 		}
 		fs.InjectSyncError(sim.ErrInjectedIO, 1)
@@ -469,7 +470,7 @@ func TestEIO_ENOSPC_AndFsyncgateRetrySafety(t *testing.T) {
 			t.Fatalf("Recover: %v", err)
 		}
 		var dst []ColdItem
-		if _, err := s2.PopFIFO(ctx, 1, 55, LaneNormal, 10, 0, nil, &dst); err != nil {
+		if _, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(55), LaneNormal, 10, 0, nil, &dst); err != nil {
 			t.Fatalf("PopFIFO: %v", err)
 		}
 		if len(dst) != 2 {
@@ -492,8 +493,8 @@ func TestEIO_ENOSPC_AndFsyncgateRetrySafety(t *testing.T) {
 
 		// Inject ENOSPC via capacity limit (too small for even one 64 KiB slot).
 		fs.SetCapacityLimit(8192)
-		it := makeTestItem(1, 66, clk.NowMS(), clk.NowMS(), 1, 512)
-		if _, err := s.AppendFIFO(1, 66, LaneNormal, false, []ColdItem{it}); err != nil {
+		it := makeTestItem(1, PointerHashFromUint64(66), clk.NowMS(), clk.NowMS(), 1, 512)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(66), LaneNormal, false, []ColdItem{it}); err != nil {
 			t.Fatalf("AppendFIFO RAM: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, 1); !errors.Is(err, sim.ErrNoSpace) {
@@ -509,11 +510,11 @@ func TestEIO_ENOSPC_AndFsyncgateRetrySafety(t *testing.T) {
 		// Inject read EIO on PopFIFO -> returns error without corrupting or dropping the item!
 		fs.InjectReadError(sim.ErrInjectedIO, 1)
 		var dst []ColdItem
-		if _, err := s.PopFIFO(ctx, 1, 66, LaneNormal, 10, 0, nil, &dst); !errors.Is(err, sim.ErrInjectedIO) {
+		if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(66), LaneNormal, 10, 0, nil, &dst); !errors.Is(err, sim.ErrInjectedIO) {
 			t.Fatalf("expected ErrInjectedIO on PopFIFO, got %v", err)
 		}
 		// Retry PopFIFO -> succeeds and drains the exact item!
-		if _, err := s.PopFIFO(ctx, 1, 66, LaneNormal, 10, 0, nil, &dst); err != nil {
+		if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(66), LaneNormal, 10, 0, nil, &dst); err != nil {
 			t.Fatalf("retry PopFIFO failed: %v", err)
 		}
 		if len(dst) != 1 {
@@ -535,7 +536,7 @@ func TestInstallMarkerDoubleCrash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open 1: %v", err)
 	}
-	if _, err := s1.AppendFIFO(1, 1, LaneNormal, false, []ColdItem{makeTestItem(1, 1, clk.NowMS(), clk.NowMS(), 1, 512)}); err != nil {
+	if _, err := s1.AppendFIFO(1, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{makeTestItem(1, PointerHashFromUint64(1), clk.NowMS(), clk.NowMS(), 1, 512)}); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
 	if err := s1.FlushUpTo(ctx, 1, 1); err != nil {
@@ -561,7 +562,7 @@ func TestInstallMarkerDoubleCrash(t *testing.T) {
 	if err := s2.Recover(ctx); !errors.Is(err, ErrNeedsCatchup) {
 		t.Fatalf("Recover after crash #1: got %v, want ErrNeedsCatchup", err)
 	}
-	if _, err := s2.AppendFIFO(1, 1, LaneNormal, false, []ColdItem{makeTestItem(2, 1, clk.NowMS(), clk.NowMS(), 2, 128)}); !errors.Is(err, ErrNeedsCatchup) {
+	if _, err := s2.AppendFIFO(1, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{makeTestItem(2, PointerHashFromUint64(1), clk.NowMS(), clk.NowMS(), 2, 128)}); !errors.Is(err, ErrNeedsCatchup) {
 		t.Fatalf("AppendFIFO while NeedsCatchup: got %v, want ErrNeedsCatchup", err)
 	}
 
@@ -594,8 +595,8 @@ func TestInstallMarkerDoubleCrash(t *testing.T) {
 
 	// Step 4: Complete clean snapshot install from a healthy sender -> healthy again!
 	sender, _, _ := openTestStore(t, 405, nil)
-	wantItem := makeTestItem(77, 88, clk.NowMS(), clk.NowMS(), 77, 512)
-	if _, err := sender.AppendFIFO(1, 88, LaneNormal, false, []ColdItem{wantItem}); err != nil {
+	wantItem := makeTestItem(77, PointerHashFromUint64(88), clk.NowMS(), clk.NowMS(), 77, 512)
+	if _, err := sender.AppendFIFO(1, PointerHashFromUint64(88), LaneNormal, false, []ColdItem{wantItem}); err != nil {
 		t.Fatalf("sender AppendFIFO: %v", err)
 	}
 	pinID, _, files, unpin, err := sender.PinSnapshotWithHandle(77)
@@ -631,7 +632,7 @@ func TestInstallMarkerDoubleCrash(t *testing.T) {
 	}
 
 	var drained []ColdItem
-	if _, err := s3.PopFIFO(ctx, 1, 88, LaneNormal, 10, 0, nil, &drained); err != nil {
+	if _, err := s3.PopFIFO(ctx, 1, PointerHashFromUint64(88), LaneNormal, 10, 0, nil, &drained); err != nil {
 		t.Fatalf("PopFIFO after recovery: %v", err)
 	}
 	if len(drained) != 1 {
@@ -692,9 +693,9 @@ func TestCrashAfterDestructivePopBeforeDurableReplacement(t *testing.T) {
 		items := make([]ColdItem, n)
 		for i := 0; i < n; i++ {
 			lsn := uint64(10 + i)
-			items[i] = makeTestItem(lsn, 777, now+int64(i), now, lsn, 2048)
+			items[i] = makeTestItem(lsn, PointerHashFromUint64(777), now+int64(i), now, lsn, 2048)
 		}
-		if _, err := s.AppendFIFO(1, 777, LaneNormal, false, items); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(777), LaneNormal, false, items); err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -716,7 +717,7 @@ func TestCrashAfterDestructivePopBeforeDurableReplacement(t *testing.T) {
 		crashed := runWithCrashTrap(func() {
 			var popped []ColdItem
 			for {
-				ps, err := s.PopFIFO(ctx, 1, 777, LaneNormal, n, 0, nil, &popped)
+				ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(777), LaneNormal, n, 0, nil, &popped)
 				if err != nil {
 					t.Fatalf("PopFIFO: %v", err)
 				}
@@ -747,7 +748,7 @@ func TestCrashAfterDestructivePopBeforeDurableReplacement(t *testing.T) {
 
 		var recovered []ColdItem
 		for {
-			ps, err := s2.PopFIFO(ctx, 1, 777, LaneNormal, 50, 0, nil, &recovered)
+			ps, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(777), LaneNormal, 50, 0, nil, &recovered)
 			if err != nil {
 				t.Fatalf("PopFIFO after crash: %v", err)
 			}
@@ -802,19 +803,19 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 		// Fill a sealed 0x11 block (62 pointers), drop 55, checkpoint the drops, advance clock >= 60s.
 		wantItems := make(map[PointerHash]ColdItem)
 		for p := 1; p <= SharedSlotsPerBlock; p++ {
-			it := makeTestItem(uint64(p), PointerHash(p), now+int64(p), now, uint64(p), 512)
-			if _, err := s.AppendFIFO(1, PointerHash(p), LaneNormal, false, []ColdItem{it}); err != nil {
+			it := makeTestItem(uint64(p), PointerHashFromUint64(uint64(p)), now+int64(p), now, uint64(p), 512)
+			if _, err := s.AppendFIFO(1, PointerHashFromUint64(uint64(p)), LaneNormal, false, []ColdItem{it}); err != nil {
 				t.Fatalf("AppendFIFO ptr %d: %v", p, err)
 			}
 			if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
 				t.Fatalf("FlushUpTo ptr %d: %v", p, err)
 			}
 			if p > 55 {
-				wantItems[PointerHash(p)] = it
+				wantItems[PointerHashFromUint64(uint64(p))] = it
 			}
 		}
 		for p := 1; p <= 55; p++ {
-			if _, err := s.DropPointerFIFO(1, PointerHash(p), math.MaxUint64); err != nil {
+			if _, err := s.DropPointerFIFO(1, PointerHashFromUint64(uint64(p)), math.MaxUint64); err != nil {
 				t.Fatalf("DropPointerFIFO ptr %d: %v", p, err)
 			}
 		}
@@ -863,10 +864,10 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 
 		for p := 1; p <= SharedSlotsPerBlock; p++ {
 			var dst []ColdItem
-			if _, err := s2.PopFIFO(ctx, 1, PointerHash(p), LaneNormal, 10, 0, nil, &dst); err != nil {
+			if _, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(uint64(p)), LaneNormal, 10, 0, nil, &dst); err != nil {
 				t.Fatalf("PopFIFO ptr %d: %v", p, err)
 			}
-			want, shouldExist := wantItems[PointerHash(p)]
+			want, shouldExist := wantItems[PointerHashFromUint64(uint64(p))]
 			if !shouldExist {
 				if len(dst) != 0 {
 					t.Fatalf("dropped ptr %d resurrected with %d items", p, len(dst))
@@ -901,9 +902,9 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 		dedItems := make([]ColdItem, totalDed)
 		for i := 0; i < totalDed; i++ {
 			lsn := uint64(1000 + i)
-			dedItems[i] = makeTestItem(lsn, 999, now+int64(i), now, lsn, 4000)
+			dedItems[i] = makeTestItem(lsn, PointerHashFromUint64(999), now+int64(i), now, lsn, 4000)
 		}
-		hints, err := s.AppendFIFO(1, 999, LaneNormal, false, dedItems)
+		hints, err := s.AppendFIFO(1, PointerHashFromUint64(999), LaneNormal, false, dedItems)
 		if err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
@@ -971,7 +972,7 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 
 		var popped []ColdItem
 		for {
-			ps, err := s2.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, isDead, &popped)
+			ps, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(999), LaneNormal, 500, 0, isDead, &popped)
 			if err != nil {
 				t.Fatalf("PopFIFO after defrag crash: %v", err)
 			}
@@ -1208,8 +1209,8 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 		defer func() { _ = st.Close() }()
 
 		// Put a small item in pointer 1's RAM staging slab (no disk I/O).
-		if _, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{{
-			ItemIDHash: ItemKeyFromUint64(1), PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: []byte("small"),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{{
+			ItemIDHash: ItemKeyFromUint64(1), PointerHash: PointerHashFromUint64(1), AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: []byte("small"),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=1: %v", err)
 		}
@@ -1221,8 +1222,8 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 		var allocDone atomic.Bool
 		allocErr := make(chan error, 1)
 		go func() {
-			_, err := st.AppendFIFO(0, 2, LaneNormal, false, []ColdItem{{
-				ItemIDHash: ItemKeyFromUint64(2), PointerHash: 2, AtMS: clk.NowMS(), EnqueueLSN: 2, Payload: make([]byte, 128<<10),
+			_, err := st.AppendFIFO(0, PointerHashFromUint64(2), LaneNormal, false, []ColdItem{{
+				ItemIDHash: ItemKeyFromUint64(2), PointerHash: PointerHashFromUint64(2), AtMS: clk.NowMS(), EnqueueLSN: 2, Payload: make([]byte, 128<<10),
 			}})
 			allocDone.Store(true)
 			allocErr <- err
@@ -1235,11 +1236,11 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 
 		runConcurrentReadCheck(t, st, func() error {
 			_ = st.Stats()
-			if wm := st.ColdWatermarkMS(0, 1, LaneNormal); wm == EmptyWatermarkMS {
+			if wm := st.ColdWatermarkMS(0, PointerHashFromUint64(1), LaneNormal); wm == EmptyWatermarkMS {
 				t.Errorf("expected non-empty watermark for ptr=1")
 			}
 			var out []ColdItem
-			ps, err := st.PopFIFO(ctx, 0, 1, LaneNormal, 1, 0, nil, &out)
+			ps, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(1), LaneNormal, 1, 0, nil, &out)
 			if err != nil {
 				return err
 			}
@@ -1266,13 +1267,13 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 		defer func() { _ = st.Close() }()
 
 		// Seed one staging slab and one open dedicated buffer with dirty pages.
-		if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{{
-			ItemIDHash: ItemKeyFromUint64(10), PointerHash: 10, AtMS: clk.NowMS(), EnqueueLSN: 10, Payload: []byte("slab-item"),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{{
+			ItemIDHash: ItemKeyFromUint64(10), PointerHash: PointerHashFromUint64(10), AtMS: clk.NowMS(), EnqueueLSN: 10, Payload: []byte("slab-item"),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=10: %v", err)
 		}
-		if _, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{{
-			ItemIDHash: ItemKeyFromUint64(20), PointerHash: 20, AtMS: clk.NowMS(), EnqueueLSN: 20, Payload: make([]byte, 128<<10),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(20), LaneNormal, false, []ColdItem{{
+			ItemIDHash: ItemKeyFromUint64(20), PointerHash: PointerHashFromUint64(20), AtMS: clk.NowMS(), EnqueueLSN: 20, Payload: make([]byte, 128<<10),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=20: %v", err)
 		}
@@ -1296,7 +1297,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 		runConcurrentReadCheck(t, st, func() error {
 			_ = st.Stats()
 			_ = st.MaxPersistedLSN()
-			_ = st.ColdWatermarkMS(0, 20, LaneNormal)
+			_ = st.ColdWatermarkMS(0, PointerHashFromUint64(20), LaneNormal)
 			return nil
 		})
 
@@ -1323,8 +1324,8 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 
 		// Create a dedicated block, pin it via snapshot, pop it, write a superseding checkpoint
 		// so only the snapshot pin prevents recycling; then unpin() triggers recycleBlockLocked!
-		if _, err := st.AppendFIFO(0, 30, LaneNormal, false, []ColdItem{{
-			ItemIDHash: ItemKeyFromUint64(30), PointerHash: 30, AtMS: clk.NowMS(), EnqueueLSN: 30, Payload: make([]byte, 128<<10),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(30), LaneNormal, false, []ColdItem{{
+			ItemIDHash: ItemKeyFromUint64(30), PointerHash: PointerHashFromUint64(30), AtMS: clk.NowMS(), EnqueueLSN: 30, Payload: make([]byte, 128<<10),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=30: %v", err)
 		}
@@ -1333,7 +1334,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 			t.Fatalf("PinSnapshotWithHandle: %v", err)
 		}
 		var out []ColdItem
-		if _, err := st.PopFIFO(ctx, 0, 30, LaneNormal, 10, 0, nil, &out); err != nil {
+		if _, err := st.PopFIFO(ctx, 0, PointerHashFromUint64(30), LaneNormal, 10, 0, nil, &out); err != nil {
 			t.Fatalf("PopFIFO: %v", err)
 		}
 		if err := st.WriteCheckpoint(ctx, 0, CheckpointData{CheckpointLSN: 30, PersistedCommitLSN: 30}); err != nil {
@@ -1341,8 +1342,8 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 		}
 
 		// Also keep an item on ptr=31 so concurrent read has real data.
-		if _, err := st.AppendFIFO(0, 31, LaneNormal, false, []ColdItem{{
-			ItemIDHash: ItemKeyFromUint64(31), PointerHash: 31, AtMS: clk.NowMS(), EnqueueLSN: 31, Payload: []byte("live"),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(31), LaneNormal, false, []ColdItem{{
+			ItemIDHash: ItemKeyFromUint64(31), PointerHash: PointerHashFromUint64(31), AtMS: clk.NowMS(), EnqueueLSN: 31, Payload: []byte("live"),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=31: %v", err)
 		}
@@ -1360,7 +1361,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 
 		runConcurrentReadCheck(t, st, func() error {
 			_ = st.Stats()
-			if wm := st.ColdWatermarkMS(0, 31, LaneNormal); wm == EmptyWatermarkMS {
+			if wm := st.ColdWatermarkMS(0, PointerHashFromUint64(31), LaneNormal); wm == EmptyWatermarkMS {
 				t.Errorf("expected live watermark on ptr=31 during recycle")
 			}
 			return nil

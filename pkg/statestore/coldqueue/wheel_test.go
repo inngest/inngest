@@ -32,8 +32,8 @@ func TestWheelDeferredReinsertSameSharedBlockSurvivesCrash(t *testing.T) {
 
 	// Keep a sibling live slot in the active 0x11 shared block so block B stays
 	// live (not recycled) when slot S_old is retired.
-	anchor := makeTestItem(1, 900, now, now, 1, 256)
-	if _, err := s.AppendFIFO(1, 900, LaneNormal, false, []ColdItem{anchor}); err != nil {
+	anchor := makeTestItem(1, PointerHashFromUint64(900), now, now, 1, 256)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(900), LaneNormal, false, []ColdItem{anchor}); err != nil {
 		t.Fatalf("AppendFIFO anchor: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -41,7 +41,7 @@ func TestWheelDeferredReinsertSameSharedBlockSurvivesCrash(t *testing.T) {
 	}
 
 	// Put an L0 wheel item at now+500ms (same 1s bucket as now+200ms, but AtMS > now+200ms).
-	wItem := makeTestItem(2, 901, now+500, now, 2, 256)
+	wItem := makeTestItem(2, PointerHashFromUint64(901), now+500, now, 2, 256)
 	if _, err := s.PutFuture(1, []ColdItem{wItem}); err != nil {
 		t.Fatalf("PutFuture: %v", err)
 	}
@@ -198,8 +198,8 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 
 	// Case 1: Disk-flushed 0x11 shared slot with 2 × 600B items and MaxBytes=1000.
 	items := []ColdItem{
-		{ItemIDHash: ItemKeyFromUint64(1), PointerHash: 1, AtMS: futureMS, EnqueueLSN: 1, Payload: payload},
-		{ItemIDHash: ItemKeyFromUint64(2), PointerHash: 1, AtMS: futureMS, EnqueueLSN: 2, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(1), PointerHash: PointerHashFromUint64(1), AtMS: futureMS, EnqueueLSN: 1, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(2), PointerHash: PointerHashFromUint64(1), AtMS: futureMS, EnqueueLSN: 2, Payload: payload},
 	}
 	if _, err := st.PutFuture(0, items); err != nil {
 		t.Fatalf("PutFuture: %v", err)
@@ -243,8 +243,8 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 
 	// Case 2: In-RAM staging slab with 2 × 600B items and MaxBytes=1000.
 	itemsRAM := []ColdItem{
-		{ItemIDHash: ItemKeyFromUint64(11), PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 11, Payload: payload},
-		{ItemIDHash: ItemKeyFromUint64(12), PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 12, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(11), PointerHash: PointerHashFromUint64(1), AtMS: futureMS + 60_000, EnqueueLSN: 11, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(12), PointerHash: PointerHashFromUint64(1), AtMS: futureMS + 60_000, EnqueueLSN: 12, Payload: payload},
 	}
 	if _, err := st.PutFuture(0, itemsRAM); err != nil {
 		t.Fatalf("PutFuture RAM: %v", err)
@@ -267,7 +267,7 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 	}
 
 	// Case 3: Single record larger than MaxBytes must still emit 1 item (no deadlock).
-	bigItem := ColdItem{ItemIDHash: ItemKeyFromUint64(21), PointerHash: 1, AtMS: futureMS + 120_000, EnqueueLSN: 21, Payload: payload}
+	bigItem := ColdItem{ItemIDHash: ItemKeyFromUint64(21), PointerHash: PointerHashFromUint64(1), AtMS: futureMS + 120_000, EnqueueLSN: 21, Payload: payload}
 	if _, err := st.PutFuture(0, []ColdItem{bigItem}); err != nil {
 		t.Fatalf("PutFuture bigItem: %v", err)
 	}

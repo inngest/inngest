@@ -84,7 +84,7 @@ func makeTestColdEntry(id string, groupNum uint64, ptr uint64, atMS int64, enqLS
 	return ColdIndexEntry{
 		ItemIDHash:  HashItemID(idBytes),
 		GroupID:     makeTestGroupID(groupNum),
-		PointerHash: coldqueue.PointerHash(ptr),
+		PointerHash: coldqueue.PointerHashFromUint64(ptr),
 		AtMS:        atMS,
 		EnqueueLSN:  enqLSN,
 		MutLSN:      mutLSN,

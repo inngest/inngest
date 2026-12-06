@@ -239,7 +239,7 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 		wb.maxSegEpoch = seg.blockEpoch
 	}
 
-	db := newDedicatedBuf(SlotOwnerWheel, wb.vshard, 0, 0, wb.level, wb.bucketTimeSec, meta, seg)
+	db := newDedicatedBuf(SlotOwnerWheel, wb.vshard, PointerHash{}, 0, wb.level, wb.bucketTimeSec, meta, seg)
 	db.resetGen = allocGen
 	wb.dedicated = db
 	s.addDedicatedLRUReservedLocked(db)
@@ -363,7 +363,7 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 
 		// Tier-1 staging slab -> 0x11 shared block.
 		if wb.staging == nil {
-			slab, err := s.allocStagingSlabLocked(SlotOwnerWheel, vshard, 0, 0, false, level, bucketSec)
+			slab, err := s.allocStagingSlabLocked(SlotOwnerWheel, vshard, PointerHash{}, 0, false, level, bucketSec)
 			if err != nil {
 				return ColdLocHint{}, err
 			}

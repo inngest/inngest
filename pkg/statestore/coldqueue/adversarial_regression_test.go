@@ -25,7 +25,7 @@ func TestWheelPopOffsetPersistedAcrossCheckpointAndRecover(t *testing.T) {
 		s, fs, clk := openMaintenanceTestStore(t, 4101, promoteThresh)
 		now := clk.NowMS()
 		const vshard VShardID = 1
-		const ptr PointerHash = 777
+		var ptr = PointerHashFromUint64(777)
 
 		// Put 6 items into the same L1 bucket (now + 2 minutes).
 		baseAtMS := ((now / 60000) + 2) * 60000
@@ -201,7 +201,7 @@ func TestWheelPopOffsetWithFastForwardAcrossRecover(t *testing.T) {
 	s, fs, clk := openMaintenanceTestStore(t, 4102, 0)
 	now := clk.NowMS()
 	const vshard VShardID = 1
-	const ptr PointerHash = 888
+	var ptr = PointerHashFromUint64(888)
 
 	// Schedule 4 items (> SharedSlotPayloadCap each so all 4 land directly in an
 	// L3 0x12 dedicated block) > 25h in the future, all within the same 1-minute
@@ -300,7 +300,7 @@ func TestPartiallyConsumedFIFOMinAtMSAcrossRecovery(t *testing.T) {
 		s, fs, clk := openMaintenanceTestStore(t, 4103, promoteThresh)
 		now := clk.NowMS()
 		const vshard VShardID = 1
-		const ptr PointerHash = 555
+		var ptr = PointerHashFromUint64(555)
 
 		it0 := makeTestItem(1, ptr, now+1000, now, 1, payloadSize)
 		it1 := makeTestItem(2, ptr, now+5000, now, 2, payloadSize)
@@ -399,35 +399,35 @@ func TestDropPointerFIFOCleansUpParkedPtrs(t *testing.T) {
 	const vshard VShardID = 1
 
 	// Case 1: Parked pointer with flushed + staging items dropped via MaxUint64.
-	if _, err := s.AppendFIFO(vshard, 101, LaneNormal, true, []ColdItem{
-		makeTestItem(1, 101, now+100, now, 1, 128),
+	if _, err := s.AppendFIFO(vshard, PointerHashFromUint64(101), LaneNormal, true, []ColdItem{
+		makeTestItem(1, PointerHashFromUint64(101), now+100, now, 1, 128),
 	}); err != nil {
 		t.Fatalf("AppendFIFO 101: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
 		t.Fatalf("FlushUpTo: %v", err)
 	}
-	if _, err := s.AppendFIFO(vshard, 101, LanePriority, true, []ColdItem{
-		makeTestItem(2, 101, now+50, now, 2, 128),
+	if _, err := s.AppendFIFO(vshard, PointerHashFromUint64(101), LanePriority, true, []ColdItem{
+		makeTestItem(2, PointerHashFromUint64(101), now+50, now, 2, 128),
 	}); err != nil {
 		t.Fatalf("AppendFIFO 101 prio: %v", err)
 	}
 
 	// Case 2: Parked pointer with partial drop that leaves 1 item -> stays parked,
 	// then second drop empties it -> cleaned up from parkedPtrs.
-	if _, err := s.AppendFIFO(vshard, 102, LaneNormal, true, []ColdItem{
-		makeTestItem(3, 102, now+100, now, 10, 128),
-		makeTestItem(4, 102, now+200, now, 20, 128),
+	if _, err := s.AppendFIFO(vshard, PointerHashFromUint64(102), LaneNormal, true, []ColdItem{
+		makeTestItem(3, PointerHashFromUint64(102), now+100, now, 10, 128),
+		makeTestItem(4, PointerHashFromUint64(102), now+200, now, 20, 128),
 	}); err != nil {
 		t.Fatalf("AppendFIFO 102: %v", err)
 	}
 
 	// Case 3: Parked via SetPointerParked with no FIFO items, dropped via MaxUint64.
-	s.SetPointerParked(vshard, 103, true)
+	s.SetPointerParked(vshard, PointerHashFromUint64(103), true)
 
 	// Case 4: Drop with upToLSN == 0 (dropAll).
-	if _, err := s.AppendFIFO(vshard, 104, LaneNormal, true, []ColdItem{
-		makeTestItem(5, 104, now+100, now, 30, 128),
+	if _, err := s.AppendFIFO(vshard, PointerHashFromUint64(104), LaneNormal, true, []ColdItem{
+		makeTestItem(5, PointerHashFromUint64(104), now+100, now, 30, 128),
 	}); err != nil {
 		t.Fatalf("AppendFIFO 104: %v", err)
 	}
@@ -439,26 +439,26 @@ func TestDropPointerFIFOCleansUpParkedPtrs(t *testing.T) {
 		t.Fatalf("initial parkedPtrs=%d, want 4", initialParked)
 	}
 
-	if _, err := s.DropPointerFIFO(vshard, 101, math.MaxUint64); err != nil {
+	if _, err := s.DropPointerFIFO(vshard, PointerHashFromUint64(101), math.MaxUint64); err != nil {
 		t.Fatalf("DropPointerFIFO 101: %v", err)
 	}
-	if _, err := s.DropPointerFIFO(vshard, 102, 10); err != nil {
+	if _, err := s.DropPointerFIFO(vshard, PointerHashFromUint64(102), 10); err != nil {
 		t.Fatalf("DropPointerFIFO 102 partial: %v", err)
 	}
 	s.mu.Lock()
-	stillParked102 := s.parkedPtrs[ptrKey{vshard: vshard, ptr: 102}]
+	stillParked102 := s.parkedPtrs[ptrKey{vshard: vshard, ptr: PointerHashFromUint64(102)}]
 	s.mu.Unlock()
 	if !stillParked102 {
 		t.Fatalf("ptr 102 should remain in parkedPtrs while item LSN=20 is still live")
 	}
 
-	if _, err := s.DropPointerFIFO(vshard, 102, 20); err != nil {
+	if _, err := s.DropPointerFIFO(vshard, PointerHashFromUint64(102), 20); err != nil {
 		t.Fatalf("DropPointerFIFO 102 empty: %v", err)
 	}
-	if _, err := s.DropPointerFIFO(vshard, 103, math.MaxUint64); err != nil {
+	if _, err := s.DropPointerFIFO(vshard, PointerHashFromUint64(103), math.MaxUint64); err != nil {
 		t.Fatalf("DropPointerFIFO 103: %v", err)
 	}
-	if _, err := s.DropPointerFIFO(vshard, 104, 0); err != nil {
+	if _, err := s.DropPointerFIFO(vshard, PointerHashFromUint64(104), 0); err != nil {
 		t.Fatalf("DropPointerFIFO 104: %v", err)
 	}
 
@@ -498,10 +498,8 @@ func TestConcurrentDropPointerFIFOAndPopFIFO_Race(t *testing.T) {
 	}
 	defer s.Close()
 
-	const (
-		vshard VShardID    = 1
-		ptr    PointerHash = 9001
-	)
+	const vshard VShardID = 1
+	ptr := PointerHashFromUint64(9001)
 	now := clk.NowMS()
 	var lsnCounter atomic.Uint64
 	var stop atomic.Bool
@@ -601,10 +599,8 @@ func TestStandalonePinSnapshotPreservesWheelPopOffsets(t *testing.T) {
 		}
 		sender, _, clk := openMaintenanceTestStore(t, 4201, 0)
 		now := clk.NowMS()
-		const (
-			vshard VShardID    = 1
-			ptr    PointerHash = 888
-		)
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(888)
 
 		baseAtMS := ((now / 60000) + 2) * 60000
 		items := make([]ColdItem, 6)
@@ -718,10 +714,8 @@ func TestWheelPopOffsetZeroBlockEpochRejected(t *testing.T) {
 	ctx := context.Background()
 	s, fs, clk := openMaintenanceTestStore(t, 4203, 0)
 	now := clk.NowMS()
-	const (
-		vshard VShardID    = 1
-		ptr    PointerHash = 321
-	)
+	const vshard VShardID = 1
+	ptr := PointerHashFromUint64(321)
 
 	baseAtMS := ((now / 60000) + 2) * 60000
 	items := make([]ColdItem, 4)
@@ -810,10 +804,8 @@ func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) 
 		s, _, clk := openMaintenanceTestStore(t, 4204, 1<<20)
 		now := clk.NowMS()
 
-		const (
-			vshard VShardID    = 1
-			ptr    PointerHash = 5001
-		)
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(5001)
 		// 1. Flush and seal a dedicated 0x10 segment (LSN=1), then append two
 		// staging-only items (LSN=2, LSN=3).
 		it1 := makeTestItem(1, ptr, now+10, now+100, 1, SharedSlotPayloadCap+100)
@@ -861,10 +853,8 @@ func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) 
 		s, _, clk := openMaintenanceTestStore(t, 4205, 1<<20)
 		now := clk.NowMS()
 
-		const (
-			vshard VShardID    = 1
-			ptr    PointerHash = 5002
-		)
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(5002)
 		// Put staging-only items on LaneNormal, hold st.staging.popping = true via
 		// a PopFIFO callback, and verify DropPointerFIFO waits for popping to finish
 		// and cleanly drops staging before a subsequent FlushUpTo can materialize it.
@@ -926,10 +916,8 @@ func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) 
 		s, _, clk := openMaintenanceTestStore(t, 4208, 1<<20)
 		now := clk.NowMS()
 
-		const (
-			vshard VShardID    = 1
-			ptr    PointerHash = 5004
-		)
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(5004)
 		it1 := makeTestItem(1, ptr, now+10, now+500, 1, SharedSlotPayloadCap+100)
 		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, []ColdItem{it1}); err != nil {
 			t.Fatalf("AppendFIFO it1: %v", err)
@@ -970,10 +958,8 @@ func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) 
 		s, _, clk := openMaintenanceTestStore(t, 4206, 1<<20)
 		now := clk.NowMS()
 
-		const (
-			vshard VShardID    = 1
-			ptr    PointerHash = 5003
-		)
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(5003)
 		// Put a parked staging item on LaneNormal so PopFIFO holds LaneNormal's
 		// st.staging.popping = true while DropPointerFIFO(dropAll) has already
 		// passed LanePriority and is blocked waiting on LaneNormal.
@@ -1045,10 +1031,8 @@ func TestFastForwardedWheelBlockDefragDedupOnStandaloneRecover(t *testing.T) {
 		t.Helper()
 		s, fs, clk := openMaintenanceTestStore(t, 4207, 0)
 		now := clk.NowMS()
-		const (
-			vshard VShardID    = 1
-			ptr    PointerHash = 7777
-		)
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(7777)
 
 		// Target an L2 bucket (> 1h away) where all items fall into one L1 bucket.
 		l2StartSec := ((now/1000)/3600 + 2) * 3600

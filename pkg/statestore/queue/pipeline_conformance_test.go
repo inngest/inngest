@@ -270,8 +270,8 @@ func scanColdFSForTrackedItem(coldFS *sim.SimFS, trackedHash ItemKey) diskColdIt
 			var itemHash ItemKey
 			copy(itemHash[:], stream[off+4:off+20])
 			if itemHash == trackedHash {
-				enqLSN := int(binary.LittleEndian.Uint64(stream[off+52 : off+60]))
-				lastMutLSN := int(binary.LittleEndian.Uint64(stream[off+60 : off+68]))
+				enqLSN := int(binary.LittleEndian.Uint64(stream[off+60 : off+68]))
+				lastMutLSN := int(binary.LittleEndian.Uint64(stream[off+68 : off+76]))
 				if lastMutLSN < enqLSN {
 					lastMutLSN = enqLSN
 				}
@@ -313,7 +313,7 @@ func scanColdFSForTrackedItem(coldFS *sim.SimFS, trackedHash ItemKey) diskColdIt
 				if binary.LittleEndian.Uint64(slot[8:16]) != blkEpoch {
 					continue
 				}
-				validBytes := int(binary.LittleEndian.Uint32(slot[92:96]))
+				validBytes := int(binary.LittleEndian.Uint32(slot[100:104]))
 				if validBytes <= 0 || validBytes > coldqueue.SharedSlotPayloadCap {
 					continue
 				}
@@ -759,8 +759,13 @@ func coldHasPopWatermark(cold *coldqueue.ODirectFIFOWheelStore, vshard coldqueue
 	iter := wm.MapRange()
 	for iter.Next() {
 		k := iter.Key()
+		pField := k.FieldByName("ptr")
+		var keyPtr coldqueue.PointerHash
+		for i := range keyPtr {
+			keyPtr[i] = byte(pField.Index(i).Uint())
+		}
 		if k.FieldByName("vshard").Uint() == uint64(vshard) &&
-			k.FieldByName("ptr").Uint() == uint64(ptr) &&
+			keyPtr == ptr &&
 			iter.Value().Uint() > 0 {
 			return true
 		}

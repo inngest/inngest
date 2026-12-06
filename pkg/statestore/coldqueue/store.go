@@ -4,7 +4,7 @@
 //
 // ColdQueueStore is 100% domain-agnostic: it operates on opaque item payloads,
 // opaque constraint-key blobs, opaque 16-byte GroupIDs (ULID timestamps used
-// for O(1) time-range block drops), and 64-bit pointer hashes. All disk I/O
+// for O(1) time-range block drops), and 128-bit pointer hashes. All disk I/O
 // flows through pkg/statestore/sys.FileStore and pkg/statestore/cold.IOPool so
 // deterministic SimFS power-loss, torn-page, and EIO tests run with zero
 // extra goroutines.
@@ -59,8 +59,34 @@ func (k ItemKey) String() string { return hex.EncodeToString(k[:]) }
 // VShardID identifies a logical virtual shard (0..4095) inside a cold store.
 type VShardID uint16
 
-// PointerHash is the 64-bit hash identifying one logical queue pointer/bucket.
-type PointerHash uint64
+// PointerHash is the fixed-size, pointer-free 128-bit hash identifying one
+// logical queue pointer/bucket.
+type PointerHash [16]byte
+
+// PointerHashFromUint64 constructs a PointerHash from a uint64 (big-endian in
+// low 8 bytes) so numeric order matches PointerHash.Compare order. Useful for
+// tests.
+func PointerHashFromUint64(v uint64) PointerHash {
+	var out PointerHash
+	binary.BigEndian.PutUint64(out[8:16], v)
+	return out
+}
+
+// IsZero reports whether p is the all-zero PointerHash.
+func (p PointerHash) IsZero() bool { return p == (PointerHash{}) }
+
+// Compare returns -1 if p < other, 0 if p == other, or +1 if p > other.
+func (p PointerHash) Compare(other PointerHash) int { return bytes.Compare(p[:], other[:]) }
+
+// Less reports whether p sorts strictly before other in canonical byte order.
+func (p PointerHash) Less(other PointerHash) bool { return bytes.Compare(p[:], other[:]) < 0 }
+
+// Hash64 returns a well-distributed 64-bit probe hash of p (for hash-table
+// bucket probing with full 128-bit key equality checks).
+func (p PointerHash) Hash64() uint64 { return xxh3.Hash(p[:]) }
+
+// String returns the lowercase hex encoding of p.
+func (p PointerHash) String() string { return hex.EncodeToString(p[:]) }
 
 // LaneID selects the FIFO priority lane for a pointer's cold backlog.
 type LaneID uint8

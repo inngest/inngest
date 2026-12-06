@@ -33,12 +33,14 @@ const (
 	coldIdxPrefixItem  byte = 'i' // 0x69
 	coldIdxPrefixMeta  byte = 'm' // 0x6D
 
-	coldIdxPrefixLen       = 1 + 16          // 17 B: prefix byte + 16-byte ItemKey or GroupID
-	coldIdxItemKeyLen      = 1 + 16 + 8      // 25 B: 'i' + ItemKey + ^SpillEpoch
-	coldIdxGroupKeyLen     = 1 + 16 + 16 + 8 // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
-	coldIdxItemValFixedLen = 66              // GroupID(16)+PtrHash(8)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
-	coldIdxGroupValLen     = 48              // PtrHash(8)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
-	coldIdxMetaValLen      = 16              // MaxWrittenEpoch(8)+CommittedEpoch(8)
+	coldIdxPrefixLen         = 1 + 16          // 17 B: prefix byte + 16-byte ItemKey or GroupID
+	coldIdxItemKeyLen        = 1 + 16 + 8      // 25 B: 'i' + ItemKey + ^SpillEpoch
+	coldIdxGroupKeyLen       = 1 + 16 + 16 + 8 // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
+	coldIdxItemValFixedLen   = 74              // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
+	coldIdxItemValMutLSNOff  = 48
+	coldIdxGroupValLen       = 56 // PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
+	coldIdxGroupValMutLSNOff = 32
+	coldIdxMetaValLen        = 16 // MaxWrittenEpoch(8)+CommittedEpoch(8)
 
 	coldIdxFlagIsWheel      uint8 = 1 << 0
 	coldIdxFlagColdLocValid uint8 = 1 << 1
@@ -244,7 +246,7 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, er
 	po.Levels[0].BlockSize = coldIdxDataBlockBytes
 	po.Levels[0].IndexBlockSize = coldIdxIndexBlockBytes
 	po.Levels[0].FilterPolicy = bloom.FilterPolicy(coldIdxBloomBitsPerKey)
-	// Values are compact (~66-100 B); leave ValueSeparationPolicy nil so values
+	// Values are compact (~74-108 B); leave ValueSeparationPolicy nil so values
 	// remain inline in sstables.
 
 	db, err := pebble.Open(p.opts.Dir, po)
@@ -382,17 +384,17 @@ func encodeColdIdxItemVal(dst []byte, e *ColdIndexEntry) []byte {
 		dst = dst[:need]
 	}
 	copy(dst[0:16], e.GroupID[:])
-	binary.LittleEndian.PutUint64(dst[16:24], uint64(e.PointerHash))
-	binary.LittleEndian.PutUint64(dst[24:32], uint64(e.AtMS))
-	binary.LittleEndian.PutUint64(dst[32:40], e.EnqueueLSN)
-	binary.LittleEndian.PutUint64(dst[40:48], e.MutLSN)
-	binary.LittleEndian.PutUint32(dst[48:52], e.ColdLoc.BlockID)
-	binary.LittleEndian.PutUint64(dst[52:60], e.ColdLoc.BlockEpoch)
-	binary.LittleEndian.PutUint16(dst[60:62], e.ColdLoc.SlotOrPage)
-	dst[62] = byte(e.ColdLoc.BlockType)
-	dst[63] = encodeColdIdxFlags(e)
-	binary.LittleEndian.PutUint16(dst[64:66], uint16(len(e.ItemID)))
-	copy(dst[66:], e.ItemID)
+	copy(dst[16:32], e.PointerHash[:])
+	binary.LittleEndian.PutUint64(dst[32:40], uint64(e.AtMS))
+	binary.LittleEndian.PutUint64(dst[40:48], e.EnqueueLSN)
+	binary.LittleEndian.PutUint64(dst[48:56], e.MutLSN)
+	binary.LittleEndian.PutUint32(dst[56:60], e.ColdLoc.BlockID)
+	binary.LittleEndian.PutUint64(dst[60:68], e.ColdLoc.BlockEpoch)
+	binary.LittleEndian.PutUint16(dst[68:70], e.ColdLoc.SlotOrPage)
+	dst[70] = byte(e.ColdLoc.BlockType)
+	dst[71] = encodeColdIdxFlags(e)
+	binary.LittleEndian.PutUint16(dst[72:74], uint16(len(e.ItemID)))
+	copy(dst[74:], e.ItemID)
 	return dst
 }
 
@@ -400,23 +402,23 @@ func decodeColdIdxItemVal(itemKey ItemKey, spillEpoch uint64, v []byte) (ColdInd
 	if len(v) < coldIdxItemValFixedLen {
 		return ColdIndexEntry{}, fmt.Errorf("%w: item value length %d", ErrColdIndexCorrupt, len(v))
 	}
-	itemIDLen := int(binary.LittleEndian.Uint16(v[64:66]))
+	itemIDLen := int(binary.LittleEndian.Uint16(v[72:74]))
 	if len(v) != coldIdxItemValFixedLen+itemIDLen {
 		return ColdIndexEntry{}, fmt.Errorf("%w: item value length %d != %d+%d", ErrColdIndexCorrupt, len(v), coldIdxItemValFixedLen, itemIDLen)
 	}
-	flags := v[63]
+	flags := v[71]
 	var e ColdIndexEntry
 	e.ItemIDHash = itemKey
 	copy(e.GroupID[:], v[0:16])
-	e.PointerHash = coldqueue.PointerHash(binary.LittleEndian.Uint64(v[16:24]))
-	e.AtMS = int64(binary.LittleEndian.Uint64(v[24:32]))
-	e.EnqueueLSN = binary.LittleEndian.Uint64(v[32:40])
-	e.MutLSN = binary.LittleEndian.Uint64(v[40:48])
+	copy(e.PointerHash[:], v[16:32])
+	e.AtMS = int64(binary.LittleEndian.Uint64(v[32:40]))
+	e.EnqueueLSN = binary.LittleEndian.Uint64(v[40:48])
+	e.MutLSN = binary.LittleEndian.Uint64(v[48:56])
 	e.ColdLoc = coldqueue.ColdLocHint{
-		BlockID:    binary.LittleEndian.Uint32(v[48:52]),
-		BlockEpoch: binary.LittleEndian.Uint64(v[52:60]),
-		SlotOrPage: binary.LittleEndian.Uint16(v[60:62]),
-		BlockType:  coldqueue.BlockType(v[62]),
+		BlockID:    binary.LittleEndian.Uint32(v[56:60]),
+		BlockEpoch: binary.LittleEndian.Uint64(v[60:68]),
+		SlotOrPage: binary.LittleEndian.Uint16(v[68:70]),
+		BlockType:  coldqueue.BlockType(v[70]),
 		Valid:      (flags & coldIdxFlagColdLocValid) != 0,
 	}
 	e.IsWheel = (flags & coldIdxFlagIsWheel) != 0
@@ -424,40 +426,42 @@ func decodeColdIdxItemVal(itemKey ItemKey, spillEpoch uint64, v []byte) (ColdInd
 	e.SpillEpoch = spillEpoch
 	if itemIDLen > 0 {
 		e.ItemID = make([]byte, itemIDLen)
-		copy(e.ItemID, v[66:])
+		copy(e.ItemID, v[74:])
 	}
 	return e, nil
 }
 
 func encodeColdIdxGroupVal(dst *[coldIdxGroupValLen]byte, e *ColdIndexEntry) {
-	binary.LittleEndian.PutUint64(dst[0:8], uint64(e.PointerHash))
-	binary.LittleEndian.PutUint64(dst[8:16], uint64(e.AtMS))
-	binary.LittleEndian.PutUint64(dst[16:24], e.EnqueueLSN)
-	binary.LittleEndian.PutUint64(dst[24:32], e.MutLSN)
-	binary.LittleEndian.PutUint32(dst[32:36], e.ColdLoc.BlockID)
-	binary.LittleEndian.PutUint64(dst[36:44], e.ColdLoc.BlockEpoch)
-	binary.LittleEndian.PutUint16(dst[44:46], e.ColdLoc.SlotOrPage)
-	dst[46] = byte(e.ColdLoc.BlockType)
-	dst[47] = encodeColdIdxFlags(e)
+	copy(dst[0:16], e.PointerHash[:])
+	binary.LittleEndian.PutUint64(dst[16:24], uint64(e.AtMS))
+	binary.LittleEndian.PutUint64(dst[24:32], e.EnqueueLSN)
+	binary.LittleEndian.PutUint64(dst[32:40], e.MutLSN)
+	binary.LittleEndian.PutUint32(dst[40:44], e.ColdLoc.BlockID)
+	binary.LittleEndian.PutUint64(dst[44:52], e.ColdLoc.BlockEpoch)
+	binary.LittleEndian.PutUint16(dst[52:54], e.ColdLoc.SlotOrPage)
+	dst[54] = byte(e.ColdLoc.BlockType)
+	dst[55] = encodeColdIdxFlags(e)
 }
 
 func decodeColdIdxGroupVal(groupID [16]byte, itemKey ItemKey, spillEpoch uint64, v []byte) (ColdIndexEntry, error) {
 	if len(v) != coldIdxGroupValLen {
 		return ColdIndexEntry{}, fmt.Errorf("%w: group value length %d", ErrColdIndexCorrupt, len(v))
 	}
-	flags := v[47]
+	flags := v[55]
+	var ptrHash coldqueue.PointerHash
+	copy(ptrHash[:], v[0:16])
 	return ColdIndexEntry{
 		ItemIDHash:  itemKey,
 		GroupID:     groupID,
-		PointerHash: coldqueue.PointerHash(binary.LittleEndian.Uint64(v[0:8])),
-		AtMS:        int64(binary.LittleEndian.Uint64(v[8:16])),
-		EnqueueLSN:  binary.LittleEndian.Uint64(v[16:24]),
-		MutLSN:      binary.LittleEndian.Uint64(v[24:32]),
+		PointerHash: ptrHash,
+		AtMS:        int64(binary.LittleEndian.Uint64(v[16:24])),
+		EnqueueLSN:  binary.LittleEndian.Uint64(v[24:32]),
+		MutLSN:      binary.LittleEndian.Uint64(v[32:40]),
 		ColdLoc: coldqueue.ColdLocHint{
-			BlockID:    binary.LittleEndian.Uint32(v[32:36]),
-			BlockEpoch: binary.LittleEndian.Uint64(v[36:44]),
-			SlotOrPage: binary.LittleEndian.Uint16(v[44:46]),
-			BlockType:  coldqueue.BlockType(v[46]),
+			BlockID:    binary.LittleEndian.Uint32(v[40:44]),
+			BlockEpoch: binary.LittleEndian.Uint64(v[44:52]),
+			SlotOrPage: binary.LittleEndian.Uint16(v[52:54]),
+			BlockType:  coldqueue.BlockType(v[54]),
 			Valid:      (flags & coldIdxFlagColdLocValid) != 0,
 		},
 		IsWheel:    (flags & coldIdxFlagIsWheel) != 0,
@@ -650,7 +654,7 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 						iterErr = fmt.Errorf("%w: item value length %d", ErrColdIndexCorrupt, len(val))
 						break
 					}
-					if binary.LittleEndian.Uint64(val[40:48]) > k.MaxMutLSN {
+					if binary.LittleEndian.Uint64(val[coldIdxItemValMutLSNOff:coldIdxItemValMutLSNOff+8]) > k.MaxMutLSN {
 						continue
 					}
 				}
@@ -689,7 +693,7 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 						iterErr = fmt.Errorf("%w: group value length %d", ErrColdIndexCorrupt, len(val))
 						break
 					}
-					if binary.LittleEndian.Uint64(val[24:32]) > k.MaxMutLSN {
+					if binary.LittleEndian.Uint64(val[coldIdxGroupValMutLSNOff:coldIdxGroupValMutLSNOff+8]) > k.MaxMutLSN {
 						continue
 					}
 				}

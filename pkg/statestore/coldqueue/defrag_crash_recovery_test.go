@@ -19,7 +19,7 @@ type defragCrashFixture struct {
 	s   *ODirectFIFOWheelStore
 }
 
-const defragCrashPtr PointerHash = 1
+var defragCrashPtr = PointerHashFromUint64(1)
 
 func newDefragCrashFixture(t *testing.T, seed uint64, segSizes []int) (*defragCrashFixture, []ColdItem) {
 	t.Helper()
@@ -58,7 +58,7 @@ func newDefragCrashFixture(t *testing.T, seed uint64, segSizes []int) (*defragCr
 	fillers := SharedSlotsPerBlock - len(segSizes)
 	for p := 0; p < fillers; p++ {
 		id++
-		ptr := PointerHash(1000 + p)
+		ptr := PointerHashFromUint64(uint64(1000 + p))
 		it := makeTestItem(id, ptr, now+int64(id), now, id, 512)
 		if _, err := s.AppendFIFO(1, ptr, LaneNormal, false, []ColdItem{it}); err != nil {
 			t.Fatalf("AppendFIFO filler: %v", err)
@@ -68,7 +68,7 @@ func newDefragCrashFixture(t *testing.T, seed uint64, segSizes []int) (*defragCr
 		}
 	}
 	for p := 0; p < fillers-2; p++ {
-		if _, err := s.DropPointerFIFO(1, PointerHash(1000+p), math.MaxUint64); err != nil {
+		if _, err := s.DropPointerFIFO(1, PointerHashFromUint64(uint64(1000+p)), math.MaxUint64); err != nil {
 			t.Fatalf("DropPointerFIFO: %v", err)
 		}
 	}

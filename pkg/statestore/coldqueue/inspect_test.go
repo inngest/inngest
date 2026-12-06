@@ -20,9 +20,9 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 
 		var normalItems []ColdItem
 		for i := 0; i < 8; i++ {
-			normalItems = append(normalItems, makeTestItem(uint64(i+1), 10, now+int64(i*10), now, uint64(i+1), 200))
+			normalItems = append(normalItems, makeTestItem(uint64(i+1), PointerHashFromUint64(10), now+int64(i*10), now, uint64(i+1), 200))
 		}
-		hints, err := s.AppendFIFO(1, 10, LaneNormal, false, normalItems)
+		hints, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, normalItems)
 		if err != nil {
 			t.Fatalf("AppendFIFO normal: %v", err)
 		}
@@ -34,29 +34,29 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 
 		var prioItems []ColdItem
 		for i := 0; i < 5; i++ {
-			prioItems = append(prioItems, makeTestItem(uint64(100+i), 10, now+int64((5-i)*10), now, uint64(100+i), 200))
+			prioItems = append(prioItems, makeTestItem(uint64(100+i), PointerHashFromUint64(10), now+int64((5-i)*10), now, uint64(100+i), 200))
 		}
-		prioHints, err := s.AppendFIFO(1, 10, LanePriority, false, prioItems)
+		prioHints, err := s.AppendFIFO(1, PointerHashFromUint64(10), LanePriority, false, prioItems)
 		if err != nil {
 			t.Fatalf("AppendFIFO priority: %v", err)
 		}
 
 		// Lookup every RAM-staged item across both lanes via fallback (exact LSN and LSN=0).
 		for i, want := range normalItems {
-			got, ok, err := s.ReadItemAt(ctx, 1, 10, want.ItemIDHash, want.EnqueueLSN, 0, 0, hints[i])
+			got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(10), want.ItemIDHash, want.EnqueueLSN, 0, 0, hints[i])
 			if err != nil || !ok {
 				t.Fatalf("ReadItemAt normal[%d]: ok=%v err=%v", i, ok, err)
 			}
 			assertItemsEqual(t, got, want)
 
-			gotZeroLSN, ok, err := s.ReadItemAt(ctx, 1, 10, want.ItemIDHash, 0, 0, 0, ColdLocHint{})
+			gotZeroLSN, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(10), want.ItemIDHash, 0, 0, 0, ColdLocHint{})
 			if err != nil || !ok {
 				t.Fatalf("ReadItemAt normal[%d] lsn=0: ok=%v err=%v", i, ok, err)
 			}
 			assertItemsEqual(t, gotZeroLSN, want)
 		}
 		for i, want := range prioItems {
-			got, ok, err := s.ReadItemAt(ctx, 1, 10, want.ItemIDHash, want.EnqueueLSN, 0, 0, prioHints[i])
+			got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(10), want.ItemIDHash, want.EnqueueLSN, 0, 0, prioHints[i])
 			if err != nil || !ok {
 				t.Fatalf("ReadItemAt prio[%d]: ok=%v err=%v", i, ok, err)
 			}
@@ -64,25 +64,25 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 
 		// Wrong LSN or unknown hash returns found=false.
-		if _, ok, err := s.ReadItemAt(ctx, 1, 10, normalItems[0].ItemIDHash, 999999, 0, 0, ColdLocHint{}); err != nil || ok {
+		if _, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(10), normalItems[0].ItemIDHash, 999999, 0, 0, ColdLocHint{}); err != nil || ok {
 			t.Fatalf("wrong LSN: got ok=%v err=%v, want false, nil", ok, err)
 		}
-		if _, ok, err := s.ReadItemAt(ctx, 1, 10, ItemKeyFromUint64(0xdeadbeef), 0, 0, 0, ColdLocHint{}); err != nil || ok {
+		if _, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(10), ItemKeyFromUint64(0xdeadbeef), 0, 0, 0, ColdLocHint{}); err != nil || ok {
 			t.Fatalf("unknown hash: got ok=%v err=%v, want false, nil", ok, err)
 		}
 
 		// Partially pop 3 normal items; consumed items must return found=false while remaining stay readable.
 		var popped []ColdItem
-		if _, err := s.PopFIFO(ctx, 1, 10, LaneNormal, 3, 0, nil, &popped); err != nil {
+		if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(10), LaneNormal, 3, 0, nil, &popped); err != nil {
 			t.Fatalf("PopFIFO: %v", err)
 		}
 		for i := 0; i < 3; i++ {
-			if _, ok, err := s.ReadItemAt(ctx, 1, 10, normalItems[i].ItemIDHash, normalItems[i].EnqueueLSN, 0, 0, ColdLocHint{}); err != nil || ok {
+			if _, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(10), normalItems[i].ItemIDHash, normalItems[i].EnqueueLSN, 0, 0, ColdLocHint{}); err != nil || ok {
 				t.Fatalf("consumed item %d: got ok=%v err=%v, want false, nil", i, ok, err)
 			}
 		}
 		for i := 3; i < len(normalItems); i++ {
-			got, ok, err := s.ReadItemAt(ctx, 1, 10, normalItems[i].ItemIDHash, normalItems[i].EnqueueLSN, 0, 0, ColdLocHint{})
+			got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(10), normalItems[i].ItemIDHash, normalItems[i].EnqueueLSN, 0, 0, ColdLocHint{})
 			if err != nil || !ok {
 				t.Fatalf("remaining item %d: ok=%v err=%v", i, ok, err)
 			}
@@ -106,7 +106,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		var all []tracked
 		lsn := uint64(1)
 		for p := 0; p < SharedSlotsPerBlock; p++ {
-			ptr := PointerHash(1000 + p)
+			ptr := PointerHashFromUint64(uint64(1000 + p))
 			// Use a 40 KiB item + 30 KiB item so the first flushes to a 0x11 slot during AppendFIFO
 			// (getting a valid 0x11 hint) and the second stays in RAM staging until FlushUpTo.
 			it1 := makeTestItem(lsn, ptr, now+int64(lsn), now, lsn, 40*1024)
@@ -168,7 +168,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		})
 		ctx := context.Background()
 		now := clk.NowMS()
-		const ptr PointerHash = 200
+		var ptr = PointerHashFromUint64(200)
 
 		// Push initial Tier-1 batch to exceed PromoteThresholdBytes, then open a 0x10 dedicated RAM buffer.
 		seed := makeTestItem(1, ptr, now+1, now, 1, 20*1024)
@@ -266,7 +266,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		})
 		ctx := context.Background()
 		now := clk.NowMS()
-		const ptr PointerHash = 300
+		var ptr = PointerHashFromUint64(300)
 
 		// Append out-of-order LanePriority items > SharedSlotPayloadCap so a 0x10 block opens immediately.
 		items := []ColdItem{
@@ -285,8 +285,8 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 
 		// Force LRU eviction (seal to disk) by opening a dedicated block for another pointer.
-		other := makeTestItem(99, 301, now+10, now, 99, 70*1024)
-		if _, err := s.AppendFIFO(1, 301, LaneNormal, false, []ColdItem{other}); err != nil {
+		other := makeTestItem(99, PointerHashFromUint64(301), now+10, now, 99, 70*1024)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(301), LaneNormal, false, []ColdItem{other}); err != nil {
 			t.Fatalf("AppendFIFO evictor: %v", err)
 		}
 
@@ -336,7 +336,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		now := clk.NowMS()
 
 		// 1. Small wheel item stays in Tier-1 wheel RAM staging slab (!hint.Valid).
-		stagedItem := makeTestItem(1, 501, now+120_000, now, 1, 512)
+		stagedItem := makeTestItem(1, PointerHashFromUint64(501), now+120_000, now, 1, 512)
 		stagedHints, err := s.PutFuture(1, []ColdItem{stagedItem})
 		if err != nil {
 			t.Fatalf("PutFuture staged: %v", err)
@@ -344,15 +344,15 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		if stagedHints[0].Valid {
 			t.Fatalf("expected invalid hint for RAM-staged wheel item, got %+v", stagedHints[0])
 		}
-		got, ok, err := s.ReadItemAt(ctx, 1, 501, stagedItem.ItemIDHash, stagedItem.EnqueueLSN, 0, 0, stagedHints[0])
+		got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(501), stagedItem.ItemIDHash, stagedItem.EnqueueLSN, 0, 0, stagedHints[0])
 		if err != nil || !ok {
 			t.Fatalf("ReadItemAt wheel RAM staging: ok=%v err=%v", ok, err)
 		}
 		assertItemsEqual(t, got, stagedItem)
 
 		// 2. Large wheel items (> SharedSlotPayloadCap) open a dedicated 0x12 wheel block in RAM.
-		w1 := makeTestItem(2, 502, now+2*3600_000, now, 2, 70*1024)
-		w2 := makeTestItem(3, 502, now+2*3600_000+500, now, 3, 70*1024)
+		w1 := makeTestItem(2, PointerHashFromUint64(502), now+2*3600_000, now, 2, 70*1024)
+		w2 := makeTestItem(3, PointerHashFromUint64(502), now+2*3600_000+500, now, 3, 70*1024)
 		whints, err := s.PutFuture(1, []ColdItem{w1, w2})
 		if err != nil {
 			t.Fatalf("PutFuture 0x12: %v", err)
@@ -363,7 +363,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 
 		// Read from open RAM 0x12 wheel block.
 		for i, want := range []ColdItem{w1, w2} {
-			got, ok, err := s.ReadItemAt(ctx, 1, 502, want.ItemIDHash, want.EnqueueLSN, 0, 0, whints[i])
+			got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(502), want.ItemIDHash, want.EnqueueLSN, 0, 0, whints[i])
 			if err != nil || !ok {
 				t.Fatalf("ReadItemAt wheel RAM 0x12[%d]: ok=%v err=%v", i, ok, err)
 			}
@@ -374,7 +374,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		if err := s.FlushUpTo(ctx, 1, 3); err != nil {
 			t.Fatalf("FlushUpTo 0x12: %v", err)
 		}
-		w3 := makeTestItem(4, 502, now+2*3600_000+900, now, 4, 70*1024)
+		w3 := makeTestItem(4, PointerHashFromUint64(502), now+2*3600_000+900, now, 4, 70*1024)
 		whints3, err := s.PutFuture(1, []ColdItem{w3})
 		if err != nil {
 			t.Fatalf("PutFuture w3: %v", err)
@@ -383,7 +383,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			item ColdItem
 			hint ColdLocHint
 		}{{w1, whints[0]}, {w2, whints[1]}, {w3, whints3[0]}} {
-			got, ok, err := s.ReadItemAt(ctx, 1, 502, tc.item.ItemIDHash, tc.item.EnqueueLSN, 0, 0, tc.hint)
+			got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(502), tc.item.ItemIDHash, tc.item.EnqueueLSN, 0, 0, tc.hint)
 			if err != nil || !ok {
 				t.Fatalf("ReadItemAt partially-flushed 0x12: ok=%v err=%v", ok, err)
 			}
@@ -391,7 +391,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 
 		// Force LRU eviction of the 0x12 wheel block to seal it on disk by opening another 0x12 bucket.
-		evictor := makeTestItem(5, 503, now+48*3600_000, now, 5, 70*1024)
+		evictor := makeTestItem(5, PointerHashFromUint64(503), now+48*3600_000, now, 5, 70*1024)
 		if _, err := s.PutFuture(1, []ColdItem{evictor}); err != nil {
 			t.Fatalf("PutFuture evictor: %v", err)
 		}
@@ -409,13 +409,13 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			item ColdItem
 			hint ColdLocHint
 		}{{w1, whints[0]}, {w2, whints[1]}, {w3, whints3[0]}} {
-			got, ok, err := s.ReadItemAt(ctx, 1, 502, tc.item.ItemIDHash, tc.item.EnqueueLSN, 0, 0, tc.hint)
+			got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(502), tc.item.ItemIDHash, tc.item.EnqueueLSN, 0, 0, tc.hint)
 			if err != nil || !ok {
 				t.Fatalf("ReadItemAt sealed disk 0x12: ok=%v err=%v", ok, err)
 			}
 			assertItemsEqual(t, got, tc.item)
 
-			gotFB, ok, err := s.ReadItemAt(ctx, 1, 502, tc.item.ItemIDHash, tc.item.EnqueueLSN, 0, 0, ColdLocHint{})
+			gotFB, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(502), tc.item.ItemIDHash, tc.item.EnqueueLSN, 0, 0, ColdLocHint{})
 			if err != nil || !ok {
 				t.Fatalf("ReadItemAt sealed disk 0x12 fallback: ok=%v err=%v", ok, err)
 			}
@@ -430,7 +430,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		})
 		ctx := context.Background()
 		now := clk.NowMS()
-		const ptr PointerHash = 600
+		var ptr = PointerHashFromUint64(600)
 
 		// Create a sealed 0x10 dedicated block with 20 items.
 		var items []ColdItem
@@ -445,8 +445,8 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		origEpoch := hints[0].BlockEpoch
 
 		// Seal origBlockID to disk by opening a dedicated block for pointer 601.
-		evictor := makeTestItem(500, 601, now+500, now, 500, 70*1024)
-		if _, err := s.AppendFIFO(1, 601, LaneNormal, false, []ColdItem{evictor}); err != nil {
+		evictor := makeTestItem(500, PointerHashFromUint64(601), now+500, now, 500, 70*1024)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(601), LaneNormal, false, []ColdItem{evictor}); err != nil {
 			t.Fatalf("AppendFIFO evictor: %v", err)
 		}
 
@@ -476,8 +476,8 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 
 		// Reuse origBlockID by allocating a new dedicated block for an unrelated pointer 602.
-		reusedItem := makeTestItem(700, 602, now+700, now, 700, 70*1024)
-		reusedHints, err := s.AppendFIFO(1, 602, LaneNormal, false, []ColdItem{reusedItem})
+		reusedItem := makeTestItem(700, PointerHashFromUint64(602), now+700, now, 700, 70*1024)
+		reusedHints, err := s.AppendFIFO(1, PointerHashFromUint64(602), LaneNormal, false, []ColdItem{reusedItem})
 		if err != nil {
 			t.Fatalf("AppendFIFO reuse: %v", err)
 		}
@@ -526,7 +526,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		var droppedHint ColdLocHint
 		lsn := uint64(1)
 		for p := 0; p < SharedSlotsPerBlock; p++ {
-			ptr := PointerHash(2000 + p)
+			ptr := PointerHashFromUint64(uint64(2000 + p))
 			it1 := makeTestItem(lsn, ptr, now+int64(lsn), now, lsn, 40*1024)
 			lsn++
 			it2 := makeTestItem(lsn, ptr, now+int64(lsn), now, lsn, 30*1024)
@@ -546,7 +546,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 		// Drop pointers 1..61 so only slot 0 survives in the sealed 0x11 block.
 		for p := 1; p < SharedSlotsPerBlock; p++ {
-			if _, err := s.DropPointerFIFO(1, PointerHash(2000+p), 0); err != nil {
+			if _, err := s.DropPointerFIFO(1, PointerHashFromUint64(uint64(2000+p)), 0); err != nil {
 				t.Fatalf("DropPointerFIFO %d: %v", p, err)
 			}
 		}
@@ -561,14 +561,14 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 
 		// Stale 0x11 hint for survivor falls back cleanly and finds it in the compacted 0x11 block!
-		got, ok, err := s.ReadItemAt(ctx, 1, 2000, survivor.ItemIDHash, survivor.EnqueueLSN, 0, 0, survivorHint)
+		got, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(2000), survivor.ItemIDHash, survivor.EnqueueLSN, 0, 0, survivorHint)
 		if err != nil || !ok {
 			t.Fatalf("survivor after 0x11 defrag: ok=%v err=%v", ok, err)
 		}
 		assertItemsEqual(t, got, survivor)
 
 		// Stale 0x11 hint for dropped item returns found=false.
-		if _, ok, err := s.ReadItemAt(ctx, 1, 2001, droppedItem.ItemIDHash, droppedItem.EnqueueLSN, 0, 0, droppedHint); err != nil || ok {
+		if _, ok, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(2001), droppedItem.ItemIDHash, droppedItem.EnqueueLSN, 0, 0, droppedHint); err != nil || ok {
 			t.Fatalf("dropped item after 0x11 defrag: got ok=%v err=%v, want false, nil", ok, err)
 		}
 	})
@@ -581,8 +581,8 @@ func TestPeekFIFOLaneNormalAcrossAllTiers(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptrA PointerHash = 77
-	const ptrB PointerHash = 78
+	var ptrA = PointerHashFromUint64(77)
+	var ptrB = PointerHashFromUint64(78)
 
 	var expected []ColdItem
 	lsn := uint64(1)
@@ -747,8 +747,8 @@ func TestPeekFIFOLanePriorityAcrossAllTiers(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 88
-	const evictorPtr PointerHash = 89
+	var ptr = PointerHashFromUint64(88)
+	var evictorPtr = PointerHashFromUint64(89)
 
 	// Build deliberately out-of-order AtMS items (including tied AtMS across tiers!)
 	// across disk 0x11 + sealed disk 0x10 + open RAM staging + open RAM dedicated.
@@ -877,7 +877,7 @@ func TestPeekFIFONonDestructiveAndConservation(t *testing.T) {
 			})
 			ctx := context.Background()
 			now := clk.NowMS()
-			const ptr PointerHash = 44
+			var ptr = PointerHashFromUint64(44)
 
 			var all []ColdItem
 			// Wave 1: flushed disk 0x11
@@ -1004,7 +1004,7 @@ func TestPeekFIFOReentrancyInsideIsCanceled(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 55
+	var ptr = PointerHashFromUint64(55)
 
 	// Populate disk 0x11 + sealed disk 0x10 + RAM staging so isCanceled fires across all tiers.
 	var batch1 []ColdItem
@@ -1026,7 +1026,7 @@ func TestPeekFIFOReentrancyInsideIsCanceled(t *testing.T) {
 		t.Fatalf("AppendFIFO batch2: %v", err)
 	}
 	// Evict ptr's 0x10 to disk and take the dedicated slot on ptr=56.
-	if _, err := s.AppendFIFO(1, 56, LaneNormal, false, []ColdItem{makeTestItem(99, 56, now+99, now, 99, 70*1024)}); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(56), LaneNormal, false, []ColdItem{makeTestItem(99, PointerHashFromUint64(56), now+99, now, 99, 70*1024)}); err != nil {
 		t.Fatalf("AppendFIFO evictor: %v", err)
 	}
 	// Add RAM staging items on ptr.
@@ -1102,23 +1102,23 @@ func TestInspectionErrorHandling(t *testing.T) {
 	now := clk.NowMS()
 	ctx := context.Background()
 
-	it := makeTestItem(1, 1, now+1, now, 1, 256)
-	if _, err := s.AppendFIFO(1, 1, LaneNormal, false, []ColdItem{it}); err != nil {
+	it := makeTestItem(1, PointerHashFromUint64(1), now+1, now, 1, 256)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{it}); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
 
 	// Invalid lane on PeekFIFO.
-	if _, err := s.PeekFIFO(ctx, 1, 1, LaneID(99), 0, 0, 10, nil); !errors.Is(err, ErrInvalidArg) {
+	if _, err := s.PeekFIFO(ctx, 1, PointerHashFromUint64(1), LaneID(99), 0, 0, 10, nil); !errors.Is(err, ErrInvalidArg) {
 		t.Fatalf("invalid lane: got %v, want ErrInvalidArg", err)
 	}
 
 	// Canceled context.
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, _, err := s.ReadItemAt(cctx, 1, 1, it.ItemIDHash, it.EnqueueLSN, 0, 0, ColdLocHint{}); !errors.Is(err, context.Canceled) {
+	if _, _, err := s.ReadItemAt(cctx, 1, PointerHashFromUint64(1), it.ItemIDHash, it.EnqueueLSN, 0, 0, ColdLocHint{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ReadItemAt canceled ctx: got %v, want context.Canceled", err)
 	}
-	if _, err := s.PeekFIFO(cctx, 1, 1, LaneNormal, 0, 0, 10, nil); !errors.Is(err, context.Canceled) {
+	if _, err := s.PeekFIFO(cctx, 1, PointerHashFromUint64(1), LaneNormal, 0, 0, 10, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("PeekFIFO canceled ctx: got %v, want context.Canceled", err)
 	}
 
@@ -1126,13 +1126,13 @@ func TestInspectionErrorHandling(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, _, err := s.ReadItemAt(ctx, 1, 1, it.ItemIDHash, it.EnqueueLSN, 0, 0, ColdLocHint{}); !errors.Is(err, ErrStoreClosed) {
+	if _, _, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(1), it.ItemIDHash, it.EnqueueLSN, 0, 0, ColdLocHint{}); !errors.Is(err, ErrStoreClosed) {
 		t.Fatalf("ReadItemAt closed: got %v, want ErrStoreClosed", err)
 	}
-	if _, err := s.PeekFIFO(ctx, 1, 1, LaneNormal, 0, 0, 10, nil); !errors.Is(err, ErrStoreClosed) {
+	if _, err := s.PeekFIFO(ctx, 1, PointerHashFromUint64(1), LaneNormal, 0, 0, 10, nil); !errors.Is(err, ErrStoreClosed) {
 		t.Fatalf("PeekFIFO closed: got %v, want ErrStoreClosed", err)
 	}
-	if _, _, _, err := s.EstimatePositionFIFO(ctx, 1, 1, it.ItemIDHash, it.EnqueueLSN, ColdLocHint{}, nil); !errors.Is(err, ErrStoreClosed) {
+	if _, _, _, err := s.EstimatePositionFIFO(ctx, 1, PointerHashFromUint64(1), it.ItemIDHash, it.EnqueueLSN, ColdLocHint{}, nil); !errors.Is(err, ErrStoreClosed) {
 		t.Fatalf("EstimatePositionFIFO closed: got %v, want ErrStoreClosed", err)
 	}
 }
@@ -1144,8 +1144,8 @@ func TestEstimatePositionFIFO_MultiSegmentAndMinimalIO(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptrA PointerHash = 900
-	const ptrB PointerHash = 901
+	var ptrA = PointerHashFromUint64(900)
+	var ptrB = PointerHashFromUint64(901)
 
 	type tracked struct {
 		item ColdItem
@@ -1334,8 +1334,8 @@ func TestEstimatePositionFIFO_LanePriorityGlobalAtMSOrdering(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 910
-	const evictorPtr PointerHash = 911
+	var ptr = PointerHashFromUint64(910)
+	var evictorPtr = PointerHashFromUint64(911)
 
 	type tracked struct {
 		item ColdItem
@@ -1519,7 +1519,7 @@ func TestReadItemAt_FallbackAfterAdvanceWheelPartialPromotion(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 920
+	var ptr = PointerHashFromUint64(920)
 
 	// Align to an L1 1-minute bucket strictly beyond the 60s L0 horizon.
 	bucketStartMS := (now/60_000 + 2) * 60_000
@@ -1592,7 +1592,7 @@ func TestReadItemAtAndEstimatePosition_StaleCopyShadowing(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 930
+	var ptr = PointerHashFromUint64(930)
 	const targetID uint64 = 7777
 	const targetEnqLSN uint64 = 10
 
@@ -1624,8 +1624,8 @@ func TestReadItemAtAndEstimatePosition_StaleCopyShadowing(t *testing.T) {
 		t.Fatalf("AppendFIFO seg1: %v", err)
 	}
 	// Evict ptr's 0x10 block to disk.
-	ev := makeTestItem(999, 931, now+999, now, 999, 70*1024)
-	if _, err := s.AppendFIFO(1, 931, LaneNormal, false, []ColdItem{ev}); err != nil {
+	ev := makeTestItem(999, PointerHashFromUint64(931), now+999, now, 999, 70*1024)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(931), LaneNormal, false, []ColdItem{ev}); err != nil {
 		t.Fatalf("AppendFIFO evictor: %v", err)
 	}
 
@@ -1683,17 +1683,17 @@ func TestReadItemAtAndEstimatePosition_StaleCopyShadowing(t *testing.T) {
 	// 3. Also verify wheel fallback prefers highest effectiveItemLSN across wheel buckets!
 	const wheelID uint64 = 8888
 	const wheelEnqLSN uint64 = 50
-	wStale := makeTestItem(wheelID, 935, now+180_000, now, wheelEnqLSN, 512)
+	wStale := makeTestItem(wheelID, PointerHashFromUint64(935), now+180_000, now, wheelEnqLSN, 512)
 	wStale.LastMutLSN = 50
 	wStale.Payload = []byte("wheel-stale")
-	wFresh := makeTestItem(wheelID, 935, now+3*3600_000, now, wheelEnqLSN, 512)
+	wFresh := makeTestItem(wheelID, PointerHashFromUint64(935), now+3*3600_000, now, wheelEnqLSN, 512)
 	wFresh.LastMutLSN = 75
 	wFresh.Payload = []byte("wheel-fresh")
 	wheelHash := wFresh.ItemIDHash
 	if _, err := s.PutFuture(1, []ColdItem{wStale, wFresh}); err != nil {
 		t.Fatalf("PutFuture wheel copies: %v", err)
 	}
-	gotW, okW, err := s.ReadItemAt(ctx, 1, 935, wheelHash, wheelEnqLSN, 0, 0, ColdLocHint{})
+	gotW, okW, err := s.ReadItemAt(ctx, 1, PointerHashFromUint64(935), wheelHash, wheelEnqLSN, 0, 0, ColdLocHint{})
 	if err != nil || !okW {
 		t.Fatalf("ReadItemAt wheel fallback: ok=%v err=%v", okW, err)
 	}
@@ -1711,7 +1711,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		})
 		ctx := context.Background()
 		now := clk.NowMS()
-		const ptr PointerHash = 940
+		var ptr = PointerHashFromUint64(940)
 
 		// Create a sealed 0x10 block with 20 items; cancel 19 so DefragStepItems compacts
 		// survivor items[19] into a new block preserving exact SeqNum.
@@ -1723,7 +1723,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
 		// Seal ptr's 0x10 block via evictor.
-		if _, err := s.AppendFIFO(1, 941, LaneNormal, false, []ColdItem{makeTestItem(500, 941, now+500, now, 500, 70*1024)}); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(941), LaneNormal, false, []ColdItem{makeTestItem(500, PointerHashFromUint64(941), now+500, now, 500, 70*1024)}); err != nil {
 			t.Fatalf("AppendFIFO evictor: %v", err)
 		}
 
@@ -1776,7 +1776,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		})
 		ctx := context.Background()
 		now := clk.NowMS()
-		const ptr PointerHash = 950
+		var ptr = PointerHashFromUint64(950)
 
 		// Create 4 sealed 0x10 segments on ptr, each with 19 canceled + 1 live survivor.
 		const numSegs = 4
@@ -1806,9 +1806,9 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 			}
 			origBlocks = append(origBlocks, origBlock{id: hints[0].BlockID, epoch: hints[0].BlockEpoch})
 			// Evict to seal this 0x10 block so the next segment allocates a fresh 0x10 block.
-			ev := makeTestItem(lsn, PointerHash(960+segIdx), now+int64(lsn), now, lsn, 70*1024)
+			ev := makeTestItem(lsn, PointerHashFromUint64(uint64(960+segIdx)), now+int64(lsn), now, lsn, 70*1024)
 			lsn++
-			if _, err := s.AppendFIFO(1, PointerHash(960+segIdx), LaneNormal, false, []ColdItem{ev}); err != nil {
+			if _, err := s.AppendFIFO(1, PointerHashFromUint64(uint64(960+segIdx)), LaneNormal, false, []ColdItem{ev}); err != nil {
 				t.Fatalf("AppendFIFO evictor %d: %v", segIdx, err)
 			}
 		}
@@ -1929,7 +1929,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 func TestPeekFIFO_LargeMaxItemsNoOOMAndNilCtx(t *testing.T) {
 	s, _, clk := openTestStore(t, 706, nil)
 	now := clk.NowMS()
-	const ptr PointerHash = 970
+	var ptr = PointerHashFromUint64(970)
 
 	normItems := []ColdItem{
 		makeTestItem(1, ptr, now+10, now, 1, 256),
@@ -1985,7 +1985,7 @@ func TestReadItemAt_NewerWheelCopyBeatsStaleFIFOCopy(t *testing.T) {
 	s, _, clk := openTestStore(t, 707, nil)
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 980
+	var ptr = PointerHashFromUint64(980)
 	const itemID uint64 = 4242
 
 	// Put (H, EnqueueLSN=10, LastMutLSN=10, Payload="v1") in cold FIFO and flush to 0x11 on disk.
@@ -2079,7 +2079,7 @@ func TestReadItemAt_NewerWheelCopyBeatsStaleFIFOCopy(t *testing.T) {
 
 func TestReadItemAt_WheelFallbackCascadeOrder(t *testing.T) {
 	ctx := context.Background()
-	const ptr PointerHash = 985
+	var ptr = PointerHashFromUint64(985)
 
 	// Run multiple rounds of concurrent L2 -> L1 -> L0 cascades while readers
 	// continuously hammer ReadItemAt with both !hint.Valid and stale BlockType==0 hints.
@@ -2219,7 +2219,7 @@ func TestPeekFIFO_PriorityShrinksDiscardedTail(t *testing.T) {
 		s, _, clk := openTestStore(t, 709, nil)
 		ctx := context.Background()
 		now := clk.NowMS()
-		const ptr PointerHash = 990
+		var ptr = PointerHashFromUint64(990)
 
 		// 100 items in a single staging slab -> cap(out) <= 256, so tail must be
 		// explicitly cleared by clear(out[maxItems:]) without pinning payloads.
@@ -2255,7 +2255,7 @@ func TestPeekFIFO_PriorityShrinksDiscardedTail(t *testing.T) {
 		s, _, clk := openTestStore(t, 710, nil)
 		ctx := context.Background()
 		now := clk.NowMS()
-		const ptr PointerHash = 991
+		var ptr = PointerHashFromUint64(991)
 
 		// 400 small items fit in a single 64 KiB staging slab, growing out's
 		// capacity > 256 before trimming down to maxItems=8 -> must shrink.
@@ -2321,7 +2321,7 @@ func openDeepPointer(t *testing.T, seed uint64, ptr PointerHash) (*ODirectFIFOWh
 const oneWindowBytes = 64 * PageSize
 
 func TestReadItemAtWithDedicatedHintReadsOneWindow(t *testing.T) {
-	const ptr PointerHash = 4242
+	var ptr = PointerHashFromUint64(4242)
 	s, items, hints := openDeepPointer(t, 811, ptr)
 	ctx := context.Background()
 
@@ -2355,7 +2355,7 @@ func TestReadItemAtWithDedicatedHintReadsOneWindow(t *testing.T) {
 }
 
 func TestPeekFIFOReadsFromTheReadCursor(t *testing.T) {
-	const ptr PointerHash = 4243
+	var ptr = PointerHashFromUint64(4243)
 	s, items, _ := openDeepPointer(t, 812, ptr)
 	ctx := context.Background()
 
@@ -2381,7 +2381,7 @@ func TestPeekFIFOReadsFromTheReadCursor(t *testing.T) {
 }
 
 func TestReadItemAtWithoutHintStopsAtTheCurrentCopy(t *testing.T) {
-	const ptr PointerHash = 4244
+	var ptr = PointerHashFromUint64(4244)
 	s, items, _ := openDeepPointer(t, 813, ptr)
 	ctx := context.Background()
 
@@ -2436,12 +2436,12 @@ func TestReadItemAtSkipsTheWheelWhenTheFIFOCopyIsCurrent(t *testing.T) {
 	s, _, clk := openTestStore(t, 814, nil)
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 5151
+	var ptr = PointerHashFromUint64(5151)
 
 	// 3,000 far-future items of other pointers fill the cold wheel on disk.
 	var fut []ColdItem
 	for i := uint64(0); i < 3000; i++ {
-		fut = append(fut, makeTestItem(1000+i, PointerHash(9000+i%50), now+int64(i%40)*3600_000+2*86400_000, now, 1000+i, 1000))
+		fut = append(fut, makeTestItem(1000+i, PointerHashFromUint64(uint64(9000+i%50)), now+int64(i%40)*3600_000+2*86400_000, now, 1000+i, 1000))
 	}
 	if _, err := s.PutFuture(1, fut); err != nil {
 		t.Fatalf("PutFuture: %v", err)
@@ -2489,7 +2489,7 @@ func TestReadItemAtCopiesAnOpenRAMBufferOneWindowAtATime(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 6161
+	var ptr = PointerHashFromUint64(6161)
 
 	// 3,000 items of 1 KiB leave about 3 MiB in an open 0x10 RAM buffer.
 	var items []ColdItem
@@ -2556,7 +2556,7 @@ func TestPeekFIFOStaleCopiesDoNotUseUpTheLimit(t *testing.T) {
 	s, _, clk := openTestStore(t, 816, nil)
 	ctx := context.Background()
 	now := clk.NowMS()
-	const ptr PointerHash = 7171
+	var ptr = PointerHashFromUint64(7171)
 
 	// items 1..10 are at the head.  items 1..5 were mutated later, and their
 	// newer copies are at the tail.

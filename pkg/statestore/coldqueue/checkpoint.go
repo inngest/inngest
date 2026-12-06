@@ -408,8 +408,8 @@ func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in 
 		if a.VShard != b.VShard {
 			return a.VShard < b.VShard
 		}
-		if a.PointerHash != b.PointerHash {
-			return a.PointerHash < b.PointerHash
+		if c := a.PointerHash.Compare(b.PointerHash); c != 0 {
+			return c < 0
 		}
 		if a.Lane != b.Lane {
 			return a.Lane < b.Lane

@@ -710,10 +710,8 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 
 	slotIdx := w.nextSlot
 	laneOrLevel := uint8(orig.lane)
-	ownerKey := uint64(orig.ptr)
 	if orig.ownerKind == SlotOwnerWheel {
 		laneOrLevel = orig.wheelLevel
-		ownerKey = uint64(orig.bucketTimeSec)
 	}
 	var slotFlags uint16
 	if parked {
@@ -755,7 +753,8 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 		VShard:        orig.vshard,
 		ItemCount:     uint16(len(items)),
 		ValidBytes:    uint16(payloadLen),
-		OwnerKey:      ownerKey,
+		PointerHash:   orig.ptr,
+		BucketTimeSec: orig.bucketTimeSec,
 		SeqNum:        orig.seqNum,
 		MinAtMS:       minAtMS,
 		MaxAtMS:       maxAtMS,
@@ -770,7 +769,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 	syncedSlot := w.syncedSlot
 	destBlockID := w.blockID
 	slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
-	var dirPage [PageSize]byte
+	var dirPage [SlotDirSize]byte
 	if shouldSeal {
 		var dirFlags uint16
 		if parked {
@@ -823,7 +822,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 			}
 		}
 		if ioErr == nil && shouldSeal {
-			if werr := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); werr != nil {
+			if werr := s.pwriteFull(h.file, dirPage[:], int64(SlotDirStartPageIdx)*PageSize); werr != nil {
 				ioErr = werr
 			} else if serr := s.io.Fdatasync(h.file); serr != nil {
 				ioErr = serr
@@ -947,7 +946,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 
 	if shouldSeal {
 		if dirSynced {
-			s.bytesWritten += PageSize
+			s.bytesWritten += SlotDirSize
 			if curDestMeta.State == BlockStateActive {
 				curDestMeta.State = BlockStateSealed
 			}
@@ -1047,7 +1046,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 	meta.Seg = seg
 	var db *dedicatedBuf
 	if orig.ownerKind == SlotOwnerWheel {
-		db = newDedicatedBuf(SlotOwnerWheel, orig.vshard, 0, 0, orig.wheelLevel, orig.bucketTimeSec, meta, seg)
+		db = newDedicatedBuf(SlotOwnerWheel, orig.vshard, PointerHash{}, 0, orig.wheelLevel, orig.bucketTimeSec, meta, seg)
 	} else {
 		db = newDedicatedBuf(SlotOwnerFIFO, orig.vshard, orig.ptr, orig.lane, 0, 0, meta, seg)
 	}

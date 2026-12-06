@@ -9,16 +9,16 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
+	"github.com/zeebo/xxh3"
 )
 
 const (
 	// Off-heap mmap slot layouts for fixed-slot tombstone tables:
 	//   CanceledGroups:   [0:state][1..8:pad][8..24:groupID][24..32:cancelLSN][32..40:epoch] = 40B
 	//   CanceledItems:    [0:state][1..8:pad][8..24:itemKey][24..32:cancelLSN][32..40:epoch] = 40B
-	//   CanceledPointers: [0:state][1..8:pad][8..16:ptrHash][16..24:cancelLSN][24..32:epoch] = 32B
+	//   CanceledPointers: [0:state][1..8:pad][8..24:ptrHash][24..32:cancelLSN][32..40:epoch] = 40B
 	tombGroupSlotSize = 40
 	tombKey16SlotSize = 40
-	tombU64SlotSize   = 32
 	tombInitialSlots  = 512
 	tombSlotEmpty     = uint8(0)
 	tombSlotOccupied  = uint8(1)
@@ -39,9 +39,9 @@ type ItemTombstone struct {
 	Epoch     uint64
 }
 
-// U64Tombstone records a canceled PointerHash.
-type U64Tombstone struct {
-	Key       uint64
+// PointerTombstone records a canceled 128-bit PointerHash.
+type PointerTombstone struct {
+	Key       coldqueue.PointerHash
 	CancelLSN uint64
 	Epoch     uint64
 }
@@ -67,7 +67,7 @@ type tombstoneSnapshot struct {
 	EpochSeq   uint64
 	Groups     []GroupTombstone
 	Items      []ItemTombstone
-	Pointers   []U64Tombstone
+	Pointers   []PointerTombstone
 	Rules      []BulkCancelRule
 	Superseded []Key16LSN
 }
@@ -266,7 +266,7 @@ func (m *offheapGroupTombTable) Close() error {
 }
 
 // offheapKey16TombTable is an off-heap mmap open-addressed table for
-// CanceledItems and coldSuperseded keyed by 128-bit ItemKey.
+// CanceledItems, CanceledPointers, and coldSuperseded keyed by 16-byte hashes.
 type offheapKey16TombTable struct {
 	tbl      *mmapTable
 	occupied int
@@ -303,9 +303,7 @@ func (m *offheapKey16TombTable) maybeGrow() error {
 		if src[0] != tombSlotOccupied {
 			continue
 		}
-		var k ItemKey
-		copy(k[:], src[8:24])
-		idx := int(k.Hash64() & mask)
+		idx := int(xxh3.Hash(src[8:24]) & mask)
 		for {
 			dst := next.slot(idx)
 			if dst[0] == tombSlotEmpty {
@@ -321,12 +319,12 @@ func (m *offheapKey16TombTable) maybeGrow() error {
 	return nil
 }
 
-func (m *offheapKey16TombTable) find(key ItemKey) (idx int, found bool) {
+func (m *offheapKey16TombTable) find(key [16]byte) (idx int, found bool) {
 	if m.tbl == nil {
 		return -1, false
 	}
 	mask := uint64(m.tbl.slots - 1)
-	start := int(key.Hash64() & mask)
+	start := int(xxh3.Hash(key[:]) & mask)
 	firstTomb := -1
 	for step := 0; step < m.tbl.slots; step++ {
 		i := (start + step) & int(mask)
@@ -353,7 +351,7 @@ func (m *offheapKey16TombTable) find(key ItemKey) (idx int, found bool) {
 	return -1, false
 }
 
-func (m *offheapKey16TombTable) Put(key ItemKey, cancelLSN, epoch uint64) (inserted bool, err error) {
+func (m *offheapKey16TombTable) Put(key [16]byte, cancelLSN, epoch uint64) (inserted bool, err error) {
 	if m.tbl == nil {
 		return false, ErrClosed
 	}
@@ -387,7 +385,7 @@ func (m *offheapKey16TombTable) Put(key ItemKey, cancelLSN, epoch uint64) (inser
 	return true, nil
 }
 
-func (m *offheapKey16TombTable) Get(key ItemKey) (cancelLSN uint64, ok bool) {
+func (m *offheapKey16TombTable) Get(key [16]byte) (cancelLSN uint64, ok bool) {
 	if m.tbl == nil || m.occupied == 0 {
 		return 0, false
 	}
@@ -399,7 +397,7 @@ func (m *offheapKey16TombTable) Get(key ItemKey) (cancelLSN uint64, ok bool) {
 	return binary.LittleEndian.Uint64(sl[24:32]), true
 }
 
-func (m *offheapKey16TombTable) GetWithMeta(key ItemKey) (cancelLSN, meta uint64, ok bool) {
+func (m *offheapKey16TombTable) GetWithMeta(key [16]byte) (cancelLSN, meta uint64, ok bool) {
 	if m.tbl == nil || m.occupied == 0 {
 		return 0, 0, false
 	}
@@ -452,6 +450,25 @@ func (m *offheapKey16TombTable) Snapshot() []ItemTombstone {
 	return out
 }
 
+func (m *offheapKey16TombTable) SnapshotPointers() []PointerTombstone {
+	if m.tbl == nil || m.occupied == 0 {
+		return nil
+	}
+	out := make([]PointerTombstone, 0, m.occupied)
+	for i := 0; i < m.tbl.slots; i++ {
+		sl := m.tbl.slot(i)
+		if sl[0] != tombSlotOccupied {
+			continue
+		}
+		var pt PointerTombstone
+		copy(pt.Key[:], sl[8:24])
+		pt.CancelLSN = binary.LittleEndian.Uint64(sl[24:32])
+		pt.Epoch = binary.LittleEndian.Uint64(sl[32:40])
+		out = append(out, pt)
+	}
+	return out
+}
+
 func (m *offheapKey16TombTable) SnapshotKey16LSN() []Key16LSN {
 	if m.tbl == nil || m.occupied == 0 {
 		return nil
@@ -489,208 +506,6 @@ func (m *offheapKey16TombTable) Close() error {
 	return err
 }
 
-// offheapU64TombTable is an off-heap mmap open-addressed table for
-// CanceledPointers.
-type offheapU64TombTable struct {
-	tbl      *mmapTable
-	occupied int
-	deleted  int
-}
-
-func newOffheapU64TombTable(slots int) (*offheapU64TombTable, error) {
-	tbl, err := newMmapTable(slots, tombU64SlotSize)
-	if err != nil {
-		return nil, err
-	}
-	return &offheapU64TombTable{tbl: tbl}, nil
-}
-
-func mixU64(k uint64) uint64 {
-	k ^= k >> 33
-	k *= 0xff51afd7ed558ccd
-	k ^= k >> 33
-	k *= 0xc4ceb9fe1a85ec53
-	k ^= k >> 33
-	return k
-}
-
-func (m *offheapU64TombTable) maybeGrow() error {
-	if m.tbl == nil {
-		return ErrClosed
-	}
-	if (m.occupied+m.deleted)*100 < m.tbl.slots*65 {
-		return nil
-	}
-	newSlots := m.tbl.slots * 2
-	if m.occupied*100 < m.tbl.slots*30 {
-		newSlots = m.tbl.slots
-	}
-	next, err := newMmapTable(newSlots, tombU64SlotSize)
-	if err != nil {
-		return fmt.Errorf("statestore/queue: grow u64 tombstone table (%d slots): %w", newSlots, err)
-	}
-	old := m.tbl
-	mask := uint64(newSlots - 1)
-	for i := 0; i < old.slots; i++ {
-		src := old.slot(i)
-		if src[0] != tombSlotOccupied {
-			continue
-		}
-		k := binary.LittleEndian.Uint64(src[8:16])
-		idx := int(mixU64(k) & mask)
-		for {
-			dst := next.slot(idx)
-			if dst[0] == tombSlotEmpty {
-				copy(dst, src)
-				break
-			}
-			idx = (idx + 1) & int(mask)
-		}
-	}
-	m.tbl = next
-	m.deleted = 0
-	_ = old.close()
-	return nil
-}
-
-func (m *offheapU64TombTable) find(key uint64) (idx int, found bool) {
-	if m.tbl == nil {
-		return -1, false
-	}
-	mask := uint64(m.tbl.slots - 1)
-	start := int(mixU64(key) & mask)
-	firstTomb := -1
-	for step := 0; step < m.tbl.slots; step++ {
-		i := (start + step) & int(mask)
-		sl := m.tbl.slot(i)
-		switch sl[0] {
-		case tombSlotEmpty:
-			if firstTomb >= 0 {
-				return firstTomb, false
-			}
-			return i, false
-		case tombSlotDeleted:
-			if firstTomb < 0 {
-				firstTomb = i
-			}
-		case tombSlotOccupied:
-			if binary.LittleEndian.Uint64(sl[8:16]) == key {
-				return i, true
-			}
-		}
-	}
-	if firstTomb >= 0 {
-		return firstTomb, false
-	}
-	return -1, false
-}
-
-func (m *offheapU64TombTable) Put(key, cancelLSN, epoch uint64) (inserted bool, err error) {
-	if m.tbl == nil {
-		return false, ErrClosed
-	}
-	if err := m.maybeGrow(); err != nil {
-		return false, err
-	}
-	idx, found := m.find(key)
-	if idx < 0 {
-		return false, fmt.Errorf("statestore/queue: u64 tombstone table full")
-	}
-	sl := m.tbl.slot(idx)
-	if found {
-		oldLSN := binary.LittleEndian.Uint64(sl[16:24])
-		if cancelLSN > oldLSN {
-			binary.LittleEndian.PutUint64(sl[16:24], cancelLSN)
-		}
-		oldEpoch := binary.LittleEndian.Uint64(sl[24:32])
-		if epoch > oldEpoch {
-			binary.LittleEndian.PutUint64(sl[24:32], epoch)
-		}
-		return false, nil
-	}
-	if sl[0] == tombSlotDeleted {
-		m.deleted--
-	}
-	sl[0] = tombSlotOccupied
-	binary.LittleEndian.PutUint64(sl[8:16], key)
-	binary.LittleEndian.PutUint64(sl[16:24], cancelLSN)
-	binary.LittleEndian.PutUint64(sl[24:32], epoch)
-	m.occupied++
-	return true, nil
-}
-
-func (m *offheapU64TombTable) Get(key uint64) (cancelLSN uint64, ok bool) {
-	if m.tbl == nil || m.occupied == 0 {
-		return 0, false
-	}
-	idx, found := m.find(key)
-	if !found {
-		return 0, false
-	}
-	sl := m.tbl.slot(idx)
-	return binary.LittleEndian.Uint64(sl[16:24]), true
-}
-
-func (m *offheapU64TombTable) GC(safeLSN uint64) int {
-	if m.tbl == nil || m.occupied == 0 || safeLSN == 0 {
-		return 0
-	}
-	removed := 0
-	for i := 0; i < m.tbl.slots; i++ {
-		sl := m.tbl.slot(i)
-		if sl[0] != tombSlotOccupied {
-			continue
-		}
-		cancelLSN := binary.LittleEndian.Uint64(sl[16:24])
-		if cancelLSN < safeLSN {
-			clear(sl)
-			sl[0] = tombSlotDeleted
-			m.occupied--
-			m.deleted++
-			removed++
-		}
-	}
-	return removed
-}
-
-func (m *offheapU64TombTable) Snapshot() []U64Tombstone {
-	if m.tbl == nil || m.occupied == 0 {
-		return nil
-	}
-	out := make([]U64Tombstone, 0, m.occupied)
-	for i := 0; i < m.tbl.slots; i++ {
-		sl := m.tbl.slot(i)
-		if sl[0] != tombSlotOccupied {
-			continue
-		}
-		out = append(out, U64Tombstone{
-			Key:       binary.LittleEndian.Uint64(sl[8:16]),
-			CancelLSN: binary.LittleEndian.Uint64(sl[16:24]),
-			Epoch:     binary.LittleEndian.Uint64(sl[24:32]),
-		})
-	}
-	return out
-}
-
-func (m *offheapU64TombTable) Clear() {
-	if m.tbl != nil {
-		m.tbl.clearAll()
-	}
-	m.occupied = 0
-	m.deleted = 0
-}
-
-func (m *offheapU64TombTable) Close() error {
-	if m.tbl == nil {
-		return nil
-	}
-	err := m.tbl.close()
-	m.tbl = nil
-	m.occupied = 0
-	m.deleted = 0
-	return err
-}
-
 // tombstoneStore contains all off-heap cancellation tables, BulkCancelRules,
 // and coldSuperseded watermarks. All methods are self-synchronized via the
 // strict leaf lock mu (QueueTombLeaf), readable safely from coldqueue
@@ -703,7 +518,7 @@ type tombstoneStore struct {
 
 	groups     *offheapGroupTombTable
 	items      *offheapKey16TombTable
-	pointers   *offheapU64TombTable
+	pointers   *offheapKey16TombTable
 	superseded *offheapKey16TombTable // ItemKey -> maxDeadLSN
 	rules      []BulkCancelRule
 	epochSeq   uint64
@@ -719,7 +534,7 @@ func newTombstoneStore() (*tombstoneStore, error) {
 		_ = g.Close()
 		return nil, err
 	}
-	pt, err := newOffheapU64TombTable(tombInitialSlots)
+	pt, err := newOffheapKey16TombTable(tombInitialSlots)
 	if err != nil {
 		_ = g.Close()
 		_ = it.Close()
@@ -789,7 +604,7 @@ func (ts *tombstoneStore) AddItem(itemIDHash ItemKey, cancelLSN uint64) error {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	nextEpoch := ts.epochSeq + 1
-	inserted, err := ts.items.Put(itemIDHash, cancelLSN, nextEpoch)
+	inserted, err := ts.items.Put([16]byte(itemIDHash), cancelLSN, nextEpoch)
 	if err != nil {
 		return err
 	}
@@ -805,7 +620,7 @@ func (ts *tombstoneStore) AddPointer(ptrHash coldqueue.PointerHash, cancelLSN ui
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	nextEpoch := ts.epochSeq + 1
-	inserted, err := ts.pointers.Put(uint64(ptrHash), cancelLSN, nextEpoch)
+	inserted, err := ts.pointers.Put([16]byte(ptrHash), cancelLSN, nextEpoch)
 	if err != nil {
 		return err
 	}
@@ -854,7 +669,7 @@ func (ts *tombstoneStore) AddSupersededAt(itemKey ItemKey, maxDeadLSN, commitLSN
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	inserted, err := ts.superseded.Put(itemKey, maxDeadLSN, commitLSN)
+	inserted, err := ts.superseded.Put([16]byte(itemKey), maxDeadLSN, commitLSN)
 	if err != nil {
 		return err
 	}
@@ -882,7 +697,7 @@ func (ts *tombstoneStore) IsItemCanceled(itemIDHash ItemKey) (uint64, bool) {
 		return 0, false
 	}
 	ts.mu.RLock()
-	lsn, ok := ts.items.Get(itemIDHash)
+	lsn, ok := ts.items.Get([16]byte(itemIDHash))
 	ts.mu.RUnlock()
 	return lsn, ok
 }
@@ -893,7 +708,7 @@ func (ts *tombstoneStore) IsPointerCanceled(ptrHash coldqueue.PointerHash) (uint
 		return 0, false
 	}
 	ts.mu.RLock()
-	lsn, ok := ts.pointers.Get(uint64(ptrHash))
+	lsn, ok := ts.pointers.Get([16]byte(ptrHash))
 	ts.mu.RUnlock()
 	return lsn, ok
 }
@@ -905,7 +720,7 @@ func (ts *tombstoneStore) IsSuperseded(itemKey ItemKey, effectiveMutLSN uint64) 
 		return false
 	}
 	ts.mu.RLock()
-	sLSN, ok := ts.superseded.Get(itemKey)
+	sLSN, ok := ts.superseded.Get([16]byte(itemKey))
 	ts.mu.RUnlock()
 	return ok && effectiveMutLSN <= sLSN
 }
@@ -914,10 +729,10 @@ func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash 
 	if cLSN, ok := ts.groups.Get(groupID); ok && enqueueLSN <= cLSN {
 		return true
 	}
-	if cLSN, ok := ts.items.Get(itemIDHash); ok && enqueueLSN <= cLSN {
+	if cLSN, ok := ts.items.Get([16]byte(itemIDHash)); ok && enqueueLSN <= cLSN {
 		return true
 	}
-	if cLSN, ok := ts.pointers.Get(uint64(ptrHash)); ok && enqueueLSN <= cLSN {
+	if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && enqueueLSN <= cLSN {
 		return true
 	}
 	if len(ts.rules) > 0 {
@@ -953,7 +768,7 @@ func (ts *tombstoneStore) IsColdItemDead(groupScope [16]byte, ptrHash coldqueue.
 	ts.mu.RLock()
 	dead := ts.isColdItemCanceledLocked(groupScope, ptrHash, groupID, itemKey, enqueueLSN)
 	if !dead {
-		if sLSN, ok := ts.superseded.Get(itemKey); ok && effectiveMutLSN <= sLSN {
+		if sLSN, ok := ts.superseded.Get([16]byte(itemKey)); ok && effectiveMutLSN <= sLSN {
 			dead = true
 		}
 	}
@@ -976,12 +791,12 @@ func (ts *tombstoneStore) IsColdItemDeadUpTo(groupScope [16]byte, ptrHash coldqu
 		dead = true
 	}
 	if !dead {
-		if cLSN, ok := ts.items.Get(itemKey); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+		if cLSN, ok := ts.items.Get([16]byte(itemKey)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
 			dead = true
 		}
 	}
 	if !dead {
-		if cLSN, ok := ts.pointers.Get(uint64(ptrHash)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+		if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
 			dead = true
 		}
 	}
@@ -996,7 +811,7 @@ func (ts *tombstoneStore) IsColdItemDeadUpTo(groupScope [16]byte, ptrHash coldqu
 		}
 	}
 	if !dead {
-		if sLSN, commitLSN, ok := ts.superseded.GetWithMeta(itemKey); ok {
+		if sLSN, commitLSN, ok := ts.superseded.GetWithMeta([16]byte(itemKey)); ok {
 			effCommit := max(sLSN, commitLSN)
 			if effCommit <= maxTombLSN && effectiveMutLSN <= sLSN {
 				dead = true
@@ -1021,7 +836,7 @@ func (ts *tombstoneStore) Snapshot() tombstoneSnapshot {
 		EpochSeq:   ts.epochSeq,
 		Groups:     ts.groups.Snapshot(),
 		Items:      ts.items.Snapshot(),
-		Pointers:   ts.pointers.Snapshot(),
+		Pointers:   ts.pointers.SnapshotPointers(),
 		Rules:      rules,
 		Superseded: ts.superseded.SnapshotKey16LSN(),
 	}
@@ -1041,14 +856,14 @@ func (ts *tombstoneStore) Restore(snap tombstoneSnapshot) error {
 		ts.raiseMaxDeadLSN(gt.CancelLSN)
 	}
 	for _, it := range snap.Items {
-		if _, err := ts.items.Put(it.Key, it.CancelLSN, it.Epoch); err != nil {
+		if _, err := ts.items.Put([16]byte(it.Key), it.CancelLSN, it.Epoch); err != nil {
 			ts.clearLocked()
 			return err
 		}
 		ts.raiseMaxDeadLSN(it.CancelLSN)
 	}
 	for _, pt := range snap.Pointers {
-		if _, err := ts.pointers.Put(pt.Key, pt.CancelLSN, pt.Epoch); err != nil {
+		if _, err := ts.pointers.Put([16]byte(pt.Key), pt.CancelLSN, pt.Epoch); err != nil {
 			ts.clearLocked()
 			return err
 		}
@@ -1064,7 +879,7 @@ func (ts *tombstoneStore) Restore(snap tombstoneSnapshot) error {
 		if s.LSN == 0 {
 			continue
 		}
-		if _, err := ts.superseded.Put(s.Key, s.LSN, 0); err != nil {
+		if _, err := ts.superseded.Put([16]byte(s.Key), s.LSN, 0); err != nil {
 			ts.clearLocked()
 			return err
 		}

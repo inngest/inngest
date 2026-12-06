@@ -74,7 +74,7 @@ type ckptSnapshot struct {
 	TombEpochSeq          uint64
 	GroupTombs            []GroupTombstone
 	ItemTombs             []ItemTombstone
-	PointerTombs          []U64Tombstone
+	PointerTombs          []PointerTombstone
 	BulkRules             []BulkCancelRule
 	ColdSuperseded        []Key16LSN
 	Pointers              []ckptPointerMeta
@@ -118,7 +118,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 	// Pointer tombstones
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.PointerTombs)))
 	for _, pt := range s.PointerTombs {
-		dst = binary.LittleEndian.AppendUint64(dst, pt.Key)
+		dst = append(dst, pt.Key[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, pt.CancelLSN)
 		dst = binary.LittleEndian.AppendUint64(dst, pt.Epoch)
 	}
@@ -371,16 +371,18 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		}
 	}
 
-	// Pointer tombstones (24 bytes/entry: key(8) + cancelLSN(8) + epoch(8))
-	if n, ok = readU32(); !ok || uint64(n)*24 > uint64(len(p)-off) {
+	// Pointer tombstones (32 bytes/entry: key(16) + cancelLSN(8) + epoch(8))
+	if n, ok = readU32(); !ok || uint64(n)*32 > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
 	if n > 0 {
-		s.PointerTombs = make([]U64Tombstone, n)
+		s.PointerTombs = make([]PointerTombstone, n)
 		for i := range s.PointerTombs {
-			if s.PointerTombs[i].Key, ok = readU64(); !ok {
+			kb, ok := readBytes(16)
+			if !ok {
 				return nil, errBadCheckpoint
 			}
+			copy(s.PointerTombs[i].Key[:], kb)
 			if s.PointerTombs[i].CancelLSN, ok = readU64(); !ok {
 				return nil, errBadCheckpoint
 			}

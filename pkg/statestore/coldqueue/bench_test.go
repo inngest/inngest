@@ -23,7 +23,7 @@ func BenchmarkB2_BurstAndDrain(b *testing.B) {
 
 	items := make([]ColdItem, itemsPerIter)
 	for i := 0; i < itemsPerIter; i++ {
-		items[i] = makeTestItem(uint64(i+1), 1, now+int64(i), now, uint64(i+1), payloadSize)
+		items[i] = makeTestItem(uint64(i+1), PointerHashFromUint64(1), now+int64(i), now, uint64(i+1), payloadSize)
 	}
 
 	b.ResetTimer()
@@ -42,7 +42,7 @@ func BenchmarkB2_BurstAndDrain(b *testing.B) {
 		}
 
 		for off := 0; off < itemsPerIter; off += 1000 {
-			if _, err := s.AppendFIFO(1, 1, LaneNormal, false, items[off:off+1000]); err != nil {
+			if _, err := s.AppendFIFO(1, PointerHashFromUint64(1), LaneNormal, false, items[off:off+1000]); err != nil {
 				b.Fatalf("AppendFIFO: %v", err)
 			}
 		}
@@ -53,7 +53,7 @@ func BenchmarkB2_BurstAndDrain(b *testing.B) {
 		var dst []ColdItem
 		for {
 			dst = dst[:0]
-			ps, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 1000, 0, nil, &dst)
+			ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(1), LaneNormal, 1000, 0, nil, &dst)
 			if err != nil {
 				b.Fatalf("PopFIFO: %v", err)
 			}
@@ -106,9 +106,9 @@ func BenchmarkB3_ManyMediumPointers(b *testing.B) {
 			batch := make([]ColdItem, itemsPerPtr)
 			for i := 0; i < itemsPerPtr; i++ {
 				lsn++
-				batch[i] = makeTestItem(lsn, PointerHash(p+1), now+int64(i), now, lsn, payloadSize)
+				batch[i] = makeTestItem(lsn, PointerHashFromUint64(uint64(p+1)), now+int64(i), now, lsn, payloadSize)
 			}
-			if _, err := s.AppendFIFO(1, PointerHash(p+1), LaneNormal, false, batch); err != nil {
+			if _, err := s.AppendFIFO(1, PointerHashFromUint64(uint64(p+1)), LaneNormal, false, batch); err != nil {
 				b.Fatalf("AppendFIFO: %v", err)
 			}
 		}
@@ -129,7 +129,7 @@ func BenchmarkB3_ManyMediumPointers(b *testing.B) {
 		for _, p := range order {
 			for {
 				dst = dst[:0]
-				ps, err := s.PopFIFO(ctx, 1, PointerHash(p+1), LaneNormal, 200, 0, nil, &dst)
+				ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(uint64(p+1)), LaneNormal, 200, 0, nil, &dst)
 				if err != nil {
 					b.Fatalf("PopFIFO: %v", err)
 				}
@@ -171,7 +171,7 @@ func BenchmarkB4_MidnightCronStorm(b *testing.B) {
 			// ±10s jitter within the same hour/minute window around stormT
 			at = stormT + int64((i%20)-10)*1000
 		}
-		jobs[i] = makeTestItem(uint64(i+1), PointerHash(1+(i%64)), at, t0, uint64(i+1), payloadSize)
+		jobs[i] = makeTestItem(uint64(i+1), PointerHashFromUint64(uint64(1+(i%64))), at, t0, uint64(i+1), payloadSize)
 	}
 
 	b.ResetTimer()
@@ -243,7 +243,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		if i >= totalItems/2 {
 			gts = int64(5000 + (i % 1000))
 		}
-		items[i] = makeTestItem(uint64(i+1), 1, now+int64(i), gts, uint64(i+1), payloadSize)
+		items[i] = makeTestItem(uint64(i+1), PointerHashFromUint64(1), now+int64(i), gts, uint64(i+1), payloadSize)
 	}
 
 	isCanceled := func(it *ColdItem) bool {
@@ -267,7 +267,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		}
 
 		for off := 0; off < totalItems; off += 1000 {
-			if _, err := s.AppendFIFO(1, 1, LaneNormal, false, items[off:off+1000]); err != nil {
+			if _, err := s.AppendFIFO(1, PointerHashFromUint64(1), LaneNormal, false, items[off:off+1000]); err != nil {
 				b.Fatalf("AppendFIFO: %v", err)
 			}
 		}
@@ -276,7 +276,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		}
 
 		// O(1) bulk-drop whole blocks in [1000..2000].
-		if _, _, err := s.DropBlocksInGroupTSRange(1, 1, 1000, 2000); err != nil {
+		if _, _, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(1), 1000, 2000); err != nil {
 			b.Fatalf("DropBlocksInGroupTSRange: %v", err)
 		}
 
@@ -285,7 +285,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		poppedTotal := 0
 		for {
 			dst = dst[:0]
-			ps, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 1000, 0, isCanceled, &dst)
+			ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(1), LaneNormal, 1000, 0, isCanceled, &dst)
 			if err != nil {
 				b.Fatalf("PopFIFO: %v", err)
 			}

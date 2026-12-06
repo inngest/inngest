@@ -3,6 +3,7 @@ package coldqueue
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"sort"
@@ -878,19 +879,19 @@ func (s *ODirectFIFOWheelStore) recoverSharedSlabBlockLocked(
 ) error {
 	parked := (hdr.Flags & BlockFlagParked) != 0
 
-	// Fast path: sealed 0x11 block with Page 1023 Slot Directory.
-	// If Page 1023 is non-zero but fails CRC/epoch validation (e.g., torn Page-1023
+	// Fast path: sealed 0x11 block with Pages 1022..1023 Slot Directory.
+	// If the Slot Directory is non-zero but fails CRC/epoch validation (e.g., torn
 	// write after slots were already Fdatasynced), fall back to forward-scanning
 	// Slots 0..61 where every slot and item is individually CRC32C-verified.
 	if fileSize >= BlockSize {
-		var page1023 [PageSize]byte
-		n, err := s.preadFull(h.file, page1023[:], int64(SealFooterPageIdx)*PageSize)
+		var slotDirBuf [SlotDirSize]byte
+		n, err := s.preadFull(h.file, slotDirBuf[:], int64(SlotDirStartPageIdx)*PageSize)
 		s.bytesRead += int64(n)
 		if err != nil {
 			return fmt.Errorf("coldqueue: read slot dir of block %d: %w", hdr.BlockID, err)
 		}
-		if !isAllZero(page1023[:]) {
-			if _, entries, err := decodeSlotDirPage(page1023[:], hdr.BlockEpoch); err == nil {
+		if !isAllZero(slotDirBuf[:]) {
+			if _, entries, err := decodeSlotDirPage(slotDirBuf[:], hdr.BlockEpoch); err == nil {
 				if len(entries) == 0 {
 					s.blocks[hdr.BlockID] = &BlockMeta{
 						BlockID:    hdr.BlockID,
@@ -923,13 +924,11 @@ func (s *ODirectFIFOWheelStore) recoverSharedSlabBlockLocked(
 						slotOff := int64(PageSize) + int64(i)*SharedSlotSize
 						if rn, rerr := s.preadFull(h.file, slotPage[:], slotOff); rerr == nil && rn == PageSize {
 							s.bytesRead += int64(rn)
-							minLSN = uint64(slotPage[72]) | uint64(slotPage[73])<<8 | uint64(slotPage[74])<<16 |
-								uint64(slotPage[75])<<24 | uint64(slotPage[76])<<32 | uint64(slotPage[77])<<40 |
-								uint64(slotPage[78])<<48 | uint64(slotPage[79])<<56
+							minLSN = binary.LittleEndian.Uint64(slotPage[slotHeaderMinEnqueueLSNOff : slotHeaderMinEnqueueLSNOff+8])
 						}
 					}
 					s.attachRecoveredSharedSlotLocked(meta, uint16(i), parked, e.OwnerKind, e.LaneOrLevel, e.VShard,
-						e.OwnerKey, e.SeqNum, e.MinAtMS, e.MaxAtMS, e.MinGroupTS, e.MaxGroupTS,
+						e.PointerHash, e.BucketTimeSec, e.SeqNum, e.MinAtMS, e.MaxAtMS, e.MinGroupTS, e.MaxGroupTS,
 						minLSN, e.MaxEnqueueLSN, uint32(e.ItemCount), int64(e.ValidBytes))
 				}
 				s.blocks[hdr.BlockID] = meta
@@ -1013,12 +1012,8 @@ func (s *ODirectFIFOWheelStore) recoverSharedSlabBlockLocked(
 		MinEnqueueLSN: math.MaxUint64,
 	}
 	for i, sh := range validHdrs {
-		ownerKey := uint64(sh.PointerHash)
-		if sh.OwnerKind == SlotOwnerWheel {
-			ownerKey = uint64(sh.BucketTimeSec)
-		}
 		s.attachRecoveredSharedSlotLocked(meta, uint16(i), parked, sh.OwnerKind, sh.LaneOrLevel, sh.VShard,
-			ownerKey, sh.SeqNum, sh.MinAtMS, sh.MaxAtMS, sh.MinGroupTS, sh.MaxGroupTS,
+			sh.PointerHash, sh.BucketTimeSec, sh.SeqNum, sh.MinAtMS, sh.MaxAtMS, sh.MinGroupTS, sh.MaxGroupTS,
 			sh.MinEnqueueLSN, sh.MaxEnqueueLSN, sh.ItemCount, int64(sh.ValidBytes))
 	}
 	s.blocks[hdr.BlockID] = meta
@@ -1032,7 +1027,8 @@ func (s *ODirectFIFOWheelStore) attachRecoveredSharedSlotLocked(
 	ownerKind uint8,
 	laneOrLevel uint8,
 	vshard VShardID,
-	ownerKey uint64,
+	ptr PointerHash,
+	bucketTimeSec int64,
 	seqNum uint64,
 	minAtMS, maxAtMS int64,
 	minGroupTS, maxGroupTS int64,
@@ -1061,13 +1057,13 @@ func (s *ODirectFIFOWheelStore) attachRecoveredSharedSlotLocked(
 		live:          true,
 	}
 	if ownerKind == SlotOwnerFIFO {
-		seg.ptr = PointerHash(ownerKey)
+		seg.ptr = ptr
 		seg.lane = LaneID(laneOrLevel)
 		st := s.getOrCreateFIFOLocked(vshard, seg.ptr, seg.lane, parked)
 		st.segs = append(st.segs, seg)
 	} else {
 		seg.wheelLevel = laneOrLevel
-		seg.bucketTimeSec = int64(ownerKey)
+		seg.bucketTimeSec = bucketTimeSec
 		wb := s.getOrCreateWheelBucketLocked(vshard, seg.wheelLevel, seg.bucketTimeSec)
 		wb.segs = append(wb.segs, seg)
 		if seg.blockEpoch > wb.maxSegEpoch {
@@ -1133,8 +1129,8 @@ func (s *ODirectFIFOWheelStore) checkpointNamesSegLocked(seg *coldSegRef) bool {
 		if po.VShard != seg.vshard {
 			return po.VShard > seg.vshard
 		}
-		if po.PointerHash != seg.ptr {
-			return po.PointerHash > seg.ptr
+		if c := po.PointerHash.Compare(seg.ptr); c != 0 {
+			return c > 0
 		}
 		if po.Lane != seg.lane {
 			return po.Lane > seg.lane

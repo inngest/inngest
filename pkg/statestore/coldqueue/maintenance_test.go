@@ -35,12 +35,12 @@ func TestPopFIFO_SkippedKeys(t *testing.T) {
 
 	// Segment 1 (flushed to 0x11 disk) + Segment 2 (in RAM staging slab).
 	diskItems := []ColdItem{
-		makeTestItem(1, 100, now+10, now, 10, 128),
-		makeTestItem(2, 100, now+20, now, 11, 128),
-		makeTestItem(3, 100, now+30, now, 12, 128),
+		makeTestItem(1, PointerHashFromUint64(100), now+10, now, 10, 128),
+		makeTestItem(2, PointerHashFromUint64(100), now+20, now, 11, 128),
+		makeTestItem(3, PointerHashFromUint64(100), now+30, now, 12, 128),
 	}
 	diskItems[1].LastMutLSN = 25 // mutated copy
-	if _, err := s.AppendFIFO(1, 100, LaneNormal, false, diskItems); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(100), LaneNormal, false, diskItems); err != nil {
 		t.Fatalf("AppendFIFO disk: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -48,10 +48,10 @@ func TestPopFIFO_SkippedKeys(t *testing.T) {
 	}
 
 	ramItems := []ColdItem{
-		makeTestItem(4, 100, now+40, now, 30, 128),
-		makeTestItem(5, 100, now+50, now, 31, 128),
+		makeTestItem(4, PointerHashFromUint64(100), now+40, now, 30, 128),
+		makeTestItem(5, PointerHashFromUint64(100), now+50, now, 31, 128),
 	}
-	if _, err := s.AppendFIFO(1, 100, LaneNormal, false, ramItems); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(100), LaneNormal, false, ramItems); err != nil {
 		t.Fatalf("AppendFIFO ram: %v", err)
 	}
 
@@ -62,7 +62,7 @@ func TestPopFIFO_SkippedKeys(t *testing.T) {
 	}
 
 	var popped []ColdItem
-	ps, err := s.PopFIFO(ctx, 1, 100, LaneNormal, 10, 0, func(it *ColdItem) bool {
+	ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(100), LaneNormal, 10, 0, func(it *ColdItem) bool {
 		return dead[it.ItemIDHash]
 	}, &popped)
 	if err != nil {
@@ -95,22 +95,22 @@ func TestTrimDeadHead_MixedAndFullDrainAndOutsideLock(t *testing.T) {
 	// 1. 0x11 shared block + RAM staging slab for ptr 100 (LaneNormal):
 	//    Disk: [dead1, dead2, live3, dead4] -> TrimDeadHead must trim ONLY [dead1, dead2] and stop at live3!
 	disk11 := []ColdItem{
-		makeTestItem(1, 100, now+100, now, 1, 128),
-		makeTestItem(2, 100, now+200, now, 2, 128),
-		makeTestItem(3, 100, now+300, now, 3, 128),
-		makeTestItem(4, 100, now+400, now, 4, 128),
+		makeTestItem(1, PointerHashFromUint64(100), now+100, now, 1, 128),
+		makeTestItem(2, PointerHashFromUint64(100), now+200, now, 2, 128),
+		makeTestItem(3, PointerHashFromUint64(100), now+300, now, 3, 128),
+		makeTestItem(4, PointerHashFromUint64(100), now+400, now, 4, 128),
 	}
-	if _, err := s.AppendFIFO(1, 100, LaneNormal, false, disk11); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(100), LaneNormal, false, disk11); err != nil {
 		t.Fatalf("AppendFIFO 100 disk: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
 		t.Fatalf("FlushUpTo: %v", err)
 	}
 	ram11 := []ColdItem{
-		makeTestItem(5, 100, now+500, now, 5, 128),
-		makeTestItem(6, 100, now+600, now, 6, 128),
+		makeTestItem(5, PointerHashFromUint64(100), now+500, now, 5, 128),
+		makeTestItem(6, PointerHashFromUint64(100), now+600, now, 6, 128),
 	}
-	if _, err := s.AppendFIFO(1, 100, LaneNormal, false, ram11); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(100), LaneNormal, false, ram11); err != nil {
 		t.Fatalf("AppendFIFO 100 ram: %v", err)
 	}
 
@@ -124,9 +124,9 @@ func TestTrimDeadHead_MixedAndFullDrainAndOutsideLock(t *testing.T) {
 
 	// Verify isDead runs strictly outside s.mu by calling ColdWatermarkMS inside isDead.
 	callbackCalled := 0
-	ts, err := s.TrimDeadHead(ctx, 1, 100, LaneNormal, 100, func(it *ColdItem) bool {
+	ts, err := s.TrimDeadHead(ctx, 1, PointerHashFromUint64(100), LaneNormal, 100, func(it *ColdItem) bool {
 		callbackCalled++
-		_ = s.ColdWatermarkMS(1, 100, LaneNormal)
+		_ = s.ColdWatermarkMS(1, PointerHashFromUint64(100), LaneNormal)
 		return dead[it.ItemIDHash]
 	})
 	if err != nil {
@@ -147,7 +147,7 @@ func TestTrimDeadHead_MixedAndFullDrainAndOutsideLock(t *testing.T) {
 
 	// Now mark live3 dead as well -> TrimDeadHead trims remaining 2 disk items (freeing 0x11 block!) + 2 RAM staging items.
 	dead[disk11[2].ItemIDHash] = true
-	ts2, err := s.TrimDeadHead(ctx, 1, 100, LaneNormal, 100, func(it *ColdItem) bool {
+	ts2, err := s.TrimDeadHead(ctx, 1, PointerHashFromUint64(100), LaneNormal, 100, func(it *ColdItem) bool {
 		return dead[it.ItemIDHash]
 	})
 	if err != nil {
@@ -160,9 +160,9 @@ func TestTrimDeadHead_MixedAndFullDrainAndOutsideLock(t *testing.T) {
 	// 2. 0x10 dedicated block for ptr 200: promote and flush, then trim in two bounded batches.
 	var dedItems []ColdItem
 	for i := 0; i < 12; i++ {
-		dedItems = append(dedItems, makeTestItem(uint64(100+i), 200, now+int64(i*10), now, uint64(100+i), 512))
+		dedItems = append(dedItems, makeTestItem(uint64(100+i), PointerHashFromUint64(200), now+int64(i*10), now, uint64(100+i), 512))
 	}
-	if _, err := s.AppendFIFO(1, 200, LaneNormal, false, dedItems); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(200), LaneNormal, false, dedItems); err != nil {
 		t.Fatalf("AppendFIFO 200: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -173,7 +173,7 @@ func TestTrimDeadHead_MixedAndFullDrainAndOutsideLock(t *testing.T) {
 	}
 
 	// Trim first 5 items with maxItems=5.
-	tsDed1, err := s.TrimDeadHead(ctx, 1, 200, LaneNormal, 5, func(*ColdItem) bool { return true })
+	tsDed1, err := s.TrimDeadHead(ctx, 1, PointerHashFromUint64(200), LaneNormal, 5, func(*ColdItem) bool { return true })
 	if err != nil {
 		t.Fatalf("TrimDeadHead 0x10 batch 1: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestTrimDeadHead_MixedAndFullDrainAndOutsideLock(t *testing.T) {
 	}
 
 	// Trim remaining 7 items -> frees all remaining blocks for ptr 200.
-	tsDed2, err := s.TrimDeadHead(ctx, 1, 200, LaneNormal, 100, func(*ColdItem) bool { return true })
+	tsDed2, err := s.TrimDeadHead(ctx, 1, PointerHashFromUint64(200), LaneNormal, 100, func(*ColdItem) bool { return true })
 	if err != nil {
 		t.Fatalf("TrimDeadHead 0x10 batch 2: %v", err)
 	}
@@ -192,22 +192,22 @@ func TestTrimDeadHead_MixedAndFullDrainAndOutsideLock(t *testing.T) {
 
 	// 3. LanePriority: out-of-order segments; trim stops at earliest live AtMS across segments.
 	pSeg1 := []ColdItem{
-		makeTestItem(301, 300, now+100, now, 301, 128), // dead
-		makeTestItem(302, 300, now+500, now, 302, 128), // dead, but after live now+200 in staging
+		makeTestItem(301, PointerHashFromUint64(300), now+100, now, 301, 128), // dead
+		makeTestItem(302, PointerHashFromUint64(300), now+500, now, 302, 128), // dead, but after live now+200 in staging
 	}
-	if _, err := s.AppendFIFO(1, 300, LanePriority, false, pSeg1); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(300), LanePriority, false, pSeg1); err != nil {
 		t.Fatalf("AppendFIFO prio seg1: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
 		t.Fatalf("FlushUpTo prio: %v", err)
 	}
 	pStaging := []ColdItem{
-		makeTestItem(303, 300, now+200, now, 303, 128), // LIVE!
+		makeTestItem(303, PointerHashFromUint64(300), now+200, now, 303, 128), // LIVE!
 	}
-	if _, err := s.AppendFIFO(1, 300, LanePriority, false, pStaging); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(300), LanePriority, false, pStaging); err != nil {
 		t.Fatalf("AppendFIFO prio staging: %v", err)
 	}
-	tsPrio, err := s.TrimDeadHead(ctx, 1, 300, LanePriority, 100, func(it *ColdItem) bool {
+	tsPrio, err := s.TrimDeadHead(ctx, 1, PointerHashFromUint64(300), LanePriority, 100, func(it *ColdItem) bool {
 		return it.ItemIDHash != pStaging[0].ItemIDHash
 	})
 	if err != nil {
@@ -225,11 +225,11 @@ func TestAdvanceWheelWithStats_And_TrimDeadWheel(t *testing.T) {
 	now := clk.NowMS()
 
 	// Part A: AdvanceWheelWithStats tracks SkippedByPtr + SkippedKeys across cascade (L2->L1) and promoteDue (L1/L0).
-	l2DeadPtr1 := makeTestItem(1, 11, now+2*3600*1000, now, 1, 128)
-	l2LivePtr2 := makeTestItem(2, 22, now+2*3600*1000+500, now, 2, 128)
-	l0DeadPtr1 := makeTestItem(3, 11, now+10*1000, now, 3, 128)
-	l0DeadPtr2 := makeTestItem(4, 22, now+10*1000+100, now, 4, 128)
-	l0LivePtr1 := makeTestItem(5, 11, now+10*1000+200, now, 5, 128)
+	l2DeadPtr1 := makeTestItem(1, PointerHashFromUint64(11), now+2*3600*1000, now, 1, 128)
+	l2LivePtr2 := makeTestItem(2, PointerHashFromUint64(22), now+2*3600*1000+500, now, 2, 128)
+	l0DeadPtr1 := makeTestItem(3, PointerHashFromUint64(11), now+10*1000, now, 3, 128)
+	l0DeadPtr2 := makeTestItem(4, PointerHashFromUint64(22), now+10*1000+100, now, 4, 128)
+	l0LivePtr1 := makeTestItem(5, PointerHashFromUint64(11), now+10*1000+200, now, 5, 128)
 
 	if _, err := s.PutFuture(1, []ColdItem{l2DeadPtr1, l2LivePtr2, l0DeadPtr1, l0DeadPtr2}); err != nil {
 		t.Fatalf("PutFuture disk: %v", err)
@@ -238,7 +238,7 @@ func TestAdvanceWheelWithStats_And_TrimDeadWheel(t *testing.T) {
 		t.Fatalf("FlushUpTo: %v", err)
 	}
 	// Put one more item in RAM staging slab (also dead) to test staging path.
-	l0RamDeadPtr2 := makeTestItem(6, 22, now+15*1000, now, 6, 128)
+	l0RamDeadPtr2 := makeTestItem(6, PointerHashFromUint64(22), now+15*1000, now, 6, 128)
 	if _, err := s.PutFuture(1, []ColdItem{l0LivePtr1, l0RamDeadPtr2}); err != nil {
 		t.Fatalf("PutFuture ram: %v", err)
 	}
@@ -265,7 +265,7 @@ func TestAdvanceWheelWithStats_And_TrimDeadWheel(t *testing.T) {
 	if advStats.Skipped != 4 || len(advStats.SkippedKeys) != 4 {
 		t.Fatalf("Skipped=%d len(SkippedKeys)=%d, want 4", advStats.Skipped, len(advStats.SkippedKeys))
 	}
-	if advStats.SkippedByPtr[11] != 2 || advStats.SkippedByPtr[22] != 2 {
+	if advStats.SkippedByPtr[PointerHashFromUint64(11)] != 2 || advStats.SkippedByPtr[PointerHashFromUint64(22)] != 2 {
 		t.Fatalf("SkippedByPtr = %+v, want {11:2, 22:2}", advStats.SkippedByPtr)
 	}
 
@@ -275,11 +275,11 @@ func TestAdvanceWheelWithStats_And_TrimDeadWheel(t *testing.T) {
 	b2Sec := floorDivInt64(now+20_000, 1000)
 	b3Sec := floorDivInt64(now+50_000, 1000)
 
-	wB1Dead := makeTestItem(10, 50, b1Sec*1000+100, now, 10, 128)
-	wB1Live := makeTestItem(11, 50, b1Sec*1000+200, now, 11, 128)
-	wB2Dead1 := makeTestItem(12, 51, b2Sec*1000+100, now, 12, 128)
-	wB2Dead2 := makeTestItem(13, 50, b2Sec*1000+200, now, 13, 128)
-	wB3DeadFuture := makeTestItem(14, 51, b3Sec*1000+100, now, 14, 128) // bucket > maxBucketTimeSec
+	wB1Dead := makeTestItem(10, PointerHashFromUint64(50), b1Sec*1000+100, now, 10, 128)
+	wB1Live := makeTestItem(11, PointerHashFromUint64(50), b1Sec*1000+200, now, 11, 128)
+	wB2Dead1 := makeTestItem(12, PointerHashFromUint64(51), b2Sec*1000+100, now, 12, 128)
+	wB2Dead2 := makeTestItem(13, PointerHashFromUint64(50), b2Sec*1000+200, now, 13, 128)
+	wB3DeadFuture := makeTestItem(14, PointerHashFromUint64(51), b3Sec*1000+100, now, 14, 128) // bucket > maxBucketTimeSec
 
 	if _, err := s.PutFuture(1, []ColdItem{wB1Dead, wB1Live, wB2Dead1, wB2Dead2, wB3DeadFuture}); err != nil {
 		t.Fatalf("PutFuture trim: %v", err)
@@ -307,19 +307,19 @@ func TestAdvanceWheelWithStats_And_TrimDeadWheel(t *testing.T) {
 	if tw.ItemsTrimmed != 3 || len(tw.TrimmedKeys) != 3 {
 		t.Fatalf("TrimWheelStats = %+v, want 3 trimmed", tw)
 	}
-	if tw.TrimmedByPtr[50] != 2 || tw.TrimmedByPtr[51] != 1 {
+	if tw.TrimmedByPtr[PointerHashFromUint64(50)] != 2 || tw.TrimmedByPtr[PointerHashFromUint64(51)] != 1 {
 		t.Fatalf("TrimmedByPtr = %+v, want {50:2, 51:1}", tw.TrimmedByPtr)
 	}
 
 	// Verify wB1Live and wB3DeadFuture are still in the wheel.
-	rem50, err := s.PeekWheel(ctx, 1, 50, 0, 0, 10, nil)
+	rem50, err := s.PeekWheel(ctx, 1, PointerHashFromUint64(50), 0, 0, 10, nil)
 	if err != nil {
 		t.Fatalf("PeekWheel 50: %v", err)
 	}
 	if len(rem50) != 1 || rem50[0].ItemIDHash != wB1Live.ItemIDHash {
 		t.Fatalf("expected only wB1Live remaining for ptr 50, got %+v", rem50)
 	}
-	rem51, err := s.PeekWheel(ctx, 1, 51, 0, 0, 10, nil)
+	rem51, err := s.PeekWheel(ctx, 1, PointerHashFromUint64(51), 0, 0, 10, nil)
 	if err != nil {
 		t.Fatalf("PeekWheel 51: %v", err)
 	}
@@ -339,9 +339,9 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 	futureAt := now + 2*3600*1000 // L2 bucket
 	var wheelItems []ColdItem
 	for i := 0; i < 10; i++ {
-		ptr := PointerHash(700)
+		ptr := PointerHashFromUint64(700)
 		if i%2 == 1 {
-			ptr = 701
+			ptr = PointerHashFromUint64(701)
 		}
 		it := makeTestItem(uint64(10+i), ptr, futureAt+int64(i*100), now, uint64(10+i), 512)
 		if i == 0 {
@@ -414,12 +414,12 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 	if ds.BlocksReclaimed != 2 {
 		t.Fatalf("expected 2 blocks reclaimed (0x11 + 0x12), got %+v", ds)
 	}
-	if len(ds.DroppedKeys) != 9 || ds.DroppedWheelByPtr[700] != 5 || ds.DroppedWheelByPtr[701] != 4 {
+	if len(ds.DroppedKeys) != 9 || ds.DroppedWheelByPtr[PointerHashFromUint64(700)] != 5 || ds.DroppedWheelByPtr[PointerHashFromUint64(701)] != 4 {
 		t.Fatalf("expected 9 dropped wheel items (700:5, 701:4), got %+v", ds)
 	}
 
 	// Verify the single surviving wheel item is still readable via PeekWheel & AdvanceWheel!
-	peeked, err := s.PeekWheel(ctx, 1, 701, 0, 0, 10, nil)
+	peeked, err := s.PeekWheel(ctx, 1, PointerHashFromUint64(701), 0, 0, 10, nil)
 	if err != nil {
 		t.Fatalf("PeekWheel after 0x12 defrag: %v", err)
 	}
@@ -434,7 +434,7 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		// Item 0 promotes bucket past 2048B threshold via staging -> 0x11;
 		// items 1..4 (32 KiB each) land in 0x12. Dropping item 1 leaves 3×32 KiB = 96 KiB > SharedSlotPayloadCap.
-		largeWheel = append(largeWheel, makeTestItem(uint64(500+i), 702, futureAt2+int64(i*10), now, uint64(500+i), 32*1024))
+		largeWheel = append(largeWheel, makeTestItem(uint64(500+i), PointerHashFromUint64(702), futureAt2+int64(i*10), now, uint64(500+i), 32*1024))
 	}
 	if _, err := s.PutFuture(1, largeWheel); err != nil {
 		t.Fatalf("PutFuture large 0x12: %v", err)
@@ -459,13 +459,13 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefragStepItems large 0x12: %v", err)
 	}
-	if dsLarge.BlocksReclaimed != 1 || dsLarge.DroppedWheelByPtr[702] != 1 {
+	if dsLarge.BlocksReclaimed != 1 || dsLarge.DroppedWheelByPtr[PointerHashFromUint64(702)] != 1 {
 		t.Fatalf("dsLarge = %+v, want reclaimed=1 dropped[702]=1", dsLarge)
 	}
 	if st := s.Stats(); st.WheelBlocks != 1 {
 		t.Fatalf("expected 1 compacted 0x12 WheelBlock remaining, stats=%+v", st)
 	}
-	peekedLarge, err := s.PeekWheel(ctx, 1, 702, 0, 0, 10, nil)
+	peekedLarge, err := s.PeekWheel(ctx, 1, PointerHashFromUint64(702), 0, 0, 10, nil)
 	if err != nil || len(peekedLarge) != 4 {
 		t.Fatalf("PeekWheel large 0x12 after compaction: len=%d err=%v, want 4 (1 in 0x11 + 3 in compacted 0x12)", len(peekedLarge), err)
 	}
@@ -476,7 +476,7 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 	defer s2.Close()
 	now2 := clk2.NowMS()
 	for b := 0; b < 5; b++ {
-		ptr := PointerHash(800 + b)
+		ptr := PointerHashFromUint64(uint64(800 + b))
 		var items []ColdItem
 		for i := 0; i < 6; i++ {
 			items = append(items, makeTestItem(uint64(1000+b*10+i), ptr, now2+int64(i), now2, uint64(1000+b*10+i), 512))
@@ -503,7 +503,7 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 		MaxDeadLSN:     2000,
 		MaxScrubBlocks: 2,
 	}, func(it *ColdItem) bool {
-		return it.PointerHash >= 800 && it.PointerHash < 805
+		return it.PointerHash.Compare(PointerHashFromUint64(800)) >= 0 && it.PointerHash.Compare(PointerHashFromUint64(805)) < 0
 	})
 	if err != nil {
 		t.Fatalf("DefragStepItems bounded: %v", err)
@@ -511,7 +511,7 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 	if dsBound.BlocksReclaimed != 2 {
 		t.Fatalf("expected MaxScrubBlocks=2 to reclaim exactly 2 blocks, got %d (%+v)", dsBound.BlocksReclaimed, dsBound)
 	}
-	if dsBound.DroppedFIFOByPtr[800] == 0 || dsBound.DroppedFIFOByPtr[801] == 0 || len(dsBound.DroppedFIFOByPtr) != 2 {
+	if dsBound.DroppedFIFOByPtr[PointerHashFromUint64(800)] == 0 || dsBound.DroppedFIFOByPtr[PointerHashFromUint64(801)] == 0 || len(dsBound.DroppedFIFOByPtr) != 2 {
 		t.Fatalf("expected oldest 2 pointers (800, 801) scrubbed, got %+v", dsBound.DroppedFIFOByPtr)
 	}
 	if len(dsBound.DroppedKeys) == 0 {
@@ -526,14 +526,14 @@ func TestPeekWheel_AllLevelsAndRangeAndOrdering(t *testing.T) {
 	now := clk.NowMS()
 
 	// Insert items for ptr=42 (and distractor ptr=99) across L0, L1, L2, L3!
-	l0 := makeTestItem(1, 42, now+10*1000, now, 1, 128)             // L0 (+10s)
-	l1 := makeTestItem(2, 42, now+5*60*1000, now, 2, 128)           // L1 (+5m)
-	l2 := makeTestItem(3, 42, now+2*3600*1000, now, 3, 128)         // L2 (+2h)
-	l3 := makeTestItem(4, 42, now+2*86400*1000, now, 4, 128)        // L3 (+2d)
-	other := makeTestItem(5, 99, now+10*1000, now, 5, 128)          // different ptr
-	canceled := makeTestItem(6, 42, now+20*1000, now, 6, 128)       // L0 canceled
-	l0TieA := makeTestItem(7, 42, now+10*1000, now, 7, 128)         // tie AtMS with l0 (ItemIDHash 7 > 1)
-	l0Ram := makeTestItem(8, 42, now+30*1000, now, 8, 128)          // stays in RAM staging
+	l0 := makeTestItem(1, PointerHashFromUint64(42), now+10*1000, now, 1, 128)             // L0 (+10s)
+	l1 := makeTestItem(2, PointerHashFromUint64(42), now+5*60*1000, now, 2, 128)           // L1 (+5m)
+	l2 := makeTestItem(3, PointerHashFromUint64(42), now+2*3600*1000, now, 3, 128)         // L2 (+2h)
+	l3 := makeTestItem(4, PointerHashFromUint64(42), now+2*86400*1000, now, 4, 128)        // L3 (+2d)
+	other := makeTestItem(5, PointerHashFromUint64(99), now+10*1000, now, 5, 128)          // different ptr
+	canceled := makeTestItem(6, PointerHashFromUint64(42), now+20*1000, now, 6, 128)       // L0 canceled
+	l0TieA := makeTestItem(7, PointerHashFromUint64(42), now+10*1000, now, 7, 128)         // tie AtMS with l0 (ItemIDHash 7 > 1)
+	l0Ram := makeTestItem(8, PointerHashFromUint64(42), now+30*1000, now, 8, 128)          // stays in RAM staging
 
 	if _, err := s.PutFuture(1, []ColdItem{l3, l2, l1, l0, other, canceled, l0TieA}); err != nil {
 		t.Fatalf("PutFuture disk: %v", err)
@@ -546,7 +546,7 @@ func TestPeekWheel_AllLevelsAndRangeAndOrdering(t *testing.T) {
 	}
 
 	// Unbounded PeekWheel: all 6 live items for ptr 42 in strict (AtMS, ItemIDHash) order.
-	got, err := s.PeekWheel(ctx, 1, 42, 0, 0, 10, func(it ColdItem) bool {
+	got, err := s.PeekWheel(ctx, 1, PointerHashFromUint64(42), 0, 0, 10, func(it ColdItem) bool {
 		// Must run outside s.mu.
 		_ = s.Stats()
 		return it.ItemIDHash == canceled.ItemIDHash
@@ -572,7 +572,7 @@ func TestPeekWheel_AllLevelsAndRangeAndOrdering(t *testing.T) {
 	}
 
 	// Range-bounded PeekWheel: [now+25s, now+3h] -> only l0Ram, l1, l2.
-	ranged, err := s.PeekWheel(ctx, 1, 42, now+25*1000, now+3*3600*1000, 10, nil)
+	ranged, err := s.PeekWheel(ctx, 1, PointerHashFromUint64(42), now+25*1000, now+3*3600*1000, 10, nil)
 	if err != nil {
 		t.Fatalf("PeekWheel ranged: %v", err)
 	}
@@ -584,7 +584,7 @@ func TestPeekWheel_AllLevelsAndRangeAndOrdering(t *testing.T) {
 	}
 
 	// maxItems cap=2: returns earliest 2 items (l0, l0TieA) even when higher-level buckets exist.
-	capped, err := s.PeekWheel(ctx, 1, 42, 0, 0, 2, func(it ColdItem) bool {
+	capped, err := s.PeekWheel(ctx, 1, PointerHashFromUint64(42), 0, 0, 2, func(it ColdItem) bool {
 		return it.ItemIDHash == canceled.ItemIDHash
 	})
 	if err != nil {
@@ -626,17 +626,17 @@ func TestMinLiveSegmentLSN_And_FIFOPointerSummaries_AcrossRecovery(t *testing.T)
 	// Ptr 10: Normal (LSN 20..21, AtMS now+1000..now+2000) + Priority (LSN 30, AtMS now+200).
 	// Ptr 20: Normal only (LSN 15 -> flushed then drained; LSN 40 stays live).
 	// Wheel: LSN 12 (minimum across entire vshard!).
-	p20Old := makeTestItem(1, 20, now+100, now, 15, 128)
+	p20Old := makeTestItem(1, PointerHashFromUint64(20), now+100, now, 15, 128)
 	p10Norm := []ColdItem{
-		makeTestItem(2, 10, now+1000, now, 20, 128),
-		makeTestItem(3, 10, now+2000, now, 21, 128),
+		makeTestItem(2, PointerHashFromUint64(10), now+1000, now, 20, 128),
+		makeTestItem(3, PointerHashFromUint64(10), now+2000, now, 21, 128),
 	}
-	p10Prio := makeTestItem(4, 10, now+200, now, 30, 128)
-	p20Live := makeTestItem(5, 20, now+3000, now, 40, 128)
-	p30Prio := makeTestItem(6, 30, now+500, now, 50, 128)
-	wMin := makeTestItem(7, 99, now+120*1000, now, 12, 128)
+	p10Prio := makeTestItem(4, PointerHashFromUint64(10), now+200, now, 30, 128)
+	p20Live := makeTestItem(5, PointerHashFromUint64(20), now+3000, now, 40, 128)
+	p30Prio := makeTestItem(6, PointerHashFromUint64(30), now+500, now, 50, 128)
+	wMin := makeTestItem(7, PointerHashFromUint64(99), now+120*1000, now, 12, 128)
 
-	if _, err := s.AppendFIFO(1, 20, LaneNormal, false, []ColdItem{p20Old}); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(20), LaneNormal, false, []ColdItem{p20Old}); err != nil {
 		t.Fatalf("AppendFIFO p20Old: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -644,20 +644,20 @@ func TestMinLiveSegmentLSN_And_FIFOPointerSummaries_AcrossRecovery(t *testing.T)
 	}
 	// Pop p20Old so its slot in the shared 0x11 block is retired while the block stays live!
 	var popped []ColdItem
-	if _, err := s.PopFIFO(ctx, 1, 20, LaneNormal, 1, 0, nil, &popped); err != nil {
+	if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(20), LaneNormal, 1, 0, nil, &popped); err != nil {
 		t.Fatalf("PopFIFO p20Old: %v", err)
 	}
 
-	if _, err := s.AppendFIFO(1, 10, LaneNormal, false, p10Norm); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, p10Norm); err != nil {
 		t.Fatalf("AppendFIFO p10Norm: %v", err)
 	}
-	if _, err := s.AppendFIFO(1, 10, LanePriority, false, []ColdItem{p10Prio}); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LanePriority, false, []ColdItem{p10Prio}); err != nil {
 		t.Fatalf("AppendFIFO p10Prio: %v", err)
 	}
-	if _, err := s.AppendFIFO(1, 20, LaneNormal, false, []ColdItem{p20Live}); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(20), LaneNormal, false, []ColdItem{p20Live}); err != nil {
 		t.Fatalf("AppendFIFO p20Live: %v", err)
 	}
-	if _, err := s.AppendFIFO(1, 30, LanePriority, false, []ColdItem{p30Prio}); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(30), LanePriority, false, []ColdItem{p30Prio}); err != nil {
 		t.Fatalf("AppendFIFO p30Prio: %v", err)
 	}
 	if _, err := s.PutFuture(1, []ColdItem{wMin}); err != nil {
@@ -676,13 +676,13 @@ func TestMinLiveSegmentLSN_And_FIFOPointerSummaries_AcrossRecovery(t *testing.T)
 			t.Fatalf("%s: len(FIFOPointerSummaries) = %d, want 3 (%+v)", label, len(sums), sums)
 		}
 		// Sorted by PointerHash: 10, 20, 30.
-		if sums[0].PointerHash != 10 || sums[0].UnconsumedCount != 3 || sums[0].MinAtMS != now+200 || sums[0].LaneNormalMaxAtMS != now+2000 {
+		if sums[0].PointerHash != PointerHashFromUint64(10) || sums[0].UnconsumedCount != 3 || sums[0].MinAtMS != now+200 || sums[0].LaneNormalMaxAtMS != now+2000 {
 			t.Fatalf("%s: sums[0] = %+v", label, sums[0])
 		}
-		if sums[1].PointerHash != 20 || sums[1].UnconsumedCount != 1 || sums[1].MinAtMS != now+3000 || sums[1].LaneNormalMaxAtMS != now+3000 {
+		if sums[1].PointerHash != PointerHashFromUint64(20) || sums[1].UnconsumedCount != 1 || sums[1].MinAtMS != now+3000 || sums[1].LaneNormalMaxAtMS != now+3000 {
 			t.Fatalf("%s: sums[1] = %+v", label, sums[1])
 		}
-		if sums[2].PointerHash != 30 || sums[2].UnconsumedCount != 1 || sums[2].MinAtMS != now+500 || sums[2].LaneNormalMaxAtMS != math.MinInt64 {
+		if sums[2].PointerHash != PointerHashFromUint64(30) || sums[2].UnconsumedCount != 1 || sums[2].MinAtMS != now+500 || sums[2].LaneNormalMaxAtMS != math.MinInt64 {
 			t.Fatalf("%s: sums[2] = %+v", label, sums[2])
 		}
 	}
@@ -734,14 +734,14 @@ func TestMetadataLeakRegression_ParkedPopAndWheelWatermarks(t *testing.T) {
 	// 1. parkedPtrs: 200 transient unparked pointers + park/unpark cycle -> 0 entries in parkedPtrs!
 	const numTransient = 200
 	for i := 1; i <= numTransient; i++ {
-		ptr := PointerHash(i)
+		ptr := PointerHashFromUint64(uint64(i))
 		it := makeTestItem(uint64(i), ptr, now+int64(i), now, uint64(i), 128)
 		if _, err := s.AppendFIFO(1, ptr, LaneNormal, false, []ColdItem{it}); err != nil {
 			t.Fatalf("AppendFIFO %d: %v", i, err)
 		}
 	}
-	s.SetPointerParked(1, 9999, true)
-	s.SetPointerParked(1, 9999, false)
+	s.SetPointerParked(1, PointerHashFromUint64(9999), true)
+	s.SetPointerParked(1, PointerHashFromUint64(9999), false)
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
 		t.Fatalf("FlushUpTo FIFO: %v", err)
 	}
@@ -749,7 +749,7 @@ func TestMetadataLeakRegression_ParkedPopAndWheelWatermarks(t *testing.T) {
 	// Drain all 200 transient FIFO pointers.
 	for i := 1; i <= numTransient; i++ {
 		var dst []ColdItem
-		ps, err := s.PopFIFO(ctx, 1, PointerHash(i), LaneNormal, 10, 0, nil, &dst)
+		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(uint64(i)), LaneNormal, 10, 0, nil, &dst)
 		if err != nil || !ps.ColdEmpty || len(dst) != 1 {
 			t.Fatalf("PopFIFO %d: ps=%+v len=%d err=%v", i, ps, len(dst), err)
 		}
@@ -757,7 +757,7 @@ func TestMetadataLeakRegression_ParkedPopAndWheelWatermarks(t *testing.T) {
 
 	// 2. wheelSeqWatermarks: 200 transient wheel buckets flushed to disk, then drained via AdvanceWheel.
 	for i := 1; i <= numTransient; i++ {
-		it := makeTestItem(uint64(1000+i), PointerHash(i), now+int64(i)*1000, now, uint64(1000+i), 128)
+		it := makeTestItem(uint64(1000+i), PointerHashFromUint64(uint64(i)), now+int64(i)*1000, now, uint64(1000+i), 128)
 		if _, err := s.PutFuture(1, []ColdItem{it}); err != nil {
 			t.Fatalf("PutFuture %d: %v", i, err)
 		}
@@ -802,8 +802,8 @@ func TestMetadataLeakRegression_ParkedPopAndWheelWatermarks(t *testing.T) {
 	//    BEFORE writing a new checkpoint! The prior checkpoint still holds
 	//    PopOffset{ptr=1, BlockEpoch: oldEpoch, SeqNum: 1, ConsumedIdx: MaxUint32},
 	//    which MUST NOT retire our newer post-prune segment on Recover()!
-	freshItem := makeTestItem(9001, 1, now+5000, now, 3001, 256)
-	if _, err := s.AppendFIFO(1, 1, LaneNormal, false, []ColdItem{freshItem}); err != nil {
+	freshItem := makeTestItem(9001, PointerHashFromUint64(1), now+5000, now, 3001, 256)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{freshItem}); err != nil {
 		t.Fatalf("AppendFIFO post-prune: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -821,7 +821,7 @@ func TestMetadataLeakRegression_ParkedPopAndWheelWatermarks(t *testing.T) {
 		t.Fatalf("Recover after post-prune crash: %v", err)
 	}
 	var got []ColdItem
-	ps, err := s2.PopFIFO(ctx, 1, 1, LaneNormal, 10, 0, nil, &got)
+	ps, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(1), LaneNormal, 10, 0, nil, &got)
 	if err != nil {
 		t.Fatalf("PopFIFO after post-prune recover: %v", err)
 	}
@@ -837,12 +837,12 @@ func TestPopWatermarkRetainedWhileSharedBlockAlive(t *testing.T) {
 	now := clk.NowMS()
 
 	// Put ptr=1 (will drain) and ptr=2 (stays live) into the SAME 0x11 shared block.
-	it1 := makeTestItem(1, 1, now+10, now, 1, 128)
-	it2 := makeTestItem(2, 2, now+20, now, 2, 128)
-	if _, err := s.AppendFIFO(1, 1, LaneNormal, false, []ColdItem{it1}); err != nil {
+	it1 := makeTestItem(1, PointerHashFromUint64(1), now+10, now, 1, 128)
+	it2 := makeTestItem(2, PointerHashFromUint64(2), now+20, now, 2, 128)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{it1}); err != nil {
 		t.Fatalf("AppendFIFO 1: %v", err)
 	}
-	if _, err := s.AppendFIFO(1, 2, LaneNormal, false, []ColdItem{it2}); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(2), LaneNormal, false, []ColdItem{it2}); err != nil {
 		t.Fatalf("AppendFIFO 2: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -850,7 +850,7 @@ func TestPopWatermarkRetainedWhileSharedBlockAlive(t *testing.T) {
 	}
 
 	var popped []ColdItem
-	if _, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 10, 0, nil, &popped); err != nil {
+	if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(1), LaneNormal, 10, 0, nil, &popped); err != nil {
 		t.Fatalf("PopFIFO 1: %v", err)
 	}
 	if len(popped) != 1 {
@@ -864,7 +864,7 @@ func TestPopWatermarkRetainedWhileSharedBlockAlive(t *testing.T) {
 
 	// ptr=1's popWatermark MUST still be retained because the 0x11 block is still live!
 	s.mu.Lock()
-	wm1 := s.popWatermarks[ptrLaneKey{vshard: 1, ptr: 1, lane: LaneNormal}]
+	wm1 := s.popWatermarks[ptrLaneKey{vshard: 1, ptr: PointerHashFromUint64(1), lane: LaneNormal}]
 	s.mu.Unlock()
 	if wm1 == 0 {
 		t.Fatalf("expected popWatermark for ptr=1 to be retained while shared block is live")
@@ -884,11 +884,11 @@ func TestPopWatermarkRetainedWhileSharedBlockAlive(t *testing.T) {
 	}
 
 	var got1, got2 []ColdItem
-	ps1, err := s2.PopFIFO(ctx, 1, 1, LaneNormal, 10, 0, nil, &got1)
+	ps1, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(1), LaneNormal, 10, 0, nil, &got1)
 	if err != nil || len(got1) != 0 || !ps1.ColdEmpty {
 		t.Fatalf("ptr=1 resurrected! got=%d ps=%+v err=%v", len(got1), ps1, err)
 	}
-	ps2, err := s2.PopFIFO(ctx, 1, 2, LaneNormal, 10, 0, nil, &got2)
+	ps2, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(2), LaneNormal, 10, 0, nil, &got2)
 	if err != nil || len(got2) != 1 || !ps2.ColdEmpty {
 		t.Fatalf("ptr=2 missing! got=%d ps=%+v err=%v", len(got2), ps2, err)
 	}

@@ -1107,14 +1107,17 @@ func TestPointerKeyHashingZeroAlloc(t *testing.T) {
 	if p.Slot() != uint16(h1&(SlotCount-1)) {
 		t.Fatalf("Slot mismatch")
 	}
-	if p.PointerHash() != coldqueue.PointerHash(h1) {
-		t.Fatalf("PointerHash mismatch")
+	ph1 := p.PointerHash()
+	ph2 := p.PointerHash()
+	if ph1 != ph2 || ph1.IsZero() {
+		t.Fatalf("PointerHash not deterministic or zero: %s != %s", ph1, ph2)
 	}
 	if p.StripeIndex() != uint8((h1>>32)&255) {
 		t.Fatalf("StripeIndex mismatch")
 	}
 	allocs := testing.AllocsPerRun(100, func() {
 		_ = p.RouteHash()
+		_ = p.PointerHash()
 		_ = p.Slot()
 		_ = p.StripeIndex()
 	})

@@ -29,8 +29,8 @@ func TestPinSnapshotNeverPinsUnsealedActiveBlock(t *testing.T) {
 
 		now := clk.NowMS()
 		// Seed initial dedicated block (ptr=1) so flushAndSealLocked has work to do.
-		if _, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{
-			makeTestItem(1, 1, now+1, now, 1, 70<<10),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{
+			makeTestItem(1, PointerHashFromUint64(1), now+1, now, 1, 70<<10),
 		}); err != nil {
 			t.Fatalf("AppendFIFO ptr=1: %v", err)
 		}
@@ -50,8 +50,8 @@ func TestPinSnapshotNeverPinsUnsealedActiveBlock(t *testing.T) {
 				return nil
 			}
 			p := nextPtr.Add(1)
-			hints, aerr := st.AppendFIFO(0, PointerHash(p), LaneNormal, false, []ColdItem{
-				makeTestItem(p, PointerHash(p), now+int64(p), now, p, 70<<10),
+			hints, aerr := st.AppendFIFO(0, PointerHashFromUint64(uint64(p)), LaneNormal, false, []ColdItem{
+				makeTestItem(p, PointerHashFromUint64(uint64(p)), now+int64(p), now, p, 70<<10),
 			})
 			if aerr == nil && len(hints) == 1 && hints[0].Valid {
 				activeIDsMu.Lock()
@@ -112,8 +112,8 @@ func TestPinSnapshotNeverPinsUnsealedActiveBlock(t *testing.T) {
 		defer func() { _ = st.Close() }()
 
 		now := clk.NowMS()
-		if _, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{
-			makeTestItem(1, 1, now+1, now, 1, 70<<10),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{
+			makeTestItem(1, PointerHashFromUint64(1), now+1, now, 1, 70<<10),
 		}); err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
@@ -185,8 +185,8 @@ func TestOffLockIOFencedByCloseAndWipeForInstall(t *testing.T) {
 
 		appendDone := make(chan error, 1)
 		go func() {
-			_, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{
-				makeTestItem(1, 1, clk.NowMS(), clk.NowMS(), 1, 70<<10),
+			_, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{
+				makeTestItem(1, PointerHashFromUint64(1), clk.NowMS(), clk.NowMS(), 1, 70<<10),
 			})
 			appendDone <- err
 		}()
@@ -251,8 +251,8 @@ func TestOffLockIOFencedByCloseAndWipeForInstall(t *testing.T) {
 
 		appendDone := make(chan error, 1)
 		go func() {
-			_, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{
-				makeTestItem(1, 1, clk.NowMS(), clk.NowMS(), 1, 70<<10),
+			_, err := st.AppendFIFO(0, PointerHashFromUint64(1), LaneNormal, false, []ColdItem{
+				makeTestItem(1, PointerHashFromUint64(1), clk.NowMS(), clk.NowMS(), 1, 70<<10),
 			})
 			appendDone <- err
 		}()
@@ -309,8 +309,8 @@ func TestOffLockIOFencedByCloseAndWipeForInstall(t *testing.T) {
 		if err := st.CompleteSnapshotInstall(); err != nil {
 			t.Fatalf("CompleteSnapshotInstall: %v", err)
 		}
-		if _, err := st.AppendFIFO(0, 2, LaneNormal, false, []ColdItem{
-			makeTestItem(2, 2, clk.NowMS(), clk.NowMS(), 2, 70<<10),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(2), LaneNormal, false, []ColdItem{
+			makeTestItem(2, PointerHashFromUint64(2), clk.NowMS(), clk.NowMS(), 2, 70<<10),
 		}); err != nil {
 			t.Fatalf("AppendFIFO post-wipe: %v", err)
 		}
@@ -333,8 +333,8 @@ func TestOffLockIOFencedByCloseAndWipeForInstall(t *testing.T) {
 
 		now := clk.NowMS()
 		// Create a sealed 0x11 shared block with 1 live slot so DefragStep picks it up after 60s.
-		if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{
-			makeTestItem(1, 10, now+1, now, 1, 512),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{
+			makeTestItem(1, PointerHashFromUint64(10), now+1, now, 1, 512),
 		}); err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
@@ -418,8 +418,8 @@ func TestPinSnapshotNeverAdvancesPastHotCheckpointPayload(t *testing.T) {
 
 	// Flush a newer cold data block at LSN=2 (advances s.maxPersistedLSN to 2,
 	// while the hot Payload checkpoint is still at CheckpointLSN=1).
-	it := makeTestItem(2, 42, now, now, 2, 512)
-	if _, err := s.AppendFIFO(1, 42, LaneNormal, false, []ColdItem{it}); err != nil {
+	it := makeTestItem(2, PointerHashFromUint64(42), now, now, 2, 512)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(42), LaneNormal, false, []ColdItem{it}); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, 2); err != nil {
@@ -467,9 +467,9 @@ func TestSnapshotIncludesCheckpointPinnedPendingRecycleBlocks(t *testing.T) {
 	now := clk.NowMS()
 
 	// Spill 2 jobs into two distinct dedicated 0x10 blocks (3 MiB each > half a 4 MiB block).
-	job1 := makeTestItem(1, 501, now+1, now, 1, 3<<20)
-	job2 := makeTestItem(2, 501, now+2, now, 2, 3<<20)
-	hints, err := sender.AppendFIFO(1, 501, LaneNormal, false, []ColdItem{job1, job2})
+	job1 := makeTestItem(1, PointerHashFromUint64(501), now+1, now, 1, 3<<20)
+	job2 := makeTestItem(2, PointerHashFromUint64(501), now+2, now, 2, 3<<20)
+	hints, err := sender.AppendFIFO(1, PointerHashFromUint64(501), LaneNormal, false, []ColdItem{job1, job2})
 	if err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
@@ -494,7 +494,7 @@ func TestSnapshotIncludesCheckpointPinnedPendingRecycleBlocks(t *testing.T) {
 	// Volatile PopFIFO of job1 drains block1 into BlockStatePendingRecycle while
 	// remaining checkpoint-pinned by ckpt1.
 	var popped1 []ColdItem
-	if _, err := sender.PopFIFO(ctx, 1, 501, LaneNormal, 1, 0, nil, &popped1); err != nil {
+	if _, err := sender.PopFIFO(ctx, 1, PointerHashFromUint64(501), LaneNormal, 1, 0, nil, &popped1); err != nil {
 		t.Fatalf("volatile PopFIFO job1: %v", err)
 	}
 	if len(popped1) != 1 {
@@ -575,7 +575,7 @@ func TestSnapshotIncludesCheckpointPinnedPendingRecycleBlocks(t *testing.T) {
 
 	// Follower MUST recover BOTH job1 and job2!
 	var rxItems []ColdItem
-	psRx, err := receiver.PopFIFO(ctx, 1, 501, LaneNormal, 10, 0, nil, &rxItems)
+	psRx, err := receiver.PopFIFO(ctx, 1, PointerHashFromUint64(501), LaneNormal, 10, 0, nil, &rxItems)
 	if err != nil {
 		t.Fatalf("receiver PopFIFO: %v", err)
 	}
@@ -597,10 +597,10 @@ func TestPhasedInstallKeepsMarkerUntilComplete(t *testing.T) {
 	now := clk.NowMS()
 
 	items := []ColdItem{
-		makeTestItem(1, 601, now+1, now, 1, 512),
-		makeTestItem(2, 601, now+2, now, 2, 512),
+		makeTestItem(1, PointerHashFromUint64(601), now+1, now, 1, 512),
+		makeTestItem(2, PointerHashFromUint64(601), now+2, now, 2, 512),
 	}
-	if _, err := sender.AppendFIFO(1, 601, LaneNormal, false, items); err != nil {
+	if _, err := sender.AppendFIFO(1, PointerHashFromUint64(601), LaneNormal, false, items); err != nil {
 		t.Fatalf("sender AppendFIFO: %v", err)
 	}
 	if err := sender.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -650,7 +650,7 @@ func TestPhasedInstallKeepsMarkerUntilComplete(t *testing.T) {
 		t.Fatalf("LatestCheckpoint after ReloadSnapshotFiles: ok=%v payload=%q", ok, string(ckpt.Payload))
 	}
 	var dummy []ColdItem
-	if _, err := rx1.PopFIFO(ctx, 1, 601, LaneNormal, 10, 0, nil, &dummy); !errors.Is(err, ErrNeedsCatchup) {
+	if _, err := rx1.PopFIFO(ctx, 1, PointerHashFromUint64(601), LaneNormal, 10, 0, nil, &dummy); !errors.Is(err, ErrNeedsCatchup) {
 		t.Fatalf("PopFIFO before CompleteSnapshotInstall: got %v, want ErrNeedsCatchup", err)
 	}
 
@@ -683,7 +683,7 @@ func TestPhasedInstallKeepsMarkerUntilComplete(t *testing.T) {
 	}
 
 	var got []ColdItem
-	ps, err := rx2.PopFIFO(ctx, 1, 601, LaneNormal, 10, 0, nil, &got)
+	ps, err := rx2.PopFIFO(ctx, 1, PointerHashFromUint64(601), LaneNormal, 10, 0, nil, &got)
 	if err != nil {
 		t.Fatalf("rx2 PopFIFO: %v", err)
 	}

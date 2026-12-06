@@ -1050,10 +1050,8 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 
 	slotIdx := w.nextSlot
 	laneOrLevel := uint8(slab.lane)
-	ownerKey := uint64(slab.ptr)
 	if slab.ownerKind == SlotOwnerWheel {
 		laneOrLevel = slab.wheelLevel
-		ownerKey = uint64(slab.bucketTimeSec)
 	}
 	var slotFlags uint16
 	if parked {
@@ -1096,7 +1094,8 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		VShard:        slab.vshard,
 		ItemCount:     uint16(slab.itemCount),
 		ValidBytes:    uint16(slab.payloadLen),
-		OwnerKey:      ownerKey,
+		PointerHash:   slab.ptr,
+		BucketTimeSec: slab.bucketTimeSec,
 		SeqNum:        seq,
 		MinAtMS:       slab.minAtMS,
 		MaxAtMS:       slab.maxAtMS,
@@ -1114,7 +1113,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 	slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
 	slotData := slab.buf[:SharedSlotSize]
 
-	var dirPage [PageSize]byte
+	var dirPage [SlotDirSize]byte
 	if shouldSeal {
 		var dirFlags uint16
 		if parked {
@@ -1173,7 +1172,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			}
 		}
 		if ioErr == nil && shouldSeal {
-			if werr := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); werr != nil {
+			if werr := s.pwriteFull(h.file, dirPage[:], int64(SlotDirStartPageIdx)*PageSize); werr != nil {
 				ioErr = werr
 			} else if serr := s.io.Fdatasync(h.file); serr != nil {
 				ioErr = serr
@@ -1330,7 +1329,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 
 	if shouldSeal {
 		if dirSynced {
-			s.bytesWritten += PageSize
+			s.bytesWritten += SlotDirSize
 			if curMeta.State == BlockStateActive {
 				curMeta.State = BlockStateSealed
 			}
@@ -1658,7 +1657,7 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 			}
 		}
 		if ioErr == nil {
-			if werr := s.pwriteFull(h.file, dirPage[:], int64(SealFooterPageIdx)*PageSize); werr != nil {
+			if werr := s.pwriteFull(h.file, dirPage[:], int64(SlotDirStartPageIdx)*PageSize); werr != nil {
 				ioErr = werr
 			} else if serr := s.io.Fdatasync(h.file); serr != nil {
 				ioErr = serr
@@ -1706,7 +1705,7 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		w.needsRewrite = true
 	}
 	if dirSynced {
-		s.bytesWritten += PageSize
+		s.bytesWritten += SlotDirSize
 		if metaExists && curMeta == meta && curMeta.State == BlockStateActive {
 			curMeta.State = BlockStateSealed
 		}
@@ -3243,7 +3242,7 @@ func (s *ODirectFIFOWheelStore) FIFOPointerSummaries(vshard VShardID) []FIFOPoin
 		out = append(out, *sum)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].PointerHash < out[j].PointerHash
+		return out[i].PointerHash.Compare(out[j].PointerHash) < 0
 	})
 	return out
 }

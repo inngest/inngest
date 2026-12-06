@@ -20,13 +20,13 @@ const (
 	//   [2..4]     reserved
 	//   [4..8]     overflowIdx (0 = none, else 1-based index into overflow slice)
 	//   [8..24]    groupID [16]byte
-	//   [24..80]   job0 (56 bytes, 8-byte aligned)
-	//   [80..136]  job1 (56 bytes, 8-byte aligned)
-	// Total = 136 bytes per slot (pointer-free, zero Go GC scanning).
-	trackerSlotSize    = 136
-	trackerJobRefBytes = 56
+	//   [24..88]   job0 (64 bytes, 8-byte aligned)
+	//   [88..152]  job1 (64 bytes, 8-byte aligned)
+	// Total = 152 bytes per slot (pointer-free, zero Go GC scanning).
+	trackerSlotSize    = 152
+	trackerJobRefBytes = 64
 	trackerJob0Off     = 24
-	trackerJob1Off     = 80
+	trackerJob1Off     = 88
 
 	trackerSlotEmpty    uint8 = 0
 	trackerSlotOccupied uint8 = 1
@@ -55,22 +55,22 @@ func (r JobRef) mutLSN() uint64 {
 
 func encodeJobRef(dst []byte, ref JobRef) {
 	copy(dst[0:16], ref.ItemIDHash[:])
-	binary.LittleEndian.PutUint64(dst[16:24], uint64(ref.PointerHash))
-	binary.LittleEndian.PutUint64(dst[24:32], uint64(ref.AtMS))
-	binary.LittleEndian.PutUint64(dst[32:40], ref.EnqueueLSN)
-	binary.LittleEndian.PutUint64(dst[40:48], ref.LastMutLSN)
-	dst[48] = ref.StateFlags
-	clear(dst[49:56])
+	copy(dst[16:32], ref.PointerHash[:])
+	binary.LittleEndian.PutUint64(dst[32:40], uint64(ref.AtMS))
+	binary.LittleEndian.PutUint64(dst[40:48], ref.EnqueueLSN)
+	binary.LittleEndian.PutUint64(dst[48:56], ref.LastMutLSN)
+	dst[56] = ref.StateFlags
+	clear(dst[57:64])
 }
 
 func decodeJobRef(src []byte) JobRef {
 	var ref JobRef
 	copy(ref.ItemIDHash[:], src[0:16])
-	ref.PointerHash = coldqueue.PointerHash(binary.LittleEndian.Uint64(src[16:24]))
-	ref.AtMS = int64(binary.LittleEndian.Uint64(src[24:32]))
-	ref.EnqueueLSN = binary.LittleEndian.Uint64(src[32:40])
-	ref.LastMutLSN = binary.LittleEndian.Uint64(src[40:48])
-	ref.StateFlags = src[48]
+	copy(ref.PointerHash[:], src[16:32])
+	ref.AtMS = int64(binary.LittleEndian.Uint64(src[32:40]))
+	ref.EnqueueLSN = binary.LittleEndian.Uint64(src[40:48])
+	ref.LastMutLSN = binary.LittleEndian.Uint64(src[48:56])
+	ref.StateFlags = src[56]
 	return ref
 }
 

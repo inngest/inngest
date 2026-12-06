@@ -32,18 +32,28 @@ const (
 	// SharedSlotsPerBlock is the number of 64 KiB slots in Pages 1..992 of a 0x11 block.
 	SharedSlotsPerBlock = 62
 	// SlotHeaderSize is the self-describing header size at the start of each 64 KiB slot.
-	SlotHeaderSize = 104
+	SlotHeaderSize = 112
+	// slotHeaderMinEnqueueLSNOff is the byte offset of MinEnqueueLSN inside SharedSlotHeader.
+	slotHeaderMinEnqueueLSNOff = 80
 	// SharedSlotPayloadCap is the usable item payload capacity per 64 KiB slot.
-	SharedSlotPayloadCap = SharedSlotSize - SlotHeaderSize // 65432
+	SharedSlotPayloadCap = SharedSlotSize - SlotHeaderSize // 65424
+
+	// SlotDirStartPageIdx is the starting page of the 2-page Slot Directory
+	// written to Pages 1022..1023 when sealing a 0x11 QueueFIFOSharedSlab block.
+	SlotDirStartPageIdx = 1022
+	// SlotDirPages is the number of 4 KiB pages occupied by a 0x11 Slot Directory.
+	SlotDirPages = 2
+	// SlotDirSize is the byte size of the 2-page 0x11 Slot Directory (8 KiB).
+	SlotDirSize = SlotDirPages * PageSize
 
 	// MaxDedicatedRecordBytes is the maximum encoded size of one ColdItem record.
 	MaxDedicatedRecordBytes = DataPagesPerBlock * PagePayloadCapacity
 
 	// ItemRecordHeaderSize is the fixed binary header size of a packed ColdItem record.
-	// [TotalLen:4][ItemIDHash:16][PointerHash:8][GroupID:16][AtMS:8][EnqueueLSN:8]
+	// [TotalLen:4][ItemIDHash:16][PointerHash:16][GroupID:16][AtMS:8][EnqueueLSN:8]
 	// [LastMutLSN:8][Flags:2][Attempt:4][ScavengeCount:4][ProvisionalExpiries:4]
-	// [ItemIDLen:2][ConstraintLen:2][PayloadLen:4] = 90 bytes.
-	ItemRecordHeaderSize = 90
+	// [ItemIDLen:2][ConstraintLen:2][PayloadLen:4] = 98 bytes.
+	ItemRecordHeaderSize = 98
 	// ItemRecordTrailerSize is the trailing 4-byte Castagnoli CRC32C.
 	ItemRecordTrailerSize = 4
 	// ItemRecordOverhead is Header + Trailer bytes per packed ColdItem.
@@ -149,7 +159,7 @@ type BlockHeader struct {
 	HeaderCRC32C  uint32
 }
 
-const blockHeaderEncodedSize = 56
+const blockHeaderEncodedSize = 64
 
 func encodeBlockHeaderPage(hdr BlockHeader) [PageSize]byte {
 	var page [PageSize]byte
@@ -165,12 +175,12 @@ func encodeBlockHeaderPage(hdr BlockHeader) [PageSize]byte {
 	page[11] = 0
 	binary.LittleEndian.PutUint32(page[12:16], hdr.BlockID)
 	binary.LittleEndian.PutUint64(page[16:24], hdr.BlockEpoch)
-	binary.LittleEndian.PutUint64(page[24:32], uint64(hdr.PointerHash))
-	binary.LittleEndian.PutUint64(page[32:40], hdr.SeqNum)
-	binary.LittleEndian.PutUint64(page[40:48], uint64(hdr.BucketTimeSec))
-	binary.LittleEndian.PutUint32(page[48:52], hdr.PrevBlockID)
-	crc := checksumCRC32C(page[0:52])
-	binary.LittleEndian.PutUint32(page[52:56], crc)
+	copy(page[24:40], hdr.PointerHash[:])
+	binary.LittleEndian.PutUint64(page[40:48], hdr.SeqNum)
+	binary.LittleEndian.PutUint64(page[48:56], uint64(hdr.BucketTimeSec))
+	binary.LittleEndian.PutUint32(page[56:60], hdr.PrevBlockID)
+	crc := checksumCRC32C(page[0:60])
+	binary.LittleEndian.PutUint32(page[60:64], crc)
 	return page
 }
 
@@ -183,11 +193,13 @@ func decodeBlockHeaderPage(page []byte) (BlockHeader, error) {
 	if magic != BlockHeaderMagic || ver != BlockFormatVersion {
 		return BlockHeader{}, fmt.Errorf("%w: bad block header magic=0x%x ver=%d", ErrCorruptData, magic, ver)
 	}
-	wantCRC := binary.LittleEndian.Uint32(page[52:56])
-	gotCRC := checksumCRC32C(page[0:52])
+	wantCRC := binary.LittleEndian.Uint32(page[60:64])
+	gotCRC := checksumCRC32C(page[0:60])
 	if wantCRC != gotCRC {
 		return BlockHeader{}, fmt.Errorf("%w: block header CRC mismatch (got 0x%x, want 0x%x)", ErrCorruptData, gotCRC, wantCRC)
 	}
+	var ptr PointerHash
+	copy(ptr[:], page[24:40])
 	return BlockHeader{
 		Magic:         magic,
 		Version:       ver,
@@ -198,10 +210,10 @@ func decodeBlockHeaderPage(page []byte) (BlockHeader, error) {
 		WheelLevel:    page[10],
 		BlockID:       binary.LittleEndian.Uint32(page[12:16]),
 		BlockEpoch:    binary.LittleEndian.Uint64(page[16:24]),
-		PointerHash:   PointerHash(binary.LittleEndian.Uint64(page[24:32])),
-		SeqNum:        binary.LittleEndian.Uint64(page[32:40]),
-		BucketTimeSec: int64(binary.LittleEndian.Uint64(page[40:48])),
-		PrevBlockID:   binary.LittleEndian.Uint32(page[48:52]),
+		PointerHash:   ptr,
+		SeqNum:        binary.LittleEndian.Uint64(page[40:48]),
+		BucketTimeSec: int64(binary.LittleEndian.Uint64(page[48:56])),
+		PrevBlockID:   binary.LittleEndian.Uint32(page[56:60]),
 		HeaderCRC32C:  wantCRC,
 	}, nil
 }
@@ -317,18 +329,18 @@ func encodeColdItem(dst []byte, item ColdItem) ([]byte, error) {
 	rec := dst[start : start+totalLen]
 	binary.LittleEndian.PutUint32(rec[0:4], uint32(totalLen))
 	copy(rec[4:20], item.ItemIDHash[:])
-	binary.LittleEndian.PutUint64(rec[20:28], uint64(item.PointerHash))
-	copy(rec[28:44], item.GroupID[:])
-	binary.LittleEndian.PutUint64(rec[44:52], uint64(item.AtMS))
-	binary.LittleEndian.PutUint64(rec[52:60], item.EnqueueLSN)
-	binary.LittleEndian.PutUint64(rec[60:68], item.LastMutLSN)
-	binary.LittleEndian.PutUint16(rec[68:70], item.Flags)
-	binary.LittleEndian.PutUint32(rec[70:74], item.Attempt)
-	binary.LittleEndian.PutUint32(rec[74:78], item.ScavengeCount)
-	binary.LittleEndian.PutUint32(rec[78:82], item.ProvisionalExpiries)
-	binary.LittleEndian.PutUint16(rec[82:84], uint16(len(item.ItemID)))
-	binary.LittleEndian.PutUint16(rec[84:86], uint16(len(item.ConstraintKeys)))
-	binary.LittleEndian.PutUint32(rec[86:90], uint32(len(item.Payload)))
+	copy(rec[20:36], item.PointerHash[:])
+	copy(rec[36:52], item.GroupID[:])
+	binary.LittleEndian.PutUint64(rec[52:60], uint64(item.AtMS))
+	binary.LittleEndian.PutUint64(rec[60:68], item.EnqueueLSN)
+	binary.LittleEndian.PutUint64(rec[68:76], item.LastMutLSN)
+	binary.LittleEndian.PutUint16(rec[76:78], item.Flags)
+	binary.LittleEndian.PutUint32(rec[78:82], item.Attempt)
+	binary.LittleEndian.PutUint32(rec[82:86], item.ScavengeCount)
+	binary.LittleEndian.PutUint32(rec[86:90], item.ProvisionalExpiries)
+	binary.LittleEndian.PutUint16(rec[90:92], uint16(len(item.ItemID)))
+	binary.LittleEndian.PutUint16(rec[92:94], uint16(len(item.ConstraintKeys)))
+	binary.LittleEndian.PutUint32(rec[94:98], uint32(len(item.Payload)))
 
 	off := ItemRecordHeaderSize
 	copy(rec[off:off+len(item.ItemID)], item.ItemID)
@@ -358,23 +370,23 @@ func decodeColdItem(src []byte) (ColdItem, int, error) {
 	if wantCRC != gotCRC {
 		return ColdItem{}, 0, fmt.Errorf("%w: item CRC mismatch (got 0x%x, want 0x%x)", ErrCorruptData, gotCRC, wantCRC)
 	}
-	idLen := int(binary.LittleEndian.Uint16(src[82:84]))
-	cLen := int(binary.LittleEndian.Uint16(src[84:86]))
-	pLen := int(binary.LittleEndian.Uint32(src[86:90]))
+	idLen := int(binary.LittleEndian.Uint16(src[90:92]))
+	cLen := int(binary.LittleEndian.Uint16(src[92:94]))
+	pLen := int(binary.LittleEndian.Uint32(src[94:98]))
 	if ItemRecordOverhead+idLen+cLen+pLen != totalLen {
 		return ColdItem{}, 0, fmt.Errorf("%w: item field lengths mismatch TotalLen", ErrCorruptData)
 	}
 	var item ColdItem
 	copy(item.ItemIDHash[:], src[4:20])
-	item.PointerHash = PointerHash(binary.LittleEndian.Uint64(src[20:28]))
-	copy(item.GroupID[:], src[28:44])
-	item.AtMS = int64(binary.LittleEndian.Uint64(src[44:52]))
-	item.EnqueueLSN = binary.LittleEndian.Uint64(src[52:60])
-	item.LastMutLSN = binary.LittleEndian.Uint64(src[60:68])
-	item.Flags = binary.LittleEndian.Uint16(src[68:70])
-	item.Attempt = binary.LittleEndian.Uint32(src[70:74])
-	item.ScavengeCount = binary.LittleEndian.Uint32(src[74:78])
-	item.ProvisionalExpiries = binary.LittleEndian.Uint32(src[78:82])
+	copy(item.PointerHash[:], src[20:36])
+	copy(item.GroupID[:], src[36:52])
+	item.AtMS = int64(binary.LittleEndian.Uint64(src[52:60]))
+	item.EnqueueLSN = binary.LittleEndian.Uint64(src[60:68])
+	item.LastMutLSN = binary.LittleEndian.Uint64(src[68:76])
+	item.Flags = binary.LittleEndian.Uint16(src[76:78])
+	item.Attempt = binary.LittleEndian.Uint32(src[78:82])
+	item.ScavengeCount = binary.LittleEndian.Uint32(src[82:86])
+	item.ProvisionalExpiries = binary.LittleEndian.Uint32(src[86:90])
 
 	off := ItemRecordHeaderSize
 	if idLen > 0 {
@@ -494,7 +506,7 @@ func decodeSealFooterPage(page []byte, expectedEpoch uint64) (QueueFIFOSealFoote
 	return f, nil
 }
 
-// SharedSlotHeader is the 104-byte self-describing header at the start of each
+// SharedSlotHeader is the 112-byte self-describing header at the start of each
 // 64 KiB slot in a 0x11 QueueFIFOSharedSlab block.
 type SharedSlotHeader struct {
 	SlotMagic     uint32
@@ -525,24 +537,24 @@ func encodeSharedSlot(slotBuf []byte, hdr SharedSlotHeader) {
 	slotBuf[5] = hdr.LaneOrLevel
 	binary.LittleEndian.PutUint16(slotBuf[6:8], uint16(hdr.VShard))
 	binary.LittleEndian.PutUint64(slotBuf[8:16], hdr.BlockEpoch)
-	binary.LittleEndian.PutUint64(slotBuf[16:24], uint64(hdr.PointerHash))
-	binary.LittleEndian.PutUint64(slotBuf[24:32], uint64(hdr.BucketTimeSec))
-	binary.LittleEndian.PutUint64(slotBuf[32:40], hdr.SeqNum)
-	binary.LittleEndian.PutUint64(slotBuf[40:48], uint64(hdr.MinAtMS))
-	binary.LittleEndian.PutUint64(slotBuf[48:56], uint64(hdr.MaxAtMS))
-	binary.LittleEndian.PutUint64(slotBuf[56:64], uint64(hdr.MinGroupTS))
-	binary.LittleEndian.PutUint64(slotBuf[64:72], uint64(hdr.MaxGroupTS))
-	binary.LittleEndian.PutUint64(slotBuf[72:80], hdr.MinEnqueueLSN)
-	binary.LittleEndian.PutUint64(slotBuf[80:88], hdr.MaxEnqueueLSN)
-	binary.LittleEndian.PutUint32(slotBuf[88:92], hdr.ItemCount)
-	binary.LittleEndian.PutUint32(slotBuf[92:96], hdr.ValidBytes)
-	binary.LittleEndian.PutUint16(slotBuf[96:98], hdr.SlotIdx)
-	binary.LittleEndian.PutUint16(slotBuf[98:100], hdr.Flags)
+	copy(slotBuf[16:32], hdr.PointerHash[:])
+	binary.LittleEndian.PutUint64(slotBuf[32:40], uint64(hdr.BucketTimeSec))
+	binary.LittleEndian.PutUint64(slotBuf[40:48], hdr.SeqNum)
+	binary.LittleEndian.PutUint64(slotBuf[48:56], uint64(hdr.MinAtMS))
+	binary.LittleEndian.PutUint64(slotBuf[56:64], uint64(hdr.MaxAtMS))
+	binary.LittleEndian.PutUint64(slotBuf[64:72], uint64(hdr.MinGroupTS))
+	binary.LittleEndian.PutUint64(slotBuf[72:80], uint64(hdr.MaxGroupTS))
+	binary.LittleEndian.PutUint64(slotBuf[80:88], hdr.MinEnqueueLSN)
+	binary.LittleEndian.PutUint64(slotBuf[88:96], hdr.MaxEnqueueLSN)
+	binary.LittleEndian.PutUint32(slotBuf[96:100], hdr.ItemCount)
+	binary.LittleEndian.PutUint32(slotBuf[100:104], hdr.ValidBytes)
+	binary.LittleEndian.PutUint16(slotBuf[104:106], hdr.SlotIdx)
+	binary.LittleEndian.PutUint16(slotBuf[106:108], hdr.Flags)
 
 	h := crc32.New(crc32cTable)
-	_, _ = h.Write(slotBuf[0:100])
+	_, _ = h.Write(slotBuf[0:108])
 	_, _ = h.Write(slotBuf[SlotHeaderSize : SlotHeaderSize+int(hdr.ValidBytes)])
-	binary.LittleEndian.PutUint32(slotBuf[100:104], h.Sum32())
+	binary.LittleEndian.PutUint32(slotBuf[108:112], h.Sum32())
 }
 
 func decodeSharedSlotHeader(slotBuf []byte, expectedEpoch uint64, expectedSlotIdx uint16) (SharedSlotHeader, error) {
@@ -553,26 +565,28 @@ func decodeSharedSlotHeader(slotBuf []byte, expectedEpoch uint64, expectedSlotId
 	if magic != SlotHeaderMagic {
 		return SharedSlotHeader{}, fmt.Errorf("%w: bad slot magic 0x%x", ErrCorruptData, magic)
 	}
+	var ptr PointerHash
+	copy(ptr[:], slotBuf[16:32])
 	hdr := SharedSlotHeader{
 		SlotMagic:     magic,
 		OwnerKind:     slotBuf[4],
 		LaneOrLevel:   slotBuf[5],
 		VShard:        VShardID(binary.LittleEndian.Uint16(slotBuf[6:8])),
 		BlockEpoch:    binary.LittleEndian.Uint64(slotBuf[8:16]),
-		PointerHash:   PointerHash(binary.LittleEndian.Uint64(slotBuf[16:24])),
-		BucketTimeSec: int64(binary.LittleEndian.Uint64(slotBuf[24:32])),
-		SeqNum:        binary.LittleEndian.Uint64(slotBuf[32:40]),
-		MinAtMS:       int64(binary.LittleEndian.Uint64(slotBuf[40:48])),
-		MaxAtMS:       int64(binary.LittleEndian.Uint64(slotBuf[48:56])),
-		MinGroupTS:    int64(binary.LittleEndian.Uint64(slotBuf[56:64])),
-		MaxGroupTS:    int64(binary.LittleEndian.Uint64(slotBuf[64:72])),
-		MinEnqueueLSN: binary.LittleEndian.Uint64(slotBuf[72:80]),
-		MaxEnqueueLSN: binary.LittleEndian.Uint64(slotBuf[80:88]),
-		ItemCount:     binary.LittleEndian.Uint32(slotBuf[88:92]),
-		ValidBytes:    binary.LittleEndian.Uint32(slotBuf[92:96]),
-		SlotIdx:       binary.LittleEndian.Uint16(slotBuf[96:98]),
-		Flags:         binary.LittleEndian.Uint16(slotBuf[98:100]),
-		SlotCRC32C:    binary.LittleEndian.Uint32(slotBuf[100:104]),
+		PointerHash:   ptr,
+		BucketTimeSec: int64(binary.LittleEndian.Uint64(slotBuf[32:40])),
+		SeqNum:        binary.LittleEndian.Uint64(slotBuf[40:48]),
+		MinAtMS:       int64(binary.LittleEndian.Uint64(slotBuf[48:56])),
+		MaxAtMS:       int64(binary.LittleEndian.Uint64(slotBuf[56:64])),
+		MinGroupTS:    int64(binary.LittleEndian.Uint64(slotBuf[64:72])),
+		MaxGroupTS:    int64(binary.LittleEndian.Uint64(slotBuf[72:80])),
+		MinEnqueueLSN: binary.LittleEndian.Uint64(slotBuf[80:88]),
+		MaxEnqueueLSN: binary.LittleEndian.Uint64(slotBuf[88:96]),
+		ItemCount:     binary.LittleEndian.Uint32(slotBuf[96:100]),
+		ValidBytes:    binary.LittleEndian.Uint32(slotBuf[100:104]),
+		SlotIdx:       binary.LittleEndian.Uint16(slotBuf[104:106]),
+		Flags:         binary.LittleEndian.Uint16(slotBuf[106:108]),
+		SlotCRC32C:    binary.LittleEndian.Uint32(slotBuf[108:112]),
 	}
 	if hdr.BlockEpoch != expectedEpoch {
 		return SharedSlotHeader{}, fmt.Errorf("%w: slot %d epoch mismatch", ErrCorruptData, expectedSlotIdx)
@@ -584,7 +598,7 @@ func decodeSharedSlotHeader(slotBuf []byte, expectedEpoch uint64, expectedSlotId
 		return SharedSlotHeader{}, fmt.Errorf("%w: slot %d ValidBytes=%d out of range", ErrCorruptData, expectedSlotIdx, hdr.ValidBytes)
 	}
 	h := crc32.New(crc32cTable)
-	_, _ = h.Write(slotBuf[0:100])
+	_, _ = h.Write(slotBuf[0:108])
 	_, _ = h.Write(slotBuf[SlotHeaderSize : SlotHeaderSize+int(hdr.ValidBytes)])
 	if got := h.Sum32(); got != hdr.SlotCRC32C {
 		return SharedSlotHeader{}, fmt.Errorf("%w: slot %d CRC mismatch (got 0x%x, want 0x%x)", ErrCorruptData, expectedSlotIdx, got, hdr.SlotCRC32C)
@@ -592,15 +606,17 @@ func decodeSharedSlotHeader(slotBuf []byte, expectedEpoch uint64, expectedSlotId
 	return hdr, nil
 }
 
-// SlotDirEntry is a compact 64-byte summary entry stored in Page 1023 of a sealed
-// 0x11 QueueFIFOSharedSlab block (62 × 64 = 3968 bytes + 20 bytes header/CRC = 3988 bytes <= 4096).
+// SlotDirEntry is a compact 72-byte summary entry stored in Pages 1022..1023 of
+// a sealed 0x11 QueueFIFOSharedSlab block (62 × 72 = 4464 bytes + 20 bytes
+// header/CRC = 4484 bytes <= 8192).
 type SlotDirEntry struct {
 	OwnerKind     uint8
 	LaneOrLevel   uint8
 	VShard        VShardID
 	ItemCount     uint16
 	ValidBytes    uint16
-	OwnerKey      uint64 // PointerHash when FIFO, uint64(BucketTimeSec) when Wheel
+	PointerHash   PointerHash // when OwnerKind == SlotOwnerFIFO
+	BucketTimeSec int64       // when OwnerKind == SlotOwnerWheel (shares the 16-byte owner slot on disk)
 	SeqNum        uint64
 	MinAtMS       int64
 	MaxAtMS       int64
@@ -612,8 +628,8 @@ type SlotDirEntry struct {
 
 const (
 	slotDirHeaderSize = 16
-	slotDirEntrySize  = 64
-	slotDirBodySize   = slotDirHeaderSize + SharedSlotsPerBlock*slotDirEntrySize // 3984
+	slotDirEntrySize  = 72
+	slotDirBodySize   = slotDirHeaderSize + SharedSlotsPerBlock*slotDirEntrySize // 4480
 	slotDirLSNSpanMax = math.MaxUint32
 )
 
@@ -635,8 +651,8 @@ func getUint48LE(b []byte) uint64 {
 		uint64(b[5])<<40
 }
 
-func encodeSlotDirPage(blockEpoch uint64, flags uint16, entries []SlotDirEntry) [PageSize]byte {
-	var page [PageSize]byte
+func encodeSlotDirPage(blockEpoch uint64, flags uint16, entries []SlotDirEntry) [SlotDirSize]byte {
+	var page [SlotDirSize]byte
 	n := len(entries)
 	if n > SharedSlotsPerBlock {
 		n = SharedSlotsPerBlock
@@ -655,14 +671,18 @@ func encodeSlotDirPage(blockEpoch uint64, flags uint16, entries []SlotDirEntry) 
 		binary.LittleEndian.PutUint16(p[2:4], uint16(e.VShard))
 		binary.LittleEndian.PutUint16(p[4:6], e.ItemCount)
 		binary.LittleEndian.PutUint16(p[6:8], e.ValidBytes)
-		binary.LittleEndian.PutUint64(p[8:16], e.OwnerKey)
-		binary.LittleEndian.PutUint64(p[16:24], e.SeqNum)
-		binary.LittleEndian.PutUint64(p[24:32], uint64(e.MinAtMS))
-		binary.LittleEndian.PutUint64(p[32:40], uint64(e.MaxAtMS))
-		putUint48LE(p[40:46], uint64(e.MinGroupTS))
-		putUint48LE(p[46:52], uint64(e.MaxGroupTS))
-		binary.LittleEndian.PutUint64(p[52:60], e.MaxEnqueueLSN)
-		binary.LittleEndian.PutUint32(p[60:64], e.LSNSpan)
+		if e.OwnerKind == SlotOwnerWheel {
+			binary.LittleEndian.PutUint64(p[8:16], uint64(e.BucketTimeSec))
+		} else {
+			copy(p[8:24], e.PointerHash[:])
+		}
+		binary.LittleEndian.PutUint64(p[24:32], e.SeqNum)
+		binary.LittleEndian.PutUint64(p[32:40], uint64(e.MinAtMS))
+		binary.LittleEndian.PutUint64(p[40:48], uint64(e.MaxAtMS))
+		putUint48LE(p[48:54], uint64(e.MinGroupTS))
+		putUint48LE(p[54:60], uint64(e.MaxGroupTS))
+		binary.LittleEndian.PutUint64(p[60:68], e.MaxEnqueueLSN)
+		binary.LittleEndian.PutUint32(p[68:72], e.LSNSpan)
 		off += slotDirEntrySize
 	}
 	crc := checksumCRC32C(page[:slotDirBodySize])
@@ -671,7 +691,7 @@ func encodeSlotDirPage(blockEpoch uint64, flags uint16, entries []SlotDirEntry) 
 }
 
 func decodeSlotDirPage(page []byte, expectedEpoch uint64) (uint16, []SlotDirEntry, error) {
-	if len(page) < PageSize {
+	if len(page) < SlotDirSize {
 		return 0, nil, fmt.Errorf("%w: short slot dir page", ErrCorruptData)
 	}
 	magic := binary.LittleEndian.Uint32(page[0:4])
@@ -696,21 +716,26 @@ func decodeSlotDirPage(page []byte, expectedEpoch uint64) (uint16, []SlotDirEntr
 	off := slotDirHeaderSize
 	for i := 0; i < count; i++ {
 		p := page[off : off+slotDirEntrySize]
-		entries[i] = SlotDirEntry{
+		e := SlotDirEntry{
 			OwnerKind:     p[0],
 			LaneOrLevel:   p[1],
 			VShard:        VShardID(binary.LittleEndian.Uint16(p[2:4])),
 			ItemCount:     binary.LittleEndian.Uint16(p[4:6]),
 			ValidBytes:    binary.LittleEndian.Uint16(p[6:8]),
-			OwnerKey:      binary.LittleEndian.Uint64(p[8:16]),
-			SeqNum:        binary.LittleEndian.Uint64(p[16:24]),
-			MinAtMS:       int64(binary.LittleEndian.Uint64(p[24:32])),
-			MaxAtMS:       int64(binary.LittleEndian.Uint64(p[32:40])),
-			MinGroupTS:    int64(getUint48LE(p[40:46])),
-			MaxGroupTS:    int64(getUint48LE(p[46:52])),
-			MaxEnqueueLSN: binary.LittleEndian.Uint64(p[52:60]),
-			LSNSpan:       binary.LittleEndian.Uint32(p[60:64]),
+			SeqNum:        binary.LittleEndian.Uint64(p[24:32]),
+			MinAtMS:       int64(binary.LittleEndian.Uint64(p[32:40])),
+			MaxAtMS:       int64(binary.LittleEndian.Uint64(p[40:48])),
+			MinGroupTS:    int64(getUint48LE(p[48:54])),
+			MaxGroupTS:    int64(getUint48LE(p[54:60])),
+			MaxEnqueueLSN: binary.LittleEndian.Uint64(p[60:68]),
+			LSNSpan:       binary.LittleEndian.Uint32(p[68:72]),
 		}
+		if e.OwnerKind == SlotOwnerWheel {
+			e.BucketTimeSec = int64(binary.LittleEndian.Uint64(p[8:16]))
+		} else {
+			copy(e.PointerHash[:], p[8:24])
+		}
+		entries[i] = e
 		off += slotDirEntrySize
 	}
 	return flags, entries, nil
@@ -719,7 +744,7 @@ func decodeSlotDirPage(page []byte, expectedEpoch uint64) (uint16, []SlotDirEntr
 // Checkpoint binary framing for single- or multi-block chained 0x13 QueueCheckpointMeta blocks.
 const (
 	ckptHeaderSize        = 56
-	popOffsetEncSize      = 46
+	popOffsetEncSize      = 54
 	fastFwdEncSize        = 24
 	retiredSlotEncSize    = 16
 	liveBlockCutEncSize   = 16
@@ -757,15 +782,15 @@ func encodeCheckpointStream(seqNum uint64, ckpt CheckpointData) ([]byte, uint32,
 	off := ckptHeaderSize
 	for _, po := range ckpt.PopOffsets {
 		binary.LittleEndian.PutUint16(buf[off:off+2], uint16(po.VShard))
-		binary.LittleEndian.PutUint64(buf[off+2:off+10], uint64(po.PointerHash))
-		buf[off+10] = uint8(po.Lane)
-		buf[off+11] = 0
-		binary.LittleEndian.PutUint32(buf[off+12:off+16], po.BlockID)
-		binary.LittleEndian.PutUint64(buf[off+16:off+24], po.BlockEpoch)
-		binary.LittleEndian.PutUint64(buf[off+24:off+32], po.SeqNum)
-		binary.LittleEndian.PutUint16(buf[off+32:off+34], po.SlotIdx)
-		binary.LittleEndian.PutUint32(buf[off+34:off+38], po.ConsumedIdx)
-		binary.LittleEndian.PutUint64(buf[off+38:off+46], po.ConsumedLSN)
+		copy(buf[off+2:off+18], po.PointerHash[:])
+		buf[off+18] = uint8(po.Lane)
+		buf[off+19] = 0
+		binary.LittleEndian.PutUint32(buf[off+20:off+24], po.BlockID)
+		binary.LittleEndian.PutUint64(buf[off+24:off+32], po.BlockEpoch)
+		binary.LittleEndian.PutUint64(buf[off+32:off+40], po.SeqNum)
+		binary.LittleEndian.PutUint16(buf[off+40:off+42], po.SlotIdx)
+		binary.LittleEndian.PutUint32(buf[off+42:off+46], po.ConsumedIdx)
+		binary.LittleEndian.PutUint64(buf[off+46:off+54], po.ConsumedLSN)
 		off += popOffsetEncSize
 	}
 	for _, ff := range ckpt.WheelFastForwards {
@@ -852,16 +877,18 @@ func decodeCheckpointStream(buf []byte, expectedSeq uint64, expectedCRC uint32) 
 	if popCount > 0 {
 		popOffsets = make([]PopOffsetEntry, popCount)
 		for i := 0; i < popCount; i++ {
+			var ptr PointerHash
+			copy(ptr[:], buf[off+2:off+18])
 			popOffsets[i] = PopOffsetEntry{
 				VShard:      VShardID(binary.LittleEndian.Uint16(buf[off : off+2])),
-				PointerHash: PointerHash(binary.LittleEndian.Uint64(buf[off+2 : off+10])),
-				Lane:        LaneID(buf[off+10]),
-				BlockID:     binary.LittleEndian.Uint32(buf[off+12 : off+16]),
-				BlockEpoch:  binary.LittleEndian.Uint64(buf[off+16 : off+24]),
-				SeqNum:      binary.LittleEndian.Uint64(buf[off+24 : off+32]),
-				SlotIdx:     binary.LittleEndian.Uint16(buf[off+32 : off+34]),
-				ConsumedIdx: binary.LittleEndian.Uint32(buf[off+34 : off+38]),
-				ConsumedLSN: binary.LittleEndian.Uint64(buf[off+38 : off+46]),
+				PointerHash: ptr,
+				Lane:        LaneID(buf[off+18]),
+				BlockID:     binary.LittleEndian.Uint32(buf[off+20 : off+24]),
+				BlockEpoch:  binary.LittleEndian.Uint64(buf[off+24 : off+32]),
+				SeqNum:      binary.LittleEndian.Uint64(buf[off+32 : off+40]),
+				SlotIdx:     binary.LittleEndian.Uint16(buf[off+40 : off+42]),
+				ConsumedIdx: binary.LittleEndian.Uint32(buf[off+42 : off+46]),
+				ConsumedLSN: binary.LittleEndian.Uint64(buf[off+46 : off+54]),
 			}
 			off += popOffsetEncSize
 		}

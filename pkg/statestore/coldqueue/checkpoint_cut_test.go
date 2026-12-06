@@ -54,7 +54,7 @@ func TestCheckpointCutPrunesPostCheckpointSharedBlockAndSlots(t *testing.T) {
 	now := clk.NowMS()
 
 	const vshard VShardID = 1
-	const ptr PointerHash = 42
+	var ptr = PointerHashFromUint64(42)
 
 	s1 := openCutTestStore(t, fs, clk, 1<<30) // stay in 0x11 shared slabs
 
@@ -152,7 +152,7 @@ func TestCheckpointCutTruncatesTrailingDedicatedPages(t *testing.T) {
 	now := clk.NowMS()
 
 	const vshard VShardID = 1
-	const ptr PointerHash = 77
+	var ptr = PointerHashFromUint64(77)
 
 	s1 := openCutTestStore(t, fs, clk, 8<<10) // tiny threshold to promote into 0x10 immediately
 
@@ -223,20 +223,20 @@ func TestCheckpointCutDropsAllUncheckpointedBlocksWhenNoCheckpoint(t *testing.T)
 	s1 := openCutTestStore(t, fs, clk, 8<<10)
 
 	// Write 0x11 shared FIFO, 0x10 dedicated FIFO, and 0x12 wheel items with NO checkpoint.
-	if _, err := s1.AppendFIFO(vshard, 10, LaneNormal, false, []ColdItem{
-		makeTestItem(1, 10, now+100, now, 1, 256),
+	if _, err := s1.AppendFIFO(vshard, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{
+		makeTestItem(1, PointerHashFromUint64(10), now+100, now, 1, 256),
 	}); err != nil {
 		t.Fatalf("AppendFIFO 0x11: %v", err)
 	}
 	var ded []ColdItem
 	for i := uint64(2); i <= 10; i++ {
-		ded = append(ded, makeTestItem(i, 20, now+int64(i*100), now, i, 2048))
+		ded = append(ded, makeTestItem(i, PointerHashFromUint64(20), now+int64(i*100), now, i, 2048))
 	}
-	if _, err := s1.AppendFIFO(vshard, 20, LaneNormal, false, ded); err != nil {
+	if _, err := s1.AppendFIFO(vshard, PointerHashFromUint64(20), LaneNormal, false, ded); err != nil {
 		t.Fatalf("AppendFIFO 0x10: %v", err)
 	}
 	if _, err := s1.PutFuture(vshard, []ColdItem{
-		makeTestItem(11, 30, now+120_000, now, 11, 256),
+		makeTestItem(11, PointerHashFromUint64(30), now+120_000, now, 11, 256),
 	}); err != nil {
 		t.Fatalf("PutFuture: %v", err)
 	}
@@ -260,10 +260,10 @@ func TestCheckpointCutDropsAllUncheckpointedBlocksWhenNoCheckpoint(t *testing.T)
 	if st.LiveBlocks != 0 || st.LiveItems != 0 || st.LiveSlots != 0 {
 		t.Fatalf("expected 0 live blocks/items/slots after pruning uncheckpointed vshard, got %+v", st)
 	}
-	if wm := s2.ColdWatermarkMS(vshard, 10, LaneNormal); wm != EmptyWatermarkMS {
+	if wm := s2.ColdWatermarkMS(vshard, PointerHashFromUint64(10), LaneNormal); wm != EmptyWatermarkMS {
 		t.Fatalf("expected EmptyWatermarkMS for ptr 10, got %d", wm)
 	}
-	if wm := s2.ColdWatermarkMS(vshard, 20, LaneNormal); wm != EmptyWatermarkMS {
+	if wm := s2.ColdWatermarkMS(vshard, PointerHashFromUint64(20), LaneNormal); wm != EmptyWatermarkMS {
 		t.Fatalf("expected EmptyWatermarkMS for ptr 20, got %d", wm)
 	}
 }

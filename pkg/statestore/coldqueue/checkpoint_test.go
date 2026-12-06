@@ -26,8 +26,8 @@ func TestWriteCheckpointUpdatesPinsBeforeFreeingOldCkpt(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	now := clk.NowMS()
-	hints, err := st.AppendFIFO(1, 10, LaneNormal, false, []ColdItem{
-		makeTestItem(1, 10, now+1, now, 1, 70<<10),
+	hints, err := st.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, []ColdItem{
+		makeTestItem(1, PointerHashFromUint64(10), now+1, now, 1, 70<<10),
 	})
 	if err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
@@ -97,7 +97,7 @@ func TestWriteCheckpointUpdatesPinsBeforeFreeingOldCkpt(t *testing.T) {
 
 	// 2) Drain dataBlockID right now via PopFIFO: it MUST stay PendingRecycle (pinned by seq 2)!
 	var out []ColdItem
-	if _, err := st.PopFIFO(ctx, 1, 10, LaneNormal, 10, 0, nil, &out); err != nil || len(out) != 1 {
+	if _, err := st.PopFIFO(ctx, 1, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &out); err != nil || len(out) != 1 {
 		close(recycleRelease)
 		t.Fatalf("PopFIFO during old 0x13 recycle: len=%d err=%v", len(out), err)
 	}
@@ -148,8 +148,8 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 		if keepSharedBlockAlive {
 			// Anchor slot 0 in the 0x11 block with an unrelated pointer so the
 			// 0x11 block stays live when ptr=10 drains.
-			anchor := makeTestItem(1, 999, now, now, 1, 256)
-			if _, err := s.AppendFIFO(1, 999, LaneNormal, false, []ColdItem{anchor}); err != nil {
+			anchor := makeTestItem(1, PointerHashFromUint64(999), now, now, 1, 256)
+			if _, err := s.AppendFIFO(1, PointerHashFromUint64(999), LaneNormal, false, []ColdItem{anchor}); err != nil {
 				t.Fatalf("AppendFIFO anchor: %v", err)
 			}
 			if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -159,10 +159,10 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 
 		// 1. Append wave 1 to ptr=10 and flush.
 		wave1 := []ColdItem{
-			makeTestItem(10, 10, now+1, now, 10, 512),
-			makeTestItem(11, 10, now+2, now, 11, 512),
+			makeTestItem(10, PointerHashFromUint64(10), now+1, now, 10, 512),
+			makeTestItem(11, PointerHashFromUint64(10), now+2, now, 11, 512),
 		}
-		if _, err := s.AppendFIFO(1, 10, LaneNormal, false, wave1); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, wave1); err != nil {
 			t.Fatalf("AppendFIFO wave1: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -171,18 +171,18 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 
 		// 2. Drain wave 1 completely.
 		var drained1 []ColdItem
-		ps, err := s.PopFIFO(ctx, 1, 10, LaneNormal, 10, 0, nil, &drained1)
+		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &drained1)
 		if err != nil || !ps.ColdEmpty || len(drained1) != len(wave1) {
 			t.Fatalf("PopFIFO wave1: len=%d empty=%v err=%v", len(drained1), ps.ColdEmpty, err)
 		}
 
 		// 3. Re-append wave 2 to the SAME ptr=10, flush, and checkpoint!
 		wave2 := []ColdItem{
-			makeTestItem(20, 10, now+10, now, 20, 512),
-			makeTestItem(21, 10, now+11, now, 21, 512),
-			makeTestItem(22, 10, now+12, now, 22, 512),
+			makeTestItem(20, PointerHashFromUint64(10), now+10, now, 20, 512),
+			makeTestItem(21, PointerHashFromUint64(10), now+11, now, 21, 512),
+			makeTestItem(22, PointerHashFromUint64(10), now+12, now, 22, 512),
 		}
-		if _, err := s.AppendFIFO(1, 10, LaneNormal, false, wave2); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(10), LaneNormal, false, wave2); err != nil {
 			t.Fatalf("AppendFIFO wave2: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -211,7 +211,7 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 
 		var got []ColdItem
 		for {
-			ps, err := s2.PopFIFO(ctx, 1, 10, LaneNormal, 10, 0, nil, &got)
+			ps, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &got)
 			if err != nil {
 				t.Fatalf("PopFIFO after recover: %v", err)
 			}
@@ -245,9 +245,9 @@ func TestLastMutLSNPersistenceAndWatermark(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	it := makeTestItem(10, 42, now, now, 10, 512)
+	it := makeTestItem(10, PointerHashFromUint64(42), now, now, 10, 512)
 	it.LastMutLSN = 777
-	if _, err := s.AppendFIFO(1, 42, LaneNormal, false, []ColdItem{it}); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(42), LaneNormal, false, []ColdItem{it}); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, 777); err != nil {
@@ -270,7 +270,7 @@ func TestLastMutLSNPersistenceAndWatermark(t *testing.T) {
 		t.Fatalf("recovered MaxPersistedLSN=%d, want 777", got)
 	}
 	var popped []ColdItem
-	if _, err := s2.PopFIFO(ctx, 1, 42, LaneNormal, 10, 0, nil, &popped); err != nil {
+	if _, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(42), LaneNormal, 10, 0, nil, &popped); err != nil {
 		t.Fatalf("PopFIFO: %v", err)
 	}
 	if len(popped) != 1 {

@@ -35,7 +35,7 @@ func TestPopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		const ptr PointerHash = 55
+		var ptr = PointerHashFromUint64(55)
 		now := clk.NowMS()
 
 		// Promote ptr to dedicated RAM by seeding 1 item then popping it, then appending 3 items.
@@ -151,7 +151,7 @@ func TestConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		const ptr PointerHash = 77
+		var ptr = PointerHashFromUint64(77)
 		const total = 20
 		now := clk.NowMS()
 		items := make([]ColdItem, total)
@@ -279,7 +279,7 @@ func TestLanePriorityRejectsAppendAfterPartialFlushError(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	const ptr PointerHash = 88
+	var ptr = PointerHashFromUint64(88)
 	now := clk.NowMS()
 	// Append >64 KiB item + smaller item in LanePriority to open a dedicated 0x10 block.
 	it1 := makeTestItem(1, ptr, now+2000, now, 1, 70<<10)
@@ -389,7 +389,7 @@ func TestAppendFIFOFullDedicatedFlushesStagingBeforeReopen(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
-		const ptr PointerHash = 10
+		var ptr = PointerHashFromUint64(10)
 		now := clk.NowMS()
 		// Fill ptr's 0x10 block so a 5th 1 MiB item won't fit (4 MiB block contains 4 × ~1 MiB).
 		bigPayload := 1000 << 10
@@ -467,8 +467,8 @@ func TestAppendFIFOFullDedicatedFlushesStagingBeforeReopen(t *testing.T) {
 
 		// Now st.dedicated == nil and Goroutine 1 is paused inside recycleBlockLocked!
 		// 1) Occupy the single dedicated buffer slot with another pointer (ptr=99).
-		if _, err := st.AppendFIFO(0, 99, LaneNormal, false, []ColdItem{
-			makeTestItem(99, 99, now+1, now, 99, 70<<10),
+		if _, err := st.AppendFIFO(0, PointerHashFromUint64(99), LaneNormal, false, []ColdItem{
+			makeTestItem(99, PointerHashFromUint64(99), now+1, now, 99, 70<<10),
 		}); err != nil {
 			close(recycleRelease)
 			t.Fatalf("AppendFIFO ptr=99: %v", err)
@@ -539,7 +539,7 @@ func TestAppendFIFOFullDedicatedFlushesStagingBeforeReopen(t *testing.T) {
 		bigPayload := 1000 << 10
 		for i := uint64(1); i <= 4; i++ {
 			if _, err := st.PutFuture(0, []ColdItem{
-				makeTestItem(i, 1, futureMS, now, i, bigPayload),
+				makeTestItem(i, PointerHashFromUint64(1), futureMS, now, i, bigPayload),
 			}); err != nil {
 				t.Fatalf("PutFuture fill %d: %v", i, err)
 			}
@@ -572,7 +572,7 @@ func TestAppendFIFOFullDedicatedFlushesStagingBeforeReopen(t *testing.T) {
 		}
 		hfs.mu.Unlock()
 
-		item5 := makeTestItem(5, 1, futureMS, now, 5, bigPayload)
+		item5 := makeTestItem(5, PointerHashFromUint64(1), futureMS, now, 5, bigPayload)
 		put5Err := make(chan error, 1)
 		go func() {
 			_, err := st.PutFuture(0, []ColdItem{item5})
@@ -588,13 +588,13 @@ func TestAppendFIFOFullDedicatedFlushesStagingBeforeReopen(t *testing.T) {
 
 		// Occupy single dedicated buffer slot with a different bucket, then add a small item to futureMS's staging slab.
 		if _, err := st.PutFuture(0, []ColdItem{
-			makeTestItem(99, 99, futureMS+60_000, now, 99, 70<<10),
+			makeTestItem(99, PointerHashFromUint64(99), futureMS+60_000, now, 99, 70<<10),
 		}); err != nil {
 			close(recycleRelease)
 			t.Fatalf("PutFuture other bucket: %v", err)
 		}
 		if _, err := st.PutFuture(0, []ColdItem{
-			makeTestItem(45, 1, futureMS, now, 45, 512),
+			makeTestItem(45, PointerHashFromUint64(1), futureMS, now, 45, 512),
 		}); err != nil {
 			close(recycleRelease)
 			t.Fatalf("PutFuture staging item: %v", err)
@@ -630,7 +630,7 @@ func TestLanePriorityDiskReadByteBudgetLookahead(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	const ptr PointerHash = 33
+	var ptr = PointerHashFromUint64(33)
 	now := clk.NowMS()
 	// First item >64 KiB (forces dedicated 0x10 block), followed by 40 × 10 KiB items
 	// spanning >100 pages (> 64-page chunk) with strictly ascending AtMS.
@@ -695,8 +695,8 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		now := clk.NowMS()
 
 		// Spill [45] and flush to slot 0 (SeqNum=1).
-		it45 := makeTestItem(1, 50, 45, now, 1, 256)
-		if _, err := s.AppendFIFO(1, 50, LanePriority, false, []ColdItem{it45}); err != nil {
+		it45 := makeTestItem(1, PointerHashFromUint64(50), 45, now, 1, 256)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(50), LanePriority, false, []ColdItem{it45}); err != nil {
 			t.Fatalf("AppendFIFO 45: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -704,8 +704,8 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		}
 
 		// Spill [40] and flush to slot 1 (SeqNum=2).
-		it40 := makeTestItem(2, 50, 40, now, 2, 256)
-		if _, err := s.AppendFIFO(1, 50, LanePriority, false, []ColdItem{it40}); err != nil {
+		it40 := makeTestItem(2, PointerHashFromUint64(50), 40, now, 2, 256)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(50), LanePriority, false, []ColdItem{it40}); err != nil {
 			t.Fatalf("AppendFIFO 40: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -714,7 +714,7 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 
 		// PopFIFO(maxItems=1) MUST return 40 BEFORE 45!
 		var first []ColdItem
-		if _, err := s.PopFIFO(ctx, 1, 50, LanePriority, 1, 0, nil, &first); err != nil {
+		if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(50), LanePriority, 1, 0, nil, &first); err != nil {
 			t.Fatalf("PopFIFO 1: %v", err)
 		}
 		if len(first) != 1 || first[0].AtMS != 40 {
@@ -723,7 +723,7 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		assertItemsEqual(t, first[0], it40)
 
 		var second []ColdItem
-		ps, err := s.PopFIFO(ctx, 1, 50, LanePriority, 1, 0, nil, &second)
+		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(50), LanePriority, 1, 0, nil, &second)
 		if err != nil {
 			t.Fatalf("PopFIFO 2: %v", err)
 		}
@@ -738,10 +738,10 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		now := clk.NowMS()
 
 		// Flush [50, 40] -> internally sorted to [40, 50] in slot 0.
-		it50 := makeTestItem(1, 51, 50, now, 1, 256)
-		it40b := makeTestItem(2, 51, 40, now, 2, 256)
+		it50 := makeTestItem(1, PointerHashFromUint64(51), 50, now, 1, 256)
+		it40b := makeTestItem(2, PointerHashFromUint64(51), 40, now, 2, 256)
 		it40b.ItemIDHash = ItemKeyFromUint64(200)
-		if _, err := s.AppendFIFO(1, 51, LanePriority, false, []ColdItem{it50, it40b}); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(51), LanePriority, false, []ColdItem{it50, it40b}); err != nil {
 			t.Fatalf("AppendFIFO batch1: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -749,10 +749,10 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		}
 
 		// Flush [45, 40a] -> internally sorted to [40a, 45] in slot 1 (40a has smaller ItemIDHash).
-		it45 := makeTestItem(3, 51, 45, now, 3, 256)
-		it40a := makeTestItem(4, 51, 40, now, 4, 256)
+		it45 := makeTestItem(3, PointerHashFromUint64(51), 45, now, 3, 256)
+		it40a := makeTestItem(4, PointerHashFromUint64(51), 40, now, 4, 256)
 		it40a.ItemIDHash = ItemKeyFromUint64(100)
-		if _, err := s.AppendFIFO(1, 51, LanePriority, false, []ColdItem{it45, it40a}); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(51), LanePriority, false, []ColdItem{it45, it40a}); err != nil {
 			t.Fatalf("AppendFIFO batch2: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -760,15 +760,15 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		}
 
 		// Leave [42, 35] unflushed in RAM staging!
-		it42 := makeTestItem(5, 51, 42, now, 5, 256)
-		it35 := makeTestItem(6, 51, 35, now, 6, 256)
-		if _, err := s.AppendFIFO(1, 51, LanePriority, false, []ColdItem{it42, it35}); err != nil {
+		it42 := makeTestItem(5, PointerHashFromUint64(51), 42, now, 5, 256)
+		it35 := makeTestItem(6, PointerHashFromUint64(51), 35, now, 6, 256)
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(51), LanePriority, false, []ColdItem{it42, it35}); err != nil {
 			t.Fatalf("AppendFIFO staging: %v", err)
 		}
 
 		// Pop all 6 items in a single PopFIFO call: must come out strictly ordered by AtMS!
 		var popped []ColdItem
-		ps, err := s.PopFIFO(ctx, 1, 51, LanePriority, 6, 0, nil, &popped)
+		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(51), LanePriority, 6, 0, nil, &popped)
 		if err != nil || !ps.ColdEmpty || len(popped) != 6 {
 			t.Fatalf("PopFIFO all: len=%d empty=%v err=%v", len(popped), ps.ColdEmpty, err)
 		}
@@ -801,9 +801,9 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		items := make([]ColdItem, n)
 		for i := 0; i < n; i++ {
 			lsn := uint64(i + 1)
-			items[i] = makeTestItem(lsn, 52, now+int64(n-i)*10, now, lsn, 2048)
+			items[i] = makeTestItem(lsn, PointerHashFromUint64(52), now+int64(n-i)*10, now, lsn, 2048)
 		}
-		if _, err := s.AppendFIFO(1, 52, LanePriority, false, items); err != nil {
+		if _, err := s.AppendFIFO(1, PointerHashFromUint64(52), LanePriority, false, items); err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
 		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -812,7 +812,7 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 
 		// Pop first 10 items, verify strictly ascending AtMS, then checkpoint & recover!
 		var first10 []ColdItem
-		if _, err := s.PopFIFO(ctx, 1, 52, LanePriority, 10, 0, nil, &first10); err != nil {
+		if _, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(52), LanePriority, 10, 0, nil, &first10); err != nil {
 			t.Fatalf("PopFIFO first10: %v", err)
 		}
 		if len(first10) != 10 {
@@ -847,7 +847,7 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		}
 		var rest []ColdItem
 		for {
-			ps, err := s2.PopFIFO(ctx, 1, 52, LanePriority, 20, 0, nil, &rest)
+			ps, err := s2.PopFIFO(ctx, 1, PointerHashFromUint64(52), LanePriority, 20, 0, nil, &rest)
 			if err != nil {
 				t.Fatalf("PopFIFO rest: %v", err)
 			}
@@ -889,7 +889,7 @@ func TestTornMultiPageRecordDoesNotInfiniteLoopPopFIFO(t *testing.T) {
 			VShardID:    1,
 			BlockID:     1,
 			BlockEpoch:  1,
-			PointerHash: 777,
+			PointerHash: PointerHashFromUint64(777),
 			SeqNum:      1,
 			PrevBlockID: NoPrevBlockID,
 		}
@@ -897,13 +897,13 @@ func TestTornMultiPageRecordDoesNotInfiniteLoopPopFIFO(t *testing.T) {
 
 		items := make([]ColdItem, len(payloadSizes))
 		for i, sz := range payloadSizes {
-			items[i] = makeTestItem(uint64(i+1), 777, now+int64(i), now, uint64(i+1), sz)
+			items[i] = makeTestItem(uint64(i+1), PointerHashFromUint64(777), now+int64(i), now, uint64(i+1), sz)
 		}
 
 		// Pack all items into pages using dedicatedBuf logic.
 		meta := &BlockMeta{BlockID: 1, BlockEpoch: 1, BlockType: BlockTypeFIFODedicated, SeqNum: 1}
 		seg := &coldSegRef{blockID: 1, blockEpoch: 1, blockType: BlockTypeFIFODedicated, seqNum: 1}
-		db := newDedicatedBuf(SlotOwnerFIFO, 1, 777, LaneNormal, 0, 0, meta, seg)
+		db := newDedicatedBuf(SlotOwnerFIFO, 1, PointerHashFromUint64(777), LaneNormal, 0, 0, meta, seg)
 		sTmp, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
 		if err != nil {
 			t.Fatalf("Open tmp: %v", err)
@@ -968,7 +968,7 @@ func TestTornMultiPageRecordDoesNotInfiniteLoopPopFIFO(t *testing.T) {
 		// PopFIFO MUST terminate cleanly in bounded iterations (never infinite loop!).
 		var popped []ColdItem
 		for iter := 0; iter < 100; iter++ {
-			ps, err := s.PopFIFO(ctx, 1, 777, LaneNormal, 10, 0, nil, &popped)
+			ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(777), LaneNormal, 10, 0, nil, &popped)
 			if err != nil {
 				t.Fatalf("PopFIFO iter %d: %v", iter, err)
 			}
@@ -1014,9 +1014,9 @@ func TestPopFIFOChunkedReadsWithNonNilIsCanceled(t *testing.T) {
 	items := make([]ColdItem, total)
 	for i := 0; i < total; i++ {
 		lsn := uint64(i + 1)
-		items[i] = makeTestItem(lsn, 888, now+int64(i), now, lsn, 3900)
+		items[i] = makeTestItem(lsn, PointerHashFromUint64(888), now+int64(i), now, lsn, 3900)
 	}
-	if _, err := s.AppendFIFO(1, 888, LaneNormal, false, items); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(888), LaneNormal, false, items); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -1026,13 +1026,13 @@ func TestPopFIFOChunkedReadsWithNonNilIsCanceled(t *testing.T) {
 	var warmup []ColdItem
 	for {
 		s.mu.Lock()
-		st := s.fifos[ptrLaneKey{vshard: 1, ptr: 888, lane: LaneNormal}]
+		st := s.fifos[ptrLaneKey{vshard: 1, ptr: PointerHashFromUint64(888), lane: LaneNormal}]
 		isDed := st != nil && len(st.segs) > 0 && st.segs[0].blockType == BlockTypeFIFODedicated && st.segs[0].sealed
 		s.mu.Unlock()
 		if isDed {
 			break
 		}
-		ps, err := s.PopFIFO(ctx, 1, 888, LaneNormal, 10, 0, nil, &warmup)
+		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(888), LaneNormal, 10, 0, nil, &warmup)
 		if err != nil {
 			t.Fatalf("warmup PopFIFO: %v", err)
 		}
@@ -1044,7 +1044,7 @@ func TestPopFIFOChunkedReadsWithNonNilIsCanceled(t *testing.T) {
 	// Pop 10 items with a non-nil isCanceled callback (0% canceled): must read ~256 KiB!
 	readsBefore := fs.Stats().BytesRead
 	var dst []ColdItem
-	ps, err := s.PopFIFO(ctx, 1, 888, LaneNormal, 10, 0, func(_ *ColdItem) bool {
+	ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(888), LaneNormal, 10, 0, func(_ *ColdItem) bool {
 		return false
 	}, &dst)
 	if err != nil {
@@ -1063,7 +1063,7 @@ func TestPopFIFOChunkedReadsWithNonNilIsCanceled(t *testing.T) {
 	// Pop 40 live items with 50% canceled: exercises multi-chunk refill while still reading << 4 MiB!
 	readsBefore = fs.Stats().BytesRead
 	dst = dst[:0]
-	ps, err = s.PopFIFO(ctx, 1, 888, LaneNormal, 40, 0, func(it *ColdItem) bool {
+	ps, err = s.PopFIFO(ctx, 1, PointerHashFromUint64(888), LaneNormal, 40, 0, func(it *ColdItem) bool {
 		return it.EnqueueLSN%2 == 0
 	}, &dst)
 	if err != nil {
@@ -1091,9 +1091,9 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 	seg1 := make([]ColdItem, 5)
 	for i := range seg1 {
 		lsn := uint64(i + 1)
-		seg1[i] = makeTestItem(lsn, 42, now+int64(i), now, lsn, 512)
+		seg1[i] = makeTestItem(lsn, PointerHashFromUint64(42), now+int64(i), now, lsn, 512)
 	}
-	if _, err := s.AppendFIFO(1, 42, LaneNormal, false, seg1); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(42), LaneNormal, false, seg1); err != nil {
 		t.Fatalf("AppendFIFO seg1: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -1103,9 +1103,9 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 	seg2 := make([]ColdItem, 5)
 	for i := range seg2 {
 		lsn := uint64(i + 6)
-		seg2[i] = makeTestItem(lsn, 42, now+int64(i+5), now, lsn, 512)
+		seg2[i] = makeTestItem(lsn, PointerHashFromUint64(42), now+int64(i+5), now, lsn, 512)
 	}
-	if _, err := s.AppendFIFO(1, 42, LaneNormal, false, seg2); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(42), LaneNormal, false, seg2); err != nil {
 		t.Fatalf("AppendFIFO seg2: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -1114,7 +1114,7 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 
 	var partialEIO []ColdItem
 	injected := false
-	psEIO, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 10, 0, func(it *ColdItem) bool {
+	psEIO, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(42), LaneNormal, 10, 0, func(it *ColdItem) bool {
 		// Inject a single read EIO right after segment 1's last item is evaluated
 		// so segment 1 commits and segment 2's disk read fails.
 		if it.EnqueueLSN == 5 && !injected {
@@ -1138,7 +1138,7 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 
 	// Subsequent PopFIFO must return segment 2 cleanly with zero duplicates or losses.
 	var restEIO []ColdItem
-	psRest, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 10, 0, nil, &restEIO)
+	psRest, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(42), LaneNormal, 10, 0, nil, &restEIO)
 	if err != nil {
 		t.Fatalf("PopFIFO rest after EIO: %v", err)
 	}
@@ -1153,9 +1153,9 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 	seg3 := make([]ColdItem, 5)
 	for i := range seg3 {
 		lsn := uint64(i + 11)
-		seg3[i] = makeTestItem(lsn, 43, now+int64(i+10), now, lsn, 512)
+		seg3[i] = makeTestItem(lsn, PointerHashFromUint64(43), now+int64(i+10), now, lsn, 512)
 	}
-	if _, err := s.AppendFIFO(1, 43, LaneNormal, false, seg3); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(43), LaneNormal, false, seg3); err != nil {
 		t.Fatalf("AppendFIFO seg3: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -1164,9 +1164,9 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 	seg4 := make([]ColdItem, 5)
 	for i := range seg4 {
 		lsn := uint64(i + 16)
-		seg4[i] = makeTestItem(lsn, 43, now+int64(i+15), now, lsn, 512)
+		seg4[i] = makeTestItem(lsn, PointerHashFromUint64(43), now+int64(i+15), now, lsn, 512)
 	}
-	if _, err := s.AppendFIFO(1, 43, LaneNormal, false, seg4); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(43), LaneNormal, false, seg4); err != nil {
 		t.Fatalf("AppendFIFO seg4: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -1175,7 +1175,7 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 
 	cancelCtx, cancel := context.WithCancel(ctx)
 	var partialCancel []ColdItem
-	psCancel, err := s.PopFIFO(cancelCtx, 1, 43, LaneNormal, 10, 0, func(it *ColdItem) bool {
+	psCancel, err := s.PopFIFO(cancelCtx, 1, PointerHashFromUint64(43), LaneNormal, 10, 0, func(it *ColdItem) bool {
 		if it.EnqueueLSN == 15 {
 			cancel()
 		}
@@ -1195,7 +1195,7 @@ func TestPopFIFOReturnsPartialItemsOnSecondSegmentError(t *testing.T) {
 	}
 
 	var restCancel []ColdItem
-	psRest2, err := s.PopFIFO(ctx, 1, 43, LaneNormal, 10, 0, nil, &restCancel)
+	psRest2, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(43), LaneNormal, 10, 0, nil, &restCancel)
 	if err != nil {
 		t.Fatalf("PopFIFO rest after cancel: %v", err)
 	}
@@ -1222,9 +1222,9 @@ func TestPopFIFOByteCapStopsCleanlyWithOversizedNextItem(t *testing.T) {
 	sixItems := make([]ColdItem, 6)
 	for i := range sixItems {
 		lsn := uint64(i + 1)
-		sixItems[i] = makeTestItem(lsn, 700, now+int64(i), now, lsn, itemPayload)
+		sixItems[i] = makeTestItem(lsn, PointerHashFromUint64(700), now+int64(i), now, lsn, itemPayload)
 	}
-	if _, err := s.AppendFIFO(1, 700, LaneNormal, false, sixItems); err != nil {
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(700), LaneNormal, false, sixItems); err != nil {
 		t.Fatalf("AppendFIFO 6x3MiB: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
@@ -1232,7 +1232,7 @@ func TestPopFIFOByteCapStopsCleanlyWithOversizedNextItem(t *testing.T) {
 	}
 
 	var batch1 []ColdItem
-	ps1, err := s.PopFIFO(ctx, 1, 700, LaneNormal, 100, 16<<20, nil, &batch1)
+	ps1, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(700), LaneNormal, 100, 16<<20, nil, &batch1)
 	if err != nil {
 		t.Fatalf("PopFIFO batch1: %v", err)
 	}
@@ -1244,7 +1244,7 @@ func TestPopFIFOByteCapStopsCleanlyWithOversizedNextItem(t *testing.T) {
 	}
 
 	var batch2 []ColdItem
-	ps2, err := s.PopFIFO(ctx, 1, 700, LaneNormal, 100, 16<<20, nil, &batch2)
+	ps2, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(700), LaneNormal, 100, 16<<20, nil, &batch2)
 	if err != nil {
 		t.Fatalf("PopFIFO batch2: %v", err)
 	}
@@ -1254,15 +1254,15 @@ func TestPopFIFOByteCapStopsCleanlyWithOversizedNextItem(t *testing.T) {
 	assertItemsEqual(t, batch2[0], sixItems[5])
 
 	// 2. Forward progress when the very first item (3 MiB) exceeds maxBytes (1 MiB).
-	bigFirst := makeTestItem(10, 701, now+10, now, 10, itemPayload)
-	if _, err := s.AppendFIFO(1, 701, LaneNormal, false, []ColdItem{bigFirst}); err != nil {
+	bigFirst := makeTestItem(10, PointerHashFromUint64(701), now+10, now, 10, itemPayload)
+	if _, err := s.AppendFIFO(1, PointerHashFromUint64(701), LaneNormal, false, []ColdItem{bigFirst}); err != nil {
 		t.Fatalf("AppendFIFO bigFirst: %v", err)
 	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
 		t.Fatalf("FlushUpTo bigFirst: %v", err)
 	}
 	var single []ColdItem
-	psSingle, err := s.PopFIFO(ctx, 1, 701, LaneNormal, 100, 1<<20, nil, &single)
+	psSingle, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(701), LaneNormal, 100, 1<<20, nil, &single)
 	if err != nil {
 		t.Fatalf("PopFIFO bigFirst: %v", err)
 	}
@@ -1275,17 +1275,18 @@ func TestPopFIFOByteCapStopsCleanlyWithOversizedNextItem(t *testing.T) {
 	// six 10 KiB items with maxBytes=35 KiB -> 3 items (~30 KiB), then 3 items.
 	for _, tc := range []struct {
 		name  string
+		ptrID uint64
 		ptr   PointerHash
 		lane  LaneID
 		flush bool
 	}{
-		{name: "shared-0x11", ptr: 702, lane: LaneNormal, flush: true},
-		{name: "staging-normal", ptr: 703, lane: LaneNormal, flush: false},
-		{name: "staging-priority-mixed", ptr: 704, lane: LanePriority, flush: false},
+		{name: "shared-0x11", ptrID: 702, ptr: PointerHashFromUint64(702), lane: LaneNormal, flush: true},
+		{name: "staging-normal", ptrID: 703, ptr: PointerHashFromUint64(703), lane: LaneNormal, flush: false},
+		{name: "staging-priority-mixed", ptrID: 704, ptr: PointerHashFromUint64(704), lane: LanePriority, flush: false},
 	} {
 		items := make([]ColdItem, 6)
 		for i := range items {
-			lsn := uint64(100 + int(tc.ptr)*10 + i)
+			lsn := uint64(100) + tc.ptrID*10 + uint64(i)
 			items[i] = makeTestItem(lsn, tc.ptr, now+int64(i), now, lsn, 10<<10)
 		}
 		if tc.name == "staging-priority-mixed" {
