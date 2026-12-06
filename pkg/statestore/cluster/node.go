@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,10 +30,14 @@ import (
 )
 
 const (
-	defaultNodeReportInterval    = 300 * time.Millisecond
-	defaultIdemTombstoneAttempts = 10
-	defaultIdemTombstoneWorkers  = 4
-	defaultIdemTombstoneQueue    = 1024
+	defaultNodeReportInterval           = 300 * time.Millisecond
+	defaultIdemTombstoneAttempts        = 20
+	defaultIdemTombstoneInitialBackoff  = 25 * time.Millisecond
+	defaultIdemTombstoneMaxBackoff      = 2 * time.Second
+	defaultIdemTombstoneWorkersPerShard = 2
+	defaultIdemTombstoneShardQueue      = 1024
+	defaultIdemTombstoneMaxLanes        = 64
+	minTableRefreshInterval             = 250 * time.Millisecond
 	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
 	// tombstones when an Idem shard gets a new primary or term.
 	idemRecoveryReemitWindow   = 10 * time.Minute
@@ -410,8 +415,10 @@ type Node struct {
 	runIndexBudget *engine.RunIndexBudget
 	registered     atomic.Bool
 
-	reconcileMu      sync.Mutex
-	reconcileRunning atomic.Bool
+	reconcileMu          sync.Mutex
+	reconcileRunning     atomic.Bool
+	tableRefreshRunning  atomic.Bool
+	tableRefreshLastMono atomic.Int64
 
 	mu                     sync.RWMutex
 	replicas               map[uint32]*mountedShard
@@ -426,12 +433,17 @@ type Node struct {
 	closed                 bool
 	nodeCtx                context.Context
 	nodeCancel             context.CancelFunc
-	reportWakeCh           chan struct{}
-	kvPersistWakeCh        chan struct{}
-	tombstoneCh            chan engine.DeletedTombstoneInfo
-	tombstonePending       atomic.Int64
-	tombstoneDrainMu       sync.Mutex
-	tombstoneDrainCh       chan struct{}
+	reportWakeCh    chan struct{}
+	kvPersistWakeCh chan struct{}
+	// tombstoneLanes partitions async Delete -> IdemShard tombstone delivery by
+	// target Idem shard so a multi-second failover on one Idem shard cannot
+	// starve deliveries to healthy Idem shards.
+	tombstoneMu      sync.Mutex
+	tombstoneLanes   map[uint32]chan engine.DeletedTombstoneInfo
+	tombstoneQueued  atomic.Int64
+	tombstonePending atomic.Int64
+	tombstoneDrainMu sync.Mutex
+	tombstoneDrainCh chan struct{}
 
 	// idemReemitPending holds the Idem shards that got a new primary or term
 	// since idemRecoveryReemitLoop last ran.  advanceTable adds to it and must
@@ -543,11 +555,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		nodeCancel:      nodeCancel,
 		reportWakeCh:    make(chan struct{}, 1),
 		kvPersistWakeCh: make(chan struct{}, 1),
-		tombstoneCh:     make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneQueue),
 		idemReemitWake:  make(chan struct{}, 1),
-	}
-	for range defaultIdemTombstoneWorkers {
-		n.startBGGoroutine(n.tombstoneWorkerLoop)
 	}
 	n.startBGGoroutine(n.idemRecoveryReemitLoop)
 
@@ -3165,12 +3173,62 @@ func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLook
 
 // --- Async IdemShard Tombstone Propagation ---
 
-func (n *Node) tombstoneWorkerLoop() {
+func (n *Node) tombstoneQueueDepth() int64 {
+	if d := n.tombstoneQueued.Load(); d > 0 {
+		return d
+	}
+	return 0
+}
+
+func (n *Node) tombstoneLaneForItem(item engine.DeletedTombstoneInfo) uint32 {
+	if tbl := n.currentTable(); tbl != nil && len(tbl.IdemShardIDs) > 0 {
+		if row, ok := tbl.RouteIdem(item.GlobalKey.Namespace, item.GlobalKey.Key); ok {
+			return row.ShardID % defaultIdemTombstoneMaxLanes
+		}
+	}
+	return 0
+}
+
+func (n *Node) getOrCreateTombstoneLane(laneID uint32) (chan engine.DeletedTombstoneInfo, bool) {
+	n.tombstoneMu.Lock()
+	defer n.tombstoneMu.Unlock()
+	if ch, ok := n.tombstoneLanes[laneID]; ok {
+		return ch, true
+	}
+	if n.nodeCtx == nil || n.nodeCtx.Err() != nil {
+		return nil, false
+	}
+	ch := make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneShardQueue)
+	startedAny := false
+	for range defaultIdemTombstoneWorkersPerShard {
+		if n.startBGGoroutine(func() { n.tombstoneWorkerLoop(ch) }) {
+			startedAny = true
+		}
+	}
+	if !startedAny {
+		return nil, false
+	}
+	if n.tombstoneLanes == nil {
+		n.tombstoneLanes = make(map[uint32]chan engine.DeletedTombstoneInfo)
+	}
+	n.tombstoneLanes[laneID] = ch
+	return ch, true
+}
+
+func (n *Node) tombstoneWorkerLoop(ch chan engine.DeletedTombstoneInfo) {
 	for {
+		if n.nodeCtx.Err() != nil {
+			return
+		}
 		select {
 		case <-n.nodeCtx.Done():
 			return
-		case item := <-n.tombstoneCh:
+		case item := <-ch:
+			n.tombstoneQueued.Add(-1)
+			if n.nodeCtx.Err() != nil {
+				n.finishPendingTombstone()
+				return
+			}
 			n.deliverIdemTombstoneWithRetry(n.nodeCtx, item)
 			n.finishPendingTombstone()
 		}
@@ -3235,13 +3293,23 @@ func (n *Node) enqueueDeletedIdemTombstones(infos []engine.DeletedTombstoneInfo)
 }
 
 func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
+	if n.nodeCtx == nil || n.nodeCtx.Err() != nil {
+		return
+	}
+	ch, ok := n.getOrCreateTombstoneLane(n.tombstoneLaneForItem(item))
+	if !ok {
+		return
+	}
 	n.tombstonePending.Add(1)
+	n.tombstoneQueued.Add(1)
 	select {
 	case <-n.nodeCtx.Done():
+		n.tombstoneQueued.Add(-1)
 		n.finishPendingTombstone()
 		return
-	case n.tombstoneCh <- item:
+	case ch <- item:
 	default:
+		n.tombstoneQueued.Add(-1)
 		n.finishPendingTombstone()
 		// Drop gracefully under extreme backlog; promotion rescan provides
 		// defense-in-depth re-emission.
@@ -3264,52 +3332,190 @@ func (n *Node) onReemitIdemTombstone(ctx context.Context, info engine.DeletedTom
 	}
 }
 
+func idemTombstoneRetryDelay(backoff time.Duration, runID ulid.ULID, attempt int) time.Duration {
+	if backoff <= 0 {
+		return 0
+	}
+	// Deterministic [-20%, 0%] jitter derived from runID + attempt so concurrent
+	// retries across runs spread out without breaking SimClock determinism.
+	h := uint64(runID[15]) ^ (uint64(runID[14]) << 8) ^ uint64(attempt+1)*0x9e3779b97f4a7c15
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	maxSub := backoff / 5
+	if maxSub <= 0 {
+		return backoff
+	}
+	return backoff - time.Duration(h%uint64(maxSub+1))
+}
+
+func shouldRefreshTableForTombstoneErr(rpcErr error, respErrMsg string) bool {
+	if rpcErr != nil {
+		return true
+	}
+	if respErrMsg == "" {
+		return false
+	}
+	return strings.Contains(respErrMsg, ErrNotPrimary.Error()) ||
+		strings.Contains(respErrMsg, engine.ErrFenced.Error()) ||
+		strings.Contains(respErrMsg, ErrWrongShard.Error()) ||
+		strings.Contains(respErrMsg, ErrReplicaClosed.Error()) ||
+		strings.Contains(respErrMsg, engine.ErrEngineClosed.Error()) ||
+		strings.Contains(respErrMsg, "not an idempotency shard") ||
+		strings.Contains(respErrMsg, "fenced")
+}
+
+func isPermanentIdemTombstoneErr(respErrMsg string) bool {
+	return respErrMsg != "" && strings.Contains(respErrMsg, statestore.ErrInvalidArg.Error())
+}
+
+// triggerAsyncTableRefresh asynchronously refreshes the node's routing table
+// when an RPC hits stale routing (ErrNotPrimary, ErrFenced, no primary, or
+// connection error). Throttled by minTableRefreshInterval and coalesced via
+// tableRefreshRunning so bursts of failing retries cannot trigger a storm.
+func (n *Node) triggerAsyncTableRefresh() {
+	if n.coord == nil || n.nodeCtx == nil || n.nodeCtx.Err() != nil {
+		return
+	}
+	nowMono := n.clock.MonoNow()
+	prev := n.tableRefreshLastMono.Load()
+	if prev > 0 && nowMono-time.Duration(prev-1) < minTableRefreshInterval {
+		return
+	}
+	if !n.tableRefreshLastMono.CompareAndSwap(prev, int64(nowMono)+1) {
+		return
+	}
+
+	if refresher, ok := n.coord.(interface {
+		RefreshTable(context.Context) (*Table, error)
+	}); ok {
+		if !n.tableRefreshRunning.CompareAndSwap(false, true) {
+			return
+		}
+		started := n.startBGGoroutine(func() {
+			defer n.tableRefreshRunning.Store(false)
+			refCtx, cancel := withClockTimeout(n.nodeCtx, n.clock, 2*time.Second)
+			defer cancel()
+			if tbl, err := refresher.RefreshTable(refCtx); err == nil && tbl != nil {
+				n.advanceTable(tbl, false)
+			}
+		})
+		if !started {
+			n.tableRefreshRunning.Store(false)
+		}
+		return
+	}
+
+	// Local coordinator: pull any newer committed table immediately and nudge
+	// reportLoop (if started) so a Raft follower can also learn a newer table
+	// from the leader's ReportReply.
+	_ = n.currentTable()
+	select {
+	case n.reportWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 // deliverIdemTombstoneWithRetry reports whether the Idem shard acked the
 // tombstone.
 func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.DeletedTombstoneInfo) bool {
 	if info.GlobalKey.Key == "" || n.transport == nil {
 		return true
 	}
-	backoff := 20 * time.Millisecond
+
+	// Bind delivery to both caller ctx and n.nodeCtx so Node.Close() aborts
+	// in-flight RPCs and retry sleeps immediately without hanging.
+	deliverCtx := ctx
+	if n.nodeCtx != nil && ctx != n.nodeCtx {
+		var cancelDeliver context.CancelFunc
+		deliverCtx, cancelDeliver = context.WithCancel(ctx)
+		stopAfter := context.AfterFunc(n.nodeCtx, cancelDeliver)
+		defer func() {
+			stopAfter()
+			cancelDeliver()
+		}()
+	}
+
+	backoff := defaultIdemTombstoneInitialBackoff
+	var (
+		lastErr    error
+		lastErrMsg string
+		attempts   int
+	)
 
 	for attempt := range defaultIdemTombstoneAttempts {
-		if ctx.Err() != nil || n.nodeCtx.Err() != nil {
+		if deliverCtx.Err() != nil || (n.nodeCtx != nil && n.nodeCtx.Err() != nil) {
 			return false
 		}
+		attempts = attempt + 1
 		tbl := n.currentTable()
 		if tbl == nil || len(tbl.IdemShardIDs) == 0 {
 			return true
 		}
+
+		var (
+			rpcErr     error
+			respErrMsg string
+			refresh    bool
+			permanent  bool
+		)
+
 		idemRow, ok := tbl.RouteIdem(info.GlobalKey.Namespace, info.GlobalKey.Key)
 		if !ok || idemRow.Primary == "" {
-			if err := sleepClock(ctx, n.clock, backoff); err != nil {
-				return false
+			respErrMsg = "no primary for idem shard"
+			refresh = true
+		} else {
+			addr := n.resolveNodeAddr(tbl, idemRow.Primary)
+			payload := EncodeIdemTombstoneReq(IdemTombstoneReqMsg{
+				ShardID:       idemRow.ShardID,
+				AccountID:     info.GlobalKey.Namespace,
+				IdemKey:       info.GlobalKey.Key,
+				RunID:         info.RunID,
+				OrigExpiresMS: info.ExpiresAtMS,
+			})
+			callCtx, cancel := withClockTimeout(deliverCtx, n.clock, 2*time.Second)
+			respID, respBytes, err := n.transport.Call(callCtx, addr, MsgIdemTombstoneReq, payload)
+			cancel()
+			if err == nil && respID == MsgIdemTombstoneResp {
+				if resp, decErr := DecodeIdemTombstoneResp(respBytes); decErr == nil {
+					if resp.OK {
+						n.metrics.recordTombstoneDelivered()
+						return true
+					}
+					respErrMsg = resp.ErrMsg
+				} else {
+					rpcErr = decErr
+				}
+			} else if err != nil {
+				rpcErr = err
+			} else {
+				rpcErr = fmt.Errorf("%w: unexpected idem tombstone response id %d", ErrInvalidMessage, respID)
 			}
-			continue
+			refresh = shouldRefreshTableForTombstoneErr(rpcErr, respErrMsg)
+			permanent = rpcErr == nil && isPermanentIdemTombstoneErr(respErrMsg)
 		}
-		addr := n.resolveNodeAddr(tbl, idemRow.Primary)
-		payload := EncodeIdemTombstoneReq(IdemTombstoneReqMsg{
-			ShardID:       idemRow.ShardID,
-			AccountID:     info.GlobalKey.Namespace,
-			IdemKey:       info.GlobalKey.Key,
-			RunID:         info.RunID,
-			OrigExpiresMS: info.ExpiresAtMS,
-		})
-		callCtx, cancel := withClockTimeout(ctx, n.clock, 2*time.Second)
-		respID, respBytes, err := n.transport.Call(callCtx, addr, MsgIdemTombstoneReq, payload)
-		cancel()
-		if err == nil && respID == MsgIdemTombstoneResp {
-			if resp, decErr := DecodeIdemTombstoneResp(respBytes); decErr == nil && resp.OK {
-				n.metrics.recordTombstoneDelivered()
-				return true
-			}
+
+		if deliverCtx.Err() != nil || (n.nodeCtx != nil && n.nodeCtx.Err() != nil) {
+			return false
+		}
+
+		lastErr = rpcErr
+		lastErrMsg = respErrMsg
+
+		if permanent {
+			n.metrics.recordTombstoneRetry("exhausted")
+			break
+		}
+		if refresh {
+			n.triggerAsyncTableRefresh()
 		}
 		if attempt+1 < defaultIdemTombstoneAttempts {
 			n.metrics.recordTombstoneRetry("retry")
-			if err := sleepClock(ctx, n.clock, backoff); err != nil {
+			delay := idemTombstoneRetryDelay(backoff, info.RunID, attempt)
+			if err := sleepClock(deliverCtx, n.clock, delay); err != nil {
 				return false
 			}
-			backoff = min(backoff*2, 500*time.Millisecond)
+			backoff = min(backoff*2, defaultIdemTombstoneMaxBackoff)
 		} else {
 			n.metrics.recordTombstoneRetry("exhausted")
 		}
@@ -3319,7 +3525,9 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 	slog.Error("cluster: idem tombstone delivery failed",
 		"run_id", info.RunID,
 		"namespace", info.GlobalKey.Namespace,
-		"attempts", defaultIdemTombstoneAttempts,
+		"attempts", attempts,
+		"err", lastErr,
+		"resp_err", lastErrMsg,
 	)
 	return false
 }

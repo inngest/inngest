@@ -971,7 +971,7 @@ func (n *Node) flushShardAndStorageMetrics(
 	}
 
 	if open && !closed {
-		tombstoneDepth = int64(len(n.tombstoneCh))
+		tombstoneDepth = n.tombstoneQueueDepth()
 		if n.walCoord != nil && n.walCoord.WAL() != nil && n.walCoord.WAL().Halted() {
 			degraded = true
 		}
