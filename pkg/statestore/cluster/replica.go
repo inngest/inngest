@@ -4089,6 +4089,12 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 				if len(shard.InSync) <= 1 || !slices.Contains(shard.InSync, peerID) || shard.Primary == peerID {
 					return
 				}
+				// Latency SLA soft-shrinks must never reduce a shard's ISR down
+				// to single-copy RF=1; only hard AckTimeout shrinks may drop
+				// InSync to 1 to preserve availability when a follower dies.
+				if !isHardTimeout && len(shard.InSync) <= 2 {
+					return
+				}
 				useEpoch = shard.Epoch
 			}
 		}

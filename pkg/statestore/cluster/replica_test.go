@@ -1060,15 +1060,20 @@ func TestReplicaSLAShrinkExcludesBulkWritesAndRespectsCircuitBreaker(t *testing.
 			}
 		}
 	}
+	// Even after restoring the other shard to RF=2 so the RF=1 circuit breaker
+	// has headroom, latency_sla soft-shrink must NEVER shrink RF=2 down to RF=1!
 	clk.Advance(time.Second)
 	reportN1()
+	beforeSlowEvents := slowEvents.Load()
 	if _, err := extSvc(n1.eng).SaveStep(ctx, id, "small-trigger", []byte(`"trigger"`)); err != nil {
 		t.Fatalf("SaveStep small-trigger: %v", err)
 	}
-	waitUntil(t, 2*time.Second, "targetShard shrunk by SLA", func() bool {
-		row, _ := coord.Table().Shard(targetShardID)
-		return len(row.InSync) == 1
+	waitUntil(t, 2*time.Second, "slow small-frame callback fired again", func() bool {
+		return slowEvents.Load() > beforeSlowEvents
 	})
+	if row, _ := coord.Table().Shard(targetShardID); len(row.InSync) != 2 {
+		t.Fatalf("latency_sla must never shrink RF=2 down to single-copy RF=1, got %+v", row.InSync)
+	}
 }
 
 func TestReplicaPromotionReemitsRecentDeletedTombstones(t *testing.T) {

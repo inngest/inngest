@@ -464,15 +464,21 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 	}
 	reportHealthyPrimaries(coord, nil)
 
-	// 1st latency shrink succeeds (0/10 < 10%).
+	// Latency SLA soft-shrinks must NEVER shrink RF=2 down to single-copy RF=1.
 	s1, _ := coord.Table().Shard(coord.Table().RunShardIDs[0])
-	require.NoError(t, ctrl.ProposeLatencyShrink(ctx, s1.ShardID, s1.Replicas[1], s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch))
+	err = ctrl.ProposeLatencyShrink(ctx, s1.ShardID, s1.Replicas[1], s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch)
+	require.ErrorIs(t, err, cluster.ErrCircuitBreakerOpen)
+	s1, _ = coord.Table().Shard(s1.ShardID)
+	require.Len(t, s1.InSync, 2)
+
+	// Hard-timeout shrinks on a live follower still enforce the 10% RF=1 circuit
+	// breaker: 1st succeeds (0/10 < 10%), 2nd is blocked (1/10 >= 10%).
+	require.NoError(t, ctrl.ProposeTimeoutShrink(ctx, s1.ShardID, s1.Replicas[1], s1.Primary, s1.PrimaryBootID, s1.Term, s1.Epoch))
 	s1, _ = coord.Table().Shard(s1.ShardID)
 	require.Len(t, s1.InSync, 1)
 
-	// 2nd latency shrink is blocked by the 10% RF=1 circuit breaker (1/10 >= 0.10).
 	s2, _ := coord.Table().Shard(coord.Table().RunShardIDs[1])
-	err = ctrl.ProposeLatencyShrink(ctx, s2.ShardID, s2.Replicas[1], s2.Primary, s2.PrimaryBootID, s2.Term, s2.Epoch)
+	err = ctrl.ProposeTimeoutShrink(ctx, s2.ShardID, s2.Replicas[1], s2.Primary, s2.PrimaryBootID, s2.Term, s2.Epoch)
 	require.ErrorIs(t, err, cluster.ErrCircuitBreakerOpen)
 	s2, _ = coord.Table().Shard(s2.ShardID)
 	require.Len(t, s2.InSync, 2)
@@ -514,7 +520,7 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 	})
 
 	// Pick two shards sharing the same (primaryAZ, followerAZ) pair and report
-	// simultaneous high follower ack latency (> 8ms).
+	// simultaneous high follower ack latency (> 50ms default).
 	var pairShards []cluster.ShardRow
 	var targetAZ0, targetAZ1 string
 	tbl2 := coord2.Table()
@@ -556,7 +562,7 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 			Term:             sh.Term,
 			Role:             "primary",
 			Open:             true,
-			FollowerAckP99US: map[string]uint64{sh.Replicas[1]: 15_000},
+			FollowerAckP99US: map[string]uint64{sh.Replicas[1]: 60_000},
 		}
 	}
 	reportHealthyPrimaries(coord2, byPrimary)
@@ -564,6 +570,9 @@ func TestRF1CircuitBreakerAndAZBrownoutGuard(t *testing.T) {
 	sh0, _ := coord2.Table().Shard(pairShards[0].ShardID)
 	require.False(t, ctrl2.AllowLatencyShrink(coord2.Table(), sh0.ShardID, sh0.Replicas[1], clk.MonoNow()))
 	require.ErrorIs(t, ctrl2.ProposeLatencyShrink(ctx, sh0.ShardID, sh0.Replicas[1], sh0.Primary, sh0.PrimaryBootID, sh0.Term, sh0.Epoch), cluster.ErrCircuitBreakerOpen)
+	// Correlated AZ brownout guard also blocks live-peer timeout shrinks from
+	// dropping to RF=1 even when RF1CircuitBreakerRatio (0.50) would allow it.
+	require.ErrorIs(t, ctrl2.ProposeTimeoutShrink(ctx, sh0.ShardID, sh0.Replicas[1], sh0.Primary, sh0.PrimaryBootID, sh0.Term, sh0.Epoch), cluster.ErrCircuitBreakerOpen)
 }
 
 func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
@@ -575,7 +584,7 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 	_, err := coord.Propose(ctx, cluster.Command{
 		Type:         cluster.CmdInit,
 		Nodes:        threeAZNodes()[:3],
-		RF:           2,
+		RF:           3,
 		NumRunShards: 12,
 	})
 	require.NoError(t, err)
@@ -1758,7 +1767,7 @@ func TestMixedPoolLatencyShrinkAndStepPreservesKVMajority(t *testing.T) {
 		for range 15 {
 			tick++
 			clk.Advance(time.Second)
-			reportCluster(tick, slowRun, 50_000) // 50ms > 8ms run threshold
+			reportCluster(tick, slowRun, 100_000) // 100ms > 50ms run threshold
 			require.NoError(t, ctrl.Step(ctx))
 		}
 	}

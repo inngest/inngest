@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"slices"
 	"sync"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
+
+const wipedPrimaryLogInterval = 30 * time.Second
 
 type leaseBookProvider interface {
 	LeaseBook() *CoordinatorLeaseBook
@@ -90,10 +93,10 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 		cfg.SlowPrimaryHealthyFollowerUS = 2000
 	}
 	if cfg.SlowFollowerThresholdUS == 0 {
-		cfg.SlowFollowerThresholdUS = 8000
+		cfg.SlowFollowerThresholdUS = DefaultSlowFollowerThresholdUS
 	}
 	if cfg.SlowFollowerDuration <= 0 {
-		cfg.SlowFollowerDuration = 3 * time.Second
+		cfg.SlowFollowerDuration = DefaultSlowFollowerDuration
 	}
 	if cfg.KVSlowPrimaryThresholdUS == 0 {
 		cfg.KVSlowPrimaryThresholdUS = DefaultKVSlowFollowerThresholdUS
@@ -176,6 +179,7 @@ type Controller struct {
 	slowPrimarySince          map[uint32]termTimer
 	initPrimarySince          map[uint32]termTimer
 	unhealthyPrimarySince     map[uint32]termTimer
+	wipedPrimaryLogAt         map[uint32]time.Duration
 	slowFollowerSince         map[shardNodeKey]slowFollowerTimer
 	shrinkHistory             map[string][]time.Duration
 	lastShrinkAt              map[shardNodeKey]time.Duration
@@ -204,6 +208,7 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		slowPrimarySince:      map[uint32]termTimer{},
 		initPrimarySince:      map[uint32]termTimer{},
 		unhealthyPrimarySince: map[uint32]termTimer{},
+		wipedPrimaryLogAt:     map[uint32]time.Duration{},
 		slowFollowerSince:     map[shardNodeKey]slowFollowerTimer{},
 		shrinkHistory:         map[string][]time.Duration{},
 		lastShrinkAt:          map[shardNodeKey]time.Duration{},
@@ -456,7 +461,8 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 			break
 		}
 		shard := t.Shards[shardID]
-		if shard.Primary == "" || shard.MinCommittedTerm != shard.Term || len(shard.InSync) <= 1 || !c.isNodeLive(t, reports, shard.Primary, nowMono) || !t.IsPrimaryBootCurrent(shardID) || !c.reportBootMatches(t, reports, shard.Primary) {
+		// Latency SLA soft-shrinks never reduce a shard to single-copy RF=1.
+		if shard.Primary == "" || shard.MinCommittedTerm != shard.Term || len(shard.InSync) <= 2 || !c.isNodeLive(t, reports, shard.Primary, nowMono) || !t.IsPrimaryBootCurrent(shardID) || !c.reportBootMatches(t, reports, shard.Primary) {
 			continue
 		}
 		primaryRep, ok := reports[shard.Primary]
@@ -538,7 +544,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 								return nil
 							}
 							updatedShard, stillExists := t.Shards[shardID]
-							if !stillExists || len(updatedShard.InSync) <= 1 || updatedShard.Primary != shard.Primary {
+							if !stillExists || len(updatedShard.InSync) <= 2 || updatedShard.Primary != shard.Primary {
 								break
 							}
 							shard = updatedShard
@@ -897,6 +903,9 @@ func (c *Controller) planElectWithGrace(
 		}
 
 		if primaryLive && !primaryUnhealthy && !primaryRebooted && len(shard.InSync) > 0 {
+			c.mu.Lock()
+			delete(c.wipedPrimaryLogAt, shardID)
+			c.mu.Unlock()
 			continue
 		}
 
@@ -910,8 +919,12 @@ func (c *Controller) planElectWithGrace(
 
 		cand, ok := c.selectElectCandidate(t, shard, reports, nowMono)
 		if !ok {
+			c.maybeLogWipedPrimaryNoCandidate(t, shard, reports, nowMono, primaryLive, primaryRebooted, primaryUnhealthy)
 			continue
 		}
+		c.mu.Lock()
+		delete(c.wipedPrimaryLogAt, shardID)
+		c.mu.Unlock()
 
 		// Build the explicit post-election InSync set, pruning the dead/failed
 		// prior primary and any dead, rebooted, or diverged peers while
@@ -949,6 +962,52 @@ func (c *Controller) planElectWithGrace(
 		})
 	}
 	return cmds
+}
+
+// maybeLogWipedPrimaryNoCandidate emits a rate-limited error when a live
+// rebooted or unhealthy primary is stuck in mode="init" with LastTerm below
+// MinCommittedTerm and selectElectCandidate finds no eligible ISR candidate
+// (wiped sole-ISR primary disaster condition).
+func (c *Controller) maybeLogWipedPrimaryNoCandidate(
+	t *Table,
+	shard ShardRow,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+	primaryLive bool,
+	primaryRebooted bool,
+	primaryUnhealthy bool,
+) {
+	if shard.Primary == "" || !primaryLive || (!primaryRebooted && !primaryUnhealthy) {
+		return
+	}
+	if !c.reportBootMatches(t, reports, shard.Primary) {
+		return
+	}
+	sr, hasSR := reports[shard.Primary].Report.Shards[shard.ShardID]
+	if !hasSR || sr.Role != "init" || sr.LastTerm >= shard.MinCommittedTerm {
+		return
+	}
+
+	c.mu.Lock()
+	if c.wipedPrimaryLogAt == nil {
+		c.wipedPrimaryLogAt = map[uint32]time.Duration{}
+	}
+	if lastLogAt, logged := c.wipedPrimaryLogAt[shard.ShardID]; logged && nowMono-lastLogAt < wipedPrimaryLogInterval {
+		c.mu.Unlock()
+		return
+	}
+	c.wipedPrimaryLogAt[shard.ShardID] = nowMono
+	c.mu.Unlock()
+
+	slog.Error(
+		"cluster: shard cannot auto-failover; primary has wiped or stale WAL below MinCommittedTerm and no eligible ISR candidate",
+		"shard_id", shard.ShardID,
+		"shard_kind", shard.Kind.String(),
+		"primary", shard.Primary,
+		"last_term", sr.LastTerm,
+		"min_committed_term", shard.MinCommittedTerm,
+		"in_sync", shard.InSync,
+	)
 }
 
 // ElectCandidate captures the fields used to deterministically rank failover
@@ -1325,9 +1384,25 @@ func (c *Controller) isClusterWideLatencySpike(t *Table, kind ShardKind, nowMono
 }
 
 // AllowLatencyShrink reports whether a latency-triggered ShrinkInSync of
-// followerID on shardID is permitted under the cluster-wide load guard, RF=1
-// circuit breaker, and correlated cross-AZ brownout guard.
+// followerID on shardID is permitted. Latency SLA soft-shrinks never reduce a
+// shard's InSync set down to single-copy RF=1 (len(InSync) <= 2); only hard
+// AckTimeout shrinks (ProposeTimeoutShrink) may shrink InSync to 1.
 func (c *Controller) AllowLatencyShrink(t *Table, shardID uint32, followerID string, nowMono time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	shard, ok := t.Shards[shardID]
+	if !ok || len(shard.InSync) <= 2 || followerID == shard.Primary || !slices.Contains(shard.InSync, followerID) {
+		return false
+	}
+	return c.allowShrinkCircuitBreaker(t, shardID, followerID, nowMono)
+}
+
+// allowShrinkCircuitBreaker enforces the cluster-wide latency spike guard, RF=1
+// circuit breaker, and correlated cross-AZ brownout guard. Unlike
+// AllowLatencyShrink, it permits shrinking len(InSync) == 2 down to 1 when the
+// guards pass (used by ProposeTimeoutShrink for live peers).
+func (c *Controller) allowShrinkCircuitBreaker(t *Table, shardID uint32, followerID string, nowMono time.Duration) bool {
 	if t == nil {
 		return false
 	}
@@ -1340,7 +1415,7 @@ func (c *Controller) AllowLatencyShrink(t *Table, shardID uint32, followerID str
 		return false
 	}
 
-	// Only gate latency shrinks that would drop this shard to RF=1.
+	// Only gate shrinks that would drop this shard to RF=1.
 	if t.RF > 1 && len(shard.InSync)-1 == 1 {
 		rf1Count := 0
 		total := 0
@@ -1628,7 +1703,7 @@ func (c *Controller) ProposeTimeoutShrink(
 		if pAge > quietThreshold && fAge <= quietThreshold {
 			return ErrNotPrimary
 		}
-		if !c.AllowLatencyShrink(t, shardID, followerID, nowMono) {
+		if !c.allowShrinkCircuitBreaker(t, shardID, followerID, nowMono) {
 			return ErrCircuitBreakerOpen
 		}
 	}
@@ -2309,6 +2384,11 @@ func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
 	for sid, entry := range c.unhealthyPrimarySince {
 		if shard, ok := t.Shards[sid]; !ok || shard.Term != entry.term {
 			delete(c.unhealthyPrimarySince, sid)
+		}
+	}
+	for sid := range c.wipedPrimaryLogAt {
+		if _, ok := t.Shards[sid]; !ok {
+			delete(c.wipedPrimaryLogAt, sid)
 		}
 	}
 	for k, entry := range c.slowFollowerSince {

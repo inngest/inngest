@@ -25,8 +25,16 @@ const (
 	// on high-RTT links can raise MaxInFlightBatches explicitly.
 	defaultMaxInFlightBatches    = 1
 	defaultAckTimeout            = 100 * time.Millisecond
-	defaultSlowFollowerThreshold = uint64(8000) // 8 ms in microseconds
-	defaultSlowFollowerDuration  = 3 * time.Second
+	// DefaultSlowFollowerThresholdUS is the default slow-follower P99 ack
+	// latency threshold (50 ms) for Run/Idem shards.
+	DefaultSlowFollowerThresholdUS uint64 = 50_000
+	// DefaultSlowFollowerDuration is the default sustained duration (5s) before
+	// a Run/Idem follower exceeding DefaultSlowFollowerThresholdUS is treated
+	// as slow.
+	DefaultSlowFollowerDuration = 5 * time.Second
+
+	defaultSlowFollowerThreshold = DefaultSlowFollowerThresholdUS
+	defaultSlowFollowerDuration  = DefaultSlowFollowerDuration
 	defaultCatchupReadyLag       = uint64(64)
 	defaultPeerRetryBackoff      = 5 * time.Millisecond
 	defaultPeerMaxRetryBackoff   = 100 * time.Millisecond
