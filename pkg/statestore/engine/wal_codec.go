@@ -1658,28 +1658,34 @@ func (e *Engine) checkpointLSNUnlocked() uint64 {
 		for i := range sprigs {
 			sp := &sprigs[i]
 			sp.mu.RLock()
-			limit := int(sp.bumpSlot)
-			if limit > len(sp.entries) {
-				limit = len(sp.entries)
-			}
-			for slot := 0; slot < limit; slot++ {
+			for slot := range sp.hotSlots {
+				if int(slot) >= len(sp.entries) {
+					continue
+				}
 				ent := &sp.entries[slot]
 				tier := ent.TierState()
 				if tier == TierHot || tier == TierColdWithHotDelta || tier == TierFlushing {
-					if lsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i)); lsn > 0 && lsn < minLSN {
+					if lsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i)); lsn > 0 && lsn < minLSN {
 						minLSN = lsn
 					}
-				} else if tier == TierTombstone {
-					tm := sp.tombMetaLocked(uint32(slot))
-					if ent.ColdTombState() == coldTombPending && tm.DeleteLSN > 0 && tm.DeleteLSN < minLSN {
-						minLSN = tm.DeleteLSN
-					}
-					// a truncate can still remove a Delete record above
-					// snapshotLSN.  the WAL from FirstUnflushedLSN then
-					// rebuilds the run's committed hot state.
-					if tm.DeleteLSN > snapshotLSN && tm.FirstUnflushedLSN > 0 && tm.FirstUnflushedLSN < minLSN {
-						minLSN = tm.FirstUnflushedLSN
-					}
+				}
+			}
+			for slot, tm := range sp.tombMeta {
+				if int(slot) >= len(sp.entries) {
+					continue
+				}
+				ent := &sp.entries[slot]
+				if ent.TierState() != TierTombstone {
+					continue
+				}
+				if ent.ColdTombState() == coldTombPending && tm.DeleteLSN > 0 && tm.DeleteLSN < minLSN {
+					minLSN = tm.DeleteLSN
+				}
+				// a truncate can still remove a Delete record above
+				// snapshotLSN.  the WAL from FirstUnflushedLSN then
+				// rebuilds the run's committed hot state.
+				if tm.DeleteLSN > snapshotLSN && tm.FirstUnflushedLSN > 0 && tm.FirstUnflushedLSN < minLSN {
+					minLSN = tm.FirstUnflushedLSN
 				}
 			}
 			sp.mu.RUnlock()
@@ -1974,6 +1980,23 @@ func (e *Engine) recoverFromDisk() error {
 
 func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
 	var (
+		hasWAL    = e.wal != nil
+		walDur    uint64
+		walMinLSN uint64
+	)
+	if hasWAL {
+		walDur = e.shardDurableLSN()
+		walMinLSN = e.wal.ShardMinRetainedLSN(e.shardID)
+	}
+	return e.recoverFromColdFiltered(hasWAL, walDur, walMinLSN)
+}
+
+func (e *Engine) recoverFromColdFiltered(
+	trackDedup bool,
+	walDur uint64,
+	walMinLSN uint64,
+) (map[ulid.ULID]uint64, bool, error) {
+	var (
 		coldFlushedLSN    map[ulid.ULID]uint64
 		legacyRuns        []cold.RecoveredRun
 		hasColdTombstones bool
@@ -1999,11 +2022,18 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 		if sum.flushedLSN > 0 {
-			if coldFlushedLSN == nil {
-				coldFlushedLSN = make(map[ulid.ULID]uint64)
-			}
-			coldFlushedLSN[rr.RunID] = sum.flushedLSN
 			advanceAtomicMax(&e.coldMaxFlushedLSN, sum.flushedLSN)
+			// Only retain coldFlushedLSN entries that could overlap a retained
+			// WAL record during replay (>= walMinLSN) or survive catchup dedup
+			// (> walDur). Historical cold runs strictly below both bounds can
+			// never match any replayed or catchup WAL record, avoiding an O(runs)
+			// Go-heap map allocation during startup recovery.
+			if trackDedup && ((walMinLSN > 0 && sum.flushedLSN >= walMinLSN) || sum.flushedLSN > walDur) {
+				if coldFlushedLSN == nil {
+					coldFlushedLSN = make(map[ulid.ULID]uint64)
+				}
+				coldFlushedLSN[rr.RunID] = sum.flushedLSN
+			}
 		}
 		return nil
 	}

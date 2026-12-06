@@ -35,6 +35,18 @@ const (
 	// before a tombstone slot may be recycled (5 minutes, matching Section 3.3).
 	DefaultTombstoneTTLSec uint32 = 300
 
+	// DefaultRunIndexSoftWatermarkPermille is the shared RunIndexBudget fill
+	// threshold (85.0%) at which client CreateRecord calls shed new runs with
+	// ErrIndexBudgetSoftLimit while allowing in-flight mutations, deletes, and
+	// replication apply to proceed unimpeded.
+	DefaultRunIndexSoftWatermarkPermille = 850
+
+	// DefaultInitialGrowableMaxRuns is the default initial logical run sizing
+	// hint when a RunIndex is created in growable mode (WithRunIndexBudget)
+	// without an explicit WithInitialMaxRuns (65,536 runs across 128 sprigs =
+	// 512 slots/sprig, ~2.5 MiB/shard initial footprint).
+	DefaultInitialGrowableMaxRuns = 1 << 16 // 65,536
+
 	// NilSlot is the 24-bit intrusive hash-chain, free-list, and tombstone-list
 	// terminator (supports up to 16,777,215 slots per sprig).
 	NilSlot uint32 = 0x00FFFFFF
@@ -76,9 +88,138 @@ var (
 	// ErrIndexFull is returned when a sprig has no available slots (all live or
 	// pinned by CanReclaimTombstone).
 	ErrIndexFull = errors.New("engine: run index sprig full")
+	// ErrIndexBudgetSoftLimit is returned to client CreateRecord calls when a
+	// node-wide RunIndexBudget reaches its 85% soft watermark.
+	ErrIndexBudgetSoftLimit = errors.New("engine: run index budget soft limit reached")
 	// ErrIndexClosed is returned when operating on a closed RunIndex.
 	ErrIndexClosed = errors.New("engine: run index closed")
 )
+
+// RunIndexBudget is a thread-safe, lock-free node-wide off-heap byte budget
+// shared across multiple RunIndex/Engine instances on the same node.
+type RunIndexBudget struct {
+	limitBytes  atomic.Int64 // <= 0 means unlimited
+	usedBytes   atomic.Int64
+	softRejects atomic.Uint64
+}
+
+// NewRunIndexBudget creates a shared RunIndexBudget with the given byte cap
+// (<= 0 means unlimited).
+func NewRunIndexBudget(limitBytes int64) *RunIndexBudget {
+	b := &RunIndexBudget{}
+	if limitBytes > 0 {
+		b.limitBytes.Store(limitBytes)
+	}
+	return b
+}
+
+// LimitBytes returns the configured byte limit (0 means unlimited).
+func (b *RunIndexBudget) LimitBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.limitBytes.Load()
+}
+
+// UsedBytes returns the total currently reserved off-heap RunIndex bytes.
+func (b *RunIndexBudget) UsedBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.usedBytes.Load()
+}
+
+// FillRatio returns UsedBytes / LimitBytes, or 0 if unlimited.
+func (b *RunIndexBudget) FillRatio() float64 {
+	if b == nil {
+		return 0
+	}
+	limit := b.limitBytes.Load()
+	if limit <= 0 {
+		return 0
+	}
+	return float64(b.usedBytes.Load()) / float64(limit)
+}
+
+// SoftPressure reports whether the budget has reached or exceeded the 85% soft
+// watermark (DefaultRunIndexSoftWatermarkPermille).
+func (b *RunIndexBudget) SoftPressure() bool {
+	if b == nil {
+		return false
+	}
+	limit := b.limitBytes.Load()
+	if limit <= 0 {
+		return false
+	}
+	used := b.usedBytes.Load()
+	if used <= 0 {
+		return false
+	}
+	if used >= limit {
+		return true
+	}
+	if limit <= math.MaxInt64/1000 {
+		return used*1000 >= limit*DefaultRunIndexSoftWatermarkPermille
+	}
+	return float64(used)*1000.0 >= float64(limit)*float64(DefaultRunIndexSoftWatermarkPermille)
+}
+
+// Reserve atomically reserves delta bytes from the budget via CAS. If delta <= 0
+// it returns true. If limit > 0 and used+delta > limit it returns false without
+// modifying usedBytes.
+func (b *RunIndexBudget) Reserve(delta int64) bool {
+	if b == nil || delta <= 0 {
+		return true
+	}
+	limit := b.limitBytes.Load()
+	for {
+		cur := b.usedBytes.Load()
+		if cur > math.MaxInt64-delta {
+			return false
+		}
+		next := cur + delta
+		if limit > 0 && next > limit {
+			return false
+		}
+		if b.usedBytes.CompareAndSwap(cur, next) {
+			return true
+		}
+	}
+}
+
+// Release atomically returns delta bytes to the budget, clamped at >= 0.
+func (b *RunIndexBudget) Release(delta int64) {
+	if b == nil || delta <= 0 {
+		return
+	}
+	for {
+		cur := b.usedBytes.Load()
+		next := cur - delta
+		if next < 0 {
+			next = 0
+		}
+		if b.usedBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// RecordSoftReject increments the soft-watermark admission rejection counter.
+func (b *RunIndexBudget) RecordSoftReject() {
+	if b == nil {
+		return
+	}
+	b.softRejects.Add(1)
+}
+
+// SoftRejects returns the total number of client CreateRecord calls rejected
+// due to soft watermark pressure.
+func (b *RunIndexBudget) SoftRejects() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.softRejects.Load()
+}
 
 // RunIndexEntry is a 32-byte (half cache line), pointer-free off-heap index
 // record stored inside an anonymous mmap region.
@@ -237,24 +378,36 @@ type tombSlotMeta struct {
 // Delete.LSN <= committedLSN.
 type ReclaimFunc func(runID ulid.ULID, generation uint32, release func())
 
+// isHotTier reports whether tier represents a DRAM-resident hot/delta/flushing
+// run tracked in indexSprig.hotSlots.
+func isHotTier(tier uint8) bool {
+	return tier == TierHot || tier == TierColdWithHotDelta || tier == TierFlushing
+}
+
 // indexSprig is a lock-striped partition inside a RunIndex.
 type indexSprig struct {
 	mu                 sync.RWMutex
 	owner              *RunIndex
-	entries            []RunIndexEntry         // slice into RunIndex.mmapRegion
-	buckets            []uint32                // stores slotIdx+1 (0 = empty), backed by mmapRegion
+	region             []byte                  // per-sprig anonymous mmap [entries | buckets]
+	entries            []RunIndexEntry         // slice into region
+	buckets            []uint32                // stores slotIdx+1 (0 = empty), slice into region
 	tombMeta           map[uint32]tombSlotMeta // lazy sparse metadata for active TierTombstone slots only
 	coldVer            map[uint32]uint32       // lazy sparse coldBlockVer overrides for TierCold slots only
+	hotSlots           map[uint32]struct{}     // lazy O(hotRuns) set of slots in {TierHot, TierColdWithHotDelta, TierFlushing}
 	earlyTombEvictions atomic.Uint64
 	numBuckets         uint32
 	bumpSlot           uint32
 	freeHead           uint32 // intrusive free list via entries[slot].NextSlot() (NilSlot = empty)
 	tombHead           uint32 // oldest tombstone slot (NilSlot = empty)
 	tombTail           uint32 // newest tombstone slot (NilSlot = empty)
+	initialCap         uint32 // shrink floor for this sprig
+	maxCap             uint32 // hard per-sprig ceiling (<= NilSlot - 1)
+	slotCap            atomic.Uint32
 	liveCount          atomic.Uint32
 	tombCount          atomic.Uint32
+	hotCount           atomic.Uint32
 	earlyTombEvicted   atomic.Bool
-	_                  [56]byte // pad to exact 192B (3x64B cache lines) to prevent false sharing
+	_                  [8]byte // pad to exact 192B (3x64B cache lines) to prevent false sharing
 }
 
 // Compile-time assertions: indexSprig MUST be exactly 192 bytes (3x64B cache
@@ -269,6 +422,7 @@ var (
 type RunIndexStats struct {
 	LiveRuns           int64
 	Tombstones         int64
+	HotRuns            int64
 	Capacity           int64
 	AllocatedBytes     int64
 	NumSprigs          int
@@ -276,6 +430,33 @@ type RunIndexStats struct {
 	MaxSprigCapacity   int64
 	MaxSprigFillRatio  float64
 	EarlyTombEvictions uint64
+}
+
+// RunIndexConfig configures a RunIndex constructed via NewRunIndexWithConfig.
+type RunIndexConfig struct {
+	// MaxRuns is the logical run capacity.
+	// When Budget == nil && InitialRuns == 0 (fixed mode), 0 normalizes to
+	// DefaultMaxRuns.
+	// When Budget != nil || InitialRuns > 0 (growable mode), 0 means uncapped
+	// per shard (governed by Budget and the 24-bit per-sprig slot ceiling),
+	// while > 0 acts as an optional hard per-shard ceiling.
+	MaxRuns int
+
+	// InitialRuns is an optional initial logical run sizing hint in growable
+	// mode. When 0 with Budget != nil, defaults to DefaultInitialGrowableMaxRuns
+	// (65,536), clamped to MaxRuns when MaxRuns > 0.
+	InitialRuns int
+
+	// NumSprigs is the lock-striped sprig count (0 = auto-scaled power of 2;
+	// explicit > 0 rounded up to a power of 2).
+	NumSprigs int
+
+	// TombstoneTTLSec is the tombstone retention window in seconds
+	// (0 = DefaultTombstoneTTLSec).
+	TombstoneTTLSec uint32
+
+	// Budget is an optional node-wide shared atomic byte budget.
+	Budget *RunIndexBudget
 }
 
 // RunIndex is an off-heap mmap-backed primary index partitioned across
@@ -287,9 +468,8 @@ type RunIndex struct {
 	CanReclaimTombstone func(slotIdx uint32, ent *RunIndexEntry) bool
 
 	closeMu         sync.Mutex
-	mmapRegion      []byte
-	allocatedBytes  int64
-	slotsPerSprig   int
+	budget          *RunIndexBudget
+	allocatedBytes  atomic.Int64
 	sprigs          atomic.Pointer[[]indexSprig]
 	numSprigs       int
 	sprigMask       uint64
@@ -298,13 +478,64 @@ type RunIndex struct {
 }
 
 type runIndexLayout struct {
-	numSprigs       int
-	slotsPerSprig   int
-	bucketsPerSprig int
-	totalSlots      int
-	totalBuckets    int
-	entriesBytes    int
-	totalBytes      int
+	numSprigs         int
+	initSlotsPerSprig int
+	maxSlotsPerSprig  int
+	slotsPerSprig     int // alias for initSlotsPerSprig (backwards-compat with internal tests)
+	bucketsPerSprig   int
+	regionBytes       int
+	totalBytes        int
+}
+
+func sprigRegionLayout(slots int) (buckets int, entriesBytes int, regionBytes int, err error) {
+	if slots < 4 {
+		slots = 4
+	}
+	if slots > math.MaxInt/2 || uint64(slots) >= uint64(NilSlot) {
+		return 0, 0, 0, fmt.Errorf("engine: slotsPerSprig %d overflows bounds", slots)
+	}
+	// ~1.25x buckets per slot (max load factor ~0.8) with Lemire fast-range
+	// reduction, avoiding 2x..4x power-of-2 bucket over-allocation.
+	extraBuckets := slots / 4
+	if slots > math.MaxInt-extraBuckets {
+		return 0, 0, 0, fmt.Errorf("engine: bucketsPerSprig overflows signed int")
+	}
+	buckets = slots + extraBuckets
+	if buckets < 4 {
+		buckets = 4
+	}
+	if uint64(buckets) > math.MaxUint32 {
+		return 0, 0, 0, fmt.Errorf("engine: bucketsPerSprig %d overflows uint32", buckets)
+	}
+	entrySize := int(unsafe.Sizeof(RunIndexEntry{}))
+	if slots > math.MaxInt/entrySize || buckets > math.MaxInt/4 {
+		return 0, 0, 0, fmt.Errorf("engine: run index sprig mmap size overflow")
+	}
+	entriesBytes = slots * entrySize
+	bucketsBytes := buckets * 4
+	if entriesBytes > math.MaxInt-bucketsBytes {
+		return 0, 0, 0, fmt.Errorf("engine: run index sprig mmap size overflow")
+	}
+	rawBytes := entriesBytes + bucketsBytes
+	if rawBytes <= 0 || rawBytes > math.MaxInt-4095 {
+		return 0, 0, 0, fmt.Errorf("engine: run index sprig mmap size overflow")
+	}
+	regionBytes = (rawBytes + 4095) &^ 4095
+	return buckets, entriesBytes, regionBytes, nil
+}
+
+func mapSprigRegion(slots int) (region []byte, entries []RunIndexEntry, buckets []uint32, numBuckets uint32, err error) {
+	bCnt, entriesBytes, regionBytes, err := sprigRegionLayout(slots)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	region, err = mmapAnon(regionBytes)
+	if err != nil {
+		return nil, nil, nil, 0, fmt.Errorf("engine: mmap run index (%d bytes): %w", regionBytes, err)
+	}
+	entries = unsafe.Slice((*RunIndexEntry)(unsafe.Pointer(&region[0])), slots)
+	buckets = unsafe.Slice((*uint32)(unsafe.Pointer(&region[entriesBytes])), bCnt)
+	return region, entries, buckets, uint32(bCnt), nil
 }
 
 // defaultNumSprigsFor picks a power-of-2 sprig count in [1, DefaultIndexSprigs]
@@ -328,6 +559,34 @@ func bucketIndex(h uint64, numBuckets uint32) uint32 {
 	return uint32((uint64(uint32(h>>32)) * uint64(numBuckets)) >> 32)
 }
 
+func slotsWithHeadroom(maxRuns, numSprigs int) (int, error) {
+	minRuns := numSprigs * 4
+	if maxRuns < minRuns {
+		maxRuns = minRuns
+	}
+	// Overflow-safe ceiling division (maxRuns >= 4).
+	mean := (maxRuns-1)/numSprigs + 1
+	slotsPerSprig := mean
+	if numSprigs > 1 {
+		// Provision balls-into-bins headroom (>5 sigma + 16 slots) per sprig so
+		// uniform random ULIDs fit 100% of maxRuns across all sprigs without
+		// hitting ErrIndexFull prematurely. Single-sprig indices have zero
+		// inter-sprig hash skew and preserve exact capacity.
+		headroom := int(math.Ceil(5.0*math.Sqrt(float64(mean)))) + 16
+		if slotsPerSprig > math.MaxInt-headroom {
+			return 0, fmt.Errorf("engine: slotsPerSprig %d + headroom %d overflows bounds", slotsPerSprig, headroom)
+		}
+		slotsPerSprig += headroom
+	}
+	if slotsPerSprig < 4 {
+		slotsPerSprig = 4
+	}
+	if slotsPerSprig > math.MaxInt/2 || uint64(slotsPerSprig) >= uint64(NilSlot) {
+		return 0, fmt.Errorf("engine: slotsPerSprig %d overflows bounds", slotsPerSprig)
+	}
+	return slotsPerSprig, nil
+}
+
 func computeRunIndexLayout(maxRuns int, numSprigs int) (runIndexLayout, error) {
 	if numSprigs < 0 || maxRuns < 0 {
 		return runIndexLayout{}, fmt.Errorf("engine: invalid run index bounds (maxRuns=%d, numSprigs=%d)", maxRuns, numSprigs)
@@ -349,85 +608,105 @@ func computeRunIndexLayout(maxRuns int, numSprigs int) (runIndexLayout, error) {
 		return runIndexLayout{}, fmt.Errorf("engine: numSprigs %d overflows supported bounds", numSprigs)
 	}
 
-	minRuns := numSprigs * 4
-	if maxRuns < minRuns {
-		maxRuns = minRuns
+	slotsPerSprig, err := slotsWithHeadroom(maxRuns, numSprigs)
+	if err != nil {
+		return runIndexLayout{}, err
 	}
-	// Overflow-safe ceiling division (maxRuns >= 4).
-	mean := (maxRuns-1)/numSprigs + 1
-	slotsPerSprig := mean
-	if numSprigs > 1 {
-		// Provision balls-into-bins headroom (>5 sigma + 16 slots) per sprig so
-		// uniform random ULIDs fit 100% of maxRuns across all sprigs without
-		// hitting ErrIndexFull prematurely. Single-sprig indices have zero
-		// inter-sprig hash skew and preserve exact capacity.
-		headroom := int(math.Ceil(5.0*math.Sqrt(float64(mean)))) + 16
-		if slotsPerSprig > math.MaxInt-headroom {
-			return runIndexLayout{}, fmt.Errorf("engine: slotsPerSprig %d + headroom %d overflows bounds", slotsPerSprig, headroom)
-		}
-		slotsPerSprig += headroom
+	bucketsPerSprig, _, regionBytes, err := sprigRegionLayout(slotsPerSprig)
+	if err != nil {
+		return runIndexLayout{}, err
 	}
-	if slotsPerSprig < 4 {
-		slotsPerSprig = 4
-	}
-	if slotsPerSprig > math.MaxInt/2 || uint64(slotsPerSprig) >= uint64(NilSlot) {
-		return runIndexLayout{}, fmt.Errorf("engine: slotsPerSprig %d overflows bounds", slotsPerSprig)
-	}
-	// ~1.25x buckets per slot (max load factor ~0.8) with Lemire fast-range
-	// reduction, avoiding 2x..4x power-of-2 bucket over-allocation.
-	extraBuckets := slotsPerSprig / 4
-	if slotsPerSprig > math.MaxInt-extraBuckets {
-		return runIndexLayout{}, fmt.Errorf("engine: bucketsPerSprig overflows signed int")
-	}
-	bucketsPerSprig := slotsPerSprig + extraBuckets
-	if bucketsPerSprig < 4 {
-		bucketsPerSprig = 4
-	}
-	if uint64(bucketsPerSprig) > math.MaxUint32 {
-		return runIndexLayout{}, fmt.Errorf("engine: bucketsPerSprig %d overflows uint32", bucketsPerSprig)
-	}
-
-	if slotsPerSprig > math.MaxInt/numSprigs || bucketsPerSprig > math.MaxInt/numSprigs {
-		return runIndexLayout{}, fmt.Errorf("engine: index size overflow")
-	}
-	totalSlots := numSprigs * slotsPerSprig
-	totalBuckets := numSprigs * bucketsPerSprig
-	if totalSlots <= 0 || totalBuckets <= 0 {
-		return runIndexLayout{}, fmt.Errorf("engine: index size overflow")
-	}
-
-	entrySize := int(unsafe.Sizeof(RunIndexEntry{}))
-	if totalSlots > math.MaxInt/entrySize || totalBuckets > math.MaxInt/4 {
+	if regionBytes > math.MaxInt/numSprigs {
 		return runIndexLayout{}, fmt.Errorf("engine: run index mmap size overflow")
 	}
-	entriesBytes := totalSlots * entrySize
-	bucketsBytes := totalBuckets * 4
-	// Layout inside mmapRegion (32-byte and 4-byte aligned, page-rounded):
-	//   [entries | buckets]
-	if entriesBytes > math.MaxInt-bucketsBytes {
-		return runIndexLayout{}, fmt.Errorf("engine: run index mmap size overflow")
-	}
-	rawBytes := entriesBytes + bucketsBytes
-	if rawBytes <= 0 || rawBytes > math.MaxInt-4095 {
-		return runIndexLayout{}, fmt.Errorf("engine: run index mmap size overflow")
-	}
-	totalBytes := (rawBytes + 4095) &^ 4095
+	totalBytes := numSprigs * regionBytes
 
 	return runIndexLayout{
-		numSprigs:       numSprigs,
-		slotsPerSprig:   slotsPerSprig,
-		bucketsPerSprig: bucketsPerSprig,
-		totalSlots:      totalSlots,
-		totalBuckets:    totalBuckets,
-		entriesBytes:    entriesBytes,
-		totalBytes:      totalBytes,
+		numSprigs:         numSprigs,
+		initSlotsPerSprig: slotsPerSprig,
+		maxSlotsPerSprig:  slotsPerSprig,
+		slotsPerSprig:     slotsPerSprig,
+		bucketsPerSprig:   bucketsPerSprig,
+		regionBytes:       regionBytes,
+		totalBytes:        totalBytes,
+	}, nil
+}
+
+func computeGrowableRunIndexLayout(maxRuns int, initialRuns int, numSprigs int) (runIndexLayout, error) {
+	if numSprigs < 0 || maxRuns < 0 || initialRuns < 0 {
+		return runIndexLayout{}, fmt.Errorf("engine: invalid run index bounds (maxRuns=%d, initialRuns=%d, numSprigs=%d)", maxRuns, initialRuns, numSprigs)
+	}
+	if maxRuns > maxIndexRuns {
+		return runIndexLayout{}, fmt.Errorf("engine: maxRuns %d exceeds max %d", maxRuns, maxIndexRuns)
+	}
+	if initialRuns > maxIndexRuns {
+		return runIndexLayout{}, fmt.Errorf("engine: initialRuns %d exceeds max %d", initialRuns, maxIndexRuns)
+	}
+	if numSprigs == 0 {
+		if maxRuns == 0 {
+			numSprigs = DefaultIndexSprigs
+		} else {
+			numSprigs = defaultNumSprigsFor(maxRuns)
+		}
+	}
+	if numSprigs > maxIndexSprigs {
+		return runIndexLayout{}, fmt.Errorf("engine: numSprigs %d exceeds max %d", numSprigs, maxIndexSprigs)
+	}
+	numSprigs = nextPow2(numSprigs)
+	if numSprigs == 0 || numSprigs > maxIndexSprigs {
+		return runIndexLayout{}, fmt.Errorf("engine: numSprigs %d overflows supported bounds", numSprigs)
+	}
+
+	var maxSlotsPerSprig int
+	if maxRuns == 0 {
+		maxSlotsPerSprig = int(NilSlot - 1)
+	} else {
+		var err error
+		maxSlotsPerSprig, err = slotsWithHeadroom(maxRuns, numSprigs)
+		if err != nil {
+			return runIndexLayout{}, err
+		}
+	}
+
+	initRuns := initialRuns
+	if initRuns == 0 {
+		initRuns = DefaultInitialGrowableMaxRuns
+	}
+	if maxRuns > 0 && initRuns > maxRuns {
+		initRuns = maxRuns
+	}
+	initSlotsPerSprig := (initRuns-1)/numSprigs + 1
+	if initSlotsPerSprig < 4 {
+		initSlotsPerSprig = 4
+	}
+	if initSlotsPerSprig > maxSlotsPerSprig {
+		initSlotsPerSprig = maxSlotsPerSprig
+	}
+
+	bucketsPerSprig, _, regionBytes, err := sprigRegionLayout(initSlotsPerSprig)
+	if err != nil {
+		return runIndexLayout{}, err
+	}
+	if regionBytes > math.MaxInt/numSprigs {
+		return runIndexLayout{}, fmt.Errorf("engine: run index mmap size overflow")
+	}
+	totalBytes := numSprigs * regionBytes
+
+	return runIndexLayout{
+		numSprigs:         numSprigs,
+		initSlotsPerSprig: initSlotsPerSprig,
+		maxSlotsPerSprig:  maxSlotsPerSprig,
+		slotsPerSprig:     initSlotsPerSprig,
+		bucketsPerSprig:   bucketsPerSprig,
+		regionBytes:       regionBytes,
+		totalBytes:        totalBytes,
 	}, nil
 }
 
 // EstimateRunIndexBytes returns the exact off-heap anonymous mmap byte
-// footprint of a RunIndex configured with maxRuns (0 = DefaultMaxRuns) and
-// numSprigs (0 = auto-scaled power-of-2 in [1, DefaultIndexSprigs] targeting
-// ~4096 runs/sprig; ~5.0 MiB / ~40 B/run for default 128K runs).
+// footprint of a fixed RunIndex configured with maxRuns (0 = DefaultMaxRuns)
+// and numSprigs (0 = auto-scaled power-of-2 in [1, DefaultIndexSprigs]
+// targeting ~4096 runs/sprig).
 func EstimateRunIndexBytes(maxRuns int, numSprigs int) (int64, error) {
 	layout, err := computeRunIndexLayout(maxRuns, numSprigs)
 	if err != nil {
@@ -436,32 +715,64 @@ func EstimateRunIndexBytes(maxRuns int, numSprigs int) (int64, error) {
 	return int64(layout.totalBytes), nil
 }
 
-// NewRunIndex allocates an off-heap RunIndex with capacity for at least maxRuns
-// entries partitioned across numSprigs (0 = auto-scaled power-of-2 in
-// [1, DefaultIndexSprigs] targeting ~4096 runs/sprig; explicit > 0 rounded up
-// to a power of 2).
+// EstimateInitialRunIndexBytes returns the initial off-heap anonymous mmap byte
+// footprint of a growable RunIndex configured with maxRuns (0 = uncapped per
+// shard), initialRuns (0 = DefaultInitialGrowableMaxRuns = 65,536, clamped to
+// maxRuns when maxRuns > 0), and numSprigs (0 = auto-scaled).
+func EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs int) (int64, error) {
+	layout, err := computeGrowableRunIndexLayout(maxRuns, initialRuns, numSprigs)
+	if err != nil {
+		return 0, err
+	}
+	return int64(layout.totalBytes), nil
+}
+
+// NewRunIndex allocates a fixed-capacity off-heap RunIndex with capacity for at
+// least maxRuns entries partitioned across numSprigs (0 = auto-scaled power-of-2
+// in [1, DefaultIndexSprigs] targeting ~4096 runs/sprig; explicit > 0 rounded
+// up to a power of 2).
 func NewRunIndex(maxRuns int, numSprigs int, tombstoneTTLSec uint32) (*RunIndex, error) {
-	layout, err := computeRunIndexLayout(maxRuns, numSprigs)
+	return NewRunIndexWithConfig(RunIndexConfig{
+		MaxRuns:         maxRuns,
+		NumSprigs:       numSprigs,
+		TombstoneTTLSec: tombstoneTTLSec,
+	})
+}
+
+// NewRunIndexWithConfig allocates an off-heap RunIndex according to cfg. When
+// cfg.Budget != nil or cfg.InitialRuns > 0, each sprig starts small and grows
+// independently by doubling on demand up to its cap and shared Budget.
+func NewRunIndexWithConfig(cfg RunIndexConfig) (*RunIndex, error) {
+	if cfg.InitialRuns < 0 {
+		return nil, fmt.Errorf("engine: invalid run index bounds (maxRuns=%d, initialRuns=%d, numSprigs=%d)", cfg.MaxRuns, cfg.InitialRuns, cfg.NumSprigs)
+	}
+	var (
+		layout runIndexLayout
+		err    error
+	)
+	if cfg.Budget != nil || cfg.InitialRuns > 0 {
+		layout, err = computeGrowableRunIndexLayout(cfg.MaxRuns, cfg.InitialRuns, cfg.NumSprigs)
+	} else {
+		layout, err = computeRunIndexLayout(cfg.MaxRuns, cfg.NumSprigs)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	region, err := mmapAnon(layout.totalBytes)
-	if err != nil {
-		return nil, fmt.Errorf("engine: mmap run index (%d bytes): %w", layout.totalBytes, err)
+	totalInitBytes := int64(layout.totalBytes)
+	if cfg.Budget != nil {
+		if !cfg.Budget.Reserve(totalInitBytes) {
+			return nil, fmt.Errorf("%w: initial run index (%d bytes) exceeds budget", ErrIndexFull, totalInitBytes)
+		}
 	}
 
-	allEntries := unsafe.Slice((*RunIndexEntry)(unsafe.Pointer(&region[0])), layout.totalSlots)
-	allBuckets := unsafe.Slice((*uint32)(unsafe.Pointer(&region[layout.entriesBytes])), layout.totalBuckets)
-
+	tombstoneTTLSec := cfg.TombstoneTTLSec
 	if tombstoneTTLSec == 0 {
 		tombstoneTTLSec = DefaultTombstoneTTLSec
 	}
 
 	idx := &RunIndex{
-		mmapRegion:      region,
-		allocatedBytes:  int64(len(region)),
-		slotsPerSprig:   layout.slotsPerSprig,
+		budget:          cfg.Budget,
 		numSprigs:       layout.numSprigs,
 		sprigMask:       uint64(layout.numSprigs - 1),
 		tombstoneTTLSec: tombstoneTTLSec,
@@ -469,25 +780,59 @@ func NewRunIndex(maxRuns int, numSprigs int, tombstoneTTLSec uint32) (*RunIndex,
 
 	sprigs := make([]indexSprig, layout.numSprigs)
 	for i := 0; i < layout.numSprigs; i++ {
-		eStart := i * layout.slotsPerSprig
-		bStart := i * layout.bucketsPerSprig
+		region, entries, buckets, numBuckets, mErr := mapSprigRegion(layout.initSlotsPerSprig)
+		if mErr != nil {
+			for j := 0; j < i; j++ {
+				_ = munmapAnon(sprigs[j].region)
+			}
+			if cfg.Budget != nil {
+				cfg.Budget.Release(totalInitBytes)
+			}
+			return nil, mErr
+		}
 		sprigs[i] = indexSprig{
 			owner:      idx,
-			entries:    allEntries[eStart : eStart+layout.slotsPerSprig],
-			buckets:    allBuckets[bStart : bStart+layout.bucketsPerSprig],
-			numBuckets: uint32(layout.bucketsPerSprig),
+			region:     region,
+			entries:    entries,
+			buckets:    buckets,
+			numBuckets: numBuckets,
 			freeHead:   NilSlot,
 			tombHead:   NilSlot,
 			tombTail:   NilSlot,
+			initialCap: uint32(layout.initSlotsPerSprig),
+			maxCap:     uint32(layout.maxSlotsPerSprig),
 		}
+		sprigs[i].slotCap.Store(uint32(layout.initSlotsPerSprig))
 	}
+	idx.allocatedBytes.Store(totalInitBytes)
 	idx.sprigs.Store(&sprigs)
 	return idx, nil
 }
 
-// Close unmaps the RunIndex off-heap region after acquiring every sprig's
-// write lock so all in-flight operations complete safely. It is idempotent.
+// Budget returns the shared RunIndexBudget attached to idx, or nil.
+func (idx *RunIndex) Budget() *RunIndexBudget {
+	if idx == nil {
+		return nil
+	}
+	return idx.budget
+}
+
+// SoftPressure reports whether idx's shared RunIndexBudget (if any) has reached
+// its 85% soft watermark.
+func (idx *RunIndex) SoftPressure() bool {
+	if idx == nil || idx.budget == nil {
+		return false
+	}
+	return idx.budget.SoftPressure()
+}
+
+// Close unmaps all per-sprig off-heap regions after acquiring every sprig's
+// write lock so all in-flight operations complete safely, and releases reserved
+// bytes back to any attached RunIndexBudget. It is idempotent.
 func (idx *RunIndex) Close() error {
+	if idx == nil {
+		return nil
+	}
 	idx.closeMu.Lock()
 	defer idx.closeMu.Unlock()
 
@@ -497,25 +842,141 @@ func (idx *RunIndex) Close() error {
 	idx.closed.Store(true)
 
 	spPtr := idx.sprigs.Swap(nil)
+	var firstErr error
 	if spPtr != nil {
 		sprigs := *spPtr
 		for i := range sprigs {
 			sprigs[i].mu.Lock()
 		}
 		for i := range sprigs {
+			if err := munmapAnon(sprigs[i].region); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			sprigs[i].region = nil
 			sprigs[i].entries = nil
 			sprigs[i].buckets = nil
 			sprigs[i].tombMeta = nil
 			sprigs[i].coldVer = nil
+			sprigs[i].hotSlots = nil
+			sprigs[i].slotCap.Store(0)
 			sprigs[i].liveCount.Store(0)
 			sprigs[i].tombCount.Store(0)
+			sprigs[i].hotCount.Store(0)
 		}
-		err := munmapAnon(idx.mmapRegion)
-		idx.mmapRegion = nil
 		for i := range sprigs {
 			sprigs[i].mu.Unlock()
 		}
-		return err
+	}
+	if released := idx.allocatedBytes.Swap(0); released > 0 && idx.budget != nil {
+		idx.budget.Release(released)
+	}
+	return firstErr
+}
+
+// Reset clears all entries and resets every sprig back to its initialCap floor
+// in-place without closing the RunIndex or temporarily releasing/double-counting
+// its initial RunIndexBudget reservation. Any grown capacity above initialCap
+// is swapped to a fresh initialCap mmap and the surplus bytes are released back
+// to any attached RunIndexBudget.
+func (idx *RunIndex) Reset() error {
+	if idx == nil {
+		return nil
+	}
+	idx.closeMu.Lock()
+	defer idx.closeMu.Unlock()
+
+	if idx.closed.Load() {
+		return ErrEngineClosed
+	}
+	spPtr := idx.sprigs.Load()
+	if spPtr == nil {
+		return ErrEngineClosed
+	}
+	sprigs := *spPtr
+	for i := range sprigs {
+		sprigs[i].mu.Lock()
+	}
+	defer func() {
+		for i := range sprigs {
+			sprigs[i].mu.Unlock()
+		}
+	}()
+
+	type mappedInit struct {
+		region     []byte
+		entries    []RunIndexEntry
+		buckets    []uint32
+		numBuckets uint32
+	}
+	var replacements map[int]mappedInit
+	var netDelta int64
+	for i := range sprigs {
+		sp := &sprigs[i]
+		if uint32(len(sp.entries)) == sp.initialCap && len(sp.region) > 0 {
+			continue
+		}
+		region, entries, buckets, numBuckets, err := mapSprigRegion(int(sp.initialCap))
+		if err != nil {
+			for _, m := range replacements {
+				_ = munmapAnon(m.region)
+			}
+			return err
+		}
+		if replacements == nil {
+			replacements = make(map[int]mappedInit)
+		}
+		replacements[i] = mappedInit{
+			region:     region,
+			entries:    entries,
+			buckets:    buckets,
+			numBuckets: numBuckets,
+		}
+		netDelta += int64(len(region)) - int64(len(sp.region))
+	}
+
+	if netDelta > 0 && idx.budget != nil {
+		if !idx.budget.Reserve(netDelta) {
+			for _, m := range replacements {
+				_ = munmapAnon(m.region)
+			}
+			return fmt.Errorf("%w: reset run index (+%d bytes) exceeds budget", ErrIndexFull, netDelta)
+		}
+	}
+
+	for i := range sprigs {
+		sp := &sprigs[i]
+		if repl, ok := replacements[i]; ok {
+			oldRegion := sp.region
+			sp.region = repl.region
+			sp.entries = repl.entries
+			sp.buckets = repl.buckets
+			sp.numBuckets = repl.numBuckets
+			if len(oldRegion) > 0 {
+				_ = munmapAnon(oldRegion)
+			}
+		} else {
+			clear(sp.region)
+		}
+		sp.bumpSlot = 0
+		sp.freeHead = NilSlot
+		sp.tombHead = NilSlot
+		sp.tombTail = NilSlot
+		sp.tombMeta = nil
+		sp.coldVer = nil
+		sp.hotSlots = nil
+		sp.slotCap.Store(sp.initialCap)
+		sp.liveCount.Store(0)
+		sp.tombCount.Store(0)
+		sp.hotCount.Store(0)
+		sp.earlyTombEvictions.Store(0)
+		sp.earlyTombEvicted.Store(false)
+	}
+
+	if netDelta != 0 {
+		idx.allocatedBytes.Add(netDelta)
+		if idx.budget != nil && netDelta < 0 {
+			idx.budget.Release(-netDelta)
+		}
 	}
 	return nil
 }
@@ -537,9 +998,7 @@ func (idx *RunIndex) PreFault() {
 	sprigs := *spPtr
 	for i := range sprigs {
 		sprigs[i].mu.Lock()
-	}
-	prefaultPages(idx.mmapRegion)
-	for i := range sprigs {
+		prefaultPages(sprigs[i].region)
 		sprigs[i].mu.Unlock()
 	}
 }
@@ -572,42 +1031,113 @@ func (idx *RunIndex) Stats() RunIndexStats {
 		return RunIndexStats{}
 	}
 	sprigs := *spPtr
-	maxSprigCap := int64(idx.slotsPerSprig)
 	var (
 		totalLive    int64
 		totalTomb    int64
+		totalHot     int64
+		totalCap     int64
 		maxSprigUsed int64
+		maxSprigCap  int64
+		maxFillRatio float64
 		earlyEvict   uint64
 	)
 	for i := range sprigs {
 		live := int64(sprigs[i].liveCount.Load())
 		tomb := int64(sprigs[i].tombCount.Load())
+		hot := int64(sprigs[i].hotCount.Load())
+		capI := int64(sprigs[i].slotCap.Load())
 		used := live + tomb
-		if used > maxSprigCap {
-			used = maxSprigCap
+		if capI > 0 && used > capI {
+			used = capI
 		}
 		if used > maxSprigUsed {
 			maxSprigUsed = used
 		}
+		if capI > maxSprigCap {
+			maxSprigCap = capI
+		}
+		if capI > 0 {
+			if ratio := float64(used) / float64(capI); ratio > maxFillRatio {
+				maxFillRatio = ratio
+			}
+		}
 		totalLive += live
 		totalTomb += tomb
+		totalHot += hot
+		totalCap += capI
 		earlyEvict += sprigs[i].earlyTombEvictions.Load()
-	}
-	var fillRatio float64
-	if maxSprigCap > 0 {
-		fillRatio = float64(maxSprigUsed) / float64(maxSprigCap)
 	}
 	return RunIndexStats{
 		LiveRuns:           totalLive,
 		Tombstones:         totalTomb,
-		Capacity:           int64(idx.numSprigs) * maxSprigCap,
-		AllocatedBytes:     idx.allocatedBytes,
+		HotRuns:            totalHot,
+		Capacity:           totalCap,
+		AllocatedBytes:     idx.allocatedBytes.Load(),
 		NumSprigs:          idx.numSprigs,
 		MaxSprigUsed:       maxSprigUsed,
 		MaxSprigCapacity:   maxSprigCap,
-		MaxSprigFillRatio:  fillRatio,
+		MaxSprigFillRatio:  maxFillRatio,
 		EarlyTombEvictions: earlyEvict,
 	}
+}
+
+// ShrinkIdleSprigs compacts and halves idle sprigs whose occupancy (live +
+// tombstones) has fallen strictly below 25% of current capacity (while above
+// their initialCap floor), releasing freed off-heap mmap bytes back to the OS
+// and any attached RunIndexBudget. Safe to call concurrently with all index
+// operations and Close().
+func (idx *RunIndex) ShrinkIdleSprigs() (shrunkSprigs int, freedBytes int64) {
+	return idx.ShrinkIdleSprigsAt(0)
+}
+
+// ShrinkIdleSprigsAt behaves like ShrinkIdleSprigs, and when nowSec > 0 also
+// reclaims expired tombstones on candidate idle sprigs (live < cap/4) or any
+// sprig with tombstones while the shared RunIndexBudget is under soft pressure,
+// so completely idle post-burst shards release memory without waiting for new
+// CreateRecord traffic.
+func (idx *RunIndex) ShrinkIdleSprigsAt(nowSec uint32) (shrunkSprigs int, freedBytes int64) {
+	if idx == nil || idx.closed.Load() {
+		return 0, 0
+	}
+	spPtr := idx.sprigs.Load()
+	if spPtr == nil {
+		return 0, 0
+	}
+	softPressure := idx.SoftPressure()
+	sprigs := *spPtr
+	for i := range sprigs {
+		sp := &sprigs[i]
+		curCap := sp.slotCap.Load()
+		live := sp.liveCount.Load()
+		tomb := sp.tombCount.Load()
+		canShrink := curCap > sp.initialCap && live < curCap/4 && (live+tomb < curCap/4 || (nowSec > 0 && tomb > 0))
+		reclaimForPressure := nowSec > 0 && softPressure && tomb > 0
+		if !canShrink && !reclaimForPressure {
+			continue
+		}
+
+		sp.mu.Lock()
+		if idx.closed.Load() || len(sp.entries) == 0 {
+			sp.mu.Unlock()
+			return shrunkSprigs, freedBytes
+		}
+		if nowSec > 0 && sp.tombHead != NilSlot {
+			sp.reclaimExpiredLocked(nowSec, idx.tombstoneTTLSec, len(sp.entries), true)
+		}
+		var (
+			freed int64
+			ok    bool
+		)
+		if uint32(len(sp.entries)) > sp.initialCap {
+			freed, ok = sp.shrinkLocked()
+		}
+		sp.mu.Unlock()
+		if ok {
+			shrunkSprigs++
+			freedBytes += freed
+		}
+	}
+	return shrunkSprigs, freedBytes
 }
 
 // HadEarlyTombEviction reports (lock-free) whether the sprig owning runID has
@@ -658,6 +1188,9 @@ func (sp *indexSprig) setTombMetaLocked(slot uint32, m tombSlotMeta) {
 func (sp *indexSprig) clearTombMetaLocked(slot uint32) {
 	if sp.tombMeta != nil {
 		delete(sp.tombMeta, slot)
+		if len(sp.tombMeta) == 0 {
+			sp.tombMeta = nil
+		}
 	}
 }
 
@@ -693,6 +1226,27 @@ func (sp *indexSprig) clearColdVerOverrideLocked(slot uint32, e *RunIndexEntry) 
 	}
 	if sp.coldVer != nil {
 		delete(sp.coldVer, slot)
+		if len(sp.coldVer) == 0 {
+			sp.coldVer = nil
+		}
+	}
+}
+
+func (sp *indexSprig) markHotLocked(slot uint32) {
+	if sp.hotSlots == nil {
+		sp.hotSlots = make(map[uint32]struct{})
+	}
+	sp.hotSlots[slot] = struct{}{}
+	sp.hotCount.Store(uint32(len(sp.hotSlots)))
+}
+
+func (sp *indexSprig) unmarkHotLocked(slot uint32) {
+	if sp.hotSlots != nil {
+		delete(sp.hotSlots, slot)
+		sp.hotCount.Store(uint32(len(sp.hotSlots)))
+		if len(sp.hotSlots) == 0 {
+			sp.hotSlots = nil
+		}
 	}
 }
 
@@ -701,6 +1255,7 @@ func (sp *indexSprig) clearColdVerOverrideLocked(slot uint32, e *RunIndexEntry) 
 func (sp *indexSprig) pushFreeSlotLocked(slot uint32) {
 	sp.clearTombMetaLocked(slot)
 	sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
+	sp.unmarkHotLocked(slot)
 	sp.entries[slot] = RunIndexEntry{NextAndState: sp.freeHead}
 	sp.freeHead = slot
 }
@@ -901,6 +1456,7 @@ func (sp *indexSprig) markTombstoneWithGenLocked(slot uint32, nowSec uint32, gen
 	e := &sp.entries[slot]
 	oldHandle := SlabHandle(e.HotHandle())
 	sp.clearColdVerOverrideLocked(slot, e)
+	sp.unmarkHotLocked(slot)
 	e.Loc = 0
 	e.SetTierState(TierTombstone)
 	e.SetHasInbox(false)
@@ -1062,12 +1618,261 @@ func (sp *indexSprig) evictWithinTTLLocked(maxEvict int, fullScan bool) int {
 	return reclaimed
 }
 
+// growLocked doubles this sprig's off-heap mmap region (clamped to sp.maxCap)
+// when space permits in any attached RunIndexBudget. Existing slot indices,
+// tombMeta, coldVer, hotSlots, and tombstone prev/next links stay unchanged.
+func (sp *indexSprig) growLocked() bool {
+	curCap := uint32(len(sp.entries))
+	if curCap == 0 || curCap >= sp.maxCap {
+		return false
+	}
+	newCap64 := uint64(curCap) * 2
+	if newCap64 > uint64(sp.maxCap) {
+		newCap64 = uint64(sp.maxCap)
+	}
+	newCap := int(newCap64)
+	if newCap <= int(curCap) {
+		return false
+	}
+
+	newBucketsCnt, entriesBytes, newRegionBytes, err := sprigRegionLayout(newCap)
+	if err != nil {
+		return false
+	}
+	oldRegion := sp.region
+	deltaBytes := int64(newRegionBytes) - int64(len(oldRegion))
+
+	idx := sp.owner
+	if idx != nil && idx.budget != nil && deltaBytes > 0 {
+		if !idx.budget.Reserve(deltaBytes) {
+			return false
+		}
+	}
+
+	newRegion, err := mmapAnon(newRegionBytes)
+	if err != nil {
+		if idx != nil && idx.budget != nil && deltaBytes > 0 {
+			idx.budget.Release(deltaBytes)
+		}
+		return false
+	}
+
+	newEntries := unsafe.Slice((*RunIndexEntry)(unsafe.Pointer(&newRegion[0])), newCap)
+	newBuckets := unsafe.Slice((*uint32)(unsafe.Pointer(&newRegion[entriesBytes])), newBucketsCnt)
+
+	limit := int(sp.bumpSlot)
+	if limit > len(sp.entries) {
+		limit = len(sp.entries)
+	}
+	copy(newEntries[:limit], sp.entries[:limit])
+
+	newNumBuckets := uint32(newBucketsCnt)
+	for slot := uint32(0); slot < uint32(limit); slot++ {
+		e := &newEntries[slot]
+		if e.TierState() == TierEmpty {
+			continue
+		}
+		h := xxhash.Sum64(e.RunID[:])
+		b := bucketIndex(h, newNumBuckets)
+		oldHead := newBuckets[b]
+		if oldHead == 0 {
+			e.SetNextSlot(NilSlot)
+		} else {
+			e.SetNextSlot(oldHead - 1)
+		}
+		newBuckets[b] = slot + 1
+	}
+
+	sp.region = newRegion
+	sp.entries = newEntries
+	sp.buckets = newBuckets
+	sp.numBuckets = newNumBuckets
+	sp.slotCap.Store(uint32(newCap))
+
+	if idx != nil && deltaBytes != 0 {
+		idx.allocatedBytes.Add(deltaBytes)
+	}
+	_ = munmapAnon(oldRegion)
+	return true
+}
+
+// shrinkLocked compacts active entries and halves this sprig's off-heap region
+// (down to sp.initialCap) when active occupancy is strictly below 25% of
+// current capacity. Returns bytes released and whether a shrink occurred.
+func (sp *indexSprig) shrinkLocked() (int64, bool) {
+	curCap := uint32(len(sp.entries))
+	if curCap <= sp.initialCap {
+		return 0, false
+	}
+	if sp.liveCount.Load()+sp.tombCount.Load() >= curCap/4 {
+		return 0, false
+	}
+
+	newCap := curCap / 2
+	if newCap < sp.initialCap {
+		newCap = sp.initialCap
+	}
+	if newCap >= curCap {
+		return 0, false
+	}
+
+	limit := sp.bumpSlot
+	if limit > curCap {
+		limit = curCap
+	}
+	var activeCount uint32
+	for slot := uint32(0); slot < limit; slot++ {
+		if sp.entries[slot].TierState() != TierEmpty {
+			activeCount++
+		}
+	}
+	if activeCount >= curCap/4 || activeCount > newCap {
+		return 0, false
+	}
+
+	newRegion, newEntries, newBuckets, newNumBuckets, err := mapSprigRegion(int(newCap))
+	if err != nil {
+		return 0, false
+	}
+
+	remap := make([]uint32, limit)
+	var newCount uint32
+	for oldSlot := uint32(0); oldSlot < limit; oldSlot++ {
+		e := sp.entries[oldSlot]
+		if e.TierState() == TierEmpty {
+			continue
+		}
+		newSlot := newCount
+		newCount++
+		newEntries[newSlot] = e
+		remap[oldSlot] = newSlot + 1
+	}
+
+	remapSlot := func(old uint32) uint32 {
+		if old == NilSlot || old >= limit {
+			return NilSlot
+		}
+		r := remap[old]
+		if r == 0 {
+			return NilSlot
+		}
+		return r - 1
+	}
+
+	sp.tombHead = remapSlot(sp.tombHead)
+	sp.tombTail = remapSlot(sp.tombTail)
+	for newSlot := uint32(0); newSlot < newCount; newSlot++ {
+		e := &newEntries[newSlot]
+		if e.TierState() == TierTombstone {
+			if prevEnc := e.tombPrev(); prevEnc != 0 {
+				if oldPrev := prevEnc - 1; oldPrev < limit && remap[oldPrev] != 0 {
+					e.setTombPrev(remap[oldPrev])
+				} else {
+					e.setTombPrev(0)
+				}
+			}
+			if nextEnc := e.tombNext(); nextEnc != 0 {
+				if oldNext := nextEnc - 1; oldNext < limit && remap[oldNext] != 0 {
+					e.setTombNext(remap[oldNext])
+				} else {
+					e.setTombNext(0)
+				}
+			}
+		}
+	}
+
+	if len(sp.tombMeta) > 0 {
+		newTM := make(map[uint32]tombSlotMeta, len(sp.tombMeta))
+		for oldSlot, m := range sp.tombMeta {
+			if oldSlot < limit && remap[oldSlot] != 0 {
+				newTM[remap[oldSlot]-1] = m
+			}
+		}
+		if len(newTM) > 0 {
+			sp.tombMeta = newTM
+		} else {
+			sp.tombMeta = nil
+		}
+	} else {
+		sp.tombMeta = nil
+	}
+
+	if len(sp.coldVer) > 0 {
+		newCV := make(map[uint32]uint32, len(sp.coldVer))
+		for oldSlot, v := range sp.coldVer {
+			if oldSlot < limit && remap[oldSlot] != 0 {
+				newCV[remap[oldSlot]-1] = v
+			}
+		}
+		if len(newCV) > 0 {
+			sp.coldVer = newCV
+		} else {
+			sp.coldVer = nil
+		}
+	} else {
+		sp.coldVer = nil
+	}
+
+	if len(sp.hotSlots) > 0 {
+		newHS := make(map[uint32]struct{}, len(sp.hotSlots))
+		for oldSlot := range sp.hotSlots {
+			if oldSlot < limit && remap[oldSlot] != 0 {
+				newHS[remap[oldSlot]-1] = struct{}{}
+			}
+		}
+		if len(newHS) > 0 {
+			sp.hotSlots = newHS
+			sp.hotCount.Store(uint32(len(newHS)))
+		} else {
+			sp.hotSlots = nil
+			sp.hotCount.Store(0)
+		}
+	} else {
+		sp.hotSlots = nil
+		sp.hotCount.Store(0)
+	}
+
+	for newSlot := uint32(0); newSlot < newCount; newSlot++ {
+		e := &newEntries[newSlot]
+		h := xxhash.Sum64(e.RunID[:])
+		b := bucketIndex(h, newNumBuckets)
+		oldHead := newBuckets[b]
+		if oldHead == 0 {
+			e.SetNextSlot(NilSlot)
+		} else {
+			e.SetNextSlot(oldHead - 1)
+		}
+		newBuckets[b] = newSlot + 1
+	}
+
+	oldRegion := sp.region
+	freed := int64(len(oldRegion)) - int64(len(newRegion))
+	sp.region = newRegion
+	sp.entries = newEntries
+	sp.buckets = newBuckets
+	sp.numBuckets = newNumBuckets
+	sp.bumpSlot = newCount
+	sp.freeHead = NilSlot
+	sp.slotCap.Store(newCap)
+
+	idx := sp.owner
+	if idx != nil && freed != 0 {
+		idx.allocatedBytes.Add(-freed)
+		if idx.budget != nil && freed > 0 {
+			idx.budget.Release(freed)
+		}
+	}
+	_ = munmapAnon(oldRegion)
+	return freed, true
+}
+
 // allocSlotLocked allocates a slot within sp in bounded O(1) on non-full
 // sprigs, scanning up to maxTombScan entries to reclaim up to
 // maxTombReclaimPerAlloc expired tombstones from the FIFO head first. When the
 // sprig is completely full (freeHead == NilSlot && bumpSlot >= len(entries)),
 // it performs a full scan past >64 pinned tombstones to reclaim expired
-// unpinned tombstones before falling back to within-TTL tombstone eviction.
+// unpinned tombstones, then attempts per-sprig off-heap doubling (growLocked)
+// before falling back to within-TTL tombstone eviction.
 func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, error) {
 	full := sp.freeHead == NilSlot && int(sp.bumpSlot) >= len(sp.entries)
 	if sp.tombHead != NilSlot {
@@ -1079,6 +1884,7 @@ func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, err
 		sp.entries[slot] = RunIndexEntry{NextAndState: NilSlot}
 		sp.clearTombMetaLocked(slot)
 		sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
+		sp.unmarkHotLocked(slot)
 		return slot, nil
 	}
 	if int(sp.bumpSlot) < len(sp.entries) {
@@ -1087,10 +1893,24 @@ func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, err
 		sp.entries[slot] = RunIndexEntry{NextAndState: NilSlot}
 		sp.clearTombMetaLocked(slot)
 		sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
+		sp.unmarkHotLocked(slot)
 		return slot, nil
 	}
-	// Sprig is completely out of free slots: last-resort eviction of oldest
-	// reclaimable tombstones, scanning past >64 pinned entries if needed.
+	// Sprig is full and all expired unpinned tombstones have been checked:
+	// try doubling this sprig's off-heap mmap before resorting to early
+	// within-TTL tombstone eviction.
+	if sp.growLocked() && int(sp.bumpSlot) < len(sp.entries) {
+		slot := sp.bumpSlot
+		sp.bumpSlot++
+		sp.entries[slot] = RunIndexEntry{NextAndState: NilSlot}
+		sp.clearTombMetaLocked(slot)
+		sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
+		sp.unmarkHotLocked(slot)
+		return slot, nil
+	}
+	// Sprig is completely out of free slots and cannot grow: last-resort
+	// eviction of oldest reclaimable tombstones, scanning past >64 pinned
+	// entries if needed.
 	if sp.tombHead != NilSlot {
 		if sp.evictWithinTTLLocked(maxTombForceEvict, true) > 0 {
 			slot := sp.freeHead
@@ -1098,22 +1918,31 @@ func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, err
 			sp.entries[slot] = RunIndexEntry{NextAndState: NilSlot}
 			sp.clearTombMetaLocked(slot)
 			sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
+			sp.unmarkHotLocked(slot)
 			return slot, nil
 		}
 	}
 	return NilSlot, ErrIndexFull
 }
 
-// insertNewLocked inserts a freshly allocated slot into bucketIdx's chain.
-func (sp *indexSprig) insertNewLocked(bucketIdx uint32, slot uint32, entry RunIndexEntry) *RunIndexEntry {
-	oldHead := sp.buckets[bucketIdx]
+// insertNewLocked inserts a freshly allocated slot into its current hash bucket
+// chain (recomputing the bucket index against sp.numBuckets so a preceding
+// growLocked resize never leaves a stale bucket index) and updates hotSlots.
+func (sp *indexSprig) insertNewLocked(_ uint32, slot uint32, entry RunIndexEntry) *RunIndexEntry {
+	b := bucketIndex(xxhash.Sum64(entry.RunID[:]), sp.numBuckets)
+	oldHead := sp.buckets[b]
 	if oldHead == 0 {
 		entry.SetNextSlot(NilSlot)
 	} else {
 		entry.SetNextSlot(oldHead - 1)
 	}
 	sp.entries[slot] = entry
-	sp.buckets[bucketIdx] = slot + 1
+	sp.buckets[b] = slot + 1
+	if isHotTier(entry.TierState()) {
+		sp.markHotLocked(slot)
+	} else {
+		sp.unmarkHotLocked(slot)
+	}
 	return &sp.entries[slot]
 }
 

@@ -4970,6 +4970,44 @@ func (w *WAL) ShardStagedLSN(shardID uint32) uint64 {
 	return w.stagedShards[shardID].DurableLSN
 }
 
+// ShardMinRetainedLSN returns the lowest WAL record LSN currently retained on
+// disk for shardID across all sealed and active segments, or 0 if no records
+// for shardID exist in any retained segment.
+func (w *WAL) ShardMinRetainedLSN(shardID uint32) uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed {
+		return 0
+	}
+	var minL uint64
+	resetLoc, hasReset := w.shardResetPos[shardID]
+	for _, seg := range w.segments {
+		if seg.recordCount == 0 {
+			continue
+		}
+		if hasReset && seg.id < resetLoc.segID {
+			continue
+		}
+		sp, ok := seg.findSpan(shardID)
+		if !ok || sp.RecordCount == 0 || sp.MaxLSN == 0 {
+			continue
+		}
+		// Normal WAL records always have LSN >= 1; only RecShardReset and
+		// RecShardTruncate can carry LSN == 0 (and are skipped during replay).
+		// If a segment begins with a reset/truncate at LSN 0 followed by
+		// positive-LSN records, sp.MinLSN is 0 while sp.MaxLSN >= 1; clamp to
+		// 1 so callers never mistake an active span for "no retained records".
+		spanMin := sp.MinLSN
+		if spanMin == 0 {
+			spanMin = 1
+		}
+		if minL == 0 || spanMin < minL {
+			minL = spanMin
+		}
+	}
+	return minL
+}
+
 // ShardSealedMaxLSN returns the highest LSN of shardID present in any sealed
 // segment, or 0 if no sealed segment contains records for shardID.
 func (w *WAL) ShardSealedMaxLSN(shardID uint32) uint64 {

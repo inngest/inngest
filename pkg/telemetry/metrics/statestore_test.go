@@ -58,6 +58,7 @@ func TestStatestoreMetrics(t *testing.T) {
 		"wal_bytes_written_total":          {fn: IncrStatestoreWALBytesWrittenCounter, unit: "By"},
 		"wal_batches_total":                    {fn: IncrStatestoreWALBatchesCounter},
 		"run_index_early_tomb_evictions_total": {fn: IncrStatestoreRunIndexEarlyTombEvictionsCounter},
+		"run_index_soft_rejects_total":         {fn: IncrStatestoreRunIndexSoftRejectsCounter},
 		"kv_overlay_pressure_wakes_total":  {fn: IncrStatestoreKVOverlayPressureWakesCounter},
 		"kv_persist_errors_total":          {fn: IncrStatestoreKVPersistErrorsCounter},
 		"kv_sweep_runs_total":              {fn: IncrStatestoreKVSweepRunsCounter},
@@ -88,6 +89,9 @@ func TestStatestoreMetrics(t *testing.T) {
 		"run_index_entries":                 {fn: GaugeStatestoreRunIndexEntries},
 		"run_index_capacity":                {fn: GaugeStatestoreRunIndexCapacity},
 		"run_index_bytes":                   {fn: GaugeStatestoreRunIndexBytes, unit: "By"},
+		"run_index_budget_used_bytes":       {fn: GaugeStatestoreRunIndexBudgetUsedBytes, unit: "By"},
+		"run_index_budget_bytes":            {fn: GaugeStatestoreRunIndexBudgetBytes, unit: "By"},
+		"run_index_soft_pressure":           {fn: GaugeStatestoreRunIndexSoftPressure},
 		"run_index_max_sprig_fill_permille": {fn: GaugeStatestoreRunIndexMaxSprigFillPermille},
 		"cold_disk_bytes":                   {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
 		"cold_blocks":                       {fn: GaugeStatestoreColdBlocks},
@@ -312,8 +316,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreRunIndexEntries(ctx, 10, gOpt)
 	GaugeStatestoreRunIndexCapacity(ctx, 1024, gOpt)
 	GaugeStatestoreRunIndexBytes(ctx, 65536, gOpt)
+	GaugeStatestoreRunIndexBudgetUsedBytes(ctx, 65536, gOpt)
+	GaugeStatestoreRunIndexBudgetBytes(ctx, 131072, gOpt)
+	GaugeStatestoreRunIndexSoftPressure(ctx, 0, gOpt)
 	GaugeStatestoreRunIndexMaxSprigFillPermille(ctx, 250, gOpt)
 	IncrStatestoreRunIndexEarlyTombEvictionsCounter(ctx, 1, cOpt)
+	IncrStatestoreRunIndexSoftRejectsCounter(ctx, 1, cOpt)
 	GaugeStatestoreColdDiskBytes(ctx, 8192, gOpt)
 	GaugeStatestoreColdBlocks(ctx, 2, gOpt)
 	IncrStatestoreColdReadsCounter(ctx, 1, cOpt)
@@ -368,12 +376,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	// Expect every metric family to gather cleanly (69 statestore metrics + target_info).
+	// Expect every metric family to gather cleanly (73 statestore metrics + target_info).
 	var statestoreCount int
 	for _, fam := range families {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
 	}
-	require.Equal(t, 69, statestoreCount)
+	require.Equal(t, 73, statestoreCount)
 }

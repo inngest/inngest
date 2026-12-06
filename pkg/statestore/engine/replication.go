@@ -1875,17 +1875,16 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 		for i := range sprigs {
 			sp := &sprigs[i]
 			sp.mu.RLock()
-			limit := int(sp.bumpSlot)
-			if limit > len(sp.entries) {
-				limit = len(sp.entries)
-			}
-			for slot := 0; slot < limit; slot++ {
+			for slot := range sp.hotSlots {
+				if int(slot) >= len(sp.entries) {
+					continue
+				}
 				ent := &sp.entries[slot]
 				tier := ent.TierState()
 				if tier != TierHot && tier != TierColdWithHotDelta {
 					continue
 				}
-				flsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i))
+				flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i))
 				if flsn > snapLSN {
 					continue
 				}
@@ -1979,17 +1978,16 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 			for i := range sprigs {
 				sp := &sprigs[i]
 				sp.mu.RLock()
-				limit := int(sp.bumpSlot)
-				if limit > len(sp.entries) {
-					limit = len(sp.entries)
-				}
-				for slot := 0; slot < limit; slot++ {
-					ent := &sp.entries[slot]
-					tier := ent.TierState()
-					if tier == TierEmpty || tier == TierCold {
+				for slot := range sp.hotSlots {
+					if int(slot) >= len(sp.entries) {
 						continue
 					}
-					flsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i))
+					ent := &sp.entries[slot]
+					tier := ent.TierState()
+					if tier != TierFlushing && tier != TierHot && tier != TierColdWithHotDelta {
+						continue
+					}
+					flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i))
 					if flsn == 0 || flsn > snapLSN {
 						continue
 					}
@@ -1999,8 +1997,8 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 					case TierHot, TierColdWithHotDelta:
 						if trackCommit {
 							needLSN := max(
-								e.slotLastMutLSNLocked(sp, uint32(slot), ent, uint32(i)),
-								e.slotInFlightLSNLocked(sp, uint32(slot), ent, uint32(i)),
+								e.slotLastMutLSNLocked(sp, slot, ent, uint32(i)),
+								e.slotInFlightLSNLocked(sp, slot, ent, uint32(i)),
 							)
 							if needLSN > committed {
 								if needLSN > waitForCommitLSN {
@@ -2010,12 +2008,25 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 							}
 						}
 						retryIDs = append(retryIDs, ulid.ULID(ent.RunID))
-					case TierTombstone:
+					}
+				}
+				if trackCommit {
+					for slot, tm := range sp.tombMeta {
+						if int(slot) >= len(sp.entries) {
+							continue
+						}
+						ent := &sp.entries[slot]
+						if ent.TierState() != TierTombstone {
+							continue
+						}
+						if tm.FirstUnflushedLSN == 0 || tm.FirstUnflushedLSN > snapLSN {
+							continue
+						}
 						// the run's committed hot state is not in cold.  a
 						// truncate of the Delete brings it back, so the
 						// snapshot waits until the Delete commits.
-						if delLSN := sp.tombMetaLocked(uint32(slot)).DeleteLSN; trackCommit && delLSN > committed && delLSN > waitForCommitLSN {
-							waitForCommitLSN = delLSN
+						if tm.DeleteLSN > committed && tm.DeleteLSN > waitForCommitLSN {
+							waitForCommitLSN = tm.DeleteLSN
 						}
 					}
 				}
@@ -2110,15 +2121,14 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 				}
 				sp := &sprigs[i]
 				sp.mu.RLock()
-				limit := int(sp.bumpSlot)
-				if limit > len(sp.entries) {
-					limit = len(sp.entries)
-				}
-				for slot := 0; slot < limit; slot++ {
+				for slot, tm := range sp.tombMeta {
+					if int(slot) >= len(sp.entries) {
+						continue
+					}
 					ent := &sp.entries[slot]
 					if ent.TierState() == TierTombstone &&
 						ent.ColdTombState() == coldTombPending &&
-						sp.tombMetaLocked(uint32(slot)).DeleteLSN <= snapLSN {
+						tm.DeleteLSN <= snapLSN {
 						hasPendingColdDel = true
 						break
 					}
@@ -2423,9 +2433,9 @@ func (e *Engine) FinalizeColdBlock(filename string) error {
 	return e.cold.FinalizeBlockFile(filename)
 }
 
-// resetInMemoryStateAllLocked replaces the off-heap slab allocator and RunIndex
-// with clean instances using the engine's original sizing configuration and
-// resets transient maps. Caller MUST hold e.lifecycleMu.LockAll().
+// resetInMemoryStateAllLocked replaces the off-heap slab allocator and resets
+// the RunIndex in-place to its initial capacity floor while resetting transient
+// maps. Caller MUST hold e.lifecycleMu.LockAll().
 func (e *Engine) resetInMemoryStateAllLocked() error {
 	alloc, err := NewSlabAllocatorWithConfig(SlabConfig{
 		ArenaBytes:       e.initCfg.arenaBytes,
@@ -2435,25 +2445,30 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	if err != nil {
 		return err
 	}
-	idx, err := NewRunIndex(e.initCfg.maxRuns, e.initCfg.numSprigs, e.initCfg.tombstoneTTLSec)
-	if err != nil {
-		_ = alloc.Close()
-		return err
+	if e.index != nil {
+		if err := e.index.Reset(); err != nil {
+			_ = alloc.Close()
+			return err
+		}
+	} else {
+		idx, err := newRunIndexForConfig(e.initCfg)
+		if err != nil {
+			_ = alloc.Close()
+			return err
+		}
+		if e.cold != nil || e.wal != nil {
+			idx.CanReclaimTombstone = e.canReclaimTombstone
+		} else {
+			idx.CanReclaimTombstone = e.userCanReclaimTomb
+		}
+		e.index = idx
 	}
 	if e.initCfg.preFault {
-		idx.PreFault()
-	}
-	if e.cold != nil || e.wal != nil {
-		idx.CanReclaimTombstone = e.canReclaimTombstone
-	} else {
-		idx.CanReclaimTombstone = e.userCanReclaimTomb
+		e.index.PreFault()
 	}
 
 	oldAlloc := e.alloc
-	oldIdx := e.index
-
 	e.alloc = alloc
-	e.index = idx
 
 	e.tombMu.Lock()
 	e.unpersistedColdDeletes = make(map[ulid.ULID][]unpersistedColdDelete)
@@ -2470,9 +2485,6 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	e.pendingReplicated = nil
 	e.pendingMinLSN.Store(0)
 
-	if oldIdx != nil {
-		_ = oldIdx.Close()
-	}
 	if oldAlloc != nil {
 		_ = oldAlloc.Close()
 	}
@@ -2505,7 +2517,12 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	var coldFlushedLSN map[ulid.ULID]uint64
 	if e.cold != nil {
 		var err error
-		coldFlushedLSN, _, err = e.recoverFromCold()
+		// ResetFromColdSnapshot does not replay local WAL; it only passes
+		// coldFlushedLSN to retainCatchupColdDedup(snapLSN, ...), which keeps
+		// entries with flushedLSN > snapLSN. Filter directly against snapLSN
+		// so a stale pre-reset local WAL durable LSN cannot drop catchup dedup
+		// entries and historical runs <= snapLSN do not populate the map.
+		coldFlushedLSN, _, err = e.recoverFromColdFiltered(true, snapLSN, 0)
 		if err != nil {
 			return fmt.Errorf("engine: reload cold snapshot: %w", err)
 		}
@@ -2626,6 +2643,12 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		return fmt.Errorf("engine: reset in-memory state: %w", err)
 	}
 
+	if e.wal != nil {
+		if err := e.wal.Flush(); err != nil {
+			return fmt.Errorf("engine: flush wal before rebuild: %w", err)
+		}
+	}
+
 	var coldFlushedLSN map[ulid.ULID]uint64
 	if e.cold != nil {
 		var err error
@@ -2634,13 +2657,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 			return fmt.Errorf("engine: cold recovery during rebuild: %w", err)
 		}
 		if bounded {
-			var coldRecoveredMaxLSN uint64
-			for _, flsn := range coldFlushedLSN {
-				if flsn > coldRecoveredMaxLSN {
-					coldRecoveredMaxLSN = flsn
-				}
-			}
-			if coldRecoveredMaxLSN > maxLSN {
+			if coldRecoveredMaxLSN := e.coldMaxFlushedLSN.Load(); coldRecoveredMaxLSN > maxLSN {
 				return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: recovered cold lsn %d exceeds rollback lsn %d", ErrNeedCatchup, coldRecoveredMaxLSN, maxLSN))
 			}
 		}
@@ -2651,9 +2668,6 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 
 	var lastReplayedLSN uint64
 	if e.wal != nil {
-		if err := e.wal.Flush(); err != nil {
-			return fmt.Errorf("engine: flush wal before rebuild: %w", err)
-		}
 		if !bounded || maxLSN > 0 {
 			ctx := context.Background()
 			fromLSN := e.wal.Checkpoint(e.shardID)
@@ -2774,11 +2788,10 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 		for i := range sprigs {
 			sp := &sprigs[i]
 			sp.mu.RLock()
-			limit := int(sp.bumpSlot)
-			if limit > len(sp.entries) {
-				limit = len(sp.entries)
-			}
-			for slot := 0; slot < limit; slot++ {
+			for slot := range sp.hotSlots {
+				if int(slot) >= len(sp.entries) {
+					continue
+				}
 				ent := &sp.entries[slot]
 				tier := ent.TierState()
 				if tier != TierHot && tier != TierColdWithHotDelta {

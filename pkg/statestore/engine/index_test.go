@@ -389,7 +389,7 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 		}
 
 		// Leave an entry in sp.coldVer and verify Close clears sp.coldVer.
-		sp.coldVer[slot2] = 11
+		sp.setColdVerOverrideLocked(slot2, e2, 11)
 		sp.mu.Unlock()
 
 		if err := idx.Close(); err != nil {

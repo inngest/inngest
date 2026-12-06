@@ -1101,6 +1101,7 @@ func (e *Engine) flushRunWithOpts(
 			oldHotHandle = SlabHandle(ent.HotHandle())
 			ent.SetColdLoc(uint64(newLoc))
 			ent.SetTierState(TierCold)
+			sp.unmarkHotLocked(slot)
 			sp.setColdVerOverrideLocked(slot, ent, coldVer)
 			committed = true
 		}
@@ -1216,6 +1217,7 @@ func (e *Engine) flushRunsBatch(
 					oldHotHandle = SlabHandle(ent.HotHandle())
 					ent.SetColdLoc(uint64(loc))
 					ent.SetTierState(TierCold)
+					sp.unmarkHotLocked(slot)
 					sp.setColdVerOverrideLocked(slot, ent, item.coldVer)
 					flushed++
 				}
@@ -1437,17 +1439,16 @@ func (e *Engine) FlushAgedRuns() (int, error) {
 	for i := range sprigs {
 		sp := &sprigs[i]
 		sp.mu.RLock()
-		limit := int(sp.bumpSlot)
-		if limit > len(sp.entries) {
-			limit = len(sp.entries)
-		}
-		for slot := 0; slot < limit; slot++ {
+		for slot := range sp.hotSlots {
+			if int(slot) >= len(sp.entries) {
+				continue
+			}
 			ent := &sp.entries[slot]
 			tier := ent.TierState()
 			if tier != TierHot && tier != TierColdWithHotDelta {
 				continue
 			}
-			lastTouchSec := e.slotLastTouchSecLocked(sp, uint32(slot), ent, uint32(i))
+			lastTouchSec := e.slotLastTouchSecLocked(sp, slot, ent, uint32(i))
 			if nowSec >= lastTouchSec && nowSec-lastTouchSec >= e.flushAgeSec {
 				candidates = append(candidates, ent.RunID)
 			}
@@ -1488,17 +1489,16 @@ func (e *Engine) FlushForPressure() (int, error) {
 	for i := range sprigs {
 		sp := &sprigs[i]
 		sp.mu.RLock()
-		limit := int(sp.bumpSlot)
-		if limit > len(sp.entries) {
-			limit = len(sp.entries)
-		}
-		for slot := 0; slot < limit; slot++ {
+		for slot := range sp.hotSlots {
+			if int(slot) >= len(sp.entries) {
+				continue
+			}
 			ent := &sp.entries[slot]
 			tier := ent.TierState()
 			if tier == TierHot || tier == TierColdWithHotDelta {
 				cands = append(cands, hotCand{
 					runID:        ent.RunID,
-					lastTouchSec: e.slotLastTouchSecLocked(sp, uint32(slot), ent, uint32(i)),
+					lastTouchSec: e.slotLastTouchSecLocked(sp, slot, ent, uint32(i)),
 				})
 			}
 		}
@@ -1565,17 +1565,16 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 	for i := range sprigs {
 		sp := &sprigs[i]
 		sp.mu.RLock()
-		limit := int(sp.bumpSlot)
-		if limit > len(sp.entries) {
-			limit = len(sp.entries)
-		}
-		for slot := 0; slot < limit; slot++ {
+		for slot := range sp.hotSlots {
+			if int(slot) >= len(sp.entries) {
+				continue
+			}
 			ent := &sp.entries[slot]
 			tier := ent.TierState()
 			if tier != TierHot && tier != TierColdWithHotDelta {
 				continue
 			}
-			if lsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i)); lsn > 0 && (cutoffLSN == 0 || lsn <= cutoffLSN) {
+			if lsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i)); lsn > 0 && (cutoffLSN == 0 || lsn <= cutoffLSN) {
 				cands = append(cands, walCand{runID: ent.RunID, firstLSN: lsn})
 			}
 		}
@@ -2560,6 +2559,7 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 				sp.clearColdVerOverrideLocked(slot, ent)
 				ent.SetHotHandle(uint64(headH))
 				ent.SetTierState(TierColdWithHotDelta)
+				sp.markHotLocked(slot)
 				return sp, slot, ent, headH, headChunk, loc, true, nil
 			}
 			sp.mu.Unlock()

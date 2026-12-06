@@ -220,6 +220,22 @@ func IncrStatestoreRunIndexEarlyTombEvictionsCounter(ctx context.Context, n int6
 	statestoreCounter(ctx, n, "run_index_early_tomb_evictions_total", "Within-TTL RunIndex tombstones evicted early due to sprig pressure", "", opts)
 }
 
+func GaugeStatestoreRunIndexBudgetUsedBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_budget_used_bytes", "Off-heap RunIndex bytes currently reserved against the node-wide budget", "By", opts)
+}
+
+func GaugeStatestoreRunIndexBudgetBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_budget_bytes", "Configured node-wide off-heap byte budget for mounted RunIndex tables", "By", opts)
+}
+
+func GaugeStatestoreRunIndexSoftPressure(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_soft_pressure", "1 while the node-wide RunIndex budget is at or above its 85% soft watermark, 0 otherwise", "", opts)
+}
+
+func IncrStatestoreRunIndexSoftRejectsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_index_soft_rejects_total", "Client CreateRecord calls shed because the node-wide RunIndex budget reached its soft watermark", "", opts)
+}
+
 func GaugeStatestoreColdDiskBytes(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "cold_disk_bytes", "Disk bytes occupied by allocated cold and jumbo blocks, tagged by block_kind", "By", opts)
 }

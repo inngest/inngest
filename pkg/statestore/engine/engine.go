@@ -51,6 +51,9 @@ type engineConfig struct {
 	clock               sys.Clock
 	arenaBytes          int
 	maxRuns             int
+	maxRunsSet          bool
+	initialMaxRuns      int
+	runIndexBudget      *RunIndexBudget
 	numSprigs           int
 	tombstoneTTLSec     uint32
 	poisonOnFree        bool
@@ -102,9 +105,29 @@ func WithArenaBytes(bytes int) Option {
 	return func(c *engineConfig) { c.arenaBytes = bytes }
 }
 
-// WithMaxRuns sets the off-heap RunIndex capacity (defaults to DefaultMaxRuns).
+// WithMaxRuns sets the off-heap RunIndex capacity (defaults to DefaultMaxRuns
+// for standalone engines; 0 with WithRunIndexBudget means uncapped per shard
+// and governed by the shared RunIndexBudget).
 func WithMaxRuns(n int) Option {
-	return func(c *engineConfig) { c.maxRuns = n }
+	return func(c *engineConfig) {
+		c.maxRuns = n
+		c.maxRunsSet = true
+	}
+}
+
+// WithInitialMaxRuns sets an optional initial logical run sizing hint for a
+// growable RunIndex. When positive (or when WithRunIndexBudget is set), each
+// sprig starts small and doubles on demand up to its cap and budget.
+func WithInitialMaxRuns(n int) Option {
+	return func(c *engineConfig) { c.initialMaxRuns = n }
+}
+
+// WithRunIndexBudget attaches a node-wide shared atomic RunIndexBudget across
+// multiple Engine instances on a node, enabling per-sprig off-heap growth,
+// post-burst shrink, and 85% soft watermark admission shedding on client
+// CreateRecord calls.
+func WithRunIndexBudget(b *RunIndexBudget) Option {
+	return func(c *engineConfig) { c.runIndexBudget = b }
 }
 
 // WithNumSprigs sets the number of lock-striped RunIndex sprigs (rounded up to
@@ -487,6 +510,14 @@ type recoveryStats struct {
 // numSprigs of 0 means RunIndex auto-scales sprigs based on maxRuns (matching
 // EstimateRunIndexBytes(maxRuns, 0)).
 func ResolveRunSizing(opts ...Option) (maxRuns, numSprigs, arenaBytes int) {
+	maxRuns, _, numSprigs, arenaBytes = ResolveRunIndexSizing(opts...)
+	return maxRuns, numSprigs, arenaBytes
+}
+
+// ResolveRunIndexSizing applies opts onto the default engine sizing
+// configuration and returns the effective (maxRuns, initialRuns, numSprigs,
+// arenaBytes) values.
+func ResolveRunIndexSizing(opts ...Option) (maxRuns, initialRuns, numSprigs, arenaBytes int) {
 	cfg := engineConfig{
 		arenaBytes: DefaultArenaBytes,
 		maxRuns:    DefaultMaxRuns,
@@ -497,7 +528,20 @@ func ResolveRunSizing(opts ...Option) (maxRuns, numSprigs, arenaBytes int) {
 			opt(&cfg)
 		}
 	}
-	return cfg.maxRuns, cfg.numSprigs, cfg.arenaBytes
+	if cfg.runIndexBudget != nil && !cfg.maxRunsSet {
+		cfg.maxRuns = 0
+	}
+	return cfg.maxRuns, cfg.initialMaxRuns, cfg.numSprigs, cfg.arenaBytes
+}
+
+func newRunIndexForConfig(cfg engineConfig) (*RunIndex, error) {
+	return NewRunIndexWithConfig(RunIndexConfig{
+		MaxRuns:         cfg.maxRuns,
+		InitialRuns:     cfg.initialMaxRuns,
+		NumSprigs:       cfg.numSprigs,
+		TombstoneTTLSec: cfg.tombstoneTTLSec,
+		Budget:          cfg.runIndexBudget,
+	})
 }
 
 // New constructs an off-heap tiered Engine with the provided options.
@@ -519,6 +563,9 @@ func New(opts ...Option) (*Engine, error) {
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	if cfg.runIndexBudget != nil && !cfg.maxRunsSet {
+		cfg.maxRuns = 0
 	}
 	if cfg.keyTTL <= 0 || cfg.keyTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("engine: KeyTTL must be > 0 (got %v): %w", cfg.keyTTL, statestore.ErrInvalidArg)
@@ -645,7 +692,7 @@ func New(opts ...Option) (*Engine, error) {
 		closeBackends()
 		return nil, err
 	}
-	idx, err := NewRunIndex(cfg.maxRuns, cfg.numSprigs, cfg.tombstoneTTLSec)
+	idx, err := newRunIndexForConfig(cfg)
 	if err != nil {
 		_ = alloc.Close()
 		closeBackends()
@@ -861,9 +908,10 @@ func (e *Engine) runMaintenanceOnce() {
 	}
 	if e.fenced.Load() {
 		// Fenced followers skip all persistent cold/WAL maintenance, but still
-		// advise excess free hot slabs back to the OS so idle follower shards
-		// release unused RSS cleanly.
+		// advise excess free hot slabs back to the OS and shrink idle index
+		// sprigs so idle follower shards release unused RSS cleanly.
 		e.releaseIdleSlabs()
+		_, _ = e.ShrinkIdleSprigs()
 		return
 	}
 	if e.cold != nil {
@@ -922,6 +970,7 @@ func (e *Engine) runMaintenanceOnce() {
 	}
 	if !maintStopped() {
 		e.releaseIdleSlabs()
+		_, _ = e.ShrinkIdleSprigs()
 	}
 }
 
@@ -998,10 +1047,16 @@ func (e *Engine) AbandonAfterCrash() {
 	e.notifySnapshotPauseChanged()
 	// Intentionally detach e.wal and e.cold WITHOUT calling Close()
 	// because Close() flushes and Fdatasyncs pending WAL/tombstone buffers to disk.
+	// Release e.cold's off-heap block index mmaps and handles via AbandonAfterCrash
+	// so crash-recovery tests do not leak virtual memory mappings.
 	e.wal = nil
 	e.coldCloseMu.Lock()
+	coldStore := e.cold
 	e.cold = nil
 	e.coldCloseMu.Unlock()
+	if coldStore != nil {
+		coldStore.AbandonAfterCrash()
+	}
 	_ = e.index.Close()
 	_ = e.alloc.Close()
 }
@@ -1046,6 +1101,29 @@ func (e *Engine) IndexStats() RunIndexStats {
 		return RunIndexStats{}
 	}
 	return e.index.Stats()
+}
+
+// RunIndexBudget returns the shared node-wide RunIndexBudget attached to this
+// Engine's RunIndex, or nil if standalone/unbudgeted.
+func (e *Engine) RunIndexBudget() *RunIndexBudget {
+	if e == nil || e.index == nil {
+		return nil
+	}
+	return e.index.Budget()
+}
+
+// ShrinkIdleSprigs compacts and halves idle RunIndex sprigs whose occupancy
+// (live + tombstones) has dropped strictly below 25% of current capacity (down
+// to each sprig's initial floor), releasing freed off-heap mmap bytes back to
+// the OS and any shared RunIndexBudget.
+func (e *Engine) ShrinkIdleSprigs() (shrunkSprigs int, freedBytes int64) {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.index == nil {
+		return 0, 0
+	}
+	nowSec := uint32(max(e.clock.Now().Unix(), 0))
+	return e.index.ShrinkIdleSprigsAt(nowSec)
 }
 
 func (e *Engine) walRetainedBytes(wst wal.Stats) int64 {
@@ -1627,6 +1705,22 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		break
 	}
 
+	// Enforce 85% soft watermark admission shedding on client-initiated new run
+	// creation only (never on WAL replay, recovery, or ApplyReplicated, never
+	// before checking ErrAlreadyExists / ErrTombstoned above, and never when
+	// reusing an existing expired tombstone slot — which consumes zero new
+	// slots/bytes and must not be unlinked onto freeHead by reclaimExpiredLocked).
+	if rc == nil && reuseSlot == NilSlot && e.index.SoftPressure() {
+		if sp.tombHead != NilSlot {
+			sp.reclaimExpiredLocked(curSec, e.index.tombstoneTTLSec, maxTombReclaimPerAlloc, true)
+		}
+		if e.index.SoftPressure() {
+			e.index.budget.RecordSoftReject()
+			sp.mu.Unlock()
+			return statestore.RecordSections{}, ErrIndexBudgetSoftLimit
+		}
+	}
+
 	slot := NilSlot
 	if reuseSlot == NilSlot {
 		slot, err = sp.allocSlotLocked(curSec, e.index.tombstoneTTLSec)
@@ -1793,6 +1887,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		nextSlot := ent.NextSlot()
 		entry.SetNextSlot(nextSlot)
 		*ent = entry
+		sp.markHotLocked(reuseSlot)
 	} else {
 		sp.insertNewLocked(bi, slot, entry)
 	}
@@ -3440,6 +3535,7 @@ func (e *Engine) migrateInternal(
 			ent.SetTierState(TierHot)
 			ent.SetHasInbox(hdr.InboxHandle != InvalidHandle)
 			ent.SetColdTombState(0)
+			sp.markHotLocked(slot)
 			setHotHeadLastTouchSec(headChunk, nowSec)
 			setHotHeadFirstUnflushedLSN(headChunk, firstLSN)
 			setHotHeadLastMutLSN(headChunk, walLSN)
