@@ -31,6 +31,7 @@ type faultColdIndex struct {
 	failMarkDeleted     atomic.Bool
 	failRecordCommitted atomic.Bool
 	failDeleteKeys      atomic.Bool
+	failScrubStep       atomic.Bool
 }
 
 var _ ColdIndex = (*faultColdIndex)(nil)
@@ -72,6 +73,20 @@ func (f *faultColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelete
 		return errSimInjectedColdIdx
 	}
 	return f.MemColdIndex.DeleteKeys(maxSpillEpoch, keys)
+}
+
+func (f *faultColdIndex) ScrubStep(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry) bool,
+) (ColdIndexScrubStats, error) {
+	if f.failScrubStep.Load() {
+		return ColdIndexScrubStats{}, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.ScrubStep(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
 }
 
 // simHookColdStore wraps *coldqueue.ODirectFIFOWheelStore while preserving
@@ -2412,6 +2427,17 @@ func (c *countingColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64,
 	return c.ColdIndex.ItemsByGroup(groupID, maxValidEpoch, aborted)
 }
 
+func (c *countingColdIndex) ScrubStep(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry) bool,
+) (ColdIndexScrubStats, error) {
+	return c.ColdIndex.ScrubStep(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
+}
+
 // TestSim_CancelGroupOffCmuZeroPebbleIOUnderCommitLock proves that
 // applyCancelGroupLocked performs ZERO ColdIndex.ItemsByGroup Pebble scans
 // under Table.cmu (QueueCommit), deferring cold dirty-marking to
@@ -2594,5 +2620,568 @@ func TestSim_CancelGroupOffCmuZeroPebbleIOUnderCommitLock(t *testing.T) {
 	}
 	if got := tbl.Stats().ColdItemCount; got != 0 {
 		t.Fatalf("expected tbl.Stats().ColdItemCount == 0 after MaintainCold, got %d", got)
+	}
+}
+
+type cappedScrubColdIndex struct {
+	ColdIndex
+	maxKeys    int
+	scrubCalls atomic.Int64
+}
+
+var _ ColdIndex = (*cappedScrubColdIndex)(nil)
+
+func (c *cappedScrubColdIndex) ScrubStep(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry) bool,
+) (ColdIndexScrubStats, error) {
+	c.scrubCalls.Add(1)
+	if c.maxKeys > 0 && (maxKeys <= 0 || maxKeys > c.maxKeys) {
+		maxKeys = c.maxKeys
+	}
+	return c.ColdIndex.ScrubStep(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
+}
+
+// TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC proves
+// end-to-end on deterministic SimFS + PebbleColdIndex that:
+//  1. CancelPointer(P1) + BulkCancel(P_bulk) raise unscrubbedDropLSN while P2
+//     stays LIVE in cold so cold is never empty.
+//  2. After checkpoint + SimFS.Crash + restart, bounded multi-tick MaintainCold
+//     scrub passes physically delete all P1 and P_bulk 'i' and 'g' keys from
+//     Pebble (verified by direct raw Pebble scan), Flush Pebble durably, and
+//     clear unscrubbedDropLSN to 0 while P2 remains LIVE in cold.
+//  3. PointerTombstone(P1) and BulkCancelRule are then GC'd by GCTombstones
+//     once live cold segments and WAL advance past the cancel LSN, still while
+//     P2 remains LIVE in cold.
+//  4. A second SimFS.Crash + restart + re-enqueue on P1 & P_bulk exhibits ZERO
+//     resurrection of canceled items, and P2 drains 100% intact.
+func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
+	coldFS := sim.NewSimFS(sim.NewRand(7701))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	coldOpts := coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 4096,
+		MaxStagingBytes:       256 << 10,
+	}
+	cold1, err := coldqueue.Open(coldOpts)
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+
+	idxFS := vfs.NewMem()
+	const idxDir = "/sim-coldidx-scrubber"
+	cache := pebble.NewCache(4 << 20)
+	defer cache.Unref()
+
+	coldIdx1, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           idxDir,
+		FS:            idxFS,
+		Cache:         cache,
+		MemTableBytes: 2 << 20,
+	})
+	if err != nil {
+		_ = cold1.Close()
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
+
+	const vshard coldqueue.VShardID = 1
+	log1 := NewLocalLog()
+	log1.AutoCommit = true
+	log1.AutoPersist = true
+	tbl1, err := NewTable(TableOptions{
+		VShard:    vshard,
+		Log:       log1,
+		Clock:     clk,
+		Cold:      cold1,
+		ColdIndex: coldIdx1,
+		MaxKHot:   2,
+		MinKHot:   2,
+	})
+	if err != nil {
+		_ = coldIdx1.Close()
+		_ = cold1.Close()
+		t.Fatalf("NewTable: %v", err)
+	}
+	log1.BindTable(tbl1)
+
+	ptr1 := perfTestPtr(7, 1, 1, 10, 1)
+	ptrBulk := perfTestPtr(7, 1, 1, 20, 1)
+	ptr2 := perfTestPtr(7, 1, 1, 30, 1)
+
+	nowMS := clk.NowMS()
+	gid1 := perfBenchULID(uint64(nowMS-50_000), 1)
+	gidBulk := perfBenchULID(uint64(nowMS-20_000), 2)
+	gid2 := perfBenchULID(uint64(nowMS-5_000), 3)
+
+	const perPtr = 18
+	payload := bytes.Repeat([]byte("scrubber-payload-"), 24)
+	var p1Keys, pBulkKeys, p2BatchAKeys []ItemKey
+	p1Set := make(map[ItemKey]struct{}, perPtr)
+	pBulkSet := make(map[ItemKey]struct{}, perPtr)
+	p2BatchASet := make(map[ItemKey]struct{}, perPtr)
+
+	for i := range perPtr {
+		r1, err := tbl1.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr1,
+			GroupID: gid1,
+			ItemID:  []byte(fmt.Sprintf("p1-item-%02d", i)),
+			AtMS:    nowMS + int64(i+1),
+			Payload: payload,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue ptr1[%d]: %v", i, err)
+		}
+		p1Keys = append(p1Keys, r1.ItemIDHash)
+		p1Set[r1.ItemIDHash] = struct{}{}
+
+		rb, err := tbl1.Enqueue(ctx, EnqueueReq{
+			Pointer: ptrBulk,
+			GroupID: gidBulk,
+			ItemID:  []byte(fmt.Sprintf("pbulk-item-%02d", i)),
+			AtMS:    nowMS + int64(i+1),
+			Payload: payload,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue ptrBulk[%d]: %v", i, err)
+		}
+		pBulkKeys = append(pBulkKeys, rb.ItemIDHash)
+		pBulkSet[rb.ItemIDHash] = struct{}{}
+
+		r2, err := tbl1.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr2,
+			GroupID: gid2,
+			ItemID:  []byte(fmt.Sprintf("p2-a-item-%02d", i)),
+			AtMS:    nowMS + int64(i+1),
+			Payload: payload,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue ptr2[%d]: %v", i, err)
+		}
+		p2BatchAKeys = append(p2BatchAKeys, r2.ItemIDHash)
+		p2BatchASet[r2.ItemIDHash] = struct{}{}
+	}
+
+	if _, wrote, err := tbl1.SpillAndCheckpoint(ctx, log1.LastLSN()); err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint(1): wrote=%v err=%v", wrote, err)
+	}
+	if tbl1.Stats().ColdItemCount == 0 || cold1.Stats().LiveItems == 0 {
+		t.Fatalf("expected spilled cold items before cancel: tbl=%d cold=%d", tbl1.Stats().ColdItemCount, cold1.Stats().LiveItems)
+	}
+
+	// Cancel P1 (DropPointerFIFO) + BulkCancel P_bulk (DropBlocksInGroupTSRange)
+	// while P2 stays LIVE in cold.
+	if err := tbl1.CancelPointer(ctx, ptr1); err != nil {
+		t.Fatalf("CancelPointer(ptr1): %v", err)
+	}
+	if err := tbl1.BulkCancel(ctx, BulkCancelReq{
+		GroupScope: ptrBulk.Scope.L4,
+		StartMS:    nowMS - 25_000,
+		EndMS:      nowMS - 15_000,
+	}); err != nil {
+		t.Fatalf("BulkCancel(ptrBulk): %v", err)
+	}
+	cancelDoneLSN := log1.LastLSN()
+
+	ckpt2, wrote, err := tbl1.SpillAndCheckpoint(ctx, cancelDoneLSN)
+	if err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint(2): wrote=%v err=%v", wrote, err)
+	}
+	dropLSNBeforeCrash := tbl1.unscrubbedDropLSN.Load()
+	if dropLSNBeforeCrash == 0 {
+		t.Fatalf("expected unscrubbedDropLSN > 0 after CancelPointer + BulkCancel")
+	}
+	if tbl1.Stats().ColdItemCount == 0 || cold1.Stats().LiveItems == 0 {
+		t.Fatalf("expected P2 to remain live in cold after canceling P1 and P_bulk")
+	}
+
+	// Write an uncommitted pre-crash spill epoch into PebbleColdIndex (and flush
+	// it to SST) WITHOUT a subsequent 0x13 checkpoint so restart records an
+	// aborted epoch range [uncommittedEp, uncommittedEp] > committedSpillEpoch.
+	uncommittedEp := tbl1.currentSpillEpoch.Load()
+	abortedItem := makeTestColdEntry("pre-crash-aborted-item", 999, 0xbeef, nowMS+1, 1, 1, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+	if err := coldIdx1.PutBatch(uncommittedEp, []ColdIndexEntry{abortedItem}); err != nil {
+		t.Fatalf("PutBatch uncommitted epoch %d: %v", uncommittedEp, err)
+	}
+	if err := coldIdx1.Flush(ctx); err != nil {
+		t.Fatalf("Flush uncommitted epoch %d: %v", uncommittedEp, err)
+	}
+
+	// Simulate abrupt power loss on SimFS + clean reopen of PebbleColdIndex.
+	coldFS.Crash(sim.PowerLossDropAll)
+	_ = tbl1.Close()
+	if err := coldIdx1.Close(); err != nil {
+		t.Fatalf("coldIdx1.Close: %v", err)
+	}
+
+	cold2, err := coldqueue.Open(coldOpts)
+	if err != nil {
+		t.Fatalf("reopen cold2: %v", err)
+	}
+	if err := cold2.Recover(ctx); err != nil {
+		_ = cold2.Close()
+		t.Fatalf("cold2.Recover: %v", err)
+	}
+	recCkpt2, ok := cold2.LatestCheckpoint(vshard)
+	if !ok || recCkpt2.CheckpointLSN != ckpt2.CheckpointLSN {
+		_ = cold2.Close()
+		t.Fatalf("recovered checkpoint mismatch: ok=%v got=%d want=%d", ok, recCkpt2.CheckpointLSN, ckpt2.CheckpointLSN)
+	}
+	coldIdx2Raw, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           idxDir,
+		FS:            idxFS,
+		Cache:         cache,
+		MemTableBytes: 2 << 20,
+	})
+	if err != nil {
+		_ = cold2.Close()
+		t.Fatalf("reopen coldIdx2: %v", err)
+	}
+	coldIdx2 := &cappedScrubColdIndex{ColdIndex: coldIdx2Raw, maxKeys: 8}
+
+	log2 := NewLocalLog()
+	log2.AutoCommit = true
+	log2.AutoPersist = true
+	log2.SetBaseLSN(recCkpt2.CheckpointLSN)
+	tbl2, err := NewTable(TableOptions{
+		VShard:    vshard,
+		Log:       log2,
+		Clock:     clk,
+		Cold:      cold2,
+		ColdIndex: coldIdx2,
+		MaxKHot:   2,
+		MinKHot:   2,
+	})
+	if err != nil {
+		_ = coldIdx2Raw.Close()
+		_ = cold2.Close()
+		t.Fatalf("NewTable(2): %v", err)
+	}
+	log2.BindTable(tbl2)
+	if err := tbl2.RestoreFromCheckpoint(recCkpt2); err != nil {
+		_ = tbl2.Close()
+		_ = coldIdx2Raw.Close()
+		_ = cold2.Close()
+		t.Fatalf("RestoreFromCheckpoint(2): %v", err)
+	}
+
+	if got := tbl2.unscrubbedDropLSN.Load(); got != dropLSNBeforeCrash {
+		t.Fatalf("unscrubbedDropLSN after restart = %d, want %d", got, dropLSNBeforeCrash)
+	}
+	if _, _, ptrTombs, rules, _ := tbl2.tombstones.Counts(); ptrTombs == 0 || rules == 0 {
+		t.Fatalf("expected PointerTombstone and BulkCancelRule present after restart: ptrTombs=%d rules=%d", ptrTombs, rules)
+	}
+	if _, abortedOnRestart := tbl2.coldIdxReadState(); !IsEpochAborted(uncommittedEp, abortedOnRestart) {
+		t.Fatalf("expected uncommitted epoch %d in coldIdxAborted after crash recovery, got %+v", uncommittedEp, abortedOnRestart)
+	}
+
+	// Run bounded MaintainCold ticks until the cursor-resumable scrub pass completes.
+	totalScrubbed := 0
+	totalPasses := 0
+	ticks := 0
+	for ticks < 100 && totalPasses == 0 {
+		mStats, mErr := tbl2.MaintainCold(ctx, clk.NowMS(), 0, 0)
+		if mErr != nil {
+			t.Fatalf("MaintainCold tick %d: %v", ticks, mErr)
+		}
+		ticks++
+		totalScrubbed += mStats.ColdIdxScrubbedKeys
+		totalPasses += mStats.ColdIdxScrubPasses
+		if mStats.ColdIdxScrubPasses == 0 {
+			if tbl2.unscrubbedDropLSN.Load() == 0 {
+				t.Fatalf("unscrubbedDropLSN cleared prematurely on tick %d before scrub pass completed", ticks)
+			}
+		}
+	}
+	if totalPasses != 1 {
+		t.Fatalf("expected exactly 1 completed scrub pass, got %d (ticks=%d)", totalPasses, ticks)
+	}
+	if ticks < 2 || coldIdx2.scrubCalls.Load() < 2 {
+		t.Fatalf("expected multi-tick bounded cursor scrub, got ticks=%d scrubCalls=%d", ticks, coldIdx2.scrubCalls.Load())
+	}
+	if totalScrubbed == 0 {
+		t.Fatalf("expected ScrubStep to physically delete dead P1/P_bulk keys, got totalScrubbed=0")
+	}
+
+	// unscrubbedDropLSN MUST be cleared to 0 while P2 is STILL LIVE in cold!
+	if got := tbl2.unscrubbedDropLSN.Load(); got != 0 {
+		t.Fatalf("expected unscrubbedDropLSN == 0 after scrub pass, got %d", got)
+	}
+	if tbl2.Stats().ColdItemCount == 0 || cold2.Stats().LiveItems == 0 {
+		t.Fatalf("expected P2 to remain LIVE in cold when unscrubbedDropLSN cleared: tbl=%d cold=%d",
+			tbl2.Stats().ColdItemCount, cold2.Stats().LiveItems)
+	}
+	// Aborted range [uncommittedEp, uncommittedEp] is > committedSpillEpoch at ckpt2,
+	// so it MUST remain protected in coldIdxAborted until a newer checkpoint commits.
+	if _, abortedAfterPass1 := tbl2.coldIdxReadState(); !IsEpochAborted(uncommittedEp, abortedAfterPass1) {
+		t.Fatalf("aborted epoch %d (> coldScrubMaxEpoch) was prematurely pruned: got %+v", uncommittedEp, abortedAfterPass1)
+	}
+
+	// Direct raw Pebble scan MUST find ZERO 'i' or 'g' keys for P1 or P_bulk,
+	// and live 'i' and 'g' keys for P2!
+	countRawKeys := func(pidx *PebbleColdIndex) (p1I, p1G, pBulkI, pBulkG, p2I, p2G int) {
+		pidx.mu.RLock()
+		defer pidx.mu.RUnlock()
+		it, err := pidx.db.NewIter(nil)
+		if err != nil {
+			t.Fatalf("raw pebble NewIter: %v", err)
+		}
+		defer func() { _ = it.Close() }()
+		for ok := it.First(); ok; ok = it.Next() {
+			pk := it.Key()
+			switch pk[0] {
+			case coldIdxPrefixItem:
+				var ik ItemKey
+				copy(ik[:], pk[1:17])
+				if _, hit := p1Set[ik]; hit {
+					p1I++
+				} else if _, hit := pBulkSet[ik]; hit {
+					pBulkI++
+				} else if _, hit := p2BatchASet[ik]; hit {
+					p2I++
+				}
+			case coldIdxPrefixGroup:
+				var ik ItemKey
+				copy(ik[:], pk[17:33])
+				if _, hit := p1Set[ik]; hit {
+					p1G++
+				} else if _, hit := pBulkSet[ik]; hit {
+					pBulkG++
+				} else if _, hit := p2BatchASet[ik]; hit {
+					p2G++
+				}
+			}
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("raw pebble iter err: %v", err)
+		}
+		return p1I, p1G, pBulkI, pBulkG, p2I, p2G
+	}
+	p1I, p1G, pBulkI, pBulkG, p2I, p2G := countRawKeys(coldIdx2Raw)
+	if p1I != 0 || p1G != 0 || pBulkI != 0 || pBulkG != 0 {
+		t.Fatalf("raw Pebble still holds dead canceled keys after scrub: p1=(i:%d,g:%d) pBulk=(i:%d,g:%d)",
+			p1I, p1G, pBulkI, pBulkG)
+	}
+	if p2I == 0 || p2G == 0 || p2I != p2G {
+		t.Fatalf("expected intact P2 keys in raw Pebble after scrub, got p2=(i:%d,g:%d)", p2I, p2G)
+	}
+
+	// Enqueue + spill P2 batch B (LSN > cancelDoneLSN) and drain P2 batch A so
+	// cold is NEVER empty while MinLiveSegmentLSN advances past cancelDoneLSN.
+	const batchBCount = 14
+	p2BatchBWant := make(map[string]struct{}, batchBCount)
+	for i := range batchBCount {
+		id := fmt.Sprintf("p2-b-item-%02d", i)
+		p2BatchBWant[id] = struct{}{}
+		if _, err := tbl2.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr2,
+			GroupID: gid2,
+			ItemID:  []byte(id),
+			AtMS:    nowMS + 3_000 + int64(i+1),
+			Payload: payload,
+		}); err != nil {
+			t.Fatalf("Enqueue ptr2 batch B [%d]: %v", i, err)
+		}
+	}
+	if _, wrote, err := tbl2.SpillAndCheckpoint(ctx, log2.LastLSN()); err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint(batchB): wrote=%v err=%v", wrote, err)
+	}
+
+	// Drain only P2 batch A items (AtMS < nowMS + 1000); batch B stays live in cold!
+	clk.Advance(2 * time.Second)
+	drainedA := 0
+	for drainedA < perPtr {
+		resp, err := tbl2.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr2, MaxItems: 8, LeaseTTLMS: 30_000})
+		if err != nil {
+			t.Fatalf("ClaimBatch(ptr2 batch A): %v", err)
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		for _, it := range resp.Items {
+			if err := tbl2.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+				t.Fatalf("AckLease(ptr2 batch A): %v", err)
+			}
+			drainedA++
+		}
+	}
+	if drainedA != perPtr {
+		t.Fatalf("expected to drain %d P2 batch A items, drained %d", perPtr, drainedA)
+	}
+
+	// Checkpoint so deferred ColdIndex deletes for batch A drain and cold segment
+	// retirement advances MinLiveSegmentLSN past cancelDoneLSN while batch B stays LIVE!
+	if _, wrote, err := tbl2.SpillAndCheckpoint(ctx, log2.LastLSN()); err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint(after drainA): wrote=%v err=%v", wrote, err)
+	}
+	if tbl2.Stats().ColdItemCount == 0 || cold2.Stats().LiveItems == 0 {
+		t.Fatalf("expected P2 batch B to remain LIVE in cold: tbl=%d cold=%d",
+			tbl2.Stats().ColdItemCount, cold2.Stats().LiveItems)
+	}
+
+	// Advance WAL retention past cancelDoneLSN and run MaintainCold + GCTombstones.
+	// Now that committedSpillEpoch > uncommittedEp, MaintainCold also scrubs the
+	// pre-crash aborted epoch keys and prunes coldIdxAborted to empty.
+	walOldest := log2.LastLSN() + 10
+	for range 40 {
+		if _, err := tbl2.MaintainCold(ctx, clk.NowMS(), walOldest, 0); err != nil {
+			t.Fatalf("MaintainCold(GC): %v", err)
+		}
+		_, _, pt, rl, _ := tbl2.tombstones.Counts()
+		_, ab := tbl2.coldIdxReadState()
+		if pt == 0 && rl == 0 && len(ab) == 0 {
+			break
+		}
+	}
+	_, _, ptrTombsAfterGC, rulesAfterGC, _ := tbl2.tombstones.Counts()
+	if ptrTombsAfterGC != 0 || rulesAfterGC != 0 {
+		t.Fatalf("expected PointerTombstone(P1) and BulkCancelRule GC'd while P2 stays live in cold: ptrTombs=%d rules=%d minLiveSeg=%d cancelLSN=%d unscrubbed=%d",
+			ptrTombsAfterGC, rulesAfterGC, cold2.MinLiveSegmentLSN(vshard), cancelDoneLSN, tbl2.unscrubbedDropLSN.Load())
+	}
+	if _, ab := tbl2.coldIdxReadState(); len(ab) != 0 {
+		t.Fatalf("expected abortedEpochs pruned to empty after scrubbing past uncommittedEp=%d, got %+v", uncommittedEp, ab)
+	}
+	if _, foundAborted, err := coldIdx2Raw.GetItem(abortedItem.ItemIDHash, tbl2.currentSpillEpoch.Load(), nil); err != nil || foundAborted {
+		t.Fatalf("aborted pre-crash key was not physically deleted before pruning abortedEpochs: found=%v err=%v", foundAborted, err)
+	}
+	if tbl2.Stats().ColdItemCount == 0 || cold2.Stats().LiveItems == 0 {
+		t.Fatalf("P2 batch B must STILL be live in cold after tombstone GC: tbl=%d cold=%d",
+			tbl2.Stats().ColdItemCount, cold2.Stats().LiveItems)
+	}
+
+	// Checkpoint post-GC state, simulate a SECOND crash + restart!
+	ckpt3, wrote, err := tbl2.SpillAndCheckpoint(ctx, log2.LastLSN())
+	if err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint(post-GC): wrote=%v err=%v", wrote, err)
+	}
+	coldFS.Crash(sim.PowerLossDropAll)
+	_ = tbl2.Close()
+	if err := coldIdx2Raw.Close(); err != nil {
+		t.Fatalf("coldIdx2Raw.Close: %v", err)
+	}
+
+	cold3, err := coldqueue.Open(coldOpts)
+	if err != nil {
+		t.Fatalf("reopen cold3: %v", err)
+	}
+	defer func() { _ = cold3.Close() }()
+	if err := cold3.Recover(ctx); err != nil {
+		t.Fatalf("cold3.Recover: %v", err)
+	}
+	recCkpt3, ok := cold3.LatestCheckpoint(vshard)
+	if !ok || recCkpt3.CheckpointLSN != ckpt3.CheckpointLSN {
+		t.Fatalf("recovered ckpt3 mismatch: ok=%v got=%d want=%d", ok, recCkpt3.CheckpointLSN, ckpt3.CheckpointLSN)
+	}
+	coldIdx3, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           idxDir,
+		FS:            idxFS,
+		Cache:         cache,
+		MemTableBytes: 2 << 20,
+	})
+	if err != nil {
+		t.Fatalf("reopen coldIdx3: %v", err)
+	}
+	defer func() { _ = coldIdx3.Close() }()
+
+	log3 := NewLocalLog()
+	log3.AutoCommit = true
+	log3.AutoPersist = true
+	log3.SetBaseLSN(recCkpt3.CheckpointLSN)
+	tbl3, err := NewTable(TableOptions{
+		VShard:    vshard,
+		Log:       log3,
+		Clock:     clk,
+		Cold:      cold3,
+		ColdIndex: coldIdx3,
+		MaxKHot:   2,
+		MinKHot:   2,
+	})
+	if err != nil {
+		t.Fatalf("NewTable(3): %v", err)
+	}
+	defer func() { _ = tbl3.Close() }()
+	log3.BindTable(tbl3)
+	if err := tbl3.RestoreFromCheckpoint(recCkpt3); err != nil {
+		t.Fatalf("RestoreFromCheckpoint(3): %v", err)
+	}
+
+	// Re-enqueue fresh items on P1 and P_bulk (re-registering both pointers in ptrReg):
+	// ZERO previously canceled items may resurrect!
+	freshP1, err := tbl3.Enqueue(ctx, EnqueueReq{
+		Pointer: ptr1,
+		GroupID: gid1,
+		ItemID:  []byte("p1-fresh-after-gc"),
+		AtMS:    clk.NowMS(),
+		Payload: []byte("fresh-p1"),
+	})
+	if err != nil {
+		t.Fatalf("re-enqueue P1: %v", err)
+	}
+	freshBulk, err := tbl3.Enqueue(ctx, EnqueueReq{
+		Pointer: ptrBulk,
+		GroupID: gidBulk,
+		ItemID:  []byte("pbulk-fresh-after-gc"),
+		AtMS:    clk.NowMS(),
+		Payload: []byte("fresh-bulk"),
+	})
+	if err != nil {
+		t.Fatalf("re-enqueue P_bulk: %v", err)
+	}
+
+	for _, k := range p1Keys {
+		if _, err := tbl3.GetItem(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("canceled P1 item resurrected after restart+re-enqueue: err=%v", err)
+		}
+	}
+	for _, k := range pBulkKeys {
+		if _, err := tbl3.GetItem(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("bulk-canceled P_bulk item resurrected after restart+re-enqueue: err=%v", err)
+		}
+	}
+	if grp1, err := tbl3.ItemsByGroup(ctx, gid1); err != nil || len(grp1.Items) != 1 || grp1.Items[0].ItemIDHash != freshP1.ItemIDHash {
+		t.Fatalf("ItemsByGroup(gid1) resurrected old P1 items: len=%d err=%v", len(grp1.Items), err)
+	}
+	if grpB, err := tbl3.ItemsByGroup(ctx, gidBulk); err != nil || len(grpB.Items) != 1 || grpB.Items[0].ItemIDHash != freshBulk.ItemIDHash {
+		t.Fatalf("ItemsByGroup(gidBulk) resurrected old P_bulk items: len=%d err=%v", len(grpB.Items), err)
+	}
+
+	// Drain all remaining P2 batch B items and confirm 100% intact.
+	clk.Advance(30 * time.Second)
+	gotBatchB := make(map[string]struct{}, batchBCount)
+	for {
+		resp, err := tbl3.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr2, MaxItems: 8, LeaseTTLMS: 30_000})
+		if err != nil {
+			t.Fatalf("ClaimBatch(ptr2 batch B): %v", err)
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		for _, it := range resp.Items {
+			id := string(it.ItemID)
+			if _, ok := p2BatchBWant[id]; !ok {
+				t.Fatalf("unexpected P2 item drained: %q", id)
+			}
+			if _, dup := gotBatchB[id]; dup {
+				t.Fatalf("duplicate P2 item drained: %q", id)
+			}
+			if !bytes.Equal(it.Payload, payload) {
+				t.Fatalf("corrupted payload for %q", id)
+			}
+			gotBatchB[id] = struct{}{}
+			if err := tbl3.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+				t.Fatalf("AckLease(ptr2 batch B): %v", err)
+			}
+		}
+	}
+	if len(gotBatchB) != len(p2BatchBWant) {
+		t.Fatalf("P2 batch B drained %d/%d items", len(gotBatchB), len(p2BatchBWant))
 	}
 }

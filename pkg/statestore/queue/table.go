@@ -306,9 +306,18 @@ type Table struct {
 
 	// ColdIndex epoch & deferred-delete state (mutated strictly under coldGateMu).
 	currentSpillEpoch    atomic.Uint64
+	committedSpillEpoch  atomic.Uint64
 	coldIdxAborted       atomic.Pointer[[]EpochRange]
 	pendingIdxDeletes    []pendingIdxDeleteBatch
 	hasPendingIdxDeletes atomic.Bool
+	// Cursor-resumable ColdIndex background scrub pass state (guarded by coldGateMu).
+	coldScrubActive        bool
+	coldScrubDeferred      bool
+	coldScrubTargetDropLSN uint64
+	coldScrubMaxEpoch      uint64
+	coldScrubPersistedLSN  uint64
+	coldScrubCursor        ColdIndexScrubCursor
+	coldScrubAborted       []EpochRange
 	// pendingIdxRetired mirrors pendingIdxDeletes in memory under a strict leaf
 	// RWMutex so readers never observe ColdIndex records that were already popped
 	// from coldqueue (e.g. refilled -> claimed -> acked) before the next
@@ -708,6 +717,77 @@ func (t *Table) setColdIdxAborted(ranges []EpochRange) {
 	t.coldIdxAborted.Store(&merged)
 }
 
+func (t *Table) resetColdScrubLocked() {
+	t.coldScrubActive = false
+	t.coldScrubDeferred = false
+	t.coldScrubTargetDropLSN = 0
+	t.coldScrubMaxEpoch = 0
+	t.coldScrubPersistedLSN = 0
+	t.coldScrubCursor = ColdIndexScrubCursor{}
+	t.coldScrubAborted = nil
+}
+
+func hasAbortedUpTo(aborted []EpochRange, maxEpoch uint64) bool {
+	if maxEpoch == 0 {
+		return false
+	}
+	for _, r := range aborted {
+		if r.From > 0 && r.From <= r.To && r.From <= maxEpoch {
+			return true
+		}
+	}
+	return false
+}
+
+// subtractAbortedEpochsUpTo removes from cur every epoch <= maxEpoch that was
+// covered by scrubbed, preserving any aborted epochs > maxEpoch or added after
+// the scrub pass began.
+func subtractAbortedEpochsUpTo(cur, scrubbed []EpochRange, maxEpoch uint64) []EpochRange {
+	if len(cur) == 0 || len(scrubbed) == 0 || maxEpoch == 0 {
+		return cur
+	}
+	var done []EpochRange
+	for _, r := range scrubbed {
+		if r.From == 0 || r.To < r.From || r.From > maxEpoch {
+			continue
+		}
+		to := r.To
+		if to > maxEpoch {
+			to = maxEpoch
+		}
+		done = append(done, EpochRange{From: r.From, To: to})
+	}
+	done = coalesceEpochRanges(done)
+	if len(done) == 0 {
+		return cur
+	}
+	normCur := coalesceEpochRanges(cur)
+	var out []EpochRange
+	di := 0
+	for _, r := range normCur {
+		from, to := r.From, r.To
+		for di < len(done) && done[di].To < from {
+			di++
+		}
+		exhausted := false
+		for j := di; j < len(done) && done[j].From <= to; j++ {
+			d := done[j]
+			if d.From > from {
+				out = append(out, EpochRange{From: from, To: d.From - 1})
+			}
+			if d.To >= to {
+				exhausted = true
+				break
+			}
+			from = d.To + 1
+		}
+		if !exhausted && from <= to {
+			out = append(out, EpochRange{From: from, To: to})
+		}
+	}
+	return out
+}
+
 // isColdIdxEntryRetired reports whether a ColdIndex entry has already been
 // consumed from coldqueue and queued in pendingIdxDeletes awaiting the next
 // durable checkpoint cut. Uses a lock-free fast path when no deletes are pending.
@@ -881,6 +961,8 @@ func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAbort
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(false)
+	t.resetColdScrubLocked()
+	t.committedSpillEpoch.Store(committedEpoch)
 
 	var aborted []EpochRange
 	if len(savedAborted) > 0 {
@@ -1056,6 +1138,7 @@ func (t *Table) Close() error {
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(false)
 	t.stormPromotedInFlight = nil
+	t.resetColdScrubLocked()
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
 

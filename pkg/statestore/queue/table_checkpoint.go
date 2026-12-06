@@ -372,6 +372,9 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 			return coldqueue.CheckpointData{}, false, err
 		}
 	}
+	if cutEpoch > t.committedSpillEpoch.Load() {
+		t.committedSpillEpoch.Store(cutEpoch)
+	}
 
 	t.cmu.Lock()
 	if !t.closed.Load() && t.restoreGen.Load() == restoreGen && applied > t.checkpointLSN.Load() {
@@ -469,6 +472,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.hasPendingColdOps.Store(false)
 	t.pendingIdxDeletes = nil
 	t.hasPendingIdxDeletes.Store(false)
+	t.committedSpillEpoch.Store(0)
+	t.resetColdScrubLocked()
 	t.unscrubbedDropLSN.Store(0)
 
 	for i := range t.stripes {

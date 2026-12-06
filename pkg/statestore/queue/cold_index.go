@@ -80,6 +80,20 @@ type ColdIndexSnapshotFile struct {
 	Size int64
 }
 
+// ColdIndexScrubCursor tracks resumable scan progress across bounded ScrubStep
+// calls over the item ('i') and group ('g') index prefixes.
+type ColdIndexScrubCursor struct {
+	Phase   uint8  // 0 = 'i' prefix, 1 = 'g' prefix, 2 = done
+	NextKey []byte // inclusive seek key for next logical key group
+}
+
+// ColdIndexScrubStats reports work performed by one bounded ScrubStep call.
+type ColdIndexScrubStats struct {
+	Scanned int
+	Deleted int
+	Done    bool
+}
+
 // ColdIndex is a durable secondary index for cold-spilled queue items, keyed
 // append-only by (ItemIDHash, ^SpillEpoch) and (GroupID, ItemIDHash, ^SpillEpoch)
 // so re-spills in newer epochs never overwrite committed older epochs and crash
@@ -101,6 +115,20 @@ type ColdIndex interface {
 	// spillEpoch <= maxSpillEpoch so deferred deletes never touch entries
 	// written in newer epochs.
 	DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error
+
+	// ScrubStep performs one bounded, cursor-resumable scrub pass over 'i' and
+	// 'g' records with SpillEpoch <= maxEpoch, deleting aborted-epoch entries,
+	// dead live entries (masked by committed delete markers or where isDead
+	// returns true), and committed delete markers in the same atomic batch as
+	// the older versions they mask.
+	ScrubStep(
+		ctx context.Context,
+		cursor *ColdIndexScrubCursor,
+		maxKeys int,
+		maxEpoch uint64,
+		aborted []EpochRange,
+		isDead func(ColdIndexEntry) bool,
+	) (ColdIndexScrubStats, error)
 
 	// GetItem returns the newest valid entry for itemKey with
 	// IsValidColdIdxEpoch(entry.SpillEpoch, maxValidEpoch, aborted).

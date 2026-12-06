@@ -223,6 +223,194 @@ func (m *MemColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKe
 	return nil
 }
 
+// ScrubStep performs one bounded, cursor-resumable scrub pass over item ('i')
+// and group ('g') records matching PebbleColdIndex.ScrubStep semantics.
+func (m *MemColdIndex) ScrubStep(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry) bool,
+) (ColdIndexScrubStats, error) {
+	if cursor == nil {
+		return ColdIndexScrubStats{}, fmt.Errorf("statestore/queue: nil cold index scrub cursor: %w", ErrColdIndexInvalidArg)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ColdIndexScrubStats{}, err
+	}
+	if maxKeys <= 0 {
+		maxKeys = 4096
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ColdIndexScrubStats{}, ErrColdIndexClosed
+	}
+	if cursor.Phase >= 2 {
+		return ColdIndexScrubStats{Done: true}, nil
+	}
+	if maxEpoch == 0 {
+		cursor.Phase = 2
+		cursor.NextKey = nil
+		return ColdIndexScrubStats{Done: true}, nil
+	}
+
+	var stats ColdIndexScrubStats
+	nextPhase := cursor.Phase
+	nextKey := bytes.Clone(cursor.NextKey)
+
+	scrubGroupVersions := func(byEpoch map[uint64]ColdIndexEntry) (scanned, deleted int) {
+		epochs := make([]uint64, 0, len(byEpoch))
+		for ep := range byEpoch {
+			epochs = append(epochs, ep)
+		}
+		sort.Slice(epochs, func(i, j int) bool { return epochs[i] > epochs[j] })
+
+		var deleteAll bool
+		var maxDeletedMut uint64
+		var toDelete []uint64
+		for _, ep := range epochs {
+			scanned++
+			if ep > maxEpoch {
+				continue
+			}
+			if IsEpochAborted(ep, aborted) {
+				toDelete = append(toDelete, ep)
+				continue
+			}
+			ent := byEpoch[ep]
+			if ent.deleted {
+				if ent.MutLSN == 0 {
+					deleteAll = true
+				} else if ent.MutLSN > maxDeletedMut {
+					maxDeletedMut = ent.MutLSN
+				}
+				toDelete = append(toDelete, ep)
+				continue
+			}
+			masked := deleteAll || (maxDeletedMut > 0 && ent.MutLSN <= maxDeletedMut)
+			if masked || (isDead != nil && isDead(ent)) {
+				toDelete = append(toDelete, ep)
+			}
+		}
+		for _, ep := range toDelete {
+			delete(byEpoch, ep)
+		}
+		return scanned, len(toDelete)
+	}
+
+	if nextPhase == 0 {
+		itemKeys := make([]ItemKey, 0, len(m.items))
+		var keyBuf [1 + 16]byte
+		keyBuf[0] = coldIdxPrefixItem
+		for ik := range m.items {
+			if len(nextKey) > 0 {
+				copy(keyBuf[1:17], ik[:])
+				if bytes.Compare(keyBuf[:], nextKey) < 0 {
+					continue
+				}
+			}
+			itemKeys = append(itemKeys, ik)
+		}
+		sort.Slice(itemKeys, func(i, j int) bool { return itemKeys[i].Less(itemKeys[j]) })
+
+		hitBudget := false
+		for i, ik := range itemKeys {
+			if err := ctx.Err(); err != nil {
+				return ColdIndexScrubStats{}, err
+			}
+			byEpoch := m.items[ik]
+			sc, dl := scrubGroupVersions(byEpoch)
+			stats.Scanned += sc
+			stats.Deleted += dl
+			if len(byEpoch) == 0 {
+				delete(m.items, ik)
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(itemKeys) {
+					nk := make([]byte, 1+16)
+					nk[0] = coldIdxPrefixItem
+					copy(nk[1:17], itemKeys[i+1][:])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
+			nextPhase = 1
+			nextKey = nil
+		}
+	}
+
+	if nextPhase == 1 && stats.Scanned < maxKeys {
+		var groupKeys []coldIdxGroupItemKey
+		var keyBuf [1 + 16 + 16]byte
+		keyBuf[0] = coldIdxPrefixGroup
+		for gid, gItems := range m.groups {
+			for ik := range gItems {
+				if len(nextKey) > 0 {
+					copy(keyBuf[1:17], gid[:])
+					copy(keyBuf[17:33], ik[:])
+					if bytes.Compare(keyBuf[:], nextKey) < 0 {
+						continue
+					}
+				}
+				groupKeys = append(groupKeys, coldIdxGroupItemKey{GroupID: gid, ItemIDHash: ik})
+			}
+		}
+		sort.Slice(groupKeys, func(i, j int) bool {
+			if c := bytes.Compare(groupKeys[i].GroupID[:], groupKeys[j].GroupID[:]); c != 0 {
+				return c < 0
+			}
+			return groupKeys[i].ItemIDHash.Less(groupKeys[j].ItemIDHash)
+		})
+
+		hitBudget := false
+		for i, gk := range groupKeys {
+			if err := ctx.Err(); err != nil {
+				return ColdIndexScrubStats{}, err
+			}
+			gItems := m.groups[gk.GroupID]
+			byEpoch := gItems[gk.ItemIDHash]
+			sc, dl := scrubGroupVersions(byEpoch)
+			stats.Scanned += sc
+			stats.Deleted += dl
+			if len(byEpoch) == 0 {
+				delete(gItems, gk.ItemIDHash)
+				if len(gItems) == 0 {
+					delete(m.groups, gk.GroupID)
+				}
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(groupKeys) {
+					nk := make([]byte, 1+16+16)
+					nk[0] = coldIdxPrefixGroup
+					copy(nk[1:17], groupKeys[i+1].GroupID[:])
+					copy(nk[17:33], groupKeys[i+1].ItemIDHash[:])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
+			nextPhase = 2
+			nextKey = nil
+			stats.Done = true
+		}
+	}
+
+	cursor.Phase = nextPhase
+	cursor.NextKey = nextKey
+	return stats, nil
+}
+
 func resolveMemColdEntry(byEpoch map[uint64]ColdIndexEntry, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool) {
 	if len(byEpoch) == 0 {
 		return ColdIndexEntry{}, false

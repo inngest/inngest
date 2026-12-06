@@ -728,6 +728,262 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 	return nil
 }
 
+// ScrubStep performs one bounded, cursor-resumable scrub step across the item
+// ('i') and group ('g') prefixes, deleting aborted-epoch records, dead live
+// records (masked by committed delete markers or where isDead returns true),
+// and committed delete markers in the same atomic batch as the older versions
+// they mask. Runs without holding p.mu across Pebble I/O.
+func (p *PebbleColdIndex) ScrubStep(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry) bool,
+) (ColdIndexScrubStats, error) {
+	if cursor == nil {
+		return ColdIndexScrubStats{}, fmt.Errorf("statestore/queue: nil cold index scrub cursor: %w", ErrColdIndexInvalidArg)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ColdIndexScrubStats{}, err
+	}
+	if maxKeys <= 0 {
+		maxKeys = 4096
+	}
+
+	p.mu.Lock()
+	if p.closed || p.db == nil {
+		p.mu.Unlock()
+		return ColdIndexScrubStats{}, ErrColdIndexClosed
+	}
+	if cursor.Phase >= 2 {
+		p.mu.Unlock()
+		return ColdIndexScrubStats{Done: true}, nil
+	}
+	if maxEpoch == 0 {
+		p.mu.Unlock()
+		cursor.Phase = 2
+		cursor.NextKey = nil
+		return ColdIndexScrubStats{Done: true}, nil
+	}
+	db := p.db
+	p.activeIO++
+	p.mu.Unlock()
+
+	appliedDeletes := false
+	defer func() {
+		p.mu.Lock()
+		if appliedDeletes && !p.closed && p.db == db {
+			p.writeSeq++
+		}
+		p.activeIO--
+		if p.activeIO == 0 {
+			p.ioCond.Broadcast()
+		}
+		p.mu.Unlock()
+	}()
+
+	b := db.NewBatch()
+	defer func() { _ = b.Close() }()
+
+	var stats ColdIndexScrubStats
+	nextPhase := cursor.Phase
+	nextKey := bytes.Clone(cursor.NextKey)
+	deletedInBatch := 0
+
+	scrubPhase := func(phase uint8) (bool, error) {
+		var (
+			prefixByte  byte
+			keyLen      int
+			groupPreLen int
+		)
+		if phase == 0 {
+			prefixByte = coldIdxPrefixItem
+			keyLen = coldIdxItemKeyLen
+			groupPreLen = 1 + 16
+		} else {
+			prefixByte = coldIdxPrefixGroup
+			keyLen = coldIdxGroupKeyLen
+			groupPreLen = 1 + 16 + 16
+		}
+
+		it, err := db.NewIter(&pebble.IterOptions{
+			LowerBound: []byte{prefixByte},
+			UpperBound: []byte{prefixByte + 1},
+		})
+		if err != nil {
+			return false, err
+		}
+		iterClosed := false
+		defer func() {
+			if !iterClosed {
+				_ = it.Close()
+			}
+		}()
+
+		var ok bool
+		if len(nextKey) > 0 {
+			ok = it.SeekGE(nextKey)
+		} else {
+			ok = it.First()
+		}
+
+		var curGroupPrefix [33]byte
+		hasCurGroup := false
+		var deleteAll bool
+		var maxDeletedMut uint64
+		var groupDeletes [][]byte
+
+		flushGroup := func() error {
+			for _, dk := range groupDeletes {
+				if err := b.Delete(dk, nil); err != nil {
+					return err
+				}
+				deletedInBatch++
+			}
+			groupDeletes = groupDeletes[:0]
+			hasCurGroup = false
+			deleteAll = false
+			maxDeletedMut = 0
+			return nil
+		}
+
+		for ok {
+			pk := it.Key()
+			if len(pk) != keyLen || pk[0] != prefixByte {
+				return false, fmt.Errorf("%w: unexpected scrub key length %d for prefix %q", ErrColdIndexCorrupt, len(pk), prefixByte)
+			}
+
+			if !hasCurGroup || !bytes.Equal(pk[:groupPreLen], curGroupPrefix[:groupPreLen]) {
+				if hasCurGroup {
+					if err := flushGroup(); err != nil {
+						return false, err
+					}
+					if stats.Scanned >= maxKeys {
+						nextKey = bytes.Clone(pk[:groupPreLen])
+						if err := it.Error(); err != nil {
+							return false, err
+						}
+						iterClosed = true
+						if err := it.Close(); err != nil {
+							return false, err
+						}
+						return true, nil
+					}
+				}
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				copy(curGroupPrefix[:groupPreLen], pk[:groupPreLen])
+				hasCurGroup = true
+				deleteAll = false
+				maxDeletedMut = 0
+				groupDeletes = groupDeletes[:0]
+			}
+
+			stats.Scanned++
+			var ep uint64
+			if phase == 0 {
+				ep = ^binary.BigEndian.Uint64(pk[17:25])
+			} else {
+				ep = ^binary.BigEndian.Uint64(pk[33:41])
+			}
+
+			if ep <= maxEpoch {
+				if IsEpochAborted(ep, aborted) {
+					groupDeletes = append(groupDeletes, bytes.Clone(pk))
+				} else {
+					val, valErr := it.ValueAndErr()
+					if valErr != nil {
+						return false, valErr
+					}
+					var entry ColdIndexEntry
+					var decErr error
+					if phase == 0 {
+						var itemKey ItemKey
+						copy(itemKey[:], pk[1:17])
+						entry, decErr = decodeColdIdxItemVal(itemKey, ep, val)
+					} else {
+						var groupID [16]byte
+						var itemKey ItemKey
+						copy(groupID[:], pk[1:17])
+						copy(itemKey[:], pk[17:33])
+						entry, decErr = decodeColdIdxGroupVal(groupID, itemKey, ep, val)
+					}
+					if decErr != nil {
+						return false, decErr
+					}
+					if entry.deleted {
+						if entry.MutLSN == 0 {
+							deleteAll = true
+						} else if entry.MutLSN > maxDeletedMut {
+							maxDeletedMut = entry.MutLSN
+						}
+						groupDeletes = append(groupDeletes, bytes.Clone(pk))
+					} else {
+						masked := deleteAll || (maxDeletedMut > 0 && entry.MutLSN <= maxDeletedMut)
+						if masked || (isDead != nil && isDead(entry)) {
+							groupDeletes = append(groupDeletes, bytes.Clone(pk))
+						}
+					}
+				}
+			}
+
+			ok = it.Next()
+		}
+
+		if err := it.Error(); err != nil {
+			return false, err
+		}
+		if hasCurGroup {
+			if err := flushGroup(); err != nil {
+				return false, err
+			}
+		}
+		iterClosed = true
+		if err := it.Close(); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+
+	if nextPhase == 0 {
+		hitBudget, err := scrubPhase(0)
+		if err != nil {
+			return ColdIndexScrubStats{}, err
+		}
+		if !hitBudget {
+			nextPhase = 1
+			nextKey = nil
+		}
+	}
+	if nextPhase == 1 && stats.Scanned < maxKeys {
+		hitBudget, err := scrubPhase(1)
+		if err != nil {
+			return ColdIndexScrubStats{}, err
+		}
+		if !hitBudget {
+			nextPhase = 2
+			nextKey = nil
+			stats.Done = true
+		}
+	}
+
+	if deletedInBatch > 0 {
+		if err := db.Apply(b, pebble.NoSync); err != nil {
+			return ColdIndexScrubStats{}, err
+		}
+		appliedDeletes = true
+		stats.Deleted = deletedInBatch
+	}
+	cursor.Phase = nextPhase
+	cursor.NextKey = nextKey
+	return stats, nil
+}
+
 // GetItem looks up the newest valid entry for itemKey under (maxValidEpoch, aborted).
 func (p *PebbleColdIndex) GetItem(itemKey ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
 	p.mu.RLock()

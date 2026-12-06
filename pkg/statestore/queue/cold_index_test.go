@@ -1027,3 +1027,285 @@ func TestPebbleColdIndex_ConcurrentPinCloseAndInstallIO(t *testing.T) {
 		}
 	})
 }
+
+func TestColdIndex_ScrubStepDeletesDeadAbortedAndMarkers(t *testing.T) {
+	sharedCache := pebble.NewCache(8 << 20)
+	defer sharedCache.Unref()
+
+	type rawKeySet struct {
+		items  map[ItemKey][]uint64
+		groups map[coldIdxGroupItemKey][]uint64
+	}
+	scanRawKeys := func(t *testing.T, idx ColdIndex) rawKeySet {
+		t.Helper()
+		res := rawKeySet{
+			items:  make(map[ItemKey][]uint64),
+			groups: make(map[coldIdxGroupItemKey][]uint64),
+		}
+		switch ci := idx.(type) {
+		case *MemColdIndex:
+			ci.mu.Lock()
+			defer ci.mu.Unlock()
+			for ik, byEp := range ci.items {
+				for ep := range byEp {
+					res.items[ik] = append(res.items[ik], ep)
+				}
+			}
+			for gid, gItems := range ci.groups {
+				for ik, byEp := range gItems {
+					gk := coldIdxGroupItemKey{GroupID: gid, ItemIDHash: ik}
+					for ep := range byEp {
+						res.groups[gk] = append(res.groups[gk], ep)
+					}
+				}
+			}
+		case *PebbleColdIndex:
+			ci.mu.RLock()
+			defer ci.mu.RUnlock()
+			it, err := ci.db.NewIter(nil)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, it.Close()) }()
+			for ok := it.First(); ok; ok = it.Next() {
+				pk := it.Key()
+				switch pk[0] {
+				case coldIdxPrefixItem:
+					require.Len(t, pk, coldIdxItemKeyLen)
+					var ik ItemKey
+					copy(ik[:], pk[1:17])
+					ep := ^uint64(uint64(pk[17])<<56 | uint64(pk[18])<<48 | uint64(pk[19])<<40 | uint64(pk[20])<<32 |
+						uint64(pk[21])<<24 | uint64(pk[22])<<16 | uint64(pk[23])<<8 | uint64(pk[24]))
+					res.items[ik] = append(res.items[ik], ep)
+				case coldIdxPrefixGroup:
+					require.Len(t, pk, coldIdxGroupKeyLen)
+					var gid [16]byte
+					var ik ItemKey
+					copy(gid[:], pk[1:17])
+					copy(ik[:], pk[17:33])
+					ep := ^uint64(uint64(pk[33])<<56 | uint64(pk[34])<<48 | uint64(pk[35])<<40 | uint64(pk[36])<<32 |
+						uint64(pk[37])<<24 | uint64(pk[38])<<16 | uint64(pk[39])<<8 | uint64(pk[40]))
+					gk := coldIdxGroupItemKey{GroupID: gid, ItemIDHash: ik}
+					res.groups[gk] = append(res.groups[gk], ep)
+				}
+			}
+			require.NoError(t, it.Error())
+		default:
+			t.Fatalf("unexpected ColdIndex type %T", idx)
+		}
+		return res
+	}
+
+	const maxEpoch uint64 = 6
+	aborted := []EpochRange{{From: 2, To: 3}}
+
+	populate := func(t *testing.T, idx ColdIndex) (
+		liveEntry, deadPredEntry, markedAllEntry, markedPartialEntry, abortedMarkerEntry, futureMarkerEntry ColdIndexEntry,
+	) {
+		t.Helper()
+		liveEntry = makeTestColdEntry("scrub-live", 1, 100, 1000, 10, 10, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+		deadPredEntry = makeTestColdEntry("scrub-dead-pred", 1, 200, 1100, 11, 11, 1, 1, 1, coldqueue.BlockTypeFIFODedicated, true, false)
+		markedAllEntry = makeTestColdEntry("scrub-marked-all", 2, 100, 1200, 12, 12, 1, 1, 2, coldqueue.BlockTypeFIFODedicated, true, false)
+		markedPartialEntry = makeTestColdEntry("scrub-marked-partial", 2, 100, 1300, 13, 13, 1, 1, 3, coldqueue.BlockTypeFIFODedicated, true, false)
+		abortedMarkerEntry = makeTestColdEntry("scrub-aborted-marker", 3, 100, 1400, 14, 14, 1, 1, 4, coldqueue.BlockTypeFIFODedicated, true, false)
+		futureMarkerEntry = makeTestColdEntry("scrub-future-marker", 3, 100, 1500, 15, 15, 1, 1, 5, coldqueue.BlockTypeFIFODedicated, true, false)
+
+		// Epoch 1: baseline live entries for all 6 items.
+		require.NoError(t, idx.PutBatch(1, []ColdIndexEntry{
+			liveEntry, deadPredEntry, markedAllEntry, markedPartialEntry, abortedMarkerEntry, futureMarkerEntry,
+		}))
+		// Epoch 2 (aborted): stale version of markedAllEntry.
+		eMarkAllEp2 := markedAllEntry
+		eMarkAllEp2.MutLSN = 20
+		require.NoError(t, idx.PutBatch(2, []ColdIndexEntry{eMarkAllEp2}))
+		// Epoch 3 (aborted): stale version of liveEntry + aborted delete marker on abortedMarkerEntry.
+		eLiveEp3 := liveEntry
+		eLiveEp3.MutLSN = 21
+		require.NoError(t, idx.PutBatch(3, []ColdIndexEntry{eLiveEp3}))
+		require.NoError(t, idx.MarkDeleted(3, []ColdIndexDeleteKey{
+			{ItemIDHash: abortedMarkerEntry.ItemIDHash, GroupID: abortedMarkerEntry.GroupID, MaxMutLSN: 0},
+		}))
+		// Epoch 4: newer versions for deadPred, markedAll, and markedPartial (MutLSN=50 > partial marker 25).
+		eDeadEp4 := deadPredEntry
+		eDeadEp4.MutLSN = 30
+		eMarkAllEp4 := markedAllEntry
+		eMarkAllEp4.MutLSN = 31
+		eMarkPartialEp4 := markedPartialEntry
+		eMarkPartialEp4.MutLSN = 50
+		require.NoError(t, idx.PutBatch(4, []ColdIndexEntry{eDeadEp4, eMarkAllEp4, eMarkPartialEp4}))
+		// Epoch 5: committed live update for liveEntry + committed delete markers for markedAll (delete-all) and markedPartial (MaxMutLSN=25).
+		eLiveEp5 := liveEntry
+		eLiveEp5.MutLSN = 40
+		require.NoError(t, idx.PutBatch(5, []ColdIndexEntry{eLiveEp5}))
+		require.NoError(t, idx.MarkDeleted(5, []ColdIndexDeleteKey{
+			{ItemIDHash: markedAllEntry.ItemIDHash, GroupID: markedAllEntry.GroupID, MaxMutLSN: 0},
+			{ItemIDHash: markedPartialEntry.ItemIDHash, GroupID: markedPartialEntry.GroupID, MaxMutLSN: 25},
+		}))
+		// Epochs 7 & 8 (> maxEpoch=6): MUST NOT be deleted even if isDead==true or marked!
+		eMarkAllEp7 := markedAllEntry
+		eMarkAllEp7.MutLSN = 70
+		require.NoError(t, idx.PutBatch(7, []ColdIndexEntry{eMarkAllEp7}))
+		eDeadEp8 := deadPredEntry
+		eDeadEp8.MutLSN = 80
+		require.NoError(t, idx.PutBatch(8, []ColdIndexEntry{eDeadEp8}))
+		require.NoError(t, idx.MarkDeleted(8, []ColdIndexDeleteKey{
+			{ItemIDHash: futureMarkerEntry.ItemIDHash, GroupID: futureMarkerEntry.GroupID, MaxMutLSN: 0},
+		}))
+		require.NoError(t, idx.Flush(context.Background()))
+		return liveEntry, deadPredEntry, markedAllEntry, markedPartialEntry, abortedMarkerEntry, futureMarkerEntry
+	}
+
+	verifyScrubbed := func(
+		t *testing.T,
+		idx ColdIndex,
+		liveEntry, deadPredEntry, markedAllEntry, markedPartialEntry, abortedMarkerEntry, futureMarkerEntry ColdIndexEntry,
+	) {
+		t.Helper()
+		raw := scanRawKeys(t, idx)
+		checkItemAndGroup := func(name string, e ColdIndexEntry, wantEpochs []uint64) {
+			t.Helper()
+			require.ElementsMatch(t, wantEpochs, raw.items[e.ItemIDHash], "%s: 'i' epochs mismatch", name)
+			gk := coldIdxGroupItemKey{GroupID: e.GroupID, ItemIDHash: e.ItemIDHash}
+			require.ElementsMatch(t, wantEpochs, raw.groups[gk], "%s: 'g' epochs mismatch", name)
+		}
+		// liveEntry: aborted ep=3 deleted; ep=1 and ep=5 survive.
+		checkItemAndGroup("live", liveEntry, []uint64{5, 1})
+		// deadPredEntry: ep=1 & ep=4 deleted by isDead; ep=8 (> maxEpoch) survives!
+		checkItemAndGroup("deadPred", deadPredEntry, []uint64{8})
+		// markedAllEntry: committed marker ep=5 + masked ep=4 + aborted ep=2 + masked ep=1 all deleted; ep=7 (> maxEpoch) survives!
+		checkItemAndGroup("markedAll", markedAllEntry, []uint64{7})
+		// markedPartialEntry: committed marker ep=5 (MaxMutLSN=25) + masked ep=1 (MutLSN=13) deleted; ep=4 (MutLSN=50) survives!
+		checkItemAndGroup("markedPartial", markedPartialEntry, []uint64{4})
+		// abortedMarkerEntry: aborted marker ep=3 deleted; ep=1 survives!
+		checkItemAndGroup("abortedMarker", abortedMarkerEntry, []uint64{1})
+		// futureMarkerEntry: uncommitted marker ep=8 (> maxEpoch) and ep=1 both survive!
+		checkItemAndGroup("futureMarker", futureMarkerEntry, []uint64{8, 1})
+
+		// Verify logical reads still see the exact expected view under maxEpoch=6 (with aborted already cleared!).
+		gotLive, ok, err := idx.GetItem(liveEntry.ItemIDHash, maxEpoch, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint64(5), gotLive.SpillEpoch)
+		require.Equal(t, uint64(40), gotLive.MutLSN)
+
+		_, ok, err = idx.GetItem(deadPredEntry.ItemIDHash, maxEpoch, nil)
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		_, ok, err = idx.GetItem(markedAllEntry.ItemIDHash, maxEpoch, nil)
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		gotPartial, ok, err := idx.GetItem(markedPartialEntry.ItemIDHash, maxEpoch, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint64(4), gotPartial.SpillEpoch)
+		require.Equal(t, uint64(50), gotPartial.MutLSN)
+
+		gotAbortedMarker, ok, err := idx.GetItem(abortedMarkerEntry.ItemIDHash, maxEpoch, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), gotAbortedMarker.SpillEpoch)
+
+		gotFuture, ok, err := idx.GetItem(futureMarkerEntry.ItemIDHash, maxEpoch, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), gotFuture.SpillEpoch)
+
+		// Under epoch 8, ep=7 (markedAll) and ep=8 (deadPred) are still visible,
+		// and ep=8 delete marker still hides futureMarkerEntry.
+		gotMarkAll7, ok, err := idx.GetItem(markedAllEntry.ItemIDHash, 8, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint64(7), gotMarkAll7.SpillEpoch)
+
+		_, ok, err = idx.GetItem(futureMarkerEntry.ItemIDHash, 8, nil)
+		require.NoError(t, err)
+		require.False(t, ok)
+	}
+
+	for _, b := range coldIndexBackends(sharedCache) {
+		t.Run(b.name, func(t *testing.T) {
+			idx := b.open(t)
+			liveE, deadE, markAllE, markPartE, abortMarkE, futMarkE := populate(t, idx)
+
+			// Validation & cancellation checks.
+			_, err := idx.ScrubStep(context.Background(), nil, 4, maxEpoch, aborted, nil)
+			require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			var cancelCur ColdIndexScrubCursor
+			_, err = idx.ScrubStep(canceledCtx, &cancelCur, 4, maxEpoch, aborted, nil)
+			require.ErrorIs(t, err, context.Canceled)
+
+			// Run cursor-paginated ScrubStep with tiny maxKeys=2 to force many
+			// steps across both 'i' and 'g' prefixes while respecting group atomicity.
+			var cur ColdIndexScrubCursor
+			steps := 0
+			totalScanned := 0
+			totalDeleted := 0
+			isDead := func(e ColdIndexEntry) bool {
+				return e.PointerHash == deadE.PointerHash
+			}
+			for {
+				st, sErr := idx.ScrubStep(context.Background(), &cur, 2, maxEpoch, aborted, isDead)
+				require.NoError(t, sErr)
+				steps++
+				totalScanned += st.Scanned
+				totalDeleted += st.Deleted
+				if st.Done {
+					break
+				}
+				require.Less(t, steps, 100, "ScrubStep did not terminate")
+			}
+			require.GreaterOrEqual(t, steps, 6, "expected multi-step pagination across 'i' and 'g'")
+			require.Equal(t, uint8(2), cur.Phase)
+			require.Nil(t, cur.NextKey)
+			// 10 dead/aborted/marker keys per prefix ('i' and 'g') = 20 total deletions:
+			// live(ep3=1), deadPred(ep1,ep4=2), markedAll(ep1,ep2,ep4,ep5=4),
+			// markedPartial(ep1,ep5=2), abortedMarker(ep3=1) => 10 * 2 = 20.
+			require.Equal(t, 20, totalDeleted)
+			require.Greater(t, totalScanned, totalDeleted)
+
+			// Calling ScrubStep again after Done is a no-op returning Done=true.
+			stAgain, err := idx.ScrubStep(context.Background(), &cur, 2, maxEpoch, aborted, isDead)
+			require.NoError(t, err)
+			require.True(t, stAgain.Done)
+			require.Equal(t, 0, stAgain.Scanned)
+			require.Equal(t, 0, stAgain.Deleted)
+
+			verifyScrubbed(t, idx, liveE, deadE, markAllE, markPartE, abortMarkE, futMarkE)
+
+			// Closed index returns ErrColdIndexClosed.
+			require.NoError(t, idx.Close())
+			var closedCur ColdIndexScrubCursor
+			_, err = idx.ScrubStep(context.Background(), &closedCur, 4, maxEpoch, aborted, nil)
+			require.ErrorIs(t, err, ErrColdIndexClosed)
+		})
+	}
+
+	// Verify PebbleDisk durability across Flush + reopen.
+	t.Run("PebbleDisk_FlushAndReopen", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "coldidx-scrub-reopen")
+		idx1, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+		require.NoError(t, err)
+		liveE, deadE, markAllE, markPartE, abortMarkE, futMarkE := populate(t, idx1)
+
+		var cur ColdIndexScrubCursor
+		isDead := func(e ColdIndexEntry) bool { return e.PointerHash == deadE.PointerHash }
+		for {
+			st, sErr := idx1.ScrubStep(context.Background(), &cur, 3, maxEpoch, aborted, isDead)
+			require.NoError(t, sErr)
+			if st.Done {
+				break
+			}
+		}
+		require.NoError(t, idx1.Flush(context.Background()))
+		require.NoError(t, idx1.Close())
+
+		idx2, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dir})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, idx2.Close()) }()
+
+		verifyScrubbed(t, idx2, liveE, deadE, markAllE, markPartE, abortMarkE, futMarkE)
+	})
+}

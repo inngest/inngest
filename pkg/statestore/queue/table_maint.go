@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"math"
 
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
@@ -222,13 +223,17 @@ func (t *Table) GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchup
 	return t.tombstones.GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN, maxPtrRuleSafe)
 }
 
+const maintainColdIdxScrubBudget = 4096
+
 // ColdMaintStats summarizes one MaintainCold pass (safe on both leaders and followers).
 type ColdMaintStats struct {
-	FIFOItemsTrimmed  int
-	WheelItemsTrimmed int
-	DefragReclaimed   int
-	BlocksFreed       int
-	TombstonesGCd     int
+	FIFOItemsTrimmed    int
+	WheelItemsTrimmed   int
+	DefragReclaimed     int
+	BlocksFreed         int
+	TombstonesGCd       int
+	ColdIdxScrubbedKeys int
+	ColdIdxScrubPasses  int
 }
 
 func appendColdIndexDeleteKeys(dst []ColdIndexDeleteKey, keys []coldqueue.ColdIndexKey) []ColdIndexDeleteKey {
@@ -495,6 +500,102 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			t.currentSpillEpoch.Store(curEpoch + 1)
 		}
 		t.unscrubbedDropLSN.CompareAndSwap(dropLSN, 0)
+		t.resetColdScrubLocked()
+	}
+
+	// 4b. Cursor-resumable ColdIndex background scrub pass (under coldGateMu,
+	//     off cmu) to physically reclaim dead keys (from DropPointerFIFO /
+	//     BulkCancel, aborted epochs, and committed MarkDeleted markers), clear
+	//     unscrubbedDropLSN, and prune scrubbed abortedEpochs even while other
+	//     cold items stay live.
+	if t.coldIdx != nil && ctx.Err() == nil {
+		if !t.coldScrubActive {
+			committedEpoch := t.committedSpillEpoch.Load()
+			_, aborted := t.coldIdxReadState()
+			dropLSN := t.unscrubbedDropLSN.Load()
+			ckptLSN := t.checkpointLSN.Load()
+			canScrubDrop := dropLSN > 0 && persistedLSN >= dropLSN && ckptLSN >= dropLSN && committedEpoch > 0
+			canScrubAborted := committedEpoch > 0 && hasAbortedUpTo(aborted, committedEpoch)
+			if canScrubDrop || canScrubAborted {
+				t.coldScrubActive = true
+				t.coldScrubDeferred = false
+				if canScrubDrop {
+					t.coldScrubTargetDropLSN = dropLSN
+				} else {
+					t.coldScrubTargetDropLSN = 0
+				}
+				t.coldScrubMaxEpoch = committedEpoch
+				t.coldScrubPersistedLSN = persistedLSN
+				t.coldScrubCursor = ColdIndexScrubCursor{}
+				if len(aborted) > 0 {
+					t.coldScrubAborted = append([]EpochRange(nil), aborted...)
+				} else {
+					t.coldScrubAborted = nil
+				}
+			}
+		}
+
+		if t.coldScrubActive {
+			scrubPersistedLSN := t.coldScrubPersistedLSN
+			isDead := func(e ColdIndexEntry) bool {
+				mutLSN := e.MutLSN
+				if mutLSN < e.EnqueueLSN {
+					mutLSN = e.EnqueueLSN
+				}
+				ptr, ok := t.ptrReg.Lookup(e.PointerHash)
+				if !ok {
+					if t.tombstones.IsColdItemDeadUpTo([16]byte{}, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubPersistedLSN) {
+						return true
+					}
+					if t.committed.Load() <= scrubPersistedLSN && t.appliedLSN.Load() <= scrubPersistedLSN {
+						return true
+					}
+					t.coldScrubDeferred = true
+					return false
+				}
+				return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubPersistedLSN)
+			}
+
+			sStats, sErr := t.coldIdx.ScrubStep(
+				ctx,
+				&t.coldScrubCursor,
+				maintainColdIdxScrubBudget,
+				t.coldScrubMaxEpoch,
+				t.coldScrubAborted,
+				isDead,
+			)
+			if sErr != nil {
+				recordErr(sErr)
+				if !(t.closed.Load() && errors.Is(sErr, ErrColdIndexClosed)) {
+					t.recordColdIdxRetryErr(sErr)
+				}
+			} else {
+				stats.ColdIdxScrubbedKeys += sStats.Deleted
+				if sStats.Done {
+					// PebbleColdIndex runs with DisableWAL=true; Flush MUST
+					// succeed durably before clearing unscrubbedDropLSN or
+					// pruning abortedEpochs so tombstones are never GC'd ahead
+					// of durable key reclamation.
+					if flushErr := t.coldIdx.Flush(ctx); flushErr != nil {
+						recordErr(flushErr)
+						if !(t.closed.Load() && errors.Is(flushErr, ErrColdIndexClosed)) {
+							t.recordColdIdxRetryErr(flushErr)
+						}
+					} else {
+						if t.coldScrubTargetDropLSN > 0 && !t.coldScrubDeferred {
+							t.unscrubbedDropLSN.CompareAndSwap(t.coldScrubTargetDropLSN, 0)
+						}
+						if len(t.coldScrubAborted) > 0 {
+							_, curAborted := t.coldIdxReadState()
+							pruned := subtractAbortedEpochsUpTo(curAborted, t.coldScrubAborted, t.coldScrubMaxEpoch)
+							t.setColdIdxAborted(pruned)
+						}
+						t.resetColdScrubLocked()
+						stats.ColdIdxScrubPasses++
+					}
+				}
+			}
+		}
 	}
 
 	var minLiveColdSegLSN uint64
@@ -506,7 +607,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	t.emitEvents(allEvents)
 
 	// 5. Post-clearance tombstone GC (reclaims pointer tombstones and bulk rules
-	//    immediately once step 4 clears unscrubbedDropLSN and no deletes are pending).
+	//    immediately once step 4/4b clears unscrubbedDropLSN and no deletes are pending).
 	stats.TombstonesGCd += t.GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN)
 	return stats, firstErr
 }
