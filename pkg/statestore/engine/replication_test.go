@@ -1163,8 +1163,8 @@ func TestDrainBufferedHotRuns_WithDrainLimiter(t *testing.T) {
 	}
 	for _, id := range ids {
 		ent, ok := eng.IndexLookup(id.RunID)
-		if !ok || ent.TierState != engine.TierCold {
-			t.Fatalf("expected run %s to be TierCold after drain, ok=%v tier=%d", id.RunID, ok, ent.TierState)
+		if !ok || ent.TierState() != engine.TierCold {
+			t.Fatalf("expected run %s to be TierCold after drain, ok=%v tier=%d", id.RunID, ok, ent.TierState())
 		}
 	}
 }
@@ -1436,8 +1436,8 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 	if err := prim.FlushDirtyForSnapshot(ctx, 0, 0); err != nil {
 		t.Fatalf("FlushDirtyForSnapshot(0): %v", err)
 	}
-	if ent, ok := prim.IndexLookup(id1.RunID); !ok || ent.TierState != engine.TierHot {
-		t.Fatalf("run id1 should remain TierHot after FlushDirtyForSnapshot(0): ok=%v tier=%d", ok, ent.TierState)
+	if ent, ok := prim.IndexLookup(id1.RunID); !ok || ent.TierState() != engine.TierHot {
+		t.Fatalf("run id1 should remain TierHot after FlushDirtyForSnapshot(0): ok=%v tier=%d", ok, ent.TierState())
 	}
 
 	// Capture snapLSN after Create, then perform IncrementMetadataSize(+50) AFTER snapLSN
@@ -1896,16 +1896,16 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 	if err := eng.FlushRun(idB.RunID); err != nil {
 		t.Fatalf("FlushRun uncommitted idB: %v", err)
 	}
-	if entB, ok := eng.IndexLookup(idB.RunID); !ok || entB.TierState != engine.TierHot {
-		t.Fatalf("uncommitted idB should remain TierHot, got ok=%v tier=%d", ok, entB.TierState)
+	if entB, ok := eng.IndexLookup(idB.RunID); !ok || entB.TierState() != engine.TierHot {
+		t.Fatalf("uncommitted idB should remain TierHot, got ok=%v tier=%d", ok, entB.TierState())
 	}
 
 	// Committed idA flushes to cold and stamps its own LastMutLSN (lsnA), NOT shard StagedLSN (lsnB).
 	if err := eng.FlushRun(idA.RunID); err != nil {
 		t.Fatalf("FlushRun committed idA: %v", err)
 	}
-	if entA, ok := eng.IndexLookup(idA.RunID); !ok || entA.TierState != engine.TierCold {
-		t.Fatalf("committed idA should be TierCold, got ok=%v tier=%d", ok, entA.TierState)
+	if entA, ok := eng.IndexLookup(idA.RunID); !ok || entA.TierState() != engine.TierCold {
+		t.Fatalf("committed idA should be TierCold, got ok=%v tier=%d", ok, entA.TierState())
 	}
 
 	// Deposition + RebuildFromWAL(lsnA) must drop uncommitted idB while keeping committed idA.
@@ -1936,7 +1936,7 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 	for _, rr := range rec.LiveRuns {
 		if rr.RunID == idA.RunID {
 			foundA = true
-			gotFlushedLSN := binary.LittleEndian.Uint64(rr.Summary[24:32])
+			gotFlushedLSN := binary.LittleEndian.Uint64(rr.Summary[0:8])
 			if gotFlushedLSN != lsnA {
 				t.Fatalf("cold summary FlushedLSN for idA = %d, want per-run LastMutLSN %d (shard StagedLSN was %d)", gotFlushedLSN, lsnA, lsnB)
 			}

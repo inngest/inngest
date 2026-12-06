@@ -76,10 +76,10 @@ func TestEngineCloseUnderPermanentFaults(t *testing.T) {
 				}
 			}
 			entLive, found := eng.index.Lookup(coldIDs[0])
-			if !found || entLive.ColdLoc == 0 {
+			if !found || entLive.ColdLoc() == 0 {
 				t.Fatalf("expected live cold run, got found=%v ent=%+v", found, entLive)
 			}
-			targetBlockID := cold.ColdLoc(entLive.ColdLoc).BlockID()
+			targetBlockID := cold.ColdLoc(entLive.ColdLoc()).BlockID()
 
 			if err := eng.SealActiveColdBlock(); err != nil {
 				t.Fatalf("SealActiveColdBlock: %v", err)

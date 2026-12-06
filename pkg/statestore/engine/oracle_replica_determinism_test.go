@@ -1165,7 +1165,7 @@ func (h *detHarness) trace() {
 		for i, id := range h.ids {
 			if fmt.Sprintf("r%d", i) == *detTraceFlag {
 				ent, _ := n.eng.IndexLookup(id)
-				h.note("trace %s %s: tier=%d gen=%d maxTombGen=%d", n.name, *detTraceFlag, ent.TierState, ent.Generation,
+				h.note("trace %s %s: tier=%d gen=%d maxTombGen=%d", n.name, *detTraceFlag, ent.TierState(), ent.Generation,
 					n.eng.cold.MaxTombstoneGen(id))
 			}
 		}

@@ -408,8 +408,8 @@ func TestSharedWALMaintenancePostReclaimNoThrashAndPerShardSealedLSN(t *testing.
 	if flushed, err := eng2.FlushForWALBudget(); err != nil || flushed != 0 {
 		t.Fatalf("eng2.FlushForWALBudget() = (%d, %v), want (0, nil)", flushed, err)
 	}
-	if ent, ok := eng2.IndexLookup(r2); !ok || ent.TierState != TierHot {
-		t.Fatalf("r2 should remain TierHot, found=%v tier=%d", ok, ent.TierState)
+	if ent, ok := eng2.IndexLookup(r2); !ok || ent.TierState() != TierHot {
+		t.Fatalf("r2 should remain TierHot, found=%v tier=%d", ok, ent.TierState())
 	}
 
 	// Reclaim shard 1's sealed segments so CurrentDiskBytes drops well below budget
@@ -455,8 +455,8 @@ func TestSharedWALMaintenancePostReclaimNoThrashAndPerShardSealedLSN(t *testing.
 		}
 		eng1.runMaintenanceOnce()
 	}
-	if ent, ok := eng1.IndexLookup(r1); !ok || ent.TierState != TierHot {
-		t.Fatalf("r1 should remain TierHot during steady state, found=%v tier=%d", ok, ent.TierState)
+	if ent, ok := eng1.IndexLookup(r1); !ok || ent.TierState() != TierHot {
+		t.Fatalf("r1 should remain TierHot during steady state, found=%v tier=%d", ok, ent.TierState())
 	}
 	if sharedW.Stats().SealedSegments != sealedBefore {
 		t.Fatalf("maintenance spuriously sealed WAL segments: before=%d after=%d", sealedBefore, sharedW.Stats().SealedSegments)

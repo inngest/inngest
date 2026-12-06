@@ -1550,29 +1550,41 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 
 // --- Engine WAL Integration & Public API ---
 
-func (e *Engine) recordFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, lsn uint64) {
+func (e *Engine) recordFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {
 	if lsn == 0 {
 		return
 	}
-	sm := &sp.syncMeta[slot]
-	if sm.FirstUnflushedLSN == 0 {
-		sm.FirstUnflushedLSN = lsn
+	headChunk := e.slotHeadChunkLocked(ent, hint)
+	if headChunk == nil {
+		return
 	}
-	if lsn > sm.LastMutLSN {
-		sm.LastMutLSN = lsn
+	if hotHeadFirstUnflushedLSN(headChunk) == 0 {
+		setHotHeadFirstUnflushedLSN(headChunk, lsn)
+	}
+	if lsn > hotHeadLastMutLSN(headChunk) {
+		setHotHeadLastMutLSN(headChunk, lsn)
 	}
 }
 
 // recordInFlightLSNLocked raises the slot's InFlightLSN to lsn.  WAL replay
 // and follower apply set it too.  after a restart, a read of a run with a
 // replayed record above the commit point then waits until that record commits.
-func (e *Engine) recordInFlightLSNLocked(_ *replayCtx, sp *indexSprig, slot uint32, lsn uint64) {
+func (e *Engine) recordInFlightLSNLocked(_ *replayCtx, sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {
 	if lsn == 0 {
 		return
 	}
-	sm := &sp.syncMeta[slot]
-	if lsn > sm.InFlightLSN {
-		sm.InFlightLSN = lsn
+	if ent.TierState() == TierTombstone {
+		tm := sp.tombMetaLocked(slot)
+		if lsn > tm.InFlightLSN {
+			tm.InFlightLSN = lsn
+			sp.setTombMetaLocked(slot, tm)
+		}
+		return
+	}
+	if headChunk := e.slotHeadChunkLocked(ent, hint); headChunk != nil {
+		if lsn > hotHeadInFlightLSN(headChunk) {
+			setHotHeadInFlightLSN(headChunk, lsn)
+		}
 	}
 }
 
@@ -1652,20 +1664,21 @@ func (e *Engine) checkpointLSNUnlocked() uint64 {
 			}
 			for slot := 0; slot < limit; slot++ {
 				ent := &sp.entries[slot]
-				if ent.TierState == TierHot || ent.TierState == TierColdWithHotDelta || ent.TierState == TierFlushing {
-					if lsn := sp.syncMeta[slot].FirstUnflushedLSN; lsn > 0 && lsn < minLSN {
+				tier := ent.TierState()
+				if tier == TierHot || tier == TierColdWithHotDelta || tier == TierFlushing {
+					if lsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i)); lsn > 0 && lsn < minLSN {
 						minLSN = lsn
 					}
-				} else if ent.TierState == TierTombstone {
-					sm := &sp.syncMeta[slot]
-					if sm.coldTombState() == coldTombPending && sm.DeleteLSN > 0 && sm.DeleteLSN < minLSN {
-						minLSN = sm.DeleteLSN
+				} else if tier == TierTombstone {
+					tm := sp.tombMetaLocked(uint32(slot))
+					if ent.ColdTombState() == coldTombPending && tm.DeleteLSN > 0 && tm.DeleteLSN < minLSN {
+						minLSN = tm.DeleteLSN
 					}
 					// a truncate can still remove a Delete record above
 					// snapshotLSN.  the WAL from FirstUnflushedLSN then
 					// rebuilds the run's committed hot state.
-					if sm.DeleteLSN > snapshotLSN && sm.FirstUnflushedLSN > 0 && sm.FirstUnflushedLSN < minLSN {
-						minLSN = sm.FirstUnflushedLSN
+					if tm.DeleteLSN > snapshotLSN && tm.FirstUnflushedLSN > 0 && tm.FirstUnflushedLSN < minLSN {
+						minLSN = tm.FirstUnflushedLSN
 					}
 				}
 			}
@@ -1981,25 +1994,8 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
 		if gen == 0 {
 			gen = 1
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:          rr.RunID,
-			ColdLoc:        uint64(rr.Loc),
-			Generation:     gen,
-			StateSize:      sum.stateSize,
-			LastTouchSec:   sum.lastTouchSec,
-			MetadataSize:   sum.metadataSize,
-			StepCount:      sum.stepCount,
-			ReqVersion:     sum.reqVersion,
-			TierState:      TierCold,
-			Flags:          sum.flags,
-			DeferCount:     sum.deferCount,
-			PendingCount:   sum.pendingCount,
-			StartedAtDelta: sum.startedAtDelta,
-		})
-		sp.syncMeta[slot].setColdBlockVer(gen)
-		if sum.flushedLSN > 0 {
-			sp.syncMeta[slot].LastMutLSN = sum.flushedLSN
-		}
+		ent := sp.insertNewLocked(bi, slot, makeRunIndexEntry(rr.RunID, uint64(rr.Loc), gen, TierCold, sum.hasInbox))
+		sp.setColdVerOverrideLocked(slot, ent, gen)
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 		if sum.flushedLSN > 0 {
@@ -2061,7 +2057,7 @@ func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
 			if err != nil {
 				return nil, false, fmt.Errorf("decode cold metadata for %s: %w", rr.RunID, err)
 			}
-			sum := newColdSummary(rr.RunID, cm, e.keyTTL.Milliseconds())
+			sum := newColdSummary(cm)
 			if err := insertRecovered(rr, &sum); err != nil {
 				return nil, false, err
 			}

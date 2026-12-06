@@ -75,7 +75,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatal("record not found")
 		}
-		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle), hint)
+		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle()), hint)
 		if err != nil {
 			sp.mu.RUnlock()
 			t.Fatalf("SliceHint head: %v", err)
@@ -89,7 +89,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatalf("expected inline MetaAux, got handle=%v inlineLen=%d", hdr.MetaAuxHandle, hdr.InlineMetaAuxLen)
 		}
-		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle), hint)
+		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle()), hint)
 		sp.mu.RUnlock()
 		if err != nil {
 			t.Fatalf("extractIdemInfoLocked: %v", err)
@@ -129,7 +129,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp64.mu.RUnlock()
 			t.Fatal("64KiB record not found")
 		}
-		head64, err := eng.alloc.SliceHint(SlabHandle(ent64.HotHandle), hint64)
+		head64, err := eng.alloc.SliceHint(SlabHandle(ent64.HotHandle()), hint64)
 		if err != nil {
 			sp64.mu.RUnlock()
 			t.Fatalf("SliceHint head64: %v", err)
@@ -143,7 +143,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp64.mu.RUnlock()
 			t.Fatal("expected overflow MetaAuxHandle for 64 KiB Body")
 		}
-		info64, err := eng.extractIdemInfoLocked(SlabHandle(ent64.HotHandle), hint64)
+		info64, err := eng.extractIdemInfoLocked(SlabHandle(ent64.HotHandle()), hint64)
 		sp64.mu.RUnlock()
 		if err != nil {
 			t.Fatalf("extractIdemInfoLocked 64KiB: %v", err)
@@ -182,7 +182,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatal("record not found")
 		}
-		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle), hint)
+		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle()), hint)
 		if err != nil {
 			sp.mu.RUnlock()
 			t.Fatalf("SliceHint head: %v", err)
@@ -218,7 +218,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 		savedChunk1Used := binary.LittleEndian.Uint32(chunk1[8:12])
 		binary.LittleEndian.PutUint32(chunk1[8:12], 0xFFFFFFFF)
 
-		info, extractErr := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle), hint)
+		info, extractErr := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle()), hint)
 		sp.mu.RUnlock()
 
 		if extractErr != nil {
@@ -281,7 +281,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatal("record not found")
 		}
-		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle), hint)
+		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle()), hint)
 		if err != nil {
 			sp.mu.RUnlock()
 			t.Fatalf("SliceHint head: %v", err)
@@ -325,7 +325,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 		hdr.encode(headChunk)
 		freeChunkChain(eng.alloc, oldHandle, hint)
 
-		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle), hint)
+		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle()), hint)
 		sp.mu.RUnlock()
 		if err != nil {
 			t.Fatalf("extractIdemInfoLocked fallback: %v", err)

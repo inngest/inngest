@@ -580,8 +580,8 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		if _, err := engAppendItem(h.ctx, h.eng, deltas[i], "s2", []byte(`"delta"`), 0); err != nil {
 			t.Fatalf("AppendItem: %v", err)
 		}
-		if ent, _ := h.eng.IndexLookup(deltas[i]); ent.TierState != TierColdWithHotDelta {
-			t.Fatalf("woken run tier = %d, want TierColdWithHotDelta", ent.TierState)
+		if ent, _ := h.eng.IndexLookup(deltas[i]); ent.TierState() != TierColdWithHotDelta {
+			t.Fatalf("woken run tier = %d, want TierColdWithHotDelta", ent.TierState())
 		}
 	}
 	hot := make([]ulid.ULID, hotRuns)
@@ -601,8 +601,8 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		t.Fatalf("FlushAgedRuns flushed %d runs, want %d", got, hotRuns+deltaRuns)
 	}
 	for _, id := range append(hot, deltas...) {
-		if ent, _ := h.eng.IndexLookup(id); ent.TierState != TierCold {
-			t.Fatalf("run %s tier = %d after one pass, want TierCold", id, ent.TierState)
+		if ent, _ := h.eng.IndexLookup(id); ent.TierState() != TierCold {
+			t.Fatalf("run %s tier = %d after one pass, want TierCold", id, ent.TierState())
 		}
 	}
 	if max := int64(deltaRuns + 16); syncs > max {

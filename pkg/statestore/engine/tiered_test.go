@@ -327,8 +327,8 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("FlushRun: %v", err)
 	}
 	ent, ok := eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierCold {
-		t.Fatalf("after FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState)
+	if !ok || ent.TierState() != TierCold {
+		t.Fatalf("after FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState())
 	}
 	if rs := eng.ResourceStats(); rs.AllocatedHotChunks != 0 {
 		t.Fatalf("after FlushRun: AllocatedHotChunks=%d, want 0", rs.AllocatedHotChunks)
@@ -378,8 +378,8 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("wakeup SaveStep(p1) = (%v, %v), want (true, nil)", hasPend, err)
 	}
 	ent, ok = eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierColdWithHotDelta {
-		t.Fatalf("after wakeup: ok=%v TierState=%d, want TierColdWithHotDelta", ok, ent.TierState)
+	if !ok || ent.TierState() != TierColdWithHotDelta {
+		t.Fatalf("after wakeup: ok=%v TierState=%d, want TierColdWithHotDelta", ok, ent.TierState())
 	}
 
 	// Verify idempotent & duplicate SaveStep against step "s1" stored ONLY in cold base!
@@ -420,8 +420,8 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("FlushRun delta: %v", err)
 	}
 	ent, ok = eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierCold {
-		t.Fatalf("after delta FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState)
+	if !ok || ent.TierState() != TierCold {
+		t.Fatalf("after delta FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState())
 	}
 	if rs := eng.ResourceStats(); rs.AllocatedHotChunks != 0 {
 		t.Fatalf("after delta FlushRun: AllocatedHotChunks=%d, want 0", rs.AllocatedHotChunks)
@@ -520,11 +520,11 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 		t.Fatalf("FlushRun large run: %v", err)
 	}
 	ent, ok := eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierCold {
-		t.Fatalf("expected TierCold, got ok=%v state=%d", ok, ent.TierState)
+	if !ok || ent.TierState() != TierCold {
+		t.Fatalf("expected TierCold, got ok=%v state=%d", ok, ent.TierState())
 	}
-	if !cold.ColdLoc(ent.ColdLoc).IsManifest() {
-		t.Fatalf("expected Manifest ColdLoc for 5 MiB run, got %x", ent.ColdLoc)
+	if !cold.ColdLoc(ent.ColdLoc()).IsManifest() {
+		t.Fatalf("expected Manifest ColdLoc for 5 MiB run, got %x", ent.ColdLoc())
 	}
 	rs := eng.ResourceStats()
 	if rs.AllocatedHotChunks != 0 {
@@ -880,12 +880,12 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	if !ok {
 		t.Fatalf("victim missing from index")
 	}
-	victimBlockID := cold.ColdLoc(victimEnt.ColdLoc).BlockID()
+	victimBlockID := cold.ColdLoc(victimEnt.ColdLoc()).BlockID()
 	for i, sid := range sleepers {
 		se, ok := eng.IndexLookup(sid.RunID)
-		if !ok || cold.ColdLoc(se.ColdLoc).BlockID() != victimBlockID {
+		if !ok || cold.ColdLoc(se.ColdLoc()).BlockID() != victimBlockID {
 			t.Fatalf("expected sleeper %d to share block %d with victim, got block %d",
-				i, victimBlockID, cold.ColdLoc(se.ColdLoc).BlockID())
+				i, victimBlockID, cold.ColdLoc(se.ColdLoc()).BlockID())
 		}
 	}
 
@@ -1624,10 +1624,10 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 		if e.RunID == r1.RunID {
 			matches++
 		}
-		if e.NextSlot == NilSlot {
+		if e.NextSlot() == NilSlot {
 			break
 		}
-		cur = e.NextSlot + 1
+		cur = e.NextSlot() + 1
 	}
 	sp.mu.RUnlock()
 	if matches != 1 {
@@ -1851,10 +1851,10 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) missing")
 	}
-	blockA := cold.ColdLoc(ent1Before.ColdLoc).BlockID()
+	blockA := cold.ColdLoc(ent1Before.ColdLoc()).BlockID()
 	ent2Before, ok := eng1.IndexLookup(r2.RunID)
-	if !ok || cold.ColdLoc(ent2Before.ColdLoc).BlockID() != blockA {
-		t.Fatalf("expected r1 and r2 in same block %d, got r2 block %d", blockA, cold.ColdLoc(ent2Before.ColdLoc).BlockID())
+	if !ok || cold.ColdLoc(ent2Before.ColdLoc()).BlockID() != blockA {
+		t.Fatalf("expected r1 and r2 in same block %d, got r2 block %d", blockA, cold.ColdLoc(ent2Before.ColdLoc()).BlockID())
 	}
 
 	// Seal Block A, then delete filler runs (tombstones go into Block B, leaving
@@ -1882,14 +1882,14 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 		sp2.mu.Unlock()
 		t.Fatalf("r2 missing")
 	}
-	e2.TierState = TierFlushing
+	e2.SetTierState(TierFlushing)
 	sp2.mu.Unlock()
 
 	_, defragErr := eng1.DefragStep()
 
 	sp2, bi2, _ = eng1.index.tryLockSprig(r2.RunID)
 	_, e2, _ = sp2.findLocked(bi2, r2.RunID)
-	e2.TierState = TierCold
+	e2.SetTierState(TierCold)
 	sp2.mu.Unlock()
 
 	if !errors.Is(defragErr, cold.ErrDefragAborted) {
@@ -1901,7 +1901,7 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) after partial defrag missing")
 	}
-	blockB := cold.ColdLoc(ent1After.ColdLoc).BlockID()
+	blockB := cold.ColdLoc(ent1After.ColdLoc()).BlockID()
 	if blockB == blockA {
 		t.Fatalf("expected r1 to relocate off Block A (%d), still on %d", blockA, blockB)
 	}
@@ -2696,7 +2696,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) missing")
 	}
-	r1BlockID, r1PageOff, _, _, _ := cold.DecodeColdLoc(cold.ColdLoc(ent1.ColdLoc))
+	r1BlockID, r1PageOff, _, _, _ := cold.DecodeColdLoc(cold.ColdLoc(ent1.ColdLoc()))
 
 	if err := eng1.SealActiveColdBlock(); err != nil {
 		t.Fatalf("SealActiveColdBlock(Block 1): %v", err)
@@ -2766,7 +2766,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 			t.Fatalf("FlushRun sleeper %d: %v", i, err)
 		}
 		se, _ := eng1.IndexLookup(sid.RunID)
-		if cold.ColdLoc(se.ColdLoc).BlockID() != block2ID {
+		if cold.ColdLoc(se.ColdLoc()).BlockID() != block2ID {
 			block3Sleeper = sid
 			break
 		}
@@ -2891,7 +2891,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) gen=1 missing")
 	}
-	block1ID := cold.ColdLoc(entGen1.ColdLoc).BlockID()
+	block1ID := cold.ColdLoc(entGen1.ColdLoc()).BlockID()
 	if err := eng1.SealActiveColdBlock(); err != nil {
 		t.Fatalf("SealActiveColdBlock(Block 1): %v", err)
 	}
@@ -2907,7 +2907,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) gen=2 missing")
 	}
-	block2ID := cold.ColdLoc(entGen2.ColdLoc).BlockID()
+	block2ID := cold.ColdLoc(entGen2.ColdLoc()).BlockID()
 	if block2ID == block1ID {
 		t.Fatalf("expected gen=2 in distinct Block 2, got same block %d", block1ID)
 	}
@@ -4821,8 +4821,8 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 		t.Fatalf("FlushForWALBudget = (%d, %v), want (1, nil)", flushed, err)
 	}
 	ent, found := eng.IndexLookup(rPinned.RunID)
-	if !found || ent.TierState != TierCold {
-		t.Fatalf("expected rPinned TierCold after FlushForWALBudget, found=%v tier=%d", found, ent.TierState)
+	if !found || ent.TierState() != TierCold {
+		t.Fatalf("expected rPinned TierCold after FlushForWALBudget, found=%v tier=%d", found, ent.TierState())
 	}
 	reclaimed, err := eng.ReclaimWAL(0)
 	if err != nil || reclaimed == 0 {
@@ -5378,13 +5378,13 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 	durableBefore := eng1.wal.DurableLSN()
 	entA, okA := eng1.index.Lookup(idA.RunID)
 	entB, okB := eng1.index.Lookup(idB.RunID)
-	if !okA || !okB || entA.ColdLoc == 0 || entB.ColdLoc == 0 {
+	if !okA || !okB || entA.ColdLoc() == 0 || entB.ColdLoc() == 0 {
 		t.Fatalf("expected both runs to be TierCold with valid ColdLoc")
 	}
-	if _, _, err := eng1.cold.DeleteRunWithLSN(idA.RunID, entA.Generation, cold.ColdLoc(entA.ColdLoc), durableBefore+100); err != nil {
+	if _, _, err := eng1.cold.DeleteRunWithLSN(idA.RunID, entA.Generation, cold.ColdLoc(entA.ColdLoc()), durableBefore+100); err != nil {
 		t.Fatalf("DeleteRunWithLSN A: %v", err)
 	}
-	if _, _, err := eng1.cold.DeleteRunWithLSN(idB.RunID, entB.Generation+1, cold.ColdLoc(entB.ColdLoc), durableBefore+101); err != nil {
+	if _, _, err := eng1.cold.DeleteRunWithLSN(idB.RunID, entB.Generation+1, cold.ColdLoc(entB.ColdLoc()), durableBefore+101); err != nil {
 		t.Fatalf("DeleteRunWithLSN B: %v", err)
 	}
 

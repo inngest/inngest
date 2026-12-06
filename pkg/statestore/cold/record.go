@@ -16,7 +16,7 @@ const (
 	EventsInlineSegIdx uint8 = 0xFF
 
 	// MaxTombstonesPerPage is the number of 32-byte TombstoneEntries that fit
-	// inside a single 4 KiB RecTombstoneBatch record (4096 - 112) / 32 = 124.
+	// inside a single 4 KiB RecTombstoneBatch record (4096 - 72) / 32 = 125.
 	MaxTombstonesPerPage = (PageSize - RecordHeaderSize) / TombstoneEntrySize
 )
 
@@ -284,8 +284,8 @@ func decodeStackIDs(buf []byte) ([]string, error) {
 }
 
 // NeedleHeader is the 64-byte Layout 1 header placed immediately after the
-// 112-byte RecordHeader in RecNormalRun records. All section offsets are
-// relative to the start of the RecNormalRun payload (byte 112 of the record).
+// 72-byte RecordHeader in RecNormalRun records. All section offsets are
+// relative to the start of the RecNormalRun payload (byte 72 of the record).
 type NeedleHeader struct {
 	Version    uint16
 	MetaPages  uint16
@@ -402,7 +402,7 @@ func shouldUseNormalRun(data *ColdRunData) (bool, error) {
 }
 
 // normalRunPayloadSize validates data and returns the exact encoded byte length
-// of a Layout 1 RecNormalRun payload (without the 112-byte RecordHeader).
+// of a Layout 1 RecNormalRun payload (without the 72-byte RecordHeader).
 func normalRunPayloadSize(data *ColdRunData) (int, error) {
 	stackLen, err := stackIDsEncodedSize(data.StackIDs)
 	if err != nil {
@@ -515,7 +515,7 @@ func encodeNormalRunPayloadInto(dst []byte, data *ColdRunData) error {
 }
 
 // encodeNormalRunPayload serializes a ColdRunData into Layout 1 RecNormalRun
-// payload bytes (without the 112-byte RecordHeader).
+// payload bytes (without the 72-byte RecordHeader).
 func encodeNormalRunPayload(data *ColdRunData) ([]byte, error) {
 	total, err := normalRunPayloadSize(data)
 	if err != nil {
@@ -642,7 +642,7 @@ func decodeNormalRunPayload(runID ulid.ULID, gen uint32, payload []byte) (*ColdR
 }
 
 // ManifestHeader is the 64-byte Layout 2 header placed immediately after the
-// 112-byte RecordHeader in RecManifest records.
+// 72-byte RecordHeader in RecManifest records.
 type ManifestHeader struct {
 	Version      uint16
 	MetaPages    uint16

@@ -175,7 +175,7 @@ func TestEngineStepFrameCRCDetection(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup missing")
 	}
-	headChunk, _ := eng.alloc.Slice(SlabHandle(ent.HotHandle))
+	headChunk, _ := eng.alloc.Slice(SlabHandle(ent.HotHandle()))
 	hdr, _ := decodeHotRunHeader(headChunk)
 	if hdr.StepHeadHandle != InvalidHandle || hdr.InlineStepsLen == 0 {
 		t.Fatalf("expected single small step to be packed inline inside HeadChunk")
@@ -794,7 +794,7 @@ func TestEngineCorruptFramingBoundsNoPanic(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup missing")
 	}
-	headChunk, err := eng.alloc.Slice(SlabHandle(ent.HotHandle))
+	headChunk, err := eng.alloc.Slice(SlabHandle(ent.HotHandle()))
 	if err != nil {
 		t.Fatalf("Slice headChunk: %v", err)
 	}
@@ -1613,7 +1613,7 @@ func TestEngineLargePendingSetRemoval(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup missing")
 	}
-	headChunk, err := eng.alloc.Slice(SlabHandle(ent.HotHandle))
+	headChunk, err := eng.alloc.Slice(SlabHandle(ent.HotHandle()))
 	if err != nil {
 		t.Fatalf("Slice head: %v", err)
 	}
@@ -2033,7 +2033,7 @@ func TestEngineReleaseIdleMemoryAndCorruptPendingNoPartialWrite(t *testing.T) {
 				if !ok {
 					t.Fatalf("IndexLookup missing")
 				}
-				headChunk, err := eng.alloc.Slice(SlabHandle(ent.HotHandle))
+				headChunk, err := eng.alloc.Slice(SlabHandle(ent.HotHandle()))
 				if err != nil {
 					t.Fatalf("Slice head: %v", err)
 				}

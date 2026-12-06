@@ -33,9 +33,9 @@ const (
 	// runs stay within Page 0 (MetaPages == 1, 1 x 4 KiB Pread for LoadMetadata).
 	coldMetaInlineStackMaxBytes = 2048
 
-	// SlotSyncMeta.ColdTargetBlock sentinels for cold-run tombstones.
-	coldTombPending  uint64 = 1
-	coldTombRecorded uint64 = 2
+	// RunIndexEntry.ColdTombState sentinels for cold-run tombstones.
+	coldTombPending  uint8 = 1
+	coldTombRecorded uint8 = 2
 )
 
 const (
@@ -262,117 +262,55 @@ func decodeColdMetaBytes(src []byte) (*decodedColdMeta, error) {
 	return m, nil
 }
 
-func indexFlagsFromColdMeta(cm *decodedColdMeta) uint8 {
-	f := cm.UserFlags & (FlagUser0 | FlagUser1)
-	if cm.HdrFlags&hdrFlagStartedAtSet != 0 {
-		f |= FlagStartedAtSet
-	}
-	if cm.DeferCount > 0 {
-		f |= FlagHasDefers
-	}
-	if len(cm.Inbox) > 0 {
-		f |= FlagHasInbox
-	}
-	return f
-}
-
-// coldSummary is the decoded cold.Summary of a cold run.  recovery builds the
-// RunIndexEntry of the run from it, so recovery reads the block footers and
-// not the metadata of every run.
+// coldSummary is the decoded 16-byte cold.Summary of a cold run. Recovery
+// builds the RunIndexEntry of the run from it so recovery reads block footers
+// instead of the metadata of every run.
 //
-// the cold.Summary layout is little endian.
+// The cold.Summary layout is little-endian (16 bytes):
 //
-//	[0..4)   StateSize
-//	[4..8)   LastTouchSec
-//	[8..12)  MetadataSize
-//	[12..14) StepCount
-//	[14..16) ReqVersion
-//	[16]     RunIndexEntry.Flags
-//	[17]     DeferCount
-//	[18]     PendingCount
-//	[19]     coldSummary* flags
-//	[20..24) StartedAtDelta
-//	[24..32) FlushedLSN
-//	[32..40) reserved (historical idempotency key expiry in unix ms)
-//	[40..56) reserved
+//	[0..8)   FlushedLSN
+//	[8]      coldSummary* flags
+//	[9..16)  reserved (zeroed)
 type coldSummary struct {
-	stateSize       uint32
-	lastTouchSec    uint32
-	metadataSize    uint32
-	stepCount       uint16
-	reqVersion      uint16
-	flags           uint8
-	deferCount      uint8
-	pendingCount    uint8
-	startedAtDelta  uint32
-	flushedLSN      uint64
-	idemExpiresAtMS int64
+	flushedLSN uint64
+	hasInbox   bool
 }
 
-// flags in byte 19 of cold.Summary.  a record without coldSummaryValid has no
+// Flags in byte 8 of cold.Summary. A record without coldSummaryValid has no
 // summary, and recovery reads its metadata.
 const (
-	coldSummaryValid uint8 = 1 << 0
+	coldSummaryValid    uint8 = 1 << 0
+	coldSummaryHasInbox uint8 = 1 << 1
 )
 
 // newColdSummary returns the summary of the run that cm describes.
-func newColdSummary(runID ulid.ULID, cm *decodedColdMeta, keyTTLMS int64) coldSummary {
-	expMS := cm.IdemExpiresAtMS
-	if expMS <= 0 && cm.CreatedAtMS > 0 && keyTTLMS > 0 {
-		expMS = cm.CreatedAtMS + keyTTLMS
-	}
+func newColdSummary(cm *decodedColdMeta) coldSummary {
 	return coldSummary{
-		stateSize:       cm.StateSize,
-		lastTouchSec:    cm.LastTouchSec,
-		metadataSize:    clampUint32Cache(cm.MetadataSize),
-		stepCount:       satUint16(cm.StepCount),
-		reqVersion:      clampInt16Cache(cm.AuxVersion),
-		flags:           indexFlagsFromColdMeta(cm),
-		deferCount:      satUint8(uint32(cm.DeferCount)),
-		pendingCount:    satUint8(uint32(cm.PendingCount)),
-		startedAtDelta:  startedAtDeltaSec(runID, cm.StartedAtMS, cm.HdrFlags&hdrFlagStartedAtSet != 0),
-		flushedLSN:      cm.FlushedLSN,
-		idemExpiresAtMS: expMS,
+		flushedLSN: cm.FlushedLSN,
+		hasInbox:   len(cm.Inbox) > 0,
 	}
 }
 
 func (sum *coldSummary) encode() cold.Summary {
 	var b cold.Summary
-	le := binary.LittleEndian
-	le.PutUint32(b[0:4], sum.stateSize)
-	le.PutUint32(b[4:8], sum.lastTouchSec)
-	le.PutUint32(b[8:12], sum.metadataSize)
-	le.PutUint16(b[12:14], sum.stepCount)
-	le.PutUint16(b[14:16], sum.reqVersion)
-	b[16] = sum.flags
-	b[17] = sum.deferCount
-	b[18] = sum.pendingCount
-	b[19] = coldSummaryValid
-	le.PutUint32(b[20:24], sum.startedAtDelta)
-	le.PutUint64(b[24:32], sum.flushedLSN)
-	le.PutUint64(b[32:40], uint64(sum.idemExpiresAtMS))
+	binary.LittleEndian.PutUint64(b[0:8], sum.flushedLSN)
+	flags := coldSummaryValid
+	if sum.hasInbox {
+		flags |= coldSummaryHasInbox
+	}
+	b[8] = flags
 	return b
 }
 
 // decodeColdSummary returns false when the record has no summary.
 func decodeColdSummary(b *cold.Summary) (coldSummary, bool) {
-	f := b[19]
+	f := b[8]
 	if f&coldSummaryValid == 0 {
 		return coldSummary{}, false
 	}
-	le := binary.LittleEndian
 	return coldSummary{
-		stateSize:       le.Uint32(b[0:4]),
-		lastTouchSec:    le.Uint32(b[4:8]),
-		metadataSize:    le.Uint32(b[8:12]),
-		stepCount:       le.Uint16(b[12:14]),
-		reqVersion:      le.Uint16(b[14:16]),
-		flags:           b[16],
-		deferCount:      b[17],
-		pendingCount:    b[18],
-		startedAtDelta:  le.Uint32(b[20:24]),
-		flushedLSN:      le.Uint64(b[24:32]),
-		idemExpiresAtMS: int64(le.Uint64(b[32:40])),
+		flushedLSN: binary.LittleEndian.Uint64(b[0:8]),
+		hasInbox:   f&coldSummaryHasInbox != 0,
 	}, true
 }
 
@@ -805,7 +743,7 @@ func (e *Engine) buildColdRunDataOffLock(
 	if err != nil {
 		return nil, err
 	}
-	sum := newColdSummary(hdr.RunID, cm, e.keyTTL.Milliseconds())
+	sum := newColdSummary(cm)
 	return &cold.ColdRunData{
 		RunID:       hdr.RunID,
 		Generation:  gen,
@@ -892,7 +830,7 @@ func (e *Engine) extractHotDeltaSnapshotOffLock(
 		Pending:         pendingBytes,
 		Inbox:           inboxBytes,
 	}
-	sum := newColdSummary(hdr.RunID, cm, e.keyTTL.Milliseconds())
+	sum := newColdSummary(cm)
 	return &hotDeltaSnapshot{
 		coldMeta:   cm,
 		summary:    sum.encode(),
@@ -996,33 +934,34 @@ func (e *Engine) flushRunWithOpts(
 			sp.mu.Unlock()
 			return false, statestore.ErrNotFound
 		}
-		if ent.TierState == TierCold {
+		if ent.TierState() == TierCold {
 			sp.mu.Unlock()
 			return false, nil
 		}
-		if ent.TierState == TierFlushing {
+		if ent.TierState() == TierFlushing {
 			epoch := e.flushEpoch.Load()
 			sp.mu.Unlock()
 			e.waitFlushEpoch(epoch)
 			continue
 		}
-		if checkAge && (nowSec < ent.LastTouchSec || nowSec-ent.LastTouchSec < minAgeSec) {
+		lastTouchSec := e.slotLastTouchSecLocked(sp, slot, ent, hint)
+		if checkAge && (nowSec < lastTouchSec || nowSec-lastTouchSec < minAgeSec) {
 			sp.mu.Unlock()
 			return false, nil
 		}
 
-		lastMutLSN := sp.syncMeta[slot].LastMutLSN
+		lastMutLSN := e.slotLastMutLSNLocked(sp, slot, ent, hint)
 		var commitPoint uint64
 		if e.commitTrackingEnabled.Load() {
 			commitPoint = e.committedLSN.Load()
-			if lastMutLSN > commitPoint || sp.syncMeta[slot].InFlightLSN > commitPoint {
+			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
 				sp.mu.Unlock()
 				return false, nil
 			}
 		}
 
-		prevTier := ent.TierState
-		oldColdLoc := cold.ColdLoc(ent.ColdLoc)
+		prevTier := ent.TierState()
+		oldColdLoc := e.slotColdLocLocked(ent, hint)
 
 		// Atomically pin oldColdLoc's Manifest/NormalRun block AND every
 		// referenced DeltaSegment block BEFORE transitioning to TierFlushing
@@ -1042,7 +981,7 @@ func (e *Engine) flushRunWithOpts(
 		}
 
 		gen := ent.Generation
-		oldColdVer := sp.syncMeta[slot].coldBlockVer()
+		oldColdVer := e.slotColdBlockVerLocked(sp, slot, ent, hint)
 		var minColdVer uint32
 		if prevTier == TierColdWithHotDelta {
 			if oldColdVer == 0 {
@@ -1051,7 +990,6 @@ func (e *Engine) flushRunWithOpts(
 			minColdVer = oldColdVer
 		}
 		coldVer := e.nextColdWriteVer(runID, minColdVer, gen)
-		lastTouchSec := ent.LastTouchSec
 		var flushedLSN uint64
 		if e.wal != nil {
 			flushedLSN = lastMutLSN
@@ -1061,17 +999,17 @@ func (e *Engine) flushRunWithOpts(
 		// so all hot chunk reads and serialization happen completely off the sprig
 		// lock while TierFlushing blocks concurrent mutators (and keeps hot chunks
 		// immutable for concurrent readers and this flush).
-		hotHandle := SlabHandle(ent.HotHandle)
+		hotHandle := SlabHandle(ent.HotHandle())
 		if hotHandle == InvalidHandle {
 			sp.mu.Unlock()
 			e.cold.UnpinBlocks(pinnedIDs)
 			return false, ErrCorruptFrame
 		}
 
-		// Record the local cold record version in SlotSyncMeta without mutating
+		// Record the local cold record version in the HeadChunk without mutating
 		// ent.Generation so local cold flushes never drift logical run generations.
-		sp.syncMeta[slot].setColdBlockVer(coldVer)
-		ent.TierState = TierFlushing
+		e.setSlotColdBlockVerLocked(sp, slot, ent, coldVer, hint)
+		ent.SetTierState(TierFlushing)
 		sp.mu.Unlock()
 
 		var (
@@ -1144,9 +1082,9 @@ func (e *Engine) flushRunWithOpts(
 		}
 		slot, ent, found = sp.findLocked(bi, runID)
 		if writeErr != nil {
-			if found && ent.TierState == TierFlushing && ent.Generation == gen && ent.ColdLoc == uint64(oldColdLoc) {
-				ent.TierState = prevTier
-				sp.syncMeta[slot].setColdBlockVer(oldColdVer)
+			if found && ent.TierState() == TierFlushing && ent.Generation == gen && e.slotColdLocLocked(ent, hint) == oldColdLoc {
+				ent.SetTierState(prevTier)
+				e.setSlotColdBlockVerLocked(sp, slot, ent, oldColdVer, hint)
 			}
 			sp.mu.Unlock()
 			e.notifyFlushDone()
@@ -1159,13 +1097,11 @@ func (e *Engine) flushRunWithOpts(
 
 		var oldHotHandle SlabHandle
 		var committed bool
-		if found && ent.TierState == TierFlushing && ent.Generation == gen && ent.ColdLoc == uint64(oldColdLoc) {
-			oldHotHandle = SlabHandle(ent.HotHandle)
-			ent.ColdLoc = uint64(newLoc)
-			ent.HotHandle = 0
-			ent.TierState = TierCold
-			sp.syncMeta[slot].FirstUnflushedLSN = 0
-			sp.syncMeta[slot].setColdBlockVer(coldVer)
+		if found && ent.TierState() == TierFlushing && ent.Generation == gen && e.slotColdLocLocked(ent, hint) == oldColdLoc {
+			oldHotHandle = SlabHandle(ent.HotHandle())
+			ent.SetColdLoc(uint64(newLoc))
+			ent.SetTierState(TierCold)
+			sp.setColdVerOverrideLocked(slot, ent, coldVer)
 			committed = true
 		}
 		sp.mu.Unlock()
@@ -1276,18 +1212,16 @@ func (e *Engine) flushRunsBatch(
 				if item.flushedLSN > 0 {
 					advanceAtomicMax(&e.coldMaxFlushedLSN, item.flushedLSN)
 				}
-				if found && ent.TierState == TierFlushing && ent.Generation == item.gen && ent.ColdLoc == 0 {
-					oldHotHandle = SlabHandle(ent.HotHandle)
-					ent.ColdLoc = uint64(loc)
-					ent.HotHandle = 0
-					ent.TierState = TierCold
-					sp.syncMeta[slot].FirstUnflushedLSN = 0
-					sp.syncMeta[slot].setColdBlockVer(item.coldVer)
+				if found && ent.TierState() == TierFlushing && ent.Generation == item.gen && e.slotColdLocLocked(ent, item.hint) == 0 {
+					oldHotHandle = SlabHandle(ent.HotHandle())
+					ent.SetColdLoc(uint64(loc))
+					ent.SetTierState(TierCold)
+					sp.setColdVerOverrideLocked(slot, ent, item.coldVer)
 					flushed++
 				}
-			} else if found && ent.TierState == TierFlushing && ent.Generation == item.gen && ent.ColdLoc == 0 {
-				ent.TierState = TierHot
-				sp.syncMeta[slot].setColdBlockVer(0)
+			} else if found && ent.TierState() == TierFlushing && ent.Generation == item.gen && e.slotColdLocLocked(ent, item.hint) == 0 {
+				ent.SetTierState(TierHot)
+				e.setSlotColdBlockVerLocked(sp, slot, ent, 0, item.hint)
 			}
 			sp.mu.Unlock()
 			if oldHotHandle != InvalidHandle {
@@ -1357,27 +1291,28 @@ func (e *Engine) flushRunsBatch(
 			continue
 		}
 		slot, ent, found := sp.findLocked(bi, runID)
-		if !found || !ent.IsLive() || ent.TierState == TierCold || ent.TierState == TierFlushing {
+		if !found || !ent.IsLive() || ent.TierState() == TierCold || ent.TierState() == TierFlushing {
 			sp.mu.Unlock()
 			continue
 		}
 		nowSec := e.nowSec()
-		if checkAge && (nowSec < ent.LastTouchSec || nowSec-ent.LastTouchSec < minAgeSec) {
+		lastTouchSec := e.slotLastTouchSecLocked(sp, slot, ent, hint)
+		if checkAge && (nowSec < lastTouchSec || nowSec-lastTouchSec < minAgeSec) {
 			sp.mu.Unlock()
 			continue
 		}
 
-		lastMutLSN := sp.syncMeta[slot].LastMutLSN
+		lastMutLSN := e.slotLastMutLSNLocked(sp, slot, ent, hint)
 		var commitPoint uint64
 		if e.commitTrackingEnabled.Load() {
 			commitPoint = e.committedLSN.Load()
-			if lastMutLSN > commitPoint || sp.syncMeta[slot].InFlightLSN > commitPoint {
+			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
 				sp.mu.Unlock()
 				continue
 			}
 		}
 
-		if ent.TierState == TierColdWithHotDelta {
+		if ent.TierState() == TierColdWithHotDelta {
 			sp.mu.Unlock()
 			deltaRuns = append(deltaRuns, runID)
 			continue
@@ -1385,7 +1320,7 @@ func (e *Engine) flushRunsBatch(
 
 		// TierHot: capture hotHandle and transition to TierFlushing under sp.mu,
 		// then build ColdRunData completely off the sprig lock.
-		hotHandle := SlabHandle(ent.HotHandle)
+		hotHandle := SlabHandle(ent.HotHandle())
 		if hotHandle == InvalidHandle {
 			sp.mu.Unlock()
 			_ = flushChunk()
@@ -1393,13 +1328,12 @@ func (e *Engine) flushRunsBatch(
 		}
 		gen := ent.Generation
 		coldVer := e.nextColdWriteVer(runID, 0, gen)
-		lastTouchSec := ent.LastTouchSec
 		var flushedLSN uint64
 		if e.wal != nil {
 			flushedLSN = lastMutLSN
 		}
-		sp.syncMeta[slot].setColdBlockVer(coldVer)
-		ent.TierState = TierFlushing
+		e.setSlotColdBlockVerLocked(sp, slot, ent, coldVer, hint)
+		ent.SetTierState(TierFlushing)
 		sp.mu.Unlock()
 
 		item := stagedItem{
@@ -1412,9 +1346,9 @@ func (e *Engine) flushRunsBatch(
 		revertItem := func() {
 			if rsp, rbi, rok := e.index.tryLockSprig(item.runID); rok {
 				if rslot, rent, rfound := rsp.findLocked(rbi, item.runID); rfound &&
-					rent.TierState == TierFlushing && rent.Generation == item.gen && rent.ColdLoc == 0 {
-					rent.TierState = TierHot
-					rsp.syncMeta[rslot].setColdBlockVer(0)
+					rent.TierState() == TierFlushing && rent.Generation == item.gen && e.slotColdLocLocked(rent, item.hint) == 0 {
+					rent.SetTierState(TierHot)
+					e.setSlotColdBlockVerLocked(rsp, rslot, rent, 0, item.hint)
 				}
 				rsp.mu.Unlock()
 			}
@@ -1509,10 +1443,12 @@ func (e *Engine) FlushAgedRuns() (int, error) {
 		}
 		for slot := 0; slot < limit; slot++ {
 			ent := &sp.entries[slot]
-			if ent.TierState != TierHot && ent.TierState != TierColdWithHotDelta {
+			tier := ent.TierState()
+			if tier != TierHot && tier != TierColdWithHotDelta {
 				continue
 			}
-			if nowSec >= ent.LastTouchSec && nowSec-ent.LastTouchSec >= e.flushAgeSec {
+			lastTouchSec := e.slotLastTouchSecLocked(sp, uint32(slot), ent, uint32(i))
+			if nowSec >= lastTouchSec && nowSec-lastTouchSec >= e.flushAgeSec {
 				candidates = append(candidates, ent.RunID)
 			}
 		}
@@ -1558,8 +1494,12 @@ func (e *Engine) FlushForPressure() (int, error) {
 		}
 		for slot := 0; slot < limit; slot++ {
 			ent := &sp.entries[slot]
-			if ent.TierState == TierHot || ent.TierState == TierColdWithHotDelta {
-				cands = append(cands, hotCand{runID: ent.RunID, lastTouchSec: ent.LastTouchSec})
+			tier := ent.TierState()
+			if tier == TierHot || tier == TierColdWithHotDelta {
+				cands = append(cands, hotCand{
+					runID:        ent.RunID,
+					lastTouchSec: e.slotLastTouchSecLocked(sp, uint32(slot), ent, uint32(i)),
+				})
 			}
 		}
 		sp.mu.RUnlock()
@@ -1631,10 +1571,11 @@ func (e *Engine) FlushForWALBudget() (int, error) {
 		}
 		for slot := 0; slot < limit; slot++ {
 			ent := &sp.entries[slot]
-			if ent.TierState != TierHot && ent.TierState != TierColdWithHotDelta {
+			tier := ent.TierState()
+			if tier != TierHot && tier != TierColdWithHotDelta {
 				continue
 			}
-			if lsn := sp.syncMeta[slot].FirstUnflushedLSN; lsn > 0 && (cutoffLSN == 0 || lsn <= cutoffLSN) {
+			if lsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i)); lsn > 0 && (cutoffLSN == 0 || lsn <= cutoffLSN) {
 				cands = append(cands, walCand{runID: ent.RunID, firstLSN: lsn})
 			}
 		}
@@ -1920,6 +1861,7 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 	}
 	cb := cold.DefragCallbacks{
 		IsLive: func(runID ulid.ULID, gen uint32, oldLoc cold.ColdLoc) bool {
+			hint := uint32(e.index.SprigFor(runID))
 			sp, bi, ok := e.index.tryRLockSprig(runID)
 			if !ok {
 				return false
@@ -1932,11 +1874,16 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			// in-flight TierFlushing entry with matching Generation as live so
 			// DefragStep cannot drop and recycle a newly written cold block in
 			// the window between WriteRun/WriteRunsBatch returning and RunIndex
-			// committing ent.ColdLoc.
-			live := found && ent.IsLive() && (ent.ColdLoc == uint64(oldLoc) || (ent.TierState == TierFlushing && (sp.syncMeta[slot].coldBlockVer() == gen || ent.Generation == gen)))
+			// committing ColdLoc.
+			var live bool
 			var delLSN uint64
-			if !live && found && ent.TierState == TierTombstone && sp.syncMeta[slot].coldTombState() == coldTombPending {
-				delLSN = sp.syncMeta[slot].DeleteLSN
+			if found {
+				curLoc := e.slotColdLocLocked(ent, hint)
+				curVer := e.slotColdBlockVerLocked(sp, slot, ent, hint)
+				live = ent.IsLive() && (curLoc == oldLoc || (ent.TierState() == TierFlushing && (curVer == gen || ent.Generation == gen)))
+				if !live && ent.TierState() == TierTombstone && ent.ColdTombState() == coldTombPending {
+					delLSN = sp.tombMetaLocked(slot).DeleteLSN
+				}
 			}
 			sp.mu.RUnlock()
 			if live {
@@ -1954,17 +1901,22 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			return e.wal != nil && delLSN > e.coldTombstoneDurableLSN()
 		},
 		LookupCurrentLoc: func(runID ulid.ULID) (cold.ColdLoc, uint32, bool) {
+			hint := uint32(e.index.SprigFor(runID))
 			sp, bi, ok := e.index.tryRLockSprig(runID)
 			if !ok {
 				return 0, 0, false
 			}
 			slot, ent, found := sp.findLocked(bi, runID)
-			if !found || !ent.IsLive() || ent.ColdLoc == 0 {
+			if !found || !ent.IsLive() {
 				sp.mu.RUnlock()
 				return 0, 0, false
 			}
-			loc := cold.ColdLoc(ent.ColdLoc)
-			ver := sp.syncMeta[slot].coldBlockVer()
+			loc := e.slotColdLocLocked(ent, hint)
+			if loc == 0 {
+				sp.mu.RUnlock()
+				return 0, 0, false
+			}
+			ver := e.slotColdBlockVerLocked(sp, slot, ent, hint)
 			if ver == 0 {
 				ver = ent.Generation
 			}
@@ -1972,17 +1924,18 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 			return loc, ver, true
 		},
 		Relocate: func(runID ulid.ULID, _ uint32, oldLoc, newLoc cold.ColdLoc) bool {
+			hint := uint32(e.index.SprigFor(runID))
 			sp, bi, ok := e.index.tryLockSprig(runID)
 			if !ok {
 				return false
 			}
 			_, ent, found := sp.findLocked(bi, runID)
-			// Never mutate ent.ColdLoc while FlushRun is in-flight (TierFlushing).
-			if !found || !ent.IsLive() || ent.TierState == TierFlushing || ent.ColdLoc != uint64(oldLoc) {
+			// Never mutate ColdLoc while FlushRun is in-flight (TierFlushing).
+			if !found || !ent.IsLive() || ent.TierState() == TierFlushing || e.slotColdLocLocked(ent, hint) != oldLoc {
 				sp.mu.Unlock()
 				return false
 			}
-			ent.ColdLoc = uint64(newLoc)
+			e.setSlotColdLocLocked(ent, newLoc, hint)
 			sp.mu.Unlock()
 			return true
 		},
@@ -2000,9 +1953,9 @@ func (e *Engine) DefragStep() (cold.DefragResult, error) {
 				return true
 			}
 			slot, ent, found := sp.findLocked(bi, runID)
-			needed := found && ent.TierState == TierTombstone &&
-				max(ent.Generation, sp.syncMeta[slot].coldBlockVer()) >= gen &&
-				sp.syncMeta[slot].coldTombState() == coldTombPending
+			needed := found && ent.TierState() == TierTombstone &&
+				max(ent.Generation, sp.tombMetaLocked(slot).ColdBlockVer) >= gen &&
+				ent.ColdTombState() == coldTombPending
 			sp.mu.RUnlock()
 			return needed
 		},
@@ -2131,9 +2084,11 @@ func (e *Engine) queueCommittedColdDeletesLocked() error {
 		}
 		e.markQueuedColdDelete(r.runID, r.del.gen)
 		if sp, bi, ok := e.index.tryLockSprig(r.runID); ok {
-			if slot, ent, found := sp.findLocked(bi, r.runID); found && ent.TierState == TierTombstone &&
-				(sp.syncMeta[slot].DeleteLSN == r.del.lsn || max(ent.Generation, sp.syncMeta[slot].coldBlockVer()) == r.del.gen) {
-				sp.syncMeta[slot].setColdTombState(coldTombRecorded)
+			if slot, ent, found := sp.findLocked(bi, r.runID); found && ent.TierState() == TierTombstone {
+				tm := sp.tombMetaLocked(slot)
+				if tm.DeleteLSN == r.del.lsn || max(ent.Generation, tm.ColdBlockVer) == r.del.gen {
+					ent.SetColdTombState(coldTombRecorded)
+				}
 			}
 			sp.mu.Unlock()
 		}
@@ -2334,21 +2289,20 @@ func (e *Engine) canReclaimTombstone(slotIdx uint32, ent *RunIndexEntry) bool {
 		return false
 	}
 
-	var sm SlotSyncMeta
+	if ent.ColdTombState() == coldTombPending {
+		return false
+	}
+
+	var tm tombSlotMeta
 	if spPtr := e.index.sprigs.Load(); spPtr != nil {
 		sprigs := *spPtr
 		si := e.index.SprigFor(ent.RunID)
-		if int(slotIdx) < len(sprigs[si].syncMeta) {
-			sm = sprigs[si].syncMeta[slotIdx]
-		}
+		tm = sprigs[si].tombMetaLocked(slotIdx)
 	}
 
-	if sm.coldTombState() == coldTombPending {
-		return false
-	}
 	// until the Delete commits, this tombstone keeps the WAL from the run's
 	// FirstUnflushedLSN in checkpointLSNUnlocked.
-	if sm.FirstUnflushedLSN > 0 && sm.DeleteLSN > e.committedLSN.Load() {
+	if tm.FirstUnflushedLSN > 0 && tm.DeleteLSN > e.committedLSN.Load() {
 		return false
 	}
 
@@ -2357,7 +2311,7 @@ func (e *Engine) canReclaimTombstone(slotIdx uint32, ent *RunIndexEntry) bool {
 
 // --- Cold Wakeup (TierCold -> TierColdWithHotDelta) ---
 
-func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes []byte, hint uint32) (SlabHandle, []byte, error) {
+func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes []byte, coldLoc cold.ColdLoc, coldBlockVer uint32, hint uint32) (SlabHandle, []byte, error) {
 	headH, headChunk, err := e.alloc.AllocClassHint(0, hint)
 	if err != nil {
 		return InvalidHandle, nil, err
@@ -2376,6 +2330,10 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 		DeferAggBytes: cm.DeferAggBytes,
 		DeferCount:    cm.DeferCount,
 		PendingCount:  cm.PendingCount,
+		ColdLoc:       uint64(coldLoc),
+		LastMutLSN:    cm.FlushedLSN,
+		LastTouchSec:  cm.LastTouchSec,
+		ColdBlockVer:  coldBlockVer,
 	}
 	if cm.ColdFlags&coldMetaFlagHasStepInputs != 0 {
 		hdr.Flags |= hdrFlagColdHasStepInputs
@@ -2524,7 +2482,7 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 			return nil, NilSlot, nil, InvalidHandle, nil, 0, false, nil
 		}
 
-		switch ent.TierState {
+		switch ent.TierState() {
 		case TierHot:
 			headH, headChunk, err = e.hotHeadLocked(ent, hint)
 			if err != nil {
@@ -2539,7 +2497,7 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 				sp.mu.Unlock()
 				return nil, NilSlot, nil, InvalidHandle, nil, 0, false, err
 			}
-			return sp, slot, ent, headH, headChunk, cold.ColdLoc(ent.ColdLoc), true, nil
+			return sp, slot, ent, headH, headChunk, e.slotColdLocLocked(ent, hint), true, nil
 
 		case TierFlushing:
 			epoch := e.flushEpoch.Load()
@@ -2548,9 +2506,8 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 			continue
 
 		case TierCold:
-			loc := cold.ColdLoc(ent.ColdLoc)
+			loc := cold.ColdLoc(ent.ColdLoc())
 			gen := ent.Generation
-			hasDefers := ent.DeferCount > 0
 			sp.mu.Unlock()
 
 			if e.cold == nil {
@@ -2568,7 +2525,7 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 				return nil, NilSlot, nil, InvalidHandle, nil, 0, false, dErr
 			}
 			var deferBytes []byte
-			if hasDefers || cm.DeferCount > 0 {
+			if cm.DeferCount > 0 {
 				deferBytes, rErr = e.coldReadDefers(loc)
 				if rErr != nil {
 					if errors.Is(rErr, cold.ErrInvalidColdLoc) {
@@ -2590,14 +2547,19 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 				sp.mu.Unlock()
 				continue
 			}
-			if ent.TierState == TierCold && ent.ColdLoc == uint64(loc) && ent.Generation == gen {
-				headH, headChunk, err = e.materializeColdDeltaHeadLocked(cm, deferBytes, hint)
+			if ent.TierState() == TierCold && ent.ColdLoc() == uint64(loc) && ent.Generation == gen {
+				oldColdVer := sp.coldVerOverrideLocked(slot, ent)
+				if oldColdVer == 0 {
+					oldColdVer = gen
+				}
+				headH, headChunk, err = e.materializeColdDeltaHeadLocked(cm, deferBytes, loc, oldColdVer, hint)
 				if err != nil {
 					sp.mu.Unlock()
 					return nil, NilSlot, nil, InvalidHandle, nil, 0, false, err
 				}
-				ent.HotHandle = uint64(headH)
-				ent.TierState = TierColdWithHotDelta
+				sp.clearColdVerOverrideLocked(slot, ent)
+				ent.SetHotHandle(uint64(headH))
+				ent.SetTierState(TierColdWithHotDelta)
 				return sp, slot, ent, headH, headChunk, loc, true, nil
 			}
 			sp.mu.Unlock()

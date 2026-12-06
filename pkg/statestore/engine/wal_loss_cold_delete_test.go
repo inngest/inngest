@@ -118,7 +118,7 @@ func setupSecondColdDelete(t *testing.T, seed uint64) (*markerTestEngine, ulid.U
 	}
 	sp, bi, _ := m.eng.index.tryRLockSprig(id)
 	_, ent, found := sp.findLocked(bi, id)
-	loc := cold.ColdLoc(ent.ColdLoc)
+	loc := cold.ColdLoc(ent.ColdLoc())
 	sp.mu.RUnlock()
 	if !found || loc.IsZero() {
 		t.Fatalf("migrated run is not cold: found=%v", found)
@@ -536,7 +536,7 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 				}
 				sp, bi, _ := m.eng.index.tryRLockSprig(id)
 				_, ent, found := sp.findLocked(bi, id)
-				oldLoc := cold.ColdLoc(ent.ColdLoc)
+				oldLoc := cold.ColdLoc(ent.ColdLoc())
 				sp.mu.RUnlock()
 				if !found || oldLoc.IsZero() {
 					t.Fatalf("expected cold run, found=%v loc=%x", found, uint64(oldLoc))
@@ -743,7 +743,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	// Record target's cold block location before Delete.
 	sp, bi, _ := m.eng.index.tryRLockSprig(idTarget)
 	_, ent, found := sp.findLocked(bi, idTarget)
-	origLoc := cold.ColdLoc(ent.ColdLoc)
+	origLoc := cold.ColdLoc(ent.ColdLoc())
 	sp.mu.RUnlock()
 	if !found || origLoc.IsZero() {
 		t.Fatalf("target run not in cold: found=%v loc=%x", found, uint64(origLoc))
@@ -796,9 +796,9 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	sp, bi, _ = m.eng.index.tryRLockSprig(idTarget)
 	_, curEnt, curFound := sp.findLocked(bi, idTarget)
 	sp.mu.RUnlock()
-	if !curFound || curEnt.TierState != TierHot || curEnt.ColdLoc != 0 {
+	if !curFound || curEnt.TierState() != TierHot || curEnt.ColdLoc() != 0 {
 		close(delResume)
-		t.Fatalf("expected Create to reuse tombstone slot as TierHot without ColdLoc, got found=%v tier=%v loc=%x (delErr=%v)", curFound, curEnt.TierState, curEnt.ColdLoc, <-delDone)
+		t.Fatalf("expected Create to reuse tombstone slot as TierHot without ColdLoc, got found=%v tier=%v loc=%x (delErr=%v)", curFound, curEnt.TierState(), curEnt.ColdLoc(), <-delDone)
 	}
 
 	// Even though Create wiped syncMeta on the tombstone slot, the unpersisted

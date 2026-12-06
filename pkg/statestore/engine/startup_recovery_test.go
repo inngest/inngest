@@ -299,7 +299,7 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 	want := make([]RunIndexEntry, len(ids))
 	for i, id := range ids {
 		ent, ok := h.eng.index.Lookup(id)
-		if !ok || ent.TierState != TierCold {
+		if !ok || ent.TierState() != TierCold {
 			t.Fatalf("run %d before crash = (%+v, %v), want TierCold", i, ent, ok)
 		}
 		want[i] = ent
@@ -328,7 +328,8 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 	for i, id := range ids {
 		got, ok := h.eng.index.Lookup(id)
 		w := want[i]
-		w.NextSlot, got.NextSlot = 0, 0
+		w.SetNextSlot(0)
+		got.SetNextSlot(0)
 		if !ok || got != w {
 			t.Fatalf("run %d RunIndexEntry after recovery = %+v, want %+v", i, got, w)
 		}

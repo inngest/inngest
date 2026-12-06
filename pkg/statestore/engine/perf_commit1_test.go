@@ -84,8 +84,8 @@ func TestDeleteColdRunReplayZeroColdReads(t *testing.T) {
 	if err := foll.FlushRun(id); err != nil {
 		t.Fatalf("follower FlushRun: %v", err)
 	}
-	if ent, ok := foll.IndexLookup(id); !ok || ent.TierState != TierCold {
-		t.Fatalf("follower run tier = (%v, %d), want TierCold", ok, ent.TierState)
+	if ent, ok := foll.IndexLookup(id); !ok || ent.TierState() != TierCold {
+		t.Fatalf("follower run tier = (%v, %d), want TierCold", ok, ent.TierState())
 	}
 
 	// Delete on primary and replicate RecDeleteRun to follower.
@@ -433,8 +433,8 @@ func TestSharedWALNonPinningShardDoesNotFlushEarly(t *testing.T) {
 	if flushed, err := eng2.FlushForWALBudget(); err != nil || flushed != 0 {
 		t.Fatalf("eng2.FlushForWALBudget() = (%d, %v), want (0, nil)", flushed, err)
 	}
-	if ent, ok := eng2.IndexLookup(r2); !ok || ent.TierState != TierHot {
-		t.Fatalf("Shard 2 run should stay TierHot, found=%v tier=%d", ok, ent.TierState)
+	if ent, ok := eng2.IndexLookup(r2); !ok || ent.TierState() != TierHot {
+		t.Fatalf("Shard 2 run should stay TierHot, found=%v tier=%d", ok, ent.TierState())
 	}
 
 	// Reopen WAL and verify per-shard retained bytes remain isolated across restart.

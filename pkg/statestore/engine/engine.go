@@ -108,7 +108,8 @@ func WithMaxRuns(n int) Option {
 }
 
 // WithNumSprigs sets the number of lock-striped RunIndex sprigs (rounded up to
-// a power of 2; defaults to DefaultIndexSprigs = 128).
+// a power of 2; 0 (default) auto-scales up to DefaultIndexSprigs = 128 based on
+// maxRuns).
 func WithNumSprigs(n int) Option {
 	return func(c *engineConfig) { c.numSprigs = n }
 }
@@ -307,7 +308,7 @@ func WithMaintenanceErrorHandler(fn func(error)) Option {
 }
 
 // Engine is the single-shard off-heap tiered storage engine.
-// It stores its 64-byte RunIndex entries and hot record payload chunks in
+// It stores its 32-byte RunIndex entries and hot record payload chunks in
 // anonymous mmap arenas with zero Go GC pointers per record, optionally
 // integrates an LZ4-compressed segmented WAL and 4 MiB O_DIRECT cold block
 // store, and exposes record-oriented CRUD, section loads, sub-records,
@@ -482,12 +483,14 @@ type recoveryStats struct {
 }
 
 // ResolveRunSizing applies opts onto the default engine sizing configuration
-// and returns the effective (maxRuns, numSprigs, arenaBytes) values.
+// and returns the effective (maxRuns, numSprigs, arenaBytes) values. A returned
+// numSprigs of 0 means RunIndex auto-scales sprigs based on maxRuns (matching
+// EstimateRunIndexBytes(maxRuns, 0)).
 func ResolveRunSizing(opts ...Option) (maxRuns, numSprigs, arenaBytes int) {
 	cfg := engineConfig{
 		arenaBytes: DefaultArenaBytes,
 		maxRuns:    DefaultMaxRuns,
-		numSprigs:  DefaultIndexSprigs,
+		numSprigs:  0,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -504,7 +507,7 @@ func New(opts ...Option) (*Engine, error) {
 	cfg := engineConfig{
 		arenaBytes:          DefaultArenaBytes,
 		maxRuns:             DefaultMaxRuns,
-		numSprigs:           DefaultIndexSprigs,
+		numSprigs:           0,
 		tombstoneTTLSec:     DefaultTombstoneTTLSec,
 		walStripes:          1,
 		lz4WAL:              true,
@@ -1230,9 +1233,9 @@ func (e *Engine) invokeReclaimHook(origAlloc *SlabAllocator, hint uint32, runID 
 // sprig lock is held, providing a single tier-dispatch seam for hot,
 // flushing, cold-with-hot-delta, and cold-only runs.
 func (e *Engine) hotHeadLocked(ent *RunIndexEntry, hint uint32) (SlabHandle, []byte, error) {
-	switch ent.TierState {
+	switch ent.TierState() {
 	case TierHot, TierColdWithHotDelta, TierFlushing:
-		h := SlabHandle(ent.HotHandle)
+		h := SlabHandle(ent.HotHandle())
 		if h == InvalidHandle {
 			return InvalidHandle, nil, ErrInvalidHandle
 		}
@@ -1248,6 +1251,157 @@ func (e *Engine) hotHeadLocked(ent *RunIndexEntry, hint uint32) (SlabHandle, []b
 		return InvalidHandle, nil, statestore.ErrNotFound
 	default:
 		return InvalidHandle, nil, ErrInvalidHandle
+	}
+}
+
+// --- Shared per-slot accessors (all require sp.mu RLock or Lock) ---
+
+func (e *Engine) slotHeadChunkLocked(ent *RunIndexEntry, hint uint32) []byte {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		h := SlabHandle(ent.HotHandle())
+		if h == InvalidHandle {
+			return nil
+		}
+		chunk, err := e.alloc.SliceHint(h, hint)
+		if err != nil {
+			return nil
+		}
+		return chunk
+	default:
+		return nil
+	}
+}
+
+func (e *Engine) slotColdLocLocked(ent *RunIndexEntry, hint uint32) cold.ColdLoc {
+	switch ent.TierState() {
+	case TierCold:
+		return cold.ColdLoc(ent.ColdLoc())
+	case TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			return cold.ColdLoc(hotHeadColdLoc(c))
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func (e *Engine) setSlotColdLocLocked(ent *RunIndexEntry, loc cold.ColdLoc, hint uint32) {
+	switch ent.TierState() {
+	case TierCold:
+		ent.SetColdLoc(uint64(loc))
+	case TierColdWithHotDelta:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			setHotHeadColdLoc(c, uint64(loc))
+		}
+	}
+}
+
+func (e *Engine) slotFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, hint uint32) uint64 {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			return hotHeadFirstUnflushedLSN(c)
+		}
+		return 0
+	case TierTombstone:
+		return sp.tombMetaLocked(slot).FirstUnflushedLSN
+	default:
+		return 0
+	}
+}
+
+func (e *Engine) setSlotFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			setHotHeadFirstUnflushedLSN(c, lsn)
+		}
+	case TierTombstone:
+		m := sp.tombMetaLocked(slot)
+		m.FirstUnflushedLSN = lsn
+		sp.setTombMetaLocked(slot, m)
+	}
+}
+
+func (e *Engine) slotLastMutLSNLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, hint uint32) uint64 {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			return hotHeadLastMutLSN(c)
+		}
+		return 0
+	case TierTombstone:
+		return sp.tombMetaLocked(slot).LastMutLSN
+	default:
+		return 0
+	}
+}
+
+func (e *Engine) slotInFlightLSNLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, hint uint32) uint64 {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			return hotHeadInFlightLSN(c)
+		}
+		return 0
+	case TierTombstone:
+		return sp.tombMetaLocked(slot).InFlightLSN
+	default:
+		return 0
+	}
+}
+
+func (e *Engine) slotLastTouchSecLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, hint uint32) uint32 {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			return hotHeadLastTouchSec(c)
+		}
+		return 0
+	case TierTombstone:
+		return sp.tombLastTouchSecLocked(slot)
+	default:
+		return 0
+	}
+}
+
+func (e *Engine) slotStateSizeLocked(ent *RunIndexEntry, hint uint32) uint32 {
+	if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+		return hotHeadStateSize(c)
+	}
+	return 0
+}
+
+func (e *Engine) slotColdBlockVerLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, hint uint32) uint32 {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			return hotHeadColdBlockVer(c)
+		}
+		return 0
+	case TierCold:
+		return sp.coldVerOverrideLocked(slot, ent)
+	case TierTombstone:
+		return sp.tombMetaLocked(slot).ColdBlockVer
+	default:
+		return 0
+	}
+}
+
+func (e *Engine) setSlotColdBlockVerLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, ver uint32, hint uint32) {
+	switch ent.TierState() {
+	case TierHot, TierColdWithHotDelta, TierFlushing:
+		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+			setHotHeadColdBlockVer(c, ver)
+		}
+	case TierCold:
+		sp.setColdVerOverrideLocked(slot, ent, ver)
+	case TierTombstone:
+		m := sp.tombMetaLocked(slot)
+		m.ColdBlockVer = ver
+		sp.setTombMetaLocked(slot, m)
 	}
 }
 
@@ -1421,7 +1575,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		reuseSlot = NilSlot
 		if existingSlot, existingEnt, found := sp.findLocked(bi, id); found {
 			if rc == nil && (e.commitWaitEnabled.Load() || e.commitTrackingEnabled.Load()) {
-				inFlight := sp.syncMeta[existingSlot].InFlightLSN
+				inFlight := e.slotInFlightLSNLocked(sp, existingSlot, existingEnt, hint)
 				if inFlight > e.committedLSN.Load() {
 					sp.mu.Unlock()
 					e.lifecycleMu.RUnlock(lockStripe)
@@ -1440,7 +1594,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 				}
 			}
 			if existingEnt.IsLive() {
-				if existingEnt.TierState == TierHot || (existingEnt.TierState == TierFlushing && existingEnt.ColdLoc == 0) {
+				if existingEnt.TierState() == TierHot || (existingEnt.TierState() == TierFlushing && e.slotColdLocLocked(existingEnt, hint) == 0) {
 					sec, err := e.buildStateSectionsForEntryLocked(existingEnt, hint)
 					sp.mu.Unlock()
 					if err != nil {
@@ -1458,9 +1612,10 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 				}
 				return sec, statestore.ErrAlreadyExists
 			}
-			if existingEnt.TierState == TierTombstone {
+			if existingEnt.TierState() == TierTombstone {
 				if rc == nil {
-					expired := curSec >= existingEnt.LastTouchSec && curSec-existingEnt.LastTouchSec >= e.index.tombstoneTTLSec
+					lastTouch := sp.tombLastTouchSecLocked(existingSlot)
+					expired := curSec >= lastTouch && curSec-lastTouch >= e.index.tombstoneTTLSec
 					if !expired || (e.userCanReclaimTomb != nil && !e.userCanReclaimTomb(existingSlot, existingEnt)) {
 						sp.mu.Unlock()
 						return statestore.RecordSections{TombstoneID: id}, statestore.ErrTombstoned
@@ -1485,8 +1640,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 	headH, headChunk, err := e.alloc.AllocClassHint(0, hint)
 	if err != nil {
 		if reuseSlot == NilSlot {
-			sp.entries[slot] = RunIndexEntry{NextSlot: sp.freeHead}
-			sp.freeHead = slot
+			sp.pushFreeSlotLocked(slot)
 		}
 		sp.mu.Unlock()
 		return statestore.RecordSections{}, err
@@ -1510,8 +1664,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		hdr.encode(headChunk)
 		freeRunChunks(e.alloc, headH, hint)
 		if reuseSlot == NilSlot {
-			sp.entries[slot] = RunIndexEntry{NextSlot: sp.freeHead}
-			sp.freeHead = slot
+			sp.pushFreeSlotLocked(slot)
 		}
 		sp.mu.Unlock()
 	}
@@ -1623,43 +1776,30 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		return statestore.RecordSections{}, ErrFenced
 	}
 
-	entry := RunIndexEntry{
-		RunID:          id,
-		HotHandle:      uint64(headH),
-		Generation:     newGen,
-		StateSize:      hdr.StateSize,
-		LastTouchSec:   nowSec,
-		MetadataSize:   clampUint32Cache(hdr.MetadataSize),
-		StepCount:      satUint16(hdr.StepCount),
-		ReqVersion:     clampInt16Cache(hdr.AuxVersion),
-		TierState:      TierHot,
-		Flags:          indexFlagsFromHeader(&hdr),
-		StartedAtDelta: startedAtDeltaSec(id, hdr.StartedAtMS, hdr.Flags&hdrFlagStartedAtSet != 0),
-	}
-	targetSlot := slot
+	entry := makeRunIndexEntry(id, uint64(headH), newGen, TierHot, hdr.InboxHandle != InvalidHandle)
+	firstLSN := walLSN
 	if reuseSlot != NilSlot {
-		sp.unlinkTombstoneLocked(reuseSlot)
-		ent := &sp.entries[reuseSlot]
-		nextSlot := ent.NextSlot
-		*ent = entry
-		ent.NextSlot = nextSlot
-		firstLSN := walLSN
-		if prev := sp.syncMeta[reuseSlot].FirstUnflushedLSN; prev > 0 && prev < walLSN &&
+		prevTM := sp.tombMetaLocked(reuseSlot)
+		if prev := prevTM.FirstUnflushedLSN; prev > 0 && prev < walLSN &&
 			e.commitTrackingEnabled.Load() &&
-			sp.syncMeta[reuseSlot].DeleteLSN > e.committedLSN.Load() &&
+			prevTM.DeleteLSN > e.committedLSN.Load() &&
 			(rc == nil || (rc.skipTombFlush && walLSN > e.committedLSN.Load())) {
 			firstLSN = prev
 		}
-		sp.syncMeta[reuseSlot] = SlotSyncMeta{FirstUnflushedLSN: firstLSN, LastMutLSN: walLSN}
-		targetSlot = reuseSlot
+		sp.unlinkTombstoneLocked(reuseSlot)
+		sp.clearTombMetaLocked(reuseSlot)
+		sp.clearColdVerOverrideLocked(reuseSlot, &sp.entries[reuseSlot])
+		ent := &sp.entries[reuseSlot]
+		nextSlot := ent.NextSlot()
+		entry.SetNextSlot(nextSlot)
+		*ent = entry
 	} else {
 		sp.insertNewLocked(bi, slot, entry)
-		if walLSN > 0 {
-			sp.syncMeta[slot].FirstUnflushedLSN = walLSN
-			sp.syncMeta[slot].LastMutLSN = walLSN
-		}
 	}
-	e.recordInFlightLSNLocked(rc, sp, targetSlot, walLSN)
+	setHotHeadLastTouchSec(headChunk, nowSec)
+	setHotHeadFirstUnflushedLSN(headChunk, firstLSN)
+	setHotHeadLastMutLSN(headChunk, walLSN)
+	setHotHeadInFlightLSN(headChunk, walLSN)
 	sp.liveCount.Store(sp.liveCount.Load() + 1)
 
 	// Release sprig.mu BEFORE waiting on WAL Fdatasync and constructing the
@@ -1816,7 +1956,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			sp.mu.Unlock()
 			break
 		}
-		if ent.TierState == TierFlushing {
+		if ent.TierState() == TierFlushing {
 			epoch := e.flushEpoch.Load()
 			sp.mu.Unlock()
 			e.waitFlushEpoch(epoch)
@@ -1832,8 +1972,8 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		// applyDecodedWALRecord before calling DeleteRecord; skip reading cold
 		// (or hot) metadata on replay/follower apply.
 		if rc == nil {
-			if ent.TierState == TierCold {
-				peekColdLoc := cold.ColdLoc(ent.ColdLoc)
+			if ent.TierState() == TierCold {
+				peekColdLoc := e.slotColdLocLocked(ent, hint)
 				sp.mu.Unlock()
 				peekInfo, pErr := e.extractIdemInfoFromCold(peekColdLoc)
 				if pErr != nil {
@@ -1855,13 +1995,13 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 					sp.mu.Unlock()
 					continue
 				}
-				if ent.TierState == TierFlushing {
+				if ent.TierState() == TierFlushing {
 					epoch := e.flushEpoch.Load()
 					sp.mu.Unlock()
 					e.waitFlushEpoch(epoch)
 					continue
 				}
-				if ent.TierState != TierCold || cold.ColdLoc(ent.ColdLoc) != peekColdLoc {
+				if ent.TierState() != TierCold || e.slotColdLocLocked(ent, hint) != peekColdLoc {
 					sp.mu.Unlock()
 					continue
 				}
@@ -1932,22 +2072,26 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			return ErrFenced
 		}
 
-		oldColdLoc = cold.ColdLoc(ent.ColdLoc)
-		coldDelVer = max(nextGen, sp.syncMeta[slot].coldBlockVer(), ent.Generation)
+		oldColdLoc = e.slotColdLocLocked(ent, hint)
+		prevFirstUnflushed := e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint)
+		prevLastMut := e.slotLastMutLSNLocked(sp, slot, ent, hint)
+		prevInFlight := e.slotInFlightLSNLocked(sp, slot, ent, hint)
+		coldDelVer = max(nextGen, e.slotColdBlockVerLocked(sp, slot, ent, hint), ent.Generation)
 		oldHandle = sp.markTombstoneWithGenLocked(slot, nowSec, nextGen)
 		gen = nextGen
-		ent.ColdLoc = 0
 		// FirstUnflushedLSN stays on the tombstone.  until DeleteLSN commits,
 		// the WAL from FirstUnflushedLSN is the only durable copy of the run's
 		// committed hot state, and a truncate of the Delete record needs it.
-		sp.syncMeta[slot].DeleteLSN = delLSN
-		if delLSN > sp.syncMeta[slot].LastMutLSN {
-			sp.syncMeta[slot].LastMutLSN = delLSN
-		}
-		e.recordInFlightLSNLocked(rc, sp, slot, delLSN)
+		sp.setTombMetaLocked(slot, tombSlotMeta{
+			LastTouchSec:      nowSec,
+			ColdBlockVer:      coldDelVer,
+			DeleteLSN:         delLSN,
+			FirstUnflushedLSN: prevFirstUnflushed,
+			LastMutLSN:        max(prevLastMut, delLSN),
+			InFlightLSN:       max(prevInFlight, delLSN),
+		})
 		if !oldColdLoc.IsZero() && e.cold != nil {
-			sp.syncMeta[slot].setColdTombState(coldTombPending)
-			sp.syncMeta[slot].setColdBlockVer(coldDelVer)
+			ent.SetColdTombState(coldTombPending)
 			e.recordUnpersistedColdDelete(id, delLSN, coldDelVer)
 			inFlightColdDel = true
 			e.inFlightColdDeletes.Add(1)
@@ -2009,9 +2153,9 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			} else {
 				e.markQueuedColdDelete(id, coldDelVer)
 				if sp, bi, ok := e.index.tryLockSprig(id); ok {
-					if slot, ent, found := sp.findLocked(bi, id); found && ent.TierState == TierTombstone &&
-						(sp.syncMeta[slot].DeleteLSN == delLSN || ent.Generation == gen) {
-						sp.syncMeta[slot].setColdTombState(coldTombRecorded)
+					if slot, ent, found := sp.findLocked(bi, id); found && ent.TierState() == TierTombstone &&
+						(sp.tombMetaLocked(slot).DeleteLSN == delLSN || ent.Generation == gen) {
+						ent.SetColdTombState(coldTombRecorded)
 					}
 					sp.mu.Unlock()
 				}
@@ -2022,9 +2166,9 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		default:
 			e.clearUnpersistedColdDelete(id, coldDelVer, delLSN)
 			if sp, bi, ok := e.index.tryLockSprig(id); ok {
-				if slot, ent, found := sp.findLocked(bi, id); found && ent.TierState == TierTombstone &&
-					(sp.syncMeta[slot].DeleteLSN == delLSN || ent.Generation == gen) {
-					sp.syncMeta[slot].setColdTombState(0)
+				if slot, ent, found := sp.findLocked(bi, id); found && ent.TierState() == TierTombstone &&
+					(sp.tombMetaLocked(slot).DeleteLSN == delLSN || ent.Generation == gen) {
+					ent.SetColdTombState(0)
 				}
 				sp.mu.Unlock()
 			}
@@ -2219,16 +2363,13 @@ func (e *Engine) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch state
 			hdr.MetaAuxHandle = newMetaAuxH
 		}
 	}
+	hdr.LastTouchSec = nowSec
 	hdr.encode(headChunk)
 
-	ent.ReqVersion = clampInt16Cache(hdr.AuxVersion)
-	ent.Flags = indexFlagsFromHeader(&hdr)
-	ent.StartedAtDelta = startedAtDeltaSec(id, hdr.StartedAtMS, hdr.Flags&hdrFlagStartedAtSet != 0)
 	bumpGeneration(ent)
-	ent.LastTouchSec = nowSec
 	if walLSN > 0 {
-		e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-		e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
 	return e.finishWAL(ctx, rc, walSA)
@@ -2286,14 +2427,13 @@ func (e *Engine) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int6
 	}
 
 	hdr.MetadataSize += delta
+	hdr.LastTouchSec = nowSec
 	hdr.encode(headChunk)
 
-	ent.MetadataSize = clampUint32Cache(hdr.MetadataSize)
 	bumpGeneration(ent)
-	ent.LastTouchSec = nowSec
 	if walLSN > 0 {
-		e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-		e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
 	return e.finishWAL(ctx, rc, walSA)
@@ -2543,20 +2683,16 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 		if metaSizeDelta > 0 {
 			hdr.MetadataSize += metaSizeDelta
 		}
+		hdr.LastTouchSec = nowSec
 		hdr.encode(headChunk)
 
-		ent.StateSize = hdr.StateSize
-		ent.StepCount = satUint16(hdr.StepCount)
-		ent.MetadataSize = clampUint32Cache(hdr.MetadataSize)
-		ent.PendingCount = satUint8(uint32(hdr.PendingCount))
 		if updateTags {
-			ent.Flags = indexFlagsFromHeader(&hdr)
+			ent.SetHasInbox(hdr.InboxHandle != InvalidHandle)
 		}
 		bumpGeneration(ent)
-		ent.LastTouchSec = nowSec
 		if walLSN > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-			e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 		}
 		hasPending := hdr.PendingCount > 0
 		sp.mu.Unlock()
@@ -2663,14 +2799,13 @@ func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string)
 		hdr.InlinePendingLen = 0
 		hdr.PendingCount = uint16(count)
 	}
+	hdr.LastTouchSec = nowSec
 	hdr.encode(headChunk)
 
-	ent.PendingCount = satUint8(uint32(count))
 	bumpGeneration(ent)
-	ent.LastTouchSec = nowSec
 	if walLSN > 0 {
-		e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-		e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
 	return e.finishWAL(ctx, rc, walSA)
@@ -2907,14 +3042,14 @@ func (e *Engine) migrateInternal(
 			return nil
 		}
 		isLive = true
-		if ent.TierState != TierCold {
+		if ent.TierState() != TierCold {
 			if cur, err := e.extractIdemInfoForEntryLocked(ent, hint); err == nil {
 				info = cur
 			}
 			sp.mu.RUnlock()
 			return nil
 		}
-		loc := cold.ColdLoc(ent.ColdLoc)
+		loc := e.slotColdLocLocked(ent, hint)
 		sp.mu.RUnlock()
 		cur, err := e.extractIdemInfoFromCold(loc)
 		if err != nil && !errors.Is(err, cold.ErrInvalidColdLoc) {
@@ -3221,7 +3356,7 @@ func (e *Engine) migrateInternal(
 			return abortBuild(ErrEngineClosed)
 		}
 		slot, ent, found := sp.findLocked(bi, id)
-		if found && ent.TierState == TierFlushing {
+		if found && ent.TierState() == TierFlushing {
 			epoch := e.flushEpoch.Load()
 			sp.mu.Unlock()
 			freeRunChunks(e.alloc, headH, hint)
@@ -3231,8 +3366,8 @@ func (e *Engine) migrateInternal(
 		if rc == nil {
 			changed := (found && ent.IsLive()) != isLive
 			if !changed && isLive {
-				if ent.TierState == TierCold {
-					changed = cold.ColdLoc(ent.ColdLoc) != peekedColdLoc
+				if ent.TierState() == TierCold {
+					changed = e.slotColdLocLocked(ent, hint) != peekedColdLoc
 				} else if cur, err := e.extractIdemInfoForEntryLocked(ent, hint); err == nil {
 					changed = !runIdemInfoKeysEqual(cur, info)
 				}
@@ -3272,10 +3407,13 @@ func (e *Engine) migrateInternal(
 				return abortBuild(ErrFenced)
 			}
 
-			if ent.IsLive() {
-				oldHandle = SlabHandle(ent.HotHandle)
-				oldColdLoc = cold.ColdLoc(ent.ColdLoc)
-				oldColdGen = sp.syncMeta[slot].coldBlockVer()
+			wasLive := ent.IsLive()
+			prevFirstUnflushed := e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint)
+			prevDeleteLSN := sp.tombMetaLocked(slot).DeleteLSN
+			if wasLive {
+				oldHandle = SlabHandle(ent.HotHandle())
+				oldColdLoc = e.slotColdLocLocked(ent, hint)
+				oldColdGen = e.slotColdBlockVerLocked(sp, slot, ent, hint)
 				if oldColdGen == 0 {
 					oldColdGen = ent.Generation
 				}
@@ -3284,32 +3422,28 @@ func (e *Engine) migrateInternal(
 					inFlightColdDel = true
 					e.inFlightColdDeletes.Add(1)
 				}
-			} else if ent.TierState == TierTombstone {
+			} else if ent.TierState() == TierTombstone {
 				sp.unlinkTombstoneLocked(slot)
 				sp.liveCount.Store(sp.liveCount.Load() + 1)
 			}
 			firstLSN := walLSN
-			if prev := sp.syncMeta[slot].FirstUnflushedLSN; prev > 0 && prev < walLSN &&
-				(ent.IsLive() || sp.syncMeta[slot].DeleteLSN > e.committedLSN.Load()) &&
+			if prevFirstUnflushed > 0 && prevFirstUnflushed < walLSN &&
+				(wasLive || prevDeleteLSN > e.committedLSN.Load()) &&
 				(rc == nil || rc.skipTombFlush && e.commitTrackingEnabled.Load() && walLSN > e.committedLSN.Load()) {
-				firstLSN = prev
+				firstLSN = prevFirstUnflushed
 			}
-			ent.HotHandle = uint64(headH)
-			ent.ColdLoc = 0
+			sp.clearTombMetaLocked(slot)
+			sp.clearColdVerOverrideLocked(slot, ent)
+			ent.SetHotHandle(uint64(headH))
 			ent.Generation = nextGen
 			oldGen = ent.Generation
-			ent.StateSize = hdr.StateSize
-			ent.LastTouchSec = nowSec
-			ent.MetadataSize = clampUint32Cache(hdr.MetadataSize)
-			ent.StepCount = satUint16(hdr.StepCount)
-			ent.ReqVersion = clampInt16Cache(hdr.AuxVersion)
-			ent.TierState = TierHot
-			ent.Flags = indexFlagsFromHeader(&hdr)
-			ent.DeferCount = satUint8(uint32(hdr.DeferCount))
-			ent.PendingCount = satUint8(uint32(hdr.PendingCount))
-			ent.StartedAtDelta = startedAtDeltaSec(id, hdr.StartedAtMS, hdr.Flags&hdrFlagStartedAtSet != 0)
-			sp.syncMeta[slot] = SlotSyncMeta{FirstUnflushedLSN: firstLSN, LastMutLSN: walLSN}
-			e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+			ent.SetTierState(TierHot)
+			ent.SetHasInbox(hdr.InboxHandle != InvalidHandle)
+			ent.SetColdTombState(0)
+			setHotHeadLastTouchSec(headChunk, nowSec)
+			setHotHeadFirstUnflushedLSN(headChunk, firstLSN)
+			setHotHeadLastMutLSN(headChunk, walLSN)
+			setHotHeadInFlightLSN(headChunk, walLSN)
 		} else {
 			newSlot, err := sp.allocSlotLocked(nowSec, e.index.tombstoneTTLSec)
 			if err != nil {
@@ -3326,47 +3460,29 @@ func (e *Engine) migrateInternal(
 				} else {
 					payload, encErr := encodeWALMigrateRun(nowMS, req, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
 					if encErr != nil {
-						sp.entries[newSlot] = RunIndexEntry{NextSlot: sp.freeHead}
-						sp.freeHead = newSlot
+						sp.pushFreeSlotLocked(newSlot)
 						sp.mu.Unlock()
 						return abortBuild(encErr)
 					}
 					walSA, err = e.stageWAL(rc, id, wal.RecMigrateRun, payload)
 					if err != nil {
-						sp.entries[newSlot] = RunIndexEntry{NextSlot: sp.freeHead}
-						sp.freeHead = newSlot
+						sp.pushFreeSlotLocked(newSlot)
 						sp.mu.Unlock()
 						return abortBuild(err)
 					}
 					walLSN = walSA.LSN()
 				}
 			} else if rc == nil && e.fenced.Load() {
-				sp.entries[newSlot] = RunIndexEntry{NextSlot: sp.freeHead}
-				sp.freeHead = newSlot
+				sp.pushFreeSlotLocked(newSlot)
 				sp.mu.Unlock()
 				return abortBuild(ErrFenced)
 			}
 
-			sp.insertNewLocked(bi, newSlot, RunIndexEntry{
-				RunID:          id,
-				HotHandle:      uint64(headH),
-				Generation:     nextGen,
-				StateSize:      hdr.StateSize,
-				LastTouchSec:   nowSec,
-				MetadataSize:   clampUint32Cache(hdr.MetadataSize),
-				StepCount:      satUint16(hdr.StepCount),
-				ReqVersion:     clampInt16Cache(hdr.AuxVersion),
-				TierState:      TierHot,
-				Flags:          indexFlagsFromHeader(&hdr),
-				DeferCount:     satUint8(uint32(hdr.DeferCount)),
-				PendingCount:   satUint8(uint32(hdr.PendingCount)),
-				StartedAtDelta: startedAtDeltaSec(id, hdr.StartedAtMS, hdr.Flags&hdrFlagStartedAtSet != 0),
-			})
-			if walLSN > 0 {
-				sp.syncMeta[newSlot].FirstUnflushedLSN = walLSN
-				sp.syncMeta[newSlot].LastMutLSN = walLSN
-				e.recordInFlightLSNLocked(rc, sp, newSlot, walLSN)
-			}
+			sp.insertNewLocked(bi, newSlot, makeRunIndexEntry(id, uint64(headH), nextGen, TierHot, hdr.InboxHandle != InvalidHandle))
+			setHotHeadLastTouchSec(headChunk, nowSec)
+			setHotHeadFirstUnflushedLSN(headChunk, walLSN)
+			setHotHeadLastMutLSN(headChunk, walLSN)
+			setHotHeadInFlightLSN(headChunk, walLSN)
 			sp.liveCount.Store(sp.liveCount.Load() + 1)
 		}
 		sp.mu.Unlock()
@@ -3377,8 +3493,8 @@ func (e *Engine) migrateInternal(
 	if waitErr == nil && rc == nil && walLSN > 0 {
 		if sp, bi, ok := e.index.tryLockSprig(id); ok {
 			if slot, ent, found := sp.findLocked(bi, id); found && ent.IsLive() {
-				if sm := &sp.syncMeta[slot]; sm.FirstUnflushedLSN > 0 && sm.FirstUnflushedLSN < walLSN {
-					sm.FirstUnflushedLSN = walLSN
+				if flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint); flsn > 0 && flsn < walLSN {
+					e.setSlotFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
 				}
 			}
 			sp.mu.Unlock()
@@ -3473,8 +3589,8 @@ func (e *Engine) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []stri
 			sp.mu.RUnlock()
 			return out, nil
 		}
-		tier := ent.TierState
-		coldLoc := cold.ColdLoc(ent.ColdLoc)
+		tier := ent.TierState()
+		coldLoc := e.slotColdLocLocked(ent, hint)
 		if tier == TierHot || (tier == TierFlushing && coldLoc.IsZero()) {
 			_, headChunk, err := e.hotHeadLocked(ent, hint)
 			if err != nil {
@@ -3566,8 +3682,8 @@ func (e *Engine) loadStateSectionsUnlocked(runID ulid.ULID, hint uint32) (states
 			sp.mu.RUnlock()
 			return statestore.RecordSections{}, statestore.ErrNotFound
 		}
-		tier := ent.TierState
-		coldLoc := cold.ColdLoc(ent.ColdLoc)
+		tier := ent.TierState()
+		coldLoc := e.slotColdLocLocked(ent, hint)
 		if tier == TierHot || (tier == TierFlushing && coldLoc.IsZero()) {
 			sec, err := e.buildStateSectionsForEntryLocked(ent, hint)
 			sp.mu.RUnlock()
@@ -3745,14 +3861,12 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.
 		freeChunkChain(e.alloc, hdr.DefersHandle, hint)
 		hdr.DefersHandle = newH
 		hdr.DeferCount = uint16(len(subs))
+		hdr.LastTouchSec = nowSec
 		hdr.encode(headChunk)
-		ent.DeferCount = satUint8(uint32(hdr.DeferCount))
-		ent.Flags = indexFlagsFromHeader(&hdr)
 		bumpGeneration(ent)
-		ent.LastTouchSec = nowSec
 		if walLSN > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-			e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 		}
 		sp.mu.Unlock()
 		if err := e.finishWAL(ctx, rc, walSA); err != nil {
@@ -3833,15 +3947,13 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.
 	if len(rec.Payload) > 0 {
 		hdr.DeferAggBytes += uint32(len(rec.Payload))
 	}
+	hdr.LastTouchSec = nowSec
 	hdr.encode(headChunk)
 
-	ent.DeferCount = satUint8(uint32(hdr.DeferCount))
-	ent.Flags = indexFlagsFromHeader(&hdr)
 	bumpGeneration(ent)
-	ent.LastTouchSec = nowSec
 	if walLSN > 0 {
-		e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-		e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
 	return e.finishWAL(ctx, rc, walSA)
@@ -3963,13 +4075,13 @@ func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key strin
 		}
 	}
 	hdr.DefersHandle = newH
+	hdr.LastTouchSec = nowSec
 	hdr.encode(headChunk)
 
 	bumpGeneration(ent)
-	ent.LastTouchSec = nowSec
 	if walLSN > 0 {
-		e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-		e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
 	return e.finishWAL(ctx, rc, walSA)
@@ -4190,10 +4302,10 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 				}
 				commitAll()
 				hdr.encode(headChunk)
-				e.syncIndexEntry(&hdr, ent, nowSec)
+				e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 				if walSA.LSN() > 0 {
-					e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-					e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+					e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+					e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 				}
 			}
 			sp.mu.Unlock()
@@ -4222,10 +4334,10 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 					}
 					commitAll()
 					hdr.encode(headChunk)
-					e.syncIndexEntry(&hdr, ent, nowSec)
+					e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 					if walSA.LSN() > 0 {
-						e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-						e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+						e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+						e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 					}
 				}
 				sp.mu.Unlock()
@@ -4281,10 +4393,10 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 					}
 					commitAll()
 					hdr.encode(headChunk)
-					e.syncIndexEntry(&hdr, ent, nowSec)
+					e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 					if walSA.LSN() > 0 {
-						e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-						e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+						e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+						e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 					}
 				}
 				sp.mu.Unlock()
@@ -4310,10 +4422,10 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 		commitAll()
 		prepPend.commit(e.alloc, headChunk, &hdr, hint)
 		hdr.encode(headChunk)
-		e.syncIndexEntry(&hdr, ent, nowSec)
+		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 		if walSA.LSN() > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-			e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+			e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 		}
 		hasPend := hdr.PendingCount > 0
 		sp.mu.Unlock()
@@ -4415,10 +4527,10 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 			}
 			prepPend.commit(e.alloc, headChunk, &hdr, hint)
 			hdr.encode(headChunk)
-			e.syncIndexEntry(&hdr, ent, nowSec)
+			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 			if walSA.LSN() > 0 {
-				e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-				e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+				e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 			}
 			hasPend := hdr.PendingCount > 0
 			sp.mu.Unlock()
@@ -4548,10 +4660,10 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 				hdr.InboxHandle = newInboxH
 				prepPend.commit(e.alloc, headChunk, &hdr, hint)
 				hdr.encode(headChunk)
-				e.syncIndexEntry(&hdr, ent, nowSec)
+				e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 				if walSA.LSN() > 0 {
-					e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-					e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+					e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+					e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 				}
 				hasPend := hdr.PendingCount > 0
 				sp.mu.Unlock()
@@ -4572,10 +4684,10 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 			freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 			hdr.InboxHandle = newInboxH
 			hdr.encode(headChunk)
-			e.syncIndexEntry(&hdr, ent, nowSec)
+			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 			if walSA.LSN() > 0 {
-				e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-				e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+				e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 			}
 			sp.mu.Unlock()
 			if err := e.finishWAL(ctx, rc, walSA); err != nil {
@@ -4617,10 +4729,10 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 			hdr.InboxHandle = newInboxH
 			prepPend.commit(e.alloc, headChunk, &hdr, hint)
 			hdr.encode(headChunk)
-			e.syncIndexEntry(&hdr, ent, nowSec)
+			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 			if walSA.LSN() > 0 {
-				e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-				e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+				e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 			}
 			hasPend := hdr.PendingCount > 0
 			sp.mu.Unlock()
@@ -4648,10 +4760,10 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 		freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 		hdr.InboxHandle = newInboxH
 		hdr.encode(headChunk)
-		e.syncIndexEntry(&hdr, ent, nowSec)
+		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 		if walSA.LSN() > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, walSA.LSN())
-			e.recordInFlightLSNLocked(rc, sp, slot, walSA.LSN())
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
+			e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 		}
 		sp.mu.Unlock()
 		if err := e.finishWAL(ctx, rc, walSA); err != nil {
@@ -4792,10 +4904,10 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 		}
 		prepPend.commit(e.alloc, headChunk, &hdr, hint)
 		hdr.encode(headChunk)
-		e.syncIndexEntry(&hdr, ent, nowSec)
+		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 		if walLSN > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-			e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 		}
 		hasPend := hdr.PendingCount > 0
 		sp.mu.Unlock()
@@ -4973,10 +5085,10 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing statest
 
 		if hasWait {
 			hdr.encode(headChunk)
-			e.syncIndexEntry(&hdr, ent, nowSec)
+			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 			if walLSN > 0 {
-				e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-				e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+				e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 			}
 			hp := hdr.PendingCount > 0
 			sp.mu.Unlock()
@@ -4991,10 +5103,10 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing statest
 		}
 
 		hdr.encode(headChunk)
-		e.syncIndexEntry(&hdr, ent, nowSec)
+		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 		if walLSN > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-			e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 		}
 		hp := hdr.PendingCount > 0
 		sp.mu.Unlock()
@@ -5025,7 +5137,7 @@ func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 		return ErrEngineClosed
 	}
 	_, entCheck, foundCheck := spCheck.findLocked(biCheck, id)
-	noOp := !foundCheck || !entCheck.IsLive() || (entCheck.TierState != TierFlushing && entCheck.Flags&FlagHasInbox == 0)
+	noOp := !foundCheck || !entCheck.IsLive() || (entCheck.TierState() != TierFlushing && !entCheck.HasInbox())
 	spCheck.mu.RUnlock()
 	if noOp {
 		return nil
@@ -5094,10 +5206,10 @@ func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 	freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 	hdr.InboxHandle = newInboxH
 	hdr.encode(headChunk)
-	e.syncIndexEntry(&hdr, ent, nowSec)
+	e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 	if walLSN > 0 {
-		e.recordFirstUnflushedLSNLocked(sp, slot, walLSN)
-		e.recordInFlightLSNLocked(rc, sp, slot, walLSN)
+		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
+		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
 	return e.finishWAL(ctx, rc, walSA)
@@ -5558,7 +5670,7 @@ func (e *Engine) buildStateSectionsForEntryLocked(ent *RunIndexEntry, hint uint3
 }
 
 func (e *Engine) extractIdemInfoForEntryLocked(ent *RunIndexEntry, hint uint32) (runIdemInfo, error) {
-	headH := SlabHandle(ent.HotHandle)
+	headH := SlabHandle(ent.HotHandle())
 	if headH == InvalidHandle {
 		return runIdemInfo{}, nil
 	}
@@ -5848,15 +5960,10 @@ func encodeMailboxCutValue(cut string) []byte {
 	return val
 }
 
-func (e *Engine) syncIndexEntry(hdr *hotRunHeader, ent *RunIndexEntry, nowSec uint32) {
-	ent.StateSize = hdr.StateSize
-	ent.StepCount = satUint16(hdr.StepCount)
-	ent.MetadataSize = clampUint32Cache(hdr.MetadataSize)
-	ent.DeferCount = satUint8(uint32(hdr.DeferCount))
-	ent.PendingCount = satUint8(uint32(hdr.PendingCount))
-	ent.Flags = indexFlagsFromHeader(hdr)
+func (e *Engine) syncIndexEntry(hdr *hotRunHeader, ent *RunIndexEntry, headChunk []byte, nowSec uint32) {
+	ent.SetHasInbox(hdr.InboxHandle != InvalidHandle)
 	bumpGeneration(ent)
-	ent.LastTouchSec = nowSec
+	setHotHeadLastTouchSec(headChunk, nowSec)
 }
 
 func bumpGeneration(ent *RunIndexEntry) {
@@ -5891,70 +5998,6 @@ func (e *Engine) nextGenAboveColdTombstones(rc *replayCtx, runID ulid.ULID, prev
 		}
 	}
 	return gen
-}
-
-func clampInt16Cache(v int64) uint16 {
-	if v < math.MinInt16 {
-		return 0x8000 // two's-complement int16(math.MinInt16)
-	}
-	if v > math.MaxInt16 {
-		return uint16(math.MaxInt16)
-	}
-	return uint16(int16(v))
-}
-
-func clampUint32Cache(v int64) uint32 {
-	if v <= 0 {
-		return 0
-	}
-	if v > math.MaxUint32 {
-		return math.MaxUint32
-	}
-	return uint32(v)
-}
-
-func indexFlagsFromHeader(hdr *hotRunHeader) uint8 {
-	f := hdr.UserFlags & (FlagUser0 | FlagUser1)
-	if hdr.Flags&hdrFlagStartedAtSet != 0 {
-		f |= FlagStartedAtSet
-	}
-	if hdr.DeferCount > 0 {
-		f |= FlagHasDefers
-	}
-	if hdr.InboxHandle != InvalidHandle {
-		f |= FlagHasInbox
-	}
-	return f
-}
-
-func startedAtDeltaSec(runID ulid.ULID, startedAtMS int64, set bool) uint32 {
-	if !set || startedAtMS <= 0 {
-		return 0
-	}
-	runSec := runID.Time() / 1000
-	startSec := uint64(startedAtMS / 1000)
-	if startSec <= runSec {
-		return 0
-	}
-	diff := startSec - runSec
-	if diff > math.MaxUint32 {
-		return math.MaxUint32
-	}
-	return uint32(diff)
-}
-
-func satUint16(v uint32) uint16 {
-	if v > math.MaxUint16 {
-		return math.MaxUint16
-	}
-	return uint16(v)
-}
-
-func satUint8(v uint32) uint8 {
-	if v > math.MaxUint8 {
-		return math.MaxUint8
-	}
-	return uint8(v)
 }
 
 func cloneMailboxWait(w statestore.MailboxWait) statestore.MailboxWait {

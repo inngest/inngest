@@ -140,8 +140,8 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 
 	// Assert NO persistent cold, tombstone, defrag, or WAL reclaim
 	// mutations occurred while fenced.
-	if ent, ok := eng.IndexLookup(hotID); !ok || ent.TierState != TierHot {
-		t.Fatalf("hotID flushed while fenced: ok=%v tier=%v, want TierHot", ok, ent.TierState)
+	if ent, ok := eng.IndexLookup(hotID); !ok || ent.TierState() != TierHot {
+		t.Fatalf("hotID flushed while fenced: ok=%v tier=%v, want TierHot", ok, ent.TierState())
 	}
 	if got := eng.cold.PendingTombstones(); got == 0 {
 		t.Fatalf("pending cold tombstones were flushed while fenced")
@@ -160,8 +160,8 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	eng.runMaintenanceOnce()
 	eng.tombFlushPass()
 
-	if ent, ok := eng.IndexLookup(hotID); !ok || ent.TierState != TierCold {
-		t.Fatalf("hotID should flush to cold after Unfence: ok=%v tier=%v", ok, ent.TierState)
+	if ent, ok := eng.IndexLookup(hotID); !ok || ent.TierState() != TierCold {
+		t.Fatalf("hotID should flush to cold after Unfence: ok=%v tier=%v", ok, ent.TierState())
 	}
 	if got := eng.cold.PendingTombstones(); got != 0 {
 		t.Fatalf("pending cold tombstones after Unfence = %d, want 0", got)
@@ -647,8 +647,8 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 		if got := engN.CommittedLSN(); got != 500 {
 			t.Fatalf("boot %d after maintenance: CommittedLSN() = %d, want 500", boot, got)
 		}
-		if ent, ok := engN.IndexLookup(runC); !ok || ent.TierState != TierHot {
-			t.Fatalf("boot %d: uncommitted runC must remain TierHot (ok=%v tier=%v)", boot, ok, ent.TierState)
+		if ent, ok := engN.IndexLookup(runC); !ok || ent.TierState() != TierHot {
+			t.Fatalf("boot %d: uncommitted runC must remain TierHot (ok=%v tier=%v)", boot, ok, ent.TierState())
 		}
 		if got := engN.coldMaxFlushedLSN.Load(); got > 500 {
 			t.Fatalf("boot %d: coldMaxFlushedLSN = %d > 500 (uncommitted state leaked to cold)", boot, got)

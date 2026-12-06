@@ -49,10 +49,10 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 		t.Fatalf("FlushRun(A): %v", err)
 	}
 	entA, found := eng.index.Lookup(idA)
-	if !found || entA.TierState != TierCold || entA.ColdLoc == 0 {
+	if !found || entA.TierState() != TierCold || entA.ColdLoc() == 0 {
 		t.Fatalf("expected run A TierCold with non-zero ColdLoc, got found=%v ent=%+v", found, entA)
 	}
-	coldLocA := cold.ColdLoc(entA.ColdLoc)
+	coldLocA := cold.ColdLoc(entA.ColdLoc())
 
 	// Create hot run B, a claim, and enough WAL traffic to seal WAL segments.
 	idB := makeFenceTestRunID(2)
@@ -150,7 +150,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	// Verify run B was NOT flushed into wiped block 1 (preventing ColdLoc ABA against run A's ColdLoc),
 	// no cold/aux files were written, and WAL segments were NOT reclaimed.
 	entB, found := eng.index.Lookup(idB)
-	if !found || entB.TierState != TierHot {
+	if !found || entB.TierState() != TierHot {
 		t.Fatalf("expected run B to stay TierHot while NeedsCatchup is latched, got found=%v ent=%+v (run A ColdLoc=%v)", found, entB, coldLocA)
 	}
 	coldNames, err = coldFS.List()
@@ -189,7 +189,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 		t.Fatalf("FlushRun(C) after reset: %v", err)
 	}
 	entC, found := eng.index.Lookup(idC)
-	if !found || entC.TierState != TierCold {
+	if !found || entC.TierState() != TierCold {
 		t.Fatalf("expected run C TierCold after reset, got found=%v ent=%+v", found, entC)
 	}
 }
@@ -240,10 +240,10 @@ func TestEngineCloseAndAbandonDoNotDeadlockDuringPacedDefrag(t *testing.T) {
 				}
 			}
 			entLive, found := eng.index.Lookup(ids[0])
-			if !found || entLive.ColdLoc == 0 {
+			if !found || entLive.ColdLoc() == 0 {
 				t.Fatalf("expected live cold run, got found=%v ent=%+v", found, entLive)
 			}
-			targetBlockID := cold.ColdLoc(entLive.ColdLoc).BlockID()
+			targetBlockID := cold.ColdLoc(entLive.ColdLoc()).BlockID()
 
 			if err := eng.SealActiveColdBlock(); err != nil {
 				t.Fatalf("SealActiveColdBlock: %v", err)
@@ -534,8 +534,8 @@ func TestCreateRecordReuseTombstonePreservesFirstUnflushedLSNOnUncommittedReplay
 	slot, ent, found := sp.findLocked(bi, id1)
 	var firstUnflushed, lastMut uint64
 	if found {
-		firstUnflushed = sp.syncMeta[slot].FirstUnflushedLSN
-		lastMut = sp.syncMeta[slot].LastMutLSN
+		firstUnflushed = eng2.slotFirstUnflushedLSNLocked(sp, slot, ent, 0)
+		lastMut = eng2.slotLastMutLSNLocked(sp, slot, ent, 0)
 	}
 	sp.mu.RUnlock()
 	if !found || !ent.IsLive() {

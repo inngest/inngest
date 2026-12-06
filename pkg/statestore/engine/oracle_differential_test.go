@@ -425,7 +425,7 @@ func (h *oracleEngineHarness) opDelete() {
 	}
 	tier := TierEmpty
 	if ent, ok := h.eng.index.Lookup(id); ok {
-		tier = ent.TierState
+		tier = ent.TierState()
 	}
 	h.beginOp()
 	err := engDelete(h.ctx, h.eng, id)

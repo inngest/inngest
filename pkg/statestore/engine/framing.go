@@ -16,8 +16,17 @@ import (
 const (
 	hotRunHeaderMagic   uint32 = 0x52554E48 // "RUNH"
 	hotRunHeaderVersion uint16 = 3
-	hotRunHeaderSize           = 192
-	headChunkInlineCap         = (4 << 10) - hotRunHeaderSize // 3904 bytes
+	hotRunHeaderSize           = 256
+	headChunkInlineCap         = (4 << 10) - hotRunHeaderSize // 3840 bytes
+
+	// Fixed byte offsets into hotRunHeader for zero-decode headChunk access.
+	hotHdrOffStateSize         = 60
+	hotHdrOffColdLoc           = 184
+	hotHdrOffFirstUnflushedLSN = 192
+	hotHdrOffLastMutLSN        = 200
+	hotHdrOffInFlightLSN       = 208
+	hotHdrOffLastTouchSec      = 216
+	hotHdrOffColdBlockVer      = 220
 
 	// inlineMaxSteps caps how many framed steps may reside inline inside a
 	// run's 4 KB HeadChunk before promoting to external StepHead/StepDir/Stack
@@ -84,48 +93,54 @@ var (
 	ErrCorruptFrame = errors.New("engine: corrupt step frame CRC32C")
 )
 
-// hotRunHeader is the fixed 192-byte (3 cache lines) binary header stored at
+// hotRunHeader is the fixed 256-byte (4 cache lines) binary header stored at
 // offset 0 of every record's 4 KB HeadChunk.
 //
-// Inline HeadChunk layout (4,096 bytes total, 3,904 bytes after header):
+// Inline HeadChunk layout (4,096 bytes total, 3,840 bytes after header):
 //
-//	[0 .. 192)                            hotRunHeader
-//	[192 .. 192+InlineMetaAuxLen)         inline MetaAux (when MetaAuxHandle == 0)
+//	[0 .. 256)                            hotRunHeader
+//	[256 .. 256+InlineMetaAuxLen)         inline MetaAux (when MetaAuxHandle == 0)
 //	[metaEnd .. metaEnd+InlineEventsLen)  inline Events  (when EventsHandle == 0)
 //	[eventsEnd .. +InlineStepsLen)        inline framed items growing forward (when StepHead/Dir/Stack == 0)
 //	[4096-InlinePendingLen .. 4096)       inline Pending set anchored at tail (when PendingHandle == 0)
 type hotRunHeader struct {
-	Flags            uint16
-	UserFlags        uint8
-	RunID            ulid.ULID
-	AuxVersion       int64
-	MetadataSize     int64
-	StartedAtMS      int64
-	EventSize        uint32
-	StateSize        uint32
-	StepCount        uint32
-	DeferAggBytes    uint32
-	StepTailOffset   uint32
-	StepDirCap       uint32 // derived from StepDirHandle.Size() / stepDirSlotSize on decode
-	StepDirCount     uint32
-	StackCount       uint32
-	DeferCount       uint16
-	PendingCount     uint16
-	InlineMetaAuxLen uint16
-	InlineEventsLen  uint16
-	InlineStepsLen   uint16
-	InlinePendingLen uint16
-	MetaAuxHandle    SlabHandle
-	EventsHandle     SlabHandle
-	StepInputsHandle SlabHandle
-	StepHeadHandle   SlabHandle
-	StepTailHandle   SlabHandle
-	StepDirHandle    SlabHandle
-	StackHeadHandle  SlabHandle
-	StackTailHandle  SlabHandle
-	PendingHandle    SlabHandle
-	DefersHandle     SlabHandle
-	InboxHandle      SlabHandle
+	Flags             uint16
+	UserFlags         uint8
+	RunID             ulid.ULID
+	AuxVersion        int64
+	MetadataSize      int64
+	StartedAtMS       int64
+	EventSize         uint32
+	StateSize         uint32
+	StepCount         uint32
+	DeferAggBytes     uint32
+	StepTailOffset    uint32
+	StepDirCap        uint32 // derived from StepDirHandle.Size() / stepDirSlotSize on decode
+	StepDirCount      uint32
+	StackCount        uint32
+	DeferCount        uint16
+	PendingCount      uint16
+	InlineMetaAuxLen  uint16
+	InlineEventsLen   uint16
+	InlineStepsLen    uint16
+	InlinePendingLen  uint16
+	MetaAuxHandle     SlabHandle
+	EventsHandle      SlabHandle
+	StepInputsHandle  SlabHandle
+	StepHeadHandle    SlabHandle
+	StepTailHandle    SlabHandle
+	StepDirHandle     SlabHandle
+	StackHeadHandle   SlabHandle
+	StackTailHandle   SlabHandle
+	PendingHandle     SlabHandle
+	DefersHandle      SlabHandle
+	InboxHandle       SlabHandle
+	ColdLoc           uint64
+	FirstUnflushedLSN uint64
+	LastMutLSN        uint64
+	InFlightLSN       uint64
+	LastTouchSec      uint32
+	ColdBlockVer      uint32
 }
 
 func (h *hotRunHeader) inlineStepsStart() int {
@@ -181,7 +196,13 @@ func (h *hotRunHeader) encode(dst []byte) {
 	le.PutUint64(dst[160:168], uint64(h.PendingHandle))
 	le.PutUint64(dst[168:176], uint64(h.DefersHandle))
 	le.PutUint64(dst[176:184], uint64(h.InboxHandle))
-	clear(dst[184:192])
+	le.PutUint64(dst[184:192], h.ColdLoc)
+	le.PutUint64(dst[192:200], h.FirstUnflushedLSN)
+	le.PutUint64(dst[200:208], h.LastMutLSN)
+	le.PutUint64(dst[208:216], h.InFlightLSN)
+	le.PutUint32(dst[216:220], h.LastTouchSec)
+	le.PutUint32(dst[220:224], h.ColdBlockVer)
+	clear(dst[224:256])
 }
 
 func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
@@ -226,6 +247,12 @@ func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
 	h.PendingHandle = SlabHandle(le.Uint64(src[160:168]))
 	h.DefersHandle = SlabHandle(le.Uint64(src[168:176]))
 	h.InboxHandle = SlabHandle(le.Uint64(src[176:184]))
+	h.ColdLoc = le.Uint64(src[184:192])
+	h.FirstUnflushedLSN = le.Uint64(src[192:200])
+	h.LastMutLSN = le.Uint64(src[200:208])
+	h.InFlightLSN = le.Uint64(src[208:216])
+	h.LastTouchSec = le.Uint32(src[216:220])
+	h.ColdBlockVer = le.Uint32(src[220:224])
 
 	if h.StepDirHandle != InvalidHandle {
 		sz := h.StepDirHandle.Size()
@@ -247,6 +274,99 @@ func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
 		return hotRunHeader{}, ErrCorruptFrame
 	}
 	return h, nil
+}
+
+// Fast zero-decode helpers operating directly on a HeadChunk byte slice.
+
+func hotHeadStateSize(headChunk []byte) uint32 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(headChunk[hotHdrOffStateSize : hotHdrOffStateSize+4])
+}
+
+func hotHeadColdLoc(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffColdLoc : hotHdrOffColdLoc+8])
+}
+
+func setHotHeadColdLoc(headChunk []byte, loc uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffColdLoc:hotHdrOffColdLoc+8], loc)
+}
+
+func hotHeadFirstUnflushedLSN(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffFirstUnflushedLSN : hotHdrOffFirstUnflushedLSN+8])
+}
+
+func setHotHeadFirstUnflushedLSN(headChunk []byte, lsn uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffFirstUnflushedLSN:hotHdrOffFirstUnflushedLSN+8], lsn)
+}
+
+func hotHeadLastMutLSN(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffLastMutLSN : hotHdrOffLastMutLSN+8])
+}
+
+func setHotHeadLastMutLSN(headChunk []byte, lsn uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffLastMutLSN:hotHdrOffLastMutLSN+8], lsn)
+}
+
+func hotHeadInFlightLSN(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffInFlightLSN : hotHdrOffInFlightLSN+8])
+}
+
+func setHotHeadInFlightLSN(headChunk []byte, lsn uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffInFlightLSN:hotHdrOffInFlightLSN+8], lsn)
+}
+
+func hotHeadLastTouchSec(headChunk []byte) uint32 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(headChunk[hotHdrOffLastTouchSec : hotHdrOffLastTouchSec+4])
+}
+
+func setHotHeadLastTouchSec(headChunk []byte, sec uint32) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint32(headChunk[hotHdrOffLastTouchSec:hotHdrOffLastTouchSec+4], sec)
+}
+
+func hotHeadColdBlockVer(headChunk []byte) uint32 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(headChunk[hotHdrOffColdBlockVer : hotHdrOffColdBlockVer+4])
+}
+
+func setHotHeadColdBlockVer(headChunk []byte, ver uint32) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint32(headChunk[hotHdrOffColdBlockVer:hotHdrOffColdBlockVer+4], ver)
 }
 
 // --- Blob Chain helpers (arbitrary-size off-heap byte buffers) ---

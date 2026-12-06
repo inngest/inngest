@@ -349,7 +349,8 @@ func (e *Engine) waitSlotCommitted(ctx context.Context, hint uint32, sp *indexSp
 	if !found || (!e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load()) {
 		return false, nil
 	}
-	inFlight := sp.syncMeta[slot].InFlightLSN
+	ent := &sp.entries[slot]
+	inFlight := e.slotInFlightLSNLocked(sp, slot, ent, hint)
 	if inFlight <= e.committedLSN.Load() {
 		return false, nil
 	}
@@ -383,7 +384,8 @@ func (e *Engine) waitMutSlotCommitted(ctx context.Context, rc *replayCtx, hint u
 	if !e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load() {
 		return false, nil
 	}
-	inFlight := sp.syncMeta[slot].InFlightLSN
+	ent := &sp.entries[slot]
+	inFlight := e.slotInFlightLSNLocked(sp, slot, ent, hint)
 	if inFlight <= e.committedLSN.Load() {
 		return false, nil
 	}
@@ -1643,14 +1645,19 @@ func (e *Engine) applyDecodedWALRecord(
 		if !e.closed.Load() {
 			if sp, bi, ok := e.index.tryLockSprig(dec.ID); ok {
 				slot, ent, found := sp.findLocked(bi, dec.ID)
-				if !found || ent.TierState == TierTombstone {
+				if !found || ent.TierState() == TierTombstone {
 					delSec := uint32(max(dec.NowMS/1000, 0))
 					if found {
-						sp.syncMeta[slot].DeleteLSN = rec.LSN
+						tm := sp.tombMetaLocked(slot)
+						tm.DeleteLSN = rec.LSN
+						tm.LastTouchSec = delSec
+						if rec.LSN > tm.LastMutLSN {
+							tm.LastMutLSN = rec.LSN
+						}
+						sp.setTombMetaLocked(slot, tm)
 						if dec.Generation > ent.Generation {
 							ent.Generation = dec.Generation
 						}
-						ent.LastTouchSec = delSec
 						sp.repositionTombstoneLocked(slot)
 					} else {
 						sp.earlyTombEvicted.Store(true)
@@ -1874,14 +1881,15 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 			}
 			for slot := 0; slot < limit; slot++ {
 				ent := &sp.entries[slot]
-				if ent.TierState != TierHot && ent.TierState != TierColdWithHotDelta {
+				tier := ent.TierState()
+				if tier != TierHot && tier != TierColdWithHotDelta {
 					continue
 				}
-				flsn := sp.syncMeta[slot].FirstUnflushedLSN
+				flsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i))
 				if flsn > snapLSN {
 					continue
 				}
-				sz := int64(ent.StateSize)
+				sz := int64(e.slotStateSizeLocked(ent, uint32(i)))
 				if sz < cold.PageSize {
 					sz = cold.PageSize
 				}
@@ -1977,16 +1985,23 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 				}
 				for slot := 0; slot < limit; slot++ {
 					ent := &sp.entries[slot]
-					flsn := sp.syncMeta[slot].FirstUnflushedLSN
+					tier := ent.TierState()
+					if tier == TierEmpty || tier == TierCold {
+						continue
+					}
+					flsn := e.slotFirstUnflushedLSNLocked(sp, uint32(slot), ent, uint32(i))
 					if flsn == 0 || flsn > snapLSN {
 						continue
 					}
-					switch ent.TierState {
+					switch tier {
 					case TierFlushing:
 						hasFlushing = true
 					case TierHot, TierColdWithHotDelta:
 						if trackCommit {
-							needLSN := max(sp.syncMeta[slot].LastMutLSN, sp.syncMeta[slot].InFlightLSN)
+							needLSN := max(
+								e.slotLastMutLSNLocked(sp, uint32(slot), ent, uint32(i)),
+								e.slotInFlightLSNLocked(sp, uint32(slot), ent, uint32(i)),
+							)
 							if needLSN > committed {
 								if needLSN > waitForCommitLSN {
 									waitForCommitLSN = needLSN
@@ -1999,7 +2014,7 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 						// the run's committed hot state is not in cold.  a
 						// truncate of the Delete brings it back, so the
 						// snapshot waits until the Delete commits.
-						if delLSN := sp.syncMeta[slot].DeleteLSN; trackCommit && delLSN > committed && delLSN > waitForCommitLSN {
+						if delLSN := sp.tombMetaLocked(uint32(slot)).DeleteLSN; trackCommit && delLSN > committed && delLSN > waitForCommitLSN {
 							waitForCommitLSN = delLSN
 						}
 					}
@@ -2019,15 +2034,19 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 				// wait for their in-flight LSNs to commit before retrying.
 				committedNow := e.committedLSN.Load()
 				for _, rid := range retryIDs {
+					hint := uint32(e.index.SprigFor(rid))
 					sp, bi, ok := e.index.tryRLockSprig(rid)
 					if !ok {
 						return ErrEngineClosed
 					}
 					slot, ent, found := sp.findLocked(bi, rid)
-					if found && (ent.TierState == TierHot || ent.TierState == TierColdWithHotDelta) {
-						flsn := sp.syncMeta[slot].FirstUnflushedLSN
+					if found && (ent.TierState() == TierHot || ent.TierState() == TierColdWithHotDelta) {
+						flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint)
 						if flsn > 0 && flsn <= snapLSN {
-							needLSN := max(sp.syncMeta[slot].LastMutLSN, sp.syncMeta[slot].InFlightLSN)
+							needLSN := max(
+								e.slotLastMutLSNLocked(sp, slot, ent, hint),
+								e.slotInFlightLSNLocked(sp, slot, ent, hint),
+							)
 							if needLSN > committedNow && needLSN > waitForCommitLSN {
 								waitForCommitLSN = needLSN
 							}
@@ -2097,9 +2116,9 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 				}
 				for slot := 0; slot < limit; slot++ {
 					ent := &sp.entries[slot]
-					if ent.TierState == TierTombstone &&
-						sp.syncMeta[slot].coldTombState() == coldTombPending &&
-						sp.syncMeta[slot].DeleteLSN <= snapLSN {
+					if ent.TierState() == TierTombstone &&
+						ent.ColdTombState() == coldTombPending &&
+						sp.tombMetaLocked(uint32(slot)).DeleteLSN <= snapLSN {
 						hasPendingColdDel = true
 						break
 					}
@@ -2761,10 +2780,11 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 			}
 			for slot := 0; slot < limit; slot++ {
 				ent := &sp.entries[slot]
-				if ent.TierState != TierHot && ent.TierState != TierColdWithHotDelta {
+				tier := ent.TierState()
+				if tier != TierHot && tier != TierColdWithHotDelta {
 					continue
 				}
-				sz := int64(ent.StateSize)
+				sz := int64(e.slotStateSizeLocked(ent, uint32(i)))
 				if sz < cold.PageSize {
 					sz = cold.PageSize
 				}
@@ -2849,8 +2869,8 @@ func (e *Engine) LoadSections(ctx context.Context, id ulid.ULID, mask statestore
 		}
 
 		runLSN := e.CommittedLSN()
-		tier := ent.TierState
-		coldLoc := cold.ColdLoc(ent.ColdLoc)
+		tier := ent.TierState()
+		coldLoc := e.slotColdLocLocked(ent, hint)
 
 		// Pure hot record (or first-time flushing record with no cold base yet).
 		if tier == TierHot || (tier == TierFlushing && coldLoc.IsZero()) {

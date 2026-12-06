@@ -284,7 +284,7 @@ func TestUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 			}
 			sp, bi, _ := m.eng.index.tryRLockSprig(id)
 			_, ent, found := sp.findLocked(bi, id)
-			loc := cold.ColdLoc(ent.ColdLoc)
+			loc := cold.ColdLoc(ent.ColdLoc())
 			sp.mu.RUnlock()
 			blockID, _, _, isManifest, _ := cold.DecodeColdLoc(loc)
 			if !found || !isManifest {

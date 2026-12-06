@@ -269,8 +269,8 @@ func deleteDuringColdRead(t *testing.T, m *markerTestEngine, g *coldReadGateFS, 
 	if err := m.eng.FlushRun(cs.ID); err != nil {
 		t.Fatalf("FlushRun: %v", err)
 	}
-	if ent, ok := m.eng.IndexLookup(cs.ID); !ok || ent.TierState != TierCold {
-		t.Fatalf("run tier = %d found=%v, want TierCold", ent.TierState, ok)
+	if ent, ok := m.eng.IndexLookup(cs.ID); !ok || ent.TierState() != TierCold {
+		t.Fatalf("run tier = %d found=%v, want TierCold", ent.TierState(), ok)
 	}
 	term, committed, _, hash = m.eng.WALState()
 
