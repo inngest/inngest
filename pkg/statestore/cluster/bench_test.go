@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,8 +17,11 @@ import (
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -485,4 +490,334 @@ func BenchmarkCluster2NodeTCPMixedWorkload(b *testing.B) {
 	elapsed := time.Since(startAll)
 	b.StopTimer()
 	reportBenchMetrics(b, samples, int64(len(samples)), elapsed)
+}
+
+func benchCreateStateWithEvent(id statev2.ID, eventPayload json.RawMessage) statev2.CreateState {
+	cfg := statev2.Config{
+		FunctionVersion: 1,
+		RequestVersion:  2,
+		StartedAt:       time.UnixMilli(int64(id.RunID.Time())).UTC(),
+	}
+	statev2.InitConfig(&cfg)
+	return statev2.CreateState{
+		Metadata: statev2.Metadata{
+			ID:     id,
+			Config: cfg,
+		},
+		Events: []json.RawMessage{eventPayload},
+	}
+}
+
+// BenchmarkCluster2NodeTCPQueueMix mirrors BenchmarkCluster2NodeTCPHotWrite with
+// a 4-replicated-writes-per-job queue lifecycle (Enqueue ~1.2 KiB payload,
+// ClaimWork ~192 B, ConfirmLease ~64 B, AckLease/Delete) over a real 2-node
+// loopback TCP cluster (RF=2, OS WAL with T_wal=2ms) to establish the Stage 5
+// replicated commit ceiling, logical jobs/s, and p99 latency baseline.
+func BenchmarkCluster2NodeTCPQueueMix(b *testing.B) {
+	// ~1.2 KiB job payload (matching prod ~1,321 B/item proxy).
+	enqueueEvent := json.RawMessage(fmt.Sprintf(`{"name":"queue/job","data":{"blob":%q}}`, strings.Repeat("a", 1120)))
+	claimPayload := []byte(fmt.Sprintf(`{"lease":"claim","owner":"exec-1","pad":%q}`, strings.Repeat("c", 144)))
+	confirmPayload := []byte(`{"lease":"confirm","provisional":false,"ok":true}`)
+
+	runCase := func(b *testing.B, parallelism int, singleShard bool) {
+		bc := newBench2NodeTCPCluster(b)
+		defer func() {
+			b.StopTimer()
+			bc.close()
+		}()
+		ctx := context.Background()
+
+		var targetShardID uint32
+		if singleShard {
+			tbl := bc.client.Table()
+			for _, sr := range tbl.Shards {
+				if sr.Kind == cluster.ShardKindRun {
+					targetShardID = sr.ShardID
+					break
+				}
+			}
+		}
+
+		var (
+			mu      sync.Mutex
+			samples = make([]int64, 0, b.N*4)
+			seq     atomic.Uint64
+		)
+
+		nextID := func() statev2.ID {
+			if !singleShard {
+				s := seq.Add(1)
+				return benchRunID(uint64(time.Now().UnixMilli()), s)
+			}
+			tbl := bc.client.Table()
+			nowMS := uint64(time.Now().UnixMilli())
+			for {
+				s := seq.Add(1)
+				id := benchRunID(nowMS, s)
+				if sr, _, ok := tbl.RouteRun(id.RunID); ok && sr.ShardID == targetShardID {
+					return id
+				}
+			}
+		}
+
+		if parallelism > 0 {
+			b.SetParallelism(parallelism)
+		}
+		b.ResetTimer()
+		startAll := time.Now()
+		b.RunParallel(func(pb *testing.PB) {
+			local := make([]int64, 0, 1024)
+			for pb.Next() {
+				id := nextID()
+
+				// 1. Enqueue (~1.2 KiB payload)
+				t0 := time.Now()
+				if _, err := extCreate(ctx, bc.client, benchCreateStateWithEvent(id, enqueueEvent)); err != nil {
+					b.Errorf("Create (Enqueue): %v", err)
+					return
+				}
+				local = append(local, time.Since(t0).Nanoseconds())
+
+				// 2. ClaimWork (~192 B lease record)
+				t1 := time.Now()
+				if _, err := extSvc(bc.client).SaveStep(ctx, id, "claim", claimPayload); err != nil {
+					b.Errorf("SaveStep (Claim): %v", err)
+					return
+				}
+				local = append(local, time.Since(t1).Nanoseconds())
+
+				// 3. ConfirmLease (~64 B)
+				t2 := time.Now()
+				if _, err := extSvc(bc.client).SaveStep(ctx, id, "confirm", confirmPayload); err != nil {
+					b.Errorf("SaveStep (Confirm): %v", err)
+					return
+				}
+				local = append(local, time.Since(t2).Nanoseconds())
+
+				// 4. AckLease (Delete)
+				t3 := time.Now()
+				if err := extSvc(bc.client).Delete(ctx, id); err != nil {
+					b.Errorf("Delete (Ack): %v", err)
+					return
+				}
+				local = append(local, time.Since(t3).Nanoseconds())
+			}
+			mu.Lock()
+			samples = append(samples, local...)
+			mu.Unlock()
+		})
+		elapsed := time.Since(startAll)
+		b.StopTimer()
+		reportBenchMetrics(b, samples, int64(len(samples)), elapsed)
+		if elapsed > 0 && len(samples) > 0 {
+			b.ReportMetric(float64(len(samples))/4.0/elapsed.Seconds(), "jobs/s")
+		}
+	}
+
+	b.Run("16Shards_P16", func(b *testing.B) { runCase(b, 1, false) })
+	b.Run("16Shards_P128", func(b *testing.B) { runCase(b, 8, false) })
+	b.Run("1Shard_P128", func(b *testing.B) { runCase(b, 8, true) })
+	b.Run("1Shard_P512", func(b *testing.B) { runCase(b, 32, true) })
+}
+
+// BenchmarkQueueFlushForSnapshotLockedCut measures the Stage 5 D9 FlushForSnapshot
+// locked-cut cost on real OS disk + WAL under continuous concurrent queue load:
+//   - ClusterMode_PersistCommit: AutoPersist=false, measuring wal.PersistCommittedLSN
+//     (the exact wal.ckpt fsync behind WAL-wide ckptMu that D9 holds coldGateMu+cmu
+//     across when the yield loop cannot converge under continuous writes) and
+//     observing how often the unlocked FlushAndCheckpoint yield loop gives up.
+//   - AutoPersist_Checkpoint: AutoPersist=true, measuring full FlushAndCheckpoint
+//     (0x13 SyncIO checkpoint) latency and foreground latency under continuous load.
+func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
+	run := func(b *testing.B, autoPersist bool) {
+		ctx := context.Background()
+		dir := b.TempDir()
+		clk := sys.NewRealClock()
+
+		walFS, err := sys.NewOSFileStore(filepath.Join(dir, "wal"))
+		if err != nil {
+			b.Fatalf("NewOSFileStore(wal): %v", err)
+		}
+		w, err := wal.Open(walFS, wal.WithPerShardLSN(true), wal.WithClock(clk), wal.WithLZ4(true))
+		if err != nil {
+			b.Fatalf("wal.Open: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		coldFS, err := sys.NewOSFileStore(filepath.Join(dir, "cold"))
+		if err != nil {
+			b.Fatalf("NewOSFileStore(cold): %v", err)
+		}
+		cold, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+		if err != nil {
+			b.Fatalf("coldqueue.Open: %v", err)
+		}
+		defer func() { _ = cold.Close() }()
+
+		const shardID uint32 = 1
+		sh, err := stqueue.OpenShard(ctx, stqueue.ShardOptions{
+			ShardID:          shardID,
+			VShard:           coldqueue.VShardID(shardID),
+			WAL:              w,
+			Cold:             cold,
+			Clock:            clk,
+			AutoPersist:      autoPersist,
+			AutoPersistInWAL: autoPersist,
+			MaxKHot:          64,
+			MinKHot:          32,
+		})
+		if err != nil {
+			b.Fatalf("OpenShard: %v", err)
+		}
+		defer func() { _ = sh.Close() }()
+
+		payload := []byte(strings.Repeat("q", 1200))
+		stopCh := make(chan struct{})
+		var (
+			fgMu      sync.Mutex
+			fgSamples []int64
+			wg        sync.WaitGroup
+			errOnce   sync.Once
+			workerErr error
+		)
+
+		// 4 continuous foreground writers generating sustained WAL + Table traffic.
+		for workerIdx := range 4 {
+			wIdx := workerIdx
+			var ptr stqueue.PointerKey
+			ptr.Scope.L1[0] = 1
+			ptr.Scope.L4[0] = byte(wIdx + 1)
+			ptr.BucketID = uint64(wIdx + 1)
+			ptr.KeyHash = uint64(wIdx + 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				local := make([]int64, 0, 2048)
+				tbl := sh.Table()
+				for seq := uint64(1); ; seq++ {
+					select {
+					case <-stopCh:
+						fgMu.Lock()
+						fgSamples = append(fgSamples, local...)
+						fgMu.Unlock()
+						return
+					default:
+					}
+					var gid [16]byte
+					binary.BigEndian.PutUint64(gid[8:], uint64(wIdx)*1_000_000+seq)
+					t0 := time.Now()
+					if _, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+						Pointer: ptr,
+						GroupID: gid,
+						ItemID:  []byte(fmt.Sprintf("w%d-%d", wIdx, seq)),
+						AtMS:    clk.NowMS(),
+						Payload: payload,
+					}); err != nil {
+						errOnce.Do(func() { workerErr = err })
+						return
+					}
+					local = append(local, time.Since(t0).Nanoseconds())
+
+					if seq%4 == 0 {
+						t1 := time.Now()
+						cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+							Pointer:    ptr,
+							MaxItems:   4,
+							LeaseTTLMS: 30_000,
+						})
+						if err != nil {
+							errOnce.Do(func() { workerErr = err })
+							return
+						}
+						local = append(local, time.Since(t1).Nanoseconds())
+						for _, it := range cl.Items {
+							t2 := time.Now()
+							if err := tbl.AckLease(ctx, stqueue.AckLeaseReq{
+								ItemIDHash: it.ItemIDHash,
+								LeaseToken: it.LeaseToken,
+							}); err != nil {
+								errOnce.Do(func() { workerErr = err })
+								return
+							}
+							local = append(local, time.Since(t2).Nanoseconds())
+						}
+					}
+				}
+			}()
+		}
+
+		// Let continuous traffic warm up before timing persists + checkpoints.
+		for sh.CommittedLSN() < 16 {
+			time.Sleep(time.Millisecond)
+		}
+
+		persistSamples := make([]int64, 0, b.N)
+		ckptSamples := make([]int64, 0, b.N)
+		var ckptAdvanced int
+
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !autoPersist {
+				prev := sh.PersistedCommittedLSN()
+				for sh.CommittedLSN() <= prev {
+					time.Sleep(time.Millisecond)
+				}
+				target := min(sh.CommittedLSN(), sh.DurableLSN())
+				if target <= prev {
+					target = prev + 1
+				}
+				t0 := time.Now()
+				if err := sh.PersistCommit(target); err != nil {
+					b.Fatalf("PersistCommit(%d): %v", target, err)
+				}
+				persistSamples = append(persistSamples, time.Since(t0).Nanoseconds())
+			} else {
+				prev := sh.LastCheckpointLSN()
+				for sh.CommittedLSN() <= prev {
+					time.Sleep(time.Millisecond)
+				}
+			}
+
+			before := sh.LastCheckpointLSN()
+			t1 := time.Now()
+			after, err := sh.FlushAndCheckpoint(ctx)
+			if err != nil {
+				b.Fatalf("FlushAndCheckpoint: %v", err)
+			}
+			ckptSamples = append(ckptSamples, time.Since(t1).Nanoseconds())
+			if after > before {
+				ckptAdvanced++
+			}
+		}
+		b.StopTimer()
+
+		close(stopCh)
+		wg.Wait()
+		if workerErr != nil {
+			b.Fatalf("foreground worker error: %v", workerErr)
+		}
+
+		reportPct := func(samples []int64, prefix string) {
+			if len(samples) == 0 {
+				return
+			}
+			slices.Sort(samples)
+			pct := func(p float64) float64 {
+				idx := int(float64(len(samples)-1) * p)
+				return float64(samples[idx]) / 1000.0
+			}
+			b.ReportMetric(pct(0.50), prefix+"_p50_us")
+			b.ReportMetric(pct(0.99), prefix+"_p99_us")
+			b.ReportMetric(float64(samples[len(samples)-1])/1000.0, prefix+"_max_us")
+		}
+		reportPct(persistSamples, "persist")
+		reportPct(ckptSamples, "ckpt")
+		reportPct(fgSamples, "fg")
+		if b.N > 0 {
+			b.ReportMetric(100.0*float64(ckptAdvanced)/float64(b.N), "ckpt_wrote_pct")
+		}
+	}
+
+	b.Run("ClusterMode_PersistCommit", func(b *testing.B) { run(b, false) })
+	b.Run("AutoPersist_Checkpoint", func(b *testing.B) { run(b, true) })
 }

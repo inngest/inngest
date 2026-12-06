@@ -6,12 +6,13 @@ STATUS: Active
 
 # State store queue shards
 
-Status as of 2026-12-04: active. The standalone per-shard storage engine (`pkg/statestore/queue` +
+Status as of 2026-12-06: active. The standalone per-shard storage engine (`pkg/statestore/queue` +
 `pkg/statestore/coldqueue`), TLA+ models (`QueuePipeline`, `QueueSemantics`,
 `CommitLeaseAtomicity`), Go `everystate conform` suites, `lockrank` ordering, real-shard SimFS
-fault oracle, and initial B1–B5 benchmarks are complete and passing. Cluster/Raft wiring,
-production-scale benchmarks (B6–B8), `pkg/execution/queue` domain adapter, and live migration
-remain.
+fault oracle, initial B1–B5 benchmarks, high-cardinality soak hardening, and Stage 5 Commit 1
+(plan alignment + 2-node TCP & `FlushForSnapshot` baseline) are complete. Stage 5 cluster
+replication/RPC wiring (Commits 2–8), production-scale benchmarks (B6–B8), remaining Stage 6
+`ssqueue` conformance/devserver wiring, and Stage 7 live migration remain.
 
 ## Goal
 
@@ -86,9 +87,11 @@ vshard while slashing RAM footprint by >10×–50×:
 |---|---|---|
 | **Storage-Engine Latency (hot)** | `Enqueue` / `Ack` / `ClaimBatch` p99 **`< 100 µs`** | Leaves >95% of the latency budget for Raft quorum + network RPC |
 | **Storage-Engine Latency (cold refill)** | `ClaimBatch` cold-path p99 **`< 5 ms`** | Hard sub-5 ms SLO even under single-pointer `0x10` cold drain |
-| **Replicated End-to-End Latency** | Leader `Enqueue` / `ClaimBatch` / `Ack` p99 **`< 5 ms`** (steady), **`< 10 ms`** (midnight storm + checkpoint fsync) | Replaces `23.8 ms` mean / `308 ms` p99 prod `lease` latency |
-| **Foreground Isolation During Fsync** | Foreground commit stall during 5 ms checkpoint fsync **`< 500 µs`** | Eliminates checkpoint/AOF/Lua tail spikes |
-| **Sustained Durable Throughput** | **`>= 25,000` logical jobs/s** per vshard (storage core `>= 100,000 /s`) | `>= 2×` hottest single-shard midnight peak (`12.9K /s` on `ss9`) |
+| **Replicated End-to-End Latency** | `Enqueue` / `ClaimBatch` / `ClaimWork` (not parked) / `ConfirmLease` / `AckLease` p99 **`< 20 ms`**, including the midnight storm and checkpoint fsync | Replaces `23.8 ms` mean / `308 ms` p99 prod `lease` latency; each job is 4 replicated writes (`Enqueue`, `ClaimWork`, `ConfirmLease`, `AckLease`, plus `ExtendLease` for long jobs) waiting on all in-sync WAL fsyncs |
+| **Foreground Isolation During Fsync** | Foreground commit stall during 5 ms checkpoint fsync **`< 500 µs`** (rare catchup-only locked `FlushForSnapshot` fallback holds `coldGateMu+cmu` across one `wal.ckpt` fsync, within the `< 20 ms` budget on Linux NVMe) | Eliminates checkpoint/AOF/Lua tail spikes |
+| **Sustained Durable Throughput** | Replicated single shard: **`>= 5,000` full 4-write logical jobs/s** (`>= 20,000` commits/s, already met on macOS APFS `F_FULLFSYNC`) and **`>= 15,000` logical jobs/s** on Linux NVMe (`unix.Fdatasync` + batched claim/confirm); storage core **`>= 100,000 /s`** | Revised from `25K /s` after Commit 1 baseline (`4` replicated writes/job × all-ISR fsync = `100K` commits/s per shard at `25K jobs/s`). Still `>= 1.2×` hottest midnight single-shard peak (`12.9K /s` enqueue burst on `ss9`) and `>= 10×` 24h mean (`0.9K–1.5K /s`), scaling horizontally across fixed `NumQueueShards` |
+| **Follower Lag & Arena Pressure** | Follower under arena pressure keeps acking via off-ack-path apply; transient `ErrArenaFull` never marks follower diverged or triggers full catchup | Prevents cascading ISR shrinks and catchup storms under bursty backlogs |
+| **Lost `ClaimWork` Response** | Unconfirmed provisional items return to the ready pool within **`2 s`** (provisional TTL); same-primary retries deduplicate via `(OwnerID, Seq)` replay map | Makes `ClaimWork` retry-safe after `ErrMutationOutcomeUnknown` with bounded stall on failover |
 | **Cron Storm Promotion** | **`>= 50,000` jobs/s** wheel promotion; cron backlog delay **`< 2 s`** | `>= 10×` entire cluster's `5.2K /s` midnight cron burst; fixes `107 s` prod delay |
 | **Cancel Burst** | **`>= 25,000` cancels/s** (group/bulk/item) with O(1) lazy skip & `<= 3×` cold RA | Handles `10.9K /s` cancel spikes + `2.8M`-item cancel partition |
 | **Active Pointer Cardinality** | **`>= 20,000` simultaneously active pointers/shard** + **`6.25M+` transient pointer space** (`50 acct × 25 fn × 5K tenants @ 10/s/fn`) | Covers `ss8` peak (`18.8K` active) + extreme multi-tenant churn with bounded heap |
@@ -115,6 +118,9 @@ vshard while slashing RAM footprint by >10×–50×:
 | Micro: `AdvanceWheelByteCap` / `DedicatedBufferCap` | `6.90 µs`, `0 timeouts` / `1.0` peak buffer (cap=1) | PASS |
 | `Soak_50Acct_25Fn_5KTenants_Paced10PerFn_OSWAL` (6.25M ptr space, real OS disk + WAL, 10 s) | `12,496 enq/s`, `12,495 drain/s` (`37.5K total/s`), **`enq_p99=560 µs`**, **`claim_p99=455 µs`**, `claim_p999=3.95 ms`, `123.8K` unique ptrs, **`ckpts=5`**, `heap=13.7 MB` end, `0 s` drain, `100%` conservation | **PASS** (sub-1 ms p99, steady checkpoints, flat heap) |
 | `Soak_50Acct_25Fn_5KTenants_MaxSoak_SimFS` / `OSWAL` (unthrottled 10 s, 80% unif / 20% hot) | SimFS: **`98.0K enq/s` / `93.0K drain/s`** (`284K total/s`, peak `124K/s`, **`9,304 fns@10/s`**), `claim_p99=919 µs`, `claim_p999=1.90 ms`, `736.7K` ptrs, `ckpts=5`, `246 ms` drain, `gc=6.2 ms` · OSWAL: **`32.9K enq/s` / `27.9K drain/s`** (`88.7K total/s`, **`2,790 fns@10/s`**), `claim_p999=11.7 ms`, `257.7K` ptrs, `ckpts=5`, `804 ms` drain, `heap_end=30.4 MB` | **PASS** (`100%` conservation, `0` cliff, `40×–95×` lower allocs, `50×–114×` faster cold drain) |
+| **Stage 5 Commit 1 (2026-12-06):** `BenchmarkCluster2NodeTCPHotWrite` (RF=2, 16 shards, P=16, 3 writes/op, real OS WAL `T_wal=2ms`, macOS APFS `F_FULLFSYNC`) | `637.7 ops/s`, `p50=21.74 ms`, `p99=40.55 ms`, `p999=43.40 ms` | Baseline reference (macOS `o.f.Sync()` = `F_FULLFSYNC` ~8–10 ms/sync on shared SSD; Linux uses `unix.Fdatasync`) |
+| **Stage 5 Commit 1 (2026-12-06):** `BenchmarkCluster2NodeTCPQueueMix` (`4 writes/job`, `~1.2 KiB` payload, RF=2, 2-node TCP, real OS WAL `T_wal=2ms`, macOS APFS `F_FULLFSYNC`) | `16Shards_P16`: `673.7 ops/s` (`168.4 jobs/s`), `p50=19.88 ms`, `p99=34.03 ms`, `p999=36.18 ms` · `16Shards_P128`: `3,379 ops/s` (`844.7 jobs/s`), `p50=36.11 ms`, `p99=56.86 ms`, `p999=58.12 ms` · `1Shard_P128`: `7,326 ops/s` (`1,832 jobs/s`), `p50=16.32 ms`, `p99=24.81 ms`, `p999=31.89 ms` · `1Shard_P512`: **`21,554 ops/s` (`5,389 jobs/s`)**, `p50=19.82 ms`, `p99=78.87 ms`, `p999=143.04 ms` | **Revises throughput target** (`>= 5K` full 4-write jobs/s macOS floor / `>= 15K` Linux NVMe); group-commit saturates single shard at `21.6K commits/s` even under APFS `F_FULLFSYNC` |
+| **Stage 5 Commit 1 (2026-12-06):** `BenchmarkQueueFlushForSnapshotLockedCut` (real OS WAL + `coldqueue` `SyncIO: true`, 4 continuous 1.2 KiB writers, macOS APFS `F_FULLFSYNC`) | `ClusterMode_PersistCommit` (`AutoPersist=false`): unlocked `FlushAndCheckpoint` **`0.0%` wrote** (`p50=9.67 µs`, `p99=16.12 µs`, `max=38.75 µs`); `wal.PersistCommittedLSN` (`wal.ckpt` 2× `F_FULLFSYNC`): **`p50=23.96 ms`**, **`p99=58.03 ms`**, **`max=67.94 ms`** (`fg_p50=16.94 ms`, `fg_p99=31.98 ms`, `fg_max=33.98 ms`) · `AutoPersist_Checkpoint` (`AutoPersistInWAL=true`): `100.0%` wrote, `ckpt_p50=182.1 ms`, `ckpt_p99=296.1 ms`, `ckpt_max=310.9 ms` (`fg_p50=30.01 ms`, `fg_p99=98.45 ms`, `fg_max=124.2 ms`) | **Confirms D9**: `0.0%` unlocked convergence under continuous cluster-mode writes proves locked `FlushForSnapshot` fallback is required; Linux NVMe `unix.Fdatasync` (~0.5–1.5 ms) keeps single `wal.ckpt` stall well inside `< 20 ms` |
 
 ## Stages & Remaining Checklist
 
@@ -128,12 +134,16 @@ vshard while slashing RAM footprint by >10×–50×:
   - [ ] **B6 — Zipfian 20K-Pointer Shard + Multi-Million-Item Elephants**: `19.8K` small/medium pointers + `1–6` elephant pointers containing `1M–5M` items (`~1.2 KiB` payloads, multi-GB `0x10` chains), verifying `< 1 ms` hot-pointer p99 noisy-neighbor isolation, `0x11` slab density, and bounded heap
   - [ ] **B7 — Midnight UTC Storm + 10K/s Cancel Torrent**: simultaneous `15K/s` ingest (`~1.2 KiB` payloads) + `5K/s` wheel promo + `10K/s` cancel tombstones + active drain during concurrent checkpoint/compaction on real NVMe-like latency
   - [ ] **B8 — Multi-Scanner Contended Lease Churn**: `16–64` concurrent scanners competing on bimodal batches (`p50=10`, `p99=443`) with `5K` active leases and constraint-parked/unparked pointers
-- [ ] **Stage 5: Cluster / PacificA-Raft Replication & RPC Layer (`pkg/statestore/cluster`)** *(see detailed blueprint below)*
-  - [ ] **5.1 Control plane & WAL metadata**: add `wal.RecQueueOp = 18` (`wal/record.go`), `ShardKindQueue = 4`, `QueueShardIDs`, `QueueSlots` (`SlotCount = 4096`), `Command.NumQueueShards`, `Table.RouteQueue` (`cluster/table.go`, `slots.go`, `clusterfx/`). Routing locked to **Option D**: `QueueSlot(groupScope, subShard)` (`K = 1` / `subShard = 0` default; opt-in `subShard = hash(BucketID) % K` for mega-functions & system queues) + shard/slot carried in lease handles.
-  - [ ] **5.2 `cluster.QueueShard` & lockrank**: append `QueueApplyState..QueueReady` (`26..32`) in `internal/lockrank/ranks.go`; add `Table.CanAdmitReplicatedBatch`, `Table.ReadyPointers()`, and `OpSetScopePriority` / `ReadyEvent.Priority` (`uint16`); implement `cluster/queue_shard.go` satisfying `shardStore`, `followerStore`, `commitTrackedStore`, `contextFlushPendingStore`, `healthCheckStore`, `contextReclaimableStore`, `FileSnapshotStore`, `PinnedSnapshotStore`, `WithTable` op-drain barrier, and `readyHub` (with 25% earliest-due / 75% weighted-priority top-N selector + waiter queue). Add `queue_shard_test.go` + `apply_purity_test.go` coverage.
-  - [ ] **5.3 Node mounting & background loops**: wire `ShardKindQueue` in `cluster/node.go` (`mountShard`, `openShardFS` creating `shard-<id>/queue` + `catchup`) & `replica.go`; generalize `kvCommitPersistLoop` to advance `QueueShard.SyncPersistedCommit()`; add leader-only `queueLeaderLoop` (`PromoteDue`, `Scavenge`, `UnparkExpired`) and all-replica `queueMaintLoop` (`DefragStep`, `GCTombstones`).
-  - [ ] **5.4 Wire protocol, codecs, server & client**: assign `MsgQueue*` (`128..148` in reserved `128..191` ext-client range) & `WireErrQueue*` sentinels; implement `queue_messages.go`, `queue_codec.go`, `node_queue.go` handlers (with `CheckPrimaryWrite`/`recheckRead`/bulk semaphore), `queue_client.go` (`Call`/`CallBulk`, `ErrMutationOutcomeUnknown` non-retry, `ErrOverlayFull` backoff), **`MsgQueueClaimWork`** (primary-side long-poll with 25/75 priority selector + provisional leases), `MsgQueueSetScopePriority`, and optional `MsgQueueWatchReady` (admin/debug). Add `queue_codec_test.go` & `queue_client_test.go`.
-  - [ ] **5.5 Multi-node SimNet / SimFS / TCP failover & catchup verification**: implement `queue_prereq_test.go` & `queue_cluster_test.go` (workload-isolated nodes, 3-node RF=2/3 replication, primary kill with active-lease survival & `WatchReady` `FullSync` resync, planned transfer, network partition with in-band truncation & 3-phase cold snapshot catchup under concurrent writes, WAL EIO failover, `-tags lockrank` + `TestImportGuard` + `statestore-tla-all`).
+- [ ] **Stage 5: Cluster / PacificA-Raft Replication & RPC Layer (`pkg/statestore/cluster`)** *(8-commit sequence; see detailed blueprint below)*
+  - [x] **Commit 1 — Plan and baseline**: align plan 010 with revised Stage 5 design (D1–D12), add & run `BenchmarkCluster2NodeTCPQueueMix` (`1.2 KiB` / `4 writes/job`) + `BenchmarkQueueFlushForSnapshotLockedCut` (`wal.PersistCommittedLSN` + `FlushAndCheckpoint` under continuous load), record measured numbers, and revise throughput/latency targets.
+  - [ ] **Commit 2 — `queue.Shard` cluster hooks**: add `ApplyReplicatedWithCommit` + off-ack-path applier (D2), narrow `queue.ReplicationHook` + `queue.ErrMutationOutcomeUnknown` (D1), term barrier & `UnfenceFollower`, `FenceCh`, `WithTable` op-drain barrier, `UnhealthyError`, quarantine on local data ahead of WAL (D3), store-side `snapLSN` + `MinActiveSnapLSN()` & locked `FlushForSnapshot` fallback (D9), `LeaseTokenPrefix` top-20-bit seeding (D4), monotonic `NowMS` clamp persisted in `0x13` (D10), 3 engine tags (D9), `wal.RecQueueOp = 18`, and lockranks `30..36`. Verify with pipeline conformance + arena-full/overlay-full/quarantine/large-WAL-replay tests.
+  - [ ] **Commit 3 — Thin `cluster.QueueShard` adapter**: implement `cluster/queue_shard.go` (~500 lines) adapting `queue.Shard` to cluster interfaces + error mapping (`ErrFenced`, `ErrNeedCatchup`, `ErrMutationOutcomeUnknown`), wire `replica.go` / `catchup.go` kind handling, add `apply_purity_test.go`, and verify single-node replica-actor fence/unfence/truncate/rebuild/catchup-install tests.
+  - [ ] **Commit 4 — Table, slots, mount & loops**: add `ShardKindQueue = 4`, fixed-at-init `QueueShardIDs` / `QueueSlots` (`4096`) / `QueueSlot(groupScope)` (`K = 1`), `AddShards` refusal & shardID `< 2^20` invariant (D4), `AllowLatencyShrink`, `mountShard`/`openShardFS` (`shard-<id>/queue`, `queue-idx`, `catchup`), generalized commit-persist loop (`HasPendingApply`, `NotifyPersistedCommit`), leader-only `queueLeaderLoop`, all-replica `queueMaintLoop` (`MinActiveSnapLSN`), off-actor atomic `ReadyHub` resync under `coldGateMu+cmu` (D6), and `ValidateSharedPebbleCacheBudget` (D9). Verify with 3-node SimFS failover + active-lease survival + follower arena-pressure tests.
+  - [ ] **Commit 5 — Wire for core ops**: implement `queue_messages.go`, `queue_codec.go`, `node_queue.go`, and `queue_client.go` for the 8 core ops (`Enqueue`, `ClaimBatch`, `ClaimWork`, `ConfirmLease`, `ExtendLease`, `AckLease`, `Requeue`, `UnclaimAndPark`) from message ID `128`, with top-20-bit lease-token routing, `CheckPrimaryWrite`/`recheckRead`, `ErrOverlayFull` backoff, and 3-node TCP tests.
+  - [ ] **Commit 6 — `ClaimWork` long-poll**: move `ClaimWork` loop + `ReadyHub` (`lockrank.QueueReady [36]`, `sys.Clock`) into `pkg/statestore/queue/claim_work.go` (D5), wire node handler + node-wide `ClaimWorkLimit` (default `512`) & `MaxConcurrentBulkHandlers >= ClaimWorkLimit + 512` (D8), `(OwnerID, Seq)` replay map, `ClaimWorkMargin` (`25 ms`), `<= 5 s` park slice, per-shard scanner loops in `ssqueue`, and `2 s` provisional TTL default. Verify dropped response, parked redirect on primary crash, asymmetric lease expiry, and limit-reject backoff.
+  - [ ] **Commit 7 — Fan-out, admin ops & `ssqueue` contract**: implement remaining routing matrix (D7), `< 32 MiB` pagination with `Truncated` (D12), D11 `ssqueue` interface/error-safety updates (`GetItemReq`/`InspectItemReq`, `NewClusterKVBackend`, nil-KV rejection in `NewCluster`, retry-safe `scanner`/`rollbackSingleton`/`unclaimItemsBestEffort`), and `ssqueue.NewCluster` end-to-end + partial fan-out convergence tests.
+  - [ ] **Commit 8 — `clusterfx` & command flags**: wire `QueueShardCount`, `QueueColdIndexMemTableBytes`, `QueueUseMemColdIndex`, `QueueUseMemCold`, `ClaimWorkLimit`, bootstrap/init, metrics (incl. `ClaimWork` rejects), `--queue-shards`, and `--shard-kinds`.
+  - [ ] **Stage 5 Verification Gates**: extend `QueuePipeline.tla` (follower persisted commit/spill, cross-layout install, failover + `everystate conform`), 3-node work-conservation fault oracle, 6 mutation gates, failover cold-wheel backlog drain (`< 2 s`), `TestImportGuard`, `TestApplyPurity*`, `TestRanksAreInOrder`, `make statestore-lockrank`, `make statestore-tla-all`, `go test -race -tags lockrank ./pkg/statestore/... ./pkg/execution/queue/ssqueue/...`.
 - [ ] **Stage 6: `pkg/execution/queue/ssqueue` Domain Adapter (DX-First)** *(see detailed blueprint below)*
   - [x] **6.1 Small storage primitives (`pkg/statestore/queue` & `coldqueue`)**: `GetItem(itemIDHash)` (`coldqueue.ReadAt(ColdLocHint)`), non-destructive `PeekPointer` (`coldqueue.PeekFIFO`) + `ScopeStats(scope, level)`, unleased `MutateItemByID`, `PauseScope`/`UnpauseScope`, and atomic 30-min pointer-free `seenRing` on `OpAckLease`/`OpCommitLease` (`IdempotencyTTLMS`).
   - [x] **6.2 `queue.ShadowNoop{}` & `devserver` interface cleanup**: add `ShadowNoop{}` in `pkg/execution/queue` (zero `monorepo` impact) and type `devserver`'s Fx `Shard` as `queue.QueueShard` instead of concrete `redis_state.RedisQueueShard`.
@@ -148,136 +158,209 @@ vshard while slashing RAM footprint by >10×–50×:
 
 ## Stage 5 Detailed Design: Cluster / PacificA-Raft Replication & RPC Layer
 
-`cluster.KVShard` (`pkg/statestore/cluster/kv_shard.go`) already establishes the exact shard
-lifecycle, replication, fencing, WAL-reclaim, and 3-phase snapshot catchup patterns. Stage 5
-mirrors `KVShard` for `ShardKindQueue` with zero changes to the PacificA protocol or WAL format.
+Revised 2026-12-06 (see `stage5_implementation_plan.md`). `queue.Shard` (`pkg/statestore/queue/shard.go`)
+already owns the WAL binding, recovery, staging, fencing, 2-family snapshot pins, and cold
+maintenance under `QueuePipeline` trace conformance. Stage 5 adds the cluster hooks directly to
+`queue.Shard` and wraps it in a thin `cluster.QueueShard` adapter (~500 lines), mirroring
+`KVShard`'s off-ack-path apply and quarantine invariants without touching the PacificA protocol or
+`cluster/tcp`.
 
-### Locked Decisions for Stage 5
+### Locked Decisions for Stage 5 (D1–D12)
 
-1. **Shard Routing Key — LOCKED: Option D (`ScopePath.L4` + opt-in `K` sub-sharding)**:
-   - Slot function in `cluster/slots.go`: `QueueSlot(groupScope [16]byte, subShard uint16) uint16`
-     into the 4,096-slot `QueueSlots` table.
-   - **Default (`K = 1`, `subShard = 0`) for 99.9% of functions**: every concurrency-key pointer of
-     a function, `BulkCancel(GroupScope)`, `WakeGroup(GroupScope)`, `GroupSketches(GroupScope)`,
-     `CancelGroup` (routed by `GroupScope`), `ItemsByGroup`, and same-function `CommitLease`
-     (step N → step N+1) stay **single-shard, single-WAL atomic** with zero scatter-gather, while
-     a mega-account's functions still spread across shards automatically.
-   - **Opt-in mega-function / system-queue sub-sharding (`K > 1`, e.g. `K = 8` or `16`)**:
-     when a single function (e.g., viral 50K-tenant function or `partition:cancel`) outgrows 1
-     shard's Raft+NVMe ceiling, route pointers by `subShard = hash(BucketID) % K` with **zero
-     changes** to `queue.Table`, `coldqueue`, WAL format, or `SlotTable`. Only opted-in `K > 1`
-     scopes fan out `BulkCancel` / `WakeGroup` / `GroupSketches` across `subShard ∈ [0, K)`.
-   - **Lease-by-hash routing**: `ClaimBatch` returns an opaque routing tag (`Slot` / `ShardID`
-     carried in the lease handle or high bits of `LeaseToken`) so `ConfirmLease`, `ExtendLease`,
-     `AckLease`, `Requeue`, and `CommitLease` route directly to the owning shard primary in O(1)
-     and `Node` validates shard ownership. `Requeue.NewPointer` rejects cross-shard pointer moves
-     with `ErrInvalidArg`.
+1. **D1 — Thin `cluster.QueueShard` adapter over `queue.Shard`**:
+   - Cluster lifecycle hooks live on `queue.Shard` inside `pkg/statestore/queue` (which already
+     owns `Table` internals — nothing in `cluster` reaches into `Table` locks or exports
+     `RestoreFromCheckpointUnlocked` / `SpillAndCheckpointUnlocked` /
+     `CheckpointCutUnderColdGateLocked`):
+     - `ApplyReplicatedWithCommit(recs, leaderCommittedLSN)`, `FlushPendingReplicated[Context]`,
+       `SetCommittedLSN`, `AppliedLSN`, `WALState`, `TruncateUnappliedSuffix`;
+     - `SetReplicationHook(hook ReplicationHook)` using a narrow local `queue.ReplicationHook`
+       interface + `queue.ErrMutationOutcomeUnknown` (mapped to `engine.ErrMutationOutcomeUnknown`
+       by `cluster.QueueShard` so `pkg/statestore/queue` stays decoupled from `pkg/statestore/engine`);
+       `Finish` clones the payload and wraps every post-stage error in `ErrMutationOutcomeUnknown`;
+     - `AppendTermBarrier(term)`, term-barrier decode on replay, `SetTerm`, `Term`;
+     - `Fence() (term, lastLSN, prefixHash, err)`, `Unfence(newTerm)`, `UnfenceFollower(newTerm)`,
+       `FenceCh()`;
+     - `WithTable(fn)` with `pauseAndDrainOps` barrier before `reclaimMu` / `applyMu`;
+     - `UnhealthyError()`, `Close()` (closing table → cold store → cold index), and
+       `shardSnapPin.snapLSN` + `MinActiveSnapLSN()`.
+   - `cluster.QueueShard` (`cluster/queue_shard.go`) adapts `queue.Shard` to `followerStore`,
+     `commitTrackedStore`, `contextFlushPendingStore`, `healthCheckStore`, `shardStore`,
+     `reclaimableStore`, `contextReclaimableStore`, `FileSnapshotStore`, `PinnedSnapshotStore`,
+     and `io.Closer`; maps `stqueue.ErrFenced → engine.ErrFenced`, `ErrNeedCatchup → cluster.ErrNeedCatchup`,
+     and `stqueue.ErrMutationOutcomeUnknown → engine.ErrMutationOutcomeUnknown`; exposes
+     `HasPendingApply` and `NotifyPersistedCommit` for the node commit-persist loop.
 
-2. **Executor Work Distribution — LOCKED: Option 3 (`MsgQueueClaimWork` Server-Side Long-Poll)**:
-   - Stateless executor pods call `ClaimWork(ShardID, MaxItems, Provisional: true, TimeoutMS)`
-     only when they have free worker capacity (`q.capacity() >= minWorkersFree`).
-   - **One primary per shard** owns `readyHub` and a FIFO waiter queue of parked `ClaimWork`
-     RPCs (blocking via `withClockTimeout` when idle; waking **1** waiting executor per ready
-     pointer → zero polling, zero thundering herd, **0% partition contention**, 1 RTT instead of
-     2).
-   - **Table-owned provisional lease (`ps.provisionalCount` → `ReadyEvent.AwaitingConfirm`)**: when
-     `ClaimWork` selects pointer `P` and commits `OpClaim` (`Provisional: true`) via WAL+ISR,
-     `queue.Table` tracks `ps.provisionalCount` and `ps.provisionalLeaseUntilMS` atomically across
-     all lease lifecycle paths and emits `ReadyEvent{AwaitingConfirm: true, ProvisionalLeaseUntilMS}` to
-     `readyHub` (`ReadyEventObserver`), removing `P` from the ready pool with 0 extra WAL writes
-     and zero shadow provisional-lease maps in the dispatcher. During the `~5–10 ms` `constraintapi`
-     RTT, other executors calling `ClaimWork` immediately receive other pointers with zero wasted
-     constraint calls:
-     - **`ConfirmLease`** decrements `ps.provisionalCount` to 0 and emits
-       `ReadyEvent{AwaitingConfirm: false}` (back in the ready pool immediately — still
-       `6,400–12,800 items/s` per pointer at 64–128 items/batch, and `100K+/s` across pointers).
-     - **`UnclaimAndPark(P, wakeAtMS)`** transitions `P` straight to parked until `wakeAtMS` or
-       early `CapacityReleaseNotifier → WakeGroup(L4)` (zero attempt burn).
-     - **Executor crash / `Scavenge` / `MutateItemByID(Delete)` / `CancelGroup`**: `Table`
-       decrements `ps.provisionalCount` atomically and emits `ReadyEvent{AwaitingConfirm: false}`
-       so provisional leases can never leak.
-     - *(Deferred unless prod needs it: `ParkScope(L4)` for function-wide limits across thousands
-       of tenant pointers.)*
-   - `MsgQueueWatchReady` (coalesced cursor long-poll) remains available as an optional admin /
-     telemetry hook, not required on the main executor path.
+2. **D2 — Follower apply is off the ack path**:
+   - In cluster mode, `queue.Shard.ApplyReplicatedWithCommit`:
+     1. Calls `Table.CanAdmitReplicatedBatch(payloads)` (single batch check under the same lock as
+        `addReplicated`) **before** WAL append; on failure wakes commit-persist and returns
+        `ErrOverlayFull` (the only NACK backpressure, as in KV).
+     2. Appends to WAL and calls `AddReplicatedBounded`.
+     3. Computes `commitTarget = min(leaderCommittedLSN, max(walLastLSN, durableLSN))`, raises the
+        committed watermark, calls `wal.RecordCommittedLSN`, and calls `Table.AdvanceCommit(commitTarget)`
+        (DRAM-only, returns no error).
+     4. If `LastApplyError() == nil`, calls `Table.Apply(commitTarget)` to advance `AppliedLSN`
+        across trailing non-queue records; ignores any error and wakes the applier goroutine.
+     5. Always returns `nil` (heartbeats with `recs == nil` run steps 3–5), so transient
+        `ErrArenaFull` never sets `applyDiverged` / `needsCatchup` in `follower.go`.
+   - A per-shard applier goroutine clears `ErrArenaFull` by persisting commit
+     (`wal.PersistCommittedLSN(min(committed, durable))`), calling `SetPersistedCommitLSN`,
+     spilling for headroom, and re-running `Table.Apply(committed)` with backoff.
+   - `UnhealthyError()` reports only fatal WAL / cold store / cold index / checkpoint flush errors
+     (never `ErrArenaFull`, `context.Canceled`, `context.DeadlineExceeded`, or `ErrEngineClosed`).
+   - Startup WAL replay bounds overlay/arena pressure by running `Commit` + persist + spill every
+     `overlayBudget/2` bytes or `arenaMax*3/4` arena bytes.
+   - On promotion, async `FlushPendingReplicatedContext` drains `AppliedLSN() >= CommittedLSN()`
+     and clears `ErrArenaFull` before `Unfence` runs on the replica actor goroutine; `Stage` /
+     `WithTable` rejects writes with `ErrFenced` if `AppliedLSN() < CommittedLSN()` or
+     `LastApplyError() != nil`.
 
-3. **Multi-Tenant Priority & Fair Scheduling — LOCKED: Out-of-Band Hierarchical Scope Priority + 25/75 Selector**:
-   - **Do NOT encode priority into `ScopePath` / `PointerKey` bytes** (changing a Function or
-     Account's priority at runtime must never change `PointerKey.RouteHash()` / `Slot()`, split
-     a backlog across two queues, or break `Sequential` ordering).
-   - **Priority metadata (RPC + zero-overhead enqueue hint)**: attach `Priority uint16` (`0 =
-     inherit`, `1..65535` weight, default `100`) via a small replicated `scopePriority` table
-     (`OpSetScopePriority{Level: L1|L2|L3|L4, ScopeID, Priority, Version, Explicit}`, persisted
-     in `0x13` checkpoints), settable both via explicit `MsgQueueSetScopePriority` RPC and as an
-     optional `EnqueueReq.PriorityHint`.
-     - **Pre-stage deduplication**: on `Enqueue`, the primary compares `req.PriorityHint` against
-       the in-memory `scopePriority` map (~5 ns read). When unchanged (99.999% of enqueues), the
-       hint is dropped with **0 extra WAL bytes**; only on a change is `OpSetScopePriority`
-       piggybacked into the same WAL batch as `OpEnqueue`.
-     - **Precedence guard**: `EnqueueReq` hints only apply when `!cur.Explicit` (or
-       `req.PriorityVersion > cur.Version`), preventing stale ingestion caches from overwriting
-       an explicit `SetScopePriority` RPC (`Priority = 0` clears an explicit override).
-     - **Hierarchical resolution**: `Pointer override → L4 (Function) → L3 (App) → L2 (Env) →
-       L1 (Account) → Default`. Updating a scope's priority immediately re-weights all queued
-       hot and cold items with 1 WAL op.
-   - **`readyHub` 25% / 75% Scheduling Policy** (runs on the primary outside `Apply`, preserving
-     `TestApplyPurity`):
-     - **25% of `ClaimWork` calls — Earliest-Due SLA**: pick the global minimum `MinAtMS` ready
-       pointer from an in-memory min-heap (`O(log R)`) to guarantee oldest-work SLA and prevent
-       starvation of low-priority tenants.
-     - **75% of `ClaimWork` calls — Weighted-Priority Top-N Shuffle**: take the top `N` (default
-       `N = 64`, configurable) earliest-due ready candidates — grouped/capped by `ScopePath`
-       (`L1`/`L4`) so one noisy function with 5,000 ready tenants cannot crowd out other
-       functions — perform weighted random selection proportional to `effectivePriority`, and
-       dispatch the head batch of the winning pointer.
-   - Within a single pointer, `AtMS` + `LanePriority` continues to handle per-item priority
-     (e.g. time-shifted `PriorityFactor` items).
+3. **D3 — Startup quarantine when local data is ahead of the WAL**:
+   - Mirrors `KVSnapshotEngine.Quarantine` (including the `sys.QuarantineMaxBytes` cap, deleting
+     with an error log when over cap): durably marks needs-catchup, moves both cold store and cold
+     index directories into a non-auto-loaded quarantine directory with retention, resets, and
+     triggers full catchup (alerting by cause: info for reset, error for WAL loss, page for
+     truncate below snapshot).
+   - Quarantines on: `coldHighLSN > walSt.DurableLSN`, `(walSt.DurableLSN == 0 && coldIdx.MaxWrittenEpoch() > 0)`
+     (`MaxWrittenEpoch` is an MVCC epoch counter, never numerically compared against `DurableLSN > 0`),
+     and an install marker with local data LSN above the WAL.
+   - Wipes without quarantine on local data behind the WAL (missing WAL prefix or WAL reset ahead
+     of checkpoint).
 
-### Key Architectural Notes (`cluster.QueueShard` vs. `cluster.KVShard`)
+4. **D4 — Fixed topology at init; single routing source**:
+   - `ShardKindQueue = 4`; `wal.RecQueueOp = 18`. `Command.NumQueueShards` is accepted only in
+     `CmdInit`; `applyAddShards(ShardKindQueue)` is rejected once `QueueShardIDs` is non-empty,
+     and queue slots never move.
+   - `ValidateInvariants` asserts every queue shard ID `< 2^20`.
+   - **`K = 1` for Stage 5**: `QueueSlot(groupScope [16]byte) uint16` hashes `ScopePath.L4` into
+     the 4,096-slot `QueueSlots` table (no sub-shard argument until `K > 1` is designed).
+   - **Lease routing uses the top 20 bits of `LeaseToken`**: `TableOptions.LeaseTokenPrefix = uint64(shardID) << 44`,
+     seeded in `NewTable`, `queue.Shard.newTable`, `WipeForInstall`, and `enterCatchupEmptyLocked`.
+     Restore sets `nextLeaseToken = max(prefix, snap.NextLeaseToken)` and fails if
+     `snap.NextLeaseToken != 0` has a mismatched top-20-bit prefix.
+   - `ssqueue`'s `LeaseID` 16-bit `slot` field (`PointerKey.Slot()`) does **not** route in cluster
+     mode (see Stage 6 note).
 
-- **No background DRAM `applyWorker` needed**: Unlike `KVShard` (which must push committed batches
-  to Pebble asynchronously), `queue.Table.AdvanceCommit(lsn)` drains committed overlay records
-  into DRAM with zero disk I/O while cold spills and `0x13` checkpoints stay gated by
-  `Table.SetPersistedCommitLSN`. Followers can apply commits directly on
-  `ApplyReplicatedWithCommit` / `SetCommittedLSN`, while a generalized node-wide
-  `commitPersistLoop` (extending `node_kv.go:457`) advances `PersistedCommittedLSN` via a single
-  `wal.PersistCommittedAll()` per tick and notifies each `QueueShard.SyncPersistedCommit()`.
-- **Pre-WAL overlay admission**: Add `Table.CanAdmitReplicatedBatch` so follower
-  `ApplyReplicatedWithCommit` rejects with `ErrOverlayFull` *before* appending to WAL.
-- **Replication hook & ambiguity safety**: `cluster.QueueShard`'s `queue.Log.Finish` clones
-  `rec.Payload`, invokes `hook.OnMutationWithLocalSync(ctx, rec, waitLocal)`, checks `stageGen` /
-  `term`, and wraps post-stage errors in `engine.ErrMutationOutcomeUnknown` so `Client` never
-  auto-retries non-idempotent ops (`ClaimBatch`, `CommitLease`, `UnclaimAndPark`, `Requeue`).
-- **Operation pinning (`WithTable`)**: Add `opActive`/`opPauseCount` drain barrier mirroring
-  `KVShard.WithTable` (`kv_shard.go:636`) called **before** acquiring `QueueReclaim` /
-  `QueueApply` in `WipeForInstall`, `ResetFromSnapshot`, `AbortSnapshotInstall`, and `Close`.
-- **View-change & catchup**: `Fence()` drains `stageMu` + `wal.Flush()` and returns
-  `(term, durableLSN, prefixHash, err)`; `Unfence`/`UnfenceFollower` gate `replicaOnly`;
-  `AppendTermBarrier` writes `wal.RecTermBarrier` and updates `SetLastLSN` after releasing
-  `QueueStage`; `RebuildFromWAL(maxLSN)` below `max(cold.MaxPersistedLSN(), lastCheckpointLSN,
-  appliedLSN)` writes the install marker, latches `needsCatchup = true` & `fenced = true`, and
-  returns `ErrNeedCatchup`.
-- **Snapshot adapter**: `SnapshotEngineTag()` = `"coldqueue-odirect/v1"`; `FlushForSnapshot`
-  persists `snapLSN` and guarantees a durable `0x13` checkpoint at `>= snapLSN` before
-  `PinSnapshotWithHandle` maps `[]coldqueue.SnapshotFile` to `SnapshotFamilyBlock`.
-- **Wire IDs (`cluster/messages.go`)**: `MsgQueueEnqueue (128)` through
-  `MsgQueueWatchReady (146)` in the already-wired `128..191` ext-client range (`IsClientMessageID`,
-  `Node.HandleRPC`, `tcp.Transport` client lane). Small ops use `Call` (`<= 256 KiB`);
-  `ClaimBatch`, large `Enqueue`/`CommitLease`/`Requeue`, `ItemsByGroup`, `Telemetry`, and
-  `WatchReady` `FullSync` use `CallBulk` (up to `40 MiB`, per-shard `queueBulkSem`).
-- **Background loops**:
-  - *Leader-only* (`ModePrimary && IsOpen() && !IsFenced() && CheckPrimaryWrite() == nil`):
-    `PromoteDue` (50–100 ms), `Scavenge` (100–250 ms, writes replicated WAL ops),
-    `UnparkExpired` (250 ms–1 s, writes replicated WAL ops), `WatchReady` serving. Active leases
-    survive failover durably in WAL + `0x13` checkpoints.
-  - *All replicas*: generalized `commitPersistLoop` (150 ms + overlay pressure), `walReclaimLoop`
-    (`ReclaimWALContext`), `queueMaintLoop` (`cold.DefragStep` + `tbl.GCTombstones` respecting
-    `minCatchupSnapLSN`).
-- **Lockrank extension (`internal/lockrank/ranks.go`)**: Append leaf locks `26..32` strictly
-  after `QueueColdIO (25)`: `QueueApplyState (26)`, `QueueCommitWait (27)`, `QueueUnfence (28)`,
-  `QueueHook (29)`, `QueueWaiter (30)`, `QueueTail (31)`, `QueueReady (32)`. Preserve
-  `pauseAndDrainOps` before `QueueReclaim`/`QueueApply` and release `stageMu.RLock()` before
-  `wal.WaitDurable`.
+5. **D5 — `ClaimWork` long-poll across N shards & lost-response safety**:
+   - Move the full `ClaimWork` loop (`local_client.go:319-462`) and `ReadyHub` (25% earliest-due /
+     75% weighted-priority top-N selector + `sys.Clock`) into `pkg/statestore/queue/claim_work.go`
+     so both `ssqueue` local client and `cluster.Node` share one implementation. `ReadyHub.mu`
+     uses `lockrank.Mutex[lockrank.QueueReady]` (`[36]`), locked one stripe at a time and never
+     while acquiring a stripe lock.
+   - `ClaimWork` is always provisional on the wire (provisional TTL default lowered from `5 s` to
+     the table default **`2 s`**).
+   - **Request nonce replay map**: `ClaimWorkReq` carries `(OwnerID [16]byte, Seq uint64)`. The
+     primary caches `(OwnerID, Seq) -> claimed result` for the provisional TTL so retries on the
+     same primary after `ErrMutationOutcomeUnknown` return the same items (treating near-expired
+     `< 200 ms` entries as expired); after failover, old provisional leases expire within `2 s`.
+   - Server stops selecting new pointers at `deadline - ClaimWorkMargin` (default `25 ms`), caps
+     each park slice to `<= 5 s` and `<= remaining`, exits early on `FenceCh` or
+     `CheckPrimaryWrite() != nil`, and uses `withClockTimeout`. Client recomputes `remaining` from
+     deadline on retry; `ssqueue` runs one `ClaimWork` loop per queue shard sharing the pod's
+     worker semaphore (reserving `MaxItems` before the call and releasing unused capacity on return).
+
+6. **D6 — Off-actor atomic `ReadyHub` resync on promotion**:
+   - `Unfence(newTerm)` runs on the replica actor goroutine and stays non-blocking: sets term/flags,
+     marks `hub.resyncing`, spawns a resync goroutine, and returns.
+   - The resync goroutine acquires `coldGateMu [17]` + `cmu [18]`, collects `ReadyPointers()`
+     (`QueueStripe [19]`), calls `hub.SetPriorityResolver` + `hub.SyncReady` (`QueueReady [36]`)
+     **while still holding `coldGateMu` + `cmu`** (strictly monotonic `17 -> 18 -> 19 -> 36`,
+     sub-ms, preventing concurrent `OnReadyEvent` loss), releases both locks, and clears `resyncing`.
+   - `ClaimWork` waits on `resyncing` within its park slice; a per-table observer wrapper drops
+     stale events from replaced tables or `replicaOnly` followers; `Fence()` closes `FenceCh` and
+     wakes all waiters (`hub.WakeAll()`) without holding `stageMu` or any `Table` lock under the
+     fence lock.
+
+7. **D7 — Routing matrix**:
+   - **One shard by `QueueSlot(L4)`**: `Enqueue` (`QueueEnqueueResp` carries `ExistingGroupID` on
+     `WireErrQueueDuplicateItem`), `ClaimBatch`, `UnclaimAndPark`, `CancelItem` (with scope),
+     `CancelPointer`, `ParkBucket`, `InspectBucket`, `PeekPointer`, `WakeGroup`, `GroupSketches`,
+     and Pointer/L4 forms of `SetScopePriority`, `PauseScope`, `UnpauseScope`, `IsScopePaused`,
+     `ScopeStats`, `ListPointers`.
+   - **One shard by `LeaseToken >> 44`**: `ConfirmLease`, `ExtendLease`, `AckLease`, `CommitLease`,
+     `Requeue` (cross-shard `NewPointer` rejected with `ErrInvalidArg`).
+   - **One shard by explicit shard ID**: `ClaimWork`.
+   - **Authoritative hint (`GroupScope` non-zero -> 1 shard; zero -> fan-out ALL)**: `CancelGroup`,
+     `ItemsByGroup`.
+   - **Hint (`Pointer` / `GroupScope`) with scatter-gather fallback on `ErrNotFound`**: `GetItem`,
+     `InspectItem`, `MutateItemByID`.
+   - **Scatter-gather (no hint)**: `CancelItem` (no scope), `LoadQueueItem`, `RequeueByJobID`.
+   - **Fan-out ALL queue shards**: `BulkCancel` (no `GroupScope`), `Scavenge`, `Stats` (counts),
+     `TelemetrySnapshot`, `ClientDeathStats`, `ReadyPointers`, and L1/L2/L3/0 scope methods.
+   - Scatter-gather error precedence: transport error or `ErrMutationOutcomeUnknown` beats
+     `ErrNotFound`. Fan-out writes are idempotent and versioned; client retries failed shards to
+     convergence.
+
+8. **D8 — Transport & admission (zero changes to `cluster/tcp`)**:
+   - `ClaimWork` uses `CallBulk` (`forceBulk = true`).
+   - One node-wide `ClaimWorkLimit` (default `512`, with reject metric); excess calls fail fast
+     with `statestore.ErrLimitExceeded` and client backs off with `50–200 ms` jitter.
+   - When queue shards are mounted, `clusterfx` sizes `MaxConcurrentBulkHandlers >= ClaimWorkLimit + 512`
+     so parked `ClaimWork` calls never consume more than half of bulk handlers.
+
+9. **D9 — 2-family snapshots, locked `FlushForSnapshot` fallback & shared Pebble cache**:
+   - `FlushForSnapshot` runs the existing yield loop first; if continuous writes prevent
+     convergence (confirmed `0.0%` unlocked writes in Commit 1 baseline), it executes one attempt
+     holding `coldGateMu + cmu` across a single `wal.PersistCommittedLSN(applied)` (catchup-only;
+     one `wal.ckpt` fsync behind WAL-wide `ckptMu`, inside the `20 ms` budget on Linux NVMe).
+   - `PinSnapshotWithHandle` records `snapLSN` in `shardSnapPin` and runs one internal checkpoint
+     cut under already-held `reclaimMu -> applyMu -> coldGateMu` if a concurrent primary spill
+     advanced `cold.MaxPersistedLSN() > hotCkptLSN` (`<= durableLSN`) instead of flaking with
+     `ErrSnapshotTooNew`. `MaintainCold` uses store-side `MinActiveSnapLSN()`.
+   - Engine tags distinguish cold + index backends: `coldqueue-odirect+pebbleidx/v1`,
+     `coldqueue-odirect+memidx/v1`, and `coldqueue-mem+memidx/v1`. Zero-byte snapshot files are
+     supported via `WriteSnapshotChunk(family, name, 0, nil)` + `FinalizeSnapshotFile`.
+   - Shared `*pebble.Cache` budget enforced with overflow checks via
+     `ValidateSharedPebbleCacheBudget(cache, minBlock, kvReplicas, kvMem, queueReplicas, queueMem)`
+     from `mountKVShard`, `mountQueueShard`, and `clusterfx.Config.Validate`.
+
+10. **D10 — Monotonic `NowMS` across terms**:
+    - Staging stamps `max(clock.NowMS(), lastAppliedNowMS)`; `Table` tracks `lastAppliedNowMS` from
+      applied ops and persists it in `0x13` checkpoints so leader clock skew never prematurely
+      expires confirmed leases.
+
+11. **D11 — `ssqueue` cluster-safety contract**:
+    - `GetItem` / `InspectItem` accept `GetItemReq` / `InspectItemReq` (carrying `Pointer` /
+      `GroupScope` from `groupScopeForItem`, never raw `scope.FunctionID`); `ItemsByGroup` and
+      `CancelGroupReq` carry `GroupScope` hints.
+    - Read/inspect methods (`Stats`, `GroupSketches`, `TelemetrySnapshot`, `ClientDeathStats`,
+      `InspectBucket`, `IsScopePaused`, `ScopeStats`, `ListPointers`, `ReadyPointers`) return
+      `(T, error)` and accept `ctx`.
+    - Remote `stqueue.ErrClosed` backs off/retries in `scanner.go` rather than terminating `Run()`;
+      `rollbackSingleton` re-reads before deleting on `ErrMutationOutcomeUnknown`; `ConfirmLease` /
+      `ExtendLease` return authoritative server lease expiry; `unclaimItemsBestEffort` lets the
+      `2 s` provisional TTL recover `ErrMutationOutcomeUnknown`; `NewCluster` rejects nil KV
+      (requiring `NewClusterKVBackend(*cluster.Client)` with `Delete(expectedVersion==0)` parity);
+      cluster scanner drops client-side L1–L3 `IsScopePaused` checks, caches `IsMigrationLocked`
+      per `FunctionID` per batch, and paginates `PeekPointer` using `Truncated`.
+
+12. **D12 — Wire protocol, pagination & lockrank**:
+    - Message IDs start at `128` (core 8 ops first, then admin/fan-out); `WireErrQueue*` appended
+      to the end of the `client_codec.go` iota list.
+    - `QueuePeekPointerResp`, `ListPointers`, `ReadyPointers`, and `ItemsByGroup` bound responses
+      below `32 MiB` (returning `>= 1` item + `Truncated` for client pagination); requests are
+      checked locally against `tcp.MaxBulkFrameBytes`.
+    - `isRetryableClientError` treats `stqueue.ErrFenced` and `stqueue.ErrClosed` as retryable.
+    - **Lockrank extension (`internal/lockrank/ranks.go`)**: append 7 leaf locks strictly after
+      `QueueTombLeaf [29]`: `QueueApplyState [30]`, `QueueCommitWait [31]`, `QueueUnfence [32]`,
+      `QueueHook [33]`, `QueueWaiter [34]`, `QueueTail [35]`, `QueueReady [36]`. None is held while
+      calling into `Table`; `pauseAndDrainOps` runs before `QueueReclaim`/`QueueApply`, and
+      `stageMu.RLock()` is released before `wal.WaitDurable`.
+    - **Background loops**: generalized commit-persist loop (`HasPendingApply`,
+      `NotifyPersistedCommit`, applier wake), `walReclaimLoop` (`ReclaimWALContext`), leader-only
+      `queueLeaderLoop` (`PromoteDue`, `UnparkExpired`, `Scavenge`, `ReadyHub` deferrals), and
+      all-replica `queueMaintLoop` (`MaintainCold` with `MinActiveSnapLSN()`).
+
+### Deferred Out of Stage 5 First Slice
+
+- `ItemKey -> shard` client cache (stateless executor pods miss per-pod caches).
+- Per-shard / two-tier `ClaimWork` limit (start with one node-wide `ClaimWorkLimit`).
+- Dedicated long-poll semaphore in `cluster/tcp`.
+- 3-attempt checkpoint convergence (D9 uses one locked fallback attempt).
+- Cross-shard check on `CommitLease.Next` (`ssqueue` does not call `CommitLease`).
+- `MsgQueueWatchReady` admin long-poll.
+- `K > 1` sub-sharding and dynamically adding queue shards after `CmdInit`.
 
 ---
 
@@ -333,10 +416,13 @@ the wire by Stage 5's `cluster.Client`.
    - **`ssqueue.Shard` has zero per-item Go heap maps**: all live-item, lease, pointer, and
      idempotency state lives authoritatively in `pkg/statestore/queue`. `LeaseID (ulid.ULID)`
      packs `(expiresAtMS [48b], slot [16b], leaseToken [64b])` so `ExtendLease`, `Dequeue`, and
-     `Requeue` operate directly on `ItemIDHash` + `LeaseToken`; `Peek` / `PartitionPeek` /
-     `AccountPeek` / `PeekAccountPartitions` / `StatusCount` query `ListPointers(scope, level)`
-     directly (discovering L0-future, parked, paused, and sequential-busy pointers across restarts
-     and cluster nodes).
+     `Requeue` operate directly on `ItemIDHash` + `LeaseToken`; **important routing note**: the
+     16-bit `slot` field (`codec.go:219-238`, `PointerKey.Slot()`) is **not** used for cluster
+     routing — cluster lease routing uses the top 20 bits of `LeaseToken` (`LeaseToken >> 44`,
+     seeded via `TableOptions.LeaseTokenPrefix = uint64(shardID) << 44`, see Stage 5 D4). `Peek` /
+     `PartitionPeek` / `AccountPeek` / `PeekAccountPartitions` / `StatusCount` query
+     `ListPointers(scope, level)` directly (discovering L0-future, parked, paused, and
+     sequential-busy pointers across restarts and cluster nodes).
    - **First-class caller-controlled `Attempt`, `AtMS`, and `ScavengeCount`**: `EnqueueItem`
      passes `Attempt`, leased `Requeue` replaces payload and updates `Attempt` under an active
      `LeaseToken`, and `DecodeStoredItem` / `DecodeClaimedItem` overlay authoritative `AtMS`
@@ -372,7 +458,8 @@ the wire by Stage 5's `cluster.Client`.
      transitions 100% safe while legacy buckets drain and auto-prune.
    - `GroupID = RunID`; `Payload` uses existing `QueueItemToProto`/`QueueItemFromProto`
      (`convert.go:17`); `ConstraintKeys` stored alongside item; `LeaseID (ulid.ULID)` packs
-     `48-bit LeaseExpiresAtMS + 16-bit Slot/ShardID + 64-bit LeaseToken`.
+     `48-bit LeaseExpiresAtMS + 16-bit local slot (not used for cluster routing) + 64-bit LeaseToken`
+     (whose top 20 bits carry the owning cluster `ShardID` for O(1) lease routing).
    - First-class `Inspect()` / `debugapi` integration surfacing `GroupSketches` (Top-K noisy keys,
      HLL unique keys, log depth histogram), `ClientDeathStats`, `TelemetrySnapshot` (Little's
      Law), parked pointers, and hot vs. cold depth.
