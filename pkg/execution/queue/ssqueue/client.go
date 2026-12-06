@@ -103,12 +103,12 @@ type QueueClient interface {
 	TelemetrySnapshot(nowMS int64, opts stqueue.TopKOptions) stqueue.TopKSnapshot
 	ClientDeathStats() stqueue.ClientDeathSnapshot
 	InspectBucket(ptr stqueue.PointerKey) (stqueue.BucketInspection, bool)
-	InspectItem(ctx context.Context, itemIDHash uint64) (stqueue.ItemInspection, error)
+	InspectItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.ItemInspection, error)
 	SetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error
 	PauseScope(ctx context.Context, req stqueue.PauseScopeReq) error
 	UnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) error
 	IsScopePaused(level uint8, scopeID [16]byte) bool
-	GetItem(ctx context.Context, itemIDHash uint64) (stqueue.StoredItem, error)
+	GetItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.StoredItem, error)
 	PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) ([]stqueue.StoredItem, error)
 	ScopeStats(scope stqueue.ScopePath, level uint8) stqueue.ScopeStatsResp
 	ListPointers(scope stqueue.ScopePath, level uint8) []stqueue.PointerSummary

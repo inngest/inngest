@@ -72,7 +72,7 @@ type EnqueueReq struct {
 // EnqueueResp is returned by Enqueue and CommitLease.
 type EnqueueResp struct {
 	LSN        uint64
-	ItemIDHash uint64
+	ItemIDHash ItemKey
 	// ExistingGroupID is populated when Enqueue rejects a live duplicate with
 	// ErrDuplicateItem (zero on ErrIdempotentDuplicate or successful enqueue).
 	ExistingGroupID [16]byte
@@ -96,7 +96,7 @@ type ClaimBatchReq struct {
 type ClaimedItem struct {
 	Pointer             PointerKey
 	ItemID              []byte
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	AtMS                int64
 	EnqueueLSN          uint64
@@ -125,7 +125,7 @@ type ClaimBatchResp struct {
 
 // ExtendLeaseReq extends (and optionally confirms) an active lease.
 type ExtendLeaseReq struct {
-	ItemIDHash    uint64
+	ItemIDHash    ItemKey
 	LeaseToken    uint64
 	NewLeaseTTLMS int64
 	Confirm       bool
@@ -135,7 +135,7 @@ type ExtendLeaseReq struct {
 // ConfirmLeaseReq confirms a provisional lease (Provisional: true -> false)
 // and extends its deadline by LeaseTTLMS (defaults to DefaultLeaseTTLMS).
 type ConfirmLeaseReq struct {
-	ItemIDHash uint64
+	ItemIDHash ItemKey
 	LeaseToken uint64
 	LeaseTTLMS int64
 	ClientID   string
@@ -143,7 +143,7 @@ type ConfirmLeaseReq struct {
 
 // AckLeaseReq permanently completes and removes an active lease.
 type AckLeaseReq struct {
-	ItemIDHash uint64
+	ItemIDHash ItemKey
 	LeaseToken uint64
 	ClientID   string
 	// IdempotencyTTLMS optionally records ItemIDHash in the replicated seenRing
@@ -174,7 +174,7 @@ type UnclaimAndParkReq struct {
 // RequeueReq returns a leased item back into the queue at NewAtMS, optionally
 // moving pointers or updating flags/payload.
 type RequeueReq struct {
-	ItemIDHash     uint64
+	ItemIDHash     ItemKey
 	LeaseToken     uint64
 	NewAtMS        int64
 	NewPointer     *PointerKey
@@ -194,7 +194,7 @@ type CancelGroupReq struct {
 // CancelItemReq cancels one specific item by ItemIDHash.
 type CancelItemReq struct {
 	Pointer    PointerKey
-	ItemIDHash uint64
+	ItemIDHash ItemKey
 	GroupID    [16]byte
 }
 
@@ -241,7 +241,7 @@ type ScavengeResp struct {
 
 // GroupJobSummary describes one tracked live job for a GroupID.
 type GroupJobSummary struct {
-	ItemIDHash  uint64
+	ItemIDHash  ItemKey
 	PointerHash coldqueue.PointerHash
 	Pointer     PointerKey
 	AtMS        int64
@@ -357,7 +357,7 @@ const (
 type StoredItem struct {
 	Pointer             PointerKey
 	ItemID              []byte
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	AtMS                int64
 	EnqueueLSN          uint64
@@ -415,14 +415,34 @@ type PointerSummary struct {
 	Sequential              bool
 }
 
+// GetItemReq requests a point-in-time snapshot of one item by ItemIDHash, with
+// optional Pointer / GroupScope routing hints for cluster mode.
+type GetItemReq struct {
+	ItemIDHash ItemKey
+	Pointer    *PointerKey
+	GroupScope [16]byte
+}
+
+// InspectItemReq requests a diagnostic snapshot of one item by ItemIDHash, with
+// optional Pointer / GroupScope routing hints for cluster mode.
+type InspectItemReq struct {
+	ItemIDHash ItemKey
+	Pointer    *PointerKey
+	GroupScope [16]byte
+}
+
 // MutateItemByIDReq mutates or deletes an item by ItemIDHash without requiring
 // a LeaseToken or PointerKey, across HeadWindow, L0, Cold, or InProg.
+// Optional Pointer / GroupScope hints allow Stage 5 cluster routing without
+// scatter-gather.
 //
 // MutateItemByID intentionally does NOT support payload replacement; callers
 // needing to replace an item's payload must have an active LeaseToken and use
 // Requeue(ReplacePayload: true).
 type MutateItemByIDReq struct {
-	ItemIDHash       uint64
+	ItemIDHash       ItemKey
+	Pointer          *PointerKey
+	GroupScope       [16]byte
 	Delete           bool
 	IdempotencyTTLMS int64
 	HasAtMS          bool
@@ -485,7 +505,7 @@ type QueueStore interface {
 	PauseScope(ctx context.Context, req PauseScopeReq) error
 	UnpauseScope(ctx context.Context, req PauseScopeReq) error
 	IsScopePaused(level uint8, scopeID [16]byte) bool
-	GetItem(ctx context.Context, itemIDHash uint64) (StoredItem, error)
+	GetItem(ctx context.Context, itemIDHash ItemKey) (StoredItem, error)
 	PeekPointer(ctx context.Context, req PeekPointerReq) ([]StoredItem, error)
 	ScopeStats(scope ScopePath, level uint8) ScopeStatsResp
 	ListPointers(scope ScopePath, level uint8) []PointerSummary
@@ -497,7 +517,7 @@ type QueueStore interface {
 	ClientDeathStats() ClientDeathSnapshot
 	TelemetrySnapshot(nowMS int64, opts TopKOptions) TopKSnapshot
 	InspectBucket(ptr PointerKey) (BucketInspection, bool)
-	InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspection, error)
+	InspectItem(ctx context.Context, itemIDHash ItemKey) (ItemInspection, error)
 	Stats() QueueStats
 	Close() error
 }

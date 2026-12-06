@@ -143,7 +143,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	}
 	t.trackerMu.Unlock()
 
-	seenHot := make(map[uint64]struct{})
+	seenHot := make(map[ItemKey]struct{})
 	ptrIdx := make(map[PointerKey]int)
 	type deadColdPtr struct {
 		stripeIdx int
@@ -212,7 +212,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	// yet: ColdQueueStore's PopOffsets already advanced past them, so storing
 	// them in HeadItems (and adjusting ColdCount / ColdRefs) guarantees zero
 	// crash loss across queue.pop.after_detach!
-	inTransitIncluded := make(map[uint64]struct{}, len(inTransitSnap))
+	inTransitIncluded := make(map[ItemKey]struct{}, len(inTransitSnap))
 	for _, it := range inTransitSnap {
 		ci := &it.Item
 		if _, alreadyHot := seenHot[ci.ItemIDHash]; alreadyHot {

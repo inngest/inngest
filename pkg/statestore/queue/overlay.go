@@ -67,7 +67,7 @@ type applyOutcome struct {
 	confirmedRequeued   int
 	droppedCanceled     int
 	scavengeDropped     int
-	scavengedIDs        []uint64
+	scavengedIDs        []ItemKey
 	acked               bool
 }
 

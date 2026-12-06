@@ -6,6 +6,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/cespare/xxhash/v2"
 )
 
 const (
@@ -988,7 +990,7 @@ func (tt *telemetryTracker) RecordScavenge(nowMS int64, ptr PointerKey, clientID
 	var cidHash uint64
 	if clientID != "" {
 		cidBytes = []byte(clientID)
-		cidHash = HashItemID(cidBytes)
+		cidHash = xxhash.Sum64(cidBytes)
 	}
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)
@@ -1033,7 +1035,7 @@ func (tt *telemetryTracker) RecordStaleTokenReject(nowMS int64, clientID string)
 		return
 	}
 	b := []byte(clientID)
-	h := HashItemID(b)
+	h := xxhash.Sum64(b)
 	ck := clientKeyFromString(clientID)
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)

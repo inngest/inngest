@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -712,6 +713,29 @@ func (a *Arena) allocPackedItem(itemID, constraintKeys, payload []byte, respectR
 	off += len(constraintKeys)
 	copy(dst[off:], payload)
 	return h, uint32(total), nil
+}
+
+// PackedItemIDMatches reports whether the stored ItemID in chunk h matches
+// itemID. If len(itemID) == 0, or the stored ItemID is empty, or h cannot be
+// read, it returns true (falling back to ItemKey equality).
+func (a *Arena) PackedItemIDMatches(h ArenaHandle, encodedLen uint32, itemID []byte) bool {
+	if len(itemID) == 0 || h == InvalidArenaHandle {
+		return true
+	}
+	a.mu.RLock()
+	raw, err := a.readLocked(h, int(encodedLen))
+	if err != nil {
+		a.mu.RUnlock()
+		return true
+	}
+	idSlice, _, _, err := unpackItemSlices(raw)
+	if err != nil || len(idSlice) == 0 {
+		a.mu.RUnlock()
+		return true
+	}
+	eq := bytes.Equal(idSlice, itemID)
+	a.mu.RUnlock()
+	return eq
 }
 
 // ReadPackedItemCopy copies (itemID, constraintKeys, payload) out of an

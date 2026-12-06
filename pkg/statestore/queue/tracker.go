@@ -19,19 +19,18 @@ const (
 	jobFlagInColdFIFO uint8 = 1 << 6
 
 	// Off-heap mmap slot layout for GroupJobTracker:
-	//   [0]       state (0=empty, 1=occupied, 2=tombstone)
-	//   [1]       inlineCount (0..2)
-	//   [2..4]    reserved
-	//   [4..8]    overflowIdx (0 = none, else 1-based index into overflow slice)
-	//   [8..24]   groupID [16]byte
-	//   [24..80]  job0 (56 bytes)
-	//   [80..136] job1 (56 bytes)
-	// Total = 136 bytes per slot (pointer-free, zero Go GC scanning).
-	trackerSlotSize      = 136
-	trackerJobRefBytes   = 56
-	trackerJobRefBytesV1 = 40
-	trackerJob0Off       = 24
-	trackerJob1Off       = 80
+	//   [0]        state (0=empty, 1=occupied, 2=tombstone)
+	//   [1]        inlineCount (0..2)
+	//   [2..4]     reserved
+	//   [4..8]     overflowIdx (0 = none, else 1-based index into overflow slice)
+	//   [8..24]    groupID [16]byte
+	//   [24..88]   job0 (64 bytes)
+	//   [88..152]  job1 (64 bytes)
+	// Total = 152 bytes per slot (pointer-free, zero Go GC scanning).
+	trackerSlotSize    = 152
+	trackerJobRefBytes = 64
+	trackerJob0Off     = 24
+	trackerJob1Off     = 88
 
 	trackerSlotEmpty    uint8 = 0
 	trackerSlotOccupied uint8 = 1
@@ -43,7 +42,7 @@ const (
 // JobRef is a fixed-size, pointer-free reference to one live queue item tracked
 // by GroupJobTracker.
 type JobRef struct {
-	ItemIDHash     uint64
+	ItemIDHash     ItemKey
 	PointerHash    coldqueue.PointerHash
 	AtMS           int64
 	EnqueueLSN     uint64
@@ -63,46 +62,31 @@ func (r JobRef) mutLSN() uint64 {
 }
 
 func encodeJobRef(dst []byte, ref JobRef) {
-	binary.LittleEndian.PutUint64(dst[0:8], ref.ItemIDHash)
-	binary.LittleEndian.PutUint64(dst[8:16], uint64(ref.PointerHash))
-	binary.LittleEndian.PutUint64(dst[16:24], uint64(ref.AtMS))
-	binary.LittleEndian.PutUint64(dst[24:32], ref.EnqueueLSN)
-	binary.LittleEndian.PutUint64(dst[32:40], ref.LastMutLSN)
-	binary.LittleEndian.PutUint64(dst[40:48], ref.ColdBlockEpoch)
-	binary.LittleEndian.PutUint32(dst[48:52], ref.ColdBlockID)
-	binary.LittleEndian.PutUint16(dst[52:54], ref.ColdSlot)
-	dst[54] = byte(ref.ColdBlkType)
-	dst[55] = ref.StateFlags
+	copy(dst[0:16], ref.ItemIDHash[:])
+	binary.LittleEndian.PutUint64(dst[16:24], uint64(ref.PointerHash))
+	binary.LittleEndian.PutUint64(dst[24:32], uint64(ref.AtMS))
+	binary.LittleEndian.PutUint64(dst[32:40], ref.EnqueueLSN)
+	binary.LittleEndian.PutUint64(dst[40:48], ref.LastMutLSN)
+	binary.LittleEndian.PutUint64(dst[48:56], ref.ColdBlockEpoch)
+	binary.LittleEndian.PutUint32(dst[56:60], ref.ColdBlockID)
+	binary.LittleEndian.PutUint16(dst[60:62], ref.ColdSlot)
+	dst[62] = byte(ref.ColdBlkType)
+	dst[63] = ref.StateFlags
 }
 
 func decodeJobRef(src []byte) JobRef {
-	return JobRef{
-		ItemIDHash:     binary.LittleEndian.Uint64(src[0:8]),
-		PointerHash:    coldqueue.PointerHash(binary.LittleEndian.Uint64(src[8:16])),
-		AtMS:           int64(binary.LittleEndian.Uint64(src[16:24])),
-		EnqueueLSN:     binary.LittleEndian.Uint64(src[24:32]),
-		LastMutLSN:     binary.LittleEndian.Uint64(src[32:40]),
-		ColdBlockEpoch: binary.LittleEndian.Uint64(src[40:48]),
-		ColdBlockID:    binary.LittleEndian.Uint32(src[48:52]),
-		ColdSlot:       binary.LittleEndian.Uint16(src[52:54]),
-		ColdBlkType:    coldqueue.BlockType(src[54]),
-		StateFlags:     src[55],
-	}
-}
-
-func decodeJobRefV1(src []byte) JobRef {
-	enq := binary.LittleEndian.Uint64(src[24:32])
-	return JobRef{
-		ItemIDHash:  binary.LittleEndian.Uint64(src[0:8]),
-		PointerHash: coldqueue.PointerHash(binary.LittleEndian.Uint64(src[8:16])),
-		AtMS:        int64(binary.LittleEndian.Uint64(src[16:24])),
-		EnqueueLSN:  enq,
-		LastMutLSN:  enq,
-		ColdBlockID: binary.LittleEndian.Uint32(src[32:36]),
-		ColdSlot:    binary.LittleEndian.Uint16(src[36:38]),
-		ColdBlkType: coldqueue.BlockType(src[38]),
-		StateFlags:  src[39],
-	}
+	var ref JobRef
+	copy(ref.ItemIDHash[:], src[0:16])
+	ref.PointerHash = coldqueue.PointerHash(binary.LittleEndian.Uint64(src[16:24]))
+	ref.AtMS = int64(binary.LittleEndian.Uint64(src[24:32]))
+	ref.EnqueueLSN = binary.LittleEndian.Uint64(src[32:40])
+	ref.LastMutLSN = binary.LittleEndian.Uint64(src[40:48])
+	ref.ColdBlockEpoch = binary.LittleEndian.Uint64(src[48:56])
+	ref.ColdBlockID = binary.LittleEndian.Uint32(src[56:60])
+	ref.ColdSlot = binary.LittleEndian.Uint16(src[60:62])
+	ref.ColdBlkType = coldqueue.BlockType(src[62])
+	ref.StateFlags = src[63]
+	return ref
 }
 
 type coldLiveEntry struct {
@@ -125,7 +109,7 @@ type groupJobTracker struct {
 
 	// itemToGroup enables O(1) lookup of GroupID from ItemIDHash (for CancelItem
 	// when caller omits GroupID, and state-transition updates).
-	itemToGroup map[uint64][16]byte
+	itemToGroup map[ItemKey][16]byte
 	// ptrByHash maps active PointerHash -> PointerKey so CancelGroup/BulkCancel
 	// and ItemsByGroup can resolve stripes and full PointerKeys in O(1).
 	// Entries are reference-counted by ptrRefCount and pruned when 0 live jobs
@@ -138,7 +122,7 @@ type groupJobTracker struct {
 	// ColdQueueStore TombstoneCheck callbacks evaluate liveness in O(1) with
 	// zero full-shard scan, zero allocations, and zero lockrank inversions.
 	coldLiveMu sync.RWMutex
-	coldLive   map[uint64]coldLiveEntry
+	coldLive   map[ItemKey]coldLiveEntry
 }
 
 func newGroupJobTracker() (*groupJobTracker, error) {
@@ -148,10 +132,10 @@ func newGroupJobTracker() (*groupJobTracker, error) {
 	}
 	return &groupJobTracker{
 		tbl:         tbl,
-		itemToGroup: make(map[uint64][16]byte),
+		itemToGroup: make(map[ItemKey][16]byte),
 		ptrByHash:   make(map[coldqueue.PointerHash]PointerKey),
 		ptrRefCount: make(map[coldqueue.PointerHash]int64),
-		coldLive:    make(map[uint64]coldLiveEntry),
+		coldLive:    make(map[ItemKey]coldLiveEntry),
 	}, nil
 }
 
@@ -173,13 +157,13 @@ func (g *groupJobTracker) decPtrRefLocked(h coldqueue.PointerHash) {
 	g.ptrRefCount[h] = c - 1
 }
 
-func (g *groupJobTracker) setColdLive(itemIDHash uint64, ptrHash coldqueue.PointerHash, enqueueLSN uint64, mutLSN uint64) {
+func (g *groupJobTracker) setColdLive(itemIDHash ItemKey, ptrHash coldqueue.PointerHash, enqueueLSN uint64, mutLSN uint64) {
 	g.coldLiveMu.Lock()
 	g.coldLive[itemIDHash] = coldLiveEntry{ptrHash: ptrHash, enqueueLSN: enqueueLSN, mutLSN: mutLSN}
 	g.coldLiveMu.Unlock()
 }
 
-func (g *groupJobTracker) delColdLive(itemIDHash uint64) {
+func (g *groupJobTracker) delColdLive(itemIDHash ItemKey) {
 	g.coldLiveMu.Lock()
 	delete(g.coldLive, itemIDHash)
 	g.coldLiveMu.Unlock()
@@ -188,7 +172,7 @@ func (g *groupJobTracker) delColdLive(itemIDHash uint64) {
 // IsLiveColdItem reports in O(1) (0 allocs, leaf RLock) whether itemIDHash is
 // currently tracked as a live cold item with matching enqueueLSN (and matching
 // ptrHash when filterPtr is true).
-func (g *groupJobTracker) IsLiveColdItem(filterPtr bool, ptrHash coldqueue.PointerHash, itemIDHash uint64, enqueueLSN uint64) bool {
+func (g *groupJobTracker) IsLiveColdItem(filterPtr bool, ptrHash coldqueue.PointerHash, itemIDHash ItemKey, enqueueLSN uint64) bool {
 	g.coldLiveMu.RLock()
 	ent, ok := g.coldLive[itemIDHash]
 	g.coldLiveMu.RUnlock()
@@ -204,7 +188,7 @@ func (g *groupJobTracker) IsLiveColdItem(filterPtr bool, ptrHash coldqueue.Point
 // IsLiveColdItemMut reports in O(1) (0 allocs, leaf RLock) whether itemIDHash
 // is currently tracked as a live cold item with matching enqueueLSN,
 // itemMutLSN >= tracked mutLSN, and matching ptrHash when filterPtr is true.
-func (g *groupJobTracker) IsLiveColdItemMut(filterPtr bool, ptrHash coldqueue.PointerHash, itemIDHash uint64, enqueueLSN uint64, itemMutLSN uint64) bool {
+func (g *groupJobTracker) IsLiveColdItemMut(filterPtr bool, ptrHash coldqueue.PointerHash, itemIDHash ItemKey, enqueueLSN uint64, itemMutLSN uint64) bool {
 	g.coldLiveMu.RLock()
 	ent, ok := g.coldLive[itemIDHash]
 	g.coldLiveMu.RUnlock()
@@ -431,7 +415,7 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 }
 
 // GetByItem returns the JobRef and GroupID for itemIDHash if tracked.
-func (g *groupJobTracker) GetByItem(itemIDHash uint64) (JobRef, [16]byte, bool) {
+func (g *groupJobTracker) GetByItem(itemIDHash ItemKey) (JobRef, [16]byte, bool) {
 	gid, ok := g.itemToGroup[itemIDHash]
 	if !ok {
 		return JobRef{}, [16]byte{}, false
@@ -461,7 +445,7 @@ func (g *groupJobTracker) GetByItem(itemIDHash uint64) (JobRef, [16]byte, bool) 
 }
 
 // UpdateItem updates an existing JobRef in place via fn.
-func (g *groupJobTracker) UpdateItem(itemIDHash uint64, fn func(*JobRef)) bool {
+func (g *groupJobTracker) UpdateItem(itemIDHash ItemKey, fn func(*JobRef)) bool {
 	gid, ok := g.itemToGroup[itemIDHash]
 	if !ok {
 		return false
@@ -526,7 +510,7 @@ func (g *groupJobTracker) UpdateItem(itemIDHash uint64, fn func(*JobRef)) bool {
 }
 
 // RemoveItem removes one JobRef by itemIDHash and returns it.
-func (g *groupJobTracker) RemoveItem(itemIDHash uint64) (JobRef, [16]byte, bool) {
+func (g *groupJobTracker) RemoveItem(itemIDHash ItemKey) (JobRef, [16]byte, bool) {
 	gid, ok := g.itemToGroup[itemIDHash]
 	if !ok {
 		return JobRef{}, [16]byte{}, false
@@ -666,7 +650,7 @@ func (g *groupJobTracker) RemoveGroup(groupID [16]byte) []JobRef {
 // RemoveMatchingCold removes and returns all cold JobRefs matching pred
 // (used by OpBulkCancel and OpCancelPointer to decrement coldCount exactly once).
 func (g *groupJobTracker) RemoveMatchingCold(pred func(groupID [16]byte, ref JobRef) bool) []JobRef {
-	var toRemove []uint64
+	var toRemove []ItemKey
 	for i := 0; i < g.tbl.slots; i++ {
 		sl := g.tbl.slot(i)
 		if sl[0] != trackerSlotOccupied {

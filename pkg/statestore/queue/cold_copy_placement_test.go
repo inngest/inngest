@@ -79,8 +79,8 @@ func runColdCopyPlacement(t *testing.T, seed int64, rounds int, buggify bool) pl
 		makeScopedPtr(3, 4, 5, 6, 1, 203),
 	}
 	payload := bytes.Repeat([]byte("q"), 2048)
-	ids := map[uint64]string{}
-	got := map[uint64]int{}
+	ids := map[ItemKey]string{}
+	got := map[ItemKey]int{}
 	var res placementRun
 	step := 0
 	check := func(what string) {
@@ -145,18 +145,18 @@ func runColdCopyPlacement(t *testing.T, seed int64, rounds int, buggify bool) pl
 		}
 		spill()
 
-		var picked []uint64
+		var picked []ItemKey
 		for id := range ids {
 			if r, ok := coldCopyRefOf(tbl, id); ok && r.StateFlags&jobFlagInCold != 0 {
 				picked = append(picked, id)
 			}
 		}
-		sort.Slice(picked, func(i, j int) bool { return picked[i] < picked[j] })
+		sort.Slice(picked, func(i, j int) bool { return picked[i].Less(picked[j]) })
 		rng.Shuffle(len(picked), func(i, j int) { picked[i], picked[j] = picked[j], picked[i] })
 		if len(picked) > 6 {
 			picked = picked[:6]
 		}
-		old := map[uint64]coldCopyBlockKey{}
+		old := map[ItemKey]coldCopyBlockKey{}
 		clk.Advance(100 * time.Millisecond)
 		for _, id := range picked {
 			if r, _ := coldCopyRefOf(tbl, id); r.StateFlags&jobFlagHasColdLoc != 0 {

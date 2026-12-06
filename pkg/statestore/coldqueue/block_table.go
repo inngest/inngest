@@ -233,7 +233,7 @@ type dedicatedBuf struct {
 	pageFirstRecOff [DataPagesPerBlock]uint16
 	sortedDirty     bool   // true when LanePriority items were appended out of (AtMS, ItemIDHash) order
 	lastAtMS        int64  // AtMS of last item in buffer (tracks monotonic sortedness)
-	lastItemIDHash  uint64 // ItemIDHash of last item in buffer
+	lastItemIDHash  ItemKey // ItemIDHash of last item in buffer
 	totalItems      uint32
 	totalValidBytes uint32
 	minAtMS         int64

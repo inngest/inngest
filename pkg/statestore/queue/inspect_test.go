@@ -37,7 +37,7 @@ func TestGetItem_AllTiers(t *testing.T) {
 	}
 
 	// Enqueue 4 immediate items so items 3 & 4 spill to Cold (K_hot=2).
-	var hashes [4]uint64
+	var hashes [4]ItemKey
 	for i := 0; i < 4; i++ {
 		id := fmt.Sprintf("imm-%d", i)
 		r, err := tbl.Enqueue(ctx, EnqueueReq{
@@ -271,7 +271,7 @@ type countingInspectionColdStore struct {
 	peekFIFOCalls atomic.Int64
 }
 
-func (c *countingInspectionColdStore) ReadItemAt(ctx context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, itemIDHash uint64, enqueueLSN uint64, mutLSN uint64, atMS int64, hint coldqueue.ColdLocHint) (coldqueue.ColdItem, bool, error) {
+func (c *countingInspectionColdStore) ReadItemAt(ctx context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, itemIDHash ItemKey, enqueueLSN uint64, mutLSN uint64, atMS int64, hint coldqueue.ColdLocHint) (coldqueue.ColdItem, bool, error) {
 	c.readItemCalls.Add(1)
 	return c.fakeColdQueueStore.ReadItemAt(ctx, vshard, ptr, itemIDHash, enqueueLSN, mutLSN, atMS, hint)
 }
@@ -309,7 +309,7 @@ func TestColdInspection_MockInterfaceAndConcurrency(t *testing.T) {
 	ptr := makeScopedPtr(7, 8, 9, 10, 1, 42)
 	gid := makeGroupIDWithTS(now, 1)
 
-	var hashes [5]uint64
+	var hashes [5]ItemKey
 	for i := 0; i < 5; i++ {
 		r, err := tbl.Enqueue(ctx, EnqueueReq{
 			Pointer: ptr,
@@ -636,7 +636,7 @@ func TestInspectItem_ColdDirtyMutateDelete_ColdWheelExclusion_AndHotColdFloor(t 
 	base := clk.NowMS()
 
 	// Enqueue 6 immediate items (K=2 -> 2 stay Hot, 4 spill to Cold FIFO after FlushAndCheckpoint).
-	ids := make([]uint64, 6)
+	ids := make([]ItemKey, 6)
 	for i := 0; i < 6; i++ {
 		r, err := tbl.Enqueue(ctx, EnqueueReq{
 			Pointer: ptr,

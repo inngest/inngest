@@ -26,12 +26,12 @@ var errMutateStaleSnapshot = errors.New("statestore/queue: stale mutate snapshot
 // methods so queue/ compiles independently while seamlessly using
 // ODirectFIFOWheelStore's inspection API.
 type coldInspectionStore interface {
-	ReadItemAt(ctx context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, itemIDHash uint64, enqueueLSN uint64,
+	ReadItemAt(ctx context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, itemIDHash ItemKey, enqueueLSN uint64,
 		mutLSN uint64, atMS int64, hint coldqueue.ColdLocHint) (coldqueue.ColdItem, bool, error)
 	PeekFIFO(ctx context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, lane coldqueue.LaneID,
 		fromMS, untilMS int64, maxItems int, isCanceled func(item coldqueue.ColdItem) bool) ([]coldqueue.ColdItem, error)
 	EstimatePositionFIFO(ctx context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash,
-		itemIDHash uint64, enqueueLSN uint64, hint coldqueue.ColdLocHint,
+		itemIDHash ItemKey, enqueueLSN uint64, hint coldqueue.ColdLocHint,
 		isCanceled func(item coldqueue.ColdItem) bool) (ahead int64, exact bool, found bool, err error)
 }
 
@@ -193,8 +193,8 @@ type pendingEnqueue struct {
 type stripe struct {
 	mu              lockrank.Mutex[lockrank.QueueStripe]
 	ptrs            map[PointerKey]*pointerState
-	pendingEnqueues map[uint64]pendingEnqueue          // ItemIDHash -> staged LSN + GroupID
-	pendingClaims   map[uint64]uint64                  // ItemIDHash -> staged LSN
+	pendingEnqueues map[ItemKey]pendingEnqueue         // ItemIDHash -> staged LSN + GroupID
+	pendingClaims   map[ItemKey]uint64                 // ItemIDHash -> staged LSN
 	pendingSeqClaim map[PointerKey]uint64              // sequential pointer -> staged LSN
 	coldDirtyPtrs   map[coldqueue.PointerHash]struct{} // pointers that may have unpopped dead/mutated cold copies
 }
@@ -220,7 +220,7 @@ const (
 )
 
 type poppedDedupKey struct {
-	itemIDHash uint64
+	itemIDHash ItemKey
 	enqueueLSN uint64
 	mutLSN     uint64
 }
@@ -228,7 +228,7 @@ type poppedDedupKey struct {
 type pendingColdOp struct {
 	lsn        uint64
 	kind       pendingColdOpKind
-	itemIDHash uint64
+	itemIDHash ItemKey
 	enqueueLSN uint64
 	mutLSN     uint64
 	blockID    uint32
@@ -267,7 +267,7 @@ type Table struct {
 	trackerMu     lockrank.Mutex[lockrank.QueueTracker]
 	tracker       *groupJobTracker
 	tombstones    *tombstoneStore
-	inTransitCold map[uint64]inTransitColdItem
+	inTransitCold map[ItemKey]inTransitColdItem
 	ckptFlushLocs map[coldFlushLocKey]coldqueue.ColdLocHint
 
 	stripes [StripeCount]stripe
@@ -411,12 +411,12 @@ func NewTable(o TableOptions) (*Table, error) {
 		telemetry:        newTelemetryTracker(),
 		tracker:          tracker,
 		tombstones:       tombs,
-		inTransitCold:    make(map[uint64]inTransitColdItem),
+		inTransitCold:    make(map[ItemKey]inTransitColdItem),
 	}
 	for i := range t.stripes {
 		t.stripes[i].ptrs = make(map[PointerKey]*pointerState)
-		t.stripes[i].pendingEnqueues = make(map[uint64]pendingEnqueue)
-		t.stripes[i].pendingClaims = make(map[uint64]uint64)
+		t.stripes[i].pendingEnqueues = make(map[ItemKey]pendingEnqueue)
+		t.stripes[i].pendingClaims = make(map[ItemKey]uint64)
 		t.stripes[i].pendingSeqClaim = make(map[PointerKey]uint64)
 	}
 	if obs, ok := o.Cold.(coldqueue.ColdLocObserver); ok {

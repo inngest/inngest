@@ -22,7 +22,7 @@ import (
 type oracleItem struct {
 	Pointer          PointerKey
 	ItemID           []byte
-	ItemIDHash       uint64
+	ItemIDHash       ItemKey
 	GroupID          [16]byte
 	AtMS             int64
 	EnqueueLSN       uint64
@@ -37,9 +37,9 @@ type oracleItem struct {
 }
 
 type oracleModel struct {
-	items          map[uint64]*oracleItem
+	items          map[ItemKey]*oracleItem
 	canceledGroups map[[16]byte]uint64
-	canceledItems  map[uint64]uint64
+	canceledItems  map[ItemKey]uint64
 	parked         map[PointerKey]int64
 	sequential     map[PointerKey]bool
 	bulkRules      []BulkCancelRule
@@ -49,9 +49,9 @@ type oracleModel struct {
 
 func newOracleModel(maxParkTTLMS int64) *oracleModel {
 	return &oracleModel{
-		items:          make(map[uint64]*oracleItem),
+		items:          make(map[ItemKey]*oracleItem),
 		canceledGroups: make(map[[16]byte]uint64),
-		canceledItems:  make(map[uint64]uint64),
+		canceledItems:  make(map[ItemKey]uint64),
 		parked:         make(map[PointerKey]int64),
 		sequential:     make(map[PointerKey]bool),
 		maxParkTTLMS:   maxParkTTLMS,
@@ -215,7 +215,7 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		if len(list) == 0 {
 			return nil
 		}
-		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash < list[j].ItemIDHash })
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash.Less(list[j].ItemIDHash) })
 		return list[rng.Intn(len(list))]
 	}
 
@@ -238,7 +238,7 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		if len(all) == 0 {
 			return nil
 		}
-		sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash < all[j].ItemIDHash })
+		sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash.Less(all[j].ItemIDHash) })
 		return all[xrng.Intn(len(all))]
 	}
 
@@ -633,7 +633,7 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			} else if len(oracle.items) > 0 {
 				var pick *oracleItem
 				for _, it := range oracle.items {
-					if pick == nil || it.ItemIDHash < pick.ItemIDHash {
+					if pick == nil || it.ItemIDHash.Less(pick.ItemIDHash) {
 						pick = it
 					}
 				}
@@ -838,7 +838,7 @@ func (s ledgerState) String() string {
 type realColdLedgerItem struct {
 	Pointer             PointerKey
 	ItemID              []byte
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	AtMS                int64
 	EnqueueOrder        uint64
@@ -854,7 +854,7 @@ type realColdLedgerItem struct {
 }
 
 type realColdLedger struct {
-	items          map[uint64]*realColdLedgerItem
+	items          map[ItemKey]*realColdLedgerItem
 	canceledGroups map[[16]byte]bool
 	parked         map[PointerKey]int64
 	sequential     map[PointerKey]bool
@@ -867,7 +867,7 @@ type realColdLedger struct {
 
 func newRealColdLedger(maxParkTTLMS int64) *realColdLedger {
 	return &realColdLedger{
-		items:          make(map[uint64]*realColdLedgerItem),
+		items:          make(map[ItemKey]*realColdLedgerItem),
 		canceledGroups: make(map[[16]byte]bool),
 		parked:         make(map[PointerKey]int64),
 		sequential:     make(map[PointerKey]bool),
@@ -917,7 +917,7 @@ func (l *realColdLedger) eligibleForPointer(ptr PointerKey, nowMS int64) []*real
 		if out[i].AtMS != out[j].AtMS {
 			return out[i].AtMS < out[j].AtMS
 		}
-		return out[i].ItemIDHash < out[j].ItemIDHash
+		return out[i].ItemIDHash.Less(out[j].ItemIDHash)
 	})
 	return out
 }
@@ -970,7 +970,7 @@ func (l *realColdLedger) verifyAndApplyClaimBatch(
 ) int {
 	t.Helper()
 
-	dumpDiag := func(targetHash uint64) string {
+	dumpDiag := func(targetHash ItemKey) string {
 		st := tbl.stripeOf(ptr)
 		st.mu.Lock()
 		ps := st.ptrs[ptr]
@@ -1040,7 +1040,7 @@ func (l *realColdLedger) verifyAndApplyClaimBatch(
 		for _, wi := range eligible {
 			wantDesc = append(wantDesc, fmt.Sprintf("(%s at=%d hash=%x)", wi.ItemID, wi.AtMS, wi.ItemIDHash))
 		}
-		var targetHash uint64
+		var targetHash ItemKey
 		if len(eligible) > len(resp.Items) {
 			targetHash = eligible[len(resp.Items)].ItemIDHash
 		}
@@ -1285,7 +1285,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		if len(list) == 0 {
 			return nil
 		}
-		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash < list[j].ItemIDHash })
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash.Less(list[j].ItemIDHash) })
 		return list[rng.Intn(len(list))]
 	}
 
@@ -1299,7 +1299,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		if len(list) == 0 {
 			return nil
 		}
-		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash < list[j].ItemIDHash })
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash.Less(list[j].ItemIDHash) })
 		return list[rng.Intn(len(list))]
 	}
 
@@ -1988,6 +1988,6 @@ func pickLedgerX(r *rand.Rand, tbl *Table, l *realColdLedger, leased, preferCold
 	if len(all) == 0 {
 		return nil
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash < all[j].ItemIDHash })
+	sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash.Less(all[j].ItemIDHash) })
 	return all[r.Intn(len(all))]
 }

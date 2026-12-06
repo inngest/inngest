@@ -33,7 +33,7 @@ type Mutation struct {
 	Pointer        PointerKey
 	GroupID        [16]byte
 	GroupScope     [16]byte
-	ItemIDHash     uint64
+	ItemIDHash     ItemKey
 	ItemID         []byte
 	ConstraintKeys []byte
 	Payload        []byte

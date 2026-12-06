@@ -60,14 +60,14 @@ func runCrashLoopForSeed(t *testing.T, seed uint64, mode sim.PowerLossMode) {
 	}
 
 	s := openStore()
-	durableExpected := make(map[PointerHash]map[uint64]ColdItem) // ptr -> ItemIDHash -> ColdItem
+	durableExpected := make(map[PointerHash]map[ItemKey]ColdItem) // ptr -> ItemIDHash -> ColdItem
 	var lastDurableCkpt string
 	var lsn uint64 = 1
 
 	for round := 0; round < 8; round++ {
 		ptr := PointerHash(1 + (round % 3))
 		if durableExpected[ptr] == nil {
-			durableExpected[ptr] = make(map[uint64]ColdItem)
+			durableExpected[ptr] = make(map[ItemKey]ColdItem)
 		}
 
 		// 1. Append a durable wave (flushed via FlushUpTo) covering both 0x11 and 0x10.
@@ -147,17 +147,17 @@ func runCrashLoopForSeed(t *testing.T, seed uint64, mode sim.PowerLossMode) {
 				break
 			}
 		}
-		gotMap := make(map[uint64]ColdItem, len(drained))
+		gotMap := make(map[ItemKey]ColdItem, len(drained))
 		for _, it := range drained {
 			if _, dup := gotMap[it.ItemIDHash]; dup {
-				t.Fatalf("seed=%d duplicate item %d after recovery", seed, it.ItemIDHash)
+				t.Fatalf("seed=%d duplicate item %s after recovery", seed, it.ItemIDHash)
 			}
 			gotMap[it.ItemIDHash] = it
 		}
 		for idHash, want := range wantMap {
 			got, ok := gotMap[idHash]
 			if !ok {
-				t.Fatalf("seed=%d durable item %d (LSN %d) lost after crash!", seed, idHash, want.EnqueueLSN)
+				t.Fatalf("seed=%d durable item %s (LSN %d) lost after crash!", seed, idHash, want.EnqueueLSN)
 			}
 			assertItemsEqual(t, got, want)
 		}
@@ -926,7 +926,7 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 			t.Fatalf("expected sealed 0x10 block")
 		}
 
-		canceled := make(map[uint64]bool)
+		canceled := make(map[ItemKey]bool)
 		var decCount int32
 		for i, h := range hints {
 			if h.Valid && h.BlockID == targetBlock && i%20 != 0 {
@@ -937,7 +937,7 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 		if s.DecrementBlockLiveItems(targetBlock, targetEpoch, decCount) {
 			t.Fatalf("target block with 5%% live items must not be freed yet")
 		}
-		isCanceled := func(_ [16]byte, itemHash uint64, _ uint64) bool {
+		isCanceled := func(_ [16]byte, itemHash ItemKey, _ uint64) bool {
 			return canceled[itemHash]
 		}
 
@@ -1213,7 +1213,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 
 		// Put a small item in pointer 1's RAM staging slab (no disk I/O).
 		if _, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 1, PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: []byte("small"),
+			ItemIDHash: ItemKeyFromUint64(1), PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: []byte("small"),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=1: %v", err)
 		}
@@ -1226,7 +1226,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 		allocErr := make(chan error, 1)
 		go func() {
 			_, err := st.AppendFIFO(0, 2, LaneNormal, false, []ColdItem{{
-				ItemIDHash: 2, PointerHash: 2, AtMS: clk.NowMS(), EnqueueLSN: 2, Payload: make([]byte, 128<<10),
+				ItemIDHash: ItemKeyFromUint64(2), PointerHash: 2, AtMS: clk.NowMS(), EnqueueLSN: 2, Payload: make([]byte, 128<<10),
 			}})
 			allocDone.Store(true)
 			allocErr <- err
@@ -1247,7 +1247,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if ps.ItemsPopped != 1 || len(out) != 1 || out[0].ItemIDHash != 1 {
+			if ps.ItemsPopped != 1 || len(out) != 1 || out[0].ItemIDHash != ItemKeyFromUint64(1) {
 				t.Errorf("expected ptr=1 item popped while ptr=2 blocked in sync, got %d", ps.ItemsPopped)
 			}
 			return nil
@@ -1271,12 +1271,12 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 
 		// Seed one staging slab and one open dedicated buffer with dirty pages.
 		if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 10, PointerHash: 10, AtMS: clk.NowMS(), EnqueueLSN: 10, Payload: []byte("slab-item"),
+			ItemIDHash: ItemKeyFromUint64(10), PointerHash: 10, AtMS: clk.NowMS(), EnqueueLSN: 10, Payload: []byte("slab-item"),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=10: %v", err)
 		}
 		if _, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 20, PointerHash: 20, AtMS: clk.NowMS(), EnqueueLSN: 20, Payload: make([]byte, 128<<10),
+			ItemIDHash: ItemKeyFromUint64(20), PointerHash: 20, AtMS: clk.NowMS(), EnqueueLSN: 20, Payload: make([]byte, 128<<10),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=20: %v", err)
 		}
@@ -1328,7 +1328,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 		// Create a dedicated block, pin it via snapshot, pop it, write a superseding checkpoint
 		// so only the snapshot pin prevents recycling; then unpin() triggers recycleBlockLocked!
 		if _, err := st.AppendFIFO(0, 30, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 30, PointerHash: 30, AtMS: clk.NowMS(), EnqueueLSN: 30, Payload: make([]byte, 128<<10),
+			ItemIDHash: ItemKeyFromUint64(30), PointerHash: 30, AtMS: clk.NowMS(), EnqueueLSN: 30, Payload: make([]byte, 128<<10),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=30: %v", err)
 		}
@@ -1346,7 +1346,7 @@ func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
 
 		// Also keep an item on ptr=31 so concurrent read has real data.
 		if _, err := st.AppendFIFO(0, 31, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 31, PointerHash: 31, AtMS: clk.NowMS(), EnqueueLSN: 31, Payload: []byte("live"),
+			ItemIDHash: ItemKeyFromUint64(31), PointerHash: 31, AtMS: clk.NowMS(), EnqueueLSN: 31, Payload: []byte("live"),
 		}}); err != nil {
 			t.Fatalf("AppendFIFO ptr=31: %v", err)
 		}

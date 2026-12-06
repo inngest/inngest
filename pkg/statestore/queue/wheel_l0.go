@@ -58,14 +58,14 @@ type l0Wheel struct {
 	maxParkTTLMS int64
 
 	slots     [l0SlotCount]l0Slot
-	farFuture []l0Entry          // items > 60s ahead or slot-overflow awaiting cold spill / promotion
-	inTransit map[uint64]l0Entry // items detached by CollectDue* awaiting HeadWindow handoff
+	farFuture []l0Entry           // items > 60s ahead or slot-overflow awaiting cold spill / promotion
+	inTransit map[ItemKey]l0Entry // items detached by CollectDue* awaiting HeadWindow handoff
 	// index maps ItemIDHash -> exact (slot, pos) for O(1) lookup and swap-remove.
-	index map[uint64]l0Loc
+	index map[ItemKey]l0Loc
 	// byPtr indexes ItemIDHashes belonging to each PointerKey (including
 	// farFuture and inTransit) so per-pointer operations are O(ptr's L0 items)
 	// instead of scanning the entire shard wheel. Empty maps are deleted.
-	byPtr map[PointerKey]map[uint64]struct{}
+	byPtr map[PointerKey]map[ItemKey]struct{}
 	count int64
 
 	// Parked buckets indexed by PointerKey for O(1) update/unpark + scan for expiry.
@@ -82,9 +82,9 @@ func newL0Wheel(slotMaxBytes, maxParkTTLMS int64) *l0Wheel {
 	return &l0Wheel{
 		slotMaxBytes: slotMaxBytes,
 		maxParkTTLMS: maxParkTTLMS,
-		inTransit:    make(map[uint64]l0Entry),
-		index:        make(map[uint64]l0Loc),
-		byPtr:        make(map[PointerKey]map[uint64]struct{}),
+		inTransit:    make(map[ItemKey]l0Entry),
+		index:        make(map[ItemKey]l0Loc),
+		byPtr:        make(map[PointerKey]map[ItemKey]struct{}),
 		parked:       make(map[PointerKey]int64),
 	}
 }
@@ -98,16 +98,16 @@ func l0SlotIndex(atMS int64) int {
 	return idx
 }
 
-func (w *l0Wheel) addByPtrLocked(ptr PointerKey, id uint64) {
+func (w *l0Wheel) addByPtrLocked(ptr PointerKey, id ItemKey) {
 	m := w.byPtr[ptr]
 	if m == nil {
-		m = make(map[uint64]struct{}, 4)
+		m = make(map[ItemKey]struct{}, 4)
 		w.byPtr[ptr] = m
 	}
 	m[id] = struct{}{}
 }
 
-func (w *l0Wheel) delByPtrLocked(ptr PointerKey, id uint64) {
+func (w *l0Wheel) delByPtrLocked(ptr PointerKey, id ItemKey) {
 	m := w.byPtr[ptr]
 	if m == nil {
 		return
@@ -118,7 +118,7 @@ func (w *l0Wheel) delByPtrLocked(ptr PointerKey, id uint64) {
 	}
 }
 
-func (w *l0Wheel) getByLocLocked(id uint64, lc l0Loc) (l0Entry, bool) {
+func (w *l0Wheel) getByLocLocked(id ItemKey, lc l0Loc) (l0Entry, bool) {
 	switch lc.slot {
 	case l0IndexInTransit:
 		ent, ok := w.inTransit[id]
@@ -142,7 +142,7 @@ func (w *l0Wheel) getByLocLocked(id uint64, lc l0Loc) (l0Entry, bool) {
 // removeFromStorageLocked swap-removes id from its current bucket (slot,
 // farFuture, or inTransit) in O(1), keeping w.index[movedID].pos accurate.
 // Caller is responsible for updating w.index[id], w.byPtr, and w.count.
-func (w *l0Wheel) removeFromStorageLocked(id uint64, lc l0Loc) (l0Entry, bool) {
+func (w *l0Wheel) removeFromStorageLocked(id ItemKey, lc l0Loc) (l0Entry, bool) {
 	switch lc.slot {
 	case l0IndexInTransit:
 		ent, exists := w.inTransit[id]
@@ -230,7 +230,7 @@ func (w *l0Wheel) Add(ptr PointerKey, e hotEntry, farFuture bool) (added bool, o
 }
 
 // Has reports whether itemIDHash is currently in L0 or far-future DRAM staging.
-func (w *l0Wheel) Has(itemIDHash uint64) bool {
+func (w *l0Wheel) Has(itemIDHash ItemKey) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	_, ok := w.index[itemIDHash]
@@ -239,7 +239,7 @@ func (w *l0Wheel) Has(itemIDHash uint64) bool {
 
 // Get returns a copy of the L0 entry for itemIDHash if present (including
 // far-future and in-transit entries).
-func (w *l0Wheel) Get(itemIDHash uint64) (l0Entry, bool) {
+func (w *l0Wheel) Get(itemIDHash ItemKey) (l0Entry, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	lc, ok := w.index[itemIDHash]
@@ -247,6 +247,24 @@ func (w *l0Wheel) Get(itemIDHash uint64) (l0Entry, bool) {
 		return l0Entry{}, false
 	}
 	return w.getByLocLocked(itemIDHash, lc)
+}
+
+// WithEntry invokes fn with a copy of the L0 entry for itemIDHash while
+// QueueWheel is locked so concurrent Remove/Cancel cannot free its ArenaHandle
+// before fn finishes inspecting it.
+func (w *l0Wheel) WithEntry(itemIDHash ItemKey, fn func(l0Entry)) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lc, ok := w.index[itemIDHash]
+	if !ok {
+		return false
+	}
+	ent, exists := w.getByLocLocked(itemIDHash, lc)
+	if !exists {
+		return false
+	}
+	fn(ent)
+	return true
 }
 
 // PeekForPointer returns a non-destructive snapshot of all L0 entries belonging
@@ -281,7 +299,7 @@ func (w *l0Wheel) PeekForPointer(ptr PointerKey, fromMS, untilMS int64) []l0Entr
 
 // Remove deletes itemIDHash from L0 (including in-transit entries) in O(1) if
 // present and returns its entry.
-func (w *l0Wheel) Remove(itemIDHash uint64) (l0Entry, bool) {
+func (w *l0Wheel) Remove(itemIDHash ItemKey) (l0Entry, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	lc, ok := w.index[itemIDHash]
@@ -300,13 +318,13 @@ func (w *l0Wheel) Remove(itemIDHash uint64) (l0Entry, bool) {
 
 // HasEarlierForPointer reports whether L0 (including far-future and in-transit)
 // contains any item for ptr strictly earlier than (atMS, itemIDHash).
-func (w *l0Wheel) HasEarlierForPointer(ptr PointerKey, atMS int64, itemIDHash uint64) bool {
+func (w *l0Wheel) HasEarlierForPointer(ptr PointerKey, atMS int64, itemIDHash ItemKey) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.hasEarlierForPointerLocked(ptr, atMS, itemIDHash)
 }
 
-func (w *l0Wheel) hasEarlierForPointerLocked(ptr PointerKey, atMS int64, itemIDHash uint64) bool {
+func (w *l0Wheel) hasEarlierForPointerLocked(ptr PointerKey, atMS int64, itemIDHash ItemKey) bool {
 	ids := w.byPtr[ptr]
 	if len(ids) == 0 {
 		return false
@@ -326,7 +344,7 @@ func (w *l0Wheel) hasEarlierForPointerLocked(ptr PointerKey, atMS int64, itemIDH
 // RemoveIf atomically validates and deletes itemIDHash from L0 only when match
 // returns true (and, if sequential is true, no earlier item for the same
 // pointer exists in L0).
-func (w *l0Wheel) RemoveIf(itemIDHash uint64, sequential bool, match func(l0Entry) bool) (l0Entry, bool) {
+func (w *l0Wheel) RemoveIf(itemIDHash ItemKey, sequential bool, match func(l0Entry) bool) (l0Entry, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	lc, ok := w.index[itemIDHash]
@@ -463,7 +481,7 @@ func (w *l0Wheel) RemoveMatching(pred func(l0Entry) bool) []l0Entry {
 // TakeInTransit atomically claims an in-transit entry previously detached by
 // CollectDueL0 / CollectDueForPointer so it can be inserted into HeadWindow.
 // Returns (zero, false) if a concurrent cancel or claim already removed it.
-func (w *l0Wheel) TakeInTransit(itemIDHash uint64) (l0Entry, bool) {
+func (w *l0Wheel) TakeInTransit(itemIDHash ItemKey) (l0Entry, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	ent, ok := w.inTransit[itemIDHash]

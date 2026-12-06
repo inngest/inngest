@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -162,7 +163,7 @@ func (f *fakeColdQueueStore) AppendFIFO(vshard coldqueue.VShardID, ptr coldqueue
 		if a.AtMS != b.AtMS {
 			return a.AtMS < b.AtMS
 		}
-		return a.ItemIDHash < b.ItemIDHash
+		return a.ItemIDHash.Less(b.ItemIDHash)
 	})
 	return hints, nil
 }
@@ -579,7 +580,7 @@ func (f *fakeColdQueueStore) Stats() coldqueue.StoreStats {
 	st.BlocksFreed = f.blocksFreedTotal
 	return st
 }
-func (f *fakeColdQueueStore) ReadItemAt(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, itemIDHash uint64, enqueueLSN uint64, _ uint64, _ int64, hint coldqueue.ColdLocHint) (coldqueue.ColdItem, bool, error) {
+func (f *fakeColdQueueStore) ReadItemAt(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, itemIDHash ItemKey, enqueueLSN uint64, _ uint64, _ int64, hint coldqueue.ColdLocHint) (coldqueue.ColdItem, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -653,7 +654,7 @@ func (f *fakeColdQueueStore) PeekFIFO(_ context.Context, vshard coldqueue.VShard
 }
 
 func (f *fakeColdQueueStore) EstimatePositionFIFO(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash,
-	itemIDHash uint64, enqueueLSN uint64, _ coldqueue.ColdLocHint, isCanceled func(item coldqueue.ColdItem) bool) (int64, bool, bool, error) {
+	itemIDHash ItemKey, enqueueLSN uint64, _ coldqueue.ColdLocHint, isCanceled func(item coldqueue.ColdItem) bool) (int64, bool, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -1502,7 +1503,7 @@ func TestSketchesHLLTopKHistogramAndMerge(t *testing.T) {
 	scope := makeScope(1, 1, 1, 77)
 	// Node 1 observes 500 unique keys + hot key "hot-A" 40 times.
 	for i := 0; i < 500; i++ {
-		kh := HashItemID([]byte(fmt.Sprintf("n1-key-%d", i)))
+		kh := xxhash.Sum64([]byte(fmt.Sprintf("n1-key-%d", i)))
 		ptr := PointerKey{Scope: scope, BucketVer: 1, BucketID: uint64(i % 16), KeyHash: kh}
 		_, err := tbl1.Enqueue(ctx, EnqueueReq{
 			Pointer:   ptr,
@@ -1515,7 +1516,7 @@ func TestSketchesHLLTopKHistogramAndMerge(t *testing.T) {
 			t.Fatalf("n1 Enqueue: %v", err)
 		}
 	}
-	hotHash := HashItemID([]byte("hot-A"))
+	hotHash := xxhash.Sum64([]byte("hot-A"))
 	hotPtr := PointerKey{Scope: scope, BucketVer: 1, BucketID: 99, KeyHash: hotHash}
 	for i := 0; i < 40; i++ {
 		_, _ = tbl1.Enqueue(ctx, EnqueueReq{
@@ -1529,7 +1530,7 @@ func TestSketchesHLLTopKHistogramAndMerge(t *testing.T) {
 
 	// Node 2 observes 500 distinct keys + same hot key "hot-A" 35 times.
 	for i := 0; i < 500; i++ {
-		kh := HashItemID([]byte(fmt.Sprintf("n2-key-%d", i)))
+		kh := xxhash.Sum64([]byte(fmt.Sprintf("n2-key-%d", i)))
 		ptr := PointerKey{Scope: scope, BucketVer: 1, BucketID: uint64(i % 16), KeyHash: kh}
 		_, err := tbl2.Enqueue(ctx, EnqueueReq{
 			Pointer:   ptr,

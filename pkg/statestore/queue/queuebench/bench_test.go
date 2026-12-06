@@ -136,7 +136,7 @@ func runB1SteadyStateMixed(tb testing.TB, p b1Params) b1Result {
 
 	type cancelCandidate struct {
 		ptr  queue.PointerKey
-		hash uint64
+		hash queue.ItemKey
 		gid  [16]byte
 	}
 	var cancelRing []cancelCandidate
@@ -916,7 +916,7 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 	var seq uint64
 	groupIDs := make([][16]byte, p.numGroups)
 	type itemRef struct {
-		hash uint64
+		hash queue.ItemKey
 		gid  [16]byte
 	}
 	var singleCancelTargets []itemRef
@@ -1100,7 +1100,7 @@ func drainAllPointers(tb testing.TB, ctx context.Context, tbl *queue.Table, ptrs
 // after all live items have been drained.
 func reclaimEmptyColdBlocks(tb testing.TB, ctx context.Context, h *Harness) {
 	tb.Helper()
-	allCanceled := func(_ [16]byte, _ uint64, _ uint64) bool { return true }
+	allCanceled := func(_ [16]byte, _ coldqueue.ItemKey, _ uint64) bool { return true }
 	for i := 0; i < 16; i++ {
 		cs := h.ColdStats()
 		if cs.LiveBlocks-cs.CheckpointBlocks == 0 {

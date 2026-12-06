@@ -63,18 +63,18 @@ func openStaleCopyShard(t *testing.T, kHot int, promoteBytes, stagingBytes int64
 	return sh, sh.Table(), clk, cq
 }
 
-func staleCopyRef(tbl *Table, id uint64) (JobRef, bool) {
+func staleCopyRef(tbl *Table, id ItemKey) (JobRef, bool) {
 	tbl.trackerMu.Lock()
 	defer tbl.trackerMu.Unlock()
 	r, _, ok := tbl.tracker.GetByItem(id)
 	return r, ok
 }
 
-func staleCopyEnqueue(t *testing.T, tbl *Table, ptr PointerKey, name string, n int, atMS, stepMS int64, payload []byte) []uint64 {
+func staleCopyEnqueue(t *testing.T, tbl *Table, ptr PointerKey, name string, n int, atMS, stepMS int64, payload []byte) []ItemKey {
 	t.Helper()
 	ctx := context.Background()
 	gid := makeGroupIDWithTS(atMS, 1)
-	ids := make([]uint64, n)
+	ids := make([]ItemKey, n)
 	for i := 0; i < n; i++ {
 		r, err := tbl.Enqueue(ctx, EnqueueReq{
 			Pointer: ptr,
@@ -145,7 +145,7 @@ func TestColdStaleCopy_DedicatedBlockKeepsBlockmatesAfterRescheduleAndRespill(t 
 	base := clk.NowMS()
 	payload := bytes.Repeat([]byte("p"), 4096)
 	const n = 60
-	ids := make([]uint64, 0, n)
+	ids := make([]ItemKey, 0, n)
 	for i := 0; i < n; i++ {
 		ids = append(ids, staleCopyEnqueue(t, tbl, ptr, fmt.Sprintf("item%03d", i), 1, base+int64(i)*10, 0, payload)...)
 		if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
@@ -191,7 +191,7 @@ func claimAndRequeueAll(t *testing.T, tbl *Table, ptr PointerKey, n int) {
 	t.Helper()
 	ctx := context.Background()
 	type lease struct {
-		id  uint64
+		id  ItemKey
 		tok uint64
 		at  int64
 	}
@@ -451,14 +451,14 @@ func TestColdStaleCopy_CrashReplayOfHotMutateKeepsBlockmates(t *testing.T) {
 	base := env.clk.NowMS()
 	payload := bytes.Repeat([]byte("p"), 4096)
 	const n = 60
-	ids := make([]uint64, 0, n)
+	ids := make([]ItemKey, 0, n)
 	for i := 0; i < n; i++ {
 		ids = append(ids, staleCopyEnqueue(t, tbl, ptr, fmt.Sprintf("item%03d", i), 1, base+int64(i)*10, 0, payload)...)
 		if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
 			t.Fatalf("FlushAndCheckpoint: %v", err)
 		}
 	}
-	coldAtCheckpoint := map[uint64]bool{}
+	coldAtCheckpoint := map[ItemKey]bool{}
 	for _, id := range ids {
 		if r, ok := staleCopyRef(tbl, id); ok && r.StateFlags&jobFlagInCold != 0 && r.StateFlags&jobFlagHasColdLoc != 0 {
 			coldAtCheckpoint[id] = true

@@ -146,7 +146,7 @@ func (s *Shard) processClaimedBatch(
 	for idx, ci := range items {
 		qi, err := DecodeClaimedItem(ci)
 		if err != nil {
-			s.opts.log.Error("ssqueue: failed to decode claimed item payload", "error", err, "item_hash", ci.ItemIDHash)
+			s.opts.log.Error("ssqueue: failed to decode claimed item payload", "error", err, "item_hash", ci.ItemIDHash.String())
 			_ = s.client.AckLease(context.WithoutCancel(ctx), stqueue.AckLeaseReq{
 				ItemIDHash: ci.ItemIDHash,
 				LeaseToken: ci.LeaseToken,

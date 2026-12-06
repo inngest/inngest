@@ -38,7 +38,7 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 	type groupColdBlockDec struct {
 		id         uint32
 		epoch      uint64
-		itemIDHash uint64
+		itemIDHash ItemKey
 		enqueueLSN uint64
 		mutLSN     uint64
 	}
@@ -343,7 +343,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		oldDepth := ps.backlog()
 
 		// Scan HeadWindow for matching items.
-		var toDelHot []uint64
+		var toDelHot []ItemKey
 		ps.hw.ForEach(func(e hotEntry) bool {
 			if e.EnqueueLSN <= lsn {
 				ts := coldqueue.GroupTimestampMS(e.GroupID)

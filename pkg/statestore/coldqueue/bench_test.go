@@ -246,7 +246,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		items[i] = makeTestItem(uint64(i+1), 1, now+int64(i), gts, uint64(i+1), payloadSize)
 	}
 
-	isCanceled := func(groupID [16]byte, _ uint64, _ uint64) bool {
+	isCanceled := func(groupID [16]byte, _ ItemKey, _ uint64) bool {
 		ts := GroupTimestampMS(groupID)
 		return ts >= 1000 && ts <= 2000
 	}

@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -139,7 +138,7 @@ func BenchmarkRefillWith50kColdTracker(b *testing.B) {
 	batch := make([]coldqueue.ColdItem, 0, 1000)
 	for i := 0; i < 50_000; i++ {
 		id := []byte(fmt.Sprintf("cold-%06d", i))
-		h := xxhash.Sum64(id)
+		h := HashItemID(id)
 		gid := perfBenchULID(uint64(now), uint64(i+1))
 		batch = append(batch, coldqueue.ColdItem{
 			ItemIDHash:  h,
@@ -232,7 +231,7 @@ func BenchmarkScavengeWith10kUnexpiredLeases(b *testing.B) {
 	for i := 0; i < 10_000; i++ {
 		ip.Put(&InProgEntry{
 			Pointer:          ptr,
-			ItemIDHash:       uint64(i + 1),
+			ItemIDHash:       coldqueue.ItemKeyFromUint64(uint64(i + 1)),
 			LeaseToken:       uint64(i + 1),
 			LeaseExpiresAtMS: now + 30_000 + int64(i%10_000),
 		})
@@ -374,7 +373,7 @@ func BenchmarkStormPromotionPeakArena(b *testing.B) {
 		items := make([]coldqueue.ColdItem, 512)
 		for i := range items {
 			id := []byte(fmt.Sprintf("storm-%d-%04d", iter, i))
-			h := xxhash.Sum64(id)
+			h := HashItemID(id)
 			gid := perfBenchULID(uint64(now), uint64(iter*1000+i+1))
 			items[i] = coldqueue.ColdItem{
 				ItemIDHash:  h,

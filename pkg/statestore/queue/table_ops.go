@@ -13,15 +13,15 @@ import (
 // Primary QueueStore API
 // ============================================================================
 
-func (t *Table) validateEnqueueReq(req *EnqueueReq) (uint64, error) {
+func (t *Table) validateEnqueueReq(req *EnqueueReq) (ItemKey, error) {
 	if len(req.ItemID) == 0 || len(req.ItemID) > MaxItemIDBytes {
-		return 0, fmt.Errorf("statestore/queue: invalid ItemID length %d: %w", len(req.ItemID), ErrInvalidArg)
+		return ItemKey{}, fmt.Errorf("statestore/queue: invalid ItemID length %d: %w", len(req.ItemID), ErrInvalidArg)
 	}
 	if len(req.ConstraintKeys) > MaxConstraintKeysBytes {
-		return 0, fmt.Errorf("statestore/queue: ConstraintKeys too large: %w", ErrInvalidArg)
+		return ItemKey{}, fmt.Errorf("statestore/queue: ConstraintKeys too large: %w", ErrInvalidArg)
 	}
 	if len(req.Payload) > MaxItemPayloadBytes {
-		return 0, fmt.Errorf("statestore/queue: Payload too large: %w", ErrInvalidArg)
+		return ItemKey{}, fmt.Errorf("statestore/queue: Payload too large: %w", ErrInvalidArg)
 	}
 	return HashItemID(req.ItemID), nil
 }
@@ -105,27 +105,66 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 
 	st := t.stripeOf(req.Pointer)
 	st.mu.Lock()
-	// Check committed live state (hot, in-prog, tracker/L0/Cold) BEFORE
+	// Check committed live state (hot, in-prog, L0, tracker/Cold) BEFORE
 	// speculative pendingEnqueues so ExistingGroupID always reflects the
-	// committed owning group when present.
+	// committed owning group when present. Verify exact ItemID bytes when an
+	// ItemKey matches a resident item.
+	var residentMismatch bool
 	if ps, ok := st.ptrs[req.Pointer]; ok {
 		if existing, dup := ps.hw.GetByID(itemHash); dup {
-			st.mu.Unlock()
-			rec.refs = 1
-			t.releaseOverlayRec(rec)
-			return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existing.GroupID}, ErrDuplicateItem
+			if t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID) {
+				st.mu.Unlock()
+				rec.refs = 1
+				t.releaseOverlayRec(rec)
+				return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existing.GroupID}, ErrDuplicateItem
+			}
+			residentMismatch = true
 		}
 	}
-	if ip, leased := t.inProg.Get(itemHash); leased {
+	var dupInProg bool
+	var dupInProgGID [16]byte
+	t.inProg.WithEntry(itemHash, func(ip InProgEntry) {
+		if t.arena.PackedItemIDMatches(ip.ArenaHandle, ip.EncodedLen, req.ItemID) {
+			dupInProg = true
+			dupInProgGID = ip.GroupID
+		} else {
+			residentMismatch = true
+		}
+	})
+	if dupInProg {
 		st.mu.Unlock()
 		rec.refs = 1
 		t.releaseOverlayRec(rec)
-		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ip.GroupID}, ErrDuplicateItem
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupInProgGID}, ErrDuplicateItem
+	}
+	var dupL0 bool
+	var dupL0GID [16]byte
+	t.l0.WithEntry(itemHash, func(ent l0Entry) {
+		if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, req.ItemID) {
+			dupL0 = true
+			dupL0GID = ent.Entry.GroupID
+		} else {
+			residentMismatch = true
+		}
+	})
+	if dupL0 {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupL0GID}, ErrDuplicateItem
 	}
 	t.trackerMu.Lock()
-	_, existingGID, tracked := t.tracker.GetByItem(itemHash)
+	existingRef, existingGID, tracked := t.tracker.GetByItem(itemHash)
+	var otherHotPtr PointerKey
+	var checkOtherHot bool
+	if tracked && !residentMismatch && existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != req.Pointer.PointerHash() {
+		if p, ok := t.tracker.LookupPointer(existingRef.PointerHash); ok && p != req.Pointer {
+			otherHotPtr = p
+			checkOtherHot = true
+		}
+	}
 	canceled := false
-	if !tracked && t.tombstones.HasAny() {
+	if (!tracked || residentMismatch) && t.tombstones.HasAny() {
 		if _, ok := t.tombstones.IsGroupCanceled(req.GroupID); ok {
 			canceled = true
 		} else if _, ok := t.tombstones.IsItemCanceled(itemHash); ok {
@@ -135,7 +174,26 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 		}
 	}
 	t.trackerMu.Unlock()
-	if tracked {
+	if checkOtherHot {
+		st.mu.Unlock()
+		otherSt := t.stripeOf(otherHotPtr)
+		otherSt.mu.Lock()
+		dupOther := false
+		if ops := otherSt.ptrs[otherHotPtr]; ops != nil {
+			if existing, ok := ops.hw.GetByID(itemHash); ok {
+				dupOther = t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID)
+			}
+		}
+		otherSt.mu.Unlock()
+		if dupOther {
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, ErrDuplicateItem
+		}
+		st.mu.Lock()
+		tracked = false
+	}
+	if tracked && !residentMismatch {
 		st.mu.Unlock()
 		rec.refs = 1
 		t.releaseOverlayRec(rec)
@@ -357,7 +415,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 		maxTake = 1
 	}
 
-	due := ps.hw.PeekDue(maxTake, claimCutoffMS, func(id uint64) bool {
+	due := ps.hw.PeekDue(maxTake, claimCutoffMS, func(id ItemKey) bool {
 		_, pending := st.pendingClaims[id]
 		return pending
 	}, nil)
@@ -390,7 +448,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 	// Exact fixed OpClaim wire overhead (excluding e.EncodedLen which equals
 	// idLen(2)+id+ckLen(4)+ck+plLen(4)+pl, and optional ExpectedMutLSN(8)).
 	cidLen := min(len(req.ClientID), MaxClientIDBytes)
-	baseClaimFixed := 1 + pointerKeyWireLen + 8 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
+	baseClaimFixed := 1 + pointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
 		16 + 8 + 8 + 2 + 4 + 4 + 4
 	if req.LookaheadMS != 0 {
 		baseClaimFixed += 8
@@ -735,16 +793,16 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 	})
 
 	var prioMuts []Mutation
-	hashes := make([]uint64, len(req.Next))
+	hashes := make([]ItemKey, len(req.Next))
 	obsHashes := make([]uint64, len(req.Next))
 	sizes := make([]int, len(req.Next))
-	seenNext := make(map[uint64]struct{}, len(req.Next))
+	seenNext := make(map[ItemKey]struct{}, len(req.Next))
 	for i := range req.Next {
 		h, err := t.validateEnqueueReq(&req.Next[i])
 		if err != nil {
 			return nil, err
 		}
-		if h == req.Ack.ItemIDHash {
+		if h == req.Ack.ItemIDHash && t.arena.PackedItemIDMatches(ackedCur.ArenaHandle, ackedCur.EncodedLen, req.Next[i].ItemID) {
 			return nil, ErrDuplicateItem
 		}
 		if _, dup := seenNext[h]; dup {
@@ -777,11 +835,60 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 				})
 			}
 		}
+		// Check resident live duplicates with exact ItemID verification across
+		// InProg, L0, and HeadWindow before falling back to tracker/tombstones.
+		var residentMismatch bool
+		var dupInProg bool
+		t.inProg.WithEntry(h, func(ip InProgEntry) {
+			if t.arena.PackedItemIDMatches(ip.ArenaHandle, ip.EncodedLen, req.Next[i].ItemID) {
+				dupInProg = true
+			} else {
+				residentMismatch = true
+			}
+		})
+		if dupInProg {
+			return nil, ErrDuplicateItem
+		}
+		var dupL0 bool
+		t.l0.WithEntry(h, func(ent l0Entry) {
+			if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, req.Next[i].ItemID) {
+				dupL0 = true
+			} else {
+				residentMismatch = true
+			}
+		})
+		if dupL0 {
+			return nil, ErrDuplicateItem
+		}
+		stNext := t.stripeOf(req.Next[i].Pointer)
+		stNext.mu.Lock()
+		dupHot := false
+		if ps := stNext.ptrs[req.Next[i].Pointer]; ps != nil {
+			if existing, ok := ps.hw.GetByID(h); ok {
+				if t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.Next[i].ItemID) {
+					dupHot = true
+				} else {
+					residentMismatch = true
+				}
+			}
+		}
+		stNext.mu.Unlock()
+		if dupHot {
+			return nil, ErrDuplicateItem
+		}
 		// Check canceled/duplicate for next items under QueueTracker.
 		t.trackerMu.Lock()
-		_, _, tracked := t.tracker.GetByItem(h)
+		existingRef, _, tracked := t.tracker.GetByItem(h)
+		var otherHotPtr PointerKey
+		var checkOtherHot bool
+		if tracked && !residentMismatch && existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != req.Next[i].Pointer.PointerHash() {
+			if p, ok := t.tracker.LookupPointer(existingRef.PointerHash); ok && p != req.Next[i].Pointer {
+				otherHotPtr = p
+				checkOtherHot = true
+			}
+		}
 		canceled := false
-		if !tracked && t.tombstones.HasAny() {
+		if (!tracked || residentMismatch) && t.tombstones.HasAny() {
 			if _, ok := t.tombstones.IsGroupCanceled(req.Next[i].GroupID); ok {
 				canceled = true
 			} else if _, ok := t.tombstones.IsItemCanceled(h); ok {
@@ -791,7 +898,22 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 			}
 		}
 		t.trackerMu.Unlock()
-		if tracked {
+		if checkOtherHot {
+			ost := t.stripeOf(otherHotPtr)
+			ost.mu.Lock()
+			dupOther := false
+			if ops := ost.ptrs[otherHotPtr]; ops != nil {
+				if existing, ok := ops.hw.GetByID(h); ok {
+					dupOther = t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.Next[i].ItemID)
+				}
+			}
+			ost.mu.Unlock()
+			if dupOther {
+				return nil, ErrDuplicateItem
+			}
+			tracked = false
+		}
+		if tracked && !residentMismatch {
 			return nil, ErrDuplicateItem
 		}
 		if t.seenRing.Contains(h, msToSec(nowMS)) {
@@ -889,7 +1011,7 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req UnclaimAndParkReq) error
 	}
 	nowMS := t.clock.NowMS()
 	muts := make([]Mutation, 0, len(req.Items)+1)
-	seen := make(map[uint64]struct{}, len(req.Items))
+	seen := make(map[ItemKey]struct{}, len(req.Items))
 	for _, it := range req.Items {
 		if it.LeaseToken == 0 {
 			return ErrInvalidArg
@@ -1359,7 +1481,7 @@ func (t *Table) MutateItemByID(ctx context.Context, req MutateItemByIDReq) error
 	if t.closed.Load() {
 		return ErrClosed
 	}
-	if req.ItemIDHash == 0 || req.IdempotencyTTLMS < 0 {
+	if req.ItemIDHash.IsZero() || req.IdempotencyTTLMS < 0 {
 		return ErrInvalidArg
 	}
 	if !req.Delete && !req.HasAtMS && !req.ResetAttempt {

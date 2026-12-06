@@ -149,7 +149,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		now := clk.NowMS()
 
 		const totalItems = 150
-		expected := make(map[uint64]ColdItem, totalItems)
+		expected := make(map[ItemKey]ColdItem, totalItems)
 		for i := 0; i < totalItems; i++ {
 			lsn := uint64(i + 1)
 			it := makeTestItem(lsn, 42, now+int64(i), now, lsn, 512)
@@ -193,7 +193,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 
 		// Consumer: pops ptr=42 with a yielding isCanceled callback to widen the pop-vs-flush race window!
 		var mu sync.Mutex
-		seen := make(map[uint64]int, totalItems)
+		seen := make(map[ItemKey]int, totalItems)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -231,7 +231,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 
 		for idHash, cnt := range seen {
 			if cnt != 1 {
-				t.Fatalf("item %d delivered %d times (double delivery!)", idHash, cnt)
+				t.Fatalf("item %s delivered %d times (double delivery!)", idHash, cnt)
 			}
 		}
 		if len(seen) != totalItems {
@@ -295,7 +295,7 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		putWg.Wait()
 
 		// Now advance past targetMS + 10m and collect ALL due items!
-		got := make(map[uint64]int)
+		got := make(map[ItemKey]int)
 		_, _, err = s.AdvanceWheel(ctx, 1, targetMS+10*60*1000, CascadeBudget{}, nil, func(batch []ColdItem, _ bool) error {
 			for _, it := range batch {
 				got[it.ItemIDHash]++
@@ -309,9 +309,9 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		wantCount := 0
 		wantIDs.Range(func(k, _ any) bool {
 			wantCount++
-			idHash := k.(uint64)
+			idHash := k.(ItemKey)
 			if got[idHash] != 1 {
-				t.Errorf("wheel item %d delivered %d times, want 1", idHash, got[idHash])
+				t.Errorf("wheel item %s delivered %d times, want 1", idHash, got[idHash])
 			}
 			return true
 		})
@@ -365,13 +365,13 @@ func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AdvanceWheel retry: %v", err)
 		}
-		gotMap := make(map[uint64]int)
+		gotMap := make(map[ItemKey]int)
 		for _, it := range got {
 			gotMap[it.ItemIDHash]++
 		}
 		for _, want := range []ColdItem{itDue, itDeferred, itDue2} {
 			if gotMap[want.ItemIDHash] != 1 {
-				t.Fatalf("item %d delivered %d times after error recovery, want 1", want.ItemIDHash, gotMap[want.ItemIDHash])
+				t.Fatalf("item %s delivered %d times after error recovery, want 1", want.ItemIDHash, gotMap[want.ItemIDHash])
 			}
 		}
 	})
@@ -406,7 +406,7 @@ func TestDedicatedBufferCapEnforced(t *testing.T) {
 		payload := bytes.Repeat([]byte{byte(p + 0x20)}, 128<<10)
 		expectedFIFO[PointerHash(p)] = payload
 		_, err := st.AppendFIFO(0, PointerHash(p), LaneNormal, false, []ColdItem{{
-			ItemIDHash:  p,
+			ItemIDHash:  ItemKeyFromUint64(p),
 			PointerHash: PointerHash(p),
 			AtMS:        baseMS + int64(p),
 			EnqueueLSN:  p,
@@ -428,14 +428,15 @@ func TestDedicatedBufferCapEnforced(t *testing.T) {
 
 	// Also test large wheel items across 4 distinct L1 buckets under the same cap=1.
 	const numWheel = 4
-	expectedWheel := make(map[uint64][]byte, numWheel)
+	expectedWheel := make(map[ItemKey][]byte, numWheel)
 	for w := uint64(1); w <= numWheel; w++ {
 		id := uint64(100 + w)
+		idKey := ItemKeyFromUint64(id)
 		payload := bytes.Repeat([]byte{byte(w + 0x60)}, 128<<10)
-		expectedWheel[id] = payload
+		expectedWheel[idKey] = payload
 		atMS := baseMS + int64(w+1)*60_000
 		if _, err := st.PutFuture(0, []ColdItem{{
-			ItemIDHash:  id,
+			ItemIDHash:  idKey,
 			PointerHash: PointerHash(id),
 			AtMS:        atMS,
 			EnqueueLSN:  id,
@@ -490,12 +491,12 @@ func TestDedicatedBufferCapEnforced(t *testing.T) {
 		if stats.ItemsPopped != 1 || len(dst) != 1 {
 			t.Fatalf("PopFIFO ptr=%d got popped=%d len=%d; want 1", p, stats.ItemsPopped, len(dst))
 		}
-		if dst[0].ItemIDHash != p || !bytes.Equal(dst[0].Payload, expectedFIFO[PointerHash(p)]) {
+		if dst[0].ItemIDHash != ItemKeyFromUint64(p) || !bytes.Equal(dst[0].Payload, expectedFIFO[PointerHash(p)]) {
 			t.Fatalf("PopFIFO ptr=%d payload/id mismatch", p)
 		}
 	}
 
-	gotWheel := make(map[uint64][]byte, numWheel)
+	gotWheel := make(map[ItemKey][]byte, numWheel)
 	promoted, _, err := st2.AdvanceWheel(ctx, 0, baseMS+int64(numWheel+3)*60_000, CascadeBudget{MaxItems: 100}, nil, func(batch []ColdItem, _ bool) error {
 		for _, it := range batch {
 			gotWheel[it.ItemIDHash] = append([]byte(nil), it.Payload...)
@@ -510,7 +511,7 @@ func TestDedicatedBufferCapEnforced(t *testing.T) {
 	}
 	for id, wantPayload := range expectedWheel {
 		if !bytes.Equal(gotWheel[id], wantPayload) {
-			t.Fatalf("wheel item id=%d payload mismatch after recovery", id)
+			t.Fatalf("wheel item id=%s payload mismatch after recovery", id)
 		}
 	}
 }
@@ -538,9 +539,9 @@ func TestReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 	bigPayload := bytes.Repeat([]byte("A"), 128<<10)
 	smallPayload := bytes.Repeat([]byte("b"), 2000)
 	items := make([]ColdItem, 0, 201)
-	items = append(items, ColdItem{ItemIDHash: 1, PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: bigPayload})
+	items = append(items, ColdItem{ItemIDHash: ItemKeyFromUint64(1), PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: bigPayload})
 	for i := uint64(2); i <= 201; i++ {
-		items = append(items, ColdItem{ItemIDHash: i, PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: i, Payload: smallPayload})
+		items = append(items, ColdItem{ItemIDHash: ItemKeyFromUint64(i), PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: i, Payload: smallPayload})
 	}
 	if _, err := st.AppendFIFO(0, 1, LaneNormal, false, items); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
@@ -564,7 +565,7 @@ func TestReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 	// Pop 2nd item (2 KiB, maxItems=1): must read ONLY 4 pages (16 KiB), not 64 pages (256 KiB)!
 	var out2 []ColdItem
 	ps2, err := st.PopFIFO(ctx, 0, 1, LaneNormal, 1, 0, nil, &out2)
-	if err != nil || ps2.ItemsPopped != 1 || out2[0].ItemIDHash != 2 {
+	if err != nil || ps2.ItemsPopped != 1 || out2[0].ItemIDHash != ItemKeyFromUint64(2) {
 		t.Fatalf("PopFIFO small item got popped=%d err=%v", ps2.ItemsPopped, err)
 	}
 	if ps2.BytesRead > 4*PageSize {
@@ -622,7 +623,7 @@ func TestDedicatedRAMPopIsOBatchNotON2(t *testing.T) {
 		// Append 1 seed item (lands in staging slab), then append all 4,000 items
 		// (flushes seed to 0x11 and opens an unflushed Tier-2 dedicated RAM buffer).
 		seed := ColdItem{
-			ItemIDHash:  1,
+			ItemIDHash:  ItemKeyFromUint64(1),
 			PointerHash: ptr,
 			AtMS:        baseMS - 1_000_000,
 			EnqueueLSN:  1,
@@ -645,7 +646,7 @@ func TestDedicatedRAMPopIsOBatchNotON2(t *testing.T) {
 			p[1] = byte(id >> 8)
 			p[payloadSize-1] = byte(i)
 			items[i] = ColdItem{
-				ItemIDHash:  id,
+				ItemIDHash:  ItemKeyFromUint64(id),
 				PointerHash: ptr,
 				AtMS:        atMS,
 				EnqueueLSN:  id,
@@ -760,7 +761,7 @@ func TestDedicatedRAMPopIsOBatchNotON2(t *testing.T) {
 			if poppedAll[i].ItemIDHash != expected[i].ItemIDHash ||
 				poppedAll[i].AtMS != expected[i].AtMS ||
 				!bytes.Equal(poppedAll[i].Payload, expected[i].Payload) {
-				t.Fatalf("item[%d] mismatch: got (id=%d at=%d) want (id=%d at=%d)",
+				t.Fatalf("item[%d] mismatch: got (id=%s at=%d) want (id=%s at=%d)",
 					i, poppedAll[i].ItemIDHash, poppedAll[i].AtMS, expected[i].ItemIDHash, expected[i].AtMS)
 			}
 		}
@@ -847,7 +848,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 			// isCanceled would deadlock immediately (or panic under -tags lockrank).
 			_ = st.Stats()
 			_ = st.ColdWatermarkMS(0, ptr, lane)
-			return cancelEven && itemHash%2 == 0
+			return cancelEven && itemHash[15]%2 == 0
 		}
 	}
 
@@ -860,9 +861,9 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 			big := bytes.Repeat([]byte("r"), 70<<10)
 			small := bytes.Repeat([]byte("s"), 512)
 			items := []ColdItem{
-				{ItemIDHash: 1, PointerHash: ptr, AtMS: baseMS + 30, EnqueueLSN: 1, Payload: big},
-				{ItemIDHash: 2, PointerHash: ptr, AtMS: baseMS + 10, EnqueueLSN: 2, Payload: small},
-				{ItemIDHash: 3, PointerHash: ptr, AtMS: baseMS + 20, EnqueueLSN: 3, Payload: small},
+				{ItemIDHash: ItemKeyFromUint64(1), PointerHash: ptr, AtMS: baseMS + 30, EnqueueLSN: 1, Payload: big},
+				{ItemIDHash: ItemKeyFromUint64(2), PointerHash: ptr, AtMS: baseMS + 10, EnqueueLSN: 2, Payload: small},
+				{ItemIDHash: ItemKeyFromUint64(3), PointerHash: ptr, AtMS: baseMS + 20, EnqueueLSN: 3, Payload: small},
 			}
 			if _, err := st.AppendFIFO(0, ptr, lane, false, items); err != nil {
 				t.Fatalf("AppendFIFO lane=%v: %v", lane, err)
@@ -891,8 +892,8 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		baseMS := clk.NowMS()
 		big := bytes.Repeat([]byte("f"), 70<<10)
 		if _, err := st.AppendFIFO(0, ptr, LaneNormal, false, []ColdItem{
-			{ItemIDHash: 1, PointerHash: ptr, AtMS: baseMS + 1, EnqueueLSN: 1, Payload: big},
-			{ItemIDHash: 2, PointerHash: ptr, AtMS: baseMS + 2, EnqueueLSN: 2, Payload: bytes.Repeat([]byte("a"), 512)},
+			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: ptr, AtMS: baseMS + 1, EnqueueLSN: 1, Payload: big},
+			{ItemIDHash: ItemKeyFromUint64(2), PointerHash: ptr, AtMS: baseMS + 2, EnqueueLSN: 2, Payload: bytes.Repeat([]byte("a"), 512)},
 		}); err != nil {
 			t.Fatalf("AppendFIFO batch 1: %v", err)
 		}
@@ -901,8 +902,8 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 			t.Fatalf("FlushUpTo: %v", err)
 		}
 		if _, err := st.AppendFIFO(0, ptr, LaneNormal, false, []ColdItem{
-			{ItemIDHash: 3, PointerHash: ptr, AtMS: baseMS + 3, EnqueueLSN: 3, Payload: bytes.Repeat([]byte("b"), 512)},
-			{ItemIDHash: 4, PointerHash: ptr, AtMS: baseMS + 4, EnqueueLSN: 4, Payload: bytes.Repeat([]byte("c"), 512)},
+			{ItemIDHash: ItemKeyFromUint64(3), PointerHash: ptr, AtMS: baseMS + 3, EnqueueLSN: 3, Payload: bytes.Repeat([]byte("b"), 512)},
+			{ItemIDHash: ItemKeyFromUint64(4), PointerHash: ptr, AtMS: baseMS + 4, EnqueueLSN: 4, Payload: bytes.Repeat([]byte("c"), 512)},
 		}); err != nil {
 			t.Fatalf("AppendFIFO batch 2: %v", err)
 		}
@@ -927,7 +928,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 					break
 				}
 			}
-			if len(out) != 2 || out[0].ItemIDHash != 1 || out[1].ItemIDHash != 3 {
+			if len(out) != 2 || out[0].ItemIDHash != ItemKeyFromUint64(1) || out[1].ItemIDHash != ItemKeyFromUint64(3) {
 				t.Errorf("got %d items (%v); want ids [1, 3]", len(out), out)
 			}
 		})
@@ -941,8 +942,8 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		const ptr PointerHash = 20
 		baseMS := clk.NowMS()
 		if _, err := st.AppendFIFO(0, ptr, LaneNormal, false, []ColdItem{
-			{ItemIDHash: 1, PointerHash: ptr, AtMS: baseMS, EnqueueLSN: 1, Payload: []byte("p1")},
-			{ItemIDHash: 2, PointerHash: ptr, AtMS: baseMS + 1, EnqueueLSN: 2, Payload: []byte("p2")},
+			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: ptr, AtMS: baseMS, EnqueueLSN: 1, Payload: []byte("p1")},
+			{ItemIDHash: ItemKeyFromUint64(2), PointerHash: ptr, AtMS: baseMS + 1, EnqueueLSN: 2, Payload: []byte("p2")},
 		}); err != nil {
 			t.Fatalf("AppendFIFO staging: %v", err)
 		}
@@ -968,8 +969,8 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		baseMS := clk.NowMS()
 		// ptr 30 -> 0x11 shared disk segment
 		if _, err := st.AppendFIFO(0, 30, LaneNormal, false, []ColdItem{
-			{ItemIDHash: 1, PointerHash: 30, AtMS: baseMS, EnqueueLSN: 1, Payload: []byte("shared1")},
-			{ItemIDHash: 2, PointerHash: 30, AtMS: baseMS + 1, EnqueueLSN: 2, Payload: []byte("shared2")},
+			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: 30, AtMS: baseMS, EnqueueLSN: 1, Payload: []byte("shared1")},
+			{ItemIDHash: ItemKeyFromUint64(2), PointerHash: 30, AtMS: baseMS + 1, EnqueueLSN: 2, Payload: []byte("shared2")},
 		}); err != nil {
 			t.Fatalf("AppendFIFO shared: %v", err)
 		}
@@ -978,8 +979,8 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		}
 		// ptr 31 -> sealed 0x10 dedicated disk segment
 		if _, err := st.AppendFIFO(0, 31, LaneNormal, false, []ColdItem{
-			{ItemIDHash: 3, PointerHash: 31, AtMS: baseMS, EnqueueLSN: 3, Payload: bytes.Repeat([]byte("d"), 70<<10)},
-			{ItemIDHash: 4, PointerHash: 31, AtMS: baseMS + 1, EnqueueLSN: 4, Payload: []byte("ded2")},
+			{ItemIDHash: ItemKeyFromUint64(3), PointerHash: 31, AtMS: baseMS, EnqueueLSN: 3, Payload: bytes.Repeat([]byte("d"), 70<<10)},
+			{ItemIDHash: ItemKeyFromUint64(4), PointerHash: 31, AtMS: baseMS + 1, EnqueueLSN: 4, Payload: []byte("ded2")},
 		}); err != nil {
 			t.Fatalf("AppendFIFO dedicated: %v", err)
 		}
@@ -1021,7 +1022,7 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 		// 3. L2 staging slab item (cascades L2 -> L1)
 		// 4. L1 disk 0x11 item (flushed via FlushUpTo)
 		if _, err := st.PutFuture(0, []ColdItem{
-			{ItemIDHash: 101, PointerHash: 1, AtMS: baseMS + 120_000, EnqueueLSN: 1, Payload: []byte("disk-l1")},
+			{ItemIDHash: ItemKeyFromUint64(101), PointerHash: 1, AtMS: baseMS + 120_000, EnqueueLSN: 1, Payload: []byte("disk-l1")},
 		}); err != nil {
 			t.Fatalf("PutFuture disk-l1: %v", err)
 		}
@@ -1029,16 +1030,16 @@ func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 			t.Fatalf("FlushUpTo wheel: %v", err)
 		}
 		if _, err := st.PutFuture(0, []ColdItem{
-			{ItemIDHash: 102, PointerHash: 1, AtMS: baseMS + 180_000, EnqueueLSN: 2, Payload: []byte("ram-staging-l1")},
-			{ItemIDHash: 103, PointerHash: 1, AtMS: baseMS + 240_000, EnqueueLSN: 3, Payload: big},
-			{ItemIDHash: 104, PointerHash: 1, AtMS: baseMS + 4_000_000, EnqueueLSN: 4, Payload: []byte("ram-staging-l2")},
-			{ItemIDHash: 105, PointerHash: 1, AtMS: baseMS + 4_060_000, EnqueueLSN: 5, Payload: big},
+			{ItemIDHash: ItemKeyFromUint64(102), PointerHash: 1, AtMS: baseMS + 180_000, EnqueueLSN: 2, Payload: []byte("ram-staging-l1")},
+			{ItemIDHash: ItemKeyFromUint64(103), PointerHash: 1, AtMS: baseMS + 240_000, EnqueueLSN: 3, Payload: big},
+			{ItemIDHash: ItemKeyFromUint64(104), PointerHash: 1, AtMS: baseMS + 4_000_000, EnqueueLSN: 4, Payload: []byte("ram-staging-l2")},
+			{ItemIDHash: ItemKeyFromUint64(105), PointerHash: 1, AtMS: baseMS + 4_060_000, EnqueueLSN: 5, Payload: big},
 		}); err != nil {
 			t.Fatalf("PutFuture ram wheel: %v", err)
 		}
 
 		var calls atomic.Int64
-		var promotedIDs []uint64
+		var promotedIDs []ItemKey
 		runWithDeadline(t, "AdvanceWheel", func() {
 			p, sk, err := st.AdvanceWheel(
 				ctx, 0, baseMS+5_000_000,
@@ -1088,7 +1089,7 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		const ptr PointerHash = 77
 		baseMS := clk.NowMS()
 		if _, err := st.AppendFIFO(0, ptr, LanePriority, false, []ColdItem{
-			{ItemIDHash: 1, PointerHash: ptr, AtMS: baseMS - 1_000_000, EnqueueLSN: 1, Payload: []byte("seed")},
+			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: ptr, AtMS: baseMS - 1_000_000, EnqueueLSN: 1, Payload: []byte("seed")},
 		}); err != nil {
 			t.Fatalf("AppendFIFO seed: %v", err)
 		}
@@ -1097,7 +1098,7 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		initial := make([]ColdItem, 200)
 		for i := range initial {
 			initial[i] = ColdItem{
-				ItemIDHash:  uint64(i + 10),
+				ItemIDHash:  ItemKeyFromUint64(uint64(i + 10)),
 				PointerHash: ptr,
 				AtMS:        baseMS + 1000 + int64(i)*10,
 				EnqueueLSN:  uint64(i + 10),
@@ -1130,8 +1131,8 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 
 		// Append an out-of-order urgent item with AtMS = baseMS + 1500 (< 2000)
 		// and a mid item with AtMS = baseMS + 2505.
-		urgent := ColdItem{ItemIDHash: 9001, PointerHash: ptr, AtMS: baseMS + 1500, EnqueueLSN: 9001, Payload: bytes.Repeat([]byte("U"), 512)}
-		mid := ColdItem{ItemIDHash: 9002, PointerHash: ptr, AtMS: baseMS + 2505, EnqueueLSN: 9002, Payload: bytes.Repeat([]byte("M"), 512)}
+		urgent := ColdItem{ItemIDHash: ItemKeyFromUint64(9001), PointerHash: ptr, AtMS: baseMS + 1500, EnqueueLSN: 9001, Payload: bytes.Repeat([]byte("U"), 512)}
+		mid := ColdItem{ItemIDHash: ItemKeyFromUint64(9002), PointerHash: ptr, AtMS: baseMS + 2505, EnqueueLSN: 9002, Payload: bytes.Repeat([]byte("M"), 512)}
 		if _, err := st.AppendFIFO(0, ptr, LanePriority, false, []ColdItem{urgent, mid}); err != nil {
 			t.Fatalf("AppendFIFO late out-of-order: %v", err)
 		}
@@ -1150,11 +1151,11 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 			t.Fatalf("rest len = %d; want 102", len(rest))
 		}
 		if rest[0].ItemIDHash != urgent.ItemIDHash {
-			t.Fatalf("first popped after urgent append = id %d (AtMS=%d); want urgent id %d", rest[0].ItemIDHash, rest[0].AtMS, urgent.ItemIDHash)
+			t.Fatalf("first popped after urgent append = id %s (AtMS=%d); want urgent id %s", rest[0].ItemIDHash, rest[0].AtMS, urgent.ItemIDHash)
 		}
 		for i := 1; i < len(rest); i++ {
 			if comparePriorityItems(rest[i], rest[i-1]) {
-				t.Fatalf("out-of-order at rest[%d]: prev=(%d,%d) cur=(%d,%d)",
+				t.Fatalf("out-of-order at rest[%d]: prev=(%d,%s) cur=(%d,%s)",
 					i, rest[i-1].AtMS, rest[i-1].ItemIDHash, rest[i].AtMS, rest[i].ItemIDHash)
 			}
 		}
@@ -1177,11 +1178,11 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		huge2 := bytes.Repeat([]byte("Z"), 300<<10)
 
 		items := []ColdItem{
-			{ItemIDHash: 1, PointerHash: ptr, AtMS: baseMS + 1, EnqueueLSN: 1, Payload: huge1},
-			{ItemIDHash: 2, PointerHash: ptr, AtMS: baseMS + 2, EnqueueLSN: 2, Payload: small},
-			{ItemIDHash: 3, PointerHash: ptr, AtMS: baseMS + 3, EnqueueLSN: 3, Payload: small},
-			{ItemIDHash: 4, PointerHash: ptr, AtMS: baseMS + 4, EnqueueLSN: 4, Payload: huge2},
-			{ItemIDHash: 5, PointerHash: ptr, AtMS: baseMS + 5, EnqueueLSN: 5, Payload: small},
+			{ItemIDHash: ItemKeyFromUint64(1), PointerHash: ptr, AtMS: baseMS + 1, EnqueueLSN: 1, Payload: huge1},
+			{ItemIDHash: ItemKeyFromUint64(2), PointerHash: ptr, AtMS: baseMS + 2, EnqueueLSN: 2, Payload: small},
+			{ItemIDHash: ItemKeyFromUint64(3), PointerHash: ptr, AtMS: baseMS + 3, EnqueueLSN: 3, Payload: small},
+			{ItemIDHash: ItemKeyFromUint64(4), PointerHash: ptr, AtMS: baseMS + 4, EnqueueLSN: 4, Payload: huge2},
+			{ItemIDHash: ItemKeyFromUint64(5), PointerHash: ptr, AtMS: baseMS + 5, EnqueueLSN: 5, Payload: small},
 		}
 		if _, err := st.AppendFIFO(0, ptr, LaneNormal, false, items); err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
@@ -1199,17 +1200,17 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		// then next call pops huge2 alone (single oversize item), then final call pops 5.
 		var b1 []ColdItem
 		ps, err = st.PopFIFO(ctx, 0, ptr, LaneNormal, 0, 1500, nil, &b1)
-		if err != nil || len(b1) != 2 || b1[0].ItemIDHash != 2 || b1[1].ItemIDHash != 3 {
+		if err != nil || len(b1) != 2 || b1[0].ItemIDHash != ItemKeyFromUint64(2) || b1[1].ItemIDHash != ItemKeyFromUint64(3) {
 			t.Fatalf("byte-budget pop #1 got len=%d err=%v; want ids [2, 3]", len(b1), err)
 		}
 		var b2 []ColdItem
 		ps, err = st.PopFIFO(ctx, 0, ptr, LaneNormal, 0, 1500, nil, &b2)
-		if err != nil || len(b2) != 1 || b2[0].ItemIDHash != 4 || !bytes.Equal(b2[0].Payload, huge2) {
+		if err != nil || len(b2) != 1 || b2[0].ItemIDHash != ItemKeyFromUint64(4) || !bytes.Equal(b2[0].Payload, huge2) {
 			t.Fatalf("byte-budget pop #2 got len=%d err=%v; want huge2 (id=4)", len(b2), err)
 		}
 		var b3 []ColdItem
 		ps, err = st.PopFIFO(ctx, 0, ptr, LaneNormal, 0, 1500, nil, &b3)
-		if err != nil || len(b3) != 1 || b3[0].ItemIDHash != 5 || !ps.ColdEmpty {
+		if err != nil || len(b3) != 1 || b3[0].ItemIDHash != ItemKeyFromUint64(5) || !ps.ColdEmpty {
 			t.Fatalf("byte-budget pop #3 got len=%d empty=%v err=%v; want id=5 & empty", len(b3), ps.ColdEmpty, err)
 		}
 	})
@@ -1228,7 +1229,7 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 		baseMS := clk.NowMS()
 		makeItem := func(id uint64, sz int) ColdItem {
 			p := bytes.Repeat([]byte{byte(id)}, sz)
-			return ColdItem{ItemIDHash: id, PointerHash: ptr, AtMS: baseMS + int64(id), EnqueueLSN: id, Payload: p}
+			return ColdItem{ItemIDHash: ItemKeyFromUint64(id), PointerHash: ptr, AtMS: baseMS + int64(id), EnqueueLSN: id, Payload: p}
 		}
 
 		// Batch 1: 1 large item (forces dedicated RAM) + 49 × 512 B items (ids 1..50).
@@ -1293,8 +1294,8 @@ func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 			t.Fatalf("total popped = %d; want 100", len(got))
 		}
 		for i := 0; i < 100; i++ {
-			if got[i].ItemIDHash != uint64(i+1) {
-				t.Fatalf("got[%d].ItemIDHash = %d; want %d", i, got[i].ItemIDHash, i+1)
+			if got[i].ItemIDHash != ItemKeyFromUint64(uint64(i+1)) {
+				t.Fatalf("got[%d].ItemIDHash = %s; want %s", i, got[i].ItemIDHash, ItemKeyFromUint64(uint64(i+1)))
 			}
 		}
 	})

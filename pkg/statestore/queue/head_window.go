@@ -53,7 +53,7 @@ func freeHWNode(n *hwNode) {
 // reside off-heap in Arena at ArenaHandle.
 type hotEntry struct {
 	AtMS                int64
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	EnqueueLSN          uint64
 	LastMutLSN          uint64
@@ -78,23 +78,17 @@ func hotEntryLess(a, b hotEntry) bool {
 	if a.AtMS != b.AtMS {
 		return a.AtMS < b.AtMS
 	}
-	return a.ItemIDHash < b.ItemIDHash
+	return a.ItemIDHash.Less(b.ItemIDHash)
 }
 
-func hotEntryCompareKey(a hotEntry, atMS int64, itemIDHash uint64) int {
+func hotEntryCompareKey(a hotEntry, atMS int64, itemIDHash ItemKey) int {
 	if a.AtMS < atMS {
 		return -1
 	}
 	if a.AtMS > atMS {
 		return 1
 	}
-	if a.ItemIDHash < itemIDHash {
-		return -1
-	}
-	if a.ItemIDHash > itemIDHash {
-		return 1
-	}
-	return 0
+	return a.ItemIDHash.Compare(itemIDHash)
 }
 
 // computeAdaptiveKHot shrinks K_hot smoothly from maxK down to minK once hot
@@ -143,7 +137,7 @@ type hwNode struct {
 type headWindow struct {
 	root            *hwNode
 	count           int
-	byID            map[uint64]int64
+	byID            map[ItemKey]int64
 	coldFloorMS     int64
 	coldTailMaxAtMS int64
 }
@@ -159,7 +153,7 @@ func (hw *headWindow) Len() int {
 	return hw.count
 }
 
-func (hw *headWindow) HasID(itemIDHash uint64) bool {
+func (hw *headWindow) HasID(itemIDHash ItemKey) bool {
 	if hw.count == 0 {
 		return false
 	}
@@ -177,7 +171,7 @@ func (hw *headWindow) HasID(itemIDHash uint64) bool {
 	return false
 }
 
-func (hw *headWindow) GetByID(itemIDHash uint64) (hotEntry, bool) {
+func (hw *headWindow) GetByID(itemIDHash ItemKey) (hotEntry, bool) {
 	if hw.root == nil || hw.count == 0 {
 		return hotEntry{}, false
 	}
@@ -212,7 +206,7 @@ func (hw *headWindow) Insert(e hotEntry) bool {
 			}
 		}
 		if hw.count >= hwInlineByIDMax {
-			hw.byID = make(map[uint64]int64, hwInlineByIDMax*2)
+			hw.byID = make(map[ItemKey]int64, hwInlineByIDMax*2)
 			for i := 0; i < hw.root.n; i++ {
 				hw.byID[hw.root.items[i].ItemIDHash] = hw.root.items[i].AtMS
 			}
@@ -236,7 +230,7 @@ func (hw *headWindow) Insert(e hotEntry) bool {
 }
 
 // DeleteByID removes the entry with itemIDHash from the B-tree.
-func (hw *headWindow) DeleteByID(itemIDHash uint64) (hotEntry, bool) {
+func (hw *headWindow) DeleteByID(itemIDHash ItemKey) (hotEntry, bool) {
 	if hw.root == nil || hw.count == 0 {
 		return hotEntry{}, false
 	}
@@ -277,7 +271,7 @@ func (hw *headWindow) DeleteByID(itemIDHash uint64) (hotEntry, bool) {
 	return e, removed
 }
 
-func (hw *headWindow) deleteKey(atMS int64, itemIDHash uint64) (hotEntry, bool) {
+func (hw *headWindow) deleteKey(atMS int64, itemIDHash ItemKey) (hotEntry, bool) {
 	if hw.root == nil {
 		return hotEntry{}, false
 	}
@@ -332,7 +326,7 @@ func (hw *headWindow) PeekMax() (hotEntry, bool) {
 
 // PeekDue appends up to limit entries with AtMS <= maxAtMS in ascending order,
 // skipping entries where skip(itemIDHash) returns true.
-func (hw *headWindow) PeekDue(limit int, maxAtMS int64, skip func(uint64) bool, dst []hotEntry) []hotEntry {
+func (hw *headWindow) PeekDue(limit int, maxAtMS int64, skip func(ItemKey) bool, dst []hotEntry) []hotEntry {
 	if hw.root == nil || limit <= 0 {
 		return dst
 	}
@@ -384,7 +378,7 @@ func (hw *headWindow) ForEach(fn func(hotEntry) bool) {
 	hw.root.forEach(fn)
 }
 
-func (n *hwNode) find(atMS int64, itemIDHash uint64) (hotEntry, bool) {
+func (n *hwNode) find(atMS int64, itemIDHash ItemKey) (hotEntry, bool) {
 	i := n.search(atMS, itemIDHash)
 	if i < n.n && hotEntryCompareKey(n.items[i], atMS, itemIDHash) == 0 {
 		return n.items[i], true
@@ -395,7 +389,7 @@ func (n *hwNode) find(atMS int64, itemIDHash uint64) (hotEntry, bool) {
 	return n.children[i].find(atMS, itemIDHash)
 }
 
-func (n *hwNode) search(atMS int64, itemIDHash uint64) int {
+func (n *hwNode) search(atMS int64, itemIDHash ItemKey) int {
 	lo, hi := 0, n.n
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -445,7 +439,7 @@ func (n *hwNode) insertNonFull(e hotEntry) {
 	n.children[i].insertNonFull(e)
 }
 
-func (n *hwNode) remove(atMS int64, itemIDHash uint64) (hotEntry, bool) {
+func (n *hwNode) remove(atMS int64, itemIDHash ItemKey) (hotEntry, bool) {
 	i := n.search(atMS, itemIDHash)
 	found := i < n.n && hotEntryCompareKey(n.items[i], atMS, itemIDHash) == 0
 

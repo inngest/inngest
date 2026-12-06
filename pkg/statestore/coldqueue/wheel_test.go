@@ -198,8 +198,8 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 
 	// Case 1: Disk-flushed 0x11 shared slot with 2 × 600B items and MaxBytes=1000.
 	items := []ColdItem{
-		{ItemIDHash: 1, PointerHash: 1, AtMS: futureMS, EnqueueLSN: 1, Payload: payload},
-		{ItemIDHash: 2, PointerHash: 1, AtMS: futureMS, EnqueueLSN: 2, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(1), PointerHash: 1, AtMS: futureMS, EnqueueLSN: 1, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(2), PointerHash: 1, AtMS: futureMS, EnqueueLSN: 2, Payload: payload},
 	}
 	if _, err := st.PutFuture(0, items); err != nil {
 		t.Fatalf("PutFuture: %v", err)
@@ -221,7 +221,7 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 		t.Fatalf("AdvanceWheel #1 unexpected error: %v", err)
 	}
 	readDelta := sfs.Stats().BytesRead - beforeRead
-	if p1 != 1 || sk1 != 0 || len(batch1) != 1 || batch1[0].ItemIDHash != 1 {
+	if p1 != 1 || sk1 != 0 || len(batch1) != 1 || batch1[0].ItemIDHash != ItemKeyFromUint64(1) {
 		t.Fatalf("AdvanceWheel #1 got promoted=%d skipped=%d items=%d; want 1/0/1 (id=1)", p1, sk1, len(batch1))
 	}
 	if readDelta > SharedSlotSize {
@@ -237,14 +237,14 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdvanceWheel #2 unexpected error: %v", err)
 	}
-	if p2 != 1 || len(batch2) != 1 || batch2[0].ItemIDHash != 2 {
+	if p2 != 1 || len(batch2) != 1 || batch2[0].ItemIDHash != ItemKeyFromUint64(2) {
 		t.Fatalf("AdvanceWheel #2 got promoted=%d items=%d; want 1 (id=2)", p2, len(batch2))
 	}
 
 	// Case 2: In-RAM staging slab with 2 × 600B items and MaxBytes=1000.
 	itemsRAM := []ColdItem{
-		{ItemIDHash: 11, PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 11, Payload: payload},
-		{ItemIDHash: 12, PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 12, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(11), PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 11, Payload: payload},
+		{ItemIDHash: ItemKeyFromUint64(12), PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 12, Payload: payload},
 	}
 	if _, err := st.PutFuture(0, itemsRAM); err != nil {
 		t.Fatalf("PutFuture RAM: %v", err)
@@ -254,7 +254,7 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 		ram1 = append(ram1, batch...)
 		return nil
 	})
-	if err != nil || p3 != 1 || len(ram1) != 1 || ram1[0].ItemIDHash != 11 {
+	if err != nil || p3 != 1 || len(ram1) != 1 || ram1[0].ItemIDHash != ItemKeyFromUint64(11) {
 		t.Fatalf("AdvanceWheel RAM #1 got p=%d len=%d err=%v; want 1 item (id=11)", p3, len(ram1), err)
 	}
 	var ram2 []ColdItem
@@ -262,12 +262,12 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 		ram2 = append(ram2, batch...)
 		return nil
 	})
-	if err != nil || p4 != 1 || len(ram2) != 1 || ram2[0].ItemIDHash != 12 {
+	if err != nil || p4 != 1 || len(ram2) != 1 || ram2[0].ItemIDHash != ItemKeyFromUint64(12) {
 		t.Fatalf("AdvanceWheel RAM #2 got p=%d len=%d err=%v; want 1 item (id=12)", p4, len(ram2), err)
 	}
 
 	// Case 3: Single record larger than MaxBytes must still emit 1 item (no deadlock).
-	bigItem := ColdItem{ItemIDHash: 21, PointerHash: 1, AtMS: futureMS + 120_000, EnqueueLSN: 21, Payload: payload}
+	bigItem := ColdItem{ItemIDHash: ItemKeyFromUint64(21), PointerHash: 1, AtMS: futureMS + 120_000, EnqueueLSN: 21, Payload: payload}
 	if _, err := st.PutFuture(0, []ColdItem{bigItem}); err != nil {
 		t.Fatalf("PutFuture bigItem: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestAdvanceWheelByteCapNoSpin(t *testing.T) {
 		bigOut = append(bigOut, batch...)
 		return nil
 	})
-	if err != nil || p5 != 1 || len(bigOut) != 1 || bigOut[0].ItemIDHash != 21 {
+	if err != nil || p5 != 1 || len(bigOut) != 1 || bigOut[0].ItemIDHash != ItemKeyFromUint64(21) {
 		t.Fatalf("AdvanceWheel oversize single record got p=%d len=%d err=%v; want 1 item (id=21)", p5, len(bigOut), err)
 	}
 }

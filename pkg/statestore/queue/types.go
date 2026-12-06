@@ -103,9 +103,12 @@ func (p PointerKey) StripeIndex() uint8 {
 	return uint8((p.RouteHash() >> 32) & (StripeCount - 1))
 }
 
-// HashItemID computes the 64-bit xxhash64 of an opaque item identifier.
-func HashItemID(itemID []byte) uint64 {
-	return xxhash.Sum64(itemID)
+// ItemKey is a fixed-size, pointer-free 128-bit item identifier (xxh3.Hash128).
+type ItemKey = coldqueue.ItemKey
+
+// HashItemID computes the 128-bit xxh3 ItemKey of an opaque item identifier.
+func HashItemID(itemID []byte) ItemKey {
+	return coldqueue.HashItemKey(itemID)
 }
 
 // ReadyEventKind identifies a pointer readiness state transition.

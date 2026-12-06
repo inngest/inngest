@@ -55,20 +55,20 @@ const (
 func mutationWireLen(m *Mutation) int {
 	switch m.Op {
 	case OpEnqueue:
-		// op(1) + ptr(84) + groupID(16) + itemHash(8) + atMS(8) + nowMS(8) + flags(2) + bits(1)
+		// op(1) + ptr(84) + groupID(16) + itemHash(16) + atMS(8) + nowMS(8) + flags(2) + bits(1)
 		// + idLen(2) + id + ckLen(4) + ck + plLen(4) + pl + [attempt(4) if Attempt != 0]
-		n := 1 + pointerKeyWireLen + 16 + 8 + 8 + 8 + 2 + 1 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
+		n := 1 + pointerKeyWireLen + 16 + 16 + 8 + 8 + 2 + 1 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
 		if m.Attempt != 0 {
 			n += 4
 		}
 		return n
 	case OpClaim:
-		// op(1) + ptr(84) + itemHash(8) + leaseToken(8) + leaseExp(8) + owner(16) + nowMS(8) + bits(1) + clientIDLen(1) + clientID
+		// op(1) + ptr(84) + itemHash(16) + leaseToken(8) + leaseExp(8) + owner(16) + nowMS(8) + bits(1) + clientIDLen(1) + clientID
 		// + groupID(16) + atMS(8) + enqLSN(8) + flags(2) + attempt(4) + scavCount(4) + provExp(4)
 		// + idLen(2) + id + ckLen(4) + ck + plLen(4) + pl
 		// + [expectedMutLSN(8) if ExpectedMutLSN != 0] + [lookaheadMS(8) if LookaheadMS != 0]
 		cidLen := min(len(m.ClientID), MaxClientIDBytes)
-		n := 1 + pointerKeyWireLen + 8 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
+		n := 1 + pointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
 			16 + 8 + 8 + 2 + 4 + 4 + 4 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
 		if m.ExpectedMutLSN != 0 {
 			n += 8
@@ -78,25 +78,25 @@ func mutationWireLen(m *Mutation) int {
 		}
 		return n
 	case OpExtendLease:
-		// op(1) + itemHash(8) + leaseToken(8) + leaseExp(8) + bits(1)
-		return 1 + 8 + 8 + 8 + 1
+		// op(1) + itemHash(16) + leaseToken(8) + leaseExp(8) + bits(1)
+		return 1 + 16 + 8 + 8 + 1
 	case OpAckLease:
-		// op(1) + itemHash(8) + leaseToken(8) + nowMS(8) + bits(1) + [idempotencyTTLMS(8) if > 0]
-		n := 1 + 8 + 8 + 8 + 1
+		// op(1) + itemHash(16) + leaseToken(8) + nowMS(8) + bits(1) + [idempotencyTTLMS(8) if > 0]
+		n := 1 + 16 + 8 + 8 + 1
 		if m.IdempotencyTTLMS > 0 {
 			n += 8
 		}
 		return n
 	case OpUnclaim:
-		// op(1) + ptr(84) + itemHash(8) + leaseToken(8) + atMS(8) + nowMS(8)
-		return 1 + pointerKeyWireLen + 8 + 8 + 8 + 8
+		// op(1) + ptr(84) + itemHash(16) + leaseToken(8) + atMS(8) + nowMS(8)
+		return 1 + pointerKeyWireLen + 16 + 8 + 8 + 8
 	case OpRequeue:
-		// op(1) + itemHash(8) + leaseToken(8) + atMS(8) + nowMS(8) + bits(2)
+		// op(1) + itemHash(16) + leaseToken(8) + atMS(8) + nowMS(8) + bits(2)
 		// + [ptr(84) if HasPointer] + [flags(2) if HasFlags] + [plLen(4)+pl if ReplacePayload]
 		// + [expectedExpiresAtMS(8) if ExpectedExpiresAtMS != 0]
 		// + [expectedLeaseVersion(4) if HasExpectedLeaseVersion]
 		// + [attempt(4) if HasAttempt]
-		n := 1 + 8 + 8 + 8 + 8 + 2
+		n := 1 + 16 + 8 + 8 + 8 + 2
 		if m.HasPointer {
 			n += pointerKeyWireLen
 		}
@@ -120,8 +120,8 @@ func mutationWireLen(m *Mutation) int {
 		// op(1) + groupID(16)
 		return 1 + 16
 	case OpCancelItem:
-		// op(1) + ptr(84) + itemHash(8) + groupID(16)
-		return 1 + pointerKeyWireLen + 8 + 16
+		// op(1) + ptr(84) + itemHash(16) + groupID(16)
+		return 1 + pointerKeyWireLen + 16 + 16
 	case OpCancelPointer:
 		// op(1) + ptr(84)
 		return 1 + pointerKeyWireLen
@@ -151,8 +151,8 @@ func mutationWireLen(m *Mutation) int {
 		// op(1) + level(1) + scopeID(16)
 		return 1 + 1 + 16
 	case OpMutateItemByID:
-		// op(1) + itemHash(8) + nowMS(8) + bits(1) + [atMS(8)] + [idemTTL(8)] + [expectedMutLSN(8)] + [snapshot]
-		n := 1 + 8 + 8 + 1
+		// op(1) + itemHash(16) + nowMS(8) + bits(1) + [atMS(8)] + [idemTTL(8)] + [expectedMutLSN(8)] + [snapshot]
+		n := 1 + 16 + 8 + 1
 		if m.MutateHasAtMS {
 			n += 8
 		}
@@ -190,7 +190,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		m.Pointer.encodeCanonical(&ptrBuf)
 		dst = append(dst, ptrBuf[:]...)
 		dst = append(dst, m.GroupID[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
 		dst = binary.LittleEndian.AppendUint16(dst, m.Flags)
@@ -214,7 +214,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 	case OpClaim:
 		m.Pointer.encodeCanonical(&ptrBuf)
 		dst = append(dst, ptrBuf[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.LeaseExpiresAt))
 		dst = append(dst, m.OwnerID[:]...)
@@ -256,7 +256,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(m.LookaheadMS))
 		}
 	case OpExtendLease:
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.LeaseExpiresAt))
 		var bits uint8
@@ -265,7 +265,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		}
 		dst = append(dst, bits)
 	case OpAckLease:
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
 		var bits uint8
@@ -282,12 +282,12 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 	case OpUnclaim:
 		m.Pointer.encodeCanonical(&ptrBuf)
 		dst = append(dst, ptrBuf[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
 	case OpRequeue:
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
@@ -345,7 +345,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 	case OpCancelItem:
 		m.Pointer.encodeCanonical(&ptrBuf)
 		dst = append(dst, ptrBuf[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = append(dst, m.GroupID[:]...)
 	case OpCancelPointer:
 		m.Pointer.encodeCanonical(&ptrBuf)
@@ -393,7 +393,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		dst = append(dst, m.ScopeLevel)
 		dst = append(dst, m.ScopeID[:]...)
 	case OpMutateItemByID:
-		dst = binary.LittleEndian.AppendUint64(dst, m.ItemIDHash)
+		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
 		var bits uint8
 		if m.MutateDelete {
@@ -474,7 +474,7 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 	off := 1
 	switch m.Op {
 	case OpEnqueue:
-		const fixed = pointerKeyWireLen + 16 + 8 + 8 + 8 + 2 + 1 + 2
+		const fixed = pointerKeyWireLen + 16 + 16 + 8 + 8 + 2 + 1 + 2
 		if len(p)-off < fixed {
 			return 0, false
 		}
@@ -482,8 +482,8 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += pointerKeyWireLen
 		copy(m.GroupID[:], p[off:off+16])
 		off += 16
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		m.AtMS = int64(binary.LittleEndian.Uint64(p[off:]))
 		off += 8
 		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
@@ -538,14 +538,14 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpClaim:
-		const fixed = pointerKeyWireLen + 8 + 8 + 8 + 16 + 8 + 1 + 1
+		const fixed = pointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1
 		if len(p)-off < fixed {
 			return 0, false
 		}
 		m.Pointer = decodePointerKey(p[off : off+pointerKeyWireLen])
 		off += pointerKeyWireLen
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
 		if m.LeaseToken == 0 {
 			return 0, false
@@ -637,12 +637,12 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpExtendLease:
-		const fixed = 8 + 8 + 8 + 1
+		const fixed = 16 + 8 + 8 + 1
 		if len(p)-off < fixed {
 			return 0, false
 		}
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
 		if m.LeaseToken == 0 {
 			return 0, false
@@ -659,12 +659,12 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpAckLease:
-		const fixed = 8 + 8 + 8 + 1
+		const fixed = 16 + 8 + 8 + 1
 		if len(p)-off < fixed {
 			return 0, false
 		}
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
 		if m.LeaseToken == 0 {
 			return 0, false
@@ -691,14 +691,14 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpUnclaim:
-		const fixed = pointerKeyWireLen + 8 + 8 + 8 + 8
+		const fixed = pointerKeyWireLen + 16 + 8 + 8 + 8
 		if len(p)-off < fixed {
 			return 0, false
 		}
 		m.Pointer = decodePointerKey(p[off : off+pointerKeyWireLen])
 		off += pointerKeyWireLen
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
 		if m.LeaseToken == 0 {
 			return 0, false
@@ -711,12 +711,12 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpRequeue:
-		const fixed = 8 + 8 + 8 + 8 + 2
+		const fixed = 16 + 8 + 8 + 8 + 2
 		if len(p)-off < fixed {
 			return 0, false
 		}
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
 		if m.LeaseToken == 0 {
 			return 0, false
@@ -801,14 +801,14 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpCancelItem:
-		const fixed = pointerKeyWireLen + 8 + 16
+		const fixed = pointerKeyWireLen + 16 + 16
 		if len(p)-off < fixed {
 			return 0, false
 		}
 		m.Pointer = decodePointerKey(p[off : off+pointerKeyWireLen])
 		off += pointerKeyWireLen
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		copy(m.GroupID[:], p[off:off+16])
 		off += 16
 		return off, true
@@ -924,12 +924,12 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpMutateItemByID:
-		const fixed = 8 + 8 + 1
+		const fixed = 16 + 8 + 1
 		if len(p)-off < fixed {
 			return 0, false
 		}
-		m.ItemIDHash = binary.LittleEndian.Uint64(p[off:])
-		off += 8
+		copy(m.ItemIDHash[:], p[off:off+16])
+		off += 16
 		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
 		off += 8
 		bits := p[off]

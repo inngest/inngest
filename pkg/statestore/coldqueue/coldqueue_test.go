@@ -44,14 +44,15 @@ func makeTestItem(id uint64, ptr PointerHash, atMS int64, groupTSMS int64, lsn u
 	for i := range payload {
 		payload[i] = byte((id + uint64(i)) & 0xFF)
 	}
+	itemID := []byte(fmt.Sprintf("item-%08d", id))
 	return ColdItem{
-		ItemIDHash:     id*0x9e3779b97f4a7c15 + 1,
+		ItemIDHash:     HashItemKey(itemID),
 		GroupID:        makeGroupID(groupTSMS, id),
 		PointerHash:    ptr,
 		AtMS:           atMS,
 		EnqueueLSN:     lsn,
 		Flags:          uint16(id & 0xFFFF),
-		ItemID:         []byte(fmt.Sprintf("item-%08d", id)),
+		ItemID:         itemID,
 		ConstraintKeys: []byte(fmt.Sprintf("ck-%d", id%7)),
 		Payload:        payload,
 	}
@@ -495,14 +496,14 @@ func TestTimingWheel_FastForward_AndStormMode(t *testing.T) {
 	// Now advance to exact stormTimeMS: storm-mode streaming promotion triggers!
 	// Inside onDue, spill directly into AppendFIFO (verifying zero lockrank/deadlock!).
 	sawStormMode := false
-	seenIDs := make(map[uint64]bool, numStorm)
+	seenIDs := make(map[ItemKey]bool, numStorm)
 	promoted, skipped, err = s.AdvanceWheel(ctx, 1, stormTimeMS, CascadeBudget{}, nil, func(batch []ColdItem, stormMode bool) error {
 		if stormMode {
 			sawStormMode = true
 		}
 		for _, it := range batch {
 			if seenIDs[it.ItemIDHash] {
-				t.Fatalf("duplicate item promoted: %d", it.ItemIDHash)
+				t.Fatalf("duplicate item promoted: %s", it.ItemIDHash)
 			}
 			seenIDs[it.ItemIDHash] = true
 			if _, err := s.AppendFIFO(1, it.PointerHash, LaneNormal, false, []ColdItem{it}); err != nil {
@@ -726,7 +727,7 @@ func TestDefragSharedAndSparseDedicatedBlocks(t *testing.T) {
 		t.Fatalf("expected at least one sealed 0x10 block")
 	}
 
-	canceled := make(map[uint64]bool)
+	canceled := make(map[ItemKey]bool)
 	decCount := int32(0)
 	var liveInTarget int
 	for i, h := range hints {
@@ -744,7 +745,7 @@ func TestDefragSharedAndSparseDedicatedBlocks(t *testing.T) {
 	}
 	_ = liveInTarget
 
-	isCanceled := func(_ [16]byte, itemHash uint64, _ uint64) bool {
+	isCanceled := func(_ [16]byte, itemHash ItemKey, _ uint64) bool {
 		return canceled[itemHash]
 	}
 	reclaimed, err = s.DefragStep(ctx, clk.NowMS(), isCanceled)
@@ -1209,14 +1210,14 @@ func TestColdItemRetryCountersRoundTrip(t *testing.T) {
 	if promoted != len(wheelItems) || len(gotWheel) != len(wheelItems) {
 		t.Fatalf("Wheel promoted=%d len=%d, want %d", promoted, len(gotWheel), len(wheelItems))
 	}
-	gotWheelByID := make(map[uint64]ColdItem, len(gotWheel))
+	gotWheelByID := make(map[ItemKey]ColdItem, len(gotWheel))
 	for _, it := range gotWheel {
 		gotWheelByID[it.ItemIDHash] = it
 	}
 	for _, want := range wheelItems {
 		got, ok := gotWheelByID[want.ItemIDHash]
 		if !ok {
-			t.Fatalf("missing wheel item %d", want.ItemIDHash)
+			t.Fatalf("missing wheel item %s", want.ItemIDHash)
 		}
 		assertItemsEqual(t, got, want)
 	}

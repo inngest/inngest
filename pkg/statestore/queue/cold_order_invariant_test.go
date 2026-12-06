@@ -36,7 +36,7 @@ func requireLaneNormalMonotonicAndUnique(
 		if err != nil {
 			t.Fatalf("%s: PeekFIFO(LaneNormal, ptr=%+v): %v", label, ptr, err)
 		}
-		seen := make(map[uint64]int, len(items))
+		seen := make(map[ItemKey]int, len(items))
 		for i, it := range items {
 			if prevIdx, dup := seen[it.ItemIDHash]; dup {
 				t.Fatalf("%s: CRITICAL INVARIANT VIOLATION: duplicate live copy of item %q (hash=%x at=%d enq=%d mut=%d) in LaneNormal at idx %d and %d",
@@ -190,14 +190,14 @@ func TestCriticalInvariant_EqualAtMSTiesClaimInCanonicalItemIDHashOrder(t *testi
 	// smallID < midID < largeID.
 	type cand struct {
 		id   string
-		hash uint64
+		hash ItemKey
 	}
 	var cands []cand
 	for i := 0; i < 64; i++ {
 		id := fmt.Sprintf("tie-item-%03d", i)
 		cands = append(cands, cand{id: id, hash: HashItemID([]byte(id))})
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].hash < cands[j].hash })
+	sort.Slice(cands, func(i, j int) bool { return cands[i].hash.Less(cands[j].hash) })
 	// Pick 4 items from strictly ascending hash ranks so we can enqueue them in
 	// REVERSE hash order (largest hash first) to maximally stress tie-breaking.
 	small, mid1, mid2, large := cands[2], cands[20], cands[40], cands[60]

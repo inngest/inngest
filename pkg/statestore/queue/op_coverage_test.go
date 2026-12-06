@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
@@ -280,7 +281,7 @@ func randomPriorityHint(r *rand.Rand, version *uint64) (uint16, uint64) {
 // in eight deletes the item, half of those with an IdempotencyTTLMS.  the
 // others reschedule the item to newAtMS(), reset its Attempt, or both.  one
 // request in three sets UnleasedOnly.
-func randomMutateReq(r *rand.Rand, itemHash uint64, newAtMS func() int64) MutateItemByIDReq {
+func randomMutateReq(r *rand.Rand, itemHash ItemKey, newAtMS func() int64) MutateItemByIDReq {
 	req := MutateItemByIDReq{
 		ItemIDHash:   itemHash,
 		UnleasedOnly: r.Intn(3) == 0,
@@ -368,7 +369,7 @@ func declaredOps(t *testing.T) map[Op]string {
 
 // opProbeMutation returns a mutation of op with every field that the codec
 // validates set to a valid value, so it survives an encode and decode.
-func opProbeMutation(op Op, itemHash uint64, gid [16]byte, ptr PointerKey) Mutation {
+func opProbeMutation(op Op, itemHash ItemKey, gid [16]byte, ptr PointerKey) Mutation {
 	return Mutation{
 		Op:            op,
 		Pointer:       ptr,
@@ -578,8 +579,9 @@ func TestOpCoverageGate(t *testing.T) {
 	gid := [16]byte{9}
 	consumers := map[string]func(op Op) bool{
 		"pipeline": func(op Op) bool {
-			m := opProbeMutation(op, 77, gid, ptr)
-			_, mapped, _ := qpSpecOpForMutation(&m, 77, gid, ptr)
+			probeKey := coldqueue.ItemKeyFromUint64(77)
+			m := opProbeMutation(op, probeKey, gid, ptr)
+			_, mapped, _ := qpSpecOpForMutation(&m, probeKey, gid, ptr)
 			return mapped
 		},
 	}

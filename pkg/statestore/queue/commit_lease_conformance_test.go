@@ -45,8 +45,8 @@ type claHarness struct {
 	gid [16]byte
 
 	pID, s1ID, s2ID       []byte
-	pHash, s1Hash, s2Hash uint64
-	otherHashes           []uint64
+	pHash, s1Hash, s2Hash ItemKey
+	otherHashes           []ItemKey
 
 	// Logical monotonic lease token generation for P (1..MaxToken in spec),
 	// cross-checked against real Table LeaseTokens.

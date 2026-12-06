@@ -93,7 +93,7 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 		}
 		if len(drained0) != 1 || drained0[0].ItemIDHash != item0.ItemIDHash || !ps0.ColdEmpty {
 			close(slot1Release)
-			t.Fatalf("PopFIFO ptr=10 got len=%d empty=%v; want 1 item (%d)", len(drained0), ps0.ColdEmpty, item0.ItemIDHash)
+			t.Fatalf("PopFIFO ptr=10 got len=%d empty=%v; want 1 item (%s)", len(drained0), ps0.ColdEmpty, item0.ItemIDHash)
 		}
 
 		// Verify sharedBlockID remained BlockStateActive (NOT PendingRecycle)!
@@ -287,7 +287,7 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	}
 
 	// Cancel 95% of items in blockID so DefragStep compacts & retires blockID.
-	canceledA := make(map[uint64]bool)
+	canceledA := make(map[ItemKey]bool)
 	var decA int32
 	for i, h := range hintsA {
 		if h.Valid && h.BlockID == blockID && i%20 != 0 {
@@ -298,7 +298,7 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	if s.DecrementBlockLiveItems(blockID, oldEpoch, decA) {
 		t.Fatalf("block with 5%% live items should not be freed yet")
 	}
-	reclaimed, err := s.DefragStep(ctx, clk.NowMS(), func(_ [16]byte, itemHash uint64, _ uint64) bool {
+	reclaimed, err := s.DefragStep(ctx, clk.NowMS(), func(_ [16]byte, itemHash ItemKey, _ uint64) bool {
 		return canceledA[itemHash]
 	})
 	if err != nil || reclaimed < 1 {

@@ -13,7 +13,7 @@ func comparePriorityItems(a, b ColdItem) bool {
 	if a.AtMS != b.AtMS {
 		return a.AtMS < b.AtMS
 	}
-	return a.ItemIDHash < b.ItemIDHash
+	return a.ItemIDHash.Less(b.ItemIDHash)
 }
 
 func (s *ODirectFIFOWheelStore) getOrCreateFIFOLocked(vshard VShardID, ptr PointerHash, lane LaneID, parked bool) *ptrFIFOState {
@@ -546,7 +546,7 @@ func (s *ODirectFIFOWheelStore) appendToDedicatedLocked(db *dedicatedBuf, item C
 
 	if db.lane == LanePriority {
 		if db.totalItems > 0 && !db.sortedDirty {
-			if item.AtMS < db.lastAtMS || (item.AtMS == db.lastAtMS && item.ItemIDHash < db.lastItemIDHash) {
+			if item.AtMS < db.lastAtMS || (item.AtMS == db.lastAtMS && item.ItemIDHash.Less(db.lastItemIDHash)) {
 				db.sortedDirty = true
 			}
 		}
@@ -1322,7 +1322,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			BlockType:  BlockTypeFIFOSharedSlab,
 			Valid:      true,
 		}
-		scanColdItemKeys(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], func(itemIDHash, enqLSN, mutLSN uint64) {
+		scanColdItemKeys(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], func(itemIDHash ItemKey, enqLSN, mutLSN uint64) {
 			s.recordLocUpdateLocked(ColdLocUpdate{
 				VShard:     slab.vshard,
 				OwnerKind:  slab.ownerKind,

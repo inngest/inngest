@@ -524,7 +524,8 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 func (t *Table) reinsertFromInProgLocked(
 	lsn uint64,
 	oldPtr PointerKey,
-	itemIDHash, leaseToken uint64,
+	itemIDHash ItemKey,
+	leaseToken uint64,
 	newAtMS, nowMS int64,
 	movePtr bool,
 	newPtr PointerKey,

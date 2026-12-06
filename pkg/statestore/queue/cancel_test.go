@@ -220,8 +220,8 @@ func TestColdTombstoneCheckO1AndConsistency(t *testing.T) {
 	gidKeep := makeGroupIDWithTS(now, 1)
 	gidCancel := makeGroupIDWithTS(now, 2)
 
-	var keepIDs []uint64
-	var cancelItemID uint64
+	var keepIDs []ItemKey
+	var cancelItemID ItemKey
 	for i := 0; i < 64; i++ {
 		gid := gidKeep
 		if i%2 == 1 {
@@ -252,7 +252,7 @@ func TestColdTombstoneCheckO1AndConsistency(t *testing.T) {
 	}
 
 	clk.Advance(time.Second)
-	var claimed []uint64
+	var claimed []ItemKey
 	for {
 		resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 16, LeaseTTLMS: 5000})
 		if err != nil {

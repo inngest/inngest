@@ -2770,6 +2770,74 @@ func TestReadyHub_DeferredHeapAndTwoLevelScopeFairness(t *testing.T) {
 	require.GreaterOrEqual(t, boostPicks, 250, "per-pointer priority override must dominate intra-group weighted picks (got %d/400)", boostPicks)
 }
 
+type mutateSpyQueueClient struct {
+	ssqueue.QueueClient
+	mu   sync.Mutex
+	reqs []stqueue.MutateItemByIDReq
+}
+
+func (m *mutateSpyQueueClient) MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error {
+	m.mu.Lock()
+	m.reqs = append(m.reqs, req)
+	m.mu.Unlock()
+	return m.QueueClient.MutateItemByID(ctx, req)
+}
+
+func TestSSQueue_ItemKeyAndMutateGroupScopeHint(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC))
+
+	k1 := ssqueue.ItemIDHash("job-item-key-1")
+	k2 := ssqueue.ItemIDHash("job-item-key-2")
+	require.False(t, k1.IsZero())
+	require.Equal(t, stqueue.HashItemID([]byte("job-item-key-1")), k1)
+	require.NotEqual(t, k1, k2)
+
+	lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lb.Close() })
+
+	spy := &mutateSpyQueueClient{QueueClient: lb}
+	shard, err := ssqueue.NewCluster(spy, nil, ssqueue.WithClock(clk))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+	wantScope := [16]byte(fnID)
+
+	enq := func(rawID string) queue.QueueItem {
+		qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
+			ID:          rawID,
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data:        makeItem(acctID, envID, fnID, ulid.Make(), rawID, queue.KindEdge),
+		}, clk.Now(), queue.EnqueueOpts{})
+		require.NoError(t, err)
+		return qi
+	}
+
+	qi1 := enq("gs-reset")
+	require.NoError(t, shard.ResetAttemptsByJobID(ctx, scope, qi1.ID))
+
+	qi2 := enq("gs-requeue")
+	require.NoError(t, shard.Requeue(ctx, qi2, clk.Now().Add(time.Minute)))
+
+	qi3 := enq("gs-dequeue")
+	require.NoError(t, shard.Dequeue(ctx, qi3))
+
+	qi4 := enq("gs-remove")
+	require.NoError(t, shard.RemoveQueueItem(ctx, scope, fnID.String(), qi4.ID))
+
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	require.Len(t, spy.reqs, 4)
+	for i, r := range spy.reqs {
+		require.False(t, r.ItemIDHash.IsZero(), "req %d must carry non-zero ItemKey", i)
+		require.Equal(t, wantScope, r.GroupScope, "req %d must populate GroupScope from FunctionID", i)
+	}
+}
+
 func BenchmarkReadyHub_SelectNext_20kPointersOneFn(b *testing.B) {
 	baseTime := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
 	clk := sim.NewSimClock(baseTime)

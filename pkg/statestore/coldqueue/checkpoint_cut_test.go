@@ -286,7 +286,7 @@ func TestCheckpointCutDefragAfterCheckpointCrashPrefersCutBlock(t *testing.T) {
 	// and only 3 items, while the C1-pinned source block still has all 4 items.
 	f.clk.Advance(65 * time.Second)
 	dropHash := items[0].ItemIDHash
-	reclaimed, err := f.s.DefragStep(ctx, f.clk.NowMS(), func(_ [16]byte, itemHash uint64, _ uint64) bool {
+	reclaimed, err := f.s.DefragStep(ctx, f.clk.NowMS(), func(_ [16]byte, itemHash ItemKey, _ uint64) bool {
 		return itemHash == dropHash
 	})
 	if err != nil {

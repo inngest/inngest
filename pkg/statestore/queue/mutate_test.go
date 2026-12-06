@@ -148,7 +148,7 @@ func TestMutateItemByID_AllTiersAndReplay(t *testing.T) {
 	}
 
 	// 4. Cold item: spill items to cold, mutate one (SetAtMS) and delete another!
-	var coldHashes [4]uint64
+	var coldHashes [4]ItemKey
 	for i := 0; i < 4; i++ {
 		r, err := tbl.Enqueue(ctx, EnqueueReq{
 			Pointer: ptr,

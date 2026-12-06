@@ -497,7 +497,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 			if pendingInTransit[i].AtMS != pendingInTransit[j].AtMS {
 				return pendingInTransit[i].AtMS < pendingInTransit[j].AtMS
 			}
-			return pendingInTransit[i].ItemIDHash < pendingInTransit[j].ItemIDHash
+			return pendingInTransit[i].ItemIDHash.Less(pendingInTransit[j].ItemIDHash)
 		})
 		n, full, earlier, _ := insertBatch(pendingInTransit, true)
 		insertedTotal += n

@@ -31,7 +31,7 @@ type ccObs struct {
 
 type ccItem struct {
 	name    string
-	hash    uint64
+	hash    ItemKey
 	idx     int
 	ptrB    bool
 	done    bool

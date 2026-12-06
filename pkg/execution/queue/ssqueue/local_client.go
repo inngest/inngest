@@ -275,7 +275,7 @@ func (b *LocalBackend) isPointerPaused(ptr stqueue.PointerKey) bool {
 		b.table.IsScopePaused(stqueue.ScopeLevelL1, ptr.Scope.L1)
 }
 
-func (b *LocalBackend) GetItem(ctx context.Context, itemIDHash uint64) (stqueue.StoredItem, error) {
+func (b *LocalBackend) GetItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.StoredItem, error) {
 	return b.table.GetItem(ctx, itemIDHash)
 }
 
@@ -531,7 +531,7 @@ func (b *LocalBackend) InspectBucket(ptr stqueue.PointerKey) (stqueue.BucketInsp
 	return b.table.InspectBucket(ptr)
 }
 
-func (b *LocalBackend) InspectItem(ctx context.Context, itemIDHash uint64) (stqueue.ItemInspection, error) {
+func (b *LocalBackend) InspectItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.ItemInspection, error) {
 	if b.shard != nil {
 		return b.shard.InspectItem(ctx, itemIDHash)
 	}

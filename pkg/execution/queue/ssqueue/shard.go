@@ -264,6 +264,14 @@ func (s *Shard) pointerKeyForItem(ctx context.Context, item queue.QueueItem) (st
 	return ptr, keySample
 }
 
+func (s *Shard) groupScopeForItem(ctx context.Context, item queue.QueueItem) [16]byte {
+	if s.opts.bucketFn != nil {
+		ptr, _ := s.pointerKeyForItem(ctx, item)
+		return ptr.Scope.L4
+	}
+	return ScopePathForItem(item).L4
+}
+
 // CancelItem cancels a single queued or in-progress item by its stored job ID
 // across Hot, L0, Cold, and InProg tiers.
 func (s *Shard) CancelItem(ctx context.Context, itemID string) error {
@@ -709,6 +717,7 @@ func (s *Shard) Requeue(ctx context.Context, i queue.QueueItem, at time.Time, op
 	// its lease owner.
 	if err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 		ItemIDHash:   itemHash,
+		GroupScope:   s.groupScopeForItem(ctx, i),
 		HasAtMS:      true,
 		NewAtMS:      at.UnixMilli(),
 		UnleasedOnly: true,
@@ -761,15 +770,21 @@ func (s *Shard) RequeueByJobID(ctx context.Context, jobID string, at time.Time) 
 	return nil
 }
 
-func (s *Shard) ResetAttemptsByJobID(ctx context.Context, _ queue.Scope, jobID string) error {
+func (s *Shard) ResetAttemptsByJobID(ctx context.Context, scope queue.Scope, jobID string) error {
+	var groupScope [16]byte
+	if scope.FunctionID != uuid.Nil {
+		groupScope = [16]byte(scope.FunctionID)
+	}
 	err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 		ItemIDHash:   ItemIDHash(jobID),
+		GroupScope:   groupScope,
 		ResetAttempt: true,
 	})
 	if errors.Is(err, stqueue.ErrNotFound) {
 		if hashed := queue.HashID(ctx, jobID); hashed != jobID {
 			err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 				ItemIDHash:   ItemIDHash(hashed),
+				GroupScope:   groupScope,
 				ResetAttempt: true,
 			})
 		}
@@ -821,6 +836,7 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 			// Fall back to unleased deletion if the item is still live unleased.
 			merr := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 				ItemIDHash:       itemHash,
+				GroupScope:       s.groupScopeForItem(ctx, i),
 				Delete:           true,
 				IdempotencyTTLMS: seenTTLMS,
 			})
@@ -836,6 +852,7 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 	} else {
 		merr := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 			ItemIDHash:       itemHash,
+			GroupScope:       s.groupScopeForItem(ctx, i),
 			Delete:           true,
 			IdempotencyTTLMS: seenTTLMS,
 		})
@@ -867,8 +884,20 @@ func (s *Shard) DequeueByJobID(ctx context.Context, jobID string) error {
 	return nil
 }
 
-func (s *Shard) RemoveQueueItem(ctx context.Context, _ queue.Scope, _ string, itemID string) error {
-	return s.CancelItem(ctx, itemID)
+func (s *Shard) RemoveQueueItem(ctx context.Context, scope queue.Scope, _ string, itemID string) error {
+	var groupScope [16]byte
+	if scope.FunctionID != uuid.Nil {
+		groupScope = [16]byte(scope.FunctionID)
+	}
+	err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+		ItemIDHash: ItemIDHash(itemID),
+		GroupScope: groupScope,
+		Delete:     true,
+	})
+	if err != nil && !errors.Is(err, stqueue.ErrNotFound) {
+		return err
+	}
+	return nil
 }
 
 func (s *Shard) Scavenge(ctx context.Context, limit int) (int, error) {
@@ -1218,7 +1247,7 @@ func (s *Shard) peekPartitionItems(ctx context.Context, scope queue.Scope, parti
 		perPtrLimit = int(queue.AbsoluteQueuePeekMax)
 	}
 
-	seen := make(map[uint64]struct{})
+	seen := make(map[stqueue.ItemKey]struct{})
 	var out []*queue.QueueItem
 	for _, ptr := range ptrs {
 		storedItems, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
@@ -1269,7 +1298,7 @@ func (s *Shard) forEachPointerStoredItem(
 
 	var tieAtMS int64
 	hasTieAt := false
-	tieSeen := make(map[uint64]struct{})
+	tieSeen := make(map[stqueue.ItemKey]struct{})
 
 	for {
 		if err := ctx.Err(); err != nil {

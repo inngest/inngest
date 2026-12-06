@@ -11,10 +11,50 @@
 package coldqueue
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"math"
+
+	"github.com/zeebo/xxh3"
 )
+
+// ItemKey is a fixed-size, pointer-free 128-bit item identifier (xxh3.Hash128).
+type ItemKey [16]byte
+
+// HashItemKey computes the 128-bit xxh3 ItemKey of an opaque item identifier.
+func HashItemKey(itemID []byte) ItemKey {
+	h := xxh3.Hash128(itemID)
+	var out ItemKey
+	binary.BigEndian.PutUint64(out[0:8], h.Hi)
+	binary.BigEndian.PutUint64(out[8:16], h.Lo)
+	return out
+}
+
+// ItemKeyFromUint64 constructs an ItemKey from a uint64 (big-endian in low 8
+// bytes) so numeric order matches ItemKey.Compare order. Useful for tests.
+func ItemKeyFromUint64(v uint64) ItemKey {
+	var out ItemKey
+	binary.BigEndian.PutUint64(out[8:16], v)
+	return out
+}
+
+// IsZero reports whether k is the all-zero ItemKey.
+func (k ItemKey) IsZero() bool { return k == (ItemKey{}) }
+
+// Compare returns -1 if k < other, 0 if k == other, or +1 if k > other.
+func (k ItemKey) Compare(other ItemKey) int { return bytes.Compare(k[:], other[:]) }
+
+// Less reports whether k sorts strictly before other in canonical byte order.
+func (k ItemKey) Less(other ItemKey) bool { return bytes.Compare(k[:], other[:]) < 0 }
+
+// Hash64 returns a well-distributed 64-bit probe hash of k.
+func (k ItemKey) Hash64() uint64 { return xxh3.Hash(k[:]) }
+
+// String returns the lowercase hex encoding of k.
+func (k ItemKey) String() string { return hex.EncodeToString(k[:]) }
 
 // VShardID identifies a logical virtual shard (0..4095) inside a cold store.
 type VShardID uint16
@@ -94,7 +134,7 @@ type ColdLocHint struct {
 // ColdItem is a single queue item stored in ColdQueueStore.
 // All byte slices are opaque to ColdQueueStore.
 type ColdItem struct {
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte // ULID bytes; top 48 bits encode big-endian unix ms timestamp
 	PointerHash         PointerHash
 	AtMS                int64
@@ -122,7 +162,7 @@ func GroupTimestampMS(groupID [16]byte) int64 {
 // TombstoneCheck returns true when the given cold item has been lazily canceled
 // and must be discarded during PopFIFO or AdvanceWheel without decrementing
 // BacklogSize a second time.
-type TombstoneCheck func(groupID [16]byte, itemIDHash uint64, enqueueLSN uint64) (canceled bool)
+type TombstoneCheck func(groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64) (canceled bool)
 
 // ItemTombstoneCheck returns true when PopFIFO or AdvanceWheel must skip this
 // physical copy of an item without a LiveItems decrement, because the item is
@@ -317,7 +357,7 @@ type CheckpointCutPruner interface {
 type ColdLocUpdate struct {
 	VShard        VShardID
 	OwnerKind     uint8 // SlotOwnerFIFO or SlotOwnerWheel
-	ItemIDHash    uint64
+	ItemIDHash    ItemKey
 	EnqueueLSN    uint64
 	MutLSN        uint64
 	OldBlockID    uint32
@@ -345,7 +385,7 @@ type ColdInspectionStore interface {
 	// time.  with mutLSN set, older copies do not match and the search stops at
 	// the first match.  with atMS set, the wheel search reads one bucket per
 	// level.  0 means unknown for both.
-	ReadItemAt(ctx context.Context, vshard VShardID, ptr PointerHash, itemIDHash uint64, enqueueLSN uint64,
+	ReadItemAt(ctx context.Context, vshard VShardID, ptr PointerHash, itemIDHash ItemKey, enqueueLSN uint64,
 		mutLSN uint64, atMS int64, hint ColdLocHint) (ColdItem, bool, error)
 
 	// PeekFIFO non-destructively reads up to maxItems live (non-canceled) items
@@ -368,7 +408,7 @@ type ColdInspectionStore interface {
 		ctx context.Context,
 		vshard VShardID,
 		ptr PointerHash,
-		itemIDHash uint64,
+		itemIDHash ItemKey,
 		enqueueLSN uint64,
 		hint ColdLocHint,
 		isCanceled func(item ColdItem) bool,

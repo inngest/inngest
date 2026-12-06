@@ -206,8 +206,8 @@ func mixBucketCount(bucketID uint64, bucketCount uint32) uint64 {
 	return xxhash.Sum64(buf[:])
 }
 
-// ItemIDHash returns the 64-bit statestore hash for a queue item's stored ID.
-func ItemIDHash(itemID string) uint64 {
+// ItemIDHash returns the 128-bit statestore item key for a queue item's stored ID.
+func ItemIDHash(itemID string) stqueue.ItemKey {
 	return stqueue.HashItemID([]byte(itemID))
 }
 

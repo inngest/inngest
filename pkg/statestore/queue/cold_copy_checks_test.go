@@ -94,12 +94,12 @@ func coldCopyTrackerRefs(tbl *Table) []JobRef {
 	defer tbl.trackerMu.Unlock()
 	g := tbl.tracker
 	g.coldLiveMu.RLock()
-	ids := make([]uint64, 0, len(g.coldLive))
+	ids := make([]ItemKey, 0, len(g.coldLive))
 	for id := range g.coldLive {
 		ids = append(ids, id)
 	}
 	g.coldLiveMu.RUnlock()
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	sort.Slice(ids, func(i, j int) bool { return ids[i].Less(ids[j]) })
 
 	refs := make([]JobRef, 0, len(ids))
 	for _, id := range ids {
@@ -167,7 +167,7 @@ func checkFakeColdCopies(
 	cold.mu.Lock()
 	defer cold.mu.Unlock()
 	type copyKey struct {
-		item   uint64
+		item   ItemKey
 		enqLSN uint64
 		mutLSN uint64
 	}
@@ -331,7 +331,7 @@ func enableOraclePlacementBuggify(t testing.TB, seed int64) {
 	enablePlacementBuggify(t, seed)
 }
 
-func coldCopyRefOf(tbl *Table, id uint64) (JobRef, bool) {
+func coldCopyRefOf(tbl *Table, id ItemKey) (JobRef, bool) {
 	tbl.trackerMu.Lock()
 	defer tbl.trackerMu.Unlock()
 	r, _, ok := tbl.tracker.GetByItem(id)
@@ -339,7 +339,7 @@ func coldCopyRefOf(tbl *Table, id uint64) (JobRef, bool) {
 }
 
 // requireNewBlockForX fails t unless X and Y are cold in different blocks.
-func requireNewBlockForX(t *testing.T, tbl *Table, x, y uint64) {
+func requireNewBlockForX(t *testing.T, tbl *Table, x, y ItemKey) {
 	t.Helper()
 	xr, _ := coldCopyRefOf(tbl, x)
 	yr, _ := coldCopyRefOf(tbl, y)
@@ -419,7 +419,7 @@ func TestColdCopyCheck_FakeStoreWheelRoute(t *testing.T) {
 	}
 	ptr := makeScopedPtr(3, 4, 5, 6, 1, 94)
 	base := clk.NowMS()
-	ids := map[string]uint64{}
+	ids := map[string]ItemKey{}
 	for i, n := range []string{"X", "Y", "W"} {
 		atMS := base + 10*60_000 + int64(i)*10*60_000
 		r, err := tbl.Enqueue(ctx, EnqueueReq{

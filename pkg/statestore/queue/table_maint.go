@@ -36,7 +36,7 @@ func (t *Table) Scavenge(ctx context.Context, req ScavengeReq) (ScavengeResp, er
 	muts := make([]Mutation, 0, len(expired))
 	var preResp ScavengeResp
 	type deathRec struct {
-		itemIDHash  uint64
+		itemIDHash  ItemKey
 		ptr         PointerKey
 		clientID    string
 		provisional bool
@@ -126,7 +126,7 @@ func (t *Table) Scavenge(ctx context.Context, req ScavengeReq) (ScavengeResp, er
 	}
 
 	resp := preResp
-	var scavengedSet map[uint64]struct{}
+	var scavengedSet map[ItemKey]struct{}
 	if out != nil {
 		resp = ScavengeResp{
 			Requeued:            out.provisionalRequeued + out.confirmedRequeued,
@@ -136,7 +136,7 @@ func (t *Table) Scavenge(ctx context.Context, req ScavengeReq) (ScavengeResp, er
 			ScavengeDropped:     out.scavengeDropped,
 		}
 		if len(out.scavengedIDs) > 0 {
-			scavengedSet = make(map[uint64]struct{}, len(out.scavengedIDs))
+			scavengedSet = make(map[ItemKey]struct{}, len(out.scavengedIDs))
 			for _, id := range out.scavengedIDs {
 				scavengedSet[id] = struct{}{}
 			}

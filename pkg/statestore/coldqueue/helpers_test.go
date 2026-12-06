@@ -103,8 +103,8 @@ func (f *hookFile) Size() (int64, error) {
 	return f.File.Size()
 }
 
-func itemIDs(items []ColdItem) []uint64 {
-	out := make([]uint64, len(items))
+func itemIDs(items []ColdItem) []ItemKey {
+	out := make([]ItemKey, len(items))
 	for i, it := range items {
 		out[i] = it.ItemIDHash
 	}

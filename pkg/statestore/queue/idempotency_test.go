@@ -496,19 +496,19 @@ func TestSeenRing_BoundedEvictionAndMutateDeleteIdempotency(t *testing.T) {
 	// 1. Direct unit test of deterministic oldest-bucket eviction and Snapshot pruning.
 	r := newSeenRing()
 	r.maxEntries = 4
-	r.Add(1, 120, 60) // bucket 2
-	r.Add(2, 125, 60) // bucket 2
-	r.Add(3, 180, 60) // bucket 3
-	r.Add(4, 240, 60) // bucket 4
+	r.Add(coldqueue.ItemKeyFromUint64(1), 120, 60) // bucket 2
+	r.Add(coldqueue.ItemKeyFromUint64(2), 125, 60) // bucket 2
+	r.Add(coldqueue.ItemKeyFromUint64(3), 180, 60) // bucket 3
+	r.Add(coldqueue.ItemKeyFromUint64(4), 240, 60) // bucket 4
 	if r.Len() != 4 {
 		t.Fatalf("Len = %d, want 4", r.Len())
 	}
 	// Adding 5th entry deterministically evicts oldest minute bucket (bucket 2: items 1 and 2).
-	r.Add(5, 300, 60) // bucket 5
-	if r.Contains(1, 60) || r.Contains(2, 60) {
+	r.Add(coldqueue.ItemKeyFromUint64(5), 300, 60) // bucket 5
+	if r.Contains(coldqueue.ItemKeyFromUint64(1), 60) || r.Contains(coldqueue.ItemKeyFromUint64(2), 60) {
 		t.Fatalf("expected oldest bucket (items 1,2) evicted")
 	}
-	if !r.Contains(3, 60) || !r.Contains(4, 60) || !r.Contains(5, 60) {
+	if !r.Contains(coldqueue.ItemKeyFromUint64(3), 60) || !r.Contains(coldqueue.ItemKeyFromUint64(4), 60) || !r.Contains(coldqueue.ItemKeyFromUint64(5), 60) {
 		t.Fatalf("expected newer items 3,4,5 retained")
 	}
 	// Snapshot after replicated Prune(200) drops expired item 3 (expSec=180 <= 200).

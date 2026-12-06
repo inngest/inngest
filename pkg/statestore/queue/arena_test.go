@@ -248,7 +248,7 @@ func TestArenaReadPackedItemCopy_NoUAFUnderConcurrentFreeAndUnmap(t *testing.T) 
 	}
 
 	const numItems = 24
-	hashes := make([]uint64, numItems)
+	hashes := make([]ItemKey, numItems)
 	groups := make([][16]byte, numItems)
 	for i := 0; i < numItems; i++ {
 		id := []byte(fmt.Sprintf("uaf-item-%03d", i))

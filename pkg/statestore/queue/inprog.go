@@ -15,7 +15,7 @@ const (
 // InProgEntry tracks one actively leased queue item in DRAM.
 type InProgEntry struct {
 	Pointer             PointerKey
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	AtMS                int64
 	EnqueueLSN          uint64
@@ -85,7 +85,7 @@ func setFixedClientID(dst *[MaxClientIDBytes]byte, src []byte) uint8 {
 // ExpiredLease is the pure read result of DetectExpiredLeases.
 type ExpiredLease struct {
 	Pointer          PointerKey
-	ItemIDHash       uint64
+	ItemIDHash       ItemKey
 	GroupID          [16]byte
 	LeaseToken       uint64
 	LeaseVersion     uint32
@@ -104,13 +104,13 @@ type ExpiredLease struct {
 type inProgStore struct {
 	mu lockrank.Mutex[lockrank.QueueInProg]
 
-	byID    map[uint64]*InProgEntry
+	byID    map[ItemKey]*InProgEntry
 	expHeap []*InProgEntry
 }
 
 func newInProgStore() *inProgStore {
 	return &inProgStore{
-		byID: make(map[uint64]*InProgEntry),
+		byID: make(map[ItemKey]*InProgEntry),
 	}
 }
 
@@ -118,7 +118,7 @@ func inProgHeapLess(a, b *InProgEntry) bool {
 	if a.LeaseExpiresAtMS != b.LeaseExpiresAtMS {
 		return a.LeaseExpiresAtMS < b.LeaseExpiresAtMS
 	}
-	return a.ItemIDHash < b.ItemIDHash
+	return a.ItemIDHash.Less(b.ItemIDHash)
 }
 
 func (s *inProgStore) heapSwapLocked(i, j int) {
@@ -211,7 +211,7 @@ func (s *inProgStore) Put(e *InProgEntry) (prev *InProgEntry) {
 }
 
 // Get returns a value copy of the active lease for itemIDHash if present.
-func (s *inProgStore) Get(itemIDHash uint64) (InProgEntry, bool) {
+func (s *inProgStore) Get(itemIDHash ItemKey) (InProgEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
@@ -224,7 +224,7 @@ func (s *inProgStore) Get(itemIDHash uint64) (InProgEntry, bool) {
 // WithEntry invokes fn with a value copy of the active lease for itemIDHash
 // while QueueInProg is locked so concurrent AckLease/Cancel/Requeue cannot remove
 // the entry or free its ArenaHandle before fn finishes reading from the arena.
-func (s *inProgStore) WithEntry(itemIDHash uint64, fn func(InProgEntry)) bool {
+func (s *inProgStore) WithEntry(itemIDHash ItemKey, fn func(InProgEntry)) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
@@ -237,7 +237,7 @@ func (s *inProgStore) WithEntry(itemIDHash uint64, fn func(InProgEntry)) bool {
 
 // WithValidatedEntry invokes fn with QueueInProg locked if itemIDHash is
 // actively leased with leaseToken.
-func (s *inProgStore) WithValidatedEntry(itemIDHash, leaseToken uint64, fn func(InProgEntry)) bool {
+func (s *inProgStore) WithValidatedEntry(itemIDHash ItemKey, leaseToken uint64, fn func(InProgEntry)) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
@@ -249,7 +249,7 @@ func (s *inProgStore) WithValidatedEntry(itemIDHash, leaseToken uint64, fn func(
 }
 
 // Validate checks that itemIDHash is leased with leaseToken and returns a copy.
-func (s *inProgStore) Validate(itemIDHash, leaseToken uint64) (InProgEntry, bool) {
+func (s *inProgStore) Validate(itemIDHash ItemKey, leaseToken uint64) (InProgEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
@@ -261,7 +261,7 @@ func (s *inProgStore) Validate(itemIDHash, leaseToken uint64) (InProgEntry, bool
 
 // Extend updates an active lease's expiry, LastMutLSN, LeaseVersion, and
 // provisional/confirmed state if leaseToken matches.
-func (s *inProgStore) Extend(itemIDHash, leaseToken uint64, newExpiresAtMS int64, confirm bool, lsn uint64) (found bool, matched bool, ptr PointerKey, wasProvisional bool, stillProvisional bool) {
+func (s *inProgStore) Extend(itemIDHash ItemKey, leaseToken uint64, newExpiresAtMS int64, confirm bool, lsn uint64) (found bool, matched bool, ptr PointerKey, wasProvisional bool, stillProvisional bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
@@ -286,7 +286,7 @@ func (s *inProgStore) Extend(itemIDHash, leaseToken uint64, newExpiresAtMS int64
 
 // Mutate updates an active lease in place under QueueInProg (for unleased
 // MutateItemByID updates to Attempt/Payload/LastMutLSN). Returns false if not found.
-func (s *inProgStore) Mutate(itemIDHash uint64, fn func(*InProgEntry)) bool {
+func (s *inProgStore) Mutate(itemIDHash ItemKey, fn func(*InProgEntry)) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
@@ -299,7 +299,7 @@ func (s *inProgStore) Mutate(itemIDHash uint64, fn func(*InProgEntry)) bool {
 
 // Remove deletes itemIDHash if leaseToken matches (or if requireToken is false).
 // Returns (entry, found, tokenMatched).
-func (s *inProgStore) Remove(itemIDHash, leaseToken uint64, requireToken bool) (*InProgEntry, bool, bool) {
+func (s *inProgStore) Remove(itemIDHash ItemKey, leaseToken uint64, requireToken bool) (*InProgEntry, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]

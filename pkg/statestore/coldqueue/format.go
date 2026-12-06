@@ -40,10 +40,10 @@ const (
 	MaxDedicatedRecordBytes = DataPagesPerBlock * PagePayloadCapacity
 
 	// ItemRecordHeaderSize is the fixed binary header size of a packed ColdItem record.
-	// [TotalLen:4][ItemIDHash:8][PointerHash:8][GroupID:16][AtMS:8][EnqueueLSN:8]
+	// [TotalLen:4][ItemIDHash:16][PointerHash:8][GroupID:16][AtMS:8][EnqueueLSN:8]
 	// [LastMutLSN:8][Flags:2][Attempt:4][ScavengeCount:4][ProvisionalExpiries:4]
-	// [ItemIDLen:2][ConstraintLen:2][PayloadLen:4] = 82 bytes.
-	ItemRecordHeaderSize = 82
+	// [ItemIDLen:2][ConstraintLen:2][PayloadLen:4] = 90 bytes.
+	ItemRecordHeaderSize = 90
 	// ItemRecordTrailerSize is the trailing 4-byte Castagnoli CRC32C.
 	ItemRecordTrailerSize = 4
 	// ItemRecordOverhead is Header + Trailer bytes per packed ColdItem.
@@ -291,16 +291,17 @@ func effectiveItemLSN(item ColdItem) uint64 {
 // scanColdItemKeys iterates packed ColdItem records in src without allocating
 // payload slices, passing each item's (ItemIDHash, EnqueueLSN, effectiveMutLSN)
 // to fn.
-func scanColdItemKeys(src []byte, fn func(itemIDHash, enqLSN, mutLSN uint64)) {
+func scanColdItemKeys(src []byte, fn func(itemIDHash ItemKey, enqLSN, mutLSN uint64)) {
 	off := 0
 	for off+ItemRecordOverhead <= len(src) {
 		totalLen := int(binary.LittleEndian.Uint32(src[off : off+4]))
 		if totalLen < ItemRecordOverhead || off+totalLen > len(src) {
 			break
 		}
-		itemIDHash := binary.LittleEndian.Uint64(src[off+4 : off+12])
-		enqLSN := binary.LittleEndian.Uint64(src[off+44 : off+52])
-		mutLSN := binary.LittleEndian.Uint64(src[off+52 : off+60])
+		var itemIDHash ItemKey
+		copy(itemIDHash[:], src[off+4:off+20])
+		enqLSN := binary.LittleEndian.Uint64(src[off+52 : off+60])
+		mutLSN := binary.LittleEndian.Uint64(src[off+60 : off+68])
 		if mutLSN < enqLSN {
 			mutLSN = enqLSN
 		}
@@ -337,19 +338,19 @@ func encodeColdItem(dst []byte, item ColdItem) ([]byte, error) {
 	}
 	rec := dst[start : start+totalLen]
 	binary.LittleEndian.PutUint32(rec[0:4], uint32(totalLen))
-	binary.LittleEndian.PutUint64(rec[4:12], item.ItemIDHash)
-	binary.LittleEndian.PutUint64(rec[12:20], uint64(item.PointerHash))
-	copy(rec[20:36], item.GroupID[:])
-	binary.LittleEndian.PutUint64(rec[36:44], uint64(item.AtMS))
-	binary.LittleEndian.PutUint64(rec[44:52], item.EnqueueLSN)
-	binary.LittleEndian.PutUint64(rec[52:60], item.LastMutLSN)
-	binary.LittleEndian.PutUint16(rec[60:62], item.Flags)
-	binary.LittleEndian.PutUint32(rec[62:66], item.Attempt)
-	binary.LittleEndian.PutUint32(rec[66:70], item.ScavengeCount)
-	binary.LittleEndian.PutUint32(rec[70:74], item.ProvisionalExpiries)
-	binary.LittleEndian.PutUint16(rec[74:76], uint16(len(item.ItemID)))
-	binary.LittleEndian.PutUint16(rec[76:78], uint16(len(item.ConstraintKeys)))
-	binary.LittleEndian.PutUint32(rec[78:82], uint32(len(item.Payload)))
+	copy(rec[4:20], item.ItemIDHash[:])
+	binary.LittleEndian.PutUint64(rec[20:28], uint64(item.PointerHash))
+	copy(rec[28:44], item.GroupID[:])
+	binary.LittleEndian.PutUint64(rec[44:52], uint64(item.AtMS))
+	binary.LittleEndian.PutUint64(rec[52:60], item.EnqueueLSN)
+	binary.LittleEndian.PutUint64(rec[60:68], item.LastMutLSN)
+	binary.LittleEndian.PutUint16(rec[68:70], item.Flags)
+	binary.LittleEndian.PutUint32(rec[70:74], item.Attempt)
+	binary.LittleEndian.PutUint32(rec[74:78], item.ScavengeCount)
+	binary.LittleEndian.PutUint32(rec[78:82], item.ProvisionalExpiries)
+	binary.LittleEndian.PutUint16(rec[82:84], uint16(len(item.ItemID)))
+	binary.LittleEndian.PutUint16(rec[84:86], uint16(len(item.ConstraintKeys)))
+	binary.LittleEndian.PutUint32(rec[86:90], uint32(len(item.Payload)))
 
 	off := ItemRecordHeaderSize
 	copy(rec[off:off+len(item.ItemID)], item.ItemID)
@@ -379,23 +380,23 @@ func decodeColdItem(src []byte) (ColdItem, int, error) {
 	if wantCRC != gotCRC {
 		return ColdItem{}, 0, fmt.Errorf("%w: item CRC mismatch (got 0x%x, want 0x%x)", ErrCorruptData, gotCRC, wantCRC)
 	}
-	idLen := int(binary.LittleEndian.Uint16(src[74:76]))
-	cLen := int(binary.LittleEndian.Uint16(src[76:78]))
-	pLen := int(binary.LittleEndian.Uint32(src[78:82]))
+	idLen := int(binary.LittleEndian.Uint16(src[82:84]))
+	cLen := int(binary.LittleEndian.Uint16(src[84:86]))
+	pLen := int(binary.LittleEndian.Uint32(src[86:90]))
 	if ItemRecordOverhead+idLen+cLen+pLen != totalLen {
 		return ColdItem{}, 0, fmt.Errorf("%w: item field lengths mismatch TotalLen", ErrCorruptData)
 	}
 	var item ColdItem
-	item.ItemIDHash = binary.LittleEndian.Uint64(src[4:12])
-	item.PointerHash = PointerHash(binary.LittleEndian.Uint64(src[12:20]))
-	copy(item.GroupID[:], src[20:36])
-	item.AtMS = int64(binary.LittleEndian.Uint64(src[36:44]))
-	item.EnqueueLSN = binary.LittleEndian.Uint64(src[44:52])
-	item.LastMutLSN = binary.LittleEndian.Uint64(src[52:60])
-	item.Flags = binary.LittleEndian.Uint16(src[60:62])
-	item.Attempt = binary.LittleEndian.Uint32(src[62:66])
-	item.ScavengeCount = binary.LittleEndian.Uint32(src[66:70])
-	item.ProvisionalExpiries = binary.LittleEndian.Uint32(src[70:74])
+	copy(item.ItemIDHash[:], src[4:20])
+	item.PointerHash = PointerHash(binary.LittleEndian.Uint64(src[20:28]))
+	copy(item.GroupID[:], src[28:44])
+	item.AtMS = int64(binary.LittleEndian.Uint64(src[44:52]))
+	item.EnqueueLSN = binary.LittleEndian.Uint64(src[52:60])
+	item.LastMutLSN = binary.LittleEndian.Uint64(src[60:68])
+	item.Flags = binary.LittleEndian.Uint16(src[68:70])
+	item.Attempt = binary.LittleEndian.Uint32(src[70:74])
+	item.ScavengeCount = binary.LittleEndian.Uint32(src[74:78])
+	item.ProvisionalExpiries = binary.LittleEndian.Uint32(src[78:82])
 
 	off := ItemRecordHeaderSize
 	if idLen > 0 {

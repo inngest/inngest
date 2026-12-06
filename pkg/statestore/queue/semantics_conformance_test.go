@@ -99,7 +99,7 @@ func requireQueueSemanticsConform(t *testing.T, everystateBin, name string, obs 
 
 type qsTrackedItem struct {
 	id                 []byte
-	hash               uint64
+	hash               ItemKey
 	gid                [16]byte
 	atTick             int
 	confirmedClaims    int
@@ -380,7 +380,7 @@ func (h *qsHarness) observe(action string) {
 		parkedUntil  int
 		pointerReady bool
 	)
-	headByHash := make(map[uint64]hotEntry)
+	headByHash := make(map[ItemKey]hotEntry)
 	if ps != nil {
 		seq = ps.sequential
 		parked = ps.parked
@@ -1058,7 +1058,7 @@ func TestQueueSemanticsConform(t *testing.T) {
 
 		// HeadWindow orders equal-AtMS items by ascending ItemIDHash.
 		idx1, idx2 := 1, 2
-		if h.items[1].hash < h.items[0].hash {
+		if h.items[1].hash.Less(h.items[0].hash) {
 			idx1, idx2 = 2, 1
 		}
 

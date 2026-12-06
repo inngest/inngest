@@ -61,7 +61,7 @@ func TestPopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 		var injected atomic.Bool
 		var concurrentPopped []ColdItem
 
-		isCanceled := func(_ [16]byte, _ uint64, _ uint64) bool {
+		isCanceled := func(_ [16]byte, _ ItemKey, _ uint64) bool {
 			if injected.CompareAndSwap(false, true) {
 				// Concurrently append an earlier-AtMS item while PopFIFO is off s.mu!
 				if _, err := st.AppendFIFO(0, ptr, LanePriority, false, []ColdItem{urgent}); err != nil {
@@ -91,7 +91,7 @@ func TestPopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 			t.Fatalf("PopFIFO #1 got %d items; want 1", len(firstOut))
 		}
 		if triggerViaFlush && firstOut[0].ItemIDHash != urgent.ItemIDHash {
-			t.Fatalf("PopFIFO #1 committed stale item id=%d; want urgent id=%d after concurrent sort", firstOut[0].ItemIDHash, urgent.ItemIDHash)
+			t.Fatalf("PopFIFO #1 committed stale item id=%s; want urgent id=%s after concurrent sort", firstOut[0].ItemIDHash, urgent.ItemIDHash)
 		}
 
 		// Drain all remaining items and verify exact set {5, 10, 20, 30} with zero loss and zero duplicates.
@@ -107,11 +107,11 @@ func TestPopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 			}
 		}
 
-		wantIDs := []uint64{urgent.ItemIDHash, initial[0].ItemIDHash, initial[1].ItemIDHash, initial[2].ItemIDHash}
+		wantIDs := []ItemKey{urgent.ItemIDHash, initial[0].ItemIDHash, initial[1].ItemIDHash, initial[2].ItemIDHash}
 		if len(all) != len(wantIDs) {
 			t.Fatalf("total popped = %d (%v); want %d items %v", len(all), itemIDs(all), len(wantIDs), wantIDs)
 		}
-		seen := make(map[uint64]int, len(all))
+		seen := make(map[ItemKey]int, len(all))
 		for i, it := range all {
 			seen[it.ItemIDHash]++
 			if i > 0 && comparePriorityItems(it, all[i-1]) {
@@ -120,7 +120,7 @@ func TestPopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 		}
 		for _, id := range wantIDs {
 			if seen[id] != 1 {
-				t.Fatalf("item %d delivered %d times; want exactly 1 (got %v)", id, seen[id], itemIDs(all))
+				t.Fatalf("item %s delivered %d times; want exactly 1 (got %v)", id, seen[id], itemIDs(all))
 			}
 		}
 	}
@@ -185,7 +185,7 @@ func TestConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 		bothArrived := make(chan struct{})
 		makeBarrierCheck := func() TombstoneCheck {
 			var enteredOnce atomic.Bool
-			return func(_ [16]byte, _ uint64, _ uint64) bool {
+			return func(_ [16]byte, _ ItemKey, _ uint64) bool {
 				if enteredOnce.CompareAndSwap(false, true) {
 					if arrived.Add(1) == 2 {
 						close(bothArrived)
@@ -238,7 +238,7 @@ func TestConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 			t.Fatalf("concurrent PopFIFO errors: A=%v B=%v", errA, errB)
 		}
 
-		seen := make(map[uint64]int, total)
+		seen := make(map[ItemKey]int, total)
 		for _, it := range outA {
 			seen[it.ItemIDHash]++
 		}
@@ -250,7 +250,7 @@ func TestConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 		}
 		for _, it := range items {
 			if seen[it.ItemIDHash] != 1 {
-				t.Fatalf("[%s] item %d delivered %d times; want exactly 1", mode, it.ItemIDHash, seen[it.ItemIDHash])
+				t.Fatalf("[%s] item %s delivered %d times; want exactly 1", mode, it.ItemIDHash, seen[it.ItemIDHash])
 			}
 		}
 		if live := st.Stats().LiveItems; live != 0 {
@@ -355,13 +355,13 @@ func TestLanePriorityRejectsAppendAfterPartialFlushError(t *testing.T) {
 			break
 		}
 	}
-	wantIDs := []uint64{earlier.ItemIDHash, it1.ItemIDHash, it2.ItemIDHash}
+	wantIDs := []ItemKey{earlier.ItemIDHash, it1.ItemIDHash, it2.ItemIDHash}
 	if len(out) != 3 {
 		t.Fatalf("PopFIFO got %d items (%v); want 3", len(out), itemIDs(out))
 	}
 	for i, want := range wantIDs {
 		if out[i].ItemIDHash != want {
-			t.Fatalf("out[%d].ItemIDHash = %d; want %d (full=%v)", i, out[i].ItemIDHash, want, itemIDs(out))
+			t.Fatalf("out[%d].ItemIDHash = %s; want %s (full=%v)", i, out[i].ItemIDHash, want, itemIDs(out))
 		}
 	}
 }
@@ -515,7 +515,7 @@ func TestAppendFIFOFullDedicatedFlushesStagingBeforeReopen(t *testing.T) {
 			}
 		}
 		if len(out) != 2 || out[0].ItemIDHash != stagingItem.ItemIDHash || out[1].ItemIDHash != item5.ItemIDHash {
-			t.Fatalf("FIFO order violated: got %v; want [%d, %d]", itemIDs(out), stagingItem.ItemIDHash, item5.ItemIDHash)
+			t.Fatalf("FIFO order violated: got %v; want [%s, %s]", itemIDs(out), stagingItem.ItemIDHash, item5.ItemIDHash)
 		}
 	})
 
@@ -657,7 +657,7 @@ func TestLanePriorityDiskReadByteBudgetLookahead(t *testing.T) {
 		t.Fatalf("PopFIFO #1: %v", err)
 	}
 	if len(out1) != 1 || out1[0].ItemIDHash != items[0].ItemIDHash {
-		t.Fatalf("PopFIFO #1 got %v; want [%d]", itemIDs(out1), items[0].ItemIDHash)
+		t.Fatalf("PopFIFO #1 got %v; want [%s]", itemIDs(out1), items[0].ItemIDHash)
 	}
 	if ps1.NewWatermarkMS != now+200 {
 		t.Fatalf("PopFIFO #1 NewWatermarkMS = %d; want exact next item AtMS %d", ps1.NewWatermarkMS, now+200)
@@ -674,7 +674,7 @@ func TestLanePriorityDiskReadByteBudgetLookahead(t *testing.T) {
 		t.Fatalf("PopFIFO #2: %v", err)
 	}
 	if len(out2) != 26 || out2[len(out2)-1].ItemIDHash != items[26].ItemIDHash {
-		t.Fatalf("PopFIFO #2 got len=%d last=%d; want len=26 last=%d", len(out2), out2[len(out2)-1].ItemIDHash, items[26].ItemIDHash)
+		t.Fatalf("PopFIFO #2 got len=%d last=%s; want len=26 last=%s", len(out2), out2[len(out2)-1].ItemIDHash, items[26].ItemIDHash)
 	}
 	if ps2.NewWatermarkMS != now+2800 {
 		t.Fatalf("PopFIFO #2 NewWatermarkMS = %d; want exact next item AtMS %d", ps2.NewWatermarkMS, now+2800)
@@ -740,7 +740,7 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		// Flush [50, 40] -> internally sorted to [40, 50] in slot 0.
 		it50 := makeTestItem(1, 51, 50, now, 1, 256)
 		it40b := makeTestItem(2, 51, 40, now, 2, 256)
-		it40b.ItemIDHash = 200
+		it40b.ItemIDHash = ItemKeyFromUint64(200)
 		if _, err := s.AppendFIFO(1, 51, LanePriority, false, []ColdItem{it50, it40b}); err != nil {
 			t.Fatalf("AppendFIFO batch1: %v", err)
 		}
@@ -751,7 +751,7 @@ func TestLanePriorityOutOfOrderSpillsReturnEarliestFirst(t *testing.T) {
 		// Flush [45, 40a] -> internally sorted to [40a, 45] in slot 1 (40a has smaller ItemIDHash).
 		it45 := makeTestItem(3, 51, 45, now, 3, 256)
 		it40a := makeTestItem(4, 51, 40, now, 4, 256)
-		it40a.ItemIDHash = 100
+		it40a.ItemIDHash = ItemKeyFromUint64(100)
 		if _, err := s.AppendFIFO(1, 51, LanePriority, false, []ColdItem{it45, it40a}); err != nil {
 			t.Fatalf("AppendFIFO batch2: %v", err)
 		}

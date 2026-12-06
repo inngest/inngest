@@ -3,13 +3,11 @@ package queue
 import (
 	"encoding/binary"
 	"errors"
-
-	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 )
 
 const (
 	ckptMagic   uint32 = 0x51434B50 // "QCKP"
-	ckptVersion uint16 = 5
+	ckptVersion uint16 = 1
 )
 
 var errBadCheckpoint = errors.New("statestore/queue: corrupt checkpoint payload")
@@ -28,7 +26,7 @@ type ckptPointerMeta struct {
 type ckptHotItem struct {
 	Pointer             PointerKey
 	AtMS                int64
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	EnqueueLSN          uint64
 	LastMutLSN          uint64
@@ -45,7 +43,7 @@ type ckptHotItem struct {
 type ckptInProgItem struct {
 	Pointer             PointerKey
 	AtMS                int64
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	EnqueueLSN          uint64
 	LastMutLSN          uint64
@@ -74,7 +72,7 @@ type ckptSnapshot struct {
 	NextLeaseToken  uint64
 	TombEpochSeq    uint64
 	GroupTombs      []GroupTombstone
-	ItemTombs       []U64Tombstone
+	ItemTombs       []ItemTombstone
 	PointerTombs    []U64Tombstone
 	BulkRules       []BulkCancelRule
 	Pointers        []ckptPointerMeta
@@ -108,7 +106,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 	// Item tombstones
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.ItemTombs)))
 	for _, it := range s.ItemTombs {
-		dst = binary.LittleEndian.AppendUint64(dst, it.Key)
+		dst = append(dst, it.Key[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, it.CancelLSN)
 		dst = binary.LittleEndian.AppendUint64(dst, it.Epoch)
 	}
@@ -157,7 +155,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 			it.Pointer.encodeCanonical(&ptrBuf)
 			dst = append(dst, ptrBuf[:]...)
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(it.AtMS))
-			dst = binary.LittleEndian.AppendUint64(dst, it.ItemIDHash)
+			dst = append(dst, it.ItemIDHash[:]...)
 			dst = append(dst, it.GroupID[:]...)
 			dst = binary.LittleEndian.AppendUint64(dst, it.EnqueueLSN)
 			dst = binary.LittleEndian.AppendUint64(dst, it.LastMutLSN)
@@ -188,7 +186,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		it.Pointer.encodeCanonical(&ptrBuf)
 		dst = append(dst, ptrBuf[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(it.AtMS))
-		dst = binary.LittleEndian.AppendUint64(dst, it.ItemIDHash)
+		dst = append(dst, it.ItemIDHash[:]...)
 		dst = append(dst, it.GroupID[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, it.EnqueueLSN)
 		dst = binary.LittleEndian.AppendUint64(dst, it.LastMutLSN)
@@ -226,11 +224,11 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = append(dst, refBuf[:]...)
 	}
 
-	// SeenRing maxSeenSec + entries (v4+)
+	// SeenRing maxSeenSec + entries
 	dst = binary.LittleEndian.AppendUint32(dst, s.SeenMaxSec)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.SeenEntries)))
 	for _, se := range s.SeenEntries {
-		dst = binary.LittleEndian.AppendUint64(dst, se.ItemIDHash)
+		dst = append(dst, se.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint32(dst, se.ExpSec)
 	}
 
@@ -271,7 +269,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	ver := binary.LittleEndian.Uint16(p[4:6])
-	if ver != 1 && ver != 2 && ver != 3 && ver != 4 && ver != ckptVersion {
+	if ver != ckptVersion {
 		return nil, errBadCheckpoint
 	}
 	off := 6
@@ -341,11 +339,13 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 	if n, ok = readU32(); !ok {
 		return nil, errBadCheckpoint
 	}
-	s.ItemTombs = make([]U64Tombstone, n)
+	s.ItemTombs = make([]ItemTombstone, n)
 	for i := range s.ItemTombs {
-		if s.ItemTombs[i].Key, ok = readU64(); !ok {
+		kb, ok := readBytes(16)
+		if !ok {
 			return nil, errBadCheckpoint
 		}
+		copy(s.ItemTombs[i].Key[:], kb)
 		if s.ItemTombs[i].CancelLSN, ok = readU64(); !ok {
 			return nil, errBadCheckpoint
 		}
@@ -437,15 +437,11 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		s.Pointers[i].Sequential = bitsB[0]&(1<<1) != 0
 		s.Pointers[i].WakeAtMS = int64(wk)
 		s.Pointers[i].LastUnparkedAtMS = int64(lu)
-		if ver >= 2 {
-			ctm, ok := readU64()
-			if !ok {
-				return nil, errBadCheckpoint
-			}
-			s.Pointers[i].ColdTailMaxAtMS = int64(ctm)
-		} else {
-			s.Pointers[i].ColdTailMaxAtMS = emptyColdTailMaxMS
+		ctm, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
 		}
+		s.Pointers[i].ColdTailMaxAtMS = int64(ctm)
 	}
 
 	decodeHotList := func() ([]ckptHotItem, bool) {
@@ -465,9 +461,11 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 				return nil, false
 			}
 			list[i].AtMS = int64(atU)
-			if list[i].ItemIDHash, ok = readU64(); !ok {
+			ik, ok := readBytes(16)
+			if !ok {
 				return nil, false
 			}
+			copy(list[i].ItemIDHash[:], ik)
 			gid, ok := readBytes(16)
 			if !ok {
 				return nil, false
@@ -476,12 +474,8 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			if list[i].EnqueueLSN, ok = readU64(); !ok {
 				return nil, false
 			}
-			if ver >= 3 {
-				if list[i].LastMutLSN, ok = readU64(); !ok {
-					return nil, false
-				}
-			} else {
-				list[i].LastMutLSN = list[i].EnqueueLSN
+			if list[i].LastMutLSN, ok = readU64(); !ok {
+				return nil, false
 			}
 			if list[i].Flags, ok = readU16(); !ok {
 				return nil, false
@@ -548,9 +542,11 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			return nil, errBadCheckpoint
 		}
 		s.InProgItems[i].AtMS = int64(atU)
-		if s.InProgItems[i].ItemIDHash, ok = readU64(); !ok {
+		ik, ok := readBytes(16)
+		if !ok {
 			return nil, errBadCheckpoint
 		}
+		copy(s.InProgItems[i].ItemIDHash[:], ik)
 		gid, ok := readBytes(16)
 		if !ok {
 			return nil, errBadCheckpoint
@@ -559,12 +555,8 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		if s.InProgItems[i].EnqueueLSN, ok = readU64(); !ok {
 			return nil, errBadCheckpoint
 		}
-		if ver >= 3 {
-			if s.InProgItems[i].LastMutLSN, ok = readU64(); !ok {
-				return nil, errBadCheckpoint
-			}
-		} else {
-			s.InProgItems[i].LastMutLSN = s.InProgItems[i].EnqueueLSN
+		if s.InProgItems[i].LastMutLSN, ok = readU64(); !ok {
+			return nil, errBadCheckpoint
 		}
 		if s.InProgItems[i].Flags, ok = readU16(); !ok {
 			return nil, errBadCheckpoint
@@ -581,10 +573,8 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		if s.InProgItems[i].LeaseToken, ok = readU64(); !ok {
 			return nil, errBadCheckpoint
 		}
-		if ver >= 3 {
-			if s.InProgItems[i].LeaseVersion, ok = readU32(); !ok {
-				return nil, errBadCheckpoint
-			}
+		if s.InProgItems[i].LeaseVersion, ok = readU32(); !ok {
+			return nil, errBadCheckpoint
 		}
 		clmAtU, ok := readU64()
 		if !ok {
@@ -643,123 +633,105 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	s.ColdRefs = make([]ckptColdRef, n)
-	refLen := trackerJobRefBytesV1
-	if ver >= 3 {
-		refLen = trackerJobRefBytes
-	}
 	for i := range s.ColdRefs {
 		gid, ok := readBytes(16)
 		if !ok {
 			return nil, errBadCheckpoint
 		}
 		copy(s.ColdRefs[i].GroupID[:], gid)
-		rb, ok := readBytes(refLen)
+		rb, ok := readBytes(trackerJobRefBytes)
 		if !ok {
 			return nil, errBadCheckpoint
 		}
-		if ver >= 3 {
-			s.ColdRefs[i].Ref = decodeJobRef(rb)
-		} else {
-			s.ColdRefs[i].Ref = decodeJobRefV1(rb)
-		}
-		// a checkpoint before version 5 can have a cold FIFO ref without
-		// jobFlagInColdFIFO, so a FIFO block hint marks it as FIFO.  version 5
-		// stores the flag for every FIFO ref.  the hint is not used there,
-		// because a wheel slot in a 0x11 shared slab has the same hint.
-		if r := &s.ColdRefs[i].Ref; ver < 5 &&
-			r.StateFlags&jobFlagInCold != 0 &&
-			r.StateFlags&jobFlagHasColdLoc != 0 &&
-			(r.ColdBlkType == coldqueue.BlockTypeFIFODedicated || r.ColdBlkType == coldqueue.BlockTypeFIFOSharedSlab) {
-			r.StateFlags |= jobFlagInColdFIFO
+		s.ColdRefs[i].Ref = decodeJobRef(rb)
+	}
+
+	// SeenRing maxSeenSec (4 bytes) + entries (20 bytes/entry: itemIDHash(16) + expSec(4))
+	if s.SeenMaxSec, ok = readU32(); !ok {
+		return nil, errBadCheckpoint
+	}
+	if n, ok = readU32(); !ok {
+		return nil, errBadCheckpoint
+	}
+	if uint64(n)*20 > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	if n > 0 {
+		s.SeenEntries = make([]seenRingEntry, n)
+		for i := range s.SeenEntries {
+			ik, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.SeenEntries[i].ItemIDHash[:], ik)
+			if s.SeenEntries[i].ExpSec, ok = readU32(); !ok {
+				return nil, errBadCheckpoint
+			}
 		}
 	}
 
-	if ver >= 4 {
-		// SeenRing maxSeenSec (4 bytes) + entries (12 bytes/entry: itemIDHash(8) + expSec(4))
-		if s.SeenMaxSec, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if n, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if uint64(n)*12 > uint64(len(p)-off) {
-			return nil, errBadCheckpoint
-		}
-		if n > 0 {
-			s.SeenEntries = make([]seenRingEntry, n)
-			for i := range s.SeenEntries {
-				if s.SeenEntries[i].ItemIDHash, ok = readU64(); !ok {
-					return nil, errBadCheckpoint
-				}
-				if s.SeenEntries[i].ExpSec, ok = readU32(); !ok {
-					return nil, errBadCheckpoint
-				}
+	// Scope priorities (min 28 bytes/entry: level(1) + prio(2) + ver(8) + exp(1) + scopeID(16))
+	if n, ok = readU32(); !ok {
+		return nil, errBadCheckpoint
+	}
+	if uint64(n)*28 > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	if n > 0 {
+		s.ScopePriorities = make([]ckptScopePriority, n)
+		for i := range s.ScopePriorities {
+			lvlB, ok := readBytes(1)
+			if !ok || !isValidPriorityLevel(lvlB[0]) {
+				return nil, errBadCheckpoint
 			}
-		}
-
-		// Scope priorities (min 28 bytes/entry: level(1) + prio(2) + ver(8) + exp(1) + scopeID(16))
-		if n, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if uint64(n)*28 > uint64(len(p)-off) {
-			return nil, errBadCheckpoint
-		}
-		if n > 0 {
-			s.ScopePriorities = make([]ckptScopePriority, n)
-			for i := range s.ScopePriorities {
-				lvlB, ok := readBytes(1)
-				if !ok || !isValidPriorityLevel(lvlB[0]) {
-					return nil, errBadCheckpoint
-				}
-				s.ScopePriorities[i].Level = lvlB[0]
-				if s.ScopePriorities[i].Priority, ok = readU16(); !ok {
-					return nil, errBadCheckpoint
-				}
-				if s.ScopePriorities[i].Version, ok = readU64(); !ok {
-					return nil, errBadCheckpoint
-				}
-				expB, ok := readBytes(1)
-				if !ok || expB[0] > 1 {
-					return nil, errBadCheckpoint
-				}
-				s.ScopePriorities[i].Explicit = expB[0] != 0
-				if s.ScopePriorities[i].Level == ScopeLevelPointer {
-					pb, ok := readBytes(pointerKeyWireLen)
-					if !ok {
-						return nil, errBadCheckpoint
-					}
-					s.ScopePriorities[i].Pointer = decodePointerKey(pb)
-				} else {
-					sb, ok := readBytes(16)
-					if !ok {
-						return nil, errBadCheckpoint
-					}
-					copy(s.ScopePriorities[i].ScopeID[:], sb)
-				}
+			s.ScopePriorities[i].Level = lvlB[0]
+			if s.ScopePriorities[i].Priority, ok = readU16(); !ok {
+				return nil, errBadCheckpoint
 			}
-		}
-
-		// Paused scopes (17 bytes/entry: level(1) + scopeID(16))
-		if n, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if uint64(n)*17 > uint64(len(p)-off) {
-			return nil, errBadCheckpoint
-		}
-		if n > 0 {
-			s.PausedScopes = make([]ckptPausedScope, n)
-			for i := range s.PausedScopes {
-				lvlB, ok := readBytes(1)
-				if !ok || !isValidScopeLevel(lvlB[0]) {
+			if s.ScopePriorities[i].Version, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			expB, ok := readBytes(1)
+			if !ok || expB[0] > 1 {
+				return nil, errBadCheckpoint
+			}
+			s.ScopePriorities[i].Explicit = expB[0] != 0
+			if s.ScopePriorities[i].Level == ScopeLevelPointer {
+				pb, ok := readBytes(pointerKeyWireLen)
+				if !ok {
 					return nil, errBadCheckpoint
 				}
-				s.PausedScopes[i].Level = lvlB[0]
+				s.ScopePriorities[i].Pointer = decodePointerKey(pb)
+			} else {
 				sb, ok := readBytes(16)
 				if !ok {
 					return nil, errBadCheckpoint
 				}
-				copy(s.PausedScopes[i].ScopeID[:], sb)
+				copy(s.ScopePriorities[i].ScopeID[:], sb)
 			}
+		}
+	}
+
+	// Paused scopes (17 bytes/entry: level(1) + scopeID(16))
+	if n, ok = readU32(); !ok {
+		return nil, errBadCheckpoint
+	}
+	if uint64(n)*17 > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	if n > 0 {
+		s.PausedScopes = make([]ckptPausedScope, n)
+		for i := range s.PausedScopes {
+			lvlB, ok := readBytes(1)
+			if !ok || !isValidScopeLevel(lvlB[0]) {
+				return nil, errBadCheckpoint
+			}
+			s.PausedScopes[i].Level = lvlB[0]
+			sb, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.PausedScopes[i].ScopeID[:], sb)
 		}
 	}
 
@@ -799,6 +771,3 @@ func (g *groupJobTracker) collectColdRefsLocked() []ckptColdRef {
 	}
 	return out
 }
-
-// Ensure coldqueue is referenced consistently.
-var _ = coldqueue.EmptyWatermarkMS

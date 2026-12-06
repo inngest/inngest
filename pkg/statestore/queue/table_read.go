@@ -39,12 +39,19 @@ func storedItemFromCold(ptr PointerKey, ci *coldqueue.ColdItem) StoredItem {
 // GetItem returns a complete point-in-time snapshot of the live item identified
 // by itemIDHash across InProg, HeadWindow, L0 wheel, and ColdQueueStore.
 // Returns ErrNotFound when missing or tombstoned.
-func (t *Table) GetItem(ctx context.Context, itemIDHash uint64) (StoredItem, error) {
-	item, _, err := t.getItemWithMutLSN(ctx, itemIDHash)
+func (t *Table) GetItem(ctx context.Context, itemIDHash ItemKey) (StoredItem, error) {
+	return t.GetItemByReq(ctx, GetItemReq{ItemIDHash: itemIDHash})
+}
+
+// GetItemByReq returns a complete point-in-time snapshot of the live item
+// identified by req.ItemIDHash across InProg, HeadWindow, L0 wheel, and
+// ColdQueueStore. Returns ErrNotFound when missing or tombstoned.
+func (t *Table) GetItemByReq(ctx context.Context, req GetItemReq) (StoredItem, error) {
+	item, _, err := t.getItemWithMutLSN(ctx, req.ItemIDHash)
 	return item, err
 }
 
-func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash uint64) (StoredItem, uint64, error) {
+func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash ItemKey) (StoredItem, uint64, error) {
 	if t.closed.Load() {
 		return StoredItem{}, 0, ErrClosed
 	}
@@ -288,7 +295,7 @@ func (t *Table) PeekPointer(ctx context.Context, req PeekPointerReq) ([]StoredIt
 		return true
 	}
 
-	seen := make(map[uint64]struct{})
+	seen := make(map[ItemKey]struct{})
 	var out []StoredItem
 
 	// 1. Collect from HeadWindow and L0 under QueueStripe so ArenaHandles stay pinned.
@@ -432,7 +439,7 @@ func (t *Table) PeekPointer(ctx context.Context, req PeekPointerReq) ([]StoredIt
 						if wheelRefs[i].AtMS != wheelRefs[j].AtMS {
 							return wheelRefs[i].AtMS < wheelRefs[j].AtMS
 						}
-						return wheelRefs[i].ItemIDHash < wheelRefs[j].ItemIDHash
+						return wheelRefs[i].ItemIDHash.Less(wheelRefs[j].ItemIDHash)
 					})
 					var wheelItems []coldqueue.ColdItem
 					t.coldGateMu.Lock()
@@ -473,7 +480,7 @@ func (t *Table) PeekPointer(ctx context.Context, req PeekPointerReq) ([]StoredIt
 		if out[i].AtMS != out[j].AtMS {
 			return out[i].AtMS < out[j].AtMS
 		}
-		return out[i].ItemIDHash < out[j].ItemIDHash
+		return out[i].ItemIDHash.Less(out[j].ItemIDHash)
 	})
 	if len(out) > maxItems {
 		out = out[:maxItems]
@@ -514,7 +521,16 @@ func (t *Table) InspectBucket(ptr PointerKey) (BucketInspection, bool) {
 // identified by itemIDHash, including its bucket telemetry, 0-based position
 // ahead in its bucket (across Hot, Cold FIFO, L0, or InProg), and estimated
 // start and finish ETAs.
-func (t *Table) InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspection, error) {
+func (t *Table) InspectItem(ctx context.Context, itemIDHash ItemKey) (ItemInspection, error) {
+	return t.InspectItemByReq(ctx, InspectItemReq{ItemIDHash: itemIDHash})
+}
+
+// InspectItemByReq returns a point-in-time diagnostic snapshot of the live item
+// identified by req.ItemIDHash, including its bucket telemetry, 0-based position
+// ahead in its bucket (across Hot, Cold FIFO, L0, or InProg), and estimated
+// start and finish ETAs.
+func (t *Table) InspectItemByReq(ctx context.Context, req InspectItemReq) (ItemInspection, error) {
+	itemIDHash := req.ItemIDHash
 	if t.closed.Load() {
 		return ItemInspection{}, ErrClosed
 	}
@@ -638,7 +654,7 @@ func (t *Table) InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspect
 			if it.Pointer != item.Pointer || id == itemIDHash {
 				continue
 			}
-			if it.Item.AtMS < item.AtMS || (it.Item.AtMS == item.AtMS && id < item.ItemIDHash) {
+			if it.Item.AtMS < item.AtMS || (it.Item.AtMS == item.AtMS && id.Less(item.ItemIDHash)) {
 				inTransitAhead++
 			}
 		}
@@ -720,7 +736,7 @@ func (t *Table) InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspect
 			}
 			if ent.Entry.AtMS < item.AtMS ||
 				(ent.Entry.AtMS == item.AtMS && (ent.Entry.EnqueueLSN < item.EnqueueLSN ||
-					(ent.Entry.EnqueueLSN == item.EnqueueLSN && ent.Entry.ItemIDHash < item.ItemIDHash))) {
+					(ent.Entry.EnqueueLSN == item.EnqueueLSN && ent.Entry.ItemIDHash.Less(item.ItemIDHash)))) {
 				l0Ahead++
 			}
 		}

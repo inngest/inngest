@@ -430,8 +430,30 @@ func (s *Shard) InspectBucket(ptr PointerKey) (BucketInspection, bool) {
 	return tbl.InspectBucket(ptr)
 }
 
+// GetItem delegates point item lookup to the shard's active Table.
+func (s *Shard) GetItem(ctx context.Context, itemIDHash ItemKey) (StoredItem, error) {
+	return s.GetItemByReq(ctx, GetItemReq{ItemIDHash: itemIDHash})
+}
+
+// GetItemByReq delegates point item lookup to the shard's active Table.
+func (s *Shard) GetItemByReq(ctx context.Context, req GetItemReq) (StoredItem, error) {
+	if s.closed.Load() {
+		return StoredItem{}, ErrClosed
+	}
+	tbl := s.table.Load()
+	if tbl == nil {
+		return StoredItem{}, ErrClosed
+	}
+	return tbl.GetItemByReq(ctx, req)
+}
+
 // InspectItem delegates point item position & ETA inspection to the shard's active Table.
-func (s *Shard) InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspection, error) {
+func (s *Shard) InspectItem(ctx context.Context, itemIDHash ItemKey) (ItemInspection, error) {
+	return s.InspectItemByReq(ctx, InspectItemReq{ItemIDHash: itemIDHash})
+}
+
+// InspectItemByReq delegates point item position & ETA inspection to the shard's active Table.
+func (s *Shard) InspectItemByReq(ctx context.Context, req InspectItemReq) (ItemInspection, error) {
 	if s.closed.Load() {
 		return ItemInspection{}, ErrClosed
 	}
@@ -439,7 +461,7 @@ func (s *Shard) InspectItem(ctx context.Context, itemIDHash uint64) (ItemInspect
 	if tbl == nil {
 		return ItemInspection{}, ErrClosed
 	}
-	return tbl.InspectItem(ctx, itemIDHash)
+	return tbl.InspectItemByReq(ctx, req)
 }
 
 // SetStageOnly toggles whether Log.Finish skips automatic commit promotion.

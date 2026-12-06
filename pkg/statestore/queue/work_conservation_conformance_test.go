@@ -98,7 +98,7 @@ func requireQueueWorkConservationConform(t *testing.T, everystateBin, name strin
 
 type wcTrackedItem struct {
 	id   []byte
-	hash uint64
+	hash ItemKey
 	gid  [16]byte
 }
 
@@ -291,7 +291,7 @@ func (h *wcReplicaHarness) replicateAllToFollower(ctx context.Context) {
 	}
 }
 
-func (h *wcReplicaHarness) itemIndex(hash uint64) int {
+func (h *wcReplicaHarness) itemIndex(hash ItemKey) int {
 	for i, ti := range h.items {
 		if ti != nil && ti.hash == hash {
 			return i + 1
@@ -403,7 +403,7 @@ func (h *wcReplicaHarness) inspectReplicaState(ctx context.Context, replica stri
 	st.mu.Lock()
 	ps := st.ptrs[h.ptr]
 	var coldCnt int
-	hotByHash := make(map[uint64]hotEntry)
+	hotByHash := make(map[ItemKey]hotEntry)
 	if ps != nil {
 		coldCnt = int(ps.coldCount)
 		ps.hw.ForEach(func(e hotEntry) bool {
@@ -411,7 +411,7 @@ func (h *wcReplicaHarness) inspectReplicaState(ctx context.Context, replica stri
 			return true
 		})
 	}
-	l0ByHash := make(map[uint64]l0Entry)
+	l0ByHash := make(map[ItemKey]l0Entry)
 	for _, ent := range tbl.l0.PeekForPointer(h.ptr, 0, 0) {
 		l0ByHash[ent.Entry.ItemIDHash] = ent
 	}
@@ -969,11 +969,11 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		// refill on the leader, then the follower applies the same WAL.
 		for _, tc := range []struct {
 			name string
-			req  func(hash uint64) MutateItemByIDReq
+			req  func(hash ItemKey) MutateItemByIDReq
 		}{
 			{
 				name: "delete",
-				req: func(hash uint64) MutateItemByIDReq {
+				req: func(hash ItemKey) MutateItemByIDReq {
 					return MutateItemByIDReq{
 						ItemIDHash: hash,
 						Delete:     true,
@@ -982,7 +982,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 			},
 			{
 				name: "reschedule",
-				req: func(hash uint64) MutateItemByIDReq {
+				req: func(hash ItemKey) MutateItemByIDReq {
 					return MutateItemByIDReq{
 						ItemIDHash: hash,
 						HasAtMS:    true,
@@ -1049,7 +1049,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 			}
 			for iter := 0; iter < 15; iter++ {
 				h := newWCReplicaHarness(t, uint64(8300+iter), 0)
-				hashes := make([]uint64, batchN)
+				hashes := make([]ItemKey, batchN)
 				for i := 0; i < batchN; i++ {
 					resp, err := h.leader.Enqueue(ctx, EnqueueReq{
 						Pointer: h.ptr,
@@ -1134,7 +1134,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 			newAtMS := time.Date(2026, 6, 1, 0, 5, 0, 0, time.UTC).UnixMilli()
 			for iter := 0; iter < 15; iter++ {
 				h := newWCReplicaHarness(t, uint64(8400+iter), 0)
-				hashes := make([]uint64, batchN)
+				hashes := make([]ItemKey, batchN)
 				for i := 0; i < batchN; i++ {
 					resp, err := h.leader.Enqueue(ctx, EnqueueReq{
 						Pointer: h.ptr,

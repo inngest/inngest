@@ -22,7 +22,7 @@ import (
 type e2eOracleItem struct {
 	Pointer             PointerKey
 	ItemID              []byte
-	ItemIDHash          uint64
+	ItemIDHash          ItemKey
 	GroupID             [16]byte
 	AtMS                int64
 	EnqueueLSN          uint64
@@ -39,15 +39,15 @@ type e2eOracleItem struct {
 
 type e2eZombieHandle struct {
 	Pointer    PointerKey
-	ItemIDHash uint64
+	ItemIDHash ItemKey
 	LeaseToken uint64
 	ClientID   string
 }
 
 type e2eOracle struct {
-	items          map[uint64]*e2eOracleItem
-	acked          map[uint64]bool
-	canceledItems  map[uint64]bool
+	items          map[ItemKey]*e2eOracleItem
+	acked          map[ItemKey]bool
+	canceledItems  map[ItemKey]bool
 	canceledGroups map[[16]byte]uint64
 	parked         map[PointerKey]int64
 	sequential     map[PointerKey]bool
@@ -58,9 +58,9 @@ type e2eOracle struct {
 	totalAcked     int
 	totalCanceled  int
 	totalDeleted   int
-	deleted        map[uint64]bool
+	deleted        map[ItemKey]bool
 	totalDropped   int
-	dropped        map[uint64]bool
+	dropped        map[ItemKey]bool
 	scopes         *scopeControlModel
 	zombies        []e2eZombieHandle
 	zombieRejected int
@@ -68,15 +68,15 @@ type e2eOracle struct {
 
 func newE2EOracle(maxParkTTLMS int64) *e2eOracle {
 	return &e2eOracle{
-		items:          make(map[uint64]*e2eOracleItem),
-		acked:          make(map[uint64]bool),
-		canceledItems:  make(map[uint64]bool),
+		items:          make(map[ItemKey]*e2eOracleItem),
+		acked:          make(map[ItemKey]bool),
+		canceledItems:  make(map[ItemKey]bool),
 		canceledGroups: make(map[[16]byte]uint64),
 		parked:         make(map[PointerKey]int64),
 		sequential:     make(map[PointerKey]bool),
 		maxParkTTLMS:   maxParkTTLMS,
-		deleted:        make(map[uint64]bool),
-		dropped:        make(map[uint64]bool),
+		deleted:        make(map[ItemKey]bool),
+		dropped:        make(map[ItemKey]bool),
 		scopes:         newScopeControlModel(),
 	}
 }
@@ -158,11 +158,11 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 		}
 	}
 	// Verify exact ItemsByGroup parity (exact item IDs, pointers, AtMS, EnqueueLSN, InProg).
-	groupItems := make(map[[16]byte]map[uint64]*e2eOracleItem)
+	groupItems := make(map[[16]byte]map[ItemKey]*e2eOracleItem)
 	for _, it := range o.items {
 		m := groupItems[it.GroupID]
 		if m == nil {
-			m = make(map[uint64]*e2eOracleItem)
+			m = make(map[ItemKey]*e2eOracleItem)
 			groupItems[it.GroupID] = m
 		}
 		m[it.ItemIDHash] = it
@@ -175,7 +175,7 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 		if len(resp.Items) != len(wantMap) {
 			t.Fatalf("%s: ItemsByGroup(%x) len=%d want %d", label, gid[:8], len(resp.Items), len(wantMap))
 		}
-		seen := make(map[uint64]bool, len(resp.Items))
+		seen := make(map[ItemKey]bool, len(resp.Items))
 		for _, got := range resp.Items {
 			if seen[got.ItemIDHash] {
 				t.Fatalf("%s: ItemsByGroup(%x) duplicate item %x", label, gid[:8], got.ItemIDHash)
@@ -466,7 +466,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		if len(list) == 0 {
 			return nil
 		}
-		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash < list[j].ItemIDHash })
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash.Less(list[j].ItemIDHash) })
 		return list[rng.Intn(len(list))]
 	}
 
@@ -689,7 +689,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			for idx, ci := range resp.Items {
 				if idx > 0 {
 					prev := resp.Items[idx-1]
-					if ci.AtMS < prev.AtMS || (ci.AtMS == prev.AtMS && ci.ItemIDHash <= prev.ItemIDHash) {
+					if ci.AtMS < prev.AtMS || (ci.AtMS == prev.AtMS && ci.ItemIDHash.Compare(prev.ItemIDHash) <= 0) {
 						t.Fatalf("step %d: ClaimBatch out-of-order: prev=(%d,%x) cur=(%d,%x)",
 							step, prev.AtMS, prev.ItemIDHash, ci.AtMS, ci.ItemIDHash)
 					}
@@ -981,7 +981,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				}
 				var pick *e2eOracleItem
 				for _, it := range oracle.items {
-					if pick == nil || it.ItemIDHash < pick.ItemIDHash {
+					if pick == nil || it.ItemIDHash.Less(pick.ItemIDHash) {
 						pick = it
 					}
 				}
@@ -1164,7 +1164,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			if wantOrder[i].AtMS != wantOrder[j].AtMS {
 				return wantOrder[i].AtMS < wantOrder[j].AtMS
 			}
-			return wantOrder[i].ItemIDHash < wantOrder[j].ItemIDHash
+			return wantOrder[i].ItemIDHash.Less(wantOrder[j].ItemIDHash)
 		})
 
 		gotIdx := 0
@@ -1339,6 +1339,6 @@ func pickE2EX(r *rand.Rand, tbl *Table, o *e2eOracle, leased, preferCold bool) *
 	if len(all) == 0 {
 		return nil
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash < all[j].ItemIDHash })
+	sort.Slice(all, func(i, j int) bool { return all[i].ItemIDHash.Less(all[j].ItemIDHash) })
 	return all[r.Intn(len(all))]
 }

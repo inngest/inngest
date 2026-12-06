@@ -67,7 +67,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		if _, ok, err := s.ReadItemAt(ctx, 1, 10, normalItems[0].ItemIDHash, 999999, 0, 0, ColdLocHint{}); err != nil || ok {
 			t.Fatalf("wrong LSN: got ok=%v err=%v, want false, nil", ok, err)
 		}
-		if _, ok, err := s.ReadItemAt(ctx, 1, 10, 0xdeadbeef, 0, 0, 0, ColdLocHint{}); err != nil || ok {
+		if _, ok, err := s.ReadItemAt(ctx, 1, 10, ItemKeyFromUint64(0xdeadbeef), 0, 0, 0, ColdLocHint{}); err != nil || ok {
 			t.Fatalf("unknown hash: got ok=%v err=%v, want false, nil", ok, err)
 		}
 
@@ -452,7 +452,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 
 		// Cancel 19 of 20 items (<10% live) so DefragStep compacts the single survivor (items[19])
 		// into a new block and retires origBlockID.
-		canceled := make(map[uint64]bool)
+		canceled := make(map[ItemKey]bool)
 		for i := 0; i < 19; i++ {
 			canceled[items[i].ItemIDHash] = true
 		}
@@ -460,7 +460,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			t.Fatalf("expected 1 surviving item, block should not free yet")
 		}
 
-		reclaimed, err := s.DefragStep(ctx, now+1000, func(_ [16]byte, h uint64, _ uint64) bool {
+		reclaimed, err := s.DefragStep(ctx, now+1000, func(_ [16]byte, h ItemKey, _ uint64) bool {
 			return canceled[h]
 		})
 		if err != nil {
@@ -1322,7 +1322,7 @@ func TestEstimatePositionFIFO_MultiSegmentAndMinimalIO(t *testing.T) {
 	}
 
 	// Missing item returns found=false, no error.
-	if _, _, found, err := s.EstimatePositionFIFO(ctx, 1, ptrA, 0xdeadbeef, 0, ColdLocHint{}, nil); err != nil || found {
+	if _, _, found, err := s.EstimatePositionFIFO(ctx, 1, ptrA, ItemKeyFromUint64(0xdeadbeef), 0, ColdLocHint{}, nil); err != nil || found {
 		t.Fatalf("missing item: found=%v err=%v, want false, nil", found, err)
 	}
 }
@@ -1738,13 +1738,13 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		oldLoc := makeSegRefLocator(st.segs[0])
 		s.mu.Unlock()
 
-		canceled := make(map[uint64]bool)
+		canceled := make(map[ItemKey]bool)
 		for i := 0; i < 19; i++ {
 			canceled[items[i].ItemIDHash] = true
 		}
 		s.DecrementBlockLiveItems(hints[0].BlockID, hints[0].BlockEpoch, 19)
 
-		reclaimed, err := s.DefragStep(ctx, now+1000, func(_ [16]byte, h uint64, _ uint64) bool {
+		reclaimed, err := s.DefragStep(ctx, now+1000, func(_ [16]byte, h ItemKey, _ uint64) bool {
 			return canceled[h]
 		})
 		if err != nil || reclaimed != 1 {
@@ -1779,7 +1779,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 
 		// Create 4 sealed 0x10 segments on ptr, each with 19 canceled + 1 live survivor.
 		const numSegs = 4
-		canceled := make(map[uint64]bool)
+		canceled := make(map[ItemKey]bool)
 		var survivors []ColdItem
 		type origBlock struct {
 			id    uint32
@@ -1813,7 +1813,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 			s.DecrementBlockLiveItems(hints[0].BlockID, hints[0].BlockEpoch, 19)
 		}
 
-		isCanceledTB := func(_ [16]byte, h uint64, _ uint64) bool { return canceled[h] }
+		isCanceledTB := func(_ [16]byte, h ItemKey, _ uint64) bool { return canceled[h] }
 		isCanceledItem := func(it ColdItem) bool { return canceled[it.ItemIDHash] }
 
 		var stop atomic.Bool
@@ -1837,24 +1837,24 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 					}
 					for idx, want := range survivors {
 						if peeked[idx].ItemIDHash != want.ItemIDHash {
-							errCh <- fmt.Errorf("PeekFIFO[%d]=%d, want %d", idx, peeked[idx].ItemIDHash, want.ItemIDHash)
+							errCh <- fmt.Errorf("PeekFIFO[%d]=%s, want %s", idx, peeked[idx].ItemIDHash, want.ItemIDHash)
 							return
 						}
 						got, ok, err := s.ReadItemAt(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, 0, 0, ColdLocHint{})
 						if err != nil || !ok || got.ItemIDHash != want.ItemIDHash {
-							errCh <- fmt.Errorf("ReadItemAt(%d): ok=%v err=%v", want.ItemIDHash, ok, err)
+							errCh <- fmt.Errorf("ReadItemAt(%s): ok=%v err=%v", want.ItemIDHash, ok, err)
 							return
 						}
 						ahead, exact, found, err := s.EstimatePositionFIFO(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, ColdLocHint{}, isCanceledItem)
 						if err != nil || !found || ahead < int64(idx) || (exact && ahead != int64(idx)) {
-							errCh <- fmt.Errorf("EstimatePositionFIFO(%d): ahead=%d exact=%v found=%v err=%v, want >=%d (exact=%d), true",
+							errCh <- fmt.Errorf("EstimatePositionFIFO(%s): ahead=%d exact=%v found=%v err=%v, want >=%d (exact=%d), true",
 								want.ItemIDHash, ahead, exact, found, err, idx, idx)
 							return
 						}
 						// With enqueueLSN=0, all segments are scanned so ahead must be exact even mid-defrag!
 						aheadExact, isExact, foundExact, err := s.EstimatePositionFIFO(ctx, 1, ptr, want.ItemIDHash, 0, ColdLocHint{}, isCanceledItem)
 						if err != nil || !foundExact || !isExact || aheadExact != int64(idx) {
-							errCh <- fmt.Errorf("EstimatePositionFIFO(%d, lsn=0): ahead=%d exact=%v found=%v err=%v, want %d, true, true",
+							errCh <- fmt.Errorf("EstimatePositionFIFO(%s, lsn=0): ahead=%d exact=%v found=%v err=%v, want %d, true, true",
 								want.ItemIDHash, aheadExact, isExact, foundExact, err, idx)
 							return
 						}
@@ -2238,7 +2238,7 @@ func TestPeekFIFO_PriorityShrinksDiscardedTail(t *testing.T) {
 		}
 		full := got[:cap(got)]
 		for i := len(got); i < len(full); i++ {
-			if full[i].Payload != nil || full[i].ItemID != nil || full[i].ItemIDHash != 0 {
+			if full[i].Payload != nil || full[i].ItemID != nil || !full[i].ItemIDHash.IsZero() {
 				t.Fatalf("discarded tail slot %d was not cleared: %+v", i, full[i])
 			}
 		}
@@ -2568,7 +2568,7 @@ func TestPeekFIFOStaleCopiesDoNotUseUpTheLimit(t *testing.T) {
 	if _, err := s.AppendFIFO(1, ptr, LaneNormal, false, items); err != nil {
 		t.Fatalf("AppendFIFO: %v", err)
 	}
-	mutated := make(map[uint64]bool)
+	mutated := make(map[ItemKey]bool)
 	for _, it := range items[10:] {
 		mutated[it.ItemIDHash] = true
 	}

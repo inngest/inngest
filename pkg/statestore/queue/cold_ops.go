@@ -10,7 +10,7 @@ import (
 )
 
 type coldFlushLocKey struct {
-	itemIDHash uint64
+	itemIDHash ItemKey
 	enqueueLSN uint64
 	mutLSN     uint64
 	isFIFO     bool
@@ -184,7 +184,7 @@ func (t *Table) drainPendingColdOpsUpToUnderGateLocked(maxLSN uint64) {
 		for _, op := range ready {
 			switch op.kind {
 			case coldOpDecLive:
-				if op.itemIDHash != 0 && len(t.poppedByRefillDedup) > 0 {
+				if !op.itemIDHash.IsZero() && len(t.poppedByRefillDedup) > 0 {
 					dk := poppedDedupKey{
 						itemIDHash: op.itemIDHash,
 						enqueueLSN: op.enqueueLSN,
@@ -439,7 +439,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 				if items[i].ci.AtMS != items[j].ci.AtMS {
 					return items[i].ci.AtMS < items[j].ci.AtMS
 				}
-				return items[i].ci.ItemIDHash < items[j].ci.ItemIDHash
+				return items[i].ci.ItemIDHash.Less(items[j].ci.ItemIDHash)
 			})
 
 			st := t.stripeOf(ptr)
@@ -781,7 +781,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 // by GroupJobTracker's leaf-locked coldLive index (zero full-shard scan and
 // zero QueueCold -> QueueTracker lockrank inversions).
 func (t *Table) makeColdTombstoneCheck() coldqueue.TombstoneCheck {
-	return func(_ [16]byte, itemIDHash uint64, enqueueLSN uint64) bool {
+	return func(_ [16]byte, itemIDHash ItemKey, enqueueLSN uint64) bool {
 		return !t.tracker.IsLiveColdItem(false, 0, itemIDHash, enqueueLSN)
 	}
 }

@@ -21,7 +21,7 @@ const (
 // seenRingEntry is one serialized post-ack idempotency entry stored in a 0x13
 // checkpoint payload.
 type seenRingEntry struct {
-	ItemIDHash uint64
+	ItemIDHash ItemKey
 	ExpSec     uint32
 }
 
@@ -39,15 +39,15 @@ type seenRing struct {
 
 	// buckets maps minuteKey (expSec / 60) -> (itemIDHash -> expSec).
 	// Both inner maps and itemExp contain only scalar integers (noscan in Go GC).
-	buckets map[uint32]map[uint64]uint32
-	itemExp map[uint64]uint32
+	buckets map[uint32]map[ItemKey]uint32
+	itemExp map[ItemKey]uint32
 }
 
 func newSeenRing() *seenRing {
 	return &seenRing{
 		maxEntries: MaxSeenRingEntries,
-		buckets:    make(map[uint32]map[uint64]uint32),
-		itemExp:    make(map[uint64]uint32),
+		buckets:    make(map[uint32]map[ItemKey]uint32),
+		itemExp:    make(map[ItemKey]uint32),
 	}
 }
 
@@ -75,7 +75,7 @@ func seenExpirySec(nowMS, ttlMS int64) (uint32, bool) {
 // Add records itemIDHash as seen until expSec (unix seconds, exclusive),
 // prunes expired minute buckets strictly earlier than maxSeenSec/60, and
 // deterministically evicts the oldest minute bucket(s) if at maxEntries.
-func (r *seenRing) Add(itemIDHash uint64, expSec uint32, nowSec uint32) {
+func (r *seenRing) Add(itemIDHash ItemKey, expSec uint32, nowSec uint32) {
 	r.mu.Lock()
 	if nowSec > r.maxSeenSec {
 		r.maxSeenSec = nowSec
@@ -106,7 +106,7 @@ func (r *seenRing) Add(itemIDHash uint64, expSec uint32, nowSec uint32) {
 	mk := expSec / 60
 	b := r.buckets[mk]
 	if b == nil {
-		b = make(map[uint64]uint32)
+		b = make(map[ItemKey]uint32)
 		r.buckets[mk] = b
 	}
 	b[itemIDHash] = expSec
@@ -137,13 +137,13 @@ func (r *seenRing) evictOldestIfFullLocked() {
 		delete(r.buckets, oldestMK)
 	}
 	if len(r.itemExp) == 0 {
-		r.itemExp = make(map[uint64]uint32)
-		r.buckets = make(map[uint32]map[uint64]uint32)
+		r.itemExp = make(map[ItemKey]uint32)
+		r.buckets = make(map[uint32]map[ItemKey]uint32)
 	}
 }
 
 // Contains reports whether itemIDHash is currently retained in the ring at nowSec.
-func (r *seenRing) Contains(itemIDHash uint64, nowSec uint32) bool {
+func (r *seenRing) Contains(itemIDHash ItemKey, nowSec uint32) bool {
 	if !r.nonEmpty.Load() {
 		return false
 	}
@@ -170,7 +170,7 @@ func (r *seenRing) Prune(nowSec uint32) {
 func (r *seenRing) pruneLocked(nowSec uint32) {
 	if len(r.buckets) == 0 {
 		if len(r.itemExp) > 0 {
-			r.itemExp = make(map[uint64]uint32)
+			r.itemExp = make(map[ItemKey]uint32)
 		}
 		r.nonEmpty.Store(false)
 		return
@@ -190,8 +190,8 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 	}
 	if len(r.itemExp) == 0 {
 		if prunedAny {
-			r.itemExp = make(map[uint64]uint32)
-			r.buckets = make(map[uint32]map[uint64]uint32)
+			r.itemExp = make(map[ItemKey]uint32)
+			r.buckets = make(map[uint32]map[ItemKey]uint32)
 		}
 		r.nonEmpty.Store(false)
 		return
@@ -220,7 +220,7 @@ func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
 	}
 	r.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].ItemIDHash < out[j].ItemIDHash
+		return out[i].ItemIDHash.Less(out[j].ItemIDHash)
 	})
 	return out, cutoff
 }
@@ -228,8 +228,8 @@ func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
 // Restore loads entries and maxSeenSec from a 0x13 checkpoint deterministically (clockless).
 func (r *seenRing) Restore(entries []seenRingEntry, maxSeenSec uint32) {
 	r.mu.Lock()
-	r.buckets = make(map[uint32]map[uint64]uint32)
-	r.itemExp = make(map[uint64]uint32)
+	r.buckets = make(map[uint32]map[ItemKey]uint32)
+	r.itemExp = make(map[ItemKey]uint32)
 	r.maxSeenSec = maxSeenSec
 	for _, ent := range entries {
 		if ent.ExpSec == 0 {
@@ -244,7 +244,7 @@ func (r *seenRing) Restore(entries []seenRingEntry, maxSeenSec uint32) {
 		mk := ent.ExpSec / 60
 		b := r.buckets[mk]
 		if b == nil {
-			b = make(map[uint64]uint32)
+			b = make(map[ItemKey]uint32)
 			r.buckets[mk] = b
 		}
 		b[ent.ItemIDHash] = ent.ExpSec
@@ -257,8 +257,8 @@ func (r *seenRing) Restore(entries []seenRingEntry, maxSeenSec uint32) {
 // Clear empties the ring and returns freed map buckets to GC.
 func (r *seenRing) Clear() {
 	r.mu.Lock()
-	r.buckets = make(map[uint32]map[uint64]uint32)
-	r.itemExp = make(map[uint64]uint32)
+	r.buckets = make(map[uint32]map[ItemKey]uint32)
+	r.itemExp = make(map[ItemKey]uint32)
 	r.maxSeenSec = 0
 	r.nonEmpty.Store(false)
 	r.mu.Unlock()

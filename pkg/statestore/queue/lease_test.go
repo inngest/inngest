@@ -586,7 +586,7 @@ func TestInProgMinHeapCorrectnessAndFastPath(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		ip.Put(&InProgEntry{
 			Pointer:          ptr,
-			ItemIDHash:       uint64(i + 1),
+			ItemIDHash:       coldqueue.ItemKeyFromUint64(uint64(i + 1)),
 			LeaseToken:       uint64(i + 1),
 			LeaseExpiresAtMS: 5000 + int64(i),
 		})
@@ -596,7 +596,7 @@ func TestInProgMinHeapCorrectnessAndFastPath(t *testing.T) {
 	}
 
 	// Extend earliest lease (id=1, 5000 -> 6000); new min must immediately be 5001!
-	if found, matched, _, _, _ := ip.Extend(1, 1, 6000, true, 10); !found || !matched {
+	if found, matched, _, _, _ := ip.Extend(coldqueue.ItemKeyFromUint64(1), 1, 6000, true, 10); !found || !matched {
 		t.Fatalf("Extend(1) failed: found=%v matched=%v", found, matched)
 	}
 	if got := ip.DetectExpiredLeases(5000, 10); len(got) != 0 {
@@ -604,7 +604,7 @@ func TestInProgMinHeapCorrectnessAndFastPath(t *testing.T) {
 	}
 
 	// Remove id=2 (5001); new min must immediately be 5002!
-	if _, found, matched := ip.Remove(2, 2, true); !found || !matched {
+	if _, found, matched := ip.Remove(coldqueue.ItemKeyFromUint64(2), 2, true); !found || !matched {
 		t.Fatalf("Remove(2) failed")
 	}
 	if got := ip.DetectExpiredLeases(5001, 10); len(got) != 0 {

@@ -3,6 +3,8 @@ package queue
 import (
 	"bytes"
 	"testing"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 )
 
 // TestCodec_OpRequeueWireFormat verifies that OpRequeue encodes and decodes
@@ -14,7 +16,7 @@ func TestCodec_OpRequeueWireFormat(t *testing.T) {
 
 	base := Mutation{
 		Op:                      OpRequeue,
-		ItemIDHash:              0x1122334455667788,
+		ItemIDHash:              coldqueue.ItemKeyFromUint64(0x1122334455667788),
 		LeaseToken:              42,
 		AtMS:                    123456789,
 		NowMS:                   123450000,
@@ -83,7 +85,7 @@ func TestCodec_OpRequeueWireFormat(t *testing.T) {
 
 	// 3. Unknown high flag bit must be rejected.
 	bad := append([]byte(nil), enc...)
-	bad[1+8+8+8+8+1] |= 0x80
+	bad[1+16+8+8+8+1] |= 0x80
 	if _, err := DecodeMutations(nil, bad); err == nil {
 		t.Fatal("DecodeMutations accepted unknown OpRequeue flag bit")
 	}

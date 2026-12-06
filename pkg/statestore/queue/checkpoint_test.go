@@ -623,7 +623,7 @@ func TestConcurrentCancelAfterCheckpointCutDoesNotCorruptCheckpoint(t *testing.T
 
 		// Enqueue 5 items (LSN 1..5, all persisted). With MaxKHot=1, items 2..5
 		// spill to cold (including target item X at index 4 / LSN 5).
-		var itemXHash uint64
+		var itemXHash ItemKey
 		var enqueuedIDs []string
 		for i := 0; i < 5; i++ {
 			id := fmt.Sprintf("p0-item-%d", i)
@@ -911,17 +911,27 @@ func TestShardFlushAndCheckpointClampsToDurableAndCommittedBound(t *testing.T) {
 }
 
 // ============================================================================
-// 5. Checkpoint v4 bounds checking and malformed Explicit flag rejection
+// 5. Checkpoint v1 bounds checking and malformed Explicit flag rejection
 // ============================================================================
 
-func TestCheckpointV4_BoundsAndMalformedRejection(t *testing.T) {
+func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 	base := ckptSnapshot{
 		NextLeaseToken: 10,
 	}
 	raw := encodeCheckpointPayload(&base)
-	// Sanity: valid empty v4 checkpoint decodes cleanly.
+	// Sanity: valid empty v1 checkpoint decodes cleanly and encodes ckptVersion=1.
+	if got := binary.LittleEndian.Uint16(raw[4:6]); got != ckptVersion || ckptVersion != 1 {
+		t.Fatalf("unexpected checkpoint version: header=%d const=%d want 1", got, ckptVersion)
+	}
 	if _, err := decodeCheckpointPayload(raw); err != nil {
 		t.Fatalf("decode valid base: %v", err)
+	}
+
+	// 0. Reject mismatched checkpoint version.
+	badVer := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint16(badVer[4:6], ckptVersion+1)
+	if _, err := decodeCheckpointPayload(badVer); err == nil {
+		t.Fatalf("expected error on unsupported checkpoint version")
 	}
 
 	// 1. Corrupt SeenEntries count (last 12 bytes are: SeenCount(4) + ScopePrioCount(4) + PausedCount(4)).

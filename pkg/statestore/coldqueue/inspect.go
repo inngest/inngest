@@ -9,7 +9,7 @@ import (
 
 var _ ColdInspectionStore = (*ODirectFIFOWheelStore)(nil)
 
-func matchColdItem(it ColdItem, itemIDHash uint64, enqueueLSN uint64) bool {
+func matchColdItem(it ColdItem, itemIDHash ItemKey, enqueueLSN uint64) bool {
 	if it.ItemIDHash != itemIDHash {
 		return false
 	}
@@ -21,7 +21,7 @@ func matchColdItem(it ColdItem, itemIDHash uint64, enqueueLSN uint64) bool {
 
 // itemLookup identifies the copy of one item that ReadItemAt returns.
 type itemLookup struct {
-	itemIDHash uint64
+	itemIDHash ItemKey
 	enqueueLSN uint64
 	// mutLSN is the effective LSN of the current copy of the item.  when it is
 	// 0, every copy matches and the copy with the highest effective LSN wins,
@@ -554,7 +554,7 @@ func (s *ODirectFIFOWheelStore) ReadItemAt(
 	ctx context.Context,
 	vshard VShardID,
 	ptr PointerHash,
-	itemIDHash uint64,
+	itemIDHash ItemKey,
 	enqueueLSN uint64,
 	mutLSN uint64,
 	atMS int64,
@@ -1254,7 +1254,7 @@ func (s *ODirectFIFOWheelStore) readPosSegItems(src posSegSource) ([]ColdItem, b
 
 func (s *ODirectFIFOWheelStore) scanPosSegSource(
 	src posSegSource,
-	itemIDHash uint64,
+	itemIDHash ItemKey,
 	enqueueLSN uint64,
 	isCanceled func(item ColdItem) bool,
 ) (target ColdItem, inSegAhead int64, nonCanceledTotal int64, found bool, err error) {
@@ -1345,7 +1345,7 @@ func (s *ODirectFIFOWheelStore) EstimatePositionFIFO(
 	ctx context.Context,
 	vshard VShardID,
 	ptr PointerHash,
-	itemIDHash uint64,
+	itemIDHash ItemKey,
 	enqueueLSN uint64,
 	hint ColdLocHint,
 	isCanceled func(item ColdItem) bool,

@@ -216,7 +216,7 @@ type diskColdItemSummary struct {
 
 // scanColdFSForTrackedItem inspects the actual durable block files (0x10-0x12)
 // on coldFS without maintaining any shadow booleans in the test harness.
-func scanColdFSForTrackedItem(coldFS *sim.SimFS, trackedHash uint64) diskColdItemSummary {
+func scanColdFSForTrackedItem(coldFS *sim.SimFS, trackedHash ItemKey) diskColdItemSummary {
 	if coldFS == nil {
 		return diskColdItemSummary{}
 	}
@@ -230,10 +230,11 @@ func scanColdFSForTrackedItem(coldFS *sim.SimFS, trackedHash uint64) diskColdIte
 			if totalLen < coldqueue.ItemRecordOverhead || off+totalLen > len(stream) {
 				break
 			}
-			itemHash := binary.LittleEndian.Uint64(stream[off+4 : off+12])
+			var itemHash ItemKey
+			copy(itemHash[:], stream[off+4:off+20])
 			if itemHash == trackedHash {
-				enqLSN := int(binary.LittleEndian.Uint64(stream[off+44 : off+52]))
-				lastMutLSN := int(binary.LittleEndian.Uint64(stream[off+52 : off+60]))
+				enqLSN := int(binary.LittleEndian.Uint64(stream[off+52 : off+60]))
+				lastMutLSN := int(binary.LittleEndian.Uint64(stream[off+60 : off+68]))
 				if lastMutLSN < enqLSN {
 					lastMutLSN = enqLSN
 				}
@@ -321,7 +322,7 @@ type qpHarness struct {
 	sh          *Shard
 	ptr         PointerKey
 	trackedID   []byte
-	trackedHash uint64
+	trackedHash ItemKey
 	trackedGID  [16]byte
 
 	// External quorum commit watermark (cluster Replicator.committedLSN in TLA+).
@@ -504,7 +505,7 @@ func (h *qpHarness) readWAL() []qpSpecRec {
 // touches reports whether the mutation changes the tracked item.  readWAL
 // fails on an unmapped op that touches the tracked item, and the op coverage
 // gate in op_coverage_test.go calls this function for every declared op.
-func qpSpecOpForMutation(m *Mutation, trackedHash uint64, trackedGID [16]byte, ptr PointerKey) (name string, mapped, touches bool) {
+func qpSpecOpForMutation(m *Mutation, trackedHash ItemKey, trackedGID [16]byte, ptr PointerKey) (name string, mapped, touches bool) {
 	switch m.Op {
 	case OpEnqueue:
 		return "Enqueue", true, m.ItemIDHash == trackedHash
@@ -524,7 +525,7 @@ func qpSpecOpForMutation(m *Mutation, trackedHash uint64, trackedGID [16]byte, p
 		return "BulkCancel", true, m.GroupScope == ptr.Scope.L4
 	}
 	touches = m.ItemIDHash == trackedHash ||
-		(m.ItemIDHash == 0 && m.GroupID == trackedGID) ||
+		(m.ItemIDHash.IsZero() && m.GroupID == trackedGID) ||
 		(m.Op == OpCancelPointer && m.Pointer == ptr)
 	return "Other", false, touches
 }

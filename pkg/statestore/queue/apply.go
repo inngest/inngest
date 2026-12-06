@@ -48,7 +48,7 @@ func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool,
 	// LeaseTokens, pointer ownership, and uniqueness before mutating any lease
 	// or parking the pointer.
 	if muts[0].Op == OpUnclaim {
-		seenUnclaim := make(map[uint64]struct{}, len(muts))
+		seenUnclaim := make(map[ItemKey]struct{}, len(muts))
 		for i := range muts {
 			if muts[i].Op != OpUnclaim {
 				continue
@@ -272,7 +272,10 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	}
 
 	// 1. Validate P's LeaseToken first.
-	if _, ok := t.inProg.Validate(ackMut.ItemIDHash, ackMut.LeaseToken); !ok {
+	var ackEntry InProgEntry
+	if !t.inProg.WithValidatedEntry(ackMut.ItemIDHash, ackMut.LeaseToken, func(e InProgEntry) {
+		ackEntry = e
+	}) {
 		if out != nil {
 			out.err = ErrInvalidLease
 		}
@@ -280,7 +283,8 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	}
 
 	// 2. Validate ALL successors before mutating any state.
-	seen := make(map[uint64]struct{}, len(succs))
+	seen := make(map[ItemKey]struct{}, len(succs))
+	residentMismatch := make([]bool, len(succs))
 	for i := range succs {
 		s := &succs[i]
 		if s.Op != OpEnqueue {
@@ -289,7 +293,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 			}
 			return nil
 		}
-		if s.ItemIDHash == ackMut.ItemIDHash {
+		if s.ItemIDHash == ackMut.ItemIDHash && t.arena.PackedItemIDMatches(ackEntry.ArenaHandle, ackEntry.EncodedLen, s.ItemID) {
 			if out != nil {
 				out.err = ErrDuplicateItem
 			}
@@ -303,13 +307,29 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		}
 		seen[s.ItemIDHash] = struct{}{}
 
-		if _, leased := t.inProg.Get(s.ItemIDHash); leased {
+		var dupInProg bool
+		t.inProg.WithEntry(s.ItemIDHash, func(ip InProgEntry) {
+			if t.arena.PackedItemIDMatches(ip.ArenaHandle, ip.EncodedLen, s.ItemID) {
+				dupInProg = true
+			} else {
+				residentMismatch[i] = true
+			}
+		})
+		if dupInProg {
 			if out != nil {
 				out.err = ErrDuplicateItem
 			}
 			return nil
 		}
-		if t.l0.Has(s.ItemIDHash) {
+		var dupL0 bool
+		t.l0.WithEntry(s.ItemIDHash, func(ent l0Entry) {
+			if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, s.ItemID) {
+				dupL0 = true
+			} else {
+				residentMismatch[i] = true
+			}
+		})
+		if dupL0 {
 			if out != nil {
 				out.err = ErrDuplicateItem
 			}
@@ -318,8 +338,14 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		st := t.stripeOf(s.Pointer)
 		st.mu.Lock()
 		dupHot := false
-		if ps := st.ptrs[s.Pointer]; ps != nil && ps.hw.HasID(s.ItemIDHash) {
-			dupHot = true
+		if ps := st.ptrs[s.Pointer]; ps != nil {
+			if existing, ok := ps.hw.GetByID(s.ItemIDHash); ok {
+				if t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, s.ItemID) {
+					dupHot = true
+				} else {
+					residentMismatch[i] = true
+				}
+			}
 		}
 		st.mu.Unlock()
 		if dupHot {
@@ -330,14 +356,30 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		}
 	}
 
+	type crossPtrCheck struct {
+		ptr    PointerKey
+		key    ItemKey
+		itemID []byte
+	}
+	var crossChecks []crossPtrCheck
+
 	t.trackerMu.Lock()
 	var logicalErr error
 	var trackerGrowErr error
 	for i := range succs {
 		s := &succs[i]
-		if _, _, tracked := t.tracker.GetByItem(s.ItemIDHash); tracked {
-			logicalErr = ErrDuplicateItem
-			break
+		if ref, _, tracked := t.tracker.GetByItem(s.ItemIDHash); tracked && !residentMismatch[i] {
+			if ref.StateFlags&jobFlagInHot != 0 && ref.PointerHash != s.Pointer.PointerHash() {
+				if otherPtr, ok := t.tracker.LookupPointer(ref.PointerHash); ok && otherPtr != s.Pointer {
+					crossChecks = append(crossChecks, crossPtrCheck{ptr: otherPtr, key: s.ItemIDHash, itemID: s.ItemID})
+				} else {
+					logicalErr = ErrDuplicateItem
+					break
+				}
+			} else {
+				logicalErr = ErrDuplicateItem
+				break
+			}
 		}
 		t.seenRing.Prune(msToSec(s.NowMS))
 		if t.seenRing.Contains(s.ItemIDHash, msToSec(s.NowMS)) {
@@ -363,6 +405,21 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		trackerGrowErr = t.tracker.EnsureCapacity(len(succs))
 	}
 	t.trackerMu.Unlock()
+	if logicalErr == nil {
+		for _, cc := range crossChecks {
+			ost := t.stripeOf(cc.ptr)
+			ost.mu.Lock()
+			if ops := ost.ptrs[cc.ptr]; ops != nil {
+				if existing, ok := ops.hw.GetByID(cc.key); ok && t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, cc.itemID) {
+					logicalErr = ErrDuplicateItem
+				}
+			}
+			ost.mu.Unlock()
+			if logicalErr != nil {
+				break
+			}
+		}
+	}
 	if logicalErr != nil {
 		if out != nil {
 			out.err = logicalErr
@@ -518,34 +575,99 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	}
 	// Skip live duplicates (returning ExistingGroupID), post-ack idempotent
 	// duplicates, or already-canceled entries deterministically before allocating.
+	// Verify exact ItemID bytes when an ItemKey matches a resident item.
+	var residentMismatch bool
 	if ps := st.ptrs[m.Pointer]; ps != nil {
 		if existing, dup := ps.hw.GetByID(m.ItemIDHash); dup {
-			st.mu.Unlock()
-			if out != nil {
-				out.err = ErrDuplicateItem
-				out.existingGroupID = existing.GroupID
+			if t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, m.ItemID) {
+				st.mu.Unlock()
+				if out != nil {
+					out.err = ErrDuplicateItem
+					out.existingGroupID = existing.GroupID
+				}
+				return nil
 			}
-			return nil
+			residentMismatch = true
 		}
 	}
-	if ip, leased := t.inProg.Get(m.ItemIDHash); leased {
+	var dupInProg bool
+	var dupInProgGID [16]byte
+	t.inProg.WithEntry(m.ItemIDHash, func(ip InProgEntry) {
+		if t.arena.PackedItemIDMatches(ip.ArenaHandle, ip.EncodedLen, m.ItemID) {
+			dupInProg = true
+			dupInProgGID = ip.GroupID
+		} else {
+			residentMismatch = true
+		}
+	})
+	if dupInProg {
 		st.mu.Unlock()
 		if out != nil {
 			out.err = ErrDuplicateItem
-			out.existingGroupID = ip.GroupID
+			out.existingGroupID = dupInProgGID
+		}
+		return nil
+	}
+	var dupL0 bool
+	var dupL0GID [16]byte
+	t.l0.WithEntry(m.ItemIDHash, func(ent l0Entry) {
+		if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, m.ItemID) {
+			dupL0 = true
+			dupL0GID = ent.Entry.GroupID
+		} else {
+			residentMismatch = true
+		}
+	})
+	if dupL0 {
+		st.mu.Unlock()
+		if out != nil {
+			out.err = ErrDuplicateItem
+			out.existingGroupID = dupL0GID
 		}
 		return nil
 	}
 	t.trackerMu.Lock()
-	_, existingGID, tracked := t.tracker.GetByItem(m.ItemIDHash)
-	if tracked {
+	existingRef, existingGID, tracked := t.tracker.GetByItem(m.ItemIDHash)
+	var otherHotPtr PointerKey
+	var checkOtherHot bool
+	if tracked && !residentMismatch {
+		if existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != m.Pointer.PointerHash() {
+			if p, ok := t.tracker.LookupPointer(existingRef.PointerHash); ok && p != m.Pointer {
+				otherHotPtr = p
+				checkOtherHot = true
+			}
+		}
+		if !checkOtherHot {
+			t.trackerMu.Unlock()
+			st.mu.Unlock()
+			if out != nil {
+				out.err = ErrDuplicateItem
+				out.existingGroupID = existingGID
+			}
+			return nil
+		}
+	}
+	if checkOtherHot {
 		t.trackerMu.Unlock()
 		st.mu.Unlock()
-		if out != nil {
-			out.err = ErrDuplicateItem
-			out.existingGroupID = existingGID
+		otherSt := t.stripeOf(otherHotPtr)
+		otherSt.mu.Lock()
+		dupOther := false
+		if ops := otherSt.ptrs[otherHotPtr]; ops != nil {
+			if existing, ok := ops.hw.GetByID(m.ItemIDHash); ok {
+				dupOther = t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, m.ItemID)
+			}
 		}
-		return nil
+		otherSt.mu.Unlock()
+		if dupOther {
+			if out != nil {
+				out.err = ErrDuplicateItem
+				out.existingGroupID = existingGID
+			}
+			return nil
+		}
+		st.mu.Lock()
+		t.trackerMu.Lock()
 	}
 	t.seenRing.Prune(msToSec(m.NowMS))
 	if t.seenRing.Contains(m.ItemIDHash, msToSec(m.NowMS)) {

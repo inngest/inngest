@@ -58,8 +58,8 @@ func sharedSlotFixture(t *testing.T, s *ODirectFIFOWheelStore, ptrs []PointerHas
 	return items, hints
 }
 
-func skipHashes(hashes ...uint64) ItemTombstoneCheck {
-	set := map[uint64]bool{}
+func skipHashes(hashes ...ItemKey) ItemTombstoneCheck {
+	set := map[ItemKey]bool{}
 	for _, h := range hashes {
 		set[h] = true
 	}

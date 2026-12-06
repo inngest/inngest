@@ -34,7 +34,7 @@ func scavengeOnce(t *testing.T, tbl *Table, clk *sim.SimClock, ptr PointerKey, p
 	return resp
 }
 
-func enqueueScavengeItem(t *testing.T, tbl *Table, clk *sim.SimClock, ptr PointerKey, id string) uint64 {
+func enqueueScavengeItem(t *testing.T, tbl *Table, clk *sim.SimClock, ptr PointerKey, id string) ItemKey {
 	t.Helper()
 	r, err := tbl.Enqueue(context.Background(), EnqueueReq{
 		Pointer: ptr,

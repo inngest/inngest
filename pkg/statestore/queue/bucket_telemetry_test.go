@@ -370,7 +370,7 @@ func TestBucketTelemetry_BurndownAndInspectItem_HotColdInProgL0(t *testing.T) {
 	// 1. Enqueue 30 immediate items (large enough payload ~4 KiB so cold spills
 	//    span multiple cold segments when flushed!).
 	payload4K := bytes.Repeat([]byte("A"), 4096)
-	var immIDs []uint64
+	var immIDs []ItemKey
 	for i := 0; i < 30; i++ {
 		r, err := tbl.Enqueue(ctx, EnqueueReq{
 			Pointer:    ptr,
@@ -412,7 +412,7 @@ func TestBucketTelemetry_BurndownAndInspectItem_HotColdInProgL0(t *testing.T) {
 	}
 
 	// 2. Enqueue 3 L0 future items (+20s, +25s, +30s).
-	var l0IDs []uint64
+	var l0IDs []ItemKey
 	for i := 0; i < 3; i++ {
 		r, err := tbl.Enqueue(ctx, EnqueueReq{
 			Pointer:    ptr,

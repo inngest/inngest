@@ -215,7 +215,8 @@ func TestHeadWindow_LazyByIDAndPooledNodes(t *testing.T) {
 
 	// 1. Up to hwInlineByIDMax items stay map-free.
 	for i := 1; i <= hwInlineByIDMax; i++ {
-		e := hotEntry{AtMS: int64(1000 + i*10), ItemIDHash: uint64(i)}
+		k := coldqueue.ItemKeyFromUint64(uint64(i))
+		e := hotEntry{AtMS: int64(1000 + i*10), ItemIDHash: k}
 		if !hw.Insert(e) {
 			t.Fatalf("Insert %d failed", i)
 		}
@@ -225,25 +226,26 @@ func TestHeadWindow_LazyByIDAndPooledNodes(t *testing.T) {
 		if hw.byID != nil {
 			t.Fatalf("expected nil byID at count=%d", hw.Len())
 		}
-		if !hw.HasID(uint64(i)) {
+		if !hw.HasID(k) {
 			t.Fatalf("HasID(%d) = false", i)
 		}
-		got, ok := hw.GetByID(uint64(i))
+		got, ok := hw.GetByID(k)
 		if !ok || got.AtMS != e.AtMS {
 			t.Fatalf("GetByID(%d) = (%+v, %v)", i, got, ok)
 		}
 	}
 	// Delete middle entry while inline.
-	if del, ok := hw.DeleteByID(4); !ok || del.ItemIDHash != 4 {
+	k4 := coldqueue.ItemKeyFromUint64(4)
+	if del, ok := hw.DeleteByID(k4); !ok || del.ItemIDHash != k4 {
 		t.Fatalf("DeleteByID(4) = (%+v, %v)", del, ok)
 	}
-	if hw.HasID(4) || hw.Len() != hwInlineByIDMax-1 {
-		t.Fatalf("after inline delete: HasID(4)=%v len=%d", hw.HasID(4), hw.Len())
+	if hw.HasID(k4) || hw.Len() != hwInlineByIDMax-1 {
+		t.Fatalf("after inline delete: HasID(4)=%v len=%d", hw.HasID(k4), hw.Len())
 	}
 
 	// 2. Grow past hwInlineByIDMax and past hwMaxItems (triggering map promotion + B-tree splits).
 	for i := 100; i < 300; i++ {
-		if !hw.Insert(hotEntry{AtMS: int64(500 + (i%37)*10), ItemIDHash: uint64(i)}) {
+		if !hw.Insert(hotEntry{AtMS: int64(500 + (i%37)*10), ItemIDHash: coldqueue.ItemKeyFromUint64(uint64(i))}) {
 			t.Fatalf("Insert %d failed", i)
 		}
 	}
@@ -270,7 +272,7 @@ func TestHeadWindow_LazyByIDAndPooledNodes(t *testing.T) {
 
 	// 3. Verify 0 allocations per 1-item insert+pop cycle once hwNodePool is warmed.
 	hw2 := newHeadWindow()
-	e := hotEntry{AtMS: 42, ItemIDHash: 99}
+	e := hotEntry{AtMS: 42, ItemIDHash: coldqueue.ItemKeyFromUint64(99)}
 	hw2.Insert(e)
 	hw2.PopMin()
 	allocs := testing.AllocsPerRun(200, func() {
@@ -417,7 +419,7 @@ func TestTelemetrySnapshot_1024GroupsOffLockFast(t *testing.T) {
 		}
 		tbl.telemetry.UpdateBucketDepth(sc, 0, 1)
 		for k := 0; k < 4; k++ {
-			tbl.telemetry.RecordEnqueue(nowMS, ptr, HashItemID([]byte(fmt.Sprintf("g%d-k%d", i, k))), nil)
+			tbl.telemetry.RecordEnqueue(nowMS, ptr, HashItemID([]byte(fmt.Sprintf("g%d-k%d", i, k))).Hash64(), nil)
 		}
 	}
 
@@ -483,7 +485,7 @@ func BenchmarkTelemetrySnapshot_1024Groups(b *testing.B) {
 			KeyHash: uint64(i + 1),
 		}
 		tbl.telemetry.UpdateBucketDepth(sc, 0, 1)
-		tbl.telemetry.RecordEnqueue(nowMS, ptr, HashItemID([]byte(fmt.Sprintf("bg-%d", i))), nil)
+		tbl.telemetry.RecordEnqueue(nowMS, ptr, HashItemID([]byte(fmt.Sprintf("bg-%d", i))).Hash64(), nil)
 	}
 
 	b.ResetTimer()
@@ -621,7 +623,7 @@ func TestOffCMUColdSpillAndRefill_ConcurrentCancelConservation(t *testing.T) {
 	}
 
 	// Enqueue items across 4 pointers so each pointer spills heavily to cold.
-	hashesByPtr := make([][]uint64, numPtrs)
+	hashesByPtr := make([][]ItemKey, numPtrs)
 	gidsByPtr := make([][][16]byte, numPtrs)
 	payload := make([]byte, 256)
 	for p := 0; p < numPtrs; p++ {
@@ -821,9 +823,11 @@ func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 	// promotes immediately and returns valid ColdLocHints with LiveItems == 2).
 	ptr := makePtr(9, 9, 9)
 	bigPayload := make([]byte, 40*1024)
+	k101 := coldqueue.ItemKeyFromUint64(101)
+	k102 := coldqueue.ItemKeyFromUint64(102)
 	items := []coldqueue.ColdItem{
-		{ItemIDHash: 101, EnqueueLSN: 1, LastMutLSN: 1, AtMS: clk.NowMS(), ItemID: []byte("i1"), Payload: bigPayload},
-		{ItemIDHash: 102, EnqueueLSN: 2, LastMutLSN: 2, AtMS: clk.NowMS() + 1, ItemID: []byte("i2"), Payload: bigPayload},
+		{ItemIDHash: k101, EnqueueLSN: 1, LastMutLSN: 1, AtMS: clk.NowMS(), ItemID: []byte("i1"), Payload: bigPayload},
+		{ItemIDHash: k102, EnqueueLSN: 2, LastMutLSN: 2, AtMS: clk.NowMS() + 1, ItemID: []byte("i2"), Payload: bigPayload},
 	}
 	hints, err := cold.AppendFIFO(1, ptr.PointerHash(), coldqueue.LaneNormal, false, items)
 	if err != nil || len(hints) != 2 || !hints[0].Valid {
@@ -837,7 +841,7 @@ func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 	// in poppedByRefillDedup while a concurrent CancelItem queued coldOpDecLive.
 	var popped []coldqueue.ColdItem
 	_, err = cold.PopFIFO(ctx, 1, ptr.PointerHash(), coldqueue.LaneNormal, 1, 1<<20, nil, &popped)
-	if err != nil || len(popped) != 1 || popped[0].ItemIDHash != 101 {
+	if err != nil || len(popped) != 1 || popped[0].ItemIDHash != k101 {
 		t.Fatalf("PopFIFO: err=%v popped=%+v", err, popped)
 	}
 	if got := cold.Stats().LiveItems; got != 1 {
@@ -846,13 +850,13 @@ func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 
 	tbl.coldGateMu.Lock()
 	tbl.poppedByRefillDedup = map[poppedDedupKey]int{
-		{itemIDHash: 101, enqueueLSN: 1, mutLSN: 1}: 1,
+		{itemIDHash: k101, enqueueLSN: 1, mutLSN: 1}: 1,
 	}
 	tbl.cmu.Lock()
 	tbl.enqueuePendingColdOpLocked(pendingColdOp{
 		lsn:        3,
 		kind:       coldOpDecLive,
-		itemIDHash: 101,
+		itemIDHash: k101,
 		enqueueLSN: 1,
 		mutLSN:     1,
 		blockID:    hints[0].BlockID,
@@ -919,7 +923,7 @@ func TestCI_ComplexityAndAllocationScalingGuards(t *testing.T) {
 				}
 				tbl.l0.Add(uPtr, hotEntry{
 					AtMS:       atMS,
-					ItemIDHash: uint64(10_000_000 + i),
+					ItemIDHash: coldqueue.ItemKeyFromUint64(uint64(10_000_000 + i)),
 					EnqueueLSN: uint64(i + 1),
 					EncodedLen: 32,
 				}, farFuture)
@@ -1021,7 +1025,7 @@ func TestCI_ComplexityAndAllocationScalingGuards(t *testing.T) {
 				uPtr := perfTestPtr(9, 9, 9, uint64(100+i%64), uint64(100+i%64))
 				uGID := makeGroupIDWithTS(now, uint64(100_000+i))
 				if err := tbl.tracker.Upsert(uGID, JobRef{
-					ItemIDHash:  uint64(50_000_000 + i),
+					ItemIDHash:  coldqueue.ItemKeyFromUint64(uint64(50_000_000 + i)),
 					PointerHash: uPtr.PointerHash(),
 					EnqueueLSN:  uint64(10_000 + i),
 					LastMutLSN:  uint64(10_000 + i),
@@ -1100,7 +1104,7 @@ func TestCI_ComplexityAndAllocationScalingGuards(t *testing.T) {
 			for i := 0; i < nLeases; i++ {
 				ip.Put(&InProgEntry{
 					Pointer:          ptr,
-					ItemIDHash:       uint64(i + 1),
+					ItemIDHash:       coldqueue.ItemKeyFromUint64(uint64(i + 1)),
 					LeaseToken:       uint64(i + 1),
 					LeaseExpiresAtMS: nowMS + 60_000 + int64(i),
 				})
