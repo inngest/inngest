@@ -222,6 +222,18 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		t.drainPendingColdOpsUnderGateLocked()
 		t.cmu.Lock()
 		tombCheck := t.makeWheelCopyCheck()
+		if len(t.stormPromotedInFlight) > 0 {
+			baseCheck := tombCheck
+			tombCheck = func(ci *coldqueue.ColdItem) bool {
+				if prevMut, inFlight := t.stormPromotedInFlight[ci.ItemIDHash]; inFlight && prevMut >= coldItemMutLSN(ci) {
+					// Already moved to ColdFIFO on a prior failed storm attempt;
+					// let insertPromotedColdBatchLocked skip it cleanly without
+					// double-decrementing coldWheelCount/coldCount/backlogSize.
+					return false
+				}
+				return baseCheck(ci)
+			}
+		}
 		budget := coldqueue.CascadeBudget{
 			MaxItems:          4096,
 			MaxBytes:          16 << 20,
@@ -256,6 +268,9 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 			}
 		} else {
 			_, _, err = t.cold.AdvanceWheel(ctx, t.vshard, nowMS, budget, tombCheck, onDue)
+		}
+		if err == nil && len(t.stormPromotedInFlight) > 0 {
+			clear(t.stormPromotedInFlight)
 		}
 		t.cmu.Unlock()
 		t.queuePendingIdxDeletesLocked(promotedDelKeys)
@@ -377,11 +392,18 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 	t.trackerMu.Lock()
 	for i := range batch {
 		ci := &batch[i]
+		mutLSN := coldItemMutLSN(ci)
+		if prevMut, inFlight := t.stormPromotedInFlight[ci.ItemIDHash]; inFlight && prevMut >= mutLSN {
+			// Already physically written to ColdFIFO (with coldWheelCount
+			// decremented) during an earlier failed storm-mode attempt; skip
+			// without resurrecting acked items or double-decrementing counters.
+			continue
+		}
 		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
 		if !ok {
 			continue
 		}
-		if t.tombstones.IsColdItemDead(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci)) {
+		if t.tombstones.IsColdItemDead(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
 			deadItems = append(deadItems, deadPromo{ptr: ptr, ci: ci})
 			continue
 		}
@@ -575,12 +597,29 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			}
 		}
 
+		recordStormInFlight := func(cis []coldqueue.ColdItem) {
+			if len(cis) == 0 {
+				return
+			}
+			if t.stormPromotedInFlight == nil {
+				t.stormPromotedInFlight = make(map[ItemKey]uint64, len(cis))
+			}
+			for i := range cis {
+				ci := &cis[i]
+				mut := coldItemMutLSN(ci)
+				if prev, exists := t.stormPromotedInFlight[ci.ItemIDHash]; !exists || mut > prev {
+					t.stormPromotedInFlight[ci.ItemIDHash] = mut
+				}
+			}
+		}
+
 		commitWrittenColdPlan := func(p *stormPtrPlan, markDirty bool) error {
 			var idxEntries []ColdIndexEntry
 			var moved int64
 			minAt := coldqueue.EmptyWatermarkMS
 			maxNorm := emptyColdTailMaxMS
 			appendWritten := func(cis []coldqueue.ColdItem, hints []coldqueue.ColdLocHint, isNorm bool) {
+				recordStormInFlight(cis)
 				for i := range cis {
 					ci := &cis[i]
 					moved++
@@ -622,7 +661,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			if t.coldIdx != nil && len(idxEntries) > 0 {
 				putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries)
 				if putErr != nil {
-					t.recordColdIdxErr(putErr)
+					t.recordColdIdxFatalErr(putErr)
 				}
 			}
 			st := t.stripeOf(p.ptr)
@@ -717,14 +756,22 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			}
 			if len(allEntries) > 0 {
 				if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), allEntries); putErr != nil {
-					t.recordColdIdxErr(putErr)
+					t.recordColdIdxFatalErr(putErr)
 					freeAllPlanHandles()
 					for pi := range plans {
 						p := &plans[pi]
 						if !p.prioWritten && !p.normWritten {
 							continue
 						}
-						moved := int64(len(p.prioItems) + len(p.normItems))
+						var moved int64
+						if p.prioWritten {
+							recordStormInFlight(p.prioItems)
+							moved += int64(len(p.prioItems))
+						}
+						if p.normWritten {
+							recordStormInFlight(p.normItems)
+							moved += int64(len(p.normItems))
+						}
 						st := t.stripeOf(p.ptr)
 						st.mu.Lock()
 						if psCur := st.ptrs[p.ptr]; psCur != nil {
@@ -951,9 +998,10 @@ func (t *Table) makeWheelCopyCheckUpTo(maxTombLSN uint64) coldqueue.ItemTombston
 	return func(ci *coldqueue.ColdItem) bool {
 		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
 		if !ok {
-			// Only treat an unregistered pointer as dead once all applied
-			// mutations (including any CancelPointer) are durably persisted.
-			return t.appliedLSN.Load() <= maxTombLSN
+			// Only treat an unregistered pointer as dead once all committed and
+			// applied mutations (including any in-flight CancelPointer) are
+			// durably persisted.
+			return t.committed.Load() <= maxTombLSN && t.appliedLSN.Load() <= maxTombLSN
 		}
 		return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci), maxTombLSN)
 	}

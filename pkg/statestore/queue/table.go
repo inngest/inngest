@@ -312,9 +312,16 @@ type Table struct {
 	// checkpoint commits and drains pendingIdxDeletes.
 	pendingIdxRetiredMu sync.RWMutex
 	pendingIdxRetired   map[ItemKey][]retiredIdxMask
-	unscrubbedDropLSN   atomic.Uint64
-	lastColdIdxErr      atomic.Pointer[error]
-	hasEverSpilled      atomic.Bool
+	// stormPromotedInFlight tracks items physically written to ColdFIFO by a
+	// storm-mode insertPromotedColdBatchLocked call that subsequently returned
+	// an error (partial AppendFIFO or PutBatch failure) so retrying PromoteDue
+	// skips them even if they were already claimed+acked or ColdIndex PutBatch
+	// failed. Guarded by coldGateMu; cleared on clean PromoteDue and restore.
+	stormPromotedInFlight map[ItemKey]uint64
+	unscrubbedDropLSN     atomic.Uint64
+	lastColdIdxFatalErr   atomic.Pointer[error]
+	lastColdIdxRetryErr   atomic.Pointer[error]
+	hasEverSpilled        atomic.Bool
 
 	overlayHead *overlayRec
 	overlayTail *overlayRec
@@ -477,18 +484,44 @@ func (t *Table) LastApplyError() error {
 	return nil
 }
 
-func (t *Table) recordColdIdxErr(err error) {
+// recordColdIdxFatalErr latches an unrecoverable ColdIndex write-divergence
+// error (PutBatch / MarkDeleted) that blocks future 0x13 checkpoints until
+// state is restored.
+func (t *Table) recordColdIdxFatalErr(err error) {
 	if err == nil {
 		return
 	}
 	errCopy := err
-	t.lastColdIdxErr.Store(&errCopy)
+	t.lastColdIdxFatalErr.Store(&errCopy)
 }
 
-// LastColdIdxError returns the most recent ColdIndex write/delete error
-// recorded on this Table, or nil when healthy.
+// recordColdIdxRetryErr records a retryable ColdIndex error (DeleteKeys,
+// RecordCommittedEpoch, or read-only dirty-mark lookup) surfaced via
+// LastColdIdxError / Shard.BackgroundError without permanently blocking
+// subsequent checkpoints once the transient condition clears.
+func (t *Table) recordColdIdxRetryErr(err error) {
+	if err == nil {
+		return
+	}
+	errCopy := err
+	t.lastColdIdxRetryErr.Store(&errCopy)
+}
+
+func (t *Table) lastColdIdxFatalError() error {
+	if p := t.lastColdIdxFatalErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// LastColdIdxError returns the most recent ColdIndex error recorded on this
+// Table (prioritizing fatal write-divergence errors over retryable errors),
+// or nil when healthy.
 func (t *Table) LastColdIdxError() error {
-	if p := t.lastColdIdxErr.Load(); p != nil {
+	if p := t.lastColdIdxFatalErr.Load(); p != nil {
+		return *p
+	}
+	if p := t.lastColdIdxRetryErr.Load(); p != nil {
 		return *p
 	}
 	return nil
@@ -734,10 +767,15 @@ func dedupColdIndexDeleteKeys(keys []ColdIndexDeleteKey) []ColdIndexDeleteKey {
 	if len(keys) <= 1 {
 		return append([]ColdIndexDeleteKey(nil), keys...)
 	}
-	byID := make(map[ItemKey]int, len(keys))
+	type deleteGroupItemKey struct {
+		gid [16]byte
+		id  ItemKey
+	}
+	byKey := make(map[deleteGroupItemKey]int, len(keys))
 	out := make([]ColdIndexDeleteKey, 0, len(keys))
 	for _, k := range keys {
-		if idx, dup := byID[k.ItemIDHash]; dup {
+		dk := deleteGroupItemKey{gid: k.GroupID, id: k.ItemIDHash}
+		if idx, dup := byKey[dk]; dup {
 			cur := &out[idx]
 			if cur.MaxMutLSN == 0 || k.MaxMutLSN == 0 {
 				cur.MaxMutLSN = 0
@@ -745,7 +783,7 @@ func dedupColdIndexDeleteKeys(keys []ColdIndexDeleteKey) []ColdIndexDeleteKey {
 				cur.MaxMutLSN = k.MaxMutLSN
 			}
 		} else {
-			byID[k.ItemIDHash] = len(out)
+			byKey[dk] = len(out)
 			out = append(out, k)
 		}
 	}
@@ -765,7 +803,7 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 	retireEpoch := t.currentSpillEpoch.Load() + 1
 	cp := dedupColdIndexDeleteKeys(keys)
 	if err := t.coldIdx.MarkDeleted(retireEpoch, cp); err != nil {
-		t.recordColdIdxErr(err)
+		t.recordColdIdxFatalErr(err)
 	}
 	t.pendingIdxDeletes = append(t.pendingIdxDeletes, pendingIdxDeleteBatch{
 		upToEpoch: retireEpoch,
@@ -793,10 +831,12 @@ func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
 		return
 	}
 	writeIdx := 0
+	hadErr := false
 	for _, b := range t.pendingIdxDeletes {
 		if b.upToEpoch <= cutEpoch {
 			if err := t.coldIdx.DeleteKeys(b.upToEpoch, b.keys); err != nil {
-				t.recordColdIdxErr(err)
+				t.recordColdIdxRetryErr(err)
+				hadErr = true
 				t.pendingIdxDeletes[writeIdx] = b
 				writeIdx++
 			}
@@ -824,6 +864,9 @@ func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
 	}
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(writeIdx > 0)
+	if !hadErr && writeIdx == 0 {
+		t.lastColdIdxRetryErr.Store(nil)
+	}
 }
 
 // reconcileColdIndexOnOpenLocked aligns currentSpillEpoch and abortedEpochs
@@ -1009,6 +1052,7 @@ func (t *Table) Close() error {
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(false)
+	t.stormPromotedInFlight = nil
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
 

@@ -69,7 +69,7 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 		ents, err := t.coldIdx.ItemsByGroup(m.GroupID, maxValid, aborted)
 		if err != nil {
 			if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
-				t.recordColdIdxErr(err)
+				t.recordColdIdxRetryErr(err)
 			}
 		} else if len(ents) > 0 {
 			seenPtrs := make(map[coldqueue.PointerHash]struct{})
@@ -144,7 +144,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 			ent, ok, err := t.coldIdx.GetItem(m.ItemIDHash, maxValid, aborted)
 			if err != nil {
 				if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
-					t.recordColdIdxErr(err)
+					t.recordColdIdxRetryErr(err)
 				}
 			} else if ok {
 				if p, pok := t.ptrReg.Lookup(ent.PointerHash); pok {

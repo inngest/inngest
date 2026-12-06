@@ -202,15 +202,26 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 
 	// 4. In pure standalone coldqueue usage (no vshard has a caller-owned hot
 	// Payload checkpoint), persist metadata-only 0x13 checkpoints so the follower
-	// recovers identical pop offsets, retired slots, and wheel fast-forwards.
-	// When any Payload checkpoint exists, NEVER overwrite its CheckpointLSN or
-	// write a hybrid 0x13 checkpoint with a stale Payload.
+	// recovers identical pop offsets, wheel pop offsets, retired slots, and wheel
+	// fast-forwards. When any Payload checkpoint exists, NEVER overwrite its
+	// CheckpointLSN or write a hybrid 0x13 checkpoint with a stale Payload.
 	if !hasPayloadCkpt {
 		vshardsNeedCkpt := make(map[VShardID]bool)
 		for k, st := range s.fifos {
 			for _, seg := range st.segs {
 				if seg.live && (seg.consumedIdx > 0 || seg.seqNum > 1) {
 					vshardsNeedCkpt[k.vshard] = true
+					break
+				}
+			}
+		}
+		for wk, wb := range s.wheel {
+			if wb == nil {
+				continue
+			}
+			for _, seg := range wb.segs {
+				if seg.live && seg.consumedIdx > 0 {
+					vshardsNeedCkpt[wk.vshard] = true
 					break
 				}
 			}

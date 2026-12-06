@@ -769,14 +769,14 @@ func coldHasPopWatermark(cold *coldqueue.ODirectFIFOWheelStore, vshard coldqueue
 }
 
 // coldIdxIsFlushed reports whether PebbleColdIndex has durably flushed its
-// latest write to an SST (writeSeq > 0 && flushedSeq >= writeSeq).
+// latest write to an SST (flushedSeq >= writeSeq).
 func coldIdxIsFlushed(p *PebbleColdIndex) bool {
 	if p == nil {
 		return false
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.writeSeq > 0 && p.flushedSeq >= p.writeSeq
+	return p.flushedSeq >= p.writeSeq
 }
 
 // readColdDisk projects coldDisk strictly from the actual durable files on

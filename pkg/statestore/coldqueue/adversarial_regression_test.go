@@ -589,3 +589,649 @@ func TestConcurrentDropPointerFIFOAndPopFIFO_Race(t *testing.T) {
 		t.Fatalf("final parkedPtrs=%d, want 0", remParked)
 	}
 }
+
+func TestStandalonePinSnapshotPreservesWheelPopOffsets(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, dedicated bool, mode string) {
+		t.Helper()
+		payloadSize := 128
+		if dedicated {
+			payloadSize = SharedSlotPayloadCap + 100
+		}
+		sender, _, clk := openMaintenanceTestStore(t, 4201, 0)
+		now := clk.NowMS()
+		const (
+			vshard VShardID    = 1
+			ptr    PointerHash = 888
+		)
+
+		baseAtMS := ((now / 60000) + 2) * 60000
+		items := make([]ColdItem, 6)
+		for i := range items {
+			items[i] = makeTestItem(uint64(200+i), ptr, baseAtMS+int64(i)*100, now, uint64(20+i), payloadSize)
+		}
+		if _, err := sender.PutFuture(vshard, items); err != nil {
+			t.Fatalf("PutFuture: %v", err)
+		}
+		if err := sender.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+
+		// Partially consume first 2 items WITHOUT writing any caller checkpoint.
+		switch mode {
+		case "trim":
+			dead := map[ItemKey]bool{
+				items[0].ItemIDHash: true,
+				items[1].ItemIDHash: true,
+			}
+			ts, err := sender.TrimDeadWheel(ctx, vshard, (baseAtMS/1000)+120, CascadeBudget{MaxItems: 10}, func(it *ColdItem) bool {
+				return dead[it.ItemIDHash]
+			})
+			if err != nil {
+				t.Fatalf("TrimDeadWheel: %v", err)
+			}
+			if ts.ItemsTrimmed != 2 {
+				t.Fatalf("ItemsTrimmed=%d, want 2", ts.ItemsTrimmed)
+			}
+		case "advance":
+			adv, err := sender.AdvanceWheelWithStats(ctx, vshard, baseAtMS+10000, CascadeBudget{MaxItems: 2}, nil, func(batch []ColdItem, _ bool) error {
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("AdvanceWheelWithStats: %v", err)
+			}
+			if adv.Promoted != 2 {
+				t.Fatalf("Promoted=%d, want 2", adv.Promoted)
+			}
+		default:
+			t.Fatalf("unknown mode %q", mode)
+		}
+
+		// Pure standalone snapshot (no Payload checkpoint) MUST emit a metadata-only
+		// 0x13 checkpoint capturing WheelPopOffsets.
+		pinID, _, files, unpin, err := sender.PinSnapshotWithHandle(0)
+		if err != nil {
+			t.Fatalf("PinSnapshotWithHandle: %v", err)
+		}
+		ckpt, ok := sender.LatestCheckpoint(vshard)
+		if !ok || len(ckpt.WheelPopOffsets) != 1 || ckpt.WheelPopOffsets[0].ConsumedIdx != 2 {
+			unpin()
+			t.Fatalf("sender metadata checkpoint missing WheelPopOffsets: ok=%v ckpt=%+v", ok, ckpt)
+		}
+
+		receiver, _, _ := openMaintenanceTestStore(t, 4202, 0)
+		if err := receiver.WipeForInstall(); err != nil {
+			unpin()
+			t.Fatalf("WipeForInstall: %v", err)
+		}
+		copySnapshotToStore(t, sender, pinID, files, receiver)
+		unpin()
+
+		if err := receiver.ResetFromSnapshot(ctx); err != nil {
+			t.Fatalf("ResetFromSnapshot: %v", err)
+		}
+
+		if st := receiver.Stats(); st.LiveItems != 4 {
+			t.Fatalf("receiver LiveItems=%d, want 4", st.LiveItems)
+		}
+		receiver.mu.Lock()
+		var gotConsumed uint32
+		var foundSeg bool
+		for wk, wb := range receiver.wheel {
+			if wk.vshard == vshard && len(wb.segs) > 0 {
+				gotConsumed = wb.segs[0].consumedIdx
+				foundSeg = true
+				break
+			}
+		}
+		receiver.mu.Unlock()
+		if !foundSeg || gotConsumed != 2 {
+			t.Fatalf("receiver wheel seg found=%v consumedIdx=%d, want true/2", foundSeg, gotConsumed)
+		}
+
+		var promoted []ColdItem
+		adv, err := receiver.AdvanceWheelWithStats(ctx, vshard, baseAtMS+10000, CascadeBudget{MaxItems: 20}, nil, func(batch []ColdItem, _ bool) error {
+			promoted = append(promoted, batch...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("receiver AdvanceWheelWithStats: %v", err)
+		}
+		if adv.Promoted != 4 || len(promoted) != 4 {
+			t.Fatalf("receiver promoted=%d len=%d, want 4 (resurrection detected)", adv.Promoted, len(promoted))
+		}
+		for i := 0; i < 4; i++ {
+			if promoted[i].ItemIDHash != items[i+2].ItemIDHash {
+				t.Fatalf("receiver item[%d] hash=%v, want %v", i, promoted[i].ItemIDHash, items[i+2].ItemIDHash)
+			}
+		}
+	}
+
+	t.Run("Shared0x11_Trim", func(t *testing.T) { runCase(t, false, "trim") })
+	t.Run("Shared0x11_Advance", func(t *testing.T) { runCase(t, false, "advance") })
+	t.Run("Dedicated0x12_Trim", func(t *testing.T) { runCase(t, true, "trim") })
+	t.Run("Dedicated0x12_Advance", func(t *testing.T) { runCase(t, true, "advance") })
+}
+
+func TestWheelPopOffsetZeroBlockEpochRejected(t *testing.T) {
+	ctx := context.Background()
+	s, fs, clk := openMaintenanceTestStore(t, 4203, 0)
+	now := clk.NowMS()
+	const (
+		vshard VShardID    = 1
+		ptr    PointerHash = 321
+	)
+
+	baseAtMS := ((now / 60000) + 2) * 60000
+	items := make([]ColdItem, 4)
+	for i := range items {
+		items[i] = makeTestItem(uint64(300+i), ptr, baseAtMS+int64(i)*100, now, uint64(30+i), SharedSlotPayloadCap+100)
+	}
+	if _, err := s.PutFuture(vshard, items); err != nil {
+		t.Fatalf("PutFuture: %v", err)
+	}
+	if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+		t.Fatalf("FlushUpTo: %v", err)
+	}
+
+	s.mu.Lock()
+	var seg *coldSegRef
+	for wk, wb := range s.wheel {
+		if wk.vshard == vshard && len(wb.segs) > 0 {
+			seg = wb.segs[0]
+			break
+		}
+	}
+	if seg == nil || seg.blockEpoch == 0 {
+		s.mu.Unlock()
+		t.Fatalf("expected live wheel segment with non-zero blockEpoch, got %+v", seg)
+	}
+	zeroEpochWPO := WheelPopOffset{
+		Level:         seg.wheelLevel,
+		BucketTimeSec: seg.bucketTimeSec,
+		BlockID:       seg.blockID,
+		BlockEpoch:    0,
+		SlotIdx:       seg.slotIdx,
+		ConsumedIdx:   3,
+	}
+	s.mu.Unlock()
+
+	if err := s.WriteCheckpoint(ctx, vshard, CheckpointData{
+		CheckpointLSN:      100,
+		PersistedCommitLSN: 100,
+		WheelPopOffsets:    []WheelPopOffset{zeroEpochWPO},
+		Payload:            []byte("zero-epoch-wpo"),
+	}); err != nil {
+		t.Fatalf("WriteCheckpoint: %v", err)
+	}
+
+	// checkpointNamesSegLocked MUST reject BlockEpoch == 0 even when BlockID/SlotIdx match.
+	s.mu.Lock()
+	named := s.checkpointNamesSegLocked(seg)
+	s.mu.Unlock()
+	if named {
+		t.Fatalf("checkpointNamesSegLocked matched WheelPopOffset with BlockEpoch=0")
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	s2, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer s2.Close()
+	if err := s2.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	if st := s2.Stats(); st.LiveItems != 4 {
+		t.Fatalf("recovered LiveItems=%d, want 4 (zero-epoch WheelPopOffset should not apply)", st.LiveItems)
+	}
+	var promoted []ColdItem
+	adv, err := s2.AdvanceWheelWithStats(ctx, vshard, baseAtMS+10000, CascadeBudget{MaxItems: 10}, nil, func(batch []ColdItem, _ bool) error {
+		promoted = append(promoted, batch...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("AdvanceWheelWithStats: %v", err)
+	}
+	if adv.Promoted != 4 || len(promoted) != 4 {
+		t.Fatalf("promoted=%d len=%d, want 4", adv.Promoted, len(promoted))
+	}
+}
+
+func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("StagingDroppedBeforeRetireWithPartialAndFullLSN", func(t *testing.T) {
+		s, _, clk := openMaintenanceTestStore(t, 4204, 1<<20)
+		now := clk.NowMS()
+
+		const (
+			vshard VShardID    = 1
+			ptr    PointerHash = 5001
+		)
+		// 1. Flush and seal a dedicated 0x10 segment (LSN=1), then append two
+		// staging-only items (LSN=2, LSN=3).
+		it1 := makeTestItem(1, ptr, now+10, now+100, 1, SharedSlotPayloadCap+100)
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, true, []ColdItem{it1}); err != nil {
+			t.Fatalf("AppendFIFO it1: %v", err)
+		}
+		s.mu.Lock()
+		if st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LaneNormal}]; st != nil && st.dedicated != nil {
+			if err := s.flushDedicatedLocked(st.dedicated, true); err != nil {
+				s.mu.Unlock()
+				t.Fatalf("seal dedicated: %v", err)
+			}
+		}
+		s.mu.Unlock()
+		it2 := makeTestItem(2, ptr, now+20, now+100, 2, 256)
+		it3 := makeTestItem(3, ptr, now+30, now+100, 3, 256)
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, true, []ColdItem{it2, it3}); err != nil {
+			t.Fatalf("AppendFIFO it2,it3: %v", err)
+		}
+		s.mu.Lock()
+		hasStaging := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LaneNormal}].staging != nil
+		s.mu.Unlock()
+		if !hasStaging {
+			t.Fatalf("expected it2,it3 to reside in st.staging before DropPointerFIFO")
+		}
+
+		// Drop upToLSN=2: must retire seg1 (LSN=1) and filter out it2 (LSN=2) from
+		// staging while preserving it3 (LSN=3) and keeping ptr in s.parkedPtrs.
+		if _, err := s.DropPointerFIFO(vshard, ptr, 2); err != nil {
+			t.Fatalf("DropPointerFIFO(2): %v", err)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		var dst []ColdItem
+		if _, err := s.PopFIFO(ctx, vshard, ptr, LaneNormal, 10, 0, nil, &dst); err != nil {
+			t.Fatalf("PopFIFO: %v", err)
+		}
+		if len(dst) != 1 || dst[0].ItemIDHash != it3.ItemIDHash {
+			t.Fatalf("expected only it3 to survive DropPointerFIFO(2), got %d items: %+v", len(dst), dst)
+		}
+	})
+
+	t.Run("DropPointerFIFO_ConcurrentPopAndFlushOnStaging", func(t *testing.T) {
+		s, _, clk := openMaintenanceTestStore(t, 4205, 1<<20)
+		now := clk.NowMS()
+
+		const (
+			vshard VShardID    = 1
+			ptr    PointerHash = 5002
+		)
+		// Put staging-only items on LaneNormal, hold st.staging.popping = true via
+		// a PopFIFO callback, and verify DropPointerFIFO waits for popping to finish
+		// and cleanly drops staging before a subsequent FlushUpTo can materialize it.
+		it1 := makeTestItem(1, ptr, now+10, now+500, 1, 256)
+		it2 := makeTestItem(2, ptr, now+20, now+500, 2, 256)
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, true, []ColdItem{it1, it2}); err != nil {
+			t.Fatalf("AppendFIFO: %v", err)
+		}
+
+		popEntered := make(chan struct{})
+		releasePop := make(chan struct{})
+		popDone := make(chan error, 1)
+		go func() {
+			var dst []ColdItem
+			_, perr := s.PopFIFO(ctx, vshard, ptr, LaneNormal, 1, 0, func(*ColdItem) bool {
+				select {
+				case <-popEntered:
+				default:
+					close(popEntered)
+				}
+				<-releasePop
+				return false
+			}, &dst)
+			popDone <- perr
+		}()
+		<-popEntered
+
+		dropDone := make(chan error, 1)
+		go func() {
+			_, derr := s.DropPointerFIFO(vshard, ptr, math.MaxUint64)
+			dropDone <- derr
+		}()
+		// Give DropPointerFIFO time to block on st.staging.popping.
+		time.Sleep(5 * time.Millisecond)
+		close(releasePop)
+
+		if perr := <-popDone; perr != nil {
+			t.Fatalf("PopFIFO: %v", perr)
+		}
+		if derr := <-dropDone; derr != nil {
+			t.Fatalf("DropPointerFIFO: %v", derr)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		var dst []ColdItem
+		if _, err := s.PopFIFO(ctx, vshard, ptr, LaneNormal, 10, 0, nil, &dst); err != nil {
+			t.Fatalf("PopFIFO after drop: %v", err)
+		}
+		if len(dst) != 0 {
+			t.Fatalf("staging item escaped DropPointerFIFO: got %d items", len(dst))
+		}
+		if st := s.Stats(); st.LiveItems != 0 {
+			t.Fatalf("LiveItems=%d, want 0", st.LiveItems)
+		}
+	})
+
+	t.Run("DropBlocksInGroupTSRange_StagingAndDiskDroppedCleanly", func(t *testing.T) {
+		s, _, clk := openMaintenanceTestStore(t, 4208, 1<<20)
+		now := clk.NowMS()
+
+		const (
+			vshard VShardID    = 1
+			ptr    PointerHash = 5004
+		)
+		it1 := makeTestItem(1, ptr, now+10, now+500, 1, SharedSlotPayloadCap+100)
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, []ColdItem{it1}); err != nil {
+			t.Fatalf("AppendFIFO it1: %v", err)
+		}
+		s.mu.Lock()
+		if st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LaneNormal}]; st != nil && st.dedicated != nil {
+			if err := s.flushDedicatedLocked(st.dedicated, true); err != nil {
+				s.mu.Unlock()
+				t.Fatalf("seal dedicated: %v", err)
+			}
+		}
+		s.mu.Unlock()
+		it2 := makeTestItem(2, ptr, now+20, now+500, 2, 256)
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, []ColdItem{it2}); err != nil {
+			t.Fatalf("AppendFIFO it2: %v", err)
+		}
+
+		_, dropped, err := s.DropBlocksInGroupTSRange(vshard, ptr, now, now+1000)
+		if err != nil {
+			t.Fatalf("DropBlocksInGroupTSRange: %v", err)
+		}
+		if dropped != 2 {
+			t.Fatalf("itemsDropped=%d, want 2", dropped)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		var dst []ColdItem
+		if _, err := s.PopFIFO(ctx, vshard, ptr, LaneNormal, 10, 0, nil, &dst); err != nil {
+			t.Fatalf("PopFIFO: %v", err)
+		}
+		if len(dst) != 0 {
+			t.Fatalf("staging item escaped DropBlocksInGroupTSRange: got %d items", len(dst))
+		}
+	})
+
+	t.Run("DropAllPreservesParkedPtrWhenConcurrentAppendOccurs", func(t *testing.T) {
+		s, _, clk := openMaintenanceTestStore(t, 4206, 1<<20)
+		now := clk.NowMS()
+
+		const (
+			vshard VShardID    = 1
+			ptr    PointerHash = 5003
+		)
+		// Put a parked staging item on LaneNormal so PopFIFO holds LaneNormal's
+		// st.staging.popping = true while DropPointerFIFO(dropAll) has already
+		// passed LanePriority and is blocked waiting on LaneNormal.
+		itNorm := makeTestItem(1, ptr, now+10, now+100, 1, 256)
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, true, []ColdItem{itNorm}); err != nil {
+			t.Fatalf("AppendFIFO LaneNormal: %v", err)
+		}
+
+		popEntered := make(chan struct{})
+		releasePop := make(chan struct{})
+		popDone := make(chan error, 1)
+		go func() {
+			var dst []ColdItem
+			_, perr := s.PopFIFO(ctx, vshard, ptr, LaneNormal, 1, 0, func(*ColdItem) bool {
+				select {
+				case <-popEntered:
+				default:
+					close(popEntered)
+				}
+				<-releasePop
+				return false
+			}, &dst)
+			popDone <- perr
+		}()
+		<-popEntered
+
+		dropDone := make(chan error, 1)
+		go func() {
+			// dropAll == true (upToLSN == 0): processes LanePriority (empty), then
+			// blocks in waitFIFOStagingNotPoppingLocked(LaneNormal) with s.mu unlocked.
+			_, derr := s.DropPointerFIFO(vshard, ptr, 0)
+			dropDone <- derr
+		}()
+		time.Sleep(5 * time.Millisecond)
+
+		// Concurrently append a new parked item onto LanePriority while
+		// DropPointerFIFO is blocked on LaneNormal.
+		itPrio := makeTestItem(2, ptr, now+20, now+100, 2, 256)
+		if _, err := s.AppendFIFO(vshard, ptr, LanePriority, true, []ColdItem{itPrio}); err != nil {
+			close(releasePop)
+			t.Fatalf("concurrent AppendFIFO LanePriority: %v", err)
+		}
+
+		close(releasePop)
+		if perr := <-popDone; perr != nil {
+			t.Fatalf("PopFIFO: %v", perr)
+		}
+		if derr := <-dropDone; derr != nil {
+			t.Fatalf("DropPointerFIFO(dropAll): %v", derr)
+		}
+
+		s.mu.Lock()
+		isParked := s.parkedPtrs[ptrKey{vshard: vshard, ptr: ptr}]
+		hasPrio := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LanePriority}] != nil
+		s.mu.Unlock()
+		if !hasPrio {
+			t.Fatalf("expected concurrently appended LanePriority item to remain live")
+		}
+		if !isParked {
+			t.Fatalf("DropPointerFIFO(dropAll) cleared s.parkedPtrs even though LanePriority has a live parked item")
+		}
+	})
+}
+
+func TestFastForwardedWheelBlockDefragDedupOnStandaloneRecover(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, preExistingDstSeg bool) {
+		t.Helper()
+		s, fs, clk := openMaintenanceTestStore(t, 4207, 0)
+		now := clk.NowMS()
+		const (
+			vshard VShardID    = 1
+			ptr    PointerHash = 7777
+		)
+
+		// Target an L2 bucket (> 1h away) where all items fall into one L1 bucket.
+		l2StartSec := ((now/1000)/3600 + 2) * 3600
+		targetL1Sec := l2StartSec + 600 // +10m inside that hour
+		baseAtMS := targetL1Sec * 1000
+
+		// Write 20 large items into L2 bucket so they land in one 0x12 dedicated block B1.
+		items := make([]ColdItem, 20)
+		for i := range items {
+			items[i] = makeTestItem(uint64(1000+i), ptr, baseAtMS+int64(i)*100, now, uint64(100+i), SharedSlotPayloadCap+100)
+		}
+		if _, err := s.PutFuture(vshard, items); err != nil {
+			t.Fatalf("PutFuture B1: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo B1: %v", err)
+		}
+
+		// Seal B1 so zero-copy fast-forward triggers, and record B1's blockID before fast-forward.
+		s.mu.Lock()
+		var b1ID uint32
+		for wk, wb := range s.wheel {
+			if wk.vshard == vshard && wk.level == WheelLevelL2 {
+				if wb.dedicated != nil {
+					if err := s.flushDedicatedLocked(wb.dedicated, true); err != nil {
+						s.mu.Unlock()
+						t.Fatalf("seal dedicated B1: %v", err)
+					}
+				}
+				if len(wb.segs) > 0 {
+					b1ID = wb.segs[0].blockID
+				}
+				break
+			}
+		}
+		s.mu.Unlock()
+		if b1ID == 0 {
+			t.Fatalf("expected L2 0x12 block B1")
+		}
+
+		// Advance clock to 3m before l2StartSec (inside L2 pre-cascade 5m window, and targetL1Sec is 13m away -> L1).
+		cascadeNowMS := (l2StartSec - 180) * 1000
+		clk.Advance(time.Duration(cascadeNowMS-now) * time.Millisecond)
+
+		var preItem ColdItem
+		var preSegBlockID uint32
+		if preExistingDstSeg {
+			// Place a distinct pre-existing segment S1 in destination L1 bucket (SeqNum=1)
+			// BEFORE B1 fast-forwards, so B1 gets RAM seqNum=2 while its Page 0 retains SeqNum=1.
+			preItem = makeTestItem(9999, ptr, baseAtMS+50, clk.NowMS(), 500, 128)
+			if _, err := s.PutFuture(vshard, []ColdItem{preItem}); err != nil {
+				t.Fatalf("PutFuture preItem: %v", err)
+			}
+			if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+				t.Fatalf("FlushUpTo preItem: %v", err)
+			}
+			s.mu.Lock()
+			if wb := s.wheel[wheelBucketKey{vshard: vshard, level: WheelLevelL1, bucketTimeSec: targetL1Sec}]; wb != nil && len(wb.segs) > 0 {
+				preSegBlockID = wb.segs[0].blockID
+			}
+			s.mu.Unlock()
+		}
+
+		// Fast-forward B1 from L2 -> L1 via AdvanceWheel.
+		if _, err := s.AdvanceWheelWithStats(ctx, vshard, cascadeNowMS, CascadeBudget{MaxItems: 100}, nil, func(batch []ColdItem, _ bool) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("AdvanceWheel fast-forward: %v", err)
+		}
+		if s.Stats().FastForwards != 1 {
+			t.Fatalf("FastForwards=%d, want 1", s.Stats().FastForwards)
+		}
+
+		dead := make(map[ItemKey]bool, 19)
+		for i := 0; i < 19; i++ {
+			dead[items[i].ItemIDHash] = true
+		}
+
+		if !preExistingDstSeg {
+			// Trim the first 19 items of B1 so B1 has consumedIdx=19 (1/20 = 5% < 10% live -> defrag eligible).
+			ts, err := s.TrimDeadWheel(ctx, vshard, targetL1Sec+60, CascadeBudget{MaxItems: 100}, func(it *ColdItem) bool {
+				return dead[it.ItemIDHash]
+			})
+			if err != nil {
+				t.Fatalf("TrimDeadWheel: %v", err)
+			}
+			if ts.ItemsTrimmed != 19 {
+				t.Fatalf("ItemsTrimmed=%d, want 19", ts.ItemsTrimmed)
+			}
+		}
+
+		// Persist checkpoint C1 capturing WheelFastForwards, WheelPopOffsets (when trimmed),
+		// and LiveBlockCuts (pinning B1 so DefragStepItems defers recycling B1!).
+		if err := s.WriteCheckpoint(ctx, vshard, CheckpointData{
+			CheckpointLSN:      1000,
+			PersistedCommitLSN: 1000,
+			Payload:            []byte("pre-defrag-ff"),
+		}); err != nil {
+			t.Fatalf("WriteCheckpoint: %v", err)
+		}
+
+		// DefragStepItems compacts B1's 1 surviving item (items[19]) into a new higher-epoch
+		// segment B2 directly in L1 targetL1Sec while B1 stays on disk (PendingRecycle, ckpt-pinned).
+		defragOpts := DefragOptions{NowMS: clk.NowMS()}
+		var isDead ItemTombstoneCheck
+		if preExistingDstSeg {
+			// Scrub B1 via MaxDeadLSN (leaving preItem untouched in S1 with SeqNum=1,
+			// while replacing B1 with B2 carrying SeqNum=2 and surviving item items[19]).
+			defragOpts.MaxDeadLSN = 200
+			isDead = func(it *ColdItem) bool { return dead[it.ItemIDHash] }
+		}
+		if _, err := s.DefragStepItems(ctx, defragOpts, isDead); err != nil {
+			t.Fatalf("DefragStepItems: %v", err)
+		}
+		s.mu.Lock()
+		b1Meta := s.blocks[b1ID]
+		wbL1 := s.wheel[wheelBucketKey{vshard: vshard, level: WheelLevelL1, bucketTimeSec: targetL1Sec}]
+		b1Deferred := b1Meta != nil && b1Meta.State == BlockStatePendingRecycle
+		replacedWithB2 := false
+		if wbL1 != nil {
+			for _, seg := range wbL1.segs {
+				if seg.live && seg.blockID != b1ID && seg.blockID != preSegBlockID && seg.totalItems == 1 {
+					replacedWithB2 = true
+					break
+				}
+			}
+		}
+		s.mu.Unlock()
+		if !b1Deferred || !replacedWithB2 {
+			t.Fatalf("expected B1 PendingRecycle and replaced by B2 in L1: b1Deferred=%v replacedWithB2=%v", b1Deferred, replacedWithB2)
+		}
+
+		// Simulate crash right here: both B1 (with Page 0 still in L2) and B2 (in L1) are on disk.
+		fs.Crash(sim.PowerLossDropAll)
+
+		// Standalone Recover() (NO PruneToCheckpoint) MUST deduplicate B1 vs B2
+		// and preserve preItem (when present) with ZERO duplicates and ZERO loss!
+		s2, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Reopen: %v", err)
+		}
+		defer s2.Close()
+		if err := s2.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+
+		wantLive := int64(1)
+		wantPromoted := int64(1)
+		var advCancel ItemTombstoneCheck
+		if preExistingDstSeg {
+			// B1 (20 items, un-trimmed at C1) + preItem (1 item) = 21 live items; B2 (1 item) MUST be retired!
+			wantLive = 21
+			wantPromoted = 2
+			advCancel = func(it *ColdItem) bool { return dead[it.ItemIDHash] }
+		}
+		if got := s2.Stats().LiveItems; got != wantLive {
+			t.Fatalf("recovered LiveItems=%d, want %d", got, wantLive)
+		}
+
+		var promoted []ColdItem
+		adv, err := s2.AdvanceWheelWithStats(ctx, vshard, baseAtMS+60000, CascadeBudget{MaxItems: 100}, advCancel, func(batch []ColdItem, _ bool) error {
+			promoted = append(promoted, batch...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("AdvanceWheelWithStats after recovery: %v", err)
+		}
+		if int64(adv.Promoted) != wantPromoted || int64(len(promoted)) != wantPromoted {
+			t.Fatalf("promoted=%d len=%d, want %d (duplicate or loss after fast-forward defrag)", adv.Promoted, len(promoted), wantPromoted)
+		}
+
+		gotHashes := make(map[ItemKey]int, len(promoted))
+		for _, it := range promoted {
+			gotHashes[it.ItemIDHash]++
+		}
+		if gotHashes[items[19].ItemIDHash] != 1 {
+			t.Fatalf("expected items[19] exactly once, got count=%d", gotHashes[items[19].ItemIDHash])
+		}
+		if preExistingDstSeg && gotHashes[preItem.ItemIDHash] != 1 {
+			t.Fatalf("expected pre-existing L1 item exactly once, got count=%d", gotHashes[preItem.ItemIDHash])
+		}
+	}
+
+	t.Run("EmptyDstBucket", func(t *testing.T) { runCase(t, false) })
+	t.Run("NonEmptyDstBucket", func(t *testing.T) { runCase(t, true) })
+}

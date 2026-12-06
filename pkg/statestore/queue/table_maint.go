@@ -332,9 +332,10 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			st := &t.stripes[dp.stripeIdx]
 			ptr, hasPtr := t.ptrReg.Lookup(dp.ptrHash)
 			if !hasPtr {
-				if t.appliedLSN.Load() > persistedLSN {
-					// An unpersisted CancelPointer may have unregistered ptr;
-					// defer physical DropPointerFIFO until persisted.
+				if t.committed.Load() > persistedLSN || t.appliedLSN.Load() > persistedLSN {
+					// An unpersisted CancelPointer (in-flight in drainCommittedLocked
+					// or already applied) may have unregistered ptr; defer physical
+					// DropPointerFIFO until persisted.
 					continue
 				}
 				bf, dropErr := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64)

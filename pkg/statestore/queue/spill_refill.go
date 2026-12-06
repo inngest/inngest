@@ -316,7 +316,7 @@ func (t *Table) spillPointerUpToLocked(ptr PointerKey, kHot int, persistedLSN ui
 				}
 			}
 			if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
-				t.recordColdIdxErr(putErr)
+				t.recordColdIdxFatalErr(putErr)
 			}
 		}
 		t.trackerMu.Lock()
@@ -819,15 +819,15 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr PointerKey, kHot,
 							t.trackerMu.Unlock()
 							if len(entries) > 0 {
 								if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
-									t.recordColdIdxErr(putErr)
+									t.recordColdIdxFatalErr(putErr)
 								}
 							}
 						}
 						minAt := coldqueue.EmptyWatermarkMS
 						var reEvents []ReadyEvent
 						hadDead := false
-						ptrCancelLSN, ptrCanceled := t.tombstones.IsPointerCanceled(ptrHash)
 						st.mu.Lock()
+						ptrCancelLSN, ptrCanceled := t.tombstones.IsPointerCanceled(ptrHash)
 						ps2 := st.ptrs[ptr]
 						t.trackerMu.Lock()
 						for i := range stillLive {
@@ -1030,7 +1030,7 @@ func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
 		}
 		if t.coldIdx != nil && len(idxEntries) > 0 {
 			if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries); putErr != nil {
-				t.recordColdIdxErr(putErr)
+				t.recordColdIdxFatalErr(putErr)
 				t.cmu.Unlock()
 				t.coldGateMu.Unlock()
 				return putErr

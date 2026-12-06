@@ -3011,42 +3011,9 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 		if st == nil {
 			continue
 		}
-		segsCopy := append([]*coldSegRef(nil), st.segs...)
-		for _, seg := range segsCopy {
-			if err := s.checkOpenLocked(); err != nil {
-				return blocksFreed, err
-			}
-			if s.resetGen != startGen {
-				return blocksFreed, ErrNeedsCatchup
-			}
-			if !seg.live {
-				continue
-			}
-			if dropAll || seg.maxEnqueueLSN <= upToLSN {
-				if s.retireSegLocked(seg) {
-					blocksFreed++
-				}
-			}
-		}
-		// retireSegLocked -> recycleBlockLocked may unlock s.mu across disk I/O;
-		// re-validate store state, re-fetch st, and re-wait on staging.popping
-		// before mutating or detaching st.staging.
-		if err := s.checkOpenLocked(); err != nil {
-			return blocksFreed, err
-		}
-		if s.resetGen != startGen {
-			return blocksFreed, ErrNeedsCatchup
-		}
-		st, err = s.waitFIFOStagingNotPoppingLocked(key)
-		if err != nil {
-			return blocksFreed, err
-		}
-		if s.resetGen != startGen {
-			return blocksFreed, ErrNeedsCatchup
-		}
-		if st == nil {
-			continue
-		}
+		// Drop/filter st.staging BEFORE calling retireSegLocked (which may unlock
+		// s.mu across recycleBlockLocked disk I/O) so pre-existing staging items
+		// cannot be flushed into a new segment behind segsCopy while unlocked.
 		if st.staging != nil {
 			slab := st.staging
 			if dropAll || slab.maxEnqueueLSN <= upToLSN {
@@ -3082,14 +3049,40 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 					s.detachStagingSlabLocked(slab)
 				}
 			}
+			st.tier2Bytes = computeFIFOTier2BytesLocked(st)
 		}
-		st.tier2Bytes = computeFIFOTier2BytesLocked(st)
-		s.maybePruneFIFOLocked(st)
+		segsCopy := append([]*coldSegRef(nil), st.segs...)
+		for _, seg := range segsCopy {
+			if err := s.checkOpenLocked(); err != nil {
+				return blocksFreed, err
+			}
+			if s.resetGen != startGen {
+				return blocksFreed, ErrNeedsCatchup
+			}
+			if !seg.live {
+				continue
+			}
+			if dropAll || seg.maxEnqueueLSN <= upToLSN {
+				if s.retireSegLocked(seg) {
+					blocksFreed++
+				}
+			}
+		}
+		if err := s.checkOpenLocked(); err != nil {
+			return blocksFreed, err
+		}
+		if s.resetGen != startGen {
+			return blocksFreed, ErrNeedsCatchup
+		}
+		if curSt := s.fifos[key]; curSt != nil {
+			curSt.tier2Bytes = computeFIFOTier2BytesLocked(curSt)
+			s.maybePruneFIFOLocked(curSt)
+		}
 	}
 
 	prioEmpty := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LanePriority}] == nil
 	normEmpty := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LaneNormal}] == nil
-	if dropAll || (prioEmpty && normEmpty) {
+	if prioEmpty && normEmpty {
 		delete(s.parkedPtrs, ptrKey{vshard: vshard, ptr: ptr})
 	}
 	return blocksFreed, nil
@@ -3123,6 +3116,17 @@ func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr Po
 		if st == nil {
 			continue
 		}
+		// Drop st.staging BEFORE calling retireSegLocked (which may unlock s.mu
+		// across recycleBlockLocked disk I/O) so pre-existing staging items
+		// cannot be flushed into a new segment behind segsCopy while unlocked.
+		if st.staging != nil {
+			slab := st.staging
+			if slab.itemCount > slab.consumedIdx && slab.minGroupTS >= startMS && slab.maxGroupTS <= endMS {
+				itemsDropped += int64(slab.itemCount - slab.consumedIdx)
+				s.detachStagingSlabLocked(slab)
+				st.tier2Bytes = computeFIFOTier2BytesLocked(st)
+			}
+		}
 		segsCopy := append([]*coldSegRef(nil), st.segs...)
 		for _, seg := range segsCopy {
 			if err := s.checkOpenLocked(); err != nil {
@@ -3143,34 +3147,16 @@ func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr Po
 				}
 			}
 		}
-		// retireSegLocked -> recycleBlockLocked may unlock s.mu across disk I/O;
-		// re-validate store state, re-fetch st, and re-wait on staging.popping
-		// before detaching st.staging.
 		if err := s.checkOpenLocked(); err != nil {
 			return blocksFreed, itemsDropped, err
 		}
 		if s.resetGen != startGen {
 			return blocksFreed, itemsDropped, ErrNeedsCatchup
 		}
-		st, err = s.waitFIFOStagingNotPoppingLocked(key)
-		if err != nil {
-			return blocksFreed, itemsDropped, err
+		if curSt := s.fifos[key]; curSt != nil {
+			curSt.tier2Bytes = computeFIFOTier2BytesLocked(curSt)
+			s.maybePruneFIFOLocked(curSt)
 		}
-		if s.resetGen != startGen {
-			return blocksFreed, itemsDropped, ErrNeedsCatchup
-		}
-		if st == nil {
-			continue
-		}
-		if st.staging != nil {
-			slab := st.staging
-			if slab.itemCount > slab.consumedIdx && slab.minGroupTS >= startMS && slab.maxGroupTS <= endMS {
-				itemsDropped += int64(slab.itemCount - slab.consumedIdx)
-				s.detachStagingSlabLocked(slab)
-			}
-		}
-		st.tier2Bytes = computeFIFOTier2BytesLocked(st)
-		s.maybePruneFIFOLocked(st)
 	}
 	return blocksFreed, itemsDropped, nil
 }

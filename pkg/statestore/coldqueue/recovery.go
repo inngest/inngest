@@ -1,6 +1,7 @@
 package coldqueue
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -1115,7 +1116,8 @@ func (s *ODirectFIFOWheelStore) checkpointNamesSegLocked(seg *coldSegRef) bool {
 	if seg.ownerKind == SlotOwnerWheel {
 		for _, wpo := range s.ckptData[seg.vshard].WheelPopOffsets {
 			if wpo.BlockID == seg.blockID &&
-				(wpo.BlockEpoch == 0 || wpo.BlockEpoch == seg.blockEpoch) &&
+				wpo.BlockEpoch != 0 &&
+				wpo.BlockEpoch == seg.blockEpoch &&
 				wpo.SlotIdx == seg.slotIdx {
 				return true
 			}
@@ -1178,25 +1180,26 @@ func (s *ODirectFIFOWheelStore) checkpointCutIncludesSegLocked(seg *coldSegRef) 
 	return true
 }
 
+// keepRecoveredSegCandLocked reports whether cand should beat cur when
+// deduplicating recovered segments that represent the same logical segment.
+// A copy included in the winning checkpoint's LiveBlockCuts (or named by a
+// checkpoint PopOffset/WheelPopOffset) is the exact copy the checkpoint
+// counted. A newer copy comes from a DefragStep after that checkpoint, and
+// keeping it loses items it dropped or shifts consumedIdx onto the wrong items.
+func (s *ODirectFIFOWheelStore) keepRecoveredSegCandLocked(cand, cur *coldSegRef) bool {
+	candInCut := s.checkpointCutIncludesSegLocked(cand)
+	if candInCut != s.checkpointCutIncludesSegLocked(cur) {
+		return candInCut
+	}
+	candNamed := s.checkpointNamesSegLocked(cand)
+	if candNamed != s.checkpointNamesSegLocked(cur) {
+		return candNamed
+	}
+	return segIsNewer(cand, cur)
+}
+
 func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 	var allLosers []*coldSegRef
-
-	// A copy included in the winning checkpoint's LiveBlockCuts (or named by a
-	// checkpoint PopOffset) is the exact copy the checkpoint counted. A newer
-	// copy of the same SeqNum comes from a DefragStep after that checkpoint,
-	// and keeping it loses items it dropped or shifts consumedIdx onto the
-	// wrong items.
-	keepCand := func(cand, cur *coldSegRef) bool {
-		candInCut := s.checkpointCutIncludesSegLocked(cand)
-		if candInCut != s.checkpointCutIncludesSegLocked(cur) {
-			return candInCut
-		}
-		candNamed := s.checkpointNamesSegLocked(cand)
-		if candNamed != s.checkpointNamesSegLocked(cur) {
-			return candNamed
-		}
-		return segIsNewer(cand, cur)
-	}
 
 	for _, st := range s.fifos {
 		bySeq := make(map[uint64]*coldSegRef, len(st.segs))
@@ -1205,7 +1208,7 @@ func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 				continue
 			}
 			if prev, exists := bySeq[seg.seqNum]; exists {
-				if keepCand(seg, prev) {
+				if s.keepRecoveredSegCandLocked(seg, prev) {
 					allLosers = append(allLosers, prev)
 					bySeq[seg.seqNum] = seg
 				} else {
@@ -1224,7 +1227,7 @@ func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 				continue
 			}
 			if prev, exists := bySeq[seg.seqNum]; exists {
-				if keepCand(seg, prev) {
+				if s.keepRecoveredSegCandLocked(seg, prev) {
 					allLosers = append(allLosers, prev)
 					bySeq[seg.seqNum] = seg
 				} else {
@@ -1244,6 +1247,159 @@ func (s *ODirectFIFOWheelStore) dedupRecoveredSegsLocked() {
 		}
 		s.retireSegImmediateLocked(loser)
 	}
+}
+
+func segIsCompactedSubset(cand, orig *coldSegRef) bool {
+	if cand == nil || orig == nil || cand == orig {
+		return false
+	}
+	if cand.blockEpoch <= orig.blockEpoch {
+		return false
+	}
+	if orig.consumedIdx >= orig.totalItems {
+		return false
+	}
+	origLive := orig.totalItems - orig.consumedIdx
+	if cand.totalItems == 0 || cand.totalItems > origLive {
+		return false
+	}
+	if cand.minAtMS < orig.minAtMS || cand.maxAtMS > orig.maxAtMS {
+		return false
+	}
+	if cand.minGroupTS < orig.minGroupTS || cand.maxGroupTS > orig.maxGroupTS {
+		return false
+	}
+	if cand.minEnqueueLSN < orig.minEnqueueLSN || cand.maxEnqueueLSN > orig.maxEnqueueLSN {
+		return false
+	}
+	return true
+}
+
+func coldItemEqual(a, b *ColdItem) bool {
+	return a.ItemIDHash == b.ItemIDHash &&
+		a.GroupID == b.GroupID &&
+		a.PointerHash == b.PointerHash &&
+		a.AtMS == b.AtMS &&
+		a.EnqueueLSN == b.EnqueueLSN &&
+		a.LastMutLSN == b.LastMutLSN &&
+		a.Flags == b.Flags &&
+		a.Attempt == b.Attempt &&
+		a.ScavengeCount == b.ScavengeCount &&
+		a.ProvisionalExpiries == b.ProvisionalExpiries &&
+		bytes.Equal(a.ItemID, b.ItemID) &&
+		bytes.Equal(a.ConstraintKeys, b.ConstraintKeys) &&
+		bytes.Equal(a.Payload, b.Payload)
+}
+
+func coldItemsSubsequence(sub, full []ColdItem) bool {
+	if len(sub) == 0 || len(sub) > len(full) {
+		return false
+	}
+	j := 0
+	for i := 0; i < len(full) && j < len(sub); i++ {
+		if coldItemEqual(&sub[j], &full[i]) {
+			j++
+		}
+	}
+	return j == len(sub)
+}
+
+// dedupFastForwardedWheelSegsLocked deduplicates fast-forwarded 0x12 wheel
+// blocks against higher-BlockEpoch defrag replacements already residing in
+// their destination wheel bucket. On disk, a fast-forwarded 0x12 block still
+// carries its original source bucket and SeqNum on Page 0, so the pre-checkpoint
+// dedupRecoveredSegsLocked pass could not pair it with a post-checkpoint defrag
+// replacement written directly into the destination bucket.
+func (s *ODirectFIFOWheelStore) dedupFastForwardedWheelSegsLocked(fastForwarded []*coldSegRef) error {
+	if len(fastForwarded) == 0 {
+		return nil
+	}
+	var allLosers []*coldSegRef
+	loserSet := make(map[*coldSegRef]struct{})
+	addLoser := func(seg *coldSegRef) {
+		if _, exists := loserSet[seg]; !exists {
+			loserSet[seg] = struct{}{}
+			allLosers = append(allLosers, seg)
+		}
+	}
+
+	for _, orig := range fastForwarded {
+		if s.closed {
+			return ErrStoreClosed
+		}
+		if orig == nil || !orig.live {
+			continue
+		}
+		if _, isLoser := loserSet[orig]; isLoser {
+			continue
+		}
+		wb := s.wheel[wheelBucketKey{vshard: orig.vshard, level: orig.wheelLevel, bucketTimeSec: orig.bucketTimeSec}]
+		if wb == nil || len(wb.segs) <= 1 {
+			continue
+		}
+		origInCut := s.checkpointCutIncludesSegLocked(orig)
+		var cands []*coldSegRef
+		for _, cand := range wb.segs {
+			if cand == nil || cand == orig || !cand.live {
+				continue
+			}
+			if _, isLoser := loserSet[cand]; isLoser {
+				continue
+			}
+			// Two segments both present in the winning checkpoint's LiveBlockCuts
+			// existed concurrently at that checkpoint and are never defrag duplicates.
+			if origInCut && s.checkpointCutIncludesSegLocked(cand) {
+				continue
+			}
+			if segIsCompactedSubset(cand, orig) {
+				cands = append(cands, cand)
+			}
+		}
+		if len(cands) == 0 {
+			continue
+		}
+		origItems, nRead, err := s.readDiskSegmentItems(orig.blockID, orig.blockEpoch, orig.blockType, orig.slotIdx, orig.usedPages)
+		s.bytesRead += nRead
+		if err != nil {
+			return fmt.Errorf("coldqueue: read fast-forwarded wheel block %d for dedup: %w", orig.blockID, err)
+		}
+		var origLive []ColdItem
+		if int(orig.consumedIdx) < len(origItems) {
+			origLive = origItems[orig.consumedIdx:]
+		}
+		if len(origLive) == 0 {
+			continue
+		}
+
+		winner := orig
+		for _, cand := range cands {
+			if s.closed {
+				return ErrStoreClosed
+			}
+			candItems, cnRead, err := s.readDiskSegmentItems(cand.blockID, cand.blockEpoch, cand.blockType, cand.slotIdx, cand.usedPages)
+			s.bytesRead += cnRead
+			if err != nil {
+				return fmt.Errorf("coldqueue: read candidate wheel segment block %d for dedup: %w", cand.blockID, err)
+			}
+			if !coldItemsSubsequence(candItems, origLive) {
+				continue
+			}
+			if s.keepRecoveredSegCandLocked(cand, winner) {
+				addLoser(winner)
+				winner = cand
+			} else {
+				addLoser(cand)
+			}
+		}
+	}
+
+	for _, loser := range allLosers {
+		if s.closed {
+			return ErrStoreClosed
+		}
+		s.retireSegImmediateLocked(loser)
+	}
+	return nil
 }
 
 func (s *ODirectFIFOWheelStore) applyRecoveredRetiredSlotsLocked(ckpt CheckpointData) {
@@ -1269,6 +1425,7 @@ func (s *ODirectFIFOWheelStore) applyRecoveredRetiredSlotsLocked(ckpt Checkpoint
 
 func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(vshard VShardID, ckpt CheckpointData) error {
 	// 1. Apply WheelFastForwards (relocate 0x12 blocks without touching Page 0).
+	var fastForwarded []*coldSegRef
 	for _, ff := range ckpt.WheelFastForwards {
 		meta, ok := s.blocks[ff.BlockID]
 		if !ok || meta.BlockType != BlockTypeWheelBucket || meta.BlockEpoch != ff.BlockEpoch || meta.Seg == nil || !meta.Seg.live {
@@ -1286,6 +1443,7 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(vshard VShardID, 
 			if seg.blockEpoch > dstWB.maxSegEpoch {
 				dstWB.maxSegEpoch = seg.blockEpoch
 			}
+			fastForwarded = append(fastForwarded, seg)
 		}
 		s.wheelFastFwds[ff.BlockID] = ff
 	}
@@ -1307,7 +1465,8 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(vshard VShardID, 
 			}
 			if seg.blockID == wpo.BlockID &&
 				seg.slotIdx == wpo.SlotIdx &&
-				(wpo.BlockEpoch == 0 || seg.blockEpoch == wpo.BlockEpoch) {
+				wpo.BlockEpoch != 0 &&
+				seg.blockEpoch == wpo.BlockEpoch {
 				matchedSeg = seg
 				break
 			}
@@ -1331,6 +1490,12 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(vshard VShardID, 
 				s.clampBlockLiveItemsLocked(meta)
 			}
 		}
+	}
+
+	// 2b. Deduplicate fast-forwarded 0x12 wheel blocks against any higher-epoch
+	//     defrag replacements now sharing their destination wheel bucket.
+	if err := s.dedupFastForwardedWheelSegsLocked(fastForwarded); err != nil {
+		return err
 	}
 
 	// Precompute recovered data-block epoch bounds per vshard so obsolete

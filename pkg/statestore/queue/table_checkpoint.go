@@ -340,7 +340,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 			snap.UnscrubbedDropLSN = curDrop
 		}
 	}
-	if err := t.LastColdIdxError(); err != nil {
+	if err := t.lastColdIdxFatalError(); err != nil {
 		return coldqueue.CheckpointData{}, false, err
 	}
 	if t.cold != nil && applied > 0 {
@@ -350,11 +350,14 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	}
 	if t.coldIdx != nil {
 		if err := t.coldIdx.RecordCommittedEpoch(cutEpoch); err != nil {
-			t.recordColdIdxErr(err)
+			t.recordColdIdxRetryErr(err)
 			return coldqueue.CheckpointData{}, false, err
 		}
 		if err := t.coldIdx.Flush(ctx); err != nil {
 			return coldqueue.CheckpointData{}, false, err
+		}
+		if !t.hasPendingIdxDeletes.Load() {
+			t.lastColdIdxRetryErr.Store(nil)
 		}
 	}
 
@@ -458,7 +461,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		r = next
 	}
 	t.lastApplyErr.Store(nil)
-	t.lastColdIdxErr.Store(nil)
+	t.lastColdIdxFatalErr.Store(nil)
+	t.lastColdIdxRetryErr.Store(nil)
+	clear(t.stormPromotedInFlight)
 	t.hasEverSpilled.Store(false)
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
