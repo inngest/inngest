@@ -124,6 +124,9 @@ const (
 
 	// Growable RunIndex budget sentinels (appended for wire compatibility).
 	WireErrIndexBudgetSoftLimit
+
+	// KV per-shard concurrent bulk read shedding sentinel (appended for wire compatibility).
+	WireErrKVBulkReadLimit
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -143,6 +146,16 @@ type wireWrappedError struct {
 
 func (e *wireWrappedError) Error() string { return e.msg }
 func (e *wireWrappedError) Unwrap() error { return e.sentinel }
+
+// wireMultiWrappedError preserves both the exact remote message and errors.Is
+// matching against multiple canonical sentinel errors.
+type wireMultiWrappedError struct {
+	sentinels []error
+	msg       string
+}
+
+func (e *wireMultiWrappedError) Error() string   { return e.msg }
+func (e *wireMultiWrappedError) Unwrap() []error { return e.sentinels }
 
 // EncodeWireError converts err into a structured WireError that preserves
 // typed cluster routing errors and canonical domain sentinels.
@@ -193,6 +206,8 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrDuplicateItem, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrIdempotentItem):
 		return WireError{Code: WireErrIdempotentItem, Msg: err.Error()}
+	case errors.Is(err, ErrKVBulkReadLimit):
+		return WireError{Code: WireErrKVBulkReadLimit, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrLimitExceeded):
 		return WireError{Code: WireErrLimitExceeded, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrAggregateExceeded):
@@ -408,6 +423,15 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(kvstore.ErrOverlayFull, we.Msg)
 	case WireErrKVInvalidKey:
 		return wrapSentinel(kvstore.ErrInvalidKey, we.Msg)
+	case WireErrKVBulkReadLimit:
+		msg := we.Msg
+		if msg == "" {
+			msg = ErrKVBulkReadLimit.Error()
+		}
+		return &wireMultiWrappedError{
+			sentinels: []error{ErrKVBulkReadLimit, statestore.ErrLimitExceeded},
+			msg:       msg,
+		}
 	default:
 		if we.Msg == "" {
 			return errors.New("cluster: remote error")

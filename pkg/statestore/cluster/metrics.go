@@ -276,6 +276,7 @@ const (
 	statusTooLarge
 	statusInvalidArg
 	statusTimeout
+	statusBulkUpgrade
 	statusError
 	statusCount
 )
@@ -292,6 +293,7 @@ var statusNames = [statusCount]string{
 	statusTooLarge:      "too_large",
 	statusInvalidArg:    "invalid_arg",
 	statusTimeout:       "timeout",
+	statusBulkUpgrade:   "bulk_upgrade",
 	statusError:         "error",
 }
 
@@ -352,7 +354,8 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 		return statusLimitExceeded, rejIndexBudgetSoftLimit, true
 	case errors.Is(err, engine.ErrOutOfMemory):
 		return statusLimitExceeded, rejSlabOOM, true
-	case errors.Is(err, statestore.ErrLimitExceeded),
+	case errors.Is(err, ErrKVBulkReadLimit),
+		errors.Is(err, statestore.ErrLimitExceeded),
 		errors.Is(err, statestore.ErrAggregateExceeded),
 		errors.Is(err, kvstore.ErrFull):
 		return statusLimitExceeded, rejLimitExceeded, true
@@ -377,6 +380,11 @@ func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejec
 	case errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, context.Canceled):
 		return statusTimeout, rejTimeout, true
+	case errors.Is(err, tcp.ErrFrameTooLarge):
+		// Control-lane probes for values exceeding MaxSmallFrameBytes short-circuit
+		// with tcp.ErrFrameTooLarge so the client upgrades to the bulk lane; this
+		// is expected protocol behavior, not an RPC error or rejection.
+		return statusBulkUpgrade, 0, false
 	default:
 		return statusError, 0, false
 	}

@@ -1072,6 +1072,22 @@ func TestClassifyRPCErrorRunRejections(t *testing.T) {
 			wantName:   "limit_exceeded",
 			wantIsRej:  true,
 		},
+		{
+			name:       "kv_bulk_read_limit_bare",
+			err:        ErrKVBulkReadLimit,
+			wantStatus: statusLimitExceeded,
+			wantRej:    rejLimitExceeded,
+			wantName:   "limit_exceeded",
+			wantIsRej:  true,
+		},
+		{
+			name:       "kv_bulk_read_limit_wrapped",
+			err:        errors.Join(ErrKVBulkReadLimit, statestore.ErrLimitExceeded),
+			wantStatus: statusLimitExceeded,
+			wantRej:    rejLimitExceeded,
+			wantName:   "limit_exceeded",
+			wantIsRej:  true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1084,5 +1100,113 @@ func TestClassifyRPCErrorRunRejections(t *testing.T) {
 				t.Fatalf("rejectionReasonNames[%v] = %q, want %q", rej, got, tc.wantName)
 			}
 		})
+	}
+
+	t.Run("frame_too_large_bulk_upgrade", func(t *testing.T) {
+		st, rej, isRej := classifyRPCError(tcp.ErrFrameTooLarge)
+		if st != statusBulkUpgrade || rej != 0 || isRej {
+			t.Fatalf("classifyRPCError(tcp.ErrFrameTooLarge) = (%v, %v, %v), want (%v, 0, false)",
+				st, rej, isRej, statusBulkUpgrade)
+		}
+		if got := statusNames[st]; got != "bulk_upgrade" {
+			t.Fatalf("statusNames[%v] = %q, want %q", st, got, "bulk_upgrade")
+		}
+	})
+}
+
+func TestNodeMetricsKVGetBulkUpgradeClassification(t *testing.T) {
+	c := newMetricsTCPCluster(t, 0, 0, 1, 16<<20)
+	ctx := context.Background()
+
+	// Write a value larger than MaxSmallFrameBytes (256 KiB) so Client.KVGet
+	// probes the control lane, gets tcp.ErrFrameTooLarge, and upgrades to bulk.
+	largeKey := makeTestTenantKey(kvstore.KindValue, "tenant-bulk-metric", "ns1", "big-val")
+	largePayload := bytes.Repeat([]byte("B"), 512<<10)
+	if _, err := c.client.KVSet(ctx, kvstore.SetReq{
+		Key:   largeKey,
+		Value: largePayload,
+		TTL:   time.Hour,
+	}); err != nil {
+		t.Fatalf("KVSet(large): %v", err)
+	}
+
+	for _, n := range c.nodes {
+		n.FlushMetrics(ctx, true)
+	}
+	beforeBulkUpgrade, _ := clusterMetricValue(t, "inngest_statestore_ops_total", map[string]string{
+		"op":         "kv_get",
+		"status":     "bulk_upgrade",
+		"shard_kind": "kv",
+	})
+	beforeKVGetOK, _ := clusterMetricValue(t, "inngest_statestore_ops_total", map[string]string{
+		"op":         "kv_get",
+		"status":     "ok",
+		"shard_kind": "kv",
+	})
+	beforeKVGetErr, _ := clusterMetricValue(t, "inngest_statestore_ops_total", map[string]string{
+		"op":         "kv_get",
+		"status":     "error",
+		"shard_kind": "kv",
+	})
+	beforeKVRejections, _ := clusterMetricValue(t, "inngest_statestore_rejections_total", map[string]string{
+		"shard_kind": "kv",
+	})
+	beforeBulkFallbackRetries, _ := clusterMetricValue(t, "inngest_statestore_client_retries_total", map[string]string{
+		"op":     "kv_get",
+		"reason": "bulk_fallback",
+	})
+
+	_, got, err := c.client.KVGet(ctx, largeKey)
+	if err != nil {
+		t.Fatalf("KVGet(large): %v", err)
+	}
+	if !bytes.Equal(got, largePayload) {
+		t.Fatalf("KVGet(large) payload mismatch: len=%d want=%d", len(got), len(largePayload))
+	}
+
+	for _, n := range c.nodes {
+		n.FlushMetrics(ctx, true)
+	}
+
+	gotBulkUpgrade, _ := clusterMetricValue(t, "inngest_statestore_ops_total", map[string]string{
+		"op":         "kv_get",
+		"status":     "bulk_upgrade",
+		"shard_kind": "kv",
+	})
+	if gotBulkUpgrade != beforeBulkUpgrade+1 {
+		t.Fatalf("kv_get status=bulk_upgrade = %d, want %d", gotBulkUpgrade, beforeBulkUpgrade+1)
+	}
+
+	gotKVGetOK, _ := clusterMetricValue(t, "inngest_statestore_ops_total", map[string]string{
+		"op":         "kv_get",
+		"status":     "ok",
+		"shard_kind": "kv",
+	})
+	if gotKVGetOK != beforeKVGetOK+1 {
+		t.Fatalf("kv_get status=ok = %d, want %d", gotKVGetOK, beforeKVGetOK+1)
+	}
+
+	gotKVGetErr, _ := clusterMetricValue(t, "inngest_statestore_ops_total", map[string]string{
+		"op":         "kv_get",
+		"status":     "error",
+		"shard_kind": "kv",
+	})
+	if gotKVGetErr != beforeKVGetErr {
+		t.Fatalf("kv_get status=error incremented from %d to %d on expected bulk upgrade", beforeKVGetErr, gotKVGetErr)
+	}
+
+	gotKVRejections, _ := clusterMetricValue(t, "inngest_statestore_rejections_total", map[string]string{
+		"shard_kind": "kv",
+	})
+	if gotKVRejections != beforeKVRejections {
+		t.Fatalf("kv rejections_total incremented from %d to %d on expected bulk upgrade", beforeKVRejections, gotKVRejections)
+	}
+
+	gotBulkFallbackRetries, _ := clusterMetricValue(t, "inngest_statestore_client_retries_total", map[string]string{
+		"op":     "kv_get",
+		"reason": "bulk_fallback",
+	})
+	if gotBulkFallbackRetries != beforeBulkFallbackRetries+1 {
+		t.Fatalf("kv_get bulk_fallback retries = %d, want %d", gotBulkFallbackRetries, beforeBulkFallbackRetries+1)
 	}
 }

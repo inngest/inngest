@@ -12,8 +12,9 @@ import (
 // callKV routes a KV shard RPC via Table.RouteKVKey, refreshing the routing
 // table when no KV shard is mapped and returning ErrShardNotFound when the
 // cluster has no KV shards configured. It also retries transient
-// kvstore.ErrOverlayFull responses with backoff because overlay rejection
-// happens before WAL staging and leaves no side effects.
+// kvstore.ErrOverlayFull and ErrKVBulkReadLimit responses with backoff because
+// both rejections happen before WAL staging or read execution and leave no side
+// effects.
 func (c *Client) callKV(
 	ctx context.Context,
 	k kvstore.Key,
@@ -33,7 +34,7 @@ func (c *Client) callKV(
 		}
 		var (
 			routeMissing bool
-			overlayFull  bool
+			retryReason  string
 		)
 		route := func(tbl *Table) (ShardRow, bool) {
 			sr, ok := tbl.RouteKVKey(k)
@@ -42,7 +43,18 @@ func (c *Client) callKV(
 		}
 		wrappedDecodeErr := func(respBytes []byte) (error, error) {
 			wErr, decErr := decodeErr(respBytes)
-			overlayFull = decErr == nil && errors.Is(wErr, kvstore.ErrOverlayFull)
+			if decErr == nil {
+				switch {
+				case errors.Is(wErr, kvstore.ErrOverlayFull):
+					retryReason = "overlay_full"
+				case errors.Is(wErr, ErrKVBulkReadLimit):
+					retryReason = "kv_bulk_read_limit"
+				default:
+					retryReason = ""
+				}
+			} else {
+				retryReason = ""
+			}
 			return wErr, decErr
 		}
 		_, err := c.routeAndCallWithPolicy(ctx, route, msgID, buildPayload, forceBulk, idempotent, wrappedDecodeErr)
@@ -52,10 +64,10 @@ func (c *Client) callKV(
 			}
 			return err
 		}
-		if !overlayFull || attempt == c.maxRetries {
+		if retryReason == "" || attempt == c.maxRetries {
 			return nil
 		}
-		recordClientRetry(ctx, msgID, "overlay_full")
+		recordClientRetry(ctx, msgID, retryReason)
 		if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 			return sleepErr
 		}

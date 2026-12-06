@@ -61,6 +61,12 @@ const (
 	defaultKVMaxConcurrentBulkReadsPerShard = 32
 )
 
+// ErrKVBulkReadLimit is returned when a KV shard's per-shard concurrent bulk
+// read semaphore is saturated. Excess reads are shed without blocking so one
+// stalled shard cannot exhaust node-wide bulk transport slots; callers and
+// clients may safely retry with backoff.
+var ErrKVBulkReadLimit = errors.New("cluster: kv concurrent bulk read limit exceeded")
+
 // ValidateKVMemTableBytes verifies that memTableBytes is either 0 (use default)
 // or within [MinKVMemTableBytes, MaxKVMemTableBytes].
 func ValidateKVMemTableBytes(memTableBytes int) error {
@@ -833,8 +839,8 @@ func acquireKVBulkReadSem(ctx context.Context, ms *mountedShard) (func(), error)
 	case ms.kvBulkReadSem <- struct{}{}:
 		return func() { <-ms.kvBulkReadSem }, nil
 	default:
-		return nil, fmt.Errorf("cluster: kv shard %d concurrent bulk read limit (%d) exceeded: %w",
-			ms.shardID, cap(ms.kvBulkReadSem), statestore.ErrLimitExceeded)
+		return nil, fmt.Errorf("cluster: kv shard %d concurrent bulk read limit (%d) exceeded: %w: %w",
+			ms.shardID, cap(ms.kvBulkReadSem), ErrKVBulkReadLimit, statestore.ErrLimitExceeded)
 	}
 }
 
