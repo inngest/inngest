@@ -11,6 +11,7 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/jonboulle/clockwork"
+	"github.com/oklog/ulid/v2"
 )
 
 const (
@@ -27,14 +28,17 @@ const (
 	// pointer priority override is configured.
 	DefaultPriorityWeight uint16 = 100
 
-	defaultClaimBatchSize            = 16
-	defaultClaimPollTimeout          = 100 * time.Millisecond
-	defaultProvisionalLeaseTTL       = stqueue.DefaultProvisionalLeaseTTL
-	defaultClusterClaimWorkParkSlice = stqueue.MaxClaimWorkParkSlice
-	defaultClusterClosedRetryBackoff = 50 * time.Millisecond
-	defaultReadySelectorTopN         = stqueue.DefaultReadySelectorTopN
-	defaultReadySelectorScopeCap     = stqueue.DefaultReadySelectorScopeCap
-	defaultMaintenanceInterval       = 50 * time.Millisecond
+	defaultClaimBatchSize              = 16
+	defaultClaimPollTimeout            = 100 * time.Millisecond
+	defaultProvisionalLeaseTTL         = stqueue.DefaultProvisionalLeaseTTL
+	defaultClusterClaimWorkParkSlice   = stqueue.MaxClaimWorkParkSlice
+	defaultClusterClosedRetryBackoff   = 50 * time.Millisecond
+	defaultClusterShardRefreshInterval = time.Second
+	defaultReadySelectorTopN           = stqueue.DefaultReadySelectorTopN
+	defaultReadySelectorScopeCap       = stqueue.DefaultReadySelectorScopeCap
+	defaultMaintenanceInterval         = 50 * time.Millisecond
+	defaultSingletonReconcileGrace     = 30 * time.Second
+	defaultSingletonReconcileInterval  = 15 * time.Second
 )
 
 // PriorityWeightFunc optionally computes an enqueue-time scheduling weight
@@ -109,8 +113,12 @@ type options struct {
 	clientID              string
 	shardID               uint32
 	vshard                coldqueue.VShardID
-	walDelay              time.Duration
-	tableOptions          *stqueue.TableOptions
+	walDelay                      time.Duration
+	tableOptions                  *stqueue.TableOptions
+	singletonReconcileGrace       time.Duration
+	singletonReconcileInterval    time.Duration
+	singletonReconcileIntervalSet bool
+	singletonRunStateChecker      func(ctx context.Context, runID ulid.ULID) (finishedOrAbsent bool, err error)
 }
 
 func defaultOptions() options {
@@ -125,9 +133,11 @@ func defaultOptions() options {
 		leaseTTL:              queue.QueueLeaseDuration,
 		readySelectorTopN:     defaultReadySelectorTopN,
 		readySelectorScopeCap: defaultReadySelectorScopeCap,
-		maintenanceInterval:   defaultMaintenanceInterval,
-		shardID:               1,
-		vshard:                1,
+		maintenanceInterval:        defaultMaintenanceInterval,
+		singletonReconcileGrace:    defaultSingletonReconcileGrace,
+		singletonReconcileInterval: defaultSingletonReconcileInterval,
+		shardID:                    1,
+		vshard:                     1,
 	}
 }
 
@@ -167,6 +177,12 @@ func applyOptions(opts []Option) options {
 	}
 	if o.maintenanceInterval <= 0 {
 		o.maintenanceInterval = defaultMaintenanceInterval
+	}
+	if o.singletonReconcileGrace <= 0 {
+		o.singletonReconcileGrace = defaultSingletonReconcileGrace
+	}
+	if !o.singletonReconcileIntervalSet && o.singletonReconcileInterval <= 0 {
+		o.singletonReconcileInterval = defaultSingletonReconcileInterval
 	}
 	if o.clientID == "" {
 		o.clientID = o.name
@@ -358,6 +374,37 @@ func WithWALDelay(d time.Duration) Option {
 		if d > 0 {
 			o.walDelay = d
 		}
+	}
+}
+
+// WithSingletonReconcileGrace sets the minimum elapsed time between Pass 1 and
+// Pass 2 of Shard.ReconcileSingletons before an empty singleton lock is
+// released. Defaults to 30s (longer than failover/staged-commit windows).
+func WithSingletonReconcileGrace(d time.Duration) Option {
+	return func(o *options) {
+		if d > 0 {
+			o.singletonReconcileGrace = d
+		}
+	}
+}
+
+// WithSingletonReconcileInterval sets the background cadence for automatic
+// Shard.ReconcileSingletons passes when KVBackend implements KVListBackend.
+// Defaults to 15s; pass <= 0 to disable the background loop.
+func WithSingletonReconcileInterval(d time.Duration) Option {
+	return func(o *options) {
+		o.singletonReconcileInterval = d
+		o.singletonReconcileIntervalSet = true
+	}
+}
+
+// WithSingletonRunStateChecker configures the external run state store check
+// consulted alongside OutstandingJobCount by Shard.ReconcileSingletons.
+// Returning (true, nil) means the run is finished or absent; (false, nil) means
+// the run is still active; any non-nil error fails closed and keeps the lock.
+func WithSingletonRunStateChecker(fn func(ctx context.Context, runID ulid.ULID) (finishedOrAbsent bool, err error)) Option {
+	return func(o *options) {
+		o.singletonRunStateChecker = fn
 	}
 }
 

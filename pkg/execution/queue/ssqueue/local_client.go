@@ -57,6 +57,12 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 	}
 
 	hub := stqueue.NewReadyHub(o.clock, o.readySelectorTopN, o.readySelectorScopeCap)
+	opened := false
+	defer func() {
+		if !opened {
+			hub.Close()
+		}
+	}()
 	lb := &LocalBackend{
 		clk:    o.clock,
 		opts:   o,
@@ -123,6 +129,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 			SyncIO: true,
 		})
 		if err != nil {
+			_ = coord.Close()
 			_ = w.Close()
 			return nil, fmt.Errorf("ssqueue: open coldqueue: %w", err)
 		}
@@ -131,6 +138,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 		})
 		if err != nil {
 			_ = cold.Close()
+			_ = coord.Close()
 			_ = w.Close()
 			return nil, fmt.Errorf("ssqueue: open cold index: %w", err)
 		}
@@ -162,6 +170,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 		if err != nil {
 			_ = coldIdx.Close()
 			_ = cold.Close()
+			_ = coord.Close()
 			_ = w.Close()
 			return nil, fmt.Errorf("ssqueue: open statestore shard: %w", err)
 		}
@@ -180,6 +189,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 	lb.wg.Add(1)
 	go lb.maintenanceLoop()
 
+	opened = true
 	return lb, nil
 }
 
@@ -534,6 +544,9 @@ func (b *LocalBackend) Close() error {
 		}
 		if b.cold != nil {
 			recordErr(b.cold.Close())
+		}
+		if b.walCoord != nil {
+			recordErr(b.walCoord.Close())
 		}
 		if b.wal != nil {
 			recordErr(b.wal.Close())

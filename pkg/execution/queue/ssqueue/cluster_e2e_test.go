@@ -430,8 +430,6 @@ func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = lb.Close() })
 
-		var gotGetReq stqueue.GetItemReq
-		var getCalls atomic.Int32
 		hook := &d11HookQueueClient{
 			QueueClient: lb,
 			enqueueFn: func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
@@ -440,26 +438,34 @@ func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
 				require.NoError(t, enqErr)
 				return stqueue.EnqueueResp{}, stqueue.ErrMutationOutcomeUnknown
 			},
-			getItemFn: func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
-				getCalls.Add(1)
-				gotGetReq = req
-				return lb.GetItem(ctx, req)
-			},
 		}
 		kv := ssqueue.NewMemKV(clk)
-		sh, err := ssqueue.NewCluster(hook, kv, ssqueue.WithClock(clk))
+		sh, err := ssqueue.NewCluster(hook, kv,
+			ssqueue.WithClock(clk),
+			ssqueue.WithSingletonReconcileGrace(30*time.Second),
+			ssqueue.WithSingletonReconcileInterval(0),
+		)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
 		runID := ulid.Make()
 		_, err = sh.EnqueueItem(ctx, mkSingletonItem("sgl-committed", "lock-committed", runID), clk.Now(), queue.EnqueueOpts{})
 		require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
-		require.Equal(t, int32(1), getCalls.Load(), "must re-read item on ErrMutationOutcomeUnknown")
-		require.NotNil(t, gotGetReq.Pointer, "GetItem re-read must carry Pointer hint")
-		require.Equal(t, [16]byte(fnID), gotGetReq.GroupScope, "GetItem re-read must carry GroupScope hint")
 
-		// Singleton lock MUST remain held for runID.
+		// Singleton lock MUST remain held for runID (no inline rollback, and reconciler sees active job).
 		held, err := sh.SingletonGetRunID(ctx, scope, "lock-committed")
+		require.NoError(t, err)
+		require.NotNil(t, held)
+		require.Equal(t, runID, *held)
+
+		rel, err := sh.ReconcileSingletons(ctx)
+		require.NoError(t, err)
+		require.Zero(t, rel)
+		clk.Advance(time.Minute)
+		rel, err = sh.ReconcileSingletons(ctx)
+		require.NoError(t, err)
+		require.Zero(t, rel)
+		held, err = sh.SingletonGetRunID(ctx, scope, "lock-committed")
 		require.NoError(t, err)
 		require.NotNil(t, held)
 		require.Equal(t, runID, *held)
@@ -493,7 +499,7 @@ func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
 		require.Equal(t, runID, *held)
 	})
 
-	t.Run("confirmed_absent_rolls_back_singleton", func(t *testing.T) {
+	t.Run("confirmed_absent_released_by_reconciler_not_inline", func(t *testing.T) {
 		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = lb.Close() })
@@ -505,7 +511,12 @@ func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
 				return stqueue.EnqueueResp{}, stqueue.ErrMutationOutcomeUnknown
 			},
 		}
-		sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk), ssqueue.WithClock(clk))
+		const grace = 30 * time.Second
+		sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk),
+			ssqueue.WithClock(clk),
+			ssqueue.WithSingletonReconcileGrace(grace),
+			ssqueue.WithSingletonReconcileInterval(0),
+		)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
@@ -513,10 +524,24 @@ func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
 		_, err = sh.EnqueueItem(ctx, mkSingletonItem("sgl-absent", "lock-absent", runID), clk.Now(), queue.EnqueueOpts{})
 		require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
 
-		// Confirmed ErrNotFound -> singleton MUST be rolled back.
+		// Option 1: NEVER roll back inline on ErrMutationOutcomeUnknown; keep lock held
+		// until ReconcileSingletons completes Pass 1 + reconcileGrace + Pass 2.
 		held, err := sh.SingletonGetRunID(ctx, scope, "lock-absent")
 		require.NoError(t, err)
-		require.Nil(t, held, "confirmed absent item must roll back singleton lock")
+		require.NotNil(t, held)
+		require.Equal(t, runID, *held)
+
+		rel, err := sh.ReconcileSingletons(ctx)
+		require.NoError(t, err)
+		require.Zero(t, rel)
+		clk.Advance(grace)
+		rel, err = sh.ReconcileSingletons(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, rel)
+
+		held, err = sh.SingletonGetRunID(ctx, scope, "lock-absent")
+		require.NoError(t, err)
+		require.Nil(t, held, "ReconcileSingletons must release orphaned singleton lock after grace")
 	})
 }
 
@@ -737,9 +762,9 @@ func TestD11_PeekPointerTruncatedPaginationAndGroupScopeHints(t *testing.T) {
 		require.Equal(t, zeroScope, mutateReqs[0].GroupScope, "system scope without partitionID must never use raw FunctionID")
 		require.Equal(t, ssqueue.SystemScopeID("debounce-sys"), mutateReqs[len(mutateReqs)-1].GroupScope, "RemoveQueueItem on system scope must use SystemScopeID(partitionID)")
 		require.Len(t, groupReqs, 1)
-		require.Equal(t, [16]byte(fnID), groupReqs[0].GroupScope)
+		require.Equal(t, zeroScope, groupReqs[0].GroupScope, "per-run ItemsByRunID must always fan-out (zero GroupScope) so system-queue items on other shards are never missed")
 		require.Len(t, cancelReqs, 1)
-		require.Equal(t, [16]byte(fnID), cancelReqs[0].GroupScope)
+		require.Equal(t, zeroScope, cancelReqs[0].GroupScope, "per-run CancelGroup must always fan-out (zero GroupScope) so system-queue items on other shards are never missed")
 
 		// 2. With bucketFn overriding L4: scope-only calls must pass zero GroupScope
 		//    (safe fan-out / scatter-gather) while item-based Lease passes bucketFn's L4.

@@ -1,6 +1,7 @@
 package ssqueue
 
 import (
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -60,9 +62,16 @@ type Shard struct {
 	ownerID  [16]byte
 	claimSeq atomic.Uint64
 
-	ewmaMu sync.RWMutex
-	ewma   map[uuid.UUID]int64
+	ewmaMu   sync.RWMutex
+	ewma     map[uuid.UUID]int64
+	ewmaRing []uuid.UUID
+	ewmaHead int
+
+	reconcileCancel context.CancelFunc
+	reconcileWG     sync.WaitGroup
 }
+
+const maxEWMAEntries = 16384
 
 var (
 	_ queue.QueueShard               = (*Shard)(nil)
@@ -131,7 +140,7 @@ func NewCluster(qClient QueueClient, kvBackend KVBackend, opts ...Option) (*Shar
 func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 	var ownerID [16]byte
 	_, _ = crand.Read(ownerID[:])
-	return &Shard{
+	s := &Shard{
 		opts:    o,
 		qopts:   queue.NewQueueOptions(o.queueOpts...),
 		clock:   o.clock,
@@ -140,11 +149,34 @@ func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 		ownerID: ownerID,
 		ewma:    make(map[uuid.UUID]int64),
 	}
+	if _, hasList := kv.(KVListBackend); hasList && o.singletonReconcileInterval > 0 {
+		recCtx, recCancel := context.WithCancel(context.Background())
+		s.reconcileCancel = recCancel
+		s.reconcileWG.Add(1)
+		go func(interval time.Duration) {
+			defer s.reconcileWG.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-recCtx.Done():
+					return
+				case <-ticker.C:
+					_, _ = s.ReconcileSingletons(recCtx)
+				}
+			}
+		}(o.singletonReconcileInterval)
+	}
+	return s
 }
 
 // Close shuts down background maintenance loops and releases owned storage
 // resources.
 func (s *Shard) Close() error {
+	if s.reconcileCancel != nil {
+		s.reconcileCancel()
+		s.reconcileWG.Wait()
+	}
 	var firstErr error
 	if s.ownsCli && s.client != nil {
 		if err := s.client.Close(); err != nil && firstErr == nil {
@@ -208,10 +240,67 @@ func (s *Shard) PauseFunction(ctx context.Context, scope queue.Scope) error {
 	if scope.FunctionID == uuid.Nil {
 		return stqueue.ErrInvalidArg
 	}
-	return s.client.PauseScope(ctx, stqueue.PauseScopeReq{
-		Level:   stqueue.ScopeLevelL4,
-		ScopeID: scope.FunctionID,
-	})
+	if s.opts.bucketFn == nil {
+		return s.client.PauseScope(ctx, stqueue.PauseScopeReq{
+			Level:   stqueue.ScopeLevelL4,
+			ScopeID: scope.FunctionID,
+		})
+	}
+	l4s, err := s.functionL4Scopes(ctx, scope)
+	if err != nil {
+		return err
+	}
+	for _, l4 := range l4s {
+		if err := s.client.PauseScope(ctx, stqueue.PauseScopeReq{
+			Level:   stqueue.ScopeLevelL4,
+			ScopeID: l4,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syntheticItemForScope(scope queue.Scope, partitionID string) queue.QueueItem {
+	var synthetic queue.QueueItem
+	synthetic.WorkspaceID = scope.EnvID
+	synthetic.FunctionID = scope.FunctionID
+	synthetic.Data.WorkspaceID = scope.EnvID
+	synthetic.Data.Identifier.AccountID = scope.AccountID
+	synthetic.Data.Identifier.WorkspaceID = scope.EnvID
+	synthetic.Data.Identifier.WorkflowID = scope.FunctionID
+	if scope.IsSystem && partitionID != "" {
+		qn := partitionID
+		synthetic.QueueName = &qn
+		synthetic.Data.QueueName = &qn
+	}
+	return synthetic
+}
+
+func (s *Shard) functionL4Scopes(ctx context.Context, scope queue.Scope) ([][16]byte, error) {
+	var zero [16]byte
+	seen := make(map[[16]byte]struct{}, 2)
+	add := func(id [16]byte) {
+		if id != zero {
+			seen[id] = struct{}{}
+		}
+	}
+	add([16]byte(scope.FunctionID))
+	probe, _ := s.pointerKeyForItem(ctx, syntheticItemForScope(scope, ""))
+	add(probe.Scope.L4)
+
+	ptrs, err := s.pointersForPartition(ctx, scope, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, ptr := range ptrs {
+		add(ptr.Scope.L4)
+	}
+	out := make([][16]byte, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // ScopeStats returns exact per-scope queue counts across Hot, L0, Cold, and InProg.
@@ -312,25 +401,90 @@ func (s *Shard) CancelItem(ctx context.Context, itemID string) error {
 }
 
 // CancelGroup cancels all live items belonging to runID and installs a lazy
-// tombstone for cold skipping. When scope is provided, its L4 scope is used as
-// an authoritative cluster routing hint (unless bucketFn is configured or scope
-// is an unnamed system scope).
-func (s *Shard) CancelGroup(ctx context.Context, runID ulid.ULID, scope ...queue.Scope) error {
-	req := stqueue.CancelGroupReq{GroupID: runID}
-	if len(scope) > 0 {
-		req.GroupScope = s.groupScopeForScope(scope[0], "")
-	}
-	return s.client.CancelGroup(ctx, req)
+// tombstone for cold skipping. Always fans out across all queue shards
+// (GroupScope: zero) because a single run can have both regular function items
+// and system-queue items (e.g. job-promote) on different shards.
+func (s *Shard) CancelGroup(ctx context.Context, runID ulid.ULID, _ ...queue.Scope) error {
+	return s.client.CancelGroup(ctx, stqueue.CancelGroupReq{GroupID: runID})
 }
 
 // BulkCancel cancels all items under fnID whose RunID ULID timestamp falls in
 // [startAt, endAt] inclusive.
 func (s *Shard) BulkCancel(ctx context.Context, fnID uuid.UUID, startAt, endAt time.Time) error {
-	return s.client.BulkCancel(ctx, stqueue.BulkCancelReq{
-		GroupScope: fnID,
-		StartMS:    startAt.UnixMilli(),
-		EndMS:      endAt.UnixMilli(),
-	})
+	startMS := startAt.UnixMilli()
+	endMS := endAt.UnixMilli()
+	if endMS < startMS {
+		return stqueue.ErrInvalidArg
+	}
+	if s.opts.bucketFn == nil {
+		return s.client.BulkCancel(ctx, stqueue.BulkCancelReq{
+			GroupScope: fnID,
+			StartMS:    startMS,
+			EndMS:      endMS,
+		})
+	}
+
+	// Custom bucketFn can remap Scope.L4 arbitrarily (including sharing one L4
+	// across multiple functions). Fan out across all queue shards via level-0
+	// ListPointers and filter items strictly by FunctionID and RunID timestamp
+	// so remapped pointers are never missed and sibling functions sharing a
+	// custom L4 are never falsely canceled.
+	var zero [16]byte
+	summaries, err := s.client.ListPointers(ctx, stqueue.ScopePath{}, 0)
+	if err != nil {
+		return err
+	}
+	canceledGroups := make(map[[16]byte]struct{})
+	for _, sum := range summaries {
+		if sum.HotCount+sum.L0Count+sum.ColdCount == 0 {
+			continue
+		}
+		var iterErr error
+		if err := s.forEachPointerStoredItem(ctx, sum.Pointer, 0, 0, func(si stqueue.StoredItem) bool {
+			qi, derr := DecodeStoredItem(si)
+			if derr != nil {
+				iterErr = derr
+				return false
+			}
+			if qi.FunctionID != fnID {
+				return true
+			}
+			gid := si.GroupID
+			if gid == zero {
+				gid = [16]byte(qi.Data.Identifier.RunID)
+			}
+			ts := int64(ulid.ULID(gid).Time())
+			if ts < startMS || ts > endMS {
+				return true
+			}
+			if gid != zero {
+				if _, already := canceledGroups[gid]; already {
+					return true
+				}
+				if cerr := s.client.CancelGroup(ctx, stqueue.CancelGroupReq{GroupID: gid}); cerr != nil {
+					iterErr = cerr
+					return false
+				}
+				canceledGroups[gid] = struct{}{}
+			} else {
+				if merr := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+					ItemIDHash: si.ItemIDHash,
+					GroupScope: sum.Pointer.Scope.L4,
+					Delete:     true,
+				}); merr != nil && !errors.Is(merr, stqueue.ErrNotFound) {
+					iterErr = merr
+					return false
+				}
+			}
+			return true
+		}); err != nil {
+			return err
+		}
+		if iterErr != nil {
+			return iterErr
+		}
+	}
+	return nil
 }
 
 // PromoteDue immediately promotes due timer-wheel items on embedded shards.
@@ -446,10 +600,13 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 	}
 
 	// Acquire singleton lock if requested.
-	var acquiredSingleton bool
+	var (
+		acquiredSingleton     bool
+		singletonAcquiredAtMS int64
+	)
 	if singleton != nil && singleton.Key != "" {
 		var err error
-		acquiredSingleton, err = s.acquireSingleton(ctx, singleton.Key, i.Data.Identifier.RunID)
+		acquiredSingleton, singletonAcquiredAtMS, err = s.acquireSingleton(ctx, singleton.Key, i.Data.Identifier.RunID)
 		if err != nil {
 			return i, err
 		}
@@ -458,7 +615,7 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 	payload, err := EncodeQueueItem(i)
 	if err != nil {
 		if acquiredSingleton {
-			s.rollbackSingleton(ctx, singleton.Key, i.Data.Identifier.RunID)
+			s.rollbackSingleton(ctx, singleton.Key, i.Data.Identifier.RunID, singletonAcquiredAtMS)
 		}
 		return i, err
 	}
@@ -496,28 +653,20 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 
 	resp, err := s.client.Enqueue(ctx, enqReq)
 	if err != nil {
-		if acquiredSingleton {
-			shouldRollback := true
+		if acquiredSingleton && isDeterministicPreCommitEnqueueErr(err) {
+			// Strict Rule 1 (N3 Option 1): Roll back sgl:lock:<key> inline ONLY on
+			// deterministic pre-commit allowlisted errors. When the outcome is in
+			// doubt (ErrMutationOutcomeUnknown, TCP EOF, DeadlineExceeded, etc.),
+			// a staged record may still commit on a promoted follower — keep
+			// sgl:lock:<key> held (tracked in sgl:active) so ONLY the level-triggered
+			// reconciler releases it after two agreeing passes separated by reconcileGrace.
 			checkCtx := ctx
 			var cancelCheck context.CancelFunc
-			if checkCtx.Err() != nil {
-				checkCtx, cancelCheck = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if checkCtx == nil || checkCtx.Err() != nil {
+				checkCtx, cancelCheck = freshCheckCtx(ctx)
 				defer cancelCheck()
 			}
-			if isMutationOutcomeUnknown(err) {
-				// Mutation outcome is ambiguous: re-read the item first and
-				// only roll back the singleton lock if confirmed absent (D11).
-				ptrHint := ptr
-				_, getErr := s.client.GetItem(checkCtx, stqueue.GetItemReq{
-					ItemIDHash: ItemIDHash(i.ID),
-					Pointer:    &ptrHint,
-					GroupScope: ptr.Scope.L4,
-				})
-				shouldRollback = errors.Is(getErr, stqueue.ErrNotFound)
-			}
-			if shouldRollback {
-				s.rollbackSingleton(checkCtx, singleton.Key, i.Data.Identifier.RunID)
-			}
+			s.rollbackSingleton(checkCtx, singleton.Key, i.Data.Identifier.RunID, singletonAcquiredAtMS)
 		}
 		if errors.Is(err, stqueue.ErrDuplicateItem) {
 			var zero [16]byte
@@ -575,14 +724,21 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 
 	// Claim batches on ptr until targetHash is matched, keeping bystanders
 	// temporarily leased so subsequent iterations advance past them, then
-	// always returning all bystanders without parking.
-	lookaheadMS := int64(0)
+	// always returning all bystanders without parking. Always include a
+	// generous minimum lookahead margin so forward executor clock skew relative
+	// to the primary clock never collapses lookaheadMS to 0 and spuriously
+	// misses an item that is due (or slightly future) on the primary.
+	const minLeaseLookaheadMS = int64(60_000)
+	lookaheadMS := minLeaseLookaheadMS
 	atMS := stored.AtMS
 	if atMS == 0 {
 		atMS = item.AtMS
 	}
-	if atMS > s.clock.NowMS() {
-		lookaheadMS = atMS - s.clock.NowMS() + 1000
+	nowMS := s.clock.NowMS()
+	if atMS > nowMS {
+		if delta := atMS - nowMS + minLeaseLookaheadMS; delta > lookaheadMS {
+			lookaheadMS = delta
+		}
 	}
 
 	var matched *stqueue.ClaimedItem
@@ -651,11 +807,35 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 		if errors.Is(err, stqueue.ErrNotFound) || errors.Is(err, stqueue.ErrCanceled) {
 			return nil, queue.ErrQueueItemNotFound
 		}
+		// Ambiguous / transport error: ConfirmLease may have committed with the
+		// long leaseDuration. Best-effort unclaim matched without parking so the
+		// confirmed lease is not left orphaned.
+		unclaimCtx, cancelUnclaim := freshCheckCtx(ctx)
+		s.unclaimItemsBestEffort(unclaimCtx, ptr, []stqueue.AckLeaseReq{{
+			ItemIDHash: matched.ItemIDHash,
+			LeaseToken: matched.LeaseToken,
+			ClientID:   s.opts.ClientID(),
+		}}, 0, 0)
+		cancelUnclaim()
 		return nil, err
 	}
 
 	leaseID := EncodeLeaseID(confirmedExpiryMS, ptr.Slot(), matched.LeaseToken)
 	return &leaseID, nil
+}
+
+func isDeterministicPreCommitEnqueueErr(err error) bool {
+	if isMutationOutcomeUnknown(err) {
+		return false
+	}
+	return errors.Is(err, stqueue.ErrDuplicateItem) ||
+		errors.Is(err, stqueue.ErrIdempotentDuplicate) ||
+		errors.Is(err, stqueue.ErrInvalidArg) ||
+		errors.Is(err, stqueue.ErrOverlayFull) ||
+		errors.Is(err, stqueue.ErrArenaFull) ||
+		errors.Is(err, cluster.ErrNotPrimary) ||
+		errors.Is(err, cluster.ErrWrongShard) ||
+		errors.Is(err, cluster.ErrShardNotFound)
 }
 
 func isMutationOutcomeUnknown(err error) bool {
@@ -895,9 +1075,8 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 
 	var leaseToken uint64
 	if i.LeaseID != nil {
-		if o.MatchItemLease && !i.IsLeased(s.clock.Now()) {
-			return queue.ErrQueueItemLeaseMismatch
-		}
+		// Never short-circuit on executor-clock IsLeased(s.clock.Now()): let
+		// AckLease validate (itemHash, leaseToken) authoritatively on the primary.
 		_, _, leaseToken = DecodeLeaseID(*i.LeaseID)
 		if leaseToken == 0 && o.MatchItemLease {
 			return queue.ErrQueueItemLeaseMismatch
@@ -918,16 +1097,32 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 		})
 		if errors.Is(err, stqueue.ErrInvalidLease) {
 			if o.MatchItemLease {
+				// If a prior AckLease committed and dropped its reply, this retry
+				// hits ErrInvalidLease because the item is already deleted. Still
+				// release the singleton lock if the item is gone and no run jobs remain.
+				if _, getErr := s.client.GetItem(ctx, stqueue.GetItemReq{
+					ItemIDHash: itemHash,
+					GroupScope: s.groupScopeForItem(ctx, i),
+				}); errors.Is(getErr, stqueue.ErrNotFound) {
+					s.maybeReleaseSingletonForRun(ctx, queue.ScopeFromQueueItem(i), i.Data.Identifier.RunID)
+				}
 				return queue.ErrQueueItemLeaseMismatch
 			}
 			// Fall back to unleased deletion if the item is still live unleased.
+			// UnleasedOnly ensures a stale worker never deletes an item that
+			// another worker has re-leased after lease expiry/scavenge.
 			merr := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 				ItemIDHash:       itemHash,
 				GroupScope:       s.groupScopeForItem(ctx, i),
 				Delete:           true,
+				UnleasedOnly:     true,
 				IdempotencyTTLMS: seenTTLMS,
 			})
+			if errors.Is(merr, stqueue.ErrItemLeased) {
+				return queue.ErrQueueItemLeaseMismatch
+			}
 			if errors.Is(merr, stqueue.ErrNotFound) {
+				s.maybeReleaseSingletonForRun(ctx, queue.ScopeFromQueueItem(i), i.Data.Identifier.RunID)
 				return queue.ErrQueueItemNotFound
 			}
 			if merr != nil {
@@ -999,15 +1194,35 @@ func (s *Shard) UnpauseFunction(ctx context.Context, scope queue.Scope) error {
 	if scope.FunctionID == uuid.Nil {
 		return stqueue.ErrInvalidArg
 	}
-	if err := s.client.UnpauseScope(ctx, stqueue.PauseScopeReq{
-		Level:   stqueue.ScopeLevelL4,
-		ScopeID: scope.FunctionID,
-	}); err != nil {
+	if s.opts.bucketFn == nil {
+		if err := s.client.UnpauseScope(ctx, stqueue.PauseScopeReq{
+			Level:   stqueue.ScopeLevelL4,
+			ScopeID: scope.FunctionID,
+		}); err != nil {
+			return err
+		}
+		return s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
+			GroupScope: scope.FunctionID,
+		})
+	}
+	l4s, err := s.functionL4Scopes(ctx, scope)
+	if err != nil {
 		return err
 	}
-	return s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
-		GroupScope: scope.FunctionID,
-	})
+	for _, l4 := range l4s {
+		if err := s.client.UnpauseScope(ctx, stqueue.PauseScopeReq{
+			Level:   stqueue.ScopeLevelL4,
+			ScopeID: l4,
+		}); err != nil {
+			return err
+		}
+		if err := s.client.WakeGroup(ctx, stqueue.WakeGroupReq{
+			GroupScope: l4,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Shard) PartitionLease(_ context.Context, _ *queue.QueuePartition, duration time.Duration, _ ...queue.PartitionLeaseOpt) (*ulid.ULID, error) {
@@ -1043,10 +1258,12 @@ func (s *Shard) PartitionRequeue(ctx context.Context, p *queue.QueuePartition, a
 		return err
 	}
 	for _, ptr := range ptrs {
-		_ = s.client.ParkBucket(ctx, stqueue.ParkBucketReq{
+		if err := s.client.ParkBucket(ctx, stqueue.ParkBucketReq{
 			Pointer:  ptr,
 			WakeAtMS: at.UnixMilli(),
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1083,15 +1300,118 @@ func (s *Shard) pointersForPartition(ctx context.Context, scope queue.Scope, par
 	if level == 0 {
 		return nil, nil
 	}
-	summaries, err := s.client.ListPointers(ctx, sp, level)
+	if s.opts.bucketFn == nil {
+		summaries, err := s.client.ListPointers(ctx, sp, level)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]stqueue.PointerKey, 0, len(summaries))
+		for _, sum := range summaries {
+			out = append(out, sum.Pointer)
+		}
+		return out, nil
+	}
+
+	// Custom bucketFn can remap Scope.L4 (and potentially ancestor scope fields).
+	// Probe a synthetic item to determine the narrowest safe fan-out scope
+	// (L2 / L1 / 0) instead of routing solely to ScopeLevelL4 = fnID.
+	probe, _ := s.pointerKeyForItem(ctx, syntheticItemForScope(scope, partitionID))
+	var listSP stqueue.ScopePath
+	var listLevel uint8
+	if scope.EnvID != uuid.Nil && probe.Scope.L2 == [16]byte(scope.EnvID) {
+		listSP = stqueue.ScopePath{L1: scope.AccountID, L2: scope.EnvID}
+		listLevel = stqueue.ScopeLevelL2
+	} else if scope.AccountID != uuid.Nil && probe.Scope.L1 == [16]byte(scope.AccountID) {
+		listSP = stqueue.ScopePath{L1: scope.AccountID}
+		listLevel = stqueue.ScopeLevelL1
+	} else {
+		listLevel = 0
+	}
+
+	summaries, err := s.client.ListPointers(ctx, listSP, listLevel)
 	if err != nil {
 		return nil, err
 	}
+	if scope.FunctionID == uuid.Nil && partitionID == "" {
+		out := make([]stqueue.PointerKey, 0, len(summaries))
+		for _, sum := range summaries {
+			out = append(out, sum.Pointer)
+		}
+		return out, nil
+	}
+
+	var zero [16]byte
 	out := make([]stqueue.PointerKey, 0, len(summaries))
 	for _, sum := range summaries {
-		out = append(out, sum.Pointer)
+		if sp.L4 != zero && sum.Pointer.Scope.L4 == sp.L4 {
+			out = append(out, sum.Pointer)
+			continue
+		}
+		if sum.HotCount+sum.L0Count+sum.ColdCount == 0 {
+			if probe.Scope.L4 != zero && sum.Pointer.Scope.L4 == probe.Scope.L4 {
+				out = append(out, sum.Pointer)
+			}
+			continue
+		}
+		matched := false
+		var decErr error
+		if err := s.forEachPointerStoredItemWithBatch(ctx, sum.Pointer, 0, 0, 16, func(si stqueue.StoredItem) bool {
+			qi, derr := DecodeStoredItem(si)
+			if derr != nil {
+				decErr = derr
+				return false
+			}
+			if itemMatchesPartition(ctx, *qi, scope, partitionID) {
+				matched = true
+				return false
+			}
+			return true
+		}); err != nil {
+			return nil, err
+		}
+		if decErr != nil {
+			return nil, decErr
+		}
+		if matched {
+			out = append(out, sum.Pointer)
+		}
 	}
 	return out, nil
+}
+
+func itemMatchesPartition(ctx context.Context, qi queue.QueueItem, scope queue.Scope, partitionID string) bool {
+	if qi.QueueName == nil && qi.Data.QueueName != nil {
+		qi.QueueName = qi.Data.QueueName
+	}
+	if partitionID != "" {
+		part := queue.ItemPartition(ctx, qi)
+		if part.Queue() != partitionID {
+			return false
+		}
+		if !scope.IsSystem && scope.FunctionID != uuid.Nil && qi.FunctionID != scope.FunctionID {
+			return false
+		}
+		return true
+	}
+	if scope.IsSystem {
+		if queueNameForItem(qi) == "" {
+			return false
+		}
+		if scope.FunctionID != uuid.Nil && qi.FunctionID != scope.FunctionID {
+			return false
+		}
+		return true
+	}
+	if scope.FunctionID != uuid.Nil {
+		return qi.FunctionID == scope.FunctionID && queueNameForItem(qi) == ""
+	}
+	if scope.EnvID != uuid.Nil {
+		return qi.WorkspaceID == scope.EnvID || qi.Data.Identifier.WorkspaceID == scope.EnvID
+	}
+	if scope.AccountID != uuid.Nil {
+		return qi.Data.Identifier.AccountID == scope.AccountID
+	}
+	return true
 }
 
 // -----------------------------------------------------------------------------
@@ -1110,6 +1430,9 @@ func (s *Shard) LoadQueueItem(ctx context.Context, itemID string) (*queue.QueueI
 }
 
 func (s *Shard) ItemExists(ctx context.Context, scope queue.Scope, jobID string) (bool, error) {
+	// groupScopeForScope returns zero when scope.IsSystem is true (without a
+	// queue name, e.g. cron checks) or when bucketFn != nil, avoiding a
+	// guaranteed-wrong 1st hop before scatter-gather.
 	_, err := s.client.GetItem(ctx, stqueue.GetItemReq{
 		ItemIDHash: ItemIDHash(jobID),
 		GroupScope: s.groupScopeForScope(scope, ""),
@@ -1123,10 +1446,11 @@ func (s *Shard) ItemExists(ctx context.Context, scope queue.Scope, jobID string)
 	return true, nil
 }
 
-func (s *Shard) OutstandingJobCount(ctx context.Context, scope queue.Scope, runID ulid.ULID) (int, error) {
+func (s *Shard) OutstandingJobCount(ctx context.Context, _ queue.Scope, runID ulid.ULID) (int, error) {
+	// Always fan out across all queue shards (GroupScope: zero) so system-queue
+	// items (e.g. job-promote) belonging to runID on other shards are never missed.
 	resp, err := s.client.ItemsByGroup(ctx, stqueue.ItemsByGroupReq{
-		GroupID:    runID,
-		GroupScope: s.groupScopeForScope(scope, ""),
+		GroupID: runID,
 	})
 	if err != nil {
 		return 0, err
@@ -1134,10 +1458,11 @@ func (s *Shard) OutstandingJobCount(ctx context.Context, scope queue.Scope, runI
 	return len(resp.Items), nil
 }
 
-func (s *Shard) ItemsByRunID(ctx context.Context, scope queue.Scope, runID ulid.ULID) ([]*queue.QueueItem, error) {
+func (s *Shard) ItemsByRunID(ctx context.Context, _ queue.Scope, runID ulid.ULID) ([]*queue.QueueItem, error) {
+	// Always fan out across all queue shards (GroupScope: zero) so system-queue
+	// items belonging to runID on other shards are included alongside regular items.
 	resp, err := s.client.ItemsByGroup(ctx, stqueue.ItemsByGroupReq{
-		GroupID:    runID,
-		GroupScope: s.groupScopeForScope(scope, ""),
+		GroupID: runID,
 	})
 	if err != nil {
 		return nil, err
@@ -1279,32 +1604,51 @@ func (s *Shard) StatusCount(ctx context.Context, scope queue.Scope, status strin
 }
 
 func (s *Shard) PartitionSize(ctx context.Context, scope queue.Scope, partitionID string, until time.Time) (int64, error) {
-	sp, level := scopeForPartitionID(scope, partitionID)
-	if level == 0 {
-		return 0, nil
-	}
-	st, err := s.client.ScopeStats(ctx, sp, level)
-	if err != nil {
-		return 0, err
-	}
-	if until.IsZero() {
-		return st.ReadyCount + st.FutureCount + st.ColdCount, nil
-	}
-	if until.UnixMilli() >= s.clock.NowMS() && st.FutureCount == 0 && st.ColdCount == 0 {
-		return st.ReadyCount, nil
+	if s.opts.bucketFn == nil {
+		sp, level := scopeForPartitionID(scope, partitionID)
+		if level == 0 {
+			return 0, nil
+		}
+		st, err := s.client.ScopeStats(ctx, sp, level)
+		if err != nil {
+			return 0, err
+		}
+		if until.IsZero() {
+			return st.ReadyCount + st.FutureCount + st.ColdCount, nil
+		}
+		if until.UnixMilli() >= s.clock.NowMS() && st.FutureCount == 0 && st.ColdCount == 0 {
+			return st.ReadyCount, nil
+		}
 	}
 	ptrs, err := s.pointersForPartition(ctx, scope, partitionID)
 	if err != nil {
 		return 0, err
 	}
-	untilMS := until.UnixMilli()
+	var untilMS int64
+	if !until.IsZero() {
+		untilMS = until.UnixMilli()
+	}
 	var count int64
 	for _, ptr := range ptrs {
-		if err := s.forEachPointerStoredItem(ctx, ptr, 0, untilMS, func(_ stqueue.StoredItem) bool {
+		var decErr error
+		if err := s.forEachPointerStoredItem(ctx, ptr, 0, untilMS, func(si stqueue.StoredItem) bool {
+			if s.opts.bucketFn != nil {
+				qi, derr := DecodeStoredItem(si)
+				if derr != nil {
+					decErr = derr
+					return false
+				}
+				if !itemMatchesPartition(ctx, *qi, scope, partitionID) {
+					return true
+				}
+			}
 			count++
 			return true
 		}); err != nil {
 			return 0, err
+		}
+		if decErr != nil {
+			return 0, decErr
 		}
 	}
 	return count, nil
@@ -1336,6 +1680,19 @@ func (s *Shard) PartitionByID(ctx context.Context, scope queue.Scope, partitionI
 		if paused {
 			res.Paused = true
 		}
+		if !res.Paused && s.opts.bucketFn != nil {
+			probe, _ := s.pointerKeyForItem(ctx, syntheticItemForScope(scope, partitionID))
+			var zero [16]byte
+			if probe.Scope.L4 != zero && probe.Scope.L4 != sp.L4 {
+				paused, err := s.client.IsScopePaused(ctx, stqueue.ScopeLevelL4, probe.Scope.L4)
+				if err != nil {
+					return nil, err
+				}
+				if paused {
+					res.Paused = true
+				}
+			}
+		}
 	}
 	if !res.Paused && scope.EnvID != uuid.Nil {
 		paused, err := s.client.IsScopePaused(ctx, stqueue.ScopeLevelL2, scope.EnvID)
@@ -1358,7 +1715,11 @@ func (s *Shard) PartitionByID(ctx context.Context, scope queue.Scope, partitionI
 	if !res.Paused && s.qopts != nil && s.qopts.PartitionPausedGetter != nil && scope.FunctionID != uuid.Nil {
 		res.Paused = s.qopts.PartitionPausedGetter(ctx, scope.FunctionID).Paused
 	}
-	if locked, err := s.IsMigrationLocked(ctx, scope); err == nil && locked != nil && locked.After(now) {
+	locked, err := s.IsMigrationLocked(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	if locked != nil && locked.After(now) {
 		res.Migrate = true
 	}
 
@@ -1418,6 +1779,9 @@ func (s *Shard) peekPartitionItems(ctx context.Context, scope queue.Scope, parti
 				decErr = derr
 				return false
 			}
+			if s.opts.bucketFn != nil && !itemMatchesPartition(ctx, *qi, scope, partitionID) {
+				return true
+			}
 			seen[si.ItemIDHash] = struct{}{}
 			out = append(out, qi)
 			ptrCount++
@@ -1442,9 +1806,9 @@ func (s *Shard) peekPartitionItems(ctx context.Context, scope queue.Scope, parti
 }
 
 // forEachPointerStoredItem paginates through every stored item on ptr within
-// [fromMS, untilMS] using PeekPointer cursors, without truncating at
-// AbsoluteQueuePeekMax or at <32 MiB wire response caps (D11/D12), and with
-// O(tie-count) memory for boundary deduplication.
+// [fromMS, untilMS] using PeekPointer keyset cursors (AfterAtMS, AfterItemIDHash),
+// without truncating at AbsoluteQueuePeekMax or at <32 MiB wire response caps
+// (D11/D12), and with O(1) cursor state even across large tied-timestamp runs.
 func (s *Shard) forEachPointerStoredItem(
 	ctx context.Context,
 	ptr stqueue.PointerKey,
@@ -1465,97 +1829,55 @@ func (s *Shard) forEachPointerStoredItemWithBatch(
 		batchLimit = int(queue.AbsoluteQueuePeekMax)
 	}
 	curFromMS := fromMS
-	curLimit := batchLimit
-
-	var tieAtMS int64
-	hasTieAt := false
-	tieSeen := make(map[stqueue.ItemKey]struct{})
+	hasAfterCursor := false
+	var afterAtMS int64
+	var afterItemIDHash stqueue.ItemKey
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		resp, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
-			Pointer:  ptr,
-			FromMS:   curFromMS,
-			UntilMS:  untilMS,
-			MaxItems: curLimit,
+			Pointer:         ptr,
+			FromMS:          curFromMS,
+			UntilMS:         untilMS,
+			MaxItems:        batchLimit,
+			HasAfterCursor:  hasAfterCursor,
+			AfterAtMS:       afterAtMS,
+			AfterItemIDHash: afterItemIDHash,
 		})
 		if err != nil {
 			return err
 		}
 		raw := resp.Items
-		yieldedNew := 0
-		for _, si := range raw {
-			if hasTieAt && si.AtMS == tieAtMS {
-				if _, dup := tieSeen[si.ItemIDHash]; dup {
-					continue
-				}
-			}
-			yieldedNew++
-			if !yield(si) {
-				return nil
-			}
-		}
 		if len(raw) == 0 {
 			// Guard against infinite loop if a backend ever reports Truncated
 			// with an empty item slice.
 			return nil
 		}
-		if !resp.Truncated && len(raw) < curLimit {
+		for _, si := range raw {
+			if hasAfterCursor {
+				if si.AtMS < afterAtMS || (si.AtMS == afterAtMS && bytes.Compare(si.ItemIDHash[:], afterItemIDHash[:]) <= 0) {
+					continue
+				}
+			}
+			if !yield(si) {
+				return nil
+			}
+		}
+		if !resp.Truncated && len(raw) < batchLimit {
 			return nil
 		}
 
-		lastAtMS := raw[len(raw)-1].AtMS
-		firstAtMS := raw[0].AtMS
-		if resp.Truncated && yieldedNew == 0 {
-			// Every returned item on this wire-truncated page was already seen
-			// (e.g. a single timestamp exceeds the wire response ceiling).
-			// Advance strictly past lastAtMS to make forward progress instead
-			// of spinning on the same page.
-			if untilMS > 0 && lastAtMS >= untilMS {
-				return nil
-			}
-			if lastAtMS == (1<<63 - 1) {
-				return nil
-			}
-			curFromMS = lastAtMS + 1
-			curLimit = batchLimit
-			hasTieAt = false
-			clear(tieSeen)
-			continue
+		last := raw[len(raw)-1]
+		if hasAfterCursor && (last.AtMS < afterAtMS || (last.AtMS == afterAtMS && bytes.Compare(last.ItemIDHash[:], afterItemIDHash[:]) <= 0)) {
+			// Guard against non-advancing cursor from a misbehaving backend.
+			return nil
 		}
-
-		if hasTieAt && lastAtMS == tieAtMS {
-			for _, si := range raw {
-				if si.AtMS == lastAtMS {
-					tieSeen[si.ItemIDHash] = struct{}{}
-				}
-			}
-		} else {
-			clear(tieSeen)
-			tieAtMS = lastAtMS
-			hasTieAt = true
-			for _, si := range raw {
-				if si.AtMS == lastAtMS {
-					tieSeen[si.ItemIDHash] = struct{}{}
-				}
-			}
-		}
-
-		if lastAtMS > curFromMS && firstAtMS < lastAtMS {
-			curFromMS = lastAtMS
-			curLimit = batchLimit
-		} else {
-			if lastAtMS > curFromMS {
-				curFromMS = lastAtMS
-			}
-			if !resp.Truncated || len(raw) >= curLimit {
-				if curLimit < (1 << 28) {
-					curLimit *= 2
-				}
-			}
-		}
+		hasAfterCursor = true
+		afterAtMS = last.AtMS
+		afterItemIDHash = last.ItemIDHash
+		curFromMS = last.AtMS
 	}
 }
 
@@ -1582,6 +1904,9 @@ func (s *Shard) ItemsByPartition(ctx context.Context, scope queue.Scope, partiti
 				if derr != nil {
 					stopped = true
 					return false
+				}
+				if s.opts.bucketFn != nil && !itemMatchesPartition(ctx, *qi, scope, partitionID) {
+					return true
 				}
 				if !yield(qi) {
 					stopped = true
@@ -1713,6 +2038,15 @@ func (s *Shard) SetPeekEWMA(_ context.Context, fnID *uuid.UUID, val int64) error
 	}
 	s.ewmaMu.Lock()
 	defer s.ewmaMu.Unlock()
+	if _, exists := s.ewma[*fnID]; !exists {
+		if len(s.ewmaRing) < maxEWMAEntries {
+			s.ewmaRing = append(s.ewmaRing, *fnID)
+		} else {
+			delete(s.ewma, s.ewmaRing[s.ewmaHead])
+			s.ewmaRing[s.ewmaHead] = *fnID
+			s.ewmaHead = (s.ewmaHead + 1) % maxEWMAEntries
+		}
+	}
 	s.ewma[*fnID] = val
 	return nil
 }

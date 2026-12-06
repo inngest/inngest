@@ -248,6 +248,19 @@ func TestScannerClusterPerShardLoopsAndSharedSemaphore(t *testing.T) {
 		}
 	}
 
+	itemByHash := make(map[stqueue.ItemKey]struct {
+		sid uint32
+		ci  stqueue.ClaimedItem
+	}, len(shardIDs)*itemsPerShard)
+	for sid, list := range pendingByShard {
+		for _, ci := range list {
+			itemByHash[ci.ItemIDHash] = struct {
+				sid uint32
+				ci  stqueue.ClaimedItem
+			}{sid: sid, ci: ci}
+		}
+	}
+
 	fakeCli := &fakeClusterQueueClient{
 		shardIDsFn: func() []uint32 {
 			// Return empty on first call to also verify startup retry before table sync.
@@ -273,24 +286,39 @@ func TestScannerClusterPerShardLoopsAndSharedSemaphore(t *testing.T) {
 				return ssqueue.ClaimWorkResp{}, ctx.Err()
 			}
 
-			mu.Lock()
-			avail := pendingByShard[req.ShardID]
-			if len(avail) == 0 {
+			// Poll briefly when a shard has no pending items yet, because excess
+			// provisionally claimed items from sibling shards may be unclaimed back.
+			for {
+				mu.Lock()
+				avail := pendingByShard[req.ShardID]
+				if len(avail) > 0 {
+					n := min(len(avail), req.MaxItems)
+					batch := append([]stqueue.ClaimedItem(nil), avail[:n]...)
+					pendingByShard[req.ShardID] = avail[n:]
+					ptr := ptrByShard[req.ShardID]
+					mu.Unlock()
+					return ssqueue.ClaimWorkResp{
+						Pointer: ptr,
+						Items:   batch,
+					}, nil
+				}
 				mu.Unlock()
-				// Park cleanly until ctx cancel.
-				<-ctx.Done()
-				return ssqueue.ClaimWorkResp{}, ctx.Err()
+				select {
+				case <-ctx.Done():
+					return ssqueue.ClaimWorkResp{}, ctx.Err()
+				case <-time.After(5 * time.Millisecond):
+				}
 			}
-			n := min(len(avail), req.MaxItems)
-			batch := append([]stqueue.ClaimedItem(nil), avail[:n]...)
-			pendingByShard[req.ShardID] = avail[n:]
-			ptr := ptrByShard[req.ShardID]
-			mu.Unlock()
-
-			return ssqueue.ClaimWorkResp{
-				Pointer: ptr,
-				Items:   batch,
-			}, nil
+		},
+		unclaimAndParkFn: func(ctx context.Context, req stqueue.UnclaimAndParkReq) error {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, ack := range req.Items {
+				if orig, ok := itemByHash[ack.ItemIDHash]; ok {
+					pendingByShard[orig.sid] = append(pendingByShard[orig.sid], orig.ci)
+				}
+			}
+			return nil
 		},
 		confirmLeaseFn: func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
 			confirmCalls.Add(1)
