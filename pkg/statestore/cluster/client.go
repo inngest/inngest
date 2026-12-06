@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -26,6 +28,8 @@ const (
 
 var (
 	_ statestore.Store = (*Client)(nil)
+
+	clientOwnerFallbackSeq atomic.Uint64
 )
 
 // ClientConfig configures a State Store cluster Client.
@@ -68,6 +72,9 @@ type Client struct {
 
 	leaderMu   sync.RWMutex
 	leaderAddr string
+
+	claimWorkSeq   atomic.Uint64
+	defaultOwnerID [16]byte
 }
 
 // NewClient constructs a cluster Client backed by cfg.Transport and either
@@ -81,13 +88,20 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	cfg = cfg.withDefaults()
 
+	var defaultOwnerID [16]byte
+	if _, err := rand.Read(defaultOwnerID[:]); err != nil || defaultOwnerID == ([16]byte{}) {
+		binary.LittleEndian.PutUint64(defaultOwnerID[0:8], uint64(cfg.Clock.NowMS()))
+		binary.LittleEndian.PutUint64(defaultOwnerID[8:16], clientOwnerFallbackSeq.Add(1))
+	}
+
 	c := &Client{
-		transport:    cfg.Transport,
-		coord:        cfg.Coordinator,
-		seeds:        slices.Clone(cfg.Seeds),
-		clock:        cfg.Clock,
-		maxRetries:   cfg.MaxRetries,
-		retryBackoff: cfg.RetryBackoff,
+		transport:      cfg.Transport,
+		coord:          cfg.Coordinator,
+		seeds:          slices.Clone(cfg.Seeds),
+		clock:          cfg.Clock,
+		maxRetries:     cfg.MaxRetries,
+		retryBackoff:   cfg.RetryBackoff,
+		defaultOwnerID: defaultOwnerID,
 	}
 
 	if cfg.Coordinator != nil {

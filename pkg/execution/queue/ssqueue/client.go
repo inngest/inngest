@@ -61,8 +61,10 @@ type ClaimWorkReq struct {
 	LeaseTTLMS  int64
 	Provisional bool
 	OwnerID     [16]byte
+	Seq         uint64
 	ClientID    string
 	Timeout     time.Duration
+	ShardID     uint32
 }
 
 // ClaimWorkResp is returned by ClaimWork. Items is empty when Timeout elapses
@@ -115,6 +117,13 @@ type QueueClient interface {
 	ReadyPointers() []stqueue.ReadyEvent
 	MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error
 	Close() error
+}
+
+// ClusterQueueClient is optionally implemented by cluster-backed QueueClient
+// implementations so Scanner runs one ClaimWork loop per queue shard and uses
+// cluster-mode provisional claiming and backoff semantics.
+type ClusterQueueClient interface {
+	QueueShardIDs() []uint32
 }
 
 // QueueBackend is an alias for QueueClient for readability when wiring storage

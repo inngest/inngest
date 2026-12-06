@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
+	"github.com/inngest/inngest/pkg/util"
 )
 
 // QueueScannerRoles implements queue.QueueScannerRoleProvider.
@@ -62,6 +64,19 @@ func (s *Shard) Run(ctx context.Context, rt queue.QueueScannerRuntime) error {
 		qopts = qp.Options()
 	}
 
+	if clusterClient, isCluster := s.client.(ClusterQueueClient); isCluster {
+		return s.runClusterScanner(ctx, rt, qp, hasQP, qopts, clusterClient)
+	}
+	return s.runLocalScanner(ctx, rt, qp, hasQP, qopts)
+}
+
+func (s *Shard) runLocalScanner(
+	ctx context.Context,
+	rt queue.QueueScannerRuntime,
+	qp queue.QueueProcessor,
+	hasQP bool,
+	qopts *queue.QueueOptions,
+) error {
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -96,6 +111,7 @@ func (s *Shard) Run(ctx context.Context, rt queue.QueueScannerRuntime) error {
 			LeaseTTLMS:  claimTTLMS,
 			Provisional: useProvisional,
 			OwnerID:     s.ownerID,
+			Seq:         s.claimSeq.Add(1),
 			ClientID:    s.opts.clientID,
 			Timeout:     s.opts.claimPollTimeout,
 		})
@@ -113,8 +129,172 @@ func (s *Shard) Run(ctx context.Context, rt queue.QueueScannerRuntime) error {
 			continue
 		}
 
-		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, resp)
+		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, resp, false, 0)
 	}
+}
+
+func (s *Shard) runClusterScanner(
+	ctx context.Context,
+	rt queue.QueueScannerRuntime,
+	qp queue.QueueProcessor,
+	hasQP bool,
+	qopts *queue.QueueOptions,
+	clusterClient ClusterQueueClient,
+) error {
+	var shardIDs []uint32
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		shardIDs = uniqueShardIDs(clusterClient.QueueShardIDs())
+		if len(shardIDs) > 0 {
+			break
+		}
+		if err := sleepWithContext(ctx, defaultClusterClosedRetryBackoff); err != nil {
+			return nil
+		}
+	}
+
+	// Cap each shard's greedy pre-reservation to a fair share of the shared
+	// WorkerSemaphore when total capacity is tight so one parked shard cannot
+	// monopolize all worker slots and starve sibling shards.
+	perShardMax := s.opts.claimBatchSize
+	if perShardMax < 1 {
+		perShardMax = 1
+	}
+	if rt.WorkerSemaphore != nil && len(shardIDs) > 1 {
+		totalCap := rt.WorkerSemaphore.Count() + rt.WorkerSemaphore.Available()
+		if totalCap > 0 {
+			fairShare := int(totalCap / int64(len(shardIDs)))
+			if fairShare < 1 {
+				fairShare = 1
+			}
+			perShardMax = min(perShardMax, fairShare)
+		}
+	}
+
+	parkSlice := defaultClusterClaimWorkParkSlice
+	if s.opts.claimPollTimeoutSet && s.opts.claimPollTimeout > 0 {
+		parkSlice = min(s.opts.claimPollTimeout, defaultClusterClaimWorkParkSlice)
+	}
+
+	var wg sync.WaitGroup
+	for _, shardID := range shardIDs {
+		wg.Add(1)
+		go func(sid uint32) {
+			defer wg.Done()
+			s.runClusterShardLoop(ctx, rt, qp, hasQP, qopts, sid, perShardMax, parkSlice)
+		}(shardID)
+	}
+	wg.Wait()
+	return nil
+}
+
+func (s *Shard) runClusterShardLoop(
+	ctx context.Context,
+	rt queue.QueueScannerRuntime,
+	qp queue.QueueProcessor,
+	hasQP bool,
+	qopts *queue.QueueOptions,
+	shardID uint32,
+	perShardMax int,
+	parkSlice time.Duration,
+) {
+	sem := rt.WorkerSemaphore
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		reserved, err := reserveWorkerSlots(ctx, sem, perShardMax)
+		if err != nil {
+			return
+		}
+
+		// Cluster ClaimWork is always provisional on the wire (Stage 5 D5) so
+		// lost responses expire within the 2s provisional TTL even when
+		// CapacityManager is nil.
+		resp, err := s.client.ClaimWork(ctx, ClaimWorkReq{
+			MaxItems:    reserved,
+			LookaheadMS: 0,
+			LeaseTTLMS:  s.opts.provisionalLeaseTTL.Milliseconds(),
+			Provisional: true,
+			OwnerID:     s.ownerID,
+			Seq:         s.claimSeq.Add(1),
+			ClientID:    s.opts.clientID,
+			Timeout:     parkSlice,
+			ShardID:     shardID,
+		})
+		if err != nil {
+			if sem != nil {
+				sem.Release(int64(reserved))
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, stqueue.ErrClosed) {
+				s.opts.log.Warn("ssqueue: remote ClaimWork returned closed; backing off",
+					"error", err, "shard", s.Name(), "queue_shard_id", shardID)
+			} else {
+				s.opts.log.Error("ssqueue: cluster ClaimWork failed",
+					"error", err, "shard", s.Name(), "queue_shard_id", shardID)
+			}
+			if err := sleepWithContext(ctx, defaultClusterClosedRetryBackoff); err != nil {
+				return
+			}
+			continue
+		}
+		if len(resp.Items) == 0 {
+			if sem != nil {
+				sem.Release(int64(reserved))
+			}
+			continue
+		}
+
+		preReserved := 0
+		if sem != nil {
+			preReserved = min(reserved, len(resp.Items))
+			if unused := reserved - preReserved; unused > 0 {
+				sem.Release(int64(unused))
+			}
+		}
+
+		s.processClaimedBatch(ctx, rt, qp, hasQP, qopts, resp, true, preReserved)
+	}
+}
+
+func reserveWorkerSlots(ctx context.Context, sem util.TrackingSemaphore, maxBatch int) (int, error) {
+	if maxBatch < 1 {
+		maxBatch = 1
+	}
+	if sem == nil {
+		return maxBatch, nil
+	}
+	if err := sem.Acquire(ctx, 1); err != nil {
+		return 0, err
+	}
+	reserved := 1
+	for reserved < maxBatch {
+		if !sem.TryAcquire(1) {
+			break
+		}
+		reserved++
+	}
+	return reserved, nil
+}
+
+func uniqueShardIDs(ids []uint32) []uint32 {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]uint32, 0, len(ids))
+	for _, id := range ids {
+		if id == 0 || slices.Contains(out, id) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 func (s *Shard) processClaimedBatch(
@@ -124,9 +304,56 @@ func (s *Shard) processClaimedBatch(
 	hasQP bool,
 	qopts *queue.QueueOptions,
 	resp ClaimWorkResp,
+	isCluster bool,
+	preReservedSlots int,
 ) {
 	items := resp.Items
 	ptr := resp.Pointer
+	sem := rt.WorkerSemaphore
+	if sem == nil {
+		preReservedSlots = 0
+	}
+	remainingPreReserved := preReservedSlots
+	defer func() {
+		if sem != nil && remainingPreReserved > 0 {
+			sem.Release(int64(remainingPreReserved))
+		}
+	}()
+
+	type migCacheEntry struct {
+		lockUntil *time.Time
+		err       error
+	}
+	var (
+		migCache      map[uuid.UUID]migCacheEntry
+		firstMigFnID  uuid.UUID
+		firstMigSet   bool
+		firstMigEntry migCacheEntry
+	)
+	checkMigrationLock := func(scope queue.Scope) (*time.Time, error) {
+		fnID := scope.FunctionID
+		if firstMigSet && fnID == firstMigFnID {
+			return firstMigEntry.lockUntil, firstMigEntry.err
+		}
+		if migCache != nil {
+			if e, ok := migCache[fnID]; ok {
+				return e.lockUntil, e.err
+			}
+		}
+		lockUntil, err := s.IsMigrationLocked(ctx, scope)
+		entry := migCacheEntry{lockUntil: lockUntil, err: err}
+		if !firstMigSet {
+			firstMigFnID = fnID
+			firstMigEntry = entry
+			firstMigSet = true
+		} else {
+			if migCache == nil {
+				migCache = make(map[uuid.UUID]migCacheEntry, 4)
+			}
+			migCache[fnID] = entry
+		}
+		return lockUntil, err
+	}
 
 	unclaimRemaining := func(startIdx int, parkWakeAtMS int64) {
 		if startIdx >= len(items) {
@@ -146,6 +373,10 @@ func (s *Shard) processClaimedBatch(
 	for idx, ci := range items {
 		qi, err := DecodeClaimedItem(ci)
 		if err != nil {
+			if remainingPreReserved > 0 {
+				remainingPreReserved--
+				sem.Release(1)
+			}
 			s.opts.log.Error("ssqueue: failed to decode claimed item payload", "error", err, "item_hash", ci.ItemIDHash.String())
 			_ = s.client.AckLease(context.WithoutCancel(ctx), stqueue.AckLeaseReq{
 				ItemIDHash: ci.ItemIDHash,
@@ -165,8 +396,10 @@ func (s *Shard) processClaimedBatch(
 		}
 
 		// 2a. Check replicated scope pause (unclaim without parking so
-		// UnpauseScope resumes immediately).
-		if s.isPointerScopePaused(ptr) {
+		// UnpauseScope resumes immediately). In cluster mode, ClaimBatch apply
+		// on the primary already enforces scope pauses (D11), avoiding 4 extra
+		// client-side IsScopePaused RPCs per item.
+		if !isCluster && s.isPointerScopePaused(ptr) {
 			unclaimRemaining(idx, 0)
 			return
 		}
@@ -177,21 +410,24 @@ func (s *Shard) processClaimedBatch(
 			return
 		}
 
-		// 3. Check migration lock.
+		// 3. Check migration lock (cached per FunctionID within this batch).
 		scope := queue.ScopeFromQueueItem(qi)
-		if lockUntil, err := s.IsMigrationLocked(ctx, scope); err == nil && lockUntil != nil && lockUntil.After(now) {
+		if lockUntil, err := checkMigrationLock(scope); err == nil && lockUntil != nil && lockUntil.After(now) {
 			unclaimRemaining(idx, lockUntil.UnixMilli())
 			return
 		}
 
-		// 4. Acquire 1 local worker semaphore slot before constraint check / dispatch.
-		if rt.WorkerSemaphore != nil && !rt.WorkerSemaphore.TryAcquire(1) {
+		// 4. Acquire 1 local worker semaphore slot before constraint check / dispatch
+		// (or consume an already pre-reserved slot in cluster mode).
+		if remainingPreReserved > 0 {
+			remainingPreReserved--
+		} else if sem != nil && !sem.TryAcquire(1) {
 			unclaimRemaining(idx, 0)
 			return
 		}
 		releaseSem := func() {
-			if rt.WorkerSemaphore != nil {
-				rt.WorkerSemaphore.Release(1)
+			if sem != nil {
+				sem.Release(1)
 			}
 		}
 
@@ -219,9 +455,9 @@ func (s *Shard) processClaimedBatch(
 		}
 
 		// 6. Confirm the provisional lease (clears awaitingConfirm deferral on readyHub).
-		// When CapacityManager is nil, ClaimWork already acquired a confirmed lease
-		// with full LeaseTTLMS, skipping an extra per-item WAL fsync round-trip.
-		if ci.Provisional {
+		// In cluster mode ClaimWork is always provisional (D5), so every item is
+		// confirmed even when CapacityManager is nil.
+		if ci.Provisional || isCluster {
 			if err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 				ItemIDHash: ci.ItemIDHash,
 				LeaseToken: ci.LeaseToken,

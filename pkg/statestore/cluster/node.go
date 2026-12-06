@@ -252,6 +252,9 @@ type Node struct {
 	kvOwnedCache  bool
 	kvMetrics     kvNodeMetricsState
 
+	claimWorkActive   atomic.Int64
+	claimWorkRejected atomic.Uint64
+
 	bgWG sync.WaitGroup
 }
 

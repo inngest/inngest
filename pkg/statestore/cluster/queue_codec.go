@@ -3,6 +3,7 @@ package cluster
 import (
 	"fmt"
 	"math"
+	"time"
 
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 )
@@ -540,6 +541,159 @@ func DecodeQueueClaimBatchResp(b []byte) (QueueClaimBatchResp, error) {
 		}
 		if uint64(n) > uint64(r.remaining()/queueClaimedItemMinWireSize) || n > math.MaxInt32 {
 			return resp, fmt.Errorf("%w: implausible queue claimed item count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Resp.Items = make([]stqueue.ClaimedItem, n)
+			for i := range n {
+				if resp.Resp.Items[i], err = r.getClaimedItem(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueClaimWork ---
+
+// EncodeQueueClaimWorkReq encodes QueueClaimWorkReq to compact binary form,
+// storing Req.MaxWait as MaxWaitMS (int64 milliseconds).
+func EncodeQueueClaimWorkReq(req QueueClaimWorkReq) ([]byte, error) {
+	return appendQueueClaimWorkReq(nil, req)
+}
+
+func appendQueueClaimWorkReq(dst []byte, req QueueClaimWorkReq) ([]byte, error) {
+	if uint64(len(req.Req.ClientID)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue claim work ClientID exceeds uint32", ErrInvalidMessage)
+	}
+	hint := queueClientHeaderSize + 16 + 8 + 4 + len(req.Req.ClientID) + 8 + 8 + 1 + 8 + 8 + 4
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.Req.OwnerID)
+	w.putUint64(req.Req.Seq)
+	w.putString(req.Req.ClientID)
+	w.putInt64(int64(req.Req.MaxItems))
+	w.putInt64(req.Req.LeaseTTLMS)
+	w.putBool(req.Req.Provisional)
+	w.putInt64(req.Req.LookaheadMS)
+	w.putInt64(req.Req.MaxWait.Milliseconds())
+	w.putUint32(req.Req.ShardID)
+	return w.buf, nil
+}
+
+// DecodeQueueClaimWorkReq decodes QueueClaimWorkReq from binary bytes.
+func DecodeQueueClaimWorkReq(b []byte) (QueueClaimWorkReq, error) {
+	r := newBinReader(b)
+	var req QueueClaimWorkReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.OwnerID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.Seq, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.Req.ClientID, err = r.getString(); err != nil {
+		return req, err
+	}
+	maxItems, err := r.getInt64()
+	if err != nil {
+		return req, err
+	}
+	req.Req.MaxItems = int(maxItems)
+	if req.Req.LeaseTTLMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.Provisional, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.Req.LookaheadMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	maxWaitMS, err := r.getInt64()
+	if err != nil {
+		return req, err
+	}
+	const maxDurationMS = math.MaxInt64 / int64(time.Millisecond)
+	if maxWaitMS > maxDurationMS || maxWaitMS < -maxDurationMS {
+		return req, fmt.Errorf("%w: queue claim work MaxWaitMS %d overflows duration", ErrInvalidMessage, maxWaitMS)
+	}
+	req.Req.MaxWait = time.Duration(maxWaitMS) * time.Millisecond
+	if req.Req.ShardID, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeQueueClaimWorkResp encodes QueueClaimWorkResp to compact binary form.
+func EncodeQueueClaimWorkResp(resp QueueClaimWorkResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if uint64(len(resp.Resp.Items)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue claim work item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Items))
+	}
+	hint := wireErrHint(resp.Err) + queuePointerKeyWireSize + 8 + 8 + 2 + 4
+	for i := range resp.Resp.Items {
+		it := &resp.Resp.Items[i]
+		if uint64(len(it.ItemID)) > math.MaxUint32 ||
+			uint64(len(it.ConstraintKeys)) > math.MaxUint32 ||
+			uint64(len(it.Payload)) > math.MaxUint32 ||
+			uint64(len(it.ClientID)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
+		}
+		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	w.putPointerKey(resp.Resp.Pointer)
+	w.putInt64(resp.Resp.RemainingCount)
+	w.putInt64(resp.Resp.NextAtMS)
+	w.putUint16(resp.Resp.Priority)
+	w.putUint32(uint32(len(resp.Resp.Items)))
+	for i := range resp.Resp.Items {
+		w.putClaimedItem(resp.Resp.Items[i])
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueClaimWorkResp decodes QueueClaimWorkResp from binary bytes.
+func DecodeQueueClaimWorkResp(b []byte) (QueueClaimWorkResp, error) {
+	r := newBinReader(b)
+	var resp QueueClaimWorkResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Resp.Pointer, err = r.getPointerKey(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.RemainingCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.NextAtMS, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Resp.Priority, err = r.getUint16(); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueClaimedItemMinWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible queue claim work item count %d", ErrInvalidMessage, n)
 		}
 		if n > 0 {
 			resp.Resp.Items = make([]stqueue.ClaimedItem, n)

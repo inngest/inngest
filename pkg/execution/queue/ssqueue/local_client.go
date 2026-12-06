@@ -2,7 +2,6 @@ package ssqueue
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -281,13 +280,6 @@ func (b *LocalBackend) IsScopePaused(level uint8, scopeID [16]byte) bool {
 	return b.table.IsScopePaused(level, scopeID)
 }
 
-func (b *LocalBackend) isPointerPaused(ptr stqueue.PointerKey) bool {
-	return b.table.IsScopePaused(stqueue.ScopeLevelL4, ptr.Scope.L4) ||
-		b.table.IsScopePaused(stqueue.ScopeLevelL3, ptr.Scope.L3) ||
-		b.table.IsScopePaused(stqueue.ScopeLevelL2, ptr.Scope.L2) ||
-		b.table.IsScopePaused(stqueue.ScopeLevelL1, ptr.Scope.L1)
-}
-
 func (b *LocalBackend) GetItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.StoredItem, error) {
 	return b.table.GetItem(ctx, itemIDHash)
 }
@@ -316,161 +308,54 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 	if b.closed.Load() {
 		return ClaimWorkResp{}, stqueue.ErrClosed
 	}
-	if req.MaxItems <= 0 {
-		req.MaxItems = 1
-	}
 
-	deadlineMS := int64(0)
-	var wallDeadline time.Time
+	// Guard frozen-SimClock local tests with a wall-clock safety abort so
+	// ClaimWork exits promptly once req.Timeout elapses even if b.clk is paused.
+	var wallAbortCh <-chan struct{}
 	if req.Timeout > 0 {
-		timeoutMS := req.Timeout.Milliseconds()
-		if timeoutMS <= 0 {
-			timeoutMS = 1
-		}
-		deadlineMS = b.clk.NowMS() + timeoutMS
-		wallDeadline = time.Now().Add(req.Timeout)
+		ch := make(chan struct{})
+		wallAbortCh = ch
+		wallTimer := time.AfterFunc(req.Timeout, func() { close(ch) })
+		defer wallTimer.Stop()
 	}
 
-	attempts := 0
-	finalCheck := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return ClaimWorkResp{}, err
-		}
-		if b.closed.Load() {
-			return ClaimWorkResp{}, stqueue.ErrClosed
-		}
-
-		nowMS := b.clk.NowMS()
-		expired := deadlineMS > 0 && (nowMS >= deadlineMS || (!wallDeadline.IsZero() && !time.Now().Before(wallDeadline)))
-		if attempts > 0 && expired && !finalCheck {
-			// Give the caller one last selection before returning empty on timeout
-			// so work that arrived concurrently with deadline expiry is never missed.
-			finalCheck = true
-		}
-		attempts++
-
-		ptr, prio, nextWakeMS, snapVer, ok := b.hub.SelectNext(nowMS, req.LookaheadMS)
-		if !ok {
-			// Check if due L0, cold-wheel, or parked items can be promoted right now before parking.
-			st := b.table.Stats()
-			promoted := 0
-			if st.L0ItemCount > 0 || st.ColdItemCount > 0 {
-				n, _ := b.table.PromoteDue(ctx, nowMS)
-				promoted += n
+	deps := stqueue.ClaimWorkDeps{
+		Clock: b.clk,
+		Hub:   b.hub,
+		WithTable: func(fn func(*stqueue.Table) error) error {
+			if b.shard != nil {
+				return b.shard.WithTable(fn)
 			}
-			if st.ParkedPointerCount > 0 {
-				n, _ := b.table.UnparkExpired(ctx, nowMS)
-				promoted += n
-			}
-			if promoted > 0 {
-				ptr, prio, nextWakeMS, snapVer, ok = b.hub.SelectNext(nowMS, req.LookaheadMS)
-			}
-		}
-
-		if ok {
-			if b.isPointerPaused(ptr) {
-				b.hub.ParkIfVersion(ptr, 0, snapVer)
-				if finalCheck {
-					return ClaimWorkResp{}, nil
-				}
-				continue
-			}
-			resp, err := b.table.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-				Pointer:     ptr,
-				MaxItems:    req.MaxItems,
-				LookaheadMS: req.LookaheadMS,
-				LeaseTTLMS:  req.LeaseTTLMS,
-				Provisional: req.Provisional,
-				OwnerID:     req.OwnerID,
-				ClientID:    req.ClientID,
-			})
-			if err != nil {
-				return ClaimWorkResp{}, err
-			}
-			if len(resp.Items) > 0 {
-				// If this claim left due work behind (either on ptr or on another
-				// ready pointer), wake the next sleeping ClaimWork waiter so it
-				// doesn't sleep its full timeout after an edge-triggered enqueue
-				// with the same AtMS.
-				if (resp.RemainingCount > 0 && !resp.Parked && !req.Provisional &&
-					(resp.NextAtMS == 0 || resp.NextAtMS <= nowMS+req.LookaheadMS)) ||
-					b.hub.HasDueWork(nowMS, req.LookaheadMS) {
-					b.hub.WakeOne()
-				}
-				return ClaimWorkResp{
-					Pointer:        ptr,
-					Items:          resp.Items,
-					RemainingCount: resp.RemainingCount,
-					NextAtMS:       resp.NextAtMS,
-					Priority:       prio,
-				}, nil
-			}
-			// Pointer yielded 0 claimable items (e.g. race with cancel, L0-only,
-			// sequential busy, or transient pendingClaims). Synchronize readyHub
-			// using version-gated transitions so a stale ClaimBatch response can
-			// never evict/park a concurrently re-readied pointer.
-			if resp.Parked {
-				b.hub.ParkIfVersion(ptr, resp.WakeAtMS, snapVer)
-			} else if resp.RemainingCount == 0 || resp.NextAtMS == 0 {
-				b.hub.EvictIfVersion(ptr, snapVer)
-			} else if resp.NextAtMS > nowMS+req.LookaheadMS {
-				b.hub.UpdateMinAtIfVersion(ptr, resp.NextAtMS, resp.RemainingCount, snapVer)
-			} else if b.isPointerPaused(ptr) {
-				b.hub.ParkIfVersion(ptr, 0, snapVer)
-			} else {
-				// Sequential pointer busy with in-progress item or transient
-				// pendingClaims: defer briefly so ClaimWork never spins 100% CPU
-				// while waking immediately on Table ReadyEvents.
-				b.hub.DeferTransientIfVersion(ptr, nowMS+10, snapVer)
-			}
-			if finalCheck {
-				return ClaimWorkResp{}, nil
-			}
-			continue
-		}
-
-		if finalCheck {
-			return ClaimWorkResp{}, nil
-		}
-
-		// Nothing claimable right now: check remaining timeout.
-		var waitDur time.Duration
-		if deadlineMS > 0 {
-			remMS := deadlineMS - nowMS
-			if remMS <= 0 {
-				return ClaimWorkResp{}, nil
-			}
-			waitDur = time.Duration(remMS) * time.Millisecond
-		}
-		var abortCh <-chan struct{}
-		var wallTimer *time.Timer
-		if !wallDeadline.IsZero() {
-			remWall := time.Until(wallDeadline)
-			if remWall <= 0 {
-				finalCheck = true
-				continue
-			}
-			ch := make(chan struct{})
-			abortCh = ch
-			wallTimer = time.AfterFunc(remWall, func() { close(ch) })
-		}
-		err := b.hub.WaitForReadyWithAbort(ctx, abortCh, req.LookaheadMS, nextWakeMS, waitDur)
-		if wallTimer != nil {
-			wallTimer.Stop()
-		}
-		if err != nil {
-			if errors.Is(err, stqueue.ErrWaitTimeout) || errors.Is(err, stqueue.ErrWaitAborted) {
-				if deadlineMS > 0 && (b.clk.NowMS() >= deadlineMS || (!wallDeadline.IsZero() && !time.Now().Before(wallDeadline))) {
-					// Perform one final selection before returning empty on timeout.
-					finalCheck = true
-					continue
-				}
-				continue
-			}
-			return ClaimWorkResp{}, err
-		}
+			return fn(b.table)
+		},
+		Margin:      -1, // local in-process call needs no network reply margin
+		WallAbortCh: wallAbortCh,
 	}
+	if req.Timeout > stqueue.MaxClaimWorkParkSlice {
+		deps.MaxParkSlice = req.Timeout
+	}
+
+	stResp, err := stqueue.RunClaimWork(ctx, deps, stqueue.ClaimWorkReq{
+		OwnerID:     req.OwnerID,
+		Seq:         req.Seq,
+		ClientID:    req.ClientID,
+		MaxItems:    req.MaxItems,
+		LeaseTTLMS:  req.LeaseTTLMS,
+		Provisional: req.Provisional,
+		LookaheadMS: req.LookaheadMS,
+		MaxWait:     req.Timeout,
+		ShardID:     req.ShardID,
+	})
+	if err != nil {
+		return ClaimWorkResp{}, err
+	}
+	return ClaimWorkResp{
+		Pointer:        stResp.Pointer,
+		Items:          stResp.Items,
+		RemainingCount: stResp.RemainingCount,
+		NextAtMS:       stResp.NextAtMS,
+		Priority:       stResp.Priority,
+	}, nil
 }
 
 func (b *LocalBackend) ClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq) (stqueue.ClaimBatchResp, error) {

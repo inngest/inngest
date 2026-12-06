@@ -4,13 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	randv2 "math/rand/v2"
 	"slices"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 )
+
+const (
+	claimWorkLimitMinBackoff = 50 * time.Millisecond
+	claimWorkLimitMaxBackoff = 200 * time.Millisecond
+)
+
+func claimWorkLimitBackoff() time.Duration {
+	span := claimWorkLimitMaxBackoff - claimWorkLimitMinBackoff
+	return claimWorkLimitMinBackoff + time.Duration(randv2.Int64N(int64(span)+1))
+}
 
 func mapQueueClientErr(err error) error {
 	if err == nil {
@@ -237,6 +249,216 @@ func (c *Client) QueueClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq)
 		return stqueue.ClaimBatchResp{}, mapQueueClientErr(wErr)
 	}
 	return resp.Resp, nil
+}
+
+// QueueClaimWork long-polls shardID for ready work from the highest-priority
+// or earliest-due ready pointer on that shard (Stage 5 D5/D8).
+//
+// It always routes over the bulk transport lane (CallBulk), forces provisional
+// claims with a 2s default TTL, assigns a stable (OwnerID, Seq) nonce preserved
+// across all retries so primary replay deduplicates after
+// ErrMutationOutcomeUnknown or dropped replies, recomputes MaxWait from the
+// remaining budget before each attempt, and backs off on ErrLimitExceeded
+// (50-200ms with jitter) and ErrOverlayFull while time remains.
+func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue.ClaimWorkReq) (stqueue.ClaimWorkResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stqueue.ClaimWorkResp{}, err
+	}
+
+	req.Provisional = true
+	if req.LeaseTTLMS <= 0 {
+		req.LeaseTTLMS = stqueue.DefaultProvisionalLeaseTTL.Milliseconds()
+	}
+	var zeroOwner [16]byte
+	if req.OwnerID == zeroOwner {
+		req.OwnerID = c.defaultOwnerID
+	}
+	if req.Seq == 0 {
+		req.Seq = c.claimWorkSeq.Add(1)
+	}
+	req.ShardID = shardID
+
+	initialMaxWait := req.MaxWait
+	if initialMaxWait < 0 {
+		initialMaxWait = 0
+	}
+	startMono := c.clock.MonoNow()
+	waitDeadlineMono := startMono + initialMaxWait
+	ctxDL, hasCtxDL := ctx.Deadline()
+
+	remainingBudget := func() time.Duration {
+		rem := waitDeadlineMono - c.clock.MonoNow()
+		if rem < 0 {
+			rem = 0
+		}
+		if hasCtxDL {
+			untilDL := ctxDL.Sub(c.clock.Now()) - stqueue.DefaultClaimWorkMargin
+			if untilDL < 0 {
+				untilDL = 0
+			}
+			if untilDL < rem {
+				rem = untilDL
+			}
+		}
+		return rem
+	}
+
+	computeMaxWait := func() time.Duration {
+		rem := remainingBudget()
+		if rem > stqueue.MaxClaimWorkParkSlice {
+			rem = stqueue.MaxClaimWorkParkSlice
+		}
+		return rem
+	}
+
+	overlayBackoff := c.retryBackoff
+	outerRetryBackoff := c.retryBackoff
+	nonBlockingRetries := 0
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return stqueue.ClaimWorkResp{}, err
+		}
+
+		var (
+			routeMissing bool
+			resp         QueueClaimWorkResp
+		)
+		route := func(tbl *Table) (ShardRow, bool) {
+			if tbl == nil {
+				routeMissing = true
+				return ShardRow{}, false
+			}
+			sr, ok := tbl.Shard(shardID)
+			if !ok || sr.Kind != ShardKindQueue {
+				routeMissing = true
+				return ShardRow{}, false
+			}
+			routeMissing = false
+			return sr, true
+		}
+
+		buildPayload := func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			attemptReq := req
+			attemptReq.MaxWait = computeMaxWait()
+			b, err := appendQueueClaimWorkReq(dst, QueueClaimWorkReq{
+				Header: hdr,
+				Req:    attemptReq,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if len(b) > tcp.MaxBulkFrameBytes {
+				return nil, fmt.Errorf("cluster: encoded queue request size %d exceeds max bulk frame size %d: %w",
+					len(b), tcp.MaxBulkFrameBytes, stqueue.ErrInvalidArg)
+			}
+			return b, nil
+		}
+
+		decodeErr := func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueClaimWorkResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		}
+
+		_, err := c.routeAndCallWithPolicy(ctx, route, MsgQueueClaimWork, buildPayload, true, true, decodeErr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return stqueue.ClaimWorkResp{}, ctx.Err()
+			}
+			if errors.Is(err, ErrWrongShard) && routeMissing {
+				return stqueue.ClaimWorkResp{}, ErrShardNotFound
+			}
+			if isFatalTransportError(err) || errors.Is(err, ErrInvalidMessage) || errors.Is(err, stqueue.ErrInvalidArg) {
+				return stqueue.ClaimWorkResp{}, mapQueueClientErr(err)
+			}
+			if initialMaxWait <= 0 {
+				return stqueue.ClaimWorkResp{}, mapQueueClientErr(err)
+			}
+			rem := remainingBudget()
+			if rem <= 0 {
+				return stqueue.ClaimWorkResp{}, mapQueueClientErr(err)
+			}
+			sleepDur := min(outerRetryBackoff, rem)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkResp{}, sleepErr
+			}
+			outerRetryBackoff = min(outerRetryBackoff*2, maxClientRetryBackoff)
+			continue
+		}
+
+		wErr := DecodeWireError(resp.Err)
+		if wErr == nil {
+			return resp.Resp, nil
+		}
+
+		if errors.Is(wErr, statestore.ErrLimitExceeded) {
+			var sleepDur time.Duration
+			if initialMaxWait > 0 {
+				rem := remainingBudget()
+				if rem <= 0 {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				sleepDur = min(claimWorkLimitBackoff(), rem)
+			} else {
+				if nonBlockingRetries >= c.maxRetries {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				if hasCtxDL && ctxDL.Sub(c.clock.Now()) <= stqueue.DefaultClaimWorkMargin {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				nonBlockingRetries++
+				sleepDur = claimWorkLimitBackoff()
+				if hasCtxDL {
+					if avail := ctxDL.Sub(c.clock.Now()) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+						sleepDur = avail
+					}
+				}
+			}
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkResp{}, sleepErr
+			}
+			continue
+		}
+
+		if errors.Is(wErr, stqueue.ErrOverlayFull) {
+			var sleepDur time.Duration
+			if initialMaxWait > 0 {
+				rem := remainingBudget()
+				if rem <= 0 {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				sleepDur = min(overlayBackoff, rem)
+			} else {
+				if nonBlockingRetries >= c.maxRetries {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				if hasCtxDL && ctxDL.Sub(c.clock.Now()) <= stqueue.DefaultClaimWorkMargin {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				nonBlockingRetries++
+				sleepDur = overlayBackoff
+				if hasCtxDL {
+					if avail := ctxDL.Sub(c.clock.Now()) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+						sleepDur = avail
+					}
+				}
+			}
+			overlayBackoff = min(overlayBackoff*2, maxClientRetryBackoff)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkResp{}, sleepErr
+			}
+			continue
+		}
+
+		return stqueue.ClaimWorkResp{}, mapQueueClientErr(wErr)
+	}
 }
 
 // QueueConfirmLease confirms a provisional lease on the shard encoded in

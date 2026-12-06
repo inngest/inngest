@@ -77,9 +77,10 @@ type queueLegacyPin struct {
 // shards through the cluster Replica, Follower, WAL reclamation, and 2-family
 // file snapshot catchup interfaces without reaching into queue.Table locks.
 type QueueShard struct {
-	shard *stqueue.Shard
-	clock sys.Clock
-	hub   *stqueue.ReadyHub
+	shard       *stqueue.Shard
+	clock       sys.Clock
+	hub         *stqueue.ReadyHub
+	claimReplay *stqueue.ClaimWorkReplayCache
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -173,11 +174,12 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		return nil, mapQueueError(err)
 	}
 	return &QueueShard{
-		shard:  sh,
-		clock:  clk,
-		hub:    hub,
-		ctx:    ctx,
-		cancel: cancel,
+		shard:       sh,
+		clock:       clk,
+		hub:         hub,
+		claimReplay: stqueue.NewClaimWorkReplayCache(0),
+		ctx:         ctx,
+		cancel:      cancel,
 	}, nil
 }
 
@@ -269,6 +271,12 @@ func (s *QueueShard) Table() *stqueue.Table {
 // ReadyHub returns the *stqueue.ReadyHub attached to this queue shard.
 func (s *QueueShard) ReadyHub() *stqueue.ReadyHub {
 	return s.hub
+}
+
+// ClaimWorkReplay returns the primary-local (OwnerID, Seq) replay cache used
+// to deduplicate retried ClaimWork RPCs (Stage 5 D5).
+func (s *QueueShard) ClaimWorkReplay() *stqueue.ClaimWorkReplayCache {
+	return s.claimReplay
 }
 
 // WithTable runs fn against the shard's active *stqueue.Table while pinning it
@@ -447,7 +455,13 @@ func (s *QueueShard) UnhealthyError() error {
 // prefixHash).
 func (s *QueueShard) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	s.resyncGen.Add(1)
+	if s.claimReplay != nil {
+		s.claimReplay.Clear()
+	}
 	term, lastLSN, prefixHash, err = s.shard.Fence()
+	if s.claimReplay != nil {
+		s.claimReplay.Clear()
+	}
 	if s.hub != nil {
 		s.hub.SetResyncing(false)
 		s.hub.WakeAll()
@@ -528,6 +542,9 @@ func (s *QueueShard) runReadyHubResync(gen uint64) {
 func (s *QueueShard) UnfenceFollower(newTerm uint64) {
 	s.resyncGen.Add(1)
 	s.shard.UnfenceFollower(newTerm)
+	if s.claimReplay != nil {
+		s.claimReplay.Clear()
+	}
 	if s.hub != nil {
 		s.hub.SetResyncing(false)
 		s.hub.WakeAll()
@@ -756,6 +773,9 @@ func (s *QueueShard) ReadSnapshotChunk(family SnapshotFileFamily, name string, o
 // NeedsCatchup, and wipes local cold storage and ColdIndex to prepare for
 // snapshot chunk transfer.
 func (s *QueueShard) WipeForInstall() error {
+	if s.claimReplay != nil {
+		s.claimReplay.Clear()
+	}
 	return mapQueueError(s.shard.WipeForInstall())
 }
 
@@ -784,6 +804,9 @@ func (s *QueueShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string
 // fresh Table from the installed 0x13 checkpoint, and removes the install
 // marker.
 func (s *QueueShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
+	if s.claimReplay != nil {
+		s.claimReplay.Clear()
+	}
 	return mapQueueError(s.shard.ResetFromSnapshot(s.ctx, term, snapLSN, prefixHash))
 }
 
@@ -806,6 +829,9 @@ func (s *QueueShard) Close() error {
 		s.hub.Close()
 	}
 	s.resyncWG.Wait()
+	if s.claimReplay != nil {
+		s.claimReplay.Clear()
+	}
 	err := s.shard.Close()
 	s.legacyPinMu.Lock()
 	s.legacyPins = nil

@@ -113,6 +113,18 @@ func (n *Node) QueueShard(shardID uint32) *QueueShard {
 	return ms.queue
 }
 
+// ClaimWorkActive returns the number of ClaimWork long-poll RPCs currently
+// admitted on this node.
+func (n *Node) ClaimWorkActive() int64 {
+	return n.claimWorkActive.Load()
+}
+
+// ClaimWorkLimitRejected returns the total number of ClaimWork RPCs rejected
+// because the node-wide ClaimWorkLimit was reached (Stage 5 D8).
+func (n *Node) ClaimWorkLimitRejected() uint64 {
+	return n.claimWorkRejected.Load()
+}
+
 func (n *Node) mountQueueShard(sr ShardRow, coldFS, _ sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig) error {
 	useMemColdIdx := n.cfg.QueueUseMemColdIndex || (n.cfg.DataDir == "" && n.cfg.QueuePebbleFS == nil)
 	if !useMemColdIdx {
@@ -574,6 +586,44 @@ func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, is
 	return ms, tbl, nil
 }
 
+func (n *Node) validateQueueShardDirect(hdr ClientHeader, isWrite bool) (*mountedShard, *Table, error) {
+	tbl := n.currentTable()
+	var tableVer uint64
+	if tbl != nil {
+		tableVer = tbl.Version
+		sr, ok := tbl.Shard(hdr.ShardID)
+		if !ok || sr.Kind != ShardKindQueue {
+			return nil, tbl, &WrongShardError{
+				ShardID:      hdr.ShardID,
+				TableVersion: tableVer,
+				Reason:       "shard is not a queue shard",
+			}
+		}
+	}
+
+	n.mu.RLock()
+	ms := n.replicas[hdr.ShardID]
+	n.mu.RUnlock()
+	if ms == nil || ms.queue == nil {
+		return nil, tbl, &WrongShardError{
+			ShardID:      hdr.ShardID,
+			TableVersion: tableVer,
+			Reason:       "queue shard not mounted on node",
+		}
+	}
+
+	if isWrite {
+		if err := ms.replica.CheckPrimaryWrite(); err != nil {
+			return nil, tbl, err
+		}
+	} else {
+		if err := ms.replica.CheckPrimaryRead(); err != nil {
+			return nil, tbl, err
+		}
+	}
+	return ms, tbl, nil
+}
+
 func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 	switch msgID {
 	case MsgQueueEnqueue:
@@ -744,7 +794,56 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		return msgID, b, encErr
 
 	case MsgQueueClaimWork:
-		return msgID, EncodeErrorResp(fmt.Errorf("%w: MsgQueueClaimWork not yet implemented", ErrInvalidCommand)), nil
+		req, err := DecodeQueueClaimWorkReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		limit := n.cfg.ClaimWorkLimit
+		if limit <= 0 {
+			limit = DefaultClaimWorkLimit
+		}
+		if cur := n.claimWorkActive.Add(1); cur > int64(limit) {
+			n.claimWorkActive.Add(-1)
+			n.claimWorkRejected.Add(1)
+			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+				Err: EncodeWireError(fmt.Errorf("cluster: node ClaimWork limit %d exceeded: %w", limit, statestore.ErrLimitExceeded)),
+			})
+			return msgID, b, encErr
+		}
+		defer n.claimWorkActive.Add(-1)
+
+		ms, _, err := n.validateQueueShardDirect(req.Header, true)
+		if err != nil {
+			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+
+		cwReq := req.Req
+		cwReq.Provisional = true // D5: ClaimWork is always provisional on the wire.
+		if cwReq.LeaseTTLMS <= 0 {
+			cwReq.LeaseTTLMS = stqueue.DefaultProvisionalLeaseTTL.Milliseconds()
+		}
+		if cwReq.ShardID == 0 {
+			cwReq.ShardID = req.Header.ShardID
+		}
+
+		res, err := stqueue.RunClaimWork(ctx, stqueue.ClaimWorkDeps{
+			Clock:             n.clock,
+			Hub:               ms.queue.ReadyHub(),
+			WithTable:         ms.queue.WithTable,
+			FenceCh:           ms.queue.FenceCh(),
+			CheckPrimaryWrite: ms.replica.CheckPrimaryWrite,
+			Replay:            ms.queue.ClaimWorkReplay(),
+			Margin:            stqueue.DefaultClaimWorkMargin,
+			MaxParkSlice:      stqueue.MaxClaimWorkParkSlice,
+		}, cwReq)
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		return msgID, b, encErr
 
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported queue client msgID %d", ErrInvalidMessage, msgID)), nil

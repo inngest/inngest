@@ -27,12 +27,14 @@ const (
 	// pointer priority override is configured.
 	DefaultPriorityWeight uint16 = 100
 
-	defaultClaimBatchSize        = 16
-	defaultClaimPollTimeout      = 100 * time.Millisecond
-	defaultProvisionalLeaseTTL   = 5 * time.Second
-	defaultReadySelectorTopN     = stqueue.DefaultReadySelectorTopN
-	defaultReadySelectorScopeCap = stqueue.DefaultReadySelectorScopeCap
-	defaultMaintenanceInterval   = 50 * time.Millisecond
+	defaultClaimBatchSize            = 16
+	defaultClaimPollTimeout          = 100 * time.Millisecond
+	defaultProvisionalLeaseTTL       = stqueue.DefaultProvisionalLeaseTTL
+	defaultClusterClaimWorkParkSlice = stqueue.MaxClaimWorkParkSlice
+	defaultClusterClosedRetryBackoff = 50 * time.Millisecond
+	defaultReadySelectorTopN         = stqueue.DefaultReadySelectorTopN
+	defaultReadySelectorScopeCap     = stqueue.DefaultReadySelectorScopeCap
+	defaultMaintenanceInterval       = 50 * time.Millisecond
 )
 
 // PriorityWeightFunc optionally computes an enqueue-time scheduling weight
@@ -98,6 +100,7 @@ type options struct {
 
 	claimBatchSize        int
 	claimPollTimeout      time.Duration
+	claimPollTimeoutSet   bool
 	provisionalLeaseTTL   time.Duration
 	leaseTTL              time.Duration
 	readySelectorTopN     int
@@ -286,6 +289,7 @@ func WithClaimBatchSize(n int) Option {
 func WithClaimPollTimeout(d time.Duration) Option {
 	return func(o *options) {
 		o.claimPollTimeout = d
+		o.claimPollTimeoutSet = true
 	}
 }
 

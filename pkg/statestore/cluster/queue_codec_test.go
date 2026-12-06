@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 )
@@ -316,6 +318,97 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 					t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", got, tc.in)
 				}
 				assertTruncatedAndTrailing(t, "QueueClaimBatchResp/"+tc.name, b, DecodeQueueClaimBatchResp)
+			})
+		}
+	})
+
+	t.Run("QueueClaimWorkReq_and_Resp", func(t *testing.T) {
+		inReq := QueueClaimWorkReq{
+			Header: hdr,
+			Req: stqueue.ClaimWorkReq{
+				OwnerID:     ownerID,
+				Seq:         42,
+				ClientID:    "scanner-pod-9",
+				MaxItems:    16,
+				LeaseTTLMS:  2_000,
+				Provisional: true,
+				LookaheadMS: 250,
+				MaxWait:     3_500 * time.Millisecond,
+				ShardID:     17,
+			},
+		}
+		rb, err := EncodeQueueClaimWorkReq(inReq)
+		if err != nil {
+			t.Fatalf("EncodeQueueClaimWorkReq: %v", err)
+		}
+		gotReq, err := DecodeQueueClaimWorkReq(rb)
+		if err != nil {
+			t.Fatalf("DecodeQueueClaimWorkReq: %v", err)
+		}
+		if !reflect.DeepEqual(gotReq, inReq) {
+			t.Fatalf("req mismatch:\ngot:  %+v\nwant: %+v", gotReq, inReq)
+		}
+		assertTruncatedAndTrailing(t, "QueueClaimWorkReq", rb, DecodeQueueClaimWorkReq)
+
+		for _, tc := range []struct {
+			name string
+			in   QueueClaimWorkResp
+		}{
+			{
+				name: "with_claimed_items",
+				in: QueueClaimWorkResp{
+					Resp: stqueue.ClaimWorkResp{
+						Pointer: ptr1,
+						Items: []stqueue.ClaimedItem{
+							{
+								Pointer:             ptr1,
+								ItemID:              []byte("cw-item-1"),
+								ItemIDHash:          itemHash,
+								GroupID:             gid1,
+								AtMS:                1766000000100,
+								EnqueueLSN:          201,
+								Flags:               5,
+								ConstraintKeys:      []byte("ck-cw"),
+								Payload:             []byte("cw-payload"),
+								LeaseToken:          (uint64(17) << 44) | 11,
+								LeaseExpiresAtMS:    1766000002100,
+								ClientID:            "scanner-pod-9",
+								Provisional:         true,
+								Attempt:             1,
+								ScavengeCount:       0,
+								ProvisionalExpiries: 2,
+								SystemLatencyMS:     7,
+								SojournLatencyMS:    19,
+							},
+						},
+						RemainingCount: 4,
+						NextAtMS:       1766000005000,
+						Priority:       125,
+					},
+				},
+			},
+			{
+				name: "empty_timeout_resp",
+				in:   QueueClaimWorkResp{},
+			},
+			{
+				name: "limit_exceeded_err",
+				in:   QueueClaimWorkResp{Err: EncodeWireError(statestore.ErrLimitExceeded)},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b, err := EncodeQueueClaimWorkResp(tc.in)
+				if err != nil {
+					t.Fatalf("EncodeQueueClaimWorkResp: %v", err)
+				}
+				got, err := DecodeQueueClaimWorkResp(b)
+				if err != nil {
+					t.Fatalf("DecodeQueueClaimWorkResp: %v", err)
+				}
+				if !reflect.DeepEqual(got, tc.in) {
+					t.Fatalf("resp mismatch:\ngot:  %+v\nwant: %+v", got, tc.in)
+				}
+				assertTruncatedAndTrailing(t, "QueueClaimWorkResp/"+tc.name, b, DecodeQueueClaimWorkResp)
 			})
 		}
 	})
@@ -645,6 +738,7 @@ func TestQueueCodecWireErrors(t *testing.T) {
 		{"ErrCanceled", stqueue.ErrCanceled, WireErrQueueCanceled},
 		{"ErrClosed", stqueue.ErrClosed, WireErrQueueClosed},
 		{"ErrFenced", stqueue.ErrFenced, WireErrQueueFenced},
+		{"ErrLimitExceeded", statestore.ErrLimitExceeded, WireErrLimitExceeded},
 	}
 
 	for _, tc := range queueErrors {

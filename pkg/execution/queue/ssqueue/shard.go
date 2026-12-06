@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -55,7 +56,8 @@ type Shard struct {
 	kv      KVBackend
 	ownsKV  bool
 	ownsCli bool
-	ownerID [16]byte
+	ownerID  [16]byte
+	claimSeq atomic.Uint64
 
 	ewmaMu sync.RWMutex
 	ewma   map[uuid.UUID]int64

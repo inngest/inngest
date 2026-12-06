@@ -37,6 +37,11 @@ type queueTCPCluster struct {
 
 func newQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf int) *queueTCPCluster {
 	t.Helper()
+	return newQueueTCPClusterWithOpts(t, numNodes, numQueueShards, rf, nil)
+}
+
+func newQueueTCPClusterWithOpts(t *testing.T, numNodes, numQueueShards, rf int, mutateNodeCfg func(*NodeConfig)) *queueTCPCluster {
+	t.Helper()
 
 	clk := sys.NewRealClock()
 	leaseTTL := 600 * time.Millisecond
@@ -108,7 +113,7 @@ func newQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf int) *queueTC
 	nodes := make(map[string]*Node, numNodes)
 	for i, id := range nodeIDs {
 		dir := t.TempDir()
-		node, err := NewNode(NodeConfig{
+		nodeCfg := NodeConfig{
 			NodeID:                      id,
 			Addr:                        addrs[id],
 			AZ:                          azs[i%len(azs)],
@@ -133,7 +138,11 @@ func newQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf int) *queueTC
 				engine.WithMaxOverflowBytes(8 << 20),
 				engine.WithMaxRuns(64),
 			},
-		})
+		}
+		if mutateNodeCfg != nil {
+			mutateNodeCfg(&nodeCfg)
+		}
+		node, err := NewNode(nodeCfg)
 		if err != nil {
 			cancel()
 			t.Fatalf("NewNode %s: %v", id, err)

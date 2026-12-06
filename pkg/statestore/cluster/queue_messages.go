@@ -5,8 +5,9 @@ import (
 )
 
 // Wire message payloads for the core Queue shard client RPCs (MsgQueueEnqueue,
-// MsgQueueClaimBatch, MsgQueueConfirmLease, MsgQueueExtendLease,
-// MsgQueueAckLease, MsgQueueRequeue, MsgQueueUnclaimAndPark).
+// MsgQueueClaimBatch, MsgQueueClaimWork, MsgQueueConfirmLease,
+// MsgQueueExtendLease, MsgQueueAckLease, MsgQueueRequeue,
+// MsgQueueUnclaimAndPark).
 //
 // Binary codecs live in queue_codec.go with the signatures:
 //
@@ -38,6 +39,16 @@ type QueueClaimBatchReq struct {
 type QueueClaimBatchResp struct {
 	Err  WireError
 	Resp stqueue.ClaimBatchResp
+}
+
+type QueueClaimWorkReq struct {
+	Header ClientHeader
+	Req    stqueue.ClaimWorkReq
+}
+
+type QueueClaimWorkResp struct {
+	Err  WireError
+	Resp stqueue.ClaimWorkResp
 }
 
 type QueueConfirmLeaseReq struct {
