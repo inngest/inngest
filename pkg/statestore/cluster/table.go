@@ -15,13 +15,14 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-// ShardKind distinguishes run-state, idempotency-key, and KV shards.
+// ShardKind distinguishes run-state, idempotency-key, KV, and queue shards.
 type ShardKind uint8
 
 const (
-	ShardKindRun  ShardKind = 1
-	ShardKindIdem ShardKind = 2
-	ShardKindKV   ShardKind = 3
+	ShardKindRun   ShardKind = 1
+	ShardKindIdem  ShardKind = 2
+	ShardKindKV    ShardKind = 3
+	ShardKindQueue ShardKind = 4
 )
 
 // String returns a human-readable label for a ShardKind.
@@ -33,6 +34,8 @@ func (k ShardKind) String() string {
 		return "idem"
 	case ShardKindKV:
 		return "kv"
+	case ShardKindQueue:
+		return "queue"
 	default:
 		return fmt.Sprintf("unknown(%d)", k)
 	}
@@ -47,6 +50,8 @@ func ParseShardKind(name string) (ShardKind, error) {
 		return ShardKindIdem, nil
 	case "kv":
 		return ShardKindKV, nil
+	case "queue":
+		return ShardKindQueue, nil
 	default:
 		return 0, fmt.Errorf("cluster: unknown shard kind %q", name)
 	}

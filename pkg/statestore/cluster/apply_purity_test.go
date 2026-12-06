@@ -53,3 +53,31 @@ func TestApplyPurityIdemAndFollower(t *testing.T) {
 		t.Errorf("%d sites let a node-local input reach replicated state:\n  %s", len(bad), strings.Join(lines, "\n  "))
 	}
 }
+
+// TestApplyPurityQueueShard checks that the replicated apply, rebuild, and
+// snapshot reset entry points of QueueShard do not read the local clock, a
+// local counter, or a random source.
+func TestApplyPurityQueueShard(t *testing.T) {
+	findings, err := puritycheck.Run(puritycheck.Config{
+		Dir: ".",
+		Entries: []string{
+			"QueueShard.ApplyReplicated",
+			"QueueShard.ApplyReplicatedWithCommit",
+			"QueueShard.RebuildFromWAL",
+			"QueueShard.ResetFromSnapshot",
+		},
+		Files: []string{
+			"queue_shard.go",
+		},
+	})
+	if err != nil {
+		t.Fatalf("puritycheck: %v", err)
+	}
+	if len(findings) > 0 {
+		lines := make([]string, 0, len(findings))
+		for _, f := range findings {
+			lines = append(lines, f.String())
+		}
+		t.Errorf("%d sites let a node-local input reach replicated state:\n  %s", len(findings), strings.Join(lines, "\n  "))
+	}
+}

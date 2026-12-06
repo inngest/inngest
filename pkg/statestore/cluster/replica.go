@@ -211,8 +211,11 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 		case c.IdemStore != nil:
 			c.Kind = ShardKindIdem
 		case c.Store != nil:
-			if _, ok := c.Store.(*KVShard); ok {
+			switch c.Store.(type) {
+			case *KVShard:
 				c.Kind = ShardKindKV
+			case *QueueShard:
+				c.Kind = ShardKindQueue
 			}
 		}
 	}
@@ -609,7 +612,7 @@ type slowShrinkKey struct {
 func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 	cfg = cfg.withDefaults()
 	switch cfg.Kind {
-	case ShardKindRun, ShardKindIdem, ShardKindKV:
+	case ShardKindRun, ShardKindIdem, ShardKindKV, ShardKindQueue:
 	default:
 		return nil, fmt.Errorf("%w: invalid shard kind %d", ErrInvalidCommand, cfg.Kind)
 	}

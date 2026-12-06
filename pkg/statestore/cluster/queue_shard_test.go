@@ -1,0 +1,839 @@
+package cluster
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/stretchr/testify/require"
+)
+
+func queueTestPtr(acct, fn, key uint64) stqueue.PointerKey {
+	var scope stqueue.ScopePath
+	binary.LittleEndian.PutUint64(scope.L1[:8], acct)
+	binary.LittleEndian.PutUint64(scope.L4[:8], fn)
+	return stqueue.PointerKey{
+		Scope:     scope,
+		BucketVer: 1,
+		BucketID:  1,
+		KeyHash:   key,
+	}
+}
+
+func queueTestGroupID(n uint64) [16]byte {
+	var gid [16]byte
+	binary.LittleEndian.PutUint64(gid[:8], n)
+	gid[15] = 0x55
+	return gid
+}
+
+func queueTestEnqueueRecord(
+	shardID uint32,
+	term, lsn, prevHash uint64,
+	ptr stqueue.PointerKey,
+	itemID string,
+	gid [16]byte,
+	atMS, nowMS int64,
+	payload []byte,
+) wal.Record {
+	enc := stqueue.AppendMutations(nil, []stqueue.Mutation{{
+		Op:         stqueue.OpEnqueue,
+		Pointer:    ptr,
+		ItemIDHash: stqueue.HashItemID([]byte(itemID)),
+		ItemID:     []byte(itemID),
+		GroupID:    gid,
+		AtMS:       atMS,
+		NowMS:      nowMS,
+		Payload:    payload,
+	}})
+	return wal.Record{
+		Type:       wal.RecQueueOp,
+		ShardID:    shardID,
+		Term:       term,
+		LSN:        lsn,
+		PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, wal.RecQueueOp, enc),
+		Payload:    enc,
+	}
+}
+
+func openTestQueueShard(
+	t *testing.T,
+	clk *sim.SimClock,
+	shardID uint32,
+	seed uint64,
+	usePebbleIdx bool,
+	mutCfg func(*QueueShardConfig),
+) (*QueueShard, *wal.WAL, *wal.NodeWALCoordinator) {
+	t.Helper()
+
+	walFS := sim.NewSimFS(sim.NewRand(seed*31 + 1))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+
+	coldFS := sim.NewSimFS(sim.NewRand(seed*31 + 2))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	coldStore, err := coldqueue.Open(coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 64 << 10,
+		MaxStagingBytes:       256 << 10,
+	})
+	require.NoError(t, err)
+
+	var coldIdx stqueue.ColdIndex
+	if usePebbleIdx {
+		pIdx, err := stqueue.OpenPebbleColdIndex(stqueue.PebbleColdIndexOptions{
+			Dir:           fmt.Sprintf("/queue-idx-%d-%d", shardID, seed),
+			FS:            vfs.NewMem(),
+			MemTableBytes: 512 << 10,
+		})
+		require.NoError(t, err)
+		coldIdx = pIdx
+	} else {
+		coldIdx = stqueue.NewMemColdIndex()
+	}
+
+	cfg := QueueShardConfig{
+		ShardID:                 shardID,
+		VShard:                  coldqueue.VShardID(shardID),
+		Clock:                   clk,
+		WALCoord:                wc,
+		ColdStore:               coldStore,
+		ColdIndex:               coldIdx,
+		StartFenced:             true,
+		CommitTracking:          false,
+		DeferApply:              true,
+		OverlayBytes:            2 << 20,
+		MaxKHot:                 4,
+		MinKHot:                 2,
+		L0SlotMaxBytes:          1024,
+		DefaultProvisionalTTLMS: 2000,
+		DefaultLeaseTTLMS:       5000,
+		PoisonOnFree:            true,
+	}
+	if mutCfg != nil {
+		mutCfg(&cfg)
+	}
+	qs, err := OpenQueueShard(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = qs.Close()
+		_ = wc.Close()
+	})
+	return qs, w, wc
+}
+
+type queueTestLocalSyncHook struct {
+	localSyncCalls atomic.Int32
+	onMutation     func(ctx context.Context, rec wal.Record, waitLocal func() error) error
+}
+
+func (h *queueTestLocalSyncHook) OnMutation(ctx context.Context, rec wal.Record) error {
+	return h.onMutation(ctx, rec, func() error { return nil })
+}
+
+func (h *queueTestLocalSyncHook) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	h.localSyncCalls.Add(1)
+	return h.onMutation(ctx, rec, waitLocal)
+}
+
+var _ engine.LocalSyncReplicationHook = (*queueTestLocalSyncHook)(nil)
+
+func queueWaitUntil(t *testing.T, timeout time.Duration, step func(), cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		if step != nil {
+			step()
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	require.True(t, cond(), "timed out waiting: %s", msg)
+}
+
+// TestQueueShardReplicaLifecycle exercises a QueueShard mounted behind a
+// single-node Replica actor: ShardKindQueue inference, primary promotion,
+// Enqueue/Claim/Confirm/Ack via WithTable, WAL reclaim, Fence/Unfence/
+// UnfenceFollower, AppendTermBarrier, TruncateUnappliedSuffix, TruncateWAL,
+// and RebuildFromWAL.
+func TestQueueShardReplicaLifecycle(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+
+	// Commit 3 keeps ShardKindQueue out of knownShardKinds while supporting
+	// String/ParseShardKind and Replica wiring.
+	parsed, err := ParseShardKind("queue")
+	require.NoError(t, err)
+	require.Equal(t, ShardKindQueue, parsed)
+	require.Equal(t, "queue", ShardKindQueue.String())
+	require.False(t, NewShardKindSet(ShardKindQueue).Valid())
+
+	coord, tbl, shardID, primaryID, _ := prereqTwoNodeKVTable(t, clk)
+	mt := NewMemTransport(clk)
+
+	qs, w, wc := openTestQueueShard(t, clk, shardID, 9101, true, nil)
+	require.Equal(t, shardID, qs.ShardID())
+	require.True(t, qs.IsFenced())
+
+	// FenceCh is closed while StartFenced is true.
+	select {
+	case <-qs.FenceCh():
+	default:
+		t.Fatalf("expected FenceCh closed while fenced")
+	}
+
+	addr := primaryID + ":9000"
+	// Leave Kind unset to verify ReplicaConfig.withDefaults infers ShardKindQueue.
+	rep, err := NewReplica(ReplicaConfig{
+		ShardID:     shardID,
+		NodeID:      primaryID,
+		BootID:      "boot-" + primaryID,
+		SelfAddr:    addr,
+		Clock:       clk,
+		WALCoord:    wc,
+		Coordinator: coord,
+		Transport:   mt.Client(addr),
+		Store:       qs,
+	})
+	require.NoError(t, err)
+	t.Cleanup(rep.Stop)
+
+	require.Equal(t, ShardKindQueue, rep.Kind())
+
+	// Promote single in-sync replica to ModePrimary.
+	require.NoError(t, rep.ApplyTable(ctx, tbl))
+	rep.OnReportAck(clk.MonoNow(), 30*time.Second, clk.NowMS())
+	require.Equal(t, ModePrimary, rep.Mode())
+	require.False(t, qs.IsFenced())
+
+	// FenceCh is open after Unfence.
+	select {
+	case <-qs.FenceCh():
+		t.Fatalf("expected FenceCh open after primary promotion")
+	default:
+	}
+
+	ptr := queueTestPtr(1, 10, 100)
+	gid := queueTestGroupID(1)
+	now := clk.NowMS()
+
+	// Full primary lifecycle through WithTable: Enqueue -> Claim -> Confirm -> Ack.
+	var enqResp stqueue.EnqueueResp
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		var opErr error
+		enqResp, opErr = tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("job-1"),
+			GroupID: gid,
+			AtMS:    now,
+			Payload: []byte("payload-1"),
+		})
+		return opErr
+	}))
+	require.NotZero(t, enqResp.LSN)
+
+	var claimed stqueue.ClaimBatchResp
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		var opErr error
+		claimed, opErr = tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    4,
+			Provisional: true,
+			ClientID:    "worker-1",
+		})
+		return opErr
+	}))
+	require.Len(t, claimed.Items, 1)
+	require.Equal(t, shardID, stqueue.ShardIDFromLeaseToken(claimed.Items[0].LeaseToken))
+
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		return tbl.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			ItemIDHash: claimed.Items[0].ItemIDHash,
+			LeaseToken: claimed.Items[0].LeaseToken,
+			LeaseTTLMS: 5000,
+			ClientID:   "worker-1",
+		})
+	}))
+
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		return tbl.AckLease(ctx, stqueue.AckLeaseReq{
+			ItemIDHash: claimed.Items[0].ItemIDHash,
+			LeaseToken: claimed.Items[0].LeaseToken,
+			ClientID:   "worker-1",
+		})
+	}))
+
+	// Enqueue one more item so state is non-empty for WAL reclaim.
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("job-2"),
+			GroupID: gid,
+			AtMS:    now + 100,
+			Payload: []byte("payload-2"),
+		})
+		return opErr
+	}))
+
+	// ReclaimWALContext and ReclaimWAL persist committed LSN, write a 0x13
+	// checkpoint, and report the updated shard checkpoint to WALCoord.
+	require.NoError(t, qs.ReclaimWALContext(ctx))
+	require.NoError(t, qs.ReclaimWAL())
+	_, err = wc.Reclaim(0)
+	require.NoError(t, err)
+	require.Greater(t, qs.PersistedCommitLSN(), uint64(0))
+	require.Greater(t, qs.LastCheckpointLSN(), uint64(0))
+	require.Greater(t, w.Checkpoint(shardID), uint64(0))
+
+	// Stop the Replica actor so we can exercise low-level Fence, barrier,
+	// UnfenceFollower, TruncateUnappliedSuffix, TruncateWAL, and RebuildFromWAL
+	// directly on QueueShard without the actor racing our transitions.
+	rep.Stop()
+
+	fencedCh := qs.FenceCh()
+	fTerm, fLSN, fHash, err := qs.Fence()
+	require.NoError(t, err)
+	require.True(t, qs.IsFenced())
+	require.NotZero(t, fLSN)
+	select {
+	case <-fencedCh:
+	default:
+		t.Fatalf("Fence must close FenceCh")
+	}
+
+	// Primary write while fenced is rejected with engine.ErrFenced.
+	err = qs.WithTable(func(tbl *stqueue.Table) error {
+		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("blocked-fenced"),
+			GroupID: gid,
+			AtMS:    now,
+			Payload: []byte("x"),
+		})
+		return opErr
+	})
+	require.ErrorIs(t, err, engine.ErrFenced)
+
+	// AppendTermBarrier advances term and LSN.
+	newTerm := fTerm + 1
+	barrierLSN, err := qs.AppendTermBarrier(newTerm)
+	require.NoError(t, err)
+	require.Equal(t, fLSN+1, barrierLSN)
+	require.Equal(t, newTerm, qs.Term())
+	_, durAfterBarrier, _, hashAfterBarrier := qs.WALState()
+	require.Equal(t, barrierLSN, durAfterBarrier)
+	qs.SetCommittedLSN(barrierLSN)
+	require.NoError(t, qs.FlushPendingReplicatedContext(ctx))
+
+	// UnfenceFollower clears IsFenced while keeping primary writes blocked.
+	qs.UnfenceFollower(newTerm)
+	require.False(t, qs.IsFenced())
+	err = qs.WithTable(func(tbl *stqueue.Table) error {
+		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("blocked-follower"),
+			GroupID: gid,
+			AtMS:    now,
+			Payload: []byte("x"),
+		})
+		return opErr
+	})
+	require.ErrorIs(t, err, engine.ErrFenced)
+
+	// Append an uncommitted replicated record above committed barrierLSN, then
+	// truncate it via TruncateUnappliedSuffix.
+	uncommittedRec := queueTestEnqueueRecord(
+		shardID, newTerm, barrierLSN+1, hashAfterBarrier,
+		ptr, "uncommitted-1", gid, now, now, []byte("u1"),
+	)
+	require.NoError(t, qs.ApplyReplicatedWithCommit([]wal.Record{uncommittedRec}, barrierLSN))
+	require.Equal(t, barrierLSN, qs.CommittedLSN())
+	_, durUncommitted, _, _ := qs.WALState()
+	require.Equal(t, barrierLSN+1, durUncommitted)
+
+	require.NoError(t, qs.TruncateUnappliedSuffix(barrierLSN, newTerm, hashAfterBarrier))
+	_, durAfterTrunc, _, hashAfterTrunc := qs.WALState()
+	require.Equal(t, barrierLSN, durAfterTrunc)
+	require.Equal(t, hashAfterBarrier, hashAfterTrunc)
+
+	// Append another uncommitted record, fence, then exercise TruncateWAL +
+	// RebuildFromWAL.
+	uncommittedRec2 := queueTestEnqueueRecord(
+		shardID, newTerm, barrierLSN+1, hashAfterBarrier,
+		ptr, "uncommitted-2", gid, now, now, []byte("u2"),
+	)
+	require.NoError(t, qs.ApplyReplicatedWithCommit([]wal.Record{uncommittedRec2}, barrierLSN))
+	_, _, _, err = qs.Fence()
+	require.NoError(t, err)
+	require.NoError(t, qs.TruncateWAL(newTerm, barrierLSN, hashAfterBarrier))
+	require.NoError(t, qs.RebuildFromWAL(barrierLSN))
+
+	// Unfence as primary in next term and verify writes succeed again.
+	qs.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		qs.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+	qs.SetReadCommitWaiter(nil)
+	qs.Unfence(newTerm + 1)
+	require.False(t, qs.IsFenced())
+	require.Equal(t, newTerm+1, qs.Term())
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("job-after-unfence"),
+			GroupID: gid,
+			AtMS:    now,
+			Payload: []byte("ok"),
+		})
+		return opErr
+	}))
+	_ = fHash
+}
+
+// TestQueueShardErrorMapping verifies all 5 sentinel error mappings between
+// stqueue/coldqueue and cluster/engine, LocalSyncReplicationHook bridging, and
+// that UnhealthyError() stays nil under transient ErrArenaFull.
+func TestQueueShardErrorMapping(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	const shardID uint32 = 21
+
+	qs, _, _ := openTestQueueShard(t, clk, shardID, 9201, false, func(cfg *QueueShardConfig) {
+		cfg.CommitTracking = true
+		cfg.StartFenced = true
+	})
+
+	ptr := queueTestPtr(2, 20, 200)
+	gid := queueTestGroupID(2)
+	now := clk.NowMS()
+
+	// 1. stqueue.ErrFenced -> engine.ErrFenced.
+	err := qs.WithTable(func(tbl *stqueue.Table) error {
+		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("fenced-item"),
+			GroupID: gid,
+			AtMS:    now,
+			Payload: []byte("p"),
+		})
+		return opErr
+	})
+	require.ErrorIs(t, err, engine.ErrFenced)
+	require.ErrorIs(t, err, stqueue.ErrFenced)
+
+	// 2. stqueue.ErrMutationOutcomeUnknown -> engine.ErrMutationOutcomeUnknown
+	//    (exercising LocalSyncReplicationHook adapter as well).
+	boom := errors.New("quorum timeout")
+	lsHook := &queueTestLocalSyncHook{
+		onMutation: func(_ context.Context, _ wal.Record, waitLocal func() error) error {
+			if err := waitLocal(); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, boom)
+		},
+	}
+	qs.SetReplicationHook(lsHook)
+	qs.Unfence(2)
+
+	err = qs.WithTable(func(tbl *stqueue.Table) error {
+		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("unknown-item"),
+			GroupID: gid,
+			AtMS:    now,
+			Payload: []byte("p"),
+		})
+		return opErr
+	})
+	require.Equal(t, int32(1), lsHook.localSyncCalls.Load(), "LocalSyncReplicationHook must be bridged")
+	require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
+	require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
+	require.ErrorIs(t, err, boom)
+
+	// Commit one record cleanly so committedLSN >= 1.
+	qs.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		qs.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+	var okResp stqueue.EnqueueResp
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		var opErr error
+		okResp, opErr = tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("committed-item"),
+			GroupID: gid,
+			AtMS:    now,
+			Payload: []byte("p"),
+		})
+		return opErr
+	}))
+	require.GreaterOrEqual(t, okResp.LSN, uint64(1))
+	require.NoError(t, qs.FlushPendingReplicatedContext(ctx))
+
+	// 3. stqueue.ErrSuffixAlreadyApplied -> engine.ErrSuffixAlreadyApplied.
+	_, _, _, err = qs.Fence()
+	require.NoError(t, err)
+	err = qs.TruncateUnappliedSuffix(0, 2, 0)
+	require.ErrorIs(t, err, engine.ErrSuffixAlreadyApplied)
+	require.ErrorIs(t, err, stqueue.ErrSuffixAlreadyApplied)
+
+	// 4. stqueue.ErrNeedCatchup -> ErrNeedCatchup (and coldqueue.ErrNeedsCatchup -> ErrNeedCatchup).
+	err = qs.RebuildFromWAL(0)
+	require.ErrorIs(t, err, ErrNeedCatchup)
+	require.ErrorIs(t, err, stqueue.ErrNeedCatchup)
+	require.ErrorIs(t, err, wal.ErrTruncateBelowCommitted)
+
+	require.NoError(t, qs.WipeForInstall())
+	require.True(t, qs.NeedsCatchup())
+	_, _, _, _, err = qs.PinSnapshotWithHandle(0)
+	require.ErrorIs(t, err, ErrNeedCatchup)
+	qs.AbortSnapshotInstall()
+
+	// 5. stqueue.ErrClosed -> engine.ErrEngineClosed.
+	require.NoError(t, qs.Close())
+	err = qs.WithTable(func(*stqueue.Table) error { return nil })
+	require.ErrorIs(t, err, engine.ErrEngineClosed)
+	require.ErrorIs(t, err, stqueue.ErrClosed)
+	require.ErrorIs(t, qs.FlushWAL(), engine.ErrEngineClosed)
+	require.ErrorIs(t, qs.ApplyReplicatedWithCommit(nil, 1), engine.ErrEngineClosed)
+	require.ErrorIs(t, qs.ReclaimWALContext(ctx), engine.ErrEngineClosed)
+
+	// 6. UnhealthyError() MUST remain nil on transient stqueue.ErrArenaFull.
+	w2, err := wal.Open(sim.NewSimFS(sim.NewRand(9299)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w2.Close() })
+
+	arenaQS, err := OpenQueueShard(QueueShardConfig{
+		ShardID:       22,
+		VShard:        22,
+		Clock:         clk,
+		WAL:           w2,
+		ColdStore:     nil, // no cold store so ErrArenaFull stays latched in Table.LastApplyError
+		StartFenced:   true,
+		DeferApply:    false,
+		OverlayBytes:  1 << 20,
+		ArenaMaxBytes: 8 << 10,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = arenaQS.Close() })
+	arenaQS.UnfenceFollower(1)
+
+	bigPayload := make([]byte, 2048)
+	var prevHash uint64
+	var sawArenaFull bool
+	for lsn := uint64(1); lsn <= 20; lsn++ {
+		rec := queueTestEnqueueRecord(22, 1, lsn, prevHash, ptr, fmt.Sprintf("arena-%02d", lsn), gid, now+int64(lsn), now, bigPayload)
+		prevHash = rec.PrefixHash
+		require.NoError(t, arenaQS.ApplyReplicatedWithCommit([]wal.Record{rec}, lsn))
+		if errors.Is(arenaQS.LastApplyError(), stqueue.ErrArenaFull) {
+			sawArenaFull = true
+			break
+		}
+	}
+	require.True(t, sawArenaFull, "expected tight arena to trigger ErrArenaFull")
+	require.NoError(t, arenaQS.UnhealthyError(), "UnhealthyError() must return nil on transient ErrArenaFull")
+}
+
+// TestQueueShardFollowerReplicaCatchupInstall verifies 2-family
+// (SnapshotFamilyBlock + SnapshotFamilyAux) catchup install from a primary
+// Replica to a follower Replica, exercising both PebbleColdIndex (vfs.NewMem())
+// and MemColdIndex, and confirming hot items, cold items, and ColdIndex point
+// lookups survive catchup install.
+func TestQueueShardFollowerReplicaCatchupInstall(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		usePebbleIdx bool
+		wantTag      string
+	}{
+		{
+			name:         "PebbleColdIndex",
+			usePebbleIdx: true,
+			wantTag:      stqueue.SnapshotEngineTagColdIndex,
+		},
+		{
+			name:         "MemColdIndex",
+			usePebbleIdx: false,
+			wantTag:      stqueue.SnapshotEngineTagODirectMemIdx,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+			coord, tbl, shardID, primaryID, followerID := prereqTwoNodeKVTable(t, clk)
+			mt := NewMemTransport(clk)
+
+			tightHot := func(cfg *QueueShardConfig) {
+				cfg.MaxKHot = 2
+				cfg.MinKHot = 1
+				cfg.OverlayBytes = 2 << 20
+			}
+
+			pQS, _, pWC := openTestQueueShard(t, clk, shardID, 9301, tc.usePebbleIdx, tightHot)
+			fQS, _, fWC := openTestQueueShard(t, clk, shardID, 9302, tc.usePebbleIdx, tightHot)
+			require.Equal(t, tc.wantTag, pQS.SnapshotEngineTag())
+			require.Equal(t, tc.wantTag, fQS.SnapshotEngineTag())
+
+			pAddr := primaryID + ":9000"
+			fAddr := followerID + ":9000"
+
+			pRep, err := NewReplica(ReplicaConfig{
+				ShardID:           shardID,
+				NodeID:            primaryID,
+				BootID:            "boot-" + primaryID,
+				SelfAddr:          pAddr,
+				Clock:             clk,
+				WALCoord:          pWC,
+				Coordinator:       coord,
+				Transport:         mt.Client(pAddr),
+				Store:             pQS,
+				CatchupChunkBytes: 16 << 10,
+			})
+			require.NoError(t, err)
+			t.Cleanup(pRep.Stop)
+			mt.Register(pAddr, pRep.HandleRPC)
+
+			fRep, err := NewReplica(ReplicaConfig{
+				ShardID:           shardID,
+				NodeID:            followerID,
+				BootID:            "boot-" + followerID,
+				SelfAddr:          fAddr,
+				Clock:             clk,
+				WALCoord:          fWC,
+				Coordinator:       coord,
+				Transport:         mt.Client(fAddr),
+				Store:             fQS,
+				CatchupChunkBytes: 16 << 10,
+			})
+			require.NoError(t, err)
+			t.Cleanup(fRep.Stop)
+			mt.Register(fAddr, fRep.HandleRPC)
+
+			require.Equal(t, ShardKindQueue, pRep.Kind())
+			require.Equal(t, ShardKindQueue, fRep.Kind())
+
+			require.NoError(t, fRep.ApplyTable(ctx, tbl))
+			require.NoError(t, pRep.ApplyTable(ctx, tbl))
+			pRep.OnReportAck(clk.MonoNow(), 30*time.Second, clk.NowMS())
+			require.Equal(t, ModePrimary, pRep.Mode())
+
+			ptr := queueTestPtr(3, 30, 300)
+			gid := queueTestGroupID(3)
+			now := clk.NowMS()
+			payload := make([]byte, 512)
+			for i := range payload {
+				payload[i] = byte((i % 251) + 1)
+			}
+
+			// Enqueue enough items to populate both hot DRAM and cold storage
+			// (plus ColdIndex entries).
+			const totalItems = 18
+			for i := 1; i <= totalItems; i++ {
+				itemID := fmt.Sprintf("catchup-item-%03d", i)
+				require.NoError(t, pQS.WithTable(func(tbl *stqueue.Table) error {
+					_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+						Pointer: ptr,
+						ItemID:  []byte(itemID),
+						GroupID: gid,
+						AtMS:    now + int64(i)*1000,
+						Payload: payload,
+					})
+					return opErr
+				}))
+			}
+
+			// Run a checkpoint + verify both Block and Aux files are present
+			// via PinSnapshotWithHandle and legacy PinSnapshot fallback.
+			_, pDur, _, _ := pQS.WALState()
+			require.NoError(t, pQS.FlushForSnapshot(ctx, pDur, 0))
+			pinID, snapLSN, files, unpin, err := pQS.PinSnapshotWithHandle(pDur)
+			require.NoError(t, err)
+			require.Equal(t, pDur, snapLSN)
+			require.Equal(t, snapLSN, pQS.MinActiveSnapLSN())
+			var blockCount, auxCount int
+			for _, f := range files {
+				switch f.Family {
+				case SnapshotFamilyBlock:
+					blockCount++
+				case SnapshotFamilyAux:
+					auxCount++
+				}
+				if f.Size > 0 {
+					buf := make([]byte, min(f.Size, 64))
+					n, rErr := pQS.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, 0, buf)
+					if rErr != nil && !errors.Is(rErr, io.EOF) {
+						t.Fatalf("ReadSnapshotChunkForPin(%v, %s): %v", f.Family, f.Name, rErr)
+					}
+					require.Greater(t, n, 0)
+				}
+			}
+			require.Greater(t, blockCount, 0, "expected block family files in queue snapshot")
+			require.Greater(t, auxCount, 0, "expected aux family files in queue snapshot")
+			unpin()
+			require.Zero(t, pQS.MinActiveSnapLSN())
+
+			// Also verify legacy PinSnapshot + ReadSnapshotChunk fallback works.
+			legLSN, legFiles, legUnpin, err := pQS.PinSnapshot(pDur)
+			require.NoError(t, err)
+			require.Equal(t, pDur, legLSN)
+			for _, f := range legFiles {
+				if f.Size > 0 {
+					buf := make([]byte, min(f.Size, 32))
+					n, rErr := pQS.ReadSnapshotChunk(f.Family, f.Name, 0, buf)
+					if rErr != nil && !errors.Is(rErr, io.EOF) {
+						t.Fatalf("ReadSnapshotChunk(%v, %s): %v", f.Family, f.Name, rErr)
+					}
+					require.Greater(t, n, 0)
+					break
+				}
+			}
+			legUnpin()
+
+			// Run end-to-end 2-replica catchup through Replica.RunFullCatchup
+			// (exercises FlushForSnapshot, PinSnapshotWithHandle,
+			// ReadSnapshotChunkForPin, WipeForInstall, WriteSnapshotChunk,
+			// FinalizeSnapshotFile, ResetFromSnapshot across both families!).
+			catchupFS := sim.NewSimFS(sim.NewRand(9303))
+			require.NoError(t, fRep.RunFullCatchup(ctx, pAddr, catchupFS))
+			require.False(t, fQS.NeedsCatchup())
+			require.GreaterOrEqual(t, fQS.AppliedLSN(), pDur)
+
+			pStats := pQS.Table().Stats()
+			fStats := fQS.Table().Stats()
+			require.Equal(t, int64(totalItems), fStats.BacklogSize)
+			require.Equal(t, pStats.BacklogSize, fStats.BacklogSize)
+			require.Greater(t, fStats.HotItemCount, int64(0), "expected hot items after catchup install")
+			require.Greater(t, fStats.ColdItemCount, int64(0), "expected cold items after catchup install")
+
+			// Verify every single item (hot AND cold) is retrievable via GetItem
+			// (exercising ColdIndex lookups for cold items!).
+			for i := 1; i <= totalItems; i++ {
+				itemID := fmt.Sprintf("catchup-item-%03d", i)
+				hash := stqueue.HashItemID([]byte(itemID))
+				var got stqueue.StoredItem
+				require.NoError(t, fQS.WithTable(func(tbl *stqueue.Table) error {
+					var gErr error
+					got, gErr = tbl.GetItem(ctx, hash)
+					return gErr
+				}))
+				require.Equal(t, []byte(itemID), got.ItemID)
+				require.Equal(t, payload, got.Payload)
+			}
+
+			// Verify MaintainCold works cleanly on the installed follower.
+			_, err = fQS.MaintainCold(ctx, clk.NowMS())
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestQueueShardFollowerArenaFullRecoveryThroughFollower drives a cluster
+// Follower + QueueShard under a tight arena limit and verifies that:
+//   - Follower.HandleBatch keeps acking without tripping ApplyDiverged or
+//     NeedsCatchup when DRAM apply hits transient ErrArenaFull;
+//   - UnhealthyError() stays nil throughout;
+//   - the background applier spills cold headroom and recovers;
+//   - FlushPendingReplicatedContext converges cleanly so promotion succeeds.
+func TestQueueShardFollowerArenaFullRecoveryThroughFollower(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	const shardID uint32 = 31
+
+	qs, w, _ := openTestQueueShard(t, clk, shardID, 9401, true, func(cfg *QueueShardConfig) {
+		cfg.StartFenced = true
+		cfg.CommitTracking = true
+		cfg.DeferApply = true
+		cfg.OverlayBytes = 2 << 20
+		cfg.ArenaMaxBytes = 16 << 10 // Tight arena to force transient ErrArenaFull.
+		cfg.MaxKHot = 2
+		cfg.MinKHot = 1
+	})
+	qs.UnfenceFollower(2)
+
+	f := NewFollower(shardID, qs, clk)
+	f.SetWAL(w)
+
+	ptr := queueTestPtr(4, 40, 400)
+	gid := queueTestGroupID(4)
+	now := clk.NowMS()
+	payload := make([]byte, 1024)
+	for i := range payload {
+		payload[i] = byte((i % 251) + 1)
+	}
+
+	const totalItems = 40
+	var prevHash uint64
+	for i := uint64(1); i <= totalItems; i++ {
+		rec := queueTestEnqueueRecord(
+			shardID, 2, i, prevHash,
+			ptr, fmt.Sprintf("follower-arena-%03d", i), gid, now+int64(i)*10, now, payload,
+		)
+		ack := f.HandleBatch(ReplBatchMsg{
+			ShardID:            shardID,
+			Epoch:              1,
+			Term:               2,
+			PrevLSN:            i - 1,
+			PrevPrefixHash:     prevHash,
+			LeaderCommittedLSN: i,
+			Records:            []wal.Record{rec},
+		})
+		require.True(t, ack.OK, "HandleBatch(lsn=%d) must ack cleanly under arena pressure, err=%s", i, ack.ErrMsg)
+		require.False(t, ack.NeedCatchup, "HandleBatch(lsn=%d) must not trigger NeedCatchup", i)
+		require.False(t, f.NeedsCatchup(), "Follower.NeedsCatchup must stay false")
+		require.False(t, f.atomicApplyDiverged.Load(), "Follower.applyDiverged must stay false")
+		require.NoError(t, qs.UnhealthyError(), "UnhealthyError must stay nil under arena pressure")
+		prevHash = rec.PrefixHash
+	}
+
+	// Wait for the background applier to drain committed records (spilling to
+	// cold storage as needed) and also verify FlushPendingReplicatedContext
+	// converges cleanly for promotion.
+	queueWaitUntil(t, 5*time.Second, func() {
+		clk.Advance(10 * time.Millisecond)
+	}, func() bool {
+		return qs.AppliedLSN() == totalItems && qs.LastApplyError() == nil && !qs.HasPendingApply()
+	}, fmt.Sprintf("applier recovery (applied=%d committed=%d err=%v)", qs.AppliedLSN(), qs.CommittedLSN(), qs.LastApplyError()))
+
+	require.NoError(t, qs.FlushPendingReplicatedContext(ctx))
+	require.NoError(t, qs.UnhealthyError())
+	require.Equal(t, uint64(totalItems), qs.AppliedLSN())
+	require.Equal(t, uint64(totalItems), qs.CommittedLSN())
+	require.False(t, qs.HasPendingApply())
+
+	stats := qs.Table().Stats()
+	require.Equal(t, int64(totalItems), stats.BacklogSize)
+	require.Greater(t, stats.ColdItemCount, int64(0), "expected items spilled to cold storage")
+
+	// Simulate promotion: Unfence in term 3 and verify a primary write succeeds.
+	qs.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		qs.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+	qs.Unfence(3)
+	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("post-promote-item"),
+			GroupID: gid,
+			AtMS:    now + 1000,
+			Payload: []byte("promoted"),
+		})
+		return opErr
+	}))
+	require.Equal(t, int64(totalItems+1), qs.Table().Stats().BacklogSize)
+}

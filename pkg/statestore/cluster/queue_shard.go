@@ -1,0 +1,703 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
+	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+const defaultQueueReclaimTimeout = 10 * time.Second
+
+// QueueShardConfig configures a QueueShard adapter over a *stqueue.Shard.
+type QueueShardConfig struct {
+	ShardID    uint32
+	VShard     coldqueue.VShardID
+	Clock      sys.Clock
+	WALCoord   *wal.NodeWALCoordinator
+	WAL        *wal.WAL
+	ColdStore  coldqueue.ColdQueueStore
+	ColdIndex  stqueue.ColdIndex
+	Observer   stqueue.ReadyObserver
+	RecordType wal.RecordType
+	Term       uint64
+
+	StartFenced      bool
+	CommitTracking   bool
+	StageOnly        bool
+	AutoPersist      bool
+	AutoPersistInWAL bool
+
+	// DeferApply enables off-ack-path follower apply via stqueue.Shard's
+	// background applier goroutine.
+	DeferApply bool
+	// OnOverlayPressure is invoked (non-blocking) when overlay usage reaches
+	// OverlayPressureBytes or CanAdmitReplicatedBatch rejects a batch.
+	OnOverlayPressure    func()
+	OverlayPressureBytes int64
+	// LeaseTokenPrefix overrides the upper 20-bit ShardID prefix embedded in
+	// lease tokens. When 0 and ShardID > 0, defaults to
+	// stqueue.LeaseTokenPrefixForShard(ShardID).
+	LeaseTokenPrefix uint64
+
+	// Table tuning options forwarded to stqueue.ShardOptions.
+	OverlayBytes            int64
+	MaxHotDRAMBytes         int64
+	ArenaMaxBytes           int64
+	MaxKHot                 int
+	MinKHot                 int
+	L0SlotMaxBytes          int64
+	MaxParkTTLMS            int64
+	DefaultProvisionalTTLMS int64
+	DefaultLeaseTTLMS       int64
+	PoisonOnFree            bool
+}
+
+type queueLegacyPinKey struct {
+	family SnapshotFileFamily
+	name   string
+}
+
+type queueLegacyPin struct {
+	pinID uint64
+	files map[queueLegacyPinKey]struct{}
+}
+
+// QueueShard is a thin cluster adapter over *stqueue.Shard that exposes queue
+// shards through the cluster Replica, Follower, WAL reclamation, and 2-family
+// file snapshot catchup interfaces without reaching into queue.Table locks.
+type QueueShard struct {
+	shard *stqueue.Shard
+	clock sys.Clock
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// legacyPinMu tracks pins opened via the handle-free PinSnapshot API so
+	// ReadSnapshotChunk can route to ReadSnapshotChunkForPin. Never held while
+	// calling into stqueue.Shard.
+	legacyPinMu sync.Mutex
+	legacyPins  []queueLegacyPin
+}
+
+var (
+	_ followerStore            = (*QueueShard)(nil)
+	_ commitTrackedStore       = (*QueueShard)(nil)
+	_ contextFlushPendingStore = (*QueueShard)(nil)
+	_ healthCheckStore         = (*QueueShard)(nil)
+	_ shardStore               = (*QueueShard)(nil)
+	_ reclaimableStore         = (*QueueShard)(nil)
+	_ contextReclaimableStore  = (*QueueShard)(nil)
+	_ FileSnapshotStore        = (*QueueShard)(nil)
+	_ PinnedSnapshotStore      = (*QueueShard)(nil)
+	_ io.Closer                = (*QueueShard)(nil)
+)
+
+// OpenQueueShard opens the underlying *stqueue.Shard and wraps it in a
+// QueueShard adapter ready to mount on a cluster Replica or Node.
+func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
+	clk := cfg.Clock
+	if clk == nil {
+		clk = sys.NewRealClock()
+	}
+	vshard := cfg.VShard
+	if vshard == 0 {
+		vshard = coldqueue.VShardID(cfg.ShardID)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sh, err := stqueue.OpenShard(ctx, stqueue.ShardOptions{
+		ShardID:                 cfg.ShardID,
+		VShard:                  vshard,
+		WAL:                     cfg.WAL,
+		WALCoord:                cfg.WALCoord,
+		Cold:                    cfg.ColdStore,
+		ColdIndex:               cfg.ColdIndex,
+		Clock:                   clk,
+		Observer:                cfg.Observer,
+		RecordType:              cfg.RecordType,
+		Term:                    cfg.Term,
+		StartFenced:             cfg.StartFenced,
+		CommitTracking:          cfg.CommitTracking,
+		StageOnly:               cfg.StageOnly,
+		AutoPersist:             cfg.AutoPersist,
+		AutoPersistInWAL:        cfg.AutoPersistInWAL,
+		DeferApply:              cfg.DeferApply,
+		OnOverlayPressure:       cfg.OnOverlayPressure,
+		OverlayPressureBytes:    cfg.OverlayPressureBytes,
+		LeaseTokenPrefix:        cfg.LeaseTokenPrefix,
+		OverlayBytes:            cfg.OverlayBytes,
+		MaxHotDRAMBytes:         cfg.MaxHotDRAMBytes,
+		ArenaMaxBytes:           cfg.ArenaMaxBytes,
+		MaxKHot:                 cfg.MaxKHot,
+		MinKHot:                 cfg.MinKHot,
+		L0SlotMaxBytes:          cfg.L0SlotMaxBytes,
+		MaxParkTTLMS:            cfg.MaxParkTTLMS,
+		DefaultProvisionalTTLMS: cfg.DefaultProvisionalTTLMS,
+		DefaultLeaseTTLMS:       cfg.DefaultLeaseTTLMS,
+		PoisonOnFree:            cfg.PoisonOnFree,
+	})
+	if err != nil {
+		cancel()
+		return nil, mapQueueError(err)
+	}
+	return &QueueShard{
+		shard:  sh,
+		clock:  clk,
+		ctx:    ctx,
+		cancel: cancel,
+	}, nil
+}
+
+// mapQueueError translates stqueue/coldqueue lifecycle sentinels into the
+// cluster/engine sentinels expected by Replica, Follower, and Node while
+// preserving the original error chain via %w wrapping.
+func mapQueueError(err error) error {
+	if err == nil {
+		return nil
+	}
+	mapped := err
+	if errors.Is(err, stqueue.ErrFenced) && !errors.Is(mapped, engine.ErrFenced) {
+		mapped = fmt.Errorf("%w: %w", engine.ErrFenced, mapped)
+	}
+	if errors.Is(err, stqueue.ErrClosed) && !errors.Is(mapped, engine.ErrEngineClosed) {
+		mapped = fmt.Errorf("%w: %w", engine.ErrEngineClosed, mapped)
+	}
+	if errors.Is(err, stqueue.ErrSuffixAlreadyApplied) && !errors.Is(mapped, engine.ErrSuffixAlreadyApplied) {
+		mapped = fmt.Errorf("%w: %w", engine.ErrSuffixAlreadyApplied, mapped)
+	}
+	if (errors.Is(err, stqueue.ErrNeedCatchup) || errors.Is(err, coldqueue.ErrNeedsCatchup)) && !errors.Is(mapped, ErrNeedCatchup) {
+		mapped = fmt.Errorf("%w: %w", ErrNeedCatchup, mapped)
+	}
+	if errors.Is(err, stqueue.ErrNotFenced) && !errors.Is(mapped, ErrNotFenced) {
+		mapped = fmt.Errorf("%w: %w", ErrNotFenced, mapped)
+	}
+	// Wrap ErrMutationOutcomeUnknown outermost so post-stage ambiguity always
+	// takes precedence over pre-stage fencing in Node.mapFencedError.
+	if errors.Is(err, stqueue.ErrMutationOutcomeUnknown) && !errors.Is(mapped, engine.ErrMutationOutcomeUnknown) {
+		mapped = fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapped)
+	}
+	return mapped
+}
+
+func mapEngineHookError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) && !errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
+		return fmt.Errorf("%w: %w", stqueue.ErrMutationOutcomeUnknown, err)
+	}
+	return err
+}
+
+type queueRepHookAdapter struct {
+	hook engine.ReplicationHook
+}
+
+func (a queueRepHookAdapter) OnMutation(ctx context.Context, rec wal.Record) error {
+	return mapEngineHookError(a.hook.OnMutation(ctx, rec))
+}
+
+type queueLocalSyncRepHookAdapter struct {
+	hook engine.LocalSyncReplicationHook
+}
+
+func (a queueLocalSyncRepHookAdapter) OnMutation(ctx context.Context, rec wal.Record) error {
+	return mapEngineHookError(a.hook.OnMutation(ctx, rec))
+}
+
+func (a queueLocalSyncRepHookAdapter) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
+	return mapEngineHookError(a.hook.OnMutationWithLocalSync(ctx, rec, waitLocal))
+}
+
+var (
+	_ stqueue.ReplicationHook          = queueRepHookAdapter{}
+	_ stqueue.LocalSyncReplicationHook = queueLocalSyncRepHookAdapter{}
+)
+
+// ============================================================================
+// QueueShard accessors and Node helpers
+// ============================================================================
+
+// ShardID returns this shard's identifier.
+func (s *QueueShard) ShardID() uint32 {
+	return s.shard.ShardID()
+}
+
+// Shard returns the underlying *stqueue.Shard.
+func (s *QueueShard) Shard() *stqueue.Shard {
+	return s.shard
+}
+
+// Table returns the underlying shard's active *stqueue.Table.
+func (s *QueueShard) Table() *stqueue.Table {
+	return s.shard.Table()
+}
+
+// WithTable runs fn against the shard's active *stqueue.Table while pinning it
+// open against concurrent snapshot installs or Close, mapping lifecycle errors
+// to cluster/engine sentinels.
+func (s *QueueShard) WithTable(fn func(*stqueue.Table) error) error {
+	return mapQueueError(s.shard.WithTable(fn))
+}
+
+// HasPendingApply reports whether this shard has committed records not yet
+// applied to DRAM or a recorded Table apply error awaiting retry.
+func (s *QueueShard) HasPendingApply() bool {
+	return s.shard.HasPendingApply()
+}
+
+// NotifyPersistedCommit pushes any WAL-persisted commit watermark into the
+// Table and wakes the per-shard background applier goroutine.
+func (s *QueueShard) NotifyPersistedCommit() {
+	s.shard.NotifyPersistedCommit()
+}
+
+// MaintainCold runs one bounded step of cold storage maintenance using the
+// shard's store-side active snapshot pin watermark.
+func (s *QueueShard) MaintainCold(ctx context.Context, nowMS int64) (stqueue.ColdMaintStats, error) {
+	stats, err := s.shard.MaintainCold(ctx, nowMS, s.shard.MinActiveSnapLSN())
+	return stats, mapQueueError(err)
+}
+
+// MinActiveSnapLSN returns the lowest non-zero snapshot LSN currently pinned on
+// this shard, or 0 if no snapshots are pinned.
+func (s *QueueShard) MinActiveSnapLSN() uint64 {
+	return s.shard.MinActiveSnapLSN()
+}
+
+// FenceCh returns a channel that is closed while the shard is fenced and
+// replaced with a fresh open channel on Unfence.
+func (s *QueueShard) FenceCh() <-chan struct{} {
+	return s.shard.FenceCh()
+}
+
+// OverlayBytes returns the overlay memory currently used in bytes.
+func (s *QueueShard) OverlayBytes() int64 {
+	if tbl := s.shard.Table(); tbl != nil {
+		return tbl.OverlayBytes()
+	}
+	return 0
+}
+
+// OverlayBudget returns the configured overlay memory budget in bytes.
+func (s *QueueShard) OverlayBudget() int64 {
+	if tbl := s.shard.Table(); tbl != nil {
+		return tbl.OverlayBudget()
+	}
+	return 0
+}
+
+// LastApplyError returns the most recent Table apply error, or nil if clear.
+func (s *QueueShard) LastApplyError() error {
+	if tbl := s.shard.Table(); tbl != nil {
+		return mapQueueError(tbl.LastApplyError())
+	}
+	return nil
+}
+
+// PersistedCommitLSN returns the shard's commit watermark durably persisted in
+// a synced WAL batch or wal.ckpt.
+func (s *QueueShard) PersistedCommitLSN() uint64 {
+	return s.shard.PersistedCommittedLSN()
+}
+
+// DurableLSN returns the shard's durable WAL LSN.
+func (s *QueueShard) DurableLSN() uint64 {
+	return s.shard.DurableLSN()
+}
+
+// LastCheckpointLSN returns the highest durably published 0x13 checkpoint LSN.
+func (s *QueueShard) LastCheckpointLSN() uint64 {
+	return s.shard.LastCheckpointLSN()
+}
+
+// ============================================================================
+// followerStore, commitTrackedStore, contextFlushPendingStore, healthCheckStore
+// ============================================================================
+
+// ApplyReplicated durably appends replicated WAL records for this shard and
+// advances the commit watermark.
+func (s *QueueShard) ApplyReplicated(recs []wal.Record) error {
+	return mapQueueError(s.shard.ApplyReplicated(recs))
+}
+
+// ApplyReplicatedWithCommit durably appends recs into the local WAL, admits
+// queue records into the Table overlay, and advances the commit watermark up
+// to min(leaderCommittedLSN, max(walLastLSN, durableLSN)).
+func (s *QueueShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
+	return mapQueueError(s.shard.ApplyReplicatedWithCommit(recs, leaderCommittedLSN))
+}
+
+// FlushPendingReplicated drains all committed overlay records up to
+// CommittedLSN into DRAM.
+func (s *QueueShard) FlushPendingReplicated() error {
+	return mapQueueError(s.shard.FlushPendingReplicated())
+}
+
+// FlushPendingReplicatedContext drains committed overlay records into DRAM
+// while respecting ctx cancellation.
+func (s *QueueShard) FlushPendingReplicatedContext(ctx context.Context) error {
+	return mapQueueError(s.shard.FlushPendingReplicatedContext(ctx))
+}
+
+// TruncateUnappliedSuffix durably appends a RecShardTruncate at
+// (anchorTerm, anchorLSN, anchorHash) and drops uncommitted overlay records
+// above anchorLSN.
+func (s *QueueShard) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
+	return mapQueueError(s.shard.TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash))
+}
+
+// WALState returns the shard's current (term, durableLSN, stagedLSN,
+// prefixHash).
+func (s *QueueShard) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
+	return s.shard.WALState()
+}
+
+// AppliedLSN returns the latest WAL LSN applied to the active Table's DRAM.
+func (s *QueueShard) AppliedLSN() uint64 {
+	return s.shard.AppliedLSN()
+}
+
+// CommittedLSN returns the highest committed LSN recorded on this shard.
+func (s *QueueShard) CommittedLSN() uint64 {
+	return s.shard.CommittedLSN()
+}
+
+// SetCommittedLSN monotonically advances the shard's commit watermark.
+func (s *QueueShard) SetCommittedLSN(lsn uint64) {
+	s.shard.SetCommittedLSN(lsn)
+}
+
+// EnableCommitTracking explicitly enables or disables committed-only visibility
+// tracking.
+func (s *QueueShard) EnableCommitTracking(enabled bool) {
+	s.shard.EnableCommitTracking(enabled)
+}
+
+// SetReadCommitWaiter installs or clears the waiter invoked when a reader or
+// writer waits for an uncommitted overlay record to commit.
+func (s *QueueShard) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
+	if fn == nil {
+		s.shard.SetReadCommitWaiter(nil)
+		return
+	}
+	s.shard.SetReadCommitWaiter(func(ctx context.Context, lsn uint64) error {
+		err := fn(ctx, lsn)
+		if err == nil {
+			return nil
+		}
+		if (errors.Is(err, ErrNotPrimary) || errors.Is(err, engine.ErrFenced)) && !errors.Is(err, stqueue.ErrFenced) {
+			return fmt.Errorf("%w: %w", stqueue.ErrFenced, err)
+		}
+		return err
+	})
+}
+
+// UnhealthyError returns a non-nil error only for fatal WAL, cold store, cold
+// index, or checkpoint flush failures (never transient ErrArenaFull).
+func (s *QueueShard) UnhealthyError() error {
+	return mapQueueError(s.shard.UnhealthyError())
+}
+
+// ============================================================================
+// shardStore & WAL reclamation
+// ============================================================================
+
+// Fence blocks new primary WAL staging, closes FenceCh, wakes commit waiters,
+// drains in-flight WAL staging, flushes the WAL, and returns the durable
+// (term, lastLSN, prefixHash).
+func (s *QueueShard) Fence() (term, lastLSN, prefixHash uint64, err error) {
+	term, lastLSN, prefixHash, err = s.shard.Fence()
+	return term, lastLSN, prefixHash, mapQueueError(err)
+}
+
+// Unfence sets the replication term and re-enables primary writes.
+func (s *QueueShard) Unfence(newTerm uint64) {
+	s.shard.Unfence(newTerm)
+}
+
+// UnfenceFollower clears the fenced flag for a follower while keeping primary
+// client writes blocked until the next Unfence.
+func (s *QueueShard) UnfenceFollower(newTerm uint64) {
+	s.shard.UnfenceFollower(newTerm)
+}
+
+// IsFenced reports whether primary writes are currently fenced.
+func (s *QueueShard) IsFenced() bool {
+	return s.shard.IsFenced()
+}
+
+// FlushWAL forces an immediate Fdatasync of any buffered WAL records.
+func (s *QueueShard) FlushWAL() error {
+	return mapQueueError(s.shard.FlushWAL())
+}
+
+// AppendTermBarrier durably appends a RecTermBarrier starting term on this
+// shard's WAL stream.
+func (s *QueueShard) AppendTermBarrier(term uint64) (uint64, error) {
+	lsn, err := s.shard.AppendTermBarrier(term)
+	return lsn, mapQueueError(err)
+}
+
+// TruncateWAL durably appends a RecShardTruncate at (targetTerm, targetLSN,
+// targetHash) and truncates uncommitted overlay records above targetLSN.
+func (s *QueueShard) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
+	return mapQueueError(s.shard.TruncateWALAnchor(targetTerm, targetLSN, targetHash))
+}
+
+// SetTerm updates the shard's current replication term.
+func (s *QueueShard) SetTerm(term uint64) {
+	s.shard.SetTerm(term)
+}
+
+// Term returns the shard's current replication term.
+func (s *QueueShard) Term() uint64 {
+	return s.shard.Term()
+}
+
+// SetReplicationHook installs or clears the replication hook invoked after
+// staging a primary queue mutation into the WAL.
+func (s *QueueShard) SetReplicationHook(hook engine.ReplicationHook) {
+	if hook == nil {
+		s.shard.SetReplicationHook(nil)
+		return
+	}
+	if lsh, ok := hook.(engine.LocalSyncReplicationHook); ok {
+		s.shard.SetReplicationHook(queueLocalSyncRepHookAdapter{hook: lsh})
+		return
+	}
+	s.shard.SetReplicationHook(queueRepHookAdapter{hook: hook})
+}
+
+// RebuildFromWAL drops uncommitted overlay records above maxLSN without
+// touching committed DRAM or cold storage. Returns ErrNeedCatchup if committed
+// or cold state already exceeds maxLSN.
+func (s *QueueShard) RebuildFromWAL(maxLSN uint64) error {
+	return mapQueueError(s.shard.RebuildFromWAL(maxLSN))
+}
+
+// ReclaimWAL flushes cold segments, writes a 0x13 checkpoint, persists the
+// committed LSN watermark, and advances the shard's WAL checkpoint with a
+// bounded clock timeout.
+func (s *QueueShard) ReclaimWAL() error {
+	ctx, cancel := withClockTimeout(context.Background(), s.clock, defaultQueueReclaimTimeout)
+	defer cancel()
+	return s.ReclaimWALContext(ctx)
+}
+
+// ReclaimWALContext flushes cold segments, writes a 0x13 checkpoint, persists
+// the committed LSN watermark, and advances the shard's WAL checkpoint while
+// honoring ctx cancellation.
+func (s *QueueShard) ReclaimWALContext(ctx context.Context) error {
+	return mapQueueError(s.shard.ReclaimWAL(ctx))
+}
+
+// ============================================================================
+// FileSnapshotStore & PinnedSnapshotStore
+// ============================================================================
+
+func toQueueSnapshotFamily(f SnapshotFileFamily) (stqueue.SnapshotFileFamily, error) {
+	switch f {
+	case SnapshotFamilyBlock:
+		return stqueue.SnapshotFamilyBlock, nil
+	case SnapshotFamilyAux:
+		return stqueue.SnapshotFamilyAux, nil
+	default:
+		return 0, fmt.Errorf("cluster: unknown queue snapshot file family %d", f)
+	}
+}
+
+func fromQueueSnapshotFamily(f stqueue.SnapshotFileFamily) (SnapshotFileFamily, error) {
+	switch f {
+	case stqueue.SnapshotFamilyBlock:
+		return SnapshotFamilyBlock, nil
+	case stqueue.SnapshotFamilyAux:
+		return SnapshotFamilyAux, nil
+	default:
+		return 0, fmt.Errorf("cluster: unknown queue snapshot file family %d", f)
+	}
+}
+
+func fromQueueSnapshotFiles(in []stqueue.SnapshotFile) ([]SnapshotFile, error) {
+	out := make([]SnapshotFile, 0, len(in))
+	for _, f := range in {
+		fam, err := fromQueueSnapshotFamily(f.Family)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, SnapshotFile{
+			Family: fam,
+			Name:   f.Name,
+			Size:   f.Size,
+		})
+	}
+	return out, nil
+}
+
+// SnapshotEngineTag returns the snapshot format tag for this queue shard.
+func (s *QueueShard) SnapshotEngineTag() string {
+	return s.shard.SnapshotEngineTag()
+}
+
+// NeedsCatchup reports whether local files require a full snapshot catchup
+// before serving or participating in primary elections.
+func (s *QueueShard) NeedsCatchup() bool {
+	return s.shard.NeedsCatchup()
+}
+
+// FlushForSnapshot ensures every committed record up to snapLSN is persisted
+// in wal.ckpt, applied to DRAM, and captured in a durable 0x13 checkpoint.
+func (s *QueueShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error {
+	return mapQueueError(s.shard.FlushForSnapshot(ctx, snapLSN, maxBytesPerSec))
+}
+
+// PinSnapshotWithHandle pins a committed 2-family snapshot at actualSnapLSN >=
+// minSnapLSN and returns an opaque pinID bound to that snapshot.
+func (s *QueueShard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
+	pinID, actualSnapLSN, qFiles, unpin, err := s.shard.PinSnapshotWithHandle(minSnapLSN)
+	if err != nil {
+		return 0, 0, nil, nil, mapQueueError(err)
+	}
+	files, convErr := fromQueueSnapshotFiles(qFiles)
+	if convErr != nil {
+		if unpin != nil {
+			unpin()
+		}
+		return 0, 0, nil, nil, convErr
+	}
+	return pinID, actualSnapLSN, files, unpin, nil
+}
+
+// ReadSnapshotChunkForPin reads a chunk from a file belonging to pinID in the
+// specified snapshot file family.
+func (s *QueueShard) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	qFam, err := toQueueSnapshotFamily(family)
+	if err != nil {
+		return 0, err
+	}
+	n, err := s.shard.ReadSnapshotChunkForPin(pinID, qFam, name, off, buf)
+	return n, mapQueueError(err)
+}
+
+// PinSnapshot pins a committed 2-family snapshot using the legacy handle-free
+// FileSnapshotStore interface, delegating to PinSnapshotWithHandle and tracking
+// the pin handle for ReadSnapshotChunk.
+func (s *QueueShard) PinSnapshot(minSnapLSN uint64) (actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
+	pinID, actualSnapLSN, files, rawUnpin, err := s.PinSnapshotWithHandle(minSnapLSN)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	fileSet := make(map[queueLegacyPinKey]struct{}, len(files))
+	for _, f := range files {
+		fileSet[queueLegacyPinKey{family: f.Family, name: f.Name}] = struct{}{}
+	}
+	s.legacyPinMu.Lock()
+	s.legacyPins = append(s.legacyPins, queueLegacyPin{
+		pinID: pinID,
+		files: fileSet,
+	})
+	s.legacyPinMu.Unlock()
+
+	var once sync.Once
+	unpin = func() {
+		once.Do(func() {
+			s.legacyPinMu.Lock()
+			for i, p := range s.legacyPins {
+				if p.pinID == pinID {
+					s.legacyPins = append(s.legacyPins[:i], s.legacyPins[i+1:]...)
+					break
+				}
+			}
+			s.legacyPinMu.Unlock()
+			if rawUnpin != nil {
+				rawUnpin()
+			}
+		})
+	}
+	return actualSnapLSN, files, unpin, nil
+}
+
+// ReadSnapshotChunk reads a chunk from a file pinned via the legacy PinSnapshot
+// interface by looking up the newest active legacy pin containing (family, name).
+func (s *QueueShard) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	key := queueLegacyPinKey{family: family, name: name}
+	var (
+		pinID uint64
+		found bool
+	)
+	s.legacyPinMu.Lock()
+	for i := len(s.legacyPins) - 1; i >= 0; i-- {
+		if _, ok := s.legacyPins[i].files[key]; ok {
+			pinID = s.legacyPins[i].pinID
+			found = true
+			break
+		}
+	}
+	s.legacyPinMu.Unlock()
+	if !found {
+		return 0, fmt.Errorf("cluster: queue snapshot file %q (family %d) is not pinned", name, family)
+	}
+	return s.ReadSnapshotChunkForPin(pinID, family, name, off, buf)
+}
+
+// WipeForInstall fences the shard, persists the durable install marker, marks
+// NeedsCatchup, and wipes local cold storage and ColdIndex to prepare for
+// snapshot chunk transfer.
+func (s *QueueShard) WipeForInstall() error {
+	return mapQueueError(s.shard.WipeForInstall())
+}
+
+// WriteSnapshotChunk writes one chunk of a snapshot file in the specified
+// family during catchup install.
+func (s *QueueShard) WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error {
+	qFam, err := toQueueSnapshotFamily(family)
+	if err != nil {
+		return err
+	}
+	return mapQueueError(s.shard.WriteSnapshotChunk(qFam, name, off, data))
+}
+
+// FinalizeSnapshotFile durably finalizes one snapshot file in the specified
+// family during catchup install.
+func (s *QueueShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+	qFam, err := toQueueSnapshotFamily(family)
+	if err != nil {
+		return err
+	}
+	return mapQueueError(s.shard.FinalizeSnapshotFile(qFam, name))
+}
+
+// ResetFromSnapshot atomically recovers installed cold + aux snapshot files,
+// resets the shard's WAL anchor to (term, snapLSN, prefixHash), restores a
+// fresh Table from the installed 0x13 checkpoint, and removes the install
+// marker.
+func (s *QueueShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
+	return mapQueueError(s.shard.ResetFromSnapshot(s.ctx, term, snapLSN, prefixHash))
+}
+
+// AbortSnapshotInstall aborts an in-progress snapshot install while keeping
+// the durable install marker and NeedsCatchup latched.
+func (s *QueueShard) AbortSnapshotInstall() {
+	_ = s.shard.AbortSnapshotInstall()
+}
+
+// Close cancels the shard lifecycle context and closes the underlying
+// *stqueue.Shard (closing Table, ColdQueueStore, and ColdIndex, and
+// unregistering from WALCoord without closing the shared WAL).
+func (s *QueueShard) Close() error {
+	s.cancel()
+	err := s.shard.Close()
+	s.legacyPinMu.Lock()
+	s.legacyPins = nil
+	s.legacyPinMu.Unlock()
+	return mapQueueError(err)
+}
