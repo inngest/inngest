@@ -26,8 +26,11 @@ var (
 
 	happyEyeballsDelay = 100 * time.Millisecond
 
+	// Fail connections with unacked data after this, not ~15m of tcp_retries2.
+	tcpUserTimeout = 60 * time.Second
+
 	// default dialer to use if not provided
-	defaultDialer = &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
+	defaultDialer = &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second, Control: setTCPUserTimeout}
 
 	ErrNoIPsAvailable = fmt.Errorf("no ips available for domain")
 )
