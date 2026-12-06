@@ -47,10 +47,14 @@
  *                          done, and canceled (loc, at, priority, tombstoned,
  *                          canceledInFlight, inColdSeg, alreadyDec, provisional,
  *                          token, expiresAt, owner, confirmedClaims,
- *                          confirmedScavenges, attempt)
+ *                          confirmedScavenges, attempt); DRAM tracker holds
+ *                          Hot + L0 + InProg ONLY (InTrackerSet \cap ColdSet = {})
  *   execLease              per-executor held lease handle (item, token, paused)
  *                          modeling live workers and paused/crashed zombies
- *   backlogSize            Pointer.BacklogSize (live queued head + cold count)
+ *   backlogSize            Pointer.BacklogSize: exact Hot + single-accounting-point
+ *                          Cold count (incremented ONLY on spill, decremented ONLY
+ *                          on cold consumption/trim or O(1) CancelPointer; NEVER
+ *                          decremented in CancelItem/CancelGroup/UnleasedDelete/Ack)
  *   parked                 whether pointer is currently parked
  *   parkStart              timestamp when pointer was parked
  *   parkedUntil            timestamp when park expires (<= parkStart + MaxParkTTL)
@@ -104,8 +108,11 @@
  *                          now >= expiresAt /\ token match; drop if renewed,
  *                          else requeue, drop canceled, or delete at
  *                          ScavengeDropLimit, and fence old token
- *   CancelItem             QueueShard.Cancel across head/cold/inProg
- *   CancelGroup            QueueShard.BulkCancel across head/cold/inProg
+ *   CancelItem             QueueShard.Cancel across head/cold/inProg (coldCount
+ *                          NOT decremented at cancel time)
+ *   CancelGroup            QueueShard.BulkCancel across head/cold/inProg (coldCount
+ *                          NOT decremented at cancel time)
+ *   CancelPointer          QueueShard.CancelPointer (O(1) zeroing of hot+cold+inProg)
  *   AdvanceTime            virtual clock advance (promotes newly-due pointer)
  *   ObserveExpiredPark     ConditionalUnpark stage phase: observe parked /\
  *                          now >= parkedUntil and stage pendingUnpark
@@ -145,7 +152,7 @@ CONSTANTS
   BugSequentialSkipHead,                     \* Claim on sequential pointer skips an earlier queued item
   BugStaleTokenAck,                          \* Ack ignores leaseToken check, letting a zombie ack an item
   BugZombieRequeueCanceled,                  \* Scavenge/Unclaim re-enqueues an in-flight canceled item
-  BugDoubleDecrementColdCancel,              \* RefillColdToHead decrements backlogSize again on tombstoned cold item
+  BugDoubleDecrementColdCancel,              \* CancelItem/CancelGroup/UnleasedDelete erroneously decrements backlogSize on cold items, causing double-decrement when RefillColdToHead consumes them
   BugUnboundedPark,                          \* UnclaimAndPark ignores MaxParkTTL cap
   BugProvisionalBurnsAttempt,                \* ApplyScavenge increments confirmedScavenges for provisional expiry
   BugSequentialStrandedAfterAck,             \* AckLease forgets to re-register sequential pointer in ready queue
@@ -245,14 +252,17 @@ CanceledSetOf(m) == {i \in Items : m[i].loc = "canceled"
 
 LiveQueuedOf(m)  == {i \in Items : m[i].loc \in {"head", "cold"}}
 ColdSegSetOf(m)  == {i \in Items : m[i].inColdSeg}
+PhysQueuedOf(m)  == HeadSetOf(m) \cup ColdSegSetOf(m)
 
-NoneSet     == NoneSetOf(item)
-HeadSet     == HeadSetOf(item)
-ColdSet     == ColdSetOf(item)
-InProgSet   == InProgSetOf(item)
-DoneSet     == DoneSetOf(item)
-CanceledSet == CanceledSetOf(item)
-LiveQueued  == LiveQueuedOf(item)
+NoneSet      == NoneSetOf(item)
+HeadSet      == HeadSetOf(item)
+ColdSet      == ColdSetOf(item)
+InProgSet    == InProgSetOf(item)
+DoneSet      == DoneSetOf(item)
+CanceledSet  == CanceledSetOf(item)
+LiveQueued   == LiveQueuedOf(item)
+PhysQueued   == PhysQueuedOf(item)
+InTrackerSet == HeadSet \cup InProgSet
 
 \* minimum AtMS across a non-empty subset S of items.
 MinAtOf(m, S) ==
@@ -260,7 +270,7 @@ MinAtOf(m, S) ==
   ELSE CHOOSE t \in 0..MaxTime :
          (\E i \in S : m[i].at = t) /\ (\A j \in S : t <= m[j].at)
 
-ColdWatermark == MinAtOf(item, ColdSet)
+ColdWatermark == MinAtOf(item, ColdSegSetOf(item))
 MinQueuedAt   == MinAtOf(item, LiveQueued)
 
 \* maximum AtMS of any item already enqueued (keeps sequential arrivals ordered).
@@ -274,27 +284,29 @@ MaxEnqAt ==
 IsEarliestIn(m, i, S) == i \in S /\ \A j \in S : j = i \/ Earlier(m, i, j)
 IsLatestIn(m, i, S)   == i \in S /\ \A j \in S : j = i \/ Earlier(m, j, i)
 
-\* whether the pointer should be in the ready dispatch queue at time t.
+\* whether the pointer should be in the ready dispatch queue at time t
+\* (matches Table pointerState.canBeReady + minHotOrColdAtMS, which sees
+\* physical unconsumed cold segments until popped/trimmed).
 ShouldBeReady(m, isParked, isPaused, t) ==
   /\ ~isParked
   /\ ~isPaused
   /\ ~(sequential /\ InProgSetOf(m) # {})
-  /\ LiveQueuedOf(m) # {}
-  /\ MinAtOf(m, LiveQueuedOf(m)) <= t
+  /\ PhysQueuedOf(m) # {}
+  /\ MinAtOf(m, PhysQueuedOf(m)) <= t
 
 HasLiveWork == LiveQueued # {} \/ InProgSet # {}
 
 \* ListedOf is what Table.ListPointers returns for the pointer.  it lists a
-\* pointer that has queued work, leased work, or a park.  with
-\* BugReadyOnlyHidesNonReadyWork it lists only a ready pointer.
+\* pointer that has physical queued work (hot or unconsumed cold), leased work,
+\* or a park.  with BugReadyOnlyHidesNonReadyWork it lists only a ready pointer.
 ListedOf(m, isParked, isReady) ==
   IF BugReadyOnlyHidesNonReadyWork
   THEN isReady
-  ELSE LiveQueuedOf(m) # {} \/ InProgSetOf(m) # {} \/ isParked
+  ELSE PhysQueuedOf(m) # {} \/ InProgSetOf(m) # {} \/ isParked
 
 NextHubHasPtr(curHub, m, readyNow) ==
   IF readyNow THEN TRUE
-  ELSE IF LiveQueuedOf(m) = {} THEN FALSE
+  ELSE IF PhysQueuedOf(m) = {} THEN FALSE
   ELSE curHub
 
 \* HubAfter is how the ready hub in pkg/execution/queue/ssqueue applies a Table
@@ -302,7 +314,7 @@ NextHubHasPtr(curHub, m, readyNow) ==
 \* transient wait.  a pointer with no queued work loses its entry.
 HubAfter(m, readyNow) ==
   /\ hubHasPtr' = NextHubHasPtr(hubHasPtr, m, readyNow)
-  /\ hubWaiting' = IF readyNow \/ LiveQueuedOf(m) = {} THEN FALSE ELSE hubWaiting
+  /\ hubWaiting' = IF readyNow \/ PhysQueuedOf(m) = {} THEN FALSE ELSE hubWaiting
   /\ claimSpinCount' = IF readyNow THEN 0 ELSE claimSpinCount
 
 NextHubVer(curVer, wasReady, readyNow, pending) ==
@@ -360,12 +372,12 @@ Enqueue ==
      IN
      \E at \in allowedAt :
        LET prioChoices ==
-             IF ~sequential /\ ColdSet # {} /\ at >= ColdWatermark
+             IF ~sequential /\ ColdSegSetOf(item) # {} /\ at >= ColdWatermark
              THEN {FALSE, TRUE}
              ELSE {FALSE}
        IN
        \E prio \in prioChoices :
-         LET toCold == (ColdSet # {}) /\ (at >= ColdWatermark) /\ ~prio
+         LET toCold == (ColdSegSetOf(item) # {}) /\ (at >= ColdWatermark) /\ ~prio
              newItem == [EmptyItem EXCEPT
                            !.loc       = IF toCold THEN "cold" ELSE "head",
                            !.at        = at,
@@ -407,7 +419,9 @@ SpillHeadToCold ==
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* RefillColdToHead pops the earliest item from coldFIFO into headWindow, or
-\* discards a lazily tombstoned cold item without double-decrementing backlogSize.
+\* discards a dead (canceled/deleted) cold item and performs the single-
+\* accounting-point decrement of coldCount/backlogSize (modeling PopFIFO /
+\* TrimDeadHead).
 RefillColdToHead ==
   /\ ~staleClaimPending
   /\ ColdSegSetOf(item) # {}
@@ -415,21 +429,27 @@ RefillColdToHead ==
        /\ IsEarliestIn(item, i, ColdSegSetOf(item))
        /\ IF item[i].loc = "cold" THEN
             /\ item' = [item EXCEPT ![i].loc = "head", ![i].inColdSeg = FALSE]
-            /\ UNCHANGED backlogSize
+            /\ UNCHANGED <<backlogSize, pointerReady, activePointerListed,
+                           hubHasPtr, hubWaiting, hubVer, claimSpinCount>>
           ELSE
-            \* lazy tombstone hit: item was canceled while in coldFIFO.
-            /\ item' = [item EXCEPT ![i].inColdSeg = FALSE,
-                                    !.alreadyDec   = FALSE]
-            /\ backlogSize' = IF BugDoubleDecrementColdCancel
-                              THEN backlogSize - 1
-                              ELSE backlogSize
+            \* lazy tombstone / superseded hit: single-accounting-point decrement
+            \* happens ONLY here when consuming the dead cold record!
+            LET m2 == [item EXCEPT ![i].inColdSeg = FALSE,
+                                   ![i].alreadyDec = FALSE]
+                readyNow == ShouldBeReady(m2, parked, scopePaused, now)
+            IN
+            /\ item' = m2
+            /\ backlogSize' = backlogSize - 1
+            /\ pointerReady' = readyNow
+            /\ activePointerListed' = ListedOf(m2, parked, readyNow)
+            /\ HubAfter(m2, readyNow)
+            /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
-                 parkStart, parkedUntil, pointerReady, pendingScavenge,
+                 parkStart, parkedUntil, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
                  seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
-                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
                  staleClaimPending, staleClaimSnapVer>>
 
 -----------------------------------------------------------------------------
@@ -933,7 +953,7 @@ CancelOne(st) ==
          [st EXCEPT !.loc        = "canceled",
                     !.tombstoned = TRUE,
                     !.inColdSeg  = TRUE,
-                    !.alreadyDec = TRUE]
+                    !.alreadyDec = BugDoubleDecrementColdCancel]
     [] st.loc = "inprog" ->
          [st EXCEPT !.tombstoned       = TRUE,
                     !.canceledInFlight = TRUE]
@@ -944,7 +964,9 @@ CancelItem ==
   /\ \E i \in Items :
        /\ item[i].loc \in {"head", "cold", "inprog"}
        /\ ~item[i].tombstoned
-       /\ LET dec == IF item[i].loc \in {"head", "cold"} THEN 1 ELSE 0
+       /\ LET dec == IF item[i].loc = "head"
+                        \/ (item[i].loc = "cold" /\ BugDoubleDecrementColdCancel)
+                     THEN 1 ELSE 0
               m2  == [item EXCEPT ![i] = CancelOne(item[i])]
               readyNow == ShouldBeReady(m2, parked, scopePaused, now)
           IN
@@ -965,13 +987,15 @@ CancelGroup ==
   /\ ~staleClaimPending
   /\ LET targets == {i \in Items : item[i].loc \in {"head", "cold", "inprog"}
                                    /\ ~item[i].tombstoned}
-         queuedTargets == {i \in targets : item[i].loc \in {"head", "cold"}}
+         decTargets == IF BugDoubleDecrementColdCancel
+                       THEN {i \in targets : item[i].loc \in {"head", "cold"}}
+                       ELSE {i \in targets : item[i].loc = "head"}
          m2 == [i \in Items |-> IF i \in targets THEN CancelOne(item[i]) ELSE item[i]]
          readyNow == ShouldBeReady(m2, parked, scopePaused, now)
      IN
      /\ Cardinality(targets) >= 2
      /\ item' = m2
-     /\ backlogSize' = backlogSize - Cardinality(queuedTargets)
+     /\ backlogSize' = backlogSize - Cardinality(decTargets)
      /\ pointerReady' = readyNow
      /\ activePointerListed' = ListedOf(m2, parked, readyNow)
      /\ HubAfter(m2, readyNow)
@@ -983,26 +1007,75 @@ CancelGroup ==
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provHoldCount, staleClaimPending, staleClaimSnapVer>>
 
+\* CancelPointer models applyCancelPointerLocked + coldOpDropPtr: O(1) zeroing
+\* of hot, cold (including unconsumed dead cold segments), inProg, and park
+\* state for the pointer without scanning the tracker.
+CancelPointer ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ (PhysQueued # {} \/ InProgSet # {} \/ parked)
+  /\ LET m2 == [i \in Items |->
+                  IF item[i].loc \in {"head", "cold", "inprog"} \/ item[i].inColdSeg
+                  THEN [item[i] EXCEPT
+                          !.loc              = "canceled",
+                          !.tombstoned       = TRUE,
+                          !.canceledInFlight = FALSE,
+                          !.inColdSeg        = FALSE,
+                          !.alreadyDec       = FALSE,
+                          !.provisional      = FALSE,
+                          !.token            = 0,
+                          !.expiresAt        = 0,
+                          !.owner            = "none"]
+                  ELSE item[i]]
+     IN
+     /\ item' = m2
+     /\ execLease' = [e \in Executors |->
+                        IF execLease[e].item # 0 /\ ~execLease[e].paused
+                        THEN [execLease[e] EXCEPT !.paused = TRUE]
+                        ELSE execLease[e]]
+     /\ backlogSize' = 0
+     /\ parked' = FALSE
+     /\ parkStart' = 0
+     /\ parkedUntil' = 0
+     /\ pointerReady' = FALSE
+     /\ activePointerListed' = FALSE
+     /\ hubHasPtr' = FALSE
+     /\ hubWaiting' = FALSE
+     /\ provHoldCount' = 0
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
+                 pendingClaim, pendingUnpark, staleMutationOccurred,
+                 renewedLeaseEvicted, claimedWhileParked,
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, claimSpinCount,
+                 hubVer, staleClaimPending, staleClaimSnapVer>>
+
 \* UnleasedDelete models MutateItemByID(Delete: true) on a queued item.  the
 \* seen ring gets the item in memory, and the WAL record carries the same entry
 \* so a restart rebuilds it.  BugUnleasedDeleteLosesIdempotency leaves the
-\* entry out of what a restart rebuilds.
+\* entry out of what a restart rebuilds.  For cold items, coldCount/backlogSize
+\* is NOT decremented until RefillColdToHead/TrimDeadHead consumes the copy
+\* (unless BugDoubleDecrementColdCancel erroneously decrements here too).
 UnleasedDelete ==
   /\ ~staleClaimPending
   /\ ~pendingClaim.active
   /\ ~pendingScavenge.active
   /\ ~pendingUnpark
   /\ \E i \in LiveQueued :
-       LET m2 == IF item[i].loc = "head"
+       LET isHead == item[i].loc = "head"
+           m2 == IF isHead
                  THEN [item EXCEPT ![i].loc = "canceled", ![i].tombstoned = FALSE]
                  ELSE [item EXCEPT ![i].loc = "canceled",
                                    ![i].tombstoned = FALSE,
                                    ![i].inColdSeg = TRUE,
-                                   ![i].alreadyDec = TRUE]
+                                   ![i].alreadyDec = BugDoubleDecrementColdCancel]
            readyNow == ShouldBeReady(m2, parked, scopePaused, now)
        IN
        /\ item' = m2
-       /\ backlogSize' = backlogSize - 1
+       /\ backlogSize' = IF isHead \/ BugDoubleDecrementColdCancel
+                         THEN backlogSize - 1
+                         ELSE backlogSize
        /\ pointerReady' = readyNow
        /\ activePointerListed' = ListedOf(m2, parked, readyNow)
        /\ HubAfter(m2, readyNow)
@@ -1284,7 +1357,7 @@ Next ==
   \/ AckLease \/ UnclaimAndPark \/ ParkPointer
   \/ ExecutorDieOrPause \/ StaleZombieAck \/ StaleZombieExtend \/ StaleZombieUnclaim
   \/ ObserveScavenge \/ ApplyScavenge
-  \/ CancelItem \/ CancelGroup \/ UnleasedDelete
+  \/ CancelItem \/ CancelGroup \/ CancelPointer \/ UnleasedDelete
   \/ TakeCheckpoint \/ CrashRestart \/ RetryDuplicateEnqueue
   \/ PauseScope \/ UnpauseScope \/ ClaimWorkPollUnclaimable
   \/ StartStaleClaim \/ FinishStaleClaim
@@ -1311,13 +1384,17 @@ SequentialStrictOrder ==
 NoStaleTokenMutation ==
   ~staleMutationOccurred
 
-\* 4. backlogSize equals the exact count of non-canceled live items queued in
-\*    headWindow + coldFIFO (never negative, never double-decremented).
+\* 4. backlogSize obeys the single-accounting-point invariant: exact for hot
+\*    items, upper bound for cold items (counting every unconsumed item in
+\*    cold segments, live or dead) and exact at quiescence once popped/trimmed
+\*    or zeroed in O(1) by CancelPointer.
 ExactBacklogConservation ==
-  /\ backlogSize >= 0
-  /\ backlogSize = Cardinality(LiveQueued)
+  /\ backlogSize >= Cardinality(LiveQueued)
+  /\ backlogSize = Cardinality(HeadSet) + Cardinality(ColdSegSetOf(item))
+  /\ (ColdSegSetOf(item) = {} => backlogSize = Cardinality(HeadSet))
 
-\* 5. every item is in exactly one of {none, head, cold, inprog, done, canceled}.
+\* 5. every item is in exactly one of {none, head, cold, inprog, done, canceled},
+\*    and DRAM tracker (Hot + InProg) contains zero cold items.
 DisjointItemStates ==
   /\ NoneSet \cap HeadSet = {}
   /\ NoneSet \cap ColdSet = {}
@@ -1334,6 +1411,7 @@ DisjointItemStates ==
   /\ InProgSet \cap DoneSet = {}
   /\ InProgSet \cap CanceledSet = {}
   /\ DoneSet \cap CanceledSet = {}
+  /\ InTrackerSet \cap ColdSet = {}
   /\ (NoneSet \cup HeadSet \cup ColdSet \cup InProgSet \cup DoneSet \cup CanceledSet) = Items
 
 \* 6. no canceled item is ever claimed into inProg (an item in inProg may only
@@ -1350,7 +1428,7 @@ ParkBoundedByMaxTTL ==
 \*    be ready, paused by scope control, bounded-parked, or sequential-blocked
 \*    by an active in-prog item.
 NoStrandedReadyPointer ==
-  (backlogSize > 0 /\ MinQueuedAt <= now) =>
+  (LiveQueued # {} /\ MinQueuedAt <= now) =>
     (pointerReady
      \/ scopePaused
      \/ (parked /\ parkedUntil <= parkStart + MaxParkTTL)

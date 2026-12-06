@@ -44,7 +44,9 @@ type wcItemState struct {
 	Attempt       int    `json:"attempt"`
 	MutLSN        int    `json:"mutLSN"`
 	Tombstoned    bool   `json:"tombstoned"`
+	SupersededLSN int    `json:"supersededLSN"`
 	InTracker     bool   `json:"inTracker"`
+	InColdIdx     bool   `json:"inColdIdx"`
 	ArenaHandle   string `json:"arenaHandle"`
 	InTransitCold bool   `json:"inTransitCold"`
 }
@@ -57,7 +59,9 @@ func (s wcItemState) specValue() map[string]any {
 	v := map[string]any{
 		"tier":          s.Tier,
 		"tombstoned":    s.Tombstoned,
+		"supersededLSN": s.SupersededLSN,
 		"inTracker":     s.InTracker,
+		"inColdIdx":     s.InColdIdx,
 		"arenaHandle":   s.ArenaHandle,
 		"inTransitCold": s.InTransitCold,
 		"...":           0,
@@ -275,11 +279,15 @@ func (h *wcReplicaHarness) replicateNextToFollower(ctx context.Context) (uint64,
 	if err := h.follower.LastApplyError(); err != nil {
 		h.t.Fatalf("follower LastApplyError after lsn=%d: %v", rec.LSN, err)
 	}
-	if _, err := h.follower.MaintainCold(ctx, h.clk.NowMS(), 0, 0); err != nil {
-		h.t.Fatalf("follower MaintainCold after lsn=%d: %v", rec.LSN, err)
-	}
 	h.followerAppliedLSN = rec.LSN
 	return rec.LSN, true
+}
+
+func (h *wcReplicaHarness) maintainFollowerCold(ctx context.Context) {
+	h.t.Helper()
+	if _, err := h.follower.MaintainCold(ctx, h.clk.NowMS(), 0, 0); err != nil {
+		h.t.Fatalf("follower MaintainCold: %v", err)
+	}
 }
 
 // replicateAllToFollower applies every leader WAL record the follower has not
@@ -438,8 +446,13 @@ func (h *wcReplicaHarness) inspectReplicaState(ctx context.Context, replica stri
 		inTransitItem, inTransit := tbl.inTransitCold[ti.hash]
 		tbl.trackerMu.Unlock()
 
+		tbl.tombstones.mu.RLock()
+		supLSN, _ := tbl.tombstones.superseded.Get(ti.hash)
+		tbl.tombstones.mu.RUnlock()
+
 		var coldEnt ColdIndexEntry
 		var inCold bool
+		var inColdIdx bool
 		if !inProg && !inHot && !inL0 && !tracked {
 			if inTransit && !tbl.tombstones.IsColdItemDead(
 				inTransitItem.Pointer.Scope.L4,
@@ -457,11 +470,14 @@ func (h *wcReplicaHarness) inspectReplicaState(ctx context.Context, replica stri
 			} else if ent, _, ok := tbl.lookupLiveColdItem(ti.hash); ok {
 				coldEnt = ent
 				inCold = true
+				inColdIdx = true
 			}
 		}
 
 		s := wcEmptyItemState()
-		s.InTracker = tracked || inCold
+		s.InTracker = tracked
+		s.InColdIdx = inColdIdx
+		s.SupersededLSN = int(supLSN)
 		s.Tombstoned = itemCanceled
 		s.InTransitCold = inTransit
 
@@ -628,11 +644,14 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		}
 		h.observe(ctx, "")
 
-		// Replicate LSN 2 to Follower (Follower applies from Cold -> L0!).
+		// Replicate LSN 2 to Follower (Follower applies from Cold -> L0!
+		// coldCount remains 1 as upper bound until TrimDeadCold / MaintainCold).
 		if _, ok := h.replicateNextToFollower(ctx); !ok {
 			t.Fatal("expected LSN 2 for follower")
 		}
 		h.observe(ctx, "ApplyNextWAL")
+		h.maintainFollowerCold(ctx)
+		h.observe(ctx, "TrimDeadCold")
 
 		// LSN 3 enqueues item 2.
 		it2 := h.registerItem(2, "wc-item-2")
@@ -741,6 +760,8 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		}
 		h.observe(ctx, "")
 		h.replicateAllToFollower(ctx)
+		h.maintainFollowerCold(ctx)
+		h.observe(ctx, "TrimDeadCold")
 
 		baselineObs = h.observations
 		requireQueueWorkConservationConform(t, everystateBin, t.Name(), h.observations)
@@ -888,6 +909,8 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		}
 		h.observe(ctx, "SpillHotToCold")
 		h.replicateAllToFollower(ctx)
+		h.maintainFollowerCold(ctx)
+		h.observe(ctx, "TrimDeadCold")
 
 		requireQueueWorkConservationConform(t, everystateBin, t.Name(), h.observations)
 

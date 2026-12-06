@@ -104,6 +104,7 @@ type qpSpecCold struct {
 	SegEnqLSN        int    `json:"segEnqLSN"`
 	SegLastMutLSN    int    `json:"segLastMutLSN"`
 	SegPendingRetire bool   `json:"segPendingRetire"`
+	IdxState         string `json:"idxState"`
 	CkptLSN          int    `json:"ckptLSN"`
 	CkptStatus       string `json:"ckptStatus"`
 	CkptEnqLSN       int    `json:"ckptEnqLSN"`
@@ -115,10 +116,42 @@ type qpSpecCold struct {
 	MaxLSN           int    `json:"maxLSN"`
 }
 
+// specValue returns c as a partial spec record, leaving unexported coldqueue
+// internals (popWatermark, idxAborted) unconstrained via "..." while matching
+// every externally observable block, checkpoint, and ColdIndex field strictly.
+func (c qpSpecCold) specValue() map[string]any {
+	idxState := c.IdxState
+	if idxState == "" {
+		idxState = "none"
+	}
+	ckptStatus := c.CkptStatus
+	if ckptStatus == "" {
+		ckptStatus = "none"
+	}
+	return map[string]any{
+		"segHasItem":       c.SegHasItem,
+		"segEnqLSN":        c.SegEnqLSN,
+		"segLastMutLSN":    c.SegLastMutLSN,
+		"segPendingRetire": c.SegPendingRetire,
+		"idxState":         idxState,
+		"ckptLSN":          c.CkptLSN,
+		"ckptStatus":       ckptStatus,
+		"ckptEnqLSN":       c.CkptEnqLSN,
+		"ckptLastMutLSN":   c.CkptLastMutLSN,
+		"ckptLeaseGen":     c.CkptLeaseGen,
+		"ckptTombLSN":      c.CkptTombLSN,
+		"ckptPopped":       c.CkptPopped,
+		"ckptAlreadyDec":   c.CkptAlreadyDec,
+		"maxLSN":           c.MaxLSN,
+		"...":              0,
+	}
+}
+
 type qpSpecSnap struct {
 	Valid  bool      `json:"valid"`
 	LSN    int       `json:"lsn"`
 	HasSeg bool      `json:"hasSeg"`
+	HasAux bool      `json:"hasAux"`
 	Item   qpSpecHot `json:"item"`
 }
 
@@ -144,11 +177,11 @@ func qpEmptyHot() qpSpecHot {
 }
 
 func qpEmptyCold() qpSpecCold {
-	return qpSpecCold{CkptStatus: "none"}
+	return qpSpecCold{IdxState: "none", CkptStatus: "none"}
 }
 
 func qpEmptySnap() qpSpecSnap {
-	return qpSpecSnap{Valid: false, LSN: 0, HasSeg: false, Item: qpEmptyHot()}
+	return qpSpecSnap{Valid: false, LSN: 0, HasSeg: false, HasAux: false, Item: qpEmptyHot()}
 }
 
 func writeQueueTrace(t *testing.T, name string, obs any) string {
@@ -349,12 +382,6 @@ type qpHarness struct {
 
 	// Phased snapshot install progress ("none", "files_loaded", "wal_reset").
 	installPhase string
-
-	// Tracks whether the latest checkpoint at lastCkptPoppedLSN already observed
-	// the tracked item popped before watermark pruning cleared PopOffsets on a
-	// subsequent ReclaimWAL checkpoint after physical block recycle.
-	lastCkptPoppedLSN int
-	lastCkptPopped    bool
 
 	observations []qpObs
 }
@@ -689,12 +716,7 @@ func (h *qpHarness) projectHotFromTable(
 		hot.Status = "canceled"
 		hot.LastMutLSN = int(tombLSN)
 		hot.InCold = coldHasUnpopped || inTransit
-		hot.AlreadyDecremented = coldHasUnpopped || inTransit
-		// Commit 4's ColdItemCount is an upper bound until cold pop/maintain;
-		// project logical backlog count for pre-Commit-5 QueuePipeline.tla.
-		if coldHasUnpopped && !inTransit && st.ColdItemCount > 0 && hot.BacklogCount > 0 {
-			hot.BacklogCount--
-		}
+		hot.AlreadyDecremented = inTransit
 	case inProg:
 		hot.Status = "inprog"
 		hot.EnqLSN = int(ipEntry.EnqueueLSN)
@@ -741,6 +763,8 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 	}
 
 	cd.MaxLSN = int(h.cold.MaxPersistedLSN())
+	var ckptCommittedEpoch uint64
+	var ckptAbortedEpochs []EpochRange
 	if ckpt, ok := h.cold.LatestCheckpoint(queueConformVShard); ok {
 		cd.CkptLSN = int(ckpt.CheckpointLSN)
 		if cd.CkptLSN > cd.MaxLSN {
@@ -752,20 +776,13 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 				break
 			}
 		}
-		if cd.CkptPopped {
-			h.lastCkptPoppedLSN = cd.CkptLSN
-			h.lastCkptPopped = true
-		} else if !cd.SegHasItem && h.lastCkptPopped && cd.CkptLSN >= h.lastCkptPoppedLSN {
-			cd.CkptPopped = true
-		} else {
-			h.lastCkptPoppedLSN = cd.CkptLSN
-			h.lastCkptPopped = false
-		}
 		if len(ckpt.Payload) > 0 {
 			snap, err := decodeCheckpointPayload(ckpt.Payload)
 			if err != nil {
 				h.t.Fatalf("decodeCheckpointPayload: %v", err)
 			}
+			ckptCommittedEpoch = snap.ColdIdxCommittedEpoch
+			ckptAbortedEpochs = snap.ColdIdxAbortedEpochs
 			enqLSN, lastMutLSN, leaseGen, acked := evalWALPrefixMeta(walRecs, cd.CkptLSN)
 			cd.CkptEnqLSN = enqLSN
 			cd.CkptLastMutLSN = lastMutLSN
@@ -816,14 +833,42 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 			default:
 				cd.CkptStatus = "none"
 			}
-			cd.CkptAlreadyDec = cd.SegHasItem && !cd.CkptPopped && cd.CkptStatus == "canceled"
+			cd.CkptAlreadyDec = false
+		}
+	}
+
+	// Project ColdIndex flush/commit state directly from h.coldIdx + 0x13 epoch bounds.
+	cd.IdxState = "none"
+	if h.coldIdx != nil {
+		committedFound := false
+		if ckptCommittedEpoch > 0 && cd.SegHasItem && !cd.CkptPopped && cd.CkptStatus == "queued" {
+			if _, ok, err := h.coldIdx.GetItem(h.trackedHash, ckptCommittedEpoch, ckptAbortedEpochs); err == nil && ok {
+				committedFound = true
+			}
+		}
+		if committedFound {
+			cd.IdxState = "committed"
+		} else if tbl := h.tbl(); tbl != nil {
+			maxValid, aborted := tbl.coldIdxReadState()
+			if _, ok, err := h.coldIdx.GetItem(h.trackedHash, maxValid, aborted); err == nil && ok {
+				if h.ckptCutActive {
+					cd.IdxState = "flushed"
+				} else {
+					cd.IdxState = "unflushed"
+				}
+			}
+		} else if maxW := h.coldIdx.MaxWrittenEpoch(); maxW > 0 {
+			if _, ok, err := h.coldIdx.GetItem(h.trackedHash, maxW, nil); err == nil && ok {
+				cd.IdxState = "unflushed"
+			}
 		}
 	}
 	return cd
 }
 
-// projectSnapFromReceiver projects ExportSnapshot strictly from the live
-// receiver Shard's installed state and receiverColdFS (NEVER from the source table!).
+// projectSnapFromReceiver projects 2-family ExportSnapshot strictly from the live
+// receiver Shard's installed state, receiverColdFS (SnapshotFamilyBlock), and
+// receiverColdIdx (SnapshotFamilyAux) — NEVER from the source table!
 func (h *qpHarness) projectSnapFromReceiver(walRecs []qpSpecRec) qpSpecSnap {
 	h.t.Helper()
 	if h.receiverSh == nil {
@@ -832,10 +877,21 @@ func (h *qpHarness) projectSnapFromReceiver(walRecs []qpSpecRec) qpSpecSnap {
 	snapLSN := int(h.receiverSh.CommittedLSN())
 	item, _ := h.projectHotFromTable(h.receiverSh.Table(), h.receiverCold, walRecs, snapLSN, false)
 	hasSeg := scanColdFSForTrackedItem(h.receiverColdFS, h.trackedHash).Found
+	hasAux := false
+	if h.receiverColdIdx != nil && h.receiverCold != nil && hasSeg {
+		if ckpt, ok := h.receiverCold.LatestCheckpoint(queueConformVShard); ok && len(ckpt.Payload) > 0 {
+			if ckptSnap, err := decodeCheckpointPayload(ckpt.Payload); err == nil && ckptSnap.ColdIdxCommittedEpoch > 0 {
+				if _, found, gErr := h.receiverColdIdx.GetItem(h.trackedHash, ckptSnap.ColdIdxCommittedEpoch, ckptSnap.ColdIdxAbortedEpochs); gErr == nil && found {
+					hasAux = true
+				}
+			}
+		}
+	}
 	return qpSpecSnap{
 		Valid:  snapLSN > 0,
 		LSN:    snapLSN,
 		HasSeg: hasSeg,
+		HasAux: hasAux,
 		Item:   item,
 	}
 }
@@ -896,7 +952,7 @@ func (h *qpHarness) observe(action string) {
 			"overlay":         overlay,
 			"dramHot":         dramHot,
 			"inTransit":       inTransit,
-			"coldDisk":        coldDisk,
+			"coldDisk":        coldDisk.specValue(),
 			"ckptCutActive":   h.ckptCutActive,
 			"ckptCutLSN":      h.ckptCutLSN,
 			"snap":            snap,
@@ -1723,7 +1779,7 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":          true,
 				"dramHot":         qpEmptyHot(),
 				"inTransit":       false,
-				"coldDisk":        h.readColdDisk(nil),
+				"coldDisk":        h.readColdDisk(nil).specValue(),
 				"installMarker":   false,
 				"needsCatchup":    false,
 				"quarPhase":       "pending",
@@ -1769,7 +1825,7 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":          h.sh.IsFenced(),
 				"dramHot":         qpEmptyHot(),
 				"inTransit":       false,
-				"coldDisk":        h.readColdDisk(nil),
+				"coldDisk":        h.readColdDisk(nil).specValue(),
 				"installMarker":   h.cold.HasInstallMarker(),
 				"needsCatchup":    h.sh.NeedsCatchup(),
 				"quarPhase":       "none",
@@ -1792,7 +1848,7 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":          h.sh.IsFenced(),
 				"dramHot":         qpEmptyHot(),
 				"inTransit":       false,
-				"coldDisk":        h.readColdDisk(nil),
+				"coldDisk":        h.readColdDisk(nil).specValue(),
 				"installMarker":   h.cold.HasInstallMarker(),
 				"needsCatchup":    h.sh.NeedsCatchup(),
 				"quarPhase":       "none",
@@ -1815,7 +1871,7 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":          h.sh.IsFenced(),
 				"dramHot":         qpEmptyHot(),
 				"inTransit":       false,
-				"coldDisk":        h.readColdDisk(nil),
+				"coldDisk":        h.readColdDisk(nil).specValue(),
 				"installMarker":   h.cold.HasInstallMarker(),
 				"needsCatchup":    h.sh.NeedsCatchup(),
 				"quarPhase":       "none",
@@ -1917,7 +1973,7 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":        h.sh.IsFenced(),
 				"dramHot":       qpEmptyHot(),
 				"inTransit":     false,
-				"coldDisk":      h.readColdDisk(h.readWAL()),
+				"coldDisk":      h.readColdDisk(h.readWAL()).specValue(),
 				"installMarker": h.cold.HasInstallMarker(),
 				"needsCatchup":  h.sh.NeedsCatchup(),
 				"installPhase":  "files_loaded",
@@ -1969,7 +2025,7 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":          h.sh.IsFenced(),
 				"dramHot":         qpEmptyHot(),
 				"inTransit":       false,
-				"coldDisk":        qpEmptyCold(),
+				"coldDisk":        qpEmptyCold().specValue(),
 				"snap":            qpEmptySnap(),
 				"installMarker":   true,
 				"needsCatchup":    h.sh.NeedsCatchup(),
@@ -2482,12 +2538,13 @@ func TestQueuePipelineConform(t *testing.T) {
 			badCold.SegHasItem = true
 			badCold.SegEnqLSN = 1
 			badCold.SegLastMutLSN = 1
+			badCold.IdxState = "unflushed"
 			badCold.MaxLSN = 1
 			mut = append(mut, qpObs{
 				Action: "SpillToCold",
 				State: map[string]any{
 					"persistedCommit": 0,
-					"coldDisk":        badCold,
+					"coldDisk":        badCold.specValue(),
 				},
 			})
 			assertRejected(t, "qp_mut_cold_spill_above_persisted_commit", mut)
@@ -2502,12 +2559,13 @@ func TestQueuePipelineConform(t *testing.T) {
 			badCold.SegHasItem = true
 			badCold.SegEnqLSN = 1
 			badCold.SegLastMutLSN = 3
+			badCold.IdxState = "unflushed"
 			badCold.MaxLSN = 3
 			mut = append(mut, qpObs{
 				Action: "SpillToCold",
 				State: map[string]any{
 					"persistedCommit": 1,
-					"coldDisk":        badCold,
+					"coldDisk":        badCold.specValue(),
 				},
 			})
 			assertRejected(t, "qp_mut_spill_unpersisted_requeue", mut)
@@ -2548,6 +2606,7 @@ func TestQueuePipelineConform(t *testing.T) {
 						"valid":  true,
 						"lsn":    3,
 						"hasSeg": false,
+						"hasAux": false,
 						"item":   mut[ackCommitIdx].State["dramHot"],
 					},
 				},
@@ -2697,7 +2756,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueuePipeline.tla", "QueuePipeline_BugRemoveMarkerBeforeWALReset.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugSnapshotDropsPendingBlock.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugConcurrentColdDropCorruptsCheckpoint.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugWatermarkLeaksAfterRecycle.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugColdIndexNotFlushedBeforeCheckpoint.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSequentialOverlap.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugDoubleDecrementColdCancel.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugStaleTokenAck.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugProvisionalBurnsAttempt.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugScavengeIgnoresRenewal.cfg"},

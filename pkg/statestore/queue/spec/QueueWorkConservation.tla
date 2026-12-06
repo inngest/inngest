@@ -7,7 +7,19 @@
  * Models two replicas r \in {"L", "F"} applying the same committed WAL prefix
  * wal[1..Len(wal)] while independently spilling Hot -> Cold and refilling
  * Cold -> Hot (BeginRefill -> FinishRefill modeling off-trackerMu arena
- * allocation in refillPointerFromCold / insertBatch).
+ * allocation in refillPointerFromCold / insertBatch), plus replica-local dead
+ * cold copy reclamation (TrimDeadCold modeling MaintainCold / TrimDeadHead /
+ * PopFIFO lazy skips).
+ *
+ * Storage architecture (scale-ready cold tier):
+ *   - DRAM groupJobTracker (inTracker) holds ONLY Hot, L0, and InProg items.
+ *   - Cold items live in coldqueue + ColdIndex (inColdIdx), masked by leaf-
+ *     locked tombstones + coldSuperseded (supersededLSN).
+ *   - Cold mutations and claims record supersededLSN and promote/delete off
+ *     coldqueue without decrementing coldCount at apply time (single-accounting-
+ *     point invariant): coldCount is an upper bound (live cold + deadColdCount)
+ *     that converges to exact live cold count once dead copies are popped or
+ *     trimmed via TrimDeadCold.
  *
  * Five P0 bug classes are encoded as negative-control Bug* constants:
  *   1. BugMutateColdOverwritesNewerState
@@ -16,12 +28,13 @@
  *      a concurrent Requeue while Hot/L0 replicas keep the newer state.
  *   2. BugMutateDeleteColdOnlyTombstone
  *      MutateItemByID(Delete) records an item tombstone ONLY when the item is
- *      in Cold, causing Hot vs Cold replicas to diverge on tombstone state and
- *      subsequent re-enqueue admissibility.
+ *      in Cold (instead of coldSuperseded), causing Hot vs Cold replicas to
+ *      diverge on tombstone state and subsequent re-enqueue admissibility.
  *   3. BugRefillResurrectsDeletedItem
- *      FinishRefill (insertBatch) skips re-checking inTransitCold /\ inTracker
- *      after allocating off-trackerMu, resurrecting a concurrently deleted item
- *      into Hot (inTracker = FALSE) and double-decrementing coldCount.
+ *      FinishRefill (insertBatch) skips re-checking inTransitCold /\ liveness
+ *      (tombstones + coldSuperseded + !inTracker) after allocating off-
+ *      trackerMu, resurrecting a concurrently deleted item into Hot
+ *      (inTracker = FALSE) and double-decrementing coldCount.
  *   4. BugRefillDropsCommittedMutate
  *      ApplyMutate observes Cold under trackerMu, unlocks, and when a concurrent
  *      refill moves the item to Hot before st.mu is acquired, returns
@@ -59,10 +72,11 @@ VARIABLES
   appliedLSN,
   rep,
   coldCount,
+  deadColdCount,
   pendingSnap,
   droppedCommittedMutate
 
-vars == <<wal, appliedLSN, rep, coldCount, pendingSnap, droppedCommittedMutate>>
+vars == <<wal, appliedLSN, rep, coldCount, deadColdCount, pendingSnap, droppedCommittedMutate>>
 
 Replicas   == {"L", "F"}
 LiveTiers  == {"Hot", "L0", "Cold", "InProg"}
@@ -70,6 +84,7 @@ ArenaTiers == {"Hot", "L0", "InProg"}
 L0Cutoff   == 1  \* atMS > L0Cutoff routes to L0; atMS <= L0Cutoff routes to Hot.
 
 Min(a, b) == IF a < b THEN a ELSE b
+Max(a, b) == IF a > b THEN a ELSE b
 
 EmptyItemState == [
   tier          |-> "Absent",
@@ -78,7 +93,9 @@ EmptyItemState == [
   attempt       |-> 0,
   mutLSN        |-> 0,
   tombstoned    |-> FALSE,
+  supersededLSN |-> 0,
   inTracker     |-> FALSE,
+  inColdIdx     |-> FALSE,
   arenaHandle   |-> "None",
   inTransitCold |-> FALSE,
   refillArmed   |-> FALSE
@@ -94,6 +111,12 @@ NoPendingSnap == [
 
 ArenaUsed(r) ==
   Cardinality({i \in Items : rep[r][i].arenaHandle = "Valid"})
+
+IsColdCopyLive(st) ==
+  /\ st.tier = "Cold"
+  /\ (st.inColdIdx \/ st.inTransitCold)
+  /\ ~st.tombstoned
+  /\ st.mutLSN > st.supersededLSN
 
 \* Authoritative committed liveness of item i after applying WAL prefix 1..k.
 \* Enqueue is only staged when Leader observes the item non-live and
@@ -113,6 +136,7 @@ Init ==
   /\ appliedLSN = [r \in Replicas |-> 0]
   /\ rep = [r \in Replicas |-> [i \in Items |-> EmptyItemState]]
   /\ coldCount = [r \in Replicas |-> 0]
+  /\ deadColdCount = [r \in Replicas |-> 0]
   /\ pendingSnap = NoPendingSnap
   /\ droppedCommittedMutate = FALSE
 
@@ -141,7 +165,7 @@ Enqueue(i) ==
        snapAttempt    |-> 0
      ]
      IN wal' = Append(wal, rec)
-  /\ UNCHANGED <<appliedLSN, rep, coldCount, pendingSnap, droppedCommittedMutate>>
+  /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, pendingSnap, droppedCommittedMutate>>
 
 \* Claim stages a lease claim on a Hot item on the Leader.
 Claim(i) ==
@@ -162,7 +186,7 @@ Claim(i) ==
        snapAttempt    |-> 0
      ]
      IN wal' = Append(wal, rec)
-  /\ UNCHANGED <<appliedLSN, rep, coldCount, pendingSnap, droppedCommittedMutate>>
+  /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, pendingSnap, droppedCommittedMutate>>
 
 \* Ack stages completion of an InProg item on the Leader.
 Ack(i) ==
@@ -183,7 +207,7 @@ Ack(i) ==
        snapAttempt    |-> 0
      ]
      IN wal' = Append(wal, rec)
-  /\ UNCHANGED <<appliedLSN, rep, coldCount, pendingSnap, droppedCommittedMutate>>
+  /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, pendingSnap, droppedCommittedMutate>>
 
 \* Requeue returns an InProg item to Hot, bumping payloadVer and attempt.
 Requeue(i) ==
@@ -206,7 +230,7 @@ Requeue(i) ==
        snapAttempt    |-> 0
      ]
      IN wal' = Append(wal, rec)
-  /\ UNCHANGED <<appliedLSN, rep, coldCount, pendingSnap, droppedCommittedMutate>>
+  /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, pendingSnap, droppedCommittedMutate>>
 
 \* ObserveMutateSnap models MutateItemByID calling GetItem() BEFORE staging the
 \* WAL record. A concurrent Claim + Requeue may commit before StageMutate runs,
@@ -223,7 +247,7 @@ ObserveMutateSnap(i) ==
        payloadVer |-> rep["L"][i].payloadVer,
        attempt    |-> rep["L"][i].attempt
      ]
-  /\ UNCHANGED <<wal, appliedLSN, rep, coldCount, droppedCommittedMutate>>
+  /\ UNCHANGED <<wal, appliedLSN, rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 \* StageMutateDelete stages MutateItemByID(Delete: true).
 StageMutateDelete(i) ==
@@ -248,7 +272,7 @@ StageMutateDelete(i) ==
      /\ pendingSnap' = IF pendingSnap.active /\ pendingSnap.item = i
                        THEN NoPendingSnap
                        ELSE pendingSnap
-  /\ UNCHANGED <<appliedLSN, rep, coldCount, droppedCommittedMutate>>
+  /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 \* StageMutateReschedule stages MutateItemByID(HasAtMS: true) carrying a
 \* pre-stage snapshot (either from pendingSnap or current Leader state) and its
@@ -279,7 +303,7 @@ StageMutateReschedule(i) ==
        IN
        /\ wal' = Append(wal, rec)
        /\ pendingSnap' = IF usePending THEN NoPendingSnap ELSE pendingSnap
-  /\ UNCHANGED <<appliedLSN, rep, coldCount, droppedCommittedMutate>>
+  /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 \* StageMutateReplacePayload stages MutateItemByID(ReplacePayload: true) to bump
 \* payloadVer in-place across Hot/L0/InProg/Cold.
@@ -308,73 +332,103 @@ StageMutateReplacePayload(i) ==
      IN
      /\ wal' = Append(wal, rec)
      /\ pendingSnap' = IF usePending THEN NoPendingSnap ELSE pendingSnap
-  /\ UNCHANGED <<appliedLSN, rep, coldCount, droppedCommittedMutate>>
+  /\ UNCHANGED <<appliedLSN, rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 -----------------------------------------------------------------------------
-\* Replica-local tier movement: SpillHotToCold and 2-phase Refill (Begin/Finish).
+\* Replica-local tier movement: SpillHotToCold, 2-phase Refill (Begin/Finish),
+\* and dead cold copy reclamation (TrimDeadCold).
 
 \* SpillHotToCold is node-local and NOT replicated via WAL. Leader and Follower
 \* can hold the same logical item in completely different physical tiers.
+\* Removes the item from DRAM groupJobTracker (inTracker = FALSE) and indexes
+\* it in ColdIndex (inColdIdx = TRUE).
 SpillHotToCold(r, i) ==
   /\ rep[r][i].tier = "Hot"
+  /\ rep[r][i].inTracker
   /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
        !.tier          = "Cold",
+       !.inTracker     = FALSE,
+       !.inColdIdx     = TRUE,
        !.arenaHandle   = "None",
        !.inTransitCold = FALSE,
        !.refillArmed   = FALSE]]
   /\ coldCount' = [coldCount EXCEPT ![r] = @ + 1]
-  /\ UNCHANGED <<wal, appliedLSN, pendingSnap, droppedCommittedMutate>>
+  /\ UNCHANGED <<wal, appliedLSN, deadColdCount, pendingSnap, droppedCommittedMutate>>
 
-\* BeginRefill models refillPointerFromCold popping a Cold item into
-\* inTransitCold and passing the initial trackerMu check before allocating an
-\* arena chunk off-trackerMu.
+\* BeginRefill models refillPointerFromCold popping a live Cold item out of
+\* coldqueue into inTransitCold (marking ColdIndex deleted at retireEpoch)
+\* before allocating an arena chunk off-trackerMu.
 BeginRefill(r, i) ==
   /\ rep[r][i].tier = "Cold"
-  /\ rep[r][i].inTracker
+  /\ rep[r][i].inColdIdx
+  /\ ~rep[r][i].inTracker
+  /\ ~rep[r][i].tombstoned
+  /\ rep[r][i].mutLSN > rep[r][i].supersededLSN
   /\ ~rep[r][i].inTransitCold
   /\ ~rep[r][i].refillArmed
   /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
+       !.inColdIdx     = FALSE,
        !.inTransitCold = TRUE,
        !.refillArmed   = TRUE]]
-  /\ UNCHANGED <<wal, appliedLSN, coldCount, pendingSnap, droppedCommittedMutate>>
+  /\ UNCHANGED <<wal, appliedLSN, coldCount, deadColdCount, pendingSnap, droppedCommittedMutate>>
 
 \* FinishRefill models insertBatch completing after off-trackerMu allocation.
-\* Clean design re-checks (inTransitCold /\ inTracker /\ tier = "Cold")
-\* atomically under trackerMu + st.mu before inserting into Hot and decrementing
-\* coldCount. BugRefillResurrectsDeletedItem skips that re-check, resurrecting a
+\* Clean design re-checks (inTransitCold /\ ~inTracker /\ tier = "Cold" /\
+\* ~tombstoned /\ mutLSN > supersededLSN) atomically under st.mu + trackerMu
+\* before inserting into Hot (inTracker = TRUE) and decrementing inTransitCount.
+\* BugRefillResurrectsDeletedItem skips that re-check, resurrecting a
 \* concurrently deleted item into Hot (inTracker = FALSE) and double-decrementing
 \* coldCount.
 FinishRefill(r, i) ==
   /\ rep[r][i].refillArmed
   /\ LET st == rep[r][i]
-         stillLiveCold == st.inTransitCold /\ st.inTracker /\ st.tier = "Cold"
+         stillLiveCold ==
+           /\ st.inTransitCold
+           /\ ~st.inTracker
+           /\ st.tier = "Cold"
+           /\ ~st.tombstoned
+           /\ st.mutLSN > st.supersededLSN
      IN
      IF stillLiveCold THEN
        /\ ArenaUsed(r) < MaxArenaCap
        /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
             !.tier          = "Hot",
+            !.inTracker     = TRUE,
+            !.inColdIdx     = FALSE,
             !.arenaHandle   = "Valid",
             !.inTransitCold = FALSE,
             !.refillArmed   = FALSE]]
        /\ coldCount' = [coldCount EXCEPT ![r] = @ - 1]
      ELSE IF BugRefillResurrectsDeletedItem THEN
-       \* BUG (P0 #3a): ignores concurrent delete, resurrects into Hot with
-       \* inTracker = FALSE and double-decrements coldCount!
+       \* BUG (P0 #3a): ignores concurrent delete/superseded watermark,
+       \* resurrects into Hot with inTracker = FALSE and double-decrements
+       \* coldCount!
        /\ ArenaUsed(r) < MaxArenaCap
        /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
             !.tier          = "Hot",
+            !.inTracker     = FALSE,
+            !.inColdIdx     = FALSE,
             !.arenaHandle   = "Valid",
             !.inTransitCold = FALSE,
             !.refillArmed   = FALSE]]
        /\ coldCount' = [coldCount EXCEPT ![r] = @ - 1]
      ELSE
-       \* Clean abort: concurrent delete/mutate won; discard refill without
+       \* Clean abort: concurrent delete/mutate/claim won; discard refill without
        \* touching Hot or coldCount.
        /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
             !.inTransitCold = FALSE,
             !.refillArmed   = FALSE]]
        /\ UNCHANGED coldCount
-  /\ UNCHANGED <<wal, appliedLSN, pendingSnap, droppedCommittedMutate>>
+  /\ UNCHANGED <<wal, appliedLSN, deadColdCount, pendingSnap, droppedCommittedMutate>>
+
+\* TrimDeadCold models MaintainCold / TrimDeadHead / PopFIFO skipping one dead
+\* (deleted or superseded) cold copy sitting in coldqueue segments, converging
+\* coldCount down toward the exact live cold count.
+TrimDeadCold(r) ==
+  /\ deadColdCount[r] > 0
+  /\ deadColdCount' = [deadColdCount EXCEPT ![r] = @ - 1]
+  /\ coldCount' = [coldCount EXCEPT ![r] = @ - 1]
+  /\ UNCHANGED <<wal, appliedLSN, rep, pendingSnap, droppedCommittedMutate>>
 
 -----------------------------------------------------------------------------
 \* Replicated WAL apply on replica r.
@@ -386,7 +440,7 @@ ApplyEnqueue(r, lsn, rec) ==
   IF st.tier \in LiveTiers \/ st.tombstoned THEN
     \* Duplicate or tombstoned item rejected at apply time.
     /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
-    /\ UNCHANGED <<rep, coldCount, droppedCommittedMutate>>
+    /\ UNCHANGED <<rep, coldCount, deadColdCount, droppedCommittedMutate>>
   ELSE
     /\ ArenaUsed(r) < MaxArenaCap
     /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
@@ -397,12 +451,14 @@ ApplyEnqueue(r, lsn, rec) ==
          attempt       |-> 0,
          mutLSN        |-> lsn,
          tombstoned    |-> FALSE,
+         supersededLSN |-> st.supersededLSN,
          inTracker     |-> TRUE,
+         inColdIdx     |-> FALSE,
          arenaHandle   |-> "Valid",
          inTransitCold |-> FALSE,
          refillArmed   |-> FALSE
        ]]
-    /\ UNCHANGED <<coldCount, droppedCommittedMutate>>
+    /\ UNCHANGED <<coldCount, deadColdCount, droppedCommittedMutate>>
 
 ApplyClaim(r, lsn, rec) ==
   LET i  == rec.item
@@ -411,19 +467,29 @@ ApplyClaim(r, lsn, rec) ==
   /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
   /\ IF st.tier = "Hot" THEN
        /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT !.tier = "InProg", !.mutLSN = lsn]]
-       /\ UNCHANGED <<coldCount, droppedCommittedMutate>>
-     ELSE IF st.tier = "Cold" THEN
-       \* Follower may have spilled item locally; claim promotes to InProg.
+       /\ UNCHANGED <<coldCount, deadColdCount, droppedCommittedMutate>>
+     ELSE IF IsColdCopyLive(st) THEN
+       \* Follower may have spilled item locally; claim records coldSuperseded =
+       \* lsn - 1 and promotes to InProg in DRAM tracker. If the copy was still
+       \* in coldqueue (~inTransitCold), coldCount stays unchanged until
+       \* TrimDeadCold / PopFIFO consumes the dead copy (single-accounting-point).
+       LET wasInTransit == st.inTransitCold
+           newSup == IF lsn > 1 THEN Max(st.supersededLSN, lsn - 1) ELSE st.supersededLSN
+       IN
        /\ ArenaUsed(r) < MaxArenaCap
        /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
             !.tier          = "InProg",
             !.mutLSN        = lsn,
+            !.supersededLSN = newSup,
+            !.inTracker     = TRUE,
+            !.inColdIdx     = FALSE,
             !.arenaHandle   = "Valid",
             !.inTransitCold = FALSE]]
-       /\ coldCount' = [coldCount EXCEPT ![r] = @ - 1]
+       /\ coldCount' = IF wasInTransit THEN [coldCount EXCEPT ![r] = @ - 1] ELSE coldCount
+       /\ deadColdCount' = IF wasInTransit THEN deadColdCount ELSE [deadColdCount EXCEPT ![r] = @ + 1]
        /\ UNCHANGED droppedCommittedMutate
      ELSE
-       /\ UNCHANGED <<rep, coldCount, droppedCommittedMutate>>
+       /\ UNCHANGED <<rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 ApplyAck(r, lsn, rec) ==
   LET i  == rec.item
@@ -437,9 +503,9 @@ ApplyAck(r, lsn, rec) ==
             !.inTracker     = FALSE,
             !.arenaHandle   = "None",
             !.inTransitCold = FALSE]]
-       /\ UNCHANGED <<coldCount, droppedCommittedMutate>>
+       /\ UNCHANGED <<coldCount, deadColdCount, droppedCommittedMutate>>
      ELSE
-       /\ UNCHANGED <<rep, coldCount, droppedCommittedMutate>>
+       /\ UNCHANGED <<rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 ApplyRequeue(r, lsn, rec) ==
   LET i  == rec.item
@@ -453,44 +519,56 @@ ApplyRequeue(r, lsn, rec) ==
              /\ rec.replacePayload
              /\ ArenaUsed(r) >= MaxArenaCap
              /\ concurrentRefill
+           newSup == IF lsn > 1 THEN Max(st.supersededLSN, lsn - 1) ELSE st.supersededLSN
        IN
        /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
-            !.tier        = "Hot",
-            !.atMS        = rec.atMS,
-            !.payloadVer  = IF rec.replacePayload THEN rec.payloadVer ELSE st.payloadVer,
-            !.attempt     = Min(MaxAttempt, st.attempt + 1),
-            !.mutLSN      = lsn,
-            !.arenaHandle = IF clobberHandle THEN "Invalid" ELSE "Valid"]]
-       /\ UNCHANGED <<coldCount, droppedCommittedMutate>>
+            !.tier          = "Hot",
+            !.atMS          = rec.atMS,
+            !.payloadVer    = IF rec.replacePayload THEN rec.payloadVer ELSE st.payloadVer,
+            !.attempt       = Min(MaxAttempt, st.attempt + 1),
+            !.mutLSN        = lsn,
+            !.supersededLSN = newSup,
+            !.arenaHandle   = IF clobberHandle THEN "Invalid" ELSE "Valid"]]
+       /\ UNCHANGED <<coldCount, deadColdCount, droppedCommittedMutate>>
      ELSE
-       /\ UNCHANGED <<rep, coldCount, droppedCommittedMutate>>
+       /\ UNCHANGED <<rep, coldCount, deadColdCount, droppedCommittedMutate>>
 
 ApplyMutate(r, lsn, rec) ==
-  LET i  == rec.item
-      st == rep[r][i]
+  LET i      == rec.item
+      st     == rep[r][i]
+      isCold == IsColdCopyLive(st)
+      isHot  == st.tier \in ArenaTiers /\ st.inTracker
   IN
-  IF ~st.inTracker \/ st.tier \notin LiveTiers THEN
+  IF ~isHot /\ ~isCold THEN
     /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
-    /\ UNCHANGED <<rep, coldCount, droppedCommittedMutate>>
+    /\ UNCHANGED <<rep, coldCount, deadColdCount, droppedCommittedMutate>>
   ELSE IF rec.isDelete THEN
     \* MutateItemByID(Delete: true).
-    \* Clean design is tier-agnostic (no Cold-only cancel tombstone).
+    \* Clean design is tier-agnostic: Hot removes from tracker; Cold records
+    \* coldSuperseded = lsn (masking old copies <= lsn without installing a
+    \* cancel tombstone that would reject future re-enqueues).
     \* BugMutateDeleteColdOnlyTombstone adds a cancel tombstone ONLY when
-    \* st.tier = "Cold", causing Hot vs Cold replica divergence!
-    LET wasCold == st.tier = "Cold"
-        newTomb == IF BugMutateDeleteColdOnlyTombstone /\ wasCold
+    \* isCold, causing Hot vs Cold replica divergence!
+    LET wasInTransit == isCold /\ st.inTransitCold
+        newTomb == IF BugMutateDeleteColdOnlyTombstone /\ isCold
                    THEN TRUE
                    ELSE st.tombstoned
+        newSup  == IF isCold THEN Max(st.supersededLSN, lsn) ELSE st.supersededLSN
     IN
     /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
     /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
          !.tier          = "Deleted",
          !.mutLSN        = lsn,
          !.tombstoned    = newTomb,
+         !.supersededLSN = newSup,
          !.inTracker     = FALSE,
+         !.inColdIdx     = FALSE,
          !.arenaHandle   = "None",
          !.inTransitCold = FALSE]]
-    /\ coldCount' = IF wasCold THEN [coldCount EXCEPT ![r] = @ - 1] ELSE coldCount
+    /\ coldCount' = IF wasInTransit THEN [coldCount EXCEPT ![r] = @ - 1] ELSE coldCount
+    /\ deadColdCount' = IF isCold /\ ~wasInTransit
+                        THEN [deadColdCount EXCEPT ![r] = @ + 1]
+                        ELSE deadColdCount
     /\ UNCHANGED droppedCommittedMutate
   ELSE
     \* Non-delete MutateItemByID.
@@ -501,19 +579,21 @@ ApplyMutate(r, lsn, rec) ==
       \* ExpectedMutLSN fence rejects stale snapshot uniformly across ALL tiers
       \* and ALL replicas, preserving replica logical equivalence.
       /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
-      /\ UNCHANGED <<rep, coldCount, droppedCommittedMutate>>
-    ELSE IF st.tier = "Cold" THEN
+      /\ UNCHANGED <<rep, coldCount, deadColdCount, droppedCommittedMutate>>
+    ELSE IF isCold THEN
       IF BugRefillDropsCommittedMutate /\ st.inTransitCold THEN
         \* BUG (P0 #3b): concurrent refill moved item Cold -> Hot between
-        \* tracker.GetByItem and st.mu.Lock; apply returns ErrNotFound and
-        \* silently drops the committed WAL mutation!
+        \* lookup and st.mu.Lock; apply returns ErrNotFound and silently drops
+        \* the committed WAL mutation!
         /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
         /\ droppedCommittedMutate' = TRUE
-        /\ UNCHANGED <<rep, coldCount>>
+        /\ UNCHANGED <<rep, coldCount, deadColdCount>>
       ELSE
         /\ ArenaUsed(r) < MaxArenaCap
-        /\ LET newAt == IF rec.hasAtMS THEN rec.atMS ELSE st.atMS
+        /\ LET wasInTransit == st.inTransitCold
+               newAt   == IF rec.hasAtMS THEN rec.atMS ELSE st.atMS
                newTier == IF newAt > L0Cutoff THEN "L0" ELSE "Hot"
+               newSup  == IF lsn > 1 THEN Max(st.supersededLSN, lsn - 1) ELSE st.supersededLSN
                \* BUG (P0 #1): when BugMutateColdOverwritesNewerState is TRUE,
                \* Cold apply builds the promoted entry from the stale pre-stage
                \* snapshot instead of live state when ReplacePayload is FALSE!
@@ -532,9 +612,13 @@ ApplyMutate(r, lsn, rec) ==
                 !.payloadVer    = newVer,
                 !.attempt       = newAtt,
                 !.mutLSN        = lsn,
+                !.supersededLSN = newSup,
+                !.inTracker     = TRUE,
+                !.inColdIdx     = FALSE,
                 !.arenaHandle   = "Valid",
                 !.inTransitCold = FALSE]]
-           /\ coldCount' = [coldCount EXCEPT ![r] = @ - 1]
+           /\ coldCount' = IF wasInTransit THEN [coldCount EXCEPT ![r] = @ - 1] ELSE coldCount
+           /\ deadColdCount' = IF wasInTransit THEN deadColdCount ELSE [deadColdCount EXCEPT ![r] = @ + 1]
            /\ UNCHANGED droppedCommittedMutate
     ELSE
       \* Hot / L0 / InProg in-place mutation.
@@ -550,15 +634,19 @@ ApplyMutate(r, lsn, rec) ==
             ELSE IF newAt > L0Cutoff THEN "L0"
             ELSE "Hot"
           newVer == IF rec.replacePayload THEN rec.payloadVer ELSE st.payloadVer
+          newSup == IF st.tier \in {"Hot", "L0"} /\ lsn > 1
+                    THEN Max(st.supersededLSN, lsn - 1)
+                    ELSE st.supersededLSN
       IN
       /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
       /\ rep' = [rep EXCEPT ![r][i] = [@ EXCEPT
-           !.tier        = newTier,
-           !.atMS        = newAt,
-           !.payloadVer  = newVer,
-           !.mutLSN      = lsn,
-           !.arenaHandle = IF clobberHandle THEN "Invalid" ELSE "Valid"]]
-      /\ UNCHANGED <<coldCount, droppedCommittedMutate>>
+           !.tier          = newTier,
+           !.atMS          = newAt,
+           !.payloadVer    = newVer,
+           !.mutLSN        = lsn,
+           !.supersededLSN = newSup,
+           !.arenaHandle   = IF clobberHandle THEN "Invalid" ELSE "Valid"]]
+      /\ UNCHANGED <<coldCount, deadColdCount, droppedCommittedMutate>>
 
 ApplyNextWAL(r) ==
   /\ appliedLSN[r] < Len(wal)
@@ -584,6 +672,7 @@ Next ==
        \/ StageMutateReplacePayload(i)
   \/ \E r \in Replicas :
        \/ ApplyNextWAL(r)
+       \/ TrimDeadCold(r)
        \/ \E i \in Items :
             \/ SpillHotToCold(r, i)
             \/ BeginRefill(r, i)
@@ -595,24 +684,34 @@ Spec == Init /\ [][Next]_vars
 \* Safety Invariants (ALL MUST HOLD in clean QueueWorkConservation.cfg).
 
 \* 1. Every item committed as live in the applied WAL prefix MUST remain in a
-\*    live tier AND tracked in GroupJobTracker on every replica, and no
-\*    committed WAL mutation may ever be silently dropped.
+\*    live tier — tracked in DRAM groupJobTracker if Hot/L0/InProg, or indexed
+\*    in ColdIndex/inTransitCold (unmasked by tombstones/coldSuperseded) if
+\*    Cold — and no committed WAL mutation may ever be silently dropped.
 InvNoDroppedWork ==
   /\ ~droppedCommittedMutate
   /\ \A r \in Replicas :
        \A i \in Items :
          ExpectedLiveAt(appliedLSN[r], i) =>
-           (rep[r][i].tier \in LiveTiers /\ rep[r][i].inTracker)
+           /\ rep[r][i].tier \in LiveTiers
+           /\ (rep[r][i].tier \in ArenaTiers => rep[r][i].inTracker)
+           /\ (rep[r][i].tier = "Cold" =>
+                 /\ ~rep[r][i].inTracker
+                 /\ (rep[r][i].inColdIdx \/ rep[r][i].inTransitCold)
+                 /\ rep[r][i].mutLSN > rep[r][i].supersededLSN)
 
 \* 2. No deleted/acked item may ever be resurrected or orphaned in Hot/L0/Cold/
-\*    InProg (inTracker = FALSE while in a live tier is FORBIDDEN), and
-\*    coldCount must equal the exact number of items currently in Cold.
+\*    InProg; DRAM tracker holds Hot+L0+InProg ONLY (zero cold items); ColdIndex
+\*    + inTransitCold hold Cold ONLY; and coldCount obeys the single-accounting-
+\*    point invariant (upper bound >= |live Cold|, exact once deadColdCount = 0).
 InvNoSkippedOrOrphanedWork ==
   \A r \in Replicas :
     /\ coldCount[r] >= 0
-    /\ coldCount[r] = Cardinality({i \in Items : rep[r][i].tier = "Cold"})
+    /\ deadColdCount[r] >= 0
+    /\ coldCount[r] = Cardinality({i \in Items : rep[r][i].tier = "Cold"}) + deadColdCount[r]
+    /\ (deadColdCount[r] = 0 => coldCount[r] = Cardinality({i \in Items : rep[r][i].tier = "Cold"}))
     /\ \A i \in Items :
-         /\ (rep[r][i].tier \in LiveTiers <=> rep[r][i].inTracker)
+         /\ (rep[r][i].tier \in ArenaTiers <=> rep[r][i].inTracker)
+         /\ (rep[r][i].tier = "Cold" <=> (rep[r][i].inColdIdx \/ rep[r][i].inTransitCold))
          /\ (~ExpectedLiveAt(appliedLSN[r], i) => rep[r][i].tier \notin LiveTiers)
          /\ (rep[r][i].tier \notin ArenaTiers => rep[r][i].arenaHandle = "None")
 

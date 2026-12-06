@@ -1,343 +1,578 @@
 ---------------------------- MODULE QueueColdCopies ----------------------------
 (*
- * physical cold copies of queue items in pkg/statestore/coldqueue blocks.
+ * Physical cold copies of queue items across pkg/statestore/coldqueue blocks,
+ * leaf-locked tombstones + coldSuperseded, and MVCC-epoch ColdIndex.
  *
- * the other queue specs keep one location per item.  this spec keeps every
- * copy that coldqueue stores, the block that stores it, and the LiveItems
- * count of each block.  a cold MutateItemByID moves the item to hot and
- * queues one decrement for its block, but the copy stays in the block.  when the item
- * spills again, a second copy exists.  PopFIFO and AdvanceWheel must skip the
- * old copy without a second decrement.  a second decrement frees the block
- * while another item in it is unread, and the tracker still says that item is
- * cold.
+ * Architecture modeled (Commit 4/5):
+ *   1. DRAM groupJobTracker holds Hot/L0/InProg items ONLY; cold items are NOT
+ *      in the DRAM tracker (coldLive and DecrementBlockLiveItems do not exist).
+ *   2. Cold copy liveness is determined solely by tombstones + coldSuperseded
+ *      (copy.MutLSN <= sup[i] => dead / lazy-skip).
+ *   3. BlockMeta.LiveItems is self-contained inside coldqueue and decremented
+ *      ONLY on consumption/reclamation (PopFIFO, AdvanceWheel, TrimDeadHead,
+ *      TrimDeadWheel) by popped + skipped -- NEVER by Mutate/Cancel/Ack.
+ *   4. Follower TrimDeadHead / TrimDeadWheel reclaims dead cold copies and
+ *      decrements BlockMeta.LiveItems without running leader ClaimBatch/Pop.
+ *   5. ColdIndex MVCC-epoch crash safety:
+ *      - Spills write Put records under curEpoch.
+ *      - Retiring items (Pop/Promote/Trim) writes MarkDeleted(retireEpoch)
+ *        markers (with MaxMutLSN) flushed BEFORE WriteCheckpoint(0x13), queues
+ *        volatile pendingIdxDeletes, and advances curEpoch = retireEpoch + 1.
+ *      - Post-0x13 DrainIdxDeletes runs DeleteKeys(retireEpoch <= committedEpoch)
+ *        honoring MaxMutLSN so stale-copy purges never clobber newer re-spills.
+ *      - Crash before 0x13 adds [committedEpoch+1 .. maxWrittenEp] to aborted,
+ *        keeping old committed entries visible and masking uncommitted spills
+ *        and uncommitted MarkDeleted markers.
+ *      - Crash after 0x13 (before DrainIdxDeletes) preserves durable
+ *        MarkDeleted markers, preventing resurrection of popped+acked items.
  *
- * the decrement of a cold mutate does not run with the mutate.  the Table
- * queues it in pendingColdOps and runs it after the WAL persists the mutate.
- * PopFIFO can read the old copy before that.  it skips the copy and leaves
- * its count in LiveItems for the pending decrement.  if a pop lowers LiveItems
- * to the number of unread copies, the pending decrement takes the count of
- * another unread item, and the block is freed with that item in it.
- *
- * st.tier[i]     tracker state of item i ("Absent", "Hot", "Cold", "Done")
- * st.mutLSN[i]   tracker LastMutLSN of item i
- * st.due[i]      "Now" spills to a FIFO block, "Later" spills to a wheel block
- * st.loc[i]      block that stores the current copy of a cold item
- * st.slots[b]    unread copies <<item, mutLSN at spill>> in block b
- * st.written[b]  every copy ever written to block b
- * st.live[b]     coldqueue LiveItems of block b.  at 0 the block is freed and
- *                every unread copy in it is gone
- * st.decd        every <<block, item, mutLSN>> copy that was decremented
- * st.overDec     a copy was decremented a second time
- * st.pend        every <<block, item, mutLSN>> copy whose decrement is queued
- *
- * a checkpoint stores st and empties the WAL.  a crash restores st from the
- * checkpoint, the tracker and the coldqueue blocks together, and replays the
- * WAL.  spills and pops do not write WAL records, so replay applies a mutate
- * to the restored tier of the item.  the tracker always knows the block of a
- * cold item, so every cold mutate and delete queues a decrement for it.
- *
- * run model checks with everystate.
+ * Model check with everystate:
  *   everystate -workers auto -deadlock -config QueueColdCopies.cfg QueueColdCopies.tla
  *   everystate -workers auto -deadlock -config QueueColdCopies_Crash.cfg QueueColdCopies.tla
  *   everystate -workers auto -deadlock -config QueueColdCopies_Bug<Name>.cfg QueueColdCopies.tla
  *
- * run trace conformance against a real Go Table and coldqueue store.
- *   everystate conform -stutter -hidden 0 -config QueueColdCopies_Conformance.cfg -trace <trace.jsonl> QueueColdCopies.tla
+ * Trace conformance against a real Go Table + coldqueue + ColdIndex:
+ *   everystate conform -stutter -hidden 0 -config QueueColdCopies_Conformance.cfg \
+ *     -trace <trace.jsonl> QueueColdCopies.tla
  *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
   Items,
-  PtrB,          \* items on pointer "B".  the other items are on pointer "A".
+  PtrB,          \* items on pointer "B"; other items are on pointer "A"
   FifoBlocks,
   WheelBlocks,
   MutateKinds,   \* subset of {"Reschedule", "ResetAttempt", "Delete"}
   MaxLSN,
+  MaxCheckpoints,
   MaxCrashes,
   LeaderMutatesColdItems,
-  BugPopCheckIgnoresMutLSN,
-  BugWheelCheckIgnoresMutLSN,
-  BugPopClampsLiveItems   \* a pop lowers LiveItems to the unread copies
+  \* Negative-control bug injection flags (all FALSE in clean configs)
+  BugPopIgnoresSuperseded,
+  BugWheelIgnoresSuperseded,
+  BugMutateEagerlyDecsLiveItems,
+  BugSkipOmitsLiveItemsDec,
+  BugTrimTrimsLiveCopy,
+  BugOmitMarkDeletedBeforeCkpt,
+  BugEagerDeleteIdxBeforeCkpt,
+  BugCrashForgetsAbortedEpochs,
+  BugDeleteKeysIgnoresMaxMutLSN,
+  BugCrashKeepsPostCheckpointCold
 
-VARIABLES lsn, wal, rp, ckpt, crashes, st
-vars == <<lsn, wal, rp, ckpt, crashes, st>>
+VARIABLES
+  lsn,
+  wal,
+  rp,
+  ckpts,
+  crashes,
+  st,
+  ckpt,
+  idxRecs,
+  maxWrittenEp
+
+vars == <<lsn, wal, rp, ckpts, crashes, st, ckpt, idxRecs, maxWrittenEp>>
 
 Blocks == FifoBlocks \cup WheelBlocks
 NoBlock == 0
 Pointers == {"A", "B"}
 Ptr(i) == IF i \in PtrB THEN "B" ELSE "A"
 BlocksFor(d) == IF d = "Now" THEN FifoBlocks ELSE WheelBlocks
+ValidDues ==
+  (IF FifoBlocks /= {} THEN {"Now"} ELSE {})
+    \cup (IF WheelBlocks /= {} THEN {"Later"} ELSE {})
+DefaultDue == IF FifoBlocks /= {} THEN "Now" ELSE "Later"
+
+Max(a, b) == IF a >= b THEN a ELSE b
+
+-----------------------------------------------------------------------------
+\* ColdIndex MVCC-epoch helpers (mirrors PebbleColdIndex / MemColdIndex + Table).
+
+IsCopyDead(s, c) == c[2] <= s.sup[c[1]]
+
+ValidIdxRecs(recs, s, i) ==
+  {r \in recs : r.item = i /\ r.ep > 0 /\ r.ep <= s.curEpoch /\ r.ep \notin s.aborted}
+
+ValidDelRecs(recs, s, i) ==
+  {r \in ValidIdxRecs(recs, s, i) : r.kind = "Del"}
+
+UnmaskedPutRecs(recs, s, i) ==
+  {r \in ValidIdxRecs(recs, s, i) :
+     /\ r.kind = "Put"
+     /\ ~\E d \in ValidDelRecs(recs, s, i) :
+          d.ep > r.ep /\ (d.maxMut = 0 \/ r.mut <= d.maxMut)}
+
+IsRetiredInMem(s, r) ==
+  \E p \in s.pendDel :
+    p[2] = r.item /\ r.ep <= p[1] /\ (p[3] = 0 \/ r.mut <= p[3])
+
+\* LookupLiveCold mirrors Table.lookupLiveColdItem(i):
+\* resolves the newest valid unmasked ColdIndex entry and filters it through
+\* volatile pendingIdxRetired (pendDel) and leaf-locked tombstones/superseded.
+LookupLiveCold(recs, s, i) ==
+  IF UnmaskedPutRecs(recs, s, i) = {} THEN {}
+  ELSE LET best == CHOOSE r \in UnmaskedPutRecs(recs, s, i) :
+                     \A r2 \in UnmaskedPutRecs(recs, s, i) : r.ep >= r2.ep
+       IN IF IsRetiredInMem(s, best) \/ IsCopyDead(s, <<i, best.mut>>)
+          THEN {}
+          ELSE {<<best.mut, best.blk>>}
+
+\* Derived ColdIndex live view stored in st (zero extra reachable states;
+\* directly observable by trace conformance without projection cheating).
+WithIdxView(s, recs) ==
+  [s EXCEPT
+    !.idxLoc = [i \in Items |->
+      IF LookupLiveCold(recs, s, i) = {} THEN NoBlock
+      ELSE (CHOOSE e \in LookupLiveCold(recs, s, i) : TRUE)[2]],
+    !.idxMut = [i \in Items |->
+      IF LookupLiveCold(recs, s, i) = {} THEN 0
+      ELSE (CHOOSE e \in LookupLiveCold(recs, s, i) : TRUE)[1]]]
+
+PutIdx(recs, ep, i, m, b) ==
+  {r \in recs : ~(r.item = i /\ r.ep = ep)}
+    \cup {[kind |-> "Put", item |-> i, mut |-> m, maxMut |-> 0, blk |-> b, ep |-> ep]}
+
+MarkDelIdx(recs, ep, i, maxM) ==
+  {r \in recs : ~(r.item = i /\ r.ep = ep)}
+    \cup {[kind |-> "Del", item |-> i, mut |-> maxM, maxMut |-> maxM, blk |-> NoBlock, ep |-> ep]}
+
+DeleteKeysIdx(recs, upToEp, i, maxM) ==
+  LET effMaxM == IF BugDeleteKeysIgnoresMaxMutLSN THEN 0 ELSE maxM
+  IN {r \in recs :
+        ~(r.item = i
+          /\ r.ep <= upToEp
+          /\ (effMaxM = 0 \/ r.mut <= effMaxM))}
+
+-----------------------------------------------------------------------------
+\* Initial state.
 
 EmptyState == [
-  tier    |-> [i \in Items |-> "Absent"],
-  mutLSN  |-> [i \in Items |-> 0],
-  due     |-> [i \in Items |-> "Now"],
-  loc     |-> [i \in Items |-> NoBlock],
-  slots   |-> [b \in Blocks |-> {}],
-  written |-> [b \in Blocks |-> {}],
-  live    |-> [b \in Blocks |-> 0],
-  freed   |-> [b \in Blocks |-> FALSE],
-  sealed  |-> [b \in Blocks |-> FALSE],
-  decd    |-> {},
-  overDec |-> FALSE,
-  pend    |-> {}
+  \* Hot-only DRAM groupJobTracker (NO cold items, NO block locations)
+  inHot          |-> [i \in Items |-> FALSE],
+  hotMut         |-> [i \in Items |-> 0],
+  hotDue         |-> [i \in Items |-> DefaultDue],
+  \* Leaf-locked tombstones + coldSuperseded watermark (ItemKey -> maxDeadLSN)
+  sup            |-> [i \in Items |-> 0],
+  \* Self-contained coldqueue blocks (0x10/0x11 FIFO and 0x12 Wheel)
+  slots          |-> [b \in Blocks |-> {}],
+  written        |-> [b \in Blocks |-> {}],
+  live           |-> [b \in Blocks |-> 0],
+  freed          |-> [b \in Blocks |-> FALSE],
+  sealed         |-> [b \in Blocks |-> FALSE],
+  \* Audit fields for InvCopyDecrementedOnce
+  decd           |-> {},
+  overDec        |-> FALSE,
+  \* Table's ColdIndex MVCC epoch state & volatile pendingIdxDeletes
+  curEpoch       |-> 1,
+  committedEpoch |-> 0,
+  aborted        |-> {},
+  pendDel        |-> {},
+  \* Derived live ColdIndex view
+  idxLoc         |-> [i \in Items |-> NoBlock],
+  idxMut         |-> [i \in Items |-> 0],
+  \* Logical ground truth from committed WAL prefix
+  logical        |-> [i \in Items |-> "Absent"],
+  logicalMut     |-> [i \in Items |-> 0]
 ]
 
 Init ==
   /\ lsn = 0
   /\ wal = <<>>
   /\ rp = 0
-  /\ ckpt = EmptyState
+  /\ ckpts = 0
   /\ crashes = 0
   /\ st = EmptyState
+  /\ ckpt = EmptyState
+  /\ idxRecs = {}
+  /\ maxWrittenEp = 0
 
-\* the leader and the spill and pop paths run only after replay ends.
+\* Leader, spill, pop, trim, checkpoint, and drain actions run only after replay.
 Running == rp = Len(wal)
 
 -----------------------------------------------------------------------------
-\* state transforms shared by the leader and by replay.
+\* Shared block decrement and WAL apply transforms.
 
-\* Dec decrements block b for copy c of item c[1].  at 0 the block is freed
-\* and every unread copy in it is gone.
-Dec(s, b, c) ==
-  [s EXCEPT
-    !.live[b] = @ - 1,
-    !.freed[b] = @ \/ s.live[b] = 1,
-    !.slots[b] = IF s.live[b] = 1 THEN {} ELSE @,
-    !.decd = @ \cup {<<b, c[1], c[2]>>},
-    !.overDec = @ \/ <<b, c[1], c[2]>> \in s.decd]
+\* DecBlock decrements BlockMeta.LiveItems of block b for copy c = <<item, mutLSN>>.
+\* At 0 the block is freed and every unread copy in it is lost.
+DecBlock(s, b, c) ==
+  IF s.freed[b] \/ s.live[b] = 0 THEN
+    [s EXCEPT
+      !.decd = @ \cup {<<b, c[1], c[2]>>},
+      !.overDec = @ \/ <<b, c[1], c[2]>> \in s.decd]
+  ELSE
+    [s EXCEPT
+      !.live[b] = @ - 1,
+      !.freed[b] = @ \/ s.live[b] = 1,
+      !.slots[b] = IF s.live[b] = 1 THEN {} ELSE @,
+      !.decd = @ \cup {<<b, c[1], c[2]>>},
+      !.overDec = @ \/ <<b, c[1], c[2]>> \in s.decd]
 
-\* CurCopy is the copy of item i that the tracker points at.
-CurCopy(s, i) == <<i, s.mutLSN[i]>>
-
-\* a cold mutate queues the decrement of the current copy.  DrainDec runs it.
-ApplyRec(s, r) ==
-  LET i == r.item IN
+\* ApplyRec is shared by live leader apply and post-crash WAL replay.
+\* Cold mutations NEVER touch BlockMeta.LiveItems in the clean protocol; they
+\* only advance coldSuperseded (sup[i]) and (for non-delete) insert into Hot.
+ApplyRec(s, recs, r) ==
+  LET i == r.item
+      coldEntry == LookupLiveCold(recs, s, i)
+      isCold == ~s.inHot[i] /\ coldEntry /= {}
+      coldCopy == IF isCold THEN CHOOSE e \in coldEntry : TRUE ELSE <<0, NoBlock>>
+      coldDue == IF coldCopy[2] \in WheelBlocks THEN "Later" ELSE "Now"
+  IN
   CASE r.op = "Enqueue" ->
-         [s EXCEPT !.tier[i] = "Hot", !.mutLSN[i] = r.lsn, !.due[i] = r.due]
-    [] r.op = "Mutate" /\ s.tier[i] = "Cold" ->
          [s EXCEPT
-           !.pend = @ \cup {<<s.loc[i], i, s.mutLSN[i]>>},
-           !.tier[i] = IF r.kind = "Delete" THEN "Done" ELSE "Hot",
-           !.loc[i] = NoBlock,
-           !.mutLSN[i] = r.lsn,
-           !.due[i] = IF r.kind = "Reschedule" THEN r.due ELSE @]
-    [] r.op = "Mutate" /\ s.tier[i] = "Hot" ->
+           !.inHot[i] = TRUE,
+           !.hotMut[i] = r.lsn,
+           !.hotDue[i] = r.due,
+           !.logical[i] = "Live",
+           !.logicalMut[i] = r.lsn]
+    [] r.op = "Mutate" /\ s.inHot[i] ->
          [s EXCEPT
-           !.tier[i] = IF r.kind = "Delete" THEN "Done" ELSE "Hot",
-           !.mutLSN[i] = r.lsn,
-           !.due[i] = IF r.kind = "Reschedule" THEN r.due ELSE @]
+           !.inHot[i] = (r.kind /= "Delete"),
+           !.hotMut[i] = IF r.kind = "Delete" THEN 0 ELSE r.lsn,
+           !.hotDue[i] = IF r.kind = "Reschedule" THEN r.due ELSE @,
+           !.logical[i] = IF r.kind = "Delete" THEN "Done" ELSE "Live",
+           !.logicalMut[i] = r.lsn]
+    [] r.op = "Mutate" /\ isCold ->
+         LET s0 == [s EXCEPT
+                     !.sup[i] = Max(@, IF r.kind = "Delete" THEN r.lsn ELSE r.lsn - 1),
+                     !.inHot[i] = (r.kind /= "Delete"),
+                     !.hotMut[i] = IF r.kind = "Delete" THEN 0 ELSE r.lsn,
+                     !.hotDue[i] = IF r.kind = "Reschedule" THEN r.due ELSE coldDue,
+                     !.logical[i] = IF r.kind = "Delete" THEN "Done" ELSE "Live",
+                     !.logicalMut[i] = r.lsn]
+         IN IF BugMutateEagerlyDecsLiveItems
+            THEN DecBlock(s0, coldCopy[2], <<i, coldCopy[1]>>)
+            ELSE s0
+    [] r.op = "Mutate" /\ ~s.inHot[i] /\ ~isCold ->
+         \* Real Table returns ErrNotFound if ColdIndex lost the item; update
+         \* logical truth so invariants catch the missed mutation.
+         [s EXCEPT
+           !.logical[i] = IF r.kind = "Delete" THEN "Done" ELSE "Live",
+           !.logicalMut[i] = r.lsn]
     [] OTHER -> s
 
 -----------------------------------------------------------------------------
-\* leader actions.  each one appends a WAL record and applies it.
+\* Leader WAL actions.
 
 Log(r) ==
-  /\ wal' = Append(wal, r)
-  /\ rp' = rp + 1
-  /\ lsn' = r.lsn
-  /\ st' = ApplyRec(st, r)
-  /\ UNCHANGED <<ckpt, crashes>>
+  LET s1 == WithIdxView(ApplyRec(st, idxRecs, r), idxRecs)
+  IN /\ IF crashes < MaxCrashes
+        THEN /\ wal' = Append(wal, r)
+             /\ rp' = rp + 1
+        ELSE /\ wal' = <<>>
+             /\ rp' = 0
+     /\ lsn' = r.lsn
+     /\ st' = s1
+     /\ UNCHANGED <<ckpts, crashes, ckpt, idxRecs, maxWrittenEp>>
 
 Enqueue(i, d) ==
   /\ Running /\ lsn < MaxLSN
-  /\ st.tier[i] = "Absent"
+  /\ d \in ValidDues
+  /\ st.logical[i] = "Absent"
+  /\ \A j \in Items : j < i => st.logical[j] /= "Absent"
   /\ Log([op |-> "Enqueue", item |-> i, kind |-> "None", due |-> d, lsn |-> lsn + 1])
 
-\* MutateItemByID with UnleasedOnly.  a reschedule sets a new due time.  a
-\* ResetAttempt or a delete keeps it.
 Mutate(i, k, d) ==
   /\ Running /\ lsn < MaxLSN
-  /\ \/ st.tier[i] = "Hot"
-     \/ st.tier[i] = "Cold" /\ LeaderMutatesColdItems
-  /\ k = "Reschedule" \/ d = st.due[i]
+  /\ d \in ValidDues
+  /\ \/ st.inHot[i]
+     \/ (~st.inHot[i] /\ LookupLiveCold(idxRecs, st, i) /= {} /\ LeaderMutatesColdItems)
+  /\ LET curDue == IF st.inHot[i] THEN st.hotDue[i]
+                   ELSE IF (CHOOSE e \in LookupLiveCold(idxRecs, st, i) : TRUE)[2] \in WheelBlocks
+                        THEN "Later" ELSE "Now"
+     IN k = "Reschedule" \/ d = curDue
   /\ Log([op |-> "Mutate", item |-> i, kind |-> k, due |-> d, lsn |-> lsn + 1])
 
 -----------------------------------------------------------------------------
-\* spill, pop, and wheel promotion.  none of them writes a WAL record.
+\* Cold storage spill, pop, wheel advance, and follower TrimDeadHead/TrimDeadWheel.
 
-\* a spill appends a copy to a block that no reader has sealed.  a shared slab
-\* takes copies of items on both pointers.
+\* Spill moves a Hot item out of DRAM groupJobTracker into an unsealed cold block
+\* and writes a ColdIndex Put entry tagged with curEpoch.
+\* Canonical block selection allocates unused blocks in ascending ID order
+\* (eliminating symmetric block-renaming permutations with zero behavioral loss).
 Spill(i, b) ==
   /\ Running
-  /\ st.tier[i] = "Hot"
-  /\ b \in BlocksFor(st.due[i])
+  /\ st.inHot[i]
+  /\ b \in BlocksFor(st.hotDue[i])
   /\ ~st.freed[b] /\ ~st.sealed[b]
-  /\ CurCopy(st, i) \notin st.written[b]
-  /\ st' = [st EXCEPT
-       !.tier[i] = "Cold",
-       !.loc[i] = b,
-       !.slots[b] = @ \cup {CurCopy(st, i)},
-       !.written[b] = @ \cup {CurCopy(st, i)},
-       !.live[b] = @ + 1]
-  /\ UNCHANGED <<lsn, wal, rp, ckpt, crashes>>
+  /\ (st.written[b] /= {} \/ \A b2 \in BlocksFor(st.hotDue[i]) : b2 < b => st.written[b2] /= {})
+  /\ LET c == <<i, st.hotMut[i]>>
+         recs1 == PutIdx(idxRecs, st.curEpoch, i, st.hotMut[i], b)
+         s1 == [st EXCEPT
+                 !.inHot[i] = FALSE,
+                 !.hotMut[i] = 0,
+                 !.slots[b] = @ \cup {c},
+                 !.written[b] = @ \cup {c},
+                 !.live[b] = @ + 1]
+     IN /\ c \notin st.written[b]
+        /\ idxRecs' = recs1
+        /\ maxWrittenEp' = Max(maxWrittenEp, st.curEpoch)
+        /\ st' = WithIdxView(s1, recs1)
+        /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt>>
 
-\* IsLive is the copy check.  the clean check compares the copy's mutLSN with
-\* the tracker's.  with the bug flag the check compares item and tier only, so
-\* a stale copy of a cold item counts as live.
-IsLive(s, c, bug) ==
-  /\ s.tier[c[1]] = "Cold"
-  /\ (bug \/ c[2] = s.mutLSN[c[1]])
-
-\* Clamp is the bug.  it lowers LiveItems to the number of unread copies, and
-\* that number does not include a skipped copy whose decrement is queued.
-Clamp(s, b) ==
-  IF BugPopClampsLiveItems /\ s.live[b] > Cardinality(s.slots[b])
-    THEN [s EXCEPT !.live[b] = Cardinality(s.slots[b])]
-    ELSE s
-
-\* Retire frees block b when no unread copy is left in it.  every slot of the
-\* block is retired, and coldqueue frees the block with LiveItems above 0.
-Retire(s, b) ==
-  IF s.slots[b] = {} THEN [s EXCEPT !.freed[b] = TRUE] ELSE s
-
-\* Read takes one unread copy c from block b.  a live copy moves its item to
-\* hot and decrements the block.  a stale copy is dropped without a decrement.
-Read(b, c, bug, newDue) ==
+\* ConsumeCopy models reading one physical copy c = <<item, mutLSN>> from block b
+\* during PopFIFO, AdvanceWheel, TrimDeadHead, or TrimDeadWheel:
+\*   - Removes c from slots[b] and seals block b.
+\*   - Decrements BlockMeta.LiveItems unconditionally by 1 (popped + skipped).
+\*   - Promotes live copies to Hot when promoteIfLive = TRUE.
+\*   - Retires c in ColdIndex via MarkDeleted(retireEpoch, c.item, c.mutLSN) +
+\*     volatile pendingIdxDeletes + curEpoch = retireEpoch + 1.
+ConsumeCopy(b, c, promoteIfLive, ignoreSuperseded, newDue) ==
   LET i == c[1]
+      m == c[2]
+      dead == IF ignoreSuperseded THEN FALSE ELSE IsCopyDead(st, c)
       s0 == [st EXCEPT !.slots[b] = @ \ {c}, !.sealed[b] = TRUE]
-      s1 == IF IsLive(st, c, bug)
-              THEN [Dec(s0, b, c) EXCEPT
-                     !.tier[i] = "Hot",
-                     !.loc[i] = NoBlock,
-                     !.due[i] = newDue]
-              ELSE s0
-  IN st' = Retire(Clamp(s1, b), b)
+      s1 == IF dead /\ BugSkipOmitsLiveItemsDec THEN s0 ELSE DecBlock(s0, b, c)
+      s2 == IF promoteIfLive /\ ~dead
+            THEN [s1 EXCEPT
+                   !.inHot[i] = TRUE,
+                   !.hotMut[i] = m,
+                   !.hotDue[i] = newDue]
+            ELSE s1
+      canReuseRetireEp ==
+        /\ st.curEpoch > 1
+        /\ st.curEpoch - 1 > st.committedEpoch
+        /\ ~\E r \in idxRecs : r.ep >= st.curEpoch
+        /\ ~\E r \in idxRecs : r.item = i /\ r.ep = st.curEpoch - 1
+      retireEp == IF canReuseRetireEp THEN st.curEpoch - 1 ELSE st.curEpoch + 1
+      nextCurEp == IF canReuseRetireEp THEN st.curEpoch ELSE retireEp + 1
+      recs1 ==
+        IF BugEagerDeleteIdxBeforeCkpt
+        THEN DeleteKeysIdx(idxRecs, st.curEpoch, i, m)
+        ELSE IF BugOmitMarkDeletedBeforeCkpt
+             THEN idxRecs
+             ELSE MarkDelIdx(idxRecs, retireEp, i, m)
+      maxW1 ==
+        IF BugEagerDeleteIdxBeforeCkpt \/ BugOmitMarkDeletedBeforeCkpt
+        THEN maxWrittenEp
+        ELSE Max(maxWrittenEp, retireEp)
+      s3 ==
+        IF BugEagerDeleteIdxBeforeCkpt
+        THEN s2
+        ELSE [s2 EXCEPT
+               !.pendDel = @ \cup {<<retireEp, i, m>>},
+               !.curEpoch = nextCurEp]
+  IN /\ idxRecs' = recs1
+     /\ maxWrittenEp' = maxW1
+     /\ st' = WithIdxView(s3, recs1)
+     /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt>>
 
-\* PopFIFO for pointer p reads only p's copies.
+\* PopFIFO for pointer p consumes one unread copy from a FIFO block.
 Pop(p, b) ==
   /\ Running
   /\ b \in FifoBlocks /\ ~st.freed[b]
   /\ \E c \in st.slots[b] :
        /\ Ptr(c[1]) = p
-       /\ Read(b, c, BugPopCheckIgnoresMutLSN, st.due[c[1]])
-  /\ UNCHANGED <<lsn, wal, rp, ckpt, crashes>>
+       /\ ConsumeCopy(b, c, TRUE, BugPopIgnoresSuperseded, "Now")
 
-\* AdvanceWheel reads every copy in a due bucket, for every pointer.
+\* AdvanceWheel consumes one unread copy from a Wheel block and promotes due live items.
 Promote(b) ==
   /\ Running
   /\ b \in WheelBlocks /\ ~st.freed[b]
-  /\ \E c \in st.slots[b] : Read(b, c, BugWheelCheckIgnoresMutLSN, "Now")
-  /\ UNCHANGED <<lsn, wal, rp, ckpt, crashes>>
+  /\ \E c \in st.slots[b] :
+       ConsumeCopy(b, c, TRUE, BugWheelIgnoresSuperseded, "Now")
 
-\* DrainDec runs the queued decrement of copy <<b, i, m>> of item i.  the store
-\* ignores a decrement for a freed block, because the block epoch changed.
-DrainDec(b, i) ==
+\* Follower / maintenance TrimDeadHead reclaims dead FIFO copies and decrements
+\* BlockMeta.LiveItems without running leader ClaimBatch / PopFIFO.
+TrimDeadHead(p, b) ==
   /\ Running
-  /\ \E d \in st.pend :
-       /\ d[1] = b /\ d[2] = i
-       /\ st' = IF st.freed[b]
-                 THEN [st EXCEPT !.pend = @ \ {d}, !.decd = @ \cup {d}]
-                 ELSE [Dec(st, b, <<i, d[3]>>) EXCEPT !.pend = @ \ {d}]
-  /\ UNCHANGED <<lsn, wal, rp, ckpt, crashes>>
+  /\ b \in FifoBlocks /\ ~st.freed[b]
+  /\ \E c \in st.slots[b] :
+       /\ Ptr(c[1]) = p
+       /\ (BugTrimTrimsLiveCopy \/ IsCopyDead(st, c))
+       /\ ConsumeCopy(b, c, FALSE, FALSE, "Now")
+
+\* Follower / maintenance TrimDeadWheel reclaims dead Wheel copies without AdvanceWheel.
+TrimDeadWheel(b) ==
+  /\ Running
+  /\ b \in WheelBlocks /\ ~st.freed[b]
+  /\ \E c \in st.slots[b] :
+       /\ (BugTrimTrimsLiveCopy \/ IsCopyDead(st, c))
+       /\ ConsumeCopy(b, c, FALSE, FALSE, "Now")
 
 -----------------------------------------------------------------------------
-\* checkpoint, crash, and replay.
+\* 0x13 Checkpoint, post-0x13 deferred DeleteKeys, Crash, and WAL Replay.
 
-\* the checkpoint path runs every pending decrement at or below its cut before
-\* it takes the snapshot.  here the cut is the last LSN, so no decrement is
-\* pending.  a crash loses the queued decrements, and replay queues them again.
+\* Checkpoint models SpillAndCheckpoint steps 2-3: captures Hot + tombstones +
+\* coldSuperseded + ColdIdxCommittedEpoch + ColdIdxAbortedEpochs, flushes
+\* ColdIndex (including MarkDeleted markers <= cutEp), and commits 0x13.
+\* Post-0x13 DrainIdxDeletes runs as a separate step so a crash between 0x13
+\* commit and DeleteKeys is explicitly explored.
 Checkpoint ==
-  /\ Running /\ crashes < MaxCrashes
-  /\ st.pend = {}
-  /\ ckpt' = st
-  /\ wal' = <<>>
-  /\ rp' = 0
-  /\ UNCHANGED <<lsn, crashes, st>>
+  /\ Running
+  /\ ckpts < MaxCheckpoints
+  /\ \/ wal /= <<>>
+     \/ \E p \in st.pendDel : p[1] > st.committedEpoch
+     \/ \E r \in idxRecs : r.ep > st.committedEpoch
+  /\ LET cutEp == st.curEpoch
+         sCkpt == [st EXCEPT
+                    !.curEpoch = cutEp + 1,
+                    !.committedEpoch = cutEp,
+                    !.pendDel = {}]
+         sRun  == [st EXCEPT
+                    !.curEpoch = cutEp + 1,
+                    !.committedEpoch = cutEp]
+     IN /\ ckpts' = ckpts + 1
+        /\ ckpt' = IF crashes < MaxCrashes THEN WithIdxView(sCkpt, idxRecs) ELSE EmptyState
+        /\ st' = WithIdxView(sRun, idxRecs)
+        /\ wal' = <<>>
+        /\ rp' = 0
+        /\ UNCHANGED <<lsn, crashes, idxRecs, maxWrittenEp>>
 
-\* overDec is not restored, so a second decrement before the crash stays
-\* visible to InvCopyDecrementedOnce.
+\* DrainIdxDeletes models post-0x13 drainPendingIdxDeletesUpToLocked(cutEpoch):
+\* physically purges retired ColdIndex entries whose retireEpoch <= committedEpoch.
+DrainIdxDeletes ==
+  /\ Running
+  /\ \E p \in st.pendDel : p[1] <= st.committedEpoch
+  /\ LET due == {p \in st.pendDel : p[1] <= st.committedEpoch}
+         rem == st.pendDel \ due
+         recs1 == {r \in idxRecs :
+                    ~\E p \in due :
+                      LET effMaxM == IF BugDeleteKeysIgnoresMaxMutLSN THEN 0 ELSE p[3]
+                      IN r.item = p[2] /\ r.ep <= p[1] /\ (effMaxM = 0 \/ r.mut <= effMaxM)}
+         s1 == [st EXCEPT !.pendDel = rem]
+     IN /\ idxRecs' = recs1
+        /\ st' = WithIdxView(s1, recs1)
+        /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, maxWrittenEp>>
+
+\* Crash models OpenShard recovery: coldqueue rolls back + PruneToCheckpoint to
+\* ckpt, Table DRAM restores from ckpt (clearing volatile pendDel), and
+\* reconcileColdIndexOnOpenLocked marks [committedEpoch+1 .. maxWrittenEp] aborted.
+\* overDec is preserved across crash so any pre-crash double-decrement stays visible.
 Crash ==
   /\ crashes < MaxCrashes
-  /\ crashes' = crashes + 1
-  /\ st' = [ckpt EXCEPT !.overDec = st.overDec]
-  /\ rp' = 0
-  /\ UNCHANGED <<lsn, wal, ckpt>>
+  /\ LET commEp == ckpt.committedEpoch
+         newAborted ==
+           IF ~BugCrashForgetsAbortedEpochs /\ maxWrittenEp > commEp
+           THEN ckpt.aborted \cup ((commEp + 1)..maxWrittenEp)
+           ELSE ckpt.aborted
+         nextEp == Max(commEp, maxWrittenEp) + 1
+         base ==
+           IF BugCrashKeepsPostCheckpointCold THEN
+             [st EXCEPT
+               !.inHot = ckpt.inHot,
+               !.hotMut = ckpt.hotMut,
+               !.hotDue = ckpt.hotDue,
+               !.sup = ckpt.sup,
+               !.logical = ckpt.logical,
+               !.logicalMut = ckpt.logicalMut,
+               !.committedEpoch = commEp,
+               !.curEpoch = nextEp,
+               !.aborted = newAborted,
+               !.pendDel = {}]
+           ELSE
+             [ckpt EXCEPT
+               !.overDec = st.overDec,
+               !.committedEpoch = commEp,
+               !.curEpoch = nextEp,
+               !.aborted = newAborted,
+               !.pendDel = {}]
+     IN /\ crashes' = crashes + 1
+        /\ ckpt' = IF crashes + 1 < MaxCrashes THEN ckpt ELSE EmptyState
+        /\ st' = WithIdxView(base, idxRecs)
+        /\ rp' = 0
+        /\ UNCHANGED <<lsn, wal, ckpts, idxRecs, maxWrittenEp>>
 
 Replay ==
   /\ rp < Len(wal)
-  /\ st' = ApplyRec(st, wal[rp + 1])
-  /\ rp' = rp + 1
-  /\ UNCHANGED <<lsn, wal, ckpt, crashes>>
+  /\ LET r == wal[rp + 1]
+         s1 == WithIdxView(ApplyRec(st, idxRecs, r), idxRecs)
+     IN /\ st' = s1
+        /\ IF rp + 1 = Len(wal) /\ crashes = MaxCrashes
+           THEN /\ wal' = <<>>
+                /\ rp' = 0
+           ELSE /\ rp' = rp + 1
+                /\ UNCHANGED wal
+        /\ UNCHANGED <<lsn, ckpts, crashes, ckpt, idxRecs, maxWrittenEp>>
 
 Next ==
-  \/ \E i \in Items, d \in {"Now", "Later"} : Enqueue(i, d)
-  \/ \E i \in Items, k \in MutateKinds, d \in {"Now", "Later"} : Mutate(i, k, d)
+  \/ \E i \in Items, d \in ValidDues : Enqueue(i, d)
+  \/ \E i \in Items, k \in MutateKinds, d \in ValidDues : Mutate(i, k, d)
   \/ \E i \in Items, b \in Blocks : Spill(i, b)
-  \/ \E p \in Pointers, b \in Blocks : Pop(p, b)
-  \/ \E b \in Blocks : Promote(b)
-  \/ \E b \in Blocks, i \in Items : DrainDec(b, i)
+  \/ \E p \in Pointers, b \in FifoBlocks : Pop(p, b)
+  \/ \E b \in WheelBlocks : Promote(b)
+  \/ \E p \in Pointers, b \in FifoBlocks : TrimDeadHead(p, b)
+  \/ \E b \in WheelBlocks : TrimDeadWheel(b)
   \/ Checkpoint
+  \/ DrainIdxDeletes
   \/ Crash
   \/ Replay
 
 Spec == Init /\ [][Next]_vars
 
-\* Bug model: crash restores Table checkpoint (tier/mutLSN/due/loc) but fails
-\* to prune post-checkpoint cold blocks (slots/written/live/freed/sealed),
-\* allowing an orphan pre-crash copy to resurrect when the same (item, mutLSN)
-\* spills to another block after WAL replay.
-CrashKeepsPostCkpt ==
-  /\ crashes < MaxCrashes
-  /\ crashes' = crashes + 1
-  /\ st' = [st EXCEPT
-       !.tier = ckpt.tier,
-       !.mutLSN = ckpt.mutLSN,
-       !.due = ckpt.due,
-       !.loc = ckpt.loc]
-  /\ rp' = 0
-  /\ UNCHANGED <<lsn, wal, ckpt>>
-
-NextBugCrashKeepsPostCheckpointCold ==
-  \/ \E i \in Items, d \in {"Now", "Later"} : Enqueue(i, d)
-  \/ \E i \in Items, k \in MutateKinds, d \in {"Now", "Later"} : Mutate(i, k, d)
-  \/ \E i \in Items, b \in Blocks : Spill(i, b)
-  \/ \E p \in Pointers, b \in Blocks : Pop(p, b)
-  \/ \E b \in Blocks : Promote(b)
-  \/ \E b \in Blocks, i \in Items : DrainDec(b, i)
-  \/ Checkpoint
-  \/ CrashKeepsPostCkpt
-  \/ Replay
-
-SpecBugCrashKeepsPostCheckpointCold ==
-  Init /\ [][NextBugCrashKeepsPostCheckpointCold]_vars
-
 -----------------------------------------------------------------------------
-\* invariants.
+\* Invariants.
 
 TypeOK ==
   /\ lsn \in 0..MaxLSN
   /\ rp \in 0..Len(wal)
+  /\ ckpts \in 0..MaxCheckpoints
   /\ crashes \in 0..MaxCrashes
-  /\ \A i \in Items : st.tier[i] \in {"Absent", "Hot", "Cold", "Done"}
-  /\ \A i \in Items : st.tier[i] = "Cold" => st.loc[i] \in Blocks
+  /\ st.curEpoch >= 1
+  /\ st.committedEpoch >= 0
+  /\ maxWrittenEp >= 0
+  /\ \A i \in Items : st.inHot[i] \in BOOLEAN
+  /\ \A i \in Items : st.hotMut[i] \in 0..MaxLSN
+  /\ \A i \in Items : st.sup[i] \in 0..MaxLSN
+  /\ \A i \in Items : st.logical[i] \in {"Absent", "Live", "Done"}
+  /\ \A i \in Items : st.logicalMut[i] \in 0..MaxLSN
+  /\ \A i \in Items : st.idxLoc[i] \in (Blocks \cup {NoBlock})
+  /\ \A b \in Blocks : st.live[b] >= 0
 
-\* every item that the tracker calls cold still has its current copy in a
-\* block that is not freed.
+\* Every logically live item exists either in Hot DRAM with its exact logicalMut
+\* or as a non-dead unread copy <<i, logicalMut[i]>> in a non-freed cold block.
 InvNoLostColdItem ==
-  \A i \in Items : st.tier[i] = "Cold" =>
-    /\ ~st.freed[st.loc[i]]
-    /\ CurCopy(st, i) \in st.slots[st.loc[i]]
+  \A i \in Items : st.logical[i] = "Live" =>
+    \/ (st.inHot[i] /\ st.hotMut[i] = st.logicalMut[i])
+    \/ (\E b \in Blocks :
+          /\ ~st.freed[b]
+          /\ <<i, st.logicalMut[i]>> \in st.slots[b]
+          /\ ~IsCopyDead(st, <<i, st.logicalMut[i]>>))
 
-\* the LiveItems of a block that is not freed equals the number of cold items
-\* whose current copy is in that block, plus the queued decrements for it.
-InvBlockLiveCount ==
-  \A b \in Blocks : ~st.freed[b] =>
-    st.live[b] =
-      Cardinality({i \in Items : st.tier[i] = "Cold" /\ st.loc[i] = b})
-        + Cardinality({d \in st.pend : d[1] = b})
-
-\* every item has at most one live (current-mutLSN) unread copy across all
-\* non-freed blocks; a post-checkpoint orphan copy must never resurrect
-\* alongside a newly spilled copy of the same (item, mutLSN).
+\* Uniqueness & no resurrection:
+\*   - Absent/Done items are never in Hot and have no non-dead unread cold copies.
+\*   - Live Hot items have exact logicalMut and no non-dead unread cold copies.
+\*   - Live Cold items have at most one non-dead unread copy across all non-freed
+\*     blocks, and its mutLSN equals logicalMut.
 InvUniqueLiveCopy ==
-  \A i \in Items : st.tier[i] = "Cold" =>
-    \A b \in Blocks : (~st.freed[b] /\ CurCopy(st, i) \in st.slots[b]) => b = st.loc[i]
+  \A i \in Items :
+    /\ (st.logical[i] \in {"Absent", "Done"}) =>
+         /\ ~st.inHot[i]
+         /\ \A b \in Blocks : ~st.freed[b] =>
+              \A c \in st.slots[b] : c[1] = i => IsCopyDead(st, c)
+    /\ (st.logical[i] = "Live" /\ st.inHot[i]) =>
+         /\ st.hotMut[i] = st.logicalMut[i]
+         /\ \A b \in Blocks : ~st.freed[b] =>
+              \A c \in st.slots[b] : c[1] = i => IsCopyDead(st, c)
+    /\ (st.logical[i] = "Live" /\ ~st.inHot[i]) =>
+         \A b1, b2 \in Blocks :
+           (~st.freed[b1] /\ ~st.freed[b2]) =>
+             \A c1 \in st.slots[b1], c2 \in st.slots[b2] :
+               (c1[1] = i /\ c2[1] = i /\ ~IsCopyDead(st, c1) /\ ~IsCopyDead(st, c2)) =>
+                 (b1 = b2 /\ c1 = c2 /\ c1[2] = st.logicalMut[i])
 
-\* no copy is decremented twice, and every copy in a freed block was
-\* decremented or has a queued decrement.
+\* BlockMeta.LiveItems is self-contained inside coldqueue: it equals the exact
+\* number of unread copies (live + not-yet-skipped dead copies) in every
+\* non-freed block, and is 0 with empty slots once freed.
+InvBlockLiveCount ==
+  /\ \A b \in Blocks : ~st.freed[b] => st.live[b] = Cardinality(st.slots[b])
+  /\ \A b \in Blocks : st.freed[b] => (st.live[b] = 0 /\ st.slots[b] = {})
+
+\* No physical copy is ever decremented twice, and every copy written to a freed
+\* block was decremented exactly once.
 InvCopyDecrementedOnce ==
   /\ ~st.overDec
   /\ \A b \in Blocks : st.freed[b] =>
-       \A c \in st.written[b] : <<b, c[1], c[2]>> \in st.decd \cup st.pend
+       \A c \in st.written[b] : <<b, c[1], c[2]>> \in st.decd
+
+\* ColdIndex MVCC-epoch view (filtered by abortedEpochs, pendingIdxRetired, and
+\* tombstones/coldSuperseded) matches the exact set of live cold items and their
+\* physical block + mutLSN across spills, retirements, checkpoints, and crashes.
+InvColdIndexMatchesCold ==
+  \A i \in Items :
+    IF st.logical[i] = "Live" /\ ~st.inHot[i]
+    THEN /\ st.idxLoc[i] \in Blocks
+         /\ st.idxMut[i] = st.logicalMut[i]
+         /\ ~st.freed[st.idxLoc[i]]
+         /\ <<i, st.idxMut[i]>> \in st.slots[st.idxLoc[i]]
+    ELSE /\ st.idxLoc[i] = NoBlock
+         /\ st.idxMut[i] = 0
 =============================================================================

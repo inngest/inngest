@@ -410,6 +410,20 @@ func (h *qsHarness) observe(action string) {
 		h.parkStart = 0
 	}
 
+	// Inspect physical unconsumed cold segments directly from coldqueue
+	// (no shadow bookkeeping) so dead/canceled cold items accurately report
+	// inColdSeg=true until popped/trimmed or zeroed by CancelPointer.
+	coldSegItems := make(map[ItemKey]struct{})
+	if h.cold != nil {
+		for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
+			if raw, err := h.cold.PeekFIFO(context.Background(), 1, h.ptr.PointerHash(), lane, 0, 0, qsConformMaxItems+4, nil); err == nil {
+				for i := range raw {
+					coldSegItems[raw[i].ItemIDHash] = struct{}{}
+				}
+			}
+		}
+	}
+
 	specItems := make([]any, qsConformMaxItems)
 	seenRingIDs := make([]int, 0)
 	provHoldCount := 0
@@ -424,16 +438,18 @@ func (h *qsHarness) observe(action string) {
 		// Inspect real Table state for item i+1.
 		ip, inProg := h.tbl.inProg.Get(ti.hash)
 		he, inHead := headByHash[ti.hash]
+		_, inColdSeg := coldSegItems[ti.hash]
 
 		h.tbl.trackerMu.Lock()
 		_, _, tracked := h.tbl.tracker.GetByItem(ti.hash)
 		_, itemCanceled := h.tbl.tombstones.IsItemCanceled(ti.hash)
+		_, ptrCanceled := h.tbl.tombstones.IsPointerCanceled(h.ptr.PointerHash())
 		inTransitItem, inTransit := h.tbl.inTransitCold[ti.hash]
 		h.tbl.trackerMu.Unlock()
 
 		var coldEnt ColdIndexEntry
 		var inCold bool
-		if !inProg && !inHead && !tracked && !itemCanceled {
+		if !inProg && !inHead && !itemCanceled && !ptrCanceled {
 			if inTransit {
 				coldEnt = ColdIndexEntry{AtMS: inTransitItem.Item.AtMS}
 				inCold = true
@@ -441,6 +457,10 @@ func (h *qsHarness) observe(action string) {
 				coldEnt = ent
 				inCold = true
 			}
+		}
+		// DRAM groupJobTracker MUST hold Hot + L0 + InProg ONLY (zero cold items).
+		if inCold && tracked {
+			h.t.Fatalf("DRAM tracker invariant violated: cold item %d is still in groupJobTracker", i+1)
 		}
 
 		if h.tbl.seenRing.Contains(ti.hash, nowSec) {
@@ -478,7 +498,7 @@ func (h *qsHarness) observe(action string) {
 			it.At = h.toTick(coldEnt.AtMS)
 			it.InColdSeg = true
 			specItems[i] = it
-		case itemCanceled:
+		case itemCanceled || ptrCanceled:
 			if ti.canceledInFlt {
 				// Go eagerly removes canceled in-flight leases from inProg;
 				// match every observed Go field while letting spec's confirmedScavenges
@@ -500,11 +520,13 @@ func (h *qsHarness) observe(action string) {
 			} else {
 				it.Loc = "canceled"
 				it.Tombstoned = true
+				it.InColdSeg = inColdSeg
 				specItems[i] = it
 			}
 		case h.unleasedDeleted[i+1]:
 			it.Loc = "canceled"
 			it.Tombstoned = false
+			it.InColdSeg = inColdSeg
 			specItems[i] = it
 		default:
 			it.Loc = "done"
@@ -1429,6 +1451,79 @@ func TestQueueSemanticsConform(t *testing.T) {
 			}
 			h.observe("RetryDuplicateEnqueue")
 		}
+
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 7: Single-accounting-point cold cancel & O(1) CancelPointer.
+	// Verifies:
+	//   - DRAM tracker holds Hot + L0 + InProg only (zero cold items).
+	//   - CancelItem on a cold item does NOT decrement coldCount/BacklogSize
+	//     (stays an upper bound while the dead record sits in coldqueue).
+	//   - MaintainCold (TrimDeadHead) decrements coldCount/BacklogSize once,
+	//     converging to exact count at quiescence.
+	//   - CancelPointer zeros hot + cold counts in O(1).
+	t.Run("cold_cancel_single_accounting_point_and_cancel_pointer", func(t *testing.T) {
+		h := newQSHarness(t, 7003, false)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// Enqueue item 1 (at=0) and item 2 (at=1), then spill item 2 to cold.
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		h.enqueue(ctx, 1)
+		h.observe("Enqueue")
+
+		h.tbl.spillPointerUpTo(h.ptr, 1, h.tbl.Stats().PersistedCommitLSN)
+		if err := h.cold.FlushUpTo(ctx, 1, h.tbl.Stats().PersistedCommitLSN); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || st.BacklogSize != 2 {
+			t.Fatalf("expected 1 hot + 1 cold after spill, got %+v", st)
+		}
+		h.observe("SpillHeadToCold")
+
+		// Cancel cold item 2: BacklogSize MUST stay 2 (upper bound) until trimmed!
+		if err := h.tbl.CancelItem(ctx, CancelItemReq{
+			Pointer:    h.ptr,
+			ItemIDHash: h.items[1].hash,
+			GroupID:    h.items[1].gid,
+		}); err != nil {
+			t.Fatalf("CancelItem cold item 2: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || st.BacklogSize != 2 {
+			t.Fatalf("single-accounting-point violated on cold cancel: want hot=1 cold=1 backlog=2, got %+v", st)
+		}
+		h.observe("CancelItem")
+
+		// MaintainCold (TrimDeadHead) consumes the dead cold item and performs
+		// the single decrement (BacklogSize 2 -> 1, ColdItemCount 1 -> 0).
+		if _, err := h.tbl.MaintainCold(ctx, h.clk.NowMS(), 0, 0); err != nil {
+			t.Fatalf("MaintainCold: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 0 || st.BacklogSize != 1 {
+			t.Fatalf("expected exact backlog after MaintainCold trim: want hot=1 cold=0 backlog=1, got %+v", st)
+		}
+		h.observe("RefillColdToHead")
+
+		// Enqueue item 3 (at=1), spill to cold, then CancelPointer -> O(1) zeroing!
+		h.enqueue(ctx, 1)
+		h.observe("Enqueue")
+		h.tbl.spillPointerUpTo(h.ptr, 1, h.tbl.Stats().PersistedCommitLSN)
+		if err := h.cold.FlushUpTo(ctx, 1, h.tbl.Stats().PersistedCommitLSN); err != nil {
+			t.Fatalf("FlushUpTo item 3: %v", err)
+		}
+		h.observe("SpillHeadToCold")
+
+		if err := h.tbl.CancelPointer(ctx, h.ptr); err != nil {
+			t.Fatalf("CancelPointer: %v", err)
+		}
+		h.tbl.tryDrainPendingColdOps()
+		if st := h.tbl.Stats(); st.HotItemCount != 0 || st.ColdItemCount != 0 || st.BacklogSize != 0 {
+			t.Fatalf("expected O(1) zeroed counts after CancelPointer, got %+v", st)
+		}
+		h.observe("CancelPointer")
 
 		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
 	})
