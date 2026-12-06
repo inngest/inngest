@@ -136,13 +136,13 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		}
 
 		// Only reqID=99 should remain.
-		items := q.popBatch(nil, 4)
+		items := q.popBatch(nil, 4, MaxSmallFrameBytes)
 		if len(items) != 1 || items[0].reqID != 99 || items[0].isCancel {
 			t.Fatalf("expected only reqID=99 data frame, got %+v", items)
 		}
 		putFrameBuf(items[0].bp, items[0].poolClass)
 
-		if more := q.popBatch(nil, 4); len(more) != 0 {
+		if more := q.popBatch(nil, 4, MaxSmallFrameBytes); len(more) != 0 {
 			t.Fatal("expected queue to be empty after popping reqID=99")
 		}
 	})
@@ -181,7 +181,7 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		}
 
 		// Simulate writeLoop popping Chunk 1 of reqID=77 (chunked pop stops at 1).
-		firstBatch := q.popBatch(nil, 8)
+		firstBatch := q.popBatch(nil, 8, MaxSmallFrameBytes)
 		if len(firstBatch) != 1 || firstBatch[0].reqID != 77 || firstBatch[0].isFinal {
 			t.Fatalf("expected single non-final Chunk 1 of reqID=77, got %+v", firstBatch)
 		}
@@ -193,7 +193,7 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 			t.Fatal("expected chunk-cancel frame to be queued")
 		}
 
-		cancelBatch := q.popBatch(nil, 8)
+		cancelBatch := q.popBatch(nil, 8, MaxSmallFrameBytes)
 		if len(cancelBatch) != 1 || !cancelBatch[0].isCancel || cancelBatch[0].reqID != 77 {
 			t.Fatalf("expected priority chunk-cancel for reqID=77 next, got %+v", cancelBatch)
 		}
@@ -205,13 +205,13 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		putFrameBuf(cancelBatch[0].bp, cancelBatch[0].poolClass)
 
 		// Next item must be reqID=88 (no continuation chunks of reqID=77!).
-		nextBatch := q.popBatch(nil, 8)
+		nextBatch := q.popBatch(nil, 8, MaxSmallFrameBytes)
 		if len(nextBatch) != 1 || nextBatch[0].reqID != 88 || nextBatch[0].isCancel {
 			t.Fatalf("expected reqID=88 after cancel, got %+v", nextBatch)
 		}
 		putFrameBuf(nextBatch[0].bp, nextBatch[0].poolClass)
 
-		if more := q.popBatch(nil, 8); len(more) != 0 {
+		if more := q.popBatch(nil, 8, MaxSmallFrameBytes); len(more) != 0 {
 			t.Fatal("expected no remaining items after reqID=88")
 		}
 	})
@@ -236,7 +236,7 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		}
 
 		// Pop reqID=10 (unchunked final frame), leaving reqID=20 queued.
-		b10 := q.popBatch(nil, 1)
+		b10 := q.popBatch(nil, 1, MaxSmallFrameBytes)
 		if len(b10) != 1 || b10[0].reqID != 10 {
 			t.Fatalf("expected reqID=10, got %+v", b10)
 		}
@@ -258,7 +258,7 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		if q.cancelRequest(20, 1, 0, false, nil) {
 			t.Fatal("expected queued non-chunked reqID=20 to drop silently without cancel frame")
 		}
-		cancelBatch := q.popBatch(nil, 4)
+		cancelBatch := q.popBatch(nil, 4, MaxSmallFrameBytes)
 		if len(cancelBatch) != 1 || !cancelBatch[0].isCancel || cancelBatch[0].reqID != 10 {
 			t.Fatalf("expected flagCancel for reqID=10, got %+v", cancelBatch)
 		}
@@ -267,12 +267,12 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 		}
 		putFrameBuf(cancelBatch[0].bp, cancelBatch[0].poolClass)
 
-		if rest := q.popBatch(nil, 4); len(rest) != 0 {
+		if rest := q.popBatch(nil, 4, MaxSmallFrameBytes); len(rest) != 0 {
 			t.Fatalf("expected empty queue after dropping reqID=20, got %+v", rest)
 		}
 	})
 
-	t.Run("popBatch drains multiple non-chunked frames under one lock", func(t *testing.T) {
+	t.Run("popBatch drains small frames under one lock and caps large unchunked frames to preserve cancel drop", func(t *testing.T) {
 		q := newClientWriteQueue(32, maxCancelQueueCap)
 		defer q.close()
 		closed := make(chan struct{})
@@ -289,15 +289,45 @@ func TestClientWriteQueueCancelOrderingInvariants(t *testing.T) {
 				t.Fatalf("enqueue %d: %v", id, err)
 			}
 		}
-		batch := q.popBatch(nil, 64)
+		batch := q.popBatch(nil, 64, MaxSmallFrameBytes)
 		if len(batch) != 8 {
-			t.Fatalf("popBatch len = %d, want 8", len(batch))
+			t.Fatalf("popBatch small len = %d, want 8", len(batch))
 		}
 		for i, it := range batch {
 			if it.reqID != uint64(i+1) {
 				t.Fatalf("batch[%d].reqID = %d, want %d", i, it.reqID, i+1)
 			}
 			putFrameBuf(it.bp, it.poolClass)
+		}
+
+		// Large unchunked frames (512 KiB > 256 KiB cap) must pop one at a time
+		// so subsequent queued frames remain eligible for Case 1 silent drop.
+		for _, id := range []uint64{101, 102} {
+			sz := frameHeaderSize + (512 << 10)
+			bp, cls := getFrameBuf(sz)
+			encodeFrameHeader((*bp)[:sz], 512<<10, 1, id, 0)
+			if _, err := q.enqueue(context.Background(), closed, writeItem{
+				bp:        bp,
+				n:         sz,
+				poolClass: cls,
+				reqID:     id,
+				isFinal:   true,
+			}, func() error { return ErrStreamBroken }); err != nil {
+				t.Fatalf("enqueue large %d: %v", id, err)
+			}
+		}
+		firstLarge := q.popBatch(nil, 64, MaxSmallFrameBytes)
+		if len(firstLarge) != 1 || firstLarge[0].reqID != 101 {
+			t.Fatalf("expected 1 large frame (reqID=101), got len=%d", len(firstLarge))
+		}
+		putFrameBuf(firstLarge[0].bp, firstLarge[0].poolClass)
+
+		// reqID=102 is still queued and must drop silently on cancel!
+		if q.cancelRequest(102, 1, 0, false, nil) {
+			t.Fatal("expected queued large unchunked reqID=102 to drop silently without cancel frame")
+		}
+		if rest := q.popBatch(nil, 64, MaxSmallFrameBytes); len(rest) != 0 {
+			t.Fatalf("expected empty queue after dropping reqID=102, got len=%d", len(rest))
 		}
 	})
 }

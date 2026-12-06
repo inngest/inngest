@@ -61,7 +61,6 @@ func newClientWriteQueue(dataCap, cancelCap int) *clientWriteQueue {
 		reqState:  make(map[uint64]reqWriteState, 32),
 		canceled:  make(map[uint64]bool, 8),
 		wake:      make(chan struct{}, 1),
-		spaceCh:   make(chan struct{}),
 	}
 }
 
@@ -77,8 +76,10 @@ func (q *clientWriteQueue) signalWake() {
 }
 
 func (q *clientWriteQueue) signalSpaceLocked() {
-	close(q.spaceCh)
-	q.spaceCh = make(chan struct{})
+	if q.spaceCh != nil {
+		close(q.spaceCh)
+		q.spaceCh = nil
+	}
 }
 
 func (q *clientWriteQueue) pushDataLocked(item writeItem) {
@@ -135,6 +136,9 @@ func (q *clientWriteQueue) enqueue(
 			q.signalWake()
 			return true, nil
 		}
+		if q.spaceCh == nil {
+			q.spaceCh = make(chan struct{})
+		}
 		waitCh := q.spaceCh
 		q.mu.Unlock()
 
@@ -150,12 +154,13 @@ func (q *clientWriteQueue) enqueue(
 	}
 }
 
-// popBatch removes up to maxItems frames in a single lock acquisition. If any
-// priority cancel frames are queued, it pops only cancels so they flush ahead
-// of queued data frames. Wire-start state is tracked only for chunked requests;
-// non-chunked single-frame requests determine Case 1 vs Case 3 directly from
-// whether their single frame is still queued in q.data.
-func (q *clientWriteQueue) popBatch(dst []writeItem, maxItems int) []writeItem {
+// popBatch removes up to maxItems frames (bounded by maxBytes once at least one
+// data frame has been popped) in a single lock acquisition. If any priority
+// cancel frames are queued, it pops only cancels so they flush ahead of queued
+// data frames. Large unchunked frames (> maxBytes) and chunked frames pop one
+// at a time so Case 1 drops and priority cancel preemption stay immediate, while
+// small control frames drain up to maxItems under one lock.
+func (q *clientWriteQueue) popBatch(dst []writeItem, maxItems int, maxBytes int) []writeItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed || maxItems <= 0 {
@@ -179,12 +184,10 @@ func (q *clientWriteQueue) popBatch(dst []writeItem, maxItems int) []writeItem {
 		return dst
 	}
 	poppedData := 0
+	poppedBytes := 0
 	for len(dst) < maxItems && q.dataHead < len(q.data) {
 		item := q.data[q.dataHead]
-		// Pop at most one chunked frame per batch so priority cancels can
-		// preempt between consecutive 1 MiB chunks on bulk streams, while
-		// non-chunked small frames still drain up to maxItems under one lock.
-		if item.isChunk && poppedData > 0 {
+		if poppedData > 0 && (item.isChunk || (maxBytes > 0 && poppedBytes+item.n > maxBytes)) {
 			break
 		}
 		q.data[q.dataHead] = writeItem{}
@@ -198,7 +201,8 @@ func (q *clientWriteQueue) popBatch(dst []writeItem, maxItems int) []writeItem {
 		}
 		dst = append(dst, item)
 		poppedData++
-		if item.isChunk {
+		poppedBytes += item.n
+		if item.isChunk || (maxBytes > 0 && poppedBytes >= maxBytes) {
 			break
 		}
 	}
@@ -1370,7 +1374,7 @@ func (cs *clientStream) clientWriteLoop() {
 	wakeCh := cs.writeQ.wakeCh()
 	var batchBuf [64]writeItem
 	for {
-		batch := cs.writeQ.popBatch(batchBuf[:0], len(batchBuf))
+		batch := cs.writeQ.popBatch(batchBuf[:0], len(batchBuf), MaxSmallFrameBytes)
 		if len(batch) == 0 {
 			select {
 			case <-cs.closed:
