@@ -148,7 +148,11 @@ func (s *Store) ReadBlockChunk(filename string, off int64, buf []byte) (int, err
 	}
 	defer s.releaseHandle(h)
 
-	return s.io.Pread(h.file, buf, off)
+	n, err := s.io.Pread(h.file, buf, off)
+	if n > 0 {
+		adviseDontNeed(h.file, off, int64(n))
+	}
+	return n, err
 }
 
 // Wipe closes cached block file handles, deletes every blk-*.dat file in the
@@ -169,16 +173,7 @@ func (s *Store) Wipe() error {
 		return err
 	}
 
-	s.handleMu.Lock()
-	for id, h := range s.handles {
-		delete(s.handles, id)
-		if h.inUse == 0 {
-			_ = h.file.Close()
-		} else {
-			h.evicting = true
-		}
-	}
-	s.handleMu.Unlock()
+	_ = s.closeAllHandles(false)
 
 	names, err := s.fs.List()
 	if err != nil {
@@ -222,8 +217,11 @@ func (s *Store) Wipe() error {
 }
 
 // WriteBlockFile writes a raw data chunk into cold block file filename at byte
-// offset off through the store's sys.FileStore. Call FinalizeBlockFile after
-// all chunks for filename have been written.
+// offset off through the store's sys.FileStore. Safe to call concurrently
+// across disjoint block files (or disjoint offsets within a block) during
+// snapshot installation. Call FinalizeBlockFile after all chunks for filename
+// have been written, followed by a single SyncColdDir once all blocks are
+// finalized.
 func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 	blockID, ok := parseBlockFileName(filename)
 	if !ok {
@@ -236,9 +234,6 @@ func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 		return err
 	}
 	defer s.endOp()
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 
 	if err := s.checkWritable(); err != nil {
 		return err
@@ -255,8 +250,10 @@ func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 	return s.pwriteFull(h.file, data, off)
 }
 
-// FinalizeBlockFile durably Fdatasyncs block file filename and syncs the
-// directory after chunked installation completes.
+// FinalizeBlockFile durably Fdatasyncs block file filename and advises the OS
+// page cache to drop its pages after chunked installation completes. Call
+// SyncColdDir once after finalizing all snapshot blocks (Reload and
+// ResetAndRecover also sync the directory once before returning).
 func (s *Store) FinalizeBlockFile(filename string) error {
 	blockID, ok := parseBlockFileName(filename)
 	if !ok {
@@ -266,9 +263,6 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 		return err
 	}
 	defer s.endOp()
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 
 	if err := s.checkWritable(); err != nil {
 		return err
@@ -281,7 +275,22 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 		s.releaseHandle(h)
 		return s.latchHalt(err)
 	}
+	adviseDontNeed(h.file, 0, 0)
 	s.releaseHandle(h)
+	return nil
+}
+
+// SyncColdDir durably syncs the cold block directory once so newly created or
+// finalized snapshot block files survive power loss.
+func (s *Store) SyncColdDir() error {
+	if err := s.beginOp(); err != nil {
+		return err
+	}
+	defer s.endOp()
+
+	if err := s.checkWritable(); err != nil {
+		return err
+	}
 	if err := s.io.SyncDir(s.fs); err != nil {
 		return s.latchHalt(err)
 	}
@@ -289,8 +298,9 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 }
 
 // InstallSnapshotBlocks wipes existing cold block files and durably installs
-// every block image in blocks through the store's sys.FileStore. Call Reload
-// or ResetAndRecover afterwards to rebuild in-memory block metadata.
+// every block image in blocks through the store's sys.FileStore, syncing the
+// cold directory once at the end. Call Reload or ResetAndRecover afterwards to
+// rebuild in-memory block metadata.
 func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 	if err := s.Wipe(); err != nil {
 		return err
@@ -300,6 +310,11 @@ func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 			return err
 		}
 		if err := s.FinalizeBlockFile(b.Filename); err != nil {
+			return err
+		}
+	}
+	if len(blocks) > 0 {
+		if err := s.SyncColdDir(); err != nil {
 			return err
 		}
 	}

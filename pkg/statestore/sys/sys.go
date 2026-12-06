@@ -102,6 +102,14 @@ type Preallocator interface {
 	Preallocate(size int64) error
 }
 
+// PageCacheAdviser is optionally implemented by File implementations (such
+// as Linux OS files) to drop sequential/cold pages from the OS page cache
+// so multi-terabyte cold block scans and snapshot transfers do not evict
+// anonymous mmap RunIndex pages or trigger kswapd stalls.
+type PageCacheAdviser interface {
+	AdviseDontNeed(off, length int64) error
+}
+
 // FileStore abstracts directory-scoped file management for WAL segments,
 // checkpoints, Raft snapshots, and 4 MB O_DIRECT block files.
 type FileStore interface {
@@ -195,6 +203,11 @@ func (o *osFile) Size() (int64, error) {
 	}
 	return st.Size(), nil
 }
+
+var (
+	_ Preallocator     = (*osFile)(nil)
+	_ PageCacheAdviser = (*osFile)(nil)
+)
 
 // PauseDeleteRecorder observes pause deletions triggered by RunService.Delete
 // so conformance tests and production adapters handle cascading pause deletion.

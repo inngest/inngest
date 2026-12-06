@@ -2419,8 +2419,8 @@ func (e *Engine) WriteColdBlockChunk(filename string, off int64, data []byte) er
 	return e.cold.WriteBlockFile(filename, off, data)
 }
 
-// FinalizeColdBlock durably Fdatasyncs a transferred cold block file and syncs
-// the cold directory.
+// FinalizeColdBlock durably Fdatasyncs a transferred cold block file; the cold
+// directory is synced once when ResetFromColdSnapshot reloads the snapshot.
 func (e *Engine) FinalizeColdBlock(filename string) error {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)

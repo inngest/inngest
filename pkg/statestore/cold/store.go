@@ -17,7 +17,9 @@ import (
 )
 
 const (
-	defaultMaxOpenHandles = 64
+	defaultMaxOpenHandles     = 256
+	defaultRecoverConcurrency = 16
+	maxRecoverConcurrency     = 32
 
 	// lockName is the sys.Locker lock that Open takes on its FileStore.
 	lockName = "cold.lock"
@@ -31,14 +33,16 @@ const (
 type Option func(*storeConfig)
 
 type storeConfig struct {
-	clock                sys.Clock
-	ioWorkers            int
-	syncIO               bool
-	syncIOSet            bool
-	maxOpenHandles       int
-	defragMaxBytesPerSec int64
-	durableLSN           func() uint64
-	onTombstonesFlushed  func([]TombstoneEntry)
+	clock                 sys.Clock
+	ioWorkers             int
+	syncIO                bool
+	syncIOSet             bool
+	maxOpenHandles        int
+	recoverConcurrency    int
+	recoverConcurrencySet bool
+	defragMaxBytesPerSec  int64
+	durableLSN            func() uint64
+	onTombstonesFlushed   func([]TombstoneEntry)
 }
 
 // OnTombstonesFlushed registers a callback invoked outside writeMu after any
@@ -104,6 +108,16 @@ func WithMaxOpenHandles(n int) Option {
 		if n > 0 {
 			cfg.maxOpenHandles = n
 		}
+	}
+}
+
+// WithRecoverConcurrency sets the maximum number of concurrent block-file
+// readers used during Recover, RecoverInto, and Reload. Values <= 1 run
+// sequentially; values above 32 are clamped to 32. Defaults to 16.
+func WithRecoverConcurrency(n int) Option {
+	return func(cfg *storeConfig) {
+		cfg.recoverConcurrency = n
+		cfg.recoverConcurrencySet = true
 	}
 }
 
@@ -176,7 +190,14 @@ type cachedHandle struct {
 	file     sys.File
 	inUse    int
 	evicting bool
-	lastSeq  uint64
+	inIdle   bool
+	idlePrev *cachedHandle
+	idleNext *cachedHandle
+}
+
+type openingEntry struct {
+	done        chan struct{}
+	invalidated bool
 }
 
 type deltaBlockRef struct {
@@ -288,8 +309,12 @@ type Store struct {
 	handleMu       sync.Mutex
 	handlesClosed  bool
 	maxOpenHandles int
-	handleSeq      uint64
 	handles        map[uint32]*cachedHandle
+	opening        map[uint32]*openingEntry
+	idleHead       *cachedHandle // LRU idle handle (evicted first)
+	idleTail       *cachedHandle // MRU idle handle
+
+	recoverConcurrency int
 }
 
 // Open constructs a cold Store backed by fs. Call Recover() after Open if the
@@ -324,6 +349,17 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 	if !cfg.syncIOSet && cfg.ioWorkers > 0 {
 		syncMode = false
 	}
+	recoverConc := defaultRecoverConcurrency
+	if cfg.recoverConcurrencySet {
+		switch {
+		case cfg.recoverConcurrency <= 1:
+			recoverConc = 1
+		case cfg.recoverConcurrency > maxRecoverConcurrency:
+			recoverConc = maxRecoverConcurrency
+		default:
+			recoverConc = cfg.recoverConcurrency
+		}
+	}
 
 	s := &Store{
 		fs:                   fs,
@@ -342,6 +378,8 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 		nextBlockID:          1,
 		maxOpenHandles:       cfg.maxOpenHandles,
 		handles:              make(map[uint32]*cachedHandle),
+		opening:              make(map[uint32]*openingEntry),
+		recoverConcurrency:   recoverConc,
 	}
 	s.unpinCond = sync.NewCond(&s.unpinMu)
 	return s, nil
@@ -432,15 +470,9 @@ func (s *Store) Close() error {
 	s.writeMu.Unlock()
 	s.notifyTombstonesFlushed(flushed)
 
-	s.handleMu.Lock()
-	s.handlesClosed = true
-	for id, h := range s.handles {
-		if err := h.file.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		delete(s.handles, id)
+	if err := s.closeAllHandles(true); err != nil && firstErr == nil {
+		firstErr = err
 	}
-	s.handleMu.Unlock()
 
 	s.io.Close()
 	if s.lock != nil {
@@ -483,13 +515,7 @@ func (s *Store) AbandonAfterCrash() {
 	s.mu.Unlock()
 	s.writeMu.Unlock()
 
-	s.handleMu.Lock()
-	s.handlesClosed = true
-	for id, h := range s.handles {
-		_ = h.file.Close()
-		delete(s.handles, id)
-	}
-	s.handleMu.Unlock()
+	_ = s.closeAllHandles(true)
 
 	s.io.Close()
 	if s.lock != nil {
@@ -566,65 +592,170 @@ func (s *Store) pwriteFull(f sys.File, buf []byte, off int64) error {
 	return nil
 }
 
+func adviseDontNeed(f sys.File, off, length int64) {
+	if f == nil {
+		return
+	}
+	if adv, ok := f.(sys.PageCacheAdviser); ok {
+		_ = adv.AdviseDontNeed(off, length)
+	}
+}
+
+func (s *Store) idlePushTailLocked(h *cachedHandle) {
+	if h.inIdle {
+		return
+	}
+	h.inIdle = true
+	h.idlePrev = s.idleTail
+	h.idleNext = nil
+	if s.idleTail != nil {
+		s.idleTail.idleNext = h
+	} else {
+		s.idleHead = h
+	}
+	s.idleTail = h
+}
+
+func (s *Store) idleRemoveLocked(h *cachedHandle) {
+	if !h.inIdle {
+		return
+	}
+	if h.idlePrev != nil {
+		h.idlePrev.idleNext = h.idleNext
+	} else {
+		s.idleHead = h.idleNext
+	}
+	if h.idleNext != nil {
+		h.idleNext.idlePrev = h.idlePrev
+	} else {
+		s.idleTail = h.idlePrev
+	}
+	h.idlePrev = nil
+	h.idleNext = nil
+	h.inIdle = false
+}
+
+func (s *Store) idlePopHeadLocked() *cachedHandle {
+	h := s.idleHead
+	if h == nil {
+		return nil
+	}
+	s.idleRemoveLocked(h)
+	return h
+}
+
 func (s *Store) acquireHandle(blockID uint32) (*cachedHandle, error) {
 	s.handleMu.Lock()
-	defer s.handleMu.Unlock()
+	for {
+		if s.handlesClosed {
+			s.handleMu.Unlock()
+			return nil, ErrStoreClosed
+		}
 
-	if s.handlesClosed {
-		return nil, ErrStoreClosed
-	}
+		if h, ok := s.handles[blockID]; ok && !h.evicting {
+			if h.inUse == 0 {
+				s.idleRemoveLocked(h)
+			}
+			h.inUse++
+			s.handleMu.Unlock()
+			return h, nil
+		}
 
-	if h, ok := s.handles[blockID]; ok && !h.evicting {
-		h.inUse++
-		s.handleSeq++
-		h.lastSeq = s.handleSeq
+		if oe, busy := s.opening[blockID]; busy {
+			waitCh := oe.done
+			s.handleMu.Unlock()
+			<-waitCh
+			s.handleMu.Lock()
+			continue
+		}
+
+		// Claim the singleflight slot for blockID so concurrent misses do not
+		// open duplicate OS file descriptors.
+		if s.opening == nil {
+			s.opening = make(map[uint32]*openingEntry)
+		}
+		oe := &openingEntry{done: make(chan struct{})}
+		s.opening[blockID] = oe
+
+		// Evict idle LRU handles in O(1) while above capacity; close evicted
+		// FDs off-lock before opening the new block file.
+		var closeBuf [4]sys.File
+		toClose := closeBuf[:0]
+		for len(s.handles)+len(s.opening) > s.maxOpenHandles {
+			victim := s.idlePopHeadLocked()
+			if victim == nil {
+				// All cached handles currently in use; temporarily allow exceeding soft cap.
+				break
+			}
+			delete(s.handles, victim.blockID)
+			victim.evicting = true
+			toClose = append(toClose, victim.file)
+		}
+		s.handleMu.Unlock()
+
+		for _, cf := range toClose {
+			_ = cf.Close()
+		}
+
+		f, err := s.fs.Open(blockFileName(blockID))
+
+		s.handleMu.Lock()
+		closed := s.handlesClosed
+		invalidated := oe.invalidated
+		if err != nil || closed || invalidated {
+			delete(s.opening, blockID)
+			s.handleMu.Unlock()
+			if err == nil && f != nil {
+				_ = f.Close()
+			}
+			close(oe.done)
+			if err != nil {
+				return nil, err
+			}
+			if closed {
+				return nil, ErrStoreClosed
+			}
+			s.handleMu.Lock()
+			continue
+		}
+
+		h := &cachedHandle{
+			blockID: blockID,
+			file:    f,
+			inUse:   1,
+		}
+		s.handles[blockID] = h
+		delete(s.opening, blockID)
+		close(oe.done)
+		s.handleMu.Unlock()
 		return h, nil
 	}
-
-	// Evict an idle LRU handle if at capacity.
-	for len(s.handles) >= s.maxOpenHandles {
-		var victim *cachedHandle
-		for _, cand := range s.handles {
-			if cand.inUse > 0 || cand.evicting {
-				continue
-			}
-			if victim == nil || cand.lastSeq < victim.lastSeq {
-				victim = cand
-			}
-		}
-		if victim == nil {
-			// All cached handles currently in use; temporarily allow exceeding soft cap.
-			break
-		}
-		delete(s.handles, victim.blockID)
-		_ = victim.file.Close()
-	}
-
-	f, err := s.fs.Open(blockFileName(blockID))
-	if err != nil {
-		return nil, err
-	}
-	s.handleSeq++
-	h := &cachedHandle{
-		blockID: blockID,
-		file:    f,
-		inUse:   1,
-		lastSeq: s.handleSeq,
-	}
-	s.handles[blockID] = h
-	return h, nil
 }
 
 func (s *Store) evictHandle(blockID uint32) {
+	var toClose sys.File
+	var waitCh chan struct{}
 	s.handleMu.Lock()
-	defer s.handleMu.Unlock()
+	if oe, ok := s.opening[blockID]; ok {
+		oe.invalidated = true
+		waitCh = oe.done
+	}
 	if h, ok := s.handles[blockID]; ok {
 		delete(s.handles, blockID)
 		if h.inUse == 0 {
-			_ = h.file.Close()
+			s.idleRemoveLocked(h)
+			toClose = h.file
 		} else {
 			h.evicting = true
 		}
+	}
+	s.handleMu.Unlock()
+
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+	if waitCh != nil {
+		<-waitCh
 	}
 }
 
@@ -632,14 +763,73 @@ func (s *Store) releaseHandle(h *cachedHandle) {
 	if h == nil {
 		return
 	}
+	var closeBuf [4]sys.File
+	toClose := closeBuf[:0]
 	s.handleMu.Lock()
-	defer s.handleMu.Unlock()
 	if h.inUse > 0 {
 		h.inUse--
 	}
-	if h.evicting && h.inUse == 0 {
-		_ = h.file.Close()
+	if h.inUse == 0 {
+		if h.evicting || s.handlesClosed {
+			if cur, ok := s.handles[h.blockID]; ok && cur == h {
+				delete(s.handles, h.blockID)
+			}
+			s.idleRemoveLocked(h)
+			toClose = append(toClose, h.file)
+		} else {
+			s.idlePushTailLocked(h)
+			for len(s.handles)+len(s.opening) > s.maxOpenHandles {
+				victim := s.idlePopHeadLocked()
+				if victim == nil {
+					break
+				}
+				delete(s.handles, victim.blockID)
+				victim.evicting = true
+				toClose = append(toClose, victim.file)
+			}
+		}
 	}
+	s.handleMu.Unlock()
+
+	for _, cf := range toClose {
+		_ = cf.Close()
+	}
+}
+
+func (s *Store) closeAllHandles(markClosed bool) error {
+	var toClose []sys.File
+	var waitChs []chan struct{}
+	s.handleMu.Lock()
+	if markClosed {
+		s.handlesClosed = true
+	}
+	for _, oe := range s.opening {
+		oe.invalidated = true
+		waitChs = append(waitChs, oe.done)
+	}
+	for id, h := range s.handles {
+		delete(s.handles, id)
+		if h.inUse == 0 {
+			s.idleRemoveLocked(h)
+			toClose = append(toClose, h.file)
+		} else {
+			h.evicting = true
+		}
+	}
+	s.idleHead = nil
+	s.idleTail = nil
+	s.handleMu.Unlock()
+
+	var firstErr error
+	for _, cf := range toClose {
+		if err := cf.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, ch := range waitChs {
+		<-ch
+	}
+	return firstErr
 }
 
 // PinBlock prevents blockID from being selected for defragmentation until
@@ -1100,6 +1290,7 @@ func (s *Store) sealBlockIO(
 	if err := s.io.SyncDir(s.fs); err != nil {
 		return s.latchHalt(err)
 	}
+	adviseDontNeed(h.file, 0, 0)
 	return nil
 }
 
@@ -1494,6 +1685,7 @@ func (s *Store) writeJumboBlockWriteLocked(
 		}
 		dirSynced = true
 	}
+	adviseDontNeed(h.file, 0, 0)
 
 	s.mu.Lock()
 	meta.DirSynced = dirSynced
@@ -1551,6 +1743,7 @@ func (s *Store) recycleBlockIO(blockID uint32, newEpoch uint64) error {
 	if err := s.io.Fdatasync(h.file); err != nil {
 		return s.latchHalt(err)
 	}
+	adviseDontNeed(h.file, 0, 0)
 	return nil
 }
 
@@ -3458,15 +3651,9 @@ func (s *Store) ReadStepInputs(loc ColdLoc) ([]byte, error) {
 	return cloneBytes(payload[siS:siE]), nil
 }
 
-func (s *Store) readRecordFrame(blockID uint32, wantEpoch uint64, pageOff, pageCnt uint16) (RecordHeader, []byte, error) {
-	h, err := s.acquireHandle(blockID)
-	if err != nil {
-		return RecordHeader{}, nil, err
-	}
-	defer s.releaseHandle(h)
-
+func (s *Store) readRecordFrameFromFile(f sys.File, wantEpoch uint64, pageOff, pageCnt uint16) (RecordHeader, []byte, error) {
 	buf := make([]byte, int(pageCnt)*PageSize)
-	n, err := s.io.Pread(h.file, buf, int64(pageOff)*PageSize)
+	n, err := s.io.Pread(f, buf, int64(pageOff)*PageSize)
 	if err != nil || n != len(buf) {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return RecordHeader{}, nil, err
@@ -3483,8 +3670,14 @@ func (s *Store) readRecordFrame(blockID uint32, wantEpoch uint64, pageOff, pageC
 	return rh, payload, nil
 }
 
-func (s *Store) readRecordFrameLocked(blockID uint32, wantEpoch uint64, pageOff, pageCnt uint16) (RecordHeader, []byte, error) {
-	return s.readRecordFrame(blockID, wantEpoch, pageOff, pageCnt)
+func (s *Store) readRecordFrame(blockID uint32, wantEpoch uint64, pageOff, pageCnt uint16) (RecordHeader, []byte, error) {
+	h, err := s.acquireHandle(blockID)
+	if err != nil {
+		return RecordHeader{}, nil, err
+	}
+	defer s.releaseHandle(h)
+
+	return s.readRecordFrameFromFile(h.file, wantEpoch, pageOff, pageCnt)
 }
 
 func (s *Store) readNormalRun(blockID uint32, wantEpoch uint64, pageOff, pageCnt uint16) (*ColdRunData, error) {
@@ -4359,6 +4552,350 @@ func (s *Store) hasValidRecordAfterLocked(f sys.File, size int64, blockEpoch uin
 	return false, nil
 }
 
+type blockScanKind uint8
+
+const (
+	scanUncommittedOrFree blockScanKind = iota
+	scanCorruptJumbo
+	scanJumbo
+	scanSealed
+	scanEmptyFree
+	scanUnsealed
+)
+
+type blockScanResult struct {
+	blockID uint32
+	kind    blockScanKind
+	err     error
+
+	hdr            BlockHeader
+	size           int64
+	corruptEpoch   uint64
+	alignedPayload int64
+
+	entries     []FooterEntry
+	entrySeqs   []uint64 // parallel to entries for scanUnsealed
+	tombstones  []TombstoneEntry
+	maxWriteSeq uint64
+	pageOff     uint16
+}
+
+type recoverScanScratch struct {
+	page0    []byte
+	page1    []byte
+	page1023 []byte
+	vBuf     []byte
+}
+
+func (sc *recoverScanScratch) init() {
+	if sc.page0 == nil {
+		sc.page0 = make([]byte, PageSize)
+		sc.page1 = make([]byte, PageSize)
+		sc.page1023 = make([]byte, PageSize)
+	}
+}
+
+// scanBlockFileForRecover performs the read-only Phase 1 scan of a single cold
+// block file without touching Store locks or the shared LRU handle cache. It
+// opens the file directly, advises POSIX_FADV_DONTNEED before closing, and
+// returns a compact parsed result consumed in deterministic blockID order.
+func (s *Store) scanBlockFileForRecover(blockID uint32, name string, sc *recoverScanScratch) blockScanResult {
+	sc.init()
+
+	f, err := s.fs.Open(name)
+	if err != nil {
+		return blockScanResult{blockID: blockID, err: err}
+	}
+	defer func() {
+		adviseDontNeed(f, 0, 0)
+		_ = f.Close()
+	}()
+
+	size, err := f.Size()
+	if err != nil {
+		return blockScanResult{blockID: blockID, err: err}
+	}
+	if size < PageSize {
+		// Uncommitted brand-new block file (0-byte or partial header before
+		// Page 0 was durable); reset cleanly in Phase 2 unless referenced.
+		return blockScanResult{blockID: blockID, kind: scanUncommittedOrFree}
+	}
+
+	n, err := s.io.Pread(f, sc.page0, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return blockScanResult{blockID: blockID, err: err}
+	}
+	var hdr BlockHeader
+	headerOK := n == PageSize
+	if headerOK {
+		hdr, err = decodeBlockHeader(sc.page0)
+		if err != nil || hdr.BlockID != blockID || hdr.BlockEpoch == 0 {
+			headerOK = false
+		}
+	}
+	if !headerOK {
+		if size < 2*PageSize {
+			// Uncommitted brand-new or recycling block whose Page 0 tore
+			// before Page 1 was written.
+			return blockScanResult{blockID: blockID, kind: scanUncommittedOrFree}
+		}
+		// size >= 2*PageSize with corrupt/torn Page 0: inspect Page 1.
+		n1, err1 := s.io.Pread(f, sc.page1, PageSize)
+		if err1 != nil && !errors.Is(err1, io.EOF) {
+			return blockScanResult{blockID: blockID, err: err1}
+		}
+		if n1 == PageSize {
+			if sc.page1[0] == recordMagic[0] && sc.page1[1] == recordMagic[1] &&
+				sc.page1[2] == recordMagic[2] && sc.page1[3] == recordMagic[3] {
+				// Committed standard block whose Page 0 suffered bit-rot.
+				return blockScanResult{blockID: blockID, err: ErrCorruptData}
+			}
+			if size == 2*PageSize {
+				allZero := true
+				for _, b := range sc.page1 {
+					if b != 0 {
+						allZero = false
+						break
+					}
+				}
+				if allZero {
+					// Uncommitted initStandardBlockWriteLocked (8 KiB Page 0 + zeroed Page 1).
+					return blockScanResult{blockID: blockID, kind: scanUncommittedOrFree}
+				}
+			}
+		}
+		// Non-recordMagic data pages with torn/corrupt Page 0: park for Phase 2 Manifest cross-check.
+		return blockScanResult{blockID: blockID, kind: scanCorruptJumbo, corruptEpoch: 0}
+	}
+
+	// Case 1: Jumbo block.
+	if hdr.Flags&FlagBlockJumbo != 0 {
+		if hdr.Flags != FlagBlockJumbo || hdr.PayloadLen > JumboUsableBytes ||
+			hdr.StepSpanCount == 0 || hdr.StepSpanSeq >= hdr.StepSpanCount {
+			return blockScanResult{blockID: blockID, kind: scanCorruptJumbo, corruptEpoch: hdr.BlockEpoch}
+		}
+		alignedPayload := int64(0)
+		if hdr.PayloadLen > 0 {
+			alignedPayload = int64(alignUpPage(int(hdr.PayloadLen)))
+		}
+		if size < int64(PageSize)+alignedPayload {
+			return blockScanResult{blockID: blockID, kind: scanCorruptJumbo, corruptEpoch: hdr.BlockEpoch}
+		}
+		// Verify PayloadCRC32C in bounded 256 KiB 4 KiB-aligned chunks.
+		crcOK := true
+		if hdr.PayloadLen > 0 {
+			const verifyChunkBytes = 256 << 10
+			bufSize := alignedPayload
+			if bufSize > verifyChunkBytes {
+				bufSize = verifyChunkBytes
+			}
+			if int64(cap(sc.vBuf)) < bufSize {
+				sc.vBuf = make([]byte, bufSize)
+			}
+			vBuf := sc.vBuf[:bufSize]
+			var gotCRC uint32
+			remainingPayload := int64(hdr.PayloadLen)
+			for off := int64(0); off < alignedPayload; {
+				chunk := alignedPayload - off
+				if chunk > int64(len(vBuf)) {
+					chunk = int64(len(vBuf))
+				}
+				nr, rErr := s.io.Pread(f, vBuf[:chunk], int64(PageSize)+off)
+				if rErr != nil && !errors.Is(rErr, io.EOF) {
+					return blockScanResult{blockID: blockID, err: rErr}
+				}
+				if int64(nr) != chunk {
+					crcOK = false
+					break
+				}
+				hashLen := chunk
+				if hashLen > remainingPayload {
+					hashLen = remainingPayload
+				}
+				if hashLen > 0 {
+					gotCRC = crc32.Update(gotCRC, crc32cTable, vBuf[:hashLen])
+					remainingPayload -= hashLen
+				}
+				off += chunk
+			}
+			if crcOK && gotCRC != hdr.PayloadCRC32C {
+				crcOK = false
+			}
+		} else if hdr.PayloadCRC32C != crc32c(nil) {
+			crcOK = false
+		}
+		if !crcOK {
+			return blockScanResult{blockID: blockID, kind: scanCorruptJumbo, corruptEpoch: hdr.BlockEpoch}
+		}
+		return blockScanResult{
+			blockID:        blockID,
+			kind:           scanJumbo,
+			hdr:            hdr,
+			alignedPayload: alignedPayload,
+		}
+	}
+
+	// Case 2: Sealed standard block — read ONLY Page 1023 (+ remaining footer pages + any tombstone batches).
+	if hdr.Flags&FlagBlockSealed != 0 {
+		if hdr.Flags != FlagBlockSealed {
+			return blockScanResult{blockID: blockID, err: ErrCorruptData}
+		}
+		if size < BlockSize {
+			return blockScanResult{blockID: blockID, err: ErrCorruptData}
+		}
+		n, err := s.io.Pread(f, sc.page1023, int64(BlockPages-1)*PageSize)
+		if err != nil || n != PageSize {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return blockScanResult{blockID: blockID, err: err}
+			}
+			return blockScanResult{blockID: blockID, err: ErrCorruptData}
+		}
+		bt, err := decodeBlockTrailer(sc.page1023)
+		if err != nil || bt.BlockEpoch != hdr.BlockEpoch {
+			return blockScanResult{blockID: blockID, err: ErrCorruptData}
+		}
+		footerBuf := sc.page1023
+		if bt.FooterPageCount > 1 {
+			extra := int(bt.FooterPageCount-1) * PageSize
+			footerBuf = make([]byte, int(bt.FooterPageCount)*PageSize)
+			startPage := BlockPages - int(bt.FooterPageCount)
+			n2, err := s.io.Pread(f, footerBuf[:extra], int64(startPage)*PageSize)
+			if err != nil || n2 != extra {
+				if err != nil && !errors.Is(err, io.EOF) {
+					return blockScanResult{blockID: blockID, err: err}
+				}
+				return blockScanResult{blockID: blockID, err: ErrCorruptData}
+			}
+			copy(footerBuf[extra:], sc.page1023)
+		}
+		entries, err := decodeFooterEntries(footerBuf, bt)
+		if err != nil {
+			return blockScanResult{blockID: blockID, err: ErrCorruptData}
+		}
+		var tombstones []TombstoneEntry
+		for i := range entries {
+			e := &entries[i]
+			if e.RecordType == RecTombstoneBatch {
+				_, payload, err := s.readRecordFrameFromFile(f, hdr.BlockEpoch, e.PageOff, e.PageCnt)
+				if err != nil {
+					return blockScanResult{blockID: blockID, err: err}
+				}
+				ts, err := decodeTombstoneBatch(payload)
+				if err != nil {
+					return blockScanResult{blockID: blockID, err: err}
+				}
+				tombstones = append(tombstones, ts...)
+			}
+		}
+		return blockScanResult{
+			blockID:     blockID,
+			kind:        scanSealed,
+			hdr:         hdr,
+			entries:     entries,
+			tombstones:  tombstones,
+			maxWriteSeq: bt.MaxWriteSeq,
+		}
+	}
+
+	// Case 3: Unsealed standard block — recycled empty block or active block
+	// requiring forward scan from Page 1.
+	if hdr.Flags != 0 {
+		return blockScanResult{blockID: blockID, err: ErrCorruptData}
+	}
+	if size == PageSize {
+		return blockScanResult{blockID: blockID, kind: scanEmptyFree, hdr: hdr}
+	}
+
+	var (
+		pageOff     uint16 = 1
+		entries     []FooterEntry
+		entrySeqs   []uint64
+		tombstones  []TombstoneEntry
+		blockMaxSeq uint64
+		stoppedBad  bool
+	)
+	for int64(pageOff+1)*PageSize <= size && int(pageOff) < BlockPages {
+		nr, err := s.io.Pread(f, sc.page1023, int64(pageOff)*PageSize)
+		if err != nil || nr != PageSize {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return blockScanResult{blockID: blockID, err: err}
+			}
+			stoppedBad = true
+			break
+		}
+		rh, err := decodeRecordHeader(sc.page1023)
+		if err != nil || rh.BlockEpoch != hdr.BlockEpoch {
+			stoppedBad = true
+			break
+		}
+		if int(pageOff)+int(rh.PageCount) > BlockPages || int64(pageOff+rh.PageCount)*PageSize > size {
+			stoppedBad = true
+			break
+		}
+		full := sc.page1023
+		if rh.PageCount > 1 {
+			full = make([]byte, int(rh.PageCount)*PageSize)
+			copy(full[:PageSize], sc.page1023)
+			extra := int(rh.PageCount-1) * PageSize
+			nr2, err := s.io.Pread(f, full[PageSize:], int64(pageOff+1)*PageSize)
+			if err != nil || nr2 != extra {
+				if err != nil && !errors.Is(err, io.EOF) {
+					return blockScanResult{blockID: blockID, err: err}
+				}
+				stoppedBad = true
+				break
+			}
+		}
+		vrh, payload, err := verifyRecordFrame(full)
+		if err != nil {
+			stoppedBad = true
+			break
+		}
+		if vrh.RecordType == RecTombstoneBatch {
+			ts, err := decodeTombstoneBatch(payload)
+			if err != nil {
+				stoppedBad = true
+				break
+			}
+			tombstones = append(tombstones, ts...)
+		}
+		entries = append(entries, FooterEntry{
+			RunID:      vrh.RunID,
+			PageOff:    pageOff,
+			PageCnt:    vrh.PageCount,
+			RecordType: vrh.RecordType,
+			Flags:      vrh.Flags,
+			Generation: vrh.Generation,
+			Summary:    vrh.Summary,
+		})
+		entrySeqs = append(entrySeqs, vrh.WriteSeq)
+		if vrh.WriteSeq > blockMaxSeq {
+			blockMaxSeq = vrh.WriteSeq
+		}
+		pageOff += vrh.PageCount
+	}
+	if stoppedBad {
+		hasLater, probeErr := s.hasValidRecordAfterLocked(f, size, hdr.BlockEpoch, int(pageOff))
+		if probeErr != nil {
+			return blockScanResult{blockID: blockID, err: probeErr}
+		}
+		if hasLater {
+			return blockScanResult{blockID: blockID, err: ErrCorruptData}
+		}
+	}
+	return blockScanResult{
+		blockID:     blockID,
+		kind:        scanUnsealed,
+		hdr:         hdr,
+		size:        size,
+		pageOff:     pageOff,
+		entries:     entries,
+		entrySeqs:   entrySeqs,
+		tombstones:  tombstones,
+		maxWriteSeq: blockMaxSeq,
+	}
+}
+
 // Recover scans all blk-*.dat files in FileStore, rebuilds BlockTable and
 // LargeRunBlocks, verifies sealed footers, forward-scans unsealed active blocks
 // (failing closed with ErrCorruptData on mid-block corruption and cleanly
@@ -4455,12 +4992,7 @@ func (s *Store) recoverInternal(
 		}
 
 		// Close any stale open handles from before recovery.
-		s.handleMu.Lock()
-		for id, h := range s.handles {
-			_ = h.file.Close()
-			delete(s.handles, id)
-		}
-		s.handleMu.Unlock()
+		_ = s.closeAllHandles(false)
 
 		names, err := s.fs.List()
 		if err != nil {
@@ -4507,8 +5039,6 @@ func (s *Store) recoverInternal(
 			maxWriteSeq       uint64
 			mapsPresized      bool
 			page0             = make([]byte, PageSize)
-			page1023          = make([]byte, PageSize)
-			footerScratch     []FooterEntry
 		)
 		const maxPresizeColdIndexCap = 1 << 20 // 1M slots (~29 MiB); grow() expands further on demand.
 		presizeRunMaps := func(entryHint, remainingBlocks int) error {
@@ -4565,156 +5095,31 @@ func (s *Store) recoverInternal(
 			return nil
 		}
 
-		// Phase 1: Scan all block files, deferring torn/corrupt Jumbo candidates
-		// and <PageSize uncommitted files to Phase 2 so we only fail closed if a
-		// committed RecManifest actually references them.
-		for fileIdx, bf := range blockFiles {
-			blockID := bf.id
+		// Phase 1: Scan all block files (with bounded-QD parallelism when
+		// recoverConcurrency > 1), consuming results in deterministic blockID
+		// order while deferring torn/corrupt Jumbo candidates and <PageSize
+		// uncommitted files to Phase 2 so we only fail closed if a committed
+		// RecManifest actually references them.
+		consumeBlockScan := func(fileIdx int, res blockScanResult) error {
+			blockID := res.blockID
 			if blockID >= s.nextBlockID {
 				s.nextBlockID = blockID + 1
 			}
+			if res.err != nil {
+				return res.err
+			}
 
-			h, err := s.acquireHandle(blockID)
-			if err != nil {
-				return err
-			}
-			size, err := h.file.Size()
-			if err != nil {
-				s.releaseHandle(h)
-				return err
-			}
-			if size < PageSize {
-				// Uncommitted brand-new block file (0-byte or partial header before
-				// Page 0 was durable); reset cleanly in Phase 2 unless referenced.
-				s.releaseHandle(h)
+			switch res.kind {
+			case scanUncommittedOrFree:
 				uncommittedOrFree[blockID] = struct{}{}
-				continue
-			}
+				return nil
 
-			n, err := s.io.Pread(h.file, page0, 0)
-			if err != nil && !errors.Is(err, io.EOF) {
-				s.releaseHandle(h)
-				return err
-			}
-			var hdr BlockHeader
-			headerOK := n == PageSize
-			if headerOK {
-				hdr, err = decodeBlockHeader(page0)
-				if err != nil || hdr.BlockID != blockID || hdr.BlockEpoch == 0 {
-					headerOK = false
-				}
-			}
-			if !headerOK {
-				if size < 2*PageSize {
-					// Uncommitted brand-new or recycling block whose Page 0 tore
-					// before Page 1 was written.
-					s.releaseHandle(h)
-					uncommittedOrFree[blockID] = struct{}{}
-					continue
-				}
-				// size >= 2*PageSize with corrupt/torn Page 0: inspect Page 1.
-				page1 := make([]byte, PageSize)
-				n1, err1 := s.io.Pread(h.file, page1, PageSize)
-				if err1 != nil && !errors.Is(err1, io.EOF) {
-					s.releaseHandle(h)
-					return err1
-				}
-				s.releaseHandle(h)
-				if n1 == PageSize {
-					if page1[0] == recordMagic[0] && page1[1] == recordMagic[1] &&
-						page1[2] == recordMagic[2] && page1[3] == recordMagic[3] {
-						// Committed standard block whose Page 0 suffered bit-rot.
-						return ErrCorruptData
-					}
-					if size == 2*PageSize {
-						allZero := true
-						for _, b := range page1 {
-							if b != 0 {
-								allZero = false
-								break
-							}
-						}
-						if allZero {
-							// Uncommitted initStandardBlockWriteLocked (8 KiB Page 0 + zeroed Page 1).
-							uncommittedOrFree[blockID] = struct{}{}
-							continue
-						}
-					}
-				}
-				// Non-recordMagic data pages with torn/corrupt Page 0: either an
-				// uncommitted in-flight Jumbo write whose data pages hit disk before
-				// Page 0 under PowerLossReorderSubset, or a committed Jumbo with
-				// Page-0 bit-rot. Park for Phase 2 Manifest cross-check.
-				corruptJumbos[blockID] = corruptJumboInfo{epoch: 0}
-				continue
-			}
+			case scanCorruptJumbo:
+				corruptJumbos[blockID] = corruptJumboInfo{epoch: res.corruptEpoch}
+				return nil
 
-			// Case 1: Jumbo block.
-			if hdr.Flags&FlagBlockJumbo != 0 {
-				if hdr.Flags != FlagBlockJumbo || hdr.PayloadLen > JumboUsableBytes ||
-					hdr.StepSpanCount == 0 || hdr.StepSpanSeq >= hdr.StepSpanCount {
-					s.releaseHandle(h)
-					corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
-					continue
-				}
-				alignedPayload := int64(0)
-				if hdr.PayloadLen > 0 {
-					alignedPayload = int64(alignUpPage(int(hdr.PayloadLen)))
-				}
-				if size < int64(PageSize)+alignedPayload {
-					// Truncated Jumbo payload; defer to Phase 2 Manifest cross-check.
-					s.releaseHandle(h)
-					corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
-					continue
-				}
-				// Verify PayloadCRC32C in bounded 256 KiB 4 KiB-aligned chunks so
-				// torn uncommitted Jumbo payloads are parked in corruptJumbos
-				// rather than causing startup failures if unreferenced.
-				crcOK := true
-				if hdr.PayloadLen > 0 {
-					const verifyChunkBytes = 256 << 10
-					bufSize := alignedPayload
-					if bufSize > verifyChunkBytes {
-						bufSize = verifyChunkBytes
-					}
-					vBuf := make([]byte, bufSize)
-					var gotCRC uint32
-					remainingPayload := int64(hdr.PayloadLen)
-					for off := int64(0); off < alignedPayload; {
-						chunk := alignedPayload - off
-						if chunk > int64(len(vBuf)) {
-							chunk = int64(len(vBuf))
-						}
-						nr, rErr := s.io.Pread(h.file, vBuf[:chunk], int64(PageSize)+off)
-						if rErr != nil && !errors.Is(rErr, io.EOF) {
-							s.releaseHandle(h)
-							return rErr
-						}
-						if int64(nr) != chunk {
-							crcOK = false
-							break
-						}
-						hashLen := chunk
-						if hashLen > remainingPayload {
-							hashLen = remainingPayload
-						}
-						if hashLen > 0 {
-							gotCRC = crc32.Update(gotCRC, crc32cTable, vBuf[:hashLen])
-							remainingPayload -= hashLen
-						}
-						off += chunk
-					}
-					if crcOK && gotCRC != hdr.PayloadCRC32C {
-						crcOK = false
-					}
-				} else if hdr.PayloadCRC32C != crc32c(nil) {
-					crcOK = false
-				}
-				s.releaseHandle(h)
-				if !crcOK {
-					corruptJumbos[blockID] = corruptJumboInfo{epoch: hdr.BlockEpoch}
-					continue
-				}
+			case scanJumbo:
+				hdr := res.hdr
 				jumboBlocks = append(jumboBlocks, hdr)
 				jumboHeaders[blockID] = hdr
 				jumboSizeOK[blockID] = true
@@ -4726,63 +5131,17 @@ func (s *Store) recoverInternal(
 						CreatedSec: hdr.CreatedSec,
 						OwnerRunID: hdr.RunID,
 						OwnerGen:   hdr.Generation,
-						LiveBytes:  uint32(PageSize + int(alignedPayload)),
+						LiveBytes:  uint32(PageSize + int(res.alignedPayload)),
 					},
 				}
-				continue
-			}
+				return nil
 
-			// Case 2: Sealed standard block — read ONLY Page 1023 (+ remaining footer pages).
-			if hdr.Flags&FlagBlockSealed != 0 {
-				if hdr.Flags != FlagBlockSealed {
-					s.releaseHandle(h)
-					return ErrCorruptData
-				}
+			case scanSealed:
+				hdr := res.hdr
 				stats.SealedBlocksScanned++
-				if size < BlockSize {
-					s.releaseHandle(h)
-					return ErrCorruptData
+				if res.maxWriteSeq > maxWriteSeq {
+					maxWriteSeq = res.maxWriteSeq
 				}
-				n, err := s.io.Pread(h.file, page1023, int64(BlockPages-1)*PageSize)
-				if err != nil || n != PageSize {
-					s.releaseHandle(h)
-					if err != nil && !errors.Is(err, io.EOF) {
-						return err
-					}
-					return ErrCorruptData
-				}
-				bt, err := decodeBlockTrailer(page1023)
-				if err != nil || bt.BlockEpoch != hdr.BlockEpoch {
-					s.releaseHandle(h)
-					return ErrCorruptData
-				}
-				if bt.MaxWriteSeq > maxWriteSeq {
-					maxWriteSeq = bt.MaxWriteSeq
-				}
-				footerBuf := page1023
-				if bt.FooterPageCount > 1 {
-					extra := int(bt.FooterPageCount-1) * PageSize
-					footerBuf = make([]byte, int(bt.FooterPageCount)*PageSize)
-					startPage := BlockPages - int(bt.FooterPageCount)
-					n2, err := s.io.Pread(h.file, footerBuf[:extra], int64(startPage)*PageSize)
-					if err != nil || n2 != extra {
-						s.releaseHandle(h)
-						if err != nil && !errors.Is(err, io.EOF) {
-							return err
-						}
-						return ErrCorruptData
-					}
-					copy(footerBuf[extra:], page1023)
-				}
-				var entries []FooterEntry
-				entries, err = decodeFooterEntriesInto(footerScratch, footerBuf, bt)
-				if err != nil {
-					s.releaseHandle(h)
-					return ErrCorruptData
-				}
-				footerScratch = entries[:0]
-				s.releaseHandle(h)
-
 				s.blocks[blockID] = &blockSlot{
 					BlockMeta: BlockMeta{
 						BlockID:    blockID,
@@ -4791,23 +5150,17 @@ func (s *Store) recoverInternal(
 						CreatedSec: hdr.CreatedSec,
 					},
 				}
-				if err := presizeRunMaps(len(entries), len(blockFiles)-fileIdx); err != nil {
+				if err := presizeRunMaps(len(res.entries), len(blockFiles)-fileIdx); err != nil {
 					return err
 				}
-				for i := range entries {
-					e := &entries[i]
+				if len(res.tombstones) > 0 {
+					if err := s.recordTombstoneBatchLocked(blockID, res.tombstones); err != nil {
+						return err
+					}
+				}
+				for i := range res.entries {
+					e := &res.entries[i]
 					if e.RecordType == RecTombstoneBatch {
-						_, payload, err := s.readRecordFrameLocked(blockID, hdr.BlockEpoch, e.PageOff, e.PageCnt)
-						if err != nil {
-							return err
-						}
-						ts, err := decodeTombstoneBatch(payload)
-						if err != nil {
-							return err
-						}
-						if err := s.recordTombstoneBatchLocked(blockID, ts); err != nil {
-							return err
-						}
 						continue
 					}
 					if e.RecordType == RecNormalRun || e.RecordType == RecManifest || e.RecordType == RecDeltaSegment {
@@ -4829,17 +5182,10 @@ func (s *Store) recoverInternal(
 						}
 					}
 				}
-				continue
-			}
+				return nil
 
-			// Case 3: Unsealed standard block — recycled empty block or active block
-			// requiring forward scan from Page 1.
-			if hdr.Flags != 0 {
-				s.releaseHandle(h)
-				return ErrCorruptData
-			}
-			if size == PageSize {
-				s.releaseHandle(h)
+			case scanEmptyFree:
+				hdr := res.hdr
 				meta := &blockSlot{
 					BlockMeta: BlockMeta{
 						BlockID:    blockID,
@@ -4855,130 +5201,76 @@ func (s *Store) recoverInternal(
 				} else {
 					s.freeBlocks = append(s.freeBlocks, blockID)
 				}
-				continue
-			}
+				return nil
 
-			stats.UnsealedBlocksScanned++
-			var (
-				pageOff     uint16 = 1
-				entries     []FooterEntry
-				blockMaxSeq uint64
-				stoppedBad  bool
-			)
-			for int64(pageOff+1)*PageSize <= size && int(pageOff) < BlockPages {
-				nr, err := s.io.Pread(h.file, page1023, int64(pageOff)*PageSize)
-				if err != nil || nr != PageSize {
-					if err != nil && !errors.Is(err, io.EOF) {
-						s.releaseHandle(h)
+			case scanUnsealed:
+				hdr := res.hdr
+				stats.UnsealedBlocksScanned++
+				if len(res.tombstones) > 0 {
+					if err := s.recordTombstoneBatchLocked(blockID, res.tombstones); err != nil {
 						return err
 					}
-					stoppedBad = true
-					break
 				}
-				rh, err := decodeRecordHeader(page1023)
-				if err != nil || rh.BlockEpoch != hdr.BlockEpoch {
-					stoppedBad = true
-					break
+				if res.maxWriteSeq > maxWriteSeq {
+					maxWriteSeq = res.maxWriteSeq
 				}
-				if int(pageOff)+int(rh.PageCount) > BlockPages || int64(pageOff+rh.PageCount)*PageSize > size {
-					stoppedBad = true
-					break
-				}
-				full := page1023
-				if rh.PageCount > 1 {
-					full = make([]byte, int(rh.PageCount)*PageSize)
-					copy(full[:PageSize], page1023)
-					extra := int(rh.PageCount-1) * PageSize
-					nr2, err := s.io.Pread(h.file, full[PageSize:], int64(pageOff+1)*PageSize)
-					if err != nil || nr2 != extra {
-						if err != nil && !errors.Is(err, io.EOF) {
-							s.releaseHandle(h)
+				for i := range res.entries {
+					e := &res.entries[i]
+					if e.RecordType == RecNormalRun || e.RecordType == RecManifest || e.RecordType == RecDeltaSegment {
+						if err := s.runBlockIdx.add(e.RunID, blockID); err != nil {
 							return err
 						}
-						stoppedBad = true
-						break
+					}
+					if e.RecordType == RecNormalRun || e.RecordType == RecManifest {
+						if err := recordCandidate(e.RunID, recCand{
+							blockID:    blockID,
+							blockEpoch: hdr.BlockEpoch,
+							pageOff:    e.PageOff,
+							pageCnt:    e.PageCnt,
+							recordType: e.RecordType,
+							generation: e.Generation,
+							writeSeq:   res.entrySeqs[i],
+							hasSeq:     true,
+							summary:    e.Summary,
+						}); err != nil {
+							return err
+						}
 					}
 				}
-				vrh, payload, err := verifyRecordFrame(full)
+
+				if len(res.entries) == 0 {
+					// Recycle & truncate unsealed size > PageSize block with 0 valid records.
+					meta := &blockSlot{
+						BlockMeta: BlockMeta{
+							BlockID:    blockID,
+							State:      BlockActive,
+							BlockEpoch: hdr.BlockEpoch,
+							CreatedSec: hdr.CreatedSec,
+						},
+					}
+					s.blocks[blockID] = meta
+					if _, err := s.recycleBlockLocked(meta); err != nil {
+						return err
+					}
+					return nil
+				}
+
+				// Truncate any torn tail and re-dirty all valid pages [0 .. validBytes)
+				// via Pwrite + Fdatasync before Recover returns. Adopting an unsealed
+				// block from OS page cache after a kill or failed Fdatasync (Linux
+				// fsyncgate) without re-dirtying and syncing would lose those runs on
+				// a subsequent power loss once WAL segments are reclaimed.
+				h, err := s.acquireHandle(blockID)
 				if err != nil {
-					stoppedBad = true
-					break
+					return err
 				}
-				if vrh.RecordType == RecTombstoneBatch {
-					ts, err := decodeTombstoneBatch(payload)
-					if err != nil {
-						stoppedBad = true
-						break
-					}
-					if err := s.recordTombstoneBatchLocked(blockID, ts); err != nil {
-						s.releaseHandle(h)
-						return err
-					}
-				}
-				fe := FooterEntry{
-					RunID:      vrh.RunID,
-					PageOff:    pageOff,
-					PageCnt:    vrh.PageCount,
-					RecordType: vrh.RecordType,
-					Flags:      vrh.Flags,
-					Generation: vrh.Generation,
-					Summary:    vrh.Summary,
-				}
-				entries = append(entries, fe)
-				if vrh.WriteSeq > blockMaxSeq {
-					blockMaxSeq = vrh.WriteSeq
-				}
-				if vrh.WriteSeq > maxWriteSeq {
-					maxWriteSeq = vrh.WriteSeq
-				}
-				if vrh.RecordType == RecNormalRun || vrh.RecordType == RecManifest || vrh.RecordType == RecDeltaSegment {
-					if err := s.runBlockIdx.add(vrh.RunID, blockID); err != nil {
-						s.releaseHandle(h)
-						return err
-					}
-				}
-				if vrh.RecordType == RecNormalRun || vrh.RecordType == RecManifest {
-					if err := recordCandidate(vrh.RunID, recCand{
-						blockID:    blockID,
-						blockEpoch: hdr.BlockEpoch,
-						pageOff:    pageOff,
-						pageCnt:    vrh.PageCount,
-						recordType: vrh.RecordType,
-						generation: vrh.Generation,
-						writeSeq:   vrh.WriteSeq,
-						hasSeq:     true,
-						summary:    vrh.Summary,
-					}); err != nil {
-						s.releaseHandle(h)
-						return err
-					}
-				}
-				pageOff += vrh.PageCount
-			}
-			if stoppedBad {
-				hasLater, probeErr := s.hasValidRecordAfterLocked(h.file, size, hdr.BlockEpoch, int(pageOff))
-				if probeErr != nil {
-					s.releaseHandle(h)
-					return probeErr
-				}
-				if hasLater {
-					s.releaseHandle(h)
-					return ErrCorruptData
-				}
-			}
-			if len(entries) > 0 {
-				validBytes := int64(pageOff) * PageSize
-				if validBytes < size {
+				validBytes := int64(res.pageOff) * PageSize
+				if validBytes < res.size {
 					if err := s.io.Truncate(h.file, validBytes); err != nil {
 						s.releaseHandle(h)
 						return s.latchHalt(err)
 					}
 				}
-				// Re-dirty all valid pages [0 .. validBytes) in 256 KiB 4 KiB-aligned
-				// chunks via Pwrite + Fdatasync before Recover returns. Adopting an
-				// unsealed block from OS page cache after a kill or failed Fdatasync
-				// (Linux fsyncgate) without re-dirtying and syncing would lose those
-				// runs on a subsequent power loss once WAL segments are reclaimed.
 				const redirtyChunkBytes = 256 << 10
 				bufSize := validBytes
 				if bufSize > redirtyChunkBytes {
@@ -5008,24 +5300,8 @@ func (s *Store) recoverInternal(
 					s.releaseHandle(h)
 					return s.latchHalt(err)
 				}
-			}
-			s.releaseHandle(h)
+				s.releaseHandle(h)
 
-			if len(entries) == 0 {
-				// Recycle & truncate unsealed size > PageSize block with 0 valid records.
-				meta := &blockSlot{
-					BlockMeta: BlockMeta{
-						BlockID:    blockID,
-						State:      BlockActive,
-						BlockEpoch: hdr.BlockEpoch,
-						CreatedSec: hdr.CreatedSec,
-					},
-				}
-				s.blocks[blockID] = meta
-				if _, err := s.recycleBlockLocked(meta); err != nil {
-					return err
-				}
-			} else {
 				s.blocks[blockID] = &blockSlot{
 					BlockMeta: BlockMeta{
 						BlockID:    blockID,
@@ -5036,10 +5312,101 @@ func (s *Store) recoverInternal(
 				}
 				unsealed = append(unsealed, unsealedCand{
 					blockID:     blockID,
-					cursor:      pageOff,
-					entries:     entries,
-					maxWriteSeq: blockMaxSeq,
+					cursor:      res.pageOff,
+					entries:     res.entries,
+					maxWriteSeq: res.maxWriteSeq,
 				})
+				return nil
+			}
+			return nil
+		}
+
+		workers := s.recoverConcurrency
+		if workers > len(blockFiles) {
+			workers = len(blockFiles)
+		}
+		if workers <= 1 {
+			var scratch recoverScanScratch
+			for fileIdx, bf := range blockFiles {
+				res := s.scanBlockFileForRecover(bf.id, bf.name, &scratch)
+				if err := consumeBlockScan(fileIdx, res); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := func() error {
+				window := 2 * workers
+				if window > len(blockFiles) {
+					window = len(blockFiles)
+				}
+				slotCh := make([]chan blockScanResult, window)
+				for i := range slotCh {
+					slotCh[i] = make(chan blockScanResult, 1)
+				}
+				tokens := make(chan struct{}, window)
+				for i := 0; i < window; i++ {
+					tokens <- struct{}{}
+				}
+				jobs := make(chan int)
+				cancelCh := make(chan struct{})
+				var cancelOnce sync.Once
+				cancel := func() {
+					cancelOnce.Do(func() { close(cancelCh) })
+				}
+
+				var wg sync.WaitGroup
+				wg.Add(workers + 1)
+				go func() {
+					defer wg.Done()
+					defer close(jobs)
+					for idx := 0; idx < len(blockFiles); idx++ {
+						select {
+						case <-tokens:
+						case <-cancelCh:
+							return
+						}
+						select {
+						case jobs <- idx:
+						case <-cancelCh:
+							return
+						}
+					}
+				}()
+				for w := 0; w < workers; w++ {
+					go func() {
+						defer wg.Done()
+						var scratch recoverScanScratch
+						for idx := range jobs {
+							select {
+							case <-cancelCh:
+								return
+							default:
+							}
+							bf := blockFiles[idx]
+							res := s.scanBlockFileForRecover(bf.id, bf.name, &scratch)
+							select {
+							case slotCh[idx%window] <- res:
+							case <-cancelCh:
+								return
+							}
+						}
+					}()
+				}
+				defer func() {
+					cancel()
+					wg.Wait()
+				}()
+
+				for fileIdx := 0; fileIdx < len(blockFiles); fileIdx++ {
+					res := <-slotCh[fileIdx%window]
+					tokens <- struct{}{}
+					if err := consumeBlockScan(fileIdx, res); err != nil {
+						return err
+					}
+				}
+				return nil
+			}(); err != nil {
+				return err
 			}
 		}
 

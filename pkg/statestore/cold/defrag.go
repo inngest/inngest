@@ -309,6 +309,9 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 				return restoreOnErr(err)
 			}
 			nr, err := s.io.Pread(h.file, readBuf, int64(chunkStart)*PageSize)
+			if nr > 0 {
+				adviseDontNeed(h.file, int64(chunkStart)*PageSize, int64(nr))
+			}
 			s.releaseHandle(h)
 			if err != nil || nr != needBytes {
 				if err != nil && !errors.Is(err, io.EOF) {
@@ -1062,5 +1065,6 @@ func (s *Store) readSealedBlockFooter(blockID uint32, wantEpoch uint64) ([]Foote
 		}
 		copy(footerBuf[extra:], page1023)
 	}
+	adviseDontNeed(h.file, 0, 0)
 	return decodeFooterEntries(footerBuf, bt)
 }
