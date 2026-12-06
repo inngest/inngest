@@ -9,16 +9,16 @@ import (
 
 // Sentinel errors returned by QueueStore, Table, and Shard operations.
 var (
-	ErrNotFound            = errors.New("statestore/queue: not found")
-	ErrDuplicateItem       = errors.New("statestore/queue: duplicate item")
-	ErrIdempotentDuplicate = errors.New("statestore/queue: idempotent duplicate item")
-	ErrInvalidLease        = errors.New("statestore/queue: invalid or expired lease")
-	ErrItemLeased          = errors.New("statestore/queue: item is actively leased")
-	ErrOverlayFull   = errors.New("statestore/queue: overlay budget exhausted")
-	ErrArenaFull     = errors.New("statestore/queue: arena capacity exhausted")
-	ErrInvalidArg    = errors.New("statestore/queue: invalid argument")
-	ErrCanceled      = errors.New("statestore/queue: item or group canceled")
-	ErrClosed        = errors.New("statestore/queue: store closed")
+	ErrNotFound               = errors.New("statestore/queue: not found")
+	ErrDuplicateItem          = errors.New("statestore/queue: duplicate item")
+	ErrIdempotentDuplicate    = errors.New("statestore/queue: idempotent duplicate item")
+	ErrInvalidLease           = errors.New("statestore/queue: invalid or expired lease")
+	ErrItemLeased             = errors.New("statestore/queue: item is actively leased")
+	ErrOverlayFull            = errors.New("statestore/queue: overlay budget exhausted")
+	ErrArenaFull              = errors.New("statestore/queue: arena capacity exhausted")
+	ErrInvalidArg             = errors.New("statestore/queue: invalid argument")
+	ErrCanceled               = errors.New("statestore/queue: item or group canceled")
+	ErrClosed                 = errors.New("statestore/queue: store closed")
 	ErrFenced                 = errors.New("statestore/queue: shard fenced")
 	ErrNotFenced              = errors.New("statestore/queue: shard must be fenced")
 	ErrTruncateBelowCommitted = errors.New("statestore/queue: truncate LSN below committed or applied floor")
@@ -94,15 +94,15 @@ type ClaimBatchReq struct {
 
 // ClaimedItem is one item leased by ClaimBatch.
 type ClaimedItem struct {
-	Pointer          PointerKey
-	ItemID           []byte
-	ItemIDHash       uint64
-	GroupID          [16]byte
-	AtMS             int64
-	EnqueueLSN       uint64
-	Flags            uint16
-	ConstraintKeys   []byte
-	Payload          []byte
+	Pointer             PointerKey
+	ItemID              []byte
+	ItemIDHash          uint64
+	GroupID             [16]byte
+	AtMS                int64
+	EnqueueLSN          uint64
+	Flags               uint16
+	ConstraintKeys      []byte
+	Payload             []byte
 	LeaseToken          uint64
 	LeaseExpiresAtMS    int64
 	ClientID            string
@@ -305,7 +305,7 @@ type QueueStats struct {
 	ScavengeDropped int64
 }
 
-// ClientDeathEntry holds bounded DRAM lease-expiry and zombie-rejection
+// ClientDeathEntry contains bounded DRAM lease-expiry and zombie-rejection
 // telemetry for one opaque ClientID.
 type ClientDeathEntry struct {
 	ClientID          string
@@ -342,7 +342,7 @@ type PauseScopeReq struct {
 	ScopeID [16]byte
 }
 
-// ItemLocation identifies which storage tier currently holds a live StoredItem.
+// ItemLocation identifies which storage tier currently contains a live StoredItem.
 type ItemLocation uint8
 
 const (
@@ -399,27 +399,27 @@ type ScopeStatsResp struct {
 
 // PointerSummary describes one active queue pointer on a shard.
 type PointerSummary struct {
-	Pointer          PointerKey
-	MinAtMS          int64
-	HotCount         int64
-	L0Count          int64
-	ColdCount        int64
-	ColdWheelCount   int64
-	InProgCount      int64
-	ProvisionalCount int64
-	AwaitingConfirm  bool
-	HoldUntilMS      int64
-	Parked           bool
-	ParkWakeAtMS     int64
-	Paused           bool
-	Sequential       bool
+	Pointer                 PointerKey
+	MinAtMS                 int64
+	HotCount                int64
+	L0Count                 int64
+	ColdCount               int64
+	ColdWheelCount          int64
+	InProgCount             int64
+	ProvisionalCount        int64
+	AwaitingConfirm         bool
+	ProvisionalLeaseUntilMS int64
+	Parked                  bool
+	ParkWakeAtMS            int64
+	Paused                  bool
+	Sequential              bool
 }
 
 // MutateItemByIDReq mutates or deletes an item by ItemIDHash without requiring
 // a LeaseToken or PointerKey, across HeadWindow, L0, Cold, or InProg.
 //
 // MutateItemByID intentionally does NOT support payload replacement; callers
-// needing to replace an item's payload must hold an active LeaseToken and use
+// needing to replace an item's payload must have an active LeaseToken and use
 // Requeue(ReplacePayload: true).
 type MutateItemByIDReq struct {
 	ItemIDHash       uint64
@@ -446,7 +446,7 @@ type BucketInspection struct {
 type ItemInspection struct {
 	Item            StoredItem
 	Bucket          BucketInspection
-	Position        int64   // 0-based items ahead of this item in its bucket (0 if InProg)
+	Position        int64 // 0-based items ahead of this item in its bucket (0 if InProg)
 	PositionExact   bool
 	ScheduledWaitMS int64   // max(0, Item.AtMS - nowMS)
 	EstQueueWaitSec float64 // estimated wait due to items ahead in bucket

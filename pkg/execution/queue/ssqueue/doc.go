@@ -32,7 +32,7 @@
 //   - LeaseID packs (expiresAtMS [48b], slot [16b], leaseToken [64b]) so
 //     ExtendLease, Dequeue, and Requeue operate directly on ItemIDHash +
 //     LeaseToken with zero local lease caches.
-//   - Provisional holds (AwaitingConfirm / HoldUntilMS) are owned atomically
+//   - Provisional leases (AwaitingConfirm / ProvisionalLeaseUntilMS) are owned atomically
 //     by stqueue.Table and pushed to readyHub via ReadyEventObserver.
 //   - Active pointer enumeration (Peek, PartitionPeek, AccountPeek,
 //     PeekAccountPartitions, StatusCount) queries Table.ListPointers directly,

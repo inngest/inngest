@@ -2,14 +2,7 @@
 
 package queue
 
-import (
-	"errors"
-	"sync/atomic"
-	"syscall"
-	"unsafe"
-
-	"golang.org/x/sys/unix"
-)
+import "syscall"
 
 // mmapAnon allocates an anonymous private read/write memory mapping of size
 // bytes on non-Linux Unix systems (macOS, BSD).
@@ -23,24 +16,4 @@ func munmapAnon(b []byte) error {
 		return nil
 	}
 	return syscall.Munmap(b)
-}
-
-// madviseDontNeed marks the physical pages backing b as reclaimable by the OS
-// VM subsystem on non-Linux Unix systems (macOS, BSD).
-func madviseDontNeed(b []byte) error {
-	if len(b) == 0 {
-		return nil
-	}
-	err := unix.Madvise(b, unix.MADV_FREE)
-	if errors.Is(err, unix.ENOSYS) {
-		return nil
-	}
-	return err
-}
-
-// prefaultPages eagerly faults in the physical backing pages of b.
-func prefaultPages(b []byte) {
-	for i := 0; i+4 <= len(b); i += 4096 {
-		atomic.AddUint32((*uint32)(unsafe.Pointer(&b[i])), 0)
-	}
 }

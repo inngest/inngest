@@ -452,13 +452,6 @@ func (s *Shard) Term() uint64 {
 	return s.term.Load()
 }
 
-// SetTerm updates the shard's WAL term.
-func (s *Shard) SetTerm(term uint64) {
-	if term > 0 {
-		s.term.Store(term)
-	}
-}
-
 // CommittedLSN returns the highest committed LSN recorded on this shard.
 func (s *Shard) CommittedLSN() uint64 {
 	return s.committedLSN.Load()
@@ -796,7 +789,7 @@ func (s *Shard) currentDurablePersistedBound() uint64 {
 	return bound
 }
 
-// flushAndCheckpointLocked implements FlushAndCheckpoint. Caller holds reclaimMu.
+// flushAndCheckpointLocked implements FlushAndCheckpoint. Caller locks reclaimMu.
 func (s *Shard) flushAndCheckpointLocked(ctx context.Context) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err

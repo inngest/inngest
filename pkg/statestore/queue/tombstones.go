@@ -14,12 +14,12 @@ const (
 	//   CanceledGroups:   [0:state][1..8:pad][8..24:groupID][24..32:cancelLSN][32..40:epoch] = 40B
 	//   CanceledItems:    [0:state][1..8:pad][8..16:itemHash][16..24:cancelLSN][24..32:epoch] = 32B
 	//   CanceledPointers: [0:state][1..8:pad][8..16:ptrHash][16..24:cancelLSN][24..32:epoch] = 32B
-	tombGroupSlotSize   = 40
-	tombU64SlotSize     = 32
-	tombInitialSlots    = 512
-	tombSlotEmpty       = uint8(0)
-	tombSlotOccupied    = uint8(1)
-	tombSlotDeleted     = uint8(2)
+	tombGroupSlotSize = 40
+	tombU64SlotSize   = 32
+	tombInitialSlots  = 512
+	tombSlotEmpty     = uint8(0)
+	tombSlotOccupied  = uint8(1)
+	tombSlotDeleted   = uint8(2)
 )
 
 // GroupTombstone records a canceled GroupID for lazy cold skipping and replay.
@@ -410,7 +410,7 @@ func (m *offheapU64TombTable) Close() error {
 	return err
 }
 
-// tombstoneStore holds all off-heap cancellation tables and BulkCancelRules.
+// tombstoneStore contains all off-heap cancellation tables and BulkCancelRules.
 // Mutating/reading methods must be called under Table.trackerMu (QueueTracker),
 // except HasAny() which is a 0-ns lock-free atomic check.
 type tombstoneStore struct {

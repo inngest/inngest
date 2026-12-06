@@ -425,7 +425,7 @@ func TestDiagnostics_WaitReasons_PausedParkedFutureRunning(t *testing.T) {
 	require.False(t, missingBucket.Found)
 }
 
-func TestDiagnostics_P1Fixes_OverviewScopeValidationLimitsAndWaitReasons(t *testing.T) {
+func TestDiagnostics_OverviewScopeValidationLimitsAndWaitReasons(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC))
 

@@ -227,7 +227,7 @@ func claimAndRequeueAll(t *testing.T, tbl *Table, ptr PointerKey, n int) {
 }
 
 // Pointer A's rescheduled item leaves its old copy in a 0x11 slab that also
-// holds pointer B's items.  After A drains and B deletes all but one of its
+// contains pointer B's items.  After A drains and B deletes all but one of its
 // items in the slab, B's last item must still be claimable.
 func TestColdStaleCopy_SharedSlabKeepsOtherPointerItems(t *testing.T) {
 	ctx := context.Background()
@@ -442,7 +442,7 @@ func TestColdStaleCopy_WheelSlabKeepsLaterBucketItems(t *testing.T) {
 // pointer must still return every item in the old block.
 func TestColdStaleCopy_CrashReplayOfHotMutateKeepsBlockmates(t *testing.T) {
 	ctx := context.Background()
-	env := openRealP1Env(t, 7301, nil, func(o *ShardOptions) {
+	env := openRealEnv(t, 7301, nil, func(o *ShardOptions) {
 		o.MaxKHot = 2
 		o.MinKHot = 2
 	})

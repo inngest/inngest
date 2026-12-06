@@ -63,14 +63,14 @@ type fakeColdQueueStore struct {
 	closed      bool
 
 	// Observability counters for tests
-	appendCalls       int
-	popCalls          int
-	putFutureCalls    int
-	dropRangeCalls    int
-	decLiveCalls      int
-	blocksFreedTotal  int64
-	maxAppendedLSN    uint64
-	durableSnap       *fakeColdDurableSnap
+	appendCalls      int
+	popCalls         int
+	putFutureCalls   int
+	dropRangeCalls   int
+	decLiveCalls     int
+	blocksFreedTotal int64
+	maxAppendedLSN   uint64
+	durableSnap      *fakeColdDurableSnap
 }
 
 type fakeColdDurableSnap struct {
@@ -263,7 +263,7 @@ func (f *fakeColdQueueStore) DropPointerFIFO(vshard coldqueue.VShardID, ptr cold
 		}
 	}
 	// Also drop matching future items for this pointer without double-decrementing
-	// shared wheel blocks that still hold other pointers' items.
+	// shared wheel blocks that still contain other pointers' items.
 	fut := f.future[vshard]
 	keptF := fut[:0]
 	for _, ent := range fut {
@@ -544,21 +544,21 @@ func (f *fakeColdQueueStore) Recover(_ context.Context) error {
 	}
 	return nil
 }
-func (f *fakeColdQueueStore) SnapshotEngineTag() string       { return coldqueue.SnapshotEngineTagODirect }
-func (f *fakeColdQueueStore) NeedsCatchup() bool              { return false }
-func (f *fakeColdQueueStore) HasInstallMarker() bool          { return false }
-func (f *fakeColdQueueStore) WriteInstallMarker() error       { return nil }
+func (f *fakeColdQueueStore) SnapshotEngineTag() string { return coldqueue.SnapshotEngineTagODirect }
+func (f *fakeColdQueueStore) NeedsCatchup() bool        { return false }
+func (f *fakeColdQueueStore) HasInstallMarker() bool    { return false }
+func (f *fakeColdQueueStore) WriteInstallMarker() error { return nil }
 func (f *fakeColdQueueStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []coldqueue.SnapshotFile, func(), error) {
 	return 1, minSnapLSN, nil, func() {}, nil
 }
 func (f *fakeColdQueueStore) ReadSnapshotChunkForPin(_ uint64, _ string, _ int64, _ []byte) (int, error) {
 	return 0, nil
 }
-func (f *fakeColdQueueStore) WipeForInstall() error                            { return nil }
+func (f *fakeColdQueueStore) WipeForInstall() error                                { return nil }
 func (f *fakeColdQueueStore) WriteSnapshotChunk(_ string, _ int64, _ []byte) error { return nil }
-func (f *fakeColdQueueStore) FinalizeSnapshotFile(_ string) error              { return nil }
-func (f *fakeColdQueueStore) ResetFromSnapshot(_ context.Context) error        { return nil }
-func (f *fakeColdQueueStore) AbortSnapshotInstall() error                      { return nil }
+func (f *fakeColdQueueStore) FinalizeSnapshotFile(_ string) error                  { return nil }
+func (f *fakeColdQueueStore) ResetFromSnapshot(_ context.Context) error            { return nil }
+func (f *fakeColdQueueStore) AbortSnapshotInstall() error                          { return nil }
 func (f *fakeColdQueueStore) Stats() coldqueue.StoreStats {
 	f.mu.Lock()
 	defer f.mu.Unlock()

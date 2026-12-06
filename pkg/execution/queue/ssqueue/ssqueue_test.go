@@ -342,12 +342,12 @@ func TestEmbeddedE2E_PriorityFactorAndSequentialOrdering(t *testing.T) {
 // instant wakeup.
 type singleSlotCapacityManager struct {
 	mu      sync.Mutex
-	heldBy  map[uuid.UUID]ulid.ULID
+	ownedBy map[uuid.UUID]ulid.ULID
 	blocked atomic.Int32
 }
 
 func newSingleSlotCapacityManager() *singleSlotCapacityManager {
-	return &singleSlotCapacityManager{heldBy: make(map[uuid.UUID]ulid.ULID)}
+	return &singleSlotCapacityManager{ownedBy: make(map[uuid.UUID]ulid.ULID)}
 }
 
 func (m *singleSlotCapacityManager) Check(context.Context, *constraintapi.CapacityCheckRequest) (*constraintapi.CapacityCheckResponse, errs.UserError, errs.InternalError) {
@@ -357,7 +357,7 @@ func (m *singleSlotCapacityManager) Check(context.Context, *constraintapi.Capaci
 func (m *singleSlotCapacityManager) Acquire(_ context.Context, req *constraintapi.CapacityAcquireRequest) (*constraintapi.CapacityAcquireResponse, errs.InternalError) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, busy := m.heldBy[req.FunctionID]; busy {
+	if _, busy := m.ownedBy[req.FunctionID]; busy {
 		m.blocked.Add(1)
 		return &constraintapi.CapacityAcquireResponse{
 			RetryAfter: req.CurrentTime.Add(5 * time.Second),
@@ -376,7 +376,7 @@ func (m *singleSlotCapacityManager) Acquire(_ context.Context, req *constraintap
 	if err != nil {
 		return nil, errs.Wrap(0, false, "ulid error: %w", err)
 	}
-	m.heldBy[req.FunctionID] = lid
+	m.ownedBy[req.FunctionID] = lid
 	return &constraintapi.CapacityAcquireResponse{
 		Leases: []constraintapi.CapacityLease{
 			{LeaseID: lid, IdempotencyKey: req.IdempotencyKey},
@@ -395,9 +395,9 @@ func (m *singleSlotCapacityManager) ExtendLease(_ context.Context, req *constrai
 func (m *singleSlotCapacityManager) Release(_ context.Context, req *constraintapi.CapacityReleaseRequest) (*constraintapi.CapacityReleaseResponse, errs.InternalError) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for fnID, lid := range m.heldBy {
+	for fnID, lid := range m.ownedBy {
 		if lid == req.LeaseID {
-			delete(m.heldBy, fnID)
+			delete(m.ownedBy, fnID)
 			break
 		}
 	}
@@ -847,7 +847,7 @@ func TestSingletonOperationsSkipCancelRelease(t *testing.T) {
 	require.NotNil(t, released)
 	require.Equal(t, run1, *released)
 
-	// Now run2 can enqueue and hold the singleton lock.
+	// Now run2 can enqueue and own the singleton lock.
 	qi2, err := shard.EnqueueItem(ctx, queue.QueueItem{
 		ID:          "sgl-2",
 		FunctionID:  fnID,
@@ -858,10 +858,10 @@ func TestSingletonOperationsSkipCancelRelease(t *testing.T) {
 
 	// Dequeueing run1 must NOT release run2's lock.
 	require.NoError(t, shard.Dequeue(ctx, qi1))
-	holder, err := shard.SingletonGetRunID(ctx, scope, sglKey)
+	owner, err := shard.SingletonGetRunID(ctx, scope, sglKey)
 	require.NoError(t, err)
-	require.NotNil(t, holder)
-	require.Equal(t, run2, *holder)
+	require.NotNil(t, owner)
+	require.Equal(t, run2, *owner)
 
 	// Dequeueing run2's last item automatically releases run2's singleton lock.
 	lid2, err := shard.Lease(ctx, qi2, 10*time.Second, time.Now())
@@ -869,9 +869,9 @@ func TestSingletonOperationsSkipCancelRelease(t *testing.T) {
 	qi2.LeaseID = lid2
 	require.NoError(t, shard.Dequeue(ctx, qi2))
 
-	holder, err = shard.SingletonGetRunID(ctx, scope, sglKey)
+	owner, err = shard.SingletonGetRunID(ctx, scope, sglKey)
 	require.NoError(t, err)
-	require.Nil(t, holder)
+	require.Nil(t, owner)
 }
 
 func TestDurableCrashRecovery(t *testing.T) {
@@ -993,8 +993,8 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	fnA, fnB := uuid.New(), uuid.New()
 	now := clk.Now()
 
-	// Part 1: awaitingConfirm holds ptrA during a 10ms constraint check while
-	// another worker immediately grabs ptrB; ConfirmLease releases the hold.
+	// Part 1: awaitingConfirm defers ptrA during a 10ms constraint check while
+	// another worker immediately grabs ptrB; ConfirmLease releases the deferral.
 	for i := range 2 {
 		_, err := shard.EnqueueItem(ctx, queue.QueueItem{
 			ID:          fmt.Sprintf("a-%d", i),
@@ -1017,9 +1017,9 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, claim1.Items, 1)
 	ptr1 := claim1.Pointer
-	require.True(t, hub.IsAwaitingConfirm(ptr1), "provisional ClaimWork must hold pointer in awaitingConfirm")
+	require.True(t, hub.IsAwaitingConfirm(ptr1), "provisional ClaimWork must defer pointer in awaitingConfirm")
 
-	// While worker 1 holds ptr1 (e.g. during 10ms constraint check), worker 2
+	// While worker 1 leases ptr1 (e.g. during 10ms constraint check), worker 2
 	// must receive the OTHER pointer immediately.
 	claim2, err := lb.ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Provisional: true, Timeout: 50 * time.Millisecond})
 	require.NoError(t, err)
@@ -1032,7 +1032,7 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 		ItemIDHash: claim1.Items[0].ItemIDHash,
 		LeaseToken: claim1.Items[0].LeaseToken,
 	}))
-	require.False(t, hub.IsAwaitingConfirm(ptr1), "ConfirmLease must immediately release awaitingConfirm hold")
+	require.False(t, hub.IsAwaitingConfirm(ptr1), "ConfirmLease must immediately release awaitingConfirm deferral")
 
 	claim3, err := lb.ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Provisional: false, Timeout: 50 * time.Millisecond})
 	require.NoError(t, err)
@@ -1232,7 +1232,7 @@ func (l kvTestLog) Finish(_ context.Context, s kvstore.Staged) error {
 func (l kvTestLog) WaitCommitted(_ context.Context, _ uint64) error { return nil }
 
 // -----------------------------------------------------------------------------
-// Stage 6.1 Wave 2: Cold GetItem, PeekPointer, ScopeStats, MutateItemByID,
+// Cold GetItem, PeekPointer, ScopeStats, MutateItemByID,
 // Atomic 30m seenRing, Replicated Scope Priority/Pause, and Custom Bucketing
 // -----------------------------------------------------------------------------
 
@@ -1566,9 +1566,9 @@ func TestSSQueue_UnleasedMutateItemByID_HotAndCold(t *testing.T) {
 }
 
 type spyingKV struct {
-	inner     ssqueue.KVBackend
-	idemGets  atomic.Int64
-	idemPuts  atomic.Int64
+	inner    ssqueue.KVBackend
+	idemGets atomic.Int64
+	idemPuts atomic.Int64
 }
 
 func (s *spyingKV) Get(ctx context.Context, key string) (ssqueue.KVEntry, bool, error) {
@@ -2444,7 +2444,7 @@ func TestSSQueue_DequeueByJobIDReleasesSingletonAndMatchItemLease(t *testing.T) 
 	require.NoError(t, shard.Dequeue(ctx, qi3, queue.DequeueMatchItemLease()))
 }
 
-func TestSSQueue_P2Fixes(t *testing.T) {
+func TestSSQueue_WallTimeEnvPauseSystemPeekAndPartitionSizeHorizon(t *testing.T) {
 	ctx := context.Background()
 	baseTime := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
 	clk := sim.NewSimClock(baseTime)
@@ -2548,7 +2548,7 @@ func TestSSQueue_P2Fixes(t *testing.T) {
 	require.Equal(t, int64(1), totalUnbounded)
 }
 
-func TestReadyHub_HeldHeapAndTwoLevelScopeFairness(t *testing.T) {
+func TestReadyHub_DeferredHeapAndTwoLevelScopeFairness(t *testing.T) {
 	ctx := context.Background()
 	baseTime := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
 	clk := sim.NewSimClock(baseTime)
@@ -2565,10 +2565,10 @@ func TestReadyHub_HeldHeapAndTwoLevelScopeFairness(t *testing.T) {
 	acctID, envID := uuid.New(), uuid.New()
 	nowMS := clk.NowMS()
 
-	// 1. Expired holds release in strict ascending confirmDeadlineMS order, and
-	//    heldHeap stays in sync across OnReadyEvent / EvictIfVersion /
-	//    MarkTransientHoldIfVersion / SyncReady.
-	fnHold := uuid.New()
+	// 1. Expired deferrals release in strict ascending confirmDeadlineMS order, and
+	//    deferredHeap stays in sync across OnReadyEvent / EvictIfVersion /
+	//    DeferTransientIfVersion / SyncReady.
+	fnDeferred := uuid.New()
 	mkPtr := func(fn uuid.UUID, bucketID uint64) stqueue.PointerKey {
 		return stqueue.PointerKey{
 			Scope:    stqueue.ScopePath{L1: acctID, L2: envID, L4: fn},
@@ -2579,14 +2579,14 @@ func TestReadyHub_HeldHeapAndTwoLevelScopeFairness(t *testing.T) {
 	deadlines := []int64{nowMS + 500, nowMS + 100, nowMS + 300, nowMS + 200, nowMS + 400}
 	ptrs := make([]stqueue.PointerKey, len(deadlines))
 	for i, dl := range deadlines {
-		ptrs[i] = mkPtr(fnHold, uint64(i+1))
+		ptrs[i] = mkPtr(fnDeferred, uint64(i+1))
 		hub.OnReadyEvent(stqueue.ReadyEvent{
-			Kind:            stqueue.ReadyEventReady,
-			Pointer:         ptrs[i],
-			MinAtMS:         nowMS - 1000,
-			Count:           1,
-			AwaitingConfirm: true,
-			HoldUntilMS:     dl,
+			Kind:                    stqueue.ReadyEventReady,
+			Pointer:                 ptrs[i],
+			MinAtMS:                 nowMS - 1000,
+			Count:                   1,
+			AwaitingConfirm:         true,
+			ProvisionalLeaseUntilMS: dl,
 		})
 		require.NoError(t, hub.VerifyInvariants())
 	}
@@ -2598,12 +2598,12 @@ func TestReadyHub_HeldHeapAndTwoLevelScopeFairness(t *testing.T) {
 
 	// Extend ptrs[1] (deadline nowMS+100) to nowMS+350 via OnReadyEvent -> earliest becomes nowMS+200.
 	hub.OnReadyEvent(stqueue.ReadyEvent{
-		Kind:            stqueue.ReadyEventReady,
-		Pointer:         ptrs[1],
-		MinAtMS:         nowMS - 1000,
-		Count:           1,
-		AwaitingConfirm: true,
-		HoldUntilMS:     nowMS + 350,
+		Kind:                    stqueue.ReadyEventReady,
+		Pointer:                 ptrs[1],
+		MinAtMS:                 nowMS - 1000,
+		Count:                   1,
+		AwaitingConfirm:         true,
+		ProvisionalLeaseUntilMS: nowMS + 350,
 	})
 	require.NoError(t, hub.VerifyInvariants())
 	_, _, nextWakeMS, _, ok = hub.SelectNext(nowMS, 0)
@@ -2622,7 +2622,7 @@ func TestReadyHub_HeldHeapAndTwoLevelScopeFairness(t *testing.T) {
 	require.True(t, hub.EvictIfVersion(ptrs[3], snapVer))
 	require.NoError(t, hub.VerifyInvariants())
 
-	// Release remaining holds one by one in strict confirmDeadlineMS order:
+	// Release remaining deferrals one by one in strict confirmDeadlineMS order:
 	// ptrs[2] (+300), ptrs[1] (+350), ptrs[4] (+400), ptrs[0] (+500).
 	expectedOrder := []struct {
 		atMS int64
@@ -2635,47 +2635,47 @@ func TestReadyHub_HeldHeapAndTwoLevelScopeFairness(t *testing.T) {
 	}
 	for _, step := range expectedOrder {
 		p, _, _, ver, selected := hub.SelectNext(step.atMS, 0)
-		require.True(t, selected, "expected hold release at %d", step.atMS)
+		require.True(t, selected, "expected deferral release at %d", step.atMS)
 		require.Equal(t, step.ptr, p)
 		require.NoError(t, hub.VerifyInvariants())
 		require.True(t, hub.EvictIfVersion(p, ver))
 		require.NoError(t, hub.VerifyInvariants())
 	}
 
-	// Verify MarkTransientHoldIfVersion + extending awaitingConfirm hold + OnReadyEvent(Empty) while held.
-	pA := mkPtr(fnHold, 100)
-	pB := mkPtr(fnHold, 101)
+	// Verify DeferTransientIfVersion + extending awaitingConfirm deferral + OnReadyEvent(Empty) while deferred.
+	pA := mkPtr(fnDeferred, 100)
+	pB := mkPtr(fnDeferred, 101)
 	hub.OnPointerReady(pA, nowMS-500, 1)
 	pSel, _, _, verA, ok := hub.SelectNext(nowMS, 0)
 	require.True(t, ok)
 	require.Equal(t, pA, pSel)
-	require.True(t, hub.MarkTransientHoldIfVersion(pA, nowMS+250, verA))
+	require.True(t, hub.DeferTransientIfVersion(pA, nowMS+250, verA))
 	require.NoError(t, hub.VerifyInvariants())
 	require.False(t, hub.HasDueWork(nowMS, 0))
 
-	// Put pB in awaitingConfirm with deadline +100, then bump via MarkTransientHold to +600.
+	// Put pB in awaitingConfirm with deadline +100, then bump via DeferTransient to +600.
 	hub.OnReadyEvent(stqueue.ReadyEvent{
-		Kind:            stqueue.ReadyEventReady,
-		Pointer:         pB,
-		MinAtMS:         nowMS - 500,
-		Count:           1,
-		AwaitingConfirm: true,
-		HoldUntilMS:     nowMS + 100,
+		Kind:                    stqueue.ReadyEventReady,
+		Pointer:                 pB,
+		MinAtMS:                 nowMS - 500,
+		Count:                   1,
+		AwaitingConfirm:         true,
+		ProvisionalLeaseUntilMS: nowMS + 100,
 	})
-	hub.MarkTransientHold(pB, nowMS+600)
+	hub.DeferTransient(pB, nowMS+600)
 	require.NoError(t, hub.VerifyInvariants())
 	_, _, nextWakeMS, _, ok = hub.SelectNext(nowMS, 0)
 	require.False(t, ok)
 	require.Equal(t, nowMS+250, nextWakeMS, "pB deadline was bumped to +600 so pA (+250) must be earliest")
 
-	// Empty event while held removes from both held map and heldHeap.
+	// Empty event while deferred removes from both deferred map and deferredHeap.
 	hub.OnReadyEvent(stqueue.ReadyEvent{Kind: stqueue.ReadyEventEmpty, Pointer: pB})
 	require.NoError(t, hub.VerifyInvariants())
 	require.False(t, hub.IsAwaitingConfirm(pB))
 
-	// SyncReady replaces mixed held/unheld state cleanly and preserves invariants.
+	// SyncReady replaces mixed deferred/selectable state cleanly and preserves invariants.
 	hub.SyncReady([]stqueue.ReadyEvent{
-		{Kind: stqueue.ReadyEventReady, Pointer: pA, MinAtMS: nowMS - 100, Count: 1, AwaitingConfirm: true, HoldUntilMS: nowMS + 900},
+		{Kind: stqueue.ReadyEventReady, Pointer: pA, MinAtMS: nowMS - 100, Count: 1, AwaitingConfirm: true, ProvisionalLeaseUntilMS: nowMS + 900},
 		{Kind: stqueue.ReadyEventReady, Pointer: pB, MinAtMS: nowMS - 200, Count: 1},
 	})
 	require.NoError(t, hub.VerifyInvariants())
@@ -2803,7 +2803,7 @@ func BenchmarkReadyHub_SelectNext_20kPointersOneFn(b *testing.B) {
 	}
 }
 
-func BenchmarkReadyHub_SelectNext_5kHeldPointers(b *testing.B) {
+func BenchmarkReadyHub_SelectNext_5kDeferredPointers(b *testing.B) {
 	baseTime := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
 	clk := sim.NewSimClock(baseTime)
 	shard, err := ssqueue.NewEmbedded("",
@@ -2825,12 +2825,12 @@ func BenchmarkReadyHub_SelectNext_5kHeldPointers(b *testing.B) {
 			BucketID: uint64(i + 1),
 		}
 		hub.OnReadyEvent(stqueue.ReadyEvent{
-			Kind:            stqueue.ReadyEventReady,
-			Pointer:         ptr,
-			MinAtMS:         nowMS - 1000,
-			Count:           1,
-			AwaitingConfirm: true,
-			HoldUntilMS:     nowMS + 60_000 + int64(i),
+			Kind:                    stqueue.ReadyEventReady,
+			Pointer:                 ptr,
+			MinAtMS:                 nowMS - 1000,
+			Count:                   1,
+			AwaitingConfirm:         true,
+			ProvisionalLeaseUntilMS: nowMS + 60_000 + int64(i),
 		})
 	}
 	for i := range 100 {

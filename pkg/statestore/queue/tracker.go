@@ -115,7 +115,7 @@ type coldLiveEntry struct {
 // GroupID [16]byte -> inline 2×JobRef + overflow for groups with > 2 live jobs.
 //
 // All methods (except IsLiveColdItem, which uses the leaf coldLiveMu lock)
-// must be called while holding Table.trackerMu (QueueTracker).
+// must be called while Table.trackerMu is locked (QueueTracker).
 type groupJobTracker struct {
 	tbl       *mmapTable
 	occupied  int
@@ -157,14 +157,6 @@ func newGroupJobTracker() (*groupJobTracker, error) {
 
 func (g *groupJobTracker) RegisterPointer(ptr PointerKey) {
 	g.ptrByHash[ptr.PointerHash()] = ptr
-}
-
-func (g *groupJobTracker) UnregisterPointerIfUnused(ptr PointerKey) {
-	h := ptr.PointerHash()
-	if g.ptrRefCount[h] <= 0 {
-		delete(g.ptrRefCount, h)
-		delete(g.ptrByHash, h)
-	}
 }
 
 func (g *groupJobTracker) incPtrRefLocked(h coldqueue.PointerHash) {
@@ -722,7 +714,7 @@ func isColdWheelRef(ref JobRef) bool {
 
 // ColdWheelRefsByPointer returns all live cold timer-wheel (non-FIFO) JobRefs
 // belonging to ptrHash whose AtMS falls within [fromMS, untilMS] (0 bounds are
-// open), sorted by (AtMS, ItemIDHash). Caller holds trackerMu.
+// open), sorted by (AtMS, ItemIDHash). Caller locks trackerMu.
 func (g *groupJobTracker) ColdWheelRefsByPointer(ptrHash coldqueue.PointerHash, fromMS, untilMS int64) []JobRef {
 	var out []JobRef
 	for i := 0; i < g.tbl.slots; i++ {
@@ -758,7 +750,7 @@ func (g *groupJobTracker) ColdWheelRefsByPointer(ptrHash coldqueue.PointerHash, 
 
 // ColdWheelMinAtByPointers computes the minimum AtMS across all live Cold
 // Timing Wheel items for each PointerHash in targets in a single table scan.
-// Caller holds trackerMu.
+// Caller locks trackerMu.
 func (g *groupJobTracker) ColdWheelMinAtByPointers(targets map[coldqueue.PointerHash]struct{}) map[coldqueue.PointerHash]int64 {
 	if len(targets) == 0 {
 		return nil

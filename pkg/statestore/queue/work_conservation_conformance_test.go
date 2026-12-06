@@ -302,7 +302,7 @@ func (h *wcReplicaHarness) itemIndex(hash uint64) int {
 }
 
 // decodeWAL decodes every record in the leader LocalLog into the spec wal
-// sequence.  each record must hold exactly one mutation that the spec models.
+// sequence.  each record must contain exactly one mutation that the spec models.
 func (h *wcReplicaHarness) decodeWAL() []wcWALRec {
 	h.t.Helper()
 	recs := h.leaderLog.RecordsAfter(0)
@@ -313,7 +313,7 @@ func (h *wcReplicaHarness) decodeWAL() []wcWALRec {
 			h.t.Fatalf("decode WAL record %d: %v", r.LSN, err)
 		}
 		if len(muts) != 1 {
-			h.t.Fatalf("WAL record %d holds %d mutations, want 1", r.LSN, len(muts))
+			h.t.Fatalf("WAL record %d contains %d mutations, want 1", r.LSN, len(muts))
 		}
 		m := muts[0]
 		w := wcWALRec{Item: h.itemIndex(m.ItemIDHash)}
@@ -537,7 +537,7 @@ func (h *wcReplicaHarness) observe(ctx context.Context, action string) {
 
 // hookClock wraps *sim.SimClock so a test can deterministically interleave
 // concurrent WAL commits right between MutateItemByID's pre-stage GetItem()
-// and t.clock.NowMS() (with zero Table locks held!).
+// and t.clock.NowMS() (with zero Table locks taken!).
 type hookClock struct {
 	*sim.SimClock
 	onNowMS func()
@@ -670,7 +670,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		}
 		h.observe(ctx, "") // BeginRefill + FinishRefill via -hidden
 
-		// LSN 6 and 7 claim and ack item 2.  the follower holds item 2 in Hot
+		// LSN 6 and 7 claim and ack item 2.  the follower has item 2 in Hot
 		// after the refill.
 		claimResp, err = h.leader.ClaimBatch(ctx, ClaimBatchReq{
 			Pointer:    h.ptr,
@@ -1307,7 +1307,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 						return
 					default:
 						if ah, _, aErr := h.leader.arena.AllocPackedItemRespectingReserved([]byte("thief"), nil, []byte("x")); aErr == nil {
-							// Hold briefly so rollback alloc also loses the chunk, then free.
+							// Wait briefly so rollback alloc also loses the chunk, then free.
 							time.Sleep(100 * time.Microsecond)
 							_ = h.leader.arena.Free(ah)
 						}

@@ -13,11 +13,11 @@ import (
 // Log is the shard's replicated WAL as the queue Table sees it on the primary.
 type Log interface {
 	// Stage appends one encoded payload and returns its staged LSN.
-	// Table holds qmu (QueueOrder) across Stage so overlay LSN order matches WAL
+	// Table keeps qmu (QueueOrder) locked across Stage so overlay LSN order matches WAL
 	// order without gaps.
 	Stage(payload []byte) (Staged, error)
 	// Finish waits until the staged record is committed. Table calls Finish with
-	// zero locks held.
+	// zero locks taken.
 	Finish(ctx context.Context, s Staged) error
 	// WaitCommitted blocks until lsn is committed.
 	WaitCommitted(ctx context.Context, lsn uint64) error
@@ -55,7 +55,7 @@ type obuf struct {
 	class int
 }
 
-// applyOutcome holds the authoritative committed result of one WAL record,
+// applyOutcome contains the authoritative committed result of one WAL record,
 // populated synchronously inside applyRecordLocked and published via
 // overlayRec.outcome before the overlay reference is released.
 type applyOutcome struct {
@@ -73,7 +73,7 @@ type applyOutcome struct {
 
 // enqueueObs carries non-replicated DRAM per-bucket key-observability sideband
 // data (NEVER serialized to WAL) so applyEnqueueLocked / commitPreallocatedEnqueueLocked
-// can call ps.observeRawKeyLocked while ALREADY holding st.mu.
+// can call ps.observeRawKeyLocked while st.mu is ALREADY locked.
 type enqueueObs struct {
 	rawKeyHash uint64
 	keySample  []byte
@@ -254,7 +254,7 @@ func (t *Table) releaseOverlayRec(r *overlayRec) {
 	overlayRecPool.Put(r)
 }
 
-// enqueueOverlayLocked appends r to the LSN-ordered overlay list. Caller holds qmu.
+// enqueueOverlayLocked appends r to the LSN-ordered overlay list. Caller locks qmu.
 func (t *Table) enqueueOverlayLocked(r *overlayRec) {
 	if t.overlayTail == nil {
 		t.overlayHead = r
@@ -266,7 +266,7 @@ func (t *Table) enqueueOverlayLocked(r *overlayRec) {
 }
 
 // stagePreparedLocked stages an already-encoded overlayRec under qmu (QueueOrder).
-// Mutation encoding happened before calling this so qmu is held ONLY across
+// Mutation encoding happened before calling this so qmu is locked ONLY across
 // log.Stage and the O(1) linked-list append.
 func (t *Table) stagePreparedLocked(r *overlayRec) (Staged, error) {
 	t.qmu.Lock()
@@ -527,7 +527,7 @@ func (t *Table) SetPersistedCommitLSN(lsn uint64) {
 }
 
 // drainCommittedLocked pops committed overlay records up to target from the
-// overlay list and applies their mutations to volatile DRAM. Caller holds cmu.
+// overlay list and applies their mutations to volatile DRAM. Caller locks cmu.
 //
 // If applying a record returns a non-nil infrastructure error (e.g.,
 // ErrArenaFull), that record and all subsequent records are re-attached at the

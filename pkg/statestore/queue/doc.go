@@ -29,7 +29,7 @@
 //     HeadWindow (an ordered in-memory head capped at K_hot items). Payloads
 //     live in an off-heap mmap Arena so Go's GC never scans item bytes.
 //
-//  2. Soon (5s < AtMS <= 60s): held in l0Wheel (60 one-second buckets with a
+//  2. Soon (5s < AtMS <= 60s): stored in l0Wheel (60 one-second buckets with a
 //     per-pointer index so ClaimBatch never scans unrelated future work).
 //
 //  3. Deep backlog (> K_hot items on a pointer): excess tail items spill to
@@ -110,34 +110,35 @@
 //
 //   - EnqueueReq.Attempt sets an item's initial Attempt (persisted in WAL
 //     OpEnqueue, default 0).
-//   - RequeueReq.Attempt (*uint32) lets a lease holder explicitly set Attempt
+//   - RequeueReq.Attempt (*uint32) lets a lease owner explicitly set Attempt
 //     (when nil, non-provisional Requeue preserves the default Attempt++).
 //   - MutateItemByID performs unleased metadata/lifecycle operations ONLY
 //     (Delete with optional atomic IdempotencyTTLMS, HasAtMS/NewAtMS, and
 //     ResetAttempt), fenced by ExpectedMutLSN so Hot leaders and Cold
 //     followers always converge to identical logical state.
 //   - MutateItemByID intentionally omits payload replacement. Replacing an
-//     item's payload requires holding a valid LeaseToken via
+//     item's payload requires a valid LeaseToken via
 //     Requeue(ReplacePayload: true), which uses atomic Arena.ReallocPackedItem
 //     and lease-token fencing to prevent unleased read-modify-write lost
 //     updates and cross-tier divergence.
 //
-// # Post-Dequeue Idempotency & Provisional Holds
+// # Post-Dequeue Idempotency & Provisional Leases
 //
 //   - SeenRing (AckLeaseReq.IdempotencyTTLMS, MutateItemByIDReq.IdempotencyTTLMS)
 //     provides atomic, replicated, crash-safe post-dequeue idempotency capped
 //     at MaxSeenRingTTLMS (30 minutes) and MaxSeenRingEntries (1,000,000).
 //     Callers requiring deduplication windows longer than 30 minutes must
 //     enforce them externally.
+//
 //   - Table tracks active provisional leases per pointer directly on
-//     pointerState (provisionalCount, provisionalHoldUntilMS) and surfaces
-//     AwaitingConfirm / HoldUntilMS on ReadyEvent, ReadyPointers, and
-//     ListPointers so dispatchers never need shadow provisional-hold maps.
+//     pointerState (provisionalCount, provisionalLeaseUntilMS) and surfaces
+//     AwaitingConfirm / ProvisionalLeaseUntilMS on ReadyEvent, ReadyPointers, and
+//     ListPointers so dispatchers never need shadow provisional-lease maps.
 //
 //   - ReadyObserver / ReadyEventObserver [types.go]:
 //     Synchronous, non-blocking push callbacks (OnPointerReady, OnPointerEmpty,
 //     OnPointerParked, or full OnReadyEvent) emitted outside Table locks
-//     whenever a pointer's readiness or provisional-hold state changes,
+//     whenever a pointer's readiness or provisional-lease state changes,
 //     allowing dispatchers to wake immediately without polling.
 //
 // # Reading map (Smallest-to-Largest)
@@ -154,13 +155,22 @@
 //  7. arena.go        — Off-heap mmap slab allocator with pre-commit reservations.
 //  8. inprog.go       — Active lease table + intrusive min-heap for O(1) expiry checks.
 //  9. wheel_l0.go     — 60-second near-future wheel with per-pointer index.
-//
-// 10. tracker.go      — Group/item index (GroupJobTracker) and O(1) live-cold lookup.
-// 11. tombstones.go   — Item, group, and time-range lazy cancellation rules.
-// 12. parking.go      — Bounded bucket parking/unparking for constrained pointers.
-// 13. table.go        — Ties all structures together across 256 lock stripes + cold refill/spill.
-// 14. shard.go        — Durable WAL + coldqueue + crash recovery + snapshot lifecycle.
-// 15. sketches.go & metrics.go — Rolling Top-K, HLL, histograms, and Little's Law telemetry.
+//  10. tracker.go      — Group/item index (GroupJobTracker) and O(1) live-cold lookup.
+//  11. tombstones.go   — Item, group, and time-range lazy cancellation rules.
+//  12. parking.go      — Bounded bucket parking/unparking for constrained pointers.
+//  13. table.go            Table, pointerState, stripes, NewTable, and ready events.
+//  14. table_ops.go        Public mutating ops (Enqueue through UnpauseScope, MutateItemByID).
+//  15. table_read.go       GetItem, PeekPointer, Inspect*, ScopeStats, ListPointers, Stats.
+//  16. table_maint.go      Expired lease detection, Scavenge, UnparkExpired, tombstone GC.
+//  17. apply.go            applyRecordLocked, enqueue apply, and CommitLease apply.
+//  18. apply_lease.go      Claim, extend, ack, unclaim, requeue, and reinsert apply.
+//  19. apply_cancel.go     Cancel group, item, pointer, and bulk apply, plus park and scope apply.
+//  20. apply_mutate.go     MutateItemByID apply.
+//  21. cold_ops.go         Pending cold ops, PromoteDue, promoted inserts, and cold copy checks.
+//  22. spill_refill.go     Hot-to-cold spill and cold-to-hot refill.
+//  23. table_checkpoint.go SpillAndCheckpoint and RestoreFromCheckpoint.
+//  24. shard.go        — Durable WAL + coldqueue + crash recovery + snapshot lifecycle.
+//  25. sketches.go & metrics.go — Rolling Top-K, HLL, histograms, and Little's Law telemetry.
 //
 // # Implementation path
 //

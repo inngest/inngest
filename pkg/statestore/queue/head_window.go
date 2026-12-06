@@ -330,15 +330,6 @@ func (hw *headWindow) PeekMax() (hotEntry, bool) {
 	return cur.items[cur.n-1], true
 }
 
-// PopMax removes and returns the latest entry (used for cold tail eviction).
-func (hw *headWindow) PopMax() (hotEntry, bool) {
-	e, ok := hw.PeekMax()
-	if !ok {
-		return hotEntry{}, false
-	}
-	return hw.DeleteByID(e.ItemIDHash)
-}
-
 // PeekDue appends up to limit entries with AtMS <= maxAtMS in ascending order,
 // skipping entries where skip(itemIDHash) returns true.
 func (hw *headWindow) PeekDue(limit int, maxAtMS int64, skip func(uint64) bool, dst []hotEntry) []hotEntry {

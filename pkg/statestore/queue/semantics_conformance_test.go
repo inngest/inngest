@@ -1042,7 +1042,7 @@ func TestQueueSemanticsConform(t *testing.T) {
 
 	// Scenario 4: Parallel pointer -> 2 concurrent claims (e1, e2) -> e1 calls
 	// UnclaimAndPark clamped to MaxParkTTL -> ObserveExpiredPark/ApplyConditionalUnpark ->
-	// CancelItem on in-flight item held by e2 -> ObserveScavenge/ApplyScavenge discards
+	// CancelItem on in-flight item leased by e2 -> ObserveScavenge/ApplyScavenge discards
 	// without re-enqueue and preserves exact BacklogSize -> drain remaining item!
 	t.Run("parallel_unclaim_park_maxttl_cancel_inflight", func(t *testing.T) {
 		h := newQSHarness(t, 6002, false)
@@ -1111,7 +1111,7 @@ func TestQueueSemanticsConform(t *testing.T) {
 		h.pendingUnpark = false
 		h.observe("ApplyConditionalUnpark")
 
-		// CancelItem on in-flight item held by e2, then Scavenge expires e2:
+		// CancelItem on in-flight item leased by e2, then Scavenge expires e2:
 		// canceled item MUST be discarded without re-enqueue, preserving exact BacklogSize == 1!
 		if err := h.tbl.CancelItem(ctx, CancelItemReq{
 			Pointer:    h.ptr,

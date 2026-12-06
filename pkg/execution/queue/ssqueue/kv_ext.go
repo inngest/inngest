@@ -684,7 +684,7 @@ func (s *Shard) SingletonReleaseRunID(ctx context.Context, _ queue.Scope, key st
 
 // acquireSingleton acquires the singleton lock for key on behalf of runID.
 // Returns (acquiredNew=true, nil) when newly acquired, (false, nil) when
-// already owned by the same runID, or ErrQueueItemSingletonExists when held
+// already owned by the same runID, or ErrQueueItemSingletonExists when owned
 // by another run.
 func (s *Shard) acquireSingleton(ctx context.Context, key string, runID ulid.ULID) (bool, error) {
 	lockKey := kvKeySingleton(key)

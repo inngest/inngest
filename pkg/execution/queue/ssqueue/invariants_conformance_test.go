@@ -275,13 +275,13 @@ func TestInvariant_UnleasedDeleteIdempotencySurvivesRestart(t *testing.T) {
 	})
 }
 
-// TestInvariant_ProvisionalHoldNeverLeaksOnScavengeOrDelete verifies P0 #8
-// (InvProvisionalHoldConservation): provisional hold counters (provByPtr) MUST
+// TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete verifies P0 #8
+// (InvProvisionalHoldConservation): provisional lease counters (provByPtr) MUST
 // NOT leak when a provisional lease is removed by MutateItemByID(Delete),
 // CancelGroup, or Scavenge. After re-claiming and confirming a subsequent item
 // on the same pointer, ClaimWork MUST immediately claim remaining ready work
 // (within 200ms, NOT frozen for the 5s provisional TTL!).
-func TestInvariant_ProvisionalHoldNeverLeaksOnScavengeOrDelete(t *testing.T) {
+func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 	ctx := context.Background()
 	baseTime := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 
@@ -541,7 +541,7 @@ func TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer(t *testing.T) {
 
 // TestInvariant_StaleClaimWorkNeverStrandsReadyPointer verifies P0 #1:
 // version-gated EvictIfVersion / ParkIfVersion / UpdateMinAtIfVersion /
-// MarkTransientHoldIfVersion in readyHub ensure that a stale empty/paused/parked
+// DeferTransientIfVersion in readyHub ensure that a stale empty/paused/parked
 // ClaimBatchResp can NEVER evict or park a pointer that was concurrently
 // re-readied by Enqueue, UnpauseScope, or WakeGroup. Also verifies WaitForReady
 // wakes immediately for items arriving within LookaheadMS.

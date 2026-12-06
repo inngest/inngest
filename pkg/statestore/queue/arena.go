@@ -163,11 +163,6 @@ func (a *Arena) AllocatedBytes() int64 {
 	return a.allocBytes.Load()
 }
 
-// MappedBytes returns the total off-heap mmap footprint currently held by the arena.
-func (a *Arena) MappedBytes() int64 {
-	return a.mappedBytes.Load()
-}
-
 // arenaChunkBytes returns the exact off-heap capacity bytes consumed by one
 // packed item of size bytes.
 func arenaChunkBytes(sz int) int64 {
@@ -185,20 +180,6 @@ func arenaChunkBytes(sz int) int64 {
 // in-flight primary writes before apply.
 func (a *Arena) ReservedBytes() int64 {
 	return a.reservedBytes.Load()
-}
-
-// CanAllocPacked reports whether the arena has sufficient remaining capacity
-// under maxBytes (accounting for pre-reserved bytes) to allocate chunks for
-// packed items whose total encoded sizes are given by sizes.
-func (a *Arena) CanAllocPacked(sizes ...int) bool {
-	if a.maxBytes <= 0 {
-		return true
-	}
-	var needed int64
-	for _, sz := range sizes {
-		needed += arenaChunkBytes(sz)
-	}
-	return a.allocBytes.Load()+a.reservedBytes.Load()+needed <= a.maxBytes
 }
 
 // ReserveBytes atomically pre-reserves needed bytes against maxBytes so
@@ -580,7 +561,7 @@ func (a *Arena) ensureSlabChunkLocked(class int) error {
 // (itemID, constraintKeys, payload) chunk.
 //
 // It first attempts allocation while oldHandle remains live. If maxBytes
-// capacity is tight, ReallocPackedItem holds a.mu continuously across checking
+// capacity is tight, ReallocPackedItem keeps a.mu locked continuously across checking
 // whether freeing oldHandle provides sufficient capacity, pre-mapping any new
 // slab/jumbo backing memory, freeing oldHandle, and allocating the new chunk.
 // No concurrent goroutine can steal the freed chunk, and if capacity is still
@@ -735,7 +716,7 @@ func (a *Arena) allocPackedItem(itemID, constraintKeys, payload []byte, respectR
 
 // ReadPackedItemCopy copies (itemID, constraintKeys, payload) out of an
 // off-heap chunk into freshly allocated slices safe to return to callers.
-// Holds a.mu.RLock across both validation and byte copy so concurrent Free/
+// Keeps a.mu.RLock across both validation and byte copy so concurrent Free/
 // munmapAnon/Close cannot unmap or overwrite the backing memory mid-copy.
 func (a *Arena) ReadPackedItemCopy(h ArenaHandle, encodedLen uint32) (itemID, constraintKeys, payload []byte, err error) {
 	a.mu.RLock()

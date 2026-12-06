@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,7 +17,7 @@ import (
 // TestProvisionalBatchConfirm_O1NoFullInProgScan verifies that confirming a
 // 128-item provisional batch while 5,000 unrelated in-progress leases exist on
 // the shard completes in O(1) per confirm without scanning inProg, and clears
-// provisionalCount and provisionalHoldUntilMS to 0 when the last item confirms.
+// provisionalCount and provisionalLeaseUntilMS to 0 when the last item confirms.
 func TestProvisionalBatchConfirm_O1NoFullInProgScan(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
@@ -113,10 +114,10 @@ func TestProvisionalBatchConfirm_O1NoFullInProgScan(t *testing.T) {
 		t.Fatal("target pointerState unexpectedly nil")
 	}
 	provCnt := ps.provisionalCount
-	holdUntil := ps.provisionalHoldUntilMS
+	leaseUntil := ps.provisionalLeaseUntilMS
 	st.mu.Unlock()
-	if provCnt != 0 || holdUntil != 0 {
-		t.Fatalf("after confirming all 128 provisional items: provisionalCount=%d holdUntil=%d, want 0, 0", provCnt, holdUntil)
+	if provCnt != 0 || leaseUntil != 0 {
+		t.Fatalf("after confirming all 128 provisional items: provisionalCount=%d leaseUntil=%d, want 0, 0", provCnt, leaseUntil)
 	}
 }
 
@@ -460,7 +461,7 @@ func TestTelemetrySnapshot_1024GroupsOffLockFast(t *testing.T) {
 	// Under -race on shared CI, allow 15ms; without -race it's < 0.5ms (vs 24ms previously).
 	maxWait := time.Duration(maxWaitNS.Load())
 	if maxWait > 15*time.Millisecond {
-		t.Fatalf("TelemetrySnapshot held telemetry.mu for %v (expected off-lock HLL estimation)", maxWait)
+		t.Fatalf("TelemetrySnapshot locked telemetry.mu for %v (expected off-lock HLL estimation)", maxWait)
 	}
 }
 
@@ -871,4 +872,264 @@ func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 	if dedupAfter != 0 {
 		t.Fatalf("poppedByRefillDedup still has %d entries after drain, want 0", dedupAfter)
 	}
+}
+
+func measureOpStats(iters int, fn func()) (nsPerOp float64, bytesPerOp float64) {
+	fn() // warm up
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	t0 := time.Now()
+	for i := 0; i < iters; i++ {
+		fn()
+	}
+	elapsed := time.Since(t0)
+	runtime.ReadMemStats(&mAfter)
+	nsPerOp = float64(elapsed.Nanoseconds()) / float64(iters)
+	bytesPerOp = float64(mAfter.TotalAlloc-mBefore.TotalAlloc) / float64(iters)
+	return nsPerOp, bytesPerOp
+}
+
+func TestCI_ComplexityAndAllocationScalingGuards(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("claim_batch_unrelated_l0_scaling", func(t *testing.T) {
+		run := func(unrelatedL0 int) (nsPerOp, bytesPerOp float64) {
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			log := NewLocalLog()
+			tbl, err := NewTable(TableOptions{
+				VShard:  1,
+				Log:     log,
+				Clock:   clk,
+				MaxKHot: 512,
+			})
+			if err != nil {
+				t.Fatalf("NewTable: %v", err)
+			}
+			defer func() { _ = tbl.Close() }()
+			log.BindTable(tbl)
+
+			now := clk.NowMS()
+			// Seed N unrelated future items directly into L0 slots + farFuture.
+			for i := 0; i < unrelatedL0; i++ {
+				uPtr := perfTestPtr(1, 1, 1, uint64(100+i%50), uint64(100+i%50))
+				farFuture := i%2 == 1
+				atMS := now + 15_000 + int64(i%40_000)
+				if farFuture {
+					atMS = now + 120_000 + int64(i)
+				}
+				tbl.l0.Add(uPtr, hotEntry{
+					AtMS:       atMS,
+					ItemIDHash: uint64(10_000_000 + i),
+					EnqueueLSN: uint64(i + 1),
+					EncodedLen: 32,
+				}, farFuture)
+			}
+
+			// Target pointer has 1 non-due L0 item (so CollectDueForPointer runs
+			// through the per-pointer index rather than skipping L0) + due hot items.
+			ptrTarget := perfTestPtr(1, 1, 1, 1, 1)
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptrTarget,
+				GroupID: makeGroupIDWithTS(now, 1),
+				ItemID:  []byte("target-future"),
+				AtMS:    now + 30_000,
+				Payload: []byte("f"),
+			}); err != nil {
+				t.Fatalf("Enqueue target-future: %v", err)
+			}
+
+			const iters = 100
+			for i := 0; i < iters+1; i++ {
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptrTarget,
+					GroupID: makeGroupIDWithTS(now, uint64(100+i)),
+					ItemID:  []byte(fmt.Sprintf("hot-%d", i)),
+					AtMS:    now,
+					Payload: []byte("p"),
+				}); err != nil {
+					t.Fatalf("Enqueue hot-%d: %v", i, err)
+				}
+			}
+
+			return measureOpStats(iters, func() {
+				resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrTarget, MaxItems: 1, LeaseTTLMS: 10_000})
+				if err != nil || len(resp.Items) != 1 {
+					t.Fatalf("ClaimBatch: items=%d err=%v", len(resp.Items), err)
+				}
+			})
+		}
+
+		nsSmall, bSmall := run(100)
+		nsBig, bBig := run(20_000)
+		t.Logf("ClaimBatch L0 scaling: N=100 -> %.0f ns/op, %.0f B/op | N=20000 -> %.0f ns/op, %.0f B/op",
+			nsSmall, bSmall, nsBig, bBig)
+		if bBig > bSmall*2+512 {
+			t.Fatalf("ClaimBatch bytes/op scaled with unrelated L0 backlog: N=100 %.0f B/op vs N=20000 %.0f B/op",
+				bSmall, bBig)
+		}
+		if nsBig > nsSmall*5+10_000 {
+			t.Fatalf("ClaimBatch latency scaled with unrelated L0 backlog: N=100 %.0f ns/op vs N=20000 %.0f ns/op",
+				nsSmall, nsBig)
+		}
+	})
+
+	t.Run("refill_pointer_from_cold_tracker_scaling", func(t *testing.T) {
+		run := func(coldTrackerItems int) (nsPerOp, bytesPerOp float64) {
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			coldFS := sim.NewSimFS(sim.NewRand(901))
+			coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+			cold, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: false})
+			if err != nil {
+				t.Fatalf("coldqueue.Open: %v", err)
+			}
+			defer func() { _ = cold.Close() }()
+
+			log := NewLocalLog()
+			tbl, err := NewTable(TableOptions{
+				VShard:  1,
+				Log:     log,
+				Clock:   clk,
+				Cold:    cold,
+				MaxKHot: 8,
+				MinKHot: 4,
+			})
+			if err != nil {
+				t.Fatalf("NewTable: %v", err)
+			}
+			defer func() { _ = tbl.Close() }()
+			log.BindTable(tbl)
+
+			now := clk.NowMS()
+			ptrTarget := perfTestPtr(1, 1, 1, 9, 9)
+			gidTarget := makeGroupIDWithTS(now, 1)
+			const totalItems = 112 // 8 hot + 104 cold (13 batches of 8)
+			for i := 0; i < totalItems; i++ {
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptrTarget,
+					GroupID: gidTarget,
+					ItemID:  []byte(fmt.Sprintf("cold-refill-%04d", i)),
+					AtMS:    now + int64(i),
+					Payload: []byte("refill-payload"),
+				}); err != nil {
+					t.Fatalf("Enqueue %d: %v", i, err)
+				}
+			}
+
+			// Populate N unrelated cold JobRefs in shard tracker + coldLive index.
+			tbl.trackerMu.Lock()
+			for i := 0; i < coldTrackerItems; i++ {
+				uPtr := perfTestPtr(9, 9, 9, uint64(100+i%64), uint64(100+i%64))
+				uGID := makeGroupIDWithTS(now, uint64(100_000+i))
+				if err := tbl.tracker.Upsert(uGID, JobRef{
+					ItemIDHash:  uint64(50_000_000 + i),
+					PointerHash: uPtr.PointerHash(),
+					EnqueueLSN:  uint64(10_000 + i),
+					LastMutLSN:  uint64(10_000 + i),
+					StateFlags:  jobFlagInCold,
+				}); err != nil {
+					tbl.trackerMu.Unlock()
+					t.Fatalf("tracker.Upsert %d: %v", i, err)
+				}
+			}
+			tbl.trackerMu.Unlock()
+
+			// Advance clock so all target items are due, and drain initial 8 hot items
+			// without triggering refill (drain HeadWindow directly before each measured refill).
+			clk.Advance(time.Second)
+			drainHot := func() {
+				st := tbl.stripeOf(ptrTarget)
+				st.mu.Lock()
+				ps := st.ptrs[ptrTarget]
+				for ps != nil && ps.hw.Len() > 0 {
+					e, ok := ps.hw.PopMin()
+					if !ok {
+						break
+					}
+					tbl.hotItemCount.Add(-1)
+					tbl.backlogSize.Add(-1)
+					_ = tbl.arena.Free(e.ArenaHandle)
+				}
+				st.mu.Unlock()
+			}
+			drainHot()
+
+			// Warm up 1 refill, then measure 10 refills of 8 items each (allocations
+			// only counted inside refillPointerFromCold).
+			if err := tbl.refillPointerFromCold(ctx, ptrTarget, 8, 8); err != nil {
+				t.Fatalf("warmup refillPointerFromCold: %v", err)
+			}
+			drainHot()
+
+			const iters = 10
+			var totalNS int64
+			var totalBytes uint64
+			for i := 0; i < iters; i++ {
+				var mBefore, mAfter runtime.MemStats
+				runtime.ReadMemStats(&mBefore)
+				t0 := time.Now()
+				if err := tbl.refillPointerFromCold(ctx, ptrTarget, 8, 8); err != nil {
+					t.Fatalf("refillPointerFromCold iter %d: %v", i, err)
+				}
+				totalNS += time.Since(t0).Nanoseconds()
+				runtime.ReadMemStats(&mAfter)
+				totalBytes += mAfter.TotalAlloc - mBefore.TotalAlloc
+				drainHot()
+			}
+			return float64(totalNS) / float64(iters), float64(totalBytes) / float64(iters)
+		}
+
+		nsSmall, bSmall := run(1_000)
+		nsBig, bBig := run(20_000)
+		t.Logf("refillPointerFromCold tracker scaling: N=1000 -> %.0f ns/op, %.0f B/op | N=20000 -> %.0f ns/op, %.0f B/op",
+			nsSmall, bSmall, nsBig, bBig)
+		if bBig > bSmall*2 {
+			t.Fatalf("refillPointerFromCold bytes/op scaled with shard cold tracker size: N=1000 %.0f B/op vs N=20000 %.0f B/op",
+				bSmall, bBig)
+		}
+		if nsBig > nsSmall*5+25_000 {
+			t.Fatalf("refillPointerFromCold latency scaled with shard cold tracker size: N=1000 %.0f ns/op vs N=20000 %.0f ns/op",
+				nsSmall, nsBig)
+		}
+	})
+
+	t.Run("detect_expired_leases_unexpired_scaling", func(t *testing.T) {
+		run := func(nLeases int) (nsPerOp, bytesPerOp, lockBytes float64) {
+			ip := newInProgStore()
+			ptr := perfTestPtr(1, 1, 1, 44, 44)
+			const nowMS int64 = 1_700_000_000_000
+			for i := 0; i < nLeases; i++ {
+				ip.Put(&InProgEntry{
+					Pointer:          ptr,
+					ItemIDHash:       uint64(i + 1),
+					LeaseToken:       uint64(i + 1),
+					LeaseExpiresAtMS: nowMS + 60_000 + int64(i),
+				})
+			}
+			// Measure bare mutex overhead so -tags lockrank instrumentation
+			// (0 B/op in standard/-race builds) is accounted for cleanly.
+			_, lockBytes = measureOpStats(200, func() {
+				ip.mu.Lock()
+				ip.mu.Unlock()
+			})
+			nsPerOp, bytesPerOp = measureOpStats(1000, func() {
+				if got := ip.DetectExpiredLeases(nowMS, 64); len(got) != 0 {
+					t.Fatalf("expected 0 expired leases, got %d", len(got))
+				}
+			})
+			return nsPerOp, bytesPerOp, lockBytes
+		}
+
+		nsSmall, bSmall, lockB := run(100)
+		nsBig, bBig, _ := run(10_000)
+		t.Logf("DetectExpiredLeases unexpired scaling: N=100 -> %.1f ns/op, %.0f B/op | N=10000 -> %.1f ns/op, %.0f B/op (mutex baseline %.0f B/op)",
+			nsSmall, bSmall, nsBig, bBig, lockB)
+		if bSmall > lockB || bBig > lockB {
+			t.Fatalf("DetectExpiredLeases must allocate 0 B/op above mutex on unexpired fast path: N=100 %.0f B/op, N=10000 %.0f B/op (mutex %.0f B/op)",
+				bSmall, bBig, lockB)
+		}
+		if nsBig > nsSmall*5+5_000 {
+			t.Fatalf("DetectExpiredLeases latency scaled with unexpired leases: N=100 %.1f ns/op vs N=10000 %.1f ns/op",
+				nsSmall, nsBig)
+		}
+	})
 }

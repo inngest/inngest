@@ -706,7 +706,7 @@ func (s *Shard) Requeue(ctx context.Context, i queue.QueueItem, at time.Time, op
 
 	// Unleased requeue via pure metadata MutateItemByID across Hot, L0, and Cold.
 	// UnleasedOnly ensures an actively leased item is never revoked out from under
-	// its lease holder.
+	// its lease owner.
 	if err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 		ItemIDHash:   itemHash,
 		HasAtMS:      true,

@@ -11,11 +11,3 @@ func mmapAnon(size int) ([]byte, error) {
 func munmapAnon(b []byte) error {
 	return nil
 }
-
-// madviseDontNeed is a no-op on non-Unix platforms.
-func madviseDontNeed(b []byte) error {
-	return nil
-}
-
-// prefaultPages is a no-op on non-Unix platforms.
-func prefaultPages(b []byte) {}

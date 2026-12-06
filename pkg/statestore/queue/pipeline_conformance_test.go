@@ -941,7 +941,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("SpillToCold")
 
 		// Write 0x13 checkpoint at LSN 1 (BeginCheckpointCut -> FinishWriteCheckpoint)
-		// and hold a snapshot pin across the pop/checkpoint so we can observe
+		// and keep a snapshot pin across the pop/checkpoint so we can observe
 		// FinishWriteCheckpoint (block still physically retained on disk) and
 		// RetireColdBlock (physical block recycled on unpin) as distinct real disk states!
 		h.flushAndCheckpointObserved(ctx, 1)
@@ -2128,7 +2128,7 @@ func TestQueuePipelineConform(t *testing.T) {
 
 			// Run concurrent CancelItem(2) + AdvanceCommit(2) on a separate goroutine
 			// (exercising true concurrency off Table.cmu while FlushAndCheckpoint
-			// holds reclaimMu + coldGateMu).
+			// locks reclaimMu + coldGateMu).
 			done := make(chan error, 1)
 			go func() {
 				if cerr := h.tbl().CancelItem(ctx, CancelItemReq{

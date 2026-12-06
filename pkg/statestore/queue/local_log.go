@@ -29,11 +29,11 @@ type LocalLog struct {
 	committedLSN       uint64
 	persistedCommitLSN uint64
 	records            []LocalWALRecord
-	table        *Table
-	AutoCommit   bool
-	AutoPersist  bool
-	StageErr     error
-	FinishErr    error
+	table              *Table
+	AutoCommit         bool
+	AutoPersist        bool
+	StageErr           error
+	FinishErr          error
 }
 
 // NewLocalLog creates a standalone LocalLog with AutoCommit and AutoPersist enabled.
@@ -88,7 +88,7 @@ func (l *LocalLog) Stage(payload []byte) (Staged, error) {
 
 // Finish completes a staged write. If AutoCommit is enabled and a Table is
 // bound, Finish immediately calls table.AdvanceCommit(s.LSN) (with zero Table
-// locks held).
+// locks taken).
 func (l *LocalLog) Finish(ctx context.Context, s Staged) error {
 	if err := ctx.Err(); err != nil {
 		return err

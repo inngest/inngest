@@ -218,7 +218,7 @@ func (s *Shard) processClaimedBatch(
 			capLease = res.CapacityLease
 		}
 
-		// 6. Confirm the provisional lease (clears awaitingConfirm hold on readyHub).
+		// 6. Confirm the provisional lease (clears awaitingConfirm deferral on readyHub).
 		// When CapacityManager is nil, ClaimWork already acquired a confirmed lease
 		// with full LeaseTTLMS, skipping an extra per-item WAL fsync round-trip.
 		if ci.Provisional {

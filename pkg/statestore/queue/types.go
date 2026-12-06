@@ -120,15 +120,15 @@ const (
 // ReadyEvent describes a pointer transition emitted to a ReadyObserver or
 // returned by ReadyPointers.
 type ReadyEvent struct {
-	Kind             ReadyEventKind
-	Pointer          PointerKey
-	MinAtMS          int64
-	Count            int64
-	WakeAtMS         int64
-	Priority         uint16
-	ProvisionalCount int64
-	AwaitingConfirm  bool
-	HoldUntilMS      int64
+	Kind                    ReadyEventKind
+	Pointer                 PointerKey
+	MinAtMS                 int64
+	Count                   int64
+	WakeAtMS                int64
+	Priority                uint16
+	ProvisionalCount        int64
+	AwaitingConfirm         bool
+	ProvisionalLeaseUntilMS int64
 }
 
 // ReadyObserver receives synchronous DRAM notifications when pointers become
@@ -143,7 +143,7 @@ type ReadyObserver interface {
 // ReadyEventObserver is an optional extension of ReadyObserver. When a Table's
 // Observer implements ReadyEventObserver, emitEvents delivers full ReadyEvent
 // payloads (including Priority, ProvisionalCount, AwaitingConfirm, and
-// HoldUntilMS) instead of the 3-argument callbacks.
+// ProvisionalLeaseUntilMS) instead of the 3-argument callbacks.
 type ReadyEventObserver interface {
 	ReadyObserver
 	OnReadyEvent(ev ReadyEvent)

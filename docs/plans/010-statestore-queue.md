@@ -59,10 +59,10 @@ Enqueue mix by `kind` (24h mean): `start` 37%, `edge` 35%, `schedule-batch` 8%, 
   - Per self-serve shard (`ss7`–`ss10`): **`8,578–10,777` mean / `15,654–18,802` max**.
   - Per enterprise / system shard (`ent4`–`ent9`, `rs-queue-system`): `184–546` mean / `354–784` max.
 - **Extreme Zipfian Elephant Backlogs (`inngest_partition_size`, emitted only for `> 10,000` items):**
-  - **`594` heavy partitions (`0.8%` of active partitions) hold `82.1M` queued items**.
+  - **`594` heavy partitions (`0.8%` of active partitions) contain `82.1M` queued items**.
   - Heavy-partition depth distribution: `p50 = 29.2K`, `p90 = 239K`, `p95 = 564K`, **`p99 = 1.97M`**, **`max = 6.63M`** (24h, `ent6`) / **`7.49M`** (7d, `ss8`).
   - Notable elephants: `ent6` single pointer `6.63M`; `ss8` single pointer `7.49M` (7d) / `3.06M` (24h); `rs-queue-system` `partition:cancel` `2.79M`; `ent8` has 6+ partitions `> 1.2M–2.3M` (**`14.1M`** heavy items on a single shard).
-  - The remaining `~99.2%` of pointers (`~72.7K`) hold `<= 10K` items each.
+  - The remaining `~99.2%` of pointers (`~72.7K`) contain `<= 10K` items each.
 - **In-Progress / Active Leases:**
   - `inngest_queue_worker_capacity_in_use`: cluster `11,887` mean / `19,217` p95 / **`27,313` max**; per-shard peak **`3.2K–6.6K`** (`ss7`–`ss10`, `ent4`).
   - `inngest_constraintstore_leases`: `18,800` mean / `32,527` p95 / **`63,144` max** (`00:00 UTC`).
@@ -123,9 +123,9 @@ vshard while slashing RAM footprint by >10×–50×:
 - [x] **Stage 3: Throughput, Memory & Lock-Contention Hardening** (B1–B5 + targeted P1 micro-benchmarks verified; B2 `claim_p99` `92.1 ms -> 1.86 ms`)
 - [ ] **Stage 4: Production-Scale Benchmarks & Soak Fixes (B6–B8)**
   - [x] Multi-tenant high-cardinality soak (`50 accounts × 25 functions × 5,000 tenants = 6.25M pointers` @ `10/s/fn = 12.5K/s` paced + unthrottled max soak on `SimFS` and `OSFileStore` + `wal.WAL`, [soak_bench_test.go](file:///Users/thb/prj/inngest/_worktrees/feat-statestore-queue/pkg/statestore/queue/queuebench/soak_bench_test.go))
-  - [x] Fix P1 soak finding: O(N²) `decodeDedicatedRAMItems` holding global `s.mu` on unflushed dedicated RAM buffers (`pkg/statestore/coldqueue/fifo.go:1965`) — incremental `readPage`/`readPageBaseIdx` window copy + lock-free decode + proportional `readDiskDedicatedChunk` + `TestP1_DedicatedRAMPopIsOBatchNotON2` & re-entrancy probes (283×–544× alloc reduction, exact `1.00×` page-1 vs page-500 scaling)
-  - [x] Fix P1 soak finding: `SpillAndCheckpoint` starvation (`ckpts=0`) under continuous concurrent traffic (`pkg/statestore/queue/table.go`, `overlay.go`, `shard.go`) — atomic `persistedCommitLSN` re-read under `t.cmu` + post-capture `FlushUpTo` off `t.cmu` + `TestP1_CheckpointSucceedsUnderContinuousLoad` + `TestP1_CheckpointDeterministicInterleavedCommit` + `TestCI_ComplexityAndAllocationScalingGuards` + `TestMultiTenantSoakSmoke` CI degradation/liveness gates (`ckpts=5` across all 10 s soaks)
-  - [ ] **B6 — Zipfian 20K-Pointer Shard + Multi-Million-Item Elephants**: `19.8K` small/medium pointers + `1–6` elephant pointers holding `1M–5M` items (`~1.2 KiB` payloads, multi-GB `0x10` chains), verifying `< 1 ms` hot-pointer p99 noisy-neighbor isolation, `0x11` slab density, and bounded heap
+  - [x] Fix P1 soak finding: O(N²) `decodeDedicatedRAMItems` locking global `s.mu` on unflushed dedicated RAM buffers (`pkg/statestore/coldqueue/fifo.go:1965`) — incremental `readPage`/`readPageBaseIdx` window copy + lock-free decode + proportional `readDiskDedicatedChunk` + `TestDedicatedRAMPopIsOBatchNotON2` & re-entrancy probes (283×–544× alloc reduction, exact `1.00×` page-1 vs page-500 scaling)
+  - [x] Fix P1 soak finding: `SpillAndCheckpoint` starvation (`ckpts=0`) under continuous concurrent traffic (`pkg/statestore/queue/table.go`, `overlay.go`, `shard.go`) — atomic `persistedCommitLSN` re-read under `t.cmu` + post-capture `FlushUpTo` off `t.cmu` + `TestCheckpointSucceedsUnderContinuousLoad` + `TestCheckpointDeterministicInterleavedCommit` + `TestCI_ComplexityAndAllocationScalingGuards` + `TestMultiTenantSoakSmoke` CI degradation/liveness gates (`ckpts=5` across all 10 s soaks)
+  - [ ] **B6 — Zipfian 20K-Pointer Shard + Multi-Million-Item Elephants**: `19.8K` small/medium pointers + `1–6` elephant pointers containing `1M–5M` items (`~1.2 KiB` payloads, multi-GB `0x10` chains), verifying `< 1 ms` hot-pointer p99 noisy-neighbor isolation, `0x11` slab density, and bounded heap
   - [ ] **B7 — Midnight UTC Storm + 10K/s Cancel Torrent**: simultaneous `15K/s` ingest (`~1.2 KiB` payloads) + `5K/s` wheel promo + `10K/s` cancel tombstones + active drain during concurrent checkpoint/compaction on real NVMe-like latency
   - [ ] **B8 — Multi-Scanner Contended Lease Churn**: `16–64` concurrent scanners competing on bimodal batches (`p50=10`, `p99=443`) with `5K` active leases and constraint-parked/unparked pointers
 - [ ] **Stage 5: Cluster / PacificA-Raft Replication & RPC Layer (`pkg/statestore/cluster`)** *(see detailed blueprint below)*
@@ -180,12 +180,12 @@ mirrors `KVShard` for `ShardKindQueue` with zero changes to the PacificA protoco
      RPCs (blocking via `withClockTimeout` when idle; waking **1** waiting executor per ready
      pointer → zero polling, zero thundering herd, **0% partition contention**, 1 RTT instead of
      2).
-   - **Table-owned provisional hold (`ps.provisionalCount` → `ReadyEvent.AwaitingConfirm`)**: when
+   - **Table-owned provisional lease (`ps.provisionalCount` → `ReadyEvent.AwaitingConfirm`)**: when
      `ClaimWork` selects pointer `P` and commits `OpClaim` (`Provisional: true`) via WAL+ISR,
-     `queue.Table` tracks `ps.provisionalCount` and `ps.provisionalHoldUntilMS` atomically across
-     all lease lifecycle paths and emits `ReadyEvent{AwaitingConfirm: true, HoldUntilMS}` to
+     `queue.Table` tracks `ps.provisionalCount` and `ps.provisionalLeaseUntilMS` atomically across
+     all lease lifecycle paths and emits `ReadyEvent{AwaitingConfirm: true, ProvisionalLeaseUntilMS}` to
      `readyHub` (`ReadyEventObserver`), removing `P` from the ready pool with 0 extra WAL writes
-     and zero shadow provisional-hold maps in the dispatcher. During the `~5–10 ms` `constraintapi`
+     and zero shadow provisional-lease maps in the dispatcher. During the `~5–10 ms` `constraintapi`
      RTT, other executors calling `ClaimWork` immediately receive other pointers with zero wasted
      constraint calls:
      - **`ConfirmLease`** decrements `ps.provisionalCount` to 0 and emits
@@ -195,7 +195,7 @@ mirrors `KVShard` for `ShardKindQueue` with zero changes to the PacificA protoco
        early `CapacityReleaseNotifier → WakeGroup(L4)` (zero attempt burn).
      - **Executor crash / `Scavenge` / `MutateItemByID(Delete)` / `CancelGroup`**: `Table`
        decrements `ps.provisionalCount` atomically and emits `ReadyEvent{AwaitingConfirm: false}`
-       so provisional holds can never leak.
+       so provisional leases can never leak.
      - *(Deferred unless prod needs it: `ParkScope(L4)` for function-wide limits across thousands
        of tenant pointers.)*
    - `MsgQueueWatchReady` (coalesced cursor long-poll) remains available as an optional admin /
@@ -330,7 +330,7 @@ the wire by Stage 5's `cluster.Client`.
      `QueueItemExistsError{JobID, RunID: nil}`.
 
 4. **Stateless `ssqueue.Shard` & Clean Storage Boundary (`queue` vs. `kvstore`)**:
-   - **`ssqueue.Shard` holds zero per-item Go heap maps**: all live-item, lease, pointer, and
+   - **`ssqueue.Shard` has zero per-item Go heap maps**: all live-item, lease, pointer, and
      idempotency state lives authoritatively in `pkg/statestore/queue`. `LeaseID (ulid.ULID)`
      packs `(expiresAtMS [48b], slot [16b], leaseToken [64b])` so `ExtendLease`, `Dequeue`, and
      `Requeue` operate directly on `ItemIDHash` + `LeaseToken`; `Peek` / `PartitionPeek` /
@@ -343,7 +343,7 @@ the wire by Stage 5's `cluster.Client`.
      (updating `WallTimeMS` when rescheduled), `Attempt`, and `ScavengeCount`.
    - **Small primitives in `pkg/statestore/queue` (`store.go`)**:
      1. `ClaimWork` + `readyHub` (`ReadyEventObserver` consuming `Table`-owned `AwaitingConfirm` /
-        `HoldUntilMS` + 25/75 weighted priority selector).
+        `ProvisionalLeaseUntilMS` + 25/75 weighted priority selector).
      2. `SetScopePriority` + pre-stage deduplicated `EnqueueReq.PriorityHint`.
      3. `GetItem(itemIDHash)` (`inProg → HeadWindow → L0 → coldqueue.ReadAt(ColdLocHint)`).
      4. Non-destructive `PeekPointer` (`coldqueue.PeekFIFO`), `ListPointers(scope, level)`, and

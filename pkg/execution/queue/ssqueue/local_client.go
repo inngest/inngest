@@ -23,7 +23,7 @@ import (
 //   - a durable *stqueue.Shard backed by wal.WAL + coldqueue.ODirectFIFOWheelStore (dir != "").
 //
 // It owns an in-process readyHub (implementing stqueue.ReadyEventObserver) with
-// Table-driven provisional awaitingConfirm holds, out-of-band hierarchical scope
+// Table-driven provisional awaitingConfirm deferrals, out-of-band hierarchical scope
 // priorities, a 25% earliest-due / 75% scope-capped top-N weighted-priority
 // selector, a FIFO idle waiter queue, and background leader maintenance.
 type LocalBackend struct {
@@ -193,7 +193,7 @@ func (b *LocalBackend) maintenanceLoop() {
 			_, _ = b.table.PromoteDue(context.Background(), nowMS)
 			_, _ = b.table.UnparkExpired(context.Background(), nowMS)
 			_, _ = b.table.Scavenge(context.Background(), stqueue.ScavengeReq{MaxItems: 128})
-			b.hub.ReleaseExpiredHolds(nowMS)
+			b.hub.ReleaseExpiredDeferrals(nowMS)
 		}
 	}
 }
@@ -407,9 +407,9 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 				b.hub.ParkIfVersion(ptr, 0, snapVer)
 			} else {
 				// Sequential pointer busy with in-progress item or transient
-				// pendingClaims: hold briefly so ClaimWork never spins 100% CPU
+				// pendingClaims: defer briefly so ClaimWork never spins 100% CPU
 				// while waking immediately on Table ReadyEvents.
-				b.hub.MarkTransientHoldIfVersion(ptr, nowMS+10, snapVer)
+				b.hub.DeferTransientIfVersion(ptr, nowMS+10, snapVer)
 			}
 			if finalCheck {
 				return ClaimWorkResp{}, nil
@@ -499,7 +499,7 @@ func (b *LocalBackend) WakeGroup(ctx context.Context, req stqueue.WakeGroupReq) 
 func (b *LocalBackend) Scavenge(ctx context.Context, req stqueue.ScavengeReq) (stqueue.ScavengeResp, error) {
 	resp, err := b.table.Scavenge(ctx, req)
 	if err == nil && resp.ProvisionalRequeued > 0 {
-		b.hub.ReleaseExpiredHolds(b.clk.NowMS())
+		b.hub.ReleaseExpiredDeferrals(b.clk.NowMS())
 	}
 	return resp, err
 }
@@ -571,7 +571,7 @@ func (b *LocalBackend) Close() error {
 }
 
 // -----------------------------------------------------------------------------
-// readyHub: push-based pointer readiness, awaitingConfirm hold, hierarchical
+// readyHub: push-based pointer readiness, awaitingConfirm deferral, hierarchical
 // scopePriority, 25/75 weighted-priority selector, and FIFO waiter queue.
 // -----------------------------------------------------------------------------
 
@@ -587,7 +587,7 @@ type readyEntry struct {
 	confirmDeadlineMS int64
 	ver               uint64
 	heapIdx           int // index in owning l4ReadyGroup.ptrs (-1 if not in heap)
-	heldIdx           int // index in readyHub.heldHeap (-1 if not in heap)
+	deferredIdx       int // index in readyHub.deferredHeap (-1 if not in heap)
 }
 
 type readyMinHeap []*readyEntry
@@ -621,7 +621,7 @@ func (h *readyMinHeap) Pop() any {
 
 type l4ReadyGroup struct {
 	l4      [16]byte
-	ptrs    readyMinHeap // min-heap of unheld *readyEntry for this L4 scope
+	ptrs    readyMinHeap // min-heap of selectable *readyEntry for this L4 scope
 	minAtMS int64        // cached ptrs[0].minAtMS
 	heapIdx int          // index in readyHub.scopeHeap (-1 if not in heap)
 }
@@ -655,10 +655,10 @@ func (h *l4ScopeHeap) Pop() any {
 	return g
 }
 
-type heldEntryHeap []*readyEntry
+type deferredEntryHeap []*readyEntry
 
-func (h heldEntryHeap) Len() int { return len(h) }
-func (h heldEntryHeap) Less(i, j int) bool {
+func (h deferredEntryHeap) Len() int { return len(h) }
+func (h deferredEntryHeap) Less(i, j int) bool {
 	if h[i].confirmDeadlineMS != h[j].confirmDeadlineMS {
 		return h[i].confirmDeadlineMS < h[j].confirmDeadlineMS
 	}
@@ -670,22 +670,22 @@ func (h heldEntryHeap) Less(i, j int) bool {
 	}
 	return h[i].ptr.KeyHash < h[j].ptr.KeyHash
 }
-func (h heldEntryHeap) Swap(i, j int) {
+func (h deferredEntryHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
-	h[i].heldIdx = i
-	h[j].heldIdx = j
+	h[i].deferredIdx = i
+	h[j].deferredIdx = j
 }
-func (h *heldEntryHeap) Push(x any) {
+func (h *deferredEntryHeap) Push(x any) {
 	e := x.(*readyEntry)
-	e.heldIdx = len(*h)
+	e.deferredIdx = len(*h)
 	*h = append(*h, e)
 }
-func (h *heldEntryHeap) Pop() any {
+func (h *deferredEntryHeap) Pop() any {
 	old := *h
 	n := len(old)
 	e := old[n-1]
 	old[n-1] = nil
-	e.heldIdx = -1
+	e.deferredIdx = -1
 	*h = old[:n-1]
 	return e
 }
@@ -711,13 +711,13 @@ type readyHub struct {
 	topN     int
 	scopeCap int
 
-	ready       map[stqueue.PointerKey]*readyEntry
-	held        map[stqueue.PointerKey]*readyEntry
-	heldHeap    heldEntryHeap
-	groups      map[[16]byte]*l4ReadyGroup
-	scopeHeap   l4ScopeHeap
-	unheldCount int
-	waiters     []*readyWaiter
+	ready           map[stqueue.PointerKey]*readyEntry
+	deferred        map[stqueue.PointerKey]*readyEntry
+	deferredHeap    deferredEntryHeap
+	groups          map[[16]byte]*l4ReadyGroup
+	scopeHeap       l4ScopeHeap
+	selectableCount int
+	waiters         []*readyWaiter
 
 	// Reusable scratch buffers for zero-alloc SelectNext (guarded by mu).
 	selectPoppedGroups []*l4ReadyGroup
@@ -747,7 +747,7 @@ func newReadyHub(topN, scopeCap int) *readyHub {
 		topN:               topN,
 		scopeCap:           scopeCap,
 		ready:              make(map[stqueue.PointerKey]*readyEntry),
-		held:               make(map[stqueue.PointerKey]*readyEntry),
+		deferred:           make(map[stqueue.PointerKey]*readyEntry),
 		groups:             make(map[[16]byte]*l4ReadyGroup),
 		selectPoppedGroups: make([]*l4ReadyGroup, 0, topN),
 		selectCandidates:   make([]scopeCandidate, 0, topN),
@@ -756,9 +756,9 @@ func newReadyHub(topN, scopeCap int) *readyHub {
 	}
 }
 
-func (h *readyHub) pushUnheldLocked(e *readyEntry) {
+func (h *readyHub) pushSelectableLocked(e *readyEntry) {
 	if e.heapIdx >= 0 {
-		h.fixUnheldLocked(e)
+		h.fixSelectableLocked(e)
 		return
 	}
 	l4 := e.ptr.Scope.L4
@@ -772,18 +772,18 @@ func (h *readyHub) pushUnheldLocked(e *readyEntry) {
 		h.groups[l4] = g
 		heap.Push(&g.ptrs, e)
 		heap.Push(&h.scopeHeap, g)
-		h.unheldCount++
+		h.selectableCount++
 		return
 	}
 	heap.Push(&g.ptrs, e)
-	h.unheldCount++
+	h.selectableCount++
 	if newMin := g.ptrs[0].minAtMS; newMin != g.minAtMS {
 		g.minAtMS = newMin
 		heap.Fix(&h.scopeHeap, g.heapIdx)
 	}
 }
 
-func (h *readyHub) fixUnheldLocked(e *readyEntry) {
+func (h *readyHub) fixSelectableLocked(e *readyEntry) {
 	if e.heapIdx < 0 {
 		return
 	}
@@ -798,7 +798,7 @@ func (h *readyHub) fixUnheldLocked(e *readyEntry) {
 	}
 }
 
-func (h *readyHub) removeUnheldLocked(e *readyEntry) {
+func (h *readyHub) removeSelectableLocked(e *readyEntry) {
 	if e.heapIdx < 0 {
 		return
 	}
@@ -808,7 +808,7 @@ func (h *readyHub) removeUnheldLocked(e *readyEntry) {
 		return
 	}
 	heap.Remove(&g.ptrs, e.heapIdx)
-	h.unheldCount--
+	h.selectableCount--
 	if len(g.ptrs) == 0 {
 		if g.heapIdx >= 0 {
 			heap.Remove(&h.scopeHeap, g.heapIdx)
@@ -822,61 +822,61 @@ func (h *readyHub) removeUnheldLocked(e *readyEntry) {
 	}
 }
 
-func (h *readyHub) addOrUpdateHeldLocked(e *readyEntry) {
-	if existing, ok := h.held[e.ptr]; ok && existing != e {
-		if existing.heldIdx >= 0 {
-			heap.Remove(&h.heldHeap, existing.heldIdx)
+func (h *readyHub) addOrUpdateDeferredLocked(e *readyEntry) {
+	if existing, ok := h.deferred[e.ptr]; ok && existing != e {
+		if existing.deferredIdx >= 0 {
+			heap.Remove(&h.deferredHeap, existing.deferredIdx)
 		}
 	}
-	h.held[e.ptr] = e
-	if e.heldIdx >= 0 {
-		heap.Fix(&h.heldHeap, e.heldIdx)
+	h.deferred[e.ptr] = e
+	if e.deferredIdx >= 0 {
+		heap.Fix(&h.deferredHeap, e.deferredIdx)
 	} else {
-		heap.Push(&h.heldHeap, e)
+		heap.Push(&h.deferredHeap, e)
 	}
 }
 
-func (h *readyHub) removeHeldLocked(e *readyEntry) {
+func (h *readyHub) removeDeferredLocked(e *readyEntry) {
 	if e == nil {
 		return
 	}
-	if cur, ok := h.held[e.ptr]; ok && cur == e {
-		delete(h.held, e.ptr)
+	if cur, ok := h.deferred[e.ptr]; ok && cur == e {
+		delete(h.deferred, e.ptr)
 	}
-	if e.heldIdx >= 0 {
-		heap.Remove(&h.heldHeap, e.heldIdx)
+	if e.deferredIdx >= 0 {
+		heap.Remove(&h.deferredHeap, e.deferredIdx)
 	}
 }
 
-func (h *readyHub) removeHeldByPtrLocked(ptr stqueue.PointerKey) {
-	if existing, ok := h.held[ptr]; ok {
-		h.removeHeldLocked(existing)
+func (h *readyHub) removeDeferredByPtrLocked(ptr stqueue.PointerKey) {
+	if existing, ok := h.deferred[ptr]; ok {
+		h.removeDeferredLocked(existing)
 	}
 }
 
 // VerifyInvariants checks internal consistency of readyHub's two-level scope
-// heap and held-entry min-heap. Intended for white-box tests and diagnostics.
+// heap and deferred-entry min-heap. Intended for white-box tests and diagnostics.
 func (h *readyHub) VerifyInvariants() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if len(h.held) != len(h.heldHeap) {
-		return fmt.Errorf("readyHub: held map len (%d) != heldHeap len (%d)", len(h.held), len(h.heldHeap))
+	if len(h.deferred) != len(h.deferredHeap) {
+		return fmt.Errorf("readyHub: deferred map len (%d) != deferredHeap len (%d)", len(h.deferred), len(h.deferredHeap))
 	}
-	for i, e := range h.heldHeap {
-		if e.heldIdx != i {
-			return fmt.Errorf("readyHub: heldHeap[%d].heldIdx = %d", i, e.heldIdx)
+	for i, e := range h.deferredHeap {
+		if e.deferredIdx != i {
+			return fmt.Errorf("readyHub: deferredHeap[%d].deferredIdx = %d", i, e.deferredIdx)
 		}
-		if cur, ok := h.held[e.ptr]; !ok || cur != e {
-			return fmt.Errorf("readyHub: heldHeap[%d] not in held map", i)
+		if cur, ok := h.deferred[e.ptr]; !ok || cur != e {
+			return fmt.Errorf("readyHub: deferredHeap[%d] not in deferred map", i)
 		}
 		if e.heapIdx >= 0 {
-			return fmt.Errorf("readyHub: held entry also has heapIdx=%d", e.heapIdx)
+			return fmt.Errorf("readyHub: deferred entry also has heapIdx=%d", e.heapIdx)
 		}
 		if i > 0 {
 			parent := (i - 1) / 2
-			if h.heldHeap.Less(i, parent) {
-				return fmt.Errorf("readyHub: heldHeap order violated at %d < parent %d", i, parent)
+			if h.deferredHeap.Less(i, parent) {
+				return fmt.Errorf("readyHub: deferredHeap order violated at %d < parent %d", i, parent)
 			}
 		}
 	}
@@ -884,7 +884,7 @@ func (h *readyHub) VerifyInvariants() error {
 	if len(h.groups) != len(h.scopeHeap) {
 		return fmt.Errorf("readyHub: groups len (%d) != scopeHeap len (%d)", len(h.groups), len(h.scopeHeap))
 	}
-	totalUnheld := 0
+	totalSelectable := 0
 	for i, g := range h.scopeHeap {
 		if g.heapIdx != i {
 			return fmt.Errorf("readyHub: scopeHeap[%d].heapIdx = %d", i, g.heapIdx)
@@ -908,8 +908,8 @@ func (h *readyHub) VerifyInvariants() error {
 			if e.heapIdx != j {
 				return fmt.Errorf("readyHub: group ptrs[%d].heapIdx = %d", j, e.heapIdx)
 			}
-			if e.heldIdx >= 0 {
-				return fmt.Errorf("readyHub: unheld entry has heldIdx=%d", e.heldIdx)
+			if e.deferredIdx >= 0 {
+				return fmt.Errorf("readyHub: selectable entry has deferredIdx=%d", e.deferredIdx)
 			}
 			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
 				return fmt.Errorf("readyHub: group ptrs[%d] not in ready map", j)
@@ -921,13 +921,13 @@ func (h *readyHub) VerifyInvariants() error {
 				}
 			}
 		}
-		totalUnheld += len(g.ptrs)
+		totalSelectable += len(g.ptrs)
 	}
-	if totalUnheld != h.unheldCount {
-		return fmt.Errorf("readyHub: unheldCount (%d) != sum(group.ptrs) (%d)", h.unheldCount, totalUnheld)
+	if totalSelectable != h.selectableCount {
+		return fmt.Errorf("readyHub: selectableCount (%d) != sum(group.ptrs) (%d)", h.selectableCount, totalSelectable)
 	}
-	if totalUnheld+len(h.held) != len(h.ready) {
-		return fmt.Errorf("readyHub: unheld (%d) + held (%d) != ready (%d)", totalUnheld, len(h.held), len(h.ready))
+	if totalSelectable+len(h.deferred) != len(h.ready) {
+		return fmt.Errorf("readyHub: selectable (%d) + deferred (%d) != ready (%d)", totalSelectable, len(h.deferred), len(h.ready))
 	}
 	return nil
 }
@@ -942,7 +942,7 @@ func (h *readyHub) SetPriorityResolver(fn func(stqueue.PointerKey) uint16) {
 
 // SyncReady replaces the ready set with the authoritative snapshot returned by
 // Table.ReadyPointers() (used on startup / crash recovery), honoring
-// Table-owned AwaitingConfirm provisional holds.
+// Table-owned AwaitingConfirm provisional leases.
 func (h *readyHub) SyncReady(events []stqueue.ReadyEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -950,13 +950,13 @@ func (h *readyHub) SyncReady(events []stqueue.ReadyEvent) {
 		return
 	}
 	clear(h.ready)
-	clear(h.held)
+	clear(h.deferred)
 	clear(h.groups)
 	clear(h.scopeHeap)
 	h.scopeHeap = h.scopeHeap[:0]
-	clear(h.heldHeap)
-	h.heldHeap = h.heldHeap[:0]
-	h.unheldCount = 0
+	clear(h.deferredHeap)
+	h.deferredHeap = h.deferredHeap[:0]
+	h.selectableCount = 0
 
 	for _, ev := range events {
 		if ev.Kind != stqueue.ReadyEventReady {
@@ -974,23 +974,23 @@ func (h *readyHub) SyncReady(events []stqueue.ReadyEvent) {
 			count:             ev.Count,
 			priority:          prio,
 			awaitingConfirm:   ev.AwaitingConfirm,
-			confirmDeadlineMS: ev.HoldUntilMS,
+			confirmDeadlineMS: ev.ProvisionalLeaseUntilMS,
 			ver:               h.nextVer,
 			heapIdx:           -1,
-			heldIdx:           -1,
+			deferredIdx:       -1,
 		}
 		h.ready[ev.Pointer] = e
 		if ev.AwaitingConfirm {
-			h.addOrUpdateHeldLocked(e)
+			h.addOrUpdateDeferredLocked(e)
 			continue
 		}
-		h.pushUnheldLocked(e)
+		h.pushSelectableLocked(e)
 		h.wakeOneLocked()
 	}
 }
 
 // OnReadyEvent implements stqueue.ReadyEventObserver, applying Table-owned
-// readiness transitions and authoritative AwaitingConfirm / HoldUntilMS state.
+// readiness transitions and authoritative AwaitingConfirm / ProvisionalLeaseUntilMS state.
 func (h *readyHub) OnReadyEvent(ev stqueue.ReadyEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1008,14 +1008,14 @@ func (h *readyHub) OnReadyEvent(ev stqueue.ReadyEvent) {
 		e, ok := h.ready[ev.Pointer]
 		if !ok {
 			e = &readyEntry{
-				ptr:       ev.Pointer,
-				routeHash: ev.Pointer.RouteHash(),
-				minAtMS:   ev.MinAtMS,
-				count:     ev.Count,
-				priority:  prio,
-				ver:       h.nextVer,
-				heapIdx:   -1,
-				heldIdx:   -1,
+				ptr:         ev.Pointer,
+				routeHash:   ev.Pointer.RouteHash(),
+				minAtMS:     ev.MinAtMS,
+				count:       ev.Count,
+				priority:    prio,
+				ver:         h.nextVer,
+				heapIdx:     -1,
+				deferredIdx: -1,
 			}
 			h.ready[ev.Pointer] = e
 		} else {
@@ -1027,28 +1027,28 @@ func (h *readyHub) OnReadyEvent(ev stqueue.ReadyEvent) {
 
 		if ev.AwaitingConfirm {
 			e.awaitingConfirm = true
-			e.confirmDeadlineMS = ev.HoldUntilMS
-			h.removeUnheldLocked(e)
-			h.addOrUpdateHeldLocked(e)
+			e.confirmDeadlineMS = ev.ProvisionalLeaseUntilMS
+			h.removeSelectableLocked(e)
+			h.addOrUpdateDeferredLocked(e)
 			return
 		}
 
-		h.removeHeldByPtrLocked(ev.Pointer)
+		h.removeDeferredByPtrLocked(ev.Pointer)
 		e.awaitingConfirm = false
 		e.confirmDeadlineMS = 0
 		if e.heapIdx >= 0 {
-			h.fixUnheldLocked(e)
+			h.fixSelectableLocked(e)
 		} else {
-			h.pushUnheldLocked(e)
+			h.pushSelectableLocked(e)
 		}
 		h.wakeOneLocked()
 
 	case stqueue.ReadyEventEmpty, stqueue.ReadyEventParked:
 		if e, ok := h.ready[ev.Pointer]; ok {
-			h.removeUnheldLocked(e)
+			h.removeSelectableLocked(e)
 			delete(h.ready, ev.Pointer)
 		}
-		h.removeHeldByPtrLocked(ev.Pointer)
+		h.removeDeferredByPtrLocked(ev.Pointer)
 	}
 }
 
@@ -1063,23 +1063,23 @@ func (h *readyHub) OnPointerReady(ptr stqueue.PointerKey, minAtMS int64, count i
 	e, ok := h.ready[ptr]
 	if !ok {
 		e = &readyEntry{
-			ptr:       ptr,
-			routeHash: ptr.RouteHash(),
-			minAtMS:   minAtMS,
-			count:     count,
-			ver:       h.nextVer,
-			heapIdx:   -1,
-			heldIdx:   -1,
+			ptr:         ptr,
+			routeHash:   ptr.RouteHash(),
+			minAtMS:     minAtMS,
+			count:       count,
+			ver:         h.nextVer,
+			heapIdx:     -1,
+			deferredIdx: -1,
 		}
-		if held, isHeld := h.held[ptr]; isHeld {
-			e.awaitingConfirm = held.awaitingConfirm
-			e.confirmDeadlineMS = held.confirmDeadlineMS
-			h.addOrUpdateHeldLocked(e)
+		if deferred, isDeferred := h.deferred[ptr]; isDeferred {
+			e.awaitingConfirm = deferred.awaitingConfirm
+			e.confirmDeadlineMS = deferred.confirmDeadlineMS
+			h.addOrUpdateDeferredLocked(e)
 			h.ready[ptr] = e
 			return
 		}
 		h.ready[ptr] = e
-		h.pushUnheldLocked(e)
+		h.pushSelectableLocked(e)
 		h.wakeOneLocked()
 		return
 	}
@@ -1087,11 +1087,11 @@ func (h *readyHub) OnPointerReady(ptr stqueue.PointerKey, minAtMS int64, count i
 	e.minAtMS = minAtMS
 	e.count = count
 	e.ver = h.nextVer
-	if _, isHeld := h.held[ptr]; !isHeld {
+	if _, isDeferred := h.deferred[ptr]; !isDeferred {
 		if e.heapIdx >= 0 {
-			h.fixUnheldLocked(e)
+			h.fixSelectableLocked(e)
 		} else {
-			h.pushUnheldLocked(e)
+			h.pushSelectableLocked(e)
 		}
 		h.wakeOneLocked()
 	}
@@ -1101,20 +1101,20 @@ func (h *readyHub) OnPointerEmpty(ptr stqueue.PointerKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.ready[ptr]; ok {
-		h.removeUnheldLocked(e)
+		h.removeSelectableLocked(e)
 		delete(h.ready, ptr)
 	}
-	h.removeHeldByPtrLocked(ptr)
+	h.removeDeferredByPtrLocked(ptr)
 }
 
 func (h *readyHub) OnPointerParked(ptr stqueue.PointerKey, _ int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.ready[ptr]; ok {
-		h.removeUnheldLocked(e)
+		h.removeSelectableLocked(e)
 		delete(h.ready, ptr)
 	}
-	h.removeHeldByPtrLocked(ptr)
+	h.removeDeferredByPtrLocked(ptr)
 }
 
 // EvictIfVersion removes ptr from the ready set only if its current version
@@ -1127,9 +1127,9 @@ func (h *readyHub) EvictIfVersion(ptr stqueue.PointerKey, snapVer uint64) bool {
 	if !ok || e.ver != snapVer {
 		return false
 	}
-	h.removeUnheldLocked(e)
+	h.removeSelectableLocked(e)
 	delete(h.ready, ptr)
-	h.removeHeldByPtrLocked(ptr)
+	h.removeDeferredByPtrLocked(ptr)
 	return true
 }
 
@@ -1153,96 +1153,96 @@ func (h *readyHub) UpdateMinAtIfVersion(ptr stqueue.PointerKey, minAtMS int64, c
 	}
 	e.minAtMS = minAtMS
 	e.count = count
-	if _, isHeld := h.held[ptr]; !isHeld {
+	if _, isDeferred := h.deferred[ptr]; !isDeferred {
 		if e.heapIdx >= 0 {
-			h.fixUnheldLocked(e)
+			h.fixSelectableLocked(e)
 		} else {
-			h.pushUnheldLocked(e)
+			h.pushSelectableLocked(e)
 		}
 		h.wakeOneLocked()
 	}
 	return true
 }
 
-// MarkTransientHoldIfVersion places a brief transient hold on ptr only if its
+// DeferTransientIfVersion places a brief transient deferral on ptr only if its
 // current version still equals snapVer.
-func (h *readyHub) MarkTransientHoldIfVersion(ptr stqueue.PointerKey, deadlineMS int64, snapVer uint64) bool {
+func (h *readyHub) DeferTransientIfVersion(ptr stqueue.PointerKey, deadlineMS int64, snapVer uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e, ok := h.ready[ptr]
 	if !ok || e.ver != snapVer {
 		return false
 	}
-	if existing, isHeld := h.held[ptr]; isHeld && existing.awaitingConfirm {
+	if existing, isDeferred := h.deferred[ptr]; isDeferred && existing.awaitingConfirm {
 		if deadlineMS > existing.confirmDeadlineMS {
 			existing.confirmDeadlineMS = deadlineMS
-			h.addOrUpdateHeldLocked(existing)
+			h.addOrUpdateDeferredLocked(existing)
 		}
 		return true
 	}
 	e.confirmDeadlineMS = deadlineMS
-	h.removeUnheldLocked(e)
-	h.addOrUpdateHeldLocked(e)
+	h.removeSelectableLocked(e)
+	h.addOrUpdateDeferredLocked(e)
 	return true
 }
 
-// MarkTransientHold briefly holds ptr out of the ready selection heap without
+// DeferTransient briefly keeps ptr out of the ready selection heap without
 // marking it as awaitingConfirm so ClaimWork never spins on a temporarily
 // unclaimable pointer (e.g. sequential-busy or concurrent pendingClaims).
-func (h *readyHub) MarkTransientHold(ptr stqueue.PointerKey, deadlineMS int64) {
+func (h *readyHub) DeferTransient(ptr stqueue.PointerKey, deadlineMS int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e, ok := h.ready[ptr]
 	if !ok {
 		return
 	}
-	if existing, isHeld := h.held[ptr]; isHeld && existing.awaitingConfirm {
+	if existing, isDeferred := h.deferred[ptr]; isDeferred && existing.awaitingConfirm {
 		if deadlineMS > existing.confirmDeadlineMS {
 			existing.confirmDeadlineMS = deadlineMS
-			h.addOrUpdateHeldLocked(existing)
+			h.addOrUpdateDeferredLocked(existing)
 		}
 		return
 	}
 	e.confirmDeadlineMS = deadlineMS
-	h.removeUnheldLocked(e)
-	h.addOrUpdateHeldLocked(e)
+	h.removeSelectableLocked(e)
+	h.addOrUpdateDeferredLocked(e)
 }
 
-// ReleaseExpiredHolds releases any awaitingConfirm holds whose provisional
+// ReleaseExpiredDeferrals releases any awaitingConfirm deferrals whose provisional
 // deadline has passed and wakes a waiting worker for each released pointer.
-func (h *readyHub) ReleaseExpiredHolds(nowMS int64) {
+func (h *readyHub) ReleaseExpiredDeferrals(nowMS int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	before := h.unheldCount
-	h.releaseExpiredHoldsLocked(nowMS)
-	for i := before; i < h.unheldCount; i++ {
+	before := h.selectableCount
+	h.releaseExpiredDeferralsLocked(nowMS)
+	for i := before; i < h.selectableCount; i++ {
 		h.wakeOneLocked()
 	}
 }
 
-func (h *readyHub) releaseExpiredHoldsLocked(nowMS int64) int64 {
-	for len(h.heldHeap) > 0 && h.heldHeap[0].confirmDeadlineMS <= nowMS {
-		e := heap.Pop(&h.heldHeap).(*readyEntry)
-		delete(h.held, e.ptr)
+func (h *readyHub) releaseExpiredDeferralsLocked(nowMS int64) int64 {
+	for len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
+		e := heap.Pop(&h.deferredHeap).(*readyEntry)
+		delete(h.deferred, e.ptr)
 		e.awaitingConfirm = false
 		e.confirmDeadlineMS = 0
 		if cur, stillReady := h.ready[e.ptr]; stillReady && cur == e && e.heapIdx < 0 {
 			h.nextVer++
 			e.ver = h.nextVer
-			h.pushUnheldLocked(e)
+			h.pushSelectableLocked(e)
 		}
 	}
-	if len(h.heldHeap) > 0 {
-		return h.heldHeap[0].confirmDeadlineMS
+	if len(h.deferredHeap) > 0 {
+		return h.deferredHeap[0].confirmDeadlineMS
 	}
 	return 0
 }
 
-// IsAwaitingConfirm reports whether ptr is currently held in awaitingConfirm.
+// IsAwaitingConfirm reports whether ptr is currently deferred in awaitingConfirm.
 func (h *readyHub) IsAwaitingConfirm(ptr stqueue.PointerKey) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	e, ok := h.held[ptr]
+	e, ok := h.deferred[ptr]
 	return ok && e.awaitingConfirm
 }
 
@@ -1285,7 +1285,7 @@ func (h *readyHub) SelectNext(nowMS, lookaheadMS int64) (stqueue.PointerKey, uin
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	earliestHoldMS := h.releaseExpiredHoldsLocked(nowMS)
+	earliestDeferralMS := h.releaseExpiredDeferralsLocked(nowMS)
 	cutoffMS := nowMS + lookaheadMS
 
 	if len(h.scopeHeap) == 0 || h.scopeHeap[0].minAtMS > cutoffMS {
@@ -1293,8 +1293,8 @@ func (h *readyHub) SelectNext(nowMS, lookaheadMS int64) (stqueue.PointerKey, uin
 		if len(h.scopeHeap) > 0 {
 			nextWakeMS = h.scopeHeap[0].minAtMS - lookaheadMS
 		}
-		if earliestHoldMS > 0 && (nextWakeMS == 0 || earliestHoldMS < nextWakeMS) {
-			nextWakeMS = earliestHoldMS
+		if earliestDeferralMS > 0 && (nextWakeMS == 0 || earliestDeferralMS < nextWakeMS) {
+			nextWakeMS = earliestDeferralMS
 		}
 		return stqueue.PointerKey{}, 0, nextWakeMS, 0, false
 	}
@@ -1411,7 +1411,7 @@ func (h *readyHub) SelectNext(nowMS, lookaheadMS int64) (stqueue.PointerKey, uin
 	return chosen.entry.ptr, chosen.weight, 0, chosen.entry.ver, true
 }
 
-// HasDueWork reports whether readyHub currently has at least one unheld
+// HasDueWork reports whether readyHub currently has at least one selectable
 // pointer due within lookaheadMS at nowMS.
 func (h *readyHub) HasDueWork(nowMS, lookaheadMS int64) bool {
 	h.mu.Lock()

@@ -199,7 +199,7 @@ func (b *bucketTopK) TopK(n int) []TopKeyEntry {
 	return cp
 }
 
-// bucketStatsSketch holds per-bucket HLL + Space-Saving Top-K and is ONLY
+// bucketStatsSketch contains per-bucket HLL + Space-Saving Top-K and is ONLY
 // allocated lazily on pointerState once a 2nd distinct rawKeyHash arrives.
 type bucketStatsSketch struct {
 	hll           bucketHLL
@@ -209,7 +209,7 @@ type bucketStatsSketch struct {
 
 // observeRawKeyLocked records a raw key hash & optional sample on ps.
 // Single-key buckets allocate zero sketch structs (ps.sketch remains nil).
-// Caller holds st.mu.
+// Caller locks st.mu.
 func (ps *pointerState) observeRawKeyLocked(rawKeyHash uint64, keySample []byte) {
 	if rawKeyHash == 0 {
 		return
@@ -249,7 +249,7 @@ func (ps *pointerState) observeRawKeyLocked(rawKeyHash uint64, keySample []byte)
 
 // totalObservedLocked returns the exact total number of raw-key observations
 // recorded on ps (consistent denominator for TopKeys share calculations).
-// Caller holds st.mu.
+// Caller locks st.mu.
 func (ps *pointerState) totalObservedLocked() uint64 {
 	if ps.sketch != nil {
 		return ps.sketch.totalObserved
@@ -258,7 +258,7 @@ func (ps *pointerState) totalObservedLocked() uint64 {
 }
 
 // recordAckLocked updates per-bucket execution time EWMA and rolling 30s
-// completion-rate sliding windows. Caller holds st.mu.
+// completion-rate sliding windows. Caller locks st.mu.
 func (ps *pointerState) recordAckLocked(nowMS int64, execMS int64) {
 	if execMS < 0 {
 		execMS = 0
@@ -294,7 +294,7 @@ func (ps *pointerState) recordAckLocked(nowMS int64, execMS int64) {
 }
 
 // estCardinalityLocked returns the estimated distinct raw-key cardinality in ps.
-// Caller holds st.mu.
+// Caller locks st.mu.
 func (ps *pointerState) estCardinalityLocked() float64 {
 	if ps.sketch != nil {
 		return ps.sketch.hll.Estimate()
@@ -306,7 +306,7 @@ func (ps *pointerState) estCardinalityLocked() float64 {
 }
 
 // topKeysLocked returns up to maxN colliding raw keys tracked for ps.
-// Caller holds st.mu.
+// Caller locks st.mu.
 func (ps *pointerState) topKeysLocked(maxN int) []TopKeyEntry {
 	if maxN <= 0 {
 		return nil
@@ -328,7 +328,7 @@ func (ps *pointerState) topKeysLocked(maxN int) []TopKeyEntry {
 
 // completionRateLocked computes the smooth per-second completion rate over the
 // rolling 30s+30s sliding window, decaying smoothly to 0 after 60s without
-// completions. Caller holds st.mu.
+// completions. Caller locks st.mu.
 func (ps *pointerState) completionRateLocked(nowMS int64) float64 {
 	if ps.ackWinCur == 0 && ps.ackWinPrev == 0 {
 		return 0
@@ -372,7 +372,7 @@ func (ps *pointerState) completionRateLocked(nowMS int64) float64 {
 
 // computeBurndownLocked estimates seconds required to drain ps's current backlog
 // using bucket-level rate/exec time first and falling back to function-level
-// rolling telemetry. Caller holds st.mu.
+// rolling telemetry. Caller locks st.mu.
 func (ps *pointerState) computeBurndownLocked(nowMS int64, funcMeanExecMS float64, funcCompletionRate float64) (burndownSec float64, known bool, source string) {
 	depth := ps.backlog()
 	if depth <= 0 {
@@ -396,7 +396,7 @@ func (ps *pointerState) computeBurndownLocked(nowMS int64, funcMeanExecMS float6
 }
 
 // bucketRankingEntryLocked builds a BucketRankingEntry snapshot for ps.
-// Caller holds st.mu.
+// Caller locks st.mu.
 func (ps *pointerState) bucketRankingEntryLocked(nowMS int64, funcMeanExecMS float64, funcCompletionRate float64, topKeysCap int) BucketRankingEntry {
 	var nextAtMS int64
 	if minAt, ok := ps.minHotOrColdAtMS(); ok {

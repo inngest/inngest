@@ -71,21 +71,21 @@ type ckptColdRef struct {
 }
 
 type ckptSnapshot struct {
-	NextLeaseToken   uint64
-	TombEpochSeq     uint64
-	GroupTombs       []GroupTombstone
-	ItemTombs        []U64Tombstone
-	PointerTombs     []U64Tombstone
-	BulkRules        []BulkCancelRule
-	Pointers         []ckptPointerMeta
-	HeadItems        []ckptHotItem
-	L0Items          []ckptHotItem
-	InProgItems      []ckptInProgItem
-	ColdRefs         []ckptColdRef
-	SeenMaxSec       uint32
-	SeenEntries      []seenRingEntry
-	ScopePriorities  []ckptScopePriority
-	PausedScopes     []ckptPausedScope
+	NextLeaseToken  uint64
+	TombEpochSeq    uint64
+	GroupTombs      []GroupTombstone
+	ItemTombs       []U64Tombstone
+	PointerTombs    []U64Tombstone
+	BulkRules       []BulkCancelRule
+	Pointers        []ckptPointerMeta
+	HeadItems       []ckptHotItem
+	L0Items         []ckptHotItem
+	InProgItems     []ckptInProgItem
+	ColdRefs        []ckptColdRef
+	SeenMaxSec      uint32
+	SeenEntries     []seenRingEntry
+	ScopePriorities []ckptScopePriority
+	PausedScopes    []ckptPausedScope
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -770,7 +770,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 }
 
 // collectColdRefsLocked snapshots all cold JobRefs from GroupJobTracker.
-// Caller holds trackerMu.
+// Caller locks trackerMu.
 func (g *groupJobTracker) collectColdRefsLocked() []ckptColdRef {
 	var out []ckptColdRef
 	for i := 0; i < g.tbl.slots; i++ {

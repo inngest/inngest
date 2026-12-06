@@ -231,3 +231,168 @@ func TestScavengeDropLimitSurvivesCrashReplay(t *testing.T) {
 		t.Fatalf("after replay re-enqueue of dropped ID err=%v, want ErrIdempotentDuplicate", err)
 	}
 }
+
+// ============================================================================
+// 1. First-class Attempt metadata on Enqueue & Requeue (WAL + Checkpoint)
+// ============================================================================
+
+func TestAttemptFirstClassMetadata_EnqueueRequeueReplayAndCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(9001))
+	coldFS := sim.NewSimFS(sim.NewRand(9002))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	openShard := func() (*Shard, *wal.WAL, *coldqueue.ODirectFIFOWheelStore) {
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		cq, err := coldqueue.Open(coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+		})
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:     1,
+			VShard:      1,
+			WAL:         w,
+			Cold:        cq,
+			Clock:       clk,
+			AutoPersist: true,
+		})
+		if err != nil {
+			t.Fatalf("OpenShard: %v", err)
+		}
+		return sh, w, cq
+	}
+
+	sh1, w1, cq1 := openShard()
+	ptr := makeScopedPtr(1, 2, 3, 4, 10, 100)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+
+	// 1. Enqueue with explicit Attempt=4.
+	enq, err := sh1.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("item-attempt"),
+		GroupID: gid,
+		AtMS:    clk.NowMS(),
+		Attempt: 4,
+		Payload: []byte("v1"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	// Claim and verify Attempt==4.
+	clm, err := sh1.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 10_000})
+	if err != nil || len(clm.Items) != 1 {
+		t.Fatalf("ClaimBatch: len=%d err=%v", len(clm.Items), err)
+	}
+	if clm.Items[0].Attempt != 4 {
+		t.Fatalf("claimed Attempt = %d, want 4", clm.Items[0].Attempt)
+	}
+
+	// 2. Requeue with Attempt == nil (backward-compatible default increment: 4 -> 5).
+	if err := sh1.Table().Requeue(ctx, RequeueReq{
+		ItemIDHash: enq.ItemIDHash,
+		LeaseToken: clm.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+	}); err != nil {
+		t.Fatalf("Requeue(nil Attempt): %v", err)
+	}
+	clm2, err := sh1.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 10_000})
+	if err != nil || len(clm2.Items) != 1 {
+		t.Fatalf("ClaimBatch 2: len=%d err=%v", len(clm2.Items), err)
+	}
+	if clm2.Items[0].Attempt != 5 {
+		t.Fatalf("claimed Attempt after nil Requeue = %d, want 5", clm2.Items[0].Attempt)
+	}
+
+	// 3. Requeue with explicit Attempt = 9 (and ReplacePayload).
+	explicit9 := uint32(9)
+	if err := sh1.Table().Requeue(ctx, RequeueReq{
+		ItemIDHash:     enq.ItemIDHash,
+		LeaseToken:     clm2.Items[0].LeaseToken,
+		NewAtMS:        clk.NowMS(),
+		Attempt:        &explicit9,
+		ReplacePayload: true,
+		Payload:        []byte("v2"),
+	}); err != nil {
+		t.Fatalf("Requeue(Attempt=9): %v", err)
+	}
+
+	// 4. Also enqueue a second item with Attempt=2, checkpoint, then reopen and verify WAL + checkpoint recovery.
+	if _, err := sh1.FlushAndCheckpoint(ctx); err != nil {
+		t.Fatalf("FlushAndCheckpoint: %v", err)
+	}
+	if _, err := sh1.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("item-attempt-wal"),
+		GroupID: gid,
+		AtMS:    clk.NowMS() + 10,
+		Attempt: 2,
+		Payload: []byte("w1"),
+	}); err != nil {
+		t.Fatalf("Enqueue wal item: %v", err)
+	}
+
+	_ = sh1.Close()
+	_ = cq1.Close()
+	_ = w1.Close()
+
+	sh2, w2, cq2 := openShard()
+	defer func() {
+		_ = sh2.Close()
+		_ = cq2.Close()
+		_ = w2.Close()
+	}()
+
+	clk.Advance(20 * time.Millisecond)
+	got, err := sh2.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 10_000})
+	if err != nil || len(got.Items) != 2 {
+		t.Fatalf("ClaimBatch after reopen: len=%d err=%v", len(got.Items), err)
+	}
+	if string(got.Items[0].ItemID) != "item-attempt" || got.Items[0].Attempt != 9 || string(got.Items[0].Payload) != "v2" {
+		t.Fatalf("item 0 after reopen: id=%q attempt=%d payload=%q, want item-attempt/9/v2",
+			got.Items[0].ItemID, got.Items[0].Attempt, got.Items[0].Payload)
+	}
+	if string(got.Items[1].ItemID) != "item-attempt-wal" || got.Items[1].Attempt != 2 {
+		t.Fatalf("item 1 after reopen: id=%q attempt=%d, want item-attempt-wal/2",
+			got.Items[1].ItemID, got.Items[1].Attempt)
+	}
+
+	// 5. Explicit Attempt=0 on provisional lease requeue sets Attempt=0.
+	clmProv, err := sh2.Table().Enqueue(ctx, EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("item-prov-attempt"),
+		GroupID: gid,
+		AtMS:    clk.NowMS(),
+		Attempt: 3,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue prov: %v", err)
+	}
+	cp, err := sh2.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5_000, Provisional: true})
+	if err != nil || len(cp.Items) != 1 {
+		t.Fatalf("ClaimBatch prov: len=%d err=%v", len(cp.Items), err)
+	}
+	zero := uint32(0)
+	if err := sh2.Table().Requeue(ctx, RequeueReq{
+		ItemIDHash: clmProv.ItemIDHash,
+		LeaseToken: cp.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		Attempt:    &zero,
+	}); err != nil {
+		t.Fatalf("Requeue prov Attempt=0: %v", err)
+	}
+	cp2, err := sh2.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5_000})
+	if err != nil || len(cp2.Items) != 1 || cp2.Items[0].Attempt != 0 {
+		t.Fatalf("after explicit Attempt=0 requeue: len=%d attempt=%d err=%v", len(cp2.Items), cp2.Items[0].Attempt, err)
+	}
+}

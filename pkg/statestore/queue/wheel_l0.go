@@ -28,7 +28,7 @@ const (
 	DefaultMaxParkTTLMS int64 = 5_000
 )
 
-// l0Entry is a future-scheduled item held in the DRAM L0 wheel or far-future
+// l0Entry is a future-scheduled item stored in the DRAM L0 wheel or far-future
 // DRAM staging list until due or spilled into ColdQueueStore.PutFuture.
 type l0Entry struct {
 	Pointer PointerKey
@@ -41,11 +41,6 @@ type l0Entry struct {
 type l0Slot struct {
 	entries []l0Entry
 	bytes   int64
-}
-
-type parkEntry struct {
-	Pointer  PointerKey
-	WakeAtMS int64
 }
 
 type l0Loc struct {
@@ -304,7 +299,7 @@ func (w *l0Wheel) Remove(itemIDHash uint64) (l0Entry, bool) {
 }
 
 // HasEarlierForPointer reports whether L0 (including far-future and in-transit)
-// holds any item for ptr strictly earlier than (atMS, itemIDHash).
+// contains any item for ptr strictly earlier than (atMS, itemIDHash).
 func (w *l0Wheel) HasEarlierForPointer(ptr PointerKey, atMS int64, itemIDHash uint64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -611,35 +606,7 @@ func (w *l0Wheel) PutBackInTransit(ent l0Entry) bool {
 	return true
 }
 
-// PopSpillableFuture pops up to maxItems entries from the far-future / overflow
-// list whose max(EnqueueLSN, LastMutLSN) <= persistedCommitLSN.
-func (w *l0Wheel) PopSpillableFuture(maxItems int, persistedCommitLSN uint64) []l0Entry {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if len(w.farFuture) == 0 || maxItems <= 0 {
-		return nil
-	}
-	var out []l0Entry
-	n := 0
-	for i := range w.farFuture {
-		ent := w.farFuture[i]
-		if len(out) < maxItems && ent.Entry.mutLSN() <= persistedCommitLSN {
-			out = append(out, ent)
-			delete(w.index, ent.Entry.ItemIDHash)
-			w.delByPtrLocked(ent.Pointer, ent.Entry.ItemIDHash)
-			w.count--
-		} else {
-			w.farFuture[n] = ent
-			w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexFarFuture, pos: n}
-			n++
-		}
-	}
-	clear(w.farFuture[n:])
-	w.farFuture = w.farFuture[:n]
-	return out
-}
-
-// SnapshotEntries returns a shallow copy of all entries currently held in L0,
+// SnapshotEntries returns a shallow copy of all entries currently stored in L0,
 // far-future DRAM staging, and in-transit promotion handoff (used for
 // checkpoint serialization).
 func (w *l0Wheel) SnapshotEntries() []l0Entry {
@@ -680,7 +647,7 @@ func (w *l0Wheel) Clear() []l0Entry {
 	return out
 }
 
-// Len returns total items held in L0 + far-future DRAM staging.
+// Len returns total items stored in L0 + far-future DRAM staging.
 func (w *l0Wheel) Len() int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -734,17 +701,6 @@ func (w *l0Wheel) ParkedByGroupScope(groupScope [16]byte) []PointerKey {
 		if ptr.Scope.L4 == groupScope {
 			out = append(out, ptr)
 		}
-	}
-	return out
-}
-
-// SnapshotParked returns all parked (PointerKey, WakeAtMS) pairs.
-func (w *l0Wheel) SnapshotParked() []parkEntry {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	out := make([]parkEntry, 0, len(w.parked))
-	for ptr, wakeAtMS := range w.parked {
-		out = append(out, parkEntry{Pointer: ptr, WakeAtMS: wakeAtMS})
 	}
 	return out
 }

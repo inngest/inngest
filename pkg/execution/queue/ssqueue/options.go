@@ -289,7 +289,7 @@ func WithClaimPollTimeout(d time.Duration) Option {
 	}
 }
 
-// WithProvisionalLeaseTTL sets the short provisional lease TTL held during
+// WithProvisionalLeaseTTL sets the short provisional lease TTL used during
 // constraint checks before ConfirmLease or UnclaimAndPark.
 func WithProvisionalLeaseTTL(d time.Duration) Option {
 	return func(o *options) {

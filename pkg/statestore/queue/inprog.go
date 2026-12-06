@@ -45,16 +45,6 @@ type clientKey struct {
 	n   uint8
 }
 
-func clientKeyFromBytes(buf [MaxClientIDBytes]byte, n uint8) clientKey {
-	if int(n) > MaxClientIDBytes {
-		n = MaxClientIDBytes
-	}
-	var k clientKey
-	copy(k.buf[:n], buf[:n])
-	k.n = n
-	return k
-}
-
 func clientKeyFromString(s string) clientKey {
 	var k clientKey
 	n := min(len(s), MaxClientIDBytes)
@@ -232,7 +222,7 @@ func (s *inProgStore) Get(itemIDHash uint64) (InProgEntry, bool) {
 }
 
 // WithEntry invokes fn with a value copy of the active lease for itemIDHash
-// while holding QueueInProg so concurrent AckLease/Cancel/Requeue cannot remove
+// while QueueInProg is locked so concurrent AckLease/Cancel/Requeue cannot remove
 // the entry or free its ArenaHandle before fn finishes reading from the arena.
 func (s *inProgStore) WithEntry(itemIDHash uint64, fn func(InProgEntry)) bool {
 	s.mu.Lock()
@@ -245,7 +235,7 @@ func (s *inProgStore) WithEntry(itemIDHash uint64, fn func(InProgEntry)) bool {
 	return true
 }
 
-// WithValidatedEntry invokes fn while holding QueueInProg if itemIDHash is
+// WithValidatedEntry invokes fn with QueueInProg locked if itemIDHash is
 // actively leased with leaseToken.
 func (s *inProgStore) WithValidatedEntry(itemIDHash, leaseToken uint64, fn func(InProgEntry)) bool {
 	s.mu.Lock()

@@ -582,7 +582,7 @@ type trackedClient struct {
 // telemetryTracker maintains all pure-DRAM observability state (rolling 5-10m
 // half-window sketches, latency histograms, Little's Law accumulators, per-L4
 // group sketches, and client death/zombie state) under a single leaf mutex
-// (0 WAL/NVMe, never acquires any other lock while held).
+// (0 WAL/NVMe, never acquires any other lock while it is locked).
 type telemetryTracker struct {
 	mu         sync.Mutex
 	cur        *telemetryHalfWindow
@@ -943,13 +943,6 @@ func (tt *telemetryTracker) RecordEnqueue(nowMS int64, ptr PointerKey, keyHash u
 	tt.mu.Unlock()
 }
 
-func (tt *telemetryTracker) RecordClaim(nowMS int64, ptr PointerKey, sysLatMS, sojLatMS int64) {
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	tt.recordClaimLocked(ptr, sysLatMS, sojLatMS)
-	tt.mu.Unlock()
-}
-
 func (tt *telemetryTracker) RecordClaimBatch(nowMS int64, ptr PointerKey, items []ClaimedItem) {
 	if len(items) == 0 {
 		return
@@ -1064,13 +1057,6 @@ func (tt *telemetryTracker) AdjustClientActiveKey(key clientKey, delta int64) {
 	tt.mu.Unlock()
 }
 
-func (tt *telemetryTracker) AdjustClientActive(clientID string, delta int64) {
-	if clientID == "" || delta == 0 {
-		return
-	}
-	tt.AdjustClientActiveKey(clientKeyFromString(clientID), delta)
-}
-
 func (tt *telemetryTracker) UpdateBucketDepth(scope [16]byte, oldDepth, newDepth int64) {
 	if oldDepth == newDepth {
 		return
@@ -1163,13 +1149,13 @@ func (tt *telemetryTracker) GroupSketches(groupScope [16]byte) (GroupSketchesSna
 		return GroupSketchesSnapshot{}, false
 	}
 	snap := GroupSketchesSnapshot{
-		GroupScope:    groupScope,
-		HLLCur:        gs.hll.Cur.Regs,
-		HLLPrev:       gs.hll.Prev.Regs,
-		TopKeys:       gs.topK.TopK(TopKCapacity),
-		TotalObserved: gs.totalObserved,
+		GroupScope:     groupScope,
+		HLLCur:         gs.hll.Cur.Regs,
+		HLLPrev:        gs.hll.Prev.Regs,
+		TopKeys:        gs.topK.TopK(TopKCapacity),
+		TotalObserved:  gs.totalObserved,
 		DepthHistogram: gs.hist.Bins,
-		BacklogSize:   gs.backlog,
+		BacklogSize:    gs.backlog,
 	}
 	hasPrev := gs.hll.hasPrev
 	dirty := gs.estDirty

@@ -486,13 +486,13 @@ func workConservationMappedOps(t *testing.T, names map[Op]string) map[Op]bool {
 // other gap, and on a waiver for an op that is covered.
 var opCoverageWaivers = map[string]map[Op]string{
 	"differential": {
-		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  p1_audit_test.go and p0_p1_p2_fixes_test.go test CancelPointer directly.",
+		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
 	},
 	"realcold": {
-		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  p1_audit_test.go and p0_p1_p2_fixes_test.go test CancelPointer directly.",
+		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
 	},
 	"simfs": {
-		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  p1_audit_test.go and p0_p1_p2_fixes_test.go test CancelPointer directly.",
+		OpCancelPointer: "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
 	},
 	"pipeline": {
 		OpExtendLease:      "QueuePipeline.tla models the WAL record, overlay and cold copy of one item.  a lease extension changes no field that the spec tracks.",

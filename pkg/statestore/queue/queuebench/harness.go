@@ -158,7 +158,7 @@ func (r *LatencyRecorder) Summary() LatencySummary {
 	}
 }
 
-// OpHistograms holds per-operation LatencyRecorders for a benchmark run.
+// OpHistograms contains per-operation LatencyRecorders for a benchmark run.
 type OpHistograms struct {
 	Ops [opKindCount]LatencyRecorder
 }
@@ -409,7 +409,7 @@ func (l *BenchLog) Stage(payload []byte) (queue.Staged, error) {
 }
 
 // Finish implements queue.Log. Always calls Table.AdvanceCommit and
-// Table.SetPersistedCommitLSN with zero BenchLog locks held.
+// Table.SetPersistedCommitLSN with zero BenchLog locks taken.
 func (l *BenchLog) Finish(ctx context.Context, s queue.Staged) error {
 	if l.localLog != nil {
 		err := l.localLog.Finish(ctx, s)
@@ -859,7 +859,7 @@ const (
 	base64Alphabet   = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 )
 
-// PayloadPool holds pre-generated deterministic semi-compressible JSON-like
+// PayloadPool contains pre-generated deterministic semi-compressible JSON-like
 // payload templates so benchmark hot paths perform zero payload allocations.
 type PayloadPool struct {
 	mu    sync.RWMutex

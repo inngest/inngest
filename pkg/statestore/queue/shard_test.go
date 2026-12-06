@@ -1182,7 +1182,7 @@ func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
 	// wal.ckpt Fdatasync inside PersistCommittedLSN; Fence()+TruncateWAL() must
 	// block on stageMu.Lock() until Finish commits and then fail with
 	// wal.ErrTruncateBelowCommitted.
-	t.Run("finish_holds_stageMu_during_persist_commit", func(t *testing.T) {
+	t.Run("finish_locks_stageMu_during_persist_commit", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 		baseWALFS := sim.NewSimFS(sim.NewRand(919*17 + 1))
 		walFS := &ckptSyncGateFS{SimFS: baseWALFS}
@@ -1255,7 +1255,7 @@ func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
 		}
 		select {
 		case <-fenceDoneCh:
-			t.Fatal("Fence() returned while Finish still held stageMu.RLock()")
+			t.Fatal("Fence() returned while Finish still had stageMu.RLock()")
 		case <-time.After(10 * time.Millisecond):
 		}
 

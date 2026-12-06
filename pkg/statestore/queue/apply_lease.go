@@ -1,0 +1,741 @@
+package queue
+
+import (
+	"errors"
+	"math"
+
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+)
+
+func claimCutoffMS(nowMS, lookaheadMS int64) int64 {
+	if lookaheadMS > 0 && nowMS > math.MaxInt64-lookaheadMS {
+		return math.MaxInt64
+	}
+	if lookaheadMS < 0 && nowMS < math.MinInt64-lookaheadMS {
+		return math.MinInt64
+	}
+	return nowMS + lookaheadMS
+}
+
+func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, preAllocHandle ArenaHandle, preAllocLen uint32) error {
+	freePreAlloc := func() {
+		if preAllocHandle != InvalidArenaHandle {
+			_ = t.arena.Free(preAllocHandle)
+			preAllocHandle = InvalidArenaHandle
+		}
+	}
+	var events []ReadyEvent
+	st := t.stripeOf(m.Pointer)
+	st.mu.Lock()
+	if pLSN, ok := st.pendingClaims[m.ItemIDHash]; ok && pLSN <= lsn {
+		delete(st.pendingClaims, m.ItemIDHash)
+	}
+	if pLSN, ok := st.pendingSeqClaim[m.Pointer]; ok && pLSN <= lsn {
+		delete(st.pendingSeqClaim, m.Pointer)
+	}
+	ps := st.ptrs[m.Pointer]
+	if ps == nil {
+		st.mu.Unlock()
+		freePreAlloc()
+		return nil
+	}
+	if m.Sequential {
+		ps.sequential = true
+	}
+	// Re-check parking, scope pause, and sequential exclusivity at commit/apply
+	// time (guards against racing ParkBucket, PauseScope, or competing ClaimBatch).
+	if ps.parked || t.scopeCtrl.IsPointerPaused(m.Pointer) {
+		st.mu.Unlock()
+		freePreAlloc()
+		return nil
+	}
+	if ps.sequential && ps.inProgCount > 0 {
+		st.mu.Unlock()
+		freePreAlloc()
+		return nil
+	}
+
+	cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)
+
+	// Validate item strictly inside ps.hw of m.Pointer (or matching pointer/
+	// revision/schedule/sequential-head in L0/Cold strictly for deterministic
+	// follower/WAL replay where volatile L0 promotion or cold refill did not run).
+	var entry hotEntry
+	var fromL0, fromCold, fromColdWheel bool
+	var coldDecBlock uint32
+	var coldDecEpoch uint64
+	var coldDecEnqLSN uint64
+	var coldDecMutLSN uint64
+	var hasColdDec bool
+	if cand, ok := ps.hw.GetByID(m.ItemIDHash); ok {
+		if m.ExpectedMutLSN != 0 && cand.mutLSN() != m.ExpectedMutLSN {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+		if cand.AtMS > cutoffMS {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+		if ps.sequential {
+			minEntry, hasMin := ps.hw.PeekMin()
+			if !hasMin || minEntry.ItemIDHash != m.ItemIDHash {
+				st.mu.Unlock()
+				freePreAlloc()
+				return nil
+			}
+			if ps.l0Count > 0 && t.l0.HasEarlierForPointer(m.Pointer, cand.AtMS, cand.ItemIDHash) {
+				st.mu.Unlock()
+				freePreAlloc()
+				return nil
+			}
+		}
+		deleted, delOK := ps.hw.DeleteByID(m.ItemIDHash)
+		if !delOK {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+		entry = deleted
+		freePreAlloc()
+	} else {
+		var l0Ent l0Entry
+		var gotL0 bool
+		if ps.l0Count > 0 {
+			hwMin, hasHWMin := ps.hw.PeekMin()
+			l0Ent, gotL0 = t.l0.RemoveIf(m.ItemIDHash, ps.sequential, func(ent l0Entry) bool {
+				if ent.Pointer != m.Pointer {
+					return false
+				}
+				if m.ExpectedMutLSN != 0 && ent.Entry.mutLSN() != m.ExpectedMutLSN {
+					return false
+				}
+				if ent.Entry.AtMS > cutoffMS {
+					return false
+				}
+				if ps.sequential && hasHWMin && hotEntryLess(hwMin, ent.Entry) {
+					return false
+				}
+				return true
+			})
+		}
+		if gotL0 {
+			entry = l0Ent.Entry
+			fromL0 = true
+			freePreAlloc()
+		} else {
+			// Check if tracked as a live cold item on m.Pointer (e.g., follower
+			// independently spilled or replay after checkpoint where item was in
+			// ColdQueueStore).
+			t.trackerMu.Lock()
+			ref, _, ok := t.tracker.GetByItem(m.ItemIDHash)
+			t.trackerMu.Unlock()
+			if !ok || ref.StateFlags&jobFlagInCold == 0 || ref.PointerHash != m.Pointer.PointerHash() {
+				st.mu.Unlock()
+				freePreAlloc()
+				return nil
+			}
+			if m.ExpectedMutLSN != 0 && ref.mutLSN() != m.ExpectedMutLSN {
+				st.mu.Unlock()
+				freePreAlloc()
+				return nil
+			}
+			if ref.AtMS > cutoffMS {
+				st.mu.Unlock()
+				freePreAlloc()
+				return nil
+			}
+			if ps.sequential {
+				if minEntry, hasMin := ps.hw.PeekMin(); hasMin && hotEntryCompareKey(minEntry, m.AtMS, m.ItemIDHash) < 0 {
+					st.mu.Unlock()
+					freePreAlloc()
+					return nil
+				}
+				if ps.l0Count > 0 && t.l0.HasEarlierForPointer(m.Pointer, m.AtMS, m.ItemIDHash) {
+					st.mu.Unlock()
+					freePreAlloc()
+					return nil
+				}
+			}
+			h := preAllocHandle
+			encLen := preAllocLen
+			preAllocHandle = InvalidArenaHandle
+			if h == InvalidArenaHandle {
+				var err error
+				h, encLen, err = t.arena.AllocPackedItem(m.ItemID, m.ConstraintKeys, m.Payload)
+				if err != nil {
+					st.mu.Unlock()
+					if errors.Is(err, errArenaOutOfMemory) {
+						err = ErrArenaFull
+					}
+					if out != nil {
+						out.err = err
+					}
+					return err
+				}
+			}
+			entry = hotEntry{
+				AtMS:                m.AtMS,
+				ItemIDHash:          m.ItemIDHash,
+				GroupID:             m.GroupID,
+				EnqueueLSN:          m.EnqueueLSN,
+				LastMutLSN:          lsn,
+				Flags:               m.Flags,
+				Attempt:             m.Attempt,
+				ScavengeCount:       m.ScavengeCount,
+				ProvisionalExpiries: m.ProvisionalExpiries,
+				ArenaHandle:         h,
+				EncodedLen:          encLen,
+			}
+			fromCold = true
+			fromColdWheel = isColdWheelRef(ref)
+			if ref.StateFlags&jobFlagHasColdLoc != 0 {
+				coldDecBlock = ref.ColdBlockID
+				coldDecEpoch = ref.ColdBlockEpoch
+				coldDecEnqLSN = ref.EnqueueLSN
+				coldDecMutLSN = ref.mutLSN()
+				hasColdDec = true
+			}
+		}
+	}
+
+	t.seenRing.Prune(msToSec(m.NowMS))
+	oldDepth := ps.backlog()
+	switch {
+	case fromL0:
+		if ps.l0Count > 0 {
+			ps.l0Count--
+		}
+		t.l0ItemCount.Add(-1)
+	case fromCold:
+		st.markColdDirtyLocked(m.Pointer.PointerHash())
+		if ps.coldCount > 0 {
+			ps.coldCount--
+		}
+		if fromColdWheel && ps.coldWheelCount > 0 {
+			ps.coldWheelCount--
+		}
+		if ps.coldCount == 0 {
+			ps.coldWheelCount = 0
+			ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+			ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+			ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+		}
+		t.coldItemCount.Add(-1)
+	default:
+		oldDepth++ // restore pre-delete backlog for sketch delta
+		t.hotItemCount.Add(-1)
+	}
+	t.backlogSize.Add(-1)
+	ps.inProgCount++
+	if m.Provisional {
+		ps.addProvisionalLocked(m.LeaseExpiresAt)
+	}
+	t.inProgCount.Add(1)
+
+	// Keep nextLeaseToken >= observed LeaseToken for post-recovery monotonicity.
+	for {
+		cur := t.nextLeaseToken.Load()
+		if m.LeaseToken <= cur || t.nextLeaseToken.CompareAndSwap(cur, m.LeaseToken) {
+			break
+		}
+	}
+
+	ipEntry := &InProgEntry{
+		Pointer:             m.Pointer,
+		ItemIDHash:          entry.ItemIDHash,
+		GroupID:             entry.GroupID,
+		AtMS:                entry.AtMS,
+		EnqueueLSN:          entry.EnqueueLSN,
+		LastMutLSN:          lsn,
+		Flags:               entry.Flags,
+		Attempt:             entry.Attempt,
+		ScavengeCount:       entry.ScavengeCount,
+		ProvisionalExpiries: entry.ProvisionalExpiries,
+		ArenaHandle:         entry.ArenaHandle,
+		EncodedLen:          entry.EncodedLen,
+		LeaseToken:          m.LeaseToken,
+		ClaimedAtMS:         m.NowMS,
+		LeaseExpiresAtMS:    m.LeaseExpiresAt,
+		OwnerID:             m.OwnerID,
+		Provisional:         m.Provisional,
+	}
+	ipEntry.ClientIDLen = setFixedClientID(&ipEntry.ClientID, m.ClientID)
+	t.inProg.Put(ipEntry)
+	var claimClientKey clientKey
+	if ipEntry.ClientIDLen > 0 {
+		claimClientKey = ipEntry.clientKey()
+	}
+
+	t.trackerMu.Lock()
+	delete(t.inTransitCold, entry.ItemIDHash)
+	t.tracker.UpdateItem(entry.ItemIDHash, func(ref *JobRef) {
+		ref.StateFlags = jobFlagInProg
+		ref.LastMutLSN = lsn
+		ref.ColdBlockID = 0
+		ref.ColdBlockEpoch = 0
+		ref.ColdSlot = 0
+		ref.ColdBlkType = 0
+	})
+	t.trackerMu.Unlock()
+
+	if out != nil {
+		idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(entry.ArenaHandle, entry.EncodedLen)
+		if readErr != nil {
+			idBytes = cloneBytes(m.ItemID)
+			ckBytes = cloneBytes(m.ConstraintKeys)
+			plBytes = cloneBytes(m.Payload)
+		}
+		sysLat, sojLat := computeClaimLatency(m.NowMS, entry.AtMS, ps.lastUnparkedAtMS)
+		out.claimed = append(out.claimed, ClaimedItem{
+			Pointer:             m.Pointer,
+			ItemID:              idBytes,
+			ItemIDHash:          entry.ItemIDHash,
+			GroupID:             entry.GroupID,
+			AtMS:                entry.AtMS,
+			EnqueueLSN:          entry.EnqueueLSN,
+			Flags:               entry.Flags,
+			ConstraintKeys:      ckBytes,
+			Payload:             plBytes,
+			LeaseToken:          m.LeaseToken,
+			LeaseExpiresAtMS:    m.LeaseExpiresAt,
+			ClientID:            ipEntry.clientIDString(),
+			Provisional:         m.Provisional,
+			Attempt:             entry.Attempt,
+			ScavengeCount:       entry.ScavengeCount,
+			ProvisionalExpiries: entry.ProvisionalExpiries,
+			SystemLatencyMS:     sysLat,
+			SojournLatencyMS:    sojLat,
+		})
+	}
+
+	newDepth := ps.backlog()
+	t.updatePointerReadinessLocked(ps, &events)
+	st.mu.Unlock()
+
+	if hasColdDec && t.cold != nil {
+		t.enqueuePendingColdOpLocked(pendingColdOp{
+			lsn:        lsn,
+			kind:       coldOpDecLive,
+			itemIDHash: entry.ItemIDHash,
+			enqueueLSN: coldDecEnqLSN,
+			mutLSN:     coldDecMutLSN,
+			blockID:    coldDecBlock,
+			blockEpoch: coldDecEpoch,
+			count:      1,
+		})
+	}
+	t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, newDepth, claimClientKey, 1)
+	t.emitEvents(events)
+	return nil
+}
+
+func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcome) {
+	found, matched, ptr, wasProvisional, stillProvisional := t.inProg.Extend(m.ItemIDHash, m.LeaseToken, m.LeaseExpiresAt, m.Confirm, lsn)
+	if found && matched {
+		t.trackerMu.Lock()
+		t.tracker.UpdateItem(m.ItemIDHash, func(ref *JobRef) {
+			if lsn > ref.LastMutLSN {
+				ref.LastMutLSN = lsn
+			}
+		})
+		t.trackerMu.Unlock()
+		if wasProvisional {
+			var events []ReadyEvent
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			if ps := st.ptrs[ptr]; ps != nil {
+				if !stillProvisional {
+					ps.decProvisionalLocked()
+				} else if m.LeaseExpiresAt > ps.provisionalLeaseUntilMS {
+					ps.provisionalLeaseUntilMS = m.LeaseExpiresAt
+				} else if m.LeaseExpiresAt < ps.provisionalLeaseUntilMS && ps.provisionalCount <= 1 {
+					ps.provisionalLeaseUntilMS = m.LeaseExpiresAt
+				}
+				t.updatePointerReadinessLocked(ps, &events)
+			}
+			st.mu.Unlock()
+			t.emitEvents(events)
+		}
+		return
+	}
+	if out == nil {
+		return
+	}
+	if !found && t.tombstones.HasAny() {
+		t.trackerMu.Lock()
+		_, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash)
+		t.trackerMu.Unlock()
+		if itemCanceled {
+			out.err = ErrCanceled
+			return
+		}
+	}
+	out.err = ErrInvalidLease
+}
+
+func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool) (bool, PointerKey) {
+	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
+	if !ok {
+		return false, PointerKey{}
+	}
+	var events []ReadyEvent
+	var unparkCold bool
+	ptr := cur.Pointer
+
+	st := t.stripeOf(ptr)
+	st.mu.Lock()
+	removed, found, matched := t.inProg.Remove(m.ItemIDHash, m.LeaseToken, true)
+	if !found || !matched {
+		st.mu.Unlock()
+		return false, PointerKey{}
+	}
+	_ = t.arena.Free(removed.ArenaHandle)
+	t.releaseInProgCountsLocked(removed)
+
+	t.trackerMu.Lock()
+	t.tracker.RemoveItem(m.ItemIDHash)
+	t.trackerMu.Unlock()
+
+	// Record post-ack idempotency atomically while QueueStripe is locked so there
+	// is zero window between lease removal and seenRing visibility.
+	if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
+		t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+	} else {
+		t.seenRing.Prune(msToSec(m.NowMS))
+	}
+
+	if ps := st.ptrs[ptr]; ps != nil {
+		ps.releaseInProgLocked(removed)
+		if !m.IsScavenge {
+			ps.recordAckLocked(m.NowMS, m.NowMS-removed.ClaimedAtMS)
+		}
+		// Automatic unpark on AckLease when pointer is parked (plan section 8).
+		if ps.parked {
+			ps.parked = false
+			ps.wakeAtMS = 0
+			ps.lastUnparkedAtMS = m.NowMS
+			t.l0.ClearParked(ptr)
+			unparkCold = true
+		}
+		t.updatePointerReadinessLocked(ps, &events)
+		if !deferPrune {
+			t.maybePrunePointerLocked(st, ps)
+		}
+	}
+	st.mu.Unlock()
+
+	if unparkCold && t.cold != nil {
+		t.cold.SetPointerParked(t.vshard, ptr.PointerHash(), false)
+	}
+	t.emitEvents(events)
+	return true, ptr
+}
+
+func (t *Table) applyUnclaimLocked(lsn uint64, m *Mutation) error {
+	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
+	if !ok {
+		return nil
+	}
+	_, _, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS, false, PointerKey{}, false, 0, false, 0, false, nil, false, false, false)
+	return err
+}
+
+func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
+	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
+	if !ok {
+		if !m.IsScavenge && out != nil {
+			out.err = ErrInvalidLease
+		}
+		return nil
+	}
+	// ExtendLease / ConfirmLease vs. Scavenge race guard: if a racing renewal
+	// or confirmation committed first (extending expiry, confirming provisional
+	// -> confirmed, or incrementing LeaseVersion even with the same expiry),
+	// treat this stale scavenge as a clean no-op!
+	if m.IsScavenge {
+		if cur.LeaseExpiresAtMS > m.NowMS {
+			return nil
+		}
+		if m.ExpectedExpiresAtMS != 0 && cur.LeaseExpiresAtMS != m.ExpectedExpiresAtMS {
+			return nil
+		}
+		if m.ProvisionalExpiry && !cur.Provisional {
+			return nil
+		}
+		if m.HasExpectedLeaseVersion && cur.LeaseVersion != m.ExpectedLeaseVersion {
+			return nil
+		}
+	}
+	if m.ConfirmedScavenge && cur.ScavengeCount+1 >= ScavengeDropLimit {
+		drop := Mutation{
+			Op:               OpAckLease,
+			ItemIDHash:       m.ItemIDHash,
+			LeaseToken:       m.LeaseToken,
+			NowMS:            m.NowMS,
+			IsScavenge:       true,
+			IdempotencyTTLMS: MaxSeenRingTTLMS,
+		}
+		if acked, _ := t.applyAckLeaseLocked(&drop, false); acked {
+			t.scavengeDropped.Add(1)
+			if out != nil {
+				out.scavenged++
+				out.scavengeDropped++
+				out.scavengedIDs = append(out.scavengedIDs, m.ItemIDHash)
+			}
+		}
+		return nil
+	}
+	targetPtr := cur.Pointer
+	if m.HasPointer {
+		targetPtr = m.Pointer
+	}
+	// a lease that ends by scavenge is a lost worker, not a run of the job, so
+	// only the worker's own requeue raises Attempt.  the WAL record carries both
+	// flags, so the leader, followers and replay give the same Attempt.
+	bumpAttempt := !m.ProvisionalExpiry && !m.ConfirmedScavenge
+	requeued, droppedCanceled, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS,
+		m.HasPointer && targetPtr != cur.Pointer, targetPtr, m.HasFlags, m.Flags, m.HasAttempt, m.Attempt, m.ReplacePayload, m.Payload,
+		bumpAttempt, m.ProvisionalExpiry, m.ConfirmedScavenge)
+	if err != nil {
+		if out != nil {
+			out.err = err
+		}
+		return err
+	}
+	if out != nil && m.IsScavenge {
+		if droppedCanceled {
+			out.droppedCanceled++
+			out.scavenged++
+		} else if requeued {
+			out.scavenged++
+			out.scavengedIDs = append(out.scavengedIDs, m.ItemIDHash)
+			if m.ProvisionalExpiry {
+				out.provisionalRequeued++
+			} else {
+				out.confirmedRequeued++
+			}
+		}
+	}
+	return nil
+}
+
+func (t *Table) reinsertFromInProgLocked(
+	lsn uint64,
+	oldPtr PointerKey,
+	itemIDHash, leaseToken uint64,
+	newAtMS, nowMS int64,
+	movePtr bool,
+	newPtr PointerKey,
+	hasFlags bool,
+	flags uint16,
+	hasAttempt bool,
+	explicitAttempt uint32,
+	replacePayload bool,
+	newPayload []byte,
+	bumpAttempt bool,
+	provisionalExpiry bool,
+	confirmedScavenge bool,
+) (requeued bool, droppedCanceled bool, err error) {
+	// Pre-ensure tracker capacity before mutating any state.
+	t.trackerMu.Lock()
+	growErr := t.tracker.EnsureCapacity(1)
+	t.trackerMu.Unlock()
+	if growErr != nil {
+		return false, false, growErr
+	}
+
+	// Step 1: remove from old pointer's stripe (never lock two QueueStripe mutexes at once!).
+	var events []ReadyEvent
+	stOld := t.stripeOf(oldPtr)
+	stOld.mu.Lock()
+	removed, found, matched := t.inProg.Remove(itemIDHash, leaseToken, true)
+	if !found || !matched {
+		stOld.mu.Unlock()
+		return false, false, nil
+	}
+	t.releaseInProgCountsLocked(removed)
+	if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+		psOld.releaseInProgLocked(removed)
+	}
+
+	// Guard: if the item (or its target NewPointer when moving pointers) was
+	// canceled while in-flight, NEVER re-enqueue or resurrect it!
+	canceled := false
+	if t.tombstones.HasAny() {
+		t.trackerMu.Lock()
+		canceled = t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
+		if !canceled && movePtr {
+			canceled = t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
+			if !canceled {
+				if _, ok := t.tombstones.IsPointerCanceled(newPtr.PointerHash()); ok {
+					canceled = true
+				}
+			}
+		}
+		if canceled {
+			t.tracker.RemoveItem(removed.ItemIDHash)
+		}
+		t.trackerMu.Unlock()
+	}
+	if canceled {
+		_ = t.arena.Free(removed.ArenaHandle)
+		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+			t.updatePointerReadinessLocked(psOld, &events)
+			t.maybePrunePointerLocked(stOld, psOld)
+		}
+		stOld.mu.Unlock()
+		t.emitEvents(events)
+		return false, true, nil
+	}
+
+	handle := removed.ArenaHandle
+	encLen := removed.EncodedLen
+	if replacePayload {
+		idBytes, ckBytes, _, rErr := t.arena.ReadPackedItemCopy(handle, encLen)
+		if rErr != nil {
+			// Restore original lease untouched on unexpected read failure.
+			t.inProg.Put(removed)
+			t.inProgCount.Add(1)
+			if removed.ClientIDLen > 0 {
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), 1)
+			}
+			if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+				psOld.inProgCount++
+				if removed.Provisional {
+					psOld.addProvisionalLocked(removed.LeaseExpiresAtMS)
+				}
+			}
+			stOld.mu.Unlock()
+			return false, false, rErr
+		}
+		// Atomic arena payload swap: keeps Arena.mu locked continuously so concurrent
+		// refills cannot steal the freed chunk, and if capacity is insufficient
+		// removed.ArenaHandle is NEVER freed and remains 100% valid!
+		nh, nl, aErr := t.arena.ReallocPackedItem(handle, encLen, idBytes, ckBytes, newPayload)
+		if aErr != nil {
+			t.inProg.Put(removed)
+			t.inProgCount.Add(1)
+			if removed.ClientIDLen > 0 {
+				t.bufferTelemetryLocked([16]byte{}, 0, 0, removed.clientKey(), 1)
+			}
+			if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+				psOld.inProgCount++
+				if removed.Provisional {
+					psOld.addProvisionalLocked(removed.LeaseExpiresAtMS)
+				}
+			}
+			stOld.mu.Unlock()
+			if errors.Is(aErr, errArenaOutOfMemory) {
+				aErr = ErrArenaFull
+			}
+			return false, false, aErr
+		}
+		handle = nh
+		encLen = nl
+	}
+
+	if movePtr {
+		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
+			t.updatePointerReadinessLocked(psOld, &events)
+			t.maybePrunePointerLocked(stOld, psOld)
+		}
+		stOld.mu.Unlock()
+		t.emitEvents(events)
+		events = events[:0]
+	}
+
+	targetPtr := oldPtr
+	if movePtr {
+		targetPtr = newPtr
+	}
+
+	atMS := removed.AtMS
+	if newAtMS > 0 {
+		atMS = newAtMS
+	}
+	itemFlags := removed.Flags
+	if hasFlags {
+		itemFlags = flags
+	}
+
+	attempt := removed.Attempt
+	if hasAttempt {
+		attempt = explicitAttempt
+	} else if bumpAttempt {
+		attempt++
+	}
+	scavCount := removed.ScavengeCount
+	if confirmedScavenge {
+		scavCount++
+	}
+	provExp := removed.ProvisionalExpiries
+	if provisionalExpiry {
+		provExp++
+	}
+
+	entry := hotEntry{
+		AtMS:                atMS,
+		ItemIDHash:          removed.ItemIDHash,
+		GroupID:             removed.GroupID,
+		EnqueueLSN:          removed.EnqueueLSN,
+		LastMutLSN:          lsn,
+		Flags:               itemFlags,
+		Attempt:             attempt,
+		ScavengeCount:       scavCount,
+		ProvisionalExpiries: provExp,
+		ArenaHandle:         handle,
+		EncodedLen:          encLen,
+	}
+
+	// Step 2: insert into targetPtr (reuse stOld if same pointer).
+	stDst := stOld
+	if movePtr {
+		stDst = t.stripeOf(targetPtr)
+		stDst.mu.Lock()
+	}
+	ps := t.getOrCreatePointerLocked(stDst, targetPtr)
+	oldDepth := ps.backlog()
+	toL0 := atMS > nowMS+L0ImmediateHorizonMS
+	if toL0 {
+		farFuture := atMS > nowMS+L0MaxHorizonMS
+		t.l0.Add(targetPtr, entry, farFuture)
+		ps.l0Count++
+		t.l0ItemCount.Add(1)
+		t.backlogSize.Add(1)
+		t.trackerMu.Lock()
+		t.tracker.RegisterPointer(targetPtr)
+		_ = t.tracker.Upsert(entry.GroupID, JobRef{
+			ItemIDHash:  entry.ItemIDHash,
+			PointerHash: targetPtr.PointerHash(),
+			AtMS:        atMS,
+			EnqueueLSN:  entry.EnqueueLSN,
+			LastMutLSN:  lsn,
+			StateFlags:  jobFlagInL0,
+		})
+		t.trackerMu.Unlock()
+	} else {
+		ps.hw.Insert(entry)
+		t.hotItemCount.Add(1)
+		t.backlogSize.Add(1)
+		t.trackerMu.Lock()
+		t.tracker.RegisterPointer(targetPtr)
+		_ = t.tracker.Upsert(entry.GroupID, JobRef{
+			ItemIDHash:  entry.ItemIDHash,
+			PointerHash: targetPtr.PointerHash(),
+			AtMS:        atMS,
+			EnqueueLSN:  entry.EnqueueLSN,
+			LastMutLSN:  lsn,
+			StateFlags:  jobFlagInHot,
+		})
+		t.trackerMu.Unlock()
+	}
+	newDepth := ps.backlog()
+	t.updatePointerReadinessLocked(ps, &events)
+	stDst.mu.Unlock()
+
+	t.bufferTelemetryLocked(targetPtr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+	t.emitEvents(events)
+	return true, false, nil
+}
