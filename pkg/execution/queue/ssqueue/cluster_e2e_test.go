@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -408,7 +407,7 @@ func (h *d11HookQueueClient) CancelGroup(ctx context.Context, req stqueue.Cancel
 	return h.QueueClient.CancelGroup(ctx, req)
 }
 
-func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
+func TestD11_AtomicSingletonOnMutationOutcomeUnknown(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
@@ -425,64 +424,23 @@ func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
 		}
 	}
 
-	t.Run("committed_item_preserves_singleton", func(t *testing.T) {
+	t.Run("committed_item_holds_singleton_and_retry_is_idempotent", func(t *testing.T) {
 		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = lb.Close() })
 
+		var dropFirst atomic.Bool
+		dropFirst.Store(true)
 		hook := &d11HookQueueClient{
 			QueueClient: lb,
 			enqueueFn: func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
-				// Simulate write committing on server before reply is lost.
-				_, enqErr := lb.Enqueue(ctx, req)
-				require.NoError(t, enqErr)
-				return stqueue.EnqueueResp{}, stqueue.ErrMutationOutcomeUnknown
-			},
-		}
-		kv := ssqueue.NewMemKV(clk)
-		sh, err := ssqueue.NewCluster(hook, kv,
-			ssqueue.WithClock(clk),
-			ssqueue.WithSingletonReconcileGrace(30*time.Second),
-			ssqueue.WithSingletonReconcileInterval(0),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, sh.Close()) })
-
-		runID := ulid.Make()
-		_, err = sh.EnqueueItem(ctx, mkSingletonItem("sgl-committed", "lock-committed", runID), clk.Now(), queue.EnqueueOpts{})
-		require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
-
-		// Singleton lock MUST remain held for runID (no inline rollback, and reconciler sees active job).
-		held, err := sh.SingletonGetRunID(ctx, scope, "lock-committed")
-		require.NoError(t, err)
-		require.NotNil(t, held)
-		require.Equal(t, runID, *held)
-
-		rel, err := sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Zero(t, rel)
-		clk.Advance(time.Minute)
-		rel, err = sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Zero(t, rel)
-		held, err = sh.SingletonGetRunID(ctx, scope, "lock-committed")
-		require.NoError(t, err)
-		require.NotNil(t, held)
-		require.Equal(t, runID, *held)
-	})
-
-	t.Run("engine_outcome_unknown_with_ambiguous_reread_preserves_singleton", func(t *testing.T) {
-		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = lb.Close() })
-
-		hook := &d11HookQueueClient{
-			QueueClient: lb,
-			enqueueFn: func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
-				return stqueue.EnqueueResp{}, engine.ErrMutationOutcomeUnknown
-			},
-			getItemFn: func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
-				return stqueue.StoredItem{}, errors.New("temporary transport failure")
+				if dropFirst.CompareAndSwap(true, false) {
+					// Simulate atomic WAL commit on server before reply is lost.
+					_, enqErr := lb.Enqueue(ctx, req)
+					require.NoError(t, enqErr)
+					return stqueue.EnqueueResp{}, stqueue.ErrMutationOutcomeUnknown
+				}
+				return lb.Enqueue(ctx, req)
 			},
 		}
 		sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk), ssqueue.WithClock(clk))
@@ -490,58 +448,74 @@ func TestD11_RollbackSingletonOnMutationOutcomeUnknown(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
 		runID := ulid.Make()
-		_, err = sh.EnqueueItem(ctx, mkSingletonItem("sgl-ambig", "lock-ambig", runID), clk.Now(), queue.EnqueueOpts{})
-		require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
-
-		held, err := sh.SingletonGetRunID(ctx, scope, "lock-ambig")
-		require.NoError(t, err)
-		require.NotNil(t, held, "non-ErrNotFound re-read error must not roll back singleton")
-		require.Equal(t, runID, *held)
-	})
-
-	t.Run("confirmed_absent_released_by_reconciler_not_inline", func(t *testing.T) {
-		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = lb.Close() })
-
-		hook := &d11HookQueueClient{
-			QueueClient: lb,
-			enqueueFn: func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
-				// Simulate write NOT committing before failing with outcome unknown.
-				return stqueue.EnqueueResp{}, stqueue.ErrMutationOutcomeUnknown
-			},
-		}
-		const grace = 30 * time.Second
-		sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk),
-			ssqueue.WithClock(clk),
-			ssqueue.WithSingletonReconcileGrace(grace),
-			ssqueue.WithSingletonReconcileInterval(0),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, sh.Close()) })
-
-		runID := ulid.Make()
-		_, err = sh.EnqueueItem(ctx, mkSingletonItem("sgl-absent", "lock-absent", runID), clk.Now(), queue.EnqueueOpts{})
+		item1 := mkSingletonItem("sgl-committed", "lock-committed", runID)
+		_, err = sh.EnqueueItem(ctx, item1, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
 		require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
 
-		// Option 1: NEVER roll back inline on ErrMutationOutcomeUnknown; keep lock held
-		// until ReconcileSingletons completes Pass 1 + reconcileGrace + Pass 2.
-		held, err := sh.SingletonGetRunID(ctx, scope, "lock-absent")
+		// Lock was acquired atomically with the item; retry hits ErrQueueItemExists and lock remains held.
+		held, err := sh.SingletonGetRunID(ctx, scope, "lock-committed")
 		require.NoError(t, err)
 		require.NotNil(t, held)
 		require.Equal(t, runID, *held)
 
-		rel, err := sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Zero(t, rel)
-		clk.Advance(grace)
-		rel, err = sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Equal(t, 1, rel)
+		_, err = sh.EnqueueItem(ctx, item1, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.ErrorIs(t, err, queue.ErrQueueItemExists)
 
+		// Lease & Dequeue step 1 -> lock atomically released!
+		lid, err := sh.Lease(ctx, item1, 10*time.Second, clk.Now())
+		require.NoError(t, err)
+		item1.LeaseID = lid
+		require.NoError(t, sh.Dequeue(ctx, item1, queue.DequeueMatchItemLease()))
+
+		held, err = sh.SingletonGetRunID(ctx, scope, "lock-committed")
+		require.NoError(t, err)
+		require.Nil(t, held, "singleton lock must atomically release when final item dequeues")
+
+		// Late retry of completed step 1 hits seenRing (ErrQueueItemExists) and MUST NOT re-acquire lock!
+		_, err = sh.EnqueueItem(ctx, item1, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.ErrorIs(t, err, queue.ErrQueueItemExists)
+		held, err = sh.SingletonGetRunID(ctx, scope, "lock-committed")
+		require.NoError(t, err)
+		require.Nil(t, held, "seenRing duplicate retry must NOT re-acquire singleton lock")
+	})
+
+	t.Run("uncommitted_item_never_acquires_singleton", func(t *testing.T) {
+		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = lb.Close() })
+
+		var failFirst atomic.Bool
+		failFirst.Store(true)
+		hook := &d11HookQueueClient{
+			QueueClient: lb,
+			enqueueFn: func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
+				if failFirst.CompareAndSwap(true, false) {
+					return stqueue.EnqueueResp{}, stqueue.ErrMutationOutcomeUnknown
+				}
+				return lb.Enqueue(ctx, req)
+			},
+		}
+		sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk), ssqueue.WithClock(clk))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sh.Close()) })
+
+		run1 := ulid.Make()
+		_, err = sh.EnqueueItem(ctx, mkSingletonItem("sgl-absent", "lock-absent", run1), clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
+
+		// Because lock acquisition is atomic with WAL enqueue, an uncommitted write NEVER leaks a lock!
+		held, err := sh.SingletonGetRunID(ctx, scope, "lock-absent")
+		require.NoError(t, err)
+		require.Nil(t, held, "uncommitted enqueue must never leave an orphaned singleton lock")
+
+		// Another run can immediately acquire the lock without any reconciler or rollback.
+		run2 := ulid.Make()
+		_, err = sh.EnqueueItem(ctx, mkSingletonItem("sgl-run2", "lock-absent", run2), clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.NoError(t, err)
 		held, err = sh.SingletonGetRunID(ctx, scope, "lock-absent")
 		require.NoError(t, err)
-		require.Nil(t, held, "ReconcileSingletons must release orphaned singleton lock after grace")
+		require.NotNil(t, held)
+		require.Equal(t, run2, *held)
 	})
 }
 

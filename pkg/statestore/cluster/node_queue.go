@@ -1629,6 +1629,69 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
 		return msgID, b, encErr
 
+	case MsgQueueGetSingleton:
+		req, err := DecodeQueueGetSingletonReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.ScopeL4, false)
+		if err != nil {
+			b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			gid   [16]byte
+			found bool
+		)
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			gid, found = qTbl.GetSingletonRunID(req.ScopeL4, req.KeyHash)
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			gid = [16]byte{}
+			found = false
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{
+			Err:     EncodeWireError(err),
+			Found:   found,
+			GroupID: gid,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueReleaseSingleton:
+		req, err := DecodeQueueReleaseSingletonReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.ScopeL4, true)
+		if err != nil {
+			b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			prevGID  [16]byte
+			released bool
+		)
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var rErr error
+			prevGID, released, rErr = qTbl.ReleaseSingleton(ctx, req.Req)
+			return rErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		if err != nil {
+			prevGID = [16]byte{}
+			released = false
+		}
+		b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{
+			Err:         EncodeWireError(err),
+			Released:    released,
+			PrevGroupID: prevGID,
+		})
+		return msgID, b, encErr
+
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported queue client msgID %d", ErrInvalidMessage, msgID)), nil
 	}

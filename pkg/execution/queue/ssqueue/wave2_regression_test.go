@@ -15,7 +15,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/queue/ssqueue"
 	"github.com/inngest/inngest/pkg/statestore"
-	"github.com/inngest/inngest/pkg/statestore/cluster"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -478,7 +477,7 @@ func TestDequeueAndDebounceUnderExecutorClockSkew(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// 3. Post-send ambiguity: singleton rollback, step2 race, KV acquire, Dequeue retry, Lease confirm
+// 3. Atomic singleton lifecycle, ambiguous retries, cold cancels, Lease confirm
 // -----------------------------------------------------------------------------
 
 type hookKVBackend struct {
@@ -487,8 +486,6 @@ type hookKVBackend struct {
 	putFn    func(ctx context.Context, key string, value []byte, ttl time.Duration, expectedVersion int64) (uint64, error)
 	deleteFn func(ctx context.Context, key string, expectedVersion int64) error
 }
-
-var _ ssqueue.KVListBackend = (*hookKVBackend)(nil)
 
 func (h *hookKVBackend) Get(ctx context.Context, key string) (ssqueue.KVEntry, bool, error) {
 	if h.getFn != nil {
@@ -511,246 +508,166 @@ func (h *hookKVBackend) Delete(ctx context.Context, key string, expectedVersion 
 	return h.KVBackend.Delete(ctx, key, expectedVersion)
 }
 
-func (h *hookKVBackend) ListPush(ctx context.Context, listKey string, entry []byte) error {
-	if lb, ok := h.KVBackend.(ssqueue.KVListBackend); ok {
-		return lb.ListPush(ctx, listKey, entry)
-	}
-	return nil
-}
-
-func (h *hookKVBackend) ListPeek(ctx context.Context, listKey string, limit int) ([][]byte, error) {
-	if lb, ok := h.KVBackend.(ssqueue.KVListBackend); ok {
-		return lb.ListPeek(ctx, listKey, limit)
-	}
-	return nil, nil
-}
-
-func (h *hookKVBackend) ListRemove(ctx context.Context, listKey string, entry []byte) error {
-	if lb, ok := h.KVBackend.(ssqueue.KVListBackend); ok {
-		return lb.ListRemove(ctx, listKey, entry)
-	}
-	return nil
-}
-
-type ackLeaseHookClient struct {
-	ssqueue.QueueClient
-	ackLeaseFn func(ctx context.Context, req stqueue.AckLeaseReq) error
-}
-
-func (a *ackLeaseHookClient) AckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
-	if a.ackLeaseFn != nil {
-		return a.ackLeaseFn(ctx, req)
-	}
-	return a.QueueClient.AckLease(ctx, req)
-}
-
-func TestSingletonRollbackAmbiguousPostSendTCPAndStep2Race(t *testing.T) {
+func TestAtomicSingletonLifecycleAndAmbiguousRetries(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
 	scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
 
-	t.Run("a_raw_ioEOF_and_DeadlineExceeded_recheck_before_rollback", func(t *testing.T) {
-		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+	t.Run("a_concurrent_conflict_step1_to_step2_requeue_and_release", func(t *testing.T) {
+		sh, err := ssqueue.NewEmbedded("", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
 		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, lb.Close()) })
+		t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
-		var (
-			getCalls atomic.Int32
-			enqMode  string
-		)
-		hook := &d11HookQueueClient{
-			QueueClient: lb,
-			enqueueFn: func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
-				switch enqMode {
-				case "commit_then_eof":
-					_, err := lb.Enqueue(ctx, req)
-					require.NoError(t, err)
-					return stqueue.EnqueueResp{}, io.EOF
-				case "commit_then_deadline":
-					_, err := lb.Enqueue(context.WithoutCancel(ctx), req)
-					require.NoError(t, err)
-					return stqueue.EnqueueResp{}, context.DeadlineExceeded
-				case "drop_before_commit_eof":
-					return stqueue.EnqueueResp{}, io.EOF
-				case "commit_then_wrapped_arena_full":
-					_, enqErr := lb.Enqueue(ctx, req)
-					require.NoError(t, enqErr)
-					return stqueue.EnqueueResp{}, fmt.Errorf("%w: %w", stqueue.ErrMutationOutcomeUnknown, stqueue.ErrArenaFull)
-				case "deterministic_overlay_full":
-					return stqueue.EnqueueResp{}, stqueue.ErrOverlayFull
-				case "deterministic_not_primary":
-					return stqueue.EnqueueResp{}, cluster.ErrNotPrimary
-				default:
-					return lb.Enqueue(ctx, req)
-				}
-			},
-			getItemFn: func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
-				getCalls.Add(1)
-				return lb.GetItem(ctx, req)
-			},
-		}
+		run1 := ulid.Make()
+		run2 := ulid.Make()
+		sglKey := "atomic-step-lifecycle"
 
-		const grace = 30 * time.Second
-		sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk),
+		// Step 1 acquires singleton lock for run1.
+		it1 := makeItem(acctID, envID, fnID, run1, "step-1", queue.KindStart)
+		it1.Singleton = &queue.Singleton{Key: sglKey}
+		qi1, err := sh.EnqueueItem(ctx, queue.QueueItem{
+			ID: "step-1", FunctionID: fnID, WorkspaceID: envID, Data: it1,
+		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.NoError(t, err)
+
+		// Competing run2 fails with ErrQueueItemSingletonExists.
+		it2Conflict := makeItem(acctID, envID, fnID, run2, "run2-step-1", queue.KindStart)
+		it2Conflict.Singleton = &queue.Singleton{Key: sglKey}
+		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
+			ID: "run2-step-1", FunctionID: fnID, WorkspaceID: envID, Data: it2Conflict,
+		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.ErrorIs(t, err, queue.ErrQueueItemSingletonExists)
+
+		// Enqueue Step 2 for run1 (no Singleton field, non-system item -> automatically tracked!).
+		itStep2 := makeItem(acctID, envID, fnID, run1, "step-2", queue.KindEdge)
+		qi2, err := sh.EnqueueItem(ctx, queue.QueueItem{
+			ID: "step-2", FunctionID: fnID, WorkspaceID: envID, Data: itStep2,
+		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.NoError(t, err)
+
+		// Lease & Requeue Step 1 -> lock MUST stay held!
+		lid1, err := sh.Lease(ctx, qi1, 10*time.Second, clk.Now())
+		require.NoError(t, err)
+		qi1.LeaseID = lid1
+		require.NoError(t, sh.Requeue(ctx, qi1, clk.Now()))
+		owner, err := sh.SingletonGetRunID(ctx, scope, sglKey)
+		require.NoError(t, err)
+		require.NotNil(t, owner)
+		require.Equal(t, run1, *owner)
+
+		// Re-lease & Dequeue Step 1 -> lock MUST stay held because Step 2 is still live!
+		lid1b, err := sh.Lease(ctx, qi1, 10*time.Second, clk.Now())
+		require.NoError(t, err)
+		qi1.LeaseID = lid1b
+		require.NoError(t, sh.Dequeue(ctx, qi1, queue.DequeueMatchItemLease()))
+		owner, err = sh.SingletonGetRunID(ctx, scope, sglKey)
+		require.NoError(t, err)
+		require.NotNil(t, owner, "singleton lock must stay held while Step 2 is active")
+		require.Equal(t, run1, *owner)
+
+		// Lease & Dequeue Step 2 -> lock MUST be atomically released!
+		lid2, err := sh.Lease(ctx, qi2, 10*time.Second, clk.Now())
+		require.NoError(t, err)
+		qi2.LeaseID = lid2
+		require.NoError(t, sh.Dequeue(ctx, qi2, queue.DequeueMatchItemLease()))
+		owner, err = sh.SingletonGetRunID(ctx, scope, sglKey)
+		require.NoError(t, err)
+		require.Nil(t, owner, "singleton lock must release atomically once Step 2 dequeues")
+
+		// Run 2 can now acquire sglKey cleanly.
+		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
+			ID: "run2-step-1", FunctionID: fnID, WorkspaceID: envID, Data: it2Conflict,
+		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.NoError(t, err)
+		owner, err = sh.SingletonGetRunID(ctx, scope, sglKey)
+		require.NoError(t, err)
+		require.NotNil(t, owner)
+		require.Equal(t, run2, *owner)
+	})
+
+	t.Run("b_cold_cancels_and_remove_queue_item_release_singleton_atomically", func(t *testing.T) {
+		dir := t.TempDir()
+		sh, err := ssqueue.NewEmbedded(dir,
 			ssqueue.WithClock(clk),
-			ssqueue.WithSingletonReconcileGrace(grace),
-			ssqueue.WithSingletonReconcileInterval(0),
+			ssqueue.WithMaintenanceInterval(time.Hour),
+			ssqueue.WithTableOptions(stqueue.TableOptions{
+				MaxKHot: 1,
+				MinKHot: 1,
+			}),
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
-		// Case 1: Committed on server then TCP reply dropped (raw io.EOF) -> lock MUST stay held
-		// (Option 1 never rolls back inline on ambiguous errors, and reconciler keeps it held while active).
-		enqMode = "commit_then_eof"
-		run1 := ulid.Make()
-		item1 := makeItem(acctID, envID, fnID, run1, "sgl-eof-committed", queue.KindStart)
-		item1.Singleton = &queue.Singleton{Key: "k-eof-committed"}
-		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "sgl-eof-committed", FunctionID: fnID, WorkspaceID: envID, Data: item1,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.ErrorIs(t, err, io.EOF)
-		owner, err := sh.SingletonGetRunID(ctx, scope, "k-eof-committed")
-		require.NoError(t, err)
-		require.NotNil(t, owner, "singleton lock must NOT be rolled back when item committed before io.EOF")
-		require.Equal(t, run1, *owner)
-
-		// Case 2: Committed on server then caller ctx hit DeadlineExceeded -> lock MUST stay held!
-		enqMode = "commit_then_deadline"
-		run2 := ulid.Make()
-		item2 := makeItem(acctID, envID, fnID, run2, "sgl-deadline-committed", queue.KindStart)
-		item2.Singleton = &queue.Singleton{Key: "k-deadline-committed"}
-		expiredCtx, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-		defer cancelExpired()
-		_, err = sh.EnqueueItem(expiredCtx, queue.QueueItem{
-			ID: "sgl-deadline-committed", FunctionID: fnID, WorkspaceID: envID, Data: item2,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		owner2, err := sh.SingletonGetRunID(ctx, scope, "k-deadline-committed")
-		require.NoError(t, err)
-		require.NotNil(t, owner2, "singleton lock must NOT be rolled back when item committed before DeadlineExceeded")
-		require.Equal(t, run2, *owner2)
-
-		// Case 3: Dropped BEFORE commit with io.EOF (Option 1):
-		// Lock is NOT rolled back inline on ambiguous io.EOF; Pass 1 + advancing
-		// clock past reconcileGrace + Pass 2 (ReconcileSingletons) releases it cleanly
-		// once OutstandingJobCount == 0 (while committed k-eof-committed & k-deadline-committed remain held!).
-		enqMode = "drop_before_commit_eof"
-		run3 := ulid.Make()
-		item3 := makeItem(acctID, envID, fnID, run3, "sgl-eof-absent", queue.KindStart)
-		item3.Singleton = &queue.Singleton{Key: "k-eof-absent"}
-		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "sgl-eof-absent", FunctionID: fnID, WorkspaceID: envID, Data: item3,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.ErrorIs(t, err, io.EOF)
-		owner3, err := sh.SingletonGetRunID(ctx, scope, "k-eof-absent")
-		require.NoError(t, err)
-		require.NotNil(t, owner3, "Option 1: ambiguous io.EOF must NOT roll back singleton lock inline")
-		require.Equal(t, run3, *owner3)
-
-		// Pass 1 marks emptySinceMS without releasing yet.
-		rel, err := sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Zero(t, rel)
-		owner3, err = sh.SingletonGetRunID(ctx, scope, "k-eof-absent")
-		require.NoError(t, err)
-		require.NotNil(t, owner3)
-
-		// Advance past reconcileGrace -> Pass 2 releases k-eof-absent cleanly!
-		clk.Advance(grace)
-		rel, err = sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Equal(t, 1, rel)
-		owner3, err = sh.SingletonGetRunID(ctx, scope, "k-eof-absent")
-		require.NoError(t, err)
-		require.Nil(t, owner3, "ReconcileSingletons must release orphaned singleton after Pass 1 + grace + Pass 2")
-
-		// Committed runs MUST still hold their locks after ReconcileSingletons!
-		owner, err = sh.SingletonGetRunID(ctx, scope, "k-eof-committed")
-		require.NoError(t, err)
-		require.NotNil(t, owner)
-		require.Equal(t, run1, *owner)
-		owner2, err = sh.SingletonGetRunID(ctx, scope, "k-deadline-committed")
-		require.NoError(t, err)
-		require.NotNil(t, owner2)
-		require.Equal(t, run2, *owner2)
-
-		// Case 4: Wrapped ErrMutationOutcomeUnknown + ErrArenaFull MUST NOT match
-		// the deterministic pre-commit allowlist (must NOT roll back inline!).
-		enqMode = "commit_then_wrapped_arena_full"
-		runW := ulid.Make()
-		itW := makeItem(acctID, envID, fnID, runW, "sgl-wrapped-arena-full", queue.KindStart)
-		itW.Singleton = &queue.Singleton{Key: "k-wrapped-arena-full"}
-		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "sgl-wrapped-arena-full", FunctionID: fnID, WorkspaceID: envID, Data: itW,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
-		require.ErrorIs(t, err, stqueue.ErrArenaFull)
-		ownerW, err := sh.SingletonGetRunID(ctx, scope, "k-wrapped-arena-full")
-		require.NoError(t, err)
-		require.NotNil(t, ownerW, "singleton lock must NOT be rolled back on wrapped ErrMutationOutcomeUnknown+ErrArenaFull")
-		require.Equal(t, runW, *ownerW)
-
-		// Case 5: Deterministic pre-commit rejection (ErrOverlayFull / ErrNotPrimary) skips GetItem and rolls back!
-		for _, tc := range []struct {
-			mode string
-			key  string
-			want error
-		}{
-			{"deterministic_overlay_full", "k-overlay", stqueue.ErrOverlayFull},
-			{"deterministic_not_primary", "k-notprimary", cluster.ErrNotPrimary},
-		} {
-			enqMode = tc.mode
-			beforeGets := getCalls.Load()
-			runD := ulid.Make()
-			itD := makeItem(acctID, envID, fnID, runD, "sgl-"+tc.key, queue.KindStart)
-			itD.Singleton = &queue.Singleton{Key: tc.key}
-			_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-				ID: "sgl-" + tc.key, FunctionID: fnID, WorkspaceID: envID, Data: itD,
-			}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-			require.ErrorIs(t, err, tc.want)
-			require.Equal(t, beforeGets, getCalls.Load(), "deterministic pre-commit error %v must skip GetItem", tc.want)
-			ownerD, err := sh.SingletonGetRunID(ctx, scope, tc.key)
-			require.NoError(t, err)
-			require.Nil(t, ownerD)
+		enqSgl := func(id, key string, runID ulid.ULID, at time.Time) queue.QueueItem {
+			t.Helper()
+			it := makeItem(acctID, envID, fnID, runID, id, queue.KindStart)
+			it.Singleton = &queue.Singleton{Key: key}
+			qi, eErr := sh.EnqueueItem(ctx, queue.QueueItem{
+				ID: id, FunctionID: fnID, WorkspaceID: envID, Data: it,
+			}, at, queue.EnqueueOpts{PassthroughJobId: true})
+			require.NoError(t, eErr)
+			return qi
 		}
+
+		now := clk.Now()
+		rCItem := ulid.MustNew(uint64(now.UnixMilli()), nil)
+		rCGroup := ulid.MustNew(uint64(now.UnixMilli()+1), nil)
+		rBulk := ulid.MustNew(uint64(now.UnixMilli()+60_000), nil)
+		rRem := ulid.MustNew(uint64(now.UnixMilli()+2), nil)
+
+		qiCItem := enqSgl("cold-citem", "k-cold-citem", rCItem, now.Add(time.Second))
+		_ = enqSgl("cold-cgroup", "k-cold-cgroup", rCGroup, now.Add(2*time.Second))
+		_ = enqSgl("cold-bulk", "k-cold-bulk", rBulk, now.Add(3*time.Second))
+		qiRem := enqSgl("cold-rem", "k-cold-rem", rRem, now.Add(4*time.Second))
+
+		// FlushAndCheckpoint spills items past MaxKHot=1 to real cold storage!
+		_, err = sh.FlushAndCheckpoint(ctx)
+		require.NoError(t, err)
+		st, err := sh.Client().Stats(ctx)
+		require.NoError(t, err)
+		require.Greater(t, st.ColdItemCount, int64(0), "items must be spilled to cold storage")
+
+		// 1. CancelItem
+		require.NoError(t, sh.CancelItem(ctx, qiCItem.ID))
+		owner, err := sh.SingletonGetRunID(ctx, scope, "k-cold-citem")
+		require.NoError(t, err)
+		require.Nil(t, owner)
+
+		// 2. CancelGroup
+		require.NoError(t, sh.CancelGroup(ctx, rCGroup, scope))
+		owner, err = sh.SingletonGetRunID(ctx, scope, "k-cold-cgroup")
+		require.NoError(t, err)
+		require.Nil(t, owner)
+
+		// 3. BulkCancel
+		require.NoError(t, sh.BulkCancel(ctx, fnID, now.Add(50*time.Second), now.Add(70*time.Second)))
+		owner, err = sh.SingletonGetRunID(ctx, scope, "k-cold-bulk")
+		require.NoError(t, err)
+		require.Nil(t, owner)
+
+		// 4. RemoveQueueItem
+		require.NoError(t, sh.RemoveQueueItem(ctx, scope, fnID.String(), qiRem.ID))
+		owner, err = sh.SingletonGetRunID(ctx, scope, "k-cold-rem")
+		require.NoError(t, err)
+		require.Nil(t, owner)
 	})
 
-	t.Run("b_step1_completed_step2_active_does_not_rollback_singleton", func(t *testing.T) {
+	t.Run("c_ambiguous_enqueue_outcome_unknown_retry_live_and_completed", func(t *testing.T) {
 		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, lb.Close()) })
 
-		runID := ulid.Make()
-		step2Enqueued := false
+		var injectUnknown atomic.Bool
+		injectUnknown.Store(true)
 		hook := &d11HookQueueClient{
 			QueueClient: lb,
 			enqueueFn: func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
-				if !step2Enqueued {
-					// Simulate: step1 committed, ran, completed (so GetItem(step1) returns ErrNotFound),
-					// and enqueued step2 for the SAME runID — all before step1's client received io.EOF!
-					step2Enqueued = true
-					step2QI := queue.QueueItem{
-						ID:          "step-2",
-						AtMS:        clk.NowMS(),
-						WallTimeMS:  clk.NowMS(),
-						FunctionID:  fnID,
-						WorkspaceID: envID,
-						Data:        makeItem(acctID, envID, fnID, runID, "step-2", queue.KindEdge),
-					}
-					payload, encErr := ssqueue.EncodeQueueItem(step2QI)
-					require.NoError(t, encErr)
-					_, enqErr := lb.Enqueue(ctx, stqueue.EnqueueReq{
-						Pointer: ssqueue.DefaultBucketKeyForItem(step2QI).PointerKey(),
-						ItemID:  []byte("step-2"),
-						GroupID: runID,
-						AtMS:    clk.NowMS(),
-						Payload: payload,
-					})
-					require.NoError(t, enqErr)
-					return stqueue.EnqueueResp{}, io.EOF
+				resp, eErr := lb.Enqueue(ctx, req)
+				if eErr == nil && injectUnknown.CompareAndSwap(true, false) {
+					return stqueue.EnqueueResp{}, stqueue.ErrMutationOutcomeUnknown
 				}
-				return lb.Enqueue(ctx, req)
+				return resp, eErr
 			},
 		}
 
@@ -758,185 +675,52 @@ func TestSingletonRollbackAmbiguousPostSendTCPAndStep2Race(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
-		step1 := makeItem(acctID, envID, fnID, runID, "step-1", queue.KindStart)
-		step1.Singleton = &queue.Singleton{Key: "k-step2-race"}
-		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "step-1", FunctionID: fnID, WorkspaceID: envID, Data: step1,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.ErrorIs(t, err, io.EOF)
-
-		// step1 is absent, but step2 is active (OutstandingJobCount == 1), so
-		// the singleton lock MUST NOT be rolled back!
-		owner, err := sh.SingletonGetRunID(ctx, scope, "k-step2-race")
-		require.NoError(t, err)
-		require.NotNil(t, owner, "singleton lock must NOT be rolled back while step2 is active for runID")
-		require.Equal(t, runID, *owner)
-	})
-
-	t.Run("c_acquireSingleton_recovers_on_ambiguous_KV_Put_error", func(t *testing.T) {
-		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, lb.Close()) })
-
-		baseKV := ssqueue.NewMemKV(clk)
-		var dropFirstPut atomic.Bool
-		dropFirstPut.Store(true)
-
-		kv := &hookKVBackend{
-			KVBackend: baseKV,
-			putFn: func(ctx context.Context, key string, value []byte, ttl time.Duration, expectedVersion int64) (uint64, error) {
-				if key == "sgl:lock:k-kv-ambig" && expectedVersion == 0 && dropFirstPut.CompareAndSwap(true, false) {
-					// Commit the NX Put (with no TTL!) to backing KV, then fail with ambiguous io.EOF.
-					_, putErr := baseKV.Put(context.WithoutCancel(ctx), key, value, ttl, expectedVersion)
-					require.NoError(t, putErr)
-					return 0, io.EOF
-				}
-				return baseKV.Put(ctx, key, value, ttl, expectedVersion)
-			},
+		run1 := ulid.Make()
+		sglKey := "ambiguous-outcome-sgl"
+		it := makeItem(acctID, envID, fnID, run1, "ambig-step-1", queue.KindStart)
+		it.Singleton = &queue.Singleton{Key: sglKey}
+		qiReq := queue.QueueItem{
+			ID: "ambig-step-1", FunctionID: fnID, WorkspaceID: envID, Data: it,
 		}
 
-		const grace = 30 * time.Second
-		sh, err := ssqueue.NewCluster(lb, kv,
-			ssqueue.WithClock(clk),
-			ssqueue.WithSingletonReconcileGrace(grace),
-			ssqueue.WithSingletonReconcileInterval(0),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, sh.Close()) })
+		// 1. Initial EnqueueItem commits on primary then drops reply (ErrMutationOutcomeUnknown).
+		_, err = sh.EnqueueItem(ctx, qiReq, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
 
-		run1 := ulid.Make()
-		it1 := makeItem(acctID, envID, fnID, run1, "kv-ambig-1", queue.KindStart)
-		it1.Singleton = &queue.Singleton{Key: "k-kv-ambig"}
-		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "kv-ambig-1", FunctionID: fnID, WorkspaceID: envID, Data: it1,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.ErrorIs(t, err, io.EOF)
-
-		// Option 1 (N3c): ambiguous KV Put does NOT delete lockKey blindly inline;
-		// instead it records on sgl:active so ReconcileSingletons cleans it up safely
-		// after Pass 1 + grace + Pass 2.
-		owner, err := sh.SingletonGetRunID(ctx, scope, "k-kv-ambig")
+		// Lock is atomically held by run1 despite the lost reply.
+		owner, err := sh.SingletonGetRunID(ctx, scope, sglKey)
 		require.NoError(t, err)
 		require.NotNil(t, owner)
 		require.Equal(t, run1, *owner)
 
-		rel, err := sh.ReconcileSingletons(ctx)
+		// 2. Retrying the exact same Step 1 while live hits ErrDuplicateItem ->
+		//    mapped to ErrQueueItemExists (NOT ErrQueueItemSingletonExists) and lock stays held!
+		_, err = sh.EnqueueItem(ctx, qiReq, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.ErrorIs(t, err, queue.ErrQueueItemExists)
+		require.NotErrorIs(t, err, queue.ErrQueueItemSingletonExists)
+		owner, err = sh.SingletonGetRunID(ctx, scope, sglKey)
 		require.NoError(t, err)
-		require.Zero(t, rel)
-		clk.Advance(grace)
-		rel, err = sh.ReconcileSingletons(ctx)
+		require.NotNil(t, owner)
+		require.Equal(t, run1, *owner)
+
+		// 3. Lease & Dequeue Step 1 -> lock atomically released!
+		lid, err := sh.Lease(ctx, qiReq, 10*time.Second, clk.Now())
 		require.NoError(t, err)
-		require.Equal(t, 1, rel)
-
-		owner, err = sh.SingletonGetRunID(ctx, scope, "k-kv-ambig")
+		qiLeased := qiReq
+		qiLeased.LeaseID = lid
+		require.NoError(t, sh.Dequeue(ctx, qiLeased, queue.DequeueMatchItemLease()))
+		owner, err = sh.SingletonGetRunID(ctx, scope, sglKey)
 		require.NoError(t, err)
-		require.Nil(t, owner, "sgl:lock:<key> must be released by ReconcileSingletons after ambiguous KV Put error")
+		require.Nil(t, owner)
 
-		// A new run can now acquire k-kv-ambig cleanly!
-		run2 := ulid.Make()
-		it2 := makeItem(acctID, envID, fnID, run2, "kv-ambig-2", queue.KindStart)
-		it2.Singleton = &queue.Singleton{Key: "k-kv-ambig"}
-		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "kv-ambig-2", FunctionID: fnID, WorkspaceID: envID, Data: it2,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		// 4. Late retry of the already-completed Step 1 hits seenRing (ErrIdempotentDuplicate) ->
+		//    mapped to ErrQueueItemExists AND MUST NOT re-acquire the singleton lock!
+		_, err = sh.EnqueueItem(ctx, qiReq, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
+		require.ErrorIs(t, err, queue.ErrQueueItemExists)
+		require.NotErrorIs(t, err, queue.ErrQueueItemSingletonExists)
+		owner, err = sh.SingletonGetRunID(ctx, scope, sglKey)
 		require.NoError(t, err)
-
-		// Also verify: if run2 already owns k-kv-ambig and a step-2 Put hits an
-		// ambiguous io.EOF, run2's active lock MUST NOT be deleted (inline OR by reconciler)!
-		kv.putFn = func(ctx context.Context, key string, value []byte, ttl time.Duration, expectedVersion int64) (uint64, error) {
-			if key == "sgl:lock:k-kv-ambig" && expectedVersion == 0 {
-				return 0, io.EOF
-			}
-			return baseKV.Put(ctx, key, value, ttl, expectedVersion)
-		}
-		it2Step2 := makeItem(acctID, envID, fnID, run2, "kv-ambig-2-step2", queue.KindEdge)
-		it2Step2.Singleton = &queue.Singleton{Key: "k-kv-ambig"}
-		_, err = sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "kv-ambig-2-step2", FunctionID: fnID, WorkspaceID: envID, Data: it2Step2,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.ErrorIs(t, err, io.EOF)
-		rel, err = sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Zero(t, rel)
-		clk.Advance(grace * 2)
-		rel, err = sh.ReconcileSingletons(ctx)
-		require.NoError(t, err)
-		require.Zero(t, rel)
-		ownerAfter, err := sh.SingletonGetRunID(ctx, scope, "k-kv-ambig")
-		require.NoError(t, err)
-		require.NotNil(t, ownerAfter)
-		require.Equal(t, run2, *ownerAfter, "step-2 ambiguous Put must not delete an already-owned active singleton lock")
-	})
-
-	t.Run("d_Dequeue_retry_hitting_ErrInvalidLease_after_item_deleted_releases_singleton", func(t *testing.T) {
-		for _, matchLease := range []bool{true, false} {
-			name := "unmatched"
-			if matchLease {
-				name = "MatchItemLease"
-			}
-			t.Run(name, func(t *testing.T) {
-				lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, lb.Close()) })
-
-				var dropAckReply atomic.Bool
-				dropAckReply.Store(true)
-
-				hook := &ackLeaseHookClient{
-					QueueClient: lb,
-					ackLeaseFn: func(ctx context.Context, req stqueue.AckLeaseReq) error {
-						if dropAckReply.CompareAndSwap(true, false) {
-							// First AckLease commits on the server, then loses its TCP reply!
-							require.NoError(t, lb.AckLease(ctx, req))
-							return io.EOF
-						}
-						// Second attempt hits real ErrInvalidLease because item is already gone.
-						return lb.AckLease(ctx, req)
-					},
-				}
-
-				sh, err := ssqueue.NewCluster(hook, ssqueue.NewMemKV(clk), ssqueue.WithClock(clk))
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, sh.Close()) })
-
-				runID := ulid.Make()
-				sglKey := "k-deq-retry-" + name
-				it := makeItem(acctID, envID, fnID, runID, "deq-retry-"+name, queue.KindStart)
-				it.Singleton = &queue.Singleton{Key: sglKey}
-				qi, err := sh.EnqueueItem(ctx, queue.QueueItem{
-					ID: "deq-retry-" + name, FunctionID: fnID, WorkspaceID: envID, Data: it,
-				}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-				require.NoError(t, err)
-
-				lid, err := sh.Lease(ctx, qi, 10*time.Second, clk.Now())
-				require.NoError(t, err)
-				qi.LeaseID = lid
-
-				var opts []queue.DequeueOptionFn
-				if matchLease {
-					opts = append(opts, queue.DequeueMatchItemLease())
-				}
-
-				// Attempt 1: AckLease committed, reply lost (io.EOF), singleton still held!
-				require.ErrorIs(t, sh.Dequeue(ctx, qi, opts...), io.EOF)
-				ownerBefore, err := sh.SingletonGetRunID(ctx, scope, sglKey)
-				require.NoError(t, err)
-				require.NotNil(t, ownerBefore)
-
-				// Attempt 2: AckLease returns ErrInvalidLease because item is already deleted;
-				// Dequeue MUST check GetItem -> ErrNotFound and release the singleton lock!
-				err = sh.Dequeue(ctx, qi, opts...)
-				if matchLease {
-					require.ErrorIs(t, err, queue.ErrQueueItemLeaseMismatch)
-				} else {
-					require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
-				}
-
-				ownerAfter, err := sh.SingletonGetRunID(ctx, scope, sglKey)
-				require.NoError(t, err)
-				require.Nil(t, ownerAfter, "singleton lock must be released on Dequeue retry after item already acked")
-			})
-		}
+		require.Nil(t, owner, "seenRing duplicate retry after completion MUST NOT re-acquire singleton lock")
 	})
 
 	t.Run("e_Lease_ambiguous_ConfirmLease_unclaims_matched_item", func(t *testing.T) {
@@ -977,67 +761,6 @@ func TestSingletonRollbackAmbiguousPostSendTCPAndStep2Race(t *testing.T) {
 		lid, err := sh.Lease(ctx, qi, 10*time.Second, clk.Now())
 		require.NoError(t, err, "item must not be orphaned with a 1-minute confirmed lease after ambiguous ConfirmLease error")
 		require.NotNil(t, lid)
-	})
-
-	t.Run("f_maybeReleaseSingletonForRun_deletes_lockKey_before_runKey_and_retries_transient_errors", func(t *testing.T) {
-		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, lb.Close()) })
-
-		baseKV := ssqueue.NewMemKV(clk)
-		var (
-			mu            sync.Mutex
-			deleteOrder   []string
-			lockDelFails  int
-			lockDelBudget = 2 // fail first 2 Delete(lockKey) attempts transiently
-		)
-		kv := &hookKVBackend{
-			KVBackend: baseKV,
-			deleteFn: func(ctx context.Context, key string, expectedVersion int64) error {
-				mu.Lock()
-				deleteOrder = append(deleteOrder, key)
-				if key == "sgl:lock:k-release-order" && lockDelFails < lockDelBudget {
-					lockDelFails++
-					mu.Unlock()
-					return io.EOF
-				}
-				mu.Unlock()
-				return baseKV.Delete(ctx, key, expectedVersion)
-			},
-		}
-
-		sh, err := ssqueue.NewCluster(lb, kv, ssqueue.WithClock(clk))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, sh.Close()) })
-
-		runID := ulid.Make()
-		it := makeItem(acctID, envID, fnID, runID, "sgl-release-order-job", queue.KindStart)
-		it.Singleton = &queue.Singleton{Key: "k-release-order"}
-		qi, err := sh.EnqueueItem(ctx, queue.QueueItem{
-			ID: "sgl-release-order-job", FunctionID: fnID, WorkspaceID: envID, Data: it,
-		}, clk.Now(), queue.EnqueueOpts{PassthroughJobId: true})
-		require.NoError(t, err)
-
-		lid, err := sh.Lease(ctx, qi, 10*time.Second, clk.Now())
-		require.NoError(t, err)
-		qi.LeaseID = lid
-
-		require.NoError(t, sh.Dequeue(ctx, qi, queue.DequeueMatchItemLease()))
-
-		// Lock must be released despite 2 transient Delete(lockKey) failures.
-		owner, err := sh.SingletonGetRunID(ctx, scope, "k-release-order")
-		require.NoError(t, err)
-		require.Nil(t, owner, "singleton lock must be released after transient KV Delete retries")
-
-		// Verify sgl:lock: was attempted and succeeded BEFORE sgl:run: was deleted!
-		mu.Lock()
-		order := append([]string(nil), deleteOrder...)
-		mu.Unlock()
-		require.Len(t, order, 4, "expected 3 lockKey attempts (2 fails + 1 success) followed by 1 runKey delete, got %v", order)
-		require.Equal(t, "sgl:lock:k-release-order", order[0])
-		require.Equal(t, "sgl:lock:k-release-order", order[1])
-		require.Equal(t, "sgl:lock:k-release-order", order[2])
-		require.Equal(t, "sgl:run:"+runID.String(), order[3])
 	})
 }
 

@@ -116,6 +116,8 @@ type QueueClient interface {
 	ListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error)
 	ReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error)
 	MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error
+	GetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error)
+	ReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error)
 	Close() error
 }
 

@@ -2379,3 +2379,76 @@ func (c *Client) QueueMutateItemByID(ctx context.Context, req stqueue.MutateItem
 	})
 	return err
 }
+
+// QueueGetSingleton reads the current owner GroupID of the singleton lock
+// (scopeL4, keyHash) from the queue shard owning QueueSlot(scopeL4).
+func (c *Client) QueueGetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error) {
+	var resp QueueGetSingletonResp
+	err := c.callQueueRoute(
+		ctx,
+		scopeL4,
+		MsgQueueGetSingleton,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueGetSingletonReq(dst, QueueGetSingletonReq{
+				Header:  hdr,
+				ScopeL4: scopeL4,
+				KeyHash: keyHash,
+			})
+		},
+		false,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueGetSingletonResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return [16]byte{}, false, mapQueueClientErr(wErr)
+	}
+	return resp.GroupID, resp.Found, nil
+}
+
+// QueueReleaseSingleton atomically releases the singleton lock (req.ScopeL4,
+// req.KeyHash) on the queue shard owning QueueSlot(req.ScopeL4). When
+// req.ExpectedGroupID is non-zero, release performs a CAS check and is retried
+// idempotently on ambiguous errors.
+func (c *Client) QueueReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error) {
+	var resp QueueReleaseSingletonResp
+	var zero [16]byte
+	idempotent := req.ExpectedGroupID != zero
+	err := c.callQueueRoute(
+		ctx,
+		req.ScopeL4,
+		MsgQueueReleaseSingleton,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueReleaseSingletonReq(dst, QueueReleaseSingletonReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		idempotent,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueReleaseSingletonResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return [16]byte{}, false, mapQueueClientErr(wErr)
+	}
+	return resp.PrevGroupID, resp.Released, nil
+}

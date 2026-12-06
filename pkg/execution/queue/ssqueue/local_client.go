@@ -341,6 +341,20 @@ func (b *LocalBackend) MutateItemByID(ctx context.Context, req stqueue.MutateIte
 	return b.table.MutateItemByID(ctx, req)
 }
 
+func (b *LocalBackend) GetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return [16]byte{}, false, err
+		}
+	}
+	gid, found := b.table.GetSingletonRunID(scopeL4, keyHash)
+	return gid, found, nil
+}
+
+func (b *LocalBackend) ReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error) {
+	return b.table.ReleaseSingleton(ctx, req)
+}
+
 func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWorkResp, error) {
 	if b.closed.Load() {
 		return ClaimWorkResp{}, stqueue.ErrClosed

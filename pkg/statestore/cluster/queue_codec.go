@@ -16,7 +16,7 @@ const (
 	queueItemKeyWireSize             = 16
 	queueClaimedItemMinWireSize      = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 8 + 8 + 4 + 1 + 4 + 4 + 4 + 8 + 8
 	queueAckLeaseMinWireSize         = queueItemKeyWireSize + 8 + 4 + 8
-	queueEnqueueReqMinWireSize       = queuePointerKeyWireSize + 4 + 16 + 8 + 2 + 4 + 2 + 1 + 4 + 4 + 8 + 4 + 2 + 8 + 1
+	queueEnqueueReqMinWireSize       = queuePointerKeyWireSize + 4 + 16 + 8 + 2 + 4 + 2 + 1 + 4 + 4 + 8 + 4 + 2 + 8 + 1 + 16 + 1 + 1
 	queueEnqueueRespWireSize         = 8 + queueItemKeyWireSize + 16
 	queueColdLocHintWireSize         = 4 + 8 + 2 + 1 + 1
 	queueGroupJobSummaryWireSize     = queueItemKeyWireSize + 16 + queuePointerKeyWireSize + 8 + 8 + 1 + 1 + 1 + queueColdLocHintWireSize
@@ -296,7 +296,7 @@ func appendQueueEnqueueReq(dst []byte, req QueueEnqueueReq) ([]byte, error) {
 		4 + len(req.Req.ConstraintKeys) +
 		4 + len(req.Req.Payload) +
 		8 + 4 + len(req.Req.KeySample) +
-		2 + 8 + 1
+		2 + 8 + 1 + 16 + 1 + 1
 	w := newBinWriterInto(dst, hint)
 	w.putClientHeader(req.Header)
 	w.putPointerKey(req.Req.Pointer)
@@ -314,6 +314,9 @@ func appendQueueEnqueueReq(dst []byte, req QueueEnqueueReq) ([]byte, error) {
 	w.putUint16(req.Req.PriorityHint)
 	w.putUint64(req.Req.PriorityVersion)
 	w.putUint8(req.Req.PriorityScopeLevel)
+	w.putBytes16(req.Req.SingletonKeyHash)
+	w.putBool(req.Req.HasSingletonKey)
+	w.putBool(req.Req.TrackSingleton)
 	return w.buf, nil
 }
 
@@ -368,6 +371,15 @@ func DecodeQueueEnqueueReq(b []byte) (QueueEnqueueReq, error) {
 		return req, err
 	}
 	if req.Req.PriorityScopeLevel, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.Req.SingletonKeyHash, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.HasSingletonKey, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.Req.TrackSingleton, err = r.getBool(); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -1275,6 +1287,9 @@ func (w *binWriter) putEnqueueReq(req stqueue.EnqueueReq) {
 	w.putUint16(req.PriorityHint)
 	w.putUint64(req.PriorityVersion)
 	w.putUint8(req.PriorityScopeLevel)
+	w.putBytes16(req.SingletonKeyHash)
+	w.putBool(req.HasSingletonKey)
+	w.putBool(req.TrackSingleton)
 }
 
 func (r *binReader) getEnqueueReq() (stqueue.EnqueueReq, error) {
@@ -1323,6 +1338,15 @@ func (r *binReader) getEnqueueReq() (stqueue.EnqueueReq, error) {
 		return req, err
 	}
 	if req.PriorityScopeLevel, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.SingletonKeyHash, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.HasSingletonKey, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.TrackSingleton, err = r.getBool(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -4475,6 +4499,164 @@ func DecodeQueueMutateItemByIDResp(b []byte) (QueueMutateItemByIDResp, error) {
 	var err error
 	if resp.Err, err = r.getWireError(); err != nil {
 		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueGetSingleton ---
+
+func EncodeQueueGetSingletonReq(req QueueGetSingletonReq) ([]byte, error) {
+	return appendQueueGetSingletonReq(nil, req)
+}
+
+func appendQueueGetSingletonReq(dst []byte, req QueueGetSingletonReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+16+16)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.ScopeL4)
+	w.putBytes16(req.KeyHash)
+	return w.buf, nil
+}
+
+func DecodeQueueGetSingletonReq(b []byte) (QueueGetSingletonReq, error) {
+	r := newBinReader(b)
+	var req QueueGetSingletonReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.ScopeL4, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.KeyHash, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueGetSingletonResp(resp QueueGetSingletonResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		hint += 1 + 16
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code != WireErrNone {
+		return w.buf, nil
+	}
+	w.putBool(resp.Found)
+	if resp.Found {
+		w.putBytes16(resp.GroupID)
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueGetSingletonResp(b []byte) (QueueGetSingletonResp, error) {
+	r := newBinReader(b)
+	var resp QueueGetSingletonResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code != WireErrNone {
+		if err := r.checkDone(); err != nil {
+			return resp, err
+		}
+		return resp, nil
+	}
+	if resp.Found, err = r.getBool(); err != nil {
+		return resp, err
+	}
+	if resp.Found {
+		if resp.GroupID, err = r.getBytes16(); err != nil {
+			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueReleaseSingleton ---
+
+func EncodeQueueReleaseSingletonReq(req QueueReleaseSingletonReq) ([]byte, error) {
+	return appendQueueReleaseSingletonReq(nil, req)
+}
+
+func appendQueueReleaseSingletonReq(dst []byte, req QueueReleaseSingletonReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+16+16+16)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.Req.ScopeL4)
+	w.putBytes16(req.Req.KeyHash)
+	w.putBytes16(req.Req.ExpectedGroupID)
+	return w.buf, nil
+}
+
+func DecodeQueueReleaseSingletonReq(b []byte) (QueueReleaseSingletonReq, error) {
+	r := newBinReader(b)
+	var req QueueReleaseSingletonReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.ScopeL4, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.KeyHash, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.ExpectedGroupID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueReleaseSingletonResp(resp QueueReleaseSingletonResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		hint += 1 + 16
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code != WireErrNone {
+		return w.buf, nil
+	}
+	w.putBool(resp.Released)
+	if resp.Released {
+		w.putBytes16(resp.PrevGroupID)
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueReleaseSingletonResp(b []byte) (QueueReleaseSingletonResp, error) {
+	r := newBinReader(b)
+	var resp QueueReleaseSingletonResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code != WireErrNone {
+		if err := r.checkDone(); err != nil {
+			return resp, err
+		}
+		return resp, nil
+	}
+	if resp.Released, err = r.getBool(); err != nil {
+		return resp, err
+	}
+	if resp.Released {
+		if resp.PrevGroupID, err = r.getBytes16(); err != nil {
+			return resp, err
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return resp, err

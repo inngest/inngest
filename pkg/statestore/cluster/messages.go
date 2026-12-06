@@ -122,6 +122,8 @@ const (
 	MsgQueueListPointers      uint8 = 158
 	MsgQueueReadyPointers     uint8 = 159
 	MsgQueueMutateItemByID    uint8 = 160
+	MsgQueueGetSingleton      uint8 = 161
+	MsgQueueReleaseSingleton  uint8 = 162
 )
 
 const (

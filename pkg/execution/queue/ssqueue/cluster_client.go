@@ -290,6 +290,20 @@ func (q *clusterQueueClient) MutateItemByID(ctx context.Context, req stqueue.Mut
 	return q.c.QueueMutateItemByID(ctx, req)
 }
 
+func (q *clusterQueueClient) GetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error) {
+	if q.c == nil {
+		return [16]byte{}, false, errNilClusterClient
+	}
+	return q.c.QueueGetSingleton(ctx, scopeL4, keyHash)
+}
+
+func (q *clusterQueueClient) ReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error) {
+	if q.c == nil {
+		return [16]byte{}, false, errNilClusterClient
+	}
+	return q.c.QueueReleaseSingleton(ctx, req)
+}
+
 // Close is a no-op; the caller owns the underlying *cluster.Client lifecycle.
 func (q *clusterQueueClient) Close() error { return nil }
 
@@ -301,10 +315,7 @@ type clusterKVBackend struct {
 	c *cluster.Client
 }
 
-var (
-	_ KVBackend     = (*clusterKVBackend)(nil)
-	_ KVListBackend = (*clusterKVBackend)(nil)
-)
+var _ KVBackend = (*clusterKVBackend)(nil)
 
 // NewClusterKVBackend adapts a replicated *cluster.Client to ssqueue.KVBackend.
 // It uses the same kvStoreKey key encoding and CAS / error semantics as
@@ -368,45 +379,6 @@ func (k *clusterKVBackend) Delete(ctx context.Context, key string, expectedVersi
 		return ErrKVConflict
 	}
 	return err
-}
-
-func (k *clusterKVBackend) ListPush(ctx context.Context, listKey string, entry []byte) error {
-	if k.c == nil {
-		return fmt.Errorf("%w", errNilClusterClient)
-	}
-	_, err := k.c.KVListPush(ctx, kvstore.PushReq{
-		Key: kvStoreListKey(listKey),
-		Item: kvstore.Item{
-			ID:    kvStoreListItemID(entry),
-			Value: entry,
-		},
-	})
-	return err
-}
-
-func (k *clusterKVBackend) ListPeek(ctx context.Context, listKey string, limit int) ([][]byte, error) {
-	if k.c == nil {
-		return nil, fmt.Errorf("%w", errNilClusterClient)
-	}
-	items, err := k.c.KVListPeek(ctx, kvStoreListKey(listKey), limit, kvstore.NoMaxSeq)
-	if err != nil {
-		return nil, err
-	}
-	out := make([][]byte, len(items))
-	for i := range items {
-		out[i] = items[i].Value
-	}
-	return out, nil
-}
-
-func (k *clusterKVBackend) ListRemove(ctx context.Context, listKey string, entry []byte) error {
-	if k.c == nil {
-		return fmt.Errorf("%w", errNilClusterClient)
-	}
-	return k.c.KVListRemove(ctx, kvstore.RemoveReq{
-		Key: kvStoreListKey(listKey),
-		IDs: []string{kvStoreListItemID(entry)},
-	})
 }
 
 // Close is a no-op; the caller owns the underlying *cluster.Client lifecycle.

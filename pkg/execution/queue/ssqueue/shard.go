@@ -18,7 +18,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/queue"
-	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -66,9 +65,6 @@ type Shard struct {
 	ewma     map[uuid.UUID]int64
 	ewmaRing []uuid.UUID
 	ewmaHead int
-
-	reconcileCancel context.CancelFunc
-	reconcileWG     sync.WaitGroup
 }
 
 const maxEWMAEntries = 16384
@@ -140,7 +136,7 @@ func NewCluster(qClient QueueClient, kvBackend KVBackend, opts ...Option) (*Shar
 func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 	var ownerID [16]byte
 	_, _ = crand.Read(ownerID[:])
-	s := &Shard{
+	return &Shard{
 		opts:    o,
 		qopts:   queue.NewQueueOptions(o.queueOpts...),
 		clock:   o.clock,
@@ -149,34 +145,11 @@ func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
 		ownerID: ownerID,
 		ewma:    make(map[uuid.UUID]int64),
 	}
-	if _, hasList := kv.(KVListBackend); hasList && o.singletonReconcileInterval > 0 {
-		recCtx, recCancel := context.WithCancel(context.Background())
-		s.reconcileCancel = recCancel
-		s.reconcileWG.Add(1)
-		go func(interval time.Duration) {
-			defer s.reconcileWG.Done()
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-recCtx.Done():
-					return
-				case <-ticker.C:
-					_, _ = s.ReconcileSingletons(recCtx)
-				}
-			}
-		}(o.singletonReconcileInterval)
-	}
-	return s
 }
 
 // Close shuts down background maintenance loops and releases owned storage
 // resources.
 func (s *Shard) Close() error {
-	if s.reconcileCancel != nil {
-		s.reconcileCancel()
-		s.reconcileWG.Wait()
-	}
 	var firstErr error
 	if s.ownsCli && s.client != nil {
 		if err := s.client.Close(); err != nil && firstErr == nil {
@@ -599,24 +572,8 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 		i.IdempotencyPeriod = opts.IdempotencyPeriod
 	}
 
-	// Acquire singleton lock if requested.
-	var (
-		acquiredSingleton     bool
-		singletonAcquiredAtMS int64
-	)
-	if singleton != nil && singleton.Key != "" {
-		var err error
-		acquiredSingleton, singletonAcquiredAtMS, err = s.acquireSingleton(ctx, singleton.Key, i.Data.Identifier.RunID)
-		if err != nil {
-			return i, err
-		}
-	}
-
 	payload, err := EncodeQueueItem(i)
 	if err != nil {
-		if acquiredSingleton {
-			s.rollbackSingleton(ctx, singleton.Key, i.Data.Identifier.RunID, singletonAcquiredAtMS)
-		}
 		return i, err
 	}
 
@@ -645,6 +602,11 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 		Payload:        payload,
 		RawKeyHash:     rawKeyHash,
 		KeySample:      keySample,
+		TrackSingleton: queueNameForItem(i) == "",
+	}
+	if singleton != nil && singleton.Key != "" {
+		enqReq.HasSingletonKey = true
+		enqReq.SingletonKeyHash = stqueue.HashSingletonKey(singleton.Key)
 	}
 	if prioHint > 0 {
 		enqReq.PriorityHint = prioHint
@@ -653,20 +615,8 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 
 	resp, err := s.client.Enqueue(ctx, enqReq)
 	if err != nil {
-		if acquiredSingleton && isDeterministicPreCommitEnqueueErr(err) {
-			// Strict Rule 1 (N3 Option 1): Roll back sgl:lock:<key> inline ONLY on
-			// deterministic pre-commit allowlisted errors. When the outcome is in
-			// doubt (ErrMutationOutcomeUnknown, TCP EOF, DeadlineExceeded, etc.),
-			// a staged record may still commit on a promoted follower — keep
-			// sgl:lock:<key> held (tracked in sgl:active) so ONLY the level-triggered
-			// reconciler releases it after two agreeing passes separated by reconcileGrace.
-			checkCtx := ctx
-			var cancelCheck context.CancelFunc
-			if checkCtx == nil || checkCtx.Err() != nil {
-				checkCtx, cancelCheck = freshCheckCtx(ctx)
-				defer cancelCheck()
-			}
-			s.rollbackSingleton(checkCtx, singleton.Key, i.Data.Identifier.RunID, singletonAcquiredAtMS)
+		if errors.Is(err, stqueue.ErrSingletonExists) {
+			return i, queue.ErrQueueItemSingletonExists
 		}
 		if errors.Is(err, stqueue.ErrDuplicateItem) {
 			var zero [16]byte
@@ -822,20 +772,6 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 
 	leaseID := EncodeLeaseID(confirmedExpiryMS, ptr.Slot(), matched.LeaseToken)
 	return &leaseID, nil
-}
-
-func isDeterministicPreCommitEnqueueErr(err error) bool {
-	if isMutationOutcomeUnknown(err) {
-		return false
-	}
-	return errors.Is(err, stqueue.ErrDuplicateItem) ||
-		errors.Is(err, stqueue.ErrIdempotentDuplicate) ||
-		errors.Is(err, stqueue.ErrInvalidArg) ||
-		errors.Is(err, stqueue.ErrOverlayFull) ||
-		errors.Is(err, stqueue.ErrArenaFull) ||
-		errors.Is(err, cluster.ErrNotPrimary) ||
-		errors.Is(err, cluster.ErrWrongShard) ||
-		errors.Is(err, cluster.ErrShardNotFound)
 }
 
 func isMutationOutcomeUnknown(err error) bool {
@@ -1097,15 +1033,6 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 		})
 		if errors.Is(err, stqueue.ErrInvalidLease) {
 			if o.MatchItemLease {
-				// If a prior AckLease committed and dropped its reply, this retry
-				// hits ErrInvalidLease because the item is already deleted. Still
-				// release the singleton lock if the item is gone and no run jobs remain.
-				if _, getErr := s.client.GetItem(ctx, stqueue.GetItemReq{
-					ItemIDHash: itemHash,
-					GroupScope: s.groupScopeForItem(ctx, i),
-				}); errors.Is(getErr, stqueue.ErrNotFound) {
-					s.maybeReleaseSingletonForRun(ctx, queue.ScopeFromQueueItem(i), i.Data.Identifier.RunID)
-				}
 				return queue.ErrQueueItemLeaseMismatch
 			}
 			// Fall back to unleased deletion if the item is still live unleased.
@@ -1122,7 +1049,6 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 				return queue.ErrQueueItemLeaseMismatch
 			}
 			if errors.Is(merr, stqueue.ErrNotFound) {
-				s.maybeReleaseSingletonForRun(ctx, queue.ScopeFromQueueItem(i), i.Data.Identifier.RunID)
 				return queue.ErrQueueItemNotFound
 			}
 			if merr != nil {
@@ -1143,7 +1069,6 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 		}
 	}
 
-	s.maybeReleaseSingletonForRun(ctx, queue.ScopeFromQueueItem(i), i.Data.Identifier.RunID)
 	return nil
 }
 

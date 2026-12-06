@@ -369,3 +369,26 @@ type QueueMutateItemByIDReq struct {
 type QueueMutateItemByIDResp struct {
 	Err WireError
 }
+
+type QueueGetSingletonReq struct {
+	Header  ClientHeader
+	ScopeL4 [16]byte
+	KeyHash [16]byte
+}
+
+type QueueGetSingletonResp struct {
+	Err     WireError
+	Found   bool
+	GroupID [16]byte
+}
+
+type QueueReleaseSingletonReq struct {
+	Header ClientHeader
+	Req    stqueue.ReleaseSingletonReq
+}
+
+type QueueReleaseSingletonResp struct {
+	Err         WireError
+	Released    bool
+	PrevGroupID [16]byte
+}

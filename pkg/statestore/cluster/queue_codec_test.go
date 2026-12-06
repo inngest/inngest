@@ -71,6 +71,9 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 						PriorityHint:       250,
 						PriorityVersion:    98765,
 						PriorityScopeLevel: stqueue.ScopeLevelL3,
+						SingletonKeyHash:   stqueue.HashSingletonKey("codec-sgl-key"),
+						HasSingletonKey:    true,
+						TrackSingleton:     true,
 					},
 				},
 				want: QueueEnqueueReq{
@@ -91,6 +94,9 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 						PriorityHint:       250,
 						PriorityVersion:    98765,
 						PriorityScopeLevel: stqueue.ScopeLevelL3,
+						SingletonKeyHash:   stqueue.HashSingletonKey("codec-sgl-key"),
+						HasSingletonKey:    true,
+						TrackSingleton:     true,
 					},
 				},
 			},
@@ -739,6 +745,7 @@ func TestQueueCodecWireErrors(t *testing.T) {
 		{"ErrCanceled", stqueue.ErrCanceled, WireErrQueueCanceled},
 		{"ErrClosed", stqueue.ErrClosed, WireErrQueueClosed},
 		{"ErrFenced", stqueue.ErrFenced, WireErrQueueFenced},
+		{"ErrSingletonExists", stqueue.ErrSingletonExists, WireErrQueueSingletonExists},
 		{"ErrLimitExceeded", statestore.ErrLimitExceeded, WireErrLimitExceeded},
 	}
 
@@ -1410,5 +1417,53 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 		}, EncodeQueueMutateItemByIDReq, DecodeQueueMutateItemByIDReq)
 		assertCodecRoundTrip(t, "MutateItemByIDResp/ok", QueueMutateItemByIDResp{}, EncodeQueueMutateItemByIDResp, DecodeQueueMutateItemByIDResp)
 		assertCodecRoundTrip(t, "MutateItemByIDResp/err", QueueMutateItemByIDResp{Err: sampleWireErr}, EncodeQueueMutateItemByIDResp, DecodeQueueMutateItemByIDResp)
+	})
+
+	t.Run("GetSingleton", func(t *testing.T) {
+		keyHash := stqueue.HashSingletonKey("wire-sgl-1")
+		assertCodecRoundTrip(t, "GetSingletonReq", QueueGetSingletonReq{
+			Header:  hdr,
+			ScopeL4: scope1,
+			KeyHash: keyHash,
+		}, EncodeQueueGetSingletonReq, DecodeQueueGetSingletonReq)
+		assertCodecRoundTrip(t, "GetSingletonResp/found", QueueGetSingletonResp{
+			Found:   true,
+			GroupID: gid1,
+		}, EncodeQueueGetSingletonResp, DecodeQueueGetSingletonResp)
+		assertCodecRoundTrip(t, "GetSingletonResp/absent", QueueGetSingletonResp{
+			Found: false,
+		}, EncodeQueueGetSingletonResp, DecodeQueueGetSingletonResp)
+		assertCodecRoundTrip(t, "GetSingletonResp/err", QueueGetSingletonResp{
+			Err: sampleWireErr,
+		}, EncodeQueueGetSingletonResp, DecodeQueueGetSingletonResp)
+	})
+
+	t.Run("ReleaseSingleton", func(t *testing.T) {
+		keyHash := stqueue.HashSingletonKey("wire-sgl-2")
+		assertCodecRoundTrip(t, "ReleaseSingletonReq/cas", QueueReleaseSingletonReq{
+			Header: hdr,
+			Req: stqueue.ReleaseSingletonReq{
+				ScopeL4:         scope1,
+				KeyHash:         keyHash,
+				ExpectedGroupID: gid1,
+			},
+		}, EncodeQueueReleaseSingletonReq, DecodeQueueReleaseSingletonReq)
+		assertCodecRoundTrip(t, "ReleaseSingletonReq/unconditional", QueueReleaseSingletonReq{
+			Header: hdr,
+			Req: stqueue.ReleaseSingletonReq{
+				ScopeL4: scope1,
+				KeyHash: keyHash,
+			},
+		}, EncodeQueueReleaseSingletonReq, DecodeQueueReleaseSingletonReq)
+		assertCodecRoundTrip(t, "ReleaseSingletonResp/released", QueueReleaseSingletonResp{
+			Released:    true,
+			PrevGroupID: gid1,
+		}, EncodeQueueReleaseSingletonResp, DecodeQueueReleaseSingletonResp)
+		assertCodecRoundTrip(t, "ReleaseSingletonResp/noop", QueueReleaseSingletonResp{
+			Released: false,
+		}, EncodeQueueReleaseSingletonResp, DecodeQueueReleaseSingletonResp)
+		assertCodecRoundTrip(t, "ReleaseSingletonResp/err", QueueReleaseSingletonResp{
+			Err: sampleWireErr,
+		}, EncodeQueueReleaseSingletonResp, DecodeQueueReleaseSingletonResp)
 	})
 }

@@ -3543,3 +3543,676 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 		}
 	}
 }
+
+// TestQueueSingletonReplicaParityFailoverAndCatchup drives atomic singleton
+// locks across all queue operations (Enqueue with duplicate/seenRing retries,
+// follow-up step tracking, Requeue, AckLease, CancelItem, CancelPointer,
+// CancelGroup, BulkCancel, MutateItemByID(Delete), ReleaseSingleton), cold
+// spill, primary failover, and 2-family (Block + Pebble Aux) TCP snapshot
+// catchup on a real 3-node TCP cluster, verifying primary and follower
+// SingletonSnapshot() are bit-for-bit identical and VerifySingletonInvariants()
+// == nil on every replica at every checkpoint.
+func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
+	ctx := context.Background()
+	const (
+		numNodes       = 3
+		numQueueShards = 2
+		rf             = 2
+		leaseTTL       = 600 * time.Millisecond
+		maxDrift       = 50 * time.Millisecond
+		reportInterval = 50 * time.Millisecond
+	)
+
+	clk := sys.NewRealClock()
+	nodeIDs := []string{"n1", "n2", "n3"}
+	azs := map[string]string{"n1": "az-a", "n2": "az-b", "n3": "az-c"}
+	dataDirs := make(map[string]string, numNodes)
+	addrs := make(map[string]string, numNodes)
+	bootSeq := make(map[string]int, numNodes)
+
+	var handlerMu sync.RWMutex
+	handlers := make(map[string]func(context.Context, uint8, []byte) (uint8, []byte, error), numNodes)
+
+	var closedMu sync.Mutex
+	closedNodes := make(map[string]bool, numNodes)
+	rawTransports := make(map[string]*tcp.Transport, numNodes)
+	spyTransports := make(map[string]*catchupStartSpyTransport, numNodes)
+	nodes := make(map[string]*Node, numNodes)
+
+	newNodeTCPTransport := func(id string) (*tcp.Transport, *catchupStartSpyTransport, string) {
+		t.Helper()
+		tr := tcp.New(tcp.Config{
+			ControlStreamsPerNode: 2,
+			BulkStreamsPerNode:    2,
+		})
+		nodeID := id
+		addr, err := tr.Listen("127.0.0.1:0", func(callCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			handlerMu.RLock()
+			h := handlers[nodeID]
+			handlerMu.RUnlock()
+			if h == nil {
+				return 0, nil, ErrPeerUnavailable
+			}
+			return h(callCtx, msgID, payload)
+		})
+		require.NoError(t, err, "tcp listen %s", id)
+		return tr, newCatchupStartSpyTransport(tr), addr
+	}
+
+	for _, id := range nodeIDs {
+		dataDirs[id] = t.TempDir()
+		bootSeq[id] = 1
+		tr, spy, addr := newNodeTCPTransport(id)
+		rawTransports[id] = tr
+		spyTransports[id] = spy
+		addrs[id] = addr
+	}
+
+	leaderNodeID := nodeIDs[1]
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   leaderNodeID,
+		LeaderAddr: addrs[leaderNodeID],
+		LeaseTTL:   leaseTTL,
+		MaxDrift:   maxDrift,
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+
+	initNodes := make([]NodeRow, numNodes)
+	for i, id := range nodeIDs {
+		initNodes[i] = NodeRow{
+			ID:     id,
+			Addr:   addrs[id],
+			AZ:     azs[id],
+			BootID: fmt.Sprintf("%s-boot-%d", id, bootSeq[id]),
+			Voter:  true,
+		}
+	}
+	_, err := coord.Propose(ctx, Command{
+		Type:           CmdInit,
+		Nodes:          initNodes,
+		RF:             rf,
+		NumQueueShards: numQueueShards,
+		LeaseTTLMS:     leaseTTL.Milliseconds(),
+		MaxDriftMS:     maxDrift.Milliseconds(),
+	})
+	require.NoError(t, err)
+
+	makeNodeConfig := func(id, addr, bootID string, tr RPCTransport) NodeConfig {
+		return NodeConfig{
+			NodeID:                      id,
+			Addr:                        addr,
+			AZ:                          azs[id],
+			BootID:                      bootID,
+			Voter:                       true,
+			DataDir:                     dataDirs[id],
+			Clock:                       clk,
+			Coordinator:                 coord,
+			Transport:                   tr,
+			WALSegmentBytes:             32 << 10,
+			WALKeepReplayBytes:          0,
+			ReportInterval:              reportInterval,
+			KeyTTL:                      24 * time.Hour,
+			ClaimTTL:                    24 * time.Hour,
+			QueueUseMemCold:             false,
+			QueueUseMemColdIndex:        false,
+			QueueColdIndexMemTableBytes: 4 << 20,
+			QueueTableOpts: func(_ uint32) stqueue.TableOptions {
+				return stqueue.TableOptions{
+					OverlayBytes:   4 << 20,
+					ArenaMaxBytes:  512 << 10,
+					MaxKHot:        2,
+					MinKHot:        1,
+					L0SlotMaxBytes: 1 << 10,
+				}
+			},
+			QueueLeaderInterval:        40 * time.Millisecond,
+			QueueMaintInterval:         150 * time.Millisecond,
+			KVCommitPersistInterval:    20 * time.Millisecond,
+			KVCommitPersistMinInterval: 5 * time.Millisecond,
+		}
+	}
+
+	stopNode := func(id string) {
+		closedMu.Lock()
+		if closedNodes[id] {
+			closedMu.Unlock()
+			return
+		}
+		closedNodes[id] = true
+		n := nodes[id]
+		tr := rawTransports[id]
+		closedMu.Unlock()
+
+		handlerMu.Lock()
+		delete(handlers, id)
+		handlerMu.Unlock()
+
+		if n != nil {
+			_ = n.Close()
+		}
+		if tr != nil {
+			_ = tr.Close()
+		}
+	}
+
+	wipeAndRestartNode := func(id string) *catchupStartSpyTransport {
+		t.Helper()
+		stopNode(id)
+
+		require.NoError(t, os.RemoveAll(dataDirs[id]), "wipe DataDir for %s", id)
+		require.NoError(t, os.MkdirAll(dataDirs[id], 0o755), "recreate DataDir for %s", id)
+
+		closedMu.Lock()
+		bootSeq[id]++
+		bootID := fmt.Sprintf("%s-boot-%d", id, bootSeq[id])
+		closedMu.Unlock()
+
+		tr, spy, addr := newNodeTCPTransport(id)
+		node, nErr := NewNode(makeNodeConfig(id, addr, bootID, spy))
+		require.NoError(t, nErr, "restart NewNode %s", id)
+
+		handlerMu.Lock()
+		handlers[id] = node.HandleRPC
+		handlerMu.Unlock()
+
+		closedMu.Lock()
+		rawTransports[id] = tr
+		spyTransports[id] = spy
+		addrs[id] = addr
+		nodes[id] = node
+		closedNodes[id] = false
+		closedMu.Unlock()
+
+		require.NoError(t, node.Start(ctx), "restart Start %s", id)
+		return spy
+	}
+
+	t.Cleanup(func() {
+		for _, id := range nodeIDs {
+			stopNode(id)
+		}
+	})
+
+	for _, id := range nodeIDs {
+		node, nErr := NewNode(makeNodeConfig(id, addrs[id], fmt.Sprintf("%s-boot-%d", id, bootSeq[id]), spyTransports[id]))
+		require.NoError(t, nErr, "NewNode %s", id)
+		nodes[id] = node
+		handlerMu.Lock()
+		handlers[id] = node.HandleRPC
+		handlerMu.Unlock()
+	}
+	for _, id := range nodeIDs {
+		require.NoError(t, nodes[id].Start(ctx), "Start %s", id)
+	}
+
+	queueTCPWaitUntil(t, 12*time.Second, "queue shards open and RF=2 InSync", func() bool {
+		tbl := coord.Table()
+		if len(tbl.QueueShardIDs) != numQueueShards {
+			return false
+		}
+		for _, sr := range tbl.Shards {
+			if sr.Kind != ShardKindQueue {
+				continue
+			}
+			if sr.Primary == "" || sr.MinCommittedTerm < sr.Term || len(sr.InSync) < rf {
+				return false
+			}
+			rep := nodes[sr.Primary].Replica(sr.ShardID)
+			if rep == nil || !rep.IsOpen() || rep.Mode() != ModePrimary {
+				return false
+			}
+			qs := nodes[sr.Primary].QueueShard(sr.ShardID)
+			if qs == nil || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+				return false
+			}
+			for _, peer := range sr.InSync {
+				if peer == sr.Primary {
+					continue
+				}
+				if nodes[peer].Replica(sr.ShardID) == nil {
+					return false
+				}
+				if r := rep.Replicator(); r == nil || r.PeerAckedLSN(peer) < 1 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	seeds := make([]string, len(nodeIDs))
+	for i, id := range nodeIDs {
+		seeds[i] = addrs[id]
+	}
+	clientTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 2,
+		BulkStreamsPerNode:    2,
+	})
+	t.Cleanup(func() { _ = clientTr.Close() })
+
+	client, err := NewClient(ClientConfig{
+		Transport: clientTr,
+		Seeds:     seeds,
+		Clock:     clk,
+	})
+	require.NoError(t, err)
+
+	// Pick a queue shard whose primary is NOT leaderNodeID so killing it
+	// preserves the coordinator leader and triggers clean failover.
+	tbl := coord.Table()
+	sid := tbl.QueueShardIDs[0]
+	srInit, ok := tbl.Shard(sid)
+	require.True(t, ok)
+	if srInit.Primary == leaderNodeID {
+		sid = tbl.QueueShardIDs[1]
+		srInit, ok = tbl.Shard(sid)
+		require.True(t, ok)
+	}
+	origPrimary := srInit.Primary
+	require.NotEqual(t, leaderNodeID, origPrimary)
+	var survivingFollower string
+	for _, r := range srInit.InSync {
+		if r != origPrimary {
+			survivingFollower = r
+			break
+		}
+	}
+	require.NotEmpty(t, survivingFollower)
+
+	ctrl := NewController(coord, nodes[survivingFollower].ControllerConfig(ControllerConfig{
+		Clock:                  clk,
+		LeaseTTL:               leaseTTL,
+		MaxDrift:               maxDrift,
+		NodeDeadAfter:          400 * time.Millisecond,
+		StepInterval:           50 * time.Millisecond,
+		RF1CircuitBreakerRatio: 1.0,
+	}))
+	ctrl.Start(ctx)
+	t.Cleanup(ctrl.Stop)
+
+	// Helper: assert all InSync replicas converged, have bit-for-bit identical
+	// SingletonSnapshot(), and satisfy VerifySingletonInvariants() == nil.
+	assertReplicaSingletonParity := func(label string) {
+		t.Helper()
+		var primarySnap []stqueue.SingletonSnapshotEntry
+		queueTCPWaitUntil(t, 8*time.Second, "singleton parity: "+label, func() bool {
+			sr, exists := coord.Table().Shard(sid)
+			if !exists || sr.Primary == "" || len(sr.InSync) < rf {
+				return false
+			}
+			pQS := nodes[sr.Primary].QueueShard(sid)
+			if pQS == nil || pQS.HasPendingApply() {
+				return false
+			}
+			targetLSN := pQS.CommittedLSN()
+			if pQS.AppliedLSN() < targetLSN {
+				return false
+			}
+			pSnap := pQS.Table().SingletonSnapshot()
+			for _, nid := range sr.InSync {
+				qs := nodes[nid].QueueShard(sid)
+				if qs == nil || qs.HasPendingApply() || qs.AppliedLSN() < targetLSN {
+					return false
+				}
+				if qs.Table().VerifySingletonInvariants() != nil {
+					return false
+				}
+				if !stqueue.SingletonSnapshotsEqual(pSnap, qs.Table().SingletonSnapshot()) {
+					return false
+				}
+			}
+			primarySnap = pSnap
+			return true
+		})
+		sr, exists := coord.Table().Shard(sid)
+		require.True(t, exists)
+		for _, nid := range sr.InSync {
+			qs := nodes[nid].QueueShard(sid)
+			require.NoError(t, qs.Table().VerifySingletonInvariants(), "%s node %s invariants", label, nid)
+			require.True(t, stqueue.SingletonSnapshotsEqual(primarySnap, qs.Table().SingletonSnapshot()),
+				"%s node %s singleton snapshot diverged from primary", label, nid)
+		}
+	}
+
+	makeULIDGroup := func(tsMS int64, seq byte) [16]byte {
+		var g [16]byte
+		g[0] = byte(tsMS >> 40)
+		g[1] = byte(tsMS >> 32)
+		g[2] = byte(tsMS >> 24)
+		g[3] = byte(tsMS >> 16)
+		g[4] = byte(tsMS >> 8)
+		g[5] = byte(tsMS)
+		g[15] = seq
+		return g
+	}
+
+	scopeL4 := findQueueGroupForShard(t, coord.Table(), sid, 8101)
+	ptr1 := makeQueuePointerForGroup(scopeL4, 1, 10)
+	ptr2 := makeQueuePointerForGroup(scopeL4, 2, 20)
+	ptr3 := makeQueuePointerForGroup(scopeL4, 3, 30)
+	nowMS := clk.NowMS()
+
+	// 1. Acquire lock kAck with run1 (step 1 + follow-up step 2), verify conflict for run2,
+	//    Requeue step 1 (preserves lock), Ack step 1 (keeps lock via step 2), Ack step 2 (releases lock!),
+	//    then seenRing retry of step 1 (ErrIdempotentDuplicate, MUST NOT re-acquire!).
+	kAck := stqueue.HashSingletonKey("tcp-sgl-ack")
+	run1 := makeULIDGroup(nowMS, 1)
+	run2 := makeULIDGroup(nowMS, 2)
+
+	enq1, err := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer:          ptr1,
+		ItemID:           []byte("sgl-ack-1"),
+		GroupID:          run1,
+		AtMS:             nowMS - 10,
+		Payload:          []byte("p1"),
+		SingletonKeyHash: kAck,
+		HasSingletonKey:  true,
+		TrackSingleton:   true,
+	})
+	require.NoError(t, err)
+	// Duplicate live enqueue returns ErrDuplicateItem (not ErrSingletonExists).
+	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer:          ptr1,
+		ItemID:           []byte("sgl-ack-1"),
+		GroupID:          run2,
+		AtMS:             nowMS - 10,
+		Payload:          []byte("p1-dup"),
+		SingletonKeyHash: kAck,
+		HasSingletonKey:  true,
+		TrackSingleton:   true,
+	})
+	require.ErrorIs(t, err, stqueue.ErrDuplicateItem)
+	// Conflict by run2 returns ErrSingletonExists.
+	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer:          ptr1,
+		ItemID:           []byte("sgl-ack-conflict"),
+		GroupID:          run2,
+		AtMS:             nowMS - 10,
+		Payload:          []byte("p-conflict"),
+		SingletonKeyHash: kAck,
+		HasSingletonKey:  true,
+		TrackSingleton:   true,
+	})
+	require.ErrorIs(t, err, stqueue.ErrSingletonExists)
+
+	// Follow-up step 2 for run1.
+	enq2, err := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer:        ptr2,
+		ItemID:         []byte("sgl-ack-2"),
+		GroupID:        run1,
+		AtMS:           nowMS - 5,
+		Payload:        []byte("p2"),
+		TrackSingleton: true,
+	})
+	require.NoError(t, err)
+	gotOwner, found, err := client.QueueGetSingleton(ctx, scopeL4, kAck)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, run1, gotOwner)
+	assertReplicaSingletonParity("after_enq_step1_step2")
+
+	// Claim step 1, Requeue to ptr1 at nowMS-1 -> lock stays held.
+	cb1, err := client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{Pointer: ptr1, MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w1"})
+	require.NoError(t, err)
+	require.Len(t, cb1.Items, 1)
+	require.NoError(t, client.QueueRequeue(ctx, stqueue.RequeueReq{
+		ItemIDHash: enq1.ItemIDHash,
+		LeaseToken: cb1.Items[0].LeaseToken,
+		NewAtMS:    nowMS - 1,
+		ClientID:   "w1",
+	}))
+	assertReplicaSingletonParity("after_requeue_step1")
+
+	// Claim & Ack step 1 -> lock stays held because step 2 is live!
+	cb1b, err := client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{Pointer: ptr1, MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w1"})
+	require.NoError(t, err)
+	require.Len(t, cb1b.Items, 1)
+	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash:       enq1.ItemIDHash,
+		LeaseToken:       cb1b.Items[0].LeaseToken,
+		ClientID:         "w1",
+		IdempotencyTTLMS: 60_000,
+	}))
+	gotOwner, found, err = client.QueueGetSingleton(ctx, scopeL4, kAck)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, run1, gotOwner)
+
+	// Claim & Ack step 2 -> lock atomically released!
+	cb2, err := client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{Pointer: ptr2, MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w1"})
+	require.NoError(t, err)
+	require.Len(t, cb2.Items, 1)
+	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash:       enq2.ItemIDHash,
+		LeaseToken:       cb2.Items[0].LeaseToken,
+		ClientID:         "w1",
+		IdempotencyTTLMS: 60_000,
+	}))
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kAck)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// seenRing retry of step 1 by run2 MUST return ErrIdempotentDuplicate and NOT acquire kAck!
+	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer:          ptr1,
+		ItemID:           []byte("sgl-ack-1"),
+		GroupID:          run2,
+		AtMS:             nowMS,
+		Payload:          []byte("p1-retry"),
+		SingletonKeyHash: kAck,
+		HasSingletonKey:  true,
+		TrackSingleton:   true,
+	})
+	require.ErrorIs(t, err, stqueue.ErrIdempotentDuplicate)
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kAck)
+	require.NoError(t, err)
+	require.False(t, found)
+	assertReplicaSingletonParity("after_ack_and_seenring_retry")
+
+	// 2. Test CancelItem, CancelPointer, CancelGroup, BulkCancel, MutateItemByID(Delete),
+	//    ReleaseSingleton, plus cold-spilled singleton locks that survive failover & catchup!
+	kCItem := stqueue.HashSingletonKey("tcp-sgl-citem")
+	kCGroup := stqueue.HashSingletonKey("tcp-sgl-cgroup")
+	kCPtr := stqueue.HashSingletonKey("tcp-sgl-cptr")
+	kCBulk := stqueue.HashSingletonKey("tcp-sgl-cbulk")
+	kDel := stqueue.HashSingletonKey("tcp-sgl-del")
+	kRel := stqueue.HashSingletonKey("tcp-sgl-rel")
+	kColdSurvive1 := stqueue.HashSingletonKey("tcp-sgl-cold-survive-1")
+	kColdSurvive2 := stqueue.HashSingletonKey("tcp-sgl-cold-survive-2")
+
+	gCItem := makeULIDGroup(nowMS, 10)
+	gCGroup := makeULIDGroup(nowMS, 11)
+	gCPtr := makeULIDGroup(nowMS, 12)
+	gCBulk := makeULIDGroup(nowMS+50_000, 13)
+	gDel := makeULIDGroup(nowMS, 14)
+	gRel := makeULIDGroup(nowMS, 15)
+	gSurvive1 := makeULIDGroup(nowMS, 16)
+	gSurvive2 := makeULIDGroup(nowMS, 17)
+
+	enqSgl := func(ptr stqueue.PointerKey, id string, gid, kh [16]byte, at int64, payload []byte) stqueue.ItemKey {
+		t.Helper()
+		r, eErr := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer:          ptr,
+			ItemID:           []byte(id),
+			GroupID:          gid,
+			AtMS:             at,
+			Payload:          payload,
+			SingletonKeyHash: kh,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		})
+		require.NoError(t, eErr)
+		return r.ItemIDHash
+	}
+
+	hCItem := enqSgl(ptr1, "citem-1", gCItem, kCItem, nowMS+60_000, []byte("ci"))
+	_ = enqSgl(ptr1, "cgroup-1", gCGroup, kCGroup, nowMS+60_000, []byte("cg"))
+	_ = enqSgl(ptr3, "cptr-1", gCPtr, kCPtr, nowMS+60_000, []byte("cp"))
+	_ = enqSgl(ptr1, "cbulk-1", gCBulk, kCBulk, nowMS+60_000, []byte("cb"))
+	hDel := enqSgl(ptr1, "del-1", gDel, kDel, nowMS+60_000, []byte("dl"))
+	_ = enqSgl(ptr1, "rel-1", gRel, kRel, nowMS+60_000, []byte("rl"))
+
+	// CancelItem
+	require.NoError(t, client.QueueCancelItem(ctx, stqueue.CancelItemReq{Pointer: ptr1, ItemIDHash: hCItem, GroupID: gCItem}))
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kCItem)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// CancelGroup
+	require.NoError(t, client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{GroupID: gCGroup, GroupScope: scopeL4}))
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kCGroup)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// CancelPointer
+	require.NoError(t, client.QueueCancelPointer(ctx, ptr3))
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kCPtr)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// BulkCancel
+	require.NoError(t, client.QueueBulkCancel(ctx, stqueue.BulkCancelReq{
+		GroupScope: scopeL4,
+		StartMS:    nowMS + 40_000,
+		EndMS:      nowMS + 60_000,
+	}))
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kCBulk)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// MutateItemByID(Delete)
+	require.NoError(t, client.QueueMutateItemByID(ctx, stqueue.MutateItemByIDReq{
+		ItemIDHash:       hDel,
+		GroupScope:       scopeL4,
+		Delete:           true,
+		IdempotencyTTLMS: 60_000,
+	}))
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kDel)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// ReleaseSingleton CAS mismatch then match
+	_, released, err := client.QueueReleaseSingleton(ctx, stqueue.ReleaseSingletonReq{
+		ScopeL4:         scopeL4,
+		KeyHash:         kRel,
+		ExpectedGroupID: gDel,
+	})
+	require.NoError(t, err)
+	require.False(t, released)
+	prevGID, released, err := client.QueueReleaseSingleton(ctx, stqueue.ReleaseSingletonReq{
+		ScopeL4:         scopeL4,
+		KeyHash:         kRel,
+		ExpectedGroupID: gRel,
+	})
+	require.NoError(t, err)
+	require.True(t, released)
+	require.Equal(t, gRel, prevGID)
+	_, found, err = client.QueueGetSingleton(ctx, scopeL4, kRel)
+	require.NoError(t, err)
+	require.False(t, found)
+	assertReplicaSingletonParity("after_all_cancel_delete_release")
+
+	// 3. Enqueue surviving singleton locks + 2KiB bulk items to force cold spill
+	//    and WAL rotation, verify parity before & after primary failover and
+	//    after wiped-follower 2-family snapshot catchup!
+	bigPayload := bytes.Repeat([]byte("S"), 2048)
+	_ = enqSgl(ptr2, "survive-1a", gSurvive1, kColdSurvive1, nowMS+1000, bigPayload)
+	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer:        ptr2,
+		ItemID:         []byte("survive-1b"),
+		GroupID:        gSurvive1,
+		AtMS:           nowMS + 1001,
+		Payload:        bigPayload,
+		TrackSingleton: true,
+	})
+	require.NoError(t, err)
+	_ = enqSgl(ptr2, "survive-2a", gSurvive2, kColdSurvive2, nowMS+1002, bigPayload)
+	for i := range 25 {
+		_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr2,
+			ItemID:  []byte(fmt.Sprintf("cold-pad-%02d", i)),
+			GroupID: makeULIDGroup(nowMS, byte(40+i)),
+			AtMS:    nowMS + 2000 + int64(i),
+			Payload: bigPayload,
+		})
+		require.NoError(t, err)
+	}
+	assertReplicaSingletonParity("before_failover_with_cold_spill")
+
+	// Kill original primary and wait for survivingFollower to promote!
+	stopNode(origPrimary)
+
+	queueTCPWaitUntil(t, 10*time.Second, "survivingFollower promoted after primary crash", func() bool {
+		cur, exists := coord.Table().Shard(sid)
+		return exists && cur.Primary == survivingFollower && cur.MinCommittedTerm >= cur.Term
+	})
+
+	// Verify both surviving singleton locks survived failover!
+	got1, found1, err := client.QueueGetSingleton(ctx, scopeL4, kColdSurvive1)
+	require.NoError(t, err)
+	require.True(t, found1)
+	require.Equal(t, gSurvive1, got1)
+	got2, found2, err := client.QueueGetSingleton(ctx, scopeL4, kColdSurvive2)
+	require.NoError(t, err)
+	require.True(t, found2)
+	require.Equal(t, gSurvive2, got2)
+
+	// Push extra 2KiB items on new primary + reclaim WAL to force 2-family catchup on wiped origPrimary!
+	for i := range 25 {
+		_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr2,
+			ItemID:  []byte(fmt.Sprintf("post-fo-pad-%02d", i)),
+			GroupID: makeULIDGroup(nowMS, byte(80+i)),
+			AtMS:    nowMS + 3000 + int64(i),
+			Payload: bigPayload,
+		})
+		require.NoError(t, err)
+	}
+	newPrimaryQS := nodes[survivingFollower].QueueShard(sid)
+	queueTCPWaitUntil(t, 10*time.Second, "new primary spilled and reclaimed WAL", func() bool {
+		_ = nodes[survivingFollower].PersistKVCommitsNow()
+		_, _ = nodes[survivingFollower].ReclaimSharedWAL()
+		w := nodes[survivingFollower].walCoord.WAL()
+		return w != nil && w.Checkpoint(sid) > 1 && newPrimaryQS.Table().Stats().ColdItemCount > 0
+	})
+
+	// Wipe origPrimary's disk and restart it to force 2-family snapshot catchup over TCP!
+	restartedSpy := wipeAndRestartNode(origPrimary)
+
+	queueTCPWaitUntil(t, 15*time.Second, "wiped follower completed 2-family catchup and rejoined InSync", func() bool {
+		cur, exists := coord.Table().Shard(sid)
+		if !exists || len(cur.InSync) < rf {
+			return false
+		}
+		for _, peer := range cur.InSync {
+			if peer != cur.Primary {
+				qs := nodes[peer].QueueShard(sid)
+				rep := nodes[peer].Replica(sid)
+				if qs != nil && rep != nil && !qs.NeedsCatchup() && !rep.NeedsCatchup() {
+					return true
+				}
+			}
+		}
+		return false
+	})
+
+	starts, blockFiles, auxFiles := restartedSpy.counts(sid)
+	if starts == 0 {
+		for _, nid := range nodeIDs {
+			if nid == survivingFollower {
+				continue
+			}
+			s, b, a := spyTransports[nid].counts(sid)
+			starts += s
+			blockFiles += b
+			auxFiles += a
+		}
+	}
+	require.Positive(t, starts, "wiped follower must install snapshot over TCP")
+	require.Positive(t, blockFiles, "2-family catchup must transfer SnapshotFamilyBlock files")
+	require.Positive(t, auxFiles, "2-family catchup must transfer SnapshotFamilyAux files")
+
+	// Assert bit-for-bit identical SingletonSnapshot() across primary and caught-up follower!
+	assertReplicaSingletonParity("after_failover_and_2family_catchup")
+}
