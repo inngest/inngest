@@ -667,3 +667,183 @@ func TestBulkChunkThreshold1MiBAndUnchunkedRecvPool(t *testing.T) {
 	}
 }
 
+func TestNodeWideBulkRecvBudgetPartitionProtectsReplication(t *testing.T) {
+	clientEntered := make(chan struct{}, 4)
+	releaseClient := make(chan struct{})
+	replEntered := make(chan struct{}, 4)
+	releaseRepl := make(chan struct{})
+
+	// 8 MiB node-wide bulk recv budget: non-priority client bulk writes (msgID 48)
+	// are capped at 50% (4 MiB), reserving the other 50% strictly for priority
+	// bulk replication/catchup (msgID 1..31).
+	srv, addr := startEchoServer(t, Config{
+		MaxNodeBulkRecvBytes:      8 << 20,
+		BulkChunkThreshold:        1 << 20,
+		BulkChunkSize:             1 << 20,
+		MaxConcurrentBulkHandlers: 8,
+		MaxConcurrentReplHandlers: 8,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		switch msgID {
+		case 48:
+			clientEntered <- struct{}{}
+			select {
+			case <-releaseClient:
+				return msgID, []byte("client-ok"), nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		case 1:
+			replEntered <- struct{}{}
+			select {
+			case <-releaseRepl:
+				return msgID, []byte("repl-ok"), nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		default:
+			return msgID, []byte("ok"), nil
+		}
+	})
+
+	cli := New(Config{BulkStreamsPerNode: 4, BulkChunkThreshold: 1 << 20, BulkChunkSize: 1 << 20})
+	defer func() { _ = cli.Close() }()
+
+	// First client bulk write (4 MiB) fills 100% of the 50% non-priority partition.
+	clientDone := make(chan error, 1)
+	go func() {
+		_, resp, err := cli.CallBulkKeyed(context.Background(), addr, 0, 48, makePattern(4<<20, 1))
+		if err == nil && string(resp) != "client-ok" {
+			err = errors.New("unexpected client response")
+		}
+		clientDone <- err
+	}()
+	select {
+	case <-clientEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client bulk holder did not enter handler")
+	}
+
+	// Second client bulk write (1 MiB) must be rejected with ErrOverloaded even
+	// though 4 MiB of total budget remains, because non-priority is capped at 50%.
+	_, _, err := cli.CallBulkKeyed(context.Background(), addr, 1, 48, makePattern(1<<20, 2))
+	if !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("expected ErrOverloaded for client bulk exceeding 50%% partition, got %v", err)
+	}
+
+	// Priority bulk replication (4 MiB, msgID=1) MUST succeed immediately on the
+	// reserved 50% partition without being starved by saturated client writes!
+	replDone := make(chan error, 1)
+	go func() {
+		_, resp, err := cli.CallBulkKeyed(context.Background(), addr, 2, 1, makePattern(4<<20, 3))
+		if err == nil && string(resp) != "repl-ok" {
+			err = errors.New("unexpected repl response")
+		}
+		replDone <- err
+	}()
+	select {
+	case <-replEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("priority replication bulk write was starved by client bulk traffic")
+	}
+
+	if got := srv.MetricsSnapshot().BulkRecvBytesUsed; got != 8<<20 {
+		t.Fatalf("BulkRecvBytesUsed = %d, want %d", got, 8<<20)
+	}
+
+	close(releaseRepl)
+	close(releaseClient)
+	if err := <-replDone; err != nil {
+		t.Fatalf("priority replication failed: %v", err)
+	}
+	if err := <-clientDone; err != nil {
+		t.Fatalf("client bulk holder failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.MetricsSnapshot().BulkRecvBytesUsed != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.MetricsSnapshot().BulkRecvBytesUsed; got != 0 {
+		t.Fatalf("BulkRecvBytesUsed after completion = %d, want 0", got)
+	}
+}
+
+func TestWatchTableLongPollDoesNotStarveCoordinatorRPCs(t *testing.T) {
+	const watchCount = 132 // exceeds defaultMaxConcurrentCoordHandlers (128)
+	watchEntered := make(chan struct{}, watchCount)
+	releaseWatches := make(chan struct{})
+
+	srv, addr := startEchoServer(t, Config{
+		MaxConcurrentHandlers:      512,
+		MaxConcurrentCoordHandlers: defaultMaxConcurrentCoordHandlers,
+	}, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == msgIDWatchTableReq {
+			watchEntered <- struct{}{}
+			select {
+			case <-releaseWatches:
+				return msgID, []byte("watch-ok"), nil
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
+		if msgID == 64 || msgID == 66 {
+			return msgID, []byte("coord-ok"), nil
+		}
+		return msgID, payload, nil
+	})
+
+	cli := New(Config{ControlStreamsPerNode: 2})
+	defer func() { _ = cli.Close() }()
+
+	// Park >128 long-polling MsgWatchTableReq (msgID 70) handlers concurrently.
+	var watchWG sync.WaitGroup
+	watchErrs := make(chan error, watchCount)
+	for i := 0; i < watchCount; i++ {
+		watchWG.Add(1)
+		go func(k uint64) {
+			defer watchWG.Done()
+			_, resp, err := cli.CallKeyed(context.Background(), addr, k, msgIDWatchTableReq, []byte("watch"))
+			if err != nil {
+				watchErrs <- err
+				return
+			}
+			if string(resp) != "watch-ok" {
+				watchErrs <- errors.New("unexpected watch response")
+			}
+		}(uint64(i))
+	}
+	for i := 0; i < watchCount; i++ {
+		select {
+		case <-watchEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("watch %d/%d did not enter handler", i, watchCount)
+		}
+	}
+
+	// MsgWatchTableReq must run on controlHandlerSem, leaving coordHandlerSem 100% free.
+	if snap := srv.MetricsSnapshot(); snap.CoordSlotsInUse != 0 {
+		t.Fatalf("CoordSlotsInUse = %d with %d active MsgWatchTableReq handlers, want 0", snap.CoordSlotsInUse, watchCount)
+	}
+
+	// Short-lived coordinator RPCs (MsgReportReq=64, MsgProposeReq=66) must
+	// execute immediately without blocking behind long-polling table watches.
+	for _, coordID := range []uint8{64, 66} {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		respID, resp, err := cli.CallKeyed(ctx, addr, 0, coordID, []byte("coord-ping"))
+		cancel()
+		if err != nil {
+			t.Fatalf("coordinator RPC msgID=%d blocked by MsgWatchTableReq: %v", coordID, err)
+		}
+		if respID != coordID || string(resp) != "coord-ok" {
+			t.Fatalf("coordinator RPC msgID=%d mismatch: id=%d resp=%q", coordID, respID, resp)
+		}
+	}
+
+	close(releaseWatches)
+	watchWG.Wait()
+	close(watchErrs)
+	for err := range watchErrs {
+		t.Fatalf("watch handler failed: %v", err)
+	}
+}
+

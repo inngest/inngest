@@ -348,39 +348,72 @@ func (q *clientWriteQueue) close() {
 }
 
 // nodeBulkRecvBudget bounds total in-flight bulk receive payload bytes across
-// all server streams and peers on a Transport.
+// all server streams and peers on a Transport, reserving 50% strictly for
+// priority replication/catchup/coordinator traffic so saturated client bulk
+// writes waiting on quorum acks cannot mutually deadlock the cluster.
 type nodeBulkRecvBudget struct {
-	limit int64
-	used  atomic.Int64
+	mu           sync.Mutex
+	limit        int64
+	used         int64
+	nonPrioLimit int64
+	nonPrioUsed  int64
 }
 
 func newNodeBulkRecvBudget(limit int64) *nodeBulkRecvBudget {
 	if limit <= 0 {
 		return nil
 	}
-	return &nodeBulkRecvBudget{limit: limit}
+	return &nodeBulkRecvBudget{
+		limit:        limit,
+		nonPrioLimit: limit / 2,
+	}
 }
 
-func (b *nodeBulkRecvBudget) tryReserve(n int64) bool {
+func isPriorityBulkRecv(msgID uint8) bool {
+	return isPriorityBulkMsg(msgID) || isCoordinatorMsg(msgID)
+}
+
+func (b *nodeBulkRecvBudget) tryReserve(n int64, isPriority bool) bool {
 	if b == nil || n <= 0 {
 		return true
 	}
-	for {
-		cur := b.used.Load()
-		if cur > 0 && cur+n > b.limit {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if isPriority {
+		if b.used > 0 && b.used+n > b.limit {
 			return false
 		}
-		if b.used.CompareAndSwap(cur, cur+n) {
-			return true
-		}
+		b.used += n
+		return true
 	}
+	if b.nonPrioUsed+n > b.nonPrioLimit || b.used+n > b.limit {
+		return false
+	}
+	b.nonPrioUsed += n
+	b.used += n
+	return true
 }
 
-func (b *nodeBulkRecvBudget) release(n int64) {
+func (b *nodeBulkRecvBudget) release(n int64, isPriority bool) {
 	if b == nil || n <= 0 {
 		return
 	}
-	b.used.Add(-n)
+	b.mu.Lock()
+	b.used -= n
+	if !isPriority {
+		b.nonPrioUsed -= n
+	}
+	b.mu.Unlock()
+}
+
+func (b *nodeBulkRecvBudget) usedBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	u := b.used
+	b.mu.Unlock()
+	return u
 }
 
 type overloadResp struct {
@@ -527,6 +560,7 @@ func newStreamBase(
 	lane uint8,
 	cfg Config,
 	stats *transportStats,
+	allocWriteCh bool,
 ) streamBase {
 	bufSize := controlBufSize
 	writeCap := controlWriteQueueCap
@@ -535,6 +569,10 @@ func newStreamBase(
 		bufSize = bulkBufSize
 		writeCap = bulkWriteQueueCap
 		maxPayload = cfg.MaxBulkFrameBytes
+	}
+	var writeCh chan writeItem
+	if allocWriteCh {
+		writeCh = make(chan writeItem, writeCap)
 	}
 	return streamBase{
 		conn:           conn,
@@ -546,7 +584,7 @@ func newStreamBase(
 		chunkSize:      cfg.BulkChunkSize,
 		readTimeout:    cfg.ReadTimeout,
 		writeTimeout:   cfg.WriteTimeout,
-		writeCh:        make(chan writeItem, writeCap),
+		writeCh:        writeCh,
 		closed:         make(chan struct{}),
 		stats:          stats,
 		counter:        stats.counter(),
@@ -973,8 +1011,9 @@ func (s *streamBase) readNextMessage(
 				continue
 			}
 			charged := 0
+			prio := isPriorityBulkRecv(msgID)
 			if bodyLen > 0 && s.bulkRecvBudget != nil {
-				if !s.bulkRecvBudget.tryReserve(int64(bodyLen)) {
+				if !s.bulkRecvBudget.tryReserve(int64(bodyLen), prio) {
 					if err = s.discardBody(bodyLen); err != nil {
 						return 0, 0, 0, nil, nil, -1, 0, err
 					}
@@ -999,13 +1038,13 @@ func (s *streamBase) readNextMessage(
 			if bodyLen > 0 {
 				if s.lane == laneBulk && bodyLen > MaxSmallFrameBytes {
 					bp, cls = getBulkRecvBuf(bodyLen)
-					body = (*bp)[:bodyLen]
+					body = (*bp)[:bodyLen:bodyLen]
 				} else {
 					body = make([]byte, bodyLen)
 				}
 				if err = s.readBody(body); err != nil {
 					putBulkRecvBuf(bp, cls)
-					s.bulkRecvBudget.release(int64(charged))
+					s.bulkRecvBudget.release(int64(charged), prio)
 					return 0, 0, 0, nil, nil, -1, 0, err
 				}
 			}
@@ -1029,7 +1068,7 @@ func (s *streamBase) readNextMessage(
 			s.stats.cancelFramesRecv.Add(1)
 			if entry, ok := reassembly[reqID]; ok {
 				*reassemblyBytes -= entry.totalSize
-				s.bulkRecvBudget.release(int64(entry.charged))
+				s.bulkRecvBudget.release(int64(entry.charged), isPriorityBulkRecv(entry.msgID))
 				putBulkRecvBuf(entry.bp, entry.poolClass)
 				delete(reassembly, reqID)
 			}
@@ -1105,8 +1144,9 @@ func (s *streamBase) readNextMessage(
 					continue
 				}
 				charged := 0
+				prio := isPriorityBulkRecv(msgID)
 				if firstDataLen > 0 && s.bulkRecvBudget != nil {
-					if !s.bulkRecvBudget.tryReserve(int64(firstDataLen)) {
+					if !s.bulkRecvBudget.tryReserve(int64(firstDataLen), prio) {
 						if err = s.discardBody(firstDataLen); err != nil {
 							return 0, 0, 0, nil, nil, -1, 0, err
 						}
@@ -1131,13 +1171,13 @@ func (s *streamBase) readNextMessage(
 				if firstDataLen > 0 {
 					if firstDataLen > MaxSmallFrameBytes {
 						bp, cls = getBulkRecvBuf(firstDataLen)
-						buf = (*bp)[:firstDataLen]
+						buf = (*bp)[:firstDataLen:firstDataLen]
 					} else {
 						buf = make([]byte, firstDataLen)
 					}
 					if err = s.readBody(buf); err != nil {
 						putBulkRecvBuf(bp, cls)
-						s.bulkRecvBudget.release(int64(charged))
+						s.bulkRecvBudget.release(int64(charged), prio)
 						return 0, 0, 0, nil, nil, -1, 0, err
 					}
 				}
@@ -1168,8 +1208,9 @@ func (s *streamBase) readNextMessage(
 			}
 
 			charged := 0
+			prio := isPriorityBulkRecv(msgID)
 			if s.bulkRecvBudget != nil {
-				if !s.bulkRecvBudget.tryReserve(int64(totalSize)) {
+				if !s.bulkRecvBudget.tryReserve(int64(totalSize), prio) {
 					if len(rejectedChunks) >= maxRejectedChunks {
 						return 0, 0, 0, nil, nil, -1, 0, ErrFrameTooLarge
 					}
@@ -1186,10 +1227,10 @@ func (s *streamBase) readNextMessage(
 			}
 
 			bp, cls := getBulkRecvBuf(totalSize)
-			buf := (*bp)[:totalSize]
+			buf := (*bp)[:totalSize:totalSize]
 			if firstDataLen > 0 {
 				if err = s.readBody(buf[:firstDataLen]); err != nil {
-					s.bulkRecvBudget.release(int64(charged))
+					s.bulkRecvBudget.release(int64(charged), prio)
 					putBulkRecvBuf(bp, cls)
 					return 0, 0, 0, nil, nil, -1, 0, err
 				}
@@ -1227,7 +1268,7 @@ func (s *streamBase) readNextMessage(
 		if flags&flagFinalChunk != 0 {
 			*reassemblyBytes -= entry.totalSize
 			delete(reassembly, reqID)
-			return entry.msgID, reqID, entry.flags | (flags & flagError), entry.buf[:entry.offset], entry.bp, entry.poolClass, entry.charged, nil
+			return entry.msgID, reqID, entry.flags | (flags & flagError), entry.buf[:entry.offset:entry.offset], entry.bp, entry.poolClass, entry.charged, nil
 		}
 	}
 }
@@ -1270,7 +1311,7 @@ func newClientStream(conn net.Conn, lane uint8, cfg Config, stats *transportStat
 		writeCap = bulkWriteQueueCap
 	}
 	cs := &clientStream{
-		streamBase: newStreamBase(conn, lane, cfg, stats),
+		streamBase: newStreamBase(conn, lane, cfg, stats, false),
 		writeQ:     newClientWriteQueue(writeCap, maxCancelQueueCap),
 		pending:    make(map[uint64]*pendingCall, 32),
 	}
@@ -1326,6 +1367,7 @@ func (cs *clientStream) clientWriteLoop() {
 			if !more {
 				break
 			}
+			refreshDeadline()
 			if err := cs.writeOne(next); err != nil {
 				cs.fail(broken(err))
 				return
@@ -1709,7 +1751,7 @@ func newServerStream(
 	}
 	coordMaxPendingBytes := max(4<<20, 16*cfg.MaxSmallFrameBytes)
 
-	base := newStreamBase(conn, lane, cfg, stats)
+	base := newStreamBase(conn, lane, cfg, stats, true)
 	base.overload = newOverloadQueue(maxOverloadQueue)
 	base.bulkRecvBudget = bulkRecvBudget
 	// Use a stream-scoped context rather than the transport's base context so
@@ -1823,10 +1865,10 @@ func (ss *serverStream) selectHandlerPool(msgID uint8) (chan struct{}, *pendingB
 	return ss.handlerSem, &ss.normalPending
 }
 
-func (ss *serverStream) releaseBulkRecv(charged int, bp *[]byte, poolClass int) {
+func (ss *serverStream) releaseBulkRecv(msgID uint8, charged int, bp *[]byte, poolClass int) {
 	putBulkRecvBuf(bp, poolClass)
 	if charged > 0 && ss.bulkRecvBudget != nil {
-		ss.bulkRecvBudget.release(int64(charged))
+		ss.bulkRecvBudget.release(int64(charged), isPriorityBulkRecv(msgID))
 	}
 }
 
@@ -1865,7 +1907,7 @@ func (ss *serverStream) startHandler(sem chan struct{}, msgID uint8, reqID uint6
 func (ss *serverStream) enqueueOrHandle(sem chan struct{}, budget *pendingBudget, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int, recvCharged int) bool {
 	select {
 	case <-ss.closed:
-		ss.releaseBulkRecv(recvCharged, bp, poolClass)
+		ss.releaseBulkRecv(msgID, recvCharged, bp, poolClass)
 		return false
 	default:
 	}
@@ -1889,7 +1931,7 @@ func (ss *serverStream) enqueueOrHandle(sem chan struct{}, budget *pendingBudget
 		return true
 	}
 
-	ss.releaseBulkRecv(recvCharged, bp, poolClass)
+	ss.releaseBulkRecv(msgID, recvCharged, bp, poolClass)
 	ss.enqueueOverloaded(msgID, reqID)
 	return true
 }
@@ -1914,7 +1956,7 @@ func (ss *serverStream) waitAndHandleRequest(
 	case <-reqCtx.Done():
 		budget.release(pendingCost)
 		ss.finishInFlight(reqID, reqCancel)
-		ss.releaseBulkRecv(recvCharged, bp, poolClass)
+		ss.releaseBulkRecv(msgID, recvCharged, bp, poolClass)
 		ss.handlersWG.Done()
 	}
 }
@@ -1925,7 +1967,7 @@ func (ss *serverStream) readLoop() {
 	reassembly := make(map[uint64]*reassemblyEntry)
 	defer func() {
 		for _, entry := range reassembly {
-			ss.releaseBulkRecv(entry.charged, entry.bp, entry.poolClass)
+			ss.releaseBulkRecv(entry.msgID, entry.charged, entry.bp, entry.poolClass)
 		}
 	}()
 	rejectedChunks := make(map[uint64]int)
@@ -1953,7 +1995,7 @@ func (ss *serverStream) readLoop() {
 func (ss *serverStream) handleRequest(reqCtx context.Context, reqCancel context.CancelFunc, sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int, recvCharged int) {
 	defer func() {
 		ss.finishInFlight(reqID, reqCancel)
-		ss.releaseBulkRecv(recvCharged, bp, poolClass)
+		ss.releaseBulkRecv(msgID, recvCharged, bp, poolClass)
 		<-sem
 		ss.handlersWG.Done()
 	}()

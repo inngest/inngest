@@ -776,9 +776,9 @@ func (f *Follower) canWaitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) 
 }
 
 func isBulkReplBatch(batch ReplBatchMsg) bool {
-	total := 72
+	total := replBatchHeaderBytes + 1
 	for i := range batch.Records {
-		total += 33 + len(batch.Records[i].Payload)
+		total += replRecordHeaderBytes + len(batch.Records[i].Payload)
 		if total > MaxSmallFrameBytes {
 			return true
 		}
@@ -1527,6 +1527,11 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		f.store.SetCommittedLSN(commitLSN)
 	}
 
+	var reportedQueueWaitUS uint64
+	if batch.Pipelined {
+		reportedQueueWaitUS = queueWaitUS
+	}
+
 	return ReplAckMsg{
 		ShardID:            f.shardID,
 		Epoch:              f.epoch,
@@ -1537,6 +1542,6 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		AppliedLSN:         f.appliedLSN,
 		PrefixHash:         f.prefixHash,
 		ApplyLatencyUS:     applyUS,
-		QueueWaitLatencyUS: queueWaitUS,
+		QueueWaitLatencyUS: reportedQueueWaitUS,
 	}
 }

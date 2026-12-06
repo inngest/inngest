@@ -341,10 +341,19 @@ func isPriorityControlMsg(msgID uint8) bool {
 	return msgID >= 1 && msgID <= 31
 }
 
-// isCoordinatorMsg reports whether msgID belongs to the coordinator/routing
-// (64..95) range so replication bursts cannot starve coordinator/lease RPCs.
+// msgIDWatchTableReq is the wire message ID for long-polling
+// cluster.MsgWatchTableReq. Long-polling watches hold their handler slot for
+// seconds waiting on routing table updates, so they stay on the high-capacity
+// controlHandlerSem rather than sharing the bounded short-RPC coordHandlerSem
+// with lease/heartbeat RPCs.
+const msgIDWatchTableReq uint8 = 70
+
+// isCoordinatorMsg reports whether msgID belongs to the short-lived
+// coordinator/routing (64..95, excluding long-polling MsgWatchTableReq=70)
+// range so replication bursts and long-lived table watches cannot starve
+// coordinator/lease RPCs.
 func isCoordinatorMsg(msgID uint8) bool {
-	return msgID >= 64 && msgID <= 95
+	return msgID >= 64 && msgID <= 95 && msgID != msgIDWatchTableReq
 }
 
 // isPriorityBulkMsg reports whether msgID belongs to the replication/catchup

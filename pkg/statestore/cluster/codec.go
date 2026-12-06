@@ -62,9 +62,6 @@ func releaseBinBuf(bp *[]byte) {
 	if cls < 0 {
 		return
 	}
-	if cls > 0 && c < binBufMaxCaps[cls-1] {
-		return
-	}
 	*bp = (*bp)[:0]
 	binBufPools[cls].Put(bp)
 }

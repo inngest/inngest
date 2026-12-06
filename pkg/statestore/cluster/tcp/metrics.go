@@ -144,7 +144,7 @@ func (t *Transport) MetricsSnapshot() TransportMetricsSnapshot {
 	sent, recv := t.stats.totalBytes()
 	var bulkRecvUsed, bulkRecvLimit int64
 	if t.nodeBulkRecvBudget != nil {
-		bulkRecvUsed = t.nodeBulkRecvBudget.used.Load()
+		bulkRecvUsed = t.nodeBulkRecvBudget.usedBytes()
 		bulkRecvLimit = t.nodeBulkRecvBudget.limit
 	}
 	return TransportMetricsSnapshot{

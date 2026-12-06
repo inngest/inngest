@@ -1349,7 +1349,7 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 			ReadTimeout:  2 * time.Second,
 			WriteTimeout: 2 * time.Second,
 		}).withDefaults()
-		sb := newStreamBase(serverConn, laneBulk, cfg, &stats)
+		sb := newStreamBase(serverConn, laneBulk, cfg, &stats, true)
 
 		// Build a non-final first chunk frame: [4B totalSize][firstDataLen bytes].
 		chunkBody := make([]byte, chunkHintSize+firstDataLen)

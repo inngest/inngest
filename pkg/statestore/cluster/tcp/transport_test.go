@@ -1771,7 +1771,7 @@ func TestSaturatedClientHandlersDoNotStarveReplication(t *testing.T) {
 			if got := isPriorityControlMsg(msgID); got != wantCtrl {
 				t.Fatalf("isPriorityControlMsg(%d) = %v, want %v", msgID, got, wantCtrl)
 			}
-			wantCoord := msgID >= 64 && msgID <= 95
+			wantCoord := msgID >= 64 && msgID <= 95 && msgID != msgIDWatchTableReq
 			if got := isCoordinatorMsg(msgID); got != wantCoord {
 				t.Fatalf("isCoordinatorMsg(%d) = %v, want %v", msgID, got, wantCoord)
 			}

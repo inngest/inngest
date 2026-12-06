@@ -473,9 +473,8 @@ func TestReplicatorBulkCoalescingCapsAndReservationLifetime(t *testing.T) {
 		rep.RegisterExpanding("node-2", "", 1)
 		time.Sleep(25 * time.Millisecond)
 
-		// Verify clearInFlightLocked zeroed logical bytes while physical and
-		// node byte reservations MUST STILL be held (>= 512 KiB) until the
-		// canceled RPC goroutine returns and releases bp!
+		// Verify physical and node byte reservations MUST STILL be held (>= 512 KiB)
+		// until the canceled RPC goroutine returns and releases bp!
 		if used := budget.UsedBytes(); used < 512<<10 {
 			t.Fatalf("NodeByteBudget dropped to %d before canceled RPC released bp", used)
 		}
@@ -483,13 +482,11 @@ func TestReplicatorBulkCoalescingCapsAndReservationLifetime(t *testing.T) {
 		p := rep.peers["node-2"]
 		rep.mu.Unlock()
 		p.mu.Lock()
-		logical := p.logicalInFlightBytes
 		phys := p.physicalInFlightBytes
 		p.mu.Unlock()
 		if phys < 512<<10 {
 			t.Fatalf("peer physicalInFlightBytes dropped to %d before canceled RPC released bp", phys)
 		}
-		_ = logical
 
 		// Release the blocked RPC goroutine and verify clean recovery & zero leak.
 		close(releaseBlocked)
@@ -761,6 +758,318 @@ func TestReplicatorFollowerMeasuredSLA(t *testing.T) {
 			t.Fatal("unexpected slow follower notification on healthy 256KiB batch")
 		}
 	})
+}
+
+func TestReplicatorTightBudgetNoLivelockAndImmediateWakeup(t *testing.T) {
+	t.Run("NodeByteBudget limit < MaxBulkBatchBytes and MaxInFlightBytes < MaxBatchBytes make progress without livelock", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		mt := NewMemTransport(clk)
+		const shardID = uint32(41)
+		follower := NewFollower(shardID, nil, clk)
+		follower.UpdateMembership(1, 1)
+
+		var (
+			mu         sync.Mutex
+			batchSizes []int
+		)
+		mt.Register("node-2", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			batch, err := DecodeReplBatch(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			if len(batch.Records) > 0 {
+				mu.Lock()
+				batchSizes = append(batchSizes, len(payload))
+				mu.Unlock()
+			}
+			ack := follower.HandleBatch(batch)
+			return MsgReplAck, EncodeReplAck(ack), nil
+		})
+
+		// Case A: Small writes with MaxInFlightBytes (32 KiB) < MaxBatchBytes (256 KiB)
+		// and NodeByteBudget.limit (48 KiB) < MaxBatchBytes (256 KiB).
+		tailA := NewTail(4<<20, 0)
+		p12k := bytes.Repeat([]byte("S"), 12<<10)
+		var ph uint64
+		for lsn := uint64(1); lsn <= 6; lsn++ {
+			rec := makeInternalWALRec(shardID, 1, lsn, ph, p12k)
+			ph = rec.PrefixHash
+			tailA.Append(rec)
+		}
+		budgetA := NewReplByteBudget(48<<10, 1)
+		repA := NewReplicator(ReplicatorConfig{
+			ShardID:                shardID,
+			NodeID:                 "node-1",
+			Epoch:                  1,
+			Term:                   1,
+			Replicas:               []string{"node-1", "node-2"},
+			InSync:                 []string{"node-1", "node-2"},
+			Clock:                  clk,
+			Transport:              mt,
+			Tail:                   tailA,
+			MaxBatchBytes:          256 << 10,
+			MaxInFlightBatches:     4,
+			MaxInFlightBulkBatches: 2,
+			MaxInFlightBytes:       32 << 10, // strictly < MaxBatchBytes
+			MaxBulkBatchBytes:      4 << 20,
+			NodeByteBudget:         budgetA,
+		})
+		defer repA.Stop()
+		repA.SetHeadLSN(6)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := repA.WaitCommitted(ctx, 6); err != nil {
+			t.Fatalf("WaitCommitted(6) livelocked under MaxInFlightBytes < MaxBatchBytes: %v", err)
+		}
+		mu.Lock()
+		for i, sz := range batchSizes {
+			if sz > 32<<10 {
+				mu.Unlock()
+				t.Fatalf("small batch[%d] = %d bytes exceeded MaxInFlightBytes (32 KiB)", i, sz)
+			}
+		}
+		mu.Unlock()
+
+		// Case B: Bulk writes with NodeByteBudget.limit (512 KiB) < MaxBulkBatchBytes (4 MiB)
+		// and another shard holding 350 KiB so multi-record batches cannot fit,
+		// exercising both sliceDataBatch node-limit capping and single-record fallback.
+		const shardB = uint32(42)
+		followerB := NewFollower(shardB, nil, clk)
+		followerB.UpdateMembership(1, 1)
+		mt.Register("node-3", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			batch, err := DecodeReplBatch(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			ack := followerB.HandleBatch(batch)
+			return MsgReplAck, EncodeReplAck(ack), nil
+		})
+		tailB := NewTail(8<<20, 0)
+		p300k := bytes.Repeat([]byte("B"), 300<<10)
+		ph = 0
+		for lsn := uint64(1); lsn <= 4; lsn++ {
+			rec := makeInternalWALRec(shardB, 1, lsn, ph, p300k)
+			ph = rec.PrefixHash
+			tailB.Append(rec)
+		}
+		budgetB := NewReplByteBudget(512<<10, 1)
+		// Hold 350 KiB as another shard so only 162 KiB remains (< 300 KiB single record),
+		// verifying single-record fallback still makes progress via oversized slot.
+		if !budgetB.TryAcquireNormal(350 << 10) {
+			t.Fatal("failed to pre-hold 350 KiB on budgetB")
+		}
+		defer budgetB.ReleaseNormal(350 << 10)
+
+		repB := NewReplicator(ReplicatorConfig{
+			ShardID:                shardB,
+			NodeID:                 "node-1",
+			Epoch:                  1,
+			Term:                   1,
+			Replicas:               []string{"node-1", "node-3"},
+			InSync:                 []string{"node-1", "node-3"},
+			Clock:                  clk,
+			Transport:              mt,
+			Tail:                   tailB,
+			MaxInFlightBatches:     4,
+			MaxInFlightBulkBatches: 2,
+			MaxInFlightBytes:       2 << 20,
+			MaxBulkBatchBytes:      4 << 20,
+			NodeByteBudget:         budgetB,
+		})
+		defer repB.Stop()
+		repB.SetHeadLSN(4)
+
+		if err := repB.WaitCommitted(ctx, 4); err != nil {
+			t.Fatalf("WaitCommitted(4) livelocked under tight NodeByteBudget: %v", err)
+		}
+	})
+
+	t.Run("idle peer blocked on NodeByteBudget wakes immediately when another shard releases budget", func(t *testing.T) {
+		clk := sys.NewRealClock()
+		mt := NewMemTransport(clk)
+		const shardID = uint32(43)
+		follower := NewFollower(shardID, nil, clk)
+		follower.UpdateMembership(1, 1)
+		mt.Register("node-2", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			batch, err := DecodeReplBatch(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			ack := follower.HandleBatch(batch)
+			return MsgReplAck, EncodeReplAck(ack), nil
+		})
+
+		// Completely saturate both normal bytes and the sole oversized slot.
+		budget := NewReplByteBudget(64<<10, 1)
+		if !budget.TryAcquireNormal(64 << 10) {
+			t.Fatal("failed to saturate normal budget")
+		}
+		if !budget.TryAcquireOversized() {
+			t.Fatal("failed to saturate oversized slot")
+		}
+
+		tail := NewTail(1<<20, 0)
+		tail.Append(makeInternalWALRec(shardID, 1, 1, 0, []byte("wake-me")))
+
+		// Use a long RetryBackoff (5s) so any timer-based retry would blow past
+		// our 500ms assertion; only WaitCh() broadcast wakeup can pass promptly.
+		rep := NewReplicator(ReplicatorConfig{
+			ShardID:                shardID,
+			NodeID:                 "node-1",
+			Epoch:                  1,
+			Term:                   1,
+			Replicas:               []string{"node-1", "node-2"},
+			InSync:                 []string{"node-1", "node-2"},
+			Clock:                  clk,
+			Transport:              mt,
+			Tail:                   tail,
+			RetryBackoff:           5 * time.Second,
+			MaxInFlightBatches:     4,
+			MaxInFlightBulkBatches: 2,
+			MaxInFlightBytes:       1 << 20,
+			NodeByteBudget:         budget,
+		})
+		defer rep.Stop()
+		rep.SetHeadLSN(1)
+
+		// Give peerLoop time to attempt dispatch and park on budgetWaitCh.
+		time.Sleep(30 * time.Millisecond)
+		if rep.CommittedLSN() != 0 {
+			t.Fatalf("expected CommittedLSN=0 while budget 100%% saturated, got %d", rep.CommittedLSN())
+		}
+
+		releaseAt := time.Now()
+		budget.ReleaseOversized()
+		budget.ReleaseNormal(64 << 10)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		if err := rep.WaitCommitted(ctx, 1); err != nil {
+			t.Fatalf("blocked idle peer did not wake immediately on budget release (elapsed=%v): %v", time.Since(releaseAt), err)
+		}
+		if elapsed := time.Since(releaseAt); elapsed > 250*time.Millisecond {
+			t.Fatalf("wakeup after budget release was too slow: %v", elapsed)
+		}
+	})
+}
+
+func TestReplicatorPipelinedRetryableGapNoErrorOrPeerFail(t *testing.T) {
+	clk := sys.NewRealClock()
+	mt := NewMemTransport(clk)
+	const shardID = uint32(44)
+	follower := NewFollower(shardID, nil, clk)
+	follower.UpdateMembership(1, 1)
+
+	b1Entered := make(chan struct{}, 1)
+	releaseB1 := make(chan struct{})
+	var (
+		b1HeldOnce    atomic.Bool
+		injectedGap   atomic.Bool
+		slowTriggered atomic.Int32
+	)
+
+	mt.Register("node-2", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		batch, err := DecodeReplBatch(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		if len(batch.Records) > 0 && batch.Records[0].LSN == 1 && b1HeldOnce.CompareAndSwap(false, true) {
+			b1Entered <- struct{}{}
+			<-releaseB1
+		}
+		if batch.Pipelined && len(batch.Records) > 0 && injectedGap.CompareAndSwap(false, true) {
+			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+				ShardID:     shardID,
+				Epoch:       1,
+				Term:        1,
+				OK:          false,
+				NeedCatchup: false,
+				DurableLSN:  1,
+				AppliedLSN:  1,
+				ErrMsg:      "pipelined lsn gap (retry): got 2, local durable 1",
+			}), nil
+		}
+		ack := follower.HandleBatch(batch)
+		return MsgReplAck, EncodeReplAck(ack), nil
+	})
+
+	tail := NewTail(2<<20, 0)
+	rec1 := makeInternalWALRec(shardID, 1, 1, 0, []byte("r1"))
+	tail.Append(rec1)
+
+	rep := NewReplicator(ReplicatorConfig{
+		ShardID:                shardID,
+		NodeID:                 "node-1",
+		Epoch:                  1,
+		Term:                   1,
+		Replicas:               []string{"node-1", "node-2"},
+		InSync:                 []string{"node-1", "node-2"},
+		Clock:                  clk,
+		Transport:              mt,
+		Tail:                   tail,
+		RetryBackoff:           2 * time.Second, // long backoff proves retry is immediate
+		MaxInFlightBatches:     4,
+		MaxInFlightBulkBatches: 2,
+		MaxInFlightBytes:       1 << 20,
+		OnSlowFollower: func(_ string, _ bool, _ uint64) {
+			slowTriggered.Add(1)
+		},
+	})
+	defer rep.Stop()
+
+	rep.SetHeadLSN(1)
+	select {
+	case <-b1Entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("B1 never entered transport")
+	}
+
+	// Append LSN 2 while B1 is in flight so B2 is sent with Pipelined=true and
+	// receives the retryable "pipelined lsn gap (retry)" ack.
+	rec2 := makeInternalWALRec(shardID, 1, 2, rec1.PrefixHash, []byte("r2"))
+	tail.Append(rec2)
+	rep.SetHeadLSN(2)
+
+	// Wait briefly for B2 to hit the injected gap ack, then release B1.
+	deadline := time.Now().Add(2 * time.Second)
+	for !injectedGap.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !injectedGap.Load() {
+		t.Fatal("pipelined B2 was never sent to trigger retryable gap")
+	}
+	close(releaseB1)
+
+	// WaitCommittedOrPeerFailure must return committed=true quickly (well under
+	// RetryBackoff=2s), and peerFailCh must stay open!
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	committed, err := rep.WaitCommittedOrPeerFailure(ctx, 2)
+	if err != nil || !committed {
+		t.Fatalf("WaitCommittedOrPeerFailure(2) = (%v, %v), want (true, nil)", committed, err)
+	}
+
+	rep.mu.Lock()
+	p := rep.peers["node-2"]
+	failCh := rep.peerFailCh
+	rep.mu.Unlock()
+
+	select {
+	case <-failCh:
+		t.Fatal("peerFailCh was closed on retryable pipelined lsn gap ack")
+	default:
+	}
+
+	p.mu.Lock()
+	errs := p.consecutiveErrs
+	p.mu.Unlock()
+	if errs != 0 {
+		t.Fatalf("consecutiveErrs = %d, want 0 after retryable pipelined gap", errs)
+	}
+	if slowTriggered.Load() != 0 {
+		t.Fatalf("OnSlowFollower triggered %d times on retryable pipelined gap", slowTriggered.Load())
+	}
 }
 
 type overlayRejectOnceStore struct {

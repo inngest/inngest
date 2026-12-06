@@ -305,6 +305,9 @@ type ReplByteBudget struct {
 	limit        int64
 	used         atomic.Int64
 	oversizedSem chan struct{}
+
+	waitMu sync.Mutex
+	waitCh chan struct{}
 }
 
 // NewReplByteBudget creates a shared node-wide replication byte budget.
@@ -318,7 +321,35 @@ func NewReplByteBudget(limitBytes int64, oversizedSlots int) *ReplByteBudget {
 	return &ReplByteBudget{
 		limit:        limitBytes,
 		oversizedSem: make(chan struct{}, oversizedSlots),
+		waitCh:       make(chan struct{}),
 	}
+}
+
+// Limit returns the configured normal byte limit, or 0 if b is nil.
+func (b *ReplByteBudget) Limit() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.limit
+}
+
+// WaitCh returns a broadcast channel that closes whenever normal bytes or an
+// oversized slot are released back to the budget.
+func (b *ReplByteBudget) WaitCh() <-chan struct{} {
+	if b == nil {
+		return nil
+	}
+	b.waitMu.Lock()
+	ch := b.waitCh
+	b.waitMu.Unlock()
+	return ch
+}
+
+func (b *ReplByteBudget) signalWaiters() {
+	b.waitMu.Lock()
+	close(b.waitCh)
+	b.waitCh = make(chan struct{})
+	b.waitMu.Unlock()
 }
 
 // TryAcquireNormal reserves n bytes from the node-wide replication byte budget.
@@ -343,6 +374,7 @@ func (b *ReplByteBudget) ReleaseNormal(n int64) {
 		return
 	}
 	b.used.Add(-n)
+	b.signalWaiters()
 }
 
 // TryAcquireOversized acquires one bounded slot for an oversized single-record
@@ -365,6 +397,7 @@ func (b *ReplByteBudget) ReleaseOversized() {
 		return
 	}
 	<-b.oversizedSem
+	b.signalWaiters()
 }
 
 // UsedBytes returns the currently reserved normal byte count.
@@ -462,12 +495,11 @@ type peerState struct {
 	pendingTruncateTerm    uint64
 	pendingTruncateHash    uint64
 	truncateAttempts       int
-	inFlight               bool
-	inFlightSeq            uint64
-	inFlightQueue          []*inFlightBatch
-	logicalInFlightBytes   int
-	physicalInFlightBytes  int
-	lastSendGate           chan struct{}
+	inFlight              bool
+	inFlightSeq           uint64
+	inFlightQueue         []*inFlightBatch
+	physicalInFlightBytes int
+	lastSendGate          chan struct{}
 	consecutiveErrs        int
 	hasOverlayBackpressure bool
 	overlayBackpressureAt  time.Duration
@@ -1516,10 +1548,8 @@ func clearInFlightLocked(p *peerState) {
 	}
 	p.inFlightQueue = p.inFlightQueue[:0]
 	p.inFlight = false
-	// Reset logical active-generation accounting and send-gate chain, while
-	// preserving p.physicalInFlightBytes until canceled RPC goroutines finish
-	// and release their encoded buffers.
-	p.logicalInFlightBytes = 0
+	// Reset the send-gate chain while preserving p.physicalInFlightBytes until
+	// canceled RPC goroutines finish and release their encoded buffers.
 	p.lastSendGate = nil
 }
 
@@ -1619,10 +1649,6 @@ func (r *Replicator) peerLoop(p *peerState) {
 			copy(p.inFlightQueue, p.inFlightQueue[1:])
 			p.inFlightQueue[len(p.inFlightQueue)-1] = nil
 			p.inFlightQueue = p.inFlightQueue[:len(p.inFlightQueue)-1]
-			p.logicalInFlightBytes -= head.encodedBytes
-			if p.logicalInFlightBytes < 0 {
-				p.logicalInFlightBytes = 0
-			}
 			p.inFlight = len(p.inFlightQueue) > 0
 			p.mu.Unlock()
 
@@ -1677,12 +1703,40 @@ func (r *Replicator) peerLoop(p *peerState) {
 			default:
 			}
 
-			dispatched, sent, nb, heartbeatOnly := r.dispatchOrHeartbeatWhenIdle(p, genCtx, activeGen)
+			// Capture the node byte budget broadcast channel BEFORE attempting
+			// dispatch so a concurrent release on another shard cannot be missed
+			// between TryAcquireNormal/TryAcquireOversized failing and select.
+			var budgetWaitCh <-chan struct{}
+			if r.cfg.NodeByteBudget != nil {
+				budgetWaitCh = r.cfg.NodeByteBudget.WaitCh()
+			}
+
+			dispatched, sent, nb, heartbeatOnly, budgetBlocked := r.dispatchOrHeartbeatWhenIdle(p, genCtx, activeGen)
 			if dispatched {
 				continue
 			}
 			if sent {
 				backoff = r.cfg.RetryBackoff
+				continue
+			}
+			if budgetBlocked {
+				shortCh := make(chan struct{})
+				shortTimer := r.cfg.Clock.AfterFunc(r.cfg.RetryBackoff, func() {
+					close(shortCh)
+				})
+				select {
+				case <-p.stopCh:
+					shortTimer.Stop()
+					return
+				case <-p.inFlightCh:
+					shortTimer.Stop()
+				case <-budgetWaitCh:
+					shortTimer.Stop()
+				case <-p.backoffWakeCh:
+					shortTimer.Stop()
+					backoff = r.cfg.RetryBackoff
+				case <-shortCh:
+				}
 				continue
 			}
 			if nb {
@@ -2203,9 +2257,14 @@ func (r *Replicator) sliceDataBatch(
 	}
 
 	if isBulk {
-		// Cap bulk coalescing at min(MaxBulkBatchBytes, MaxInFlightBytes) so a
-		// peer configured for a smaller in-flight cap never coalesces past it.
+		// Cap bulk coalescing at min(MaxBulkBatchBytes, MaxInFlightBytes, NodeByteBudget.Limit)
+		// so a peer configured for a smaller in-flight or node cap never coalesces past it.
 		coalesceCap := min(maxBulkBytes, maxInFlightBytes)
+		if r.cfg.NodeByteBudget != nil {
+			if nodeLim := r.cfg.NodeByteBudget.Limit(); nodeLim > 0 && int64(coalesceCap) > nodeLim {
+				coalesceCap = int(nodeLim)
+			}
+		}
 		if hasInFlight {
 			coalesceCap = min(coalesceCap, remainingBytes)
 		}
@@ -2224,9 +2283,11 @@ func (r *Replicator) sliceDataBatch(
 		return recs[:keep], encodedBytes, true
 	}
 
-	maxSmall := min(r.cfg.MaxBatchBytes, MaxSmallFrameBytes)
-	if maxSmall < firstSingleEncoded {
-		maxSmall = MaxSmallFrameBytes
+	maxSmall := min(r.cfg.MaxBatchBytes, MaxSmallFrameBytes, maxInFlightBytes)
+	if r.cfg.NodeByteBudget != nil {
+		if nodeLim := r.cfg.NodeByteBudget.Limit(); nodeLim > 0 && int64(maxSmall) > nodeLim {
+			maxSmall = int(nodeLim)
+		}
 	}
 	if hasInFlight && remainingBytes < maxSmall {
 		maxSmall = remainingBytes
@@ -2450,7 +2511,6 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 	p.inFlightSeq++
 	b.seq = p.inFlightSeq
 	p.inFlightQueue = append(p.inFlightQueue, b)
-	p.logicalInFlightBytes += b.encodedBytes
 	p.inFlight = true
 	prevGate := p.lastSendGate
 	myGate := make(chan struct{})
@@ -2581,6 +2641,11 @@ func (r *Replicator) tryDispatchPipelinedData(
 	)
 	if wantBulk {
 		effectiveBulkCap := min(r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, remainingBytes)
+		if r.cfg.NodeByteBudget != nil {
+			if nodeLim := r.cfg.NodeByteBudget.Limit(); nodeLim > 0 && int64(effectiveBulkCap) > nodeLim {
+				effectiveBulkCap = int(nodeLim)
+			}
+		}
 		recs, ok = r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, false)
 	} else {
 		recs, ok = r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
@@ -2624,15 +2689,15 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	p *peerState,
 	genCtx context.Context,
 	sentGen uint64,
-) (dispatched bool, sent bool, needBackoff bool, heartbeatOnly bool) {
+) (dispatched bool, sent bool, needBackoff bool, heartbeatOnly bool, budgetBlocked bool) {
 	if r.cfg.Transport == nil {
-		return false, false, true, false
+		return false, false, true, false, false
 	}
 
 	p.mu.Lock()
 	if p.resetGen != sentGen {
 		p.mu.Unlock()
-		return false, true, false, false
+		return false, true, false, false, false
 	}
 	nextLSN := p.nextLSN
 	if nextLSN == 0 {
@@ -2650,6 +2715,11 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	p.mu.Unlock()
 
 	effectiveBulkCap := min(r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes)
+	if r.cfg.NodeByteBudget != nil {
+		if nodeLim := r.cfg.NodeByteBudget.Limit(); nodeLim > 0 && int64(effectiveBulkCap) > nodeLim {
+			effectiveBulkCap = int(nodeLim)
+		}
+	}
 	recs, ok := r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, retrying)
 	if !ok {
 		// Peer fell behind the bounded DRAM tail; request catchup rate-limited
@@ -2658,7 +2728,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
-			return false, true, false, false
+			return false, true, false, false, false
 		}
 		inQuorum := p.inSync || p.tableExpanding
 		if inQuorum {
@@ -2679,14 +2749,14 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		if inQuorum && errs >= 3 {
 			r.notifySlowFollower(p, true, 0)
 		}
-		return false, false, true, false
+		return false, false, true, false, false
 	}
 	leaderCommitted := r.leaderCommittedForPeer()
 	if len(recs) == 0 {
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
-			return false, true, false, false
+			return false, true, false, false, false
 		}
 		// an expanding peer on an idle shard gets a heartbeat at each expand
 		// retry interval.  only the ack of that heartbeat can start or finish
@@ -2711,9 +2781,9 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe || needIdleHeartbeat {
 			idleOnly := !needCommitHeartbeat && !hasPendingTrunc && !needExpandProbe
 			s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash, idleOnly)
-			return false, s, nb, true
+			return false, s, nb, true, false
 		}
-		return false, false, expanding, true
+		return false, false, expanding, true, false
 	}
 
 	// When retrying after an error or overlay backpressure while a newer commit
@@ -2722,15 +2792,15 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	// sustained write load.
 	if retrying && leaderCommitted > lastSentCommitted && appliedLSN < min(leaderCommitted, ackedLSN) {
 		s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash, false)
-		return false, s, nb, false
+		return false, s, nb, false, false
 	}
 
-	recs, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, retrying)
+	sliced, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, retrying)
 	dispatched, blocked := r.enqueueAndSpawnDataBatch(
 		p,
 		genCtx,
 		sentGen,
-		recs,
+		sliced,
 		encodedBytes,
 		isBulk,
 		false,
@@ -2742,16 +2812,37 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		truncTerm,
 		truncHash,
 	)
+	if !dispatched && blocked && len(sliced) > 1 {
+		// Tight node budget rejected a multi-record batch: retry once with a
+		// single record so normal or oversized-slot progress never livelocks.
+		single, singleBytes, singleBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, true)
+		dispatched, blocked = r.enqueueAndSpawnDataBatch(
+			p,
+			genCtx,
+			sentGen,
+			single,
+			singleBytes,
+			singleBulk,
+			false,
+			false,
+			false,
+			leaderCommitted,
+			hasPendingTrunc,
+			truncLSN,
+			truncTerm,
+			truncHash,
+		)
+	}
 	if dispatched {
-		return true, false, false, false
+		return true, false, false, false, false
 	}
 	if blocked {
 		// Node/physical byte budget or oversized semaphore temporarily full;
-		// back off briefly until an in-flight RPC releases its buffer.
-		return false, false, true, false
+		// wait for a budget release or short timer instead of exponential backoff.
+		return false, false, false, false, true
 	}
 	// resetGen changed before enqueue; loop immediately to pick up new gen.
-	return false, true, false, false
+	return false, true, false, false, false
 }
 
 func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okContinue bool, needBackoff bool) {
@@ -2864,6 +2955,20 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 				r.notifySlowFollower(p, true, rttUS)
 			}
 			return false, true
+		}
+
+		if b.isPipelined && !ack.NeedCatchup && strings.HasPrefix(ack.ErrMsg, "pipelined lsn gap (retry)") {
+			// A pipelined batch timed out waiting for an earlier batch on the
+			// follower. Rewind to firstSentLSN and immediately retry cleanly
+			// without counting a hard peer failure or closing peerFailCh.
+			p.mu.Lock()
+			if p.resetGen != sentGen {
+				p.mu.Unlock()
+				return true, false
+			}
+			p.nextLSN = firstSentLSN
+			p.mu.Unlock()
+			return false, false
 		}
 
 		p.mu.Lock()

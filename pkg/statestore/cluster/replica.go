@@ -792,7 +792,7 @@ func (r *Replica) publishSnapshots() {
 			}
 		}
 	}
-	transitioning := r.promoting || r.deposeWaitCh != nil || r.catchupStarting || r.mode != ModeFollower
+	transitioning := r.promoting || r.deposeWaitCh != nil || r.catchupStarting || (r.mode != ModeFollower && r.mode != ModeInit)
 	var batchAbortGen uint64
 	if r.follower != nil && !transitioning {
 		batchAbortGen = r.follower.AbortGen()
