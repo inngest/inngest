@@ -250,15 +250,8 @@ func (s *ODirectFIFOWheelStore) PutFuture(vshard VShardID, items []ColdItem) ([]
 	if len(items) == 0 {
 		return nil, nil
 	}
-	var locUpdates locUpdateBatch
-	defer func() {
-		s.dispatchLocUpdates(locUpdates)
-	}()
 	s.mu.Lock()
-	defer func() {
-		locUpdates = s.takePendingLocUpdatesLocked()
-		s.mu.Unlock()
-	}()
+	defer s.unlockAndDispatchLocked()
 	if err := s.checkOpenLocked(); err != nil {
 		return nil, err
 	}
@@ -413,7 +406,7 @@ func (s *ODirectFIFOWheelStore) putWheelItemLocked(
 
 // AdvanceWheel cascades L3->L2->L1 (using zero-copy whole-block fast-forward
 // whenever a sealed 0x12 block fits into a single child bucket) and streams due
-// items (AtMS <= deadlineMS) from L1 and L0 to onDue without holding s.mu.
+// items (AtMS <= deadlineMS) from L1 and L0 to onDue without s.mu locked.
 func (s *ODirectFIFOWheelStore) AdvanceWheel(
 	ctx context.Context,
 	vshard VShardID,
@@ -689,28 +682,14 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 								s.maybeRecycleDeferredLocked(m)
 							}
 						}
-						locUpdates := s.takePendingLocUpdatesLocked()
-						s.mu.Unlock()
-						s.dispatchLocUpdates(locUpdates)
+						s.unlockAndDispatchLocked()
 						return skipped, err
 					}
-					s.recordLocUpdateLocked(ColdLocUpdate{
-						VShard:        vshard,
-						OwnerKind:     SlotOwnerWheel,
-						ItemIDHash:    it.ItemIDHash,
-						EnqueueLSN:    it.EnqueueLSN,
-						MutLSN:        effectiveItemLSN(it),
-						OldBlockID:    blockID,
-						OldBlockEpoch: blockEpoch,
-						Hint:          hint,
-					})
+					s.recordItemMoveLocked(vshard, SlotOwnerWheel, it, blockID, blockEpoch, hint)
 				}
 				if s.resetGen == snapGen && seg.live {
 					if m, ok := s.blocks[blockID]; ok && m == origMeta {
-						m.LiveItems -= int32(len(liveItems))
-						if m.LiveItems < 0 {
-							m.LiveItems = 0
-						}
+						m.decLiveItemsLocked(int32(len(liveItems)))
 					}
 					s.retireSegLocked(seg)
 				}
@@ -719,9 +698,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						s.maybeRecycleDeferredLocked(m)
 					}
 				}
-				locUpdates := s.takePendingLocUpdatesLocked()
-				s.mu.Unlock()
-				s.dispatchLocUpdates(locUpdates)
+				s.unlockAndDispatchLocked()
 				continue
 			}
 
@@ -783,20 +760,11 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					hint, err := s.putWheelItemLocked(vshard, dstLevel, childSec, li.item, -1, nil, nil)
 					if err != nil {
 						releasePop()
-						locUpdates := s.takePendingLocUpdatesLocked()
-						s.mu.Unlock()
-						s.dispatchLocUpdates(locUpdates)
+						s.unlockAndDispatchLocked()
 						return skipped, err
 					}
 					if hint.Valid {
-						s.recordLocUpdateLocked(ColdLocUpdate{
-							VShard:     vshard,
-							OwnerKind:  SlotOwnerWheel,
-							ItemIDHash: li.item.ItemIDHash,
-							EnqueueLSN: li.item.EnqueueLSN,
-							MutLSN:     effectiveItemLSN(li.item),
-							Hint:       hint,
-						})
+						s.recordItemLocLocked(vshard, SlotOwnerWheel, li.item, hint)
 					}
 					if li.idx+1 > slab.consumedIdx {
 						slab.consumedIdx = li.idx + 1
@@ -813,9 +781,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					}
 				}
 				releasePop()
-				locUpdates := s.takePendingLocUpdatesLocked()
-				s.mu.Unlock()
-				s.dispatchLocUpdates(locUpdates)
+				s.unlockAndDispatchLocked()
 				continue
 			}
 
@@ -889,15 +855,8 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 				if len(deferredSameBucket) == 0 {
 					return nil
 				}
-				var locUpdates locUpdateBatch
-				defer func() {
-					s.dispatchLocUpdates(locUpdates)
-				}()
 				s.mu.Lock()
-				defer func() {
-					locUpdates = s.takePendingLocUpdatesLocked()
-					s.mu.Unlock()
-				}()
+				defer s.unlockAndDispatchLocked()
 				if s.closed || s.needsCatchup {
 					return nil
 				}
@@ -909,14 +868,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						return perr
 					}
 					if hint.Valid {
-						s.recordLocUpdateLocked(ColdLocUpdate{
-							VShard:     vshard,
-							OwnerKind:  SlotOwnerWheel,
-							ItemIDHash: fit.ItemIDHash,
-							EnqueueLSN: fit.EnqueueLSN,
-							MutLSN:     effectiveItemLSN(fit),
-							Hint:       hint,
-						})
+						s.recordItemLocLocked(vshard, SlotOwnerWheel, fit, hint)
 					}
 				}
 				deferredSameBucket = nil
@@ -1132,31 +1084,17 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 									s.maybeRecycleDeferredLocked(m)
 								}
 							}
-							locUpdates := s.takePendingLocUpdatesLocked()
-							s.mu.Unlock()
-							s.dispatchLocUpdates(locUpdates)
+							s.unlockAndDispatchLocked()
 							return err
 						}
-						s.recordLocUpdateLocked(ColdLocUpdate{
-							VShard:        vshard,
-							OwnerKind:     SlotOwnerWheel,
-							ItemIDHash:    fit.ItemIDHash,
-							EnqueueLSN:    fit.EnqueueLSN,
-							MutLSN:        effectiveItemLSN(fit),
-							OldBlockID:    blockID,
-							OldBlockEpoch: blockEpoch,
-							Hint:          hint,
-						})
+						s.recordItemMoveLocked(vshard, SlotOwnerWheel, fit, blockID, blockEpoch, hint)
 					}
 					if s.resetGen == snapGen && seg.live {
 						if newConsumedIdx > seg.consumedIdx {
 							seg.consumedIdx = newConsumedIdx
 						}
 						if m, ok := s.blocks[blockID]; ok && m == origMeta {
-							m.LiveItems -= int32(len(dueBatch) + len(futureItems))
-							if m.LiveItems < 0 {
-								m.LiveItems = 0
-							}
+							m.decLiveItemsLocked(int32(len(dueBatch) + len(futureItems)))
 							if seg.consumedIdx >= seg.totalItems || (seg.blockType == BlockTypeWheelBucket && m.LiveItems <= 0) {
 								s.retireSegLocked(seg)
 							}
@@ -1167,13 +1105,11 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							s.maybeRecycleDeferredLocked(m)
 						}
 					}
-					locUpdates := s.takePendingLocUpdatesLocked()
-					s.mu.Unlock()
-					s.dispatchLocUpdates(locUpdates)
+					s.unlockAndDispatchLocked()
 					continue
 				}
 
-				// Drain staging slab in RAM if present (holding popping=true across onDue).
+				// Drain staging slab in RAM if present (keeping popping=true across onDue).
 				if wb.staging != nil {
 					slab := wb.staging
 					if slab.popping && slab.popDone != nil {
@@ -1260,20 +1196,11 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						hint, err := s.putWheelItemLocked(vshard, WheelLevelL0, fsec, fit, -1, nil, nil)
 						if err != nil {
 							releasePop()
-							locUpdates := s.takePendingLocUpdatesLocked()
-							s.mu.Unlock()
-							s.dispatchLocUpdates(locUpdates)
+							s.unlockAndDispatchLocked()
 							return err
 						}
 						if hint.Valid {
-							s.recordLocUpdateLocked(ColdLocUpdate{
-								VShard:     vshard,
-								OwnerKind:  SlotOwnerWheel,
-								ItemIDHash: fit.ItemIDHash,
-								EnqueueLSN: fit.EnqueueLSN,
-								MutLSN:     effectiveItemLSN(fit),
-								Hint:       hint,
-							})
+							s.recordItemLocLocked(vshard, SlotOwnerWheel, fit, hint)
 						}
 					}
 					if curWB := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: binfo.sec}]; curWB != nil && curWB.staging == slab {
@@ -1287,9 +1214,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						}
 					}
 					releasePop()
-					locUpdates := s.takePendingLocUpdatesLocked()
-					s.mu.Unlock()
-					s.dispatchLocUpdates(locUpdates)
+					s.unlockAndDispatchLocked()
 					break
 				}
 

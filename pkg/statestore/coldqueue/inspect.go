@@ -40,7 +40,7 @@ func (q itemLookup) match(it ColdItem) bool {
 }
 
 // prunes reports whether a segment or slab whose highest effective LSN is
-// maxLSN cannot hold a matching copy.  a copy is written after its last
+// maxLSN cannot contain a matching copy.  a copy is written after its last
 // mutation, so its segment has a max enqueue LSN of at least that mutation
 // LSN.  maxLSN 0 means unknown.
 func (q itemLookup) prunes(maxLSN uint64) bool {
@@ -173,7 +173,7 @@ func makeSegRefLocator(seg *coldSegRef) segRefLocator {
 type segVisit func(items []ColdItem, restart bool) (stop bool)
 
 // liveSegMetaLocked returns the live block that owns seg, or nil when seg was
-// retired or moved to another block.  the caller holds s.mu.
+// retired or moved to another block.  the caller locks s.mu.
 func (s *ODirectFIFOWheelStore) liveSegMetaLocked(seg *coldSegRef) *BlockMeta {
 	if seg == nil || !seg.live {
 		return nil
@@ -196,7 +196,7 @@ func (s *ODirectFIFOWheelStore) liveSegMetaLocked(seg *coldSegRef) *BlockMeta {
 // pinForReadLocked takes a read pin on meta and counts one off-lock I/O.  the
 // returned func adds n to bytesRead and drops both under s.mu.  without the pin
 // a retired block can be recycled and reused while the read runs, and the read
-// returns records of another owner.  the caller holds s.mu.
+// returns records of another owner.  the caller locks s.mu.
 func (s *ODirectFIFOWheelStore) pinForReadLocked(meta *BlockMeta) (release func(n int64)) {
 	blockID := meta.BlockID
 	snapGen := s.resetGen
@@ -217,7 +217,7 @@ func (s *ODirectFIFOWheelStore) pinForReadLocked(meta *BlockMeta) (release func(
 }
 
 // readSharedSlotLocked reads the unconsumed items of one 64 KiB slot of a 0x11
-// shared slab from disk.  the caller holds s.mu, and the method releases it.
+// shared slab from disk.  the caller locks s.mu, and the method unlocks it.
 func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldSegRef) ([]ColdItem, error) {
 	blockID := meta.BlockID
 	blockEpoch := meta.BlockEpoch
@@ -234,7 +234,7 @@ func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldS
 	return items[consumedIdx:], nil
 }
 
-// dedWindow holds the result of one bounded read of a 0x10 or 0x12 block.
+// dedWindow contains the result of one bounded read of a 0x10 or 0x12 block.
 type dedWindow struct {
 	items      []ColdItem       // records at index skipIdx and later
 	anchors    []pageItemAnchor // pages whose first record the read decoded
@@ -246,8 +246,8 @@ type dedWindow struct {
 // page, whose first record is item baseIdx, and keeps the records from skipIdx
 // on.  an open RAM buffer is copied under s.mu for at most 64 pages plus the
 // rest of a record that spills past them.  a disk block is read in 64-page
-// chunks until the records from skipIdx on hold maxBytes, or to its last used
-// page when maxBytes is 0.  the caller holds s.mu, and the method releases it.
+// chunks until the records from skipIdx on fill maxBytes, or to its last used
+// page when maxBytes is 0.  the caller locks s.mu, and the method unlocks it.
 func (s *ODirectFIFOWheelStore) readDedWindowLocked(meta *BlockMeta, seg *coldSegRef, page uint16, baseIdx, skipIdx uint32, maxBytes int64) (dedWindow, error) {
 	if db := s.findDedicatedBufLocked(meta); db != nil {
 		chunk, err := snapshotDedicatedRAMChunkLocked(db, page, baseIdx, skipIdx, 0, 0, false)
@@ -296,9 +296,9 @@ func (s *ODirectFIFOWheelStore) readDedWindowLocked(meta *BlockMeta, seg *coldSe
 }
 
 // scanValidatedSegLocked passes the unconsumed items of a live (meta, seg) pair
-// to visit.  the caller holds s.mu, and the method releases it.  a 0x10 or 0x12
+// to visit.  the caller locks s.mu, and the method unlocks it.  a 0x10 or 0x12
 // block is read window by window from the segment read cursor, and s.mu is
-// taken again between windows.  a disk window holds at least one page of
+// taken again between windows.  a disk window contains at least one page of
 // records, or all records to the end of the block when readAll is true.  a
 // caller sets readAll when visit never stops the read, because each disk
 // window reads again the pages of the record that the window before it cut.
@@ -753,7 +753,7 @@ func (s *ODirectFIFOWheelStore) readFallbackWheel(
 		}
 		if q.atMS != 0 {
 			// each level files an item under the bucket for its AtMS, so one map
-			// lookup per level finds the only bucket that can hold it.
+			// lookup per level finds the only bucket that can contain it.
 			wk := wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bucketTimeSecFor(level, q.atMS)}
 			if wb := s.wheel[wk]; wb != nil {
 				addBucket(wk, wb)
@@ -781,7 +781,7 @@ func (s *ODirectFIFOWheelStore) readFallbackWheel(
 			return entries[i].key.bucketTimeSec < entries[j].key.bucketTimeSec
 		})
 
-		// Snapshot and search one bucket at a time so s.mu is never held across
+		// Snapshot and search one bucket at a time so s.mu is never locked across
 		// copying all wheel buckets in RAM and cancellation is checked per bucket.
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
@@ -1172,7 +1172,7 @@ type posSegSource struct {
 // copied under s.mu here; readSegmentItems copies them later, at most 64 pages
 // per s.mu acquisition.
 // LanePriority staging slabs (<= 64 KiB) are always snapshotted so cross-segment
-// AtMS overlap comparisons have consistent RAM bytes. Caller holds s.mu.
+// AtMS overlap comparisons have consistent RAM bytes. Caller locks s.mu.
 func (s *ODirectFIFOWheelStore) snapshotFIFOPositionSourcesLocked(
 	vshard VShardID,
 	ptr PointerHash,

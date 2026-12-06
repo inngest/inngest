@@ -200,7 +200,7 @@ func (s *ODirectFIFOWheelStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64
 		return 0, 0, nil, nil, fmt.Errorf("%w: minSnapLSN=%d > actualSnapLSN=%d", ErrSnapshotTooNew, minSnapLSN, actualSnapLSN)
 	}
 
-	// 4. In pure standalone coldqueue usage (no vshard holds a caller-owned hot
+	// 4. In pure standalone coldqueue usage (no vshard has a caller-owned hot
 	// Payload checkpoint), persist metadata-only 0x13 checkpoints so the follower
 	// recovers identical pop offsets, retired slots, and wheel fast-forwards.
 	// When any Payload checkpoint exists, NEVER overwrite its CheckpointLSN or

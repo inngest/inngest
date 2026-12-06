@@ -153,7 +153,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 	}
 
 	// Yield strictly outside s.mu right before writing the atomic Page-1023 commit footer.
-	// ReadPins are already held on all in-flight chunks so nothing can disturb them.
+	// ReadPins are already taken on all in-flight chunks so nothing can disturb them.
 	func() {
 		s.mu.Unlock()
 		defer s.mu.Lock()

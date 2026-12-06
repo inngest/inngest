@@ -96,15 +96,8 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 		return nil, fmt.Errorf("%w: invalid lane %d", ErrInvalidArg, lane)
 	}
 
-	var locUpdates locUpdateBatch
-	defer func() {
-		s.dispatchLocUpdates(locUpdates)
-	}()
 	s.mu.Lock()
-	defer func() {
-		locUpdates = s.takePendingLocUpdatesLocked()
-		s.mu.Unlock()
-	}()
+	defer s.unlockAndDispatchLocked()
 	if err := s.checkOpenLocked(); err != nil {
 		return nil, err
 	}
@@ -1237,7 +1230,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		return nil, ioErr
 	}
 
-	// Slot write succeeded: the block now holds a new live slot, cancelling any
+	// Slot write succeeded: the block now contains a new live slot, cancelling any
 	// deferred-free request raised while earlier slots drained during w.ioBusy.
 	curMeta.pendingFreeAfterIO = false
 	curMeta.pendingFreeDeferCkpt = false
@@ -1741,7 +1734,7 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 	return s.checkOpenLocked()
 }
 
-// --- Segment Reading (runs WITHOUT holding s.mu!) ---
+// --- Segment Reading (runs WITHOUT s.mu locked!) ---
 
 func decodeDedicatedRAMItems(buf []byte, curPage uint16, curPageOff uint16) ([]ColdItem, error) {
 	if curPage == 0 {
@@ -2666,10 +2659,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 					}
 				}
 				if m, ok := s.blocks[blockID]; ok && m == meta {
-					m.LiveItems -= int32(localPopped)
-					if m.LiveItems < 0 {
-						m.LiveItems = 0
-					}
+					m.decLiveItemsLocked(int32(localPopped))
 
 					segDrained := seg.consumedIdx >= seg.totalItems ||
 						(seg.blockType == BlockTypeFIFODedicated && m.LiveItems <= 0)
@@ -3248,15 +3238,8 @@ func (s *ODirectFIFOWheelStore) FlushUpTo(ctx context.Context, vshard VShardID, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var locUpdates locUpdateBatch
-	defer func() {
-		s.dispatchLocUpdates(locUpdates)
-	}()
 	s.mu.Lock()
-	defer func() {
-		locUpdates = s.takePendingLocUpdatesLocked()
-		s.mu.Unlock()
-	}()
+	defer s.unlockAndDispatchLocked()
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}

@@ -26,9 +26,9 @@ type PointerHash uint64
 type LaneID uint8
 
 const (
-	// LanePriority holds overflowed urgent/retry items ahead of normal backlog.
+	// LanePriority contains overflowed urgent/retry items ahead of normal backlog.
 	LanePriority LaneID = 0
-	// LaneNormal holds standard immediate-horizon (<= now + 5s) backlog items.
+	// LaneNormal contains standard immediate-horizon (<= now + 5s) backlog items.
 	LaneNormal LaneID = 1
 )
 
@@ -362,7 +362,7 @@ type ColdInspectionStore interface {
 	//
 	// It sums live item counts of preceding segments in O(segments) from RAM
 	// metadata (zero disk I/O for preceding segments) and reads only the target
-	// segment (outside s.mu, holding ReadPins + activeOffLockIO) to determine
+	// segment (outside s.mu, with ReadPins + activeOffLockIO taken) to determine
 	// the exact offset within that segment.
 	EstimatePositionFIFO(
 		ctx context.Context,

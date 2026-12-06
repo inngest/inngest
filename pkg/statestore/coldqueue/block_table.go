@@ -218,7 +218,7 @@ type dedicatedBuf struct {
 	seqNum     uint64
 	seg        *coldSegRef
 
-	// Page-aligned backing buffer holding pages 1..allocatedPages (index 0 = page 1).
+	// Page-aligned backing buffer containing pages 1..allocatedPages (index 0 = page 1).
 	buf            []byte
 	curPage        uint16 // 1..DataPagesPerBlock
 	curPageOff     uint16 // 0..PagePayloadCapacity
@@ -676,23 +676,6 @@ func (s *ODirectFIFOWheelStore) releaseHandle(h *openHandle) {
 	}
 }
 
-func (s *ODirectFIFOWheelStore) closeHandle(blockID uint32) {
-	var closeFile sys.File
-	s.ioMu.Lock()
-	if h, ok := s.handles[blockID]; ok {
-		delete(s.handles, blockID)
-		s.unlinkHandleLocked(h)
-		h.evicting = true
-		if h.inUse == 0 {
-			closeFile = h.file
-		}
-	}
-	s.ioMu.Unlock()
-	if closeFile != nil {
-		_ = closeFile.Close()
-	}
-}
-
 func (s *ODirectFIFOWheelStore) detachAllHandlesLocked(markClosed bool) []sys.File {
 	var toClose []sys.File
 	s.ioMu.Lock()
@@ -765,7 +748,7 @@ func (s *ODirectFIFOWheelStore) preadFull(f sys.File, buf []byte, off int64) (in
 // BlockStateAllocating, releases s.mu while writing and syncing its write-once
 // Page 0 header via IOPool, and re-acquires s.mu to finalize BlockStateActive
 // (or roll back cleanly on I/O error or concurrent close).
-// Caller MUST hold s.mu on entry and holds s.mu on return.
+// Caller MUST lock s.mu on entry, and s.mu is still locked on return.
 func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta, error) {
 	if err := s.checkOpenLocked(); err != nil {
 		return nil, err
@@ -1125,7 +1108,7 @@ func (s *ODirectFIFOWheelStore) maybeRecycleDeferredLocked(meta *BlockMeta) {
 	}
 }
 
-// --- Staging Slab LRU helpers (caller holds s.mu) ---
+// --- Staging Slab LRU helpers (caller locks s.mu) ---
 
 func (s *ODirectFIFOWheelStore) addStagingLRULocked(slab *stagingSlab) {
 	slab.lruPrev = nil
@@ -1216,7 +1199,7 @@ func (s *ODirectFIFOWheelStore) allocStagingSlabLocked(ownerKind uint8, vshard V
 	return slab, nil
 }
 
-// --- Dedicated Buffer LRU & Cap Enforcement (caller holds s.mu) ---
+// --- Dedicated Buffer LRU & Cap Enforcement (caller locks s.mu) ---
 
 func (s *ODirectFIFOWheelStore) addDedicatedLRUReservedLocked(db *dedicatedBuf) {
 	if db == nil || db.inLRU {
@@ -1346,6 +1329,15 @@ func (s *ODirectFIFOWheelStore) Stats() StoreStats {
 	}
 
 	return st
+}
+
+// decLiveItemsLocked subtracts n from m.LiveItems and stops at zero.  the
+// caller locks ODirectFIFOWheelStore.mu.
+func (m *BlockMeta) decLiveItemsLocked(n int32) {
+	m.LiveItems -= n
+	if m.LiveItems < 0 {
+		m.LiveItems = 0
+	}
 }
 
 // clampBlockLiveItemsLocked ensures meta.LiveItems never exceeds the total

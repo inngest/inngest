@@ -128,7 +128,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
-	// Step 2: Outside s.mu, read each live slot from disk (holding activeOffLockIO),
+	// Step 2: Outside s.mu, read each live slot from disk (with activeOffLockIO taken),
 	// release activeOffLockIO, then filter via isCanceled.
 	type rawSlotRead struct {
 		snap  slotSnap
@@ -265,9 +265,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 						s.maybeRecycleDeferredLocked(meta)
 					}
 				}
-				locUpdates := s.takePendingLocUpdatesLocked()
-				s.mu.Unlock()
-				s.dispatchLocUpdates(locUpdates)
+				s.unlockAndDispatchLocked()
 				return false, err
 			}
 			s.replaceSegLocked(orig, newSeg)
@@ -280,16 +278,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 					Valid:      true,
 				}
 				for _, it := range res.surviving {
-					s.recordLocUpdateLocked(ColdLocUpdate{
-						VShard:        orig.vshard,
-						OwnerKind:     orig.ownerKind,
-						ItemIDHash:    it.ItemIDHash,
-						EnqueueLSN:    it.EnqueueLSN,
-						MutLSN:        effectiveItemLSN(it),
-						OldBlockID:    orig.blockID,
-						OldBlockEpoch: orig.blockEpoch,
-						Hint:          hint,
-					})
+					s.recordItemMoveLocked(orig.vshard, orig.ownerKind, it, orig.blockID, orig.blockEpoch, hint)
 				}
 			}
 			orig.live = false
@@ -306,9 +295,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 					s.maybeRecycleDeferredLocked(meta)
 				}
 			}
-			locUpdates := s.takePendingLocUpdatesLocked()
-			s.mu.Unlock()
-			s.dispatchLocUpdates(locUpdates)
+			s.unlockAndDispatchLocked()
 			return false, err
 		}
 	}
@@ -317,17 +304,13 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	if meta.LiveSlots > 0 {
 		meta.ReadPins--
 		s.maybeRecycleDeferredLocked(meta)
-		locUpdates := s.takePendingLocUpdatesLocked()
-		s.mu.Unlock()
-		s.dispatchLocUpdates(locUpdates)
+		s.unlockAndDispatchLocked()
 		return false, nil
 	}
 
-	// Keep ReadPins held across BuggifyYield so no concurrent recycle can happen
+	// Keep ReadPins taken across BuggifyYield so no concurrent recycle can happen
 	// before the yield; call BuggifyYield strictly outside s.mu.
-	locUpdates := s.takePendingLocUpdatesLocked()
-	s.mu.Unlock()
-	s.dispatchLocUpdates(locUpdates)
+	s.unlockAndDispatchLocked()
 	sim.BuggifyYield("coldqueue.defrag.before_recycle")
 	s.mu.Lock()
 	curMeta, ok := s.blocks[blockID]
@@ -499,16 +482,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 				Valid:      true,
 			}
 			for _, it := range surviving {
-				s.recordLocUpdateLocked(ColdLocUpdate{
-					VShard:        orig.vshard,
-					OwnerKind:     orig.ownerKind,
-					ItemIDHash:    it.ItemIDHash,
-					EnqueueLSN:    it.EnqueueLSN,
-					MutLSN:        effectiveItemLSN(it),
-					OldBlockID:    orig.blockID,
-					OldBlockEpoch: orig.blockEpoch,
-					Hint:          hint,
-				})
+				s.recordItemMoveLocked(orig.vshard, orig.ownerKind, it, orig.blockID, orig.blockEpoch, hint)
 			}
 			return
 		}
@@ -517,16 +491,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 			if i < len(dedHints) {
 				hint = dedHints[i]
 			}
-			s.recordLocUpdateLocked(ColdLocUpdate{
-				VShard:        orig.vshard,
-				OwnerKind:     orig.ownerKind,
-				ItemIDHash:    it.ItemIDHash,
-				EnqueueLSN:    it.EnqueueLSN,
-				MutLSN:        effectiveItemLSN(it),
-				OldBlockID:    orig.blockID,
-				OldBlockEpoch: orig.blockEpoch,
-				Hint:          hint,
-			})
+			s.recordItemMoveLocked(orig.vshard, orig.ownerKind, it, orig.blockID, orig.blockEpoch, hint)
 		}
 	}
 	if err != nil {
@@ -548,18 +513,14 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 					s.maybeRecycleDeferredLocked(meta)
 				}
 			}
-			locUpdates := s.takePendingLocUpdatesLocked()
-			s.mu.Unlock()
-			s.dispatchLocUpdates(locUpdates)
+			s.unlockAndDispatchLocked()
 			return false, err
 		}
 		if curMeta, exists := s.blocks[blockID]; s.resetGen == snapGen && exists && curMeta == meta {
 			meta.ReadPins--
 			s.maybeRecycleDeferredLocked(meta)
 		}
-		locUpdates := s.takePendingLocUpdatesLocked()
-		s.mu.Unlock()
-		s.dispatchLocUpdates(locUpdates)
+		s.unlockAndDispatchLocked()
 		return false, err
 	}
 
@@ -572,9 +533,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 				s.maybeRecycleDeferredLocked(meta)
 			}
 		}
-		locUpdates := s.takePendingLocUpdatesLocked()
-		s.mu.Unlock()
-		s.dispatchLocUpdates(locUpdates)
+		s.unlockAndDispatchLocked()
 		return false, nil
 	}
 
@@ -583,11 +542,9 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	orig.live = false
 	meta.Seg = nil
 
-	// Keep ReadPins held across BuggifyYield so no concurrent recycle can happen
+	// Keep ReadPins taken across BuggifyYield so no concurrent recycle can happen
 	// before the yield; call BuggifyYield strictly outside s.mu.
-	locUpdates := s.takePendingLocUpdatesLocked()
-	s.mu.Unlock()
-	s.dispatchLocUpdates(locUpdates)
+	s.unlockAndDispatchLocked()
 	sim.BuggifyYield("coldqueue.defrag.before_recycle")
 	s.mu.Lock()
 	curMeta, ok := s.blocks[blockID]
@@ -826,7 +783,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 		return nil, ioErr
 	}
 
-	// Slot write succeeded: block now holds a new live slot, cancelling any
+	// Slot write succeeded: block now contains a new live slot, cancelling any
 	// deferred-free request raised while earlier slots drained during w.ioBusy.
 	curDestMeta.pendingFreeAfterIO = false
 	curDestMeta.pendingFreeDeferCkpt = false

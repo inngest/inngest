@@ -1,7 +1,7 @@
 package coldqueue
 
 // BlockLiveItems returns the LiveItems count of the active or sealed block
-// with blockID and epoch.  ok is false when that block is freed or now holds a
+// with blockID and epoch.  ok is false when that block is freed or now contains a
 // newer epoch.  simulation tests compare the count with the tracker refs that
 // name the block, because a count below that number frees the block while one
 // of those items is unread.
@@ -46,6 +46,33 @@ func (s *ODirectFIFOWheelStore) recordLocUpdateLocked(u ColdLocUpdate) {
 		return
 	}
 	s.pendingLocUpdates = append(s.pendingLocUpdates, u)
+}
+
+// recordItemMoveLocked records that item it moved out of the old block to
+// the location in hint.
+func (s *ODirectFIFOWheelStore) recordItemMoveLocked(vshard VShardID, ownerKind uint8, it ColdItem, oldBlockID uint32, oldBlockEpoch uint64, hint ColdLocHint) {
+	s.recordLocUpdateLocked(ColdLocUpdate{
+		VShard:        vshard,
+		OwnerKind:     ownerKind,
+		ItemIDHash:    it.ItemIDHash,
+		EnqueueLSN:    it.EnqueueLSN,
+		MutLSN:        effectiveItemLSN(it),
+		OldBlockID:    oldBlockID,
+		OldBlockEpoch: oldBlockEpoch,
+		Hint:          hint,
+	})
+}
+
+// recordItemLocLocked records the new location of item it, with no old block.
+func (s *ODirectFIFOWheelStore) recordItemLocLocked(vshard VShardID, ownerKind uint8, it ColdItem, hint ColdLocHint) {
+	s.recordLocUpdateLocked(ColdLocUpdate{
+		VShard:     vshard,
+		OwnerKind:  ownerKind,
+		ItemIDHash: it.ItemIDHash,
+		EnqueueLSN: it.EnqueueLSN,
+		MutLSN:     effectiveItemLSN(it),
+		Hint:       hint,
+	})
 }
 
 type locUpdateBatch struct {
@@ -110,4 +137,13 @@ func (s *ODirectFIFOWheelStore) dispatchLocUpdates(b locUpdateBatch) {
 		}
 		start = end
 	}
+}
+
+// unlockAndDispatchLocked unlocks s.mu and then sends the location updates
+// recorded while s.mu was locked to their vshard handlers.  this keeps the
+// SetLocUpdateHandler contract that handlers run outside s.mu.
+func (s *ODirectFIFOWheelStore) unlockAndDispatchLocked() {
+	locUpdates := s.takePendingLocUpdatesLocked()
+	s.mu.Unlock()
+	s.dispatchLocUpdates(locUpdates)
 }
