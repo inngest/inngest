@@ -171,15 +171,21 @@ type ReplicaConfig struct {
 	Store shardStore
 
 	// Replication tuning.
-	TailMaxBytes            int
-	TailMaxRecords          int
-	MaxBatchBytes           int
-	MaxBatchRecords         int
-	AckTimeout              time.Duration
-	SlowFollowerThresholdUS uint64
-	SlowFollowerDuration    time.Duration
-	CatchupReadyLag         uint64
-	RetryBackoff            time.Duration
+	TailMaxBytes                 int
+	TailMaxRecords               int
+	MaxBatchBytes                int
+	MaxBatchRecords              int
+	MaxInFlightBatches           int
+	MaxInFlightBulkBatches       int
+	MaxInFlightBytes             int
+	MaxBulkBatchBytes            int
+	ReplNodeByteBudget           *ReplByteBudget
+	SlowFollowerFloorBytesPerSec uint64
+	AckTimeout                   time.Duration
+	SlowFollowerThresholdUS      uint64
+	SlowFollowerDuration         time.Duration
+	CatchupReadyLag              uint64
+	RetryBackoff                 time.Duration
 
 	// Catchup tuning.
 	CatchupConcurrency      int
@@ -2368,9 +2374,15 @@ func (r *Replica) setupPromotionReplicator(
 		Transport:               r.cfg.Transport,
 		Tail:                    r.tail,
 		WAL:                     repWAL,
-		MaxBatchBytes:           r.cfg.MaxBatchBytes,
-		MaxBatchRecords:         r.cfg.MaxBatchRecords,
-		AckTimeout:              r.cfg.AckTimeout,
+		MaxBatchBytes:                r.cfg.MaxBatchBytes,
+		MaxBatchRecords:              r.cfg.MaxBatchRecords,
+		MaxInFlightBatches:           r.cfg.MaxInFlightBatches,
+		MaxInFlightBulkBatches:       r.cfg.MaxInFlightBulkBatches,
+		MaxInFlightBytes:             r.cfg.MaxInFlightBytes,
+		MaxBulkBatchBytes:            r.cfg.MaxBulkBatchBytes,
+		NodeByteBudget:               r.cfg.ReplNodeByteBudget,
+		SlowFollowerFloorBytesPerSec: r.cfg.SlowFollowerFloorBytesPerSec,
+		AckTimeout:                   r.cfg.AckTimeout,
 		SlowFollowerThresholdUS: r.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:    r.cfg.SlowFollowerDuration,
 		CatchupReadyLag:         r.cfg.CatchupReadyLag,

@@ -193,13 +193,17 @@ type Config struct {
 	MaxDrift        time.Duration
 	StepInterval    time.Duration
 	MetricsInterval time.Duration
-	WALSegmentBytes       int64
-	WALDelay              time.Duration
-	DisableLZ4WAL         bool
-	TopKSampleRate        int64
-	MaxConcurrentCatchups int
-	MountConcurrency      int
-	EngineOpts            []engine.Option
+	WALSegmentBytes            int64
+	WALDelay                   time.Duration
+	DisableLZ4WAL              bool
+	TopKSampleRate             int64
+	MaxConcurrentCatchups      int
+	MountConcurrency           int
+	ReplMaxInFlightBatches     int
+	ReplMaxInFlightBulkBatches int
+	ReplMaxInFlightBytes       int
+	ReplMaxBulkBatchBytes      int
+	EngineOpts                 []engine.Option
 	TuneRaft        func(*raft.Config)
 	SkipDrain       bool
 
@@ -283,6 +287,18 @@ func (c Config) Validate() error {
 	}
 	if c.KVCacheBytes < 0 {
 		return fmt.Errorf("clusterfx: KVCacheBytes must be >= 0, got %d", c.KVCacheBytes)
+	}
+	if c.ReplMaxInFlightBatches < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBatches must be >= 0, got %d", c.ReplMaxInFlightBatches)
+	}
+	if c.ReplMaxInFlightBulkBatches < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBulkBatches must be >= 0, got %d", c.ReplMaxInFlightBulkBatches)
+	}
+	if c.ReplMaxInFlightBytes < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBytes must be >= 0, got %d", c.ReplMaxInFlightBytes)
+	}
+	if c.ReplMaxBulkBatchBytes < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxBulkBatchBytes must be >= 0, got %d", c.ReplMaxBulkBatchBytes)
 	}
 	if err := cluster.ValidateKVMemTableBytes(c.KVMemTableBytes); err != nil {
 		return fmt.Errorf("clusterfx: %w", err)
@@ -764,14 +780,18 @@ func (s *Store) startLocked(ctx context.Context) error {
 	}
 
 	cfg := s.cfg
+	totalShards := cfg.ShardCount + cfg.IdemShardCount + cfg.KVShardCount
 	tr := tcp.New(tcp.Config{
-		TLSConfig:          cfg.TLSConfig,
-		ServerTLSConfig:    cmp.Or(cfg.ServerTLS, cfg.TLSConfig),
-		ClientTLSConfig:    cmp.Or(cfg.ClientTLS, cfg.TLSConfig),
-		AuthToken:          cfg.AuthToken,
-		AcceptedAuthTokens: cfg.AcceptedAuthTokens,
-		LoopbackOnly:       cfg.LoopbackOnly,
-		Logger:             s.logr.With("component", "transport"),
+		TLSConfig:                 cfg.TLSConfig,
+		ServerTLSConfig:           cmp.Or(cfg.ServerTLS, cfg.TLSConfig),
+		ClientTLSConfig:           cmp.Or(cfg.ClientTLS, cfg.TLSConfig),
+		AuthToken:                 cfg.AuthToken,
+		AcceptedAuthTokens:        cfg.AcceptedAuthTokens,
+		LoopbackOnly:              cfg.LoopbackOnly,
+		Logger:                    s.logr.With("component", "transport"),
+		MaxConcurrentReplHandlers: max(512, 8*totalShards),
+		MaxConcurrentBulkHandlers: max(256, 4*totalShards),
+		MaxNodeBulkRecvBytes:      cluster.DefaultNodeBulkRecvBudgetBytes(),
 	})
 	s.tr = tr
 
@@ -922,10 +942,14 @@ func (s *Store) startLocked(ctx context.Context) error {
 		KVUseMemEngine:       cfg.KVUseMemEngine,
 		KVCacheBytes:          cfg.KVCacheBytes,
 		KVMemTableBytes:       cfg.KVMemTableBytes,
-		MaxConcurrentCatchups: cfg.MaxConcurrentCatchups,
-		MountConcurrency:      cfg.MountConcurrency,
-		AckTimeout:            cfg.AckTimeout,
-		TopKSampleRate:        cfg.TopKSampleRate,
+		MaxConcurrentCatchups:      cfg.MaxConcurrentCatchups,
+		MountConcurrency:           cfg.MountConcurrency,
+		AckTimeout:                 cfg.AckTimeout,
+		TopKSampleRate:             cfg.TopKSampleRate,
+		ReplMaxInFlightBatches:     cfg.ReplMaxInFlightBatches,
+		ReplMaxInFlightBulkBatches: cfg.ReplMaxInFlightBulkBatches,
+		ReplMaxInFlightBytes:       cfg.ReplMaxInFlightBytes,
+		ReplMaxBulkBatchBytes:      cfg.ReplMaxBulkBatchBytes,
 	}
 	node, err := cluster.NewNode(nodeCfg)
 	if err != nil {

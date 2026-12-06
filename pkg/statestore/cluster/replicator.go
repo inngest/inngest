@@ -19,12 +19,28 @@ import (
 
 const (
 	defaultMaxBatchRecords = 1024
-	// defaultMaxInFlightBatches defaults to 1 so writes arriving while a batch
-	// is syncing on the follower coalesce in Tail into one larger next batch
-	// instead of splitting into multiple serial follower Fdatasyncs. Callers
-	// on high-RTT links can raise MaxInFlightBatches explicitly.
-	defaultMaxInFlightBatches    = 1
-	defaultAckTimeout            = 100 * time.Millisecond
+	// defaultMaxInFlightBatches and defaultMaxInFlightBulkBatches stay at 1 in
+	// low-level ReplicatorConfig so direct SimClock / DST / MemTransport tests
+	// retain stop-and-wait determinism unless opted in. Production defaults
+	// (4 Control / 2 Bulk) are applied at NodeConfig / clusterfx / CLI.
+	defaultMaxInFlightBatches     = 1
+	defaultMaxInFlightBulkBatches = 1
+
+	// DefaultNodeReplMaxInFlightBatches is the production Control-lane pipeline
+	// depth per (shard, peer) applied by NodeConfig / clusterfx / CLI.
+	DefaultNodeReplMaxInFlightBatches = 4
+	// DefaultNodeReplMaxInFlightBulkBatches is the production Bulk-lane pipeline
+	// depth per (shard, peer) applied by NodeConfig / clusterfx / CLI.
+	DefaultNodeReplMaxInFlightBulkBatches = 2
+	// DefaultReplMaxInFlightBytes is the default per-peer in-flight byte cap (8 MiB).
+	DefaultReplMaxInFlightBytes = 8 << 20
+	// DefaultReplMaxBulkBatchBytes is the default bulk coalescing cap (4 MiB).
+	DefaultReplMaxBulkBatchBytes = 4 << 20
+	// DefaultSlowFollowerFloorBytesPerSec is the baseline network transfer rate
+	// (64 MiB/s) used for small-frame SLA wire-time normalization.
+	DefaultSlowFollowerFloorBytesPerSec uint64 = 64 << 20
+
+	defaultAckTimeout = 100 * time.Millisecond
 	// DefaultSlowFollowerThresholdUS is the default slow-follower P99 ack
 	// latency threshold (50 ms) for Run/Idem shards.
 	DefaultSlowFollowerThresholdUS uint64 = 50_000
@@ -67,11 +83,16 @@ type ReplicatorConfig struct {
 	Transport               RPCTransport
 	Tail                    *Tail
 	WAL                     *wal.WAL
-	MaxBatchBytes           int
-	MaxBatchRecords         int
-	MaxInFlightBatches      int
-	AckTimeout              time.Duration
-	BulkAckTimeout          time.Duration
+	MaxBatchBytes                int
+	MaxBatchRecords              int
+	MaxInFlightBatches           int
+	MaxInFlightBulkBatches       int
+	MaxInFlightBytes             int
+	MaxBulkBatchBytes            int
+	NodeByteBudget               *ReplByteBudget
+	SlowFollowerFloorBytesPerSec uint64
+	AckTimeout                   time.Duration
+	BulkAckTimeout               time.Duration
 	SlowFollowerThresholdUS uint64
 	SlowFollowerDuration    time.Duration
 	CatchupReadyLag         uint64
@@ -104,6 +125,7 @@ func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
 	}
+	explicitSmallBatch := c.MaxBatchBytes > 0 && c.MaxBatchBytes < MaxSmallFrameBytes
 	if c.MaxBatchBytes <= 0 {
 		c.MaxBatchBytes = MaxSmallFrameBytes
 	}
@@ -112,6 +134,21 @@ func (c ReplicatorConfig) withDefaults() ReplicatorConfig {
 	}
 	if c.MaxInFlightBatches <= 0 {
 		c.MaxInFlightBatches = defaultMaxInFlightBatches
+	}
+	if c.MaxInFlightBulkBatches <= 0 {
+		c.MaxInFlightBulkBatches = defaultMaxInFlightBulkBatches
+	}
+	if c.MaxInFlightBytes <= 0 {
+		c.MaxInFlightBytes = DefaultReplMaxInFlightBytes
+	}
+	if c.MaxBulkBatchBytes <= 0 {
+		c.MaxBulkBatchBytes = DefaultReplMaxBulkBatchBytes
+		if explicitSmallBatch && c.MaxBulkBatchBytes > c.MaxBatchBytes {
+			c.MaxBulkBatchBytes = c.MaxBatchBytes
+		}
+	}
+	if c.SlowFollowerFloorBytesPerSec == 0 {
+		c.SlowFollowerFloorBytesPerSec = DefaultSlowFollowerFloorBytesPerSec
 	}
 	if c.AckTimeout <= 0 {
 		c.AckTimeout = defaultAckTimeout
@@ -261,6 +298,119 @@ func (w *latencyWindow) slowStats(nowMono time.Duration, slowThresholdUS uint64)
 	return st
 }
 
+// ReplByteBudget bounds total in-flight encoded replication buffer bytes across
+// all Replicators on a Node, plus a separately bounded semaphore for oversized
+// single records (> MaxInFlightBytes) so they neither deadlock nor bypass caps.
+type ReplByteBudget struct {
+	limit        int64
+	used         atomic.Int64
+	oversizedSem chan struct{}
+}
+
+// NewReplByteBudget creates a shared node-wide replication byte budget.
+func NewReplByteBudget(limitBytes int64, oversizedSlots int) *ReplByteBudget {
+	if limitBytes <= 0 {
+		limitBytes = DefaultNodeReplByteBudgetBytes()
+	}
+	if oversizedSlots <= 0 {
+		oversizedSlots = DefaultNodeReplOversizedSlots()
+	}
+	return &ReplByteBudget{
+		limit:        limitBytes,
+		oversizedSem: make(chan struct{}, oversizedSlots),
+	}
+}
+
+// TryAcquireNormal reserves n bytes from the node-wide replication byte budget.
+func (b *ReplByteBudget) TryAcquireNormal(n int64) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	for {
+		cur := b.used.Load()
+		if cur+n > b.limit {
+			return false
+		}
+		if b.used.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+// ReleaseNormal returns n bytes to the node-wide replication byte budget.
+func (b *ReplByteBudget) ReleaseNormal(n int64) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.used.Add(-n)
+}
+
+// TryAcquireOversized acquires one bounded slot for an oversized single-record
+// replication batch that exceeds MaxInFlightBytes or remaining node budget.
+func (b *ReplByteBudget) TryAcquireOversized() bool {
+	if b == nil {
+		return true
+	}
+	select {
+	case b.oversizedSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// ReleaseOversized releases one oversized single-record replication slot.
+func (b *ReplByteBudget) ReleaseOversized() {
+	if b == nil {
+		return
+	}
+	<-b.oversizedSem
+}
+
+// UsedBytes returns the currently reserved normal byte count.
+func (b *ReplByteBudget) UsedBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.used.Load()
+}
+
+// OversizedInUse returns the number of active oversized single-record slots.
+func (b *ReplByteBudget) OversizedInUse() int {
+	if b == nil {
+		return 0
+	}
+	return len(b.oversizedSem)
+}
+
+type batchReservation struct {
+	peer       *peerState
+	nodeBudget *ReplByteBudget
+	bytes      int
+	oversized  bool
+	released   atomic.Bool
+}
+
+func (res *batchReservation) release() {
+	if res == nil || !res.released.CompareAndSwap(false, true) {
+		return
+	}
+	if res.peer != nil && res.bytes > 0 {
+		res.peer.mu.Lock()
+		res.peer.physicalInFlightBytes -= res.bytes
+		if res.peer.physicalInFlightBytes < 0 {
+			res.peer.physicalInFlightBytes = 0
+		}
+		res.peer.mu.Unlock()
+		signalWake(res.peer.inFlightCh)
+	}
+	if res.oversized {
+		res.nodeBudget.ReleaseOversized()
+	} else if res.bytes > 0 {
+		res.nodeBudget.ReleaseNormal(int64(res.bytes))
+	}
+}
+
 type inFlightBatch struct {
 	seq             uint64
 	sentGen         uint64
@@ -268,7 +418,10 @@ type inFlightBatch struct {
 	firstLSN        uint64
 	lastLSN         uint64
 	leaderCommitted uint64
+	encodedBytes    int
 	isBulk          bool
+	isPipelined     bool
+	isOversized     bool
 	isBarrierOnly   bool
 	hasPendingTrunc bool
 	startMono       time.Duration
@@ -312,6 +465,9 @@ type peerState struct {
 	inFlight               bool
 	inFlightSeq            uint64
 	inFlightQueue          []*inFlightBatch
+	logicalInFlightBytes   int
+	physicalInFlightBytes  int
+	lastSendGate           chan struct{}
 	consecutiveErrs        int
 	hasOverlayBackpressure bool
 	overlayBackpressureAt  time.Duration
@@ -325,6 +481,7 @@ type peerState struct {
 	lastSlowNotifyAt       time.Duration
 	lastSlowNotifyHard     bool
 	lat                    *latencyWindow
+	rawLat                 *latencyWindow
 
 	inFlightWG    sync.WaitGroup
 	inFlightCh    chan struct{}
@@ -863,6 +1020,7 @@ func (r *Replicator) newPeerLocked(peerID string, inSync, expanding, tableExpand
 		appliedLSN:           initialAcked,
 		lastSentCommittedLSN: initialAcked,
 		lat:                  newLatencyWindow(defaultLatencyWindowDuration),
+		rawLat:               newLatencyWindow(defaultLatencyWindowDuration),
 		inFlightCh:           make(chan struct{}, 1),
 		wakeCh:               make(chan struct{}, 1),
 		backoffWakeCh:        make(chan struct{}, 1),
@@ -1079,6 +1237,37 @@ func (r *Replicator) FollowerAckP99US() map[string]uint64 {
 			if st.slowCount < minSlowLatencySamples || !st.hasSlow || nowMono-st.lastSlowAt >= staleDur {
 				continue
 			}
+		}
+		out[p.peerID] = st.p99
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// FollowerRawAckP99US returns a snapshot of the unadjusted (raw wire RTT) P99
+// small-frame replication ack latency in microseconds for observability.
+func (r *Replicator) FollowerRawAckP99US() map[string]uint64 {
+	nowMono := r.cfg.Clock.MonoNow()
+	staleDur := r.slowSampleStaleDuration()
+	r.mu.Lock()
+	peers := make([]*peerState, 0, len(r.peers))
+	for _, p := range r.peers {
+		peers = append(peers, p)
+	}
+	r.mu.Unlock()
+
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make(map[string]uint64, len(peers))
+	for _, p := range peers {
+		p.mu.Lock()
+		st := p.rawLat.slowStats(nowMono, r.cfg.SlowFollowerThresholdUS)
+		p.mu.Unlock()
+		if st.count < minSlowLatencySamples || !st.hasSample || nowMono-st.lastSampleAt >= staleDur {
+			continue
 		}
 		out[p.peerID] = st.p99
 	}
@@ -1327,6 +1516,11 @@ func clearInFlightLocked(p *peerState) {
 	}
 	p.inFlightQueue = p.inFlightQueue[:0]
 	p.inFlight = false
+	// Reset logical active-generation accounting and send-gate chain, while
+	// preserving p.physicalInFlightBytes until canceled RPC goroutines finish
+	// and release their encoded buffers.
+	p.logicalInFlightBytes = 0
+	p.lastSendGate = nil
 }
 
 func (r *Replicator) waitPeerBackoff(p *peerState, backoff *time.Duration, heartbeatOnly bool) bool {
@@ -1425,6 +1619,10 @@ func (r *Replicator) peerLoop(p *peerState) {
 			copy(p.inFlightQueue, p.inFlightQueue[1:])
 			p.inFlightQueue[len(p.inFlightQueue)-1] = nil
 			p.inFlightQueue = p.inFlightQueue[:len(p.inFlightQueue)-1]
+			p.logicalInFlightBytes -= head.encodedBytes
+			if p.logicalInFlightBytes < 0 {
+				p.logicalInFlightBytes = 0
+			}
 			p.inFlight = len(p.inFlightQueue) > 0
 			p.mu.Unlock()
 
@@ -1514,11 +1712,12 @@ func (r *Replicator) peerLoop(p *peerState) {
 			continue
 		}
 
-		// 3. One or more batches are already in flight: pipeline additional small
-		// data batches up to MaxInFlightBatches without waiting for earlier fsyncs.
+		// 3. One or more batches are already in flight: pipeline additional
+		// same-lane data batches (Control behind Control, Bulk behind Bulk) up
+		// to the configured lane concurrency and byte limits.
 		canAcceptMore := false
 		for {
-			eligible, nextLSN, firstInFlightLSN := r.checkPipelineSlot(p, activeGen)
+			eligible, nextLSN, firstInFlightLSN, wantBulk, remainingBytes := r.checkPipelineSlot(p, activeGen)
 			if !eligible {
 				break
 			}
@@ -1526,7 +1725,7 @@ func (r *Replicator) peerLoop(p *peerState) {
 			case <-p.wakeCh:
 			default:
 			}
-			dispatched, blockedByBatch := r.tryDispatchPipelinedData(p, genCtx, activeGen, nextLSN, firstInFlightLSN)
+			dispatched, blockedByBatch := r.tryDispatchPipelinedData(p, genCtx, activeGen, nextLSN, firstInFlightLSN, wantBulk, remainingBytes)
 			if dispatched {
 				continue
 			}
@@ -1710,7 +1909,16 @@ func (r *Replicator) sendCommitHeartbeat(
 	p.inFlight = true
 	p.mu.Unlock()
 
-	respID, respPayload, err := r.cfg.Transport.Call(callCtx, addr, MsgReplBatch, payload)
+	var (
+		respID      uint8
+		respPayload []byte
+		err         error
+	)
+	if kt, ok := r.cfg.Transport.(KeyedTransport); ok {
+		respID, respPayload, err = kt.CallKeyed(callCtx, addr, uint64(r.cfg.ShardID), MsgReplBatch, payload)
+	} else {
+		respID, respPayload, err = r.cfg.Transport.Call(callCtx, addr, MsgReplBatch, payload)
+	}
 	*bp = payload[:0]
 	releaseBinBuf(bp)
 	cancel()
@@ -1865,12 +2073,21 @@ func (r *Replicator) sendCommitHeartbeat(
 		return true, false
 	}
 	p.consecutiveErrs = 0
+	var truncCredited bool
 	if hasPendingTrunc {
 		p.hasPendingTruncate = false
 		p.pendingTruncateLSN = 0
 		p.pendingTruncateTerm = 0
 		p.pendingTruncateHash = 0
 		p.truncateAttempts = 0
+		// When a follower verifies our common-ancestor truncation anchor at the
+		// tip of Tail (for example after an out-of-order pipelined tail batch
+		// already persisted ahead of an overlapping prefix batch), credit the
+		// verified durable prefix so committedLSN does not stall at the old tip.
+		if credited := min(truncLSN, ack.DurableLSN); credited > p.ackedLSN {
+			p.ackedLSN = credited
+			truncCredited = true
+		}
 	}
 	if ack.BootID != "" {
 		if (p.expanding || p.tableExpanding) && p.bootID != "" && p.bootID != ack.BootID {
@@ -1919,11 +2136,22 @@ func (r *Replicator) sendCommitHeartbeat(
 		r.mu.Unlock()
 		return false, false
 	}
+	var (
+		advLSN   uint64
+		advanced bool
+		ready    []func()
+	)
+	if truncCredited {
+		advLSN, advanced, ready, _ = r.recomputeCommittedLocked()
+	}
 	action, expandBootID := r.checkExpandLocked(p, endMono)
 	close(r.commitWaitCh)
 	r.commitWaitCh = make(chan struct{})
 	r.mu.Unlock()
 
+	if truncCredited {
+		r.fireCommitCallbacks(advLSN, advanced, ready)
+	}
 	r.fireExpandCallback(action, p.peerID, expandBootID)
 	return true, false
 }
@@ -1936,64 +2164,187 @@ func (r *Replicator) leaderCommittedForPeer() uint64 {
 	return leaderCommitted
 }
 
-func (r *Replicator) sliceDataBatch(recs []wal.Record) ([]wal.Record, int, bool) {
+func (r *Replicator) fetchRecordsForDispatch(nextLSN uint64, effectiveBulkCap int, singleRecordOnly bool) ([]wal.Record, bool) {
+	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
+	if !ok || len(recs) == 0 {
+		return recs, ok
+	}
+	// Fast path: small records never trigger a second Tail.Range lookup.
+	// Re-fetch up to effectiveBulkCap only when the head record is bulk
+	// (> MaxSmallFrameBytes) and coalescing is permitted.
+	if !singleRecordOnly && effectiveBulkCap > r.cfg.MaxBatchBytes &&
+		(len(recs[0].Payload) > MaxSmallFrameBytes || replBatchHeaderBytes+1+replRecordHeaderBytes+len(recs[0].Payload) > MaxSmallFrameBytes) {
+		recs, ok = r.cfg.Tail.Range(nextLSN, effectiveBulkCap)
+	}
+	return recs, ok
+}
+
+func (r *Replicator) sliceDataBatch(
+	recs []wal.Record,
+	maxBulkBytes int,
+	maxInFlightBytes int,
+	remainingBytes int,
+	hasInFlight bool,
+	singleRecordOnly bool,
+) ([]wal.Record, int, bool) {
 	if len(recs) > r.cfg.MaxBatchRecords {
 		recs = recs[:r.cfg.MaxBatchRecords]
 	}
 
+	// Account for optional 1-byte Pipelined wire flag in exact size accounting.
+	firstSingleEncoded := replBatchHeaderBytes + 1 + replRecordHeaderBytes + len(recs[0].Payload)
+	encodedBytes := firstSingleEncoded
 	// Classify bulk strictly by single-record payload/frame size so coalesced
 	// small writes stay on the control lane and remain included in follower P99
 	// SLA latency tracking.
-	firstSingleEncoded := replBatchHeaderBytes + replRecordHeaderBytes + len(recs[0].Payload)
-	encodedBytes := firstSingleEncoded
 	isBulk := len(recs[0].Payload) > MaxSmallFrameBytes || firstSingleEncoded > MaxSmallFrameBytes
+	if singleRecordOnly {
+		return recs[:1], encodedBytes, isBulk
+	}
+
 	if isBulk {
-		recs = recs[:1]
-	} else {
-		maxSmall := min(r.cfg.MaxBatchBytes, MaxSmallFrameBytes)
-		if maxSmall < firstSingleEncoded {
-			maxSmall = MaxSmallFrameBytes
+		// Cap bulk coalescing at min(MaxBulkBatchBytes, MaxInFlightBytes) so a
+		// peer configured for a smaller in-flight cap never coalesces past it.
+		coalesceCap := min(maxBulkBytes, maxInFlightBytes)
+		if hasInFlight {
+			coalesceCap = min(coalesceCap, remainingBytes)
+		}
+		if encodedBytes > coalesceCap {
+			return recs[:1], encodedBytes, true
 		}
 		keep := 1
 		for keep < len(recs) {
 			recSize := replRecordHeaderBytes + len(recs[keep].Payload)
-			if len(recs[keep].Payload) > MaxSmallFrameBytes || encodedBytes+recSize > maxSmall {
+			if encodedBytes+recSize > coalesceCap {
 				break
 			}
 			encodedBytes += recSize
 			keep++
 		}
-		recs = recs[:keep]
+		return recs[:keep], encodedBytes, true
 	}
-	return recs, encodedBytes, isBulk
+
+	maxSmall := min(r.cfg.MaxBatchBytes, MaxSmallFrameBytes)
+	if maxSmall < firstSingleEncoded {
+		maxSmall = MaxSmallFrameBytes
+	}
+	if hasInFlight && remainingBytes < maxSmall {
+		maxSmall = remainingBytes
+	}
+	if encodedBytes > maxSmall {
+		return recs[:1], encodedBytes, false
+	}
+	keep := 1
+	for keep < len(recs) {
+		recSize := replRecordHeaderBytes + len(recs[keep].Payload)
+		if len(recs[keep].Payload) > MaxSmallFrameBytes || encodedBytes+recSize > maxSmall {
+			break
+		}
+		encodedBytes += recSize
+		keep++
+	}
+	return recs[:keep], encodedBytes, false
 }
 
-func (r *Replicator) checkPipelineSlot(p *peerState, activeGen uint64) (eligible bool, nextLSN uint64, firstInFlightLSN uint64) {
+func (r *Replicator) checkPipelineSlot(p *peerState, activeGen uint64) (
+	eligible bool,
+	nextLSN uint64,
+	firstInFlightLSN uint64,
+	wantBulk bool,
+	remainingBytes int,
+) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.resetGen != activeGen {
-		return false, 0, 0
+		return false, 0, 0, false, 0
 	}
-	if len(p.inFlightQueue) == 0 || len(p.inFlightQueue) >= r.cfg.MaxInFlightBatches {
-		return false, 0, 0
+	if len(p.inFlightQueue) == 0 {
+		return false, 0, 0, false, 0
 	}
 	if p.consecutiveErrs > 0 || p.hasOverlayBackpressure || p.hasPendingTruncate {
-		return false, 0, 0
+		return false, 0, 0, false, 0
 	}
-	if !p.inSync && !p.seenPostCatchupAck {
-		return false, 0, 0
+	if !p.inSync && !p.tableExpanding {
+		if !p.seenPostCatchupAck {
+			return false, 0, 0, false, 0
+		}
+		// While a newly caught-up expanding peer still needs to reach committedLSN
+		// to trigger CmdBeginExpand (or retry after a failed attempt), keep
+		// stop-and-wait coalescing so writes arriving during a follower fsync
+		// coalesce into one batch instead of splitting into serial fsyncs behind
+		// an RF=1 primary.
+		if r.cfg.OnBeginExpand != nil && p.expanding && (!p.hasBeginExpandAttempt || r.cfg.Clock.MonoNow()-p.lastBeginExpandAttempt >= defaultExpandRetryInterval) {
+			return false, 0, 0, false, 0
+		}
 	}
 	for _, b := range p.inFlightQueue {
-		if b.isBulk || b.hasPendingTrunc {
-			return false, 0, 0
+		if b.hasPendingTrunc || b.isOversized {
+			return false, 0, 0, false, 0
 		}
+	}
+	wantBulk = p.inFlightQueue[0].isBulk
+	maxSlots := r.cfg.MaxInFlightBatches
+	if wantBulk {
+		maxSlots = r.cfg.MaxInFlightBulkBatches
+	}
+	if len(p.inFlightQueue) >= maxSlots {
+		return false, 0, 0, false, 0
+	}
+	remainingBytes = r.cfg.MaxInFlightBytes - p.physicalInFlightBytes
+	if remainingBytes <= 0 {
+		return false, 0, 0, false, 0
 	}
 	nextLSN = p.nextLSN
 	if nextLSN == 0 {
 		nextLSN = 1
 		p.nextLSN = 1
 	}
-	return true, nextLSN, p.inFlightQueue[0].firstLSN
+	return true, nextLSN, p.inFlightQueue[0].firstLSN, wantBulk, remainingBytes
+}
+
+func (r *Replicator) acquireBatchReservation(
+	p *peerState,
+	sentGen uint64,
+	encodedBytes int,
+	isIdle bool,
+	isSingleRecord bool,
+) (res *batchReservation, ok bool, staleGen bool) {
+	p.mu.Lock()
+	if p.resetGen != sentGen {
+		p.mu.Unlock()
+		return nil, false, true
+	}
+	phys := p.physicalInFlightBytes
+	if phys+encodedBytes <= r.cfg.MaxInFlightBytes {
+		if r.cfg.NodeByteBudget == nil || r.cfg.NodeByteBudget.TryAcquireNormal(int64(encodedBytes)) {
+			p.physicalInFlightBytes += encodedBytes
+			p.mu.Unlock()
+			return &batchReservation{
+				peer:       p,
+				nodeBudget: r.cfg.NodeByteBudget,
+				bytes:      encodedBytes,
+			}, true, false
+		}
+	}
+	// Oversized single-record path: allow a single record that exceeds
+	// MaxInFlightBytes (once prior physical bytes drain) or exceeds remaining
+	// NodeByteBudget while idle to proceed via the separately bounded
+	// oversizedSem without deadlocking or bypassing memory caps.
+	if isIdle && isSingleRecord && ((encodedBytes > r.cfg.MaxInFlightBytes && phys == 0) ||
+		(phys+encodedBytes <= r.cfg.MaxInFlightBytes && r.cfg.NodeByteBudget != nil)) {
+		if r.cfg.NodeByteBudget == nil || r.cfg.NodeByteBudget.TryAcquireOversized() {
+			p.physicalInFlightBytes += encodedBytes
+			p.mu.Unlock()
+			return &batchReservation{
+				peer:       p,
+				nodeBudget: r.cfg.NodeByteBudget,
+				bytes:      encodedBytes,
+				oversized:  true,
+			}, true, false
+		}
+	}
+	p.mu.Unlock()
+	return nil, false, false
 }
 
 func (r *Replicator) enqueueAndSpawnDataBatch(
@@ -2003,11 +2354,30 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 	recs []wal.Record,
 	encodedBytes int,
 	isBulk bool,
+	isPipelined bool,
 	disallowBulk bool,
+	requireBulk bool,
 	leaderCommitted uint64,
 	hasPendingTrunc bool,
 	truncLSN, truncTerm, truncHash uint64,
-) (dispatched bool, blockedByBulk bool) {
+) (dispatched bool, blocked bool) {
+	if disallowBulk && isBulk {
+		return false, true
+	}
+	if requireBulk && !isBulk {
+		return false, true
+	}
+
+	// Acquire physical per-peer and node-wide byte reservations BEFORE
+	// allocating/acquiring the encoding buffer so memory stays strictly bounded.
+	res, reserved, staleGen := r.acquireBatchReservation(p, sentGen, encodedBytes, !isPipelined, len(recs) == 1)
+	if staleGen {
+		return false, false
+	}
+	if !reserved {
+		return false, true
+	}
+
 	prevLSN, prevHash, _ := r.cfg.Tail.PrevStateFor(recs[0].LSN)
 
 	r.mu.Lock()
@@ -2023,6 +2393,7 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 		PrevPrefixHash:     prevHash,
 		LeaderCommittedLSN: leaderCommitted,
 		Records:            recs,
+		Pipelined:          isPipelined,
 	}
 	if hasPendingTrunc {
 		batch.TruncateToLSN = truncLSN
@@ -2034,9 +2405,10 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 	if !isBulk && len(payload) > MaxSmallFrameBytes {
 		isBulk = true
 	}
-	if disallowBulk && isBulk {
+	if (disallowBulk && isBulk) || (requireBulk && !isBulk) {
 		*bp = payload[:0]
 		releaseBinBuf(bp)
+		res.release()
 		return false, true
 	}
 
@@ -2058,7 +2430,10 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 		firstLSN:        firstSentLSN,
 		lastLSN:         lastSentLSN,
 		leaderCommitted: leaderCommitted,
+		encodedBytes:    len(payload),
 		isBulk:          isBulk,
+		isPipelined:     isPipelined,
+		isOversized:     res.oversized,
 		isBarrierOnly:   isBarrierOnly,
 		hasPendingTrunc: hasPendingTrunc,
 		startMono:       startMono,
@@ -2069,18 +2444,23 @@ func (r *Replicator) enqueueAndSpawnDataBatch(
 		p.mu.Unlock()
 		*bp = payload[:0]
 		releaseBinBuf(bp)
+		res.release()
 		return false, false
 	}
 	p.inFlightSeq++
 	b.seq = p.inFlightSeq
 	p.inFlightQueue = append(p.inFlightQueue, b)
+	p.logicalInFlightBytes += b.encodedBytes
 	p.inFlight = true
+	prevGate := p.lastSendGate
+	myGate := make(chan struct{})
+	p.lastSendGate = myGate
 	if lastSentLSN+1 > p.nextLSN {
 		p.nextLSN = lastSentLSN + 1
 	}
 	p.mu.Unlock()
 
-	r.spawnDataBatchRPC(p, genCtx, b, addr, bp, payload)
+	r.spawnDataBatchRPC(p, genCtx, b, addr, bp, payload, res, prevGate, myGate)
 	return true, false
 }
 
@@ -2091,29 +2471,82 @@ func (r *Replicator) spawnDataBatchRPC(
 	addr string,
 	bp *[]byte,
 	payload []byte,
+	res *batchReservation,
+	prevGate <-chan struct{},
+	myGate chan struct{},
 ) {
 	p.inFlightWG.Add(1)
 	go func() {
-		defer p.inFlightWG.Done()
+		var closeGateOnce sync.Once
+		closeMyGate := func() {
+			closeGateOnce.Do(func() { close(myGate) })
+		}
+		var releasedBuf bool
+		releaseResources := func() {
+			if !releasedBuf {
+				releasedBuf = true
+				*bp = payload[:0]
+				releaseBinBuf(bp)
+			}
+			// Hold physical/node byte reservations strictly until bp is released
+			// (surviving clearInFlightLocked resets).
+			res.release()
+		}
+		defer func() {
+			releaseResources()
+			closeMyGate()
+			p.inFlightWG.Done()
+		}()
+
 		timeout := r.cfg.AckTimeout
 		if b.isBulk {
 			timeout = r.cfg.BulkAckTimeout
 		}
 		callCtx, cancel := withClockTimeout(genCtx, r.cfg.Clock, timeout)
+		defer cancel()
+
+		// Serialize sender frame enqueue order per (shard, peer) so goroutine
+		// scheduling cannot submit B2 to the keyed TCP stream ahead of B1.
+		if prevGate != nil {
+			select {
+			case <-prevGate:
+			case <-callCtx.Done():
+			}
+		}
+
 		var (
 			respID      uint8
 			respPayload []byte
 			err         error
 		)
-		if b.isBulk {
-			respID, respPayload, err = r.cfg.Transport.CallBulk(callCtx, addr, MsgReplBatch, payload)
+		key := uint64(r.cfg.ShardID)
+		if callCtx.Err() != nil {
+			err = callCtx.Err()
+		} else if ot, ok := r.cfg.Transport.(orderedKeyedTransport); ok {
+			if b.isBulk {
+				respID, respPayload, err = ot.CallBulkKeyedOrdered(callCtx, addr, key, MsgReplBatch, payload, closeMyGate)
+			} else {
+				respID, respPayload, err = ot.CallKeyedOrdered(callCtx, addr, key, MsgReplBatch, payload, closeMyGate)
+			}
+		} else if kt, ok := r.cfg.Transport.(KeyedTransport); ok {
+			closeMyGate()
+			if b.isBulk {
+				respID, respPayload, err = kt.CallBulkKeyed(callCtx, addr, key, MsgReplBatch, payload)
+			} else {
+				respID, respPayload, err = kt.CallKeyed(callCtx, addr, key, MsgReplBatch, payload)
+			}
 		} else {
-			respID, respPayload, err = r.cfg.Transport.Call(callCtx, addr, MsgReplBatch, payload)
+			closeMyGate()
+			if b.isBulk {
+				respID, respPayload, err = r.cfg.Transport.CallBulk(callCtx, addr, MsgReplBatch, payload)
+			} else {
+				respID, respPayload, err = r.cfg.Transport.Call(callCtx, addr, MsgReplBatch, payload)
+			}
 		}
-		*bp = payload[:0]
-		releaseBinBuf(bp)
+		closeMyGate()
+		releaseResources()
+
 		isTimeout := err != nil && (errors.Is(context.Cause(callCtx), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded))
-		cancel()
 		endMono := r.cfg.Clock.MonoNow()
 		rttUS := uint64(max(endMono-b.startMono, 0) / time.Microsecond)
 
@@ -2136,19 +2569,36 @@ func (r *Replicator) tryDispatchPipelinedData(
 	sentGen uint64,
 	nextLSN uint64,
 	firstInFlightLSN uint64,
+	wantBulk bool,
+	remainingBytes int,
 ) (dispatched bool, blockedByBatch bool) {
 	if r.cfg.Transport == nil {
 		return false, true
 	}
-	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
+	var (
+		recs []wal.Record
+		ok   bool
+	)
+	if wantBulk {
+		effectiveBulkCap := min(r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, remainingBytes)
+		recs, ok = r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, false)
+	} else {
+		recs, ok = r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
+	}
 	if !ok || len(recs) == 0 {
 		return false, false
 	}
 	if recs[0].LSN > firstInFlightLSN && recs[0].LSN-firstInFlightLSN > maxFollowerReorderGapLSN {
 		return false, true
 	}
-	recs, encodedBytes, isBulk := r.sliceDataBatch(recs)
-	if isBulk {
+	recs, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, remainingBytes, true, false)
+	if wantBulk && !isBulk {
+		return false, true
+	}
+	if !wantBulk && isBulk {
+		return false, true
+	}
+	if encodedBytes > remainingBytes {
 		return false, true
 	}
 	leaderCommitted := r.leaderCommittedForPeer()
@@ -2158,8 +2608,10 @@ func (r *Replicator) tryDispatchPipelinedData(
 		sentGen,
 		recs,
 		encodedBytes,
-		false,
+		isBulk,
 		true,
+		!wantBulk,
+		wantBulk,
 		leaderCommitted,
 		false,
 		0,
@@ -2197,7 +2649,8 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	retrying := p.consecutiveErrs > 0 || p.hasOverlayBackpressure
 	p.mu.Unlock()
 
-	recs, ok := r.cfg.Tail.Range(nextLSN, r.cfg.MaxBatchBytes)
+	effectiveBulkCap := min(r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes)
+	recs, ok := r.fetchRecordsForDispatch(nextLSN, effectiveBulkCap, retrying)
 	if !ok {
 		// Peer fell behind the bounded DRAM tail; request catchup rate-limited
 		// and escalate to hard shrink/abort if the peer is in InSync or Expanding.
@@ -2272,14 +2725,16 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		return false, s, nb, false
 	}
 
-	recs, encodedBytes, isBulk := r.sliceDataBatch(recs)
-	dispatched, _ = r.enqueueAndSpawnDataBatch(
+	recs, encodedBytes, isBulk := r.sliceDataBatch(recs, r.cfg.MaxBulkBatchBytes, r.cfg.MaxInFlightBytes, r.cfg.MaxInFlightBytes, false, retrying)
+	dispatched, blocked := r.enqueueAndSpawnDataBatch(
 		p,
 		genCtx,
 		sentGen,
 		recs,
 		encodedBytes,
 		isBulk,
+		false,
+		false,
 		false,
 		leaderCommitted,
 		hasPendingTrunc,
@@ -2289,6 +2744,11 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	)
 	if dispatched {
 		return true, false, false, false
+	}
+	if blocked {
+		// Node/physical byte budget or oversized semaphore temporarily full;
+		// back off briefly until an in-flight RPC releases its buffer.
+		return false, false, true, false
 	}
 	// resetGen changed before enqueue; loop immediately to pick up new gen.
 	return false, true, false, false
@@ -2625,13 +3085,39 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 	// large step payloads or one-time startup barriers never trigger false
 	// shrinks.
 	if !isBulk && !b.isBarrierOnly {
+		rawRTTUS := rttUS
+		effectiveRTTUS := rawRTTUS
+		if b.isPipelined && ack.QueueWaitLatencyUS > 0 {
+			if ack.QueueWaitLatencyUS < effectiveRTTUS {
+				effectiveRTTUS -= ack.QueueWaitLatencyUS
+			} else {
+				effectiveRTTUS = 0
+			}
+		}
+		var sizeAllowanceUS uint64
+		if floorBPS := r.cfg.SlowFollowerFloorBytesPerSec; floorBPS > 0 && b.encodedBytes > 0 {
+			sizeAllowanceUS = uint64(b.encodedBytes) * 1_000_000 / floorBPS
+		}
+		slaSampleUS := effectiveRTTUS
+		if sizeAllowanceUS < slaSampleUS {
+			slaSampleUS -= sizeAllowanceUS
+		} else {
+			slaSampleUS = 0
+		}
+		// Apply follower local disk-latency floor AFTER subtracting wire size
+		// allowance so network transfer headroom can never mask a slow disk.
+		if ack.ApplyLatencyUS > slaSampleUS {
+			slaSampleUS = ack.ApplyLatencyUS
+		}
+
 		prevSlowAt := p.lastSlowSampleAt
 		hadPrevSlow := p.hasLastSlowSample
-		if rttUS > r.cfg.SlowFollowerThresholdUS {
+		if slaSampleUS > r.cfg.SlowFollowerThresholdUS {
 			p.lastSlowSampleAt = nowMono
 			p.hasLastSlowSample = true
 		}
-		p.lat.add(nowMono, rttUS)
+		p.rawLat.add(nowMono, rawRTTUS)
+		p.lat.add(nowMono, slaSampleUS)
 		if p.inSync {
 			st := p.lat.slowStats(nowMono, r.cfg.SlowFollowerThresholdUS)
 			slowGapOK := !hadPrevSlow || nowMono-prevSlowAt < r.cfg.SlowFollowerDuration

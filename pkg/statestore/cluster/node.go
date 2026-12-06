@@ -184,9 +184,16 @@ type NodeConfig struct {
 	// parallel during ReconcileTable. Zero defaults to min(8, max(GOMAXPROCS, 2));
 	// 1 disables parallel mounting; negative values are rejected.
 	MountConcurrency        int
-	AckTimeout              time.Duration
+	AckTimeout                  time.Duration
 	SlowFollowerThresholdUS     uint64
 	SlowFollowerDuration        time.Duration
+	// Replication pipelining and bulk batching tuning. Zero values apply
+	// production defaults (4 Control / 2 Bulk, memory-scaled byte budgets).
+	ReplMaxInFlightBatches     int
+	ReplMaxInFlightBulkBatches int
+	ReplMaxInFlightBytes       int
+	ReplMaxBulkBatchBytes      int
+	ReplNodeByteBudgetBytes    int64
 
 	// TopKSampleRate configures 1-in-N non-error sampling on per-shard rolling
 	// Top-K trackers (errors are always recorded 1-in-1). Values <= 0 default
@@ -301,6 +308,18 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	if c.MountConcurrency == 0 {
 		c.MountConcurrency = defaultMountConcurrency()
 	}
+	if c.ReplMaxInFlightBatches == 0 {
+		c.ReplMaxInFlightBatches = DefaultNodeReplMaxInFlightBatches
+	}
+	if c.ReplMaxInFlightBulkBatches == 0 {
+		c.ReplMaxInFlightBulkBatches = DefaultNodeReplMaxInFlightBulkBatches
+	}
+	if c.ReplMaxBulkBatchBytes == 0 {
+		c.ReplMaxBulkBatchBytes = DefaultReplMaxBulkBatchBytes
+	}
+	if c.ReplNodeByteBudgetBytes == 0 {
+		c.ReplNodeByteBudgetBytes = DefaultNodeReplByteBudgetBytes()
+	}
 	return c.withKVDefaults()
 }
 
@@ -413,6 +432,7 @@ type Node struct {
 	catchupLimiter *wal.DrainLimiter
 	catchupSem     chan struct{}
 	runIndexBudget *engine.RunIndexBudget
+	replByteBudget *ReplByteBudget
 	registered     atomic.Bool
 
 	reconcileMu          sync.Mutex
@@ -484,6 +504,21 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if cfg.MountConcurrency < 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.MountConcurrency must be >= 0 (got %d): %w", cfg.MountConcurrency, statestore.ErrInvalidArg)
 	}
+	if cfg.ReplMaxInFlightBatches < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxInFlightBatches must be >= 0 (got %d): %w", cfg.ReplMaxInFlightBatches, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplMaxInFlightBulkBatches < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxInFlightBulkBatches must be >= 0 (got %d): %w", cfg.ReplMaxInFlightBulkBatches, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplMaxInFlightBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxInFlightBytes must be >= 0 (got %d): %w", cfg.ReplMaxInFlightBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplMaxBulkBatchBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxBulkBatchBytes must be >= 0 (got %d): %w", cfg.ReplMaxBulkBatchBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplNodeByteBudgetBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplNodeByteBudgetBytes must be >= 0 (got %d): %w", cfg.ReplNodeByteBudgetBytes, statestore.ErrInvalidArg)
+	}
 	if err := cfg.validateRunConfig(); err != nil {
 		return nil, err
 	}
@@ -539,6 +574,8 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		runIndexBudget = engine.NewRunIndexBudget(cfg.RunIndexBudgetBytes)
 	}
 
+	replByteBudget := NewReplByteBudget(cfg.ReplNodeByteBudgetBytes, DefaultNodeReplOversizedSlots())
+
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg:             cfg,
@@ -549,6 +586,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		catchupLimiter:  catchupLimiter,
 		catchupSem:      make(chan struct{}, cfg.MaxConcurrentCatchups),
 		runIndexBudget:  runIndexBudget,
+		replByteBudget:  replByteBudget,
 		replicas:        make(map[uint32]*mountedShard),
 		lastShardLeases: make(map[uint32]cachedShardLease),
 		nodeCtx:         nodeCtx,
@@ -1754,6 +1792,15 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 		}),
 	}
 
+	replMaxInFlightBytes := n.cfg.ReplMaxInFlightBytes
+	if replMaxInFlightBytes <= 0 {
+		totalShards := 1
+		if tbl := n.tablePtr.Load(); tbl != nil && len(tbl.Shards) > 0 {
+			totalShards = len(tbl.Shards)
+		}
+		replMaxInFlightBytes = DefaultPerPeerReplMaxInFlightBytes(totalShards)
+	}
+
 	repCfg := ReplicaConfig{
 		ShardID:          sr.ShardID,
 		Kind:             sr.Kind,
@@ -1774,6 +1821,11 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 			default:
 			}
 		},
+		MaxInFlightBatches:      n.cfg.ReplMaxInFlightBatches,
+		MaxInFlightBulkBatches:  n.cfg.ReplMaxInFlightBulkBatches,
+		MaxInFlightBytes:        replMaxInFlightBytes,
+		MaxBulkBatchBytes:       n.cfg.ReplMaxBulkBatchBytes,
+		ReplNodeByteBudget:      n.replByteBudget,
 		AckTimeout:              n.cfg.AckTimeout,
 		SlowFollowerThresholdUS: n.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:    n.cfg.SlowFollowerDuration,

@@ -48,6 +48,92 @@ func autoRunIndexBudgetForMemory(memBytes int64) int64 {
 	return budget
 }
 
+// DefaultNodeReplByteBudgetBytes returns the memory-scaled node-wide sender
+// replication byte budget: clamp(memBytes/16, 16 MiB, 512 MiB).
+func DefaultNodeReplByteBudgetBytes() int64 {
+	return replNodeByteBudgetForMemory(DetectSystemMemoryBytes())
+}
+
+func replNodeByteBudgetForMemory(memBytes int64) int64 {
+	const (
+		minBudget     int64 = 16 << 20
+		maxBudget     int64 = 512 << 20
+		fallbackBytes int64 = 128 << 20
+	)
+	if memBytes <= 0 {
+		return fallbackBytes
+	}
+	return min(max(memBytes/16, minBudget), maxBudget)
+}
+
+// DefaultNodeReplOversizedSlots returns the bounded concurrency cap for
+// oversized single-record replication batches: clamp(memBytes/32 MiB, 2, 16).
+func DefaultNodeReplOversizedSlots() int {
+	return replOversizedSlotsForMemory(DetectSystemMemoryBytes())
+}
+
+func replOversizedSlotsForMemory(memBytes int64) int {
+	const (
+		minSlots      = 2
+		maxSlots      = 16
+		fallbackSlots = 4
+	)
+	if memBytes <= 0 {
+		return fallbackSlots
+	}
+	slots := memBytes / (32 << 20)
+	if slots < minSlots {
+		return minSlots
+	}
+	if slots > maxSlots {
+		return maxSlots
+	}
+	return int(slots)
+}
+
+// DefaultNodeBulkRecvBudgetBytes returns the memory-scaled node-wide TCP bulk
+// receive budget: clamp(memBytes/16, 64 MiB, 512 MiB).
+func DefaultNodeBulkRecvBudgetBytes() int64 {
+	return nodeBulkRecvBudgetForMemory(DetectSystemMemoryBytes())
+}
+
+func nodeBulkRecvBudgetForMemory(memBytes int64) int64 {
+	const (
+		minBudget     int64 = 64 << 20
+		maxBudget     int64 = 512 << 20
+		fallbackBytes int64 = 256 << 20
+	)
+	if memBytes <= 0 {
+		return fallbackBytes
+	}
+	return min(max(memBytes/16, minBudget), maxBudget)
+}
+
+// DefaultPerPeerReplMaxInFlightBytes returns the memory-scaled per-peer
+// in-flight replication byte cap: min(8 MiB, max(1 MiB, memBytes / (40 * max(1, totalShards)))).
+func DefaultPerPeerReplMaxInFlightBytes(totalShards int) int {
+	return perPeerReplMaxInFlightBytesForMemory(DetectSystemMemoryBytes(), totalShards)
+}
+
+func perPeerReplMaxInFlightBytesForMemory(memBytes int64, totalShards int) int {
+	const (
+		minPerPeer = 1 << 20
+		maxPerPeer = 8 << 20
+	)
+	if memBytes <= 0 {
+		return maxPerPeer
+	}
+	denom := int64(40 * max(1, totalShards))
+	perPeer := memBytes / denom
+	if perPeer < minPerPeer {
+		return minPerPeer
+	}
+	if perPeer > maxPerPeer {
+		return maxPerPeer
+	}
+	return int(perPeer)
+}
+
 // parseCgroupV2MemoryMax parses Linux cgroup v2 /sys/fs/cgroup/memory.max.
 // It returns (0, false) for "max", empty, non-positive, huge (>= MaxInt64/2),
 // or malformed values.
