@@ -274,6 +274,7 @@ type wheelBucketState struct {
 	level               uint8
 	bucketTimeSec       int64
 	nextSeqNum          uint64
+	maxSegEpoch         uint64
 	segs                []*coldSegRef
 	staging             *stagingSlab
 	dedicated           *dedicatedBuf
@@ -334,13 +335,16 @@ type ODirectFIFOWheelStore struct {
 	nextBlockEpoch uint64
 
 	// FIFO state
-	fifos         map[ptrLaneKey]*ptrFIFOState
-	parkedPtrs    map[ptrKey]bool
-	popWatermarks map[ptrLaneKey]uint64
+	fifos                   map[ptrLaneKey]*ptrFIFOState
+	parkedPtrs              map[ptrKey]bool
+	popWatermarks           map[ptrLaneKey]uint64
+	popWatermarkBlockEpoch  map[ptrLaneKey]uint64
+	popWatermarkSharedEpoch map[ptrLaneKey]uint64
 
 	// Wheel state
-	wheel              map[wheelBucketKey]*wheelBucketState
-	wheelSeqWatermarks map[wheelBucketKey]uint64
+	wheel                       map[wheelBucketKey]*wheelBucketState
+	wheelSeqWatermarks          map[wheelBucketKey]uint64
+	wheelSeqWatermarkBlockEpoch map[wheelBucketKey]uint64
 
 	// Shared 0x11 active writers (segregated by vshard + parked flag)
 	activeShared     map[sharedActiveKey]*sharedBlockWriter
@@ -396,8 +400,12 @@ type ptrKey struct {
 }
 
 var (
-	_ ColdQueueStore         = (*ODirectFIFOWheelStore)(nil)
-	_ InstallPhasedColdStore = (*ODirectFIFOWheelStore)(nil)
+	_ ColdQueueStore           = (*ODirectFIFOWheelStore)(nil)
+	_ InstallPhasedColdStore   = (*ODirectFIFOWheelStore)(nil)
+	_ CheckpointCutPruner      = (*ODirectFIFOWheelStore)(nil)
+	_ ColdLocObserver          = (*ODirectFIFOWheelStore)(nil)
+	_ ColdWheelInspectionStore = (*ODirectFIFOWheelStore)(nil)
+	_ ColdMaintenanceStore     = (*ODirectFIFOWheelStore)(nil)
 )
 
 // Open constructs and initializes an ODirectFIFOWheelStore on opts.FS.
@@ -456,11 +464,14 @@ func Open(opts Options) (*ODirectFIFOWheelStore, error) {
 		blocks:                make(map[uint32]*BlockMeta),
 		nextBlockID:           1,
 		nextBlockEpoch:        1,
-		fifos:                 make(map[ptrLaneKey]*ptrFIFOState),
-		parkedPtrs:            make(map[ptrKey]bool),
-		popWatermarks:         make(map[ptrLaneKey]uint64),
-		wheel:                 make(map[wheelBucketKey]*wheelBucketState),
-		wheelSeqWatermarks:    make(map[wheelBucketKey]uint64),
+		fifos:                       make(map[ptrLaneKey]*ptrFIFOState),
+		parkedPtrs:                  make(map[ptrKey]bool),
+		popWatermarks:               make(map[ptrLaneKey]uint64),
+		popWatermarkBlockEpoch:      make(map[ptrLaneKey]uint64),
+		popWatermarkSharedEpoch:     make(map[ptrLaneKey]uint64),
+		wheel:                       make(map[wheelBucketKey]*wheelBucketState),
+		wheelSeqWatermarks:          make(map[wheelBucketKey]uint64),
+		wheelSeqWatermarkBlockEpoch: make(map[wheelBucketKey]uint64),
 		activeShared:          make(map[sharedActiveKey]*sharedBlockWriter),
 		allocatingShared:      make(map[sharedActiveKey]chan struct{}),
 		ckptBlocks:            make(map[VShardID][]uint32),
@@ -1026,6 +1037,7 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 	}
 
 	blockID := meta.BlockID
+	oldVShard := meta.VShard
 	oldType := meta.BlockType
 	oldEpoch := meta.BlockEpoch
 	freeEpoch := s.nextBlockEpoch
@@ -1098,6 +1110,146 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 	meta.RecycleAfterCkptSeq = 0
 	s.freeBlocks = append(s.freeBlocks, blockID)
 	s.blocksFreed++
+	if oldType != BlockTypeCheckpointMeta {
+		s.pruneWatermarksLocked(oldVShard)
+	}
+}
+
+// pruneWatermarksLocked deletes drained FIFO popWatermarks and wheelSeqWatermarks
+// for vshard once the owner has no live state and no live/pending on-disk block
+// can still hold a segment at or below the recorded block epoch. Caller locks s.mu.
+func (s *ODirectFIFOWheelStore) pruneWatermarksLocked(vshard VShardID) {
+	if len(s.popWatermarks) == 0 && len(s.wheelSeqWatermarks) == 0 {
+		return
+	}
+	var minSharedEpoch uint64
+	var minWheelOrSharedEpoch uint64
+	var hasDedicatedFIFO map[ptrLaneKey]struct{}
+	for _, meta := range s.blocks {
+		if meta.VShard != vshard || meta.State == BlockStateFree ||
+			meta.BlockType == BlockTypeCheckpointMeta || meta.BlockType == BlockTypeFree {
+			continue
+		}
+		switch meta.BlockType {
+		case BlockTypeFIFOSharedSlab:
+			if meta.BlockEpoch > 0 {
+				if minSharedEpoch == 0 || meta.BlockEpoch < minSharedEpoch {
+					minSharedEpoch = meta.BlockEpoch
+				}
+				if minWheelOrSharedEpoch == 0 || meta.BlockEpoch < minWheelOrSharedEpoch {
+					minWheelOrSharedEpoch = meta.BlockEpoch
+				}
+			}
+		case BlockTypeWheelBucket:
+			if meta.BlockEpoch > 0 && (minWheelOrSharedEpoch == 0 || meta.BlockEpoch < minWheelOrSharedEpoch) {
+				minWheelOrSharedEpoch = meta.BlockEpoch
+			}
+		case BlockTypeFIFODedicated:
+			if hasDedicatedFIFO == nil {
+				hasDedicatedFIFO = make(map[ptrLaneKey]struct{})
+			}
+			hasDedicatedFIFO[ptrLaneKey{vshard: meta.VShard, ptr: meta.PointerHash, lane: meta.Lane}] = struct{}{}
+		}
+	}
+
+	for k := range s.popWatermarks {
+		if k.vshard != vshard {
+			continue
+		}
+		if s.fifos[k] != nil {
+			continue
+		}
+		if _, hasDed := hasDedicatedFIFO[k]; hasDed {
+			continue
+		}
+		sharedEpoch := s.popWatermarkSharedEpoch[k]
+		if sharedEpoch == 0 || minSharedEpoch == 0 || minSharedEpoch > sharedEpoch {
+			delete(s.popWatermarks, k)
+			delete(s.popWatermarkBlockEpoch, k)
+			delete(s.popWatermarkSharedEpoch, k)
+		}
+	}
+	for wk := range s.wheelSeqWatermarks {
+		if wk.vshard != vshard {
+			continue
+		}
+		if s.wheel[wk] != nil {
+			continue
+		}
+		wmEpoch := s.wheelSeqWatermarkBlockEpoch[wk]
+		if minWheelOrSharedEpoch == 0 || (wmEpoch > 0 && minWheelOrSharedEpoch > wmEpoch) {
+			delete(s.wheelSeqWatermarks, wk)
+			delete(s.wheelSeqWatermarkBlockEpoch, wk)
+		}
+	}
+}
+
+func coldIndexKeyOf(it ColdItem) ColdIndexKey {
+	return ColdIndexKey{
+		ItemIDHash:  it.ItemIDHash,
+		GroupID:     it.GroupID,
+		PointerHash: it.PointerHash,
+		EnqueueLSN:  it.EnqueueLSN,
+		LastMutLSN:  effectiveItemLSN(it),
+	}
+}
+
+// MinLiveSegmentLSN returns the minimum non-zero minEnqueueLSN across all
+// active/sealed data blocks (0x10/0x11/0x12), live RAM staging slabs, and
+// open dedicated buffers belonging to vshard (0 if none).
+func (s *ODirectFIFOWheelStore) MinLiveSegmentLSN(vshard VShardID) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.minLiveSegmentLSNLocked(vshard)
+}
+
+func (s *ODirectFIFOWheelStore) minLiveSegmentLSNLocked(vshard VShardID) uint64 {
+	var minLSN uint64
+	consider := func(lsn uint64) {
+		if lsn == 0 || lsn == math.MaxUint64 {
+			return
+		}
+		if minLSN == 0 || lsn < minLSN {
+			minLSN = lsn
+		}
+	}
+	for _, meta := range s.blocks {
+		if meta.VShard != vshard || (meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+			continue
+		}
+		switch meta.BlockType {
+		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
+			if meta.Seg != nil && meta.Seg.live && meta.Seg.consumedIdx < meta.Seg.totalItems {
+				consider(meta.Seg.minEnqueueLSN)
+			}
+		case BlockTypeFIFOSharedSlab:
+			for _, sl := range meta.Slots {
+				if sl != nil && sl.live && sl.consumedIdx < sl.totalItems {
+					consider(sl.minEnqueueLSN)
+				}
+			}
+		}
+	}
+	for slab := s.stagingHead; slab != nil; slab = slab.lruNext {
+		if slab.vshard == vshard && !slab.detached && slab.consumedIdx < slab.itemCount {
+			consider(slab.minEnqueueLSN)
+		}
+	}
+	for _, st := range s.fifos {
+		if st.vshard == vshard && st.dedicated != nil && !st.dedicated.detached && st.dedicated.totalItems > 0 {
+			if st.dedicated.seg == nil || (st.dedicated.seg.live && st.dedicated.seg.consumedIdx < st.dedicated.seg.totalItems) {
+				consider(st.dedicated.minEnqueueLSN)
+			}
+		}
+	}
+	for _, wb := range s.wheel {
+		if wb.vshard == vshard && wb.dedicated != nil && !wb.dedicated.detached && wb.dedicated.totalItems > 0 {
+			if wb.dedicated.seg == nil || (wb.dedicated.seg.live && wb.dedicated.seg.consumedIdx < wb.dedicated.seg.totalItems) {
+				consider(wb.dedicated.minEnqueueLSN)
+			}
+		}
+	}
+	return minLSN
 }
 
 // maybeRecycleDeferredLocked checks whether meta can now be physically recycled

@@ -172,14 +172,74 @@ type TombstoneCheck func(groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64
 // item in it is unread, and that item is lost.
 type ItemTombstoneCheck func(item *ColdItem) (skip bool)
 
+// ColdIndexKey uniquely identifies a physical copy of a cold item for
+// tombstone/index cleanup when skipped, trimmed, or dropped during maintenance.
+type ColdIndexKey struct {
+	ItemIDHash  ItemKey
+	GroupID     [16]byte
+	PointerHash PointerHash
+	EnqueueLSN  uint64
+	LastMutLSN  uint64 // effective mutation LSN (max(EnqueueLSN, LastMutLSN))
+}
+
 // PopStats summarizes one PopFIFO refill batch.
 type PopStats struct {
 	ItemsPopped    int
 	ItemsSkipped   int
+	SkippedKeys    []ColdIndexKey
 	BytesRead      int64
 	BlocksFreed    int
 	NewWatermarkMS int64 // EmptyWatermarkMS when cold lane becomes empty
 	ColdEmpty      bool
+}
+
+// TrimStats summarizes one TrimDeadHead reclamation batch.
+type TrimStats struct {
+	ItemsTrimmed   int
+	BlocksFreed    int
+	TrimmedKeys    []ColdIndexKey
+	NewWatermarkMS int64
+	ColdEmpty      bool
+}
+
+// AdvanceWheelStats summarizes one AdvanceWheelWithStats pass.
+type AdvanceWheelStats struct {
+	Promoted     int
+	Skipped      int
+	SkippedByPtr map[PointerHash]int64
+	SkippedKeys  []ColdIndexKey
+}
+
+// TrimWheelStats summarizes one TrimDeadWheel reclamation pass.
+type TrimWheelStats struct {
+	ItemsTrimmed int
+	BlocksFreed  int
+	TrimmedByPtr map[PointerHash]int64
+	TrimmedKeys  []ColdIndexKey
+}
+
+// DefragOptions configures one DefragStepItems maintenance pass.
+type DefragOptions struct {
+	NowMS          int64
+	MaxDeadLSN     uint64
+	MaxScrubBlocks int
+}
+
+// DefragStats summarizes one DefragStepItems maintenance pass.
+type DefragStats struct {
+	BlocksReclaimed   int
+	DroppedFIFOByPtr  map[PointerHash]int64
+	DroppedWheelByPtr map[PointerHash]int64
+	DroppedKeys       []ColdIndexKey
+}
+
+// FIFOPointerSummary summarizes cold FIFO metadata for one pointer across both
+// Priority and Normal lanes.
+type FIFOPointerSummary struct {
+	PointerHash       PointerHash
+	UnconsumedCount   int64
+	MinAtMS           int64
+	LaneNormalMaxAtMS int64
 }
 
 // CascadeBudget bounds CPU, I/O, and DRAM work done during one AdvanceWheel call.
@@ -413,4 +473,31 @@ type ColdInspectionStore interface {
 		hint ColdLocHint,
 		isCanceled func(item ColdItem) bool,
 	) (ahead int64, exact bool, found bool, err error)
+}
+
+// ColdWheelInspectionStore is an optional extension interface implemented by
+// ODirectFIFOWheelStore for non-destructive timing-wheel inspection.
+type ColdWheelInspectionStore interface {
+	// PeekWheel non-destructively reads up to maxItems live (non-canceled) items
+	// for (vshard, ptr) stored in disk timing-wheel buckets (L0/L1/L2/L3) whose
+	// AtMS falls within [fromMS, untilMS] (0 means unbounded on either end),
+	// ordered by (AtMS, ItemIDHash), without advancing read cursors.
+	PeekWheel(ctx context.Context, vshard VShardID, ptr PointerHash,
+		fromMS, untilMS int64, maxItems int, isCanceled func(item ColdItem) bool) ([]ColdItem, error)
+}
+
+// ColdMaintenanceStore is an optional extension interface implemented by
+// ODirectFIFOWheelStore providing follower/maintenance reclamation, enhanced
+// wheel/defrag accounting, recovery metadata queries, and timing-wheel peeking.
+type ColdMaintenanceStore interface {
+	ColdWheelInspectionStore
+	TrimDeadHead(ctx context.Context, vshard VShardID, ptr PointerHash, lane LaneID,
+		maxItems int, isDead ItemTombstoneCheck) (TrimStats, error)
+	AdvanceWheelWithStats(ctx context.Context, vshard VShardID, nowMS int64, budget CascadeBudget,
+		isCanceled ItemTombstoneCheck, onDue func(batch []ColdItem, stormMode bool) error) (AdvanceWheelStats, error)
+	TrimDeadWheel(ctx context.Context, vshard VShardID, maxBucketTimeSec int64, budget CascadeBudget,
+		isDead ItemTombstoneCheck) (TrimWheelStats, error)
+	DefragStepItems(ctx context.Context, opts DefragOptions, isDead ItemTombstoneCheck) (DefragStats, error)
+	MinLiveSegmentLSN(vshard VShardID) uint64
+	FIFOPointerSummaries(vshard VShardID) []FIFOPointerSummary
 }

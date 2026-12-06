@@ -281,6 +281,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 }
 
 func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in CheckpointData) CheckpointData {
+	s.pruneWatermarksLocked(vshard)
 	out := cloneCheckpointData(in)
 
 	// Merge live pop offsets. LaneNormal tracks the single FIFO head/watermark per lane;
@@ -392,6 +393,7 @@ func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in 
 			VShard:      k.vshard,
 			PointerHash: k.ptr,
 			Lane:        k.lane,
+			BlockEpoch:  s.popWatermarkBlockEpoch[k],
 			SeqNum:      wm,
 			ConsumedIdx: math.MaxUint32,
 		}

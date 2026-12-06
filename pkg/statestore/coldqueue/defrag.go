@@ -8,28 +8,88 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/sim"
 )
 
-const defragSharedMinAgeMS int64 = 60 * 1000 // 60s
+const (
+	defragSharedMinAgeMS     int64 = 60 * 1000 // 60s
+	defaultDefragMaxScrubBlk int   = 4
+)
+
+func recordDefragDropped(stats *DefragStats, ownerKind uint8, dropped []ColdItem) {
+	if stats == nil || len(dropped) == 0 {
+		return
+	}
+	for _, it := range dropped {
+		stats.DroppedKeys = append(stats.DroppedKeys, coldIndexKeyOf(it))
+		if ownerKind == SlotOwnerFIFO {
+			if stats.DroppedFIFOByPtr == nil {
+				stats.DroppedFIFOByPtr = make(map[PointerHash]int64)
+			}
+			stats.DroppedFIFOByPtr[it.PointerHash]++
+		} else {
+			if stats.DroppedWheelByPtr == nil {
+				stats.DroppedWheelByPtr = make(map[PointerHash]int64)
+			}
+			stats.DroppedWheelByPtr[it.PointerHash]++
+		}
+	}
+}
 
 // DefragStep compacts <25%-live 0x11 shared blocks (age >= 60s) and <10%-live
-// sparse canceled 0x10 dedicated blocks, skipping pinned blocks, preserving
+// sparse canceled 0x10/0x12 dedicated blocks, skipping pinned blocks, preserving
 // exact SeqNum ordering, and freeing reclaimed source blocks in O(1).
 func (s *ODirectFIFOWheelStore) DefragStep(
 	ctx context.Context,
 	nowMS int64,
 	isCanceled TombstoneCheck,
 ) (int, error) {
+	var isDead ItemTombstoneCheck
+	if isCanceled != nil {
+		isDead = func(item *ColdItem) bool {
+			return isCanceled(item.GroupID, item.ItemIDHash, item.EnqueueLSN)
+		}
+	}
+	st, err := s.DefragStepItems(ctx, DefragOptions{NowMS: nowMS}, isDead)
+	return st.BlocksReclaimed, err
+}
+
+// DefragStepItems compacts sparse sealed 0x11/0x10/0x12 blocks and (when
+// opts.MaxDeadLSN > 0) scrubs up to opts.MaxScrubBlocks sealed blocks whose
+// minimum live segment LSN <= opts.MaxDeadLSN, using ItemTombstoneCheck and
+// reporting exact per-pointer dropped counts and DroppedKeys.
+func (s *ODirectFIFOWheelStore) DefragStepItems(
+	ctx context.Context,
+	opts DefragOptions,
+	isDead ItemTombstoneCheck,
+) (DefragStats, error) {
+	var stats DefragStats
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return stats, err
+	}
+
+	maxScrub := opts.MaxScrubBlocks
+	if maxScrub <= 0 {
+		maxScrub = defaultDefragMaxScrubBlk
+	}
+
+	type defragCand struct {
+		blockID   uint32
+		scrubOnly bool
+	}
+	type scrubCand struct {
+		blockID   uint32
+		blockType BlockType
+		minLSN    uint64
 	}
 
 	// Collect candidate block IDs under s.mu (deterministic order).
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
 		s.mu.Unlock()
-		return 0, err
+		return stats, err
 	}
-	var sharedCands []uint32
-	var dedCands []uint32
+	var sharedCands []defragCand
+	var dedCands []defragCand
+	var scrubCands []scrubCand
+
 	for id, meta := range s.blocks {
 		if meta.State != BlockStateSealed || meta.PinnedCount > 0 || meta.ReadPins > 0 {
 			continue
@@ -38,49 +98,90 @@ func (s *ODirectFIFOWheelStore) DefragStep(
 		case BlockTypeFIFOSharedSlab:
 			if meta.LiveSlots > 0 &&
 				meta.LiveSlots*4 < SharedSlotsPerBlock &&
-				nowMS-meta.CreatedAtMS >= defragSharedMinAgeMS {
-				sharedCands = append(sharedCands, id)
+				opts.NowMS-meta.CreatedAtMS >= defragSharedMinAgeMS {
+				sharedCands = append(sharedCands, defragCand{blockID: id})
+			} else if opts.MaxDeadLSN > 0 && isDead != nil && meta.LiveSlots > 0 {
+				var minLiveLSN uint64
+				for _, sl := range meta.Slots {
+					if sl != nil && sl.live && sl.consumedIdx < sl.totalItems &&
+						sl.minEnqueueLSN > 0 && sl.minEnqueueLSN != math.MaxUint64 {
+						if minLiveLSN == 0 || sl.minEnqueueLSN < minLiveLSN {
+							minLiveLSN = sl.minEnqueueLSN
+						}
+					}
+				}
+				if minLiveLSN > 0 && minLiveLSN <= opts.MaxDeadLSN {
+					scrubCands = append(scrubCands, scrubCand{
+						blockID:   id,
+						blockType: BlockTypeFIFOSharedSlab,
+						minLSN:    minLiveLSN,
+					})
+				}
 			}
-		case BlockTypeFIFODedicated:
+		case BlockTypeFIFODedicated, BlockTypeWheelBucket:
 			if meta.TotalItems > 0 && meta.LiveItems*10 < meta.TotalItems {
-				dedCands = append(dedCands, id)
+				dedCands = append(dedCands, defragCand{blockID: id})
+			} else if opts.MaxDeadLSN > 0 && isDead != nil &&
+				meta.MinEnqueueLSN > 0 && meta.MinEnqueueLSN != math.MaxUint64 &&
+				meta.MinEnqueueLSN <= opts.MaxDeadLSN {
+				scrubCands = append(scrubCands, scrubCand{
+					blockID:   id,
+					blockType: meta.BlockType,
+					minLSN:    meta.MinEnqueueLSN,
+				})
 			}
 		}
 	}
 	s.mu.Unlock()
 
-	sort.Slice(sharedCands, func(i, j int) bool { return sharedCands[i] < sharedCands[j] })
-	sort.Slice(dedCands, func(i, j int) bool { return dedCands[i] < dedCands[j] })
-
-	reclaimed := 0
-
-	for _, bid := range sharedCands {
-		if err := ctx.Err(); err != nil {
-			return reclaimed, err
+	sort.Slice(sharedCands, func(i, j int) bool { return sharedCands[i].blockID < sharedCands[j].blockID })
+	sort.Slice(dedCands, func(i, j int) bool { return dedCands[i].blockID < dedCands[j].blockID })
+	if len(scrubCands) > 0 {
+		sort.Slice(scrubCands, func(i, j int) bool {
+			if scrubCands[i].minLSN != scrubCands[j].minLSN {
+				return scrubCands[i].minLSN < scrubCands[j].minLSN
+			}
+			return scrubCands[i].blockID < scrubCands[j].blockID
+		})
+		if len(scrubCands) > maxScrub {
+			scrubCands = scrubCands[:maxScrub]
 		}
-		ok, err := s.defragSharedBlock(ctx, bid, isCanceled)
-		if err != nil {
-			return reclaimed, err
-		}
-		if ok {
-			reclaimed++
-		}
-	}
-
-	for _, bid := range dedCands {
-		if err := ctx.Err(); err != nil {
-			return reclaimed, err
-		}
-		ok, err := s.defragDedicatedBlock(ctx, bid, isCanceled)
-		if err != nil {
-			return reclaimed, err
-		}
-		if ok {
-			reclaimed++
+		for _, sc := range scrubCands {
+			if sc.blockType == BlockTypeFIFOSharedSlab {
+				sharedCands = append(sharedCands, defragCand{blockID: sc.blockID, scrubOnly: true})
+			} else {
+				dedCands = append(dedCands, defragCand{blockID: sc.blockID, scrubOnly: true})
+			}
 		}
 	}
 
-	return reclaimed, nil
+	for _, cand := range sharedCands {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		ok, err := s.defragSharedBlock(ctx, cand.blockID, cand.scrubOnly, isDead, &stats)
+		if err != nil {
+			return stats, err
+		}
+		if ok {
+			stats.BlocksReclaimed++
+		}
+	}
+
+	for _, cand := range dedCands {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		ok, err := s.defragDedicatedBlock(ctx, cand.blockID, cand.scrubOnly, isDead, &stats)
+		if err != nil {
+			return stats, err
+		}
+		if ok {
+			stats.BlocksReclaimed++
+		}
+	}
+
+	return stats, nil
 }
 
 // defragCopyRecoverableLocked reports whether a compacted copy of seg can
@@ -93,7 +194,7 @@ func (s *ODirectFIFOWheelStore) defragCopyRecoverableLocked(seg *coldSegRef) boo
 	return seg.consumedIdx == 0 || s.checkpointCutIncludesSegLocked(seg) || s.checkpointNamesSegLocked(seg)
 }
 
-func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, isCanceled TombstoneCheck) (bool, error) {
+func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID uint32, scrubOnly bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
 	type slotSnap struct {
 		seg         *coldSegRef
 		slotIdx     uint16
@@ -163,7 +264,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 		s.mu.Unlock()
 		return false, readErr
 	}
-	if isCanceled != nil {
+	if isDead != nil {
 		s.mu.Lock()
 		s.endOffLockIOLocked()
 		s.mu.Unlock()
@@ -172,24 +273,31 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	type slotResult struct {
 		snap      slotSnap
 		surviving []ColdItem
+		dropped   []ColdItem
 	}
 	results := make([]slotResult, 0, len(rawReads))
+	totalDropped := 0
+	totalSurviving := 0
 	for _, rr := range rawReads {
 		var live []ColdItem
+		var dropped []ColdItem
 		for idx := int(rr.snap.consumedIdx); idx < len(rr.items); idx++ {
 			it := rr.items[idx]
-			if isCanceled != nil && isCanceled(it.GroupID, it.ItemIDHash, it.EnqueueLSN) {
+			if isDead != nil && isDead(&rr.items[idx]) {
+				dropped = append(dropped, it)
 				continue
 			}
 			live = append(live, it)
 		}
-		results = append(results, slotResult{snap: rr.snap, surviving: live})
+		totalDropped += len(dropped)
+		totalSurviving += len(live)
+		results = append(results, slotResult{snap: rr.snap, surviving: live, dropped: dropped})
 	}
 
 	// Step 3: Under s.mu, write surviving slots to a fresh 0x11 block, swap chain pointers,
 	// yield before retiring source, and retire the old 0x11 block in O(1).
 	s.mu.Lock()
-	if isCanceled == nil {
+	if isDead == nil {
 		s.endOffLockIOLocked()
 	}
 	if s.resetGen == snapGen {
@@ -212,6 +320,13 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 			meta.ReadPins--
 			s.maybeRecycleDeferredLocked(meta)
 		}
+		s.mu.Unlock()
+		return false, nil
+	}
+
+	if scrubOnly && totalSurviving > 0 && totalDropped == 0 {
+		meta.ReadPins--
+		s.maybeRecycleDeferredLocked(meta)
 		s.mu.Unlock()
 		return false, nil
 	}
@@ -251,6 +366,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 				meta.LiveSlots--
 			}
 			s.recordRetiredSlotLocked(orig.blockID, orig.blockEpoch, res.snap.slotIdx)
+			recordDefragDropped(stats, orig.ownerKind, res.dropped)
 			continue
 		}
 		newSeg, err := s.writeCompactedSharedSlotLocked(orig, res.surviving)
@@ -269,6 +385,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 				return false, err
 			}
 			s.replaceSegLocked(orig, newSeg)
+			recordDefragDropped(stats, orig.ownerKind, res.dropped)
 			if s.hasLocHandlerLocked(orig.vshard) {
 				hint := ColdLocHint{
 					BlockID:    newSeg.blockID,
@@ -332,8 +449,8 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	return freed, nil
 }
 
-func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, isCanceled TombstoneCheck) (bool, error) {
-	// Step 1: Pin source 0x10 block and snapshot state.
+func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockID uint32, scrubOnly bool, isDead ItemTombstoneCheck, stats *DefragStats) (bool, error) {
+	// Step 1: Pin source 0x10/0x12 block and snapshot state.
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
 		s.mu.Unlock()
@@ -348,6 +465,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	snapGen := s.resetGen
 	orig := meta.Seg
 	blockEpoch := meta.BlockEpoch
+	blockType := meta.BlockType
 	usedPages := orig.usedPages
 	snapConsumed := orig.consumedIdx
 	meta.ReadPins++
@@ -368,8 +486,8 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	}
 
 	// Step 2: Read items (under activeOffLockIO), release activeOffLockIO,
-	// then evaluate isCanceled outside s.mu.
-	items, nRead, err := s.readDiskSegmentItems(blockID, blockEpoch, BlockTypeFIFODedicated, 0, usedPages)
+	// then evaluate isDead outside s.mu.
+	items, nRead, err := s.readDiskSegmentItems(blockID, blockEpoch, blockType, 0, usedPages)
 	if err != nil {
 		s.mu.Lock()
 		s.endOffLockIOLocked()
@@ -383,23 +501,25 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 		s.mu.Unlock()
 		return false, err
 	}
-	if isCanceled != nil {
+	if isDead != nil {
 		s.mu.Lock()
 		s.endOffLockIOLocked()
 		s.mu.Unlock()
 	}
 
 	var surviving []ColdItem
+	var dropped []ColdItem
 	var survivingBytes int
 	for idx := int(snapConsumed); idx < len(items); idx++ {
 		it := items[idx]
-		if isCanceled != nil && isCanceled(it.GroupID, it.ItemIDHash, it.EnqueueLSN) {
+		if isDead != nil && isDead(&items[idx]) {
+			dropped = append(dropped, it)
 			continue
 		}
 		sz, err := encodedColdItemSize(it)
 		if err != nil {
 			s.mu.Lock()
-			if isCanceled == nil {
+			if isDead == nil {
 				s.endOffLockIOLocked()
 			}
 			if s.resetGen == snapGen {
@@ -416,9 +536,9 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	}
 
 	// Step 3: Under s.mu, verify no concurrent mutation, write compacted replacement,
-	// swap chain reference, yield before retiring source, and retire the old 0x10 block in O(1).
+	// swap chain reference, yield before retiring source, and retire the old block in O(1).
 	s.mu.Lock()
-	if isCanceled == nil {
+	if isDead == nil {
 		s.endOffLockIOLocked()
 	}
 	if s.resetGen == snapGen {
@@ -448,11 +568,19 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	if len(surviving) == 0 {
 		meta.ReadPins--
 		freed := s.retireSegLocked(orig)
+		recordDefragDropped(stats, orig.ownerKind, dropped)
 		if freed {
 			s.defragCycles++
 		}
 		s.mu.Unlock()
 		return freed, nil
+	}
+
+	if scrubOnly && len(dropped) == 0 {
+		meta.ReadPins--
+		s.maybeRecycleDeferredLocked(meta)
+		s.mu.Unlock()
+		return false, nil
 	}
 
 	if !s.defragCopyRecoverableLocked(orig) {
@@ -501,6 +629,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 				// Slot data is already durable and recorded in destination meta.Slots;
 				// complete pointer swap so destination slot is never orphaned.
 				s.replaceSegLocked(orig, newSeg)
+				recordDefragDropped(stats, orig.ownerKind, dropped)
 				recordDedRelocationsLocked()
 				orig.live = false
 				meta.Seg = nil
@@ -538,6 +667,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	}
 
 	s.replaceSegLocked(orig, newSeg)
+	recordDefragDropped(stats, orig.ownerKind, dropped)
 	recordDedRelocationsLocked()
 	orig.live = false
 	meta.Seg = nil
@@ -904,13 +1034,25 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 		}
 	}()
 
-	hdr := BlockHeader{
-		BlockType:   BlockTypeFIFODedicated,
-		LaneID:      orig.lane,
-		VShardID:    orig.vshard,
-		PointerHash: orig.ptr,
-		SeqNum:      orig.seqNum,
-		PrevBlockID: NoPrevBlockID,
+	var hdr BlockHeader
+	if orig.ownerKind == SlotOwnerWheel {
+		hdr = BlockHeader{
+			BlockType:     BlockTypeWheelBucket,
+			VShardID:      orig.vshard,
+			WheelLevel:    orig.wheelLevel,
+			BucketTimeSec: orig.bucketTimeSec,
+			SeqNum:        orig.seqNum,
+			PrevBlockID:   NoPrevBlockID,
+		}
+	} else {
+		hdr = BlockHeader{
+			BlockType:   BlockTypeFIFODedicated,
+			LaneID:      orig.lane,
+			VShardID:    orig.vshard,
+			PointerHash: orig.ptr,
+			SeqNum:      orig.seqNum,
+			PrevBlockID: NoPrevBlockID,
+		}
 	}
 	meta, err := s.allocateBlockLocked(hdr)
 	if err != nil {
@@ -922,12 +1064,14 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 	seg := &coldSegRef{
 		blockID:       meta.BlockID,
 		blockEpoch:    meta.BlockEpoch,
-		blockType:     BlockTypeFIFODedicated,
+		blockType:     hdr.BlockType,
 		seqNum:        orig.seqNum,
 		vshard:        orig.vshard,
-		ownerKind:     SlotOwnerFIFO,
+		ownerKind:     orig.ownerKind,
 		ptr:           orig.ptr,
 		lane:          orig.lane,
+		wheelLevel:    orig.wheelLevel,
+		bucketTimeSec: orig.bucketTimeSec,
 		minAtMS:       EmptyWatermarkMS,
 		maxAtMS:       math.MinInt64,
 		minGroupTS:    math.MaxInt64,
@@ -936,7 +1080,12 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 		live:          true,
 	}
 	meta.Seg = seg
-	db := newDedicatedBuf(SlotOwnerFIFO, orig.vshard, orig.ptr, orig.lane, 0, 0, meta, seg)
+	var db *dedicatedBuf
+	if orig.ownerKind == SlotOwnerWheel {
+		db = newDedicatedBuf(SlotOwnerWheel, orig.vshard, 0, 0, orig.wheelLevel, orig.bucketTimeSec, meta, seg)
+	} else {
+		db = newDedicatedBuf(SlotOwnerFIFO, orig.vshard, orig.ptr, orig.lane, 0, 0, meta, seg)
+	}
 	db.resetGen = allocGen
 	reserved = false
 
@@ -970,6 +1119,9 @@ func (s *ODirectFIFOWheelStore) replaceSegLocked(orig, replacement *coldSegRef) 
 			for i, cand := range st.segs {
 				if cand == orig {
 					st.segs[i] = replacement
+					if orig.blockType != BlockTypeFIFOSharedSlab && replacement.blockType == BlockTypeFIFOSharedSlab {
+						st.tier1Segs++
+					}
 					break
 				}
 			}
@@ -982,8 +1134,14 @@ func (s *ODirectFIFOWheelStore) replaceSegLocked(orig, replacement *coldSegRef) 
 		for i, cand := range wb.segs {
 			if cand == orig {
 				wb.segs[i] = replacement
+				if orig.blockType != BlockTypeFIFOSharedSlab && replacement.blockType == BlockTypeFIFOSharedSlab {
+					wb.tier1Segs++
+				}
 				break
 			}
+		}
+		if replacement.blockEpoch > wb.maxSegEpoch {
+			wb.maxSegEpoch = replacement.blockEpoch
 		}
 		wb.tier2Bytes = computeWheelTier2BytesLocked(wb)
 	}

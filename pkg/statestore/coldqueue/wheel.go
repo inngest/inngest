@@ -94,6 +94,9 @@ func (s *ODirectFIFOWheelStore) maybePruneWheelBucketLocked(wb *wheelBucketState
 			if used := wb.nextSeqNum - 1; used > s.wheelSeqWatermarks[wk] {
 				s.wheelSeqWatermarks[wk] = used
 			}
+			if wb.maxSegEpoch > s.wheelSeqWatermarkBlockEpoch[wk] {
+				s.wheelSeqWatermarkBlockEpoch[wk] = wb.maxSegEpoch
+			}
 		}
 		delete(s.wheel, wk)
 	}
@@ -232,6 +235,9 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 	}
 	meta.Seg = seg
 	wb.segs = append(wb.segs, seg)
+	if seg.blockEpoch > wb.maxSegEpoch {
+		wb.maxSegEpoch = seg.blockEpoch
+	}
 
 	db := newDedicatedBuf(SlotOwnerWheel, wb.vshard, 0, 0, wb.level, wb.bucketTimeSec, meta, seg)
 	db.resetGen = allocGen
@@ -415,8 +421,38 @@ func (s *ODirectFIFOWheelStore) AdvanceWheel(
 	isCanceled ItemTombstoneCheck,
 	onDue func(batch []ColdItem, stormMode bool) error,
 ) (int, int, error) {
+	st, err := s.AdvanceWheelWithStats(ctx, vshard, nowMS, budget, isCanceled, onDue)
+	return st.Promoted, st.Skipped, err
+}
+
+func recordWheelSkip(stats *AdvanceWheelStats, keys []ColdIndexKey) {
+	if len(keys) == 0 {
+		return
+	}
+	if stats.SkippedByPtr == nil {
+		stats.SkippedByPtr = make(map[PointerHash]int64)
+	}
+	stats.Skipped += len(keys)
+	for _, k := range keys {
+		stats.SkippedByPtr[k.PointerHash]++
+		stats.SkippedKeys = append(stats.SkippedKeys, k)
+	}
+}
+
+// AdvanceWheelWithStats cascades L3->L2->L1 and streams due items from L1 and
+// L0 to onDue, returning promoted counts plus per-pointer skip counts and exact
+// ColdIndexKeys for every item skipped by isCanceled.
+func (s *ODirectFIFOWheelStore) AdvanceWheelWithStats(
+	ctx context.Context,
+	vshard VShardID,
+	nowMS int64,
+	budget CascadeBudget,
+	isCanceled ItemTombstoneCheck,
+	onDue func(batch []ColdItem, stormMode bool) error,
+) (AdvanceWheelStats, error) {
+	var stats AdvanceWheelStats
 	if onDue == nil {
-		return 0, 0, fmt.Errorf("%w: nil onDue callback", ErrInvalidArg)
+		return stats, fmt.Errorf("%w: nil onDue callback", ErrInvalidArg)
 	}
 	deadlineMS := nowMS
 	if budget.PromoteDeadlineMS > 0 {
@@ -424,48 +460,40 @@ func (s *ODirectFIFOWheelStore) AdvanceWheel(
 	}
 	deadlineSec := floorDivInt64(deadlineMS, 1000)
 
-	promoted := 0
-	skipped := 0
 	var promotedBytes int64
 
 	// Phase 1: Cascade L3 -> L2 (with 15m pre-cascade lead time).
-	sk, err := s.cascadeLevel(ctx, vshard, WheelLevelL3, WheelLevelL2, deadlineSec+wheelL3PreCascadeSec, isCanceled)
-	skipped += sk
-	if err != nil {
-		return promoted, skipped, err
+	if err := s.cascadeLevel(ctx, vshard, WheelLevelL3, WheelLevelL2, deadlineSec+wheelL3PreCascadeSec, isCanceled, &stats); err != nil {
+		return stats, err
 	}
 
 	// Phase 2: Cascade L2 -> L1 (with 5m pre-cascade lead time).
-	sk, err = s.cascadeLevel(ctx, vshard, WheelLevelL2, WheelLevelL1, deadlineSec+wheelL2PreCascadeSec, isCanceled)
-	skipped += sk
-	if err != nil {
-		return promoted, skipped, err
+	if err := s.cascadeLevel(ctx, vshard, WheelLevelL2, WheelLevelL1, deadlineSec+wheelL2PreCascadeSec, isCanceled, &stats); err != nil {
+		return stats, err
 	}
 
 	// Phase 3: Stream due L1 and L0 buckets one block/slot at a time to onDue.
 	for _, level := range []uint8{WheelLevelL1, WheelLevelL0} {
-		p, sk, pBytes, byteCapHit, err := s.promoteDueLevel(
+		pBytes, byteCapHit, err := s.promoteDueLevel(
 			ctx, vshard, level, deadlineMS, deadlineSec,
-			budget, promoted, promotedBytes, isCanceled, onDue,
+			budget, promotedBytes, isCanceled, onDue, &stats,
 		)
-		promoted += p
-		skipped += sk
 		promotedBytes += pBytes
 		if err != nil {
-			return promoted, skipped, err
+			return stats, err
 		}
 		if byteCapHit {
 			break
 		}
-		if budget.MaxItems > 0 && promoted >= budget.MaxItems {
+		if budget.MaxItems > 0 && stats.Promoted >= budget.MaxItems {
 			break
 		}
-		if budget.MaxBytes > 0 && promotedBytes >= budget.MaxBytes && promoted > 0 {
+		if budget.MaxBytes > 0 && promotedBytes >= budget.MaxBytes && stats.Promoted > 0 {
 			break
 		}
 	}
 
-	return promoted, skipped, nil
+	return stats, nil
 }
 
 func (s *ODirectFIFOWheelStore) cascadeLevel(
@@ -475,14 +503,13 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 	dstLevel uint8,
 	maxBucketSec int64,
 	isCanceled ItemTombstoneCheck,
-) (int, error) {
-	skipped := 0
-
+	stats *AdvanceWheelStats,
+) error {
 	// Collect eligible bucket keys sorted ascending.
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
 		s.mu.Unlock()
-		return 0, err
+		return err
 	}
 	var bucketSecs []int64
 	for wk := range s.wheel {
@@ -496,13 +523,13 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 	for _, bsec := range bucketSecs {
 		for {
 			if err := ctx.Err(); err != nil {
-				return skipped, err
+				return err
 			}
 
 			s.mu.Lock()
 			if err := s.checkOpenLocked(); err != nil {
 				s.mu.Unlock()
-				return skipped, err
+				return err
 			}
 			wb := s.wheel[wheelBucketKey{vshard: vshard, level: srcLevel, bucketTimeSec: bsec}]
 			if wb == nil {
@@ -530,6 +557,9 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					childMax := bucketTimeSecFor(dstLevel, seg.maxAtMS)
 					if childMin == childMax {
 						// O(1) RAM relink + fast-forward map update: ZERO block read/write I/O!
+						if seg.blockEpoch > wb.maxSegEpoch {
+							wb.maxSegEpoch = seg.blockEpoch
+						}
 						wb.segs = wb.segs[1:]
 						wb.tier2Bytes = computeWheelTier2BytesLocked(wb)
 						s.maybePruneWheelBucketLocked(wb)
@@ -540,6 +570,9 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						seg.seqNum = dstWB.nextSeqNum
 						dstWB.nextSeqNum++
 						dstWB.segs = append(dstWB.segs, seg)
+						if seg.blockEpoch > dstWB.maxSegEpoch {
+							dstWB.maxSegEpoch = seg.blockEpoch
+						}
 						dstWB.tier2Bytes = computeWheelTier2BytesLocked(dstWB)
 
 						meta.WheelLevel = dstLevel
@@ -576,7 +609,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						case <-ch:
 							continue
 						case <-ctx.Done():
-							return skipped, ctx.Err()
+							return ctx.Err()
 						}
 					}
 					// Decode RAM items and seal+detach wb.dedicated BEFORE unlocking s.mu
@@ -586,11 +619,11 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					items, ramErr = decodeDedicatedRAMItems(wb.dedicated.buf, wb.dedicated.curPage, wb.dedicated.curPageOff)
 					if ramErr != nil {
 						s.mu.Unlock()
-						return skipped, ramErr
+						return ramErr
 					}
 					if ferr := s.flushDedicatedLocked(wb.dedicated, true); ferr != nil {
 						s.mu.Unlock()
-						return skipped, ferr
+						return ferr
 					}
 					if !seg.live {
 						s.mu.Unlock()
@@ -631,7 +664,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						}
 					}
 					s.mu.Unlock()
-					return skipped, readErr
+					return readErr
 				}
 				if ioActive && isCanceled != nil {
 					s.mu.Lock()
@@ -641,10 +674,11 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				}
 
 				var liveItems []ColdItem
+				var localSkippedKeys []ColdIndexKey
 				for idx := int(consumedIdx); idx < len(items); idx++ {
 					it := items[idx]
 					if isCanceled != nil && isCanceled(&items[idx]) {
-						skipped++
+						localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
 						continue
 					}
 					liveItems = append(liveItems, it)
@@ -667,11 +701,11 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						}
 					}
 					s.mu.Unlock()
-					return skipped, err
+					return err
 				}
 				if s.resetGen != snapGen {
 					s.mu.Unlock()
-					return skipped, ErrNeedsCatchup
+					return ErrNeedsCatchup
 				}
 				for _, it := range liveItems {
 					childSec := bucketTimeSecFor(dstLevel, it.AtMS)
@@ -683,7 +717,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 							}
 						}
 						s.unlockAndDispatchLocked()
-						return skipped, err
+						return err
 					}
 					s.recordItemMoveLocked(vshard, SlotOwnerWheel, it, blockID, blockEpoch, hint)
 				}
@@ -692,6 +726,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 						m.decLiveItemsLocked(int32(len(liveItems)))
 					}
 					s.retireSegLocked(seg)
+					recordWheelSkip(stats, localSkippedKeys)
 				}
 				if s.resetGen == snapGen {
 					if m, ok := s.blocks[blockID]; ok && m == origMeta {
@@ -714,14 +749,14 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					case <-ch:
 						continue
 					case <-ctx.Done():
-						return skipped, ctx.Err()
+						return ctx.Err()
 					}
 				}
 				consumedIdx := slab.consumedIdx
 				items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+slab.payloadLen])
 				if decErr != nil {
 					s.mu.Unlock()
-					return skipped, decErr
+					return decErr
 				}
 				slab.popping = true
 				popDone := make(chan struct{})
@@ -733,10 +768,11 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					item ColdItem
 				}
 				var liveItems []indexedItem
+				var localSkippedKeys []ColdIndexKey
 				for idx := int(consumedIdx); idx < len(items); idx++ {
 					it := items[idx]
 					if isCanceled != nil && isCanceled(&items[idx]) {
-						skipped++
+						localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
 						continue
 					}
 					liveItems = append(liveItems, indexedItem{idx: uint32(idx), item: it})
@@ -753,7 +789,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				if err := s.checkOpenLocked(); err != nil {
 					releasePop()
 					s.mu.Unlock()
-					return skipped, err
+					return err
 				}
 				for _, li := range liveItems {
 					childSec := bucketTimeSecFor(dstLevel, li.item.AtMS)
@@ -761,7 +797,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					if err != nil {
 						releasePop()
 						s.unlockAndDispatchLocked()
-						return skipped, err
+						return err
 					}
 					if hint.Valid {
 						s.recordItemLocLocked(vshard, SlotOwnerWheel, li.item, hint)
@@ -773,6 +809,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				if uint32(len(items)) > slab.consumedIdx {
 					slab.consumedIdx = uint32(len(items))
 				}
+				recordWheelSkip(stats, localSkippedKeys)
 				if curWB := s.wheel[wheelBucketKey{vshard: vshard, level: srcLevel, bucketTimeSec: bsec}]; curWB != nil && curWB.staging == slab {
 					if slab.consumedIdx >= slab.itemCount {
 						s.detachStagingSlabLocked(slab)
@@ -790,7 +827,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 			break
 		}
 	}
-	return skipped, nil
+	return nil
 }
 
 func (s *ODirectFIFOWheelStore) promoteDueLevel(
@@ -800,13 +837,11 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 	deadlineMS int64,
 	deadlineSec int64,
 	budget CascadeBudget,
-	alreadyPromoted int,
 	alreadyBytes int64,
 	isCanceled ItemTombstoneCheck,
 	onDue func(batch []ColdItem, stormMode bool) error,
-) (int, int, int64, bool, error) {
-	promoted := 0
-	skipped := 0
+	stats *AdvanceWheelStats,
+) (int64, bool, error) {
 	var promotedBytes int64
 	byteBudgetHit := false
 
@@ -814,10 +849,10 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 		if byteBudgetHit {
 			return true
 		}
-		if budget.MaxItems > 0 && alreadyPromoted+promoted >= budget.MaxItems {
+		if budget.MaxItems > 0 && stats.Promoted >= budget.MaxItems {
 			return true
 		}
-		if budget.MaxBytes > 0 && alreadyBytes+promotedBytes >= budget.MaxBytes && alreadyPromoted+promoted > 0 {
+		if budget.MaxBytes > 0 && alreadyBytes+promotedBytes >= budget.MaxBytes && stats.Promoted > 0 {
 			return true
 		}
 		return false
@@ -826,7 +861,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 	s.mu.Lock()
 	if err := s.checkOpenLocked(); err != nil {
 		s.mu.Unlock()
-		return 0, 0, 0, false, err
+		return 0, false, err
 	}
 	type bucketInfo struct {
 		sec       int64
@@ -993,14 +1028,14 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 
 					var dueBatch []ColdItem
 					var futureItems []ColdItem
-					localSkipped := 0
+					var localSkippedKeys []ColdIndexKey
 					var localBytes int64
 					newConsumedIdx := consumedIdx
 
 					for idx := int(consumedIdx); idx < len(items); idx++ {
 						it := items[idx]
 						if isCanceled != nil && isCanceled(&items[idx]) {
-							localSkipped++
+							localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
 							newConsumedIdx = uint32(idx + 1)
 							continue
 						}
@@ -1010,14 +1045,14 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							continue
 						}
 						itBytes := int64(ItemRecordOverhead + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload))
-						if budget.MaxBytes > 0 && alreadyPromoted+promoted+len(dueBatch) > 0 && alreadyBytes+promotedBytes+localBytes+itBytes > budget.MaxBytes {
+						if budget.MaxBytes > 0 && stats.Promoted+len(dueBatch) > 0 && alreadyBytes+promotedBytes+localBytes+itBytes > budget.MaxBytes {
 							byteBudgetHit = true
 							break
 						}
 						dueBatch = append(dueBatch, it)
 						localBytes += itBytes
 						newConsumedIdx = uint32(idx + 1)
-						if budget.MaxItems > 0 && alreadyPromoted+promoted+len(dueBatch) >= budget.MaxItems {
+						if budget.MaxItems > 0 && stats.Promoted+len(dueBatch) >= budget.MaxItems {
 							break
 						}
 					}
@@ -1037,8 +1072,8 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						}
 					}
 
-					promoted += len(dueBatch)
-					skipped += localSkipped
+					stats.Promoted += len(dueBatch)
+					recordWheelSkip(stats, localSkippedKeys)
 					promotedBytes += localBytes
 
 					s.mu.Lock()
@@ -1135,14 +1170,14 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 
 					var dueBatch []ColdItem
 					var futureItems []ColdItem
-					localSkipped := 0
+					var localSkippedKeys []ColdIndexKey
 					var localBytes int64
 					newConsumedIdx := consumedIdx
 
 					for idx := int(consumedIdx); idx < len(items); idx++ {
 						it := items[idx]
 						if isCanceled != nil && isCanceled(&items[idx]) {
-							localSkipped++
+							localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
 							newConsumedIdx = uint32(idx + 1)
 							continue
 						}
@@ -1152,14 +1187,14 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							continue
 						}
 						itBytes := int64(ItemRecordOverhead + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload))
-						if budget.MaxBytes > 0 && alreadyPromoted+promoted+len(dueBatch) > 0 && alreadyBytes+promotedBytes+localBytes+itBytes > budget.MaxBytes {
+						if budget.MaxBytes > 0 && stats.Promoted+len(dueBatch) > 0 && alreadyBytes+promotedBytes+localBytes+itBytes > budget.MaxBytes {
 							byteBudgetHit = true
 							break
 						}
 						dueBatch = append(dueBatch, it)
 						localBytes += itBytes
 						newConsumedIdx = uint32(idx + 1)
-						if budget.MaxItems > 0 && alreadyPromoted+promoted+len(dueBatch) >= budget.MaxItems {
+						if budget.MaxItems > 0 && stats.Promoted+len(dueBatch) >= budget.MaxItems {
 							break
 						}
 					}
@@ -1175,8 +1210,8 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						}
 					}
 
-					promoted += len(dueBatch)
-					skipped += localSkipped
+					stats.Promoted += len(dueBatch)
+					recordWheelSkip(stats, localSkippedKeys)
 					promotedBytes += localBytes
 
 					s.mu.Lock()
@@ -1224,9 +1259,9 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 			}
 			return reinsertDeferred()
 		}(); err != nil {
-			return promoted, skipped, promotedBytes, byteBudgetHit, err
+			return promotedBytes, byteBudgetHit, err
 		}
 	}
 
-	return promoted, skipped, promotedBytes, byteBudgetHit, nil
+	return promotedBytes, byteBudgetHit, nil
 }

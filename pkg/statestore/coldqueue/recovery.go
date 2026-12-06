@@ -518,6 +518,19 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 		return ErrStoreClosed
 	}
 
+	// Prune any recovered watermarks whose target blocks have already been
+	// physically recycled.
+	wmVShards := make(map[VShardID]struct{})
+	for k := range s.popWatermarks {
+		wmVShards[k.vshard] = struct{}{}
+	}
+	for wk := range s.wheelSeqWatermarks {
+		wmVShards[wk.vshard] = struct{}{}
+	}
+	for vs := range wmVShards {
+		s.pruneWatermarksLocked(vs)
+	}
+
 	// Pin all recovered live data blocks to their vshard's recovered durable
 	// checkpoint seq so subsequent crashes before the next checkpoint cannot
 	// lose data through premature physical recycling.
@@ -544,8 +557,11 @@ func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
 	s.fifos = make(map[ptrLaneKey]*ptrFIFOState)
 	s.parkedPtrs = make(map[ptrKey]bool)
 	s.popWatermarks = make(map[ptrLaneKey]uint64)
+	s.popWatermarkBlockEpoch = make(map[ptrLaneKey]uint64)
+	s.popWatermarkSharedEpoch = make(map[ptrLaneKey]uint64)
 	s.wheel = make(map[wheelBucketKey]*wheelBucketState)
 	s.wheelSeqWatermarks = make(map[wheelBucketKey]uint64)
+	s.wheelSeqWatermarkBlockEpoch = make(map[wheelBucketKey]uint64)
 	s.activeShared = make(map[sharedActiveKey]*sharedBlockWriter)
 	s.allocatingShared = make(map[sharedActiveKey]chan struct{})
 	s.stagingHead = nil
@@ -845,6 +861,9 @@ func (s *ODirectFIFOWheelStore) registerRecoveredDedicatedLocked(
 	} else {
 		wb := s.getOrCreateWheelBucketLocked(hdr.VShardID, hdr.WheelLevel, hdr.BucketTimeSec)
 		wb.segs = append(wb.segs, seg)
+		if seg.blockEpoch > wb.maxSegEpoch {
+			wb.maxSegEpoch = seg.blockEpoch
+		}
 	}
 }
 
@@ -1049,6 +1068,9 @@ func (s *ODirectFIFOWheelStore) attachRecoveredSharedSlotLocked(
 		seg.bucketTimeSec = int64(ownerKey)
 		wb := s.getOrCreateWheelBucketLocked(vshard, seg.wheelLevel, seg.bucketTimeSec)
 		wb.segs = append(wb.segs, seg)
+		if seg.blockEpoch > wb.maxSegEpoch {
+			wb.maxSegEpoch = seg.blockEpoch
+		}
 	}
 
 	meta.Slots[slotIdx] = seg
@@ -1250,19 +1272,64 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 			meta.BucketTimeSec = ff.BucketTimeSec
 			dstWB := s.getOrCreateWheelBucketLocked(ff.VShard, ff.WheelLevel, ff.BucketTimeSec)
 			dstWB.segs = append(dstWB.segs, seg)
+			if seg.blockEpoch > dstWB.maxSegEpoch {
+				dstWB.maxSegEpoch = seg.blockEpoch
+			}
 		}
 		s.wheelFastFwds[ff.BlockID] = ff
+	}
+
+	// Precompute recovered data-block epoch bounds per vshard so obsolete
+	// checkpoint watermarks (from already-recycled epochs) never suppress newer
+	// post-prune segments or linger indefinitely in RAM.
+	minDataEpoch := make(map[VShardID]uint64)
+	maxDataEpoch := make(map[VShardID]uint64)
+	for _, m := range s.blocks {
+		if m.State == BlockStateFree || m.BlockType == BlockTypeCheckpointMeta || m.BlockType == BlockTypeFree || m.BlockEpoch == 0 {
+			continue
+		}
+		if cur := minDataEpoch[m.VShard]; cur == 0 || m.BlockEpoch < cur {
+			minDataEpoch[m.VShard] = m.BlockEpoch
+		}
+		if m.BlockEpoch > maxDataEpoch[m.VShard] {
+			maxDataEpoch[m.VShard] = m.BlockEpoch
+		}
 	}
 
 	// 2. Apply PopOffsets (advance consumedIdx and retire already-drained earlier segments).
 	for _, po := range ckpt.PopOffsets {
 		k := ptrLaneKey{vshard: po.VShard, ptr: po.PointerHash, lane: po.Lane}
 		if po.ConsumedIdx == math.MaxUint32 {
-			if po.SeqNum > s.popWatermarks[k] {
-				s.popWatermarks[k] = po.SeqNum
+			minEp := minDataEpoch[po.VShard]
+			if minEp > 0 && (po.BlockEpoch == 0 || minEp <= po.BlockEpoch) {
+				if po.SeqNum > s.popWatermarks[k] {
+					s.popWatermarks[k] = po.SeqNum
+				}
+				ep := po.BlockEpoch
+				if ep == 0 {
+					ep = maxDataEpoch[po.VShard]
+				}
+				if ep > s.popWatermarkBlockEpoch[k] {
+					s.popWatermarkBlockEpoch[k] = ep
+				}
+				if ep > s.popWatermarkSharedEpoch[k] {
+					s.popWatermarkSharedEpoch[k] = ep
+				}
 			}
-		} else if po.Lane == LaneNormal && po.SeqNum > 1 && po.SeqNum-1 > s.popWatermarks[k] {
-			s.popWatermarks[k] = po.SeqNum - 1
+		} else if po.Lane == LaneNormal && po.SeqNum > 1 {
+			if po.SeqNum-1 > s.popWatermarks[k] {
+				s.popWatermarks[k] = po.SeqNum - 1
+			}
+			ep := maxDataEpoch[po.VShard]
+			if po.BlockEpoch > ep {
+				ep = po.BlockEpoch
+			}
+			if ep > s.popWatermarkBlockEpoch[k] {
+				s.popWatermarkBlockEpoch[k] = ep
+			}
+			if ep > s.popWatermarkSharedEpoch[k] {
+				s.popWatermarkSharedEpoch[k] = ep
+			}
 		}
 
 		st := s.fifos[k]
@@ -1279,12 +1346,18 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 			}
 			if seg.seqNum < po.SeqNum {
 				if po.Lane == LaneNormal || po.ConsumedIdx == math.MaxUint32 {
-					s.retireSegImmediateLocked(seg)
+					if po.ConsumedIdx != math.MaxUint32 || po.BlockEpoch == 0 || seg.blockEpoch <= po.BlockEpoch {
+						s.retireSegImmediateLocked(seg)
+					}
 				}
 				continue
 			}
 			if seg.seqNum == po.SeqNum {
-				if po.ConsumedIdx == math.MaxUint32 || po.ConsumedIdx >= seg.totalItems {
+				if po.ConsumedIdx == math.MaxUint32 {
+					if po.BlockEpoch == 0 || seg.blockEpoch <= po.BlockEpoch {
+						s.retireSegImmediateLocked(seg)
+					}
+				} else if po.ConsumedIdx >= seg.totalItems {
 					s.retireSegImmediateLocked(seg)
 				} else if seg.blockID == po.BlockID && seg.blockEpoch == po.BlockEpoch && seg.slotIdx == po.SlotIdx {
 					if po.ConsumedIdx > seg.consumedIdx {
@@ -1559,11 +1632,14 @@ func (s *ODirectFIFOWheelStore) PruneToCheckpoint(ctx context.Context, vshard VS
 		for k := range s.popWatermarks {
 			if k.vshard == vshard {
 				delete(s.popWatermarks, k)
+				delete(s.popWatermarkBlockEpoch, k)
+				delete(s.popWatermarkSharedEpoch, k)
 			}
 		}
 		for wk := range s.wheelSeqWatermarks {
 			if wk.vshard == vshard {
 				delete(s.wheelSeqWatermarks, wk)
+				delete(s.wheelSeqWatermarkBlockEpoch, wk)
 			}
 		}
 		for id, ff := range s.wheelFastFwds {
@@ -1628,6 +1704,7 @@ func (s *ODirectFIFOWheelStore) PruneToCheckpoint(ctx context.Context, vshard VS
 			}
 		}
 	}
+	s.pruneWatermarksLocked(vshard)
 	s.maxPersistedLSN = maxPersisted
 
 	return nil

@@ -1154,6 +1154,203 @@ func (s *ODirectFIFOWheelStore) PeekFIFO(
 	return out, nil
 }
 
+func wheelBucketSpanSec(level uint8) int64 {
+	switch level {
+	case WheelLevelL0:
+		return 1
+	case WheelLevelL1:
+		return 60
+	case WheelLevelL2:
+		return 3600
+	default:
+		return 86400
+	}
+}
+
+// PeekWheel non-destructively reads up to maxItems live (non-canceled) items
+// for (vshard, ptr) across disk timing-wheel buckets (L0/L1/L2/L3) whose AtMS
+// falls within [fromMS, untilMS] (0 means unbounded on either end), ordered by
+// (AtMS, ItemIDHash), without advancing read cursors or mutating block state.
+func (s *ODirectFIFOWheelStore) PeekWheel(
+	ctx context.Context,
+	vshard VShardID,
+	ptr PointerHash,
+	fromMS, untilMS int64,
+	maxItems int,
+	isCanceled func(item ColdItem) bool,
+) ([]ColdItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxItems <= 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	type wheelPeekBucket struct {
+		key   wheelBucketKey
+		minMS int64
+	}
+
+	s.mu.Lock()
+	if err := s.checkOpenLocked(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if fromMS != 0 && untilMS != 0 && fromMS > untilMS {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	var buckets []wheelPeekBucket
+	for wk, wb := range s.wheel {
+		if wk.vshard != vshard || wb == nil {
+			continue
+		}
+		bMinMS := wk.bucketTimeSec * 1000
+		bMaxMS := (wk.bucketTimeSec+wheelBucketSpanSec(wk.level))*1000 - 1
+		if !rangeOverlaps(bMinMS, bMaxMS, fromMS, untilMS) {
+			continue
+		}
+		buckets = append(buckets, wheelPeekBucket{key: wk, minMS: bMinMS})
+	}
+	s.mu.Unlock()
+
+	if len(buckets) == 0 {
+		return nil, nil
+	}
+
+	sort.Slice(buckets, func(i, j int) bool {
+		if buckets[i].key.bucketTimeSec != buckets[j].key.bucketTimeSec {
+			return buckets[i].key.bucketTimeSec < buckets[j].key.bucketTimeSec
+		}
+		return buckets[i].key.level < buckets[j].key.level
+	})
+
+	initCap := maxItems
+	if initCap > 256 {
+		initCap = 256
+	}
+	out := make([]ColdItem, 0, initCap)
+
+	for _, b := range buckets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(out) >= maxItems {
+			sort.Slice(out, func(i, j int) bool { return comparePriorityItems(out[i], out[j]) })
+			if len(out) > maxItems {
+				clear(out[maxItems:])
+				out = out[:maxItems]
+			}
+			// Every item in bucket b (and all subsequent buckets) has AtMS >= b.minMS.
+			if b.minMS > out[maxItems-1].AtMS {
+				break
+			}
+		}
+
+		var sources []peekSource
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		if wb := s.wheel[b.key]; wb != nil {
+			for _, seg := range wb.segs {
+				if !seg.live || seg.consumedIdx >= seg.totalItems {
+					continue
+				}
+				meta := s.blocks[seg.blockID]
+				if meta == nil || meta.BlockEpoch != seg.blockEpoch ||
+					(meta.State != BlockStateActive && meta.State != BlockStateSealed) {
+					continue
+				}
+				if !rangeOverlaps(seg.minAtMS, seg.maxAtMS, fromMS, untilMS) {
+					continue
+				}
+				sources = append(sources, peekSource{
+					isRAM:   false,
+					loc:     makeSegRefLocator(seg),
+					minAtMS: seg.minAtMS,
+					seqNum:  seg.seqNum,
+				})
+			}
+			if wb.staging != nil && !wb.staging.detached && wb.staging.consumedIdx < wb.staging.itemCount {
+				if rangeOverlaps(wb.staging.minAtMS, wb.staging.maxAtMS, fromMS, untilMS) {
+					if raw, cidx := snapshotStagingRAMStreamLocked(wb.staging); len(raw) > 0 {
+						sources = append(sources, peekSource{
+							isRAM:       true,
+							ramStream:   raw,
+							consumedIdx: cidx,
+							minAtMS:     wb.staging.minAtMS,
+							seqNum:      math.MaxUint64,
+						})
+					}
+				}
+			}
+		}
+		s.mu.Unlock()
+
+		for _, src := range sources {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			segStart := len(out)
+			accept := func(items []ColdItem) bool {
+				for _, it := range items {
+					if it.PointerHash != ptr {
+						continue
+					}
+					if fromMS != 0 && it.AtMS < fromMS {
+						continue
+					}
+					if untilMS != 0 && it.AtMS > untilMS {
+						continue
+					}
+					if isCanceled != nil && isCanceled(it) {
+						continue
+					}
+					out = append(out, it)
+				}
+				return false
+			}
+			if src.isRAM {
+				items, err := decodeStagingSnap(src.ramStream, src.consumedIdx)
+				if err != nil {
+					return nil, err
+				}
+				accept(items)
+			} else {
+				_, err := s.readSegmentWithDefragRetry(src.loc, true, func(items []ColdItem, restart bool) bool {
+					if restart {
+						clear(out[segStart:])
+						out = out[:segStart]
+					}
+					return accept(items)
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool { return comparePriorityItems(out[i], out[j]) })
+	}
+	if len(out) > maxItems {
+		clear(out[maxItems:])
+		out = out[:maxItems]
+	}
+	if cap(out) > len(out)*2 && cap(out) > 256 {
+		shrunk := make([]ColdItem, len(out))
+		copy(shrunk, out)
+		out = shrunk
+	}
+	return out, nil
+}
+
 type posSegSource struct {
 	lane          LaneID
 	isStaging     bool

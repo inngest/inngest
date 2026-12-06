@@ -16,12 +16,21 @@ func comparePriorityItems(a, b ColdItem) bool {
 	return a.ItemIDHash.Less(b.ItemIDHash)
 }
 
+func (s *ODirectFIFOWheelStore) setParkedPtrLocked(vshard VShardID, ptr PointerHash, parked bool) {
+	pk := ptrKey{vshard: vshard, ptr: ptr}
+	if parked {
+		s.parkedPtrs[pk] = true
+	} else {
+		delete(s.parkedPtrs, pk)
+	}
+}
+
 func (s *ODirectFIFOWheelStore) getOrCreateFIFOLocked(vshard VShardID, ptr PointerHash, lane LaneID, parked bool) *ptrFIFOState {
 	k := ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}
 	st, ok := s.fifos[k]
 	if !ok {
-		if p, has := s.parkedPtrs[ptrKey{vshard: vshard, ptr: ptr}]; has {
-			parked = p
+		if s.parkedPtrs[ptrKey{vshard: vshard, ptr: ptr}] {
+			parked = true
 		}
 		nextSeq := uint64(1)
 		if wm := s.popWatermarks[k]; wm >= nextSeq {
@@ -74,7 +83,7 @@ func (s *ODirectFIFOWheelStore) waitFIFOStateReadyLocked(vshard VShardID, ptr Po
 				continue
 			}
 		}
-		s.parkedPtrs[ptrKey{vshard: vshard, ptr: ptr}] = parked
+		s.setParkedPtrLocked(vshard, ptr, parked)
 		st := s.getOrCreateFIFOLocked(vshard, ptr, lane, parked)
 		st.parked = parked
 		if st.staging != nil {
@@ -1310,6 +1319,9 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 		wb := s.wheel[wheelBucketKey{vshard: slab.vshard, level: slab.wheelLevel, bucketTimeSec: slab.bucketTimeSec}]
 		if wb != nil {
 			wb.segs = append(wb.segs, seg)
+			if seg.blockEpoch > wb.maxSegEpoch {
+				wb.maxSegEpoch = seg.blockEpoch
+			}
 			wb.tier1Segs++
 		}
 	}
@@ -2548,6 +2560,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			}
 
 			var segItems []ColdItem
+			var segSkippedKeys []ColdIndexKey
 			var segPoppedBytes int64
 			localSkipped := 0
 			newConsumedIdx := consumedIdx
@@ -2561,6 +2574,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				it := items[rel]
 				if isCanceled != nil && isCanceled(&items[rel]) {
 					localSkipped++
+					segSkippedKeys = append(segSkippedKeys, coldIndexKeyOf(it))
 					newConsumedIdx = uint32(idx + 1)
 					if effLSN := effectiveItemLSN(it); effLSN > newConsumedLSN {
 						newConsumedLSN = effLSN
@@ -2641,6 +2655,9 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 					poppedBytes += segPoppedBytes
 				}
 				stats.ItemsSkipped += localSkipped
+				if len(segSkippedKeys) > 0 {
+					stats.SkippedKeys = append(stats.SkippedKeys, segSkippedKeys...)
+				}
 				if newConsumedIdx > seg.consumedIdx {
 					seg.consumedIdx = newConsumedIdx
 				}
@@ -2736,6 +2753,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			}
 
 			var slabItems []ColdItem
+			var slabSkippedKeys []ColdIndexKey
 			var slabPoppedBytes int64
 			localSkipped := 0
 			newConsumedIdx := consumedIdx
@@ -2743,6 +2761,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				it := items[idx]
 				if isCanceled != nil && isCanceled(&items[idx]) {
 					localSkipped++
+					slabSkippedKeys = append(slabSkippedKeys, coldIndexKeyOf(it))
 					newConsumedIdx = uint32(idx + 1)
 					continue
 				}
@@ -2782,6 +2801,9 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 					poppedBytes += slabPoppedBytes
 				}
 				stats.ItemsSkipped += localSkipped
+				if len(slabSkippedKeys) > 0 {
+					stats.SkippedKeys = append(stats.SkippedKeys, slabSkippedKeys...)
+				}
 				if newConsumedIdx > slab.consumedIdx {
 					slab.consumedIdx = newConsumedIdx
 				}
@@ -2866,13 +2888,26 @@ func (s *ODirectFIFOWheelStore) retireSegInternalLocked(seg *coldSegRef, deferUn
 				}
 			}
 		}
-		if !hasLiveAtOrBelow && seg.seqNum > s.popWatermarks[k] {
-			s.popWatermarks[k] = seg.seqNum
+		if !hasLiveAtOrBelow {
+			if seg.seqNum > s.popWatermarks[k] {
+				s.popWatermarks[k] = seg.seqNum
+			}
+			if s.popWatermarks[k] > 0 && seg.seqNum <= s.popWatermarks[k] {
+				if seg.blockEpoch > s.popWatermarkBlockEpoch[k] {
+					s.popWatermarkBlockEpoch[k] = seg.blockEpoch
+				}
+				if seg.blockType == BlockTypeFIFOSharedSlab && seg.blockEpoch > s.popWatermarkSharedEpoch[k] {
+					s.popWatermarkSharedEpoch[k] = seg.blockEpoch
+				}
+			}
 		}
 	} else if seg.ownerKind == SlotOwnerWheel {
 		wk := wheelBucketKey{vshard: seg.vshard, level: seg.wheelLevel, bucketTimeSec: seg.bucketTimeSec}
 		if seg.seqNum > s.wheelSeqWatermarks[wk] {
 			s.wheelSeqWatermarks[wk] = seg.seqNum
+		}
+		if seg.blockEpoch > s.wheelSeqWatermarkBlockEpoch[wk] {
+			s.wheelSeqWatermarkBlockEpoch[wk] = seg.blockEpoch
 		}
 	}
 
@@ -3143,7 +3178,7 @@ func (s *ODirectFIFOWheelStore) DecrementBlockLiveItems(blockID uint32, expected
 func (s *ODirectFIFOWheelStore) SetPointerParked(vshard VShardID, ptr PointerHash, parked bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.parkedPtrs[ptrKey{vshard: vshard, ptr: ptr}] = parked
+	s.setParkedPtrLocked(vshard, ptr, parked)
 	for _, lane := range []LaneID{LanePriority, LaneNormal} {
 		if st, ok := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]; ok {
 			st.parked = parked
@@ -3152,6 +3187,78 @@ func (s *ODirectFIFOWheelStore) SetPointerParked(vshard VShardID, ptr PointerHas
 			}
 		}
 	}
+}
+
+// FIFOPointerSummaries aggregates unconsumed item counts and AtMS watermarks
+// across LanePriority and LaneNormal for every pointer with live cold FIFO
+// backlog in vshard, sorted deterministically by PointerHash.
+func (s *ODirectFIFOWheelStore) FIFOPointerSummaries(vshard VShardID) []FIFOPointerSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	byPtr := make(map[PointerHash]*FIFOPointerSummary)
+	for k, st := range s.fifos {
+		if k.vshard != vshard || st == nil {
+			continue
+		}
+		var laneCount int64
+		laneMinAt := EmptyWatermarkMS
+		laneMaxAt := int64(math.MinInt64)
+
+		for _, seg := range st.segs {
+			if !seg.live || seg.consumedIdx >= seg.totalItems {
+				continue
+			}
+			laneCount += int64(seg.totalItems - seg.consumedIdx)
+			if seg.minAtMS < laneMinAt {
+				laneMinAt = seg.minAtMS
+			}
+			if seg.maxAtMS > laneMaxAt {
+				laneMaxAt = seg.maxAtMS
+			}
+		}
+		if st.staging != nil && !st.staging.detached && st.staging.consumedIdx < st.staging.itemCount {
+			laneCount += int64(st.staging.itemCount - st.staging.consumedIdx)
+			if st.staging.minAtMS < laneMinAt {
+				laneMinAt = st.staging.minAtMS
+			}
+			if st.staging.maxAtMS > laneMaxAt {
+				laneMaxAt = st.staging.maxAtMS
+			}
+		}
+		if laneCount == 0 {
+			continue
+		}
+
+		sum, ok := byPtr[k.ptr]
+		if !ok {
+			sum = &FIFOPointerSummary{
+				PointerHash:       k.ptr,
+				MinAtMS:           EmptyWatermarkMS,
+				LaneNormalMaxAtMS: math.MinInt64,
+			}
+			byPtr[k.ptr] = sum
+		}
+		sum.UnconsumedCount += laneCount
+		if laneMinAt < sum.MinAtMS {
+			sum.MinAtMS = laneMinAt
+		}
+		if k.lane == LaneNormal && laneMaxAt > sum.LaneNormalMaxAtMS {
+			sum.LaneNormalMaxAtMS = laneMaxAt
+		}
+	}
+
+	if len(byPtr) == 0 {
+		return nil
+	}
+	out := make([]FIFOPointerSummary, 0, len(byPtr))
+	for _, sum := range byPtr {
+		out = append(out, *sum)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].PointerHash < out[j].PointerHash
+	})
+	return out
 }
 
 // ColdWatermarkMS returns the minimum AtMS across all remaining cold items in
