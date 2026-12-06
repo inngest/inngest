@@ -1964,6 +1964,9 @@ func (n *Node) checkClockSkew(tbl *Table, rep *Replica, runID ulid.ULID) error {
 }
 
 func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if msgID >= MinExtClientMsgID && msgID <= MaxExtClientMsgID {
+		return n.handleQueueClientRPC(ctx, msgID, payload)
+	}
 	switch msgID {
 	case MsgCreateRun:
 		req, err := DecodeCreateRunReq(payload)

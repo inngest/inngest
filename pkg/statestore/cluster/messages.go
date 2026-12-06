@@ -88,8 +88,15 @@ const (
 	MsgAdminForceRemoveMember uint8 = 101
 	MsgAdminForceElect        uint8 = 102
 
-	// Extended State Store Client RPCs (128..191) are reserved for future
-	// client RPCs beyond the primary 32..63 range.
+	// Extended State Store Client RPCs (128..191) — Queue shard RPCs.
+	MsgQueueEnqueue        uint8 = 128
+	MsgQueueClaimBatch     uint8 = 129
+	MsgQueueClaimWork      uint8 = 130
+	MsgQueueConfirmLease   uint8 = 131
+	MsgQueueExtendLease    uint8 = 132
+	MsgQueueAckLease       uint8 = 133
+	MsgQueueRequeue        uint8 = 134
+	MsgQueueUnclaimAndPark uint8 = 135
 )
 
 const (

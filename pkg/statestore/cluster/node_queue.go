@@ -470,3 +470,283 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 		}
 	}
 }
+
+// --- Queue Client RPC Validation & Dispatch (128..191) ---
+
+func (n *Node) validateQueueShardByGroup(hdr ClientHeader, groupScope [16]byte, isWrite bool) (*mountedShard, *Table, error) {
+	tbl := n.currentTable()
+	var tableVer uint64
+	if tbl != nil {
+		tableVer = tbl.Version
+		if expected, ok := tbl.RouteQueueGroup(groupScope); ok && expected.ShardID != hdr.ShardID {
+			return nil, tbl, &WrongShardError{
+				ShardID:         hdr.ShardID,
+				ExpectedShardID: expected.ShardID,
+				TableVersion:    tableVer,
+				Reason:          "queue group routes to a different shard",
+			}
+		}
+	}
+
+	n.mu.RLock()
+	ms := n.replicas[hdr.ShardID]
+	n.mu.RUnlock()
+	if ms == nil || ms.queue == nil {
+		var expectedID uint32
+		if tbl != nil {
+			if expected, ok := tbl.RouteQueueGroup(groupScope); ok {
+				expectedID = expected.ShardID
+			}
+		}
+		return nil, tbl, &WrongShardError{
+			ShardID:         hdr.ShardID,
+			ExpectedShardID: expectedID,
+			TableVersion:    tableVer,
+			Reason:          "queue shard not mounted on node",
+		}
+	}
+
+	if isWrite {
+		if err := ms.replica.CheckPrimaryWrite(); err != nil {
+			return nil, tbl, err
+		}
+	} else {
+		if err := ms.replica.CheckPrimaryRead(); err != nil {
+			return nil, tbl, err
+		}
+	}
+	return ms, tbl, nil
+}
+
+func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, isWrite bool) (*mountedShard, *Table, error) {
+	tbl := n.currentTable()
+	if leaseToken == 0 {
+		return nil, tbl, stqueue.ErrInvalidArg
+	}
+	var tableVer uint64
+	if tbl != nil {
+		tableVer = tbl.Version
+		if expected, ok := tbl.RouteQueueLease(leaseToken); ok && expected.ShardID != hdr.ShardID {
+			return nil, tbl, &WrongShardError{
+				ShardID:         hdr.ShardID,
+				ExpectedShardID: expected.ShardID,
+				TableVersion:    tableVer,
+				Reason:          "queue lease token routes to a different shard",
+			}
+		}
+	}
+	if tokenShard := stqueue.ShardIDFromLeaseToken(leaseToken); tokenShard != hdr.ShardID {
+		return nil, tbl, &WrongShardError{
+			ShardID:         hdr.ShardID,
+			ExpectedShardID: tokenShard,
+			TableVersion:    tableVer,
+			Reason:          "queue lease token shard prefix mismatches header shard",
+		}
+	}
+
+	n.mu.RLock()
+	ms := n.replicas[hdr.ShardID]
+	n.mu.RUnlock()
+	if ms == nil || ms.queue == nil {
+		var expectedID uint32
+		if tbl != nil {
+			if expected, ok := tbl.RouteQueueLease(leaseToken); ok {
+				expectedID = expected.ShardID
+			}
+		}
+		return nil, tbl, &WrongShardError{
+			ShardID:         hdr.ShardID,
+			ExpectedShardID: expectedID,
+			TableVersion:    tableVer,
+			Reason:          "queue shard not mounted on node",
+		}
+	}
+
+	if isWrite {
+		if err := ms.replica.CheckPrimaryWrite(); err != nil {
+			return nil, tbl, err
+		}
+	} else {
+		if err := ms.replica.CheckPrimaryRead(); err != nil {
+			return nil, tbl, err
+		}
+	}
+	return ms, tbl, nil
+}
+
+func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	switch msgID {
+	case MsgQueueEnqueue:
+		req, err := DecodeQueueEnqueueReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		if err != nil {
+			b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var res stqueue.EnqueueResp
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			res, opErr = qTbl.Enqueue(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{
+			Err:             EncodeWireError(err),
+			LSN:             res.LSN,
+			ItemIDHash:      res.ItemIDHash,
+			ExistingGroupID: res.ExistingGroupID,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueClaimBatch:
+		req, err := DecodeQueueClaimBatchReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		if err != nil {
+			b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var res stqueue.ClaimBatchResp
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			res, opErr = qTbl.ClaimBatch(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueConfirmLease:
+		req, err := DecodeQueueConfirmLeaseReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		if err != nil {
+			b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var expMS int64
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			expMS, opErr = qTbl.ConfirmLeaseWithExpiry(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{
+			Err:              EncodeWireError(err),
+			LeaseExpiresAtMS: expMS,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueExtendLease:
+		req, err := DecodeQueueExtendLeaseReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		if err != nil {
+			b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var expMS int64
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			expMS, opErr = qTbl.ExtendLeaseWithExpiry(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{
+			Err:              EncodeWireError(err),
+			LeaseExpiresAtMS: expMS,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueAckLease:
+		req, err := DecodeQueueAckLeaseReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		if err != nil {
+			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.AckLease(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{
+			Err: EncodeWireError(err),
+		})
+		return msgID, b, encErr
+
+	case MsgQueueRequeue:
+		req, err := DecodeQueueRequeueReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, tbl, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		if err != nil {
+			b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		if req.Req.NewPointer != nil && tbl != nil {
+			if target, ok := tbl.RouteQueueGroup(req.Req.NewPointer.Scope.L4); ok && target.ShardID != req.Header.ShardID {
+				b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{
+					Err: EncodeWireError(fmt.Errorf("cluster: requeue NewPointer routes to shard %d, expected %d: %w",
+						target.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)),
+				})
+				return msgID, b, encErr
+			}
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.Requeue(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{
+			Err: EncodeWireError(err),
+		})
+		return msgID, b, encErr
+
+	case MsgQueueUnclaimAndPark:
+		req, err := DecodeQueueUnclaimAndParkReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		if err != nil {
+			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.UnclaimAndPark(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{
+			Err: EncodeWireError(err),
+		})
+		return msgID, b, encErr
+
+	case MsgQueueClaimWork:
+		return msgID, EncodeErrorResp(fmt.Errorf("%w: MsgQueueClaimWork not yet implemented", ErrInvalidCommand)), nil
+
+	default:
+		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported queue client msgID %d", ErrInvalidMessage, msgID)), nil
+	}
+}

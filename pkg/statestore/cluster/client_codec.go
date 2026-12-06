@@ -9,6 +9,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -121,6 +122,19 @@ const (
 	WireErrKVTooLarge
 	WireErrKVOverlayFull
 	WireErrKVInvalidKey
+
+	// Queue store sentinels.
+	WireErrQueueNotFound
+	WireErrQueueDuplicateItem
+	WireErrQueueIdempotentDuplicate
+	WireErrQueueInvalidLease
+	WireErrQueueItemLeased
+	WireErrQueueOverlayFull
+	WireErrQueueArenaFull
+	WireErrQueueInvalidArg
+	WireErrQueueCanceled
+	WireErrQueueClosed
+	WireErrQueueFenced
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -150,7 +164,7 @@ func EncodeWireError(err error) WireError {
 
 	// Post-stage ambiguous errors take precedence over retryable routing/fencing
 	// errors so clients never auto-retry non-idempotent mutations after staging.
-	if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
 		return WireError{Code: WireErrMutationOutcomeUnknown, Msg: err.Error()}
 	}
 
@@ -200,6 +214,32 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrMailboxClosed, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrInvalidArg):
 		return WireError{Code: WireErrInvalidArg, Msg: err.Error()}
+
+	// Check stqueue.ErrClosed / stqueue.ErrFenced before engine.ErrEngineClosed /
+	// engine.ErrFenced so QueueShard errors wrapped by mapQueueError preserve
+	// their queue sentinel across the wire.
+	case errors.Is(err, stqueue.ErrNotFound):
+		return WireError{Code: WireErrQueueNotFound, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrDuplicateItem):
+		return WireError{Code: WireErrQueueDuplicateItem, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrIdempotentDuplicate):
+		return WireError{Code: WireErrQueueIdempotentDuplicate, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrInvalidLease):
+		return WireError{Code: WireErrQueueInvalidLease, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrItemLeased):
+		return WireError{Code: WireErrQueueItemLeased, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrOverlayFull):
+		return WireError{Code: WireErrQueueOverlayFull, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrArenaFull):
+		return WireError{Code: WireErrQueueArenaFull, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrInvalidArg):
+		return WireError{Code: WireErrQueueInvalidArg, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrCanceled):
+		return WireError{Code: WireErrQueueCanceled, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrClosed):
+		return WireError{Code: WireErrQueueClosed, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrFenced):
+		return WireError{Code: WireErrQueueFenced, Msg: err.Error()}
 
 	case errors.Is(err, engine.ErrEngineClosed):
 		return WireError{Code: WireErrEngineClosed, Msg: err.Error()}
@@ -421,6 +461,28 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(kvstore.ErrOverlayFull, we.Msg)
 	case WireErrKVInvalidKey:
 		return wrapSentinel(kvstore.ErrInvalidKey, we.Msg)
+	case WireErrQueueNotFound:
+		return wrapSentinel(stqueue.ErrNotFound, we.Msg)
+	case WireErrQueueDuplicateItem:
+		return wrapSentinel(stqueue.ErrDuplicateItem, we.Msg)
+	case WireErrQueueIdempotentDuplicate:
+		return wrapSentinel(stqueue.ErrIdempotentDuplicate, we.Msg)
+	case WireErrQueueInvalidLease:
+		return wrapSentinel(stqueue.ErrInvalidLease, we.Msg)
+	case WireErrQueueItemLeased:
+		return wrapSentinel(stqueue.ErrItemLeased, we.Msg)
+	case WireErrQueueOverlayFull:
+		return wrapSentinel(stqueue.ErrOverlayFull, we.Msg)
+	case WireErrQueueArenaFull:
+		return wrapSentinel(stqueue.ErrArenaFull, we.Msg)
+	case WireErrQueueInvalidArg:
+		return wrapSentinel(stqueue.ErrInvalidArg, we.Msg)
+	case WireErrQueueCanceled:
+		return wrapSentinel(stqueue.ErrCanceled, we.Msg)
+	case WireErrQueueClosed:
+		return wrapSentinel(stqueue.ErrClosed, we.Msg)
+	case WireErrQueueFenced:
+		return wrapSentinel(stqueue.ErrFenced, we.Msg)
 	default:
 		if we.Msg == "" {
 			return errors.New("cluster: remote error")

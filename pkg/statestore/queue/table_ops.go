@@ -644,11 +644,19 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 // ConfirmLease transitions a provisional lease (Provisional: true -> false)
 // and extends its expiry by req.LeaseTTLMS (defaults to DefaultLeaseTTLMS).
 func (t *Table) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) error {
+	_, err := t.ConfirmLeaseWithExpiry(ctx, req)
+	return err
+}
+
+// ConfirmLeaseWithExpiry transitions a provisional lease (Provisional: true -> false)
+// and extends its expiry by req.LeaseTTLMS (defaults to DefaultLeaseTTLMS),
+// returning the committed server LeaseExpiresAtMS.
+func (t *Table) ConfirmLeaseWithExpiry(ctx context.Context, req ConfirmLeaseReq) (int64, error) {
 	ttl := req.LeaseTTLMS
 	if ttl <= 0 {
 		ttl = t.defaultLeaseTTL
 	}
-	return t.ExtendLease(ctx, ExtendLeaseReq{
+	return t.ExtendLeaseWithExpiry(ctx, ExtendLeaseReq{
 		ItemIDHash:    req.ItemIDHash,
 		LeaseToken:    req.LeaseToken,
 		NewLeaseTTLMS: ttl,
@@ -659,22 +667,29 @@ func (t *Table) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) error {
 
 // ExtendLease extends (and optionally confirms) an active lease.
 func (t *Table) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
+	_, err := t.ExtendLeaseWithExpiry(ctx, req)
+	return err
+}
+
+// ExtendLeaseWithExpiry extends (and optionally confirms) an active lease and
+// returns the committed server LeaseExpiresAtMS.
+func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req ExtendLeaseReq) (int64, error) {
 	if t.closed.Load() {
-		return ErrClosed
+		return 0, ErrClosed
 	}
 	if req.LeaseToken == 0 || req.NewLeaseTTLMS <= 0 {
-		return ErrInvalidArg
+		return 0, ErrInvalidArg
 	}
 	nowMS := t.stampedNowMS()
 	cur, ok := t.inProg.Get(req.ItemIDHash)
 	if !ok {
 		if t.tombstones.HasAny() {
 			if _, itemCanceled := t.tombstones.IsItemCanceled(req.ItemIDHash); itemCanceled {
-				return ErrCanceled
+				return 0, ErrCanceled
 			}
 		}
 		t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
-		return ErrInvalidLease
+		return 0, ErrInvalidLease
 	}
 	if cur.LeaseToken != req.LeaseToken {
 		cid := req.ClientID
@@ -682,35 +697,36 @@ func (t *Table) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
 			cid = cur.clientIDString()
 		}
 		t.telemetry.RecordStaleTokenReject(nowMS, cid)
-		return ErrInvalidLease
+		return 0, ErrInvalidLease
 	}
 	if t.tombstones.HasAny() {
 		_, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
 		_, ic := t.tombstones.IsItemCanceled(req.ItemIDHash)
 		if gc || ic {
-			return ErrCanceled
+			return 0, ErrCanceled
 		}
 	}
 
+	leaseExpiresAt := nowMS + req.NewLeaseTTLMS
 	mut := Mutation{
 		Op:             OpExtendLease,
 		ItemIDHash:     req.ItemIDHash,
 		LeaseToken:     req.LeaseToken,
-		LeaseExpiresAt: nowMS + req.NewLeaseTTLMS,
+		LeaseExpiresAt: leaseExpiresAt,
 		Confirm:        req.Confirm,
 	}
 	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	s, err := t.stagePreparedLocked(rec)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	finErr := t.log.Finish(ctx, s)
 	if finErr != nil {
 		t.releaseOverlayRec(rec)
-		return finErr
+		return 0, finErr
 	}
 	out := t.waitOverlayOutcome(s.LSN, rec)
 	t.releaseOverlayRec(rec)
@@ -722,9 +738,9 @@ func (t *Table) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
 			}
 			t.telemetry.RecordStaleTokenReject(nowMS, cid)
 		}
-		return out.err
+		return 0, out.err
 	}
-	return nil
+	return leaseExpiresAt, nil
 }
 
 // AckLease permanently acknowledges and removes an active lease.

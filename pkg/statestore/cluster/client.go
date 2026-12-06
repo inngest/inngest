@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/oklog/ulid/v2"
 )
@@ -323,7 +324,7 @@ func isRetryableClientError(err error) (retryable bool, hintAddr string, immedia
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false, "", false
 	}
-	if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
 		return true, "", false
 	}
 	var npe *NotPrimaryError
@@ -336,6 +337,8 @@ func isRetryableClientError(err error) (retryable bool, hintAddr string, immedia
 	}
 	if errors.Is(err, engine.ErrFenced) ||
 		errors.Is(err, engine.ErrEngineClosed) ||
+		errors.Is(err, stqueue.ErrFenced) ||
+		errors.Is(err, stqueue.ErrClosed) ||
 		errors.Is(err, ErrNotPrimary) ||
 		errors.Is(err, ErrWrongShard) ||
 		errors.Is(err, ErrReplicaClosed) {
@@ -496,7 +499,7 @@ func (c *Client) routeAndCallWithPolicy(
 		}
 
 		retryable, hint, immediate := isRetryableClientError(wireErr)
-		if !idempotent && (errors.Is(wireErr, engine.ErrMutationOutcomeUnknown) || errors.Is(wireErr, ErrPeerUnavailable)) {
+		if !idempotent && (errors.Is(wireErr, engine.ErrMutationOutcomeUnknown) || errors.Is(wireErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(wireErr, ErrPeerUnavailable)) {
 			retryable = false
 		}
 		if !retryable {
