@@ -132,10 +132,10 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 		cfg.CorrelatedAZBrownoutThreshold = 2
 	}
 	if cfg.PrimaryRebalanceSettle <= 0 {
-		cfg.PrimaryRebalanceSettle = 30 * time.Second
+		cfg.PrimaryRebalanceSettle = 10 * time.Second
 	}
 	if cfg.PrimaryRebalanceInterval <= 0 {
-		cfg.PrimaryRebalanceInterval = 15 * time.Second
+		cfg.PrimaryRebalanceInterval = 3 * time.Second
 	}
 	return cfg
 }
@@ -184,7 +184,7 @@ type Controller struct {
 	shrinkHistory             map[string][]time.Duration
 	lastShrinkAt              map[shardNodeKey]time.Duration
 	nodeDeadSince             map[string]time.Duration
-	kindHealthySince          map[ShardKind]time.Duration
+	shardHealthySince         map[uint32]termTimer
 	lastRebalanceAt           time.Duration
 	hasRebalanced             bool
 	lastRebalanceShardID      uint32
@@ -213,7 +213,7 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		shrinkHistory:         map[string][]time.Duration{},
 		lastShrinkAt:          map[shardNodeKey]time.Duration{},
 		nodeDeadSince:         map[string]time.Duration{},
-		kindHealthySince:      map[ShardKind]time.Duration{},
+		shardHealthySince:     map[uint32]termTimer{},
 	}
 }
 
@@ -1919,7 +1919,7 @@ func (c *Controller) pickHealthyFollowerForTransfer(
 
 func (c *Controller) clearRebalanceHealth() {
 	c.mu.Lock()
-	clear(c.kindHealthySince)
+	clear(c.shardHealthySince)
 	c.lastRebalanceShardID = 0
 	c.lastRebalanceTargetTerm = 0
 	c.mu.Unlock()
@@ -2091,10 +2091,45 @@ func (c *Controller) pickMultiHopRebalanceMove(
 	return best
 }
 
-// rebalancePrimaries paces voluntary fenced primary transfers when a shard-kind
-// pool is fully healthy and settled (all shards at full RF InSync, no moves or
-// degradation) and primary counts are skewed by at least 2 across eligible
-// peers. At most one transfer is attempted per PrimaryRebalanceInterval.
+func (c *Controller) isShardHealthyForRebalanceLocked(
+	t *Table,
+	sh ShardRow,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) bool {
+	if sh.Primary == "" ||
+		sh.MinCommittedTerm < sh.Term ||
+		len(sh.Replicas) != t.RF ||
+		len(sh.InSync) < t.RF ||
+		!c.isNodeLive(t, reports, sh.Primary, nowMono) ||
+		!t.IsPrimaryBootCurrent(sh.ShardID) ||
+		!c.reportBootMatches(t, reports, sh.Primary) {
+		return false
+	}
+	pNode, exists := t.Nodes[sh.Primary]
+	if !exists || pNode.Degraded || pNode.Drain || pNode.Removed {
+		return false
+	}
+	if _, ok := c.slowPrimarySince[sh.ShardID]; ok {
+		return false
+	}
+	if _, ok := c.initPrimarySince[sh.ShardID]; ok {
+		return false
+	}
+	if _, ok := c.unhealthyPrimarySince[sh.ShardID]; ok {
+		return false
+	}
+	return true
+}
+
+// rebalancePrimaries paces voluntary fenced primary transfers for healthy,
+// settled shards when primary counts within a shard-kind pool are skewed by at
+// least 2 across eligible peers. Health and settle timers are tracked per shard
+// so a transient wobble or catch-up on one unrelated shard cannot starve
+// rebalancing of completely healthy shards. At most one transfer is attempted
+// per PrimaryRebalanceInterval, and if the rebalancer's own last transferred
+// shard stalls confirming its term barrier past the confirm grace window, that
+// shard kind's settle timers reset for a full PrimaryRebalanceSettle backoff.
 func (c *Controller) rebalancePrimaries(
 	ctx context.Context,
 	t *Table,
@@ -2134,88 +2169,98 @@ func (c *Controller) rebalancePrimaries(
 	c.mu.Lock()
 	canTransferNow := !c.rebalanceInFlight && (!c.hasRebalanced || nowMono-c.lastRebalanceAt >= c.cfg.PrimaryRebalanceInterval)
 
+	// Gate the next transfer on the rebalancer's own previously transferred
+	// shard confirming its term barrier. If it confirms within
+	// rebalanceConfirmGrace, other healthy shards retain their settle timers so
+	// subsequent transfers pace at PrimaryRebalanceInterval; if it stalls past
+	// rebalanceConfirmGrace, reset settle timers for its shard kind.
+	pendingConfirm := false
+	var (
+		stalledKind    ShardKind
+		hasStalledKind bool
+	)
+	if !c.rebalanceInFlight && c.hasRebalanced && c.lastRebalanceShardID != 0 {
+		if sh, exists := t.Shards[c.lastRebalanceShardID]; exists && sh.Term == c.lastRebalanceTargetTerm {
+			unconfirmed := sh.MinCommittedTerm < sh.Term
+			if !unconfirmed {
+				_, inInit := c.initPrimarySince[sh.ShardID]
+				_, inUnhealthy := c.unhealthyPrimarySince[sh.ShardID]
+				unconfirmed = inInit || inUnhealthy
+			}
+			if unconfirmed {
+				pendingConfirm = true
+				if nowMono-c.lastRebalanceAt >= rebalanceConfirmGrace {
+					stalledKind = sh.Kind
+					hasStalledKind = true
+				}
+			} else {
+				c.lastRebalanceShardID = 0
+				c.lastRebalanceTargetTerm = 0
+			}
+		} else {
+			c.lastRebalanceShardID = 0
+			c.lastRebalanceTargetTerm = 0
+		}
+	}
+
 	for _, kind := range [3]ShardKind{ShardKindRun, ShardKindIdem, ShardKindKV} {
 		shards := byKind[kind]
 		if len(shards) < 2 {
-			delete(c.kindHealthySince, kind)
+			for _, sh := range shards {
+				delete(c.shardHealthySince, sh.ShardID)
+			}
 			continue
 		}
-		allHealthy := true
-		pendingConfirm := false
+		if hasStalledKind && kind == stalledKind {
+			for _, sh := range shards {
+				delete(c.shardHealthySince, sh.ShardID)
+			}
+			continue
+		}
+
+		settledShards := make([]ShardRow, 0, len(shards))
 		for _, sh := range shards {
-			// Allow the single shard just transferred by the rebalancer a brief
-			// grace window to confirm its new term barrier without resetting the
-			// pool-wide settle timer back to PrimaryRebalanceSettle.
-			inConfirmGrace := (c.hasRebalanced &&
-				c.lastRebalanceShardID == sh.ShardID &&
-				c.lastRebalanceTargetTerm == sh.Term &&
-				nowMono-c.lastRebalanceAt < rebalanceConfirmGrace) ||
-				(c.rebalanceInFlight &&
-					c.rebalanceInFlightShardID == sh.ShardID &&
-					sh.Term > c.rebalanceInFlightFromTerm)
-			if sh.MinCommittedTerm < sh.Term {
-				if !inConfirmGrace {
-					allHealthy = false
-					break
-				}
-				pendingConfirm = true
+			if !c.isShardHealthyForRebalanceLocked(t, sh, reports, nowMono) {
+				delete(c.shardHealthySince, sh.ShardID)
+				continue
 			}
-			if sh.Primary == "" ||
-				len(sh.Replicas) != t.RF || len(sh.InSync) < t.RF ||
-				!c.isNodeLive(t, reports, sh.Primary, nowMono) {
-				allHealthy = false
-				break
+			entry, ok := c.shardHealthySince[sh.ShardID]
+			if !ok || entry.term != sh.Term {
+				c.shardHealthySince[sh.ShardID] = termTimer{term: sh.Term, since: nowMono}
+				continue
 			}
-			pNode, exists := t.Nodes[sh.Primary]
-			if !exists || pNode.Degraded || pNode.Drain || pNode.Removed {
-				allHealthy = false
-				break
-			}
-			if _, ok := c.slowPrimarySince[sh.ShardID]; ok {
-				allHealthy = false
-				break
-			}
-			if !inConfirmGrace {
-				if _, ok := c.initPrimarySince[sh.ShardID]; ok {
-					allHealthy = false
-					break
-				}
-				if _, ok := c.unhealthyPrimarySince[sh.ShardID]; ok {
-					allHealthy = false
-					break
-				}
+			if nowMono-entry.since >= c.cfg.PrimaryRebalanceSettle {
+				settledShards = append(settledShards, sh)
 			}
 		}
-		if !allHealthy {
-			delete(c.kindHealthySince, kind)
-			continue
-		}
-		since, ok := c.kindHealthySince[kind]
-		if !ok {
-			c.kindHealthySince[kind] = nowMono
-			continue
-		}
-		if pendingConfirm || !canTransferNow || nowMono-since < c.cfg.PrimaryRebalanceSettle {
+
+		if pendingConfirm || !canTransferNow || len(settledShards) == 0 {
 			continue
 		}
 
 		// Track eligible target nodes explicitly and count primaries per node
-		// for this ShardKind.
+		// across all shards of this ShardKind so unhealthy shards still count
+		// toward their primary's load.
 		eligible := make(map[string]bool, len(t.Nodes))
 		primaryCounts := make(map[string]int, len(t.Nodes))
 		for id, n := range t.Nodes {
-			if !n.Removed && !n.Drain && !n.Degraded && n.ShardKinds.Accepts(kind) {
+			if !n.Removed && !n.Drain && !n.Degraded &&
+				n.ShardKinds.Accepts(kind) &&
+				c.isNodeLive(t, reports, id, nowMono) &&
+				c.reportBootMatches(t, reports, id) {
 				eligible[id] = true
 				primaryCounts[id] = 0
 			}
 		}
 		for _, sh := range shards {
-			primaryCounts[sh.Primary]++
+			if sh.Primary != "" {
+				primaryCounts[sh.Primary]++
+			}
 		}
 
 		// Priority 1: Pick the single direct 1-hop transfer maximizing
-		// (fromCount - toCount) >= 2.
-		for _, sh := range shards {
+		// (fromCount - toCount) >= 2 among healthy, settled shards.
+		for _, sh := range settledShards {
 			fromC := primaryCounts[sh.Primary]
 			for _, candidate := range sh.InSync {
 				if !eligible[candidate] {
@@ -2246,10 +2291,10 @@ func (c *Controller) rebalancePrimaries(
 		}
 
 		// Priority 2: If no direct 1-hop move has been found across settled
-		// kinds so far, evaluate shortest multi-hop augmenting paths for this
-		// kind (e.g. 7/6/5 -> 6/6/6 at RF=2).
+		// kinds so far, evaluate shortest multi-hop augmenting paths over
+		// healthy, settled shards for this kind (e.g. 7/6/5 -> 6/6/6 at RF=2).
 		if chosenTo == "" {
-			multiHop = c.pickMultiHopRebalanceMove(t, shards, eligible, primaryCounts, reports, nowMono, multiHop)
+			multiHop = c.pickMultiHopRebalanceMove(t, settledShards, eligible, primaryCounts, reports, nowMono, multiHop)
 		}
 	}
 
@@ -2293,6 +2338,7 @@ func (c *Controller) rebalancePrimaries(
 			if err == nil {
 				c.lastRebalanceShardID = chosenShard.ShardID
 				c.lastRebalanceTargetTerm = targetTerm
+				delete(c.shardHealthySince, chosenShard.ShardID)
 				delete(c.slowPrimarySince, chosenShard.ShardID)
 				delete(c.initPrimarySince, chosenShard.ShardID)
 				delete(c.unhealthyPrimarySince, chosenShard.ShardID)
@@ -2341,6 +2387,7 @@ func (c *Controller) rebalancePrimaries(
 	if err == nil {
 		c.lastRebalanceShardID = chosenShard.ShardID
 		c.lastRebalanceTargetTerm = targetTerm
+		delete(c.shardHealthySince, chosenShard.ShardID)
 		delete(c.slowPrimarySince, chosenShard.ShardID)
 		delete(c.initPrimarySince, chosenShard.ShardID)
 		delete(c.unhealthyPrimarySince, chosenShard.ShardID)
@@ -2389,6 +2436,11 @@ func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
 	for sid := range c.wipedPrimaryLogAt {
 		if _, ok := t.Shards[sid]; !ok {
 			delete(c.wipedPrimaryLogAt, sid)
+		}
+	}
+	for sid, entry := range c.shardHealthySince {
+		if shard, ok := t.Shards[sid]; !ok || shard.Term != entry.term {
+			delete(c.shardHealthySince, sid)
 		}
 	}
 	for k, entry := range c.slowFollowerSince {
