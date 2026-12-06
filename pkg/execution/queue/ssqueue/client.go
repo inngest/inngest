@@ -86,8 +86,8 @@ type QueueClient interface {
 	Enqueue(ctx context.Context, req EnqueueReq) (stqueue.EnqueueResp, error)
 	ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWorkResp, error)
 	ClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq) (stqueue.ClaimBatchResp, error)
-	ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) error
-	ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) error
+	ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
+	ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error)
 	AckLease(ctx context.Context, req stqueue.AckLeaseReq) error
 	CommitLease(ctx context.Context, req stqueue.CommitLeaseReq) ([]stqueue.EnqueueResp, error)
 	UnclaimAndPark(ctx context.Context, req stqueue.UnclaimAndParkReq) error
@@ -99,22 +99,22 @@ type QueueClient interface {
 	ParkBucket(ctx context.Context, req stqueue.ParkBucketReq) error
 	WakeGroup(ctx context.Context, req stqueue.WakeGroupReq) error
 	Scavenge(ctx context.Context, req stqueue.ScavengeReq) (stqueue.ScavengeResp, error)
-	ItemsByGroup(ctx context.Context, groupID [16]byte) (stqueue.ItemsByGroupResp, error)
-	Stats() stqueue.QueueStats
-	GroupSketches(groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool)
-	TelemetrySnapshot(nowMS int64, opts stqueue.TopKOptions) stqueue.TopKSnapshot
-	ClientDeathStats() stqueue.ClientDeathSnapshot
-	InspectBucket(ptr stqueue.PointerKey) (stqueue.BucketInspection, bool)
-	InspectItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.ItemInspection, error)
+	ItemsByGroup(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error)
+	Stats(ctx context.Context) (stqueue.QueueStats, error)
+	GroupSketches(ctx context.Context, groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool, error)
+	TelemetrySnapshot(ctx context.Context, nowMS int64, opts stqueue.TopKOptions) (stqueue.TopKSnapshot, error)
+	ClientDeathStats(ctx context.Context) (stqueue.ClientDeathSnapshot, error)
+	InspectBucket(ctx context.Context, ptr stqueue.PointerKey) (stqueue.BucketInspection, bool, error)
+	InspectItem(ctx context.Context, req stqueue.InspectItemReq) (stqueue.ItemInspection, error)
 	SetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error
 	PauseScope(ctx context.Context, req stqueue.PauseScopeReq) error
 	UnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) error
-	IsScopePaused(level uint8, scopeID [16]byte) bool
-	GetItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.StoredItem, error)
-	PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) ([]stqueue.StoredItem, error)
-	ScopeStats(scope stqueue.ScopePath, level uint8) stqueue.ScopeStatsResp
-	ListPointers(scope stqueue.ScopePath, level uint8) []stqueue.PointerSummary
-	ReadyPointers() []stqueue.ReadyEvent
+	IsScopePaused(ctx context.Context, level uint8, scopeID [16]byte) (bool, error)
+	GetItem(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error)
+	PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error)
+	ScopeStats(ctx context.Context, scope stqueue.ScopePath, level uint8) (stqueue.ScopeStatsResp, error)
+	ListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error)
+	ReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error)
 	MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error
 	Close() error
 }

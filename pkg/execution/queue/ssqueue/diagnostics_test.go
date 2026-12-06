@@ -144,7 +144,7 @@ func TestDiagnostics_NoisyNeighborAcmeFlow(t *testing.T) {
 	require.NoError(t, err)
 
 	// Resolve whalePtr from one of acme's stored items.
-	acmeStored, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(acmeJobs[1].ID))
+	acmeStored, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(acmeJobs[1].ID)})
 	require.NoError(t, err)
 	whalePtr := acmeStored.Pointer
 	require.Equal(t, whaleBucketIdx, whalePtr.KeyHash)
@@ -290,7 +290,8 @@ func TestDiagnostics_NoisyNeighborAcmeFlow(t *testing.T) {
 	require.Equal(t, whalePtr, peeked.Pointer)
 	require.Len(t, peeked.Items, 10)
 	// Verify no items were consumed by PeekBucket.
-	afterPeekStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	afterPeekStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
 	require.Equal(t, overview.ScopeStats.ReadyCount+overview.ScopeStats.FutureCount+overview.ScopeStats.ColdCount,
 		afterPeekStats.ReadyCount+afterPeekStats.FutureCount+afterPeekStats.ColdCount)
 
@@ -386,7 +387,7 @@ func TestDiagnostics_WaitReasons_PausedParkedFutureRunning(t *testing.T) {
 		makeKeyedQueueItem(acctID, envID, appID, fnParked, ulid.Make(), "job-parked", "k-parked"),
 		now, queue.EnqueueOpts{})
 	require.NoError(t, err)
-	parkedStored, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(parkedJob.ID))
+	parkedStored, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(parkedJob.ID)})
 	require.NoError(t, err)
 	require.NoError(t, shard.Client().ParkBucket(ctx, stqueue.ParkBucketReq{
 		Pointer:  parkedStored.Pointer,
@@ -483,7 +484,7 @@ func TestDiagnostics_OverviewScopeValidationLimitsAndWaitReasons(t *testing.T) {
 	require.ErrorIs(t, err, stqueue.ErrInvalidArg)
 
 	// 3. Negative SampleLimit / Limit MUST fail with ErrInvalidArg; > AbsoluteQueuePeekMax is capped cleanly.
-	activeStored, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(jobs[0].ID))
+	activeStored, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(jobs[0].ID)})
 	require.NoError(t, err)
 	sharedPtr := activeStored.Pointer
 
@@ -582,7 +583,7 @@ func TestDiagnostics_OverviewScopeValidationLimitsAndWaitReasons(t *testing.T) {
 		makeKeyedQueueItem(acctID, envID, appID, fnCold, ulid.Make(), "cold-wheel-diag-1", "k-cold"),
 		farFuture, queue.EnqueueOpts{})
 	require.NoError(t, err)
-	coldStored, err := coldShard.Client().GetItem(ctx, ssqueue.ItemIDHash(coldQI.ID))
+	coldStored, err := coldShard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(coldQI.ID)})
 	require.NoError(t, err)
 
 	coldBucket, err := coldShard.InspectBucket(ctx, ssqueue.InspectBucketReq{Pointer: &coldStored.Pointer, NowMS: clk.NowMS()})

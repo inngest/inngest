@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 )
@@ -816,5 +817,568 @@ func TestQueueCodecWireErrors(t *testing.T) {
 				t.Fatalf("isRetryableClientError(%v) = true, want false", nonRetryableErr)
 			}
 		}
+	})
+}
+
+func assertCodecRoundTrip[T any](
+	t *testing.T,
+	name string,
+	in T,
+	encode func(T) ([]byte, error),
+	decode func([]byte) (T, error),
+) {
+	t.Helper()
+	b, err := encode(in)
+	if err != nil {
+		t.Fatalf("%s: encode: %v", name, err)
+	}
+	got, err := decode(b)
+	if err != nil {
+		t.Fatalf("%s: decode: %v", name, err)
+	}
+	if !reflect.DeepEqual(got, in) {
+		t.Fatalf("%s: round-trip mismatch:\ngot:  %+v\nwant: %+v", name, got, in)
+	}
+	assertTruncatedAndTrailing(t, name, b, decode)
+}
+
+func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
+	hdr := ClientHeader{ShardID: 19, Epoch: 8, TableVersion: 41}
+	ptr1 := testQueuePointer(11)
+	ptr2 := testQueuePointer(22)
+	gid1 := testBytes16(0x11)
+	gid2 := testBytes16(0x22)
+	scope1 := testBytes16(0x44)
+	itemHash1 := stqueue.HashItemID([]byte("ext-item-1"))
+	itemHash2 := stqueue.HashItemID([]byte("ext-item-2"))
+	sampleWireErr := EncodeWireError(fmt.Errorf("detail: %w", stqueue.ErrNotFound))
+
+	sampleTopKeys := []stqueue.TopKeyEntry{
+		{KeyHash: 0x1234, KeySample: []byte("k-1"), Count: 99, Error: 2},
+		{KeyHash: 0x5678, KeySample: nil, Count: 42, Error: 0},
+	}
+	sampleBucketRanking := stqueue.BucketRankingEntry{
+		Pointer:        ptr1,
+		Depth:          120,
+		HotCount:       40,
+		L0Count:        30,
+		ColdCount:      50,
+		InProgCount:    4,
+		Parked:         true,
+		ParkWakeAtMS:   1766000015000,
+		NextAtMS:       1766000001000,
+		EstCardinality: 312.5,
+		TopKeys:        sampleTopKeys,
+		TotalObserved:  9001,
+		MeanExecTimeMS: 125.75,
+		CompletionRate: 32.5,
+		EstBurndownSec: 3.69,
+		BurndownKnown:  true,
+		BurndownSource: "bucket_rate",
+	}
+	sampleBucketInsp := stqueue.BucketInspection{
+		BucketRankingEntry: sampleBucketRanking,
+		Priority:           200,
+		Paused:             true,
+	}
+	sampleStoredItem := stqueue.StoredItem{
+		Pointer:             ptr1,
+		ItemID:              []byte("stored-item-1"),
+		ItemIDHash:          itemHash1,
+		GroupID:             gid1,
+		AtMS:                1766000002000,
+		EnqueueLSN:          555,
+		Flags:               0x0013,
+		ConstraintKeys:      []byte("ck-stored"),
+		Payload:             []byte("payload-stored"),
+		Attempt:             3,
+		ScavengeCount:       1,
+		ProvisionalExpiries: 2,
+		InProgress:          true,
+		LeaseToken:          (uint64(19) << 44) | 77,
+		LeaseExpiresAtMS:    1766000032000,
+		ClientID:            "worker-ext",
+		Provisional:         false,
+		Location:            stqueue.ItemLocInProg,
+	}
+
+	t.Run("CommitLease", func(t *testing.T) {
+		assertCodecRoundTrip(t, "CommitLeaseReq", QueueCommitLeaseReq{
+			Header: hdr,
+			Req: stqueue.CommitLeaseReq{
+				Ack: stqueue.AckLeaseReq{
+					ItemIDHash:       itemHash1,
+					LeaseToken:       (uint64(19) << 44) | 1,
+					ClientID:         "worker-c",
+					IdempotencyTTLMS: 30_000,
+				},
+				Next: []stqueue.EnqueueReq{
+					{
+						Pointer:            ptr1,
+						ItemID:             []byte("follow-1"),
+						GroupID:            gid1,
+						AtMS:               1766000003000,
+						Flags:              7,
+						Attempt:            1,
+						PointerFlags:       stqueue.PointerFlagSequential,
+						Sequential:         true,
+						ConstraintKeys:     []byte("ck-f1"),
+						Payload:            []byte("p-f1"),
+						RawKeyHash:         0xabcdef,
+						KeySample:          []byte("ks-1"),
+						PriorityHint:       150,
+						PriorityVersion:    12,
+						PriorityScopeLevel: stqueue.ScopeLevelL4,
+					},
+				},
+			},
+		}, EncodeQueueCommitLeaseReq, DecodeQueueCommitLeaseReq)
+
+		assertCodecRoundTrip(t, "CommitLeaseReq/empty_next", QueueCommitLeaseReq{
+			Header: hdr,
+			Req: stqueue.CommitLeaseReq{
+				Ack: stqueue.AckLeaseReq{ItemIDHash: itemHash1, LeaseToken: (uint64(19) << 44) | 2},
+			},
+		}, EncodeQueueCommitLeaseReq, DecodeQueueCommitLeaseReq)
+
+		assertCodecRoundTrip(t, "CommitLeaseResp/ok", QueueCommitLeaseResp{
+			Results: []stqueue.EnqueueResp{
+				{LSN: 1001, ItemIDHash: itemHash1, ExistingGroupID: gid1},
+				{LSN: 1001, ItemIDHash: itemHash2, ExistingGroupID: gid2},
+			},
+		}, EncodeQueueCommitLeaseResp, DecodeQueueCommitLeaseResp)
+		assertCodecRoundTrip(t, "CommitLeaseResp/err", QueueCommitLeaseResp{Err: sampleWireErr}, EncodeQueueCommitLeaseResp, DecodeQueueCommitLeaseResp)
+	})
+
+	t.Run("CancelItem", func(t *testing.T) {
+		assertCodecRoundTrip(t, "CancelItemReq", QueueCancelItemReq{
+			Header: hdr,
+			Req:    stqueue.CancelItemReq{Pointer: ptr1, ItemIDHash: itemHash1, GroupID: gid1},
+		}, EncodeQueueCancelItemReq, DecodeQueueCancelItemReq)
+		assertCodecRoundTrip(t, "CancelItemResp/ok", QueueCancelItemResp{}, EncodeQueueCancelItemResp, DecodeQueueCancelItemResp)
+		assertCodecRoundTrip(t, "CancelItemResp/err", QueueCancelItemResp{Err: sampleWireErr}, EncodeQueueCancelItemResp, DecodeQueueCancelItemResp)
+	})
+
+	t.Run("CancelPointer", func(t *testing.T) {
+		assertCodecRoundTrip(t, "CancelPointerReq", QueueCancelPointerReq{Header: hdr, Pointer: ptr1}, EncodeQueueCancelPointerReq, DecodeQueueCancelPointerReq)
+		assertCodecRoundTrip(t, "CancelPointerResp/ok", QueueCancelPointerResp{}, EncodeQueueCancelPointerResp, DecodeQueueCancelPointerResp)
+		assertCodecRoundTrip(t, "CancelPointerResp/err", QueueCancelPointerResp{Err: sampleWireErr}, EncodeQueueCancelPointerResp, DecodeQueueCancelPointerResp)
+	})
+
+	t.Run("CancelGroup", func(t *testing.T) {
+		assertCodecRoundTrip(t, "CancelGroupReq", QueueCancelGroupReq{
+			Header: hdr,
+			Req:    stqueue.CancelGroupReq{GroupID: gid1, GroupScope: scope1},
+		}, EncodeQueueCancelGroupReq, DecodeQueueCancelGroupReq)
+		assertCodecRoundTrip(t, "CancelGroupResp/ok", QueueCancelGroupResp{}, EncodeQueueCancelGroupResp, DecodeQueueCancelGroupResp)
+		assertCodecRoundTrip(t, "CancelGroupResp/err", QueueCancelGroupResp{Err: sampleWireErr}, EncodeQueueCancelGroupResp, DecodeQueueCancelGroupResp)
+	})
+
+	t.Run("BulkCancel", func(t *testing.T) {
+		assertCodecRoundTrip(t, "BulkCancelReq", QueueBulkCancelReq{
+			Header: hdr,
+			Req:    stqueue.BulkCancelReq{GroupScope: scope1, StartMS: 1000, EndMS: 9000},
+		}, EncodeQueueBulkCancelReq, DecodeQueueBulkCancelReq)
+		assertCodecRoundTrip(t, "BulkCancelResp/ok", QueueBulkCancelResp{}, EncodeQueueBulkCancelResp, DecodeQueueBulkCancelResp)
+		assertCodecRoundTrip(t, "BulkCancelResp/err", QueueBulkCancelResp{Err: sampleWireErr}, EncodeQueueBulkCancelResp, DecodeQueueBulkCancelResp)
+	})
+
+	t.Run("ParkBucket", func(t *testing.T) {
+		assertCodecRoundTrip(t, "ParkBucketReq", QueueParkBucketReq{
+			Header: hdr,
+			Req:    stqueue.ParkBucketReq{Pointer: ptr1, WakeAtMS: 1766000010000, TTLMS: 5000},
+		}, EncodeQueueParkBucketReq, DecodeQueueParkBucketReq)
+		assertCodecRoundTrip(t, "ParkBucketResp/ok", QueueParkBucketResp{}, EncodeQueueParkBucketResp, DecodeQueueParkBucketResp)
+		assertCodecRoundTrip(t, "ParkBucketResp/err", QueueParkBucketResp{Err: sampleWireErr}, EncodeQueueParkBucketResp, DecodeQueueParkBucketResp)
+	})
+
+	t.Run("WakeGroup", func(t *testing.T) {
+		assertCodecRoundTrip(t, "WakeGroupReq/with_ptr", QueueWakeGroupReq{
+			Header: hdr,
+			Req:    stqueue.WakeGroupReq{GroupScope: scope1, Pointer: &ptr1},
+		}, EncodeQueueWakeGroupReq, DecodeQueueWakeGroupReq)
+		assertCodecRoundTrip(t, "WakeGroupReq/no_ptr", QueueWakeGroupReq{
+			Header: hdr,
+			Req:    stqueue.WakeGroupReq{GroupScope: scope1},
+		}, EncodeQueueWakeGroupReq, DecodeQueueWakeGroupReq)
+		assertCodecRoundTrip(t, "WakeGroupResp/ok", QueueWakeGroupResp{}, EncodeQueueWakeGroupResp, DecodeQueueWakeGroupResp)
+		assertCodecRoundTrip(t, "WakeGroupResp/err", QueueWakeGroupResp{Err: sampleWireErr}, EncodeQueueWakeGroupResp, DecodeQueueWakeGroupResp)
+	})
+
+	t.Run("Scavenge", func(t *testing.T) {
+		assertCodecRoundTrip(t, "ScavengeReq", QueueScavengeReq{
+			Header: hdr,
+			Req:    stqueue.ScavengeReq{MaxItems: 250, RequeueDelayMS: 1500},
+		}, EncodeQueueScavengeReq, DecodeQueueScavengeReq)
+		assertCodecRoundTrip(t, "ScavengeResp/ok", QueueScavengeResp{
+			Resp: stqueue.ScavengeResp{
+				Requeued:            10,
+				ProvisionalRequeued: 4,
+				ConfirmedRequeued:   6,
+				DroppedCanceled:     2,
+				ScavengeDropped:     1,
+			},
+		}, EncodeQueueScavengeResp, DecodeQueueScavengeResp)
+		assertCodecRoundTrip(t, "ScavengeResp/err", QueueScavengeResp{Err: sampleWireErr}, EncodeQueueScavengeResp, DecodeQueueScavengeResp)
+	})
+
+	t.Run("ItemsByGroup", func(t *testing.T) {
+		assertCodecRoundTrip(t, "ItemsByGroupReq", QueueItemsByGroupReq{
+			Header: hdr,
+			Req:    stqueue.ItemsByGroupReq{GroupID: gid1, GroupScope: scope1},
+		}, EncodeQueueItemsByGroupReq, DecodeQueueItemsByGroupReq)
+		assertCodecRoundTrip(t, "ItemsByGroupResp/ok", QueueItemsByGroupResp{
+			GroupID:   gid1,
+			Truncated: true,
+			Items: []stqueue.GroupJobSummary{
+				{
+					ItemIDHash:  itemHash1,
+					PointerHash: ptr1.PointerHash(),
+					Pointer:     ptr1,
+					AtMS:        1766000001000,
+					EnqueueLSN:  42,
+					InProg:      true,
+					InL0:        false,
+					InCold:      true,
+					ColdLoc: coldqueue.ColdLocHint{
+						BlockID:    7,
+						BlockEpoch: 99,
+						SlotOrPage: 12,
+						BlockType:  coldqueue.BlockType(1),
+						Valid:      true,
+					},
+				},
+			},
+		}, EncodeQueueItemsByGroupResp, DecodeQueueItemsByGroupResp)
+		assertCodecRoundTrip(t, "ItemsByGroupResp/err", QueueItemsByGroupResp{Err: sampleWireErr}, EncodeQueueItemsByGroupResp, DecodeQueueItemsByGroupResp)
+	})
+
+	t.Run("Stats", func(t *testing.T) {
+		assertCodecRoundTrip(t, "StatsReq", QueueStatsReq{Header: hdr}, EncodeQueueStatsReq, DecodeQueueStatsReq)
+		assertCodecRoundTrip(t, "StatsResp/ok", QueueStatsResp{
+			Stats: stqueue.QueueStats{
+				BacklogSize:        100,
+				InProgCount:        5,
+				ReadyPointerCount:  12,
+				ParkedPointerCount: 3,
+				HotItemCount:       60,
+				L0ItemCount:        20,
+				ColdItemCount:      20,
+				AllocatedHotChunks: 10,
+				AllocatedHotBytes:  40960,
+				AdaptiveKHot:       64,
+				OverlayBytes:       8192,
+				CommittedLSN:       900,
+				PersistedCommitLSN: 880,
+				AppliedLSN:         900,
+				CheckpointLSN:      850,
+				CanceledGroups:     4,
+				CanceledItems:      11,
+				CanceledPointers:   2,
+				BulkCancelRules:    1,
+				ScavengeDropped:    7,
+			},
+		}, EncodeQueueStatsResp, DecodeQueueStatsResp)
+		assertCodecRoundTrip(t, "StatsResp/err", QueueStatsResp{Err: sampleWireErr}, EncodeQueueStatsResp, DecodeQueueStatsResp)
+	})
+
+	t.Run("GroupSketches", func(t *testing.T) {
+		assertCodecRoundTrip(t, "GroupSketchesReq", QueueGroupSketchesReq{Header: hdr, GroupScope: scope1}, EncodeQueueGroupSketchesReq, DecodeQueueGroupSketchesReq)
+		var snap stqueue.GroupSketchesSnapshot
+		snap.GroupScope = scope1
+		snap.HLLCur[0] = 5
+		snap.HLLCur[stqueue.HLLRegisters-1] = 11
+		snap.HLLPrev[7] = 3
+		snap.EstimatedUniqueKeys = 456.25
+		snap.TopKeys = sampleTopKeys
+		snap.TotalObserved = 12345
+		snap.DepthHistogram[2] = 9
+		snap.BacklogSize = 77
+		assertCodecRoundTrip(t, "GroupSketchesResp/found", QueueGroupSketchesResp{Found: true, Snapshot: snap}, EncodeQueueGroupSketchesResp, DecodeQueueGroupSketchesResp)
+		assertCodecRoundTrip(t, "GroupSketchesResp/not_found", QueueGroupSketchesResp{Found: false}, EncodeQueueGroupSketchesResp, DecodeQueueGroupSketchesResp)
+		assertCodecRoundTrip(t, "GroupSketchesResp/err", QueueGroupSketchesResp{Err: sampleWireErr}, EncodeQueueGroupSketchesResp, DecodeQueueGroupSketchesResp)
+	})
+
+	t.Run("TelemetrySnapshot", func(t *testing.T) {
+		acct := testBytes16(0xA1)
+		sc := ptr1.Scope
+		assertCodecRoundTrip(t, "TelemetrySnapshotReq/filtered", QueueTelemetrySnapshotReq{
+			Header: hdr,
+			NowMS:  1766000009000,
+			Opts: stqueue.TopKOptions{
+				TopN:          25,
+				FilterAccount: &acct,
+				FilterScope:   &sc,
+				FilterLevel:   stqueue.ScopeLevelL3,
+			},
+		}, EncodeQueueTelemetrySnapshotReq, DecodeQueueTelemetrySnapshotReq)
+		assertCodecRoundTrip(t, "TelemetrySnapshotReq/default", QueueTelemetrySnapshotReq{
+			Header: hdr,
+			NowMS:  1766000009000,
+		}, EncodeQueueTelemetrySnapshotReq, DecodeQueueTelemetrySnapshotReq)
+
+		var tSnap stqueue.TopKSnapshot
+		tSnap.WindowSeconds = 300.5
+		tSnap.HLLRegs[10] = 7
+		tSnap.RollingUniqueKeys = 888
+		tSnap.BacklogSize = 50
+		tSnap.InProgCount = 6
+		tSnap.TotalWIP = 56
+		tSnap.BucketDepthBins[1] = 12
+		tSnap.KeysPerFunctionBins[2] = 4
+		tSnap.MaxFunctionKeys = 99
+		tSnap.SystemLatencyBinsMS[3] = 15
+		tSnap.SojournLatencyBinsMS[4] = 16
+		tSnap.ExecDurationBinsMS[5] = 17
+		tSnap.TopAccounts = []stqueue.AccountTrafficEntry{{
+			AccountID: acct, Enqueues: 10, Claims: 9, Acks: 8, Scavenges: 1, Parks: 2,
+			EstOps: 30, EstOpsError: 1, Samples: 15,
+			EstEnqueueRPS: 1.5, EstClaimRPS: 1.4, EstAckRPS: 1.3, EstScavengeRPS: 0.1, EstParkRPS: 0.2,
+		}}
+		tSnap.TopEnvs = []stqueue.EnvTrafficEntry{{
+			AccountID: acct, EnvID: testBytes16(0xB2), Enqueues: 5, Claims: 4, Acks: 3, Scavenges: 0, Parks: 1,
+			EstOps: 13, EstOpsError: 0, Samples: 6,
+			EstEnqueueRPS: 0.5, EstClaimRPS: 0.4, EstAckRPS: 0.3, EstScavengeRPS: 0, EstParkRPS: 0.1,
+		}}
+		tSnap.TopFunctions = []stqueue.FunctionTrafficEntry{{
+			Scope: sc, Enqueues: 8, Claims: 7, Acks: 6, Scavenges: 1, Parks: 0,
+			EstOps: 22, EstOpsError: 2, Samples: 9,
+			EstEnqueueRPS: 0.8, EstClaimRPS: 0.7, EstAckRPS: 0.6, EstScavengeRPS: 0.1, EstParkRPS: 0,
+		}}
+		tSnap.TopHotKeys = []stqueue.HotKeyEntry{{
+			Pointer: ptr1, Enqueues: 20, Claims: 18, Acks: 17, Scavenges: 1, Parks: 3,
+			EstOps: 59, EstOpsError: 3, Samples: 21,
+			EstEnqueueRPS: 2.0, EstClaimRPS: 1.8, EstAckRPS: 1.7, EstScavengeRPS: 0.1, EstParkRPS: 0.3,
+		}}
+		tSnap.TopDeadClients = []stqueue.ClientTrafficEntry{{
+			ClientID: "dead-worker-1", ConfirmedDeaths: 4, ProvisionalDeaths: 2, StaleTokenRejects: 5,
+			EstOps: 11, EstOpsError: 1, Samples: 7, EstDeathRPS: 0.02, EstZombieRPS: 0.015,
+		}}
+		tSnap.TopBucketsByDepth = []stqueue.BucketRankingEntry{sampleBucketRanking}
+		tSnap.TopBucketsByCardinality = []stqueue.BucketRankingEntry{sampleBucketRanking}
+		tSnap.TopBucketsByBurndown = []stqueue.BucketRankingEntry{sampleBucketRanking}
+		sampleLL := stqueue.LittlesLawMetrics{
+			Scope: sc, BacklogSize: 30, InProgCount: 5, TotalWIP: 35,
+			EnqueueCount: 100, ClaimCount: 95, AckCount: 90, ScavengeCount: 2,
+			SumSystemWaitMS: 500, SumSojournWaitMS: 900, SumQueueWaitMS: 1200, SumExecTimeMS: 4500,
+			ArrivalRate: 10.0, DispatchRate: 9.5, CompletionRate: 9.0, ScavengeRate: 0.2,
+			MeanSystemWaitMS: 5.2, MeanSojournWaitMS: 9.4, MeanQueueWaitMS: 12.6, MeanExecTimeMS: 50.0,
+			ImpliedQueueWaitSec: 3.0, ImpliedWIPTimeSec: 0.55, ImpliedTotalResidenceSec: 3.5,
+			EstDrainSec: 3.33, SaturationRatio: 1.11, LittlesLawDrift: 0.42,
+		}
+		tSnap.EnvLittlesLaw = []stqueue.LittlesLawMetrics{sampleLL}
+		tSnap.FunctionLittlesLaw = []stqueue.LittlesLawMetrics{sampleLL}
+
+		assertCodecRoundTrip(t, "TelemetrySnapshotResp/ok", QueueTelemetrySnapshotResp{Snapshot: tSnap}, EncodeQueueTelemetrySnapshotResp, DecodeQueueTelemetrySnapshotResp)
+		assertCodecRoundTrip(t, "TelemetrySnapshotResp/err", QueueTelemetrySnapshotResp{Err: sampleWireErr}, EncodeQueueTelemetrySnapshotResp, DecodeQueueTelemetrySnapshotResp)
+	})
+
+	t.Run("ClientDeathStats", func(t *testing.T) {
+		assertCodecRoundTrip(t, "ClientDeathStatsReq", QueueClientDeathStatsReq{Header: hdr}, EncodeQueueClientDeathStatsReq, DecodeQueueClientDeathStatsReq)
+		assertCodecRoundTrip(t, "ClientDeathStatsResp/ok", QueueClientDeathStatsResp{
+			Snapshot: stqueue.ClientDeathSnapshot{
+				TopDeadClients:             sampleTopKeys,
+				TopProvisionalDeathClients: sampleTopKeys[:1],
+				TopZombieClients:           sampleTopKeys[1:],
+				Clients: []stqueue.ClientDeathEntry{
+					{
+						ClientID:          "worker-dead",
+						ConfirmedDeaths:   3,
+						ProvisionalDeaths: 2,
+						StaleTokenRejects: 7,
+						ActiveLeases:      1,
+						LastDeathAtMS:     1766000011000,
+					},
+				},
+			},
+		}, EncodeQueueClientDeathStatsResp, DecodeQueueClientDeathStatsResp)
+		assertCodecRoundTrip(t, "ClientDeathStatsResp/err", QueueClientDeathStatsResp{Err: sampleWireErr}, EncodeQueueClientDeathStatsResp, DecodeQueueClientDeathStatsResp)
+	})
+
+	t.Run("InspectBucket", func(t *testing.T) {
+		assertCodecRoundTrip(t, "InspectBucketReq", QueueInspectBucketReq{Header: hdr, Pointer: ptr1}, EncodeQueueInspectBucketReq, DecodeQueueInspectBucketReq)
+		assertCodecRoundTrip(t, "InspectBucketResp/found", QueueInspectBucketResp{Found: true, Inspection: sampleBucketInsp}, EncodeQueueInspectBucketResp, DecodeQueueInspectBucketResp)
+		assertCodecRoundTrip(t, "InspectBucketResp/not_found", QueueInspectBucketResp{Found: false}, EncodeQueueInspectBucketResp, DecodeQueueInspectBucketResp)
+		assertCodecRoundTrip(t, "InspectBucketResp/err", QueueInspectBucketResp{Err: sampleWireErr}, EncodeQueueInspectBucketResp, DecodeQueueInspectBucketResp)
+	})
+
+	t.Run("InspectItem", func(t *testing.T) {
+		assertCodecRoundTrip(t, "InspectItemReq/with_ptr", QueueInspectItemReq{
+			Header: hdr,
+			Req:    stqueue.InspectItemReq{ItemIDHash: itemHash1, Pointer: &ptr1, GroupScope: scope1},
+		}, EncodeQueueInspectItemReq, DecodeQueueInspectItemReq)
+		assertCodecRoundTrip(t, "InspectItemReq/no_ptr", QueueInspectItemReq{
+			Header: hdr,
+			Req:    stqueue.InspectItemReq{ItemIDHash: itemHash1},
+		}, EncodeQueueInspectItemReq, DecodeQueueInspectItemReq)
+		assertCodecRoundTrip(t, "InspectItemResp/ok", QueueInspectItemResp{
+			Inspection: stqueue.ItemInspection{
+				Item:            sampleStoredItem,
+				Bucket:          sampleBucketInsp,
+				Position:        14,
+				PositionExact:   true,
+				ScheduledWaitMS: 2500,
+				EstQueueWaitSec: 1.75,
+				EstStartETASec:  2.5,
+				EstFinishETASec: 2.625,
+				ETAKnown:        true,
+				ETASource:       "bucket_rate",
+			},
+		}, EncodeQueueInspectItemResp, DecodeQueueInspectItemResp)
+		assertCodecRoundTrip(t, "InspectItemResp/err", QueueInspectItemResp{Err: sampleWireErr}, EncodeQueueInspectItemResp, DecodeQueueInspectItemResp)
+	})
+
+	t.Run("SetScopePriority", func(t *testing.T) {
+		assertCodecRoundTrip(t, "SetScopePriorityReq", QueueSetScopePriorityReq{
+			Header: hdr,
+			Req: stqueue.SetScopePriorityReq{
+				Level:    stqueue.ScopeLevelPointer,
+				ScopeID:  scope1,
+				Pointer:  ptr1,
+				Priority: 300,
+				Version:  42,
+				Explicit: true,
+			},
+		}, EncodeQueueSetScopePriorityReq, DecodeQueueSetScopePriorityReq)
+		assertCodecRoundTrip(t, "SetScopePriorityResp/ok", QueueSetScopePriorityResp{}, EncodeQueueSetScopePriorityResp, DecodeQueueSetScopePriorityResp)
+		assertCodecRoundTrip(t, "SetScopePriorityResp/err", QueueSetScopePriorityResp{Err: sampleWireErr}, EncodeQueueSetScopePriorityResp, DecodeQueueSetScopePriorityResp)
+	})
+
+	t.Run("PauseScope_and_UnpauseScope_and_IsScopePaused", func(t *testing.T) {
+		assertCodecRoundTrip(t, "PauseScopeReq", QueuePauseScopeReq{
+			Header: hdr,
+			Req:    stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL1, ScopeID: scope1},
+		}, EncodeQueuePauseScopeReq, DecodeQueuePauseScopeReq)
+		assertCodecRoundTrip(t, "PauseScopeResp/ok", QueuePauseScopeResp{}, EncodeQueuePauseScopeResp, DecodeQueuePauseScopeResp)
+		assertCodecRoundTrip(t, "PauseScopeResp/err", QueuePauseScopeResp{Err: sampleWireErr}, EncodeQueuePauseScopeResp, DecodeQueuePauseScopeResp)
+
+		assertCodecRoundTrip(t, "UnpauseScopeReq", QueueUnpauseScopeReq{
+			Header: hdr,
+			Req:    stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL4, ScopeID: scope1},
+		}, EncodeQueueUnpauseScopeReq, DecodeQueueUnpauseScopeReq)
+		assertCodecRoundTrip(t, "UnpauseScopeResp/ok", QueueUnpauseScopeResp{}, EncodeQueueUnpauseScopeResp, DecodeQueueUnpauseScopeResp)
+		assertCodecRoundTrip(t, "UnpauseScopeResp/err", QueueUnpauseScopeResp{Err: sampleWireErr}, EncodeQueueUnpauseScopeResp, DecodeQueueUnpauseScopeResp)
+
+		assertCodecRoundTrip(t, "IsScopePausedReq", QueueIsScopePausedReq{
+			Header: hdr, Level: stqueue.ScopeLevelL2, ScopeID: scope1,
+		}, EncodeQueueIsScopePausedReq, DecodeQueueIsScopePausedReq)
+		assertCodecRoundTrip(t, "IsScopePausedResp/true", QueueIsScopePausedResp{Paused: true}, EncodeQueueIsScopePausedResp, DecodeQueueIsScopePausedResp)
+		assertCodecRoundTrip(t, "IsScopePausedResp/false", QueueIsScopePausedResp{Paused: false}, EncodeQueueIsScopePausedResp, DecodeQueueIsScopePausedResp)
+		assertCodecRoundTrip(t, "IsScopePausedResp/err", QueueIsScopePausedResp{Err: sampleWireErr}, EncodeQueueIsScopePausedResp, DecodeQueueIsScopePausedResp)
+	})
+
+	t.Run("GetItem", func(t *testing.T) {
+		assertCodecRoundTrip(t, "GetItemReq/with_ptr", QueueGetItemReq{
+			Header: hdr,
+			Req:    stqueue.GetItemReq{ItemIDHash: itemHash1, Pointer: &ptr1, GroupScope: scope1},
+		}, EncodeQueueGetItemReq, DecodeQueueGetItemReq)
+		assertCodecRoundTrip(t, "GetItemReq/no_ptr", QueueGetItemReq{
+			Header: hdr,
+			Req:    stqueue.GetItemReq{ItemIDHash: itemHash1},
+		}, EncodeQueueGetItemReq, DecodeQueueGetItemReq)
+		assertCodecRoundTrip(t, "GetItemResp/ok", QueueGetItemResp{Item: sampleStoredItem}, EncodeQueueGetItemResp, DecodeQueueGetItemResp)
+		assertCodecRoundTrip(t, "GetItemResp/err", QueueGetItemResp{Err: sampleWireErr}, EncodeQueueGetItemResp, DecodeQueueGetItemResp)
+	})
+
+	t.Run("PeekPointer", func(t *testing.T) {
+		assertCodecRoundTrip(t, "PeekPointerReq", QueuePeekPointerReq{
+			Header: hdr,
+			Req:    stqueue.PeekPointerReq{Pointer: ptr1, FromMS: 1000, UntilMS: 9000, MaxItems: 128},
+		}, EncodeQueuePeekPointerReq, DecodeQueuePeekPointerReq)
+		assertCodecRoundTrip(t, "PeekPointerResp/ok", QueuePeekPointerResp{
+			Items:     []stqueue.StoredItem{sampleStoredItem},
+			Truncated: true,
+		}, EncodeQueuePeekPointerResp, DecodeQueuePeekPointerResp)
+		assertCodecRoundTrip(t, "PeekPointerResp/empty", QueuePeekPointerResp{}, EncodeQueuePeekPointerResp, DecodeQueuePeekPointerResp)
+		assertCodecRoundTrip(t, "PeekPointerResp/err", QueuePeekPointerResp{Err: sampleWireErr}, EncodeQueuePeekPointerResp, DecodeQueuePeekPointerResp)
+	})
+
+	t.Run("ScopeStats", func(t *testing.T) {
+		assertCodecRoundTrip(t, "ScopeStatsReq", QueueScopeStatsReq{
+			Header: hdr, Scope: ptr1.Scope, Level: stqueue.ScopeLevelL3,
+		}, EncodeQueueScopeStatsReq, DecodeQueueScopeStatsReq)
+		assertCodecRoundTrip(t, "ScopeStatsResp/ok", QueueScopeStatsResp{
+			Stats: stqueue.ScopeStatsResp{
+				ReadyCount:   11,
+				FutureCount:  22,
+				InProgCount:  3,
+				ParkedCount:  2,
+				ColdCount:    44,
+				PointerCount: 5,
+			},
+		}, EncodeQueueScopeStatsResp, DecodeQueueScopeStatsResp)
+		assertCodecRoundTrip(t, "ScopeStatsResp/err", QueueScopeStatsResp{Err: sampleWireErr}, EncodeQueueScopeStatsResp, DecodeQueueScopeStatsResp)
+	})
+
+	t.Run("ListPointers", func(t *testing.T) {
+		assertCodecRoundTrip(t, "ListPointersReq", QueueListPointersReq{
+			Header: hdr, Scope: ptr1.Scope, Level: stqueue.ScopeLevelL1,
+		}, EncodeQueueListPointersReq, DecodeQueueListPointersReq)
+		assertCodecRoundTrip(t, "ListPointersResp/ok", QueueListPointersResp{
+			Truncated: true,
+			Pointers: []stqueue.PointerSummary{
+				{
+					Pointer:                 ptr1,
+					MinAtMS:                 1766000001000,
+					HotCount:                10,
+					L0Count:                 20,
+					ColdCount:               30,
+					ColdWheelCount:          5,
+					InProgCount:             2,
+					ProvisionalCount:        1,
+					AwaitingConfirm:         true,
+					ProvisionalLeaseUntilMS: 1766000003000,
+					Parked:                  true,
+					ParkWakeAtMS:            1766000009000,
+					Paused:                  true,
+					Sequential:              true,
+				},
+			},
+		}, EncodeQueueListPointersResp, DecodeQueueListPointersResp)
+		assertCodecRoundTrip(t, "ListPointersResp/err", QueueListPointersResp{Err: sampleWireErr}, EncodeQueueListPointersResp, DecodeQueueListPointersResp)
+	})
+
+	t.Run("ReadyPointers", func(t *testing.T) {
+		assertCodecRoundTrip(t, "ReadyPointersReq", QueueReadyPointersReq{Header: hdr}, EncodeQueueReadyPointersReq, DecodeQueueReadyPointersReq)
+		assertCodecRoundTrip(t, "ReadyPointersResp/ok", QueueReadyPointersResp{
+			Truncated: true,
+			Events: []stqueue.ReadyEvent{
+				{
+					Kind:                    stqueue.ReadyEventReady,
+					Pointer:                 ptr2,
+					MinAtMS:                 1766000001000,
+					Count:                   15,
+					WakeAtMS:                1766000005000,
+					Priority:                250,
+					ProvisionalCount:        2,
+					AwaitingConfirm:         true,
+					ProvisionalLeaseUntilMS: 1766000003000,
+				},
+			},
+		}, EncodeQueueReadyPointersResp, DecodeQueueReadyPointersResp)
+		assertCodecRoundTrip(t, "ReadyPointersResp/err", QueueReadyPointersResp{Err: sampleWireErr}, EncodeQueueReadyPointersResp, DecodeQueueReadyPointersResp)
+	})
+
+	t.Run("MutateItemByID", func(t *testing.T) {
+		assertCodecRoundTrip(t, "MutateItemByIDReq/with_ptr", QueueMutateItemByIDReq{
+			Header: hdr,
+			Req: stqueue.MutateItemByIDReq{
+				ItemIDHash:       itemHash1,
+				Pointer:          &ptr1,
+				GroupScope:       scope1,
+				Delete:           true,
+				IdempotencyTTLMS: 60_000,
+				HasAtMS:          true,
+				NewAtMS:          1766000050000,
+				ResetAttempt:     true,
+				UnleasedOnly:     true,
+			},
+		}, EncodeQueueMutateItemByIDReq, DecodeQueueMutateItemByIDReq)
+		assertCodecRoundTrip(t, "MutateItemByIDReq/no_ptr", QueueMutateItemByIDReq{
+			Header: hdr,
+			Req:    stqueue.MutateItemByIDReq{ItemIDHash: itemHash2, Delete: true},
+		}, EncodeQueueMutateItemByIDReq, DecodeQueueMutateItemByIDReq)
+		assertCodecRoundTrip(t, "MutateItemByIDResp/ok", QueueMutateItemByIDResp{}, EncodeQueueMutateItemByIDResp, DecodeQueueMutateItemByIDResp)
+		assertCodecRoundTrip(t, "MutateItemByIDResp/err", QueueMutateItemByIDResp{Err: sampleWireErr}, EncodeQueueMutateItemByIDResp, DecodeQueueMutateItemByIDResp)
 	})
 }

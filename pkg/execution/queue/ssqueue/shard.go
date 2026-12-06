@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -110,25 +111,21 @@ func NewEmbedded(dir string, opts ...Option) (*Shard, error) {
 }
 
 // NewCluster creates an ssqueue.Shard over a replicated Stage 5 QueueClient
-// and KVBackend.
+// and KVBackend. Both a queue client and a KV backend (either passed directly
+// or via WithKV) are required; NewCluster never falls back to a local MemKV.
 func NewCluster(qClient QueueClient, kvBackend KVBackend, opts ...Option) (*Shard, error) {
 	if qClient == nil {
 		return nil, fmt.Errorf("ssqueue: queue client is required")
 	}
 	o := applyOptions(opts)
 	kv := kvBackend
-	ownsKV := false
 	if kv == nil {
-		if o.kv != nil {
-			kv = o.kv
-		} else {
-			kv = NewMemKV(o.clock)
-			ownsKV = true
-		}
+		kv = o.kv
 	}
-	s := newShard(qClient, kv, o)
-	s.ownsKV = ownsKV
-	return s, nil
+	if kv == nil {
+		return nil, fmt.Errorf("ssqueue: kv backend is required for cluster shard")
+	}
+	return newShard(qClient, kv, o), nil
 }
 
 func newShard(qClient QueueClient, kv KVBackend, o options) *Shard {
@@ -202,8 +199,8 @@ func (s *Shard) UnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) err
 }
 
 // IsScopePaused reports whether (level, scopeID) is currently paused.
-func (s *Shard) IsScopePaused(level uint8, scopeID [16]byte) bool {
-	return s.client.IsScopePaused(level, scopeID)
+func (s *Shard) IsScopePaused(ctx context.Context, level uint8, scopeID [16]byte) (bool, error) {
+	return s.client.IsScopePaused(ctx, level, scopeID)
 }
 
 // PauseFunction pauses dispatch for all pointers belonging to scope.FunctionID.
@@ -218,13 +215,13 @@ func (s *Shard) PauseFunction(ctx context.Context, scope queue.Scope) error {
 }
 
 // ScopeStats returns exact per-scope queue counts across Hot, L0, Cold, and InProg.
-func (s *Shard) ScopeStats(scope stqueue.ScopePath, level uint8) stqueue.ScopeStatsResp {
-	return s.client.ScopeStats(scope, level)
+func (s *Shard) ScopeStats(ctx context.Context, scope stqueue.ScopePath, level uint8) (stqueue.ScopeStatsResp, error) {
+	return s.client.ScopeStats(ctx, scope, level)
 }
 
 // PeekPointer non-destructively reads queued items for a single PointerKey
 // across Hot, L0, and Cold tiers.
-func (s *Shard) PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) ([]stqueue.StoredItem, error) {
+func (s *Shard) PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error) {
 	return s.client.PeekPointer(ctx, req)
 }
 
@@ -274,6 +271,33 @@ func (s *Shard) groupScopeForItem(ctx context.Context, item queue.QueueItem) [16
 	return ScopePathForItem(item).L4
 }
 
+// groupScopeForScope derives a safe L4 routing hint from a queue.Scope (and
+// optional partitionID / system queue name). When a custom bucketFn is
+// configured, items under the same Scope may be routed to custom L4 scopes, so
+// it returns zero to ensure safe scatter-gather / fan-out. For system scopes,
+// it never falls back to scope.FunctionID.
+func (s *Shard) groupScopeForScope(scope queue.Scope, partitionID string) [16]byte {
+	if s.opts.bucketFn != nil {
+		return [16]byte{}
+	}
+	if scope.IsSystem {
+		if partitionID != "" {
+			return SystemScopeID(partitionID)
+		}
+		return [16]byte{}
+	}
+	if scope.FunctionID != uuid.Nil {
+		return [16]byte(scope.FunctionID)
+	}
+	if partitionID != "" {
+		if fnID, err := uuid.Parse(partitionID); err == nil && fnID != uuid.Nil {
+			return [16]byte(fnID)
+		}
+		return SystemScopeID(partitionID)
+	}
+	return [16]byte{}
+}
+
 // CancelItem cancels a single queued or in-progress item by its stored job ID
 // across Hot, L0, Cold, and InProg tiers.
 func (s *Shard) CancelItem(ctx context.Context, itemID string) error {
@@ -288,9 +312,15 @@ func (s *Shard) CancelItem(ctx context.Context, itemID string) error {
 }
 
 // CancelGroup cancels all live items belonging to runID and installs a lazy
-// tombstone for cold skipping.
-func (s *Shard) CancelGroup(ctx context.Context, runID ulid.ULID) error {
-	return s.client.CancelGroup(ctx, stqueue.CancelGroupReq{GroupID: runID})
+// tombstone for cold skipping. When scope is provided, its L4 scope is used as
+// an authoritative cluster routing hint (unless bucketFn is configured or scope
+// is an unnamed system scope).
+func (s *Shard) CancelGroup(ctx context.Context, runID ulid.ULID, scope ...queue.Scope) error {
+	req := stqueue.CancelGroupReq{GroupID: runID}
+	if len(scope) > 0 {
+		req.GroupScope = s.groupScopeForScope(scope[0], "")
+	}
+	return s.client.CancelGroup(ctx, req)
 }
 
 // BulkCancel cancels all items under fnID whose RunID ULID timestamp falls in
@@ -330,23 +360,42 @@ func (s *Shard) FlushAndCheckpoint(ctx context.Context) (uint64, error) {
 
 // Inspect returns a snapshot of QueueStats, TelemetrySnapshot,
 // ClientDeathStats, and optional GroupSketches for debugging and debugapi.
-func (s *Shard) Inspect(_ context.Context, opts InspectOptions) InspectSnapshot {
+func (s *Shard) Inspect(ctx context.Context, opts InspectOptions) (InspectSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	topOpts := stqueue.TopKOptions{TopN: opts.TopN}
 	if opts.FilterAccount != nil {
 		a := [16]byte(*opts.FilterAccount)
 		topOpts.FilterAccount = &a
 	}
+	stats, err := s.client.Stats(ctx)
+	if err != nil {
+		return InspectSnapshot{}, err
+	}
+	telemetry, err := s.client.TelemetrySnapshot(ctx, s.clock.NowMS(), topOpts)
+	if err != nil {
+		return InspectSnapshot{}, err
+	}
+	clientDeaths, err := s.client.ClientDeathStats(ctx)
+	if err != nil {
+		return InspectSnapshot{}, err
+	}
 	snap := InspectSnapshot{
-		Stats:        s.client.Stats(),
-		Telemetry:    s.client.TelemetrySnapshot(s.clock.NowMS(), topOpts),
-		ClientDeaths: s.client.ClientDeathStats(),
+		Stats:        stats,
+		Telemetry:    telemetry,
+		ClientDeaths: clientDeaths,
 	}
 	if opts.GroupScope != nil {
-		if gs, ok := s.client.GroupSketches(*opts.GroupScope); ok {
+		gs, ok, err := s.client.GroupSketches(ctx, *opts.GroupScope)
+		if err != nil {
+			return InspectSnapshot{}, err
+		}
+		if ok {
 			snap.GroupSketch = &gs
 		}
 	}
-	return snap
+	return snap, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -448,7 +497,27 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 	resp, err := s.client.Enqueue(ctx, enqReq)
 	if err != nil {
 		if acquiredSingleton {
-			s.rollbackSingleton(ctx, singleton.Key, i.Data.Identifier.RunID)
+			shouldRollback := true
+			checkCtx := ctx
+			var cancelCheck context.CancelFunc
+			if checkCtx.Err() != nil {
+				checkCtx, cancelCheck = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancelCheck()
+			}
+			if isMutationOutcomeUnknown(err) {
+				// Mutation outcome is ambiguous: re-read the item first and
+				// only roll back the singleton lock if confirmed absent (D11).
+				ptrHint := ptr
+				_, getErr := s.client.GetItem(checkCtx, stqueue.GetItemReq{
+					ItemIDHash: ItemIDHash(i.ID),
+					Pointer:    &ptrHint,
+					GroupScope: ptr.Scope.L4,
+				})
+				shouldRollback = errors.Is(getErr, stqueue.ErrNotFound)
+			}
+			if shouldRollback {
+				s.rollbackSingleton(checkCtx, singleton.Key, i.Data.Identifier.RunID)
+			}
 		}
 		if errors.Is(err, stqueue.ErrDuplicateItem) {
 			var zero [16]byte
@@ -483,7 +552,16 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 	}
 
 	targetHash := ItemIDHash(item.ID)
-	stored, err := s.client.GetItem(ctx, targetHash)
+	ptrHint, _ := s.pointerKeyForItem(ctx, item)
+	getReq := stqueue.GetItemReq{
+		ItemIDHash: targetHash,
+		GroupScope: ptrHint.Scope.L4,
+	}
+	var zeroScope [16]byte
+	if ptrHint.Scope.L4 != zeroScope {
+		getReq.Pointer = &ptrHint
+	}
+	stored, err := s.client.GetItem(ctx, getReq)
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {
 			return nil, queue.ErrQueueItemNotFound
@@ -560,12 +638,13 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 		return nil, queue.ErrQueueItemNotFound
 	}
 
-	if err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+	confirmedExpiryMS, err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 		ItemIDHash: matched.ItemIDHash,
 		LeaseToken: matched.LeaseToken,
 		LeaseTTLMS: leaseDuration.Milliseconds(),
 		ClientID:   s.opts.ClientID(),
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, stqueue.ErrInvalidLease) {
 			return nil, queue.ErrQueueItemAlreadyLeased
 		}
@@ -575,16 +654,20 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 		return nil, err
 	}
 
-	confirmedExpiryMS := s.clock.NowMS() + leaseDuration.Milliseconds()
 	leaseID := EncodeLeaseID(confirmedExpiryMS, ptr.Slot(), matched.LeaseToken)
 	return &leaseID, nil
+}
+
+func isMutationOutcomeUnknown(err error) bool {
+	return errors.Is(err, stqueue.ErrMutationOutcomeUnknown) || errors.Is(err, engine.ErrMutationOutcomeUnknown)
 }
 
 // unclaimItemsBestEffort returns leased items to ptr (and optionally parks ptr).
 // Because batch UnclaimAndPark is atomic and fails with ErrInvalidLease if any
 // single item was concurrently canceled or scavenged, this falls back to
 // per-item UnclaimAndPark (ignoring individual ErrInvalidLease) followed by
-// ParkBucket so healthy sibling leases never leak.
+// ParkBucket so healthy sibling leases never leak. On ErrMutationOutcomeUnknown
+// it stops immediately and lets the 2s provisional lease TTL clean up (D11).
 func (s *Shard) unclaimItemsBestEffort(ctx context.Context, ptr stqueue.PointerKey, items []stqueue.AckLeaseReq, parkWakeAtMS, parkTTLMS int64) {
 	if len(items) == 0 {
 		if parkWakeAtMS > 0 || parkTTLMS > 0 {
@@ -603,15 +686,21 @@ func (s *Shard) unclaimItemsBestEffort(ctx context.Context, ptr stqueue.PointerK
 		ParkTTLMS:    parkTTLMS,
 		ClientID:     s.opts.clientID,
 	})
+	if isMutationOutcomeUnknown(err) {
+		return
+	}
 	if !errors.Is(err, stqueue.ErrInvalidLease) {
 		return
 	}
 	for _, item := range items {
-		_ = s.client.UnclaimAndPark(ctx, stqueue.UnclaimAndParkReq{
+		itemErr := s.client.UnclaimAndPark(ctx, stqueue.UnclaimAndParkReq{
 			Pointer:  ptr,
 			Items:    []stqueue.AckLeaseReq{item},
 			ClientID: s.opts.clientID,
 		})
+		if isMutationOutcomeUnknown(itemErr) {
+			return
+		}
 	}
 	if parkWakeAtMS > 0 || parkTTLMS > 0 {
 		_ = s.client.ParkBucket(ctx, stqueue.ParkBucketReq{
@@ -633,7 +722,7 @@ func (s *Shard) ExtendLease(ctx context.Context, i queue.QueueItem, leaseID ulid
 	}
 	itemHash := ItemIDHash(i.ID)
 
-	err := s.client.ExtendLease(ctx, stqueue.ExtendLeaseReq{
+	newExpiryMS, err := s.client.ExtendLease(ctx, stqueue.ExtendLeaseReq{
 		ItemIDHash:    itemHash,
 		LeaseToken:    leaseToken,
 		NewLeaseTTLMS: duration.Milliseconds(),
@@ -649,7 +738,6 @@ func (s *Shard) ExtendLease(ctx context.Context, i queue.QueueItem, leaseID ulid
 		return nil, err
 	}
 
-	newExpiryMS := s.clock.NowMS() + duration.Milliseconds()
 	nextLease := EncodeLeaseID(newExpiryMS, slot, leaseToken)
 	return &nextLease, nil
 }
@@ -773,10 +861,7 @@ func (s *Shard) RequeueByJobID(ctx context.Context, jobID string, at time.Time) 
 }
 
 func (s *Shard) ResetAttemptsByJobID(ctx context.Context, scope queue.Scope, jobID string) error {
-	var groupScope [16]byte
-	if scope.FunctionID != uuid.Nil {
-		groupScope = [16]byte(scope.FunctionID)
-	}
+	groupScope := s.groupScopeForScope(scope, "")
 	err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 		ItemIDHash:   ItemIDHash(jobID),
 		GroupScope:   groupScope,
@@ -886,11 +971,8 @@ func (s *Shard) DequeueByJobID(ctx context.Context, jobID string) error {
 	return nil
 }
 
-func (s *Shard) RemoveQueueItem(ctx context.Context, scope queue.Scope, _ string, itemID string) error {
-	var groupScope [16]byte
-	if scope.FunctionID != uuid.Nil {
-		groupScope = [16]byte(scope.FunctionID)
-	}
+func (s *Shard) RemoveQueueItem(ctx context.Context, scope queue.Scope, partitionID string, itemID string) error {
+	groupScope := s.groupScopeForScope(scope, partitionID)
 	err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 		ItemIDHash: ItemIDHash(itemID),
 		GroupScope: groupScope,
@@ -956,7 +1038,10 @@ func (s *Shard) PartitionRequeue(ctx context.Context, p *queue.QueuePartition, a
 		scope.IsSystem = true
 	}
 	// Park known + ready pointers for this partition.
-	ptrs := s.pointersForPartition(scope, p.Queue())
+	ptrs, err := s.pointersForPartition(ctx, scope, p.Queue())
+	if err != nil {
+		return err
+	}
 	for _, ptr := range ptrs {
 		_ = s.client.ParkBucket(ctx, stqueue.ParkBucketReq{
 			Pointer:  ptr,
@@ -993,17 +1078,20 @@ func scopeForPartitionID(scope queue.Scope, partitionID string) (stqueue.ScopePa
 	return stqueue.ScopePath{}, 0
 }
 
-func (s *Shard) pointersForPartition(scope queue.Scope, partitionID string) []stqueue.PointerKey {
+func (s *Shard) pointersForPartition(ctx context.Context, scope queue.Scope, partitionID string) ([]stqueue.PointerKey, error) {
 	sp, level := scopeForPartitionID(scope, partitionID)
 	if level == 0 {
-		return nil
+		return nil, nil
 	}
-	summaries := s.client.ListPointers(sp, level)
+	summaries, err := s.client.ListPointers(ctx, sp, level)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]stqueue.PointerKey, 0, len(summaries))
 	for _, sum := range summaries {
 		out = append(out, sum.Pointer)
 	}
-	return out
+	return out, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -1011,7 +1099,7 @@ func (s *Shard) pointersForPartition(scope queue.Scope, partitionID string) []st
 // -----------------------------------------------------------------------------
 
 func (s *Shard) LoadQueueItem(ctx context.Context, itemID string) (*queue.QueueItem, error) {
-	stored, err := s.client.GetItem(ctx, ItemIDHash(itemID))
+	stored, err := s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ItemIDHash(itemID)})
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {
 			return nil, queue.ErrQueueItemNotFound
@@ -1021,8 +1109,11 @@ func (s *Shard) LoadQueueItem(ctx context.Context, itemID string) (*queue.QueueI
 	return DecodeStoredItem(stored)
 }
 
-func (s *Shard) ItemExists(ctx context.Context, _ queue.Scope, jobID string) (bool, error) {
-	_, err := s.client.GetItem(ctx, ItemIDHash(jobID))
+func (s *Shard) ItemExists(ctx context.Context, scope queue.Scope, jobID string) (bool, error) {
+	_, err := s.client.GetItem(ctx, stqueue.GetItemReq{
+		ItemIDHash: ItemIDHash(jobID),
+		GroupScope: s.groupScopeForScope(scope, ""),
+	})
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {
 			return false, nil
@@ -1032,22 +1123,33 @@ func (s *Shard) ItemExists(ctx context.Context, _ queue.Scope, jobID string) (bo
 	return true, nil
 }
 
-func (s *Shard) OutstandingJobCount(ctx context.Context, _ queue.Scope, runID ulid.ULID) (int, error) {
-	resp, err := s.client.ItemsByGroup(ctx, runID)
+func (s *Shard) OutstandingJobCount(ctx context.Context, scope queue.Scope, runID ulid.ULID) (int, error) {
+	resp, err := s.client.ItemsByGroup(ctx, stqueue.ItemsByGroupReq{
+		GroupID:    runID,
+		GroupScope: s.groupScopeForScope(scope, ""),
+	})
 	if err != nil {
 		return 0, err
 	}
 	return len(resp.Items), nil
 }
 
-func (s *Shard) ItemsByRunID(ctx context.Context, _ queue.Scope, runID ulid.ULID) ([]*queue.QueueItem, error) {
-	resp, err := s.client.ItemsByGroup(ctx, runID)
+func (s *Shard) ItemsByRunID(ctx context.Context, scope queue.Scope, runID ulid.ULID) ([]*queue.QueueItem, error) {
+	resp, err := s.client.ItemsByGroup(ctx, stqueue.ItemsByGroupReq{
+		GroupID:    runID,
+		GroupScope: s.groupScopeForScope(scope, ""),
+	})
 	if err != nil {
 		return nil, err
 	}
 	out := make([]*queue.QueueItem, 0, len(resp.Items))
 	for _, summary := range resp.Items {
-		stored, err := s.client.GetItem(ctx, summary.ItemIDHash)
+		ptr := summary.Pointer
+		stored, err := s.client.GetItem(ctx, stqueue.GetItemReq{
+			ItemIDHash: summary.ItemIDHash,
+			Pointer:    &ptr,
+			GroupScope: ptr.Scope.L4,
+		})
 		if err != nil {
 			if errors.Is(err, stqueue.ErrNotFound) {
 				continue
@@ -1094,18 +1196,29 @@ func (s *Shard) RunJobs(ctx context.Context, scope queue.Scope, runID ulid.ULID,
 	return out, nil
 }
 
-func (s *Shard) RunningCount(_ context.Context, scope queue.Scope) (int64, error) {
+func (s *Shard) RunningCount(ctx context.Context, scope queue.Scope) (int64, error) {
 	sp, level := scopeForPartitionID(scope, "")
 	if level == 0 {
-		return s.client.Stats().InProgCount, nil
+		st, err := s.client.Stats(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return st.InProgCount, nil
 	}
-	return s.client.ScopeStats(sp, level).InProgCount, nil
+	st, err := s.client.ScopeStats(ctx, sp, level)
+	if err != nil {
+		return 0, err
+	}
+	return st.InProgCount, nil
 }
 
 func (s *Shard) StatusCount(ctx context.Context, scope queue.Scope, status string) (int64, error) {
 	sp, level := scopeForPartitionID(scope, "")
 	if status == "start" {
-		summaries := s.client.ListPointers(sp, level)
+		summaries, err := s.client.ListPointers(ctx, sp, level)
+		if err != nil {
+			return 0, err
+		}
 		var n int64
 		for _, sum := range summaries {
 			if sum.HotCount+sum.L0Count+sum.ColdCount == 0 {
@@ -1133,7 +1246,10 @@ func (s *Shard) StatusCount(ctx context.Context, scope queue.Scope, status strin
 	}
 
 	if level == 0 {
-		st := s.client.Stats()
+		st, err := s.client.Stats(ctx)
+		if err != nil {
+			return 0, err
+		}
 		switch status {
 		case "in-progress":
 			return st.InProgCount, nil
@@ -1146,7 +1262,10 @@ func (s *Shard) StatusCount(ctx context.Context, scope queue.Scope, status strin
 		}
 	}
 
-	st := s.client.ScopeStats(sp, level)
+	st, err := s.client.ScopeStats(ctx, sp, level)
+	if err != nil {
+		return 0, err
+	}
 	switch status {
 	case "in-progress":
 		return st.InProgCount, nil
@@ -1164,14 +1283,20 @@ func (s *Shard) PartitionSize(ctx context.Context, scope queue.Scope, partitionI
 	if level == 0 {
 		return 0, nil
 	}
-	st := s.client.ScopeStats(sp, level)
+	st, err := s.client.ScopeStats(ctx, sp, level)
+	if err != nil {
+		return 0, err
+	}
 	if until.IsZero() {
 		return st.ReadyCount + st.FutureCount + st.ColdCount, nil
 	}
 	if until.UnixMilli() >= s.clock.NowMS() && st.FutureCount == 0 && st.ColdCount == 0 {
 		return st.ReadyCount, nil
 	}
-	ptrs := s.pointersForPartition(scope, partitionID)
+	ptrs, err := s.pointersForPartition(ctx, scope, partitionID)
+	if err != nil {
+		return 0, err
+	}
 	untilMS := until.UnixMilli()
 	var count int64
 	for _, ptr := range ptrs {
@@ -1203,14 +1328,32 @@ func (s *Shard) PartitionByID(ctx context.Context, scope queue.Scope, partitionI
 	}
 
 	sp, level := scopeForPartitionID(scope, partitionID)
-	if level == stqueue.ScopeLevelL4 && s.client.IsScopePaused(stqueue.ScopeLevelL4, sp.L4) {
-		res.Paused = true
+	if level == stqueue.ScopeLevelL4 {
+		paused, err := s.client.IsScopePaused(ctx, stqueue.ScopeLevelL4, sp.L4)
+		if err != nil {
+			return nil, err
+		}
+		if paused {
+			res.Paused = true
+		}
 	}
-	if !res.Paused && scope.EnvID != uuid.Nil && s.client.IsScopePaused(stqueue.ScopeLevelL2, scope.EnvID) {
-		res.Paused = true
+	if !res.Paused && scope.EnvID != uuid.Nil {
+		paused, err := s.client.IsScopePaused(ctx, stqueue.ScopeLevelL2, scope.EnvID)
+		if err != nil {
+			return nil, err
+		}
+		if paused {
+			res.Paused = true
+		}
 	}
-	if !res.Paused && scope.AccountID != uuid.Nil && s.client.IsScopePaused(stqueue.ScopeLevelL1, scope.AccountID) {
-		res.Paused = true
+	if !res.Paused && scope.AccountID != uuid.Nil {
+		paused, err := s.client.IsScopePaused(ctx, stqueue.ScopeLevelL1, scope.AccountID)
+		if err != nil {
+			return nil, err
+		}
+		if paused {
+			res.Paused = true
+		}
 	}
 	if !res.Paused && s.qopts != nil && s.qopts.PartitionPausedGetter != nil && scope.FunctionID != uuid.Nil {
 		res.Paused = s.qopts.PartitionPausedGetter(ctx, scope.FunctionID).Paused
@@ -1220,27 +1363,39 @@ func (s *Shard) PartitionByID(ctx context.Context, scope queue.Scope, partitionI
 	}
 
 	if level != 0 {
-		st := s.client.ScopeStats(sp, level)
+		st, err := s.client.ScopeStats(ctx, sp, level)
+		if err != nil {
+			return nil, err
+		}
 		res.InProgress = int(st.InProgCount)
 		res.Ready = int(st.ReadyCount + st.ColdCount)
 		res.Future = int(st.FutureCount)
 	}
 	if scope.AccountID != uuid.Nil {
-		acctSt := s.client.ScopeStats(stqueue.ScopePath{L1: scope.AccountID}, stqueue.ScopeLevelL1)
+		acctSt, err := s.client.ScopeStats(ctx, stqueue.ScopePath{L1: scope.AccountID}, stqueue.ScopeLevelL1)
+		if err != nil {
+			return nil, err
+		}
 		res.AccountInProgress = int(acctSt.InProgCount)
 	}
 	return res, nil
 }
 
-func (s *Shard) TotalSystemQueueDepth(_ context.Context) (int64, error) {
-	st := s.client.Stats()
+func (s *Shard) TotalSystemQueueDepth(ctx context.Context) (int64, error) {
+	st, err := s.client.Stats(ctx)
+	if err != nil {
+		return 0, err
+	}
 	return st.BacklogSize + st.InProgCount, nil
 }
 
 func (s *Shard) Instrument(_ context.Context) error { return nil }
 
 func (s *Shard) peekPartitionItems(ctx context.Context, scope queue.Scope, partitionID string, fromMS, untilMS int64, limit int) ([]*queue.QueueItem, error) {
-	ptrs := s.pointersForPartition(scope, partitionID)
+	ptrs, err := s.pointersForPartition(ctx, scope, partitionID)
+	if err != nil {
+		return nil, err
+	}
 	if len(ptrs) == 0 {
 		return nil, nil
 	}
@@ -1252,25 +1407,26 @@ func (s *Shard) peekPartitionItems(ctx context.Context, scope queue.Scope, parti
 	seen := make(map[stqueue.ItemKey]struct{})
 	var out []*queue.QueueItem
 	for _, ptr := range ptrs {
-		storedItems, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
-			Pointer:  ptr,
-			FromMS:   fromMS,
-			UntilMS:  untilMS,
-			MaxItems: perPtrLimit,
-		})
-		if err != nil {
-			return nil, err
-		}
-		for _, si := range storedItems {
+		var ptrCount int
+		var decErr error
+		if err := s.forEachPointerStoredItemWithBatch(ctx, ptr, fromMS, untilMS, perPtrLimit, func(si stqueue.StoredItem) bool {
 			if _, dup := seen[si.ItemIDHash]; dup {
-				continue
+				return true
 			}
-			qi, err := DecodeStoredItem(si)
-			if err != nil {
-				return nil, err
+			qi, derr := DecodeStoredItem(si)
+			if derr != nil {
+				decErr = derr
+				return false
 			}
 			seen[si.ItemIDHash] = struct{}{}
 			out = append(out, qi)
+			ptrCount++
+			return ptrCount < perPtrLimit
+		}); err != nil {
+			return nil, err
+		}
+		if decErr != nil {
+			return nil, decErr
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1287,14 +1443,27 @@ func (s *Shard) peekPartitionItems(ctx context.Context, scope queue.Scope, parti
 
 // forEachPointerStoredItem paginates through every stored item on ptr within
 // [fromMS, untilMS] using PeekPointer cursors, without truncating at
-// AbsoluteQueuePeekMax and with O(tie-count) memory for boundary deduplication.
+// AbsoluteQueuePeekMax or at <32 MiB wire response caps (D11/D12), and with
+// O(tie-count) memory for boundary deduplication.
 func (s *Shard) forEachPointerStoredItem(
 	ctx context.Context,
 	ptr stqueue.PointerKey,
 	fromMS, untilMS int64,
 	yield func(stqueue.StoredItem) bool,
 ) error {
-	batchLimit := int(queue.AbsoluteQueuePeekMax)
+	return s.forEachPointerStoredItemWithBatch(ctx, ptr, fromMS, untilMS, int(queue.AbsoluteQueuePeekMax), yield)
+}
+
+func (s *Shard) forEachPointerStoredItemWithBatch(
+	ctx context.Context,
+	ptr stqueue.PointerKey,
+	fromMS, untilMS int64,
+	batchLimit int,
+	yield func(stqueue.StoredItem) bool,
+) error {
+	if batchLimit <= 0 {
+		batchLimit = int(queue.AbsoluteQueuePeekMax)
+	}
 	curFromMS := fromMS
 	curLimit := batchLimit
 
@@ -1306,7 +1475,7 @@ func (s *Shard) forEachPointerStoredItem(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		raw, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
+		resp, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
 			Pointer:  ptr,
 			FromMS:   curFromMS,
 			UntilMS:  untilMS,
@@ -1315,22 +1484,48 @@ func (s *Shard) forEachPointerStoredItem(
 		if err != nil {
 			return err
 		}
+		raw := resp.Items
+		yieldedNew := 0
 		for _, si := range raw {
 			if hasTieAt && si.AtMS == tieAtMS {
 				if _, dup := tieSeen[si.ItemIDHash]; dup {
 					continue
 				}
 			}
+			yieldedNew++
 			if !yield(si) {
 				return nil
 			}
 		}
-		if len(raw) < curLimit {
+		if len(raw) == 0 {
+			// Guard against infinite loop if a backend ever reports Truncated
+			// with an empty item slice.
+			return nil
+		}
+		if !resp.Truncated && len(raw) < curLimit {
 			return nil
 		}
 
 		lastAtMS := raw[len(raw)-1].AtMS
 		firstAtMS := raw[0].AtMS
+		if resp.Truncated && yieldedNew == 0 {
+			// Every returned item on this wire-truncated page was already seen
+			// (e.g. a single timestamp exceeds the wire response ceiling).
+			// Advance strictly past lastAtMS to make forward progress instead
+			// of spinning on the same page.
+			if untilMS > 0 && lastAtMS >= untilMS {
+				return nil
+			}
+			if lastAtMS == (1<<63 - 1) {
+				return nil
+			}
+			curFromMS = lastAtMS + 1
+			curLimit = batchLimit
+			hasTieAt = false
+			clear(tieSeen)
+			continue
+		}
+
 		if hasTieAt && lastAtMS == tieAtMS {
 			for _, si := range raw {
 				if si.AtMS == lastAtMS {
@@ -1355,7 +1550,11 @@ func (s *Shard) forEachPointerStoredItem(
 			if lastAtMS > curFromMS {
 				curFromMS = lastAtMS
 			}
-			curLimit *= 2
+			if !resp.Truncated || len(raw) >= curLimit {
+				if curLimit < (1 << 28) {
+					curLimit *= 2
+				}
+			}
 		}
 	}
 }
@@ -1371,7 +1570,10 @@ func (s *Shard) ItemsByPartition(ctx context.Context, scope queue.Scope, partiti
 	if !until.IsZero() {
 		untilMS = until.UnixMilli()
 	}
-	ptrs := s.pointersForPartition(scope, partitionID)
+	ptrs, err := s.pointersForPartition(ctx, scope, partitionID)
+	if err != nil {
+		return nil, err
+	}
 	return func(yield func(*queue.QueueItem) bool) {
 		for _, ptr := range ptrs {
 			stopped := false
@@ -1441,7 +1643,11 @@ func (s *Shard) PartitionPeek(ctx context.Context, _ bool, until time.Time, limi
 	earliest := make(map[string]int64)
 	var zero [16]byte
 
-	for _, sum := range s.client.ListPointers(stqueue.ScopePath{}, 0) {
+	summaries, err := s.client.ListPointers(ctx, stqueue.ScopePath{}, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, sum := range summaries {
 		if sum.HotCount+sum.L0Count+sum.ColdCount == 0 {
 			continue
 		}
@@ -1451,11 +1657,11 @@ func (s *Shard) PartitionPeek(ctx context.Context, _ bool, until time.Time, limi
 		var p *queue.QueuePartition
 		var pid string
 		if sum.Pointer.Scope.L1 == zero && sum.Pointer.Scope.L2 == zero {
-			if raw, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
+			if resp, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
 				Pointer:  sum.Pointer,
 				MaxItems: 1,
-			}); err == nil && len(raw) > 0 {
-				if qi, derr := DecodeStoredItem(raw[0]); derr == nil {
+			}); err == nil && len(resp.Items) > 0 {
+				if qi, derr := DecodeStoredItem(resp.Items[0]); derr == nil {
 					if qi.QueueName == nil && qi.Data.QueueName != nil {
 						qi.QueueName = qi.Data.QueueName
 					}
@@ -1511,14 +1717,18 @@ func (s *Shard) SetPeekEWMA(_ context.Context, fnID *uuid.UUID, val int64) error
 	return nil
 }
 
-func (s *Shard) AccountPeek(_ context.Context, _ bool, until time.Time, limit int64) ([]uuid.UUID, error) {
+func (s *Shard) AccountPeek(ctx context.Context, _ bool, until time.Time, limit int64) ([]uuid.UUID, error) {
 	if limit > queue.AccountPeekMax {
 		return nil, queue.ErrAccountPeekMaxExceedsLimits
 	}
 	untilMS := until.UnixMilli()
 	seen := make(map[uuid.UUID]int64)
 
-	for _, sum := range s.client.ListPointers(stqueue.ScopePath{}, 0) {
+	summaries, err := s.client.ListPointers(ctx, stqueue.ScopePath{}, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, sum := range summaries {
 		if sum.HotCount+sum.L0Count+sum.ColdCount == 0 {
 			continue
 		}
@@ -1545,12 +1755,16 @@ func (s *Shard) AccountPeek(_ context.Context, _ bool, until time.Time, limit in
 	return out, nil
 }
 
-func (s *Shard) PeekAccountPartitions(_ context.Context, accountID uuid.UUID, peekLimit int64, peekUntil time.Time, _ bool) ([]*queue.QueuePartition, error) {
+func (s *Shard) PeekAccountPartitions(ctx context.Context, accountID uuid.UUID, peekLimit int64, peekUntil time.Time, _ bool) ([]*queue.QueuePartition, error) {
 	untilMS := peekUntil.UnixMilli()
 	seen := make(map[string]*queue.QueuePartition)
 	earliest := make(map[string]int64)
 
-	for _, sum := range s.client.ListPointers(stqueue.ScopePath{L1: accountID}, stqueue.ScopeLevelL1) {
+	summaries, err := s.client.ListPointers(ctx, stqueue.ScopePath{L1: accountID}, stqueue.ScopeLevelL1)
+	if err != nil {
+		return nil, err
+	}
+	for _, sum := range summaries {
 		if sum.HotCount+sum.L0Count+sum.ColdCount == 0 {
 			continue
 		}

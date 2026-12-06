@@ -219,6 +219,10 @@ func GroupIDForItem(item queue.QueueItem) [16]byte {
 // EncodeLeaseID packs (expiresAtMS [48b], slot [16b], leaseToken [64b]) into a
 // standard 16-byte ulid.ULID so ulid.Time(id.Time()) / id.Timestamp() and
 // QueueItem.IsLeased work natively without any extra state.
+//
+// The 16-bit slot field packed into id[6:8] (derived from PointerKey.Slot()) is
+// non-routing; replicated cluster lease RPCs route exclusively via the top
+// 20-bit shard ID embedded in leaseToken >> 44 (Stage 5 D4).
 func EncodeLeaseID(expiresAtMS int64, slot uint16, leaseToken uint64) ulid.ULID {
 	var id ulid.ULID
 	if expiresAtMS > 0 {
@@ -230,6 +234,8 @@ func EncodeLeaseID(expiresAtMS int64, slot uint16, leaseToken uint64) ulid.ULID 
 }
 
 // DecodeLeaseID unpacks a LeaseID produced by EncodeLeaseID.
+// The returned slot field is non-routing; replicated cluster lease RPCs route
+// exclusively via leaseToken >> 44 (Stage 5 D4).
 func DecodeLeaseID(id ulid.ULID) (expiresAtMS int64, slot uint16, leaseToken uint64) {
 	expiresAtMS = int64(id.Time())
 	slot = binary.BigEndian.Uint16(id[6:8])

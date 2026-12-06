@@ -189,9 +189,11 @@ type RequeueReq struct {
 }
 
 // CancelGroupReq cancels every live item belonging to GroupID and installs a
-// tombstone for lazy cold skipping.
+// tombstone for lazy cold skipping. GroupScope is an optional authoritative L4
+// routing hint for cluster mode (zero means fan-out to all queue shards).
 type CancelGroupReq struct {
-	GroupID [16]byte
+	GroupID    [16]byte
+	GroupScope [16]byte
 }
 
 // CancelItemReq cancels one specific item by ItemIDHash.
@@ -255,10 +257,19 @@ type GroupJobSummary struct {
 	ColdLoc     coldqueue.ColdLocHint
 }
 
+// ItemsByGroupReq requests all live tracked jobs for GroupID, with an optional
+// authoritative L4 GroupScope routing hint for cluster mode (zero means
+// fan-out to all queue shards).
+type ItemsByGroupReq struct {
+	GroupID    [16]byte
+	GroupScope [16]byte
+}
+
 // ItemsByGroupResp is returned by ItemsByGroup.
 type ItemsByGroupResp struct {
-	GroupID [16]byte
-	Items   []GroupJobSummary
+	GroupID   [16]byte
+	Items     []GroupJobSummary
+	Truncated bool
 }
 
 // TopKeyEntry is one heavy-hitter entry from a group's Top-K sketch.
@@ -384,6 +395,14 @@ type PeekPointerReq struct {
 	FromMS   int64
 	UntilMS  int64
 	MaxItems int
+}
+
+// PeekPointerResp is returned by paginated PeekPointer RPCs. When Truncated is
+// true, the response stopped before the wire bulk response ceiling (always
+// returning at least one item) and the caller should advance its cursor.
+type PeekPointerResp struct {
+	Items     []StoredItem
+	Truncated bool
 }
 
 // ScopeStatsResp aggregates per-scope queue counts across all 256 stripes.

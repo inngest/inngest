@@ -246,8 +246,14 @@ func (s *Shard) GetQueueOverview(ctx context.Context, req QueueOverviewReq) (Que
 		}
 	}
 
-	stats := s.client.Stats()
-	snap := s.client.TelemetrySnapshot(nowMS, topOpts)
+	stats, err := s.client.Stats(ctx)
+	if err != nil {
+		return QueueOverviewResp{}, err
+	}
+	snap, err := s.client.TelemetrySnapshot(ctx, nowMS, topOpts)
+	if err != nil {
+		return QueueOverviewResp{}, err
+	}
 
 	resp := QueueOverviewResp{
 		SampledAtMS:             nowMS,
@@ -263,10 +269,17 @@ func (s *Shard) GetQueueOverview(ctx context.Context, req QueueOverviewReq) (Que
 	}
 
 	if req.Scope != nil && scopeLevel != 0 {
-		ss := s.client.ScopeStats(*req.Scope, scopeLevel)
+		ss, err := s.client.ScopeStats(ctx, *req.Scope, scopeLevel)
+		if err != nil {
+			return QueueOverviewResp{}, err
+		}
 		resp.ScopeStats = &ss
 		if scopeLevel == stqueue.ScopeLevelL4 && req.Scope.L4 != zero {
-			if gs, ok := s.client.GroupSketches(req.Scope.L4); ok {
+			gs, ok, err := s.client.GroupSketches(ctx, req.Scope.L4)
+			if err != nil {
+				return QueueOverviewResp{}, err
+			}
+			if ok {
 				resp.GroupCardinality = &GroupCardinalitySummary{
 					GroupScope:          scopeIDString(gs.GroupScope),
 					EstimatedUniqueKeys: gs.EstimatedUniqueKeys,
@@ -330,7 +343,10 @@ func (s *Shard) InspectBucket(ctx context.Context, req InspectBucketReq) (Inspec
 		nowMS = s.clock.NowMS()
 	}
 
-	insp, found := s.client.InspectBucket(ptr)
+	insp, found, err := s.client.InspectBucket(ctx, ptr)
+	if err != nil {
+		return InspectBucketResp{}, err
+	}
 	if !found {
 		return InspectBucketResp{
 			SampledAtMS: nowMS,
@@ -373,10 +389,14 @@ func (s *Shard) InspectItem(ctx context.Context, req InspectItemReq) (InspectIte
 		return InspectItemResp{}, stqueue.ErrInvalidArg
 	}
 
-	insp, err := s.client.InspectItem(ctx, ItemIDHash(req.JobID))
+	insp, err := s.client.InspectItem(ctx, stqueue.InspectItemReq{
+		ItemIDHash: ItemIDHash(req.JobID),
+	})
 	if errors.Is(err, stqueue.ErrNotFound) {
 		if hashed := queue.HashID(ctx, req.JobID); hashed != req.JobID {
-			insp, err = s.client.InspectItem(ctx, ItemIDHash(hashed))
+			insp, err = s.client.InspectItem(ctx, stqueue.InspectItemReq{
+				ItemIDHash: ItemIDHash(hashed),
+			})
 		}
 	}
 	if err != nil {
@@ -401,7 +421,9 @@ func (s *Shard) InspectRun(ctx context.Context, runID ulid.ULID) (InspectRunResp
 	}
 
 	nowMS := s.clock.NowMS()
-	groupResp, err := s.client.ItemsByGroup(ctx, runID)
+	groupResp, err := s.client.ItemsByGroup(ctx, stqueue.ItemsByGroupReq{
+		GroupID: runID,
+	})
 	if err != nil {
 		return InspectRunResp{}, err
 	}
@@ -411,7 +433,12 @@ func (s *Shard) InspectRun(ctx context.Context, runID ulid.ULID) (InspectRunResp
 		if err := ctx.Err(); err != nil {
 			return InspectRunResp{}, err
 		}
-		insp, err := s.client.InspectItem(ctx, summary.ItemIDHash)
+		ptr := summary.Pointer
+		insp, err := s.client.InspectItem(ctx, stqueue.InspectItemReq{
+			ItemIDHash: summary.ItemIDHash,
+			Pointer:    &ptr,
+			GroupScope: ptr.Scope.L4,
+		})
 		if err != nil {
 			if errors.Is(err, stqueue.ErrNotFound) {
 				continue
@@ -516,25 +543,25 @@ func (s *Shard) configuredBucketsForScope(ctx context.Context, scope stqueue.Sco
 }
 
 func (s *Shard) peekDecodedBucket(ctx context.Context, ptr stqueue.PointerKey, fromMS, untilMS int64, limit int) ([]*queue.QueueItem, error) {
-	stored, err := s.client.PeekPointer(ctx, stqueue.PeekPointerReq{
-		Pointer:  ptr,
-		FromMS:   fromMS,
-		UntilMS:  untilMS,
-		MaxItems: limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*queue.QueueItem, 0, len(stored))
-	for _, st := range stored {
+	var out []*queue.QueueItem
+	var decErr error
+	if err := s.forEachPointerStoredItemWithBatch(ctx, ptr, fromMS, untilMS, limit, func(st stqueue.StoredItem) bool {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			decErr = err
+			return false
 		}
 		qi, err := DecodeStoredItem(st)
 		if err != nil {
-			return nil, err
+			decErr = err
+			return false
 		}
 		out = append(out, qi)
+		return limit <= 0 || len(out) < limit
+	}); err != nil {
+		return nil, err
+	}
+	if decErr != nil {
+		return nil, decErr
 	}
 	return out, nil
 }

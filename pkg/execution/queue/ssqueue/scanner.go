@@ -399,7 +399,7 @@ func (s *Shard) processClaimedBatch(
 		// UnpauseScope resumes immediately). In cluster mode, ClaimBatch apply
 		// on the primary already enforces scope pauses (D11), avoiding 4 extra
 		// client-side IsScopePaused RPCs per item.
-		if !isCluster && s.isPointerScopePaused(ptr) {
+		if !isCluster && s.isPointerScopePaused(ctx, ptr) {
 			unclaimRemaining(idx, 0)
 			return
 		}
@@ -456,20 +456,21 @@ func (s *Shard) processClaimedBatch(
 
 		// 6. Confirm the provisional lease (clears awaitingConfirm deferral on readyHub).
 		// In cluster mode ClaimWork is always provisional (D5), so every item is
-		// confirmed even when CapacityManager is nil.
+		// confirmed even when CapacityManager is nil. Use the server-committed
+		// lease expiry rather than recomputing from the local clock (D11).
 		if ci.Provisional || isCluster {
-			if err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			confirmedExpiryMS, err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 				ItemIDHash: ci.ItemIDHash,
 				LeaseToken: ci.LeaseToken,
 				LeaseTTLMS: s.opts.leaseTTL.Milliseconds(),
 				ClientID:   s.opts.clientID,
-			}); err != nil {
+			})
+			if err != nil {
 				releaseSem()
 				s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease)
 				continue
 			}
 
-			confirmedExpiryMS := s.clock.NowMS() + s.opts.leaseTTL.Milliseconds()
 			confirmedLeaseID := EncodeLeaseID(confirmedExpiryMS, slot, ci.LeaseToken)
 			qi.LeaseID = &confirmedLeaseID
 		}
@@ -517,11 +518,21 @@ func (s *Shard) isItemAllowedByFilters(ctx context.Context, qi queue.QueueItem, 
 	return true
 }
 
-func (s *Shard) isPointerScopePaused(ptr stqueue.PointerKey) bool {
-	return s.client.IsScopePaused(stqueue.ScopeLevelL4, ptr.Scope.L4) ||
-		s.client.IsScopePaused(stqueue.ScopeLevelL3, ptr.Scope.L3) ||
-		s.client.IsScopePaused(stqueue.ScopeLevelL2, ptr.Scope.L2) ||
-		s.client.IsScopePaused(stqueue.ScopeLevelL1, ptr.Scope.L1)
+func (s *Shard) isPointerScopePaused(ctx context.Context, ptr stqueue.PointerKey) bool {
+	for _, check := range [...]struct {
+		level uint8
+		id    [16]byte
+	}{
+		{stqueue.ScopeLevelL4, ptr.Scope.L4},
+		{stqueue.ScopeLevelL3, ptr.Scope.L3},
+		{stqueue.ScopeLevelL2, ptr.Scope.L2},
+		{stqueue.ScopeLevelL1, ptr.Scope.L1},
+	} {
+		if paused, err := s.client.IsScopePaused(ctx, check.level, check.id); err == nil && paused {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Shard) isItemPaused(ctx context.Context, qi queue.QueueItem, qopts *queue.QueueOptions) bool {

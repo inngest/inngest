@@ -164,7 +164,8 @@ func TestEmbeddedE2E_BasicEnqueueRunAck(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(0), depth)
 
-	snap := shard.Inspect(context.Background(), ssqueue.InspectOptions{GroupScope: &fnID})
+	snap, err := shard.Inspect(context.Background(), ssqueue.InspectOptions{GroupScope: &fnID})
+	require.NoError(t, err)
 	require.Equal(t, int64(0), snap.Stats.BacklogSize)
 	require.Equal(t, int64(0), snap.Stats.InProgCount)
 	require.NotNil(t, snap.GroupSketch)
@@ -459,7 +460,8 @@ func TestEmbeddedE2E_ProvisionalUnclaimParkAndCapacityReleasedWake(t *testing.T)
 
 	// Wait until item 2 hits concurrency limit and parks the pointer.
 	require.Eventually(t, func() bool {
-		return cm.blocked.Load() >= 1 && shard.Inspect(ctx, ssqueue.InspectOptions{}).Stats.ParkedPointerCount == 1
+		snap, err := shard.Inspect(ctx, ssqueue.InspectOptions{})
+		return err == nil && cm.blocked.Load() >= 1 && snap.Stats.ParkedPointerCount == 1
 	}, 2*time.Second, 10*time.Millisecond, "expected pointer to park after hitting concurrency limit")
 
 	// Release item 1; CapacityReleased must wake item 2 immediately (well under
@@ -534,7 +536,8 @@ func TestEmbedded_ExtendLeaseStaleTokenAndScavenge(t *testing.T) {
 	require.Len(t, claimed.Items, 1)
 	require.Equal(t, uint32(1), claimed.Items[0].ScavengeCount)
 
-	snap := shard.Inspect(ctx, ssqueue.InspectOptions{})
+	snap, err := shard.Inspect(ctx, ssqueue.InspectOptions{})
+	require.NoError(t, err)
 	require.NotEmpty(t, snap.ClientDeaths.Clients)
 }
 
@@ -1028,10 +1031,11 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 
 	// ConfirmLease immediately clears awaitingConfirm on ptr1 so its 2nd item
 	// becomes claimable right away.
-	require.NoError(t, lb.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+	_, err = lb.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 		ItemIDHash: claim1.Items[0].ItemIDHash,
 		LeaseToken: claim1.Items[0].LeaseToken,
-	}))
+	})
+	require.NoError(t, err)
 	require.False(t, hub.IsAwaitingConfirm(ptr1), "ConfirmLease must immediately release awaitingConfirm deferral")
 
 	claim3, err := lb.ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Provisional: false, Timeout: 50 * time.Millisecond})
@@ -1040,10 +1044,11 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	require.Equal(t, ptr1, claim3.Pointer, "ptr1's second item must be immediately claimable after ConfirmLease")
 
 	// Clean up part 1 leases.
-	require.NoError(t, lb.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+	_, err = lb.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 		ItemIDHash: claim2.Items[0].ItemIDHash,
 		LeaseToken: claim2.Items[0].LeaseToken,
-	}))
+	})
+	require.NoError(t, err)
 	claim4, err := lb.ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Provisional: false, Timeout: 50 * time.Millisecond})
 	require.NoError(t, err)
 	for _, it := range append(append(claim1.Items, claim2.Items...), append(claim3.Items, claim4.Items...)...) {
@@ -1285,14 +1290,15 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, ckptLSN, uint64(0))
 
-	st := shard.Client().Stats()
+	st, err := shard.Client().Stats(ctx)
+	require.NoError(t, err)
 	require.Greater(t, st.ColdItemCount, int64(0), "expected items beyond MaxKHot=4 to spill to coldqueue")
 	require.Equal(t, int64(total), st.BacklogSize)
 
 	// Locate at least one confirmed cold-spilled item and verify LoadQueueItem + ItemExists.
 	coldCount := 0
 	for i, qi := range enqueued {
-		raw, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+		raw, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(qi.ID)})
 		require.NoError(t, err)
 		if raw.Location == stqueue.ItemLocCold {
 			coldCount++
@@ -1356,7 +1362,8 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 
 	// Verify ScopeStats / PartitionSize / StatusCount / PartitionByID / RunningCount.
 	scopePath := ssqueue.ScopePathForScope(scope, "")
-	ss := shard.ScopeStats(scopePath, stqueue.ScopeLevelL4)
+	ss, err := shard.ScopeStats(ctx, scopePath, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
 	require.Equal(t, int64(total), ss.ReadyCount+ss.ColdCount+ss.FutureCount)
 	require.Greater(t, ss.ColdCount, int64(0))
 	require.Equal(t, int64(0), ss.InProgCount)
@@ -1455,7 +1462,7 @@ func TestSSQueue_UnleasedMutateItemByID_HotAndCold(t *testing.T) {
 	// Partition indices into verified hot vs cold items.
 	var hotIdxs, coldIdxs []int
 	for i, qi := range items {
-		si, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+		si, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(qi.ID)})
 		require.NoError(t, err)
 		switch si.Location {
 		case stqueue.ItemLocHot:
@@ -1785,7 +1792,9 @@ func TestSSQueue_ReplicatedScopePriorityAndPauseSurvivesRestart(t *testing.T) {
 		Level:   stqueue.ScopeLevelL4,
 		ScopeID: fnPaused,
 	}))
-	require.True(t, shard1.IsScopePaused(stqueue.ScopeLevelL4, fnPaused))
+	paused1, err := shard1.IsScopePaused(ctx, stqueue.ScopeLevelL4, fnPaused)
+	require.NoError(t, err)
+	require.True(t, paused1)
 
 	_, err = shard1.FlushAndCheckpoint(ctx)
 	require.NoError(t, err)
@@ -1799,7 +1808,9 @@ func TestSSQueue_ReplicatedScopePriorityAndPauseSurvivesRestart(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, shard2.Close()) })
 
-	require.True(t, shard2.IsScopePaused(stqueue.ScopeLevelL4, fnPaused))
+	paused2, err := shard2.IsScopePaused(ctx, stqueue.ScopeLevelL4, fnPaused)
+	require.NoError(t, err)
+	require.True(t, paused2)
 	hub2 := shard2.LocalBackend().ReadyHub()
 	require.Equal(t, uint16(10), hub2.EffectivePriority(stqueue.PointerKey{Scope: stqueue.ScopePath{L1: acctID, L2: envID, L4: fnLow}}))
 	require.Equal(t, uint16(1000), hub2.EffectivePriority(stqueue.PointerKey{Scope: stqueue.ScopePath{L1: acctID, L2: envID, L4: fnHigh}}))
@@ -1833,7 +1844,9 @@ func TestSSQueue_ReplicatedScopePriorityAndPauseSurvivesRestart(t *testing.T) {
 
 	// Unpause fnPaused via UnpauseFunction -> immediately dispatches!
 	require.NoError(t, shard2.UnpauseFunction(ctx, queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnPaused}))
-	require.False(t, shard2.IsScopePaused(stqueue.ScopeLevelL4, fnPaused))
+	pausedAfter, err := shard2.IsScopePaused(ctx, stqueue.ScopeLevelL4, fnPaused)
+	require.NoError(t, err)
+	require.False(t, pausedAfter)
 
 	cw, err := shard2.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 4, Timeout: 100 * time.Millisecond})
 	require.NoError(t, err)
@@ -1901,7 +1914,7 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 
 	// Verify WithBucketFunc custom tenant override sets BucketVer=42 for vipAcctID.
 	vipQI := enqueueKeyed(vipAcctID, vipFnID, "vip-job", "vip-key-1", now)
-	vipStored, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(vipQI.ID))
+	vipStored, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(vipQI.ID)})
 	require.NoError(t, err)
 	require.Equal(t, uint32(42), vipStored.Pointer.BucketVer)
 	require.NoError(t, shard.DequeueByJobID(ctx, vipQI.ID))
@@ -1915,20 +1928,23 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 		freeItems[i] = enqueueKeyed(acctID, fnID, freeRawIDs[i], fmt.Sprintf("tenant-key-%02d", i), now)
 	}
 
-	freeStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	freeStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
 	require.LessOrEqual(t, freeStats.PointerCount, int64(4), "Free plan (N=4) must fold 20 distinct keys into <= 4 buckets")
 	require.Greater(t, freeStats.PointerCount, int64(0))
 	freePtrCount := freeStats.PointerCount
 
 	// Park one of the Free-tier pointers (simulating constraint exhaustion under Free tier).
-	freeStored0, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(freeItems[0].ID))
+	freeStored0, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(freeItems[0].ID)})
 	require.NoError(t, err)
 	parkedFreePtr := freeStored0.Pointer
 	require.NoError(t, shard.Client().ParkBucket(ctx, stqueue.ParkBucketReq{
 		Pointer:  parkedFreePtr,
 		WakeAtMS: clk.Now().Add(10 * time.Minute).UnixMilli(),
 	}))
-	require.Equal(t, int64(1), shard.ScopeStats(fnScope, stqueue.ScopeLevelL4).ParkedCount)
+	parkedStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), parkedStats.ParkedCount)
 
 	// Phase 2a: Upgrade to $99 plan (16 buckets) and enqueue 4 distinct keys.
 	tierBuckets.Store(16)
@@ -1936,7 +1952,8 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	for i := range proCount {
 		enqueueKeyed(acctID, fnID, fmt.Sprintf("pro-job-%02d", i), fmt.Sprintf("pro-key-%02d", i), now)
 	}
-	proStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	proStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
 	require.LessOrEqual(t, proStats.PointerCount, freePtrCount+proCount)
 
 	// Phase 2b: Upgrade to Enterprise plan (2^21 = 2,097,152 buckets!) and enqueue 5 distinct keys.
@@ -1946,7 +1963,8 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	for i := range entCount {
 		lastEntItem = enqueueKeyed(acctID, fnID, fmt.Sprintf("ent-job-%02d", i), fmt.Sprintf("ent-key-%02d", i), now)
 	}
-	entStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	entStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
 	require.LessOrEqual(t, entStats.PointerCount, proStats.PointerCount+entCount,
 		"Enterprise 2^21 bucket space must allocate pointers lazily (<= 5 new pointers for 5 keys, 0 cost for empty buckets)")
 
@@ -1965,7 +1983,9 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	// Phase 3: CapacityReleased called with an Enterprise-tier item MUST wake the
 	// parked legacy Free-tier bucket immediately!
 	shard.CapacityReleased(ctx, lastEntItem)
-	require.Equal(t, int64(0), shard.ScopeStats(fnScope, stqueue.ScopeLevelL4).ParkedCount,
+	unparkedStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), unparkedStats.ParkedCount,
 		"CapacityReleased must wake parked legacy Free-tier buckets after plan upgrade")
 
 	// Advance clock by 2ms so rescheduled free-job-01 is also due, then drain ALL items.
@@ -1991,7 +2011,8 @@ func TestSSQueue_WithBucketFunc_TenantOverrideAndFreeToPaidUpgrade(t *testing.T)
 	require.True(t, seen[freeRawIDs[1]], "rescheduled legacy item must execute")
 
 	// All legacy and new buckets must auto-prune back to 0 active pointers!
-	finalStats := shard.ScopeStats(fnScope, stqueue.ScopeLevelL4)
+	finalStats, err := shard.ScopeStats(ctx, fnScope, stqueue.ScopeLevelL4)
+	require.NoError(t, err)
 	require.Equal(t, int64(0), finalStats.PointerCount, "drained legacy + upgraded buckets must prune to 0 pointers")
 	require.Equal(t, int64(0), finalStats.ReadyCount+finalStats.ColdCount+finalStats.FutureCount+finalStats.InProgCount)
 }
@@ -2064,12 +2085,12 @@ func TestSSQueue_FirstClassAttemptLifecycleAndResetWithoutPayloadRewrite(t *test
 
 	// 4. ResetAttemptsByJobID updates authoritative Attempt -> 0 without payload rewrite,
 	//    and DecodeStoredItem / InspectItem / DecodeClaimedItem all surface Attempt == 0.
-	beforeRaw, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+	beforeRaw, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(qi.ID)})
 	require.NoError(t, err)
 
 	require.NoError(t, shard.ResetAttemptsByJobID(ctx, scope, qi.ID))
 
-	afterRaw, err := shard.Client().GetItem(ctx, ssqueue.ItemIDHash(qi.ID))
+	afterRaw, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ssqueue.ItemIDHash(qi.ID)})
 	require.NoError(t, err)
 	require.Equal(t, uint32(0), afterRaw.Attempt)
 	require.Equal(t, beforeRaw.Payload, afterRaw.Payload, "ResetAttemptsByJobID must not rewrite payload bytes")
@@ -2132,8 +2153,10 @@ func TestSSQueue_PauseNilUUID_LeaseOver32_IdempotencyCap_UTF8Sample(t *testing.T
 	require.NotNil(t, lid)
 
 	// All 44 bystanders must have been unclaimed back into the queue (InProgCount == 1).
-	require.Equal(t, int64(1), shard.Client().Stats().InProgCount)
-	require.Equal(t, int64(44), shard.Client().Stats().BacklogSize)
+	stDeep, err := shard.Client().Stats(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), stDeep.InProgCount)
+	require.Equal(t, int64(44), stDeep.BacklogSize)
 
 	// 3. Dequeue with WithIdempotencyTTL(2h) caps at 30m in seenRing with ZERO KV idemp: calls.
 	target.LeaseID = lid
@@ -2233,8 +2256,10 @@ func TestSSQueue_RequeueByJobIDRejectsActiveLease(t *testing.T) {
 
 	qi.LeaseID = nextLid
 	require.NoError(t, shard.Dequeue(ctx, qi, queue.DequeueMatchItemLease()))
-	require.Equal(t, int64(0), shard.Client().Stats().InProgCount)
-	require.Equal(t, int64(0), shard.Client().Stats().BacklogSize)
+	stEnd, err := shard.Client().Stats(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), stEnd.InProgCount)
+	require.Equal(t, int64(0), stEnd.BacklogSize)
 }
 
 func TestSSQueue_ItemsByPartition_YieldsOver5000Items(t *testing.T) {
@@ -2798,7 +2823,7 @@ func TestSSQueue_ItemKeyAndMutateGroupScopeHint(t *testing.T) {
 	t.Cleanup(func() { _ = lb.Close() })
 
 	spy := &mutateSpyQueueClient{QueueClient: lb}
-	shard, err := ssqueue.NewCluster(spy, nil, ssqueue.WithClock(clk))
+	shard, err := ssqueue.NewCluster(spy, ssqueue.NewMemKV(clk), ssqueue.WithClock(clk))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, shard.Close()) })
 

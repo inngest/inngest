@@ -44,7 +44,10 @@ type KVBackend interface {
 	//   expectedVersion > 0: compare-and-swap against exact version
 	// ttl <= 0 clears any expiration.
 	Put(ctx context.Context, key string, value []byte, ttl time.Duration, expectedVersion int64) (uint64, error)
-	// Delete removes key. expectedVersion < 0 deletes unconditionally.
+	// Delete removes key.
+	//   expectedVersion < 0: unconditional delete
+	//   expectedVersion == 0: fails with ErrKVConflict if live (no-op if absent)
+	//   expectedVersion > 0: compare-and-swap against exact version
 	Delete(ctx context.Context, key string, expectedVersion int64) error
 	Close() error
 }
@@ -188,6 +191,9 @@ func (m *MemKV) Delete(_ context.Context, key string, expectedVersion int64) err
 	if exists && m.isExpiredLocked(cur, nowMS) {
 		delete(m.entries, key)
 		exists = false
+	}
+	if expectedVersion == 0 && exists {
+		return ErrKVConflict
 	}
 	if expectedVersion > 0 && (!exists || cur.Version != uint64(expectedVersion)) {
 		return ErrKVConflict

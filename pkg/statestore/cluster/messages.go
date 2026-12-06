@@ -89,14 +89,39 @@ const (
 	MsgAdminForceElect        uint8 = 102
 
 	// Extended State Store Client RPCs (128..191) — Queue shard RPCs.
-	MsgQueueEnqueue        uint8 = 128
-	MsgQueueClaimBatch     uint8 = 129
-	MsgQueueClaimWork      uint8 = 130
-	MsgQueueConfirmLease   uint8 = 131
-	MsgQueueExtendLease    uint8 = 132
-	MsgQueueAckLease       uint8 = 133
-	MsgQueueRequeue        uint8 = 134
-	MsgQueueUnclaimAndPark uint8 = 135
+	MsgQueueEnqueue           uint8 = 128
+	MsgQueueClaimBatch        uint8 = 129
+	MsgQueueClaimWork         uint8 = 130
+	MsgQueueConfirmLease      uint8 = 131
+	MsgQueueExtendLease       uint8 = 132
+	MsgQueueAckLease          uint8 = 133
+	MsgQueueRequeue           uint8 = 134
+	MsgQueueUnclaimAndPark    uint8 = 135
+	MsgQueueCommitLease       uint8 = 136
+	MsgQueueCancelItem        uint8 = 137
+	MsgQueueCancelPointer     uint8 = 138
+	MsgQueueCancelGroup       uint8 = 139
+	MsgQueueBulkCancel        uint8 = 140
+	MsgQueueParkBucket        uint8 = 141
+	MsgQueueWakeGroup         uint8 = 142
+	MsgQueueScavenge          uint8 = 143
+	MsgQueueItemsByGroup      uint8 = 144
+	MsgQueueStats             uint8 = 145
+	MsgQueueGroupSketches     uint8 = 146
+	MsgQueueTelemetrySnapshot uint8 = 147
+	MsgQueueClientDeathStats  uint8 = 148
+	MsgQueueInspectBucket     uint8 = 149
+	MsgQueueInspectItem       uint8 = 150
+	MsgQueueSetScopePriority  uint8 = 151
+	MsgQueuePauseScope        uint8 = 152
+	MsgQueueUnpauseScope      uint8 = 153
+	MsgQueueIsScopePaused     uint8 = 154
+	MsgQueueGetItem           uint8 = 155
+	MsgQueuePeekPointer       uint8 = 156
+	MsgQueueScopeStats        uint8 = 157
+	MsgQueueListPointers      uint8 = 158
+	MsgQueueReadyPointers     uint8 = 159
+	MsgQueueMutateItemByID    uint8 = 160
 )
 
 const (

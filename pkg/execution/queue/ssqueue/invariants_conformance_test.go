@@ -87,7 +87,9 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 		Pointer: parkedPtr,
 		TTLMS:   int64((2 * time.Minute).Milliseconds()),
 	}))
-	require.Equal(t, int64(1), shard.Client().Stats().ParkedPointerCount, "fnParked pointer must be parked before checkpoint")
+	stBefore, err := shard.Client().Stats(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), stBefore.ParkedPointerCount, "fnParked pointer must be parked before checkpoint")
 
 	// 3. Paused scope (enqueued due, then L4 scope paused).
 	qiPaused, err := shard.EnqueueItem(ctx, mkQI(fnPaused, "nonready-paused-1", baseTime), baseTime, queue.EnqueueOpts{})
@@ -108,7 +110,9 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 	require.NotNil(t, leaseID)
 
 	// Confirm 0 ready pointers remain before checkpoint + restart!
-	require.Empty(t, shard.Client().ReadyPointers(), "all 4 pointers should be non-ready before checkpoint")
+	readyBefore, err := shard.Client().ReadyPointers(ctx)
+	require.NoError(t, err)
+	require.Empty(t, readyBefore, "all 4 pointers should be non-ready before checkpoint")
 
 	// Checkpoint, close, and reopen from disk so in-memory liveByID starts empty.
 	_, err = shard.FlushAndCheckpoint(ctx)
@@ -339,12 +343,13 @@ func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Len(t, c2.Items, 1)
-		require.NoError(t, cli.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+		_, err = cli.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 			ItemIDHash: c2.Items[0].ItemIDHash,
 			LeaseToken: c2.Items[0].LeaseToken,
 			LeaseTTLMS: 30_000,
 			ClientID:   "w1",
-		}))
+		})
+		require.NoError(t, err)
 
 		c3, err := cli.ClaimWork(ctx, ClaimWorkReq{
 			MaxItems:   1,
@@ -388,12 +393,13 @@ func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Len(t, c2.Items, 1)
-		require.NoError(t, cli.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+		_, err = cli.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 			ItemIDHash: c2.Items[0].ItemIDHash,
 			LeaseToken: c2.Items[0].LeaseToken,
 			LeaseTTLMS: 30_000,
 			ClientID:   "w1",
-		}))
+		})
+		require.NoError(t, err)
 
 		c3, err := cli.ClaimWork(ctx, ClaimWorkReq{
 			MaxItems:   1,
@@ -758,13 +764,13 @@ func TestSSQueue_LeaseUsesProvisionalAndUnclaimFallback(t *testing.T) {
 	require.Equal(t, baseTime.Add(30*time.Second).UnixMilli(), expMS)
 
 	// Target item is confirmed (not provisional) and bystanders have Attempt==0, ScavengeCount==0, unleased.
-	storedTarget, err := shard.Client().GetItem(ctx, ItemIDHash(qi2.ID))
+	storedTarget, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ItemIDHash(qi2.ID)})
 	require.NoError(t, err)
 	require.True(t, storedTarget.InProgress)
 	require.False(t, storedTarget.Provisional)
 
 	for _, b := range []queue.QueueItem{qi0, qi1} {
-		st, err := shard.Client().GetItem(ctx, ItemIDHash(b.ID))
+		st, err := shard.Client().GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ItemIDHash(b.ID)})
 		require.NoError(t, err)
 		require.False(t, st.InProgress)
 		require.Equal(t, uint32(0), st.Attempt)
@@ -810,9 +816,12 @@ func TestSSQueue_LeaseUsesProvisionalAndUnclaimFallback(t *testing.T) {
 
 	// Both healthy siblings MUST be returned to the queue (0 leaked in-progress leases)
 	// and the bucket MUST be parked until parkWake.
-	require.Equal(t, int64(0), shard.Client().Stats().InProgCount, "healthy siblings must not leak in-progress leases")
-	require.Equal(t, int64(2), shard.Client().Stats().BacklogSize)
-	insp, ok := shard.Client().InspectBucket(ptr)
+	stAfter, err := shard.Client().Stats(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), stAfter.InProgCount, "healthy siblings must not leak in-progress leases")
+	require.Equal(t, int64(2), stAfter.BacklogSize)
+	insp, ok, err := shard.Client().InspectBucket(ctx, ptr)
+	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, insp.Parked)
 	require.Equal(t, parkWake, insp.ParkWakeAtMS)

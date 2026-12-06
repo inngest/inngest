@@ -845,7 +845,769 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		})
 		return msgID, b, encErr
 
+	case MsgQueueCommitLease:
+		req, err := DecodeQueueCommitLeaseReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, tbl, err := n.validateQueueShardByLease(req.Header, req.Req.Ack.LeaseToken, true)
+		if err != nil {
+			b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		if tbl != nil {
+			for i := range req.Req.Next {
+				if target, ok := tbl.RouteQueueGroup(req.Req.Next[i].Pointer.Scope.L4); ok && target.ShardID != req.Header.ShardID {
+					b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{
+						Err: EncodeWireError(fmt.Errorf("cluster: commit lease next[%d] routes to shard %d, expected %d: %w",
+							i, target.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)),
+					})
+					return msgID, b, encErr
+				}
+			}
+		}
+		var results []stqueue.EnqueueResp
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			results, opErr = qTbl.CommitLease(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		if err != nil {
+			results = nil
+		}
+		b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{
+			Err:     EncodeWireError(err),
+			Results: results,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueCancelItem:
+		req, err := DecodeQueueCancelItemReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Req.Pointer.Scope.L4 != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.CancelItem(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueCancelPointer:
+		req, err := DecodeQueueCancelPointerReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, true)
+		if err != nil {
+			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.CancelPointer(ctx, req.Pointer)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueCancelGroup:
+		req, err := DecodeQueueCancelGroupReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Req.GroupScope != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, true)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.CancelGroup(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueBulkCancel:
+		req, err := DecodeQueueBulkCancelReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Req.GroupScope != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, true)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.BulkCancel(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueParkBucket:
+		req, err := DecodeQueueParkBucketReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		if err != nil {
+			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.ParkBucket(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueWakeGroup:
+		req, err := DecodeQueueWakeGroupReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, wakeGroupScope(req.Req), true)
+		if err != nil {
+			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.WakeGroup(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueScavenge:
+		req, err := DecodeQueueScavengeReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, true)
+		if err != nil {
+			b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var res stqueue.ScavengeResp
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			res, opErr = qTbl.Scavenge(ctx, req.Req)
+			return opErr
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		if err != nil {
+			res = stqueue.ScavengeResp{}
+		}
+		b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueItemsByGroup:
+		req, err := DecodeQueueItemsByGroupReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueItemsByGroupResp(QueueItemsByGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Req.GroupScope != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, false)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueItemsByGroupResp(QueueItemsByGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var res stqueue.ItemsByGroupResp
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			res, opErr = qTbl.ItemsByGroup(ctx, req.Req.GroupID)
+			return opErr
+		})
+		var truncated bool
+		if err = recheckRead(ms, err); err != nil {
+			res = stqueue.ItemsByGroupResp{}
+		} else {
+			res.Items, truncated = truncateItemsByGroup(res.Items, queueBulkResponseMaxBytes())
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueItemsByGroupResp(QueueItemsByGroupResp{
+			Err:       EncodeWireError(err),
+			GroupID:   res.GroupID,
+			Items:     res.Items,
+			Truncated: truncated,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueStats:
+		req, err := DecodeQueueStatsReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueStatsResp(QueueStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		if err != nil {
+			b, encErr := EncodeQueueStatsResp(QueueStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var stats stqueue.QueueStats
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			stats = qTbl.Stats()
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			stats = stqueue.QueueStats{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueStatsResp(QueueStatsResp{
+			Err:   EncodeWireError(err),
+			Stats: stats,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueGroupSketches:
+		req, err := DecodeQueueGroupSketchesReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.GroupScope, false)
+		if err != nil {
+			b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			snap  stqueue.GroupSketchesSnapshot
+			found bool
+		)
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			snap, found = qTbl.GroupSketches(req.GroupScope)
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			snap = stqueue.GroupSketchesSnapshot{}
+			found = false
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{
+			Err:      EncodeWireError(err),
+			Found:    found,
+			Snapshot: snap,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueTelemetrySnapshot:
+		req, err := DecodeQueueTelemetrySnapshotReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		if err != nil {
+			b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var snap stqueue.TopKSnapshot
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			snap = qTbl.TelemetrySnapshot(req.NowMS, req.Opts)
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			snap = stqueue.TopKSnapshot{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{
+			Err:      EncodeWireError(err),
+			Snapshot: snap,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueClientDeathStats:
+		req, err := DecodeQueueClientDeathStatsReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		if err != nil {
+			b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var snap stqueue.ClientDeathSnapshot
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			snap = qTbl.ClientDeathStats()
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			snap = stqueue.ClientDeathSnapshot{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{
+			Err:      EncodeWireError(err),
+			Snapshot: snap,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueInspectBucket:
+		req, err := DecodeQueueInspectBucketReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, false)
+		if err != nil {
+			b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ins   stqueue.BucketInspection
+			found bool
+		)
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			ins, found = qTbl.InspectBucket(req.Pointer)
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			ins = stqueue.BucketInspection{}
+			found = false
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{
+			Err:        EncodeWireError(err),
+			Found:      found,
+			Inspection: ins,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueInspectItem:
+		req, err := DecodeQueueInspectItemReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		if err != nil {
+			b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var ins stqueue.ItemInspection
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			ins, opErr = qTbl.InspectItemByReq(ctx, req.Req)
+			return opErr
+		})
+		if err = recheckRead(ms, err); err != nil {
+			ins = stqueue.ItemInspection{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{
+			Err:        EncodeWireError(err),
+			Inspection: ins,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueSetScopePriority:
+		req, err := DecodeQueueSetScopePriorityReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		switch {
+		case req.Req.Level == stqueue.ScopeLevelPointer:
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		case req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zeroScope:
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
+		default:
+			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.SetScopePriority(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueuePauseScope:
+		req, err := DecodeQueuePauseScopeReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+		}
+		if err != nil {
+			b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.PauseScope(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueUnpauseScope:
+		req, err := DecodeQueueUnpauseScopeReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.UnpauseScope(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
+	case MsgQueueIsScopePaused:
+		req, err := DecodeQueueIsScopePausedReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueIsScopePausedResp(QueueIsScopePausedResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Level == stqueue.ScopeLevelL4 && req.ScopeID != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.ScopeID, false)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueIsScopePausedResp(QueueIsScopePausedResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var paused bool
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			paused = qTbl.IsScopePaused(req.Level, req.ScopeID)
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			paused = false
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueIsScopePausedResp(QueueIsScopePausedResp{
+			Err:    EncodeWireError(err),
+			Paused: paused,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueGetItem:
+		req, err := DecodeQueueGetItemReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		if err != nil {
+			b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var item stqueue.StoredItem
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			item, opErr = qTbl.GetItemByReq(ctx, req.Req)
+			return opErr
+		})
+		if err = recheckRead(ms, err); err != nil {
+			item = stqueue.StoredItem{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{
+			Err:  EncodeWireError(err),
+			Item: item,
+		})
+		return msgID, b, encErr
+
+	case MsgQueuePeekPointer:
+		req, err := DecodeQueuePeekPointerReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+		if err != nil {
+			b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var items []stqueue.StoredItem
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			var opErr error
+			items, opErr = qTbl.PeekPointer(ctx, req.Req)
+			return opErr
+		})
+		var truncated bool
+		if err = recheckRead(ms, err); err != nil {
+			items = nil
+		} else {
+			items, truncated = truncatePeekPointerItems(items, queueBulkResponseMaxBytes())
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{
+			Err:       EncodeWireError(err),
+			Items:     items,
+			Truncated: truncated,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueScopeStats:
+		req, err := DecodeQueueScopeStatsReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueScopeStatsResp(QueueScopeStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Level == stqueue.ScopeLevelL4 && req.Scope.L4 != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Scope.L4, false)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueScopeStatsResp(QueueScopeStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var stats stqueue.ScopeStatsResp
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			stats = qTbl.ScopeStats(req.Scope, req.Level)
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			stats = stqueue.ScopeStatsResp{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueScopeStatsResp(QueueScopeStatsResp{
+			Err:   EncodeWireError(err),
+			Stats: stats,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueListPointers:
+		req, err := DecodeQueueListPointersReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueListPointersResp(QueueListPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.Level == stqueue.ScopeLevelL4 && req.Scope.L4 != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Scope.L4, false)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueListPointersResp(QueueListPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var ptrs []stqueue.PointerSummary
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			ptrs = qTbl.ListPointers(req.Scope, req.Level)
+			return nil
+		})
+		var truncated bool
+		if err = recheckRead(ms, err); err != nil {
+			ptrs = nil
+		} else {
+			ptrs, truncated = truncateListPointers(ptrs, queueBulkResponseMaxBytes())
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueListPointersResp(QueueListPointersResp{
+			Err:       EncodeWireError(err),
+			Pointers:  ptrs,
+			Truncated: truncated,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueReadyPointers:
+		req, err := DecodeQueueReadyPointersReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		if err != nil {
+			b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var events []stqueue.ReadyEvent
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			events = qTbl.ReadyPointers()
+			return nil
+		})
+		var truncated bool
+		if err = recheckRead(ms, err); err != nil {
+			events = nil
+		} else {
+			events, truncated = truncateReadyPointers(events, queueBulkResponseMaxBytes())
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{
+			Err:       EncodeWireError(err),
+			Events:    events,
+			Truncated: truncated,
+		})
+		return msgID, b, encErr
+
+	case MsgQueueMutateItemByID:
+		req, err := DecodeQueueMutateItemByIDReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		ms, _, err := n.validateQueueShardDirect(req.Header, true)
+		if err != nil {
+			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			return qTbl.MutateItemByID(ctx, req.Req)
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
+		return msgID, b, encErr
+
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported queue client msgID %d", ErrInvalidMessage, msgID)), nil
 	}
+}
+
+func wakeGroupScope(req stqueue.WakeGroupReq) [16]byte {
+	var zero [16]byte
+	if req.Pointer != nil && req.Pointer.Scope.L4 != zero {
+		return req.Pointer.Scope.L4
+	}
+	return req.GroupScope
+}
+
+func truncatePeekPointerItems(items []stqueue.StoredItem, maxBytes int) ([]stqueue.StoredItem, bool) {
+	if len(items) <= 1 {
+		return items, false
+	}
+	total := queuePeekPointerRespHeaderBytes
+	for i := range items {
+		sz := queueStoredItemWireSize(&items[i])
+		if i >= 1 && total+sz > maxBytes {
+			return items[:i], true
+		}
+		total += sz
+	}
+	return items, false
+}
+
+func truncateListPointers(ptrs []stqueue.PointerSummary, maxBytes int) ([]stqueue.PointerSummary, bool) {
+	if len(ptrs) <= 1 {
+		return ptrs, false
+	}
+	total := queueListPointersRespHeaderBytes
+	for i := range ptrs {
+		if i >= 1 && total+queuePointerSummaryWireSize > maxBytes {
+			return ptrs[:i], true
+		}
+		total += queuePointerSummaryWireSize
+	}
+	return ptrs, false
+}
+
+func truncateReadyPointers(events []stqueue.ReadyEvent, maxBytes int) ([]stqueue.ReadyEvent, bool) {
+	if len(events) <= 1 {
+		return events, false
+	}
+	total := queueReadyPointersRespHeaderBytes
+	for i := range events {
+		if i >= 1 && total+queueReadyEventWireSize > maxBytes {
+			return events[:i], true
+		}
+		total += queueReadyEventWireSize
+	}
+	return events, false
+}
+
+func truncateItemsByGroup(items []stqueue.GroupJobSummary, maxBytes int) ([]stqueue.GroupJobSummary, bool) {
+	if len(items) <= 1 {
+		return items, false
+	}
+	total := queueItemsByGroupRespHeaderBytes
+	for i := range items {
+		if i >= 1 && total+queueGroupJobSummaryWireSize > maxBytes {
+			return items[:i], true
+		}
+		total += queueGroupJobSummaryWireSize
+	}
+	return items, false
 }

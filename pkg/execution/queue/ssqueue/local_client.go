@@ -276,28 +276,55 @@ func (b *LocalBackend) UnpauseScope(ctx context.Context, req stqueue.PauseScopeR
 	return b.table.UnpauseScope(ctx, req)
 }
 
-func (b *LocalBackend) IsScopePaused(level uint8, scopeID [16]byte) bool {
-	return b.table.IsScopePaused(level, scopeID)
+func (b *LocalBackend) IsScopePaused(ctx context.Context, level uint8, scopeID [16]byte) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	return b.table.IsScopePaused(level, scopeID), nil
 }
 
-func (b *LocalBackend) GetItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.StoredItem, error) {
-	return b.table.GetItem(ctx, itemIDHash)
+func (b *LocalBackend) GetItem(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
+	if b.shard != nil {
+		return b.shard.GetItemByReq(ctx, req)
+	}
+	return b.table.GetItemByReq(ctx, req)
 }
 
-func (b *LocalBackend) PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) ([]stqueue.StoredItem, error) {
-	return b.table.PeekPointer(ctx, req)
+func (b *LocalBackend) PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error) {
+	items, err := b.table.PeekPointer(ctx, req)
+	if err != nil {
+		return stqueue.PeekPointerResp{}, err
+	}
+	return stqueue.PeekPointerResp{Items: items}, nil
 }
 
-func (b *LocalBackend) ScopeStats(scope stqueue.ScopePath, level uint8) stqueue.ScopeStatsResp {
-	return b.table.ScopeStats(scope, level)
+func (b *LocalBackend) ScopeStats(ctx context.Context, scope stqueue.ScopePath, level uint8) (stqueue.ScopeStatsResp, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stqueue.ScopeStatsResp{}, err
+		}
+	}
+	return b.table.ScopeStats(scope, level), nil
 }
 
-func (b *LocalBackend) ListPointers(scope stqueue.ScopePath, level uint8) []stqueue.PointerSummary {
-	return b.table.ListPointers(scope, level)
+func (b *LocalBackend) ListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return b.table.ListPointers(scope, level), nil
 }
 
-func (b *LocalBackend) ReadyPointers() []stqueue.ReadyEvent {
-	return b.table.ReadyPointers()
+func (b *LocalBackend) ReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return b.table.ReadyPointers(), nil
 }
 
 func (b *LocalBackend) MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error {
@@ -362,12 +389,12 @@ func (b *LocalBackend) ClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq
 	return b.table.ClaimBatch(ctx, req)
 }
 
-func (b *LocalBackend) ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) error {
-	return b.table.ConfirmLease(ctx, req)
+func (b *LocalBackend) ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
+	return b.table.ConfirmLeaseWithExpiry(ctx, req)
 }
 
-func (b *LocalBackend) ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) error {
-	return b.table.ExtendLease(ctx, req)
+func (b *LocalBackend) ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error) {
+	return b.table.ExtendLeaseWithExpiry(ctx, req)
 }
 
 func (b *LocalBackend) AckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
@@ -418,38 +445,66 @@ func (b *LocalBackend) Scavenge(ctx context.Context, req stqueue.ScavengeReq) (s
 	return resp, err
 }
 
-func (b *LocalBackend) ItemsByGroup(ctx context.Context, groupID [16]byte) (stqueue.ItemsByGroupResp, error) {
-	return b.table.ItemsByGroup(ctx, groupID)
+func (b *LocalBackend) ItemsByGroup(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error) {
+	return b.table.ItemsByGroup(ctx, req.GroupID)
 }
 
-func (b *LocalBackend) Stats() stqueue.QueueStats {
-	return b.table.Stats()
-}
-
-func (b *LocalBackend) GroupSketches(groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool) {
-	return b.table.GroupSketches(groupScope)
-}
-
-func (b *LocalBackend) TelemetrySnapshot(nowMS int64, opts stqueue.TopKOptions) stqueue.TopKSnapshot {
-	return b.table.TelemetrySnapshot(nowMS, opts)
-}
-
-func (b *LocalBackend) ClientDeathStats() stqueue.ClientDeathSnapshot {
-	return b.table.ClientDeathStats()
-}
-
-func (b *LocalBackend) InspectBucket(ptr stqueue.PointerKey) (stqueue.BucketInspection, bool) {
-	if b.shard != nil {
-		return b.shard.InspectBucket(ptr)
+func (b *LocalBackend) Stats(ctx context.Context) (stqueue.QueueStats, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stqueue.QueueStats{}, err
+		}
 	}
-	return b.table.InspectBucket(ptr)
+	return b.table.Stats(), nil
 }
 
-func (b *LocalBackend) InspectItem(ctx context.Context, itemIDHash stqueue.ItemKey) (stqueue.ItemInspection, error) {
-	if b.shard != nil {
-		return b.shard.InspectItem(ctx, itemIDHash)
+func (b *LocalBackend) GroupSketches(ctx context.Context, groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stqueue.GroupSketchesSnapshot{}, false, err
+		}
 	}
-	return b.table.InspectItem(ctx, itemIDHash)
+	snap, ok := b.table.GroupSketches(groupScope)
+	return snap, ok, nil
+}
+
+func (b *LocalBackend) TelemetrySnapshot(ctx context.Context, nowMS int64, opts stqueue.TopKOptions) (stqueue.TopKSnapshot, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stqueue.TopKSnapshot{}, err
+		}
+	}
+	return b.table.TelemetrySnapshot(nowMS, opts), nil
+}
+
+func (b *LocalBackend) ClientDeathStats(ctx context.Context) (stqueue.ClientDeathSnapshot, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stqueue.ClientDeathSnapshot{}, err
+		}
+	}
+	return b.table.ClientDeathStats(), nil
+}
+
+func (b *LocalBackend) InspectBucket(ctx context.Context, ptr stqueue.PointerKey) (stqueue.BucketInspection, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stqueue.BucketInspection{}, false, err
+		}
+	}
+	if b.shard != nil {
+		insp, ok := b.shard.InspectBucket(ptr)
+		return insp, ok, nil
+	}
+	insp, ok := b.table.InspectBucket(ptr)
+	return insp, ok, nil
+}
+
+func (b *LocalBackend) InspectItem(ctx context.Context, req stqueue.InspectItemReq) (stqueue.ItemInspection, error) {
+	if b.shard != nil {
+		return b.shard.InspectItemByReq(ctx, req)
+	}
+	return b.table.InspectItemByReq(ctx, req)
 }
 
 func (b *LocalBackend) Close() error {

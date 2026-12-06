@@ -87,10 +87,10 @@ type fakeClusterQueueClient struct {
 
 	shardIDsFn       func() []uint32
 	claimWorkFn      func(ctx context.Context, req ssqueue.ClaimWorkReq) (ssqueue.ClaimWorkResp, error)
-	confirmLeaseFn   func(ctx context.Context, req stqueue.ConfirmLeaseReq) error
+	confirmLeaseFn   func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
 	ackLeaseFn       func(ctx context.Context, req stqueue.AckLeaseReq) error
 	unclaimAndParkFn func(ctx context.Context, req stqueue.UnclaimAndParkReq) error
-	isScopePausedFn  func(level uint8, scopeID [16]byte) bool
+	isScopePausedFn  func(ctx context.Context, level uint8, scopeID [16]byte) (bool, error)
 }
 
 var (
@@ -113,11 +113,11 @@ func (f *fakeClusterQueueClient) ClaimWork(ctx context.Context, req ssqueue.Clai
 	return ssqueue.ClaimWorkResp{}, ctx.Err()
 }
 
-func (f *fakeClusterQueueClient) ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) error {
+func (f *fakeClusterQueueClient) ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
 	if f.confirmLeaseFn != nil {
 		return f.confirmLeaseFn(ctx, req)
 	}
-	return nil
+	return time.Now().Add(time.Duration(req.LeaseTTLMS) * time.Millisecond).UnixMilli(), nil
 }
 
 func (f *fakeClusterQueueClient) AckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
@@ -134,11 +134,11 @@ func (f *fakeClusterQueueClient) UnclaimAndPark(ctx context.Context, req stqueue
 	return nil
 }
 
-func (f *fakeClusterQueueClient) IsScopePaused(level uint8, scopeID [16]byte) bool {
+func (f *fakeClusterQueueClient) IsScopePaused(ctx context.Context, level uint8, scopeID [16]byte) (bool, error) {
 	if f.isScopePausedFn != nil {
-		return f.isScopePausedFn(level, scopeID)
+		return f.isScopePausedFn(ctx, level, scopeID)
 	}
-	return false
+	return false, nil
 }
 
 func (f *fakeClusterQueueClient) Close() error { return nil }
@@ -292,12 +292,12 @@ func TestScannerClusterPerShardLoopsAndSharedSemaphore(t *testing.T) {
 				Items:   batch,
 			}, nil
 		},
-		confirmLeaseFn: func(ctx context.Context, req stqueue.ConfirmLeaseReq) error {
+		confirmLeaseFn: func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
 			confirmCalls.Add(1)
 			if req.LeaseToken == failConfirmTok {
-				return stqueue.ErrInvalidLease
+				return 0, stqueue.ErrInvalidLease
 			}
-			return nil
+			return time.Now().Add(time.Duration(req.LeaseTTLMS) * time.Millisecond).UnixMilli(), nil
 		},
 	}
 
@@ -603,13 +603,13 @@ func TestScannerClusterDropsClientSidePauseChecksAndCachesMigrationLock(t *testi
 			<-ctx.Done()
 			return ssqueue.ClaimWorkResp{}, ctx.Err()
 		},
-		confirmLeaseFn: func(ctx context.Context, req stqueue.ConfirmLeaseReq) error {
+		confirmLeaseFn: func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
 			confirmCnt.Add(1)
-			return nil
+			return time.Now().Add(time.Duration(req.LeaseTTLMS) * time.Millisecond).UnixMilli(), nil
 		},
-		isScopePausedFn: func(level uint8, scopeID [16]byte) bool {
+		isScopePausedFn: func(ctx context.Context, level uint8, scopeID [16]byte) (bool, error) {
 			isScopePausedCnt.Add(1)
-			return true // would reject everything if called!
+			return true, nil // would reject everything if called!
 		},
 	}
 

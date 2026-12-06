@@ -5,15 +5,38 @@ import (
 	"math"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 )
 
 const (
-	queueClientHeaderSize       = 20 // ShardID(4) + Epoch(8) + TableVersion(8)
-	queuePointerKeyWireSize     = 84 // 4*16 (ScopePath) + BucketVer(4) + BucketID(8) + KeyHash(8)
-	queueItemKeyWireSize        = 16
-	queueClaimedItemMinWireSize = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 8 + 8 + 4 + 1 + 4 + 4 + 4 + 8 + 8
-	queueAckLeaseMinWireSize    = queueItemKeyWireSize + 8 + 4 + 8
+	queueClientHeaderSize            = 20 // ShardID(4) + Epoch(8) + TableVersion(8)
+	queueScopePathWireSize           = 64 // 4*16
+	queuePointerKeyWireSize          = 84 // 4*16 (ScopePath) + BucketVer(4) + BucketID(8) + KeyHash(8)
+	queueItemKeyWireSize             = 16
+	queueClaimedItemMinWireSize      = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 8 + 8 + 4 + 1 + 4 + 4 + 4 + 8 + 8
+	queueAckLeaseMinWireSize         = queueItemKeyWireSize + 8 + 4 + 8
+	queueEnqueueReqMinWireSize       = queuePointerKeyWireSize + 4 + 16 + 8 + 2 + 4 + 2 + 1 + 4 + 4 + 8 + 4 + 2 + 8 + 1
+	queueEnqueueRespWireSize         = 8 + queueItemKeyWireSize + 16
+	queueColdLocHintWireSize         = 4 + 8 + 2 + 1 + 1
+	queueGroupJobSummaryWireSize     = queueItemKeyWireSize + 16 + queuePointerKeyWireSize + 8 + 8 + 1 + 1 + 1 + queueColdLocHintWireSize
+	queueTopKeyEntryMinWireSize      = 8 + 4 + 8 + 8
+	queueStoredItemMinWireSize       = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 4 + 4 + 4 + 1 + 8 + 8 + 4 + 1 + 1
+	queuePointerSummaryWireSize      = queuePointerKeyWireSize + 8*7 + 1 + 8 + 1 + 8 + 1 + 1
+	queueReadyEventWireSize          = 1 + queuePointerKeyWireSize + 8*3 + 2 + 8 + 1 + 8
+	queueBucketRankingMinWireSize    = queuePointerKeyWireSize + 8*5 + 1 + 8 + 8 + 8 + 4 + 8 + 8*3 + 1 + 4
+	queueAccountTrafficWireSize      = 16 + 8*8 + 8*5
+	queueEnvTrafficWireSize          = 32 + 8*8 + 8*5
+	queueFunctionTrafficWireSize     = queueScopePathWireSize + 8*8 + 8*5
+	queueHotKeyTrafficWireSize       = queuePointerKeyWireSize + 8*8 + 8*5
+	queueClientTrafficMinWireSize    = 4 + 8*6 + 8*2
+	queueLittlesLawWireSize          = queueScopePathWireSize + 8*11 + 8*14
+	queueClientDeathEntryMinWireSize = 4 + 8*5
+
+	queuePeekPointerRespHeaderBytes   = 2 + 1 + 4      // WireErrNone(2) + Truncated(1) + Count(4)
+	queueListPointersRespHeaderBytes  = 2 + 1 + 4      // WireErrNone(2) + Truncated(1) + Count(4)
+	queueReadyPointersRespHeaderBytes = 2 + 1 + 4      // WireErrNone(2) + Truncated(1) + Count(4)
+	queueItemsByGroupRespHeaderBytes  = 2 + 16 + 1 + 4 // WireErrNone(2) + GroupID(16) + Truncated(1) + Count(4)
 )
 
 func (w *binWriter) putBytes16(b [16]byte) {
@@ -1114,6 +1137,3297 @@ func EncodeQueueUnclaimAndParkResp(resp QueueUnclaimAndParkResp) ([]byte, error)
 func DecodeQueueUnclaimAndParkResp(b []byte) (QueueUnclaimAndParkResp, error) {
 	r := newBinReader(b)
 	var resp QueueUnclaimAndParkResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- Shared Extended Queue Codec Helpers ---
+
+func (w *binWriter) putFloat64(v float64) {
+	w.putUint64(math.Float64bits(v))
+}
+
+func (r *binReader) getFloat64() (float64, error) {
+	bits, err := r.getUint64()
+	if err != nil {
+		return 0, err
+	}
+	return math.Float64frombits(bits), nil
+}
+
+func (w *binWriter) putScopePath(s stqueue.ScopePath) {
+	w.putBytes16(s.L1)
+	w.putBytes16(s.L2)
+	w.putBytes16(s.L3)
+	w.putBytes16(s.L4)
+}
+
+func (r *binReader) getScopePath() (stqueue.ScopePath, error) {
+	var s stqueue.ScopePath
+	if r.remaining() < queueScopePathWireSize {
+		return s, fmt.Errorf("%w: truncated scope path", ErrInvalidMessage)
+	}
+	var err error
+	if s.L1, err = r.getBytes16(); err != nil {
+		return s, err
+	}
+	if s.L2, err = r.getBytes16(); err != nil {
+		return s, err
+	}
+	if s.L3, err = r.getBytes16(); err != nil {
+		return s, err
+	}
+	if s.L4, err = r.getBytes16(); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+func (w *binWriter) putOptBytes16(b *[16]byte) {
+	if b == nil {
+		w.putBool(false)
+		return
+	}
+	w.putBool(true)
+	w.putBytes16(*b)
+}
+
+func (r *binReader) getOptBytes16() (*[16]byte, error) {
+	has, err := r.getBool()
+	if err != nil || !has {
+		return nil, err
+	}
+	v, err := r.getBytes16()
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (w *binWriter) putOptScopePath(s *stqueue.ScopePath) {
+	if s == nil {
+		w.putBool(false)
+		return
+	}
+	w.putBool(true)
+	w.putScopePath(*s)
+}
+
+func (r *binReader) getOptScopePath() (*stqueue.ScopePath, error) {
+	has, err := r.getBool()
+	if err != nil || !has {
+		return nil, err
+	}
+	v, err := r.getScopePath()
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (w *binWriter) putHLLRegs(regs *[stqueue.HLLRegisters]uint8) {
+	w.buf = append(w.buf, regs[:]...)
+}
+
+func (r *binReader) getHLLRegs() ([stqueue.HLLRegisters]uint8, error) {
+	var regs [stqueue.HLLRegisters]uint8
+	if r.remaining() < stqueue.HLLRegisters {
+		return regs, fmt.Errorf("%w: truncated HLL registers", ErrInvalidMessage)
+	}
+	copy(regs[:], r.b[r.off:r.off+stqueue.HLLRegisters])
+	r.off += stqueue.HLLRegisters
+	return regs, nil
+}
+
+func validateEnqueueReqFields(r *stqueue.EnqueueReq) error {
+	if uint64(len(r.ItemID)) > math.MaxUint32 ||
+		uint64(len(r.ConstraintKeys)) > math.MaxUint32 ||
+		uint64(len(r.Payload)) > math.MaxUint32 ||
+		uint64(len(r.KeySample)) > math.MaxUint32 {
+		return fmt.Errorf("%w: queue enqueue field exceeds uint32", ErrInvalidMessage)
+	}
+	return nil
+}
+
+func enqueueReqWireSize(r *stqueue.EnqueueReq) int {
+	return queueEnqueueReqMinWireSize + len(r.ItemID) + len(r.ConstraintKeys) + len(r.Payload) + len(r.KeySample)
+}
+
+func (w *binWriter) putEnqueueReq(req stqueue.EnqueueReq) {
+	w.putPointerKey(req.Pointer)
+	w.putBytes(req.ItemID)
+	w.putBytes16(req.GroupID)
+	w.putInt64(req.AtMS)
+	w.putUint16(req.Flags)
+	w.putUint32(req.Attempt)
+	w.putUint16(req.PointerFlags)
+	w.putBool(req.Sequential)
+	w.putBytes(req.ConstraintKeys)
+	w.putBytes(req.Payload)
+	w.putUint64(req.RawKeyHash)
+	w.putBytes(req.KeySample)
+	w.putUint16(req.PriorityHint)
+	w.putUint64(req.PriorityVersion)
+	w.putUint8(req.PriorityScopeLevel)
+}
+
+func (r *binReader) getEnqueueReq() (stqueue.EnqueueReq, error) {
+	var req stqueue.EnqueueReq
+	var err error
+	if req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if req.ItemID, err = r.getBytes(); err != nil {
+		return req, err
+	}
+	if req.GroupID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.AtMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Flags, err = r.getUint16(); err != nil {
+		return req, err
+	}
+	if req.Attempt, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	if req.PointerFlags, err = r.getUint16(); err != nil {
+		return req, err
+	}
+	if req.Sequential, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.ConstraintKeys, err = r.getBytes(); err != nil {
+		return req, err
+	}
+	if req.Payload, err = r.getBytes(); err != nil {
+		return req, err
+	}
+	if req.RawKeyHash, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.KeySample, err = r.getBytes(); err != nil {
+		return req, err
+	}
+	if req.PriorityHint, err = r.getUint16(); err != nil {
+		return req, err
+	}
+	if req.PriorityVersion, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.PriorityScopeLevel, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func (w *binWriter) putEnqueueResp(res stqueue.EnqueueResp) {
+	w.putUint64(res.LSN)
+	w.putItemKey(res.ItemIDHash)
+	w.putBytes16(res.ExistingGroupID)
+}
+
+func (r *binReader) getEnqueueResp() (stqueue.EnqueueResp, error) {
+	var res stqueue.EnqueueResp
+	var err error
+	if res.LSN, err = r.getUint64(); err != nil {
+		return res, err
+	}
+	if res.ItemIDHash, err = r.getItemKey(); err != nil {
+		return res, err
+	}
+	if res.ExistingGroupID, err = r.getBytes16(); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+func (w *binWriter) putColdLocHint(h coldqueue.ColdLocHint) {
+	w.putUint32(h.BlockID)
+	w.putUint64(h.BlockEpoch)
+	w.putUint16(h.SlotOrPage)
+	w.putUint8(uint8(h.BlockType))
+	w.putBool(h.Valid)
+}
+
+func (r *binReader) getColdLocHint() (coldqueue.ColdLocHint, error) {
+	var h coldqueue.ColdLocHint
+	var err error
+	if h.BlockID, err = r.getUint32(); err != nil {
+		return h, err
+	}
+	if h.BlockEpoch, err = r.getUint64(); err != nil {
+		return h, err
+	}
+	if h.SlotOrPage, err = r.getUint16(); err != nil {
+		return h, err
+	}
+	bt, err := r.getUint8()
+	if err != nil {
+		return h, err
+	}
+	h.BlockType = coldqueue.BlockType(bt)
+	if h.Valid, err = r.getBool(); err != nil {
+		return h, err
+	}
+	return h, nil
+}
+
+func (w *binWriter) putGroupJobSummary(s stqueue.GroupJobSummary) {
+	w.putItemKey(s.ItemIDHash)
+	w.putBytes16([16]byte(s.PointerHash))
+	w.putPointerKey(s.Pointer)
+	w.putInt64(s.AtMS)
+	w.putUint64(s.EnqueueLSN)
+	w.putBool(s.InProg)
+	w.putBool(s.InL0)
+	w.putBool(s.InCold)
+	w.putColdLocHint(s.ColdLoc)
+}
+
+func (r *binReader) getGroupJobSummary() (stqueue.GroupJobSummary, error) {
+	var s stqueue.GroupJobSummary
+	var err error
+	if s.ItemIDHash, err = r.getItemKey(); err != nil {
+		return s, err
+	}
+	ph, err := r.getBytes16()
+	if err != nil {
+		return s, err
+	}
+	s.PointerHash = coldqueue.PointerHash(ph)
+	if s.Pointer, err = r.getPointerKey(); err != nil {
+		return s, err
+	}
+	if s.AtMS, err = r.getInt64(); err != nil {
+		return s, err
+	}
+	if s.EnqueueLSN, err = r.getUint64(); err != nil {
+		return s, err
+	}
+	if s.InProg, err = r.getBool(); err != nil {
+		return s, err
+	}
+	if s.InL0, err = r.getBool(); err != nil {
+		return s, err
+	}
+	if s.InCold, err = r.getBool(); err != nil {
+		return s, err
+	}
+	if s.ColdLoc, err = r.getColdLocHint(); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+func topKeySliceWireSize(entries []stqueue.TopKeyEntry) (int, error) {
+	if uint64(len(entries)) > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: top key count %d exceeds uint32", ErrInvalidMessage, len(entries))
+	}
+	sz := 4
+	for i := range entries {
+		if uint64(len(entries[i].KeySample)) > math.MaxUint32 {
+			return 0, fmt.Errorf("%w: top key sample exceeds uint32", ErrInvalidMessage)
+		}
+		sz += queueTopKeyEntryMinWireSize + len(entries[i].KeySample)
+	}
+	return sz, nil
+}
+
+func (w *binWriter) putTopKeySlice(entries []stqueue.TopKeyEntry) {
+	w.putUint32(uint32(len(entries)))
+	for i := range entries {
+		e := &entries[i]
+		w.putUint64(e.KeyHash)
+		w.putBytes(e.KeySample)
+		w.putUint64(e.Count)
+		w.putUint64(e.Error)
+	}
+}
+
+func (r *binReader) getTopKeySlice() ([]stqueue.TopKeyEntry, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n) > uint64(r.remaining()/queueTopKeyEntryMinWireSize) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible top key count %d", ErrInvalidMessage, n)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]stqueue.TopKeyEntry, n)
+	for i := range n {
+		if out[i].KeyHash, err = r.getUint64(); err != nil {
+			return nil, err
+		}
+		if out[i].KeySample, err = r.getBytes(); err != nil {
+			return nil, err
+		}
+		if out[i].Count, err = r.getUint64(); err != nil {
+			return nil, err
+		}
+		if out[i].Error, err = r.getUint64(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func validateStoredItemFields(it *stqueue.StoredItem) error {
+	if uint64(len(it.ItemID)) > math.MaxUint32 ||
+		uint64(len(it.ConstraintKeys)) > math.MaxUint32 ||
+		uint64(len(it.Payload)) > math.MaxUint32 ||
+		uint64(len(it.ClientID)) > math.MaxUint32 {
+		return fmt.Errorf("%w: stored item field exceeds uint32", ErrInvalidMessage)
+	}
+	return nil
+}
+
+func queueStoredItemWireSize(it *stqueue.StoredItem) int {
+	return queueStoredItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
+}
+
+func (w *binWriter) putStoredItem(it stqueue.StoredItem) {
+	w.putPointerKey(it.Pointer)
+	w.putBytes(it.ItemID)
+	w.putItemKey(it.ItemIDHash)
+	w.putBytes16(it.GroupID)
+	w.putInt64(it.AtMS)
+	w.putUint64(it.EnqueueLSN)
+	w.putUint16(it.Flags)
+	w.putBytes(it.ConstraintKeys)
+	w.putBytes(it.Payload)
+	w.putUint32(it.Attempt)
+	w.putUint32(it.ScavengeCount)
+	w.putUint32(it.ProvisionalExpiries)
+	w.putBool(it.InProgress)
+	w.putUint64(it.LeaseToken)
+	w.putInt64(it.LeaseExpiresAtMS)
+	w.putString(it.ClientID)
+	w.putBool(it.Provisional)
+	w.putUint8(uint8(it.Location))
+}
+
+func (r *binReader) getStoredItem() (stqueue.StoredItem, error) {
+	var it stqueue.StoredItem
+	var err error
+	if it.Pointer, err = r.getPointerKey(); err != nil {
+		return it, err
+	}
+	if it.ItemID, err = r.getBytes(); err != nil {
+		return it, err
+	}
+	if it.ItemIDHash, err = r.getItemKey(); err != nil {
+		return it, err
+	}
+	if it.GroupID, err = r.getBytes16(); err != nil {
+		return it, err
+	}
+	if it.AtMS, err = r.getInt64(); err != nil {
+		return it, err
+	}
+	if it.EnqueueLSN, err = r.getUint64(); err != nil {
+		return it, err
+	}
+	if it.Flags, err = r.getUint16(); err != nil {
+		return it, err
+	}
+	if it.ConstraintKeys, err = r.getBytes(); err != nil {
+		return it, err
+	}
+	if it.Payload, err = r.getBytes(); err != nil {
+		return it, err
+	}
+	if it.Attempt, err = r.getUint32(); err != nil {
+		return it, err
+	}
+	if it.ScavengeCount, err = r.getUint32(); err != nil {
+		return it, err
+	}
+	if it.ProvisionalExpiries, err = r.getUint32(); err != nil {
+		return it, err
+	}
+	if it.InProgress, err = r.getBool(); err != nil {
+		return it, err
+	}
+	if it.LeaseToken, err = r.getUint64(); err != nil {
+		return it, err
+	}
+	if it.LeaseExpiresAtMS, err = r.getInt64(); err != nil {
+		return it, err
+	}
+	if it.ClientID, err = r.getString(); err != nil {
+		return it, err
+	}
+	if it.Provisional, err = r.getBool(); err != nil {
+		return it, err
+	}
+	loc, err := r.getUint8()
+	if err != nil {
+		return it, err
+	}
+	it.Location = stqueue.ItemLocation(loc)
+	return it, nil
+}
+
+func bucketRankingEntryWireSize(e *stqueue.BucketRankingEntry) (int, error) {
+	if uint64(len(e.BurndownSource)) > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: burndown source exceeds uint32", ErrInvalidMessage)
+	}
+	tkSize, err := topKeySliceWireSize(e.TopKeys)
+	if err != nil {
+		return 0, err
+	}
+	return queueBucketRankingMinWireSize - 4 + tkSize + len(e.BurndownSource), nil
+}
+
+func (w *binWriter) putBucketRankingEntry(e stqueue.BucketRankingEntry) {
+	w.putPointerKey(e.Pointer)
+	w.putInt64(e.Depth)
+	w.putInt64(e.HotCount)
+	w.putInt64(e.L0Count)
+	w.putInt64(e.ColdCount)
+	w.putInt64(e.InProgCount)
+	w.putBool(e.Parked)
+	w.putInt64(e.ParkWakeAtMS)
+	w.putInt64(e.NextAtMS)
+	w.putFloat64(e.EstCardinality)
+	w.putTopKeySlice(e.TopKeys)
+	w.putUint64(e.TotalObserved)
+	w.putFloat64(e.MeanExecTimeMS)
+	w.putFloat64(e.CompletionRate)
+	w.putFloat64(e.EstBurndownSec)
+	w.putBool(e.BurndownKnown)
+	w.putString(e.BurndownSource)
+}
+
+func (r *binReader) getBucketRankingEntry() (stqueue.BucketRankingEntry, error) {
+	var e stqueue.BucketRankingEntry
+	var err error
+	if e.Pointer, err = r.getPointerKey(); err != nil {
+		return e, err
+	}
+	if e.Depth, err = r.getInt64(); err != nil {
+		return e, err
+	}
+	if e.HotCount, err = r.getInt64(); err != nil {
+		return e, err
+	}
+	if e.L0Count, err = r.getInt64(); err != nil {
+		return e, err
+	}
+	if e.ColdCount, err = r.getInt64(); err != nil {
+		return e, err
+	}
+	if e.InProgCount, err = r.getInt64(); err != nil {
+		return e, err
+	}
+	if e.Parked, err = r.getBool(); err != nil {
+		return e, err
+	}
+	if e.ParkWakeAtMS, err = r.getInt64(); err != nil {
+		return e, err
+	}
+	if e.NextAtMS, err = r.getInt64(); err != nil {
+		return e, err
+	}
+	if e.EstCardinality, err = r.getFloat64(); err != nil {
+		return e, err
+	}
+	if e.TopKeys, err = r.getTopKeySlice(); err != nil {
+		return e, err
+	}
+	if e.TotalObserved, err = r.getUint64(); err != nil {
+		return e, err
+	}
+	if e.MeanExecTimeMS, err = r.getFloat64(); err != nil {
+		return e, err
+	}
+	if e.CompletionRate, err = r.getFloat64(); err != nil {
+		return e, err
+	}
+	if e.EstBurndownSec, err = r.getFloat64(); err != nil {
+		return e, err
+	}
+	if e.BurndownKnown, err = r.getBool(); err != nil {
+		return e, err
+	}
+	if e.BurndownSource, err = r.getString(); err != nil {
+		return e, err
+	}
+	return e, nil
+}
+
+func (w *binWriter) putBucketRankingSlice(entries []stqueue.BucketRankingEntry) {
+	w.putUint32(uint32(len(entries)))
+	for i := range entries {
+		w.putBucketRankingEntry(entries[i])
+	}
+}
+
+func (r *binReader) getBucketRankingSlice() ([]stqueue.BucketRankingEntry, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n) > uint64(r.remaining()/queueBucketRankingMinWireSize) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible bucket ranking count %d", ErrInvalidMessage, n)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]stqueue.BucketRankingEntry, n)
+	for i := range n {
+		if out[i], err = r.getBucketRankingEntry(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (w *binWriter) putBucketInspection(bi stqueue.BucketInspection) {
+	w.putBucketRankingEntry(bi.BucketRankingEntry)
+	w.putUint16(bi.Priority)
+	w.putBool(bi.Paused)
+}
+
+func (r *binReader) getBucketInspection() (stqueue.BucketInspection, error) {
+	var bi stqueue.BucketInspection
+	var err error
+	if bi.BucketRankingEntry, err = r.getBucketRankingEntry(); err != nil {
+		return bi, err
+	}
+	if bi.Priority, err = r.getUint16(); err != nil {
+		return bi, err
+	}
+	if bi.Paused, err = r.getBool(); err != nil {
+		return bi, err
+	}
+	return bi, nil
+}
+
+func (w *binWriter) putPointerSummary(p stqueue.PointerSummary) {
+	w.putPointerKey(p.Pointer)
+	w.putInt64(p.MinAtMS)
+	w.putInt64(p.HotCount)
+	w.putInt64(p.L0Count)
+	w.putInt64(p.ColdCount)
+	w.putInt64(p.ColdWheelCount)
+	w.putInt64(p.InProgCount)
+	w.putInt64(p.ProvisionalCount)
+	w.putBool(p.AwaitingConfirm)
+	w.putInt64(p.ProvisionalLeaseUntilMS)
+	w.putBool(p.Parked)
+	w.putInt64(p.ParkWakeAtMS)
+	w.putBool(p.Paused)
+	w.putBool(p.Sequential)
+}
+
+func (r *binReader) getPointerSummary() (stqueue.PointerSummary, error) {
+	var p stqueue.PointerSummary
+	var err error
+	if p.Pointer, err = r.getPointerKey(); err != nil {
+		return p, err
+	}
+	if p.MinAtMS, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.HotCount, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.L0Count, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.ColdCount, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.ColdWheelCount, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.InProgCount, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.ProvisionalCount, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.AwaitingConfirm, err = r.getBool(); err != nil {
+		return p, err
+	}
+	if p.ProvisionalLeaseUntilMS, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.Parked, err = r.getBool(); err != nil {
+		return p, err
+	}
+	if p.ParkWakeAtMS, err = r.getInt64(); err != nil {
+		return p, err
+	}
+	if p.Paused, err = r.getBool(); err != nil {
+		return p, err
+	}
+	if p.Sequential, err = r.getBool(); err != nil {
+		return p, err
+	}
+	return p, nil
+}
+
+func (w *binWriter) putReadyEvent(ev stqueue.ReadyEvent) {
+	w.putUint8(uint8(ev.Kind))
+	w.putPointerKey(ev.Pointer)
+	w.putInt64(ev.MinAtMS)
+	w.putInt64(ev.Count)
+	w.putInt64(ev.WakeAtMS)
+	w.putUint16(ev.Priority)
+	w.putInt64(ev.ProvisionalCount)
+	w.putBool(ev.AwaitingConfirm)
+	w.putInt64(ev.ProvisionalLeaseUntilMS)
+}
+
+func (r *binReader) getReadyEvent() (stqueue.ReadyEvent, error) {
+	var ev stqueue.ReadyEvent
+	var err error
+	kind, err := r.getUint8()
+	if err != nil {
+		return ev, err
+	}
+	ev.Kind = stqueue.ReadyEventKind(kind)
+	if ev.Pointer, err = r.getPointerKey(); err != nil {
+		return ev, err
+	}
+	if ev.MinAtMS, err = r.getInt64(); err != nil {
+		return ev, err
+	}
+	if ev.Count, err = r.getInt64(); err != nil {
+		return ev, err
+	}
+	if ev.WakeAtMS, err = r.getInt64(); err != nil {
+		return ev, err
+	}
+	if ev.Priority, err = r.getUint16(); err != nil {
+		return ev, err
+	}
+	if ev.ProvisionalCount, err = r.getInt64(); err != nil {
+		return ev, err
+	}
+	if ev.AwaitingConfirm, err = r.getBool(); err != nil {
+		return ev, err
+	}
+	if ev.ProvisionalLeaseUntilMS, err = r.getInt64(); err != nil {
+		return ev, err
+	}
+	return ev, nil
+}
+
+func (w *binWriter) putLittlesLawMetrics(m stqueue.LittlesLawMetrics) {
+	w.putScopePath(m.Scope)
+	w.putInt64(m.BacklogSize)
+	w.putInt64(m.InProgCount)
+	w.putInt64(m.TotalWIP)
+	w.putInt64(m.EnqueueCount)
+	w.putInt64(m.ClaimCount)
+	w.putInt64(m.AckCount)
+	w.putInt64(m.ScavengeCount)
+	w.putInt64(m.SumSystemWaitMS)
+	w.putInt64(m.SumSojournWaitMS)
+	w.putInt64(m.SumQueueWaitMS)
+	w.putInt64(m.SumExecTimeMS)
+	w.putFloat64(m.ArrivalRate)
+	w.putFloat64(m.DispatchRate)
+	w.putFloat64(m.CompletionRate)
+	w.putFloat64(m.ScavengeRate)
+	w.putFloat64(m.MeanSystemWaitMS)
+	w.putFloat64(m.MeanSojournWaitMS)
+	w.putFloat64(m.MeanQueueWaitMS)
+	w.putFloat64(m.MeanExecTimeMS)
+	w.putFloat64(m.ImpliedQueueWaitSec)
+	w.putFloat64(m.ImpliedWIPTimeSec)
+	w.putFloat64(m.ImpliedTotalResidenceSec)
+	w.putFloat64(m.EstDrainSec)
+	w.putFloat64(m.SaturationRatio)
+	w.putFloat64(m.LittlesLawDrift)
+}
+
+func (r *binReader) getLittlesLawMetrics() (stqueue.LittlesLawMetrics, error) {
+	var m stqueue.LittlesLawMetrics
+	var err error
+	if m.Scope, err = r.getScopePath(); err != nil {
+		return m, err
+	}
+	if m.BacklogSize, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.InProgCount, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.TotalWIP, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.EnqueueCount, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.ClaimCount, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.AckCount, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.ScavengeCount, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.SumSystemWaitMS, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.SumSojournWaitMS, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.SumQueueWaitMS, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.SumExecTimeMS, err = r.getInt64(); err != nil {
+		return m, err
+	}
+	if m.ArrivalRate, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.DispatchRate, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.CompletionRate, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.ScavengeRate, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.MeanSystemWaitMS, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.MeanSojournWaitMS, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.MeanQueueWaitMS, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.MeanExecTimeMS, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.ImpliedQueueWaitSec, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.ImpliedWIPTimeSec, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.ImpliedTotalResidenceSec, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.EstDrainSec, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.SaturationRatio, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	if m.LittlesLawDrift, err = r.getFloat64(); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+func (w *binWriter) putLittlesLawSlice(entries []stqueue.LittlesLawMetrics) {
+	w.putUint32(uint32(len(entries)))
+	for i := range entries {
+		w.putLittlesLawMetrics(entries[i])
+	}
+}
+
+func (r *binReader) getLittlesLawSlice() ([]stqueue.LittlesLawMetrics, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n) > uint64(r.remaining()/queueLittlesLawWireSize) || n > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible littles law count %d", ErrInvalidMessage, n)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]stqueue.LittlesLawMetrics, n)
+	for i := range n {
+		if out[i], err = r.getLittlesLawMetrics(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// --- QueueCommitLease ---
+
+func EncodeQueueCommitLeaseReq(req QueueCommitLeaseReq) ([]byte, error) {
+	return appendQueueCommitLeaseReq(nil, req)
+}
+
+func appendQueueCommitLeaseReq(dst []byte, req QueueCommitLeaseReq) ([]byte, error) {
+	if uint64(len(req.Req.Ack.ClientID)) > math.MaxUint32 || uint64(len(req.Req.Next)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue commit lease field exceeds uint32", ErrInvalidMessage)
+	}
+	hint := queueClientHeaderSize + queueAckLeaseMinWireSize + len(req.Req.Ack.ClientID) + 4
+	for i := range req.Req.Next {
+		if err := validateEnqueueReqFields(&req.Req.Next[i]); err != nil {
+			return nil, err
+		}
+		hint += enqueueReqWireSize(&req.Req.Next[i])
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putAckLeaseReq(req.Req.Ack)
+	w.putUint32(uint32(len(req.Req.Next)))
+	for i := range req.Req.Next {
+		w.putEnqueueReq(req.Req.Next[i])
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueCommitLeaseReq(b []byte) (QueueCommitLeaseReq, error) {
+	r := newBinReader(b)
+	var req QueueCommitLeaseReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.Ack, err = r.getAckLeaseReq(); err != nil {
+		return req, err
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return req, err
+	}
+	if uint64(n) > uint64(r.remaining()/queueEnqueueReqMinWireSize) || n > math.MaxInt32 {
+		return req, fmt.Errorf("%w: implausible queue commit lease next count %d", ErrInvalidMessage, n)
+	}
+	if n > 0 {
+		req.Req.Next = make([]stqueue.EnqueueReq, n)
+		for i := range n {
+			if req.Req.Next[i], err = r.getEnqueueReq(); err != nil {
+				return req, err
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueCommitLeaseResp(resp QueueCommitLeaseResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if uint64(len(resp.Results)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: queue commit lease results count %d exceeds uint32", ErrInvalidMessage, len(resp.Results))
+	}
+	w := newBinWriter(wireErrHint(resp.Err) + 4 + len(resp.Results)*queueEnqueueRespWireSize)
+	w.putWireError(resp.Err)
+	w.putUint32(uint32(len(resp.Results)))
+	for i := range resp.Results {
+		w.putEnqueueResp(resp.Results[i])
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueCommitLeaseResp(b []byte) (QueueCommitLeaseResp, error) {
+	r := newBinReader(b)
+	var resp QueueCommitLeaseResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueEnqueueRespWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible queue commit lease result count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Results = make([]stqueue.EnqueueResp, n)
+			for i := range n {
+				if resp.Results[i], err = r.getEnqueueResp(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueCancelItem ---
+
+func EncodeQueueCancelItemReq(req QueueCancelItemReq) ([]byte, error) {
+	return appendQueueCancelItemReq(nil, req)
+}
+
+func appendQueueCancelItemReq(dst []byte, req QueueCancelItemReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+queuePointerKeyWireSize+queueItemKeyWireSize+16)
+	w.putClientHeader(req.Header)
+	w.putPointerKey(req.Req.Pointer)
+	w.putItemKey(req.Req.ItemIDHash)
+	w.putBytes16(req.Req.GroupID)
+	return w.buf, nil
+}
+
+func DecodeQueueCancelItemReq(b []byte) (QueueCancelItemReq, error) {
+	r := newBinReader(b)
+	var req QueueCancelItemReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if req.Req.ItemIDHash, err = r.getItemKey(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueCancelItemResp(resp QueueCancelItemResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueCancelItemResp(b []byte) (QueueCancelItemResp, error) {
+	r := newBinReader(b)
+	var resp QueueCancelItemResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueCancelPointer ---
+
+func EncodeQueueCancelPointerReq(req QueueCancelPointerReq) ([]byte, error) {
+	return appendQueueCancelPointerReq(nil, req)
+}
+
+func appendQueueCancelPointerReq(dst []byte, req QueueCancelPointerReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+queuePointerKeyWireSize)
+	w.putClientHeader(req.Header)
+	w.putPointerKey(req.Pointer)
+	return w.buf, nil
+}
+
+func DecodeQueueCancelPointerReq(b []byte) (QueueCancelPointerReq, error) {
+	r := newBinReader(b)
+	var req QueueCancelPointerReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueCancelPointerResp(resp QueueCancelPointerResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueCancelPointerResp(b []byte) (QueueCancelPointerResp, error) {
+	r := newBinReader(b)
+	var resp QueueCancelPointerResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueCancelGroup ---
+
+func EncodeQueueCancelGroupReq(req QueueCancelGroupReq) ([]byte, error) {
+	return appendQueueCancelGroupReq(nil, req)
+}
+
+func appendQueueCancelGroupReq(dst []byte, req QueueCancelGroupReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+32)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.Req.GroupID)
+	w.putBytes16(req.Req.GroupScope)
+	return w.buf, nil
+}
+
+func DecodeQueueCancelGroupReq(b []byte) (QueueCancelGroupReq, error) {
+	r := newBinReader(b)
+	var req QueueCancelGroupReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueCancelGroupResp(resp QueueCancelGroupResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueCancelGroupResp(b []byte) (QueueCancelGroupResp, error) {
+	r := newBinReader(b)
+	var resp QueueCancelGroupResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueBulkCancel ---
+
+func EncodeQueueBulkCancelReq(req QueueBulkCancelReq) ([]byte, error) {
+	return appendQueueBulkCancelReq(nil, req)
+}
+
+func appendQueueBulkCancelReq(dst []byte, req QueueBulkCancelReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+16+8+8)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.Req.GroupScope)
+	w.putInt64(req.Req.StartMS)
+	w.putInt64(req.Req.EndMS)
+	return w.buf, nil
+}
+
+func DecodeQueueBulkCancelReq(b []byte) (QueueBulkCancelReq, error) {
+	r := newBinReader(b)
+	var req QueueBulkCancelReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.StartMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.EndMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueBulkCancelResp(resp QueueBulkCancelResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueBulkCancelResp(b []byte) (QueueBulkCancelResp, error) {
+	r := newBinReader(b)
+	var resp QueueBulkCancelResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueParkBucket ---
+
+func EncodeQueueParkBucketReq(req QueueParkBucketReq) ([]byte, error) {
+	return appendQueueParkBucketReq(nil, req)
+}
+
+func appendQueueParkBucketReq(dst []byte, req QueueParkBucketReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+queuePointerKeyWireSize+16)
+	w.putClientHeader(req.Header)
+	w.putPointerKey(req.Req.Pointer)
+	w.putInt64(req.Req.WakeAtMS)
+	w.putInt64(req.Req.TTLMS)
+	return w.buf, nil
+}
+
+func DecodeQueueParkBucketReq(b []byte) (QueueParkBucketReq, error) {
+	r := newBinReader(b)
+	var req QueueParkBucketReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if req.Req.WakeAtMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.TTLMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueParkBucketResp(resp QueueParkBucketResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueParkBucketResp(b []byte) (QueueParkBucketResp, error) {
+	r := newBinReader(b)
+	var resp QueueParkBucketResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueWakeGroup ---
+
+func EncodeQueueWakeGroupReq(req QueueWakeGroupReq) ([]byte, error) {
+	return appendQueueWakeGroupReq(nil, req)
+}
+
+func appendQueueWakeGroupReq(dst []byte, req QueueWakeGroupReq) ([]byte, error) {
+	hint := queueClientHeaderSize + 16 + 1
+	if req.Req.Pointer != nil {
+		hint += queuePointerKeyWireSize
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.Req.GroupScope)
+	w.putOptPointerKey(req.Req.Pointer)
+	return w.buf, nil
+}
+
+func DecodeQueueWakeGroupReq(b []byte) (QueueWakeGroupReq, error) {
+	r := newBinReader(b)
+	var req QueueWakeGroupReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getOptPointerKey(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueWakeGroupResp(resp QueueWakeGroupResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueWakeGroupResp(b []byte) (QueueWakeGroupResp, error) {
+	r := newBinReader(b)
+	var resp QueueWakeGroupResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueScavenge ---
+
+func EncodeQueueScavengeReq(req QueueScavengeReq) ([]byte, error) {
+	return appendQueueScavengeReq(nil, req)
+}
+
+func appendQueueScavengeReq(dst []byte, req QueueScavengeReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+16)
+	w.putClientHeader(req.Header)
+	w.putInt64(int64(req.Req.MaxItems))
+	w.putInt64(req.Req.RequeueDelayMS)
+	return w.buf, nil
+}
+
+func DecodeQueueScavengeReq(b []byte) (QueueScavengeReq, error) {
+	r := newBinReader(b)
+	var req QueueScavengeReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	maxItems, err := r.getInt64()
+	if err != nil {
+		return req, err
+	}
+	req.Req.MaxItems = int(maxItems)
+	if req.Req.RequeueDelayMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueScavengeResp(resp QueueScavengeResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		hint += 5 * 8
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		w.putInt64(int64(resp.Resp.Requeued))
+		w.putInt64(int64(resp.Resp.ProvisionalRequeued))
+		w.putInt64(int64(resp.Resp.ConfirmedRequeued))
+		w.putInt64(int64(resp.Resp.DroppedCanceled))
+		w.putInt64(int64(resp.Resp.ScavengeDropped))
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueScavengeResp(b []byte) (QueueScavengeResp, error) {
+	r := newBinReader(b)
+	var resp QueueScavengeResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		var v int64
+		if v, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		resp.Resp.Requeued = int(v)
+		if v, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		resp.Resp.ProvisionalRequeued = int(v)
+		if v, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		resp.Resp.ConfirmedRequeued = int(v)
+		if v, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		resp.Resp.DroppedCanceled = int(v)
+		if v, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		resp.Resp.ScavengeDropped = int(v)
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueItemsByGroup ---
+
+func EncodeQueueItemsByGroupReq(req QueueItemsByGroupReq) ([]byte, error) {
+	return appendQueueItemsByGroupReq(nil, req)
+}
+
+func appendQueueItemsByGroupReq(dst []byte, req QueueItemsByGroupReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+32)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.Req.GroupID)
+	w.putBytes16(req.Req.GroupScope)
+	return w.buf, nil
+}
+
+func DecodeQueueItemsByGroupReq(b []byte) (QueueItemsByGroupReq, error) {
+	r := newBinReader(b)
+	var req QueueItemsByGroupReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueItemsByGroupResp(resp QueueItemsByGroupResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if uint64(len(resp.Items)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: items by group count %d exceeds uint32", ErrInvalidMessage, len(resp.Items))
+	}
+	w := newBinWriter(wireErrHint(resp.Err) + 16 + 1 + 4 + len(resp.Items)*queueGroupJobSummaryWireSize)
+	w.putWireError(resp.Err)
+	w.putBytes16(resp.GroupID)
+	w.putBool(resp.Truncated)
+	w.putUint32(uint32(len(resp.Items)))
+	for i := range resp.Items {
+		w.putGroupJobSummary(resp.Items[i])
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueItemsByGroupResp(b []byte) (QueueItemsByGroupResp, error) {
+	r := newBinReader(b)
+	var resp QueueItemsByGroupResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.GroupID, err = r.getBytes16(); err != nil {
+			return resp, err
+		}
+		if resp.Truncated, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueGroupJobSummaryWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible items by group count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Items = make([]stqueue.GroupJobSummary, n)
+			for i := range n {
+				if resp.Items[i], err = r.getGroupJobSummary(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueStats ---
+
+func EncodeQueueStatsReq(req QueueStatsReq) ([]byte, error) {
+	return appendQueueStatsReq(nil, req)
+}
+
+func appendQueueStatsReq(dst []byte, req QueueStatsReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize)
+	w.putClientHeader(req.Header)
+	return w.buf, nil
+}
+
+func DecodeQueueStatsReq(b []byte) (QueueStatsReq, error) {
+	r := newBinReader(b)
+	var req QueueStatsReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueStatsResp(resp QueueStatsResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		hint += 20 * 8
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		s := resp.Stats
+		w.putInt64(s.BacklogSize)
+		w.putInt64(s.InProgCount)
+		w.putInt64(s.ReadyPointerCount)
+		w.putInt64(s.ParkedPointerCount)
+		w.putInt64(s.HotItemCount)
+		w.putInt64(s.L0ItemCount)
+		w.putInt64(s.ColdItemCount)
+		w.putInt64(s.AllocatedHotChunks)
+		w.putInt64(s.AllocatedHotBytes)
+		w.putInt64(int64(s.AdaptiveKHot))
+		w.putInt64(s.OverlayBytes)
+		w.putUint64(s.CommittedLSN)
+		w.putUint64(s.PersistedCommitLSN)
+		w.putUint64(s.AppliedLSN)
+		w.putUint64(s.CheckpointLSN)
+		w.putInt64(s.CanceledGroups)
+		w.putInt64(s.CanceledItems)
+		w.putInt64(s.CanceledPointers)
+		w.putInt64(s.BulkCancelRules)
+		w.putInt64(s.ScavengeDropped)
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueStatsResp(b []byte) (QueueStatsResp, error) {
+	r := newBinReader(b)
+	var resp QueueStatsResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		s := &resp.Stats
+		if s.BacklogSize, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.InProgCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.ReadyPointerCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.ParkedPointerCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.HotItemCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.L0ItemCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.ColdItemCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.AllocatedHotChunks, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.AllocatedHotBytes, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		ak, err := r.getInt64()
+		if err != nil {
+			return resp, err
+		}
+		s.AdaptiveKHot = int(ak)
+		if s.OverlayBytes, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.CommittedLSN, err = r.getUint64(); err != nil {
+			return resp, err
+		}
+		if s.PersistedCommitLSN, err = r.getUint64(); err != nil {
+			return resp, err
+		}
+		if s.AppliedLSN, err = r.getUint64(); err != nil {
+			return resp, err
+		}
+		if s.CheckpointLSN, err = r.getUint64(); err != nil {
+			return resp, err
+		}
+		if s.CanceledGroups, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.CanceledItems, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.CanceledPointers, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.BulkCancelRules, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.ScavengeDropped, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueGroupSketches ---
+
+func EncodeQueueGroupSketchesReq(req QueueGroupSketchesReq) ([]byte, error) {
+	return appendQueueGroupSketchesReq(nil, req)
+}
+
+func appendQueueGroupSketchesReq(dst []byte, req QueueGroupSketchesReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+16)
+	w.putClientHeader(req.Header)
+	w.putBytes16(req.GroupScope)
+	return w.buf, nil
+}
+
+func DecodeQueueGroupSketchesReq(b []byte) (QueueGroupSketchesReq, error) {
+	r := newBinReader(b)
+	var req QueueGroupSketchesReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueGroupSketchesResp(resp QueueGroupSketchesResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if !resp.Found {
+		w := newBinWriter(wireErrHint(resp.Err) + 1)
+		w.putWireError(resp.Err)
+		w.putBool(false)
+		return w.buf, nil
+	}
+	tkSize, err := topKeySliceWireSize(resp.Snapshot.TopKeys)
+	if err != nil {
+		return nil, err
+	}
+	hint := wireErrHint(resp.Err) + 1 + 16 + 2*stqueue.HLLRegisters + 8 + tkSize + 8 + stqueue.DepthHistBins*8 + 8
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	w.putBool(true)
+	w.putBytes16(resp.Snapshot.GroupScope)
+	w.putHLLRegs(&resp.Snapshot.HLLCur)
+	w.putHLLRegs(&resp.Snapshot.HLLPrev)
+	w.putFloat64(resp.Snapshot.EstimatedUniqueKeys)
+	w.putTopKeySlice(resp.Snapshot.TopKeys)
+	w.putUint64(resp.Snapshot.TotalObserved)
+	for i := range stqueue.DepthHistBins {
+		w.putUint64(resp.Snapshot.DepthHistogram[i])
+	}
+	w.putInt64(resp.Snapshot.BacklogSize)
+	return w.buf, nil
+}
+
+func DecodeQueueGroupSketchesResp(b []byte) (QueueGroupSketchesResp, error) {
+	r := newBinReader(b)
+	var resp QueueGroupSketchesResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Found, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		if resp.Found {
+			if resp.Snapshot.GroupScope, err = r.getBytes16(); err != nil {
+				return resp, err
+			}
+			if resp.Snapshot.HLLCur, err = r.getHLLRegs(); err != nil {
+				return resp, err
+			}
+			if resp.Snapshot.HLLPrev, err = r.getHLLRegs(); err != nil {
+				return resp, err
+			}
+			if resp.Snapshot.EstimatedUniqueKeys, err = r.getFloat64(); err != nil {
+				return resp, err
+			}
+			if resp.Snapshot.TopKeys, err = r.getTopKeySlice(); err != nil {
+				return resp, err
+			}
+			if resp.Snapshot.TotalObserved, err = r.getUint64(); err != nil {
+				return resp, err
+			}
+			for i := range stqueue.DepthHistBins {
+				if resp.Snapshot.DepthHistogram[i], err = r.getUint64(); err != nil {
+					return resp, err
+				}
+			}
+			if resp.Snapshot.BacklogSize, err = r.getInt64(); err != nil {
+				return resp, err
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueTelemetrySnapshot ---
+
+func EncodeQueueTelemetrySnapshotReq(req QueueTelemetrySnapshotReq) ([]byte, error) {
+	return appendQueueTelemetrySnapshotReq(nil, req)
+}
+
+func appendQueueTelemetrySnapshotReq(dst []byte, req QueueTelemetrySnapshotReq) ([]byte, error) {
+	hint := queueClientHeaderSize + 8 + 8 + 1 + 1 + 1
+	if req.Opts.FilterAccount != nil {
+		hint += 16
+	}
+	if req.Opts.FilterScope != nil {
+		hint += queueScopePathWireSize
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putInt64(req.NowMS)
+	w.putInt64(int64(req.Opts.TopN))
+	w.putOptBytes16(req.Opts.FilterAccount)
+	w.putOptScopePath(req.Opts.FilterScope)
+	w.putUint8(req.Opts.FilterLevel)
+	return w.buf, nil
+}
+
+func DecodeQueueTelemetrySnapshotReq(b []byte) (QueueTelemetrySnapshotReq, error) {
+	r := newBinReader(b)
+	var req QueueTelemetrySnapshotReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.NowMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	topN, err := r.getInt64()
+	if err != nil {
+		return req, err
+	}
+	req.Opts.TopN = int(topN)
+	if req.Opts.FilterAccount, err = r.getOptBytes16(); err != nil {
+		return req, err
+	}
+	if req.Opts.FilterScope, err = r.getOptScopePath(); err != nil {
+		return req, err
+	}
+	if req.Opts.FilterLevel, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueTelemetrySnapshotResp(resp QueueTelemetrySnapshotResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	s := &resp.Snapshot
+	if uint64(len(s.TopAccounts)) > math.MaxUint32 ||
+		uint64(len(s.TopEnvs)) > math.MaxUint32 ||
+		uint64(len(s.TopFunctions)) > math.MaxUint32 ||
+		uint64(len(s.TopHotKeys)) > math.MaxUint32 ||
+		uint64(len(s.TopDeadClients)) > math.MaxUint32 ||
+		uint64(len(s.TopBucketsByDepth)) > math.MaxUint32 ||
+		uint64(len(s.TopBucketsByCardinality)) > math.MaxUint32 ||
+		uint64(len(s.TopBucketsByBurndown)) > math.MaxUint32 ||
+		uint64(len(s.EnvLittlesLaw)) > math.MaxUint32 ||
+		uint64(len(s.FunctionLittlesLaw)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: telemetry snapshot slice count exceeds uint32", ErrInvalidMessage)
+	}
+	hint := wireErrHint(resp.Err) + 8 + stqueue.HLLRegisters + 8*5 + 5*16*8 + 10*4 +
+		len(s.TopAccounts)*queueAccountTrafficWireSize +
+		len(s.TopEnvs)*queueEnvTrafficWireSize +
+		len(s.TopFunctions)*queueFunctionTrafficWireSize +
+		len(s.TopHotKeys)*queueHotKeyTrafficWireSize +
+		(len(s.EnvLittlesLaw)+len(s.FunctionLittlesLaw))*queueLittlesLawWireSize
+	for i := range s.TopDeadClients {
+		if uint64(len(s.TopDeadClients[i].ClientID)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: client traffic ClientID exceeds uint32", ErrInvalidMessage)
+		}
+		hint += queueClientTrafficMinWireSize + len(s.TopDeadClients[i].ClientID)
+	}
+	for _, list := range [][]stqueue.BucketRankingEntry{s.TopBucketsByDepth, s.TopBucketsByCardinality, s.TopBucketsByBurndown} {
+		for i := range list {
+			sz, err := bucketRankingEntryWireSize(&list[i])
+			if err != nil {
+				return nil, err
+			}
+			hint += sz
+		}
+	}
+
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	w.putFloat64(s.WindowSeconds)
+	w.putHLLRegs(&s.HLLRegs)
+	w.putUint64(s.RollingUniqueKeys)
+	w.putInt64(s.BacklogSize)
+	w.putInt64(s.InProgCount)
+	w.putInt64(s.TotalWIP)
+	for i := range 16 {
+		w.putInt64(s.BucketDepthBins[i])
+	}
+	for i := range 16 {
+		w.putInt64(s.KeysPerFunctionBins[i])
+	}
+	w.putInt64(s.MaxFunctionKeys)
+	for i := range 16 {
+		w.putInt64(s.SystemLatencyBinsMS[i])
+	}
+	for i := range 16 {
+		w.putInt64(s.SojournLatencyBinsMS[i])
+	}
+	for i := range 16 {
+		w.putInt64(s.ExecDurationBinsMS[i])
+	}
+
+	w.putUint32(uint32(len(s.TopAccounts)))
+	for i := range s.TopAccounts {
+		e := &s.TopAccounts[i]
+		w.putBytes16(e.AccountID)
+		w.putInt64(e.Enqueues)
+		w.putInt64(e.Claims)
+		w.putInt64(e.Acks)
+		w.putInt64(e.Scavenges)
+		w.putInt64(e.Parks)
+		w.putInt64(e.EstOps)
+		w.putInt64(e.EstOpsError)
+		w.putInt64(e.Samples)
+		w.putFloat64(e.EstEnqueueRPS)
+		w.putFloat64(e.EstClaimRPS)
+		w.putFloat64(e.EstAckRPS)
+		w.putFloat64(e.EstScavengeRPS)
+		w.putFloat64(e.EstParkRPS)
+	}
+	w.putUint32(uint32(len(s.TopEnvs)))
+	for i := range s.TopEnvs {
+		e := &s.TopEnvs[i]
+		w.putBytes16(e.AccountID)
+		w.putBytes16(e.EnvID)
+		w.putInt64(e.Enqueues)
+		w.putInt64(e.Claims)
+		w.putInt64(e.Acks)
+		w.putInt64(e.Scavenges)
+		w.putInt64(e.Parks)
+		w.putInt64(e.EstOps)
+		w.putInt64(e.EstOpsError)
+		w.putInt64(e.Samples)
+		w.putFloat64(e.EstEnqueueRPS)
+		w.putFloat64(e.EstClaimRPS)
+		w.putFloat64(e.EstAckRPS)
+		w.putFloat64(e.EstScavengeRPS)
+		w.putFloat64(e.EstParkRPS)
+	}
+	w.putUint32(uint32(len(s.TopFunctions)))
+	for i := range s.TopFunctions {
+		e := &s.TopFunctions[i]
+		w.putScopePath(e.Scope)
+		w.putInt64(e.Enqueues)
+		w.putInt64(e.Claims)
+		w.putInt64(e.Acks)
+		w.putInt64(e.Scavenges)
+		w.putInt64(e.Parks)
+		w.putInt64(e.EstOps)
+		w.putInt64(e.EstOpsError)
+		w.putInt64(e.Samples)
+		w.putFloat64(e.EstEnqueueRPS)
+		w.putFloat64(e.EstClaimRPS)
+		w.putFloat64(e.EstAckRPS)
+		w.putFloat64(e.EstScavengeRPS)
+		w.putFloat64(e.EstParkRPS)
+	}
+	w.putUint32(uint32(len(s.TopHotKeys)))
+	for i := range s.TopHotKeys {
+		e := &s.TopHotKeys[i]
+		w.putPointerKey(e.Pointer)
+		w.putInt64(e.Enqueues)
+		w.putInt64(e.Claims)
+		w.putInt64(e.Acks)
+		w.putInt64(e.Scavenges)
+		w.putInt64(e.Parks)
+		w.putInt64(e.EstOps)
+		w.putInt64(e.EstOpsError)
+		w.putInt64(e.Samples)
+		w.putFloat64(e.EstEnqueueRPS)
+		w.putFloat64(e.EstClaimRPS)
+		w.putFloat64(e.EstAckRPS)
+		w.putFloat64(e.EstScavengeRPS)
+		w.putFloat64(e.EstParkRPS)
+	}
+	w.putUint32(uint32(len(s.TopDeadClients)))
+	for i := range s.TopDeadClients {
+		e := &s.TopDeadClients[i]
+		w.putString(e.ClientID)
+		w.putInt64(e.ConfirmedDeaths)
+		w.putInt64(e.ProvisionalDeaths)
+		w.putInt64(e.StaleTokenRejects)
+		w.putInt64(e.EstOps)
+		w.putInt64(e.EstOpsError)
+		w.putInt64(e.Samples)
+		w.putFloat64(e.EstDeathRPS)
+		w.putFloat64(e.EstZombieRPS)
+	}
+	w.putBucketRankingSlice(s.TopBucketsByDepth)
+	w.putBucketRankingSlice(s.TopBucketsByCardinality)
+	w.putBucketRankingSlice(s.TopBucketsByBurndown)
+	w.putLittlesLawSlice(s.EnvLittlesLaw)
+	w.putLittlesLawSlice(s.FunctionLittlesLaw)
+	return w.buf, nil
+}
+
+func DecodeQueueTelemetrySnapshotResp(b []byte) (QueueTelemetrySnapshotResp, error) {
+	r := newBinReader(b)
+	var resp QueueTelemetrySnapshotResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		s := &resp.Snapshot
+		if s.WindowSeconds, err = r.getFloat64(); err != nil {
+			return resp, err
+		}
+		if s.HLLRegs, err = r.getHLLRegs(); err != nil {
+			return resp, err
+		}
+		if s.RollingUniqueKeys, err = r.getUint64(); err != nil {
+			return resp, err
+		}
+		if s.BacklogSize, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.InProgCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.TotalWIP, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		for i := range 16 {
+			if s.BucketDepthBins[i], err = r.getInt64(); err != nil {
+				return resp, err
+			}
+		}
+		for i := range 16 {
+			if s.KeysPerFunctionBins[i], err = r.getInt64(); err != nil {
+				return resp, err
+			}
+		}
+		if s.MaxFunctionKeys, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		for i := range 16 {
+			if s.SystemLatencyBinsMS[i], err = r.getInt64(); err != nil {
+				return resp, err
+			}
+		}
+		for i := range 16 {
+			if s.SojournLatencyBinsMS[i], err = r.getInt64(); err != nil {
+				return resp, err
+			}
+		}
+		for i := range 16 {
+			if s.ExecDurationBinsMS[i], err = r.getInt64(); err != nil {
+				return resp, err
+			}
+		}
+
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueAccountTrafficWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible top accounts count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			s.TopAccounts = make([]stqueue.AccountTrafficEntry, n)
+			for i := range n {
+				e := &s.TopAccounts[i]
+				if e.AccountID, err = r.getBytes16(); err != nil {
+					return resp, err
+				}
+				if e.Enqueues, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Claims, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Acks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Scavenges, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Parks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOps, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOpsError, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Samples, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstEnqueueRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstClaimRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstAckRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstScavengeRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstParkRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+			}
+		}
+
+		if n, err = r.getUint32(); err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueEnvTrafficWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible top envs count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			s.TopEnvs = make([]stqueue.EnvTrafficEntry, n)
+			for i := range n {
+				e := &s.TopEnvs[i]
+				if e.AccountID, err = r.getBytes16(); err != nil {
+					return resp, err
+				}
+				if e.EnvID, err = r.getBytes16(); err != nil {
+					return resp, err
+				}
+				if e.Enqueues, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Claims, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Acks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Scavenges, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Parks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOps, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOpsError, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Samples, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstEnqueueRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstClaimRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstAckRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstScavengeRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstParkRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+			}
+		}
+
+		if n, err = r.getUint32(); err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueFunctionTrafficWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible top functions count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			s.TopFunctions = make([]stqueue.FunctionTrafficEntry, n)
+			for i := range n {
+				e := &s.TopFunctions[i]
+				if e.Scope, err = r.getScopePath(); err != nil {
+					return resp, err
+				}
+				if e.Enqueues, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Claims, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Acks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Scavenges, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Parks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOps, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOpsError, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Samples, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstEnqueueRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstClaimRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstAckRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstScavengeRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstParkRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+			}
+		}
+
+		if n, err = r.getUint32(); err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueHotKeyTrafficWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible top hot keys count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			s.TopHotKeys = make([]stqueue.HotKeyEntry, n)
+			for i := range n {
+				e := &s.TopHotKeys[i]
+				if e.Pointer, err = r.getPointerKey(); err != nil {
+					return resp, err
+				}
+				if e.Enqueues, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Claims, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Acks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Scavenges, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Parks, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOps, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOpsError, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Samples, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstEnqueueRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstClaimRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstAckRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstScavengeRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstParkRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+			}
+		}
+
+		if n, err = r.getUint32(); err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueClientTrafficMinWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible top dead clients count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			s.TopDeadClients = make([]stqueue.ClientTrafficEntry, n)
+			for i := range n {
+				e := &s.TopDeadClients[i]
+				if e.ClientID, err = r.getString(); err != nil {
+					return resp, err
+				}
+				if e.ConfirmedDeaths, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.ProvisionalDeaths, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.StaleTokenRejects, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOps, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstOpsError, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.Samples, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if e.EstDeathRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+				if e.EstZombieRPS, err = r.getFloat64(); err != nil {
+					return resp, err
+				}
+			}
+		}
+
+		if s.TopBucketsByDepth, err = r.getBucketRankingSlice(); err != nil {
+			return resp, err
+		}
+		if s.TopBucketsByCardinality, err = r.getBucketRankingSlice(); err != nil {
+			return resp, err
+		}
+		if s.TopBucketsByBurndown, err = r.getBucketRankingSlice(); err != nil {
+			return resp, err
+		}
+		if s.EnvLittlesLaw, err = r.getLittlesLawSlice(); err != nil {
+			return resp, err
+		}
+		if s.FunctionLittlesLaw, err = r.getLittlesLawSlice(); err != nil {
+			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueClientDeathStats ---
+
+func EncodeQueueClientDeathStatsReq(req QueueClientDeathStatsReq) ([]byte, error) {
+	return appendQueueClientDeathStatsReq(nil, req)
+}
+
+func appendQueueClientDeathStatsReq(dst []byte, req QueueClientDeathStatsReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize)
+	w.putClientHeader(req.Header)
+	return w.buf, nil
+}
+
+func DecodeQueueClientDeathStatsReq(b []byte) (QueueClientDeathStatsReq, error) {
+	r := newBinReader(b)
+	var req QueueClientDeathStatsReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueClientDeathStatsResp(resp QueueClientDeathStatsResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	s := &resp.Snapshot
+	dSize, err := topKeySliceWireSize(s.TopDeadClients)
+	if err != nil {
+		return nil, err
+	}
+	pSize, err := topKeySliceWireSize(s.TopProvisionalDeathClients)
+	if err != nil {
+		return nil, err
+	}
+	zSize, err := topKeySliceWireSize(s.TopZombieClients)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(s.Clients)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: client death entry count %d exceeds uint32", ErrInvalidMessage, len(s.Clients))
+	}
+	hint := wireErrHint(resp.Err) + dSize + pSize + zSize + 4
+	for i := range s.Clients {
+		if uint64(len(s.Clients[i].ClientID)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: client death ClientID exceeds uint32", ErrInvalidMessage)
+		}
+		hint += queueClientDeathEntryMinWireSize + len(s.Clients[i].ClientID)
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	w.putTopKeySlice(s.TopDeadClients)
+	w.putTopKeySlice(s.TopProvisionalDeathClients)
+	w.putTopKeySlice(s.TopZombieClients)
+	w.putUint32(uint32(len(s.Clients)))
+	for i := range s.Clients {
+		c := &s.Clients[i]
+		w.putString(c.ClientID)
+		w.putUint64(c.ConfirmedDeaths)
+		w.putUint64(c.ProvisionalDeaths)
+		w.putUint64(c.StaleTokenRejects)
+		w.putInt64(c.ActiveLeases)
+		w.putInt64(c.LastDeathAtMS)
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueClientDeathStatsResp(b []byte) (QueueClientDeathStatsResp, error) {
+	r := newBinReader(b)
+	var resp QueueClientDeathStatsResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		s := &resp.Snapshot
+		if s.TopDeadClients, err = r.getTopKeySlice(); err != nil {
+			return resp, err
+		}
+		if s.TopProvisionalDeathClients, err = r.getTopKeySlice(); err != nil {
+			return resp, err
+		}
+		if s.TopZombieClients, err = r.getTopKeySlice(); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueClientDeathEntryMinWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible client death entry count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			s.Clients = make([]stqueue.ClientDeathEntry, n)
+			for i := range n {
+				c := &s.Clients[i]
+				if c.ClientID, err = r.getString(); err != nil {
+					return resp, err
+				}
+				if c.ConfirmedDeaths, err = r.getUint64(); err != nil {
+					return resp, err
+				}
+				if c.ProvisionalDeaths, err = r.getUint64(); err != nil {
+					return resp, err
+				}
+				if c.StaleTokenRejects, err = r.getUint64(); err != nil {
+					return resp, err
+				}
+				if c.ActiveLeases, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+				if c.LastDeathAtMS, err = r.getInt64(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueInspectBucket ---
+
+func EncodeQueueInspectBucketReq(req QueueInspectBucketReq) ([]byte, error) {
+	return appendQueueInspectBucketReq(nil, req)
+}
+
+func appendQueueInspectBucketReq(dst []byte, req QueueInspectBucketReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+queuePointerKeyWireSize)
+	w.putClientHeader(req.Header)
+	w.putPointerKey(req.Pointer)
+	return w.buf, nil
+}
+
+func DecodeQueueInspectBucketReq(b []byte) (QueueInspectBucketReq, error) {
+	r := newBinReader(b)
+	var req QueueInspectBucketReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueInspectBucketResp(resp QueueInspectBucketResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if !resp.Found {
+		w := newBinWriter(wireErrHint(resp.Err) + 1)
+		w.putWireError(resp.Err)
+		w.putBool(false)
+		return w.buf, nil
+	}
+	brSize, err := bucketRankingEntryWireSize(&resp.Inspection.BucketRankingEntry)
+	if err != nil {
+		return nil, err
+	}
+	w := newBinWriter(wireErrHint(resp.Err) + 1 + brSize + 2 + 1)
+	w.putWireError(resp.Err)
+	w.putBool(true)
+	w.putBucketInspection(resp.Inspection)
+	return w.buf, nil
+}
+
+func DecodeQueueInspectBucketResp(b []byte) (QueueInspectBucketResp, error) {
+	r := newBinReader(b)
+	var resp QueueInspectBucketResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Found, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		if resp.Found {
+			if resp.Inspection, err = r.getBucketInspection(); err != nil {
+				return resp, err
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueInspectItem ---
+
+func EncodeQueueInspectItemReq(req QueueInspectItemReq) ([]byte, error) {
+	return appendQueueInspectItemReq(nil, req)
+}
+
+func appendQueueInspectItemReq(dst []byte, req QueueInspectItemReq) ([]byte, error) {
+	hint := queueClientHeaderSize + queueItemKeyWireSize + 1 + 16
+	if req.Req.Pointer != nil {
+		hint += queuePointerKeyWireSize
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putItemKey(req.Req.ItemIDHash)
+	w.putOptPointerKey(req.Req.Pointer)
+	w.putBytes16(req.Req.GroupScope)
+	return w.buf, nil
+}
+
+func DecodeQueueInspectItemReq(b []byte) (QueueInspectItemReq, error) {
+	r := newBinReader(b)
+	var req QueueInspectItemReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.ItemIDHash, err = r.getItemKey(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getOptPointerKey(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueInspectItemResp(resp QueueInspectItemResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	ins := &resp.Inspection
+	if err := validateStoredItemFields(&ins.Item); err != nil {
+		return nil, err
+	}
+	brSize, err := bucketRankingEntryWireSize(&ins.Bucket.BucketRankingEntry)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(ins.ETASource)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: inspect item ETASource exceeds uint32", ErrInvalidMessage)
+	}
+	hint := wireErrHint(resp.Err) + queueStoredItemWireSize(&ins.Item) + brSize + 3 + 8 + 1 + 8 + 8*3 + 1 + 4 + len(ins.ETASource)
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	w.putStoredItem(ins.Item)
+	w.putBucketInspection(ins.Bucket)
+	w.putInt64(ins.Position)
+	w.putBool(ins.PositionExact)
+	w.putInt64(ins.ScheduledWaitMS)
+	w.putFloat64(ins.EstQueueWaitSec)
+	w.putFloat64(ins.EstStartETASec)
+	w.putFloat64(ins.EstFinishETASec)
+	w.putBool(ins.ETAKnown)
+	w.putString(ins.ETASource)
+	return w.buf, nil
+}
+
+func DecodeQueueInspectItemResp(b []byte) (QueueInspectItemResp, error) {
+	r := newBinReader(b)
+	var resp QueueInspectItemResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		ins := &resp.Inspection
+		if ins.Item, err = r.getStoredItem(); err != nil {
+			return resp, err
+		}
+		if ins.Bucket, err = r.getBucketInspection(); err != nil {
+			return resp, err
+		}
+		if ins.Position, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if ins.PositionExact, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		if ins.ScheduledWaitMS, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if ins.EstQueueWaitSec, err = r.getFloat64(); err != nil {
+			return resp, err
+		}
+		if ins.EstStartETASec, err = r.getFloat64(); err != nil {
+			return resp, err
+		}
+		if ins.EstFinishETASec, err = r.getFloat64(); err != nil {
+			return resp, err
+		}
+		if ins.ETAKnown, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		if ins.ETASource, err = r.getString(); err != nil {
+			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueSetScopePriority ---
+
+func EncodeQueueSetScopePriorityReq(req QueueSetScopePriorityReq) ([]byte, error) {
+	return appendQueueSetScopePriorityReq(nil, req)
+}
+
+func appendQueueSetScopePriorityReq(dst []byte, req QueueSetScopePriorityReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+1+16+queuePointerKeyWireSize+2+8+1)
+	w.putClientHeader(req.Header)
+	w.putUint8(req.Req.Level)
+	w.putBytes16(req.Req.ScopeID)
+	w.putPointerKey(req.Req.Pointer)
+	w.putUint16(req.Req.Priority)
+	w.putUint64(req.Req.Version)
+	w.putBool(req.Req.Explicit)
+	return w.buf, nil
+}
+
+func DecodeQueueSetScopePriorityReq(b []byte) (QueueSetScopePriorityReq, error) {
+	r := newBinReader(b)
+	var req QueueSetScopePriorityReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.Level, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.Req.ScopeID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if req.Req.Priority, err = r.getUint16(); err != nil {
+		return req, err
+	}
+	if req.Req.Version, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.Req.Explicit, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueSetScopePriorityResp(resp QueueSetScopePriorityResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueSetScopePriorityResp(b []byte) (QueueSetScopePriorityResp, error) {
+	r := newBinReader(b)
+	var resp QueueSetScopePriorityResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueuePauseScope ---
+
+func EncodeQueuePauseScopeReq(req QueuePauseScopeReq) ([]byte, error) {
+	return appendQueuePauseScopeReq(nil, req)
+}
+
+func appendQueuePauseScopeReq(dst []byte, req QueuePauseScopeReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+1+16)
+	w.putClientHeader(req.Header)
+	w.putUint8(req.Req.Level)
+	w.putBytes16(req.Req.ScopeID)
+	return w.buf, nil
+}
+
+func DecodeQueuePauseScopeReq(b []byte) (QueuePauseScopeReq, error) {
+	r := newBinReader(b)
+	var req QueuePauseScopeReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.Level, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.Req.ScopeID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueuePauseScopeResp(resp QueuePauseScopeResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueuePauseScopeResp(b []byte) (QueuePauseScopeResp, error) {
+	r := newBinReader(b)
+	var resp QueuePauseScopeResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueUnpauseScope ---
+
+func EncodeQueueUnpauseScopeReq(req QueueUnpauseScopeReq) ([]byte, error) {
+	return appendQueueUnpauseScopeReq(nil, req)
+}
+
+func appendQueueUnpauseScopeReq(dst []byte, req QueueUnpauseScopeReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+1+16)
+	w.putClientHeader(req.Header)
+	w.putUint8(req.Req.Level)
+	w.putBytes16(req.Req.ScopeID)
+	return w.buf, nil
+}
+
+func DecodeQueueUnpauseScopeReq(b []byte) (QueueUnpauseScopeReq, error) {
+	r := newBinReader(b)
+	var req QueueUnpauseScopeReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.Level, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.Req.ScopeID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueUnpauseScopeResp(resp QueueUnpauseScopeResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueUnpauseScopeResp(b []byte) (QueueUnpauseScopeResp, error) {
+	r := newBinReader(b)
+	var resp QueueUnpauseScopeResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueIsScopePaused ---
+
+func EncodeQueueIsScopePausedReq(req QueueIsScopePausedReq) ([]byte, error) {
+	return appendQueueIsScopePausedReq(nil, req)
+}
+
+func appendQueueIsScopePausedReq(dst []byte, req QueueIsScopePausedReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+1+16)
+	w.putClientHeader(req.Header)
+	w.putUint8(req.Level)
+	w.putBytes16(req.ScopeID)
+	return w.buf, nil
+}
+
+func DecodeQueueIsScopePausedReq(b []byte) (QueueIsScopePausedReq, error) {
+	r := newBinReader(b)
+	var req QueueIsScopePausedReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Level, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.ScopeID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueIsScopePausedResp(resp QueueIsScopePausedResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		hint++
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		w.putBool(resp.Paused)
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueIsScopePausedResp(b []byte) (QueueIsScopePausedResp, error) {
+	r := newBinReader(b)
+	var resp QueueIsScopePausedResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Paused, err = r.getBool(); err != nil {
+			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueGetItem ---
+
+func EncodeQueueGetItemReq(req QueueGetItemReq) ([]byte, error) {
+	return appendQueueGetItemReq(nil, req)
+}
+
+func appendQueueGetItemReq(dst []byte, req QueueGetItemReq) ([]byte, error) {
+	hint := queueClientHeaderSize + queueItemKeyWireSize + 1 + 16
+	if req.Req.Pointer != nil {
+		hint += queuePointerKeyWireSize
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putItemKey(req.Req.ItemIDHash)
+	w.putOptPointerKey(req.Req.Pointer)
+	w.putBytes16(req.Req.GroupScope)
+	return w.buf, nil
+}
+
+func DecodeQueueGetItemReq(b []byte) (QueueGetItemReq, error) {
+	r := newBinReader(b)
+	var req QueueGetItemReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.ItemIDHash, err = r.getItemKey(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getOptPointerKey(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueGetItemResp(resp QueueGetItemResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if err := validateStoredItemFields(&resp.Item); err != nil {
+		return nil, err
+	}
+	w := newBinWriter(wireErrHint(resp.Err) + queueStoredItemWireSize(&resp.Item))
+	w.putWireError(resp.Err)
+	w.putStoredItem(resp.Item)
+	return w.buf, nil
+}
+
+func DecodeQueueGetItemResp(b []byte) (QueueGetItemResp, error) {
+	r := newBinReader(b)
+	var resp QueueGetItemResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Item, err = r.getStoredItem(); err != nil {
+			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueuePeekPointer ---
+
+func EncodeQueuePeekPointerReq(req QueuePeekPointerReq) ([]byte, error) {
+	return appendQueuePeekPointerReq(nil, req)
+}
+
+func appendQueuePeekPointerReq(dst []byte, req QueuePeekPointerReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+queuePointerKeyWireSize+24)
+	w.putClientHeader(req.Header)
+	w.putPointerKey(req.Req.Pointer)
+	w.putInt64(req.Req.FromMS)
+	w.putInt64(req.Req.UntilMS)
+	w.putInt64(int64(req.Req.MaxItems))
+	return w.buf, nil
+}
+
+func DecodeQueuePeekPointerReq(b []byte) (QueuePeekPointerReq, error) {
+	r := newBinReader(b)
+	var req QueuePeekPointerReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if req.Req.FromMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.UntilMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	maxItems, err := r.getInt64()
+	if err != nil {
+		return req, err
+	}
+	req.Req.MaxItems = int(maxItems)
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueuePeekPointerResp(resp QueuePeekPointerResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if uint64(len(resp.Items)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: peek pointer item count %d exceeds uint32", ErrInvalidMessage, len(resp.Items))
+	}
+	hint := wireErrHint(resp.Err) + 1 + 4
+	for i := range resp.Items {
+		if err := validateStoredItemFields(&resp.Items[i]); err != nil {
+			return nil, err
+		}
+		hint += queueStoredItemWireSize(&resp.Items[i])
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	w.putBool(resp.Truncated)
+	w.putUint32(uint32(len(resp.Items)))
+	for i := range resp.Items {
+		w.putStoredItem(resp.Items[i])
+	}
+	return w.buf, nil
+}
+
+func DecodeQueuePeekPointerResp(b []byte) (QueuePeekPointerResp, error) {
+	r := newBinReader(b)
+	var resp QueuePeekPointerResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Truncated, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueStoredItemMinWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible peek pointer item count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Items = make([]stqueue.StoredItem, n)
+			for i := range n {
+				if resp.Items[i], err = r.getStoredItem(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueScopeStats ---
+
+func EncodeQueueScopeStatsReq(req QueueScopeStatsReq) ([]byte, error) {
+	return appendQueueScopeStatsReq(nil, req)
+}
+
+func appendQueueScopeStatsReq(dst []byte, req QueueScopeStatsReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+queueScopePathWireSize+1)
+	w.putClientHeader(req.Header)
+	w.putScopePath(req.Scope)
+	w.putUint8(req.Level)
+	return w.buf, nil
+}
+
+func DecodeQueueScopeStatsReq(b []byte) (QueueScopeStatsReq, error) {
+	r := newBinReader(b)
+	var req QueueScopeStatsReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Scope, err = r.getScopePath(); err != nil {
+		return req, err
+	}
+	if req.Level, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueScopeStatsResp(resp QueueScopeStatsResp) ([]byte, error) {
+	hint := wireErrHint(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		hint += 6 * 8
+	}
+	w := newBinWriter(hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code == WireErrNone {
+		w.putInt64(resp.Stats.ReadyCount)
+		w.putInt64(resp.Stats.FutureCount)
+		w.putInt64(resp.Stats.InProgCount)
+		w.putInt64(resp.Stats.ParkedCount)
+		w.putInt64(resp.Stats.ColdCount)
+		w.putInt64(resp.Stats.PointerCount)
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueScopeStatsResp(b []byte) (QueueScopeStatsResp, error) {
+	r := newBinReader(b)
+	var resp QueueScopeStatsResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Stats.ReadyCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Stats.FutureCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Stats.InProgCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Stats.ParkedCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Stats.ColdCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if resp.Stats.PointerCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueListPointers ---
+
+func EncodeQueueListPointersReq(req QueueListPointersReq) ([]byte, error) {
+	return appendQueueListPointersReq(nil, req)
+}
+
+func appendQueueListPointersReq(dst []byte, req QueueListPointersReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize+queueScopePathWireSize+1)
+	w.putClientHeader(req.Header)
+	w.putScopePath(req.Scope)
+	w.putUint8(req.Level)
+	return w.buf, nil
+}
+
+func DecodeQueueListPointersReq(b []byte) (QueueListPointersReq, error) {
+	r := newBinReader(b)
+	var req QueueListPointersReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Scope, err = r.getScopePath(); err != nil {
+		return req, err
+	}
+	if req.Level, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueListPointersResp(resp QueueListPointersResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if uint64(len(resp.Pointers)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: list pointers count %d exceeds uint32", ErrInvalidMessage, len(resp.Pointers))
+	}
+	w := newBinWriter(wireErrHint(resp.Err) + 1 + 4 + len(resp.Pointers)*queuePointerSummaryWireSize)
+	w.putWireError(resp.Err)
+	w.putBool(resp.Truncated)
+	w.putUint32(uint32(len(resp.Pointers)))
+	for i := range resp.Pointers {
+		w.putPointerSummary(resp.Pointers[i])
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueListPointersResp(b []byte) (QueueListPointersResp, error) {
+	r := newBinReader(b)
+	var resp QueueListPointersResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Truncated, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queuePointerSummaryWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible list pointers count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Pointers = make([]stqueue.PointerSummary, n)
+			for i := range n {
+				if resp.Pointers[i], err = r.getPointerSummary(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueReadyPointers ---
+
+func EncodeQueueReadyPointersReq(req QueueReadyPointersReq) ([]byte, error) {
+	return appendQueueReadyPointersReq(nil, req)
+}
+
+func appendQueueReadyPointersReq(dst []byte, req QueueReadyPointersReq) ([]byte, error) {
+	w := newBinWriterInto(dst, queueClientHeaderSize)
+	w.putClientHeader(req.Header)
+	return w.buf, nil
+}
+
+func DecodeQueueReadyPointersReq(b []byte) (QueueReadyPointersReq, error) {
+	r := newBinReader(b)
+	var req QueueReadyPointersReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueReadyPointersResp(resp QueueReadyPointersResp) ([]byte, error) {
+	if resp.Err.Code != WireErrNone {
+		w := newBinWriter(wireErrHint(resp.Err))
+		w.putWireError(resp.Err)
+		return w.buf, nil
+	}
+	if uint64(len(resp.Events)) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: ready pointers count %d exceeds uint32", ErrInvalidMessage, len(resp.Events))
+	}
+	w := newBinWriter(wireErrHint(resp.Err) + 1 + 4 + len(resp.Events)*queueReadyEventWireSize)
+	w.putWireError(resp.Err)
+	w.putBool(resp.Truncated)
+	w.putUint32(uint32(len(resp.Events)))
+	for i := range resp.Events {
+		w.putReadyEvent(resp.Events[i])
+	}
+	return w.buf, nil
+}
+
+func DecodeQueueReadyPointersResp(b []byte) (QueueReadyPointersResp, error) {
+	r := newBinReader(b)
+	var resp QueueReadyPointersResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		if resp.Truncated, err = r.getBool(); err != nil {
+			return resp, err
+		}
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if uint64(n) > uint64(r.remaining()/queueReadyEventWireSize) || n > math.MaxInt32 {
+			return resp, fmt.Errorf("%w: implausible ready pointers count %d", ErrInvalidMessage, n)
+		}
+		if n > 0 {
+			resp.Events = make([]stqueue.ReadyEvent, n)
+			for i := range n {
+				if resp.Events[i], err = r.getReadyEvent(); err != nil {
+					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueMutateItemByID ---
+
+func EncodeQueueMutateItemByIDReq(req QueueMutateItemByIDReq) ([]byte, error) {
+	return appendQueueMutateItemByIDReq(nil, req)
+}
+
+func appendQueueMutateItemByIDReq(dst []byte, req QueueMutateItemByIDReq) ([]byte, error) {
+	hint := queueClientHeaderSize + queueItemKeyWireSize + 1 + 16 + 1 + 8 + 1 + 8 + 1 + 1
+	if req.Req.Pointer != nil {
+		hint += queuePointerKeyWireSize
+	}
+	w := newBinWriterInto(dst, hint)
+	w.putClientHeader(req.Header)
+	w.putItemKey(req.Req.ItemIDHash)
+	w.putOptPointerKey(req.Req.Pointer)
+	w.putBytes16(req.Req.GroupScope)
+	w.putBool(req.Req.Delete)
+	w.putInt64(req.Req.IdempotencyTTLMS)
+	w.putBool(req.Req.HasAtMS)
+	w.putInt64(req.Req.NewAtMS)
+	w.putBool(req.Req.ResetAttempt)
+	w.putBool(req.Req.UnleasedOnly)
+	return w.buf, nil
+}
+
+func DecodeQueueMutateItemByIDReq(b []byte) (QueueMutateItemByIDReq, error) {
+	r := newBinReader(b)
+	var req QueueMutateItemByIDReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	if req.Req.ItemIDHash, err = r.getItemKey(); err != nil {
+		return req, err
+	}
+	if req.Req.Pointer, err = r.getOptPointerKey(); err != nil {
+		return req, err
+	}
+	if req.Req.GroupScope, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.Req.Delete, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.Req.IdempotencyTTLMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.HasAtMS, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.Req.NewAtMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Req.ResetAttempt, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.Req.UnleasedOnly, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func EncodeQueueMutateItemByIDResp(resp QueueMutateItemByIDResp) ([]byte, error) {
+	w := newBinWriter(wireErrHint(resp.Err))
+	w.putWireError(resp.Err)
+	return w.buf, nil
+}
+
+func DecodeQueueMutateItemByIDResp(b []byte) (QueueMutateItemByIDResp, error) {
+	r := newBinReader(b)
+	var resp QueueMutateItemByIDResp
 	var err error
 	if resp.Err, err = r.getWireError(); err != nil {
 		return resp, err
