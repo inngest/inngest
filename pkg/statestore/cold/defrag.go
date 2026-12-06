@@ -235,10 +235,12 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		tombEntries     []FooterEntry
 		manifestEntries []FooterEntry
 		deltaEntries    []FooterEntry
+		pruneRunIDs     = make([]ulid.ULID, 0, len(entries))
 	)
 	for _, e := range entries {
 		switch e.RecordType {
 		case RecNormalRun:
+			pruneRunIDs = append(pruneRunIDs, e.RunID)
 			oldLoc := EncodeColdLoc(targetID, e.PageOff, e.PageCnt, false, oldBlockGen)
 			if cb.IsLive != nil && !cb.IsLive(e.RunID, e.Generation, oldLoc) {
 				res.RecordsDropped++
@@ -248,8 +250,10 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		case RecTombstoneBatch:
 			tombEntries = append(tombEntries, e)
 		case RecManifest:
+			pruneRunIDs = append(pruneRunIDs, e.RunID)
 			manifestEntries = append(manifestEntries, e)
 		case RecDeltaSegment:
+			pruneRunIDs = append(pruneRunIDs, e.RunID)
 			deltaEntries = append(deltaEntries, e)
 		}
 	}
@@ -446,7 +450,9 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 		}
 	}
 
-	// Step 2: Inspect RecTombstoneBatch entries to collect still-needed tombstones.
+	// Step 2: Inspect RecTombstoneBatch entries to collect still-needed tombstones
+	// and all tombstone runIDs in targetID for post-recycle index pruning.
+	var pruneTombRunIDs []ulid.ULID
 	for _, e := range tombEntries {
 		// Never drop tombstones that may still suppress dead records sitting
 		// in other non-free blocks (e.g. 60%-live sleeper blocks).
@@ -459,6 +465,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 			return restoreOnErr(err)
 		}
 		for _, te := range tsEntries {
+			pruneTombRunIDs = append(pruneTombRunIDs, te.RunID)
 			needed := otherRunBlocksExist
 			if cb.IsTombstoneNeeded != nil {
 				needed = cb.IsTombstoneNeeded(te.RunID, te.Generation)
@@ -980,7 +987,7 @@ func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 
 	s.waitBlockReadUnpinned(m)
 
-	newEpoch, err := s.recycleClaimedBlock(m)
+	newEpoch, err := s.recycleClaimedBlock(m, pruneRunIDs, pruneTombRunIDs)
 	if err != nil {
 		s.mu.Lock()
 		m.recycling = false
@@ -1011,8 +1018,15 @@ func (s *Store) deadRecordNeeded(runID ulid.ULID, gen uint32) bool {
 func (s *Store) hasDurableTombstone(runID ulid.ULID, gen uint32) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	set, ok := s.runTombBlocks[runID]
-	return ok && set.maxGen() >= gen
+	found := false
+	s.tombBlockIdx.forEach(runID, func(_ uint32, tombGen uint32) bool {
+		if tombGen >= gen {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func (s *Store) readSealedBlockFooter(blockID uint32, wantEpoch uint64) ([]FooterEntry, error) {

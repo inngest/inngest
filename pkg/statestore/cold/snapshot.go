@@ -6,8 +6,6 @@ import (
 	"os"
 	"sort"
 	"sync"
-
-	"github.com/oklog/ulid/v2"
 )
 
 // BlockFileInfo describes a live on-disk cold block file pinned for raw block
@@ -199,14 +197,17 @@ func (s *Store) Wipe() error {
 	}
 
 	s.mu.Lock()
+	var resetErr error
 	s.blocks = make(map[uint32]*blockSlot)
 	s.resetLargeRunsLocked()
 	s.freeBlocks = nil
 	s.recycledMaxEpoch = make(map[uint32]uint64)
-	s.runBlocks = make(map[ulid.ULID]runBlockSet)
-	s.blockRuns = make(map[uint32][]ulid.ULID)
-	s.runTombBlocks = make(map[ulid.ULID]runTombSet)
-	s.blockTombRuns = make(map[uint32][]ulid.ULID)
+	if err := s.runBlockIdx.reset(0); err != nil && resetErr == nil {
+		resetErr = err
+	}
+	if err := s.tombBlockIdx.reset(0); err != nil && resetErr == nil {
+		resetErr = err
+	}
 	s.nextBlockID = 1
 	s.activeBlockID = 0
 	s.activeCursor = 0
@@ -217,7 +218,7 @@ func (s *Store) Wipe() error {
 	s.tombInFlight = 0
 	s.recycleQueue = nil
 	s.mu.Unlock()
-	return nil
+	return resetErr
 }
 
 // WriteBlockFile writes a raw data chunk into cold block file filename at byte

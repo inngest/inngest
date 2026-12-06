@@ -215,127 +215,6 @@ type blockSlot struct {
 	recycling bool
 }
 
-// runBlockSet stores the non-recycled standard BlockRefs holding any version
-// of a run with zero inner heap allocation for single-block runs.
-type runBlockSet struct {
-	first BlockRef
-	extra []BlockRef
-}
-
-func (set *runBlockSet) add(ref BlockRef) bool {
-	if set.first == ref {
-		return false
-	}
-	for _, r := range set.extra {
-		if r == ref {
-			return false
-		}
-	}
-	set.extra = append(set.extra, ref)
-	return true
-}
-
-func (set *runBlockSet) remove(ref BlockRef) bool {
-	if set.first == ref {
-		if len(set.extra) == 0 {
-			set.first = BlockRef{}
-			return true
-		}
-		last := len(set.extra) - 1
-		set.first = set.extra[last]
-		set.extra = set.extra[:last]
-		if len(set.extra) == 0 {
-			set.extra = nil
-		}
-		return false
-	}
-	for i, r := range set.extra {
-		if r == ref {
-			last := len(set.extra) - 1
-			set.extra[i] = set.extra[last]
-			set.extra = set.extra[:last]
-			if len(set.extra) == 0 {
-				set.extra = nil
-			}
-			return false
-		}
-	}
-	return false
-}
-
-func (set runBlockSet) len() int {
-	return 1 + len(set.extra)
-}
-
-type tombBlockGen struct {
-	ref BlockRef
-	gen uint32
-}
-
-// runTombSet stores per-block maximum tombstone generations for a run with zero
-// inner heap allocation when tombstones for the run sit in a single block.
-type runTombSet struct {
-	first tombBlockGen
-	extra []tombBlockGen
-}
-
-func (set *runTombSet) upsert(ref BlockRef, gen uint32) bool {
-	if set.first.ref == ref {
-		if gen > set.first.gen {
-			set.first.gen = gen
-		}
-		return false
-	}
-	for i := range set.extra {
-		if set.extra[i].ref == ref {
-			if gen > set.extra[i].gen {
-				set.extra[i].gen = gen
-			}
-			return false
-		}
-	}
-	set.extra = append(set.extra, tombBlockGen{ref: ref, gen: gen})
-	return true
-}
-
-func (set *runTombSet) remove(ref BlockRef) bool {
-	if set.first.ref == ref {
-		if len(set.extra) == 0 {
-			set.first = tombBlockGen{}
-			return true
-		}
-		last := len(set.extra) - 1
-		set.first = set.extra[last]
-		set.extra = set.extra[:last]
-		if len(set.extra) == 0 {
-			set.extra = nil
-		}
-		return false
-	}
-	for i := range set.extra {
-		if set.extra[i].ref == ref {
-			last := len(set.extra) - 1
-			set.extra[i] = set.extra[last]
-			set.extra = set.extra[:last]
-			if len(set.extra) == 0 {
-				set.extra = nil
-			}
-			return false
-		}
-	}
-	return false
-}
-
-func (set runTombSet) maxGen() uint32 {
-	m := set.first.gen
-	for _, e := range set.extra {
-		if e.gen > m {
-			m = e.gen
-		}
-	}
-	return m
-}
-
 // Store manages 4 MiB O_DIRECT-aligned cold write-blocks and Jumbo blocks over
 // a sys.FileStore.
 //
@@ -385,10 +264,8 @@ type Store struct {
 	deltaRefCount     map[deltaRefKey]int
 	freeBlocks        []uint32
 	recycledMaxEpoch  map[uint32]uint64
-	runBlocks         map[ulid.ULID]runBlockSet
-	blockRuns         map[uint32][]ulid.ULID
-	runTombBlocks     map[ulid.ULID]runTombSet
-	blockTombRuns     map[uint32][]ulid.ULID
+	runBlockIdx       coldRunBlockIndex
+	tombBlockIdx      coldTombBlockIndex
 	nextBlockID       uint32
 	activeBlockID     uint32
 	activeCursor      uint16
@@ -462,10 +339,6 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 		jumboRefCount:        make(map[BlockRef]int),
 		deltaRefCount:        make(map[deltaRefKey]int),
 		recycledMaxEpoch:     make(map[uint32]uint64),
-		runBlocks:            make(map[ulid.ULID]runBlockSet),
-		blockRuns:            make(map[uint32][]ulid.ULID),
-		runTombBlocks:        make(map[ulid.ULID]runTombSet),
-		blockTombRuns:        make(map[uint32][]ulid.ULID),
 		nextBlockID:          1,
 		maxOpenHandles:       cfg.maxOpenHandles,
 		handles:              make(map[uint32]*cachedHandle),
@@ -549,6 +422,12 @@ func (s *Store) Close() error {
 	}
 	s.mu.Lock()
 	s.closed = true
+	if err := s.runBlockIdx.close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := s.tombBlockIdx.close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	s.mu.Unlock()
 	s.writeMu.Unlock()
 	s.notifyTombstonesFlushed(flushed)
@@ -571,6 +450,52 @@ func (s *Store) Close() error {
 		s.lock = nil
 	}
 	return firstErr
+}
+
+// AbandonAfterCrash simulates abrupt process death without flushing, syncing,
+// or writing anything to disk. It marks the Store closed, unmaps off-heap
+// block index regions, closes open file handles, and stops I/O workers so
+// crash-recovery tests do not leak virtual memory mappings or file descriptors
+// while preserving exact post-crash disk state.
+func (s *Store) AbandonAfterCrash() {
+	if s == nil {
+		return
+	}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+
+	s.opMu.Lock()
+	if s.closing {
+		s.opMu.Unlock()
+		return
+	}
+	s.closing = true
+	s.SignalClosing()
+	s.opMu.Unlock()
+
+	s.opWG.Wait()
+
+	s.writeMu.Lock()
+	s.mu.Lock()
+	s.closed = true
+	_ = s.runBlockIdx.close()
+	_ = s.tombBlockIdx.close()
+	s.mu.Unlock()
+	s.writeMu.Unlock()
+
+	s.handleMu.Lock()
+	s.handlesClosed = true
+	for id, h := range s.handles {
+		_ = h.file.Close()
+		delete(s.handles, id)
+	}
+	s.handleMu.Unlock()
+
+	s.io.Close()
+	if s.lock != nil {
+		_ = s.lock.Close()
+		s.lock = nil
+	}
 }
 
 // Halted reports whether the store latched ErrColdHalted after a sync failure.
@@ -971,23 +896,24 @@ func (s *Store) retireBlockIO(blockID uint32) error {
 	return nil
 }
 
-func (s *Store) retireBlockCommitLocked(meta *blockSlot, oldEpoch uint64) {
+func (s *Store) retireBlockCommitLocked(meta *blockSlot, oldEpoch uint64, pruneRunIDs, pruneTombRunIDs []ulid.ULID) {
 	if prev := s.recycledMaxEpoch[meta.BlockID]; oldEpoch > prev {
 		s.recycledMaxEpoch[meta.BlockID] = oldEpoch
 	}
-	s.pruneBlockRunsLocked(meta.BlockID, oldEpoch)
-	s.pruneBlockTombstonesLocked(meta.BlockID, oldEpoch)
+	s.pruneBlockRunsLocked(meta.BlockID, pruneRunIDs)
+	s.pruneBlockTombstonesLocked(meta.BlockID, pruneTombRunIDs)
 	delete(s.blocks, meta.BlockID)
 }
 
 // retireBlockLocked permanently retires a block whose BlockEpoch reached
 // MaxBlockGen so its 23-bit BlockGen tag in ColdLoc can never wrap around.
-// Used during Recover while holding writeMu + s.mu.Lock().
+// Used during Recover while holding writeMu + s.mu.Lock() on empty/Jumbo blocks
+// that have no entries in runBlockIdx or tombBlockIdx.
 func (s *Store) retireBlockLocked(meta *blockSlot, oldEpoch uint64) error {
 	if err := s.retireBlockIO(meta.BlockID); err != nil {
 		return err
 	}
-	s.retireBlockCommitLocked(meta, oldEpoch)
+	s.retireBlockCommitLocked(meta, oldEpoch, nil, nil)
 	return nil
 }
 
@@ -1012,7 +938,7 @@ func (s *Store) returnUnusedBlockWriteLocked(meta *blockSlot) {
 		s.mu.Unlock()
 		if err := s.retireBlockIO(blockID); err == nil {
 			s.mu.Lock()
-			s.retireBlockCommitLocked(meta, oldEpoch)
+			s.retireBlockCommitLocked(meta, oldEpoch, nil, nil)
 			s.mu.Unlock()
 		} else {
 			s.mu.Lock()
@@ -1369,7 +1295,10 @@ func (s *Store) appendStandardRecordWriteLocked(
 		meta.LiveBytes += uint32(pageCnt) * PageSize
 	}
 	if recType != RecTombstoneBatch {
-		s.recordRunBlockLocked(runID, BlockRef{BlockID: blockID, BlockEpoch: blockEpoch})
+		if err := s.recordRunBlockLocked(runID, blockID); err != nil {
+			s.mu.Unlock()
+			return 0, 0, 0, 0, s.latchHalt(err)
+		}
 	}
 	s.mu.Unlock()
 	return blockID, blockEpoch, pageOff, pageCnt, nil
@@ -1382,7 +1311,7 @@ func (s *Store) appendStandardRecordWriteLocked(
 // Caller must hold writeMu.Lock() and must NOT hold s.mu.
 func (s *Store) flushStandardBatchChunkWriteLocked(
 	specs []batchRecordSpec,
-	onCommitLocked func(blockID uint32, blockEpoch uint64, results []batchRecordResult),
+	onCommitLocked func(blockID uint32, blockEpoch uint64, results []batchRecordResult) error,
 ) ([]batchRecordResult, error) {
 	if len(specs) == 0 {
 		return nil, nil
@@ -1459,7 +1388,6 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 	}
 
 	s.mu.Lock()
-	blockRef := BlockRef{BlockID: blockID, BlockEpoch: blockEpoch}
 	for i, sp := range specs {
 		res := results[i]
 		s.activeEntries = append(s.activeEntries, FooterEntry{
@@ -1478,12 +1406,18 @@ func (s *Store) flushStandardBatchChunkWriteLocked(
 			meta.LiveBytes += uint32(res.pageCnt) * PageSize
 		}
 		if sp.recType != RecTombstoneBatch {
-			s.recordRunBlockLocked(sp.runID, blockRef)
+			if err := s.recordRunBlockLocked(sp.runID, blockID); err != nil {
+				s.mu.Unlock()
+				return nil, s.latchHalt(err)
+			}
 		}
 	}
 	s.activeCursor = curPage
 	if onCommitLocked != nil {
-		onCommitLocked(blockID, blockEpoch, results)
+		if err := onCommitLocked(blockID, blockEpoch, results); err != nil {
+			s.mu.Unlock()
+			return nil, s.latchHalt(err)
+		}
 	}
 	s.mu.Unlock()
 	return results, nil
@@ -1639,7 +1573,7 @@ func (s *Store) freeJumboBlockWriteLocked(ref BlockRef) error {
 	}
 	s.mu.Unlock()
 
-	if _, err := s.recycleClaimedBlock(meta); err != nil {
+	if _, err := s.recycleClaimedBlock(meta, nil, nil); err != nil {
 		s.mu.Lock()
 		s.recycleQueue = append(s.recycleQueue, meta)
 		s.mu.Unlock()
@@ -1702,7 +1636,7 @@ func (s *Store) recycleQueuedBlocks() (int, error) {
 	s.mu.Unlock()
 
 	for i, meta := range ready {
-		if _, err := s.recycleClaimedBlock(meta); err != nil {
+		if _, err := s.recycleClaimedBlock(meta, nil, nil); err != nil {
 			s.mu.Lock()
 			s.recycleQueue = append(s.recycleQueue, ready[i:]...)
 			s.mu.Unlock()
@@ -1713,10 +1647,11 @@ func (s *Store) recycleQueuedBlocks() (int, error) {
 }
 
 // recycleClaimedBlock writes a free page 0 with the next epoch to a block
-// that is marked recycling and has no read pins, truncates it, and returns it
-// to freeBlocks.  on error the block stays marked recycling and is not
-// reused.  the caller does not lock s.mu.
-func (s *Store) recycleClaimedBlock(meta *blockSlot) (uint64, error) {
+// that is marked recycling and has no read pins, truncates it, prunes any
+// indexed run/tombstone ownership entries for the block, and returns it to
+// freeBlocks (or retires it on MaxBlockGen). On error the block stays marked
+// recycling and is not reused. The caller does not lock s.mu.
+func (s *Store) recycleClaimedBlock(meta *blockSlot, pruneRunIDs, pruneTombRunIDs []ulid.ULID) (uint64, error) {
 	s.mu.RLock()
 	blockID := meta.BlockID
 	oldEpoch := meta.BlockEpoch
@@ -1733,7 +1668,7 @@ func (s *Store) recycleClaimedBlock(meta *blockSlot) (uint64, error) {
 		}
 		s.mu.Lock()
 		meta.recycling = false
-		s.retireBlockCommitLocked(meta, oldEpoch)
+		s.retireBlockCommitLocked(meta, oldEpoch, pruneRunIDs, pruneTombRunIDs)
 		s.mu.Unlock()
 		return newEpoch, nil
 	}
@@ -1742,8 +1677,8 @@ func (s *Store) recycleClaimedBlock(meta *blockSlot) (uint64, error) {
 	if prev := s.recycledMaxEpoch[blockID]; oldEpoch > prev {
 		s.recycledMaxEpoch[blockID] = oldEpoch
 	}
-	s.pruneBlockRunsLocked(blockID, oldEpoch)
-	s.pruneBlockTombstonesLocked(blockID, oldEpoch)
+	s.pruneBlockRunsLocked(blockID, pruneRunIDs)
+	s.pruneBlockTombstonesLocked(blockID, pruneTombRunIDs)
 	meta.BlockEpoch = newEpoch
 	meta.State = BlockFree
 	meta.LiveBytes = 0
@@ -1758,7 +1693,8 @@ func (s *Store) recycleClaimedBlock(meta *blockSlot) (uint64, error) {
 }
 
 // recycleBlockLocked is used exclusively during Recover while holding
-// writeMu + s.mu.Lock().
+// writeMu + s.mu.Lock() on empty unsealed blocks or orphan Jumbo blocks
+// (neither of which have entries in runBlockIdx or tombBlockIdx).
 func (s *Store) recycleBlockLocked(meta *blockSlot) (uint64, error) {
 	oldEpoch := meta.BlockEpoch
 	newEpoch := oldEpoch + 1
@@ -1770,8 +1706,6 @@ func (s *Store) recycleBlockLocked(meta *blockSlot) (uint64, error) {
 	if prev := s.recycledMaxEpoch[meta.BlockID]; oldEpoch > prev {
 		s.recycledMaxEpoch[meta.BlockID] = oldEpoch
 	}
-	s.pruneBlockRunsLocked(meta.BlockID, oldEpoch)
-	s.pruneBlockTombstonesLocked(meta.BlockID, oldEpoch)
 
 	if newEpoch >= MaxBlockGen {
 		if err := s.retireBlockLocked(meta, oldEpoch); err != nil {
@@ -3968,21 +3902,18 @@ func (s *Store) DeleteRunWithLSN(runID ulid.ULID, gen uint32, loc ColdLoc, walLS
 
 	// Include every non-recycled standard block holding ANY version of runID
 	// (including superseded generations and concurrent defrag copies).
-	if owned, ok := s.runBlocks[runID]; ok {
-		if len(owned.extra) == 0 {
-			addTarget(owned.first)
+	var bidStack [8]uint32
+	if bids := s.runBlockIdx.blockIDs(runID, bidStack[:0]); len(bids) > 0 {
+		if len(bids) == 1 {
+			if bs, ok := s.blocks[bids[0]]; ok && bs.State != BlockFree {
+				addTarget(BlockRef{BlockID: bids[0], BlockEpoch: bs.BlockEpoch})
+			}
 		} else {
-			extra := make([]BlockRef, 0, owned.len())
-			extra = append(extra, owned.first)
-			extra = append(extra, owned.extra...)
-			sort.Slice(extra, func(i, j int) bool {
-				if extra[i].BlockID != extra[j].BlockID {
-					return extra[i].BlockID < extra[j].BlockID
+			sort.Slice(bids, func(i, j int) bool { return bids[i] < bids[j] })
+			for _, bid := range bids {
+				if bs, ok := s.blocks[bid]; ok && bs.State != BlockFree {
+					addTarget(BlockRef{BlockID: bid, BlockEpoch: bs.BlockEpoch})
 				}
-				return extra[i].BlockEpoch < extra[j].BlockEpoch
-			})
-			for _, ref := range extra {
-				addTarget(ref)
 			}
 		}
 	}
@@ -4122,35 +4053,14 @@ func (s *Store) flushTombstonesWithFence(maxWALlsn uint64, hasLimit bool) ([]Tom
 	return flushed, err
 }
 
-func (s *Store) recordRunBlockLocked(runID ulid.ULID, ref BlockRef) {
-	set, exists := s.runBlocks[runID]
-	if !exists {
-		s.runBlocks[runID] = runBlockSet{first: ref}
-		s.blockRuns[ref.BlockID] = append(s.blockRuns[ref.BlockID], runID)
-		return
-	}
-	if set.add(ref) {
-		s.runBlocks[runID] = set
-		s.blockRuns[ref.BlockID] = append(s.blockRuns[ref.BlockID], runID)
-	}
+func (s *Store) recordRunBlockLocked(runID ulid.ULID, blockID uint32) error {
+	return s.runBlockIdx.add(runID, blockID)
 }
 
-func (s *Store) pruneBlockRunsLocked(blockID uint32, oldEpoch uint64) {
-	runIDs, ok := s.blockRuns[blockID]
-	if !ok {
-		return
-	}
-	ref := BlockRef{BlockID: blockID, BlockEpoch: oldEpoch}
+func (s *Store) pruneBlockRunsLocked(blockID uint32, runIDs []ulid.ULID) {
 	for _, runID := range runIDs {
-		if set, exists := s.runBlocks[runID]; exists {
-			if set.remove(ref) {
-				delete(s.runBlocks, runID)
-			} else {
-				s.runBlocks[runID] = set
-			}
-		}
+		s.runBlockIdx.remove(runID, blockID)
 	}
-	delete(s.blockRuns, blockID)
 }
 
 // HasOnDiskBlocks reports whether any non-recycled standard block currently
@@ -4158,8 +4068,7 @@ func (s *Store) pruneBlockRunsLocked(blockID uint32, oldEpoch uint64) {
 func (s *Store) HasOnDiskBlocks(runID ulid.ULID) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.runBlocks[runID]
-	return ok
+	return s.runBlockIdx.has(runID)
 }
 
 // RunBlockRefs returns a sorted copy of all non-recycled standard BlockRefs
@@ -4167,13 +4076,20 @@ func (s *Store) HasOnDiskBlocks(runID ulid.ULID) bool {
 func (s *Store) RunBlockRefs(runID ulid.ULID) []BlockRef {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	set, ok := s.runBlocks[runID]
-	if !ok {
+	var bidStack [8]uint32
+	bids := s.runBlockIdx.blockIDs(runID, bidStack[:0])
+	if len(bids) == 0 {
 		return nil
 	}
-	out := make([]BlockRef, 0, set.len())
-	out = append(out, set.first)
-	out = append(out, set.extra...)
+	out := make([]BlockRef, 0, len(bids))
+	for _, bid := range bids {
+		if bs, ok := s.blocks[bid]; ok && bs.State != BlockFree {
+			out = append(out, BlockRef{BlockID: bid, BlockEpoch: bs.BlockEpoch})
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
 	if len(out) > 1 {
 		sort.Slice(out, func(i, j int) bool {
 			if out[i].BlockID != out[j].BlockID {
@@ -4185,38 +4101,19 @@ func (s *Store) RunBlockRefs(runID ulid.ULID) []BlockRef {
 	return out
 }
 
-func (s *Store) recordTombstoneBatchLocked(blockID uint32, blockEpoch uint64, entries []TombstoneEntry) {
-	ref := BlockRef{BlockID: blockID, BlockEpoch: blockEpoch}
+func (s *Store) recordTombstoneBatchLocked(blockID uint32, entries []TombstoneEntry) error {
 	for _, te := range entries {
-		set, exists := s.runTombBlocks[te.RunID]
-		if !exists {
-			s.runTombBlocks[te.RunID] = runTombSet{first: tombBlockGen{ref: ref, gen: te.Generation}}
-			s.blockTombRuns[blockID] = append(s.blockTombRuns[blockID], te.RunID)
-			continue
+		if err := s.tombBlockIdx.upsert(te.RunID, blockID, te.Generation); err != nil {
+			return err
 		}
-		if set.upsert(ref, te.Generation) {
-			s.blockTombRuns[blockID] = append(s.blockTombRuns[blockID], te.RunID)
-		}
-		s.runTombBlocks[te.RunID] = set
 	}
+	return nil
 }
 
-func (s *Store) pruneBlockTombstonesLocked(blockID uint32, oldEpoch uint64) {
-	runIDs, ok := s.blockTombRuns[blockID]
-	if !ok {
-		return
-	}
-	ref := BlockRef{BlockID: blockID, BlockEpoch: oldEpoch}
+func (s *Store) pruneBlockTombstonesLocked(blockID uint32, runIDs []ulid.ULID) {
 	for _, runID := range runIDs {
-		if set, exists := s.runTombBlocks[runID]; exists {
-			if set.remove(ref) {
-				delete(s.runTombBlocks, runID)
-			} else {
-				s.runTombBlocks[runID] = set
-			}
-		}
+		s.tombBlockIdx.remove(runID, blockID)
 	}
-	delete(s.blockTombRuns, blockID)
 }
 
 // MaxTombstoneGen returns the highest generation among all pending (unflushed)
@@ -4232,10 +4129,8 @@ func (s *Store) MaxTombstoneGen(runID ulid.ULID) uint32 {
 			maxGen = te.Generation
 		}
 	}
-	if set, ok := s.runTombBlocks[runID]; ok {
-		if g := set.maxGen(); g > maxGen {
-			maxGen = g
-		}
+	if g := s.tombBlockIdx.maxGen(runID); g > maxGen {
+		maxGen = g
 	}
 	return maxGen
 }
@@ -4335,11 +4230,14 @@ func (s *Store) writeTombstonePagesWriteLocked(
 		}
 
 		chunkEntries := entries[chunkStart:chunkEnd]
-		_, err := s.flushStandardBatchChunkWriteLocked(specs, func(blockID uint32, blockEpoch uint64, _ []batchRecordResult) {
-			s.recordTombstoneBatchLocked(blockID, blockEpoch, chunkEntries)
+		_, err := s.flushStandardBatchChunkWriteLocked(specs, func(blockID uint32, blockEpoch uint64, _ []batchRecordResult) error {
+			if err := s.recordTombstoneBatchLocked(blockID, chunkEntries); err != nil {
+				return err
+			}
 			if onCommittedLocked != nil {
 				onCommittedLocked(blockID, blockEpoch, chunkEntries)
 			}
+			return nil
 		})
 		if err != nil {
 			return err
@@ -4522,17 +4420,6 @@ func (s *Store) recoverInternal(
 	}
 	defer s.endOp()
 
-	type recCand struct {
-		blockID    uint32
-		blockEpoch uint64
-		pageOff    uint16
-		pageCnt    uint16
-		recordType RecordType
-		hasSeq     bool
-		generation uint32
-		writeSeq   uint64
-		summary    Summary
-	}
 	type unsealedCand struct {
 		blockID     uint32
 		cursor      uint16
@@ -4549,10 +4436,11 @@ func (s *Store) recoverInternal(
 
 	var (
 		stats       RecoverStats
-		bestByRun   map[ulid.ULID]recCand
+		bestByRun   coldRecCandIndex
 		tombstones  map[ulid.ULID]uint32
 		tombTargets map[ulid.ULID][]BlockRef
 	)
+	defer func() { _ = bestByRun.close() }()
 
 	err := func() error {
 		s.writeMu.Lock()
@@ -4591,10 +4479,13 @@ func (s *Store) recoverInternal(
 		s.resetLargeRunsLocked()
 		s.freeBlocks = nil
 		s.recycledMaxEpoch = make(map[uint32]uint64)
-		s.runBlocks = make(map[ulid.ULID]runBlockSet)
-		s.blockRuns = make(map[uint32][]ulid.ULID, len(blockFiles))
-		s.runTombBlocks = make(map[ulid.ULID]runTombSet)
-		s.blockTombRuns = make(map[uint32][]ulid.ULID)
+		if err := s.runBlockIdx.reset(0); err != nil {
+			_ = s.tombBlockIdx.reset(0)
+			return err
+		}
+		if err := s.tombBlockIdx.reset(0); err != nil {
+			return err
+		}
 		s.nextBlockID = 1
 		s.activeBlockID = 0
 		s.activeCursor = 0
@@ -4619,46 +4510,47 @@ func (s *Store) recoverInternal(
 			page1023          = make([]byte, PageSize)
 			footerScratch     []FooterEntry
 		)
-		tombstones = make(map[ulid.ULID]uint32)
-		bestByRun = make(map[ulid.ULID]recCand)
-
-		applyTombstones := func(blockID uint32, blockEpoch uint64, entries []TombstoneEntry) {
-			s.recordTombstoneBatchLocked(blockID, blockEpoch, entries)
-			for _, te := range entries {
-				if prev, ok := tombstones[te.RunID]; !ok || te.Generation > prev {
-					tombstones[te.RunID] = te.Generation
-				}
-			}
-		}
-
-		presizeRunMaps := func(entryHint, remainingBlocks int) {
+		const maxPresizeColdIndexCap = 1 << 20 // 1M slots (~29 MiB); grow() expands further on demand.
+		presizeRunMaps := func(entryHint, remainingBlocks int) error {
 			if mapsPresized || entryHint <= 0 {
-				return
+				return nil
 			}
 			mapsPresized = true
-			if len(s.runBlocks) > 0 || len(bestByRun) > 0 {
-				return
+			if s.runBlockIdx.len() > 0 || bestByRun.liveLen() > 0 {
+				return nil
 			}
-			est := entryHint * max(remainingBlocks, 1)
-			if est < entryHint {
-				est = entryHint
+			blocks := int64(max(remainingBlocks, 1))
+			hint := int64(entryHint)
+			capLimit := int64(min(maxPresizeColdIndexCap, maxColdIndexCap))
+			var est int64
+			if hint > capLimit/blocks {
+				est = capLimit
+			} else {
+				est = hint * blocks
 			}
-			s.runBlocks = make(map[ulid.ULID]runBlockSet, est)
-			bestByRun = make(map[ulid.ULID]recCand, est)
+			if est < hint {
+				est = min(hint, capLimit)
+			}
+			if err := s.runBlockIdx.reset(int(est)); err != nil {
+				return err
+			}
+			if err := bestByRun.reset(int(est)); err != nil {
+				return err
+			}
+			return nil
 		}
 
-		recordCandidate := func(runID ulid.ULID, rc recCand) {
-			cur, exists := bestByRun[runID]
+		recordCandidate := func(runID ulid.ULID, rc recCand) error {
+			slot, cur, exists := bestByRun.get(runID)
 			if !exists {
-				bestByRun[runID] = rc
-				return
+				return bestByRun.insert(runID, rc)
 			}
 			if rc.generation > cur.generation {
-				bestByRun[runID] = rc
+				bestByRun.updateAt(slot, rc)
 				if tieByRun != nil {
 					delete(tieByRun, runID)
 				}
-				return
+				return nil
 			}
 			if rc.generation == cur.generation {
 				if tieByRun == nil {
@@ -4670,6 +4562,7 @@ func (s *Store) recoverInternal(
 					tieByRun[runID] = append(tieByRun[runID], rc)
 				}
 			}
+			return nil
 		}
 
 		// Phase 1: Scan all block files, deferring torn/corrupt Jumbo candidates
@@ -4898,9 +4791,9 @@ func (s *Store) recoverInternal(
 						CreatedSec: hdr.CreatedSec,
 					},
 				}
-				presizeRunMaps(len(entries), len(blockFiles)-fileIdx)
-				ref := BlockRef{BlockID: blockID, BlockEpoch: hdr.BlockEpoch}
-				blockRunList := make([]ulid.ULID, 0, len(entries))
+				if err := presizeRunMaps(len(entries), len(blockFiles)-fileIdx); err != nil {
+					return err
+				}
 				for i := range entries {
 					e := &entries[i]
 					if e.RecordType == RecTombstoneBatch {
@@ -4912,21 +4805,18 @@ func (s *Store) recoverInternal(
 						if err != nil {
 							return err
 						}
-						applyTombstones(blockID, hdr.BlockEpoch, ts)
+						if err := s.recordTombstoneBatchLocked(blockID, ts); err != nil {
+							return err
+						}
 						continue
 					}
 					if e.RecordType == RecNormalRun || e.RecordType == RecManifest || e.RecordType == RecDeltaSegment {
-						set, exists := s.runBlocks[e.RunID]
-						if !exists {
-							s.runBlocks[e.RunID] = runBlockSet{first: ref}
-							blockRunList = append(blockRunList, e.RunID)
-						} else if set.add(ref) {
-							s.runBlocks[e.RunID] = set
-							blockRunList = append(blockRunList, e.RunID)
+						if err := s.runBlockIdx.add(e.RunID, blockID); err != nil {
+							return err
 						}
 					}
 					if e.RecordType == RecNormalRun || e.RecordType == RecManifest {
-						recordCandidate(e.RunID, recCand{
+						if err := recordCandidate(e.RunID, recCand{
 							blockID:    blockID,
 							blockEpoch: hdr.BlockEpoch,
 							pageOff:    e.PageOff,
@@ -4934,11 +4824,10 @@ func (s *Store) recoverInternal(
 							recordType: e.RecordType,
 							generation: e.Generation,
 							summary:    e.Summary,
-						})
+						}); err != nil {
+							return err
+						}
 					}
-				}
-				if len(blockRunList) > 0 {
-					s.blockRuns[blockID] = blockRunList
 				}
 				continue
 			}
@@ -4971,12 +4860,10 @@ func (s *Store) recoverInternal(
 
 			stats.UnsealedBlocksScanned++
 			var (
-				pageOff      uint16 = 1
-				entries      []FooterEntry
-				blockMaxSeq  uint64
-				stoppedBad   bool
-				blockRunList []ulid.ULID
-				ref          = BlockRef{BlockID: blockID, BlockEpoch: hdr.BlockEpoch}
+				pageOff     uint16 = 1
+				entries     []FooterEntry
+				blockMaxSeq uint64
+				stoppedBad  bool
 			)
 			for int64(pageOff+1)*PageSize <= size && int(pageOff) < BlockPages {
 				nr, err := s.io.Pread(h.file, page1023, int64(pageOff)*PageSize)
@@ -5023,7 +4910,10 @@ func (s *Store) recoverInternal(
 						stoppedBad = true
 						break
 					}
-					applyTombstones(blockID, hdr.BlockEpoch, ts)
+					if err := s.recordTombstoneBatchLocked(blockID, ts); err != nil {
+						s.releaseHandle(h)
+						return err
+					}
 				}
 				fe := FooterEntry{
 					RunID:      vrh.RunID,
@@ -5042,17 +4932,13 @@ func (s *Store) recoverInternal(
 					maxWriteSeq = vrh.WriteSeq
 				}
 				if vrh.RecordType == RecNormalRun || vrh.RecordType == RecManifest || vrh.RecordType == RecDeltaSegment {
-					set, exists := s.runBlocks[vrh.RunID]
-					if !exists {
-						s.runBlocks[vrh.RunID] = runBlockSet{first: ref}
-						blockRunList = append(blockRunList, vrh.RunID)
-					} else if set.add(ref) {
-						s.runBlocks[vrh.RunID] = set
-						blockRunList = append(blockRunList, vrh.RunID)
+					if err := s.runBlockIdx.add(vrh.RunID, blockID); err != nil {
+						s.releaseHandle(h)
+						return err
 					}
 				}
 				if vrh.RecordType == RecNormalRun || vrh.RecordType == RecManifest {
-					recordCandidate(vrh.RunID, recCand{
+					if err := recordCandidate(vrh.RunID, recCand{
 						blockID:    blockID,
 						blockEpoch: hdr.BlockEpoch,
 						pageOff:    pageOff,
@@ -5062,7 +4948,10 @@ func (s *Store) recoverInternal(
 						writeSeq:   vrh.WriteSeq,
 						hasSeq:     true,
 						summary:    vrh.Summary,
-					})
+					}); err != nil {
+						s.releaseHandle(h)
+						return err
+					}
 				}
 				pageOff += vrh.PageCount
 			}
@@ -5137,9 +5026,6 @@ func (s *Store) recoverInternal(
 					return err
 				}
 			} else {
-				if len(blockRunList) > 0 {
-					s.blockRuns[blockID] = blockRunList
-				}
 				s.blocks[blockID] = &blockSlot{
 					BlockMeta: BlockMeta{
 						BlockID:    blockID,
@@ -5303,10 +5189,10 @@ func (s *Store) recoverInternal(
 			return true, 0, nil
 		}
 
-		for runID, best := range bestByRun {
-			if tGen, deleted := tombstones[runID]; deleted && best.generation <= tGen {
-				delete(bestByRun, runID)
-				continue
+		if err := bestByRun.forEachLive(func(slot uint32, runID ulid.ULID, best recCand) error {
+			if tGen, deleted := s.tombBlockIdx.maxGenOK(runID); deleted && best.generation <= tGen {
+				bestByRun.markDeletedAt(slot)
+				return nil
 			}
 
 			if ties, hasTies := tieByRun[runID]; hasTies {
@@ -5356,14 +5242,14 @@ func (s *Store) recoverInternal(
 						}
 						continue
 					}
-					bestByRun[runID] = rc
+					bestByRun.updateAt(slot, rc)
 					recovered = true
 					break
 				}
 				if !recovered {
 					return badErr
 				}
-				continue
+				return nil
 			}
 
 			ok, badBlock, err := validateAndCommit(runID, best)
@@ -5376,6 +5262,9 @@ func (s *Store) recoverInternal(
 					ErrCorruptData, runID, best.generation, best.blockID, best.pageOff, badBlock,
 				)
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		s.nextWriteSeq = maxWriteSeq
 
@@ -5464,18 +5353,36 @@ func (s *Store) recoverInternal(
 		}
 
 		if collectTombTargets {
-			tombTargets = make(map[ulid.ULID][]BlockRef, len(tombstones))
-			for runID := range tombstones {
-				if _, isLive := bestByRun[runID]; isLive {
-					continue
+			tombstones = make(map[ulid.ULID]uint32)
+			tombTargets = make(map[ulid.ULID][]BlockRef)
+			var bidScratch []uint32
+			_ = s.tombBlockIdx.forEachUnique(func(runID ulid.ULID, gen uint32) error {
+				tombstones[runID] = gen
+				if bestByRun.hasLive(runID) {
+					return nil
 				}
-				if owned, ok := s.runBlocks[runID]; ok {
-					refs := make([]BlockRef, 0, owned.len())
-					refs = append(refs, owned.first)
-					refs = append(refs, owned.extra...)
-					tombTargets[runID] = refs
+				bidScratch = s.runBlockIdx.blockIDs(runID, bidScratch[:0])
+				if len(bidScratch) > 0 {
+					refs := make([]BlockRef, 0, len(bidScratch))
+					for _, bid := range bidScratch {
+						if bs, ok := s.blocks[bid]; ok && bs.State != BlockFree {
+							refs = append(refs, BlockRef{BlockID: bid, BlockEpoch: bs.BlockEpoch})
+						}
+					}
+					if len(refs) > 0 {
+						tombTargets[runID] = refs
+					}
 				}
-			}
+				return nil
+			})
+			stats.TombstonesCount = len(tombstones)
+		} else {
+			uniqueTombs := 0
+			_ = s.tombBlockIdx.forEachUnique(func(ulid.ULID, uint32) error {
+				uniqueTombs++
+				return nil
+			})
+			stats.TombstonesCount = uniqueTombs
 		}
 		return nil
 	}()
@@ -5483,40 +5390,59 @@ func (s *Store) recoverInternal(
 		return RecoverStats{}, nil, nil, err
 	}
 
-	stats.LiveRunsCount = len(bestByRun)
-	stats.TombstonesCount = len(tombstones)
+	stats.LiveRunsCount = bestByRun.liveLen()
 
 	if onLiveCount != nil {
-		onLiveCount(len(bestByRun))
+		onLiveCount(stats.LiveRunsCount)
 	}
 	if onLive != nil {
-		for runID, rc := range bestByRun {
-			isMan := rc.recordType == RecManifest
-			loc := EncodeColdLoc(
-				rc.blockID,
-				rc.pageOff,
-				rc.pageCnt,
-				isMan,
-				epochToBlockGen(rc.blockEpoch),
-			)
-			if err := onLive(RecoveredRun{
+		if err := bestByRun.forEachLive(func(slot uint32, runID ulid.ULID, rc recCand) error {
+			e := bestByRun.entryAt(slot)
+			return onLive(RecoveredRun{
 				RunID:      runID,
-				Loc:        loc,
+				Loc:        e.loc,
 				Generation: rc.generation,
-				IsManifest: isMan,
+				IsManifest: e.loc.IsManifest(),
 				Summary:    rc.summary,
-			}); err != nil {
-				return stats, nil, nil, err
-			}
+			})
+		}); err != nil {
+			return stats, nil, nil, err
 		}
 	}
 	if onDeadTomb != nil {
-		for runID, gen := range tombstones {
-			if _, isLive := bestByRun[runID]; isLive {
-				continue
+		// Stream unique dead tombstones from s.tombBlockIdx in small stack-buffered
+		// chunks so s.mu is never held across user callbacks and no Go map is allocated.
+		var batchArr [256]TombstoneEntry
+		var nextBucket uint32
+		for {
+			batch := batchArr[:0]
+			s.mu.RLock()
+			numBuckets := s.tombBlockIdx.numBuckets
+			if s.tombBlockIdx.count == 0 {
+				nextBucket = numBuckets
 			}
-			if err := onDeadTomb(runID, gen); err != nil {
-				return stats, nil, nil, err
+			for nextBucket < numBuckets && len(batch) < len(batchArr) {
+				if s.tombBlockIdx.buckets[nextBucket] != coldIndexNilSlot {
+					_ = s.tombBlockIdx.forEachUniqueInBucket(nextBucket, func(runID ulid.ULID, gen uint32) error {
+						if bestByRun.hasLive(runID) {
+							return nil
+						}
+						batch = append(batch, TombstoneEntry{RunID: runID, Generation: gen})
+						return nil
+					})
+				}
+				nextBucket++
+			}
+			done := nextBucket >= numBuckets
+			s.mu.RUnlock()
+
+			for _, te := range batch {
+				if err := onDeadTomb(te.RunID, te.Generation); err != nil {
+					return stats, nil, nil, err
+				}
+			}
+			if done {
+				break
 			}
 		}
 	}
