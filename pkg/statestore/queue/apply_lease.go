@@ -145,7 +145,15 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					return nil
 				}
 			} else {
-				ent, ptr, ok := t.lookupLiveColdItem(m.ItemIDHash)
+				ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
+				if coldErr != nil {
+					st.mu.Unlock()
+					freePreAlloc()
+					if out != nil {
+						out.err = coldErr
+					}
+					return coldErr
+				}
 				if !ok || ptr != m.Pointer ||
 					(m.ExpectedMutLSN != 0 && ent.MutLSN != m.ExpectedMutLSN) ||
 					ent.AtMS > cutoffMS {
@@ -195,7 +203,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				}
 			}
 			if lsn > 1 {
-				if err := t.tombstones.AddSuperseded(m.ItemIDHash, lsn-1); err != nil {
+				if err := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn-1, lsn); err != nil {
 					st.mu.Unlock()
 					_ = t.arena.Free(h)
 					if out != nil {
@@ -662,10 +670,10 @@ func (t *Table) reinsertFromInProgLocked(
 		events = events[:0]
 	}
 
-	// Mask any older stale cold copies (< lsn) of this item when cold storage is
-	// configured so a prior unconsumed copy can never revert a requeued payload.
+	// Mask any older stale cold copies (< lsn) of this item deterministically
+	// across Leader and Follower whenever cold storage is enabled.
 	if t.cold != nil && lsn > 1 {
-		_ = t.tombstones.AddSuperseded(itemIDHash, lsn-1)
+		_ = t.tombstones.AddSupersededAt(itemIDHash, lsn-1, lsn)
 	}
 
 	targetPtr := oldPtr

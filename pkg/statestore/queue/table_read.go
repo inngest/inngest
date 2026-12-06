@@ -207,7 +207,10 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash ItemKey) (Stor
 			}
 		}
 
-		ent, ptr, ok := t.lookupLiveColdItem(itemIDHash)
+		ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(itemIDHash)
+		if coldErr != nil {
+			return StoredItem{}, 0, coldErr
+		}
 		if !ok {
 			return StoredItem{}, 0, ErrNotFound
 		}
@@ -251,7 +254,12 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash ItemKey) (Stor
 		}
 		// Refresh ColdIndex entry under coldGateMu in case a concurrent spill/relocation
 		// updated ColdLoc or MutLSN while waiting for coldGateMu.
-		if ent2, ptr2, ok2 := t.lookupLiveColdItem(itemIDHash); ok2 {
+		ent2, ptr2, ok2, coldErr2 := t.lookupLiveColdItemErr(itemIDHash)
+		if coldErr2 != nil {
+			t.coldGateMu.Unlock()
+			return StoredItem{}, 0, coldErr2
+		}
+		if ok2 {
 			ent = ent2
 			ptr = ptr2
 		}
@@ -651,23 +659,28 @@ func (t *Table) InspectItemByReq(ctx context.Context, req InspectItemReq) (ItemI
 				if ciStore, ok := t.cold.(coldInspectionStore); ok {
 					t.coldGateMu.Lock()
 					var hint coldqueue.ColdLocHint
-					if ent, _, ok := t.lookupLiveColdItem(itemIDHash); ok && ent.ColdLoc.Valid {
-						hint = ent.ColdLoc
-					}
-
-					// Filter against leaf-locked tombstones + coldSuperseded
-					// whenever this pointer may contain unpopped dead/mutated/canceled
-					// cold copies. When clean, pass nil so EstimatePositionFIFO stays O(1) exact.
-					var isCanceledFn func(coldqueue.ColdItem) bool
-					if coldDirty || t.tombstones.HasAny() {
-						scope := item.Pointer.Scope.L4
-						isCanceledFn = func(ci coldqueue.ColdItem) bool {
-							return t.tombstones.IsColdItemDead(scope, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
+					ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemIDHash)
+					if coldErr != nil {
+						estErr = coldErr
+					} else {
+						if ok && ent.ColdLoc.Valid {
+							hint = ent.ColdLoc
 						}
+
+						// Filter against leaf-locked tombstones + coldSuperseded
+						// whenever this pointer may contain unpopped dead/mutated/canceled
+						// cold copies. When clean, pass nil so EstimatePositionFIFO stays O(1) exact.
+						var isCanceledFn func(coldqueue.ColdItem) bool
+						if coldDirty || t.tombstones.HasAny() {
+							scope := item.Pointer.Scope.L4
+							isCanceledFn = func(ci coldqueue.ColdItem) bool {
+								return t.tombstones.IsColdItemDead(scope, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
+							}
+						}
+						coldAhead, coldExact, found, estErr = ciStore.EstimatePositionFIFO(
+							ctx, t.vshard, ptrHash, item.ItemIDHash, item.EnqueueLSN, hint, isCanceledFn,
+						)
 					}
-					coldAhead, coldExact, found, estErr = ciStore.EstimatePositionFIFO(
-						ctx, t.vshard, ptrHash, item.ItemIDHash, item.EnqueueLSN, hint, isCanceledFn,
-					)
 					t.coldGateMu.Unlock()
 				}
 			}

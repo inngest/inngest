@@ -83,6 +83,7 @@ type ckptSnapshot struct {
 	InProgItems           []ckptInProgItem
 	ColdIdxCommittedEpoch uint64
 	ColdIdxAbortedEpochs  []EpochRange
+	UnscrubbedDropLSN     uint64
 	SeenMaxSec            uint32
 	SeenEntries           []seenRingEntry
 	ScopePriorities       []ckptScopePriority
@@ -227,13 +228,14 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = append(dst, it.Payload...)
 	}
 
-	// ColdIndex committed epoch + aborted epoch ranges
+	// ColdIndex committed epoch + aborted epoch ranges + unscrubbed drop LSN
 	dst = binary.LittleEndian.AppendUint64(dst, s.ColdIdxCommittedEpoch)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.ColdIdxAbortedEpochs)))
 	for _, er := range s.ColdIdxAbortedEpochs {
 		dst = binary.LittleEndian.AppendUint64(dst, er.From)
 		dst = binary.LittleEndian.AppendUint64(dst, er.To)
 	}
+	dst = binary.LittleEndian.AppendUint64(dst, s.UnscrubbedDropLSN)
 
 	// SeenRing maxSeenSec + entries
 	dst = binary.LittleEndian.AppendUint32(dst, s.SeenMaxSec)
@@ -699,6 +701,9 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 				return nil, errBadCheckpoint
 			}
 		}
+	}
+	if s.UnscrubbedDropLSN, ok = readU64(); !ok {
+		return nil, errBadCheckpoint
 	}
 
 	// SeenRing maxSeenSec (4 bytes) + entries (20 bytes/entry: itemIDHash(16) + expSec(4))

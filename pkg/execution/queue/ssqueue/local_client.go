@@ -556,7 +556,9 @@ func (b *LocalBackend) InspectItem(ctx context.Context, itemIDHash stqueue.ItemK
 }
 
 func (b *LocalBackend) Close() error {
-	b.closed.Store(true)
+	if !b.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	b.stopOnce.Do(func() {
 		close(b.stopCh)
 	})

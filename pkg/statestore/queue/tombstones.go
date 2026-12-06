@@ -88,6 +88,9 @@ func newOffheapGroupTombTable(slots int) (*offheapGroupTombTable, error) {
 }
 
 func (m *offheapGroupTombTable) maybeGrow() error {
+	if m.tbl == nil {
+		return ErrClosed
+	}
 	if (m.occupied+m.deleted)*100 < m.tbl.slots*65 {
 		return nil
 	}
@@ -125,6 +128,9 @@ func (m *offheapGroupTombTable) maybeGrow() error {
 }
 
 func (m *offheapGroupTombTable) find(groupID [16]byte) (idx int, found bool) {
+	if m.tbl == nil {
+		return -1, false
+	}
 	mask := uint64(m.tbl.slots - 1)
 	start := int(xxhash.Sum64(groupID[:]) & mask)
 	firstTomb := -1
@@ -154,6 +160,9 @@ func (m *offheapGroupTombTable) find(groupID [16]byte) (idx int, found bool) {
 }
 
 func (m *offheapGroupTombTable) Put(groupID [16]byte, cancelLSN, epoch uint64) (inserted bool, err error) {
+	if m.tbl == nil {
+		return false, ErrClosed
+	}
 	if err := m.maybeGrow(); err != nil {
 		return false, err
 	}
@@ -185,7 +194,7 @@ func (m *offheapGroupTombTable) Put(groupID [16]byte, cancelLSN, epoch uint64) (
 }
 
 func (m *offheapGroupTombTable) Get(groupID [16]byte) (cancelLSN uint64, ok bool) {
-	if m.occupied == 0 {
+	if m.tbl == nil || m.occupied == 0 {
 		return 0, false
 	}
 	idx, found := m.find(groupID)
@@ -197,7 +206,7 @@ func (m *offheapGroupTombTable) Get(groupID [16]byte) (cancelLSN uint64, ok bool
 }
 
 func (m *offheapGroupTombTable) GC(safeLSN uint64) int {
-	if m.occupied == 0 || safeLSN == 0 {
+	if m.tbl == nil || m.occupied == 0 || safeLSN == 0 {
 		return 0
 	}
 	removed := 0
@@ -219,6 +228,9 @@ func (m *offheapGroupTombTable) GC(safeLSN uint64) int {
 }
 
 func (m *offheapGroupTombTable) Snapshot() []GroupTombstone {
+	if m.tbl == nil || m.occupied == 0 {
+		return nil
+	}
 	out := make([]GroupTombstone, 0, m.occupied)
 	for i := 0; i < m.tbl.slots; i++ {
 		sl := m.tbl.slot(i)
@@ -248,6 +260,8 @@ func (m *offheapGroupTombTable) Close() error {
 	}
 	err := m.tbl.close()
 	m.tbl = nil
+	m.occupied = 0
+	m.deleted = 0
 	return err
 }
 
@@ -268,6 +282,9 @@ func newOffheapKey16TombTable(slots int) (*offheapKey16TombTable, error) {
 }
 
 func (m *offheapKey16TombTable) maybeGrow() error {
+	if m.tbl == nil {
+		return ErrClosed
+	}
 	if (m.occupied+m.deleted)*100 < m.tbl.slots*65 {
 		return nil
 	}
@@ -305,6 +322,9 @@ func (m *offheapKey16TombTable) maybeGrow() error {
 }
 
 func (m *offheapKey16TombTable) find(key ItemKey) (idx int, found bool) {
+	if m.tbl == nil {
+		return -1, false
+	}
 	mask := uint64(m.tbl.slots - 1)
 	start := int(key.Hash64() & mask)
 	firstTomb := -1
@@ -334,6 +354,9 @@ func (m *offheapKey16TombTable) find(key ItemKey) (idx int, found bool) {
 }
 
 func (m *offheapKey16TombTable) Put(key ItemKey, cancelLSN, epoch uint64) (inserted bool, err error) {
+	if m.tbl == nil {
+		return false, ErrClosed
+	}
 	if err := m.maybeGrow(); err != nil {
 		return false, err
 	}
@@ -365,7 +388,7 @@ func (m *offheapKey16TombTable) Put(key ItemKey, cancelLSN, epoch uint64) (inser
 }
 
 func (m *offheapKey16TombTable) Get(key ItemKey) (cancelLSN uint64, ok bool) {
-	if m.occupied == 0 {
+	if m.tbl == nil || m.occupied == 0 {
 		return 0, false
 	}
 	idx, found := m.find(key)
@@ -376,8 +399,20 @@ func (m *offheapKey16TombTable) Get(key ItemKey) (cancelLSN uint64, ok bool) {
 	return binary.LittleEndian.Uint64(sl[24:32]), true
 }
 
+func (m *offheapKey16TombTable) GetWithMeta(key ItemKey) (cancelLSN, meta uint64, ok bool) {
+	if m.tbl == nil || m.occupied == 0 {
+		return 0, 0, false
+	}
+	idx, found := m.find(key)
+	if !found {
+		return 0, 0, false
+	}
+	sl := m.tbl.slot(idx)
+	return binary.LittleEndian.Uint64(sl[24:32]), binary.LittleEndian.Uint64(sl[32:40]), true
+}
+
 func (m *offheapKey16TombTable) GC(safeLSN uint64) int {
-	if m.occupied == 0 || safeLSN == 0 {
+	if m.tbl == nil || m.occupied == 0 || safeLSN == 0 {
 		return 0
 	}
 	removed := 0
@@ -399,6 +434,9 @@ func (m *offheapKey16TombTable) GC(safeLSN uint64) int {
 }
 
 func (m *offheapKey16TombTable) Snapshot() []ItemTombstone {
+	if m.tbl == nil || m.occupied == 0 {
+		return nil
+	}
 	out := make([]ItemTombstone, 0, m.occupied)
 	for i := 0; i < m.tbl.slots; i++ {
 		sl := m.tbl.slot(i)
@@ -415,6 +453,9 @@ func (m *offheapKey16TombTable) Snapshot() []ItemTombstone {
 }
 
 func (m *offheapKey16TombTable) SnapshotKey16LSN() []Key16LSN {
+	if m.tbl == nil || m.occupied == 0 {
+		return nil
+	}
 	out := make([]Key16LSN, 0, m.occupied)
 	for i := 0; i < m.tbl.slots; i++ {
 		sl := m.tbl.slot(i)
@@ -443,6 +484,8 @@ func (m *offheapKey16TombTable) Close() error {
 	}
 	err := m.tbl.close()
 	m.tbl = nil
+	m.occupied = 0
+	m.deleted = 0
 	return err
 }
 
@@ -472,6 +515,9 @@ func mixU64(k uint64) uint64 {
 }
 
 func (m *offheapU64TombTable) maybeGrow() error {
+	if m.tbl == nil {
+		return ErrClosed
+	}
 	if (m.occupied+m.deleted)*100 < m.tbl.slots*65 {
 		return nil
 	}
@@ -508,6 +554,9 @@ func (m *offheapU64TombTable) maybeGrow() error {
 }
 
 func (m *offheapU64TombTable) find(key uint64) (idx int, found bool) {
+	if m.tbl == nil {
+		return -1, false
+	}
 	mask := uint64(m.tbl.slots - 1)
 	start := int(mixU64(key) & mask)
 	firstTomb := -1
@@ -537,6 +586,9 @@ func (m *offheapU64TombTable) find(key uint64) (idx int, found bool) {
 }
 
 func (m *offheapU64TombTable) Put(key, cancelLSN, epoch uint64) (inserted bool, err error) {
+	if m.tbl == nil {
+		return false, ErrClosed
+	}
 	if err := m.maybeGrow(); err != nil {
 		return false, err
 	}
@@ -568,7 +620,7 @@ func (m *offheapU64TombTable) Put(key, cancelLSN, epoch uint64) (inserted bool, 
 }
 
 func (m *offheapU64TombTable) Get(key uint64) (cancelLSN uint64, ok bool) {
-	if m.occupied == 0 {
+	if m.tbl == nil || m.occupied == 0 {
 		return 0, false
 	}
 	idx, found := m.find(key)
@@ -580,7 +632,7 @@ func (m *offheapU64TombTable) Get(key uint64) (cancelLSN uint64, ok bool) {
 }
 
 func (m *offheapU64TombTable) GC(safeLSN uint64) int {
-	if m.occupied == 0 || safeLSN == 0 {
+	if m.tbl == nil || m.occupied == 0 || safeLSN == 0 {
 		return 0
 	}
 	removed := 0
@@ -602,6 +654,9 @@ func (m *offheapU64TombTable) GC(safeLSN uint64) int {
 }
 
 func (m *offheapU64TombTable) Snapshot() []U64Tombstone {
+	if m.tbl == nil || m.occupied == 0 {
+		return nil
+	}
 	out := make([]U64Tombstone, 0, m.occupied)
 	for i := 0; i < m.tbl.slots; i++ {
 		sl := m.tbl.slot(i)
@@ -631,6 +686,8 @@ func (m *offheapU64TombTable) Close() error {
 	}
 	err := m.tbl.close()
 	m.tbl = nil
+	m.occupied = 0
+	m.deleted = 0
 	return err
 }
 
@@ -763,6 +820,9 @@ func (ts *tombstoneStore) AddPointer(ptrHash coldqueue.PointerHash, cancelLSN ui
 func (ts *tombstoneStore) AddBulkRule(rule BulkCancelRule) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	if ts.groups.tbl == nil {
+		return
+	}
 	ts.epochSeq++
 	if rule.Epoch == 0 {
 		rule.Epoch = ts.epochSeq
@@ -778,16 +838,27 @@ func (ts *tombstoneStore) AddBulkRule(rule BulkCancelRule) {
 // maxDeadLSN is stale and must be ignored/dropped. A maxDeadLSN of 0 is a no-op
 // because no live item has EnqueueLSN == 0.
 func (ts *tombstoneStore) AddSuperseded(itemKey ItemKey, maxDeadLSN uint64) error {
+	return ts.AddSupersededAt(itemKey, maxDeadLSN, maxDeadLSN)
+}
+
+// AddSupersededAt records that any cold copy of itemKey with effectiveMutLSN <=
+// maxDeadLSN is stale as of WAL commit commitLSN. Storing commitLSN in the slot's
+// metadata field allows IsColdItemDeadUpTo to ignore unpersisted mutations (such
+// as AddSupersededAt(k, lsn-1, lsn) when persistedCommitLSN == lsn-1).
+func (ts *tombstoneStore) AddSupersededAt(itemKey ItemKey, maxDeadLSN, commitLSN uint64) error {
 	if maxDeadLSN == 0 {
 		return nil
 	}
+	if commitLSN < maxDeadLSN {
+		commitLSN = maxDeadLSN
+	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	inserted, err := ts.superseded.Put(itemKey, maxDeadLSN, 0)
+	inserted, err := ts.superseded.Put(itemKey, maxDeadLSN, commitLSN)
 	if err != nil {
 		return err
 	}
-	ts.raiseMaxDeadLSN(maxDeadLSN)
+	ts.raiseMaxDeadLSN(commitLSN)
 	if inserted {
 		ts.recomputeCount()
 	}
@@ -884,6 +955,52 @@ func (ts *tombstoneStore) IsColdItemDead(groupScope [16]byte, ptrHash coldqueue.
 	if !dead {
 		if sLSN, ok := ts.superseded.Get(itemKey); ok && effectiveMutLSN <= sLSN {
 			dead = true
+		}
+	}
+	ts.mu.RUnlock()
+	return dead
+}
+
+// IsColdItemDeadUpTo checks both cancellation tombstones/rules (against
+// enqueueLSN) and superseded watermarks (against effectiveMutLSN), considering
+// ONLY entries committed at LSN <= maxTombLSN. Cold maintenance paths pass
+// persistedCommitLSN so unpersisted commits never cause premature physical
+// deletion from ColdQueueStore.
+func (ts *tombstoneStore) IsColdItemDeadUpTo(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemKey ItemKey, enqueueLSN, effectiveMutLSN, maxTombLSN uint64) bool {
+	if maxTombLSN == 0 || !ts.HasAny() {
+		return false
+	}
+	ts.mu.RLock()
+	dead := false
+	if cLSN, ok := ts.groups.Get(groupID); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+		dead = true
+	}
+	if !dead {
+		if cLSN, ok := ts.items.Get(itemKey); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+			dead = true
+		}
+	}
+	if !dead {
+		if cLSN, ok := ts.pointers.Get(uint64(ptrHash)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+			dead = true
+		}
+	}
+	if !dead && len(ts.rules) > 0 {
+		tsMS := coldqueue.GroupTimestampMS(groupID)
+		for i := range ts.rules {
+			r := &ts.rules[i]
+			if r.GroupScope == groupScope && r.CancelLSN <= maxTombLSN && enqueueLSN <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
+				dead = true
+				break
+			}
+		}
+	}
+	if !dead {
+		if sLSN, commitLSN, ok := ts.superseded.GetWithMeta(itemKey); ok {
+			effCommit := max(sLSN, commitLSN)
+			if effCommit <= maxTombLSN && effectiveMutLSN <= sLSN {
+				dead = true
+			}
 		}
 	}
 	ts.mu.RUnlock()
@@ -1054,6 +1171,8 @@ func (ts *tombstoneStore) Clear() {
 func (ts *tombstoneStore) Close() error {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	ts.rules = nil
+	ts.canceledCount.Store(0)
 	e1 := ts.groups.Close()
 	e2 := ts.items.Close()
 	e3 := ts.pointers.Close()

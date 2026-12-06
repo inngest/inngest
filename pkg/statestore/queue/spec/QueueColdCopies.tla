@@ -57,7 +57,8 @@ CONSTANTS
   BugEagerDeleteIdxBeforeCkpt,
   BugCrashForgetsAbortedEpochs,
   BugDeleteKeysIgnoresMaxMutLSN,
-  BugCrashKeepsPostCheckpointCold
+  BugCrashKeepsPostCheckpointCold,
+  BugMarkDeletedBatchOverwrite
 
 VARIABLES
   lsn,
@@ -131,9 +132,21 @@ PutIdx(recs, ep, i, m, b) ==
   {r \in recs : ~(r.item = i /\ r.ep = ep)}
     \cup {[kind |-> "Put", item |-> i, mut |-> m, maxMut |-> 0, blk |-> b, ep |-> ep]}
 
+MergeMaxMut(oldM, newM) ==
+  IF oldM = 0 \/ newM = 0 THEN 0 ELSE Max(oldM, newM)
+
+\* MarkDelIdx models batch MarkDeleted(retireEpoch, keys). Retiring multiple
+\* copies of the same item in one batch at the same retireEpoch merges MaxMutLSN
+\* with max (0 = unbounded dominates), unless BugMarkDeletedBatchOverwrite
+\* injects the within-batch overwrite bug where a later lower MaxMutLSN
+\* overwrites an earlier higher MaxMutLSN at the same retireEpoch.
 MarkDelIdx(recs, ep, i, maxM) ==
-  {r \in recs : ~(r.item = i /\ r.ep = ep)}
-    \cup {[kind |-> "Del", item |-> i, mut |-> maxM, maxMut |-> maxM, blk |-> NoBlock, ep |-> ep]}
+  LET existing == {r \in recs : r.item = i /\ r.ep = ep /\ r.kind = "Del"}
+      mergedM  == IF existing = {} \/ BugMarkDeletedBatchOverwrite
+                  THEN maxM
+                  ELSE MergeMaxMut((CHOOSE r \in existing : TRUE).maxMut, maxM)
+  IN {r \in recs : ~(r.item = i /\ r.ep = ep)}
+       \cup {[kind |-> "Del", item |-> i, mut |-> mergedM, maxMut |-> mergedM, blk |-> NoBlock, ep |-> ep]}
 
 DeleteKeysIdx(recs, upToEp, i, maxM) ==
   LET effMaxM == IF BugDeleteKeysIgnoresMaxMutLSN THEN 0 ELSE maxM
@@ -225,6 +238,7 @@ ApplyRec(s, recs, r) ==
            !.logicalMut[i] = r.lsn]
     [] r.op = "Mutate" /\ s.inHot[i] ->
          [s EXCEPT
+           !.sup[i] = IF r.kind = "Delete" THEN @ ELSE Max(@, r.lsn - 1),
            !.inHot[i] = (r.kind /= "Delete"),
            !.hotMut[i] = IF r.kind = "Delete" THEN 0 ELSE r.lsn,
            !.hotDue[i] = IF r.kind = "Reschedule" THEN r.due ELSE @,
@@ -330,8 +344,9 @@ ConsumeCopy(b, c, promoteIfLive, ignoreSuperseded, newDue) ==
       canReuseRetireEp ==
         /\ st.curEpoch > 1
         /\ st.curEpoch - 1 > st.committedEpoch
+        /\ (st.curEpoch - 1) \notin st.aborted
         /\ ~\E r \in idxRecs : r.ep >= st.curEpoch
-        /\ ~\E r \in idxRecs : r.item = i /\ r.ep = st.curEpoch - 1
+        /\ ~\E r \in idxRecs : r.item = i /\ r.ep = st.curEpoch - 1 /\ r.kind = "Put"
       retireEp == IF canReuseRetireEp THEN st.curEpoch - 1 ELSE st.curEpoch + 1
       nextCurEp == IF canReuseRetireEp THEN st.curEpoch ELSE retireEp + 1
       recs1 ==

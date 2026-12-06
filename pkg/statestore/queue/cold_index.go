@@ -170,3 +170,88 @@ func validColdIndexSnapshotFilename(name string) bool {
 	}
 	return !strings.ContainsAny(name, "/\\")
 }
+
+type coldIdxItemDeleteMarker struct {
+	ItemIDHash ItemKey
+	GroupID    [16]byte
+	MaxMutLSN  uint64
+}
+
+type coldIdxGroupDeleteMarker struct {
+	GroupID    [16]byte
+	ItemIDHash ItemKey
+	MaxMutLSN  uint64
+}
+
+type coldIdxGroupItemKey struct {
+	GroupID    [16]byte
+	ItemIDHash ItemKey
+}
+
+// mergeColdIdxDeleteMaxMutLSN combines two MaxMutLSN bounds for the same
+// delete marker key: 0 (delete-all) absorbs any finite bound; otherwise the
+// larger bound wins so a later smaller entry in the same MarkDeleted batch
+// never narrows an earlier delete marker.
+func mergeColdIdxDeleteMaxMutLSN(existing, incoming uint64) uint64 {
+	if existing == 0 || incoming == 0 {
+		return 0
+	}
+	if incoming > existing {
+		return incoming
+	}
+	return existing
+}
+
+// mergeDeleteKeysForMark deduplicates keys separately for item ('i') markers
+// keyed by ItemIDHash and group ('g') markers keyed by (GroupID, ItemIDHash)
+// so writing all markers at the same retireEpoch never lets a later entry in
+// the batch overwrite a broader MaxMutLSN bound with a narrower one.
+func mergeDeleteKeysForMark(keys []ColdIndexDeleteKey) ([]coldIdxItemDeleteMarker, []coldIdxGroupDeleteMarker) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if len(keys) == 1 {
+		k := keys[0]
+		return []coldIdxItemDeleteMarker{{
+				ItemIDHash: k.ItemIDHash,
+				GroupID:    k.GroupID,
+				MaxMutLSN:  k.MaxMutLSN,
+			}}, []coldIdxGroupDeleteMarker{{
+				GroupID:    k.GroupID,
+				ItemIDHash: k.ItemIDHash,
+				MaxMutLSN:  k.MaxMutLSN,
+			}}
+	}
+
+	itemMarkers := make([]coldIdxItemDeleteMarker, 0, len(keys))
+	itemIdx := make(map[ItemKey]int, len(keys))
+	groupMarkers := make([]coldIdxGroupDeleteMarker, 0, len(keys))
+	groupIdx := make(map[coldIdxGroupItemKey]int, len(keys))
+
+	for i := range keys {
+		k := &keys[i]
+		if idx, ok := itemIdx[k.ItemIDHash]; ok {
+			itemMarkers[idx].MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(itemMarkers[idx].MaxMutLSN, k.MaxMutLSN)
+		} else {
+			itemIdx[k.ItemIDHash] = len(itemMarkers)
+			itemMarkers = append(itemMarkers, coldIdxItemDeleteMarker{
+				ItemIDHash: k.ItemIDHash,
+				GroupID:    k.GroupID,
+				MaxMutLSN:  k.MaxMutLSN,
+			})
+		}
+
+		gk := coldIdxGroupItemKey{GroupID: k.GroupID, ItemIDHash: k.ItemIDHash}
+		if idx, ok := groupIdx[gk]; ok {
+			groupMarkers[idx].MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(groupMarkers[idx].MaxMutLSN, k.MaxMutLSN)
+		} else {
+			groupIdx[gk] = len(groupMarkers)
+			groupMarkers = append(groupMarkers, coldIdxGroupDeleteMarker{
+				GroupID:    k.GroupID,
+				ItemIDHash: k.ItemIDHash,
+				MaxMutLSN:  k.MaxMutLSN,
+			})
+		}
+	}
+	return itemMarkers, groupMarkers
+}

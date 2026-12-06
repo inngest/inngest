@@ -774,7 +774,12 @@ func (s *Shard) broadcastCommitWaiters() {
 // commit watermark in memory on the WAL (zero disk I/O), and immediately
 // promotes committed overlay records into volatile DRAM via Table.AdvanceCommit.
 func (s *Shard) AdvanceCommit(lsn uint64) {
-	if s.closed.Load() || lsn == 0 {
+	if lsn == 0 {
+		return
+	}
+	s.applyMu.Lock()
+	if s.closed.Load() || s.needsCatchup.Load() || s.installing.Load() {
+		s.applyMu.Unlock()
 		return
 	}
 	for {
@@ -789,6 +794,7 @@ func (s *Shard) AdvanceCommit(lsn uint64) {
 	if tbl := s.table.Load(); tbl != nil {
 		tbl.AdvanceCommit(lsn)
 	}
+	s.applyMu.Unlock()
 	s.broadcastCommitWaiters()
 }
 
@@ -1031,11 +1037,22 @@ func (s *Shard) SnapshotEngineTag() string {
 	return ""
 }
 
-// BackgroundError returns the most recent asynchronous storage error surfaced
-// by the shard's ColdIndex, or nil if none is active.
+// BackgroundError returns the most recent asynchronous storage or commit-apply
+// error surfaced by the shard's ColdIndex or active Table, or nil if none is
+// active.
 func (s *Shard) BackgroundError() error {
 	if s.coldIdx != nil {
-		return s.coldIdx.BackgroundError()
+		if err := s.coldIdx.BackgroundError(); err != nil {
+			return err
+		}
+	}
+	if tbl := s.table.Load(); tbl != nil {
+		if err := tbl.LastApplyError(); err != nil {
+			return err
+		}
+		if err := tbl.LastColdIdxError(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1080,6 +1097,14 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 	}
 	if s.cold == nil {
 		return 0, 0, nil, nil, fmt.Errorf("statestore/queue: no cold store configured: %w", ErrInvalidArg)
+	}
+
+	// Hold Table.coldGateMu (rank 17, strictly after reclaimMu 15 and applyMu 16)
+	// so concurrent cold spills, refills, or ColdIndex updates cannot interleave
+	// between MaxPersistedLSN validation, ColdQueueStore pin, and ColdIndex pin.
+	if tbl := s.table.Load(); tbl != nil {
+		tbl.coldGateMu.Lock()
+		defer tbl.coldGateMu.Unlock()
 	}
 
 	committed := s.committedLSN.Load()
@@ -1540,12 +1565,10 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 			}
 		}
 	}
-	if s.coldIdx != nil {
-		if err := s.coldIdx.CommitSnapshotInstall(); err != nil {
-			return err
-		}
-	}
 
+	// Validate checkpoint LSN and prune cold blocks to the checkpoint cut BEFORE
+	// committing the staged ColdIndex install so any validation or prune error
+	// leaves ColdIndex uncommitted and AbortSnapshotInstall cleanly recoverable.
 	var ckpt coldqueue.CheckpointData
 	if snapLSN > 0 {
 		if s.cold == nil {
@@ -1564,6 +1587,12 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 
 	if pruner, ok := s.cold.(coldqueue.CheckpointCutPruner); ok {
 		if err := pruner.PruneToCheckpoint(ctx, s.vshard); err != nil {
+			return err
+		}
+	}
+
+	if s.coldIdx != nil {
+		if err := s.coldIdx.CommitSnapshotInstall(); err != nil {
 			return err
 		}
 	}

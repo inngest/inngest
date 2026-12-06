@@ -107,6 +107,9 @@ func hashGroupID(id [16]byte) uint64 {
 }
 
 func (g *groupJobTracker) maybeGrowLocked() error {
+	if g.tbl == nil {
+		return ErrClosed
+	}
 	// Grow when occupied+deleted exceeds 65% of slots.
 	if (g.occupied+g.deleted)*100 < g.tbl.slots*65 {
 		return nil
@@ -152,6 +155,9 @@ func (g *groupJobTracker) rehashLocked(newSlots int) error {
 // EnsureCapacity pre-grows the off-heap mmap table so at least extra new groups
 // can be inserted without failing mid-mutation.
 func (g *groupJobTracker) EnsureCapacity(extra int) error {
+	if g.tbl == nil {
+		return ErrClosed
+	}
 	if extra <= 0 {
 		return nil
 	}
@@ -168,6 +174,9 @@ func (g *groupJobTracker) EnsureCapacity(extra int) error {
 }
 
 func (g *groupJobTracker) findSlotLocked(groupID [16]byte) (idx int, found bool, firstTomb int) {
+	if g.tbl == nil {
+		return -1, false, -1
+	}
 	mask := uint64(g.tbl.slots - 1)
 	start := int(hashGroupID(groupID) & mask)
 	firstTomb = -1
@@ -199,6 +208,9 @@ func (g *groupJobTracker) findSlotLocked(groupID [16]byte) (idx int, found bool,
 
 // HasItem reports whether itemIDHash is currently tracked in Hot, L0, or InProg.
 func (g *groupJobTracker) HasItem(itemIDHash ItemKey) bool {
+	if g.tbl == nil || g.itemToGroup == nil {
+		return false
+	}
 	_, ok := g.itemToGroup[itemIDHash]
 	return ok
 }
@@ -206,6 +218,9 @@ func (g *groupJobTracker) HasItem(itemIDHash ItemKey) bool {
 // Upsert inserts or updates ref for groupID, propagating any off-heap mmap
 // growth error instead of silently dropping entries.
 func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
+	if g.tbl == nil {
+		return ErrClosed
+	}
 	if err := g.maybeGrowLocked(); err != nil {
 		return err
 	}
@@ -273,6 +288,9 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 
 // GetByItem returns the JobRef and GroupID for itemIDHash if tracked.
 func (g *groupJobTracker) GetByItem(itemIDHash ItemKey) (JobRef, [16]byte, bool) {
+	if g.tbl == nil || g.itemToGroup == nil {
+		return JobRef{}, [16]byte{}, false
+	}
 	gid, ok := g.itemToGroup[itemIDHash]
 	if !ok {
 		return JobRef{}, [16]byte{}, false
@@ -303,6 +321,9 @@ func (g *groupJobTracker) GetByItem(itemIDHash ItemKey) (JobRef, [16]byte, bool)
 
 // UpdateItem updates an existing JobRef in place via fn.
 func (g *groupJobTracker) UpdateItem(itemIDHash ItemKey, fn func(*JobRef)) bool {
+	if g.tbl == nil || g.itemToGroup == nil {
+		return false
+	}
 	gid, ok := g.itemToGroup[itemIDHash]
 	if !ok {
 		return false
@@ -337,6 +358,9 @@ func (g *groupJobTracker) UpdateItem(itemIDHash ItemKey, fn func(*JobRef)) bool 
 
 // RemoveItem removes one JobRef by itemIDHash and returns it.
 func (g *groupJobTracker) RemoveItem(itemIDHash ItemKey) (JobRef, [16]byte, bool) {
+	if g.tbl == nil || g.itemToGroup == nil {
+		return JobRef{}, [16]byte{}, false
+	}
 	gid, ok := g.itemToGroup[itemIDHash]
 	if !ok {
 		return JobRef{}, [16]byte{}, false
@@ -404,6 +428,9 @@ func (g *groupJobTracker) RemoveItem(itemIDHash ItemKey) (JobRef, [16]byte, bool
 
 // GetGroup returns all live Hot/L0/InProg JobRefs for groupID in O(1).
 func (g *groupJobTracker) GetGroup(groupID [16]byte) []JobRef {
+	if g.tbl == nil {
+		return nil
+	}
 	idx, found, _ := g.findSlotLocked(groupID)
 	if !found {
 		return nil
@@ -428,6 +455,9 @@ func (g *groupJobTracker) GetGroup(groupID [16]byte) []JobRef {
 
 // RemoveGroup removes and returns all Hot/L0/InProg JobRefs belonging to groupID.
 func (g *groupJobTracker) RemoveGroup(groupID [16]byte) []JobRef {
+	if g.tbl == nil {
+		return nil
+	}
 	idx, found, _ := g.findSlotLocked(groupID)
 	if !found {
 		return nil
@@ -476,5 +506,10 @@ func (g *groupJobTracker) Close() error {
 	}
 	err := g.tbl.close()
 	g.tbl = nil
+	g.occupied = 0
+	g.deleted = 0
+	g.overflows = nil
+	g.freeOvf = nil
+	g.itemToGroup = nil
 	return err
 }

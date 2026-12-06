@@ -124,11 +124,24 @@ func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool,
 							it.Item.AtMS <= cutoffMS {
 							needColdAlloc = true
 						}
-					} else if ent, ptr, ok := t.lookupLiveColdItem(m.ItemIDHash); ok &&
-						ptr == m.Pointer &&
-						(m.ExpectedMutLSN == 0 || ent.MutLSN == m.ExpectedMutLSN) &&
-						ent.AtMS <= cutoffMS {
-						needColdAlloc = true
+					} else {
+						ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
+						if coldErr != nil {
+							st.mu.Unlock()
+							for _, pa := range preClaimHandles {
+								_ = t.arena.Free(pa.handle)
+							}
+							if out != nil {
+								out.err = coldErr
+							}
+							return out, coldErr
+						}
+						if ok &&
+							ptr == m.Pointer &&
+							(m.ExpectedMutLSN == 0 || ent.MutLSN == m.ExpectedMutLSN) &&
+							ent.AtMS <= cutoffMS {
+							needColdAlloc = true
+						}
 					}
 				}
 			}
@@ -423,7 +436,14 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	if logicalErr == nil && t.coldItemCount.Load() > 0 {
 		for i := range succs {
 			s := &succs[i]
-			if ent, _, ok := t.lookupLiveColdItem(s.ItemIDHash); ok && bytes.Equal(ent.ItemID, s.ItemID) {
+			ent, _, ok, coldErr := t.lookupLiveColdItemErr(s.ItemIDHash)
+			if coldErr != nil {
+				if out != nil {
+					out.err = coldErr
+				}
+				return coldErr
+			}
+			if ok && bytes.Equal(ent.ItemID, s.ItemID) {
 				logicalErr = ErrDuplicateItem
 				break
 			}
@@ -730,7 +750,15 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 		t.trackerMu.Unlock()
 	}
-	if ent, _, ok := t.lookupLiveColdItem(m.ItemIDHash); ok && bytes.Equal(ent.ItemID, m.ItemID) {
+	ent, _, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
+	if coldErr != nil {
+		st.mu.Unlock()
+		if out != nil {
+			out.err = coldErr
+		}
+		return coldErr
+	}
+	if ok && bytes.Equal(ent.ItemID, m.ItemID) {
 		st.mu.Unlock()
 		if out != nil {
 			out.err = ErrDuplicateItem

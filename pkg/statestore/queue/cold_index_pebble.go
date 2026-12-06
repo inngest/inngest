@@ -130,16 +130,24 @@ type PebbleColdIndex struct {
 	writeSeq        uint64
 	flushedSeq      uint64
 
-	nextPinID  uint64
-	pins       []*pebbleColdIdxPin
-	pinsByID   map[uint64]*pebbleColdIdxPin
-	installing bool
-	installDir string
+	nextPinID       uint64
+	pins            []*pebbleColdIdxPin
+	pinsByID        map[uint64]*pebbleColdIdxPin
+	installing      bool
+	installDraining bool
+	installDir      string
+
+	ioCond          *sync.Cond
+	activeIO        int
+	activeInstallIO int
+	activePinReads  int
 
 	maxWrittenEpochAtomic atomic.Uint64
 
-	bgErr     chan error
-	lastBgErr atomic.Pointer[error]
+	bgErr             chan error
+	lastBgErr         atomic.Pointer[error]
+	lastFlushErr      atomic.Pointer[error]
+	lastCompactionErr atomic.Pointer[error]
 }
 
 var _ ColdIndex = (*PebbleColdIndex)(nil)
@@ -162,6 +170,7 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 		flushSem: make(chan struct{}, 1),
 		bgErr:    make(chan error, 1),
 	}
+	p.ioCond = sync.NewCond(&p.mu)
 
 	p.cleanupLeftoverCheckpoints()
 
@@ -198,14 +207,36 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, er
 		Logger:             quietColdIndexLogger{},
 		MemTableSize:       p.opts.MemTableBytes,
 		EventListener: &pebble.EventListener{
+			FlushEnd: func(info pebble.FlushInfo) {
+				if info.Err != nil {
+					errCopy := info.Err
+					p.lastFlushErr.Store(&errCopy)
+					select {
+					case p.bgErr <- info.Err:
+					default:
+					}
+				} else {
+					p.lastFlushErr.Store(nil)
+				}
+			},
+			CompactionEnd: func(info pebble.CompactionInfo) {
+				if info.Err != nil {
+					if !errors.Is(info.Err, pebble.ErrCancelledCompaction) {
+						errCopy := info.Err
+						p.lastCompactionErr.Store(&errCopy)
+					}
+				} else {
+					p.lastCompactionErr.Store(nil)
+				}
+			},
 			BackgroundError: func(err error) {
 				if err != nil {
 					errCopy := err
 					p.lastBgErr.Store(&errCopy)
-				}
-				select {
-				case p.bgErr <- err:
-				default:
+					select {
+					case p.bgErr <- err:
+					default:
+					}
 				}
 			},
 		},
@@ -253,6 +284,7 @@ func (p *PebbleColdIndex) installDirPath() string {
 }
 
 func (p *PebbleColdIndex) cleanupLeftoverCheckpoints() {
+	_ = p.fs.RemoveAll(p.installDirPath())
 	parent := p.parentDir()
 	prefix := p.baseName() + ".ckpt-"
 	names, err := p.fs.List(parent)
@@ -503,12 +535,14 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 	if retireEpoch == 0 {
 		return fmt.Errorf("statestore/queue: cold index retireEpoch must be > 0: %w", ErrColdIndexInvalidArg)
 	}
+	itemMarkers, groupMarkers := mergeDeleteKeysForMark(keys)
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed || p.db == nil {
 		return ErrColdIndexClosed
 	}
-	if len(keys) == 0 {
+	if len(itemMarkers) == 0 && len(groupMarkers) == 0 {
 		return nil
 	}
 
@@ -519,21 +553,31 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 	var groupValBuf [coldIdxGroupValLen]byte
 	var itemValBuf []byte
 
-	for i := range keys {
-		k := &keys[i]
+	for i := range itemMarkers {
+		im := &itemMarkers[i]
 		marker := ColdIndexEntry{
-			ItemIDHash: k.ItemIDHash,
-			GroupID:    k.GroupID,
-			MutLSN:     k.MaxMutLSN,
+			ItemIDHash: im.ItemIDHash,
+			GroupID:    im.GroupID,
+			MutLSN:     im.MaxMutLSN,
 			SpillEpoch: retireEpoch,
 			deleted:    true,
 		}
-		encodeColdIdxItemKey(&itemKeyBuf, k.ItemIDHash, retireEpoch)
+		encodeColdIdxItemKey(&itemKeyBuf, im.ItemIDHash, retireEpoch)
 		itemValBuf = encodeColdIdxItemVal(itemValBuf, &marker)
 		if err := b.Set(itemKeyBuf[:], itemValBuf, nil); err != nil {
 			return err
 		}
-		encodeColdIdxGroupKey(&groupKeyBuf, k.GroupID, k.ItemIDHash, retireEpoch)
+	}
+	for i := range groupMarkers {
+		gm := &groupMarkers[i]
+		marker := ColdIndexEntry{
+			ItemIDHash: gm.ItemIDHash,
+			GroupID:    gm.GroupID,
+			MutLSN:     gm.MaxMutLSN,
+			SpillEpoch: retireEpoch,
+			deleted:    true,
+		}
+		encodeColdIdxGroupKey(&groupKeyBuf, gm.GroupID, gm.ItemIDHash, retireEpoch)
 		encodeColdIdxGroupVal(&groupValBuf, &marker)
 		if err := b.Set(groupKeyBuf[:], groupValBuf[:], nil); err != nil {
 			return err
@@ -851,8 +895,15 @@ func (p *PebbleColdIndex) RecordCommittedEpoch(committedEpoch uint64) error {
 	return nil
 }
 
-// BackgroundError returns the most recent Pebble background error, or nil.
+// BackgroundError returns the most recent Pebble background error (compaction,
+// flush, or general background error), or nil.
 func (p *PebbleColdIndex) BackgroundError() error {
+	if ep := p.lastCompactionErr.Load(); ep != nil {
+		return *ep
+	}
+	if ep := p.lastFlushErr.Load(); ep != nil {
+		return *ep
+	}
 	if ep := p.lastBgErr.Load(); ep != nil {
 		return *ep
 	}
@@ -860,7 +911,7 @@ func (p *PebbleColdIndex) BackgroundError() error {
 }
 
 // Flush flushes the Pebble memtable to sstables while respecting ctx
-// cancellation and surfacing background flush errors.
+// cancellation and surfacing background flush/compaction errors.
 func (p *PebbleColdIndex) Flush(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -875,14 +926,17 @@ func (p *PebbleColdIndex) Flush(ctx context.Context) error {
 	}
 	defer func() { <-p.flushSem }()
 
-	p.mu.RLock()
+	p.mu.Lock()
 	if p.closed || p.db == nil {
-		p.mu.RUnlock()
+		p.mu.Unlock()
 		return ErrColdIndexClosed
 	}
 	seq := p.writeSeq
 	if seq == p.flushedSeq {
-		p.mu.RUnlock()
+		p.mu.Unlock()
+		if err := p.BackgroundError(); err != nil {
+			return err
+		}
 		return nil
 	}
 	db := p.db
@@ -893,20 +947,31 @@ func (p *PebbleColdIndex) Flush(ctx context.Context) error {
 	default:
 	}
 	done, err := db.AsyncFlush()
-	p.mu.RUnlock()
 	if err != nil {
+		p.mu.Unlock()
 		return err
 	}
+	p.activeIO++
+	p.mu.Unlock()
 
-	if err := p.waitFlush(ctx, done, prevBgErr); err != nil {
-		return err
-	}
+	waitErr := p.waitFlush(ctx, done, prevBgErr)
 
 	p.mu.Lock()
-	if p.db == db && seq > p.flushedSeq {
+	p.activeIO--
+	if p.activeIO == 0 {
+		p.ioCond.Broadcast()
+	}
+	if waitErr == nil && p.db == db && seq > p.flushedSeq {
 		p.flushedSeq = seq
 	}
 	p.mu.Unlock()
+
+	if waitErr != nil {
+		return waitErr
+	}
+	if err := p.BackgroundError(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -916,7 +981,7 @@ func (p *PebbleColdIndex) waitFlush(ctx context.Context, done <-chan struct{}, p
 	case err := <-p.bgErr:
 		select {
 		case <-done:
-			// Flush completed and the error came from a compaction.
+			// Flush completed and the error came from a compaction or other bg op.
 		default:
 			return fmt.Errorf("statestore/queue: cold index flush: %w", err)
 		}
@@ -928,6 +993,8 @@ func (p *PebbleColdIndex) waitFlush(ctx context.Context, done <-chan struct{}, p
 			return ctx.Err()
 		}
 	}
+	// Only clear lastBgErr when it matches the pre-flush value; unresolved
+	// compaction errors remain tracked separately in lastCompactionErr.
 	if prevBgErr != nil {
 		p.lastBgErr.CompareAndSwap(prevBgErr, nil)
 	}
@@ -936,9 +1003,9 @@ func (p *PebbleColdIndex) waitFlush(ctx context.Context, done <-chan struct{}, p
 
 // PinSnapshotWithHandle flushes and hardlink-checkpoints the Pebble database
 // into a dedicated pin directory so overlapping catchup sessions read their own
-// immutable file set.
+// immutable file set. Never holds p.mu across blocking flush or checkpoint I/O.
 func (p *PebbleColdIndex) PinSnapshotWithHandle() (uint64, []ColdIndexSnapshotFile, func(), error) {
-	// Bulk flush before taking the write lock so writers aren't stalled for long.
+	// Bulk flush before taking the pin path so writers aren't stalled.
 	if err := p.Flush(context.Background()); err != nil {
 		return 0, nil, nil, err
 	}
@@ -951,37 +1018,87 @@ func (p *PebbleColdIndex) PinSnapshotWithHandle() (uint64, []ColdIndexSnapshotFi
 		p.mu.Unlock()
 		return 0, nil, nil, ErrColdIndexClosed
 	}
-	if p.writeSeq != p.flushedSeq {
-		prevBgErr := p.lastBgErr.Load()
+	if err := p.BackgroundError(); err != nil {
+		p.mu.Unlock()
+		return 0, nil, nil, err
+	}
+	db := p.db
+	p.activeIO++
+	needFlush := p.writeSeq != p.flushedSeq
+	seq := p.writeSeq
+	var (
+		done      <-chan struct{}
+		prevBgErr *error
+		flushErr  error
+	)
+	if needFlush {
+		prevBgErr = p.lastBgErr.Load()
 		select {
 		case <-p.bgErr:
 		default:
 		}
-		done, err := p.db.AsyncFlush()
-		if err != nil {
-			p.mu.Unlock()
-			return 0, nil, nil, err
+		done, flushErr = db.AsyncFlush()
+	}
+	p.mu.Unlock()
+
+	releaseActiveIO := func() {
+		p.mu.Lock()
+		p.activeIO--
+		if p.activeIO == 0 {
+			p.ioCond.Broadcast()
 		}
-		if err := p.waitFlush(context.Background(), done, prevBgErr); err != nil {
-			p.mu.Unlock()
-			return 0, nil, nil, err
-		}
-		p.flushedSeq = p.writeSeq
+		p.mu.Unlock()
 	}
 
+	if flushErr != nil {
+		releaseActiveIO()
+		return 0, nil, nil, flushErr
+	}
+	if needFlush {
+		if err := p.waitFlush(context.Background(), done, prevBgErr); err != nil {
+			releaseActiveIO()
+			return 0, nil, nil, err
+		}
+		p.mu.Lock()
+		if p.db == db && seq > p.flushedSeq {
+			p.flushedSeq = seq
+		}
+		closed := p.closed || p.db != db
+		p.mu.Unlock()
+		if closed {
+			releaseActiveIO()
+			return 0, nil, nil, ErrColdIndexClosed
+		}
+		if err := p.BackgroundError(); err != nil {
+			releaseActiveIO()
+			return 0, nil, nil, err
+		}
+	}
+
+	p.mu.Lock()
+	if p.closed || p.db != db {
+		p.activeIO--
+		if p.activeIO == 0 {
+			p.ioCond.Broadcast()
+		}
+		p.mu.Unlock()
+		return 0, nil, nil, ErrColdIndexClosed
+	}
 	p.nextPinID++
 	pinID := p.nextPinID
+	p.mu.Unlock()
+
 	ckptDir := fmt.Sprintf("%s.ckpt-%d", p.opts.Dir, pinID)
-	if err := p.db.Checkpoint(ckptDir); err != nil {
-		p.mu.Unlock()
+	if err := db.Checkpoint(ckptDir); err != nil {
 		_ = p.fs.RemoveAll(ckptDir)
+		releaseActiveIO()
 		return 0, nil, nil, fmt.Errorf("statestore/queue: checkpoint cold index to %s: %w", ckptDir, err)
 	}
 
 	names, err := p.fs.List(ckptDir)
 	if err != nil {
-		p.mu.Unlock()
 		_ = p.fs.RemoveAll(ckptDir)
+		releaseActiveIO()
 		return 0, nil, nil, fmt.Errorf("statestore/queue: list cold index checkpoint %s: %w", ckptDir, err)
 	}
 	sort.Strings(names)
@@ -994,8 +1111,8 @@ func (p *PebbleColdIndex) PinSnapshotWithHandle() (uint64, []ColdIndexSnapshotFi
 		}
 		info, err := p.fs.Stat(p.fs.PathJoin(ckptDir, name))
 		if err != nil {
-			p.mu.Unlock()
 			_ = p.fs.RemoveAll(ckptDir)
+			releaseActiveIO()
 			return 0, nil, nil, fmt.Errorf("statestore/queue: stat cold index checkpoint file %s: %w", name, err)
 		}
 		if info.IsDir() {
@@ -1012,6 +1129,17 @@ func (p *PebbleColdIndex) PinSnapshotWithHandle() (uint64, []ColdIndexSnapshotFi
 		id:    pinID,
 		dir:   ckptDir,
 		files: fileSet,
+	}
+
+	p.mu.Lock()
+	p.activeIO--
+	if p.activeIO == 0 {
+		p.ioCond.Broadcast()
+	}
+	if p.closed || p.db != db {
+		p.mu.Unlock()
+		_ = p.fs.RemoveAll(ckptDir)
+		return 0, nil, nil, ErrColdIndexClosed
 	}
 	if p.pinsByID == nil {
 		p.pinsByID = make(map[uint64]*pebbleColdIdxPin)
@@ -1032,6 +1160,10 @@ func (p *PebbleColdIndex) PinSnapshotWithHandle() (uint64, []ColdIndexSnapshotFi
 func (p *PebbleColdIndex) releasePin(pin *pebbleColdIdxPin) {
 	var removeDir string
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	pin.unpinned = true
 	if pin.refs == 0 {
 		removeDir = pin.dir
@@ -1064,6 +1196,10 @@ func (p *PebbleColdIndex) ReadSnapshotChunkForPin(pinID uint64, name string, off
 	}
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return 0, ErrColdIndexClosed
+	}
 	cand := p.pinsByID[pinID]
 	if cand == nil || cand.unpinned {
 		p.mu.Unlock()
@@ -1074,13 +1210,19 @@ func (p *PebbleColdIndex) ReadSnapshotChunkForPin(pinID uint64, name string, off
 		return 0, fmt.Errorf("statestore/queue: cold index snapshot file %q is not in pin %d", name, pinID)
 	}
 	cand.refs++
+	p.activePinReads++
+	dir := cand.dir
 	p.mu.Unlock()
 
 	defer func() {
 		var removeDir string
 		p.mu.Lock()
 		cand.refs--
-		if cand.unpinned && cand.refs == 0 {
+		p.activePinReads--
+		if p.activePinReads == 0 {
+			p.ioCond.Broadcast()
+		}
+		if cand.unpinned && cand.refs == 0 && !p.closed {
 			removeDir = cand.dir
 			p.removePinLocked(cand)
 		}
@@ -1090,7 +1232,7 @@ func (p *PebbleColdIndex) ReadSnapshotChunkForPin(pinID uint64, name string, off
 		}
 	}()
 
-	f, err := p.fs.Open(p.fs.PathJoin(cand.dir, name))
+	f, err := p.fs.Open(p.fs.PathJoin(dir, name))
 	if err != nil {
 		return 0, err
 	}
@@ -1106,6 +1248,14 @@ func (p *PebbleColdIndex) WipeForInstall() error {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return ErrColdIndexClosed
+	}
+	p.installing = false
+	p.installDir = ""
+	for p.activeIO > 0 || p.activeInstallIO > 0 {
+		p.ioCond.Wait()
+	}
 	if p.closed {
 		return ErrColdIndexClosed
 	}
@@ -1148,17 +1298,27 @@ func (p *PebbleColdIndex) WriteSnapshotChunk(name string, off int64, data []byte
 		return fmt.Errorf("statestore/queue: negative snapshot write offset %d: %w", off, ErrColdIndexInvalidArg)
 	}
 
-	p.mu.RLock()
-	closed := p.closed
-	installing := p.installing
-	dir := p.installDir
-	p.mu.RUnlock()
-	if closed {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
 		return ErrColdIndexClosed
 	}
-	if !installing || dir == "" {
+	if !p.installing || p.installDraining || p.installDir == "" {
+		p.mu.Unlock()
 		return ErrColdIndexInstallNotActive
 	}
+	dir := p.installDir
+	p.activeInstallIO++
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.activeInstallIO--
+		if p.activeInstallIO == 0 {
+			p.ioCond.Broadcast()
+		}
+		p.mu.Unlock()
+	}()
 
 	f, err := p.fs.OpenReadWrite(p.fs.PathJoin(dir, name), vfs.WriteCategoryUnspecified)
 	if err != nil {
@@ -1182,17 +1342,27 @@ func (p *PebbleColdIndex) FinalizeSnapshotFile(name string) error {
 		return fmt.Errorf("statestore/queue: invalid cold index snapshot filename %q: %w", name, ErrColdIndexInvalidArg)
 	}
 
-	p.mu.RLock()
-	closed := p.closed
-	installing := p.installing
-	dir := p.installDir
-	p.mu.RUnlock()
-	if closed {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
 		return ErrColdIndexClosed
 	}
-	if !installing || dir == "" {
+	if !p.installing || p.installDraining || p.installDir == "" {
+		p.mu.Unlock()
 		return ErrColdIndexInstallNotActive
 	}
+	dir := p.installDir
+	p.activeInstallIO++
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.activeInstallIO--
+		if p.activeInstallIO == 0 {
+			p.ioCond.Broadcast()
+		}
+		p.mu.Unlock()
+	}()
 
 	f, err := p.fs.OpenReadWrite(p.fs.PathJoin(dir, name), vfs.WriteCategoryUnspecified)
 	if err != nil {
@@ -1221,6 +1391,17 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 		return ErrColdIndexInstallNotActive
 	}
 	dir := p.installDir
+	p.installDraining = true
+	defer func() { p.installDraining = false }()
+	for p.activeIO > 0 || p.activeInstallIO > 0 {
+		p.ioCond.Wait()
+	}
+	if p.closed {
+		return ErrColdIndexClosed
+	}
+	if !p.installing || p.installDir != dir {
+		return ErrColdIndexInstallNotActive
+	}
 
 	if err := syncColdIdxVFSDir(p.fs, dir); err != nil {
 		return err
@@ -1252,6 +1433,8 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 	p.flushedSeq = 0
 	p.installing = false
 	p.installDir = ""
+	p.lastCompactionErr.Store(nil)
+	p.lastFlushErr.Store(nil)
 	p.lastBgErr.Store(nil)
 	return nil
 }
@@ -1265,6 +1448,9 @@ func (p *PebbleColdIndex) AbortSnapshotInstall() error {
 	dir := p.installDir
 	p.installing = false
 	p.installDir = ""
+	for p.activeInstallIO > 0 {
+		p.ioCond.Wait()
+	}
 	p.mu.Unlock()
 
 	if dir != "" {
@@ -1296,7 +1482,8 @@ func (p *PebbleColdIndex) closeDBLocked() error {
 }
 
 // Close closes the Pebble database and cleans up any active checkpoint pins or
-// staging directories. Safe to call multiple times.
+// staging directories after draining in-flight DB, install, and pin-read I/O.
+// Safe to call multiple times.
 func (p *PebbleColdIndex) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -1304,12 +1491,21 @@ func (p *PebbleColdIndex) Close() error {
 		return nil
 	}
 	p.closed = true
+	for _, pin := range p.pins {
+		pin.unpinned = true
+	}
 	pins := p.pins
 	p.pins = nil
 	p.pinsByID = nil
 	dir := p.installDir
 	p.installing = false
 	p.installDir = ""
+	p.ioCond.Broadcast()
+
+	for p.activeIO > 0 || p.activeInstallIO > 0 || p.activePinReads > 0 {
+		p.ioCond.Wait()
+	}
+
 	batch := p.batch
 	p.batch = nil
 	db := p.db

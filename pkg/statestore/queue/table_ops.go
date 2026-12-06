@@ -206,7 +206,14 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 		t.releaseOverlayRec(rec)
 		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, ErrDuplicateItem
 	}
-	if ent, _, ok := t.lookupLiveColdItem(itemHash); ok && bytes.Equal(ent.ItemID, req.ItemID) {
+	ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
+	if coldErr != nil {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{}, coldErr
+	}
+	if ok && bytes.Equal(ent.ItemID, req.ItemID) {
 		st.mu.Unlock()
 		rec.refs = 1
 		t.releaseOverlayRec(rec)
@@ -935,7 +942,11 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 		if tracked && !residentMismatch {
 			return nil, ErrDuplicateItem
 		}
-		if ent, _, ok := t.lookupLiveColdItem(h); ok && bytes.Equal(ent.ItemID, req.Next[i].ItemID) {
+		ent, _, ok, coldErr := t.lookupLiveColdItemErr(h)
+		if coldErr != nil {
+			return nil, coldErr
+		}
+		if ok && bytes.Equal(ent.ItemID, req.Next[i].ItemID) {
 			return nil, ErrDuplicateItem
 		}
 		if t.seenRing.Contains(h, msToSec(nowMS)) {

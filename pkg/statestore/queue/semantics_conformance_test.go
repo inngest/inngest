@@ -375,10 +375,11 @@ func (h *qsHarness) observe(action string) {
 	st.mu.Lock()
 	ps := st.ptrs[h.ptr]
 	var (
-		seq          = h.sequential
-		parked       bool
-		parkedUntil  int
-		pointerReady bool
+		seq           = h.sequential
+		parked        bool
+		parkedUntil   int
+		pointerReady  bool
+		provHoldCount int
 	)
 	headByHash := make(map[ItemKey]hotEntry)
 	if ps != nil {
@@ -390,6 +391,7 @@ func (h *qsHarness) observe(action string) {
 		if minAt, hasMin := ps.minHotOrColdAtMS(); ps.isReady && hasMin && minAt <= nowMS {
 			pointerReady = true
 		}
+		provHoldCount = int(ps.provisionalCount)
 		ps.hw.ForEach(func(e hotEntry) bool {
 			headByHash[e.ItemIDHash] = e
 			return true
@@ -426,7 +428,6 @@ func (h *qsHarness) observe(action string) {
 
 	specItems := make([]any, qsConformMaxItems)
 	seenRingIDs := make([]int, 0)
-	provHoldCount := 0
 	nowSec := msToSec(nowMS)
 	for i := 0; i < qsConformMaxItems; i++ {
 		ti := h.items[i]
@@ -476,9 +477,6 @@ func (h *qsHarness) observe(action string) {
 			it.Loc = "inprog"
 			it.At = h.toTick(ip.AtMS)
 			it.Provisional = ip.Provisional
-			if ip.Provisional {
-				provHoldCount++
-			}
 			it.Token = h.mapCommittedToken(ip.LeaseToken)
 			it.ExpiresAt = h.toTick(ip.LeaseExpiresAtMS)
 			it.Owner = ip.clientIDString()

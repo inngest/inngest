@@ -124,40 +124,51 @@ func (m *MemColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteKey
 	if retireEpoch == 0 {
 		return fmt.Errorf("statestore/queue: cold index retireEpoch must be > 0: %w", ErrColdIndexInvalidArg)
 	}
+	itemMarkers, groupMarkers := mergeDeleteKeysForMark(keys)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return ErrColdIndexClosed
 	}
-	if len(keys) == 0 {
+	if len(itemMarkers) == 0 && len(groupMarkers) == 0 {
 		return nil
 	}
 
-	for i := range keys {
-		k := &keys[i]
+	for i := range itemMarkers {
+		im := &itemMarkers[i]
 		marker := ColdIndexEntry{
-			ItemIDHash: k.ItemIDHash,
-			GroupID:    k.GroupID,
-			MutLSN:     k.MaxMutLSN,
+			ItemIDHash: im.ItemIDHash,
+			GroupID:    im.GroupID,
+			MutLSN:     im.MaxMutLSN,
 			SpillEpoch: retireEpoch,
 			deleted:    true,
 		}
-		byEpoch := m.items[k.ItemIDHash]
+		byEpoch := m.items[im.ItemIDHash]
 		if byEpoch == nil {
 			byEpoch = make(map[uint64]ColdIndexEntry)
-			m.items[k.ItemIDHash] = byEpoch
+			m.items[im.ItemIDHash] = byEpoch
 		}
 		byEpoch[retireEpoch] = marker
-
-		gItems := m.groups[k.GroupID]
+	}
+	for i := range groupMarkers {
+		gm := &groupMarkers[i]
+		marker := ColdIndexEntry{
+			ItemIDHash: gm.ItemIDHash,
+			GroupID:    gm.GroupID,
+			MutLSN:     gm.MaxMutLSN,
+			SpillEpoch: retireEpoch,
+			deleted:    true,
+		}
+		gItems := m.groups[gm.GroupID]
 		if gItems == nil {
 			gItems = make(map[ItemKey]map[uint64]ColdIndexEntry)
-			m.groups[k.GroupID] = gItems
+			m.groups[gm.GroupID] = gItems
 		}
-		gByEpoch := gItems[k.ItemIDHash]
+		gByEpoch := gItems[gm.ItemIDHash]
 		if gByEpoch == nil {
 			gByEpoch = make(map[uint64]ColdIndexEntry)
-			gItems[k.ItemIDHash] = gByEpoch
+			gItems[gm.ItemIDHash] = gByEpoch
 		}
 		gByEpoch[retireEpoch] = marker
 	}

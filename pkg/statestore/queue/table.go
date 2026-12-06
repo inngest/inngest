@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -205,6 +207,7 @@ type stripe struct {
 	pendingClaims   map[ItemKey]uint64                 // ItemIDHash -> staged LSN
 	pendingSeqClaim map[PointerKey]uint64              // sequential pointer -> staged LSN
 	coldDirtyPtrs   map[coldqueue.PointerHash]struct{} // pointers that may have unpopped dead/mutated cold copies
+	coldDirtyGen    uint64                             // incremented on every markColdDirtyLocked
 }
 
 func (st *stripe) markColdDirtyLocked(ptrHash coldqueue.PointerHash) {
@@ -212,6 +215,7 @@ func (st *stripe) markColdDirtyLocked(ptrHash coldqueue.PointerHash) {
 		st.coldDirtyPtrs = make(map[coldqueue.PointerHash]struct{})
 	}
 	st.coldDirtyPtrs[ptrHash] = struct{}{}
+	st.coldDirtyGen++
 }
 
 type inTransitColdItem struct {
@@ -309,6 +313,8 @@ type Table struct {
 	pendingIdxRetiredMu sync.RWMutex
 	pendingIdxRetired   map[ItemKey][]retiredIdxMask
 	unscrubbedDropLSN   atomic.Uint64
+	lastColdIdxErr      atomic.Pointer[error]
+	hasEverSpilled      atomic.Bool
 
 	overlayHead *overlayRec
 	overlayTail *overlayRec
@@ -471,6 +477,23 @@ func (t *Table) LastApplyError() error {
 	return nil
 }
 
+func (t *Table) recordColdIdxErr(err error) {
+	if err == nil {
+		return
+	}
+	errCopy := err
+	t.lastColdIdxErr.Store(&errCopy)
+}
+
+// LastColdIdxError returns the most recent ColdIndex write/delete error
+// recorded on this Table, or nil when healthy.
+func (t *Table) LastColdIdxError() error {
+	if p := t.lastColdIdxErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 func packedItemSize(itemID, ck, payload []byte) int {
 	return packedItemHeaderLen + len(itemID) + len(ck) + len(payload)
 }
@@ -605,13 +628,48 @@ func (t *Table) coldIdxReadState() (maxValid uint64, aborted []EpochRange) {
 	return maxValid, aborted
 }
 
-func (t *Table) setColdIdxAborted(ranges []EpochRange) {
+func coalesceEpochRanges(ranges []EpochRange) []EpochRange {
 	if len(ranges) == 0 {
+		return nil
+	}
+	valid := make([]EpochRange, 0, len(ranges))
+	for _, r := range ranges {
+		if r.From == 0 || r.To < r.From {
+			continue
+		}
+		valid = append(valid, r)
+	}
+	if len(valid) <= 1 {
+		return valid
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].From != valid[j].From {
+			return valid[i].From < valid[j].From
+		}
+		return valid[i].To < valid[j].To
+	})
+	out := valid[:1]
+	for i := 1; i < len(valid); i++ {
+		r := valid[i]
+		last := &out[len(out)-1]
+		if last.To == math.MaxUint64 || r.From <= last.To+1 {
+			if r.To > last.To {
+				last.To = r.To
+			}
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (t *Table) setColdIdxAborted(ranges []EpochRange) {
+	merged := coalesceEpochRanges(ranges)
+	if len(merged) == 0 {
 		t.coldIdxAborted.Store(nil)
 		return
 	}
-	cp := append([]EpochRange(nil), ranges...)
-	t.coldIdxAborted.Store(&cp)
+	t.coldIdxAborted.Store(&merged)
 }
 
 // isColdIdxEntryRetired reports whether a ColdIndex entry has already been
@@ -633,29 +691,65 @@ func (t *Table) isColdIdxEntryRetired(key ItemKey, spillEpoch, mutLSN uint64) bo
 	return false
 }
 
+// lookupLiveColdItemErr queries ColdIndex for itemKey (only when coldItemCount > 0)
+// and filters through pendingIdxRetired, pointerRegistry, and leaf-locked
+// tombstones + coldSuperseded, surfacing any ColdIndex storage error.
+func (t *Table) lookupLiveColdItemErr(itemKey ItemKey) (ColdIndexEntry, PointerKey, bool, error) {
+	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
+		return ColdIndexEntry{}, PointerKey{}, false, nil
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	ent, found, err := t.coldIdx.GetItem(itemKey, maxValid, aborted)
+	if err != nil {
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return ColdIndexEntry{}, PointerKey{}, false, nil
+		}
+		return ColdIndexEntry{}, PointerKey{}, false, err
+	}
+	if !found {
+		return ColdIndexEntry{}, PointerKey{}, false, nil
+	}
+	if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
+		return ColdIndexEntry{}, PointerKey{}, false, nil
+	}
+	ptr, hasPtr := t.ptrReg.Lookup(ent.PointerHash)
+	if !hasPtr {
+		return ColdIndexEntry{}, PointerKey{}, false, nil
+	}
+	if t.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, ent.GroupID, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN) {
+		return ColdIndexEntry{}, PointerKey{}, false, nil
+	}
+	return ent, ptr, true, nil
+}
+
 // lookupLiveColdItem queries ColdIndex for itemKey (only when coldItemCount > 0)
 // and filters through pendingIdxRetired, pointerRegistry, and leaf-locked
 // tombstones + coldSuperseded.
 func (t *Table) lookupLiveColdItem(itemKey ItemKey) (ColdIndexEntry, PointerKey, bool) {
-	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
-		return ColdIndexEntry{}, PointerKey{}, false
+	ent, ptr, ok, _ := t.lookupLiveColdItemErr(itemKey)
+	return ent, ptr, ok
+}
+
+func dedupColdIndexDeleteKeys(keys []ColdIndexDeleteKey) []ColdIndexDeleteKey {
+	if len(keys) <= 1 {
+		return append([]ColdIndexDeleteKey(nil), keys...)
 	}
-	maxValid, aborted := t.coldIdxReadState()
-	ent, found, err := t.coldIdx.GetItem(itemKey, maxValid, aborted)
-	if err != nil || !found {
-		return ColdIndexEntry{}, PointerKey{}, false
+	byID := make(map[ItemKey]int, len(keys))
+	out := make([]ColdIndexDeleteKey, 0, len(keys))
+	for _, k := range keys {
+		if idx, dup := byID[k.ItemIDHash]; dup {
+			cur := &out[idx]
+			if cur.MaxMutLSN == 0 || k.MaxMutLSN == 0 {
+				cur.MaxMutLSN = 0
+			} else if k.MaxMutLSN > cur.MaxMutLSN {
+				cur.MaxMutLSN = k.MaxMutLSN
+			}
+		} else {
+			byID[k.ItemIDHash] = len(out)
+			out = append(out, k)
+		}
 	}
-	if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
-		return ColdIndexEntry{}, PointerKey{}, false
-	}
-	ptr, hasPtr := t.ptrReg.Lookup(ent.PointerHash)
-	if !hasPtr {
-		return ColdIndexEntry{}, PointerKey{}, false
-	}
-	if t.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, ent.GroupID, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN) {
-		return ColdIndexEntry{}, PointerKey{}, false
-	}
-	return ent, ptr, true
+	return out
 }
 
 // queuePendingIdxDeletesLocked writes MVCC-epoch delete markers into ColdIndex
@@ -669,8 +763,10 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 		return
 	}
 	retireEpoch := t.currentSpillEpoch.Load() + 1
-	cp := append([]ColdIndexDeleteKey(nil), keys...)
-	_ = t.coldIdx.MarkDeleted(retireEpoch, cp)
+	cp := dedupColdIndexDeleteKeys(keys)
+	if err := t.coldIdx.MarkDeleted(retireEpoch, cp); err != nil {
+		t.recordColdIdxErr(err)
+	}
 	t.pendingIdxDeletes = append(t.pendingIdxDeletes, pendingIdxDeleteBatch{
 		upToEpoch: retireEpoch,
 		keys:      cp,
@@ -699,7 +795,11 @@ func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
 	writeIdx := 0
 	for _, b := range t.pendingIdxDeletes {
 		if b.upToEpoch <= cutEpoch {
-			_ = t.coldIdx.DeleteKeys(b.upToEpoch, b.keys)
+			if err := t.coldIdx.DeleteKeys(b.upToEpoch, b.keys); err != nil {
+				t.recordColdIdxErr(err)
+				t.pendingIdxDeletes[writeIdx] = b
+				writeIdx++
+			}
 		} else {
 			t.pendingIdxDeletes[writeIdx] = b
 			writeIdx++
@@ -735,7 +835,6 @@ func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAbort
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(false)
-	t.unscrubbedDropLSN.Store(0)
 
 	var aborted []EpochRange
 	if len(savedAborted) > 0 {

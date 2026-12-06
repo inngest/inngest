@@ -1,0 +1,1858 @@
+package queue
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/wal"
+)
+
+var (
+	errSimInjectedColdIdx    = errors.New("sim: injected cold index error")
+	errSimInjectedAppendFIFO = errors.New("sim: injected AppendFIFO error")
+)
+
+// faultColdIndex wraps *MemColdIndex with deterministic atomic fault-injection
+// toggles covering every ColdIndex read/write/delete/commit method.
+type faultColdIndex struct {
+	*MemColdIndex
+	failGetItem         atomic.Bool
+	failPutBatch        atomic.Bool
+	failMarkDeleted     atomic.Bool
+	failRecordCommitted atomic.Bool
+	failDeleteKeys      atomic.Bool
+}
+
+var _ ColdIndex = (*faultColdIndex)(nil)
+
+func newFaultColdIndex() *faultColdIndex {
+	return &faultColdIndex{MemColdIndex: NewMemColdIndex()}
+}
+
+func (f *faultColdIndex) GetItem(itemKey ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
+	if f.failGetItem.Load() {
+		return ColdIndexEntry{}, false, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
+}
+
+func (f *faultColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) error {
+	if f.failPutBatch.Load() {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.PutBatch(spillEpoch, entries)
+}
+
+func (f *faultColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteKey) error {
+	if f.failMarkDeleted.Load() {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.MarkDeleted(retireEpoch, keys)
+}
+
+func (f *faultColdIndex) RecordCommittedEpoch(committedEpoch uint64) error {
+	if f.failRecordCommitted.Load() {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.RecordCommittedEpoch(committedEpoch)
+}
+
+func (f *faultColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error {
+	if f.failDeleteKeys.Load() {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.DeleteKeys(maxSpillEpoch, keys)
+}
+
+// simHookColdStore wraps *coldqueue.ODirectFIFOWheelStore while preserving
+// ColdQueueStore, ColdMaintenanceStore, CheckpointCutPruner, and
+// InstallPhasedColdStore via embedding, adding deterministic fault/sync hooks
+// around AppendFIFO and PinSnapshotWithHandle.
+type simHookColdStore struct {
+	*coldqueue.ODirectFIFOWheelStore
+	mu                  sync.Mutex
+	onBeforeAppendFIFO  func(call int, lane coldqueue.LaneID, items []coldqueue.ColdItem) error
+	onAfterAppendFIFO   func(call int, lane coldqueue.LaneID, items []coldqueue.ColdItem)
+	onBeforePinSnapshot func(minSnapLSN uint64)
+	appendCalls         atomic.Int32
+}
+
+var (
+	_ coldqueue.ColdQueueStore         = (*simHookColdStore)(nil)
+	_ coldqueue.ColdMaintenanceStore   = (*simHookColdStore)(nil)
+	_ coldqueue.CheckpointCutPruner    = (*simHookColdStore)(nil)
+	_ coldqueue.InstallPhasedColdStore = (*simHookColdStore)(nil)
+)
+
+func (w *simHookColdStore) AppendFIFO(
+	vshard coldqueue.VShardID,
+	ptr coldqueue.PointerHash,
+	lane coldqueue.LaneID,
+	parked bool,
+	items []coldqueue.ColdItem,
+) ([]coldqueue.ColdLocHint, error) {
+	call := int(w.appendCalls.Add(1))
+	w.mu.Lock()
+	beforeFn := w.onBeforeAppendFIFO
+	afterFn := w.onAfterAppendFIFO
+	w.mu.Unlock()
+	if beforeFn != nil {
+		if err := beforeFn(call, lane, items); err != nil {
+			return nil, err
+		}
+	}
+	hints, err := w.ODirectFIFOWheelStore.AppendFIFO(vshard, ptr, lane, parked, items)
+	if err == nil && afterFn != nil {
+		afterFn(call, lane, items)
+	}
+	return hints, err
+}
+
+func (w *simHookColdStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []coldqueue.SnapshotFile, func(), error) {
+	w.mu.Lock()
+	fn := w.onBeforePinSnapshot
+	w.mu.Unlock()
+	if fn != nil {
+		fn(minSnapLSN)
+	}
+	return w.ODirectFIFOWheelStore.PinSnapshotWithHandle(minSnapLSN)
+}
+
+func pointerColdWheelCount(tbl *Table, ptr PointerKey) (int64, bool) {
+	st := tbl.stripeOf(ptr)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ps := st.ptrs[ptr]
+	if ps == nil {
+		return 0, false
+	}
+	return ps.coldWheelCount, true
+}
+
+// ============================================================================
+// 1. TestSim_WheelPartialConsumedIdxCrashRecovery
+// ============================================================================
+
+func TestSim_WheelPartialConsumedIdxCrashRecovery(t *testing.T) {
+	t.Run("TrimDeadWheel_PartialSegment", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC))
+		coldFS := sim.NewSimFS(sim.NewRand(7101))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+		coldOpts := coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+		}
+		cold, err := coldqueue.Open(coldOpts)
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+
+		idxFS := vfs.NewMem()
+		const idxDir = "/sim-wheel-trim-idx"
+		cache := pebble.NewCache(4 << 20)
+		defer cache.Unref()
+		coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           idxDir,
+			FS:            idxFS,
+			Cache:         cache,
+			MemTableBytes: 2 << 20,
+		})
+		if err != nil {
+			_ = cold.Close()
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+
+		const vshard coldqueue.VShardID = 1
+		log := NewLocalLog()
+		log.AutoCommit = true
+		log.AutoPersist = true
+		tbl, err := NewTable(TableOptions{
+			VShard:    vshard,
+			Log:       log,
+			Clock:     clk,
+			Cold:      cold,
+			ColdIndex: coldIdx,
+			MaxKHot:   4,
+			MinKHot:   4,
+		})
+		if err != nil {
+			_ = coldIdx.Close()
+			_ = cold.Close()
+			t.Fatalf("NewTable: %v", err)
+		}
+		log.BindTable(tbl)
+
+		ptr := perfTestPtr(7, 1, 1, 10, 1)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		// Enqueue 20 far-future items (> L0MaxHorizonMS = 60s) into the same
+		// L1 60s wheel bucket so all 20 land in a SINGLE wheel segment.
+		const totalItems = 20
+		const cancelCount = 10
+		itemHashes := make([]ItemKey, totalItems)
+		for i := range totalItems {
+			id := []byte(fmt.Sprintf("tw-%02d", i))
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  id,
+				AtMS:    now + 120_000 + int64(i)*10,
+				Payload: []byte(fmt.Sprintf("payload-%02d", i)),
+			})
+			if err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+			itemHashes[i] = resp.ItemIDHash
+		}
+		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
+			t.Fatalf("initial SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+		}
+		if st := tbl.Stats(); st.ColdItemCount != totalItems {
+			t.Fatalf("expected ColdItemCount=%d after spill, got %d", totalItems, st.ColdItemCount)
+		}
+
+		// Cancel items 0..9; keep 10..19 live.
+		for i := range cancelCount {
+			if err := tbl.CancelItem(ctx, CancelItemReq{
+				Pointer:    ptr,
+				ItemIDHash: itemHashes[i],
+				GroupID:    gid,
+			}); err != nil {
+				t.Fatalf("CancelItem %d: %v", i, err)
+			}
+		}
+
+		// Advance clock past AtMS and run MaintainCold -> TrimDeadWheel trims
+		// items 0..9 (consumedIdx = 10), stops at live item 10, decrements
+		// ColdWheelCount 20 -> 10.
+		clk.Advance(3 * time.Minute)
+		mStats, err := tbl.MaintainCold(ctx, clk.NowMS(), 0, 0)
+		if err != nil {
+			t.Fatalf("MaintainCold before crash: %v", err)
+		}
+		if mStats.WheelItemsTrimmed != cancelCount {
+			t.Fatalf("MaintainCold WheelItemsTrimmed=%d, want %d", mStats.WheelItemsTrimmed, cancelCount)
+		}
+		wheelCnt, ok := pointerColdWheelCount(tbl, ptr)
+		if !ok || wheelCnt != totalItems-cancelCount {
+			t.Fatalf("before crash ColdWheelCount: ok=%v ColdWheelCount=%d, want %d", ok, wheelCnt, totalItems-cancelCount)
+		}
+
+		// Checkpoint 0x13 (must persist WheelPopOffsets with ConsumedIdx=10).
+		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
+			t.Fatalf("SpillAndCheckpoint after trim: wrote=%v err=%v", wrote, err)
+		}
+		ckptBeforeCrash, ok := cold.LatestCheckpoint(vshard)
+		if !ok || len(ckptBeforeCrash.WheelPopOffsets) != 1 || ckptBeforeCrash.WheelPopOffsets[0].ConsumedIdx != cancelCount {
+			t.Fatalf("expected 1 WheelPopOffset with ConsumedIdx=%d, got ok=%v offsets=%+v",
+				cancelCount, ok, ckptBeforeCrash.WheelPopOffsets)
+		}
+
+		// Simulate abrupt power loss keeping only fsynced SimFS data (no cold.Close!).
+		coldFS.Crash(sim.PowerLossDropAll)
+		_ = tbl.Close()
+		if err := coldIdx.Close(); err != nil {
+			t.Fatalf("coldIdx.Close: %v", err)
+		}
+
+		// Reopen cold store + PebbleColdIndex + Table from 0x13 checkpoint.
+		cold2, err := coldqueue.Open(coldOpts)
+		if err != nil {
+			t.Fatalf("reopen coldqueue: %v", err)
+		}
+		defer func() { _ = cold2.Close() }()
+		if err := cold2.Recover(ctx); err != nil {
+			t.Fatalf("cold2.Recover: %v", err)
+		}
+		recCkpt, ok := cold2.LatestCheckpoint(vshard)
+		if !ok || recCkpt.CheckpointLSN != ckptBeforeCrash.CheckpointLSN {
+			t.Fatalf("recovered checkpoint mismatch: ok=%v got=%d want=%d", ok, recCkpt.CheckpointLSN, ckptBeforeCrash.CheckpointLSN)
+		}
+		coldIdx2, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           idxDir,
+			FS:            idxFS,
+			Cache:         cache,
+			MemTableBytes: 2 << 20,
+		})
+		if err != nil {
+			t.Fatalf("reopen PebbleColdIndex: %v", err)
+		}
+		defer func() { _ = coldIdx2.Close() }()
+
+		log2 := NewLocalLog()
+		log2.AutoCommit = true
+		log2.AutoPersist = true
+		log2.SetBaseLSN(recCkpt.CheckpointLSN)
+		tbl2, err := NewTable(TableOptions{
+			VShard:    vshard,
+			Log:       log2,
+			Clock:     clk,
+			Cold:      cold2,
+			ColdIndex: coldIdx2,
+			MaxKHot:   4,
+			MinKHot:   4,
+		})
+		if err != nil {
+			t.Fatalf("NewTable recovery: %v", err)
+		}
+		defer func() { _ = tbl2.Close() }()
+		log2.BindTable(tbl2)
+		if err := tbl2.RestoreFromCheckpoint(recCkpt); err != nil {
+			t.Fatalf("RestoreFromCheckpoint: %v", err)
+		}
+
+		// Run MaintainCold again after crash recovery: MUST NOT re-trim 0..9 or
+		// double-decrement ColdWheelCount or prematurely prune pointer P.
+		mStats2, err := tbl2.MaintainCold(ctx, clk.NowMS(), 0, 0)
+		if err != nil {
+			t.Fatalf("MaintainCold post-crash: %v", err)
+		}
+		if mStats2.WheelItemsTrimmed != 0 {
+			t.Fatalf("post-crash MaintainCold re-trimmed %d items (WheelPopOffsets lost!)", mStats2.WheelItemsTrimmed)
+		}
+		wheelCnt2, ok := pointerColdWheelCount(tbl2, ptr)
+		if !ok {
+			t.Fatalf("pointer P was prematurely pruned after post-crash MaintainCold")
+		}
+		if wheelCnt2 != totalItems-cancelCount {
+			t.Fatalf("ColdWheelCount=%d after post-crash MaintainCold, want %d (double-decremented!)",
+				wheelCnt2, totalItems-cancelCount)
+		}
+
+		// PromoteDue + drain all remaining live items 10..19.
+		promoted, err := tbl2.PromoteDue(ctx, clk.NowMS())
+		if err != nil {
+			t.Fatalf("PromoteDue post-crash: %v", err)
+		}
+		if promoted != totalItems-cancelCount {
+			t.Fatalf("PromoteDue promoted=%d, want %d", promoted, totalItems-cancelCount)
+		}
+
+		got := make(map[string]int, totalItems-cancelCount)
+		for {
+			resp, err := tbl2.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 16, ClientID: "w-trim"})
+			if err != nil {
+				t.Fatalf("ClaimBatch: %v", err)
+			}
+			if len(resp.Items) == 0 {
+				break
+			}
+			for _, it := range resp.Items {
+				got[string(it.ItemID)]++
+				if err := tbl2.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+					t.Fatalf("AckLease(%s): %v", it.ItemID, err)
+				}
+			}
+		}
+		for i := range totalItems {
+			id := fmt.Sprintf("tw-%02d", i)
+			want := 1
+			if i < cancelCount {
+				want = 0
+			}
+			if got[id] != want {
+				t.Fatalf("item %s claimed %d times, want %d", id, got[id], want)
+			}
+		}
+		if st := tbl2.Stats(); st.ColdItemCount != 0 || st.BacklogSize != 0 || st.InProgCount != 0 {
+			t.Fatalf("non-zero post-drain stats: %+v", st)
+		}
+	})
+
+	t.Run("BudgetedPromoteDue_AckedNoResurrection", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC))
+		coldFS := sim.NewSimFS(sim.NewRand(7102))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+		coldOpts := coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                false,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+			StormThresholdBytes:   64 << 20, // keep PromoteDue in direct HeadWindow mode
+		}
+		cold, err := coldqueue.Open(coldOpts)
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+
+		idxFS := vfs.NewMem()
+		const idxDir = "/sim-wheel-budget-idx"
+		cache := pebble.NewCache(8 << 20)
+		defer cache.Unref()
+		coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           idxDir,
+			FS:            idxFS,
+			Cache:         cache,
+			MemTableBytes: 4 << 20,
+		})
+		if err != nil {
+			_ = cold.Close()
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+
+		const (
+			vshard     coldqueue.VShardID = 2
+			totalItems                    = 4_200
+			budgetMax                     = 4_096 // exact CascadeBudget.MaxItems in Table.PromoteDue
+		)
+		log := NewLocalLog()
+		log.AutoCommit = true
+		log.AutoPersist = false
+		tbl, err := NewTable(TableOptions{
+			VShard:    vshard,
+			Log:       log,
+			Clock:     clk,
+			Cold:      cold,
+			ColdIndex: coldIdx,
+			MaxKHot:   4_200,
+			MinKHot:   4_200,
+		})
+		if err != nil {
+			_ = coldIdx.Close()
+			_ = cold.Close()
+			t.Fatalf("NewTable: %v", err)
+		}
+		log.BindTable(tbl)
+
+		ptr := perfTestPtr(7, 1, 1, 20, 1)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 2)
+
+		muts := make([]Mutation, totalItems)
+		for i := range totalItems {
+			id := []byte(fmt.Sprintf("bw-%04d", i))
+			muts[i] = Mutation{
+				Op:         OpEnqueue,
+				Pointer:    ptr,
+				GroupID:    gid,
+				ItemIDHash: HashItemID(id),
+				AtMS:       now + 120_000 + int64(i%10_000),
+				NowMS:      now,
+				ItemID:     id,
+				Payload:    []byte("p"),
+			}
+		}
+		lastLSN := enqueueBulkReplicated(t, tbl, log, muts)
+		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, lastLSN); err != nil || !wrote {
+			t.Fatalf("SpillAndCheckpoint initial: wrote=%v err=%v", wrote, err)
+		}
+		if st := tbl.Stats(); st.ColdItemCount != totalItems {
+			t.Fatalf("ColdItemCount=%d, want %d", st.ColdItemCount, totalItems)
+		}
+
+		// Advance clock past AtMS and run ONE PromoteDue call, which stops
+		// mid-segment at the 4,096-item CascadeBudget limit.
+		clk.Advance(3 * time.Minute)
+		promoted1, err := tbl.PromoteDue(ctx, clk.NowMS())
+		if err != nil {
+			t.Fatalf("PromoteDue(1): %v", err)
+		}
+		if promoted1 != budgetMax {
+			t.Fatalf("PromoteDue(1) promoted=%d, want %d", promoted1, budgetMax)
+		}
+
+		// Claim and ack ALL 4,096 promoted items (normal ack -> no tombstones!).
+		log.AutoPersist = true
+		ackedWave1 := make(map[string]struct{}, promoted1)
+		for len(ackedWave1) < promoted1 {
+			resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 256, ClientID: "w-b1"})
+			if err != nil {
+				t.Fatalf("ClaimBatch wave1: %v", err)
+			}
+			if len(resp.Items) == 0 {
+				t.Fatalf("wave1 stalled after %d/%d items", len(ackedWave1), promoted1)
+			}
+			ackMuts := make([]Mutation, len(resp.Items))
+			for i, it := range resp.Items {
+				ackedWave1[string(it.ItemID)] = struct{}{}
+				ackMuts[i] = Mutation{
+					Op:         OpAckLease,
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					NowMS:      clk.NowMS(),
+				}
+			}
+			lastLSN = enqueueBulkReplicated(t, tbl, log, ackMuts)
+		}
+
+		// Checkpoint 0x13 (must record non-zero WheelPopOffsets for partial segment).
+		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, lastLSN); err != nil || !wrote {
+			t.Fatalf("SpillAndCheckpoint mid-segment: wrote=%v err=%v", wrote, err)
+		}
+		ckptMid, ok := cold.LatestCheckpoint(vshard)
+		if !ok || len(ckptMid.WheelPopOffsets) == 0 {
+			t.Fatalf("expected persisted WheelPopOffsets after mid-segment PromoteDue, got ok=%v offsets=%+v", ok, ckptMid.WheelPopOffsets)
+		}
+
+		// Abrupt crash keeping only fsynced writes + reopen + RestoreFromCheckpoint.
+		coldFS.Crash(sim.PowerLossDropAll)
+		_ = tbl.Close()
+		if err := coldIdx.Close(); err != nil {
+			t.Fatalf("coldIdx.Close: %v", err)
+		}
+
+		cold2, err := coldqueue.Open(coldOpts)
+		if err != nil {
+			t.Fatalf("reopen coldqueue: %v", err)
+		}
+		defer func() { _ = cold2.Close() }()
+		if err := cold2.Recover(ctx); err != nil {
+			t.Fatalf("cold2.Recover: %v", err)
+		}
+		recCkpt, ok := cold2.LatestCheckpoint(vshard)
+		if !ok || recCkpt.CheckpointLSN != ckptMid.CheckpointLSN {
+			t.Fatalf("recovered checkpoint mismatch: ok=%v got=%d want=%d", ok, recCkpt.CheckpointLSN, ckptMid.CheckpointLSN)
+		}
+		coldIdx2, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           idxDir,
+			FS:            idxFS,
+			Cache:         cache,
+			MemTableBytes: 4 << 20,
+		})
+		if err != nil {
+			t.Fatalf("reopen PebbleColdIndex: %v", err)
+		}
+		defer func() { _ = coldIdx2.Close() }()
+
+		log2 := NewLocalLog()
+		log2.AutoCommit = true
+		log2.AutoPersist = true
+		log2.SetBaseLSN(recCkpt.CheckpointLSN)
+		tbl2, err := NewTable(TableOptions{
+			VShard:    vshard,
+			Log:       log2,
+			Clock:     clk,
+			Cold:      cold2,
+			ColdIndex: coldIdx2,
+			MaxKHot:   4_200,
+			MinKHot:   4_200,
+		})
+		if err != nil {
+			t.Fatalf("NewTable recovery: %v", err)
+		}
+		defer func() { _ = tbl2.Close() }()
+		log2.BindTable(tbl2)
+		if err := tbl2.RestoreFromCheckpoint(recCkpt); err != nil {
+			t.Fatalf("RestoreFromCheckpoint: %v", err)
+		}
+
+		// PromoteDue after crash must promote ONLY the remaining 104 items
+		// (ZERO resurrection of any of the 4,096 already-acked items!).
+		wantRem := totalItems - promoted1
+		promoted2, err := tbl2.PromoteDue(ctx, clk.NowMS())
+		if err != nil {
+			t.Fatalf("PromoteDue post-crash: %v", err)
+		}
+		if promoted2 != wantRem {
+			t.Fatalf("post-crash PromoteDue promoted=%d, want %d (resurrection or loss!)", promoted2, wantRem)
+		}
+
+		ackedWave2 := make(map[string]struct{}, wantRem)
+		for {
+			resp, err := tbl2.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 256, ClientID: "w-b2"})
+			if err != nil {
+				t.Fatalf("ClaimBatch wave2: %v", err)
+			}
+			if len(resp.Items) == 0 {
+				break
+			}
+			for _, it := range resp.Items {
+				id := string(it.ItemID)
+				if _, resurrected := ackedWave1[id]; resurrected {
+					t.Fatalf("already-acked item %s was resurrected after crash!", id)
+				}
+				if _, dup := ackedWave2[id]; dup {
+					t.Fatalf("item %s claimed twice in wave2!", id)
+				}
+				ackedWave2[id] = struct{}{}
+				if err := tbl2.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+					t.Fatalf("AckLease(%s): %v", id, err)
+				}
+			}
+		}
+		if len(ackedWave2) != wantRem {
+			t.Fatalf("wave2 drained %d items, want %d", len(ackedWave2), wantRem)
+		}
+		if len(ackedWave1)+len(ackedWave2) != totalItems {
+			t.Fatalf("total drained %d != %d", len(ackedWave1)+len(ackedWave2), totalItems)
+		}
+		if wheelCnt, ok := pointerColdWheelCount(tbl2, ptr); ok && wheelCnt != 0 {
+			t.Fatalf("expected ColdWheelCount==0, got %d", wheelCnt)
+		}
+		if st := tbl2.Stats(); st.ColdItemCount != 0 || st.BacklogSize != 0 || st.InProgCount != 0 {
+			t.Fatalf("expected drained stats (ColdItemCount=0, BacklogSize=0), got %+v", st)
+		}
+	})
+}
+
+// ============================================================================
+// 2. TestSim_ColdIndexErrorHaltsApplyAndBlocksCheckpoint
+// ============================================================================
+
+func TestSim_ColdIndexErrorHaltsApplyAndBlocksCheckpoint(t *testing.T) {
+	ctx := context.Background()
+
+	openFaultShard := func(t *testing.T, seed uint64) (*realEnv, *faultColdIndex) {
+		t.Helper()
+		fIdx := newFaultColdIndex()
+		env := openRealEnv(t, seed, nil, func(o *ShardOptions) {
+			o.ColdIndex = fIdx
+			o.MaxKHot = 1
+			o.MinKHot = 1
+			o.AutoPersist = true
+		})
+		return env, fIdx
+	}
+
+	// (a) failGetItem during Apply of Enqueue / Claim / MutateItemByID halts
+	// Apply (LastApplyError != nil, appliedLSN does NOT advance); clearing
+	// failGetItem and retrying Apply succeeds cleanly.
+	t.Run("FailGetItem_HaltsApply_AndRecoversOnRetry", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC))
+		coldFS := sim.NewSimFS(sim.NewRand(7201))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+		cold, err := coldqueue.Open(coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+		})
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		defer func() { _ = cold.Close() }()
+
+		fIdx := newFaultColdIndex()
+		log := NewLocalLog()
+		log.AutoCommit = true
+		log.AutoPersist = true
+		tbl, err := NewTable(TableOptions{
+			VShard:    1,
+			Log:       log,
+			Clock:     clk,
+			Cold:      cold,
+			ColdIndex: fIdx,
+			MaxKHot:   1,
+			MinKHot:   1,
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		defer func() { _ = tbl.Close() }()
+		log.BindTable(tbl)
+
+		ptr := perfTestPtr(8, 1, 1, 1, 1)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		// Enqueue 4 items: item-0 stays hot, items 1..3 spill to cold.
+		coldIDs := make([][]byte, 4)
+		coldHashes := make([]ItemKey, 4)
+		for i := range 4 {
+			id := []byte(fmt.Sprintf("fgi-%d", i))
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  id,
+				AtMS:    now + int64((i+1)*10),
+				Payload: []byte(fmt.Sprintf("pl-%d", i)),
+			})
+			if err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+			coldIDs[i] = id
+			coldHashes[i] = resp.ItemIDHash
+		}
+		if tbl.Stats().ColdItemCount != 3 {
+			t.Fatalf("expected 3 cold items, got %d", tbl.Stats().ColdItemCount)
+		}
+
+		verifyHaltedApply := func(label string, mut Mutation) {
+			t.Helper()
+			beforeLSN := tbl.Stats().AppliedLSN
+			nextLSN := max(beforeLSN, log.LastLSN()) + 1
+			payload := AppendMutations(nil, []Mutation{mut})
+			if err := tbl.AddReplicated(nextLSN, payload); err != nil {
+				t.Fatalf("%s AddReplicated(%d): %v", label, nextLSN, err)
+			}
+			fIdx.failGetItem.Store(true)
+			commitErr := tbl.Commit(nextLSN)
+			if !errors.Is(commitErr, errSimInjectedColdIdx) {
+				t.Fatalf("%s Commit(%d): got err=%v, want %v", label, nextLSN, commitErr, errSimInjectedColdIdx)
+			}
+			if !errors.Is(tbl.LastApplyError(), errSimInjectedColdIdx) {
+				t.Fatalf("%s LastApplyError=%v, want %v", label, tbl.LastApplyError(), errSimInjectedColdIdx)
+			}
+			if gotLSN := tbl.Stats().AppliedLSN; gotLSN != beforeLSN {
+				t.Fatalf("%s appliedLSN advanced on ColdIndex error: got %d, want %d", label, gotLSN, beforeLSN)
+			}
+
+			// Clear fault and retry Apply: must advance cleanly and clear LastApplyError.
+			fIdx.failGetItem.Store(false)
+			if err := tbl.Apply(nextLSN); err != nil {
+				t.Fatalf("%s retry Apply(%d): %v", label, nextLSN, err)
+			}
+			if tbl.LastApplyError() != nil {
+				t.Fatalf("%s LastApplyError still set after retry: %v", label, tbl.LastApplyError())
+			}
+			if gotLSN := tbl.Stats().AppliedLSN; gotLSN != nextLSN {
+				t.Fatalf("%s appliedLSN=%d after retry, want %d", label, gotLSN, nextLSN)
+			}
+			log.SetBaseLSN(nextLSN)
+		}
+
+		// 1. Replicated Enqueue (checks ColdIndex for duplicate).
+		newID := []byte("fgi-new-enq")
+		verifyHaltedApply("Enqueue", Mutation{
+			Op:         OpEnqueue,
+			Pointer:    ptr,
+			GroupID:    gid,
+			ItemIDHash: HashItemID(newID),
+			AtMS:       now + 500,
+			NowMS:      now,
+			ItemID:     newID,
+			Payload:    []byte("new-pl"),
+		})
+
+		// 2. Replicated Claim targeting cold item-1 (fromCold pre-alloc + applyClaimLocked).
+		verifyHaltedApply("Claim", Mutation{
+			Op:             OpClaim,
+			Pointer:        ptr,
+			GroupID:        gid,
+			ItemIDHash:     coldHashes[1],
+			AtMS:           now + 20,
+			EnqueueLSN:     2,
+			LeaseToken:     1,
+			NowMS:          now + 1000,
+			LeaseExpiresAt: now + 6000,
+			ItemID:         coldIDs[1],
+			Payload:        []byte("pl-1"),
+		})
+
+		// 3. Replicated MutateItemByID (Delete) targeting cold item-2.
+		verifyHaltedApply("MutateItemByID", Mutation{
+			Op:                 OpMutateItemByID,
+			ItemIDHash:         coldHashes[2],
+			NowMS:              now + 1000,
+			MutateDelete:       true,
+			MutateUnleasedOnly: true,
+		})
+	})
+
+	// (b) failPutBatch, failMarkDeleted, and failRecordCommitted each record
+	// LastColdIdxError != nil (and Shard.BackgroundError != nil) AND block
+	// SpillAndCheckpoint / FlushAndCheckpoint BEFORE writing 0x13 checkpoint.
+	t.Run("FailPutBatch_BlocksCheckpoint", func(t *testing.T) {
+		env, fIdx := openFaultShard(t, 7202)
+		tbl := env.sh.Table()
+		ptr := makePtr(2, 0, 7202)
+		now := env.clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		// Establish an initial clean checkpoint.
+		for i := range 2 {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  []byte(fmt.Sprintf("fpb-init-%d", i)),
+				AtMS:    now + int64((i+1)*10),
+				Payload: []byte("init"),
+			}); err != nil {
+				t.Fatalf("Enqueue init %d: %v", i, err)
+			}
+		}
+		ckptBefore, err := env.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckptBefore == 0 {
+			t.Fatalf("initial FlushAndCheckpoint: lsn=%d err=%v", ckptBefore, err)
+		}
+
+		// Arm failPutBatch and enqueue an item that triggers a cold spill.
+		fIdx.failPutBatch.Store(true)
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr,
+			GroupID: gid,
+			ItemID:  []byte("fpb-fail"),
+			AtMS:    now + 100,
+			Payload: []byte("spill"),
+		}); err != nil {
+			t.Fatalf("Enqueue fpb-fail: %v", err)
+		}
+
+		if !errors.Is(tbl.LastColdIdxError(), errSimInjectedColdIdx) {
+			t.Fatalf("LastColdIdxError=%v, want %v", tbl.LastColdIdxError(), errSimInjectedColdIdx)
+		}
+		if !errors.Is(env.sh.BackgroundError(), errSimInjectedColdIdx) {
+			t.Fatalf("Shard.BackgroundError=%v, want %v", env.sh.BackgroundError(), errSimInjectedColdIdx)
+		}
+		if _, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().AppliedLSN); !errors.Is(err, errSimInjectedColdIdx) || wrote {
+			t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v, want wrote=false err=%v", wrote, err, errSimInjectedColdIdx)
+		}
+		if got := tbl.CheckpointLSN(); got != ckptBefore {
+			t.Fatalf("CheckpointLSN advanced despite failPutBatch: got %d, want %d", got, ckptBefore)
+		}
+		if ck, ok := env.cold.LatestCheckpoint(env.sh.vshard); !ok || ck.CheckpointLSN != ckptBefore {
+			t.Fatalf("0x13 checkpoint on disk advanced: ok=%v lsn=%d want %d", ok, ck.CheckpointLSN, ckptBefore)
+		}
+	})
+
+	t.Run("FailMarkDeleted_BlocksCheckpoint", func(t *testing.T) {
+		env, fIdx := openFaultShard(t, 7203)
+		tbl := env.sh.Table()
+		ptr := makePtr(3, 0, 7203)
+		now := env.clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		for i := range 3 {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  []byte(fmt.Sprintf("fmd-%d", i)),
+				AtMS:    now + int64((i+1)*10),
+				Payload: []byte("p"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+		ckptBefore, err := env.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckptBefore == 0 {
+			t.Fatalf("initial FlushAndCheckpoint: lsn=%d err=%v", ckptBefore, err)
+		}
+
+		// Drain the single hot item so the next ClaimBatch refills from cold
+		// and calls queuePendingIdxDeletesLocked -> MarkDeleted.
+		env.clk.Advance(time.Second)
+		c0, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1})
+		if err != nil || len(c0.Items) != 1 {
+			t.Fatalf("Claim hot: items=%d err=%v", len(c0.Items), err)
+		}
+		if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: c0.Items[0].ItemIDHash, LeaseToken: c0.Items[0].LeaseToken}); err != nil {
+			t.Fatalf("Ack hot: %v", err)
+		}
+
+		fIdx.failMarkDeleted.Store(true)
+		if _, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1}); err != nil {
+			t.Fatalf("Claim refill: %v", err)
+		}
+
+		if !errors.Is(tbl.LastColdIdxError(), errSimInjectedColdIdx) {
+			t.Fatalf("LastColdIdxError=%v, want %v", tbl.LastColdIdxError(), errSimInjectedColdIdx)
+		}
+		if !errors.Is(env.sh.BackgroundError(), errSimInjectedColdIdx) {
+			t.Fatalf("Shard.BackgroundError=%v, want %v", env.sh.BackgroundError(), errSimInjectedColdIdx)
+		}
+		if _, err := env.sh.FlushAndCheckpoint(ctx); !errors.Is(err, errSimInjectedColdIdx) {
+			t.Fatalf("FlushAndCheckpoint: got err=%v, want %v", err, errSimInjectedColdIdx)
+		}
+		if got := tbl.CheckpointLSN(); got != ckptBefore {
+			t.Fatalf("CheckpointLSN advanced despite failMarkDeleted: got %d, want %d", got, ckptBefore)
+		}
+	})
+
+	t.Run("FailRecordCommitted_BlocksCheckpoint", func(t *testing.T) {
+		env, fIdx := openFaultShard(t, 7204)
+		tbl := env.sh.Table()
+		ptr := makePtr(4, 0, 7204)
+		now := env.clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		for i := range 2 {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  []byte(fmt.Sprintf("frc-%d", i)),
+				AtMS:    now + int64((i+1)*10),
+				Payload: []byte("p"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+		ckptBefore, err := env.sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckptBefore == 0 {
+			t.Fatalf("initial FlushAndCheckpoint: lsn=%d err=%v", ckptBefore, err)
+		}
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr,
+			GroupID: gid,
+			ItemID:  []byte("frc-2"),
+			AtMS:    now + 50,
+			Payload: []byte("p"),
+		}); err != nil {
+			t.Fatalf("Enqueue frc-2: %v", err)
+		}
+
+		fIdx.failRecordCommitted.Store(true)
+		if _, err := env.sh.FlushAndCheckpoint(ctx); !errors.Is(err, errSimInjectedColdIdx) {
+			t.Fatalf("FlushAndCheckpoint: got err=%v, want %v", err, errSimInjectedColdIdx)
+		}
+		if !errors.Is(tbl.LastColdIdxError(), errSimInjectedColdIdx) {
+			t.Fatalf("LastColdIdxError=%v, want %v", tbl.LastColdIdxError(), errSimInjectedColdIdx)
+		}
+		if !errors.Is(env.sh.BackgroundError(), errSimInjectedColdIdx) {
+			t.Fatalf("Shard.BackgroundError=%v, want %v", env.sh.BackgroundError(), errSimInjectedColdIdx)
+		}
+		if got := tbl.CheckpointLSN(); got != ckptBefore {
+			t.Fatalf("CheckpointLSN advanced despite failRecordCommitted: got %d, want %d", got, ckptBefore)
+		}
+	})
+
+	// (c) failDeleteKeys retains the batch in tbl.pendingIdxDeletes
+	// (hasPendingIdxDeletes == true), records LastColdIdxError != nil, and once
+	// cleared, draining deletes the keys cleanly.
+	t.Run("FailDeleteKeys_RetainsPendingAndDrainsAfterClear", func(t *testing.T) {
+		env, fIdx := openFaultShard(t, 7205)
+		tbl := env.sh.Table()
+		ptr := makePtr(5, 0, 7205)
+		now := env.clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		var spilledHash ItemKey
+		for i := range 3 {
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  []byte(fmt.Sprintf("fdk-%d", i)),
+				AtMS:    now + int64((i+1)*10),
+				Payload: []byte("p"),
+			})
+			if err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+			if i == 1 {
+				spilledHash = resp.ItemIDHash
+			}
+		}
+		if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+			t.Fatalf("initial FlushAndCheckpoint: %v", err)
+		}
+
+		// Claim hot item-0 + refill cold item-1 (queues pendingIdxDeletes).
+		env.clk.Advance(time.Second)
+		c0, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1})
+		if err != nil || len(c0.Items) != 1 {
+			t.Fatalf("Claim 0: items=%d err=%v", len(c0.Items), err)
+		}
+		if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: c0.Items[0].ItemIDHash, LeaseToken: c0.Items[0].LeaseToken}); err != nil {
+			t.Fatalf("Ack 0: %v", err)
+		}
+		c1, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1})
+		if err != nil || len(c1.Items) != 1 || c1.Items[0].ItemIDHash != spilledHash {
+			t.Fatalf("Claim 1 (refilled): items=%+v err=%v", c1.Items, err)
+		}
+		if !tbl.hasPendingIdxDeletes.Load() {
+			t.Fatalf("expected hasPendingIdxDeletes == true after cold refill")
+		}
+
+		// Fail DeleteKeys during checkpoint post-commit drain.
+		fIdx.failDeleteKeys.Store(true)
+		if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+			t.Fatalf("FlushAndCheckpoint (step 4 DeleteKeys fails): %v", err)
+		}
+		if !errors.Is(tbl.LastColdIdxError(), errSimInjectedColdIdx) {
+			t.Fatalf("LastColdIdxError=%v, want %v", tbl.LastColdIdxError(), errSimInjectedColdIdx)
+		}
+		if !tbl.hasPendingIdxDeletes.Load() {
+			t.Fatalf("expected hasPendingIdxDeletes == true after failed DeleteKeys")
+		}
+		tbl.coldGateMu.Lock()
+		pendingLen := len(tbl.pendingIdxDeletes)
+		tbl.coldGateMu.Unlock()
+		if pendingLen == 0 {
+			t.Fatalf("expected tbl.pendingIdxDeletes to retain failed batch")
+		}
+
+		// Clear fault and drain pending deletes cleanly.
+		fIdx.failDeleteKeys.Store(false)
+		tbl.coldGateMu.Lock()
+		tbl.drainPendingIdxDeletesUpToLocked(math.MaxUint64)
+		remaining := len(tbl.pendingIdxDeletes)
+		tbl.coldGateMu.Unlock()
+		if remaining != 0 || tbl.hasPendingIdxDeletes.Load() {
+			t.Fatalf("pendingIdxDeletes not drained after clearing fault: remaining=%d hasPending=%v",
+				remaining, tbl.hasPendingIdxDeletes.Load())
+		}
+		// Verify the underlying MemColdIndex actually purged the records for spilledHash.
+		fIdx.mu.Lock()
+		_, stillPresent := fIdx.items[spilledHash]
+		fIdx.mu.Unlock()
+		if stillPresent {
+			t.Fatalf("expected MemColdIndex records for %x to be deleted after drain", spilledHash)
+		}
+	})
+}
+
+// ============================================================================
+// 3. TestSim_RefillArenaFullConcurrentCancelAndMutate
+// ============================================================================
+
+func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 9, 4, 0, 0, 0, 0, time.UTC))
+	coldFS := sim.NewSimFS(sim.NewRand(7301))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	rawCold, err := coldqueue.Open(coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 64 << 10,
+		MaxStagingBytes:       256 << 10,
+	})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	defer func() { _ = rawCold.Close() }()
+	cold := &simHookColdStore{ODirectFIFOWheelStore: rawCold}
+
+	coldIdx := NewMemColdIndex()
+	defer func() { _ = coldIdx.Close() }()
+
+	log := NewLocalLog()
+	log.AutoCommit = true
+	log.AutoPersist = true
+	// Tight 12 KiB arena = exactly 3 Class-0 (4 KiB) chunks.
+	tbl, err := NewTable(TableOptions{
+		VShard:        1,
+		Log:           log,
+		Clock:         clk,
+		Cold:          cold,
+		ColdIndex:     coldIdx,
+		MaxKHot:       1,
+		MinKHot:       1,
+		ArenaMaxBytes: 12 << 10,
+		PoisonOnFree:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	ptrP := perfTestPtr(9, 1, 1, 1, 1)
+	ptrQ1 := perfTestPtr(9, 1, 1, 1, 2)
+	ptrQ2 := perfTestPtr(9, 1, 1, 1, 3)
+	now := clk.NowMS()
+	gidP := makeGroupIDWithTS(now, 1)
+	gidQ := makeGroupIDWithTS(now, 2)
+
+	// Enqueue 10 items on ptrP (item-0 stays hot, items 1..9 spill to ColdFIFO).
+	const initialN = 10
+	itemHashes := make([]ItemKey, initialN)
+	for i := range initialN {
+		resp, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptrP,
+			GroupID: gidP,
+			ItemID:  []byte(fmt.Sprintf("ra-%02d", i)),
+			AtMS:    now + int64((i+1)*10),
+			Payload: []byte(fmt.Sprintf("pl-%02d", i)),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue ra-%02d: %v", i, err)
+		}
+		itemHashes[i] = resp.ItemIDHash
+	}
+	if tbl.Stats().ColdItemCount != initialN-1 {
+		t.Fatalf("expected %d cold items, got %d", initialN-1, tbl.Stats().ColdItemCount)
+	}
+
+	// Drain hot item-0 so ptrP HeadWindow is empty and arena has 0 allocated chunks.
+	clk.Advance(time.Second)
+	c0, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrP, MaxItems: 1})
+	if err != nil || len(c0.Items) != 1 || string(c0.Items[0].ItemID) != "ra-00" {
+		t.Fatalf("Claim ra-00: items=%+v err=%v", c0.Items, err)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: c0.Items[0].ItemIDHash, LeaseToken: c0.Items[0].LeaseToken}); err != nil {
+		t.Fatalf("Ack ra-00: %v", err)
+	}
+
+	// Fill 2 of 3 arena chunks with blockers on ptrQ1 and ptrQ2 so only 1 chunk
+	// (4 KiB) remains when refillPointerFromCold tries to insert 5 popped items.
+	q1Resp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer: ptrQ1,
+		GroupID: gidQ,
+		ItemID:  []byte("blocker-1"),
+		AtMS:    now + 2000,
+		Payload: []byte("blk1"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue blocker-1: %v", err)
+	}
+	q2Resp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer: ptrQ2,
+		GroupID: gidQ,
+		ItemID:  []byte("blocker-2"),
+		AtMS:    now + 2000,
+		Payload: []byte("blk2"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue blocker-2: %v", err)
+	}
+
+	// Record ra-03's original MutLSN before the concurrent mutate during re-append.
+	origEnt3, origFound3, err := coldIdx.GetItem(itemHashes[3], tbl.currentSpillEpoch.Load(), nil)
+	if err != nil || !origFound3 {
+		t.Fatalf("initial coldIdx.GetItem(ra-03): found=%v err=%v", origFound3, err)
+	}
+	mutatedAtMS3 := now + 1500 // stays within L0ImmediateHorizonMS (> ra-01 AtMS) so it spills cleanly
+
+	// Hook the arena-full LanePriority re-append inside refillPointerFromCold:
+	// while refillPointerFromCold holds coldGateMu right after AppendFIFO wrote
+	// [ra-02..ra-05] to LanePriority and BEFORE PutBatch / inTransitCold cleanup,
+	// run a synchronized goroutine that:
+	//   1. Cancels blocker-1 (freeing 1 arena chunk so MutateItemByID doesn't hit spillForArenaHeadroom),
+	//   2. Cancels ra-02 (in-transit item just re-appended to LanePriority),
+	//   3. Mutates ra-03 to mutatedAtMS3 (moves ra-03 out of inTransitCold with higher MutLSN).
+	var reappendHookFired atomic.Bool
+	var hookErrMu sync.Mutex
+	var hookErr error
+	cold.mu.Lock()
+	cold.onAfterAppendFIFO = func(_ int, lane coldqueue.LaneID, items []coldqueue.ColdItem) {
+		if lane != coldqueue.LanePriority {
+			return
+		}
+		if !reappendHookFired.CompareAndSwap(false, true) {
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := tbl.CancelItem(ctx, CancelItemReq{
+				Pointer:    ptrQ1,
+				ItemIDHash: q1Resp.ItemIDHash,
+				GroupID:    gidQ,
+			}); err != nil {
+				hookErrMu.Lock()
+				hookErr = fmt.Errorf("cancel blocker-1: %w", err)
+				hookErrMu.Unlock()
+				return
+			}
+			if err := tbl.CancelItem(ctx, CancelItemReq{
+				Pointer:    ptrP,
+				ItemIDHash: itemHashes[2],
+				GroupID:    gidP,
+			}); err != nil {
+				hookErrMu.Lock()
+				hookErr = fmt.Errorf("cancel ra-02: %w", err)
+				hookErrMu.Unlock()
+				return
+			}
+			if err := tbl.MutateItemByID(ctx, MutateItemByIDReq{
+				ItemIDHash:   itemHashes[3],
+				HasAtMS:      true,
+				NewAtMS:      mutatedAtMS3,
+				UnleasedOnly: true,
+			}); err != nil {
+				hookErrMu.Lock()
+				hookErr = fmt.Errorf("mutate ra-03: %w", err)
+				hookErrMu.Unlock()
+				return
+			}
+		}()
+		<-done
+	}
+	cold.mu.Unlock()
+
+	if err := tbl.refillPointerFromCold(ctx, ptrP, 5, 5); err != nil {
+		t.Fatalf("refillPointerFromCold: %v", err)
+	}
+	cold.mu.Lock()
+	cold.onAfterAppendFIFO = nil
+	cold.mu.Unlock()
+
+	if !reappendHookFired.Load() {
+		t.Fatalf("expected arena-full LanePriority re-append hook to fire")
+	}
+	hookErrMu.Lock()
+	hErr := hookErr
+	hookErrMu.Unlock()
+	if hErr != nil {
+		t.Fatalf("concurrent hook error: %v", hErr)
+	}
+
+	// Cancel blocker-2 and checkpoint/spill so mutated ra-03 spills into cold
+	// and ColdIndex (ra-01 stays hot because MaxKHot=1 and ra-01.AtMS < mutatedAtMS3).
+	if err := tbl.CancelItem(ctx, CancelItemReq{
+		Pointer:    ptrQ2,
+		ItemIDHash: q2Resp.ItemIDHash,
+		GroupID:    gidQ,
+	}); err != nil {
+		t.Fatalf("cancel blocker-2: %v", err)
+	}
+	if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint after concurrent mutate: wrote=%v err=%v", wrote, err)
+	}
+
+	// Verify mutated ra-03 remained visible in ColdIndex with UPDATED AtMS and
+	// MutLSN (NOT overwritten by the stale re-append copy!), and ra-02 is gone.
+	maxEpoch, aborted := tbl.coldIdxReadState()
+	idxEnt3, found3, err := coldIdx.GetItem(itemHashes[3], maxEpoch, aborted)
+	if err != nil || !found3 {
+		t.Fatalf("ColdIndex.GetItem(ra-03) after re-append+spill: found=%v err=%v", found3, err)
+	}
+	if idxEnt3.AtMS != mutatedAtMS3 || idxEnt3.MutLSN <= origEnt3.MutLSN {
+		t.Fatalf("ColdIndex entry for ra-03 overwritten with stale copy: got AtMS=%d MutLSN=%d, want AtMS=%d MutLSN>%d",
+			idxEnt3.AtMS, idxEnt3.MutLSN, mutatedAtMS3, origEnt3.MutLSN)
+	}
+	got3, err := tbl.GetItem(ctx, itemHashes[3])
+	if err != nil {
+		t.Fatalf("tbl.GetItem(ra-03): %v", err)
+	}
+	if got3.AtMS != mutatedAtMS3 || string(got3.Payload) != "pl-03" {
+		t.Fatalf("tbl.GetItem(ra-03) mismatch: AtMS=%d Payload=%q (want AtMS=%d Payload=pl-03)",
+			got3.AtMS, got3.Payload, mutatedAtMS3)
+	}
+	if _, err := tbl.GetItem(ctx, itemHashes[2]); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("canceled ra-02 still visible via GetItem: err=%v, want ErrNotFound", err)
+	}
+
+	// Phase 2: concurrent goroutines with deterministic buggify running
+	// ClaimBatch/refill, CancelItem, and MutateItemByID under tight arena.
+	cleanupBuggify := sim.EnableBuggify(7302)
+	defer cleanupBuggify()
+
+	mutatedAtMS5 := now + 1800
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = tbl.CancelItem(ctx, CancelItemReq{
+			Pointer:    ptrP,
+			ItemIDHash: itemHashes[4],
+			GroupID:    gidP,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = tbl.MutateItemByID(ctx, MutateItemByIDReq{
+			ItemIDHash:   itemHashes[5],
+			HasAtMS:      true,
+			NewAtMS:      mutatedAtMS5,
+			UnleasedOnly: true,
+		})
+	}()
+	_ = tbl.refillPointerFromCold(ctx, ptrP, 4, 4)
+	wg.Wait()
+	cleanupBuggify()
+
+	// Advance clock past all AtMS, drain ALL remaining items, and run MaintainCold.
+	clk.Advance(10 * time.Second)
+	claimed := make(map[string]ClaimedItem)
+	for iter := 0; iter < 500; iter++ {
+		resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrP, MaxItems: 4, ClientID: "w-drain"})
+		if err != nil {
+			t.Fatalf("ClaimBatch drain: %v", err)
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		for _, it := range resp.Items {
+			id := string(it.ItemID)
+			if _, dup := claimed[id]; dup {
+				t.Fatalf("item %s claimed more than once!", id)
+			}
+			claimed[id] = it
+			if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+				t.Fatalf("AckLease(%s): %v", id, err)
+			}
+		}
+	}
+	if _, err := tbl.MaintainCold(ctx, clk.NowMS(), 0, 0); err != nil {
+		t.Fatalf("MaintainCold final: %v", err)
+	}
+
+	// Exact item conservation: ra-00 acked earlier, ra-02 and ra-04 canceled;
+	// ra-01, ra-03, ra-05..ra-09 MUST all be claimed exactly once, with ra-03
+	// carrying its updated AtMS.
+	canceledSet := map[int]bool{0: true, 2: true, 4: true}
+	for i := range initialN {
+		id := fmt.Sprintf("ra-%02d", i)
+		it, got := claimed[id]
+		if canceledSet[i] {
+			if got {
+				t.Fatalf("canceled/acked item %s was resurrected!", id)
+			}
+			continue
+		}
+		if !got {
+			t.Fatalf("live item %s was lost!", id)
+		}
+		if i == 3 && it.AtMS != mutatedAtMS3 {
+			t.Fatalf("ra-03 claimed with stale AtMS=%d, want %d", it.AtMS, mutatedAtMS3)
+		}
+		if i == 5 && it.AtMS != mutatedAtMS5 {
+			t.Fatalf("ra-05 claimed with stale AtMS=%d, want %d", it.AtMS, mutatedAtMS5)
+		}
+	}
+
+	st := tbl.Stats()
+	if st.ColdItemCount != 0 || st.BacklogSize != 0 || st.InProgCount != 0 || st.AllocatedHotChunks != 0 {
+		t.Fatalf("non-zero Table stats at quiescence: %+v", st)
+	}
+	if cst := rawCold.Stats(); cst.LiveItems != 0 {
+		t.Fatalf("expected cold.Stats().LiveItems == 0 at quiescence, got %d", cst.LiveItems)
+	}
+}
+
+// ============================================================================
+// 4. TestSim_StormPromotePartialAppendFIFOFailureNoResurrection
+// ============================================================================
+
+func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
+	runStormCase := func(t *testing.T, seed uint64, singlePointerPrioNorm bool) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 9, 5, 0, 0, 0, 0, time.UTC))
+		coldFS := sim.NewSimFS(sim.NewRand(seed))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+		rawCold, err := coldqueue.Open(coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+			StormThresholdBytes:   4 << 10, // low threshold so L1 wheel bucket triggers stormMode
+		})
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		defer func() { _ = rawCold.Close() }()
+		cold := &simHookColdStore{ODirectFIFOWheelStore: rawCold}
+
+		coldIdx := NewMemColdIndex()
+		defer func() { _ = coldIdx.Close() }()
+
+		log := NewLocalLog()
+		log.AutoCommit = true
+		log.AutoPersist = true
+		tbl, err := NewTable(TableOptions{
+			VShard:    1,
+			Log:       log,
+			Clock:     clk,
+			Cold:      cold,
+			ColdIndex: coldIdx,
+			MaxKHot:   2,
+			MinKHot:   2,
+		})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		defer func() { _ = tbl.Close() }()
+		log.BindTable(tbl)
+
+		ptrA := perfTestPtr(10, 1, 1, 1, 1)
+		ptrB := perfTestPtr(10, 1, 1, 1, 2)
+		now := clk.NowMS()
+		gidA := makeGroupIDWithTS(now, 1)
+		gidB := makeGroupIDWithTS(now, 2)
+		payload := bytes.Repeat([]byte("s"), 512)
+
+		expected := make(map[string]struct{})
+		var activePtrs []PointerKey
+
+		if singlePointerPrioNorm {
+			activePtrs = []PointerKey{ptrA}
+			// Seed 3 immediate items on ptrA so 1 spills to ColdFIFO at AtMS = now + 2_000,
+			// setting coldFloorMS = now + 2_000; then claim & ack the 2 hot items so
+			// HeadWindow is empty (HotItemCount == 0) before storm PromoteDue.
+			// Actually, to route wheel items around coldFloorMS, use coldFloorMS = now + 125_000:
+			// spill 3 items with AtMS in [now+10, now+20, now+125_000]? No, AtMS > now+5s goes to L0.
+			// Instead, seed 3 immediate items with AtMS = now+4000, now+4500, now+4900,
+			// spill the tail (now+4900 -> coldFloorMS = now+4900), drain the 2 hot items,
+			// then place wheel items with AtMS < now+4900? Wheel items require AtMS > now+60s at enqueue!
+			// So enqueue 3 immediate items AFTER advancing clock to now+125s? Better:
+			// Enqueue 12 far-future wheel items FIRST at now+125s and now+126s, advance clock to
+			// now+124s? No, simpler: enqueue 3 immediate items at now+125_000 after advancing clock
+			// isn't needed — just enqueue 12 wheel items at now+240_000 (L1) and 3 items at
+			// now+242_000 after advancing clock to now+241_000! Wait: if clock is at now+241_000,
+			// bucket now+240_000 is already due and waits for PromoteDue!
+			// Let's do that cleanly:
+			// 1. At t=now: enqueue 12 far-future items in L1 bucket (now+240_000):
+			//    6 items at now+240_000+i*10 (will be < coldFloorMS -> LanePriority),
+			//    6 items at now+245_000+i*10 (will be >= coldFloorMS -> LaneNormal).
+			for i := range 6 {
+				id := fmt.Sprintf("sp-prio-%02d", i)
+				expected[id] = struct{}{}
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptrA,
+					GroupID: gidA,
+					ItemID:  []byte(id),
+					AtMS:    now + 240_000 + int64(i)*10,
+					Payload: payload,
+				}); err != nil {
+					t.Fatalf("Enqueue %s: %v", id, err)
+				}
+			}
+			for i := range 6 {
+				id := fmt.Sprintf("sp-norm-%02d", i)
+				expected[id] = struct{}{}
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptrA,
+					GroupID: gidA,
+					ItemID:  []byte(id),
+					AtMS:    now + 245_000 + int64(i)*10,
+					Payload: payload,
+				}); err != nil {
+					t.Fatalf("Enqueue %s: %v", id, err)
+				}
+			}
+			if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
+				t.Fatalf("SpillAndCheckpoint wheel items: wrote=%v err=%v", wrote, err)
+			}
+
+			// 2. Advance clock to now+242_000 (between prio and norm items!) and seed
+			//    3 immediate items at now+242_000, +242_100, +242_500 so +242_500 spills
+			//    into ColdFIFO (setting coldFloorMS = now+242_500), then drain the 2 hot items.
+			clk.Advance(242 * time.Second)
+			for i, off := range []int64{0, 100, 500} {
+				id := fmt.Sprintf("sp-seed-%d", i)
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptrA,
+					GroupID: gidA,
+					ItemID:  []byte(id),
+					AtMS:    now + 242_000 + off,
+					Payload: []byte("seed"),
+				}); err != nil {
+					t.Fatalf("Enqueue %s: %v", id, err)
+				}
+				if i == 2 {
+					expected[id] = struct{}{} // spilled to ColdFIFO, stays live
+				}
+			}
+			clk.Advance(300 * time.Millisecond)
+			for range 2 {
+				c, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrA, MaxItems: 1})
+				if err != nil || len(c.Items) != 1 {
+					t.Fatalf("Claim seed hot: items=%d err=%v", len(c.Items), err)
+				}
+				if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: c.Items[0].ItemIDHash, LeaseToken: c.Items[0].LeaseToken}); err != nil {
+					t.Fatalf("Ack seed hot: %v", err)
+				}
+			}
+			clk.Advance(5 * time.Second) // past all wheel AtMS (now+245_050)
+		} else {
+			activePtrs = []PointerKey{ptrA, ptrB}
+			for i := range 12 {
+				idA := fmt.Sprintf("mp-A-%02d", i)
+				idB := fmt.Sprintf("mp-B-%02d", i)
+				expected[idA] = struct{}{}
+				expected[idB] = struct{}{}
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptrA,
+					GroupID: gidA,
+					ItemID:  []byte(idA),
+					AtMS:    now + 120_000 + int64(i)*10,
+					Payload: payload,
+				}); err != nil {
+					t.Fatalf("Enqueue %s: %v", idA, err)
+				}
+				if _, err := tbl.Enqueue(ctx, EnqueueReq{
+					Pointer: ptrB,
+					GroupID: gidB,
+					ItemID:  []byte(idB),
+					AtMS:    now + 120_000 + int64(i)*10,
+					Payload: payload,
+				}); err != nil {
+					t.Fatalf("Enqueue %s: %v", idB, err)
+				}
+			}
+			if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
+				t.Fatalf("SpillAndCheckpoint wheel items: wrote=%v err=%v", wrote, err)
+			}
+			clk.Advance(3 * time.Minute)
+		}
+
+		if st := tbl.Stats(); st.HotItemCount != 0 {
+			t.Fatalf("precondition failed: expected HotItemCount==0 before PromoteDue, got %d", st.HotItemCount)
+		}
+
+		// Arm deterministic fault: allow the 1st AppendFIFO call (ptrA or LanePriority)
+		// to succeed, then fail the 2nd AppendFIFO call (ptrB or LaneNormal)!
+		cold.appendCalls.Store(0)
+		var sawFirstSuccess, sawSecondFail atomic.Bool
+		cold.mu.Lock()
+		cold.onBeforeAppendFIFO = func(call int, lane coldqueue.LaneID, _ []coldqueue.ColdItem) error {
+			if call == 1 {
+				sawFirstSuccess.Store(true)
+				return nil
+			}
+			if call == 2 {
+				if singlePointerPrioNorm && lane != coldqueue.LaneNormal {
+					t.Errorf("expected 2nd AppendFIFO call to be LaneNormal, got lane=%d", lane)
+				}
+				sawSecondFail.Store(true)
+				return errSimInjectedAppendFIFO
+			}
+			return nil
+		}
+		cold.mu.Unlock()
+
+		_, promoteErr := tbl.PromoteDue(ctx, clk.NowMS())
+		if !errors.Is(promoteErr, errSimInjectedAppendFIFO) {
+			t.Fatalf("PromoteDue: got err=%v, want %v", promoteErr, errSimInjectedAppendFIFO)
+		}
+		if !sawFirstSuccess.Load() || !sawSecondFail.Load() {
+			t.Fatalf("expected partial AppendFIFO failure (call1=%v call2=%v)", sawFirstSuccess.Load(), sawSecondFail.Load())
+		}
+
+		// CRITICAL INVARIANT: ZERO items entered HeadWindow before Phase 2,
+		// and ZERO arena handles were leaked!
+		if st := tbl.Stats(); st.HotItemCount != 0 || st.AllocatedHotChunks != 0 {
+			t.Fatalf("partial AppendFIFO failure leaked items into HeadWindow/Arena: hot=%d chunks=%d",
+				st.HotItemCount, st.AllocatedHotChunks)
+		}
+
+		// Clear fault and retry PromoteDue.
+		cold.mu.Lock()
+		cold.onBeforeAppendFIFO = nil
+		cold.mu.Unlock()
+		if _, err := tbl.PromoteDue(ctx, clk.NowMS()); err != nil {
+			t.Fatalf("retry PromoteDue: %v", err)
+		}
+
+		// Drain 100% of items across active pointers: ZERO duplicates, ZERO losses.
+		got := make(map[string]int, len(expected))
+		for _, ptr := range activePtrs {
+			for {
+				resp, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 16, ClientID: "w-storm"})
+				if err != nil {
+					t.Fatalf("ClaimBatch: %v", err)
+				}
+				if len(resp.Items) == 0 {
+					break
+				}
+				for _, it := range resp.Items {
+					id := string(it.ItemID)
+					got[id]++
+					if got[id] > 1 {
+						t.Fatalf("duplicate claim of item %s after storm retry!", id)
+					}
+					if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}); err != nil {
+						t.Fatalf("AckLease(%s): %v", id, err)
+					}
+				}
+			}
+		}
+
+		if len(got) != len(expected) {
+			t.Fatalf("drained %d items, want %d", len(got), len(expected))
+		}
+		for id := range expected {
+			if got[id] != 1 {
+				t.Fatalf("item %s claimed %d times, want 1", id, got[id])
+			}
+		}
+		if st := tbl.Stats(); st.BacklogSize != 0 || st.ColdItemCount != 0 || st.HotItemCount != 0 || st.InProgCount != 0 {
+			t.Fatalf("non-zero post-drain stats: %+v", st)
+		}
+		if cst := rawCold.Stats(); cst.LiveItems != 0 {
+			t.Fatalf("expected cold.Stats().LiveItems == 0, got %d", cst.LiveItems)
+		}
+	}
+
+	t.Run("MultiPointer_SecondAppendFails", func(t *testing.T) {
+		runStormCase(t, 7401, false)
+	})
+	t.Run("SinglePointer_PrioSucceedsNormalFails", func(t *testing.T) {
+		runStormCase(t, 7402, true)
+	})
+}
+
+// ============================================================================
+// 5. TestSim_ClusterSnapshotPinAndWipeAdvanceCommitSafety
+// ============================================================================
+
+func TestSim_ClusterSnapshotPinAndWipeAdvanceCommitSafety(t *testing.T) {
+	ctx := context.Background()
+
+	openClusterShard := func(t *testing.T, seed uint64, idxDir string) (*Shard, *simHookColdStore, *PebbleColdIndex, *sim.SimClock) {
+		t.Helper()
+		clk := sim.NewSimClock(time.Date(2026, 9, 6, 0, 0, 0, 0, time.UTC))
+		walFS := sim.NewSimFS(sim.NewRand(seed*17 + 1))
+		coldFS := sim.NewSimFS(sim.NewRand(seed*31 + 3))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		rawCold, err := coldqueue.Open(coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		hookCold := &simHookColdStore{ODirectFIFOWheelStore: rawCold}
+
+		coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           idxDir,
+			FS:            vfs.NewMem(),
+			MemTableBytes: 2 << 20,
+		})
+		if err != nil {
+			_ = rawCold.Close()
+			_ = w.Close()
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:     15,
+			VShard:      15,
+			WAL:         w,
+			Cold:        hookCold,
+			ColdIndex:   coldIdx,
+			Clock:       clk,
+			MaxKHot:     2,
+			MinKHot:     1,
+			AutoPersist: true,
+		})
+		if err != nil {
+			_ = coldIdx.Close()
+			_ = rawCold.Close()
+			_ = w.Close()
+			t.Fatalf("OpenShard: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = sh.Close()
+			_ = coldIdx.Close()
+			_ = rawCold.Close()
+			_ = w.Close()
+		})
+		return sh, hookCold, coldIdx, clk
+	}
+
+	// (a) Concurrent live maybeSpillPointer spills during Shard.PinSnapshotWithHandle
+	// MUST serialize via Table.coldGateMu so PinSnapshotWithHandle never flushes an
+	// unserialized post-checkpoint staging slab or hits ErrSnapshotTooNew.
+	t.Run("PinSnapshotSerializesWithLiveMaybeSpillPointer", func(t *testing.T) {
+		sh, hookCold, _, clk := openClusterShard(t, 7501, "/sim-snap-pin-idx")
+		tbl := sh.Table()
+		ptr := makePtr(1, 0, 7501)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		for i := range 10 {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  []byte(fmt.Sprintf("pin-init-%02d", i)),
+				AtMS:    now + int64((i+1)*10),
+				Payload: []byte("init"),
+			}); err != nil {
+				t.Fatalf("Enqueue init %d: %v", i, err)
+			}
+		}
+		ckptLSN, err := sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckptLSN == 0 {
+			t.Fatalf("FlushAndCheckpoint: lsn=%d err=%v", ckptLSN, err)
+		}
+
+		// Deterministic interleaving: right inside cold.PinSnapshotWithHandle
+		// (AFTER Shard.PinSnapshotWithHandle validated MaxPersistedLSN <= ckptLSN
+		// and BEFORE cold.PinSnapshotWithHandle flushes staging slabs), spawn a
+		// goroutine that enqueues 5 new items (LSN > ckptLSN) and invokes
+		// maybeSpillPointer. Because Shard.PinSnapshotWithHandle holds
+		// tbl.coldGateMu, maybeSpillPointer MUST NOT sneak a staging slab into
+		// cold and raise MaxPersistedLSN past ckptLSN.
+		var hookFired atomic.Bool
+		var enqErrMu sync.Mutex
+		var enqErr error
+		hookCold.mu.Lock()
+		hookCold.onBeforePinSnapshot = func(_ uint64) {
+			if !hookFired.CompareAndSwap(false, true) {
+				return
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for i := range 5 {
+					if _, err := tbl.Enqueue(ctx, EnqueueReq{
+						Pointer: ptr,
+						GroupID: gid,
+						ItemID:  []byte(fmt.Sprintf("pin-race-%02d", i)),
+						AtMS:    now + 500 + int64(i)*10,
+						Payload: []byte("race"),
+					}); err != nil {
+						enqErrMu.Lock()
+						enqErr = err
+						enqErrMu.Unlock()
+						return
+					}
+					tbl.maybeSpillPointer(ptr)
+				}
+			}()
+			<-done
+		}
+		hookCold.mu.Unlock()
+
+		_, actualLSN, files, unpin, err := sh.PinSnapshotWithHandle(ckptLSN)
+		hookCold.mu.Lock()
+		hookCold.onBeforePinSnapshot = nil
+		hookCold.mu.Unlock()
+		if err != nil {
+			t.Fatalf("PinSnapshotWithHandle(%d) failed under concurrent maybeSpillPointer: %v", ckptLSN, err)
+		}
+		defer unpin()
+		if !hookFired.Load() {
+			t.Fatalf("expected onBeforePinSnapshot hook to fire")
+		}
+		enqErrMu.Lock()
+		rErr := enqErr
+		enqErrMu.Unlock()
+		if rErr != nil {
+			t.Fatalf("concurrent Enqueue during PinSnapshotWithHandle failed: %v", rErr)
+		}
+		if actualLSN != ckptLSN || len(files) == 0 {
+			t.Fatalf("unexpected pin result: actualLSN=%d (want %d) files=%d", actualLSN, ckptLSN, len(files))
+		}
+		if coldMax := hookCold.MaxPersistedLSN(); coldMax > ckptLSN {
+			t.Fatalf("unserialized staging slab raised cold.MaxPersistedLSN=%d > ckptLSN=%d", coldMax, ckptLSN)
+		}
+
+		// A second PinSnapshotWithHandle(ckptLSN) MUST still succeed cleanly
+		// (zero ErrSnapshotTooNew).
+		_, actualLSN2, _, unpin2, err := sh.PinSnapshotWithHandle(ckptLSN)
+		if err != nil {
+			t.Fatalf("second PinSnapshotWithHandle(%d) hit error: %v", ckptLSN, err)
+		}
+		unpin2()
+		if actualLSN2 != ckptLSN {
+			t.Fatalf("second PinSnapshotWithHandle actualLSN=%d, want %d", actualLSN2, ckptLSN)
+		}
+
+		// Concurrent loop: repeatedly race maybeSpillPointer (on items <= ckptLSN)
+		// against PinSnapshotWithHandle across 20 rounds.
+		ckptLSN2, err := sh.FlushAndCheckpoint(ctx)
+		if err != nil || ckptLSN2 <= ckptLSN {
+			t.Fatalf("second FlushAndCheckpoint: lsn=%d err=%v", ckptLSN2, err)
+		}
+		stopCh := make(chan struct{})
+		var spillWG sync.WaitGroup
+		spillWG.Add(1)
+		go func() {
+			defer spillWG.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					tbl.maybeSpillPointer(ptr)
+				}
+			}
+		}()
+		for i := range 20 {
+			_, gotLSN, _, u, pErr := sh.PinSnapshotWithHandle(ckptLSN2)
+			if pErr != nil {
+				close(stopCh)
+				spillWG.Wait()
+				t.Fatalf("concurrent PinSnapshotWithHandle iter %d: %v", i, pErr)
+			}
+			u()
+			if gotLSN != ckptLSN2 {
+				close(stopCh)
+				spillWG.Wait()
+				t.Fatalf("concurrent PinSnapshotWithHandle iter %d: gotLSN=%d want %d", i, gotLSN, ckptLSN2)
+			}
+		}
+		close(stopCh)
+		spillWG.Wait()
+	})
+
+	// (b) WipeForInstall + delayed Raft heartbeat AdvanceCommit(100) MUST NOT
+	// clobber committedLSN back to 100 while needsCatchup/installing is set.
+	t.Run("WipeForInstall_AdvanceCommitDoesNotClobberCommittedLSN", func(t *testing.T) {
+		sh, _, _, clk := openClusterShard(t, 7502, "/sim-wipe-adv-idx")
+		tbl := sh.Table()
+		ptr := makePtr(2, 0, 7502)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 2)
+
+		for i := range 5 {
+			if _, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  []byte(fmt.Sprintf("wipe-%d", i)),
+				AtMS:    now + int64((i+1)*10),
+				Payload: []byte("p"),
+			}); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
+			}
+		}
+		if sh.CommittedLSN() < 5 {
+			t.Fatalf("expected CommittedLSN >= 5 before wipe, got %d", sh.CommittedLSN())
+		}
+
+		// Race delayed Raft heartbeats calling AdvanceCommit(100..) concurrently
+		// with WipeForInstall and right after WipeForInstall.
+		stopCh := make(chan struct{})
+		var advWG sync.WaitGroup
+		advWG.Add(1)
+		go func() {
+			defer advWG.Done()
+			for i := uint64(0); ; i++ {
+				select {
+				case <-stopCh:
+					return
+				default:
+					sh.AdvanceCommit(100 + (i % 50))
+				}
+			}
+		}()
+
+		if err := sh.WipeForInstall(); err != nil {
+			close(stopCh)
+			advWG.Wait()
+			t.Fatalf("WipeForInstall: %v", err)
+		}
+
+		// Explicitly invoke delayed heartbeat AdvanceCommit(100) while both
+		// needsCatchup and installing are true.
+		sh.AdvanceCommit(100)
+		close(stopCh)
+		advWG.Wait()
+
+		if !sh.NeedsCatchup() {
+			t.Fatalf("expected NeedsCatchup() == true after WipeForInstall")
+		}
+		if got := sh.CommittedLSN(); got != 0 {
+			t.Fatalf("AdvanceCommit clobbered CommittedLSN during install: got %d, want 0", got)
+		}
+		if got := sh.Table().Stats().AppliedLSN; got != 0 {
+			t.Fatalf("AdvanceCommit advanced Table.AppliedLSN during install: got %d, want 0", got)
+		}
+
+		// Even after AbortSnapshotInstall clears installing (while NeedsCatchup
+		// remains latched), delayed AdvanceCommit MUST STILL be ignored.
+		if err := sh.AbortSnapshotInstall(); err != nil {
+			t.Fatalf("AbortSnapshotInstall: %v", err)
+		}
+		sh.AdvanceCommit(200)
+		if got := sh.CommittedLSN(); got != 0 {
+			t.Fatalf("AdvanceCommit clobbered CommittedLSN while NeedsCatchup latched: got %d, want 0", got)
+		}
+	})
+}

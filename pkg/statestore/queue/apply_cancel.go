@@ -1,6 +1,8 @@
 package queue
 
 import (
+	"errors"
+
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 )
 
@@ -64,7 +66,12 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 	//    (single-accounting-point invariant: cold pops/scrubs account for them).
 	if t.coldItemCount.Load() > 0 && t.coldIdx != nil {
 		maxValid, aborted := t.coldIdxReadState()
-		if ents, err := t.coldIdx.ItemsByGroup(m.GroupID, maxValid, aborted); err == nil && len(ents) > 0 {
+		ents, err := t.coldIdx.ItemsByGroup(m.GroupID, maxValid, aborted)
+		if err != nil {
+			if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
+				t.recordColdIdxErr(err)
+			}
+		} else if len(ents) > 0 {
 			seenPtrs := make(map[coldqueue.PointerHash]struct{})
 			for i := range ents {
 				ph := ents[i].PointerHash
@@ -134,7 +141,12 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 		hasPtr := ptr != zeroPtr
 		if !hasPtr && t.coldIdx != nil {
 			maxValid, aborted := t.coldIdxReadState()
-			if ent, ok, err := t.coldIdx.GetItem(m.ItemIDHash, maxValid, aborted); err == nil && ok {
+			ent, ok, err := t.coldIdx.GetItem(m.ItemIDHash, maxValid, aborted)
+			if err != nil {
+				if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
+					t.recordColdIdxErr(err)
+				}
+			} else if ok {
 				if p, pok := t.ptrReg.Lookup(ent.PointerHash); pok {
 					ptr = p
 					hasPtr = true
@@ -336,6 +348,29 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 	}
 	t.trackerMu.Unlock()
 
+	// Scan inProg ONCE for the entire GroupScope instead of O(|ptrs| * |inProg|).
+	matchedIP := t.inProg.RemoveMatching(func(ip *InProgEntry) bool {
+		if ip.Pointer.Scope.L4 != m.GroupScope || ip.EnqueueLSN > lsn {
+			return false
+		}
+		ts := coldqueue.GroupTimestampMS(ip.GroupID)
+		return ts >= m.StartMS && ts <= m.EndMS
+	})
+	var ipByPtr map[PointerKey][]*InProgEntry
+	if len(matchedIP) > 0 {
+		ipByPtr = make(map[PointerKey][]*InProgEntry)
+		t.trackerMu.Lock()
+		for _, ip := range matchedIP {
+			t.tracker.RemoveItem(ip.ItemIDHash)
+		}
+		t.trackerMu.Unlock()
+		for _, ip := range matchedIP {
+			_ = t.arena.Free(ip.ArenaHandle)
+			t.releaseInProgCountsLocked(ip)
+			ipByPtr[ip.Pointer] = append(ipByPtr[ip.Pointer], ip)
+		}
+	}
+
 	// 2. Visit each matching pointer locking ONE QueueStripe at a time.
 	for _, ptr := range ptrs {
 		var events []ReadyEvent
@@ -344,6 +379,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		ps := st.ptrs[ptr]
 		if ps == nil {
 			st.mu.Unlock()
+			delete(ipByPtr, ptr)
 			continue
 		}
 		oldDepth := ps.backlog()
@@ -390,22 +426,13 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 			t.trackerMu.Unlock()
 		}
 
-		// Atomically remove matching InProg entries for this pointer under a
-		// single QueueInProg lock without ever removing unrelated live leases.
-		ipList := t.inProg.RemoveMatching(func(ip *InProgEntry) bool {
-			if ip.Pointer != ptr || ip.EnqueueLSN > lsn {
-				return false
+		// Release per-pointer in-progress counts for leases removed in the
+		// single-pass inProg scan above.
+		if ipList := ipByPtr[ptr]; len(ipList) > 0 {
+			for _, ip := range ipList {
+				ps.releaseInProgLocked(ip)
 			}
-			ts := coldqueue.GroupTimestampMS(ip.GroupID)
-			return ts >= m.StartMS && ts <= m.EndMS
-		})
-		for _, ip := range ipList {
-			_ = t.arena.Free(ip.ArenaHandle)
-			ps.releaseInProgLocked(ip)
-			t.releaseInProgCountsLocked(ip)
-			t.trackerMu.Lock()
-			t.tracker.RemoveItem(ip.ItemIDHash)
-			t.trackerMu.Unlock()
+			delete(ipByPtr, ptr)
 		}
 
 		// Reconcile popped (!FromSpill) inTransitCold count for this pointer.
@@ -430,6 +457,23 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		st.mu.Unlock()
 
 		t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+		t.emitEvents(events)
+	}
+
+	// Defensive cleanup for any matched in-progress lease whose pointer was not
+	// returned by ptrReg.PointersByGroupScope.
+	for ptr, ipList := range ipByPtr {
+		var events []ReadyEvent
+		st := t.stripeOf(ptr)
+		st.mu.Lock()
+		if ps := st.ptrs[ptr]; ps != nil {
+			for _, ip := range ipList {
+				ps.releaseInProgLocked(ip)
+			}
+			t.updatePointerReadinessLocked(ps, &events)
+			t.maybePrunePointerLocked(st, ps)
+		}
+		st.mu.Unlock()
 		t.emitEvents(events)
 	}
 

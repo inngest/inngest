@@ -123,6 +123,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		NextLeaseToken:        t.nextLeaseToken.Load(),
 		ColdIdxCommittedEpoch: cutEpoch,
 		ColdIdxAbortedEpochs:  append([]EpochRange(nil), abortedEpochs...),
+		UnscrubbedDropLSN:     t.unscrubbedDropLSN.Load(),
 		SeenMaxSec:            seenMaxSec,
 		SeenEntries:           seenEntries,
 	}
@@ -157,6 +158,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	type deadColdPtr struct {
 		stripeIdx int
 		ptrHash   coldqueue.PointerHash
+		dirtyGen  uint64
 	}
 	var deadColdPtrs []deadColdPtr
 
@@ -212,7 +214,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		}
 		for ptrHash := range st.coldDirtyPtrs {
 			if _, hasLive := liveColdPtrs[ptrHash]; !hasLive {
-				deadColdPtrs = append(deadColdPtrs, deadColdPtr{stripeIdx: i, ptrHash: ptrHash})
+				deadColdPtrs = append(deadColdPtrs, deadColdPtr{stripeIdx: i, ptrHash: ptrHash, dirtyGen: st.coldDirtyGen})
 			}
 		}
 		st.mu.Unlock()
@@ -325,12 +327,21 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	if t.cold != nil && len(deadColdPtrs) > 0 {
 		for _, dp := range deadColdPtrs {
 			if _, err := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64); err == nil {
+				t.raiseUnscrubbedDropLSN(max(uint64(1), applied))
 				st := &t.stripes[dp.stripeIdx]
 				st.mu.Lock()
-				delete(st.coldDirtyPtrs, dp.ptrHash)
+				if st.coldDirtyGen == dp.dirtyGen {
+					delete(st.coldDirtyPtrs, dp.ptrHash)
+				}
 				st.mu.Unlock()
 			}
 		}
+		if curDrop := t.unscrubbedDropLSN.Load(); curDrop > snap.UnscrubbedDropLSN {
+			snap.UnscrubbedDropLSN = curDrop
+		}
+	}
+	if err := t.LastColdIdxError(); err != nil {
+		return coldqueue.CheckpointData{}, false, err
 	}
 	if t.cold != nil && applied > 0 {
 		if err := t.cold.FlushUpTo(ctx, t.vshard, applied); err != nil {
@@ -338,7 +349,10 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		}
 	}
 	if t.coldIdx != nil {
-		_ = t.coldIdx.RecordCommittedEpoch(cutEpoch)
+		if err := t.coldIdx.RecordCommittedEpoch(cutEpoch); err != nil {
+			t.recordColdIdxErr(err)
+			return coldqueue.CheckpointData{}, false, err
+		}
 		if err := t.coldIdx.Flush(ctx); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
@@ -444,6 +458,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		r = next
 	}
 	t.lastApplyErr.Store(nil)
+	t.lastColdIdxErr.Store(nil)
+	t.hasEverSpilled.Store(false)
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
 	t.pendingIdxDeletes = nil
@@ -582,6 +598,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		return err
 	}
 	t.reconcileColdIndexOnOpenLocked(snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
+	t.unscrubbedDropLSN.Store(snap.UnscrubbedDropLSN)
+	if snap.UnscrubbedDropLSN > 0 {
+		t.hasEverSpilled.Store(true)
+	}
 
 	// 4. Restore pointer metadata (using pure in-memory ColdQueueStore FIFO
 	//    summaries when available to reconcile unconsumed cold counts & bounds).
@@ -639,6 +659,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			st.markColdDirtyLocked(pm.Pointer.PointerHash())
 			t.coldItemCount.Add(ps.coldCount)
 			t.backlogSize.Add(ps.coldCount)
+			t.hasEverSpilled.Store(true)
 		}
 		st.mu.Unlock()
 	}

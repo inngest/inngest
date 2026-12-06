@@ -266,6 +266,18 @@ type WheelFastForwardEntry struct {
 	BucketTimeSec int64
 }
 
+// WheelPopOffset persists the consumed progress of a live disk timing-wheel
+// segment (0x12 dedicated bucket or 0x11 shared-slab slot) so recovery does
+// not resurrect already promoted or trimmed wheel items.
+type WheelPopOffset struct {
+	Level         uint8
+	BucketTimeSec int64
+	BlockID       uint32
+	BlockEpoch    uint64
+	SlotIdx       uint16
+	ConsumedIdx   uint32
+}
+
 // RetiredSlotEntry records a mid-chain retired 0x11 shared-slab slot inside a
 // still-live shared block so recovery never resurrects canceled/dropped slots
 // above a live earlier SeqNum.
@@ -301,6 +313,7 @@ type CheckpointData struct {
 	PersistedCommitLSN uint64
 	PopOffsets         []PopOffsetEntry
 	WheelFastForwards  []WheelFastForwardEntry
+	WheelPopOffsets    []WheelPopOffset
 	RetiredSlots       []RetiredSlotEntry
 	LiveBlockCuts      []LiveBlockCut
 	Payload            []byte

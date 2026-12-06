@@ -2970,6 +2970,22 @@ func (s *ODirectFIFOWheelStore) unlinkSegLocked(seg *coldSegRef) {
 	s.maybePruneWheelBucketLocked(wb)
 }
 
+func (s *ODirectFIFOWheelStore) waitFIFOStagingNotPoppingLocked(key ptrLaneKey) (*ptrFIFOState, error) {
+	for {
+		st := s.fifos[key]
+		if st == nil || st.staging == nil || !st.staging.popping || st.staging.popDone == nil {
+			return st, nil
+		}
+		ch := st.staging.popDone
+		s.mu.Unlock()
+		<-ch
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			return nil, err
+		}
+	}
+}
+
 // DropPointerFIFO drops all cold FIFO segments/items for (vshard, ptr) across
 // both Priority and Normal lanes with MaxEnqueueLSN <= upToLSN (or all if upToLSN == 0).
 func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash, upToLSN uint64) (int, error) {
@@ -2981,27 +2997,28 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 
 	dropAll := upToLSN == 0 || upToLSN == math.MaxUint64
 	blocksFreed := 0
+	startGen := s.resetGen
 
 	for _, lane := range []LaneID{LanePriority, LaneNormal} {
-		for {
-			st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
-			if st == nil || st.staging == nil || !st.staging.popping || st.staging.popDone == nil {
-				break
-			}
-			ch := st.staging.popDone
-			s.mu.Unlock()
-			<-ch
-			s.mu.Lock()
-			if err := s.checkOpenLocked(); err != nil {
-				return blocksFreed, err
-			}
+		key := ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}
+		st, err := s.waitFIFOStagingNotPoppingLocked(key)
+		if err != nil {
+			return blocksFreed, err
 		}
-		st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
+		if s.resetGen != startGen {
+			return blocksFreed, ErrNeedsCatchup
+		}
 		if st == nil {
 			continue
 		}
 		segsCopy := append([]*coldSegRef(nil), st.segs...)
 		for _, seg := range segsCopy {
+			if err := s.checkOpenLocked(); err != nil {
+				return blocksFreed, err
+			}
+			if s.resetGen != startGen {
+				return blocksFreed, ErrNeedsCatchup
+			}
 			if !seg.live {
 				continue
 			}
@@ -3010,6 +3027,25 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 					blocksFreed++
 				}
 			}
+		}
+		// retireSegLocked -> recycleBlockLocked may unlock s.mu across disk I/O;
+		// re-validate store state, re-fetch st, and re-wait on staging.popping
+		// before mutating or detaching st.staging.
+		if err := s.checkOpenLocked(); err != nil {
+			return blocksFreed, err
+		}
+		if s.resetGen != startGen {
+			return blocksFreed, ErrNeedsCatchup
+		}
+		st, err = s.waitFIFOStagingNotPoppingLocked(key)
+		if err != nil {
+			return blocksFreed, err
+		}
+		if s.resetGen != startGen {
+			return blocksFreed, ErrNeedsCatchup
+		}
+		if st == nil {
+			continue
 		}
 		if st.staging != nil {
 			slab := st.staging
@@ -3021,7 +3057,10 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 				if err != nil {
 					return blocksFreed, err
 				}
-				rem := items[slab.consumedIdx:]
+				var rem []ColdItem
+				if int(slab.consumedIdx) < len(items) {
+					rem = items[slab.consumedIdx:]
+				}
 				slab.payloadLen = 0
 				slab.itemCount = 0
 				slab.consumedIdx = 0
@@ -3047,6 +3086,12 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 		st.tier2Bytes = computeFIFOTier2BytesLocked(st)
 		s.maybePruneFIFOLocked(st)
 	}
+
+	prioEmpty := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LanePriority}] == nil
+	normEmpty := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: LaneNormal}] == nil
+	if dropAll || (prioEmpty && normEmpty) {
+		delete(s.parkedPtrs, ptrKey{vshard: vshard, ptr: ptr})
+	}
 	return blocksFreed, nil
 }
 
@@ -3064,27 +3109,28 @@ func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr Po
 
 	blocksFreed := 0
 	var itemsDropped int64
+	startGen := s.resetGen
 
 	for _, lane := range []LaneID{LanePriority, LaneNormal} {
-		for {
-			st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
-			if st == nil || st.staging == nil || !st.staging.popping || st.staging.popDone == nil {
-				break
-			}
-			ch := st.staging.popDone
-			s.mu.Unlock()
-			<-ch
-			s.mu.Lock()
-			if err := s.checkOpenLocked(); err != nil {
-				return blocksFreed, itemsDropped, err
-			}
+		key := ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}
+		st, err := s.waitFIFOStagingNotPoppingLocked(key)
+		if err != nil {
+			return blocksFreed, itemsDropped, err
 		}
-		st := s.fifos[ptrLaneKey{vshard: vshard, ptr: ptr, lane: lane}]
+		if s.resetGen != startGen {
+			return blocksFreed, itemsDropped, ErrNeedsCatchup
+		}
 		if st == nil {
 			continue
 		}
 		segsCopy := append([]*coldSegRef(nil), st.segs...)
 		for _, seg := range segsCopy {
+			if err := s.checkOpenLocked(); err != nil {
+				return blocksFreed, itemsDropped, err
+			}
+			if s.resetGen != startGen {
+				return blocksFreed, itemsDropped, ErrNeedsCatchup
+			}
 			if !seg.live {
 				continue
 			}
@@ -3096,6 +3142,25 @@ func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr Po
 					blocksFreed++
 				}
 			}
+		}
+		// retireSegLocked -> recycleBlockLocked may unlock s.mu across disk I/O;
+		// re-validate store state, re-fetch st, and re-wait on staging.popping
+		// before detaching st.staging.
+		if err := s.checkOpenLocked(); err != nil {
+			return blocksFreed, itemsDropped, err
+		}
+		if s.resetGen != startGen {
+			return blocksFreed, itemsDropped, ErrNeedsCatchup
+		}
+		st, err = s.waitFIFOStagingNotPoppingLocked(key)
+		if err != nil {
+			return blocksFreed, itemsDropped, err
+		}
+		if s.resetGen != startGen {
+			return blocksFreed, itemsDropped, ErrNeedsCatchup
+		}
+		if st == nil {
+			continue
 		}
 		if st.staging != nil {
 			slab := st.staging

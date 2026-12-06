@@ -506,9 +506,8 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpMutateItemByID:   "QueuePipeline.tla has no mutate action.  QueueWorkConservation.tla models MutateItemByID against the cold copy.",
 	},
 	"semantics": {
-		OpCancelGroup:   "QueueSemantics.tla has a CancelGroup action, but the trace in semantics_conformance_test.go never calls CancelGroup.  the three generators issue it.",
-		OpCancelPointer: "QueueSemantics.tla has no pointer cancel action.",
-		OpBulkCancel:    "QueueSemantics.tla has no bulk cancel action.",
+		OpCancelGroup: "QueueSemantics.tla has a CancelGroup action, but the trace in semantics_conformance_test.go never calls CancelGroup.  the three generators issue it.",
+		OpBulkCancel:  "QueueSemantics.tla has no bulk cancel action.",
 	},
 	"workconservation": {
 		OpExtendLease:      wcLeaseOnly,

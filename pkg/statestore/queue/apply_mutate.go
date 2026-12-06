@@ -6,110 +6,181 @@ import (
 
 func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
 	if m.MutateDelete {
-		t.trackerMu.Lock()
-		curRef, _, curTracked := t.tracker.GetByItem(m.ItemIDHash)
-		if curTracked {
-			if m.MutateUnleasedOnly && curRef.StateFlags&jobFlagInProg != 0 {
-				t.trackerMu.Unlock()
-				if out != nil {
-					out.err = ErrItemLeased
+		for retry := 0; retry < 4; retry++ {
+			t.trackerMu.Lock()
+			curRef, _, curTracked := t.tracker.GetByItem(m.ItemIDHash)
+			if curTracked {
+				if m.MutateUnleasedOnly && curRef.StateFlags&jobFlagInProg != 0 {
+					t.trackerMu.Unlock()
+					if out != nil {
+						out.err = ErrItemLeased
+					}
+					return nil
 				}
+				ptr, hasPtr := t.ptrReg.Lookup(curRef.PointerHash)
+				if !hasPtr {
+					t.trackerMu.Unlock()
+					if out != nil {
+						out.err = ErrNotFound
+					}
+					return nil
+				}
+				if curRef.StateFlags&jobFlagInHot != 0 {
+					// Lock QueueStripe (19) BEFORE QueueTracker (21) so removal
+					// from HeadWindow and GroupJobTracker is atomic with
+					// spillPointerUpToLocked (preventing TOCTOU cold resurrection).
+					t.trackerMu.Unlock()
+					var events []ReadyEvent
+					st := t.stripeOf(ptr)
+					st.mu.Lock()
+					t.trackerMu.Lock()
+					ref2, _, tracked2 := t.tracker.GetByItem(m.ItemIDHash)
+					if !tracked2 || ref2.StateFlags&jobFlagInHot == 0 || ref2.PointerHash != curRef.PointerHash {
+						t.trackerMu.Unlock()
+						st.mu.Unlock()
+						continue
+					}
+					ps := st.ptrs[ptr]
+					var oldDepth, newDepth int64
+					if ps != nil {
+						oldDepth = ps.backlog()
+					}
+					var deletedEntry hotEntry
+					var hwDeleted bool
+					if ps != nil {
+						deletedEntry, hwDeleted = ps.hw.DeleteByID(m.ItemIDHash)
+					}
+					t.tracker.RemoveItem(m.ItemIDHash)
+					if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
+						t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+					} else {
+						t.seenRing.Prune(msToSec(m.NowMS))
+					}
+					t.trackerMu.Unlock()
+					if hwDeleted {
+						_ = t.arena.Free(deletedEntry.ArenaHandle)
+						t.hotItemCount.Add(-1)
+						t.backlogSize.Add(-1)
+					}
+					if ps != nil {
+						if t.cold != nil && ps.coldCount > 0 {
+							st.markColdDirtyLocked(ptr.PointerHash())
+						}
+						newDepth = ps.backlog()
+						t.updatePointerReadinessLocked(ps, &events)
+						t.maybePrunePointerLocked(st, ps)
+					}
+					st.mu.Unlock()
+					if ps != nil {
+						t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+					}
+					t.emitEvents(events)
+					return nil
+				}
+				if t.cold != nil && t.hasEverSpilled.Load() {
+					if err := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn, lsn); err != nil {
+						t.trackerMu.Unlock()
+						if out != nil {
+							out.err = err
+						}
+						return err
+					}
+				}
+				removedRef, _, found := t.tracker.RemoveItem(m.ItemIDHash)
+				if found {
+					// Record post-delete idempotency atomically right after RemoveItem
+					// while trackerMu is locked (seenRing.mu is a strict leaf lock) ONLY
+					// when the item actually existed and was deleted.
+					if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
+						t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+					} else {
+						t.seenRing.Prune(msToSec(m.NowMS))
+					}
+				}
+				t.trackerMu.Unlock()
+				if !found {
+					if out != nil {
+						out.err = ErrNotFound
+					}
+					return nil
+				}
+				t.cancelSingleRef(ptr, removedRef)
 				return nil
 			}
-			ptr, hasPtr := t.ptrReg.Lookup(curRef.PointerHash)
-			if !hasPtr {
-				t.trackerMu.Unlock()
-				if out != nil {
-					out.err = ErrNotFound
+			if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
+				!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, m.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
+				if err := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn, lsn); err != nil {
+					t.trackerMu.Unlock()
+					if out != nil {
+						out.err = err
+					}
+					return err
 				}
-				return nil
-			}
-			removedRef, _, found := t.tracker.RemoveItem(m.ItemIDHash)
-			if found {
-				// Record post-delete idempotency atomically right after RemoveItem
-				// while trackerMu is locked (seenRing.mu is a strict leaf lock) ONLY
-				// when the item actually existed and was deleted.
+				if !it.FromSpill {
+					delete(t.inTransitCold, m.ItemIDHash)
+				}
 				if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
 					t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
 				} else {
 					t.seenRing.Prune(msToSec(m.NowMS))
 				}
-			}
-			t.trackerMu.Unlock()
-			if !found {
-				if out != nil {
-					out.err = ErrNotFound
+				t.trackerMu.Unlock()
+
+				st := t.stripeOf(it.Pointer)
+				st.mu.Lock()
+				if !it.FromSpill {
+					var events []ReadyEvent
+					ps := st.ptrs[it.Pointer]
+					if ps != nil {
+						oldDepth := ps.backlog()
+						if ps.inTransitCount > 0 {
+							ps.inTransitCount--
+							t.inTransitCount.Add(-1)
+							t.backlogSize.Add(-1)
+						}
+						newDepth := ps.backlog()
+						t.updatePointerReadinessLocked(ps, &events)
+						t.maybePrunePointerLocked(st, ps)
+						st.mu.Unlock()
+						t.bufferTelemetryLocked(it.Pointer.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+						t.emitEvents(events)
+					} else {
+						st.mu.Unlock()
+					}
+				} else {
+					st.markColdDirtyLocked(it.Pointer.PointerHash())
+					st.mu.Unlock()
 				}
 				return nil
 			}
-			t.cancelSingleRef(ptr, removedRef)
-			return nil
-		}
-		if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
-			!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, m.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
-			if err := t.tombstones.AddSuperseded(m.ItemIDHash, lsn); err != nil {
-				t.trackerMu.Unlock()
-				if out != nil {
-					out.err = err
-				}
-				return err
-			}
-			if !it.FromSpill {
-				delete(t.inTransitCold, m.ItemIDHash)
-			}
-			if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
-				t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
-			} else {
-				t.seenRing.Prune(msToSec(m.NowMS))
-			}
 			t.trackerMu.Unlock()
 
-			st := t.stripeOf(it.Pointer)
-			st.mu.Lock()
-			if !it.FromSpill {
-				var events []ReadyEvent
-				ps := st.ptrs[it.Pointer]
-				if ps != nil {
-					oldDepth := ps.backlog()
-					if ps.inTransitCount > 0 {
-						ps.inTransitCount--
-						t.inTransitCount.Add(-1)
-						t.backlogSize.Add(-1)
-					}
-					newDepth := ps.backlog()
-					t.updatePointerReadinessLocked(ps, &events)
-					t.maybePrunePointerLocked(st, ps)
-					st.mu.Unlock()
-					t.bufferTelemetryLocked(it.Pointer.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
-					t.emitEvents(events)
-				} else {
-					st.mu.Unlock()
-				}
-			} else {
-				st.markColdDirtyLocked(it.Pointer.PointerHash())
-				st.mu.Unlock()
-			}
-			return nil
-		}
-		t.trackerMu.Unlock()
-
-		if ent, ptr, ok := t.lookupLiveColdItem(m.ItemIDHash); ok {
-			if err := t.tombstones.AddSuperseded(m.ItemIDHash, lsn); err != nil {
+			ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
+			if coldErr != nil {
 				if out != nil {
-					out.err = err
+					out.err = coldErr
 				}
-				return err
+				return coldErr
 			}
-			if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
-				t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
-			} else {
-				t.seenRing.Prune(msToSec(m.NowMS))
+			if ok {
+				if err := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn, lsn); err != nil {
+					if out != nil {
+						out.err = err
+					}
+					return err
+				}
+				if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
+					t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+				} else {
+					t.seenRing.Prune(msToSec(m.NowMS))
+				}
+				st := t.stripeOf(ptr)
+				st.mu.Lock()
+				st.markColdDirtyLocked(ent.PointerHash)
+				st.mu.Unlock()
+				return nil
 			}
-			st := t.stripeOf(ptr)
-			st.mu.Lock()
-			st.markColdDirtyLocked(ent.PointerHash)
-			st.mu.Unlock()
-			return nil
+			break
 		}
 		if out != nil {
 			out.err = ErrNotFound
@@ -161,7 +232,14 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				}
 			}
 			if !foundCold {
-				if ent, p, ok := t.lookupLiveColdItem(m.ItemIDHash); ok {
+				ent, p, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
+				if coldErr != nil {
+					if out != nil {
+						out.err = coldErr
+					}
+					return coldErr
+				}
+				if ok {
 					curPtr = p
 					curGID = ent.GroupID
 					curAtMS = ent.AtMS
@@ -228,7 +306,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				return growErr
 			}
 			if lsn > 1 {
-				if supErr := t.tombstones.AddSuperseded(m.ItemIDHash, lsn-1); supErr != nil {
+				if supErr := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn-1, lsn); supErr != nil {
 					t.trackerMu.Unlock()
 					st.mu.Unlock()
 					_ = t.arena.Free(h)
@@ -362,7 +440,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			}
 			e.LastMutLSN = lsn
 			if t.cold != nil && lsn > 1 {
-				_ = t.tombstones.AddSuperseded(m.ItemIDHash, lsn-1)
+				_ = t.tombstones.AddSupersededAt(m.ItemIDHash, lsn-1, lsn)
 			}
 
 			if e.AtMS > m.NowMS+L0ImmediateHorizonMS {
@@ -421,7 +499,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			}
 			e.LastMutLSN = lsn
 			if t.cold != nil && lsn > 1 {
-				_ = t.tombstones.AddSuperseded(m.ItemIDHash, lsn-1)
+				_ = t.tombstones.AddSupersededAt(m.ItemIDHash, lsn-1, lsn)
 			}
 			ps := t.getOrCreatePointerLocked(st, ptr)
 			if e.AtMS > m.NowMS+L0ImmediateHorizonMS {

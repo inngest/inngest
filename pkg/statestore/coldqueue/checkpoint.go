@@ -438,6 +438,85 @@ func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in 
 		return out.WheelFastForwards[i].BlockID < out.WheelFastForwards[j].BlockID
 	})
 
+	// Merge live wheel segment consumption progress for vshard so recovery
+	// preserves partial TrimDeadWheel / budgeted AdvanceWheelWithStats offsets.
+	type wheelPopKey struct {
+		level         uint8
+		bucketTimeSec int64
+		blockID       uint32
+		blockEpoch    uint64
+		slotIdx       uint16
+	}
+	wpoByKey := make(map[wheelPopKey]WheelPopOffset, len(out.WheelPopOffsets))
+	for _, wpo := range out.WheelPopOffsets {
+		k := wheelPopKey{
+			level:         wpo.Level,
+			bucketTimeSec: wpo.BucketTimeSec,
+			blockID:       wpo.BlockID,
+			blockEpoch:    wpo.BlockEpoch,
+			slotIdx:       wpo.SlotIdx,
+		}
+		if cur, ok := wpoByKey[k]; !ok || wpo.ConsumedIdx > cur.ConsumedIdx {
+			wpoByKey[k] = wpo
+		}
+	}
+	for wk, wb := range s.wheel {
+		if wk.vshard != vshard || wb == nil {
+			continue
+		}
+		for _, seg := range wb.segs {
+			if !seg.live || seg.consumedIdx == 0 {
+				continue
+			}
+			meta, ok := s.blocks[seg.blockID]
+			if !ok || (meta.State != BlockStateActive && meta.State != BlockStateSealed) || meta.BlockEpoch != seg.blockEpoch {
+				continue
+			}
+			k := wheelPopKey{
+				level:         seg.wheelLevel,
+				bucketTimeSec: seg.bucketTimeSec,
+				blockID:       seg.blockID,
+				blockEpoch:    seg.blockEpoch,
+				slotIdx:       seg.slotIdx,
+			}
+			wpo := WheelPopOffset{
+				Level:         seg.wheelLevel,
+				BucketTimeSec: seg.bucketTimeSec,
+				BlockID:       seg.blockID,
+				BlockEpoch:    seg.blockEpoch,
+				SlotIdx:       seg.slotIdx,
+				ConsumedIdx:   seg.consumedIdx,
+			}
+			if cur, exists := wpoByKey[k]; !exists || wpo.ConsumedIdx > cur.ConsumedIdx {
+				wpoByKey[k] = wpo
+			}
+		}
+	}
+	if len(wpoByKey) > 0 {
+		out.WheelPopOffsets = make([]WheelPopOffset, 0, len(wpoByKey))
+		for _, wpo := range wpoByKey {
+			out.WheelPopOffsets = append(out.WheelPopOffsets, wpo)
+		}
+		sort.Slice(out.WheelPopOffsets, func(i, j int) bool {
+			a, b := out.WheelPopOffsets[i], out.WheelPopOffsets[j]
+			if a.Level != b.Level {
+				return a.Level < b.Level
+			}
+			if a.BucketTimeSec != b.BucketTimeSec {
+				return a.BucketTimeSec < b.BucketTimeSec
+			}
+			if a.BlockID != b.BlockID {
+				return a.BlockID < b.BlockID
+			}
+			if a.BlockEpoch != b.BlockEpoch {
+				return a.BlockEpoch < b.BlockEpoch
+			}
+			return a.SlotIdx < b.SlotIdx
+		})
+	} else {
+		out.WheelPopOffsets = nil
+	}
+
 	// Merge mid-chain retired 0x11 shared-slab slots for vshard so recovery never
 	// resurrects dropped/canceled/defragged slots inside still-live shared blocks.
 	rsSet := make(map[retiredSlotKey]struct{}, len(out.RetiredSlots))

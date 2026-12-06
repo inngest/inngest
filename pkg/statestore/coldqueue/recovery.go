@@ -437,13 +437,15 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 		return ErrStoreClosed
 	}
 
-	// Apply latest valid 0x13 checkpoints (WheelFastForwards & PopOffsets).
+	// Apply latest valid 0x13 checkpoints (WheelFastForwards, WheelPopOffsets & PopOffsets).
 	for _, vs := range ckptVShards {
 		if s.closed {
 			return ErrStoreClosed
 		}
 		if ckpt, ok := s.ckptData[vs]; ok {
-			s.applyRecoveredCheckpointLocked(ckpt)
+			if err := s.applyRecoveredCheckpointLocked(vs, ckpt); err != nil {
+				return err
+			}
 		}
 	}
 	if s.closed {
@@ -1110,6 +1112,16 @@ func segIsNewer(cand, cur *coldSegRef) bool {
 // in that pop offset counts items of this copy only, so another copy of the
 // same SeqNum cannot use it.
 func (s *ODirectFIFOWheelStore) checkpointNamesSegLocked(seg *coldSegRef) bool {
+	if seg.ownerKind == SlotOwnerWheel {
+		for _, wpo := range s.ckptData[seg.vshard].WheelPopOffsets {
+			if wpo.BlockID == seg.blockID &&
+				(wpo.BlockEpoch == 0 || wpo.BlockEpoch == seg.blockEpoch) &&
+				wpo.SlotIdx == seg.slotIdx {
+				return true
+			}
+		}
+		return false
+	}
 	if seg.ownerKind != SlotOwnerFIFO {
 		return false
 	}
@@ -1255,7 +1267,7 @@ func (s *ODirectFIFOWheelStore) applyRecoveredRetiredSlotsLocked(ckpt Checkpoint
 	}
 }
 
-func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointData) {
+func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(vshard VShardID, ckpt CheckpointData) error {
 	// 1. Apply WheelFastForwards (relocate 0x12 blocks without touching Page 0).
 	for _, ff := range ckpt.WheelFastForwards {
 		meta, ok := s.blocks[ff.BlockID]
@@ -1278,6 +1290,49 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 		s.wheelFastFwds[ff.BlockID] = ff
 	}
 
+	// 2. Apply WheelPopOffsets (restore partially-consumed wheel segment offsets
+	//    after WheelFastForwards so relocated 0x12 blocks match their current bucket).
+	for _, wpo := range ckpt.WheelPopOffsets {
+		if s.closed {
+			return ErrStoreClosed
+		}
+		wb := s.wheel[wheelBucketKey{vshard: vshard, level: wpo.Level, bucketTimeSec: wpo.BucketTimeSec}]
+		if wb == nil {
+			continue
+		}
+		var matchedSeg *coldSegRef
+		for _, seg := range wb.segs {
+			if !seg.live {
+				continue
+			}
+			if seg.blockID == wpo.BlockID &&
+				seg.slotIdx == wpo.SlotIdx &&
+				(wpo.BlockEpoch == 0 || seg.blockEpoch == wpo.BlockEpoch) {
+				matchedSeg = seg
+				break
+			}
+		}
+		if matchedSeg == nil {
+			continue
+		}
+		consumed := wpo.ConsumedIdx
+		if consumed > matchedSeg.totalItems {
+			consumed = matchedSeg.totalItems
+		}
+		if consumed >= matchedSeg.totalItems {
+			s.retireSegImmediateLocked(matchedSeg)
+			continue
+		}
+		if consumed > matchedSeg.consumedIdx {
+			delta := consumed - matchedSeg.consumedIdx
+			matchedSeg.consumedIdx = consumed
+			if meta, ok := s.blocks[matchedSeg.blockID]; ok {
+				meta.decLiveItemsLocked(int32(delta))
+				s.clampBlockLiveItemsLocked(meta)
+			}
+		}
+	}
+
 	// Precompute recovered data-block epoch bounds per vshard so obsolete
 	// checkpoint watermarks (from already-recycled epochs) never suppress newer
 	// post-prune segments or linger indefinitely in RAM.
@@ -1295,7 +1350,9 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 		}
 	}
 
-	// 2. Apply PopOffsets (advance consumedIdx and retire already-drained earlier segments).
+	// 3. Apply PopOffsets (advance consumedIdx and retire already-drained earlier segments).
+	var partialFIFOSegs []*coldSegRef
+	partialFIFOSet := make(map[*coldSegRef]struct{})
 	for _, po := range ckpt.PopOffsets {
 		k := ptrLaneKey{vshard: po.VShard, ptr: po.PointerHash, lane: po.Lane}
 		if po.ConsumedIdx == math.MaxUint32 {
@@ -1338,7 +1395,7 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 		segsCopy := append([]*coldSegRef(nil), st.segs...)
 		for _, seg := range segsCopy {
 			if s.closed {
-				return
+				return ErrStoreClosed
 			}
 			if !seg.live {
 				continue
@@ -1368,10 +1425,43 @@ func (s *ODirectFIFOWheelStore) applyRecoveredCheckpointLocked(ckpt CheckpointDa
 					if meta, ok := s.blocks[seg.blockID]; ok {
 						s.clampBlockLiveItemsLocked(meta)
 					}
+					if seg.consumedIdx > 0 && seg.consumedIdx < seg.totalItems {
+						if _, seen := partialFIFOSet[seg]; !seen {
+							partialFIFOSet[seg] = struct{}{}
+							partialFIFOSegs = append(partialFIFOSegs, seg)
+						}
+					}
 				}
 			}
 		}
 	}
+
+	// Recompute minAtMS over unconsumed items [consumedIdx..totalItems-1] for
+	// partially-consumed FIFO segments so FIFOPointerSummaries and ColdWatermarkMS
+	// never report an already-consumed item's stale past AtMS.
+	for _, seg := range partialFIFOSegs {
+		if s.closed {
+			return ErrStoreClosed
+		}
+		if !seg.live || seg.consumedIdx == 0 || seg.consumedIdx >= seg.totalItems {
+			continue
+		}
+		items, nRead, err := s.readDiskSegmentItems(seg.blockID, seg.blockEpoch, seg.blockType, seg.slotIdx, seg.usedPages)
+		s.bytesRead += nRead
+		if err != nil {
+			return fmt.Errorf("coldqueue: read partially consumed FIFO segment block %d: %w", seg.blockID, err)
+		}
+		minAtMS := EmptyWatermarkMS
+		for i := int(seg.consumedIdx); i < len(items); i++ {
+			if items[i].AtMS < minAtMS {
+				minAtMS = items[i].AtMS
+			}
+		}
+		if minAtMS != EmptyWatermarkMS {
+			seg.minAtMS = minAtMS
+		}
+	}
+	return nil
 }
 
 // PruneToCheckpoint trims every post-checkpoint cold write for vshard so cold
@@ -1595,10 +1685,19 @@ func (s *ODirectFIFOWheelStore) PruneToCheckpoint(ctx context.Context, vshard VS
 			}
 
 			totalItems := uint32(len(items))
+			segMinAtMS := minAtMS
+			if seg.ownerKind == SlotOwnerFIFO && seg.consumedIdx > 0 && seg.consumedIdx < totalItems {
+				segMinAtMS = EmptyWatermarkMS
+				for i := int(seg.consumedIdx); i < len(items); i++ {
+					if items[i].AtMS < segMinAtMS {
+						segMinAtMS = items[i].AtMS
+					}
+				}
+			}
 			seg.usedPages = validLimit
 			seg.totalItems = totalItems
 			seg.validBytes = totalValidBytes
-			seg.minAtMS = minAtMS
+			seg.minAtMS = segMinAtMS
 			seg.maxAtMS = maxAtMS
 			seg.minGroupTS = minGroupTS
 			seg.maxGroupTS = maxGroupTS

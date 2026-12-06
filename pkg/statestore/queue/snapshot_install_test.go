@@ -287,3 +287,149 @@ func TestSnapshotInstallRejectsEmptyAtLSN12AndPreservesMarkerOnWALError(t *testi
 		}
 	})
 }
+
+func TestShard_ResetFromSnapshotValidationBeforeColdIdxCommit(t *testing.T) {
+	ctx := context.Background()
+
+	leaderIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir: "leader-coldidx-val",
+		FS:  vfs.NewMem(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex leader: %v", err)
+	}
+	t.Cleanup(func() { _ = leaderIdx.Close() })
+
+	leader := openRealEnv(t, 2401, nil, func(o *ShardOptions) {
+		o.ColdIndex = leaderIdx
+		o.MaxKHot = 1
+		o.MinKHot = 1
+		o.AutoPersist = true
+	})
+	ptr := makePtr(1, 0, 2401)
+	now := leader.clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	for i := range 3 {
+		if _, err := leader.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("val-j%d", i)),
+			GroupID: gid,
+			AtMS:    now + int64((i+1)*10),
+			Payload: []byte(fmt.Sprintf("val-payload-%d", i)),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+	leader.clk.Advance(time.Second)
+	c0, err := leader.sh.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w0"})
+	if err != nil || len(c0.Items) != 1 {
+		t.Fatalf("Claim j0: items=%+v err=%v", c0.Items, err)
+	}
+	if err := leader.sh.Table().AckLease(ctx, AckLeaseReq{
+		ItemIDHash: c0.Items[0].ItemIDHash,
+		LeaseToken: c0.Items[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("Ack j0: %v", err)
+	}
+
+	ckptLSN, err := leader.sh.FlushAndCheckpoint(ctx)
+	if err != nil || ckptLSN == 0 {
+		t.Fatalf("FlushAndCheckpoint: lsn=%d err=%v", ckptLSN, err)
+	}
+
+	pinID, actualLSN, files, unpin, err := leader.sh.PinSnapshotWithHandle(ckptLSN)
+	if err != nil {
+		t.Fatalf("PinSnapshotWithHandle: %v", err)
+	}
+	defer unpin()
+
+	followerIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir: "follower-coldidx-val",
+		FS:  vfs.NewMem(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex follower: %v", err)
+	}
+	t.Cleanup(func() { _ = followerIdx.Close() })
+
+	follower := openRealEnv(t, 2402, nil, func(o *ShardOptions) {
+		o.ColdIndex = followerIdx
+		o.MaxKHot = 1
+		o.MinKHot = 1
+		o.AutoPersist = true
+	})
+
+	transfer := func() {
+		t.Helper()
+		if err := follower.sh.WipeForInstall(); err != nil {
+			t.Fatalf("WipeForInstall: %v", err)
+		}
+		buf := make([]byte, 64<<10)
+		for _, sf := range files {
+			for off := int64(0); off < sf.Size; {
+				n, rerr := leader.sh.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					t.Fatalf("ReadSnapshotChunkForPin(%s): %v", sf.Name, rerr)
+				}
+				if n > 0 {
+					if werr := follower.sh.WriteSnapshotChunk(sf.Family, sf.Name, off, buf[:n]); werr != nil {
+						t.Fatalf("WriteSnapshotChunk(%s): %v", sf.Name, werr)
+					}
+					off += int64(n)
+				}
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+			}
+			if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name); err != nil {
+				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, err)
+			}
+		}
+	}
+
+	// 1. Transfer all files, then pass mismatched snapLSN to ResetFromSnapshot.
+	transfer()
+	if err := follower.sh.ResetFromSnapshot(ctx, 2, actualLSN+99, 0xCAFE); err == nil {
+		t.Fatalf("expected ResetFromSnapshot to fail on mismatched snapLSN")
+	}
+	if !follower.sh.NeedsCatchup() || !follower.cold.HasInstallMarker() {
+		t.Fatalf("expected NeedsCatchup and install marker intact after mismatched snapLSN")
+	}
+	// ColdIndex MUST NOT have been prematurely committed before snapLSN validation.
+	if followerIdx.MaxWrittenEpoch() != 0 {
+		t.Fatalf("expected ColdIndex to remain uncommitted (MaxWrittenEpoch=0), got %d", followerIdx.MaxWrittenEpoch())
+	}
+	if _, _, gErr := followerIdx.GetItem(HashItemID([]byte("val-j1")), 100, nil); !errors.Is(gErr, ErrColdIndexClosed) {
+		t.Fatalf("expected ColdIndex DB to still be closed/uncommitted after validation failure, got err=%v", gErr)
+	}
+
+	// 2. AbortSnapshotInstall must succeed cleanly and allow a subsequent valid reinstall.
+	if err := follower.sh.AbortSnapshotInstall(); err != nil {
+		t.Fatalf("AbortSnapshotInstall: %v", err)
+	}
+	transfer()
+	if err := follower.sh.ResetFromSnapshot(ctx, 2, actualLSN, 0xCAFE); err != nil {
+		t.Fatalf("clean reinstall ResetFromSnapshot: %v", err)
+	}
+	follower.sh.Unfence()
+
+	// 3. Verify restored ColdIndex and ColdQueueStore both serve the installed jobs.
+	follower.clk.Advance(time.Second)
+	for _, name := range []string{"val-j1", "val-j2"} {
+		got, err := follower.sh.Table().GetItem(ctx, HashItemID([]byte(name)))
+		if err != nil {
+			t.Fatalf("follower GetItem(%s): %v", name, err)
+		}
+		if string(got.ItemID) != name {
+			t.Fatalf("follower GetItem(%s) got %q", name, got.ItemID)
+		}
+	}
+	clm, err := follower.sh.Table().ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 5, ClientID: "fw"})
+	if err != nil {
+		t.Fatalf("follower ClaimBatch: %v", err)
+	}
+	if len(clm.Items) != 2 {
+		t.Fatalf("expected 2 claimed items after clean reinstall, got %d", len(clm.Items))
+	}
+}

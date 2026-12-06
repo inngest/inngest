@@ -57,13 +57,45 @@ func (t *Table) truncatePendingColdOpsLocked(keepLSN uint64) {
 // drainPendingColdOpsUnderGateLocked executes all deferred cold ops whose LSN
 // is <= persistedCommitLSN. Caller MUST lock coldGateMu and MUST NOT lock cmu.
 func (t *Table) drainPendingColdOpsUnderGateLocked() {
-	t.drainPendingColdOpsUpToUnderGateLocked(0)
+	t.drainPendingColdOpsUpToImpl(0, t.refreshColdPointerWatermarks)
 }
 
 // drainPendingColdOpsUpToUnderGateLocked executes all deferred cold ops whose
 // LSN is <= min(persistedCommitLSN, maxLSN) (when maxLSN > 0).
 // Caller MUST lock coldGateMu and MUST NOT lock cmu.
 func (t *Table) drainPendingColdOpsUpToUnderGateLocked(maxLSN uint64) {
+	t.drainPendingColdOpsUpToImpl(maxLSN, t.refreshColdPointerWatermarks)
+}
+
+// refreshColdPointerWatermarks refreshes ps.hw.coldFloorMS, coldTailMaxAtMS,
+// and normPoppedMaxAtMS from ColdQueueStore after a cold block drop.
+// Called strictly from non-apply maintenance/spill/checkpoint paths so apply
+// stays 100% pure (zero ColdWatermarkMS reads reachable from AdvanceCommit).
+func (t *Table) refreshColdPointerWatermarks(ptr PointerKey, ptrHash coldqueue.PointerHash) {
+	if t.cold == nil {
+		return
+	}
+	newWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+	newWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+	var events []ReadyEvent
+	st := t.stripeOf(ptr)
+	st.mu.Lock()
+	if ps := st.ptrs[ptr]; ps != nil {
+		if ps.coldCount > ps.coldWheelCount {
+			if newWM1 == coldqueue.EmptyWatermarkMS {
+				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+			}
+			ps.hw.coldFloorMS = min(newWM0, ps.effectiveNormalWatermarkMS(newWM1))
+		}
+		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
+	}
+	st.mu.Unlock()
+	t.emitEvents(events)
+}
+
+func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(PointerKey, coldqueue.PointerHash)) {
 	if t.cold == nil || !t.hasPendingColdOps.Load() {
 		return
 	}
@@ -101,27 +133,37 @@ func (t *Table) drainPendingColdOpsUpToUnderGateLocked(maxLSN uint64) {
 		for _, op := range ready {
 			switch op.kind {
 			case coldOpDropPtr:
-				blocksFreed, _ := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn)
-				if blocksFreed > 0 {
-					t.raiseUnscrubbedDropLSN(op.lsn)
+				if _, err := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn); err == nil {
+					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
 				}
 			case coldOpDropGroupTS:
-				blocksFreed, itemsDropped, _ := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS)
-				if blocksFreed > 0 {
-					t.raiseUnscrubbedDropLSN(op.lsn)
+				_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS)
+				if err == nil {
+					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
 				}
 				if itemsDropped > 0 {
 					if ptr, ok := t.ptrReg.Lookup(op.ptrHash); ok {
 						var events []ReadyEvent
+						needRefresh := false
 						st := t.stripeOf(ptr)
 						st.mu.Lock()
 						if ps := st.ptrs[ptr]; ps != nil {
 							t.decPointerColdCountLocked(ps, itemsDropped, 0, true)
+							if ps.coldCount > ps.coldWheelCount {
+								if refreshFn != nil {
+									needRefresh = true
+								} else {
+									st.markColdDirtyLocked(op.ptrHash)
+								}
+							}
 							t.updatePointerReadinessLocked(ps, &events)
 							t.maybePrunePointerLocked(st, ps)
 						}
 						st.mu.Unlock()
 						t.emitEvents(events)
+						if needRefresh {
+							refreshFn(ptr, op.ptrHash)
+						}
 					}
 				}
 			}
@@ -147,7 +189,7 @@ func (t *Table) tryDrainPendingColdOps() {
 	if !t.coldGateMu.TryLock() {
 		return
 	}
-	t.drainPendingColdOpsUnderGateLocked()
+	t.drainPendingColdOpsUpToImpl(0, nil)
 	t.coldGateMu.Unlock()
 }
 
@@ -348,7 +390,12 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			// retry after a partial AppendFIFO error); skip without double-decrementing.
 			continue
 		}
-		if ent, _, ok := t.lookupLiveColdItem(ci.ItemIDHash); ok && !ent.IsWheel {
+		ent, _, ok, err := t.lookupLiveColdItemErr(ci.ItemIDHash)
+		if err != nil {
+			t.trackerMu.Unlock()
+			return 0, err
+		}
+		if ok && !ent.IsWheel {
 			// Already moved from Cold Wheel -> Cold FIFO on an earlier storm-mode retry.
 			continue
 		}
@@ -383,6 +430,11 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 		// Group by pointer and sort each pointer's due items ascending so the
 		// earliest items fill HeadWindow up to K_hot and excess items stream
 		// directly into ColdFIFO without allocating hot arena pages.
+		//
+		// Two-phase commit: execute ALL ColdFIFO AppendFIFO calls across ALL
+		// pointers BEFORE committing ANY item into ANY HeadWindow so a partial
+		// AppendFIFO failure on pointer B can NEVER expose pointer A's
+		// HeadWindow items to workers before AdvanceWheel retries the segment.
 		byPtr := make(map[PointerKey][]livePromo)
 		ptrOrder := make([]PointerKey, 0, 8)
 		for _, lp := range live {
@@ -396,8 +448,36 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 		if kHot < 1 {
 			kHot = 1
 		}
-		promoted := 0
-		for _, ptr := range ptrOrder {
+
+		type stormPtrPlan struct {
+			ptr         PointerKey
+			ptrHash     coldqueue.PointerHash
+			parked      bool
+			hotSlice    []livePromo
+			coldSlice   []livePromo
+			prioItems   []coldqueue.ColdItem
+			normItems   []coldqueue.ColdItem
+			prioHints   []coldqueue.ColdLocHint
+			normHints   []coldqueue.ColdLocHint
+			minColdAtMS int64
+			maxNormAtMS int64
+			prioWritten bool
+			normWritten bool
+		}
+		plans := make([]stormPtrPlan, len(ptrOrder))
+		freeAllPlanHandles := func() {
+			for i := range plans {
+				for j := range plans[i].hotSlice {
+					if plans[i].hotSlice[j].handle != InvalidArenaHandle {
+						_ = t.arena.Free(plans[i].hotSlice[j].handle)
+						plans[i].hotSlice[j].handle = InvalidArenaHandle
+					}
+				}
+			}
+		}
+
+		totalHot := 0
+		for pi, ptr := range ptrOrder {
 			items := byPtr[ptr]
 			sort.Slice(items, func(i, j int) bool {
 				if items[i].ci.AtMS != items[j].ci.AtMS {
@@ -429,7 +509,6 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 
 			// Allocate hot arena handles up to hotRoom; if arena headroom runs
 			// out in storm mode, overflow the remainder directly to coldSlice.
-			hotAllocated := 0
 			for i := range hotSlice {
 				ci := hotSlice[i].ci
 				h, encLen, err := t.arena.AllocPackedItemRespectingReserved(ci.ItemID, ci.ConstraintKeys, ci.Payload)
@@ -442,173 +521,255 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 						coldSlice = rem
 						break
 					}
-					for j := 0; j < hotAllocated; j++ {
-						_ = t.arena.Free(hotSlice[j].handle)
-					}
-					return promoted, err
+					plans[pi].hotSlice = hotSlice[:i]
+					freeAllPlanHandles()
+					return 0, err
 				}
 				hotSlice[i].handle = h
 				hotSlice[i].encLen = encLen
-				hotAllocated++
 			}
+			totalHot += len(hotSlice)
 
-			if len(hotSlice) > 0 {
-				t.trackerMu.Lock()
-				capErr := t.tracker.EnsureCapacity(len(hotSlice))
-				t.trackerMu.Unlock()
-				if capErr != nil {
-					for j := 0; j < hotAllocated; j++ {
-						_ = t.arena.Free(hotSlice[j].handle)
+			plan := stormPtrPlan{
+				ptr:         ptr,
+				ptrHash:     ptr.PointerHash(),
+				parked:      parked,
+				hotSlice:    hotSlice,
+				coldSlice:   coldSlice,
+				minColdAtMS: coldqueue.EmptyWatermarkMS,
+				maxNormAtMS: emptyColdTailMaxMS,
+			}
+			for i := range coldSlice {
+				ci := *coldSlice[i].ci
+				routePriority := (coldFloor != coldqueue.EmptyWatermarkMS && ci.AtMS < coldFloor) ||
+					(coldTailMax != emptyColdTailMaxMS && ci.AtMS < coldTailMax) ||
+					(normPoppedMax != emptyColdTailMaxMS && ci.AtMS < normPoppedMax)
+				if routePriority {
+					plan.prioItems = append(plan.prioItems, ci)
+				} else {
+					plan.normItems = append(plan.normItems, ci)
+					if ci.AtMS > coldTailMax {
+						coldTailMax = ci.AtMS
 					}
-					return promoted, capErr
+					if ci.AtMS > plan.maxNormAtMS {
+						plan.maxNormAtMS = ci.AtMS
+					}
+				}
+				if ci.AtMS < plan.minColdAtMS {
+					plan.minColdAtMS = ci.AtMS
+				}
+				if ci.AtMS < coldFloor {
+					coldFloor = ci.AtMS
 				}
 			}
+			plans[pi] = plan
+		}
 
-			// Route excess storm items straight into ColdFIFO OFF QueueStripe.
-			var prioItems, normItems []coldqueue.ColdItem
-			var prioHints, normHints []coldqueue.ColdLocHint
-			minColdAtMS := coldqueue.EmptyWatermarkMS
-			maxNormAtMS := emptyColdTailMaxMS
-			if len(coldSlice) > 0 {
-				for i := range coldSlice {
-					ci := *coldSlice[i].ci
-					routePriority := (coldFloor != coldqueue.EmptyWatermarkMS && ci.AtMS < coldFloor) ||
-						(coldTailMax != emptyColdTailMaxMS && ci.AtMS < coldTailMax) ||
-						(normPoppedMax != emptyColdTailMaxMS && ci.AtMS < normPoppedMax)
-					if routePriority {
-						prioItems = append(prioItems, ci)
-					} else {
-						normItems = append(normItems, ci)
-						if ci.AtMS > coldTailMax {
-							coldTailMax = ci.AtMS
-						}
-						if ci.AtMS > maxNormAtMS {
-							maxNormAtMS = ci.AtMS
-						}
+		if totalHot > 0 {
+			t.trackerMu.Lock()
+			capErr := t.tracker.EnsureCapacity(totalHot)
+			t.trackerMu.Unlock()
+			if capErr != nil {
+				freeAllPlanHandles()
+				return 0, capErr
+			}
+		}
+
+		commitWrittenColdPlan := func(p *stormPtrPlan, markDirty bool) error {
+			var idxEntries []ColdIndexEntry
+			var moved int64
+			minAt := coldqueue.EmptyWatermarkMS
+			maxNorm := emptyColdTailMaxMS
+			appendWritten := func(cis []coldqueue.ColdItem, hints []coldqueue.ColdLocHint, isNorm bool) {
+				for i := range cis {
+					ci := &cis[i]
+					moved++
+					if ci.AtMS < minAt {
+						minAt = ci.AtMS
 					}
-					if ci.AtMS < minColdAtMS {
-						minColdAtMS = ci.AtMS
+					if isNorm && ci.AtMS > maxNorm {
+						maxNorm = ci.AtMS
 					}
-					if ci.AtMS < coldFloor {
-						coldFloor = ci.AtMS
-					}
-				}
-				ptrHash := ptr.PointerHash()
-				if len(prioItems) > 0 {
-					var err error
-					prioHints, err = t.cold.AppendFIFO(t.vshard, ptrHash, coldqueue.LanePriority, parked, prioItems)
-					if err != nil {
-						for j := 0; j < hotAllocated; j++ {
-							_ = t.arena.Free(hotSlice[j].handle)
+					if t.coldIdx != nil {
+						var hint coldqueue.ColdLocHint
+						if i < len(hints) {
+							hint = hints[i]
 						}
-						return promoted, err
-					}
-				}
-				if len(normItems) > 0 {
-					var err error
-					normHints, err = t.cold.AppendFIFO(t.vshard, ptrHash, coldqueue.LaneNormal, parked, normItems)
-					if err != nil {
-						// Commit any LanePriority items that already landed in
-						// ColdFIFO into ColdIndex and wheel accounting so retry
-						// skips them (zero duplicates, exact coldCount), and mark
-						// pointer dirty for maintenance.
-						if len(prioItems) > 0 {
-							if t.coldIdx != nil {
-								entries := make([]ColdIndexEntry, 0, len(prioItems))
-								for i := range prioItems {
-									ci := &prioItems[i]
-									var hint coldqueue.ColdLocHint
-									if i < len(prioHints) {
-										hint = prioHints[i]
-									}
-									entries = append(entries, ColdIndexEntry{
-										ItemIDHash:  ci.ItemIDHash,
-										GroupID:     ci.GroupID,
-										PointerHash: ptrHash,
-										AtMS:        ci.AtMS,
-										EnqueueLSN:  ci.EnqueueLSN,
-										MutLSN:      coldItemMutLSN(ci),
-										ColdLoc:     hint,
-										IsWheel:     false,
-										ItemID:      ci.ItemID,
-									})
-								}
-								_ = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries)
-							}
-							minPrioAt := prioItems[0].AtMS
-							for i := 1; i < len(prioItems); i++ {
-								if prioItems[i].AtMS < minPrioAt {
-									minPrioAt = prioItems[i].AtMS
-								}
-							}
-							st.mu.Lock()
-							if psCur := st.ptrs[ptr]; psCur != nil {
-								moved := int64(len(prioItems))
-								if psCur.coldWheelCount >= moved {
-									psCur.coldWheelCount -= moved
-								} else {
-									psCur.coldWheelCount = 0
-								}
-								if psCur.coldWheelCount == 0 {
-									psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
-								}
-								if minPrioAt < psCur.hw.coldFloorMS {
-									psCur.hw.coldFloorMS = minPrioAt
-								}
-								t.updatePointerReadinessLocked(psCur, events)
-							}
-							st.markColdDirtyLocked(ptrHash)
-							st.mu.Unlock()
-						}
-						for j := 0; j < hotAllocated; j++ {
-							_ = t.arena.Free(hotSlice[j].handle)
-						}
-						return promoted, err
-					}
-				}
-				if t.coldIdx != nil {
-					entries := make([]ColdIndexEntry, 0, len(prioItems)+len(normItems))
-					appendIdxEntries := func(cis []coldqueue.ColdItem, hints []coldqueue.ColdLocHint) {
-						for i := range cis {
-							ci := &cis[i]
-							var hint coldqueue.ColdLocHint
-							if i < len(hints) {
-								hint = hints[i]
-							}
-							entries = append(entries, ColdIndexEntry{
-								ItemIDHash:  ci.ItemIDHash,
-								GroupID:     ci.GroupID,
-								PointerHash: ptrHash,
-								AtMS:        ci.AtMS,
-								EnqueueLSN:  ci.EnqueueLSN,
-								MutLSN:      coldItemMutLSN(ci),
-								ColdLoc:     hint,
-								IsWheel:     false,
-								ItemID:      ci.ItemID,
-							})
-						}
-					}
-					appendIdxEntries(prioItems, prioHints)
-					appendIdxEntries(normItems, normHints)
-					if len(entries) > 0 {
-						_ = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries)
+						idxEntries = append(idxEntries, ColdIndexEntry{
+							ItemIDHash:  ci.ItemIDHash,
+							GroupID:     ci.GroupID,
+							PointerHash: p.ptrHash,
+							AtMS:        ci.AtMS,
+							EnqueueLSN:  ci.EnqueueLSN,
+							MutLSN:      coldItemMutLSN(ci),
+							ColdLoc:     hint,
+							IsWheel:     false,
+							ItemID:      ci.ItemID,
+						})
 					}
 				}
 			}
-
+			if p.prioWritten {
+				appendWritten(p.prioItems, p.prioHints, false)
+			}
+			if p.normWritten {
+				appendWritten(p.normItems, p.normHints, true)
+			}
+			if moved == 0 {
+				return nil
+			}
+			var putErr error
+			if t.coldIdx != nil && len(idxEntries) > 0 {
+				putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries)
+				if putErr != nil {
+					t.recordColdIdxErr(putErr)
+				}
+			}
+			st := t.stripeOf(p.ptr)
 			st.mu.Lock()
-			ps = t.getOrCreatePointerLocked(st, ptr)
+			if psCur := st.ptrs[p.ptr]; psCur != nil {
+				if psCur.coldWheelCount >= moved {
+					psCur.coldWheelCount -= moved
+				} else {
+					psCur.coldWheelCount = 0
+				}
+				if psCur.coldWheelCount == 0 {
+					psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
+				}
+				if minAt < psCur.hw.coldFloorMS {
+					psCur.hw.coldFloorMS = minAt
+				}
+				if maxNorm > psCur.hw.coldTailMaxAtMS {
+					psCur.hw.coldTailMaxAtMS = maxNorm
+				}
+				t.updatePointerReadinessLocked(psCur, events)
+			}
+			if markDirty {
+				st.markColdDirtyLocked(p.ptrHash)
+			}
+			st.mu.Unlock()
+			return putErr
+		}
 
-			// Commit hotSlice items into HeadWindow.
-			for i := range hotSlice {
-				p := &hotSlice[i]
-				ci := p.ci
+		// Phase 1: execute ALL ColdFIFO AppendFIFO writes across ALL pointers.
+		for pi := range plans {
+			p := &plans[pi]
+			if len(p.prioItems) > 0 {
+				hints, err := t.cold.AppendFIFO(t.vshard, p.ptrHash, coldqueue.LanePriority, p.parked, p.prioItems)
+				if err != nil {
+					freeAllPlanHandles()
+					for pj := 0; pj < pi; pj++ {
+						_ = commitWrittenColdPlan(&plans[pj], true)
+					}
+					return 0, err
+				}
+				p.prioHints = hints
+				p.prioWritten = true
+				t.hasEverSpilled.Store(true)
+			}
+			if len(p.normItems) > 0 {
+				hints, err := t.cold.AppendFIFO(t.vshard, p.ptrHash, coldqueue.LaneNormal, p.parked, p.normItems)
+				if err != nil {
+					freeAllPlanHandles()
+					for pj := 0; pj <= pi; pj++ {
+						_ = commitWrittenColdPlan(&plans[pj], true)
+					}
+					return 0, err
+				}
+				p.normHints = hints
+				p.normWritten = true
+				t.hasEverSpilled.Store(true)
+			}
+		}
+
+		// Write ColdIndex entries for all ColdFIFO-appended items BEFORE
+		// committing any HeadWindow items.
+		if t.coldIdx != nil {
+			var allEntries []ColdIndexEntry
+			for pi := range plans {
+				p := &plans[pi]
+				appendIdxEntries := func(cis []coldqueue.ColdItem, hints []coldqueue.ColdLocHint) {
+					for i := range cis {
+						ci := &cis[i]
+						var hint coldqueue.ColdLocHint
+						if i < len(hints) {
+							hint = hints[i]
+						}
+						allEntries = append(allEntries, ColdIndexEntry{
+							ItemIDHash:  ci.ItemIDHash,
+							GroupID:     ci.GroupID,
+							PointerHash: p.ptrHash,
+							AtMS:        ci.AtMS,
+							EnqueueLSN:  ci.EnqueueLSN,
+							MutLSN:      coldItemMutLSN(ci),
+							ColdLoc:     hint,
+							IsWheel:     false,
+							ItemID:      ci.ItemID,
+						})
+					}
+				}
+				if p.prioWritten {
+					appendIdxEntries(p.prioItems, p.prioHints)
+				}
+				if p.normWritten {
+					appendIdxEntries(p.normItems, p.normHints)
+				}
+			}
+			if len(allEntries) > 0 {
+				if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), allEntries); putErr != nil {
+					t.recordColdIdxErr(putErr)
+					freeAllPlanHandles()
+					for pi := range plans {
+						p := &plans[pi]
+						if !p.prioWritten && !p.normWritten {
+							continue
+						}
+						moved := int64(len(p.prioItems) + len(p.normItems))
+						st := t.stripeOf(p.ptr)
+						st.mu.Lock()
+						if psCur := st.ptrs[p.ptr]; psCur != nil {
+							if psCur.coldWheelCount >= moved {
+								psCur.coldWheelCount -= moved
+							} else {
+								psCur.coldWheelCount = 0
+							}
+							if psCur.coldWheelCount == 0 {
+								psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
+							}
+							if p.minColdAtMS < psCur.hw.coldFloorMS {
+								psCur.hw.coldFloorMS = p.minColdAtMS
+							}
+							if p.maxNormAtMS > psCur.hw.coldTailMaxAtMS {
+								psCur.hw.coldTailMaxAtMS = p.maxNormAtMS
+							}
+							t.updatePointerReadinessLocked(psCur, events)
+						}
+						st.markColdDirtyLocked(p.ptrHash)
+						st.mu.Unlock()
+					}
+					return 0, putErr
+				}
+			}
+		}
+
+		// Phase 2: all ColdFIFO and ColdIndex writes succeeded — commit
+		// HeadWindow insertions and wheel->FIFO accounting across all pointers.
+		promoted := 0
+		for pi := range plans {
+			p := &plans[pi]
+			st := t.stripeOf(p.ptr)
+			st.mu.Lock()
+			ps := t.getOrCreatePointerLocked(st, p.ptr)
+
+			for i := range p.hotSlice {
+				hp := &p.hotSlice[i]
+				ci := hp.ci
 				mutLSN := coldItemMutLSN(ci)
 				t.trackerMu.Lock()
 				if t.tracker.HasItem(ci.ItemIDHash) ||
-					t.tombstones.IsColdItemDead(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
+					t.tombstones.IsColdItemDead(p.ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
 					t.trackerMu.Unlock()
-					_ = t.arena.Free(p.handle)
+					_ = t.arena.Free(hp.handle)
 					t.decPointerColdCountLocked(ps, 0, 1, true)
 					*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 					continue
@@ -623,11 +784,11 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					Attempt:             ci.Attempt,
 					ScavengeCount:       ci.ScavengeCount,
 					ProvisionalExpiries: ci.ProvisionalExpiries,
-					ArenaHandle:         p.handle,
-					EncodedLen:          p.encLen,
+					ArenaHandle:         hp.handle,
+					EncodedLen:          hp.encLen,
 				}) {
 					t.trackerMu.Unlock()
-					_ = t.arena.Free(p.handle)
+					_ = t.arena.Free(hp.handle)
 					t.decPointerColdCountLocked(ps, 0, 1, true)
 					*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 					continue
@@ -647,11 +808,8 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 				promoted++
 			}
 
-			// Update wheel count and FIFO watermarks for coldSlice items
-			// streamed directly into ColdFIFO (coldCount & backlogSize stay
-			// unchanged because they moved Cold Wheel -> Cold FIFO).
-			if len(coldSlice) > 0 {
-				moved := int64(len(coldSlice))
+			if len(p.coldSlice) > 0 {
+				moved := int64(len(p.coldSlice))
 				if ps.coldWheelCount >= moved {
 					ps.coldWheelCount -= moved
 				} else {
@@ -660,13 +818,13 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 				if ps.coldWheelCount == 0 {
 					ps.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
 				}
-				if minColdAtMS < ps.hw.coldFloorMS {
-					ps.hw.coldFloorMS = minColdAtMS
+				if p.minColdAtMS < ps.hw.coldFloorMS {
+					ps.hw.coldFloorMS = p.minColdAtMS
 				}
-				if maxNormAtMS > ps.hw.coldTailMaxAtMS {
-					ps.hw.coldTailMaxAtMS = maxNormAtMS
+				if p.maxNormAtMS > ps.hw.coldTailMaxAtMS {
+					ps.hw.coldTailMaxAtMS = p.maxNormAtMS
 				}
-				promoted += len(coldSlice)
+				promoted += len(p.coldSlice)
 			}
 
 			t.updatePointerReadinessLocked(ps, events)
@@ -783,12 +941,43 @@ func (t *Table) makeWheelCopyCheck() coldqueue.ItemTombstoneCheck {
 	}
 }
 
+// makeWheelCopyCheckUpTo returns a tombstone/superseded check for cold
+// maintenance (TrimDeadWheel, DefragStepItems) that ignores unpersisted
+// tombstones/rules/superseded entries committed above maxTombLSN.
+func (t *Table) makeWheelCopyCheckUpTo(maxTombLSN uint64) coldqueue.ItemTombstoneCheck {
+	if maxTombLSN == 0 {
+		return func(_ *coldqueue.ColdItem) bool { return false }
+	}
+	return func(ci *coldqueue.ColdItem) bool {
+		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
+		if !ok {
+			// Only treat an unregistered pointer as dead once all applied
+			// mutations (including any CancelPointer) are durably persisted.
+			return t.appliedLSN.Load() <= maxTombLSN
+		}
+		return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci), maxTombLSN)
+	}
+}
+
 // makePointerCopyCheck returns the leaf-locked tombstone/superseded check used
-// by PopFIFO and TrimDeadHead for ptr's cold FIFO.
+// by PopFIFO for ptr's cold FIFO.
 func (t *Table) makePointerCopyCheck(ptr PointerKey) coldqueue.ItemTombstoneCheck {
 	ptrHash := ptr.PointerHash()
 	scope := ptr.Scope.L4
 	return func(ci *coldqueue.ColdItem) bool {
 		return t.tombstones.IsColdItemDead(scope, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci))
+	}
+}
+
+// makePointerCopyCheckUpTo returns a persisted-LSN-gated tombstone/superseded
+// check for TrimDeadHead on ptr's cold FIFO.
+func (t *Table) makePointerCopyCheckUpTo(ptr PointerKey, maxTombLSN uint64) coldqueue.ItemTombstoneCheck {
+	if maxTombLSN == 0 {
+		return func(_ *coldqueue.ColdItem) bool { return false }
+	}
+	ptrHash := ptr.PointerHash()
+	scope := ptr.Scope.L4
+	return func(ci *coldqueue.ColdItem) bool {
+		return t.tombstones.IsColdItemDeadUpTo(scope, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci), maxTombLSN)
 	}
 }

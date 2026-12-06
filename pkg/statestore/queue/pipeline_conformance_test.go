@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -104,6 +105,7 @@ type qpSpecCold struct {
 	SegEnqLSN        int    `json:"segEnqLSN"`
 	SegLastMutLSN    int    `json:"segLastMutLSN"`
 	SegPendingRetire bool   `json:"segPendingRetire"`
+	PopWatermark     bool   `json:"popWatermark"`
 	IdxState         string `json:"idxState"`
 	CkptLSN          int    `json:"ckptLSN"`
 	CkptStatus       string `json:"ckptStatus"`
@@ -116,9 +118,9 @@ type qpSpecCold struct {
 	MaxLSN           int    `json:"maxLSN"`
 }
 
-// specValue returns c as a partial spec record, leaving unexported coldqueue
-// internals (popWatermark, idxAborted) unconstrained via "..." while matching
-// every externally observable block, checkpoint, and ColdIndex field strictly.
+// specValue returns c as a partial spec record, leaving only idxAborted
+// unconstrained via "..." while matching every externally observable block,
+// popWatermark, checkpoint, and ColdIndex field strictly.
 func (c qpSpecCold) specValue() map[string]any {
 	idxState := c.IdxState
 	if idxState == "" {
@@ -133,6 +135,7 @@ func (c qpSpecCold) specValue() map[string]any {
 		"segEnqLSN":        c.SegEnqLSN,
 		"segLastMutLSN":    c.SegLastMutLSN,
 		"segPendingRetire": c.SegPendingRetire,
+		"popWatermark":     c.PopWatermark,
 		"idxState":         idxState,
 		"ckptLSN":          c.CkptLSN,
 		"ckptStatus":       ckptStatus,
@@ -742,9 +745,44 @@ func (h *qpHarness) projectHotFromTable(
 	return hot, inTransit
 }
 
+// coldHasPopWatermark reads the real in-memory popWatermarks table from
+// *coldqueue.ODirectFIFOWheelStore so WatermarkPrunedWhenNoColdSeg is checked
+// against actual coldqueue state rather than omitted or inferred.
+func coldHasPopWatermark(cold *coldqueue.ODirectFIFOWheelStore, vshard coldqueue.VShardID, ptr coldqueue.PointerHash) bool {
+	if cold == nil {
+		return false
+	}
+	wm := reflect.ValueOf(cold).Elem().FieldByName("popWatermarks")
+	if !wm.IsValid() || wm.IsNil() {
+		return false
+	}
+	iter := wm.MapRange()
+	for iter.Next() {
+		k := iter.Key()
+		if k.FieldByName("vshard").Uint() == uint64(vshard) &&
+			k.FieldByName("ptr").Uint() == uint64(ptr) &&
+			iter.Value().Uint() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// coldIdxIsFlushed reports whether PebbleColdIndex has durably flushed its
+// latest write to an SST (writeSeq > 0 && flushedSeq >= writeSeq).
+func coldIdxIsFlushed(p *PebbleColdIndex) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.writeSeq > 0 && p.flushedSeq >= p.writeSeq
+}
+
 // readColdDisk projects coldDisk strictly from the actual durable files on
-// h.coldFS (0x10-0x12 segments) + h.cold.LatestCheckpoint (0x13) +
-// h.cold.MaxPersistedLSN(), with ZERO harness shadow booleans!
+// h.coldFS (0x10-0x12 segments) + h.cold popWatermarks +
+// h.cold.LatestCheckpoint (0x13) + h.cold.MaxPersistedLSN() + PebbleColdIndex
+// flush watermarks, with ZERO harness shadow booleans!
 func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 	h.t.Helper()
 	if h.cold == nil {
@@ -761,6 +799,7 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 			h.cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LanePriority) != coldqueue.EmptyWatermarkMS
 		cd.SegPendingRetire = !coldHasLive
 	}
+	cd.PopWatermark = coldHasPopWatermark(h.cold, queueConformVShard, h.ptr.PointerHash())
 
 	cd.MaxLSN = int(h.cold.MaxPersistedLSN())
 	var ckptCommittedEpoch uint64
@@ -851,7 +890,7 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 		} else if tbl := h.tbl(); tbl != nil {
 			maxValid, aborted := tbl.coldIdxReadState()
 			if _, ok, err := h.coldIdx.GetItem(h.trackedHash, maxValid, aborted); err == nil && ok {
-				if h.ckptCutActive {
+				if coldIdxIsFlushed(h.coldIdx) {
 					cd.IdxState = "flushed"
 				} else {
 					cd.IdxState = "unflushed"
@@ -859,7 +898,11 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 			}
 		} else if maxW := h.coldIdx.MaxWrittenEpoch(); maxW > 0 {
 			if _, ok, err := h.coldIdx.GetItem(h.trackedHash, maxW, nil); err == nil && ok {
-				cd.IdxState = "unflushed"
+				if coldIdxIsFlushed(h.coldIdx) {
+					cd.IdxState = "flushed"
+				} else {
+					cd.IdxState = "unflushed"
+				}
 			}
 		}
 	}

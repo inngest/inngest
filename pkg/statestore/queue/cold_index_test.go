@@ -606,10 +606,13 @@ func TestColdIndex_PebbleReopenAndLeftoverCkptCleanup(t *testing.T) {
 	require.NoError(t, idx.Flush(context.Background()))
 	require.NoError(t, idx.Close())
 
-	// Create a leftover checkpoint directory as if a crash occurred mid-snapshot.
+	// Create leftover checkpoint and install directories as if crashes occurred mid-snapshot/install.
 	leftover := dbDir + ".ckpt-999"
 	require.NoError(t, os.MkdirAll(leftover, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(leftover, "stale"), []byte("x"), 0o644))
+	leftoverInstall := dbDir + ".install"
+	require.NoError(t, os.MkdirAll(leftoverInstall, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(leftoverInstall, "partial"), []byte("y"), 0o644))
 
 	reopened, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dbDir})
 	require.NoError(t, err)
@@ -617,6 +620,8 @@ func TestColdIndex_PebbleReopenAndLeftoverCkptCleanup(t *testing.T) {
 
 	_, statErr := os.Stat(leftover)
 	require.ErrorIs(t, statErr, os.ErrNotExist, "OpenPebbleColdIndex must remove leftover .ckpt-* dirs")
+	_, installStatErr := os.Stat(leftoverInstall)
+	require.ErrorIs(t, installStatErr, os.ErrNotExist, "OpenPebbleColdIndex must remove leftover .install dir")
 	require.Equal(t, uint64(3), reopened.MaxWrittenEpoch())
 
 	got, ok, err := reopened.GetItem(e1.ItemIDHash, 3, nil)
@@ -767,4 +772,258 @@ func TestColdIndex_LockrankOrdering(t *testing.T) {
 	tombLeafMu.RUnlock()
 	ptrRegMu.RUnlock()
 	coldGate.Unlock()
+}
+
+func TestColdIndex_MarkDeletedBatchDuplicateMaxMutLSN(t *testing.T) {
+	sharedCache := pebble.NewCache(8 << 20)
+	defer sharedCache.Unref()
+
+	const grpNum = 88
+	grp := makeTestGroupID(grpNum)
+
+	eX := makeTestColdEntry("dup-X", grpNum, 1, 1000, 1, 20, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+	eY := makeTestColdEntry("dup-Y", grpNum, 1, 1100, 2, 100, 1, 1, 1, coldqueue.BlockTypeFIFODedicated, true, false)
+	eY2 := makeTestColdEntry("dup-Y2", grpNum, 1, 1150, 3, 100, 1, 1, 2, coldqueue.BlockTypeFIFODedicated, true, false)
+	eZ := makeTestColdEntry("dup-Z", grpNum, 1, 1200, 4, 25, 1, 1, 3, coldqueue.BlockTypeFIFODedicated, true, false)
+
+	verify := func(t *testing.T, idx ColdIndex) {
+		t.Helper()
+		_, ok, err := idx.GetItem(eX.ItemIDHash, 2, nil)
+		require.NoError(t, err)
+		require.False(t, ok, "X (MutLSN=20) must remain masked when {X,20} precedes {X,10} in one MarkDeleted batch")
+
+		_, ok, err = idx.GetItem(eY.ItemIDHash, 2, nil)
+		require.NoError(t, err)
+		require.False(t, ok, "Y (MutLSN=100) must remain masked when {Y,0} precedes {Y,5} in one MarkDeleted batch")
+
+		_, ok, err = idx.GetItem(eY2.ItemIDHash, 2, nil)
+		require.NoError(t, err)
+		require.False(t, ok, "Y2 (MutLSN=100) must remain masked when {Y2,5} precedes {Y2,0} in one MarkDeleted batch")
+
+		gotZ, ok, err := idx.GetItem(eZ.ItemIDHash, 2, nil)
+		require.NoError(t, err)
+		require.True(t, ok, "Z (MutLSN=25) must remain visible when merged MaxMutLSN is 20")
+		assertColdEntryEqual(t, eZ, gotZ, 1, true)
+
+		gItems, err := idx.ItemsByGroup(grp, 2, nil)
+		require.NoError(t, err)
+		require.Len(t, gItems, 1)
+		assertColdEntryEqual(t, eZ, gItems[0], 1, false)
+	}
+
+	for _, b := range coldIndexBackends(sharedCache) {
+		t.Run(b.name, func(t *testing.T) {
+			var diskDir string
+			var idx ColdIndex
+			if b.name == "PebbleDisk" {
+				diskDir = filepath.Join(t.TempDir(), "coldidx")
+				var err error
+				idx, err = OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: diskDir})
+				require.NoError(t, err)
+				defer func() {
+					if idx != nil {
+						_ = idx.Close()
+					}
+				}()
+			} else {
+				idx = b.open(t)
+			}
+
+			require.NoError(t, idx.PutBatch(1, []ColdIndexEntry{eX, eY, eY2, eZ}))
+			require.NoError(t, idx.Flush(context.Background()))
+
+			// Single MarkDeleted batch containing duplicate keys where narrower
+			// bounds follow broader bounds (and delete-all 0 both before & after).
+			require.NoError(t, idx.MarkDeleted(2, []ColdIndexDeleteKey{
+				{ItemIDHash: eX.ItemIDHash, GroupID: grp, MaxMutLSN: 20},
+				{ItemIDHash: eX.ItemIDHash, GroupID: grp, MaxMutLSN: 10},
+				{ItemIDHash: eY.ItemIDHash, GroupID: grp, MaxMutLSN: 0},
+				{ItemIDHash: eY.ItemIDHash, GroupID: grp, MaxMutLSN: 5},
+				{ItemIDHash: eY2.ItemIDHash, GroupID: grp, MaxMutLSN: 5},
+				{ItemIDHash: eY2.ItemIDHash, GroupID: grp, MaxMutLSN: 0},
+				{ItemIDHash: eZ.ItemIDHash, GroupID: grp, MaxMutLSN: 20},
+				{ItemIDHash: eZ.ItemIDHash, GroupID: grp, MaxMutLSN: 10},
+			}))
+
+			verify(t, idx)
+			require.NoError(t, idx.Flush(context.Background()))
+			verify(t, idx)
+
+			if diskDir != "" {
+				require.NoError(t, idx.Close())
+				idx = nil
+				reopened, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: diskDir})
+				require.NoError(t, err)
+				defer func() { _ = reopened.Close() }()
+				verify(t, reopened)
+			}
+		})
+	}
+}
+
+func TestPebbleColdIndex_FlushSurfacesBackgroundAndCompactionErrors(t *testing.T) {
+	idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir: "/coldidx-bgerr",
+		FS:  vfs.NewMem(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = idx.Close() }()
+
+	e1 := makeTestColdEntry("bg-1", 1, 1, 1000, 1, 1, 1, 1, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+	require.NoError(t, idx.PutBatch(1, []ColdIndexEntry{e1}))
+	require.NoError(t, idx.Flush(context.Background()))
+
+	// 1. When writeSeq == flushedSeq, Flush MUST surface an active lastBgErr.
+	bgErr := errors.New("injected background error")
+	idx.lastBgErr.Store(&bgErr)
+	require.ErrorIs(t, idx.Flush(context.Background()), bgErr)
+
+	// 2. When a compaction error is active, a later successful flush MUST NOT
+	//    clobber lastCompactionErr and Flush MUST still return it.
+	idx.lastBgErr.Store(nil)
+	compErr := errors.New("injected compaction error")
+	idx.lastCompactionErr.Store(&compErr)
+	require.ErrorIs(t, idx.Flush(context.Background()), compErr)
+
+	e2 := makeTestColdEntry("bg-2", 1, 2, 2000, 2, 2, 2, 2, 0, coldqueue.BlockTypeFIFODedicated, true, false)
+	require.NoError(t, idx.PutBatch(2, []ColdIndexEntry{e2}))
+	require.ErrorIs(t, idx.Flush(context.Background()), compErr)
+	require.ErrorIs(t, idx.BackgroundError(), compErr)
+
+	// Once compaction error clears, Flush succeeds cleanly.
+	idx.lastCompactionErr.Store(nil)
+	require.NoError(t, idx.Flush(context.Background()))
+	require.NoError(t, idx.BackgroundError())
+}
+
+func TestPebbleColdIndex_ConcurrentPinCloseAndInstallIO(t *testing.T) {
+	t.Run("ReadSnapshotChunkForPin_vs_Close", func(t *testing.T) {
+		for iter := range 10 {
+			baseDir := t.TempDir()
+			dbDir := filepath.Join(baseDir, fmt.Sprintf("coldidx-%d", iter))
+			idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dbDir})
+			require.NoError(t, err)
+
+			entries := make([]ColdIndexEntry, 32)
+			for i := range entries {
+				entries[i] = makeTestColdEntry(fmt.Sprintf("pin-close-%d-%d", iter, i), uint64(i%4), uint64(i), int64(1000+i), uint64(i+1), uint64(i+1), uint32(i+1), 1, uint16(i), coldqueue.BlockTypeFIFODedicated, true, false)
+			}
+			require.NoError(t, idx.PutBatch(1, entries))
+			require.NoError(t, idx.Flush(context.Background()))
+
+			pinID, files, unpin, err := idx.PinSnapshotWithHandle()
+			require.NoError(t, err)
+			require.NotEmpty(t, files)
+
+			var target ColdIndexSnapshotFile
+			for _, sf := range files {
+				if sf.Size > 0 {
+					target = sf
+					break
+				}
+			}
+			require.NotEmpty(t, target.Name)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range 6 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					buf := make([]byte, 256)
+					<-start
+					for range 40 {
+						_, rErr := idx.ReadSnapshotChunkForPin(pinID, target.Name, 0, buf)
+						if rErr != nil && !errors.Is(rErr, io.EOF) {
+							// Expected once Close or unpin invalidates the pin.
+							return
+						}
+					}
+				}()
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = idx.Close()
+			}()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				unpin()
+			}()
+
+			close(start)
+			wg.Wait()
+
+			// After Close returns, zero leftover .ckpt-* directories may remain.
+			entriesOnDisk, err := os.ReadDir(baseDir)
+			require.NoError(t, err)
+			for _, de := range entriesOnDisk {
+				require.NotContains(t, de.Name(), ".ckpt-", "leftover checkpoint dir after Close: %s", de.Name())
+			}
+		}
+	})
+
+	t.Run("WriteSnapshotChunk_vs_AbortSnapshotInstall", func(t *testing.T) {
+		for iter := range 10 {
+			baseDir := t.TempDir()
+			dbDir := filepath.Join(baseDir, fmt.Sprintf("coldidx-install-%d", iter))
+			idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{Dir: dbDir})
+			require.NoError(t, err)
+
+			require.NoError(t, idx.WipeForInstall())
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			errCh := make(chan error, 16)
+			payload := bytes.Repeat([]byte("chunk-data-"), 64)
+
+			for w := range 6 {
+				w := w
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					name := fmt.Sprintf("file-%d.sst", w)
+					<-start
+					for off := int64(0); off < int64(len(payload)*8); off += int64(len(payload)) {
+						if wErr := idx.WriteSnapshotChunk(name, off, payload); wErr != nil {
+							if !errors.Is(wErr, ErrColdIndexInstallNotActive) && !errors.Is(wErr, ErrColdIndexClosed) {
+								errCh <- fmt.Errorf("unexpected WriteSnapshotChunk error: %w", wErr)
+							}
+							return
+						}
+					}
+					if fErr := idx.FinalizeSnapshotFile(name); fErr != nil {
+						if !errors.Is(fErr, ErrColdIndexInstallNotActive) && !errors.Is(fErr, ErrColdIndexClosed) {
+							errCh <- fmt.Errorf("unexpected FinalizeSnapshotFile error: %w", fErr)
+						}
+					}
+				}()
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if aErr := idx.AbortSnapshotInstall(); aErr != nil {
+					errCh <- fmt.Errorf("AbortSnapshotInstall: %w", aErr)
+				}
+			}()
+
+			close(start)
+			wg.Wait()
+			close(errCh)
+			for e := range errCh {
+				require.NoError(t, e)
+			}
+
+			_, statErr := os.Stat(dbDir + ".install")
+			require.ErrorIs(t, statErr, os.ErrNotExist, "staging dir must be removed after AbortSnapshotInstall")
+			require.NoError(t, idx.Close())
+		}
+	})
 }
