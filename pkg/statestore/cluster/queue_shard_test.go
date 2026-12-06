@@ -176,13 +176,13 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 
-	// Commit 3 keeps ShardKindQueue out of knownShardKinds while supporting
-	// String/ParseShardKind and Replica wiring.
+	// ShardKindQueue is a valid known shard kind supporting String/ParseShardKind
+	// and Replica wiring.
 	parsed, err := ParseShardKind("queue")
 	require.NoError(t, err)
 	require.Equal(t, ShardKindQueue, parsed)
 	require.Equal(t, "queue", ShardKindQueue.String())
-	require.False(t, NewShardKindSet(ShardKindQueue).Valid())
+	require.True(t, NewShardKindSet(ShardKindQueue).Valid())
 
 	coord, tbl, shardID, primaryID, _ := prereqTwoNodeKVTable(t, clk)
 	mt := NewMemTransport(clk)

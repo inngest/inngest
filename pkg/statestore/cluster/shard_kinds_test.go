@@ -11,9 +11,10 @@ import (
 )
 
 var (
-	runOnly  = cluster.NewShardKindSet(cluster.ShardKindRun)
-	idemOnly = cluster.NewShardKindSet(cluster.ShardKindIdem)
-	kvOnly   = cluster.NewShardKindSet(cluster.ShardKindKV)
+	runOnly   = cluster.NewShardKindSet(cluster.ShardKindRun)
+	idemOnly  = cluster.NewShardKindSet(cluster.ShardKindIdem)
+	kvOnly    = cluster.NewShardKindSet(cluster.ShardKindKV)
+	queueOnly = cluster.NewShardKindSet(cluster.ShardKindQueue)
 )
 
 // pooledNodes returns n1 to n3, which accept only run shards, and n4 to n6,
@@ -48,30 +49,40 @@ func TestShardKindSet(t *testing.T) {
 	require.True(t, all.Accepts(cluster.ShardKindRun))
 	require.True(t, all.Accepts(cluster.ShardKindIdem))
 	require.True(t, all.Accepts(cluster.ShardKindKV))
+	require.True(t, all.Accepts(cluster.ShardKindQueue))
 	require.True(t, all.Valid())
 	require.Equal(t, all, cluster.NewShardKindSet())
 
 	require.True(t, runOnly.Accepts(cluster.ShardKindRun))
 	require.False(t, runOnly.Accepts(cluster.ShardKindIdem))
 	require.False(t, runOnly.Accepts(cluster.ShardKindKV))
+	require.False(t, runOnly.Accepts(cluster.ShardKindQueue))
 	require.True(t, idemOnly.Accepts(cluster.ShardKindIdem))
 	require.False(t, idemOnly.Accepts(cluster.ShardKindRun))
 	require.False(t, idemOnly.Accepts(cluster.ShardKindKV))
+	require.False(t, idemOnly.Accepts(cluster.ShardKindQueue))
 	require.True(t, kvOnly.Accepts(cluster.ShardKindKV))
 	require.False(t, kvOnly.Accepts(cluster.ShardKindRun))
 	require.False(t, kvOnly.Accepts(cluster.ShardKindIdem))
+	require.False(t, kvOnly.Accepts(cluster.ShardKindQueue))
 	require.True(t, kvOnly.Valid())
+	require.True(t, queueOnly.Accepts(cluster.ShardKindQueue))
+	require.False(t, queueOnly.Accepts(cluster.ShardKindRun))
+	require.False(t, queueOnly.Accepts(cluster.ShardKindIdem))
+	require.False(t, queueOnly.Accepts(cluster.ShardKindKV))
+	require.True(t, queueOnly.Valid())
 
 	both := cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem)
 	require.True(t, both.Accepts(cluster.ShardKindRun))
 	require.True(t, both.Accepts(cluster.ShardKindIdem))
 	require.False(t, both.Accepts(cluster.ShardKindKV), "a set that names kinds does not accept a kind it does not name")
+	require.False(t, both.Accepts(cluster.ShardKindQueue), "a set that names kinds does not accept a kind it does not name")
 	require.True(t, both.Valid())
-	require.False(t, cluster.NewShardKindSet(cluster.ShardKind(4)).Valid())
+	require.False(t, cluster.NewShardKindSet(cluster.ShardKind(5)).Valid())
 	require.False(t, cluster.NewShardKindSet(cluster.ShardKind(99)).Valid())
 	require.False(t, cluster.NewShardKindSet(cluster.ShardKind(0)).Valid())
 
-	for _, kind := range []cluster.ShardKind{cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV} {
+	for _, kind := range []cluster.ShardKind{cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV, cluster.ShardKindQueue} {
 		parsed, err := cluster.ParseShardKind(kind.String())
 		require.NoError(t, err)
 		require.Equal(t, kind, parsed)

@@ -409,13 +409,11 @@ func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 	})
 }
 
-// hubSelectCount returns how many times readyHub.SelectNext returned a
+// hubSelectCount returns how many times ReadyHub.SelectNext returned a
 // pointer.  ClaimWork sends one ClaimBatch for each of those passes, so the
 // count is the number of ClaimBatch calls on the pointer.
-func hubSelectCount(h *readyHub) uint64 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.selectSeq
+func hubSelectCount(h *stqueue.ReadyHub) uint64 {
+	return h.SelectSeq()
 }
 
 // TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer checks InvDispatchNoSpin
@@ -697,7 +695,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 		require.NoError(t, err)
 
 		// WaitForReady with lookaheadMS=1000 MUST return immediately (nil), not block!
-		err = lb.hub.WaitForReady(ctx, 1000, clk.NowMS()+5000, 5*time.Second, clk)
+		err = lb.hub.WaitForReady(ctx, 1000, clk.NowMS()+5000, 5*time.Second)
 		require.NoError(t, err)
 
 		resp, err := lb.ClaimWork(ctx, ClaimWorkReq{
@@ -860,12 +858,9 @@ func TestInvariant_ClaimWorkSecondWaiterWakesOnRemainingDueWork(t *testing.T) {
 		}()
 	}
 
-	// Wait until both goroutines are parked in readyHub.waiters.
+	// Wait until both goroutines are parked in ReadyHub waiters.
 	require.Eventually(t, func() bool {
-		lb.hub.mu.Lock()
-		n := len(lb.hub.waiters)
-		lb.hub.mu.Unlock()
-		return n == 2
+		return lb.hub.WaiterCount() == 2
 	}, time.Second, 2*time.Millisecond)
 
 	// Enqueue two items with the exact same AtMS on the same pointer.

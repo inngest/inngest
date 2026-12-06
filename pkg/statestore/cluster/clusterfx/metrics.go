@@ -27,6 +27,7 @@ var (
 		cluster.ShardKindRun.String(),
 		cluster.ShardKindIdem.String(),
 		cluster.ShardKindKV.String(),
+		cluster.ShardKindQueue.String(),
 	}
 	baseShardGaugeKeys = []shardGaugeKey{
 		{shardKind: cluster.ShardKindRun.String(), role: "primary", mode: cluster.ModePrimary.String()},
@@ -35,6 +36,8 @@ var (
 		{shardKind: cluster.ShardKindIdem.String(), role: "follower", mode: cluster.ModeFollower.String()},
 		{shardKind: cluster.ShardKindKV.String(), role: "primary", mode: cluster.ModePrimary.String()},
 		{shardKind: cluster.ShardKindKV.String(), role: "follower", mode: cluster.ModeFollower.String()},
+		{shardKind: cluster.ShardKindQueue.String(), role: "primary", mode: cluster.ModePrimary.String()},
+		{shardKind: cluster.ShardKindQueue.String(), role: "follower", mode: cluster.ModeFollower.String()},
 	}
 )
 
@@ -278,6 +281,8 @@ func shardKindLabel(k cluster.ShardKind) string {
 		return cluster.ShardKindIdem.String()
 	case cluster.ShardKindKV:
 		return cluster.ShardKindKV.String()
+	case cluster.ShardKindQueue:
+		return cluster.ShardKindQueue.String()
 	default:
 		return "unknown"
 	}

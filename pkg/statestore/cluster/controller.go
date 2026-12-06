@@ -914,21 +914,36 @@ func (c *Controller) AllowLatencyShrink(t *Table, shardID uint32, followerID str
 	if t.RF > 1 && len(shard.InSync)-1 == 1 {
 		rf1Count := 0
 		total := 0
-		if shard.Kind == ShardKindRun && len(t.RunShardIDs) > 0 {
+		switch {
+		case shard.Kind == ShardKindRun && len(t.RunShardIDs) > 0:
 			total = len(t.RunShardIDs)
 			for _, id := range t.RunShardIDs {
 				if len(t.Shards[id].InSync) == 1 {
 					rf1Count++
 				}
 			}
-		} else if shard.Kind == ShardKindIdem && len(t.IdemShardIDs) > 0 {
+		case shard.Kind == ShardKindIdem && len(t.IdemShardIDs) > 0:
 			total = len(t.IdemShardIDs)
 			for _, id := range t.IdemShardIDs {
 				if len(t.Shards[id].InSync) == 1 {
 					rf1Count++
 				}
 			}
-		} else {
+		case shard.Kind == ShardKindKV && len(t.KVShardIDs) > 0:
+			total = len(t.KVShardIDs)
+			for _, id := range t.KVShardIDs {
+				if len(t.Shards[id].InSync) == 1 {
+					rf1Count++
+				}
+			}
+		case shard.Kind == ShardKindQueue && len(t.QueueShardIDs) > 0:
+			total = len(t.QueueShardIDs)
+			for _, id := range t.QueueShardIDs {
+				if len(t.Shards[id].InSync) == 1 {
+					rf1Count++
+				}
+			}
+		default:
 			total = len(t.Shards)
 			for _, s := range t.Shards {
 				if len(s.InSync) == 1 {

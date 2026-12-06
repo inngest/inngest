@@ -19,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -86,6 +87,17 @@ type NodeConfig struct {
 	KVSweepBatchLimit          int
 	KVPebbleFS                 vfs.FS
 
+	QueueUseMemCold             bool
+	QueueUseMemColdIndex        bool
+	QueueColdIndexMemTableBytes int
+	QueuePebbleFS               vfs.FS
+	QueueOverlayBytes           int64
+	QueueOverlayPressureBytes   int64
+	QueueTableOpts              func(shardID uint32) stqueue.TableOptions
+	QueueLeaderInterval         time.Duration
+	QueueMaintInterval          time.Duration
+	ClaimWorkLimit              int
+
 	CatchupBandwidthBytesPerSec int64
 	AckTimeout                  time.Duration
 	SlowFollowerThresholdUS     uint64
@@ -106,7 +118,7 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	if c.ReportInterval <= 0 {
 		c.ReportInterval = defaultNodeReportInterval
 	}
-	return c.withKVDefaults()
+	return c.withKVDefaults().withQueueDefaults()
 }
 
 // reclaimableStore is implemented by shard stores that advance their
@@ -135,6 +147,8 @@ type mountedShard struct {
 	kv            *KVShard
 	kvPebble      bool
 	kvBulkReadSem chan struct{}
+	queue         *QueueShard
+	queuePebble   bool
 	store         shardStore
 	snap          FileSnapshotStore
 	reclaimer     *DeferredReclaimer
@@ -164,6 +178,9 @@ func (ms *mountedShard) mountedStore() shardStore {
 	}
 	if ms.kv != nil {
 		return ms.kv
+	}
+	if ms.queue != nil {
+		return ms.queue
 	}
 	return nil
 }
@@ -254,6 +271,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("cluster: NodeConfig.ClaimTTL must be > 0 (got %v): %w", cfg.ClaimTTL, statestore.ErrInvalidArg)
 	}
 	if err := cfg.validateKVConfig(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateQueueConfig(); err != nil {
 		return nil, err
 	}
 	cfg = cfg.withDefaults()
@@ -439,6 +459,12 @@ func (n *Node) Start(ctx context.Context) error {
 		return ErrReplicaClosed
 	}
 	if !n.startBGGoroutine(func() { n.kvSweepLoop(n.nodeCtx) }) {
+		return ErrReplicaClosed
+	}
+	if !n.startBGGoroutine(func() { n.queueLeaderLoop(n.nodeCtx) }) {
+		return ErrReplicaClosed
+	}
+	if !n.startBGGoroutine(func() { n.queueMaintLoop(n.nodeCtx) }) {
 		return ErrReplicaClosed
 	}
 	return nil
@@ -1294,6 +1320,11 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			return nil, err
 		}
 
+	case ShardKindQueue:
+		if err := n.mountQueueShard(sr, coldFS, auxFS, ms, &repCfg); err != nil {
+			return nil, err
+		}
+
 	default:
 		return nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, sr.Kind, sr.ShardID)
 	}
@@ -1431,7 +1462,7 @@ func syncOSDir(dir string) error {
 
 func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catchupFS sys.FileStore, err error) {
 	switch kind {
-	case ShardKindRun, ShardKindIdem, ShardKindKV:
+	case ShardKindRun, ShardKindIdem, ShardKindKV, ShardKindQueue:
 	default:
 		return nil, nil, nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, kind, shardID)
 	}
@@ -1465,6 +1496,15 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "kv"))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("cluster: open kv dir for shard %d: %w", shardID, err)
+		}
+	case ShardKindQueue:
+		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "queue"))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("cluster: open queue dir for shard %d: %w", shardID, err)
+		}
+		auxFS, err = sys.NewOSFileStore(filepath.Join(base, "queue-idx"))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("cluster: open queue-idx dir for shard %d: %w", shardID, err)
 		}
 	default:
 		return nil, nil, nil, fmt.Errorf("%w: unknown shard kind %d for shard %d", ErrInvalidCommand, kind, shardID)
@@ -1884,10 +1924,10 @@ func (n *Node) mapFencedError(shardID uint32, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
 		return err
 	}
-	if !errors.Is(err, engine.ErrFenced) {
+	if !errors.Is(err, engine.ErrFenced) && !errors.Is(err, stqueue.ErrFenced) {
 		return err
 	}
 	tbl := n.currentTable()

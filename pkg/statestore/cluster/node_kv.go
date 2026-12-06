@@ -257,16 +257,18 @@ func (n *Node) KVMetrics() KVNodeMetrics {
 	return out
 }
 
-func (n *Node) mountedPebbleKVCount() int {
+func (n *Node) mountedPebbleCounts() (kvCount, queueCount int) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	count := 0
 	for _, ms := range n.replicas {
 		if ms.kv != nil && ms.kvPebble {
-			count++
+			kvCount++
+		}
+		if ms.queue != nil && ms.queuePebble {
+			queueCount++
 		}
 	}
-	return count
+	return kvCount, queueCount
 }
 
 func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig) error {
@@ -281,12 +283,14 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 			backend = NewMemKVSnapshotter(nil)
 		}
 	} else {
-		mountedPebbleKV := n.mountedPebbleKVCount()
-		if err := ValidateKVCacheBudget(
+		kvCount, queueCount := n.mountedPebbleCounts()
+		if err := ValidateSharedPebbleCacheBudget(
 			n.cfg.KVCacheBytes,
-			int64(n.cfg.KVMemTableBytes),
-			mountedPebbleKV+1,
 			n.cfg.KVMinBlockCacheBytes,
+			kvCount+1,
+			int64(n.cfg.KVMemTableBytes),
+			queueCount,
+			int64(n.cfg.QueueColdIndexMemTableBytes),
 		); err != nil {
 			return fmt.Errorf("cluster: mount kv shard %d: %w", sr.ShardID, err)
 		}
@@ -341,7 +345,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		DeferEngineApply:     true,
 		OverlayBytes:         n.cfg.KVOverlayBytes,
 		OverlayPressureBytes: n.cfg.KVOverlayPressureBytes,
-		OnOverlayPressure:    n.signalKVCommitPersist,
+		OnOverlayPressure:    n.signalCommitPersist,
 	})
 	if err != nil {
 		return fmt.Errorf("cluster: open kv shard %d: %w", sr.ShardID, err)
@@ -356,12 +360,27 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 	return nil
 }
 
-func (n *Node) signalKVCommitPersist() {
+type deferredApplyShard interface {
+	ShardID() uint32
+	HasPendingApply() bool
+	NotifyPersistedCommit()
+}
+
+var (
+	_ deferredApplyShard = (*KVShard)(nil)
+	_ deferredApplyShard = (*QueueShard)(nil)
+)
+
+func (n *Node) signalCommitPersist() {
 	n.kvMetrics.overlayPressureWakes.Add(1)
 	select {
 	case n.kvPersistWakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func (n *Node) signalKVCommitPersist() {
+	n.signalCommitPersist()
 }
 
 func (n *Node) mountedKVShards() []*KVShard {
@@ -380,9 +399,28 @@ func (n *Node) mountedKVShards() []*KVShard {
 	return kvShards
 }
 
-// hasUnpersistedKVCommit reports whether at least one mounted KV shard has a
-// committed LSN ahead of its durably persisted commit watermark in the WAL.
-func (n *Node) hasUnpersistedKVCommit(kvShards []*KVShard) bool {
+func (n *Node) mountedDeferredApplyShards() []deferredApplyShard {
+	n.mu.RLock()
+	if n.closed {
+		n.mu.RUnlock()
+		return nil
+	}
+	shards := make([]deferredApplyShard, 0, len(n.replicas))
+	for _, ms := range n.replicas {
+		if ms.kv != nil {
+			shards = append(shards, ms.kv)
+		} else if ms.queue != nil {
+			shards = append(shards, ms.queue)
+		}
+	}
+	n.mu.RUnlock()
+	return shards
+}
+
+// hasUnpersistedCommit reports whether at least one mounted deferred-apply
+// shard (KV or Queue) has a committed LSN ahead of its durably persisted
+// commit watermark in the WAL.
+func (n *Node) hasUnpersistedCommit(shards []deferredApplyShard) bool {
 	if n.walCoord == nil {
 		return false
 	}
@@ -390,8 +428,8 @@ func (n *Node) hasUnpersistedKVCommit(kvShards []*KVShard) bool {
 	if w == nil {
 		return false
 	}
-	for _, kv := range kvShards {
-		sid := kv.ShardID()
+	for _, sh := range shards {
+		sid := sh.ShardID()
 		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
 			return true
 		}
@@ -399,10 +437,11 @@ func (n *Node) hasUnpersistedKVCommit(kvShards []*KVShard) bool {
 	return false
 }
 
-// hasUnpersistedKVCommitBlockingApply reports whether any mounted KV shard has
-// an unpersisted commit watermark and has already drained its previously
-// persisted records, so persisting wal.ckpt now will immediately unblock apply.
-func (n *Node) hasUnpersistedKVCommitBlockingApply(kvShards []*KVShard) bool {
+// hasUnpersistedCommitBlockingApply reports whether any mounted deferred-apply
+// shard has an unpersisted commit watermark and has already drained its
+// previously persisted records, so persisting wal.ckpt now will immediately
+// unblock apply or spill.
+func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bool {
 	if n.walCoord == nil {
 		return false
 	}
@@ -410,27 +449,29 @@ func (n *Node) hasUnpersistedKVCommitBlockingApply(kvShards []*KVShard) bool {
 	if w == nil {
 		return false
 	}
-	for _, kv := range kvShards {
-		sid := kv.ShardID()
-		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) && !kv.HasPendingApply() {
+	for _, sh := range shards {
+		sid := sh.ShardID()
+		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) && !sh.HasPendingApply() {
 			return true
 		}
 	}
 	return false
 }
 
-// PersistKVCommitsNow executes one synchronous node-wide KV commit-persistence
-// and apply-notification pass. When no KV shards are mounted or no mounted KV
-// shard has an unpersisted commit watermark, it skips wal.ckpt I/O completely
-// and still wakes any KV shard with pending apply work.
+// PersistKVCommitsNow executes one synchronous node-wide commit-persistence
+// and apply-notification pass across all mounted deferred-apply shards (KV and
+// Queue). When no such shards are mounted or none has an unpersisted commit
+// watermark, it skips wal.ckpt I/O completely and still wakes any shard with
+// pending apply work.
 func (n *Node) PersistKVCommitsNow() error {
-	kvShards := n.mountedKVShards()
-	if len(kvShards) == 0 {
+	shards := n.mountedDeferredApplyShards()
+	if len(shards) == 0 {
 		return nil
 	}
 
 	var persistErr error
-	if n.hasUnpersistedKVCommit(kvShards) {
+	persistedAny := false
+	if n.hasUnpersistedCommit(shards) {
 		if w := n.walCoord.WAL(); w != nil {
 			start := n.clock.MonoNow()
 			err := w.PersistCommittedAll()
@@ -438,13 +479,19 @@ func (n *Node) PersistKVCommitsNow() error {
 			n.recordKVPersist(elapsedNS, err)
 			if err != nil && !errors.Is(err, wal.ErrWALClosed) {
 				persistErr = err
+			} else if err == nil {
+				persistedAny = true
 			}
 		}
 	}
 
-	for _, kv := range kvShards {
-		if kv.HasPendingApply() {
-			kv.NotifyPersistedCommit()
+	for _, sh := range shards {
+		if sh.HasPendingApply() {
+			sh.NotifyPersistedCommit()
+		} else if persistedAny {
+			if _, isQueue := sh.(*QueueShard); isQueue {
+				sh.NotifyPersistedCommit()
+			}
 		}
 	}
 	return persistErr
@@ -542,19 +589,19 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 	}
 
 	runEarlyPass := func() {
-		kvShards := n.mountedKVShards()
-		if len(kvShards) == 0 {
+		shards := n.mountedDeferredApplyShards()
+		if len(shards) == 0 {
 			return
 		}
-		if n.hasUnpersistedKVCommitBlockingApply(kvShards) {
+		if n.hasUnpersistedCommitBlockingApply(shards) {
 			runPersistPass()
 			return
 		}
-		// Skip wal.ckpt rewrite when no KV shard is blocked on an unpersisted
+		// Skip wal.ckpt rewrite when no shard is blocked on an unpersisted
 		// commit watermark; wake any shard with pending apply work with zero I/O.
-		for _, kv := range kvShards {
-			if kv.HasPendingApply() {
-				kv.NotifyPersistedCommit()
+		for _, sh := range shards {
+			if sh.HasPendingApply() {
+				sh.NotifyPersistedCommit()
 			}
 		}
 		lastPersistMono = n.clock.MonoNow()
@@ -562,22 +609,22 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 	}
 
 	runPeriodicPass := func() {
-		kvShards := n.mountedKVShards()
-		if len(kvShards) == 0 {
+		shards := n.mountedDeferredApplyShards()
+		if len(shards) == 0 {
 			return
 		}
 		now := n.clock.MonoNow()
 		if now-lastCkptMono >= ckptFallbackInterval {
-			if n.hasUnpersistedKVCommit(kvShards) {
+			if n.hasUnpersistedCommit(shards) {
 				runPersistPass()
 				return
 			}
 			lastCkptMono = now
 		}
 		// Zero-I/O apply drain using WAL-piggybacked persisted commit watermarks.
-		for _, kv := range kvShards {
-			if kv.HasPendingApply() {
-				kv.NotifyPersistedCommit()
+		for _, sh := range shards {
+			if sh.HasPendingApply() {
+				sh.NotifyPersistedCommit()
 			}
 		}
 	}

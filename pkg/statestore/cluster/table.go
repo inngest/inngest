@@ -12,6 +12,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -62,7 +63,7 @@ func ParseShardKind(name string) (ShardKind, error) {
 type ShardKindSet uint32
 
 // knownShardKinds contains every kind that the table can place.
-const knownShardKinds = ShardKindSet(1<<ShardKindRun | 1<<ShardKindIdem | 1<<ShardKindKV)
+const knownShardKinds = ShardKindSet(1<<ShardKindRun | 1<<ShardKindIdem | 1<<ShardKindKV | 1<<ShardKindQueue)
 
 // NewShardKindSet returns the set that accepts only the given kinds.
 func NewShardKindSet(kinds ...ShardKind) ShardKindSet {
@@ -192,10 +193,13 @@ type Table struct {
 	// filled by CmdInit and no command changes it, so a key never moves to
 	// a different shard.
 	IdemSlots  SlotTable `json:"idem_slots"`
-	KVShardIDs []uint32  `json:"kv_shard_ids,omitempty"`
+	KVShardIDs []uint32 `json:"kv_shard_ids,omitempty"`
 	// KVSlots maps each slot to the KV shard that owns its keys.
-	KVSlots SlotTable        `json:"kv_slots"`
-	Epochs  []PlacementEpoch `json:"epochs"`
+	KVSlots       SlotTable `json:"kv_slots"`
+	QueueShardIDs []uint32  `json:"queue_shard_ids,omitempty"`
+	// QueueSlots maps each slot to the queue shard that owns its group scopes.
+	QueueSlots SlotTable        `json:"queue_slots"`
+	Epochs     []PlacementEpoch `json:"epochs"`
 }
 
 // LeaseTTL returns the cluster-authoritative monotonic lease duration, falling
@@ -255,6 +259,7 @@ type Command struct {
 	NumRunShards        int       `json:"num_run_shards,omitempty"`
 	NumIdemShards       int       `json:"num_idem_shards,omitempty"`
 	NumKVShards         int       `json:"num_kv_shards,omitempty"`
+	NumQueueShards      int       `json:"num_queue_shards,omitempty"`
 	InitialEpochStartMS int64     `json:"initial_epoch_start_ms,omitempty"`
 	LeaseTTLMS          int64     `json:"lease_ttl_ms,omitempty"`
 	MaxDriftMS          int64     `json:"max_drift_ms,omitempty"`
@@ -377,6 +382,8 @@ func (t *Table) Clone() *Table {
 		IdemSlots:      t.IdemSlots.Clone(),
 		KVShardIDs:     slices.Clone(t.KVShardIDs),
 		KVSlots:        t.KVSlots.Clone(),
+		QueueShardIDs:  slices.Clone(t.QueueShardIDs),
+		QueueSlots:     t.QueueSlots.Clone(),
 		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
@@ -404,6 +411,7 @@ func (t *Table) normalize() {
 	slices.Sort(t.RunShardIDs)
 	slices.Sort(t.IdemShardIDs)
 	slices.Sort(t.KVShardIDs)
+	slices.Sort(t.QueueShardIDs)
 	for i := range t.Epochs {
 		ep := &t.Epochs[i]
 		cum := make([]uint64, len(ep.Shards))
@@ -528,6 +536,43 @@ func (t *Table) RouteKV(slot uint16) (ShardRow, bool) {
 // zero heap allocations.
 func (t *Table) RouteKVKey(k kvstore.Key) (ShardRow, bool) {
 	return t.RouteKV(KVSlot(k))
+}
+
+// RouteQueue resolves a queue routing slot deterministically to its queue shard
+// with zero heap allocations.
+func (t *Table) RouteQueue(slot uint16) (ShardRow, bool) {
+	if t == nil {
+		return ShardRow{}, false
+	}
+	shardID, ok := t.QueueSlots.Route(slot)
+	if !ok {
+		return ShardRow{}, false
+	}
+	row, ok := t.Shards[shardID]
+	if !ok || row.Kind != ShardKindQueue {
+		return ShardRow{}, false
+	}
+	return row, true
+}
+
+// RouteQueueGroup resolves a queue group scope (ScopePath.L4) deterministically
+// to its queue shard with zero heap allocations.
+func (t *Table) RouteQueueGroup(groupScope [16]byte) (ShardRow, bool) {
+	return t.RouteQueue(QueueSlot(groupScope))
+}
+
+// RouteQueueLease resolves a queue lease token to its owning queue shard using
+// the shard ID encoded in the top 20 bits of leaseToken.
+func (t *Table) RouteQueueLease(leaseToken uint64) (ShardRow, bool) {
+	if t == nil {
+		return ShardRow{}, false
+	}
+	shardID := stqueue.ShardIDFromLeaseToken(leaseToken)
+	row, ok := t.Shards[shardID]
+	if !ok || row.Kind != ShardKindQueue {
+		return ShardRow{}, false
+	}
+	return row, true
 }
 
 // CheckCreateClockSkew rejects run creations whose ULID timestamp lies further
@@ -729,7 +774,10 @@ func (t *Table) applyInit(cmd Command) error {
 	if cmd.NumKVShards < 0 {
 		return fmt.Errorf("%w: NumKVShards must be >= 0, got %d", ErrInvalidCommand, cmd.NumKVShards)
 	}
-	if cmd.NumRunShards+cmd.NumIdemShards+cmd.NumKVShards < 1 {
+	if cmd.NumQueueShards < 0 {
+		return fmt.Errorf("%w: NumQueueShards must be >= 0, got %d", ErrInvalidCommand, cmd.NumQueueShards)
+	}
+	if cmd.NumRunShards+cmd.NumIdemShards+cmd.NumKVShards+cmd.NumQueueShards < 1 {
 		return fmt.Errorf("%w: init must create at least one shard", ErrInvalidCommand)
 	}
 	if cmd.LeaseTTLMS < 0 {
@@ -775,6 +823,10 @@ func (t *Table) applyInit(cmd Command) error {
 	kvNodes := nodesAccepting(eligible, ShardKindKV)
 	if cmd.NumKVShards > 0 && len(kvNodes) < rf {
 		return fmt.Errorf("%w: need at least %d eligible nodes that accept kv shards for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(kvNodes))
+	}
+	queueNodes := nodesAccepting(eligible, ShardKindQueue)
+	if cmd.NumQueueShards > 0 && len(queueNodes) < rf {
+		return fmt.Errorf("%w: need at least %d eligible nodes that accept queue shards for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(queueNodes))
 	}
 
 	t.RF = rf
@@ -858,6 +910,31 @@ func (t *Table) applyInit(cmd Command) error {
 		t.KVShardIDs = append(t.KVShardIDs, id)
 	}
 	t.KVSlots = NewEvenSlotTable(t.KVShardIDs)
+
+	queuePrimaryCounts := map[string]int{}
+	queueReplicaCounts := map[string]int{}
+	queueAZCounts := map[string]int{}
+	for range cmd.NumQueueShards {
+		replicas := placeReplicas(queueNodes, rf, queuePrimaryCounts, queueReplicaCounts, queueAZCounts)
+		id := t.nextShardID()
+		if uint64(id) > stqueue.MaxLeaseTokenShardID {
+			return fmt.Errorf("%w: queue shard ID %d exceeds 20-bit lease token limit (%d)", ErrInvalidCommand, id, stqueue.MaxLeaseTokenShardID)
+		}
+		t.Shards[id] = ShardRow{
+			ShardID:          id,
+			Kind:             ShardKindQueue,
+			Nonce:            t.nextNonce(),
+			Epoch:            1,
+			Term:             1,
+			MinCommittedTerm: 0,
+			Primary:          replicas[0],
+			PrimaryBootID:    t.Nodes[replicas[0]].BootID,
+			Replicas:         replicas,
+			InSync:           slices.Clone(replicas),
+		}
+		t.QueueShardIDs = append(t.QueueShardIDs, id)
+	}
+	t.QueueSlots = NewEvenSlotTable(t.QueueShardIDs)
 
 	if len(epochShards) > 0 {
 		t.Epochs = []PlacementEpoch{
@@ -1152,6 +1229,11 @@ func (t *Table) applyAddShards(cmd Command) error {
 	}
 	switch kind {
 	case ShardKindRun, ShardKindIdem, ShardKindKV:
+	case ShardKindQueue:
+		// Queue topology is fixed once initialized; slots never move.
+		if len(t.QueueShardIDs) > 0 {
+			return fmt.Errorf("%w: cannot add queue shards once queue topology is initialized", ErrInvalidCommand)
+		}
 	default:
 		return fmt.Errorf("%w: invalid shard kind %d", ErrInvalidCommand, kind)
 	}
@@ -1214,6 +1296,9 @@ func (t *Table) applyAddShards(cmd Command) error {
 	for range cmd.Count {
 		replicas := placeReplicas(eligible, rf, primaryCounts, replicaCounts, azCounts)
 		id := t.nextShardID()
+		if kind == ShardKindQueue && uint64(id) > stqueue.MaxLeaseTokenShardID {
+			return fmt.Errorf("%w: queue shard ID %d exceeds 20-bit lease token limit (%d)", ErrInvalidCommand, id, stqueue.MaxLeaseTokenShardID)
+		}
 		t.Shards[id] = ShardRow{
 			ShardID:          id,
 			Kind:             kind,
@@ -1233,6 +1318,8 @@ func (t *Table) applyAddShards(cmd Command) error {
 			t.IdemShardIDs = append(t.IdemShardIDs, id)
 		case ShardKindKV:
 			t.KVShardIDs = append(t.KVShardIDs, id)
+		case ShardKindQueue:
+			t.QueueShardIDs = append(t.QueueShardIDs, id)
 		default:
 			return fmt.Errorf("%w: invalid shard kind %d", ErrInvalidCommand, kind)
 		}
@@ -1245,6 +1332,9 @@ func (t *Table) applyAddShards(cmd Command) error {
 	}
 	if kind == ShardKindKV && len(t.KVSlots.shards) == 0 {
 		t.KVSlots = NewEvenSlotTable(t.KVShardIDs)
+	}
+	if kind == ShardKindQueue && len(t.QueueSlots.shards) == 0 {
+		t.QueueSlots = NewEvenSlotTable(t.QueueShardIDs)
 	}
 	return nil
 }
@@ -1326,8 +1416,25 @@ func (t *Table) ValidateInvariants() error {
 	if err := t.KVSlots.validate(ShardKindKV, seenKV); err != nil {
 		return err
 	}
-	if len(seenRun)+len(seenIdem)+len(seenKV) != len(t.Shards) {
-		return fmt.Errorf("shard index mismatch: run=%d idem=%d kv=%d total=%d", len(seenRun), len(seenIdem), len(seenKV), len(t.Shards))
+	seenQueue := make(map[uint32]bool, len(t.QueueShardIDs))
+	for _, id := range t.QueueShardIDs {
+		if seenQueue[id] {
+			return fmt.Errorf("duplicate queue shard ID %d", id)
+		}
+		seenQueue[id] = true
+		if uint64(id) > stqueue.MaxLeaseTokenShardID {
+			return fmt.Errorf("queue shard ID %d exceeds 20-bit lease token limit (%d)", id, stqueue.MaxLeaseTokenShardID)
+		}
+		s, ok := t.Shards[id]
+		if !ok || s.Kind != ShardKindQueue {
+			return fmt.Errorf("queue shard ID %d missing or wrong kind", id)
+		}
+	}
+	if err := t.QueueSlots.validate(ShardKindQueue, seenQueue); err != nil {
+		return err
+	}
+	if len(seenRun)+len(seenIdem)+len(seenKV)+len(seenQueue) != len(t.Shards) {
+		return fmt.Errorf("shard index mismatch: run=%d idem=%d kv=%d queue=%d total=%d", len(seenRun), len(seenIdem), len(seenKV), len(seenQueue), len(t.Shards))
 	}
 	for id, s := range t.Shards {
 		if s.ShardID != id {

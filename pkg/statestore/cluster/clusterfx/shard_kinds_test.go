@@ -20,7 +20,7 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 		ReplicationFactor: 1,
 		KeyTTL:            24 * time.Hour,
 		ClaimTTL:          24 * time.Hour,
-		ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV),
+		ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV, cluster.ShardKindQueue),
 	}
 	require.NoError(t, cfg.Validate())
 
@@ -73,6 +73,7 @@ func TestShardKindLabel(t *testing.T) {
 	require.Equal(t, "run", shardKindLabel(cluster.ShardKindRun))
 	require.Equal(t, "idem", shardKindLabel(cluster.ShardKindIdem))
 	require.Equal(t, "kv", shardKindLabel(cluster.ShardKindKV))
+	require.Equal(t, "queue", shardKindLabel(cluster.ShardKindQueue))
 	require.Equal(t, "unknown", shardKindLabel(cluster.ShardKind(99)))
 }
 

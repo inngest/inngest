@@ -31,6 +31,13 @@ func KVSlot(k kvstore.Key) uint16 {
 	return SlotOf(k.AppendRouteKey(buf[:0]))
 }
 
+// QueueSlot returns the routing slot for a queue group scope (ScopePath.L4).
+// It hashes the 16-byte group scope into [0, SlotCount) with zero heap
+// allocations.
+func QueueSlot(groupScope [16]byte) uint16 {
+	return SlotOf(groupScope[:])
+}
+
 // IdemSlot returns the slot of an idempotency key.  the route key is
 // accountID, one zero byte, then idemKey, and the result is equal to SlotOf
 // on those bytes.

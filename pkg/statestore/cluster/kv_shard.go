@@ -25,38 +25,79 @@ import (
 // recycled memtables across all KV replicas mounted on a node.
 const DefaultMinKVBlockCacheBytes int64 = 256 << 20
 
+// ValidateSharedPebbleCacheBudget verifies that a node's shared Pebble cache is
+// large enough to hold two memtables (active plus recycled) for every mounted
+// KV replica and every mounted Queue PebbleColdIndex replica while retaining at
+// least minBlockCacheBytes for index, filter, and hot data blocks.
+func ValidateSharedPebbleCacheBudget(
+	cacheBytes, minBlockCacheBytes int64,
+	kvReplicas int, kvMemTableBytes int64,
+	queueReplicas int, queueMemTableBytes int64,
+) error {
+	if cacheBytes <= 0 || minBlockCacheBytes < 0 || kvReplicas < 0 || kvMemTableBytes < 0 || queueReplicas < 0 || queueMemTableBytes < 0 {
+		return fmt.Errorf(
+			"cluster: shared pebble cache budget arguments invalid (cache=%d minBlock=%d kvReplicas=%d kvMem=%d queueReplicas=%d queueMem=%d): %w",
+			cacheBytes, minBlockCacheBytes, kvReplicas, kvMemTableBytes, queueReplicas, queueMemTableBytes, statestore.ErrInvalidArg,
+		)
+	}
+	var kvBudget int64
+	if kvReplicas > 0 {
+		if kvMemTableBytes <= 0 {
+			return fmt.Errorf("cluster: kv memtable size must be > 0 when kvReplicas=%d: %w",
+				kvReplicas, statestore.ErrInvalidArg)
+		}
+		if kvMemTableBytes > math.MaxInt64/2 {
+			return fmt.Errorf("cluster: shared pebble cache budget overflow for kvMemTableBytes=%d: %w",
+				kvMemTableBytes, statestore.ErrInvalidArg)
+		}
+		perKV := 2 * kvMemTableBytes
+		if int64(kvReplicas) > math.MaxInt64/perKV {
+			return fmt.Errorf("cluster: shared pebble cache budget overflow for kvReplicas=%d kvMemTableBytes=%d: %w",
+				kvReplicas, kvMemTableBytes, statestore.ErrInvalidArg)
+		}
+		kvBudget = int64(kvReplicas) * perKV
+	}
+	var queueBudget int64
+	if queueReplicas > 0 {
+		if queueMemTableBytes <= 0 {
+			return fmt.Errorf("cluster: queue cold index memtable size must be > 0 when queueReplicas=%d: %w",
+				queueReplicas, statestore.ErrInvalidArg)
+		}
+		if queueMemTableBytes > math.MaxInt64/2 {
+			return fmt.Errorf("cluster: shared pebble cache budget overflow for queueMemTableBytes=%d: %w",
+				queueMemTableBytes, statestore.ErrInvalidArg)
+		}
+		perQueue := 2 * queueMemTableBytes
+		if int64(queueReplicas) > math.MaxInt64/perQueue {
+			return fmt.Errorf("cluster: shared pebble cache budget overflow for queueReplicas=%d queueMemTableBytes=%d: %w",
+				queueReplicas, queueMemTableBytes, statestore.ErrInvalidArg)
+		}
+		queueBudget = int64(queueReplicas) * perQueue
+	}
+	if kvBudget > math.MaxInt64-queueBudget {
+		return fmt.Errorf("cluster: shared pebble cache budget overflow combining kv (%d) and queue (%d): %w",
+			kvBudget, queueBudget, statestore.ErrInvalidArg)
+	}
+	memTotal := kvBudget + queueBudget
+	if memTotal > math.MaxInt64-minBlockCacheBytes {
+		return fmt.Errorf("cluster: shared pebble cache budget overflow combining memtables (%d) and minBlockCache (%d): %w",
+			memTotal, minBlockCacheBytes, statestore.ErrInvalidArg)
+	}
+	required := memTotal + minBlockCacheBytes
+	if cacheBytes < required {
+		return fmt.Errorf(
+			"cluster: shared pebble kv cache %d bytes < required %d bytes (%d kv replicas * 2 * %d + %d queue replicas * 2 * %d + %d min block cache): %w",
+			cacheBytes, required, kvReplicas, kvMemTableBytes, queueReplicas, queueMemTableBytes, minBlockCacheBytes, statestore.ErrInvalidArg,
+		)
+	}
+	return nil
+}
+
 // ValidateKVCacheBudget verifies that a node's shared Pebble cache is large
 // enough to hold two memtables (active plus recycled) per KV replica while
 // retaining at least minBlockCacheBytes for index, filter, and hot data blocks.
 func ValidateKVCacheBudget(cacheBytes, memTableBytes int64, replicasPerNode int, minBlockCacheBytes int64) error {
-	if cacheBytes < 0 || memTableBytes < 0 || replicasPerNode < 0 || minBlockCacheBytes < 0 {
-		return fmt.Errorf("cluster: kv cache budget arguments must be non-negative: %w", statestore.ErrInvalidArg)
-	}
-	if replicasPerNode == 0 {
-		if cacheBytes < minBlockCacheBytes {
-			return fmt.Errorf("cluster: kv cache %d bytes is below minimum block cache %d bytes: %w",
-				cacheBytes, minBlockCacheBytes, statestore.ErrInvalidArg)
-		}
-		return nil
-	}
-	if memTableBytes == 0 {
-		return fmt.Errorf("cluster: kv memtable size must be > 0 when replicasPerNode=%d: %w",
-			replicasPerNode, statestore.ErrInvalidArg)
-	}
-	if memTableBytes > math.MaxInt64/2 {
-		return fmt.Errorf("cluster: kv cache budget overflow for memTableBytes=%d: %w", memTableBytes, statestore.ErrInvalidArg)
-	}
-	perReplica := 2 * memTableBytes
-	if int64(replicasPerNode) > (math.MaxInt64-minBlockCacheBytes)/perReplica {
-		return fmt.Errorf("cluster: kv cache budget overflow for replicas=%d memTableBytes=%d: %w",
-			replicasPerNode, memTableBytes, statestore.ErrInvalidArg)
-	}
-	required := int64(replicasPerNode)*perReplica + minBlockCacheBytes
-	if cacheBytes < required {
-		return fmt.Errorf("cluster: kv cache %d bytes < required %d bytes (%d replicas * 2 * %d memtable + %d min block cache): %w",
-			cacheBytes, required, replicasPerNode, memTableBytes, minBlockCacheBytes, statestore.ErrInvalidArg)
-	}
-	return nil
+	return ValidateSharedPebbleCacheBudget(cacheBytes, minBlockCacheBytes, replicasPerNode, memTableBytes, 0, 0)
 }
 
 // KVShardConfig configures a KVShard lifecycle shell backing one KV shard.

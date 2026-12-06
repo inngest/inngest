@@ -181,7 +181,8 @@ type Shard struct {
 	applyStopOnce sync.Once
 	applyPaused   atomic.Int32
 
-	table atomic.Pointer[Table]
+	table    atomic.Pointer[Table]
+	tableGen atomic.Uint64
 
 	term                atomic.Uint64
 	stageGen            atomic.Uint64
@@ -329,9 +330,63 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 	return s, nil
 }
 
+type shardTableObserver struct {
+	s   *Shard
+	gen uint64
+	obs ReadyObserver
+}
+
+func (o *shardTableObserver) active() bool {
+	return o.s.tableGen.Load() == o.gen && !o.s.replicaOnly.Load() && !o.s.closed.Load()
+}
+
+func (o *shardTableObserver) OnPointerReady(ptr PointerKey, minAtMS int64, count int64) {
+	if o.active() {
+		o.obs.OnPointerReady(ptr, minAtMS, count)
+	}
+}
+
+func (o *shardTableObserver) OnPointerEmpty(ptr PointerKey) {
+	if o.active() {
+		o.obs.OnPointerEmpty(ptr)
+	}
+}
+
+func (o *shardTableObserver) OnPointerParked(ptr PointerKey, wakeAtMS int64) {
+	if o.active() {
+		o.obs.OnPointerParked(ptr, wakeAtMS)
+	}
+}
+
+type shardTableEventObserver struct {
+	shardTableObserver
+	ev ReadyEventObserver
+}
+
+func (o *shardTableEventObserver) OnReadyEvent(ev ReadyEvent) {
+	if o.active() {
+		o.ev.OnReadyEvent(ev)
+	}
+}
+
+func wrapShardTableObserver(s *Shard, gen uint64, obs ReadyObserver) ReadyObserver {
+	base := shardTableObserver{s: s, gen: gen, obs: obs}
+	if evo, ok := obs.(ReadyEventObserver); ok {
+		return &shardTableEventObserver{
+			shardTableObserver: base,
+			ev:                 evo,
+		}
+	}
+	return &base
+}
+
 func (s *Shard) newTable() (*Table, error) {
 	opts := s.baseOpts
 	opts.Log = s
+	if opts.Observer != nil {
+		gen := s.tableGen.Add(1)
+		opts.Observer = wrapShardTableObserver(s, gen, opts.Observer)
+	}
 	return NewTable(opts)
 }
 

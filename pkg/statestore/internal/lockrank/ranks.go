@@ -97,4 +97,7 @@ type (
 	// QueueSnapPins is QueueShard.snapPinsMu (strict leaf; never held
 	// while calling into Table or lower ranks).
 	QueueSnapPins [35]struct{}
+	// QueueReady is ReadyHub.mu (strict leaf; never held while acquiring any
+	// Table or Shard lock).
+	QueueReady [36]struct{}
 )

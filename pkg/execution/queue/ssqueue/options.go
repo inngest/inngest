@@ -30,8 +30,8 @@ const (
 	defaultClaimBatchSize        = 16
 	defaultClaimPollTimeout      = 100 * time.Millisecond
 	defaultProvisionalLeaseTTL   = 5 * time.Second
-	defaultReadySelectorTopN     = 64
-	defaultReadySelectorScopeCap = 4
+	defaultReadySelectorTopN     = stqueue.DefaultReadySelectorTopN
+	defaultReadySelectorScopeCap = stqueue.DefaultReadySelectorScopeCap
 	defaultMaintenanceInterval   = 50 * time.Millisecond
 )
 

@@ -920,6 +920,28 @@ func (t *Table) ReadyPointers() []ReadyEvent {
 	return out
 }
 
+// SyncReadyHub atomically snapshots all ready pointers and seeds hub while
+// holding coldGateMu [17] -> cmu [18] so no concurrent Table ready-event
+// emission can race with SyncReady clearing hub's ready set.
+//
+// Lock order: QueueColdGate (17) -> QueueCommit (18) -> QueueStripe (19,
+// released per stripe inside ReadyPointers) and QueueColdGate (17) ->
+// QueueCommit (18) -> QueueReady (36).
+func (t *Table) SyncReadyHub(hub *ReadyHub) {
+	if hub == nil || t.closed.Load() {
+		return
+	}
+	t.coldGateMu.Lock()
+	t.cmu.Lock()
+	if !t.closed.Load() {
+		events := t.ReadyPointers()
+		hub.SetPriorityResolver(t.ResolvePriority)
+		hub.SyncReady(events)
+	}
+	t.cmu.Unlock()
+	t.coldGateMu.Unlock()
+}
+
 // ItemsByGroup returns all live tracked jobs for groupID across Hot, L0,
 // InProg, inTransitCold, and ColdIndex.
 func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (ItemsByGroupResp, error) {
