@@ -10,7 +10,7 @@ import (
 )
 
 // defragCrashFixture is one store on a SimFS with one sealed 0x11 shared
-// block.  The block holds the slots of pointer 1 and enough filler slots to
+// block.  The block contains the slots of pointer 1 and enough filler slots to
 // seal it.  All filler pointers except two are dropped, so DefragStep takes
 // the block as a candidate.
 type defragCrashFixture struct {

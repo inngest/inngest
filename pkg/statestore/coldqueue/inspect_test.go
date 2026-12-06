@@ -612,13 +612,13 @@ func TestPeekFIFOLaneNormalAcrossAllTiers(t *testing.T) {
 	if _, err := s.AppendFIFO(1, ptrA, LaneNormal, false, sealedDed); err != nil {
 		t.Fatalf("AppendFIFO sealed 0x10: %v", err)
 	}
-	// Evictor on ptrB seals ptrA's 0x10 block and holds the single MaxDedicatedBuffers slot.
+	// Evictor on ptrB seals ptrA's 0x10 block and takes the single MaxDedicatedBuffers slot.
 	evictor := makeTestItem(9000, ptrB, now+99999, now, 9000, 70*1024)
 	if _, err := s.AppendFIFO(1, ptrB, LaneNormal, false, []ColdItem{evictor}); err != nil {
 		t.Fatalf("AppendFIFO evictor: %v", err)
 	}
 
-	// Tier 1 RAM staging: while ptrB holds the single dedicated buffer slot, small appends
+	// Tier 1 RAM staging: while ptrB has the single dedicated buffer slot, small appends
 	// on ptrA land in ptrA's open RAM staging slab!
 	var staged []ColdItem
 	for i := 0; i < 5; i++ {
@@ -1025,7 +1025,7 @@ func TestPeekFIFOReentrancyInsideIsCanceled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendFIFO batch2: %v", err)
 	}
-	// Evict ptr's 0x10 to disk and hold the dedicated slot on ptr=56.
+	// Evict ptr's 0x10 to disk and take the dedicated slot on ptr=56.
 	if _, err := s.AppendFIFO(1, 56, LaneNormal, false, []ColdItem{makeTestItem(99, 56, now+99, now, 99, 70*1024)}); err != nil {
 		t.Fatalf("AppendFIFO evictor: %v", err)
 	}
@@ -2051,7 +2051,7 @@ func TestReadItemAt_NewerWheelCopyBeatsStaleFIFOCopy(t *testing.T) {
 		})
 	}
 
-	// Common-case pruning check: when FIFO already holds an item with higher LSN
+	// Common-case pruning check: when FIFO already contains an item with higher LSN
 	// (30 > wheel maxLSN 20) in RAM staging, ReadItemAt must prune the older
 	// on-disk wheel bucket without any disk I/O.
 	latestFIFO := makeTestItem(itemID+1, ptr, now+200, now, 30, 0)
@@ -2394,7 +2394,7 @@ func TestReadItemAtWithoutHintStopsAtTheCurrentCopy(t *testing.T) {
 		t.Fatalf("hint-less ReadItemAt of the head item read %d bytes, want <= one 0x11 slot (%d)", read, SharedSlotSize)
 	}
 
-	// a middle item costs at most the one 0x10 block that holds it.  older
+	// a middle item costs at most the one 0x10 block that contains it.  older
 	// segments are pruned by their max enqueue LSN and newer ones are not read.
 	mid := items[5500]
 	before = s.Stats().BytesRead
@@ -2464,7 +2464,7 @@ func TestReadItemAtSkipsTheWheelWhenTheFIFOCopyIsCurrent(t *testing.T) {
 	}
 
 	// a wheel item is looked up in the bucket for its AtMS only.  it has the
-	// lowest LSN of its bucket, so one window of that bucket holds it.
+	// lowest LSN of its bucket, so one window of that bucket contains it.
 	wt := fut[0]
 	before = s.Stats().BytesRead
 	got, ok, err = s.ReadItemAt(ctx, 1, wt.PointerHash, wt.ItemIDHash, wt.EnqueueLSN, wt.EnqueueLSN, wt.AtMS, ColdLocHint{})

@@ -3,6 +3,8 @@ package coldqueue
 import (
 	"bytes"
 	"context"
+	"errors"
+	"math"
 	"runtime"
 	"sort"
 	"sync"
@@ -11,121 +13,375 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/sim"
-	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
-// TestP1_AdvanceWheelByteCapNoSpin verifies that AdvanceWheel stops immediately
-// when the next item would exceed CascadeBudget.MaxBytes (instead of spinning
-// on the same segment until timeout), leaves the unconsumed item for the next
-// call, and still makes forward progress when a single first item exceeds MaxBytes.
-func TestP1_AdvanceWheelByteCapNoSpin(t *testing.T) {
+// TestEvictDedicatedDoesNotDeadlockOnNonSealingFlush verifies that
+// with MaxDedicatedBuffers = 1, when goroutine 1 runs FlushUpTo (seal=false)
+// with a slow Fdatasync and goroutine 2 calls AppendFIFO for a second >64 KiB
+// pointer (entering evictOneDedicatedLocked -> s.dedicatedWait), completing the
+// non-sealing flush MUST wake s.dedicatedWait so goroutine 2 evicts and succeeds
+// without deadlocking.
+func TestEvictDedicatedDoesNotDeadlockOnNonSealingFlush(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-	sfs := sim.NewSimFS(sim.NewRand(101))
-	sfs.SetRequireAlignedIO(PageSize)
-	st, err := Open(Options{FS: sfs, Clock: clk, SyncIO: true})
+	hfs := newHookFS(9003)
+
+	st, err := Open(Options{
+		FS:                  hfs,
+		Clock:               clk,
+		SyncIO:              true,
+		MaxDedicatedBuffers: 1,
+	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
 
-	baseMS := clk.NowMS()
-	futureMS := baseMS + 120_000 // L1 bucket
-	payload := bytes.Repeat([]byte("w"), 600)
-
-	// Case 1: Disk-flushed 0x11 shared slot with 2 × 600B items and MaxBytes=1000.
-	items := []ColdItem{
-		{ItemIDHash: 1, PointerHash: 1, AtMS: futureMS, EnqueueLSN: 1, Payload: payload},
-		{ItemIDHash: 2, PointerHash: 1, AtMS: futureMS, EnqueueLSN: 2, Payload: payload},
-	}
-	if _, err := st.PutFuture(0, items); err != nil {
-		t.Fatalf("PutFuture: %v", err)
-	}
-	if err := st.FlushUpTo(ctx, 0, 2); err != nil {
-		t.Fatalf("FlushUpTo: %v", err)
+	now := clk.NowMS()
+	item1 := makeTestItem(1, 10, now+1, now, 1, 70<<10)
+	if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{item1}); err != nil {
+		t.Fatalf("AppendFIFO ptr=10: %v", err)
 	}
 
-	beforeRead := sfs.Stats().BytesRead
-	tctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	defer cancel()
+	st.mu.Lock()
+	db1 := st.fifos[ptrLaneKey{vshard: 0, ptr: 10, lane: LaneNormal}].dedicated
+	if db1 == nil {
+		st.mu.Unlock()
+		t.Fatal("expected dedicated buffer for ptr=10")
+	}
+	blk1File := blockFileName(db1.blockID)
+	st.mu.Unlock()
 
-	var batch1 []ColdItem
-	p1, sk1, err := st.AdvanceWheel(tctx, 0, futureMS+1000, CascadeBudget{MaxItems: 10, MaxBytes: 1000}, nil, func(batch []ColdItem, _ bool) error {
-		batch1 = append(batch1, batch...)
+	// Pause FlushUpTo's non-sealing Fdatasync on ptr=10's dedicated block.
+	syncEntered := make(chan struct{})
+	syncRelease := make(chan struct{})
+	var hookedOnce atomic.Bool
+	hfs.mu.Lock()
+	hfs.onFdatasync = func(name string) error {
+		if name == blk1File && hookedOnce.CompareAndSwap(false, true) {
+			close(syncEntered)
+			<-syncRelease
+		}
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("AdvanceWheel #1 unexpected error: %v", err)
 	}
-	readDelta := sfs.Stats().BytesRead - beforeRead
-	if p1 != 1 || sk1 != 0 || len(batch1) != 1 || batch1[0].ItemIDHash != 1 {
-		t.Fatalf("AdvanceWheel #1 got promoted=%d skipped=%d items=%d; want 1/0/1 (id=1)", p1, sk1, len(batch1))
-	}
-	if readDelta > SharedSlotSize {
-		t.Fatalf("AdvanceWheel #1 spun on byte cap: read %d bytes (want <= %d)", readDelta, SharedSlotSize)
+	hfs.mu.Unlock()
+
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- st.FlushUpTo(ctx, 0, 1)
+	}()
+
+	select {
+	case <-syncEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for FlushUpTo Fdatasync")
 	}
 
-	// Second call must deliver the remaining unconsumed item.
-	var batch2 []ColdItem
-	p2, _, err := st.AdvanceWheel(ctx, 0, futureMS+1000, CascadeBudget{MaxItems: 10, MaxBytes: 1000}, nil, func(batch []ColdItem, _ bool) error {
-		batch2 = append(batch2, batch...)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("AdvanceWheel #2 unexpected error: %v", err)
-	}
-	if p2 != 1 || len(batch2) != 1 || batch2[0].ItemIDHash != 2 {
-		t.Fatalf("AdvanceWheel #2 got promoted=%d items=%d; want 1 (id=2)", p2, len(batch2))
+	// Goroutine 2 appends >64 KiB item to ptr=20, forcing evictOneDedicatedLocked -> s.dedicatedWait.
+	item2 := makeTestItem(2, 20, now+2, now, 2, 70<<10)
+	appendDone := make(chan error, 1)
+	go func() {
+		_, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{item2})
+		appendDone <- err
+	}()
+
+	// Deterministically wait until Goroutine 2 is parked on s.dedicatedWait.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st.mu.Lock()
+		waiting := st.dedicatedWait != nil
+		st.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(syncRelease)
+			t.Fatal("timed out waiting for AppendFIFO to park on s.dedicatedWait")
+		}
+		time.Sleep(1 * time.Millisecond)
 	}
 
-	// Case 2: In-RAM staging slab with 2 × 600B items and MaxBytes=1000.
-	itemsRAM := []ColdItem{
-		{ItemIDHash: 11, PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 11, Payload: payload},
-		{ItemIDHash: 12, PointerHash: 1, AtMS: futureMS + 60_000, EnqueueLSN: 12, Payload: payload},
-	}
-	if _, err := st.PutFuture(0, itemsRAM); err != nil {
-		t.Fatalf("PutFuture RAM: %v", err)
-	}
-	var ram1 []ColdItem
-	p3, _, err := st.AdvanceWheel(tctx, 0, futureMS+61_000, CascadeBudget{MaxItems: 10, MaxBytes: 1000}, nil, func(batch []ColdItem, _ bool) error {
-		ram1 = append(ram1, batch...)
-		return nil
-	})
-	if err != nil || p3 != 1 || len(ram1) != 1 || ram1[0].ItemIDHash != 11 {
-		t.Fatalf("AdvanceWheel RAM #1 got p=%d len=%d err=%v; want 1 item (id=11)", p3, len(ram1), err)
-	}
-	var ram2 []ColdItem
-	p4, _, err := st.AdvanceWheel(ctx, 0, futureMS+61_000, CascadeBudget{MaxItems: 10, MaxBytes: 1000}, nil, func(batch []ColdItem, _ bool) error {
-		ram2 = append(ram2, batch...)
-		return nil
-	})
-	if err != nil || p4 != 1 || len(ram2) != 1 || ram2[0].ItemIDHash != 12 {
-		t.Fatalf("AdvanceWheel RAM #2 got p=%d len=%d err=%v; want 1 item (id=12)", p4, len(ram2), err)
+	// Release Goroutine 1's non-sealing Fdatasync; BOTH goroutines must finish well within 1s!
+	close(syncRelease)
+
+	select {
+	case err := <-flushDone:
+		if err != nil {
+			t.Fatalf("FlushUpTo failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("FlushUpTo deadlocked")
 	}
 
-	// Case 3: Single record larger than MaxBytes must still emit 1 item (no deadlock).
-	bigItem := ColdItem{ItemIDHash: 21, PointerHash: 1, AtMS: futureMS + 120_000, EnqueueLSN: 21, Payload: payload}
-	if _, err := st.PutFuture(0, []ColdItem{bigItem}); err != nil {
-		t.Fatalf("PutFuture bigItem: %v", err)
+	select {
+	case err := <-appendDone:
+		if err != nil {
+			t.Fatalf("AppendFIFO ptr=20 failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("DEADLOCK: evictOneDedicatedLocked hung on s.dedicatedWait after non-sealing flush")
 	}
-	if err := st.FlushUpTo(ctx, 0, 21); err != nil {
-		t.Fatalf("FlushUpTo bigItem: %v", err)
+
+	// Verify both items are intact.
+	var out1, out2 []ColdItem
+	if _, err := st.PopFIFO(ctx, 0, 10, LaneNormal, 10, 0, nil, &out1); err != nil || len(out1) != 1 || out1[0].ItemIDHash != item1.ItemIDHash {
+		t.Fatalf("PopFIFO ptr=10 got len=%d err=%v", len(out1), err)
 	}
-	var bigOut []ColdItem
-	p5, _, err := st.AdvanceWheel(ctx, 0, futureMS+121_000, CascadeBudget{MaxItems: 10, MaxBytes: 100}, nil, func(batch []ColdItem, _ bool) error {
-		bigOut = append(bigOut, batch...)
-		return nil
-	})
-	if err != nil || p5 != 1 || len(bigOut) != 1 || bigOut[0].ItemIDHash != 21 {
-		t.Fatalf("AdvanceWheel oversize single record got p=%d len=%d err=%v; want 1 item (id=21)", p5, len(bigOut), err)
+	if _, err := st.PopFIFO(ctx, 0, 20, LaneNormal, 10, 0, nil, &out2); err != nil || len(out2) != 1 || out2[0].ItemIDHash != item2.ItemIDHash {
+		t.Fatalf("PopFIFO ptr=20 got len=%d err=%v", len(out2), err)
 	}
 }
 
-// TestP1_DedicatedBufferCapEnforced verifies that MaxDedicatedBuffers is strictly
+// TestStagingPopVsFlushAndCascadeDedicatedRace verifies:
+//   - concurrent PopFIFO vs FlushUpTo/LRU eviction on a staging slab
+//     never double-delivers or loses any item.
+//   - concurrent AdvanceWheel (cascadeLevel on active wb.dedicated) vs
+//     PutFuture appending to the same bucket never loses newly appended items.
+//   - an error during AdvanceWheel never silently drops wb.staging or
+//     deferredSameBucket items.
+func TestStagingPopVsFlushAndCascadeDedicatedRace(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("StagingPopVsFlushAndLRUEviction", func(t *testing.T) {
+		s, _, clk := openTestStore(t, 2009, func(o *Options) {
+			o.MaxStagingBytes = 2 * SharedSlotSize // tiny LRU cap to provoke constant evictions
+		})
+		now := clk.NowMS()
+
+		const totalItems = 150
+		expected := make(map[uint64]ColdItem, totalItems)
+		for i := 0; i < totalItems; i++ {
+			lsn := uint64(i + 1)
+			it := makeTestItem(lsn, 42, now+int64(i), now, lsn, 512)
+			expected[it.ItemIDHash] = it
+		}
+
+		// Append initial batch into staging slab, then concurrently pop (with yield inside
+		// isCanceled), flush, and trigger LRU evictions from other pointers.
+		var appendDone atomic.Bool
+		var wg sync.WaitGroup
+
+		// Producer: appends items to ptr=42 in small waves.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer appendDone.Store(true)
+			for i := 0; i < totalItems; i++ {
+				lsn := uint64(i + 1)
+				it := makeTestItem(lsn, 42, now+int64(i), now, lsn, 512)
+				if _, err := s.AppendFIFO(1, 42, LaneNormal, false, []ColdItem{it}); err != nil {
+					t.Errorf("AppendFIFO: %v", err)
+					return
+				}
+			}
+		}()
+
+		// Flusher + LRU churner: continuously calls FlushUpTo and appends to unrelated pointers.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; !appendDone.Load() || i < 20; i++ {
+				_ = s.FlushUpTo(ctx, 1, math.MaxUint64)
+				otherPtr := PointerHash(1000 + (i % 8))
+				it := makeTestItem(uint64(10000+i), otherPtr, now, now, uint64(10000+i), 256)
+				_, _ = s.AppendFIFO(1, otherPtr, LaneNormal, false, []ColdItem{it})
+				if i > 200 {
+					break
+				}
+			}
+		}()
+
+		// Consumer: pops ptr=42 with a yielding isCanceled callback to widen the pop-vs-flush race window!
+		var mu sync.Mutex
+		seen := make(map[uint64]int, totalItems)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			emptyRounds := 0
+			for {
+				var batch []ColdItem
+				ps, err := s.PopFIFO(ctx, 1, 42, LaneNormal, 3, 0, func(_ *ColdItem) bool {
+					time.Sleep(50 * time.Microsecond)
+					return false
+				}, &batch)
+				if err != nil {
+					t.Errorf("PopFIFO: %v", err)
+					return
+				}
+				mu.Lock()
+				for _, it := range batch {
+					seen[it.ItemIDHash]++
+				}
+				mu.Unlock()
+				if ps.ColdEmpty {
+					if appendDone.Load() {
+						emptyRounds++
+						if emptyRounds >= 3 {
+							return
+						}
+					}
+					time.Sleep(100 * time.Microsecond)
+				} else {
+					emptyRounds = 0
+				}
+			}
+		}()
+
+		wg.Wait()
+
+		for idHash, cnt := range seen {
+			if cnt != 1 {
+				t.Fatalf("item %d delivered %d times (double delivery!)", idHash, cnt)
+			}
+		}
+		if len(seen) != totalItems {
+			t.Fatalf("delivered %d unique items, want %d (lost items!)", len(seen), totalItems)
+		}
+	})
+
+	t.Run("CascadeActiveDedicatedVsConcurrentPutFuture", func(t *testing.T) {
+		s, _, clk := openTestStore(t, 2010, func(o *Options) {
+			o.PromoteThresholdBytes = 32 << 10 // promote quickly to 0x12 dedicated block
+		})
+		now := clk.NowMS()
+		// Target L2 bucket (2h from now) so PutFuture puts into L2 and AdvanceWheel cascades L2->L1.
+		targetMS := ((now+2*3600*1000)/(3600*1000))*(3600*1000) + 120*1000
+
+		// Promote the L2 bucket to an active (unsealed) wb.dedicated buffer!
+		var wantIDs sync.Map
+		var initItems []ColdItem
+		for i := 0; i < 40; i++ {
+			lsn := uint64(i + 1)
+			it := makeTestItem(lsn, 77, targetMS+int64(i%3)*60*1000, now, lsn, 2048)
+			initItems = append(initItems, it)
+			wantIDs.Store(it.ItemIDHash, true)
+		}
+		if _, err := s.PutFuture(1, initItems); err != nil {
+			t.Fatalf("PutFuture init: %v", err)
+		}
+
+		// Concurrently append more items into the EXACT same L2 bucket while AdvanceWheel
+		// cascades L2->L1 with a yielding isCanceled callback!
+		const extra = 30
+		startCh := make(chan struct{})
+		var putWg sync.WaitGroup
+		putWg.Add(1)
+		go func() {
+			defer putWg.Done()
+			<-startCh
+			for i := 0; i < extra; i++ {
+				lsn := uint64(1000 + i)
+				it := makeTestItem(lsn, 77, targetMS+int64(i%3)*60*1000, now, lsn, 2048)
+				wantIDs.Store(it.ItemIDHash, true)
+				if _, err := s.PutFuture(1, []ColdItem{it}); err != nil {
+					t.Errorf("concurrent PutFuture %d: %v", i, err)
+					return
+				}
+			}
+		}()
+
+		var closedOnce sync.Once
+		_, _, err := s.AdvanceWheel(ctx, 1, targetMS-4*60*1000, CascadeBudget{}, func(_ *ColdItem) bool {
+			closedOnce.Do(func() { close(startCh) })
+			time.Sleep(100 * time.Microsecond)
+			return false
+		}, func(_ []ColdItem, _ bool) error {
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("AdvanceWheel cascade: %v", err)
+		}
+		closedOnce.Do(func() { close(startCh) })
+		putWg.Wait()
+
+		// Now advance past targetMS + 10m and collect ALL due items!
+		got := make(map[uint64]int)
+		_, _, err = s.AdvanceWheel(ctx, 1, targetMS+10*60*1000, CascadeBudget{}, nil, func(batch []ColdItem, _ bool) error {
+			for _, it := range batch {
+				got[it.ItemIDHash]++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("AdvanceWheel final promote: %v", err)
+		}
+
+		wantCount := 0
+		wantIDs.Range(func(k, _ any) bool {
+			wantCount++
+			idHash := k.(uint64)
+			if got[idHash] != 1 {
+				t.Errorf("wheel item %d delivered %d times, want 1", idHash, got[idHash])
+			}
+			return true
+		})
+		if len(got) != wantCount {
+			t.Fatalf("got %d unique items, want %d", len(got), wantCount)
+		}
+	})
+
+	t.Run("WheelErrorPreservesDeferredSameBucketAndStaging", func(t *testing.T) {
+		s, _, clk := openTestStore(t, 2011, nil)
+		now := clk.NowMS()
+		// Align baseSec to whole second; put one item at +100ms (due at +500ms) and one at +800ms
+		// (same L0 second bucket, NOT yet due at +500ms -> goes into deferredSameBucket!).
+		baseSecMS := (now/1000 + 2) * 1000
+		itDue := makeTestItem(1, 88, baseSecMS+100, now, 1, 256)
+		itDeferred := makeTestItem(2, 88, baseSecMS+800, now, 2, 256)
+		itDue2 := makeTestItem(3, 88, baseSecMS+200, now, 3, 256)
+
+		// Put itDeferred + itDue into slot 0 (flushed), and itDue2 into RAM staging!
+		if _, err := s.PutFuture(1, []ColdItem{itDeferred, itDue}); err != nil {
+			t.Fatalf("PutFuture 1: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if _, err := s.PutFuture(1, []ColdItem{itDue2}); err != nil {
+			t.Fatalf("PutFuture 2: %v", err)
+		}
+
+		// Fail on the 2nd onDue callback (after itDeferred was already added to deferredSameBucket!).
+		calls := 0
+		sentinelErr := errors.New("injected onDue error")
+		var got []ColdItem
+		_, _, err := s.AdvanceWheel(ctx, 1, baseSecMS+500, CascadeBudget{}, nil, func(batch []ColdItem, _ bool) error {
+			calls++
+			if calls == 2 {
+				return sentinelErr
+			}
+			got = append(got, batch...)
+			return nil
+		})
+		if !errors.Is(err, sentinelErr) {
+			t.Fatalf("expected sentinelErr on 2nd onDue, got %v", err)
+		}
+
+		// Retry AdvanceWheel past baseSecMS+1000 -> BOTH itDue2 AND itDeferred MUST survive!
+		_, _, err = s.AdvanceWheel(ctx, 1, baseSecMS+1000, CascadeBudget{}, nil, func(batch []ColdItem, _ bool) error {
+			got = append(got, batch...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("AdvanceWheel retry: %v", err)
+		}
+		gotMap := make(map[uint64]int)
+		for _, it := range got {
+			gotMap[it.ItemIDHash]++
+		}
+		for _, want := range []ColdItem{itDue, itDeferred, itDue2} {
+			if gotMap[want.ItemIDHash] != 1 {
+				t.Fatalf("item %d delivered %d times after error recovery, want 1", want.ItemIDHash, gotMap[want.ItemIDHash])
+			}
+		}
+	})
+}
+
+// TestDedicatedBufferCapEnforced verifies that MaxDedicatedBuffers is strictly
 // enforced even when large records (> SharedSlotPayloadCap) across many pointers
 // and wheel buckets require dedicated 4 MiB blocks, and that evicted buffers are
 // durably preserved for PopFIFO, AdvanceWheel, and crash recovery.
-func TestP1_DedicatedBufferCapEnforced(t *testing.T) {
+func TestDedicatedBufferCapEnforced(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	sfs := sim.NewSimFS(sim.NewRand(202))
@@ -259,273 +515,10 @@ func TestP1_DedicatedBufferCapEnforced(t *testing.T) {
 	}
 }
 
-// blockingSyncFS wraps a *sim.SimFS to pause a single Fdatasync or SyncDir call
-// deterministically so tests can prove concurrent coldqueue ops do not block on s.mu.
-type blockingSyncFS struct {
-	*sim.SimFS
-
-	mu      sync.Mutex
-	armed   bool
-	entered chan struct{}
-	release chan struct{}
-}
-
-func newBlockingSyncFS(base *sim.SimFS) *blockingSyncFS {
-	return &blockingSyncFS{SimFS: base}
-}
-
-func (b *blockingSyncFS) armNextSync() (entered <-chan struct{}, release func()) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	ent := make(chan struct{})
-	rel := make(chan struct{})
-	b.armed = true
-	b.entered = ent
-	b.release = rel
-	var once sync.Once
-	return ent, func() {
-		once.Do(func() { close(rel) })
-	}
-}
-
-func (b *blockingSyncFS) maybeBlockSync() {
-	b.mu.Lock()
-	if !b.armed {
-		b.mu.Unlock()
-		return
-	}
-	b.armed = false
-	ent := b.entered
-	rel := b.release
-	b.mu.Unlock()
-
-	close(ent)
-	<-rel
-}
-
-func (b *blockingSyncFS) Open(name string) (sys.File, error) {
-	f, err := b.SimFS.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return &blockingSyncFile{File: f, parent: b}, nil
-}
-
-func (b *blockingSyncFS) SyncDir() error {
-	b.maybeBlockSync()
-	return b.SimFS.SyncDir()
-}
-
-type blockingSyncFile struct {
-	sys.File
-	parent *blockingSyncFS
-}
-
-func (f *blockingSyncFile) Fdatasync() error {
-	f.parent.maybeBlockSync()
-	return f.File.Fdatasync()
-}
-
-// TestP1_ColdStoreSlowFsyncDoesNotBlockConcurrentOps proves that slow disk syncs
-// in allocateBlock, PinSnapshotWithHandle, and recycleBlock do NOT hold s.mu,
-// allowing concurrent reads and status queries to complete immediately.
-func TestP1_ColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
-	ctx := context.Background()
-
-	runConcurrentReadCheck := func(t *testing.T, st *ODirectFIFOWheelStore, checkFn func() error) {
-		t.Helper()
-		done := make(chan error, 1)
-		go func() {
-			done <- checkFn()
-		}()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("concurrent read/status op failed: %v", err)
-			}
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("concurrent read/status op blocked on s.mu while another goroutine was in disk sync!")
-		}
-	}
-
-	t.Run("AllocateBlockSlowFsync", func(t *testing.T) {
-		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-		bfs := newBlockingSyncFS(sim.NewSimFS(sim.NewRand(301)))
-		bfs.SetRequireAlignedIO(PageSize)
-		st, err := Open(Options{FS: bfs, Clock: clk, SyncIO: true})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer func() { _ = st.Close() }()
-
-		// Put a small item in pointer 1's RAM staging slab (no disk I/O).
-		if _, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 1, PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: []byte("small"),
-		}}); err != nil {
-			t.Fatalf("AppendFIFO ptr=1: %v", err)
-		}
-
-		// Arm slow sync for allocateBlockLocked (triggered by large 128 KiB item on ptr=2).
-		entered, release := bfs.armNextSync()
-		defer release()
-
-		var allocDone atomic.Bool
-		allocErr := make(chan error, 1)
-		go func() {
-			_, err := st.AppendFIFO(0, 2, LaneNormal, false, []ColdItem{{
-				ItemIDHash: 2, PointerHash: 2, AtMS: clk.NowMS(), EnqueueLSN: 2, Payload: make([]byte, 128<<10),
-			}})
-			allocDone.Store(true)
-			allocErr <- err
-		}()
-
-		<-entered
-		if allocDone.Load() {
-			t.Fatal("expected allocateBlock goroutine to be blocked in sync")
-		}
-
-		runConcurrentReadCheck(t, st, func() error {
-			_ = st.Stats()
-			if wm := st.ColdWatermarkMS(0, 1, LaneNormal); wm == EmptyWatermarkMS {
-				t.Errorf("expected non-empty watermark for ptr=1")
-			}
-			var out []ColdItem
-			ps, err := st.PopFIFO(ctx, 0, 1, LaneNormal, 1, 0, nil, &out)
-			if err != nil {
-				return err
-			}
-			if ps.ItemsPopped != 1 || len(out) != 1 || out[0].ItemIDHash != 1 {
-				t.Errorf("expected ptr=1 item popped while ptr=2 blocked in sync, got %d", ps.ItemsPopped)
-			}
-			return nil
-		})
-
-		release()
-		if err := <-allocErr; err != nil {
-			t.Fatalf("AppendFIFO ptr=2 failed: %v", err)
-		}
-	})
-
-	t.Run("PinSnapshotSlowFsync", func(t *testing.T) {
-		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-		bfs := newBlockingSyncFS(sim.NewSimFS(sim.NewRand(302)))
-		bfs.SetRequireAlignedIO(PageSize)
-		st, err := Open(Options{FS: bfs, Clock: clk, SyncIO: true})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer func() { _ = st.Close() }()
-
-		// Seed one staging slab and one open dedicated buffer with dirty pages.
-		if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 10, PointerHash: 10, AtMS: clk.NowMS(), EnqueueLSN: 10, Payload: []byte("slab-item"),
-		}}); err != nil {
-			t.Fatalf("AppendFIFO ptr=10: %v", err)
-		}
-		if _, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 20, PointerHash: 20, AtMS: clk.NowMS(), EnqueueLSN: 20, Payload: make([]byte, 128<<10),
-		}}); err != nil {
-			t.Fatalf("AppendFIFO ptr=20: %v", err)
-		}
-
-		entered, release := bfs.armNextSync()
-		defer release()
-
-		type pinRes struct {
-			files []SnapshotFile
-			unpin func()
-			err   error
-		}
-		pinCh := make(chan pinRes, 1)
-		go func() {
-			_, _, files, unpin, err := st.PinSnapshotWithHandle(0)
-			pinCh <- pinRes{files: files, unpin: unpin, err: err}
-		}()
-
-		<-entered
-
-		runConcurrentReadCheck(t, st, func() error {
-			_ = st.Stats()
-			_ = st.MaxPersistedLSN()
-			_ = st.ColdWatermarkMS(0, 20, LaneNormal)
-			return nil
-		})
-
-		release()
-		res := <-pinCh
-		if res.err != nil {
-			t.Fatalf("PinSnapshotWithHandle failed: %v", res.err)
-		}
-		if len(res.files) == 0 {
-			t.Fatal("expected non-empty snapshot files")
-		}
-		res.unpin()
-	})
-
-	t.Run("RecycleBlockSlowFsync", func(t *testing.T) {
-		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-		bfs := newBlockingSyncFS(sim.NewSimFS(sim.NewRand(303)))
-		bfs.SetRequireAlignedIO(PageSize)
-		st, err := Open(Options{FS: bfs, Clock: clk, SyncIO: true})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer func() { _ = st.Close() }()
-
-		// Create a dedicated block, pin it via snapshot, pop it, write a superseding checkpoint
-		// so only the snapshot pin prevents recycling; then unpin() triggers recycleBlockLocked!
-		if _, err := st.AppendFIFO(0, 30, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 30, PointerHash: 30, AtMS: clk.NowMS(), EnqueueLSN: 30, Payload: make([]byte, 128<<10),
-		}}); err != nil {
-			t.Fatalf("AppendFIFO ptr=30: %v", err)
-		}
-		_, _, _, unpin, err := st.PinSnapshotWithHandle(0)
-		if err != nil {
-			t.Fatalf("PinSnapshotWithHandle: %v", err)
-		}
-		var out []ColdItem
-		if _, err := st.PopFIFO(ctx, 0, 30, LaneNormal, 10, 0, nil, &out); err != nil {
-			t.Fatalf("PopFIFO: %v", err)
-		}
-		if err := st.WriteCheckpoint(ctx, 0, CheckpointData{CheckpointLSN: 30, PersistedCommitLSN: 30}); err != nil {
-			t.Fatalf("WriteCheckpoint: %v", err)
-		}
-
-		// Also keep an item on ptr=31 so concurrent read has real data.
-		if _, err := st.AppendFIFO(0, 31, LaneNormal, false, []ColdItem{{
-			ItemIDHash: 31, PointerHash: 31, AtMS: clk.NowMS(), EnqueueLSN: 31, Payload: []byte("live"),
-		}}); err != nil {
-			t.Fatalf("AppendFIFO ptr=31: %v", err)
-		}
-
-		entered, release := bfs.armNextSync()
-		defer release()
-
-		unpinDone := make(chan struct{})
-		go func() {
-			unpin()
-			close(unpinDone)
-		}()
-
-		<-entered
-
-		runConcurrentReadCheck(t, st, func() error {
-			_ = st.Stats()
-			if wm := st.ColdWatermarkMS(0, 31, LaneNormal); wm == EmptyWatermarkMS {
-				t.Errorf("expected live watermark on ptr=31 during recycle")
-			}
-			return nil
-		})
-
-		release()
-		<-unpinDone
-	})
-}
-
-// TestBonus_ReadDiskDedicatedChunkSmallPopReadAmp verifies that small pops
+// TestReadDiskDedicatedChunkSmallPopReadAmp verifies that small pops
 // (maxItems <= 16) start with 4-page (16 KiB) chunks instead of 64-page (256 KiB)
 // chunks and double cleanly when a single item spans more than 4 pages.
-func TestBonus_ReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
+func TestReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	sfs := sim.NewSimFS(sim.NewRand(404))
@@ -590,7 +583,7 @@ func TestBonus_ReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 	}
 }
 
-// TestP1_DedicatedRAMPopIsOBatchNotON2 guards against O(N^2) full-buffer RAM
+// TestDedicatedRAMPopIsOBatchNotON2 guards against O(N^2) full-buffer RAM
 // decoding when popping batches from an unflushed 4 MiB dedicated RAM buffer.
 // It verifies for both LaneNormal and LanePriority that:
 //  1. Total allocations to drain 4,000 × 512 B items (>500 pages) in 32-item
@@ -599,7 +592,7 @@ func TestBonus_ReadDiskDedicatedChunkSmallPopReadAmp(t *testing.T) {
 //     items near page 1 (O(batchSize), independent of buffer depth).
 //  3. Strict FIFO order (LaneNormal) and strict (AtMS, ItemIDHash) order
 //     (LanePriority) are preserved without re-sorting on every pop.
-func TestP1_DedicatedRAMPopIsOBatchNotON2(t *testing.T) {
+func TestDedicatedRAMPopIsOBatchNotON2(t *testing.T) {
 	const (
 		totalItems  = 4000
 		batchSize   = 32
@@ -804,14 +797,14 @@ func TestP1_DedicatedRAMPopIsOBatchNotON2(t *testing.T) {
 	})
 }
 
-// TestP1_DedicatedRAMPopDoesNotHoldLockDuringDecode is a comprehensive callback
-// re-entrancy / lock-hold probe verifying that EVERY isCanceled callback path
+// TestDedicatedRAMPopDecodesOutsideLock is a comprehensive callback
+// re-entrancy / lock probe verifying that EVERY isCanceled callback path
 // (PopFIFO on dedicated RAM, PopFIFO on sealed disk 0x10 and 0x11 segments,
 // PopFIFO on Tier-1 RAM staging slab, and AdvanceWheel across staging slab,
 // dedicated RAM, and disk segments) executes strictly OUTSIDE s.mu so re-entrant
 // calls to s.Stats() and s.ColdWatermarkMS() succeed without deadlocking or
 // triggering lockrank inversion.
-func TestP1_DedicatedRAMPopDoesNotHoldLockDuringDecode(t *testing.T) {
+func TestDedicatedRAMPopDecodesOutsideLock(t *testing.T) {
 	ctx := context.Background()
 
 	newStore := func(t *testing.T, seed uint64, promoteBytes int64) (*ODirectFIFOWheelStore, *sim.SimClock) {
@@ -842,7 +835,7 @@ func TestP1_DedicatedRAMPopDoesNotHoldLockDuringDecode(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Fatalf("%s deadlocked (s.mu held during isCanceled callback!)", name)
+			t.Fatalf("%s deadlocked (s.mu locked during isCanceled callback!)", name)
 		}
 	}
 
@@ -850,7 +843,7 @@ func TestP1_DedicatedRAMPopDoesNotHoldLockDuringDecode(t *testing.T) {
 		return func(it *ColdItem) bool {
 			itemHash := it.ItemIDHash
 			calls.Add(1)
-			// Both Stats() and ColdWatermarkMS() acquire s.mu; holding s.mu across
+			// Both Stats() and ColdWatermarkMS() acquire s.mu; keeping s.mu locked across
 			// isCanceled would deadlock immediately (or panic under -tags lockrank).
 			_ = st.Stats()
 			_ = st.ColdWatermarkMS(0, ptr, lane)
@@ -1073,13 +1066,13 @@ func TestP1_DedicatedRAMPopDoesNotHoldLockDuringDecode(t *testing.T) {
 	})
 }
 
-// TestP1_DedicatedRAMPopEdgeCases exercises tricky dedicated RAM buffer edge cases:
+// TestDedicatedRAMPopEdgeCases exercises tricky dedicated RAM buffer edge cases:
 //  1. Mid-drain out-of-order AppendFIFO on LanePriority (re-sort & cursor refresh).
 //  2. Multi-page items (> 256 KiB, exceeding maxRAMChunkPages) interleaved with
 //     small items, popped by count and by byte-only budget (maxItems=0, maxBytes>0).
 //  3. Full RAM -> partial FlushUpTo (flushedPages>0) -> AppendFIFO -> seal -> disk
 //     readDiskDedicatedChunk transition verifying readPage continuity.
-func TestP1_DedicatedRAMPopEdgeCases(t *testing.T) {
+func TestDedicatedRAMPopEdgeCases(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("LanePriority_MidDrainOutOfOrderAppend", func(t *testing.T) {

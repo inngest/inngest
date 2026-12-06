@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
 func TestPowerLossCrashLoops(t *testing.T) {
@@ -1107,4 +1110,267 @@ func TestMultiBlockCheckpointAndCrashFallback(t *testing.T) {
 		t.Fatalf("clean multi-block rotation mismatch")
 	}
 	assertQuiescentConservation(t, s3, 2)
+}
+
+// blockingSyncFS wraps a *sim.SimFS to pause a single Fdatasync or SyncDir call
+// deterministically so tests can prove concurrent coldqueue ops do not block on s.mu.
+type blockingSyncFS struct {
+	*sim.SimFS
+
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingSyncFS(base *sim.SimFS) *blockingSyncFS {
+	return &blockingSyncFS{SimFS: base}
+}
+
+func (b *blockingSyncFS) armNextSync() (entered <-chan struct{}, release func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ent := make(chan struct{})
+	rel := make(chan struct{})
+	b.armed = true
+	b.entered = ent
+	b.release = rel
+	var once sync.Once
+	return ent, func() {
+		once.Do(func() { close(rel) })
+	}
+}
+
+func (b *blockingSyncFS) maybeBlockSync() {
+	b.mu.Lock()
+	if !b.armed {
+		b.mu.Unlock()
+		return
+	}
+	b.armed = false
+	ent := b.entered
+	rel := b.release
+	b.mu.Unlock()
+
+	close(ent)
+	<-rel
+}
+
+func (b *blockingSyncFS) Open(name string) (sys.File, error) {
+	f, err := b.SimFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingSyncFile{File: f, parent: b}, nil
+}
+
+func (b *blockingSyncFS) SyncDir() error {
+	b.maybeBlockSync()
+	return b.SimFS.SyncDir()
+}
+
+type blockingSyncFile struct {
+	sys.File
+	parent *blockingSyncFS
+}
+
+func (f *blockingSyncFile) Fdatasync() error {
+	f.parent.maybeBlockSync()
+	return f.File.Fdatasync()
+}
+
+// TestColdStoreSlowFsyncDoesNotBlockConcurrentOps proves that slow disk syncs
+// in allocateBlock, PinSnapshotWithHandle, and recycleBlock do NOT lock s.mu,
+// allowing concurrent reads and status queries to complete immediately.
+func TestColdStoreSlowFsyncDoesNotBlockConcurrentOps(t *testing.T) {
+	ctx := context.Background()
+
+	runConcurrentReadCheck := func(t *testing.T, st *ODirectFIFOWheelStore, checkFn func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			done <- checkFn()
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("concurrent read/status op failed: %v", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("concurrent read/status op blocked on s.mu while another goroutine was in disk sync!")
+		}
+	}
+
+	t.Run("AllocateBlockSlowFsync", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		bfs := newBlockingSyncFS(sim.NewSimFS(sim.NewRand(301)))
+		bfs.SetRequireAlignedIO(PageSize)
+		st, err := Open(Options{FS: bfs, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Put a small item in pointer 1's RAM staging slab (no disk I/O).
+		if _, err := st.AppendFIFO(0, 1, LaneNormal, false, []ColdItem{{
+			ItemIDHash: 1, PointerHash: 1, AtMS: clk.NowMS(), EnqueueLSN: 1, Payload: []byte("small"),
+		}}); err != nil {
+			t.Fatalf("AppendFIFO ptr=1: %v", err)
+		}
+
+		// Arm slow sync for allocateBlockLocked (triggered by large 128 KiB item on ptr=2).
+		entered, release := bfs.armNextSync()
+		defer release()
+
+		var allocDone atomic.Bool
+		allocErr := make(chan error, 1)
+		go func() {
+			_, err := st.AppendFIFO(0, 2, LaneNormal, false, []ColdItem{{
+				ItemIDHash: 2, PointerHash: 2, AtMS: clk.NowMS(), EnqueueLSN: 2, Payload: make([]byte, 128<<10),
+			}})
+			allocDone.Store(true)
+			allocErr <- err
+		}()
+
+		<-entered
+		if allocDone.Load() {
+			t.Fatal("expected allocateBlock goroutine to be blocked in sync")
+		}
+
+		runConcurrentReadCheck(t, st, func() error {
+			_ = st.Stats()
+			if wm := st.ColdWatermarkMS(0, 1, LaneNormal); wm == EmptyWatermarkMS {
+				t.Errorf("expected non-empty watermark for ptr=1")
+			}
+			var out []ColdItem
+			ps, err := st.PopFIFO(ctx, 0, 1, LaneNormal, 1, 0, nil, &out)
+			if err != nil {
+				return err
+			}
+			if ps.ItemsPopped != 1 || len(out) != 1 || out[0].ItemIDHash != 1 {
+				t.Errorf("expected ptr=1 item popped while ptr=2 blocked in sync, got %d", ps.ItemsPopped)
+			}
+			return nil
+		})
+
+		release()
+		if err := <-allocErr; err != nil {
+			t.Fatalf("AppendFIFO ptr=2 failed: %v", err)
+		}
+	})
+
+	t.Run("PinSnapshotSlowFsync", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		bfs := newBlockingSyncFS(sim.NewSimFS(sim.NewRand(302)))
+		bfs.SetRequireAlignedIO(PageSize)
+		st, err := Open(Options{FS: bfs, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Seed one staging slab and one open dedicated buffer with dirty pages.
+		if _, err := st.AppendFIFO(0, 10, LaneNormal, false, []ColdItem{{
+			ItemIDHash: 10, PointerHash: 10, AtMS: clk.NowMS(), EnqueueLSN: 10, Payload: []byte("slab-item"),
+		}}); err != nil {
+			t.Fatalf("AppendFIFO ptr=10: %v", err)
+		}
+		if _, err := st.AppendFIFO(0, 20, LaneNormal, false, []ColdItem{{
+			ItemIDHash: 20, PointerHash: 20, AtMS: clk.NowMS(), EnqueueLSN: 20, Payload: make([]byte, 128<<10),
+		}}); err != nil {
+			t.Fatalf("AppendFIFO ptr=20: %v", err)
+		}
+
+		entered, release := bfs.armNextSync()
+		defer release()
+
+		type pinRes struct {
+			files []SnapshotFile
+			unpin func()
+			err   error
+		}
+		pinCh := make(chan pinRes, 1)
+		go func() {
+			_, _, files, unpin, err := st.PinSnapshotWithHandle(0)
+			pinCh <- pinRes{files: files, unpin: unpin, err: err}
+		}()
+
+		<-entered
+
+		runConcurrentReadCheck(t, st, func() error {
+			_ = st.Stats()
+			_ = st.MaxPersistedLSN()
+			_ = st.ColdWatermarkMS(0, 20, LaneNormal)
+			return nil
+		})
+
+		release()
+		res := <-pinCh
+		if res.err != nil {
+			t.Fatalf("PinSnapshotWithHandle failed: %v", res.err)
+		}
+		if len(res.files) == 0 {
+			t.Fatal("expected non-empty snapshot files")
+		}
+		res.unpin()
+	})
+
+	t.Run("RecycleBlockSlowFsync", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		bfs := newBlockingSyncFS(sim.NewSimFS(sim.NewRand(303)))
+		bfs.SetRequireAlignedIO(PageSize)
+		st, err := Open(Options{FS: bfs, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Create a dedicated block, pin it via snapshot, pop it, write a superseding checkpoint
+		// so only the snapshot pin prevents recycling; then unpin() triggers recycleBlockLocked!
+		if _, err := st.AppendFIFO(0, 30, LaneNormal, false, []ColdItem{{
+			ItemIDHash: 30, PointerHash: 30, AtMS: clk.NowMS(), EnqueueLSN: 30, Payload: make([]byte, 128<<10),
+		}}); err != nil {
+			t.Fatalf("AppendFIFO ptr=30: %v", err)
+		}
+		_, _, _, unpin, err := st.PinSnapshotWithHandle(0)
+		if err != nil {
+			t.Fatalf("PinSnapshotWithHandle: %v", err)
+		}
+		var out []ColdItem
+		if _, err := st.PopFIFO(ctx, 0, 30, LaneNormal, 10, 0, nil, &out); err != nil {
+			t.Fatalf("PopFIFO: %v", err)
+		}
+		if err := st.WriteCheckpoint(ctx, 0, CheckpointData{CheckpointLSN: 30, PersistedCommitLSN: 30}); err != nil {
+			t.Fatalf("WriteCheckpoint: %v", err)
+		}
+
+		// Also keep an item on ptr=31 so concurrent read has real data.
+		if _, err := st.AppendFIFO(0, 31, LaneNormal, false, []ColdItem{{
+			ItemIDHash: 31, PointerHash: 31, AtMS: clk.NowMS(), EnqueueLSN: 31, Payload: []byte("live"),
+		}}); err != nil {
+			t.Fatalf("AppendFIFO ptr=31: %v", err)
+		}
+
+		entered, release := bfs.armNextSync()
+		defer release()
+
+		unpinDone := make(chan struct{})
+		go func() {
+			unpin()
+			close(unpinDone)
+		}()
+
+		<-entered
+
+		runConcurrentReadCheck(t, st, func() error {
+			_ = st.Stats()
+			if wm := st.ColdWatermarkMS(0, 31, LaneNormal); wm == EmptyWatermarkMS {
+				t.Errorf("expected live watermark on ptr=31 during recycle")
+			}
+			return nil
+		})
+
+		release()
+		<-unpinDone
+	})
 }
