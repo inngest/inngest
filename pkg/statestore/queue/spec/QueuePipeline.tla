@@ -78,6 +78,18 @@
  *                    marked, wiped)
  *   installPhase     the steps of phased Shard.ResetFromSnapshot catchup restore
  *                    (none, files_loaded, wal_reset)
+ *   primaryAppliedLSN
+ *                    primary Table.AppliedLSN() (equals commitLSN in normal mode;
+ *                    checked on failover to ensure new primary drained pending apply)
+ *   fol              Stage 5 D2/D3 replicated follower QueueShard state:
+ *                    durable WAL suffix (wal), followerCommittedLSN (commitLSN),
+ *                    followerPersistedCommitLSN (persistedCommit),
+ *                    followerAppliedLSN (appliedLSN), volatile DRAM (dramHot),
+ *                    independent cold layout (cold), transient ErrArenaFull flag
+ *                    (arenaFull), divergence flag (applyDiverged), fenced,
+ *                    needsCatchup, mustCatchup, installMarker, quarPhase
+ *   failoverCount    number of primary->follower promotions performed (<= MaxFailovers)
+ *   committedLog     ghost cluster committed WAL prefix across failovers
  *
  * action-to-Go mapping (for everystate conform)
  *   StageEnqueue                      QueueShard.Enqueue -> overlay + WAL
@@ -133,42 +145,72 @@
  *   CompleteSnapshotInstall           InstallPhasedColdStore.CompleteSnapshotInstall
  *                                     (removes installMarker & clears needsCatchup
  *                                     ONLY after AppendShardReset)
+ *   FollowerReplicate                 follower Shard.ApplyReplicatedWithCommit(recs, c)
+ *                                     (off-ack-path DRAM apply; transient ErrArenaFull
+ *                                     acks without divergence)
+ *   FollowerAdvanceCommit             follower heartbeat ApplyReplicatedWithCommit(nil, c)
+ *   FollowerPersistCommit             follower WAL.PersistCommittedLSN / wal.ckpt write
+ *   FollowerSpillToCold               follower independent cold spill (<= fol.persistedCommit)
+ *   FollowerApplierRecover            follower background runApplierStep: persist commit +
+ *                                     spill for arena headroom + retry Table.Apply
+ *   FollowerCheckpoint                follower FlushAndCheckpoint (0x13 <= fol.persistedCommit)
+ *   FollowerInstallSnapshot           follower WipeForInstall + ResetFromSnapshot from
+ *                                     primary's snap (even with different cold layout)
+ *   FollowerFence / FollowerUnfence   follower Shard.Fence / Shard.UnfenceFollower
+ *   FollowerFlushPending              follower FlushPendingReplicatedContext before promote
+ *   FollowerTruncateUnapplied         follower Shard.TruncateUnappliedSuffix
+ *   FollowerCrashAndRecover           follower OpenAndRecover (prune + replay / quarantine)
+ *   FollowerWALExternalLoss / FollowerQuarantineStep1 / FollowerQuarantineStep2
+ *                                     follower startup quarantine (coldHighLSN > durableLSN)
+ *   PromoteFollower                   failover: fenced old primary -> promoted follower
+ *                                     becomes new primary with AppliedLSN >= committedLSN
  *
  * each Bug constant TRUE adds one wrong behaviour.  with every Bug constant
  * FALSE the spec is the intended design, and everystate must find no error.
- *   QueuePipeline.cfg            every Bug constant FALSE.
+ *   QueuePipeline.cfg            single-shard pipeline, every Bug constant FALSE.
+ *   QueuePipeline_Follower.cfg   Stage 5 D2/D3 follower + failover, every Bug FALSE.
  *   QueuePipeline_Bug<Name>.cfg  one Bug constant TRUE.  everystate must fail (exit 12).
  *
  * run model checks with everystate
  *   everystate -workers auto -deadlock -config QueuePipeline.cfg QueuePipeline.tla
+ *   everystate -workers auto -deadlock -config QueuePipeline_Follower.cfg QueuePipeline.tla
  *   everystate -workers auto -deadlock -config QueuePipeline_Bug<Name>.cfg QueuePipeline.tla
  *
  * run trace conformance once Go trace hooks are wired
  *   everystate conform -stutter -hidden 4 -config QueuePipeline_Conformance.cfg -trace <trace.jsonl> QueuePipeline.tla
+ *   everystate conform -stutter -hidden 4 -config QueuePipeline_Follower_Conformance.cfg -trace <trace.jsonl> QueuePipeline.tla
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets
 
 CONSTANTS
   MaxLSN,
-  BugClaimUncommitted,               \* StageClaim claims an uncommitted item from overlay
-  BugColdSpillAbovePersistedCommit,  \* SpillToCold writes an item with enqLSN > persistedCommit
-  BugCheckpointAbovePersistedCommit, \* WriteCheckpoint writes 0x13 checkpoint above persistedCommit
-  BugDoubleDecrementOnColdCancel,    \* PopCold decrements backlogCount again on a lazy-tombstoned cold item
-  BugTruncateBelowPersistedCommit,   \* TruncateWAL accepts target < persistedCommit
-  BugTruncateKeepsOverlay,           \* TruncateOverlay leaves overlay records above truncTarget
-  BugReclaimPastUnflushed,           \* StartReclaim advances to commitLSN instead of durable coldDisk.ckptLSN
-  BugReclaimIgnoresFenceOrGen,       \* FinishReclaim ignores fenced / stale reset generation
-  BugQuarantineSkipsMarkerFirst,     \* quarantine wipes coldDisk before writing installMarker
-  BugDoubleCrashClearsMarker,        \* CrashAndRecover clears installMarker before catchup restore finishes
-  BugAckedItemResurrected,           \* WriteCheckpoint omits acked/popped completion so cold segment resurrects item
-  BugSnapshotAbovePersistedCommit,   \* ExportSnapshot exports commitLSN > persistedCommit or > coldDisk.maxLSN
-  BugRetireColdBeforeReplacement,    \* PopColdDetach wipes coldDisk.segHasItem before a replacement 0x13 checkpoint
-  BugSpillUnpersistedRequeue,        \* SpillToCold checks only enqLSN <= persistedCommit while lastMutLSN > persistedCommit
-  BugRemoveMarkerBeforeWALReset,     \* ReloadSnapshotFiles removes installMarker BEFORE AppendShardReset completes
+  EnableFollower,                          \* enable Stage 5 D2/D3 follower + failover actions
+  MaxFailovers,                            \* max primary->follower promotions (0 when ~EnableFollower)
+  BugClaimUncommitted,                     \* StageClaim claims an uncommitted item from overlay
+  BugColdSpillAbovePersistedCommit,        \* SpillToCold writes an item with enqLSN > persistedCommit
+  BugCheckpointAbovePersistedCommit,       \* WriteCheckpoint writes 0x13 checkpoint above persistedCommit
+  BugDoubleDecrementOnColdCancel,          \* PopCold decrements backlogCount again on a lazy-tombstoned cold item
+  BugTruncateBelowPersistedCommit,         \* TruncateWAL accepts target < persistedCommit
+  BugTruncateKeepsOverlay,                 \* TruncateOverlay leaves overlay records above truncTarget
+  BugReclaimPastUnflushed,                 \* StartReclaim advances to commitLSN instead of durable coldDisk.ckptLSN
+  BugReclaimIgnoresFenceOrGen,             \* FinishReclaim ignores fenced / stale reset generation
+  BugQuarantineSkipsMarkerFirst,           \* quarantine wipes coldDisk before writing installMarker
+  BugDoubleCrashClearsMarker,              \* CrashAndRecover clears installMarker before catchup restore finishes
+  BugAckedItemResurrected,                 \* WriteCheckpoint omits acked/popped completion so cold segment resurrects item
+  BugSnapshotAbovePersistedCommit,         \* ExportSnapshot exports commitLSN > persistedCommit or > coldDisk.maxLSN
+  BugRetireColdBeforeReplacement,          \* PopColdDetach wipes coldDisk.segHasItem before a replacement 0x13 checkpoint
+  BugSpillUnpersistedRequeue,              \* SpillToCold checks only enqLSN <= persistedCommit while lastMutLSN > persistedCommit
+  BugRemoveMarkerBeforeWALReset,           \* ReloadSnapshotFiles removes installMarker BEFORE AppendShardReset completes
   BugSnapshotDropsPendingBlock,            \* ExportSnapshot omits checkpoint-pinned PendingRecycle blocks (segPendingRetire)
   BugConcurrentColdDropCorruptsCheckpoint, \* concurrent cold Cancel during in-flight checkpoint mutates cut pop state / recycles block needed by ckptCutLSN
   BugWatermarkLeaksAfterRecycle,           \* RetireColdBlock / checkpoint recycle fails to prune popWatermark after dead block removal
-  BugColdIndexNotFlushedBeforeCheckpoint   \* BeginCheckpointCut omits ColdIndex.Flush before WriteCheckpoint(0x13), losing cold index on crash
+  BugColdIndexNotFlushedBeforeCheckpoint,  \* BeginCheckpointCut omits ColdIndex.Flush before WriteCheckpoint(0x13), losing cold index on crash
+  BugFollowerSpillAbovePersistedCommit,    \* follower spills cold segment above follower's own persistedCommit
+  BugFollowerTreatArenaFullAsDivergence,   \* follower marks applyDiverged/needsCatchup on transient ErrArenaFull
+  BugPromoteWithoutFlushPending,           \* PromoteFollower unfences new primary without draining FlushPendingReplicated
+  BugFollowerQuarantineSkipsMarkerFirst,   \* follower quarantine wipes coldDisk before writing durable installMarker
+  BugFollowerPromoteStalePrefix,           \* PromoteFollower promotes follower missing quorum-committed prefix
+  BugFollowerOutOfOrderApply               \* follower applies newer committed LSN skipping earlier unapplied LSN
 
 VARIABLES
   wal,
@@ -176,6 +218,7 @@ VARIABLES
   quorumCommit,
   commitLSN,
   persistedCommit,
+  primaryAppliedLSN,
   fenced,
   truncTarget,
   justRecovered,
@@ -192,12 +235,24 @@ VARIABLES
   needsCatchup,
   mustCatchup,
   quarPhase,
-  installPhase
+  installPhase,
+  fol,
+  failoverCount,
+  committedLog
 
-vars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-          truncTarget, justRecovered, overlay, dramHot, inTransit, coldDisk,
-          ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
-          needsCatchup, mustCatchup, quarPhase, installPhase>>
+folVars == <<fol, failoverCount, committedLog>>
+
+primaryNonFolVars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                       primaryAppliedLSN, fenced, truncTarget, justRecovered,
+                       overlay, dramHot, inTransit, coldDisk, ckptCutActive,
+                       ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
+                       needsCatchup, mustCatchup, quarPhase, installPhase>>
+
+vars == <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+          primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+          dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN, ckptCut,
+          qReclaim, snap, installMarker, needsCatchup, mustCatchup, quarPhase,
+          installPhase, fol, failoverCount, committedLog>>
 
 Max(a, b) == IF a > b THEN a ELSE b
 Min(a, b) == IF a < b THEN a ELSE b
@@ -350,26 +405,46 @@ ItemMatchesEval(s, e) ==
 \* is rebuilt from the physical 0x10-0x12 cold segment; retiring or omitting
 \* that block loses the queued item.  unpopped canceled cold copies retain
 \* backlogCount = 1 (reconciled from coldqueue.FIFOPointerSummaries) until trimmed.
-RecoverFromCold(hasSeg) ==
-  IF coldDisk.ckptLSN = 0 THEN
+RecoverFromColdDisk(cd, hasSeg) ==
+  IF cd.ckptLSN = 0 THEN
     EmptyHot
-  ELSE IF coldDisk.ckptStatus = "queued" /\ (~hasSeg \/ coldDisk.ckptPopped) THEN
+  ELSE IF cd.ckptStatus = "queued" /\ (~hasSeg \/ cd.ckptPopped) THEN
     EmptyHot
   ELSE
-    LET stillCold == hasSeg /\ ~coldDisk.ckptPopped
-                     /\ coldDisk.ckptStatus \in {"queued", "canceled"}
-        backlog   == IF coldDisk.ckptStatus = "queued" \/ stillCold THEN 1 ELSE 0
+    LET stillCold == hasSeg /\ ~cd.ckptPopped
+                     /\ cd.ckptStatus \in {"queued", "canceled"}
+        backlog   == IF cd.ckptStatus = "queued" \/ stillCold THEN 1 ELSE 0
     IN
-    [status             |-> coldDisk.ckptStatus,
-     enqLSN             |-> coldDisk.ckptEnqLSN,
-     lastMutLSN         |-> coldDisk.ckptLastMutLSN,
-     leaseGen           |-> coldDisk.ckptLeaseGen,
+    [status             |-> cd.ckptStatus,
+     enqLSN             |-> cd.ckptEnqLSN,
+     lastMutLSN         |-> cd.ckptLastMutLSN,
+     leaseGen           |-> cd.ckptLeaseGen,
      backlogCount       |-> backlog,
-     tombstoneLSN       |-> coldDisk.ckptTombLSN,
+     tombstoneLSN       |-> cd.ckptTombLSN,
      inCold             |-> stillCold,
      alreadyDecremented |-> FALSE]
 
+RecoverFromCold(hasSeg) == RecoverFromColdDisk(coldDisk, hasSeg)
+
 BaseFromCold == RecoverFromCold(coldDisk.segHasItem)
+
+InitFol == [
+  wal             |-> <<>>,
+  commitLSN       |-> 0,
+  persistedCommit |-> 0,
+  appliedLSN      |-> 0,
+  dramHot         |-> EmptyHot,
+  cold            |-> EmptyCold,
+  arenaFull       |-> FALSE,
+  applyDiverged   |-> FALSE,
+  fenced          |-> FALSE,
+  needsCatchup    |-> FALSE,
+  mustCatchup     |-> FALSE,
+  installMarker   |-> FALSE,
+  quarPhase       |-> "none"
+]
+
+FolUsable == ~fol.needsCatchup /\ ~fol.mustCatchup /\ fol.quarPhase = "none"
 
 StaleIfActive(r) == IF r.active THEN [r EXCEPT !.stale = TRUE] ELSE r
 
@@ -382,6 +457,7 @@ Init ==
   /\ quorumCommit = 0
   /\ commitLSN = 0
   /\ persistedCommit = 0
+  /\ primaryAppliedLSN = 0
   /\ fenced = FALSE
   /\ truncTarget = -1
   /\ justRecovered = FALSE
@@ -399,6 +475,9 @@ Init ==
   /\ mustCatchup = FALSE
   /\ quarPhase = "none"
   /\ installPhase = "none"
+  /\ fol = InitFol
+  /\ failoverCount = 0
+  /\ committedLog = <<>>
 
 -----------------------------------------------------------------------------
 \* stage resolved, clockless mutations into WAL and uncommitted overlay.
@@ -410,10 +489,11 @@ StageRec(r) ==
   /\ wal' = Append(wal, r)
   /\ overlay' = IF overlay[k] = NoRec THEN [overlay EXCEPT ![k] = r] ELSE overlay
   /\ justRecovered' = FALSE
-  /\ UNCHANGED <<walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, dramHot, inTransit, coldDisk, ckptCutActive,
-                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase>>
+  /\ UNCHANGED <<walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, dramHot, inTransit,
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, fol, failoverCount, committedLog>>
 
 StageEnqueue ==
   /\ Normal /\ Len(wal) < MaxLSN
@@ -481,29 +561,38 @@ AdvanceCommit ==
                             /\ dramHot.inCold
                             /\ nextHot.status = "canceled"
      IN
+     \* in follower mode, advancing quorumCommit requires the in-sync follower to
+     \* have durably appended wal[1..nextQ] (an out-of-sync catching-up follower
+     \* is outside the in-sync quorum).
+     /\ (EnableFollower /\ ~localCatchup /\ FolUsable) =>
+          (Len(fol.wal) >= nextQ /\ SubSeq(fol.wal, 1, nextQ) = SubSeq(wal, 1, nextQ))
      /\ quorumCommit' = nextQ
      /\ commitLSN' = c
+     /\ primaryAppliedLSN' = c
      /\ dramHot' = nextHot
      /\ overlay' = [i \in LSNs |-> IF i <= c THEN NoRec ELSE overlay[i]]
      /\ ckptCut' = IF coldDropCorrupt
                    THEN [ckptCut EXCEPT !.popped     = TRUE,
                                         !.droppedLSN = nextHot.tombstoneLSN]
                    ELSE ckptCut
+     /\ committedLog' = IF EnableFollower /\ ~localCatchup
+                        THEN Append(committedLog, wal[nextQ])
+                        ELSE committedLog
   /\ justRecovered' = FALSE
   /\ UNCHANGED <<wal, walCkpt, persistedCommit, fenced, truncTarget, inTransit,
                  coldDisk, ckptCutActive, ckptCutLSN, qReclaim, snap,
                  installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 installPhase, fol, failoverCount>>
 
 PersistCommit ==
   /\ Usable
   /\ persistedCommit < commitLSN
   /\ persistedCommit' = commitLSN
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, fenced, truncTarget,
-                 justRecovered, overlay, dramHot, inTransit, coldDisk,
-                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, primaryAppliedLSN,
+                 fenced, truncTarget, justRecovered, overlay, dramHot,
+                 inTransit, coldDisk, ckptCutActive, ckptCutLSN, ckptCut,
+                 qReclaim, snap, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, fol, failoverCount, committedLog>>
 
 -----------------------------------------------------------------------------
 \* cold tier (0x10-0x12 segments, multi-step PopCold + RetireColdBlock) and
@@ -531,10 +620,11 @@ SpillToCold ==
                                   !.idxAborted       = FALSE,
                                   !.maxLSN           = Max(coldDisk.maxLSN, dramHot.lastMutLSN)]
   /\ dramHot' = [dramHot EXCEPT !.inCold = TRUE]
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, inTransit, ckptCutActive,
-                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 inTransit, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, fol, failoverCount, committedLog>>
 
 \* PopColdDetach detaches a cold item into an in-transit state while retaining
 \* the physical 0x10-0x12 cold segment intact on disk (segHasItem = TRUE,
@@ -557,10 +647,11 @@ PopColdDetach ==
                                        !.popWatermark     = FALSE]
                  ELSE [coldDisk EXCEPT !.segPendingRetire = TRUE,
                                        !.popWatermark     = TRUE]
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, ckptCutActive,
-                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 dramHot, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, fol, failoverCount, committedLog>>
 
 \* PopColdPublish publishes the in-transit item into hot DRAM, or cleanly
 \* discards it without double-decrementing backlogCount if it was canceled in
@@ -583,10 +674,11 @@ PopColdPublish ==
                      !.backlogCount       = IF decOnPop
                                             THEN dramHot.backlogCount - 1
                                             ELSE dramHot.backlogCount]
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, coldDisk, ckptCutActive,
-                 ckptCutLSN, ckptCut, qReclaim, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, fol, failoverCount, committedLog>>
 
 \* RetireColdBlock physically removes the 0x10-0x12 cold segment ONLY AFTER a
 \* durable 0x13 checkpoint has superseded it (ckptLSN >= segLastMutLSN, checkpoint
@@ -608,11 +700,11 @@ RetireColdBlock ==
                                   !.popWatermark     = IF BugWatermarkLeaksAfterRecycle
                                                        THEN coldDisk.popWatermark
                                                        ELSE FALSE]
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, ckptCutActive, ckptCutLSN, ckptCut,
+                 qReclaim, snap, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, fol, failoverCount, committedLog>>
 
 \* BeginCheckpointCut (phase 1 of rotating 0x13 v1 checkpoint): captures an
 \* in-flight hot+cold snapshot cut at commitLSN (<= persistedCommit), pins live
@@ -646,10 +738,11 @@ BeginCheckpointCut ==
      /\ coldDisk' = IF ~BugColdIndexNotFlushedBeforeCheckpoint /\ coldDisk.idxState = "unflushed"
                     THEN [coldDisk EXCEPT !.idxState = "flushed"]
                     ELSE coldDisk
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 qReclaim, snap, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, qReclaim, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase,
+                 fol, failoverCount, committedLog>>
 
 \* FinishWriteCheckpoint (phase 2 of rotating 0x13 v1 checkpoint): commits the
 \* durable 0x13 checkpoint at ckptCutLSN, clears ckptCutActive, advances
@@ -699,10 +792,11 @@ FinishWriteCheckpoint ==
                       !.ckptAlreadyDec   = IF resurrectBug THEN FALSE ELSE ckptCut.alreadyDec,
                       !.maxLSN           = Max(coldDisk.maxLSN, Max(ckptCutLSN, ckptCut.droppedLSN))]
   /\ AbortCkptCut
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 qReclaim, snap, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, qReclaim, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase,
+                 fol, failoverCount, committedLog>>
 
 -----------------------------------------------------------------------------
 \* WAL reclaim and catchup snapshot export.
@@ -714,11 +808,11 @@ StartReclaim ==
   /\ LET reclaimLSN == IF BugReclaimPastUnflushed THEN commitLSN ELSE coldDisk.ckptLSN IN
      /\ reclaimLSN + 1 > walCkpt
      /\ qReclaim' = [active |-> TRUE, lsn |-> reclaimLSN, stale |-> FALSE]
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
+                 ckptCut, snap, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, fol, failoverCount, committedLog>>
 
 \* reclaim phase 2: re-check fence and reset generation before advancing walCkpt.
 FinishReclaim ==
@@ -732,10 +826,11 @@ FinishReclaim ==
        /\ walCkpt' = Max(walCkpt, qReclaim.lsn + 1)
        /\ persistedCommit' = Max(persistedCommit, Min(Len(wal), commitLSN))
        /\ qReclaim' = IdleReclaim
-  /\ UNCHANGED <<wal, quorumCommit, commitLSN, fenced, truncTarget,
-                 justRecovered, overlay, dramHot, inTransit, coldDisk,
-                 ckptCutActive, ckptCutLSN, ckptCut, snap, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installPhase>>
+  /\ UNCHANGED <<wal, quorumCommit, commitLSN, primaryAppliedLSN, fenced,
+                 truncTarget, justRecovered, overlay, dramHot, inTransit,
+                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, snap,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installPhase, fol, failoverCount, committedLog>>
 
 \* ExportSnapshot pins a 2-family catchup snapshot (SnapshotFamilyBlock for
 \* coldqueue blocks including checkpoint-pinned PendingRecycle blocks, and
@@ -759,11 +854,11 @@ ExportSnapshot ==
          \/ BugSnapshotAbovePersistedCommit)
      /\ (~snap.valid \/ snap.lsn < snapLSN \/ snap.hasSeg # hasSeg \/ snap.hasAux # hasAux)
      /\ snap' = [valid |-> TRUE, lsn |-> snapLSN, hasSeg |-> hasSeg, hasAux |-> hasAux, item |-> snapItem]
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
+                 ckptCut, qReclaim, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installPhase, fol, failoverCount, committedLog>>
 
 -----------------------------------------------------------------------------
 \* fencing, truncation, crash recovery, quarantine, and install.
@@ -772,25 +867,30 @@ FenceStore ==
   /\ ~fenced /\ Usable
   /\ fenced' = TRUE
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 primaryAppliedLSN, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
+                 ckptCut, qReclaim, snap, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installPhase, fol, failoverCount,
+                 committedLog>>
 
 UnfenceStore ==
   /\ fenced /\ Usable
   /\ fenced' = FALSE
   /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installPhase>>
+                 primaryAppliedLSN, truncTarget, justRecovered, overlay,
+                 dramHot, inTransit, coldDisk, ckptCutActive, ckptCutLSN,
+                 ckptCut, qReclaim, snap, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installPhase, fol, failoverCount,
+                 committedLog>>
 
-\* TruncateWAL never truncates below max(commitLSN, persistedCommit).
+\* TruncateWAL never truncates below max(commitLSN, persistedCommit) (or below
+\* quorumCommit in cluster follower mode).
 TruncateWAL ==
   /\ fenced /\ Usable
   /\ \E target \in 0..Len(wal) :
-       /\ (target >= Max(persistedCommit, commitLSN) \/ BugTruncateBelowPersistedCommit)
+       /\ (\/ (target >= Max(persistedCommit, commitLSN)
+               /\ (~EnableFollower \/ target >= quorumCommit))
+           \/ BugTruncateBelowPersistedCommit)
        /\ wal' = SubSeq(wal, 1, target)
        /\ walCkpt' = Min(walCkpt, target + 1)
        /\ quorumCommit' = Min(quorumCommit, target)
@@ -798,9 +898,10 @@ TruncateWAL ==
   /\ AbortCkptCut
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ justRecovered' = FALSE
-  /\ UNCHANGED <<commitLSN, persistedCommit, fenced, overlay, dramHot,
-                 inTransit, coldDisk, snap, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installPhase>>
+  /\ UNCHANGED <<commitLSN, persistedCommit, primaryAppliedLSN, fenced,
+                 overlay, dramHot, inTransit, coldDisk, snap, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installPhase, fol,
+                 failoverCount, committedLog>>
 
 \* TruncateOverlay drops uncommitted overlay records > truncTarget in O(1)
 \* without touching committed DRAM or coldDisk.  if committed state or coldDisk
@@ -820,18 +921,20 @@ TruncateOverlay ==
        /\ mustCatchup' = TRUE
        /\ truncTarget' = -1
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
-                      fenced, justRecovered, overlay, dramHot, inTransit,
-                      coldDisk, qReclaim, snap, quarPhase, installPhase>>
+                      primaryAppliedLSN, fenced, justRecovered, overlay,
+                      dramHot, inTransit, coldDisk, qReclaim, snap, quarPhase,
+                      installPhase, fol, failoverCount, committedLog>>
      ELSE
        /\ overlay' = IF BugTruncateKeepsOverlay THEN overlay
                      ELSE [i \in LSNs |-> IF i > target THEN NoRec ELSE overlay[i]]
        /\ commitLSN' = Min(commitLSN, target)
+       /\ primaryAppliedLSN' = Min(primaryAppliedLSN, target)
        /\ truncTarget' = -1
        /\ justRecovered' = TRUE
        /\ UNCHANGED <<wal, walCkpt, quorumCommit, persistedCommit, fenced,
                       dramHot, inTransit, coldDisk, qReclaim, snap,
                       installMarker, needsCatchup, mustCatchup, quarPhase,
-                      installPhase>>
+                      installPhase, fol, failoverCount, committedLog>>
 
 \* crash and restart.  discards volatile dramHot, inTransit, in-flight ckptCut,
 \* and overlay, recovers coldDisk (0x10-0x13), and replays WAL from
@@ -845,9 +948,10 @@ CrashAndRecover ==
        \* installMarker set across double crashes until CompleteSnapshotInstall.
        /\ wal' = <<>>
        /\ walCkpt' = 1
-       /\ quorumCommit' = 0
+       /\ quorumCommit' = IF EnableFollower THEN quorumCommit ELSE 0
        /\ commitLSN' = 0
        /\ persistedCommit' = 0
+       /\ primaryAppliedLSN' = 0
        /\ fenced' = TRUE
        /\ truncTarget' = -1
        /\ justRecovered' = FALSE
@@ -862,6 +966,7 @@ CrashAndRecover ==
        /\ installMarker' = ~BugDoubleCrashClearsMarker
        /\ quarPhase' = "none"
        /\ installPhase' = "none"
+       /\ UNCHANGED folVars
      ELSE
        LET extAhead     == coldDisk.maxLSN > Len(wal)
            prunedSeg    == coldDisk.segHasItem /\ coldDisk.segLastMutLSN <= coldDisk.ckptLSN
@@ -884,6 +989,7 @@ CrashAndRecover ==
        IN
        IF extAhead THEN
          \* coldDisk is ahead of WAL: start quarantine sequence.
+         /\ primaryAppliedLSN' = 0
          /\ fenced' = TRUE
          /\ truncTarget' = -1
          /\ justRecovered' = FALSE
@@ -896,9 +1002,11 @@ CrashAndRecover ==
          /\ quarPhase' = "pending"
          /\ installPhase' = "none"
          /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
-                        coldDisk, snap, installMarker>>
+                        coldDisk, snap, installMarker, fol, failoverCount,
+                        committedLog>>
        ELSE
          /\ commitLSN' = upto
+         /\ primaryAppliedLSN' = upto
          /\ fenced' = TRUE
          /\ truncTarget' = -1
          /\ justRecovered' = TRUE
@@ -913,17 +1021,25 @@ CrashAndRecover ==
          /\ quarPhase' = "none"
          /\ installPhase' = "none"
          /\ UNCHANGED <<wal, walCkpt, quorumCommit, persistedCommit,
-                        snap, installMarker, mustCatchup>>
+                        snap, installMarker, mustCatchup, fol, failoverCount,
+                        committedLog>>
 
 \* fault: WAL is externally lost or reset while coldDisk has durable files.
+\* in cluster follower mode, single-fault model requires the follower to hold
+\* the committed prefix (so failover preserves committedLog).
 WALExternalLoss ==
   /\ quarPhase = "none" /\ ~mustCatchup /\ ~installMarker /\ installPhase = "none"
   /\ coldDisk.maxLSN > 0
+  /\ (~EnableFollower \/ (failoverCount < MaxFailovers
+                          /\ FolUsable
+                          /\ Len(fol.wal) >= quorumCommit
+                          /\ SubSeq(fol.wal, 1, quorumCommit) = committedLog))
   /\ wal' = <<>>
   /\ walCkpt' = 1
-  /\ quorumCommit' = 0
+  /\ quorumCommit' = IF EnableFollower THEN quorumCommit ELSE 0
   /\ commitLSN' = 0
   /\ persistedCommit' = 0
+  /\ primaryAppliedLSN' = 0
   /\ fenced' = TRUE
   /\ truncTarget' = -1
   /\ justRecovered' = FALSE
@@ -935,7 +1051,8 @@ WALExternalLoss ==
   /\ mustCatchup' = TRUE
   /\ needsCatchup' = FALSE
   /\ quarPhase' = "pending"
-  /\ UNCHANGED <<coldDisk, snap, installMarker, installPhase>>
+  /\ UNCHANGED <<coldDisk, snap, installMarker, installPhase, fol,
+                 failoverCount, committedLog>>
 
 \* quarantine order is write installMarker FIRST, then wipe coldDisk.
 \* BugQuarantineSkipsMarkerFirst inverts the order.
@@ -951,10 +1068,11 @@ QuarantineStep1 ==
        /\ snap' = EmptySnap
        /\ quarPhase' = "wiped"
        /\ UNCHANGED <<installMarker, needsCatchup>>
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, mustCatchup,
-                 installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered,
+                 overlay, dramHot, inTransit, ckptCutActive, ckptCutLSN,
+                 ckptCut, qReclaim, mustCatchup, installPhase, fol,
+                 failoverCount, committedLog>>
 
 QuarantineStep2 ==
   /\ quarPhase \in {"marked", "wiped"}
@@ -968,23 +1086,26 @@ QuarantineStep2 ==
        /\ needsCatchup' = TRUE
        /\ quarPhase' = "none"
        /\ UNCHANGED <<coldDisk, snap>>
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 ckptCutActive, ckptCutLSN, ckptCut, qReclaim, mustCatchup,
-                 installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered,
+                 overlay, dramHot, inTransit, ckptCutActive, ckptCutLSN,
+                 ckptCut, qReclaim, mustCatchup, installPhase, fol,
+                 failoverCount, committedLog>>
 
 \* full catchup begins on a running process; in-flight reclaim must observe the
 \* reset generation change.
 BeginInstall ==
   /\ fenced /\ Usable
+  /\ (~EnableFollower \/ quorumCommit = 0)
   /\ installMarker' = TRUE
   /\ needsCatchup' = TRUE
   /\ mustCatchup' = TRUE
   /\ AbortCkptCut
   /\ qReclaim' = StaleIfActive(qReclaim)
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, snap, quarPhase, installPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered,
+                 overlay, dramHot, inTransit, coldDisk, snap, quarPhase,
+                 installPhase, fol, failoverCount, committedLog>>
 
 \* Phased catchup snapshot restore (matching Shard.ResetFromSnapshot /
 \* coldqueue.InstallPhasedColdStore):
@@ -1002,6 +1123,7 @@ BeginInstall ==
 
 ReloadSnapshotFiles ==
   /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "none"
+  /\ (~EnableFollower \/ quorumCommit = 0)
   /\ truncTarget' = -1
   /\ justRecovered' = FALSE
   /\ overlay' = EmptyOverlay
@@ -1012,8 +1134,9 @@ ReloadSnapshotFiles ==
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ installMarker' = IF BugRemoveMarkerBeforeWALReset THEN FALSE ELSE installMarker
   /\ installPhase' = "files_loaded"
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 snap, needsCatchup, mustCatchup, quarPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, snap, needsCatchup, mustCatchup,
+                 quarPhase, fol, failoverCount, committedLog>>
 
 AppendShardReset ==
   /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "files_loaded"
@@ -1022,12 +1145,14 @@ AppendShardReset ==
   /\ quorumCommit' = 0
   /\ commitLSN' = 0
   /\ persistedCommit' = 0
+  /\ primaryAppliedLSN' = 0
   /\ qReclaim' = StaleIfActive(qReclaim)
   /\ snap' = EmptySnap
   /\ installPhase' = "wal_reset"
   /\ UNCHANGED <<fenced, truncTarget, justRecovered, overlay, dramHot, inTransit,
                  coldDisk, ckptCutActive, ckptCutLSN, ckptCut, installMarker,
-                 needsCatchup, mustCatchup, quarPhase>>
+                 needsCatchup, mustCatchup, quarPhase, fol, failoverCount,
+                 committedLog>>
 
 CompleteSnapshotInstall ==
   /\ needsCatchup /\ quarPhase = "none" /\ installPhase = "wal_reset"
@@ -1035,10 +1160,471 @@ CompleteSnapshotInstall ==
   /\ needsCatchup' = FALSE
   /\ mustCatchup' = FALSE
   /\ installPhase' = "none"
-  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit, fenced,
-                 truncTarget, justRecovered, overlay, dramHot, inTransit,
-                 coldDisk, ckptCutActive, ckptCutLSN, ckptCut, qReclaim, snap,
-                 quarPhase>>
+  /\ UNCHANGED <<wal, walCkpt, quorumCommit, commitLSN, persistedCommit,
+                 primaryAppliedLSN, fenced, truncTarget, justRecovered,
+                 overlay, dramHot, inTransit, coldDisk, ckptCutActive,
+                 ckptCutLSN, ckptCut, qReclaim, snap, quarPhase, fol,
+                 failoverCount, committedLog>>
+
+-----------------------------------------------------------------------------
+\* Stage 5 D2/D3 replicated follower, off-ack arena pressure, independent cold
+\* persist/spill/checkpoint, snapshot install from different cold layout,
+\* follower startup quarantine, and failover promotion.
+
+\* helper: apply committed WAL prefix advancement on follower (normal, transient
+\* ErrArenaFull off the ack path, or buggy out-of-order apply).
+FolApplyUpTo(fWal, nextC) ==
+  IF nextC <= fol.appliedLSN THEN
+    { [appliedLSN    |-> fol.appliedLSN,
+       dramHot       |-> fol.dramHot,
+       arenaFull     |-> fol.arenaFull,
+       applyDiverged |-> fol.applyDiverged,
+       needsCatchup  |-> fol.needsCatchup] }
+  ELSE
+    LET normalSet ==
+          IF ~fol.arenaFull THEN
+            { [appliedLSN    |-> nextC,
+               dramHot       |-> FoldHot(fWal, fol.appliedLSN + 1, nextC, fol.dramHot),
+               arenaFull     |-> FALSE,
+               applyDiverged |-> fol.applyDiverged,
+               needsCatchup  |-> fol.needsCatchup] }
+          ELSE {}
+        arenaFullSet ==
+          { [appliedLSN    |-> fol.appliedLSN,
+             dramHot       |-> fol.dramHot,
+             arenaFull     |-> TRUE,
+             applyDiverged |-> (fol.applyDiverged \/ BugFollowerTreatArenaFullAsDivergence),
+             needsCatchup  |-> (fol.needsCatchup \/ BugFollowerTreatArenaFullAsDivergence)] }
+        outOfOrderSet ==
+          IF BugFollowerOutOfOrderApply /\ fol.arenaFull /\ nextC > fol.appliedLSN + 1 THEN
+            { [appliedLSN    |-> nextC,
+               dramHot       |-> ApplyHotRec(fol.dramHot, fWal[nextC], nextC),
+               arenaFull     |-> FALSE,
+               applyDiverged |-> fol.applyDiverged,
+               needsCatchup  |-> fol.needsCatchup] }
+          ELSE {}
+    IN normalSet \cup arenaFullSet \cup outOfOrderSet
+
+\* FollowerReplicate models Shard.ApplyReplicatedWithCommit(recs, leaderCommittedLSN):
+\* appends next primary WAL record to follower's durable WAL and advances
+\* followerCommittedLSN up to min(commitLSN, Len(fol.wal')).  Transient
+\* ErrArenaFull leaves the record in the overlay and ACKs off the disk-spill
+\* path without marking the follower diverged.
+FollowerReplicate ==
+  /\ EnableFollower
+  /\ Usable /\ FolUsable
+  /\ ~fol.fenced
+  /\ Len(fol.wal) < Len(wal)
+  /\ fol.wal = SubSeq(wal, 1, Len(fol.wal))
+  /\ LET k     == Len(fol.wal) + 1
+         fWal  == Append(fol.wal, wal[k])
+         nextC == Max(fol.commitLSN, Min(commitLSN, k))
+     IN
+     \E res \in FolApplyUpTo(fWal, nextC) :
+       fol' = [fol EXCEPT
+                 !.wal           = fWal,
+                 !.commitLSN     = nextC,
+                 !.appliedLSN    = res.appliedLSN,
+                 !.dramHot       = res.dramHot,
+                 !.arenaFull     = res.arenaFull,
+                 !.applyDiverged = res.applyDiverged,
+                 !.needsCatchup  = res.needsCatchup]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerAdvanceCommit models a heartbeat ApplyReplicatedWithCommit(nil, c)
+\* raising followerCommittedLSN up to min(commitLSN, Len(fol.wal)) on matching
+\* prefix (off-ack-path DRAM apply; ErrArenaFull never fails the heartbeat).
+FollowerAdvanceCommit ==
+  /\ EnableFollower
+  /\ Usable /\ FolUsable
+  /\ ~fol.fenced
+  /\ fol.commitLSN < Min(commitLSN, Len(fol.wal))
+  /\ LET nextC == Min(commitLSN, Len(fol.wal)) IN
+     /\ SubSeq(fol.wal, 1, nextC) = SubSeq(wal, 1, nextC)
+     /\ \E res \in FolApplyUpTo(fol.wal, nextC) :
+          fol' = [fol EXCEPT
+                    !.commitLSN     = nextC,
+                    !.appliedLSN    = res.appliedLSN,
+                    !.dramHot       = res.dramHot,
+                    !.arenaFull     = res.arenaFull,
+                    !.applyDiverged = res.applyDiverged,
+                    !.needsCatchup  = res.needsCatchup]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerPersistCommit models the node commit-persist loop / WAL.PersistCommittedLSN
+\* advancing follower's own durable wal.ckpt watermark independently of primary.
+FollowerPersistCommit ==
+  /\ EnableFollower
+  /\ FolUsable
+  /\ fol.persistedCommit < Min(fol.commitLSN, Len(fol.wal))
+  /\ fol' = [fol EXCEPT !.persistedCommit = Min(fol.commitLSN, Len(fol.wal))]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerSpillToCold models an independent follower cold spill (giving the
+\* follower its own cold layout distinct from the primary).  Must never spill
+\* above follower's own persistedCommit (BugFollowerSpillAbovePersistedCommit
+\* breaks this gate).
+FollowerSpillToCold ==
+  /\ EnableFollower
+  /\ FolUsable
+  /\ fol.dramHot.status = "queued"
+  /\ ~fol.dramHot.inCold
+  /\ ~fol.cold.segHasItem
+  /\ fol.dramHot.enqLSN > 0
+  /\ (fol.dramHot.lastMutLSN <= fol.persistedCommit \/ BugFollowerSpillAbovePersistedCommit)
+  /\ fol' = [fol EXCEPT
+               !.cold = [fol.cold EXCEPT
+                           !.segHasItem       = TRUE,
+                           !.segEnqLSN        = fol.dramHot.enqLSN,
+                           !.segLastMutLSN    = fol.dramHot.lastMutLSN,
+                           !.segPendingRetire = FALSE,
+                           !.popWatermark     = FALSE,
+                           !.idxState         = "unflushed",
+                           !.idxAborted       = FALSE,
+                           !.maxLSN           = Max(fol.cold.maxLSN, fol.dramHot.lastMutLSN)],
+               !.dramHot = [fol.dramHot EXCEPT !.inCold = TRUE]]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerApplierRecover models Shard.runApplierStep (D2 background applier):
+\* when ErrArenaFull blocks DRAM apply (or appliedLSN < commitLSN), the applier
+\* (1) persists min(commitLSN, Len(fol.wal)), (2) spills committed hot item for
+\* arena headroom (strictly <= fol.persistedCommit), and (3) retries Table.Apply
+\* in strict LSN order up to fol.commitLSN, clearing arenaFull.
+FollowerApplierRecover ==
+  /\ EnableFollower
+  /\ FolUsable
+  /\ ~fol.fenced
+  /\ (fol.arenaFull \/ fol.appliedLSN < fol.commitLSN)
+  /\ LET nextPersist == IF BugFollowerSpillAbovePersistedCommit
+                        THEN fol.persistedCommit
+                        ELSE Max(fol.persistedCommit, Min(fol.commitLSN, Len(fol.wal)))
+         canSpill    == /\ fol.dramHot.status = "queued"
+                        /\ ~fol.dramHot.inCold
+                        /\ ~fol.cold.segHasItem
+                        /\ fol.dramHot.enqLSN > 0
+                        /\ (fol.dramHot.lastMutLSN <= nextPersist \/ BugFollowerSpillAbovePersistedCommit)
+         afterSpillCold ==
+           IF canSpill THEN
+             [fol.cold EXCEPT
+                !.segHasItem       = TRUE,
+                !.segEnqLSN        = fol.dramHot.enqLSN,
+                !.segLastMutLSN    = fol.dramHot.lastMutLSN,
+                !.segPendingRetire = FALSE,
+                !.popWatermark     = FALSE,
+                !.idxState         = "unflushed",
+                !.idxAborted       = FALSE,
+                !.maxLSN           = Max(fol.cold.maxLSN, fol.dramHot.lastMutLSN)]
+           ELSE fol.cold
+         afterSpillHot ==
+           IF canSpill THEN [fol.dramHot EXCEPT !.inCold = TRUE]
+           ELSE fol.dramHot
+         nextHot == FoldHot(fol.wal, fol.appliedLSN + 1, fol.commitLSN, afterSpillHot)
+     IN
+     fol' = [fol EXCEPT
+               !.persistedCommit = nextPersist,
+               !.cold            = afterSpillCold,
+               !.dramHot         = nextHot,
+               !.appliedLSN      = fol.commitLSN,
+               !.arenaFull       = FALSE]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerCheckpoint models an independent follower 0x13 checkpoint at
+\* fol.appliedLSN <= fol.persistedCommit (building an independent durable cold
+\* layout on the follower).
+FollowerCheckpoint ==
+  /\ EnableFollower
+  /\ FolUsable
+  /\ ~fol.arenaFull
+  /\ fol.appliedLSN > fol.cold.ckptLSN
+  /\ fol.appliedLSN <= fol.persistedCommit
+  /\ ~(fol.dramHot.status = "queued" /\ ~fol.dramHot.inCold)
+  /\ LET popped         == fol.cold.segHasItem /\ ~fol.dramHot.inCold
+         coldLiveAtCkpt == fol.cold.segHasItem /\ ~popped /\ fol.dramHot.status = "queued"
+         nextIdxState   == IF coldLiveAtCkpt THEN "committed" ELSE "none"
+     IN
+     fol' = [fol EXCEPT
+               !.cold = [fol.cold EXCEPT
+                           !.idxState       = nextIdxState,
+                           !.idxAborted     = FALSE,
+                           !.ckptLSN        = fol.appliedLSN,
+                           !.ckptStatus     = fol.dramHot.status,
+                           !.ckptEnqLSN     = fol.dramHot.enqLSN,
+                           !.ckptLastMutLSN = fol.dramHot.lastMutLSN,
+                           !.ckptLeaseGen   = fol.dramHot.leaseGen,
+                           !.ckptTombLSN    = fol.dramHot.tombstoneLSN,
+                           !.ckptPopped     = popped,
+                           !.ckptAlreadyDec = fol.dramHot.alreadyDecremented,
+                           !.maxLSN         = Max(fol.cold.maxLSN, fol.appliedLSN)]]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerInstallSnapshot models WipeForInstall + chunk copy + ResetFromSnapshot
+\* on the follower from primary's exported 2-family snapshot `snap`, replacing any
+\* differing cold layout on the follower (or recovering from quarantine/catchup).
+FollowerInstallSnapshot ==
+  /\ EnableFollower
+  /\ Usable /\ snap.valid
+  /\ fol.quarPhase = "none"
+  /\ (fol.needsCatchup \/ fol.appliedLSN < snap.lsn \/ fol.cold.segHasItem # snap.hasSeg \/ fol.cold.ckptLSN # snap.lsn)
+  /\ LET pendingRetire == snap.hasSeg /\ ~snap.item.inCold
+         coldLive      == snap.hasSeg /\ snap.item.inCold /\ snap.item.status = "queued"
+         installedCold ==
+           [EmptyCold EXCEPT
+              !.segHasItem       = snap.hasSeg,
+              !.segEnqLSN        = IF snap.hasSeg THEN snap.item.enqLSN ELSE 0,
+              !.segLastMutLSN    = IF snap.hasSeg THEN Min(snap.item.lastMutLSN, snap.lsn) ELSE 0,
+              !.segPendingRetire = pendingRetire,
+              !.popWatermark     = pendingRetire,
+              !.idxState         = IF coldLive /\ snap.hasAux THEN "committed" ELSE "none",
+              !.ckptLSN          = snap.lsn,
+              !.ckptStatus       = snap.item.status,
+              !.ckptEnqLSN       = snap.item.enqLSN,
+              !.ckptLastMutLSN   = snap.item.lastMutLSN,
+              !.ckptLeaseGen     = snap.item.leaseGen,
+              !.ckptTombLSN      = snap.item.tombstoneLSN,
+              !.ckptPopped       = pendingRetire,
+              !.maxLSN           = snap.lsn]
+     IN
+     fol' = [fol EXCEPT
+               !.wal             = SubSeq(wal, 1, snap.lsn),
+               !.commitLSN       = snap.lsn,
+               !.persistedCommit = snap.lsn,
+               !.appliedLSN      = snap.lsn,
+               !.dramHot         = snap.item,
+               !.cold            = installedCold,
+               !.arenaFull       = FALSE,
+               !.applyDiverged   = FALSE,
+               !.fenced          = FALSE,
+               !.needsCatchup    = FALSE,
+               !.mustCatchup     = FALSE,
+               !.installMarker   = FALSE,
+               !.quarPhase       = "none"]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerFence / FollowerUnfence model Shard.Fence / Shard.UnfenceFollower.
+FollowerFence ==
+  /\ EnableFollower
+  /\ FolUsable /\ ~fol.fenced
+  /\ fol' = [fol EXCEPT !.fenced = TRUE]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+FollowerUnfence ==
+  /\ EnableFollower
+  /\ FolUsable /\ fol.fenced
+  /\ fol' = [fol EXCEPT !.fenced = FALSE]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerFlushPending models Shard.FlushPendingReplicatedContext during
+\* promotion (draining pending committed records + clearing ErrArenaFull on a
+\* fenced follower before PromoteFollower unfences it as new primary).
+FollowerFlushPending ==
+  /\ EnableFollower
+  /\ FolUsable /\ fol.fenced
+  /\ (fol.arenaFull \/ fol.appliedLSN < fol.commitLSN)
+  /\ LET nextPersist == IF BugFollowerSpillAbovePersistedCommit
+                        THEN fol.persistedCommit
+                        ELSE Max(fol.persistedCommit, Min(fol.commitLSN, Len(fol.wal)))
+         canSpill    == /\ fol.dramHot.status = "queued"
+                        /\ ~fol.dramHot.inCold
+                        /\ ~fol.cold.segHasItem
+                        /\ fol.dramHot.enqLSN > 0
+                        /\ (fol.dramHot.lastMutLSN <= nextPersist \/ BugFollowerSpillAbovePersistedCommit)
+         afterSpillCold ==
+           IF canSpill THEN
+             [fol.cold EXCEPT
+                !.segHasItem       = TRUE,
+                !.segEnqLSN        = fol.dramHot.enqLSN,
+                !.segLastMutLSN    = fol.dramHot.lastMutLSN,
+                !.segPendingRetire = FALSE,
+                !.popWatermark     = FALSE,
+                !.idxState         = "unflushed",
+                !.idxAborted       = FALSE,
+                !.maxLSN           = Max(fol.cold.maxLSN, fol.dramHot.lastMutLSN)]
+           ELSE fol.cold
+         afterSpillHot ==
+           IF canSpill THEN [fol.dramHot EXCEPT !.inCold = TRUE]
+           ELSE fol.dramHot
+         nextHot == FoldHot(fol.wal, fol.appliedLSN + 1, fol.commitLSN, afterSpillHot)
+     IN
+     fol' = [fol EXCEPT
+               !.persistedCommit = nextPersist,
+               !.cold            = afterSpillCold,
+               !.dramHot         = nextHot,
+               !.appliedLSN      = fol.commitLSN,
+               !.arenaFull       = FALSE]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerTruncateUnapplied models Shard.TruncateUnappliedSuffix on a follower
+\* (for example, a demoted old primary with a divergent uncommitted tail).
+FollowerTruncateUnapplied ==
+  /\ EnableFollower
+  /\ FolUsable
+  /\ LET minFloor == Max(fol.persistedCommit, Max(fol.commitLSN, Max(fol.appliedLSN, fol.cold.maxLSN))) IN
+     /\ Len(fol.wal) > minFloor
+     /\ \E target \in minFloor..(Len(fol.wal) - 1) :
+          fol' = [fol EXCEPT !.wal = SubSeq(fol.wal, 1, target)]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerCrashAndRecover models Shard.OpenAndRecover on the follower:
+\* preserves installMarker across double crashes, triggers startup quarantine
+\* when local cold high LSN > WAL durable LSN, or prunes post-checkpoint cold
+\* segments and replays WAL up to fol.persistedCommit.
+FollowerCrashAndRecover ==
+  /\ EnableFollower
+  /\ fol.quarPhase \in {"none", "marked", "wiped"}
+  /\ IF fol.installMarker THEN
+       fol' = [InitFol EXCEPT
+                 !.fenced        = TRUE,
+                 !.needsCatchup  = TRUE,
+                 !.mustCatchup   = TRUE,
+                 !.installMarker = TRUE]
+     ELSE
+       LET extAhead     == fol.cold.maxLSN > Len(fol.wal)
+           prunedSeg    == fol.cold.segHasItem /\ fol.cold.segLastMutLSN <= fol.cold.ckptLSN
+           wasPostCkpt  == fol.cold.segHasItem /\ ~prunedSeg
+           ckptColdLive == prunedSeg /\ ~fol.cold.ckptPopped /\ fol.cold.ckptStatus = "queued"
+           abortedFlush == fol.cold.idxState = "flushed"
+           recoveredIdx == IF ckptColdLive /\ fol.cold.idxState = "committed" THEN "committed" ELSE "none"
+           prunedCold   == [fol.cold EXCEPT
+                              !.segHasItem       = prunedSeg,
+                              !.segEnqLSN        = IF prunedSeg THEN fol.cold.segEnqLSN ELSE 0,
+                              !.segLastMutLSN    = IF prunedSeg THEN fol.cold.segLastMutLSN ELSE 0,
+                              !.segPendingRetire = prunedSeg /\ fol.cold.ckptPopped,
+                              !.popWatermark     = prunedSeg /\ fol.cold.ckptPopped,
+                              !.idxState         = recoveredIdx,
+                              !.idxAborted       = fol.cold.idxAborted \/ abortedFlush,
+                              !.maxLSN           = IF wasPostCkpt THEN fol.cold.ckptLSN ELSE fol.cold.maxLSN]
+           from         == fol.cold.ckptLSN + 1
+           upto         == Min(fol.persistedCommit, Len(fol.wal))
+           replayed     == FoldHot(fol.wal, from, upto, RecoverFromColdDisk(fol.cold, prunedSeg))
+       IN
+       IF extAhead THEN
+         fol' = [fol EXCEPT
+                   !.appliedLSN   = 0,
+                   !.dramHot      = EmptyHot,
+                   !.arenaFull    = FALSE,
+                   !.fenced       = TRUE,
+                   !.mustCatchup  = TRUE,
+                   !.needsCatchup = FALSE,
+                   !.quarPhase    = "pending"]
+       ELSE
+         fol' = [fol EXCEPT
+                   !.commitLSN     = upto,
+                   !.appliedLSN    = upto,
+                   !.dramHot       = replayed,
+                   !.cold          = prunedCold,
+                   !.arenaFull     = FALSE,
+                   !.applyDiverged = FALSE,
+                   !.fenced        = TRUE,
+                   !.needsCatchup  = FALSE,
+                   !.quarPhase     = "none"]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerWALExternalLoss models follower WAL loss or reset while local cold
+\* files remain on disk (fol.cold.maxLSN > 0), triggering Stage 5 D3 startup
+\* quarantine.
+FollowerWALExternalLoss ==
+  /\ EnableFollower
+  /\ Usable
+  /\ fol.quarPhase = "none" /\ ~fol.mustCatchup /\ ~fol.installMarker
+  /\ fol.cold.maxLSN > 0
+  /\ fol' = [fol EXCEPT
+               !.wal             = <<>>,
+               !.commitLSN       = 0,
+               !.persistedCommit = 0,
+               !.appliedLSN      = 0,
+               !.dramHot         = EmptyHot,
+               !.arenaFull       = FALSE,
+               !.applyDiverged   = FALSE,
+               !.fenced          = TRUE,
+               !.mustCatchup     = TRUE,
+               !.needsCatchup    = FALSE,
+               !.quarPhase       = "pending"]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerQuarantineStep1 / FollowerQuarantineStep2: durable installMarker
+\* MUST be written BEFORE cold store + cold index are quarantined/wiped
+\* (BugFollowerQuarantineSkipsMarkerFirst inverts the order).
+FollowerQuarantineStep1 ==
+  /\ EnableFollower
+  /\ fol.quarPhase = "pending"
+  /\ IF ~BugFollowerQuarantineSkipsMarkerFirst THEN
+       fol' = [fol EXCEPT
+                 !.installMarker = TRUE,
+                 !.needsCatchup  = TRUE,
+                 !.quarPhase     = "marked"]
+     ELSE
+       fol' = [fol EXCEPT
+                 !.cold      = EmptyCold,
+                 !.quarPhase = "wiped"]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+FollowerQuarantineStep2 ==
+  /\ EnableFollower
+  /\ fol.quarPhase \in {"marked", "wiped"}
+  /\ IF fol.quarPhase = "marked" THEN
+       fol' = [fol EXCEPT
+                 !.cold      = EmptyCold,
+                 !.quarPhase = "none"]
+     ELSE
+       fol' = [fol EXCEPT
+                 !.installMarker = TRUE,
+                 !.needsCatchup  = TRUE,
+                 !.quarPhase     = "none"]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* PromoteFollower models PacificA failover: the old primary is fenced, the
+\* follower has the committed prefix and has drained pending applied records via
+\* FlushPendingReplicated (unless BugPromoteWithoutFlushPending /
+\* BugFollowerPromoteStalePrefix), and leadership swaps cleanly to the promoted
+\* follower while the demoted old primary becomes a fenced follower.
+PromoteFollower ==
+  /\ EnableFollower
+  /\ failoverCount < MaxFailovers
+  /\ fenced /\ ~inTransit /\ ~ckptCutActive /\ ~qReclaim.active /\ truncTarget = -1
+  /\ FolUsable
+  /\ (\/ (Len(fol.wal) >= quorumCommit
+          /\ fol.commitLSN >= quorumCommit
+          /\ SubSeq(fol.wal, 1, quorumCommit) = committedLog)
+      \/ BugFollowerPromoteStalePrefix)
+  /\ ((fol.appliedLSN = fol.commitLSN /\ ~fol.arenaFull)
+      \/ BugPromoteWithoutFlushPending)
+  /\ failoverCount' = failoverCount + 1
+  /\ wal' = fol.wal
+  /\ walCkpt' = 1
+  /\ commitLSN' = fol.commitLSN
+  /\ persistedCommit' = fol.persistedCommit
+  /\ primaryAppliedLSN' = fol.appliedLSN
+  /\ fenced' = FALSE
+  /\ truncTarget' = -1
+  /\ justRecovered' = FALSE
+  /\ overlay' = [i \in LSNs |->
+                   IF i > fol.appliedLSN /\ i <= Len(fol.wal)
+                   THEN fol.wal[i] ELSE NoRec]
+  /\ dramHot' = fol.dramHot
+  /\ inTransit' = FALSE
+  /\ coldDisk' = fol.cold
+  /\ AbortCkptCut
+  /\ qReclaim' = IdleReclaim
+  /\ snap' = EmptySnap
+  /\ installMarker' = FALSE
+  /\ needsCatchup' = FALSE
+  /\ mustCatchup' = FALSE
+  /\ quarPhase' = "none"
+  /\ installPhase' = "none"
+  /\ fol' = [wal             |-> wal,
+             commitLSN       |-> commitLSN,
+             persistedCommit |-> persistedCommit,
+             appliedLSN      |-> primaryAppliedLSN,
+             dramHot         |-> dramHot,
+             cold            |-> coldDisk,
+             arenaFull       |-> FALSE,
+             applyDiverged   |-> FALSE,
+             fenced          |-> TRUE,
+             needsCatchup    |-> needsCatchup,
+             mustCatchup     |-> mustCatchup,
+             installMarker   |-> installMarker,
+             quarPhase       |-> quarPhase]
+  /\ UNCHANGED <<quorumCommit, committedLog>>
 
 Next ==
   \/ StageEnqueue \/ StageClaim \/ StageAck \/ StageUnclaim \/ StageRequeue
@@ -1050,6 +1636,13 @@ Next ==
   \/ FenceStore \/ UnfenceStore \/ TruncateWAL \/ TruncateOverlay
   \/ CrashAndRecover \/ WALExternalLoss \/ QuarantineStep1 \/ QuarantineStep2
   \/ BeginInstall \/ ReloadSnapshotFiles \/ AppendShardReset \/ CompleteSnapshotInstall
+  \/ FollowerReplicate \/ FollowerAdvanceCommit \/ FollowerPersistCommit
+  \/ FollowerSpillToCold \/ FollowerApplierRecover \/ FollowerCheckpoint
+  \/ FollowerInstallSnapshot \/ FollowerFence \/ FollowerUnfence
+  \/ FollowerFlushPending \/ FollowerTruncateUnapplied
+  \/ FollowerCrashAndRecover \/ FollowerWALExternalLoss
+  \/ FollowerQuarantineStep1 \/ FollowerQuarantineStep2
+  \/ PromoteFollower
 
 Spec == Init /\ [][Next]_vars
 
@@ -1162,4 +1755,53 @@ ColdIndexMatchesCommittedCold ==
    /\ coldDisk.ckptLSN > 0 /\ coldDisk.ckptStatus = "queued"
    /\ coldDisk.segHasItem /\ ~coldDisk.ckptPopped) =>
     coldDisk.idxState = "committed"
+
+\* 15. (Stage 5 D2/D3) follower cold segments and 0x13 checkpoints never hold
+\*     an LSN above follower's OWN persistedCommit or above follower's WAL tip
+\*     (ColdHighLSN <= DurableLSN after recovery/quarantine).
+FollowerNothingOutsideWALAbovePersistedCommit ==
+  (EnableFollower /\ ~fol.mustCatchup /\ fol.quarPhase = "none") =>
+    /\ fol.cold.maxLSN <= fol.persistedCommit
+    /\ fol.cold.maxLSN <= Len(fol.wal)
+    /\ fol.cold.ckptLSN <= fol.persistedCommit
+    /\ fol.cold.ckptLSN <= Len(fol.wal)
+
+\* 16. (Stage 5 D2) follower applies committed records strictly in LSN order
+\*     with no double-apply and no out-of-order apply; follower DRAM matches
+\*     Eval(fol.wal, fol.appliedLSN) and watermarks stay ordered.
+FollowerAppliedEqualsLogPrefix ==
+  (EnableFollower /\ ~fol.mustCatchup /\ fol.quarPhase = "none") =>
+    /\ fol.appliedLSN <= fol.commitLSN
+    /\ fol.commitLSN <= Len(fol.wal)
+    /\ fol.persistedCommit <= fol.commitLSN
+    /\ ItemMatchesEval(fol.dramHot, Eval(fol.wal, fol.appliedLSN))
+
+\* 17. (Stage 5 D2) transient ErrArenaFull on the follower never marks the
+\*     follower diverged / needing catchup; the follower keeps acking off the
+\*     disk-spill path while the background applier persists + spills + retries.
+FollowerArenaFullNeverDiverges ==
+  EnableFollower => ~fol.applyDiverged
+
+\* 18. (Stage 5 D2) an unfenced primary (including immediately after failover
+\*     promotion) ALWAYS has AppliedLSN >= committedLSN and matches the
+\*     committed WAL prefix (FlushPendingReplicated drained before unfence).
+PrimaryAppliedCoversCommitted ==
+  (EnableFollower /\ Normal) =>
+    /\ primaryAppliedLSN = commitLSN
+    /\ ItemMatchesEval(dramHot, Eval(wal, commitLSN))
+
+\* 19. (Stage 5 failover) committed items are never lost across failover: the
+\*     active primary's WAL always contains the full cluster committed prefix.
+CommittedPrefixNeverLostAcrossFailover ==
+  (EnableFollower /\ ~mustCatchup /\ quarPhase = "none") =>
+    /\ Len(committedLog) = quorumCommit
+    /\ Len(wal) >= quorumCommit
+    /\ SubSeq(wal, 1, quorumCommit) = committedLog
+
+\* 20. (Stage 5 D3) once the follower enters startup quarantine (coldHighLSN >
+\*     durableLSN on WAL loss or reset), repeated crashes never clear
+\*     fol.needsCatchup until snapshot install completes.
+FollowerInstallMarkerSurvivesCrash ==
+  (EnableFollower /\ fol.mustCatchup /\ fol.quarPhase = "none") =>
+    fol.needsCatchup
 =============================================================================

@@ -153,6 +153,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
 	for pair in \
 		"QueuePipeline.cfg:QueuePipeline.tla" \
+		"QueuePipeline_Follower.cfg:QueuePipeline.tla" \
 		"QueueSemantics.cfg:QueueSemantics.tla" \
 		"QueueSemantics_ScavengeDrop.cfg:QueueSemantics.tla" \
 		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla" \
@@ -222,5 +223,5 @@ statestore-queue-oracles-long: ## Run the three randomized queue oracles for see
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV & queue tests with the lock-order checker of pkg/statestore/internal/lockrank
 	go test -count=1 -race -tags lockrank ./pkg/statestore/internal/lockrank/ ./pkg/statestore/kvstore/
-	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform' ./pkg/statestore/cluster/
+	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestQueueShard|TestQueuePrereq' ./pkg/statestore/cluster/
 	go test -count=1 -race -tags lockrank ./pkg/statestore/queue/ ./pkg/statestore/coldqueue/

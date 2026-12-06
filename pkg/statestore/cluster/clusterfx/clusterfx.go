@@ -38,10 +38,11 @@ const (
 )
 
 const (
-	defaultDrainTimeout  = 30 * time.Second
-	bootstrapPollPeriod  = 50 * time.Millisecond
-	readyPollPeriod      = 15 * time.Millisecond
-	defaultRunPollPeriod = 250 * time.Millisecond
+	defaultDrainTimeout      = 30 * time.Second
+	bootstrapPollPeriod      = 50 * time.Millisecond
+	readyPollPeriod          = 15 * time.Millisecond
+	defaultRunPollPeriod     = 250 * time.Millisecond
+	queueBulkHandlerHeadroom = 512
 )
 
 // ErrRemoved is returned by Run when the node is marked removed in the cluster
@@ -125,8 +126,8 @@ type Config struct {
 	NoBootstrap bool
 
 	// ShardCount is the number of run shards to initialize on cluster
-	// bootstrap. When ShardCount, IdemShardCount, and KVShardCount are all
-	// zero, automatic table initialization is disabled.
+	// bootstrap. When ShardCount, IdemShardCount, KVShardCount, and
+	// QueueShardCount are all zero, automatic table initialization is disabled.
 	ShardCount int
 	// IdemShardCount is the number of idempotency shards to initialize on
 	// cluster bootstrap.
@@ -135,8 +136,8 @@ type Config struct {
 	// bootstrap. Zero disables KV shards.
 	KVShardCount int
 	// KVCacheBytes is the shared Pebble block and memtable cache size in bytes
-	// across all KV shards mounted on this node. Zero defaults to
-	// cluster.DefaultKVCacheBytes (1 GiB).
+	// across all KV shards and queue cold indexes mounted on this node. Zero
+	// defaults to cluster.DefaultKVCacheBytes (1 GiB).
 	KVCacheBytes int64
 	// KVMemTableBytes is the per-shard Pebble memtable size in bytes for
 	// mounted KV shards. Zero defaults to cluster.DefaultKVMemTableBytes (20 MiB).
@@ -144,6 +145,22 @@ type Config struct {
 	// KVUseMemEngine mounts KV shards with an in-memory backend instead of
 	// Pebble (intended for tests and deterministic simulation).
 	KVUseMemEngine bool
+	// QueueShardCount is the number of queue shards to initialize on cluster
+	// bootstrap. Zero disables queue shards.
+	QueueShardCount int
+	// QueueColdIndexMemTableBytes is the per-shard Pebble memtable size in
+	// bytes for mounted queue shard cold indexes. Zero defaults to
+	// cluster.DefaultQueueColdIndexMemTableBytes (4 MiB).
+	QueueColdIndexMemTableBytes int
+	// QueueUseMemColdIndex mounts queue shards with an in-memory cold index
+	// instead of Pebble (intended for tests and deterministic simulation).
+	QueueUseMemColdIndex bool
+	// QueueUseMemCold mounts queue shards with an in-memory cold store instead
+	// of disk-backed files (intended for tests and deterministic simulation).
+	QueueUseMemCold bool
+	// ClaimWorkLimit is the node-wide cap on concurrent ClaimWork long-poll
+	// RPCs. Zero defaults to cluster.DefaultClaimWorkLimit (512).
+	ClaimWorkLimit int
 	// ReplicationFactor is the per-shard replication factor (1, 2, or 3).
 	// When any initial shard count is > 0 and ReplicationFactor == 0, it
 	// defaults to cluster.DefaultRF (2) if BootstrapExpect >= 2, or 1 for
@@ -239,6 +256,15 @@ func (c Config) Validate() error {
 	if err := cluster.ValidateKVMemTableBytes(c.KVMemTableBytes); err != nil {
 		return fmt.Errorf("clusterfx: %w", err)
 	}
+	if c.QueueShardCount < 0 {
+		return fmt.Errorf("clusterfx: QueueShardCount must be >= 0, got %d", c.QueueShardCount)
+	}
+	if err := cluster.ValidateQueueColdIndexMemTableBytes(c.QueueColdIndexMemTableBytes); err != nil {
+		return fmt.Errorf("clusterfx: %w", err)
+	}
+	if c.ClaimWorkLimit < 0 {
+		return fmt.Errorf("clusterfx: ClaimWorkLimit must be >= 0, got %d", c.ClaimWorkLimit)
+	}
 	if c.ReplicationFactor < 0 || c.ReplicationFactor > 3 {
 		return fmt.Errorf("clusterfx: ReplicationFactor must be between 0 and 3, got %d", c.ReplicationFactor)
 	}
@@ -252,20 +278,33 @@ func (c Config) Validate() error {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
 		}
 	}
+	var kvReplicas, queueReplicas int
 	if c.KVShardCount > 0 && !c.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+		kvReplicas = c.estimateKVReplicasPerNode()
+	}
+	if c.QueueShardCount > 0 && !c.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+		queueReplicas = c.estimateQueueReplicasPerNode()
+	}
+	if kvReplicas > 0 || queueReplicas > 0 {
 		cacheBytes := c.KVCacheBytes
 		if cacheBytes == 0 {
 			cacheBytes = cluster.DefaultKVCacheBytes
 		}
-		memTableBytes := c.KVMemTableBytes
-		if memTableBytes == 0 {
-			memTableBytes = cluster.DefaultKVMemTableBytes
+		kvMemTableBytes := c.KVMemTableBytes
+		if kvMemTableBytes == 0 {
+			kvMemTableBytes = cluster.DefaultKVMemTableBytes
 		}
-		if err := cluster.ValidateKVCacheBudget(
+		queueMemTableBytes := c.QueueColdIndexMemTableBytes
+		if queueMemTableBytes == 0 {
+			queueMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
+		}
+		if err := cluster.ValidateSharedPebbleCacheBudget(
 			cacheBytes,
-			int64(memTableBytes),
-			c.estimateKVReplicasPerNode(),
 			cluster.DefaultMinKVBlockCacheBytes,
+			kvReplicas,
+			int64(kvMemTableBytes),
+			queueReplicas,
+			int64(queueMemTableBytes),
 		); err != nil {
 			return fmt.Errorf("clusterfx: %w", err)
 		}
@@ -336,7 +375,7 @@ func (c Config) Validate() error {
 }
 
 func (c Config) hasBootstrapShards() bool {
-	return c.ShardCount > 0 || c.IdemShardCount > 0 || c.KVShardCount > 0
+	return c.ShardCount > 0 || c.IdemShardCount > 0 || c.KVShardCount > 0 || c.QueueShardCount > 0
 }
 
 func (c Config) effectiveBootstrapExpect() int {
@@ -359,12 +398,12 @@ func (c Config) effectiveRF() int {
 	return 1
 }
 
-func (c Config) estimateKVReplicasPerNode() int {
-	if c.KVShardCount <= 0 {
+func (c Config) estimateReplicasPerNode(shardCount int) int {
+	if shardCount <= 0 {
 		return 0
 	}
 	// A node joining an existing cluster via Seeds, Join, or NoBootstrap without
-	// an explicit cluster size does not know how many KV-capable nodes exist yet.
+	// an explicit cluster size does not know how many capable nodes exist yet.
 	// Validate at least one replica here and enforce the exact count at mount time.
 	if (c.RaftAddr == "" || c.NoBootstrap || len(c.Join) > 0) && c.BootstrapExpect == 0 && len(c.Peers) == 0 {
 		return 1
@@ -377,11 +416,48 @@ func (c Config) estimateKVReplicasPerNode() int {
 	if nodes <= 0 {
 		return 1
 	}
-	est := (c.KVShardCount*rf + nodes - 1) / nodes
+	est := (shardCount*rf + nodes - 1) / nodes
 	if est < 1 {
 		est = 1
 	}
 	return est
+}
+
+func (c Config) estimateKVReplicasPerNode() int {
+	return c.estimateReplicasPerNode(c.KVShardCount)
+}
+
+func (c Config) estimateQueueReplicasPerNode() int {
+	if c.QueueUseMemColdIndex || !c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+		return 0
+	}
+	return c.estimateReplicasPerNode(c.QueueShardCount)
+}
+
+func (c Config) transportConfig(logr logger.Logger) tcp.Config {
+	tcpCfg := tcp.Config{
+		TLSConfig:          c.TLSConfig,
+		ServerTLSConfig:    cmp.Or(c.ServerTLS, c.TLSConfig),
+		ClientTLSConfig:    cmp.Or(c.ClientTLS, c.TLSConfig),
+		AuthToken:          c.AuthToken,
+		AcceptedAuthTokens: c.AcceptedAuthTokens,
+		LoopbackOnly:       c.LoopbackOnly,
+		Logger:             logr,
+	}
+	// Reserve headroom above ClaimWorkLimit on the bulk lane so parked
+	// ClaimWork long-polls cannot starve snapshots, catchup, or KV/Queue bulk
+	// reads (Stage 5 D8).
+	if c.QueueShardCount > 0 || c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+		effectiveClaimWorkLimit := c.ClaimWorkLimit
+		if effectiveClaimWorkLimit <= 0 {
+			effectiveClaimWorkLimit = cluster.DefaultClaimWorkLimit
+		}
+		minBulkHandlers := effectiveClaimWorkLimit + queueBulkHandlerHeadroom
+		if tcpCfg.MaxConcurrentBulkHandlers < minBulkHandlers {
+			tcpCfg.MaxConcurrentBulkHandlers = minBulkHandlers
+		}
+	}
+	return tcpCfg
 }
 
 func (c Config) withDefaults() Config {
@@ -396,6 +472,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.KVMemTableBytes == 0 {
 		c.KVMemTableBytes = cluster.DefaultKVMemTableBytes
+	}
+	if c.QueueColdIndexMemTableBytes == 0 {
+		c.QueueColdIndexMemTableBytes = cluster.DefaultQueueColdIndexMemTableBytes
+	}
+	if c.ClaimWorkLimit == 0 {
+		c.ClaimWorkLimit = cluster.DefaultClaimWorkLimit
 	}
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
@@ -424,6 +506,7 @@ type Store struct {
 	httpAddr      string
 
 	tr           *tcp.Transport
+	trCfg        tcp.Config
 	raftCoord    *raftcoord.RaftCoordinator
 	raftCoordPtr atomic.Pointer[raftcoord.RaftCoordinator]
 	coord        cluster.Coordinator
@@ -444,9 +527,10 @@ type Store struct {
 	cut          chan struct{}
 	cutOnce      sync.Once
 
-	metricsMu        sync.Mutex
-	emittedShardKeys map[shardGaugeKey]struct{}
-	lastKVMetrics    cluster.KVNodeMetrics
+	metricsMu                  sync.Mutex
+	emittedShardKeys           map[shardGaugeKey]struct{}
+	lastKVMetrics              cluster.KVNodeMetrics
+	lastQueueClaimWorkRejected uint64
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx
@@ -593,15 +677,9 @@ func (s *Store) startLocked(ctx context.Context) error {
 	}
 
 	cfg := s.cfg
-	tr := tcp.New(tcp.Config{
-		TLSConfig:          cfg.TLSConfig,
-		ServerTLSConfig:    cmp.Or(cfg.ServerTLS, cfg.TLSConfig),
-		ClientTLSConfig:    cmp.Or(cfg.ClientTLS, cfg.TLSConfig),
-		AuthToken:          cfg.AuthToken,
-		AcceptedAuthTokens: cfg.AcceptedAuthTokens,
-		LoopbackOnly:       cfg.LoopbackOnly,
-		Logger:             s.logr.With("component", "transport"),
-	})
+	tcpCfg := cfg.transportConfig(s.logr.With("component", "transport"))
+	s.trCfg = tcpCfg
+	tr := tcp.New(tcpCfg)
 	s.tr = tr
 
 	boundAddr, err := tr.Listen(cfg.BindAddr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -735,10 +813,14 @@ func (s *Store) startLocked(ctx context.Context) error {
 		KeyTTL:          cfg.KeyTTL,
 		ClaimTTL:        cfg.ClaimTTL,
 		EngineOpts:      cfg.EngineOpts,
-		KVUseMemEngine:  cfg.KVUseMemEngine,
-		KVCacheBytes:    cfg.KVCacheBytes,
-		KVMemTableBytes: cfg.KVMemTableBytes,
-		AckTimeout:      cfg.AckTimeout,
+		KVUseMemEngine:              cfg.KVUseMemEngine,
+		KVCacheBytes:                cfg.KVCacheBytes,
+		KVMemTableBytes:             cfg.KVMemTableBytes,
+		QueueUseMemCold:             cfg.QueueUseMemCold,
+		QueueUseMemColdIndex:        cfg.QueueUseMemColdIndex,
+		QueueColdIndexMemTableBytes: cfg.QueueColdIndexMemTableBytes,
+		ClaimWorkLimit:              cfg.ClaimWorkLimit,
+		AckTimeout:                  cfg.AckTimeout,
 	}
 	node, err := cluster.NewNode(nodeCfg)
 	if err != nil {
@@ -818,7 +900,7 @@ func (s *Store) buildRaftPeers(advertiseAddr string) []raftcoord.Peer {
 
 // bootstrapLoop watches the routing table and, when this node is the active
 // Raft leader and enough nodes have registered, proposes CmdInit to create the
-// initial run, idempotency, and KV shards.
+// initial run, idempotency, KV, and queue shards.
 func (s *Store) bootstrapLoop(ctx context.Context) {
 	expect := s.cfg.effectiveBootstrapExpect()
 	rf := s.cfg.effectiveRF()
@@ -841,13 +923,14 @@ func (s *Store) bootstrapLoop(ctx context.Context) {
 			if tbl != nil && len(tbl.Shards) > 0 {
 				return
 			}
-			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodesForCounts(tbl, rf, s.cfg.ShardCount, s.cfg.IdemShardCount, s.cfg.KVShardCount) {
+			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodesForCounts(tbl, rf, s.cfg.ShardCount, s.cfg.IdemShardCount, s.cfg.KVShardCount, s.cfg.QueueShardCount) {
 				cmd := cluster.Command{
-					Type:          cluster.CmdInit,
-					RF:            rf,
-					NumRunShards:  s.cfg.ShardCount,
-					NumIdemShards: s.cfg.IdemShardCount,
-					NumKVShards:   s.cfg.KVShardCount,
+					Type:           cluster.CmdInit,
+					RF:             rf,
+					NumRunShards:   s.cfg.ShardCount,
+					NumIdemShards:  s.cfg.IdemShardCount,
+					NumKVShards:    s.cfg.KVShardCount,
+					NumQueueShards: s.cfg.QueueShardCount,
 				}
 				if s.cfg.LeaseTTL > 0 {
 					cmd.LeaseTTLMS = s.cfg.LeaseTTL.Milliseconds()
@@ -888,17 +971,17 @@ func countEligibleNodes(tbl *cluster.Table) int {
 // initHasNodes reports whether each shard kind that CmdInit creates has rf
 // eligible nodes that accept it when run shards are included.
 func initHasNodes(tbl *cluster.Table, rf, idemShards, kvShards int) bool {
-	return initHasNodesForCounts(tbl, rf, 1, idemShards, kvShards)
+	return initHasNodesForCounts(tbl, rf, 1, idemShards, kvShards, 0)
 }
 
 // initHasNodesForCounts reports whether each shard kind that CmdInit creates
 // has rf eligible nodes that accept it. The table refuses CmdInit when it does
 // not, and each refused CmdInit is one more entry in the Raft log.
-func initHasNodesForCounts(tbl *cluster.Table, rf, runShards, idemShards, kvShards int) bool {
-	if runShards <= 0 && idemShards <= 0 && kvShards <= 0 {
+func initHasNodesForCounts(tbl *cluster.Table, rf, runShards, idemShards, kvShards, queueShards int) bool {
+	if runShards <= 0 && idemShards <= 0 && kvShards <= 0 && queueShards <= 0 {
 		return false
 	}
-	var run, idem, kv int
+	var run, idem, kv, queue int
 	for _, n := range tbl.LiveNodes() {
 		if n.Degraded || n.Drain {
 			continue
@@ -912,10 +995,14 @@ func initHasNodesForCounts(tbl *cluster.Table, rf, runShards, idemShards, kvShar
 		if n.ShardKinds.Accepts(cluster.ShardKindKV) {
 			kv++
 		}
+		if n.ShardKinds.Accepts(cluster.ShardKindQueue) {
+			queue++
+		}
 	}
 	return (runShards <= 0 || run >= rf) &&
 		(idemShards <= 0 || idem >= rf) &&
-		(kvShards <= 0 || kv >= rf)
+		(kvShards <= 0 || kv >= rf) &&
+		(queueShards <= 0 || queue >= rf)
 }
 
 func (s *Store) runLoop(ctx context.Context) error {

@@ -180,6 +180,7 @@ func (s *Store) flushMetrics(ctx context.Context, open bool) {
 	})
 
 	s.flushKVMetrics(ctx, open)
+	s.flushQueueMetrics(ctx, open)
 
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		rc.FlushMetrics(ctx)
@@ -270,6 +271,112 @@ func (s *Store) flushKVMetrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_kv_sweep_errors_total",
 		Description: "Total number of unexpected KV TTL sweep errors",
+	})
+}
+
+func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
+	var (
+		claimWorkActive        int64
+		claimWorkRejectedDelta int64
+		overlayBytes           int64
+		overlayBudgetBytes     int64
+		maxApplyLagLSN         uint64
+		maxPersistLagLSN       uint64
+		maxCheckpointLagLSN    uint64
+		unhealthyShards        int64
+	)
+
+	if node := s.nodePtr.Load(); node != nil {
+		rejected := node.ClaimWorkLimitRejected()
+		s.metricsMu.Lock()
+		if rejected >= s.lastQueueClaimWorkRejected {
+			claimWorkRejectedDelta = int64(rejected - s.lastQueueClaimWorkRejected)
+		}
+		s.lastQueueClaimWorkRejected = rejected
+		s.metricsMu.Unlock()
+
+		if open {
+			claimWorkActive = node.ClaimWorkActive()
+			if s.coord != nil {
+				if tbl := s.coord.Table(); tbl != nil {
+					for _, sid := range tbl.QueueShardIDs {
+						qs := node.QueueShard(sid)
+						if qs == nil {
+							continue
+						}
+						overlayBytes += qs.OverlayBytes()
+						overlayBudgetBytes += qs.OverlayBudget()
+
+						committed := qs.CommittedLSN()
+						applied := qs.AppliedLSN()
+						if committed > applied {
+							if lag := committed - applied; lag > maxApplyLagLSN {
+								maxApplyLagLSN = lag
+							}
+						}
+						persisted := qs.PersistedCommitLSN()
+						if committed > persisted {
+							if lag := committed - persisted; lag > maxPersistLagLSN {
+								maxPersistLagLSN = lag
+							}
+						}
+						durable := qs.DurableLSN()
+						ckpt := qs.LastCheckpointLSN()
+						if durable > ckpt {
+							if lag := durable - ckpt; lag > maxCheckpointLagLSN {
+								maxCheckpointLagLSN = lag
+							}
+						}
+						if qs.UnhealthyError() != nil {
+							unhealthyShards++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	metrics.RecordGaugeMetric(ctx, claimWorkActive, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_claim_work_active",
+		Description: "Current number of active ClaimWork long-poll RPCs on this node",
+	})
+	metrics.RecordCounterMetric(ctx, claimWorkRejectedDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_claim_work_limit_rejected_total",
+		Description: "Total number of ClaimWork RPCs rejected due to the node-wide ClaimWorkLimit",
+	})
+	metrics.RecordGaugeMetric(ctx, overlayBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_overlay_bytes",
+		Description: "Current total queue overlay bytes across mounted queue shards",
+		Unit:        "By",
+	})
+	metrics.RecordGaugeMetric(ctx, overlayBudgetBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_overlay_budget_bytes",
+		Description: "Total configured queue overlay budget bytes across mounted queue shards",
+		Unit:        "By",
+	})
+	metrics.RecordGaugeMetric(ctx, int64(maxApplyLagLSN), metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_apply_lag_lsn",
+		Description: "Maximum committed-minus-applied LSN lag across mounted queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, int64(maxPersistLagLSN), metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_persist_lag_lsn",
+		Description: "Maximum committed-minus-persisted LSN lag across mounted queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, int64(maxCheckpointLagLSN), metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_checkpoint_lag_lsn",
+		Description: "Maximum durable-minus-checkpoint LSN lag across mounted queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, unhealthyShards, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_unhealthy_shards",
+		Description: "Number of mounted queue shards reporting a fatal unhealthy error",
 	})
 }
 

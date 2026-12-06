@@ -2772,6 +2772,939 @@ func TestQueuePipelineConform(t *testing.T) {
 }
 
 // ============================================================================
+// TestQueuePipelineConformFollower: Stage 5 D2/D3 primary + follower conform
+// ============================================================================
+
+type qpFollowerNode struct {
+	walFS     *sim.SimFS
+	coldFS    *sim.SimFS
+	coldIdxFS vfs.FS
+	w         *wal.WAL
+	cold      *coldqueue.ODirectFIFOWheelStore
+	coldIdx   *PebbleColdIndex
+	sh        *Shard
+	quarPhase string
+}
+
+func (n *qpFollowerNode) close() {
+	if n == nil {
+		return
+	}
+	if n.sh != nil {
+		_ = n.sh.Close()
+		n.sh = nil
+	}
+	if n.coldIdx != nil {
+		_ = n.coldIdx.Close()
+		n.coldIdx = nil
+	}
+	if n.cold != nil {
+		_ = n.cold.Close()
+		n.cold = nil
+	}
+	if n.w != nil {
+		_ = n.w.Close()
+		n.w = nil
+	}
+}
+
+type qpFollowerHarness struct {
+	t           *testing.T
+	clk         *sim.SimClock
+	primary     *qpFollowerNode
+	fol         *qpFollowerNode
+	ptr         PointerKey
+	otherPtr    PointerKey
+	trackedID   []byte
+	trackedHash ItemKey
+	trackedGID  [16]byte
+
+	quorumCommit  int
+	failoverCount int
+	committedLog  []qpSpecRec
+	ckptCutActive bool
+	ckptCutLSN    int
+	lastSnap      qpSpecSnap
+	observations  []qpObs
+}
+
+func newQPFollowerNode(
+	t *testing.T,
+	ctx context.Context,
+	clk *sim.SimClock,
+	seed uint64,
+	idxDir string,
+	startFenced bool,
+	arenaMaxBytes int64,
+) *qpFollowerNode {
+	t.Helper()
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	coldFS := sim.NewSimFS(sim.NewRand(seed + 1000))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	coldIdxFS := vfs.NewMem()
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:     coldFS,
+		Clock:  clk,
+		SyncIO: true,
+	})
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           idxDir,
+		FS:            coldIdxFS,
+		MemTableBytes: 1 << 20,
+	})
+	if err != nil {
+		_ = cold.Close()
+		_ = w.Close()
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:       queueConformShardID,
+		VShard:        queueConformVShard,
+		WAL:           w,
+		Cold:          cold,
+		ColdIndex:     coldIdx,
+		Clock:         clk,
+		RecordType:    DefaultQueueRecordType,
+		Term:          queueConformTerm,
+		StartFenced:   startFenced,
+		StageOnly:     true,
+		ArenaMaxBytes: arenaMaxBytes,
+		MaxKHot:       4,
+		MinKHot:       1,
+		MaxParkTTLMS:  5000,
+		PoisonOnFree:  true,
+	})
+	if err != nil {
+		_ = coldIdx.Close()
+		_ = cold.Close()
+		_ = w.Close()
+		t.Fatalf("OpenShard: %v", err)
+	}
+	return &qpFollowerNode{
+		walFS:     walFS,
+		coldFS:    coldFS,
+		coldIdxFS: coldIdxFS,
+		w:         w,
+		cold:      cold,
+		coldIdx:   coldIdx,
+		sh:        sh,
+		quarPhase: "none",
+	}
+}
+
+func newQPFollowerHarness(t *testing.T, seed uint64, folArenaMaxBytes int64) *qpFollowerHarness {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	primary := newQPFollowerNode(t, ctx, clk, seed, "/primary-coldidx", false, 0)
+	fol := newQPFollowerNode(t, ctx, clk, seed+5000, "/follower-coldidx", true, folArenaMaxBytes)
+	fol.sh.UnfenceFollower(queueConformTerm)
+
+	ptr := makePtr(1, 1, 1001)
+	otherPtr := makePtr(1, 1, 2002)
+	trackedID := []byte("tracked-follower-item-1")
+	trackedGID := makeGroupIDWithTS(clk.NowMS(), 1)
+	return &qpFollowerHarness{
+		t:            t,
+		clk:          clk,
+		primary:      primary,
+		fol:          fol,
+		ptr:          ptr,
+		otherPtr:     otherPtr,
+		trackedID:    trackedID,
+		trackedHash:  HashItemID(trackedID),
+		trackedGID:   trackedGID,
+		committedLog: make([]qpSpecRec, 0),
+		lastSnap:     qpEmptySnap(),
+	}
+}
+
+func (h *qpFollowerHarness) close() {
+	h.primary.close()
+	h.fol.close()
+}
+
+func (h *qpFollowerHarness) readNodeWAL(n *qpFollowerNode) []qpSpecRec {
+	h.t.Helper()
+	if n == nil || n.w == nil {
+		return make([]qpSpecRec, 0)
+	}
+	st, ok := n.w.ShardState(queueConformShardID)
+	if !ok || st.DurableLSN == 0 {
+		return make([]qpSpecRec, 0)
+	}
+	recs := make([]qpSpecRec, 0, st.DurableLSN)
+	fromLSN := uint64(1)
+	if anc, hasAnc := n.w.ShardResetAnchor(queueConformShardID); hasAnc && anc.LSN > 0 {
+		// Records 1..anc.LSN are logically covered by the installed snapshot
+		// (matching QueuePipeline.tla's SubSeq(wal, 1, snap.lsn) abstraction).
+		for i := 0; i < int(anc.LSN) && i < len(h.committedLog); i++ {
+			recs = append(recs, h.committedLog[i])
+		}
+		fromLSN = anc.LSN + 1
+	}
+	if fromLSN > st.DurableLSN {
+		return recs
+	}
+	claimGen := 0
+	for _, r := range recs {
+		if r.Op == "Claim" {
+			claimGen = r.Gen
+		}
+	}
+	err := n.w.ReplayShardRange(queueConformShardID, fromLSN, st.DurableLSN, func(rec wal.Record) error {
+		switch rec.Type {
+		case wal.RecShardReset, wal.RecShardTruncate:
+			return nil
+		case DefaultQueueRecordType:
+			muts, decErr := DecodeMutations(nil, rec.Payload)
+			if decErr != nil {
+				return decErr
+			}
+			specRec := qpSpecRec{Op: "Other", Gen: 0}
+			for i := range muts {
+				name, mapped, touches := qpSpecOpForMutation(&muts[i], h.trackedHash, h.trackedGID, h.ptr)
+				if !touches {
+					continue
+				}
+				if !mapped {
+					return fmt.Errorf("WAL record %d has unmapped op %d on tracked item", rec.LSN, muts[i].Op)
+				}
+				switch name {
+				case "Claim":
+					claimGen++
+					specRec = qpSpecRec{Op: name, Gen: claimGen}
+				case "Ack", "Unclaim", "Requeue":
+					specRec = qpSpecRec{Op: name, Gen: claimGen}
+				default:
+					specRec = qpSpecRec{Op: name, Gen: 0}
+				}
+			}
+			recs = append(recs, specRec)
+		default:
+			recs = append(recs, qpSpecRec{Op: "Other", Gen: 0})
+		}
+		return nil
+	})
+	if err != nil {
+		h.t.Fatalf("ReplayShardRange: %v", err)
+	}
+	return recs
+}
+
+func (h *qpFollowerHarness) projectNodeHot(n *qpFollowerNode, walRecs []qpSpecRec, appliedLSN int) qpSpecHot {
+	h.t.Helper()
+	if n == nil || n.sh == nil || n.sh.Table() == nil {
+		return qpEmptyHot()
+	}
+	tbl := n.sh.Table()
+	walEnqLSN, walLastMutLSN, walLeaseGen, walAcked := evalWALPrefixMeta(walRecs, appliedLSN)
+
+	ipEntry, inProg := tbl.inProg.Get(h.trackedHash)
+	tbl.trackerMu.Lock()
+	ref, _, tracked := tbl.tracker.GetByItem(h.trackedHash)
+	tombLSN, itemCanceled := tbl.tombstones.IsItemCanceled(h.trackedHash)
+	tbl.trackerMu.Unlock()
+
+	coldHasUnpopped := n.cold != nil &&
+		(n.cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LaneNormal) != coldqueue.EmptyWatermarkMS ||
+			n.cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LanePriority) != coldqueue.EmptyWatermarkMS)
+
+	var coldEnt ColdIndexEntry
+	var inCold bool
+	if !tracked && !inProg && !itemCanceled {
+		if ent, _, ok := tbl.lookupLiveColdItem(h.trackedHash); ok {
+			coldEnt = ent
+			inCold = true
+		}
+	}
+
+	hot := qpSpecHot{
+		Status:       "none",
+		EnqLSN:       walEnqLSN,
+		LastMutLSN:   walLastMutLSN,
+		LeaseGen:     walLeaseGen,
+		TombstoneLSN: int(tombLSN),
+	}
+	switch {
+	case itemCanceled:
+		hot.Status = "canceled"
+		hot.LastMutLSN = int(tombLSN)
+		hot.InCold = coldHasUnpopped
+		if coldHasUnpopped {
+			hot.BacklogCount = 1
+		}
+	case inProg:
+		hot.Status = "inprog"
+		hot.EnqLSN = int(ipEntry.EnqueueLSN)
+		hot.LastMutLSN = int(max(ipEntry.EnqueueLSN, ipEntry.LastMutLSN))
+	case inCold:
+		hot.Status = "queued"
+		hot.EnqLSN = int(coldEnt.EnqueueLSN)
+		hot.LastMutLSN = int(max(coldEnt.EnqueueLSN, coldEnt.MutLSN))
+		hot.InCold = true
+		hot.BacklogCount = 1
+	case tracked && (ref.StateFlags&jobFlagInHot != 0 || ref.StateFlags&jobFlagInL0 != 0):
+		hot.Status = "queued"
+		hot.EnqLSN = int(ref.EnqueueLSN)
+		hot.LastMutLSN = int(ref.mutLSN())
+		hot.BacklogCount = 1
+	case walAcked:
+		hot.Status = "done"
+	default:
+		hot.Status = "none"
+	}
+	return hot
+}
+
+func (h *qpFollowerHarness) readNodeCold(n *qpFollowerNode, walRecs []qpSpecRec) qpSpecCold {
+	h.t.Helper()
+	if n == nil || n.cold == nil {
+		return qpEmptyCold()
+	}
+	sub := &qpHarness{
+		t:           h.t,
+		coldFS:      n.coldFS,
+		cold:        n.cold,
+		coldIdx:     n.coldIdx,
+		sh:          n.sh,
+		ptr:         h.ptr,
+		trackedHash: h.trackedHash,
+	}
+	return sub.readColdDisk(walRecs)
+}
+
+func (h *qpFollowerHarness) projectFolState() map[string]any {
+	h.t.Helper()
+	n := h.fol
+	walRecs := h.readNodeWAL(n)
+	commitLSN := 0
+	persistedCommit := 0
+	appliedLSN := 0
+	fenced := true
+	needsCatchup := false
+	arenaFull := false
+	applyDiverged := false
+	if n.w != nil {
+		persistedCommit = int(n.w.PersistedCommittedLSN(queueConformShardID))
+	}
+	if n.sh != nil {
+		commitLSN = int(n.sh.CommittedLSN())
+		appliedLSN = int(n.sh.AppliedLSN())
+		fenced = n.sh.IsFenced()
+		needsCatchup = n.sh.NeedsCatchup()
+		if tbl := n.sh.Table(); tbl != nil {
+			if err := tbl.LastApplyError(); err != nil {
+				if errors.Is(err, ErrArenaFull) {
+					arenaFull = true
+				} else {
+					applyDiverged = true
+				}
+			}
+		}
+		if n.sh.UnhealthyError() != nil {
+			applyDiverged = true
+		}
+	}
+	installMarker := n.cold != nil && n.cold.HasInstallMarker()
+	if !needsCatchup && n.cold != nil && n.cold.NeedsCatchup() {
+		needsCatchup = true
+	}
+	quarPhase := n.quarPhase
+	if quarPhase == "" {
+		quarPhase = "none"
+	}
+	return map[string]any{
+		"wal":             walRecs,
+		"commitLSN":       commitLSN,
+		"persistedCommit": persistedCommit,
+		"appliedLSN":      appliedLSN,
+		"dramHot":         h.projectNodeHot(n, walRecs, appliedLSN),
+		"cold":            h.readNodeCold(n, walRecs).specValue(),
+		"arenaFull":       arenaFull,
+		"applyDiverged":   applyDiverged,
+		"fenced":          fenced,
+		"needsCatchup":    needsCatchup,
+		"installMarker":   installMarker,
+		"quarPhase":       quarPhase,
+		"...":             0,
+	}
+}
+
+func (h *qpFollowerHarness) observe(action string) {
+	h.t.Helper()
+	p := h.primary
+	walRecs := h.readNodeWAL(p)
+	walCkpt := 1
+	persistedCommit := 0
+	if p.w != nil {
+		if c := p.w.Checkpoint(queueConformShardID); c > 1 {
+			walCkpt = int(c)
+		}
+		persistedCommit = int(p.w.PersistedCommittedLSN(queueConformShardID))
+	}
+	commitLSN := 0
+	appliedLSN := 0
+	overlayBytes := int64(0)
+	fenced := true
+	needsCatchup := false
+	if p.sh != nil {
+		commitLSN = int(p.sh.CommittedLSN())
+		appliedLSN = int(p.sh.AppliedLSN())
+		fenced = p.sh.IsFenced()
+		needsCatchup = p.sh.NeedsCatchup()
+		if tbl := p.sh.Table(); tbl != nil {
+			overlayBytes = tbl.Stats().OverlayBytes
+		}
+	}
+	overlay := qpEmptyOverlay()
+	if overlayBytes > 0 {
+		for i := appliedLSN + 1; i <= len(walRecs) && i <= queuePipelineConformMaxLSN; i++ {
+			overlay[i-1] = walRecs[i-1]
+		}
+	}
+	installMarker := p.cold != nil && p.cold.HasInstallMarker()
+	if !needsCatchup && p.cold != nil && p.cold.NeedsCatchup() {
+		needsCatchup = true
+	}
+
+	committedCopy := make([]qpSpecRec, len(h.committedLog))
+	copy(committedCopy, h.committedLog)
+
+	h.observations = append(h.observations, qpObs{
+		Action: action,
+		State: map[string]any{
+			"wal":               walRecs,
+			"walCkpt":           walCkpt,
+			"quorumCommit":      h.quorumCommit,
+			"commitLSN":         commitLSN,
+			"persistedCommit":   persistedCommit,
+			"primaryAppliedLSN": appliedLSN,
+			"fenced":            fenced,
+			"truncTarget":       -1,
+			"overlay":           overlay,
+			"dramHot":           h.projectNodeHot(p, walRecs, appliedLSN),
+			"inTransit":         false,
+			"coldDisk":          h.readNodeCold(p, walRecs).specValue(),
+			"ckptCutActive":     h.ckptCutActive,
+			"ckptCutLSN":        h.ckptCutLSN,
+			"snap":              h.lastSnap,
+			"installMarker":     installMarker,
+			"needsCatchup":      needsCatchup,
+			"installPhase":      "none",
+			"fol":               h.projectFolState(),
+			"failoverCount":     h.failoverCount,
+			"committedLog":      committedCopy,
+		},
+	})
+}
+
+func (h *qpFollowerHarness) replicateNext(leaderCommit uint64) {
+	h.t.Helper()
+	nextLSN := h.fol.sh.DurableLSN() + 1
+	var rec wal.Record
+	found := false
+	err := h.primary.w.ReplayShardRange(queueConformShardID, nextLSN, nextLSN, func(r wal.Record) error {
+		if r.LSN == nextLSN {
+			rec = r
+			found = true
+		}
+		return nil
+	})
+	if err != nil || !found {
+		h.t.Fatalf("read primary WAL record %d: found=%v err=%v", nextLSN, found, err)
+	}
+	if err := h.fol.sh.ApplyReplicatedWithCommit([]wal.Record{rec}, leaderCommit); err != nil {
+		h.t.Fatalf("fol.ApplyReplicatedWithCommit(lsn=%d, commit=%d): %v", nextLSN, leaderCommit, err)
+	}
+}
+
+func (h *qpFollowerHarness) advancePrimaryCommit(nextQ uint64) {
+	h.t.Helper()
+	walRecs := h.readNodeWAL(h.primary)
+	for int(nextQ) > len(h.committedLog) {
+		h.committedLog = append(h.committedLog, walRecs[len(h.committedLog)])
+	}
+	h.quorumCommit = int(nextQ)
+	h.primary.sh.AdvanceCommit(nextQ)
+}
+
+func requireQueuePipelineFollowerConform(t *testing.T, everystateBin, name string, obs []qpObs) {
+	t.Helper()
+	tracePath := writeQueueTrace(t, name, obs)
+	out, err := runQueueConform(t, everystateBin, "QueuePipeline.tla", "QueuePipeline_Follower_Conformance.cfg", tracePath, queuePipelineConformHiddenSteps)
+	if err != nil {
+		traceBytes, _ := os.ReadFile(tracePath)
+		t.Fatalf("everystate conform follower (%s) failed (%v):\n%s\ntrace (%s):\n%s",
+			name, err, out, tracePath, string(traceBytes))
+	}
+	t.Logf("%s (%d observations): %s", name, len(obs), strings.TrimSpace(out))
+}
+
+func TestQueuePipelineConformFollower(t *testing.T) {
+	everystateBin := lookupQueueEverystateBinary(t)
+	ctx := context.Background()
+
+	var failoverObs []qpObs
+	var installObs []qpObs
+
+	// Scenario F1: Real primary + real follower with small ArenaMaxBytes:
+	//   - LSN 1: Enqueue tracked item -> replicate -> commit(1) -> follower commit(1)
+	//   - LSN 2: Enqueue filler item at head of same pointer -> replicate -> commit(2) -> follower commit(2)
+	//   - LSN 3: Enqueue 2nd filler item -> replicate -> commit(3) -> follower hits ErrArenaFull!
+	//     ACK still succeeds (err == nil, UnhealthyError == nil, applyDiverged == false).
+	//   - Fence primary + fence follower -> FlushPendingReplicatedContext on follower
+	//     persists follower commit(3), spills tracked item (LSN 1) for arena headroom,
+	//     and drains AppliedLSN == 3 == CommittedLSN!
+	//   - PromoteFollower (Unfence new primary, swap leadership) -> new primary starts with
+	//     AppliedLSN >= CommittedLSN and serves StageCancel(4) -> replicate to demoted old
+	//     primary -> commit(4)!
+	t.Run("follower_arena_full_spill_and_failover", func(t *testing.T) {
+		// ArenaMaxBytes = 8192 fits two ~2 KiB items (LSN 1 + LSN 2, each in a
+		// 4 KiB arena slab) and triggers ErrArenaFull on the 3rd ~2 KiB item (LSN 3).
+		h := newQPFollowerHarness(t, 8101, 8192)
+		defer h.close()
+
+		h.observe("") // Init
+
+		now := h.clk.NowMS()
+		bigPayload := make([]byte, 2048)
+		for i := range bigPayload {
+			bigPayload[i] = byte(i%251 + 1)
+		}
+
+		// LSN 1: Tracked item enqueued at now+100 (so it sits at the spill tail when
+		// a head item at `now` is added on the same pointer).
+		if _, err := h.primary.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    now + 100,
+			Payload: bigPayload,
+		}); err != nil {
+			t.Fatalf("Enqueue tracked: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.replicateNext(0)
+		h.observe("FollowerReplicate")
+		h.advancePrimaryCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 1); err != nil {
+			t.Fatalf("fol heartbeat(1): %v", err)
+		}
+		h.observe("FollowerAdvanceCommit")
+
+		// LSN 2: Non-tracked filler item at head of h.ptr (AtMS = now < now+100).
+		otherGID := makeGroupIDWithTS(now, 99)
+		if _, err := h.primary.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  []byte("other-head-item"),
+			GroupID: otherGID,
+			AtMS:    now,
+			Payload: bigPayload,
+		}); err != nil {
+			t.Fatalf("Enqueue other head: %v", err)
+		}
+		h.observe("StageOther")
+		h.replicateNext(1)
+		h.observe("FollowerReplicate")
+		h.advancePrimaryCommit(2)
+		h.observe("AdvanceCommit")
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 2); err != nil {
+			t.Fatalf("fol heartbeat(2): %v", err)
+		}
+		h.observe("FollowerAdvanceCommit")
+
+		// LSN 3: 2nd filler item on otherPtr -> triggers ErrArenaFull on follower!
+		if _, err := h.primary.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: h.otherPtr,
+			ItemID:  []byte("other-pressure-item"),
+			GroupID: otherGID,
+			AtMS:    now + 50,
+			Payload: bigPayload,
+		}); err != nil {
+			t.Fatalf("Enqueue other pressure: %v", err)
+		}
+		h.observe("StageOther")
+		h.replicateNext(2)
+		h.observe("FollowerReplicate")
+		h.advancePrimaryCommit(3)
+		h.observe("AdvanceCommit")
+
+		// Heartbeat raises follower commitLSN to 3 -> hits ErrArenaFull, MUST return nil!
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 3); err != nil {
+			t.Fatalf("fol heartbeat(3) must succeed on ErrArenaFull, got %v", err)
+		}
+		if err := h.fol.sh.UnhealthyError(); err != nil {
+			t.Fatalf("fol UnhealthyError() must be nil under ErrArenaFull, got %v", err)
+		}
+		if !errors.Is(h.fol.sh.Table().LastApplyError(), ErrArenaFull) {
+			t.Fatalf("expected follower LastApplyError=ErrArenaFull, got %v (applied=%d committed=%d)",
+				h.fol.sh.Table().LastApplyError(), h.fol.sh.AppliedLSN(), h.fol.sh.CommittedLSN())
+		}
+		if h.fol.sh.AppliedLSN() != 2 || h.fol.sh.CommittedLSN() != 3 {
+			t.Fatalf("expected follower applied=2 committed=3, got applied=%d committed=%d",
+				h.fol.sh.AppliedLSN(), h.fol.sh.CommittedLSN())
+		}
+		h.observe("FollowerAdvanceCommit")
+
+		// Failover sequence: fence old primary, fence follower, drain FlushPendingReplicatedContext!
+		if _, _, _, err := h.primary.sh.Fence(); err != nil {
+			t.Fatalf("primary.Fence: %v", err)
+		}
+		h.observe("FenceStore")
+
+		if _, _, _, err := h.fol.sh.Fence(); err != nil {
+			t.Fatalf("fol.Fence: %v", err)
+		}
+		h.observe("FollowerFence")
+
+		if err := h.fol.sh.FlushPendingReplicatedContext(ctx); err != nil {
+			t.Fatalf("fol.FlushPendingReplicatedContext: %v", err)
+		}
+		if err := h.fol.cold.FlushUpTo(ctx, queueConformVShard, h.fol.sh.PersistedCommittedLSN()); err != nil {
+			t.Fatalf("fol.cold.FlushUpTo: %v", err)
+		}
+		if h.fol.sh.AppliedLSN() != 3 || h.fol.sh.Table().LastApplyError() != nil {
+			t.Fatalf("expected follower fully drained after FlushPendingReplicatedContext: applied=%d err=%v",
+				h.fol.sh.AppliedLSN(), h.fol.sh.Table().LastApplyError())
+		}
+		if disk := scanColdFSForTrackedItem(h.fol.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("expected tracked item spilled to follower coldFS during arena headroom recovery, got %+v", disk)
+		}
+		h.observe("FollowerFlushPending")
+
+		// Promote follower to primary (term 2) and demote old primary (still fenced)!
+		h.fol.sh.Unfence(queueConformTerm + 1)
+		h.primary, h.fol = h.fol, h.primary
+		h.failoverCount++
+		h.lastSnap = qpEmptySnap()
+		h.observe("PromoteFollower")
+
+		// New primary serves a cancel on the surviving committed item; demoted old primary
+		// unfences as follower and replicates LSN 4!
+		if err := h.primary.sh.Table().CancelItem(ctx, CancelItemReq{
+			Pointer:    h.ptr,
+			ItemIDHash: h.trackedHash,
+			GroupID:    h.trackedGID,
+		}); err != nil {
+			t.Fatalf("new primary CancelItem: %v", err)
+		}
+		h.observe("StageCancel")
+
+		h.fol.sh.UnfenceFollower(queueConformTerm + 1)
+		h.observe("FollowerUnfence")
+
+		h.replicateNext(3)
+		h.observe("FollowerReplicate")
+
+		h.advancePrimaryCommit(4)
+		h.observe("AdvanceCommit")
+
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 4); err != nil {
+			t.Fatalf("demoted follower heartbeat(4): %v", err)
+		}
+		h.observe("FollowerAdvanceCommit")
+
+		failoverObs = h.observations
+		requireQueuePipelineFollowerConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario F2: Independent follower spill (different cold layout from primary) ->
+	// follower WAL external loss -> startup quarantine (installMarker FIRST, then wipe) ->
+	// crash survival -> primary checkpoint + 2-family snapshot export -> follower installs
+	// primary's 2-family snapshot (replacing different cold layout)!
+	t.Run("follower_different_cold_layout_quarantine_and_install", func(t *testing.T) {
+		h := newQPFollowerHarness(t, 8201, 0)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// LSN 1: Enqueue -> replicate -> commit(1) -> follower commit(1).
+		if _, err := h.primary.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    h.clk.NowMS(),
+			Payload: []byte("follower-layout-payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.replicateNext(0)
+		h.observe("FollowerReplicate")
+		h.advancePrimaryCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 1); err != nil {
+			t.Fatalf("fol heartbeat(1): %v", err)
+		}
+		h.observe("FollowerAdvanceCommit")
+
+		// Follower independently persists & spills LSN 1 to cold while primary stays hot!
+		if err := h.fol.sh.PersistCommit(1); err != nil {
+			t.Fatalf("fol.PersistCommit(1): %v", err)
+		}
+		h.observe("FollowerPersistCommit")
+
+		h.fol.sh.Table().spillPointerUpTo(h.ptr, 0, h.fol.sh.PersistedCommittedLSN())
+		if err := h.fol.cold.FlushUpTo(ctx, queueConformVShard, 1); err != nil {
+			t.Fatalf("fol.cold.FlushUpTo(1): %v", err)
+		}
+		if disk := scanColdFSForTrackedItem(h.fol.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("expected tracked item spilled on follower coldFS, got %+v", disk)
+		}
+		if disk := scanColdFSForTrackedItem(h.primary.coldFS, h.trackedHash); disk.Found {
+			t.Fatalf("expected primary to still have item hot (different cold layout)")
+		}
+		h.observe("FollowerSpillToCold")
+
+		// Follower suffers WAL external loss (local cold maxLSN=1 > WAL durable=0).
+		folColdBeforeLoss := h.readNodeCold(h.fol, nil).specValue()
+		_ = h.fol.sh.Close()
+		h.fol.sh = nil
+		_ = h.fol.w.Close()
+		h.fol.walFS = sim.NewSimFS(sim.NewRand(8299))
+		fw, err := wal.Open(h.fol.walFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("open fresh follower wal: %v", err)
+		}
+		h.fol.w = fw
+		fcold, err := coldqueue.Open(coldqueue.Options{FS: h.fol.coldFS, Clock: h.clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("reopen follower cold: %v", err)
+		}
+		if err := fcold.Recover(ctx); err != nil {
+			t.Fatalf("recover follower cold: %v", err)
+		}
+		h.fol.cold = fcold
+		fidx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/follower-coldidx",
+			FS:            h.fol.coldIdxFS,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("reopen follower coldIdx: %v", err)
+		}
+		h.fol.coldIdx = fidx
+		h.fol.quarPhase = "pending"
+		h.observations = append(h.observations, qpObs{
+			Action: "FollowerWALExternalLoss",
+			State: map[string]any{
+				"fol": map[string]any{
+					"wal":             make([]qpSpecRec, 0),
+					"commitLSN":       0,
+					"persistedCommit": 0,
+					"appliedLSN":      0,
+					"dramHot":         qpEmptyHot(),
+					"cold":            folColdBeforeLoss,
+					"arenaFull":       false,
+					"applyDiverged":   false,
+					"fenced":          true,
+					"needsCatchup":    false,
+					"installMarker":   false,
+					"quarPhase":       "pending",
+					"...":             0,
+				},
+			},
+		})
+
+		// OpenShard on follower writes installMarker FIRST then quarantines cold + coldIdx!
+		fsh, err := OpenShard(ctx, ShardOptions{
+			ShardID:      queueConformShardID,
+			VShard:       queueConformVShard,
+			WAL:          h.fol.w,
+			Cold:         h.fol.cold,
+			ColdIndex:    h.fol.coldIdx,
+			Clock:        h.clk,
+			RecordType:   DefaultQueueRecordType,
+			Term:         queueConformTerm,
+			StartFenced:  true,
+			StageOnly:    true,
+			MaxKHot:      4,
+			MinKHot:      1,
+			MaxParkTTLMS: 5000,
+		})
+		if err != nil {
+			t.Fatalf("OpenShard follower quarantine: %v", err)
+		}
+		h.fol.sh = fsh
+		h.fol.quarPhase = "none"
+		if !h.fol.sh.NeedsCatchup() || !h.fol.cold.HasInstallMarker() {
+			t.Fatalf("expected quarantined follower with needsCatchup & installMarker")
+		}
+		h.observe("FollowerQuarantineStep2")
+
+		// Primary persists, spills, checkpoints(1), and pins 2-family snapshot!
+		if err := h.primary.sh.PersistCommit(1); err != nil {
+			t.Fatalf("primary.PersistCommit(1): %v", err)
+		}
+		h.observe("PersistCommit")
+
+		h.primary.sh.Table().spillPointerUpTo(h.ptr, 0, h.primary.sh.PersistedCommittedLSN())
+		if err := h.primary.cold.FlushUpTo(ctx, queueConformVShard, 1); err != nil {
+			t.Fatalf("primary.cold.FlushUpTo(1): %v", err)
+		}
+		h.observe("SpillToCold")
+
+		var hooked atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point != "coldqueue.checkpoint.before_commit_footer" || !hooked.CompareAndSwap(false, true) {
+				return
+			}
+			h.ckptCutActive = true
+			h.ckptCutLSN = 1
+			h.observe("BeginCheckpointCut")
+		})
+		ckptLSN, err := h.primary.sh.FlushAndCheckpoint(ctx)
+		sim.SetPointHook(nil)
+		if err != nil || ckptLSN != 1 {
+			t.Fatalf("primary.FlushAndCheckpoint: lsn=%d err=%v", ckptLSN, err)
+		}
+		h.ckptCutActive = false
+		h.ckptCutLSN = 0
+		h.observe("FinishWriteCheckpoint")
+
+		pinID, actualSnapLSN, files, unpin, err := h.primary.sh.PinSnapshotWithHandle(1)
+		if err != nil || actualSnapLSN != 1 {
+			t.Fatalf("primary.PinSnapshotWithHandle(1): lsn=%d err=%v", actualSnapLSN, err)
+		}
+		defer unpin()
+
+		// Install primary's 2-family snapshot into the quarantined follower!
+		if err := h.fol.sh.WipeForInstall(); err != nil {
+			t.Fatalf("fol.WipeForInstall: %v", err)
+		}
+		chunkBuf := make([]byte, 64<<10)
+		for _, sf := range files {
+			var off int64
+			for off < sf.Size {
+				n, rerr := h.primary.sh.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, chunkBuf)
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					t.Fatalf("ReadSnapshotChunkForPin(%s): %v", sf.Name, rerr)
+				}
+				if n > 0 {
+					if werr := h.fol.sh.WriteSnapshotChunk(sf.Family, sf.Name, off, chunkBuf[:n]); werr != nil {
+						t.Fatalf("WriteSnapshotChunk(%s): %v", sf.Name, werr)
+					}
+					off += int64(n)
+				}
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+			}
+			if ferr := h.fol.sh.FinalizeSnapshotFile(sf.Family, sf.Name); ferr != nil {
+				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, ferr)
+			}
+		}
+		if err := h.fol.sh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
+			t.Fatalf("fol.ResetFromSnapshot: %v", err)
+		}
+		h.fol.sh.UnfenceFollower(queueConformTerm)
+
+		walRecs := h.readNodeWAL(h.primary)
+		h.lastSnap = qpSpecSnap{
+			Valid:  true,
+			LSN:    int(actualSnapLSN),
+			HasSeg: scanColdFSForTrackedItem(h.fol.coldFS, h.trackedHash).Found,
+			HasAux: h.readNodeCold(h.fol, walRecs).IdxState == "committed",
+			Item:   h.projectNodeHot(h.fol, walRecs, int(actualSnapLSN)),
+		}
+		h.observe("FollowerInstallSnapshot")
+
+		installObs = h.observations
+		requireQueuePipelineFollowerConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Follower negative controls: mutate valid Stage 5 follower traces and verify
+	// everystate conform REJECTS each mutation (exit 12 or 20).
+	t.Run("negative_controls", func(t *testing.T) {
+		if len(failoverObs) < 12 || len(installObs) < 8 {
+			t.Fatalf("prerequisite follower traces incomplete: f1=%d f2=%d", len(failoverObs), len(installObs))
+		}
+
+		cloneObs := func(src []qpObs) []qpObs {
+			raw, err := json.Marshal(src)
+			if err != nil {
+				t.Fatalf("marshal clone: %v", err)
+			}
+			var out []qpObs
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatalf("unmarshal clone: %v", err)
+			}
+			return out
+		}
+
+		findAction := func(obs []qpObs, action string, occurrence int) int {
+			seen := 0
+			for i, o := range obs {
+				if o.Action == action {
+					seen++
+					if seen == occurrence {
+						return i
+					}
+				}
+			}
+			t.Fatalf("action %q (occ %d) not found", action, occurrence)
+			return -1
+		}
+
+		assertRejected := func(t *testing.T, name string, mutated []qpObs) {
+			t.Helper()
+			tracePath := writeQueueTrace(t, name, mutated)
+			out, err := runQueueConform(t, everystateBin, "QueuePipeline.tla", "QueuePipeline_Follower_Conformance.cfg", tracePath, queuePipelineConformHiddenSteps)
+			if err == nil {
+				t.Fatalf("expected everystate conform to REJECT %s, but it succeeded:\n%s", name, out)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || (exitErr.ExitCode() != 12 && exitErr.ExitCode() != 20) {
+				t.Fatalf("expected exit 12 or 20 for %s, got err=%v:\n%s", name, err, out)
+			}
+			t.Logf("follower negative control %s rejected as expected (exit %d)", name, exitErr.ExitCode())
+		}
+
+		t.Run("follower_spill_above_persisted_commit", func(t *testing.T) {
+			// Tamper FollowerSpillToCold in installObs so fol.persistedCommit is 0 while
+			// fol.cold.segHasItem=true, maxLSN=1!
+			idx := findAction(installObs, "FollowerSpillToCold", 1)
+			mut := cloneObs(installObs[:idx+1])
+			// Drop the preceding FollowerPersistCommit observation so fol.persistedCommit stays 0.
+			persistIdx := findAction(mut, "FollowerPersistCommit", 1)
+			mut = append(mut[:persistIdx], mut[persistIdx+1:]...)
+			folMap := mut[len(mut)-1].State["fol"].(map[string]any)
+			folMap["persistedCommit"] = 0
+			assertRejected(t, "qp_fol_mut_spill_above_persisted", mut)
+		})
+
+		t.Run("follower_arena_full_marked_diverged", func(t *testing.T) {
+			// Tamper the ErrArenaFull FollowerAdvanceCommit in failoverObs to set applyDiverged=true.
+			idx := findAction(failoverObs, "FollowerAdvanceCommit", 3)
+			mut := cloneObs(failoverObs[:idx+1])
+			folMap := mut[idx].State["fol"].(map[string]any)
+			folMap["applyDiverged"] = true
+			folMap["needsCatchup"] = true
+			assertRejected(t, "qp_fol_mut_arena_full_diverged", mut)
+		})
+
+		t.Run("promote_without_flush_pending", func(t *testing.T) {
+			// Tamper PromoteFollower in failoverObs so new primary unfences with primaryAppliedLSN=2 < commitLSN=3!
+			idx := findAction(failoverObs, "PromoteFollower", 1)
+			mut := cloneObs(failoverObs[:idx+1])
+			mut[idx].State["primaryAppliedLSN"] = 2
+			assertRejected(t, "qp_fol_mut_promote_without_flush", mut)
+		})
+	})
+}
+
+// ============================================================================
 // TestQueueSpecModelChecks: Full BFS model checks + Bug*.cfg spot checks
 // ============================================================================
 
@@ -2807,6 +3740,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runModelCheck(t, "QueuePipeline.tla", "QueuePipeline.cfg", 0)
 	})
 
+	t.Run("QueuePipeline_Follower_clean", func(t *testing.T) {
+		runModelCheck(t, "QueuePipeline.tla", "QueuePipeline_Follower.cfg", 0)
+	})
+
 	t.Run("QueueSemantics_clean", func(t *testing.T) {
 		runModelCheck(t, "QueueSemantics.tla", "QueueSemantics.cfg", 0)
 	})
@@ -2833,6 +3770,12 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueuePipeline.tla", "QueuePipeline_BugConcurrentColdDropCorruptsCheckpoint.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugWatermarkLeaksAfterRecycle.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugColdIndexNotFlushedBeforeCheckpoint.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugFollowerSpillAbovePersistedCommit.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugFollowerTreatArenaFullAsDivergence.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugPromoteWithoutFlushPending.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugFollowerQuarantineSkipsMarkerFirst.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugFollowerPromoteStalePrefix.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugFollowerOutOfOrderApply.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSequentialOverlap.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugDoubleDecrementColdCancel.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugStaleTokenAck.cfg"},

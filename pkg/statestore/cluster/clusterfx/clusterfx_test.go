@@ -921,6 +921,7 @@ func TestInitHasNodesForCounts(t *testing.T) {
 	runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
 	idemOnly := cluster.NewShardKindSet(cluster.ShardKindIdem)
 	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	queueOnly := cluster.NewShardKindSet(cluster.ShardKindQueue)
 	table := func(kinds ...cluster.ShardKindSet) *cluster.Table {
 		tbl := cluster.NewTable()
 		for i, k := range kinds {
@@ -934,19 +935,31 @@ func TestInitHasNodesForCounts(t *testing.T) {
 		return tbl
 	}
 
-	require.True(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 0, 0, 6))
-	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly), 3, 0, 0, 6))
-	require.False(t, initHasNodesForCounts(table(runOnly, runOnly, runOnly), 3, 0, 0, 6))
-	require.True(t, initHasNodesForCounts(table(idemOnly, idemOnly), 2, 0, 4, 0))
-	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 0, 0, 0))
-	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 1, 0, 6))
+	require.True(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 0, 0, 6, 0))
+	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly), 3, 0, 0, 6, 0))
+	require.False(t, initHasNodesForCounts(table(runOnly, runOnly, runOnly), 3, 0, 0, 6, 0))
+	require.True(t, initHasNodesForCounts(table(idemOnly, idemOnly), 2, 0, 4, 0, 0))
+	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 0, 0, 0, 0))
+	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 1, 0, 6, 0))
+
+	require.True(t, initHasNodesForCounts(table(queueOnly, queueOnly, queueOnly), 3, 0, 0, 0, 2))
+	require.False(t, initHasNodesForCounts(table(queueOnly, queueOnly), 3, 0, 0, 0, 2))
+	require.False(t, initHasNodesForCounts(table(kvOnly, kvOnly, kvOnly), 3, 0, 0, 1, 2))
+	require.True(t, initHasNodesForCounts(table(0, 0, 0), 3, 0, 0, 1, 2))
 
 	draining := table(kvOnly, kvOnly, kvOnly)
 	row := draining.Nodes["c"]
 	row.Drain = true
 	draining.Nodes["c"] = row
-	require.False(t, initHasNodesForCounts(draining, 3, 0, 0, 6))
-	require.True(t, initHasNodesForCounts(draining, 2, 0, 0, 6))
+	require.False(t, initHasNodesForCounts(draining, 3, 0, 0, 6, 0))
+	require.True(t, initHasNodesForCounts(draining, 2, 0, 0, 6, 0))
+
+	drainingQueue := table(queueOnly, queueOnly, queueOnly)
+	qRow := drainingQueue.Nodes["c"]
+	qRow.Drain = true
+	drainingQueue.Nodes["c"] = qRow
+	require.False(t, initHasNodesForCounts(drainingQueue, 3, 0, 0, 0, 2))
+	require.True(t, initHasNodesForCounts(drainingQueue, 2, 0, 0, 0, 2))
 }
 
 func TestThreeNodeKVOnlyClusterAutoBootstrap(t *testing.T) {

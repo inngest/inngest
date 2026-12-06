@@ -1,0 +1,356 @@
+package clusterfx
+
+import (
+	"context"
+	"encoding/binary"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/statestore"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
+	"github.com/stretchr/testify/require"
+)
+
+func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
+	base := func() Config {
+		return Config{
+			NodeID:            "queue-node-1",
+			BindAddr:          "127.0.0.1:9001",
+			RaftAddr:          "127.0.0.1:9002",
+			DataDir:           t.TempDir(),
+			ShardCount:        0,
+			IdemShardCount:    0,
+			QueueShardCount:   2,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			ClaimTTL:          24 * time.Hour,
+		}
+	}
+
+	t.Run("valid queue config", func(t *testing.T) {
+		cfg := base()
+		require.NoError(t, cfg.Validate())
+
+		cfg.QueueColdIndexMemTableBytes = 8 << 20
+		cfg.ClaimWorkLimit = 256
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("rejects negative QueueShardCount and ClaimWorkLimit", func(t *testing.T) {
+		cfg := base()
+		cfg.QueueShardCount = -1
+		require.ErrorContains(t, cfg.Validate(), "QueueShardCount")
+
+		cfg = base()
+		cfg.ClaimWorkLimit = -1
+		require.ErrorContains(t, cfg.Validate(), "ClaimWorkLimit")
+	})
+
+	t.Run("validates QueueColdIndexMemTableBytes range", func(t *testing.T) {
+		for _, bad := range []int{-1, 1024, 512 << 10, 4 << 30} {
+			cfg := base()
+			cfg.QueueColdIndexMemTableBytes = bad
+			err := cfg.Validate()
+			require.ErrorIs(t, err, statestore.ErrInvalidArg, "QueueColdIndexMemTableBytes=%d", bad)
+			require.ErrorContains(t, err, "QueueColdIndexMemTableBytes")
+		}
+		for _, good := range []int{0, 1 << 20, 4 << 20, 16 << 20} {
+			cfg := base()
+			cfg.QueueColdIndexMemTableBytes = good
+			require.NoError(t, cfg.Validate(), "QueueColdIndexMemTableBytes=%d", good)
+		}
+	})
+
+	t.Run("hasBootstrapShards includes QueueShardCount", func(t *testing.T) {
+		cfg := base()
+		cfg.ReplicationFactor = 3
+		cfg.BootstrapExpect = 2
+		require.ErrorContains(t, cfg.Validate(), "BootstrapExpect")
+
+		cfg.BootstrapExpect = 3
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("rejects combined KV and Queue Pebble memtables exceeding KVCacheBytes", func(t *testing.T) {
+		// DefaultMinKVBlockCacheBytes = 256 MiB.
+		// Budget = 384 MiB -> 128 MiB available for memtables.
+		// KV: 2 shards * 2 * 20 MiB = 80 MiB (fits alone: 336 MiB <= 384 MiB).
+		// Queue: 8 shards * 2 * 4 MiB = 64 MiB (fits alone: 320 MiB <= 384 MiB).
+		// Combined: 80 + 64 + 256 = 400 MiB > 384 MiB -> rejected.
+		cfg := base()
+		cfg.KVCacheBytes = 384 << 20
+		cfg.KVShardCount = 2
+		cfg.QueueShardCount = 0
+		require.NoError(t, cfg.Validate(), "KV alone should fit within 384 MiB")
+
+		cfg.KVShardCount = 0
+		cfg.QueueShardCount = 8
+		require.NoError(t, cfg.Validate(), "Queue alone should fit within 384 MiB")
+
+		cfg.KVShardCount = 2
+		cfg.QueueShardCount = 8
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "shared pebble kv cache")
+
+		// Switching queue cold index to in-memory removes queue memtables from the budget.
+		cfg.QueueUseMemColdIndex = true
+		require.NoError(t, cfg.Validate())
+
+		// Queue-only Pebble exceeding budget is also rejected, and passes with QueueUseMemColdIndex.
+		qOnly := base()
+		qOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
+		qOnly.KVCacheBytes = 384 << 20
+		qOnly.QueueShardCount = 16
+		qOnly.QueueColdIndexMemTableBytes = 8 << 20 // 16 * 2 * 8 MiB + 256 MiB = 512 MiB > 384 MiB
+		require.ErrorIs(t, qOnly.Validate(), statestore.ErrInvalidArg)
+
+		qOnly.QueueUseMemColdIndex = true
+		require.NoError(t, qOnly.Validate())
+	})
+}
+
+func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
+	ensureTestMeterProvider()
+
+	// Verify D8 bulk handler sizing across default, custom, and non-queue configs.
+	defaultQueueTCP := (Config{
+		QueueShardCount: 2,
+	}).transportConfig(logger.VoidLogger())
+	require.GreaterOrEqual(t, defaultQueueTCP.MaxConcurrentBulkHandlers, cluster.DefaultClaimWorkLimit+512)
+
+	customQueueTCP := (Config{
+		ShardKinds:     cluster.NewShardKindSet(cluster.ShardKindQueue),
+		ClaimWorkLimit: 700,
+	}).transportConfig(logger.VoidLogger())
+	require.GreaterOrEqual(t, customQueueTCP.MaxConcurrentBulkHandlers, 700+512)
+
+	nonQueueTCP := (Config{
+		ShardKinds: cluster.NewShardKindSet(cluster.ShardKindRun),
+	}).transportConfig(logger.VoidLogger())
+	require.Zero(t, nonQueueTCP.MaxConcurrentBulkHandlers)
+
+	// Bootstrap a 3-node cluster with QueueShardCount=2 and KVShardCount=1.
+	const claimWorkLimit = 600
+	nodeIDs := []string{"q-1", "q-2", "q-3"}
+	azs := []string{"az-a", "az-b", "az-c"}
+	rpcAddrs := make([]string, len(nodeIDs))
+	raftAddrs := make([]string, len(nodeIDs))
+	peers := make([]PeerConfig, len(nodeIDs))
+	for i, id := range nodeIDs {
+		rpcAddrs[i] = reserveTCPAddr(t)
+		raftAddrs[i] = reserveTCPAddr(t)
+		peers[i] = PeerConfig{
+			ID:       id,
+			RaftAddr: raftAddrs[i],
+			Addr:     rpcAddrs[i],
+			AZ:       azs[i],
+			Voter:    true,
+		}
+	}
+
+	stores := make([]*Store, len(nodeIDs))
+	for i, id := range nodeIDs {
+		cfg := Config{
+			NodeID:               id,
+			AZ:                   azs[i],
+			ShardKinds:           cluster.NewShardKindSet(cluster.ShardKindKV, cluster.ShardKindQueue),
+			BindAddr:             rpcAddrs[i],
+			AdvertiseAddr:        rpcAddrs[i],
+			RaftAddr:             raftAddrs[i],
+			HTTPAddr:             "127.0.0.1:0",
+			DataDir:              t.TempDir(),
+			Peers:                peers,
+			ShardCount:           0,
+			IdemShardCount:       0,
+			KVShardCount:         1,
+			KVUseMemEngine:       true,
+			QueueShardCount:      2,
+			QueueUseMemColdIndex: true,
+			QueueUseMemCold:      true,
+			ClaimWorkLimit:       claimWorkLimit,
+			ReplicationFactor:    3,
+			BootstrapExpect:      3,
+			KeyTTL:               24 * time.Hour,
+			ClaimTTL:             24 * time.Hour,
+			ReportInterval:       50 * time.Millisecond,
+			StepInterval:         100 * time.Millisecond,
+			DrainTimeout:         5 * time.Second,
+			Metrics:              MetricsPrometheus,
+			MetricsInterval:      time.Hour,
+			LoopbackOnly:         true,
+			TuneRaft:             fastTestRaft,
+			Logger:               logger.VoidLogger(),
+		}
+		s, err := New(cfg)
+		require.NoError(t, err)
+		stores[i] = s
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		for _, s := range stores {
+			s.CutDrain()
+			_ = s.Stop(stopCtx)
+		}
+	})
+
+	for _, s := range stores {
+		require.NoError(t, s.Start(ctx))
+		require.GreaterOrEqual(t, s.trCfg.MaxConcurrentBulkHandlers, claimWorkLimit+512,
+			"store %s must size bulk handlers >= ClaimWorkLimit + 512", s.NodeID())
+	}
+	for _, s := range stores {
+		require.NoError(t, s.WaitReady(ctx), "node %s did not become ready", s.NodeID())
+	}
+
+	for _, s := range stores {
+		rCode, rSt := fetchJSONStatus(t, "http://"+s.HTTPAddr()+"/ready")
+		require.Equal(t, http.StatusOK, rCode)
+		require.Equal(t, statusReady, rSt.Status)
+		require.Equal(t, 3, rSt.TotalShards)
+		require.Equal(t, 3, rSt.MountedShards)
+	}
+
+	clTr := stores[0].ClientTransport()
+	defer func() { _ = clTr.Close() }()
+	client, err := cluster.NewClient(cluster.ClientConfig{
+		Transport: clTr,
+		Seeds:     rpcAddrs,
+	})
+	require.NoError(t, err)
+
+	tbl, err := client.RefreshTable(ctx)
+	require.NoError(t, err)
+	require.Len(t, tbl.KVShardIDs, 1)
+	require.Len(t, tbl.QueueShardIDs, 2)
+
+	queueShardIDs := client.QueueShardIDs()
+	require.Len(t, queueShardIDs, 2)
+	require.Less(t, queueShardIDs[0], queueShardIDs[1])
+
+	// Find a GroupScope (L4) that routes to queueShardIDs[0].
+	var groupScope [16]byte
+	found := false
+	for i := uint64(1); i < 10000; i++ {
+		var cand [16]byte
+		binary.BigEndian.PutUint64(cand[8:], i)
+		if sr, ok := tbl.RouteQueueGroup(cand); ok && sr.ShardID == queueShardIDs[0] {
+			groupScope = cand
+			found = true
+			break
+		}
+	}
+	require.True(t, found, "failed to find group scope routing to queue shard %d", queueShardIDs[0])
+
+	var acctID, envID, fnID, groupID, ownerID [16]byte
+	acctID[15] = 1
+	envID[15] = 2
+	fnID[15] = 3
+	groupID[15] = 4
+	ownerID[15] = 5
+
+	ptr := stqueue.PointerKey{
+		Scope: stqueue.ScopePath{
+			L1: acctID,
+			L2: envID,
+			L3: fnID,
+			L4: groupScope,
+		},
+		BucketVer: 1,
+		BucketID:  11,
+	}
+
+	// Execute Enqueue -> ClaimWork -> ConfirmLease -> AckLease across the bootstrapped cluster.
+	enqResp, err := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("clusterfx-queue-item-1"),
+		GroupID: groupID,
+		AtMS:    time.Now().UnixMilli() - 100,
+		Payload: []byte("clusterfx-queue-payload"),
+	})
+	require.NoError(t, err)
+	require.Positive(t, enqResp.LSN)
+
+	claimResp, err := client.QueueClaimWork(ctx, queueShardIDs[0], stqueue.ClaimWorkReq{
+		OwnerID:     ownerID,
+		ClientID:    "clusterfx-worker-1",
+		MaxItems:    4,
+		LeaseTTLMS:  2_000,
+		Provisional: true,
+		MaxWait:     2 * time.Second,
+	})
+	require.NoError(t, err)
+	require.Len(t, claimResp.Items, 1)
+	claimed := claimResp.Items[0]
+	require.Equal(t, enqResp.ItemIDHash, claimed.ItemIDHash)
+	require.Equal(t, []byte("clusterfx-queue-payload"), claimed.Payload)
+	require.True(t, claimed.Provisional)
+	require.Equal(t, queueShardIDs[0], stqueue.ShardIDFromLeaseToken(claimed.LeaseToken))
+
+	confExp, err := client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+		ItemIDHash: claimed.ItemIDHash,
+		LeaseToken: claimed.LeaseToken,
+		LeaseTTLMS: 10_000,
+		ClientID:   "clusterfx-worker-1",
+	})
+	require.NoError(t, err)
+	require.Greater(t, confExp, claimed.LeaseExpiresAtMS)
+
+	err = client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash: claimed.ItemIDHash,
+		LeaseToken: claimed.LeaseToken,
+		ClientID:   "clusterfx-worker-1",
+	})
+	require.NoError(t, err)
+
+	// Flush queue metrics on the first store and verify all queue metrics are emitted cleanly.
+	stores[0].FlushMetrics(ctx)
+	for _, metricName := range []string{
+		"inngest_statestore_queue_claim_work_active",
+		"inngest_statestore_queue_claim_work_limit_rejected_total",
+		"inngest_statestore_queue_overlay_bytes",
+		"inngest_statestore_queue_overlay_budget_bytes",
+		"inngest_statestore_queue_apply_lag_lsn",
+		"inngest_statestore_queue_persist_lag_lsn",
+		"inngest_statestore_queue_checkpoint_lag_lsn",
+		"inngest_statestore_queue_unhealthy_shards",
+	} {
+		_, ok := gaugeValue(t, metricName, nil)
+		require.True(t, ok, "expected queue metric %s to be emitted", metricName)
+	}
+	budget, ok := gaugeValue(t, "inngest_statestore_queue_overlay_budget_bytes", nil)
+	require.True(t, ok)
+	require.Positive(t, budget, "expected positive total queue overlay budget across 2 mounted queue shards")
+
+	unhealthy, ok := gaugeValue(t, "inngest_statestore_queue_unhealthy_shards", nil)
+	require.True(t, ok)
+	require.Zero(t, unhealthy)
+
+	families := scrapeMetrics(t, stores[0].HTTPAddr())
+	require.NotEmpty(t, families)
+
+	// Stopping the store must zero queue gauges via shutdown flush.
+	stores[0].CutDrain()
+	require.NoError(t, stores[0].Stop(ctx))
+	for _, gaugeName := range []string{
+		"inngest_statestore_queue_claim_work_active",
+		"inngest_statestore_queue_overlay_bytes",
+		"inngest_statestore_queue_overlay_budget_bytes",
+		"inngest_statestore_queue_apply_lag_lsn",
+		"inngest_statestore_queue_persist_lag_lsn",
+		"inngest_statestore_queue_checkpoint_lag_lsn",
+		"inngest_statestore_queue_unhealthy_shards",
+	} {
+		val, ok := gaugeValue(t, gaugeName, nil)
+		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)
+		require.Zero(t, val, "gauge %s should be 0 after stop", gaugeName)
+	}
+}

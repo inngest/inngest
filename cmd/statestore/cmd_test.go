@@ -283,6 +283,52 @@ func TestCommandShardKinds(t *testing.T) {
 	require.ErrorContains(t, err, `unknown shard kind "loops"`)
 }
 
+func TestCommandQueueFlags(t *testing.T) {
+	t.Setenv(authTokenEnv, "")
+	dataDir := t.TempDir()
+	base := func(extra ...string) []string {
+		return append([]string{
+			"node",
+			"--node-id", "n1",
+			"--bind-addr", "127.0.0.1:9001",
+			"--raft-addr", "127.0.0.1:9002",
+			"--data-dir", dataDir,
+		}, extra...)
+	}
+
+	cfg, code, err := parseNodeConfig(t, base(
+		"--shard-kinds", "queue",
+		"--queue-shards", "4",
+		"--queue-cold-index-memtable-bytes", fmt.Sprintf("%d", 8<<20),
+		"--claim-work-limit", "256",
+	)...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindQueue), cfg.ShardKinds)
+	require.Equal(t, 0, cfg.ShardCount)
+	require.Equal(t, 0, cfg.IdemShardCount)
+	require.Equal(t, 4, cfg.QueueShardCount)
+	require.Equal(t, 8<<20, cfg.QueueColdIndexMemTableBytes)
+	require.Equal(t, 256, cfg.ClaimWorkLimit)
+
+	cfg, code, err = parseNodeConfig(t, base("--shard-kinds=run,idem,kv,queue")...)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV, cluster.ShardKindQueue), cfg.ShardKinds)
+
+	t.Run("env overrides", func(t *testing.T) {
+		t.Setenv(envPrefix+"QUEUE_SHARDS", "3")
+		t.Setenv(envPrefix+"QUEUE_COLD_INDEX_MEMTABLE_BYTES", fmt.Sprintf("%d", 4<<20))
+		t.Setenv(envPrefix+"CLAIM_WORK_LIMIT", "128")
+		cfg, code, err := parseNodeConfig(t, base("--shard-kinds", "queue")...)
+		require.NoError(t, err)
+		require.Zero(t, code)
+		require.Equal(t, 3, cfg.QueueShardCount)
+		require.Equal(t, 4<<20, cfg.QueueColdIndexMemTableBytes)
+		require.Equal(t, 128, cfg.ClaimWorkLimit)
+	})
+}
+
 func TestCommandNonVoterWithSeeds(t *testing.T) {
 	t.Setenv(authTokenEnv, "")
 	dataDir := t.TempDir()
@@ -393,6 +439,25 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 			require.NoError(t, err, "expected valid --kv-memtable-bytes=%d", good)
 			require.Zero(t, code)
 			require.Equal(t, good, cfg.KVMemTableBytes)
+		}
+	})
+
+	t.Run("queue flags validation", func(t *testing.T) {
+		_, code, err := parseNodeConfig(t, base("--queue-shards", "-1")...)
+		require.Error(t, err)
+		require.Equal(t, 2, code)
+		require.ErrorContains(t, err, "QueueShardCount")
+
+		_, code, err = parseNodeConfig(t, base("--claim-work-limit", "-1")...)
+		require.Error(t, err)
+		require.Equal(t, 2, code)
+		require.ErrorContains(t, err, "ClaimWorkLimit")
+
+		for _, bad := range []int{1024, 512 << 10, 4 << 30} {
+			_, code, err := parseNodeConfig(t, base("--queue-cold-index-memtable-bytes", fmt.Sprintf("%d", bad))...)
+			require.Error(t, err, "expected error for --queue-cold-index-memtable-bytes=%d", bad)
+			require.Equal(t, 2, code)
+			require.ErrorContains(t, err, "QueueColdIndexMemTableBytes")
 		}
 	})
 }
