@@ -38,11 +38,10 @@ func invMakeItem(acctID, envID, fnID uuid.UUID, runID ulid.ULID, jobID string, k
 	}
 }
 
-// TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart verifies P0 #6
-// (InvAllLiveWorkDiscoverable): after checkpoint + close + reopen, live work
-// across L0-future, parked, paused, and sequential-busy pointers MUST remain
-// 100% discoverable via Peek, ItemsByPartition, PartitionPeek, and AccountPeek
-// (ZERO dropped or invisible items/partitions/accounts).
+// TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart checks
+// InvAllLiveWorkDiscoverable.  after a checkpoint, close and reopen, Peek,
+// ItemsByPartition, PartitionPeek and AccountPeek still return all live work on
+// L0-future, parked, paused and sequential-busy pointers.
 func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -147,7 +146,7 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 				}
 			}
 			if !foundPeek {
-				t.Errorf("P0 #6 InvAllLiveWorkDiscoverable violated: Peek(%s) dropped/hid live item %q after restart (got %d items)",
+				t.Errorf("InvAllLiveWorkDiscoverable violated: Peek(%s) dropped/hid live item %q after restart (got %d items)",
 					tc.name, tc.wantItem.ID, len(peeked))
 			}
 
@@ -163,7 +162,7 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 				}
 			}
 			if !foundIter {
-				t.Errorf("P0 #6 InvAllLiveWorkDiscoverable violated: ItemsByPartition(%s) dropped/hid live item %q after restart (got %d items)",
+				t.Errorf("InvAllLiveWorkDiscoverable violated: ItemsByPartition(%s) dropped/hid live item %q after restart (got %d items)",
 					tc.name, tc.wantItem.ID, iterCount)
 			}
 		})
@@ -179,7 +178,7 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 		}
 		for _, tc := range cases {
 			if !gotIDs[tc.fnID.String()] {
-				t.Errorf("P0 #6 InvAllLiveWorkDiscoverable violated: PartitionPeek hid non-ready partition %s (%s) after restart (got %d partitions)",
+				t.Errorf("InvAllLiveWorkDiscoverable violated: PartitionPeek hid non-ready partition %s (%s) after restart (got %d partitions)",
 					tc.name, tc.fnID, len(parts))
 			}
 		}
@@ -197,19 +196,17 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 			}
 		}
 		if !foundAcct {
-			t.Errorf("P0 #6 InvAllLiveWorkDiscoverable violated: AccountPeek hid account %s with 4 live non-ready pointers after restart (got %d accounts)",
+			t.Errorf("InvAllLiveWorkDiscoverable violated: AccountPeek hid account %s with 4 live non-ready pointers after restart (got %d accounts)",
 				acctID, len(accts))
 		}
 	})
 }
 
-// TestInvariant_UnleasedDeleteIdempotencySurvivesRestart verifies P0 #7
-// (InvIdempotencySurvivesCrash):
-//  1. Unleased DequeueByJobID / Dequeue with default 30m TTL MUST preserve
-//     post-dequeue idempotency across checkpoint + close + reopen (re-enqueue
-//     within TTL MUST fail with queue.ErrQueueItemExists).
-//  2. Deleting a nonexistent job ID MUST NOT poison KV / seenRing for a future
-//     legitimate enqueue of that ID.
+// TestInvariant_UnleasedDeleteIdempotencySurvivesRestart checks
+// InvIdempotencySurvivesCrash.  after an unleased DequeueByJobID with the
+// default 30m TTL and a checkpoint, close and reopen, a second enqueue of the
+// same job ID within the TTL fails with queue.ErrQueueItemExists.  a delete of
+// a job ID that does not exist does not block a later enqueue of that ID.
 func TestInvariant_UnleasedDeleteIdempotencySurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -253,7 +250,7 @@ func TestInvariant_UnleasedDeleteIdempotencySurvivesRestart(t *testing.T) {
 		clk.Advance(5 * time.Minute)
 		_, reErr := shard2.EnqueueItem(ctx, mkQI("unleased-idem-1"), clk.Now(), queue.EnqueueOpts{})
 		if !errors.Is(reErr, queue.ErrQueueItemExists) {
-			t.Fatalf("P0 #7 InvIdempotencySurvivesCrash violated: duplicate re-enqueue after unleased DequeueByJobID + restart succeeded (err=%v, want queue.ErrQueueItemExists)!", reErr)
+			t.Fatalf("InvIdempotencySurvivesCrash violated: duplicate re-enqueue after unleased DequeueByJobID + restart succeeded (err=%v, want queue.ErrQueueItemExists)!", reErr)
 		}
 	})
 
@@ -270,17 +267,16 @@ func TestInvariant_UnleasedDeleteIdempotencySurvivesRestart(t *testing.T) {
 		// Enqueuing that ID for the first time MUST succeed (NOT poisoned!).
 		_, err = shard.EnqueueItem(ctx, mkQI("never-enqueued-id"), clk.Now(), queue.EnqueueOpts{})
 		if err != nil {
-			t.Fatalf("P0 #7 violated: deleting nonexistent ID poisoned idempotency and blocked first real EnqueueItem (err=%v)!", err)
+			t.Fatalf("InvIdempotencySurvivesCrash violated: deleting nonexistent ID poisoned idempotency and blocked first real EnqueueItem (err=%v)!", err)
 		}
 	})
 }
 
-// TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete verifies P0 #8
-// (InvProvisionalHoldConservation): provisional lease counters (provByPtr) MUST
-// NOT leak when a provisional lease is removed by MutateItemByID(Delete),
-// CancelGroup, or Scavenge. After re-claiming and confirming a subsequent item
-// on the same pointer, ClaimWork MUST immediately claim remaining ready work
-// (within 200ms, NOT frozen for the 5s provisional TTL!).
+// TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete checks
+// InvProvisionalLeaseConservation.  when MutateItemByID(Delete) or Scavenge
+// removes a provisional lease, the provisional lease count in provByPtr goes
+// down.  if the count leaks, ClaimWork on the same pointer stops for the 5s
+// provisional TTL and does not claim the remaining ready work within 200ms.
 func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 	ctx := context.Background()
 	baseTime := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
@@ -358,7 +354,7 @@ func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 		})
 		require.NoError(t, err)
 		if len(c3.Items) != 1 {
-			t.Fatalf("P0 #8 InvProvisionalHoldConservation violated (MutateDelete leak): pointer %+v frozen after ConfirmLease; ClaimWork returned %d items (want 1)",
+			t.Fatalf("InvProvisionalLeaseConservation violated (MutateDelete leak): pointer %+v frozen after ConfirmLease; ClaimWork returned %d items (want 1)",
 				ptr, len(c3.Items))
 		}
 	})
@@ -407,7 +403,7 @@ func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 		})
 		require.NoError(t, err)
 		if len(c3.Items) != 1 {
-			t.Fatalf("P0 #8 InvProvisionalHoldConservation violated (Scavenge leak): pointer %+v frozen after ConfirmLease; ClaimWork returned %d items (want 1)",
+			t.Fatalf("InvProvisionalLeaseConservation violated (Scavenge leak): pointer %+v frozen after ConfirmLease; ClaimWork returned %d items (want 1)",
 				ptr, len(c3.Items))
 		}
 	})
@@ -539,12 +535,12 @@ func TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer(t *testing.T) {
 	})
 }
 
-// TestInvariant_StaleClaimWorkNeverStrandsReadyPointer verifies P0 #1:
-// version-gated EvictIfVersion / ParkIfVersion / UpdateMinAtIfVersion /
-// DeferTransientIfVersion in readyHub ensure that a stale empty/paused/parked
-// ClaimBatchResp can NEVER evict or park a pointer that was concurrently
-// re-readied by Enqueue, UnpauseScope, or WakeGroup. Also verifies WaitForReady
-// wakes immediately for items arriving within LookaheadMS.
+// TestInvariant_StaleClaimWorkNeverStrandsReadyPointer checks that a stale
+// empty, paused or parked ClaimBatchResp does not evict or park a pointer that
+// Enqueue, UnpauseScope or WakeGroup made ready again at the same time.  the
+// readyHub version checks in EvictIfVersion, ParkIfVersion,
+// UpdateMinAtIfVersion and DeferTransientIfVersion stop the stale result.  it
+// also checks that WaitForReady wakes at once for items due within LookaheadMS.
 func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 	ctx := context.Background()
 	baseTime := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
@@ -717,13 +713,12 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 	})
 }
 
-// TestSSQueue_LeaseUsesProvisionalAndUnclaimFallback verifies P1 #7:
-//  1. Shard.Lease scans bystanders provisionally and confirms only the target
-//     item (leaving bystanders unleased with Attempt==0, ScavengeCount==0, and
-//     giving the target the full confirmed lease duration).
-//  2. unclaimItemsBestEffort falls back to per-item UnclaimAndPark + ParkBucket
-//     when one item in a batch fails with ErrInvalidLease so sibling leases never
-//     leak.
+// TestSSQueue_LeaseUsesProvisionalAndUnclaimFallback checks that Shard.Lease
+// claims the other items it scans provisionally and confirms only the target
+// item.  the other items stay unleased with Attempt 0 and ScavengeCount 0, and
+// the target gets the full lease duration.  when one item in a batch fails
+// with ErrInvalidLease, unclaimItemsBestEffort unclaims each item with
+// UnclaimAndPark and ParkBucket, so the other leases do not leak.
 func TestSSQueue_LeaseUsesProvisionalAndUnclaimFallback(t *testing.T) {
 	ctx := context.Background()
 	baseTime := time.Date(2026, 12, 5, 14, 30, 0, 0, time.UTC)

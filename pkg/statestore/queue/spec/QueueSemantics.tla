@@ -147,26 +147,26 @@ CONSTANTS
   MaxParkTTL,
   MaxToken,
   MaxHubVer,
-  ScavengeDropLimit,                         \* confirmedScavenges at which ApplyScavenge deletes the item
-  BugSequentialOverlap,                      \* Claim on sequential pointer ignores non-empty inProg
-  BugSequentialSkipHead,                     \* Claim on sequential pointer skips an earlier queued item
-  BugStaleTokenAck,                          \* Ack ignores leaseToken check, letting a zombie ack an item
-  BugZombieRequeueCanceled,                  \* Scavenge/Unclaim re-enqueues an in-flight canceled item
-  BugDoubleDecrementColdCancel,              \* CancelItem/CancelGroup/UnleasedDelete erroneously decrements backlogSize on cold items, causing double-decrement when RefillColdToHead consumes them
-  BugUnboundedPark,                          \* UnclaimAndPark ignores MaxParkTTL cap
-  BugProvisionalBurnsAttempt,                \* ApplyScavenge increments confirmedScavenges for provisional expiry
-  BugSequentialStrandedAfterAck,             \* AckLease forgets to re-register sequential pointer in ready queue
-  BugScavengeIgnoresRenewal,                 \* ApplyScavenge skips now >= expiresAt re-check, evicting renewed lease
-  BugClaimIgnoresConcurrentPark,             \* ApplyClaim skips ~parked re-check, claiming while parked
-  BugUnparkWipesFreshPark,                   \* ApplyConditionalUnpark skips now >= parkedUntil re-check, wiping a fresh park
-  BugClaimIgnoresPausedScope,                \* ClaimBatch ignores scopePaused and claims items from a paused scope (P0 #4)
-  BugReadyOnlyHidesNonReadyWork,             \* ListPointers lists only ready pointers and hides parked, leased, and future work
-  BugUnleasedDeleteLosesIdempotency,         \* unleased Delete adds its seen ring entry in memory only, so a restart loses it
-  BugProvisionalHoldLeaksOnCancelOrScavenge, \* Provisional hold counter leaks when provisional lease is scavenged/canceled (P0 #8)
-  BugClaimSpinsOnUnclaimablePointer,         \* ClaimWork leaves an unclaimable pointer selectable with no transient wait
-  BugStaleClaimEvictsFreshReady,             \* Stale empty/parked ClaimBatchResp evicts a newer ready pointer from hub
-  BugScavengeBurnsAttempt,                   \* ApplyScavenge increments attempt for a confirmed lease expiry
-  BugScavengeIgnoresDropLimit                \* ApplyScavenge requeues an item at ScavengeDropLimit
+  ScavengeDropLimit,                          \* confirmedScavenges at which ApplyScavenge deletes the item
+  BugSequentialOverlap,                       \* Claim on sequential pointer ignores non-empty inProg
+  BugSequentialSkipHead,                      \* Claim on sequential pointer skips an earlier queued item
+  BugStaleTokenAck,                           \* Ack ignores leaseToken check, letting a zombie ack an item
+  BugZombieRequeueCanceled,                   \* Scavenge/Unclaim re-enqueues an in-flight canceled item
+  BugDoubleDecrementColdCancel,               \* CancelItem/CancelGroup/UnleasedDelete erroneously decrements backlogSize on cold items, causing double-decrement when RefillColdToHead consumes them
+  BugUnboundedPark,                           \* UnclaimAndPark ignores MaxParkTTL cap
+  BugProvisionalBurnsAttempt,                 \* ApplyScavenge increments confirmedScavenges for provisional expiry
+  BugSequentialStrandedAfterAck,              \* AckLease forgets to re-register sequential pointer in ready queue
+  BugScavengeIgnoresRenewal,                  \* ApplyScavenge skips now >= expiresAt re-check, evicting renewed lease
+  BugClaimIgnoresConcurrentPark,              \* ApplyClaim skips ~parked re-check, claiming while parked
+  BugUnparkWipesFreshPark,                    \* ApplyConditionalUnpark skips now >= parkedUntil re-check, wiping a fresh park
+  BugClaimIgnoresPausedScope,                 \* ClaimBatch ignores scopePaused and claims items from a paused scope (P0 #4)
+  BugReadyOnlyHidesNonReadyWork,              \* ListPointers lists only ready pointers and hides parked, leased, and future work
+  BugUnleasedDeleteLosesIdempotency,          \* unleased Delete adds its seen ring entry in memory only, so a restart loses it
+  BugProvisionalLeaseLeaksOnCancelOrScavenge, \* provisional lease count leaks when a provisional lease is scavenged or canceled
+  BugClaimSpinsOnUnclaimablePointer,          \* ClaimWork leaves an unclaimable pointer selectable with no transient wait
+  BugStaleClaimEvictsFreshReady,              \* Stale empty/parked ClaimBatchResp evicts a newer ready pointer from hub
+  BugScavengeBurnsAttempt,                    \* ApplyScavenge increments attempt for a confirmed lease expiry
+  BugScavengeIgnoresDropLimit                 \* ApplyScavenge requeues an item at ScavengeDropLimit
 
 VARIABLES
   sequential,
@@ -192,7 +192,7 @@ VARIABLES
   seenRing,
   durableSeen,
   dupEnqSucceeded,
-  provHoldCount,
+  provLeaseCount,
   claimSpinCount,
   activePointerListed,
   hubHasPtr,
@@ -206,7 +206,7 @@ vars == <<sequential, now, nextToken, nextEnq, item, execLease, backlogSize,
           pendingClaim, pendingUnpark, staleMutationOccurred,
           renewedLeaseEvicted, claimedWhileParked, prematureUnparkOccurred,
           scopePaused, claimedWhilePaused, seenRing, durableSeen,
-          dupEnqSucceeded, provHoldCount, claimSpinCount,
+          dupEnqSucceeded, provLeaseCount, claimSpinCount,
           activePointerListed, hubHasPtr, hubWaiting, hubVer,
           staleClaimPending, staleClaimSnapVer>>
 
@@ -346,7 +346,7 @@ Init ==
   /\ seenRing = {}
   /\ durableSeen = {}
   /\ dupEnqSucceeded = FALSE
-  /\ provHoldCount = 0
+  /\ provLeaseCount = 0
   /\ claimSpinCount = 0
   /\ activePointerListed = FALSE
   /\ hubHasPtr = FALSE
@@ -399,7 +399,7 @@ Enqueue ==
                         renewedLeaseEvicted, claimedWhileParked,
                         prematureUnparkOccurred, scopePaused,
                         claimedWhilePaused, seenRing, durableSeen,
-                        dupEnqSucceeded, provHoldCount,
+                        dupEnqSucceeded, provLeaseCount,
                         staleClaimPending, staleClaimSnapVer>>
 
 \* SpillHeadToCold spills the tail (latest) item from headWindow into coldFIFO.
@@ -415,7 +415,7 @@ SpillHeadToCold ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* RefillColdToHead pops the earliest item from coldFIFO into headWindow, or
@@ -449,7 +449,7 @@ RefillColdToHead ==
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
-                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer>>
 
 -----------------------------------------------------------------------------
@@ -485,7 +485,7 @@ ObserveClaim ==
                  pendingScavenge, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
-                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
                  staleClaimPending, staleClaimSnapVer>>
 
@@ -541,12 +541,12 @@ ApplyClaim ==
        /\ pendingClaim' = NoPendingClaim
        /\ claimedWhileParked' = (claimedWhileParked \/ parked)
        /\ claimedWhilePaused' = (claimedWhilePaused \/ scopePaused)
-       /\ provHoldCount' = IF prov THEN provHoldCount + 1 ELSE provHoldCount
+       /\ provLeaseCount' = IF prov THEN provLeaseCount + 1 ELSE provLeaseCount
      ELSE
        /\ pendingClaim' = NoPendingClaim
        /\ UNCHANGED <<item, nextToken, execLease, backlogSize, pointerReady,
                       activePointerListed, hubHasPtr, hubWaiting, hubVer,
-                      claimedWhileParked, claimedWhilePaused, provHoldCount,
+                      claimedWhileParked, claimedWhilePaused, provLeaseCount,
                       claimSpinCount>>
   /\ UNCHANGED <<sequential, now, nextEnq, parked, parkStart, parkedUntil,
                  pendingScavenge, pendingUnpark, staleMutationOccurred,
@@ -570,7 +570,7 @@ ConfirmLease ==
                         ![i].provisional     = FALSE,
                         ![i].expiresAt       = now + LeaseTTL,
                         ![i].confirmedClaims = item[i].confirmedClaims + 1]
-          /\ provHoldCount' = provHoldCount - 1
+          /\ provLeaseCount' = provLeaseCount - 1
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, backlogSize,
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
@@ -604,7 +604,7 @@ ExtendLease ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* AckLease completes an in-progress item if the leaseToken matches (Option A),
@@ -644,7 +644,7 @@ AckLease ==
              /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
              /\ seenRing' = IF finalLoc = "done" THEN seenRing \cup {i} ELSE seenRing
              /\ durableSeen' = IF finalLoc = "done" THEN durableSeen \cup {i} ELSE durableSeen
-             /\ provHoldCount' = IF wasProv THEN provHoldCount - 1 ELSE provHoldCount
+             /\ provLeaseCount' = IF wasProv THEN provLeaseCount - 1 ELSE provLeaseCount
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, backlogSize,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
@@ -697,7 +697,7 @@ UnclaimAndPark ==
                /\ activePointerListed' = ListedOf(m2, TRUE, FALSE)
                /\ hubHasPtr' = FALSE
                /\ hubWaiting' = FALSE
-               /\ provHoldCount' = IF wasProv THEN provHoldCount - 1 ELSE provHoldCount
+               /\ provLeaseCount' = IF wasProv THEN provLeaseCount - 1 ELSE provLeaseCount
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
@@ -731,7 +731,7 @@ ParkPointer ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, hubVer,
+                 provLeaseCount, claimSpinCount, hubVer,
                  staleClaimPending, staleClaimSnapVer>>
 
 -----------------------------------------------------------------------------
@@ -750,7 +750,7 @@ ExecutorDieOrPause ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* zombie executor wakes up with a stale token and tries to Ack.
@@ -786,14 +786,14 @@ StaleZombieAck ==
                /\ staleMutationOccurred' = TRUE
                /\ seenRing' = seenRing \cup {i}
                /\ durableSeen' = durableSeen \cup {i}
-               /\ provHoldCount' = IF wasProv THEN provHoldCount - 1 ELSE provHoldCount
+               /\ provLeaseCount' = IF wasProv THEN provLeaseCount - 1 ELSE provLeaseCount
              ELSE
                \* stale token properly rejected; no state change to item.
                /\ execLease' = [execLease EXCEPT ![e] = IdleExec]
                /\ UNCHANGED <<item, backlogSize, pointerReady,
                               activePointerListed, hubHasPtr, hubWaiting, hubVer,
                               staleMutationOccurred, seenRing, durableSeen,
-                              provHoldCount, claimSpinCount>>
+                              provLeaseCount, claimSpinCount>>
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, parked, parkStart,
                  parkedUntil, pendingScavenge, pendingClaim, pendingUnpark,
                  renewedLeaseEvicted, claimedWhileParked,
@@ -817,7 +817,7 @@ StaleZombieExtend ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* zombie executor wakes up with a stale token and tries to Unclaim -> rejected.
@@ -837,7 +837,7 @@ StaleZombieUnclaim ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer>>
 
 \* ObserveScavenge observes an expired lease (now >= expiresAt) and stages a
@@ -857,7 +857,7 @@ ObserveScavenge ==
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
-                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
                  staleClaimPending, staleClaimSnapVer>>
 
@@ -866,8 +866,8 @@ ObserveScavenge ==
 \* expiresAt > now, ApplyScavenge drops the stale pending scavenge without
 \* evicting the renewed lease (unless BugScavengeIgnoresRenewal skips the
 \* deadline re-check).  otherwise it requeues to headWindow (or drops canceled
-\* in-flight), fences the old token, releases provHoldCount on provisional
-\* leases (unless BugProvisionalHoldLeaksOnCancelOrScavenge leaks it), and bumps
+\* in-flight), fences the old token, releases provLeaseCount on provisional
+\* leases (unless BugProvisionalLeaseLeaksOnCancelOrScavenge leaks it), and bumps
 \* confirmedScavenges ONLY for confirmed leases.  attempt does not change.  the
 \* confirmed scavenge that raises confirmedScavenges to ScavengeDropLimit deletes
 \* the item and adds it to the seen ring, the same as AckLease.
@@ -926,16 +926,16 @@ ApplyScavenge ==
                           ELSE execLease[e]]
        /\ pendingScavenge' = NoPendingScavenge
        /\ renewedLeaseEvicted' = (renewedLeaseEvicted \/ ~stillExpired)
-       /\ provHoldCount' = IF wasProv /\ ~BugProvisionalHoldLeaksOnCancelOrScavenge
-                           THEN provHoldCount - 1
-                           ELSE provHoldCount
+       /\ provLeaseCount' = IF wasProv /\ ~BugProvisionalLeaseLeaksOnCancelOrScavenge
+                            THEN provLeaseCount - 1
+                            ELSE provLeaseCount
        /\ seenRing' = IF dropAtLimit THEN seenRing \cup {i} ELSE seenRing
        /\ durableSeen' = IF dropAtLimit THEN durableSeen \cup {i} ELSE durableSeen
      ELSE
        /\ pendingScavenge' = NoPendingScavenge
        /\ UNCHANGED <<item, backlogSize, pointerReady, activePointerListed,
                       hubHasPtr, hubWaiting, hubVer, execLease, renewedLeaseEvicted,
-                      provHoldCount, claimSpinCount, seenRing, durableSeen>>
+                      provLeaseCount, claimSpinCount, seenRing, durableSeen>>
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, parked, parkStart,
                  parkedUntil, pendingClaim, pendingUnpark,
                  staleMutationOccurred, claimedWhileParked,
@@ -981,7 +981,7 @@ CancelItem ==
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
+                 provLeaseCount, staleClaimPending, staleClaimSnapVer>>
 
 CancelGroup ==
   /\ ~staleClaimPending
@@ -1005,7 +1005,7 @@ CancelGroup ==
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
+                 provLeaseCount, staleClaimPending, staleClaimSnapVer>>
 
 \* CancelPointer models applyCancelPointerLocked + coldOpDropPtr: O(1) zeroing
 \* of hot, cold (including unconsumed dead cold segments), inProg, and park
@@ -1043,7 +1043,7 @@ CancelPointer ==
      /\ activePointerListed' = FALSE
      /\ hubHasPtr' = FALSE
      /\ hubWaiting' = FALSE
-     /\ provHoldCount' = 0
+     /\ provLeaseCount' = 0
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
@@ -1088,7 +1088,7 @@ UnleasedDelete ==
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
-                 claimedWhilePaused, dupEnqSucceeded, provHoldCount,
+                 claimedWhilePaused, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer>>
 
 \* TakeCheckpoint models Table.SpillAndCheckpoint.  the checkpoint holds the
@@ -1103,7 +1103,7 @@ TakeCheckpoint ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer>>
 
@@ -1119,7 +1119,7 @@ CrashRestart ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer>>
 
@@ -1137,7 +1137,7 @@ RetryDuplicateEnqueue ==
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
-                 claimedWhilePaused, seenRing, durableSeen, provHoldCount,
+                 claimedWhilePaused, seenRing, durableSeen, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting,
                  hubVer, staleClaimPending, staleClaimSnapVer>>
 
@@ -1159,7 +1159,7 @@ PauseScope ==
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, claimedWhilePaused, seenRing,
-                 durableSeen, dupEnqSucceeded, provHoldCount, claimSpinCount,
+                 durableSeen, dupEnqSucceeded, provLeaseCount, claimSpinCount,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer>>
 
@@ -1177,7 +1177,7 @@ UnpauseScope ==
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, claimedWhilePaused, seenRing,
-                 durableSeen, dupEnqSucceeded, provHoldCount,
+                 durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer>>
 
 \* ClaimWorkPollUnclaimable is one ClaimWork pass in
@@ -1210,7 +1210,7 @@ ClaimWorkPollUnclaimable ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, activePointerListed, hubVer,
+                 provLeaseCount, activePointerListed, hubVer,
                  staleClaimPending, staleClaimSnapVer>>
 
 \* StartStaleClaim models Worker B receiving an empty/paused/parked
@@ -1234,7 +1234,7 @@ StartStaleClaim ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed,
+                 provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer>>
 
 \* FinishStaleClaim models Worker B reconciling that stale ClaimBatchResp into
@@ -1255,7 +1255,7 @@ FinishStaleClaim ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, claimSpinCount, activePointerListed>>
+                 provLeaseCount, claimSpinCount, activePointerListed>>
 
 -----------------------------------------------------------------------------
 \* virtual clock advance, conditional unpark (stage vs apply), and instant wake.
@@ -1280,7 +1280,7 @@ AdvanceTime ==
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
+                 provLeaseCount, staleClaimPending, staleClaimSnapVer>>
 
 \* ObserveExpiredPark observes an expired park (parked /\ now >= parkedUntil)
 \* and stages pendingUnpark.  a concurrent ParkPointer or UnclaimAndPark may
@@ -1297,7 +1297,7 @@ ObserveExpiredPark ==
                  pendingScavenge, pendingClaim, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
                  prematureUnparkOccurred, scopePaused, claimedWhilePaused,
-                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
                  staleClaimPending, staleClaimSnapVer>>
 
@@ -1330,7 +1330,7 @@ ApplyConditionalUnpark ==
                  backlogSize, pendingScavenge, pendingClaim,
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, scopePaused, claimedWhilePaused,
-                 seenRing, durableSeen, dupEnqSucceeded, provHoldCount,
+                 seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer>>
 
 WakePointer ==
@@ -1349,7 +1349,7 @@ WakePointer ==
                  staleMutationOccurred, renewedLeaseEvicted,
                  claimedWhileParked, prematureUnparkOccurred, scopePaused,
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
-                 provHoldCount, staleClaimPending, staleClaimSnapVer>>
+                 provLeaseCount, staleClaimPending, staleClaimSnapVer>>
 
 Next ==
   \/ Enqueue \/ SpillHeadToCold \/ RefillColdToHead
@@ -1469,10 +1469,10 @@ InvAllLiveWorkDiscoverable ==
 InvIdempotencySurvivesCrash ==
   ~dupEnqSucceeded
 
-\* 16. Provisional hold count equals the exact number of live provisional leases
-\*     (zero drift; never leaks on scavenge/delete/cancel) (P0 #8).
-InvProvisionalHoldConservation ==
-  provHoldCount = Cardinality({i \in Items : item[i].loc = "inprog" /\ item[i].provisional})
+\* 16. provLeaseCount equals the number of live provisional leases.  it does
+\*     not leak on scavenge, delete or cancel.
+InvProvisionalLeaseConservation ==
+  provLeaseCount = Cardinality({i \in Items : item[i].loc = "inprog" /\ item[i].provisional})
 
 \* 17. ClaimWork sends at most one empty ClaimBatch for the pointer between two
 \*     ready events or clock advances.

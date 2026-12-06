@@ -592,7 +592,8 @@ func (c *hookClock) NowMS() int64 {
 }
 
 // ============================================================================
-// TestQueueWorkConservationConform: Multi-replica & P0 Red-First Conformance
+// TestQueueWorkConservationConform checks leader and follower traces against
+// QueueWorkConservation.tla.
 // ============================================================================
 
 func TestQueueWorkConservationConform(t *testing.T) {
@@ -833,7 +834,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 	// ExpectedMutLSN, so both replicas must reject it, and MutateItemByID
 	// stages a second record from a fresh GetItem.  the follower applies the
 	// records with the item in Cold, the leader with the item in Hot.
-	t.Run("p0_1_hot_leader_vs_cold_follower_stale_mutate_snapshot", func(t *testing.T) {
+	t.Run("hot_leader_vs_cold_follower_stale_mutate_snapshot", func(t *testing.T) {
 		h := newWCReplicaHarness(t, 9101, 0)
 		defer h.close()
 
@@ -934,10 +935,11 @@ func TestQueueWorkConservationConform(t *testing.T) {
 	})
 
 	// ========================================================================
-	// P0 #2 (Red-First): MutateItemByID(Delete) on Hot Leader vs Cold Follower
-	// MUST NOT diverge on item tombstone or re-enqueue admissibility!
+	// MutateItemByID(Delete) on a leader with the item in Hot and a follower
+	// with the item in Cold gives the same tombstone and the same result for a
+	// second Enqueue of the same ItemID.
 	// ========================================================================
-	t.Run("p0_2_mutate_delete_hot_vs_cold_tombstone_divergence", func(t *testing.T) {
+	t.Run("mutate_delete_hot_vs_cold_tombstone_divergence", func(t *testing.T) {
 		h := newWCReplicaHarness(t, 8202, 0)
 		defer h.close()
 
@@ -979,7 +981,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		h.follower.trackerMu.Unlock()
 
 		if lTomb != fTomb {
-			t.Fatalf("P0 #2 InvReplicaLogicalEquivalence violated: Hot leader tombstoned=%v != Cold follower tombstoned=%v after MutateItemByID(Delete)",
+			t.Fatalf("InvReplicaLogicalEquivalence violated: Hot leader tombstoned=%v != Cold follower tombstoned=%v after MutateItemByID(Delete)",
 				lTomb, fTomb)
 		}
 
@@ -999,18 +1001,18 @@ func TestQueueWorkConservationConform(t *testing.T) {
 			_, lGetErr := h.leader.GetItem(ctx, it1.hash)
 			_, fGetErr := h.follower.GetItem(ctx, it1.hash)
 			if (lGetErr == nil) != (fGetErr == nil) {
-				t.Fatalf("P0 #2 InvReplicaLogicalEquivalence violated on re-enqueue after MutateDelete: leader GetItem err=%v, follower GetItem err=%v",
+				t.Fatalf("InvReplicaLogicalEquivalence violated on re-enqueue after MutateDelete: leader GetItem err=%v, follower GetItem err=%v",
 					lGetErr, fGetErr)
 			}
 		}
 	})
 
 	// ========================================================================
-	// P0 #3 (Red-First): Concurrent refillPointerFromCold vs MutateItemByID
-	// (Delete + HasAtMS) MUST NEVER resurrect deleted items, double-decrement
-	// coldCount, or silently drop committed mutations!
+	// MutateItemByID (Delete and HasAtMS) that runs at the same time as
+	// refillPointerFromCold does not bring back deleted items, does not
+	// decrement coldCount twice, and does not lose committed mutations.
 	// ========================================================================
-	t.Run("p0_3_concurrent_refill_vs_mutate_delete_and_reschedule", func(t *testing.T) {
+	t.Run("concurrent_refill_vs_mutate_delete_and_reschedule", func(t *testing.T) {
 		// a MutateItemByID runs at queue.pop.after_detach, after the refill took
 		// the item out of Cold and before it inserts the item into Hot.  the
 		// trace records the item in transit, the mutation, and the end of the
@@ -1175,7 +1177,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 				h.close()
 
 				if hwLen != 0 || st.HotItemCount != 0 || st.ColdItemCount != 0 || ptrCold != 0 || st.BacklogSize != 0 {
-					t.Fatalf("P0 #3a InvNoSkippedOrOrphanedWork violated on iter %d: deleted items resurrected or coldCount drifted! hwLen=%d ptrCold=%d stats=%+v",
+					t.Fatalf("InvNoSkippedOrOrphanedWork violated on iter %d: deleted items resurrected or coldCount drifted! hwLen=%d ptrCold=%d stats=%+v",
 						iter, hwLen, ptrCold, st)
 				}
 			}
@@ -1255,16 +1257,16 @@ func TestQueueWorkConservationConform(t *testing.T) {
 				for idx, idh := range hashes {
 					if v, hadErr := mutErrs.Load(idx); hadErr {
 						h.close()
-						t.Fatalf("P0 #3b InvNoDroppedWork violated on iter %d item %d: MutateItemByID failed during refill with err=%v", iter, idx, v)
+						t.Fatalf("InvNoDroppedWork violated on iter %d item %d: MutateItemByID failed during refill with err=%v", iter, idx, v)
 					}
 					got, gErr := h.leader.GetItem(ctx, idh)
 					if gErr != nil {
 						h.close()
-						t.Fatalf("P0 #3b InvNoDroppedWork violated on iter %d item %d: GetItem err=%v", iter, idx, gErr)
+						t.Fatalf("InvNoDroppedWork violated on iter %d item %d: GetItem err=%v", iter, idx, gErr)
 					}
 					if got.AtMS != newAtMS {
 						h.close()
-						t.Fatalf("P0 #3b InvNoDroppedWork violated on iter %d item %d: committed reschedule dropped! got AtMS=%d want %d", iter, idx, got.AtMS, newAtMS)
+						t.Fatalf("InvNoDroppedWork violated on iter %d item %d: committed reschedule dropped! got AtMS=%d want %d", iter, idx, got.AtMS, newAtMS)
 					}
 				}
 				h.close()
@@ -1273,9 +1275,9 @@ func TestQueueWorkConservationConform(t *testing.T) {
 	})
 
 	// ========================================================================
-	// P0 #4 (Red-First): PauseScope MUST forbid ClaimBatch (0 items returned)!
+	// ClaimBatch returns no items for a pointer under a paused scope.
 	// ========================================================================
-	t.Run("p0_4_pause_scope_forbids_claim_batch", func(t *testing.T) {
+	t.Run("pause_scope_forbids_claim_batch", func(t *testing.T) {
 		h := newWCReplicaHarness(t, 8504, 0)
 		defer h.close()
 
@@ -1305,16 +1307,15 @@ func TestQueueWorkConservationConform(t *testing.T) {
 			t.Fatalf("ClaimBatch: %v", err)
 		}
 		if len(resp.Items) != 0 {
-			t.Fatalf("P0 #4 InvPausedScopeNeverClaimed violated: ClaimBatch returned %d item(s) under paused L4 scope!", len(resp.Items))
+			t.Fatalf("InvPausedScopeNeverClaimed violated: ClaimBatch returned %d item(s) under paused L4 scope!", len(resp.Items))
 		}
 	})
 
 	// ========================================================================
-	// P0 #5 (Red-First): ReplacePayload under tight MaxHotDRAMBytes MUST NEVER
-	// clobber a live item's ArenaHandle with InvalidArenaHandle or break commit
-	// drain!
+	// ReplacePayload with a full arena (small MaxHotDRAMBytes) does not write
+	// InvalidArenaHandle into a live item and does not stop the commit drain.
 	// ========================================================================
-	t.Run("p0_5_replace_payload_tight_arena_preserves_live_handle", func(t *testing.T) {
+	t.Run("replace_payload_tight_arena_preserves_live_handle", func(t *testing.T) {
 		// MaxHotDRAMBytes = 4 KiB = exactly ONE Class-0 chunk!
 		const oneChunkBytes = 4 << 10
 		h := newWCReplicaHarness(t, 8605, oneChunkBytes)
@@ -1404,7 +1405,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		thiefWG.Wait()
 
 		if replaceErr != nil {
-			t.Fatalf("P0 #5 tight-arena Requeue(ReplacePayload) failed: %v (lastApplyErr=%v)", replaceErr, h.leader.LastApplyError())
+			t.Fatalf("tight-arena Requeue(ReplacePayload) failed: %v (lastApplyErr=%v)", replaceErr, h.leader.LastApplyError())
 		}
 
 		// Also verify oversized ReplacePayload (> maxBytes) fails with ErrArenaFull
@@ -1431,7 +1432,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		}
 		gotInProg, gErr := h.leader.GetItem(ctx, it2.hash)
 		if gErr != nil || !gotInProg.InProgress || string(gotInProg.Payload) != "replaced-payload-0499" {
-			t.Fatalf("P0 #5 InvLiveArenaHandleValid violated after ErrArenaFull: item=%+v err=%v", gotInProg, gErr)
+			t.Fatalf("InvLiveArenaHandleValid violated after ErrArenaFull: item=%+v err=%v", gotInProg, gErr)
 		}
 		// Return item 2 cleanly to HeadWindow.
 		if err := h.leader.Requeue(ctx, RequeueReq{
@@ -1458,18 +1459,18 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		stripe.mu.Unlock()
 
 		if !foundHot {
-			t.Fatalf("P0 #5: live item 2 disappeared from HeadWindow (replaceErr=%v)", replaceErr)
+			t.Fatalf("live item 2 disappeared from HeadWindow (replaceErr=%v)", replaceErr)
 		}
 		if liveHandle == InvalidArenaHandle {
-			t.Fatalf("P0 #5 InvLiveArenaHandleValid violated: ReplacePayload wrote InvalidArenaHandle into live HeadWindow entry! (replaceErr=%v, lastApplyErr=%v)",
+			t.Fatalf("InvLiveArenaHandleValid violated: ReplacePayload wrote InvalidArenaHandle into live HeadWindow entry! (replaceErr=%v, lastApplyErr=%v)",
 				replaceErr, h.leader.LastApplyError())
 		}
 		if _, err := h.leader.GetItem(ctx, it2.hash); err != nil {
-			t.Fatalf("P0 #5 InvLiveArenaHandleValid violated: live item 2 payload unreadable via GetItem: %v (replaceErr=%v, lastApplyErr=%v)",
+			t.Fatalf("InvLiveArenaHandleValid violated: live item 2 payload unreadable via GetItem: %v (replaceErr=%v, lastApplyErr=%v)",
 				err, replaceErr, h.leader.LastApplyError())
 		}
 		if applyErr := h.leader.LastApplyError(); applyErr != nil {
-			t.Fatalf("P0 #5 commit drain poisoned: LastApplyError=%v (replaceErr=%v)", applyErr, replaceErr)
+			t.Fatalf("commit drain poisoned: LastApplyError=%v (replaceErr=%v)", applyErr, replaceErr)
 		}
 	})
 }

@@ -375,11 +375,11 @@ func (h *qsHarness) observe(action string) {
 	st.mu.Lock()
 	ps := st.ptrs[h.ptr]
 	var (
-		seq           = h.sequential
-		parked        bool
-		parkedUntil   int
-		pointerReady  bool
-		provHoldCount int
+		seq            = h.sequential
+		parked         bool
+		parkedUntil    int
+		pointerReady   bool
+		provLeaseCount int
 	)
 	headByHash := make(map[ItemKey]hotEntry)
 	if ps != nil {
@@ -391,7 +391,7 @@ func (h *qsHarness) observe(action string) {
 		if minAt, hasMin := ps.minHotOrColdAtMS(); ps.isReady && hasMin && minAt <= nowMS {
 			pointerReady = true
 		}
-		provHoldCount = int(ps.provisionalCount)
+		provLeaseCount = int(ps.provisionalCount)
 		ps.hw.ForEach(func(e hotEntry) bool {
 			headByHash[e.ItemIDHash] = e
 			return true
@@ -568,7 +568,7 @@ func (h *qsHarness) observe(action string) {
 			"claimedWhilePaused":      h.claimedWhilePaused,
 			"seenRing":                seenRingIDs,
 			"dupEnqSucceeded":         h.dupEnqSucceeded,
-			"provHoldCount":           provHoldCount,
+			"provLeaseCount":          provLeaseCount,
 			"activePointerListed":     activePointerListed,
 		},
 	})
@@ -1344,8 +1344,8 @@ func TestQueueSemanticsConform(t *testing.T) {
 		})
 	})
 
-	// Scenario 5 (P0 #4 Red-First): PauseScope MUST forbid ClaimBatch on any
-	// pointer under the paused scope (InvPausedScopeNeverClaimed).
+	// scenario 5 checks that ClaimBatch claims no item on a pointer under a
+	// paused scope (InvPausedScopeNeverClaimed).
 	t.Run("scope_pause_blocks_claim_batch", func(t *testing.T) {
 		h := newQSHarness(t, 7001, false)
 		defer h.close()
@@ -1374,7 +1374,7 @@ func TestQueueSemanticsConform(t *testing.T) {
 		if len(resp.Items) != 0 {
 			h.claimedWhilePaused = true
 			h.observe("")
-			t.Fatalf("P0 #4 InvPausedScopeNeverClaimed violated: ClaimBatch claimed %d item(s) while L4 scope is paused!", len(resp.Items))
+			t.Fatalf("InvPausedScopeNeverClaimed violated: ClaimBatch claimed %d item(s) while L4 scope is paused!", len(resp.Items))
 		}
 
 		// Once unpaused, ClaimBatch must succeed cleanly and conform to QueueSemantics.tla.
