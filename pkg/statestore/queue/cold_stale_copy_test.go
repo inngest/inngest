@@ -7,16 +7,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
 // These tests cover a cold item that a mutate moves out of its block and that
-// later spills again.  The old copy stays in the block.  PopFIFO and
-// AdvanceWheel must skip it without a LiveItems decrement, because the mutate
-// already decremented the block.  A second decrement frees the block while
-// another item in it is unread, and that item is lost.
+// later spills again. The old copy stays in the block as a superseded copy.
+// PopFIFO and AdvanceWheel must skip it cleanly and manage BlockMeta.LiveItems
+// without ever freeing the block while another live item in it is unread.
 
 func openStaleCopyShard(t *testing.T, kHot int, promoteBytes, stagingBytes int64) (*Shard, *Table, *sim.SimClock, *coldqueue.ODirectFIFOWheelStore) {
 	t.Helper()
@@ -153,9 +154,9 @@ func TestColdStaleCopy_DedicatedBlockKeepsBlockmatesAfterRescheduleAndRespill(t 
 		}
 	}
 	const victim = 40
-	ref, ok := staleCopyRef(tbl, ids[victim])
-	if !ok || ref.StateFlags&jobFlagHasColdLoc == 0 || ref.ColdBlkType != coldqueue.BlockTypeFIFODedicated {
-		t.Fatalf("victim is not in a dedicated cold block: ok=%v flags=%08b type=%#x", ok, ref.StateFlags, ref.ColdBlkType)
+	ent, ok := coldCopyEntryOf(tbl, ids[victim])
+	if !ok || !ent.ColdLoc.Valid || ent.ColdLoc.BlockType != coldqueue.BlockTypeFIFODedicated {
+		t.Fatalf("victim is not in a dedicated cold block: ok=%v loc=%+v", ok, ent.ColdLoc)
 	}
 
 	clk.Advance(2 * time.Second)
@@ -170,8 +171,8 @@ func TestColdStaleCopy_DedicatedBlockKeepsBlockmatesAfterRescheduleAndRespill(t 
 	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
 		t.Fatalf("FlushAndCheckpoint: %v", err)
 	}
-	if ref, _ := staleCopyRef(tbl, ids[victim]); ref.StateFlags&jobFlagInCold == 0 {
-		t.Fatalf("victim did not spill again: flags=%08b", ref.StateFlags)
+	if _, ok := coldCopyEntryOf(tbl, ids[victim]); !ok {
+		t.Fatalf("victim did not spill again into cold")
 	}
 
 	got := map[string]int{}
@@ -250,10 +251,10 @@ func TestColdStaleCopy_SharedSlabKeepsOtherPointerItems(t *testing.T) {
 	}
 
 	victim := -1
-	var vref JobRef
+	var vent ColdIndexEntry
 	for i, id := range idsA {
-		if r, ok := staleCopyRef(tbl, id); ok && r.StateFlags&jobFlagHasColdLoc != 0 && r.ColdBlkType == coldqueue.BlockTypeFIFOSharedSlab {
-			victim, vref = i, r
+		if e, ok := coldCopyEntryOf(tbl, id); ok && e.ColdLoc.Valid && e.ColdLoc.BlockType == coldqueue.BlockTypeFIFOSharedSlab {
+			victim, vent = i, e
 			break
 		}
 	}
@@ -278,7 +279,7 @@ func TestColdStaleCopy_SharedSlabKeepsOtherPointerItems(t *testing.T) {
 
 	var inSlab []int
 	for i, id := range idsB {
-		if r, ok := staleCopyRef(tbl, id); ok && r.StateFlags&jobFlagHasColdLoc != 0 && r.ColdBlockID == vref.ColdBlockID && r.ColdBlockEpoch == vref.ColdBlockEpoch {
+		if e, ok := coldCopyEntryOf(tbl, id); ok && e.ColdLoc.Valid && e.ColdLoc.BlockID == vent.ColdLoc.BlockID && e.ColdLoc.BlockEpoch == vent.ColdLoc.BlockEpoch {
 			inSlab = append(inSlab, i)
 		}
 	}
@@ -333,11 +334,11 @@ func TestColdStaleCopy_WheelResetAttemptKeepsBlockmate(t *testing.T) {
 	if _, _, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN); err != nil {
 		t.Fatalf("SpillAndCheckpoint: %v", err)
 	}
-	xr, _ := staleCopyRef(tbl, x)
-	yr, _ := staleCopyRef(tbl, y)
-	if xr.StateFlags&jobFlagHasColdLoc == 0 || yr.StateFlags&jobFlagHasColdLoc == 0 || xr.ColdBlockID != yr.ColdBlockID {
-		t.Fatalf("X and Y are not in one wheel block: X flags=%08b blk=%d, Y flags=%08b blk=%d",
-			xr.StateFlags, xr.ColdBlockID, yr.StateFlags, yr.ColdBlockID)
+	xe, xok := coldCopyEntryOf(tbl, x)
+	ye, yok := coldCopyEntryOf(tbl, y)
+	if !xok || !yok || !xe.ColdLoc.Valid || !ye.ColdLoc.Valid || xe.ColdLoc.BlockID != ye.ColdLoc.BlockID {
+		t.Fatalf("X and Y are not in one wheel block: X ok=%v loc=%+v, Y ok=%v loc=%+v",
+			xok, xe.ColdLoc, yok, ye.ColdLoc)
 	}
 
 	if err := tbl.MutateItemByID(ctx, MutateItemByIDReq{
@@ -350,8 +351,8 @@ func TestColdStaleCopy_WheelResetAttemptKeepsBlockmate(t *testing.T) {
 	if _, _, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN); err != nil {
 		t.Fatalf("SpillAndCheckpoint: %v", err)
 	}
-	if xr, _ = staleCopyRef(tbl, x); xr.StateFlags&jobFlagInCold == 0 || xr.ColdBlockID == yr.ColdBlockID {
-		t.Fatalf("X did not spill to a new block: flags=%08b blk=%d", xr.StateFlags, xr.ColdBlockID)
+	if xe, xok = coldCopyEntryOf(tbl, x); !xok || !xe.ColdLoc.Valid || xe.ColdLoc.BlockID == ye.ColdLoc.BlockID {
+		t.Fatalf("X did not spill to a new block: ok=%v loc=%+v", xok, xe.ColdLoc)
 	}
 
 	got := map[string]int{}
@@ -386,13 +387,13 @@ func TestColdStaleCopy_WheelSlabKeepsLaterBucketItems(t *testing.T) {
 		t.Fatalf("FlushAndCheckpoint: %v", err)
 	}
 	const victim = 5
-	vref, _ := staleCopyRef(tbl, idsP[victim])
-	if vref.StateFlags&jobFlagHasColdLoc == 0 || vref.ColdBlkType != coldqueue.BlockTypeFIFOSharedSlab {
-		t.Fatalf("victim is not in a shared slab: flags=%08b type=%#x", vref.StateFlags, vref.ColdBlkType)
+	vent, vok := coldCopyEntryOf(tbl, idsP[victim])
+	if !vok || !vent.ColdLoc.Valid || vent.ColdLoc.BlockType != coldqueue.BlockTypeFIFOSharedSlab {
+		t.Fatalf("victim is not in a shared slab: ok=%v loc=%+v", vok, vent.ColdLoc)
 	}
 	var inSlab []int
 	for i, id := range idsQ {
-		if r, ok := staleCopyRef(tbl, id); ok && r.StateFlags&jobFlagHasColdLoc != 0 && r.ColdBlockID == vref.ColdBlockID && r.ColdBlockEpoch == vref.ColdBlockEpoch {
+		if e, ok := coldCopyEntryOf(tbl, id); ok && e.ColdLoc.Valid && e.ColdLoc.BlockID == vent.ColdLoc.BlockID && e.ColdLoc.BlockEpoch == vent.ColdLoc.BlockEpoch {
 			inSlab = append(inSlab, i)
 		}
 	}
@@ -436,38 +437,119 @@ func TestColdStaleCopy_WheelSlabKeepsLaterBucketItems(t *testing.T) {
 	}
 }
 
-// The leader mutates X while X is hot.  After a crash, the restore from the
-// checkpoint puts X back in its cold block, so replay applies the mutate as a
-// cold mutate and decrements the block.  X then spills again.  Draining the
-// pointer must still return every item in the old block.
+// The leader mutates X while X is hot. After a crash, the restore from the
+// checkpoint puts X back in its cold block (backed by a durable PebbleColdIndex),
+// so replay applies the mutate as a cold mutate and supersedes the old copy. X
+// then spills again. Draining the pointer must still return every item in the
+// old block.
 func TestColdStaleCopy_CrashReplayOfHotMutateKeepsBlockmates(t *testing.T) {
 	ctx := context.Background()
-	env := openRealEnv(t, 7301, nil, func(o *ShardOptions) {
-		o.MaxKHot = 2
-		o.MinKHot = 2
-	})
-	tbl := env.sh.Table()
+	clk := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(7301*19 + 3))
+	coldFS := sim.NewSimFS(sim.NewRand(7301*37 + 5))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	coldIdxFS := vfs.NewMem()
+	coldIdxCache := pebble.NewCache(2 << 20)
+	defer coldIdxCache.Unref()
+
+	var (
+		w       *wal.WAL
+		cq      *coldqueue.ODirectFIFOWheelStore
+		coldIdx *PebbleColdIndex
+		sh      *Shard
+	)
+	openStack := func() {
+		t.Helper()
+		var err error
+		w, err = wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		cq, err = coldqueue.Open(coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+		})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		coldIdx, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/coldidx",
+			FS:            coldIdxFS,
+			Cache:         coldIdxCache,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			_ = cq.Close()
+			_ = w.Close()
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+		sh, err = OpenShard(ctx, ShardOptions{
+			ShardID:                 11,
+			VShard:                  11,
+			WAL:                     w,
+			Cold:                    cq,
+			ColdIndex:               coldIdx,
+			Clock:                   clk,
+			MaxKHot:                 2,
+			MinKHot:                 2,
+			L0SlotMaxBytes:          1024,
+			DefaultProvisionalTTLMS: 1000,
+			DefaultLeaseTTLMS:       5000,
+			PoisonOnFree:            true,
+			AutoPersist:             true,
+		})
+		if err != nil {
+			_ = coldIdx.Close()
+			_ = cq.Close()
+			_ = w.Close()
+			t.Fatalf("OpenShard: %v", err)
+		}
+	}
+	openStack()
+	defer func() {
+		if sh != nil {
+			_ = sh.Close()
+		}
+		if coldIdx != nil {
+			_ = coldIdx.Close()
+		}
+		if cq != nil {
+			_ = cq.Close()
+		}
+		if w != nil {
+			_ = w.Close()
+		}
+	}()
+
+	tbl := sh.Table()
 	ptr := makeScopedPtr(3, 4, 5, 6, 1, 41)
-	base := env.clk.NowMS()
+	base := clk.NowMS()
 	payload := bytes.Repeat([]byte("p"), 4096)
 	const n = 60
 	ids := make([]ItemKey, 0, n)
 	for i := 0; i < n; i++ {
 		ids = append(ids, staleCopyEnqueue(t, tbl, ptr, fmt.Sprintf("item%03d", i), 1, base+int64(i)*10, 0, payload)...)
-		if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+		if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
 			t.Fatalf("FlushAndCheckpoint: %v", err)
 		}
 	}
 	coldAtCheckpoint := map[ItemKey]bool{}
 	for _, id := range ids {
-		if r, ok := staleCopyRef(tbl, id); ok && r.StateFlags&jobFlagInCold != 0 && r.StateFlags&jobFlagHasColdLoc != 0 {
+		if e, ok := coldCopyEntryOf(tbl, id); ok && e.ColdLoc.Valid {
 			coldAtCheckpoint[id] = true
 		}
+	}
+	if len(coldAtCheckpoint) == 0 {
+		t.Fatalf("expected hinted cold items at checkpoint")
 	}
 
 	// Claim and ack items one at a time until a claim refills a hinted item
 	// from its cold block into the head window.
-	env.clk.Advance(2 * time.Second)
+	clk.Advance(2 * time.Second)
 	got := map[string]int{}
 	victim := -1
 	for iter := 0; iter < n && victim < 0; iter++ {
@@ -509,20 +591,31 @@ func TestColdStaleCopy_CrashReplayOfHotMutateKeepsBlockmates(t *testing.T) {
 		t.Fatalf("MutateItemByID: %v", err)
 	}
 
-	env.crashAndReopen(ctx)
-	tbl = env.sh.Table()
-	if r, ok := staleCopyRef(tbl, ids[victim]); !ok || r.StateFlags&jobFlagInCold != 0 {
-		t.Fatalf("victim is still cold after replay: ok=%v flags=%08b", ok, r.StateFlags)
+	// Simulate abrupt power loss on WAL and coldqueue, close Pebble handle to
+	// release LOCK on memFS, and reopen from durable state.
+	walFS.Crash(sim.PowerLossDropAll)
+	coldFS.Crash(sim.PowerLossDropAll)
+	_ = tbl.Close()
+	_ = coldIdx.Close()
+	sh, tbl, cq, w, coldIdx = nil, nil, nil, nil, nil
+
+	openStack()
+	tbl = sh.Table()
+	if r, ok := staleCopyRef(tbl, ids[victim]); !ok || r.StateFlags&jobFlagInHot == 0 {
+		t.Fatalf("victim is not hot after replay: ok=%v flags=%08b", ok, r.StateFlags)
+	}
+	if _, inCold := coldCopyEntryOf(tbl, ids[victim]); inCold {
+		t.Fatalf("victim is still reported cold after replay")
 	}
 	// Fill the head window with items due before the victim so the next
 	// checkpoint spills the victim again.
 	const extra = 3
 	staleCopyEnqueue(t, tbl, ptr, "extra", extra, base+1000, 10, payload)
-	if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
 		t.Fatalf("FlushAndCheckpoint: %v", err)
 	}
-	if r, _ := staleCopyRef(tbl, ids[victim]); r.StateFlags&jobFlagInCold == 0 {
-		t.Fatalf("victim did not spill again: flags=%08b", r.StateFlags)
+	if _, ok := coldCopyEntryOf(tbl, ids[victim]); !ok {
+		t.Fatalf("victim did not spill again into cold")
 	}
 
 	staleCopyDrain(t, tbl, ptr, got)
@@ -536,14 +629,14 @@ func TestColdStaleCopy_CrashReplayOfHotMutateKeepsBlockmates(t *testing.T) {
 }
 
 // A FIFO item and a far-future wheel item share one 0x11 shared block. When
-// PromoteDue cascades the wheel item to L0 (still future, not yet due), its
-// tracker location hint must move off the shared block so (a) LiveItems never
-// drops below tracker refs naming the block and (b) canceling the cascaded
-// wheel item later does not double-decrement and free the shared block out from
-// under the unread FIFO item.
+// PromoteDue cascades the wheel item to L0 (still future, not yet due), the
+// shared block must retain its live FIFO slot, and canceling the cascaded
+// wheel item later must not free the shared block out from under the unread
+// FIFO item. Once the FIFO drains and the canceled cascaded wheel item is
+// swept, all counts and blocks converge to 0.
 func TestColdStaleCopy_WheelCascadeUpdatesLocHintAndKeepsSharedBlockmate(t *testing.T) {
 	ctx := context.Background()
-	sh, tbl, clk, _ := openStaleCopyShard(t, 2, 64<<10, 256<<10)
+	sh, tbl, clk, cq := openStaleCopyShard(t, 2, 64<<10, 256<<10)
 	ptrFIFO := makeScopedPtr(3, 4, 5, 6, 1, 77)
 	ptrWheel := makeScopedPtr(3, 4, 5, 6, 1, 78)
 	base := clk.NowMS()
@@ -560,19 +653,15 @@ func TestColdStaleCopy_WheelCascadeUpdatesLocHintAndKeepsSharedBlockmate(t *test
 		t.Fatalf("FlushAndCheckpoint: %v", err)
 	}
 
-	fRef, ok := staleCopyRef(tbl, fifoIDs[2])
-	if !ok || fRef.StateFlags&jobFlagHasColdLoc == 0 || fRef.ColdBlkType != coldqueue.BlockTypeFIFOSharedSlab {
-		t.Fatalf("cold FIFO item missing 0x11 hint: ok=%v flags=%08b type=%#x", ok, fRef.StateFlags, fRef.ColdBlkType)
+	if _, ok := coldCopyEntryOf(tbl, fifoIDs[2]); !ok {
+		t.Fatalf("cold FIFO item missing from ColdIndex")
 	}
-	wRef, ok := staleCopyRef(tbl, wheelID)
-	if !ok || wRef.StateFlags&jobFlagHasColdLoc == 0 || wRef.ColdBlkType != coldqueue.BlockTypeFIFOSharedSlab {
-		t.Fatalf("cold wheel item missing 0x11 hint: ok=%v flags=%08b type=%#x", ok, wRef.StateFlags, wRef.ColdBlkType)
+	if _, ok := coldCopyEntryOf(tbl, wheelID); !ok {
+		t.Fatalf("cold wheel item missing from ColdIndex")
 	}
-	if fRef.ColdBlockID != wRef.ColdBlockID || fRef.ColdBlockEpoch != wRef.ColdBlockEpoch {
-		t.Fatalf("FIFO (%d/%d) and wheel (%d/%d) did not share a 0x11 block",
-			fRef.ColdBlockID, fRef.ColdBlockEpoch, wRef.ColdBlockID, wRef.ColdBlockEpoch)
+	if cs := cq.Stats(); cs.SharedSlabBlocks != 1 || cs.LiveSlots != 2 || cs.LiveItems != 2 {
+		t.Fatalf("expected FIFO and wheel items to share 1 0x11 block with 2 slots/items, got %+v", cs)
 	}
-	sharedBlkID, sharedBlkEpoch := fRef.ColdBlockID, fRef.ColdBlockEpoch
 
 	// Advance into the L1 bucket containing W while keeping W > 5s in the future
 	// so AdvanceWheel cascades W from the shared 0x11 block into L0 without
@@ -584,15 +673,18 @@ func TestColdStaleCopy_WheelCascadeUpdatesLocHintAndKeepsSharedBlockmate(t *test
 	if _, err := checkColdCopies(ctx, tbl); err != nil {
 		t.Fatalf("post-cascade checkColdCopies: %v", err)
 	}
-	wAfter, ok := staleCopyRef(tbl, wheelID)
-	if !ok || wAfter.StateFlags&jobFlagInCold == 0 {
-		t.Fatalf("W is no longer cold after cascade: ok=%v flags=%08b", ok, wAfter.StateFlags)
+	if _, ok := coldCopyEntryOf(tbl, wheelID); !ok {
+		t.Fatalf("W is no longer cold after cascade")
 	}
-	if wAfter.StateFlags&jobFlagHasColdLoc != 0 && wAfter.ColdBlockID == sharedBlkID && wAfter.ColdBlockEpoch == sharedBlkEpoch {
-		t.Fatalf("W still names old shared block %d/%d after wheel cascade", sharedBlkID, sharedBlkEpoch)
+	if gi, err := tbl.GetItem(ctx, wheelID); err != nil || gi.Location != ItemLocCold {
+		t.Fatalf("GetItem(W) after cascade: err=%v loc=%v, want cold", err, gi.Location)
+	}
+	if cs := cq.Stats(); cs.SharedSlabBlocks != 1 || cs.LiveSlots != 1 {
+		t.Fatalf("expected shared 0x11 block to stay live with 1 FIFO slot after cascade, got %+v", cs)
 	}
 
-	// Cancel W after cascade: must not double-decrement or free sharedBlkID.
+	// Cancel W after cascade: must not free the shared 0x11 block out from
+	// under the unread FIFO item.
 	if err := tbl.CancelItem(ctx, CancelItemReq{
 		Pointer:    ptrWheel,
 		ItemIDHash: wheelID,
@@ -603,11 +695,27 @@ func TestColdStaleCopy_WheelCascadeUpdatesLocHintAndKeepsSharedBlockmate(t *test
 	if _, err := checkColdCopies(ctx, tbl); err != nil {
 		t.Fatalf("post-cancel checkColdCopies: %v", err)
 	}
+	if cs := cq.Stats(); cs.SharedSlabBlocks != 1 || cs.LiveSlots != 1 {
+		t.Fatalf("shared 0x11 block was disturbed by CancelItem(W): %+v", cs)
+	}
 
 	got := map[string]int{}
 	staleCopyDrain(t, tbl, ptrFIFO, got)
 	staleCopyExpect(t, got, "F", 3, nil)
+
+	// Advance past W's due time and sweep the canceled cascaded wheel item so
+	// coldCount, backlogSize, and ColdQueueStore all converge to 0.
+	clk.Advance(20 * time.Second)
+	if _, err := tbl.PromoteDue(ctx, clk.NowMS()); err != nil {
+		t.Fatalf("post-drain PromoteDue: %v", err)
+	}
+	if _, err := sh.MaintainCold(ctx, clk.NowMS(), 0); err != nil {
+		t.Fatalf("post-drain MaintainCold: %v", err)
+	}
 	if st := tbl.Stats(); st.BacklogSize != 0 || st.ColdItemCount != 0 {
 		t.Fatalf("items left after drain: %+v", st)
+	}
+	if cs := cq.Stats(); cs.LiveItems != 0 || cs.SharedSlabBlocks != 0 || cs.AllocatedStagingSlabs != 0 {
+		t.Fatalf("cold store not quiescent after drain: %+v", cs)
 	}
 }

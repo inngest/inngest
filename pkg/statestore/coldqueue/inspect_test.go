@@ -450,24 +450,24 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			t.Fatalf("AppendFIFO evictor: %v", err)
 		}
 
-		// Cancel 19 of 20 items (<10% live) so DefragStep compacts the single survivor (items[19])
+		// Cancel 19 of 20 items so DefragStepItems compacts the single survivor (items[19])
 		// into a new block and retires origBlockID.
 		canceled := make(map[ItemKey]bool)
 		for i := 0; i < 19; i++ {
 			canceled[items[i].ItemIDHash] = true
 		}
-		if freed := s.DecrementBlockLiveItems(origBlockID, origEpoch, 19); freed {
-			t.Fatalf("expected 1 surviving item, block should not free yet")
-		}
 
-		reclaimed, err := s.DefragStep(ctx, now+1000, func(_ [16]byte, h ItemKey, _ uint64) bool {
-			return canceled[h]
+		ds, err := s.DefragStepItems(ctx, DefragOptions{
+			NowMS:      now + 1000,
+			MaxDeadLSN: math.MaxUint64,
+		}, func(it *ColdItem) bool {
+			return canceled[it.ItemIDHash]
 		})
 		if err != nil {
-			t.Fatalf("DefragStep: %v", err)
+			t.Fatalf("DefragStepItems: %v", err)
 		}
-		if reclaimed != 1 {
-			t.Fatalf("reclaimed=%d, want 1", reclaimed)
+		if ds.BlocksReclaimed != 1 {
+			t.Fatalf("reclaimed=%d, want 1", ds.BlocksReclaimed)
 		}
 
 		// Write checkpoint so deferred physical recycle frees origBlockID (bumping its BlockEpoch).
@@ -1713,14 +1713,13 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		now := clk.NowMS()
 		const ptr PointerHash = 940
 
-		// Create a sealed 0x10 block with 20 items; cancel 19 so DefragStep compacts
+		// Create a sealed 0x10 block with 20 items; cancel 19 so DefragStepItems compacts
 		// survivor items[19] into a new block preserving exact SeqNum.
 		var items []ColdItem
 		for i := 0; i < 20; i++ {
 			items = append(items, makeTestItem(uint64(i+1), ptr, now+int64(i+1), now, uint64(i+1), 70*1024))
 		}
-		hints, err := s.AppendFIFO(1, ptr, LaneNormal, false, items)
-		if err != nil {
+		if _, err := s.AppendFIFO(1, ptr, LaneNormal, false, items); err != nil {
 			t.Fatalf("AppendFIFO: %v", err)
 		}
 		// Seal ptr's 0x10 block via evictor.
@@ -1728,7 +1727,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 			t.Fatalf("AppendFIFO evictor: %v", err)
 		}
 
-		// Capture pre-defrag segRefLocator (simulating Step 1 snapshot before DefragStep runs).
+		// Capture pre-defrag segRefLocator (simulating Step 1 snapshot before DefragStepItems runs).
 		s.mu.Lock()
 		st := s.fifos[ptrLaneKey{vshard: 1, ptr: ptr, lane: LaneNormal}]
 		if st == nil || len(st.segs) != 1 {
@@ -1742,13 +1741,15 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		for i := 0; i < 19; i++ {
 			canceled[items[i].ItemIDHash] = true
 		}
-		s.DecrementBlockLiveItems(hints[0].BlockID, hints[0].BlockEpoch, 19)
 
-		reclaimed, err := s.DefragStep(ctx, now+1000, func(_ [16]byte, h ItemKey, _ uint64) bool {
-			return canceled[h]
+		ds, err := s.DefragStepItems(ctx, DefragOptions{
+			NowMS:      now + 1000,
+			MaxDeadLSN: math.MaxUint64,
+		}, func(it *ColdItem) bool {
+			return canceled[it.ItemIDHash]
 		})
-		if err != nil || reclaimed != 1 {
-			t.Fatalf("DefragStep: reclaimed=%d err=%v, want 1, nil", reclaimed, err)
+		if err != nil || ds.BlocksReclaimed != 1 {
+			t.Fatalf("DefragStepItems: reclaimed=%d err=%v, want 1, nil", ds.BlocksReclaimed, err)
 		}
 
 		// Old physical location is retired (!matched on direct readPinnedSegment).
@@ -1810,10 +1811,9 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 			if _, err := s.AppendFIFO(1, PointerHash(960+segIdx), LaneNormal, false, []ColdItem{ev}); err != nil {
 				t.Fatalf("AppendFIFO evictor %d: %v", segIdx, err)
 			}
-			s.DecrementBlockLiveItems(hints[0].BlockID, hints[0].BlockEpoch, 19)
 		}
 
-		isCanceledTB := func(_ [16]byte, h ItemKey, _ uint64) bool { return canceled[h] }
+		isDead := func(it *ColdItem) bool { return canceled[it.ItemIDHash] }
 		isCanceledItem := func(it ColdItem) bool { return canceled[it.ItemIDHash] }
 
 		var stop atomic.Bool
@@ -1884,13 +1884,17 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		// reader's ReadPins drop is still compacted even when DefragStep returns
 		// freed=false for that cycle).
 		for attempt := 0; attempt < 200 && !allCompacted(); attempt++ {
-			n, err := s.DefragStep(ctx, now+10_000, isCanceledTB)
+			ds, err := s.DefragStepItems(ctx, DefragOptions{
+				NowMS:          now + 10_000,
+				MaxDeadLSN:     math.MaxUint64,
+				MaxScrubBlocks: numSegs * 4,
+			}, isDead)
 			if err != nil {
 				stop.Store(true)
 				wg.Wait()
-				t.Fatalf("DefragStep: %v", err)
+				t.Fatalf("DefragStepItems: %v", err)
 			}
-			if n == 0 && !allCompacted() {
+			if ds.BlocksReclaimed == 0 && !allCompacted() {
 				time.Sleep(time.Millisecond)
 			}
 		}

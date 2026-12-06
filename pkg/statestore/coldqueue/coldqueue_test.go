@@ -28,17 +28,6 @@ func makeGroupID(tsMS int64, salt uint64) [16]byte {
 	return g
 }
 
-// asItemCheck adapts a TombstoneCheck to the ItemTombstoneCheck that PopFIFO
-// and AdvanceWheel take.
-func asItemCheck(c TombstoneCheck) ItemTombstoneCheck {
-	if c == nil {
-		return nil
-	}
-	return func(it *ColdItem) bool {
-		return c(it.GroupID, it.ItemIDHash, it.EnqueueLSN)
-	}
-}
-
 func makeTestItem(id uint64, ptr PointerHash, atMS int64, groupTSMS int64, lsn uint64, payloadSize int) ColdItem {
 	payload := make([]byte, payloadSize)
 	for i := range payload {
@@ -336,7 +325,7 @@ func TestParkedPointerSegregationAndLanes(t *testing.T) {
 	assertQuiescentConservation(t, s, 0)
 }
 
-func TestDropPointerFIFO_BulkCancelGroupTS_AndDecrementLiveItems(t *testing.T) {
+func TestDropPointerFIFO_BulkCancelGroupTS_AndSkipDrainLiveItems(t *testing.T) {
 	s, fs, clk := openTestStore(t, 4, func(o *Options) {
 		o.PromoteThresholdBytes = 64 << 10
 	})
@@ -389,7 +378,7 @@ func TestDropPointerFIFO_BulkCancelGroupTS_AndDecrementLiveItems(t *testing.T) {
 	}
 	assertQuiescentConservation(t, s, 0)
 
-	// 3. Test DecrementBlockLiveItems O(1) whole-block free without reading disk.
+	// 3. Test PopFIFO skipping all dead items decrements LiveItems to 0 and frees all blocks.
 	var bigBatch []ColdItem
 	for i := 0; i < 60; i++ {
 		bigBatch = append(bigBatch, makeTestItem(uint64(i+500), 200, now, now, uint64(i+500), 2048))
@@ -398,43 +387,32 @@ func TestDropPointerFIFO_BulkCancelGroupTS_AndDecrementLiveItems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendFIFO ptr 200: %v", err)
 	}
+	for _, h := range hints {
+		if h.Valid && h.BlockEpoch == 0 {
+			t.Fatalf("expected non-zero BlockEpoch on valid ColdLocHint: %+v", h)
+		}
+	}
 	if err := s.FlushUpTo(ctx, 1, math.MaxUint64); err != nil {
 		t.Fatalf("FlushUpTo ptr 200: %v", err)
 	}
-	// Group hints by BlockID and track each live block's current epoch.
-	counts := make(map[uint32]int32)
-	epochs := make(map[uint32]uint64)
-	for _, h := range hints {
-		if h.Valid {
-			if h.BlockEpoch == 0 {
-				t.Fatalf("expected non-zero BlockEpoch on valid ColdLocHint: %+v", h)
-			}
-			counts[h.BlockID]++
-			epochs[h.BlockID] = h.BlockEpoch
-		}
+	if st := s.Stats(); st.LiveItems != int64(len(bigBatch)) {
+		t.Fatalf("LiveItems=%d before skip-drain, want %d", st.LiveItems, len(bigBatch))
 	}
-	// Also include any flushed 0x11 block from the tail slab.
-	s.mu.Lock()
-	for id, m := range s.blocks {
-		if m.State == BlockStateActive || m.State == BlockStateSealed {
-			counts[id] = m.LiveItems
-			epochs[id] = m.BlockEpoch
-		}
-	}
-	s.mu.Unlock()
 
-	readsBefore = fs.Stats().BytesRead
-	freedCount := 0
-	for bid, cnt := range counts {
-		if s.DecrementBlockLiveItems(bid, epochs[bid], cnt) {
-			freedCount++
+	var dst []ColdItem
+	totalSkipped := 0
+	for {
+		ps, err := s.PopFIFO(ctx, 1, 200, LaneNormal, 100, 0, func(*ColdItem) bool { return true }, &dst)
+		if err != nil {
+			t.Fatalf("PopFIFO skip all: %v", err)
+		}
+		totalSkipped += ps.ItemsSkipped
+		if ps.ColdEmpty {
+			break
 		}
 	}
-	if fs.Stats().BytesRead != readsBefore {
-		t.Fatalf("DecrementBlockLiveItems must do 0 disk reads")
-	}
-	if freedCount != len(counts) {
-		t.Fatalf("freedCount=%d, want %d", freedCount, len(counts))
+	if len(dst) != 0 || totalSkipped != len(bigBatch) {
+		t.Fatalf("got popped=%d skipped=%d, want 0 and %d", len(dst), totalSkipped, len(bigBatch))
 	}
 	assertQuiescentConservation(t, s, 0)
 }
@@ -713,12 +691,10 @@ func TestDefragSharedAndSparseDedicatedBlocks(t *testing.T) {
 
 	// Find a sealed 0x10 block and mark 95% of its items canceled!
 	var targetBlock uint32
-	var targetEpoch uint64
 	s.mu.Lock()
 	for id, m := range s.blocks {
 		if m.BlockType == BlockTypeFIFODedicated && m.State == BlockStateSealed {
 			targetBlock = id
-			targetEpoch = m.BlockEpoch
 			break
 		}
 	}
@@ -728,38 +704,36 @@ func TestDefragSharedAndSparseDedicatedBlocks(t *testing.T) {
 	}
 
 	canceled := make(map[ItemKey]bool)
-	decCount := int32(0)
 	var liveInTarget int
 	for i, h := range hints {
 		if h.Valid && h.BlockID == targetBlock {
 			if i%20 != 0 { // cancel 95% (keep 5%)
 				canceled[dedItems[i].ItemIDHash] = true
-				decCount++
 			} else {
 				liveInTarget++
 			}
 		}
 	}
-	if freed := s.DecrementBlockLiveItems(targetBlock, targetEpoch, decCount); freed {
-		t.Fatalf("block with 5%% live items must not be freed yet")
-	}
 	_ = liveInTarget
 
-	isCanceled := func(_ [16]byte, itemHash ItemKey, _ uint64) bool {
-		return canceled[itemHash]
+	isDead := func(it *ColdItem) bool {
+		return canceled[it.ItemIDHash]
 	}
-	reclaimed, err = s.DefragStep(ctx, clk.NowMS(), isCanceled)
+	ds, err := s.DefragStepItems(ctx, DefragOptions{
+		NowMS:      clk.NowMS(),
+		MaxDeadLSN: math.MaxUint64,
+	}, isDead)
 	if err != nil {
-		t.Fatalf("DefragStep sparse 0x10: %v", err)
+		t.Fatalf("DefragStepItems sparse 0x10: %v", err)
 	}
-	if reclaimed < 1 {
-		t.Fatalf("expected sparse 0x10 block reclaimed, got %d", reclaimed)
+	if ds.BlocksReclaimed < 1 {
+		t.Fatalf("expected sparse 0x10 block reclaimed, got %d", ds.BlocksReclaimed)
 	}
 
 	// Drain ptr 999 and verify exact surviving items.
 	var popped []ColdItem
 	for {
-		ps, err := s.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, asItemCheck(isCanceled), &popped)
+		ps, err := s.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, isDead, &popped)
 		if err != nil {
 			t.Fatalf("PopFIFO ptr 999: %v", err)
 		}

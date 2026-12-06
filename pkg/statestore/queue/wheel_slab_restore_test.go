@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -17,8 +18,17 @@ import (
 // cut and a restore, PromoteDue must make every item claimable.
 func TestWheelSlabItemPromotesAfterRestore(t *testing.T) {
 	ctx := context.Background()
+	idxFS := vfs.NewMem()
+	idx1, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir: "wheel-slab-coldidx",
+		FS:  idxFS,
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
 	walFS, coldFS, clk, _, _, _, sh := openTestShardEnv(t, 4601, false, func(o *ShardOptions) {
 		o.AutoPersist = true
+		o.ColdIndex = idx1
 	})
 	tbl := sh.Table()
 	ptr := makePtr(46, 0, 4601)
@@ -41,19 +51,19 @@ func TestWheelSlabItemPromotesAfterRestore(t *testing.T) {
 	}
 
 	slabWheelRefs := 0
-	tbl.trackerMu.Lock()
-	for _, cr := range tbl.tracker.collectColdRefsLocked() {
-		if cr.Ref.StateFlags&jobFlagInColdFIFO == 0 &&
-			cr.Ref.StateFlags&jobFlagHasColdLoc != 0 &&
-			cr.Ref.ColdBlkType == coldqueue.BlockTypeFIFOSharedSlab {
+	for i := 0; i < n; i++ {
+		k := HashItemID([]byte(fmt.Sprintf("wheel-%02d", i)))
+		ent, _, ok := tbl.lookupLiveColdItem(k)
+		if ok && ent.IsWheel && ent.ColdLoc.Valid && ent.ColdLoc.BlockType == coldqueue.BlockTypeFIFOSharedSlab {
 			slabWheelRefs++
 		}
 	}
-	tbl.trackerMu.Unlock()
 	if slabWheelRefs == 0 {
-		t.Fatalf("no cold wheel ref has a shared slab hint, so the test does not cover the restore")
+		t.Fatalf("no cold wheel item has a shared slab hint, so the test does not cover the restore")
 	}
 
+	_ = sh.Close()
+	_ = idx1.Close()
 	walFS.Crash(sim.PowerLossDropAll)
 	coldFS.Crash(sim.PowerLossDropAll)
 	w2, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
@@ -72,12 +82,21 @@ func TestWheelSlabItemPromotesAfterRestore(t *testing.T) {
 		t.Fatalf("coldqueue.Open reopen: %v", err)
 	}
 	t.Cleanup(func() { _ = cold2.Close() })
+	idx2, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir: "wheel-slab-coldidx",
+		FS:  idxFS,
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = idx2.Close() })
 	sh2, err := OpenShard(ctx, ShardOptions{
-		ShardID: 7,
-		VShard:  7,
-		WAL:     w2,
-		Cold:    cold2,
-		Clock:   clk,
+		ShardID:   7,
+		VShard:    7,
+		WAL:       w2,
+		Cold:      cold2,
+		ColdIndex: idx2,
+		Clock:     clk,
 	})
 	if err != nil {
 		t.Fatalf("OpenShard reopen: %v", err)

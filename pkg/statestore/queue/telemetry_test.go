@@ -52,12 +52,12 @@ func TestBoundedDrainedPointersTrackerSketchesTelemetry(t *testing.T) {
 		t.Fatalf("expected 0 retained drained pointers in stripes, got %d", retainedPtrs)
 	}
 
-	tbl.trackerMu.Lock()
-	ptrByHashLen := len(tbl.tracker.ptrByHash)
-	ptrRefLen := len(tbl.tracker.ptrRefCount)
-	tbl.trackerMu.Unlock()
-	if ptrByHashLen != 0 || ptrRefLen != 0 {
-		t.Fatalf("expected 0 retained pointers in tracker, got ptrByHash=%d ptrRefCount=%d", ptrByHashLen, ptrRefLen)
+	tbl.ptrReg.mu.RLock()
+	ptrByHashLen := len(tbl.ptrReg.ptrByHash)
+	scopeLen := len(tbl.ptrReg.scopeToPtrs)
+	tbl.ptrReg.mu.RUnlock()
+	if ptrByHashLen != 0 || scopeLen != 0 {
+		t.Fatalf("expected 0 retained pointers in ptrReg, got ptrByHash=%d scopeToPtrs=%d", ptrByHashLen, scopeLen)
 	}
 
 	tbl.telemetry.mu.Lock()
@@ -129,11 +129,25 @@ func TestSketchRegistryNewGroupInitAndTrackerPtrByHashNoLeak(t *testing.T) {
 	if err := tbl2.RestoreFromCheckpoint(ckpt); err != nil {
 		t.Fatalf("RestoreFromCheckpoint: %v", err)
 	}
-	tbl2.trackerMu.Lock()
-	ptrByHashLen := len(tbl2.tracker.ptrByHash)
-	tbl2.trackerMu.Unlock()
-	if ptrByHashLen != 0 {
-		t.Fatalf("expected 0 ptrByHash entries for empty parked pointer after RestoreFromCheckpoint, got %d", ptrByHashLen)
+	tbl2.ptrReg.mu.RLock()
+	ptrByHashLen := len(tbl2.ptrReg.ptrByHash)
+	scopeLen := len(tbl2.ptrReg.scopeToPtrs)
+	tbl2.ptrReg.mu.RUnlock()
+	if ptrByHashLen != 1 || scopeLen != 1 {
+		t.Fatalf("expected 1 ptrReg entry for active parked pointer after RestoreFromCheckpoint, got ptrByHash=%d scopeToPtrs=%d", ptrByHashLen, scopeLen)
+	}
+
+	// Unparking the empty parked pointer MUST prune it from stripes and ptrReg (no leak).
+	clk.Advance(61 * time.Second)
+	if _, err := tbl2.UnparkExpired(ctx, clk.NowMS()); err != nil {
+		t.Fatalf("UnparkExpired: %v", err)
+	}
+	tbl2.ptrReg.mu.RLock()
+	ptrByHashLen = len(tbl2.ptrReg.ptrByHash)
+	scopeLen = len(tbl2.ptrReg.scopeToPtrs)
+	tbl2.ptrReg.mu.RUnlock()
+	if ptrByHashLen != 0 || scopeLen != 0 {
+		t.Fatalf("expected 0 ptrReg entries after unparking empty parked pointer, got ptrByHash=%d scopeToPtrs=%d", ptrByHashLen, scopeLen)
 	}
 }
 

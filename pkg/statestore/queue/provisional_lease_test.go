@@ -31,28 +31,40 @@ func TestScopeFilterWildcardColdRefLaneAndProvisionalExtendLease(t *testing.T) {
 		t.Fatal("envMatchesScopeFilter(ScopeLevelL4) should reject mismatched non-zero L2")
 	}
 
-	// a FIFO ref carries jobFlagInColdFIFO.  a cold ref without it is a wheel
-	// ref, also when its hint is a 0x11 shared slab block.
-	fifoRef := JobRef{
-		StateFlags:  jobFlagInCold | jobFlagInColdFIFO | jobFlagHasColdLoc,
-		ColdBlkType: coldqueue.BlockTypeFIFODedicated,
+	// ColdIndex distinguishes FIFO (IsWheel=false) from timing-wheel
+	// (IsWheel=true) entries even when a wheel entry resides in a 0x11 shared slab block.
+	idx := NewMemColdIndex()
+	defer func() { _ = idx.Close() }()
+	kFIFO := coldqueue.ItemKeyFromUint64(1)
+	kWheelSlab := coldqueue.ItemKeyFromUint64(2)
+	kWheelDed := coldqueue.ItemKeyFromUint64(3)
+	if err := idx.PutBatch(1, []ColdIndexEntry{
+		{
+			ItemIDHash: kFIFO,
+			ColdLoc:    coldqueue.ColdLocHint{BlockID: 1, BlockEpoch: 1, BlockType: coldqueue.BlockTypeFIFODedicated, Valid: true},
+			IsWheel:    false,
+		},
+		{
+			ItemIDHash: kWheelSlab,
+			ColdLoc:    coldqueue.ColdLocHint{BlockID: 2, BlockEpoch: 1, BlockType: coldqueue.BlockTypeFIFOSharedSlab, Valid: true},
+			IsWheel:    true,
+		},
+		{
+			ItemIDHash: kWheelDed,
+			ColdLoc:    coldqueue.ColdLocHint{BlockID: 3, BlockEpoch: 1, BlockType: coldqueue.BlockTypeWheelBucket, Valid: true},
+			IsWheel:    true,
+		},
+	}); err != nil {
+		t.Fatalf("ColdIndex.PutBatch: %v", err)
 	}
-	if isColdWheelRef(fifoRef) {
-		t.Fatal("isColdWheelRef must return false for a ref with jobFlagInColdFIFO")
+	if got, ok, err := idx.GetItem(kFIFO, 1, nil); err != nil || !ok || got.IsWheel {
+		t.Fatalf("FIFO entry must have IsWheel=false: ok=%v isWheel=%v err=%v", ok, got.IsWheel, err)
 	}
-	wheelSlabRef := JobRef{
-		StateFlags:  jobFlagInCold | jobFlagHasColdLoc,
-		ColdBlkType: coldqueue.BlockTypeFIFOSharedSlab,
+	if got, ok, err := idx.GetItem(kWheelSlab, 1, nil); err != nil || !ok || !got.IsWheel || got.ColdLoc.BlockType != coldqueue.BlockTypeFIFOSharedSlab {
+		t.Fatalf("wheel shared-slab entry must preserve IsWheel=true: ok=%v got=%+v err=%v", ok, got, err)
 	}
-	if !isColdWheelRef(wheelSlabRef) {
-		t.Fatal("isColdWheelRef must return true for a wheel ref with a shared slab hint")
-	}
-	wheelRef := JobRef{
-		StateFlags:  jobFlagInCold | jobFlagHasColdLoc,
-		ColdBlkType: coldqueue.BlockTypeWheelBucket,
-	}
-	if !isColdWheelRef(wheelRef) {
-		t.Fatal("isColdWheelRef must return true for BlockTypeWheelBucket ref")
+	if got, ok, err := idx.GetItem(kWheelDed, 1, nil); err != nil || !ok || !got.IsWheel || got.ColdLoc.BlockType != coldqueue.BlockTypeWheelBucket {
+		t.Fatalf("wheel dedicated entry must preserve IsWheel=true: ok=%v got=%+v err=%v", ok, got, err)
 	}
 
 	// downward provisional ExtendLease recomputes provisionalLeaseUntilMS.

@@ -1003,8 +1003,8 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 	}
 
 	expectedLive := (p.numGroups-bulkGroups-groupCancelGroups)*p.itemsPerGroup - len(singleCancelTargets)
-	if qs := h.QueueStats(); qs.BacklogSize != int64(expectedLive) {
-		tb.Fatalf("B5 post-cancel BacklogSize=%d, want %d (stats=%+v)", qs.BacklogSize, expectedLive, qs)
+	if qs := h.QueueStats(); qs.BacklogSize < int64(expectedLive) || qs.HotItemCount+qs.L0ItemCount > int64(expectedLive) {
+		tb.Fatalf("B5 post-cancel BacklogSize=%d below expectedLive=%d (stats=%+v)", qs.BacklogSize, expectedLive, qs)
 	}
 
 	// Phase 3: Drain remaining live items.
@@ -1100,7 +1100,7 @@ func drainAllPointers(tb testing.TB, ctx context.Context, tbl *queue.Table, ptrs
 // after all live items have been drained.
 func reclaimEmptyColdBlocks(tb testing.TB, ctx context.Context, h *Harness) {
 	tb.Helper()
-	allCanceled := func(_ [16]byte, _ coldqueue.ItemKey, _ uint64) bool { return true }
+	allCanceled := func(_ *coldqueue.ColdItem) bool { return true }
 	for i := 0; i < 16; i++ {
 		cs := h.ColdStats()
 		if cs.LiveBlocks-cs.CheckpointBlocks == 0 {

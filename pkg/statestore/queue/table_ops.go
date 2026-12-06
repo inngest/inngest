@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -158,22 +159,28 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 	var otherHotPtr PointerKey
 	var checkOtherHot bool
 	if tracked && !residentMismatch && existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != req.Pointer.PointerHash() {
-		if p, ok := t.tracker.LookupPointer(existingRef.PointerHash); ok && p != req.Pointer {
+		if p, ok := t.ptrReg.Lookup(existingRef.PointerHash); ok && p != req.Pointer {
 			otherHotPtr = p
 			checkOtherHot = true
 		}
 	}
-	canceled := false
-	if (!tracked || residentMismatch) && t.tombstones.HasAny() {
-		if _, ok := t.tombstones.IsGroupCanceled(req.GroupID); ok {
-			canceled = true
-		} else if _, ok := t.tombstones.IsItemCanceled(itemHash); ok {
-			canceled = true
-		} else if _, ok := t.tombstones.IsPointerCanceled(req.Pointer.PointerHash()); ok {
-			canceled = true
+	var dupInTransit bool
+	var dupInTransitGID [16]byte
+	if !tracked || residentMismatch || checkOtherHot {
+		if it, inTransit := t.inTransitCold[itemHash]; inTransit &&
+			!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) &&
+			bytes.Equal(it.Item.ItemID, req.ItemID) {
+			dupInTransit = true
+			dupInTransitGID = it.Item.GroupID
 		}
 	}
 	t.trackerMu.Unlock()
+	if dupInTransit {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupInTransitGID}, ErrDuplicateItem
+	}
 	if checkOtherHot {
 		st.mu.Unlock()
 		otherSt := t.stripeOf(otherHotPtr)
@@ -199,6 +206,12 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 		t.releaseOverlayRec(rec)
 		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, ErrDuplicateItem
 	}
+	if ent, _, ok := t.lookupLiveColdItem(itemHash); ok && bytes.Equal(ent.ItemID, req.ItemID) {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ent.GroupID}, ErrDuplicateItem
+	}
 	if pe, dup := st.pendingEnqueues[itemHash]; dup {
 		st.mu.Unlock()
 		rec.refs = 1
@@ -212,11 +225,21 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 		t.releaseOverlayRec(rec)
 		return EnqueueResp{ItemIDHash: itemHash}, ErrIdempotentDuplicate
 	}
-	if canceled {
-		st.mu.Unlock()
-		rec.refs = 1
-		t.releaseOverlayRec(rec)
-		return EnqueueResp{}, ErrCanceled
+	if t.tombstones.HasAny() {
+		canceled := false
+		if _, ok := t.tombstones.IsGroupCanceled(req.GroupID); ok {
+			canceled = true
+		} else if _, ok := t.tombstones.IsItemCanceled(itemHash); ok {
+			canceled = true
+		} else if _, ok := t.tombstones.IsPointerCanceled(req.Pointer.PointerHash()); ok {
+			canceled = true
+		}
+		if canceled {
+			st.mu.Unlock()
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return EnqueueResp{}, ErrCanceled
+		}
 	}
 
 	s, err := t.stagePreparedLocked(rec)
@@ -639,10 +662,7 @@ func (t *Table) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
 	cur, ok := t.inProg.Get(req.ItemIDHash)
 	if !ok {
 		if t.tombstones.HasAny() {
-			t.trackerMu.Lock()
-			_, itemCanceled := t.tombstones.IsItemCanceled(req.ItemIDHash)
-			t.trackerMu.Unlock()
-			if itemCanceled {
+			if _, itemCanceled := t.tombstones.IsItemCanceled(req.ItemIDHash); itemCanceled {
 				return ErrCanceled
 			}
 		}
@@ -658,10 +678,8 @@ func (t *Table) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
 		return ErrInvalidLease
 	}
 	if t.tombstones.HasAny() {
-		t.trackerMu.Lock()
 		_, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
 		_, ic := t.tombstones.IsItemCanceled(req.ItemIDHash)
-		t.trackerMu.Unlock()
 		if gc || ic {
 			return ErrCanceled
 		}
@@ -876,28 +894,29 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 		if dupHot {
 			return nil, ErrDuplicateItem
 		}
-		// Check canceled/duplicate for next items under QueueTracker.
+		// Check canceled/duplicate for next items under QueueTracker and ColdIndex.
 		t.trackerMu.Lock()
 		existingRef, _, tracked := t.tracker.GetByItem(h)
 		var otherHotPtr PointerKey
 		var checkOtherHot bool
 		if tracked && !residentMismatch && existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != req.Next[i].Pointer.PointerHash() {
-			if p, ok := t.tracker.LookupPointer(existingRef.PointerHash); ok && p != req.Next[i].Pointer {
+			if p, ok := t.ptrReg.Lookup(existingRef.PointerHash); ok && p != req.Next[i].Pointer {
 				otherHotPtr = p
 				checkOtherHot = true
 			}
 		}
-		canceled := false
-		if (!tracked || residentMismatch) && t.tombstones.HasAny() {
-			if _, ok := t.tombstones.IsGroupCanceled(req.Next[i].GroupID); ok {
-				canceled = true
-			} else if _, ok := t.tombstones.IsItemCanceled(h); ok {
-				canceled = true
-			} else if _, ok := t.tombstones.IsPointerCanceled(req.Next[i].Pointer.PointerHash()); ok {
-				canceled = true
+		var dupInTransit bool
+		if !tracked || residentMismatch || checkOtherHot {
+			if it, inTransit := t.inTransitCold[h]; inTransit &&
+				!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) &&
+				bytes.Equal(it.Item.ItemID, req.Next[i].ItemID) {
+				dupInTransit = true
 			}
 		}
 		t.trackerMu.Unlock()
+		if dupInTransit {
+			return nil, ErrDuplicateItem
+		}
 		if checkOtherHot {
 			ost := t.stripeOf(otherHotPtr)
 			ost.mu.Lock()
@@ -916,11 +935,22 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 		if tracked && !residentMismatch {
 			return nil, ErrDuplicateItem
 		}
+		if ent, _, ok := t.lookupLiveColdItem(h); ok && bytes.Equal(ent.ItemID, req.Next[i].ItemID) {
+			return nil, ErrDuplicateItem
+		}
 		if t.seenRing.Contains(h, msToSec(nowMS)) {
 			return nil, ErrIdempotentDuplicate
 		}
-		if canceled {
-			return nil, ErrCanceled
+		if t.tombstones.HasAny() {
+			if _, ok := t.tombstones.IsGroupCanceled(req.Next[i].GroupID); ok {
+				return nil, ErrCanceled
+			}
+			if _, ok := t.tombstones.IsItemCanceled(h); ok {
+				return nil, ErrCanceled
+			}
+			if _, ok := t.tombstones.IsPointerCanceled(req.Next[i].Pointer.PointerHash()); ok {
+				return nil, ErrCanceled
+			}
 		}
 		muts = append(muts, Mutation{
 			Op:             OpEnqueue,

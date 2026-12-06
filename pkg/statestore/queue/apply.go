@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"errors"
 )
 
@@ -107,14 +108,29 @@ func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool,
 			if ps != nil && !ps.hw.HasID(m.ItemIDHash) && !t.l0.Has(m.ItemIDHash) {
 				cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)
 				t.trackerMu.Lock()
-				if ref, _, ok := t.tracker.GetByItem(m.ItemIDHash); ok &&
-					ref.StateFlags&jobFlagInCold != 0 &&
-					ref.PointerHash == m.Pointer.PointerHash() &&
-					(m.ExpectedMutLSN == 0 || ref.mutLSN() == m.ExpectedMutLSN) &&
-					ref.AtMS <= cutoffMS {
-					needColdAlloc = true
+				alreadyTracked := t.tracker.HasItem(m.ItemIDHash)
+				var it inTransitColdItem
+				var inTransit bool
+				if !alreadyTracked {
+					it, inTransit = t.inTransitCold[m.ItemIDHash]
 				}
 				t.trackerMu.Unlock()
+				if !alreadyTracked {
+					if inTransit {
+						itMutLSN := coldItemMutLSN(&it.Item)
+						if it.Pointer == m.Pointer &&
+							!t.tombstones.IsColdItemDead(m.Pointer.Scope.L4, m.Pointer.PointerHash(), it.Item.GroupID, m.ItemIDHash, it.Item.EnqueueLSN, itMutLSN) &&
+							(m.ExpectedMutLSN == 0 || itMutLSN == m.ExpectedMutLSN) &&
+							it.Item.AtMS <= cutoffMS {
+							needColdAlloc = true
+						}
+					} else if ent, ptr, ok := t.lookupLiveColdItem(m.ItemIDHash); ok &&
+						ptr == m.Pointer &&
+						(m.ExpectedMutLSN == 0 || ent.MutLSN == m.ExpectedMutLSN) &&
+						ent.AtMS <= cutoffMS {
+						needColdAlloc = true
+					}
+				}
 			}
 			st.mu.Unlock()
 			if needColdAlloc {
@@ -370,7 +386,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		s := &succs[i]
 		if ref, _, tracked := t.tracker.GetByItem(s.ItemIDHash); tracked && !residentMismatch[i] {
 			if ref.StateFlags&jobFlagInHot != 0 && ref.PointerHash != s.Pointer.PointerHash() {
-				if otherPtr, ok := t.tracker.LookupPointer(ref.PointerHash); ok && otherPtr != s.Pointer {
+				if otherPtr, ok := t.ptrReg.Lookup(ref.PointerHash); ok && otherPtr != s.Pointer {
 					crossChecks = append(crossChecks, crossPtrCheck{ptr: otherPtr, key: s.ItemIDHash, itemID: s.ItemID})
 				} else {
 					logicalErr = ErrDuplicateItem
@@ -381,28 +397,12 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 				break
 			}
 		}
-		t.seenRing.Prune(msToSec(s.NowMS))
-		if t.seenRing.Contains(s.ItemIDHash, msToSec(s.NowMS)) {
-			logicalErr = ErrIdempotentDuplicate
+		if it, inTransit := t.inTransitCold[s.ItemIDHash]; inTransit &&
+			!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) &&
+			bytes.Equal(it.Item.ItemID, s.ItemID) {
+			logicalErr = ErrDuplicateItem
 			break
 		}
-		if t.tombstones.HasAny() {
-			if _, ok := t.tombstones.IsGroupCanceled(s.GroupID); ok {
-				logicalErr = ErrCanceled
-				break
-			}
-			if _, ok := t.tombstones.IsItemCanceled(s.ItemIDHash); ok {
-				logicalErr = ErrCanceled
-				break
-			}
-			if _, ok := t.tombstones.IsPointerCanceled(s.Pointer.PointerHash()); ok {
-				logicalErr = ErrCanceled
-				break
-			}
-		}
-	}
-	if logicalErr == nil {
-		trackerGrowErr = t.tracker.EnsureCapacity(len(succs))
 	}
 	t.trackerMu.Unlock()
 	if logicalErr == nil {
@@ -419,6 +419,44 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 				break
 			}
 		}
+	}
+	if logicalErr == nil && t.coldItemCount.Load() > 0 {
+		for i := range succs {
+			s := &succs[i]
+			if ent, _, ok := t.lookupLiveColdItem(s.ItemIDHash); ok && bytes.Equal(ent.ItemID, s.ItemID) {
+				logicalErr = ErrDuplicateItem
+				break
+			}
+		}
+	}
+	if logicalErr == nil {
+		for i := range succs {
+			s := &succs[i]
+			t.seenRing.Prune(msToSec(s.NowMS))
+			if t.seenRing.Contains(s.ItemIDHash, msToSec(s.NowMS)) {
+				logicalErr = ErrIdempotentDuplicate
+				break
+			}
+			if t.tombstones.HasAny() {
+				if _, ok := t.tombstones.IsGroupCanceled(s.GroupID); ok {
+					logicalErr = ErrCanceled
+					break
+				}
+				if _, ok := t.tombstones.IsItemCanceled(s.ItemIDHash); ok {
+					logicalErr = ErrCanceled
+					break
+				}
+				if _, ok := t.tombstones.IsPointerCanceled(s.Pointer.PointerHash()); ok {
+					logicalErr = ErrCanceled
+					break
+				}
+			}
+		}
+	}
+	if logicalErr == nil {
+		t.trackerMu.Lock()
+		trackerGrowErr = t.tracker.EnsureCapacity(len(succs))
+		t.trackerMu.Unlock()
 	}
 	if logicalErr != nil {
 		if out != nil {
@@ -525,7 +563,6 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 		t.l0ItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
-		t.tracker.RegisterPointer(m.Pointer)
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
 			PointerHash: m.Pointer.PointerHash(),
@@ -544,7 +581,6 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 		t.hotItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
-		t.tracker.RegisterPointer(m.Pointer)
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
 			PointerHash: m.Pointer.PointerHash(),
@@ -632,7 +668,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	var checkOtherHot bool
 	if tracked && !residentMismatch {
 		if existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != m.Pointer.PointerHash() {
-			if p, ok := t.tracker.LookupPointer(existingRef.PointerHash); ok && p != m.Pointer {
+			if p, ok := t.ptrReg.Lookup(existingRef.PointerHash); ok && p != m.Pointer {
 				otherHotPtr = p
 				checkOtherHot = true
 			}
@@ -647,8 +683,21 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return nil
 		}
 	}
+	if !checkOtherHot {
+		if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
+			!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) &&
+			bytes.Equal(it.Item.ItemID, m.ItemID) {
+			t.trackerMu.Unlock()
+			st.mu.Unlock()
+			if out != nil {
+				out.err = ErrDuplicateItem
+				out.existingGroupID = it.Item.GroupID
+			}
+			return nil
+		}
+	}
+	t.trackerMu.Unlock()
 	if checkOtherHot {
-		t.trackerMu.Unlock()
 		st.mu.Unlock()
 		otherSt := t.stripeOf(otherHotPtr)
 		otherSt.mu.Lock()
@@ -668,10 +717,29 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 		st.mu.Lock()
 		t.trackerMu.Lock()
+		if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
+			!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) &&
+			bytes.Equal(it.Item.ItemID, m.ItemID) {
+			t.trackerMu.Unlock()
+			st.mu.Unlock()
+			if out != nil {
+				out.err = ErrDuplicateItem
+				out.existingGroupID = it.Item.GroupID
+			}
+			return nil
+		}
+		t.trackerMu.Unlock()
+	}
+	if ent, _, ok := t.lookupLiveColdItem(m.ItemIDHash); ok && bytes.Equal(ent.ItemID, m.ItemID) {
+		st.mu.Unlock()
+		if out != nil {
+			out.err = ErrDuplicateItem
+			out.existingGroupID = ent.GroupID
+		}
+		return nil
 	}
 	t.seenRing.Prune(msToSec(m.NowMS))
 	if t.seenRing.Contains(m.ItemIDHash, msToSec(m.NowMS)) {
-		t.trackerMu.Unlock()
 		st.mu.Unlock()
 		if out != nil {
 			out.err = ErrIdempotentDuplicate
@@ -680,7 +748,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	}
 	if t.tombstones.HasAny() {
 		if _, ok := t.tombstones.IsGroupCanceled(m.GroupID); ok {
-			t.trackerMu.Unlock()
 			st.mu.Unlock()
 			if out != nil {
 				out.err = ErrCanceled
@@ -688,7 +755,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return nil
 		}
 		if _, ok := t.tombstones.IsItemCanceled(m.ItemIDHash); ok {
-			t.trackerMu.Unlock()
 			st.mu.Unlock()
 			if out != nil {
 				out.err = ErrCanceled
@@ -696,7 +762,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return nil
 		}
 		if _, ok := t.tombstones.IsPointerCanceled(m.Pointer.PointerHash()); ok {
-			t.trackerMu.Unlock()
 			st.mu.Unlock()
 			if out != nil {
 				out.err = ErrCanceled
@@ -704,6 +769,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return nil
 		}
 	}
+	t.trackerMu.Lock()
 	if err := t.tracker.EnsureCapacity(1); err != nil {
 		t.trackerMu.Unlock()
 		st.mu.Unlock()
@@ -761,7 +827,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		t.l0ItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
-		t.tracker.RegisterPointer(m.Pointer)
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
 			PointerHash: m.Pointer.PointerHash(),
@@ -787,7 +852,6 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		t.hotItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
-		t.tracker.RegisterPointer(m.Pointer)
 		_ = t.tracker.Upsert(m.GroupID, JobRef{
 			ItemIDHash:  m.ItemIDHash,
 			PointerHash: m.Pointer.PointerHash(),

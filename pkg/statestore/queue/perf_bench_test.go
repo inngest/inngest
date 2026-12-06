@@ -155,27 +155,25 @@ func BenchmarkRefillWith50kColdTracker(b *testing.B) {
 			if err != nil {
 				b.Fatalf("AppendFIFO: %v", err)
 			}
-			tbl.trackerMu.Lock()
-			tbl.tracker.RegisterPointer(ptr)
-			for j, ci := range batch {
-				ref := JobRef{
-					ItemIDHash:  ci.ItemIDHash,
-					PointerHash: ptr.PointerHash(),
-					AtMS:        ci.AtMS,
-					EnqueueLSN:  ci.EnqueueLSN,
-					LastMutLSN:  ci.LastMutLSN,
-					StateFlags:  jobFlagInCold,
+			if tbl.coldIdx != nil {
+				entries := make([]ColdIndexEntry, len(batch))
+				for j, ci := range batch {
+					entries[j] = ColdIndexEntry{
+						ItemIDHash:  ci.ItemIDHash,
+						GroupID:     ci.GroupID,
+						PointerHash: ptr.PointerHash(),
+						AtMS:        ci.AtMS,
+						EnqueueLSN:  ci.EnqueueLSN,
+						MutLSN:      ci.LastMutLSN,
+						ColdLoc:     hints[j],
+						IsWheel:     false,
+						ItemID:      ci.ItemID,
+					}
 				}
-				if hints[j].Valid {
-					ref.StateFlags |= jobFlagHasColdLoc
-					ref.ColdBlockID = hints[j].BlockID
-					ref.ColdBlockEpoch = hints[j].BlockEpoch
-					ref.ColdSlot = hints[j].SlotOrPage
-					ref.ColdBlkType = hints[j].BlockType
+				if err := tbl.coldIdx.PutBatch(tbl.currentSpillEpoch.Load(), entries); err != nil {
+					b.Fatalf("coldIdx.PutBatch: %v", err)
 				}
-				_ = tbl.tracker.Upsert(ci.GroupID, ref)
 			}
-			tbl.trackerMu.Unlock()
 			batch = batch[:0]
 		}
 	}
@@ -390,31 +388,33 @@ func BenchmarkStormPromotionPeakArena(b *testing.B) {
 		if err != nil {
 			b.Fatalf("PutFuture: %v", err)
 		}
-		tbl.trackerMu.Lock()
-		tbl.tracker.RegisterPointer(ptr)
-		for i, ci := range items {
-			ref := JobRef{
-				ItemIDHash:  ci.ItemIDHash,
-				PointerHash: ptr.PointerHash(),
-				AtMS:        ci.AtMS,
-				EnqueueLSN:  ci.EnqueueLSN,
-				LastMutLSN:  ci.LastMutLSN,
-				StateFlags:  jobFlagInCold,
+		if tbl.coldIdx != nil {
+			entries := make([]ColdIndexEntry, len(items))
+			for i, ci := range items {
+				entries[i] = ColdIndexEntry{
+					ItemIDHash:  ci.ItemIDHash,
+					GroupID:     ci.GroupID,
+					PointerHash: ptr.PointerHash(),
+					AtMS:        ci.AtMS,
+					EnqueueLSN:  ci.EnqueueLSN,
+					MutLSN:      ci.LastMutLSN,
+					ColdLoc:     hints[i],
+					IsWheel:     true,
+					ItemID:      ci.ItemID,
+				}
 			}
-			if hints[i].Valid {
-				ref.StateFlags |= jobFlagHasColdLoc
-				ref.ColdBlockID = hints[i].BlockID
-				ref.ColdBlockEpoch = hints[i].BlockEpoch
-				ref.ColdSlot = hints[i].SlotOrPage
-				ref.ColdBlkType = hints[i].BlockType
+			if err := tbl.coldIdx.PutBatch(tbl.currentSpillEpoch.Load(), entries); err != nil {
+				b.Fatalf("coldIdx.PutBatch: %v", err)
 			}
-			_ = tbl.tracker.Upsert(ci.GroupID, ref)
 		}
-		tbl.trackerMu.Unlock()
 		st := tbl.stripeOf(ptr)
 		st.mu.Lock()
 		ps := tbl.getOrCreatePointerLocked(st, ptr)
 		ps.coldCount += int64(len(items))
+		ps.coldWheelCount += int64(len(items))
+		if dueMS < ps.coldWheelMinAtMS {
+			ps.coldWheelMinAtMS = dueMS
+		}
 		st.mu.Unlock()
 		tbl.coldItemCount.Add(int64(len(items)))
 		tbl.backlogSize.Add(int64(len(items)))

@@ -106,7 +106,7 @@ func (s *ODirectFIFOWheelStore) AppendFIFO(vshard VShardID, ptr PointerHash, lan
 	}
 
 	s.mu.Lock()
-	defer s.unlockAndDispatchLocked()
+	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
 		return nil, err
 	}
@@ -1324,26 +1324,6 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			}
 			wb.tier1Segs++
 		}
-	}
-
-	if s.hasLocHandlerLocked(slab.vshard) && slab.payloadLen > 0 {
-		hint := ColdLocHint{
-			BlockID:    seg.blockID,
-			BlockEpoch: seg.blockEpoch,
-			SlotOrPage: seg.slotIdx,
-			BlockType:  BlockTypeFIFOSharedSlab,
-			Valid:      true,
-		}
-		scanColdItemKeys(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], func(itemIDHash ItemKey, enqLSN, mutLSN uint64) {
-			s.recordLocUpdateLocked(ColdLocUpdate{
-				VShard:     slab.vshard,
-				OwnerKind:  slab.ownerKind,
-				ItemIDHash: itemIDHash,
-				EnqueueLSN: enqLSN,
-				MutLSN:     mutLSN,
-				Hint:       hint,
-			})
-		})
 	}
 
 	s.detachStagingSlabLocked(slab)
@@ -2676,7 +2656,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 					}
 				}
 				if m, ok := s.blocks[blockID]; ok && m == meta {
-					m.decLiveItemsLocked(int32(localPopped))
+					m.decLiveItemsLocked(int32(localPopped + localSkipped))
 
 					segDrained := seg.consumedIdx >= seg.totalItems ||
 						(seg.blockType == BlockTypeFIFODedicated && m.LiveItems <= 0)
@@ -2937,6 +2917,9 @@ func (s *ODirectFIFOWheelStore) retireSegInternalLocked(seg *coldSegRef, deferUn
 			if meta.LiveSlots > 0 {
 				meta.LiveSlots--
 			}
+			if seg.totalItems > seg.consumedIdx {
+				meta.decLiveItemsLocked(int32(seg.totalItems - seg.consumedIdx))
+			}
 		}
 		if meta.LiveSlots <= 0 {
 			return s.freeBlockLocked(meta.BlockID, deferUntilCkpt)
@@ -3127,53 +3110,6 @@ func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr Po
 	return blocksFreed, itemsDropped, nil
 }
 
-// DecrementBlockLiveItems decrements BlockTable[blockID].LiveItems in O(1) on
-// individual item cancellation, freeing the entire 4 MiB block without reading
-// it as soon as LiveItems reaches 0. If expectedEpoch == 0 or does not match
-// the block's current BlockEpoch, it returns false without modifying any state.
-func (s *ODirectFIFOWheelStore) DecrementBlockLiveItems(blockID uint32, expectedEpoch uint64, count int32) bool {
-	if count <= 0 || expectedEpoch == 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.needsCatchup {
-		return false
-	}
-	meta, ok := s.blocks[blockID]
-	if !ok || (meta.State != BlockStateActive && meta.State != BlockStateSealed) || meta.BlockEpoch != expectedEpoch {
-		return false
-	}
-	meta.LiveItems -= count
-	if meta.LiveItems > 0 {
-		return false
-	}
-	meta.LiveItems = 0
-
-	switch meta.BlockType {
-	case BlockTypeFIFODedicated, BlockTypeWheelBucket:
-		if meta.Seg != nil {
-			return s.retireSegLocked(meta.Seg)
-		}
-		return s.freeBlockLocked(blockID, true)
-
-	case BlockTypeFIFOSharedSlab:
-		// All items across every slot in this 0x11 block are dead: record retired slots,
-		// unlink all slots & free block in O(1).
-		for i := range meta.Slots {
-			if sl := meta.Slots[i]; sl != nil {
-				s.recordRetiredSlotLocked(sl.blockID, sl.blockEpoch, sl.slotIdx)
-				sl.live = false
-				s.unlinkSegLocked(sl)
-				meta.Slots[i] = nil
-			}
-		}
-		meta.LiveSlots = 0
-		return s.freeBlockLocked(blockID, true)
-	}
-	return false
-}
-
 // SetPointerParked updates the parked-segregation flag for (vshard, ptr).
 func (s *ODirectFIFOWheelStore) SetPointerParked(vshard VShardID, ptr PointerHash, parked bool) {
 	s.mu.Lock()
@@ -3346,7 +3282,7 @@ func (s *ODirectFIFOWheelStore) FlushUpTo(ctx context.Context, vshard VShardID, 
 		return err
 	}
 	s.mu.Lock()
-	defer s.unlockAndDispatchLocked()
+	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}

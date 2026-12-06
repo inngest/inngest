@@ -120,9 +120,8 @@ const (
 )
 
 // ColdLocHint records the physical block location and epoch of a spilled
-// ColdItem so the hot queue's GroupJobTracker can decrement
-// BlockTable[BlockID].liveItems in O(1) on individual cancels without ever
-// touching a recycled block belonging to another pointer.
+// ColdItem as an optional fast-read hint for ColdIndex and ReadItemAt without
+// ever reading a recycled block belonging to another pointer.
 type ColdLocHint struct {
 	BlockID    uint32
 	BlockEpoch uint64
@@ -159,17 +158,11 @@ func GroupTimestampMS(groupID [16]byte) int64 {
 		uint64(groupID[5]))
 }
 
-// TombstoneCheck returns true when the given cold item has been lazily canceled
-// and must be discarded during PopFIFO or AdvanceWheel without decrementing
-// BacklogSize a second time.
-type TombstoneCheck func(groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64) (canceled bool)
-
-// ItemTombstoneCheck returns true when PopFIFO or AdvanceWheel must skip this
-// physical copy of an item without a LiveItems decrement, because the item is
-// canceled or the copy's LastMutLSN is older than the item's latest mutation.
-// That cancel or mutation decrements the copy's block itself when the caller
-// knows the block location.  A second decrement frees the block while another
-// item in it is unread, and that item is lost.
+// ItemTombstoneCheck returns true when a physical copy of an item is dead
+// (canceled or superseded by a newer mutation with a higher LastMutLSN).
+// PopFIFO, AdvanceWheel, TrimDeadHead, TrimDeadWheel, and DefragStepItems skip
+// copies where isDead(&item) is true and decrement BlockMeta.LiveItems on both
+// consumed/promoted and skipped items.
 type ItemTombstoneCheck func(item *ColdItem) (skip bool)
 
 // ColdIndexKey uniquely identifies a physical copy of a cold item for
@@ -355,7 +348,6 @@ type ColdQueueStore interface {
 		maxItems int, maxBytes int64, isCanceled ItemTombstoneCheck, dst *[]ColdItem) (PopStats, error)
 	DropPointerFIFO(vshard VShardID, ptr PointerHash, upToLSN uint64) (blocksFreed int, err error)
 	DropBlocksInGroupTSRange(vshard VShardID, ptr PointerHash, startMS, endMS int64) (blocksFreed int, itemsDropped int64, err error)
-	DecrementBlockLiveItems(blockID uint32, expectedEpoch uint64, count int32) (freed bool)
 	SetPointerParked(vshard VShardID, ptr PointerHash, parked bool)
 	ColdWatermarkMS(vshard VShardID, ptr PointerHash, lane LaneID) int64
 
@@ -370,7 +362,7 @@ type ColdQueueStore interface {
 	FlushUpTo(ctx context.Context, vshard VShardID, targetLSN uint64) error
 	WriteCheckpoint(ctx context.Context, vshard VShardID, ckpt CheckpointData) error
 	LatestCheckpoint(vshard VShardID) (CheckpointData, bool)
-	DefragStep(ctx context.Context, nowMS int64, isCanceled TombstoneCheck) (blocksReclaimed int, err error)
+	DefragStep(ctx context.Context, nowMS int64, isDead ItemTombstoneCheck) (blocksReclaimed int, err error)
 	Recover(ctx context.Context) error
 
 	// Catchup Snapshot (PinnedSnapshotStore-aligned)
@@ -407,30 +399,6 @@ type InstallPhasedColdStore interface {
 // so cold storage matches the exact checkpoint cut restored by the caller.
 type CheckpointCutPruner interface {
 	PruneToCheckpoint(ctx context.Context, vshard VShardID) error
-}
-
-// ColdLocUpdate describes a physical location transition for a cold item
-// (staging slab flushed to a 0x11 shared block, wheel cascade/reinsert, or
-// defrag compaction). When OldBlockID != 0 and Hint.Valid is false, the item
-// has been removed from OldBlockID/OldBlockEpoch (which may still be live for
-// other slots) and moved into an unflushed RAM staging slab.
-type ColdLocUpdate struct {
-	VShard        VShardID
-	OwnerKind     uint8 // SlotOwnerFIFO or SlotOwnerWheel
-	ItemIDHash    ItemKey
-	EnqueueLSN    uint64
-	MutLSN        uint64
-	OldBlockID    uint32
-	OldBlockEpoch uint64
-	Hint          ColdLocHint
-}
-
-// ColdLocObserver is an optional extension interface implemented by
-// ODirectFIFOWheelStore that delivers ColdLocUpdate batches strictly outside
-// QueueCold (s.mu) whenever cold items flush from RAM staging slabs to disk or
-// move across physical blocks (wheel cascade or defrag compaction).
-type ColdLocObserver interface {
-	SetLocUpdateHandler(vshard VShardID, fn func(updates []ColdLocUpdate))
 }
 
 // ColdInspectionStore is an optional extension interface implemented by

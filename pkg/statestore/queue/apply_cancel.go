@@ -4,111 +4,154 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 )
 
-type coldBlockDec struct {
-	id    uint32
-	epoch uint64
-}
-
 func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
-	// 1. Install tombstone and detach all JobRefs atomically under QueueTracker.
-	type resolvedRef struct {
-		ptr PointerKey
-		has bool
-		ref JobRef
-	}
-	t.trackerMu.Lock()
+	// 1. Install group tombstone (leaf-locked) and detach live Hot/L0/InProg
+	//    JobRefs + popped inTransitCold entries under QueueTracker.
 	if err := t.tombstones.AddGroup(m.GroupID, lsn); err != nil {
-		t.trackerMu.Unlock()
 		return err
 	}
-	// Resolve pointer mappings BEFORE RemoveGroup because RemoveGroup prunes
-	// zero-reference pointers from ptrByHash.
-	preRefs := t.tracker.GetGroup(m.GroupID)
-	resolved := make([]resolvedRef, 0, len(preRefs))
-	for _, r := range preRefs {
-		delete(t.inTransitCold, r.ItemIDHash)
-		ptr, ok := t.tracker.LookupPointer(r.PointerHash)
-		resolved = append(resolved, resolvedRef{ptr: ptr, has: ok, ref: r})
+	t.trackerMu.Lock()
+	preRefs := t.tracker.RemoveGroup(m.GroupID)
+	var inTransitDec map[PointerKey]int64
+	if len(t.inTransitCold) > 0 {
+		for id, it := range t.inTransitCold {
+			if !it.FromSpill && it.Item.GroupID == m.GroupID {
+				delete(t.inTransitCold, id)
+				if inTransitDec == nil {
+					inTransitDec = make(map[PointerKey]int64)
+				}
+				inTransitDec[it.Pointer]++
+			}
+		}
 	}
-	_ = t.tracker.RemoveGroup(m.GroupID)
 	t.trackerMu.Unlock()
 
-	// 2. Cancel each live item locking ONE QueueStripe at a time, collecting cold
-	//    block decrements to execute OFF QueueStripe.
-	type groupColdBlockDec struct {
-		id         uint32
-		epoch      uint64
-		itemIDHash ItemKey
-		enqueueLSN uint64
-		mutLSN     uint64
-	}
-	var coldDecBlocks []groupColdBlockDec
-	for _, rr := range resolved {
-		if !rr.has {
+	// 2. Cancel each live Hot/L0/InProg item locking ONE QueueStripe at a time.
+	for _, r := range preRefs {
+		ptr, ok := t.ptrReg.Lookup(r.PointerHash)
+		if !ok {
 			continue
 		}
-		if blkID, blkEpoch, ok := t.cancelSingleRef(rr.ptr, rr.ref); ok {
-			coldDecBlocks = append(coldDecBlocks, groupColdBlockDec{
-				id:         blkID,
-				epoch:      blkEpoch,
-				itemIDHash: rr.ref.ItemIDHash,
-				enqueueLSN: rr.ref.EnqueueLSN,
-				mutLSN:     rr.ref.mutLSN(),
-			})
+		t.cancelSingleRef(ptr, r)
+	}
+
+	// 3. Reconcile popped (!FromSpill) inTransitCold counts per pointer.
+	for ptr, dec := range inTransitDec {
+		var events []ReadyEvent
+		st := t.stripeOf(ptr)
+		st.mu.Lock()
+		ps := st.ptrs[ptr]
+		if ps != nil {
+			oldDepth := ps.backlog()
+			actual := min(ps.inTransitCount, dec)
+			if actual > 0 {
+				ps.inTransitCount -= actual
+				t.inTransitCount.Add(-actual)
+				t.backlogSize.Add(-actual)
+			}
+			newDepth := ps.backlog()
+			t.updatePointerReadinessLocked(ps, &events)
+			t.maybePrunePointerLocked(st, ps)
+			st.mu.Unlock()
+			t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+			t.emitEvents(events)
+		} else {
+			st.mu.Unlock()
 		}
 	}
-	if t.cold != nil {
-		for _, dec := range coldDecBlocks {
-			t.enqueuePendingColdOpLocked(pendingColdOp{
-				lsn:        lsn,
-				kind:       coldOpDecLive,
-				itemIDHash: dec.itemIDHash,
-				enqueueLSN: dec.enqueueLSN,
-				mutLSN:     dec.mutLSN,
-				blockID:    dec.id,
-				blockEpoch: dec.epoch,
-				count:      1,
-			})
+
+	// 4. Mark affected cold pointers dirty without decrementing ps.coldCount
+	//    (single-accounting-point invariant: cold pops/scrubs account for them).
+	if t.coldItemCount.Load() > 0 && t.coldIdx != nil {
+		maxValid, aborted := t.coldIdxReadState()
+		if ents, err := t.coldIdx.ItemsByGroup(m.GroupID, maxValid, aborted); err == nil && len(ents) > 0 {
+			seenPtrs := make(map[coldqueue.PointerHash]struct{})
+			for i := range ents {
+				ph := ents[i].PointerHash
+				if _, dup := seenPtrs[ph]; dup {
+					continue
+				}
+				seenPtrs[ph] = struct{}{}
+				if ptr, ok := t.ptrReg.Lookup(ph); ok {
+					st := t.stripeOf(ptr)
+					st.mu.Lock()
+					st.markColdDirtyLocked(ph)
+					st.mu.Unlock()
+				}
+			}
 		}
 	}
 	return nil
 }
 
 func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
-	t.trackerMu.Lock()
 	if err := t.tombstones.AddItem(m.ItemIDHash, lsn); err != nil {
-		t.trackerMu.Unlock()
 		return err
 	}
-	delete(t.inTransitCold, m.ItemIDHash)
-	ptr := m.Pointer
-	if preRef, _, ok := t.tracker.GetByItem(m.ItemIDHash); ok {
-		if p, pok := t.tracker.LookupPointer(preRef.PointerHash); pok {
-			ptr = p
-		}
+	t.trackerMu.Lock()
+	it, inTransit := t.inTransitCold[m.ItemIDHash]
+	removedInTransit := inTransit && !it.FromSpill
+	if removedInTransit {
+		delete(t.inTransitCold, m.ItemIDHash)
 	}
 	ref, _, found := t.tracker.RemoveItem(m.ItemIDHash)
 	t.trackerMu.Unlock()
 
-	if !found {
+	if found {
+		ptr := m.Pointer
+		if p, ok := t.ptrReg.Lookup(ref.PointerHash); ok {
+			ptr = p
+		}
+		t.cancelSingleRef(ptr, ref)
 		return nil
 	}
-	if blkID, blkEpoch, ok := t.cancelSingleRef(ptr, ref); ok && t.cold != nil {
-		t.enqueuePendingColdOpLocked(pendingColdOp{
-			lsn:        lsn,
-			kind:       coldOpDecLive,
-			itemIDHash: ref.ItemIDHash,
-			enqueueLSN: ref.EnqueueLSN,
-			mutLSN:     ref.mutLSN(),
-			blockID:    blkID,
-			blockEpoch: blkEpoch,
-			count:      1,
-		})
+	if removedInTransit {
+		var events []ReadyEvent
+		st := t.stripeOf(it.Pointer)
+		st.mu.Lock()
+		ps := st.ptrs[it.Pointer]
+		if ps != nil {
+			oldDepth := ps.backlog()
+			if ps.inTransitCount > 0 {
+				ps.inTransitCount--
+				t.inTransitCount.Add(-1)
+				t.backlogSize.Add(-1)
+			}
+			newDepth := ps.backlog()
+			t.updatePointerReadinessLocked(ps, &events)
+			t.maybePrunePointerLocked(st, ps)
+			st.mu.Unlock()
+			t.bufferTelemetryLocked(it.Pointer.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+			t.emitEvents(events)
+		} else {
+			st.mu.Unlock()
+		}
+		return nil
+	}
+	if t.coldItemCount.Load() > 0 {
+		var zeroPtr PointerKey
+		ptr := m.Pointer
+		hasPtr := ptr != zeroPtr
+		if !hasPtr && t.coldIdx != nil {
+			maxValid, aborted := t.coldIdxReadState()
+			if ent, ok, err := t.coldIdx.GetItem(m.ItemIDHash, maxValid, aborted); err == nil && ok {
+				if p, pok := t.ptrReg.Lookup(ent.PointerHash); pok {
+					ptr = p
+					hasPtr = true
+				}
+			}
+		}
+		if hasPtr {
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			st.markColdDirtyLocked(ptr.PointerHash())
+			st.mu.Unlock()
+		}
 	}
 	return nil
 }
 
-func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) (coldBlockID uint32, coldBlockEpoch uint64, decColdBlock bool) {
+func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) {
 	var events []ReadyEvent
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
@@ -144,27 +187,6 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) (coldBlockID uint32,
 			}
 			t.releaseInProgCountsLocked(removed)
 		}
-	case ref.StateFlags&jobFlagInCold != 0:
-		st.markColdDirtyLocked(ptr.PointerHash())
-		if ps != nil && ps.coldCount > 0 {
-			ps.coldCount--
-			if ref.StateFlags&jobFlagInColdFIFO == 0 && ps.coldWheelCount > 0 {
-				ps.coldWheelCount--
-			}
-			if ps.coldCount == 0 {
-				ps.coldWheelCount = 0
-				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
-				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
-				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
-			}
-		}
-		t.coldItemCount.Add(-1)
-		t.backlogSize.Add(-1)
-		if ref.StateFlags&jobFlagHasColdLoc != 0 {
-			coldBlockID = ref.ColdBlockID
-			coldBlockEpoch = ref.ColdBlockEpoch
-			decColdBlock = true
-		}
 	}
 
 	if ps != nil {
@@ -178,27 +200,29 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) (coldBlockID uint32,
 		t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	}
 	t.emitEvents(events)
-	return coldBlockID, coldBlockEpoch, decColdBlock
 }
 
 func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 	ptrHash := m.Pointer.PointerHash()
-	t.trackerMu.Lock()
 	if err := t.tombstones.AddPointer(ptrHash, lsn); err != nil {
-		t.trackerMu.Unlock()
 		return err
 	}
-	coldRefs := t.tracker.RemoveMatchingCold(func(_ [16]byte, ref JobRef) bool {
-		return ref.PointerHash == ptrHash
-	})
-	for _, cr := range coldRefs {
-		delete(t.inTransitCold, cr.ItemIDHash)
-	}
-	t.trackerMu.Unlock()
 
 	var events []ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()
+	// Clear popped (!FromSpill) inTransitCold items under st.mu -> trackerMu so
+	// no concurrent refill can race between deleting them and zeroing inTransitCount.
+	t.trackerMu.Lock()
+	if len(t.inTransitCold) > 0 {
+		for id, it := range t.inTransitCold {
+			if it.Pointer == m.Pointer && !it.FromSpill {
+				delete(t.inTransitCold, id)
+			}
+		}
+	}
+	t.trackerMu.Unlock()
+
 	ps := st.ptrs[m.Pointer]
 	var oldDepth int64
 	if ps != nil {
@@ -239,33 +263,24 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			t.tracker.RemoveItem(ip.ItemIDHash)
 			t.trackerMu.Unlock()
 		}
-		// Adjust cold count once for all removed cold refs
-		if nCold := int64(len(coldRefs)); nCold > 0 {
-			st.markColdDirtyLocked(ptrHash)
-			var nColdWheel int64
-			for _, cr := range coldRefs {
-				if cr.StateFlags&jobFlagInColdFIFO == 0 {
-					nColdWheel++
-				}
-			}
-			if ps.coldCount >= nCold {
-				ps.coldCount -= nCold
-			} else {
-				ps.coldCount = 0
-			}
-			if ps.coldWheelCount >= nColdWheel {
-				ps.coldWheelCount -= nColdWheel
-			} else {
-				ps.coldWheelCount = 0
-			}
-			t.coldItemCount.Add(-nCold)
-			t.backlogSize.Add(-nCold)
+		// Zero popped inTransitCold count in O(1).
+		if ps.inTransitCount > 0 {
+			t.inTransitCount.Add(-ps.inTransitCount)
+			t.backlogSize.Add(-ps.inTransitCount)
+			ps.inTransitCount = 0
 		}
-		if ps.coldCount == 0 {
+		// Zero coldCount in O(1) (paired with coldOpDropPtr below).
+		if ps.coldCount > 0 {
+			oldCold := ps.coldCount
+			ps.coldCount = 0
 			ps.coldWheelCount = 0
+			ps.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
 			ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 			ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
 			ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+			t.coldItemCount.Add(-oldCold)
+			t.backlogSize.Add(-oldCold)
+			st.markColdDirtyLocked(ptrHash)
 		}
 		if ps.parked {
 			ps.parked = false
@@ -293,42 +308,33 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 }
 
 func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
-	// 1. Install BulkCancelRule and collect matching pointers & cold refs under QueueTracker.
-	t.trackerMu.Lock()
+	// 1. Install BulkCancelRule (leaf-locked) and resolve affected pointers.
 	t.tombstones.AddBulkRule(BulkCancelRule{
 		GroupScope: m.GroupScope,
 		StartMS:    m.StartMS,
 		EndMS:      m.EndMS,
 		CancelLSN:  lsn,
 	})
-	ptrs := t.tracker.PointersByGroupScope(m.GroupScope)
-	ptrSet := make(map[coldqueue.PointerHash]PointerKey, len(ptrs))
-	for _, p := range ptrs {
-		ptrSet[p.PointerHash()] = p
-	}
-	coldRefs := t.tracker.RemoveMatchingCold(func(gid [16]byte, ref JobRef) bool {
-		if _, ok := ptrSet[ref.PointerHash]; !ok {
-			return false
+	ptrs := t.ptrReg.PointersByGroupScope(m.GroupScope)
+
+	var inTransitDec map[PointerKey]int64
+	t.trackerMu.Lock()
+	if len(t.inTransitCold) > 0 {
+		for id, it := range t.inTransitCold {
+			if it.FromSpill || it.Pointer.Scope.L4 != m.GroupScope || it.Item.EnqueueLSN > lsn {
+				continue
+			}
+			ts := coldqueue.GroupTimestampMS(it.Item.GroupID)
+			if ts >= m.StartMS && ts <= m.EndMS {
+				delete(t.inTransitCold, id)
+				if inTransitDec == nil {
+					inTransitDec = make(map[PointerKey]int64)
+				}
+				inTransitDec[it.Pointer]++
+			}
 		}
-		if ref.EnqueueLSN > lsn {
-			return false
-		}
-		ts := coldqueue.GroupTimestampMS(gid)
-		return ts >= m.StartMS && ts <= m.EndMS
-	})
-	for _, cr := range coldRefs {
-		delete(t.inTransitCold, cr.ItemIDHash)
 	}
 	t.trackerMu.Unlock()
-
-	coldByPtr := make(map[coldqueue.PointerHash]int64)
-	coldWheelByPtr := make(map[coldqueue.PointerHash]int64)
-	for _, cr := range coldRefs {
-		coldByPtr[cr.PointerHash]++
-		if cr.StateFlags&jobFlagInColdFIFO == 0 {
-			coldWheelByPtr[cr.PointerHash]++
-		}
-	}
 
 	// 2. Visit each matching pointer locking ONE QueueStripe at a time.
 	for _, ptr := range ptrs {
@@ -402,29 +408,20 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 			t.trackerMu.Unlock()
 		}
 
-		// Decrement coldCount ONCE for matching cold refs.
-		if nCold := coldByPtr[ptr.PointerHash()]; nCold > 0 {
+		// Reconcile popped (!FromSpill) inTransitCold count for this pointer.
+		if dec := inTransitDec[ptr]; dec > 0 {
+			actual := min(ps.inTransitCount, dec)
+			if actual > 0 {
+				ps.inTransitCount -= actual
+				t.inTransitCount.Add(-actual)
+				t.backlogSize.Add(-actual)
+			}
+		}
+
+		// Mark cold dirty without decrementing ps.coldCount here
+		// (single-accounting-point invariant: coldOpDropGroupTS / pops account for them).
+		if ps.coldCount > 0 {
 			st.markColdDirtyLocked(ptr.PointerHash())
-			if ps.coldCount >= nCold {
-				ps.coldCount -= nCold
-			} else {
-				ps.coldCount = 0
-			}
-			if nWheel := coldWheelByPtr[ptr.PointerHash()]; nWheel > 0 {
-				if ps.coldWheelCount >= nWheel {
-					ps.coldWheelCount -= nWheel
-				} else {
-					ps.coldWheelCount = 0
-				}
-			}
-			if ps.coldCount == 0 {
-				ps.coldWheelCount = 0
-				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
-				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
-				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
-			}
-			t.coldItemCount.Add(-nCold)
-			t.backlogSize.Add(-nCold)
 		}
 
 		newDepth := ps.backlog()

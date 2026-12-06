@@ -119,6 +119,56 @@ func (m *MemColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) err
 	return nil
 }
 
+// MarkDeleted records MVCC-epoch delete markers at retireEpoch for keys.
+func (m *MemColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteKey) error {
+	if retireEpoch == 0 {
+		return fmt.Errorf("statestore/queue: cold index retireEpoch must be > 0: %w", ErrColdIndexInvalidArg)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrColdIndexClosed
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+
+	for i := range keys {
+		k := &keys[i]
+		marker := ColdIndexEntry{
+			ItemIDHash: k.ItemIDHash,
+			GroupID:    k.GroupID,
+			MutLSN:     k.MaxMutLSN,
+			SpillEpoch: retireEpoch,
+			deleted:    true,
+		}
+		byEpoch := m.items[k.ItemIDHash]
+		if byEpoch == nil {
+			byEpoch = make(map[uint64]ColdIndexEntry)
+			m.items[k.ItemIDHash] = byEpoch
+		}
+		byEpoch[retireEpoch] = marker
+
+		gItems := m.groups[k.GroupID]
+		if gItems == nil {
+			gItems = make(map[ItemKey]map[uint64]ColdIndexEntry)
+			m.groups[k.GroupID] = gItems
+		}
+		gByEpoch := gItems[k.ItemIDHash]
+		if gByEpoch == nil {
+			gByEpoch = make(map[uint64]ColdIndexEntry)
+			gItems[k.ItemIDHash] = gByEpoch
+		}
+		gByEpoch[retireEpoch] = marker
+	}
+
+	if retireEpoch > m.maxWrittenEpoch {
+		m.maxWrittenEpoch = retireEpoch
+		m.maxWrittenEpochAtomic.Store(retireEpoch)
+	}
+	return nil
+}
+
 // DeleteKeys removes all item and group records for keys with
 // spillEpoch <= maxSpillEpoch.
 func (m *MemColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error {
@@ -134,8 +184,8 @@ func (m *MemColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKe
 	for i := range keys {
 		k := &keys[i]
 		if byEpoch := m.items[k.ItemIDHash]; byEpoch != nil {
-			for ep := range byEpoch {
-				if ep <= maxSpillEpoch {
+			for ep, ent := range byEpoch {
+				if ep <= maxSpillEpoch && (k.MaxMutLSN == 0 || ent.MutLSN <= k.MaxMutLSN) {
 					delete(byEpoch, ep)
 				}
 			}
@@ -145,8 +195,8 @@ func (m *MemColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKe
 		}
 		if gItems := m.groups[k.GroupID]; gItems != nil {
 			if gByEpoch := gItems[k.ItemIDHash]; gByEpoch != nil {
-				for ep := range gByEpoch {
-					if ep <= maxSpillEpoch {
+				for ep, ent := range gByEpoch {
+					if ep <= maxSpillEpoch && (k.MaxMutLSN == 0 || ent.MutLSN <= k.MaxMutLSN) {
 						delete(gByEpoch, ep)
 					}
 				}
@@ -162,6 +212,40 @@ func (m *MemColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKe
 	return nil
 }
 
+func resolveMemColdEntry(byEpoch map[uint64]ColdIndexEntry, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool) {
+	if len(byEpoch) == 0 {
+		return ColdIndexEntry{}, false
+	}
+	epochs := make([]uint64, 0, len(byEpoch))
+	for ep := range byEpoch {
+		if IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			epochs = append(epochs, ep)
+		}
+	}
+	if len(epochs) == 0 {
+		return ColdIndexEntry{}, false
+	}
+	sort.Slice(epochs, func(i, j int) bool { return epochs[i] > epochs[j] })
+	var maxDeletedMut uint64
+	for _, ep := range epochs {
+		ent := byEpoch[ep]
+		if ent.deleted {
+			if ent.MutLSN == 0 {
+				return ColdIndexEntry{}, false
+			}
+			if ent.MutLSN > maxDeletedMut {
+				maxDeletedMut = ent.MutLSN
+			}
+			continue
+		}
+		if maxDeletedMut > 0 && ent.MutLSN <= maxDeletedMut {
+			continue
+		}
+		return ent, true
+	}
+	return ColdIndexEntry{}, false
+}
+
 // GetItem returns the newest valid entry for itemKey under (maxValidEpoch, aborted).
 func (m *MemColdIndex) GetItem(itemKey ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
 	m.mu.Lock()
@@ -173,24 +257,8 @@ func (m *MemColdIndex) GetItem(itemKey ItemKey, maxValidEpoch uint64, aborted []
 		return ColdIndexEntry{}, false, nil
 	}
 
-	byEpoch := m.items[itemKey]
-	if len(byEpoch) == 0 {
-		return ColdIndexEntry{}, false, nil
-	}
-	var bestEp uint64
-	var best ColdIndexEntry
-	found := false
-	for ep, entry := range byEpoch {
-		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
-			continue
-		}
-		if !found || ep > bestEp {
-			bestEp = ep
-			best = entry
-			found = true
-		}
-	}
-	if !found {
+	best, ok := resolveMemColdEntry(m.items[itemKey], maxValidEpoch, aborted)
+	if !ok {
 		return ColdIndexEntry{}, false, nil
 	}
 	return cloneColdIndexEntry(best, true), true, nil
@@ -215,20 +283,7 @@ func (m *MemColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, abor
 
 	out := make([]ColdIndexEntry, 0, len(gItems))
 	for _, byEpoch := range gItems {
-		var bestEp uint64
-		var best ColdIndexEntry
-		found := false
-		for ep, entry := range byEpoch {
-			if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
-				continue
-			}
-			if !found || ep > bestEp {
-				bestEp = ep
-				best = entry
-				found = true
-			}
-		}
-		if found {
+		if best, ok := resolveMemColdEntry(byEpoch, maxValidEpoch, aborted); ok {
 			out = append(out, cloneColdIndexEntry(best, false))
 		}
 	}

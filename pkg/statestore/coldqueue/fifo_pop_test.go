@@ -61,7 +61,7 @@ func TestPopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 		var injected atomic.Bool
 		var concurrentPopped []ColdItem
 
-		isCanceled := func(_ [16]byte, _ ItemKey, _ uint64) bool {
+		isCanceled := func(_ *ColdItem) bool {
 			if injected.CompareAndSwap(false, true) {
 				// Concurrently append an earlier-AtMS item while PopFIFO is off s.mu!
 				if _, err := st.AppendFIFO(0, ptr, LanePriority, false, []ColdItem{urgent}); err != nil {
@@ -84,7 +84,7 @@ func TestPopFIFORetriesOnConcurrentLanePrioritySort(t *testing.T) {
 		}
 
 		var firstOut []ColdItem
-		if _, err := st.PopFIFO(ctx, 0, ptr, LanePriority, 1, 0, asItemCheck(isCanceled), &firstOut); err != nil {
+		if _, err := st.PopFIFO(ctx, 0, ptr, LanePriority, 1, 0, isCanceled, &firstOut); err != nil {
 			t.Fatalf("PopFIFO #1: %v", err)
 		}
 		if len(firstOut) != 1 {
@@ -183,9 +183,9 @@ func TestConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 		// deterministically read consumedIdx=0 before either commits!
 		var arrived atomic.Int32
 		bothArrived := make(chan struct{})
-		makeBarrierCheck := func() TombstoneCheck {
+		makeBarrierCheck := func() ItemTombstoneCheck {
 			var enteredOnce atomic.Bool
-			return func(_ [16]byte, _ ItemKey, _ uint64) bool {
+			return func(_ *ColdItem) bool {
 				if enteredOnce.CompareAndSwap(false, true) {
 					if arrived.Add(1) == 2 {
 						close(bothArrived)
@@ -208,7 +208,7 @@ func TestConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 			defer wg.Done()
 			chk := makeBarrierCheck()
 			for {
-				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, asItemCheck(chk), &outA)
+				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, chk, &outA)
 				if err != nil {
 					errA = err
 					return
@@ -222,7 +222,7 @@ func TestConcurrentPopFIFONoDoubleDeliverOrPrematureRetire(t *testing.T) {
 			defer wg.Done()
 			chk := makeBarrierCheck()
 			for {
-				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, asItemCheck(chk), &outB)
+				ps, err := st.PopFIFO(ctx, 0, ptr, LaneNormal, 3, 0, chk, &outB)
 				if err != nil {
 					errB = err
 					return
@@ -1001,7 +1001,7 @@ func TestTornMultiPageRecordDoesNotInfiniteLoopPopFIFO(t *testing.T) {
 
 // TestPopFIFOChunkedReadsWithNonNilIsCanceled verifies that PopFIFO on a
 // 4 MiB 0x10 dedicated block uses 256 KiB sequential chunked reads even when a
-// non-nil isCanceled TombstoneCheck is provided (instead of reading the whole 4 MiB block).
+// non-nil isCanceled ItemTombstoneCheck is provided (instead of reading the whole 4 MiB block).
 func TestPopFIFOChunkedReadsWithNonNilIsCanceled(t *testing.T) {
 	s, fs, clk := openTestStore(t, 2014, func(o *Options) {
 		o.PromoteThresholdBytes = 32 << 10

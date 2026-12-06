@@ -42,6 +42,7 @@ const (
 
 	coldIdxFlagIsWheel      uint8 = 1 << 0
 	coldIdxFlagColdLocValid uint8 = 1 << 1
+	coldIdxFlagDeleted      uint8 = 1 << 2
 )
 
 var (
@@ -335,6 +336,9 @@ func encodeColdIdxFlags(e *ColdIndexEntry) uint8 {
 	if e.ColdLoc.Valid {
 		flags |= coldIdxFlagColdLocValid
 	}
+	if e.deleted {
+		flags |= coldIdxFlagDeleted
+	}
 	return flags
 }
 
@@ -384,6 +388,7 @@ func decodeColdIdxItemVal(itemKey ItemKey, spillEpoch uint64, v []byte) (ColdInd
 		Valid:      (flags & coldIdxFlagColdLocValid) != 0,
 	}
 	e.IsWheel = (flags & coldIdxFlagIsWheel) != 0
+	e.deleted = (flags & coldIdxFlagDeleted) != 0
 	e.SpillEpoch = spillEpoch
 	if itemIDLen > 0 {
 		e.ItemID = make([]byte, itemIDLen)
@@ -425,6 +430,7 @@ func decodeColdIdxGroupVal(groupID [16]byte, itemKey ItemKey, spillEpoch uint64,
 		},
 		IsWheel:    (flags & coldIdxFlagIsWheel) != 0,
 		SpillEpoch: spillEpoch,
+		deleted:    (flags & coldIdxFlagDeleted) != 0,
 	}, nil
 }
 
@@ -491,6 +497,70 @@ func (p *PebbleColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) 
 	return nil
 }
 
+// MarkDeleted writes MVCC-epoch delete markers at retireEpoch for keys and
+// advances MaxWrittenEpoch.
+func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteKey) error {
+	if retireEpoch == 0 {
+		return fmt.Errorf("statestore/queue: cold index retireEpoch must be > 0: %w", ErrColdIndexInvalidArg)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.db == nil {
+		return ErrColdIndexClosed
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+
+	b := p.batch
+	b.Reset()
+	var itemKeyBuf [coldIdxItemKeyLen]byte
+	var groupKeyBuf [coldIdxGroupKeyLen]byte
+	var groupValBuf [coldIdxGroupValLen]byte
+	var itemValBuf []byte
+
+	for i := range keys {
+		k := &keys[i]
+		marker := ColdIndexEntry{
+			ItemIDHash: k.ItemIDHash,
+			GroupID:    k.GroupID,
+			MutLSN:     k.MaxMutLSN,
+			SpillEpoch: retireEpoch,
+			deleted:    true,
+		}
+		encodeColdIdxItemKey(&itemKeyBuf, k.ItemIDHash, retireEpoch)
+		itemValBuf = encodeColdIdxItemVal(itemValBuf, &marker)
+		if err := b.Set(itemKeyBuf[:], itemValBuf, nil); err != nil {
+			return err
+		}
+		encodeColdIdxGroupKey(&groupKeyBuf, k.GroupID, k.ItemIDHash, retireEpoch)
+		encodeColdIdxGroupVal(&groupValBuf, &marker)
+		if err := b.Set(groupKeyBuf[:], groupValBuf[:], nil); err != nil {
+			return err
+		}
+	}
+
+	newMax := p.maxWrittenEpoch
+	if retireEpoch > newMax {
+		newMax = retireEpoch
+		var metaBuf [coldIdxMetaValLen]byte
+		encodeColdIdxMeta(&metaBuf, newMax, p.committedEpoch)
+		if err := b.Set(coldIdxMetaKey, metaBuf[:], nil); err != nil {
+			return err
+		}
+	}
+
+	if err := p.db.Apply(b, pebble.NoSync); err != nil {
+		return err
+	}
+	if newMax != p.maxWrittenEpoch {
+		p.maxWrittenEpoch = newMax
+		p.maxWrittenEpochAtomic.Store(newMax)
+	}
+	p.writeSeq++
+	return nil
+}
+
 // DeleteKeys removes 'i' and 'g' records for every key in keys whose
 // spillEpoch <= maxSpillEpoch in a single un-synced Pebble batch.
 func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error {
@@ -526,6 +596,20 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 			}
 			ep := ^binary.BigEndian.Uint64(pk[17:25])
 			if ep <= maxSpillEpoch {
+				if k.MaxMutLSN > 0 {
+					val, valErr := it.ValueAndErr()
+					if valErr != nil {
+						iterErr = valErr
+						break
+					}
+					if len(val) < coldIdxItemValFixedLen {
+						iterErr = fmt.Errorf("%w: item value length %d", ErrColdIndexCorrupt, len(val))
+						break
+					}
+					if binary.LittleEndian.Uint64(val[40:48]) > k.MaxMutLSN {
+						continue
+					}
+				}
 				if err := b.Delete(pk, nil); err != nil {
 					iterErr = err
 					break
@@ -551,6 +635,20 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 			}
 			ep := ^binary.BigEndian.Uint64(pk[33:41])
 			if ep <= maxSpillEpoch {
+				if k.MaxMutLSN > 0 {
+					val, valErr := it.ValueAndErr()
+					if valErr != nil {
+						iterErr = valErr
+						break
+					}
+					if len(val) != coldIdxGroupValLen {
+						iterErr = fmt.Errorf("%w: group value length %d", ErrColdIndexCorrupt, len(val))
+						break
+					}
+					if binary.LittleEndian.Uint64(val[24:32]) > k.MaxMutLSN {
+						continue
+					}
+				}
 				if err := b.Delete(pk, nil); err != nil {
 					iterErr = err
 					break
@@ -601,6 +699,8 @@ func (p *PebbleColdIndex) GetItem(itemKey ItemKey, maxValidEpoch uint64, aborted
 
 	var seekKey [coldIdxItemKeyLen]byte
 	encodeColdIdxItemKey(&seekKey, itemKey, maxValidEpoch)
+	var maxDeletedMut uint64
+	var deletedAll bool
 	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
 		pk := it.Key()
 		if len(pk) != coldIdxItemKeyLen || pk[0] != coldIdxPrefixItem || !bytes.Equal(pk[1:17], itemKey[:]) {
@@ -617,6 +717,19 @@ func (p *PebbleColdIndex) GetItem(itemKey ItemKey, maxValidEpoch uint64, aborted
 		entry, err := decodeColdIdxItemVal(itemKey, ep, val)
 		if err != nil {
 			return ColdIndexEntry{}, false, err
+		}
+		if entry.deleted {
+			if entry.MutLSN == 0 {
+				deletedAll = true
+				break
+			}
+			if entry.MutLSN > maxDeletedMut {
+				maxDeletedMut = entry.MutLSN
+			}
+			continue
+		}
+		if deletedAll || (maxDeletedMut > 0 && entry.MutLSN <= maxDeletedMut) {
+			continue
 		}
 		if err := it.Error(); err != nil {
 			return ColdIndexEntry{}, false, err
@@ -652,8 +765,11 @@ func (p *PebbleColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, a
 	copy(seekKey[1:17], groupID[:])
 
 	var out []ColdIndexEntry
-	var acceptedItem ItemKey
-	hasAccepted := false
+	var curItem ItemKey
+	hasCur := false
+	acceptedCur := false
+	deletedAllCur := false
+	var maxDeletedMutCur uint64
 
 	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
 		pk := it.Key()
@@ -662,7 +778,14 @@ func (p *PebbleColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, a
 		}
 		var itemKey ItemKey
 		copy(itemKey[:], pk[17:33])
-		if hasAccepted && itemKey == acceptedItem {
+		if !hasCur || itemKey != curItem {
+			curItem = itemKey
+			hasCur = true
+			acceptedCur = false
+			deletedAllCur = false
+			maxDeletedMutCur = 0
+		}
+		if acceptedCur || deletedAllCur {
 			continue
 		}
 		ep := ^binary.BigEndian.Uint64(pk[33:41])
@@ -677,9 +800,19 @@ func (p *PebbleColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, a
 		if err != nil {
 			return nil, err
 		}
+		if entry.deleted {
+			if entry.MutLSN == 0 {
+				deletedAllCur = true
+			} else if entry.MutLSN > maxDeletedMutCur {
+				maxDeletedMutCur = entry.MutLSN
+			}
+			continue
+		}
+		if maxDeletedMutCur > 0 && entry.MutLSN <= maxDeletedMutCur {
+			continue
+		}
 		out = append(out, entry)
-		acceptedItem = itemKey
-		hasAccepted = true
+		acceptedCur = true
 	}
 	if err := it.Error(); err != nil {
 		return nil, err

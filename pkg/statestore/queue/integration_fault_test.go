@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -141,9 +143,23 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 	}
 	tbl := sh.Table()
 	st := tbl.Stats()
-	if st.BacklogSize != o.backlogCount() {
-		t.Fatalf("%s: BacklogSize mismatch: table=%d oracle=%d (hot=%d l0=%d cold=%d)",
-			label, st.BacklogSize, o.backlogCount(), st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
+	wantBacklog := o.backlogCount()
+	// Single-accounting-point invariant: cold cancels/deletes/mutates defer
+	// decrementing ColdItemCount until PopFIFO/AdvanceWheel/MaintainCold
+	// physically removes the dead copy from coldqueue. BacklogSize therefore
+	// upper-bounds oracle live backlog whenever ColdItemCount > 0, must never
+	// undercount, and must match exactly when ColdItemCount == 0.
+	if st.BacklogSize < wantBacklog {
+		t.Fatalf("%s: BacklogSize undercount: table=%d oracle=%d (hot=%d l0=%d cold=%d)",
+			label, st.BacklogSize, wantBacklog, st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
+	}
+	if st.HotItemCount+st.L0ItemCount > wantBacklog {
+		t.Fatalf("%s: Hot+L0 exceeds oracle backlog: hot(%d)+l0(%d) > oracle(%d) (cold=%d)",
+			label, st.HotItemCount, st.L0ItemCount, wantBacklog, st.ColdItemCount)
+	}
+	if st.ColdItemCount == 0 && st.BacklogSize != wantBacklog {
+		t.Fatalf("%s: BacklogSize mismatch with cold=0: table=%d oracle=%d (hot=%d l0=%d)",
+			label, st.BacklogSize, wantBacklog, st.HotItemCount, st.L0ItemCount)
 	}
 	if st.InProgCount != o.inProgCount() {
 		t.Fatalf("%s: InProgCount mismatch: table=%d oracle=%d", label, st.InProgCount, o.inProgCount())
@@ -366,6 +382,11 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	coldFS := sim.NewSimFS(sim.NewRand(uint64(seed)*65537 + uint64(crashMode) + 2))
 	// Enforce strict 4 KiB O_DIRECT alignment on every single coldqueue disk I/O!
 	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	// Durable PebbleColdIndex backed by an in-memory VFS so ColdIndex persists
+	// across simulated crashes and reopens just like in production.
+	coldIdxFS := vfs.NewMem()
+	coldIdxCache := pebble.NewCache(2 << 20)
+	defer coldIdxCache.Unref()
 
 	const (
 		shardID      uint32             = 11
@@ -373,7 +394,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		maxParkTTLMS int64              = 5000
 	)
 
-	openStack := func() (*wal.WAL, *coldqueue.ODirectFIFOWheelStore, *Shard) {
+	openStack := func() (*wal.WAL, *coldqueue.ODirectFIFOWheelStore, *PebbleColdIndex, *Shard) {
 		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		if err != nil {
 			t.Fatalf("wal.Open: %v", err)
@@ -388,12 +409,22 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		if err != nil {
 			t.Fatalf("coldqueue.Open: %v", err)
 		}
+		coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/coldidx",
+			FS:            coldIdxFS,
+			Cache:         coldIdxCache,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
 		obs := &recordingObserver{}
 		sh, err := OpenShard(ctx, ShardOptions{
 			ShardID:                 shardID,
 			VShard:                  vshard,
 			WAL:                     w,
 			Cold:                    cold,
+			ColdIndex:               coldIdx,
 			Clock:                   clk,
 			Observer:                obs,
 			Term:                    1,
@@ -409,14 +440,17 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		if err != nil {
 			t.Fatalf("OpenShard: %v", err)
 		}
-		return w, cold, sh
+		return w, cold, coldIdx, sh
 	}
 
-	w, cold, sh := openStack()
+	w, cold, coldIdx, sh := openStack()
 	tbl := sh.Table()
 	defer func() {
 		if sh != nil {
 			_ = sh.Close()
+		}
+		if coldIdx != nil {
+			_ = coldIdx.Close()
 		}
 		if cold != nil {
 			_ = cold.Close()
@@ -476,14 +510,23 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		// Abrupt power loss without calling Close on Shard, WAL, or ColdQueueStore!
 		walFS.Crash(crashMode)
 		coldFS.Crash(crashMode)
+		// Release off-heap mmaps and Pebble LOCK before reopening from durable state.
+		if tbl != nil {
+			_ = tbl.Close()
+		}
+		if coldIdx != nil {
+			_ = coldIdx.Close()
+		}
 		sh = nil
 		tbl = nil
+		coldIdx = nil
 		cold = nil
 		w = nil
 
 		// Real queue.Shard recovery: ColdQueueStore.Recover + install-marker/WAL-loss
-		// checks + 0x13 checkpoint restore + bounded WAL replay strictly > ckptLSN.
-		w, cold, sh = openStack()
+		// checks + 0x13 checkpoint restore + ColdIndex epoch reconciliation +
+		// bounded WAL replay strictly > ckptLSN.
+		w, cold, coldIdx, sh = openStack()
 		tbl = sh.Table()
 		oracle.verifyParity(t, fmt.Sprintf("step=%d(post-crash)", step), sh, clk.NowMS())
 		requireColdCopiesAt(t, ctx, tbl, fmt.Sprintf("step=%d(post-crash)", step))
@@ -1017,7 +1060,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				}
 			}
 
-		case op < 92: // PromoteDue + UnparkExpired + DefragStep
+		case op < 92: // PromoteDue + UnparkExpired + MaintainCold (TrimDeadHead/Wheel + DefragStepItems + GCTombstones)
 			if _, err := tbl.PromoteDue(ctx, now); err != nil {
 				t.Fatalf("step %d: PromoteDue: %v", step, err)
 			}
@@ -1029,8 +1072,12 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 					delete(oracle.parked, p)
 				}
 			}
-			if _, err := cold.DefragStep(ctx, now+120_000, tbl.makeColdTombstoneCheck()); err != nil {
-				t.Fatalf("step %d: DefragStep: %v", step, err)
+			// Pin minCatchupSnapLSN=1 mid-workload so group tombstones aren't
+			// GC'd out from under oracle.canceledGroups while still exercising
+			// TrimDeadHead, TrimDeadWheel, and DefragStepItems. Quiescence runs
+			// MaintainCold with minCatchupSnapLSN=0 for full tombstone GC.
+			if _, err := sh.MaintainCold(ctx, now+120_000, 1); err != nil {
+				t.Fatalf("step %d: MaintainCold: %v", step, err)
 			}
 			defrags++
 
@@ -1141,12 +1188,17 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	oracle.verifyParity(t, "quiescence(pre-drain)", sh, now)
 	requireColdCopiesAt(t, ctx, tbl, "quiescence(pre-drain)")
 	preDrainStats := tbl.Stats()
+	wantDrain := int64(len(oracle.items))
 	if preDrainStats.InProgCount != 0 {
 		t.Fatalf("quiescence(pre-drain): expected 0 in-progress items, got %d", preDrainStats.InProgCount)
 	}
-	if preDrainStats.BacklogSize != int64(len(oracle.items)) {
-		t.Fatalf("quiescence(pre-drain): BacklogSize=%d != claimable oracle items=%d",
-			preDrainStats.BacklogSize, len(oracle.items))
+	if preDrainStats.BacklogSize < wantDrain {
+		t.Fatalf("quiescence(pre-drain): BacklogSize=%d < claimable oracle items=%d",
+			preDrainStats.BacklogSize, wantDrain)
+	}
+	if preDrainStats.ColdItemCount == 0 && preDrainStats.BacklogSize != wantDrain {
+		t.Fatalf("quiescence(pre-drain): BacklogSize=%d != claimable oracle items=%d with cold=0",
+			preDrainStats.BacklogSize, wantDrain)
 	}
 
 	// Drain every pointer and verify exact ascending (AtMS, ItemIDHash) order,
@@ -1228,8 +1280,12 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			t.Fatalf("quiescence: pointer %+v claimed %d items, want %d", ptr, gotIdx, len(wantOrder))
 		}
 	}
-	if totalClaimedDuringDrain != preDrainStats.BacklogSize {
-		t.Fatalf("quiescence: actual claimable jobs (%d) != pre-drain BacklogSize (%d)",
+	if totalClaimedDuringDrain != wantDrain {
+		t.Fatalf("quiescence: actual claimable jobs (%d) != oracle live items (%d)",
+			totalClaimedDuringDrain, wantDrain)
+	}
+	if totalClaimedDuringDrain > preDrainStats.BacklogSize {
+		t.Fatalf("quiescence: actual claimable jobs (%d) > pre-drain BacklogSize (%d)",
 			totalClaimedDuringDrain, preDrainStats.BacklogSize)
 	}
 
@@ -1240,8 +1296,9 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			tbl.trackerMu.Lock()
 			ref, _, tracked := tbl.tracker.GetByItem(it.ItemIDHash)
 			tbl.trackerMu.Unlock()
-			t.Logf("STUCK item id=%s hash=%x enqLSN=%d atMS=%d now=%d inProg=%v tracked=%v ref=%+v",
-				it.ItemID, it.ItemIDHash, it.EnqueueLSN, it.AtMS, now, it.InProg, tracked, ref)
+			coldEnt, inCold := coldCopyEntryOf(tbl, it.ItemIDHash)
+			t.Logf("STUCK item id=%s hash=%x enqLSN=%d atMS=%d now=%d inProg=%v tracked=%v ref=%+v inCold=%v coldEnt=%+v",
+				it.ItemID, it.ItemIDHash, it.EnqueueLSN, it.AtMS, now, it.InProg, tracked, ref, inCold, coldEnt)
 		}
 		t.Fatalf("quiescence: %d oracle items never completed! tblStats=%+v coldStats=%+v", len(oracle.items), tbl.Stats(), cold.Stats())
 	}
@@ -1250,40 +1307,21 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			oracle.totalAcked, oracle.totalCanceled, oracle.totalDeleted, oracle.totalDropped, oracle.totalEnqueued)
 	}
 
-	// Sweep any lazily-canceled or pre-crash orphaned cold entries via PopFIFO +
-	// AdvanceWheel + DefragStep + final empty 0x13 checkpoint.
-	tombCheck := tbl.makeColdTombstoneCheck()
-	for _, ptr := range ptrs {
-		for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
-			for {
-				var dummy []coldqueue.ColdItem
-				ps, err := cold.PopFIFO(ctx, vshard, ptr.PointerHash(), lane, 256, 16<<20, tbl.makeWheelCopyCheck(), &dummy)
-				if err != nil {
-					t.Fatalf("quiescence cold drain PopFIFO: %v", err)
-				}
-				if len(dummy) != 0 {
-					t.Fatalf("quiescence cold drain unexpectedly returned %d live items!", len(dummy))
-				}
-				if ps.ColdEmpty {
-					break
-				}
-			}
+	// Sweep any lazily-canceled or superseded cold entries through Shard.MaintainCold
+	// (TrimDeadHead + TrimDeadWheel + DefragStepItems + GCTombstones) so single-
+	// accounting-point coldCount, BacklogSize, and ColdQueueStore all converge to 0.
+	for pass := 0; pass < 64; pass++ {
+		if _, err := tbl.PromoteDue(ctx, now); err != nil {
+			t.Fatalf("quiescence post-drain PromoteDue pass %d: %v", pass, err)
 		}
-	}
-	if _, _, err := cold.AdvanceWheel(ctx, vshard, now, coldqueue.CascadeBudget{
-		MaxItems:          10000,
-		MaxBytes:          64 << 20,
-		PromoteDeadlineMS: now,
-	}, tbl.makeWheelCopyCheck(), func(batch []coldqueue.ColdItem, _ bool) error {
-		if len(batch) > 0 {
-			return fmt.Errorf("unexpected %d live wheel items at quiescence", len(batch))
+		ms, err := sh.MaintainCold(ctx, now+120_000, 0)
+		if err != nil {
+			t.Fatalf("quiescence MaintainCold pass %d: %v", pass, err)
 		}
-		return nil
-	}); err != nil {
-		t.Fatalf("quiescence AdvanceWheel: %v", err)
-	}
-	if _, err := cold.DefragStep(ctx, now+120_000, tombCheck); err != nil {
-		t.Fatalf("quiescence DefragStep: %v", err)
+		if tbl.Stats().ColdItemCount == 0 && cold.Stats().LiveItems == 0 &&
+			ms.FIFOItemsTrimmed == 0 && ms.WheelItemsTrimmed == 0 && ms.DefragReclaimed == 0 && ms.BlocksFreed == 0 {
+			break
+		}
 	}
 	tail.drain(w, shardID, ops)
 	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
@@ -1291,6 +1329,9 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 	}
 	if err := sh.ReclaimWAL(ctx); err != nil {
 		t.Fatalf("quiescence final ReclaimWAL: %v", err)
+	}
+	if _, err := sh.MaintainCold(ctx, now+120_000, 0); err != nil {
+		t.Fatalf("quiescence final MaintainCold: %v", err)
 	}
 
 	// Verify final Table + ColdQueueStore FDB-style Quiescence Conservation!

@@ -19,6 +19,37 @@ import (
 // when ShardOptions.RecordType is zero.
 const DefaultQueueRecordType wal.RecordType = 18
 
+// SnapshotFileFamily selects the file family within a 2-family catchup snapshot
+// (matching cluster.SnapshotFileFamily).
+type SnapshotFileFamily uint8
+
+const (
+	// SnapshotFamilyBlock files belong to ColdQueueStore (0x10/0x11/0x12/0x13 blocks).
+	SnapshotFamilyBlock SnapshotFileFamily = iota
+	// SnapshotFamilyAux files belong to ColdIndex (e.g. PebbleColdIndex SSTs/MANIFEST).
+	SnapshotFamilyAux
+)
+
+// SnapshotFile describes one pinned file in a queue.Shard catchup snapshot.
+type SnapshotFile struct {
+	Family     SnapshotFileFamily
+	Name       string
+	Size       int64
+	BlockID    uint32
+	BlockType  coldqueue.BlockType
+	BlockEpoch uint64
+}
+
+// SnapshotEngineTagColdIndex is the snapshot engine tag returned when a Shard
+// is backed by both ODirectFIFOWheelStore and ColdIndex.
+const SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v1"
+
+type shardSnapPin struct {
+	coldPinID uint64
+	idxPinID  uint64
+	hasIdxPin bool
+}
+
 // ShardOptions configures a queue.Shard lifecycle owner connecting a *wal.WAL,
 // optional *wal.NodeWALCoordinator, *queue.Table, and coldqueue.ColdQueueStore.
 type ShardOptions struct {
@@ -27,6 +58,7 @@ type ShardOptions struct {
 	WAL        *wal.WAL
 	WALCoord   *wal.NodeWALCoordinator
 	Cold       coldqueue.ColdQueueStore
+	ColdIndex  ColdIndex
 	Clock      sys.Clock
 	Observer   ReadyObserver
 	RecordType wal.RecordType
@@ -76,6 +108,7 @@ type Shard struct {
 	wal        *wal.WAL
 	walCoord   *wal.NodeWALCoordinator
 	cold       coldqueue.ColdQueueStore
+	coldIdx    ColdIndex
 	recordType wal.RecordType
 	baseOpts   TableOptions
 
@@ -85,6 +118,10 @@ type Shard struct {
 
 	commitWaitMu sync.Mutex // leaf lock protecting commitWaitCh only
 	commitWaitCh chan struct{}
+
+	snapPinsMu    sync.Mutex // leaf lock protecting active 2-family snapshot pin mapping
+	nextSnapPinID uint64
+	snapPins      map[uint64]shardSnapPin
 
 	table atomic.Pointer[Table]
 
@@ -138,13 +175,16 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		wal:              w,
 		walCoord:         opts.WALCoord,
 		cold:             opts.Cold,
+		coldIdx:          opts.ColdIndex,
 		recordType:       recType,
 		autoPersistInWAL: opts.AutoPersistInWAL,
 		commitWaitCh:     make(chan struct{}),
+		snapPins:         make(map[uint64]shardSnapPin),
 		baseOpts: TableOptions{
 			VShard:                  opts.VShard,
 			Clock:                   clk,
 			Cold:                    opts.Cold,
+			ColdIndex:               opts.ColdIndex,
 			Observer:                opts.Observer,
 			OverlayBytes:            opts.OverlayBytes,
 			MaxHotDRAMBytes:         opts.MaxHotDRAMBytes,
@@ -201,6 +241,10 @@ func (s *Shard) enterCatchupEmptyLocked() error {
 		if err := s.cold.WipeForInstall(); err != nil {
 			return err
 		}
+	}
+	if s.coldIdx != nil {
+		_ = s.coldIdx.WipeForInstall()
+		_ = s.coldIdx.AbortSnapshotInstall()
 	}
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, 0, 0, 0); err != nil {
@@ -323,6 +367,9 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 		s.lastCheckpointLSN.Store(ckptLSN)
 		s.committedLSN.Store(ckptLSN)
 		s.walLastLSN.Store(ckptLSN)
+	} else if s.coldIdx != nil {
+		// Abort any pre-crash uncommitted ColdIndex spill epochs before WAL replay.
+		tbl.reconcileColdIndexOnOpenLocked(0, nil)
 	}
 
 	// 5. Bounded WAL replay strictly > ckptLSN.
@@ -971,12 +1018,55 @@ func (s *Shard) ReclaimWAL(ctx context.Context) error {
 	return nil
 }
 
+// SnapshotEngineTag returns the catchup snapshot format tag for this shard.
+// When backed by a ColdIndex it returns SnapshotEngineTagColdIndex; otherwise
+// it delegates to ColdQueueStore.
+func (s *Shard) SnapshotEngineTag() string {
+	if s.coldIdx != nil {
+		return SnapshotEngineTagColdIndex
+	}
+	if s.cold != nil {
+		return s.cold.SnapshotEngineTag()
+	}
+	return ""
+}
+
+// BackgroundError returns the most recent asynchronous storage error surfaced
+// by the shard's ColdIndex, or nil if none is active.
+func (s *Shard) BackgroundError() error {
+	if s.coldIdx != nil {
+		return s.coldIdx.BackgroundError()
+	}
+	return nil
+}
+
+// MaintainCold runs one bounded step of cold storage maintenance on the shard's
+// active Table, deriving walOldestRetainedLSN from the shard's WAL checkpoint.
+func (s *Shard) MaintainCold(ctx context.Context, nowMS int64, minCatchupSnapLSN uint64) (ColdMaintStats, error) {
+	if s.closed.Load() {
+		return ColdMaintStats{}, ErrClosed
+	}
+	if s.needsCatchup.Load() || s.installing.Load() {
+		return ColdMaintStats{}, nil
+	}
+	tbl := s.table.Load()
+	if tbl == nil {
+		return ColdMaintStats{}, nil
+	}
+	var walOldestRetainedLSN uint64
+	if s.wal != nil {
+		walOldestRetainedLSN = s.wal.Checkpoint(s.shardID)
+	}
+	return tbl.MaintainCold(ctx, nowMS, walOldestRetainedLSN, minCatchupSnapLSN)
+}
+
 // PinSnapshotWithHandle validates committed, persisted-commit, and durable cold
 // LSN bounds (matching KVShard.pinSnapshot) before pinning a point-in-time
-// snapshot of ColdQueueStore. Rejects needsCatchup with
-// coldqueue.ErrNeedsCatchup and rejects minSnapLSN exceeding committed,
-// persisted-commit, or durable cold LSN with coldqueue.ErrSnapshotTooNew.
-func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []coldqueue.SnapshotFile, unpin func(), err error) {
+// snapshot of ColdQueueStore (and ColdIndex when configured). Rejects
+// needsCatchup with coldqueue.ErrNeedsCatchup and rejects minSnapLSN exceeding
+// committed, persisted-commit, or durable cold LSN with
+// coldqueue.ErrSnapshotTooNew.
+func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error) {
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
@@ -1025,66 +1115,164 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		return 0, 0, nil, nil, fmt.Errorf("%w: cold persisted lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, coldMax, hotCkptLSN)
 	}
 
-	pinID, actualSnapLSN, files, unpin, err = s.cold.PinSnapshotWithHandle(minSnapLSN)
+	coldPinID, actualSnapLSN, coldFiles, coldUnpin, err := s.cold.PinSnapshotWithHandle(minSnapLSN)
 	if err != nil {
 		return 0, 0, nil, nil, err
 	}
 	if actualSnapLSN < minSnapLSN {
-		unpin()
+		coldUnpin()
 		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d < min snap lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, minSnapLSN)
 	}
 	if actualSnapLSN > hotCkptLSN {
-		unpin()
+		coldUnpin()
 		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, hotCkptLSN)
 	}
 	if actualSnapLSN > committed {
-		unpin()
+		coldUnpin()
 		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d > committed lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, committed)
 	}
 	if actualSnapLSN > persisted {
-		unpin()
+		coldUnpin()
 		return 0, 0, nil, nil, fmt.Errorf("%w: pinned snap lsn %d > persisted committed lsn %d", coldqueue.ErrSnapshotTooNew, actualSnapLSN, persisted)
 	}
-	return pinID, actualSnapLSN, files, unpin, nil
+
+	outFiles := make([]SnapshotFile, 0, len(coldFiles))
+	for _, f := range coldFiles {
+		outFiles = append(outFiles, SnapshotFile{
+			Family:     SnapshotFamilyBlock,
+			Name:       f.Name,
+			Size:       f.Size,
+			BlockID:    f.BlockID,
+			BlockType:  f.BlockType,
+			BlockEpoch: f.BlockEpoch,
+		})
+	}
+
+	var (
+		idxPinID uint64
+		idxUnpin func()
+	)
+	if s.coldIdx != nil {
+		var idxFiles []ColdIndexSnapshotFile
+		var idxErr error
+		idxPinID, idxFiles, idxUnpin, idxErr = s.coldIdx.PinSnapshotWithHandle()
+		if idxErr != nil {
+			coldUnpin()
+			return 0, 0, nil, nil, idxErr
+		}
+		for _, f := range idxFiles {
+			outFiles = append(outFiles, SnapshotFile{
+				Family: SnapshotFamilyAux,
+				Name:   f.Name,
+				Size:   f.Size,
+			})
+		}
+	}
+
+	s.snapPinsMu.Lock()
+	s.nextSnapPinID++
+	shardPinID := s.nextSnapPinID
+	if s.snapPins == nil {
+		s.snapPins = make(map[uint64]shardSnapPin)
+	}
+	s.snapPins[shardPinID] = shardSnapPin{
+		coldPinID: coldPinID,
+		idxPinID:  idxPinID,
+		hasIdxPin: s.coldIdx != nil,
+	}
+	s.snapPinsMu.Unlock()
+
+	var once sync.Once
+	unpin = func() {
+		once.Do(func() {
+			s.snapPinsMu.Lock()
+			delete(s.snapPins, shardPinID)
+			s.snapPinsMu.Unlock()
+			coldUnpin()
+			if idxUnpin != nil {
+				idxUnpin()
+			}
+		})
+	}
+	return shardPinID, actualSnapLSN, outFiles, unpin, nil
 }
 
-// ReadSnapshotChunkForPin reads a chunk from a file belonging to pinID.
-func (s *Shard) ReadSnapshotChunkForPin(pinID uint64, name string, off int64, buf []byte) (int, error) {
+// ReadSnapshotChunkForPin reads a chunk from a file belonging to pinID in the
+// given snapshot file family.
+func (s *Shard) ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
 	}
-	if s.cold == nil {
+	s.snapPinsMu.Lock()
+	pin, ok := s.snapPins[pinID]
+	s.snapPinsMu.Unlock()
+	if !ok {
+		return 0, coldqueue.ErrSnapshotNotFound
+	}
+	switch family {
+	case SnapshotFamilyBlock:
+		if s.cold == nil {
+			return 0, ErrInvalidArg
+		}
+		return s.cold.ReadSnapshotChunkForPin(pin.coldPinID, name, off, buf)
+	case SnapshotFamilyAux:
+		if !pin.hasIdxPin || s.coldIdx == nil {
+			return 0, ErrInvalidArg
+		}
+		return s.coldIdx.ReadSnapshotChunkForPin(pin.idxPinID, name, off, buf)
+	default:
 		return 0, ErrInvalidArg
 	}
-	return s.cold.ReadSnapshotChunkForPin(pinID, name, off, buf)
 }
 
-// WriteSnapshotChunk writes one chunk of a snapshot file during install.
-func (s *Shard) WriteSnapshotChunk(name string, off int64, data []byte) error {
+// WriteSnapshotChunk writes one chunk of a snapshot file in the given family
+// during install.
+func (s *Shard) WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
 	if !s.installing.Load() {
 		return fmt.Errorf("statestore/queue: snapshot install not active: %w", ErrInvalidArg)
 	}
-	if s.cold == nil {
+	switch family {
+	case SnapshotFamilyBlock:
+		if s.cold == nil {
+			return ErrInvalidArg
+		}
+		return s.cold.WriteSnapshotChunk(name, off, data)
+	case SnapshotFamilyAux:
+		if s.coldIdx == nil {
+			return ErrInvalidArg
+		}
+		return s.coldIdx.WriteSnapshotChunk(name, off, data)
+	default:
 		return ErrInvalidArg
 	}
-	return s.cold.WriteSnapshotChunk(name, off, data)
 }
 
-// FinalizeSnapshotFile durably finalizes one snapshot file during install.
-func (s *Shard) FinalizeSnapshotFile(name string) error {
+// FinalizeSnapshotFile durably finalizes one snapshot file in the given family
+// during install.
+func (s *Shard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
 	if !s.installing.Load() {
 		return fmt.Errorf("statestore/queue: snapshot install not active: %w", ErrInvalidArg)
 	}
-	if s.cold == nil {
+	switch family {
+	case SnapshotFamilyBlock:
+		if s.cold == nil {
+			return ErrInvalidArg
+		}
+		return s.cold.FinalizeSnapshotFile(name)
+	case SnapshotFamilyAux:
+		if s.coldIdx == nil {
+			return ErrInvalidArg
+		}
+		return s.coldIdx.FinalizeSnapshotFile(name)
+	default:
 		return ErrInvalidArg
 	}
-	return s.cold.FinalizeSnapshotFile(name)
 }
 
 // TruncateWAL durably appends a RecShardTruncate discarding uncommitted WAL
@@ -1288,6 +1476,12 @@ func (s *Shard) WipeForInstall() error {
 			return err
 		}
 	}
+	if s.coldIdx != nil {
+		if err := s.coldIdx.WipeForInstall(); err != nil {
+			s.installing.Store(false)
+			return err
+		}
+	}
 	newTbl, err := s.newTable()
 	if err != nil {
 		s.installing.Store(false)
@@ -1344,6 +1538,11 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 			if err := s.cold.ResetFromSnapshot(ctx); err != nil {
 				return err
 			}
+		}
+	}
+	if s.coldIdx != nil {
+		if err := s.coldIdx.CommitSnapshotInstall(); err != nil {
+			return err
 		}
 	}
 
@@ -1448,13 +1647,18 @@ func (s *Shard) AbortSnapshotInstall() error {
 	if s.cold != nil {
 		err = s.cold.AbortSnapshotInstall()
 	}
+	if s.coldIdx != nil {
+		if idxErr := s.coldIdx.AbortSnapshotInstall(); idxErr != nil && err == nil {
+			err = idxErr
+		}
+	}
 	s.installing.Store(false)
 	return err
 }
 
 // Close fences the shard, drains in-flight WAL staging and reclaim/apply paths,
 // closes the owned Table, and unregisters the shard from WALCoord without
-// closing the externally provided WAL or ColdQueueStore.
+// closing the externally provided WAL, ColdQueueStore, or ColdIndex.
 func (s *Shard) Close() error {
 	s.fenced.Store(true)
 	s.stageGen.Add(1)
@@ -1471,6 +1675,10 @@ func (s *Shard) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	s.snapPinsMu.Lock()
+	clear(s.snapPins)
+	s.snapPinsMu.Unlock()
+
 	var firstErr error
 	if tbl := s.table.Swap(nil); tbl != nil {
 		if err := tbl.Close(); err != nil {

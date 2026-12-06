@@ -59,13 +59,18 @@ type ColdIndexEntry struct {
 	IsWheel     bool
 	SpillEpoch  uint64
 	ItemID      []byte
+	deleted     bool // MVCC-epoch delete marker (coldIdxFlagDeleted); never returned to callers
 }
 
 // ColdIndexDeleteKey identifies the item and group index records to purge for
-// an item when deleting entries up to a maximum spill epoch.
+// an item when deleting entries up to a maximum spill epoch. When MaxMutLSN > 0,
+// only records whose MutLSN <= MaxMutLSN are deleted so a deferred stale-copy
+// delete never clobbers a newer mutated copy re-spilled in the same or earlier
+// epoch.
 type ColdIndexDeleteKey struct {
 	ItemIDHash ItemKey
 	GroupID    [16]byte
+	MaxMutLSN  uint64
 }
 
 // ColdIndexSnapshotFile describes one file exported by ColdIndex as part of a
@@ -84,6 +89,13 @@ type ColdIndex interface {
 	// and updates MaxWrittenEpoch in one atomic un-synced batch.
 	// spillEpoch must be > 0.
 	PutBatch(spillEpoch uint64, entries []ColdIndexEntry) error
+
+	// MarkDeleted writes MVCC-epoch delete markers tagged with retireEpoch for
+	// each key in keys and updates MaxWrittenEpoch. Markers flush durably with
+	// the next Flush BEFORE WriteCheckpoint(0x13) so crashes after checkpoint
+	// never resurrect retired entries, while crashes before checkpoint ignore
+	// retireEpoch via abortedEpochs. retireEpoch must be > 0.
+	MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteKey) error
 
 	// DeleteKeys removes 'i' and 'g' records for each key whose
 	// spillEpoch <= maxSpillEpoch so deferred deletes never touch entries

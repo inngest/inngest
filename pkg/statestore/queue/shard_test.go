@@ -357,16 +357,16 @@ func TestQueueShardPinSnapshotValidationAndCatchupInstall(t *testing.T) {
 	buf := make([]byte, 64<<10)
 	for _, f := range files {
 		for off := int64(0); off < f.Size; {
-			n, rErr := leader.ReadSnapshotChunkForPin(pinID, f.Name, off, buf)
+			n, rErr := leader.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
 			if rErr != nil {
 				t.Fatalf("ReadSnapshotChunkForPin(%s): %v", f.Name, rErr)
 			}
-			if err := follower.WriteSnapshotChunk(f.Name, off, buf[:n]); err != nil {
+			if err := follower.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]); err != nil {
 				t.Fatalf("WriteSnapshotChunk(%s): %v", f.Name, err)
 			}
 			off += int64(n)
 		}
-		if err := follower.FinalizeSnapshotFile(f.Name); err != nil {
+		if err := follower.FinalizeSnapshotFile(f.Family, f.Name); err != nil {
 			t.Fatalf("FinalizeSnapshotFile(%s): %v", f.Name, err)
 		}
 	}

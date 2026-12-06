@@ -98,164 +98,176 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash ItemKey) (Stor
 			}, mutLSN, nil
 		}
 
-		// 2. Look up live JobRef in GroupJobTracker.
+		// 2. Look up live Hot/L0/InProg JobRef in GroupJobTracker (and any
+		// inTransitCold item currently moving between ColdQueueStore and HeadWindow).
 		t.trackerMu.Lock()
 		ref, gid, tracked := t.tracker.GetByItem(itemIDHash)
-		var ptr PointerKey
-		var hasPtr bool
-		var canceled bool
 		var inTransit inTransitColdItem
 		var hasInTransit bool
-		if tracked {
-			ptr, hasPtr = t.tracker.LookupPointer(ref.PointerHash)
-			if hasPtr && t.tombstones.HasAny() {
-				canceled = t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, itemIDHash, ref.EnqueueLSN)
-			}
-			if !canceled && ref.StateFlags&jobFlagInCold != 0 {
-				inTransit, hasInTransit = t.inTransitCold[itemIDHash]
-			}
+		if !tracked {
+			inTransit, hasInTransit = t.inTransitCold[itemIDHash]
 		}
 		t.trackerMu.Unlock()
 
-		if !tracked || !hasPtr || canceled {
+		if tracked {
+			ptr, hasPtr := t.ptrReg.Lookup(ref.PointerHash)
+			canceled := false
+			if hasPtr && t.tombstones.HasAny() {
+				canceled = t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, itemIDHash, ref.EnqueueLSN)
+			}
+			if !hasPtr || canceled {
+				return StoredItem{}, 0, ErrNotFound
+			}
+
+			switch {
+			case ref.StateFlags&jobFlagInProg != 0:
+				// Retry loop will pick up InProg or new tier if it just transitioned.
+				continue
+
+			case ref.StateFlags&jobFlagInHot != 0:
+				st := t.stripeOf(ptr)
+				st.mu.Lock()
+				ps := st.ptrs[ptr]
+				var entry hotEntry
+				var found bool
+				var idB, ckB, plB []byte
+				var readErr error
+				if ps != nil {
+					entry, found = ps.hw.GetByID(itemIDHash)
+					if found {
+						idB, ckB, plB, readErr = t.arena.ReadPackedItemCopy(entry.ArenaHandle, entry.EncodedLen)
+					}
+				}
+				st.mu.Unlock()
+				if found && readErr == nil {
+					return StoredItem{
+						Pointer:             ptr,
+						ItemID:              idB,
+						ItemIDHash:          entry.ItemIDHash,
+						GroupID:             entry.GroupID,
+						AtMS:                entry.AtMS,
+						EnqueueLSN:          entry.EnqueueLSN,
+						Flags:               entry.Flags,
+						ConstraintKeys:      ckB,
+						Payload:             plB,
+						Attempt:             entry.Attempt,
+						ScavengeCount:       entry.ScavengeCount,
+						ProvisionalExpiries: entry.ProvisionalExpiries,
+						Location:            ItemLocHot,
+					}, entry.mutLSN(), nil
+				}
+				continue
+
+			case ref.StateFlags&jobFlagInL0 != 0:
+				st := t.stripeOf(ptr)
+				st.mu.Lock()
+				l0Ent, found := t.l0.Get(itemIDHash)
+				var idB, ckB, plB []byte
+				var readErr error
+				if found {
+					idB, ckB, plB, readErr = t.arena.ReadPackedItemCopy(l0Ent.Entry.ArenaHandle, l0Ent.Entry.EncodedLen)
+				}
+				st.mu.Unlock()
+				if found && readErr == nil {
+					return StoredItem{
+						Pointer:             l0Ent.Pointer,
+						ItemID:              idB,
+						ItemIDHash:          l0Ent.Entry.ItemIDHash,
+						GroupID:             l0Ent.Entry.GroupID,
+						AtMS:                l0Ent.Entry.AtMS,
+						EnqueueLSN:          l0Ent.Entry.EnqueueLSN,
+						Flags:               l0Ent.Entry.Flags,
+						ConstraintKeys:      ckB,
+						Payload:             plB,
+						Attempt:             l0Ent.Entry.Attempt,
+						ScavengeCount:       l0Ent.Entry.ScavengeCount,
+						ProvisionalExpiries: l0Ent.Entry.ProvisionalExpiries,
+						Location:            ItemLocL0,
+					}, l0Ent.Entry.mutLSN(), nil
+				}
+				continue
+
+			default:
+				return StoredItem{}, 0, ErrNotFound
+			}
+		}
+
+		// 3. Not tracked in Hot/L0/InProg: check inTransitCold, then ColdIndex + ColdQueueStore.
+		if hasInTransit {
+			mutLSN := coldItemMutLSN(&inTransit.Item)
+			if !t.tombstones.IsColdItemDead(
+				inTransit.Pointer.Scope.L4,
+				inTransit.Pointer.PointerHash(),
+				inTransit.Item.GroupID,
+				itemIDHash,
+				inTransit.Item.EnqueueLSN,
+				mutLSN,
+			) {
+				return storedItemFromCold(inTransit.Pointer, &inTransit.Item), mutLSN, nil
+			}
+		}
+
+		ent, ptr, ok := t.lookupLiveColdItem(itemIDHash)
+		if !ok {
+			return StoredItem{}, 0, ErrNotFound
+		}
+		if t.cold == nil {
+			return StoredItem{}, 0, ErrNotFound
+		}
+		ciStore, ok := t.cold.(coldInspectionStore)
+		if !ok {
 			return StoredItem{}, 0, ErrNotFound
 		}
 
-		switch {
-		case ref.StateFlags&jobFlagInProg != 0:
-			// Retry loop will pick up InProg or new tier if it just transitioned.
-			continue
-
-		case ref.StateFlags&jobFlagInHot != 0:
-			st := t.stripeOf(ptr)
-			st.mu.Lock()
-			ps := st.ptrs[ptr]
-			var entry hotEntry
-			var found bool
-			var idB, ckB, plB []byte
-			var readErr error
-			if ps != nil {
-				entry, found = ps.hw.GetByID(itemIDHash)
-				if found {
-					idB, ckB, plB, readErr = t.arena.ReadPackedItemCopy(entry.ArenaHandle, entry.EncodedLen)
-				}
-			}
-			st.mu.Unlock()
-			if found && readErr == nil {
-				return StoredItem{
-					Pointer:             ptr,
-					ItemID:              idB,
-					ItemIDHash:          entry.ItemIDHash,
-					GroupID:             entry.GroupID,
-					AtMS:                entry.AtMS,
-					EnqueueLSN:          entry.EnqueueLSN,
-					Flags:               entry.Flags,
-					ConstraintKeys:      ckB,
-					Payload:             plB,
-					Attempt:             entry.Attempt,
-					ScavengeCount:       entry.ScavengeCount,
-					ProvisionalExpiries: entry.ProvisionalExpiries,
-					Location:            ItemLocHot,
-				}, entry.mutLSN(), nil
-			}
-			continue
-
-		case ref.StateFlags&jobFlagInL0 != 0:
-			st := t.stripeOf(ptr)
-			st.mu.Lock()
-			l0Ent, found := t.l0.Get(itemIDHash)
-			var idB, ckB, plB []byte
-			var readErr error
-			if found {
-				idB, ckB, plB, readErr = t.arena.ReadPackedItemCopy(l0Ent.Entry.ArenaHandle, l0Ent.Entry.EncodedLen)
-			}
-			st.mu.Unlock()
-			if found && readErr == nil {
-				return StoredItem{
-					Pointer:             l0Ent.Pointer,
-					ItemID:              idB,
-					ItemIDHash:          l0Ent.Entry.ItemIDHash,
-					GroupID:             l0Ent.Entry.GroupID,
-					AtMS:                l0Ent.Entry.AtMS,
-					EnqueueLSN:          l0Ent.Entry.EnqueueLSN,
-					Flags:               l0Ent.Entry.Flags,
-					ConstraintKeys:      ckB,
-					Payload:             plB,
-					Attempt:             l0Ent.Entry.Attempt,
-					ScavengeCount:       l0Ent.Entry.ScavengeCount,
-					ProvisionalExpiries: l0Ent.Entry.ProvisionalExpiries,
-					Location:            ItemLocL0,
-				}, l0Ent.Entry.mutLSN(), nil
-			}
-			continue
-
-		case ref.StateFlags&jobFlagInCold != 0:
-			if hasInTransit {
-				mutLSN := max(ref.mutLSN(), coldItemMutLSN(&inTransit.Item))
-				return storedItemFromCold(ptr, &inTransit.Item), mutLSN, nil
-			}
-			if t.cold == nil {
-				return StoredItem{}, 0, ErrNotFound
-			}
-			ciStore, ok := t.cold.(coldInspectionStore)
-			if !ok {
-				return StoredItem{}, 0, ErrNotFound
-			}
-			t.coldGateMu.Lock()
-			t.trackerMu.Lock()
-			curRef, curGID, stillTracked := t.tracker.GetByItem(itemIDHash)
-			var curInTransit inTransitColdItem
-			var curHasInTransit bool
-			curCanceled := false
-			if stillTracked {
-				if p2, pok := t.tracker.LookupPointer(curRef.PointerHash); pok {
-					ptr = p2
-				}
-				if t.tombstones.HasAny() {
-					curCanceled = t.tombstones.IsColdItemCanceled(ptr.Scope.L4, curRef.PointerHash, curGID, itemIDHash, curRef.EnqueueLSN)
-				}
-				if !curCanceled && curRef.StateFlags&jobFlagInCold != 0 {
-					curInTransit, curHasInTransit = t.inTransitCold[itemIDHash]
-				}
-			}
+		t.coldGateMu.Lock()
+		// Re-check if item transitioned into Hot/L0/InProg or inTransitCold
+		// while waiting for coldGateMu.
+		t.trackerMu.Lock()
+		if t.tracker.HasItem(itemIDHash) {
 			t.trackerMu.Unlock()
-			if !stillTracked || curCanceled {
-				t.coldGateMu.Unlock()
-				return StoredItem{}, 0, ErrNotFound
+			t.coldGateMu.Unlock()
+			continue
+		}
+		curInTransit, curHasInTransit := t.inTransitCold[itemIDHash]
+		t.trackerMu.Unlock()
+		if curHasInTransit {
+			t.coldGateMu.Unlock()
+			mutLSN := coldItemMutLSN(&curInTransit.Item)
+			if !t.tombstones.IsColdItemDead(
+				curInTransit.Pointer.Scope.L4,
+				curInTransit.Pointer.PointerHash(),
+				curInTransit.Item.GroupID,
+				itemIDHash,
+				curInTransit.Item.EnqueueLSN,
+				mutLSN,
+			) {
+				return storedItemFromCold(curInTransit.Pointer, &curInTransit.Item), mutLSN, nil
 			}
-			if curHasInTransit {
-				t.coldGateMu.Unlock()
-				mutLSN := max(curRef.mutLSN(), coldItemMutLSN(&curInTransit.Item))
-				return storedItemFromCold(ptr, &curInTransit.Item), mutLSN, nil
-			}
-			if curRef.StateFlags&jobFlagInCold == 0 {
-				t.coldGateMu.Unlock()
+			return StoredItem{}, 0, ErrNotFound
+		}
+		if t.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, ent.GroupID, itemIDHash, ent.EnqueueLSN, ent.MutLSN) {
+			t.coldGateMu.Unlock()
+			return StoredItem{}, 0, ErrNotFound
+		}
+		// Refresh ColdIndex entry under coldGateMu in case a concurrent spill/relocation
+		// updated ColdLoc or MutLSN while waiting for coldGateMu.
+		if ent2, ptr2, ok2 := t.lookupLiveColdItem(itemIDHash); ok2 {
+			ent = ent2
+			ptr = ptr2
+		}
+		coldItem, found, err := ciStore.ReadItemAt(ctx, t.vshard, ent.PointerHash, itemIDHash, ent.EnqueueLSN, ent.MutLSN, ent.AtMS, ent.ColdLoc)
+		t.coldGateMu.Unlock()
+		if err != nil {
+			return StoredItem{}, 0, err
+		}
+		if !found {
+			if attempt < 4 {
 				continue
 			}
-			var hint coldqueue.ColdLocHint
-			if curRef.StateFlags&jobFlagHasColdLoc != 0 {
-				hint = coldqueue.ColdLocHint{
-					BlockID:    curRef.ColdBlockID,
-					BlockEpoch: curRef.ColdBlockEpoch,
-					SlotOrPage: curRef.ColdSlot,
-					BlockType:  curRef.ColdBlkType,
-					Valid:      true,
-				}
-			}
-			coldItem, found, err := ciStore.ReadItemAt(ctx, t.vshard, curRef.PointerHash, itemIDHash, curRef.EnqueueLSN, curRef.mutLSN(), curRef.AtMS, hint)
-			t.coldGateMu.Unlock()
-			if err != nil {
-				return StoredItem{}, 0, err
-			}
-			if !found {
-				return StoredItem{}, 0, ErrNotFound
-			}
-			mutLSN := max(curRef.mutLSN(), coldItemMutLSN(&coldItem))
-			return storedItemFromCold(ptr, &coldItem), mutLSN, nil
-
-		default:
 			return StoredItem{}, 0, ErrNotFound
 		}
+		mutLSN := max(ent.MutLSN, coldItemMutLSN(&coldItem))
+		return storedItemFromCold(ptr, &coldItem), mutLSN, nil
 	}
 	return StoredItem{}, 0, ErrNotFound
 }
@@ -365,7 +377,8 @@ func (t *Table) PeekPointer(ctx context.Context, req PeekPointerReq) ([]StoredIt
 	}
 	st.mu.Unlock()
 
-	// 2. Collect any inTransitCold items for req.Pointer.
+	// 2. Collect any live inTransitCold items for req.Pointer.
+	ptrHash := req.Pointer.PointerHash()
 	t.trackerMu.Lock()
 	for id, it := range t.inTransitCold {
 		if it.Pointer != req.Pointer {
@@ -377,103 +390,67 @@ func (t *Table) PeekPointer(ctx context.Context, req PeekPointerReq) ([]StoredIt
 		if !inRange(it.Item.AtMS) {
 			continue
 		}
+		if t.tombstones.IsColdItemDead(req.Pointer.Scope.L4, ptrHash, it.Item.GroupID, id, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
+			continue
+		}
 		seen[id] = struct{}{}
 		out = append(out, storedItemFromCold(req.Pointer, &it.Item))
 	}
 	t.trackerMu.Unlock()
 
-	// 3. Collect from ColdQueueStore (LanePriority + LaneNormal) under coldGateMu.
+	// 3. Collect from ColdQueueStore (LanePriority + LaneNormal + Cold Wheel) under coldGateMu.
 	if hasCold && t.cold != nil {
+		// isStale drops canceled and superseded copies inside PeekFIFO/PeekWheel
+		// so they do not consume maxItems and the returned page stays full.
+		isStale := func(ci coldqueue.ColdItem) bool {
+			return t.tombstones.IsColdItemDead(req.Pointer.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
+		}
+		var prioItems, normItems, wheelItems []coldqueue.ColdItem
+		var err error
+		t.coldGateMu.Lock()
 		if ciStore, ok := t.cold.(coldInspectionStore); ok {
-			ptrHash := req.Pointer.PointerHash()
-			// isStale drops canceled items and copies older than the tracked
-			// revision inside PeekFIFO, so they do not use up maxItems and the
-			// page stays full.
-			isStale := func(ci coldqueue.ColdItem) bool {
-				return !t.tracker.IsLiveColdItemMut(true, ptrHash, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
-			}
-			t.coldGateMu.Lock()
-			prioItems, err := ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LanePriority, req.FromMS, req.UntilMS, maxItems, isStale)
-			var normItems []coldqueue.ColdItem
+			prioItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LanePriority, req.FromMS, req.UntilMS, maxItems, isStale)
 			if err == nil {
 				normItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LaneNormal, req.FromMS, req.UntilMS, maxItems, isStale)
 			}
-			t.coldGateMu.Unlock()
-			if err != nil {
-				return nil, err
-			}
-
-			appendCold := func(items []coldqueue.ColdItem) {
-				if len(items) == 0 {
-					return
-				}
-				t.trackerMu.Lock()
-				for i := range items {
-					ci := &items[i]
-					if _, dup := seen[ci.ItemIDHash]; dup {
-						continue
-					}
-					if !inRange(ci.AtMS) {
-						continue
-					}
-					ref, _, ok := t.tracker.GetByItem(ci.ItemIDHash)
-					if !ok || ref.StateFlags&jobFlagInCold == 0 || ref.EnqueueLSN != ci.EnqueueLSN || coldItemMutLSN(ci) < ref.mutLSN() {
-						continue
-					}
-					seen[ci.ItemIDHash] = struct{}{}
-					out = append(out, storedItemFromCold(req.Pointer, ci))
-				}
-				t.trackerMu.Unlock()
-			}
-			appendCold(prioItems)
-			appendCold(normItems)
-
-			// 4. Collect from ColdQueueStore timing wheel (0x12 / 0x11 wheel slots)
-			// when this pointer has far-future (> L0 horizon) cold wheel items.
-			if hasColdWheel {
-				t.trackerMu.Lock()
-				wheelRefs := t.tracker.ColdWheelRefsByPointer(ptrHash, req.FromMS, req.UntilMS)
-				t.trackerMu.Unlock()
-				if len(wheelRefs) > 0 {
-					sort.Slice(wheelRefs, func(i, j int) bool {
-						if wheelRefs[i].AtMS != wheelRefs[j].AtMS {
-							return wheelRefs[i].AtMS < wheelRefs[j].AtMS
-						}
-						return wheelRefs[i].ItemIDHash.Less(wheelRefs[j].ItemIDHash)
-					})
-					var wheelItems []coldqueue.ColdItem
-					t.coldGateMu.Lock()
-					for _, ref := range wheelRefs {
-						if len(wheelItems) >= maxItems {
-							break
-						}
-						if _, dup := seen[ref.ItemIDHash]; dup {
-							continue
-						}
-						var hint coldqueue.ColdLocHint
-						if ref.StateFlags&jobFlagHasColdLoc != 0 {
-							hint = coldqueue.ColdLocHint{
-								BlockID:    ref.ColdBlockID,
-								BlockEpoch: ref.ColdBlockEpoch,
-								SlotOrPage: ref.ColdSlot,
-								BlockType:  ref.ColdBlkType,
-								Valid:      true,
-							}
-						}
-						ci, found, rerr := ciStore.ReadItemAt(ctx, t.vshard, ptrHash, ref.ItemIDHash, ref.EnqueueLSN, ref.mutLSN(), ref.AtMS, hint)
-						if rerr != nil {
-							t.coldGateMu.Unlock()
-							return nil, rerr
-						}
-						if found {
-							wheelItems = append(wheelItems, ci)
-						}
-					}
-					t.coldGateMu.Unlock()
-					appendCold(wheelItems)
-				}
+		}
+		if err == nil && hasColdWheel {
+			if wStore, ok := t.cold.(coldqueue.ColdWheelInspectionStore); ok {
+				wheelItems, err = wStore.PeekWheel(ctx, t.vshard, ptrHash, req.FromMS, req.UntilMS, maxItems, isStale)
 			}
 		}
+		t.coldGateMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+
+		appendCold := func(items []coldqueue.ColdItem) {
+			if len(items) == 0 {
+				return
+			}
+			t.trackerMu.Lock()
+			for i := range items {
+				ci := &items[i]
+				if _, dup := seen[ci.ItemIDHash]; dup {
+					continue
+				}
+				if !inRange(ci.AtMS) {
+					continue
+				}
+				if isStale(*ci) {
+					continue
+				}
+				if t.tracker.HasItem(ci.ItemIDHash) {
+					continue
+				}
+				seen[ci.ItemIDHash] = struct{}{}
+				out = append(out, storedItemFromCold(req.Pointer, ci))
+			}
+			t.trackerMu.Unlock()
+		}
+		appendCold(prioItems)
+		appendCold(normItems)
+		appendCold(wheelItems)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -654,6 +631,9 @@ func (t *Table) InspectItemByReq(ctx context.Context, req InspectItemReq) (ItemI
 			if it.Pointer != item.Pointer || id == itemIDHash {
 				continue
 			}
+			if t.tombstones.IsColdItemDead(item.Pointer.Scope.L4, ptrHash, it.Item.GroupID, id, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
+				continue
+			}
 			if it.Item.AtMS < item.AtMS || (it.Item.AtMS == item.AtMS && id.Less(item.ItemIDHash)) {
 				inTransitAhead++
 			}
@@ -669,30 +649,20 @@ func (t *Table) InspectItemByReq(ctx context.Context, req InspectItemReq) (ItemI
 			var estErr error
 			if t.cold != nil {
 				if ciStore, ok := t.cold.(coldInspectionStore); ok {
-					ptrHash := item.Pointer.PointerHash()
 					t.coldGateMu.Lock()
-					t.trackerMu.Lock()
-					ref, _, tracked := t.tracker.GetByItem(itemIDHash)
 					var hint coldqueue.ColdLocHint
-					if tracked && ref.StateFlags&jobFlagHasColdLoc != 0 {
-						hint = coldqueue.ColdLocHint{
-							BlockID:    ref.ColdBlockID,
-							BlockEpoch: ref.ColdBlockEpoch,
-							SlotOrPage: ref.ColdSlot,
-							BlockType:  ref.ColdBlkType,
-							Valid:      true,
-						}
+					if ent, _, ok := t.lookupLiveColdItem(itemIDHash); ok && ent.ColdLoc.Valid {
+						hint = ent.ColdLoc
 					}
-					t.trackerMu.Unlock()
 
-					// Filter against live cold tracker (including mutLSN
-					// staleness) via leaf coldLiveMu whenever this pointer may
-					// contain unpopped dead/mutated/canceled cold copies. When
-					// clean, pass nil so EstimatePositionFIFO stays O(1) exact.
+					// Filter against leaf-locked tombstones + coldSuperseded
+					// whenever this pointer may contain unpopped dead/mutated/canceled
+					// cold copies. When clean, pass nil so EstimatePositionFIFO stays O(1) exact.
 					var isCanceledFn func(coldqueue.ColdItem) bool
 					if coldDirty || t.tombstones.HasAny() {
+						scope := item.Pointer.Scope.L4
 						isCanceledFn = func(ci coldqueue.ColdItem) bool {
-							return !t.tracker.IsLiveColdItemMut(true, ptrHash, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
+							return t.tombstones.IsColdItemDead(scope, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
 						}
 					}
 					coldAhead, coldExact, found, estErr = ciStore.EstimatePositionFIFO(
@@ -848,8 +818,6 @@ func (t *Table) ListPointers(scope ScopePath, level uint8) []PointerSummary {
 		return nil
 	}
 	var out []PointerSummary
-	var wheelOnlyIdxs []int
-	var wheelTargets map[coldqueue.PointerHash]struct{}
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
@@ -869,11 +837,16 @@ func (t *Table) ListPointers(scope ScopePath, level uint8) []PointerSummary {
 					}
 				}
 			}
+			if ps.coldWheelCount > 0 && ps.coldWheelMinAtMS != coldqueue.EmptyWatermarkMS {
+				if !hasMin || ps.coldWheelMinAtMS < minAt {
+					minAt = ps.coldWheelMinAtMS
+					hasMin = true
+				}
+			}
 			var parkWake int64
 			if ps.parked {
 				parkWake = ps.wakeAtMS
 			}
-			idx := len(out)
 			out = append(out, PointerSummary{
 				Pointer:                 ptr,
 				MinAtMS:                 minAt,
@@ -890,25 +863,8 @@ func (t *Table) ListPointers(scope ScopePath, level uint8) []PointerSummary {
 				Paused:                  t.scopeCtrl.IsPointerPaused(ptr),
 				Sequential:              ps.sequential,
 			})
-			if !hasMin && ps.coldCount > 0 && ps.coldWheelCount == ps.coldCount {
-				if wheelTargets == nil {
-					wheelTargets = make(map[coldqueue.PointerHash]struct{})
-				}
-				wheelTargets[ptr.PointerHash()] = struct{}{}
-				wheelOnlyIdxs = append(wheelOnlyIdxs, idx)
-			}
 		}
 		st.mu.Unlock()
-	}
-	if len(wheelTargets) > 0 {
-		t.trackerMu.Lock()
-		minByPtr := t.tracker.ColdWheelMinAtByPointers(wheelTargets)
-		t.trackerMu.Unlock()
-		for _, idx := range wheelOnlyIdxs {
-			if minAt, ok := minByPtr[out[idx].Pointer.PointerHash()]; ok {
-				out[idx].MinAtMS = minAt
-			}
-		}
 	}
 	return out
 }
@@ -951,39 +907,108 @@ func (t *Table) ReadyPointers() []ReadyEvent {
 	return out
 }
 
-// ItemsByGroup returns all live tracked jobs for groupID in O(1).
+// ItemsByGroup returns all live tracked jobs for groupID across Hot, L0,
+// InProg, inTransitCold, and ColdIndex.
 func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (ItemsByGroupResp, error) {
 	if t.closed.Load() {
 		return ItemsByGroupResp{}, ErrClosed
 	}
+
+	var seen map[ItemKey]struct{}
+	var items []GroupJobSummary
+
+	// 1. Collect Hot + L0 + InProg from GroupJobTracker and any live
+	// inTransitCold items under trackerMu.
 	t.trackerMu.Lock()
 	refs := t.tracker.GetGroup(groupID)
-	items := make([]GroupJobSummary, 0, len(refs))
-	for _, r := range refs {
-		ptr, _ := t.tracker.LookupPointer(r.PointerHash)
-		var loc coldqueue.ColdLocHint
-		if r.StateFlags&jobFlagHasColdLoc != 0 {
-			loc = coldqueue.ColdLocHint{
-				BlockID:    r.ColdBlockID,
-				BlockEpoch: r.ColdBlockEpoch,
-				SlotOrPage: r.ColdSlot,
-				BlockType:  r.ColdBlkType,
-				Valid:      true,
-			}
+	if len(refs) > 0 {
+		items = make([]GroupJobSummary, 0, len(refs))
+		seen = make(map[ItemKey]struct{}, len(refs))
+		for _, r := range refs {
+			ptr, _ := t.ptrReg.Lookup(r.PointerHash)
+			seen[r.ItemIDHash] = struct{}{}
+			items = append(items, GroupJobSummary{
+				ItemIDHash:  r.ItemIDHash,
+				PointerHash: r.PointerHash,
+				Pointer:     ptr,
+				AtMS:        r.AtMS,
+				EnqueueLSN:  r.EnqueueLSN,
+				InProg:      r.StateFlags&jobFlagInProg != 0,
+				InL0:        r.StateFlags&jobFlagInL0 != 0,
+				InCold:      false,
+				ColdLoc:     coldqueue.ColdLocHint{},
+			})
 		}
-		items = append(items, GroupJobSummary{
-			ItemIDHash:  r.ItemIDHash,
-			PointerHash: r.PointerHash,
-			Pointer:     ptr,
-			AtMS:        r.AtMS,
-			EnqueueLSN:  r.EnqueueLSN,
-			InProg:      r.StateFlags&jobFlagInProg != 0,
-			InL0:        r.StateFlags&jobFlagInL0 != 0,
-			InCold:      r.StateFlags&jobFlagInCold != 0,
-			ColdLoc:     loc,
-		})
+	}
+	if len(t.inTransitCold) > 0 {
+		for id, it := range t.inTransitCold {
+			if it.Item.GroupID != groupID {
+				continue
+			}
+			if seen != nil {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+			}
+			ptrHash := it.Pointer.PointerHash()
+			if t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, ptrHash, groupID, id, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[ItemKey]struct{})
+			}
+			seen[id] = struct{}{}
+			items = append(items, GroupJobSummary{
+				ItemIDHash:  id,
+				PointerHash: ptrHash,
+				Pointer:     it.Pointer,
+				AtMS:        it.Item.AtMS,
+				EnqueueLSN:  it.Item.EnqueueLSN,
+				InCold:      true,
+			})
+		}
 	}
 	t.trackerMu.Unlock()
+
+	// 2. Union with live cold items from ColdIndex (only when coldItemCount > 0).
+	if t.coldIdx != nil && t.coldItemCount.Load() > 0 {
+		maxValid, aborted := t.coldIdxReadState()
+		coldEnts, err := t.coldIdx.ItemsByGroup(groupID, maxValid, aborted)
+		if err != nil {
+			return ItemsByGroupResp{}, err
+		}
+		for _, ent := range coldEnts {
+			if seen != nil {
+				if _, dup := seen[ent.ItemIDHash]; dup {
+					continue
+				}
+			}
+			if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
+				continue
+			}
+			ptr, hasPtr := t.ptrReg.Lookup(ent.PointerHash)
+			if !hasPtr {
+				continue
+			}
+			if t.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, groupID, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN) {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[ItemKey]struct{}, len(coldEnts))
+			}
+			seen[ent.ItemIDHash] = struct{}{}
+			items = append(items, GroupJobSummary{
+				ItemIDHash:  ent.ItemIDHash,
+				PointerHash: ent.PointerHash,
+				Pointer:     ptr,
+				AtMS:        ent.AtMS,
+				EnqueueLSN:  ent.EnqueueLSN,
+				InCold:      true,
+				ColdLoc:     ent.ColdLoc,
+			})
+		}
+	}
+
 	return ItemsByGroupResp{GroupID: groupID, Items: items}, nil
 }
 
@@ -1000,12 +1025,7 @@ func (t *Table) ClientDeathStats() ClientDeathSnapshot {
 
 // Stats returns exact queue accounting and resource conservation metrics.
 func (t *Table) Stats() QueueStats {
-	t.trackerMu.Lock()
-	cg := int64(t.tombstones.groups.occupied)
-	ci := int64(t.tombstones.items.occupied)
-	cp := int64(t.tombstones.pointers.occupied)
-	br := int64(len(t.tombstones.rules))
-	t.trackerMu.Unlock()
+	cg, ci, cp, br, _ := t.tombstones.Counts()
 
 	return QueueStats{
 		BacklogSize:        t.backlogSize.Load(),

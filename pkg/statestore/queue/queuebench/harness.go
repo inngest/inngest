@@ -432,8 +432,11 @@ func (l *BenchLog) Finish(ctx context.Context, s queue.Staged) error {
 	tbl := l.table
 	l.mu.Unlock()
 	if tbl != nil {
-		tbl.AdvanceCommit(s.LSN)
+		// Raise persistedCommitLSN BEFORE AdvanceCommit (matching Shard.Finish)
+		// so concurrent SpillAndCheckpoint never observes appliedLSN > persistedCommitLSN
+		// and starves under continuous load.
 		tbl.SetPersistedCommitLSN(s.LSN)
+		tbl.AdvanceCommit(s.LSN)
 	}
 	return nil
 }

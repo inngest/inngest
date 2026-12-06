@@ -426,9 +426,22 @@ func (h *qsHarness) observe(action string) {
 		he, inHead := headByHash[ti.hash]
 
 		h.tbl.trackerMu.Lock()
-		ref, _, tracked := h.tbl.tracker.GetByItem(ti.hash)
+		_, _, tracked := h.tbl.tracker.GetByItem(ti.hash)
 		_, itemCanceled := h.tbl.tombstones.IsItemCanceled(ti.hash)
+		inTransitItem, inTransit := h.tbl.inTransitCold[ti.hash]
 		h.tbl.trackerMu.Unlock()
+
+		var coldEnt ColdIndexEntry
+		var inCold bool
+		if !inProg && !inHead && !tracked && !itemCanceled {
+			if inTransit {
+				coldEnt = ColdIndexEntry{AtMS: inTransitItem.Item.AtMS}
+				inCold = true
+			} else if ent, _, ok := h.tbl.lookupLiveColdItem(ti.hash); ok {
+				coldEnt = ent
+				inCold = true
+			}
+		}
 
 		if h.tbl.seenRing.Contains(ti.hash, nowSec) {
 			seenRingIDs = append(seenRingIDs, i+1)
@@ -460,9 +473,9 @@ func (h *qsHarness) observe(action string) {
 			ti.confirmedScavenges = int(he.ScavengeCount)
 			it.Attempt = int(he.Attempt)
 			specItems[i] = it
-		case tracked && ref.StateFlags&jobFlagInCold != 0:
+		case inCold:
 			it.Loc = "cold"
-			it.At = h.toTick(ref.AtMS)
+			it.At = h.toTick(coldEnt.AtMS)
 			it.InColdSeg = true
 			specItems[i] = it
 		case itemCanceled:

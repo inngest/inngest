@@ -237,7 +237,7 @@ func TestCheckpointSucceedsUnderContinuousLoad(t *testing.T) {
 					lastCkptLSN = ckpt.CheckpointLSN
 				}
 			}
-			if _, err := cold.DefragStep(ctx, clk.NowMS(), tbl.makeColdTombstoneCheck()); err != nil {
+			if _, err := cold.DefragStep(ctx, clk.NowMS(), tbl.makeWheelCopyCheck()); err != nil {
 				close(stopCh)
 				wg.Wait()
 				t.Fatalf("DefragStep: %v", err)
@@ -364,7 +364,7 @@ func TestCheckpointSucceedsUnderContinuousLoad(t *testing.T) {
 				wg.Wait()
 				t.Fatalf("ReclaimWAL: %v", err)
 			}
-			if _, err := cold.DefragStep(ctx, clk.NowMS(), sh.Table().makeColdTombstoneCheck()); err != nil {
+			if _, err := cold.DefragStep(ctx, clk.NowMS(), sh.Table().makeWheelCopyCheck()); err != nil {
 				close(stopCh)
 				wg.Wait()
 				t.Fatalf("DefragStep: %v", err)
@@ -711,8 +711,8 @@ func TestConcurrentCancelAfterCheckpointCutDoesNotCorruptCheckpoint(t *testing.T
 		}
 
 		if !persistedCancel {
-			// Unpersisted LSN 6 cancel MUST NOT have drained to cold store yet!
-			if !tbl.hasPendingColdOps.Load() && (kind != cancelItem || flushBeforeCut) {
+			// Unpersisted LSN 6 cancel pointer/bulk drop MUST NOT have drained to cold store yet!
+			if !tbl.hasPendingColdOps.Load() && kind != cancelItem {
 				t.Fatalf("expected unpersisted LSN 6 cold op to remain queued in pendingColdOps")
 			}
 		} else {

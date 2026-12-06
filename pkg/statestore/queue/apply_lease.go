@@ -3,8 +3,6 @@ package queue
 import (
 	"errors"
 	"math"
-
-	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 )
 
 func claimCutoffMS(nowMS, lookaheadMS int64) int64 {
@@ -61,12 +59,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	// revision/schedule/sequential-head in L0/Cold strictly for deterministic
 	// follower/WAL replay where volatile L0 promotion or cold refill did not run).
 	var entry hotEntry
-	var fromL0, fromCold, fromColdWheel bool
-	var coldDecBlock uint32
-	var coldDecEpoch uint64
-	var coldDecEnqLSN uint64
-	var coldDecMutLSN uint64
-	var hasColdDec bool
+	var fromL0, fromCold, fromInTransit bool
 	if cand, ok := ps.hw.GetByID(m.ItemIDHash); ok {
 		if m.ExpectedMutLSN != 0 && cand.mutLSN() != m.ExpectedMutLSN {
 			st.mu.Unlock()
@@ -125,26 +118,41 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			fromL0 = true
 			freePreAlloc()
 		} else {
-			// Check if tracked as a live cold item on m.Pointer (e.g., follower
-			// independently spilled or replay after checkpoint where item was in
-			// ColdQueueStore).
+			// Check if live in inTransitCold or ColdIndex on m.Pointer (e.g.,
+			// follower independently spilled or replay after checkpoint where
+			// item was in ColdQueueStore).
 			t.trackerMu.Lock()
-			ref, _, ok := t.tracker.GetByItem(m.ItemIDHash)
+			alreadyTracked := t.tracker.HasItem(m.ItemIDHash)
+			var it inTransitColdItem
+			var inTransit bool
+			if !alreadyTracked {
+				it, inTransit = t.inTransitCold[m.ItemIDHash]
+			}
 			t.trackerMu.Unlock()
-			if !ok || ref.StateFlags&jobFlagInCold == 0 || ref.PointerHash != m.Pointer.PointerHash() {
+			if alreadyTracked {
 				st.mu.Unlock()
 				freePreAlloc()
 				return nil
 			}
-			if m.ExpectedMutLSN != 0 && ref.mutLSN() != m.ExpectedMutLSN {
-				st.mu.Unlock()
-				freePreAlloc()
-				return nil
-			}
-			if ref.AtMS > cutoffMS {
-				st.mu.Unlock()
-				freePreAlloc()
-				return nil
+			if inTransit {
+				itMutLSN := coldItemMutLSN(&it.Item)
+				if it.Pointer != m.Pointer ||
+					t.tombstones.IsColdItemDead(m.Pointer.Scope.L4, m.Pointer.PointerHash(), it.Item.GroupID, m.ItemIDHash, it.Item.EnqueueLSN, itMutLSN) ||
+					(m.ExpectedMutLSN != 0 && itMutLSN != m.ExpectedMutLSN) ||
+					it.Item.AtMS > cutoffMS {
+					st.mu.Unlock()
+					freePreAlloc()
+					return nil
+				}
+			} else {
+				ent, ptr, ok := t.lookupLiveColdItem(m.ItemIDHash)
+				if !ok || ptr != m.Pointer ||
+					(m.ExpectedMutLSN != 0 && ent.MutLSN != m.ExpectedMutLSN) ||
+					ent.AtMS > cutoffMS {
+					st.mu.Unlock()
+					freePreAlloc()
+					return nil
+				}
 			}
 			if ps.sequential {
 				if minEntry, hasMin := ps.hw.PeekMin(); hasMin && hotEntryCompareKey(minEntry, m.AtMS, m.ItemIDHash) < 0 {
@@ -158,6 +166,17 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					return nil
 				}
 			}
+			t.trackerMu.Lock()
+			growErr := t.tracker.EnsureCapacity(1)
+			t.trackerMu.Unlock()
+			if growErr != nil {
+				st.mu.Unlock()
+				freePreAlloc()
+				if out != nil {
+					out.err = growErr
+				}
+				return growErr
+			}
 			h := preAllocHandle
 			encLen := preAllocLen
 			preAllocHandle = InvalidArenaHandle
@@ -169,6 +188,16 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					if errors.Is(err, errArenaOutOfMemory) {
 						err = ErrArenaFull
 					}
+					if out != nil {
+						out.err = err
+					}
+					return err
+				}
+			}
+			if lsn > 1 {
+				if err := t.tombstones.AddSuperseded(m.ItemIDHash, lsn-1); err != nil {
+					st.mu.Unlock()
+					_ = t.arena.Free(h)
 					if out != nil {
 						out.err = err
 					}
@@ -189,14 +218,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				EncodedLen:          encLen,
 			}
 			fromCold = true
-			fromColdWheel = isColdWheelRef(ref)
-			if ref.StateFlags&jobFlagHasColdLoc != 0 {
-				coldDecBlock = ref.ColdBlockID
-				coldDecEpoch = ref.ColdBlockEpoch
-				coldDecEnqLSN = ref.EnqueueLSN
-				coldDecMutLSN = ref.mutLSN()
-				hasColdDec = true
-			}
+			fromInTransit = inTransit && !it.FromSpill
 		}
 	}
 
@@ -208,26 +230,25 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			ps.l0Count--
 		}
 		t.l0ItemCount.Add(-1)
+		t.backlogSize.Add(-1)
 	case fromCold:
-		st.markColdDirtyLocked(m.Pointer.PointerHash())
-		if ps.coldCount > 0 {
-			ps.coldCount--
+		if fromInTransit {
+			if ps.inTransitCount > 0 {
+				ps.inTransitCount--
+				t.inTransitCount.Add(-1)
+				t.backlogSize.Add(-1)
+			}
+		} else {
+			// Single-accounting-point invariant: do not decrement ps.coldCount,
+			// ps.coldWheelCount, t.coldItemCount, or t.backlogSize for items
+			// still physically in coldqueue (or FromSpill).
+			st.markColdDirtyLocked(m.Pointer.PointerHash())
 		}
-		if fromColdWheel && ps.coldWheelCount > 0 {
-			ps.coldWheelCount--
-		}
-		if ps.coldCount == 0 {
-			ps.coldWheelCount = 0
-			ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
-			ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
-			ps.normPoppedMaxAtMS = emptyColdTailMaxMS
-		}
-		t.coldItemCount.Add(-1)
 	default:
 		oldDepth++ // restore pre-delete backlog for sketch delta
 		t.hotItemCount.Add(-1)
+		t.backlogSize.Add(-1)
 	}
-	t.backlogSize.Add(-1)
 	ps.inProgCount++
 	if m.Provisional {
 		ps.addProvisionalLocked(m.LeaseExpiresAt)
@@ -269,15 +290,24 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	}
 
 	t.trackerMu.Lock()
-	delete(t.inTransitCold, entry.ItemIDHash)
-	t.tracker.UpdateItem(entry.ItemIDHash, func(ref *JobRef) {
-		ref.StateFlags = jobFlagInProg
-		ref.LastMutLSN = lsn
-		ref.ColdBlockID = 0
-		ref.ColdBlockEpoch = 0
-		ref.ColdSlot = 0
-		ref.ColdBlkType = 0
-	})
+	if fromCold {
+		if fromInTransit {
+			delete(t.inTransitCold, entry.ItemIDHash)
+		}
+		_ = t.tracker.Upsert(entry.GroupID, JobRef{
+			ItemIDHash:  entry.ItemIDHash,
+			PointerHash: m.Pointer.PointerHash(),
+			AtMS:        entry.AtMS,
+			EnqueueLSN:  entry.EnqueueLSN,
+			LastMutLSN:  lsn,
+			StateFlags:  jobFlagInProg,
+		})
+	} else {
+		t.tracker.UpdateItem(entry.ItemIDHash, func(ref *JobRef) {
+			ref.StateFlags = jobFlagInProg
+			ref.LastMutLSN = lsn
+		})
+	}
 	t.trackerMu.Unlock()
 
 	if out != nil {
@@ -314,18 +344,6 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	t.updatePointerReadinessLocked(ps, &events)
 	st.mu.Unlock()
 
-	if hasColdDec && t.cold != nil {
-		t.enqueuePendingColdOpLocked(pendingColdOp{
-			lsn:        lsn,
-			kind:       coldOpDecLive,
-			itemIDHash: entry.ItemIDHash,
-			enqueueLSN: coldDecEnqLSN,
-			mutLSN:     coldDecMutLSN,
-			blockID:    coldDecBlock,
-			blockEpoch: coldDecEpoch,
-			count:      1,
-		})
-	}
 	t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, newDepth, claimClientKey, 1)
 	t.emitEvents(events)
 	return nil
@@ -364,10 +382,7 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 		return
 	}
 	if !found && t.tombstones.HasAny() {
-		t.trackerMu.Lock()
-		_, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash)
-		t.trackerMu.Unlock()
-		if itemCanceled {
+		if _, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash); itemCanceled {
 			out.err = ErrCanceled
 			return
 		}
@@ -565,7 +580,6 @@ func (t *Table) reinsertFromInProgLocked(
 	// canceled while in-flight, NEVER re-enqueue or resurrect it!
 	canceled := false
 	if t.tombstones.HasAny() {
-		t.trackerMu.Lock()
 		canceled = t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
 		if !canceled && movePtr {
 			canceled = t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
@@ -576,9 +590,10 @@ func (t *Table) reinsertFromInProgLocked(
 			}
 		}
 		if canceled {
+			t.trackerMu.Lock()
 			t.tracker.RemoveItem(removed.ItemIDHash)
+			t.trackerMu.Unlock()
 		}
-		t.trackerMu.Unlock()
 	}
 	if canceled {
 		_ = t.arena.Free(removed.ArenaHandle)
@@ -647,6 +662,12 @@ func (t *Table) reinsertFromInProgLocked(
 		events = events[:0]
 	}
 
+	// Mask any older stale cold copies (< lsn) of this item when cold storage is
+	// configured so a prior unconsumed copy can never revert a requeued payload.
+	if t.cold != nil && lsn > 1 {
+		_ = t.tombstones.AddSuperseded(itemIDHash, lsn-1)
+	}
+
 	targetPtr := oldPtr
 	if movePtr {
 		targetPtr = newPtr
@@ -706,7 +727,6 @@ func (t *Table) reinsertFromInProgLocked(
 		t.l0ItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
-		t.tracker.RegisterPointer(targetPtr)
 		_ = t.tracker.Upsert(entry.GroupID, JobRef{
 			ItemIDHash:  entry.ItemIDHash,
 			PointerHash: targetPtr.PointerHash(),
@@ -721,7 +741,6 @@ func (t *Table) reinsertFromInProgLocked(
 		t.hotItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
-		t.tracker.RegisterPointer(targetPtr)
 		_ = t.tracker.Upsert(entry.GroupID, JobRef{
 			ItemIDHash:  entry.ItemIDHash,
 			PointerHash: targetPtr.PointerHash(),

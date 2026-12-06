@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -91,9 +92,10 @@ func (o *oracleModel) inProgForPointer(ptr PointerKey) int {
 func (o *oracleModel) verifyParity(t *testing.T, step int, tbl *Table) {
 	t.Helper()
 	st := tbl.Stats()
-	if st.BacklogSize != o.backlogCount() {
+	wantBacklog := o.backlogCount()
+	if st.BacklogSize < wantBacklog || st.HotItemCount+st.L0ItemCount > wantBacklog || (st.ColdItemCount == 0 && st.BacklogSize != wantBacklog) {
 		t.Fatalf("step %d: BacklogSize mismatch: table=%d oracle=%d (hot=%d l0=%d cold=%d)",
-			step, st.BacklogSize, o.backlogCount(), st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
+			step, st.BacklogSize, wantBacklog, st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
 	}
 	if st.InProgCount != o.inProgCount() {
 		t.Fatalf("step %d: InProgCount mismatch: table=%d oracle=%d", step, st.InProgCount, o.inProgCount())
@@ -147,15 +149,29 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	log := NewLocalLog()
 	cold := newFakeColdQueueStore()
+	coldIdxFS := vfs.NewMem()
+	openColdIdx := func() *PebbleColdIndex {
+		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/coldidx",
+			FS:            coldIdxFS,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+		return idx
+	}
+	coldIdx := openColdIdx()
 	obs := &recordingObserver{}
 
 	const maxParkTTLMS int64 = 5000
-	newOpts := func(l *LocalLog, c *fakeColdQueueStore) TableOptions {
+	newOpts := func(l *LocalLog, c *fakeColdQueueStore, idx ColdIndex) TableOptions {
 		return TableOptions{
 			VShard:         1,
 			Log:            l,
 			Clock:          clk,
 			Cold:           c,
+			ColdIndex:      idx,
 			Observer:       obs,
 			MaxKHot:        6, // low K_hot so cold spilling/refilling triggers heavily!
 			MinKHot:        2,
@@ -165,13 +181,16 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		}
 	}
 
-	tbl, err := NewTable(newOpts(log, cold))
+	tbl, err := NewTable(newOpts(log, cold, coldIdx))
 	if err != nil {
 		t.Fatalf("NewTable: %v", err)
 	}
 	log.BindTable(tbl)
 	defer func() {
 		_ = tbl.Close()
+		if coldIdx != nil {
+			_ = coldIdx.Close()
+		}
 		_ = cold.Close()
 	}()
 
@@ -708,11 +727,15 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 				// Simulate full process crash and recovery from lastCheckpoint + WAL tail!
 				recs := log.RecordsAfter(lastCheckpoint.CheckpointLSN)
 				_ = tbl.Close()
+				if coldIdx != nil {
+					_ = coldIdx.Close()
+				}
 				if err := cold.Recover(ctx); err != nil {
 					t.Fatalf("step %d: cold.Recover: %v", step, err)
 				}
+				coldIdx = openColdIdx()
 
-				newTbl, err := NewTable(newOpts(log, cold))
+				newTbl, err := NewTable(newOpts(log, cold, coldIdx))
 				if err != nil {
 					t.Fatalf("step %d: NewTable recovery: %v", step, err)
 				}
@@ -785,6 +808,9 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 				}
 			}
 		}
+	}
+	if _, err := tbl.MaintainCold(ctx, now+120_000, 0, 0); err != nil {
+		t.Fatalf("quiescence MaintainCold: %v", err)
 	}
 	requireColdCopiesAt(t, ctx, tbl, "quiescence post-drain")
 
@@ -925,9 +951,10 @@ func (l *realColdLedger) eligibleForPointer(ptr PointerKey, nowMS int64) []*real
 func (l *realColdLedger) verifyParity(t *testing.T, label string, nowMS int64, tbl *Table) {
 	t.Helper()
 	st := tbl.Stats()
-	if st.BacklogSize != l.backlogCount() {
+	wantBacklog := l.backlogCount()
+	if st.BacklogSize < wantBacklog || st.HotItemCount+st.L0ItemCount > wantBacklog || (st.ColdItemCount == 0 && st.BacklogSize != wantBacklog) {
 		t.Fatalf("%s: BacklogSize mismatch: table=%d ledger=%d (hot=%d l0=%d cold=%d)",
-			label, st.BacklogSize, l.backlogCount(), st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
+			label, st.BacklogSize, wantBacklog, st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
 	}
 	if st.InProgCount != l.inProgCount() {
 		t.Fatalf("%s: InProgCount mismatch: table=%d ledger=%d", label, st.InProgCount, l.inProgCount())
@@ -949,7 +976,24 @@ func (l *realColdLedger) verifyParity(t *testing.T, label string, nowMS int64, t
 			t.Fatalf("%s: ItemsByGroup: %v", label, err)
 		}
 		if len(resp.Items) != wantCount {
-			t.Fatalf("%s: ItemsByGroup(%x) len=%d want %d", label, gid[:8], len(resp.Items), wantCount)
+			var extra []string
+			for _, gi := range resp.Items {
+				li := l.items[gi.ItemIDHash]
+				if li == nil || (li.State != ledgerQueued && li.State != ledgerInProg) {
+					stName := "nil"
+					if li != nil {
+						stName = fmt.Sprintf("state=%d enq=%d", li.State, li.EnqueueLSN)
+					}
+					maxV, ab := tbl.coldIdxReadState()
+					ciEnt, ciFound, _ := tbl.coldIdx.GetItem(gi.ItemIDHash, maxV, ab)
+					sup := tbl.tombstones.IsSuperseded(gi.ItemIDHash, ciEnt.MutLSN)
+					ret := tbl.isColdIdxEntryRetired(gi.ItemIDHash, ciEnt.SpillEpoch, ciEnt.MutLSN)
+					coldItem, coldFound, _ := tbl.cold.(coldInspectionStore).ReadItemAt(context.Background(), tbl.vshard, ciEnt.PointerHash, gi.ItemIDHash, ciEnt.EnqueueLSN, ciEnt.MutLSN, ciEnt.AtMS, ciEnt.ColdLoc)
+					extra = append(extra, fmt.Sprintf("key=%s inCold=%v enq=%d ciFound=%v ciEp=%d ciMut=%d isWheel=%v sup=%v ret=%v coldFound=%v coldMut=%d maxV=%d ab=%v ledger=(%s)",
+						gi.ItemIDHash.String()[:12], gi.InCold, gi.EnqueueLSN, ciFound, ciEnt.SpillEpoch, ciEnt.MutLSN, ciEnt.IsWheel, sup, ret, coldFound, coldItem.LastMutLSN, maxV, ab, stName))
+				}
+			}
+			t.Fatalf("%s: ItemsByGroup(%x) len=%d want %d extra=%v", label, gid[:8], len(resp.Items), wantCount, extra)
 		}
 	}
 	if viols := tbl.VerifyWatchdogInvariants(nowMS); len(viols) != 0 {
@@ -1091,15 +1135,17 @@ func (l *realColdLedger) verifyAndApplyClaimBatch(
 }
 
 type realColdOracleEnv struct {
-	t        *testing.T
-	walFS    *sim.SimFS
-	coldFS   *sim.SimFS
-	clk      *sim.SimClock
-	w        *wal.WAL
-	cold     *coldqueue.ODirectFIFOWheelStore
-	sh       *Shard
-	coldOpts coldqueue.Options
-	shOpts   ShardOptions
+	t         *testing.T
+	walFS     *sim.SimFS
+	coldFS    *sim.SimFS
+	coldIdxFS vfs.FS
+	clk       *sim.SimClock
+	w         *wal.WAL
+	cold      *coldqueue.ODirectFIFOWheelStore
+	coldIdx   *PebbleColdIndex
+	sh        *Shard
+	coldOpts  coldqueue.Options
+	shOpts    ShardOptions
 }
 
 func openRealColdOracleEnv(t *testing.T, seed int64, maxParkTTLMS int64) *realColdOracleEnv {
@@ -1109,6 +1155,7 @@ func openRealColdOracleEnv(t *testing.T, seed int64, maxParkTTLMS int64) *realCo
 	walFS := sim.NewSimFS(sim.NewRand(uint64(seed)*19 + 3))
 	coldFS := sim.NewSimFS(sim.NewRand(uint64(seed)*37 + 5))
 	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	coldIdxFS := vfs.NewMem()
 
 	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 	if err != nil {
@@ -1126,11 +1173,22 @@ func openRealColdOracleEnv(t *testing.T, seed int64, maxParkTTLMS int64) *realCo
 		_ = w.Close()
 		t.Fatalf("coldqueue.Open: %v", err)
 	}
+	coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/coldidx",
+		FS:            coldIdxFS,
+		MemTableBytes: 1 << 20,
+	})
+	if err != nil {
+		_ = cold.Close()
+		_ = w.Close()
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
 	sOpts := ShardOptions{
 		ShardID:                 17,
 		VShard:                  17,
 		WAL:                     w,
 		Cold:                    cold,
+		ColdIndex:               coldIdx,
 		Clock:                   clk,
 		MaxKHot:                 2, // tiny K_hot forces constant Tier-1 0x11 & LanePriority/LaneNormal spills
 		MinKHot:                 1,
@@ -1143,24 +1201,30 @@ func openRealColdOracleEnv(t *testing.T, seed int64, maxParkTTLMS int64) *realCo
 	}
 	sh, err := OpenShard(ctx, sOpts)
 	if err != nil {
+		_ = coldIdx.Close()
 		_ = cold.Close()
 		_ = w.Close()
 		t.Fatalf("OpenShard: %v", err)
 	}
 	env := &realColdOracleEnv{
-		t:        t,
-		walFS:    walFS,
-		coldFS:   coldFS,
-		clk:      clk,
-		w:        w,
-		cold:     cold,
-		sh:       sh,
-		coldOpts: cOpts,
-		shOpts:   sOpts,
+		t:         t,
+		walFS:     walFS,
+		coldFS:    coldFS,
+		coldIdxFS: coldIdxFS,
+		clk:       clk,
+		w:         w,
+		cold:      cold,
+		coldIdx:   coldIdx,
+		sh:        sh,
+		coldOpts:  cOpts,
+		shOpts:    sOpts,
 	}
 	t.Cleanup(func() {
 		if env.sh != nil {
 			_ = env.sh.Close()
+		}
+		if env.coldIdx != nil {
+			_ = env.coldIdx.Close()
 		}
 		if env.cold != nil {
 			_ = env.cold.Close()
@@ -1185,7 +1249,11 @@ func (e *realColdOracleEnv) crashAndReopen(ctx context.Context) {
 			_ = tbl.Close()
 		}
 	}
+	if e.coldIdx != nil {
+		_ = e.coldIdx.Close()
+	}
 	e.sh = nil
+	e.coldIdx = nil
 	e.cold = nil
 	e.w = nil
 
@@ -1201,18 +1269,31 @@ func (e *realColdOracleEnv) crashAndReopen(ctx context.Context) {
 		_ = w.Close()
 		e.t.Fatalf("reopen coldqueue.Open: %v", err)
 	}
+	coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/coldidx",
+		FS:            e.coldIdxFS,
+		MemTableBytes: 1 << 20,
+	})
+	if err != nil {
+		_ = cold.Close()
+		_ = w.Close()
+		e.t.Fatalf("reopen OpenPebbleColdIndex: %v", err)
+	}
 	sOpts := e.shOpts
 	sOpts.WAL = w
 	sOpts.Cold = cold
+	sOpts.ColdIndex = coldIdx
 	sOpts.Clock = e.clk
 	sh, err := OpenShard(ctx, sOpts)
 	if err != nil {
+		_ = coldIdx.Close()
 		_ = cold.Close()
 		_ = w.Close()
 		e.t.Fatalf("reopen OpenShard: %v", err)
 	}
 	e.w = w
 	e.cold = cold
+	e.coldIdx = coldIdx
 	e.sh = sh
 }
 
@@ -1751,7 +1832,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 				}
 			}
 
-		case op < 97: // FlushAndCheckpoint + DefragStep
+		case op < 97: // FlushAndCheckpoint + MaintainCold
 			tail.drain(env.w, env.shOpts.ShardID, ops)
 			l0Before := tbl.Stats().L0ItemCount
 			if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
@@ -1762,8 +1843,8 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			}
 			totalCheckpoints++
 			recordColdCoverage()
-			if _, err := env.cold.DefragStep(ctx, now, tbl.makeColdTombstoneCheck()); err != nil {
-				t.Fatalf("step %d: DefragStep: %v", step, err)
+			if _, err := env.sh.MaintainCold(ctx, now, 0); err != nil {
+				t.Fatalf("step %d: MaintainCold: %v", step, err)
 			}
 			totalDefrags++
 			ledger.verifyParity(t, fmt.Sprintf("step %d post-checkpoint+defrag", step), now, tbl)
@@ -1899,18 +1980,24 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		}
 	}
 
-	// Reclaim any sparse tombstoned cold blocks and checkpoint quiescent empty state.
-	for i := 0; i < 8; i++ {
-		reclaimed, err := env.cold.DefragStep(ctx, now+120_000, tbl.makeColdTombstoneCheck())
+	// Reclaim any dirty/sparse/tombstoned cold blocks and checkpoint quiescent empty state.
+	if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
+		t.Fatalf("quiescence pre-maintain FlushAndCheckpoint: %v", err)
+	}
+	for i := 0; i < 16; i++ {
+		ms, err := env.sh.MaintainCold(ctx, now+120_000, 0)
 		if err != nil {
-			t.Fatalf("quiescence DefragStep: %v", err)
+			t.Fatalf("quiescence MaintainCold: %v", err)
 		}
-		if reclaimed == 0 {
+		if ms.FIFOItemsTrimmed == 0 && ms.WheelItemsTrimmed == 0 && ms.DefragReclaimed == 0 && ms.BlocksFreed == 0 {
 			break
 		}
 	}
 	if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
 		t.Fatalf("quiescence FlushAndCheckpoint: %v", err)
+	}
+	if _, err := env.sh.MaintainCold(ctx, now+120_000, 0); err != nil {
+		t.Fatalf("quiescence post-checkpoint MaintainCold: %v", err)
 	}
 
 	st := tbl.Stats()

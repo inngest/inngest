@@ -275,6 +275,9 @@ func (h *wcReplicaHarness) replicateNextToFollower(ctx context.Context) (uint64,
 	if err := h.follower.LastApplyError(); err != nil {
 		h.t.Fatalf("follower LastApplyError after lsn=%d: %v", rec.LSN, err)
 	}
+	if _, err := h.follower.MaintainCold(ctx, h.clk.NowMS(), 0, 0); err != nil {
+		h.t.Fatalf("follower MaintainCold after lsn=%d: %v", rec.LSN, err)
+	}
 	h.followerAppliedLSN = rec.LSN
 	return rec.LSN, true
 }
@@ -405,7 +408,7 @@ func (h *wcReplicaHarness) inspectReplicaState(ctx context.Context, replica stri
 	var coldCnt int
 	hotByHash := make(map[ItemKey]hotEntry)
 	if ps != nil {
-		coldCnt = int(ps.coldCount)
+		coldCnt = int(ps.coldCount + ps.inTransitCount)
 		ps.hw.ForEach(func(e hotEntry) bool {
 			hotByHash[e.ItemIDHash] = e
 			return true
@@ -430,13 +433,35 @@ func (h *wcReplicaHarness) inspectReplicaState(ctx context.Context, replica stri
 		le, inL0 := l0ByHash[ti.hash]
 
 		tbl.trackerMu.Lock()
-		ref, _, tracked := tbl.tracker.GetByItem(ti.hash)
+		_, _, tracked := tbl.tracker.GetByItem(ti.hash)
 		_, itemCanceled := tbl.tombstones.IsItemCanceled(ti.hash)
-		_, inTransit := tbl.inTransitCold[ti.hash]
+		inTransitItem, inTransit := tbl.inTransitCold[ti.hash]
 		tbl.trackerMu.Unlock()
 
+		var coldEnt ColdIndexEntry
+		var inCold bool
+		if !inProg && !inHot && !inL0 && !tracked {
+			if inTransit && !tbl.tombstones.IsColdItemDead(
+				inTransitItem.Pointer.Scope.L4,
+				inTransitItem.Pointer.PointerHash(),
+				inTransitItem.Item.GroupID,
+				ti.hash,
+				inTransitItem.Item.EnqueueLSN,
+				coldItemMutLSN(&inTransitItem.Item),
+			) {
+				coldEnt = ColdIndexEntry{
+					AtMS:   inTransitItem.Item.AtMS,
+					MutLSN: coldItemMutLSN(&inTransitItem.Item),
+				}
+				inCold = true
+			} else if ent, _, ok := tbl.lookupLiveColdItem(ti.hash); ok {
+				coldEnt = ent
+				inCold = true
+			}
+		}
+
 		s := wcEmptyItemState()
-		s.InTracker = tracked
+		s.InTracker = tracked || inCold
 		s.Tombstoned = itemCanceled
 		s.InTransitCold = inTransit
 
@@ -480,10 +505,10 @@ func (h *wcReplicaHarness) inspectReplicaState(ctx context.Context, replica stri
 				s.ArenaHandle = "Valid"
 				s.PayloadVer = wcVerFromPayload(pl)
 			}
-		case tracked && ref.StateFlags&jobFlagInCold != 0:
+		case inCold:
 			s.Tier = "Cold"
-			s.AtMS = h.specAtFromMS(ref.AtMS)
-			s.MutLSN = int(ref.mutLSN())
+			s.AtMS = h.specAtFromMS(coldEnt.AtMS)
+			s.MutLSN = int(coldEnt.MutLSN)
 			s.ArenaHandle = "None"
 			if stored, err := tbl.GetItem(ctx, ti.hash); err == nil {
 				s.Attempt = int(stored.Attempt)
@@ -1107,6 +1132,10 @@ func TestQueueWorkConservationConform(t *testing.T) {
 					h.close()
 					t.Fatalf("iter %d refillPointerFromCold: %v", iter, err)
 				}
+				if _, mErr := h.leader.MaintainCold(ctx, h.clk.NowMS(), 0, 0); mErr != nil {
+					h.close()
+					t.Fatalf("iter %d MaintainCold: %v", iter, mErr)
+				}
 
 				// Verify InvNoSkippedOrOrphanedWork: every deleted item MUST be
 				// absent from HeadWindow, and Hot/Cold/Backlog counters MUST be 0!
@@ -1192,6 +1221,10 @@ func TestQueueWorkConservationConform(t *testing.T) {
 				if err != nil {
 					h.close()
 					t.Fatalf("iter %d refillPointerFromCold: %v", iter, err)
+				}
+				if _, mErr := h.leader.MaintainCold(ctx, h.clk.NowMS(), 0, 0); mErr != nil {
+					h.close()
+					t.Fatalf("iter %d MaintainCold: %v", iter, mErr)
 				}
 
 				// EVERY item was live and mutated to newAtMS: ZERO mutations may fail

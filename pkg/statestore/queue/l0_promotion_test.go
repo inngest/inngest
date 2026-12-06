@@ -406,15 +406,14 @@ func TestStormPromotionCapsHotArenaAndSurvivesCrash(t *testing.T) {
 }
 
 type injectAppendFailColdStore struct {
-	coldqueue.ColdQueueStore
-	mu          sync.Mutex
-	armed       bool
-	failPtr     coldqueue.PointerHash
-	failLane    coldqueue.LaneID
-	failedOnce  bool
-	failErr     error
-	prioHints   []coldqueue.ColdLocHint
-	decLiveRecs map[uint32]int32
+	*coldqueue.ODirectFIFOWheelStore
+	mu         sync.Mutex
+	armed      bool
+	failPtr    coldqueue.PointerHash
+	failLane   coldqueue.LaneID
+	failedOnce bool
+	failErr    error
+	prioHints  []coldqueue.ColdLocHint
 }
 
 func (s *injectAppendFailColdStore) AppendFIFO(
@@ -434,7 +433,7 @@ func (s *injectAppendFailColdStore) AppendFIFO(
 	if shouldFail {
 		return nil, err
 	}
-	hints, appendErr := s.ColdQueueStore.AppendFIFO(vshard, ptr, lane, parked, items)
+	hints, appendErr := s.ODirectFIFOWheelStore.AppendFIFO(vshard, ptr, lane, parked, items)
 	if appendErr == nil {
 		s.mu.Lock()
 		if s.armed && !s.failedOnce && ptr == s.failPtr && lane == coldqueue.LanePriority {
@@ -443,16 +442,6 @@ func (s *injectAppendFailColdStore) AppendFIFO(
 		s.mu.Unlock()
 	}
 	return hints, appendErr
-}
-
-func (s *injectAppendFailColdStore) DecrementBlockLiveItems(blockID uint32, expectedEpoch uint64, count int32) bool {
-	s.mu.Lock()
-	if s.decLiveRecs == nil {
-		s.decLiveRecs = make(map[uint32]int32)
-	}
-	s.decLiveRecs[blockID] += count
-	s.mu.Unlock()
-	return s.ColdQueueStore.DecrementBlockLiveItems(blockID, expectedEpoch, count)
 }
 
 func TestStormPromotePartialAppendFIFOFailureNoDupOrLeak(t *testing.T) {
@@ -477,10 +466,10 @@ func TestStormPromotePartialAppendFIFOFailureNoDupOrLeak(t *testing.T) {
 	ptrB := perfTestPtr(1, 1, 1, 92, 92)
 	injectedErr := errors.New("injected AppendFIFO LaneNormal failure")
 	wrappedCold := &injectAppendFailColdStore{
-		ColdQueueStore: rawCold,
-		failPtr:        ptrB.PointerHash(),
-		failLane:       coldqueue.LaneNormal,
-		failErr:        injectedErr,
+		ODirectFIFOWheelStore: rawCold,
+		failPtr:               ptrB.PointerHash(),
+		failLane:              coldqueue.LaneNormal,
+		failErr:               injectedErr,
 	}
 
 	log := NewLocalLog()
@@ -507,7 +496,7 @@ func TestStormPromotePartialAppendFIFOFailureNoDupOrLeak(t *testing.T) {
 	gid := makeGroupIDWithTS(now, 1)
 	// 4 KiB payload × 20 LanePriority items = 80 KiB > 64 KiB shared slab cap,
 	// forcing AppendFIFO(LanePriority) to flush/allocate real blocks with valid
-	// ColdLocHints so DecrementBlockLiveItems rollback is deterministically verified.
+	// ColdLocHints before LaneNormal fails.
 	payload := bytes.Repeat([]byte("Z"), 4<<10)
 
 	expectedIDs := make(map[string]int)
@@ -599,28 +588,26 @@ func TestStormPromotePartialAppendFIFOFailureNoDupOrLeak(t *testing.T) {
 		t.Fatalf("expected injected AppendFIFO error from first PromoteDue, got %v", err)
 	}
 
-	// Verify every valid LanePriority hint on ptrB was immediately rolled back
-	// via DecrementBlockLiveItems so BlockTable.LiveItems never leaks!
+	// Verify LanePriority wrote real blocks on ptrB before LaneNormal failed,
+	// and that ptrB was marked dirty for dead-copy cleanup on retry/drain.
 	wrappedCold.mu.Lock()
-	validPrioByBlock := make(map[uint32]int32)
 	validPrioTotal := 0
 	for _, h := range wrappedCold.prioHints {
 		if h.Valid {
-			validPrioByBlock[h.BlockID]++
 			validPrioTotal++
 		}
 	}
-	if validPrioTotal == 0 {
-		wrappedCold.mu.Unlock()
-		t.Fatal("test setup bug: expected >=1 valid prioHint on ptrB to exercise rollback")
-	}
-	for bid, wantDec := range validPrioByBlock {
-		if gotDec := wrappedCold.decLiveRecs[bid]; gotDec < wantDec {
-			wrappedCold.mu.Unlock()
-			t.Fatalf("LiveItems leak on block %d: rolled back %d, want >= %d", bid, gotDec, wantDec)
-		}
-	}
 	wrappedCold.mu.Unlock()
+	if validPrioTotal == 0 {
+		t.Fatal("test setup bug: expected >=1 valid prioHint on ptrB to exercise partial-failure recovery")
+	}
+	stB := tbl.stripeOf(ptrB)
+	stB.mu.Lock()
+	_, ptrBDirty := stB.coldDirtyPtrs[ptrB.PointerHash()]
+	stB.mu.Unlock()
+	if !ptrBDirty {
+		t.Fatal("expected ptrB to be marked dirty in coldDirtyPtrs after partial AppendFIFO failure")
+	}
 
 	// Retry PromoteDue: MUST succeed, skip ptrA's already-promoted items (no
 	// duplicates!), and promote all of ptrB's storm items!

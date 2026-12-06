@@ -8,6 +8,10 @@ import (
 const (
 	ckptMagic   uint32 = 0x51434B50 // "QCKP"
 	ckptVersion uint16 = 1
+
+	ckptPtrMetaWireLen    = pointerKeyWireLen + 1 + 7*8
+	ckptHotItemMinWireLen = pointerKeyWireLen + 81
+	ckptInProgMinWireLen  = pointerKeyWireLen + 126
 )
 
 var errBadCheckpoint = errors.New("statestore/queue: corrupt checkpoint payload")
@@ -17,6 +21,8 @@ type ckptPointerMeta struct {
 	ColdCount        int64
 	ColdFloorMS      int64
 	ColdTailMaxAtMS  int64
+	ColdWheelCount   int64
+	ColdWheelMinAtMS int64
 	Parked           bool
 	WakeAtMS         int64
 	LastUnparkedAtMS int64
@@ -63,27 +69,24 @@ type ckptInProgItem struct {
 	Payload             []byte
 }
 
-type ckptColdRef struct {
-	GroupID [16]byte
-	Ref     JobRef
-}
-
 type ckptSnapshot struct {
-	NextLeaseToken  uint64
-	TombEpochSeq    uint64
-	GroupTombs      []GroupTombstone
-	ItemTombs       []ItemTombstone
-	PointerTombs    []U64Tombstone
-	BulkRules       []BulkCancelRule
-	Pointers        []ckptPointerMeta
-	HeadItems       []ckptHotItem
-	L0Items         []ckptHotItem
-	InProgItems     []ckptInProgItem
-	ColdRefs        []ckptColdRef
-	SeenMaxSec      uint32
-	SeenEntries     []seenRingEntry
-	ScopePriorities []ckptScopePriority
-	PausedScopes    []ckptPausedScope
+	NextLeaseToken        uint64
+	TombEpochSeq          uint64
+	GroupTombs            []GroupTombstone
+	ItemTombs             []ItemTombstone
+	PointerTombs          []U64Tombstone
+	BulkRules             []BulkCancelRule
+	ColdSuperseded        []Key16LSN
+	Pointers              []ckptPointerMeta
+	HeadItems             []ckptHotItem
+	L0Items               []ckptHotItem
+	InProgItems           []ckptInProgItem
+	ColdIdxCommittedEpoch uint64
+	ColdIdxAbortedEpochs  []EpochRange
+	SeenMaxSec            uint32
+	SeenEntries           []seenRingEntry
+	ScopePriorities       []ckptScopePriority
+	PausedScopes          []ckptPausedScope
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -129,6 +132,13 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = binary.LittleEndian.AppendUint64(dst, r.Epoch)
 	}
 
+	// ColdSuperseded (ItemKey -> maxDeadLSN)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.ColdSuperseded)))
+	for _, cs := range s.ColdSuperseded {
+		dst = append(dst, cs.Key[:]...)
+		dst = binary.LittleEndian.AppendUint64(dst, cs.LSN)
+	}
+
 	// Pointers metadata
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.Pointers)))
 	for _, p := range s.Pointers {
@@ -147,6 +157,8 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.WakeAtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.LastUnparkedAtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.ColdTailMaxAtMS))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.ColdWheelCount))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.ColdWheelMinAtMS))
 	}
 
 	encodeHotList := func(items []ckptHotItem) {
@@ -215,13 +227,12 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = append(dst, it.Payload...)
 	}
 
-	// Tracked cold JobRefs
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.ColdRefs)))
-	var refBuf [trackerJobRefBytes]byte
-	for _, cr := range s.ColdRefs {
-		dst = append(dst, cr.GroupID[:]...)
-		encodeJobRef(refBuf[:], cr.Ref)
-		dst = append(dst, refBuf[:]...)
+	// ColdIndex committed epoch + aborted epoch ranges
+	dst = binary.LittleEndian.AppendUint64(dst, s.ColdIdxCommittedEpoch)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.ColdIdxAbortedEpochs)))
+	for _, er := range s.ColdIdxAbortedEpochs {
+		dst = binary.LittleEndian.AppendUint64(dst, er.From)
+		dst = binary.LittleEndian.AppendUint64(dst, er.To)
 	}
 
 	// SeenRing maxSeenSec + entries
@@ -232,7 +243,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = binary.LittleEndian.AppendUint32(dst, se.ExpSec)
 	}
 
-	// Scope priorities (v4+)
+	// Scope priorities
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.ScopePriorities)))
 	for _, sp := range s.ScopePriorities {
 		dst = append(dst, sp.Level)
@@ -251,7 +262,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		}
 	}
 
-	// Paused scopes (v4+)
+	// Paused scopes
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.PausedScopes)))
 	for _, ps := range s.PausedScopes {
 		dst = append(dst, ps.Level)
@@ -315,139 +326,180 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 
-	// Group tombstones
+	// Group tombstones (32 bytes/entry: groupID(16) + cancelLSN(8) + epoch(8))
 	n, ok := readU32()
-	if !ok {
+	if !ok || uint64(n)*32 > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
-	s.GroupTombs = make([]GroupTombstone, n)
-	for i := range s.GroupTombs {
-		gid, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		copy(s.GroupTombs[i].GroupID[:], gid)
-		if s.GroupTombs[i].CancelLSN, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.GroupTombs[i].Epoch, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
+	if n > 0 {
+		s.GroupTombs = make([]GroupTombstone, n)
+		for i := range s.GroupTombs {
+			gid, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.GroupTombs[i].GroupID[:], gid)
+			if s.GroupTombs[i].CancelLSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.GroupTombs[i].Epoch, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
 		}
 	}
 
-	// Item tombstones
-	if n, ok = readU32(); !ok {
+	// Item tombstones (32 bytes/entry: key(16) + cancelLSN(8) + epoch(8))
+	if n, ok = readU32(); !ok || uint64(n)*32 > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
-	s.ItemTombs = make([]ItemTombstone, n)
-	for i := range s.ItemTombs {
-		kb, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		copy(s.ItemTombs[i].Key[:], kb)
-		if s.ItemTombs[i].CancelLSN, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.ItemTombs[i].Epoch, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
+	if n > 0 {
+		s.ItemTombs = make([]ItemTombstone, n)
+		for i := range s.ItemTombs {
+			kb, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.ItemTombs[i].Key[:], kb)
+			if s.ItemTombs[i].CancelLSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.ItemTombs[i].Epoch, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
 		}
 	}
 
-	// Pointer tombstones
-	if n, ok = readU32(); !ok {
+	// Pointer tombstones (24 bytes/entry: key(8) + cancelLSN(8) + epoch(8))
+	if n, ok = readU32(); !ok || uint64(n)*24 > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
-	s.PointerTombs = make([]U64Tombstone, n)
-	for i := range s.PointerTombs {
-		if s.PointerTombs[i].Key, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.PointerTombs[i].CancelLSN, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.PointerTombs[i].Epoch, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
+	if n > 0 {
+		s.PointerTombs = make([]U64Tombstone, n)
+		for i := range s.PointerTombs {
+			if s.PointerTombs[i].Key, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.PointerTombs[i].CancelLSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.PointerTombs[i].Epoch, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
 		}
 	}
 
-	// Bulk rules
-	if n, ok = readU32(); !ok {
+	// Bulk rules (48 bytes/entry: scope(16) + start(8) + end(8) + cancelLSN(8) + epoch(8))
+	if n, ok = readU32(); !ok || uint64(n)*48 > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
-	s.BulkRules = make([]BulkCancelRule, n)
-	for i := range s.BulkRules {
-		sc, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
+	if n > 0 {
+		s.BulkRules = make([]BulkCancelRule, n)
+		for i := range s.BulkRules {
+			sc, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.BulkRules[i].GroupScope[:], sc)
+			startU, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			endU, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.BulkRules[i].StartMS = int64(startU)
+			s.BulkRules[i].EndMS = int64(endU)
+			if s.BulkRules[i].CancelLSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.BulkRules[i].Epoch, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
 		}
-		copy(s.BulkRules[i].GroupScope[:], sc)
-		startU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		endU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.BulkRules[i].StartMS = int64(startU)
-		s.BulkRules[i].EndMS = int64(endU)
-		if s.BulkRules[i].CancelLSN, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.BulkRules[i].Epoch, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
+	}
+
+	// ColdSuperseded (24 bytes/entry: key(16) + lsn(8))
+	if n, ok = readU32(); !ok || uint64(n)*24 > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	if n > 0 {
+		s.ColdSuperseded = make([]Key16LSN, n)
+		for i := range s.ColdSuperseded {
+			kb, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.ColdSuperseded[i].Key[:], kb)
+			if s.ColdSuperseded[i].LSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
 		}
 	}
 
 	// Pointers metadata
-	if n, ok = readU32(); !ok {
+	if n, ok = readU32(); !ok || uint64(n)*ckptPtrMetaWireLen > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
-	s.Pointers = make([]ckptPointerMeta, n)
-	for i := range s.Pointers {
-		pb, ok := readBytes(pointerKeyWireLen)
-		if !ok {
-			return nil, errBadCheckpoint
+	if n > 0 {
+		s.Pointers = make([]ckptPointerMeta, n)
+		for i := range s.Pointers {
+			pb, ok := readBytes(pointerKeyWireLen)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.Pointers[i].Pointer = decodePointerKey(pb)
+			cc, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			cf, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			bitsB, ok := readBytes(1)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			wk, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			lu, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			ctm, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			cwc, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			cwm, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.Pointers[i].ColdCount = int64(cc)
+			s.Pointers[i].ColdFloorMS = int64(cf)
+			s.Pointers[i].Parked = bitsB[0]&(1<<0) != 0
+			s.Pointers[i].Sequential = bitsB[0]&(1<<1) != 0
+			s.Pointers[i].WakeAtMS = int64(wk)
+			s.Pointers[i].LastUnparkedAtMS = int64(lu)
+			s.Pointers[i].ColdTailMaxAtMS = int64(ctm)
+			s.Pointers[i].ColdWheelCount = int64(cwc)
+			s.Pointers[i].ColdWheelMinAtMS = int64(cwm)
 		}
-		s.Pointers[i].Pointer = decodePointerKey(pb)
-		cc, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		cf, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		bitsB, ok := readBytes(1)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		wk, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		lu, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.Pointers[i].ColdCount = int64(cc)
-		s.Pointers[i].ColdFloorMS = int64(cf)
-		s.Pointers[i].Parked = bitsB[0]&(1<<0) != 0
-		s.Pointers[i].Sequential = bitsB[0]&(1<<1) != 0
-		s.Pointers[i].WakeAtMS = int64(wk)
-		s.Pointers[i].LastUnparkedAtMS = int64(lu)
-		ctm, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.Pointers[i].ColdTailMaxAtMS = int64(ctm)
 	}
 
 	decodeHotList := func() ([]ckptHotItem, bool) {
 		cnt, ok := readU32()
-		if !ok {
+		if !ok || uint64(cnt)*ckptHotItemMinWireLen > uint64(len(p)-off) {
 			return nil, false
+		}
+		if cnt == 0 {
+			return nil, true
 		}
 		list := make([]ckptHotItem, cnt)
 		for i := range list {
@@ -527,123 +579,126 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 	}
 
 	// InProg items
-	if n, ok = readU32(); !ok {
+	if n, ok = readU32(); !ok || uint64(n)*ckptInProgMinWireLen > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
-	s.InProgItems = make([]ckptInProgItem, n)
-	for i := range s.InProgItems {
-		pb, ok := readBytes(pointerKeyWireLen)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.InProgItems[i].Pointer = decodePointerKey(pb)
-		atU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.InProgItems[i].AtMS = int64(atU)
-		ik, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		copy(s.InProgItems[i].ItemIDHash[:], ik)
-		gid, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		copy(s.InProgItems[i].GroupID[:], gid)
-		if s.InProgItems[i].EnqueueLSN, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].LastMutLSN, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].Flags, ok = readU16(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].Attempt, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].ScavengeCount, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].ProvisionalExpiries, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].LeaseToken, ok = readU64(); !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].LeaseVersion, ok = readU32(); !ok {
-			return nil, errBadCheckpoint
-		}
-		clmAtU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.InProgItems[i].ClaimedAtMS = int64(clmAtU)
-		expU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.InProgItems[i].LeaseExpiresAtMS = int64(expU)
-		own, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		copy(s.InProgItems[i].OwnerID[:], own)
-		cidLenB, ok := readBytes(1)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		if cidLenB[0] > 0 {
-			if s.InProgItems[i].ClientID, ok = readBytes(int(cidLenB[0])); !ok {
+	if n > 0 {
+		s.InProgItems = make([]ckptInProgItem, n)
+		for i := range s.InProgItems {
+			pb, ok := readBytes(pointerKeyWireLen)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.InProgItems[i].Pointer = decodePointerKey(pb)
+			atU, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.InProgItems[i].AtMS = int64(atU)
+			ik, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.InProgItems[i].ItemIDHash[:], ik)
+			gid, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.InProgItems[i].GroupID[:], gid)
+			if s.InProgItems[i].EnqueueLSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].LastMutLSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].Flags, ok = readU16(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].Attempt, ok = readU32(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].ScavengeCount, ok = readU32(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].ProvisionalExpiries, ok = readU32(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].LeaseToken, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].LeaseVersion, ok = readU32(); !ok {
+				return nil, errBadCheckpoint
+			}
+			clmAtU, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.InProgItems[i].ClaimedAtMS = int64(clmAtU)
+			expU, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.InProgItems[i].LeaseExpiresAtMS = int64(expU)
+			own, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.InProgItems[i].OwnerID[:], own)
+			cidLenB, ok := readBytes(1)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			if cidLenB[0] > 0 {
+				if s.InProgItems[i].ClientID, ok = readBytes(int(cidLenB[0])); !ok {
+					return nil, errBadCheckpoint
+				}
+			}
+			prov, ok := readBytes(1)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.InProgItems[i].Provisional = prov[0] != 0
+			idLen, ok := readU16()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].ItemID, ok = readBytes(int(idLen)); !ok {
+				return nil, errBadCheckpoint
+			}
+			ckLen, ok := readU32()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].ConstraintKeys, ok = readBytes(int(ckLen)); !ok {
+				return nil, errBadCheckpoint
+			}
+			plLen, ok := readU32()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.InProgItems[i].Payload, ok = readBytes(int(plLen)); !ok {
 				return nil, errBadCheckpoint
 			}
 		}
-		prov, ok := readBytes(1)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.InProgItems[i].Provisional = prov[0] != 0
-		idLen, ok := readU16()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].ItemID, ok = readBytes(int(idLen)); !ok {
-			return nil, errBadCheckpoint
-		}
-		ckLen, ok := readU32()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].ConstraintKeys, ok = readBytes(int(ckLen)); !ok {
-			return nil, errBadCheckpoint
-		}
-		plLen, ok := readU32()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		if s.InProgItems[i].Payload, ok = readBytes(int(plLen)); !ok {
-			return nil, errBadCheckpoint
-		}
 	}
 
-	// Tracked cold JobRefs
-	if n, ok = readU32(); !ok {
+	// ColdIndex committed epoch + aborted epoch ranges (16 bytes/entry: from(8) + to(8))
+	if s.ColdIdxCommittedEpoch, ok = readU64(); !ok {
 		return nil, errBadCheckpoint
 	}
-	s.ColdRefs = make([]ckptColdRef, n)
-	for i := range s.ColdRefs {
-		gid, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
+	if n, ok = readU32(); !ok || uint64(n)*16 > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	if n > 0 {
+		s.ColdIdxAbortedEpochs = make([]EpochRange, n)
+		for i := range s.ColdIdxAbortedEpochs {
+			if s.ColdIdxAbortedEpochs[i].From, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			if s.ColdIdxAbortedEpochs[i].To, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
 		}
-		copy(s.ColdRefs[i].GroupID[:], gid)
-		rb, ok := readBytes(trackerJobRefBytes)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.ColdRefs[i].Ref = decodeJobRef(rb)
 	}
 
 	// SeenRing maxSeenSec (4 bytes) + entries (20 bytes/entry: itemIDHash(16) + expSec(4))
@@ -739,35 +794,4 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	return s, nil
-}
-
-// collectColdRefsLocked snapshots all cold JobRefs from GroupJobTracker.
-// Caller locks trackerMu.
-func (g *groupJobTracker) collectColdRefsLocked() []ckptColdRef {
-	var out []ckptColdRef
-	for i := 0; i < g.tbl.slots; i++ {
-		sl := g.tbl.slot(i)
-		if sl[0] != trackerSlotOccupied {
-			continue
-		}
-		var gid [16]byte
-		copy(gid[:], sl[8:24])
-		inlineN := int(sl[1])
-		for k := 0; k < inlineN; k++ {
-			off := trackerJob0Off + k*trackerJobRefBytes
-			ref := decodeJobRef(sl[off : off+trackerJobRefBytes])
-			if ref.StateFlags&jobFlagInCold != 0 {
-				out = append(out, ckptColdRef{GroupID: gid, Ref: ref})
-			}
-		}
-		ovfIdx := binary.LittleEndian.Uint32(sl[4:8])
-		if ovfIdx > 0 {
-			for _, ref := range g.overflows[ovfIdx-1] {
-				if ref.StateFlags&jobFlagInCold != 0 {
-					out = append(out, ckptColdRef{GroupID: gid, Ref: ref})
-				}
-			}
-		}
-	}
-	return out
 }

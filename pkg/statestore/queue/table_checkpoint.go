@@ -114,11 +114,17 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	defer t.coldGateMu.Unlock()
 	restoreGen := t.restoreGen.Load()
 
+	cutEpoch := t.currentSpillEpoch.Load()
+	t.currentSpillEpoch.Store(cutEpoch + 1)
+	_, abortedEpochs := t.coldIdxReadState()
+
 	seenEntries, seenMaxSec := t.seenRing.Snapshot()
 	snap := ckptSnapshot{
-		NextLeaseToken: t.nextLeaseToken.Load(),
-		SeenMaxSec:     seenMaxSec,
-		SeenEntries:    seenEntries,
+		NextLeaseToken:        t.nextLeaseToken.Load(),
+		ColdIdxCommittedEpoch: cutEpoch,
+		ColdIdxAbortedEpochs:  append([]EpochRange(nil), abortedEpochs...),
+		SeenMaxSec:            seenMaxSec,
+		SeenEntries:           seenEntries,
 	}
 	snap.ScopePriorities, snap.PausedScopes = t.scopeCtrl.Snapshot()
 
@@ -127,24 +133,27 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	// rather than lost.
 	l0Snap := t.l0.SnapshotEntries()
 
-	t.trackerMu.Lock()
-	snap.TombEpochSeq = t.tombstones.epochSeq
-	snap.GroupTombs = t.tombstones.groups.Snapshot()
-	snap.ItemTombs = t.tombstones.items.Snapshot()
-	snap.PointerTombs = t.tombstones.pointers.Snapshot()
-	snap.BulkRules = append(snap.BulkRules, t.tombstones.rules...)
-	rawColdRefs := t.tracker.collectColdRefsLocked()
+	tSnap := t.tombstones.Snapshot()
+	snap.TombEpochSeq = tSnap.EpochSeq
+	snap.GroupTombs = tSnap.Groups
+	snap.ItemTombs = tSnap.Items
+	snap.PointerTombs = tSnap.Pointers
+	snap.BulkRules = tSnap.Rules
+	snap.ColdSuperseded = tSnap.Superseded
+
 	var inTransitSnap []inTransitColdItem
+	t.trackerMu.Lock()
 	if len(t.inTransitCold) > 0 {
 		inTransitSnap = make([]inTransitColdItem, 0, len(t.inTransitCold))
 		for _, it := range t.inTransitCold {
-			inTransitSnap = append(inTransitSnap, it)
+			if !it.FromSpill {
+				inTransitSnap = append(inTransitSnap, it)
+			}
 		}
 	}
 	t.trackerMu.Unlock()
 
 	seenHot := make(map[ItemKey]struct{})
-	ptrIdx := make(map[PointerKey]int)
 	type deadColdPtr struct {
 		stripeIdx int
 		ptrHash   coldqueue.PointerHash
@@ -165,12 +174,13 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 			if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked && ps.lastUnparkedAtMS == 0 && !ps.sequential {
 				continue
 			}
-			ptrIdx[ptr] = len(snap.Pointers)
 			snap.Pointers = append(snap.Pointers, ckptPointerMeta{
 				Pointer:          ptr,
 				ColdCount:        ps.coldCount,
 				ColdFloorMS:      ps.hw.coldFloorMS,
 				ColdTailMaxAtMS:  ps.hw.coldTailMaxAtMS,
+				ColdWheelCount:   ps.coldWheelCount,
+				ColdWheelMinAtMS: ps.coldWheelMinAtMS,
 				Parked:           ps.parked,
 				WakeAtMS:         ps.wakeAtMS,
 				LastUnparkedAtMS: ps.lastUnparkedAtMS,
@@ -209,16 +219,14 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	}
 
 	// Include any popped in-transit cold items that haven't landed in HeadWindow
-	// yet: ColdQueueStore's PopOffsets already advanced past them, so storing
-	// them in HeadItems (and adjusting ColdCount / ColdRefs) guarantees zero
-	// crash loss across queue.pop.after_detach!
-	inTransitIncluded := make(map[ItemKey]struct{}, len(inTransitSnap))
+	// yet: ColdQueueStore's PopOffsets already advanced past them and ps.coldCount
+	// was already decremented at PopFIFO time, so storing them in HeadItems
+	// guarantees zero crash loss across queue.pop.after_detach.
 	for _, it := range inTransitSnap {
 		ci := &it.Item
 		if _, alreadyHot := seenHot[ci.ItemIDHash]; alreadyHot {
 			continue
 		}
-		inTransitIncluded[ci.ItemIDHash] = struct{}{}
 		seenHot[ci.ItemIDHash] = struct{}{}
 		snap.HeadItems = append(snap.HeadItems, ckptHotItem{
 			Pointer:             it.Pointer,
@@ -235,20 +243,6 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 			ConstraintKeys:      cloneBytes(ci.ConstraintKeys),
 			Payload:             cloneBytes(ci.Payload),
 		})
-		if idx, ok := ptrIdx[it.Pointer]; ok && snap.Pointers[idx].ColdCount > 0 {
-			snap.Pointers[idx].ColdCount--
-		}
-	}
-
-	// Exclude items already materialized in HeadItems from ColdRefs.
-	for _, cr := range rawColdRefs {
-		if _, inHot := seenHot[cr.Ref.ItemIDHash]; inHot {
-			continue
-		}
-		if _, inT := inTransitIncluded[cr.Ref.ItemIDHash]; inT {
-			continue
-		}
-		snap.ColdRefs = append(snap.ColdRefs, cr)
 	}
 
 	for _, ent := range l0Snap {
@@ -339,49 +333,14 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		}
 	}
 	if t.cold != nil && applied > 0 {
-		needFlushLocs := false
-		for i := range snap.ColdRefs {
-			if snap.ColdRefs[i].Ref.StateFlags&jobFlagHasColdLoc == 0 {
-				needFlushLocs = true
-				break
-			}
+		if err := t.cold.FlushUpTo(ctx, t.vshard, applied); err != nil {
+			return coldqueue.CheckpointData{}, false, err
 		}
-		if needFlushLocs {
-			t.trackerMu.Lock()
-			t.ckptFlushLocs = make(map[coldFlushLocKey]coldqueue.ColdLocHint)
-			t.trackerMu.Unlock()
-		}
-		flushErr := t.cold.FlushUpTo(ctx, t.vshard, applied)
-		var flushedLocs map[coldFlushLocKey]coldqueue.ColdLocHint
-		if needFlushLocs {
-			t.trackerMu.Lock()
-			flushedLocs = t.ckptFlushLocs
-			t.ckptFlushLocs = nil
-			t.trackerMu.Unlock()
-		}
-		if flushErr != nil {
-			return coldqueue.CheckpointData{}, false, flushErr
-		}
-		if len(flushedLocs) > 0 {
-			for i := range snap.ColdRefs {
-				r := &snap.ColdRefs[i].Ref
-				if r.StateFlags&jobFlagHasColdLoc != 0 {
-					continue
-				}
-				k := coldFlushLocKey{
-					itemIDHash: r.ItemIDHash,
-					enqueueLSN: r.EnqueueLSN,
-					mutLSN:     r.mutLSN(),
-					isFIFO:     r.StateFlags&jobFlagInColdFIFO != 0,
-				}
-				if hint, ok := flushedLocs[k]; ok && hint.Valid {
-					r.StateFlags |= jobFlagHasColdLoc
-					r.ColdBlockID = hint.BlockID
-					r.ColdBlockEpoch = hint.BlockEpoch
-					r.ColdSlot = hint.SlotOrPage
-					r.ColdBlkType = hint.BlockType
-				}
-			}
+	}
+	if t.coldIdx != nil {
+		_ = t.coldIdx.RecordCommittedEpoch(cutEpoch)
+		if err := t.coldIdx.Flush(ctx); err != nil {
+			return coldqueue.CheckpointData{}, false, err
 		}
 	}
 
@@ -403,10 +362,10 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	}
 	t.cmu.Unlock()
 
-	// 4. Drain any persisted pendingColdOps queued while FlushUpTo and
-	//    WriteCheckpoint ran, now that WriteCheckpoint has published seq so
-	//    any freed blocks get RecycleAfterCkptSeq = seq + 1 and never corrupt
-	//    the just-written checkpoint.
+	// 4. Delete deferred ColdIndex keys retired <= cutEpoch now that the 0x13
+	//    checkpoint cut is durable, and drain any persisted pendingColdOps
+	//    queued while FlushUpTo and WriteCheckpoint ran.
+	t.drainPendingIdxDeletesUpToLocked(cutEpoch)
 	t.drainPendingColdOpsUnderGateLocked()
 	return ckpt, true, nil
 }
@@ -487,7 +446,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.lastApplyErr.Store(nil)
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
-	t.poppedByRefillDedup = nil
+	t.pendingIdxDeletes = nil
+	t.hasPendingIdxDeletes.Store(false)
+	t.unscrubbedDropLSN.Store(0)
 
 	for i := range t.stripes {
 		st := &t.stripes[i]
@@ -508,6 +469,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		clear(st.coldDirtyPtrs)
 		st.mu.Unlock()
 	}
+	t.ptrReg.Clear()
 	for _, ent := range t.l0.Clear() {
 		_ = t.arena.Free(ent.Entry.ArenaHandle)
 	}
@@ -516,9 +478,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 	t.trackerMu.Lock()
 	t.tracker.Clear()
-	t.tombstones.Clear()
 	clear(t.inTransitCold)
 	t.trackerMu.Unlock()
+	t.tombstones.Clear()
 	t.telemetry.Clear()
 	t.seenRing.Clear()
 	t.scopeCtrl.Clear()
@@ -527,6 +489,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.hotItemCount.Store(0)
 	t.l0ItemCount.Store(0)
 	t.coldItemCount.Store(0)
+	t.inTransitCount.Store(0)
 	t.inProgCount.Store(0)
 	t.readyPointerCount.Store(0)
 	t.checkpointLSN.Store(0)
@@ -597,61 +560,74 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		inProgHandles[i] = allocSlot{h: h, encLen: encLen}
 	}
 
-	// 3. Pre-ensure tracker capacity and restore tombstones & ColdRefs.
+	// 3. Pre-ensure tracker capacity (Hot + L0 + InProg only), restore
+	//    tombstones + coldSuperseded, and reconcile ColdIndex epoch state.
 	t.trackerMu.Lock()
-	if err := t.tracker.EnsureCapacity(len(snap.ColdRefs) + len(snap.HeadItems) + len(snap.L0Items) + len(snap.InProgItems)); err != nil {
+	if err := t.tracker.EnsureCapacity(len(snap.HeadItems) + len(snap.L0Items) + len(snap.InProgItems)); err != nil {
 		t.trackerMu.Unlock()
 		freeAllPreAlloc()
 		return err
 	}
-	for _, gt := range snap.GroupTombs {
-		if _, err := t.tombstones.groups.Put(gt.GroupID, gt.CancelLSN, gt.Epoch); err != nil {
-			t.trackerMu.Unlock()
-			freeAllPreAlloc()
-			return err
-		}
-	}
-	for _, it := range snap.ItemTombs {
-		if _, err := t.tombstones.items.Put(it.Key, it.CancelLSN, it.Epoch); err != nil {
-			t.trackerMu.Unlock()
-			freeAllPreAlloc()
-			return err
-		}
-	}
-	for _, pt := range snap.PointerTombs {
-		if _, err := t.tombstones.pointers.Put(pt.Key, pt.CancelLSN, pt.Epoch); err != nil {
-			t.trackerMu.Unlock()
-			freeAllPreAlloc()
-			return err
-		}
-	}
-	t.tombstones.rules = append(t.tombstones.rules[:0], snap.BulkRules...)
-	t.tombstones.epochSeq = snap.TombEpochSeq
-	t.tombstones.recomputeCount()
-
-	// Restore tracked cold JobRefs and tally per-pointer Cold Wheel counts.
-	coldWheelByPtr := make(map[coldqueue.PointerHash]int64)
-	for _, cr := range snap.ColdRefs {
-		if err := t.tracker.Upsert(cr.GroupID, cr.Ref); err != nil {
-			t.trackerMu.Unlock()
-			freeAllPreAlloc()
-			return err
-		}
-		if isColdWheelRef(cr.Ref) {
-			coldWheelByPtr[cr.Ref.PointerHash]++
-		}
-	}
 	t.trackerMu.Unlock()
 
-	// 4. Restore pointer metadata.
+	if err := t.tombstones.Restore(tombstoneSnapshot{
+		EpochSeq:   snap.TombEpochSeq,
+		Groups:     snap.GroupTombs,
+		Items:      snap.ItemTombs,
+		Pointers:   snap.PointerTombs,
+		Rules:      snap.BulkRules,
+		Superseded: snap.ColdSuperseded,
+	}); err != nil {
+		freeAllPreAlloc()
+		return err
+	}
+	t.reconcileColdIndexOnOpenLocked(snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
+
+	// 4. Restore pointer metadata (using pure in-memory ColdQueueStore FIFO
+	//    summaries when available to reconcile unconsumed cold counts & bounds).
+	var fifoByPtr map[coldqueue.PointerHash]coldqueue.FIFOPointerSummary
+	hasFIFOSummaries := false
+	if ms, ok := t.cold.(coldqueue.ColdMaintenanceStore); ok {
+		hasFIFOSummaries = true
+		summaries := ms.FIFOPointerSummaries(t.vshard)
+		if len(summaries) > 0 {
+			fifoByPtr = make(map[coldqueue.PointerHash]coldqueue.FIFOPointerSummary, len(summaries))
+			for _, sum := range summaries {
+				fifoByPtr[sum.PointerHash] = sum
+			}
+		}
+	}
 	for _, pm := range snap.Pointers {
 		st := t.stripeOf(pm.Pointer)
 		st.mu.Lock()
 		ps := t.getOrCreatePointerLocked(st, pm.Pointer)
-		ps.coldCount = pm.ColdCount
-		ps.coldWheelCount = min(pm.ColdCount, coldWheelByPtr[pm.Pointer.PointerHash()])
-		ps.hw.coldFloorMS = pm.ColdFloorMS
-		ps.hw.coldTailMaxAtMS = pm.ColdTailMaxAtMS
+		ps.coldWheelCount = pm.ColdWheelCount
+		ps.coldWheelMinAtMS = pm.ColdWheelMinAtMS
+		if ps.coldWheelCount <= 0 || ps.coldWheelMinAtMS == 0 {
+			if ps.coldWheelCount < 0 {
+				ps.coldWheelCount = 0
+			}
+			ps.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
+		}
+		if hasFIFOSummaries {
+			sum, hasFIFO := fifoByPtr[pm.Pointer.PointerHash()]
+			ps.coldCount = sum.UnconsumedCount + ps.coldWheelCount
+			if hasFIFO && sum.UnconsumedCount > 0 {
+				ps.hw.coldFloorMS = sum.MinAtMS
+				if sum.LaneNormalMaxAtMS != math.MinInt64 && sum.LaneNormalMaxAtMS > 0 {
+					ps.hw.coldTailMaxAtMS = sum.LaneNormalMaxAtMS
+				} else {
+					ps.hw.coldTailMaxAtMS = pm.ColdTailMaxAtMS
+				}
+			} else {
+				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+			}
+		} else {
+			ps.coldCount = pm.ColdCount
+			ps.hw.coldFloorMS = pm.ColdFloorMS
+			ps.hw.coldTailMaxAtMS = pm.ColdTailMaxAtMS
+		}
 		ps.parked = pm.Parked
 		ps.wakeAtMS = pm.WakeAtMS
 		ps.lastUnparkedAtMS = pm.LastUnparkedAtMS
@@ -659,13 +635,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		if pm.Parked {
 			t.l0.SetParked(pm.Pointer, pm.WakeAtMS)
 		}
-		if pm.ColdCount > 0 {
+		if ps.coldCount > 0 {
 			st.markColdDirtyLocked(pm.Pointer.PointerHash())
-			t.coldItemCount.Add(pm.ColdCount)
-			t.backlogSize.Add(pm.ColdCount)
-			t.trackerMu.Lock()
-			t.tracker.RegisterPointer(pm.Pointer)
-			t.trackerMu.Unlock()
+			t.coldItemCount.Add(ps.coldCount)
+			t.backlogSize.Add(ps.coldCount)
 		}
 		st.mu.Unlock()
 	}
@@ -697,7 +670,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			t.hotItemCount.Add(1)
 			t.backlogSize.Add(1)
 			t.trackerMu.Lock()
-			t.tracker.RegisterPointer(it.Pointer)
 			_ = t.tracker.Upsert(it.GroupID, JobRef{
 				ItemIDHash:  it.ItemIDHash,
 				PointerHash: it.Pointer.PointerHash(),
@@ -742,7 +714,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			t.l0ItemCount.Add(1)
 			t.backlogSize.Add(1)
 			t.trackerMu.Lock()
-			t.tracker.RegisterPointer(it.Pointer)
 			_ = t.tracker.Upsert(it.GroupID, JobRef{
 				ItemIDHash:  it.ItemIDHash,
 				PointerHash: it.Pointer.PointerHash(),
@@ -800,7 +771,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			t.telemetry.AdjustClientActiveKey(restoredIP.clientKey(), 1)
 		}
 		t.trackerMu.Lock()
-		t.tracker.RegisterPointer(ip.Pointer)
 		_ = t.tracker.Upsert(ip.GroupID, JobRef{
 			ItemIDHash:  ip.ItemIDHash,
 			PointerHash: ip.Pointer.PointerHash(),

@@ -371,8 +371,8 @@ func TestDefragStepItems_Wheel0x12_And_MaxDeadLSNScrub(t *testing.T) {
 		t.Fatalf("expected sealed 0x12 wheel block, stats=%+v", st)
 	}
 
-	// NOTE: We do NOT call DecrementBlockLiveItems here! The block has LiveItems == TotalItems,
-	// so ONLY opts.MaxDeadLSN triggers scrubbing of the 0x12 block!
+	// The block has LiveItems == TotalItems, so ONLY opts.MaxDeadLSN triggers
+	// scrubbing of the 0x12 block!
 	liveWheelHash := wheelItems[9].ItemIDHash
 	isDead := func(it *ColdItem) bool {
 		return it.ItemIDHash != liveWheelHash

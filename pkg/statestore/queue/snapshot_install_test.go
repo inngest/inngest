@@ -7,6 +7,8 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/v2/vfs"
 )
 
 // ============================================================================
@@ -16,7 +18,17 @@ import (
 
 func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 	ctx := context.Background()
+	leaderIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir: "leader-coldidx",
+		FS:  vfs.NewMem(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex leader: %v", err)
+	}
+	t.Cleanup(func() { _ = leaderIdx.Close() })
+
 	leader := openRealEnv(t, 2201, nil, func(o *ShardOptions) {
+		o.ColdIndex = leaderIdx
 		o.MaxKHot = 1
 		o.MinKHot = 1
 		o.AutoPersist = true
@@ -78,7 +90,17 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 		t.Fatalf("unexpected pin result: actualLSN=%d want=%d files=%d", actualLSN, ckptLSN, len(files))
 	}
 
+	followerIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir: "follower-coldidx",
+		FS:  vfs.NewMem(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex follower: %v", err)
+	}
+	t.Cleanup(func() { _ = followerIdx.Close() })
+
 	follower := openRealEnv(t, 2202, nil, func(o *ShardOptions) {
+		o.ColdIndex = followerIdx
 		o.MaxKHot = 1
 		o.MinKHot = 1
 		o.AutoPersist = true
@@ -87,14 +109,20 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 		t.Fatalf("follower.WipeForInstall: %v", err)
 	}
 	buf := make([]byte, 64<<10)
+	var blockFiles, auxFiles int
 	for _, sf := range files {
+		if sf.Family == SnapshotFamilyBlock {
+			blockFiles++
+		} else if sf.Family == SnapshotFamilyAux {
+			auxFiles++
+		}
 		for off := int64(0); off < sf.Size; {
-			n, rerr := leader.sh.ReadSnapshotChunkForPin(pinID, sf.Name, off, buf)
+			n, rerr := leader.sh.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
 			if rerr != nil && !errors.Is(rerr, io.EOF) {
 				t.Fatalf("ReadSnapshotChunkForPin(%s): %v", sf.Name, rerr)
 			}
 			if n > 0 {
-				if werr := follower.sh.WriteSnapshotChunk(sf.Name, off, buf[:n]); werr != nil {
+				if werr := follower.sh.WriteSnapshotChunk(sf.Family, sf.Name, off, buf[:n]); werr != nil {
 					t.Fatalf("WriteSnapshotChunk(%s): %v", sf.Name, werr)
 				}
 				off += int64(n)
@@ -103,9 +131,12 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 				break
 			}
 		}
-		if err := follower.sh.FinalizeSnapshotFile(sf.Name); err != nil {
+		if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name); err != nil {
 			t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, err)
 		}
+	}
+	if blockFiles == 0 || auxFiles == 0 {
+		t.Fatalf("expected both block and aux snapshot files, got block=%d aux=%d", blockFiles, auxFiles)
 	}
 
 	if err := follower.sh.ResetFromSnapshot(ctx, 2, actualLSN, 0xCAFE); err != nil {
@@ -117,6 +148,16 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 	fTbl := follower.sh.Table()
 	if st := fTbl.Stats(); st.BacklogSize != 2 {
 		t.Fatalf("expected follower BacklogSize=2, got %+v", st)
+	}
+	// Verify durable ColdIndex transferred in aux family serves point cold lookups before claim.
+	for _, name := range []string{"r2-2-j1", "r2-2-j2"} {
+		got, err := fTbl.GetItem(ctx, HashItemID([]byte(name)))
+		if err != nil {
+			t.Fatalf("follower GetItem(%s): %v", name, err)
+		}
+		if string(got.ItemID) != name {
+			t.Fatalf("follower GetItem(%s) got ItemID=%q", name, got.ItemID)
+		}
 	}
 	clm, err := fTbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 5, ClientID: "fw"})
 	if err != nil {
@@ -198,12 +239,12 @@ func TestSnapshotInstallRejectsEmptyAtLSN12AndPreservesMarkerOnWALError(t *testi
 		buf := make([]byte, 64<<10)
 		for _, sf := range files {
 			for off := int64(0); off < sf.Size; {
-				n, rerr := leader.sh.ReadSnapshotChunkForPin(pinID, sf.Name, off, buf)
+				n, rerr := leader.sh.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
 				if rerr != nil && !errors.Is(rerr, io.EOF) {
 					t.Fatalf("ReadSnapshotChunkForPin: %v", rerr)
 				}
 				if n > 0 {
-					if werr := follower.sh.WriteSnapshotChunk(sf.Name, off, buf[:n]); werr != nil {
+					if werr := follower.sh.WriteSnapshotChunk(sf.Family, sf.Name, off, buf[:n]); werr != nil {
 						t.Fatalf("WriteSnapshotChunk: %v", werr)
 					}
 					off += int64(n)
@@ -212,7 +253,7 @@ func TestSnapshotInstallRejectsEmptyAtLSN12AndPreservesMarkerOnWALError(t *testi
 					break
 				}
 			}
-			if err := follower.sh.FinalizeSnapshotFile(sf.Name); err != nil {
+			if err := follower.sh.FinalizeSnapshotFile(sf.Family, sf.Name); err != nil {
 				t.Fatalf("FinalizeSnapshotFile: %v", err)
 			}
 		}

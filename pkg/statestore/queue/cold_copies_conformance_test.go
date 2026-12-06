@@ -47,10 +47,15 @@ type ccSnap struct {
 	freed []bool
 }
 
+type ccPendingStale struct {
+	block int
+	item  int
+}
+
 // ccHarness drives a real Table over a real coldqueue store and records each
-// state as a QueueColdCopies observation.  the tracker refs give the tier,
-// the mutLSN, and the block of each item.  the store gives the LiveItems of
-// each block and whether the block is freed.
+// state as a QueueColdCopies observation.  the tracker and ColdIndex give the
+// tier, the mutLSN, and the block of each item.  the store gives the LiveItems
+// of each block and whether the block is freed.
 type ccHarness struct {
 	t     *testing.T
 	ctx   context.Context
@@ -65,9 +70,9 @@ type ccHarness struct {
 	nItems  int
 	nBlocks int
 
-	// specLSN maps a WAL LSN that the tracker reports as a mutLSN to the LSN
-	// of the matching spec record.  the spec has no record for a claim, so
-	// its LSNs are dense.
+	// specLSN maps a WAL LSN that the tracker or ColdIndex reports as a mutLSN
+	// to the LSN of the matching spec record.  the spec has no record for a
+	// claim, so its LSNs are dense.
 	specLSN     map[uint64]int
 	nextSpecLSN int
 	blocks      map[coldCopyBlockKey]int
@@ -75,10 +80,10 @@ type ccHarness struct {
 	obs         []ccObs
 	prev        *ccSnap
 
-	// drain is the DrainDec step of the next observation.  AutoPersist
-	// persists a mutate before MutateItemByID returns, so the decrement of a
-	// cold item runs in the same call.
-	drain *ccObs
+	// pendingStale records cold copies superseded by MutateItemByID whose
+	// BlockMeta.LiveItems decrement happens lazily when PopFIFO/MaintainCold
+	// skips or trims the dead copy.
+	pendingStale []ccPendingStale
 }
 
 // newCCHarness opens a shard whose store keeps one open 0x10 block.  a spill
@@ -158,11 +163,16 @@ func (h *ccHarness) item(name string) *ccItem {
 	return nil
 }
 
-// bindLSN maps the current mutLSN of it to the next spec LSN.
+// bindLSN maps the current mutLSN of it (from Hot/L0/InProg tracker or
+// ColdIndex) to the next spec LSN.
 func (h *ccHarness) bindLSN(it *ccItem) {
 	h.nextSpecLSN++
 	if r, ok := h.ref(it); ok {
 		h.specLSN[r.mutLSN()] = h.nextSpecLSN
+		return
+	}
+	if ent, _, ok := h.tbl.lookupLiveColdItem(it.hash); ok {
+		h.specLSN[ent.MutLSN] = h.nextSpecLSN
 	}
 }
 
@@ -195,19 +205,37 @@ func (h *ccHarness) enqueue(ptr PointerKey, ptrB bool, name string, atMS int64) 
 func (h *ccHarness) mutate(name string, req MutateItemByIDReq) {
 	h.t.Helper()
 	it := h.item(name)
+	wasCold := h.prev.tier[it.idx-1] == "Cold"
+	var oldEnt ColdIndexEntry
+	var oldBlock int
+	var oldLive int
+	if wasCold {
+		var ok bool
+		oldEnt, _, ok = h.tbl.lookupLiveColdItem(it.hash)
+		if !ok || !oldEnt.ColdLoc.Valid {
+			h.t.Fatalf("cold item %s missing from ColdIndex before mutate", name)
+		}
+		oldBlock = h.prev.loc[it.idx-1]
+		oldLive = h.prev.live[oldBlock-1]
+	}
 	req.ItemIDHash = it.hash
 	req.UnleasedOnly = true
 	if err := h.tbl.MutateItemByID(h.ctx, req); err != nil {
 		h.t.Fatalf("MutateItemByID %s: %v", name, err)
 	}
-	if h.prev.tier[it.idx-1] == "Cold" {
-		h.drain = &ccObs{
-			Action: "DrainDec",
-			Params: map[string]any{
-				"b": h.prev.loc[it.idx-1],
-				"i": it.idx,
-			},
+	if wasCold {
+		if !h.tbl.tombstones.IsSuperseded(it.hash, oldEnt.MutLSN) {
+			h.t.Fatalf("cold mutate %s did not record superseded entry for mutLSN=%d", name, oldEnt.MutLSN)
 		}
+		liveAfter, ok := h.cold.BlockLiveItems(oldEnt.ColdLoc.BlockID, oldEnt.ColdLoc.BlockEpoch)
+		if !ok || int(liveAfter) != oldLive {
+			h.t.Fatalf("cold mutate %s eagerly mutated BlockMeta.LiveItems: got (%d, %v), want (%d, true)",
+				name, liveAfter, ok, oldLive)
+		}
+		h.pendingStale = append(h.pendingStale, ccPendingStale{
+			block: oldBlock,
+			item:  it.idx,
+		})
 	}
 	h.bindLSN(it)
 	kind := "ResetAttempt"
@@ -303,32 +331,36 @@ func (h *ccHarness) snap() *ccSnap {
 	}
 	for _, it := range h.items {
 		i := it.idx - 1
-		r, ok := h.ref(it)
-		if !ok {
-			if !it.done {
-				h.t.Fatalf("item %s left the tracker without a claim or a delete", it.name)
+		if r, ok := h.ref(it); ok {
+			c.tier[i] = "Hot"
+			lsn, ok := h.specLSN[r.mutLSN()]
+			if !ok {
+				h.t.Fatalf("item %s has mutLSN %d with no spec record", it.name, r.mutLSN())
 			}
-			c.tier[i] = "Done"
-			c.mut[i] = it.doneLSN
+			c.mut[i] = lsn
 			continue
 		}
-		if r.StateFlags&jobFlagInCold != 0 {
-			if r.StateFlags&jobFlagHasColdLoc == 0 {
+		if ent, _, ok := h.tbl.lookupLiveColdItem(it.hash); ok {
+			if !ent.ColdLoc.Valid {
 				h.t.Fatalf("cold item %s has no block location", it.name)
 			}
 			c.tier[i] = "Cold"
 			c.loc[i] = h.specBlock(coldCopyBlockKey{
-				id:    r.ColdBlockID,
-				epoch: r.ColdBlockEpoch,
+				id:    ent.ColdLoc.BlockID,
+				epoch: ent.ColdLoc.BlockEpoch,
 			})
-		} else {
-			c.tier[i] = "Hot"
+			lsn, ok := h.specLSN[ent.MutLSN]
+			if !ok {
+				h.t.Fatalf("cold item %s has mutLSN %d with no spec record", it.name, ent.MutLSN)
+			}
+			c.mut[i] = lsn
+			continue
 		}
-		lsn, ok := h.specLSN[r.mutLSN()]
-		if !ok {
-			h.t.Fatalf("item %s has mutLSN %d with no spec record", it.name, r.mutLSN())
+		if !it.done {
+			h.t.Fatalf("item %s left the tracker and ColdIndex without a claim or a delete", it.name)
 		}
-		c.mut[i] = lsn
+		c.tier[i] = "Done"
+		c.mut[i] = it.doneLSN
 	}
 	if len(h.blockOrder) > h.nBlocks {
 		h.t.Fatalf("the run used %d blocks, the conformance cfg has %d:\n%s", len(h.blockOrder), h.nBlocks, h.describe())
@@ -394,17 +426,16 @@ func (h *ccHarness) observe(action string, params map[string]any, opFirst bool) 
 			Params: params,
 		})
 	}
-	if h.drain != nil {
-		steps = append(steps, *h.drain)
-		h.drain = nil
-	}
+	var popSteps []ccObs
+	livePopsByBlock := map[int]int{}
 	for i := range cur.tier {
 		if prev.tier[i] == "Cold" && cur.tier[i] != "Cold" && i+1 != mutated {
 			ptr := "A"
 			if h.items[i].ptrB {
 				ptr = "B"
 			}
-			steps = append(steps, ccObs{
+			livePopsByBlock[prev.loc[i]]++
+			popSteps = append(popSteps, ccObs{
 				Action: "Pop",
 				Params: map[string]any{
 					"p": ptr,
@@ -413,6 +444,36 @@ func (h *ccHarness) observe(action string, params map[string]any, opFirst bool) 
 			})
 		}
 	}
+	// Any drop in BlockMeta.LiveItems beyond the live items popped from block b
+	// corresponds to superseded stale copies skipped/trimmed in coldqueue.
+	for bi := range cur.live {
+		b := bi + 1
+		delta := prev.live[bi] - cur.live[bi]
+		extraDec := delta - livePopsByBlock[b]
+		for extraDec > 0 {
+			foundIdx := -1
+			for idx, ps := range h.pendingStale {
+				if ps.block == b {
+					foundIdx = idx
+					break
+				}
+			}
+			if foundIdx < 0 {
+				break
+			}
+			ps := h.pendingStale[foundIdx]
+			h.pendingStale = append(h.pendingStale[:foundIdx], h.pendingStale[foundIdx+1:]...)
+			steps = append(steps, ccObs{
+				Action: "DrainDec",
+				Params: map[string]any{
+					"b": ps.block,
+					"i": ps.item,
+				},
+			})
+			extraDec--
+		}
+	}
+	steps = append(steps, popSteps...)
 	for i := range cur.tier {
 		if prev.tier[i] == "Cold" && cur.tier[i] == "Cold" && prev.loc[i] != cur.loc[i] {
 			h.t.Fatalf("item %s moved between blocks in one operation:\n%s", h.items[i].name, h.describe())
@@ -443,9 +504,12 @@ func (h *ccHarness) observe(action string, params map[string]any, opFirst bool) 
 func (h *ccHarness) describe() string {
 	var sb strings.Builder
 	for _, it := range h.items {
-		r, ok := h.ref(it)
-		fmt.Fprintf(&sb, "%s(%d): tracked=%v flags=%08b blk=%d/%d type=%#x mutLSN=%d\n",
-			it.name, it.idx, ok, r.StateFlags, r.ColdBlockID, r.ColdBlockEpoch, r.ColdBlkType, r.mutLSN())
+		r, tracked := h.ref(it)
+		ent, _, inCold := h.tbl.lookupLiveColdItem(it.hash)
+		fmt.Fprintf(&sb, "%s(%d): tracked=%v flags=%08b inCold=%v blk=%d/%d type=%#x mutLSN=%d coldMutLSN=%d\n",
+			it.name, it.idx, tracked, r.StateFlags, inCold,
+			ent.ColdLoc.BlockID, ent.ColdLoc.BlockEpoch, ent.ColdLoc.BlockType,
+			r.mutLSN(), ent.MutLSN)
 	}
 	for b, k := range h.blockOrder {
 		n, ok := h.cold.BlockLiveItems(k.id, k.epoch)
@@ -481,14 +545,20 @@ func TestQueueColdCopiesConform(t *testing.T) {
 	})
 	h.checkpoint()
 
-	xr, _ := h.ref(h.item("X"))
-	yr, _ := h.ref(h.item("Y"))
-	if xr.StateFlags&jobFlagHasColdLoc == 0 || yr.StateFlags&jobFlagHasColdLoc == 0 || xr.ColdBlockID == yr.ColdBlockID {
+	xEnt, _, xCold := h.tbl.lookupLiveColdItem(h.item("X").hash)
+	yEnt, _, yCold := h.tbl.lookupLiveColdItem(h.item("Y").hash)
+	if !xCold || !yCold || !xEnt.ColdLoc.Valid || !yEnt.ColdLoc.Valid || xEnt.ColdLoc.BlockID == yEnt.ColdLoc.BlockID {
 		t.Fatalf("X did not spill to a new block:\n%s", h.describe())
 	}
 	for h.claimAck(ptrA) {
 	}
 	for h.claimAck(ptrB) {
+	}
+	if _, err := h.tbl.MaintainCold(h.ctx, h.clk.NowMS(), 0, 0); err != nil {
+		t.Fatalf("MaintainCold: %v", err)
+	}
+	if cs := h.cold.Stats(); cs.LiveItems != 0 {
+		t.Fatalf("expected cold LiveItems=0 after drain+MaintainCold, got %+v:\n%s", cs, h.describe())
 	}
 
 	tracePath := writeQueueTrace(t, t.Name(), h.obs)

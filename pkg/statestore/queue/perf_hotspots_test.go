@@ -787,19 +787,15 @@ func TestOffCMUColdSpillAndRefill_ConcurrentCancelConservation(t *testing.T) {
 		t.Fatalf("cold store conservation violation: LiveItems=%d dataBlocks=%d (ded=%d shared=%d wheel=%d)",
 			cs.LiveItems, dataBlocks, cs.DedicatedBlocks, cs.SharedSlabBlocks, cs.WheelBlocks)
 	}
-	tbl.coldGateMu.Lock()
-	dedupLen := len(tbl.poppedByRefillDedup)
-	tbl.coldGateMu.Unlock()
-	if dedupLen != 0 {
-		t.Fatalf("poppedByRefillDedup leaked %d entries after full drain", dedupLen)
+	if tbl.hasPendingColdOps.Load() {
+		t.Fatalf("expected no pendingColdOps remaining after full drain")
 	}
 }
 
-// TestPoppedByRefillDedup_NoDoubleDecrement directly verifies that when an item
-// was already popped by refillPointerFromCold (which decremented LiveItems) and
-// recorded in poppedByRefillDedup, a concurrently queued coldOpDecLive for that
-// exact (itemIDHash, enqueueLSN, mutLSN) is skipped by drainPendingColdOps
-// rather than double-decrementing BlockTable[BlockID].liveItems of a sibling item.
+// TestPoppedByRefillDedup_NoDoubleDecrement verifies that under the
+// single-accounting-point invariant, canceling an item that was just popped
+// from a shared cold block NEVER double-decrements BlockTable[BlockID].liveItems
+// or prematurely frees a sibling item's block.
 func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
@@ -825,9 +821,10 @@ func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 	bigPayload := make([]byte, 40*1024)
 	k101 := coldqueue.ItemKeyFromUint64(101)
 	k102 := coldqueue.ItemKeyFromUint64(102)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
 	items := []coldqueue.ColdItem{
-		{ItemIDHash: k101, EnqueueLSN: 1, LastMutLSN: 1, AtMS: clk.NowMS(), ItemID: []byte("i1"), Payload: bigPayload},
-		{ItemIDHash: k102, EnqueueLSN: 2, LastMutLSN: 2, AtMS: clk.NowMS() + 1, ItemID: []byte("i2"), Payload: bigPayload},
+		{ItemIDHash: k101, GroupID: gid, PointerHash: ptr.PointerHash(), EnqueueLSN: 1, LastMutLSN: 1, AtMS: clk.NowMS(), ItemID: []byte("i1"), Payload: bigPayload},
+		{ItemIDHash: k102, GroupID: gid, PointerHash: ptr.PointerHash(), EnqueueLSN: 2, LastMutLSN: 2, AtMS: clk.NowMS() + 1, ItemID: []byte("i2"), Payload: bigPayload},
 	}
 	hints, err := cold.AppendFIFO(1, ptr.PointerHash(), coldqueue.LaneNormal, false, items)
 	if err != nil || len(hints) != 2 || !hints[0].Valid {
@@ -837,8 +834,8 @@ func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 		t.Fatalf("initial LiveItems = %d, want 2", got)
 	}
 
-	// Simulate PopFIFO having popped item 101 (LiveItems 2 -> 1) and recording it
-	// in poppedByRefillDedup while a concurrent CancelItem queued coldOpDecLive.
+	// Pop item 101 via PopFIFO (LiveItems 2 -> 1), then CancelItem(k101) and run
+	// MaintainCold: single-accounting-point must NOT double-decrement the block.
 	var popped []coldqueue.ColdItem
 	_, err = cold.PopFIFO(ctx, 1, ptr.PointerHash(), coldqueue.LaneNormal, 1, 1<<20, nil, &popped)
 	if err != nil || len(popped) != 1 || popped[0].ItemIDHash != k101 {
@@ -848,33 +845,29 @@ func TestPoppedByRefillDedup_NoDoubleDecrement(t *testing.T) {
 		t.Fatalf("LiveItems after PopFIFO(1) = %d, want 1", got)
 	}
 
-	tbl.coldGateMu.Lock()
-	tbl.poppedByRefillDedup = map[poppedDedupKey]int{
-		{itemIDHash: k101, enqueueLSN: 1, mutLSN: 1}: 1,
+	if err := tbl.CancelItem(ctx, CancelItemReq{
+		Pointer:    ptr,
+		ItemIDHash: k101,
+		GroupID:    gid,
+	}); err != nil {
+		t.Fatalf("CancelItem: %v", err)
 	}
-	tbl.cmu.Lock()
-	tbl.enqueuePendingColdOpLocked(pendingColdOp{
-		lsn:        3,
-		kind:       coldOpDecLive,
-		itemIDHash: k101,
-		enqueueLSN: 1,
-		mutLSN:     1,
-		blockID:    hints[0].BlockID,
-		blockEpoch: hints[0].BlockEpoch,
-		count:      1,
-	})
-	tbl.cmu.Unlock()
-	tbl.persistedCommitLSN.Store(3)
-	tbl.drainPendingColdOpsUnderGateLocked()
-	dedupAfter := len(tbl.poppedByRefillDedup)
-	tbl.coldGateMu.Unlock()
+	if _, err := tbl.MaintainCold(ctx, clk.NowMS(), 0, 0); err != nil {
+		t.Fatalf("MaintainCold: %v", err)
+	}
 
 	// Sibling item 102's block MUST still have LiveItems == 1 (NOT 0 / prematurely freed!).
 	if got := cold.Stats().LiveItems; got != 1 {
-		t.Fatalf("LiveItems after deduped coldOpDecLive = %d, want 1 (double decrement!)", got)
+		t.Fatalf("LiveItems after CancelItem + MaintainCold = %d, want 1 (double decrement!)", got)
 	}
-	if dedupAfter != 0 {
-		t.Fatalf("poppedByRefillDedup still has %d entries after drain, want 0", dedupAfter)
+	// Verify sibling item 102 is still readable from cold storage.
+	var popped2 []coldqueue.ColdItem
+	_, err = cold.PopFIFO(ctx, 1, ptr.PointerHash(), coldqueue.LaneNormal, 1, 1<<20, tbl.makePointerCopyCheck(ptr), &popped2)
+	if err != nil || len(popped2) != 1 || popped2[0].ItemIDHash != k102 {
+		t.Fatalf("PopFIFO sibling 102: err=%v popped=%+v", err, popped2)
+	}
+	if got := cold.Stats().LiveItems; got != 0 {
+		t.Fatalf("LiveItems after popping sibling 102 = %d, want 0", got)
 	}
 }
 
@@ -1019,23 +1012,38 @@ func TestCI_ComplexityAndAllocationScalingGuards(t *testing.T) {
 				}
 			}
 
-			// Populate N unrelated cold JobRefs in shard tracker + coldLive index.
+			// Populate N unrelated entries in ColdIndex and hot GroupJobTracker.
+			coldEntries := make([]ColdIndexEntry, coldTrackerItems)
 			tbl.trackerMu.Lock()
 			for i := 0; i < coldTrackerItems; i++ {
 				uPtr := perfTestPtr(9, 9, 9, uint64(100+i%64), uint64(100+i%64))
 				uGID := makeGroupIDWithTS(now, uint64(100_000+i))
+				uKey := coldqueue.ItemKeyFromUint64(uint64(50_000_000 + i))
+				coldEntries[i] = ColdIndexEntry{
+					ItemIDHash:  uKey,
+					GroupID:     uGID,
+					PointerHash: uPtr.PointerHash(),
+					AtMS:        now,
+					EnqueueLSN:  uint64(10_000 + i),
+					MutLSN:      uint64(10_000 + i),
+				}
 				if err := tbl.tracker.Upsert(uGID, JobRef{
-					ItemIDHash:  coldqueue.ItemKeyFromUint64(uint64(50_000_000 + i)),
+					ItemIDHash:  coldqueue.ItemKeyFromUint64(uint64(90_000_000 + i)),
 					PointerHash: uPtr.PointerHash(),
 					EnqueueLSN:  uint64(10_000 + i),
 					LastMutLSN:  uint64(10_000 + i),
-					StateFlags:  jobFlagInCold,
+					StateFlags:  jobFlagInHot,
 				}); err != nil {
 					tbl.trackerMu.Unlock()
 					t.Fatalf("tracker.Upsert %d: %v", i, err)
 				}
 			}
 			tbl.trackerMu.Unlock()
+			if tbl.coldIdx != nil {
+				if err := tbl.coldIdx.PutBatch(tbl.currentSpillEpoch.Load(), coldEntries); err != nil {
+					t.Fatalf("coldIdx.PutBatch: %v", err)
+				}
+			}
 
 			// Advance clock so all target items are due, and drain initial 8 hot items
 			// without triggering refill (drain HeadWindow directly before each measured refill).

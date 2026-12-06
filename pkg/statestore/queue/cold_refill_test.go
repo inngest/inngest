@@ -346,8 +346,11 @@ func TestInterruptedColdRefillPreservesPoppedItemsOnPowerLoss(t *testing.T) {
 			t.Fatalf("Cancel j1b: %v", err)
 		}
 
-		if st := tbl.Stats(); st.BacklogSize != 3 || st.ColdItemCount != 3 || st.HotItemCount != 0 {
-			t.Fatalf("expected 3 cold jobs before checkpoint, got %+v", st)
+		if _, err := tbl.GetItem(ctx, HashItemID([]byte("r2-1-j1b"))); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected canceled j1b to return ErrNotFound, got %v", err)
+		}
+		if st := tbl.Stats(); st.BacklogSize != 4 || st.ColdItemCount != 4 || st.HotItemCount != 0 {
+			t.Fatalf("expected 4 physical cold jobs (3 live + 1 lazy-canceled) before refill, got %+v", st)
 		}
 		if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
 			t.Fatalf("initial FlushAndCheckpoint: %v", err)
@@ -390,8 +393,8 @@ func TestInterruptedColdRefillPreservesPoppedItemsOnPowerLoss(t *testing.T) {
 		env.crashAndReopen(ctx)
 		tbl = env.sh.Table()
 
-		if st := tbl.Stats(); st.BacklogSize != 3 || st.InProgCount != 0 {
-			t.Fatalf("expected exact BacklogSize=3 InProgCount=0 after crash, got %+v", st)
+		if st := tbl.Stats(); st.BacklogSize != 4 || st.HotItemCount != 1 || st.ColdItemCount != 3 || st.InProgCount != 0 {
+			t.Fatalf("expected BacklogSize=4 (1 hot + 2 live cold + 1 lazy-canceled cold) InProgCount=0 after crash, got %+v", st)
 		}
 		clm, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 5, ClientID: "w2"})
 		if err != nil {

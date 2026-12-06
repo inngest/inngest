@@ -147,7 +147,7 @@ func runColdCopyPlacement(t *testing.T, seed int64, rounds int, buggify bool) pl
 
 		var picked []ItemKey
 		for id := range ids {
-			if r, ok := coldCopyRefOf(tbl, id); ok && r.StateFlags&jobFlagInCold != 0 {
+			if _, ok := coldCopyEntryOf(tbl, id); ok {
 				picked = append(picked, id)
 			}
 		}
@@ -159,10 +159,10 @@ func runColdCopyPlacement(t *testing.T, seed int64, rounds int, buggify bool) pl
 		old := map[ItemKey]coldCopyBlockKey{}
 		clk.Advance(100 * time.Millisecond)
 		for _, id := range picked {
-			if r, _ := coldCopyRefOf(tbl, id); r.StateFlags&jobFlagHasColdLoc != 0 {
+			if e, ok := coldCopyEntryOf(tbl, id); ok && e.ColdLoc.Valid {
 				old[id] = coldCopyBlockKey{
-					id:    r.ColdBlockID,
-					epoch: r.ColdBlockEpoch,
+					id:    e.ColdLoc.BlockID,
+					epoch: e.ColdLoc.BlockEpoch,
 				}
 			}
 			req := MutateItemByIDReq{
@@ -183,11 +183,11 @@ func runColdCopyPlacement(t *testing.T, seed int64, rounds int, buggify bool) pl
 		}
 		spill()
 		for id, k := range old {
-			r, ok := coldCopyRefOf(tbl, id)
-			if !ok || r.StateFlags&jobFlagHasColdLoc == 0 {
+			e, ok := coldCopyEntryOf(tbl, id)
+			if !ok || !e.ColdLoc.Valid {
 				continue
 			}
-			if r.ColdBlockID == k.id && r.ColdBlockEpoch == k.epoch {
+			if e.ColdLoc.BlockID == k.id && e.ColdLoc.BlockEpoch == k.epoch {
 				continue
 			}
 			if _, live := cold.BlockLiveItems(k.id, k.epoch); live {

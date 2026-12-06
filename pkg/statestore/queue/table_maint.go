@@ -2,7 +2,9 @@ package queue
 
 import (
 	"context"
+	"math"
 
+	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 )
 
@@ -46,9 +48,7 @@ func (t *Table) Scavenge(ctx context.Context, req ScavengeReq) (ScavengeResp, er
 	for _, ex := range expired {
 		canceled := false
 		if t.tombstones.HasAny() {
-			t.trackerMu.Lock()
 			canceled = t.tombstones.IsColdItemCanceled(ex.Pointer.Scope.L4, ex.Pointer.PointerHash(), ex.GroupID, ex.ItemIDHash, ex.EnqueueLSN)
-			t.trackerMu.Unlock()
 		}
 		if canceled {
 			muts = append(muts, Mutation{
@@ -205,12 +205,271 @@ func (t *Table) RotateSketches() {
 	t.telemetry.RotateHLL()
 }
 
-// GCTombstones purges tombstones and BulkCancelRules older than all live cold
-// blocks, retained WAL segments, and active catchup snapshots.
-func (t *Table) GCTombstones(minLiveBlockEpoch, walOldestRetainedLSN, minCatchupSnapLSN uint64) int {
+// GCTombstones purges tombstones, BulkCancelRules, and superseded entries
+// older than all live cold segments, retained WAL segments, and active catchup
+// snapshots.
+func (t *Table) GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN uint64) int {
 	t.reclaimMu.Lock()
 	defer t.reclaimMu.Unlock()
-	t.trackerMu.Lock()
-	defer t.trackerMu.Unlock()
-	return t.tombstones.GC(minLiveBlockEpoch, walOldestRetainedLSN, minCatchupSnapLSN)
+
+	if walOldestRetainedLSN == 0 || t.hasPendingIdxDeletes.Load() {
+		return 0
+	}
+	var maxPtrRuleSafe uint64
+	if t.unscrubbedDropLSN.Load() > 0 {
+		maxPtrRuleSafe = math.MaxUint64
+	}
+	return t.tombstones.GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN, maxPtrRuleSafe)
+}
+
+// ColdMaintStats summarizes one MaintainCold pass (safe on both leaders and followers).
+type ColdMaintStats struct {
+	FIFOItemsTrimmed  int
+	WheelItemsTrimmed int
+	DefragReclaimed   int
+	BlocksFreed       int
+	TombstonesGCd     int
+}
+
+func appendColdIndexDeleteKeys(dst []ColdIndexDeleteKey, keys []coldqueue.ColdIndexKey) []ColdIndexDeleteKey {
+	for _, k := range keys {
+		mutLSN := k.LastMutLSN
+		if mutLSN < k.EnqueueLSN {
+			mutLSN = k.EnqueueLSN
+		}
+		dst = append(dst, ColdIndexDeleteKey{
+			ItemIDHash: k.ItemIDHash,
+			GroupID:    k.GroupID,
+			MaxMutLSN:  mutLSN,
+		})
+	}
+	return dst
+}
+
+// MaintainCold performs replica-local cold storage reclamation and tombstone
+// garbage collection without requiring leader ClaimBatch/PromoteDue:
+//  1. Trims dead head prefixes on dirty cold FIFO pointers (TrimDeadHead).
+//  2. Trims dead items from due/past cold wheel buckets (TrimDeadWheel).
+//  3. Runs a bounded DefragStepItems pass across 0x10/0x11/0x12 blocks.
+//  4. If unscrubbed cold pointer/bulk drops exist and cold storage is empty
+//     past the latest durable checkpoint, advances ColdIndex aborted epochs
+//     in O(1) so PointerTombstones and BulkCancelRules can be GC'd.
+//  5. Runs LSN-safe GCTombstones bounded by cold.MinLiveSegmentLSN,
+//     walOldestRetainedLSN, and minCatchupSnapLSN.
+func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetainedLSN, minCatchupSnapLSN uint64) (ColdMaintStats, error) {
+	if t.closed.Load() {
+		return ColdMaintStats{}, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ColdMaintStats{}, err
+	}
+	if t.cold == nil {
+		return ColdMaintStats{
+			TombstonesGCd: t.GCTombstones(0, walOldestRetainedLSN, minCatchupSnapLSN),
+		}, nil
+	}
+
+	var stats ColdMaintStats
+	var allDelKeys []ColdIndexDeleteKey
+	var allEvents []ReadyEvent
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	t.coldGateMu.Lock()
+	t.drainPendingColdOpsUnderGateLocked()
+
+	type dirtyPtr struct {
+		stripeIdx int
+		ptrHash   coldqueue.PointerHash
+	}
+	const maxDirtyPtrsPerPass = 64
+	var dirty []dirtyPtr
+	for i := range t.stripes {
+		if len(dirty) >= maxDirtyPtrsPerPass {
+			break
+		}
+		st := &t.stripes[i]
+		st.mu.Lock()
+		for h := range st.coldDirtyPtrs {
+			dirty = append(dirty, dirtyPtr{stripeIdx: i, ptrHash: h})
+			if len(dirty) >= maxDirtyPtrsPerPass {
+				break
+			}
+		}
+		st.mu.Unlock()
+	}
+
+	maintStore, hasMaint := t.cold.(coldqueue.ColdMaintenanceStore)
+
+	// 1. Trim dead head prefixes on dirty cold FIFO pointers.
+	if hasMaint && len(dirty) > 0 {
+		for _, dp := range dirty {
+			if err := ctx.Err(); err != nil {
+				recordErr(err)
+				break
+			}
+			st := &t.stripes[dp.stripeIdx]
+			ptr, hasPtr := t.ptrReg.Lookup(dp.ptrHash)
+			if !hasPtr {
+				bf, dropErr := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64)
+				recordErr(dropErr)
+				if bf > 0 {
+					stats.BlocksFreed += bf
+				}
+				st.mu.Lock()
+				delete(st.coldDirtyPtrs, dp.ptrHash)
+				st.mu.Unlock()
+				continue
+			}
+
+			isDead := t.makePointerCopyCheck(ptr)
+			ts0, err0 := maintStore.TrimDeadHead(ctx, t.vshard, dp.ptrHash, coldqueue.LanePriority, 4096, isDead)
+			recordErr(err0)
+			ts1, err1 := maintStore.TrimDeadHead(ctx, t.vshard, dp.ptrHash, coldqueue.LaneNormal, 4096, isDead)
+			recordErr(err1)
+
+			trimmed := ts0.ItemsTrimmed + ts1.ItemsTrimmed
+			stats.FIFOItemsTrimmed += trimmed
+			stats.BlocksFreed += ts0.BlocksFreed + ts1.BlocksFreed
+			allDelKeys = appendColdIndexDeleteKeys(allDelKeys, ts0.TrimmedKeys)
+			allDelKeys = appendColdIndexDeleteKeys(allDelKeys, ts1.TrimmedKeys)
+
+			newWM0 := t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LanePriority)
+			newWM1 := t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LaneNormal)
+
+			st.mu.Lock()
+			if ps := st.ptrs[ptr]; ps != nil {
+				if trimmed > 0 {
+					t.decPointerColdCountLocked(ps, int64(trimmed), 0, true)
+				}
+				if ps.coldCount > ps.coldWheelCount {
+					if newWM1 == coldqueue.EmptyWatermarkMS {
+						ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+						ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+					}
+					ps.hw.coldFloorMS = min(newWM0, ps.effectiveNormalWatermarkMS(newWM1))
+				}
+				t.updatePointerReadinessLocked(ps, &allEvents)
+				t.maybePrunePointerLocked(st, ps)
+			}
+			if (newWM0 == coldqueue.EmptyWatermarkMS && newWM1 == coldqueue.EmptyWatermarkMS) || (trimmed == 0 && err0 == nil && err1 == nil) {
+				delete(st.coldDirtyPtrs, dp.ptrHash)
+			}
+			st.mu.Unlock()
+		}
+	}
+
+	// 2. Trim dead items from due/past cold wheel buckets.
+	if hasMaint && ctx.Err() == nil {
+		twStats, err := maintStore.TrimDeadWheel(
+			ctx,
+			t.vshard,
+			nowMS/1000,
+			coldqueue.CascadeBudget{MaxItems: 4096, MaxBytes: 16 << 20},
+			t.makeWheelCopyCheck(),
+		)
+		recordErr(err)
+		stats.WheelItemsTrimmed += twStats.ItemsTrimmed
+		stats.BlocksFreed += twStats.BlocksFreed
+		allDelKeys = appendColdIndexDeleteKeys(allDelKeys, twStats.TrimmedKeys)
+		for ptrHash, n := range twStats.TrimmedByPtr {
+			if n <= 0 {
+				continue
+			}
+			ptr, ok := t.ptrReg.Lookup(ptrHash)
+			if !ok {
+				continue
+			}
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			if ps := st.ptrs[ptr]; ps != nil {
+				t.decPointerColdCountLocked(ps, 0, n, true)
+				t.updatePointerReadinessLocked(ps, &allEvents)
+				t.maybePrunePointerLocked(st, ps)
+			}
+			st.mu.Unlock()
+		}
+	}
+
+	// 3. Bounded defrag pass across 0x10/0x11/0x12 blocks.
+	if hasMaint && ctx.Err() == nil {
+		dStats, err := maintStore.DefragStepItems(
+			ctx,
+			coldqueue.DefragOptions{
+				NowMS:          nowMS,
+				MaxDeadLSN:     t.tombstones.MaxDeadLSN(),
+				MaxScrubBlocks: 4,
+			},
+			t.makeWheelCopyCheck(),
+		)
+		recordErr(err)
+		stats.DefragReclaimed += dStats.BlocksReclaimed
+		stats.BlocksFreed += dStats.BlocksReclaimed
+		allDelKeys = appendColdIndexDeleteKeys(allDelKeys, dStats.DroppedKeys)
+		for ptrHash, n := range dStats.DroppedFIFOByPtr {
+			if n <= 0 {
+				continue
+			}
+			ptr, ok := t.ptrReg.Lookup(ptrHash)
+			if !ok {
+				continue
+			}
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			if ps := st.ptrs[ptr]; ps != nil {
+				t.decPointerColdCountLocked(ps, n, 0, true)
+				t.updatePointerReadinessLocked(ps, &allEvents)
+				t.maybePrunePointerLocked(st, ps)
+			}
+			st.mu.Unlock()
+		}
+		for ptrHash, n := range dStats.DroppedWheelByPtr {
+			if n <= 0 {
+				continue
+			}
+			ptr, ok := t.ptrReg.Lookup(ptrHash)
+			if !ok {
+				continue
+			}
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			if ps := st.ptrs[ptr]; ps != nil {
+				t.decPointerColdCountLocked(ps, 0, n, true)
+				t.updatePointerReadinessLocked(ps, &allEvents)
+				t.maybePrunePointerLocked(st, ps)
+			}
+			st.mu.Unlock()
+		}
+	}
+
+	t.queuePendingIdxDeletesLocked(allDelKeys)
+
+	// 4. O(1) unscrubbed drop clearance when cold is completely empty past checkpoint.
+	if dropLSN := t.unscrubbedDropLSN.Load(); dropLSN > 0 && t.coldItemCount.Load() == 0 && t.cold.Stats().LiveItems == 0 && t.checkpointLSN.Load() >= dropLSN {
+		curEpoch := t.currentSpillEpoch.Load()
+		if curEpoch > 0 {
+			t.setColdIdxAborted([]EpochRange{{From: 1, To: curEpoch}})
+			t.currentSpillEpoch.Store(curEpoch + 1)
+		}
+		t.unscrubbedDropLSN.CompareAndSwap(dropLSN, 0)
+	}
+
+	var minLiveColdSegLSN uint64
+	if hasMaint {
+		minLiveColdSegLSN = maintStore.MinLiveSegmentLSN(t.vshard)
+	}
+	t.coldGateMu.Unlock()
+
+	t.emitEvents(allEvents)
+
+	// 5. LSN-safe tombstone GC.
+	stats.TombstonesGCd = t.GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN)
+	return stats, firstErr
 }

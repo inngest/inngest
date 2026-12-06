@@ -110,10 +110,13 @@ func (l *LocalLog) Finish(ctx context.Context, s Staged) error {
 		return finErr
 	}
 	if autoCommit && tbl != nil {
-		tbl.AdvanceCommit(s.LSN)
+		// Raise persistedCommitLSN BEFORE AdvanceCommit (matching Shard.Finish)
+		// so concurrent SpillAndCheckpoint never observes appliedLSN > persistedCommitLSN
+		// and starves under continuous load.
 		if autoPersist {
 			tbl.SetPersistedCommitLSN(s.LSN)
 		}
+		tbl.AdvanceCommit(s.LSN)
 	}
 	return nil
 }
@@ -146,10 +149,10 @@ func (l *LocalLog) CommitUpTo(lsn uint64, persist bool) {
 	tbl := l.table
 	l.mu.Unlock()
 	if tbl != nil {
-		tbl.AdvanceCommit(lsn)
 		if persist {
 			tbl.SetPersistedCommitLSN(lsn)
 		}
+		tbl.AdvanceCommit(lsn)
 	}
 }
 

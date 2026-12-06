@@ -3,10 +3,12 @@ package queue
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
 )
 
 const (
@@ -51,6 +53,23 @@ type BulkCancelRule struct {
 	EndMS      int64
 	CancelLSN  uint64
 	Epoch      uint64
+}
+
+// Key16LSN records an ItemKey -> maxDeadLSN entry in coldSuperseded.
+type Key16LSN struct {
+	Key ItemKey
+	LSN uint64
+}
+
+// tombstoneSnapshot captures a point-in-time copy of all tombstone tables,
+// bulk cancel rules, and superseded-item LSN watermarks for checkpointing.
+type tombstoneSnapshot struct {
+	EpochSeq   uint64
+	Groups     []GroupTombstone
+	Items      []ItemTombstone
+	Pointers   []U64Tombstone
+	Rules      []BulkCancelRule
+	Superseded []Key16LSN
 }
 
 // offheapGroupTombTable is an off-heap mmap open-addressed table for CanceledGroups.
@@ -177,8 +196,8 @@ func (m *offheapGroupTombTable) Get(groupID [16]byte) (cancelLSN uint64, ok bool
 	return binary.LittleEndian.Uint64(sl[24:32]), true
 }
 
-func (m *offheapGroupTombTable) GC(safeLSN, minLiveBlockEpoch uint64) int {
-	if m.occupied == 0 {
+func (m *offheapGroupTombTable) GC(safeLSN uint64) int {
+	if m.occupied == 0 || safeLSN == 0 {
 		return 0
 	}
 	removed := 0
@@ -188,8 +207,7 @@ func (m *offheapGroupTombTable) GC(safeLSN, minLiveBlockEpoch uint64) int {
 			continue
 		}
 		cancelLSN := binary.LittleEndian.Uint64(sl[24:32])
-		epoch := binary.LittleEndian.Uint64(sl[32:40])
-		if cancelLSN < safeLSN && epoch < minLiveBlockEpoch {
+		if cancelLSN < safeLSN {
 			clear(sl)
 			sl[0] = tombSlotDeleted
 			m.occupied--
@@ -217,7 +235,9 @@ func (m *offheapGroupTombTable) Snapshot() []GroupTombstone {
 }
 
 func (m *offheapGroupTombTable) Clear() {
-	m.tbl.clearAll()
+	if m.tbl != nil {
+		m.tbl.clearAll()
+	}
 	m.occupied = 0
 	m.deleted = 0
 }
@@ -232,7 +252,7 @@ func (m *offheapGroupTombTable) Close() error {
 }
 
 // offheapKey16TombTable is an off-heap mmap open-addressed table for
-// CanceledItems keyed by 128-bit ItemKey.
+// CanceledItems and coldSuperseded keyed by 128-bit ItemKey.
 type offheapKey16TombTable struct {
 	tbl      *mmapTable
 	occupied int
@@ -356,8 +376,8 @@ func (m *offheapKey16TombTable) Get(key ItemKey) (cancelLSN uint64, ok bool) {
 	return binary.LittleEndian.Uint64(sl[24:32]), true
 }
 
-func (m *offheapKey16TombTable) GC(safeLSN, minLiveBlockEpoch uint64) int {
-	if m.occupied == 0 {
+func (m *offheapKey16TombTable) GC(safeLSN uint64) int {
+	if m.occupied == 0 || safeLSN == 0 {
 		return 0
 	}
 	removed := 0
@@ -367,8 +387,7 @@ func (m *offheapKey16TombTable) GC(safeLSN, minLiveBlockEpoch uint64) int {
 			continue
 		}
 		cancelLSN := binary.LittleEndian.Uint64(sl[24:32])
-		epoch := binary.LittleEndian.Uint64(sl[32:40])
-		if cancelLSN < safeLSN && epoch < minLiveBlockEpoch {
+		if cancelLSN < safeLSN {
 			clear(sl)
 			sl[0] = tombSlotDeleted
 			m.occupied--
@@ -395,8 +414,25 @@ func (m *offheapKey16TombTable) Snapshot() []ItemTombstone {
 	return out
 }
 
+func (m *offheapKey16TombTable) SnapshotKey16LSN() []Key16LSN {
+	out := make([]Key16LSN, 0, m.occupied)
+	for i := 0; i < m.tbl.slots; i++ {
+		sl := m.tbl.slot(i)
+		if sl[0] != tombSlotOccupied {
+			continue
+		}
+		var e Key16LSN
+		copy(e.Key[:], sl[8:24])
+		e.LSN = binary.LittleEndian.Uint64(sl[24:32])
+		out = append(out, e)
+	}
+	return out
+}
+
 func (m *offheapKey16TombTable) Clear() {
-	m.tbl.clearAll()
+	if m.tbl != nil {
+		m.tbl.clearAll()
+	}
 	m.occupied = 0
 	m.deleted = 0
 }
@@ -543,8 +579,8 @@ func (m *offheapU64TombTable) Get(key uint64) (cancelLSN uint64, ok bool) {
 	return binary.LittleEndian.Uint64(sl[16:24]), true
 }
 
-func (m *offheapU64TombTable) GC(safeLSN, minLiveBlockEpoch uint64) int {
-	if m.occupied == 0 {
+func (m *offheapU64TombTable) GC(safeLSN uint64) int {
+	if m.occupied == 0 || safeLSN == 0 {
 		return 0
 	}
 	removed := 0
@@ -554,8 +590,7 @@ func (m *offheapU64TombTable) GC(safeLSN, minLiveBlockEpoch uint64) int {
 			continue
 		}
 		cancelLSN := binary.LittleEndian.Uint64(sl[16:24])
-		epoch := binary.LittleEndian.Uint64(sl[24:32])
-		if cancelLSN < safeLSN && epoch < minLiveBlockEpoch {
+		if cancelLSN < safeLSN {
 			clear(sl)
 			sl[0] = tombSlotDeleted
 			m.occupied--
@@ -583,7 +618,9 @@ func (m *offheapU64TombTable) Snapshot() []U64Tombstone {
 }
 
 func (m *offheapU64TombTable) Clear() {
-	m.tbl.clearAll()
+	if m.tbl != nil {
+		m.tbl.clearAll()
+	}
 	m.occupied = 0
 	m.deleted = 0
 }
@@ -597,17 +634,22 @@ func (m *offheapU64TombTable) Close() error {
 	return err
 }
 
-// tombstoneStore contains all off-heap cancellation tables and BulkCancelRules.
-// Mutating/reading methods must be called under Table.trackerMu (QueueTracker),
-// except HasAny() which is a 0-ns lock-free atomic check.
+// tombstoneStore contains all off-heap cancellation tables, BulkCancelRules,
+// and coldSuperseded watermarks. All methods are self-synchronized via the
+// strict leaf lock mu (QueueTombLeaf), readable safely from coldqueue
+// callbacks without acquiring Table.trackerMu. HasAny() and MaxDeadLSN() are
+// lock-free atomic reads.
 type tombstoneStore struct {
-	canceledCount atomic.Int64 // fast-path 0 ns skip when 0
+	mu            lockrank.RWMutex[lockrank.QueueTombLeaf]
+	canceledCount atomic.Int64  // fast-path 0 ns skip when 0
+	maxDeadLSN    atomic.Uint64 // monotonic highest cancel/superseded LSN
 
-	groups   *offheapGroupTombTable
-	items    *offheapKey16TombTable
-	pointers *offheapU64TombTable
-	rules    []BulkCancelRule
-	epochSeq uint64
+	groups     *offheapGroupTombTable
+	items      *offheapKey16TombTable
+	pointers   *offheapU64TombTable
+	superseded *offheapKey16TombTable // ItemKey -> maxDeadLSN
+	rules      []BulkCancelRule
+	epochSeq   uint64
 }
 
 func newTombstoneStore() (*tombstoneStore, error) {
@@ -626,31 +668,60 @@ func newTombstoneStore() (*tombstoneStore, error) {
 		_ = it.Close()
 		return nil, err
 	}
+	sup, err := newOffheapKey16TombTable(tombInitialSlots)
+	if err != nil {
+		_ = g.Close()
+		_ = it.Close()
+		_ = pt.Close()
+		return nil, err
+	}
 	return &tombstoneStore{
-		groups:   g,
-		items:    it,
-		pointers: pt,
+		groups:     g,
+		items:      it,
+		pointers:   pt,
+		superseded: sup,
 	}, nil
 }
 
 // HasAny is a lock-free fast-path check; when false, callers skip tombstone
-// lookups completely (~0 ns).
+// and superseded lookups completely (~0 ns).
 func (ts *tombstoneStore) HasAny() bool {
 	return ts.canceledCount.Load() > 0
 }
 
+// MaxDeadLSN returns the highest LSN recorded across all tombstones, bulk
+// cancel rules, and superseded entries since the last Clear/Restore.
+func (ts *tombstoneStore) MaxDeadLSN() uint64 {
+	return ts.maxDeadLSN.Load()
+}
+
+func (ts *tombstoneStore) raiseMaxDeadLSN(lsn uint64) {
+	for {
+		cur := ts.maxDeadLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if ts.maxDeadLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
 func (ts *tombstoneStore) recomputeCount() {
-	total := int64(ts.groups.occupied + ts.items.occupied + ts.pointers.occupied + len(ts.rules))
+	total := int64(ts.groups.occupied + ts.items.occupied + ts.pointers.occupied + len(ts.rules) + ts.superseded.occupied)
 	ts.canceledCount.Store(total)
 }
 
 func (ts *tombstoneStore) AddGroup(groupID [16]byte, cancelLSN uint64) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	nextEpoch := ts.epochSeq + 1
 	inserted, err := ts.groups.Put(groupID, cancelLSN, nextEpoch)
 	if err != nil {
 		return err
 	}
 	ts.epochSeq = nextEpoch
+	ts.raiseMaxDeadLSN(cancelLSN)
 	if inserted {
 		ts.recomputeCount()
 	}
@@ -658,12 +729,15 @@ func (ts *tombstoneStore) AddGroup(groupID [16]byte, cancelLSN uint64) error {
 }
 
 func (ts *tombstoneStore) AddItem(itemIDHash ItemKey, cancelLSN uint64) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	nextEpoch := ts.epochSeq + 1
 	inserted, err := ts.items.Put(itemIDHash, cancelLSN, nextEpoch)
 	if err != nil {
 		return err
 	}
 	ts.epochSeq = nextEpoch
+	ts.raiseMaxDeadLSN(cancelLSN)
 	if inserted {
 		ts.recomputeCount()
 	}
@@ -671,12 +745,15 @@ func (ts *tombstoneStore) AddItem(itemIDHash ItemKey, cancelLSN uint64) error {
 }
 
 func (ts *tombstoneStore) AddPointer(ptrHash coldqueue.PointerHash, cancelLSN uint64) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	nextEpoch := ts.epochSeq + 1
 	inserted, err := ts.pointers.Put(uint64(ptrHash), cancelLSN, nextEpoch)
 	if err != nil {
 		return err
 	}
 	ts.epochSeq = nextEpoch
+	ts.raiseMaxDeadLSN(cancelLSN)
 	if inserted {
 		ts.recomputeCount()
 	}
@@ -684,6 +761,8 @@ func (ts *tombstoneStore) AddPointer(ptrHash coldqueue.PointerHash, cancelLSN ui
 }
 
 func (ts *tombstoneStore) AddBulkRule(rule BulkCancelRule) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	ts.epochSeq++
 	if rule.Epoch == 0 {
 		rule.Epoch = ts.epochSeq
@@ -691,27 +770,76 @@ func (ts *tombstoneStore) AddBulkRule(rule BulkCancelRule) {
 		ts.epochSeq = rule.Epoch
 	}
 	ts.rules = append(ts.rules, rule)
+	ts.raiseMaxDeadLSN(rule.CancelLSN)
 	ts.recomputeCount()
+}
+
+// AddSuperseded records that any cold copy of itemKey with effectiveMutLSN <=
+// maxDeadLSN is stale and must be ignored/dropped. A maxDeadLSN of 0 is a no-op
+// because no live item has EnqueueLSN == 0.
+func (ts *tombstoneStore) AddSuperseded(itemKey ItemKey, maxDeadLSN uint64) error {
+	if maxDeadLSN == 0 {
+		return nil
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	inserted, err := ts.superseded.Put(itemKey, maxDeadLSN, 0)
+	if err != nil {
+		return err
+	}
+	ts.raiseMaxDeadLSN(maxDeadLSN)
+	if inserted {
+		ts.recomputeCount()
+	}
+	return nil
 }
 
 // IsGroupCanceled reports whether groupID is currently tombstoned.
 func (ts *tombstoneStore) IsGroupCanceled(groupID [16]byte) (uint64, bool) {
-	return ts.groups.Get(groupID)
+	if !ts.HasAny() {
+		return 0, false
+	}
+	ts.mu.RLock()
+	lsn, ok := ts.groups.Get(groupID)
+	ts.mu.RUnlock()
+	return lsn, ok
 }
 
 // IsItemCanceled reports whether itemIDHash is currently tombstoned.
 func (ts *tombstoneStore) IsItemCanceled(itemIDHash ItemKey) (uint64, bool) {
-	return ts.items.Get(itemIDHash)
+	if !ts.HasAny() {
+		return 0, false
+	}
+	ts.mu.RLock()
+	lsn, ok := ts.items.Get(itemIDHash)
+	ts.mu.RUnlock()
+	return lsn, ok
 }
 
 // IsPointerCanceled reports whether ptrHash is currently tombstoned.
 func (ts *tombstoneStore) IsPointerCanceled(ptrHash coldqueue.PointerHash) (uint64, bool) {
-	return ts.pointers.Get(uint64(ptrHash))
+	if !ts.HasAny() {
+		return 0, false
+	}
+	ts.mu.RLock()
+	lsn, ok := ts.pointers.Get(uint64(ptrHash))
+	ts.mu.RUnlock()
+	return lsn, ok
 }
 
-// IsColdItemCanceled checks all tombstone tables and BulkCancelRules for an
-// item popped from ColdQueueStore.
-func (ts *tombstoneStore) IsColdItemCanceled(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64) bool {
+// IsSuperseded reports whether an item copy with effectiveMutLSN has been
+// superseded by a newer mutation or deletion.
+func (ts *tombstoneStore) IsSuperseded(itemKey ItemKey, effectiveMutLSN uint64) bool {
+	if !ts.HasAny() {
+		return false
+	}
+	ts.mu.RLock()
+	sLSN, ok := ts.superseded.Get(itemKey)
+	ts.mu.RUnlock()
+	return ok && effectiveMutLSN <= sLSN
+}
+
+func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64) bool {
 	if cLSN, ok := ts.groups.Get(groupID); ok && enqueueLSN <= cLSN {
 		return true
 	}
@@ -733,55 +861,211 @@ func (ts *tombstoneStore) IsColdItemCanceled(groupScope [16]byte, ptrHash coldqu
 	return false
 }
 
-// GC removes tombstones and BulkCancelRules that are strictly older than all
-// live cold blocks, retained WAL segments, and active catchup snapshots.
-func (ts *tombstoneStore) GC(minLiveBlockEpoch, walOldestRetainedLSN, minCatchupSnapLSN uint64) int {
-	safeLSN := walOldestRetainedLSN
-	if minCatchupSnapLSN > 0 && (safeLSN == 0 || minCatchupSnapLSN < safeLSN) {
-		safeLSN = minCatchupSnapLSN
+// IsColdItemCanceled checks all tombstone tables and BulkCancelRules for an
+// item popped from ColdQueueStore.
+func (ts *tombstoneStore) IsColdItemCanceled(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64) bool {
+	if !ts.HasAny() {
+		return false
 	}
-	if safeLSN == 0 || minLiveBlockEpoch == 0 {
+	ts.mu.RLock()
+	dead := ts.isColdItemCanceledLocked(groupScope, ptrHash, groupID, itemIDHash, enqueueLSN)
+	ts.mu.RUnlock()
+	return dead
+}
+
+// IsColdItemDead checks both cancellation tombstones/rules (against enqueueLSN)
+// and superseded watermarks (against effectiveMutLSN) in a single RLock.
+func (ts *tombstoneStore) IsColdItemDead(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemKey ItemKey, enqueueLSN, effectiveMutLSN uint64) bool {
+	if !ts.HasAny() {
+		return false
+	}
+	ts.mu.RLock()
+	dead := ts.isColdItemCanceledLocked(groupScope, ptrHash, groupID, itemKey, enqueueLSN)
+	if !dead {
+		if sLSN, ok := ts.superseded.Get(itemKey); ok && effectiveMutLSN <= sLSN {
+			dead = true
+		}
+	}
+	ts.mu.RUnlock()
+	return dead
+}
+
+// Snapshot returns a deep copy of all tombstone tables, bulk rules, and
+// superseded watermarks under a single RLock.
+func (ts *tombstoneStore) Snapshot() tombstoneSnapshot {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	var rules []BulkCancelRule
+	if len(ts.rules) > 0 {
+		rules = make([]BulkCancelRule, len(ts.rules))
+		copy(rules, ts.rules)
+	}
+	return tombstoneSnapshot{
+		EpochSeq:   ts.epochSeq,
+		Groups:     ts.groups.Snapshot(),
+		Items:      ts.items.Snapshot(),
+		Pointers:   ts.pointers.Snapshot(),
+		Rules:      rules,
+		Superseded: ts.superseded.SnapshotKey16LSN(),
+	}
+}
+
+// Restore clears existing state and populates all tombstone tables, bulk rules,
+// and superseded watermarks from snap.
+func (ts *tombstoneStore) Restore(snap tombstoneSnapshot) error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.clearLocked()
+	for _, gt := range snap.Groups {
+		if _, err := ts.groups.Put(gt.GroupID, gt.CancelLSN, gt.Epoch); err != nil {
+			ts.clearLocked()
+			return err
+		}
+		ts.raiseMaxDeadLSN(gt.CancelLSN)
+	}
+	for _, it := range snap.Items {
+		if _, err := ts.items.Put(it.Key, it.CancelLSN, it.Epoch); err != nil {
+			ts.clearLocked()
+			return err
+		}
+		ts.raiseMaxDeadLSN(it.CancelLSN)
+	}
+	for _, pt := range snap.Pointers {
+		if _, err := ts.pointers.Put(pt.Key, pt.CancelLSN, pt.Epoch); err != nil {
+			ts.clearLocked()
+			return err
+		}
+		ts.raiseMaxDeadLSN(pt.CancelLSN)
+	}
+	if len(snap.Rules) > 0 {
+		ts.rules = append(ts.rules[:0], snap.Rules...)
+		for i := range ts.rules {
+			ts.raiseMaxDeadLSN(ts.rules[i].CancelLSN)
+		}
+	}
+	for _, s := range snap.Superseded {
+		if s.LSN == 0 {
+			continue
+		}
+		if _, err := ts.superseded.Put(s.Key, s.LSN, 0); err != nil {
+			ts.clearLocked()
+			return err
+		}
+		ts.raiseMaxDeadLSN(s.LSN)
+	}
+	ts.epochSeq = snap.EpochSeq
+	ts.recomputeCount()
+	return nil
+}
+
+// Counts returns the current occupied entry count for each tombstone table,
+// bulk rules, and superseded watermarks.
+func (ts *tombstoneStore) Counts() (groups, items, pointers, rules, superseded int64) {
+	ts.mu.RLock()
+	groups = int64(ts.groups.occupied)
+	items = int64(ts.items.occupied)
+	pointers = int64(ts.pointers.occupied)
+	rules = int64(len(ts.rules))
+	superseded = int64(ts.superseded.occupied)
+	ts.mu.RUnlock()
+	return
+}
+
+// GC removes tombstones, BulkCancelRules, and superseded entries strictly older
+// than the minimum non-zero LSN bound across live cold segments, retained WAL
+// segments, and active catchup snapshots.
+func (ts *tombstoneStore) GC(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN uint64) int {
+	return ts.GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN, 0)
+}
+
+// GCWithBounds performs LSN-based tombstone GC with an optional tighter bound
+// maxPointerRuleSafeLSN for pointer tombstones and BulkCancelRules. When
+// maxPointerRuleSafeLSN == math.MaxUint64, pointer tombstones and bulk rules
+// are preserved (e.g. while unscrubbed cold drops still depend on them).
+func (ts *tombstoneStore) GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN, maxPointerRuleSafeLSN uint64) int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+
+	// walOldestRetainedLSN is required so tombstones are never dropped while WAL
+	// records that could still be replayed (or canceled groups that haven't been
+	// reclaimed past) remain active. When minLiveColdSegLSN == 0 (cold store is
+	// completely empty), safeLSN is bounded by walOldestRetainedLSN and
+	// minCatchupSnapLSN.
+	if walOldestRetainedLSN == 0 {
 		return 0
 	}
-	removed := ts.groups.GC(safeLSN, minLiveBlockEpoch)
-	removed += ts.items.GC(safeLSN, minLiveBlockEpoch)
-	removed += ts.pointers.GC(safeLSN, minLiveBlockEpoch)
-
-	if len(ts.rules) > 0 {
-		n := 0
-		for i := range ts.rules {
-			r := ts.rules[i]
-			if r.CancelLSN < safeLSN && r.Epoch < minLiveBlockEpoch {
-				removed++
-			} else {
-				ts.rules[n] = r
-				n++
-			}
-		}
-		ts.rules = ts.rules[:n]
+	safeLSN := walOldestRetainedLSN
+	if minCatchupSnapLSN > 0 && minCatchupSnapLSN < safeLSN {
+		safeLSN = minCatchupSnapLSN
 	}
+	if minLiveColdSegLSN > 0 && minLiveColdSegLSN < safeLSN {
+		safeLSN = minLiveColdSegLSN
+	}
+	if safeLSN == 0 {
+		return 0
+	}
+
+	removed := ts.groups.GC(safeLSN)
+	removed += ts.items.GC(safeLSN)
+	removed += ts.superseded.GC(safeLSN)
+
+	if maxPointerRuleSafeLSN != math.MaxUint64 {
+		prSafe := safeLSN
+		if maxPointerRuleSafeLSN > 0 && maxPointerRuleSafeLSN < prSafe {
+			prSafe = maxPointerRuleSafeLSN
+		}
+		removed += ts.pointers.GC(prSafe)
+		if len(ts.rules) > 0 {
+			n := 0
+			for i := range ts.rules {
+				r := ts.rules[i]
+				if r.CancelLSN < prSafe {
+					removed++
+				} else {
+					ts.rules[n] = r
+					n++
+				}
+			}
+			ts.rules = ts.rules[:n]
+		}
+	}
+
 	ts.recomputeCount()
 	return removed
 }
 
-func (ts *tombstoneStore) Clear() {
+func (ts *tombstoneStore) clearLocked() {
 	ts.groups.Clear()
 	ts.items.Clear()
 	ts.pointers.Clear()
+	ts.superseded.Clear()
 	ts.rules = ts.rules[:0]
 	ts.epochSeq = 0
+	ts.maxDeadLSN.Store(0)
 	ts.canceledCount.Store(0)
 }
 
+func (ts *tombstoneStore) Clear() {
+	ts.mu.Lock()
+	ts.clearLocked()
+	ts.mu.Unlock()
+}
+
 func (ts *tombstoneStore) Close() error {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	e1 := ts.groups.Close()
 	e2 := ts.items.Close()
 	e3 := ts.pointers.Close()
+	e4 := ts.superseded.Close()
 	if e1 != nil {
 		return e1
 	}
 	if e2 != nil {
 		return e2
 	}
-	return e3
+	if e3 != nil {
+		return e3
+	}
+	return e4
 }

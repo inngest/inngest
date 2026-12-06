@@ -35,6 +35,7 @@ type LocalBackend struct {
 	// Optional durable resources (non-nil when opened with dir != "").
 	shard    *stqueue.Shard
 	cold     *coldqueue.ODirectFIFOWheelStore
+	coldIdx  *stqueue.PebbleColdIndex
 	wal      *wal.WAL
 	walCoord *wal.NodeWALCoordinator
 	localLog *stqueue.LocalLog
@@ -129,6 +130,14 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 			_ = w.Close()
 			return nil, fmt.Errorf("ssqueue: open coldqueue: %w", err)
 		}
+		coldIdx, err := stqueue.OpenPebbleColdIndex(stqueue.PebbleColdIndexOptions{
+			Dir: filepath.Join(dir, "coldidx"),
+		})
+		if err != nil {
+			_ = cold.Close()
+			_ = w.Close()
+			return nil, fmt.Errorf("ssqueue: open cold index: %w", err)
+		}
 
 		shOpts := stqueue.ShardOptions{
 			ShardID:                 o.shardID,
@@ -136,6 +145,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 			WAL:                     w,
 			WALCoord:                coord,
 			Cold:                    cold,
+			ColdIndex:               coldIdx,
 			Clock:                   o.clock,
 			Observer:                hub,
 			AutoPersistInWAL:        true,
@@ -154,6 +164,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 		}
 		sh, err := stqueue.OpenShard(ctx, shOpts)
 		if err != nil {
+			_ = coldIdx.Close()
 			_ = cold.Close()
 			_ = w.Close()
 			return nil, fmt.Errorf("ssqueue: open statestore shard: %w", err)
@@ -161,6 +172,7 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 		lb.wal = w
 		lb.walCoord = coord
 		lb.cold = cold
+		lb.coldIdx = coldIdx
 		lb.shard = sh
 		lb.table = sh.Table()
 	}
@@ -193,6 +205,11 @@ func (b *LocalBackend) maintenanceLoop() {
 			_, _ = b.table.PromoteDue(context.Background(), nowMS)
 			_, _ = b.table.UnparkExpired(context.Background(), nowMS)
 			_, _ = b.table.Scavenge(context.Background(), stqueue.ScavengeReq{MaxItems: 128})
+			if b.shard != nil {
+				_, _ = b.shard.MaintainCold(context.Background(), nowMS, 0)
+			} else if b.table != nil {
+				_, _ = b.table.MaintainCold(context.Background(), nowMS, 0, 0)
+			}
 			b.hub.ReleaseExpiredDeferrals(nowMS)
 		}
 	}
@@ -558,6 +575,9 @@ func (b *LocalBackend) Close() error {
 			recordErr(b.wal.Flush())
 		}
 		recordErr(b.shard.Close())
+		if b.coldIdx != nil {
+			recordErr(b.coldIdx.Close())
+		}
 		if b.cold != nil {
 			recordErr(b.cold.Close())
 		}

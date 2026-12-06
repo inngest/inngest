@@ -686,6 +686,9 @@ func TestInspectItem_ColdDirtyMutateDelete_ColdWheelExclusion_AndHotColdFloor(t 
 	if _, err := sh.FlushAndCheckpoint(ctx); err != nil {
 		t.Fatalf("FlushAndCheckpoint wheel: %v", err)
 	}
+	if _, err := sh.MaintainCold(ctx, clk.NowMS(), 0); err != nil {
+		t.Fatalf("MaintainCold trim deleted cold item 2: %v", err)
+	}
 	l0At := base + L0ImmediateHorizonMS + 10_000
 	l0Resp, err := tbl.Enqueue(ctx, EnqueueReq{
 		Pointer: ptr,

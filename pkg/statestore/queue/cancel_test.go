@@ -85,10 +85,10 @@ func TestCancelAfterDefragAndBlockReusePreservesOtherPointerJob(t *testing.T) {
 	}
 
 	// 2. Cancel all items in oldBlockID EXCEPT blockItems[0] so live ratio < 10%
-	//    (1 * 10 < len(blockItems)), then run DefragStep:
-	//    blockItems[0] is relocated to a NEW block and oldBlockID is freed &
-	//    recycled onto the free list (while GroupJobTracker STILL has the stale
-	//    ColdLocHint (oldBlockID, oldBlockEpoch) for blockItems[0]!).
+	//    (1 * 10 < len(blockItems)), then run MaintainCold:
+	//    DefragStepItems scrubs oldBlockID, relocates blockItems[0] to a NEW block,
+	//    and frees & recycles oldBlockID onto the free list (while ColdIndex still
+	//    holds the stale ColdLocHint (oldBlockID, oldBlockEpoch) for blockItems[0]!).
 	survivor := blockItems[0]
 	for _, s := range blockItems[1:] {
 		if err := tbl.CancelItem(ctx, CancelItemReq{
@@ -99,12 +99,12 @@ func TestCancelAfterDefragAndBlockReusePreservesOtherPointerJob(t *testing.T) {
 			t.Fatalf("CancelItem %x: %v", s.ItemIDHash, err)
 		}
 	}
-	reclaimed, err := env.cold.DefragStep(ctx, env.clk.NowMS(), tbl.makeColdTombstoneCheck())
+	maintStats, err := tbl.MaintainCold(ctx, env.clk.NowMS(), 0, 0)
 	if err != nil {
-		t.Fatalf("DefragStep: %v", err)
+		t.Fatalf("MaintainCold: %v", err)
 	}
-	if reclaimed == 0 {
-		t.Fatalf("expected DefragStep to reclaim sparse dedicated block oldBlockID=%d, reclaimed=0", oldBlockID)
+	if maintStats.DefragReclaimed == 0 {
+		t.Fatalf("expected MaintainCold to reclaim sparse dedicated block oldBlockID=%d, stats=%+v", oldBlockID, maintStats)
 	}
 	// Commit a superseding checkpoint so oldBlockID is physically recycled onto freeBlocks!
 	if _, err := env.sh.FlushAndCheckpoint(ctx); err != nil {
@@ -153,9 +153,9 @@ func TestCancelAfterDefragAndBlockReusePreservesOtherPointerJob(t *testing.T) {
 		t.Fatalf("FlushAndCheckpoint 2: %v", err)
 	}
 
-	// 4. Cancel p1's survivor (whose JobRef still has stale (oldBlockID, oldBlockEpoch))!
-	//    Epoch-fenced DecrementBlockLiveItems MUST ignore the stale epoch and
-	//    NEVER decrement or free reusedPtr's recycled block!
+	// 4. Cancel p1's survivor (whose ColdIndex entry still has stale (oldBlockID, oldBlockEpoch))!
+	//    CancelItem records the tombstone and marks p1 dirty without mutating
+	//    reusedPtr's recycled block!
 	if err := tbl.CancelItem(ctx, CancelItemReq{
 		Pointer:    p1,
 		ItemIDHash: survivor.ItemIDHash,
@@ -276,10 +276,15 @@ func TestColdTombstoneCheckO1AndConsistency(t *testing.T) {
 			t.Fatalf("claimed[%d]=%x want %x", i, claimed[i], keepIDs[i])
 		}
 	}
-	tbl.tracker.coldLiveMu.RLock()
-	coldLiveLen := len(tbl.tracker.coldLive)
-	tbl.tracker.coldLiveMu.RUnlock()
-	if coldLiveLen != 0 {
-		t.Fatalf("expected 0 entries in tracker.coldLive after full drain, got %d", coldLiveLen)
+	if st := tbl.Stats(); st.ColdItemCount != 0 || st.BacklogSize != 0 || st.HotItemCount != 0 || st.InProgCount != 0 {
+		t.Fatalf("expected empty table after full drain, got %+v", st)
+	}
+	if _, _, ok := tbl.lookupLiveColdItem(cancelItemID); ok {
+		t.Fatalf("expected canceled item %x not to be live in cold index", cancelItemID)
+	}
+	for _, id := range keepIDs {
+		if _, _, ok := tbl.lookupLiveColdItem(id); ok {
+			t.Fatalf("expected drained item %x not to be live in cold index", id)
+		}
 	}
 }

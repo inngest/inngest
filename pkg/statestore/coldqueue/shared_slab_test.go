@@ -238,8 +238,8 @@ func TestActiveSharedBlockNotFreedDuringOffLockSlotWrite(t *testing.T) {
 
 // TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer verifies that a stale
 // ColdLocHint (old BlockID + old BlockEpoch) left over from before defrag and
-// physical block recycling can NEVER decrement LiveItems or unlink/free a
-// recycled block now owned by another pointer at BlockEpoch+1.
+// physical block recycling can never read from or affect a recycled block now
+// owned by another pointer at BlockEpoch+1.
 func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	s, _, clk := openTestStore(t, 2001, func(o *Options) {
 		o.PromoteThresholdBytes = 64 << 10
@@ -265,13 +265,15 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	// Pick a sealed 0x10 block belonging to pointer A and save its (blockID, oldEpoch).
 	var blockID uint32
 	var oldEpoch uint64
-	for _, h := range hintsA {
+	var staleItemIdx int
+	for i, h := range hintsA {
 		if h.Valid && h.BlockType == BlockTypeFIFODedicated {
 			s.mu.Lock()
 			m := s.blocks[h.BlockID]
 			if m != nil && m.State == BlockStateSealed {
 				blockID = h.BlockID
 				oldEpoch = h.BlockEpoch
+				staleItemIdx = i
 				if oldEpoch == 0 || oldEpoch != m.BlockEpoch {
 					s.mu.Unlock()
 					t.Fatalf("ColdLocHint.BlockEpoch=%d mismatch BlockMeta.BlockEpoch=%d", oldEpoch, m.BlockEpoch)
@@ -286,23 +288,21 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 		t.Fatalf("expected at least one sealed 0x10 block for pointer A")
 	}
 
-	// Cancel 95% of items in blockID so DefragStep compacts & retires blockID.
+	// Cancel 95% of items in blockID so DefragStepItems compacts & retires blockID.
 	canceledA := make(map[ItemKey]bool)
-	var decA int32
 	for i, h := range hintsA {
 		if h.Valid && h.BlockID == blockID && i%20 != 0 {
 			canceledA[itemsA[i].ItemIDHash] = true
-			decA++
 		}
 	}
-	if s.DecrementBlockLiveItems(blockID, oldEpoch, decA) {
-		t.Fatalf("block with 5%% live items should not be freed yet")
-	}
-	reclaimed, err := s.DefragStep(ctx, clk.NowMS(), func(_ [16]byte, itemHash ItemKey, _ uint64) bool {
-		return canceledA[itemHash]
+	ds, err := s.DefragStepItems(ctx, DefragOptions{
+		NowMS:      clk.NowMS(),
+		MaxDeadLSN: math.MaxUint64,
+	}, func(it *ColdItem) bool {
+		return canceledA[it.ItemIDHash]
 	})
-	if err != nil || reclaimed < 1 {
-		t.Fatalf("DefragStep: reclaimed=%d err=%v, want >= 1", reclaimed, err)
+	if err != nil || ds.BlocksReclaimed < 1 {
+		t.Fatalf("DefragStepItems: reclaimed=%d err=%v, want >= 1", ds.BlocksReclaimed, err)
 	}
 
 	// Commit a superseding checkpoint so blockID is physically recycled onto s.freeBlocks!
@@ -352,15 +352,18 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 			blockID, oldEpoch, newEpoch, liveBefore, len(hintsB))
 	}
 
-	// 3. Fire stale DecrementBlockLiveItems calls with oldEpoch and 0 epoch!
-	if s.DecrementBlockLiveItems(blockID, oldEpoch, 1) {
-		t.Fatalf("stale epoch DecrementBlockLiveItems must return false")
+	// 3. Stale epoch queries must safely see mismatch without affecting the reused block.
+	if _, ok := s.BlockLiveItems(blockID, oldEpoch); ok {
+		t.Fatalf("BlockLiveItems with stale epoch %d must return ok=false", oldEpoch)
 	}
-	if s.DecrementBlockLiveItems(blockID, oldEpoch, liveBefore+100) {
-		t.Fatalf("stale epoch large DecrementBlockLiveItems must return false")
+	if _, ok := s.BlockLiveItems(blockID, 0); ok {
+		t.Fatalf("BlockLiveItems with zero epoch must return ok=false")
 	}
-	if s.DecrementBlockLiveItems(blockID, 0, liveBefore+100) {
-		t.Fatalf("zero epoch DecrementBlockLiveItems must return false")
+	if live, ok := s.BlockLiveItems(blockID, newEpoch); !ok || live != liveBefore {
+		t.Fatalf("BlockLiveItems with new epoch %d: got (%d, %v), want (%d, true)", newEpoch, live, ok, liveBefore)
+	}
+	if _, found, err := s.ReadItemAt(ctx, 1, 200, itemsA[staleItemIdx].ItemIDHash, itemsA[staleItemIdx].EnqueueLSN, 0, 0, hintsA[staleItemIdx]); err != nil || found {
+		t.Fatalf("ReadItemAt with stale hint on ptr B: found=%v err=%v, want false, nil", found, err)
 	}
 
 	// LiveItems must be 100% untouched!
@@ -369,7 +372,7 @@ func TestStaleBlockIDAfterDefragDoesNotTouchOtherPointer(t *testing.T) {
 	stateAfter := s.blocks[blockID].State
 	s.mu.Unlock()
 	if liveAfter != liveBefore || (stateAfter != BlockStateActive && stateAfter != BlockStateSealed) {
-		t.Fatalf("stale DecrementBlockLiveItems corrupted reused block %d: live %d->%d state=%v",
+		t.Fatalf("reused block %d changed unexpectedly: live %d->%d state=%v",
 			blockID, liveBefore, liveAfter, stateAfter)
 	}
 
@@ -430,6 +433,9 @@ func TestMidChainSharedSlotDropDoesNotResurrectOnRecover(t *testing.T) {
 	_, dropped, err := s.DropBlocksInGroupTSRange(1, 333, 4000, 6000)
 	if err != nil || dropped != 1 {
 		t.Fatalf("DropBlocksInGroupTSRange: dropped=%d err=%v, want 1", dropped, err)
+	}
+	if st := s.Stats(); st.LiveSlots != 2 || st.LiveItems != 2 {
+		t.Fatalf("expected 2 live slots and 2 live items after mid-slot drop, got %+v", st)
 	}
 
 	// Checkpoint so RetiredSlots is persisted in 0x13, then close & recover!

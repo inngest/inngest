@@ -227,7 +227,7 @@ func BenchmarkB4_MidnightCronStorm(b *testing.B) {
 }
 
 // BenchmarkB5_LazyCancelAndPop models 50% run cancellation (combining O(1)
-// bulk time-range drop + lazy TombstoneCheck) followed by draining remaining items.
+// bulk time-range drop + lazy ItemTombstoneCheck) followed by draining remaining items.
 func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 	ctx := context.Background()
 	const totalItems = 16000
@@ -246,8 +246,8 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		items[i] = makeTestItem(uint64(i+1), 1, now+int64(i), gts, uint64(i+1), payloadSize)
 	}
 
-	isCanceled := func(groupID [16]byte, _ ItemKey, _ uint64) bool {
-		ts := GroupTimestampMS(groupID)
+	isCanceled := func(it *ColdItem) bool {
+		ts := GroupTimestampMS(it.GroupID)
 		return ts >= 1000 && ts <= 2000
 	}
 
@@ -285,7 +285,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		poppedTotal := 0
 		for {
 			dst = dst[:0]
-			ps, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 1000, 0, asItemCheck(isCanceled), &dst)
+			ps, err := s.PopFIFO(ctx, 1, 1, LaneNormal, 1000, 0, isCanceled, &dst)
 			if err != nil {
 				b.Fatalf("PopFIFO: %v", err)
 			}

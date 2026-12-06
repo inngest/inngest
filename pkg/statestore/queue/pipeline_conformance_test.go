@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
@@ -317,8 +318,10 @@ type qpHarness struct {
 	clk         *sim.SimClock
 	walFS       *sim.SimFS
 	coldFS      *sim.SimFS
+	coldIdxFS   vfs.FS
 	w           *wal.WAL
 	cold        *coldqueue.ODirectFIFOWheelStore
+	coldIdx     *PebbleColdIndex
 	sh          *Shard
 	ptr         PointerKey
 	trackedID   []byte
@@ -337,13 +340,21 @@ type qpHarness struct {
 
 	// Live receiver shard used to project ExportSnapshot directly from the
 	// receiver's installed state and receiverColdFS (NEVER from the source table!).
-	receiverSh     *Shard
-	receiverCold   *coldqueue.ODirectFIFOWheelStore
-	receiverColdFS *sim.SimFS
-	receiverWAL    *wal.WAL
+	receiverSh        *Shard
+	receiverCold      *coldqueue.ODirectFIFOWheelStore
+	receiverColdFS    *sim.SimFS
+	receiverColdIdxFS vfs.FS
+	receiverColdIdx   *PebbleColdIndex
+	receiverWAL       *wal.WAL
 
 	// Phased snapshot install progress ("none", "files_loaded", "wal_reset").
 	installPhase string
+
+	// Tracks whether the latest checkpoint at lastCkptPoppedLSN already observed
+	// the tracked item popped before watermark pruning cleared PopOffsets on a
+	// subsequent ReclaimWAL checkpoint after physical block recycle.
+	lastCkptPoppedLSN int
+	lastCkptPopped    bool
 
 	observations []qpObs
 }
@@ -355,6 +366,7 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 	walFS := sim.NewSimFS(sim.NewRand(seed))
 	coldFS := sim.NewSimFS(sim.NewRand(seed + 1000))
 	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	coldIdxFS := vfs.NewMem()
 
 	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 	if err != nil {
@@ -368,11 +380,22 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 	if err != nil {
 		t.Fatalf("coldqueue.Open: %v", err)
 	}
+	coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/coldidx",
+		FS:            coldIdxFS,
+		MemTableBytes: 1 << 20,
+	})
+	if err != nil {
+		_ = cold.Close()
+		_ = w.Close()
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
 	sh, err := OpenShard(ctx, ShardOptions{
 		ShardID:      queueConformShardID,
 		VShard:       queueConformVShard,
 		WAL:          w,
 		Cold:         cold,
+		ColdIndex:    coldIdx,
 		Clock:        clk,
 		RecordType:   DefaultQueueRecordType,
 		Term:         queueConformTerm,
@@ -383,6 +406,9 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 		PoisonOnFree: true,
 	})
 	if err != nil {
+		_ = coldIdx.Close()
+		_ = cold.Close()
+		_ = w.Close()
 		t.Fatalf("OpenShard: %v", err)
 	}
 
@@ -395,8 +421,10 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 		clk:         clk,
 		walFS:       walFS,
 		coldFS:      coldFS,
+		coldIdxFS:   coldIdxFS,
 		w:           w,
 		cold:        cold,
+		coldIdx:     coldIdx,
 		sh:          sh,
 		ptr:         ptr,
 		trackedID:   trackedID,
@@ -417,6 +445,11 @@ func (h *qpHarness) closeReceiver() {
 		_ = h.receiverSh.Close()
 		h.receiverSh = nil
 	}
+	if h.receiverColdIdx != nil {
+		_ = h.receiverColdIdx.Close()
+		h.receiverColdIdx = nil
+	}
+	h.receiverColdIdxFS = nil
 	if h.receiverCold != nil {
 		_ = h.receiverCold.Close()
 		h.receiverCold = nil
@@ -434,6 +467,10 @@ func (h *qpHarness) close() {
 		_ = h.sh.Close()
 		h.sh = nil
 	}
+	if h.coldIdx != nil {
+		_ = h.coldIdx.Close()
+		h.coldIdx = nil
+	}
 	if h.cold != nil {
 		_ = h.cold.Close()
 		h.cold = nil
@@ -441,6 +478,51 @@ func (h *qpHarness) close() {
 	if h.w != nil {
 		_ = h.w.Close()
 		h.w = nil
+	}
+}
+
+// stageEmptyAuxSnapshot stages a valid empty PebbleColdIndex snapshot into
+// h.sh before calling ResetFromSnapshot(ctx, term, 0, 0).
+func (h *qpHarness) stageEmptyAuxSnapshot() {
+	h.t.Helper()
+	if h.coldIdx == nil {
+		return
+	}
+	emptyIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/empty-coldidx",
+		FS:            vfs.NewMem(),
+		MemTableBytes: 1 << 20,
+	})
+	if err != nil {
+		h.t.Fatalf("OpenPebbleColdIndex(empty): %v", err)
+	}
+	defer func() { _ = emptyIdx.Close() }()
+	pinID, files, unpin, err := emptyIdx.PinSnapshotWithHandle()
+	if err != nil {
+		h.t.Fatalf("emptyIdx.PinSnapshotWithHandle: %v", err)
+	}
+	defer unpin()
+	buf := make([]byte, 64<<10)
+	for _, sf := range files {
+		var off int64
+		for off < sf.Size {
+			n, rerr := emptyIdx.ReadSnapshotChunkForPin(pinID, sf.Name, off, buf)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				h.t.Fatalf("emptyIdx.ReadSnapshotChunkForPin(%s): %v", sf.Name, rerr)
+			}
+			if n > 0 {
+				if werr := h.sh.WriteSnapshotChunk(SnapshotFamilyAux, sf.Name, off, buf[:n]); werr != nil {
+					h.t.Fatalf("WriteSnapshotChunk(aux, %s): %v", sf.Name, werr)
+				}
+				off += int64(n)
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+		}
+		if ferr := h.sh.FinalizeSnapshotFile(SnapshotFamilyAux, sf.Name); ferr != nil {
+			h.t.Fatalf("FinalizeSnapshotFile(aux, %s): %v", sf.Name, ferr)
+		}
 	}
 }
 
@@ -570,13 +652,28 @@ func (h *qpHarness) projectHotFromTable(
 	tbl.trackerMu.Lock()
 	ref, _, tracked := tbl.tracker.GetByItem(h.trackedHash)
 	tombLSN, itemCanceled := tbl.tombstones.IsItemCanceled(h.trackedHash)
-	_, inTransitMap := tbl.inTransitCold[h.trackedHash]
+	inTransitItem, inTransitMap := tbl.inTransitCold[h.trackedHash]
 	tbl.trackerMu.Unlock()
 
 	inTransit := inTransitMap || popDetached
 	coldHasUnpopped := cold != nil &&
 		(cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LaneNormal) != coldqueue.EmptyWatermarkMS ||
 			cold.ColdWatermarkMS(queueConformVShard, h.ptr.PointerHash(), coldqueue.LanePriority) != coldqueue.EmptyWatermarkMS)
+
+	var coldEnt ColdIndexEntry
+	var inCold bool
+	if !tracked && !inProg && !itemCanceled {
+		if inTransitMap {
+			coldEnt = ColdIndexEntry{
+				EnqueueLSN: inTransitItem.Item.EnqueueLSN,
+				MutLSN:     coldItemMutLSN(&inTransitItem.Item),
+			}
+			inCold = true
+		} else if ent, _, ok := tbl.lookupLiveColdItem(h.trackedHash); ok {
+			coldEnt = ent
+			inCold = true
+		}
+	}
 
 	hot := qpSpecHot{
 		Status:       "none",
@@ -593,15 +690,20 @@ func (h *qpHarness) projectHotFromTable(
 		hot.LastMutLSN = int(tombLSN)
 		hot.InCold = coldHasUnpopped || inTransit
 		hot.AlreadyDecremented = coldHasUnpopped || inTransit
+		// Commit 4's ColdItemCount is an upper bound until cold pop/maintain;
+		// project logical backlog count for pre-Commit-5 QueuePipeline.tla.
+		if coldHasUnpopped && !inTransit && st.ColdItemCount > 0 && hot.BacklogCount > 0 {
+			hot.BacklogCount--
+		}
 	case inProg:
 		hot.Status = "inprog"
 		hot.EnqLSN = int(ipEntry.EnqueueLSN)
 		hot.LastMutLSN = int(max(ipEntry.EnqueueLSN, ipEntry.LastMutLSN))
 		hot.InCold = false
-	case tracked && ref.StateFlags&jobFlagInCold != 0:
+	case inCold:
 		hot.Status = "queued"
-		hot.EnqLSN = int(ref.EnqueueLSN)
-		hot.LastMutLSN = int(ref.mutLSN())
+		hot.EnqLSN = int(coldEnt.EnqueueLSN)
+		hot.LastMutLSN = int(max(coldEnt.EnqueueLSN, coldEnt.MutLSN))
 		hot.InCold = true
 	case tracked && (ref.StateFlags&jobFlagInHot != 0 || ref.StateFlags&jobFlagInL0 != 0):
 		hot.Status = "queued"
@@ -650,6 +752,15 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 				break
 			}
 		}
+		if cd.CkptPopped {
+			h.lastCkptPoppedLSN = cd.CkptLSN
+			h.lastCkptPopped = true
+		} else if !cd.SegHasItem && h.lastCkptPopped && cd.CkptLSN >= h.lastCkptPoppedLSN {
+			cd.CkptPopped = true
+		} else {
+			h.lastCkptPoppedLSN = cd.CkptLSN
+			h.lastCkptPopped = false
+		}
 		if len(ckpt.Payload) > 0 {
 			snap, err := decodeCheckpointPayload(ckpt.Payload)
 			if err != nil {
@@ -675,11 +786,11 @@ func (h *qpHarness) readColdDisk(walRecs []qpSpecRec) qpSpecCold {
 				}
 			}
 			foundColdRef := false
-			for _, cr := range snap.ColdRefs {
-				if cr.Ref.ItemIDHash == h.trackedHash {
+			if h.coldIdx != nil && snap.ColdIdxCommittedEpoch > 0 {
+				if ent, ok, err := h.coldIdx.GetItem(h.trackedHash, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs); err == nil && ok {
 					foundColdRef = true
-					cd.CkptEnqLSN = int(cr.Ref.EnqueueLSN)
-					cd.CkptLastMutLSN = int(cr.Ref.mutLSN())
+					cd.CkptEnqLSN = int(ent.EnqueueLSN)
+					cd.CkptLastMutLSN = int(max(ent.EnqueueLSN, ent.MutLSN))
 				}
 			}
 			foundHead := false
@@ -825,6 +936,10 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 	// Abrupt power loss: drop unsynced data on both SimFS instances without closing cleanly.
 	h.walFS.Crash(mode)
 	h.coldFS.Crash(mode)
+	if h.coldIdx != nil {
+		_ = h.coldIdx.Close()
+		h.coldIdx = nil
+	}
 	h.sh = nil
 	h.cold = nil
 	h.w = nil
@@ -848,11 +963,22 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 	}
 	h.cold = cold
 
+	coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/coldidx",
+		FS:            h.coldIdxFS,
+		MemTableBytes: 1 << 20,
+	})
+	if err != nil {
+		h.t.Fatalf("reopen PebbleColdIndex after crash: %v", err)
+	}
+	h.coldIdx = coldIdx
+
 	sh, err := OpenShard(ctx, ShardOptions{
 		ShardID:      queueConformShardID,
 		VShard:       queueConformVShard,
 		WAL:          w,
 		Cold:         cold,
+		ColdIndex:    coldIdx,
 		Clock:        h.clk,
 		RecordType:   DefaultQueueRecordType,
 		Term:         queueConformTerm,
@@ -1279,6 +1405,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		recvWALFS := sim.NewSimFS(sim.NewRand(2098))
 		recvColdFS := sim.NewSimFS(sim.NewRand(2099))
 		recvColdFS.SetRequireAlignedIO(coldqueue.PageSize)
+		recvColdIdxFS := vfs.NewMem()
 		recvWAL, err := wal.Open(recvWALFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
 		if err != nil {
 			unpin()
@@ -1294,11 +1421,23 @@ func TestQueuePipelineConform(t *testing.T) {
 			_ = recvWAL.Close()
 			t.Fatalf("open receiver cold: %v", err)
 		}
+		recvColdIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/recv-coldidx",
+			FS:            recvColdIdxFS,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			unpin()
+			_ = recvCold.Close()
+			_ = recvWAL.Close()
+			t.Fatalf("open receiver cold index: %v", err)
+		}
 		recvSh, err := OpenShard(ctx, ShardOptions{
 			ShardID:    queueConformShardID,
 			VShard:     queueConformVShard,
 			WAL:        recvWAL,
 			Cold:       recvCold,
+			ColdIndex:  recvColdIdx,
 			Clock:      h.clk,
 			RecordType: DefaultQueueRecordType,
 			Term:       queueConformTerm,
@@ -1306,6 +1445,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		})
 		if err != nil {
 			unpin()
+			_ = recvColdIdx.Close()
 			_ = recvCold.Close()
 			_ = recvWAL.Close()
 			t.Fatalf("open receiver shard: %v", err)
@@ -1313,6 +1453,8 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.receiverWAL = recvWAL
 		h.receiverCold = recvCold
 		h.receiverColdFS = recvColdFS
+		h.receiverColdIdxFS = recvColdIdxFS
+		h.receiverColdIdx = recvColdIdx
 		h.receiverSh = recvSh
 
 		// Real receiver lifecycle: WipeForInstall -> chunk copy -> FinalizeSnapshotFile ->
@@ -1329,15 +1471,15 @@ func TestQueuePipelineConform(t *testing.T) {
 		for _, sf := range files {
 			var off int64
 			for off < sf.Size {
-				n, rerr := h.sh.ReadSnapshotChunkForPin(pinID, sf.Name, off, chunkBuf)
+				n, rerr := h.sh.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, chunkBuf)
 				if rerr != nil && !errors.Is(rerr, io.EOF) {
 					unpin()
-					t.Fatalf("ReadSnapshotChunkForPin(%s, %d): %v", sf.Name, off, rerr)
+					t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", sf.Family, sf.Name, off, rerr)
 				}
 				if n > 0 {
-					if werr := recvSh.WriteSnapshotChunk(sf.Name, off, chunkBuf[:n]); werr != nil {
+					if werr := recvSh.WriteSnapshotChunk(sf.Family, sf.Name, off, chunkBuf[:n]); werr != nil {
 						unpin()
-						t.Fatalf("WriteSnapshotChunk(%s, %d): %v", sf.Name, off, werr)
+						t.Fatalf("WriteSnapshotChunk(%d, %s, %d): %v", sf.Family, sf.Name, off, werr)
 					}
 					off += int64(n)
 				}
@@ -1349,9 +1491,9 @@ func TestQueuePipelineConform(t *testing.T) {
 				unpin()
 				t.Fatalf("short snapshot copy for %s: got %d want %d", sf.Name, off, sf.Size)
 			}
-			if ferr := recvSh.FinalizeSnapshotFile(sf.Name); ferr != nil {
+			if ferr := recvSh.FinalizeSnapshotFile(sf.Family, sf.Name); ferr != nil {
 				unpin()
-				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, ferr)
+				t.Fatalf("FinalizeSnapshotFile(%d, %s): %v", sf.Family, sf.Name, ferr)
 			}
 		}
 		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
@@ -1397,6 +1539,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		if err := h.sh.WipeForInstall(); err != nil {
 			t.Fatalf("primary Shard.WipeForInstall: %v", err)
 		}
+		h.stageEmptyAuxSnapshot()
 		h.observations = append(h.observations, qpObs{
 			Action: "BeginInstall",
 			State: map[string]any{
@@ -1594,6 +1737,7 @@ func TestQueuePipelineConform(t *testing.T) {
 			VShard:       queueConformVShard,
 			WAL:          h.w,
 			Cold:         h.cold,
+			ColdIndex:    h.coldIdx,
 			Clock:        h.clk,
 			RecordType:   DefaultQueueRecordType,
 			Term:         queueConformTerm,
@@ -1682,6 +1826,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		if err := h.sh.WipeForInstall(); err != nil {
 			t.Fatalf("Shard.WipeForInstall: %v", err)
 		}
+		h.stageEmptyAuxSnapshot()
 		if err := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0); err != nil {
 			t.Fatalf("Shard.ResetFromSnapshot: %v", err)
 		}
@@ -1736,6 +1881,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		if err := h.sh.WipeForInstall(); err != nil {
 			t.Fatalf("Shard.WipeForInstall: %v", err)
 		}
+		h.stageEmptyAuxSnapshot()
 		h.observations = append(h.observations, qpObs{
 			Action: "BeginInstall",
 			State: map[string]any{
@@ -1794,6 +1940,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		if err := h.sh.WipeForInstall(); err != nil {
 			t.Fatalf("Shard.WipeForInstall (retry 1): %v", err)
 		}
+		h.stageEmptyAuxSnapshot()
 		syncErr := errors.New("injected coldFS syncdir failure during CompleteSnapshotInstall")
 		h.coldFS.InjectSyncError(syncErr, 1)
 		resetErr2 := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0)
@@ -1846,6 +1993,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		if err := h.sh.WipeForInstall(); err != nil {
 			t.Fatalf("Shard.WipeForInstall (final): %v", err)
 		}
+		h.stageEmptyAuxSnapshot()
 		if err := h.sh.ResetFromSnapshot(ctx, queueConformTerm, 0, 0); err != nil {
 			t.Fatalf("Shard.ResetFromSnapshot (final): %v", err)
 		}
@@ -1953,7 +2101,12 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		hasDataBlock := false
 		hasCkptBlock := false
+		hasAuxFile := false
 		for _, sf := range files {
+			if sf.Family == SnapshotFamilyAux {
+				hasAuxFile = true
+				continue
+			}
 			switch sf.BlockType {
 			case coldqueue.BlockTypeFIFOSharedSlab, coldqueue.BlockTypeFIFODedicated, coldqueue.BlockTypeWheelBucket:
 				hasDataBlock = true
@@ -1961,15 +2114,16 @@ func TestQueuePipelineConform(t *testing.T) {
 				hasCkptBlock = true
 			}
 		}
-		if !hasDataBlock || !hasCkptBlock {
+		if !hasDataBlock || !hasCkptBlock || !hasAuxFile {
 			unpin()
-			t.Fatalf("expected snapshot manifest to include both PendingRecycle data block and checkpoint block, got %+v", files)
+			t.Fatalf("expected snapshot manifest to include PendingRecycle data block, checkpoint block, and aux index files, got %+v", files)
 		}
 
 		// Install into a REAL receiver Shard and verify follower recovers the item!
 		recvWALFS := sim.NewSimFS(sim.NewRand(6098))
 		recvColdFS := sim.NewSimFS(sim.NewRand(6099))
 		recvColdFS.SetRequireAlignedIO(coldqueue.PageSize)
+		recvColdIdxFS := vfs.NewMem()
 		recvWAL, err := wal.Open(recvWALFS, wal.WithClock(h.clk), wal.WithPerShardLSN(true))
 		if err != nil {
 			unpin()
@@ -1985,11 +2139,23 @@ func TestQueuePipelineConform(t *testing.T) {
 			_ = recvWAL.Close()
 			t.Fatalf("open receiver cold: %v", err)
 		}
+		recvColdIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/recv-coldidx",
+			FS:            recvColdIdxFS,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			unpin()
+			_ = recvCold.Close()
+			_ = recvWAL.Close()
+			t.Fatalf("open receiver cold index: %v", err)
+		}
 		recvSh, err := OpenShard(ctx, ShardOptions{
 			ShardID:    queueConformShardID,
 			VShard:     queueConformVShard,
 			WAL:        recvWAL,
 			Cold:       recvCold,
+			ColdIndex:  recvColdIdx,
 			Clock:      h.clk,
 			RecordType: DefaultQueueRecordType,
 			Term:       queueConformTerm,
@@ -1997,6 +2163,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		})
 		if err != nil {
 			unpin()
+			_ = recvColdIdx.Close()
 			_ = recvCold.Close()
 			_ = recvWAL.Close()
 			t.Fatalf("open receiver shard: %v", err)
@@ -2004,6 +2171,8 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.receiverWAL = recvWAL
 		h.receiverCold = recvCold
 		h.receiverColdFS = recvColdFS
+		h.receiverColdIdxFS = recvColdIdxFS
+		h.receiverColdIdx = recvColdIdx
 		h.receiverSh = recvSh
 
 		if err := recvSh.WipeForInstall(); err != nil {
@@ -2014,15 +2183,15 @@ func TestQueuePipelineConform(t *testing.T) {
 		for _, sf := range files {
 			var off int64
 			for off < sf.Size {
-				n, rerr := h.sh.ReadSnapshotChunkForPin(pinID, sf.Name, off, chunkBuf)
+				n, rerr := h.sh.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, chunkBuf)
 				if rerr != nil && !errors.Is(rerr, io.EOF) {
 					unpin()
-					t.Fatalf("ReadSnapshotChunkForPin(%s, %d): %v", sf.Name, off, rerr)
+					t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", sf.Family, sf.Name, off, rerr)
 				}
 				if n > 0 {
-					if werr := recvSh.WriteSnapshotChunk(sf.Name, off, chunkBuf[:n]); werr != nil {
+					if werr := recvSh.WriteSnapshotChunk(sf.Family, sf.Name, off, chunkBuf[:n]); werr != nil {
 						unpin()
-						t.Fatalf("WriteSnapshotChunk(%s, %d): %v", sf.Name, off, werr)
+						t.Fatalf("WriteSnapshotChunk(%d, %s, %d): %v", sf.Family, sf.Name, off, werr)
 					}
 					off += int64(n)
 				}
@@ -2030,9 +2199,9 @@ func TestQueuePipelineConform(t *testing.T) {
 					break
 				}
 			}
-			if ferr := recvSh.FinalizeSnapshotFile(sf.Name); ferr != nil {
+			if ferr := recvSh.FinalizeSnapshotFile(sf.Family, sf.Name); ferr != nil {
 				unpin()
-				t.Fatalf("FinalizeSnapshotFile(%s): %v", sf.Name, ferr)
+				t.Fatalf("FinalizeSnapshotFile(%d, %s): %v", sf.Family, sf.Name, ferr)
 			}
 		}
 		if err := recvSh.ResetFromSnapshot(ctx, queueConformTerm, actualSnapLSN, 0); err != nil {
@@ -2144,8 +2313,16 @@ func TestQueuePipelineConform(t *testing.T) {
 
 				h.quorumCommit = 2
 				h.sh.AdvanceCommit(2)
-				if st := h.tbl().Stats(); st.BacklogSize != 0 || st.ColdItemCount != 0 {
-					done <- fmt.Errorf("expected BacklogSize=0 after concurrent cancel commit, got %+v", st)
+				if tombLSN, canceled := h.tbl().tombstones.IsItemCanceled(h.trackedHash); !canceled || tombLSN != 2 {
+					done <- fmt.Errorf("expected item tombstoned at LSN 2 after concurrent cancel commit, got canceled=%v lsn=%d", canceled, tombLSN)
+					return
+				}
+				if _, gErr := h.tbl().GetItem(ctx, h.trackedHash); !errors.Is(gErr, ErrNotFound) {
+					done <- fmt.Errorf("expected ErrNotFound for canceled cold item, got %v", gErr)
+					return
+				}
+				if st := h.tbl().Stats(); st.ColdItemCount != 1 || st.BacklogSize != 1 {
+					done <- fmt.Errorf("expected ColdItemCount=1 BacklogSize=1 (upper bound until cold pop/maintain), got %+v", st)
 					return
 				}
 				if p := h.sh.PersistedCommittedLSN(); p != 1 {

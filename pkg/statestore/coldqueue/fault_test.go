@@ -912,12 +912,10 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 		}
 
 		var targetBlock uint32
-		var targetEpoch uint64
 		s.mu.Lock()
 		for id, m := range s.blocks {
 			if m.BlockType == BlockTypeFIFODedicated && m.State == BlockStateSealed {
 				targetBlock = id
-				targetEpoch = m.BlockEpoch
 				break
 			}
 		}
@@ -927,18 +925,13 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 		}
 
 		canceled := make(map[ItemKey]bool)
-		var decCount int32
 		for i, h := range hints {
 			if h.Valid && h.BlockID == targetBlock && i%20 != 0 {
 				canceled[dedItems[i].ItemIDHash] = true
-				decCount++
 			}
 		}
-		if s.DecrementBlockLiveItems(targetBlock, targetEpoch, decCount) {
-			t.Fatalf("target block with 5%% live items must not be freed yet")
-		}
-		isCanceled := func(_ [16]byte, itemHash ItemKey, _ uint64) bool {
-			return canceled[itemHash]
+		isDead := func(it *ColdItem) bool {
+			return canceled[it.ItemIDHash]
 		}
 
 		hookHit := false
@@ -952,7 +945,10 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 		defer sim.SetPointHook(nil)
 
 		crashed := runWithCrashTrap(func() {
-			_, _ = s.DefragStep(ctx, clk.NowMS(), isCanceled)
+			_, _ = s.DefragStepItems(ctx, DefragOptions{
+				NowMS:      clk.NowMS(),
+				MaxDeadLSN: math.MaxUint64,
+			}, isDead)
 		})
 		sim.SetPointHook(nil)
 		if !hookHit || !crashed {
@@ -975,7 +971,7 @@ func TestCrashBeforeDefragRecycle(t *testing.T) {
 
 		var popped []ColdItem
 		for {
-			ps, err := s2.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, asItemCheck(isCanceled), &popped)
+			ps, err := s2.PopFIFO(ctx, 1, 999, LaneNormal, 500, 0, isDead, &popped)
 			if err != nil {
 				t.Fatalf("PopFIFO after defrag crash: %v", err)
 			}

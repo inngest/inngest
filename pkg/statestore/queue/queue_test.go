@@ -68,7 +68,6 @@ type fakeColdQueueStore struct {
 	popCalls         int
 	putFutureCalls   int
 	dropRangeCalls   int
-	decLiveCalls     int
 	blocksFreedTotal int64
 	maxAppendedLSN   uint64
 	durableSnap      *fakeColdDurableSnap
@@ -188,13 +187,20 @@ func (f *fakeColdQueueStore) PopFIFO(_ context.Context, vshard coldqueue.VShardI
 			continue
 		}
 		if isCanceled != nil && isCanceled(&ent.item) {
-			// liveItems was already decremented by Cancel/Claim; do NOT double-
-			// decrement liveItems, only decrement remEntries so the block frees
-			// once all its entries are consumed.
 			stats.ItemsSkipped++
+			stats.SkippedKeys = append(stats.SkippedKeys, coldqueue.ColdIndexKey{
+				ItemIDHash:  ent.item.ItemIDHash,
+				GroupID:     ent.item.GroupID,
+				PointerHash: ent.item.PointerHash,
+				EnqueueLSN:  ent.item.EnqueueLSN,
+				LastMutLSN:  max(ent.item.EnqueueLSN, ent.item.LastMutLSN),
+			})
 			if blk != nil {
 				blk.remEntries--
-				if blk.remEntries <= 0 && !blk.freed {
+				if blk.liveItems > 0 {
+					blk.liveItems--
+				}
+				if (blk.liveItems == 0 || blk.remEntries <= 0) && !blk.freed {
 					blk.liveItems = 0
 					blk.freed = true
 					stats.BlocksFreed++
@@ -304,28 +310,25 @@ func (f *fakeColdQueueStore) DropBlocksInGroupTSRange(vshard coldqueue.VShardID,
 			f.blocksFreedTotal++
 		}
 	}
+	if freed > 0 {
+		for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
+			k := fakeColdKey{vshard: vshard, ptr: ptr, lane: lane}
+			list := f.fifos[k]
+			kept := list[:0]
+			for _, ent := range list {
+				if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+					continue
+				}
+				kept = append(kept, ent)
+			}
+			if len(kept) == 0 {
+				delete(f.fifos, k)
+			} else {
+				f.fifos[k] = kept
+			}
+		}
+	}
 	return freed, dropped, nil
-}
-
-func (f *fakeColdQueueStore) DecrementBlockLiveItems(blockID uint32, expectedEpoch uint64, count int32) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.decLiveCalls++
-	blk, ok := f.blocks[blockID]
-	if !ok || blk.freed {
-		return false
-	}
-	if expectedEpoch != 0 && blk.epoch != expectedEpoch {
-		return false
-	}
-	blk.liveItems -= count
-	if blk.liveItems <= 0 {
-		blk.liveItems = 0
-		blk.freed = true
-		f.blocksFreedTotal++
-		return true
-	}
-	return false
 }
 
 func (f *fakeColdQueueStore) SetPointerParked(_ coldqueue.VShardID, ptr coldqueue.PointerHash, parked bool) {
@@ -398,7 +401,12 @@ func (f *fakeColdQueueStore) PutFuture(vshard coldqueue.VShardID, items []coldqu
 	return hints, nil
 }
 
-func (f *fakeColdQueueStore) AdvanceWheel(_ context.Context, vshard coldqueue.VShardID, nowMS int64, budget coldqueue.CascadeBudget, isCanceled coldqueue.ItemTombstoneCheck, onDue func(batch []coldqueue.ColdItem, stormMode bool) error) (int, int, error) {
+func (f *fakeColdQueueStore) AdvanceWheel(ctx context.Context, vshard coldqueue.VShardID, nowMS int64, budget coldqueue.CascadeBudget, isCanceled coldqueue.ItemTombstoneCheck, onDue func(batch []coldqueue.ColdItem, stormMode bool) error) (int, int, error) {
+	st, err := f.AdvanceWheelWithStats(ctx, vshard, nowMS, budget, isCanceled, onDue)
+	return st.Promoted, st.Skipped, err
+}
+
+func (f *fakeColdQueueStore) AdvanceWheelWithStats(_ context.Context, vshard coldqueue.VShardID, nowMS int64, budget coldqueue.CascadeBudget, isCanceled coldqueue.ItemTombstoneCheck, onDue func(batch []coldqueue.ColdItem, stormMode bool) error) (coldqueue.AdvanceWheelStats, error) {
 	f.mu.Lock()
 	deadline := budget.PromoteDeadlineMS
 	if deadline <= 0 {
@@ -411,19 +419,40 @@ func (f *fakeColdQueueStore) AdvanceWheel(_ context.Context, vshard coldqueue.VS
 	list := f.future[vshard]
 	var due []coldqueue.ColdItem
 	kept := make([]fakeColdEntry, 0, len(list))
-	skipped := 0
+	stats := coldqueue.AdvanceWheelStats{
+		SkippedByPtr: make(map[coldqueue.PointerHash]int64),
+	}
 	for _, ent := range list {
 		blk := f.blocks[ent.blockID]
 		if blk != nil && blk.freed {
-			skipped++
+			stats.Skipped++
+			stats.SkippedByPtr[ent.item.PointerHash]++
+			stats.SkippedKeys = append(stats.SkippedKeys, coldqueue.ColdIndexKey{
+				ItemIDHash:  ent.item.ItemIDHash,
+				GroupID:     ent.item.GroupID,
+				PointerHash: ent.item.PointerHash,
+				EnqueueLSN:  ent.item.EnqueueLSN,
+				LastMutLSN:  max(ent.item.EnqueueLSN, ent.item.LastMutLSN),
+			})
 			continue
 		}
 		if ent.item.AtMS <= deadline && len(due) < maxItems {
 			if isCanceled != nil && isCanceled(&ent.item) {
-				skipped++
+				stats.Skipped++
+				stats.SkippedByPtr[ent.item.PointerHash]++
+				stats.SkippedKeys = append(stats.SkippedKeys, coldqueue.ColdIndexKey{
+					ItemIDHash:  ent.item.ItemIDHash,
+					GroupID:     ent.item.GroupID,
+					PointerHash: ent.item.PointerHash,
+					EnqueueLSN:  ent.item.EnqueueLSN,
+					LastMutLSN:  max(ent.item.EnqueueLSN, ent.item.LastMutLSN),
+				})
 				if blk != nil {
 					blk.remEntries--
-					if blk.remEntries <= 0 && !blk.freed {
+					if blk.liveItems > 0 {
+						blk.liveItems--
+					}
+					if (blk.liveItems == 0 || blk.remEntries <= 0) && !blk.freed {
 						blk.liveItems = 0
 						blk.freed = true
 						f.blocksFreedTotal++
@@ -452,10 +481,295 @@ func (f *fakeColdQueueStore) AdvanceWheel(_ context.Context, vshard coldqueue.VS
 
 	if len(due) > 0 && onDue != nil {
 		if err := onDue(due, false); err != nil {
-			return 0, skipped, err
+			return stats, err
 		}
 	}
-	return len(due), skipped, nil
+	stats.Promoted = len(due)
+	return stats, nil
+}
+
+func (f *fakeColdQueueStore) PeekWheel(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, fromMS, untilMS int64, maxItems int, isCanceled func(item coldqueue.ColdItem) bool) ([]coldqueue.ColdItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []coldqueue.ColdItem
+	for _, ent := range f.future[vshard] {
+		if ent.item.PointerHash != ptr {
+			continue
+		}
+		if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+			continue
+		}
+		if fromMS != 0 && ent.item.AtMS < fromMS {
+			continue
+		}
+		if untilMS != 0 && ent.item.AtMS > untilMS {
+			continue
+		}
+		if isCanceled != nil && isCanceled(ent.item) {
+			continue
+		}
+		out = append(out, cloneColdItem(ent.item))
+		if maxItems > 0 && len(out) >= maxItems {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeColdQueueStore) TrimDeadHead(_ context.Context, vshard coldqueue.VShardID, ptr coldqueue.PointerHash, lane coldqueue.LaneID, maxItems int, isDead coldqueue.ItemTombstoneCheck) (coldqueue.TrimStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k := fakeColdKey{vshard: vshard, ptr: ptr, lane: lane}
+	list := f.fifos[k]
+	var stats coldqueue.TrimStats
+	consumed := 0
+	for consumed < len(list) && (maxItems <= 0 || stats.ItemsTrimmed < maxItems) {
+		ent := list[consumed]
+		blk := f.blocks[ent.blockID]
+		if blk != nil && blk.freed {
+			consumed++
+			continue
+		}
+		if isDead == nil || !isDead(&ent.item) {
+			break
+		}
+		consumed++
+		stats.ItemsTrimmed++
+		stats.TrimmedKeys = append(stats.TrimmedKeys, coldqueue.ColdIndexKey{
+			ItemIDHash:  ent.item.ItemIDHash,
+			GroupID:     ent.item.GroupID,
+			PointerHash: ent.item.PointerHash,
+			EnqueueLSN:  ent.item.EnqueueLSN,
+			LastMutLSN:  max(ent.item.EnqueueLSN, ent.item.LastMutLSN),
+		})
+		if blk != nil {
+			blk.remEntries--
+			if blk.liveItems > 0 {
+				blk.liveItems--
+			}
+			if (blk.liveItems == 0 || blk.remEntries <= 0) && !blk.freed {
+				blk.liveItems = 0
+				blk.freed = true
+				f.blocksFreedTotal++
+				stats.BlocksFreed++
+			}
+		}
+	}
+	list = list[consumed:]
+	if len(list) == 0 {
+		delete(f.fifos, k)
+		stats.NewWatermarkMS = coldqueue.EmptyWatermarkMS
+		stats.ColdEmpty = true
+	} else {
+		f.fifos[k] = list
+		minAt := list[0].item.AtMS
+		for _, ent := range list[1:] {
+			if ent.item.AtMS < minAt {
+				minAt = ent.item.AtMS
+			}
+		}
+		stats.NewWatermarkMS = minAt
+	}
+	return stats, nil
+}
+
+func (f *fakeColdQueueStore) TrimDeadWheel(_ context.Context, vshard coldqueue.VShardID, maxBucketTimeSec int64, budget coldqueue.CascadeBudget, isDead coldqueue.ItemTombstoneCheck) (coldqueue.TrimWheelStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stats := coldqueue.TrimWheelStats{
+		TrimmedByPtr: make(map[coldqueue.PointerHash]int64),
+	}
+	maxItems := budget.MaxItems
+	if maxItems <= 0 {
+		maxItems = math.MaxInt
+	}
+	maxAtMS := (maxBucketTimeSec + 1) * 1000
+	list := f.future[vshard]
+	kept := make([]fakeColdEntry, 0, len(list))
+	for _, ent := range list {
+		blk := f.blocks[ent.blockID]
+		if blk != nil && blk.freed {
+			continue
+		}
+		if stats.ItemsTrimmed < maxItems && ent.item.AtMS <= maxAtMS && isDead != nil && isDead(&ent.item) {
+			stats.ItemsTrimmed++
+			stats.TrimmedByPtr[ent.item.PointerHash]++
+			stats.TrimmedKeys = append(stats.TrimmedKeys, coldqueue.ColdIndexKey{
+				ItemIDHash:  ent.item.ItemIDHash,
+				GroupID:     ent.item.GroupID,
+				PointerHash: ent.item.PointerHash,
+				EnqueueLSN:  ent.item.EnqueueLSN,
+				LastMutLSN:  max(ent.item.EnqueueLSN, ent.item.LastMutLSN),
+			})
+			if blk != nil {
+				blk.remEntries--
+				if blk.liveItems > 0 {
+					blk.liveItems--
+				}
+				if (blk.liveItems == 0 || blk.remEntries <= 0) && !blk.freed {
+					blk.liveItems = 0
+					blk.freed = true
+					f.blocksFreedTotal++
+					stats.BlocksFreed++
+				}
+			}
+			continue
+		}
+		kept = append(kept, ent)
+	}
+	f.future[vshard] = kept
+	return stats, nil
+}
+
+func (f *fakeColdQueueStore) DefragStepItems(_ context.Context, _ coldqueue.DefragOptions, isDead coldqueue.ItemTombstoneCheck) (coldqueue.DefragStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stats := coldqueue.DefragStats{
+		DroppedFIFOByPtr:  make(map[coldqueue.PointerHash]int64),
+		DroppedWheelByPtr: make(map[coldqueue.PointerHash]int64),
+	}
+	if isDead == nil {
+		return stats, nil
+	}
+	for k, list := range f.fifos {
+		kept := list[:0]
+		for _, ent := range list {
+			blk := f.blocks[ent.blockID]
+			if blk != nil && blk.freed {
+				continue
+			}
+			if isDead(&ent.item) {
+				stats.DroppedFIFOByPtr[ent.item.PointerHash]++
+				stats.DroppedKeys = append(stats.DroppedKeys, coldqueue.ColdIndexKey{
+					ItemIDHash:  ent.item.ItemIDHash,
+					GroupID:     ent.item.GroupID,
+					PointerHash: ent.item.PointerHash,
+					EnqueueLSN:  ent.item.EnqueueLSN,
+					LastMutLSN:  max(ent.item.EnqueueLSN, ent.item.LastMutLSN),
+				})
+				if blk != nil {
+					blk.remEntries--
+					if blk.liveItems > 0 {
+						blk.liveItems--
+					}
+					if (blk.liveItems == 0 || blk.remEntries <= 0) && !blk.freed {
+						blk.liveItems = 0
+						blk.freed = true
+						f.blocksFreedTotal++
+						stats.BlocksReclaimed++
+					}
+				}
+				continue
+			}
+			kept = append(kept, ent)
+		}
+		if len(kept) == 0 {
+			delete(f.fifos, k)
+		} else {
+			f.fifos[k] = kept
+		}
+	}
+	for vs, list := range f.future {
+		kept := list[:0]
+		for _, ent := range list {
+			blk := f.blocks[ent.blockID]
+			if blk != nil && blk.freed {
+				continue
+			}
+			if isDead(&ent.item) {
+				stats.DroppedWheelByPtr[ent.item.PointerHash]++
+				stats.DroppedKeys = append(stats.DroppedKeys, coldqueue.ColdIndexKey{
+					ItemIDHash:  ent.item.ItemIDHash,
+					GroupID:     ent.item.GroupID,
+					PointerHash: ent.item.PointerHash,
+					EnqueueLSN:  ent.item.EnqueueLSN,
+					LastMutLSN:  max(ent.item.EnqueueLSN, ent.item.LastMutLSN),
+				})
+				if blk != nil {
+					blk.remEntries--
+					if blk.liveItems > 0 {
+						blk.liveItems--
+					}
+					if (blk.liveItems == 0 || blk.remEntries <= 0) && !blk.freed {
+						blk.liveItems = 0
+						blk.freed = true
+						f.blocksFreedTotal++
+						stats.BlocksReclaimed++
+					}
+				}
+				continue
+			}
+			kept = append(kept, ent)
+		}
+		f.future[vs] = kept
+	}
+	return stats, nil
+}
+
+func (f *fakeColdQueueStore) MinLiveSegmentLSN(vshard coldqueue.VShardID) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var minLSN uint64
+	consider := func(lsn uint64) {
+		if lsn > 0 && (minLSN == 0 || lsn < minLSN) {
+			minLSN = lsn
+		}
+	}
+	for k, list := range f.fifos {
+		if k.vshard != vshard {
+			continue
+		}
+		for _, ent := range list {
+			if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+				continue
+			}
+			consider(ent.item.EnqueueLSN)
+		}
+	}
+	for _, ent := range f.future[vshard] {
+		if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+			continue
+		}
+		consider(ent.item.EnqueueLSN)
+	}
+	return minLSN
+}
+
+func (f *fakeColdQueueStore) FIFOPointerSummaries(vshard coldqueue.VShardID) []coldqueue.FIFOPointerSummary {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	byPtr := make(map[coldqueue.PointerHash]*coldqueue.FIFOPointerSummary)
+	for k, list := range f.fifos {
+		if k.vshard != vshard || len(list) == 0 {
+			continue
+		}
+		for _, ent := range list {
+			if blk := f.blocks[ent.blockID]; blk != nil && blk.freed {
+				continue
+			}
+			s := byPtr[k.ptr]
+			if s == nil {
+				s = &coldqueue.FIFOPointerSummary{
+					PointerHash:       k.ptr,
+					MinAtMS:           coldqueue.EmptyWatermarkMS,
+					LaneNormalMaxAtMS: math.MinInt64,
+				}
+				byPtr[k.ptr] = s
+			}
+			s.UnconsumedCount++
+			if ent.item.AtMS < s.MinAtMS {
+				s.MinAtMS = ent.item.AtMS
+			}
+			if k.lane == coldqueue.LaneNormal && ent.item.AtMS > s.LaneNormalMaxAtMS {
+				s.LaneNormalMaxAtMS = ent.item.AtMS
+			}
+		}
+	}
+	out := make([]coldqueue.FIFOPointerSummary, 0, len(byPtr))
+	for _, s := range byPtr {
+		out = append(out, *s)
+	}
+	return out
 }
 
 func (f *fakeColdQueueStore) MinUnflushedLSN(_ coldqueue.VShardID) uint64 { return 0 }
@@ -512,7 +826,7 @@ func (f *fakeColdQueueStore) LatestCheckpoint(vshard coldqueue.VShardID) (coldqu
 	cp, ok := f.checkpoints[vshard]
 	return cp, ok
 }
-func (f *fakeColdQueueStore) DefragStep(_ context.Context, _ int64, _ coldqueue.TombstoneCheck) (int, error) {
+func (f *fakeColdQueueStore) DefragStep(_ context.Context, _ int64, _ coldqueue.ItemTombstoneCheck) (int, error) {
 	return 0, nil
 }
 func (f *fakeColdQueueStore) Recover(_ context.Context) error {
@@ -1311,12 +1625,17 @@ func TestCancelGroupItemBulkAndColdLazyNoDoubleDecrement(t *testing.T) {
 		t.Fatalf("expected DropBlocksInGroupTSRange to be called")
 	}
 
-	// CancelItem cancels kp-1 specifically.
+	// CancelItem cancels kp-1 specifically. Because kp-1 is in cold storage,
+	// single-accounting-point keeps ColdItemCount/BacklogSize until cold refill
+	// skips kp-1, while GetItem immediately sees it as canceled (ErrNotFound).
 	if err := tbl.CancelItem(ctx, CancelItemReq{Pointer: ptr, ItemIDHash: HashItemID([]byte("kp-1")), GroupID: gidKeep}); err != nil {
 		t.Fatalf("CancelItem: %v", err)
 	}
-	if tbl.Stats().BacklogSize != 3 {
-		t.Fatalf("BacklogSize after CancelItem = %d want 3", tbl.Stats().BacklogSize)
+	if _, err := tbl.GetItem(ctx, HashItemID([]byte("kp-1"))); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetItem(kp-1) after CancelItem = %v want ErrNotFound", err)
+	}
+	if tbl.Stats().BacklogSize != 4 {
+		t.Fatalf("BacklogSize after cold CancelItem = %d want 4 (single-accounting-point)", tbl.Stats().BacklogSize)
 	}
 
 	// Drain remaining items -> must get ONLY kp-0, kp-2, kp-3 (no double-decrement on skipped cold items!).
@@ -1341,10 +1660,17 @@ func TestCancelGroupItemBulkAndColdLazyNoDoubleDecrement(t *testing.T) {
 		t.Fatalf("unexpected remaining items: %v", got)
 	}
 
-	// Test epoch-based Tombstone GC.
-	removed := tbl.GCTombstones(1000, 1000, 1000)
-	if removed < 3 {
-		t.Fatalf("expected >= 3 tombstones/rules GC'd, got %d", removed)
+	// Checkpoint + MaintainCold flushes deferred ColdIndex deletes and clears
+	// unscrubbed bulk-drop epochs so LSN-based Tombstone GC can reclaim all tombstones/rules.
+	if _, _, err := tbl.SpillAndCheckpoint(ctx, tbl.appliedLSN.Load()); err != nil {
+		t.Fatalf("SpillAndCheckpoint: %v", err)
+	}
+	maintStats, err := tbl.MaintainCold(ctx, clk.NowMS(), 1000, 1000)
+	if err != nil {
+		t.Fatalf("MaintainCold: %v", err)
+	}
+	if maintStats.TombstonesGCd < 3 {
+		t.Fatalf("expected >= 3 tombstones/rules GC'd, got %d", maintStats.TombstonesGCd)
 	}
 	st := tbl.Stats()
 	if st.CanceledGroups != 0 || st.CanceledItems != 0 || st.BulkCancelRules != 0 {

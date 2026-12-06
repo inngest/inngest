@@ -579,7 +579,6 @@ func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
 	s.retiredSlots = make(map[retiredSlotKey]struct{})
 	s.maxPersistedLSN = 0
 	s.pins = make(map[uint64]*snapshotPin)
-	s.pendingLocUpdates = nil
 }
 
 func (s *ODirectFIFOWheelStore) recoverDedicatedBlockLocked(
