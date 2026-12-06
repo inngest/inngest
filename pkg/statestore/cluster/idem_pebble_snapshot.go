@@ -108,9 +108,10 @@ func (a idemPebbleFileSnap) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, ui
 		return 0, 0, nil, nil, err
 	}
 
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-
+	// reclaimMu already serializes PinSnapshotWithHandle against Close,
+	// Restore, RebuildFromWAL, WipeForInstall, ResetFromSnapshot,
+	// AbortSnapshotInstall, and persistCommitted; keep applyMu released so
+	// db.Flush and db.Checkpoint never stall concurrent follower applies.
 	if s.closed.Load() {
 		return 0, 0, nil, nil, engine.ErrEngineClosed
 	}

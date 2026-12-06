@@ -33,6 +33,7 @@ const (
 	idemPebbleDefaultCacheBytes      int64 = 64 << 20 // 64 MiB
 	idemPebbleDefaultMemTableBytes   int64 = 8 << 20  // 8 MiB
 	idemPebbleDefaultOverlayMaxItems       = 16384
+	idemPebbleFlushChunkSize               = 512
 	idemPebbleSweepBatchSize               = 4096
 
 	idemPebbleDataBlockBytes  = 32 << 10
@@ -735,19 +736,29 @@ func (s *IdemStore) startPebbleOverlayFlusher() {
 			case <-p.flushStop:
 				return
 			case <-p.flushWake:
-				if s.closed.Load() {
-					return
+				for {
+					if s.closed.Load() {
+						return
+					}
+					if s.fenced.Load() || s.needsCatchup.Load() || p.installing.Load() {
+						break
+					}
+					before := s.overlayCount.Load()
+					if before < int64(p.overlayMaxItems) {
+						break
+					}
+					if s.wal != nil && s.committedLSN.Load() <= p.appliedMemLSN.Load() {
+						break
+					}
+					if _, err := s.persistCommitted(false, false, false); err != nil {
+						break
+					}
+					// Stop if the drain made no progress (e.g. entries are
+					// uncommitted or pinned by an active SnapshotUpTo).
+					if s.overlayCount.Load() >= before {
+						break
+					}
 				}
-				if s.fenced.Load() || s.needsCatchup.Load() || p.installing.Load() {
-					continue
-				}
-				if s.overlayCount.Load() < int64(p.overlayMaxItems) {
-					continue
-				}
-				if s.wal != nil && s.committedLSN.Load() <= p.appliedMemLSN.Load() {
-					continue
-				}
-				_, _ = s.persistCommitted(false, false, false)
 			}
 		}
 	}()
@@ -830,25 +841,14 @@ func (s *IdemStore) persistCommitted(allowFenced bool, updateWALCheckpoint bool,
 
 // persistCommittedReclaimLocked implements persistCommitted while caller holds
 // reclaimMu (and MUST NOT hold applyMu).
+//
+// applyMu is only held briefly at entry (to snapshot WAL/commit watermarks and
+// reset generations) and at exit after syncFlush (to update lastSnapLSN and
+// the WAL checkpoint). WAL metadata lookups, PersistCommittedLSN, Pebble batch
+// writes, and db.Flush all execute without applyMu or stripe locks so follower
+// replication applies and client claims never stall on disk or Pebble I/O.
 func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALCheckpoint bool, syncFlush bool) (uint64, error) {
 	p := s.pebble
-	s.applyMu.Lock()
-	applyLocked := true
-	defer func() {
-		if applyLocked {
-			s.applyMu.Unlock()
-		}
-	}()
-
-	if s.closed.Load() {
-		return 0, engine.ErrEngineClosed
-	}
-	if p.installing.Load() || s.needsCatchup.Load() {
-		return p.persistedLSN.Load(), nil
-	}
-	if !allowFenced && s.fenced.Load() {
-		return p.persistedLSN.Load(), nil
-	}
 
 	var (
 		walResetGen   uint64
@@ -858,6 +858,16 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		prefixHash    uint64
 		safeLSN       uint64
 	)
+
+	s.applyMu.Lock()
+	if s.closed.Load() {
+		s.applyMu.Unlock()
+		return 0, engine.ErrEngineClosed
+	}
+	if p.installing.Load() || s.needsCatchup.Load() || (!allowFenced && s.fenced.Load()) {
+		s.applyMu.Unlock()
+		return p.persistedLSN.Load(), nil
+	}
 	if s.wal != nil {
 		walResetGen = s.wal.ShardResetGen(s.shardID)
 		if s.walCoord != nil {
@@ -874,6 +884,23 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 	} else {
 		term = s.term.Load()
 	}
+	s.applyMu.Unlock()
+
+	isStale := func() bool {
+		if s.closed.Load() || p.installing.Load() || s.needsCatchup.Load() {
+			return true
+		}
+		if !allowFenced && s.fenced.Load() {
+			return true
+		}
+		if s.wal != nil && s.wal.ShardResetGen(s.shardID) != walResetGen {
+			return true
+		}
+		if s.walCoord != nil && s.walCoord.ShardResetGen(s.shardID) != coordResetGen {
+			return true
+		}
+		return false
+	}
 
 	curMemLSN := p.appliedMemLSN.Load()
 	advanceMeta := s.wal != nil && safeLSN > curMemLSN
@@ -882,7 +909,7 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		needFlush := syncFlush && (curMemLSN > p.persistedLSN.Load() || p.dirtyMem.Load())
 		if !needFlush {
 			persisted := p.persistedLSN.Load()
-			if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && persisted > 0 {
+			if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && persisted > 0 && !isStale() {
 				s.walCoord.UpdateCheckpointGuarded(s.shardID, persisted+1, coordResetGen)
 			}
 			return persisted, nil
@@ -896,6 +923,12 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		if err != nil {
 			return p.persistedLSN.Load(), err
 		}
+		if isStale() {
+			if s.closed.Load() {
+				return p.persistedLSN.Load(), engine.ErrEngineClosed
+			}
+			return p.persistedLSN.Load(), nil
+		}
 		if safeLSN > 0 {
 			// Persist committed watermark in wal.ckpt BEFORE applying to Pebble
 			// so Pebble never contains records above wal.CommittedLSN.
@@ -905,91 +938,143 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		}
 	}
 
-	// Apply and evict stripe-by-stripe while continuously holding st.mu ->
-	// p.writeMu -> p.dbMu.RLock(). Serializing against TombstoneWithRunID and
-	// SweepExpired under st.mu prevents a stale pre-delete copy from landing in
-	// Pebble after an expired/deleted key was already removed.
+	// Drain each stripe without holding applyMu or holding st.mu across Pebble
+	// writes:
+	//   1. Snapshot committed overlay entries under a brief st.mu.RLock() along
+	//      with st.pebbleDelGen.
+	//   2. Apply to Pebble in bounded chunks under p.writeMu -> p.dbMu.RLock(),
+	//      re-checking st.pebbleDelGen before each chunk so a concurrent
+	//      TombstoneWithRunID deletion can never be overwritten by a stale
+	//      pre-delete copy (SweepExpired is already serialized by reclaimMu).
+	//   3. Evict only unchanged committed entries under a brief st.mu.Lock().
 	var (
 		wroteAny    bool
 		stripeLive  []idemSnapItem
-		stripeEvict []idemMapKey
+		stripeEvict []idemSnapItem
 	)
 	for i := range s.stripes {
 		st := &s.stripes[i]
-		st.mu.Lock()
-		if len(st.entries) == 0 {
-			st.mu.Unlock()
-			continue
-		}
-		stripeLive = stripeLive[:0]
-		stripeEvict = stripeEvict[:0]
-		pruneLSN := s.versionPruneCutoff(safeLSN)
-		snapPinned := s.minSnapFloor.Load() > 0
-		for k, ent := range st.entries {
-			if s.wal == nil {
-				stripeLive = append(stripeLive, idemSnapItem{mk: k, ent: ent})
-				if !snapPinned {
-					stripeEvict = append(stripeEvict, k)
+		for {
+			if isStale() {
+				if s.closed.Load() {
+					return p.persistedLSN.Load(), engine.ErrEngineClosed
 				}
-				continue
+				return p.persistedLSN.Load(), nil
 			}
 
-			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
-			if !ok {
-				continue
+			st.mu.RLock()
+			if len(st.entries) == 0 {
+				st.mu.RUnlock()
+				break
 			}
-			stripeLive = append(stripeLive, idemSnapItem{mk: k, ent: eff})
-			if ent.walLSN <= safeLSN && ent.walLSN <= pruneLSN {
-				stripeEvict = append(stripeEvict, k)
-			}
-		}
+			delGenBefore := st.pebbleDelGen.Load()
+			stripeLive = stripeLive[:0]
+			stripeEvict = stripeEvict[:0]
+			pruneLSN := s.versionPruneCutoff(safeLSN)
+			snapPinned := s.minSnapFloor.Load() > 0
+			for k, ent := range st.entries {
+				if s.wal == nil {
+					stripeLive = append(stripeLive, idemSnapItem{mk: k, ent: ent})
+					if !snapPinned {
+						stripeEvict = append(stripeEvict, idemSnapItem{mk: k, ent: ent})
+					}
+					continue
+				}
 
-		if len(stripeLive) > 0 {
-			p.writeMu.Lock()
-			p.dbMu.RLock()
-			if p.db == nil {
-				p.dbMu.RUnlock()
-				p.writeMu.Unlock()
-				st.mu.Unlock()
-				return p.persistedLSN.Load(), engine.ErrFenced
-			}
-			applyErr := applyOverlayBatchToDB(p.db, stripeLive, nil, false, 0, 0, 0)
-			if applyErr == nil {
-				p.dirtyMem.Store(true)
-			}
-			p.dbMu.RUnlock()
-			p.writeMu.Unlock()
-			if applyErr != nil {
-				st.mu.Unlock()
-				return p.persistedLSN.Load(), applyErr
-			}
-			wroteAny = true
-
-			// Re-check snapFloor while still holding st.mu so any SnapshotUpTo
-			// that pinned a floor during applyOverlayBatchToDB retains older
-			// versions it needs in the overlay.
-			pruneLSN = s.versionPruneCutoff(safeLSN)
-			snapPinned = s.minSnapFloor.Load() > 0
-			for _, mk := range stripeEvict {
-				cur, ok := st.entries[mk]
+				eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, true)
 				if !ok {
 					continue
 				}
-				if s.wal == nil {
-					if snapPinned {
+				stripeLive = append(stripeLive, idemSnapItem{mk: k, ent: eff})
+				if ent.walLSN <= safeLSN && ent.walLSN <= pruneLSN {
+					stripeEvict = append(stripeEvict, idemSnapItem{mk: k, ent: ent})
+				}
+			}
+			st.mu.RUnlock()
+
+			if len(stripeLive) == 0 {
+				break
+			}
+
+			retryStripe := false
+			for off := 0; off < len(stripeLive); off += idemPebbleFlushChunkSize {
+				if isStale() {
+					if s.closed.Load() {
+						return p.persistedLSN.Load(), engine.ErrEngineClosed
+					}
+					return p.persistedLSN.Load(), nil
+				}
+				end := min(off+idemPebbleFlushChunkSize, len(stripeLive))
+				chunk := stripeLive[off:end]
+
+				p.writeMu.Lock()
+				if st.pebbleDelGen.Load() != delGenBefore {
+					p.writeMu.Unlock()
+					retryStripe = true
+					break
+				}
+				p.dbMu.RLock()
+				if p.db == nil {
+					p.dbMu.RUnlock()
+					p.writeMu.Unlock()
+					return p.persistedLSN.Load(), engine.ErrFenced
+				}
+				applyErr := applyOverlayBatchToDB(p.db, chunk, false, 0, 0, 0)
+				if applyErr == nil {
+					p.dirtyMem.Store(true)
+				}
+				p.dbMu.RUnlock()
+				p.writeMu.Unlock()
+				if applyErr != nil {
+					return p.persistedLSN.Load(), applyErr
+				}
+				wroteAny = true
+			}
+			if retryStripe {
+				continue
+			}
+
+			// Re-check snapFloor and entry identity under st.mu.Lock() so any
+			// concurrent SnapshotUpTo or newer overwrite on the same key is
+			// preserved in the overlay.
+			if len(stripeEvict) > 0 {
+				st.mu.Lock()
+				pruneLSN = s.versionPruneCutoff(safeLSN)
+				snapPinned = s.minSnapFloor.Load() > 0
+				for _, ev := range stripeEvict {
+					cur, ok := st.entries[ev.mk]
+					if !ok {
 						continue
 					}
-				} else if cur.walLSN > safeLSN || cur.walLSN > pruneLSN {
-					continue
+					if cur.walLSN != ev.ent.walLSN ||
+						cur.runID != ev.ent.runID ||
+						cur.expiresAtMS != ev.ent.expiresAtMS ||
+						cur.tombstoned != ev.ent.tombstoned {
+						continue
+					}
+					if s.wal == nil {
+						if snapPinned {
+							continue
+						}
+					} else if cur.walLSN > safeLSN || cur.walLSN > pruneLSN {
+						continue
+					}
+					delete(st.entries, ev.mk)
+					s.overlayCount.Add(-1)
 				}
-				delete(st.entries, mk)
-				s.overlayCount.Add(-1)
+				st.mu.Unlock()
 			}
+			break
 		}
-		st.mu.Unlock()
 	}
 
 	if advanceMeta {
+		if isStale() {
+			if s.closed.Load() {
+				return p.persistedLSN.Load(), engine.ErrEngineClosed
+			}
+			return p.persistedLSN.Load(), nil
+		}
 		p.writeMu.Lock()
 		p.dbMu.RLock()
 		if p.db == nil {
@@ -997,7 +1082,7 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 			p.writeMu.Unlock()
 			return p.persistedLSN.Load(), engine.ErrFenced
 		}
-		metaErr := applyOverlayBatchToDB(p.db, nil, nil, true, metaTerm, safeLSN, metaHash)
+		metaErr := applyOverlayBatchToDB(p.db, nil, true, metaTerm, safeLSN, metaHash)
 		if metaErr == nil {
 			p.dirtyMem.Store(true)
 		}
@@ -1014,25 +1099,20 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 	needFlush := syncFlush && (wroteAny || advanceMeta || p.appliedMemLSN.Load() > p.persistedLSN.Load() || p.dirtyMem.Load())
 	if !needFlush {
 		persisted := p.persistedLSN.Load()
-		if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && persisted > 0 {
+		if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && persisted > 0 && !isStale() {
 			s.walCoord.UpdateCheckpointGuarded(s.shardID, persisted+1, coordResetGen)
 		}
 		return persisted, nil
 	}
 
-	// Capture the memtable watermark BEFORE releasing applyMu and calling
-	// db.Flush() so concurrent writes after Flush() are never falsely marked
-	// persisted, and term/hash stay aligned even when the metadata was written
-	// by an earlier non-flushing overlay drain.
+	// Capture the memtable watermark BEFORE calling db.Flush() so concurrent
+	// writes after Flush() are never falsely marked persisted, and term/hash
+	// stay aligned even when the metadata was written by an earlier
+	// non-flushing overlay drain.
 	targetFlushLSN := p.appliedMemLSN.Load()
 	targetFlushTerm := p.appliedMemTerm.Load()
 	targetFlushHash := p.appliedMemHash.Load()
 	p.dirtyMem.Store(false)
-
-	// Flush Pebble memtables to SSTs + MANIFEST outside applyMu so concurrent
-	// follower replication applies and acks do not stall on disk sync.
-	s.applyMu.Unlock()
-	applyLocked = false
 
 	p.dbMu.RLock()
 	var flushErr error
@@ -1055,17 +1135,14 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 	}
 
 	s.applyMu.Lock()
-	applyLocked = true
+	defer s.applyMu.Unlock()
 	if s.closed.Load() {
 		return p.persistedLSN.Load(), engine.ErrEngineClosed
 	}
 	if targetFlushLSN > s.lastSnapLSN {
 		s.lastSnapLSN = targetFlushLSN
 	}
-	if updateWALCheckpoint && s.wal != nil && s.walCoord != nil &&
-		!s.fenced.Load() && !s.needsCatchup.Load() && !p.installing.Load() &&
-		s.wal.ShardResetGen(s.shardID) == walResetGen &&
-		s.walCoord.ShardResetGen(s.shardID) == coordResetGen {
+	if updateWALCheckpoint && s.wal != nil && s.walCoord != nil && !isStale() {
 		if targetFlushLSN > 0 {
 			s.walCoord.UpdateCheckpointGuarded(s.shardID, targetFlushLSN+1, coordResetGen)
 		}
@@ -1073,36 +1150,14 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 	return p.persistedLSN.Load(), nil
 }
 
-func getIdemFromDB(db *pebble.DB, mk idemMapKey) (idemEntry, bool, error) {
-	if db == nil {
-		return idemEntry{}, false, engine.ErrFenced
-	}
-	var stackBuf [128]byte
-	k := encodeIdemPrimaryKey(stackBuf[:0], mk.accountID, mk.key)
-	v, closer, err := db.Get(k)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return idemEntry{}, false, nil
-	}
-	if err != nil {
-		return idemEntry{}, false, err
-	}
-	ent, decErr := decodeIdemPrimaryVal(v)
-	closeErr := closer.Close()
-	if decErr != nil {
-		return idemEntry{}, false, decErr
-	}
-	if closeErr != nil {
-		return idemEntry{}, false, closeErr
-	}
-	return ent, true, nil
-}
-
-// applyOverlayBatchToDB writes live items, deletes expired keys, and optionally
-// updates the applied_lsn meta key in a single Pebble batch against db.
+// applyOverlayBatchToDB writes live items and optionally updates the
+// applied_lsn meta key in a single Pebble batch against db without issuing
+// per-key point reads. Stale expiry index entries from earlier versions of an
+// updated key are cleaned up lazily by sweepPebbleExpired, which verifies the
+// primary key's current expiresAtMS before deleting.
 func applyOverlayBatchToDB(
 	db *pebble.DB,
 	liveItems []idemSnapItem,
-	expiredKeys []idemMapKey,
 	advanceMeta bool,
 	term, appliedLSN, prefixHash uint64,
 ) error {
@@ -1117,14 +1172,6 @@ func applyOverlayBatchToDB(
 	)
 
 	for _, it := range liveItems {
-		if oldEnt, found, err := getIdemFromDB(db, it.mk); err != nil {
-			return err
-		} else if found && oldEnt.expiresAtMS != it.ent.expiresAtMS {
-			expBuf = encodeIdemExpiryKey(expBuf[:0], oldEnt.expiresAtMS, it.mk.accountID, it.mk.key)
-			if err := batch.Delete(expBuf, nil); err != nil {
-				return err
-			}
-		}
 		keyBuf = encodeIdemPrimaryKey(keyBuf[:0], it.mk.accountID, it.mk.key)
 		encodeIdemPrimaryVal(&valBuf, it.ent)
 		if err := batch.Set(keyBuf, valBuf[:], nil); err != nil {
@@ -1132,24 +1179,6 @@ func applyOverlayBatchToDB(
 		}
 		expBuf = encodeIdemExpiryKey(expBuf[:0], it.ent.expiresAtMS, it.mk.accountID, it.mk.key)
 		if err := batch.Set(expBuf, nil, nil); err != nil {
-			return err
-		}
-	}
-
-	for _, mk := range expiredKeys {
-		oldEnt, found, err := getIdemFromDB(db, mk)
-		if err != nil {
-			return err
-		}
-		if !found {
-			continue
-		}
-		keyBuf = encodeIdemPrimaryKey(keyBuf[:0], mk.accountID, mk.key)
-		if err := batch.Delete(keyBuf, nil); err != nil {
-			return err
-		}
-		expBuf = encodeIdemExpiryKey(expBuf[:0], oldEnt.expiresAtMS, mk.accountID, mk.key)
-		if err := batch.Delete(expBuf, nil); err != nil {
 			return err
 		}
 	}
@@ -1691,7 +1720,7 @@ func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snap
 		p.writeMu.Unlock()
 		return err
 	}
-	applyErr := applyOverlayBatchToDB(db, items, nil, snapLSN > 0 || term > 0 || prefixHash > 0, term, snapLSN, prefixHash)
+	applyErr := applyOverlayBatchToDB(db, items, snapLSN > 0 || term > 0 || prefixHash > 0, term, snapLSN, prefixHash)
 	var flushErr error
 	if applyErr == nil {
 		flushErr = db.Flush()

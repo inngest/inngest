@@ -111,6 +111,10 @@ type idemSnapItem struct {
 type idemStripe struct {
 	mu      sync.RWMutex
 	entries map[idemMapKey]idemEntry
+	// pebbleDelGen increments whenever TombstoneWithRunID deletes an expired
+	// key from Pebble so persistCommittedReclaimLocked can apply overlay
+	// batches without holding mu and never write a stale pre-delete copy.
+	pebbleDelGen atomic.Uint64
 }
 
 // IdemStore is a WAL-backed, 16-stripe in-memory store for 24-hour idempotency
@@ -481,6 +485,7 @@ func (s *IdemStore) TombstoneWithRunID(
 				pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
 				if cur.walLSN <= pruneLSN {
 					if s.pebble != nil {
+						st.pebbleDelGen.Add(1)
 						if err := s.pebble.deleteKeysFromPebbleStripeLocked([]idemMapKey{mk}); err != nil {
 							st.mu.Unlock()
 							return err
@@ -620,8 +625,18 @@ func (s *IdemStore) sweepCutoffMS() int64 {
 // an in-flight overwrite with a shorter expiry cannot drop its prior committed
 // entry before commit.
 func (s *IdemStore) SweepExpired() int {
-	if s.fenced.Load() {
+	if s.closed.Load() || s.fenced.Load() {
 		return 0
+	}
+	if s.pebble != nil {
+		// Serialize against persistCommittedReclaimLocked and lifecycle resets
+		// so a concurrent overlay drain cannot write a stale pre-sweep copy
+		// into Pebble while SweepExpired removes expired entries.
+		s.reclaimMu.Lock()
+		defer s.reclaimMu.Unlock()
+		if s.closed.Load() || s.fenced.Load() {
+			return 0
+		}
 	}
 	cutoffMS := s.sweepCutoffMS()
 	trackCommit := s.commitTracking.Load()
@@ -1376,6 +1391,8 @@ func (s *IdemStore) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash ui
 // earlier records <= targetLSN and resetting the shard's WAL tip to
 // (targetTerm, targetLSN, targetHash).
 func (s *IdemStore) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	if s.closed.Load() {

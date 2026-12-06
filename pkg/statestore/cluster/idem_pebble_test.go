@@ -1618,3 +1618,179 @@ func TestIdemPebblePropagatesErrorsOnClosedDB(t *testing.T) {
 	}
 	require.ErrorIs(t, s.applyRecordMemory(rec), engine.ErrFenced)
 }
+
+// TestIdemPebblePersistCommittedDoesNotBlockApplyOrStripes verifies that an
+// in-flight persistCommitted / ReclaimWAL paused on Pebble's writeMu never
+// holds applyMu or stripe locks, so follower ApplyReplicatedWithCommit and
+// stripe lookups/writes continue unimpeded during Pebble writes and flushes.
+func TestIdemPebblePersistCommittedDoesNotBlockApplyOrStripes(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(6601))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	s, err := NewIdemStore(IdemStoreConfig{
+		ShardID:               idemTestShard,
+		Clock:                 clk,
+		WALCoord:              coord,
+		DefaultTTL:            24 * time.Hour,
+		CommitTracking:        true,
+		StartFenced:           true,
+		PebbleDir:             filepath.Join(t.TempDir(), "nonblocking-persist"),
+		PebbleOverlayMaxItems: 10000,
+	})
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+
+	_, err = s.AppendTermBarrier(1)
+	require.NoError(t, err)
+	s.UnfenceFollower(1)
+
+	// Populate entries across all 16 stripes.
+	const initialKeys = 256
+	const concurrentKeys = 64
+	allClaims := make([]idemTestClaim, initialKeys+concurrentKeys)
+	for i := range allClaims {
+		allClaims[i] = idemTestClaim{
+			key: fmt.Sprintf("nb-key-%04d", i),
+			run: idemTestRun(i + 1),
+		}
+	}
+	allRecs := idemPrimaryRecords(t, clk, allClaims, nil)
+
+	initRecs := allRecs[:initialKeys]
+	concRecs := allRecs[initialKeys:]
+	require.NoError(t, s.ApplyReplicatedWithCommit(initRecs, initRecs[len(initRecs)-1].LSN))
+
+	// Hold p.writeMu so ReclaimWAL -> persistCommitted blocks right before
+	// applying the first stripe chunk to Pebble.
+	s.pebble.writeMu.Lock()
+	reclaimDone := make(chan error, 1)
+	go func() {
+		reclaimDone <- s.ReclaimWAL()
+	}()
+
+	// Wait until ReclaimWAL has acquired reclaimMu and reached p.writeMu.
+	require.Eventually(t, func() bool {
+		if s.reclaimMu.TryLock() {
+			s.reclaimMu.Unlock()
+			return false
+		}
+		return true
+	}, 2*time.Second, time.Millisecond, "ReclaimWAL should acquire reclaimMu")
+
+	// Give ReclaimWAL time to pass the brief entry applyMu snapshot and block on p.writeMu.
+	time.Sleep(25 * time.Millisecond)
+
+	// applyMu and all 16 stripe locks MUST be free while persistCommitted waits on Pebble.
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- s.ApplyReplicatedWithCommit(concRecs, concRecs[len(concRecs)-1].LSN)
+	}()
+
+	select {
+	case err := <-applyDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		s.pebble.writeMu.Unlock()
+		t.Fatal("ApplyReplicatedWithCommit blocked while persistCommitted waited on Pebble writeMu")
+	}
+
+	// Lookups across all stripes must also succeed immediately while writeMu is held.
+	for i := range initialKeys + concurrentKeys {
+		id, st, lErr := s.LookupContext(ctx, "acct", fmt.Sprintf("nb-key-%04d", i))
+		require.NoError(t, lErr)
+		require.Equal(t, IdemClaimExists, st)
+		require.Equal(t, idemTestRun(i+1), id)
+	}
+
+	// Release writeMu and verify ReclaimWAL finishes cleanly.
+	s.pebble.writeMu.Unlock()
+	select {
+	case err := <-reclaimDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReclaimWAL did not finish after releasing writeMu")
+	}
+
+	// Drain remaining concurrent entries and verify every key is durable in Pebble.
+	require.NoError(t, s.ReclaimWAL())
+	require.Equal(t, int64(0), s.overlayCount.Load())
+	for i := range initialKeys + concurrentKeys {
+		id, st, lErr := s.LookupContext(ctx, "acct", fmt.Sprintf("nb-key-%04d", i))
+		require.NoError(t, lErr)
+		require.Equal(t, IdemClaimExists, st)
+		require.Equal(t, idemTestRun(i+1), id)
+	}
+}
+
+// TestIdemPebbleTombstoneDeleteGenPreventsStaleResurrection verifies that a
+// concurrent TombstoneWithRunID deleting an expired entry from Pebble (which
+// increments st.pebbleDelGen) prevents an in-flight chunked persistCommitted
+// pass from writing a stale pre-delete copy into Pebble.
+func TestIdemPebbleTombstoneDeleteGenPreventsStaleResurrection(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(6701))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	s, err := NewIdemStore(IdemStoreConfig{
+		ShardID:               idemTestShard,
+		Clock:                 clk,
+		WALCoord:              coord,
+		DefaultTTL:            24 * time.Hour,
+		PebbleDir:             filepath.Join(t.TempDir(), "delgen-race"),
+		PebbleOverlayMaxItems: 10000,
+	})
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+
+	const iterations = 80
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = s.persistCommitted(false, false, false)
+			}
+		}
+	}()
+
+	for i := range iterations {
+		key := fmt.Sprintf("delgen-k-%03d", i)
+		run := idemTestRun(i + 1)
+		_, st, err := s.Claim(ctx, "acct", key, run, 24*time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, IdemClaimCreated, st)
+
+		// Shorten expiry via tombstone, advance past expiry, and invoke
+		// TombstoneWithRunID again to trigger the expired-entry Pebble delete path.
+		shortExp := clk.NowMS() + 1000
+		require.NoError(t, s.TombstoneWithRunID(ctx, "acct", key, run, shortExp))
+		clk.Advance(2 * time.Second)
+		require.NoError(t, s.TombstoneWithRunID(ctx, "acct", key, run, clk.NowMS()-1))
+
+		_, curSt := s.Lookup("acct", key)
+		require.Equal(t, IdemClaimNotFound, curSt, "iteration %d: key %s resurrected after TombstoneWithRunID delete", i, key)
+	}
+	close(stop)
+	wg.Wait()
+
+	require.NoError(t, s.PersistCommitted())
+	for i := range iterations {
+		key := fmt.Sprintf("delgen-k-%03d", i)
+		_, curSt := s.Lookup("acct", key)
+		require.Equal(t, IdemClaimNotFound, curSt, "key %s resurrected after final PersistCommitted", key)
+	}
+}
