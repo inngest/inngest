@@ -511,11 +511,19 @@ func TestSeenRing_BoundedEvictionAndMutateDeleteIdempotency(t *testing.T) {
 	if !r.Contains(coldqueue.ItemKeyFromUint64(3), 60) || !r.Contains(coldqueue.ItemKeyFromUint64(4), 60) || !r.Contains(coldqueue.ItemKeyFromUint64(5), 60) {
 		t.Fatalf("expected newer items 3,4,5 retained")
 	}
-	// Snapshot after replicated Prune(200) drops expired item 3 (expSec=180 <= 200).
+	// Snapshot after replicated Prune(200) is lossless: bucket 3 (expSec=180,
+	// mk=3 == 200/60) is still live in r.itemExp, so Snapshot preserves all 3
+	// items (3, 4, 5) to prevent eviction divergence on restored replicas.
 	r.Prune(200)
 	snap, maxSec := r.Snapshot()
-	if len(snap) != 2 || maxSec != 200 {
-		t.Fatalf("Snapshot() after Prune(200) len = %d maxSec = %d, want 2, 200 (items 4,5)", len(snap), maxSec)
+	if len(snap) != 3 || maxSec != 200 {
+		t.Fatalf("Snapshot() after Prune(200) len = %d maxSec = %d, want 3, 200 (items 3,4,5)", len(snap), maxSec)
+	}
+	// Once maxSeenSec advances into minute bucket 4 (240s), Prune drops bucket 3.
+	r.Prune(240)
+	snap2, maxSec2 := r.Snapshot()
+	if len(snap2) != 2 || maxSec2 != 240 {
+		t.Fatalf("Snapshot() after Prune(240) len = %d maxSec = %d, want 2, 240 (items 4,5)", len(snap2), maxSec2)
 	}
 	// MaxSeenRingTTLMS must be 30 minutes.
 	if MaxSeenRingTTLMS != 30*60*1000 {

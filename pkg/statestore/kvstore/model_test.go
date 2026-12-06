@@ -88,10 +88,7 @@ func (m *model) clone() *model {
 }
 
 func modelExpiry(now int64, ttl time.Duration) int64 {
-	if ttl.Milliseconds() <= 0 {
-		return 0
-	}
-	return now + ttl.Milliseconds()
+	return expiryAt(now, ttlMilliseconds(ttl))
 }
 
 // value returns the entry of k, or nil when it is missing or expired.  an

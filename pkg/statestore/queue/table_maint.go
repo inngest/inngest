@@ -160,11 +160,21 @@ func (t *Table) CollectExpiredParks(nowMS int64) []PointerKey {
 	return t.l0.CollectExpiredParks(nowMS)
 }
 
+// maxUnparkExpiredBatch bounds the number of OpUnparkBucket mutations per WAL
+// record so huge expired-park sweeps stay well below the 32 MiB WAL record cap.
+const maxUnparkExpiredBatch = 4096
+
 // UnparkExpired stages explicit OpUnparkBucket WAL records for every parked
-// pointer whose WakeAtMS <= nowMS.
+// pointer whose WakeAtMS <= nowMS, chunking large sweeps into bounded WAL
+// batches of at most maxUnparkExpiredBatch pointers each.
 func (t *Table) UnparkExpired(ctx context.Context, nowMS int64) (int, error) {
 	if t.closed.Load() {
 		return 0, ErrClosed
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
 	if floor := t.lastAppliedNowMS.Load(); floor > nowMS {
 		nowMS = floor
@@ -173,36 +183,50 @@ func (t *Table) UnparkExpired(ctx context.Context, nowMS int64) (int, error) {
 	if len(expired) == 0 {
 		return 0, nil
 	}
-	muts := make([]Mutation, 0, len(expired))
-	for _, ptr := range expired {
-		muts = append(muts, Mutation{
-			Op:                  OpUnparkBucket,
-			GroupScope:          ptr.Scope.L4,
-			Pointer:             ptr,
-			HasPointer:          true,
-			ConditionalOnExpiry: true,
-			NowMS:               nowMS,
-		})
-	}
-	rec, err := t.prepareOverlayRec(muts, true)
-	if err != nil {
-		return 0, err
-	}
-	s, err := t.stagePreparedLocked(rec)
-	if err != nil {
-		return 0, err
-	}
-	finErr := t.log.Finish(ctx, s)
-	if finErr != nil {
+	unparked := 0
+	muts := make([]Mutation, 0, min(len(expired), maxUnparkExpiredBatch))
+	for start := 0; start < len(expired); start += maxUnparkExpiredBatch {
+		if t.closed.Load() {
+			return unparked, ErrClosed
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return unparked, err
+			}
+		}
+		end := min(start+maxUnparkExpiredBatch, len(expired))
+		muts = muts[:0]
+		for _, ptr := range expired[start:end] {
+			muts = append(muts, Mutation{
+				Op:                  OpUnparkBucket,
+				GroupScope:          ptr.Scope.L4,
+				Pointer:             ptr,
+				HasPointer:          true,
+				ConditionalOnExpiry: true,
+				NowMS:               nowMS,
+			})
+		}
+		rec, err := t.prepareOverlayRec(muts, true)
+		if err != nil {
+			return unparked, err
+		}
+		s, err := t.stagePreparedLocked(rec)
+		if err != nil {
+			return unparked, err
+		}
+		finErr := t.log.Finish(ctx, s)
+		if finErr != nil {
+			t.releaseOverlayRec(rec)
+			return unparked, finErr
+		}
+		out := t.waitOverlayOutcome(s.LSN, rec)
 		t.releaseOverlayRec(rec)
-		return 0, finErr
+		if out != nil && out.err != nil {
+			return unparked, out.err
+		}
+		unparked += end - start
 	}
-	out := t.waitOverlayOutcome(s.LSN, rec)
-	t.releaseOverlayRec(rec)
-	if out != nil && out.err != nil {
-		return 0, out.err
-	}
-	return len(expired), nil
+	return unparked, nil
 }
 
 // RotateSketches rotates cur -> prev on all active HyperLogLog windows.
@@ -275,6 +299,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	if err := ctx.Err(); err != nil {
 		return ColdMaintStats{}, err
 	}
+	nowMS = t.EffectiveNowMS(nowMS)
 	if t.cold == nil {
 		return ColdMaintStats{
 			TombstonesGCd: t.GCTombstones(0, walOldestRetainedLSN, minCatchupSnapLSN),
@@ -285,9 +310,19 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	var allDelKeys []ColdIndexDeleteKey
 	var allEvents []ReadyEvent
 	var firstErr error
+	var maintErr error
 	recordErr := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
+		}
+	}
+	recordMaintErr := func(err error) {
+		if err != nil {
+			t.recordColdMaintErr(err)
+			if maintErr == nil {
+				maintErr = err
+			}
+			recordErr(err)
 		}
 	}
 
@@ -348,6 +383,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 					continue
 				}
 				bf, dropErr := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64)
+				t.recordColdFatalErr(dropErr)
 				recordErr(dropErr)
 				if dropErr == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), t.appliedLSN.Load()))
@@ -365,9 +401,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 			isDead := t.makePointerCopyCheckUpTo(ptr, persistedLSN)
 			ts0, err0 := maintStore.TrimDeadHead(ctx, t.vshard, dp.ptrHash, coldqueue.LanePriority, 4096, isDead)
-			recordErr(err0)
+			recordMaintErr(err0)
 			ts1, err1 := maintStore.TrimDeadHead(ctx, t.vshard, dp.ptrHash, coldqueue.LaneNormal, 4096, isDead)
-			recordErr(err1)
+			recordMaintErr(err1)
 
 			trimmed := ts0.ItemsTrimmed + ts1.ItemsTrimmed
 			stats.FIFOItemsTrimmed += trimmed
@@ -411,7 +447,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			coldqueue.CascadeBudget{MaxItems: 4096, MaxBytes: 16 << 20},
 			t.makeWheelCopyCheckUpTo(persistedLSN),
 		)
-		recordErr(err)
+		recordMaintErr(err)
 		stats.WheelItemsTrimmed += twStats.ItemsTrimmed
 		stats.BlocksFreed += twStats.BlocksFreed
 		allDelKeys = appendColdIndexDeleteKeys(allDelKeys, twStats.TrimmedKeys)
@@ -464,7 +500,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			},
 			t.makeWheelCopyCheckUpToTracked(persistedLSN, &defragInconclusive),
 		)
-		recordErr(err)
+		recordMaintErr(err)
 		stats.DefragReclaimed += dStats.BlocksReclaimed
 		stats.BlocksFreed += dStats.BlocksReclaimed
 		allDelKeys = appendColdIndexDeleteKeys(allDelKeys, dStats.DroppedKeys)
@@ -511,6 +547,10 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			}
 			st.mu.Unlock()
 		}
+	}
+
+	if hasMaint && ctx.Err() == nil && maintErr == nil {
+		t.clearColdMaintErr()
 	}
 
 	t.queuePendingIdxDeletesLocked(allDelKeys)
@@ -634,9 +674,8 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	if hasMaint {
 		minLiveColdSegLSN = maintStore.MinLiveSegmentLSN(t.vshard)
 	}
-	t.coldGateMu.Unlock()
-
 	t.emitEvents(allEvents)
+	t.coldGateMu.Unlock()
 
 	// 5. Post-clearance tombstone GC (reclaims pointer tombstones and bulk rules
 	//    immediately once step 4/4b clears unscrubbedDropLSN and no deletes are pending).

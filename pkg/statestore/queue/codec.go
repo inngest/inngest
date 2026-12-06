@@ -148,8 +148,8 @@ func mutationWireLen(m *Mutation) int {
 		}
 		return n
 	case OpPauseScope, OpUnpauseScope:
-		// op(1) + level(1) + scopeID(16)
-		return 1 + 1 + 16
+		// op(1) + level(1) + scopeID(16) + version(8)
+		return 1 + 1 + 16 + 8
 	case OpMutateItemByID:
 		// op(1) + itemHash(16) + nowMS(8) + bits(1) + [atMS(8)] + [idemTTL(8)] + [expectedMutLSN(8)] + [snapshot]
 		n := 1 + 16 + 8 + 1
@@ -392,6 +392,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 	case OpPauseScope, OpUnpauseScope:
 		dst = append(dst, m.ScopeLevel)
 		dst = append(dst, m.ScopeID[:]...)
+		dst = binary.LittleEndian.AppendUint64(dst, m.PauseVersion)
 	case OpMutateItemByID:
 		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
@@ -911,7 +912,7 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		return off, true
 
 	case OpPauseScope, OpUnpauseScope:
-		if len(p)-off < 1+16 {
+		if len(p)-off < 1+16+8 {
 			return 0, false
 		}
 		m.ScopeLevel = p[off]
@@ -921,6 +922,8 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		}
 		copy(m.ScopeID[:], p[off:off+16])
 		off += 16
+		m.PauseVersion = binary.LittleEndian.Uint64(p[off:])
+		off += 8
 		return off, true
 
 	case OpMutateItemByID:

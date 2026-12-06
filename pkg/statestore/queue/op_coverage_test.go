@@ -101,22 +101,8 @@ func (m *scopeControlModel) setPriority(level uint8, scopeID [16]byte, ptr Point
 	} else {
 		cur, exists = m.prios[scopeKey{Level: level, ScopeID: scopeID}]
 	}
-	del := false
-	next := scopePriorityEntry{
-		Priority: prio,
-		Version:  version,
-		Explicit: explicit,
-	}
-	switch {
-	case prio == 0:
-		if !exists || !(explicit || !cur.Explicit || version > cur.Version) {
-			return
-		}
-		del = true
-	case explicit:
-	case exists && cur.Explicit && version <= cur.Version:
-		return
-	case exists && !cur.Explicit && version < cur.Version:
+	apply, del, next := priorityUpdateDecision(cur, exists, prio, version, explicit)
+	if !apply {
 		return
 	}
 	if level == ScopeLevelPointer {
@@ -136,11 +122,11 @@ func (m *scopeControlModel) setPriority(level uint8, scopeID [16]byte, ptr Point
 }
 
 func (m *scopeControlModel) resolve(ptr PointerKey) uint16 {
-	if e, ok := m.ptrPrios[ptr]; ok {
+	if e, ok := m.ptrPrios[ptr]; ok && e.Priority > 0 {
 		return e.Priority
 	}
 	for level := ScopeLevelL4; level >= ScopeLevelL1; level-- {
-		if e, ok := m.prios[scopeKey{Level: level, ScopeID: scopeIDForLevel(ptr, level)}]; ok {
+		if e, ok := m.prios[scopeKey{Level: level, ScopeID: scopeIDForLevel(ptr, level)}]; ok && e.Priority > 0 {
 			return e.Priority
 		}
 	}

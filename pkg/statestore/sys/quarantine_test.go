@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -315,4 +316,81 @@ func TestQuarantineFilesSimFSCapAndOverCap(t *testing.T) {
 	require.NotContains(t, names, "quarantine/coldqueue-2-200/qblk-000001.dat")
 	require.Contains(t, names, "quarantine/coldqueue-1-100/qblk-000001.dat")
 	require.Contains(t, names, "quarantine/coldqueue-1-100/qblk-000002.dat")
+}
+
+func TestCompareQuarantineEntriesNewestFirst(t *testing.T) {
+	entries := []string{
+		"coldidx-99-1699999999",
+		"coldidx-100-1700000000",
+		"coldidx-100-1700000000-1",
+		"coldidx-100-1700000000-2",
+		"coldidx-101-1700000500",
+		"coldidx-101-1700000500-1",
+	}
+	slices.SortFunc(entries, sys.CompareQuarantineEntriesNewestFirst)
+	require.Equal(t, []string{
+		"coldidx-101-1700000500-1",
+		"coldidx-101-1700000500",
+		"coldidx-100-1700000000-2",
+		"coldidx-100-1700000000-1",
+		"coldidx-100-1700000000",
+		"coldidx-99-1699999999",
+	}, entries)
+}
+
+type failRemoveFS struct {
+	*fakeSizeFS
+	failRemove map[string]error
+	attempts   map[string]int
+}
+
+func (f *failRemoveFS) Remove(name string) error {
+	f.attempts[name]++
+	if err, ok := f.failRemove[name]; ok {
+		return err
+	}
+	return f.fakeSizeFS.Remove(name)
+}
+
+func TestQuarantineEvictionSkipsFailedRemoveWithoutSpinning(t *testing.T) {
+	logs := captureLogs(t)
+	simFS := sim.NewSimFS(sim.NewRand(19))
+	now := time.Unix(1_700_000_900, 0)
+
+	for _, n := range []string{
+		"quarantine/coldqueue-1-100/old1.dat",
+		"quarantine/coldqueue-2-200/old2.dat",
+		"new.dat",
+	} {
+		writeFile(t, simFS, n, []byte("x"))
+	}
+
+	fs := &failRemoveFS{
+		fakeSizeFS: &fakeSizeFS{
+			SimFS: simFS,
+			sizes: map[string]int64{
+				"new.dat":                                        sys.QuarantineMaxBytes / 2,
+				"quarantine/coldqueue-3-1700000900/new.dat":      sys.QuarantineMaxBytes / 2,
+				"quarantine/coldqueue-2-200/old2.dat":            sys.QuarantineMaxBytes/2 + 100,
+				"quarantine/coldqueue-1-100/old1.dat":            sys.QuarantineMaxBytes/2 + 100,
+			},
+		},
+		failRemove: map[string]error{
+			"quarantine/coldqueue-2-200/old2.dat": os.ErrPermission,
+		},
+		attempts: make(map[string]int),
+	}
+
+	// Eviction of old2.dat fails with EACCES: QuarantineFiles MUST log a warning,
+	// skip old2.dat without spinning, and still evict old1.dat cleanly!
+	require.NoError(t, sys.QuarantineFiles(fs, []string{"new.dat"}, "coldqueue", 3, now, slog.LevelInfo))
+	require.Equal(t, 1, fs.attempts["quarantine/coldqueue-2-200/old2.dat"])
+	require.Equal(t, 1, fs.attempts["quarantine/coldqueue-1-100/old1.dat"])
+
+	names, err := simFS.List()
+	require.NoError(t, err)
+	require.Contains(t, names, "quarantine/coldqueue-3-1700000900/new.dat")
+	require.Contains(t, names, "quarantine/coldqueue-2-200/old2.dat")
+	require.NotContains(t, names, "quarantine/coldqueue-1-100/old1.dat")
+	require.GreaterOrEqual(t, logs.count(), 2)
 }

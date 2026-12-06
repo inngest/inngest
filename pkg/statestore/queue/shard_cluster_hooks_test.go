@@ -531,9 +531,12 @@ func TestQueueShard_StartupQuarantine(t *testing.T) {
 		if _, err := sh1.FlushAndCheckpoint(ctx); err != nil {
 			t.Fatalf("FlushAndCheckpoint: %v", err)
 		}
-		// Simulate crash right after WriteInstallMarker BEFORE Quarantine ran!
+		// Simulate crash right after WriteInstallMarker + WriteQuarantineMarker BEFORE Quarantine ran!
 		if err := c1.WriteInstallMarker(); err != nil {
 			t.Fatalf("WriteInstallMarker: %v", err)
+		}
+		if err := c1.WriteQuarantineMarker(); err != nil {
+			t.Fatalf("WriteQuarantineMarker: %v", err)
 		}
 		_ = sh1.Close()
 		_ = w1.Close()

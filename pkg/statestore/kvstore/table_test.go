@@ -2595,3 +2595,99 @@ func TestReplicatedBatchOverlayCostAndAdmission(t *testing.T) {
 		}
 	})
 }
+
+func TestSubMillisecondTTLClampsToOneMS(t *testing.T) {
+	clk := newFakeClock(1_000_000)
+	tbl, _, _ := newTestTable(t, clk)
+
+	for _, tc := range []struct {
+		name string
+		ttl  time.Duration
+	}{
+		{name: "1ns", ttl: time.Nanosecond},
+		{name: "500us", ttl: 500 * time.Microsecond},
+		{name: "999us", ttl: 999 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := valueKey(t, 1, "subms_"+tc.name)
+			nowMS := clk.NowMS()
+			meta := mustSet(t, tbl, SetReq{
+				Key:   k,
+				Value: []byte("ephemeral"),
+				TTL:   tc.ttl,
+			})
+			if meta.ExpiresAtMS != nowMS+1 {
+				t.Fatalf("Set(TTL=%v) ExpiresAtMS = %d, want %d (must never be permanent 0)", tc.ttl, meta.ExpiresAtMS, nowMS+1)
+			}
+
+			// Key is readable before 1ms has elapsed.
+			gotMeta, gotVal := mustGet(t, tbl, k)
+			if gotMeta.ExpiresAtMS != nowMS+1 || string(gotVal) != "ephemeral" {
+				t.Fatalf("Get before expiry = (%+v, %q), want exp=%d val=%q", gotMeta, gotVal, nowMS+1, "ephemeral")
+			}
+
+			// Advancing by 1ms expires the key; it must never persist permanently.
+			clk.advance(time.Millisecond)
+			wantNotFound(t, tbl, k)
+		})
+	}
+
+	// Non-positive TTLs remain permanent (ExpiresAtMS == 0).
+	for _, ttl := range []time.Duration{0, -500 * time.Microsecond} {
+		k := valueKey(t, 2, fmt.Sprintf("perm_%d", ttl))
+		meta := mustSet(t, tbl, SetReq{
+			Key:   k,
+			Value: []byte("permanent"),
+			TTL:   ttl,
+		})
+		if meta.ExpiresAtMS != 0 {
+			t.Fatalf("Set(TTL=%v) ExpiresAtMS = %d, want 0", ttl, meta.ExpiresAtMS)
+		}
+	}
+
+	// List Push and Remove also clamp sub-millisecond TTLs to 1ms.
+	lk := listKey(t, 3, "subms_list")
+	nowMS := clk.NowMS()
+	if !mustPush(t, tbl, PushReq{
+		Key:  lk,
+		Item: Item{ID: "i1", Value: []byte("a")},
+		TTL:  500 * time.Microsecond,
+	}) {
+		t.Fatalf("Push(i1) returned false")
+	}
+	st, err := tbl.Stat(bg, lk)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if st.ExpiresAtMS != nowMS+1 {
+		t.Fatalf("Push(TTL=500us) ExpiresAtMS = %d, want %d", st.ExpiresAtMS, nowMS+1)
+	}
+	if !mustPush(t, tbl, PushReq{
+		Key:  lk,
+		Item: Item{ID: "i2", Value: []byte("b")},
+		TTL:  time.Second,
+	}) {
+		t.Fatalf("Push(i2) returned false")
+	}
+	nowMS = clk.NowMS()
+	mustRemove(t, tbl, RemoveReq{
+		Key: lk,
+		IDs: []string{"i1"},
+		TTL: 500 * time.Microsecond,
+	})
+	st, err = tbl.Stat(bg, lk)
+	if err != nil {
+		t.Fatalf("Stat after Remove: %v", err)
+	}
+	if st.ExpiresAtMS != nowMS+1 {
+		t.Fatalf("Remove(TTL=500us) ExpiresAtMS = %d, want %d", st.ExpiresAtMS, nowMS+1)
+	}
+	clk.advance(time.Millisecond)
+	st, err = tbl.Stat(bg, lk)
+	if err != nil {
+		t.Fatalf("Stat after expiry: %v", err)
+	}
+	if st.Count != 0 {
+		t.Fatalf("list still live after 1ms expiry: %+v", st)
+	}
+}

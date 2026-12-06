@@ -30,6 +30,8 @@ type ckptScopePriority struct {
 type ckptPausedScope struct {
 	Level   uint8
 	ScopeID [16]byte
+	Paused  bool
+	Version uint64
 }
 
 // scopeControl stores replicated hierarchical dispatch priorities and paused
@@ -37,13 +39,15 @@ type ckptPausedScope struct {
 //
 // scopeControl.mu is a strict leaf RWMutex (never acquires any other lock).
 type scopeControl struct {
-	mu         sync.RWMutex
-	hasAnyPrio atomic.Bool
-	hasPaused  atomic.Bool
+	mu           sync.RWMutex
+	hasAnyPrio   atomic.Bool
+	hasPaused    atomic.Bool
+	hasPauseVers atomic.Bool
 
 	scopePrios map[scopeKey]scopePriorityEntry
 	ptrPrios   map[PointerKey]scopePriorityEntry
 	paused     map[scopeKey]struct{}
+	pauseVers  map[scopeKey]uint64
 }
 
 func newScopeControl() *scopeControl {
@@ -51,6 +55,7 @@ func newScopeControl() *scopeControl {
 		scopePrios: make(map[scopeKey]scopePriorityEntry),
 		ptrPrios:   make(map[PointerKey]scopePriorityEntry),
 		paused:     make(map[scopeKey]struct{}),
+		pauseVers:  make(map[scopeKey]uint64),
 	}
 }
 
@@ -129,14 +134,47 @@ func pointerMatchesScopePath(ptr PointerKey, scope ScopePath, level uint8) bool 
 func priorityUpdateDecision(cur scopePriorityEntry, exists bool, priority uint16, version uint64, explicit bool) (apply bool, del bool, next scopePriorityEntry) {
 	if priority == 0 {
 		if !exists {
+			if explicit && version > 0 {
+				return true, false, scopePriorityEntry{
+					Priority: 0,
+					Version:  version,
+					Explicit: true,
+				}
+			}
 			return false, false, scopePriorityEntry{}
 		}
-		if explicit || !cur.Explicit || version > cur.Version {
+		if explicit {
+			if version > 0 {
+				if version < cur.Version {
+					return false, false, scopePriorityEntry{}
+				}
+				next = scopePriorityEntry{
+					Priority: 0,
+					Version:  version,
+					Explicit: true,
+				}
+				if cur == next {
+					return false, false, scopePriorityEntry{}
+				}
+				return true, false, next
+			}
+			// Unversioned explicit clear (version == 0) deletes unconditionally.
+			return true, true, scopePriorityEntry{}
+		}
+		// Non-explicit clear: never drop a cleared explicit tombstone or
+		// supersede a higher-version entry.
+		if cur.Priority == 0 {
+			return false, false, scopePriorityEntry{}
+		}
+		if (!cur.Explicit && (version == 0 || version >= cur.Version)) || (cur.Explicit && version > cur.Version) {
 			return true, true, scopePriorityEntry{}
 		}
 		return false, false, scopePriorityEntry{}
 	}
 	if explicit {
+		if exists && version != 0 && version < cur.Version {
+			return false, false, scopePriorityEntry{}
+		}
 		next = scopePriorityEntry{
 			Priority: priority,
 			Version:  version,
@@ -148,7 +186,8 @@ func priorityUpdateDecision(cur scopePriorityEntry, exists bool, priority uint16
 		return true, false, next
 	}
 	// Non-explicit hint:
-	// - Against an explicit entry, requires strictly higher version.
+	// - Against an explicit entry (including a cleared explicit version tombstone),
+	//   requires strictly higher version.
 	// - Against a non-explicit entry, reject stale versions (version < cur.Version)
 	//   and deduplicate identical (version == cur.Version && cur.Priority == priority).
 	if exists && cur.Explicit && version <= cur.Version {
@@ -174,7 +213,7 @@ func (sc *scopeControl) NeedsPriorityMutation(level uint8, scopeID [16]byte, ptr
 		return false
 	}
 	if !sc.hasAnyPrio.Load() {
-		return priority > 0
+		return priority > 0 || (explicit && version > 0)
 	}
 	sc.mu.RLock()
 	var cur scopePriorityEntry
@@ -267,15 +306,24 @@ func (sc *scopeControl) ResolvePriority(ptr PointerKey) uint16 {
 	return DefaultScopePriority
 }
 
-// Pause marks (level, scopeID) paused. Returns true if it transitioned from
-// unpaused to paused.
-func (sc *scopeControl) Pause(level uint8, scopeID [16]byte) bool {
+// Pause marks (level, scopeID) paused. When version > 0, stale updates with
+// version < current version are ignored (LWW); version == 0 applies
+// unconditionally. Returns true if it transitioned from unpaused to paused.
+func (sc *scopeControl) Pause(level uint8, scopeID [16]byte, version uint64) bool {
 	var zeroScope [16]byte
 	if !isValidScopeLevel(level) || scopeID == zeroScope {
 		return false
 	}
 	k := scopeKey{Level: level, ScopeID: scopeID}
 	sc.mu.Lock()
+	if version > 0 {
+		if curVer := sc.pauseVers[k]; version < curVer {
+			sc.mu.Unlock()
+			return false
+		}
+		sc.pauseVers[k] = version
+		sc.hasPauseVers.Store(true)
+	}
 	if _, exists := sc.paused[k]; exists {
 		sc.mu.Unlock()
 		return false
@@ -286,15 +334,25 @@ func (sc *scopeControl) Pause(level uint8, scopeID [16]byte) bool {
 	return true
 }
 
-// Unpause clears the paused flag for (level, scopeID). Returns true if it
-// transitioned from paused to unpaused.
-func (sc *scopeControl) Unpause(level uint8, scopeID [16]byte) bool {
+// Unpause clears the paused flag for (level, scopeID). When version > 0, stale
+// updates with version < current version are ignored (LWW); version == 0
+// applies unconditionally. Returns true if it transitioned from paused to
+// unpaused.
+func (sc *scopeControl) Unpause(level uint8, scopeID [16]byte, version uint64) bool {
 	var zeroScope [16]byte
 	if !isValidScopeLevel(level) || scopeID == zeroScope {
 		return false
 	}
 	k := scopeKey{Level: level, ScopeID: scopeID}
 	sc.mu.Lock()
+	if version > 0 {
+		if curVer := sc.pauseVers[k]; version < curVer {
+			sc.mu.Unlock()
+			return false
+		}
+		sc.pauseVers[k] = version
+		sc.hasPauseVers.Store(true)
+	}
 	if _, exists := sc.paused[k]; !exists {
 		sc.mu.Unlock()
 		return false
@@ -354,7 +412,7 @@ func (sc *scopeControl) IsPointerPaused(ptr PointerKey) bool {
 
 // Snapshot returns deterministic copies of priorities and paused scopes for 0x13 checkpoints.
 func (sc *scopeControl) Snapshot() ([]ckptScopePriority, []ckptPausedScope) {
-	if !sc.hasAnyPrio.Load() && !sc.hasPaused.Load() {
+	if !sc.hasAnyPrio.Load() && !sc.hasPaused.Load() && !sc.hasPauseVers.Load() {
 		return nil, nil
 	}
 	sc.mu.RLock()
@@ -381,12 +439,25 @@ func (sc *scopeControl) Snapshot() ([]ckptScopePriority, []ckptPausedScope) {
 		}
 	}
 	var paused []ckptPausedScope
-	if len(sc.paused) > 0 {
-		paused = make([]ckptPausedScope, 0, len(sc.paused))
+	if len(sc.paused) > 0 || len(sc.pauseVers) > 0 {
+		paused = make([]ckptPausedScope, 0, len(sc.paused)+len(sc.pauseVers))
 		for k := range sc.paused {
 			paused = append(paused, ckptPausedScope{
 				Level:   k.Level,
 				ScopeID: k.ScopeID,
+				Paused:  true,
+				Version: sc.pauseVers[k],
+			})
+		}
+		for k, ver := range sc.pauseVers {
+			if _, isPaused := sc.paused[k]; isPaused || ver == 0 {
+				continue
+			}
+			paused = append(paused, ckptPausedScope{
+				Level:   k.Level,
+				ScopeID: k.ScopeID,
+				Paused:  false,
+				Version: ver,
 			})
 		}
 	}
@@ -419,9 +490,10 @@ func (sc *scopeControl) Restore(prios []ckptScopePriority, paused []ckptPausedSc
 	clear(sc.scopePrios)
 	clear(sc.ptrPrios)
 	clear(sc.paused)
+	clear(sc.pauseVers)
 	var zeroScope [16]byte
 	for _, p := range prios {
-		if !isValidPriorityLevel(p.Level) || p.Priority == 0 || (p.Level != ScopeLevelPointer && p.ScopeID == zeroScope) {
+		if !isValidPriorityLevel(p.Level) || (p.Priority == 0 && (!p.Explicit || p.Version == 0)) || (p.Level != ScopeLevelPointer && p.ScopeID == zeroScope) {
 			continue
 		}
 		ent := scopePriorityEntry{
@@ -439,10 +511,17 @@ func (sc *scopeControl) Restore(prios []ckptScopePriority, paused []ckptPausedSc
 		if !isValidScopeLevel(ps.Level) || ps.ScopeID == zeroScope {
 			continue
 		}
-		sc.paused[scopeKey{Level: ps.Level, ScopeID: ps.ScopeID}] = struct{}{}
+		k := scopeKey{Level: ps.Level, ScopeID: ps.ScopeID}
+		if ps.Paused {
+			sc.paused[k] = struct{}{}
+		}
+		if ps.Version > 0 {
+			sc.pauseVers[k] = ps.Version
+		}
 	}
 	sc.hasAnyPrio.Store(len(sc.scopePrios) > 0 || len(sc.ptrPrios) > 0)
 	sc.hasPaused.Store(len(sc.paused) > 0)
+	sc.hasPauseVers.Store(len(sc.pauseVers) > 0)
 	sc.mu.Unlock()
 }
 
@@ -452,7 +531,9 @@ func (sc *scopeControl) Clear() {
 	clear(sc.scopePrios)
 	clear(sc.ptrPrios)
 	clear(sc.paused)
+	clear(sc.pauseVers)
 	sc.hasAnyPrio.Store(false)
 	sc.hasPaused.Store(false)
+	sc.hasPauseVers.Store(false)
 	sc.mu.Unlock()
 }

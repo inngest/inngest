@@ -199,24 +199,20 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 	r.nonEmpty.Store(true)
 }
 
-// Snapshot prunes expired minute buckets against replicated maxSeenSec and
-// returns a deterministic copy of all still-live entries plus maxSeenSec for
-// 0x13 checkpointing. Never reads a wall clock.
+// Snapshot returns a deterministic, lossless copy of all entries currently in
+// the ring plus maxSeenSec for 0x13 checkpointing. Never reads a wall clock
+// and never mutates the ring so restored replicas preserve exact capacity and
+// bucket eviction behavior.
 func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
 	r.mu.Lock()
 	cutoff := r.maxSeenSec
-	if r.nonEmpty.Load() {
-		r.pruneLocked(cutoff)
-	}
 	if len(r.itemExp) == 0 {
 		r.mu.Unlock()
 		return nil, cutoff
 	}
 	out := make([]seenRingEntry, 0, len(r.itemExp))
 	for id, exp := range r.itemExp {
-		if exp > cutoff {
-			out = append(out, seenRingEntry{ItemIDHash: id, ExpSec: exp})
-		}
+		out = append(out, seenRingEntry{ItemIDHash: id, ExpSec: exp})
 	}
 	r.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {

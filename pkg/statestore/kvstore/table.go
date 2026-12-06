@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
@@ -179,8 +180,22 @@ func expired(expiresAtMS, nowMS int64) bool {
 	return expiresAtMS != 0 && nowMS >= expiresAtMS
 }
 
-// expiryAt returns the expiry of a write at nowMS.  a TTL under one
-// millisecond is no expiry.
+// ttlMilliseconds converts a duration TTL into whole milliseconds. A positive
+// sub-millisecond TTL is clamped to 1 ms so short-lived entries never silently
+// become permanent.
+func ttlMilliseconds(ttl time.Duration) int64 {
+	if ttl <= 0 {
+		return 0
+	}
+	ms := ttl.Milliseconds()
+	if ms == 0 {
+		return 1
+	}
+	return ms
+}
+
+// expiryAt returns the expiry of a write at nowMS.  a non-positive TTL means
+// no expiry.
 func expiryAt(nowMS, ttlMS int64) int64 {
 	if ttlMS <= 0 {
 		return 0
@@ -381,7 +396,7 @@ func (t *Table) Set(ctx context.Context, req SetReq) (Meta, error) {
 	if req.ExpiresAtMS < 0 {
 		return Meta{}, fmt.Errorf("statestore/kvstore: negative ExpiresAtMS %d: %w", req.ExpiresAtMS, statestore.ErrInvalidArg)
 	}
-	ttlMS := req.TTL.Milliseconds()
+	ttlMS := ttlMilliseconds(req.TTL)
 	st := t.stripeOf(k)
 	var known uint64
 	for {

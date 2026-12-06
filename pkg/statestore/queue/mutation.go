@@ -72,6 +72,7 @@ type Mutation struct {
 	ScopeID                 [16]byte
 	Priority                uint16
 	PriorityVersion         uint64
+	PauseVersion            uint64
 	Explicit                bool
 	MutateDelete            bool
 	MutateHasAtMS           bool

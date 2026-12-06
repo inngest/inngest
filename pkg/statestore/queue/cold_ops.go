@@ -136,11 +136,15 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(Pointe
 			case coldOpDropPtr:
 				if _, err := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn); err == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+				} else {
+					t.recordColdFatalErr(err)
 				}
 			case coldOpDropGroupTS:
 				_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS)
 				if err == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+				} else {
+					t.recordColdFatalErr(err)
 				}
 				if itemsDropped > 0 {
 					if ptr, ok := t.ptrReg.Lookup(op.ptrHash); ok {
@@ -229,6 +233,9 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 	if t.closed.Load() {
 		return 0, ErrClosed
 	}
+	if floor := t.lastAppliedNowMS.Load(); floor > nowMS {
+		nowMS = floor
+	}
 	horizonMS := nowMS + L0ImmediateHorizonMS
 	due := t.l0.CollectDueL0(horizonMS)
 	if len(due) > 0 {
@@ -300,9 +307,10 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		}
 		t.cmu.Unlock()
 		t.queuePendingIdxDeletesLocked(promotedDelKeys)
-		t.coldGateMu.Unlock()
 		t.emitEvents(coldEvents)
+		t.coldGateMu.Unlock()
 		if err != nil {
+			t.recordColdFatalErr(err)
 			return promoted, err
 		}
 	}
@@ -367,8 +375,8 @@ func (t *Table) insertPromotedL0Entry(ent l0Entry) bool {
 		t.updatePointerReadinessLocked(ps, &events)
 		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
-		t.cmu.Unlock()
 		t.emitEvents(events)
+		t.cmu.Unlock()
 		return false
 	}
 
@@ -389,8 +397,8 @@ func (t *Table) insertPromotedL0Entry(ent l0Entry) bool {
 
 	t.updatePointerReadinessLocked(ps, &events)
 	st.mu.Unlock()
-	t.cmu.Unlock()
 	t.emitEvents(events)
+	t.cmu.Unlock()
 	return true
 }
 
@@ -722,6 +730,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			if len(p.prioItems) > 0 {
 				hints, err := t.cold.AppendFIFO(t.vshard, p.ptrHash, coldqueue.LanePriority, p.parked, p.prioItems)
 				if err != nil {
+					t.recordColdFatalErr(err)
 					freeAllPlanHandles()
 					for pj := 0; pj < pi; pj++ {
 						_ = commitWrittenColdPlan(&plans[pj], true)
@@ -735,6 +744,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			if len(p.normItems) > 0 {
 				hints, err := t.cold.AppendFIFO(t.vshard, p.ptrHash, coldqueue.LaneNormal, p.parked, p.normItems)
 				if err != nil {
+					t.recordColdFatalErr(err)
 					freeAllPlanHandles()
 					for pj := 0; pj <= pi; pj++ {
 						_ = commitWrittenColdPlan(&plans[pj], true)

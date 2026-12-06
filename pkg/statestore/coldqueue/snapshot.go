@@ -32,6 +32,12 @@ func (s *ODirectFIFOWheelStore) HasInstallMarker() bool {
 	return s.fileExists(InstallMarkerFile)
 }
 
+// HasQuarantineMarker reports whether coldqueue.quarantine.inprogress currently
+// exists in the store's FileStore.
+func (s *ODirectFIFOWheelStore) HasQuarantineMarker() bool {
+	return s.fileExists(QuarantineMarkerFile)
+}
+
 // HasBlockFiles reports whether any qblk-*.dat block file currently exists in
 // the store's FileStore.
 func (s *ODirectFIFOWheelStore) HasBlockFiles() (bool, error) {
@@ -51,6 +57,21 @@ func (s *ODirectFIFOWheelStore) HasBlockFiles() (bool, error) {
 // SyncDir) and marks NeedsCatchup() == true so any crash before
 // ResetFromSnapshot finishes is detected on reopen.
 func (s *ODirectFIFOWheelStore) WriteInstallMarker() error {
+	return s.writeMarker(InstallMarkerFile, "install")
+}
+
+// WriteQuarantineMarker durably writes coldqueue.quarantine.inprogress
+// (Fdatasync + SyncDir) and marks NeedsCatchup() == true so a crash between
+// quarantining cold blocks and quarantining ColdIndex unconditionally finishes
+// quarantine on reopen without false-quarantining mid-snapshot installs.
+func (s *ODirectFIFOWheelStore) WriteQuarantineMarker() error {
+	return s.writeMarker(QuarantineMarkerFile, "quarantine")
+}
+
+// RemoveQuarantineMarker durably removes coldqueue.quarantine.inprogress (with
+// SyncDir) while leaving NeedsCatchup() and coldqueue.install.inprogress
+// intact.
+func (s *ODirectFIFOWheelStore) RemoveQuarantineMarker() error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -59,7 +80,39 @@ func (s *ODirectFIFOWheelStore) WriteInstallMarker() error {
 	s.beginOffLockIOLocked()
 	s.mu.Unlock()
 
-	err := s.writeInstallMarkerFile()
+	rmErr := removeFileIgnoreNotExist(s.fs, QuarantineMarkerFile)
+	var syncErr error
+	if rmErr == nil {
+		syncErr = s.io.SyncDir(s.fs)
+	}
+
+	s.mu.Lock()
+	s.endOffLockIOLocked()
+	closed := s.closed
+	s.mu.Unlock()
+
+	if rmErr != nil {
+		return fmt.Errorf("coldqueue: remove quarantine marker: %w", rmErr)
+	}
+	if syncErr != nil {
+		return fmt.Errorf("coldqueue: syncdir after removing quarantine marker: %w", syncErr)
+	}
+	if closed {
+		return ErrStoreClosed
+	}
+	return nil
+}
+
+func (s *ODirectFIFOWheelStore) writeMarker(fileName, kind string) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrStoreClosed
+	}
+	s.beginOffLockIOLocked()
+	s.mu.Unlock()
+
+	err := s.writeMarkerFile(fileName, kind)
 
 	s.mu.Lock()
 	s.endOffLockIOLocked()
@@ -76,25 +129,25 @@ func (s *ODirectFIFOWheelStore) WriteInstallMarker() error {
 	return nil
 }
 
-func (s *ODirectFIFOWheelStore) writeInstallMarkerFile() error {
-	f, err := s.fs.Open(InstallMarkerFile)
+func (s *ODirectFIFOWheelStore) writeMarkerFile(fileName, kind string) error {
+	f, err := s.fs.Open(fileName)
 	if err != nil {
-		return fmt.Errorf("coldqueue: open install marker: %w", err)
+		return fmt.Errorf("coldqueue: open %s marker: %w", kind, err)
 	}
 	page := encodeInstallMarkerPage()
 	if err := s.pwriteFull(f, page[:], 0); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("coldqueue: write install marker: %w", err)
+		return fmt.Errorf("coldqueue: write %s marker: %w", kind, err)
 	}
 	if err := s.io.Fdatasync(f); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("coldqueue: fdatasync install marker: %w", err)
+		return fmt.Errorf("coldqueue: fdatasync %s marker: %w", kind, err)
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("coldqueue: close install marker: %w", err)
+		return fmt.Errorf("coldqueue: close %s marker: %w", kind, err)
 	}
 	if err := s.io.SyncDir(s.fs); err != nil {
-		return fmt.Errorf("coldqueue: syncdir install marker: %w", err)
+		return fmt.Errorf("coldqueue: syncdir %s marker: %w", kind, err)
 	}
 	return nil
 }

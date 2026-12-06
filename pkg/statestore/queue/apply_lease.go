@@ -263,11 +263,14 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	}
 	t.inProgCount.Add(1)
 
-	// Keep nextLeaseToken >= observed LeaseToken for post-recovery monotonicity.
-	for {
-		cur := t.nextLeaseToken.Load()
-		if m.LeaseToken <= cur || t.nextLeaseToken.CompareAndSwap(cur, m.LeaseToken) {
-			break
+	// Keep nextLeaseToken >= observed LeaseToken for post-recovery monotonicity
+	// within this shard's 44-bit sequence space (preserving the top-20-bit prefix).
+	if (m.LeaseToken & LeaseTokenShardMask) == t.leaseTokenPrefix {
+		for {
+			cur := t.nextLeaseToken.Load()
+			if m.LeaseToken <= cur || t.nextLeaseToken.CompareAndSwap(cur, m.LeaseToken) {
+				break
+			}
 		}
 	}
 

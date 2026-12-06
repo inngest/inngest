@@ -351,9 +351,13 @@ type SetScopePriorityReq struct {
 }
 
 // PauseScopeReq pauses or unpauses readiness dispatch for a scope (ScopeLevelL1..ScopeLevelL4).
+// When Version > 0, last-writer-wins (LWW) ignores stale updates whose Version
+// is strictly below the latest version applied on (Level, ScopeID); Version == 0
+// applies unconditionally for backward compatibility.
 type PauseScopeReq struct {
 	Level   uint8
 	ScopeID [16]byte
+	Version uint64
 }
 
 // ItemLocation identifies which storage tier currently contains a live StoredItem.
@@ -391,10 +395,13 @@ type StoredItem struct {
 
 // PeekPointerReq requests a non-destructive sorted slice of queued items for Pointer.
 type PeekPointerReq struct {
-	Pointer  PointerKey
-	FromMS   int64
-	UntilMS  int64
-	MaxItems int
+	Pointer         PointerKey
+	FromMS          int64
+	UntilMS         int64
+	MaxItems        int
+	HasAfterCursor  bool
+	AfterAtMS       int64
+	AfterItemIDHash ItemKey
 }
 
 // PeekPointerResp is returned by paginated PeekPointer RPCs. When Truncated is

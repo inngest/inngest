@@ -44,6 +44,12 @@ func NewLocalLog() *LocalLog {
 	}
 }
 
+func (l *LocalLog) isStageOnly() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.AutoCommit
+}
+
 // BindTable attaches t so LocalLog.Finish can auto-promote commits.
 func (l *LocalLog) BindTable(t *Table) {
 	l.mu.Lock()

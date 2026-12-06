@@ -68,7 +68,7 @@ func QuarantineFile(fs FileStore, name string, lsn uint64, now time.Time, level 
 		sz := fileSize(q, n)
 		if total+sz > QuarantineMaxBytes {
 			if err := q.Remove(n); err != nil {
-				return err
+				slog.Warn("statestore: failed to prune quarantine entry", append(attrs, "entry", n, "err", err)...)
 			}
 			continue
 		}
@@ -152,14 +152,14 @@ func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, 
 		for _, de := range dirEntries {
 			entryNames = append(entryNames, de.Name())
 		}
-		slices.SortFunc(entryNames, compareQuarantineEntriesNewestFirst)
+		slices.SortFunc(entryNames, CompareQuarantineEntriesNewestFirst)
 		var total int64
 		for _, name := range entryNames {
 			full := filepath.Join(quarRoot, name)
 			sz := osEntrySize(full)
 			if total+sz > QuarantineMaxBytes {
 				if err := os.RemoveAll(full); err != nil {
-					return err
+					slog.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", name, "err", err)...)
 				}
 				continue
 			}
@@ -234,14 +234,14 @@ func QuarantineFiles(fs FileStore, names []string, baseName string, lsn uint64, 
 		entries = append(entries, qe)
 	}
 	slices.SortFunc(entries, func(a, b *quarEntry) int {
-		return compareQuarantineEntriesNewestFirst(a.name, b.name)
+		return CompareQuarantineEntriesNewestFirst(a.name, b.name)
 	})
 	var total int64
 	for _, qe := range entries {
 		if total+qe.size > QuarantineMaxBytes {
 			for _, f := range qe.files {
 				if err := fs.Remove(f); err != nil {
-					return err
+					slog.Warn("statestore: failed to prune quarantine entry", append(logAttrs, "entry", qe.name, "file", f, "err", err)...)
 				}
 			}
 			continue
@@ -280,7 +280,10 @@ func osEntrySize(path string) int64 {
 	return total
 }
 
-func compareQuarantineEntriesNewestFirst(a, b string) int {
+// CompareQuarantineEntriesNewestFirst orders quarantine entry names formatted
+// as "<base>-<lsn>-<unix>" or "<base>-<lsn>-<unix>-<suffix>" from newest to
+// oldest (highest timestamp first, then highest collision suffix first).
+func CompareQuarantineEntriesNewestFirst(a, b string) int {
 	aTS, aSuffix := quarantineEntryTimestamp(a)
 	bTS, bSuffix := quarantineEntryTimestamp(b)
 	if c := cmp.Compare(bTS, aTS); c != 0 {

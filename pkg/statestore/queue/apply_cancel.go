@@ -546,7 +546,7 @@ func (t *Table) applySetScopePriorityLocked(m *Mutation) {
 }
 
 func (t *Table) applyPauseScopeLocked(m *Mutation) {
-	if !t.scopeCtrl.Pause(m.ScopeLevel, m.ScopeID) {
+	if !t.scopeCtrl.Pause(m.ScopeLevel, m.ScopeID, m.PauseVersion) {
 		return
 	}
 	var events []ReadyEvent
@@ -577,7 +577,7 @@ func (t *Table) applyPauseScopeLocked(m *Mutation) {
 }
 
 func (t *Table) applyUnpauseScopeLocked(m *Mutation) {
-	if !t.scopeCtrl.Unpause(m.ScopeLevel, m.ScopeID) {
+	if !t.scopeCtrl.Unpause(m.ScopeLevel, m.ScopeID, m.PauseVersion) {
 		return
 	}
 	var events []ReadyEvent

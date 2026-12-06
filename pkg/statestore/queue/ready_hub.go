@@ -163,8 +163,11 @@ type ptrCandidate struct {
 }
 
 type readyWaiter struct {
-	ch   chan struct{}
-	done bool
+	ch     chan struct{}
+	done   bool
+	linked bool
+	prev   *readyWaiter
+	next   *readyWaiter
 }
 
 // ReadyHub maintains push-based pointer readiness, Table-driven provisional
@@ -191,7 +194,9 @@ type ReadyHub struct {
 	groups          map[[16]byte]*l4ReadyGroup
 	scopeHeap       l4ScopeHeap
 	selectableCount int
-	waiters         []*readyWaiter
+	waitHead        *readyWaiter
+	waitTail        *readyWaiter
+	waitCount       int
 
 	// Reusable scratch buffers for zero-alloc SelectNext (guarded by mu).
 	selectPoppedGroups []*l4ReadyGroup
@@ -836,13 +841,7 @@ func (h *ReadyHub) SelectSeq() uint64 {
 func (h *ReadyHub) WaiterCount() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	n := 0
-	for _, w := range h.waiters {
-		if !w.done {
-			n++
-		}
-	}
-	return n
+	return h.waitCount
 }
 
 // SelectNext picks the next due ready pointer using the 25% earliest-due /
@@ -1008,11 +1007,43 @@ func (h *ReadyHub) WakeAll() {
 	h.mu.Unlock()
 }
 
+func (h *ReadyHub) enqueueWaiterLocked(w *readyWaiter) {
+	w.prev = h.waitTail
+	w.next = nil
+	w.linked = true
+	if h.waitTail != nil {
+		h.waitTail.next = w
+	} else {
+		h.waitHead = w
+	}
+	h.waitTail = w
+	h.waitCount++
+}
+
+func (h *ReadyHub) unlinkWaiterLocked(w *readyWaiter) {
+	if !w.linked {
+		return
+	}
+	if w.prev != nil {
+		w.prev.next = w.next
+	} else {
+		h.waitHead = w.next
+	}
+	if w.next != nil {
+		w.next.prev = w.prev
+	} else {
+		h.waitTail = w.prev
+	}
+	w.prev = nil
+	w.next = nil
+	w.linked = false
+	h.waitCount--
+}
+
 func (h *ReadyHub) wakeOneLocked() {
-	for len(h.waiters) > 0 {
-		w := h.waiters[0]
-		h.waiters[0] = nil
-		h.waiters = h.waiters[1:]
+	for h.waitHead != nil {
+		w := h.waitHead
+		h.unlinkWaiterLocked(w)
 		if !w.done {
 			w.done = true
 			close(w.ch)
@@ -1022,14 +1053,14 @@ func (h *ReadyHub) wakeOneLocked() {
 }
 
 func (h *ReadyHub) wakeAllLocked() {
-	for i, w := range h.waiters {
-		h.waiters[i] = nil
+	for h.waitHead != nil {
+		w := h.waitHead
+		h.unlinkWaiterLocked(w)
 		if !w.done {
 			w.done = true
 			close(w.ch)
 		}
 	}
-	h.waiters = h.waiters[:0]
 }
 
 // WaitForReady parks the caller in FIFO order until a pointer becomes ready
@@ -1043,6 +1074,13 @@ func (h *ReadyHub) WaitForReady(ctx context.Context, lookaheadMS, wakeAtMS int64
 // also returns ErrWaitAborted immediately if abortCh is closed (e.g. a shard
 // FenceCh). All timing uses the hub's sys.Clock exclusively.
 func (h *ReadyHub) WaitForReadyWithAbort(ctx context.Context, abortCh <-chan struct{}, lookaheadMS, wakeAtMS int64, timeout time.Duration) error {
+	return h.WaitForReadyWithAbortAt(ctx, abortCh, h.clock.NowMS(), lookaheadMS, wakeAtMS, timeout)
+}
+
+// WaitForReadyWithAbortAt behaves like WaitForReadyWithAbort but evaluates due
+// readiness and wakeAtMS offsets relative to caller-provided nowMS (e.g.
+// Table.EffectiveNowMS(clock.NowMS()) after failover with a lagging local clock).
+func (h *ReadyHub) WaitForReadyWithAbortAt(ctx context.Context, abortCh <-chan struct{}, nowMS, lookaheadMS, wakeAtMS int64, timeout time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1060,22 +1098,27 @@ func (h *ReadyHub) WaitForReadyWithAbort(ctx context.Context, abortCh <-chan str
 		h.mu.Unlock()
 		return ErrClosed
 	}
-	nowMS := h.clock.NowMS()
+	if cur := h.clock.NowMS(); cur > nowMS {
+		nowMS = cur
+	}
 	if !h.resyncing.Load() && len(h.scopeHeap) > 0 && h.scopeHeap[0].minAtMS <= nowMS+lookaheadMS {
 		h.mu.Unlock()
 		return nil
 	}
 	w := &readyWaiter{ch: make(chan struct{})}
-	h.waiters = append(h.waiters, w)
+	h.enqueueWaiterLocked(w)
 	h.mu.Unlock()
 
-	cleanup := func() {
+	cleanup := func(woken bool) {
 		h.mu.Lock()
+		wasPopped := !w.linked
 		w.done = true
-		// Compact dead waiters at the front to keep slice bounded.
-		for len(h.waiters) > 0 && h.waiters[0].done {
-			h.waiters[0] = nil
-			h.waiters = h.waiters[1:]
+		h.unlinkWaiterLocked(w)
+		// If WakeOne() popped this waiter right as it exited due to cancel,
+		// abort, or timeout without consuming the wake, pass the baton to the
+		// next parked waiter so a wake is never lost.
+		if !woken && wasPopped && !h.closed.Load() {
+			h.wakeOneLocked()
 		}
 		h.mu.Unlock()
 	}
@@ -1084,7 +1127,7 @@ func (h *ReadyHub) WaitForReadyWithAbort(ctx context.Context, abortCh <-chan str
 	// and called WakeAll concurrently cannot be missed.
 	select {
 	case <-abortCh:
-		cleanup()
+		cleanup(false)
 		return ErrWaitAborted
 	default:
 	}
@@ -1111,11 +1154,12 @@ func (h *ReadyHub) WaitForReadyWithAbort(ctx context.Context, abortCh <-chan str
 		})
 	}
 
+	woken := false
 	defer func() {
 		if clkTimer != nil {
 			clkTimer.Stop()
 		}
-		cleanup()
+		cleanup(woken)
 	}()
 
 	select {
@@ -1132,6 +1176,7 @@ func (h *ReadyHub) WaitForReadyWithAbort(ctx context.Context, abortCh <-chan str
 		if h.closed.Load() {
 			return ErrClosed
 		}
+		woken = true
 		return nil
 	case <-timerCh:
 		return ErrWaitTimeout
@@ -1152,5 +1197,4 @@ func (h *ReadyHub) Close() {
 		h.resyncDone = nil
 	}
 	h.wakeAllLocked()
-	h.waiters = nil
 }

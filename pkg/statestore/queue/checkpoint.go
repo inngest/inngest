@@ -266,11 +266,17 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		}
 	}
 
-	// Paused scopes
+	// Paused scopes (26 bytes/entry: level(1) + scopeID(16) + paused(1) + version(8))
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.PausedScopes)))
 	for _, ps := range s.PausedScopes {
 		dst = append(dst, ps.Level)
 		dst = append(dst, ps.ScopeID[:]...)
+		if ps.Paused {
+			dst = append(dst, 1)
+		} else {
+			dst = append(dst, 0)
+		}
+		dst = binary.LittleEndian.AppendUint64(dst, ps.Version)
 	}
 
 	return dst
@@ -781,11 +787,11 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		}
 	}
 
-	// Paused scopes (17 bytes/entry: level(1) + scopeID(16))
+	// Paused scopes (26 bytes/entry: level(1) + scopeID(16) + paused(1) + version(8))
 	if n, ok = readU32(); !ok {
 		return nil, errBadCheckpoint
 	}
-	if uint64(n)*17 > uint64(len(p)-off) {
+	if uint64(n)*26 > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
 	if n > 0 {
@@ -801,6 +807,16 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 				return nil, errBadCheckpoint
 			}
 			copy(s.PausedScopes[i].ScopeID[:], sb)
+			pb, ok := readBytes(1)
+			if !ok || pb[0] > 1 {
+				return nil, errBadCheckpoint
+			}
+			s.PausedScopes[i].Paused = pb[0] == 1
+			ver, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.PausedScopes[i].Version = ver
 		}
 	}
 

@@ -459,8 +459,11 @@ func confValueExpiry(t *testing.T, e confEnv) {
 		t.Fatalf("value %q", val)
 	}
 
-	// a TTL under one millisecond is no expiry.
-	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("x"), TTL: time.Microsecond}), m3.Version+1, 0, 1)
+	// a positive sub-millisecond TTL clamps to 1 ms instead of becoming permanent.
+	now = e.clk.ms.Load()
+	wantMeta(t, mustSet(t, e.s, SetReq{Key: k, Value: []byte("x"), TTL: time.Microsecond}), m3.Version+1, now+1, 1)
+	e.clk.advance(time.Millisecond)
+	wantNotFound(t, e.s, k)
 }
 
 func confAbsoluteExpiry(t *testing.T, e confEnv) {

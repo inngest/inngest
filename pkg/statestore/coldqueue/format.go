@@ -96,10 +96,11 @@ const (
 	NoPrevBlockID uint32 = 0xFFFFFFFF
 
 	// Block file and directory metadata filenames.
-	blockFilePrefix   = "qblk-"
-	blockFileSuffix   = ".dat"
-	InstallMarkerFile = "coldqueue.install.inprogress"
-	DirLockFile       = "coldqueue.lock"
+	blockFilePrefix      = "qblk-"
+	blockFileSuffix      = ".dat"
+	InstallMarkerFile    = "coldqueue.install.inprogress"
+	QuarantineMarkerFile = "coldqueue.quarantine.inprogress"
+	DirLockFile          = "coldqueue.lock"
 
 	// Wheel levels.
 	WheelLevelL0 uint8 = 0 // <= 60s overflow, 1s buckets

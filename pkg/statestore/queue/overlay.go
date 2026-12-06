@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -438,30 +439,61 @@ func (t *Table) Apply(lsn uint64) error {
 	return nil
 }
 
+// stageOnlyLog is an optional internal marker implemented by logs that may
+// intentionally return nil from Finish before committing (e.g. Shard StageOnly
+// or LocalLog AutoCommit=false in deterministic staging tests).
+type stageOnlyLog interface {
+	isStageOnly() bool
+}
+
+func wrapPostCommitApplyErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrArenaFull) && !errors.Is(err, ErrMutationOutcomeUnknown) {
+		return fmt.Errorf("%w: %w", ErrMutationOutcomeUnknown, err)
+	}
+	return err
+}
+
 // waitOverlayOutcome returns the authoritative applyOutcome for a caller's
-// overlayRec once lsn has committed. If lsn has not yet been committed (e.g.
-// LocalLog AutoCommit=false or Shard StageOnly=true), returns nil. If lsn has
-// committed but drainCommittedLocked is blocked by an apply error (e.g.
-// ErrArenaFull on an earlier or current record), returns &applyOutcome{err: drainErr}
-// so callers never mistake a blocked apply for silent success.
+// overlayRec once lsn has committed. Only explicit stage-only test logs may
+// observe a nil outcome before commit; in all normal / replicated paths, if
+// lsn was not committed or applied (or r.outcome was never populated), this
+// fails loudly with ErrMutationOutcomeUnknown instead of returning silent nil.
+// Post-commit ErrArenaFull is wrapped in ErrMutationOutcomeUnknown so callers
+// never treat a committed mutation as a clean pre-commit failure.
 func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 	if out := r.outcome.Load(); out != nil {
+		if wrapped := wrapPostCommitApplyErr(out.err); wrapped != out.err {
+			cp := *out
+			cp.err = wrapped
+			return &cp
+		}
 		return out
 	}
 	if t.committed.Load() < lsn {
-		return nil
+		if sol, ok := t.log.(stageOnlyLog); ok && sol.isStageOnly() {
+			return nil
+		}
+		return &applyOutcome{err: ErrMutationOutcomeUnknown}
 	}
 	t.cmu.Lock()
 	drainErr := t.drainCommittedLocked(min(lsn, t.committed.Load()))
 	t.unlockCommit()
 	t.tryDrainPendingColdOps()
 	if out := r.outcome.Load(); out != nil {
+		if wrapped := wrapPostCommitApplyErr(out.err); wrapped != out.err {
+			cp := *out
+			cp.err = wrapped
+			return &cp
+		}
 		return out
 	}
 	if drainErr != nil {
-		return &applyOutcome{err: drainErr}
+		return &applyOutcome{err: wrapPostCommitApplyErr(drainErr)}
 	}
-	return nil
+	return &applyOutcome{err: ErrMutationOutcomeUnknown}
 }
 
 // Commit raises the commit point to at least lsn and promotes all overlay
@@ -586,44 +618,61 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 			next := r.next
 			r.next = nil
 			muts, decErr := DecodeMutations(t.applyDecode[:0], r.payload)
-			if decErr == nil {
-				t.applyDecode = muts
-				out, applyErr := t.applyRecordLocked(r.lsn, muts, r.hasCaller, r)
-				clear(muts)
-				if applyErr != nil {
-					if r.hasCaller {
-						if out == nil {
-							out = &applyOutcome{err: applyErr}
-						} else if out.err == nil {
-							out.err = applyErr
-						}
-						r.outcome.Store(out)
-					}
-					errCopy := applyErr
-					t.lastApplyErr.Store(&errCopy)
-					// Re-attach r..last at the front of the overlay so a later
-					// Apply / AdvanceCommit retries them in exact LSN order.
-					r.next = next
-					t.qmu.Lock()
-					if t.overlayHead == nil {
-						t.overlayHead = r
-						t.overlayTail = last
-					} else {
-						last.next = t.overlayHead
-						t.overlayHead = r
-					}
-					t.qmu.Unlock()
-					return applyErr
+			if decErr != nil {
+				if r.hasCaller {
+					r.outcome.Store(&applyOutcome{err: decErr})
 				}
-				t.lastApplyErr.Store(nil)
+				errCopy := decErr
+				t.lastApplyErr.Store(&errCopy)
+				// Re-attach r..last at the front of the overlay so a corrupt
+				// replicated record is never silently skipped and appliedLSN
+				// never advances past it.
+				r.next = next
+				t.qmu.Lock()
+				if t.overlayHead == nil {
+					t.overlayHead = r
+					t.overlayTail = last
+				} else {
+					last.next = t.overlayHead
+					t.overlayHead = r
+				}
+				t.qmu.Unlock()
+				return decErr
+			}
+			t.applyDecode = muts
+			out, applyErr := t.applyRecordLocked(r.lsn, muts, r.hasCaller, r)
+			clear(muts)
+			if applyErr != nil {
 				if r.hasCaller {
 					if out == nil {
-						out = &applyOutcome{}
+						out = &applyOutcome{err: applyErr}
+					} else if out.err == nil {
+						out.err = applyErr
 					}
 					r.outcome.Store(out)
 				}
-			} else if r.hasCaller {
-				r.outcome.Store(&applyOutcome{err: decErr})
+				errCopy := applyErr
+				t.lastApplyErr.Store(&errCopy)
+				// Re-attach r..last at the front of the overlay so a later
+				// Apply / AdvanceCommit retries them in exact LSN order.
+				r.next = next
+				t.qmu.Lock()
+				if t.overlayHead == nil {
+					t.overlayHead = r
+					t.overlayTail = last
+				} else {
+					last.next = t.overlayHead
+					t.overlayHead = r
+				}
+				t.qmu.Unlock()
+				return applyErr
+			}
+			t.lastApplyErr.Store(nil)
+			if r.hasCaller {
+				if out == nil {
+					out = &applyOutcome{}
+				}
+				r.outcome.Store(out)
 			}
 			if r.lsn > t.appliedLSN.Load() {
 				t.appliedLSN.Store(r.lsn)

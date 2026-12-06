@@ -2,7 +2,6 @@ package queue
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"os"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -378,8 +376,12 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 	entry := baseEntry
 	dest := p.fs.PathJoin(quarRoot, entry)
 	for suffix := 1; ; suffix++ {
-		if _, err := p.fs.Stat(dest); errors.Is(err, os.ErrNotExist) {
+		_, statErr := p.fs.Stat(dest)
+		if errors.Is(statErr, os.ErrNotExist) {
 			break
+		}
+		if statErr != nil {
+			return statErr
 		}
 		entry = fmt.Sprintf("%s-%d", baseEntry, suffix)
 		dest = p.fs.PathJoin(quarRoot, entry)
@@ -397,18 +399,14 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 	if err != nil {
 		return err
 	}
-	unixTS := func(n string) int64 {
-		v, _ := strconv.ParseInt(n[strings.LastIndex(n, "-")+1:], 10, 64)
-		return v
-	}
-	slices.SortFunc(names, func(a, b string) int { return cmp.Compare(unixTS(b), unixTS(a)) })
+	slices.SortFunc(names, sys.CompareQuarantineEntriesNewestFirst)
 	var total int64
 	for _, n := range names {
 		full := p.fs.PathJoin(quarRoot, n)
 		sz := p.dirTotalBytes(full)
 		if total+sz > sys.QuarantineMaxBytes {
 			if err := p.fs.RemoveAll(full); err != nil {
-				return err
+				slog.Warn("statestore: failed to prune quarantine entry", append(attrs, "entry", n, "err", err)...)
 			}
 			continue
 		}
@@ -1807,6 +1805,10 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 	if err := p.fs.Rename(dir, p.opts.Dir); err != nil {
 		return err
 	}
+	// Once installDir has been renamed into opts.Dir, clear installDir
+	// immediately so any subsequent AbortSnapshotInstall after a later error
+	// does not attempt to delete the moved directory path.
+	p.installDir = ""
 	if err := syncColdIdxVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -1846,11 +1848,15 @@ func (p *PebbleColdIndex) AbortSnapshotInstall() error {
 	p.mu.Unlock()
 
 	if dir != "" {
-		if err := p.fs.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := syncColdIdxVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if _, statErr := p.fs.Stat(dir); statErr == nil {
+			if err := p.fs.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err := syncColdIdxVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
 	}
 	return nil

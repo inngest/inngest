@@ -27,7 +27,19 @@ const (
 
 	// DefaultClaimWorkReplayMaxEntries bounds memory usage of
 	// ClaimWorkReplayCache when no explicit cap is provided.
-	DefaultClaimWorkReplayMaxEntries = 8192
+	DefaultClaimWorkReplayMaxEntries = 32768
+
+	// DefaultClaimWorkReplayMinRemainingMS is the minimum remaining provisional
+	// lease TTL required for a ClaimWorkReplayCache entry to be served on retry
+	// so workers never receive near-expired leases that fail ConfirmLease.
+	DefaultClaimWorkReplayMinRemainingMS int64 = 200
+
+	// DefaultClaimWorkReplayMaxBytes caps total estimated payload memory held
+	// in ClaimWorkReplayCache (16 MiB).
+	DefaultClaimWorkReplayMaxBytes int64 = 16 << 20
+
+	claimWorkReplayEntryOverhead int64 = 256
+	claimWorkReplayItemOverhead  int64 = 128
 
 	claimWorkTransientDeferMS = 10
 )
@@ -67,6 +79,7 @@ type claimWorkReplayEntry struct {
 	key         ClaimWorkNonceKey
 	resp        ClaimWorkResp
 	expiresAtMS int64
+	sizeBytes   int64
 	prev, next  *claimWorkReplayEntry
 }
 
@@ -74,28 +87,38 @@ type claimWorkReplayEntry struct {
 // non-empty ClaimWork responses keyed by (OwnerID, Seq) (Stage 5 D5).
 //
 // A retry with the same nonce on the same primary returns the exact same
-// claimed items and LeaseTokens while the provisional lease has not expired,
-// preventing duplicate claims after ErrMutationOutcomeUnknown or lost replies.
+// claimed items and LeaseTokens while the provisional lease has sufficient
+// remaining TTL (>= minRemainingMS), preventing duplicate claims after
+// ErrMutationOutcomeUnknown or lost replies while avoiding returning
+// near-expired leases.
 //
 // Locking rule: ClaimWorkReplayCache.mu is a standalone leaf mutex and must
 // never be acquired while holding any Table, Shard, or ReadyHub lock.
 type ClaimWorkReplayCache struct {
-	mu         sync.Mutex
-	maxEntries int
-	entries    map[ClaimWorkNonceKey]*claimWorkReplayEntry
-	head       *claimWorkReplayEntry // oldest inserted/updated entry
-	tail       *claimWorkReplayEntry // newest inserted/updated entry
+	mu             sync.Mutex
+	maxEntries     int
+	maxBytes       int64
+	minRemainingMS int64
+	totalBytes     int64
+	entries        map[ClaimWorkNonceKey]*claimWorkReplayEntry
+	inFlight       map[ClaimWorkNonceKey]chan struct{}
+	head           *claimWorkReplayEntry // oldest inserted/updated entry
+	tail           *claimWorkReplayEntry // newest inserted/updated entry
 }
 
 // NewClaimWorkReplayCache creates a ClaimWorkReplayCache bounded to maxEntries
-// (defaults to DefaultClaimWorkReplayMaxEntries when maxEntries <= 0).
+// (defaults to DefaultClaimWorkReplayMaxEntries when maxEntries <= 0) and
+// DefaultClaimWorkReplayMaxBytes.
 func NewClaimWorkReplayCache(maxEntries int) *ClaimWorkReplayCache {
 	if maxEntries <= 0 {
 		maxEntries = DefaultClaimWorkReplayMaxEntries
 	}
 	return &ClaimWorkReplayCache{
-		maxEntries: maxEntries,
-		entries:    make(map[ClaimWorkNonceKey]*claimWorkReplayEntry),
+		maxEntries:     maxEntries,
+		maxBytes:       DefaultClaimWorkReplayMaxBytes,
+		minRemainingMS: DefaultClaimWorkReplayMinRemainingMS,
+		entries:        make(map[ClaimWorkNonceKey]*claimWorkReplayEntry),
+		inFlight:       make(map[ClaimWorkNonceKey]chan struct{}),
 	}
 }
 
@@ -103,8 +126,42 @@ func (c *ClaimWorkReplayCache) ensureInitLocked() {
 	if c.maxEntries <= 0 {
 		c.maxEntries = DefaultClaimWorkReplayMaxEntries
 	}
+	if c.maxBytes <= 0 {
+		c.maxBytes = DefaultClaimWorkReplayMaxBytes
+	}
+	if c.minRemainingMS <= 0 {
+		c.minRemainingMS = DefaultClaimWorkReplayMinRemainingMS
+	}
 	if c.entries == nil {
 		c.entries = make(map[ClaimWorkNonceKey]*claimWorkReplayEntry)
+	}
+	if c.inFlight == nil {
+		c.inFlight = make(map[ClaimWorkNonceKey]chan struct{})
+	}
+}
+
+func estimateClaimWorkRespBytes(resp ClaimWorkResp) int64 {
+	size := claimWorkReplayEntryOverhead
+	for i := range resp.Items {
+		it := &resp.Items[i]
+		size += claimWorkReplayItemOverhead + int64(len(it.ItemID)+len(it.ConstraintKeys)+len(it.Payload)+len(it.ClientID))
+	}
+	return size
+}
+
+func (c *ClaimWorkReplayCache) isExpiredLocked(expiresAtMS, nowMS int64) bool {
+	if nowMS >= expiresAtMS {
+		return true
+	}
+	return expiresAtMS-nowMS < c.minRemainingMS
+}
+
+func (c *ClaimWorkReplayCache) evictLocked(e *claimWorkReplayEntry) {
+	c.removeLocked(e)
+	delete(c.entries, e.key)
+	c.totalBytes -= e.sizeBytes
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
 	}
 }
 
@@ -135,74 +192,143 @@ func (c *ClaimWorkReplayCache) removeLocked(e *claimWorkReplayEntry) {
 }
 
 // Lookup returns a cloned cached ClaimWorkResp for key if present and unexpired
-// (nowMS <= entry.expiresAtMS). Expired entries are lazily removed.
+// with at least minRemainingMS remaining (expiresAtMS - nowMS >= minRemainingMS).
+// Expired and near-expiry entries are removed immediately on lookup.
 func (c *ClaimWorkReplayCache) Lookup(key ClaimWorkNonceKey, nowMS int64) (ClaimWorkResp, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) == 0 {
 		return ClaimWorkResp{}, false
 	}
+	c.ensureInitLocked()
 	e, ok := c.entries[key]
 	if !ok {
 		return ClaimWorkResp{}, false
 	}
-	if nowMS > e.expiresAtMS {
-		c.removeLocked(e)
-		delete(c.entries, key)
+	if c.isExpiredLocked(e.expiresAtMS, nowMS) {
+		c.evictLocked(e)
 		return ClaimWorkResp{}, false
 	}
 	return cloneClaimWorkResp(e.resp), true
 }
 
+// BeginOrLookup atomically checks the replay cache for key and, on a cache
+// miss, either claims singleflight ownership for key (returning owned=true,
+// waitCh=nil) or returns waitCh of the currently in-flight call for the same
+// (OwnerID, Seq) nonce (returning owned=false, waitCh!=nil). Callers that
+// receive owned=true MUST call Finish(key) (typically via defer) even on error
+// or panic.
+func (c *ClaimWorkReplayCache) BeginOrLookup(key ClaimWorkNonceKey, nowMS int64) (resp ClaimWorkResp, hit bool, waitCh <-chan struct{}, owned bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureInitLocked()
+	if e, ok := c.entries[key]; ok {
+		if c.isExpiredLocked(e.expiresAtMS, nowMS) {
+			c.evictLocked(e)
+		} else {
+			return cloneClaimWorkResp(e.resp), true, nil, false
+		}
+	}
+	if ch, busy := c.inFlight[key]; busy {
+		return ClaimWorkResp{}, false, ch, false
+	}
+	ch := make(chan struct{})
+	c.inFlight[key] = ch
+	return ClaimWorkResp{}, false, nil, true
+}
+
+// Finish releases singleflight ownership for key and unblocks any concurrent
+// callers waiting on the channel returned by BeginOrLookup.
+func (c *ClaimWorkReplayCache) Finish(key ClaimWorkNonceKey) {
+	c.mu.Lock()
+	ch, ok := c.inFlight[key]
+	if ok {
+		delete(c.inFlight, key)
+	}
+	c.mu.Unlock()
+	if ok {
+		close(ch)
+	}
+}
+
 // Record stores a non-empty ClaimWorkResp under key until expiresAtMS, lazily
-// evicting expired entries and oldest entries if the cache exceeds maxEntries.
+// evicting expired entries and oldest entries while len(entries) > maxEntries
+// or totalBytes > maxBytes. Entries exceeding maxBytes individually are not
+// retained.
 func (c *ClaimWorkReplayCache) Record(key ClaimWorkNonceKey, resp ClaimWorkResp, expiresAtMS int64, nowMS int64) {
-	if len(resp.Items) == 0 || expiresAtMS < nowMS {
+	if len(resp.Items) == 0 || expiresAtMS <= nowMS {
 		return
 	}
 	cloned := cloneClaimWorkResp(resp)
+	entryBytes := estimateClaimWorkRespBytes(cloned)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitLocked()
 
-	for c.head != nil && nowMS > c.head.expiresAtMS {
-		old := c.head
-		c.removeLocked(old)
-		delete(c.entries, old.key)
+	for c.head != nil && c.isExpiredLocked(c.head.expiresAtMS, nowMS) {
+		c.evictLocked(c.head)
 	}
 
-	if existing, ok := c.entries[key]; ok {
-		existing.resp = cloned
-		existing.expiresAtMS = expiresAtMS
-		c.removeLocked(existing)
-		c.pushBackLocked(existing)
+	if entryBytes > c.maxBytes {
+		if existing, ok := c.entries[key]; ok {
+			c.evictLocked(existing)
+		}
 		return
 	}
 
-	if len(c.entries) >= c.maxEntries {
+	if existing, ok := c.entries[key]; ok {
+		c.totalBytes += entryBytes - existing.sizeBytes
+		existing.resp = cloned
+		existing.expiresAtMS = expiresAtMS
+		existing.sizeBytes = entryBytes
+		c.removeLocked(existing)
+		c.pushBackLocked(existing)
+	} else {
+		e := &claimWorkReplayEntry{
+			key:         key,
+			resp:        cloned,
+			expiresAtMS: expiresAtMS,
+			sizeBytes:   entryBytes,
+		}
+		c.entries[key] = e
+		c.pushBackLocked(e)
+		c.totalBytes += entryBytes
+	}
+
+	if len(c.entries) > c.maxEntries || c.totalBytes > c.maxBytes {
 		for cur := c.head; cur != nil; {
 			next := cur.next
-			if nowMS > cur.expiresAtMS {
-				c.removeLocked(cur)
-				delete(c.entries, cur.key)
+			if c.isExpiredLocked(cur.expiresAtMS, nowMS) {
+				c.evictLocked(cur)
 			}
 			cur = next
 		}
-		for len(c.entries) >= c.maxEntries && c.head != nil {
-			old := c.head
-			c.removeLocked(old)
-			delete(c.entries, old.key)
+		for (len(c.entries) > c.maxEntries || c.totalBytes > c.maxBytes) && c.head != nil {
+			c.evictLocked(c.head)
 		}
 	}
+}
 
-	e := &claimWorkReplayEntry{
-		key:         key,
-		resp:        cloned,
-		expiresAtMS: expiresAtMS,
+// PruneExpired removes all expired or near-expiry entries as of nowMS and
+// returns the number of entries reclaimed.
+func (c *ClaimWorkReplayCache) PruneExpired(nowMS int64) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) == 0 {
+		return 0
 	}
-	c.entries[key] = e
-	c.pushBackLocked(e)
+	c.ensureInitLocked()
+	removed := 0
+	for cur := c.head; cur != nil; {
+		next := cur.next
+		if c.isExpiredLocked(cur.expiresAtMS, nowMS) {
+			c.evictLocked(cur)
+			removed++
+		}
+		cur = next
+	}
+	return removed
 }
 
 // Clear removes every entry from the replay cache. Call on Fence() or
@@ -219,6 +345,7 @@ func (c *ClaimWorkReplayCache) Clear() {
 	}
 	c.head = nil
 	c.tail = nil
+	c.totalBytes = 0
 	clear(c.entries)
 }
 
@@ -227,6 +354,13 @@ func (c *ClaimWorkReplayCache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.entries)
+}
+
+// TotalBytes returns the estimated byte footprint currently stored in the cache.
+func (c *ClaimWorkReplayCache) TotalBytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.totalBytes
 }
 
 func cloneClaimWorkResp(resp ClaimWorkResp) ClaimWorkResp {
@@ -258,6 +392,7 @@ func cloneClaimWorkResp(resp ClaimWorkResp) ClaimWorkResp {
 // with their respective Table pinning, fence, and replay cache hooks.
 type ClaimWorkDeps struct {
 	Clock             sys.Clock
+	NowMS             func() int64                      // optional; defaults to Clock.NowMS() (e.g. tbl.EffectiveNowMS(clk.NowMS()))
 	Hub               *ReadyHub
 	WithTable         func(fn func(*Table) error) error // executes ClaimBatch / Inspect under Shard.WithTable (or direct Table)
 	FenceCh           <-chan struct{}                   // optional; closed when shard is fenced
@@ -289,6 +424,10 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req ClaimWorkReq) (Cl
 	if clk == nil {
 		clk = sys.NewRealClock()
 	}
+	nowMSFn := deps.NowMS
+	if nowMSFn == nil {
+		nowMSFn = clk.NowMS
+	}
 
 	if err := ctx.Err(); err != nil {
 		return ClaimWorkResp{}, err
@@ -308,10 +447,47 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req ClaimWorkReq) (Cl
 	var zeroOwner [16]byte
 	hasNonce := req.Seq != 0 && req.OwnerID != zeroOwner
 	nonceKey := ClaimWorkNonceKey{OwnerID: req.OwnerID, Seq: req.Seq}
+	var ownsNonceFlight bool
 	if hasNonce && deps.Replay != nil {
-		if cached, hit := deps.Replay.Lookup(nonceKey, clk.NowMS()); hit {
-			return cached, nil
+		for {
+			cached, hit, waitCh, owned := deps.Replay.BeginOrLookup(nonceKey, nowMSFn())
+			if hit {
+				return cached, nil
+			}
+			if owned {
+				ownsNonceFlight = true
+				break
+			}
+			select {
+			case <-waitCh:
+				if err := ctx.Err(); err != nil {
+					return ClaimWorkResp{}, err
+				}
+				if deps.CheckPrimaryWrite != nil {
+					if err := deps.CheckPrimaryWrite(); err != nil {
+						return ClaimWorkResp{}, err
+					}
+				}
+				if isClosedCh(deps.FenceCh) {
+					return ClaimWorkResp{}, ErrFenced
+				}
+				if isClosedCh(deps.WallAbortCh) {
+					return ClaimWorkResp{}, nil
+				}
+				if deps.Hub.closed.Load() {
+					return ClaimWorkResp{}, ErrClosed
+				}
+			case <-ctx.Done():
+				return ClaimWorkResp{}, ctx.Err()
+			case <-deps.FenceCh:
+				return ClaimWorkResp{}, ErrFenced
+			case <-deps.WallAbortCh:
+				return ClaimWorkResp{}, nil
+			}
 		}
+	}
+	if ownsNonceFlight {
+		defer deps.Replay.Finish(nonceKey)
 	}
 
 	if req.MaxItems <= 0 {
@@ -336,15 +512,26 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req ClaimWorkReq) (Cl
 	if wait > maxParkSlice {
 		wait = maxParkSlice
 	}
+	if wait > 0 && margin > 0 {
+		// Always subtract Margin from the wire MaxWait budget (when margin is
+		// enabled) so TCP RPC callers without propagated Go context deadlines
+		// still receive a reply >= margin before their per-attempt timeout.
+		if wait > margin {
+			wait -= margin
+		} else {
+			wait = 0
+		}
+	}
 	if dl, ok := ctx.Deadline(); ok {
-		untilDL := dl.Sub(clk.Now())
-		if untilDL >= 0 {
-			rem := untilDL - margin
-			if rem <= 0 {
-				wait = 0
-			} else if rem < wait {
-				wait = rem
-			}
+		// Go context deadlines are always wall-clock timestamps; compare
+		// against wall clock (time.Until) rather than clk.Now() and clamp
+		// non-positive remaining budgets (including already-past deadlines) to
+		// zero so we never park past the caller's deadline.
+		rem := time.Until(dl) - margin
+		if rem <= 0 {
+			wait = 0
+		} else if rem < wait {
+			wait = rem
 		}
 	}
 
@@ -411,7 +598,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req ClaimWorkReq) (Cl
 			continue
 		}
 
-		nowMS := clk.NowMS()
+		nowMS := nowMSFn()
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
 		if !ok {
 			// Check if due L0, cold-wheel, or parked items can be promoted right
@@ -495,7 +682,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req ClaimWorkReq) (Cl
 					Priority:       prio,
 				}
 				if hasNonce && deps.Replay != nil {
-					recordNowMS := clk.NowMS()
+					recordNowMS := nowMSFn()
 					deps.Replay.Record(nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 				}
 				// If this claim left due work behind (either on ptr or on another
@@ -543,7 +730,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req ClaimWorkReq) (Cl
 			return ClaimWorkResp{}, nil
 		}
 
-		err := deps.Hub.WaitForReadyWithAbort(ctx, ensureAbortCh(), req.LookaheadMS, nextWakeMS, rem)
+		err := deps.Hub.WaitForReadyWithAbortAt(ctx, ensureAbortCh(), nowMSFn(), req.LookaheadMS, nextWakeMS, rem)
 		if err != nil {
 			if errors.Is(err, ErrWaitAborted) {
 				if isClosedCh(deps.FenceCh) {

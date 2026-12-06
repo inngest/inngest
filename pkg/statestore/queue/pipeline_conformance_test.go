@@ -2835,6 +2835,7 @@ func newQPFollowerNode(
 	seed uint64,
 	idxDir string,
 	startFenced bool,
+	deferApply bool,
 	arenaMaxBytes int64,
 ) *qpFollowerNode {
 	t.Helper()
@@ -2877,6 +2878,7 @@ func newQPFollowerNode(
 		Term:          queueConformTerm,
 		StartFenced:   startFenced,
 		StageOnly:     true,
+		DeferApply:    deferApply,
 		ArenaMaxBytes: arenaMaxBytes,
 		MaxKHot:       4,
 		MinKHot:       1,
@@ -2905,8 +2907,11 @@ func newQPFollowerHarness(t *testing.T, seed uint64, folArenaMaxBytes int64) *qp
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
-	primary := newQPFollowerNode(t, ctx, clk, seed, "/primary-coldidx", false, 0)
-	fol := newQPFollowerNode(t, ctx, clk, seed+5000, "/follower-coldidx", true, folArenaMaxBytes)
+	primary := newQPFollowerNode(t, ctx, clk, seed, "/primary-coldidx", false, false, 0)
+	// Enable DeferApply: true on the follower shard so TestQueuePipelineConformFollower
+	// exercises the real production off-ack overlay admission (CanAdmitReplicatedBatch)
+	// and background applier path!
+	fol := newQPFollowerNode(t, ctx, clk, seed+5000, "/follower-coldidx", true, true, folArenaMaxBytes)
 	fol.sh.UnfenceFollower(queueConformTerm)
 
 	ptr := makePtr(1, 1, 1001)
@@ -3340,18 +3345,28 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		h.advancePrimaryCommit(3)
 		h.observe("AdvanceCommit")
 
+		// Hold the background applier paused across the ErrArenaFull heartbeat
+		// and FlushPendingReplicatedContext so we deterministically observe
+		// arenaFull=true before promotion drain (Scenario F3 below exercises
+		// unpaused asynchronous runApplier recovery).
+		h.fol.sh.pauseAndDrainApply()
+
 		// Heartbeat raises follower commitLSN to 3 -> hits ErrArenaFull, MUST return nil!
 		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 3); err != nil {
+			h.fol.sh.resumeApply()
 			t.Fatalf("fol heartbeat(3) must succeed on ErrArenaFull, got %v", err)
 		}
 		if err := h.fol.sh.UnhealthyError(); err != nil {
+			h.fol.sh.resumeApply()
 			t.Fatalf("fol UnhealthyError() must be nil under ErrArenaFull, got %v", err)
 		}
 		if !errors.Is(h.fol.sh.Table().LastApplyError(), ErrArenaFull) {
+			h.fol.sh.resumeApply()
 			t.Fatalf("expected follower LastApplyError=ErrArenaFull, got %v (applied=%d committed=%d)",
 				h.fol.sh.Table().LastApplyError(), h.fol.sh.AppliedLSN(), h.fol.sh.CommittedLSN())
 		}
 		if h.fol.sh.AppliedLSN() != 2 || h.fol.sh.CommittedLSN() != 3 {
+			h.fol.sh.resumeApply()
 			t.Fatalf("expected follower applied=2 committed=3, got applied=%d committed=%d",
 				h.fol.sh.AppliedLSN(), h.fol.sh.CommittedLSN())
 		}
@@ -3359,18 +3374,22 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 
 		// Failover sequence: fence old primary, fence follower, drain FlushPendingReplicatedContext!
 		if _, _, _, err := h.primary.sh.Fence(); err != nil {
+			h.fol.sh.resumeApply()
 			t.Fatalf("primary.Fence: %v", err)
 		}
 		h.observe("FenceStore")
 
 		if _, _, _, err := h.fol.sh.Fence(); err != nil {
+			h.fol.sh.resumeApply()
 			t.Fatalf("fol.Fence: %v", err)
 		}
 		h.observe("FollowerFence")
 
 		if err := h.fol.sh.FlushPendingReplicatedContext(ctx); err != nil {
+			h.fol.sh.resumeApply()
 			t.Fatalf("fol.FlushPendingReplicatedContext: %v", err)
 		}
+		h.fol.sh.resumeApply()
 		if err := h.fol.cold.FlushUpTo(ctx, queueConformVShard, h.fol.sh.PersistedCommittedLSN()); err != nil {
 			t.Fatalf("fol.cold.FlushUpTo: %v", err)
 		}
@@ -3529,6 +3548,7 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 			Term:         queueConformTerm,
 			StartFenced:  true,
 			StageOnly:    true,
+			DeferApply:   true,
 			MaxKHot:      4,
 			MinKHot:      1,
 			MaxParkTTLMS: 5000,
@@ -3621,6 +3641,105 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		h.observe("FollowerInstallSnapshot")
 
 		installObs = h.observations
+		requireQueuePipelineFollowerConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario F3: Real unpaused DeferApply: true background applier recovery
+	// under ErrArenaFull! Verifies the background runApplier goroutine persists
+	// follower commit, spills tracked item (LSN 1) for arena headroom, and
+	// drains AppliedLSN == 3 == CommittedLSN asynchronously, conforming to
+	// FollowerApplierRecover in QueuePipeline.tla!
+	t.Run("follower_defer_apply_background_applier_recovery", func(t *testing.T) {
+		h := newQPFollowerHarness(t, 8301, 8192)
+		defer h.close()
+
+		h.observe("") // Init
+
+		now := h.clk.NowMS()
+		bigPayload := make([]byte, 2048)
+		for i := range bigPayload {
+			bigPayload[i] = byte(i%251 + 1)
+		}
+
+		// LSN 1: Tracked item at now+100.
+		if _, err := h.primary.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  h.trackedID,
+			GroupID: h.trackedGID,
+			AtMS:    now + 100,
+			Payload: bigPayload,
+		}); err != nil {
+			t.Fatalf("Enqueue tracked: %v", err)
+		}
+		h.observe("StageEnqueue")
+		h.replicateNext(0)
+		h.observe("FollowerReplicate")
+		h.advancePrimaryCommit(1)
+		h.observe("AdvanceCommit")
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 1); err != nil {
+			t.Fatalf("fol heartbeat(1): %v", err)
+		}
+		h.observe("FollowerAdvanceCommit")
+
+		// LSN 2: Head filler item at now.
+		otherGID := makeGroupIDWithTS(now, 99)
+		if _, err := h.primary.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  []byte("bg-applier-head"),
+			GroupID: otherGID,
+			AtMS:    now,
+			Payload: bigPayload,
+		}); err != nil {
+			t.Fatalf("Enqueue head filler: %v", err)
+		}
+		h.observe("StageOther")
+		h.replicateNext(1)
+		h.observe("FollowerReplicate")
+		h.advancePrimaryCommit(2)
+		h.observe("AdvanceCommit")
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 2); err != nil {
+			t.Fatalf("fol heartbeat(2): %v", err)
+		}
+		h.observe("FollowerAdvanceCommit")
+
+		// LSN 3: 2nd filler item triggers ErrArenaFull on follower; applier is
+		// UNPAUSED and recovers asynchronously off the ack path!
+		if _, err := h.primary.sh.Table().Enqueue(ctx, EnqueueReq{
+			Pointer: h.otherPtr,
+			ItemID:  []byte("bg-applier-pressure"),
+			GroupID: otherGID,
+			AtMS:    now + 50,
+			Payload: bigPayload,
+		}); err != nil {
+			t.Fatalf("Enqueue pressure filler: %v", err)
+		}
+		h.observe("StageOther")
+		h.replicateNext(2)
+		h.observe("FollowerReplicate")
+		h.advancePrimaryCommit(3)
+		h.observe("AdvanceCommit")
+
+		if err := h.fol.sh.ApplyReplicatedWithCommit(nil, 3); err != nil {
+			t.Fatalf("fol heartbeat(3) must succeed on ErrArenaFull, got %v", err)
+		}
+
+		// Wait for the real DeferApply background applier goroutine to finish recovery.
+		deadline := time.Now().Add(5 * time.Second)
+		for h.fol.sh.AppliedLSN() < 3 || h.fol.sh.Table().LastApplyError() != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("background applier did not drain: applied=%d err=%v",
+					h.fol.sh.AppliedLSN(), h.fol.sh.Table().LastApplyError())
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if err := h.fol.cold.FlushUpTo(ctx, queueConformVShard, h.fol.sh.PersistedCommittedLSN()); err != nil {
+			t.Fatalf("fol.cold.FlushUpTo: %v", err)
+		}
+		if disk := scanColdFSForTrackedItem(h.fol.coldFS, h.trackedHash); !disk.Found || disk.EnqLSN != 1 {
+			t.Fatalf("expected tracked item spilled to follower coldFS by background applier, got %+v", disk)
+		}
+		h.observe("FollowerApplierRecover")
+
 		requireQueuePipelineFollowerConform(t, everystateBin, t.Name(), h.observations)
 	})
 
@@ -3776,6 +3895,7 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueuePipeline.tla", "QueuePipeline_BugFollowerQuarantineSkipsMarkerFirst.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugFollowerPromoteStalePrefix.cfg"},
 		{"QueuePipeline.tla", "QueuePipeline_BugFollowerOutOfOrderApply.cfg"},
+		{"QueuePipeline.tla", "QueuePipeline_BugPromoteCommitSuffixWithoutFlush.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSequentialOverlap.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugDoubleDecrementColdCancel.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugStaleTokenAck.cfg"},

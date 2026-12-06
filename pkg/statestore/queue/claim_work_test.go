@@ -250,9 +250,9 @@ func TestClaimWorkNonceReplayAndExpiry(t *testing.T) {
 	first.Items[0].Payload[0] = 'X'
 	first.Items[0].LeaseToken = 0
 
-	// Retry with same (OwnerID, Seq) while unexpired: returns identical item & LeaseToken
-	// without double-claiming item-2!
-	clk.Advance(time.Duration(DefaultProvisionalTTLMS) * time.Millisecond) // nowMS == origExpMS (inclusive)
+	// Retry with same (OwnerID, Seq) while >= DefaultClaimWorkReplayMinRemainingMS
+	// (200ms) remains: returns identical item & LeaseToken without double-claiming item-2!
+	clk.Advance(time.Duration(DefaultProvisionalTTLMS-DefaultClaimWorkReplayMinRemainingMS) * time.Millisecond) // exactly 200ms remaining
 	retry, err := RunClaimWork(ctx, deps, req1)
 	if err != nil {
 		t.Fatalf("retry RunClaimWork: %v", err)
@@ -268,7 +268,7 @@ func TestClaimWorkNonceReplayAndExpiry(t *testing.T) {
 	}
 
 	// Confirm item-1 (matching the real provisional ClaimWork -> ConfirmLease flow)
-	// so ptr exits awaitingConfirm once the replay entry expires.
+	// so ptr exits awaitingConfirm once the replay entry enters near-expiry.
 	if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{
 		ItemIDHash: retry.Items[0].ItemIDHash,
 		LeaseToken: retry.Items[0].LeaseToken,
@@ -278,7 +278,8 @@ func TestClaimWorkNonceReplayAndExpiry(t *testing.T) {
 		t.Fatalf("ConfirmLease item-1: %v", err)
 	}
 
-	// Advance 1ms past LeaseExpiresAtMS: replay entry expires and the retry claims fresh work (item-2).
+	// Advance 1ms so only 199ms remains (< DefaultClaimWorkReplayMinRemainingMS):
+	// near-expiry entry is rejected and evicted, and the retry claims fresh work (item-2).
 	clk.Advance(time.Millisecond)
 	afterExpiry, err := RunClaimWork(ctx, deps, req1)
 	if err != nil {
@@ -582,7 +583,8 @@ func TestClaimWorkMarginAndMaxParkSlice(t *testing.T) {
 		err  error
 	}
 
-	// 1. Park duration is capped at MaxClaimWorkParkSlice (5s) even when MaxWait is much larger.
+	// 1. Park duration is capped at MaxClaimWorkParkSlice - DefaultClaimWorkMargin
+	// when MaxWait is much larger and ctx has no deadline.
 	resCh := make(chan result, 1)
 	go func() {
 		r, e := RunClaimWork(context.Background(), deps, ClaimWorkReq{
@@ -594,30 +596,84 @@ func TestClaimWorkMarginAndMaxParkSlice(t *testing.T) {
 
 	waitForHubWaiters(t, hub, 1)
 
-	clk.Advance(MaxClaimWorkParkSlice - time.Millisecond)
+	maxExpectedPark := MaxClaimWorkParkSlice - DefaultClaimWorkMargin
+	clk.Advance(maxExpectedPark - time.Millisecond)
 	select {
 	case res := <-resCh:
-		t.Fatalf("RunClaimWork returned early before MaxClaimWorkParkSlice: %+v", res)
+		t.Fatalf("RunClaimWork returned early before MaxClaimWorkParkSlice - Margin: %+v", res)
 	case <-time.After(15 * time.Millisecond):
 	}
 	if hub.WaiterCount() != 1 {
-		t.Fatalf("WaiterCount = %d at MaxClaimWorkParkSlice-1ms, want 1", hub.WaiterCount())
+		t.Fatalf("WaiterCount = %d at MaxClaimWorkParkSlice-Margin-1ms, want 1", hub.WaiterCount())
 	}
 
 	clk.Advance(time.Millisecond)
 	select {
 	case res := <-resCh:
 		if res.err != nil || len(res.resp.Items) != 0 {
-			t.Fatalf("RunClaimWork at MaxClaimWorkParkSlice = (%+v, %v), want (empty, nil)", res.resp, res.err)
+			t.Fatalf("RunClaimWork at MaxClaimWorkParkSlice-Margin = (%+v, %v), want (empty, nil)", res.resp, res.err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("RunClaimWork did not return at MaxClaimWorkParkSlice")
+		t.Fatal("RunClaimWork did not return at MaxClaimWorkParkSlice - Margin")
 	}
 
-	// 2. Park duration is capped at (ctx deadline - DefaultClaimWorkMargin) = 200ms - 25ms = 175ms.
+	// 1b. With no ctx deadline, req.MaxWait also has DefaultClaimWorkMargin subtracted
+	// (200ms - 25ms = 175ms), while Margin < 0 opts out and preserves exact MaxWait.
+	go func() {
+		r, e := RunClaimWork(context.Background(), deps, ClaimWorkReq{
+			MaxItems: 1,
+			MaxWait:  200 * time.Millisecond,
+		})
+		resCh <- result{resp: r, err: e}
+	}()
+	waitForHubWaiters(t, hub, 1)
+	clk.Advance(174 * time.Millisecond)
+	select {
+	case res := <-resCh:
+		t.Fatalf("RunClaimWork(MaxWait=200ms) returned early at 174ms: %+v", res)
+	case <-time.After(15 * time.Millisecond):
+	}
+	clk.Advance(time.Millisecond)
+	select {
+	case res := <-resCh:
+		if res.err != nil || len(res.resp.Items) != 0 {
+			t.Fatalf("RunClaimWork(MaxWait=200ms) = (%+v, %v), want (empty, nil)", res.resp, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunClaimWork(MaxWait=200ms) did not return at 175ms")
+	}
+
+	noMarginDeps := deps
+	noMarginDeps.Margin = -1
+	go func() {
+		r, e := RunClaimWork(context.Background(), noMarginDeps, ClaimWorkReq{
+			MaxItems: 1,
+			MaxWait:  200 * time.Millisecond,
+		})
+		resCh <- result{resp: r, err: e}
+	}()
+	waitForHubWaiters(t, hub, 1)
+	clk.Advance(199 * time.Millisecond)
+	select {
+	case res := <-resCh:
+		t.Fatalf("RunClaimWork(Margin=-1, MaxWait=200ms) returned early at 199ms: %+v", res)
+	case <-time.After(15 * time.Millisecond):
+	}
+	clk.Advance(time.Millisecond)
+	select {
+	case res := <-resCh:
+		if res.err != nil || len(res.resp.Items) != 0 {
+			t.Fatalf("RunClaimWork(Margin=-1, MaxWait=200ms) = (%+v, %v), want (empty, nil)", res.resp, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunClaimWork(Margin=-1, MaxWait=200ms) did not return at 200ms")
+	}
+
+	// 2. Park duration is capped at wall-clock (ctx deadline - DefaultClaimWorkMargin)
+	// even when deps.Clock is a SimClock in a different epoch.
 	dlCtx := clockDeadlineContext{
 		Context:  context.Background(),
-		deadline: clk.Now().Add(200 * time.Millisecond),
+		deadline: time.Now().Add(200 * time.Millisecond),
 	}
 	go func() {
 		r, e := RunClaimWork(dlCtx, deps, ClaimWorkReq{
@@ -629,18 +685,19 @@ func TestClaimWorkMarginAndMaxParkSlice(t *testing.T) {
 
 	waitForHubWaiters(t, hub, 1)
 
-	expectedPark := 200*time.Millisecond - DefaultClaimWorkMargin // 175ms
-	clk.Advance(expectedPark - time.Millisecond)
+	// Wall-clock deadline was ~200ms ahead -> park budget is ~175ms (advance
+	// 150ms first to prove it is still parked, then +30ms to cross ~175ms).
+	clk.Advance(150 * time.Millisecond)
 	select {
 	case res := <-resCh:
 		t.Fatalf("RunClaimWork returned before deadline - Margin: %+v", res)
 	case <-time.After(15 * time.Millisecond):
 	}
 	if hub.WaiterCount() != 1 {
-		t.Fatalf("WaiterCount = %d at deadline-Margin-1ms, want 1", hub.WaiterCount())
+		t.Fatalf("WaiterCount = %d at 150ms < deadline-Margin, want 1", hub.WaiterCount())
 	}
 
-	clk.Advance(time.Millisecond)
+	clk.Advance(30 * time.Millisecond)
 	select {
 	case res := <-resCh:
 		if res.err != nil || len(res.resp.Items) != 0 {
@@ -650,26 +707,39 @@ func TestClaimWorkMarginAndMaxParkSlice(t *testing.T) {
 		t.Fatal("RunClaimWork did not return at deadline - DefaultClaimWorkMargin")
 	}
 
-	// 3. Tiny deadline (<= Margin) performs ONE immediate attempt without parking (empty queue).
-	tinyCtx := clockDeadlineContext{
-		Context:  context.Background(),
-		deadline: clk.Now().Add(DefaultClaimWorkMargin - 5*time.Millisecond), // 20ms <= 25ms
-	}
-	resp, err := RunClaimWork(tinyCtx, deps, ClaimWorkReq{
-		MaxItems: 1,
-		MaxWait:  MaxClaimWorkParkSlice,
-	})
-	if err != nil {
-		t.Fatalf("tiny deadline empty queue err = %v, want nil", err)
-	}
-	if len(resp.Items) != 0 {
-		t.Fatalf("tiny deadline empty queue items = %+v, want empty", resp.Items)
-	}
-	if hub.WaiterCount() != 0 {
-		t.Fatalf("WaiterCount = %d, want 0", hub.WaiterCount())
+	// 3. Tiny or already-past wall-clock deadline (<= Margin, including negative)
+	// performs ONE immediate attempt without parking (empty queue).
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{name: "below_margin", offset: DefaultClaimWorkMargin - 5*time.Millisecond},
+		{name: "past_negative", offset: -10 * time.Millisecond},
+	} {
+		tinyCtx := clockDeadlineContext{
+			Context:  context.Background(),
+			deadline: time.Now().Add(tc.offset),
+		}
+		resp, err := RunClaimWork(tinyCtx, deps, ClaimWorkReq{
+			MaxItems: 1,
+			MaxWait:  MaxClaimWorkParkSlice,
+		})
+		if err != nil {
+			t.Fatalf("%s empty queue err = %v, want nil", tc.name, err)
+		}
+		if len(resp.Items) != 0 {
+			t.Fatalf("%s empty queue items = %+v, want empty", tc.name, resp.Items)
+		}
+		if hub.WaiterCount() != 0 {
+			t.Fatalf("%s WaiterCount = %d, want 0", tc.name, hub.WaiterCount())
+		}
 	}
 
 	// 4. Tiny deadline (<= Margin) still claims immediately available work on its single attempt.
+	tinyCtx := clockDeadlineContext{
+		Context:  context.Background(),
+		deadline: time.Now().Add(DefaultClaimWorkMargin - 5*time.Millisecond),
+	}
 	ptr := testReadyHubPtr(4, 1)
 	if _, err := tbl.Enqueue(context.Background(), EnqueueReq{
 		Pointer: ptr,
@@ -679,7 +749,7 @@ func TestClaimWorkMarginAndMaxParkSlice(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Enqueue tiny-dl-item: %v", err)
 	}
-	resp, err = RunClaimWork(tinyCtx, deps, ClaimWorkReq{
+	resp, err := RunClaimWork(tinyCtx, deps, ClaimWorkReq{
 		MaxItems: 1,
 		MaxWait:  MaxClaimWorkParkSlice,
 	})

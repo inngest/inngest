@@ -34,7 +34,7 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 		return ErrStoreClosed
 	}
 
-	if !allowInstallMarker && s.fileExists(InstallMarkerFile) {
+	if !allowInstallMarker && (s.fileExists(InstallMarkerFile) || s.fileExists(QuarantineMarkerFile)) {
 		s.needsCatchup = true
 		return ErrNeedsCatchup
 	}

@@ -210,7 +210,8 @@ CONSTANTS
   BugPromoteWithoutFlushPending,           \* PromoteFollower unfences new primary without draining FlushPendingReplicated
   BugFollowerQuarantineSkipsMarkerFirst,   \* follower quarantine wipes coldDisk before writing durable installMarker
   BugFollowerPromoteStalePrefix,           \* PromoteFollower promotes follower missing quorum-committed prefix
-  BugFollowerOutOfOrderApply               \* follower applies newer committed LSN skipping earlier unapplied LSN
+  BugFollowerOutOfOrderApply,              \* follower applies newer committed LSN skipping earlier unapplied LSN
+  BugPromoteCommitSuffixWithoutFlush       \* PromoteFollower commits uncommitted follower WAL suffix & unfences without flushing pending apply
 
 VARIABLES
   wal,
@@ -441,10 +442,11 @@ InitFol == [
   needsCatchup    |-> FALSE,
   mustCatchup     |-> FALSE,
   installMarker   |-> FALSE,
-  quarPhase       |-> "none"
+  quarPhase       |-> "none",
+  installPhase    |-> "none"
 ]
 
-FolUsable == ~fol.needsCatchup /\ ~fol.mustCatchup /\ fol.quarPhase = "none"
+FolUsable == ~fol.needsCatchup /\ ~fol.mustCatchup /\ fol.quarPhase = "none" /\ fol.installPhase = "none"
 
 StaleIfActive(r) == IF r.active THEN [r EXCEPT !.stale = TRUE] ELSE r
 
@@ -1357,47 +1359,76 @@ FollowerCheckpoint ==
                            !.maxLSN         = Max(fol.cold.maxLSN, fol.appliedLSN)]]
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
-\* FollowerInstallSnapshot models WipeForInstall + chunk copy + ResetFromSnapshot
-\* on the follower from primary's exported 2-family snapshot `snap`, replacing any
-\* differing cold layout on the follower (or recovering from quarantine/catchup).
+\* helper: cold state installed on follower from primary's exported 2-family snapshot.
+FolInstalledColdFromSnap ==
+  LET pendingRetire == snap.hasSeg /\ ~snap.item.inCold
+      coldLive      == snap.hasSeg /\ snap.item.inCold /\ snap.item.status = "queued"
+  IN
+  [EmptyCold EXCEPT
+     !.segHasItem       = snap.hasSeg,
+     !.segEnqLSN        = IF snap.hasSeg THEN snap.item.enqLSN ELSE 0,
+     !.segLastMutLSN    = IF snap.hasSeg THEN Min(snap.item.lastMutLSN, snap.lsn) ELSE 0,
+     !.segPendingRetire = pendingRetire,
+     !.popWatermark     = pendingRetire,
+     !.idxState         = IF coldLive /\ snap.hasAux THEN "committed" ELSE "none",
+     !.ckptLSN          = snap.lsn,
+     !.ckptStatus       = snap.item.status,
+     !.ckptEnqLSN       = snap.item.enqLSN,
+     !.ckptLastMutLSN   = snap.item.lastMutLSN,
+     !.ckptLeaseGen     = snap.item.leaseGen,
+     !.ckptTombLSN      = snap.item.tombstoneLSN,
+     !.ckptPopped       = pendingRetire,
+     !.maxLSN           = snap.lsn]
+
+\* Phased follower snapshot install (matching WipeForInstall -> ReloadSnapshotFiles ->
+\* ResetFromSnapshot): a crash mid-install sees fol.installMarker = TRUE and keeps
+\* fol.needsCatchup latched across reopens until FollowerInstallSnapshot completes.
+FollowerBeginInstall ==
+  /\ EnableFollower
+  /\ Usable /\ snap.valid
+  /\ fol.quarPhase = "none" /\ fol.installPhase = "none"
+  /\ (fol.needsCatchup \/ fol.appliedLSN < snap.lsn \/ fol.cold.segHasItem # snap.hasSeg \/ fol.cold.ckptLSN # snap.lsn)
+  /\ fol' = [InitFol EXCEPT
+               !.fenced        = TRUE,
+               !.needsCatchup  = TRUE,
+               !.mustCatchup   = TRUE,
+               !.installMarker = TRUE,
+               !.installPhase  = "wiped"]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+FollowerReloadSnapshotFiles ==
+  /\ EnableFollower
+  /\ Usable /\ snap.valid
+  /\ fol.quarPhase = "none" /\ fol.installPhase = "wiped"
+  /\ fol' = [fol EXCEPT
+               !.cold          = FolInstalledColdFromSnap,
+               !.installMarker = IF BugRemoveMarkerBeforeWALReset THEN FALSE ELSE fol.installMarker,
+               !.installPhase  = "files_loaded"]
+  /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
+
+\* FollowerInstallSnapshot completes ResetFromSnapshot (AppendShardReset +
+\* CompleteSnapshotInstall) on the follower from primary's exported 2-family
+\* snapshot `snap`, removing installMarker and clearing needsCatchup only after
+\* WAL reset completes.
 FollowerInstallSnapshot ==
   /\ EnableFollower
   /\ Usable /\ snap.valid
-  /\ fol.quarPhase = "none"
-  /\ (fol.needsCatchup \/ fol.appliedLSN < snap.lsn \/ fol.cold.segHasItem # snap.hasSeg \/ fol.cold.ckptLSN # snap.lsn)
-  /\ LET pendingRetire == snap.hasSeg /\ ~snap.item.inCold
-         coldLive      == snap.hasSeg /\ snap.item.inCold /\ snap.item.status = "queued"
-         installedCold ==
-           [EmptyCold EXCEPT
-              !.segHasItem       = snap.hasSeg,
-              !.segEnqLSN        = IF snap.hasSeg THEN snap.item.enqLSN ELSE 0,
-              !.segLastMutLSN    = IF snap.hasSeg THEN Min(snap.item.lastMutLSN, snap.lsn) ELSE 0,
-              !.segPendingRetire = pendingRetire,
-              !.popWatermark     = pendingRetire,
-              !.idxState         = IF coldLive /\ snap.hasAux THEN "committed" ELSE "none",
-              !.ckptLSN          = snap.lsn,
-              !.ckptStatus       = snap.item.status,
-              !.ckptEnqLSN       = snap.item.enqLSN,
-              !.ckptLastMutLSN   = snap.item.lastMutLSN,
-              !.ckptLeaseGen     = snap.item.leaseGen,
-              !.ckptTombLSN      = snap.item.tombstoneLSN,
-              !.ckptPopped       = pendingRetire,
-              !.maxLSN           = snap.lsn]
-     IN
-     fol' = [fol EXCEPT
+  /\ fol.quarPhase = "none" /\ fol.installPhase = "files_loaded"
+  /\ fol' = [fol EXCEPT
                !.wal             = SubSeq(wal, 1, snap.lsn),
                !.commitLSN       = snap.lsn,
                !.persistedCommit = snap.lsn,
                !.appliedLSN      = snap.lsn,
                !.dramHot         = snap.item,
-               !.cold            = installedCold,
+               !.cold            = FolInstalledColdFromSnap,
                !.arenaFull       = FALSE,
                !.applyDiverged   = FALSE,
                !.fenced          = FALSE,
                !.needsCatchup    = FALSE,
                !.mustCatchup     = FALSE,
                !.installMarker   = FALSE,
-               !.quarPhase       = "none"]
+               !.quarPhase       = "none",
+               !.installPhase    = "none"]
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
 \* FollowerFence / FollowerUnfence model Shard.Fence / Shard.UnfenceFollower.
@@ -1572,59 +1603,81 @@ FollowerQuarantineStep2 ==
                  !.quarPhase     = "none"]
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
-\* PromoteFollower models PacificA failover: the old primary is fenced, the
-\* follower has the committed prefix and has drained pending applied records via
-\* FlushPendingReplicated (unless BugPromoteWithoutFlushPending /
-\* BugFollowerPromoteStalePrefix), and leadership swaps cleanly to the promoted
-\* follower while the demoted old primary becomes a fenced follower.
+\* PromoteFollower models PacificA failover (Replica.completePromotion): the old
+\* primary is fenced, the follower holds the committed prefix, commits any
+\* uncommitted follower WAL suffix (fol.commitLSN < Len(fol.wal)) via the term
+\* barrier, persists/flushes pending apply so appliedLSN = Len(fol.wal) before
+\* unfencing (unless BugPromoteWithoutFlushPending /
+\* BugPromoteCommitSuffixWithoutFlush / BugFollowerPromoteStalePrefix), and swaps
+\* leadership cleanly while the demoted old primary becomes a fenced follower.
 PromoteFollower ==
   /\ EnableFollower
   /\ failoverCount < MaxFailovers
   /\ fenced /\ ~inTransit /\ ~ckptCutActive /\ ~qReclaim.active /\ truncTarget = -1
   /\ FolUsable
   /\ (\/ (Len(fol.wal) >= quorumCommit
-          /\ fol.commitLSN >= quorumCommit
           /\ SubSeq(fol.wal, 1, quorumCommit) = committedLog)
       \/ BugFollowerPromoteStalePrefix)
   /\ ((fol.appliedLSN = fol.commitLSN /\ ~fol.arenaFull)
       \/ BugPromoteWithoutFlushPending)
-  /\ failoverCount' = failoverCount + 1
-  /\ wal' = fol.wal
-  /\ walCkpt' = 1
-  /\ commitLSN' = fol.commitLSN
-  /\ persistedCommit' = fol.persistedCommit
-  /\ primaryAppliedLSN' = fol.appliedLSN
-  /\ fenced' = FALSE
-  /\ truncTarget' = -1
-  /\ justRecovered' = FALSE
-  /\ overlay' = [i \in LSNs |->
-                   IF i > fol.appliedLSN /\ i <= Len(fol.wal)
-                   THEN fol.wal[i] ELSE NoRec]
-  /\ dramHot' = fol.dramHot
-  /\ inTransit' = FALSE
-  /\ coldDisk' = fol.cold
-  /\ AbortCkptCut
-  /\ qReclaim' = IdleReclaim
-  /\ snap' = EmptySnap
-  /\ installMarker' = FALSE
-  /\ needsCatchup' = FALSE
-  /\ mustCatchup' = FALSE
-  /\ quarPhase' = "none"
-  /\ installPhase' = "none"
-  /\ fol' = [wal             |-> wal,
-             commitLSN       |-> commitLSN,
-             persistedCommit |-> persistedCommit,
-             appliedLSN      |-> primaryAppliedLSN,
-             dramHot         |-> dramHot,
-             cold            |-> coldDisk,
-             arenaFull       |-> FALSE,
-             applyDiverged   |-> FALSE,
-             fenced          |-> TRUE,
-             needsCatchup    |-> needsCatchup,
-             mustCatchup     |-> mustCatchup,
-             installMarker   |-> installMarker,
-             quarPhase       |-> quarPhase]
-  /\ UNCHANGED <<quorumCommit, committedLog>>
+  /\ LET suffixUncommitted == fol.commitLSN < Len(fol.wal)
+         targetC == IF BugFollowerPromoteStalePrefix /\ Len(fol.wal) < quorumCommit
+                    THEN fol.commitLSN
+                    ELSE Len(fol.wal)
+         skipSuffixFlush == BugPromoteCommitSuffixWithoutFlush /\ suffixUncommitted
+         skipPendingFlush == BugPromoteWithoutFlushPending /\ fol.appliedLSN < fol.commitLSN
+         nextApplied == IF skipPendingFlush \/ skipSuffixFlush
+                        THEN fol.appliedLSN
+                        ELSE targetC
+         nextHot == IF nextApplied > fol.appliedLSN
+                    THEN FoldHot(fol.wal, fol.appliedLSN + 1, nextApplied, fol.dramHot)
+                    ELSE fol.dramHot
+         nextQuorum == IF BugFollowerPromoteStalePrefix /\ Len(fol.wal) < quorumCommit
+                       THEN quorumCommit
+                       ELSE Max(quorumCommit, targetC)
+         nextCommittedLog == IF targetC > Len(committedLog) /\ ~BugFollowerPromoteStalePrefix
+                             THEN fol.wal
+                             ELSE committedLog
+     IN
+     /\ failoverCount' = failoverCount + 1
+     /\ wal' = fol.wal
+     /\ walCkpt' = 1
+     /\ quorumCommit' = nextQuorum
+     /\ commitLSN' = targetC
+     /\ persistedCommit' = fol.persistedCommit
+     /\ primaryAppliedLSN' = nextApplied
+     /\ fenced' = FALSE
+     /\ truncTarget' = -1
+     /\ justRecovered' = FALSE
+     /\ overlay' = [i \in LSNs |->
+                      IF i > nextApplied /\ i <= Len(fol.wal)
+                      THEN fol.wal[i] ELSE NoRec]
+     /\ dramHot' = nextHot
+     /\ inTransit' = FALSE
+     /\ coldDisk' = fol.cold
+     /\ AbortCkptCut
+     /\ qReclaim' = IdleReclaim
+     /\ snap' = EmptySnap
+     /\ installMarker' = FALSE
+     /\ needsCatchup' = FALSE
+     /\ mustCatchup' = FALSE
+     /\ quarPhase' = "none"
+     /\ installPhase' = "none"
+     /\ committedLog' = nextCommittedLog
+     /\ fol' = [wal             |-> wal,
+                commitLSN       |-> commitLSN,
+                persistedCommit |-> persistedCommit,
+                appliedLSN      |-> primaryAppliedLSN,
+                dramHot         |-> dramHot,
+                cold            |-> coldDisk,
+                arenaFull       |-> FALSE,
+                applyDiverged   |-> FALSE,
+                fenced          |-> TRUE,
+                needsCatchup    |-> needsCatchup,
+                mustCatchup     |-> mustCatchup,
+                installMarker   |-> installMarker,
+                quarPhase       |-> quarPhase,
+                installPhase    |-> "none"]
 
 Next ==
   \/ StageEnqueue \/ StageClaim \/ StageAck \/ StageUnclaim \/ StageRequeue
@@ -1638,7 +1691,8 @@ Next ==
   \/ BeginInstall \/ ReloadSnapshotFiles \/ AppendShardReset \/ CompleteSnapshotInstall
   \/ FollowerReplicate \/ FollowerAdvanceCommit \/ FollowerPersistCommit
   \/ FollowerSpillToCold \/ FollowerApplierRecover \/ FollowerCheckpoint
-  \/ FollowerInstallSnapshot \/ FollowerFence \/ FollowerUnfence
+  \/ FollowerBeginInstall \/ FollowerReloadSnapshotFiles \/ FollowerInstallSnapshot
+  \/ FollowerFence \/ FollowerUnfence
   \/ FollowerFlushPending \/ FollowerTruncateUnapplied
   \/ FollowerCrashAndRecover \/ FollowerWALExternalLoss
   \/ FollowerQuarantineStep1 \/ FollowerQuarantineStep2

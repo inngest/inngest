@@ -46,6 +46,12 @@ type coldBlockChecker interface {
 	HasBlockFiles() (bool, error)
 }
 
+type coldQuarantineMarker interface {
+	HasQuarantineMarker() bool
+	WriteQuarantineMarker() error
+	RemoveQuarantineMarker() error
+}
+
 type coldIndexQuarantiner interface {
 	Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error
 }
@@ -333,6 +339,50 @@ func (s *Shard) WithTable(fn func(*Table) error) error {
 	return fn(tbl)
 }
 
+// withTablePinned runs fn against the shard's active Table while pinning the
+// Table open against concurrent snapshot installs and Close without rejecting
+// fenced or follower shards. When wait is true, it waits out any active
+// opPauseCount; when wait is false (for non-blocking callers such as
+// NotifyPersistedCommit that may run while opPauseCount > 0 or under applyMu /
+// WithTable), it returns ErrFenced immediately if ops are paused.
+func (s *Shard) withTablePinned(wait bool, fn func(*Table) error) error {
+	s.applyStateMu.Lock()
+	if wait {
+		for s.opPauseCount > 0 && !s.closed.Load() && !s.closing.Load() {
+			s.applyCond.Wait()
+		}
+	} else if s.opPauseCount > 0 {
+		s.applyStateMu.Unlock()
+		return ErrFenced
+	}
+	if s.closed.Load() || s.closing.Load() {
+		s.applyStateMu.Unlock()
+		return ErrClosed
+	}
+	if s.needsCatchup.Load() || s.installing.Load() {
+		s.applyStateMu.Unlock()
+		return coldqueue.ErrNeedsCatchup
+	}
+	tbl := s.table.Load()
+	if tbl == nil {
+		s.applyStateMu.Unlock()
+		return ErrClosed
+	}
+	s.opActive++
+	s.applyStateMu.Unlock()
+
+	defer func() {
+		s.applyStateMu.Lock()
+		s.opActive--
+		if s.opActive == 0 {
+			s.applyCond.Broadcast()
+		}
+		s.applyStateMu.Unlock()
+	}()
+
+	return fn(tbl)
+}
+
 // pauseAndDrainOps blocks new WithTable calls and waits for all in-flight
 // WithTable calls to finish. Callers MUST call pauseAndDrainOps BEFORE locking
 // reclaimMu (15) or applyMu (16) because an in-flight Table operation may
@@ -350,6 +400,9 @@ func (s *Shard) resumeOps() {
 	s.applyStateMu.Lock()
 	if s.opPauseCount > 0 {
 		s.opPauseCount--
+	}
+	if s.opPauseCount == 0 {
+		s.applyCond.Broadcast()
 	}
 	s.applyStateMu.Unlock()
 }
@@ -388,11 +441,16 @@ func isFatalShardError(err error) bool {
 	}
 	if errors.Is(err, ErrArenaFull) ||
 		errors.Is(err, ErrOverlayFull) ||
+		errors.Is(err, errTransientColdIdxRead) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, ErrClosed) ||
 		errors.Is(err, ErrColdIndexClosed) ||
-		errors.Is(err, coldqueue.ErrStoreClosed) {
+		errors.Is(err, coldqueue.ErrStoreClosed) ||
+		errors.Is(err, ErrNeedCatchup) ||
+		errors.Is(err, coldqueue.ErrNeedsCatchup) ||
+		errors.Is(err, coldqueue.ErrSnapshotTooNew) ||
+		errors.Is(err, ErrFenced) {
 		return false
 	}
 	return true
@@ -459,7 +517,10 @@ func (s *Shard) UnhealthyError() error {
 		}
 	}
 	if tbl := s.table.Load(); tbl != nil {
-		if err := tbl.LastColdIdxError(); isFatalShardError(err) {
+		if err := tbl.LastColdFatalError(); isFatalShardError(err) {
+			return err
+		}
+		if err := tbl.LastColdIdxFatalError(); isFatalShardError(err) {
 			return err
 		}
 		if err := tbl.LastApplyError(); isFatalShardError(err) {
@@ -511,9 +572,10 @@ func (s *Shard) NotifyPersistedCommit() {
 	}
 	if s.wal != nil {
 		if p := s.wal.PersistedCommittedLSN(s.shardID); p > 0 {
-			if tbl := s.table.Load(); tbl != nil {
+			_ = s.withTablePinned(false, func(tbl *Table) error {
 				tbl.SetPersistedCommitLSN(p)
-			}
+				return nil
+			})
 		}
 	}
 	if !s.deferApply || s.applyWakeCh == nil {
@@ -538,9 +600,12 @@ func (s *Shard) maybeNotifyOverlayPressure() {
 	}
 }
 
+const maxApplierTransientColdIdxRetries = 50
+
 func (s *Shard) runApplier() {
 	defer close(s.applyDoneCh)
 	backoff := applierMinBackoff
+	transientColdRetries := 0
 	retryCh := make(chan struct{}, 1)
 	var retryTimer sys.Timer
 	stopTimer := func() {
@@ -573,9 +638,10 @@ func (s *Shard) runApplier() {
 		default:
 		}
 
-		needRetry := s.runApplierStep()
+		needRetry := s.runApplierStepWithCounter(&transientColdRetries)
 		if !needRetry {
 			backoff = applierMinBackoff
+			transientColdRetries = 0
 			stopTimer()
 			continue
 		}
@@ -593,6 +659,10 @@ func (s *Shard) runApplier() {
 }
 
 func (s *Shard) runApplierStep() (needRetry bool) {
+	return s.runApplierStepWithCounter(nil)
+}
+
+func (s *Shard) runApplierStepWithCounter(transientColdRetries *int) (needRetry bool) {
 	if s.closed.Load() || s.closing.Load() {
 		return false
 	}
@@ -620,6 +690,39 @@ func (s *Shard) runApplierStep() (needRetry bool) {
 		s.applyStateMu.Unlock()
 	}()
 
+	handleApplyErr := func(err error, prevApplied uint64) (retryLater bool, stop bool) {
+		if errors.Is(err, ErrArenaFull) {
+			if transientColdRetries != nil {
+				*transientColdRetries = 0
+			}
+			return false, false // caller handles spill/headroom recovery
+		}
+		if errors.Is(err, errTransientColdIdxRead) {
+			if tbl.AppliedLSN() > prevApplied && transientColdRetries != nil {
+				*transientColdRetries = 0
+			}
+			n := 1
+			if transientColdRetries != nil {
+				*transientColdRetries++
+				n = *transientColdRetries
+			}
+			if n < maxApplierTransientColdIdxRetries {
+				return true, false
+			}
+			// Persistent failure across bounded retries: escalate to fatal
+			// without the transient wrapper so UnhealthyError surfaces it.
+			s.recordFatalErr(gen, fmt.Errorf("queue: persistent cold index read error after %d retries: %v", n, err))
+			return false, true
+		}
+		if !isFatalShardError(err) {
+			// Non-fatal lifecycle errors (ErrNeedsCatchup, ErrFenced, ErrClosed,
+			// etc.) stop this applier pass cleanly without latching fatalErr.
+			return false, true
+		}
+		s.recordFatalErr(gen, err)
+		return false, true
+	}
+
 	for {
 		if s.closed.Load() || s.closing.Load() || s.resetGen.Load() != gen || s.applyPaused.Load() > 0 {
 			return false
@@ -629,20 +732,28 @@ func (s *Shard) runApplierStep() (needRetry bool) {
 			return false
 		}
 
-		if tbl.LastApplyError() == nil {
+		lastErr := tbl.LastApplyError()
+		if lastErr == nil || errors.Is(lastErr, errTransientColdIdxRead) {
+			prevApplied := tbl.AppliedLSN()
 			err := tbl.Apply(committed)
 			if err == nil {
+				if transientColdRetries != nil {
+					*transientColdRetries = 0
+				}
 				if tbl.AppliedLSN() >= s.committedLSN.Load() && tbl.LastApplyError() == nil {
 					return false
 				}
 				continue
 			}
-			if !errors.Is(err, ErrArenaFull) {
-				s.recordFatalErr(gen, err)
+			retryLater, stop := handleApplyErr(err, prevApplied)
+			if retryLater {
+				return true
+			}
+			if stop {
 				return false
 			}
-		} else if !errors.Is(tbl.LastApplyError(), ErrArenaFull) {
-			s.recordFatalErr(gen, tbl.LastApplyError())
+		} else if !errors.Is(lastErr, ErrArenaFull) {
+			s.recordFatalErr(gen, lastErr)
 			return false
 		}
 
@@ -659,6 +770,11 @@ func (s *Shard) runApplierStep() (needRetry bool) {
 						s.recordFatalErr(gen, pErr)
 						return false
 					}
+					if errors.Is(pErr, ErrClosed) || errors.Is(pErr, ErrFenced) ||
+						errors.Is(pErr, coldqueue.ErrNeedsCatchup) || errors.Is(pErr, ErrNeedCatchup) ||
+						errors.Is(pErr, coldqueue.ErrStoreClosed) {
+						return false
+					}
 					return true
 				}
 				targetPersist = s.wal.PersistedCommittedLSN(s.shardID)
@@ -668,11 +784,24 @@ func (s *Shard) runApplierStep() (needRetry bool) {
 			tbl.SetPersistedCommitLSN(targetPersist)
 		}
 
-		tbl.spillForArenaHeadroom()
+		if sErr := tbl.spillForArenaHeadroom(); sErr != nil {
+			if isFatalShardError(sErr) {
+				s.recordFatalErr(gen, sErr)
+				return false
+			}
+			if errors.Is(sErr, ErrClosed) || errors.Is(sErr, ErrFenced) ||
+				errors.Is(sErr, coldqueue.ErrNeedsCatchup) || errors.Is(sErr, ErrNeedCatchup) ||
+				errors.Is(sErr, coldqueue.ErrStoreClosed) {
+				return false
+			}
+		}
 
 		prevApplied := tbl.AppliedLSN()
 		err := tbl.Apply(committed)
 		if err == nil {
+			if transientColdRetries != nil {
+				*transientColdRetries = 0
+			}
 			if tbl.AppliedLSN() >= s.committedLSN.Load() && tbl.LastApplyError() == nil {
 				return false
 			}
@@ -685,8 +814,8 @@ func (s *Shard) runApplierStep() (needRetry bool) {
 			}
 			return true
 		}
-		s.recordFatalErr(gen, err)
-		return false
+		retryLater, _ := handleApplyErr(err, prevApplied)
+		return retryLater
 	}
 }
 
@@ -698,11 +827,22 @@ func (s *Shard) drainTableApplyToLocked(tbl *Table, targetLSN uint64) error {
 	if tbl == nil || targetLSN == 0 {
 		return nil
 	}
+	transientColdRetries := 0
 	for {
 		prevApplied := tbl.AppliedLSN()
 		err := tbl.Commit(targetLSN)
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, errTransientColdIdxRead) {
+			if tbl.AppliedLSN() > prevApplied {
+				transientColdRetries = 0
+			}
+			transientColdRetries++
+			if transientColdRetries < 5 {
+				continue
+			}
+			return err
 		}
 		if !errors.Is(err, ErrArenaFull) {
 			return err
@@ -723,7 +863,9 @@ func (s *Shard) drainTableApplyToLocked(tbl *Table, targetLSN uint64) error {
 			tbl.SetPersistedCommitLSN(persistTarget)
 		}
 		if s.cold != nil {
-			tbl.spillForArenaHeadroom()
+			if sErr := tbl.spillForArenaHeadroom(); sErr != nil && isFatalShardError(sErr) {
+				return sErr
+			}
 		}
 		err = tbl.Apply(targetLSN)
 		if err == nil {
@@ -932,6 +1074,19 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 	}
 
 	if len(recs) > 0 {
+		// Validate RecTermBarrier payloads strictly BEFORE durably appending to
+		// the WAL so malformed barriers never advance WAL state.
+		for i := range recs {
+			if recs[i].ShardID != s.shardID {
+				continue
+			}
+			if recs[i].Type == wal.RecTermBarrier && len(recs[i].Payload) > 0 {
+				if _, err := wal.DecodeTermBarrier(recs[i].Payload); err != nil {
+					return err
+				}
+			}
+		}
+
 		hasResetOrTrunc := s.hasResetOrTruncate(recs)
 		if hasResetOrTrunc {
 			s.pauseAndDrainApply()
@@ -951,6 +1106,33 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 						return err
 					}
 					if !ok {
+						// Advance commit on the ALREADY-DURABLE WAL prefix BEFORE
+						// rejecting the new batch with ErrOverlayFull. Otherwise a
+						// follower whose overlay filled with uncommitted records
+						// would reject every leader resend without ever learning
+						// leaderCommittedLSN and could never drain.
+						existingMax := s.walLastLSN.Load()
+						if s.wal != nil {
+							if dur := s.DurableLSN(); dur > existingMax {
+								existingMax = dur
+							}
+							if staged := s.wal.ShardStagedLSN(s.shardID); staged > existingMax {
+								existingMax = staged
+							}
+						}
+						commitTarget := min(leaderCommittedLSN, existingMax)
+						if commitTarget > 0 {
+							tbl.AdvanceCommit(commitTarget)
+							if tbl.LastApplyError() == nil {
+								_ = tbl.Apply(commitTarget)
+							}
+							if s.wal != nil {
+								s.wal.RecordCommittedLSN(s.shardID, commitTarget)
+							}
+							if s.advanceCommittedLSN(commitTarget) {
+								s.broadcastCommitWaiters()
+							}
+						}
 						if s.onOverlayPressure != nil {
 							s.onOverlayPressure()
 						}
@@ -965,13 +1147,11 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 			return err
 		}
 
-		if err := s.applyWALRecordsLocked(recs, s.deferApply); err != nil {
-			if errors.Is(err, ErrOverlayFull) {
-				if s.onOverlayPressure != nil {
-					s.onOverlayPressure()
-				}
-				s.NotifyPersistedCommit()
-			}
+		// Once records are durably in the WAL, admit them into the overlay
+		// unboundedly so a racing overlay consumer or reset/truncate batch can
+		// never fail post-WAL with ErrOverlayFull and falsely diverge the
+		// follower.
+		if err := s.applyWALRecordsLocked(recs, false); err != nil {
 			return err
 		}
 	}
@@ -985,16 +1165,16 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 	commitTarget := min(leaderCommittedLSN, maxLSN)
 	tbl := s.table.Load()
 	if commitTarget > 0 {
-		raised := s.advanceCommittedLSN(commitTarget)
-		if s.wal != nil {
-			s.wal.RecordCommittedLSN(s.shardID, commitTarget)
-		}
 		if tbl != nil {
 			tbl.AdvanceCommit(commitTarget)
 			if tbl.LastApplyError() == nil {
 				_ = tbl.Apply(commitTarget)
 			}
 		}
+		if s.wal != nil {
+			s.wal.RecordCommittedLSN(s.shardID, commitTarget)
+		}
+		raised := s.advanceCommittedLSN(commitTarget)
 		if raised {
 			s.broadcastCommitWaiters()
 		}
@@ -1051,6 +1231,9 @@ func (s *Shard) FlushPendingReplicatedContext(ctx context.Context) error {
 	if s.closed.Load() || s.closing.Load() {
 		return ErrClosed
 	}
+	if s.needsCatchup.Load() || s.installing.Load() {
+		return coldqueue.ErrNeedsCatchup
+	}
 	if err := s.UnhealthyError(); err != nil {
 		return err
 	}
@@ -1063,18 +1246,27 @@ func (s *Shard) FlushPendingReplicatedContext(ctx context.Context) error {
 		if s.closed.Load() || s.closing.Load() {
 			return ErrClosed
 		}
+		if s.needsCatchup.Load() || s.installing.Load() {
+			return coldqueue.ErrNeedsCatchup
+		}
 		if err := s.UnhealthyError(); err != nil {
 			return err
 		}
 
 		s.applyStateMu.Lock()
+		if s.closed.Load() || s.closing.Load() {
+			s.applyStateMu.Unlock()
+			return ErrClosed
+		}
 		wait := s.flushPending
 		joined := wait != nil
 		if !joined {
 			gen := s.resetGen.Load()
 			wait = &flushPendingWait{done: make(chan struct{})}
 			s.flushPending = wait
+			s.flushWG.Add(1)
 			go func(w *flushPendingWait, gen uint64) {
+				defer s.flushWG.Done()
 				err := s.FlushPendingReplicated()
 				if err != nil {
 					s.recordFlushErr(gen, err)
@@ -1097,6 +1289,9 @@ func (s *Shard) FlushPendingReplicatedContext(ctx context.Context) error {
 			if wait.err != nil {
 				return wait.err
 			}
+			if s.installing.Load() || s.needsCatchup.Load() {
+				return coldqueue.ErrNeedsCatchup
+			}
 			curCommitted := s.committedLSN.Load()
 			needTarget := min(target, curCommitted)
 			tbl := s.table.Load()
@@ -1106,7 +1301,7 @@ func (s *Shard) FlushPendingReplicatedContext(ctx context.Context) error {
 				applied = tbl.AppliedLSN()
 				lastErr = tbl.LastApplyError()
 			}
-			if !joined || needTarget == 0 || (applied >= needTarget && lastErr == nil) || s.installing.Load() || s.needsCatchup.Load() {
+			if !joined || needTarget == 0 || (applied >= needTarget && lastErr == nil) {
 				return nil
 			}
 		case <-ctx.Done():
@@ -1420,44 +1615,55 @@ func (s *Shard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64) e
 // Startup Quarantine Helpers (D3)
 // ============================================================================
 
-// handleMarkedStartupLocked finishes quarantining local cold data that was
-// ahead of the WAL if a previous crash happened between WriteInstallMarker and
-// Quarantine; otherwise it enters catchup empty (wiping any partial install
-// while keeping the durable install marker intact).
-func (s *Shard) handleMarkedStartupLocked(ctx context.Context) error {
-	hasBlocks := false
-	if bc, ok := s.cold.(coldBlockChecker); ok {
-		var err error
-		hasBlocks, err = bc.HasBlockFiles()
-		if err != nil {
-			return err
-		}
-	}
-	idxEpoch := uint64(0)
-	if s.coldIdx != nil {
-		idxEpoch = s.coldIdx.MaxWrittenEpoch()
-	}
-
-	if (hasBlocks || idxEpoch > 0) && s.wal != nil {
-		if err := s.wal.Flush(); err != nil {
-			return err
-		}
-		walSt, _ := s.wal.ShardState(s.shardID)
-		var coldHighLSN uint64
-		if hasBlocks {
-			if phased, ok := s.cold.(coldqueue.InstallPhasedColdStore); ok {
-				if recErr := phased.ReloadSnapshotFiles(ctx); recErr == nil {
-					coldMax := s.cold.MaxPersistedLSN()
-					var ckptLSN uint64
-					if ck, ok := s.cold.LatestCheckpoint(s.vshard); ok {
-						ckptLSN = ck.CheckpointLSN
-					}
-					coldHighLSN = max(coldMax, ckptLSN)
-				}
+// handleMarkedStartupLocked finishes quarantining any remaining cold blocks
+// and/or ColdIndex data when a dedicated quarantine marker is present (even if
+// walSt.DurableLSN > 0 after a crash between cold.Quarantine and
+// coldIdx.Quarantine), then removes the quarantine marker and enters catchup
+// empty. When ONLY coldqueue.install.inprogress is present (crash mid-snapshot
+// install), it wipes local data cleanly without false-quarantining partial
+// snapshot blocks.
+func (s *Shard) handleMarkedStartupLocked(ctx context.Context, hasQuarMarker bool) error {
+	if hasQuarMarker {
+		hasBlocks := false
+		if bc, ok := s.cold.(coldBlockChecker); ok {
+			var err error
+			hasBlocks, err = bc.HasBlockFiles()
+			if err != nil {
+				return err
 			}
 		}
-		if coldHighLSN > walSt.DurableLSN || (walSt.DurableLSN == 0 && idxEpoch > 0) {
-			if err := s.quarantineLocalLocked(coldHighLSN, walSt.DurableLSN); err != nil {
+		idxEpoch := uint64(0)
+		if s.coldIdx != nil {
+			idxEpoch = s.coldIdx.MaxWrittenEpoch()
+		}
+		if hasBlocks || idxEpoch > 0 {
+			var walDurableLSN uint64
+			if s.wal != nil {
+				if err := s.wal.Flush(); err != nil {
+					return err
+				}
+				walSt, _ := s.wal.ShardState(s.shardID)
+				walDurableLSN = walSt.DurableLSN
+			}
+			var coldHighLSN uint64
+			if hasBlocks {
+				if phased, ok := s.cold.(coldqueue.InstallPhasedColdStore); ok {
+					if recErr := phased.ReloadSnapshotFiles(ctx); recErr == nil {
+						coldMax := s.cold.MaxPersistedLSN()
+						var ckptLSN uint64
+						if ck, ok := s.cold.LatestCheckpoint(s.vshard); ok {
+							ckptLSN = ck.CheckpointLSN
+						}
+						coldHighLSN = max(coldMax, ckptLSN)
+					}
+				}
+			}
+			if err := s.quarantineLocalLocked(coldHighLSN, walDurableLSN); err != nil {
+				return err
+			}
+		}
+		if qm, ok := s.cold.(coldQuarantineMarker); ok {
+			if err := qm.RemoveQuarantineMarker(); err != nil {
 				return err
 			}
 		}

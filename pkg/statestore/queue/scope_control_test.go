@@ -390,3 +390,173 @@ func TestScopeControl_StalePriorityVersionAndZeroScopePause(t *testing.T) {
 		t.Fatalf("ResolvePriority after failed Enqueue = %d, want 100 (piggyback leaked!)", got)
 	}
 }
+
+func TestScopeControl_ExplicitPriorityLWWAndClearTombstoneAcrossCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	tbl, log, clk, _, _ := newTestTable(t)
+	defer func() { _ = tbl.Close() }()
+
+	l1 := makeScopeID(10)
+	l4 := makeScopeID(40)
+	ptr := makeScopedPtr(10, 20, 30, 40, 1, 777)
+
+	// Set L1 base priority = 150 (unversioned).
+	if err := tbl.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelL1,
+		ScopeID:  l1,
+		Priority: 150,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("set L1: %v", err)
+	}
+
+	// 1. Explicit LWW: Version 5 sets L4=500; stale explicit Version 3 MUST be ignored.
+	if err := tbl.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelL4,
+		ScopeID:  l4,
+		Priority: 500,
+		Version:  5,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("set L4 v5: %v", err)
+	}
+	if err := tbl.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelL4,
+		ScopeID:  l4,
+		Priority: 999,
+		Version:  3,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("set L4 stale v3: %v", err)
+	}
+	if got := tbl.ResolvePriority(ptr); got != 500 {
+		t.Fatalf("ResolvePriority after stale explicit v3 = %d, want 500", got)
+	}
+
+	// 2. Explicit clear with Version 6 retains tombstone and falls back to L1=150.
+	if err := tbl.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelL4,
+		ScopeID:  l4,
+		Priority: 0,
+		Version:  6,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("clear L4 v6: %v", err)
+	}
+	if got := tbl.ResolvePriority(ptr); got != 150 {
+		t.Fatalf("ResolvePriority after explicit clear v6 = %d, want L1 fallback 150", got)
+	}
+
+	// Also set & clear a Pointer-level explicit priority with Version 2.
+	if err := tbl.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelPointer,
+		Pointer:  ptr,
+		Priority: 800,
+		Version:  1,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("set ptr v1: %v", err)
+	}
+	if err := tbl.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelPointer,
+		Pointer:  ptr,
+		Priority: 0,
+		Version:  2,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("clear ptr v2: %v", err)
+	}
+	if got := tbl.ResolvePriority(ptr); got != 150 {
+		t.Fatalf("ResolvePriority after ptr clear v2 = %d, want 150", got)
+	}
+
+	// 3. PauseScope(v2) -> UnpauseScope(v3) -> stale PauseScope(v1) MUST NOT re-pause.
+	if err := tbl.PauseScope(ctx, PauseScopeReq{Level: ScopeLevelL4, ScopeID: l4, Version: 2}); err != nil {
+		t.Fatalf("PauseScope v2: %v", err)
+	}
+	if !tbl.IsScopePaused(ScopeLevelL4, l4) {
+		t.Fatalf("expected L4 paused at v2")
+	}
+	if err := tbl.UnpauseScope(ctx, PauseScopeReq{Level: ScopeLevelL4, ScopeID: l4, Version: 3}); err != nil {
+		t.Fatalf("UnpauseScope v3: %v", err)
+	}
+	if tbl.IsScopePaused(ScopeLevelL4, l4) {
+		t.Fatalf("expected L4 unpaused at v3")
+	}
+	if err := tbl.PauseScope(ctx, PauseScopeReq{Level: ScopeLevelL4, ScopeID: l4, Version: 1}); err != nil {
+		t.Fatalf("stale PauseScope v1: %v", err)
+	}
+	if tbl.IsScopePaused(ScopeLevelL4, l4) {
+		t.Fatalf("stale PauseScope v1 resurrected paused state after UnpauseScope v3")
+	}
+
+	// 4. Checkpoint & Restore MUST preserve both cleared explicit priority tombstones AND pause versions.
+	tbl.SetPersistedCommitLSN(log.LastLSN())
+	ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN())
+	if err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+
+	tbl2, _, _, _, _ := newTestTable(t)
+	defer func() { _ = tbl2.Close() }()
+	if err := tbl2.RestoreFromCheckpoint(ckpt); err != nil {
+		t.Fatalf("RestoreFromCheckpoint: %v", err)
+	}
+
+	// Delayed stale explicit retry (L4 v5 < v6, ptr v1 < v2) MUST NOT resurrect priority!
+	if err := tbl2.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelL4,
+		ScopeID:  l4,
+		Priority: 500,
+		Version:  5,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("delayed L4 v5 after restore: %v", err)
+	}
+	if err := tbl2.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelPointer,
+		Pointer:  ptr,
+		Priority: 800,
+		Version:  1,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("delayed ptr v1 after restore: %v", err)
+	}
+	// Delayed non-explicit PriorityHint (v6 <= cleared explicit v6) MUST NOT resurrect priority!
+	if _, err := tbl2.Enqueue(ctx, EnqueueReq{
+		Pointer:            ptr,
+		ItemID:             []byte("stale-hint-after-clear"),
+		GroupID:            makeGroupIDWithTS(clk.NowMS(), 1),
+		AtMS:               clk.NowMS(),
+		PriorityHint:       600,
+		PriorityVersion:    6,
+		PriorityScopeLevel: ScopeLevelL4,
+	}); err != nil {
+		t.Fatalf("Enqueue with stale hint v6: %v", err)
+	}
+	if got := tbl2.ResolvePriority(ptr); got != 150 {
+		t.Fatalf("ResolvePriority after stale retries post-restore = %d, want 150", got)
+	}
+
+	// Delayed stale PauseScope(v2 < v3) after restore MUST NOT re-pause L4!
+	if err := tbl2.PauseScope(ctx, PauseScopeReq{Level: ScopeLevelL4, ScopeID: l4, Version: 2}); err != nil {
+		t.Fatalf("delayed PauseScope v2 after restore: %v", err)
+	}
+	if tbl2.IsScopePaused(ScopeLevelL4, l4) {
+		t.Fatalf("stale PauseScope v2 after restore resurrected pause state")
+	}
+
+	// Newer explicit Version 7 succeeds cleanly!
+	if err := tbl2.SetScopePriority(ctx, SetScopePriorityReq{
+		Level:    ScopeLevelL4,
+		ScopeID:  l4,
+		Priority: 700,
+		Version:  7,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("new L4 v7 after restore: %v", err)
+	}
+	if got := tbl2.ResolvePriority(ptr); got != 700 {
+		t.Fatalf("ResolvePriority after new L4 v7 = %d, want 700", got)
+	}
+}

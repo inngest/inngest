@@ -365,6 +365,8 @@ type Table struct {
 	// failed. Guarded by coldGateMu; cleared on clean PromoteDue and restore.
 	stormPromotedInFlight map[ItemKey]uint64
 	unscrubbedDropLSN     atomic.Uint64
+	lastColdFatalErr      atomic.Pointer[error]
+	lastColdMaintErr      atomic.Pointer[error]
 	lastColdIdxFatalErr   atomic.Pointer[error]
 	lastColdIdxRetryErr   atomic.Pointer[error]
 	hasEverSpilled        atomic.Bool
@@ -556,11 +558,42 @@ func (t *Table) ArenaAllocatedBytes() int64 {
 	return t.arena.AllocatedBytes()
 }
 
+// LastAppliedNowMS returns the highest wall-clock timestamp (ms) observed on
+// any applied mutation (or restored from a 0x13 checkpoint).
+func (t *Table) LastAppliedNowMS() int64 {
+	return t.lastAppliedNowMS.Load()
+}
+
+// EffectiveNowMS clamps rawNowMS monotonically at or above LastAppliedNowMS so
+// a primary with a slightly lagging local clock after failover never skips
+// pointers promoted at lastAppliedNowMS or computes negative ages.
+func (t *Table) EffectiveNowMS(rawNowMS int64) int64 {
+	return max(rawNowMS, t.lastAppliedNowMS.Load())
+}
+
 // stampedNowMS returns a wall-clock timestamp clamped monotonically at or above
 // the highest NowMS already applied from the WAL so leader failovers onto a
 // slightly lagging host clock never stamp backwards WAL timestamps.
 func (t *Table) stampedNowMS() int64 {
-	return max(t.clock.NowMS(), t.lastAppliedNowMS.Load())
+	return t.EffectiveNowMS(t.clock.NowMS())
+}
+
+// allocLeaseToken atomically advances the 44-bit per-shard lease sequence while
+// preserving the top-20-bit leaseTokenPrefix so 44-bit rollover wraps to
+// prefix|1 instead of overflowing into the shard ID prefix.
+func (t *Table) allocLeaseToken() uint64 {
+	prefix := t.leaseTokenPrefix
+	for {
+		cur := t.nextLeaseToken.Load()
+		seq := ((cur & LeaseTokenSeqMask) + 1) & LeaseTokenSeqMask
+		if seq == 0 {
+			seq = 1
+		}
+		next := prefix | seq
+		if t.nextLeaseToken.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
 }
 
 // advanceLastAppliedNowMS monotonically raises the highest applied WAL NowMS.
@@ -583,6 +616,77 @@ func (t *Table) LastApplyError() error {
 		return *p
 	}
 	return nil
+}
+
+func isIgnorableColdErr(err error) bool {
+	return err == nil ||
+		errors.Is(err, ErrArenaFull) ||
+		errors.Is(err, ErrOverlayFull) ||
+		errors.Is(err, ErrFenced) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrClosed) ||
+		errors.Is(err, coldqueue.ErrStoreClosed) ||
+		errors.Is(err, coldqueue.ErrNeedsCatchup) ||
+		errors.Is(err, coldqueue.ErrSnapshotTooNew)
+}
+
+// recordColdFatalErr latches a critical data-path cold storage I/O error
+// (AppendFIFO, PutFuture, FlushUpTo, WriteCheckpoint, PopFIFO, AdvanceWheel*,
+// DropPointerFIFO, DropBlocksInGroupTSRange), ignoring benign cancellation,
+// close, pressure, and catchup/snapshot-bound sentinels, so Shard.UnhealthyError
+// surfaces fatal ENOSPC/EIO failures.
+func (t *Table) recordColdFatalErr(err error) {
+	if isIgnorableColdErr(err) {
+		return
+	}
+	errCopy := err
+	t.lastColdFatalErr.Store(&errCopy)
+}
+
+// recordColdMaintErr records an optional cold maintenance I/O error
+// (TrimDeadHead, TrimDeadWheel, DefragStepItems) surfaced via BackgroundError
+// ONLY (never Shard.UnhealthyError) and cleared automatically on the next
+// clean MaintainCold pass.
+func (t *Table) recordColdMaintErr(err error) {
+	if isIgnorableColdErr(err) {
+		return
+	}
+	errCopy := err
+	t.lastColdMaintErr.Store(&errCopy)
+}
+
+// clearColdMaintErr clears any previously recorded optional maintenance cold error.
+func (t *Table) clearColdMaintErr() {
+	t.lastColdMaintErr.Store(nil)
+}
+
+// LastColdFatalError returns the most recent critical data-path cold storage
+// I/O error recorded on this Table, or nil when healthy.
+func (t *Table) LastColdFatalError() error {
+	if p := t.lastColdFatalErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// LastColdMaintError returns the most recent optional cold maintenance I/O
+// error recorded on this Table, or nil once cleared by a clean MaintainCold pass.
+func (t *Table) LastColdMaintError() error {
+	if p := t.lastColdMaintErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// LastColdError returns the most recent cold storage I/O error recorded on this
+// Table (prioritizing critical data-path fatal errors over optional maintenance
+// errors), or nil when healthy.
+func (t *Table) LastColdError() error {
+	if err := t.LastColdFatalError(); err != nil {
+		return err
+	}
+	return t.LastColdMaintError()
 }
 
 // recordColdIdxFatalErr latches an unrecoverable ColdIndex write-divergence
@@ -608,11 +712,18 @@ func (t *Table) recordColdIdxRetryErr(err error) {
 	t.lastColdIdxRetryErr.Store(&errCopy)
 }
 
-func (t *Table) lastColdIdxFatalError() error {
+// LastColdIdxFatalError returns the most recent unrecoverable ColdIndex
+// write-divergence error (PutBatch / MarkDeleted), ignoring retryable
+// scrub/read/delete errors.
+func (t *Table) LastColdIdxFatalError() error {
 	if p := t.lastColdIdxFatalErr.Load(); p != nil {
 		return *p
 	}
 	return nil
+}
+
+func (t *Table) lastColdIdxFatalError() error {
+	return t.LastColdIdxFatalError()
 }
 
 // LastColdIdxError returns the most recent ColdIndex error recorded on this
@@ -644,7 +755,7 @@ func (t *Table) reserveArenaCapacity(sizes ...int) (int64, error) {
 		return n, nil
 	}
 	if t.cold != nil {
-		t.spillForArenaHeadroom()
+		_ = t.spillForArenaHeadroom()
 		if n, ok := t.arena.ReservePacked(sizes...); ok {
 			return n, nil
 		}
@@ -660,7 +771,7 @@ func (t *Table) reserveArenaBytes(needed int64) (int64, error) {
 		return n, nil
 	}
 	if t.cold != nil {
-		t.spillForArenaHeadroom()
+		_ = t.spillForArenaHeadroom()
 		if n, ok := t.arena.ReserveBytes(needed); ok {
 			return n, nil
 		}
@@ -896,6 +1007,11 @@ func (t *Table) isColdIdxEntryRetired(key ItemKey, spillEpoch, mutLSN uint64) bo
 	return false
 }
 
+// errTransientColdIdxRead tags transient ColdIndex read errors surfaced during
+// Apply (e.g. lookupLiveColdItemErr -> coldIdx.GetItem) so runApplierStep
+// retries with backoff rather than immediately fencing/killing the shard.
+var errTransientColdIdxRead = errors.New("queue: transient cold index read error")
+
 // lookupLiveColdItemErr queries ColdIndex for itemKey (only when coldItemCount > 0)
 // and filters through pendingIdxRetired, pointerRegistry, and leaf-locked
 // tombstones + coldSuperseded, surfacing any ColdIndex storage error.
@@ -909,7 +1025,10 @@ func (t *Table) lookupLiveColdItemErr(itemKey ItemKey) (ColdIndexEntry, PointerK
 		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
 			return ColdIndexEntry{}, PointerKey{}, false, nil
 		}
-		return ColdIndexEntry{}, PointerKey{}, false, err
+		if errors.Is(err, ErrColdIndexClosed) {
+			return ColdIndexEntry{}, PointerKey{}, false, err
+		}
+		return ColdIndexEntry{}, PointerKey{}, false, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 	}
 	if !found {
 		return ColdIndexEntry{}, PointerKey{}, false, nil

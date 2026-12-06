@@ -70,7 +70,9 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		}
 		for _, ptr := range activePtrs {
 			if p := effectivePersisted(); p > 0 {
-				t.spillPointerUpTo(ptr, kHot, p)
+				if err := t.spillPointerUpTo(ptr, kHot, p); err != nil {
+					return coldqueue.CheckpointData{}, false, err
+				}
 			}
 		}
 		if p := effectivePersisted(); p > 0 {
@@ -189,11 +191,15 @@ func (t *Table) execPendingColdOpsLocked(ops []pendingColdOp) {
 		case coldOpDropPtr:
 			if _, err := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn); err == nil {
 				t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+			} else {
+				t.recordColdFatalErr(err)
 			}
 		case coldOpDropGroupTS:
 			_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS)
 			if err == nil {
 				t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+			} else {
+				t.recordColdFatalErr(err)
 			}
 			if itemsDropped > 0 {
 				if ptr, ok := t.ptrReg.Lookup(op.ptrHash); ok {
@@ -300,6 +306,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 	var deadColdPtrs []deadColdPtr
 
+	var arenaReadErr error
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
@@ -329,7 +336,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 			ps.hw.ForEach(func(e hotEntry) bool {
 				idB, ckB, plB, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
 				if err != nil {
-					return true
+					arenaReadErr = fmt.Errorf("statestore/queue: checkpoint head item %x arena read: %w", e.ItemIDHash, err)
+					return false
 				}
 				seenHot[e.ItemIDHash] = struct{}{}
 				snap.HeadItems = append(snap.HeadItems, ckptHotItem{
@@ -349,6 +357,14 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 				})
 				return true
 			})
+			if arenaReadErr != nil {
+				break
+			}
+		}
+		if arenaReadErr != nil {
+			st.mu.Unlock()
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, arenaReadErr
 		}
 		for ptrHash := range st.coldDirtyPtrs {
 			if _, hasLive := liveColdPtrs[ptrHash]; !hasLive {
@@ -391,7 +407,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		}
 		idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ent.Entry.ArenaHandle, ent.Entry.EncodedLen)
 		if err != nil {
-			continue
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, fmt.Errorf("statestore/queue: checkpoint l0 item %x arena read: %w", ent.Entry.ItemIDHash, err)
 		}
 		snap.L0Items = append(snap.L0Items, ckptHotItem{
 			Pointer:             ent.Pointer,
@@ -414,7 +431,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	for _, ip := range t.inProg.Snapshot() {
 		idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ip.ArenaHandle, ip.EncodedLen)
 		if err != nil {
-			continue
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, fmt.Errorf("statestore/queue: checkpoint inprog item %x arena read: %w", ip.ItemIDHash, err)
 		}
 		var cid []byte
 		if ip.ClientIDLen > 0 {
@@ -472,6 +490,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 					delete(st.coldDirtyPtrs, dp.ptrHash)
 				}
 				st.mu.Unlock()
+			} else {
+				t.recordColdFatalErr(err)
 			}
 		}
 		if curDrop := t.unscrubbedDropLSN.Load(); curDrop > snap.UnscrubbedDropLSN {
@@ -483,6 +503,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 	if t.cold != nil && applied > 0 {
 		if err := t.cold.FlushUpTo(ctx, t.vshard, applied); err != nil {
+			t.recordColdFatalErr(err)
 			return coldqueue.CheckpointData{}, false, err
 		}
 	}
@@ -507,6 +528,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 	if t.cold != nil {
 		if err := t.cold.WriteCheckpoint(ctx, t.vshard, ckpt); err != nil {
+			t.recordColdFatalErr(err)
 			return coldqueue.CheckpointData{}, false, err
 		}
 	}
@@ -619,6 +641,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		r = next
 	}
 	t.lastApplyErr.Store(nil)
+	t.lastColdFatalErr.Store(nil)
+	t.lastColdMaintErr.Store(nil)
 	t.lastColdIdxFatalErr.Store(nil)
 	t.lastColdIdxRetryErr.Store(nil)
 	clear(t.stormPromotedInFlight)
@@ -673,6 +697,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.coldItemCount.Store(0)
 	t.inTransitCount.Store(0)
 	t.inProgCount.Store(0)
+	t.scavengeDropped.Store(0)
 	t.readyPointerCount.Store(0)
 	t.checkpointLSN.Store(0)
 	t.appliedLSN.Store(0)
@@ -790,7 +815,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		ps := t.getOrCreatePointerLocked(st, pm.Pointer)
 		ps.coldWheelCount = pm.ColdWheelCount
 		ps.coldWheelMinAtMS = pm.ColdWheelMinAtMS
-		if ps.coldWheelCount <= 0 || ps.coldWheelMinAtMS == 0 {
+		if ps.coldWheelCount <= 0 || ps.coldWheelMinAtMS == coldqueue.EmptyWatermarkMS {
 			if ps.coldWheelCount < 0 {
 				ps.coldWheelCount = 0
 			}
@@ -801,7 +826,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			ps.coldCount = sum.UnconsumedCount + ps.coldWheelCount
 			if hasFIFO && sum.UnconsumedCount > 0 {
 				ps.hw.coldFloorMS = sum.MinAtMS
-				if sum.LaneNormalMaxAtMS != math.MinInt64 && sum.LaneNormalMaxAtMS > 0 {
+				if sum.LaneNormalMaxAtMS != math.MinInt64 {
 					ps.hw.coldTailMaxAtMS = sum.LaneNormalMaxAtMS
 				} else {
 					ps.hw.coldTailMaxAtMS = pm.ColdTailMaxAtMS

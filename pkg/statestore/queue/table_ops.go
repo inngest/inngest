@@ -344,7 +344,11 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 		st.mu.Lock()
 		ps := st.ptrs[req.Pointer]
 		needRefill := false
-		if ps != nil && ps.coldCount > 0 {
+		if ps != nil && ps.inTransitCount > 0 {
+			// Always drain pending inTransitCold items (e.g. preserved after
+			// an earlier arena-full refill + failed re-append) into HeadWindow.
+			needRefill = true
+		} else if ps != nil && ps.coldCount > 0 {
 			coldMinWM := min(coldWM0, ps.effectiveNormalWatermarkMS(coldWM1))
 			floor := min(ps.hw.coldFloorMS, coldMinWM)
 			if ps.hw.Len() < kHot/2 || ps.hw.Len() < req.MaxItems {
@@ -498,7 +502,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 			st.mu.Unlock()
 			return ClaimBatchResp{}, err
 		}
-		tok := t.nextLeaseToken.Add(1)
+		tok := t.allocLeaseToken()
 		sysLat, sojLat := computeClaimLatency(nowMS, e.AtMS, lastUnparked)
 		candMut := Mutation{
 			Op:                  OpClaim,
@@ -1471,9 +1475,10 @@ func (t *Table) PauseScope(ctx context.Context, req PauseScopeReq) error {
 		return ErrInvalidArg
 	}
 	mut := Mutation{
-		Op:         OpPauseScope,
-		ScopeLevel: req.Level,
-		ScopeID:    req.ScopeID,
+		Op:           OpPauseScope,
+		ScopeLevel:   req.Level,
+		ScopeID:      req.ScopeID,
+		PauseVersion: req.Version,
 	}
 	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
 	if err != nil {
@@ -1507,9 +1512,10 @@ func (t *Table) UnpauseScope(ctx context.Context, req PauseScopeReq) error {
 		return ErrInvalidArg
 	}
 	mut := Mutation{
-		Op:         OpUnpauseScope,
-		ScopeLevel: req.Level,
-		ScopeID:    req.ScopeID,
+		Op:           OpUnpauseScope,
+		ScopeLevel:   req.Level,
+		ScopeID:      req.ScopeID,
+		PauseVersion: req.Version,
 	}
 	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
 	if err != nil {

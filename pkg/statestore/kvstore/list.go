@@ -53,7 +53,7 @@ func (t *Table) Push(ctx context.Context, req PushReq) (bool, error) {
 	if req.ExpiresAtMS < 0 {
 		return false, fmt.Errorf("statestore/kvstore: negative ExpiresAtMS %d: %w", req.ExpiresAtMS, statestore.ErrInvalidArg)
 	}
-	ttlMS := req.TTL.Milliseconds()
+	ttlMS := ttlMilliseconds(req.TTL)
 	st := t.stripeOf(k)
 	var known uint64
 	for {
@@ -553,7 +553,7 @@ func (t *Table) Remove(ctx context.Context, req RemoveReq) error {
 	if len(req.IDs) == 0 {
 		return nil
 	}
-	ttlMS := req.TTL.Milliseconds()
+	ttlMS := ttlMilliseconds(req.TTL)
 	st := t.stripeOf(k)
 	var known uint64
 	for {
