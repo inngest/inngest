@@ -142,7 +142,7 @@ func TestSnapshotAfterVolatileRefillTransfersAllCheckpointedJobs(t *testing.T) {
 	if err := follower.sh.ResetFromSnapshot(ctx, 2, actualLSN, 0xCAFE); err != nil {
 		t.Fatalf("follower.ResetFromSnapshot: %v", err)
 	}
-	follower.sh.Unfence()
+	follower.sh.Unfence(0)
 
 	follower.clk.Advance(time.Second)
 	fTbl := follower.sh.Table()
@@ -412,7 +412,7 @@ func TestShard_ResetFromSnapshotValidationBeforeColdIdxCommit(t *testing.T) {
 	if err := follower.sh.ResetFromSnapshot(ctx, 2, actualLSN, 0xCAFE); err != nil {
 		t.Fatalf("clean reinstall ResetFromSnapshot: %v", err)
 	}
-	follower.sh.Unfence()
+	follower.sh.Unfence(0)
 
 	// 3. Verify restored ColdIndex and ColdQueueStore both serve the installed jobs.
 	follower.clk.Advance(time.Second)

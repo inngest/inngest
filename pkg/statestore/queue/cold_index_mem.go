@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
 )
@@ -49,6 +51,28 @@ type MemColdIndex struct {
 }
 
 var _ ColdIndex = (*MemColdIndex)(nil)
+
+func (*MemColdIndex) snapshotIndexTag() string {
+	return "memidx"
+}
+
+// Quarantine clears in-memory index entries and epoch state.
+func (m *MemColdIndex) Quarantine(_ uint64, _ time.Time, _ slog.Level, _ ...any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrColdIndexClosed
+	}
+	m.items = make(map[ItemKey]map[uint64]ColdIndexEntry)
+	m.groups = make(map[[16]byte]map[ItemKey]map[uint64]ColdIndexEntry)
+	m.maxWrittenEpoch = 0
+	m.committedEpoch = 0
+	m.maxWrittenEpochAtomic.Store(0)
+	m.installing = false
+	m.incoming = nil
+	m.finalized = nil
+	return nil
+}
 
 // NewMemColdIndex constructs an empty in-memory ColdIndex.
 func NewMemColdIndex() *MemColdIndex {

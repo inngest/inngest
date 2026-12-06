@@ -3,8 +3,10 @@ package queue
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -17,7 +19,7 @@ import (
 
 // DefaultQueueRecordType is the default WAL RecordType used by queue.Shard
 // when ShardOptions.RecordType is zero.
-const DefaultQueueRecordType wal.RecordType = 18
+const DefaultQueueRecordType wal.RecordType = wal.RecQueueOp
 
 // SnapshotFileFamily selects the file family within a 2-family catchup snapshot
 // (matching cluster.SnapshotFileFamily).
@@ -40,14 +42,23 @@ type SnapshotFile struct {
 	BlockEpoch uint64
 }
 
-// SnapshotEngineTagColdIndex is the snapshot engine tag returned when a Shard
-// is backed by both ODirectFIFOWheelStore and ColdIndex.
-const SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v1"
+const (
+	// SnapshotEngineTagColdIndex is the snapshot engine tag returned when a
+	// Shard is backed by ODirectFIFOWheelStore and PebbleColdIndex.
+	SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v1"
+	// SnapshotEngineTagODirectMemIdx is returned when a Shard is backed by
+	// ODirectFIFOWheelStore and MemColdIndex.
+	SnapshotEngineTagODirectMemIdx = "coldqueue-odirect+memidx/v1"
+	// SnapshotEngineTagMemMemIdx is returned when a Shard is backed by an
+	// in-memory cold store and MemColdIndex (test stores).
+	SnapshotEngineTagMemMemIdx = "coldqueue-mem+memidx/v1"
+)
 
 type shardSnapPin struct {
 	coldPinID uint64
 	idxPinID  uint64
 	hasIdxPin bool
+	snapLSN   uint64
 }
 
 // ShardOptions configures a queue.Shard lifecycle owner connecting a *wal.WAL,
@@ -80,6 +91,22 @@ type ShardOptions struct {
 	// it also enables AutoPersist so recovery can persist older WAL records.
 	AutoPersistInWAL bool
 
+	// DeferApply enables off-ack-path follower apply: ApplyReplicatedWithCommit
+	// checks CanAdmitReplicatedBatch before WAL append, never fails on
+	// transient ErrArenaFull, and delegates arena-full persist+spill recovery
+	// to a per-shard background applier goroutine.
+	DeferApply bool
+	// OnOverlayPressure is called (non-blocking) when overlay usage reaches
+	// OverlayPressureBytes or CanAdmitReplicatedBatch rejects a batch.
+	OnOverlayPressure func()
+	// OverlayPressureBytes sets the threshold for OnOverlayPressure. Defaults
+	// to half of OverlayBytes (or DefaultOverlayBytes/2).
+	OverlayPressureBytes int64
+	// LeaseTokenPrefix overrides the upper 20-bit ShardID prefix embedded in
+	// lease tokens. When 0 and ShardID > 0, defaults to
+	// LeaseTokenPrefixForShard(ShardID).
+	LeaseTokenPrefix uint64
+
 	// Table tuning options forwarded to NewTable.
 	OverlayBytes            int64
 	MaxHotDRAMBytes         int64
@@ -100,45 +127,79 @@ type ShardOptions struct {
 // Locking follows pkg/statestore/internal/lockrank/ranks.go strictly:
 //
 //	QueueReclaim (reclaimMu) < QueueApply (applyMu) < Table.coldGateMu (QueueColdGate)
-//	< Table.cmu (QueueCommit) < Table stripes/inProg/tracker/l0/qmu < QueueStage (stageMu) < QueueCold.
+//	< Table.cmu (QueueCommit) < Table stripes/inProg/tracker/l0/qmu < QueueStage (stageMu)
+//	< QueueCold < ... < QueueApplyState (30) .. QueueSnapPins (35).
 type Shard struct {
-	shardID    uint32
-	vshard     coldqueue.VShardID
-	clock      sys.Clock
-	wal        *wal.WAL
-	walCoord   *wal.NodeWALCoordinator
-	cold       coldqueue.ColdQueueStore
-	coldIdx    ColdIndex
-	recordType wal.RecordType
-	baseOpts   TableOptions
+	shardID              uint32
+	vshard               coldqueue.VShardID
+	clock                sys.Clock
+	wal                  *wal.WAL
+	walCoord             *wal.NodeWALCoordinator
+	cold                 coldqueue.ColdQueueStore
+	coldIdx              ColdIndex
+	recordType           wal.RecordType
+	baseOpts             TableOptions
+	deferApply           bool
+	onOverlayPressure    func()
+	overlayPressureBytes int64
 
 	reclaimMu lockrank.Mutex[lockrank.QueueReclaim]
 	applyMu   lockrank.Mutex[lockrank.QueueApply]
 	stageMu   lockrank.RWMutex[lockrank.QueueStage]
 
-	commitWaitMu sync.Mutex // leaf lock protecting commitWaitCh only
+	// Leaf locks (ranks 30..35): never held while calling into Table or lower ranks.
+	applyStateMu    lockrank.Mutex[lockrank.QueueApplyState]
+	applyCond       *sync.Cond
+	opPauseCount    int
+	opActive        int
+	applyPauseCount int
+	applyInFlight   int
+	fatalErr        error
+	flushErr        error
+	flushPending    *flushPendingWait
+
+	commitWaitMu lockrank.Mutex[lockrank.QueueCommitWait]
 	commitWaitCh chan struct{}
 
-	snapPinsMu    sync.Mutex // leaf lock protecting active 2-family snapshot pin mapping
+	unfenceMu     lockrank.Mutex[lockrank.QueueUnfence]
+	fenceCh       chan struct{}
+	fenceChClosed bool
+
+	hookMu  lockrank.RWMutex[lockrank.QueueHook]
+	repHook ReplicationHook
+
+	waiterMu   lockrank.RWMutex[lockrank.QueueWaiter]
+	readWaiter ReadCommitWaiter
+
+	snapPinsMu    lockrank.Mutex[lockrank.QueueSnapPins]
 	nextSnapPinID uint64
 	snapPins      map[uint64]shardSnapPin
 
+	applyWakeCh   chan struct{}
+	applyStopCh   chan struct{}
+	applyDoneCh   chan struct{}
+	applyStopOnce sync.Once
+	applyPaused   atomic.Int32
+
 	table atomic.Pointer[Table]
 
-	term              atomic.Uint64
-	stageGen          atomic.Uint64
-	resetGen          atomic.Uint64
-	committedLSN      atomic.Uint64
-	lastCheckpointLSN atomic.Uint64
-	walLastLSN        atomic.Uint64
+	term                atomic.Uint64
+	stageGen            atomic.Uint64
+	resetGen            atomic.Uint64
+	committedLSN        atomic.Uint64
+	lastCheckpointLSN   atomic.Uint64
+	walLastLSN          atomic.Uint64
+	unfenceAppliedFloor atomic.Uint64
 
 	commitTracking   atomic.Bool
 	stageOnly        atomic.Bool
 	autoPersist      atomic.Bool
 	autoPersistInWAL bool
 	fenced           atomic.Bool
+	replicaOnly      atomic.Bool
 	needsCatchup     atomic.Bool
 	installing       atomic.Bool
+	closing          atomic.Bool
 	closed           atomic.Bool
 }
 
@@ -155,6 +216,31 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if opts.OverlayPressureBytes < 0 {
+		return nil, fmt.Errorf("statestore/queue: negative OverlayPressureBytes: %w", ErrInvalidArg)
+	}
+	var leaseTokenPrefix uint64
+	if opts.LeaseTokenPrefix != 0 {
+		if opts.LeaseTokenPrefix&LeaseTokenSeqMask != 0 {
+			return nil, fmt.Errorf("statestore/queue: LeaseTokenPrefix %#x has non-zero sequence bits: %w", opts.LeaseTokenPrefix, ErrInvalidArg)
+		}
+		leaseTokenPrefix = opts.LeaseTokenPrefix
+	} else if opts.ShardID > 0 {
+		if uint64(opts.ShardID) > MaxLeaseTokenShardID {
+			return nil, fmt.Errorf("statestore/queue: shardID %d exceeds MaxLeaseTokenShardID (%d): %w", opts.ShardID, MaxLeaseTokenShardID, ErrInvalidArg)
+		}
+		leaseTokenPrefix = LeaseTokenPrefixForShard(opts.ShardID)
+	}
+
+	overlayLimit := opts.OverlayBytes
+	if overlayLimit == 0 {
+		overlayLimit = DefaultOverlayBytes
+	}
+	pressureBytes := opts.OverlayPressureBytes
+	if pressureBytes == 0 {
+		pressureBytes = overlayLimit / 2
+	}
+
 	clk := opts.Clock
 	if clk == nil {
 		clk = sys.NewRealClock()
@@ -168,18 +254,30 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		recType = DefaultQueueRecordType
 	}
 
+	fenceCh := make(chan struct{})
+	fenceChClosed := false
+	if opts.StartFenced {
+		close(fenceCh)
+		fenceChClosed = true
+	}
+
 	s := &Shard{
-		shardID:          opts.ShardID,
-		vshard:           opts.VShard,
-		clock:            clk,
-		wal:              w,
-		walCoord:         opts.WALCoord,
-		cold:             opts.Cold,
-		coldIdx:          opts.ColdIndex,
-		recordType:       recType,
-		autoPersistInWAL: opts.AutoPersistInWAL,
-		commitWaitCh:     make(chan struct{}),
-		snapPins:         make(map[uint64]shardSnapPin),
+		shardID:              opts.ShardID,
+		vshard:               opts.VShard,
+		clock:                clk,
+		wal:                  w,
+		walCoord:             opts.WALCoord,
+		cold:                 opts.Cold,
+		coldIdx:              opts.ColdIndex,
+		recordType:           recType,
+		deferApply:           opts.DeferApply,
+		onOverlayPressure:    opts.OnOverlayPressure,
+		overlayPressureBytes: pressureBytes,
+		autoPersistInWAL:     opts.AutoPersistInWAL,
+		commitWaitCh:         make(chan struct{}),
+		fenceCh:              fenceCh,
+		fenceChClosed:        fenceChClosed,
+		snapPins:             make(map[uint64]shardSnapPin),
 		baseOpts: TableOptions{
 			VShard:                  opts.VShard,
 			Clock:                   clk,
@@ -195,9 +293,11 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 			MaxParkTTLMS:            opts.MaxParkTTLMS,
 			DefaultProvisionalTTLMS: opts.DefaultProvisionalTTLMS,
 			DefaultLeaseTTLMS:       opts.DefaultLeaseTTLMS,
+			LeaseTokenPrefix:        leaseTokenPrefix,
 			PoisonOnFree:            opts.PoisonOnFree,
 		},
 	}
+	s.applyCond = sync.NewCond(&s.applyStateMu)
 	s.commitTracking.Store(opts.CommitTracking)
 	s.stageOnly.Store(opts.StageOnly)
 	s.autoPersist.Store(opts.AutoPersist || opts.AutoPersistInWAL)
@@ -220,6 +320,12 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		}
 		return nil, err
 	}
+	if s.deferApply {
+		s.applyWakeCh = make(chan struct{}, 1)
+		s.applyStopCh = make(chan struct{})
+		s.applyDoneCh = make(chan struct{})
+		go s.runApplier()
+	}
 	return s, nil
 }
 
@@ -232,8 +338,10 @@ func (s *Shard) newTable() (*Table, error) {
 func (s *Shard) enterCatchupEmptyLocked() error {
 	s.needsCatchup.Store(true)
 	s.fenced.Store(true)
+	s.closeFenceCh()
 	s.resetGen.Add(1)
 	s.stageGen.Add(1)
+	s.clearHealthErrors()
 
 	if s.cold != nil {
 		// WipeForInstall writes/preserves the durable install marker FIRST
@@ -265,6 +373,7 @@ func (s *Shard) enterCatchupEmptyLocked() error {
 	s.committedLSN.Store(0)
 	s.lastCheckpointLSN.Store(0)
 	s.walLastLSN.Store(0)
+	s.unfenceAppliedFloor.Store(0)
 	s.broadcastCommitWaiters()
 	return nil
 }
@@ -276,11 +385,11 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 	defer s.applyMu.Unlock()
 
 	// 1. Install marker check: a prior snapshot install or quarantine did not
-	// complete before crash. Keep the marker intact across double crashes,
-	// fence the shard, set needsCatchup, wipe leftover cold blocks, and reset
-	// the shard WAL anchor to 0.
+	// complete before crash. If local data is ahead of the WAL, finish
+	// quarantining both cold and coldIdx before entering catchup empty; keep
+	// the marker intact across double crashes.
 	if s.cold != nil && s.cold.HasInstallMarker() {
-		return s.enterCatchupEmptyLocked()
+		return s.handleMarkedStartupLocked(ctx)
 	}
 
 	// 2. Recover ColdQueueStore if present.
@@ -295,7 +404,7 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 			return err
 		}
 		if s.cold.NeedsCatchup() || s.cold.HasInstallMarker() {
-			return s.enterCatchupEmptyLocked()
+			return s.handleMarkedStartupLocked(ctx)
 		}
 		coldMax := s.cold.MaxPersistedLSN()
 		ckptData, hasCkpt = s.cold.LatestCheckpoint(s.vshard)
@@ -303,6 +412,10 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 			ckptLSN = ckptData.CheckpointLSN
 		}
 		coldHighLSN = max(coldMax, ckptLSN)
+	}
+	idxEpoch := uint64(0)
+	if s.coldIdx != nil {
+		idxEpoch = s.coldIdx.MaxWrittenEpoch()
 	}
 
 	// 3. Flush WAL and check for WAL external loss or missing WAL prefix.
@@ -320,19 +433,26 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 		walCkpt = s.wal.Checkpoint(s.shardID)
 		rstAnc, hasReset = s.wal.ShardResetAnchor(s.shardID)
 
-		// WAL external loss: cold storage contains persisted records beyond
-		// what the WAL still has. Write the durable install marker FIRST before
-		// wiping/quarantining cold storage so a crash mid-quarantine still
-		// forces catchup on reopen!
-		if s.cold != nil && coldHighLSN > walSt.DurableLSN {
-			if err := s.cold.WriteInstallMarker(); err != nil {
+		// Local data ahead of the WAL (WAL external loss): cold storage has
+		// persisted records above walSt.DurableLSN, or the WAL was wiped
+		// (DurableLSN == 0) while a non-empty ColdIndex exists on disk.
+		// Write the durable install marker FIRST, quarantine both cold and
+		// coldIdx, then enter catchup empty so a crash mid-quarantine still
+		// completes quarantine on reopen!
+		if (s.cold != nil && coldHighLSN > walSt.DurableLSN) || (walSt.DurableLSN == 0 && idxEpoch > 0) {
+			if s.cold != nil {
+				if err := s.cold.WriteInstallMarker(); err != nil {
+					return err
+				}
+			}
+			if err := s.quarantineLocalLocked(coldHighLSN, walSt.DurableLSN); err != nil {
 				return err
 			}
 			return s.enterCatchupEmptyLocked()
 		}
 
-		// Missing WAL prefix: retained WAL starts past ckptLSN+1 or WAL reset
-		// is ahead of cold checkpoint.
+		// Missing WAL prefix (local data behind the WAL): wipe without
+		// quarantine and enter catchup.
 		wantFrom := ckptLSN + 1
 		if walCkpt > wantFrom || (hasReset && rstAnc.LSN > ckptLSN) {
 			if s.cold != nil {
@@ -372,13 +492,81 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 		tbl.reconcileColdIndexOnOpenLocked(0, nil)
 	}
 
-	// 5. Bounded WAL replay strictly > ckptLSN.
+	// 6. Bounded WAL replay strictly > ckptLSN, incrementally committing,
+	//    persisting, and spilling for headroom every overlayBudget/2 or
+	//    arenaMax*3/4 bytes so large WALs never exhaust DRAM during startup.
 	if s.wal != nil {
 		if walSt.LastTerm > s.term.Load() {
 			s.term.Store(walSt.LastTerm)
 		}
 		fromLSN := ckptLSN + 1
 		maxSeen := max(walSt.DurableLSN, ckptLSN)
+
+		initPersisted := max(s.wal.PersistedCommittedLSN(s.shardID), ckptLSN)
+		if initPersisted > maxSeen {
+			initPersisted = maxSeen
+		}
+		tbl.SetPersistedCommitLSN(initPersisted)
+
+		var replayCommitCap uint64
+		if !s.commitTracking.Load() && !s.stageOnly.Load() {
+			replayCommitCap = math.MaxUint64
+		} else {
+			c := max(s.wal.CommittedLSN(s.shardID), initPersisted)
+			if walCkpt > 0 && walCkpt-1 > c {
+				c = walCkpt - 1
+			}
+			replayCommitCap = c
+		}
+
+		overlayFlushThreshold := tbl.OverlayBudget() / 2
+		if overlayFlushThreshold <= 0 {
+			overlayFlushThreshold = DefaultOverlayBytes / 2
+		}
+		arenaFlushThreshold := tbl.ArenaMaxBytes() * 3 / 4
+
+		drainReplayUpTo := func(limit uint64) error {
+			if limit == 0 || limit <= tbl.AppliedLSN() {
+				return nil
+			}
+			for {
+				prevApplied := tbl.AppliedLSN()
+				err := tbl.Commit(limit)
+				if err == nil {
+					if arenaFlushThreshold > 0 && tbl.ArenaAllocatedBytes() >= arenaFlushThreshold && s.cold != nil {
+						persistTarget := min(limit, maxSeen)
+						if persistTarget > 0 {
+							if pErr := s.wal.PersistCommittedLSN(s.shardID, persistTarget); pErr != nil {
+								return pErr
+							}
+							tbl.SetPersistedCommitLSN(s.wal.PersistedCommittedLSN(s.shardID))
+						}
+						tbl.spillForArenaHeadroom()
+					}
+					return nil
+				}
+				if !errors.Is(err, ErrArenaFull) || s.cold == nil {
+					return err
+				}
+				persistTarget := min(limit, maxSeen)
+				if persistTarget > 0 {
+					if pErr := s.wal.PersistCommittedLSN(s.shardID, persistTarget); pErr != nil {
+						return pErr
+					}
+					tbl.SetPersistedCommitLSN(s.wal.PersistedCommittedLSN(s.shardID))
+				}
+				tbl.spillForArenaHeadroom()
+				if err2 := tbl.Apply(limit); err2 == nil {
+					return nil
+				} else if !errors.Is(err2, ErrArenaFull) {
+					return err2
+				}
+				if tbl.AppliedLSN() <= prevApplied {
+					return ErrArenaFull
+				}
+			}
+		}
+
 		if err := s.wal.ReplayShard(s.shardID, fromLSN, func(rec wal.Record) error {
 			if rec.Term > s.term.Load() {
 				s.term.Store(rec.Term)
@@ -387,12 +575,35 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 				maxSeen = rec.LSN
 			}
 			switch rec.Type {
+			case wal.RecTermBarrier:
+				if len(rec.Payload) > 0 {
+					tb, err := wal.DecodeTermBarrier(rec.Payload)
+					if err != nil {
+						return err
+					}
+					if tb.Term > s.term.Load() {
+						s.term.Store(tb.Term)
+					}
+				}
+				tbl.SetLastLSN(rec.LSN)
 			case s.recordType:
-				return tbl.AddReplicated(rec.LSN, rec.Payload)
+				if err := tbl.AddReplicated(rec.LSN, rec.Payload); err != nil {
+					return err
+				}
 			default:
 				tbl.SetLastLSN(rec.LSN)
-				return nil
 			}
+
+			if rec.LSN <= replayCommitCap {
+				overOverlay := overlayFlushThreshold > 0 && tbl.OverlayBytes() >= overlayFlushThreshold
+				overArena := arenaFlushThreshold > 0 && tbl.ArenaAllocatedBytes() >= arenaFlushThreshold
+				if overOverlay || overArena {
+					if err := drainReplayUpTo(rec.LSN); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
 		}); err != nil {
 			_ = tbl.Close()
 			return err
@@ -424,13 +635,13 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 		}
 
 		if initCommit > 0 {
-			if err := tbl.Commit(initCommit); err != nil {
+			if err := drainReplayUpTo(initCommit); err != nil {
 				_ = tbl.Close()
 				return err
 			}
 			s.committedLSN.Store(initCommit)
 			s.wal.RecordCommittedLSN(s.shardID, initCommit)
-			if !s.commitTracking.Load() && !s.stageOnly.Load() && s.autoPersist.Load() && initCommit > persisted {
+			if !s.commitTracking.Load() && !s.stageOnly.Load() && s.autoPersist.Load() && initCommit > s.wal.PersistedCommittedLSN(s.shardID) {
 				if err := s.wal.PersistCommittedLSN(s.shardID, initCommit); err != nil {
 					_ = tbl.Close()
 					return err
@@ -553,14 +764,22 @@ func (s *Shard) PersistedCommittedLSN() uint64 {
 // ============================================================================
 
 // Stage appends payload to the shard's WAL under QueueStage and returns its
-// staged handle. Rejects writes when closed, fenced, or awaiting catchup.
+// staged handle. Rejects writes when closed, fenced, replica-only, awaiting
+// catchup, or before pre-unfence committed records have applied to DRAM.
 func (s *Shard) Stage(payload []byte) (Staged, error) {
+	if s.closed.Load() || s.closing.Load() {
+		return Staged{}, ErrClosed
+	}
 	s.stageMu.RLock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		s.stageMu.RUnlock()
 		return Staged{}, ErrClosed
 	}
-	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() {
+	if s.clientWritesBlocked() || s.needsCatchup.Load() || s.installing.Load() {
+		s.stageMu.RUnlock()
+		return Staged{}, ErrFenced
+	}
+	if tbl := s.table.Load(); tbl == nil || tbl.AppliedLSN() < s.unfenceAppliedFloor.Load() || tbl.LastApplyError() != nil {
 		s.stageMu.RUnlock()
 		return Staged{}, ErrFenced
 	}
@@ -614,9 +833,11 @@ func (s *Shard) Stage(payload []byte) (Staged, error) {
 	}, nil
 }
 
-// Finish waits for local WAL durability (WaitDurable) and, depending on shard
-// mode, either promotes volatile DRAM via AdvanceCommit (and optionally
-// PersistCommit) or waits for external commit confirmation via WaitCommitted.
+// Finish waits for local WAL durability (WaitDurable), invokes any installed
+// ReplicationHook / LocalSyncReplicationHook (cloning Payload before handoff),
+// and either promotes volatile DRAM via AdvanceCommit or waits for external
+// commit confirmation via ReadCommitWaiter / WaitCommitted. Every error after
+// staging is wrapped in ErrMutationOutcomeUnknown.
 func (s *Shard) Finish(ctx context.Context, st Staged) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -624,45 +845,121 @@ func (s *Shard) Finish(ctx context.Context, st Staged) error {
 	if st.LSN == 0 {
 		return nil
 	}
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	if s.fenced.Load() || s.stageGen.Load() != st.Seq {
-		return ErrFenced
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.wal != nil {
-		if err := s.wal.WaitDurable(st.Append); err != nil {
+	wrapUnknown := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, ErrMutationOutcomeUnknown) {
 			return err
 		}
+		return fmt.Errorf("%w: %w", ErrMutationOutcomeUnknown, err)
 	}
-	if s.closed.Load() {
-		return ErrClosed
+	stale := func() bool {
+		return s.stageGen.Load() != st.Seq || s.term.Load() != st.Record.Term
 	}
-	if s.fenced.Load() || s.stageGen.Load() != st.Seq {
-		return ErrFenced
+	if s.closed.Load() || s.closing.Load() {
+		return wrapUnknown(ErrClosed)
+	}
+	if s.fenced.Load() || stale() {
+		return wrapUnknown(ErrFenced)
+	}
+	if err := ctx.Err(); err != nil {
+		return wrapUnknown(err)
+	}
+
+	waitLocal := func() error {
+		if s.wal == nil {
+			return nil
+		}
+		return s.wal.WaitDurable(st.Append)
+	}
+
+	if hook := s.getReplicationHook(); hook != nil {
+		// Clone Payload before passing rec to the hook because Table releases
+		// its pooled overlay buffer as soon as Finish returns, while Tail or
+		// Replicator may retain rec.Payload afterwards.
+		rec := st.Record
+		rec.Payload = bytes.Clone(rec.Payload)
+		if lsh, ok := hook.(LocalSyncReplicationHook); ok {
+			if err := lsh.OnMutationWithLocalSync(ctx, rec, waitLocal); err != nil {
+				return wrapUnknown(err)
+			}
+		} else {
+			if err := waitLocal(); err != nil {
+				return wrapUnknown(err)
+			}
+			if err := hook.OnMutation(ctx, rec); err != nil {
+				return wrapUnknown(err)
+			}
+		}
+		if s.closed.Load() || s.closing.Load() {
+			return wrapUnknown(ErrClosed)
+		}
+		if stale() {
+			return wrapUnknown(ErrFenced)
+		}
+		if s.stageOnly.Load() {
+			return nil
+		}
+		if !s.commitTracking.Load() {
+			if err := s.finishCommitPrimary(st); err != nil {
+				return wrapUnknown(err)
+			}
+		} else if fn := s.getReadCommitWaiter(); fn != nil && s.committedLSN.Load() < st.LSN {
+			if err := s.waitCommittedWithGen(ctx, st.LSN, true, st.Seq, st.Record.Term); err != nil {
+				return wrapUnknown(err)
+			}
+		}
+		if stale() {
+			return wrapUnknown(ErrFenced)
+		}
+		s.maybeNotifyOverlayPressure()
+		return nil
+	}
+
+	if err := waitLocal(); err != nil {
+		return wrapUnknown(err)
+	}
+	if s.closed.Load() || s.closing.Load() {
+		return wrapUnknown(ErrClosed)
+	}
+	if s.fenced.Load() || stale() {
+		return wrapUnknown(ErrFenced)
 	}
 	if s.stageOnly.Load() {
 		return nil
 	}
 	if s.commitTracking.Load() {
-		return s.waitCommittedWithGen(ctx, st.LSN, true, st.Seq)
+		if err := s.waitCommittedWithGen(ctx, st.LSN, true, st.Seq, st.Record.Term); err != nil {
+			return wrapUnknown(err)
+		}
+		if stale() {
+			return wrapUnknown(ErrFenced)
+		}
+		s.maybeNotifyOverlayPressure()
+		return nil
 	}
 
+	if err := s.finishCommitPrimary(st); err != nil {
+		return wrapUnknown(err)
+	}
+	s.maybeNotifyOverlayPressure()
+	return nil
+}
+
+func (s *Shard) finishCommitPrimary(st Staged) error {
 	sim.BuggifyYield("queue.finish.before_commit")
 
-	// Serialize the fence/stageGen check and WAL/shard commit watermark raise
-	// against Fence() and TruncateWAL() (which acquire stageMu.Lock()). Because
-	// no Table locks are taken under stageMu, concurrent writers do not contend
-	// and lockrank order (QueueCommit < QueueStage) is preserved.
+	// Serialize the fence/stageGen/term check and WAL/shard commit watermark
+	// raise against Fence() and TruncateWAL() (which acquire stageMu.Lock()).
+	// Because no Table locks are taken under stageMu, concurrent writers do not
+	// contend and lockrank order (QueueCommit < QueueStage) is preserved.
 	s.stageMu.RLock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		s.stageMu.RUnlock()
 		return ErrClosed
 	}
-	if s.fenced.Load() || s.stageGen.Load() != st.Seq {
+	if s.fenced.Load() || s.stageGen.Load() != st.Seq || s.term.Load() != st.Record.Term {
 		s.stageMu.RUnlock()
 		return ErrFenced
 	}
@@ -686,12 +983,7 @@ func (s *Shard) Finish(ctx context.Context, st Staged) error {
 			persistedLSN = st.LSN
 		}
 	}
-	for {
-		cur := s.committedLSN.Load()
-		if st.LSN <= cur || s.committedLSN.CompareAndSwap(cur, st.LSN) {
-			break
-		}
-	}
+	s.advanceCommittedLSN(st.LSN)
 	if s.wal != nil {
 		s.wal.RecordCommittedLSN(s.shardID, st.LSN)
 	}
@@ -703,6 +995,9 @@ func (s *Shard) Finish(ctx context.Context, st Staged) error {
 			tbl.SetPersistedCommitLSN(persistedLSN)
 		}
 		tbl.AdvanceCommit(st.LSN)
+		if tbl.LastApplyError() != nil || tbl.AppliedLSN() < s.committedLSN.Load() {
+			s.NotifyPersistedCommit()
+		}
 	}
 	s.broadcastCommitWaiters()
 	return nil
@@ -711,32 +1006,53 @@ func (s *Shard) Finish(ctx context.Context, st Staged) error {
 // WaitCommitted blocks until lsn is committed on this shard, the shard is
 // fenced/closed, or ctx is canceled.
 func (s *Shard) WaitCommitted(ctx context.Context, lsn uint64) error {
-	return s.waitCommittedWithGen(ctx, lsn, false, 0)
+	return s.waitCommittedWithGen(ctx, lsn, false, 0, 0)
 }
 
-func (s *Shard) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen bool, expectedGen uint64) error {
+func (s *Shard) waitCommittedWithGen(ctx context.Context, lsn uint64, checkGen bool, expectedGen, expectedTerm uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	stale := func() bool {
-		return checkGen && s.stageGen.Load() != expectedGen
+		return checkGen && (s.stageGen.Load() != expectedGen || s.term.Load() != expectedTerm)
 	}
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return ErrClosed
 	}
 	if stale() {
 		return ErrFenced
 	}
 	if lsn == 0 || s.committedLSN.Load() >= lsn {
+		if stale() {
+			return ErrFenced
+		}
 		return nil
 	}
 	if s.fenced.Load() {
 		return ErrFenced
 	}
+	if fn := s.getReadCommitWaiter(); fn != nil {
+		if err := fn(ctx, lsn); err != nil {
+			if !stale() && s.committedLSN.Load() >= lsn {
+				return nil
+			}
+			if stale() {
+				return ErrFenced
+			}
+			return err
+		}
+		if stale() {
+			return ErrFenced
+		}
+		if s.committedLSN.Load() < lsn {
+			s.SetCommittedLSN(lsn)
+		}
+		return nil
+	}
 
 	for {
 		s.commitWaitMu.Lock()
-		if s.closed.Load() {
+		if s.closed.Load() || s.closing.Load() {
 			s.commitWaitMu.Unlock()
 			return ErrClosed
 		}
@@ -778,24 +1094,27 @@ func (s *Shard) AdvanceCommit(lsn uint64) {
 		return
 	}
 	s.applyMu.Lock()
-	if s.closed.Load() || s.needsCatchup.Load() || s.installing.Load() {
+	if s.closed.Load() || s.closing.Load() || s.needsCatchup.Load() || s.installing.Load() {
 		s.applyMu.Unlock()
 		return
 	}
-	for {
-		cur := s.committedLSN.Load()
-		if lsn <= cur || s.committedLSN.CompareAndSwap(cur, lsn) {
-			break
-		}
-	}
+	s.advanceCommittedLSN(lsn)
 	if s.wal != nil {
 		s.wal.RecordCommittedLSN(s.shardID, lsn)
 	}
-	if tbl := s.table.Load(); tbl != nil {
+	tbl := s.table.Load()
+	if tbl != nil {
 		tbl.AdvanceCommit(lsn)
+		if tbl.LastApplyError() == nil {
+			_ = tbl.Apply(lsn)
+		}
 	}
 	s.applyMu.Unlock()
 	s.broadcastCommitWaiters()
+	if tbl != nil && (tbl.LastApplyError() != nil || tbl.AppliedLSN() < s.committedLSN.Load()) {
+		s.NotifyPersistedCommit()
+	}
+	s.maybeNotifyOverlayPressure()
 }
 
 // PersistCommit ensures the WAL has a durable commit watermark at or above lsn.
@@ -903,8 +1222,10 @@ func (s *Shard) flushAndCheckpointLocked(ctx context.Context) (uint64, error) {
 	// advancing smoothly under continuous load.
 	ckpt, wrote, err := tbl.spillAndCheckpointUnlocked(ctx, cutLSN, s.currentDurablePersistedBound)
 	if err != nil {
+		s.recordFlushErr(resetGen, err)
 		return 0, err
 	}
+	s.clearFlushErr(resetGen)
 
 	sim.BuggifyYield("queue.checkpoint.before_publish")
 
@@ -1024,17 +1345,38 @@ func (s *Shard) ReclaimWAL(ctx context.Context) error {
 	return nil
 }
 
-// SnapshotEngineTag returns the catchup snapshot format tag for this shard.
-// When backed by a ColdIndex it returns SnapshotEngineTagColdIndex; otherwise
-// it delegates to ColdQueueStore.
+// SnapshotEngineTag returns the catchup snapshot format tag for this shard,
+// distinguishing ODirect vs in-memory cold storage and Pebble vs in-memory cold
+// index:
+//   - "coldqueue-odirect+pebbleidx/v1"
+//   - "coldqueue-odirect+memidx/v1"
+//   - "coldqueue-mem+memidx/v1"
+//   - "coldqueue-odirect/v1" (or cold.SnapshotEngineTag()) when ColdIndex == nil.
 func (s *Shard) SnapshotEngineTag() string {
-	if s.coldIdx != nil {
-		return SnapshotEngineTagColdIndex
-	}
+	coldTag := ""
 	if s.cold != nil {
-		return s.cold.SnapshotEngineTag()
+		coldTag = s.cold.SnapshotEngineTag()
 	}
-	return ""
+	if s.coldIdx == nil {
+		return coldTag
+	}
+	idxTag := "pebbleidx"
+	if tagger, ok := s.coldIdx.(snapshotIndexTagger); ok {
+		idxTag = tagger.snapshotIndexTag()
+	}
+	base := "coldqueue-odirect"
+	version := "v1"
+	if coldTag != "" {
+		if b, v, ok := strings.Cut(coldTag, "/"); ok {
+			base = b
+			version = v
+		} else {
+			base = coldTag
+		}
+	} else if idxTag == "memidx" {
+		base = "coldqueue-mem"
+	}
+	return base + "+" + idxTag + "/" + version
 }
 
 // BackgroundError returns the most recent asynchronous storage or commit-apply
@@ -1074,6 +1416,9 @@ func (s *Shard) MaintainCold(ctx context.Context, nowMS int64, minCatchupSnapLSN
 	if s.wal != nil {
 		walOldestRetainedLSN = s.wal.Checkpoint(s.shardID)
 	}
+	if pinMin := s.MinActiveSnapLSN(); pinMin > 0 && (minCatchupSnapLSN == 0 || pinMin < minCatchupSnapLSN) {
+		minCatchupSnapLSN = pinMin
+	}
 	return tbl.MaintainCold(ctx, nowMS, walOldestRetainedLSN, minCatchupSnapLSN)
 }
 
@@ -1102,7 +1447,8 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 	// Hold Table.coldGateMu (rank 17, strictly after reclaimMu 15 and applyMu 16)
 	// so concurrent cold spills, refills, or ColdIndex updates cannot interleave
 	// between MaxPersistedLSN validation, ColdQueueStore pin, and ColdIndex pin.
-	if tbl := s.table.Load(); tbl != nil {
+	tbl := s.table.Load()
+	if tbl != nil {
 		tbl.coldGateMu.Lock()
 		defer tbl.coldGateMu.Unlock()
 	}
@@ -1120,9 +1466,7 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 	}
 
 	// A shard snapshot is only complete up to the latest durable hot+cold 0x13
-	// checkpoint cut (hotCkptLSN). Reject requests ahead of hotCkptLSN or when
-	// cold blocks contain spilled records beyond hotCkptLSN so a follower never
-	// installs a snapshot stamped past its serialized hot state.
+	// checkpoint cut (hotCkptLSN). Reject requests ahead of hotCkptLSN.
 	hotCkptLSN := s.lastCheckpointLSN.Load()
 	if ck, ok := s.cold.LatestCheckpoint(s.vshard); ok && ck.CheckpointLSN > hotCkptLSN {
 		hotCkptLSN = ck.CheckpointLSN
@@ -1130,13 +1474,38 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 	if minSnapLSN > hotCkptLSN {
 		return 0, 0, nil, nil, fmt.Errorf("%w: min snap lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, minSnapLSN, hotCkptLSN)
 	}
+	// If a concurrent primary spill advanced cold.MaxPersistedLSN() past
+	// hotCkptLSN between FlushForSnapshot and PinSnapshotWithHandle (and within
+	// durable+committed), run ONE locked checkpoint cut under the already-held
+	// reclaimMu -> applyMu -> coldGateMu locks instead of flaking with
+	// ErrSnapshotTooNew.
+	coldMax := s.cold.MaxPersistedLSN()
+	if coldMax > hotCkptLSN && tbl != nil && coldMax <= committed && (s.wal == nil || coldMax <= s.wal.ShardDurableLSN(s.shardID)) {
+		ckpt, wrote, ckErr := tbl.checkpointCutUnderColdGateLocked(context.Background(), s.persistForCheckpointCut)
+		if ckErr != nil {
+			return 0, 0, nil, nil, ckErr
+		}
+		if wrote && ckpt.CheckpointLSN > 0 {
+			s.advanceLastCheckpointLSN(ckpt.CheckpointLSN)
+		}
+		if s.wal != nil {
+			persisted = s.wal.PersistedCommittedLSN(s.shardID)
+		} else {
+			persisted = committed
+		}
+		hotCkptLSN = s.lastCheckpointLSN.Load()
+		if ck, ok := s.cold.LatestCheckpoint(s.vshard); ok && ck.CheckpointLSN > hotCkptLSN {
+			hotCkptLSN = ck.CheckpointLSN
+		}
+		coldMax = s.cold.MaxPersistedLSN()
+	}
 	if hotCkptLSN > persisted {
 		return 0, 0, nil, nil, fmt.Errorf("%w: hot checkpoint lsn %d > persisted committed lsn %d", coldqueue.ErrSnapshotTooNew, hotCkptLSN, persisted)
 	}
 	if hotCkptLSN > committed {
 		return 0, 0, nil, nil, fmt.Errorf("%w: hot checkpoint lsn %d > committed lsn %d", coldqueue.ErrSnapshotTooNew, hotCkptLSN, committed)
 	}
-	if coldMax := s.cold.MaxPersistedLSN(); coldMax > hotCkptLSN {
+	if coldMax > hotCkptLSN {
 		return 0, 0, nil, nil, fmt.Errorf("%w: cold persisted lsn %d > hot checkpoint lsn %d", coldqueue.ErrSnapshotTooNew, coldMax, hotCkptLSN)
 	}
 
@@ -1204,6 +1573,7 @@ func (s *Shard) PinSnapshotWithHandle(minSnapLSN uint64) (pinID uint64, actualSn
 		coldPinID: coldPinID,
 		idxPinID:  idxPinID,
 		hasIdxPin: s.coldIdx != nil,
+		snapLSN:   actualSnapLSN,
 	}
 	s.snapPinsMu.Unlock()
 
@@ -1307,12 +1677,14 @@ func (s *Shard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) err
 func (s *Shard) TruncateWAL(targetLSN uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return ErrClosed
 	}
+	s.pauseAndDrainApply()
+	defer s.resumeApply()
 
 	s.stageMu.Lock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		s.stageMu.Unlock()
 		return ErrClosed
 	}
@@ -1321,14 +1693,7 @@ func (s *Shard) TruncateWAL(targetLSN uint64) error {
 		return ErrNotFenced
 	}
 
-	minAllowed := s.committedLSN.Load()
-	if tbl := s.table.Load(); tbl != nil {
-		minAllowed = max(minAllowed, tbl.appliedLSN.Load(), tbl.persistedCommitLSN.Load(), tbl.checkpointLSN.Load())
-	}
-	if s.wal != nil {
-		minAllowed = max(minAllowed, s.wal.PersistedCommittedLSN(s.shardID), s.wal.CommittedLSN(s.shardID))
-	}
-	if targetLSN < minAllowed {
+	if minAllowed := s.minNonTruncatableLSNLocked(); targetLSN < minAllowed {
 		s.stageMu.Unlock()
 		return fmt.Errorf("%w: shard %d truncate lsn %d < committed %d", wal.ErrTruncateBelowCommitted, s.shardID, targetLSN, minAllowed)
 	}
@@ -1367,6 +1732,9 @@ func (s *Shard) TruncateWAL(targetLSN uint64) error {
 	if s.walLastLSN.Load() > targetLSN {
 		s.walLastLSN.Store(targetLSN)
 	}
+	if s.unfenceAppliedFloor.Load() > targetLSN {
+		s.unfenceAppliedFloor.Store(targetLSN)
+	}
 	return nil
 }
 
@@ -1400,27 +1768,21 @@ func (s *Shard) resolveWALAnchorLocked(targetLSN uint64) (term uint64, hash uint
 
 // RebuildFromWAL drops uncommitted overlay records above maxLSN via
 // Table.Truncate(maxLSN) without touching committed DRAM or cold storage.
-// Refuses maxLSN < max(persistedCommitted, committedLSN, coldMaxPersistedLSN, lastCheckpointLSN)
-// with wal.ErrTruncateBelowCommitted.
+// Refuses maxLSN < max(persistedCommitted, committedLSN, coldMaxPersistedLSN,
+// lastCheckpointLSN) wrapping both ErrNeedCatchup and wal.ErrTruncateBelowCommitted.
 func (s *Shard) RebuildFromWAL(maxLSN uint64) error {
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return ErrClosed
 	}
+	s.pauseAndDrainApply()
+	defer s.resumeApply()
 
-	minAllowed := max(s.committedLSN.Load(), s.lastCheckpointLSN.Load())
-	if tbl := s.table.Load(); tbl != nil {
-		minAllowed = max(minAllowed, tbl.appliedLSN.Load(), tbl.persistedCommitLSN.Load(), tbl.checkpointLSN.Load())
-	}
-	if s.wal != nil {
-		minAllowed = max(minAllowed, s.wal.PersistedCommittedLSN(s.shardID), s.wal.CommittedLSN(s.shardID))
-	}
-	if s.cold != nil {
-		minAllowed = max(minAllowed, s.cold.MaxPersistedLSN())
-	}
-	if maxLSN < minAllowed {
-		return fmt.Errorf("%w: shard %d rebuild maxLSN %d < committed/cold %d", wal.ErrTruncateBelowCommitted, s.shardID, maxLSN, minAllowed)
+	if minAllowed := s.minNonTruncatableLSNLocked(); maxLSN < minAllowed {
+		return fmt.Errorf("%w: %w: shard %d rebuild maxLSN %d < committed/cold %d", ErrNeedCatchup, wal.ErrTruncateBelowCommitted, s.shardID, maxLSN, minAllowed)
 	}
 
 	s.stageGen.Add(1)
@@ -1430,27 +1792,11 @@ func (s *Shard) RebuildFromWAL(maxLSN uint64) error {
 	if s.walLastLSN.Load() > maxLSN {
 		s.walLastLSN.Store(maxLSN)
 	}
+	if s.unfenceAppliedFloor.Load() > maxLSN {
+		s.unfenceAppliedFloor.Store(maxLSN)
+	}
 	s.broadcastCommitWaiters()
 	return nil
-}
-
-// Fence blocks new primary WAL staging, wakes blocked commit waiters with
-// ErrFenced, and drains any in-flight Stage call.
-func (s *Shard) Fence() {
-	s.fenced.Store(true)
-	s.stageGen.Add(1)
-	s.broadcastCommitWaiters()
-	s.stageMu.Lock()
-	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
-}
-
-// Unfence clears the fence so primary writes may resume. A shard that still
-// needs catchup or is closed remains fenced.
-func (s *Shard) Unfence() {
-	if s.closed.Load() || s.needsCatchup.Load() || s.installing.Load() {
-		return
-	}
-	s.fenced.Store(false)
 }
 
 // IsFenced reports whether primary writes are currently fenced.
@@ -1468,23 +1814,35 @@ func (s *Shard) NeedsCatchup() bool {
 // marks NeedsCatchup, wipes local cold storage blocks, and clears volatile
 // Table DRAM state to prepare for snapshot chunk transfer.
 func (s *Shard) WipeForInstall() error {
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return ErrClosed
 	}
+	s.unfenceMu.Lock()
 	s.fenced.Store(true)
 	s.stageGen.Add(1)
+	if !s.fenceChClosed {
+		close(s.fenceCh)
+		s.fenceChClosed = true
+	}
+	s.unfenceMu.Unlock()
 	s.broadcastCommitWaiters()
 
 	s.stageMu.Lock()
 	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
 
+	// Drain in-flight WithTable ops BEFORE locking reclaimMu/applyMu.
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
+
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return ErrClosed
 	}
+	s.pauseAndDrainApply()
+	defer s.resumeApply()
 
 	if s.cold != nil {
 		if err := s.cold.WriteInstallMarker(); err != nil {
@@ -1492,6 +1850,7 @@ func (s *Shard) WipeForInstall() error {
 		}
 	}
 	s.resetGen.Add(1)
+	s.clearHealthErrors()
 	s.needsCatchup.Store(true)
 	s.installing.Store(true)
 
@@ -1518,6 +1877,7 @@ func (s *Shard) WipeForInstall() error {
 	s.committedLSN.Store(0)
 	s.lastCheckpointLSN.Store(0)
 	s.walLastLSN.Store(0)
+	s.unfenceAppliedFloor.Store(0)
 	return nil
 }
 
@@ -1537,17 +1897,23 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 	s.stageGen.Add(1)
 	s.broadcastCommitWaiters()
 
+	// Drain in-flight WithTable ops BEFORE locking reclaimMu/applyMu.
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
+
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	if s.closed.Load() {
+	if s.closed.Load() || s.closing.Load() {
 		return ErrClosed
 	}
 	if !s.installing.Load() {
 		return fmt.Errorf("statestore/queue: reset from snapshot without active install: %w", ErrInvalidArg)
 	}
+	s.pauseAndDrainApply()
+	defer s.resumeApply()
 
 	// Reload installed cold files WITHOUT removing coldqueue.install.inprogress
 	// so any validation, restore, or WAL reset failure keeps the durable crash
@@ -1644,6 +2010,7 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 
 	s.resetGen.Add(1)
 	s.stageGen.Add(1)
+	s.clearHealthErrors()
 	if oldTbl := s.table.Swap(newTbl); oldTbl != nil {
 		_ = oldTbl.Close()
 	}
@@ -1653,6 +2020,7 @@ func (s *Shard) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHash
 	s.committedLSN.Store(snapLSN)
 	s.lastCheckpointLSN.Store(snapLSN)
 	s.walLastLSN.Store(snapLSN)
+	s.unfenceAppliedFloor.Store(snapLSN)
 	s.installing.Store(false)
 	s.needsCatchup.Store(false)
 	s.broadcastCommitWaiters()
@@ -1665,10 +2033,16 @@ func (s *Shard) AbortSnapshotInstall() error {
 	s.stageGen.Add(1)
 	s.broadcastCommitWaiters()
 
+	// Drain in-flight WithTable ops BEFORE locking reclaimMu/applyMu.
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
+
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	s.pauseAndDrainApply()
+	defer s.resumeApply()
 
 	s.resetGen.Add(1)
 	s.needsCatchup.Store(true)
@@ -1685,13 +2059,32 @@ func (s *Shard) AbortSnapshotInstall() error {
 	return err
 }
 
-// Close fences the shard, drains in-flight WAL staging and reclaim/apply paths,
-// closes the owned Table, and unregisters the shard from WALCoord without
-// closing the externally provided WAL, ColdQueueStore, or ColdIndex.
+// Close fences the shard, stops the background applier, drains in-flight
+// WithTable ops, WAL staging, and reclaim/apply paths, closes the Table, then
+// the ColdQueueStore, then the ColdIndex, and unregisters the shard from
+// WALCoord without closing the externally provided WAL.
 func (s *Shard) Close() error {
+	s.closing.Store(true)
+	s.unfenceMu.Lock()
 	s.fenced.Store(true)
 	s.stageGen.Add(1)
+	if !s.fenceChClosed {
+		close(s.fenceCh)
+		s.fenceChClosed = true
+	}
+	s.unfenceMu.Unlock()
 	s.broadcastCommitWaiters()
+
+	if s.applyStopCh != nil {
+		s.applyStopOnce.Do(func() {
+			close(s.applyStopCh)
+		})
+		<-s.applyDoneCh
+	}
+
+	// Drain in-flight WithTable ops BEFORE locking reclaimMu/applyMu.
+	s.pauseAndDrainOps()
+	defer s.resumeOps()
 
 	s.stageMu.Lock()
 	s.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
@@ -1704,13 +2097,26 @@ func (s *Shard) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	s.pauseAndDrainApply()
+	defer s.resumeApply()
+
 	s.snapPinsMu.Lock()
 	clear(s.snapPins)
 	s.snapPinsMu.Unlock()
 
 	var firstErr error
 	if tbl := s.table.Swap(nil); tbl != nil {
-		if err := tbl.Close(); err != nil {
+		if err := tbl.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.cold != nil {
+		if err := s.cold.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.coldIdx != nil {
+		if err := s.coldIdx.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

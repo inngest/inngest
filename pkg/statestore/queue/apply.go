@@ -15,6 +15,18 @@ import (
 // mutating state so drainCommittedLocked retains the record and does NOT
 // advance appliedLSN.
 func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool, rec *overlayRec) (*applyOutcome, error) {
+	out, infraErr := t.applyRecordLockedBody(lsn, muts, wantOutcome, rec)
+	if infraErr == nil {
+		for i := range muts {
+			if muts[i].NowMS > 0 {
+				t.advanceLastAppliedNowMS(muts[i].NowMS)
+			}
+		}
+	}
+	return out, infraErr
+}
+
+func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome bool, rec *overlayRec) (*applyOutcome, error) {
 	var out *applyOutcome
 	if wantOutcome {
 		out = &applyOutcome{}

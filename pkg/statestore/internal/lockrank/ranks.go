@@ -79,4 +79,22 @@ type (
 	// QueueTombLeaf is a strict leaf RWMutex for tombstones + coldSuperseded,
 	// readable from coldqueue callbacks; never acquires any other lock.
 	QueueTombLeaf [29]struct{}
+	// QueueApplyState is QueueShard.applyStateMu (strict leaf; never held
+	// while calling into Table or lower ranks).
+	QueueApplyState [30]struct{}
+	// QueueCommitWait is QueueShard.commitWaitMu (strict leaf; never held
+	// while calling into Table or lower ranks).
+	QueueCommitWait [31]struct{}
+	// QueueUnfence is QueueShard.unfenceMu (strict leaf; never held
+	// while calling into Table or lower ranks).
+	QueueUnfence [32]struct{}
+	// QueueHook is QueueShard.hookMu (strict leaf; never held
+	// while calling into Table or lower ranks).
+	QueueHook [33]struct{}
+	// QueueWaiter is QueueShard.waiterMu (strict leaf; never held
+	// while calling into Table or lower ranks).
+	QueueWaiter [34]struct{}
+	// QueueSnapPins is QueueShard.snapPinsMu (strict leaf; never held
+	// while calling into Table or lower ranks).
+	QueueSnapPins [35]struct{}
 )

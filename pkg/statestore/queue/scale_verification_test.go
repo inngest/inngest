@@ -1275,7 +1275,7 @@ func TestScale_ClusterTwoFamilyCatchupSnapshot(t *testing.T) {
 		if err := dst.ResetFromSnapshot(ctx, 2, snapLSN, 0xA11CE); err != nil {
 			t.Fatalf("ResetFromSnapshot: %v", err)
 		}
-		dst.Unfence()
+		dst.Unfence(0)
 	}
 
 	// Install snapshot A onto fresh follower 1.
@@ -1420,7 +1420,7 @@ func TestScale_ClusterTwoFamilyCatchupSnapshot(t *testing.T) {
 			t.Fatalf("%s: expected NeedsCatchup=true IsFenced=true (nc=%v fenced=%v)",
 				phase, follower2.sh.NeedsCatchup(), follower2.sh.IsFenced())
 		}
-		follower2.sh.Unfence()
+		follower2.sh.Unfence(0)
 		if !follower2.sh.IsFenced() {
 			t.Fatalf("%s: Unfence must not clear fence while NeedsCatchup=true", phase)
 		}

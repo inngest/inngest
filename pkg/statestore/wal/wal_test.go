@@ -35,6 +35,12 @@ func TestWALLZ4AndRawRoundTrip(t *testing.T) {
 		wal.RecConsumePause,
 		wal.RecClaimFinalization,
 		wal.RecReleaseFinalization,
+		wal.RecKVOp,
+		wal.RecQueueOp,
+	}
+
+	if got := wal.RecQueueOp.String(); got != "QueueOp" {
+		t.Fatalf("RecQueueOp.String() = %q, want %q", got, "QueueOp")
 	}
 
 	t.Run("lz4_compressible", func(t *testing.T) {

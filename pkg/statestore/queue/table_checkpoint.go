@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
 
@@ -113,7 +114,143 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	}
 	defer t.coldGateMu.Unlock()
 	restoreGen := t.restoreGen.Load()
+	return t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
+}
 
+// checkpointCutUnderColdGateLocked cuts a single consistent 0x13 checkpoint at
+// the current appliedLSN while the caller ALREADY holds reclaimMu (rank 15) and
+// coldGateMu (rank 17). When appliedLSN > persistedCommitLSN and persistFn is
+// non-nil, persistFn is invoked while cmu (rank 18) is locked so appliedLSN
+// cannot advance ahead of the persisted barrier before snapshot capture.
+// Leaves coldGateMu locked on return (and cmu unlocked).
+func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn func(lsn uint64) (uint64, error)) (coldqueue.CheckpointData, bool, error) {
+	if t.closed.Load() {
+		return coldqueue.CheckpointData{}, false, ErrClosed
+	}
+	t.cmu.Lock()
+	applied := t.appliedLSN.Load()
+	curPersisted := t.persistedCommitLSN.Load()
+	if applied > curPersisted {
+		if persistFn == nil {
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, nil
+		}
+		p, err := persistFn(applied)
+		if err != nil {
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, err
+		}
+		for {
+			cur := t.persistedCommitLSN.Load()
+			if p <= cur || t.persistedCommitLSN.CompareAndSwap(cur, p) {
+				break
+			}
+		}
+		curPersisted = t.persistedCommitLSN.Load()
+		if applied > curPersisted {
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, nil
+		}
+	}
+
+	// Drain any pendingColdOps <= applied directly under the already-held cmu
+	// (every op acquires only ranks 19, 25, 27, 28 > 18).
+	if t.cold != nil && len(t.pendingColdOps) > 0 {
+		var ready []pendingColdOp
+		writeIdx := 0
+		for _, op := range t.pendingColdOps {
+			if op.lsn <= applied {
+				ready = append(ready, op)
+			} else {
+				t.pendingColdOps[writeIdx] = op
+				writeIdx++
+			}
+		}
+		clear(t.pendingColdOps[writeIdx:])
+		if writeIdx == 0 && cap(t.pendingColdOps) > 1024 {
+			t.pendingColdOps = nil
+		} else {
+			t.pendingColdOps = t.pendingColdOps[:writeIdx]
+		}
+		t.hasPendingColdOps.Store(writeIdx > 0)
+		t.execPendingColdOpsLocked(ready)
+	}
+
+	restoreGen := t.restoreGen.Load()
+	return t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
+}
+
+// execPendingColdOpsLocked executes popped deferred cold ops while caller holds
+// coldGateMu (17) and cmu (18). Every lock acquired here has rank > 18 and is
+// released before taking any lower-ranked lock.
+func (t *Table) execPendingColdOpsLocked(ops []pendingColdOp) {
+	for _, op := range ops {
+		switch op.kind {
+		case coldOpDropPtr:
+			if _, err := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn); err == nil {
+				t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+			}
+		case coldOpDropGroupTS:
+			_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS)
+			if err == nil {
+				t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+			}
+			if itemsDropped > 0 {
+				if ptr, ok := t.ptrReg.Lookup(op.ptrHash); ok {
+					var events []ReadyEvent
+					needRefresh := false
+					st := t.stripeOf(ptr)
+					st.mu.Lock()
+					if ps := st.ptrs[ptr]; ps != nil {
+						t.decPointerColdCountLocked(ps, itemsDropped, 0, true)
+						if ps.coldCount > ps.coldWheelCount {
+							needRefresh = true
+						}
+						t.updatePointerReadinessLocked(ps, &events)
+						t.maybePrunePointerLocked(st, ps)
+					}
+					st.mu.Unlock()
+					t.emitEvents(events)
+					if needRefresh {
+						t.refreshColdPointerWatermarks(ptr, op.ptrHash)
+					}
+				}
+			}
+		case coldOpMarkGroupDirty:
+			if t.coldItemCount.Load() > 0 && t.coldIdx != nil {
+				maxValid, aborted := t.coldIdxReadState()
+				ents, err := t.coldIdx.ItemsByGroup(op.groupID, maxValid, aborted)
+				if err != nil {
+					if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
+						t.recordColdIdxRetryErr(err)
+					}
+				} else if len(ents) > 0 {
+					seenPtrs := make(map[coldqueue.PointerHash]struct{})
+					for i := range ents {
+						ph := ents[i].PointerHash
+						if _, dup := seenPtrs[ph]; dup {
+							continue
+						}
+						seenPtrs[ph] = struct{}{}
+						if ptr, ok := t.ptrReg.Lookup(ph); ok {
+							st := t.stripeOf(ptr)
+							st.mu.Lock()
+							st.markColdDirtyLocked(ph)
+							st.mu.Unlock()
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// captureAndWriteCheckpointUnderColdGateLocked captures a deep copy of DRAM
+// state, unlocks cmu (rank 18), flushes ColdQueueStore and ColdIndex, writes
+// the 0x13 checkpoint, and drains deferred post-checkpoint deletes/ops.
+// Caller MUST hold reclaimMu (15), coldGateMu (17), and cmu (18) on entry;
+// on return cmu is unlocked and coldGateMu remains locked.
+func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context, applied, curPersisted, restoreGen uint64) (coldqueue.CheckpointData, bool, error) {
 	cutEpoch := t.currentSpillEpoch.Load()
 	t.currentSpillEpoch.Store(cutEpoch + 1)
 	_, abortedEpochs := t.coldIdxReadState()
@@ -121,6 +258,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	seenEntries, seenMaxSec := t.seenRing.Snapshot()
 	snap := ckptSnapshot{
 		NextLeaseToken:        t.nextLeaseToken.Load(),
+		LastAppliedNowMS:      t.lastAppliedNowMS.Load(),
 		ColdIdxCommittedEpoch: cutEpoch,
 		ColdIdxAbortedEpochs:  append([]EpochRange(nil), abortedEpochs...),
 		UnscrubbedDropLSN:     t.unscrubbedDropLSN.Load(),
@@ -428,6 +566,13 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		snap = &ckptSnapshot{}
 	}
 
+	// Pre-validate lease token shard prefix BEFORE mutating DRAM state.
+	// Allow NextLeaseToken == 0 for fresh/empty snapshots.
+	if snap.NextLeaseToken != 0 && (snap.NextLeaseToken&LeaseTokenShardMask) != t.leaseTokenPrefix {
+		return fmt.Errorf("statestore/queue: checkpoint lease token prefix %#x != table prefix %#x: %w",
+			snap.NextLeaseToken&LeaseTokenShardMask, t.leaseTokenPrefix, errBadCheckpoint)
+	}
+
 	// Pre-validate item bounds and arena capacity BEFORE clearing existing
 	// state or advancing ANY LSN watermark!
 	var totalArenaNeeded int64
@@ -534,6 +679,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.committed.Store(0)
 	t.lastLSN.Store(0)
 	t.persistedCommitLSN.Store(0)
+	t.lastAppliedNowMS.Store(0)
 
 	// 2. Pre-allocate ALL arena handles before installing state or advancing watermarks.
 	type allocSlot struct {
@@ -838,7 +984,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.committed.Store(ckpt.CheckpointLSN)
 	t.lastLSN.Store(ckpt.CheckpointLSN)
 	t.persistedCommitLSN.Store(max(ckpt.PersistedCommitLSN, ckpt.CheckpointLSN))
-	t.nextLeaseToken.Store(snap.NextLeaseToken)
+	t.nextLeaseToken.Store(max(t.leaseTokenPrefix, snap.NextLeaseToken))
+	t.lastAppliedNowMS.Store(snap.LastAppliedNowMS)
 
 	// 9. Recompute readiness & sketches for all restored pointers.
 	var events []ReadyEvent

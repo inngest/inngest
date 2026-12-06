@@ -22,6 +22,9 @@ var (
 	ErrFenced                 = errors.New("statestore/queue: shard fenced")
 	ErrNotFenced              = errors.New("statestore/queue: shard must be fenced")
 	ErrTruncateBelowCommitted = errors.New("statestore/queue: truncate LSN below committed or applied floor")
+	ErrMutationOutcomeUnknown = errors.New("statestore/queue: mutation outcome unknown")
+	ErrSuffixAlreadyApplied   = errors.New("statestore/queue: truncation anchor already applied")
+	ErrNeedCatchup            = errors.New("statestore/queue: cold or applied state exceeds rollback LSN; catchup required")
 )
 
 const (

@@ -3,13 +3,18 @@ package coldqueue
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
 func TestWheelPopOffsetPersistedAcrossCheckpointAndRecover(t *testing.T) {
@@ -2467,5 +2472,370 @@ func TestCascadeLevelPartialErrorNoDuplicationOrLostSkips(t *testing.T) {
 	})
 	t.Run("RAMStagingSlab", func(t *testing.T) {
 		runMode(t, false)
+	})
+}
+
+type quarantineSizeOverrideFS struct {
+	*sim.SimFS
+	mu    sync.Mutex
+	sizes map[string]int64
+}
+
+type quarantineSizeOverrideFile struct {
+	sys.File
+	size int64
+}
+
+func (f quarantineSizeOverrideFile) Size() (int64, error) { return f.size, nil }
+
+func (fs *quarantineSizeOverrideFS) Open(name string) (sys.File, error) {
+	f, err := fs.SimFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	fs.mu.Lock()
+	sz, ok := fs.sizes[name]
+	fs.mu.Unlock()
+	if ok {
+		return quarantineSizeOverrideFile{File: f, size: sz}, nil
+	}
+	return f, nil
+}
+
+// TestColdQueueQuarantineMovesBlocksAndPreservesInstallMarker verifies that
+// ODirectFIFOWheelStore.Quarantine moves only qblk-*.dat files into
+// sys.QuarantineDir (never auto-loaded by Recover), leaves
+// coldqueue.install.inprogress and coldqueue.lock intact, and enforces
+// sys.QuarantineMaxBytes on both cap pruning and over-cap deletion.
+func TestColdQueueQuarantineMovesBlocksAndPreservesInstallMarker(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SimFS_MovesBlocksAndPreservesMarkerAndLock", func(t *testing.T) {
+		s, fs, clk := openMaintenanceTestStore(t, 4501, 0)
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(4501)
+		nowMS := clk.NowMS()
+
+		hasBlocks, err := s.HasBlockFiles()
+		if err != nil || hasBlocks {
+			t.Fatalf("empty store HasBlockFiles()=(%v, %v), want (false, nil)", hasBlocks, err)
+		}
+
+		items := []ColdItem{
+			makeTestItem(1, ptr, nowMS+1000, nowMS, 1, 256),
+			makeTestItem(2, ptr, nowMS+2000, nowMS, 2, 256),
+		}
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, items); err != nil {
+			t.Fatalf("AppendFIFO: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if err := s.WriteCheckpoint(ctx, vshard, CheckpointData{
+			CheckpointLSN:      2,
+			PersistedCommitLSN: 2,
+			Payload:            []byte("pre-quarantine"),
+		}); err != nil {
+			t.Fatalf("WriteCheckpoint: %v", err)
+		}
+
+		hasBlocks, err = s.HasBlockFiles()
+		if err != nil || !hasBlocks {
+			t.Fatalf("flushed store HasBlockFiles()=(%v, %v), want (true, nil)", hasBlocks, err)
+		}
+
+		// Record the exact qblk-*.dat files before quarantine.
+		beforeNames, err := fs.List()
+		if err != nil {
+			t.Fatalf("fs.List before: %v", err)
+		}
+		var origBlocks []string
+		for _, n := range beforeNames {
+			if _, ok := parseBlockFileName(n); ok {
+				origBlocks = append(origBlocks, n)
+			}
+		}
+		if len(origBlocks) == 0 {
+			t.Fatalf("expected >= 1 qblk-*.dat file before quarantine")
+		}
+
+		if err := s.WriteInstallMarker(); err != nil {
+			t.Fatalf("WriteInstallMarker: %v", err)
+		}
+		if !s.HasInstallMarker() {
+			t.Fatalf("expected HasInstallMarker() == true")
+		}
+
+		qTime := time.Unix(1_700_000_777, 0)
+		if err := s.Quarantine(42, qTime, slog.LevelWarn, "shard", uint32(7)); err != nil {
+			t.Fatalf("Quarantine: %v", err)
+		}
+		if !s.NeedsCatchup() {
+			t.Fatalf("expected NeedsCatchup() == true after Quarantine")
+		}
+		if !s.HasInstallMarker() {
+			t.Fatalf("expected coldqueue.install.inprogress to remain intact after Quarantine")
+		}
+		hasBlocks, err = s.HasBlockFiles()
+		if err != nil || hasBlocks {
+			t.Fatalf("post-quarantine HasBlockFiles()=(%v, %v), want (false, nil)", hasBlocks, err)
+		}
+		if st := s.Stats(); st.LiveItems != 0 || st.LiveBlocks != 0 {
+			t.Fatalf("post-quarantine stats LiveItems=%d TotalBlocks=%d, want 0/0", st.LiveItems, st.LiveBlocks)
+		}
+
+		afterNames, err := fs.List()
+		if err != nil {
+			t.Fatalf("fs.List after: %v", err)
+		}
+		afterSet := make(map[string]bool, len(afterNames))
+		for _, n := range afterNames {
+			afterSet[n] = true
+		}
+		if !afterSet[InstallMarkerFile] {
+			t.Fatalf("expected %s to remain in fs.List(): %v", InstallMarkerFile, afterNames)
+		}
+		if !afterSet[DirLockFile] {
+			t.Fatalf("expected %s to remain in fs.List(): %v", DirLockFile, afterNames)
+		}
+		wantPrefix := sys.QuarantineDir + "/coldqueue-42-1700000777/"
+		for _, blk := range origBlocks {
+			if afterSet[blk] {
+				t.Fatalf("block %s should have been moved out of root", blk)
+			}
+			if !afterSet[wantPrefix+blk] {
+				t.Fatalf("expected %s in quarantine, got %v", wantPrefix+blk, afterNames)
+			}
+		}
+
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen: install marker still blocks Recover until cleared; once cleared,
+		// Recover must NEVER auto-load quarantined qblk-*.dat files.
+		s2, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Reopen: %v", err)
+		}
+		defer s2.Close()
+		if !s2.HasInstallMarker() {
+			t.Fatalf("reopened store missing install marker")
+		}
+		if err := s2.Recover(ctx); !errors.Is(err, ErrNeedsCatchup) {
+			t.Fatalf("Recover with install marker: got %v, want ErrNeedsCatchup", err)
+		}
+		if err := s2.CompleteSnapshotInstall(); err != nil {
+			t.Fatalf("CompleteSnapshotInstall: %v", err)
+		}
+		if err := s2.Recover(ctx); err != nil {
+			t.Fatalf("Recover after clearing install marker: %v", err)
+		}
+		if st := s2.Stats(); st.LiveItems != 0 || st.LiveBlocks != 0 {
+			t.Fatalf("Recover auto-loaded quarantined blocks: LiveItems=%d TotalBlocks=%d", st.LiveItems, st.LiveBlocks)
+		}
+		if _, ok := s2.LatestCheckpoint(vshard); ok {
+			t.Fatalf("Recover auto-loaded quarantined checkpoint")
+		}
+	})
+
+	t.Run("OSFileStore_MovesBlocksAndPreservesMarker", func(t *testing.T) {
+		dir := t.TempDir()
+		osFS, err := sys.NewOSFileStore(dir)
+		if err != nil {
+			t.Fatalf("NewOSFileStore: %v", err)
+		}
+		clk := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
+		s, err := Open(Options{FS: osFS, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(4502)
+		nowMS := clk.NowMS()
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, []ColdItem{
+			makeTestItem(10, ptr, nowMS+1000, nowMS, 10, 256),
+		}); err != nil {
+			t.Fatalf("AppendFIFO: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if err := s.WriteInstallMarker(); err != nil {
+			t.Fatalf("WriteInstallMarker: %v", err)
+		}
+
+		qTime := time.Unix(1_700_000_888, 0)
+		if err := s.Quarantine(99, qTime, slog.LevelWarn); err != nil {
+			t.Fatalf("Quarantine: %v", err)
+		}
+		hasBlocks, err := s.HasBlockFiles()
+		if err != nil || hasBlocks {
+			t.Fatalf("HasBlockFiles()=(%v, %v), want (false, nil)", hasBlocks, err)
+		}
+		if !s.HasInstallMarker() {
+			t.Fatalf("expected install marker preserved on OSFileStore")
+		}
+		quarEntryDir := filepath.Join(dir, sys.QuarantineDir, "coldqueue-99-1700000888")
+		entries, err := os.ReadDir(quarEntryDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", quarEntryDir, err)
+		}
+		if len(entries) == 0 {
+			t.Fatalf("expected quarantined block files in %s", quarEntryDir)
+		}
+		for _, e := range entries {
+			if _, ok := parseBlockFileName(e.Name()); !ok {
+				t.Fatalf("unexpected non-block file in quarantine dir: %s", e.Name())
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		s2, err := Open(Options{FS: osFS, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Reopen: %v", err)
+		}
+		defer s2.Close()
+		if err := s2.CompleteSnapshotInstall(); err != nil {
+			t.Fatalf("CompleteSnapshotInstall: %v", err)
+		}
+		if err := s2.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		if st := s2.Stats(); st.LiveItems != 0 || st.LiveBlocks != 0 {
+			t.Fatalf("Recover auto-loaded quarantined blocks on OSFileStore: LiveItems=%d TotalBlocks=%d", st.LiveItems, st.LiveBlocks)
+		}
+	})
+
+	t.Run("QuarantineMaxBytesEnforced", func(t *testing.T) {
+		baseFS := sim.NewSimFS(sim.NewRand(4503))
+		ofs := &quarantineSizeOverrideFS{
+			SimFS: baseFS,
+			sizes: make(map[string]int64),
+		}
+		clk := sim.NewSimClock(time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
+		s, err := Open(Options{FS: ofs, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer s.Close()
+
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(4503)
+		nowMS := clk.NowMS()
+
+		// Seed two pre-existing quarantine entries: oldest (t=100) and mid (t=200),
+		// each half of QuarantineMaxBytes.
+		for _, name := range []string{
+			sys.QuarantineDir + "/coldqueue-1-100/qblk-000001.dat",
+			sys.QuarantineDir + "/coldqueue-2-200/qblk-000001.dat",
+		} {
+			f, err := baseFS.Open(name)
+			if err != nil {
+				t.Fatalf("Open(%s): %v", name, err)
+			}
+			_, _ = f.Pwrite([]byte("x"), 0)
+			_ = f.Close()
+		}
+		_ = baseFS.SyncDir()
+
+		// Produce a real flushed block, then configure size overrides so quarantining
+		// at t=300 pushes total over QuarantineMaxBytes and evicts t=100.
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, []ColdItem{
+			makeTestItem(1, ptr, nowMS+1000, nowMS, 1, 256),
+		}); err != nil {
+			t.Fatalf("AppendFIFO: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if err := s.WriteInstallMarker(); err != nil {
+			t.Fatalf("WriteInstallMarker: %v", err)
+		}
+
+		ofs.mu.Lock()
+		ofs.sizes[sys.QuarantineDir+"/coldqueue-1-100/qblk-000001.dat"] = sys.QuarantineMaxBytes / 2
+		ofs.sizes[sys.QuarantineDir+"/coldqueue-2-200/qblk-000001.dat"] = sys.QuarantineMaxBytes / 2
+		ofs.mu.Unlock()
+
+		if err := s.Quarantine(3, time.Unix(300, 0), slog.LevelWarn); err != nil {
+			t.Fatalf("Quarantine(cap pruning): %v", err)
+		}
+		names, err := baseFS.List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		var hasOld, hasMid, hasNew bool
+		for _, n := range names {
+			switch {
+			case strings.HasPrefix(n, sys.QuarantineDir+"/coldqueue-1-100/"):
+				hasOld = true
+			case strings.HasPrefix(n, sys.QuarantineDir+"/coldqueue-2-200/"):
+				hasMid = true
+			case strings.HasPrefix(n, sys.QuarantineDir+"/coldqueue-3-300/"):
+				hasNew = true
+			}
+		}
+		if hasOld || !hasMid || !hasNew {
+			t.Fatalf("unexpected quarantine entries after cap pruning: old=%v mid=%v new=%v (names=%v)", hasOld, hasMid, hasNew, names)
+		}
+		if !s.HasInstallMarker() {
+			t.Fatalf("install marker lost during cap-pruning quarantine")
+		}
+
+		// Now test over-cap deletion: clear needsCatchup via CompleteSnapshotInstall + Recover,
+		// write a new block, override its size above QuarantineMaxBytes, and verify
+		// Quarantine deletes it directly without moving it to quarantine/.
+		if err := s.CompleteSnapshotInstall(); err != nil {
+			t.Fatalf("CompleteSnapshotInstall: %v", err)
+		}
+		if err := s.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		if _, err := s.AppendFIFO(vshard, ptr, LaneNormal, false, []ColdItem{
+			makeTestItem(2, ptr, nowMS+2000, nowMS, 2, 256),
+		}); err != nil {
+			t.Fatalf("AppendFIFO 2: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo 2: %v", err)
+		}
+		if err := s.WriteInstallMarker(); err != nil {
+			t.Fatalf("WriteInstallMarker 2: %v", err)
+		}
+
+		namesBeforeOverCap, err := baseFS.List()
+		if err != nil {
+			t.Fatalf("List before over-cap: %v", err)
+		}
+		ofs.mu.Lock()
+		for _, n := range namesBeforeOverCap {
+			if _, ok := parseBlockFileName(n); ok {
+				ofs.sizes[n] = sys.QuarantineMaxBytes + 1
+			}
+		}
+		ofs.mu.Unlock()
+
+		if err := s.Quarantine(4, time.Unix(400, 0), slog.LevelWarn); err != nil {
+			t.Fatalf("Quarantine(over-cap): %v", err)
+		}
+		hasBlocks, err := s.HasBlockFiles()
+		if err != nil || hasBlocks {
+			t.Fatalf("over-cap HasBlockFiles()=(%v, %v), want (false, nil)", hasBlocks, err)
+		}
+		if !s.HasInstallMarker() {
+			t.Fatalf("install marker lost during over-cap quarantine")
+		}
+		namesAfterOverCap, err := baseFS.List()
+		if err != nil {
+			t.Fatalf("List after over-cap: %v", err)
+		}
+		for _, n := range namesAfterOverCap {
+			if strings.HasPrefix(n, sys.QuarantineDir+"/coldqueue-4-400/") {
+				t.Fatalf("over-cap blocks should have been deleted, not moved to quarantine: %s", n)
+			}
+		}
 	})
 }

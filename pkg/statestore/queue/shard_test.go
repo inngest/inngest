@@ -142,7 +142,7 @@ func TestQueueShardOpenRecoverCheckpointReclaimAndTruncate(t *testing.T) {
 	if err := sh.TruncateWAL(r1.LSN); !errors.Is(err, ErrNotFenced) {
 		t.Fatalf("expected ErrNotFenced before Fence, got %v", err)
 	}
-	sh.Fence()
+	_, _, _, _ = sh.Fence()
 	if !sh.IsFenced() {
 		t.Fatalf("expected IsFenced=true")
 	}
@@ -164,7 +164,7 @@ func TestQueueShardOpenRecoverCheckpointReclaimAndTruncate(t *testing.T) {
 	_ = r2
 
 	// 4. Unfence, enqueue another committed item AFTER checkpoint, close, and reopen via OpenShard.
-	sh.Unfence()
+	sh.Unfence(0)
 	sh.SetStageOnly(false)
 	r3, err := sh.Table().Enqueue(ctx, EnqueueReq{
 		Pointer: ptr, ItemID: []byte("item-3"), GroupID: gid, AtMS: now, Payload: []byte("p3"),
@@ -227,7 +227,7 @@ func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
 		var hooked atomic.Bool
 		sim.SetPointHook(func(point string) {
 			if point == "queue.checkpoint.before_publish" && hooked.CompareAndSwap(false, true) {
-				sh.Fence()
+				_, _, _, _ = sh.Fence()
 			}
 		})
 		defer sim.SetPointHook(nil)
@@ -260,7 +260,7 @@ func TestQueueShardBuggifyCheckpointAndReclaimFencing(t *testing.T) {
 		var hooked atomic.Bool
 		sim.SetPointHook(func(point string) {
 			if point == "queue.reclaim.after_flush" && hooked.CompareAndSwap(false, true) {
-				sh.Fence()
+				_, _, _, _ = sh.Fence()
 			}
 		})
 		defer sim.SetPointHook(nil)
@@ -377,7 +377,7 @@ func TestQueueShardPinSnapshotValidationAndCatchupInstall(t *testing.T) {
 	if follower.NeedsCatchup() {
 		t.Fatalf("expected NeedsCatchup=false after ResetFromSnapshot")
 	}
-	follower.Unfence()
+	follower.Unfence(0)
 	if follower.Table().Stats().BacklogSize != 1 {
 		t.Fatalf("expected follower BacklogSize=1, got %d", follower.Table().Stats().BacklogSize)
 	}
@@ -443,7 +443,7 @@ func TestQueueShardWALExternalLossAndDoubleCrashMarker(t *testing.T) {
 	if !c2.HasInstallMarker() {
 		t.Fatalf("expected durable install marker written on WAL external loss")
 	}
-	sh2.Unfence()
+	sh2.Unfence(0)
 	if !sh2.IsFenced() {
 		t.Fatalf("Unfence must not clear fence while NeedsCatchup is true")
 	}
@@ -912,7 +912,15 @@ func TestQueueInTransitAtomicHandoffPopAndL0(t *testing.T) {
 		}
 
 		// Restore captured checkpoint into a fresh Table: MUST contain BOTH pc-2 and pc-3!
-		tbl2, _, _, _, _ := newTestTable(t)
+		tbl2, err := NewTable(TableOptions{
+			Log:              NewLocalLog(),
+			Clock:            clk,
+			LeaseTokenPrefix: LeaseTokenPrefixForShard(sh.ShardID()),
+		})
+		if err != nil {
+			t.Fatalf("NewTable restore: %v", err)
+		}
+		defer func() { _ = tbl2.Close() }()
 		if err := tbl2.RestoreFromCheckpoint(capturedCkpt); err != nil {
 			t.Fatalf("RestoreFromCheckpoint: %v", err)
 		}
@@ -1132,7 +1140,7 @@ func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
 			var truncErr error
 			sim.SetPointHook(func(point string) {
 				if point == "queue.finish.before_commit" && hooked.CompareAndSwap(false, true) {
-					sh.Fence()
+					_, _, _, _ = sh.Fence()
 					truncErr = sh.TruncateWAL(r1.LSN)
 				}
 			})
@@ -1244,7 +1252,7 @@ func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
 		fenceDoneCh := make(chan struct{})
 		truncErrCh := make(chan error, 1)
 		go func() {
-			sh.Fence()
+			_, _, _, _ = sh.Fence()
 			close(fenceDoneCh)
 			truncErrCh <- sh.TruncateWAL(r1.LSN)
 		}()

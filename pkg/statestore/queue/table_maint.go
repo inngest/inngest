@@ -29,7 +29,7 @@ func (t *Table) Scavenge(ctx context.Context, req ScavengeReq) (ScavengeResp, er
 	if maxItems <= 0 {
 		maxItems = 256
 	}
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	expired := t.inProg.DetectExpiredLeases(nowMS, maxItems)
 	if len(expired) == 0 {
 		return ScavengeResp{}, nil
@@ -165,6 +165,9 @@ func (t *Table) CollectExpiredParks(nowMS int64) []PointerKey {
 func (t *Table) UnparkExpired(ctx context.Context, nowMS int64) (int, error) {
 	if t.closed.Load() {
 		return 0, ErrClosed
+	}
+	if floor := t.lastAppliedNowMS.Load(); floor > nowMS {
+		nowMS = floor
 	}
 	expired := t.l0.CollectExpiredParks(nowMS)
 	if len(expired) == 0 {

@@ -72,6 +72,7 @@ type ckptInProgItem struct {
 type ckptSnapshot struct {
 	NextLeaseToken        uint64
 	TombEpochSeq          uint64
+	LastAppliedNowMS      int64
 	GroupTombs            []GroupTombstone
 	ItemTombs             []ItemTombstone
 	PointerTombs          []PointerTombstone
@@ -98,6 +99,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 	dst = binary.LittleEndian.AppendUint16(dst, ckptVersion)
 	dst = binary.LittleEndian.AppendUint64(dst, s.NextLeaseToken)
 	dst = binary.LittleEndian.AppendUint64(dst, s.TombEpochSeq)
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.LastAppliedNowMS))
 
 	// Group tombstones
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.GroupTombs)))
@@ -275,7 +277,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 }
 
 func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
-	if len(p) < 4+2+8+8 {
+	if len(p) < 4+2+8+8+8 {
 		return nil, errBadCheckpoint
 	}
 	if binary.LittleEndian.Uint32(p[0:4]) != ckptMagic {
@@ -327,6 +329,11 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 	if s.TombEpochSeq, ok = readU64(); !ok {
 		return nil, errBadCheckpoint
 	}
+	lastNowU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	s.LastAppliedNowMS = int64(lastNowU)
 
 	// Group tombstones (32 bytes/entry: groupID(16) + cancelLSN(8) + epoch(8))
 	n, ok := readU32()

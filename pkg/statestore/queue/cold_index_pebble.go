@@ -2,22 +2,28 @@ package queue
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
 const (
@@ -276,6 +282,10 @@ func (quietColdIndexLogger) Fatalf(format string, args ...any) {
 	pebble.DefaultLogger.Fatalf(format, args...)
 }
 
+func (*PebbleColdIndex) snapshotIndexTag() string {
+	return "pebbleidx"
+}
+
 func (p *PebbleColdIndex) parentDir() string {
 	return p.fs.PathDir(p.opts.Dir)
 }
@@ -286,6 +296,125 @@ func (p *PebbleColdIndex) baseName() string {
 
 func (p *PebbleColdIndex) installDirPath() string {
 	return p.opts.Dir + ".install"
+}
+
+func (p *PebbleColdIndex) quarantineRoot() string {
+	return p.opts.Dir + ".quarantine"
+}
+
+func (p *PebbleColdIndex) dirTotalBytes(dir string) int64 {
+	names, err := p.fs.List(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, name := range names {
+		full := p.fs.PathJoin(dir, name)
+		info, err := p.fs.Stat(full)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			total += p.dirTotalBytes(full)
+		} else {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+// Quarantine closes the current Pebble DB, drains in-flight I/O, resets epoch
+// state, and moves opts.Dir into opts.Dir+".quarantine" (or deletes it if it
+// alone exceeds sys.QuarantineMaxBytes), pruning oldest quarantine entries to
+// stay within sys.QuarantineMaxBytes.
+func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
+	p.flushSem <- struct{}{}
+	defer func() { <-p.flushSem }()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return ErrColdIndexClosed
+	}
+	p.installing = false
+	p.installDir = ""
+	for p.activeIO > 0 || p.activeInstallIO > 0 {
+		p.ioCond.Wait()
+	}
+	if p.closed {
+		return ErrColdIndexClosed
+	}
+
+	if err := p.closeDBLocked(); err != nil {
+		return err
+	}
+	p.maxWrittenEpoch = 0
+	p.committedEpoch = 0
+	p.maxWrittenEpochAtomic.Store(0)
+	p.writeSeq = 0
+	p.flushedSeq = 0
+	p.lastCompactionErr.Store(nil)
+	p.lastFlushErr.Store(nil)
+	p.lastBgErr.Store(nil)
+
+	if _, err := p.fs.Stat(p.opts.Dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	size := p.dirTotalBytes(p.opts.Dir)
+	attrs = append(attrs, "bytes", size)
+	if size > sys.QuarantineMaxBytes {
+		slog.Error("statestore: local data ahead of the WAL is above the quarantine cap and is deleted", attrs...)
+		return errors.Join(p.fs.RemoveAll(p.opts.Dir), syncColdIdxVFSDir(p.fs, p.parentDir()))
+	}
+
+	quarRoot := p.quarantineRoot()
+	if err := p.fs.MkdirAll(quarRoot, 0o755); err != nil {
+		return err
+	}
+	baseEntry := fmt.Sprintf("%s-%d-%d", p.baseName(), lsn, now.Unix())
+	entry := baseEntry
+	dest := p.fs.PathJoin(quarRoot, entry)
+	for suffix := 1; ; suffix++ {
+		if _, err := p.fs.Stat(dest); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		entry = fmt.Sprintf("%s-%d", baseEntry, suffix)
+		dest = p.fs.PathJoin(quarRoot, entry)
+	}
+	if err := p.fs.Rename(p.opts.Dir, dest); err != nil {
+		return err
+	}
+	if err := errors.Join(syncColdIdxVFSDir(p.fs, quarRoot), syncColdIdxVFSDir(p.fs, p.parentDir())); err != nil {
+		return err
+	}
+	slog.Log(context.Background(), level, "statestore: local data ahead of the WAL is moved to quarantine", append(attrs, "entry", entry)...)
+
+	// Enforce the quarantine byte cap by keeping newest entries first.
+	names, err := p.fs.List(quarRoot)
+	if err != nil {
+		return err
+	}
+	unixTS := func(n string) int64 {
+		v, _ := strconv.ParseInt(n[strings.LastIndex(n, "-")+1:], 10, 64)
+		return v
+	}
+	slices.SortFunc(names, func(a, b string) int { return cmp.Compare(unixTS(b), unixTS(a)) })
+	var total int64
+	for _, n := range names {
+		full := p.fs.PathJoin(quarRoot, n)
+		sz := p.dirTotalBytes(full)
+		if total+sz > sys.QuarantineMaxBytes {
+			if err := p.fs.RemoveAll(full); err != nil {
+				return err
+			}
+			continue
+		}
+		total += sz
+	}
+	return syncColdIdxVFSDir(p.fs, quarRoot)
 }
 
 func (p *PebbleColdIndex) cleanupLeftoverCheckpoints() {

@@ -22,7 +22,27 @@ const (
 	// blocks (e.g. long-lived L3 wheel segments) with ScrubBarrierLSN so they
 	// cannot pin MinLiveSegmentLSN and block tombstone GC indefinitely.
 	DefaultDefragAgeRewriteLSNWindow uint64 = 100_000
+
+	// LeaseTokenShardShift is the bit offset of the 20-bit ShardID prefix
+	// embedded in lease tokens when TableOptions.LeaseTokenPrefix is set.
+	LeaseTokenShardShift = 44
+	// LeaseTokenShardMask selects the upper 20-bit ShardID prefix of a lease token.
+	LeaseTokenShardMask = uint64(0xFFFFF) << LeaseTokenShardShift
+	// LeaseTokenSeqMask selects the lower 44-bit per-shard monotonic sequence.
+	LeaseTokenSeqMask = (uint64(1) << LeaseTokenShardShift) - 1
+	// MaxLeaseTokenShardID is the maximum ShardID representable in the 20-bit prefix.
+	MaxLeaseTokenShardID = (uint64(1) << 20) - 1
 )
+
+// LeaseTokenPrefixForShard returns the upper 20-bit lease token prefix for shardID.
+func LeaseTokenPrefixForShard(shardID uint32) uint64 {
+	return (uint64(shardID) & MaxLeaseTokenShardID) << LeaseTokenShardShift
+}
+
+// ShardIDFromLeaseToken extracts the 20-bit ShardID prefix from tok.
+func ShardIDFromLeaseToken(tok uint64) uint32 {
+	return uint32((tok & LeaseTokenShardMask) >> LeaseTokenShardShift)
+}
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when
 // an OpMutateItemByID fenced by ExpectedMutLSN observes a newer item revision
@@ -68,6 +88,7 @@ type TableOptions struct {
 	DefaultProvisionalTTLMS   int64
 	DefaultLeaseTTLMS         int64
 	DefragAgeRewriteLSNWindow uint64
+	LeaseTokenPrefix          uint64
 	PoisonOnFree              bool
 }
 
@@ -277,6 +298,7 @@ type Table struct {
 	defaultProvTTLMS          int64
 	defaultLeaseTTL           int64
 	defragAgeRewriteLSNWindow uint64
+	leaseTokenPrefix          uint64
 
 	arena     *Arena
 	l0        *l0Wheel
@@ -367,6 +389,7 @@ type Table struct {
 	checkpointLSN      atomic.Uint64
 	restoreGen         atomic.Uint64
 	nextLeaseToken     atomic.Uint64
+	lastAppliedNowMS   atomic.Int64
 
 	backlogSize       atomic.Int64
 	hotItemCount      atomic.Int64
@@ -402,6 +425,9 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 	if o.OverlayBytes < 0 || o.MaxHotDRAMBytes < 0 || o.MaxKHot < 0 || o.MinKHot < 0 {
 		return nil, fmt.Errorf("statestore/queue: negative option value: %w", ErrInvalidArg)
+	}
+	if o.LeaseTokenPrefix&LeaseTokenSeqMask != 0 {
+		return nil, fmt.Errorf("statestore/queue: LeaseTokenPrefix %#x has non-zero sequence bits: %w", o.LeaseTokenPrefix, ErrInvalidArg)
 	}
 	if o.OverlayBytes == 0 {
 		o.OverlayBytes = DefaultOverlayBytes
@@ -467,6 +493,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		defaultProvTTLMS:          o.DefaultProvisionalTTLMS,
 		defaultLeaseTTL:           o.DefaultLeaseTTLMS,
 		defragAgeRewriteLSNWindow: o.DefragAgeRewriteLSNWindow,
+		leaseTokenPrefix:          o.LeaseTokenPrefix,
 		arena:            NewArena(o.ArenaMaxBytes, o.PoisonOnFree),
 		l0:               newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:           newInProgStore(),
@@ -479,6 +506,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		inTransitCold:    make(map[ItemKey]inTransitColdItem),
 	}
 	t.currentSpillEpoch.Store(1)
+	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
 	for i := range t.stripes {
 		t.stripes[i].ptrs = make(map[PointerKey]*pointerState)
 		t.stripes[i].pendingEnqueues = make(map[ItemKey]pendingEnqueue)
@@ -501,6 +529,51 @@ func (t *Table) SetLastLSN(lsn uint64) {
 // CheckpointLSN returns the latest durably checkpointed LSN.
 func (t *Table) CheckpointLSN() uint64 {
 	return t.checkpointLSN.Load()
+}
+
+// AppliedLSN returns the latest WAL LSN applied to volatile DRAM.
+func (t *Table) AppliedLSN() uint64 {
+	return t.appliedLSN.Load()
+}
+
+// OverlayBudget returns the configured overlay memory budget in bytes.
+func (t *Table) OverlayBudget() int64 {
+	return t.overlayBudget
+}
+
+// OverlayBytes returns the overlay memory currently used in bytes.
+func (t *Table) OverlayBytes() int64 {
+	return t.overlayUsed.Load()
+}
+
+// ArenaMaxBytes returns the configured off-heap arena capacity limit in bytes (0 = unbounded).
+func (t *Table) ArenaMaxBytes() int64 {
+	return t.arena.maxBytes
+}
+
+// ArenaAllocatedBytes returns the exact off-heap chunk bytes currently allocated in the arena.
+func (t *Table) ArenaAllocatedBytes() int64 {
+	return t.arena.AllocatedBytes()
+}
+
+// stampedNowMS returns a wall-clock timestamp clamped monotonically at or above
+// the highest NowMS already applied from the WAL so leader failovers onto a
+// slightly lagging host clock never stamp backwards WAL timestamps.
+func (t *Table) stampedNowMS() int64 {
+	return max(t.clock.NowMS(), t.lastAppliedNowMS.Load())
+}
+
+// advanceLastAppliedNowMS monotonically raises the highest applied WAL NowMS.
+func (t *Table) advanceLastAppliedNowMS(nowMS int64) {
+	if nowMS <= 0 {
+		return
+	}
+	for {
+		cur := t.lastAppliedNowMS.Load()
+		if nowMS <= cur || t.lastAppliedNowMS.CompareAndSwap(cur, nowMS) {
+			return
+		}
+	}
 }
 
 // LastApplyError returns the most recent infrastructure apply error (e.g.

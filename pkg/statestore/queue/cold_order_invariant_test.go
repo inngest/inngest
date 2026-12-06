@@ -70,6 +70,16 @@ func TestCriticalInvariant_PostCheckpointOrphanNeverResurrectsOrInvertsLaneNorma
 		}
 		env.cold = cold
 		env.shOpts.Cold = cold
+		coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/coldidx",
+			FS:            env.coldIdxFS,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("OpenPebbleColdIndex: %v", err)
+		}
+		env.coldIdx = coldIdx
+		env.shOpts.ColdIndex = coldIdx
 		sh, err := OpenShard(ctx, env.shOpts)
 		if err != nil {
 			t.Fatalf("OpenShard: %v", err)

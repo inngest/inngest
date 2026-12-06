@@ -186,23 +186,16 @@ func TestRequeueLastMutLSNSafeSpill_SnapshotLSN_And_TruncateFloor(t *testing.T) 
 		if _, _, _, _, err := env.sh.PinSnapshotWithHandle(r3.LSN); !errors.Is(err, coldqueue.ErrSnapshotTooNew) {
 			t.Fatalf("expected ErrSnapshotTooNew for minSnapLSN=%d > hotCkptLSN=%d, got %v", r3.LSN, ckpt1, err)
 		}
-		// Even PinSnapshotWithHandle(ckpt1) MUST reject while cold persisted LSN > hotCkptLSN!
-		if _, _, _, _, err := env.sh.PinSnapshotWithHandle(ckpt1); !errors.Is(err, coldqueue.ErrSnapshotTooNew) {
-			t.Fatalf("expected ErrSnapshotTooNew when coldMax > hotCkptLSN, got %v", err)
-		}
-
-		// After FlushAndCheckpoint advances hotCkptLSN to r3.LSN, pinning succeeds!
-		ckpt2, err := env.sh.FlushAndCheckpoint(ctx)
-		if err != nil || ckpt2 != r3.LSN {
-			t.Fatalf("FlushAndCheckpoint 2: lsn=%d err=%v", ckpt2, err)
-		}
-		_, actualLSN, files, unpin, err := env.sh.PinSnapshotWithHandle(r3.LSN)
+		// PinSnapshotWithHandle(ckpt1) with a concurrent spill (coldMax > hotCkptLSN
+		// and coldMax <= durableLSN) cuts a checkpoint under coldGateMu instead of
+		// flaking with ErrSnapshotTooNew (D9)!
+		_, actualLSN, files, unpin, err := env.sh.PinSnapshotWithHandle(ckpt1)
 		if err != nil {
-			t.Fatalf("PinSnapshotWithHandle after checkpoint: %v", err)
+			t.Fatalf("PinSnapshotWithHandle(ckpt1) with concurrent spill: %v", err)
 		}
 		defer unpin()
 		if actualLSN != r3.LSN || len(files) == 0 {
-			t.Fatalf("unexpected pin result: actualLSN=%d files=%d", actualLSN, len(files))
+			t.Fatalf("unexpected pin result: actualLSN=%d (want %d) files=%d", actualLSN, r3.LSN, len(files))
 		}
 	})
 

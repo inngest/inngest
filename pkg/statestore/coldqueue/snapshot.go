@@ -4,8 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"sort"
 	"sync"
+	"time"
+
+	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
 // SnapshotEngineTag returns the coldqueue catchup snapshot format identifier.
@@ -26,6 +30,21 @@ func (s *ODirectFIFOWheelStore) NeedsCatchup() bool {
 // exists in the store's FileStore.
 func (s *ODirectFIFOWheelStore) HasInstallMarker() bool {
 	return s.fileExists(InstallMarkerFile)
+}
+
+// HasBlockFiles reports whether any qblk-*.dat block file currently exists in
+// the store's FileStore.
+func (s *ODirectFIFOWheelStore) HasBlockFiles() (bool, error) {
+	names, err := s.fs.List()
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		if _, ok := parseBlockFileName(name); ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // WriteInstallMarker durably writes coldqueue.install.inprogress (Fdatasync +
@@ -724,6 +743,42 @@ func (s *ODirectFIFOWheelStore) AbortSnapshotInstall() error {
 	}
 	if err := s.io.SyncDir(s.fs); err != nil {
 		return fmt.Errorf("coldqueue: syncdir after abort: %w", err)
+	}
+
+	s.resetInMemoryLocked()
+	s.needsCatchup = true
+	return nil
+}
+
+// Quarantine closes all open block handles, moves ONLY local qblk-*.dat files
+// into sys.QuarantineDir (leaving coldqueue.install.inprogress and
+// coldqueue.lock untouched), resets in-memory state, and leaves
+// NeedsCatchup() == true.
+func (s *ODirectFIFOWheelStore) Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	s.needsCatchup = true
+	s.waitLifecycleQuiescentLocked()
+	if s.closed {
+		return ErrStoreClosed
+	}
+
+	s.closeAllHandles()
+	names, err := s.fs.List()
+	if err != nil {
+		return fmt.Errorf("coldqueue: list dir for quarantine: %w", err)
+	}
+	var blockFiles []string
+	for _, name := range names {
+		if _, ok := parseBlockFileName(name); ok {
+			blockFiles = append(blockFiles, name)
+		}
+	}
+	if err := sys.QuarantineFiles(s.fs, blockFiles, "coldqueue", lsn, now, level, attrs...); err != nil {
+		return fmt.Errorf("coldqueue: quarantine blocks: %w", err)
 	}
 
 	s.resetInMemoryLocked()

@@ -68,7 +68,7 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 		return EnqueueResp{}, err
 	}
 
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	mut := Mutation{
 		Op:             OpEnqueue,
 		Pointer:        req.Pointer,
@@ -301,7 +301,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 		return ClaimBatchResp{}, fmt.Errorf("statestore/queue: ClientID exceeds %d bytes: %w", MaxClientIDBytes, ErrInvalidArg)
 	}
 
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	horizonMS := nowMS + max(L0ImmediateHorizonMS, req.LookaheadMS)
 	claimCutoffMS := nowMS + req.LookaheadMS
 
@@ -665,7 +665,7 @@ func (t *Table) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
 	if req.LeaseToken == 0 || req.NewLeaseTTLMS <= 0 {
 		return ErrInvalidArg
 	}
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	cur, ok := t.inProg.Get(req.ItemIDHash)
 	if !ok {
 		if t.tombstones.HasAny() {
@@ -735,7 +735,7 @@ func (t *Table) AckLease(ctx context.Context, req AckLeaseReq) error {
 	if req.LeaseToken == 0 || req.IdempotencyTTLMS < 0 {
 		return ErrInvalidArg
 	}
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	cur, ok := t.inProg.Validate(req.ItemIDHash, req.LeaseToken)
 	if !ok {
 		cid := req.ClientID
@@ -796,7 +796,7 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 	if req.Ack.LeaseToken == 0 || req.Ack.IdempotencyTTLMS < 0 {
 		return nil, ErrInvalidArg
 	}
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	ackedCur, ok := t.inProg.Validate(req.Ack.ItemIDHash, req.Ack.LeaseToken)
 	if !ok {
 		cid := req.Ack.ClientID
@@ -1050,7 +1050,7 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req UnclaimAndParkReq) error
 	if len(req.Items) == 0 && req.ParkWakeAtMS <= 0 && req.ParkTTLMS <= 0 {
 		return ErrInvalidArg
 	}
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	muts := make([]Mutation, 0, len(req.Items)+1)
 	seen := make(map[ItemKey]struct{}, len(req.Items))
 	for _, it := range req.Items {
@@ -1130,7 +1130,7 @@ func (t *Table) Requeue(ctx context.Context, req RequeueReq) error {
 	if req.ReplacePayload && len(req.Payload) > MaxItemPayloadBytes {
 		return ErrInvalidArg
 	}
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	var ok bool
 	var extraArena int64
 	if req.ReplacePayload {
@@ -1340,7 +1340,7 @@ func (t *Table) ParkBucket(ctx context.Context, req ParkBucketReq) error {
 	if t.closed.Load() {
 		return ErrClosed
 	}
-	nowMS := t.clock.NowMS()
+	nowMS := t.stampedNowMS()
 	wake := clampParkWakeAtMS(nowMS, req.WakeAtMS, req.TTLMS, t.maxParkTTLMS)
 	mut := Mutation{
 		Op:       OpParkBucket,
@@ -1378,7 +1378,7 @@ func (t *Table) WakeGroup(ctx context.Context, req WakeGroupReq) error {
 	mut := Mutation{
 		Op:         OpUnparkBucket,
 		GroupScope: req.GroupScope,
-		NowMS:      t.clock.NowMS(),
+		NowMS:      t.stampedNowMS(),
 	}
 	if req.Pointer != nil {
 		mut.HasPointer = true
@@ -1539,7 +1539,7 @@ func (t *Table) MutateItemByID(ctx context.Context, req MutateItemByIDReq) error
 			return ErrItemLeased
 		}
 
-		nowMS := t.clock.NowMS()
+		nowMS := t.stampedNowMS()
 		mut := Mutation{
 			Op:                 OpMutateItemByID,
 			ItemIDHash:         req.ItemIDHash,

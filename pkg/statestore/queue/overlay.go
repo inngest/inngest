@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -294,6 +295,35 @@ func (t *Table) AddReplicated(lsn uint64, payload []byte) error {
 // otherwise without mutating state.
 func (t *Table) AddReplicatedBounded(lsn uint64, payload []byte) error {
 	return t.addReplicated(lsn, payload, true)
+}
+
+// CanAdmitReplicatedBatch reports whether the overlay currently has enough
+// budget headroom to admit every WAL payload in payloads without mutating
+// overlay state. If any payload is malformed, it returns (false, err).
+func (t *Table) CanAdmitReplicatedBatch(payloads [][]byte) (bool, error) {
+	if len(payloads) == 0 {
+		return true, nil
+	}
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	var total int64
+	for _, p := range payloads {
+		muts, err := DecodeMutations(t.replDecode[:0], p)
+		t.replDecode = muts
+		clear(muts)
+		if err != nil {
+			return false, err
+		}
+		bufSize, _ := overlayBufSizeAndClass(len(p))
+		cost := int64(overlayRecCost) + int64(bufSize)
+		if total > math.MaxInt64-cost {
+			total = math.MaxInt64
+			continue
+		}
+		total += cost
+	}
+	return total <= t.overlayBudget && t.overlayUsed.Load() <= t.overlayBudget-total, nil
 }
 
 func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {

@@ -84,7 +84,7 @@ func TestFailedClaimAfterRefillPreservesCheckpointedJobsOnPowerLoss(t *testing.T
 			}
 		case "queue.claim.before_stage":
 			if claimHookFired.CompareAndSwap(false, true) {
-				env.sh.Fence()
+				_, _, _, _ = env.sh.Fence()
 			}
 		}
 	})

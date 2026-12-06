@@ -1406,7 +1406,7 @@ func TestQueuePipelineConform(t *testing.T) {
 
 		// Post-conformance verification: unfence, claim recovered item, and assert
 		// payload is "requeue-v2" (not reverted to "requeue-v1").
-		h.sh.Unfence()
+		h.sh.Unfence(0)
 		h.sh.SetStageOnly(false)
 		clm, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
 			Pointer:    h.ptr,
@@ -1629,7 +1629,7 @@ func TestQueuePipelineConform(t *testing.T) {
 
 		// Fence primary shard and verify invalid-anchor TruncateWAL(persisted-1) is
 		// rejected with wal.ErrTruncateBelowCommitted!
-		h.sh.Fence()
+		_, _, _, _ = h.sh.Fence()
 		h.observe("FenceStore")
 		if err := h.sh.TruncateWAL(persisted - 1); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
 			t.Fatalf("expected ErrTruncateBelowCommitted for target=%d, got %v", persisted-1, err)
@@ -1662,7 +1662,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.installPhase = "none"
 		h.observe("CompleteSnapshotInstall")
 
-		h.sh.Unfence()
+		h.sh.Unfence(0)
 		h.observe("UnfenceStore")
 
 		scenario3Obs = h.observations
@@ -1716,7 +1716,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("StageClaim")
 
 		// Fence store via Shard.Fence.
-		h.sh.Fence()
+		_, _, _, _ = h.sh.Fence()
 		h.observe("FenceStore")
 
 		// Verify Shard rejects truncate/rebuild below persistedCommit=1!
@@ -1740,7 +1740,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("TruncateOverlay")
 
 		// Unfence and prove item is cleanly claimable after rollback!
-		h.sh.Unfence()
+		h.sh.Unfence(0)
 		h.observe("UnfenceStore")
 
 		if _, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
@@ -1802,6 +1802,9 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("SpillToCold")
 
 		// Simulate external WAL loss (coldDisk.maxLSN=1 > wal DurableLSN=0).
+		// Snapshot coldDisk state BEFORE Close() (which closes PebbleColdIndex
+		// and discards its unflushed memtable on SimFS/MemVFS).
+		coldDiskBeforeLoss := h.readColdDisk(nil).specValue()
 		_ = h.sh.Close()
 		h.sh = nil
 		_ = h.w.Close()
@@ -1812,6 +1815,30 @@ func TestQueuePipelineConform(t *testing.T) {
 		}
 		h.w = w
 		h.quorumCommit = 0
+
+		// Reopen ColdQueueStore and ColdIndex from the surviving disks (matching
+		// a real node restart now that Shard.Close closes Cold and ColdIndex).
+		cold, err := coldqueue.Open(coldqueue.Options{
+			FS:     h.coldFS,
+			Clock:  h.clk,
+			SyncIO: true,
+		})
+		if err != nil {
+			t.Fatalf("reopen cold after wal loss: %v", err)
+		}
+		if err := cold.Recover(ctx); err != nil {
+			t.Fatalf("recover cold after wal loss: %v", err)
+		}
+		h.cold = cold
+		coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/coldidx",
+			FS:            h.coldIdxFS,
+			MemTableBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatalf("reopen coldIdx after wal loss: %v", err)
+		}
+		h.coldIdx = coldIdx
 
 		if h.cold.MaxPersistedLSN() <= h.w.ShardDurableLSN(queueConformShardID) {
 			t.Fatalf("expected cold maxLSN (%d) > wal durable (%d)", h.cold.MaxPersistedLSN(), h.w.ShardDurableLSN(queueConformShardID))
@@ -1827,7 +1854,7 @@ func TestQueuePipelineConform(t *testing.T) {
 				"fenced":          true,
 				"dramHot":         qpEmptyHot(),
 				"inTransit":       false,
-				"coldDisk":        h.readColdDisk(nil).specValue(),
+				"coldDisk":        coldDiskBeforeLoss,
 				"installMarker":   false,
 				"needsCatchup":    false,
 				"quarPhase":       "pending",
@@ -1940,7 +1967,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.installPhase = "none"
 		h.observe("CompleteSnapshotInstall")
 
-		h.sh.Unfence()
+		h.sh.Unfence(0)
 		if h.sh.IsFenced() {
 			t.Fatalf("expected fence cleared after Unfence")
 		}
@@ -1979,7 +2006,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.observe("PersistCommit")
 
 		// Fence and begin install (Shard.WipeForInstall writes durable install marker).
-		h.sh.Fence()
+		_, _, _, _ = h.sh.Fence()
 		h.observe("FenceStore")
 
 		if err := h.sh.WipeForInstall(); err != nil {
@@ -2108,7 +2135,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		h.installPhase = "none"
 		h.observe("CompleteSnapshotInstall")
 
-		h.sh.Unfence()
+		h.sh.Unfence(0)
 		h.observe("UnfenceStore")
 
 		scenario6Obs = h.observations
@@ -2328,7 +2355,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
 
 		// Post-conformance live receiver verification: unfence & claim the recovered item!
-		recvSh.Unfence()
+		recvSh.Unfence(0)
 		recvSh.SetStageOnly(false)
 		clm, err := recvSh.Table().ClaimBatch(ctx, ClaimBatchReq{
 			Pointer:    h.ptr,
@@ -2490,7 +2517,7 @@ func TestQueuePipelineConform(t *testing.T) {
 		requireQueuePipelineConform(t, everystateBin, t.Name(), h.observations)
 
 		// Post-conformance live verification: unfence & claim the recovered item!
-		h.sh.Unfence()
+		h.sh.Unfence(0)
 		h.sh.SetStageOnly(false)
 		clm, err := h.tbl().ClaimBatch(ctx, ClaimBatchReq{
 			Pointer:    h.ptr,
