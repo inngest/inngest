@@ -121,6 +121,9 @@ const (
 	WireErrKVTooLarge
 	WireErrKVOverlayFull
 	WireErrKVInvalidKey
+
+	// Growable RunIndex budget sentinels (appended for wire compatibility).
+	WireErrIndexBudgetSoftLimit
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -207,6 +210,8 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrFenced, Msg: err.Error()}
 	case errors.Is(err, engine.ErrIndexFull):
 		return WireError{Code: WireErrIndexFull, Msg: err.Error()}
+	case errors.Is(err, engine.ErrIndexBudgetSoftLimit):
+		return WireError{Code: WireErrIndexBudgetSoftLimit, Msg: err.Error()}
 	case errors.Is(err, engine.ErrIndexClosed):
 		return WireError{Code: WireErrIndexClosed, Msg: err.Error()}
 	case errors.Is(err, engine.ErrOutOfMemory):
@@ -338,6 +343,8 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(engine.ErrMutationOutcomeUnknown, we.Msg)
 	case WireErrIndexFull:
 		return wrapSentinel(engine.ErrIndexFull, we.Msg)
+	case WireErrIndexBudgetSoftLimit:
+		return wrapSentinel(engine.ErrIndexBudgetSoftLimit, we.Msg)
 	case WireErrIndexClosed:
 		return wrapSentinel(engine.ErrIndexClosed, we.Msg)
 	case WireErrOutOfMemory:

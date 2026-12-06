@@ -44,20 +44,32 @@ const (
 	// DefaultRunMaintInterval is the default background maintenance cadence
 	// wired on disk-backed Run shards when NodeConfig.RunMaintInterval == 0.
 	DefaultRunMaintInterval = 5 * time.Second
+
+	// DefaultIdemPebbleCacheBytes is the default shared Pebble block cache size
+	// across disk-backed IdemStore shards on a node (64 MiB).
+	DefaultIdemPebbleCacheBytes int64 = 64 << 20
 )
 
-// ValidateRunIndexBudget verifies that the combined off-heap RunIndex mmap
-// footprint for replicasPerNode mounted Run shards (configured with maxRuns
-// and numSprigs) fits within budgetBytes. A zero budgetBytes disables the
-// check.
+// ValidateRunIndexBudget verifies that the combined initial off-heap RunIndex
+// mmap footprint for replicasPerNode mounted Run shards (configured with
+// maxRuns and numSprigs in growable budget mode) fits within budgetBytes. A
+// zero budgetBytes disables the check.
 func ValidateRunIndexBudget(budgetBytes int64, maxRuns, numSprigs, replicasPerNode int) error {
-	if budgetBytes < 0 || maxRuns < 0 || numSprigs < 0 || replicasPerNode < 0 {
+	return ValidateRunIndexBudgetWithInitial(budgetBytes, maxRuns, 0, numSprigs, replicasPerNode)
+}
+
+// ValidateRunIndexBudgetWithInitial verifies that the combined initial off-heap
+// RunIndex mmap footprint for replicasPerNode mounted Run shards (configured
+// with maxRuns, initialRuns, and numSprigs in growable budget mode) fits within
+// budgetBytes. A zero budgetBytes disables the check.
+func ValidateRunIndexBudgetWithInitial(budgetBytes int64, maxRuns, initialRuns, numSprigs, replicasPerNode int) error {
+	if budgetBytes < 0 || maxRuns < 0 || initialRuns < 0 || numSprigs < 0 || replicasPerNode < 0 {
 		return fmt.Errorf("cluster: run index budget arguments must be non-negative: %w", statestore.ErrInvalidArg)
 	}
 	if budgetBytes == 0 || replicasPerNode == 0 {
 		return nil
 	}
-	perReplica, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs)
+	perReplica, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs)
 	if err != nil {
 		return fmt.Errorf("cluster: estimate run index bytes: %v: %w", err, statestore.ErrInvalidArg)
 	}
@@ -128,6 +140,13 @@ type NodeConfig struct {
 
 	EngineOpts []engine.Option
 
+	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes across
+	// disk-backed ShardKindIdem shards mounted on this node. Zero defaults to
+	// DefaultIdemPebbleCacheBytes (64 MiB).
+	IdemPebbleCacheBytes int64
+	// IdemPebbleFS optionally overrides the Pebble VFS for ShardKindIdem shards.
+	IdemPebbleFS vfs.FS
+
 	KVUseMemEngine             bool
 	KVCacheBytes               int64
 	KVSharedCache              *pebble.Cache
@@ -156,9 +175,12 @@ type NodeConfig struct {
 
 var bootIDSeq atomic.Uint64
 
-func (c NodeConfig) effectiveRunSizing() (maxRuns, numSprigs, arenaBytes int) {
-	opts := make([]engine.Option, 0, len(c.EngineOpts)+3)
+func (c NodeConfig) effectiveRunSizing() (maxRuns, initialRuns, numSprigs, arenaBytes int) {
+	opts := make([]engine.Option, 0, len(c.EngineOpts)+4)
 	opts = append(opts, c.EngineOpts...)
+	if c.RunIndexBudgetBytes > 0 {
+		opts = append(opts, engine.WithRunIndexBudget(engine.NewRunIndexBudget(c.RunIndexBudgetBytes)))
+	}
 	if c.RunMaxRuns != 0 {
 		opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
 	}
@@ -168,7 +190,7 @@ func (c NodeConfig) effectiveRunSizing() (maxRuns, numSprigs, arenaBytes int) {
 	if c.RunArenaBytes != 0 {
 		opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
 	}
-	return engine.ResolveRunSizing(opts...)
+	return engine.ResolveRunIndexSizing(opts...)
 }
 
 func (c NodeConfig) validateRunConfig() error {
@@ -190,16 +212,32 @@ func (c NodeConfig) validateRunConfig() error {
 	if c.RunIndexBudgetBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
 	}
+	if c.IdemPebbleCacheBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
+	}
 	if c.ShardKinds.Accepts(ShardKindRun) {
-		maxRuns, numSprigs, arenaBytes := c.effectiveRunSizing()
-		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
-			return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+		maxRuns, initialRuns, numSprigs, arenaBytes := c.effectiveRunSizing()
+		if c.RunIndexBudgetBytes > 0 {
+			if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+				return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
+		} else {
+			if initialRuns < 0 {
+				return fmt.Errorf("cluster: invalid run index sizing: negative initialMaxRuns %d: %w", initialRuns, statestore.ErrInvalidArg)
+			}
+			if initialRuns > 0 {
+				if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+					return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+				}
+			} else if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+				return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
 		}
 		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
 			return fmt.Errorf("cluster: %w", err)
 		}
 		if c.RunIndexBudgetBytes > 0 {
-			if err := ValidateRunIndexBudget(c.RunIndexBudgetBytes, maxRuns, numSprigs, 1); err != nil {
+			if err := ValidateRunIndexBudgetWithInitial(c.RunIndexBudgetBytes, maxRuns, initialRuns, numSprigs, 1); err != nil {
 				return err
 			}
 		}
@@ -230,6 +268,9 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.TopKSampleRate <= 0 {
 		c.TopKSampleRate = defaultTopKSampleRate
+	}
+	if c.IdemPebbleCacheBytes == 0 {
+		c.IdemPebbleCacheBytes = DefaultIdemPebbleCacheBytes
 	}
 	return c.withKVDefaults()
 }
@@ -308,6 +349,9 @@ func (ms *mountedShard) snapshotStore() FileSnapshotStore {
 	if ms.eng != nil {
 		return runEngineSnapshot{Engine: ms.eng}
 	}
+	if ms.idem != nil && ms.idem.HasFileSnapshot() {
+		return ms.idem.FileSnapshotStore()
+	}
 	if snap, ok := ms.mountedStore().(FileSnapshotStore); ok {
 		return snap
 	}
@@ -338,6 +382,7 @@ type Node struct {
 	transport      RPCTransport
 	walCoord       *wal.NodeWALCoordinator
 	catchupLimiter *wal.DrainLimiter
+	runIndexBudget *engine.RunIndexBudget
 	registered     atomic.Bool
 
 	reconcileMu      sync.Mutex
@@ -374,6 +419,9 @@ type Node struct {
 	kvSharedCache *pebble.Cache
 	kvOwnedCache  bool
 	kvMetrics     kvNodeMetricsState
+
+	idemCacheMu sync.Mutex
+	idemCache   *pebble.Cache
 
 	adminDebugHandler atomic.Pointer[Handler]
 	metrics           nodeMetrics
@@ -440,6 +488,11 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		catchupLimiter = wal.NewDrainLimiter(cfg.CatchupBandwidthBytesPerSec, cfg.Clock)
 	}
 
+	var runIndexBudget *engine.RunIndexBudget
+	if cfg.RunIndexBudgetBytes > 0 {
+		runIndexBudget = engine.NewRunIndexBudget(cfg.RunIndexBudgetBytes)
+	}
+
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg:             cfg,
@@ -448,6 +501,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		transport:       cfg.Transport,
 		walCoord:        walCoord,
 		catchupLimiter:  catchupLimiter,
+		runIndexBudget:  runIndexBudget,
 		replicas:        make(map[uint32]*mountedShard),
 		lastShardLeases: make(map[uint32]cachedShardLease),
 		nodeCtx:         nodeCtx,
@@ -495,6 +549,40 @@ func (n *Node) SetAdminDebugHandler(fn Handler) {
 
 // WALCoordinator returns the node's shared WAL coordinator.
 func (n *Node) WALCoordinator() *wal.NodeWALCoordinator { return n.walCoord }
+
+// RunIndexBudget returns the node-wide shared RunIndexBudget, or nil when no
+// RunIndex byte budget is configured.
+func (n *Node) RunIndexBudget() *engine.RunIndexBudget {
+	if n == nil {
+		return nil
+	}
+	return n.runIndexBudget
+}
+
+func (n *Node) getOrCreateIdemCache() *pebble.Cache {
+	n.idemCacheMu.Lock()
+	defer n.idemCacheMu.Unlock()
+	if n.idemCache != nil {
+		return n.idemCache
+	}
+	cacheBytes := n.cfg.IdemPebbleCacheBytes
+	if cacheBytes <= 0 {
+		cacheBytes = DefaultIdemPebbleCacheBytes
+	}
+	n.idemCache = pebble.NewCache(cacheBytes)
+	return n.idemCache
+}
+
+// closeIdemCache releases the node-owned shared Pebble block cache after all
+// mounted IdemStore shards have closed their Pebble databases.
+func (n *Node) closeIdemCache() {
+	n.idemCacheMu.Lock()
+	if n.idemCache != nil {
+		n.idemCache.Unref()
+		n.idemCache = nil
+	}
+	n.idemCacheMu.Unlock()
+}
 
 // Replica returns the mounted *Replica for shardID, or nil if not hosted here.
 func (n *Node) Replica(shardID uint32) *Replica {
@@ -1400,17 +1488,28 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 	// Validate effective RunIndex sizing and memory budget BEFORE creating
 	// per-shard directories or performing any disk I/O in openShardFS.
 	if sr.Kind == ShardKindRun {
-		maxRuns, numSprigs, arenaBytes := n.cfg.effectiveRunSizing()
-		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
-			return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		maxRuns, initialRuns, numSprigs, arenaBytes := n.cfg.effectiveRunSizing()
+		if n.cfg.RunIndexBudgetBytes > 0 {
+			if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+				return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+			}
+		} else if initialRuns > 0 {
+			if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+				return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+			}
+		} else {
+			if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+				return nil, fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+			}
 		}
 		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
 			return nil, fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
 		}
 		if n.cfg.RunIndexBudgetBytes > 0 {
-			if err := ValidateRunIndexBudget(
+			if err := ValidateRunIndexBudgetWithInitial(
 				n.cfg.RunIndexBudgetBytes,
 				maxRuns,
+				initialRuns,
 				numSprigs,
 				n.mountedRunCount()+1,
 			); err != nil {
@@ -1526,6 +1625,9 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			engine.WithStartFenced(true),
 			engine.WithKeyTTL(n.cfg.KeyTTL),
 		)
+		if n.runIndexBudget != nil {
+			opts = append(opts, engine.WithRunIndexBudget(n.runIndexBudget))
+		}
 		if n.walCoord != nil {
 			opts = append(opts, engine.WithSharedWAL(n.walCoord))
 		}
@@ -1545,7 +1647,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		repCfg.DeferredReclaimer = reclaimer
 
 	case ShardKindIdem:
-		idem, err := NewIdemStore(IdemStoreConfig{
+		idemCfg := IdemStoreConfig{
 			ShardID:        sr.ShardID,
 			Clock:          n.clock,
 			WALCoord:       n.walCoord,
@@ -1553,12 +1655,27 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			DefaultTTL:     n.cfg.KeyTTL,
 			CommitTracking: true,
 			StartFenced:    true,
-		})
+		}
+		if !n.cfg.InMemory && ((n.cfg.ShardFSFactory == nil && n.cfg.DataDir != "") || n.cfg.IdemPebbleFS != nil) {
+			if n.cfg.DataDir != "" {
+				idemCfg.PebbleDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("shard-%d", sr.ShardID), "idem")
+			} else {
+				idemCfg.PebbleDir = fmt.Sprintf("shard-%d/idem", sr.ShardID)
+			}
+			idemCfg.PebbleSharedCache = n.getOrCreateIdemCache()
+			idemCfg.PebbleCacheBytes = n.cfg.IdemPebbleCacheBytes
+			idemCfg.PebbleFS = n.cfg.IdemPebbleFS
+			idemCfg.SnapFS = nil
+		}
+		idem, err := NewIdemStore(idemCfg)
 		if err != nil {
 			return nil, fmt.Errorf("cluster: open idem store shard %d: %w", sr.ShardID, err)
 		}
 		ms.idem = idem
 		ms.store = idem
+		if idem.HasFileSnapshot() {
+			ms.snap = idem.FileSnapshotStore()
+		}
 		repCfg.IdemStore = idem
 
 	case ShardKindKV:
@@ -1642,7 +1759,7 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	}
 	if ms.idem != nil {
 		if forgetWAL {
-			_ = ms.idem.WipeDiskSnapshot()
+			_ = ms.idem.wipeDiskSnapshot(false)
 		}
 		_ = ms.idem.Close()
 	}
@@ -1714,6 +1831,12 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 		return nil, nil, nil, nil
 	}
 	if n.cfg.DataDir == "" {
+		if kind == ShardKindIdem && n.cfg.IdemPebbleFS != nil {
+			return nil, nil, nil, nil
+		}
+		if kind == ShardKindKV && n.cfg.KVPebbleFS != nil {
+			return nil, nil, nil, nil
+		}
 		return nil, nil, nil, fmt.Errorf("cluster: NodeConfig requires ShardFSFactory or DataDir for shard %d", shardID)
 	}
 	base := filepath.Join(n.cfg.DataDir, fmt.Sprintf("shard-%d", shardID))
@@ -1880,6 +2003,7 @@ func (n *Node) Close() error {
 		}
 	}
 	n.closeKVCache()
+	n.closeIdemCache()
 	if n.walCoord != nil {
 		if err := n.walCoord.Close(); err != nil && firstErr == nil {
 			firstErr = err

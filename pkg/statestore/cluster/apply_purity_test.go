@@ -13,7 +13,8 @@ import (
 var clusterApplyPurityAllow = map[string]string{
 	"clock * f.clock.MonoNow()":                          "times the apply for the follower latency metric",
 	"clock latencyWindow.p99 s.atMono >= cutoff":         "reads the follower latency metric window",
-	"clock IdemStore.quarantineSnapLocked s.clock.Now()": "names the quarantined idem.snap file",
+	"clock IdemStore.quarantineSnapLocked s.clock.Now()":   "names the quarantined idem.snap file",
+	"clock IdemStore.quarantinePebbleLocked s.clock.Now()": "names the quarantined idem-pebble directory",
 }
 
 // TestApplyPurityIdemAndFollower checks that the apply and replay paths of
@@ -35,6 +36,7 @@ func TestApplyPurityIdemAndFollower(t *testing.T) {
 		},
 		Files: []string{
 			"idem_shard.go",
+			"idem_pebble.go",
 			"follower.go",
 		},
 	})

@@ -56,6 +56,9 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, dataDir, cfg.DataDir)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
+	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
+	require.Zero(t, cfg.RunMaxRuns)
+	require.Zero(t, cfg.RunIndexBudgetBytes)
 	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.KeyTTL)
 	require.Equal(t, consts.FunctionIdempotencyPeriod, cfg.ClaimTTL)
 	require.Equal(t, 30*time.Second, cfg.DrainTimeout)
@@ -87,6 +90,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 		"--bootstrap-expect", "3",
 		"--shards", "64",
 		"--idem-shards", "8",
+		"--idem-pebble-cache-bytes", "134217728",
 		"--rf", "3",
 		"--key-ttl", "48h",
 		"--claim-ttl", "12h",
@@ -129,6 +133,7 @@ func TestCommandFullFlagsAndPeers(t *testing.T) {
 	require.Equal(t, 3, cfg.BootstrapExpect)
 	require.Equal(t, 64, cfg.ShardCount)
 	require.Equal(t, 8, cfg.IdemShardCount)
+	require.Equal(t, int64(134217728), cfg.IdemPebbleCacheBytes)
 	require.Equal(t, 3, cfg.ReplicationFactor)
 	require.Equal(t, 48*time.Hour, cfg.KeyTTL)
 	require.Equal(t, 12*time.Hour, cfg.ClaimTTL)
@@ -174,6 +179,9 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun), cfg.ShardKinds)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
+	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
+	require.Zero(t, cfg.RunMaxRuns)
+	require.Zero(t, cfg.RunIndexBudgetBytes)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "idem")...)
 	require.NoError(t, err)
@@ -188,6 +196,9 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, cluster.NewShardKindSet(cluster.ShardKindRun, cluster.ShardKindIdem, cluster.ShardKindKV), cfg.ShardKinds)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
+	require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, cfg.IdemPebbleCacheBytes)
+	require.Zero(t, cfg.RunMaxRuns)
+	require.Zero(t, cfg.RunIndexBudgetBytes)
 
 	cfg, code, err = parseNodeConfig(t, base("--shard-kinds", "kv")...)
 	require.NoError(t, err)
@@ -478,6 +489,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	t.Setenv(envPrefix+"RUN_HIGH_WATERMARK", "0.8")
 	t.Setenv(envPrefix+"RUN_MAINT_INTERVAL", "-1s")
 	t.Setenv(envPrefix+"RUN_INDEX_BUDGET_BYTES", "536870912")
+	t.Setenv(envPrefix+"IDEM_PEBBLE_CACHE_BYTES", "33554432")
 
 	cfg, code, err := parseNodeConfig(t, "node")
 	require.NoError(t, err)
@@ -494,6 +506,7 @@ func TestCommandEnvOverrides(t *testing.T) {
 	require.Equal(t, 0.8, cfg.RunHighWaterMark)
 	require.Equal(t, -time.Second, cfg.RunMaintInterval)
 	require.Equal(t, int64(536870912), cfg.RunIndexBudgetBytes)
+	require.Equal(t, int64(33554432), cfg.IdemPebbleCacheBytes)
 }
 
 func TestExitCode(t *testing.T) {

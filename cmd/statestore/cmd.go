@@ -180,6 +180,12 @@ func nodeCommand() *cli.Command {
 				Sources: env("IDEM_SHARDS"),
 				Usage:   "Number of idempotency shards to initialize on cluster bootstrap (defaults to 0 when --shard-kinds excludes idem).",
 			},
+			&cli.Int64Flag{
+				Name:    "idem-pebble-cache-bytes",
+				Value:   cluster.DefaultIdemPebbleCacheBytes,
+				Sources: env("IDEM_PEBBLE_CACHE_BYTES"),
+				Usage:   "Shared Pebble block cache size in bytes across disk-backed idempotency shards.",
+			},
 			&cli.IntFlag{
 				Name:    "kv-shards",
 				Value:   0,
@@ -218,7 +224,7 @@ func nodeCommand() *cli.Command {
 			&cli.IntFlag{
 				Name:    "run-max-runs",
 				Sources: env("RUN_MAX_RUNS"),
-				Usage:   "Per-shard RunIndex capacity in runs (0 uses engine default).",
+				Usage:   "Optional hard per-shard RunIndex ceiling in runs (0 is uncapped per shard, governed by --run-index-budget-bytes).",
 			},
 			&cli.IntFlag{
 				Name:    "run-index-sprigs",
@@ -248,7 +254,7 @@ func nodeCommand() *cli.Command {
 			&cli.Int64Flag{
 				Name:    "run-index-budget-bytes",
 				Sources: env("RUN_INDEX_BUDGET_BYTES"),
-				Usage:   "Optional node-wide byte budget across mounted RunIndex off-heap allocations (0 disables).",
+				Usage:   "Node-wide off-heap byte budget shared across mounted RunIndex tables (0 auto-derives 40% of cgroup/host RAM).",
 			},
 			&cli.DurationFlag{
 				Name:    "report-interval",
@@ -384,9 +390,10 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		DiscoveryTimeout:  cmd.Duration("discovery-timeout"),
 		Peers:             peers,
 		NoBootstrap:       cmd.Bool("no-bootstrap"),
-		ShardCount:        shardCount,
-		IdemShardCount:    idemShardCount,
-		KVShardCount:      cmd.Int("kv-shards"),
+		ShardCount:           shardCount,
+		IdemShardCount:       idemShardCount,
+		IdemPebbleCacheBytes: cmd.Int64("idem-pebble-cache-bytes"),
+		KVShardCount:         cmd.Int("kv-shards"),
 		KVCacheBytes:      cmd.Int64("kv-cache-bytes"),
 		KVMemTableBytes:   cmd.Int("kv-memtable-bytes"),
 		ReplicationFactor: cmd.Int("rf"),

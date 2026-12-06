@@ -527,8 +527,9 @@ type Replica struct {
 	eng   *engine.Engine
 	idem  *IdemStore
 	store shardStore
-	// snap moves the full snapshot as files.  it is nil for an IdemStore,
-	// which sends its snapshot in CatchupStartRespMsg.IdemSnapshot.
+	// snap moves the full snapshot as files.  it is nil for an in-memory
+	// IdemStore, which sends its snapshot in CatchupStartRespMsg.IdemSnapshot;
+	// Pebble-backed IdemStores provide a chunked FileSnapshotStore.
 	snap          FileSnapshotStore
 	ctxFlushStore contextFlushPendingStore
 	healthStore   healthCheckStore
@@ -622,6 +623,9 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		snap = runEngineSnapshot{Engine: cfg.Engine}
 	} else if cfg.IdemStore != nil {
 		store = cfg.IdemStore
+		if cfg.IdemStore.HasFileSnapshot() {
+			snap = cfg.IdemStore.FileSnapshotStore()
+		}
 	} else if cfg.Store != nil {
 		store = cfg.Store
 		snap, _ = cfg.Store.(FileSnapshotStore)

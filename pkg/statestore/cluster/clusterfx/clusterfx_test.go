@@ -217,6 +217,28 @@ func TestConfigValidate(t *testing.T) {
 		err := cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "run index budget")
+
+		cfg = validBase()
+		cfg.IdemPebbleCacheBytes = -1
+		err = cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "IdemPebbleCacheBytes")
+
+		// Auto-derivation of RunIndexBudgetBytes and IdemPebbleCacheBytes defaults.
+		cfg = validBase()
+		require.NoError(t, cfg.Validate())
+		def := cfg.withDefaults()
+		require.Equal(t, cluster.DefaultAutoRunIndexBudgetBytes(), def.RunIndexBudgetBytes)
+		require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, def.IdemPebbleCacheBytes)
+
+		kvOnly := validBase()
+		kvOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+		kvOnly.ShardCount = 0
+		kvOnly.IdemShardCount = 0
+		kvOnly.KVShardCount = 1
+		kvOnly.KVUseMemEngine = true
+		require.NoError(t, kvOnly.Validate())
+		require.Zero(t, kvOnly.withDefaults().RunIndexBudgetBytes)
 	})
 
 	t.Run("rejects invalid replication factor", func(t *testing.T) {

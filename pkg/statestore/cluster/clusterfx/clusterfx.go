@@ -139,6 +139,10 @@ type Config struct {
 	// IdemShardCount is the number of idempotency shards to initialize on
 	// cluster bootstrap.
 	IdemShardCount int
+	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes
+	// across disk-backed idempotency shards mounted on this node. Zero defaults
+	// to cluster.DefaultIdemPebbleCacheBytes (64 MiB).
+	IdemPebbleCacheBytes int64
 	// KVShardCount is the number of KV shards to initialize on cluster
 	// bootstrap. Zero disables KV shards.
 	KVShardCount int
@@ -265,6 +269,9 @@ func (c Config) Validate() error {
 	if c.IdemShardCount < 0 {
 		return fmt.Errorf("clusterfx: IdemShardCount must be >= 0, got %d", c.IdemShardCount)
 	}
+	if c.IdemPebbleCacheBytes < 0 {
+		return fmt.Errorf("clusterfx: IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
+	}
 	if c.ShardCount > 0 && c.IdemShardCount == 0 {
 		return fmt.Errorf("clusterfx: Run shards (ShardCount=%d) require IdemShardCount > 0: %w", c.ShardCount, statestore.ErrInvalidArg)
 	}
@@ -291,8 +298,15 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.ShardKinds.Accepts(cluster.ShardKindRun) {
-		opts := make([]engine.Option, 0, len(c.EngineOpts)+3)
+		effectiveBudget := c.RunIndexBudgetBytes
+		if effectiveBudget == 0 {
+			effectiveBudget = cluster.DefaultAutoRunIndexBudgetBytes()
+		}
+		opts := make([]engine.Option, 0, len(c.EngineOpts)+4)
 		opts = append(opts, c.EngineOpts...)
+		if effectiveBudget > 0 {
+			opts = append(opts, engine.WithRunIndexBudget(engine.NewRunIndexBudget(effectiveBudget)))
+		}
 		if c.RunMaxRuns > 0 {
 			opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
 		}
@@ -302,21 +316,22 @@ func (c Config) Validate() error {
 		if c.RunArenaBytes > 0 {
 			opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
 		}
-		maxRuns, numSprigs, arenaBytes := engine.ResolveRunSizing(opts...)
-		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+		maxRuns, initialRuns, numSprigs, arenaBytes := engine.ResolveRunIndexSizing(opts...)
+		if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
 			return fmt.Errorf("clusterfx: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
 		}
 		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
 			return fmt.Errorf("clusterfx: %w", err)
 		}
-		if c.RunIndexBudgetBytes > 0 {
+		if effectiveBudget > 0 {
 			estReplicas := c.estimateRunReplicasPerNode()
 			if estReplicas < 1 {
 				estReplicas = 1
 			}
-			if err := cluster.ValidateRunIndexBudget(
-				c.RunIndexBudgetBytes,
+			if err := cluster.ValidateRunIndexBudgetWithInitial(
+				effectiveBudget,
 				maxRuns,
+				initialRuns,
 				numSprigs,
 				estReplicas,
 			); err != nil {
@@ -498,6 +513,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = defaultDrainTimeout
+	}
+	if c.RunIndexBudgetBytes == 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		c.RunIndexBudgetBytes = cluster.DefaultAutoRunIndexBudgetBytes()
+	}
+	if c.IdemPebbleCacheBytes == 0 {
+		c.IdemPebbleCacheBytes = cluster.DefaultIdemPebbleCacheBytes
 	}
 	if c.KVCacheBytes == 0 {
 		c.KVCacheBytes = cluster.DefaultKVCacheBytes
@@ -879,9 +900,10 @@ func (s *Store) startLocked(ctx context.Context) error {
 		RunFlushAge:         cfg.RunFlushAge,
 		RunHighWaterMark:    cfg.RunHighWaterMark,
 		RunMaintInterval:    cfg.RunMaintInterval,
-		RunIndexBudgetBytes: cfg.RunIndexBudgetBytes,
-		EngineOpts:          cfg.EngineOpts,
-		KVUseMemEngine:  cfg.KVUseMemEngine,
+		RunIndexBudgetBytes:  cfg.RunIndexBudgetBytes,
+		EngineOpts:           cfg.EngineOpts,
+		IdemPebbleCacheBytes: cfg.IdemPebbleCacheBytes,
+		KVUseMemEngine:       cfg.KVUseMemEngine,
 		KVCacheBytes:    cfg.KVCacheBytes,
 		KVMemTableBytes: cfg.KVMemTableBytes,
 		AckTimeout:      cfg.AckTimeout,

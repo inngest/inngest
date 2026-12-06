@@ -71,9 +71,9 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 	})
 
 	t.Run("run_sizing_and_budget_validation", func(t *testing.T) {
-		perShard, err := engine.EstimateRunIndexBytes(1024, 4)
+		perShard, err := engine.EstimateInitialRunIndexBytes(1024, 0, 4)
 		if err != nil {
-			t.Fatalf("EstimateRunIndexBytes: %v", err)
+			t.Fatalf("EstimateInitialRunIndexBytes: %v", err)
 		}
 		if err := cluster.ValidateRunIndexBudget(perShard*2, 1024, 4, 2); err != nil {
 			t.Fatalf("ValidateRunIndexBudget exact fit failed: %v", err)

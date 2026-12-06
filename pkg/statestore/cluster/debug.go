@@ -15,21 +15,25 @@ import (
 // shard counts by role and kind, shared WAL stats, KV overlay metrics, and
 // TCP transport telemetry when running over tcp.Transport.
 type NodeStatus struct {
-	NodeID          string                        `json:"node_id"`
-	Addr            string                        `json:"addr"`
-	AZ              string                        `json:"az,omitempty"`
-	BootID          string                        `json:"boot_id,omitempty"`
-	Voter           bool                          `json:"voter"`
-	Closed          bool                          `json:"closed"`
-	TableVersion    uint64                        `json:"table_version"`
-	TotalShards     int                           `json:"total_shards"`
-	MountedShards   int                           `json:"mounted_shards"`
-	OpenPrimaries   int                           `json:"open_primaries"`
-	PrimariesByKind map[string]int                `json:"primaries_by_kind"`
-	FollowersByKind map[string]int                `json:"followers_by_kind"`
-	WAL             wal.Stats                     `json:"wal"`
-	KV              KVNodeMetrics                 `json:"kv"`
-	Transport       *tcp.TransportMetricsSnapshot `json:"transport,omitempty"`
+	NodeID                  string                        `json:"node_id"`
+	Addr                    string                        `json:"addr"`
+	AZ                      string                        `json:"az,omitempty"`
+	BootID                  string                        `json:"boot_id,omitempty"`
+	Voter                   bool                          `json:"voter"`
+	Closed                  bool                          `json:"closed"`
+	TableVersion            uint64                        `json:"table_version"`
+	TotalShards             int                           `json:"total_shards"`
+	MountedShards           int                           `json:"mounted_shards"`
+	OpenPrimaries           int                           `json:"open_primaries"`
+	PrimariesByKind         map[string]int                `json:"primaries_by_kind"`
+	FollowersByKind         map[string]int                `json:"followers_by_kind"`
+	WAL                     wal.Stats                     `json:"wal"`
+	KV                      KVNodeMetrics                 `json:"kv"`
+	RunIndexBudgetBytes     int64                         `json:"run_index_budget_bytes,omitempty"`
+	RunIndexBudgetUsedBytes int64                         `json:"run_index_budget_used_bytes,omitempty"`
+	RunIndexSoftPressure    bool                          `json:"run_index_soft_pressure,omitempty"`
+	RunIndexSoftRejects     uint64                        `json:"run_index_soft_rejects,omitempty"`
+	Transport               *tcp.TransportMetricsSnapshot `json:"transport,omitempty"`
 }
 
 // PeerReplDebug reports live replication progress and latency for one peer
@@ -47,28 +51,29 @@ type PeerReplDebug struct {
 
 // ShardDebug is a read-only operational snapshot of one mounted shard replica.
 type ShardDebug struct {
-	ShardID         uint32             `json:"shard_id"`
-	Kind            string             `json:"kind"`
-	Mode            string             `json:"mode"`
-	Role            string             `json:"role"`
-	Open            bool               `json:"open"`
-	Fenced          bool               `json:"fenced"`
-	Term            uint64             `json:"term"`
-	Epoch           uint64             `json:"epoch"`
-	Primary         string             `json:"primary,omitempty"`
-	Replicas        []string           `json:"replicas,omitempty"`
-	InSync          []string           `json:"in_sync,omitempty"`
-	Expanding       []string           `json:"expanding,omitempty"`
-	DurableLSN      uint64             `json:"durable_lsn"`
-	CommittedLSN    uint64             `json:"committed_lsn"`
-	AppliedLSN      uint64             `json:"applied_lsn"`
-	ApplyLagLSN     uint64             `json:"apply_lag_lsn"`
-	NeedsCatchup    bool               `json:"needs_catchup,omitempty"`
-	UnhealthyErr    string             `json:"unhealthy_err,omitempty"`
+	ShardID                    uint32             `json:"shard_id"`
+	Kind                       string             `json:"kind"`
+	Mode                       string             `json:"mode"`
+	Role                       string             `json:"role"`
+	Open                       bool               `json:"open"`
+	Fenced                     bool               `json:"fenced"`
+	Term                       uint64             `json:"term"`
+	Epoch                      uint64             `json:"epoch"`
+	Primary                    string             `json:"primary,omitempty"`
+	Replicas                   []string           `json:"replicas,omitempty"`
+	InSync                     []string           `json:"in_sync,omitempty"`
+	Expanding                  []string           `json:"expanding,omitempty"`
+	DurableLSN                 uint64             `json:"durable_lsn"`
+	CommittedLSN               uint64             `json:"committed_lsn"`
+	AppliedLSN                 uint64             `json:"applied_lsn"`
+	ApplyLagLSN                uint64             `json:"apply_lag_lsn"`
+	NeedsCatchup               bool               `json:"needs_catchup,omitempty"`
+	UnhealthyErr               string             `json:"unhealthy_err,omitempty"`
 	TailBytes                  int                `json:"tail_bytes,omitempty"`
 	TailRecords                int                `json:"tail_records,omitempty"`
 	RunIndexLive               int64              `json:"run_index_live,omitempty"`
 	RunIndexTombstones         int64              `json:"run_index_tombstones,omitempty"`
+	RunIndexHot                int64              `json:"run_index_hot,omitempty"`
 	RunIndexCapacity           int64              `json:"run_index_capacity,omitempty"`
 	RunIndexBytes              int64              `json:"run_index_bytes,omitempty"`
 	RunIndexMaxSprigFillRatio  float64            `json:"run_index_max_sprig_fill_ratio,omitempty"`
@@ -134,6 +139,12 @@ func (n *Node) Status() NodeStatus {
 		}
 	}
 
+	if n.runIndexBudget != nil {
+		out.RunIndexBudgetBytes = n.runIndexBudget.LimitBytes()
+		out.RunIndexBudgetUsedBytes = n.runIndexBudget.UsedBytes()
+		out.RunIndexSoftPressure = n.runIndexBudget.SoftPressure()
+		out.RunIndexSoftRejects = n.runIndexBudget.SoftRejects()
+	}
 	if n.walCoord != nil && n.walCoord.WAL() != nil {
 		out.WAL = n.walCoord.WAL().Stats()
 	}
@@ -263,6 +274,7 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		ist := ms.eng.IndexStats()
 		sd.RunIndexLive = ist.LiveRuns
 		sd.RunIndexTombstones = ist.Tombstones
+		sd.RunIndexHot = ist.HotRuns
 		sd.RunIndexCapacity = ist.Capacity
 		sd.RunIndexBytes = ist.AllocatedBytes
 		sd.RunIndexMaxSprigFillRatio = ist.MaxSprigFillRatio

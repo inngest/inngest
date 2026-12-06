@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -63,6 +65,26 @@ type IdemStoreConfig struct {
 	DefaultTTL     time.Duration
 	CommitTracking bool
 	StartFenced    bool
+
+	// PebbleDir enables the disk-backed Pebble backend when non-empty. When
+	// empty, IdemStore uses the pure in-memory 16-stripe map backend.
+	PebbleDir string
+	// PebbleCacheBytes configures the bounded Pebble block cache size when
+	// PebbleSharedCache is nil (defaults to 64 MiB if <= 0).
+	PebbleCacheBytes int64
+	// PebbleSharedCache optionally shares a single Pebble block cache across
+	// shards on a node. When non-nil, it is preferred over PebbleCacheBytes and
+	// remains owned by the caller.
+	PebbleSharedCache *pebble.Cache
+	// PebbleMemTableBytes configures the Pebble memtable size (defaults to
+	// 8 MiB if <= 0).
+	PebbleMemTableBytes int64
+	// PebbleOverlayMaxItems configures the committed overlay entry count
+	// threshold that triggers an automatic Pebble flush (defaults to 16384 if
+	// <= 0).
+	PebbleOverlayMaxItems int
+	// PebbleFS optionally overrides the Pebble VFS (defaults to vfs.Default).
+	PebbleFS vfs.FS
 }
 
 type idemMapKey struct {
@@ -104,6 +126,11 @@ type IdemStore struct {
 	defaultTTL time.Duration
 
 	stripes [idemStripeCount]idemStripe
+
+	// pebble is non-nil when IdemStoreConfig.PebbleDir is configured. stripes
+	// then act as a bounded in-memory overlay for uncommitted/unflushed writes.
+	pebble       *idemPebbleBackend
+	overlayCount atomic.Int64
 
 	stageMu           sync.RWMutex
 	applyMu           sync.Mutex
@@ -172,6 +199,25 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 	s.fenced.Store(cfg.StartFenced)
 	for i := range s.stripes {
 		s.stripes[i].entries = make(map[idemMapKey]idemEntry)
+	}
+	if cfg.PebbleDir != "" {
+		pb, err := newIdemPebbleBackend(cfg)
+		if err != nil {
+			return nil, err
+		}
+		s.pebble = pb
+		if s.walCoord != nil {
+			s.walCoord.RegisterShard(s.shardID)
+		}
+		if err := s.openAndRecoverPebble(); err != nil {
+			_ = pb.close()
+			if s.walCoord != nil {
+				s.walCoord.UnregisterShard(s.shardID)
+			}
+			return nil, err
+		}
+		s.startPebbleOverlayFlusher()
+		return s, nil
 	}
 	if s.walCoord != nil {
 		s.walCoord.RegisterShard(s.shardID)
@@ -310,6 +356,18 @@ func (s *IdemStore) Claim(
 
 		st.mu.Lock()
 		cur, hadCur := st.entries[mk]
+		inOverlay := hadCur
+		if !hadCur && s.pebble != nil {
+			pEnt, pFound, pErr := s.pebble.get(mk)
+			if pErr != nil {
+				st.mu.Unlock()
+				return ulid.ULID{}, IdemClaimNotFound, pErr
+			}
+			if pFound {
+				cur = pEnt
+				hadCur = true
+			}
+		}
 		if hadCur {
 			if s.needsCommitWait(cur.walLSN) {
 				waitLSN := cur.walLSN
@@ -343,15 +401,21 @@ func (s *IdemStore) Claim(
 		}
 		if hadCur {
 			pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
-			if cur.walLSN > pruneLSN {
+			if cur.walLSN > pruneLSN || (!inOverlay && (s.commitTracking.Load() || s.minSnapFloor.Load() > 0)) {
 				nextEnt.prevs = idemPrevVersions(cur, pruneLSN)
 			}
 		}
 		st.entries[mk] = nextEnt
+		if !inOverlay {
+			s.overlayCount.Add(1)
+		}
 		st.mu.Unlock()
 
 		if err := s.finishWAL(ctx, sa, rec); err != nil {
 			return ulid.ULID{}, IdemClaimNotFound, err
+		}
+		if s.pebble != nil {
+			s.maybePersistOverlay()
 		}
 		return runID, IdemClaimCreated, nil
 	}
@@ -388,6 +452,18 @@ func (s *IdemStore) TombstoneWithRunID(
 		nowMS := s.clock.NowMS()
 		st.mu.Lock()
 		cur, exists := st.entries[mk]
+		inOverlay := exists
+		if !exists && s.pebble != nil {
+			pEnt, pFound, pErr := s.pebble.get(mk)
+			if pErr != nil {
+				st.mu.Unlock()
+				return pErr
+			}
+			if pFound {
+				cur = pEnt
+				exists = true
+			}
+		}
 		if exists && s.needsCommitWait(cur.walLSN) {
 			waitLSN := cur.walLSN
 			st.mu.Unlock()
@@ -401,9 +477,19 @@ func (s *IdemStore) TombstoneWithRunID(
 		if exists && nowMS >= cur.expiresAtMS {
 			expiredCur = cur
 			hadExpiredCur = true
-			pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
-			if cur.walLSN <= pruneLSN {
-				delete(st.entries, mk)
+			if inOverlay {
+				pruneLSN := s.versionPruneCutoff(s.committedLSN.Load())
+				if cur.walLSN <= pruneLSN {
+					if s.pebble != nil {
+						if err := s.pebble.deleteKeysFromPebbleStripeLocked([]idemMapKey{mk}); err != nil {
+							st.mu.Unlock()
+							return err
+						}
+					}
+					delete(st.entries, mk)
+					s.overlayCount.Add(-1)
+					inOverlay = false
+				}
 			}
 			exists = false
 		}
@@ -448,9 +534,18 @@ func (s *IdemStore) TombstoneWithRunID(
 			nextEnt.prevs = idemPrevVersions(expiredCur, pruneLSN)
 		}
 		st.entries[mk] = nextEnt
+		if !inOverlay {
+			s.overlayCount.Add(1)
+		}
 		st.mu.Unlock()
 
-		return s.finishWAL(ctx, sa, rec)
+		if err := s.finishWAL(ctx, sa, rec); err != nil {
+			return err
+		}
+		if s.pebble != nil {
+			s.maybePersistOverlay()
+		}
+		return nil
 	}
 }
 
@@ -481,7 +576,14 @@ func (s *IdemStore) LookupContext(ctx context.Context, accountID, key string) (u
 		nowMS := s.clock.NowMS()
 		st.mu.RLock()
 		ent, ok := st.entries[mk]
+		var pebbleErr error
+		if !ok && s.pebble != nil {
+			ent, ok, pebbleErr = s.pebble.get(mk)
+		}
 		st.mu.RUnlock()
+		if pebbleErr != nil {
+			return ulid.ULID{}, IdemClaimNotFound, pebbleErr
+		}
 		if !ok {
 			return ulid.ULID{}, IdemClaimNotFound, nil
 		}
@@ -530,16 +632,40 @@ func (s *IdemStore) SweepExpired() int {
 		st.mu.Lock()
 		hasSnapPin := s.minSnapFloor.Load() > 0
 		pruneLSN := s.versionPruneCutoff(safeLSN)
-		for k, ent := range st.entries {
-			if (trackCommit || hasSnapPin) && ent.walLSN > pruneLSN {
-				continue
+		if s.pebble != nil {
+			var expiredKeys []idemMapKey
+			for k, ent := range st.entries {
+				if (trackCommit || hasSnapPin) && ent.walLSN > pruneLSN {
+					continue
+				}
+				if cutoffMS >= ent.expiresAtMS {
+					expiredKeys = append(expiredKeys, k)
+				}
 			}
-			if cutoffMS >= ent.expiresAtMS {
-				delete(st.entries, k)
-				removed++
+			if len(expiredKeys) > 0 {
+				if err := s.pebble.deleteKeysFromPebbleStripeLocked(expiredKeys); err == nil {
+					for _, k := range expiredKeys {
+						delete(st.entries, k)
+						s.overlayCount.Add(-1)
+						removed++
+					}
+				}
+			}
+		} else {
+			for k, ent := range st.entries {
+				if (trackCommit || hasSnapPin) && ent.walLSN > pruneLSN {
+					continue
+				}
+				if cutoffMS >= ent.expiresAtMS {
+					delete(st.entries, k)
+					removed++
+				}
 			}
 		}
 		st.mu.Unlock()
+	}
+	if s.pebble != nil {
+		removed += s.sweepPebbleExpired(cutoffMS)
 	}
 	return removed
 }
@@ -749,6 +875,17 @@ func (s *IdemStore) ReclaimWAL() error {
 	}
 	if s.wal == nil || s.walCoord == nil || s.fenced.Load() {
 		return nil
+	}
+	if s.pebble != nil {
+		if s.needsCatchup.Load() {
+			return nil
+		}
+		// Actively sweep expired overlay and Pebble keys before flushing SSTs
+		// so expired 24h entries are reclaimed on every production WAL reclaim
+		// cycle and excluded from future snapshots.
+		s.SweepExpired()
+		_, err := s.persistCommitted(false, true, true)
+		return err
 	}
 
 	s.reclaimMu.Lock()
@@ -996,6 +1133,14 @@ func validateIdemWALRecord(rec wal.Record) error {
 // WAL, queues them into pendingReplicated, and drains only committed records
 // (rec.LSN <= leaderCommittedLSN or RecShardReset) into in-memory stripes.
 func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
+	err := s.applyReplicatedWithCommitLocked(recs, leaderCommittedLSN)
+	if err == nil && s.pebble != nil {
+		s.maybePersistOverlay()
+	}
+	return err
+}
+
+func (s *IdemStore) applyReplicatedWithCommitLocked(recs []wal.Record, leaderCommittedLSN uint64) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	if s.closed.Load() {
@@ -1384,6 +1529,17 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record) error {
 	// all replicas deterministic under clock skew and preserves prior versions
 	// in prevs so uncommitted tails can still roll back to the committed entry.
 	cur, exists := st.entries[mk]
+	inOverlay := exists
+	if !exists && s.pebble != nil && (s.minSnapFloor.Load() > 0 || (s.commitTracking.Load() && rec.LSN > s.committedLSN.Load())) {
+		pEnt, pFound, pErr := s.pebble.get(mk)
+		if pErr != nil {
+			return pErr
+		}
+		if pFound {
+			cur = pEnt
+			exists = true
+		}
+	}
 	var next idemEntry
 	switch op {
 	case idemWALOpClaim:
@@ -1407,6 +1563,9 @@ func (s *IdemStore) applyRecordMemory(rec wal.Record) error {
 		next.prevs = idemPrevVersions(cur, s.versionPruneCutoff(s.committedLSN.Load()))
 	}
 	st.entries[mk] = next
+	if !inOverlay {
+		s.overlayCount.Add(1)
+	}
 	return nil
 }
 
@@ -1447,11 +1606,20 @@ func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64,
 	w.putUint32(idemSnapMagic)
 	w.putUint8(idemSnapVersion)
 
-	var items []idemSnapItem
+	var (
+		items       []idemSnapItem
+		overlaySeen map[idemMapKey]struct{}
+	)
+	if s.pebble != nil {
+		overlaySeen = make(map[idemMapKey]struct{})
+	}
 	for i := range s.stripes {
 		st := &s.stripes[i]
 		st.mu.RLock()
 		for k, ent := range st.entries {
+			if overlaySeen != nil {
+				overlaySeen[k] = struct{}{}
+			}
 			eff, ok := effectiveCommittedIdemEntry(ent, safeLSN, trackCommit)
 			if !ok || cutoffMS >= eff.expiresAtMS {
 				continue
@@ -1459,6 +1627,13 @@ func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64,
 			items = append(items, idemSnapItem{mk: k, ent: eff})
 		}
 		st.mu.RUnlock()
+	}
+	if s.pebble != nil {
+		var err error
+		items, err = s.appendPebbleSnapshotItems(items, overlaySeen, cutoffMS)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
 	sortIdemSnapItems(items)
@@ -1546,6 +1721,9 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 		if err := r.checkDone(); err != nil {
 			return err
 		}
+	}
+	if s.pebble != nil {
+		return s.installSnapshotPebbleLocked(items, term, snapLSN, prefixHash)
 	}
 	if err := s.installSnapshotLocked(items, term, snapLSN, prefixHash); err != nil {
 		return err
@@ -1909,6 +2087,9 @@ func (s *IdemStore) RebuildFromWALAll() error {
 }
 
 func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
+	if s.pebble != nil {
+		return s.rebuildFromWALPebble(maxLSN, bounded)
+	}
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
@@ -2086,6 +2267,7 @@ func (s *IdemStore) clearAllStripes() {
 		clear(st.entries)
 		st.mu.Unlock()
 	}
+	s.overlayCount.Store(0)
 }
 
 // Fence immediately blocks new primary mutations, drains any in-flight WAL
@@ -2223,10 +2405,17 @@ func (s *IdemStore) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) 
 // (idem.snap and idem.snap.tmp) so a decommissioned shard cannot reload stale
 // state if re-assigned to this node later.
 func (s *IdemStore) WipeDiskSnapshot() error {
+	return s.wipeDiskSnapshot(true)
+}
+
+func (s *IdemStore) wipeDiskSnapshot(reopen bool) error {
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	if s.pebble != nil {
+		return s.wipeDiskSnapshotPebbleLocked(reopen)
+	}
 	if s.snapFS == nil {
 		return nil
 	}
@@ -2248,6 +2437,11 @@ func (s *IdemStore) WipeDiskSnapshot() error {
 // (without closing the shared WAL).
 func (s *IdemStore) Close() error {
 	s.fenced.Store(true)
+	if s.pebble != nil {
+		// Stop the background overlay flusher BEFORE acquiring reclaimMu so an
+		// in-flight background persistCommitted can finish without deadlocking.
+		s.pebble.stopFlusher()
+	}
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
@@ -2263,6 +2457,9 @@ func (s *IdemStore) Close() error {
 	s.pendingMinLSN.Store(0)
 	if s.walCoord != nil {
 		s.walCoord.UnregisterShard(s.shardID)
+	}
+	if s.pebble != nil {
+		return s.pebble.close()
 	}
 	return nil
 }
