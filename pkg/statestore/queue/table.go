@@ -229,12 +229,14 @@ type pendingColdOpKind uint8
 const (
 	coldOpDropPtr pendingColdOpKind = iota + 1
 	coldOpDropGroupTS
+	coldOpMarkGroupDirty
 )
 
 type pendingColdOp struct {
 	lsn        uint64
 	kind       pendingColdOpKind
 	ptrHash    coldqueue.PointerHash
+	groupID    [16]byte
 	groupScope [16]byte
 	startMS    int64
 	endMS      int64
@@ -295,9 +297,10 @@ type Table struct {
 	cmu        lockrank.Mutex[lockrank.QueueCommit]
 	qmu        lockrank.Mutex[lockrank.QueueOrder]
 
-	// pendingColdOps defers ColdQueueStore block drops generated under cmu
-	// (applyCancelPointerLocked / applyBulkCancelLocked) so they execute
-	// strictly under coldGateMu and ONLY once op.lsn <= persistedCommitLSN.
+	// pendingColdOps defers ColdQueueStore block drops and ColdIndex group
+	// dirty-mark scans generated under cmu (applyCancelPointerLocked /
+	// applyBulkCancelLocked / applyCancelGroupLocked) so they execute strictly
+	// under coldGateMu and ONLY once op.lsn <= persistedCommitLSN.
 	pendingColdOps    []pendingColdOp
 	hasPendingColdOps atomic.Bool
 

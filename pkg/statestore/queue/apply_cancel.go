@@ -62,31 +62,15 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 		}
 	}
 
-	// 4. Mark affected cold pointers dirty without decrementing ps.coldCount
+	// 4. Defer ColdIndex group dirty-mark scan off QueueCommit until persisted
+	//    and under coldGateMu without decrementing ps.coldCount
 	//    (single-accounting-point invariant: cold pops/scrubs account for them).
-	if t.coldItemCount.Load() > 0 && t.coldIdx != nil {
-		maxValid, aborted := t.coldIdxReadState()
-		ents, err := t.coldIdx.ItemsByGroup(m.GroupID, maxValid, aborted)
-		if err != nil {
-			if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
-				t.recordColdIdxRetryErr(err)
-			}
-		} else if len(ents) > 0 {
-			seenPtrs := make(map[coldqueue.PointerHash]struct{})
-			for i := range ents {
-				ph := ents[i].PointerHash
-				if _, dup := seenPtrs[ph]; dup {
-					continue
-				}
-				seenPtrs[ph] = struct{}{}
-				if ptr, ok := t.ptrReg.Lookup(ph); ok {
-					st := t.stripeOf(ptr)
-					st.mu.Lock()
-					st.markColdDirtyLocked(ph)
-					st.mu.Unlock()
-				}
-			}
-		}
+	if t.cold != nil && t.coldItemCount.Load() > 0 && t.coldIdx != nil {
+		t.enqueuePendingColdOpLocked(pendingColdOp{
+			lsn:     lsn,
+			kind:    coldOpMarkGroupDirty,
+			groupID: m.GroupID,
+		})
 	}
 	return nil
 }

@@ -166,6 +166,31 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(Pointe
 						}
 					}
 				}
+			case coldOpMarkGroupDirty:
+				if t.coldItemCount.Load() > 0 && t.coldIdx != nil {
+					maxValid, aborted := t.coldIdxReadState()
+					ents, err := t.coldIdx.ItemsByGroup(op.groupID, maxValid, aborted)
+					if err != nil {
+						if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
+							t.recordColdIdxRetryErr(err)
+						}
+					} else if len(ents) > 0 {
+						seenPtrs := make(map[coldqueue.PointerHash]struct{})
+						for i := range ents {
+							ph := ents[i].PointerHash
+							if _, dup := seenPtrs[ph]; dup {
+								continue
+							}
+							seenPtrs[ph] = struct{}{}
+							if ptr, ok := t.ptrReg.Lookup(ph); ok {
+								st := t.stripeOf(ptr)
+								st.mu.Lock()
+								st.markColdDirtyLocked(ph)
+								st.mu.Unlock()
+							}
+						}
+					}
+				}
 			}
 		}
 

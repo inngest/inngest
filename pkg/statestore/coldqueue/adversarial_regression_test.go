@@ -1219,3 +1219,407 @@ func TestFastForwardedWheelBlockDefragDedupOnStandaloneRecover(t *testing.T) {
 	t.Run("EmptyDstBucket", func(t *testing.T) { runCase(t, false) })
 	t.Run("NonEmptyDstBucket", func(t *testing.T) { runCase(t, true) })
 }
+
+func TestCascadeLevelHonorsCascadeBudget(t *testing.T) {
+	ctx := context.Background()
+
+	countWheelLevelItems := func(s *ODirectFIFOWheelStore, vshard VShardID, level uint8) int {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		total := 0
+		for wk, wb := range s.wheel {
+			if wk.vshard != vshard || wk.level != level || wb == nil {
+				continue
+			}
+			for _, seg := range wb.segs {
+				if seg.live && seg.totalItems > seg.consumedIdx {
+					total += int(seg.totalItems - seg.consumedIdx)
+				}
+			}
+			if wb.staging != nil && wb.staging.itemCount > wb.staging.consumedIdx {
+				total += int(wb.staging.itemCount - wb.staging.consumedIdx)
+			}
+		}
+		return total
+	}
+
+	assertAllPromotedExact := func(t *testing.T, got, want []ColdItem) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("promoted len=%d, want %d", len(got), len(want))
+		}
+		counts := make(map[ItemKey]int, len(got))
+		for _, it := range got {
+			counts[it.ItemIDHash]++
+		}
+		for i, w := range want {
+			if counts[w.ItemIDHash] != 1 {
+				t.Fatalf("item[%d] (%s) promoted %d times, want 1", i, string(w.ItemID), counts[w.ItemIDHash])
+			}
+		}
+	}
+
+	t.Run("L3ToL2_MaxItems_CrashRecovery", func(t *testing.T) {
+		runSub := func(t *testing.T, dedicated bool) {
+			promoteThresh := int64(1 << 20)
+			payloadSize := 128
+			if dedicated {
+				promoteThresh = 1024
+				payloadSize = 512
+			}
+			s, fs, clk := openMaintenanceTestStore(t, 4301, promoteThresh)
+			now := clk.NowMS()
+			const vshard VShardID = 1
+			ptr := PointerHashFromUint64(4301)
+
+			// Schedule 120 items in the same L3 day bucket across 2 distinct hours so
+			// zero-copy whole-block fast-forward does not apply.
+			baseDay := ((now / 86400000) + 2) * 86400000
+			items := make([]ColdItem, 120)
+			for i := range items {
+				hourOff := int64(i%2) * 3600 * 1000
+				items[i] = makeTestItem(uint64(1000+i), ptr, baseDay+hourOff+int64(i)*10, now, uint64(10+i), payloadSize)
+			}
+			if _, err := s.PutFuture(vshard, items); err != nil {
+				t.Fatalf("PutFuture: %v", err)
+			}
+			if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+				t.Fatalf("FlushUpTo: %v", err)
+			}
+			// Seal any active dedicated L3 block so all L3 segments are on disk.
+			s.mu.Lock()
+			for wk, wb := range s.wheel {
+				if wk.vshard == vshard && wk.level == WheelLevelL3 && wb.dedicated != nil {
+					if err := s.flushDedicatedLocked(wb.dedicated, true); err != nil {
+						s.mu.Unlock()
+						t.Fatalf("flushDedicatedLocked: %v", err)
+					}
+				}
+			}
+			var hasDedicated bool
+			for wk, wb := range s.wheel {
+				if wk.vshard == vshard && wk.level == WheelLevelL3 {
+					for _, seg := range wb.segs {
+						if seg.live && seg.blockType == BlockTypeWheelBucket {
+							hasDedicated = true
+						}
+					}
+				}
+			}
+			s.mu.Unlock()
+			if dedicated && !hasDedicated {
+				t.Fatalf("expected at least one 0x12 dedicated L3 segment")
+			}
+			if got := countWheelLevelItems(s, vshard, WheelLevelL3); got != 120 {
+				t.Fatalf("initial L3 items=%d, want 120", got)
+			}
+
+			// 10m before baseDay: inside L3 15m pre-cascade window, before L2 5m window.
+			preCascadeL3MS := baseDay - 10*60*1000
+			adv1, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL3MS, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
+				t.Fatalf("unexpected Phase 3 promotion during L3 pre-cascade: %d items", len(batch))
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("AdvanceWheelWithStats #1: %v", err)
+			}
+			if adv1.Promoted != 0 {
+				t.Fatalf("adv1.Promoted=%d, want 0", adv1.Promoted)
+			}
+			if gotL3, gotL2 := countWheelLevelItems(s, vshard, WheelLevelL3), countWheelLevelItems(s, vshard, WheelLevelL2); gotL3 != 70 || gotL2 != 50 {
+				t.Fatalf("after call #1: L3=%d L2=%d, want 70/50", gotL3, gotL2)
+			}
+			if st := s.Stats(); st.LiveItems != 120 {
+				t.Fatalf("after call #1: LiveItems=%d, want 120", st.LiveItems)
+			}
+
+			// Verify active L3 head segment has non-zero consumedIdx.
+			s.mu.Lock()
+			var partialConsumed uint32
+			for wk, wb := range s.wheel {
+				if wk.vshard == vshard && wk.level == WheelLevelL3 && len(wb.segs) > 0 {
+					for _, seg := range wb.segs {
+						if seg.live && seg.consumedIdx > 0 {
+							partialConsumed = seg.consumedIdx
+							break
+						}
+					}
+				}
+			}
+			s.mu.Unlock()
+			if partialConsumed == 0 {
+				t.Fatalf("expected non-zero seg.consumedIdx on partially cascaded L3 segment")
+			}
+
+			// Persist newly cascaded L2 items + 0x13 checkpoint capturing L3 WheelPopOffsets.
+			if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+				t.Fatalf("FlushUpTo pre-checkpoint: %v", err)
+			}
+			if err := s.WriteCheckpoint(ctx, vshard, CheckpointData{
+				CheckpointLSN:      200,
+				PersistedCommitLSN: 200,
+				Payload:            []byte("l3-partial-cascade"),
+			}); err != nil {
+				t.Fatalf("WriteCheckpoint: %v", err)
+			}
+			ckpt, ok := s.LatestCheckpoint(vshard)
+			if !ok {
+				t.Fatalf("LatestCheckpoint missing")
+			}
+			foundWPO := false
+			for _, wpo := range ckpt.WheelPopOffsets {
+				if wpo.Level == WheelLevelL3 && wpo.ConsumedIdx == partialConsumed {
+					foundWPO = true
+					break
+				}
+			}
+			if !foundWPO {
+				t.Fatalf("expected L3 WheelPopOffset with ConsumedIdx=%d in %+v", partialConsumed, ckpt.WheelPopOffsets)
+			}
+
+			// Crash and recover into a fresh store instance.
+			_ = s.Close()
+			fs.Crash(sim.PowerLossDropAll)
+
+			s2, err := Open(Options{FS: fs, Clock: clk, SyncIO: true, PromoteThresholdBytes: promoteThresh})
+			if err != nil {
+				t.Fatalf("Reopen: %v", err)
+			}
+			defer s2.Close()
+			if err := s2.Recover(ctx); err != nil {
+				t.Fatalf("Recover: %v", err)
+			}
+			if gotL3, gotL2 := countWheelLevelItems(s2, vshard, WheelLevelL3), countWheelLevelItems(s2, vshard, WheelLevelL2); gotL3 != 70 || gotL2 != 50 {
+				t.Fatalf("after recover: L3=%d L2=%d, want 70/50", gotL3, gotL2)
+			}
+			if st := s2.Stats(); st.LiveItems != 120 {
+				t.Fatalf("after recover: LiveItems=%d, want 120", st.LiveItems)
+			}
+
+			// Call #2 on recovered store: cascades next 50 items (L3: 70->20, L2: 50->100).
+			if _, err := s2.AdvanceWheelWithStats(ctx, vshard, preCascadeL3MS, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
+				t.Fatalf("unexpected Phase 3 promotion on call #2: %d items", len(batch))
+				return nil
+			}); err != nil {
+				t.Fatalf("AdvanceWheelWithStats #2: %v", err)
+			}
+			if gotL3, gotL2 := countWheelLevelItems(s2, vshard, WheelLevelL3), countWheelLevelItems(s2, vshard, WheelLevelL2); gotL3 != 20 || gotL2 != 100 {
+				t.Fatalf("after call #2: L3=%d L2=%d, want 20/100", gotL3, gotL2)
+			}
+
+			// Call #3 on recovered store: cascades remaining 20 items (L3: 20->0, L2: 100->120).
+			if _, err := s2.AdvanceWheelWithStats(ctx, vshard, preCascadeL3MS, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
+				t.Fatalf("unexpected Phase 3 promotion on call #3: %d items", len(batch))
+				return nil
+			}); err != nil {
+				t.Fatalf("AdvanceWheelWithStats #3: %v", err)
+			}
+			if gotL3, gotL2 := countWheelLevelItems(s2, vshard, WheelLevelL3), countWheelLevelItems(s2, vshard, WheelLevelL2); gotL3 != 0 || gotL2 != 120 {
+				t.Fatalf("after call #3: L3=%d L2=%d, want 0/120", gotL3, gotL2)
+			}
+
+			// Drain all 120 items once due and verify zero duplicates and zero loss.
+			var promoted []ColdItem
+			if _, err := s2.AdvanceWheelWithStats(ctx, vshard, baseDay+2*3600*1000, CascadeBudget{MaxItems: 200}, nil, func(batch []ColdItem, _ bool) error {
+				promoted = append(promoted, batch...)
+				return nil
+			}); err != nil {
+				t.Fatalf("AdvanceWheelWithStats drain: %v", err)
+			}
+			assertAllPromotedExact(t, promoted, items)
+			if st := s2.Stats(); st.LiveItems != 0 {
+				t.Fatalf("final LiveItems=%d, want 0", st.LiveItems)
+			}
+		}
+
+		t.Run("SharedSlot", func(t *testing.T) { runSub(t, false) })
+		t.Run("DedicatedBlock", func(t *testing.T) { runSub(t, true) })
+	})
+
+	t.Run("L2ToL1_MaxBytes_DiskAndRAMStaging", func(t *testing.T) {
+		runSub := func(t *testing.T, flushToDisk bool) {
+			s, _, clk := openMaintenanceTestStore(t, 4302, 1<<20)
+			defer s.Close()
+			now := clk.NowMS()
+			const vshard VShardID = 1
+			ptr := PointerHashFromUint64(4302)
+
+			// Schedule 40 items into the same L2 hour bucket (2 hours out, spread across 2 minutes).
+			baseHour := ((now / 3600000) + 2) * 3600000
+			items := make([]ColdItem, 40)
+			for i := range items {
+				minOff := int64(i%2) * 60 * 1000
+				items[i] = makeTestItem(uint64(2000+i), ptr, baseHour+minOff+int64(i)*10, now, uint64(100+i), 400)
+			}
+			itemBytes := int64(ItemRecordOverhead + len(items[0].ItemID) + len(items[0].ConstraintKeys) + len(items[0].Payload))
+			const maxBytes int64 = 8192
+			wantPerCall := int(maxBytes / itemBytes) // 8192 / 519 = 15
+			if wantPerCall <= 0 || wantPerCall >= len(items) {
+				t.Fatalf("unexpected wantPerCall=%d for itemBytes=%d", wantPerCall, itemBytes)
+			}
+
+			if _, err := s.PutFuture(vshard, items); err != nil {
+				t.Fatalf("PutFuture: %v", err)
+			}
+			if flushToDisk {
+				if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+					t.Fatalf("FlushUpTo: %v", err)
+				}
+			}
+
+			// 2m before baseHour: inside L2 5m pre-cascade window, before L1 is due.
+			preCascadeL2MS := baseHour - 2*60*1000
+			calls := 0
+			prevL1 := 0
+			for countWheelLevelItems(s, vshard, WheelLevelL2) > 0 {
+				calls++
+				if calls > 10 {
+					t.Fatalf("L2->L1 MaxBytes cascade did not converge after %d calls", calls)
+				}
+				if _, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL2MS, CascadeBudget{MaxBytes: maxBytes}, nil, func(batch []ColdItem, _ bool) error {
+					t.Fatalf("unexpected Phase 3 promotion during L2 pre-cascade: %d items", len(batch))
+					return nil
+				}); err != nil {
+					t.Fatalf("AdvanceWheelWithStats call #%d: %v", calls, err)
+				}
+				curL1 := countWheelLevelItems(s, vshard, WheelLevelL1)
+				curL2 := countWheelLevelItems(s, vshard, WheelLevelL2)
+				delta := curL1 - prevL1
+				if delta <= 0 || delta > wantPerCall {
+					t.Fatalf("call #%d cascaded %d items, want in [1, %d] (L1=%d L2=%d)", calls, delta, wantPerCall, curL1, curL2)
+				}
+				if curL2 > 0 && delta != wantPerCall {
+					t.Fatalf("call #%d mid-segment cascaded %d items, want exact %d", calls, delta, wantPerCall)
+				}
+				if !flushToDisk && curL2 > 0 {
+					// Verify RAM staging slab stayed attached with popping=false and consumedIdx>0.
+					s.mu.Lock()
+					wb := s.wheel[wheelBucketKey{vshard: vshard, level: WheelLevelL2, bucketTimeSec: baseHour / 1000}]
+					if wb == nil || wb.staging == nil || wb.staging.popping || wb.staging.consumedIdx != uint32(curL1) {
+						s.mu.Unlock()
+						t.Fatalf("call #%d: unexpected RAM staging slab state wb=%+v", calls, wb)
+					}
+					s.mu.Unlock()
+				}
+				if st := s.Stats(); st.LiveItems != int64(len(items)) {
+					t.Fatalf("call #%d: LiveItems=%d, want %d", calls, st.LiveItems, len(items))
+				}
+				prevL1 = curL1
+			}
+			if calls < 3 {
+				t.Fatalf("expected >= 3 budgeted calls for 40 items at MaxBytes=%d, got %d", maxBytes, calls)
+			}
+
+			// Verify a single oversize item (> MaxBytes) still makes forward progress.
+			oversizeItems := []ColdItem{
+				makeTestItem(2901, ptr, baseHour+100, now, 501, 10000),
+				makeTestItem(2902, ptr, baseHour+60*1000+100, now, 502, 10000),
+			}
+			if _, err := s.PutFuture(vshard, oversizeItems); err != nil {
+				t.Fatalf("PutFuture oversize: %v", err)
+			}
+			if flushToDisk {
+				if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+					t.Fatalf("FlushUpTo oversize: %v", err)
+				}
+			}
+			if _, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL2MS, CascadeBudget{MaxBytes: maxBytes}, nil, func(batch []ColdItem, _ bool) error {
+				t.Fatalf("unexpected Phase 3 promotion for oversize item")
+				return nil
+			}); err != nil {
+				t.Fatalf("AdvanceWheelWithStats oversize #1: %v", err)
+			}
+			if gotL2, gotL1 := countWheelLevelItems(s, vshard, WheelLevelL2), countWheelLevelItems(s, vshard, WheelLevelL1); gotL2 != 1 || gotL1 != 41 {
+				t.Fatalf("after oversize #1: L2=%d L1=%d, want 1/41", gotL2, gotL1)
+			}
+			if _, err := s.AdvanceWheelWithStats(ctx, vshard, preCascadeL2MS, CascadeBudget{MaxBytes: maxBytes}, nil, func(batch []ColdItem, _ bool) error {
+				t.Fatalf("unexpected Phase 3 promotion for oversize item #2")
+				return nil
+			}); err != nil {
+				t.Fatalf("AdvanceWheelWithStats oversize #2: %v", err)
+			}
+			if gotL2, gotL1 := countWheelLevelItems(s, vshard, WheelLevelL2), countWheelLevelItems(s, vshard, WheelLevelL1); gotL2 != 0 || gotL1 != 42 {
+				t.Fatalf("after oversize #2: L2=%d L1=%d, want 0/42", gotL2, gotL1)
+			}
+
+			// Promote all 42 items once due and verify exact set.
+			wantAll := append(append([]ColdItem(nil), items...), oversizeItems...)
+			var promoted []ColdItem
+			if _, err := s.AdvanceWheelWithStats(ctx, vshard, baseHour+2*60*1000, CascadeBudget{MaxItems: 100}, nil, func(batch []ColdItem, _ bool) error {
+				promoted = append(promoted, batch...)
+				return nil
+			}); err != nil {
+				t.Fatalf("AdvanceWheelWithStats drain: %v", err)
+			}
+			assertAllPromotedExact(t, promoted, wantAll)
+			if st := s.Stats(); st.LiveItems != 0 {
+				t.Fatalf("final LiveItems=%d, want 0", st.LiveItems)
+			}
+		}
+
+		t.Run("DiskSegment", func(t *testing.T) { runSub(t, true) })
+		t.Run("RAMStagingSlab", func(t *testing.T) { runSub(t, false) })
+	})
+
+	t.Run("Phase1CascadeBudgetDoesNotStarvePhase3DueL1", func(t *testing.T) {
+		s, _, clk := openMaintenanceTestStore(t, 4303, 1<<20)
+		defer s.Close()
+		now := clk.NowMS()
+		const vshard VShardID = 1
+		ptr := PointerHashFromUint64(4303)
+
+		// Put 120 items into L3 (baseDay, spread across 2 hours).
+		baseDay := ((now / 86400000) + 2) * 86400000
+		l3Items := make([]ColdItem, 120)
+		for i := range l3Items {
+			hourOff := int64(i%2) * 3600 * 1000
+			l3Items[i] = makeTestItem(uint64(3000+i), ptr, baseDay+hourOff+int64(i)*10, now, uint64(10+i), 128)
+		}
+		if _, err := s.PutFuture(vshard, l3Items); err != nil {
+			t.Fatalf("PutFuture L3: %v", err)
+		}
+
+		// Advance clock to 20m before baseDay and schedule 15 items at baseDay - 12m (8m out -> L1).
+		l1PutNow := baseDay - 20*60*1000
+		clk.Advance(time.Duration(l1PutNow-now) * time.Millisecond)
+		dueL1AtMS := baseDay - 12*60*1000
+		l1Items := make([]ColdItem, 15)
+		for i := range l1Items {
+			l1Items[i] = makeTestItem(uint64(4000+i), ptr, dueL1AtMS+int64(i)*10, l1PutNow, uint64(200+i), 128)
+		}
+		if _, err := s.PutFuture(vshard, l1Items); err != nil {
+			t.Fatalf("PutFuture L1: %v", err)
+		}
+		if err := s.FlushUpTo(ctx, vshard, math.MaxUint64); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if gotL3, gotL1 := countWheelLevelItems(s, vshard, WheelLevelL3), countWheelLevelItems(s, vshard, WheelLevelL1); gotL3 != 120 || gotL1 != 15 {
+			t.Fatalf("initial L3=%d L1=%d, want 120/15", gotL3, gotL1)
+		}
+
+		// Advance at baseDay - 10m with MaxItems=50:
+		// - Phase 1 (L3->L2) MUST hit CascadeBudget after 50 items (leaving 70 in L3, 50 in L2).
+		// - Phase 3 MUST STILL promote all 15 already-due L1 items without starvation!
+		var promotedL1 []ColdItem
+		adv, err := s.AdvanceWheelWithStats(ctx, vshard, baseDay-10*60*1000, CascadeBudget{MaxItems: 50}, nil, func(batch []ColdItem, _ bool) error {
+			promotedL1 = append(promotedL1, batch...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("AdvanceWheelWithStats: %v", err)
+		}
+		if gotL3, gotL2 := countWheelLevelItems(s, vshard, WheelLevelL3), countWheelLevelItems(s, vshard, WheelLevelL2); gotL3 != 70 || gotL2 != 50 {
+			t.Fatalf("after budgeted tick: L3=%d L2=%d, want 70/50", gotL3, gotL2)
+		}
+		if adv.Promoted != 15 {
+			t.Fatalf("Phase 3 starved by Phase 1 cascade budget: promoted=%d, want 15", adv.Promoted)
+		}
+		assertAllPromotedExact(t, promotedL1, l1Items)
+		if gotL1 := countWheelLevelItems(s, vshard, WheelLevelL1); gotL1 != 0 {
+			t.Fatalf("remaining L1=%d, want 0", gotL1)
+		}
+		if st := s.Stats(); st.LiveItems != 120 {
+			t.Fatalf("LiveItems=%d, want 120", st.LiveItems)
+		}
+	})
+}

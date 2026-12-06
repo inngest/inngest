@@ -2395,3 +2395,204 @@ func TestSim_ClusterSnapshotPinAndWipeAdvanceCommitSafety(t *testing.T) {
 		}
 	})
 }
+
+type countingColdIndex struct {
+	ColdIndex
+	itemsByGroupCalls atomic.Int64
+	onItemsByGroup    func()
+}
+
+var _ ColdIndex = (*countingColdIndex)(nil)
+
+func (c *countingColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([]ColdIndexEntry, error) {
+	c.itemsByGroupCalls.Add(1)
+	if c.onItemsByGroup != nil {
+		c.onItemsByGroup()
+	}
+	return c.ColdIndex.ItemsByGroup(groupID, maxValidEpoch, aborted)
+}
+
+// TestSim_CancelGroupOffCmuZeroPebbleIOUnderCommitLock proves that
+// applyCancelGroupLocked performs ZERO ColdIndex.ItemsByGroup Pebble scans
+// under Table.cmu (QueueCommit), deferring cold dirty-marking to
+// pendingColdOps (coldOpMarkGroupDirty) drained under coldGateMu once
+// persistedCommitLSN advances, while GetItem/ItemsByGroup immediately mask
+// canceled cold items via GroupTombstone and MaintainCold reclaims 100% of
+// canceled cold blocks across all affected pointers.
+func TestSim_CancelGroupOffCmuZeroPebbleIOUnderCommitLock(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC))
+	coldFS := sim.NewSimFS(sim.NewRand(7601))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 4096,
+		MaxStagingBytes:       256 << 10,
+	})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	defer func() { _ = cold.Close() }()
+
+	idxFS := vfs.NewMem()
+	cache := pebble.NewCache(4 << 20)
+	defer cache.Unref()
+	pebbleIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/sim-cancel-group-off-cmu-idx",
+		FS:            idxFS,
+		Cache:         cache,
+		MemTableBytes: 2 << 20,
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
+	defer func() { _ = pebbleIdx.Close() }()
+
+	countingIdx := &countingColdIndex{ColdIndex: pebbleIdx}
+
+	const vshard coldqueue.VShardID = 1
+	log := NewLocalLog()
+	log.AutoCommit = true
+	log.AutoPersist = true
+	tbl, err := NewTable(TableOptions{
+		VShard:    vshard,
+		Log:       log,
+		Clock:     clk,
+		Cold:      cold,
+		ColdIndex: countingIdx,
+		MaxKHot:   2,
+		MinKHot:   2,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	var cmuHeldDuringScan atomic.Bool
+	countingIdx.onItemsByGroup = func() {
+		// QueueColdGate (17) < QueueCommit (18) and QueueColdIndex (27) is not
+		// yet locked here, so TryLock cleanly proves t.cmu is NOT held.
+		if !tbl.cmu.TryLock() {
+			cmuHeldDuringScan.Store(true)
+			return
+		}
+		tbl.cmu.Unlock()
+	}
+
+	ptr1 := perfTestPtr(7, 1, 1, 10, 1)
+	ptr2 := perfTestPtr(7, 1, 1, 10, 2)
+	now := clk.NowMS()
+	gid := makeGroupIDWithTS(now, 42)
+
+	// Enqueue 6 items per pointer for the same group G with MaxKHot=2 so 4
+	// items per pointer (8 total across 2 pointers) spill to ColdFIFO.
+	const perPtr = 6
+	var allHashes []ItemKey
+	for pi, ptr := range []PointerKey{ptr1, ptr2} {
+		for i := range perPtr {
+			resp, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr,
+				GroupID: gid,
+				ItemID:  []byte(fmt.Sprintf("cg-p%d-%02d", pi+1, i)),
+				AtMS:    now + 100 + int64(i)*10,
+				Payload: []byte(fmt.Sprintf("payload-p%d-%02d", pi+1, i)),
+			})
+			if err != nil {
+				t.Fatalf("Enqueue ptr%d item %d: %v", pi+1, i, err)
+			}
+			allHashes = append(allHashes, resp.ItemIDHash)
+		}
+	}
+
+	if _, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN()); err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+	if st := tbl.Stats(); st.ColdItemCount != 8 {
+		t.Fatalf("expected ColdItemCount=8 across 2 pointers after spill+checkpoint, got %d", st.ColdItemCount)
+	}
+	if cs := cold.Stats(); cs.LiveItems != 8 {
+		t.Fatalf("expected cold LiveItems=8 after spill+checkpoint, got %d", cs.LiveItems)
+	}
+
+	// Disable AutoCommit/AutoPersist so CancelGroup applies via AdvanceCommit
+	// without advancing persistedCommitLSN yet (pendingColdOps stays queued).
+	log.AutoCommit = false
+	log.AutoPersist = false
+	countingIdx.itemsByGroupCalls.Store(0)
+
+	if err := tbl.CancelGroup(ctx, CancelGroupReq{GroupID: gid}); err != nil {
+		t.Fatalf("CancelGroup: %v", err)
+	}
+	cancelLSN := log.LastLSN()
+	tbl.AdvanceCommit(cancelLSN)
+
+	if st := tbl.Stats(); st.AppliedLSN != cancelLSN {
+		t.Fatalf("expected AppliedLSN=%d after AdvanceCommit, got %d", cancelLSN, st.AppliedLSN)
+	}
+	if got := countingIdx.itemsByGroupCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 ColdIndex.ItemsByGroup calls during CancelGroup Apply under t.cmu, got %d", got)
+	}
+	if !tbl.hasPendingColdOps.Load() {
+		t.Fatalf("expected coldOpMarkGroupDirty to remain queued in pendingColdOps before SetPersistedCommitLSN")
+	}
+
+	// Reads must immediately hide all items (both hot and cold) via GroupTombstone.
+	for i, h := range allHashes {
+		if _, err := tbl.GetItem(ctx, h); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetItem(item %d) after CancelGroup = %v, want ErrNotFound", i, err)
+		}
+	}
+	groupResp, err := tbl.ItemsByGroup(ctx, gid)
+	if err != nil {
+		t.Fatalf("ItemsByGroup after CancelGroup: %v", err)
+	}
+	if len(groupResp.Items) != 0 {
+		t.Fatalf("expected 0 live items from ItemsByGroup after CancelGroup, got %d", len(groupResp.Items))
+	}
+
+	// Advance persistedCommitLSN so coldOpMarkGroupDirty drains off t.cmu under coldGateMu.
+	callsBeforePersist := countingIdx.itemsByGroupCalls.Load()
+	tbl.SetPersistedCommitLSN(cancelLSN)
+
+	if got := countingIdx.itemsByGroupCalls.Load(); got != callsBeforePersist+1 {
+		t.Fatalf("expected coldOpMarkGroupDirty to invoke ColdIndex.ItemsByGroup once on persist: before=%d after=%d", callsBeforePersist, got)
+	}
+	if cmuHeldDuringScan.Load() {
+		t.Fatalf("ColdIndex.ItemsByGroup ran while Table.cmu (QueueCommit) was held")
+	}
+	if tbl.hasPendingColdOps.Load() {
+		t.Fatalf("expected pendingColdOps to be fully drained after SetPersistedCommitLSN")
+	}
+
+	isColdDirty := func(ptr PointerKey) bool {
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		_, ok := st.coldDirtyPtrs[ptr.PointerHash()]
+		st.mu.Unlock()
+		return ok
+	}
+	if !isColdDirty(ptr1) || !isColdDirty(ptr2) {
+		t.Fatalf("expected both pointers marked cold-dirty after coldOpMarkGroupDirty drain: ptr1=%v ptr2=%v",
+			isColdDirty(ptr1), isColdDirty(ptr2))
+	}
+
+	// MaintainCold must trim & reclaim 100% of the canceled cold blocks across both pointers.
+	for round := range 4 {
+		if _, err := tbl.MaintainCold(ctx, clk.NowMS(), 0, 0); err != nil {
+			t.Fatalf("MaintainCold round %d: %v", round, err)
+		}
+		if cold.Stats().LiveItems == 0 && tbl.Stats().ColdItemCount == 0 {
+			break
+		}
+	}
+	if got := cold.Stats().LiveItems; got != 0 {
+		t.Fatalf("expected cold.Stats().LiveItems == 0 after MaintainCold, got %d", got)
+	}
+	if got := tbl.Stats().ColdItemCount; got != 0 {
+		t.Fatalf("expected tbl.Stats().ColdItemCount == 0 after MaintainCold, got %d", got)
+	}
+}
