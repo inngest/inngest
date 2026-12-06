@@ -53,14 +53,8 @@ const (
 	DefaultSlowFollowerFloorBytesPerSec uint64 = 64 << 20
 
 	defaultAckTimeout = 100 * time.Millisecond
-	// DefaultSlowFollowerThresholdUS is the default slow-follower P99 ack
-	// latency threshold (50 ms) for Run/Idem shards.
-	DefaultSlowFollowerThresholdUS uint64 = 50_000
-	// DefaultSlowFollowerDuration is the default sustained duration (5s) before
-	// a Run/Idem follower exceeding DefaultSlowFollowerThresholdUS is treated
-	// as slow.
-	DefaultSlowFollowerDuration = 5 * time.Second
-
+	// Slow-follower / slow-primary / anti-flap latency-SLA defaults are
+	// colocated in controller.go (DefaultSlowFollowerThresholdUS et al.).
 	defaultSlowFollowerThreshold = DefaultSlowFollowerThresholdUS
 	defaultSlowFollowerDuration  = DefaultSlowFollowerDuration
 	defaultCatchupReadyLag       = uint64(64)

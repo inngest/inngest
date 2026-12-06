@@ -12,7 +12,73 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
-const wipedPrimaryLogInterval = 30 * time.Second
+const (
+	wipedPrimaryLogInterval = 30 * time.Second
+
+	// -------------------------------------------------------------------------
+	// Replication & controller latency-SLA defaults (Run/Idem and PebbleKV)
+	//
+	// All slow-follower, slow-primary, transfer-target, and anti-flap latency
+	// thresholds are colocated here and derived from each shard class's base
+	// slow-follower threshold so tuning the base SLA never leaves companion
+	// controller thresholds out of sync (e.g. locking primaries on hot nodes
+	// under legitimate load).
+	// -------------------------------------------------------------------------
+
+	// DefaultSlowFollowerThresholdUS is the sustained P99 replication-ack
+	// latency threshold (50 ms) for Run/Idem shards (after payload wire-time
+	// normalization). Sized above shared-WAL NVMe group-commit tails and
+	// concurrent multi-MiB step writes so bursty load does not falsely shrink
+	// ISR, while genuinely stalled disks or degraded links (hundreds of ms+)
+	// are still evicted.
+	DefaultSlowFollowerThresholdUS uint64 = 50_000
+	// DefaultSlowFollowerDuration is the sustained duration (5 s) a Run/Idem
+	// follower must exceed DefaultSlowFollowerThresholdUS before ISR shrink,
+	// riding out brief GC pauses, Pebble compactions, and write bursts.
+	DefaultSlowFollowerDuration = 5 * time.Second
+	// DefaultSlowPrimaryThresholdUS is the sustained LocalApplyP99US /
+	// DiskReadP99US ceiling (50 ms) above which a Run/Idem primary is treated
+	// as slow and transferred to a healthier follower. Derived from
+	// DefaultSlowFollowerThresholdUS because primaries share the same node WAL
+	// and NVMe fsync envelope as followers.
+	DefaultSlowPrimaryThresholdUS uint64 = DefaultSlowFollowerThresholdUS
+	// DefaultSlowPrimaryDuration is the sustained duration (5 s) before a slow
+	// Run/Idem primary triggers failover, matching DefaultSlowFollowerDuration.
+	DefaultSlowPrimaryDuration = DefaultSlowFollowerDuration
+	// DefaultSlowPrimaryHealthyFollowerUS is the maximum LocalApplyP99US /
+	// DiskReadP99US (25 ms) required for a Run/Idem follower to accept primary
+	// ownership during failover or voluntary primary rebalancing. Set to 50% of
+	// DefaultSlowFollowerThresholdUS for hysteresis (mirroring KV) so transfer
+	// targets have clear headroom below the slow threshold without rejecting
+	// healthy loaded followers under saturation.
+	DefaultSlowPrimaryHealthyFollowerUS uint64 = DefaultSlowFollowerThresholdUS / 2
+	// DefaultAntiFlapHealthyLatencyUS is the maximum LocalApplyP99US (25 ms)
+	// required by CanExpandInSync after an anti-flap cooldown before re-adding
+	// a previously shrunk Run/Idem follower to ISR. Set to 50% of
+	// DefaultSlowFollowerThresholdUS for recovery hysteresis without blocking
+	// rejoin under normal high-throughput NVMe latency.
+	DefaultAntiFlapHealthyLatencyUS uint64 = DefaultSlowFollowerThresholdUS / 2
+
+	// DefaultKVSlowFollowerThresholdUS is the sustained P99 replication-ack
+	// latency threshold (500 ms) for PebbleKV shards. Set 10x higher than
+	// Run/Idem because KV values can be up to 8 MiB and share the node WAL and
+	// Pebble L0 compaction budget.
+	DefaultKVSlowFollowerThresholdUS uint64 = 500_000
+	// DefaultKVSlowFollowerDuration is the sustained duration (10 s) before a
+	// KV follower exceeding DefaultKVSlowFollowerThresholdUS is shrunk out of
+	// ISR (2x Run/Idem to absorb multi-second Pebble compactions and bulk bursts).
+	DefaultKVSlowFollowerDuration = 10 * time.Second
+	// DefaultKVSlowPrimaryThresholdUS is the slow-primary failover threshold
+	// (500 ms) for KV shards, matching DefaultKVSlowFollowerThresholdUS.
+	DefaultKVSlowPrimaryThresholdUS uint64 = DefaultKVSlowFollowerThresholdUS
+	// DefaultKVSlowPrimaryHealthyFollowerUS is the healthy transfer-target
+	// latency ceiling (250 ms, 50% hysteresis) for KV primary failover and
+	// voluntary rebalancing.
+	DefaultKVSlowPrimaryHealthyFollowerUS uint64 = DefaultKVSlowFollowerThresholdUS / 2
+	// DefaultKVAntiFlapHealthyLatencyUS is the healthy recovery ceiling
+	// (250 ms, 50% hysteresis) before re-expanding a shrunk KV follower into ISR.
+	DefaultKVAntiFlapHealthyLatencyUS uint64 = DefaultKVSlowFollowerThresholdUS / 2
+)
 
 type leaseBookProvider interface {
 	LeaseBook() *CoordinatorLeaseBook
@@ -84,13 +150,13 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 		cfg.ReplaceAfter = 5 * time.Minute
 	}
 	if cfg.SlowPrimaryThresholdUS == 0 {
-		cfg.SlowPrimaryThresholdUS = 8000
+		cfg.SlowPrimaryThresholdUS = DefaultSlowPrimaryThresholdUS
 	}
 	if cfg.SlowPrimaryDuration <= 0 {
-		cfg.SlowPrimaryDuration = 5 * time.Second
+		cfg.SlowPrimaryDuration = DefaultSlowPrimaryDuration
 	}
 	if cfg.SlowPrimaryHealthyFollowerUS == 0 {
-		cfg.SlowPrimaryHealthyFollowerUS = 2000
+		cfg.SlowPrimaryHealthyFollowerUS = DefaultSlowPrimaryHealthyFollowerUS
 	}
 	if cfg.SlowFollowerThresholdUS == 0 {
 		cfg.SlowFollowerThresholdUS = DefaultSlowFollowerThresholdUS
@@ -99,10 +165,10 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 		cfg.SlowFollowerDuration = DefaultSlowFollowerDuration
 	}
 	if cfg.KVSlowPrimaryThresholdUS == 0 {
-		cfg.KVSlowPrimaryThresholdUS = DefaultKVSlowFollowerThresholdUS
+		cfg.KVSlowPrimaryThresholdUS = DefaultKVSlowPrimaryThresholdUS
 	}
 	if cfg.KVSlowPrimaryHealthyFollowerUS == 0 {
-		cfg.KVSlowPrimaryHealthyFollowerUS = DefaultKVSlowFollowerThresholdUS / 2
+		cfg.KVSlowPrimaryHealthyFollowerUS = DefaultKVSlowPrimaryHealthyFollowerUS
 	}
 	if cfg.KVSlowFollowerThresholdUS == 0 {
 		cfg.KVSlowFollowerThresholdUS = DefaultKVSlowFollowerThresholdUS
@@ -114,10 +180,10 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 		cfg.AntiFlapCooldown = 30 * time.Second
 	}
 	if cfg.AntiFlapHealthyLatencyUS == 0 {
-		cfg.AntiFlapHealthyLatencyUS = 3000
+		cfg.AntiFlapHealthyLatencyUS = DefaultAntiFlapHealthyLatencyUS
 	}
 	if cfg.KVAntiFlapHealthyLatencyUS == 0 {
-		cfg.KVAntiFlapHealthyLatencyUS = DefaultKVSlowFollowerThresholdUS / 2
+		cfg.KVAntiFlapHealthyLatencyUS = DefaultKVAntiFlapHealthyLatencyUS
 	}
 	if cfg.AntiFlapWindow <= 0 {
 		cfg.AntiFlapWindow = 10 * time.Minute

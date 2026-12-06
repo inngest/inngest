@@ -640,25 +640,25 @@ func TestAntiFlapQuarantineMarksNodeDegraded(t *testing.T) {
 	// Immediately after shrink, cooldown blocks expansion.
 	require.False(t, ctrl.CanExpandInSync(flappyNode, s.ShardID, clk.MonoNow()))
 
-	// Advance past cooldown (35s), but report unhealthy apply latency (4ms >= 3ms): still blocked!
+	// Advance past cooldown (35s), but report unhealthy apply latency (>= DefaultAntiFlapHealthyLatencyUS): still blocked!
 	clk.Advance(35 * time.Second)
 	reportPrimary()
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: flappyNode,
 		BootID: flappyBoot,
 		Shards: map[uint32]cluster.ShardReport{
-			s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: 4000},
+			s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: cluster.DefaultAntiFlapHealthyLatencyUS + 1000},
 		},
 	})
 	require.NoError(t, err)
 	require.False(t, ctrl.CanExpandInSync(flappyNode, s.ShardID, clk.MonoNow()))
 
-	// Report healthy apply latency (1ms < 3ms): expansion allowed!
+	// Report healthy apply latency (< DefaultAntiFlapHealthyLatencyUS): expansion allowed!
 	_, err = coord.Report(ctx, cluster.NodeReport{
 		NodeID: flappyNode,
 		BootID: flappyBoot,
 		Shards: map[uint32]cluster.ShardReport{
-			s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: 1000},
+			s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: cluster.DefaultAntiFlapHealthyLatencyUS / 2},
 		},
 	})
 	require.NoError(t, err)
@@ -2437,7 +2437,7 @@ func TestControllerStepBoundsStalledTransferSoPlanElectRuns(t *testing.T) {
 				}
 				lat := uint64(500)
 				if n.ID == "n1" && n1Slow && sh.Primary == "n1" {
-					lat = 50_000 // > SlowPrimaryThresholdUS (10ms)
+					lat = cluster.DefaultSlowPrimaryThresholdUS + 10_000 // > DefaultSlowPrimaryThresholdUS
 				}
 				shards[sid] = cluster.ShardReport{
 					ShardID:         sid,

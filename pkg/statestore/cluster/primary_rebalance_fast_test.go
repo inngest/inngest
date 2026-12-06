@@ -305,8 +305,8 @@ func TestPrimaryRebalanceUnrelatedShardWobbleDoesNotStarveHealthyShards(t *testi
 				}
 				applyUS := uint64(400)
 				if sid == slowSID && sh.Primary == n.ID && step%3 != 0 {
-					// Above 8000us SlowPrimaryThresholdUS -> arms slowPrimarySince.
-					applyUS = 15000
+					// Above DefaultSlowPrimaryThresholdUS -> arms slowPrimarySince.
+					applyUS = cluster.DefaultSlowPrimaryThresholdUS + 10_000
 				}
 				sr[sid] = cluster.ShardReport{
 					ShardID:         sid,

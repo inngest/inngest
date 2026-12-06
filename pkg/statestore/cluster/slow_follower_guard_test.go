@@ -64,10 +64,17 @@ func TestSlowFollowerDefaultThresholdsAndDuration(t *testing.T) {
 	ctrlCfg := ControllerConfig{}.withDefaults()
 	require.Equal(t, uint64(50_000), ctrlCfg.SlowFollowerThresholdUS)
 	require.Equal(t, 5*time.Second, ctrlCfg.SlowFollowerDuration)
+	require.Equal(t, DefaultSlowFollowerThresholdUS, ctrlCfg.SlowPrimaryThresholdUS)
+	require.Equal(t, DefaultSlowFollowerDuration, ctrlCfg.SlowPrimaryDuration)
+	require.Equal(t, DefaultSlowFollowerThresholdUS/2, ctrlCfg.SlowPrimaryHealthyFollowerUS)
+	require.Equal(t, DefaultSlowFollowerThresholdUS/2, ctrlCfg.AntiFlapHealthyLatencyUS)
 
-	// KV shard defaults remain intact (500ms / 10s).
+	// KV shard defaults remain intact (500ms / 10s, with 250ms 50% hysteresis).
 	require.Equal(t, uint64(500_000), ctrlCfg.KVSlowFollowerThresholdUS)
 	require.Equal(t, 10*time.Second, ctrlCfg.KVSlowFollowerDuration)
+	require.Equal(t, DefaultKVSlowFollowerThresholdUS, ctrlCfg.KVSlowPrimaryThresholdUS)
+	require.Equal(t, DefaultKVSlowFollowerThresholdUS/2, ctrlCfg.KVSlowPrimaryHealthyFollowerUS)
+	require.Equal(t, DefaultKVSlowFollowerThresholdUS/2, ctrlCfg.KVAntiFlapHealthyLatencyUS)
 
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
@@ -718,4 +725,171 @@ func TestWipedSoleISRPrimaryAlertAndNoStaleFailoverRunAndIdem(t *testing.T) {
 			require.Equal(t, uint64(1), afterSh.Term)
 		})
 	}
+}
+
+func TestRunIdemPrimaryRebalanceUnderLoadedLatency(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	nodes := []NodeRow{
+		{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+	tbl, err := coord.Propose(ctx, Command{
+		Type:          CmdInit,
+		Nodes:         nodes,
+		RF:            3,
+		NumRunShards:  6,
+		NumIdemShards: 6,
+	})
+	require.NoError(t, err)
+
+	// Skew all Run and Idem primaries onto n1 so n2/n3 have 0 primaries.
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+	for _, sid := range append(slices.Clone(tbl.RunShardIDs), tbl.IdemShardIDs...) {
+		sh, ok := coord.Table().Shard(sid)
+		require.True(t, ok)
+		_, err = coord.Propose(ctx, Command{
+			Type:           CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+		sh, _ = coord.Table().Shard(sid)
+		if sh.Primary != "n1" {
+			_, err = coord.Propose(ctx, Command{
+				Type:            CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          "n1",
+				CandidateBootID: bootByID["n1"],
+			})
+			require.NoError(t, err)
+			sh, _ = coord.Table().Shard(sid)
+			_, err = coord.Propose(ctx, Command{
+				Type:           CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	var transfers int
+	ctrl := NewController(coord, ControllerConfig{
+		Clock: clk,
+		TransferPrimaryFunc: func(ctx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			sh, ok := coord.Table().Shard(shardID)
+			require.True(t, ok)
+			require.Equal(t, fromNodeID, sh.Primary)
+			require.Equal(t, expectedTerm, sh.Term)
+			_, pErr := coord.Propose(ctx, Command{
+				Type:            CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: bootByID[toNodeID],
+			})
+			if pErr != nil {
+				return pErr
+			}
+			newSh, _ := coord.Table().Shard(shardID)
+			_, pErr = coord.Propose(ctx, Command{
+				Type:           CmdConfirmTermBarrier,
+				ShardID:        shardID,
+				ExpectedEpoch:  newSh.Epoch,
+				ExpectedTerm:   newSh.Term,
+				NodeID:         newSh.Primary,
+				ProposerNodeID: newSh.Primary,
+				ProposerBootID: newSh.PrimaryBootID,
+				Term:           newSh.Term,
+			})
+			if pErr == nil {
+				transfers++
+			}
+			return pErr
+		},
+	})
+
+	reportAll := func(applyUS uint64) {
+		cur := coord.Table()
+		for _, n := range nodes {
+			sr := make(map[uint32]ShardReport, len(cur.Shards))
+			for sid, sh := range cur.Shards {
+				role := "follower"
+				open := false
+				if sh.Primary == n.ID {
+					role = "primary"
+					open = true
+				}
+				sr[sid] = ShardReport{
+					ShardID:         sid,
+					Term:            sh.Term,
+					LastTerm:        sh.Term,
+					Role:            role,
+					Open:            open,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: applyUS,
+					DiskReadP99US:   applyUS,
+				}
+			}
+			_, rErr := coord.Report(ctx, NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			require.NoError(t, rErr)
+		}
+	}
+
+	// First confirm that genuinely slow followers (>= DefaultSlowPrimaryHealthyFollowerUS)
+	// are NOT chosen as rebalance targets.
+	for range 20 {
+		clk.Advance(time.Second)
+		reportAll(DefaultSlowPrimaryHealthyFollowerUS + 5_000)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+	require.Zero(t, transfers, "followers at >= DefaultSlowPrimaryHealthyFollowerUS must not receive voluntary primary transfers")
+
+	// Under realistic loaded NVMe apply latency (10ms — well above the old stale 2ms
+	// cap, well below DefaultSlowPrimaryHealthyFollowerUS = 25ms), both Run and Idem
+	// primaries must rebalance cleanly to 2/2/2 across n1/n2/n3.
+	for range 60 {
+		clk.Advance(time.Second)
+		reportAll(10_000)
+		require.NoError(t, ctrl.Step(ctx))
+	}
+
+	finalTbl := coord.Table()
+	runCounts := map[string]int{}
+	for _, sid := range finalTbl.RunShardIDs {
+		sh, _ := finalTbl.Shard(sid)
+		runCounts[sh.Primary]++
+	}
+	idemCounts := map[string]int{}
+	for _, sid := range finalTbl.IdemShardIDs {
+		sh, _ := finalTbl.Shard(sid)
+		idemCounts[sh.Primary]++
+	}
+	require.Equal(t, map[string]int{"n1": 2, "n2": 2, "n3": 2}, runCounts)
+	require.Equal(t, map[string]int{"n1": 2, "n2": 2, "n3": 2}, idemCounts)
 }
