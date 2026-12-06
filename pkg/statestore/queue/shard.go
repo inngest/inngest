@@ -588,15 +588,61 @@ func (s *Shard) Finish(ctx context.Context, st Staged) error {
 	if s.commitTracking.Load() {
 		return s.waitCommittedWithGen(ctx, st.LSN, true, st.Seq)
 	}
+
+	sim.BuggifyYield("queue.finish.before_commit")
+
+	// Serialize the fence/stageGen check and WAL/shard commit watermark raise
+	// against Fence() and TruncateWAL() (which acquire stageMu.Lock()). Because
+	// no Table locks are taken under stageMu, concurrent writers do not contend
+	// and lockrank order (QueueCommit < QueueStage) is preserved.
+	s.stageMu.RLock()
+	if s.closed.Load() {
+		s.stageMu.RUnlock()
+		return ErrClosed
+	}
+	if s.fenced.Load() || s.stageGen.Load() != st.Seq {
+		s.stageMu.RUnlock()
+		return ErrFenced
+	}
+	if s.needsCatchup.Load() || s.installing.Load() {
+		s.stageMu.RUnlock()
+		return coldqueue.ErrNeedsCatchup
+	}
+	var persistedLSN uint64
 	if s.autoPersist.Load() {
-		// raise the table's persisted commit limit before applying the record
-		// so concurrent writes cannot starve checkpoints.  PersistCommit skips
-		// the wal.ckpt write when the WAL batch already holds the watermark.
-		if err := s.PersistCommit(st.LSN); err != nil {
-			return err
+		// Raise the WAL's durable commit watermark before promoting DRAM so
+		// concurrent writes cannot starve checkpoints or race with TruncateWAL.
+		// PersistCommittedLSN skips wal.ckpt I/O when the WAL batch already
+		// carried the watermark.
+		if s.wal != nil {
+			if err := s.wal.PersistCommittedLSN(s.shardID, st.LSN); err != nil {
+				s.stageMu.RUnlock()
+				return err
+			}
+			persistedLSN = s.wal.PersistedCommittedLSN(s.shardID)
+		} else {
+			persistedLSN = st.LSN
 		}
 	}
-	s.AdvanceCommit(st.LSN)
+	for {
+		cur := s.committedLSN.Load()
+		if st.LSN <= cur || s.committedLSN.CompareAndSwap(cur, st.LSN) {
+			break
+		}
+	}
+	if s.wal != nil {
+		s.wal.RecordCommittedLSN(s.shardID, st.LSN)
+	}
+	tbl := s.table.Load()
+	s.stageMu.RUnlock()
+
+	if tbl != nil {
+		if persistedLSN > 0 {
+			tbl.SetPersistedCommitLSN(persistedLSN)
+		}
+		tbl.AdvanceCommit(st.LSN)
+	}
+	s.broadcastCommitWaiters()
 	return nil
 }
 
@@ -1227,11 +1273,13 @@ func (s *Shard) WipeForInstall() error {
 			return err
 		}
 	}
-	if tbl := s.table.Load(); tbl != nil {
-		if err := tbl.restoreFromCheckpointUnlocked(coldqueue.CheckpointData{}); err != nil {
-			s.installing.Store(false)
-			return err
-		}
+	newTbl, err := s.newTable()
+	if err != nil {
+		s.installing.Store(false)
+		return err
+	}
+	if oldTbl := s.table.Swap(newTbl); oldTbl != nil {
+		_ = oldTbl.Close()
 	}
 	s.committedLSN.Store(0)
 	s.lastCheckpointLSN.Store(0)

@@ -2105,3 +2105,120 @@ func TestShardReset_ConcurrentOtherShardFlushNeverUndoesReset(t *testing.T) {
 		}
 	})
 }
+
+func TestAppendShardTruncate_RejectsPendingAndInFlightAutoCommit(t *testing.T) {
+	t.Run("pending_auto_commit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const delay = 10 * time.Millisecond
+			fs := newCkptFaultFS(8901)
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithWALDelay(delay))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+
+			rec := wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("r1")}
+			if _, err := w.AppendSync(rec); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.PersistCommittedLSN(1, 1); err != nil {
+				t.Fatal(err)
+			}
+			st1, ok := w.ShardState(1)
+			if !ok || st1.DurableLSN != 1 {
+				t.Fatalf("ShardState(1) = (%+v, %v), want DurableLSN=1", st1, ok)
+			}
+
+			// Stage LSN 2 via AppendStagedAutoCommit without flushing yet.
+			rec.Payload = []byte("r2")
+			sa, err := w.AppendStagedAutoCommit(rec, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doneCh := make(chan error, 1)
+			go func() { doneCh <- w.WaitDurable(sa) }()
+			synctest.Wait()
+
+			// Truncating back to 1 while LSN 2 is pending auto-commit must be rejected.
+			if err := w.AppendShardTruncate(1, 1, 1, st1.PrefixHash); !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+				t.Fatalf("AppendShardTruncate(1) with pending auto-commit LSN 2: err = %v, want ErrTruncateBelowCommitted", err)
+			}
+
+			clk.Advance(delay)
+			if err := <-doneCh; err != nil {
+				t.Fatalf("WaitDurable(2): %v", err)
+			}
+			if w.ShardDurableLSN(1) != 2 || w.PersistedCommittedLSN(1) != 2 {
+				t.Fatalf("after flush: durable=%d persisted=%d, want 2/2", w.ShardDurableLSN(1), w.PersistedCommittedLSN(1))
+			}
+		})
+	})
+
+	t.Run("in_flight_auto_commit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fs := newCkptFaultFS(8902)
+			clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+			w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+
+			rec := wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("r1")}
+			if _, err := w.AppendSync(rec); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.PersistCommittedLSN(1, 1); err != nil {
+				t.Fatal(err)
+			}
+			st1, ok := w.ShardState(1)
+			if !ok || st1.DurableLSN != 1 {
+				t.Fatalf("ShardState(1) = (%+v, %v), want DurableLSN=1", st1, ok)
+			}
+
+			// Pause leadFlushLocked inside Fdatasync after pendingAutoCommits has been
+			// drained into the in-flight batch's dirtyCommits, before committed is updated.
+			fs.mu.Lock()
+			fs.blockFdatasync = "wal-*"
+			fs.inFdatasync = make(chan struct{})
+			fs.releaseFdatasync = make(chan struct{})
+			fs.blockedOnce = false
+			fs.mu.Unlock()
+
+			rec.Payload = []byte("r2")
+			sa, err := w.AppendStagedAutoCommit(rec, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitErr := make(chan error, 1)
+			go func() { waitErr <- w.WaitDurable(sa) }()
+
+			<-fs.inFdatasync
+
+			// Start AppendShardTruncate(1) while the auto-commit batch is in flight.
+			// synctest.Wait confirms it is durably parked in w.leaderCond.Wait()
+			// rather than returning early or running after Fdatasync.
+			truncErr := make(chan error, 1)
+			go func() { truncErr <- w.AppendShardTruncate(1, 1, 1, st1.PrefixHash) }()
+			synctest.Wait()
+			select {
+			case err := <-truncErr:
+				t.Fatalf("AppendShardTruncate returned before in-flight flush completed: %v", err)
+			default:
+			}
+
+			close(fs.releaseFdatasync)
+
+			if err := <-waitErr; err != nil {
+				t.Fatalf("WaitDurable(2): %v", err)
+			}
+			if err := <-truncErr; !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+				t.Fatalf("AppendShardTruncate(1) during in-flight auto-commit: err = %v, want ErrTruncateBelowCommitted", err)
+			}
+			if w.ShardDurableLSN(1) != 2 || w.PersistedCommittedLSN(1) != 2 {
+				t.Fatalf("post-race state: durable=%d persisted=%d, want 2/2", w.ShardDurableLSN(1), w.PersistedCommittedLSN(1))
+			}
+		})
+	})
+}

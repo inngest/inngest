@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/statestore/sim"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
 
@@ -1068,4 +1072,257 @@ func TestQueueColdRefillForwardProgressAndArenaFullStop(t *testing.T) {
 			t.Fatalf("non-zero state at quiescence: stats=%+v", tbl.Stats())
 		}
 	})
+}
+
+func TestQueueShardFinishRaceWithFenceAndTruncateWAL(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name               string
+		autoPersist        bool
+		autoPersistInWAL   bool
+		expectTruncateFail bool
+	}{
+		{
+			name:               "auto_persist",
+			autoPersist:        true,
+			autoPersistInWAL:   false,
+			expectTruncateFail: false,
+		},
+		{
+			name:               "auto_commit_no_persist",
+			autoPersist:        false,
+			autoPersistInWAL:   false,
+			expectTruncateFail: false,
+		},
+		{
+			name:               "auto_persist_in_wal",
+			autoPersist:        true,
+			autoPersistInWAL:   true,
+			expectTruncateFail: true,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, clk, _, _, _, sh := openTestShardEnv(t, uint64(910+i), false, func(o *ShardOptions) {
+				o.AutoPersist = tc.autoPersist
+				o.AutoPersistInWAL = tc.autoPersistInWAL
+			})
+			tbl := sh.Table()
+			ptr := makePtr(9, 1, uint64(910+i))
+			now := clk.NowMS()
+			gid := makeGroupIDWithTS(now, 1)
+
+			r1, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte("item-1"), GroupID: gid, AtMS: now, Payload: []byte("v1"),
+			})
+			if err != nil {
+				t.Fatalf("Enqueue item-1: %v", err)
+			}
+			if !tc.autoPersist {
+				if err := sh.PersistCommit(r1.LSN); err != nil {
+					t.Fatalf("PersistCommit(r1): %v", err)
+				}
+			}
+
+			// Interleave Fence() + TruncateWAL(r1.LSN) right after WaitDurable and
+			// the unlocked fence check in Shard.Finish, before Finish takes stageMu.RLock.
+			var hooked atomic.Bool
+			var truncErr error
+			sim.SetPointHook(func(point string) {
+				if point == "queue.finish.before_commit" && hooked.CompareAndSwap(false, true) {
+					sh.Fence()
+					truncErr = sh.TruncateWAL(r1.LSN)
+				}
+			})
+			defer sim.SetPointHook(nil)
+
+			_, enqErr := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte("item-2"), GroupID: gid, AtMS: now, Payload: []byte("v2"),
+			})
+			if !hooked.Load() {
+				t.Fatal("expected queue.finish.before_commit hook to fire")
+			}
+			if !errors.Is(enqErr, ErrFenced) {
+				t.Fatalf("Enqueue item-2 after Fence+TruncateWAL: err = %v, want ErrFenced (must not acknowledge truncated/fenced write)", enqErr)
+			}
+
+			if tc.expectTruncateFail {
+				if !errors.Is(truncErr, wal.ErrTruncateBelowCommitted) {
+					t.Fatalf("TruncateWAL(%d) with piggybacked auto-commit: err = %v, want ErrTruncateBelowCommitted", r1.LSN, truncErr)
+				}
+				if sh.PersistedCommittedLSN() < r1.LSN+1 || sh.DurableLSN() < r1.LSN+1 {
+					t.Fatalf("expected item-2 to remain durable & committed in WAL: persisted=%d durable=%d", sh.PersistedCommittedLSN(), sh.DurableLSN())
+				}
+			} else {
+				if truncErr != nil {
+					t.Fatalf("TruncateWAL(%d): %v", r1.LSN, truncErr)
+				}
+				if got := sh.CommittedLSN(); got != r1.LSN {
+					t.Fatalf("CommittedLSN = %d, want %d (must not advance past truncated LSN)", got, r1.LSN)
+				}
+				if got := tbl.appliedLSN.Load(); got != r1.LSN {
+					t.Fatalf("Table.appliedLSN = %d, want %d", got, r1.LSN)
+				}
+				if got := tbl.committed.Load(); got != r1.LSN {
+					t.Fatalf("Table.committed = %d, want %d", got, r1.LSN)
+				}
+				if got := sh.DurableLSN(); got != r1.LSN {
+					t.Fatalf("DurableLSN = %d, want %d", got, r1.LSN)
+				}
+				if _, err := tbl.GetItem(ctx, HashItemID([]byte("item-2"))); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("truncated item-2 GetItem err = %v, want ErrNotFound", err)
+				}
+			}
+		})
+	}
+
+	// Reverse interleaving: Finish acquires stageMu.RLock() first and pauses in
+	// wal.ckpt Fdatasync inside PersistCommittedLSN; Fence()+TruncateWAL() must
+	// block on stageMu.Lock() until Finish commits and then fail with
+	// wal.ErrTruncateBelowCommitted.
+	t.Run("finish_holds_stageMu_during_persist_commit", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+		baseWALFS := sim.NewSimFS(sim.NewRand(919*17 + 1))
+		walFS := &ckptSyncGateFS{SimFS: baseWALFS}
+		coldFS := sim.NewSimFS(sim.NewRand(919*31 + 2))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		defer w.Close()
+
+		cold, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+		if err != nil {
+			t.Fatalf("coldqueue.Open: %v", err)
+		}
+		defer cold.Close()
+
+		sh, err := OpenShard(ctx, ShardOptions{
+			ShardID:     919,
+			VShard:      1,
+			WAL:         w,
+			Cold:        cold,
+			Clock:       clk,
+			AutoPersist: true,
+		})
+		if err != nil {
+			t.Fatalf("OpenShard: %v", err)
+		}
+		defer sh.Close()
+
+		tbl := sh.Table()
+		ptr := makePtr(9, 1, 919)
+		now := clk.NowMS()
+		gid := makeGroupIDWithTS(now, 1)
+
+		r1, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: ptr, ItemID: []byte("item-1"), GroupID: gid, AtMS: now, Payload: []byte("v1"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue item-1: %v", err)
+		}
+
+		inSync := make(chan struct{})
+		releaseSync := make(chan struct{})
+		walFS.arm(inSync, releaseSync)
+
+		enqErrCh := make(chan error, 1)
+		go func() {
+			_, err := tbl.Enqueue(ctx, EnqueueReq{
+				Pointer: ptr, ItemID: []byte("item-2"), GroupID: gid, AtMS: now, Payload: []byte("v2"),
+			})
+			enqErrCh <- err
+		}()
+
+		// Wait until Finish is inside stageMu.RLock() -> PersistCommittedLSN -> wal.ckpt.tmp Fdatasync.
+		<-inSync
+
+		fenceDoneCh := make(chan struct{})
+		truncErrCh := make(chan error, 1)
+		go func() {
+			sh.Fence()
+			close(fenceDoneCh)
+			truncErrCh <- sh.TruncateWAL(r1.LSN)
+		}()
+
+		// Wait until Fence() has marked the shard fenced (and reached stageMu.Lock()).
+		for !sh.IsFenced() {
+			runtime.Gosched()
+		}
+		select {
+		case <-fenceDoneCh:
+			t.Fatal("Fence() returned while Finish still held stageMu.RLock()")
+		case <-time.After(10 * time.Millisecond):
+		}
+
+		close(releaseSync)
+
+		if err := <-enqErrCh; err != nil {
+			t.Fatalf("Enqueue item-2: %v", err)
+		}
+		if err := <-truncErrCh; !errors.Is(err, wal.ErrTruncateBelowCommitted) {
+			t.Fatalf("TruncateWAL(%d) after Finish committed: err = %v, want ErrTruncateBelowCommitted", r1.LSN, err)
+		}
+		if got := sh.CommittedLSN(); got != r1.LSN+1 {
+			t.Fatalf("CommittedLSN = %d, want %d", got, r1.LSN+1)
+		}
+		if got := sh.PersistedCommittedLSN(); got != r1.LSN+1 {
+			t.Fatalf("PersistedCommittedLSN = %d, want %d", got, r1.LSN+1)
+		}
+		if _, err := tbl.GetItem(ctx, HashItemID([]byte("item-2"))); err != nil {
+			t.Fatalf("committed item-2 missing: %v", err)
+		}
+	})
+}
+
+type ckptSyncGateFS struct {
+	*sim.SimFS
+	mu      sync.Mutex
+	armed   bool
+	inSync  chan struct{}
+	release chan struct{}
+}
+
+func (f *ckptSyncGateFS) arm(inSync, release chan struct{}) {
+	f.mu.Lock()
+	f.armed = true
+	f.inSync = inSync
+	f.release = release
+	f.mu.Unlock()
+}
+
+func (f *ckptSyncGateFS) Open(name string) (sys.File, error) {
+	inner, err := f.SimFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(name, "wal.ckpt") {
+		return inner, nil
+	}
+	return &ckptSyncGateFile{File: inner, fs: f}, nil
+}
+
+type ckptSyncGateFile struct {
+	sys.File
+	fs *ckptSyncGateFS
+}
+
+func (cf *ckptSyncGateFile) Fdatasync() error {
+	cf.fs.mu.Lock()
+	shouldBlock := cf.fs.armed
+	inSync := cf.fs.inSync
+	release := cf.fs.release
+	if shouldBlock {
+		cf.fs.armed = false
+	}
+	cf.fs.mu.Unlock()
+	if shouldBlock {
+		close(inSync)
+		<-release
+	}
+	return cf.File.Fdatasync()
 }

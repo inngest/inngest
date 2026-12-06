@@ -1519,14 +1519,14 @@ func (w *WAL) appendStaged(rec Record, forceSync, autoCommit bool) (StagedAppend
 		}
 	}
 
-	sa, err := w.appendStagedWithPrecomputed(&rec, forceSync, autoCommit, clonedPayload, pooledBuf, payloadHash, hasPrecomputed)
+	sa, err := w.appendStagedWithPrecomputed(&rec, forceSync, autoCommit, false, clonedPayload, pooledBuf, payloadHash, hasPrecomputed)
 	if err != nil && pooledBuf != nil {
 		putWALBuf(pooledBuf)
 	}
 	return sa, err
 }
 
-func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit bool, clonedPayload []byte, pooledBuf *[]byte, payloadHash uint64, hasPrecomputed bool) (StagedAppend, error) {
+func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit, checkTruncateCommit bool, clonedPayload []byte, pooledBuf *[]byte, payloadHash uint64, hasPrecomputed bool) (StagedAppend, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -1545,15 +1545,36 @@ func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit boo
 		return StagedAppend{}, fmt.Errorf("%w: batch raw size %d exceeds maximum %d", ErrInvalidRecord, sz, maxDecodableBatchRawBytes)
 	}
 
-	for len(w.pending) > 0 && w.pendingBytes+sz > maxDecodableBatchRawBytes {
-		if err := w.waitOrLeadFlushLocked(w.stagedSeq); err != nil {
-			return StagedAppend{}, err
+	for {
+		if len(w.pending) > 0 && w.pendingBytes+sz > maxDecodableBatchRawBytes {
+			if err := w.waitOrLeadFlushLocked(w.stagedSeq); err != nil {
+				return StagedAppend{}, err
+			}
+		} else if checkTruncateCommit && w.flushing {
+			// Wait for any in-flight flush so auto-commit watermarks in that
+			// batch are published before we check the commit floor and stage
+			// RecShardTruncate atomically under w.mu.
+			w.leaderCond.Wait()
+		} else {
+			break
 		}
 		if w.closed || w.closing {
 			return StagedAppend{}, ErrWALClosed
 		}
 		if w.halted {
 			return StagedAppend{}, w.haltedErrLocked()
+		}
+	}
+
+	if checkTruncateCommit {
+		w.commitMu.RLock()
+		persisted := w.persistedCommitted[rec.ShardID]
+		recorded := w.committed[rec.ShardID]
+		w.commitMu.RUnlock()
+		pendingAuto := w.pendingAutoCommits[rec.ShardID]
+		if rec.LSN < max(persisted, recorded, pendingAuto) {
+			return StagedAppend{}, fmt.Errorf("%w: shard %d truncate lsn %d, persisted commit %d, recorded commit %d, pending auto-commit %d",
+				ErrTruncateBelowCommitted, rec.ShardID, rec.LSN, persisted, recorded, pendingAuto)
 		}
 	}
 
@@ -2072,13 +2093,17 @@ func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetH
 	// durability leaves the prior wal.ckpt intact. If a crash occurs after
 	// RecShardTruncate syncs but before wal.ckpt is clamped, loadCheckpoint
 	// clamps any stale pre-truncate checkpoint to the post-truncate baseline.
-	sa, err := w.AppendStaged(Record{
+	// checkTruncateCommit=true waits out any in-flight flush and atomically
+	// verifies targetLSN >= max(persisted, recorded, pendingAutoCommits) under
+	// w.mu right before staging RecShardTruncate.
+	truncRec := Record{
 		Type:       RecShardTruncate,
 		ShardID:    shardID,
 		Term:       targetTerm,
 		LSN:        targetLSN,
 		PrefixHash: targetHash,
-	}, true)
+	}
+	sa, err := w.appendStagedWithPrecomputed(&truncRec, true, false, true, nil, nil, 0, false)
 	if err != nil {
 		return err
 	}
