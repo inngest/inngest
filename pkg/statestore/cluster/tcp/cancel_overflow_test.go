@@ -1372,7 +1372,7 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 		}()
 
 		reassembly := make(map[uint64]*reassemblyEntry)
-		rejectedChunks := make(map[uint64]int)
+		rejectedChunks := make(map[uint64]rejectedChunk)
 		reassemblyBytes := 0
 		_, _, _, _, _, _, _, err := sb.readNextMessage(
 			reassembly,

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -265,8 +266,14 @@ func (t *Transport) Listen(addr string, handler Handler) (string, error) {
 	return ln.Addr().String(), nil
 }
 
+const (
+	acceptBackoffMin = 10 * time.Millisecond
+	acceptBackoffMax = 500 * time.Millisecond
+)
+
 func (t *Transport) acceptLoop(ln net.Listener, handler Handler) {
 	defer close(t.lnDone)
+	backoff := acceptBackoffMin
 	for {
 		conn, err := ln.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -277,9 +284,22 @@ func (t *Transport) acceptLoop(ln net.Listener, handler Handler) {
 				return
 			}
 			t.stats.errors.Add(1)
-			time.Sleep(10 * time.Millisecond)
+			t.stats.acceptErrors.Add(1)
+			t.stats.setLastAcceptErr(err)
+			if allow, suppressed := t.stats.acceptErrLog.allow(tcpWarnLogInterval); allow {
+				slog.Warn("tcp: accept failed", "err", err, "backoff", backoff, "suppressed", suppressed)
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-t.baseCtx.Done():
+				timer.Stop()
+				return
+			}
+			backoff = min(backoff*2, acceptBackoffMax)
 			continue
 		}
+		backoff = acceptBackoffMin
 		if t.cfg.LoopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
 			_ = conn.Close()
 			continue
@@ -645,14 +665,30 @@ func (t *Transport) acquireStream(ctx context.Context, addr string, lane uint8, 
 	}
 }
 
+func dialLaneName(lane uint8) string {
+	if lane == laneBulk {
+		return OverloadLaneNames[OverloadLaneBulk]
+	}
+	return OverloadLaneNames[OverloadLaneControl]
+}
+
+func (t *Transport) recordDialFailureLog(addr string, lane uint8, err error) {
+	t.stats.setLastDialErr(err)
+	if allow, suppressed := t.stats.dialErrLog.allow(tcpWarnLogInterval); allow {
+		slog.Warn("tcp: outbound dial failed", "addr", addr, "lane", dialLaneName(lane), "err", err, "suppressed", suppressed)
+	}
+}
+
 func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (net.Conn, error) {
 	if ctx.Err() != nil {
 		t.stats.dials[dialCanceled].Add(1)
 		return nil, ctx.Err()
 	}
 	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
+		err := fmt.Errorf("%w: dial address %q", ErrLoopbackOnly, addr)
 		t.stats.dials[dialFailed].Add(1)
-		return nil, fmt.Errorf("%w: dial address %q", ErrLoopbackOnly, addr)
+		t.recordDialFailureLog(addr, lane, err)
+		return nil, err
 	}
 
 	dialCtx, cancel := context.WithCancel(ctx)
@@ -691,13 +727,16 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 		}
 		t.stats.dials[classifyDialError(err)].Add(1)
 		t.stats.errors.Add(1)
+		t.recordDialFailureLog(addr, lane, err)
 		return nil, err
 	}
 	if t.cfg.LoopbackOnly && !IsLoopbackNetAddr(conn.RemoteAddr()) {
+		err := fmt.Errorf("%w: dial address %q resolved to %s", ErrLoopbackOnly, addr, conn.RemoteAddr())
 		_ = conn.Close()
 		t.stats.dials[dialFailed].Add(1)
 		t.stats.errors.Add(1)
-		return nil, fmt.Errorf("%w: dial address %q resolved to %s", ErrLoopbackOnly, addr, conn.RemoteAddr())
+		t.recordDialFailureLog(addr, lane, err)
+		return nil, err
 	}
 
 	if tc, ok := conn.(*tls.Conn); ok {
@@ -726,6 +765,7 @@ func (t *Transport) dialStream(ctx context.Context, addr string, lane uint8) (ne
 		}
 		t.stats.dials[classifyDialError(err)].Add(1)
 		t.stats.errors.Add(1)
+		t.recordDialFailureLog(addr, lane, err)
 		return nil, err
 	}
 	if t.closed.Load() {

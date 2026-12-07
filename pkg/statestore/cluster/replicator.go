@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 const (
@@ -531,6 +534,7 @@ type peerState struct {
 	lastSlowNotifyHard     bool
 	lat                    *latencyWindow
 	rawLat                 *latencyWindow
+	warnLim                storemetrics.WarnLimiter
 
 	inFlightWG    sync.WaitGroup
 	inFlightCh    chan struct{}
@@ -1339,9 +1343,27 @@ func (r *Replicator) PeerAckedLSN(peerID string) uint64 {
 	return p.ackedLSN
 }
 
-// PeerDebugStats returns a read-only snapshot of every tracked peer follower's
-// replication progress, lag, and latency, sorted by NodeID.
-func (r *Replicator) PeerDebugStats() []PeerReplDebug {
+// PeerStatus reports live replication progress, latency, and error diagnostics
+// for one peer follower tracked by a primary shard's Replicator.
+type PeerStatus struct {
+	NodeID              string `json:"node_id"`
+	InSync              bool   `json:"in_sync"`
+	Expanding           bool   `json:"expanding"`
+	AckedLSN            uint64 `json:"acked_lsn"`
+	AppliedLSN          uint64 `json:"applied_lsn"`
+	LagLSN              uint64 `json:"lag_lsn"`
+	AckP99US            uint64 `json:"ack_p99_us,omitempty"`
+	ConsecutiveErrs     int    `json:"consecutive_errs,omitempty"`
+	LastErr             string `json:"last_err,omitempty"`
+	LastErrAt           int64  `json:"last_err_at,omitempty"`
+	OverlayBackpressure bool   `json:"overlay_backpressure,omitempty"`
+	TruncateAttempts    int    `json:"truncate_attempts,omitempty"`
+}
+
+// PeerStatuses returns a read-only diagnostic snapshot of every tracked peer
+// follower's replication progress, lag, latency, and error state, sorted by
+// NodeID.
+func (r *Replicator) PeerStatuses() []PeerStatus {
 	nowMono := r.cfg.Clock.MonoNow()
 	r.mu.Lock()
 	headLSN := max(r.headLSN, r.committedLSN.Load())
@@ -1354,7 +1376,7 @@ func (r *Replicator) PeerDebugStats() []PeerReplDebug {
 	if len(peers) == 0 {
 		return nil
 	}
-	out := make([]PeerReplDebug, 0, len(peers))
+	out := make([]PeerStatus, 0, len(peers))
 	for _, p := range peers {
 		p.mu.Lock()
 		inSync := p.inSync
@@ -1362,28 +1384,133 @@ func (r *Replicator) PeerDebugStats() []PeerReplDebug {
 		acked := p.ackedLSN
 		applied := p.appliedLSN
 		errs := p.consecutiveErrs
+		overlayBP := p.hasOverlayBackpressure
+		truncAttempts := p.truncateAttempts
 		p99, _ := p.lat.p99(nowMono)
 		p.mu.Unlock()
+
+		_, lastErr, lastErrAt := p.warnLim.Snapshot()
 
 		var lagLSN uint64
 		if headLSN > acked {
 			lagLSN = headLSN - acked
 		}
-		out = append(out, PeerReplDebug{
-			NodeID:          p.peerID,
-			InSync:          inSync,
-			Expanding:       expanding,
-			AckedLSN:        acked,
-			AppliedLSN:      applied,
-			LagLSN:          lagLSN,
-			AckP99US:        p99,
-			ConsecutiveErrs: errs,
+		out = append(out, PeerStatus{
+			NodeID:              p.peerID,
+			InSync:              inSync,
+			Expanding:           expanding,
+			AckedLSN:            acked,
+			AppliedLSN:          applied,
+			LagLSN:              lagLSN,
+			AckP99US:            p99,
+			ConsecutiveErrs:     errs,
+			LastErr:             lastErr,
+			LastErrAt:           lastErrAt,
+			OverlayBackpressure: overlayBP,
+			TruncateAttempts:    truncAttempts,
 		})
 	}
-	slices.SortFunc(out, func(a, b PeerReplDebug) int {
+	slices.SortFunc(out, func(a, b PeerStatus) int {
 		return cmp.Compare(a.NodeID, b.NodeID)
 	})
 	return out
+}
+
+// PeerDebugStats returns a read-only snapshot of every tracked peer follower's
+// replication progress, lag, and latency, sorted by NodeID.
+func (r *Replicator) PeerDebugStats() []PeerReplDebug {
+	statuses := r.PeerStatuses()
+	if len(statuses) == 0 {
+		return nil
+	}
+	out := make([]PeerReplDebug, 0, len(statuses))
+	for _, st := range statuses {
+		out = append(out, PeerReplDebug{
+			NodeID:          st.NodeID,
+			InSync:          st.InSync,
+			Expanding:       st.Expanding,
+			AckedLSN:        st.AckedLSN,
+			AppliedLSN:      st.AppliedLSN,
+			LagLSN:          st.LagLSN,
+			AckP99US:        st.AckP99US,
+			ConsecutiveErrs: st.ConsecutiveErrs,
+		})
+	}
+	return out
+}
+
+func (r *Replicator) shardKindLabel() string {
+	return shardKindNames[shardKindIndex(r.cfg.shardKind)]
+}
+
+func (r *Replicator) recordReplBatchError(p *peerState, reason string, err error, logWarn bool, extra ...any) {
+	kind := r.shardKindLabel()
+	metrics.IncrStatestoreReplBatchErrorsCounter(context.Background(), 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags: map[string]any{
+			"shard_kind": kind,
+			"reason":     reason,
+		},
+	})
+	if !logWarn || p == nil {
+		return
+	}
+	if err == nil {
+		err = errors.New(reason)
+	}
+	if shouldLog, consec, suppressed := p.warnLim.Fail(r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), err); shouldLog {
+		attrs := make([]any, 0, len(extra)+14)
+		attrs = append(attrs,
+			"shard_id", r.cfg.ShardID,
+			"shard_kind", kind,
+			"peer_id", p.peerID,
+			"reason", reason,
+			"err", err,
+			"consecutive_errs", consec,
+			"suppressed_warns", suppressed,
+		)
+		attrs = append(attrs, extra...)
+		slog.Warn("replicator: peer batch error", attrs...)
+	}
+}
+
+func (r *Replicator) recordPeerWarnOnly(p *peerState, reason string, err error, extra ...any) {
+	if p == nil {
+		return
+	}
+	if err == nil {
+		err = errors.New(reason)
+	}
+	if shouldLog, consec, suppressed := p.warnLim.Fail(r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), err); shouldLog {
+		attrs := make([]any, 0, len(extra)+14)
+		attrs = append(attrs,
+			"shard_id", r.cfg.ShardID,
+			"shard_kind", r.shardKindLabel(),
+			"peer_id", p.peerID,
+			"reason", reason,
+			"err", err,
+			"consecutive_errs", consec,
+			"suppressed_warns", suppressed,
+		)
+		attrs = append(attrs, extra...)
+		slog.Warn("replicator: peer replication warning", attrs...)
+	}
+}
+
+func (r *Replicator) recordPeerRecovered(p *peerState, ackedLSN uint64) {
+	if p == nil {
+		return
+	}
+	if recovered, prevConsec, suppressed := p.warnLim.Succeed(); recovered {
+		slog.Info("replicator: peer replication recovered",
+			"shard_id", r.cfg.ShardID,
+			"shard_kind", r.shardKindLabel(),
+			"peer_id", p.peerID,
+			"acked_lsn", ackedLSN,
+			"prev_consecutive_errs", prevConsec,
+			"suppressed_warns", suppressed,
+		)
+	}
 }
 
 // CanShrinkPeer reports whether shrinking peerID out of InSync preserves at
@@ -1737,6 +1864,10 @@ func (r *Replicator) peerLoop(p *peerState) {
 				continue
 			}
 			if budgetBlocked {
+				metrics.IncrStatestoreReplBudgetBlocksCounter(context.Background(), 1, metrics.CounterOpt{
+					PkgName: storemetrics.PkgName,
+					Tags:    map[string]any{"shard_kind": r.shardKindLabel()},
+				})
 				shortCh := make(chan struct{})
 				shortTimer := r.cfg.Clock.AfterFunc(r.cfg.RetryBackoff, func() {
 					close(shortCh)
@@ -2009,6 +2140,11 @@ func (r *Replicator) sendCommitHeartbeat(
 			return false, false
 		}
 		isTimeout := errors.Is(context.Cause(callCtx), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
+		reason := "rpc_err"
+		if isTimeout {
+			reason = "timeout"
+		}
+		r.recordReplBatchError(p, reason, err, true, "heartbeat", true, "idle_only", idleOnly)
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
@@ -2035,20 +2171,35 @@ func (r *Replicator) sendCommitHeartbeat(
 		return false, true
 	}
 	if respID != MsgReplAck {
+		r.recordReplBatchError(p, "decode_err", fmt.Errorf("unexpected repl resp id %d", respID), true, "heartbeat", true)
 		return false, true
 	}
 	ack, err := DecodeReplAck(respPayload)
 	if err != nil {
+		r.recordReplBatchError(p, "decode_err", err, true, "heartbeat", true)
 		return false, true
 	}
 	if !ack.OK {
+		truncFailed := false
 		if ack.NeedTruncate {
 			if r.tryScheduleTruncate(p, sentGen, ack) {
+				r.recordReplBatchError(p, "need_truncate", errors.New(ack.ErrMsg), false)
 				return true, false
 			}
+			r.recordReplBatchError(p, "need_truncate", fmt.Errorf("truncate schedule failed (%s); falling back to catchup", ack.ErrMsg), true, "heartbeat", true)
+			truncFailed = true
 			ack.NeedCatchup = true
 		}
 		termStale := ack.ErrMsg == ErrTermStale.Error() || ack.LastTerm > term || ack.Term > term
+		if !truncFailed {
+			reason := "other"
+			if termStale {
+				reason = "term_stale"
+			} else if ack.NeedCatchup {
+				reason = "need_catchup"
+			}
+			r.recordReplBatchError(p, reason, errors.New(ack.ErrMsg), true, "heartbeat", true, "durable_lsn", ack.DurableLSN)
+		}
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
@@ -2116,6 +2267,7 @@ func (r *Replicator) sendCommitHeartbeat(
 		return false, true
 	}
 	if ack.Term != 0 && ack.Term != term {
+		r.recordReplBatchError(p, "term_stale", fmt.Errorf("ack term %d != expected %d", ack.Term, term), true, "heartbeat", true)
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
@@ -2138,6 +2290,7 @@ func (r *Replicator) sendCommitHeartbeat(
 	}
 
 	var abortTableExpand bool
+	var bootIDChangedFrom string
 	p.mu.Lock()
 	if p.resetGen != sentGen {
 		p.mu.Unlock()
@@ -2162,6 +2315,7 @@ func (r *Replicator) sendCommitHeartbeat(
 	}
 	if ack.BootID != "" {
 		if (p.expanding || p.tableExpanding) && p.bootID != "" && p.bootID != ack.BootID {
+			bootIDChangedFrom = p.bootID
 			p.expanding = false
 			p.seenPostCatchupAck = false
 			if p.tableExpanding {
@@ -2196,7 +2350,14 @@ func (r *Replicator) sendCommitHeartbeat(
 			p.overlayLastAppliedLSN = applied
 		}
 	}
+	ackedSnapshot := p.ackedLSN
 	p.mu.Unlock()
+
+	if bootIDChangedFrom != "" {
+		r.recordPeerWarnOnly(p, "boot_id_changed", fmt.Errorf("expanding peer restarted: boot_id %q -> %q", bootIDChangedFrom, ack.BootID), "heartbeat", true, "abort_table_expand", abortTableExpand)
+	} else {
+		r.recordPeerRecovered(p, ackedSnapshot)
+	}
 
 	if abortTableExpand {
 		r.notifySlowFollower(p, true, rttUS)
@@ -2780,6 +2941,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	if !ok {
 		// Peer fell behind the bounded DRAM tail; request catchup rate-limited
 		// and escalate to hard shrink/abort if the peer is in InSync or Expanding.
+		r.recordReplBatchError(p, "need_catchup", fmt.Errorf("peer nextLSN %d evicted from tail", nextLSN), true, "next_lsn", nextLSN)
 		nowMono := r.cfg.Clock.MonoNow()
 		p.mu.Lock()
 		if p.resetGen != sentGen {
@@ -2922,6 +3084,11 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		if p.ctx.Err() != nil {
 			return false, false
 		}
+		reason := "rpc_err"
+		if b.isTimeout {
+			reason = "timeout"
+		}
+		r.recordReplBatchError(p, reason, b.err, true, "first_lsn", firstSentLSN, "last_lsn", lastSentLSN, "bulk", isBulk)
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
@@ -2947,6 +3114,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 	}
 
 	if b.respID != MsgReplAck {
+		r.recordReplBatchError(p, "decode_err", fmt.Errorf("unexpected repl resp id %d", b.respID), true, "first_lsn", firstSentLSN)
 		p.mu.Lock()
 		if p.resetGen == sentGen {
 			p.nextLSN = firstSentLSN
@@ -2956,6 +3124,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 	}
 	ack, err := DecodeReplAck(b.respPayload)
 	if err != nil {
+		r.recordReplBatchError(p, "decode_err", err, true, "first_lsn", firstSentLSN)
 		p.mu.Lock()
 		if p.resetGen == sentGen {
 			p.nextLSN = firstSentLSN
@@ -2965,13 +3134,17 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 	}
 
 	if !ack.OK {
+		truncFailed := false
 		if ack.NeedTruncate {
 			if r.tryScheduleTruncate(p, sentGen, ack) {
+				r.recordReplBatchError(p, "need_truncate", errors.New(ack.ErrMsg), false)
 				// Abort any subsequent pipelined batches and immediately send the truncate batch.
 				return false, false
 			}
 			// No common ancestor found in primary Tail or WAL (or repeated
 			// truncation failures); fall back cleanly to 3-phase catchup.
+			r.recordReplBatchError(p, "need_truncate", fmt.Errorf("truncate schedule failed (%s); falling back to catchup", ack.ErrMsg), true, "first_lsn", firstSentLSN)
+			truncFailed = true
 			ack.NeedCatchup = true
 		}
 
@@ -3004,6 +3177,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			}
 			stalled := inQuorum && nowMono-p.overlayBackpressureAt >= stallWindow
 			p.mu.Unlock()
+			r.recordReplBatchError(p, "overlay_full", errors.New(ack.ErrMsg), true, "first_lsn", firstSentLSN, "applied_lsn", ack.AppliedLSN, "stalled", stalled)
 			if stalled {
 				if inSync {
 					r.signalPeerFailure()
@@ -3014,6 +3188,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		}
 
 		if b.isPipelined && !ack.NeedCatchup && strings.HasPrefix(ack.ErrMsg, "pipelined lsn gap (retry)") {
+			r.recordReplBatchError(p, "pipelined_gap", errors.New(ack.ErrMsg), false)
 			// A pipelined batch timed out waiting for an earlier batch on the
 			// follower. Rewind to firstSentLSN and immediately retry cleanly
 			// without counting a hard peer failure or closing peerFailCh.
@@ -3025,6 +3200,17 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			p.nextLSN = firstSentLSN
 			p.mu.Unlock()
 			return false, false
+		}
+
+		if !truncFailed {
+			termStale := ack.ErrMsg == ErrTermStale.Error() || ack.LastTerm > term || ack.Term > term
+			reason := "other"
+			if termStale {
+				reason = "term_stale"
+			} else if ack.NeedCatchup {
+				reason = "need_catchup"
+			}
+			r.recordReplBatchError(p, reason, errors.New(ack.ErrMsg), true, "first_lsn", firstSentLSN, "durable_lsn", ack.DurableLSN)
 		}
 
 		p.mu.Lock()
@@ -3109,6 +3295,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 	}
 
 	if ack.Term != 0 && ack.Term != term {
+		r.recordReplBatchError(p, "term_stale", fmt.Errorf("ack term %d != expected %d", ack.Term, term), true, "first_lsn", firstSentLSN)
 		// Follower replied for a different term; never credit replication progress.
 		p.mu.Lock()
 		if p.resetGen == sentGen {
@@ -3120,6 +3307,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 
 	credited := min(lastSentLSN, ack.DurableLSN)
 	if ack.DurableLSN < lastSentLSN {
+		r.recordReplBatchError(p, "partial_ack", fmt.Errorf("partial durable ack: durable_lsn %d < last_sent_lsn %d", ack.DurableLSN, lastSentLSN), true, "first_lsn", firstSentLSN, "last_lsn", lastSentLSN, "durable_lsn", ack.DurableLSN)
 		// Follower did not durably persist through the end of the batch; never
 		// clamp credited progress up to lastSentLSN. Rewind nextLSN to retry or
 		// trigger catchup if the follower fell behind firstSentLSN.
@@ -3194,6 +3382,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 	var triggerSlowSLA bool
 	var slowP99 uint64
 	var abortTableExpand bool
+	var bootIDChangedFrom string
 	nowMono := r.cfg.Clock.MonoNow()
 
 	p.mu.Lock()
@@ -3215,6 +3404,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			// The expanding follower restarted with a different process BootID
 			// before entering InSync; abort expansion so it must complete a
 			// fresh catchup under the new boot identity.
+			bootIDChangedFrom = p.bootID
 			p.expanding = false
 			p.seenPostCatchupAck = false
 			if p.tableExpanding {
@@ -3302,6 +3492,12 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		}
 	}
 	p.mu.Unlock()
+
+	if bootIDChangedFrom != "" {
+		r.recordPeerWarnOnly(p, "boot_id_changed", fmt.Errorf("expanding peer restarted: boot_id %q -> %q", bootIDChangedFrom, ack.BootID), "abort_table_expand", abortTableExpand)
+	} else {
+		r.recordPeerRecovered(p, ackedLSN)
+	}
 
 	if abortTableExpand {
 		r.notifySlowFollower(p, true, rttUS)

@@ -4,10 +4,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 )
+
+func jitteredKVRetryBackoff(clk sys.Clock, backoff time.Duration) time.Duration {
+	if backoff <= 1 {
+		return backoff
+	}
+	// Preserve deterministic backoff under SimClock/custom clocks while adding
+	// equal jitter [backoff/2, backoff) under RealClock so transient
+	// ErrOverlayFull / ErrKVBulkReadLimit bursts desynchronize instead of
+	// creating thundering-herd retry waves.
+	if _, isReal := clk.(*sys.RealClock); !isReal {
+		return backoff
+	}
+	half := backoff / 2
+	if half <= 0 {
+		return backoff
+	}
+	return half + time.Duration(rand.Int64N(int64(half)))
+}
 
 // callKV routes a KV shard RPC via Table.RouteKVKey, refreshing the routing
 // table when no KV shard is mapped and returning ErrShardNotFound when the
@@ -68,7 +89,7 @@ func (c *Client) callKV(
 			return nil
 		}
 		recordClientRetry(ctx, msgID, retryReason)
-		if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+		if sleepErr := sleepClock(ctx, c.clock, jitteredKVRetryBackoff(c.clock, backoff)); sleepErr != nil {
 			return sleepErr
 		}
 		backoff = min(backoff*2, maxClientRetryBackoff)

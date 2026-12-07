@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -972,6 +973,11 @@ func (s *streamBase) discardBody(n int) error {
 	return nil
 }
 
+type rejectedChunk struct {
+	rem    int
+	reason int
+}
+
 // readNextMessage reads frames until a complete logical message (single frame
 // or final chunk) is assembled. For chunked messages whose reassembly buffer
 // was allocated from bulkRecvPools, bufPtr and poolClass are returned so the
@@ -984,10 +990,10 @@ func (s *streamBase) discardBody(n int) error {
 func (s *streamBase) readNextMessage(
 	reassembly map[uint64]*reassemblyEntry,
 	reassemblyBytes *int,
-	rejectedChunks map[uint64]int,
+	rejectedChunks map[uint64]rejectedChunk,
 	expectResponse bool,
 	canAccept func(msgID uint8, incomingBytes int) bool,
-	onReject func(msgID uint8, reqID uint64),
+	onReject func(msgID uint8, reqID uint64, reason int),
 ) (msgID uint8, reqID uint64, flags uint8, payload []byte, bufPtr *[]byte, poolClass int, recvCharged int, err error) {
 	maxReassembly := max(4*s.maxPayload, 160<<20)
 
@@ -1031,7 +1037,7 @@ func (s *streamBase) readNextMessage(
 				}
 				s.counter.received.Add(int64(frameLenSize + frameLen))
 				if onReject != nil {
-					onReject(msgID, reqID)
+					onReject(msgID, reqID, OverloadReasonPendingBudget)
 				}
 				select {
 				case <-s.closed:
@@ -1049,7 +1055,7 @@ func (s *streamBase) readNextMessage(
 					}
 					s.counter.received.Add(int64(frameLenSize + frameLen))
 					if onReject != nil {
-						onReject(msgID, reqID)
+						onReject(msgID, reqID, OverloadReasonBulkRecvBudget)
 					}
 					select {
 					case <-s.closed:
@@ -1106,11 +1112,11 @@ func (s *streamBase) readNextMessage(
 			continue
 		}
 
-		if rem, rejected := rejectedChunks[reqID]; rejected {
+		if rc, rejected := rejectedChunks[reqID]; rejected {
 			if bodyLen == 0 && flags&flagFinalChunk == 0 {
 				return 0, 0, 0, nil, nil, -1, 0, broken(errors.New("tcp: empty non-final chunk frame"))
 			}
-			if bodyLen > rem {
+			if bodyLen > rc.rem {
 				return 0, 0, 0, nil, nil, -1, 0, ErrFrameTooLarge
 			}
 			if bodyLen > 0 {
@@ -1122,7 +1128,7 @@ func (s *streamBase) readNextMessage(
 			if flags&flagFinalChunk != 0 {
 				delete(rejectedChunks, reqID)
 				if onReject != nil {
-					onReject(msgID, reqID)
+					onReject(msgID, reqID, rc.reason)
 				}
 				select {
 				case <-s.closed:
@@ -1130,7 +1136,8 @@ func (s *streamBase) readNextMessage(
 				default:
 				}
 			} else {
-				rejectedChunks[reqID] = rem - bodyLen
+				rc.rem -= bodyLen
+				rejectedChunks[reqID] = rc
 			}
 			continue
 		}
@@ -1164,7 +1171,7 @@ func (s *streamBase) readNextMessage(
 					}
 					s.counter.received.Add(int64(frameLenSize + frameLen))
 					if onReject != nil {
-						onReject(msgID, reqID)
+						onReject(msgID, reqID, OverloadReasonPendingBudget)
 					}
 					select {
 					case <-s.closed:
@@ -1182,7 +1189,7 @@ func (s *streamBase) readNextMessage(
 						}
 						s.counter.received.Add(int64(frameLenSize + frameLen))
 						if onReject != nil {
-							onReject(msgID, reqID)
+							onReject(msgID, reqID, OverloadReasonBulkRecvBudget)
 						}
 						select {
 						case <-s.closed:
@@ -1226,7 +1233,7 @@ func (s *streamBase) readNextMessage(
 					}
 				}
 				s.counter.received.Add(int64(frameLenSize + frameLen))
-				rejectedChunks[reqID] = totalSize - firstDataLen
+				rejectedChunks[reqID] = rejectedChunk{rem: totalSize - firstDataLen, reason: OverloadReasonPendingBudget}
 				continue
 			}
 
@@ -1250,7 +1257,7 @@ func (s *streamBase) readNextMessage(
 						}
 					}
 					s.counter.received.Add(int64(frameLenSize + frameLen))
-					rejectedChunks[reqID] = totalSize - firstDataLen
+					rejectedChunks[reqID] = rejectedChunk{rem: totalSize - firstDataLen, reason: OverloadReasonBulkRecvBudget}
 					continue
 				}
 				charged = totalSize
@@ -1541,6 +1548,7 @@ func (cs *clientStream) fail(err error) {
 
 	if !errors.Is(err, ErrClosed) {
 		cs.stats.errors.Add(1)
+		cs.stats.streamErrors.Add(1)
 	}
 	cs.stats.connections.Add(-1)
 	close(cs.closed)
@@ -1851,6 +1859,7 @@ func (ss *serverStream) fail(err error) {
 	ss.closeOnce.Do(func() {
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, ErrClosed) {
 			ss.stats.errors.Add(1)
+			ss.stats.streamErrors.Add(1)
 		}
 		// Mark the stream closed and close the socket before canceling handler
 		// contexts so handlers exiting on ctx.Done() cannot race error responses
@@ -1905,16 +1914,60 @@ func (ss *serverStream) canAcceptRequest(msgID uint8, incomingBytes int) bool {
 	return budget.hasCapacity(incomingBytes)
 }
 
-func (ss *serverStream) enqueueOverloaded(msgID uint8, reqID uint64) {
+func (ss *serverStream) overloadLane(msgID uint8) int {
+	if ss.coordHandlerSem != nil && isCoordinatorMsg(msgID) {
+		return OverloadLaneCoord
+	}
+	if ss.replHandlerSem != nil {
+		if ss.lane == laneControl {
+			if isPriorityControlMsg(msgID) {
+				return OverloadLaneRepl
+			}
+		} else if isPriorityBulkMsg(msgID) {
+			return OverloadLaneRepl
+		}
+	}
+	if ss.lane == laneBulk {
+		return OverloadLaneBulk
+	}
+	return OverloadLaneControl
+}
+
+func (ss *serverStream) enqueueOverloaded(msgID uint8, reqID uint64, reason int) {
 	select {
 	case <-ss.closed:
 		return
 	default:
 	}
+	lane := ss.overloadLane(msgID)
 	ss.stats.errors.Add(1)
 	ss.stats.overloaded.Add(1)
+	if reason >= 0 && reason < OverloadReasonCount {
+		ss.stats.overloadedByLaneReason[lane][reason].Add(1)
+	}
+	switch reason {
+	case OverloadReasonBulkRecvBudget:
+		ss.stats.bulkRecvRejects.Add(1)
+	case OverloadReasonPendingBudget:
+		ss.stats.pendingBudgetRejects.Add(1)
+	}
 	_, saturated := ss.overload.enqueue(overloadResp{msgID: msgID, reqID: reqID}, ss.closed)
 	if saturated {
+		ss.stats.overloadQueueKills.Add(1)
+		ss.stats.overloadedByLaneReason[lane][OverloadReasonQueueSaturated].Add(1)
+		if allow, suppressed := ss.stats.overloadKillLog.allow(tcpWarnLogInterval); allow {
+			peer := ""
+			if ss.conn != nil && ss.conn.RemoteAddr() != nil {
+				peer = ss.conn.RemoteAddr().String()
+			}
+			slog.Warn(
+				"tcp: overload queue saturated; closing stream",
+				"lane", OverloadLaneNames[lane],
+				"peer", peer,
+				"msg_id", msgID,
+				"suppressed", suppressed,
+			)
+		}
 		// Peer is not draining overload replies quickly enough to stay within
 		// the per-stream cap; fail the stream so waiting callers get a
 		// transport error instead of hanging until RPC timeout.
@@ -1957,7 +2010,7 @@ func (ss *serverStream) enqueueOrHandle(sem chan struct{}, budget *pendingBudget
 	}
 
 	ss.releaseBulkRecv(msgID, recvCharged, bp, poolClass)
-	ss.enqueueOverloaded(msgID, reqID)
+	ss.enqueueOverloaded(msgID, reqID, OverloadReasonPendingBudget)
 	return true
 }
 
@@ -1995,7 +2048,7 @@ func (ss *serverStream) readLoop() {
 			ss.releaseBulkRecv(entry.msgID, entry.charged, entry.bp, entry.poolClass)
 		}
 	}()
-	rejectedChunks := make(map[uint64]int)
+	rejectedChunks := make(map[uint64]rejectedChunk)
 	reassemblyBytes := 0
 	canAccept := ss.canAcceptRequest
 	onReject := ss.enqueueOverloaded

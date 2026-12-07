@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -21,6 +22,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 )
@@ -33,8 +35,16 @@ const (
 	idemPebbleDefaultCacheBytes      int64 = 64 << 20 // 64 MiB
 	idemPebbleDefaultMemTableBytes   int64 = 8 << 20  // 8 MiB
 	idemPebbleDefaultOverlayMaxItems       = 16384
-	idemPebbleFlushChunkSize               = 512
-	idemPebbleSweepBatchSize               = 4096
+	// idemPebbleHardOverlayMaxItems caps foreground Claim overlay growth (8x
+	// the default flush-wake threshold) so a stalled Pebble backend cannot
+	// cause unbounded Go heap growth.
+	idemPebbleHardOverlayMaxItems = 131072
+	idemPebbleFlushChunkSize      = 512
+	// defaultIdemSweepBatchLimit caps keys scanned/deleted per SweepExpired pass.
+	defaultIdemSweepBatchLimit = 2048
+	// defaultIdemSweepTimeBudget caps wall-clock time per SweepExpired pass.
+	defaultIdemSweepTimeBudget = 250 * time.Millisecond
+	idemPebbleSweepChunkSize   = 512
 
 	idemPebbleDataBlockBytes  = 32 << 10
 	idemPebbleIndexBlockBytes = 256 << 10
@@ -190,18 +200,26 @@ type idemPebblePin struct {
 }
 
 type idemPebbleBackend struct {
-	dir             string
-	fs              vfs.FS
-	cache           *pebble.Cache
-	ownedCache      *pebble.Cache
-	memTableBytes   uint64
-	overlayMaxItems int
+	shardID             uint32
+	clock               sys.Clock
+	dir                 string
+	fs                  vfs.FS
+	cache               *pebble.Cache
+	ownedCache          *pebble.Cache
+	memTableBytes       uint64
+	overlayMaxItems     int
+	hardOverlayMaxItems int
+	onInstallComplete   func()
 
 	// Lock order with IdemStore locks:
 	//   reclaimMu -> applyMu -> stripes[i].mu -> stageMu -> writeMu -> dbMu -> snapMu
 	writeMu sync.Mutex
 	dbMu    sync.RWMutex
 	db      *pebble.DB
+
+	// sweepCursor persists the expiry-index resume cursor across bounded
+	// SweepExpired passes. Protected by IdemStore.reclaimMu.
+	sweepCursor []byte
 
 	appliedMemLSN  atomic.Uint64
 	appliedMemTerm atomic.Uint64
@@ -210,6 +228,27 @@ type idemPebbleBackend struct {
 	persistedTerm  atomic.Uint64
 	persistedHash  atomic.Uint64
 	dirtyMem       atomic.Bool
+
+	// Lock-free health counters & rate limiters for persist errors and Pebble
+	// EventListener callbacks.
+	persistErrors     atomic.Uint64
+	lastPersistErrMsg atomic.Pointer[string]
+	compactionErrors  atomic.Uint64
+	flushErrors       atomic.Uint64
+	otherBgErrors     atomic.Uint64
+	writeStallTotal   atomic.Uint64
+	writeStallActive  atomic.Int32
+	lastBgErrMsg      atomic.Pointer[string]
+
+	bgJobMu                sync.Mutex
+	pendingCategorizedErrs []error
+
+	persistErrWarn   storemetrics.WarnLimiter
+	overlayFullWarn  storemetrics.WarnLimiter
+	compactionErrLog storemetrics.WarnLimiter
+	flushErrLog      storemetrics.WarnLimiter
+	otherBgErrLog    storemetrics.WarnLimiter
+	writeStallLog    storemetrics.WarnLimiter
 
 	flushWake     chan struct{}
 	flushStop     chan struct{}
@@ -225,7 +264,7 @@ type idemPebbleBackend struct {
 	installing    atomic.Bool
 }
 
-func newIdemPebbleBackend(cfg IdemStoreConfig) (*idemPebbleBackend, error) {
+func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock, onInstallComplete func()) (*idemPebbleBackend, error) {
 	fs := cfg.PebbleFS
 	if fs == nil {
 		fs = vfs.Default
@@ -261,13 +300,22 @@ func newIdemPebbleBackend(cfg IdemStoreConfig) (*idemPebbleBackend, error) {
 		overlayMax = idemPebbleDefaultOverlayMaxItems
 	}
 
+	hardOverlayMax := cfg.PebbleHardOverlayMaxItems
+	if hardOverlayMax <= 0 {
+		hardOverlayMax = max(idemPebbleHardOverlayMaxItems, overlayMax*8)
+	}
+
 	return &idemPebbleBackend{
-		dir:             dir,
-		fs:              fs,
-		cache:           cache,
-		ownedCache:      ownedCache,
-		memTableBytes:   uint64(memTableBytes),
-		overlayMaxItems: overlayMax,
+		shardID:             cfg.ShardID,
+		clock:               clk,
+		dir:                 dir,
+		fs:                  fs,
+		cache:               cache,
+		ownedCache:          ownedCache,
+		memTableBytes:       uint64(memTableBytes),
+		overlayMaxItems:     overlayMax,
+		hardOverlayMaxItems: hardOverlayMax,
+		onInstallComplete:   onInstallComplete,
 	}, nil
 }
 
@@ -295,6 +343,169 @@ func (p *idemPebbleBackend) quarantineRoot() string {
 	return p.dir + ".quarantine"
 }
 
+func (p *idemPebbleBackend) clockTimes() (time.Duration, time.Time) {
+	if p.clock != nil {
+		return p.clock.MonoNow(), p.clock.Now()
+	}
+	now := time.Now()
+	return time.Duration(now.UnixNano()), now
+}
+
+func isIgnoredIdemPebbleFlushErr(err error) bool {
+	// Pebble reports an unexported empty-table sentinel in FlushEnd when a
+	// successful flush produces zero output sstables.
+	return err == nil || err.Error() == "pebble: empty table"
+}
+
+func isIgnoredIdemPebbleCompactionErr(err error) bool {
+	return err == nil || errors.Is(err, pebble.ErrCancelledCompaction)
+}
+
+func (p *idemPebbleBackend) appendCategorizedErrLocked(err error) {
+	const maxPendingCategorizedErrs = 16
+	if len(p.pendingCategorizedErrs) >= maxPendingCategorizedErrs {
+		copy(p.pendingCategorizedErrs, p.pendingCategorizedErrs[1:])
+		p.pendingCategorizedErrs[len(p.pendingCategorizedErrs)-1] = err
+		return
+	}
+	p.pendingCategorizedErrs = append(p.pendingCategorizedErrs, err)
+}
+
+func (p *idemPebbleBackend) consumeCategorizedBgError(err error) bool {
+	p.bgJobMu.Lock()
+	defer p.bgJobMu.Unlock()
+	for i, pending := range p.pendingCategorizedErrs {
+		if errors.Is(err, pending) || err.Error() == pending.Error() {
+			p.pendingCategorizedErrs = append(p.pendingCategorizedErrs[:i], p.pendingCategorizedErrs[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (p *idemPebbleBackend) setLastBgErrMsg(err error) {
+	if err == nil {
+		return
+	}
+	msg := err.Error()
+	p.lastBgErrMsg.Store(&msg)
+}
+
+func (p *idemPebbleBackend) onBackgroundError(err error) {
+	if err == nil {
+		return
+	}
+	if p.consumeCategorizedBgError(err) {
+		return
+	}
+	p.otherBgErrors.Add(1)
+	p.setLastBgErrMsg(err)
+	mono, wall := p.clockTimes()
+	if shouldLog, consecutive, suppressed := p.otherBgErrLog.Fail(mono, wall, err); shouldLog {
+		slog.Error("cluster: idem pebble background error",
+			"shard_id", p.shardID,
+			"err", err,
+			"consecutive", consecutive,
+			"suppressed", suppressed,
+		)
+	}
+}
+
+func (p *idemPebbleBackend) onCompactionEnd(info pebble.CompactionInfo) {
+	if isIgnoredIdemPebbleCompactionErr(info.Err) {
+		if info.Err == nil {
+			p.compactionErrLog.Succeed()
+		}
+		return
+	}
+	p.bgJobMu.Lock()
+	p.appendCategorizedErrLocked(info.Err)
+	p.bgJobMu.Unlock()
+	p.compactionErrors.Add(1)
+	p.setLastBgErrMsg(info.Err)
+	mono, wall := p.clockTimes()
+	if shouldLog, consecutive, suppressed := p.compactionErrLog.Fail(mono, wall, info.Err); shouldLog {
+		slog.Error("cluster: idem pebble compaction error",
+			"shard_id", p.shardID,
+			"job_id", info.JobID,
+			"err", info.Err,
+			"consecutive", consecutive,
+			"suppressed", suppressed,
+		)
+	}
+}
+
+func (p *idemPebbleBackend) onFlushEnd(info pebble.FlushInfo) {
+	if isIgnoredIdemPebbleFlushErr(info.Err) {
+		p.flushErrLog.Succeed()
+		return
+	}
+	p.bgJobMu.Lock()
+	p.appendCategorizedErrLocked(info.Err)
+	p.bgJobMu.Unlock()
+	p.flushErrors.Add(1)
+	p.setLastBgErrMsg(info.Err)
+	mono, wall := p.clockTimes()
+	if shouldLog, consecutive, suppressed := p.flushErrLog.Fail(mono, wall, info.Err); shouldLog {
+		slog.Error("cluster: idem pebble flush error",
+			"shard_id", p.shardID,
+			"job_id", info.JobID,
+			"err", info.Err,
+			"consecutive", consecutive,
+			"suppressed", suppressed,
+		)
+	}
+}
+
+func (p *idemPebbleBackend) onWriteStallBegin(info pebble.WriteStallBeginInfo) {
+	active := p.writeStallActive.Add(1)
+	p.writeStallTotal.Add(1)
+	mono, wall := p.clockTimes()
+	if shouldLog, consecutive, suppressed := p.writeStallLog.Fail(mono, wall, errors.New(info.Reason)); shouldLog {
+		slog.Warn("cluster: idem pebble write stall begin",
+			"shard_id", p.shardID,
+			"reason", info.Reason,
+			"active_stalls", active,
+			"consecutive", consecutive,
+			"suppressed", suppressed,
+		)
+	}
+}
+
+func (p *idemPebbleBackend) onWriteStallEnd() {
+	for {
+		cur := p.writeStallActive.Load()
+		if cur <= 0 || p.writeStallActive.CompareAndSwap(cur, cur-1) {
+			break
+		}
+	}
+	if p.writeStallActive.Load() == 0 {
+		p.writeStallLog.Succeed()
+	}
+}
+
+func (p *idemPebbleBackend) recordPersistErr(err error) {
+	if err == nil || errors.Is(err, engine.ErrEngineClosed) || errors.Is(err, engine.ErrFenced) {
+		return
+	}
+	p.persistErrors.Add(1)
+	msg := err.Error()
+	p.lastPersistErrMsg.Store(&msg)
+	mono, wall := p.clockTimes()
+	if shouldLog, consecutive, suppressed := p.persistErrWarn.Fail(mono, wall, err); shouldLog {
+		slog.Warn("cluster: idem overlay persist failed",
+			"shard_id", p.shardID,
+			"err", err,
+			"consecutive", consecutive,
+			"suppressed", suppressed,
+		)
+	}
+}
+
+func (p *idemPebbleBackend) clearPersistErr() {
+	p.persistErrWarn.Succeed()
+}
+
 func (p *idemPebbleBackend) pebbleOptions(mustExist bool) *pebble.Options {
 	po := &pebble.Options{
 		FS:                 p.fs,
@@ -304,6 +515,23 @@ func (p *idemPebbleBackend) pebbleOptions(mustExist bool) *pebble.Options {
 		FormatMajorVersion: pebble.FormatNewest,
 		Logger:             idemQuietLogger{},
 		MemTableSize:       p.memTableBytes,
+		EventListener: &pebble.EventListener{
+			BackgroundError: func(err error) {
+				p.onBackgroundError(err)
+			},
+			CompactionEnd: func(info pebble.CompactionInfo) {
+				p.onCompactionEnd(info)
+			},
+			FlushEnd: func(info pebble.FlushInfo) {
+				p.onFlushEnd(info)
+			},
+			WriteStallBegin: func(info pebble.WriteStallBeginInfo) {
+				p.onWriteStallBegin(info)
+			},
+			WriteStallEnd: func() {
+				p.onWriteStallEnd()
+			},
+		},
 	}
 	po.Levels[0].BlockSize = idemPebbleDataBlockBytes
 	po.Levels[0].IndexBlockSize = idemPebbleIndexBlockBytes
@@ -537,6 +765,9 @@ func (p *idemPebbleBackend) removeInstallMarker() error {
 	if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("cluster: sync parent dir after removing idem install marker: %w", err)
 	}
+	if p.installing.Load() && p.onInstallComplete != nil {
+		p.onInstallComplete()
+	}
 	return nil
 }
 
@@ -751,6 +982,8 @@ func (s *IdemStore) startPebbleOverlayFlusher() {
 						break
 					}
 					if _, err := s.persistCommitted(false, false, false); err != nil {
+						// persistCommitted records errors and emits rate-limited
+						// warnings via p.recordPersistErr.
 						break
 					}
 					// Stop if the drain made no progress (e.g. entries are
@@ -836,7 +1069,13 @@ func (s *IdemStore) persistCommitted(allowFenced bool, updateWALCheckpoint bool,
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 
-	return s.persistCommittedReclaimLocked(allowFenced, updateWALCheckpoint, syncFlush)
+	lsn, err := s.persistCommittedReclaimLocked(allowFenced, updateWALCheckpoint, syncFlush)
+	if err != nil {
+		p.recordPersistErr(err)
+	} else {
+		p.clearPersistErr()
+	}
+	return lsn, err
 }
 
 // persistCommittedReclaimLocked implements persistCommitted while caller holds
@@ -864,10 +1103,18 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		s.applyMu.Unlock()
 		return 0, engine.ErrEngineClosed
 	}
-	if p.installing.Load() || s.needsCatchup.Load() || (!allowFenced && s.fenced.Load()) {
+	if s.needsCatchup.Load() {
+		if updateWALCheckpoint && s.walCoord != nil && s.walForgotten.CompareAndSwap(false, true) {
+			s.walCoord.ForgetShard(s.shardID)
+		}
 		s.applyMu.Unlock()
 		return p.persistedLSN.Load(), nil
 	}
+	if p.installing.Load() || (!allowFenced && s.fenced.Load()) {
+		s.applyMu.Unlock()
+		return p.persistedLSN.Load(), nil
+	}
+	s.ensureWALRegistered()
 	if s.wal != nil {
 		walResetGen = s.wal.ShardResetGen(s.shardID)
 		if s.walCoord != nil {
@@ -1251,33 +1498,61 @@ type idemExpiryCand struct {
 }
 
 // sweepPebbleExpired range-scans Pebble's [0x01][..cutoffMS] expiry index in
-// O(expired) time and bounded memory batches. For every candidate, it verifies
-// under the stripe lock + Pebble writeMu that the key is absent from the
-// overlay and that Pebble's primary key still has expiresAtMS <= cutoffMS
-// before deleting.
-func (s *IdemStore) sweepPebbleExpired(cutoffMS int64) int {
+// O(expired) time, bounded by maxKeys scanned candidates, maxDur wall-clock
+// budget, and ctx cancellation. It persists a cursor across passes so large
+// expiration backlogs drain incrementally without holding reclaimMu long enough
+// to starve overlay flushing or Node.ReclaimSharedWAL(). For every candidate,
+// it verifies under the stripe lock + Pebble writeMu that the key is absent
+// from the overlay and that Pebble's primary key still has
+// expiresAtMS <= cutoffMS before deleting.
+func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxKeys int, maxDur time.Duration) (int, error) {
 	p := s.pebble
 	if p == nil || p.installing.Load() || s.closed.Load() {
-		return 0
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, contextCauseOrErr(ctx)
+	}
+	if maxKeys <= 0 {
+		maxKeys = defaultIdemSweepBatchLimit
+	}
+	if maxDur <= 0 {
+		maxDur = defaultIdemSweepTimeBudget
 	}
 
-	seekKey := []byte{idemPebblePrefixExpiry}
 	upperBound := encodeIdemExpiryUpperBound(cutoffMS)
+	seekKey := []byte{idemPebblePrefixExpiry}
+	if len(p.sweepCursor) > 0 && bytes.Compare(p.sweepCursor, upperBound) < 0 {
+		seekKey = p.sweepCursor
+	}
+	startWall := time.Now()
+	scanned := 0
 	removed := 0
 
-	for {
+	for scanned < maxKeys {
+		if err := ctx.Err(); err != nil {
+			return removed, contextCauseOrErr(ctx)
+		}
+		if scanned > 0 && time.Since(startWall) >= maxDur {
+			return removed, nil
+		}
 		if s.closed.Load() || s.fenced.Load() || p.installing.Load() {
-			return removed
+			return removed, nil
 		}
 
+		chunkLimit := min(idemPebbleSweepChunkSize, maxKeys-scanned)
 		var (
 			cands       []idemExpiryCand
 			nextSeekKey []byte
+			rawScanned  int
 		)
 		p.dbMu.RLock()
 		if p.db == nil {
 			p.dbMu.RUnlock()
-			return removed
+			return removed, nil
 		}
 		iter, err := p.db.NewIter(&pebble.IterOptions{
 			LowerBound: seekKey,
@@ -1285,9 +1560,9 @@ func (s *IdemStore) sweepPebbleExpired(cutoffMS int64) int {
 		})
 		if err != nil {
 			p.dbMu.RUnlock()
-			return removed
+			return removed, err
 		}
-		for valid := iter.First(); valid && len(cands) < idemPebbleSweepBatchSize; valid = iter.Next() {
+		for valid := iter.First(); valid && rawScanned < chunkLimit; valid = iter.Next() {
 			raw := iter.Key()
 			rawCopy := make([]byte, len(raw))
 			copy(rawCopy, raw)
@@ -1300,13 +1575,20 @@ func (s *IdemStore) sweepPebbleExpired(cutoffMS int64) int {
 				})
 			}
 			nextSeekKey = rawCopy
+			rawScanned++
 		}
+		iterErr := iter.Error()
 		_ = iter.Close()
 		p.dbMu.RUnlock()
+		if iterErr != nil {
+			return removed, iterErr
+		}
 
-		if len(cands) == 0 {
+		if rawScanned == 0 {
+			p.sweepCursor = nil
 			break
 		}
+		scanned += rawScanned
 
 		var buckets [idemStripeCount][]idemExpiryCand
 		for _, c := range cands {
@@ -1364,12 +1646,14 @@ func (s *IdemStore) sweepPebbleExpired(cutoffMS int64) int {
 			st.mu.Unlock()
 		}
 
-		if len(cands) < idemPebbleSweepBatchSize {
+		if rawScanned < chunkLimit {
+			p.sweepCursor = nil
 			break
 		}
 		seekKey = append(nextSeekKey, 0x00)
+		p.sweepCursor = seekKey
 	}
-	return removed
+	return removed, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -1442,6 +1726,7 @@ func (s *IdemStore) resetPebbleToEmptyLocked() error {
 	p.setMetaState(term, lsn, hash)
 	p.writeMu.Unlock()
 
+	p.sweepCursor = nil
 	s.clearAllStripes()
 	clear(s.pendingReplicated)
 	s.pendingReplicated = nil
@@ -1751,6 +2036,7 @@ func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snap
 		}
 	}
 	if s.walCoord != nil {
+		s.ensureWALRegistered()
 		if snapLSN > 0 {
 			s.walCoord.ResetShardCheckpoint(s.shardID, snapLSN+1)
 		} else {
@@ -1775,6 +2061,7 @@ func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snap
 		_ = oldDB.Close()
 	}
 
+	p.sweepCursor = nil
 	s.clearAllStripes()
 	clear(s.pendingReplicated)
 	s.pendingReplicated = nil
@@ -1825,6 +2112,7 @@ func (s *IdemStore) wipeDiskSnapshotPebbleLocked(reopen bool) error {
 	p.setMetaState(0, 0, 0)
 	p.writeMu.Unlock()
 
+	p.sweepCursor = nil
 	s.lastSnapLSN = 0
 	s.needsCatchup.Store(false)
 	return errors.Join(closeErr, wipeErr, markerErr, openErr)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -11,9 +12,11 @@ import (
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -611,6 +614,8 @@ type Replica struct {
 
 	slowShrinkMu       sync.Mutex
 	slowShrinkInFlight map[slowShrinkKey]struct{}
+
+	proposalWarn storemetrics.WarnLimiter
 }
 
 type slowShrinkKey struct {
@@ -678,6 +683,7 @@ func NewReplica(cfg ReplicaConfig) (*Replica, error) {
 		stopCancel:      stopCancel,
 		catchupSessions: make(map[uint64]*primaryCatchupSession),
 	}
+	r.follower.SetShardKind(cfg.Kind)
 	if cfg.WALCoord != nil && cfg.WALCoord.WAL() != nil {
 		r.follower.SetWAL(cfg.WALCoord.WAL())
 	}
@@ -1056,6 +1062,64 @@ func (r *Replica) Follower() *Follower { return r.follower }
 
 // Lease returns the shard's monotonic LeaseTracker.
 func (r *Replica) Lease() *LeaseTracker { return r.lease }
+
+// LastProposalErr returns the most recent membership proposal error recorded by
+// this replica, or an empty string if none has occurred.
+func (r *Replica) LastProposalErr() string {
+	if r == nil {
+		return ""
+	}
+	_, lastErr, _ := r.proposalWarn.Snapshot()
+	return lastErr
+}
+
+func (r *Replica) recordProposalResult(ctx context.Context, action, peerID string, err error) {
+	result := "ok"
+	if err != nil {
+		result = "err"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	kind := shardKindNames[shardKindIndex(r.kind)]
+	metrics.IncrStatestoreReplicaProposalsCounter(ctx, 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags: map[string]any{
+			"shard_kind": kind,
+			"action":     action,
+			"result":     result,
+		},
+	})
+	if err == nil {
+		if recovered, prevConsec, suppressed := r.proposalWarn.Succeed(); recovered {
+			slog.Info("replica: membership proposal recovered",
+				"node_id", r.nodeID,
+				"shard_id", r.shardID,
+				"shard_kind", kind,
+				"action", action,
+				"peer_id", peerID,
+				"prev_consecutive_errs", prevConsec,
+				"suppressed_warns", suppressed,
+			)
+		}
+		return
+	}
+	if r.stopCtx.Err() != nil || errors.Is(err, ErrAlreadyExists) {
+		return
+	}
+	if shouldLog, consec, suppressed := r.proposalWarn.Fail(r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), err); shouldLog {
+		slog.Warn("replica: membership proposal failed",
+			"node_id", r.nodeID,
+			"shard_id", r.shardID,
+			"shard_kind", kind,
+			"action", action,
+			"peer_id", peerID,
+			"err", err,
+			"consecutive_errs", consec,
+			"suppressed_warns", suppressed,
+		)
+	}
+}
 
 // Replicator returns the active primary Replicator, or nil if not primary.
 func (r *Replica) Replicator() *Replicator {
@@ -3980,6 +4044,7 @@ func (r *Replica) ProposeShrinkMember(ctx context.Context, targetNodeID string, 
 		ProposerBootID: r.cfg.BootID,
 		NodeID:         targetNodeID,
 	})
+	r.recordProposalResult(ctx, "shrink_in_sync", targetNodeID, err)
 	return err
 }
 
@@ -4093,6 +4158,7 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 						ProposerBootID: r.cfg.BootID,
 						NodeID:         peerID,
 					})
+					r.recordProposalResult(ctx, "abort_expand", peerID, err)
 					if err == nil {
 						r.adoptCommittedPrimaryTable(rep, curTerm, updatedTbl)
 					} else {
@@ -4130,16 +4196,19 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 				return
 			}
 			if localLeaderCtrl {
-				_ = r.cfg.Controller.ProposeLatencyShrink(ctx, r.shardID, peerID, r.nodeID, r.cfg.BootID, curTerm, useEpoch)
+				err := r.cfg.Controller.ProposeLatencyShrink(ctx, r.shardID, peerID, r.nodeID, r.cfg.BootID, curTerm, useEpoch)
+				r.recordProposalResult(ctx, "latency_shrink", peerID, err)
 			}
 			return
 		}
 		if localLeaderCtrl {
-			_ = r.cfg.Controller.ProposeTimeoutShrink(ctx, r.shardID, peerID, r.nodeID, r.cfg.BootID, curTerm, useEpoch)
+			err := r.cfg.Controller.ProposeTimeoutShrink(ctx, r.shardID, peerID, r.nodeID, r.cfg.BootID, curTerm, useEpoch)
+			r.recordProposalResult(ctx, "timeout_shrink", peerID, err)
 			return
 		}
 		if r.cfg.LeaderShrinkFunc != nil {
-			_ = r.cfg.LeaderShrinkFunc(ctx, r.shardID, peerID, r.nodeID, r.cfg.BootID, curTerm, useEpoch)
+			err := r.cfg.LeaderShrinkFunc(ctx, r.shardID, peerID, r.nodeID, r.cfg.BootID, curTerm, useEpoch)
+			r.recordProposalResult(ctx, "timeout_shrink", peerID, err)
 			return
 		}
 		t := r.currentTableForPropose()
@@ -4150,7 +4219,7 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 		if !ok || shard.Term != curTerm || shard.Primary != r.nodeID || len(shard.InSync) <= 1 || !slices.Contains(shard.InSync, peerID) || shard.Primary == peerID {
 			return
 		}
-		_, _ = r.propose(ctx, Command{
+		_, err := r.propose(ctx, Command{
 			Type:           CmdShrinkInSync,
 			ShardID:        r.shardID,
 			ExpectedEpoch:  shard.Epoch,
@@ -4159,6 +4228,7 @@ func (r *Replica) handleSlowFollower(peerID string, isHardTimeout bool, p99US ui
 			ProposerBootID: r.cfg.BootID,
 			NodeID:         peerID,
 		})
+		r.recordProposalResult(ctx, "shrink_in_sync", peerID, err)
 	}()
 }
 
@@ -4206,6 +4276,7 @@ func (r *Replica) handleBeginExpand(expectedTerm uint64, peerID string, peerBoot
 			NodeID:          peerID,
 		})
 		cancel()
+		r.recordProposalResult(r.stopCtx, "begin_expand", peerID, err)
 		if err == nil {
 			r.adoptCommittedPrimaryTable(rep, expectedTerm, updatedTbl)
 			return
@@ -4268,6 +4339,7 @@ func (r *Replica) handleExpandingReady(expectedTerm uint64, peerID string, peerB
 			NodeID:          peerID,
 		})
 		cancel()
+		r.recordProposalResult(r.stopCtx, "expand_in_sync", peerID, err)
 		if err == nil {
 			r.adoptCommittedPrimaryTable(rep, expectedTerm, updatedTbl)
 			return
@@ -4310,6 +4382,7 @@ func (r *Replica) abortIneligibleExpand(rep *Replicator, expectedTerm uint64, pe
 		NodeID:         peerID,
 	})
 	abortCancel()
+	r.recordProposalResult(r.stopCtx, "abort_expand", peerID, abortErr)
 	if abortErr == nil {
 		r.adoptCommittedPrimaryTable(rep, expectedTerm, abortedTbl)
 	}

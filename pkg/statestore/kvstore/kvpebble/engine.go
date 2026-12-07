@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -97,6 +98,38 @@ type bgError struct {
 	seq uint64
 }
 
+// PebbleHealthStats reports Pebble background error and write-stall health
+// counters for a kvpebble Engine.
+type PebbleHealthStats struct {
+	CompactionErrors  uint64
+	FlushErrors       uint64
+	OtherBgErrors     uint64
+	WriteStallCount   uint64
+	WriteStallsActive int32
+	LastBgErr         string
+}
+
+const pebbleEventLogInterval = 5 * time.Second
+
+type eventLogLimiter struct {
+	lastNS     atomic.Int64
+	suppressed atomic.Uint64
+}
+
+func (l *eventLogLimiter) allow(interval time.Duration) (bool, uint64) {
+	now := time.Now().UnixNano()
+	last := l.lastNS.Load()
+	if last != 0 && now-last < int64(interval) {
+		l.suppressed.Add(1)
+		return false, 0
+	}
+	if !l.lastNS.CompareAndSwap(last, now) {
+		l.suppressed.Add(1)
+		return false, 0
+	}
+	return true, l.suppressed.Swap(0)
+}
+
 // Engine is a kvstore.Engine on one Pebble database.  no method can be
 // called after Close.
 type Engine struct {
@@ -140,7 +173,18 @@ type Engine struct {
 	// WriteStallBegin/WriteStallEnd.  stallWake wakes a flush waiting for a
 	// transient write stall to clear.
 	writeStallCount atomic.Int32
+	writeStallTotal atomic.Uint64
 	stallWake       chan struct{}
+
+	// Lock-free health counters and rate limiters for Pebble EventListener.
+	compactionErrors atomic.Uint64
+	flushErrors      atomic.Uint64
+	otherBgErrors    atomic.Uint64
+	lastBgErrMsg     atomic.Pointer[string]
+	compactionErrLog eventLogLimiter
+	flushErrLog      eventLogLimiter
+	otherBgErrLog    eventLogLimiter
+	writeStallLog    eventLogLimiter
 
 	// bgErr receives flush and uncategorized background errors reported by
 	// Pebble so an active FlushContext returns promptly instead of waiting
@@ -202,18 +246,7 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 		L0StopWritesThreshold:       l0StopWritesThreshold,
 		EventListener: &pebble.EventListener{
 			BackgroundError: func(err error) {
-				if err == nil {
-					return
-				}
-				if e.consumeCategorizedBgError(err) {
-					return
-				}
-				e.recordOtherBgError(err)
-				select {
-				case e.bgErr <- err:
-				default:
-				}
-				e.signalStallWake()
+				e.onBackgroundError(err)
 			},
 			CompactionBegin: func(info pebble.CompactionInfo) {
 				e.bgJobMu.Lock()
@@ -221,23 +254,7 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 				e.bgJobMu.Unlock()
 			},
 			CompactionEnd: func(info pebble.CompactionInfo) {
-				e.bgJobMu.Lock()
-				startSeq, ok := e.compactSeq[info.JobID]
-				delete(e.compactSeq, info.JobID)
-				if !isIgnoredCompactionErr(info.Err) {
-					e.bgErrSeq++
-					e.lastCompactionErr.Store(&bgError{err: info.Err, seq: e.bgErrSeq})
-					e.appendCategorizedErrLocked(info.Err)
-				} else if ok && info.Err == nil {
-					if cur := e.lastCompactionErr.Load(); cur != nil && cur.seq <= startSeq {
-						e.lastCompactionErr.Store(nil)
-					}
-					if cur := e.lastOtherBgErr.Load(); cur != nil && cur.seq <= startSeq {
-						e.lastOtherBgErr.Store(nil)
-					}
-				}
-				e.bgJobMu.Unlock()
-				e.signalStallWake()
+				e.onCompactionEnd(info)
 			},
 			FlushBegin: func(info pebble.FlushInfo) {
 				e.bgJobMu.Lock()
@@ -245,42 +262,13 @@ func open(opts Options, mustExist bool) (*Engine, error) {
 				e.bgJobMu.Unlock()
 			},
 			FlushEnd: func(info pebble.FlushInfo) {
-				e.bgJobMu.Lock()
-				startSeq, ok := e.flushSeq[info.JobID]
-				delete(e.flushSeq, info.JobID)
-				failed := !isIgnoredFlushErr(info.Err)
-				if failed {
-					e.bgErrSeq++
-					e.lastFlushErr.Store(&bgError{err: info.Err, seq: e.bgErrSeq})
-					e.appendCategorizedErrLocked(info.Err)
-				} else if ok {
-					if cur := e.lastFlushErr.Load(); cur != nil && cur.seq <= startSeq {
-						e.lastFlushErr.Store(nil)
-					}
-					if cur := e.lastOtherBgErr.Load(); cur != nil && cur.seq <= startSeq {
-						e.lastOtherBgErr.Store(nil)
-					}
-				}
-				e.bgJobMu.Unlock()
-				if failed {
-					select {
-					case e.bgErr <- info.Err:
-					default:
-					}
-				}
-				e.signalStallWake()
+				e.onFlushEnd(info)
 			},
-			WriteStallBegin: func(pebble.WriteStallBeginInfo) {
-				e.writeStallCount.Add(1)
+			WriteStallBegin: func(info pebble.WriteStallBeginInfo) {
+				e.onWriteStallBegin(info)
 			},
 			WriteStallEnd: func() {
-				for {
-					cur := e.writeStallCount.Load()
-					if cur <= 0 || e.writeStallCount.CompareAndSwap(cur, cur-1) {
-						break
-					}
-				}
-				e.signalStallWake()
+				e.onWriteStallEnd()
 			},
 		},
 	}
@@ -481,6 +469,129 @@ func (e *Engine) consumeCategorizedBgError(err error) bool {
 		}
 	}
 	return false
+}
+
+func (e *Engine) setLastBgErrMsg(err error) {
+	if err == nil {
+		return
+	}
+	msg := err.Error()
+	e.lastBgErrMsg.Store(&msg)
+}
+
+func (e *Engine) onBackgroundError(err error) {
+	if err == nil {
+		return
+	}
+	if e.consumeCategorizedBgError(err) {
+		return
+	}
+	e.recordOtherBgError(err)
+	e.otherBgErrors.Add(1)
+	e.setLastBgErrMsg(err)
+	if ok, suppressed := e.otherBgErrLog.allow(pebbleEventLogInterval); ok {
+		slog.Error("kvpebble: background error", "err", err, "suppressed", suppressed)
+	}
+	select {
+	case e.bgErr <- err:
+	default:
+	}
+	e.signalStallWake()
+}
+
+func (e *Engine) onCompactionEnd(info pebble.CompactionInfo) {
+	e.bgJobMu.Lock()
+	startSeq, ok := e.compactSeq[info.JobID]
+	delete(e.compactSeq, info.JobID)
+	failed := !isIgnoredCompactionErr(info.Err)
+	if failed {
+		e.bgErrSeq++
+		e.lastCompactionErr.Store(&bgError{err: info.Err, seq: e.bgErrSeq})
+		e.appendCategorizedErrLocked(info.Err)
+	} else if ok && info.Err == nil {
+		if cur := e.lastCompactionErr.Load(); cur != nil && cur.seq <= startSeq {
+			e.lastCompactionErr.Store(nil)
+		}
+		if cur := e.lastOtherBgErr.Load(); cur != nil && cur.seq <= startSeq {
+			e.lastOtherBgErr.Store(nil)
+		}
+	}
+	e.bgJobMu.Unlock()
+	if failed {
+		e.compactionErrors.Add(1)
+		e.setLastBgErrMsg(info.Err)
+		if allow, suppressed := e.compactionErrLog.allow(pebbleEventLogInterval); allow {
+			slog.Error("kvpebble: compaction error", "job_id", info.JobID, "err", info.Err, "suppressed", suppressed)
+		}
+	}
+	e.signalStallWake()
+}
+
+func (e *Engine) onFlushEnd(info pebble.FlushInfo) {
+	e.bgJobMu.Lock()
+	startSeq, ok := e.flushSeq[info.JobID]
+	delete(e.flushSeq, info.JobID)
+	failed := !isIgnoredFlushErr(info.Err)
+	if failed {
+		e.bgErrSeq++
+		e.lastFlushErr.Store(&bgError{err: info.Err, seq: e.bgErrSeq})
+		e.appendCategorizedErrLocked(info.Err)
+	} else if ok {
+		if cur := e.lastFlushErr.Load(); cur != nil && cur.seq <= startSeq {
+			e.lastFlushErr.Store(nil)
+		}
+		if cur := e.lastOtherBgErr.Load(); cur != nil && cur.seq <= startSeq {
+			e.lastOtherBgErr.Store(nil)
+		}
+	}
+	e.bgJobMu.Unlock()
+	if failed {
+		e.flushErrors.Add(1)
+		e.setLastBgErrMsg(info.Err)
+		if allow, suppressed := e.flushErrLog.allow(pebbleEventLogInterval); allow {
+			slog.Error("kvpebble: flush error", "job_id", info.JobID, "err", info.Err, "suppressed", suppressed)
+		}
+		select {
+		case e.bgErr <- info.Err:
+		default:
+		}
+	}
+	e.signalStallWake()
+}
+
+func (e *Engine) onWriteStallBegin(info pebble.WriteStallBeginInfo) {
+	active := e.writeStallCount.Add(1)
+	e.writeStallTotal.Add(1)
+	if allow, suppressed := e.writeStallLog.allow(pebbleEventLogInterval); allow {
+		slog.Warn("kvpebble: write stall begin", "reason", info.Reason, "active_stalls", active, "suppressed", suppressed)
+	}
+}
+
+func (e *Engine) onWriteStallEnd() {
+	for {
+		cur := e.writeStallCount.Load()
+		if cur <= 0 || e.writeStallCount.CompareAndSwap(cur, cur-1) {
+			break
+		}
+	}
+	e.signalStallWake()
+}
+
+// HealthStats returns a lock-free snapshot of Pebble background error and
+// write-stall health counters.
+func (e *Engine) HealthStats() PebbleHealthStats {
+	var lastErr string
+	if p := e.lastBgErrMsg.Load(); p != nil {
+		lastErr = *p
+	}
+	return PebbleHealthStats{
+		CompactionErrors:  e.compactionErrors.Load(),
+		FlushErrors:       e.flushErrors.Load(),
+		OtherBgErrors:     e.otherBgErrors.Load(),
+		WriteStallCount:   e.writeStallTotal.Load(),
+		WriteStallsActive: e.writeStallCount.Load(),
+		LastBgErr:         lastErr,
+	}
 }
 
 func (e *Engine) recordFlushError(err error) {

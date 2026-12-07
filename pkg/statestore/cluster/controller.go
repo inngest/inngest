@@ -10,7 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 const (
@@ -95,6 +97,15 @@ const (
 	// DefaultMaxConcurrentReplicaMoves caps in-flight voluntary RF+1 moves per
 	// shard kind so snapshot catch-up never swamps cluster disk or network I/O.
 	DefaultMaxConcurrentReplicaMoves = 1
+	// DefaultReplicaMoveTimeout is the maximum duration a voluntary RF+1 move
+	// may remain in flight without toNode joining InSync before the controller
+	// aborts it back to RF so one stuck target cannot wedge rebalancing for the
+	// entire shard kind.
+	DefaultReplicaMoveTimeout = 5 * time.Minute
+	// DefaultReplicaMoveAbortCooldown is the cooldown duration before
+	// re-attempting a voluntary replica move to the same (shardID, toNode) pair
+	// after a timeout abort.
+	DefaultReplicaMoveAbortCooldown = 2 * time.Minute
 )
 
 type leaseBookProvider interface {
@@ -145,6 +156,8 @@ type ControllerConfig struct {
 	ReplicaRebalanceSettle         time.Duration
 	ReplicaRebalanceInterval       time.Duration
 	MaxConcurrentReplicaMoves      int
+	ReplicaMoveTimeout             time.Duration
+	ReplicaMoveAbortCooldown       time.Duration
 	DisableReplicaRebalance        bool
 	TransferPrimaryFunc            TransferPrimaryFunc
 	PrimaryShrinkFunc              PrimaryShrinkFunc
@@ -233,6 +246,12 @@ func (cfg ControllerConfig) withDefaults() ControllerConfig {
 	if cfg.MaxConcurrentReplicaMoves <= 0 {
 		cfg.MaxConcurrentReplicaMoves = DefaultMaxConcurrentReplicaMoves
 	}
+	if cfg.ReplicaMoveTimeout <= 0 {
+		cfg.ReplicaMoveTimeout = DefaultReplicaMoveTimeout
+	}
+	if cfg.ReplicaMoveAbortCooldown <= 0 {
+		cfg.ReplicaMoveAbortCooldown = DefaultReplicaMoveAbortCooldown
+	}
 	return cfg
 }
 
@@ -247,8 +266,25 @@ type termTimer struct {
 }
 
 type replicaMovePlan struct {
-	fromNode string
-	toNode   string
+	fromNode     string
+	toNode       string
+	startedAt    time.Duration
+	hasStartedAt bool
+}
+
+// ControllerDebug is a read-only operational snapshot of the cluster
+// Controller's recent reconciliation steps, errors, and tracked state.
+type ControllerDebug struct {
+	StepsTotal              uint64 `json:"steps_total"`
+	SyncBudgetExceededTotal uint64 `json:"sync_budget_exceeded_total,omitempty"`
+	LastStepErr             string `json:"last_step_err,omitempty"`
+	LastActionErr           string `json:"last_action_err,omitempty"`
+	LastActionErrAt         int64  `json:"last_action_err_at,omitempty"`
+	RebalanceInFlight       bool   `json:"rebalance_in_flight,omitempty"`
+	ActiveReplicaMoves      int    `json:"active_replica_moves,omitempty"`
+	SlowFollowersTracked    int    `json:"slow_followers_tracked,omitempty"`
+	SlowPrimariesTracked    int    `json:"slow_primaries_tracked,omitempty"`
+	WipedPrimariesBlocked   int    `json:"wiped_primaries_blocked,omitempty"`
 }
 
 type slowFollowerTimer struct {
@@ -286,20 +322,38 @@ type Controller struct {
 	lastShrinkAt              map[shardNodeKey]time.Duration
 	nodeDeadSince             map[string]time.Duration
 	shardHealthySince         map[uint32]termTimer
-	replicaRebalanceTerm      uint64
-	activeReplicaMoves        map[uint32]replicaMovePlan
-	replicaPoolHealthySince   map[ShardKind]termTimer
-	replicaPoolEligibleKey    map[ShardKind]string
-	lastReplicaMoveStartedAt  map[ShardKind]time.Duration
-	hasStartedReplicaMove     map[ShardKind]bool
-	lastRebalanceAt           time.Duration
-	hasRebalanced             bool
-	lastRebalanceShardID      uint32
-	lastRebalanceTargetTerm   uint64
-	rebalanceInFlight         bool
-	rebalanceInFlightShardID  uint32
-	rebalanceInFlightFromTerm uint64
-	rebalanceWG               sync.WaitGroup
+	replicaRebalanceTerm       uint64
+	activeReplicaMoves         map[uint32]replicaMovePlan
+	abortedReplicaMoveCooldown map[shardNodeKey]time.Duration
+	replicaPoolHealthySince    map[ShardKind]termTimer
+	replicaPoolEligibleKey     map[ShardKind]string
+	lastReplicaMoveStartedAt   map[ShardKind]time.Duration
+	hasStartedReplicaMove      map[ShardKind]bool
+	lastRebalanceAt            time.Duration
+	hasRebalanced              bool
+	lastRebalanceShardID       uint32
+	lastRebalanceTargetTerm    uint64
+	rebalanceInFlight          bool
+	rebalanceInFlightShardID   uint32
+	rebalanceInFlightFromTerm  uint64
+	rebalanceWG                sync.WaitGroup
+
+	stepsTotal              uint64
+	syncBudgetExceededTotal uint64
+	lastStepErr             string
+	lastActionErr           string
+	lastActionErrAt         int64
+
+	warnStep      storemetrics.WarnLimiter
+	warnBudget    storemetrics.WarnLimiter
+	warnElect     storemetrics.WarnLimiter
+	warnShrink    storemetrics.WarnLimiter
+	warnDegrade   storemetrics.WarnLimiter
+	warnTransfer  storemetrics.WarnLimiter
+	warnReplace   storemetrics.WarnLimiter
+	warnRebalance storemetrics.WarnLimiter
+	warnBreaker   storemetrics.WarnLimiter
+	warnFailover  storemetrics.WarnLimiter
 
 	running bool
 	cancel  context.CancelFunc
@@ -321,11 +375,180 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		lastShrinkAt:          map[shardNodeKey]time.Duration{},
 		nodeDeadSince:            map[string]time.Duration{},
 		shardHealthySince:        map[uint32]termTimer{},
-		activeReplicaMoves:       map[uint32]replicaMovePlan{},
-		replicaPoolHealthySince:  map[ShardKind]termTimer{},
-		replicaPoolEligibleKey:   map[ShardKind]string{},
-		lastReplicaMoveStartedAt: map[ShardKind]time.Duration{},
-		hasStartedReplicaMove:    map[ShardKind]bool{},
+		activeReplicaMoves:         map[uint32]replicaMovePlan{},
+		abortedReplicaMoveCooldown: map[shardNodeKey]time.Duration{},
+		replicaPoolHealthySince:    map[ShardKind]termTimer{},
+		replicaPoolEligibleKey:     map[ShardKind]string{},
+		lastReplicaMoveStartedAt:   map[ShardKind]time.Duration{},
+		hasStartedReplicaMove:      map[ShardKind]bool{},
+	}
+}
+
+// DebugSnapshot returns a read-only operational snapshot of the Controller's
+// step counters, recent errors, in-flight rebalances, and tracked timers.
+func (c *Controller) DebugSnapshot() ControllerDebug {
+	if c == nil {
+		return ControllerDebug{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	activeMoves := len(c.activeReplicaMoves)
+	return ControllerDebug{
+		StepsTotal:              c.stepsTotal,
+		SyncBudgetExceededTotal: c.syncBudgetExceededTotal,
+		LastStepErr:             c.lastStepErr,
+		LastActionErr:           c.lastActionErr,
+		LastActionErrAt:         c.lastActionErrAt,
+		RebalanceInFlight:       c.rebalanceInFlight || activeMoves > 0,
+		ActiveReplicaMoves:      activeMoves,
+		SlowFollowersTracked:    len(c.slowFollowerSince),
+		SlowPrimariesTracked:    len(c.slowPrimarySince),
+		WipedPrimariesBlocked:   len(c.wipedPrimaryLogAt),
+	}
+}
+
+func recordControllerStepMetric(ctx context.Context, result string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	metrics.IncrStatestoreControllerStepsCounter(ctx, 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags:    map[string]any{"result": result},
+	})
+}
+
+func recordControllerActionMetric(ctx context.Context, action, result string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	metrics.IncrStatestoreControllerActionsCounter(ctx, 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags: map[string]any{
+			"action": action,
+			"result": result,
+		},
+	})
+}
+
+func recordControllerFailoverBlockedMetric(ctx context.Context, reason string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	metrics.IncrStatestoreControllerFailoverBlockedCounter(ctx, 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags:    map[string]any{"reason": reason},
+	})
+}
+
+func (c *Controller) warnLimiterForAction(action string) *storemetrics.WarnLimiter {
+	switch action {
+	case "elect_primary":
+		return &c.warnElect
+	case "slow_follower_shrink":
+		return &c.warnShrink
+	case "mark_degraded":
+		return &c.warnDegrade
+	case "slow_primary_transfer":
+		return &c.warnTransfer
+	case "replace_replica":
+		return &c.warnReplace
+	default:
+		return &c.warnRebalance
+	}
+}
+
+func (c *Controller) recordStepOutcome(ctx context.Context, result string, err error) {
+	c.mu.Lock()
+	c.stepsTotal++
+	if result == "sync_budget_exceeded" {
+		c.syncBudgetExceededTotal++
+	}
+	if err != nil {
+		c.lastStepErr = err.Error()
+	}
+	c.mu.Unlock()
+	recordControllerStepMetric(ctx, result)
+	if result == "ok" {
+		if recovered, prevConsec, suppressed := c.warnStep.Succeed(); recovered {
+			slog.Info("controller: reconciliation step recovered",
+				"prev_consecutive_errs", prevConsec,
+				"suppressed_warns", suppressed,
+			)
+		}
+	}
+}
+
+func (c *Controller) recordSyncBudgetCutoff(ctx context.Context, stage string, nowMono time.Duration) {
+	c.recordStepOutcome(ctx, "sync_budget_exceeded", nil)
+	if shouldLog, consec, suppressed := c.warnBudget.Fail(nowMono, c.cfg.Clock.Now(), errors.New(stage)); shouldLog {
+		slog.Warn("controller: sync RPC budget exceeded; deferring remaining actions",
+			"stage", stage,
+			"consecutive", consec,
+			"suppressed_warns", suppressed,
+		)
+	}
+}
+
+func (c *Controller) recordActionOK(ctx context.Context, action string) {
+	recordControllerActionMetric(ctx, action, "ok")
+	if recovered, prevConsec, suppressed := c.warnLimiterForAction(action).Succeed(); recovered {
+		slog.Info("controller: action recovered",
+			"action", action,
+			"prev_consecutive_errs", prevConsec,
+			"suppressed_warns", suppressed,
+		)
+	}
+}
+
+func (c *Controller) recordActionErr(ctx context.Context, action string, nowMono time.Duration, err error, attrs ...any) {
+	recordControllerActionMetric(ctx, action, "err")
+	nowWall := c.cfg.Clock.Now()
+	c.mu.Lock()
+	if err != nil {
+		c.lastActionErr = err.Error()
+	}
+	if !nowWall.IsZero() {
+		c.lastActionErrAt = nowWall.UnixMilli()
+	}
+	c.mu.Unlock()
+	if shouldLog, consec, suppressed := c.warnLimiterForAction(action).Fail(nowMono, nowWall, err); shouldLog {
+		logAttrs := make([]any, 0, len(attrs)+8)
+		logAttrs = append(logAttrs, "action", action, "err", err, "consecutive_errs", consec, "suppressed_warns", suppressed)
+		logAttrs = append(logAttrs, attrs...)
+		slog.Warn("controller: action failed", logAttrs...)
+	}
+}
+
+func (c *Controller) recordActionSkippedBudget(ctx context.Context, action string, nowMono time.Duration, attrs ...any) {
+	recordControllerActionMetric(ctx, action, "skipped_budget")
+	if shouldLog, consec, suppressed := c.warnBudget.Fail(nowMono, c.cfg.Clock.Now(), errors.New(action)); shouldLog {
+		logAttrs := make([]any, 0, len(attrs)+6)
+		logAttrs = append(logAttrs, "action", action, "consecutive", consec, "suppressed_warns", suppressed)
+		logAttrs = append(logAttrs, attrs...)
+		slog.Warn("controller: action skipped due to sync budget or failed node", logAttrs...)
+	}
+}
+
+func (c *Controller) recordActionCircuitBreaker(ctx context.Context, action string, nowMono time.Duration, attrs ...any) {
+	recordControllerActionMetric(ctx, action, "blocked_circuit_breaker")
+	if shouldLog, consec, suppressed := c.warnBreaker.Fail(nowMono, c.cfg.Clock.Now(), ErrCircuitBreakerOpen); shouldLog {
+		logAttrs := make([]any, 0, len(attrs)+6)
+		logAttrs = append(logAttrs, "action", action, "consecutive", consec, "suppressed_warns", suppressed)
+		logAttrs = append(logAttrs, attrs...)
+		slog.Warn("controller: action blocked by circuit breaker", logAttrs...)
+	}
+}
+
+func (c *Controller) recordFailoverBlocked(ctx context.Context, reason string, nowMono time.Duration, logWarn bool, attrs ...any) {
+	recordControllerFailoverBlockedMetric(ctx, reason)
+	if !logWarn {
+		return
+	}
+	if shouldLog, consec, suppressed := c.warnFailover.Fail(nowMono, c.cfg.Clock.Now(), errors.New(reason)); shouldLog {
+		logAttrs := make([]any, 0, len(attrs)+6)
+		logAttrs = append(logAttrs, "reason", reason, "consecutive", consec, "suppressed_warns", suppressed)
+		logAttrs = append(logAttrs, attrs...)
+		slog.Warn("controller: shard failover blocked", logAttrs...)
 	}
 }
 
@@ -422,7 +645,15 @@ func (c *Controller) loop(ctx context.Context, cancel context.CancelFunc, stopCh
 		case <-ctx.Done():
 			return
 		case <-tickCh:
-			_ = c.step(ctx, true)
+			if err := c.step(ctx, true); err != nil && ctx.Err() == nil {
+				if shouldLog, consec, suppressed := c.warnStep.Fail(c.cfg.Clock.MonoNow(), c.cfg.Clock.Now(), err); shouldLog {
+					slog.Warn("controller: reconciliation step failed",
+						"err", err,
+						"consecutive_errs", consec,
+						"suppressed_warns", suppressed,
+					)
+				}
+			}
 			scheduleNext()
 		}
 	}
@@ -478,6 +709,7 @@ func (c *Controller) Step(ctx context.Context) error {
 
 func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	if err := ctx.Err(); err != nil {
+		c.recordStepOutcome(ctx, "err", err)
 		return err
 	}
 
@@ -485,9 +717,11 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	leaderTerm, fenced, t, reports, graceUntil, isLeader := c.leaderSnapshot()
 	if !isLeader {
 		c.clearRebalanceHealth()
+		c.recordStepOutcome(ctx, "not_leader", nil)
 		return nil
 	}
 	if t == nil || len(t.Shards) == 0 {
+		c.recordStepOutcome(ctx, "ok", nil)
 		return nil
 	}
 	c.updateDeadTracking(t, reports, nowMono)
@@ -498,6 +732,19 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	// report and prior-leader leases expire safely.
 	if nowMono < graceUntil {
 		c.clearRebalanceHealth()
+		for _, shardID := range sortedShardIDs(t) {
+			shard := t.Shards[shardID]
+			if shard.Primary == "" || !c.isNodeLive(t, reports, shard.Primary, nowMono) || !t.IsPrimaryBootCurrent(shardID) {
+				c.recordFailoverBlocked(ctx, "grace_window", nowMono, true,
+					"shard_id", shardID,
+					"shard_kind", shard.Kind.String(),
+					"primary", shard.Primary,
+					"grace_remaining", graceUntil-nowMono,
+				)
+				break
+			}
+		}
+		c.recordStepOutcome(ctx, "grace_window", nil)
 		return nil
 	}
 
@@ -519,14 +766,23 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		next, err := proposeCmd(cmd)
 		if err != nil {
 			if ctx.Err() != nil {
+				c.recordStepOutcome(ctx, "err", ctx.Err())
 				return ctx.Err()
 			}
 			if errors.Is(err, ErrNotLeader) {
 				c.clearRebalanceHealth()
+				c.recordStepOutcome(ctx, "not_leader", nil)
 				return nil
 			}
+			c.recordActionErr(ctx, "elect_primary", c.cfg.Clock.MonoNow(), err,
+				"shard_id", cmd.ShardID,
+				"candidate", cmd.NodeID,
+				"expected_term", cmd.ExpectedTerm,
+				"expected_epoch", cmd.ExpectedEpoch,
+			)
 			continue
 		}
+		c.recordActionOK(ctx, "elect_primary")
 		if next != nil {
 			c.mu.Lock()
 			delete(c.initPrimarySince, cmd.ShardID)
@@ -622,10 +878,25 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 						c.mu.Unlock()
 						continue
 					}
-					if c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) && c.AllowLatencyShrink(t, shard.ShardID, followerID, nowMono) {
+					if c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) {
+						if !c.AllowLatencyShrink(t, shard.ShardID, followerID, nowMono) {
+							c.recordActionCircuitBreaker(ctx, "slow_follower_shrink", c.cfg.Clock.MonoNow(),
+								"shard_id", shard.ShardID,
+								"shard_kind", shard.Kind.String(),
+								"primary", shard.Primary,
+								"follower", followerID,
+								"ack_p99_us", ackUS,
+							)
+							continue
+						}
 						var shrinkErr error
 						if c.cfg.PrimaryShrinkFunc != nil {
 							if syncBudgetExceeded() || nodeSyncFailed(shard.Primary) {
+								c.recordActionSkippedBudget(ctx, "slow_follower_shrink", c.cfg.Clock.MonoNow(),
+									"shard_id", shard.ShardID,
+									"primary", shard.Primary,
+									"follower", followerID,
+								)
 								break
 							}
 							shrinkErr = c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, shard.ShardID, followerID, shard.Term, shard.Epoch)
@@ -636,11 +907,24 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 								if curTbl := c.coord.Table(); curTbl != nil {
 									curReports := c.coord.LatestReports()
 									if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegradedLive(curTbl, curReports, c.cfg.Clock.MonoNow(), followerID) {
-										_, _ = proposeCmd(Command{
+										if _, degErr := proposeCmd(Command{
 											Type:     CmdSetNodeDegraded,
 											NodeID:   followerID,
 											Degraded: new(true),
-										})
+										}); degErr != nil {
+											if ctx.Err() != nil {
+												c.recordStepOutcome(ctx, "err", ctx.Err())
+												return ctx.Err()
+											}
+											if !errors.Is(degErr, ErrNotLeader) {
+												c.recordActionErr(ctx, "mark_degraded", c.cfg.Clock.MonoNow(), degErr,
+													"node_id", followerID,
+													"shard_id", shard.ShardID,
+												)
+											}
+										} else {
+											c.recordActionOK(ctx, "mark_degraded")
+										}
 									}
 								}
 							}
@@ -648,11 +932,13 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 							shrinkErr = c.ProposeLatencyShrink(ctx, shard.ShardID, followerID, shard.Primary, primaryBootID, shard.Term, shard.Epoch)
 						}
 						if shrinkErr == nil {
+							c.recordActionOK(ctx, "slow_follower_shrink")
 							c.mu.Lock()
 							delete(c.slowFollowerSince, key)
 							c.mu.Unlock()
 							t = c.coord.Table()
 							if t == nil {
+								c.recordStepOutcome(ctx, "ok", nil)
 								return nil
 							}
 							updatedShard, stillExists := t.Shards[shardID]
@@ -661,7 +947,15 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 							}
 							shard = updatedShard
 						} else if ctx.Err() != nil {
+							c.recordStepOutcome(ctx, "err", ctx.Err())
 							return ctx.Err()
+						} else if !errors.Is(shrinkErr, ErrCircuitBreakerOpen) {
+							c.recordActionErr(ctx, "slow_follower_shrink", c.cfg.Clock.MonoNow(), shrinkErr,
+								"shard_id", shard.ShardID,
+								"shard_kind", shard.Kind.String(),
+								"primary", shard.Primary,
+								"follower", followerID,
+							)
 						}
 						if syncBudgetExceeded() {
 							break
@@ -677,6 +971,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	}
 
 	if syncBudgetExceeded() {
+		c.recordSyncBudgetCutoff(ctx, "slow_follower_shrink", c.cfg.Clock.MonoNow())
 		return nil
 	}
 
@@ -719,9 +1014,15 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		}
 		if c.cfg.TransferPrimaryFunc != nil {
 			if nodeSyncFailed(shard.Primary) {
+				c.recordActionSkippedBudget(ctx, "slow_primary_transfer", c.cfg.Clock.MonoNow(),
+					"shard_id", shard.ShardID,
+					"from_node", shard.Primary,
+					"to_node", target,
+				)
 				continue
 			}
 			if err := c.cfg.TransferPrimaryFunc(ctx, shard.Primary, shard.ShardID, target, shard.Term); err == nil {
+				c.recordActionOK(ctx, "slow_primary_transfer")
 				c.mu.Lock()
 				delete(c.slowPrimarySince, shardID)
 				delete(c.initPrimarySince, shardID)
@@ -731,9 +1032,16 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 					t = cur
 				}
 			} else if ctx.Err() != nil {
+				c.recordStepOutcome(ctx, "err", ctx.Err())
 				return ctx.Err()
 			} else {
 				markFailedSyncNode(shard.Primary, err)
+				c.recordActionErr(ctx, "slow_primary_transfer", c.cfg.Clock.MonoNow(), err,
+					"shard_id", shard.ShardID,
+					"shard_kind", shard.Kind.String(),
+					"from_node", shard.Primary,
+					"to_node", target,
+				)
 			}
 			if syncBudgetExceeded() {
 				break
@@ -755,6 +1063,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 			CandidateBootID: t.Nodes[target].BootID,
 		})
 		if err == nil {
+			c.recordActionOK(ctx, "slow_primary_transfer")
 			c.mu.Lock()
 			delete(c.slowPrimarySince, shardID)
 			delete(c.initPrimarySince, shardID)
@@ -762,14 +1071,24 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 			c.mu.Unlock()
 			t = next
 		} else if ctx.Err() != nil {
+			c.recordStepOutcome(ctx, "err", ctx.Err())
 			return ctx.Err()
 		} else if errors.Is(err, ErrNotLeader) {
 			c.clearRebalanceHealth()
+			c.recordStepOutcome(ctx, "not_leader", nil)
 			return nil
+		} else {
+			c.recordActionErr(ctx, "slow_primary_transfer", c.cfg.Clock.MonoNow(), err,
+				"shard_id", shard.ShardID,
+				"shard_kind", shard.Kind.String(),
+				"from_node", shard.Primary,
+				"to_node", target,
+			)
 		}
 	}
 
 	if syncBudgetExceeded() {
+		c.recordSyncBudgetCutoff(ctx, "slow_primary_transfer", c.cfg.Clock.MonoNow())
 		return nil
 	}
 
@@ -832,18 +1151,32 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 				continue
 			}
 			if nodeSyncFailed(shard.Primary) {
+				c.recordActionSkippedBudget(ctx, "replace_replica", c.cfg.Clock.MonoNow(),
+					"shard_id", cmd.ShardID,
+					"cmd", cmd.Type,
+					"primary", shard.Primary,
+					"node_id", cmd.NodeID,
+				)
 				continue
 			}
 			if err := c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, cmd.ShardID, cmd.NodeID, shard.Term, shard.Epoch); err != nil {
 				if ctx.Err() != nil {
+					c.recordStepOutcome(ctx, "err", ctx.Err())
 					return ctx.Err()
 				}
 				markFailedSyncNode(shard.Primary, err)
+				c.recordActionErr(ctx, "replace_replica", c.cfg.Clock.MonoNow(), err,
+					"shard_id", cmd.ShardID,
+					"cmd", cmd.Type,
+					"primary", shard.Primary,
+					"node_id", cmd.NodeID,
+				)
 				if syncBudgetExceeded() {
 					break
 				}
 				continue
 			}
+			c.recordActionOK(ctx, "replace_replica")
 			t = c.coord.Table()
 			if syncBudgetExceeded() {
 				break
@@ -858,9 +1191,16 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 			}
 			if c.cfg.TransferPrimaryFunc != nil {
 				if nodeSyncFailed(cmd.FromNode) {
+					c.recordActionSkippedBudget(ctx, "replace_replica", c.cfg.Clock.MonoNow(),
+						"shard_id", cmd.ShardID,
+						"cmd", cmd.Type,
+						"from_node", cmd.FromNode,
+						"to_node", cmd.ToNode,
+					)
 					continue
 				}
 				if err := c.cfg.TransferPrimaryFunc(ctx, cmd.FromNode, cmd.ShardID, cmd.ToNode, shard.Term); err == nil {
+					c.recordActionOK(ctx, "replace_replica")
 					c.mu.Lock()
 					delete(c.initPrimarySince, cmd.ShardID)
 					delete(c.unhealthyPrimarySince, cmd.ShardID)
@@ -870,9 +1210,16 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 						t = cur
 					}
 				} else if ctx.Err() != nil {
+					c.recordStepOutcome(ctx, "err", ctx.Err())
 					return ctx.Err()
 				} else {
 					markFailedSyncNode(cmd.FromNode, err)
+					c.recordActionErr(ctx, "replace_replica", c.cfg.Clock.MonoNow(), err,
+						"shard_id", cmd.ShardID,
+						"cmd", cmd.Type,
+						"from_node", cmd.FromNode,
+						"to_node", cmd.ToNode,
+					)
 				}
 				if syncBudgetExceeded() {
 					break
@@ -887,6 +1234,7 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		}
 		next, err := proposeCmd(cmd)
 		if err == nil {
+			c.recordActionOK(ctx, "replace_replica")
 			if cmd.Type == CmdTransferPrimary {
 				c.mu.Lock()
 				delete(c.initPrimarySince, cmd.ShardID)
@@ -896,14 +1244,23 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 			}
 			t = next
 		} else if ctx.Err() != nil {
+			c.recordStepOutcome(ctx, "err", ctx.Err())
 			return ctx.Err()
 		} else if errors.Is(err, ErrNotLeader) {
 			c.clearRebalanceHealth()
+			c.recordStepOutcome(ctx, "not_leader", nil)
 			return nil
+		} else {
+			c.recordActionErr(ctx, "replace_replica", c.cfg.Clock.MonoNow(), err,
+				"shard_id", cmd.ShardID,
+				"cmd", cmd.Type,
+				"node_id", cmd.NodeID,
+			)
 		}
 	}
 
 	if syncBudgetExceeded() {
+		c.recordSyncBudgetCutoff(ctx, "replace_replica", c.cfg.Clock.MonoNow())
 		return nil
 	}
 
@@ -923,9 +1280,15 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		markFailedSyncNode,
 	)
 	if err != nil {
+		c.recordStepOutcome(ctx, "err", err)
 		return err
 	}
-	if t == nil || syncBudgetExceeded() {
+	if t == nil {
+		c.recordStepOutcome(ctx, "not_leader", nil)
+		return nil
+	}
+	if syncBudgetExceeded() {
+		c.recordSyncBudgetCutoff(ctx, "rebalance_replicas", c.cfg.Clock.MonoNow())
 		return nil
 	}
 
@@ -933,9 +1296,11 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	// and settled, pace fenced primary transfers (at most one per interval) to
 	// eliminate post-failover consolidation whenever primary count skew >= 2.
 	if err := c.rebalancePrimaries(ctx, t, reports, nowMono, asyncRebalance, proposeCmd); err != nil {
+		c.recordStepOutcome(ctx, "err", err)
 		return err
 	}
 
+	c.recordStepOutcome(ctx, "ok", nil)
 	return nil
 }
 
@@ -958,7 +1323,7 @@ func (c *Controller) PlanElect(
 }
 
 func (c *Controller) planElectWithGrace(
-	_ context.Context,
+	ctx context.Context,
 	t *Table,
 	reports map[string]NodeReportState,
 	nowMono time.Duration,
@@ -1053,7 +1418,17 @@ func (c *Controller) planElectWithGrace(
 
 		cand, ok := c.selectElectCandidate(t, shard, reports, nowMono)
 		if !ok {
-			c.maybeLogWipedPrimaryNoCandidate(t, shard, reports, nowMono, primaryLive, primaryRebooted, primaryUnhealthy)
+			if c.maybeLogWipedPrimaryNoCandidate(t, shard, reports, nowMono, primaryLive, primaryRebooted, primaryUnhealthy) {
+				c.recordFailoverBlocked(ctx, "wiped_primary", nowMono, false)
+			} else {
+				c.recordFailoverBlocked(ctx, "no_candidate", nowMono, true,
+					"shard_id", shard.ShardID,
+					"shard_kind", shard.Kind.String(),
+					"primary", shard.Primary,
+					"in_sync", shard.InSync,
+					"min_committed_term", shard.MinCommittedTerm,
+				)
+			}
 			continue
 		}
 		c.mu.Lock()
@@ -1101,7 +1476,8 @@ func (c *Controller) planElectWithGrace(
 // maybeLogWipedPrimaryNoCandidate emits a rate-limited error when a live
 // rebooted or unhealthy primary is stuck in mode="init" with LastTerm below
 // MinCommittedTerm and selectElectCandidate finds no eligible ISR candidate
-// (wiped sole-ISR primary disaster condition).
+// (wiped sole-ISR primary disaster condition). It returns true when the wiped
+// primary condition matched.
 func (c *Controller) maybeLogWipedPrimaryNoCandidate(
 	t *Table,
 	shard ShardRow,
@@ -1110,16 +1486,16 @@ func (c *Controller) maybeLogWipedPrimaryNoCandidate(
 	primaryLive bool,
 	primaryRebooted bool,
 	primaryUnhealthy bool,
-) {
+) bool {
 	if shard.Primary == "" || !primaryLive || (!primaryRebooted && !primaryUnhealthy) {
-		return
+		return false
 	}
 	if !c.reportBootMatches(t, reports, shard.Primary) {
-		return
+		return false
 	}
 	sr, hasSR := reports[shard.Primary].Report.Shards[shard.ShardID]
 	if !hasSR || sr.Role != "init" || sr.LastTerm >= shard.MinCommittedTerm {
-		return
+		return false
 	}
 
 	c.mu.Lock()
@@ -1128,7 +1504,7 @@ func (c *Controller) maybeLogWipedPrimaryNoCandidate(
 	}
 	if lastLogAt, logged := c.wipedPrimaryLogAt[shard.ShardID]; logged && nowMono-lastLogAt < wipedPrimaryLogInterval {
 		c.mu.Unlock()
-		return
+		return true
 	}
 	c.wipedPrimaryLogAt[shard.ShardID] = nowMono
 	c.mu.Unlock()
@@ -1142,6 +1518,7 @@ func (c *Controller) maybeLogWipedPrimaryNoCandidate(
 		"min_committed_term", shard.MinCommittedTerm,
 		"in_sync", shard.InSync,
 	)
+	return true
 }
 
 // ElectCandidate captures the fields used to deterministically rank failover
@@ -1752,6 +2129,12 @@ func (c *Controller) ProposeLatencyShrink(
 		return ErrInvalidCommand
 	}
 	if !c.AllowLatencyShrink(t, shardID, followerID, nowMono) {
+		c.recordActionCircuitBreaker(ctx, "slow_follower_shrink", nowMono,
+			"shard_id", shardID,
+			"shard_kind", shard.Kind.String(),
+			"primary", proposerNodeID,
+			"follower", followerID,
+		)
 		return ErrCircuitBreakerOpen
 	}
 	if _, err := c.coord.Propose(ctx, Command{
@@ -1770,11 +2153,20 @@ func (c *Controller) ProposeLatencyShrink(
 		if curTbl := c.coord.Table(); curTbl != nil {
 			curReports := c.coord.LatestReports()
 			if node, exists := curTbl.Nodes[followerID]; exists && !node.Degraded && c.canMarkNodeDegradedLive(curTbl, curReports, c.cfg.Clock.MonoNow(), followerID) {
-				_, _ = c.coord.Propose(ctx, Command{
+				if _, degErr := c.coord.Propose(ctx, Command{
 					Type:     CmdSetNodeDegraded,
 					NodeID:   followerID,
 					Degraded: new(true),
-				})
+				}); degErr != nil {
+					if !errors.Is(degErr, ErrNotLeader) {
+						c.recordActionErr(ctx, "mark_degraded", c.cfg.Clock.MonoNow(), degErr,
+							"node_id", followerID,
+							"shard_id", shardID,
+						)
+					}
+				} else {
+					c.recordActionOK(ctx, "mark_degraded")
+				}
 			}
 		}
 	}
@@ -1838,6 +2230,13 @@ func (c *Controller) ProposeTimeoutShrink(
 			return ErrNotPrimary
 		}
 		if !c.allowShrinkCircuitBreaker(t, shardID, followerID, nowMono) {
+			c.recordActionCircuitBreaker(ctx, "slow_follower_shrink", nowMono,
+				"shard_id", shardID,
+				"shard_kind", shard.Kind.String(),
+				"primary", proposerNodeID,
+				"follower", followerID,
+				"hard_timeout", true,
+			)
 			return ErrCircuitBreakerOpen
 		}
 	}
@@ -2055,6 +2454,7 @@ func (c *Controller) clearRebalanceHealth() {
 	c.mu.Lock()
 	clear(c.shardHealthySince)
 	clear(c.activeReplicaMoves)
+	clear(c.abortedReplicaMoveCooldown)
 	clear(c.replicaPoolHealthySince)
 	clear(c.replicaPoolEligibleKey)
 	clear(c.lastReplicaMoveStartedAt)
@@ -2286,6 +2686,7 @@ func (c *Controller) rebalanceReplicas(
 	if c.replicaRebalanceTerm != leaderTerm {
 		c.replicaRebalanceTerm = leaderTerm
 		clear(c.activeReplicaMoves)
+		clear(c.abortedReplicaMoveCooldown)
 		clear(c.replicaPoolHealthySince)
 		clear(c.replicaPoolEligibleKey)
 		clear(c.lastReplicaMoveStartedAt)
@@ -2369,9 +2770,70 @@ func (c *Controller) rebalanceReplicas(
 				if fromNode == "" || toNode == "" {
 					continue
 				}
+				plan = replicaMovePlan{
+					fromNode:     fromNode,
+					toNode:       toNode,
+					startedAt:    nowMono,
+					hasStartedAt: true,
+				}
 				c.mu.Lock()
-				c.activeReplicaMoves[sid] = replicaMovePlan{fromNode: fromNode, toNode: toNode}
+				c.activeReplicaMoves[sid] = plan
 				c.mu.Unlock()
+			} else if !plan.hasStartedAt {
+				plan.startedAt = nowMono
+				plan.hasStartedAt = true
+				c.mu.Lock()
+				c.activeReplicaMoves[sid] = plan
+				c.mu.Unlock()
+			}
+
+			// Abort stalled voluntary RF+1 moves where toNode has not joined
+			// InSync within ReplicaMoveTimeout so one stuck target cannot wedge
+			// rebalancing for the entire shard kind (zero RF dip).
+			if !slices.Contains(sh.InSync, toNode) && toNode != sh.Primary && plan.hasStartedAt && nowMono-plan.startedAt >= c.cfg.ReplicaMoveTimeout {
+				abortCmd := Command{
+					Type:          CmdRemoveReplica,
+					ShardID:       sh.ShardID,
+					ExpectedEpoch: sh.Epoch,
+					NodeID:        toNode,
+				}
+				next, err := proposeCmd(abortCmd)
+				if err == nil {
+					if next != nil {
+						t = next
+					}
+					rawCounts[toNode]--
+					c.mu.Lock()
+					delete(c.activeReplicaMoves, sid)
+					if c.abortedReplicaMoveCooldown == nil {
+						c.abortedReplicaMoveCooldown = map[shardNodeKey]time.Duration{}
+					}
+					c.abortedReplicaMoveCooldown[shardNodeKey{shardID: sid, nodeID: toNode}] = nowMono
+					c.mu.Unlock()
+					slog.Warn("controller: aborting stalled voluntary replica move",
+						"shard_id", sh.ShardID,
+						"shard_kind", sh.Kind.String(),
+						"from_node", fromNode,
+						"to_node", toNode,
+						"elapsed", nowMono-plan.startedAt,
+						"timeout", c.cfg.ReplicaMoveTimeout,
+					)
+					recordControllerActionMetric(ctx, "rebalance_replica", "aborted_timeout")
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				} else if errors.Is(err, ErrNotLeader) {
+					c.clearRebalanceHealth()
+					return nil, nil
+				} else {
+					c.recordActionErr(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(), err,
+						"shard_id", sh.ShardID,
+						"shard_kind", sh.Kind.String(),
+						"from_node", fromNode,
+						"to_node", toNode,
+						"op", "abort_stalled_move",
+					)
+				}
+				continue
 			}
 
 			cmd, ok := c.PlanMoveShard(t, sh.ShardID, fromNode, toNode)
@@ -2379,7 +2841,16 @@ func (c *Controller) rebalanceReplicas(
 				continue
 			}
 			if cmd.Type == CmdShrinkInSync {
-				if c.cfg.PrimaryShrinkFunc == nil || nodeSyncFailed(sh.Primary) {
+				if c.cfg.PrimaryShrinkFunc == nil {
+					continue
+				}
+				if nodeSyncFailed(sh.Primary) {
+					c.recordActionSkippedBudget(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(),
+						"shard_id", cmd.ShardID,
+						"cmd", cmd.Type,
+						"primary", sh.Primary,
+						"node_id", cmd.NodeID,
+					)
 					continue
 				}
 				if err := c.cfg.PrimaryShrinkFunc(ctx, sh.Primary, cmd.ShardID, cmd.NodeID, sh.Term, sh.Epoch); err != nil {
@@ -2387,11 +2858,18 @@ func (c *Controller) rebalanceReplicas(
 						return nil, ctx.Err()
 					}
 					markFailedSyncNode(sh.Primary, err)
+					c.recordActionErr(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(), err,
+						"shard_id", cmd.ShardID,
+						"cmd", cmd.Type,
+						"primary", sh.Primary,
+						"node_id", cmd.NodeID,
+					)
 					if syncBudgetExceeded() {
 						return t, nil
 					}
 					continue
 				}
+				c.recordActionOK(ctx, "rebalance_replica")
 				if cur := c.coord.Table(); cur != nil {
 					t = cur
 				}
@@ -2404,6 +2882,7 @@ func (c *Controller) rebalanceReplicas(
 				if removeCmd, ok := c.PlanMoveShard(t, sh.ShardID, fromNode, toNode); ok && removeCmd.Type == CmdRemoveReplica {
 					next, err := proposeCmd(removeCmd)
 					if err == nil {
+						c.recordActionOK(ctx, "rebalance_replica")
 						if next != nil {
 							t = next
 						}
@@ -2418,6 +2897,12 @@ func (c *Controller) rebalanceReplicas(
 					} else if errors.Is(err, ErrNotLeader) {
 						c.clearRebalanceHealth()
 						return nil, nil
+					} else {
+						c.recordActionErr(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(), err,
+							"shard_id", removeCmd.ShardID,
+							"cmd", removeCmd.Type,
+							"node_id", removeCmd.NodeID,
+						)
 					}
 				}
 				continue
@@ -2430,9 +2915,16 @@ func (c *Controller) rebalanceReplicas(
 				}
 				if c.cfg.TransferPrimaryFunc != nil {
 					if nodeSyncFailed(cmd.FromNode) {
+						c.recordActionSkippedBudget(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(),
+							"shard_id", cmd.ShardID,
+							"cmd", cmd.Type,
+							"from_node", cmd.FromNode,
+							"to_node", cmd.ToNode,
+						)
 						continue
 					}
 					if err := c.cfg.TransferPrimaryFunc(ctx, cmd.FromNode, cmd.ShardID, cmd.ToNode, sh.Term); err == nil {
+						c.recordActionOK(ctx, "rebalance_replica")
 						c.mu.Lock()
 						delete(c.initPrimarySince, cmd.ShardID)
 						delete(c.unhealthyPrimarySince, cmd.ShardID)
@@ -2445,6 +2937,12 @@ func (c *Controller) rebalanceReplicas(
 						return nil, ctx.Err()
 					} else {
 						markFailedSyncNode(cmd.FromNode, err)
+						c.recordActionErr(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(), err,
+							"shard_id", cmd.ShardID,
+							"cmd", cmd.Type,
+							"from_node", cmd.FromNode,
+							"to_node", cmd.ToNode,
+						)
 					}
 					if syncBudgetExceeded() {
 						return t, nil
@@ -2460,6 +2958,7 @@ func (c *Controller) rebalanceReplicas(
 
 			next, err := proposeCmd(cmd)
 			if err == nil {
+				c.recordActionOK(ctx, "rebalance_replica")
 				if cmd.Type == CmdTransferPrimary {
 					c.mu.Lock()
 					delete(c.initPrimarySince, cmd.ShardID)
@@ -2483,6 +2982,12 @@ func (c *Controller) rebalanceReplicas(
 			} else if errors.Is(err, ErrNotLeader) {
 				c.clearRebalanceHealth()
 				return nil, nil
+			} else {
+				c.recordActionErr(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(), err,
+					"shard_id", cmd.ShardID,
+					"cmd", cmd.Type,
+					"node_id", cmd.NodeID,
+				)
 			}
 		}
 
@@ -2648,6 +3153,18 @@ func (c *Controller) rebalanceReplicas(
 		}
 		canTransferPrimary := c.cfg.TransferPrimaryFunc != nil || c.cfg.AllowUnfencedTransferForTest
 
+		var activeCooldowns map[shardNodeKey]struct{}
+		c.mu.Lock()
+		for k, ts := range c.abortedReplicaMoveCooldown {
+			if nowMono-ts < c.cfg.ReplicaMoveAbortCooldown {
+				if activeCooldowns == nil {
+					activeCooldowns = make(map[shardNodeKey]struct{}, len(c.abortedReplicaMoveCooldown))
+				}
+				activeCooldowns[k] = struct{}{}
+			}
+		}
+		c.mu.Unlock()
+
 		selectBest := func(strictDonorReceiver bool) replicaMoveCandidate {
 			var best replicaMoveCandidate
 			for _, sid := range kindShardIDs {
@@ -2669,6 +3186,9 @@ func (c *Controller) rebalanceReplicas(
 							continue
 						}
 						if slices.Contains(sh.Replicas, toNode) {
+							continue
+						}
+						if _, cooled := activeCooldowns[shardNodeKey{shardID: sid, nodeID: toNode}]; cooled {
 							continue
 						}
 						toC := effectiveCounts[toNode]
@@ -2712,15 +3232,19 @@ func (c *Controller) rebalanceReplicas(
 		}
 		next, err := proposeCmd(cmd)
 		if err == nil {
+			c.recordActionOK(ctx, "rebalance_replica")
 			if next != nil {
 				t = next
 			}
+			startNow := c.cfg.Clock.MonoNow()
 			c.mu.Lock()
 			c.activeReplicaMoves[best.shardID] = replicaMovePlan{
-				fromNode: best.fromNode,
-				toNode:   best.toNode,
+				fromNode:     best.fromNode,
+				toNode:       best.toNode,
+				startedAt:    startNow,
+				hasStartedAt: true,
 			}
-			c.lastReplicaMoveStartedAt[kind] = c.cfg.Clock.MonoNow()
+			c.lastReplicaMoveStartedAt[kind] = startNow
 			c.hasStartedReplicaMove[kind] = true
 			c.mu.Unlock()
 		} else if ctx.Err() != nil {
@@ -2728,6 +3252,13 @@ func (c *Controller) rebalanceReplicas(
 		} else if errors.Is(err, ErrNotLeader) {
 			c.clearRebalanceHealth()
 			return nil, nil
+		} else {
+			c.recordActionErr(ctx, "rebalance_replica", c.cfg.Clock.MonoNow(), err,
+				"shard_id", best.shardID,
+				"cmd", cmd.Type,
+				"from_node", best.fromNode,
+				"to_node", best.toNode,
+			)
 		}
 	}
 
@@ -3153,13 +3684,27 @@ func (c *Controller) rebalancePrimaries(
 				delete(c.unhealthyPrimarySince, chosenShard.ShardID)
 			}
 			c.mu.Unlock()
+			if err == nil {
+				c.recordActionOK(parentCtx, "rebalance_primary")
+			} else if parentCtx.Err() == nil {
+				c.recordActionErr(parentCtx, "rebalance_primary", c.cfg.Clock.MonoNow(), err,
+					"shard_id", chosenShard.ShardID,
+					"shard_kind", chosenShard.Kind.String(),
+					"from_node", chosenShard.Primary,
+					"to_node", chosenTo,
+					"term", chosenShard.Term,
+				)
+			}
 			return err
 		}
 		if launchAsync {
 			c.rebalanceWG.Add(1)
 			go func() {
 				defer c.rebalanceWG.Done()
-				_ = runTransfer(ctx)
+				if err := runTransfer(ctx); err != nil && ctx.Err() == nil {
+					// Already counted and rate-limit-logged inside runTransfer.
+					return
+				}
 			}()
 			return nil
 		}
@@ -3202,6 +3747,17 @@ func (c *Controller) rebalancePrimaries(
 		delete(c.unhealthyPrimarySince, chosenShard.ShardID)
 	}
 	c.mu.Unlock()
+	if err == nil {
+		c.recordActionOK(ctx, "rebalance_primary")
+	} else if ctx.Err() == nil && !errors.Is(err, ErrNotLeader) {
+		c.recordActionErr(ctx, "rebalance_primary", c.cfg.Clock.MonoNow(), err,
+			"shard_id", chosenShard.ShardID,
+			"shard_kind", chosenShard.Kind.String(),
+			"from_node", chosenShard.Primary,
+			"to_node", chosenTo,
+			"term", chosenShard.Term,
+		)
+	}
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -3255,6 +3811,19 @@ func (c *Controller) pruneTracking(t *Table, nowMono time.Duration) {
 	for sid := range c.activeReplicaMoves {
 		if shard, ok := t.Shards[sid]; !ok || len(shard.Replicas) <= t.RF {
 			delete(c.activeReplicaMoves, sid)
+		}
+	}
+	for k, ts := range c.abortedReplicaMoveCooldown {
+		if _, hasShard := t.Shards[k.shardID]; !hasShard {
+			delete(c.abortedReplicaMoveCooldown, k)
+			continue
+		}
+		if n, hasNode := t.Nodes[k.nodeID]; !hasNode || n.Removed {
+			delete(c.abortedReplicaMoveCooldown, k)
+			continue
+		}
+		if nowMono-ts >= c.cfg.ReplicaMoveAbortCooldown {
+			delete(c.abortedReplicaMoveCooldown, k)
 		}
 	}
 	for k, entry := range c.slowFollowerSince {

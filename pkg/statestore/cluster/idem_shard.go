@@ -53,7 +53,15 @@ const (
 	idemSnapMinItemBytes        = 4 + 4 + 16 + 8 + 1 // acct len + key len + runID + expiresAtMS + tombstoned
 )
 
-var idemSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
+var (
+	idemSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
+
+	// ErrIdemOverlayFull is returned by foreground Claim calls when a
+	// Pebble-backed IdemStore's in-memory write overlay reaches its hard item
+	// cap (e.g. while Pebble flushing is stalled) so Go heap growth remains
+	// strictly bounded.
+	ErrIdemOverlayFull = errors.New("cluster: idem overlay full")
+)
 
 // IdemStoreConfig configures an IdemStore backing one ShardKindIdem shard.
 type IdemStoreConfig struct {
@@ -83,6 +91,11 @@ type IdemStoreConfig struct {
 	// threshold that triggers an automatic Pebble flush (defaults to 16384 if
 	// <= 0).
 	PebbleOverlayMaxItems int
+	// PebbleHardOverlayMaxItems configures the hard cap on in-memory overlay
+	// entries enforced on foreground Claim calls to prevent unbounded heap
+	// growth if Pebble stalls (defaults to max(131072, 8*PebbleOverlayMaxItems)
+	// if <= 0).
+	PebbleHardOverlayMaxItems int
 	// PebbleFS optionally overrides the Pebble VFS (defaults to vfs.Default).
 	PebbleFS vfs.FS
 }
@@ -174,6 +187,45 @@ type IdemStore struct {
 	// report then carries NeedsCatchup, so the controller does not elect
 	// this replica.  Restore removes the marker.
 	needsCatchup atomic.Bool
+	walForgotten atomic.Bool
+	sweepStripe  atomic.Uint32
+}
+
+// IdemHealthStats reports operational overlay depth, persistence error, and
+// Pebble background error / write-stall health counters for an IdemStore.
+type IdemHealthStats struct {
+	OverlayItems      int64
+	PersistErrors     uint64
+	LastPersistErr    string
+	CompactionErrors  uint64
+	FlushErrors       uint64
+	OtherBgErrors     uint64
+	WriteStallCount   uint64
+	WriteStallsActive int32
+	LastBgErr         string
+}
+
+// HealthStats returns a lock-free snapshot of idempotency store overlay,
+// persistence, and Pebble background health counters.
+func (s *IdemStore) HealthStats() IdemHealthStats {
+	out := IdemHealthStats{
+		OverlayItems: s.overlayCount.Load(),
+	}
+	if p := s.pebble; p != nil {
+		out.PersistErrors = p.persistErrors.Load()
+		if msg := p.lastPersistErrMsg.Load(); msg != nil {
+			out.LastPersistErr = *msg
+		}
+		out.CompactionErrors = p.compactionErrors.Load()
+		out.FlushErrors = p.flushErrors.Load()
+		out.OtherBgErrors = p.otherBgErrors.Load()
+		out.WriteStallCount = p.writeStallTotal.Load()
+		out.WriteStallsActive = p.writeStallActive.Load()
+		if msg := p.lastBgErrMsg.Load(); msg != nil {
+			out.LastBgErr = *msg
+		}
+	}
+	return out
 }
 
 // NewIdemStore creates an IdemStore, loads any durable on-disk snapshot, and
@@ -205,7 +257,7 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		s.stripes[i].entries = make(map[idemMapKey]idemEntry)
 	}
 	if cfg.PebbleDir != "" {
-		pb, err := newIdemPebbleBackend(cfg)
+		pb, err := newIdemPebbleBackend(cfg, clk, s.ensureWALRegistered)
 		if err != nil {
 			return nil, err
 		}
@@ -388,6 +440,26 @@ func (s *IdemStore) Claim(
 				}
 				return cur.runID, IdemClaimExists, nil
 			}
+		}
+
+		if !inOverlay && s.pebble != nil {
+			if count := s.overlayCount.Load(); count >= int64(s.pebble.hardOverlayMaxItems) {
+				st.mu.Unlock()
+				s.maybePersistOverlay()
+				err := fmt.Errorf("cluster: idem shard %d overlay full (%d >= %d): %w: %w",
+					s.shardID, count, s.pebble.hardOverlayMaxItems, ErrIdemOverlayFull, statestore.ErrLimitExceeded)
+				if shouldLog, consecutive, suppressed := s.pebble.overlayFullWarn.Fail(s.clock.MonoNow(), s.clock.Now(), err); shouldLog {
+					slog.Warn("cluster: idem overlay hard cap reached",
+						"shard_id", s.shardID,
+						"overlay_items", count,
+						"hard_cap", s.pebble.hardOverlayMaxItems,
+						"consecutive", consecutive,
+						"suppressed", suppressed,
+					)
+				}
+				return ulid.ULID{}, IdemClaimNotFound, err
+			}
+			s.pebble.overlayFullWarn.Succeed()
 		}
 
 		payload := encodeIdemWALPayload(idemWALOpClaim, accountID, key, runID, expiresAtMS)
@@ -620,13 +692,30 @@ func (s *IdemStore) sweepCutoffMS() int64 {
 	return nowMS
 }
 
-// SweepExpired removes all expired committed entries across all stripes and
-// returns the number of reclaimed entries. Uncommitted entries are preserved so
-// an in-flight overwrite with a shorter expiry cannot drop its prior committed
-// entry before commit.
+// SweepExpired removes a bounded batch of expired committed entries across
+// stripes (and Pebble's expiry index when enabled) and returns the number of
+// reclaimed entries. Callers requiring cancellation or a deadline should use
+// SweepExpiredContext.
 func (s *IdemStore) SweepExpired() int {
+	removed, _ := s.SweepExpiredContext(context.Background())
+	return removed
+}
+
+// SweepExpiredContext removes a bounded batch of expired committed entries
+// (at most defaultIdemSweepBatchLimit keys or defaultIdemSweepTimeBudget wall
+// time per pass) while respecting ctx cancellation, resuming from saved stripe
+// and Pebble expiry-index cursors on subsequent passes. Uncommitted entries are
+// preserved so an in-flight overwrite with a shorter expiry cannot drop its
+// prior committed entry before commit.
+func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, contextCauseOrErr(ctx)
+	}
 	if s.closed.Load() || s.fenced.Load() {
-		return 0
+		return 0, nil
 	}
 	if s.pebble != nil {
 		// Serialize against persistCommittedReclaimLocked and lifecycle resets
@@ -634,19 +723,39 @@ func (s *IdemStore) SweepExpired() int {
 		// into Pebble while SweepExpired removes expired entries.
 		s.reclaimMu.Lock()
 		defer s.reclaimMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return 0, contextCauseOrErr(ctx)
+		}
 		if s.closed.Load() || s.fenced.Load() {
-			return 0
+			return 0, nil
 		}
 	}
+
 	cutoffMS := s.sweepCutoffMS()
 	trackCommit := s.commitTracking.Load()
 	safeLSN := s.committedLSN.Load()
+	deadline := time.Now().Add(defaultIdemSweepTimeBudget)
+	budget := defaultIdemSweepBatchLimit
 	removed := 0
-	for i := range s.stripes {
-		st := &s.stripes[i]
+
+	startStripe := int(s.sweepStripe.Load() % idemStripeCount)
+	completedAllStripes := true
+	for offset := range idemStripeCount {
+		idx := (startStripe + offset) % idemStripeCount
+		if err := ctx.Err(); err != nil {
+			s.sweepStripe.Store(uint32(idx))
+			return removed, contextCauseOrErr(ctx)
+		}
+		if budget <= 0 || (removed > 0 && time.Now().After(deadline)) {
+			s.sweepStripe.Store(uint32(idx))
+			completedAllStripes = false
+			break
+		}
+		st := &s.stripes[idx]
 		st.mu.Lock()
 		hasSnapPin := s.minSnapFloor.Load() > 0
 		pruneLSN := s.versionPruneCutoff(safeLSN)
+		hitBudgetInStripe := false
 		if s.pebble != nil {
 			var expiredKeys []idemMapKey
 			for k, ent := range st.entries {
@@ -655,6 +764,10 @@ func (s *IdemStore) SweepExpired() int {
 				}
 				if cutoffMS >= ent.expiresAtMS {
 					expiredKeys = append(expiredKeys, k)
+					if len(expiredKeys) >= budget {
+						hitBudgetInStripe = true
+						break
+					}
 				}
 			}
 			if len(expiredKeys) > 0 {
@@ -663,6 +776,7 @@ func (s *IdemStore) SweepExpired() int {
 						delete(st.entries, k)
 						s.overlayCount.Add(-1)
 						removed++
+						budget--
 					}
 				}
 			}
@@ -674,15 +788,36 @@ func (s *IdemStore) SweepExpired() int {
 				if cutoffMS >= ent.expiresAtMS {
 					delete(st.entries, k)
 					removed++
+					budget--
+					if budget <= 0 {
+						hitBudgetInStripe = true
+						break
+					}
 				}
 			}
 		}
 		st.mu.Unlock()
+		if hitBudgetInStripe {
+			s.sweepStripe.Store(uint32(idx))
+			completedAllStripes = false
+			break
+		}
 	}
-	if s.pebble != nil {
-		removed += s.sweepPebbleExpired(cutoffMS)
+	if completedAllStripes {
+		s.sweepStripe.Store(0)
 	}
-	return removed
+
+	if s.pebble != nil && budget > 0 {
+		remaining := time.Until(deadline)
+		if remaining > 0 {
+			pebbleRemoved, err := s.sweepPebbleExpired(ctx, cutoffMS, budget, remaining)
+			removed += pebbleRemoved
+			if err != nil {
+				return removed, err
+			}
+		}
+	}
+	return removed, nil
 }
 
 func effectiveCommittedIdemEntry(ent idemEntry, safeLSN uint64, trackCommit bool) (idemEntry, bool) {
@@ -805,6 +940,9 @@ func (s *IdemStore) stageWAL(payload []byte) (wal.StagedAppend, wal.Record, erro
 		s.stageMu.RUnlock()
 		return wal.StagedAppend{}, wal.Record{}, nil
 	}
+	if !s.needsCatchup.Load() {
+		s.ensureWALRegistered()
+	}
 	rec := wal.Record{
 		Type:    wal.RecUpdateMeta,
 		ShardID: s.shardID,
@@ -880,25 +1018,72 @@ func (s *IdemStore) FlushWAL() error {
 	return s.wal.Flush()
 }
 
-// ReclaimWAL sweeps expired committed idempotency entries, persists a durable
-// on-disk snapshot when SnapFS is configured, and advances this shard's WAL
-// checkpoint in the shared WAL coordinator so obsolete sealed segments can be
-// reclaimed.
+func (s *IdemStore) ensureWALRegistered() {
+	if s.walCoord != nil && s.walForgotten.Swap(false) {
+		s.walCoord.RegisterShard(s.shardID)
+	}
+}
+
+// releaseWALForNeedsCatchup releases this shard's shared WAL retention floor
+// once when needsCatchup is latched so a replica awaiting full snapshot catchup
+// does not pin sealed WAL segments shared with healthy shards on the same node.
+func (s *IdemStore) releaseWALForNeedsCatchup() {
+	if s.walCoord == nil || s.walForgotten.Load() {
+		return
+	}
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.closed.Load() || !s.needsCatchup.Load() {
+		return
+	}
+	if s.walForgotten.CompareAndSwap(false, true) {
+		s.walCoord.ForgetShard(s.shardID)
+	}
+}
+
+// ReclaimWAL sweeps a bounded batch of expired committed idempotency entries,
+// persists a durable on-disk snapshot when SnapFS is configured, and advances
+// this shard's WAL checkpoint in the shared WAL coordinator so obsolete sealed
+// segments can be reclaimed.
 func (s *IdemStore) ReclaimWAL() error {
+	return s.ReclaimWALContext(context.Background())
+}
+
+// ReclaimWALContext performs WAL reclamation while honoring ctx cancellation
+// and timeouts.
+func (s *IdemStore) ReclaimWALContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return contextCauseOrErr(ctx)
+	}
 	if s.closed.Load() {
 		return engine.ErrEngineClosed
 	}
-	if s.wal == nil || s.walCoord == nil || s.fenced.Load() {
+	if s.wal == nil || s.walCoord == nil {
+		return nil
+	}
+	if s.needsCatchup.Load() {
+		s.releaseWALForNeedsCatchup()
+		return nil
+	}
+	if s.fenced.Load() {
 		return nil
 	}
 	if s.pebble != nil {
-		if s.needsCatchup.Load() {
-			return nil
+		s.ensureWALRegistered()
+		// Actively sweep a bounded batch of expired overlay and Pebble keys
+		// before flushing SSTs so expired 24h entries are reclaimed
+		// incrementally without blocking WAL reclamation or overlay flushing.
+		if _, err := s.SweepExpiredContext(ctx); err != nil {
+			return err
 		}
-		// Actively sweep expired overlay and Pebble keys before flushing SSTs
-		// so expired 24h entries are reclaimed on every production WAL reclaim
-		// cycle and excluded from future snapshots.
-		s.SweepExpired()
+		if err := ctx.Err(); err != nil {
+			return contextCauseOrErr(ctx)
+		}
 		_, err := s.persistCommitted(false, true, true)
 		return err
 	}
@@ -915,12 +1100,19 @@ func (s *IdemStore) ReclaimWAL() error {
 	if s.closed.Load() {
 		return engine.ErrEngineClosed
 	}
+	if s.needsCatchup.Load() {
+		if s.walForgotten.CompareAndSwap(false, true) {
+			s.walCoord.ForgetShard(s.shardID)
+		}
+		return nil
+	}
 	// the store is fenced during a truncate, a catchup and a change of
 	// primary.  then its memory and its WAL can disagree, so this pass writes
 	// no idem.snap and does not move the WAL checkpoint.
 	if s.fenced.Load() {
 		return nil
 	}
+	s.ensureWALRegistered()
 	// a RecShardReset or RecShardTruncate for this shard changes these
 	// counters.  if one is written during this pass, the pass writes no
 	// idem.snap and no checkpoint.
@@ -1180,6 +1372,9 @@ func (s *IdemStore) applyReplicatedWithCommitLocked(recs []wal.Record, leaderCom
 			}
 		}
 
+		if !s.needsCatchup.Load() {
+			s.ensureWALRegistered()
+		}
 		s.stageMu.RLock()
 		if s.closed.Load() {
 			s.stageMu.RUnlock()
@@ -1748,6 +1943,7 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 	if err := engine.RemoveInstallMarker(s.snapFS); err != nil {
 		return err
 	}
+	s.ensureWALRegistered()
 	s.needsCatchup.Store(false)
 	return nil
 }
@@ -2311,6 +2507,9 @@ func (s *IdemStore) Fence() (term, lastLSN, prefixHash uint64, err error) {
 func (s *IdemStore) Unfence(term uint64) {
 	s.unfenceMu.Lock()
 	defer s.unfenceMu.Unlock()
+	if !s.needsCatchup.Load() {
+		s.ensureWALRegistered()
+	}
 	s.replicaOnly.Store(false)
 	s.term.Store(term)
 	s.fenced.Store(false)
@@ -2325,6 +2524,9 @@ func (s *IdemStore) UnfenceFollower(term uint64) {
 	defer s.unfenceMu.Unlock()
 	if !s.fenced.Load() {
 		return
+	}
+	if !s.needsCatchup.Load() {
+		s.ensureWALRegistered()
 	}
 	s.replicaOnly.Store(true)
 	s.term.Store(term)
@@ -2350,6 +2552,9 @@ func (s *IdemStore) AppendTermBarrier(term uint64) (uint64, error) {
 	}
 	if err := s.wal.Flush(); err != nil {
 		return 0, err
+	}
+	if !s.needsCatchup.Load() {
+		s.ensureWALRegistered()
 	}
 	prev, _ := s.wal.ShardState(s.shardID)
 	lsn, err := s.wal.AppendTermBarrier(s.shardID, term, prev.LastTerm, prev.DurableLSN)
