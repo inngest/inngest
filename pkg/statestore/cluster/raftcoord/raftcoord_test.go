@@ -83,13 +83,18 @@ type raftNode struct {
 type raftTestCluster struct {
 	t     *testing.T
 	clk   *testClock
+	sp    *raftcoord.StaticNet
 	nodes []*raftNode
 }
 
 func newRaftTestCluster(t *testing.T, count int, cfgOpts ...func(*raftcoord.Config)) *raftTestCluster {
 	t.Helper()
 	clk := newTestClock()
-	tc := &raftTestCluster{t: t, clk: clk}
+	tc := &raftTestCluster{
+		t:   t,
+		clk: clk,
+		sp:  raftcoord.NewStaticNet(clk),
+	}
 
 	peers := make([]raftcoord.Peer, 0, count)
 	transports := make([]*raft.InmemTransport, 0, count)
@@ -128,7 +133,7 @@ func newRaftTestCluster(t *testing.T, count int, cfgOpts ...func(*raftcoord.Conf
 		for _, opt := range cfgOpts {
 			opt(&cfg)
 		}
-		coord, err := raftcoord.New(cfg)
+		coord, err := tc.sp.Start(cfg)
 		require.NoError(t, err)
 		n.coord = coord
 	}
@@ -436,7 +441,7 @@ func TestRaftSnapshotRestoreAndSafeVoterReplacement(t *testing.T) {
 	// Safely replace removeTarget with n4: AddNonvoter -> wait caught up (3 voters)
 	// -> RemoveServer(old) (2 voters) -> AddVoter(n4) (3 voters). Voter count must
 	// never reach 4.
-	require.NoError(t, leader.coord.ReplaceVoter(ctx, removeTarget.id, "n4", "raft-n4", "10.0.4.1:7000"))
+	require.NoError(t, leader.coord.ReplaceVoter(ctx, removeTarget.coord.RaftID(), n4Coord.RaftID(), "raft-n4", "10.0.4.1:7000"))
 
 	stepMu.Lock()
 	gotSteps := append([]replaceStep(nil), steps...)
@@ -463,12 +468,12 @@ func TestRaftSnapshotRestoreAndSafeVoterReplacement(t *testing.T) {
 	require.NoError(t, err)
 	voters := map[string]bool{}
 	for _, srv := range cfg.Servers {
-		require.NotEqual(t, raft.ServerID(removeTarget.id), srv.ID)
+		require.NotEqual(t, raft.ServerID(removeTarget.coord.RaftID()), srv.ID)
 		if srv.Suffrage == raft.Voter {
 			voters[string(srv.ID)] = true
 		}
 	}
-	require.True(t, voters["n4"], "n4 must be promoted to Voter")
+	require.True(t, voters[n4Coord.RaftID()], "n4 must be promoted to Voter")
 	require.Len(t, voters, 3)
 
 	finalVoters, err := leader.coord.VoterCount()
@@ -503,22 +508,22 @@ func TestRaftReplaceVoterValidationAndAbortsBeforeRemoval(t *testing.T) {
 	require.NotNil(t, follower)
 
 	// Follower rejects ReplaceVoter with ErrNotLeader.
-	require.ErrorIs(t, follower.coord.ReplaceVoter(ctx, leader.id, "n4", "raft-n4", "10.0.4.1:7000"), cluster.ErrNotLeader)
+	require.ErrorIs(t, follower.coord.ReplaceVoter(ctx, leader.coord.RaftID(), "n4", "raft-n4", "10.0.4.1:7000"), cluster.ErrNotLeader)
 
 	// Invalid arguments and invalid membership transitions are rejected cleanly.
 	require.Error(t, leader.coord.ReplaceVoter(ctx, "", "n4", "raft-n4", "10.0.4.1:7000"))
-	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.id, "", "raft-n4", "10.0.4.1:7000"))
-	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.id, follower.id, "raft-n4", "10.0.4.1:7000"))
-	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.id, "n4", "", "10.0.4.1:7000"))
-	require.Error(t, leader.coord.ReplaceVoter(ctx, leader.id, "n4", "raft-n4", "10.0.4.1:7000"))
+	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.coord.RaftID(), "", "raft-n4", "10.0.4.1:7000"))
+	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.coord.RaftID(), follower.coord.RaftID(), "raft-n4", "10.0.4.1:7000"))
+	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.coord.RaftID(), "n4", "", "10.0.4.1:7000"))
+	require.Error(t, leader.coord.ReplaceVoter(ctx, leader.coord.RaftID(), "n4", "raft-n4", "10.0.4.1:7000"))
 	require.Error(t, leader.coord.ReplaceVoter(ctx, "missing", "n4", "raft-n4", "10.0.4.1:7000"))
-	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.id, leader.id, leader.raddr, leader.addr))
+	require.Error(t, leader.coord.ReplaceVoter(ctx, follower.coord.RaftID(), leader.coord.RaftID(), leader.raddr, leader.addr))
 
 	// If the replacement learner is unreachable and ctx expires while waiting
 	// for catch-up, ReplaceVoter must abort BEFORE removing oldID.
 	shortCtx, shortCancel := context.WithTimeout(ctx, 180*time.Millisecond)
 	defer shortCancel()
-	err := leader.coord.ReplaceVoter(shortCtx, follower.id, "n-unreachable", "raft-unreachable", "10.0.9.1:7000")
+	err := leader.coord.ReplaceVoter(shortCtx, follower.coord.RaftID(), "n-unreachable", "raft-unreachable", "10.0.9.1:7000")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	voters, err := leader.coord.VoterCount()
@@ -533,7 +538,7 @@ func TestRaftReplaceVoterValidationAndAbortsBeforeRemoval(t *testing.T) {
 			voterIDs[string(srv.ID)] = true
 		}
 	}
-	require.True(t, voterIDs[follower.id], "old voter must not be removed when learner catch-up fails")
+	require.True(t, voterIDs[follower.coord.RaftID()], "old voter must not be removed when learner catch-up fails")
 	require.False(t, voterIDs["n-unreachable"], "unreachable learner must not be promoted")
 }
 
@@ -545,7 +550,11 @@ func TestRaftPartitionedLeaderReportFailsVerifyLeader(t *testing.T) {
 	// raft.Leader state when Report is called immediately after network
 	// isolation; VerifyLeader must still reject it.
 	clk := newTestClock()
-	tc := &raftTestCluster{t: t, clk: clk}
+	tc := &raftTestCluster{
+		t:   t,
+		clk: clk,
+		sp:  raftcoord.NewStaticNet(clk),
+	}
 	tune := func(conf *raft.Config) {
 		conf.HeartbeatTimeout = 300 * time.Millisecond
 		conf.ElectionTimeout = 300 * time.Millisecond
@@ -568,7 +577,7 @@ func TestRaftPartitionedLeaderReportFailsVerifyLeader(t *testing.T) {
 	raftcoord.ConnectInmemTransports(transports...)
 
 	for _, n := range tc.nodes {
-		coord, err := raftcoord.New(raftcoord.Config{
+		coord, err := tc.sp.Start(raftcoord.Config{
 			ID:            n.id,
 			Addr:          n.addr,
 			RaftAddr:      n.raddr,
@@ -842,14 +851,14 @@ func TestRaftSetPeerAddrAndAddVoterWithAddr(t *testing.T) {
 
 	// Add n4 via AddNonvoterWithAddr and promote via AddVoterWithAddr on leader;
 	// register peer app address on followers via SetPeerAddr.
-	require.NoError(t, leader.coord.AddNonvoterWithAddr(ctx, "n4", "raft-n4", "10.0.4.1:7000"))
-	require.NoError(t, leader.coord.AddVoterWithAddr(ctx, "n4", "raft-n4", "10.0.4.1:7000"))
+	require.NoError(t, leader.coord.AddNonvoterWithAddr(ctx, n4Coord.RaftID(), "raft-n4", "10.0.4.1:7000"))
+	require.NoError(t, leader.coord.AddVoterWithAddr(ctx, n4Coord.RaftID(), "raft-n4", "10.0.4.1:7000"))
 	for _, f := range followers {
 		f.coord.SetPeerAddr("n4", "10.0.4.1:7000")
 	}
 
 	// Transfer leadership to n4 before any CmdRegisterNode exists for n4.
-	require.NoError(t, leader.coord.Raft().LeadershipTransferToServer(raft.ServerID("n4"), raft.ServerAddress("raft-n4")).Error())
+	require.NoError(t, leader.coord.Raft().LeadershipTransferToServer(raft.ServerID(n4Coord.RaftID()), raft.ServerAddress("raft-n4")).Error())
 
 	require.Eventually(t, func() bool {
 		if !n4Coord.IsLeader() {
@@ -892,7 +901,7 @@ func TestRaftLeaderTurnoverResetsGraceAndReports(t *testing.T) {
 	tc.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + 100*time.Millisecond)
 
 	// Transfer leadership from leader1 -> other -> leader1.
-	require.NoError(t, leader1.coord.Raft().LeadershipTransferToServer(raft.ServerID(other.id), raft.ServerAddress(other.raddr)).Error())
+	require.NoError(t, leader1.coord.Raft().LeadershipTransferToServer(raft.ServerID(other.coord.RaftID()), raft.ServerAddress(other.raddr)).Error())
 	require.Eventually(t, func() bool {
 		return other.coord.IsLeader() && !leader1.coord.IsLeader()
 	}, 10*time.Second, 10*time.Millisecond)
@@ -900,7 +909,7 @@ func TestRaftLeaderTurnoverResetsGraceAndReports(t *testing.T) {
 
 	tc.clk.Advance(100 * time.Millisecond)
 
-	require.NoError(t, other.coord.Raft().LeadershipTransferToServer(raft.ServerID(leader1.id), raft.ServerAddress(leader1.raddr)).Error())
+	require.NoError(t, other.coord.Raft().LeadershipTransferToServer(raft.ServerID(leader1.coord.RaftID()), raft.ServerAddress(leader1.raddr)).Error())
 	require.Eventually(t, func() bool {
 		return leader1.coord.IsLeader()
 	}, 10*time.Second, 10*time.Millisecond)
@@ -982,7 +991,7 @@ func TestOnLoseLeadershipReturnsInfiniteGraceAndPreventsElectionBypass(t *testin
 	require.Empty(t, followerCtrl.PlanElect(ctx, tbl, map[string]cluster.NodeReportState{}, tc.clk.MonoNow()+time.Hour))
 
 	// Flip leadership: leader1 -> other -> leader1 (new term).
-	require.NoError(t, leader1.coord.Raft().LeadershipTransferToServer(raft.ServerID(other.id), raft.ServerAddress(other.raddr)).Error())
+	require.NoError(t, leader1.coord.Raft().LeadershipTransferToServer(raft.ServerID(other.coord.RaftID()), raft.ServerAddress(other.raddr)).Error())
 	require.Eventually(t, func() bool {
 		return other.coord.IsLeader() && !leader1.coord.IsLeader()
 	}, 10*time.Second, 10*time.Millisecond)
@@ -993,7 +1002,7 @@ func TestOnLoseLeadershipReturnsInfiniteGraceAndPreventsElectionBypass(t *testin
 	require.Equal(t, time.Duration(math.MaxInt64), lostGrace)
 
 	tc.clk.Advance(100 * time.Millisecond)
-	require.NoError(t, other.coord.Raft().LeadershipTransferToServer(raft.ServerID(leader1.id), raft.ServerAddress(leader1.raddr)).Error())
+	require.NoError(t, other.coord.Raft().LeadershipTransferToServer(raft.ServerID(leader1.coord.RaftID()), raft.ServerAddress(leader1.raddr)).Error())
 	require.Eventually(t, func() bool {
 		return leader1.coord.IsLeader()
 	}, 10*time.Second, 10*time.Millisecond)

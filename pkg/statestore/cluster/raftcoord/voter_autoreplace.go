@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"time"
 
@@ -304,24 +305,34 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 		}
 	}
 
-	if c.refreshLastSeen(term, cfg.Servers, tbl, reports, nowMono, deadAfter, seenRefresh) {
-		tbl = c.Table()
-	}
+	c.refreshLastSeen(term, cfg.Servers, tbl, reports, nowMono, deadAfter, seenRefresh)
+	lastSeen := c.lastSeenSnapshot()
 	nowMS := c.clock.NowMS()
 	settled := nowMono-leaderSince >= leaderFloor
 
 	// prune each nonvoter that the routing table marks Removed, for example
 	// after `clusterctl remove`, and each nonvoter dead for replaceAfter.
 	// without this, the leader sends Raft RPCs to stopped pods for ever.
-	deadNonvoters := c.trackDeadNonvoters(term, nonvoters, shared, tbl, reports, nowMono, nowMS, deadAfter, replaceAfter, seenRefresh, settled)
+	deadNonvoters := c.trackDeadNonvoters(term, nonvoters, shared, tbl, lastSeen, reports, nowMono, nowMS, deadAfter, replaceAfter, seenRefresh, settled)
 	if pruned := c.pruneRemovedNonvoters(term, nonvoters, tbl, deadNonvoters); pruned {
+		return
+	}
+
+	// Do not promote or replace voters before CmdInit commits TargetVoters so a
+	// join-only node cannot replace a voter and later commit CmdInit with the
+	// wrong configTargetVoters().
+	targetVoters := c.targetVoters()
+	if targetVoters <= 0 {
+		c.autoReplaceMu.Lock()
+		clear(c.autoReplace.voterDeadSince)
+		c.autoReplaceMu.Unlock()
 		return
 	}
 
 	// when a voter is missing, for example after discovery evicted a dead voter
 	// or a replacement stopped halfway, promote a live nonvoter that has caught
 	// up until the voter count is at the target again.
-	if len(voters) < c.targetVoters() {
+	if len(voters) < targetVoters {
 		c.autoReplaceMu.Lock()
 		clear(c.autoReplace.voterDeadSince)
 		c.autoReplaceMu.Unlock()
@@ -388,7 +399,7 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 			since = nowMono
 			c.autoReplace.voterDeadSince[id] = since
 		}
-		deadFor := max(nowMono-since, durableDeadFor(id, tbl, nowMS, seenRefresh))
+		deadFor := max(nowMono-since, durableDeadFor(id, lastSeen, nowMS, seenRefresh))
 		if settled && deadFor >= replaceAfter {
 			eligible = append(eligible, deadVoterCandidate{
 				id:      id,
@@ -438,8 +449,20 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 }
 
 // targetVoters returns the voter count that the replace loop restores.  it is
-// BootstrapExpect, or else the count of voters in Peers, or else 3.
+// TargetVoters of the routing table, so a leader with a different config
+// restores the same count.  it is 0 until CmdInit commits, and the loop then
+// promotes or replaces no voter.
 func (c *RaftCoordinator) targetVoters() int {
+	if tbl := c.Table(); tbl != nil {
+		return tbl.TargetVoters
+	}
+	return 0
+}
+
+// configTargetVoters returns the voter count that this process writes into
+// CmdInit.  it is BootstrapExpect, or else the count of voters in Peers, or
+// else 3.
+func (c *RaftCoordinator) configTargetVoters() int {
 	if c.cfg.BootstrapExpect > 0 {
 		return c.cfg.BootstrapExpect
 	}
@@ -495,34 +518,39 @@ func (c *RaftCoordinator) memberLive(srv raft.Server, shared map[string]bool, no
 	return c.progress.inContact(srv.ID, nowMono, deadAfter)
 }
 
-// durableDeadFor returns how long the routing table shows the node as not
-// seen.  it subtracts seenRefresh, because a live node can show a LastSeenMS
-// that is up to seenRefresh old.  it is zero when the row has no LastSeenMS.
-func durableDeadFor(id string, tbl *cluster.Table, nowMS int64, seenRefresh time.Duration) time.Duration {
-	if tbl == nil {
-		return 0
-	}
-	row, ok := tbl.Nodes[nodeIDOf(raft.ServerID(id))]
-	if !ok || row.LastSeenMS <= 0 || nowMS <= row.LastSeenMS {
-		return 0
-	}
-	return max(time.Duration(nowMS-row.LastSeenMS)*time.Millisecond-seenRefresh, 0)
+// lastSeenSnapshot returns a copy of the last seen time of each node.
+func (c *RaftCoordinator) lastSeenSnapshot() map[string]int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.lastSeenMS)
 }
 
-// refreshLastSeen writes the leader wall clock into LastSeenMS of each live
-// Raft member whose LastSeenMS is older than seenRefresh.  a new leader reads
-// LastSeenMS to know how long a member is dead, so a leader change does not
-// restart the replace timer.  it returns true when a new table committed.
-func (c *RaftCoordinator) refreshLastSeen(term uint64, servers []raft.Server, tbl *cluster.Table, reports map[string]cluster.NodeReportState, nowMono time.Duration, deadAfter, seenRefresh time.Duration) bool {
-	if tbl == nil || tbl.Version == 0 {
-		return false
+// durableDeadFor returns how long the last seen time of the node is old.  it
+// subtracts seenRefresh, because a live node can show a last seen time that
+// is up to seenRefresh old.  it is zero when the node has no last seen time.
+func durableDeadFor(id string, lastSeen map[string]int64, nowMS int64, seenRefresh time.Duration) time.Duration {
+	at := lastSeen[nodeIDOf(raft.ServerID(id))]
+	if at <= 0 || nowMS <= at {
+		return 0
 	}
+	return max(time.Duration(nowMS-at)*time.Millisecond-seenRefresh, 0)
+}
+
+// refreshLastSeen commits the leader wall clock as the last seen time of each
+// live Raft member whose last seen time is older than seenRefresh.  a new
+// leader reads the last seen times to know how long a member is dead, so a
+// leader change does not restart the replace timer.
+func (c *RaftCoordinator) refreshLastSeen(term uint64, servers []raft.Server, tbl *cluster.Table, reports map[string]cluster.NodeReportState, nowMono time.Duration, deadAfter, seenRefresh time.Duration) {
+	if tbl == nil || tbl.Version == 0 {
+		return
+	}
+	lastSeen := c.lastSeenSnapshot()
 	nowMS := c.clock.NowMS()
 	var seen []string
 	for _, srv := range servers {
 		id := nodeIDOf(srv.ID)
 		row, ok := tbl.Nodes[id]
-		if !ok || row.Removed || nowMS-row.LastSeenMS < seenRefresh.Milliseconds() {
+		if !ok || row.Removed || nowMS-lastSeen[id] < seenRefresh.Milliseconds() {
 			continue
 		}
 		if srv.ID != c.raftID && !c.memberLive(srv, sharedNodeIDs(servers), nowMono, tbl, reports, deadAfter) {
@@ -531,7 +559,7 @@ func (c *RaftCoordinator) refreshLastSeen(term uint64, servers []raft.Server, tb
 		seen = append(seen, id)
 	}
 	if len(seen) == 0 || !c.isLeaderForTerm(term) {
-		return false
+		return
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, defaultApplyTimeout)
 	defer cancel()
@@ -549,9 +577,7 @@ func (c *RaftCoordinator) refreshLastSeen(term uint64, servers []raft.Server, tb
 				"suppressed", suppressed,
 			)
 		}
-		return false
 	}
-	return true
 }
 
 // trackDeadNonvoters updates the dead timers of nonvoters and returns the
@@ -562,6 +588,7 @@ func (c *RaftCoordinator) trackDeadNonvoters(
 	nonvoters []raft.Server,
 	shared map[string]bool,
 	tbl *cluster.Table,
+	lastSeen map[string]int64,
 	reports map[string]cluster.NodeReportState,
 	nowMono time.Duration,
 	nowMS int64,
@@ -587,7 +614,7 @@ func (c *RaftCoordinator) trackDeadNonvoters(
 			since = nowMono
 			c.autoReplace.nonvoterDeadSince[id] = since
 		}
-		deadFor := max(nowMono-since, durableDeadFor(id, tbl, nowMS, seenRefresh))
+		deadFor := max(nowMono-since, durableDeadFor(id, lastSeen, nowMS, seenRefresh))
 		if settled && nowMono-since > deadAfter && deadFor >= replaceAfter {
 			if dead == nil {
 				dead = map[string]bool{}
@@ -963,7 +990,7 @@ func (c *RaftCoordinator) selectReplacementNonvoters(
 			}
 		}
 		live, _ := heartbeatLive(s, shared, nowMono, tbl, reports, deadAfter)
-		if !live && !(shared[nodeIDOf(s.ID)] && c.progress.inContact(s.ID, nowMono, deadAfter)) {
+		if !live && (!shared[nodeIDOf(s.ID)] || !c.progress.inContact(s.ID, nowMono, deadAfter)) {
 			continue
 		}
 		appAddr := c.nodeAppAddr(id, tbl)

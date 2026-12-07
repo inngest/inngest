@@ -96,25 +96,24 @@ func mdLiveCoords(ac *autoReplaceCluster) []*RaftCoordinator {
 	return coords
 }
 
-// mdRequireLastSeen waits until the routing table of each coordinator in
-// coords shows want as LastSeenMS of id.  want is the leader clock value in
-// the command, and every replica must store that value.
+// mdRequireLastSeen waits until each coordinator in coords shows want as the
+// last seen time of id.  want is the leader clock value in the command, and
+// every replica must store that value.
 func mdRequireLastSeen(t *testing.T, coords []*RaftCoordinator, id string, want int64) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		for _, c := range coords {
-			row, ok := c.Table().Nodes[id]
-			if !ok || row.LastSeenMS != want {
+			if c.lastSeenSnapshot()[id] != want {
 				return false
 			}
 		}
 		return true
-	}, 10*time.Second, 10*time.Millisecond, "LastSeenMS of %s must be %d on every node", id, want)
+	}, 10*time.Second, 10*time.Millisecond, "the last seen time of %s must be %d on every node", id, want)
 }
 
 func mdTransfer(t *testing.T, from, to *autoReplaceNode) {
 	t.Helper()
-	require.NoError(t, from.coord.Raft().LeadershipTransferToServer(raft.ServerID(to.id), raft.ServerAddress(to.raddr)).Error())
+	require.NoError(t, from.coord.Raft().LeadershipTransferToServer(raft.ServerID(to.coord.RaftID()), raft.ServerAddress(to.raddr)).Error())
 	require.Eventually(t, to.coord.IsLeader, 5*time.Second, 10*time.Millisecond)
 }
 
@@ -141,14 +140,14 @@ func TestMembershipOnBeforeAddVoterRunsBeforeRaftCall(t *testing.T) {
 
 	var calls atomic.Int32
 	hook.set(func(id string, prevIndex uint64) {
-		if id != nv.id {
+		if id != nv.coord.RaftID() {
 			return
 		}
 		calls.Add(1)
 		require.Zero(t, prevIndex)
-		require.NoError(t, lead.coord.Raft().LeadershipTransferToServer(raft.ServerID(other.id), raft.ServerAddress(other.raddr)).Error())
+		require.NoError(t, lead.coord.Raft().LeadershipTransferToServer(raft.ServerID(other.coord.RaftID()), raft.ServerAddress(other.raddr)).Error())
 	})
-	err := lead.coord.AddVoter(ctx, nv.id, nv.raddr)
+	err := lead.coord.AddVoter(ctx, nv.coord.RaftID(), nv.raddr)
 	require.Error(t, err)
 	require.Equal(t, int32(1), calls.Load(), "the hook must run once before the AddVoter call")
 	require.Eventually(t, other.coord.IsLeader, 5*time.Second, 10*time.Millisecond)
@@ -178,20 +177,20 @@ func TestMembershipPromotionNeverExceedsVoterTarget(t *testing.T) {
 		}
 	}
 	ac.kill(gone)
-	require.NoError(t, lead.coord.RemoveServer(ctx, gone.id))
+	require.NoError(t, lead.coord.RemoveServer(ctx, gone.coord.RaftID()))
 
 	na, nb := ac.nodeByID("nv-a"), ac.nodeByID("nv-b")
 	var fired atomic.Bool
 	hook.set(func(id string, _ uint64) {
-		if id != na.id || fired.Swap(true) {
+		if id != na.coord.RaftID() || fired.Swap(true) {
 			return
 		}
-		require.NoError(t, lead.coord.Raft().AddVoter(raft.ServerID(nb.id), raft.ServerAddress(nb.raddr), 0, 5*time.Second).Error())
+		require.NoError(t, lead.coord.Raft().AddVoter(raft.ServerID(nb.coord.RaftID()), raft.ServerAddress(nb.raddr), 0, 5*time.Second).Error())
 	})
 	term, ok := lead.coord.activeLeaderTerm()
 	require.True(t, ok)
 	err := lead.coord.promoteCaughtUpNonvoter(ctx, term, nonvoterCandidate{
-		id:       na.id,
+		id:       na.coord.RaftID(),
 		raftAddr: na.raddr,
 		appAddr:  na.addr,
 	})
@@ -225,12 +224,12 @@ func TestMembershipReplaceVoterNeverExceedsVoterTarget(t *testing.T) {
 	na, nb := ac.nodeByID("nv-a"), ac.nodeByID("nv-b")
 	var fired atomic.Bool
 	hook.set(func(id string, _ uint64) {
-		if id != na.id || fired.Swap(true) {
+		if id != na.coord.RaftID() || fired.Swap(true) {
 			return
 		}
-		require.NoError(t, lead.coord.Raft().AddVoter(raft.ServerID(nb.id), raft.ServerAddress(nb.raddr), 0, 5*time.Second).Error())
+		require.NoError(t, lead.coord.Raft().AddVoter(raft.ServerID(nb.coord.RaftID()), raft.ServerAddress(nb.raddr), 0, 5*time.Second).Error())
 	})
-	err := lead.coord.ReplaceVoter(ctx, old.id, na.id, na.raddr, na.addr)
+	err := lead.coord.ReplaceVoter(ctx, old.coord.RaftID(), na.coord.RaftID(), na.raddr, na.addr)
 	require.True(t, fired.Load(), "the hook must run before the AddVoter call of the new server")
 	voters, _ := ac.votersOnLeader()
 	require.Len(t, voters, lead.coord.targetVoters(), "the cluster must never have more voters than the target")
@@ -253,7 +252,7 @@ func TestMembershipJoinRefusesAddressTakenBeforeCall(t *testing.T) {
 	const joinAddr = "raft-joiner"
 	var taken atomic.Bool
 	hook.set(func(id string, _ uint64) {
-		if id != lead.id || taken.Swap(true) {
+		if id != lead.coord.RaftID() || taken.Swap(true) {
 			return
 		}
 		require.NoError(t, lead.coord.Raft().AddNonvoter("squatter", joinAddr, 0, 5*time.Second).Error())
@@ -399,7 +398,7 @@ func TestMembershipPromotesUpToVoterTarget(t *testing.T) {
 		}
 	}
 	ac.kill(gone)
-	require.NoError(t, lead.coord.RemoveServer(ctx, gone.id))
+	require.NoError(t, lead.coord.RemoveServer(ctx, gone.coord.RaftID()))
 	require.Eventually(t, func() bool {
 		ac.reportAllAlive(ctx)
 		voters, _ := ac.votersOnLeader()
@@ -646,49 +645,6 @@ func TestMembershipRestartWithDiskKeepsRaftIDAndVotes(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond, "the two live voters must elect a leader")
 }
 
-// TestMembershipStoreWithoutGenerationKeepsNodeID opens a Raft store that has
-// state but no generation in discovery mode.  the Raft server ID must stay
-// the node ID, so an upgrade needs no Raft reconfiguration.
-func TestMembershipStoreWithoutGenerationKeepsNodeID(t *testing.T) {
-	dir := t.TempDir()
-	_, trans := raft.NewInmemTransport("raft-old")
-	cfg := Config{
-		ID:       "old",
-		Addr:     "10.0.0.1:7000",
-		RaftAddr: "raft-old",
-		Peers: []Peer{{
-			ID:       "old",
-			RaftAddr: "raft-old",
-			Addr:     "10.0.0.1:7000",
-			Voter:    true,
-		}},
-		DataDir:       dir,
-		Clock:         newTestMonoClock(),
-		RaftTransport: trans,
-		TuneRaft:      mdDiskRaft,
-	}
-	c1, err := New(cfg)
-	require.NoError(t, err)
-	require.Eventually(t, c1.IsLeader, 5*time.Second, 10*time.Millisecond)
-	require.Equal(t, "old", c1.RaftID())
-	require.NoError(t, c1.Close())
-
-	_, trans2 := raft.NewInmemTransport("raft-old")
-	cfg.RaftTransport = trans2
-	cfg.Peers = nil
-	cfg.Join = []string{"seeds.invalid:7000"}
-	cfg.BootstrapExpect = 3
-	cfg.Resolve = func(context.Context, string) ([]string, error) {
-		return nil, errors.New("no seeds in this test")
-	}
-	c2, err := New(cfg)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = c2.Close() })
-	require.Equal(t, "old", c2.RaftID(), "a store with state and no generation must keep the node ID")
-	require.True(t, c2.InCluster())
-	require.Eventually(t, c2.IsLeader, 5*time.Second, 10*time.Millisecond, "the old store must keep its configuration and lead")
-}
-
 func mdHeader(id, addr string) raft.RPCHeader {
 	return raft.RPCHeader{
 		ProtocolVersion: raft.ProtocolVersionMax,
@@ -808,8 +764,9 @@ func TestMembershipUnjoinedProcessRefusesEveryRPC(t *testing.T) {
 }
 
 // TestMembershipJoinedNonvoterVotesRefused joins a fourth process as a
-// nonvoter.  it must get the log through AppendEntries, refuse RequestVote,
-// RequestPreVote and TimeoutNow, and a leadership transfer to it must fail.
+// nonvoter.  it must get the log through AppendEntries and refuse TimeoutNow,
+// and a leadership transfer to it must fail.  it must give its vote, because
+// a nonvoter whose promotion committed can be needed for the next election.
 func TestMembershipJoinedNonvoterVotesRefused(t *testing.T) {
 	h := newDiscHarness(t)
 	mdDiskCluster(t, h)
@@ -827,17 +784,17 @@ func TestMembershipJoinedNonvoterVotesRefused(t *testing.T) {
 
 	term := lead.coord.Raft().CurrentTerm()
 	require.NoError(t, mdProbe(t, late, "append_entries", term, lead.coord.RaftID(), lead.raddr), "a joined nonvoter must accept AppendEntries")
-	for _, kind := range []string{"request_vote", "request_pre_vote", "timeout_now"} {
-		err := mdProbe(t, late, kind, term, lead.coord.RaftID(), lead.raddr)
-		require.ErrorContains(t, err, "not a voter", kind)
-	}
-	require.Equal(t, term, late.coord.Raft().CurrentTerm(), "a refused vote must not move the term")
+	err = mdProbe(t, late, "timeout_now", term, lead.coord.RaftID(), lead.raddr)
+	require.ErrorContains(t, err, "not a voter")
+	require.Equal(t, term, late.coord.Raft().CurrentTerm(), "a refused TimeoutNow must not move the term")
 
 	err = lead.coord.Raft().LeadershipTransferToServer(raft.ServerID(late.coord.RaftID()), raft.ServerAddress(late.raddr)).Error()
 	require.Error(t, err, "a leadership transfer to a nonvoter must fail")
 	require.Never(t, func() bool {
 		return lead.coord.Raft().CurrentTerm() != term || !lead.coord.IsLeader()
 	}, 500*time.Millisecond, 10*time.Millisecond, "the leader must keep its term after a refused transfer")
+
+	require.NoError(t, mdProbe(t, late, "request_vote", term, lead.coord.RaftID(), lead.raddr), "a joined nonvoter must give its vote")
 }
 
 // mdBootIDs are the boot IDs of the routing table rows that mdDiskCluster and
@@ -949,6 +906,13 @@ func TestMembershipDiskGenerationIDsReplaceLoop(t *testing.T) {
 			mdLink(n, victim)
 		}
 	}
+	// the victim ran elections while it was cut.  its term ends the term of
+	// the leader, and the next leader waits for its own settle time.
+	require.Eventually(t, func() bool {
+		return h.waitLeader().coord.Raft().CurrentTerm() >= victim.coord.Raft().CurrentTerm()
+	}, 20*time.Second, 15*time.Millisecond)
+	lead = h.waitLeader()
+	passFloor(h.clk, lead.coord, func() { mdReportDisc(ctx, h) })
 
 	_, err = lead.coord.Propose(ctx, cluster.Command{
 		Type:   cluster.CmdSetNodeDegraded,

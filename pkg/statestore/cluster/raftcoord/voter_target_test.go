@@ -184,6 +184,7 @@ type vtCluster struct {
 	t       *testing.T
 	rng     *rand.Rand
 	clk     *sim.SimClock
+	sp      *StaticNet
 	pods    []*vtPod
 	nextIdx int
 	steps   atomic.Int64
@@ -210,6 +211,7 @@ func newVTCluster(t *testing.T, seed uint64) *vtCluster {
 		t:           t,
 		rng:         rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
 		clk:         clk,
+		sp:          NewStaticNet(clk),
 		lastAdvance: time.Now(),
 		leaderSeen:  map[uint64]time.Duration{},
 	}
@@ -346,6 +348,7 @@ func (vc *vtCluster) start(p *vtPod, peers []Peer) {
 		RaftAddr:                  p.raddr,
 		Peers:                     peers,
 		NoBootstrap:               len(peers) == 0,
+		DiscoveryInterval:         vtCheckInterval,
 		DataDir:                   p.dir,
 		Clock:                     vc.clk,
 		LeaseTTL:                  vtLeaseTTL,
@@ -363,7 +366,7 @@ func (vc *vtCluster) start(p *vtPod, peers []Peer) {
 			vc.stop(&vc.addVoterHook, podID, id)
 		},
 	}
-	coord, err := New(cfg)
+	coord, err := vc.sp.Start(cfg)
 	require.NoError(vc.t, err)
 	p.coord = coord
 	p.alive = true
@@ -487,7 +490,7 @@ func (vc *vtCluster) voters() (map[string]bool, *vtPod) {
 	}
 	out := map[string]bool{}
 	for _, s := range cfg.Servers {
-		out[string(s.ID)] = s.Suffrage == raft.Voter
+		out[nodeIDOf(s.ID)] = s.Suffrage == raft.Voter
 	}
 	return out, lead
 }
@@ -745,6 +748,7 @@ func (vc *vtCluster) join(p *vtPod) {
 			ctx, cancel := context.WithTimeout(context.Background(), vtElectionBound())
 			last = lead.coord.HandleJoin(ctx, JoinRequest{
 				ID:       p.id,
+				RaftID:   p.coord.RaftID(),
 				RaftAddr: p.raddr,
 				Addr:     p.addr,
 			})
@@ -961,7 +965,7 @@ func (vc *vtCluster) transfer(from, to *vtPod) {
 			return
 		}
 		if from.coord.IsLeader() {
-			_ = from.coord.Raft().LeadershipTransferToServer(raft.ServerID(to.id), raft.ServerAddress(to.raddr)).Error()
+			_ = from.coord.Raft().LeadershipTransferToServer(raft.ServerID(to.coord.RaftID()), raft.ServerAddress(to.raddr)).Error()
 		}
 		time.Sleep(vtRealTickPeriod)
 	}
@@ -985,7 +989,7 @@ func (vc *vtCluster) runLeaderBounce(round int, atAddVoter bool) {
 	if atAddVoter {
 		h = newVTHook(func(_, id string) bool {
 			p := fresh.Load()
-			return p != nil && id == p.id
+			return p != nil && nodeIDOf(raft.ServerID(id)) == p.id
 		})
 		vc.addVoterHook.Store(h)
 	} else {
@@ -1092,7 +1096,7 @@ func TestRaftVoterSlowHeartbeatNotReplaced(t *testing.T) {
 		if lead == nil {
 			return false
 		}
-		_, ok := lead.coord.AutoVoterReplaceDebug().TrackedDeadVoters[victim.id]
+		_, ok := lead.coord.AutoVoterReplaceDebug().TrackedDeadVoters[victim.coord.RaftID()]
 		return ok
 	}
 	pause := func(on bool) {

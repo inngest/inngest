@@ -1,7 +1,6 @@
 package raftcoord
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,8 +61,8 @@ type DiscoverRequest struct{}
 // DiscoverReply is a peer's response to a DiscoverRequest.
 type DiscoverReply struct {
 	ID string `json:"id"`
-	// RaftID is the Raft server ID of the peer.  an empty RaftID means ID.
-	RaftID     string   `json:"raft_id,omitempty"`
+	// RaftID is the Raft server ID of the peer.
+	RaftID     string   `json:"raft_id"`
 	RaftAddr   string   `json:"raft_addr"`
 	Addr       string   `json:"addr"`
 	InCluster  bool     `json:"in_cluster"`
@@ -77,9 +77,8 @@ type DiscoverReply struct {
 // node as a non-voting Raft learner.
 type JoinRequest struct {
 	ID string `json:"id"`
-	// RaftID is the Raft server ID of the joining process.  an empty RaftID
-	// means ID.
-	RaftID   string `json:"raft_id,omitempty"`
+	// RaftID is the Raft server ID of the joining process.
+	RaftID   string `json:"raft_id"`
 	RaftAddr string `json:"raft_addr"`
 	Addr     string `json:"addr,omitempty"`
 	Relay    bool   `json:"relay,omitempty"`
@@ -243,15 +242,19 @@ func (c *RaftCoordinator) HandleJoin(ctx context.Context, req JoinRequest) JoinR
 	if c.ctx.Err() != nil {
 		return JoinReply{Error: "coordinator closed"}
 	}
-	if req.ID == "" || req.RaftAddr == "" {
-		return JoinReply{Rejected: true, Error: "id and raft_addr are required"}
+	if req.ID == "" || req.RaftID == "" || req.RaftAddr == "" {
+		return JoinReply{Rejected: true, Error: "id, raft_id and raft_addr are required"}
+	}
+	if strings.Contains(req.ID, "@") {
+		return JoinReply{Rejected: true, Error: fmt.Sprintf("node ID %q must not contain '@'", req.ID)}
 	}
 	if !c.InCluster() {
 		return JoinReply{Error: "not in cluster"}
 	}
 
-	raftID := cmp.Or(req.RaftID, req.ID)
-	if nodeIDOf(raft.ServerID(raftID)) != req.ID {
+	raftID := req.RaftID
+	nodeID, hasGen := parseRaftServerID(raft.ServerID(raftID))
+	if !hasGen || nodeID != req.ID {
 		return JoinReply{Rejected: true, Error: fmt.Sprintf("raft_id %q does not belong to node %q", raftID, req.ID)}
 	}
 	if c.IsLeader() {
@@ -490,18 +493,109 @@ func (c *RaftCoordinator) discoverLoop() {
 	if interval <= 0 {
 		interval = defaultDiscoveryInterval
 	}
-	for !c.InCluster() && !c.discoverRound() {
+	wait := func() bool {
 		timer := time.NewTimer(interval)
 		select {
 		case <-c.stopCh:
 			timer.Stop()
-			return
+			return false
 		case <-timer.C:
+			return true
+		}
+	}
+	lastProbe := time.Now()
+	wasInCluster := c.InCluster()
+	var nextDiscover time.Time
+	for {
+		if c.InCluster() {
+			wasInCluster = true
+			nextDiscover = time.Time{}
+			c.rejoinIfRemoved(&lastProbe)
+		} else {
+			if wasInCluster {
+				// Wait rejoinAfter after leaving the local Raft configuration so
+				// any preceding CmdRemoveNode can apply to the FSM before
+				// deciding whether to rejoin.
+				wasInCluster = false
+				nextDiscover = time.Now().Add(c.rejoinAfter)
+			}
+			if !c.selfRemovedInTable() && !time.Now().Before(nextDiscover) {
+				if c.discoverRound() == "joined" {
+					// Give the leader rejoinAfter to replicate AddNonvoter
+					// before retrying Join if InCluster() is still false.
+					nextDiscover = time.Now().Add(c.rejoinAfter)
+				}
+				lastProbe = time.Now()
+			}
+		}
+		if !wait() {
+			return
 		}
 	}
 }
 
-func (c *RaftCoordinator) discoverRound() bool {
+func (c *RaftCoordinator) selfRemovedInTable() bool {
+	tbl := c.Table()
+	if tbl == nil {
+		return false
+	}
+	row, ok := tbl.Nodes[c.cfg.ID]
+	return ok && row.Removed
+}
+
+// rejoinIfRemoved asks to join again when this process had no contact with a
+// Raft leader for rejoinAfter and a peer in the cluster has a configuration
+// without this Raft server ID.  the leader removes a nonvoter that it cannot
+// reach, and the nonvoter never gets that entry.  without this, the nonvoter
+// still sees itself in its own configuration and waits for a leader for ever.
+// a process that is only cut off is still in the configuration of the peers,
+// and it sends no join request.
+func (c *RaftCoordinator) rejoinIfRemoved(lastProbe *time.Time) {
+	if c.discoveryClient == nil || c.raft.State() == raft.Leader || !c.InCluster() || c.selfRemovedInTable() {
+		return
+	}
+	now := time.Now()
+	quietSince := *lastProbe
+	if last := c.raft.LastContact(); last.After(quietSince) {
+		quietSince = last
+	}
+	if now.Sub(quietSince) < c.rejoinAfter {
+		return
+	}
+	*lastProbe = now
+	timeout := c.cfg.DiscoveryTimeout
+	if timeout <= 0 {
+		timeout = min(defaultDiscoveryTimeout, c.applyTimeout)
+	}
+	askCtx, cancelAsk := context.WithTimeout(c.ctx, timeout)
+	replies, _ := c.askSeeds(askCtx)
+	cancelAsk()
+	for addr, r := range replies {
+		if c.ctx.Err() != nil {
+			return
+		}
+		if !r.InCluster || r.ID == c.cfg.ID || len(r.Members) == 0 {
+			continue
+		}
+		if slices.ContainsFunc(r.Members, func(s raft.Server) bool { return s.ID == c.raftID }) {
+			continue
+		}
+		joinCtx, cancelJoin := context.WithTimeout(c.ctx, timeout)
+		reply, err := c.discoveryClient.Join(joinCtx, addr, JoinRequest{
+			ID:       c.cfg.ID,
+			RaftID:   string(c.raftID),
+			RaftAddr: c.raftAddr,
+			Addr:     c.cfg.Addr,
+			Relay:    true,
+		})
+		cancelJoin()
+		if err == nil && (reply.OK || reply.Rejected) {
+			return
+		}
+	}
+}
+
+func (c *RaftCoordinator) discoverRound() string {
 	result, err := c.discoverOnce()
 	c.metrics.events.Inc(evDiscovery, result, "")
 	if result == "joined" || result == "bootstrapped" {
@@ -509,7 +603,7 @@ func (c *RaftCoordinator) discoverRound() bool {
 		c.missingSeeds = nil
 		c.mu.Unlock()
 		c.discoverWarn.Succeed()
-		return true
+		return result
 	}
 	missing := c.MissingSeeds()
 	if err == nil && len(missing) > 0 {
@@ -527,7 +621,7 @@ func (c *RaftCoordinator) discoverRound() bool {
 			)
 		}
 	}
-	return false
+	return result
 }
 
 // discoverOnce probes all resolved seeds. If any seed reports InCluster=true,
@@ -614,17 +708,24 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 		return "waiting", fmt.Errorf("partial seed visibility (%d seed error(s)); refusing to bootstrap", probeErrors)
 	}
 
+	// with static Peers, only the voter Peers are in the fresh list, so they
+	// bootstrap as the voters and no other node takes a place among them.
+	canBootstrap := func(id string) bool {
+		return c.bootstrapVoters == nil || c.bootstrapVoters[id]
+	}
 	byID := map[string]DiscoverReply{}
 	for _, r := range replies {
-		if !r.InCluster && r.ID != "" {
+		if !r.InCluster && r.ID != "" && canBootstrap(r.ID) {
 			byID[r.ID] = r
 		}
 	}
-	byID[c.cfg.ID] = DiscoverReply{
-		ID:       c.cfg.ID,
-		RaftID:   string(c.raftID),
-		RaftAddr: c.raftAddr,
-		Addr:     c.cfg.Addr,
+	if canBootstrap(c.cfg.ID) {
+		byID[c.cfg.ID] = DiscoverReply{
+			ID:       c.cfg.ID,
+			RaftID:   string(c.raftID),
+			RaftAddr: c.raftAddr,
+			Addr:     c.cfg.Addr,
+		}
 	}
 	fresh := slices.Sorted(maps.Keys(byID))
 	c.mu.Lock()
@@ -642,12 +743,12 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 		if id != c.cfg.ID && (len(r.Fresh) < n || !slices.Equal(r.Fresh[:n], first)) {
 			return "waiting", nil
 		}
-		if r.RaftAddr == "" {
+		if r.RaftAddr == "" || r.RaftID == "" {
 			return "waiting", nil
 		}
 		servers = append(servers, raft.Server{
 			Suffrage: raft.Voter,
-			ID:       raft.ServerID(cmp.Or(r.RaftID, id)),
+			ID:       raft.ServerID(r.RaftID),
 			Address:  raft.ServerAddress(r.RaftAddr),
 		})
 	}

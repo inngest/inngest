@@ -2382,7 +2382,12 @@ func TestTableApplyRandomCommandInvariants(t *testing.T) {
 				require.True(t, ok, "seed %d step %d: shard %d disappeared", seed, step, id)
 				require.GreaterOrEqual(t, nextS.Epoch, prevS.Epoch)
 				require.GreaterOrEqual(t, nextS.Term, prevS.Term)
-				require.GreaterOrEqual(t, nextS.MinCommittedTerm, prevS.MinCommittedTerm)
+				if cmd.Type == cluster.CmdElectPrimary && cmd.Force && cmd.AllowDataLoss && id == cmd.ShardID {
+					require.Equal(t, uint64(0), nextS.MinCommittedTerm)
+					require.Equal(t, []string{cmd.NodeID}, nextS.PreBarrierInSync)
+				} else {
+					require.GreaterOrEqual(t, nextS.MinCommittedTerm, prevS.MinCommittedTerm)
+				}
 			}
 
 			// Assert command-specific semantic post-conditions on every accepted mutation.

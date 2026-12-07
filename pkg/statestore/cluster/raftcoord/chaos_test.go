@@ -476,6 +476,7 @@ type chaosCluster struct {
 	rng               *rand.Rand
 	clk               *testClock
 	net               *faultNetwork
+	sp                *raftcoord.StaticNet
 	rootDir           string
 	nodes             []*chaosNode
 	maxCommittedVer   uint64
@@ -512,6 +513,7 @@ func newChaosCluster(t *testing.T, seed uint64) *chaosCluster {
 		cmdSucceeded: make(map[cluster.CommandType]int),
 	}
 
+	cc.sp = raftcoord.NewStaticNet(cc.clk)
 	azs := []string{"az-a", "az-b", "az-c"}
 	peers := make([]raftcoord.Peer, 0, 3)
 	for i := range 3 {
@@ -536,7 +538,7 @@ func newChaosCluster(t *testing.T, seed uint64) *chaosCluster {
 	}
 
 	for _, n := range cc.nodes {
-		coord, err := raftcoord.New(raftcoord.Config{
+		coord, err := cc.sp.Start(raftcoord.Config{
 			ID:                 n.id,
 			Addr:               n.addr,
 			RaftAddr:           string(n.raddr),
@@ -1092,7 +1094,7 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 			cc.replaceSteps = nil
 			cc.stepMu.Unlock()
 
-			require.NoError(t, leader.coord.ReplaceVoter(ctx, victim.id, n4Node.id, string(n4Node.raddr), n4Node.addr))
+			require.NoError(t, leader.coord.ReplaceVoter(ctx, victim.coord.RaftID(), n4Node.coord.RaftID(), string(n4Node.raddr), n4Node.addr))
 
 			cc.stepMu.Lock()
 			gotSteps := slices.Clone(cc.replaceSteps)

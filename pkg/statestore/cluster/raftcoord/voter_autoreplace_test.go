@@ -73,6 +73,7 @@ func newAutoReplaceCluster(
 		clk: clk,
 	}
 
+	sp := NewStaticNet(clk)
 	var bootstrapPeers []Peer
 	var transports []*raft.InmemTransport
 	for i, sp := range specs {
@@ -135,7 +136,7 @@ func newAutoReplaceCluster(
 		if editCfg != nil {
 			editCfg(&cfg)
 		}
-		coord, err := New(cfg)
+		coord, err := sp.Start(cfg)
 		require.NoError(t, err)
 		n.coord = coord
 	}
@@ -179,7 +180,7 @@ func newAutoReplaceCluster(
 
 	for _, n := range ac.nodes {
 		if !n.voter {
-			require.NoError(t, lead.coord.AddNonvoterWithAddr(ctx, n.id, n.raddr, n.addr))
+			require.NoError(t, lead.coord.AddNonvoterWithAddr(ctx, n.coord.RaftID(), n.raddr, n.addr))
 			_, err := n.coord.Watch(ctx, 0)
 			require.NoError(t, err)
 		}
@@ -284,7 +285,7 @@ func (ac *autoReplaceCluster) votersOnLeader() (map[string]bool, *autoReplaceNod
 		out := map[string]bool{}
 		for _, srv := range cfg.Servers {
 			if srv.Suffrage == raft.Voter {
-				out[string(srv.ID)] = true
+				out[nodeIDOf(srv.ID)] = true
 			}
 		}
 		return out, n
@@ -303,7 +304,7 @@ func (ac *autoReplaceCluster) allMembersOnLeader() (map[string]raft.ServerSuffra
 		}
 		out := map[string]raft.ServerSuffrage{}
 		for _, srv := range cfg.Servers {
-			out[string(srv.ID)] = srv.Suffrage
+			out[nodeIDOf(srv.ID)] = srv.Suffrage
 		}
 		return out, n
 	}
@@ -575,8 +576,8 @@ func TestAutoVoterReplaceSafetyNoHealthyNonVoter(t *testing.T) {
 
 	dbg := lead.coord.AutoVoterReplaceDebug()
 	require.Zero(t, dbg.AutoReplacementsOK)
-	require.Contains(t, dbg.TrackedDeadVoters, victim.id)
-	require.GreaterOrEqual(t, dbg.TrackedDeadVoters[victim.id], int64(200))
+	require.Contains(t, dbg.TrackedDeadVoters, victim.coord.RaftID())
+	require.GreaterOrEqual(t, dbg.TrackedDeadVoters[victim.coord.RaftID()], int64(200))
 
 	logMu.Lock()
 	logs := logBuf.String()
@@ -667,7 +668,7 @@ func TestAutoVoterReplaceLeaderFailoverKeepsDeadTimeAndWaitsFloor(t *testing.T) 
 	}
 	cutAt := clk.MonoNow()
 	advance(replaceAfter-3*deadAfter, nil, victim.id)
-	_, tracked := lead1.coord.AutoVoterReplaceDebug().TrackedDeadVoters[victim.id]
+	_, tracked := lead1.coord.AutoVoterReplaceDebug().TrackedDeadVoters[victim.coord.RaftID()]
 	require.True(t, tracked, "lead1 must track the cut voter as dead")
 	voters, _ = ac.votersOnLeader()
 	require.True(t, voters[victim.id], "lead1 must not replace before VoterReplaceAfter")
@@ -959,7 +960,7 @@ func TestAutoVoterReplacePrunesRemovedNonvoter(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, lead.coord.AddNonvoterWithAddr(ctx, "nv-d", "raft-nv-d", "10.90.99.1:7000"))
+	require.NoError(t, lead.coord.AddNonvoterWithAddr(ctx, nvCoord.RaftID(), "raft-nv-d", "10.90.99.1:7000"))
 
 	members, _ := ac.allMembersOnLeader()
 	require.Equal(t, raft.Nonvoter, members["nv-d"])
@@ -1053,7 +1054,7 @@ func TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters(t *testing.
 
 	replaceErrCh := make(chan error, 1)
 	go func() {
-		replaceErrCh <- lead.coord.ReplaceVoter(ctx, victim.id, nvB.id, nvB.raddr, nvB.addr)
+		replaceErrCh <- lead.coord.ReplaceVoter(ctx, victim.coord.RaftID(), nvB.coord.RaftID(), nvB.raddr, nvB.addr)
 	}()
 
 	select {
@@ -1167,7 +1168,7 @@ func TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster(t *testing
 	// leader grace window and let keep's lease expire so address-reuse eviction
 	// would otherwise fire.
 	h.kill(dead)
-	require.NoError(t, lead.coord.RemoveServer(ctx, dead.id))
+	require.NoError(t, lead.coord.RemoveServer(ctx, dead.coord.RaftID()))
 	voters, err := lead.coord.VoterCount()
 	require.NoError(t, err)
 	require.Equal(t, 2, voters)
@@ -1178,6 +1179,7 @@ func TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster(t *testing
 	// rejected rather than evicting keep and dropping 2 -> 1 voters.
 	reply := lead.coord.HandleJoin(ctx, JoinRequest{
 		ID:       "n9",
+		RaftID:   "n9@g1",
 		RaftAddr: keep.raddr,
 		Addr:     "10.0.0.9",
 	})
@@ -1195,13 +1197,13 @@ func TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster(t *testing
 	voterIDs := map[string]bool{}
 	for _, s := range cfg.Servers {
 		if s.Suffrage == raft.Voter {
-			voterIDs[string(s.ID)] = true
+			voterIDs[nodeIDOf(s.ID)] = true
 		}
 	}
 	require.Equal(t, map[string]bool{lead.id: true, keep.id: true}, voterIDs)
 
 	// ReplaceVoter must also refuse to drop 2 -> 1 while quorum is degraded.
-	err = lead.coord.ReplaceVoter(ctx, keep.id, "n9", "raft-n9", "10.0.0.9")
+	err = lead.coord.ReplaceVoter(ctx, keep.coord.RaftID(), "n9@g1", "raft-n9", "10.0.0.9")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "degraded")
 	voters, err = lead.coord.VoterCount()
@@ -1270,7 +1272,7 @@ func TestAutoVoterReplaceReconcilesStaleVoterMetadata(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = nvCoord.Close() })
 
-	require.NoError(t, lead.coord.ReplaceVoter(ctx, victim.id, "nv-late", "raft-nv-late", "10.90.98.1:7000"))
+	require.NoError(t, lead.coord.ReplaceVoter(ctx, victim.coord.RaftID(), nvCoord.RaftID(), "raft-nv-late", "10.90.98.1:7000"))
 
 	// Confirm nv-late is an active Raft voter, but still absent from Table.Nodes.
 	members, _ := ac.allMembersOnLeader()

@@ -108,9 +108,10 @@ func newMetricsTestCluster(t *testing.T, clk *testMonoClock, count int) ([]*Raft
 	}
 	ConnectInmemTransports(transports...)
 
+	sp := NewStaticNet(clk)
 	coords := make([]*RaftCoordinator, count)
 	for i, p := range peers {
-		c, err := New(Config{
+		c, err := sp.Start(Config{
 			ID:              p.ID,
 			Addr:            p.Addr,
 			RaftAddr:        p.RaftAddr,
@@ -294,8 +295,8 @@ func TestCoordinatorMetricsEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c3.Close() })
 
-	require.NoError(t, lead.AddNonvoterWithAddr(ctx, "m3", "raft-m3", "10.1.0.4:7000"))
-	require.NoError(t, lead.RemoveServer(ctx, "m3"))
+	require.NoError(t, lead.AddNonvoterWithAddr(ctx, c3.RaftID(), "raft-m3", "10.1.0.4:7000"))
+	require.NoError(t, lead.RemoveServer(ctx, c3.RaftID()))
 
 	// Flush metrics deterministically from every node.
 	for _, c := range coords {

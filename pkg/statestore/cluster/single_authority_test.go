@@ -536,7 +536,7 @@ func TestOperatorForceRemoveMemberAndForceElectEndToEnd(t *testing.T) {
 	require.Equal(t, []string{f1}, sr3.InSync)
 	require.Equal(t, sr2.Term+1, sr3.Term)
 	require.True(t, sr3.WaitLeaseBeforeOpen, "ForceElect must preserve PacificA lease-expiry wait")
-	require.Equal(t, []string{p0}, sr3.PreBarrierInSync, "ForceElect must preserve PreBarrierInSync")
+	require.Equal(t, []string{f1}, sr3.PreBarrierInSync, "ForceElect with AllowDataLoss must scope PreBarrierInSync to the candidate")
 
 	// After LeaseTTL + MaxDrift, force-elected f1 confirms its barrier, opens,
 	// and serves reads and writes cleanly.

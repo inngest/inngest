@@ -119,10 +119,6 @@ type NodeRow struct {
 	// node sends it in each CmdRegisterNode, and the zero value accepts
 	// every kind.
 	ShardKinds ShardKindSet `json:"shard_kinds,omitempty"`
-	// LastSeenMS is the Raft leader wall clock when a leader last saw the
-	// node live.  CmdMarkNodesSeen sets it about every 30s.  a new Raft
-	// leader reads it to know how long a voter is dead.
-	LastSeenMS int64 `json:"last_seen_ms,omitempty"`
 }
 
 // ShardRow records the authoritative ownership and replication membership of
@@ -195,6 +191,9 @@ type Table struct {
 	// KVSlots maps each slot to the KV shard that owns its keys.
 	KVSlots SlotTable        `json:"kv_slots"`
 	Epochs  []PlacementEpoch `json:"epochs"`
+	// TargetVoters is the Raft voter count that each Raft leader restores.
+	// CmdInit sets it, so every leader uses the same count.
+	TargetVoters int `json:"target_voters,omitempty"`
 }
 
 // LeaseTTL returns the cluster-authoritative monotonic lease duration, falling
@@ -258,6 +257,9 @@ type Command struct {
 	InitialEpochStartMS int64     `json:"initial_epoch_start_ms,omitempty"`
 	LeaseTTLMS          int64     `json:"lease_ttl_ms,omitempty"`
 	MaxDriftMS          int64     `json:"max_drift_ms,omitempty"`
+	// TargetVoters is the Raft voter count that the Raft leader restores.
+	// the Raft coordinator sets it from its own config.
+	TargetVoters int `json:"target_voters,omitempty"`
 
 	// CmdRegisterNode fields.
 	Node NodeRow `json:"node,omitempty"`
@@ -296,7 +298,9 @@ type Command struct {
 	FromNode string `json:"from_node,omitempty"`
 	ToNode   string `json:"to_node,omitempty"`
 
-	// CmdMarkNodesSeen fields.  the command also uses LeaderNowMS.
+	// CmdMarkNodesSeen fields.  the command also uses LeaderNowMS.  the
+	// Raft coordinator applies it outside the table, so it changes no table
+	// version.
 	SeenNodes []string `json:"seen_nodes,omitempty"`
 
 	// CmdSetNodeDegraded fields.
@@ -379,6 +383,7 @@ func (t *Table) Clone() *Table {
 		NextNonce:      t.NextNonce,
 		NextShardID:    t.NextShardID,
 		MaxLeaderNowMS: t.MaxLeaderNowMS,
+		TargetVoters:   t.TargetVoters,
 		Nodes:          make(map[string]NodeRow, len(t.Nodes)),
 		Shards:         make(map[uint32]ShardRow, len(t.Shards)),
 		RunShardIDs:    slices.Clone(t.RunShardIDs),
@@ -689,8 +694,6 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		err = next.applySetNodeDegraded(cmd)
 	case CmdRemoveNode:
 		err = next.applyRemoveNode(cmd)
-	case CmdMarkNodesSeen:
-		err = next.applyMarkNodesSeen(cmd)
 	default:
 		return nil, fmt.Errorf("%w: unknown command type %q", ErrInvalidCommand, cmd.Type)
 	}
@@ -749,6 +752,9 @@ func (t *Table) applyInit(cmd Command) error {
 	if cmd.MaxDriftMS < 0 {
 		return fmt.Errorf("%w: MaxDriftMS must be >= 0, got %d", ErrInvalidCommand, cmd.MaxDriftMS)
 	}
+	if cmd.TargetVoters < 0 {
+		return fmt.Errorf("%w: TargetVoters must be >= 0, got %d", ErrInvalidCommand, cmd.TargetVoters)
+	}
 
 	if len(cmd.Nodes) > 0 {
 		seen := make(map[string]bool, len(cmd.Nodes))
@@ -789,6 +795,7 @@ func (t *Table) applyInit(cmd Command) error {
 	}
 
 	t.RF = rf
+	t.TargetVoters = cmd.TargetVoters
 	if cmd.LeaseTTLMS > 0 {
 		t.LeaseTTLMS = cmd.LeaseTTLMS
 	} else {
@@ -1073,7 +1080,6 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		// restart without the flag makes the node accept every kind again.
 		// the replicas that are on the node at that time stay there.
 		ShardKinds: cmd.Node.ShardKinds,
-		LastSeenMS: old.LastSeenMS,
 	}
 
 	if rebooted {
@@ -1510,7 +1516,16 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 		nextInSync = []string{cmd.NodeID}
 	}
 
-	if shard.MinCommittedTerm == shard.Term || len(shard.PreBarrierInSync) == 0 {
+	if cmd.Force && cmd.AllowDataLoss {
+		// the operator accepts the loss of the records that the new primary
+		// does not have.  without the reset, a primary whose WAL ends below
+		// the last confirmed term refuses to open and the shard stays closed.
+		// Scope PreBarrierInSync to only the force-elected candidate so a
+		// failover before barrier confirmation cannot pick an old member that
+		// restarted on an empty disk.
+		shard.MinCommittedTerm = 0
+		shard.PreBarrierInSync = []string{cmd.NodeID}
+	} else if shard.MinCommittedTerm == shard.Term || len(shard.PreBarrierInSync) == 0 {
 		shard.PreBarrierInSync = slices.Clone(shard.InSync)
 	}
 	shard.WaitLeaseBeforeOpen = cmd.Force || shard.Primary != ""
@@ -1848,25 +1863,6 @@ func (t *Table) applyRemoveReplica(cmd Command) error {
 	shard.Expanding = withoutString(shard.Expanding, cmd.NodeID)
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
-	return nil
-}
-
-// applyMarkNodesSeen sets LastSeenMS of each node in cmd.SeenNodes to
-// cmd.LeaderNowMS.  LastSeenMS never moves back.  it skips unknown and
-// removed nodes, so a node removed after the leader read the table does not
-// fail the command.
-func (t *Table) applyMarkNodesSeen(cmd Command) error {
-	if cmd.LeaderNowMS <= 0 || len(cmd.SeenNodes) == 0 {
-		return fmt.Errorf("%w: LeaderNowMS and SeenNodes are required", ErrInvalidCommand)
-	}
-	for _, id := range cmd.SeenNodes {
-		node, ok := t.Nodes[id]
-		if !ok || node.Removed || node.LastSeenMS >= cmd.LeaderNowMS {
-			continue
-		}
-		node.LastSeenMS = cmd.LeaderNowMS
-		t.Nodes[id] = node
-	}
 	return nil
 }
 

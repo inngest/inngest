@@ -14,8 +14,8 @@ import (
 
 // Member describes one server in the local Raft configuration.
 type Member struct {
-	// ID is the Raft server ID.  it is the node ID followed by the store
-	// generation when the Raft store has a generation.
+	// ID is the Raft server ID.  it is the node ID, '@' and the generation
+	// of the Raft store of the process.
 	ID       string `json:"id"`
 	RaftAddr string `json:"raft_addr"`
 	Addr     string `json:"addr,omitempty"`

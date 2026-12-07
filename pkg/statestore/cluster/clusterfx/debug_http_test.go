@@ -168,7 +168,7 @@ func TestDebugHTTPEndpoints(t *testing.T) {
 	require.GreaterOrEqual(t, raftResp.Term, uint64(1))
 	require.Equal(t, 1, raftResp.Voters)
 	require.Len(t, raftResp.Members, 1)
-	require.Equal(t, "debug-node-1", raftResp.Members[0].ID)
+	require.Equal(t, s.RaftCoordinator().RaftID(), raftResp.Members[0].ID)
 
 	// 3. GET /debug/reports (without and with ?discover=1 / ?discover=true)
 	code, reportsResp := fetchDebugJSON[DebugReportsResponse](t, baseURL, "/debug/reports")
