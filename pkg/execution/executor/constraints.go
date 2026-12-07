@@ -325,6 +325,62 @@ func (e *executor) semaphoresToRelease(ctx context.Context, md sv2.Metadata) []c
 	return sems
 }
 
+// errSemaphoreRelease tags errors returned when releasing manual semaphores
+// fails after inline retries.  Callers use this to preserve run state for
+// durable retry instead of deleting metadata.
+var errSemaphoreRelease = errors.New("error releasing manual semaphore")
+
+// releaseManualSemaphores releases all manual-release semaphores held by a
+// started run.  Each semaphore gets its own deterministic idempotency key
+// (<runID>:<sem.ID>:<evaluatedKeyHash>) so a run holding multiple manual
+// semaphores releases all of them while retries remain idempotent.
+//
+// If any release fails after inline retries, an error wrapping
+// errSemaphoreRelease is returned so callers do not claim finalization or
+// delete run state (preserving md.Config.Semaphores for durable retry).
+func (e *executor) releaseManualSemaphores(ctx context.Context, md sv2.Metadata) error {
+	l := logger.StdlibLogger(ctx)
+
+	if e.semaphoreManager == nil {
+		if len(md.Config.Semaphores) > 0 {
+			l.Error(
+				"semaphore manager is nil but run holds semaphores, leading to deadlock",
+				"run_id", md.ID.RunID,
+				"semaphores", len(md.Config.Semaphores),
+			)
+		}
+		return nil
+	}
+
+	var releaseErrs []error
+	for _, sem := range e.semaphoresToRelease(ctx, md) {
+		idempotencyKey := constraintapi.SemaphoreReleaseIdempotencyKey(md.ID.RunID, sem)
+		// Retry semaphore release — a failure here means the semaphore is permanently
+		// held, which deadlocks all future runs waiting on capacity.
+		_, releaseErr := util.WithRetry(ctx, "release-semaphore", func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, e.semaphoreManager.ReleaseSemaphore(
+				ctx,
+				md.ID.Tenant.AccountID,
+				sem.ID,
+				sem.EvaluatedKeyHash,
+				idempotencyKey,
+				sem.Weight,
+			)
+		}, util.NewRetryConf())
+		if releaseErr != nil {
+			l.Error(
+				"error releasing semaphore on finalize after retries",
+				"error", releaseErr,
+				"run_id", md.ID.RunID,
+				"semaphore", sem.ID,
+			)
+			releaseErrs = append(releaseErrs, fmt.Errorf("%w %s: %w", errSemaphoreRelease, sem.ID, releaseErr))
+		}
+	}
+
+	return errors.Join(releaseErrs...)
+}
+
 // evaluateFnConcurrency evaluates function concurrency limits against event data
 // and returns the corresponding semaphore entries to store in run metadata.
 func (e *executor) evaluateFnConcurrency(

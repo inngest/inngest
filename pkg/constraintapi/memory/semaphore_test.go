@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/constraintapi/memory"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/jonboulle/clockwork"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -695,4 +696,61 @@ func TestLeaseIDWithWrongExpiryIsUnknown(t *testing.T) {
 	rel = release(t, m, id.account, lease, "rel-right")
 	require.Equal(t, id.env, rel.EnvID)
 	require.Equal(t, int64(0), usageOf(t, m, id.account, sem))
+}
+
+func TestReleaseMultipleManualSemaphoresSameRunMemory(t *testing.T) {
+	clock := clockwork.NewFakeClockAt(testStart)
+	m := newMemoryManager(t, clock)
+	ctx := context.Background()
+	id := newIDs()
+	runID := ulid.Make()
+
+	semFn := constraintapi.SemaphoreConstraint{
+		ID:      constraintapi.SemaphoreIDFn(id.fn),
+		Weight:  1,
+		Release: constraintapi.SemaphoreReleaseManual,
+	}
+	semKeyed := constraintapi.SemaphoreConstraint{
+		ID:               constraintapi.SemaphoreIDFnKey(id.fn, "event.data.customer_id"),
+		EvaluatedKeyHash: "cust-hash-1",
+		Weight:           2,
+		Release:          constraintapi.SemaphoreReleaseManual,
+	}
+
+	setCapacity(t, m, id.account, semFn.ID, 5)
+	setCapacity(t, m, id.account, semKeyed.ID, 6)
+
+	cfg := constraintapi.ConstraintConfig{
+		FunctionVersion: 1,
+		Semaphores: []constraintapi.Semaphore{
+			{ID: semFn.ID, EvaluatedKeyHash: semFn.EvaluatedKeyHash, Weight: semFn.Weight, Release: semFn.Release},
+			{ID: semKeyed.ID, EvaluatedKeyHash: semKeyed.EvaluatedKeyHash, Weight: semKeyed.Weight, Release: semKeyed.Release},
+		},
+	}
+	constraints := []constraintapi.ConstraintItem{
+		semaphoreItem(&semFn),
+		semaphoreItem(&semKeyed),
+	}
+
+	// Acquire two runs holding both manual semaphores so neither clamps at zero.
+	require.Len(t, acquire(t, m, acquireRequest(id, clock, cfg, constraints, "run-a")).Leases, 1)
+	require.Len(t, acquire(t, m, acquireRequest(id, clock, cfg, constraints, "run-b")).Leases, 1)
+	require.Equal(t, int64(2), usageOf(t, m, id.account, semFn))
+	require.Equal(t, int64(4), usageOf(t, m, id.account, semKeyed))
+
+	// Release both distinct manual semaphores for the same run.
+	for _, sem := range cfg.Semaphores {
+		key := constraintapi.SemaphoreReleaseIdempotencyKey(runID, sem)
+		require.NoError(t, m.ReleaseSemaphore(ctx, id.account, sem.ID, sem.EvaluatedKeyHash, key, sem.Weight))
+	}
+	require.Equal(t, int64(1), usageOf(t, m, id.account, semFn), "first semaphore usage must decrement")
+	require.Equal(t, int64(2), usageOf(t, m, id.account, semKeyed), "second semaphore usage must also decrement")
+
+	// Retry releasing both semaphores for the same run: must be idempotent.
+	for _, sem := range cfg.Semaphores {
+		key := constraintapi.SemaphoreReleaseIdempotencyKey(runID, sem)
+		require.NoError(t, m.ReleaseSemaphore(ctx, id.account, sem.ID, sem.EvaluatedKeyHash, key, sem.Weight))
+	}
+	require.Equal(t, int64(1), usageOf(t, m, id.account, semFn), "retry must not double-decrement first semaphore")
+	require.Equal(t, int64(2), usageOf(t, m, id.account, semKeyed), "retry must not double-decrement second semaphore")
 }

@@ -1962,6 +1962,20 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		return nil, fmt.Errorf("could not check cancellation: %w", err)
 	}
 
+	if cancelled || v.stopWithoutRetry {
+		// Release any manual semaphores held by the run before deleting state.
+		// Checked before mutating md.Config.StartedAt so an unstarted Start job
+		// leaves release to the capacity lease (ForceReleaseSemaphores) while a
+		// started run releases here and preserves state on failure.
+		if err := e.releaseManualSemaphores(ctx, md); err != nil {
+			return nil, err
+		}
+		// Validation prevented execution and doesn't want the executor to retry, so
+		// don't return an error - assume the function finishes and delete state.
+		err := e.smv2.Delete(ctx, md.ID)
+		return nil, err
+	}
+
 	//
 	// record function start time using the same method as step started,
 	// ensures ui timeline alignment
@@ -1979,13 +1993,6 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 				return nil, err
 			}
 		}
-	}
-
-	if cancelled || v.stopWithoutRetry {
-		// Validation prevented execution and doesn't want the executor to retry, so
-		// don't return an error - assume the function finishes and delete state.
-		err := e.smv2.Delete(ctx, md.ID)
-		return nil, err
 	}
 
 	evtIDs := make([]string, len(id.EventIDs))
@@ -3372,6 +3379,9 @@ func (e *executor) Cancel(ctx context.Context, id sv2.ID, r execution.CancelRequ
 			Reason:      "cancel",
 		},
 	}); err != nil {
+		if errors.Is(err, errSemaphoreRelease) {
+			return err
+		}
 		l.Error("error running finish handler", "error", err)
 	}
 	for _, e := range e.lifecycles {

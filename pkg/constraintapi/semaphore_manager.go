@@ -7,15 +7,29 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
+	"github.com/oklog/ulid/v2"
 	"github.com/redis/rueidis"
 )
 
 const (
 	// SemaphoreIdempotencyTTL is how long SetCapacity, AdjustCapacity and
-	// ReleaseSemaphore remember an idempotency key.  a replay inside this
+	// ReleaseSemaphore remember an idempotency key.  A replay inside this
 	// window returns the first result and changes nothing.
-	SemaphoreIdempotencyTTL = 60 * time.Second
+	//
+	// This must stay comfortably above the finalize job (F) alert threshold
+	// (~15m) so that if ReleaseSemaphore succeeds while state deletion keeps
+	// failing, retries of F before an operator intervenes cannot double-release
+	// the semaphore after the idempotency key expires.
+	SemaphoreIdempotencyTTL = 1 * time.Hour
 )
+
+// SemaphoreReleaseIdempotencyKey returns a deterministic per-semaphore release
+// idempotency key for a run.  Each distinct (runID, sem.ID, sem.EvaluatedKeyHash)
+// tuple gets its own key so a run holding multiple manual semaphores releases
+// every one of them, while retries of the same release stay idempotent.
+func SemaphoreReleaseIdempotencyKey(runID ulid.ULID, sem Semaphore) string {
+	return fmt.Sprintf("%s:%s:%s", runID.String(), sem.ID, sem.EvaluatedKeyHash)
+}
 
 // SetResult describes the outcome of SetCapacity. Applied is false when the
 // call was an idempotent replay of a previously-seen idempotency key; callers

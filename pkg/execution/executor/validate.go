@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -137,6 +138,9 @@ func (r *runValidator) overflow(ctx context.Context, err state.StandardError, re
 			Reason:      reason,
 		},
 	}); err != nil {
+		if errors.Is(err, errSemaphoreRelease) {
+			return err
+		}
 		l.ReportError(err, "error running finish handler")
 	}
 

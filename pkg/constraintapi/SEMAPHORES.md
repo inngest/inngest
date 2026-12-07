@@ -69,8 +69,8 @@ NOTE:  If a constraint lease fails, scavenge will ALWAYS release semaphore capac
 6. Subsequent steps do NOT include the semaphore constraint (the run already holds the slot)
 7. Run finalizes → `Finalize()` reads semaphores from run metadata, calls
    `SemaphoreManager.ReleaseSemaphore()` with retry for each manual-release semaphore,
-   using the run ID as the idempotency key
-8. State is deleted after semaphore release
+   using `<runID>:<semaphore ID>:<evaluated key hash>` as the per-semaphore idempotency key
+8. State is deleted only after every manual semaphore release succeeds
 
 ## SemaphoreManager
 

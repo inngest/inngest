@@ -744,3 +744,79 @@ func TestSemaphoreAdjustCapacityClampsToZero(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(0), cap, "capacity should clamp to zero, not go negative")
 }
+
+func TestSemaphoreIdempotencyTTLAboveFinalizeAlertThreshold(t *testing.T) {
+	// Finalize job (F) alert threshold is ~15 minutes; SemaphoreIdempotencyTTL
+	// must remain comfortably above it so retries of F cannot double-release
+	// after the idempotency key expires.
+	require.GreaterOrEqual(t, SemaphoreIdempotencyTTL, time.Hour)
+}
+
+func TestReleaseMultipleManualSemaphoresSameRunRedis(t *testing.T) {
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{r.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	defer rc.Close()
+
+	sm := NewRedisSemaphoreManager(rc)
+	ctx := context.Background()
+	accountID := uuid.New()
+	fnID := uuid.New()
+	runID := ulid.Make()
+
+	semFn := Semaphore{
+		ID:      SemaphoreIDFn(fnID),
+		Weight:  1,
+		Release: SemaphoreReleaseManual,
+	}
+	semKeyed := Semaphore{
+		ID:               SemaphoreIDFnKey(fnID, "event.data.customer_id"),
+		EvaluatedKeyHash: "cust-hash-1",
+		Weight:           2,
+		Release:          SemaphoreReleaseManual,
+	}
+	semKeyedOtherVal := Semaphore{
+		ID:               semKeyed.ID,
+		EvaluatedKeyHash: "cust-hash-2",
+		Weight:           1,
+		Release:          SemaphoreReleaseManual,
+	}
+
+	k1 := SemaphoreReleaseIdempotencyKey(runID, semFn)
+	k2 := SemaphoreReleaseIdempotencyKey(runID, semKeyed)
+	k3 := SemaphoreReleaseIdempotencyKey(runID, semKeyedOtherVal)
+	require.NotEqual(t, k1, k2)
+	require.NotEqual(t, k2, k3)
+	require.NotEqual(t, k1, k3)
+	require.Equal(t, k1, SemaphoreReleaseIdempotencyKey(runID, semFn))
+
+	require.NoError(t, r.Set(semaphoreUsageKey(accountID, semFn.ID, semFn.EvaluatedKeyHash), "3"))
+	require.NoError(t, r.Set(semaphoreUsageKey(accountID, semKeyed.ID, semKeyed.EvaluatedKeyHash), "5"))
+
+	// Release both distinct manual semaphores for the same run.
+	require.NoError(t, sm.ReleaseSemaphore(ctx, accountID, semFn.ID, semFn.EvaluatedKeyHash, k1, semFn.Weight))
+	require.NoError(t, sm.ReleaseSemaphore(ctx, accountID, semKeyed.ID, semKeyed.EvaluatedKeyHash, k2, semKeyed.Weight))
+
+	_, u1, err := sm.GetCapacity(ctx, accountID, semFn.ID, semFn.EvaluatedKeyHash)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), u1, "first semaphore usage must decrement")
+
+	_, u2, err := sm.GetCapacity(ctx, accountID, semKeyed.ID, semKeyed.EvaluatedKeyHash)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), u2, "second semaphore usage must also decrement without colliding on runID")
+
+	// Retry releasing both semaphores for the same run: must be idempotent.
+	require.NoError(t, sm.ReleaseSemaphore(ctx, accountID, semFn.ID, semFn.EvaluatedKeyHash, k1, semFn.Weight))
+	require.NoError(t, sm.ReleaseSemaphore(ctx, accountID, semKeyed.ID, semKeyed.EvaluatedKeyHash, k2, semKeyed.Weight))
+
+	_, u1, err = sm.GetCapacity(ctx, accountID, semFn.ID, semFn.EvaluatedKeyHash)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), u1, "retry must not double-decrement first semaphore")
+
+	_, u2, err = sm.GetCapacity(ctx, accountID, semKeyed.ID, semKeyed.EvaluatedKeyHash)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), u2, "retry must not double-decrement second semaphore")
+}

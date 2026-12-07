@@ -49,6 +49,13 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 	ctx = context.WithoutCancel(ctx)
 	l := logger.StdlibLogger(ctx)
 
+	// Release manual semaphores before any finalization side effects, claim, or
+	// state deletion.  If any release fails after retries, return the error so
+	// run metadata (including Config.Semaphores) stays intact for durable retry.
+	if err := e.releaseManualSemaphores(ctx, opts.Metadata); err != nil {
+		return err
+	}
+
 	var endTimeOffset time.Duration
 	status := opts.Status()
 	if status == enums.StepStatusCancelled {
@@ -90,43 +97,6 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 	// instance does not stall.  the key comes from the run's events, which
 	// are gone once the state is deleted below.
 	e.finalizeFailedLoopRun(ctx, opts.Metadata, status, opts.Optional.InputEvents)
-
-	// release the function concurrency slot of a run that has StartedAt in
-	// run metadata.  a run that was cancelled while queued has no StartedAt
-	// and no slot.  this runs before state deletion because StartedAt is in
-	// run metadata, and the run ID is the idempotency key of the release.
-	if e.semaphoreManager == nil && len(opts.Metadata.Config.Semaphores) > 0 {
-		l.Error(
-			"semaphore manager is nil but run holds semaphores, leading to deadlock",
-			"run_id", opts.Metadata.ID.RunID,
-			"semaphores", len(opts.Metadata.Config.Semaphores),
-		)
-	}
-
-	if e.semaphoreManager != nil {
-		for _, sem := range e.semaphoresToRelease(ctx, opts.Metadata) {
-			// Retry semaphore release — a failure here means the semaphore is permanently
-			// held, which deadlocks all future runs waiting on capacity.
-			_, releaseErr := util.WithRetry(ctx, "release-semaphore", func(ctx context.Context) (struct{}, error) {
-				return struct{}{}, e.semaphoreManager.ReleaseSemaphore(
-					ctx,
-					opts.Metadata.ID.Tenant.AccountID,
-					sem.ID,
-					sem.EvaluatedKeyHash,
-					opts.Metadata.ID.RunID.String(),
-					sem.Weight,
-				)
-			}, util.NewRetryConf())
-			if releaseErr != nil {
-				l.Error(
-					"error releasing semaphore on finalize after retries",
-					"error", releaseErr,
-					"run_id", opts.Metadata.ID.RunID,
-					"semaphore", sem.ID,
-				)
-			}
-		}
-	}
 
 	// Load defers BEFORE Delete since they live in state and won't survive the
 	// deletion. Retry on transient failures so the events get a chance to
@@ -312,6 +282,9 @@ func (e *executor) FinalizePermanentlyFailedRun(ctx context.Context, item queue.
 			Reason:      "permanent-job-failure",
 		},
 	}); err != nil {
+		if errors.Is(err, errSemaphoreRelease) {
+			return fmt.Errorf("error releasing semaphores to finalize permanently failed run: %w", err)
+		}
 		// State is deleted by this point so retrying the job can't help.
 		l.ReportError(err, "error finalizing permanently failed run")
 	}
