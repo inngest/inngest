@@ -633,7 +633,7 @@ func (s *KVShard) resetToEmptyLocked() error {
 	s.table.Store(tbl)
 	s.applyStateMu.Unlock()
 	if oldEng != nil {
-		s.clearInFlightFlushFor(oldEng)
+		s.drainInFlightFlushFor(oldEng)
 		_ = oldEng.Close()
 	}
 	s.term.Store(0)
@@ -2154,13 +2154,14 @@ func (s *KVShard) RebuildFromWAL(maxLSN uint64) error {
 
 	engApplied := s.engineAppliedLSNLocked()
 	if engApplied > maxLSN {
-		s.needsCatchup.Store(true)
 		s.fenced.Store(true)
 		s.stageGen.Add(1)
 		s.broadcastCommitWaiters()
 		slog.Error("statestore: local data ahead of the WAL cannot roll back and requires catchup",
 			"cause", "truncate", "fork", true, "shard_id", s.shardID, "snapshot_lsn", engApplied, "wal_durable_lsn", maxLSN)
-		if mErr := s.backend.WriteInstallMarker(); mErr != nil {
+		mErr := s.backend.WriteInstallMarker()
+		s.needsCatchup.Store(true)
+		if mErr != nil {
 			return errors.Join(fmt.Errorf("%w: kv engine applied lsn %d exceeds rollback lsn %d", ErrNeedCatchup, engApplied, maxLSN), mErr)
 		}
 		return fmt.Errorf("%w: kv engine applied lsn %d exceeds rollback lsn %d", ErrNeedCatchup, engApplied, maxLSN)
@@ -2359,7 +2360,8 @@ func (s *KVShard) ensureWALRegistered() {
 // once when needsCatchup is latched. Because local engine state is already
 // invalid and must be wiped and replaced by a full snapshot before serving or
 // promoting, keeping older sealed WAL segments pinned would starve healthy
-// shards sharing the same node WAL.
+// shards sharing the same node WAL. It refuses to call ForgetShard unless a
+// durable install.inprogress marker is verified on disk (writing one if absent).
 func (s *KVShard) releaseWALForNeedsCatchup() {
 	if s.walCoord == nil || s.walForgotten.Load() {
 		return
@@ -2368,23 +2370,52 @@ func (s *KVShard) releaseWALForNeedsCatchup() {
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if s.closed.Load() || !s.needsCatchup.Load() {
+	s.releaseWALForNeedsCatchupLocked()
+}
+
+// releaseWALForNeedsCatchupLocked verifies that install.inprogress is durably
+// present on disk (writing it first if absent) before releasing this shard's
+// shared WAL retention floor via ForgetShard. Caller must hold reclaimMu and
+// applyMu.
+func (s *KVShard) releaseWALForNeedsCatchupLocked() {
+	if s.walCoord == nil || s.closed.Load() || !s.needsCatchup.Load() || s.walForgotten.Load() {
 		return
+	}
+	hasMarker, err := s.backend.HasInstallMarker()
+	if err != nil || !hasMarker {
+		if wErr := s.backend.WriteInstallMarker(); wErr != nil {
+			slog.Warn("cluster: keeping shared WAL pinned for kv shard because install marker could not be persisted",
+				"shard_id", s.shardID, "check_err", err, "write_err", wErr)
+			return
+		}
+		hasMarker, err = s.backend.HasInstallMarker()
+		if err != nil || !hasMarker {
+			slog.Warn("cluster: keeping shared WAL pinned for kv shard because install marker is missing after write",
+				"shard_id", s.shardID, "check_err", err)
+			return
+		}
 	}
 	if s.walForgotten.CompareAndSwap(false, true) {
 		s.walCoord.ForgetShard(s.shardID)
 	}
 }
 
-func (s *KVShard) clearInFlightFlushFor(eng kvstore.Engine) {
+// drainInFlightFlushFor detaches and waits for any async fallback Flush()
+// goroutine running against eng to exit before eng.Close() is invoked.
+func (s *KVShard) drainInFlightFlushFor(eng kvstore.Engine) {
 	if eng == nil {
 		return
 	}
 	s.flushInFlightMu.Lock()
+	var af *kvAsyncFlush
 	if s.flushInFlight != nil && s.flushInFlight.eng == eng {
+		af = s.flushInFlight
 		s.flushInFlight = nil
 	}
 	s.flushInFlightMu.Unlock()
+	if af != nil {
+		<-af.done
+	}
 }
 
 func (s *KVShard) flushEngineContext(ctx context.Context, eng kvstore.Engine) (uint64, error) {
@@ -2479,9 +2510,7 @@ func (s *KVShard) ReclaimWALContext(ctx context.Context) error {
 		return engine.ErrEngineClosed
 	}
 	if s.needsCatchup.Load() {
-		if s.walForgotten.CompareAndSwap(false, true) {
-			s.walCoord.ForgetShard(s.shardID)
-		}
+		s.releaseWALForNeedsCatchupLocked()
 		s.applyMu.Unlock()
 		return nil
 	}
@@ -2596,8 +2625,21 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 	}(); err != nil {
 		return err
 	}
-	if _, err := s.flushEngineContext(ctx, eng); err != nil {
+	flushedLSN, err := s.flushEngineContext(ctx, eng)
+	if err != nil {
 		return err
+	}
+	if snapLSN > 0 && flushedLSN < snapLSN {
+		// An already-in-flight async flush that started before
+		// persistAndCommitLocked completed at an earlier LSN; run one more
+		// flush pass so snapLSN is guaranteed flushed to disk.
+		flushedLSN, err = s.flushEngineContext(ctx, eng)
+		if err != nil {
+			return err
+		}
+		if flushedLSN < snapLSN {
+			return fmt.Errorf("%w: kv flushed lsn %d < snap lsn %d", ErrCatchupAborted, flushedLSN, snapLSN)
+		}
 	}
 	return ctx.Err()
 }
@@ -2740,7 +2782,7 @@ func (s *KVShard) WipeForInstall() error {
 	s.flushErr = nil
 	s.applyStateMu.Unlock()
 	if oldEng != nil {
-		s.clearInFlightFlushFor(oldEng)
+		s.drainInFlightFlushFor(oldEng)
 		if err := oldEng.Close(); err != nil {
 			s.installing.Store(false)
 			return err
@@ -2815,6 +2857,7 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 
 	s.stageMu.Lock()
 	s.stageGen.Add(1)
+	s.ensureWALRegistered()
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
 			s.stageMu.Unlock()
@@ -2832,7 +2875,6 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 		}
 	}
 	if s.walCoord != nil {
-		s.ensureWALRegistered()
 		var resetCkpt uint64
 		if snapLSN > 0 {
 			resetCkpt = clampCheckpointLSN(snapLSN)
@@ -2869,7 +2911,7 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	s.table.Store(newTbl)
 	s.applyStateMu.Unlock()
 	if oldEng != nil {
-		s.clearInFlightFlushFor(oldEng)
+		s.drainInFlightFlushFor(oldEng)
 		_ = oldEng.Close()
 	}
 	s.term.Store(term)
@@ -2978,7 +3020,7 @@ func (s *KVShard) Close() error {
 
 	var firstErr error
 	if eng != nil {
-		s.clearInFlightFlushFor(eng)
+		s.drainInFlightFlushFor(eng)
 		if err := eng.Close(); err != nil {
 			firstErr = err
 		}

@@ -209,7 +209,6 @@ type idemPebbleBackend struct {
 	memTableBytes       uint64
 	overlayMaxItems     int
 	hardOverlayMaxItems int
-	onInstallComplete   func()
 
 	// Lock order with IdemStore locks:
 	//   reclaimMu -> applyMu -> stripes[i].mu -> stageMu -> writeMu -> dbMu -> snapMu
@@ -264,7 +263,7 @@ type idemPebbleBackend struct {
 	installing    atomic.Bool
 }
 
-func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock, onInstallComplete func()) (*idemPebbleBackend, error) {
+func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBackend, error) {
 	fs := cfg.PebbleFS
 	if fs == nil {
 		fs = vfs.Default
@@ -315,7 +314,6 @@ func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock, onInstallComplete 
 		memTableBytes:       uint64(memTableBytes),
 		overlayMaxItems:     overlayMax,
 		hardOverlayMaxItems: hardOverlayMax,
-		onInstallComplete:   onInstallComplete,
 	}, nil
 }
 
@@ -765,9 +763,6 @@ func (p *idemPebbleBackend) removeInstallMarker() error {
 	if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("cluster: sync parent dir after removing idem install marker: %w", err)
 	}
-	if p.installing.Load() && p.onInstallComplete != nil {
-		p.onInstallComplete()
-	}
 	return nil
 }
 
@@ -1104,8 +1099,8 @@ func (s *IdemStore) persistCommittedReclaimLocked(allowFenced bool, updateWALChe
 		return 0, engine.ErrEngineClosed
 	}
 	if s.needsCatchup.Load() {
-		if updateWALCheckpoint && s.walCoord != nil && s.walForgotten.CompareAndSwap(false, true) {
-			s.walCoord.ForgetShard(s.shardID)
+		if updateWALCheckpoint {
+			s.releaseWALForNeedsCatchupLocked()
 		}
 		s.applyMu.Unlock()
 		return p.persistedLSN.Load(), nil
@@ -1602,12 +1597,14 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 			if len(b) == 0 {
 				continue
 			}
+			var applyErr error
 			st := &s.stripes[i]
 			st.mu.Lock()
 			p.writeMu.Lock()
 			p.dbMu.RLock()
 			if p.db != nil {
 				batch := p.db.NewBatch()
+				batchRemoved := 0
 				for _, c := range b {
 					// Overlay always holds newer state than Pebble; skip so
 					// sweep never deletes or races with a newer overlay write.
@@ -1632,11 +1629,14 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 					keyBuf = encodeIdemPrimaryKey(keyBuf[:0], c.mk.accountID, c.mk.key)
 					_ = batch.Delete(keyBuf, nil)
 					_ = batch.Delete(c.rawIndexKey, nil)
-					removed++
+					batchRemoved++
 				}
 				if !batch.Empty() {
-					if err := p.db.Apply(batch, pebble.NoSync); err == nil {
+					if err := p.db.Apply(batch, pebble.NoSync); err != nil {
+						applyErr = err
+					} else {
 						p.dirtyMem.Store(true)
+						removed += batchRemoved
 					}
 				}
 				_ = batch.Close()
@@ -1644,6 +1644,10 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 			p.dbMu.RUnlock()
 			p.writeMu.Unlock()
 			st.mu.Unlock()
+			if applyErr != nil {
+				p.recordPersistErr(applyErr)
+				return removed, applyErr
+			}
 		}
 
 		if rawScanned < chunkLimit {
@@ -1898,9 +1902,10 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 	}
 
 	if bounded && memLSN > maxLSN {
-		s.needsCatchup.Store(true)
 		s.fenced.Store(true)
-		if mErr := p.writeInstallMarker(); mErr != nil {
+		mErr := p.writeInstallMarker()
+		s.needsCatchup.Store(true)
+		if mErr != nil {
 			return errors.Join(fmt.Errorf("%w: idempotency pebble lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, memLSN, maxLSN), mErr)
 		}
 		return fmt.Errorf("%w: idempotency pebble lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, memLSN, maxLSN)
@@ -2021,6 +2026,7 @@ func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snap
 	}
 
 	s.stageMu.Lock()
+	s.ensureWALRegistered()
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
 			s.stageMu.Unlock()
@@ -2036,7 +2042,6 @@ func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snap
 		}
 	}
 	if s.walCoord != nil {
-		s.ensureWALRegistered()
 		if snapLSN > 0 {
 			s.walCoord.ResetShardCheckpoint(s.shardID, snapLSN+1)
 		} else {

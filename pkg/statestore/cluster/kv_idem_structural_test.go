@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
@@ -818,4 +820,632 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+type failMarkerKVBackend struct {
+	KVSnapshotEngine
+	failWrite atomic.Bool
+}
+
+func (b *failMarkerKVBackend) WriteInstallMarker() error {
+	if b.failWrite.Load() {
+		return errors.New("injected kv install marker write error")
+	}
+	return b.KVSnapshotEngine.WriteInstallMarker()
+}
+
+type failMarkerVFS struct {
+	vfs.FS
+	failCreate atomic.Bool
+}
+
+func (f *failMarkerVFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if f.failCreate.Load() && strings.HasSuffix(name, "install.inprogress") {
+		return nil, errors.New("injected idem install marker create error")
+	}
+	return f.FS.Create(name, category)
+}
+
+// TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker is a
+// structural regression test for CRITICAL #2 across KVShard and IdemStore:
+//   - Neither KVShard nor IdemStore may call walCoord.ForgetShard while
+//     needsCatchup is set unless a durable install.inprogress marker exists on
+//     disk (writing one first if missing, and keeping WAL pinned if persisting
+//     the marker fails or no durable marker store exists).
+func TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker(t *testing.T) {
+	t.Run("kv_shard_marker_write_failure_keeps_wal_pinned", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(201))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4<<10))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+
+		kv1, err := OpenKVShard(KVShardConfig{
+			ShardID:  1,
+			Clock:    clk,
+			WALCoord: coord,
+			WAL:      w,
+			Backend:  NewMemKVSnapshotter(nil),
+		})
+		require.NoError(t, err)
+		defer func() { _ = kv1.Close() }()
+
+		backend2 := &failMarkerKVBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil)}
+		kv2, err := OpenKVShard(KVShardConfig{
+			ShardID:  2,
+			Clock:    clk,
+			WALCoord: coord,
+			WAL:      w,
+			Backend:  backend2,
+		})
+		require.NoError(t, err)
+		defer func() { _ = kv2.Close() }()
+
+		val := make([]byte, 512)
+		for idx := range val {
+			val[idx] = byte((idx*37 + 11) ^ (idx >> 1))
+		}
+		for i := range 20 {
+			val[0] = byte(i)
+			k1 := kvstore.Key{Kind: kvstore.KindValue}
+			k1.NSLen = uint8(copy(k1.NS[:], "ns"))
+			k1.NameLen = uint8(copy(k1.Name[:], fmt.Sprintf("k1-%03d", i)))
+			require.NoError(t, kv1.WithTable(func(tbl *kvstore.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: val})
+				return setErr
+			}))
+			k2 := kvstore.Key{Kind: kvstore.KindValue}
+			k2.NSLen = uint8(copy(k2.NS[:], "ns"))
+			k2.NameLen = uint8(copy(k2.Name[:], fmt.Sprintf("k2-%03d", i)))
+			require.NoError(t, kv2.WithTable(func(tbl *kvstore.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: val})
+				return setErr
+			}))
+		}
+		require.NoError(t, w.Flush())
+		require.Greater(t, w.Stats().SealedSegments, 1)
+
+		// Arm marker write failure and force RebuildFromWAL(0) rollback refusal:
+		// needsCatchup latches in memory, WriteInstallMarker fails, and ReclaimWAL
+		// MUST keep WAL pinned (never ForgetShard without durable marker).
+		backend2.failWrite.Store(true)
+		err = kv2.RebuildFromWAL(0)
+		require.ErrorIs(t, err, ErrNeedCatchup)
+		require.True(t, kv2.NeedsCatchup())
+		hasMarker, mErr := backend2.HasInstallMarker()
+		require.NoError(t, mErr)
+		require.False(t, hasMarker)
+
+		require.NoError(t, kv1.ReclaimWAL())
+		require.NoError(t, kv2.ReclaimWAL())
+		require.False(t, w.IsShardForgotten(2), "kv shard must NOT be forgotten when install marker write fails")
+		_, reg := coord.EffectiveSafeLSN(2)
+		require.True(t, reg)
+		reclaimedWhileFailed, err := coord.Reclaim(0)
+		require.NoError(t, err)
+		require.Equal(t, 0, reclaimedWhileFailed, "shared WAL must remain pinned while install marker cannot be written")
+
+		// Disarm marker write failure: next ReclaimWAL writes durable marker and forgets shard 2.
+		backend2.failWrite.Store(false)
+		require.NoError(t, kv2.ReclaimWAL())
+		hasMarker, mErr = backend2.HasInstallMarker()
+		require.NoError(t, mErr)
+		require.True(t, hasMarker, "releaseWALForNeedsCatchup must persist missing install marker before ForgetShard")
+		require.True(t, w.IsShardForgotten(2))
+		reclaimedAfter, err := coord.Reclaim(0)
+		require.NoError(t, err)
+		require.Greater(t, reclaimedAfter, 0)
+	})
+
+	t.Run("idem_pebble_marker_write_failure_keeps_wal_pinned", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(202))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4<<10))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+
+		idem1, err := NewIdemStore(IdemStoreConfig{
+			ShardID:    10,
+			Clock:      clk,
+			WALCoord:   coord,
+			WAL:        w,
+			DefaultTTL: time.Hour,
+			PebbleDir:  filepath.Join(t.TempDir(), "idem-10"),
+		})
+		require.NoError(t, err)
+		defer func() { _ = idem1.Close() }()
+
+		failFS := &failMarkerVFS{FS: vfs.Default}
+		idem2, err := NewIdemStore(IdemStoreConfig{
+			ShardID:    11,
+			Clock:      clk,
+			WALCoord:   coord,
+			WAL:        w,
+			DefaultTTL: time.Hour,
+			PebbleDir:  filepath.Join(t.TempDir(), "idem-11"),
+			PebbleFS:   failFS,
+		})
+		require.NoError(t, err)
+		defer func() { _ = idem2.Close() }()
+
+		for i := range 80 {
+			_, _, err := idem1.Claim(ctx, "acct-1", fmt.Sprintf("p1-%04d-padding-for-wal-rotation", i), ulid.MustNew(uint64(i+1), nil), time.Hour)
+			require.NoError(t, err)
+			_, _, err = idem2.Claim(ctx, "acct-2", fmt.Sprintf("p2-%04d-padding-for-wal-rotation", i), ulid.MustNew(uint64(1000+i), nil), time.Hour)
+			require.NoError(t, err)
+		}
+		require.NoError(t, w.Flush())
+		require.NoError(t, idem2.PersistCommitted())
+		require.Greater(t, w.Stats().SealedSegments, 1)
+
+		// Arm marker write failure and force rollback refusal on Pebble IdemStore.
+		failFS.failCreate.Store(true)
+		err = idem2.RebuildFromWAL(0)
+		require.ErrorIs(t, err, ErrNeedCatchup)
+		require.True(t, idem2.NeedsCatchup())
+		hasMarker, mErr := idem2.pebble.hasInstallMarker()
+		require.NoError(t, mErr)
+		require.False(t, hasMarker)
+
+		require.NoError(t, idem1.ReclaimWAL())
+		require.NoError(t, idem2.ReclaimWAL())
+		require.False(t, w.IsShardForgotten(11), "pebble idem shard must NOT be forgotten when install marker write fails")
+		reclaimedWhileFailed, err := coord.Reclaim(0)
+		require.NoError(t, err)
+		require.Equal(t, 0, reclaimedWhileFailed)
+
+		// Disarm marker write failure -> ReclaimWAL writes durable marker and forgets shard 11.
+		failFS.failCreate.Store(false)
+		require.NoError(t, idem2.ReclaimWAL())
+		hasMarker, mErr = idem2.pebble.hasInstallMarker()
+		require.NoError(t, mErr)
+		require.True(t, hasMarker)
+		require.True(t, w.IsShardForgotten(11))
+		reclaimedAfter, err := coord.Reclaim(0)
+		require.NoError(t, err)
+		require.Greater(t, reclaimedAfter, 0)
+	})
+
+	t.Run("idem_pure_memory_without_snapfs_keeps_wal_pinned", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(203))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4<<10))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+
+		idemMem, err := NewIdemStore(IdemStoreConfig{
+			ShardID:    25,
+			Clock:      clk,
+			WALCoord:   coord,
+			WAL:        w,
+			DefaultTTL: time.Hour,
+		})
+		require.NoError(t, err)
+		defer func() { _ = idemMem.Close() }()
+
+		for i := range 60 {
+			_, _, err := idemMem.Claim(ctx, "acct", fmt.Sprintf("mem-%04d-padding-for-wal-rotation", i), ulid.MustNew(uint64(i+1), nil), time.Hour)
+			require.NoError(t, err)
+		}
+		require.NoError(t, w.Flush())
+		require.Greater(t, w.Stats().SealedSegments, 0)
+
+		// Pure in-memory IdemStore has neither Pebble nor SnapFS to store a durable
+		// install marker; it MUST keep WAL pinned even if needsCatchup is latched.
+		idemMem.needsCatchup.Store(true)
+		require.NoError(t, idemMem.ReclaimWAL())
+		require.False(t, w.IsShardForgotten(25), "pure in-memory IdemStore without durable marker store must never ForgetShard")
+		reclaimed, err := coord.Reclaim(0)
+		require.NoError(t, err)
+		require.Equal(t, 0, reclaimed)
+	})
+}
+
+// TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim is a
+// structural regression test for CRITICAL #3:
+//   - Put a Pebble-backed IdemStore into needsCatchup and trigger WAL reclaim
+//     so it gets ForgetSharded.
+//   - Complete full Pebble snapshot catchup (ResetFromSnapshot via idem-pebble/1)
+//     which MUST call ensureWALRegistered() BEFORE AppendShardReset and
+//     ResetShardCheckpoint.
+//   - Immediately trigger shared NodeWALCoordinator.Reclaim(0) with NO
+//     post-snapshot live writes, verify the segment containing RecShardReset is
+//     NOT reclaimed, and verify a crash-restart recovers cleanly with
+//     NeedsCatchup() == false and all snapshot keys intact.
+func TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(301))
+
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4<<10))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+
+	dir1 := filepath.Join(t.TempDir(), "idem-src")
+	dir2 := filepath.Join(t.TempDir(), "idem-dst")
+
+	idem1, err := NewIdemStore(IdemStoreConfig{
+		ShardID:    10,
+		Clock:      clk,
+		WALCoord:   coord,
+		WAL:        w,
+		DefaultTTL: time.Hour,
+		PebbleDir:  dir1,
+	})
+	require.NoError(t, err)
+
+	idem2, err := NewIdemStore(IdemStoreConfig{
+		ShardID:    11,
+		Clock:      clk,
+		WALCoord:   coord,
+		WAL:        w,
+		DefaultTTL: time.Hour,
+		PebbleDir:  dir2,
+	})
+	require.NoError(t, err)
+
+	expected := make(map[string]ulid.ULID, 80)
+	for i := range 80 {
+		key1 := fmt.Sprintf("src-%04d-padding-for-wal-rotation", i)
+		runID := ulid.MustNew(uint64(i+1), nil)
+		expected[key1] = runID
+		_, _, err := idem1.Claim(ctx, "acct-1", key1, runID, time.Hour)
+		require.NoError(t, err)
+		_, _, err = idem2.Claim(ctx, "acct-2", fmt.Sprintf("dst-%04d-padding-for-wal-rotation", i), ulid.MustNew(uint64(1000+i), nil), time.Hour)
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.Flush())
+	require.Greater(t, w.Stats().SealedSegments, 1)
+
+	// 1. Put idem2 into needsCatchup and trigger WAL reclaim so shard 11 is ForgetSharded.
+	dstSnap := idemPebbleFileSnap{s: idem2}
+	require.Equal(t, IdemPebbleSnapshotEngineTag, dstSnap.SnapshotEngineTag())
+	require.NoError(t, dstSnap.WipeForInstall())
+	require.True(t, idem2.NeedsCatchup())
+
+	require.NoError(t, idem1.ReclaimWAL())
+	require.NoError(t, idem2.ReclaimWAL())
+	require.True(t, w.IsShardForgotten(11), "needsCatchup shard 11 must be ForgetSharded on ReclaimWAL")
+	_, regWhileForgotten := coord.EffectiveSafeLSN(11)
+	require.False(t, regWhileForgotten)
+
+	reclaimedOld, err := coord.Reclaim(0)
+	require.NoError(t, err)
+	require.Greater(t, reclaimedOld, 0)
+
+	// 2. Run full Pebble chunked snapshot catchup via idem-pebble/1.
+	srcSnap := idemPebbleFileSnap{s: idem1}
+	snapLSN, files, unpin, err := srcSnap.PinSnapshot(0)
+	require.NoError(t, err)
+	require.Greater(t, snapLSN, uint64(0))
+	buf := make([]byte, 4096)
+	for _, f := range files {
+		var off int64
+		for {
+			n, rErr := srcSnap.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			if n > 0 {
+				require.NoError(t, dstSnap.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+				off += int64(n)
+			}
+			if rErr != nil || n == 0 {
+				break
+			}
+		}
+		require.NoError(t, dstSnap.FinalizeSnapshotFile(f.Family, f.Name))
+	}
+	unpin()
+
+	const snapTerm = uint64(2)
+	const snapHash = uint64(0x5678)
+	require.NoError(t, dstSnap.ResetFromSnapshot(snapTerm, snapLSN, snapHash))
+	require.False(t, idem2.NeedsCatchup())
+	require.False(t, w.IsShardForgotten(11), "ResetFromSnapshot must clear forgotten marker")
+	safeLSN, regAfter := coord.EffectiveSafeLSN(11)
+	require.True(t, regAfter, "ResetFromSnapshot must re-register shard 11 with walCoord")
+	require.Equal(t, snapLSN+1, safeLSN)
+
+	// 3. Immediately trigger shared NodeWALCoordinator.Reclaim(0) with NO post-snapshot
+	// live writes: the segment containing RecShardReset MUST NOT be reclaimed,
+	// wal.ckpt MUST persist shard 11's checkpoint (proving shard 11 is registered
+	// and not forgotten in NodeWALCoordinator), and RecShardReset MUST remain intact.
+	reclaimedNow, err := coord.Reclaim(0)
+	require.NoError(t, err)
+	require.Equal(t, 0, reclaimedNow, "segment containing RecShardReset must NOT be reclaimed")
+	require.Equal(t, snapLSN+1, w.Checkpoint(11), "re-registered shard 11 must have its checkpoint persisted in wal.ckpt on Reclaim")
+	rst, hasRst := w.ShardResetAnchor(11)
+	require.True(t, hasRst, "RecShardReset anchor must be retained immediately after ResetFromSnapshot and Reclaim")
+	require.Equal(t, snapLSN, rst.LSN)
+	require.Equal(t, snapTerm, rst.Term)
+	require.Equal(t, snapHash, rst.PrefixHash)
+
+	// 4. Crash-restart: close stores & WAL, reopen from durable walFS + PebbleDir,
+	// and verify clean recovery with NeedsCatchup() == false and all snapshot keys intact.
+	require.NoError(t, idem1.Close())
+	require.NoError(t, idem2.Close())
+	require.NoError(t, coord.Close())
+
+	w2, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(4<<10))
+	require.NoError(t, err)
+	defer func() { _ = w2.Close() }()
+	coord2 := wal.NewNodeWALCoordinator(w2, clk)
+
+	require.False(t, w2.IsShardForgotten(11), "reopened WAL must not mark recovered shard 11 forgotten")
+	walSt, ok := w2.ShardState(11)
+	require.True(t, ok)
+	require.Equal(t, snapLSN, walSt.DurableLSN)
+	require.Equal(t, snapTerm, walSt.LastTerm)
+	require.Equal(t, snapHash, walSt.PrefixHash)
+
+	idem2Restart, err := NewIdemStore(IdemStoreConfig{
+		ShardID:    11,
+		Clock:      clk,
+		WALCoord:   coord2,
+		WAL:        w2,
+		DefaultTTL: time.Hour,
+		PebbleDir:  dir2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = idem2Restart.Close() }()
+
+	require.False(t, idem2Restart.NeedsCatchup(), "crash-restart after ResetFromSnapshot + immediate Reclaim must recover with needsCatchup == false")
+	require.Equal(t, snapLSN, idem2Restart.AppliedLSN())
+	require.Equal(t, snapLSN, idem2Restart.DurableLSN())
+	for k, wantRunID := range expected {
+		gotRunID, st := idem2Restart.Lookup("acct-1", k)
+		require.Equal(t, IdemClaimExists, st, "snapshot key %s must survive crash-restart", k)
+		require.Equal(t, wantRunID, gotRunID)
+	}
+}
+
+// fallbackFlushTestEngine embeds *kvstore.MemEngine without implementing
+// flushContextEngine so KVShard.flushEngineContext exercises the async Flush()
+// fallback goroutine. It supports blocking the first Flush() at the pre-block
+// applied LSN and detecting any Close() racing with an active Flush().
+type fallbackFlushTestEngine struct {
+	*kvstore.MemEngine
+	blockFirst   chan struct{}
+	firstEntered chan struct{}
+	firstOnce    sync.Once
+	flushActive  atomic.Int32
+	totalFlushes atomic.Int32
+	closeRaced   atomic.Bool
+	lagFirstLSN  bool
+}
+
+func (e *fallbackFlushTestEngine) Flush() (uint64, error) {
+	e.flushActive.Add(1)
+	defer e.flushActive.Add(-1)
+	callNum := e.totalFlushes.Add(1)
+	if callNum == 1 && e.blockFirst != nil {
+		var snapLSN uint64
+		if e.lagFirstLSN {
+			// Simulate a flush that began at an earlier LSN before a newer commit
+			// arrived while Flush() was still in flight.
+			var err error
+			snapLSN, err = e.MemEngine.Flush()
+			if err != nil {
+				return 0, err
+			}
+		}
+		e.firstOnce.Do(func() { close(e.firstEntered) })
+		<-e.blockFirst
+		if e.lagFirstLSN {
+			return snapLSN, nil
+		}
+	}
+	return e.MemEngine.Flush()
+}
+
+func (e *fallbackFlushTestEngine) Close() error {
+	if e.flushActive.Load() > 0 {
+		e.closeRaced.Store(true)
+	}
+	return e.MemEngine.Close()
+}
+
+// TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN is a structural
+// regression test for LOW #7:
+//   - Close() and WipeForInstall() MUST wait for any in-flight async fallback
+//     Flush() goroutine to exit BEFORE calling oldEng.Close().
+//   - FlushForSnapshot MUST verify the returned flushedLSN >= snapLSN and run
+//     one more flush pass if an already-in-flight flush completed at an earlier
+//     LSN.
+func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
+	t.Run("WipeForInstallAndCloseWaitForInFlightFallbackFlush", func(t *testing.T) {
+		for _, mode := range []string{"wipe", "close"} {
+			t.Run(mode, func(t *testing.T) {
+				ctx := context.Background()
+				clk := sys.NewRealClock()
+				walFS := sim.NewSimFS(sim.NewRand(401))
+				w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+				require.NoError(t, err)
+				defer func() { _ = w.Close() }()
+				coord := wal.NewNodeWALCoordinator(w, clk)
+
+				eng := &fallbackFlushTestEngine{
+					MemEngine:    kvstore.NewMemEngine(),
+					blockFirst:   make(chan struct{}),
+					firstEntered: make(chan struct{}),
+				}
+				kv, err := OpenKVShard(KVShardConfig{
+					ShardID:  41,
+					Clock:    clk,
+					WALCoord: coord,
+					WAL:      w,
+					Backend:  &slowFlushBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), eng: eng},
+				})
+				require.NoError(t, err)
+
+				k := kvstore.Key{Kind: kvstore.KindValue}
+				k.NSLen = uint8(copy(k.NS[:], "ns"))
+				k.NameLen = uint8(copy(k.Name[:], "k1"))
+				require.NoError(t, kv.WithTable(func(tbl *kvstore.Table) error {
+					_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("v1")})
+					return setErr
+				}))
+
+				// Start async fallback Flush() via short-timeout ReclaimWALContext.
+				tCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				rErr := kv.ReclaimWALContext(tCtx)
+				cancel()
+				require.ErrorIs(t, rErr, context.DeadlineExceeded)
+				<-eng.firstEntered
+				require.Equal(t, int32(1), eng.flushActive.Load())
+
+				done := make(chan error, 1)
+				go func() {
+					if mode == "wipe" {
+						done <- kv.WipeForInstall()
+					} else {
+						done <- kv.Close()
+					}
+				}()
+
+				// Must remain blocked until the in-flight Flush() exits.
+				select {
+				case err := <-done:
+					t.Fatalf("%s returned early while async Flush() was still running (err=%v, closeRaced=%v)", mode, err, eng.closeRaced.Load())
+				case <-time.After(30 * time.Millisecond):
+				}
+
+				close(eng.blockFirst)
+				require.NoError(t, <-done)
+				require.False(t, eng.closeRaced.Load(), "%s must never call oldEng.Close() while fallback Flush() is still active", mode)
+				require.Equal(t, int32(0), eng.flushActive.Load())
+				if mode == "wipe" {
+					require.NoError(t, kv.Close())
+				}
+			})
+		}
+	})
+
+	t.Run("FlushForSnapshotRunsSecondPassWhenInFlightFlushLagsSnapLSN", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sys.NewRealClock()
+		walFS := sim.NewSimFS(sim.NewRand(402))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+
+		eng := &fallbackFlushTestEngine{
+			MemEngine:    kvstore.NewMemEngine(),
+			blockFirst:   make(chan struct{}),
+			firstEntered: make(chan struct{}),
+			lagFirstLSN:  true,
+		}
+		kv, err := OpenKVShard(KVShardConfig{
+			ShardID:  42,
+			Clock:    clk,
+			WALCoord: coord,
+			WAL:      w,
+			Backend:  &slowFlushBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), eng: eng},
+		})
+		require.NoError(t, err)
+		defer func() { _ = kv.Close() }()
+
+		setKey := func(name, val string) {
+			k := kvstore.Key{Kind: kvstore.KindValue}
+			k.NSLen = uint8(copy(k.NS[:], "ns"))
+			k.NameLen = uint8(copy(k.Name[:], name))
+			require.NoError(t, kv.WithTable(func(tbl *kvstore.Table) error {
+				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte(val)})
+				return setErr
+			}))
+		}
+
+		// Write LSN 1 and start an async fallback flush that captures LSN 1 then blocks.
+		setKey("k1", "v1")
+		lsn1 := kv.AppliedLSN()
+		require.Equal(t, uint64(1), lsn1)
+
+		tCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		rErr := kv.ReclaimWALContext(tCtx)
+		cancel()
+		require.ErrorIs(t, rErr, context.DeadlineExceeded)
+		<-eng.firstEntered
+
+		// Commit LSN 2 while the first flush is still in flight at LSN 1.
+		setKey("k2", "v2")
+		lsn2 := kv.AppliedLSN()
+		require.Greater(t, lsn2, lsn1)
+
+		flushDone := make(chan error, 1)
+		go func() {
+			flushDone <- kv.FlushForSnapshot(ctx, lsn2, 0)
+		}()
+
+		// Give FlushForSnapshot a moment to join the in-flight flush, then release it.
+		time.Sleep(20 * time.Millisecond)
+		close(eng.blockFirst)
+
+		require.NoError(t, <-flushDone)
+		require.Equal(t, int32(2), eng.totalFlushes.Load(), "FlushForSnapshot must run a second flush pass when the joined in-flight flush returned flushedLSN < snapLSN")
+
+		// Verify LSN 2 actually reached durable engine state (survives Crash()).
+		eng.Crash()
+		require.GreaterOrEqual(t, eng.AppliedLSN(), lsn2)
+	})
+}
+
+// TestIdemPebbleSweepExpiredApplyErrorRecordsHealthAndCount is a structural
+// regression test for LOW #8: when p.db.Apply(batch, pebble.NoSync) fails in
+// sweepPebbleExpired, removed MUST NOT include the failed batch's keys,
+// p.recordPersistErr(err) MUST record the error in HealthStats(), and the error
+// MUST be returned to the caller.
+func TestIdemPebbleSweepExpiredApplyErrorRecordsHealthAndCount(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	s, err := NewIdemStore(IdemStoreConfig{
+		ShardID:               70,
+		Clock:                 clk,
+		DefaultTTL:            time.Hour,
+		PebbleDir:             filepath.Join(t.TempDir(), "sweep-apply-err"),
+		PebbleOverlayMaxItems: 1000,
+	})
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+
+	for i := range 10 {
+		_, st, claimErr := s.Claim(ctx, "acct", fmt.Sprintf("exp-err-%02d", i), ulid.MustNew(uint64(i+1), nil), time.Hour)
+		require.NoError(t, claimErr)
+		require.Equal(t, IdemClaimCreated, st)
+	}
+	require.NoError(t, s.PersistCommitted())
+	require.Zero(t, s.HealthStats().OverlayItems)
+
+	// Expire all 10 keys.
+	clk.Advance(2 * time.Hour)
+
+	// Reopen the underlying Pebble DB in ReadOnly mode so expiry-index iteration
+	// and primary Get succeed while db.Apply(batch, pebble.NoSync) fails with
+	// pebble.ErrReadOnly.
+	p := s.pebble
+	p.writeMu.Lock()
+	require.NoError(t, p.closeDBLocked())
+	roDB, err := pebble.Open(p.dir, &pebble.Options{
+		FS:       p.fs,
+		ReadOnly: true,
+	})
+	require.NoError(t, err)
+	p.dbMu.Lock()
+	p.db = roDB
+	p.dbMu.Unlock()
+	p.writeMu.Unlock()
+
+	removed, err := s.SweepExpiredContext(ctx)
+	require.Error(t, err, "sweepPebbleExpired must return db.Apply error")
+	require.ErrorIs(t, err, pebble.ErrReadOnly)
+	require.Equal(t, 0, removed, "removed count must not include failed Pebble delete batch")
+
+	stats := s.HealthStats()
+	require.Equal(t, uint64(1), stats.PersistErrors, "sweepPebbleExpired Apply error must call recordPersistErr")
+	require.NotEmpty(t, stats.LastPersistErr)
 }

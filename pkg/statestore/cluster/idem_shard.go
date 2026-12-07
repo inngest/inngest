@@ -257,7 +257,7 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		s.stripes[i].entries = make(map[idemMapKey]idemEntry)
 	}
 	if cfg.PebbleDir != "" {
-		pb, err := newIdemPebbleBackend(cfg, clk, s.ensureWALRegistered)
+		pb, err := newIdemPebbleBackend(cfg, clk)
 		if err != nil {
 			return nil, err
 		}
@@ -1027,6 +1027,8 @@ func (s *IdemStore) ensureWALRegistered() {
 // releaseWALForNeedsCatchup releases this shard's shared WAL retention floor
 // once when needsCatchup is latched so a replica awaiting full snapshot catchup
 // does not pin sealed WAL segments shared with healthy shards on the same node.
+// It refuses to call ForgetShard unless a durable install.inprogress marker is
+// verified on disk (writing one if absent).
 func (s *IdemStore) releaseWALForNeedsCatchup() {
 	if s.walCoord == nil || s.walForgotten.Load() {
 		return
@@ -1035,7 +1037,50 @@ func (s *IdemStore) releaseWALForNeedsCatchup() {
 	defer s.reclaimMu.Unlock()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if s.closed.Load() || !s.needsCatchup.Load() {
+	s.releaseWALForNeedsCatchupLocked()
+}
+
+// releaseWALForNeedsCatchupLocked verifies that install.inprogress is durably
+// present on disk (writing it first if absent) before releasing this shard's
+// shared WAL retention floor via ForgetShard. Pure in-memory stores with no
+// Pebble or SnapFS backend have no durable marker store and keep the WAL
+// pinned so crash-restart can never silently replay a truncated WAL prefix.
+// Caller must hold reclaimMu and applyMu.
+func (s *IdemStore) releaseWALForNeedsCatchupLocked() {
+	if s.walCoord == nil || s.closed.Load() || !s.needsCatchup.Load() || s.walForgotten.Load() {
+		return
+	}
+	if s.pebble != nil {
+		hasMarker, err := s.pebble.hasInstallMarker()
+		if err != nil || !hasMarker {
+			if wErr := s.pebble.writeInstallMarker(); wErr != nil {
+				slog.Warn("cluster: keeping shared WAL pinned for pebble idem shard because install marker could not be persisted",
+					"shard_id", s.shardID, "check_err", err, "write_err", wErr)
+				return
+			}
+			hasMarker, err = s.pebble.hasInstallMarker()
+			if err != nil || !hasMarker {
+				slog.Warn("cluster: keeping shared WAL pinned for pebble idem shard because install marker is missing after write",
+					"shard_id", s.shardID, "check_err", err)
+				return
+			}
+		}
+	} else if s.snapFS != nil {
+		hasMarker, err := engine.HasInstallMarker(s.snapFS)
+		if err != nil || !hasMarker {
+			if wErr := engine.WriteInstallMarker(s.snapFS); wErr != nil {
+				slog.Warn("cluster: keeping shared WAL pinned for idem shard because install marker could not be persisted",
+					"shard_id", s.shardID, "check_err", err, "write_err", wErr)
+				return
+			}
+			hasMarker, err = engine.HasInstallMarker(s.snapFS)
+			if err != nil || !hasMarker {
+				slog.Warn("cluster: keeping shared WAL pinned for idem shard because install marker is missing after write",
+					"shard_id", s.shardID, "check_err", err)
+				return
+			}
+		}
+	} else {
 		return
 	}
 	if s.walForgotten.CompareAndSwap(false, true) {
@@ -1101,9 +1146,7 @@ func (s *IdemStore) ReclaimWALContext(ctx context.Context) error {
 		return engine.ErrEngineClosed
 	}
 	if s.needsCatchup.Load() {
-		if s.walForgotten.CompareAndSwap(false, true) {
-			s.walCoord.ForgetShard(s.shardID)
-		}
+		s.releaseWALForNeedsCatchupLocked()
 		return nil
 	}
 	// the store is fenced during a truncate, a catchup and a change of
@@ -1937,20 +1980,19 @@ func (s *IdemStore) Restore(data []byte, term, snapLSN, prefixHash uint64) error
 	if s.pebble != nil {
 		return s.installSnapshotPebbleLocked(items, term, snapLSN, prefixHash)
 	}
-	if err := s.installSnapshotLocked(items, term, snapLSN, prefixHash); err != nil {
+	if err := s.installSnapshotLocked(items, term, snapLSN, prefixHash, true); err != nil {
 		return err
 	}
 	if err := engine.RemoveInstallMarker(s.snapFS); err != nil {
 		return err
 	}
-	s.ensureWALRegistered()
 	s.needsCatchup.Store(false)
 	return nil
 }
 
 // installSnapshotLocked makes items the shard's state at snapLSN in idem.snap,
 // in the WAL and in memory.  the caller locks reclaimMu and applyMu.
-func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64) error {
+func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, prefixHash uint64, reregisterWAL bool) error {
 	if s.snapFS == nil && (len(items) > 0 || snapLSN > 0) {
 		return fmt.Errorf("cluster: cannot restore idem shard %d snapshot (lsn=%d entries=%d) without SnapFS", s.shardID, snapLSN, len(items))
 	}
@@ -1971,6 +2013,9 @@ func (s *IdemStore) installSnapshotLocked(items []idemSnapItem, term, snapLSN, p
 	}
 
 	sim.BuggifyYield("idem.restore.after_stage_before_wal_reset")
+	if reregisterWAL {
+		s.ensureWALRegistered()
+	}
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
 			if s.snapFS != nil {
@@ -2267,7 +2312,7 @@ func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) e
 	if err != nil {
 		return err
 	}
-	return s.installSnapshotLocked(nil, 0, 0, 0)
+	return s.installSnapshotLocked(nil, 0, 0, 0, false)
 }
 
 func (s *IdemStore) resetIncompleteSnapshotLocked(snapFound bool, snapLSN, walLSN uint64, bounded bool) error {
@@ -2278,7 +2323,7 @@ func (s *IdemStore) resetIncompleteSnapshotLocked(snapFound bool, snapLSN, walLS
 		return err
 	}
 	s.needsCatchup.Store(true)
-	return s.installSnapshotLocked(nil, 0, 0, 0)
+	return s.installSnapshotLocked(nil, 0, 0, 0, false)
 }
 
 // NeedsCatchup reports whether the store has the install marker.  a replica

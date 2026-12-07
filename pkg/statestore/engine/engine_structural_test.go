@@ -634,3 +634,342 @@ func (f *truncateGateFile) Truncate(size int64) error {
 	}
 	return f.File.Truncate(size)
 }
+
+// failInstallMarkerFS wraps a sys.FileStore and injects an error whenever
+// install.inprogress is opened while armed.
+type failInstallMarkerFS struct {
+	sys.FileStore
+	failOpen atomic.Bool
+}
+
+func (f *failInstallMarkerFS) Open(name string) (sys.File, error) {
+	if name == installInProgressMarker && f.failOpen.Load() {
+		return nil, errors.New("injected install marker write error")
+	}
+	return f.FileStore.Open(name)
+}
+
+// TestEngineStructuralReleaseWALRequiresDurableInstallMarker is a structural
+// regression test for CRITICAL #2:
+//   - releaseSharedWALForCatchup MUST verify install.inprogress is durably on
+//     disk before calling walCoord.ForgetShard.
+//   - If needsCatchup is latched while install.inprogress is missing,
+//     releaseSharedWALForCatchup creates the durable marker first before
+//     forgetting the shard.
+//   - If writing install.inprogress fails (or no coldFS exists to hold a
+//     durable marker), releaseSharedWALForCatchup MUST refuse to ForgetShard so
+//     the shared WAL remains pinned and crash-restart can never silently replay
+//     a truncated WAL prefix.
+func TestEngineStructuralReleaseWALRequiresDurableInstallMarker(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CreatesMissingMarkerBeforeForgetShard", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+		rng := sim.NewRand(9101)
+		sharedWALFS := sim.NewSimFS(rng)
+		coldFSA := sim.NewSimFS(rng)
+		coldFSB := sim.NewSimFS(rng)
+
+		sharedWAL, err := wal.Open(sharedWALFS,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(64<<10),
+			wal.WithLZ4(false),
+		)
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		coord := wal.NewNodeWALCoordinator(sharedWAL, clk)
+
+		engA, err := New(
+			WithClock(clk),
+			WithShardID(1),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(512),
+			WithSharedWAL(coord),
+			WithColdStore(coldFSA, cold.WithSyncIO(true)),
+			WithKeyTTL(testDefaultKeyTTL),
+		)
+		if err != nil {
+			t.Fatalf("New engA: %v", err)
+		}
+		engB, err := New(
+			WithClock(clk),
+			WithShardID(2),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(512),
+			WithSharedWAL(coord),
+			WithColdStore(coldFSB, cold.WithSyncIO(true)),
+			WithKeyTTL(testDefaultKeyTTL),
+		)
+		if err != nil {
+			_ = engA.Close()
+			t.Fatalf("New engB: %v", err)
+		}
+
+		pad := bytes.Repeat([]byte("M"), 16<<10)
+		for i := 0; i < 4; i++ {
+			idA := makeDeterministicULID(uint64(400_000 + i))
+			if _, err := engA.CreateRecord(ctx, testSimpleCreateReq(idA, fmt.Sprintf("a-%d", i))); err != nil {
+				t.Fatalf("engA CreateRecord: %v", err)
+			}
+			if _, err := engAppendItem(ctx, engA, idA, "s0", pad, 0); err != nil {
+				t.Fatalf("engA AppendItem: %v", err)
+			}
+			idB := makeDeterministicULID(uint64(410_000 + i))
+			if _, err := engB.CreateRecord(ctx, testSimpleCreateReq(idB, fmt.Sprintf("b-%d", i))); err != nil {
+				t.Fatalf("engB CreateRecord: %v", err)
+			}
+			if _, err := engAppendItem(ctx, engB, idB, "s0", pad, 0); err != nil {
+				t.Fatalf("engB AppendItem: %v", err)
+			}
+			if err := engB.FlushRun(idB); err != nil {
+				t.Fatalf("engB FlushRun: %v", err)
+			}
+		}
+		if err := sharedWAL.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+
+		// Simulate needsCatchup latched with NO install.inprogress on disk.
+		engA.needsCatchup.Store(true)
+		hasBefore, err := HasInstallMarker(coldFSA)
+		if err != nil || hasBefore {
+			t.Fatalf("expected no marker before ReclaimWAL: has=%v err=%v", hasBefore, err)
+		}
+
+		if _, err := engA.ReclaimWAL(0); err != nil {
+			t.Fatalf("engA.ReclaimWAL: %v", err)
+		}
+		if _, err := engB.ReclaimWAL(0); err != nil {
+			t.Fatalf("engB.ReclaimWAL: %v", err)
+		}
+
+		// Marker MUST have been created on disk before ForgetShard ran.
+		hasAfter, err := HasInstallMarker(coldFSA)
+		if err != nil || !hasAfter {
+			t.Fatalf("expected durable install marker created before ForgetShard: has=%v err=%v", hasAfter, err)
+		}
+		if !sharedWAL.IsShardForgotten(1) {
+			t.Fatal("expected shard 1 to be forgotten once durable install marker is on disk")
+		}
+		// Write a fresh record on shard B to open a new active segment so the
+		// sealed segment can be reclaimed.
+		idBNext := makeDeterministicULID(419_999)
+		if _, err := engB.CreateRecord(ctx, testSimpleCreateReq(idBNext, "b-next")); err != nil {
+			t.Fatalf("engB CreateRecord next: %v", err)
+		}
+		reclaimed, err := coord.Reclaim(0)
+		if err != nil {
+			t.Fatalf("coord.Reclaim: %v", err)
+		}
+		if reclaimed == 0 {
+			t.Fatal("expected sealed WAL segment to reclaim after marker was durably written")
+		}
+
+		// Crash-restart engA: durable install.inprogress MUST force NeedsCatchup()==true.
+		_ = engA.Close()
+		_ = engB.Close()
+		_ = coord.Close()
+
+		sharedWAL2, err := wal.Open(sharedWALFS,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(64<<10),
+			wal.WithLZ4(false),
+		)
+		if err != nil {
+			t.Fatalf("reopen wal: %v", err)
+		}
+		coord2 := wal.NewNodeWALCoordinator(sharedWAL2, clk)
+		defer func() { _ = coord2.Close() }()
+
+		engARestart, err := New(
+			WithClock(clk),
+			WithShardID(1),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(512),
+			WithSharedWAL(coord2),
+			WithColdStore(coldFSA, cold.WithSyncIO(true)),
+			WithKeyTTL(testDefaultKeyTTL),
+		)
+		if err != nil {
+			t.Fatalf("reopen engA: %v", err)
+		}
+		defer func() { _ = engARestart.Close() }()
+		if !engARestart.NeedsCatchup() {
+			t.Fatal("reopened engA must report NeedsCatchup()==true via durable install.inprogress marker")
+		}
+	})
+
+	t.Run("RefusesForgetShardWhenMarkerWriteFails", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+		rng := sim.NewRand(9102)
+		sharedWALFS := sim.NewSimFS(rng)
+		baseColdFSA := sim.NewSimFS(rng)
+		failColdFSA := &failInstallMarkerFS{FileStore: baseColdFSA}
+		coldFSB := sim.NewSimFS(rng)
+
+		sharedWAL, err := wal.Open(sharedWALFS,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(64<<10),
+			wal.WithLZ4(false),
+		)
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		coord := wal.NewNodeWALCoordinator(sharedWAL, clk)
+		defer func() { _ = coord.Close() }()
+
+		engA, err := New(
+			WithClock(clk),
+			WithShardID(1),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(512),
+			WithSharedWAL(coord),
+			WithColdStore(failColdFSA, cold.WithSyncIO(true)),
+			WithKeyTTL(testDefaultKeyTTL),
+		)
+		if err != nil {
+			t.Fatalf("New engA: %v", err)
+		}
+		defer func() { _ = engA.Close() }()
+
+		engB, err := New(
+			WithClock(clk),
+			WithShardID(2),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(512),
+			WithSharedWAL(coord),
+			WithColdStore(coldFSB, cold.WithSyncIO(true)),
+			WithKeyTTL(testDefaultKeyTTL),
+		)
+		if err != nil {
+			t.Fatalf("New engB: %v", err)
+		}
+		defer func() { _ = engB.Close() }()
+
+		pad := bytes.Repeat([]byte("F"), 16<<10)
+		for i := 0; i < 4; i++ {
+			idA := makeDeterministicULID(uint64(420_000 + i))
+			if _, err := engA.CreateRecord(ctx, testSimpleCreateReq(idA, fmt.Sprintf("a-%d", i))); err != nil {
+				t.Fatalf("engA CreateRecord: %v", err)
+			}
+			if _, err := engAppendItem(ctx, engA, idA, "s0", pad, 0); err != nil {
+				t.Fatalf("engA AppendItem: %v", err)
+			}
+			idB := makeDeterministicULID(uint64(430_000 + i))
+			if _, err := engB.CreateRecord(ctx, testSimpleCreateReq(idB, fmt.Sprintf("b-%d", i))); err != nil {
+				t.Fatalf("engB CreateRecord: %v", err)
+			}
+			if _, err := engAppendItem(ctx, engB, idB, "s0", pad, 0); err != nil {
+				t.Fatalf("engB AppendItem: %v", err)
+			}
+			if err := engB.FlushRun(idB); err != nil {
+				t.Fatalf("engB FlushRun: %v", err)
+			}
+		}
+		if err := sharedWAL.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+		// Write one more record on B so a new active segment exists.
+		idBNext := makeDeterministicULID(439_999)
+		if _, err := engB.CreateRecord(ctx, testSimpleCreateReq(idBNext, "b-next")); err != nil {
+			t.Fatalf("engB CreateRecord next: %v", err)
+		}
+
+		// Arm marker write failure, latch needsCatchup with no marker on disk.
+		failColdFSA.failOpen.Store(true)
+		engA.needsCatchup.Store(true)
+
+		if _, err := engA.ReclaimWAL(0); err != nil {
+			t.Fatalf("engA.ReclaimWAL: %v", err)
+		}
+		engA.runMaintenanceOnce()
+		if _, err := engB.ReclaimWAL(0); err != nil {
+			t.Fatalf("engB.ReclaimWAL: %v", err)
+		}
+
+		// Shard 1 MUST NOT be forgotten and WAL MUST remain pinned!
+		if sharedWAL.IsShardForgotten(1) {
+			t.Fatal("shard 1 must NOT be forgotten when install.inprogress cannot be persisted")
+		}
+		if _, reg := coord.EffectiveSafeLSN(1); !reg {
+			t.Fatal("shard 1 must remain registered in walCoord when install marker write fails")
+		}
+		reclaimedWhileFailed, err := coord.Reclaim(0)
+		if err != nil {
+			t.Fatalf("coord.Reclaim while marker write fails: %v", err)
+		}
+		if reclaimedWhileFailed != 0 {
+			t.Fatalf("expected 0 WAL segments reclaimed while marker write fails, got %d", reclaimedWhileFailed)
+		}
+
+		// Once marker I/O recovers, ReclaimWAL creates the durable marker and forgets shard 1.
+		failColdFSA.failOpen.Store(false)
+		if _, err := engA.ReclaimWAL(0); err != nil {
+			t.Fatalf("engA.ReclaimWAL after recovery: %v", err)
+		}
+		hasAfter, err := HasInstallMarker(baseColdFSA)
+		if err != nil || !hasAfter {
+			t.Fatalf("expected install marker created once I/O recovers: has=%v err=%v", hasAfter, err)
+		}
+		if !sharedWAL.IsShardForgotten(1) {
+			t.Fatal("expected shard 1 forgotten once install marker is durably written")
+		}
+		reclaimedAfter, err := coord.Reclaim(0)
+		if err != nil {
+			t.Fatalf("coord.Reclaim after recovery: %v", err)
+		}
+		if reclaimedAfter == 0 {
+			t.Fatal("expected sealed segment reclaimed once durable marker exists")
+		}
+	})
+
+	t.Run("WALOnlyEngineWithoutColdFSNeverForgetsWAL", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+		rng := sim.NewRand(9103)
+		sharedWALFS := sim.NewSimFS(rng)
+		sharedWAL, err := wal.Open(sharedWALFS,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(64<<10),
+			wal.WithLZ4(false),
+		)
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		coord := wal.NewNodeWALCoordinator(sharedWAL, clk)
+		defer func() { _ = coord.Close() }()
+
+		engNoCold, err := New(
+			WithClock(clk),
+			WithShardID(1),
+			WithArenaBytes(8<<20),
+			WithMaxRuns(512),
+			WithSharedWAL(coord),
+			WithKeyTTL(testDefaultKeyTTL),
+		)
+		if err != nil {
+			t.Fatalf("New engNoCold: %v", err)
+		}
+		defer func() { _ = engNoCold.Close() }()
+
+		id := makeDeterministicULID(440_001)
+		if _, err := engNoCold.CreateRecord(ctx, testSimpleCreateReq(id, "no-cold")); err != nil {
+			t.Fatalf("CreateRecord: %v", err)
+		}
+		if err := sharedWAL.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+
+		engNoCold.needsCatchup.Store(true)
+		if _, err := engNoCold.ReclaimWAL(0); err != nil {
+			t.Fatalf("ReclaimWAL: %v", err)
+		}
+		if sharedWAL.IsShardForgotten(1) {
+			t.Fatal("WAL-only engine without durable marker FS must never ForgetShard")
+		}
+	})
+}

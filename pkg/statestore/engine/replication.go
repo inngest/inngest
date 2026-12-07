@@ -219,19 +219,46 @@ func (e *Engine) NeedsCatchup() bool {
 func (e *Engine) ClearNeedsCatchup() {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
+	e.reclaimMu.Lock()
+	defer e.reclaimMu.Unlock()
+	e.needsCatchup.Store(false)
 	if !e.closed.Load() {
 		e.reregisterSharedWALAfterCatchup()
 	}
-	e.needsCatchup.Store(false)
 }
 
 // releaseSharedWALForCatchup releases this shard's shared WAL retention floor
 // once when needsCatchup is latched so dead pre-catchup WAL spans never pin
 // sealed shared WAL segments for healthy sibling shards on the same node.
+// It refuses to call ForgetShard unless the durable install.inprogress marker
+// is verified on disk (creating it first if missing), so a crash-restart after
+// WAL reclamation can never silently replay a truncated WAL prefix.
 // Caller MUST hold lifecycleMu (RLock or LockAll) or run during New().
 func (e *Engine) releaseSharedWALForCatchup() {
-	if e.walCoord == nil || !e.needsCatchup.Load() {
+	if e.walCoord == nil || !e.needsCatchup.Load() || e.walForgottenForCatchup.Load() {
 		return
+	}
+	e.reclaimMu.Lock()
+	defer e.reclaimMu.Unlock()
+	if !e.needsCatchup.Load() || e.walForgottenForCatchup.Load() {
+		return
+	}
+	if e.installMarkerFS() == nil {
+		return
+	}
+	hasMarker, err := e.hasInstallMarker()
+	if err != nil || !hasMarker {
+		if wErr := e.writeInstallMarker(); wErr != nil {
+			slog.Warn("engine: keeping shared WAL pinned because install marker could not be persisted",
+				"shard_id", e.shardID, "check_err", err, "write_err", wErr)
+			return
+		}
+		hasMarker, err = e.hasInstallMarker()
+		if err != nil || !hasMarker {
+			slog.Warn("engine: keeping shared WAL pinned because install marker is missing after write",
+				"shard_id", e.shardID, "check_err", err)
+			return
+		}
 	}
 	if e.walForgottenForCatchup.Swap(true) {
 		return
@@ -2372,12 +2399,13 @@ func (e *Engine) refuseRollbackLocked(maxLSN uint64, err error) error {
 	if e.shardDurableLSN() > maxLSN {
 		return err
 	}
-	e.needsCatchup.Store(true)
 	slog.Error("statestore: local data ahead of the WAL is deleted at the next restart or catchup", "cause", "truncate", "fork", true,
 		"shard_id", e.shardID, "snapshot_lsn", e.coldMaxFlushedLSN.Load(), "wal_durable_lsn", e.shardDurableLSN())
 	if mErr := e.writeInstallMarker(); mErr != nil {
+		e.needsCatchup.Store(true)
 		return errors.Join(err, mErr)
 	}
+	e.needsCatchup.Store(true)
 	e.releaseSharedWALForCatchup()
 	return err
 }
@@ -2691,6 +2719,14 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 	rebuilt := false
 	defer func() {
 		if !rebuilt {
+			if e.installMarkerFS() != nil {
+				if has, hErr := e.hasInstallMarker(); hErr != nil || !has {
+					if mErr := e.writeInstallMarker(); mErr != nil {
+						slog.Error("statestore: failed to write install marker after rebuildFromWAL failure",
+							"shard_id", e.shardID, "err", mErr)
+					}
+				}
+			}
 			e.needsCatchup.Store(true)
 		}
 	}()

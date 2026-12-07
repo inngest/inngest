@@ -554,6 +554,7 @@ func (a idemPebbleFileSnap) ResetFromSnapshot(term, snapLSN, prefixHash uint64) 
 	p.writeMu.Unlock()
 
 	s.stageMu.Lock()
+	s.ensureWALRegistered()
 	if s.wal != nil {
 		if err := s.wal.AppendShardReset(s.shardID, term, snapLSN, prefixHash); err != nil {
 			s.stageMu.Unlock()
