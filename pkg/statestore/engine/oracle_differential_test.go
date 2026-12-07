@@ -21,11 +21,21 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
+const (
+	// a budget seed has 2 sprigs of 128 slots.  each maps 8192 bytes, so
+	// every sprig growth needs new budget bytes.  a 1s tombstone TTL lets
+	// tombstones expire within one seed.
+	oracleBudgetInitialRuns = 256
+	oracleBudgetSprigs      = 2
+	oracleBudgetTombTTL     = time.Second
+)
+
 var (
 	oracleSeedsFlag = flag.Int("statestore.oracle.seeds", 50, "number of seeds for TestOracleEngineDifferential")
 	oracleSeedFlag  = flag.Uint64("statestore.oracle.seed", 0, "run only this seed of TestOracleEngineDifferential")
 	oracleOpsFlag   = flag.Int("statestore.oracle.ops", 0, "operations per seed of TestOracleEngineDifferential, 0 picks 200 to 500")
 	oracleFaults    = flag.Bool("statestore.oracle.faults", true, "inject I/O errors and crash points into background actions")
+	oracleBudgetDiv = flag.Int("statestore.oracle.budget.every", 4, "attach a RunIndexBudget at the soft watermark to seeds divisible by this number, 0 for none")
 )
 
 // errOracleWouldBlock is what the test commit waiter returns when it does not
@@ -91,6 +101,11 @@ type oracleEngineHarness struct {
 	partitionOps int
 	// noCommitInWaiter makes the commit waiter refuse every wait.
 	noCommitInWaiter bool
+	// budgetLimit is the RunIndexBudget of each primary open, 0 for none.
+	// the initial index is 88% of the limit, so the budget is at the soft
+	// watermark from the start and a sprig growth passes the hard limit.
+	budgetLimit int64
+	budget      *RunIndexBudget
 
 	recs         map[uint64]wal.Record
 	tail         uint64
@@ -135,6 +150,13 @@ func newOracleEngineHarness(t *testing.T, seed uint64) *oracleEngineHarness {
 	for i := 0; i < 6; i++ {
 		h.keys = append(h.keys, fmt.Sprintf("k%d", i))
 	}
+	if div := uint64(*oracleBudgetDiv); div > 0 && seed%div == 0 {
+		initBytes, err := EstimateInitialRunIndexBytes(512, oracleBudgetInitialRuns, oracleBudgetSprigs)
+		if err != nil {
+			t.Fatalf("EstimateInitialRunIndexBytes: %v", err)
+		}
+		h.budgetLimit = initBytes * 100 / 88
+	}
 	h.eng = h.open(t, h.walFS, h.coldFS, h.auxFS, true)
 	h.eng.Unfence(h.term)
 	t.Cleanup(func() {
@@ -169,10 +191,22 @@ func (h *oracleEngineHarness) open(t *testing.T, walFS, coldFS, auxFS *sim.SimFS
 			WithReplicationHook(fenceTestRepHook(h.onMutation)),
 			WithReadCommitWaiter(h.waitCommit),
 		)
+		if h.budgetLimit > 0 {
+			h.budget = NewRunIndexBudget(h.budgetLimit)
+			opts = append(opts,
+				WithRunIndexBudget(h.budget),
+				WithInitialMaxRuns(oracleBudgetInitialRuns),
+				WithNumSprigs(oracleBudgetSprigs),
+				WithTombstoneTTL(oracleBudgetTombTTL),
+			)
+		}
 	}
 	eng, err := New(opts...)
 	if err != nil {
 		h.fail("open engine: %v", err)
+	}
+	if primary && h.budget != nil && !h.budget.SoftPressure() {
+		h.fail("open engine: budget is below the soft watermark (used %d of %d)", h.budget.UsedBytes(), h.budget.LimitBytes())
 	}
 	// the test runs every background action itself, so a seed gives the same
 	// sequence on every run.
@@ -371,10 +405,38 @@ func (h *oracleEngineHarness) opCreate() {
 	req.Meta.Body = []byte(key)
 	req.Meta.StartedAtSet = true
 	req.Meta.StartedAtMS = time.Unix(1_700_000_000, 0).UTC().UnixMilli()
+	var needsGrowth, full bool
+	soft := h.budget != nil && h.budget.SoftPressure()
+	if soft {
+		needsGrowth, full = admissionNeedsGrowth(h.eng, id)
+	}
 	h.beginOp()
 	_, err := h.eng.CreateRecord(h.ctx, req)
 	desc := fmt.Sprintf("Create(%s,%q)", h.runName(id), key)
 	h.note("%s = %v", desc, err)
+	if errors.Is(err, ErrIndexBudgetSoftLimit) {
+		// the budget may reject a create only when the run needs a sprig
+		// growth that reserves new budget bytes.  the run stays in h.ids, so
+		// each compare checks that it does not exist.
+		if !soft || !needsGrowth {
+			h.fail("%s: ErrIndexBudgetSoftLimit while the sprig has an empty slot, an expired tombstone or a growth that needs no new bytes", desc)
+		}
+		if len(h.opLSNs) != 0 {
+			h.fail("%s: a rejected create wrote WAL records %v", desc, h.opLSNs)
+		}
+		h.stats["budget-soft-reject"]++
+		h.endOp(desc, nil)
+		return
+	}
+	if soft && len(h.opLSNs) > 0 {
+		if needsGrowth {
+			h.fail("%s: create admitted at the soft watermark while its sprig needs a growth that reserves new bytes", desc)
+		}
+		h.stats["budget-admit-under-soft"]++
+		if full {
+			h.stats["budget-expired-reuse-under-soft"]++
+		}
+	}
 	if !allowedErr(err, statestore.ErrAlreadyExists, statestore.ErrTombstoned) {
 		h.fail("%s: unexpected error %v", desc, err)
 	}
@@ -508,10 +570,20 @@ func (h *oracleEngineHarness) opMigrate() {
 	req.Items = []statestore.KeyedBlob{{ID: "m", Data: []byte(data)}}
 	req.Order = []string{"m"}
 	req.ReplaceIfExists = true
+	needsGrowth := false
+	if h.budget != nil {
+		needsGrowth, _ = admissionNeedsGrowth(h.eng, id)
+	}
 	h.beginOp()
 	_, err := h.eng.CreateRecord(h.ctx, req)
 	desc := fmt.Sprintf("Migrate(%s,%q,%dB)", h.runName(id), key, len(data))
 	h.note("%s = %v", desc, err)
+	if errors.Is(err, ErrIndexFull) && needsGrowth && len(h.opLSNs) == 0 {
+		// on a budget seed a sprig growth passes the hard limit.
+		h.stats["budget-migrate-index-full"]++
+		h.endOp(desc, nil)
+		return
+	}
 	if !allowedErr(err) {
 		h.fail("%s: unexpected error %v", desc, err)
 	}
@@ -1100,6 +1172,8 @@ func TestOracleEngineDifferential(t *testing.T) {
 			seeds = append(seeds, uint64(0x0AC1E000+i))
 		}
 	}
+	budgetTotals := make(map[string]int)
+	budgetSeeds := 0
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			h := newOracleEngineHarness(t, seed)
@@ -1107,13 +1181,38 @@ func TestOracleEngineDifferential(t *testing.T) {
 			if ops == 0 {
 				ops = 200 + h.rng.IntN(301)
 			}
+			if h.budget != nil {
+				// creates fill the fixed size index until its sprigs are
+				// full.  a later delete then leaves a tombstone in a full
+				// sprig, which a create can reuse once it expires.
+				budgetSeeds++
+				n := oracleBudgetInitialRuns + h.rng.Derive("prefill").IntN(8)
+				for i := 0; i < n; i++ {
+					h.opN++
+					h.opCreate()
+				}
+			}
 			for i := 0; i < ops; i++ {
 				h.step()
 			}
 			h.finish()
+			for k, v := range h.stats {
+				if strings.HasPrefix(k, "budget-") {
+					budgetTotals[k] += v
+				}
+			}
 			if testing.Verbose() {
 				t.Logf("seed %d: %d ops, pCommit %d%%, stats %v", seed, ops, h.pCommit, h.stats)
 			}
 		})
 	}
+	if t.Failed() || *oracleSeedFlag != 0 || budgetSeeds == 0 {
+		return
+	}
+	for _, k := range []string{"budget-soft-reject", "budget-admit-under-soft", "budget-expired-reuse-under-soft"} {
+		if budgetTotals[k] == 0 {
+			t.Fatalf("no budget seed covered %q, totals %v", k, budgetTotals)
+		}
+	}
+	t.Logf("%d budget seeds, totals %v", budgetSeeds, budgetTotals)
 }

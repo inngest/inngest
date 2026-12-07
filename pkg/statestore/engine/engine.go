@@ -1927,9 +1927,14 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 			sp.reclaimExpiredLocked(curSec, e.index.tombstoneTTLSec, maxTombReclaimPerAlloc, true)
 		}
 		if e.index.SoftPressure() && !sp.canAllocWithoutGrowLocked() {
-			e.index.budget.RecordSoftReject()
-			sp.mu.Unlock()
-			return statestore.RecordSections{}, ErrIndexBudgetSoftLimit
+			// a growth inside the sprig's current 4 KiB pages reserves 0 budget
+			// bytes, so the create is admitted.  a sprig at its maximum size is
+			// rejected, so tombstones inside their TTL are not evicted.
+			if _, needBytes, ok := sp.growTargetLocked(); !ok || needBytes > 0 {
+				e.index.budget.RecordSoftReject()
+				sp.mu.Unlock()
+				return statestore.RecordSections{}, ErrIndexBudgetSoftLimit
+			}
 		}
 	}
 
