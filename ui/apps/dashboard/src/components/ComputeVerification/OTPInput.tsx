@@ -53,9 +53,15 @@ export function OTPInput({
           className="h-16 min-w-0 px-0 text-center text-xl disabled:opacity-50"
           onFocus={(event) => event.currentTarget.select()}
           onChange={(event) => {
-            if (!event.target.value) {
+            const typed = event.target.value;
+            if (!typed) {
               onChange(value.map((digit, i) => (i === index ? '' : digit)));
-            } else insert(event.target.value, index);
+            } else if (typed.length === 2 && value[index]) {
+              // Typing into a filled box whose digit isn't selected, such as
+              // after a click: the new digit replaces the old one.
+              const old = value[index];
+              insert(typed[0] === old ? typed[1] : typed[0], index);
+            } else insert(typed, index);
           }}
           onPaste={(event) => {
             event.preventDefault();

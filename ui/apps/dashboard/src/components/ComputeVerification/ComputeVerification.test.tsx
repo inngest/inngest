@@ -202,6 +202,21 @@ describe('phone and code interactions', () => {
       expect(actions.onVerifyCode).toHaveBeenCalledWith('123456'),
     );
   });
+  it('replaces a filled digit when typing into its box with the caret after it', () => {
+    setup(scenarioState('sms'));
+    fireEvent.paste(screen.getByLabelText('Digit 1'), {
+      clipboardData: { getData: () => '123' },
+    });
+    // A click leaves the caret after the digit, so the box briefly holds "19".
+    fireEvent.change(screen.getByLabelText('Digit 1'), {
+      target: { value: '19' },
+    });
+    expect(
+      ['Digit 1', 'Digit 2', 'Digit 3'].map(
+        (label) => screen.getByLabelText<HTMLInputElement>(label).value,
+      ),
+    ).toEqual(['9', '2', '3']);
+  });
   it('keeps cooldown and attempt-limit actions disabled, but lets expired codes be resent', async () => {
     const actions = callbacks();
     const { rerender } = setup(scenarioState('sms-cooldown'), actions);
