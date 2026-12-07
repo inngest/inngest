@@ -226,7 +226,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				return out, err
 			}
 		case OpAckLease:
-			acked, _, err := t.applyAckLeaseLocked(lsn, m, false, false)
+			acked, _, _, _, err := t.applyAckLeaseLocked(lsn, m, false, false)
 			if err != nil {
 				if out != nil {
 					out.err = err
@@ -313,39 +313,104 @@ func (t *Table) applyReleaseSingletonLocked(m *Mutation, out *applyOutcome) {
 	}
 }
 
-// enqueueFinalizeSpecsLocked enqueues queue-generated finalize jobs F for every
-// run whose NormalJobs reached 0 in this WAL apply. Caller locks cmu and MUST
-// NOT hold any QueueStripe or QueueTracker lock.
-func (t *Table) enqueueFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec) error {
+type preallocFinalize struct {
+	spec   FinalizeSpec
+	handle ArenaHandle
+	encLen uint32
+}
+
+// preallocFinalizeSpecs allocates arena chunks and ensures GroupJobTracker
+// capacity for every predicted FinalizeSpec BEFORE any queue or runTracker
+// state is mutated (B3). If any allocation fails, all already-allocated chunks
+// are freed and the error is returned with zero state modified.
+func (t *Table) preallocFinalizeSpecs(specs []FinalizeSpec) ([]preallocFinalize, error) {
 	if len(specs) == 0 {
-		return nil
+		return nil, nil
+	}
+	t.trackerMu.Lock()
+	growErr := t.tracker.EnsureCapacity(len(specs))
+	t.trackerMu.Unlock()
+	if growErr != nil {
+		return nil, growErr
+	}
+	out := make([]preallocFinalize, 0, len(specs))
+	for i := range specs {
+		idBuf := finalizeItemIDBuf(specs[i].GroupID)
+		h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
+		if err != nil {
+			t.freePreallocFinalize(out)
+			if errors.Is(err, errArenaOutOfMemory) {
+				return nil, ErrArenaFull
+			}
+			return nil, err
+		}
+		out = append(out, preallocFinalize{
+			spec:   specs[i],
+			handle: h,
+			encLen: encLen,
+		})
+	}
+	return out, nil
+}
+
+// freePreallocFinalize frees any unconsumed pre-allocated finalize chunks and
+// restores the finalizeReserved bytes consumed by AllocPackedFinalizeItem.
+func (t *Table) freePreallocFinalize(pre []preallocFinalize) {
+	for i := range pre {
+		if pre[i].handle != InvalidArenaHandle {
+			_ = t.arena.Free(pre[i].handle)
+			t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+			pre[i].handle = InvalidArenaHandle
+		}
+	}
+}
+
+// commitPreallocFinalizeSpecsLocked inserts queue-generated finalize jobs F
+// using chunks already allocated by preallocFinalizeSpecs. Because allocation
+// happened before any state mutation, this commit path cannot fail. Caller
+// locks cmu and MUST NOT hold any QueueStripe or QueueTracker lock.
+func (t *Table) commitPreallocFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec, pre []preallocFinalize) {
+	if len(specs) == 0 {
+		t.freePreallocFinalize(pre)
+		return
 	}
 	if nowMS <= 0 {
 		nowMS = t.lastAppliedNowMS.Load()
 	}
-	for i := range specs {
-		if err := t.enqueueFinalizeItemLocked(lsn, nowMS, specs[i]); err != nil {
-			for j := i; j < len(specs); j++ {
-				t.runs.RollbackFinalizeEnqueue(specs[j].GroupID)
-			}
-			return err
+	if len(pre) == 1 && len(specs) == 1 && pre[0].spec.GroupID == specs[0].GroupID && pre[0].handle != InvalidArenaHandle {
+		h, encLen := pre[0].handle, pre[0].encLen
+		pre[0].handle = InvalidArenaHandle
+		t.insertFinalizeItemLocked(lsn, nowMS, specs[0], h, encLen)
+		return
+	}
+	byGID := make(map[[16]byte]int, len(pre))
+	for i := range pre {
+		if pre[i].handle != InvalidArenaHandle {
+			byGID[pre[i].spec.GroupID] = i
 		}
 	}
-	return nil
+	for i := range specs {
+		idx, ok := byGID[specs[i].GroupID]
+		if !ok {
+			continue
+		}
+		h, encLen := pre[idx].handle, pre[idx].encLen
+		pre[idx].handle = InvalidArenaHandle
+		delete(byGID, specs[i].GroupID)
+		t.insertFinalizeItemLocked(lsn, nowMS, specs[i], h, encLen)
+	}
+	t.freePreallocFinalize(pre)
 }
 
-func (t *Table) enqueueFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec) error {
-	ptr := FinalizePointer(spec.Scope)
-	idBuf := finalizeItemIDBuf(spec.GroupID)
-	itemKey := HashItemID(idBuf[:])
-
-	h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
-	if err != nil {
-		if errors.Is(err, errArenaOutOfMemory) {
-			return ErrArenaFull
-		}
-		return err
+// insertFinalizeItemLocked inserts a finalize job F into its dedicated
+// FinalizePointer using an already-allocated (or reused from F_1) arena handle.
+// Never allocates and cannot fail.
+func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec, h ArenaHandle, encLen uint32) {
+	if atMS <= 0 {
+		atMS = t.lastAppliedNowMS.Load()
 	}
+	ptr := FinalizePointer(spec.Scope)
+	itemKey := FinalizeItemKey(spec.GroupID)
 
 	var events []ReadyEvent
 	st := t.stripeOf(ptr)
@@ -366,7 +431,7 @@ func (t *Table) enqueueFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeS
 		_ = t.arena.Free(h)
 		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
-		return nil
+		return
 	}
 	t.hotItemCount.Add(1)
 	t.backlogSize.Add(1)
@@ -387,7 +452,6 @@ func (t *Table) enqueueFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeS
 
 	t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
-	return nil
 }
 
 // applyCommitLeaseLocked applies CommitLease(P, [S1..Sn]) all-or-nothing:
@@ -642,7 +706,38 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	// passes through 0 and singleton locks are never transiently dropped.
 	deferRunRemove := ackEntry.Flags&ItemFlagFinalize != 0 ||
 		t.runs.CommitLeaseKeepsRunAlive(ackMut.ItemIDHash, succs)
-	acked, ackedPtr, ackErr := t.applyAckLeaseLocked(lsn, ackMut, true, deferRunRemove)
+	var preFin []preallocFinalize
+	if deferRunRemove && ackEntry.Flags&ItemFlagFinalize == 0 {
+		// Only pre-allocate defensively if every keeping-alive successor
+		// shares ackMut.ItemIDHash (so OnItemRemoved could still hit 0).
+		distinctKeeper := false
+		for i := range succs {
+			if succs[i].ItemIDHash != ackMut.ItemIDHash &&
+				succs[i].GroupID == ackEntry.GroupID &&
+				succs[i].Pointer.Scope.L4 == ackEntry.Pointer.Scope.L4 &&
+				succs[i].Flags&ItemFlagFinalize == 0 {
+				distinctKeeper = true
+				break
+			}
+		}
+		if !distinctKeeper {
+			if spec, need := t.runs.PeekFinalizeOnItemRemoved(ackMut.ItemIDHash); need {
+				var preErr error
+				preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
+				if preErr != nil {
+					for _, h := range handles {
+						_ = t.arena.Free(h)
+					}
+					if out != nil {
+						out.err = preErr
+					}
+					return preErr
+				}
+				defer t.freePreallocFinalize(preFin)
+			}
+		}
+	}
+	acked, ackedPtr, keptFinHandle, keptFinLen, ackErr := t.applyAckLeaseLocked(lsn, ackMut, true, deferRunRemove)
 	if ackErr != nil {
 		for _, h := range handles {
 			_ = t.arena.Free(h)
@@ -671,16 +766,24 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		obsHash, obsSample := rec.enqueueObsAt(i)
 		t.commitPreallocatedEnqueueLocked(lsn, &succs[i], handles[i], encLens[i], obsHash, obsSample)
 	}
-	var finErr error
 	if deferRunRemove {
 		if ackEntry.Flags&ItemFlagFinalize != 0 {
-			if t.runs.OnFinalizeAcked(ackEntry.GroupID) {
+			rearmed, reEnqueue := t.runs.OnFinalizeAcked(ackEntry.GroupID)
+			if reEnqueue != nil {
 				t.finalizeRearms.Add(1)
-				t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+				t.insertFinalizeItemLocked(lsn, ackMut.NowMS, *reEnqueue, keptFinHandle, keptFinLen)
+			} else {
+				if keptFinHandle != InvalidArenaHandle {
+					_ = t.arena.Free(keptFinHandle)
+				}
+				if rearmed {
+					t.finalizeRearms.Add(1)
+					t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+				}
 			}
 		} else {
 			toFin := t.runs.OnItemRemoved(ackMut.ItemIDHash)
-			finErr = t.enqueueFinalizeSpecsLocked(lsn, ackMut.NowMS, toFin)
+			t.commitPreallocFinalizeSpecsLocked(lsn, ackMut.NowMS, toFin, preFin)
 		}
 	}
 	ackSt := t.stripeOf(ackedPtr)
@@ -689,12 +792,6 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		t.maybePrunePointerLocked(ackSt, ps)
 	}
 	ackSt.mu.Unlock()
-	if finErr != nil {
-		if out != nil {
-			out.err = finErr
-		}
-		return finErr
-	}
 	return nil
 }
 

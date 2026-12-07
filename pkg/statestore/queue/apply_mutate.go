@@ -6,6 +6,19 @@ import (
 
 func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
 	if m.MutateDelete {
+		// Pre-allocate F before mutating queue or runTracker state (B3).
+		var preFin []preallocFinalize
+		if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
+			var preErr error
+			preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
+			if preErr != nil {
+				if out != nil {
+					out.err = preErr
+				}
+				return preErr
+			}
+			defer t.freePreallocFinalize(preFin)
+		}
 		for retry := 0; retry < 4; retry++ {
 			t.trackerMu.Lock()
 			curRef, curGID, curTracked := t.tracker.GetByItem(m.ItemIDHash)
@@ -84,12 +97,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 						t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 					}
 					t.emitEvents(events)
-					if err := t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize); err != nil {
-						if out != nil {
-							out.err = err
-						}
-						return err
-					}
+					t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
 					return nil
 				}
 				if t.cold != nil && t.hasEverSpilled.Load() {
@@ -122,12 +130,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					return nil
 				}
 				t.cancelSingleRef(ptr, removedRef)
-				if err := t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize); err != nil {
-					if out != nil {
-						out.err = err
-					}
-					return err
-				}
+				t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
 				return nil
 			}
 			if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
@@ -182,12 +185,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					st.markColdDirtyLocked(it.Pointer.PointerHash())
 					st.mu.Unlock()
 				}
-				if err := t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize); err != nil {
-					if out != nil {
-						out.err = err
-					}
-					return err
-				}
+				t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
 				return nil
 			}
 			t.trackerMu.Unlock()
@@ -222,12 +220,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				st.mu.Lock()
 				st.markColdDirtyLocked(ent.PointerHash)
 				st.mu.Unlock()
-				if err := t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize); err != nil {
-					if out != nil {
-						out.err = err
-					}
-					return err
-				}
+				t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
 				return nil
 			}
 			break

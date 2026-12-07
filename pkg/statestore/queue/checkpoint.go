@@ -299,6 +299,9 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		if re.HasSingleton {
 			flags |= 1 << 2
 		}
+		if re.SawEnqueueWhileFinalizing {
+			flags |= 1 << 3
+		}
 		dst = append(dst, flags)
 		if re.HasSingleton {
 			dst = append(dst, re.SingletonKey[:]...)
@@ -887,12 +890,13 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			}
 			copy(s.TrackedRuns[i].Scope.L4[:], l4)
 			fb, ok := readBytes(1)
-			if !ok || fb[0]&^0x07 != 0 {
+			if !ok || fb[0]&^0x0f != 0 {
 				return nil, errBadCheckpoint
 			}
 			s.TrackedRuns[i].FinalizeOnEmpty = fb[0]&(1<<0) != 0
 			s.TrackedRuns[i].Finalizing = fb[0]&(1<<1) != 0
 			s.TrackedRuns[i].HasSingleton = fb[0]&(1<<2) != 0
+			s.TrackedRuns[i].SawEnqueueWhileFinalizing = fb[0]&(1<<3) != 0
 			if s.TrackedRuns[i].HasSingleton {
 				sk, ok := readBytes(16)
 				if !ok {

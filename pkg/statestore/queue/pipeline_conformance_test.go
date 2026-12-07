@@ -3916,6 +3916,7 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeSeenRingCollision.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizePausedByScope.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeArenaNoReserve.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeAckRaceUntracks.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugPartialCommitLease.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg"},
 	}

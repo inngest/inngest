@@ -120,13 +120,14 @@ type RunTrackerSnapshotItem struct {
 // RunTrackerSnapshotEntry is one deterministically ordered tracked run entry
 // serialized in 0x13 checkpoints and compared across replicas.
 type RunTrackerSnapshotEntry struct {
-	GroupID         [16]byte
-	Scope           ScopePath
-	FinalizeOnEmpty bool
-	Finalizing      bool
-	HasSingleton    bool
-	SingletonKey    [16]byte
-	Items           []RunTrackerSnapshotItem
+	GroupID                   [16]byte
+	Scope                     ScopePath
+	FinalizeOnEmpty           bool
+	Finalizing                bool
+	SawEnqueueWhileFinalizing bool
+	HasSingleton              bool
+	SingletonKey              [16]byte
+	Items                     []RunTrackerSnapshotItem
 }
 
 // Zero-GC-scan (100% scalar / noscan) slab slots. All indices are 1-based;
@@ -149,17 +150,17 @@ type ptrSlot struct {
 }
 
 type trackedRun struct {
-	GroupID         [16]byte // 16 B
-	ScopeIdx        uint32   //  4 B -> 1-based index into scopes[]
-	ScopePrev       uint32   //  4 B -> intrusive DLL per L4 scope
-	ScopeNext       uint32   //  4 B -> intrusive DLL per L4 scope (reused as NextFree when !inUse)
-	HeadItem        uint32   //  4 B -> intrusive DLL into items[] (0 = no normal jobs)
-	NormalJobs      uint32   //  4 B -> exact live normal counted jobs (excluding F)
-	LockIdx         uint32   //  4 B -> 0 if no singleton lock; else 1-based index into locks[]
-	FinalizeOnEmpty bool     //  1 B -> enqueue F when NormalJobs reaches 0
-	Finalizing      bool     //  1 B -> F is currently live in the queue
-	inUse           bool     //  1 B -> true while allocated
-	_               byte     //  1 B padding (44 B flat, noscan)
+	GroupID                   [16]byte // 16 B
+	ScopeIdx                  uint32   //  4 B -> 1-based index into scopes[]
+	ScopePrev                 uint32   //  4 B -> intrusive DLL per L4 scope
+	ScopeNext                 uint32   //  4 B -> intrusive DLL per L4 scope (reused as NextFree when !inUse)
+	HeadItem                  uint32   //  4 B -> intrusive DLL into items[] (0 = no normal jobs)
+	NormalJobs                uint32   //  4 B -> exact live normal counted jobs (excluding F)
+	LockIdx                   uint32   //  4 B -> 0 if no singleton lock; else 1-based index into locks[]
+	FinalizeOnEmpty           bool     //  1 B -> enqueue F when NormalJobs reaches 0
+	Finalizing                bool     //  1 B -> F is currently live in the queue
+	inUse                     bool     //  1 B -> true while allocated
+	SawEnqueueWhileFinalizing bool     //  1 B -> real normal-item add occurred while Finalizing (44 B flat, noscan)
 }
 
 type itemNode struct {
@@ -394,12 +395,12 @@ func (r *runTracker) releaseLockOnlyLocked(rIdx uint32) {
 	run.LockIdx = 0
 }
 
-func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqueue.PointerHash) {
+func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqueue.PointerHash) bool {
 	if existingIdx, ok := r.itemToIdx[itemHash]; ok {
 		it := r.itemAt(existingIdx)
 		if it.RunIdx == rIdx {
 			r.relinkItemPtrLocked(existingIdx, ptrHash)
-			return
+			return false
 		}
 		// Defensive: detach from previous run before re-attaching, cleaning up
 		// the previous run if its last tracked item was moved away so slab and
@@ -459,6 +460,7 @@ func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqu
 	pl.Count++
 
 	r.itemToIdx[itemHash] = iIdx
+	return true
 }
 
 func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.PointerHash) {
@@ -583,6 +585,7 @@ func (r *runTracker) onRunReachedZeroLocked(rIdx uint32, toFinalize *[]FinalizeS
 	if run.FinalizeOnEmpty {
 		if !run.Finalizing {
 			run.Finalizing = true
+			run.SawEnqueueWhileFinalizing = false
 			r.unfinalizedCount--
 			*toFinalize = append(*toFinalize, FinalizeSpec{
 				GroupID: run.GroupID,
@@ -1000,7 +1003,9 @@ func (r *runTracker) OnEnqueue(
 	if !run.FinalizeOnEmpty && !hasKey && !trackSingleton {
 		return
 	}
-	r.addItemLocked(rIdx, itemHash, ptrHash)
+	if r.addItemLocked(rIdx, itemHash, ptrHash) && run.Finalizing {
+		run.SawEnqueueWhileFinalizing = true
+	}
 }
 
 // OnItemMoved relinks a counted item into newPtrHash in O(1). Never changes
@@ -1032,61 +1037,149 @@ func (r *runTracker) OnItemRemoved(itemHash ItemKey) (toFinalize []FinalizeSpec)
 	return toFinalize
 }
 
-// RollbackFinalizeEnqueue undoes the Finalizing transition from
-// onRunReachedZeroLocked if materializing F in the arena fails, preserving
-// exact conservation between unfinalizedCount and arena.FinalizeReservedBytes().
-func (r *runTracker) RollbackFinalizeEnqueue(groupID [16]byte) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// PeekFinalizeOnItemRemoved returns the FinalizeSpec that OnItemRemoved(itemHash)
+// will emit without mutating tracker state, allowing callers to pre-allocate F's
+// arena chunk before modifying any queue state (B3).
+func (r *runTracker) PeekFinalizeOnItemRemoved(itemHash ItemKey) (FinalizeSpec, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	iIdx, ok := r.itemToIdx[itemHash]
+	if !ok {
+		return FinalizeSpec{}, false
+	}
+	run := r.runAt(r.itemAt(iIdx).RunIdx)
+	if run.NormalJobs != 1 || !run.FinalizeOnEmpty || run.Finalizing {
+		return FinalizeSpec{}, false
+	}
+	return FinalizeSpec{
+		GroupID: run.GroupID,
+		Scope:   r.scopeAt(run.ScopeIdx).Scope,
+	}, true
+}
+
+// PeekFinalizeOnCancelGroup returns the FinalizeSpec that OnCancelGroup(groupID)
+// will emit without mutating tracker state (B3).
+func (r *runTracker) PeekFinalizeOnCancelGroup(groupID [16]byte) (FinalizeSpec, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	rIdx, ok := r.runIdx[groupID]
 	if !ok {
-		return
+		return FinalizeSpec{}, false
 	}
 	run := r.runAt(rIdx)
-	if !run.Finalizing {
-		return
+	if !run.FinalizeOnEmpty || run.Finalizing {
+		return FinalizeSpec{}, false
 	}
-	run.Finalizing = false
-	if run.FinalizeOnEmpty {
-		r.unfinalizedCount++
+	return FinalizeSpec{
+		GroupID: run.GroupID,
+		Scope:   r.scopeAt(run.ScopeIdx).Scope,
+	}, true
+}
+
+// PeekFinalizeOnCancelPointer returns the exact FinalizeSpecs that
+// OnCancelPointer(ptrHash) will emit without mutating tracker state (B3).
+func (r *runTracker) PeekFinalizeOnCancelPointer(ptrHash coldqueue.PointerHash) []FinalizeSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	pIdx, ok := r.ptrIdx[ptrHash]
+	if !ok {
+		return nil
 	}
+	var counts map[uint32]uint32
+	for cur := r.ptrAt(pIdx).HeadItem; cur != 0; cur = r.itemAt(cur).PtrNext {
+		rIdx := r.itemAt(cur).RunIdx
+		if counts == nil {
+			counts = make(map[uint32]uint32)
+		}
+		counts[rIdx]++
+	}
+	var out []FinalizeSpec
+	for rIdx, cnt := range counts {
+		run := r.runAt(rIdx)
+		if cnt == run.NormalJobs && run.FinalizeOnEmpty && !run.Finalizing {
+			out = append(out, FinalizeSpec{
+				GroupID: run.GroupID,
+				Scope:   r.scopeAt(run.ScopeIdx).Scope,
+			})
+		}
+	}
+	return out
+}
+
+// PeekFinalizeOnBulkCancel returns the exact FinalizeSpecs that
+// OnBulkCancel(groupScope, startMS, endMS) will emit without mutating tracker state (B3).
+func (r *runTracker) PeekFinalizeOnBulkCancel(groupScope [16]byte, startMS, endMS int64) []FinalizeSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	sIdx, ok := r.scopeIdx[groupScope]
+	if !ok {
+		return nil
+	}
+	var out []FinalizeSpec
+	for cur := r.scopeAt(sIdx).HeadRun; cur != 0; cur = r.runAt(cur).ScopeNext {
+		run := r.runAt(cur)
+		ts := coldqueue.GroupTimestampMS(run.GroupID)
+		if ts >= startMS && ts <= endMS && run.FinalizeOnEmpty && !run.Finalizing {
+			out = append(out, FinalizeSpec{
+				GroupID: run.GroupID,
+				Scope:   r.scopeAt(run.ScopeIdx).Scope,
+			})
+		}
+	}
+	return out
 }
 
 // OnFinalizeAcked handles AckLease of the finalize job F:
-//   - Step 2 (NormalJobs == 0): untracks the run and returns rearmed = false.
-//   - Step 3 (NormalJobs > 0): clears Finalizing, increments unfinalizedCount,
-//     and returns rearmed = true so caller increments FinalizeRearmCount and
-//     re-reserves F's arena bytes.
-func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool) {
+//   - Step 2 (NormalJobs == 0 && !SawEnqueueWhileFinalizing): untracks the run
+//     and returns rearmed = false, reEnqueue = nil.
+//   - B1 re-finalize (NormalJobs == 0 && SawEnqueueWhileFinalizing): a normal
+//     job J was newly added while F_1 was live and already exited before
+//     AckLease(F_1) applied. Keeps Finalizing = true, clears the bit, and
+//     returns reEnqueue != nil so the caller immediately re-enqueues F_2 by
+//     reusing F_1's arena handle directly (zero allocation, infallible).
+//   - Step 3 (NormalJobs > 0): clears Finalizing and SawEnqueueWhileFinalizing,
+//     increments unfinalizedCount, and returns rearmed = true so the caller
+//     increments FinalizeRearmCount and re-reserves F's arena bytes.
+func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue *FinalizeSpec) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rIdx, ok := r.runIdx[groupID]
 	if !ok {
-		return false
+		return false, nil
 	}
 	run := r.runAt(rIdx)
 	if !run.Finalizing {
-		return false
+		return false, nil
 	}
-	run.Finalizing = false
+	sawEnqueue := run.SawEnqueueWhileFinalizing
+	run.SawEnqueueWhileFinalizing = false
 	if run.NormalJobs == 0 {
+		if sawEnqueue && run.FinalizeOnEmpty {
+			spec := FinalizeSpec{
+				GroupID: run.GroupID,
+				Scope:   r.scopeAt(run.ScopeIdx).Scope,
+			}
+			return false, &spec
+		}
+		run.Finalizing = false
 		if run.LockIdx != 0 {
 			r.releaseLockOnlyLocked(rIdx)
 		}
 		r.freeRunLocked(rIdx)
 		r.compactIfEmptyLocked()
-		return false
+		return false, nil
 	}
+	run.Finalizing = false
 	if run.FinalizeOnEmpty {
 		r.unfinalizedCount++
-		return true
+		return true, nil
 	}
 	if run.LockIdx == 0 {
 		r.clearRunItemsLocked(rIdx)
 		r.freeRunLocked(rIdx)
 		r.compactIfEmptyLocked()
 	}
-	return false
+	return false, nil
 }
 
 // OnCancelGroup removes all tracked normal items of groupID in O(jobs in run)
@@ -1234,13 +1327,14 @@ func (r *runTracker) snapshotLocked() []RunTrackerSnapshotEntry {
 			})
 		}
 		out = append(out, RunTrackerSnapshotEntry{
-			GroupID:         run.GroupID,
-			Scope:           scope,
-			FinalizeOnEmpty: run.FinalizeOnEmpty,
-			Finalizing:      run.Finalizing,
-			HasSingleton:    hasSgl,
-			SingletonKey:    sglKey,
-			Items:           items,
+			GroupID:                   run.GroupID,
+			Scope:                     scope,
+			FinalizeOnEmpty:           run.FinalizeOnEmpty,
+			Finalizing:                run.Finalizing,
+			SawEnqueueWhileFinalizing: run.SawEnqueueWhileFinalizing,
+			HasSingleton:              hasSgl,
+			SingletonKey:              sglKey,
+			Items:                     items,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1309,6 +1403,9 @@ func (r *runTracker) restoreLocked(entries []RunTrackerSnapshotEntry) error {
 		if e.Finalizing && !e.FinalizeOnEmpty {
 			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has Finalizing without FinalizeOnEmpty: %w", i, errBadCheckpoint)
 		}
+		if e.SawEnqueueWhileFinalizing && !e.Finalizing {
+			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has SawEnqueueWhileFinalizing without Finalizing: %w", i, errBadCheckpoint)
+		}
 		if !e.FinalizeOnEmpty && !e.Finalizing && !e.HasSingleton {
 			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has no tracking reason: %w", i, errBadCheckpoint)
 		}
@@ -1330,6 +1427,7 @@ func (r *runTracker) restoreLocked(entries []RunTrackerSnapshotEntry) error {
 		rIdx := r.allocRunLocked(e.GroupID, e.Scope, e.FinalizeOnEmpty)
 		if e.Finalizing {
 			r.runAt(rIdx).Finalizing = true
+			r.runAt(rIdx).SawEnqueueWhileFinalizing = e.SawEnqueueWhileFinalizing
 			if e.FinalizeOnEmpty {
 				r.unfinalizedCount--
 			}
@@ -1371,6 +1469,7 @@ func RunTrackerSnapshotsEqual(a, b []RunTrackerSnapshotEntry) bool {
 			a[i].Scope != b[i].Scope ||
 			a[i].FinalizeOnEmpty != b[i].FinalizeOnEmpty ||
 			a[i].Finalizing != b[i].Finalizing ||
+			a[i].SawEnqueueWhileFinalizing != b[i].SawEnqueueWhileFinalizing ||
 			a[i].HasSingleton != b[i].HasSingleton ||
 			a[i].SingletonKey != b[i].SingletonKey {
 			return false
@@ -1514,6 +1613,9 @@ func (r *runTracker) VerifyInvariants() error {
 		}
 		if run.Finalizing && !run.FinalizeOnEmpty {
 			return fmt.Errorf("runTracker run %x has Finalizing=true without FinalizeOnEmpty", gid)
+		}
+		if run.SawEnqueueWhileFinalizing && !run.Finalizing {
+			return fmt.Errorf("runTracker run %x has SawEnqueueWhileFinalizing=true while Finalizing=false", gid)
 		}
 		if !run.FinalizeOnEmpty && !run.Finalizing && run.LockIdx == 0 {
 			return fmt.Errorf("runTracker orphaned run %x with no tracking flags or lock", gid)

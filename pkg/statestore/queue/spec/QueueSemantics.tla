@@ -177,7 +177,8 @@ CONSTANTS
   BugFinalizeCancelledByGroup,                \* CancelGroup/BulkCancel removes live F
   BugFinalizeSeenRingCollision,               \* Acking F adds FinalizeID to seenRing, rejecting second F on Step 3
   BugFinalizePausedByScope,                   \* Finalize bucket obeys PauseScope instead of bypassing pause
-  BugFinalizeArenaNoReserve                   \* FinalizeOnEmpty opt-in does not reserve arena bytes for F
+  BugFinalizeArenaNoReserve,                  \* FinalizeOnEmpty opt-in does not reserve arena bytes for F
+  BugFinalizeAckRaceUntracks                  \* AckFinalize ignores SawEnqueueWhileFinalizing at NormalJobs = 0, untracking an unfinalized run (B1)
 
 VARIABLES
   sequential,
@@ -215,9 +216,13 @@ VARIABLES
   singletonRunKey,
   singletonRunItems,
   finTracked,
+  finEverTracked,
   finRunItems,
   finNormalJobs,
   finFinalizing,
+  finSawEnqueue,
+  finHandlerObserved,
+  finCompletedZero,
   finJobLoc,
   finJobReady,
   finSeenRing,
@@ -235,7 +240,8 @@ vars == <<sequential, now, nextToken, nextEnq, item, execLease, backlogSize,
           activePointerListed, hubHasPtr, hubWaiting, hubVer,
           staleClaimPending, staleClaimSnapVer,
           singletonLock, singletonRunKey, singletonRunItems,
-          finTracked, finRunItems, finNormalJobs, finFinalizing,
+          finTracked, finEverTracked, finRunItems, finNormalJobs,
+          finFinalizing, finSawEnqueue, finHandlerObserved, finCompletedZero,
           finJobLoc, finJobReady, finSeenRing, reservedFinalizeBytes,
           finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
 
@@ -381,7 +387,8 @@ SingletonUnchanged ==
   UNCHANGED <<singletonLock, singletonRunKey, singletonRunItems>>
 
 FinUnchanged ==
-  UNCHANGED <<finTracked, finRunItems, finNormalJobs, finFinalizing,
+  UNCHANGED <<finTracked, finEverTracked, finRunItems, finNormalJobs,
+              finFinalizing, finSawEnqueue, finHandlerObserved, finCompletedZero,
               finJobLoc, finJobReady, finSeenRing, reservedFinalizeBytes,
               finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
 
@@ -407,7 +414,8 @@ FinApplyRemoval(S, isPaused, cancelF) ==
       /\ finJobLoc' = "canceled"
       /\ finJobReady' = FALSE
       /\ finRemovedImproperly' = TRUE
-      /\ UNCHANGED <<finTracked, finFinalizing, finSeenRing,
+      /\ UNCHANGED <<finTracked, finEverTracked, finFinalizing, finSawEnqueue,
+                     finHandlerObserved, finCompletedZero, finSeenRing,
                      reservedFinalizeBytes, finBadEnqueue, finUntrackedWithoutF>>
     ELSE IF hitZero /\ ~finFinalizing THEN
       IF BugFinalizeUntrackWithoutJob THEN
@@ -415,38 +423,46 @@ FinApplyRemoval(S, isPaused, cancelF) ==
         /\ finRunItems' = {}
         /\ finNormalJobs' = 0
         /\ finFinalizing' = FALSE
+        /\ finSawEnqueue' = FALSE
         /\ finJobLoc' = "none"
         /\ finJobReady' = FALSE
         /\ reservedFinalizeBytes' = 0
         /\ finUntrackedWithoutF' = TRUE
-        /\ UNCHANGED <<finSeenRing, finBadEnqueue, finRemovedImproperly>>
+        /\ UNCHANGED <<finEverTracked, finHandlerObserved, finCompletedZero,
+                       finSeenRing, finBadEnqueue, finRemovedImproperly>>
       ELSE IF finSeenRing THEN
         \* Second F rejected as idempotent duplicate by seenRing (BugFinalizeSeenRingCollision).
         /\ finRunItems' = {}
         /\ finNormalJobs' = 0
         /\ finUntrackedWithoutF' = TRUE
-        /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+        /\ UNCHANGED <<finTracked, finEverTracked, finFinalizing, finSawEnqueue,
+                       finHandlerObserved, finCompletedZero, finJobLoc, finJobReady,
                        finSeenRing, reservedFinalizeBytes, finBadEnqueue, finRemovedImproperly>>
       ELSE IF reservedFinalizeBytes = 0 THEN
         \* Enqueue of F fails with ErrArenaFull because bytes were not reserved.
         /\ finRunItems' = {}
         /\ finNormalJobs' = 0
         /\ finUntrackedWithoutF' = TRUE
-        /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+        /\ UNCHANGED <<finTracked, finEverTracked, finFinalizing, finSawEnqueue,
+                       finHandlerObserved, finCompletedZero, finJobLoc, finJobReady,
                        finSeenRing, reservedFinalizeBytes, finBadEnqueue, finRemovedImproperly>>
       ELSE
         /\ finTracked' = TRUE
         /\ finRunItems' = {}
         /\ finNormalJobs' = 0
         /\ finFinalizing' = TRUE
+        /\ finSawEnqueue' = FALSE
+        /\ finHandlerObserved' = "none"
         /\ finJobLoc' = "head"
         /\ finJobReady' = FinReadyFor("head", isPaused)
         /\ reservedFinalizeBytes' = 0
-        /\ UNCHANGED <<finSeenRing, finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+        /\ UNCHANGED <<finEverTracked, finCompletedZero, finSeenRing,
+                       finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
     ELSE
       /\ finRunItems' = nextItems
       /\ finNormalJobs' = nextJobs
-      /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+      /\ UNCHANGED <<finTracked, finEverTracked, finFinalizing, finSawEnqueue,
+                     finHandlerObserved, finCompletedZero, finJobLoc, finJobReady,
                      finSeenRing, reservedFinalizeBytes, finBadEnqueue,
                      finUntrackedWithoutF, finRemovedImproperly>>
 
@@ -486,9 +502,13 @@ Init ==
   /\ singletonRunKey = [r \in SingletonRuns |-> "none"]
   /\ singletonRunItems = [r \in SingletonRuns |-> {}]
   /\ finTracked = FALSE
+  /\ finEverTracked = FALSE
   /\ finRunItems = {}
   /\ finNormalJobs = 0
   /\ finFinalizing = FALSE
+  /\ finSawEnqueue = FALSE
+  /\ finHandlerObserved = "none"
+  /\ finCompletedZero = FALSE
   /\ finJobLoc = "none"
   /\ finJobReady = FALSE
   /\ finSeenRing = FALSE
@@ -557,7 +577,10 @@ Enqueue ==
            /\ IF finTracked THEN
                 /\ finRunItems' = finRunItems \cup {i}
                 /\ finNormalJobs' = finNormalJobs + 1
-                /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+                /\ finSawEnqueue' = (finSawEnqueue \/ finFinalizing)
+                /\ finCompletedZero' = FALSE
+                /\ UNCHANGED <<finTracked, finEverTracked, finFinalizing,
+                               finHandlerObserved, finJobLoc, finJobReady,
                                finSeenRing, reservedFinalizeBytes, finBadEnqueue,
                                finUntrackedWithoutF, finRemovedImproperly>>
               ELSE
@@ -767,9 +790,13 @@ ConfirmLease ==
                /\ provLeaseCount' = provLeaseCount - 1
                /\ IF optIn THEN
                     /\ finTracked' = TRUE
+                    /\ finEverTracked' = TRUE
                     /\ finRunItems' = {i}
                     /\ finNormalJobs' = 1
                     /\ finFinalizing' = FALSE
+                    /\ finSawEnqueue' = FALSE
+                    /\ finHandlerObserved' = "none"
+                    /\ finCompletedZero' = FALSE
                     /\ finJobLoc' = "none"
                     /\ finJobReady' = FALSE
                     /\ finSeenRing' = FALSE
@@ -1523,16 +1550,19 @@ CommitLease ==
                   /\ finRunItems' = {j}
                   /\ finNormalJobs' = 1
                   /\ finFinalizing' = TRUE
+                  /\ finSawEnqueue' = FALSE
+                  /\ finHandlerObserved' = "none"
                   /\ finJobLoc' = "head"
                   /\ finJobReady' = FinReadyFor("head", scopePaused)
                   /\ reservedFinalizeBytes' = 0
                   /\ finBadEnqueue' = TRUE
-                  /\ UNCHANGED <<finTracked, finSeenRing, finUntrackedWithoutF, finRemovedImproperly>>
+                  /\ UNCHANGED <<finTracked, finEverTracked, finCompletedZero, finSeenRing, finUntrackedWithoutF, finRemovedImproperly>>
                 ELSE
                   \* Clean: add j first, then remove i -> NormalJobs stays >= 1!
                   /\ finRunItems' = (finRunItems \cup {j}) \ {i}
                   /\ finNormalJobs' = finNormalJobs
-                  /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+                  /\ UNCHANGED <<finTracked, finEverTracked, finFinalizing, finSawEnqueue,
+                                 finHandlerObserved, finCompletedZero, finJobLoc, finJobReady,
                                  finSeenRing, reservedFinalizeBytes, finBadEnqueue,
                                  finUntrackedWithoutF, finRemovedImproperly>>
   /\ UNCHANGED <<sequential, now, nextToken, pendingScavenge, pendingClaim,
@@ -1559,9 +1589,11 @@ SpillFinalize ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer, singletonLock, singletonRunKey,
-                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
-                 finFinalizing, finSeenRing, reservedFinalizeBytes,
-                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+                 singletonRunItems, finTracked, finEverTracked, finRunItems,
+                 finNormalJobs, finFinalizing, finSawEnqueue,
+                 finHandlerObserved, finCompletedZero, finSeenRing,
+                 reservedFinalizeBytes, finBadEnqueue, finUntrackedWithoutF,
+                 finRemovedImproperly>>
 
 \* RefillFinalize refills F from Cold back to HeadWindow (never tombstoned).
 RefillFinalize ==
@@ -1581,9 +1613,11 @@ RefillFinalize ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer, singletonLock, singletonRunKey,
-                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
-                 finFinalizing, finSeenRing, reservedFinalizeBytes,
-                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+                 singletonRunItems, finTracked, finEverTracked, finRunItems,
+                 finNormalJobs, finFinalizing, finSawEnqueue,
+                 finHandlerObserved, finCompletedZero, finSeenRing,
+                 reservedFinalizeBytes, finBadEnqueue, finUntrackedWithoutF,
+                 finRemovedImproperly>>
 
 \* ClaimFinalize claims F from its dedicated finalize bucket (even while scopePaused).
 ClaimFinalize ==
@@ -1595,6 +1629,7 @@ ClaimFinalize ==
   /\ finJobReady
   /\ finJobLoc' = "inprog"
   /\ finJobReady' = FALSE
+  /\ finHandlerObserved' = "none"
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
@@ -1604,8 +1639,35 @@ ClaimFinalize ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer, singletonLock, singletonRunKey,
-                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
-                 finFinalizing, finSeenRing, reservedFinalizeBytes,
+                 singletonRunItems, finTracked, finEverTracked, finRunItems,
+                 finNormalJobs, finFinalizing, finSawEnqueue, finCompletedZero,
+                 finSeenRing, reservedFinalizeBytes, finBadEnqueue,
+                 finUntrackedWithoutF, finRemovedImproperly>>
+
+\* ObserveFinalize models F's handler calling InspectTrackedRun before deciding
+\* whether to finalize (when NormalJobs = 0) or skip finalizing and ack F
+\* (when NormalJobs > 0). Because a normal job J may be acked between
+\* ObserveFinalize and AckFinalize, this models the B1 TOCTOU window.
+ObserveFinalize ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ finJobLoc = "inprog"
+  /\ finHandlerObserved = "none"
+  /\ finHandlerObserved' = IF finNormalJobs = 0 THEN "zero" ELSE "nonzero"
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer, singletonLock, singletonRunKey,
+                 singletonRunItems, finTracked, finEverTracked, finRunItems,
+                 finNormalJobs, finFinalizing, finSawEnqueue, finCompletedZero,
+                 finJobLoc, finJobReady, finSeenRing, reservedFinalizeBytes,
                  finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
 
 \* ScavengeFinalize ALWAYS requeues F and NEVER drops it (even at ScavengeDropLimit = 1).
@@ -1617,6 +1679,7 @@ ScavengeFinalize ==
   /\ finJobLoc = "inprog"
   /\ finJobLoc' = "head"
   /\ finJobReady' = FinReadyFor("head", scopePaused)
+  /\ finHandlerObserved' = "none"
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
@@ -1626,13 +1689,19 @@ ScavengeFinalize ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer, singletonLock, singletonRunKey,
-                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
-                 finFinalizing, finSeenRing, reservedFinalizeBytes,
-                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+                 singletonRunItems, finTracked, finEverTracked, finRunItems,
+                 finNormalJobs, finFinalizing, finSawEnqueue, finCompletedZero,
+                 finSeenRing, reservedFinalizeBytes, finBadEnqueue,
+                 finUntrackedWithoutF, finRemovedImproperly>>
 
-\* AckFinalize completes F:
-\*   - Step 2 (NormalJobs = 0): untracks run (unless BugFinalizeLoopOnOwnRemoval loops!).
-\*   - Step 3 (NormalJobs > 0): clears Finalizing and re-reserves reservedFinalizeBytes.
+\* AckFinalize completes F after the handler inspected the run:
+\*   - Step 2 (NormalJobs = 0 /\ ~finSawEnqueue): untracks run and records
+\*     whether this F execution observed 0 jobs (unless BugFinalizeLoopOnOwnRemoval).
+\*   - B1 re-finalize (NormalJobs = 0 /\ finSawEnqueue): a normal job arrived while
+\*     F_1 was live and already exited before AckFinalize applied. Re-enqueues F_2
+\*     directly reusing F_1's chunk (unless BugFinalizeAckRaceUntracks untracks!).
+\*   - Step 3 (NormalJobs > 0): clears Finalizing & finSawEnqueue and re-reserves
+\*     reservedFinalizeBytes.
 \*   - Never adds F to seenRing (unless BugFinalizeSeenRingCollision).
 AckFinalize ==
   /\ ~staleClaimPending
@@ -1640,33 +1709,57 @@ AckFinalize ==
   /\ ~pendingScavenge.active
   /\ ~pendingUnpark
   /\ finJobLoc = "inprog"
+  /\ finHandlerObserved # "none"
   /\ IF finNormalJobs = 0 THEN
        IF BugFinalizeLoopOnOwnRemoval THEN
          /\ finJobLoc' = "head"
          /\ finJobReady' = FinReadyFor("head", scopePaused)
+         /\ finHandlerObserved' = "none"
          /\ finBadEnqueue' = TRUE
-         /\ UNCHANGED <<finTracked, finRunItems, finNormalJobs, finFinalizing,
+         /\ UNCHANGED <<finTracked, finEverTracked, finRunItems, finNormalJobs,
+                        finFinalizing, finSawEnqueue, finCompletedZero,
                         finSeenRing, reservedFinalizeBytes, finUntrackedWithoutF,
                         finRemovedImproperly>>
+       ELSE IF finSawEnqueue /\ ~BugFinalizeAckRaceUntracks THEN
+         \* B1 fix: immediately re-enqueue F_2 reusing F_1's chunk!
+         /\ finTracked' = TRUE
+         /\ finRunItems' = {}
+         /\ finNormalJobs' = 0
+         /\ finFinalizing' = TRUE
+         /\ finSawEnqueue' = FALSE
+         /\ finHandlerObserved' = "none"
+         /\ finCompletedZero' = FALSE
+         /\ finJobLoc' = "head"
+         /\ finJobReady' = FinReadyFor("head", scopePaused)
+         /\ reservedFinalizeBytes' = 0
+         /\ finSeenRing' = (finSeenRing \/ BugFinalizeSeenRingCollision)
+         /\ UNCHANGED <<finEverTracked, finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
        ELSE
+         \* Step 2 untrack (or B1 bug when BugFinalizeAckRaceUntracks = TRUE).
          /\ finTracked' = FALSE
          /\ finRunItems' = {}
          /\ finNormalJobs' = 0
          /\ finFinalizing' = FALSE
+         /\ finSawEnqueue' = FALSE
+         /\ finHandlerObserved' = "none"
+         /\ finCompletedZero' = (finHandlerObserved = "zero")
          /\ finJobLoc' = "done"
          /\ finJobReady' = FALSE
          /\ reservedFinalizeBytes' = 0
          /\ finSeenRing' = (finSeenRing \/ BugFinalizeSeenRingCollision)
-         /\ UNCHANGED <<finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+         /\ UNCHANGED <<finEverTracked, finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
      ELSE
        \* Step 3: NormalJobs > 0 -> re-arm for next 0 transition and re-reserve bytes!
        /\ finFinalizing' = FALSE
+       /\ finSawEnqueue' = FALSE
+       /\ finHandlerObserved' = "none"
+       /\ finCompletedZero' = FALSE
        /\ finJobLoc' = "done"
        /\ finJobReady' = FALSE
        /\ reservedFinalizeBytes' = IF BugFinalizeArenaNoReserve THEN 0 ELSE 1
        /\ finSeenRing' = (finSeenRing \/ BugFinalizeSeenRingCollision)
-       /\ UNCHANGED <<finTracked, finRunItems, finNormalJobs, finBadEnqueue,
-                      finUntrackedWithoutF, finRemovedImproperly>>
+       /\ UNCHANGED <<finTracked, finEverTracked, finRunItems, finNormalJobs,
+                      finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
@@ -1701,9 +1794,11 @@ PauseScope ==
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems,
-                 finTracked, finRunItems, finNormalJobs, finFinalizing,
-                 finJobLoc, finSeenRing, reservedFinalizeBytes,
-                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+                 finTracked, finEverTracked, finRunItems, finNormalJobs,
+                 finFinalizing, finSawEnqueue, finHandlerObserved,
+                 finCompletedZero, finJobLoc, finSeenRing,
+                 reservedFinalizeBytes, finBadEnqueue, finUntrackedWithoutF,
+                 finRemovedImproperly>>
 
 UnpauseScope ==
   /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
@@ -1723,9 +1818,11 @@ UnpauseScope ==
                  durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems,
-                 finTracked, finRunItems, finNormalJobs, finFinalizing,
-                 finJobLoc, finSeenRing, reservedFinalizeBytes,
-                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+                 finTracked, finEverTracked, finRunItems, finNormalJobs,
+                 finFinalizing, finSawEnqueue, finHandlerObserved,
+                 finCompletedZero, finJobLoc, finSeenRing,
+                 reservedFinalizeBytes, finBadEnqueue, finUntrackedWithoutF,
+                 finRemovedImproperly>>
 
 \* ClaimWorkPollUnclaimable is one ClaimWork pass in
 \* pkg/execution/queue/ssqueue/local_client.go that gets an empty ClaimBatch
@@ -1920,7 +2017,7 @@ Next ==
   \/ ObserveScavenge \/ ApplyScavenge
   \/ CancelItem \/ CancelGroup \/ BulkCancel \/ CancelPointer \/ UnleasedDelete
   \/ TakeCheckpoint \/ CrashRestart \/ RetryDuplicateEnqueue \/ ReleaseSingleton
-  \/ SpillFinalize \/ RefillFinalize \/ ClaimFinalize \/ ScavengeFinalize \/ AckFinalize
+  \/ SpillFinalize \/ RefillFinalize \/ ClaimFinalize \/ ObserveFinalize \/ ScavengeFinalize \/ AckFinalize
   \/ PauseScope \/ UnpauseScope \/ ClaimWorkPollUnclaimable
   \/ StartStaleClaim \/ FinishStaleClaim
   \/ AdvanceTime \/ ObserveExpiredPark \/ ApplyConditionalUnpark \/ WakePointer
@@ -2096,4 +2193,14 @@ InvFinalizeArenaReserveExact ==
 \* 27. F's dedicated finalize bucket is never suppressed by PauseScope.
 InvFinalizeNotPausedByScope ==
   (finJobLoc = "head") => finJobReady
+
+\* 28. SawEnqueueWhileFinalizing is only set while Finalizing is true.
+InvFinalizeSawEnqueueOnlyWhileFinalizing ==
+  finSawEnqueue => finFinalizing
+
+\* 29. Real structural invariant for B1: a tracked FinalizeOnEmpty run is
+\*     untracked only after an F execution that actually observed 0 normal jobs
+\*     (never after an F that saw NormalJobs > 0 and skipped finalizing).
+InvFinalizeUntrackedOnlyAfterZeroFinalize ==
+  (finEverTracked /\ ~finTracked) => finCompletedZero
 =============================================================================

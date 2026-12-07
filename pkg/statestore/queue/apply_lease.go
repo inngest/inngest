@@ -448,11 +448,28 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 	return nil
 }
 
-func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, deferRunRemove bool) (bool, PointerKey, error) {
+func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, deferRunRemove bool) (bool, PointerKey, ArenaHandle, uint32, error) {
 	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
 	if !ok {
-		return false, PointerKey{}, nil
+		return false, PointerKey{}, InvalidArenaHandle, 0, nil
 	}
+	isFinalize := cur.Flags&ItemFlagFinalize != 0
+
+	// Pre-allocate F's arena chunk BEFORE mutating any queue or runTracker
+	// state (B3). For F_1 acks, B1 F_2 reuses F_1's existing ArenaHandle
+	// directly with zero allocation.
+	var preFin []preallocFinalize
+	if !isFinalize && !deferRunRemove {
+		if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
+			var preErr error
+			preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
+			if preErr != nil {
+				return false, PointerKey{}, InvalidArenaHandle, 0, preErr
+			}
+			defer t.freePreallocFinalize(preFin)
+		}
+	}
+
 	var events []ReadyEvent
 	var unparkCold bool
 	ptr := cur.Pointer
@@ -462,24 +479,45 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 	removed, found, matched := t.inProg.Remove(m.ItemIDHash, m.LeaseToken, true)
 	if !found || !matched {
 		st.mu.Unlock()
-		return false, PointerKey{}, nil
+		return false, PointerKey{}, InvalidArenaHandle, 0, nil
 	}
-	_ = t.arena.Free(removed.ArenaHandle)
 	t.releaseInProgCountsLocked(removed)
 
 	t.trackerMu.Lock()
 	t.tracker.RemoveItem(m.ItemIDHash)
 	t.trackerMu.Unlock()
 
-	isFinalize := removed.Flags&ItemFlagFinalize != 0
+	isFinalize = removed.Flags&ItemFlagFinalize != 0
 	var toFinalize []FinalizeSpec
-	if !deferRunRemove {
-		if isFinalize {
-			if t.runs.OnFinalizeAcked(removed.GroupID) {
-				t.finalizeRearms.Add(1)
-				t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
-			}
+	var reEnqueue *FinalizeSpec
+	var keptHandle = InvalidArenaHandle
+	var keptEncLen uint32
+
+	if isFinalize {
+		if deferRunRemove {
+			// CommitLease on F: keep F_1's arena handle alive until
+			// OnFinalizeAcked runs after successors are committed so B1 F_2
+			// can reuse it directly without allocation.
+			keptHandle = removed.ArenaHandle
+			keptEncLen = removed.EncodedLen
 		} else {
+			var rearmed bool
+			rearmed, reEnqueue = t.runs.OnFinalizeAcked(removed.GroupID)
+			if reEnqueue != nil {
+				keptHandle = removed.ArenaHandle
+				keptEncLen = removed.EncodedLen
+				t.finalizeRearms.Add(1)
+			} else {
+				_ = t.arena.Free(removed.ArenaHandle)
+				if rearmed {
+					t.finalizeRearms.Add(1)
+					t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+				}
+			}
+		}
+	} else {
+		_ = t.arena.Free(removed.ArenaHandle)
+		if !deferRunRemove {
 			toFinalize = t.runs.OnItemRemoved(m.ItemIDHash)
 		}
 	}
@@ -522,12 +560,14 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		t.cold.SetPointerParked(t.vshard, ptr.PointerHash(), false)
 	}
 	t.emitEvents(events)
-	if len(toFinalize) > 0 {
-		if err := t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize); err != nil {
-			return true, ptr, err
-		}
+	if reEnqueue != nil {
+		t.insertFinalizeItemLocked(lsn, m.NowMS, *reEnqueue, keptHandle, keptEncLen)
+		keptHandle = InvalidArenaHandle
+		keptEncLen = 0
+	} else if len(toFinalize) > 0 {
+		t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
 	}
-	return true, ptr, nil
+	return true, ptr, keptHandle, keptEncLen, nil
 }
 
 func (t *Table) applyUnclaimLocked(lsn uint64, m *Mutation) error {
@@ -574,7 +614,7 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 			IsScavenge:       true,
 			IdempotencyTTLMS: MaxSeenRingTTLMS,
 		}
-		acked, _, err := t.applyAckLeaseLocked(lsn, &drop, false, false)
+		acked, _, _, _, err := t.applyAckLeaseLocked(lsn, &drop, false, false)
 		if err != nil {
 			if out != nil {
 				out.err = err
@@ -647,12 +687,36 @@ func (t *Table) reinsertFromInProgLocked(
 	provisionalExpiry bool,
 	confirmedScavenge bool,
 ) (requeued bool, droppedCanceled bool, err error) {
-	// Pre-ensure tracker capacity before mutating any state.
+	// Pre-ensure tracker capacity and pre-allocate F if this in-flight item is
+	// canceled and dropping it will reach NormalJobs == 0 (B3).
 	t.trackerMu.Lock()
 	growErr := t.tracker.EnsureCapacity(1)
 	t.trackerMu.Unlock()
 	if growErr != nil {
 		return false, false, growErr
+	}
+	var preFin []preallocFinalize
+	if cur, ok := t.inProg.Validate(itemIDHash, leaseToken); ok && cur.Flags&ItemFlagFinalize == 0 && t.tombstones.HasAny() {
+		effMovePtr := movePtr && !IsFinalizePointer(newPtr)
+		willCancel := t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), cur.GroupID, cur.ItemIDHash, cur.EnqueueLSN)
+		if !willCancel && effMovePtr {
+			willCancel = t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), cur.GroupID, cur.ItemIDHash, cur.EnqueueLSN)
+			if !willCancel {
+				if _, ptrCanceled := t.tombstones.IsPointerCanceled(newPtr.PointerHash()); ptrCanceled {
+					willCancel = true
+				}
+			}
+		}
+		if willCancel {
+			if spec, need := t.runs.PeekFinalizeOnItemRemoved(itemIDHash); need {
+				var preErr error
+				preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
+				if preErr != nil {
+					return false, false, preErr
+				}
+				defer t.freePreallocFinalize(preFin)
+			}
+		}
 	}
 
 	// Step 1: remove from old pointer's stripe (never lock two QueueStripe mutexes at once!).
@@ -705,9 +769,7 @@ func (t *Table) reinsertFromInProgLocked(
 		stOld.mu.Unlock()
 		t.emitEvents(events)
 		if len(toFinalize) > 0 {
-			if err := t.enqueueFinalizeSpecsLocked(lsn, nowMS, toFinalize); err != nil {
-				return false, true, err
-			}
+			t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, toFinalize, preFin)
 		}
 		return false, true, nil
 	}
