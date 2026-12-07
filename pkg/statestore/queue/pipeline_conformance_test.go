@@ -3855,6 +3855,50 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		t.Logf("%s (%s): exit=%d OK", tlaFile, cfgFile, gotExit)
 	}
 
+	// runBugCheck runs a bug cfg and checks that everystate reports the
+	// violation on the cfg's EXPECT line.  a bug cfg without that line only
+	// needs exit 12.  everystate does not name a failed temporal property, so
+	// a cfg that expects one must list it as its only property.
+	runBugCheck := func(t *testing.T, tlaFile, cfgFile string) {
+		t.Helper()
+		cfgBytes, err := os.ReadFile(filepath.Join(specDir, cfgFile))
+		if err != nil {
+			t.Fatalf("read %s: %v", cfgFile, err)
+		}
+		expect := ""
+		for _, line := range strings.Split(string(cfgBytes), "\n") {
+			if rest, ok := strings.CutPrefix(line, `\* EXPECT: `); ok {
+				expect = strings.TrimSpace(rest)
+				break
+			}
+		}
+		if expect == "" {
+			runModelCheck(t, tlaFile, cfgFile, 12)
+			return
+		}
+		cmd := exec.Command(
+			everystateBin,
+			"-workers", "auto",
+			"-deadlock",
+			"-config", filepath.Join(specDir, cfgFile),
+			filepath.Join(specDir, tlaFile),
+		)
+		out, _ := cmd.CombinedOutput()
+		text := string(out)
+		switch {
+		case strings.Contains(text, "Error: Invariant "+expect+" is violated"),
+			strings.Contains(text, "Error: Action property "+expect+" is violated"):
+		case strings.Contains(text, "Error: Temporal properties were violated"):
+			props := strings.Fields(strings.SplitN(string(cfgBytes), "PROPERTIES", 2)[1])
+			if len(props) != 1 || props[0] != expect {
+				t.Fatalf("%s: temporal violation, but PROPERTIES is %v, not only %s", cfgFile, props, expect)
+			}
+		default:
+			t.Fatalf("everystate %s (%s): want %s violated\n%s", tlaFile, cfgFile, expect, text)
+		}
+		t.Logf("%s (%s): %s violated OK", tlaFile, cfgFile, expect)
+	}
+
 	t.Run("QueuePipeline_clean", func(t *testing.T) {
 		runModelCheck(t, "QueuePipeline.tla", "QueuePipeline.cfg", 0)
 	})
@@ -3870,6 +3914,19 @@ func TestQueueSpecModelChecks(t *testing.T) {
 	t.Run("QueueSemantics_ScavengeDrop_clean", func(t *testing.T) {
 		runModelCheck(t, "QueueSemantics.tla", "QueueSemantics_ScavengeDrop.cfg", 0)
 	})
+
+	for _, cfg := range []string{
+		"QueueSemantics_Finalize.cfg",
+		"QueueSemantics_FinalizeCancels.cfg",
+		"QueueSemantics_FinalizeCommitLease.cfg",
+		"QueueSemantics_FinalizeLiveness.cfg",
+		"QueueSemantics_FinalizeSingleton.cfg",
+		"QueueSemantics_FinalizeReconcileRepairs.cfg",
+	} {
+		t.Run(strings.TrimSuffix(cfg, ".cfg")+"_clean", func(t *testing.T) {
+			runModelCheck(t, "QueueSemantics.tla", cfg, 0)
+		})
+	}
 
 	t.Run("CommitLeaseAtomicity_clean", func(t *testing.T) {
 		runModelCheck(t, "CommitLeaseAtomicity.tla", "CommitLeaseAtomicity.cfg", 0)
@@ -3917,13 +3974,17 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizePausedByScope.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeArenaNoReserve.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeAckRaceUntracks.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeApplyArenaCheck.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeBulkDropPostRuleJob.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeRemovalSkipsTracker.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeRestoreDropsSawEnqueue.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugPartialCommitLease.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg"},
 	}
 	for _, bc := range bugSpotChecks {
 		bc := bc
 		t.Run(strings.TrimSuffix(bc.cfg, ".cfg"), func(t *testing.T) {
-			runModelCheck(t, bc.tla, bc.cfg, 12)
+			runBugCheck(t, bc.tla, bc.cfg)
 		})
 	}
 }

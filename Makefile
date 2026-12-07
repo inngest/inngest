@@ -156,6 +156,12 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"QueuePipeline_Follower.cfg:QueuePipeline.tla" \
 		"QueueSemantics.cfg:QueueSemantics.tla" \
 		"QueueSemantics_ScavengeDrop.cfg:QueueSemantics.tla" \
+		"QueueSemantics_Finalize.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeCancels.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeCommitLease.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeLiveness.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeSingleton.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeReconcileRepairs.cfg:QueueSemantics.tla" \
 		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla" \
 		"QueueWorkConservation.cfg:QueueWorkConservation.tla" \
 		"QueueColdCopies.cfg:QueueColdCopies.tla" \
@@ -166,38 +172,20 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 	done
 
 .PHONY: statestore-tla-bugs
-statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with safety/liveness violations
+statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with the violation on their EXPECT line
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	@set -e; cd $(STATESTORE_SPEC_DIR); \
 	failed=0; \
 	for cfg in *_Bug*.cfg; do \
 		spec="$${cfg%%_Bug*}.tla"; \
-		set +e; \
-		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec" >/dev/null 2>&1; \
-		code=$$?; \
-		set -e; \
-		if [ "$$code" -eq 12 ] || [ "$$code" -eq 13 ]; then \
-			echo "OK (violation code=$$code): $$cfg"; \
-		else \
-			echo "FAIL (expected exit 12 or 13, got $$code): $$cfg"; \
-			failed=1; \
-		fi; \
+		$(CURDIR)/scripts/check-tla-bug.sh $(EVERYSTATE) $(TLA_WORKERS) "$$cfg" "$$spec" || failed=1; \
 	done; \
 	exit $$failed
 	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
 	failed=0; \
 	for cfg in *_Bug*.cfg; do \
 		spec="$${cfg%%_Bug*}.tla"; \
-		set +e; \
-		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -config "$$cfg" "$$spec" >/dev/null 2>&1; \
-		code=$$?; \
-		set -e; \
-		if [ "$$code" -eq 12 ] || [ "$$code" -eq 13 ]; then \
-			echo "OK (violation code=$$code): $$cfg"; \
-		else \
-			echo "FAIL (expected exit 12 or 13, got $$code): $$cfg"; \
-			failed=1; \
-		fi; \
+		$(CURDIR)/scripts/check-tla-bug.sh $(EVERYSTATE) $(TLA_WORKERS) "$$cfg" "$$spec" -deadlock || failed=1; \
 	done; \
 	exit $$failed
 
@@ -205,7 +193,7 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with s
 statestore-tla-conform: ## Run Go trace conformance tests against cluster & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform' ./pkg/statestore/cluster
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/statestore/queue
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/statestore/queue
 
 .PHONY: statestore-tla-conform-chaos
 statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
