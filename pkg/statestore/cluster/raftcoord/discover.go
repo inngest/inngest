@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -312,6 +313,7 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 	// reuses a dead server's Raft address, evict the dead entry first while
 	// never evicting the leader itself, a live server, or any server while the
 	// leader is still within its leadership grace window.
+	evictedVoter := false
 	for _, s := range cfg.Servers {
 		if string(s.Address) != raftAddr || string(s.ID) == id {
 			continue
@@ -353,12 +355,27 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 			c.progress.resetPeer(s.ID)
 		}
 		c.pruneRemovedAddrs()
+		if s.Suffrage == raft.Voter {
+			evictedVoter = true
+			slog.Warn("raftcoord: evicted dead voter on raft address reuse; auto-voter-replacer will restore quorum once a healthy non-voter catches up",
+				"node_id", c.cfg.ID,
+				"evicted_voter", oldID,
+				"joining_node", id,
+				"raft_addr", raftAddr,
+			)
+		}
 	}
 
 	if !c.isLeaderForTerm(term) {
 		return cluster.ErrNotLeader
 	}
-	return c.AddNonvoterWithAddr(ctx, id, raftAddr, appAddr)
+	if err := c.AddNonvoterWithAddr(ctx, id, raftAddr, appAddr); err != nil {
+		return err
+	}
+	if evictedVoter {
+		c.triggerAutoVoterReplace()
+	}
+	return nil
 }
 
 func (c *RaftCoordinator) discoverLoop() {
@@ -379,9 +396,24 @@ func (c *RaftCoordinator) discoverLoop() {
 }
 
 func (c *RaftCoordinator) discoverRound() bool {
-	result := c.discoverOnce()
+	result, err := c.discoverOnce()
 	c.metrics.events.Inc(evDiscovery, result, "")
-	return result == "joined" || result == "bootstrapped"
+	if result == "joined" || result == "bootstrapped" {
+		c.discoverWarn.Succeed()
+		return true
+	}
+	if err != nil && c.ctx.Err() == nil {
+		if shouldLog, consecutive, suppressed := c.discoverWarn.Fail(c.clock.MonoNow(), c.clock.Now(), err); shouldLog {
+			slog.Warn("raftcoord: discovery round failed",
+				"node_id", c.cfg.ID,
+				"result", result,
+				"err", err,
+				"consecutive_failures", consecutive,
+				"suppressed", suppressed,
+			)
+		}
+	}
+	return false
 }
 
 // discoverOnce probes all resolved seeds. If any seed reports InCluster=true,
@@ -389,9 +421,9 @@ func (c *RaftCoordinator) discoverRound() bool {
 // cluster. Otherwise, when BootstrapExpect > 0 and the first BootstrapExpect
 // unclustered nodes by sorted ID all agree on that exact set, they bootstrap
 // Raft together as voters.
-func (c *RaftCoordinator) discoverOnce() string {
+func (c *RaftCoordinator) discoverOnce() (string, error) {
 	if c.discoveryClient == nil {
-		return "waiting"
+		return "waiting", nil
 	}
 	timeout := c.cfg.DiscoveryTimeout
 	if timeout <= 0 {
@@ -410,6 +442,7 @@ func (c *RaftCoordinator) discoverOnce() string {
 	c.mu.Unlock()
 
 	seenCluster := false
+	var lastJoinErr error
 	for addr, r := range replies {
 		if !r.InCluster || r.ID == c.cfg.ID {
 			continue
@@ -424,7 +457,14 @@ func (c *RaftCoordinator) discoverOnce() string {
 		})
 		cancelJoin()
 		if err == nil && reply.OK {
-			return "joined"
+			return "joined", nil
+		}
+		if err != nil {
+			lastJoinErr = fmt.Errorf("join %s: %w", addr, err)
+		} else if reply.Error != "" {
+			lastJoinErr = fmt.Errorf("join %s: %s", addr, reply.Error)
+		} else {
+			lastJoinErr = fmt.Errorf("join %s: rejected", addr)
 		}
 	}
 	// Never fall through to bootstrap a split-brain cluster once any existing
@@ -433,11 +473,11 @@ func (c *RaftCoordinator) discoverOnce() string {
 		c.mu.Lock()
 		c.fresh = nil
 		c.mu.Unlock()
-		return "waiting"
+		return "waiting", lastJoinErr
 	}
 
 	if c.cfg.BootstrapExpect <= 0 {
-		return "waiting"
+		return "waiting", nil
 	}
 
 	byID := map[string]DiscoverReply{}
@@ -458,17 +498,17 @@ func (c *RaftCoordinator) discoverOnce() string {
 
 	n := c.cfg.BootstrapExpect
 	if len(fresh) < n || !slices.Contains(fresh[:n], c.cfg.ID) {
-		return "waiting"
+		return "waiting", nil
 	}
 	first := fresh[:n]
 	servers := make([]raft.Server, 0, n)
 	for _, id := range first {
 		r := byID[id]
 		if id != c.cfg.ID && (len(r.Fresh) < n || !slices.Equal(r.Fresh[:n], first)) {
-			return "waiting"
+			return "waiting", nil
 		}
 		if r.RaftAddr == "" {
-			return "waiting"
+			return "waiting", nil
 		}
 		servers = append(servers, raft.Server{
 			Suffrage: raft.Voter,
@@ -477,12 +517,12 @@ func (c *RaftCoordinator) discoverOnce() string {
 		})
 	}
 	if c.ctx.Err() != nil {
-		return "waiting"
+		return "waiting", nil
 	}
 	if err := c.raft.BootstrapCluster(raft.Configuration{Servers: servers}).Error(); err != nil {
-		return "bootstrap_failed"
+		return "bootstrap_failed", fmt.Errorf("bootstrap cluster: %w", err)
 	}
-	return "bootstrapped"
+	return "bootstrapped", nil
 }
 
 func (c *RaftCoordinator) askSeeds(ctx context.Context) map[string]DiscoverReply {

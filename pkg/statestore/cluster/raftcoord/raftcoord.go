@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
@@ -111,6 +113,23 @@ type Config struct {
 	// Defaults to 1 second when zero.
 	MetricsInterval time.Duration
 
+	// VoterReplaceAfter is how long a non-leader Raft voter must remain
+	// continuously dead/unresponsive (or marked Drain/Removed in the routing
+	// table) before the Raft leader automatically replaces it with a healthy,
+	// caught-up non-voting peer. Defaults to 5 minutes when zero. Set to a
+	// negative duration or set DisableAutoVoterReplace to opt out.
+	VoterReplaceAfter time.Duration
+	// VoterReplaceCheckInterval controls how often the Raft leader checks
+	// voter liveness for automatic dead-voter replacement. Defaults to 5
+	// seconds when zero.
+	VoterReplaceCheckInterval time.Duration
+	// VoterDeadAfter is how long without a heartbeat report before a non-leader
+	// Raft voter counts as dead/unresponsive. Defaults to 10 seconds when zero.
+	VoterDeadAfter time.Duration
+	// DisableAutoVoterReplace disables leader-driven automatic dead-voter
+	// replacement and 2-voter quorum recovery. False by default (enabled).
+	DisableAutoVoterReplace bool
+
 	// RaftTransport injects a custom Raft transport (e.g., InmemTransport for
 	// multi-node tests). When nil, a TCP transport is bound to RaftAddr.
 	RaftTransport raft.Transport
@@ -158,6 +177,11 @@ type RaftCoordinator struct {
 
 	discoverRoundMu     sync.Mutex
 	discoverRoundFlight *discoverFlight
+	discoverWarn        storemetrics.WarnLimiter
+
+	autoReplaceMu   sync.Mutex
+	autoReplace     autoVoterReplaceState
+	autoReplaceWake chan struct{}
 
 	onBeforeFSMApply atomic.Pointer[func(*raft.Log)]
 
@@ -188,17 +212,19 @@ func New(cfg Config) (*RaftCoordinator, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &RaftCoordinator{
-		cfg:          cfg,
-		clock:        clk,
-		applyTimeout: applyTimeout,
-		leases:       cluster.NewCoordinatorLeaseBook(cfg.LeaseTTL, cfg.MaxDrift),
-		ctx:          ctx,
-		cancel:       cancel,
-		stopCh:       make(chan struct{}),
-		table:        cluster.NewTable(),
-		addrs:        map[raft.ServerID]string{},
-		changed:      make(chan struct{}),
+		cfg:             cfg,
+		clock:           clk,
+		applyTimeout:    applyTimeout,
+		leases:          cluster.NewCoordinatorLeaseBook(cfg.LeaseTTL, cfg.MaxDrift),
+		ctx:             ctx,
+		cancel:          cancel,
+		stopCh:          make(chan struct{}),
+		autoReplaceWake: make(chan struct{}, 1),
+		table:           cluster.NewTable(),
+		addrs:           map[raft.ServerID]string{},
+		changed:         make(chan struct{}),
 	}
+	c.initAutoVoterReplace()
 	// Start the lease book in non-leader mode until Raft elects this node and
 	// finishes its leadership barrier.
 	c.leases.OnLoseLeadership()
@@ -329,6 +355,10 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	c.bgWG.Add(2)
 	go c.watchLeadership()
 	go c.metricsLoop()
+	if c.autoReplace.enabled {
+		c.bgWG.Add(1)
+		go c.voterAutoReplaceLoop()
+	}
 	if discoverMode {
 		c.bgWG.Add(1)
 		go c.discoverLoop()
@@ -449,6 +479,7 @@ func (c *RaftCoordinator) onLoseLeadership() {
 	c.leaderTerm.Store(0)
 	c.leaderSinceMono = 0
 	c.leases.OnLoseLeadership()
+	c.resetAutoVoterReplaceTracking()
 	if wasLeader {
 		c.metrics.events.Inc(evLeaderChanges, "lost", "")
 	}
@@ -470,6 +501,11 @@ func (c *RaftCoordinator) watchLeadership() {
 		case <-c.stopCh:
 			return
 		case isLeader := <-leaderCh:
+			slog.Info("raftcoord: leadership state changed",
+				"node_id", c.cfg.ID,
+				"is_leader", isLeader,
+				"term", c.raft.CurrentTerm(),
+			)
 			if isLeader {
 				c.onBecomeLeader()
 			} else {
@@ -874,6 +910,7 @@ func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaf
 		return err
 	}
 	c.notifyVoterReplaceStep("new_promoted")
+	c.syncPromotedVoterMetadata(ctx, newID)
 	return nil
 }
 

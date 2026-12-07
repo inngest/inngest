@@ -85,9 +85,10 @@ type RaftStats struct {
 	NumPeers        int               `json:"num_peers"`
 	Voters          int               `json:"voters"`
 	NonVoters       int               `json:"non_voters"`
-	Members         []Member          `json:"members,omitempty"`
-	MembersError    string            `json:"members_error,omitempty"`
-	Stats           map[string]string `json:"stats,omitempty"`
+	Members          []Member               `json:"members,omitempty"`
+	MembersError     string                 `json:"members_error,omitempty"`
+	AutoVoterReplace *AutoVoterReplaceDebug `json:"auto_voter_replace,omitempty"`
+	Stats            map[string]string      `json:"stats,omitempty"`
 }
 
 // RaftStats returns a read-only snapshot of this node's Raft state.
@@ -126,20 +127,22 @@ func (c *RaftCoordinator) RaftStats() RaftStats {
 		fsmTableVersion = tbl.Version
 	}
 
+	autoReplace := c.AutoVoterReplaceDebug()
 	st := RaftStats{
-		NodeID:          c.cfg.ID,
-		State:           state.String(),
-		Term:            r.CurrentTerm(),
-		LastLogIndex:    lastLogIndex,
-		LastLogTerm:     lastLogTerm,
-		CommitIndex:     r.CommitIndex(),
-		AppliedIndex:    r.AppliedIndex(),
-		FSMTableVersion: fsmTableVersion,
-		LeaderID:        c.LeaderID(),
-		LeaderAddr:      c.LeaderAddr(),
-		LastContactMS:   lastContactMS,
-		NumPeers:        numPeers,
-		Stats:           rawStats,
+		NodeID:           c.cfg.ID,
+		State:            state.String(),
+		Term:             r.CurrentTerm(),
+		LastLogIndex:     lastLogIndex,
+		LastLogTerm:      lastLogTerm,
+		CommitIndex:      r.CommitIndex(),
+		AppliedIndex:     r.AppliedIndex(),
+		FSMTableVersion:  fsmTableVersion,
+		LeaderID:         c.LeaderID(),
+		LeaderAddr:       c.LeaderAddr(),
+		LastContactMS:    lastContactMS,
+		NumPeers:         numPeers,
+		AutoVoterReplace: &autoReplace,
+		Stats:            rawStats,
 	}
 
 	members, err := c.Members()
