@@ -300,12 +300,12 @@ type Table struct {
 	defragAgeRewriteLSNWindow uint64
 	leaseTokenPrefix          uint64
 
-	arena      *Arena
-	l0         *l0Wheel
-	inProg     *inProgStore
-	seenRing   *seenRing
-	singletons *singletonTracker
-	scopeCtrl  *scopeControl
+	arena     *Arena
+	l0        *l0Wheel
+	inProg    *inProgStore
+	seenRing  *seenRing
+	runs      *runTracker
+	scopeCtrl *scopeControl
 	telemetry *telemetryTracker
 	ptrReg    *pointerRegistry
 
@@ -406,6 +406,10 @@ type Table struct {
 	// ScavengeDropLimit since this table opened.  it is not in the checkpoint.
 	scavengeDropped atomic.Int64
 
+	// finalizeRearms counts Step 3 occurrences (F acked while NormalJobs > 0,
+	// re-arming FinalizeOnEmpty for the next 0 transition).
+	finalizeRearms atomic.Uint64
+
 	closed atomic.Bool
 }
 
@@ -501,7 +505,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		l0:               newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:           newInProgStore(),
 		seenRing:         newSeenRing(),
-		singletons:       newSingletonTracker(),
+		runs:             newRunTracker(),
 		scopeCtrl:        newScopeControl(),
 		telemetry:        newTelemetryTracker(),
 		ptrReg:           newPointerRegistry(),
@@ -558,6 +562,19 @@ func (t *Table) ArenaMaxBytes() int64 {
 // ArenaAllocatedBytes returns the exact off-heap chunk bytes currently allocated in the arena.
 func (t *Table) ArenaAllocatedBytes() int64 {
 	return t.arena.AllocatedBytes()
+}
+
+// ReservedFinalizeBytes returns the exact off-heap arena bytes permanently
+// reserved for pending queue-generated finalize jobs F (always equal to
+// fSize * count(tracked runs with FinalizeOnEmpty && !Finalizing)).
+func (t *Table) ReservedFinalizeBytes() int64 {
+	return t.arena.FinalizeReservedBytes()
+}
+
+// FinalizeRearmCount returns the number of times a finalize job F was acked
+// while NormalJobs > 0 (Section 3.4 Step 3), re-arming F for the next 0 transition.
+func (t *Table) FinalizeRearmCount() uint64 {
+	return t.finalizeRearms.Load()
 }
 
 // LastAppliedNowMS returns the highest wall-clock timestamp (ms) observed on

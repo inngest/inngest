@@ -3,6 +3,7 @@ package queue
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"runtime"
 	"sort"
@@ -24,19 +25,44 @@ func (t *Table) ResolvePriority(ptr PointerKey) uint16 {
 // GetSingletonRunID returns the GroupID currently holding the singleton lock
 // (scopeL4, keyHash), or (zero, false) if not held.
 func (t *Table) GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool) {
-	return t.singletons.GetRunID(singletonLockKey{ScopeL4: scopeL4, KeyHash: keyHash})
+	return t.runs.GetRunID(singletonLockKey{ScopeL4: scopeL4, KeyHash: keyHash})
+}
+
+// InspectRun returns the exact WAL-tracked run membership state for groupID
+// (optionally filtered by non-zero scopeL4).
+func (t *Table) InspectRun(scopeL4, groupID [16]byte) InspectRunResp {
+	return t.runs.InspectRun(scopeL4, groupID)
 }
 
 // SingletonSnapshot returns a deterministically sorted snapshot of all active
 // singleton locks and their tracked items (for tests and parity verification).
 func (t *Table) SingletonSnapshot() []SingletonSnapshotEntry {
-	return t.singletons.Snapshot()
+	return t.runs.SingletonSnapshot()
 }
 
-// VerifySingletonInvariants verifies the singleton tracker's bijection and
-// secondary-index invariants.
+// RunTrackerSnapshot returns a deterministically sorted lossless snapshot of
+// all tracked runs (FinalizeOnEmpty, Finalizing, and singleton locks).
+func (t *Table) RunTrackerSnapshot() []RunTrackerSnapshotEntry {
+	return t.runs.Snapshot()
+}
+
+// VerifySingletonInvariants verifies the run tracker's bijection, DLL,
+// singleton, and reservedFinalizeBytes invariants.
 func (t *Table) VerifySingletonInvariants() error {
-	return t.singletons.VerifyInvariants()
+	return t.VerifyRunTrackerInvariants()
+}
+
+// VerifyRunTrackerInvariants verifies the runTracker slab/DLL/lock invariants
+// AND exact conservation of ReservedFinalizeBytes.
+func (t *Table) VerifyRunTrackerInvariants() error {
+	if err := t.runs.VerifyInvariants(); err != nil {
+		return err
+	}
+	wantBytes := int64(t.runs.UnfinalizedCount()) * finalizeArenaAllocBytes()
+	if got := t.ReservedFinalizeBytes(); got != wantBytes {
+		return fmt.Errorf("reservedFinalizeBytes=%d != want=%d (unfinalized=%d)", got, wantBytes, t.runs.UnfinalizedCount())
+	}
+	return nil
 }
 
 func storedItemFromCold(ptr PointerKey, ci *coldqueue.ColdItem) StoredItem {

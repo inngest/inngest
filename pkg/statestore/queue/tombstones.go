@@ -726,6 +726,11 @@ func (ts *tombstoneStore) IsSuperseded(itemKey ItemKey, effectiveMutLSN uint64) 
 }
 
 func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64) bool {
+	// Queue-generated finalize jobs F are immune to all cancellation tombstones
+	// (group, item, pointer, and bulk rules) even if F spills to cold.
+	if IsFinalizeItemKey(groupID, itemIDHash) {
+		return false
+	}
 	if cLSN, ok := ts.groups.Get(groupID); ok && enqueueLSN <= cLSN {
 		return true
 	}
@@ -787,26 +792,28 @@ func (ts *tombstoneStore) IsColdItemDeadUpTo(groupScope [16]byte, ptrHash coldqu
 	}
 	ts.mu.RLock()
 	dead := false
-	if cLSN, ok := ts.groups.Get(groupID); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
-		dead = true
-	}
-	if !dead {
-		if cLSN, ok := ts.items.Get([16]byte(itemKey)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+	if !IsFinalizeItemKey(groupID, itemKey) {
+		if cLSN, ok := ts.groups.Get(groupID); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
 			dead = true
 		}
-	}
-	if !dead {
-		if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
-			dead = true
-		}
-	}
-	if !dead && len(ts.rules) > 0 {
-		tsMS := coldqueue.GroupTimestampMS(groupID)
-		for i := range ts.rules {
-			r := &ts.rules[i]
-			if r.GroupScope == groupScope && r.CancelLSN <= maxTombLSN && enqueueLSN <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
+		if !dead {
+			if cLSN, ok := ts.items.Get([16]byte(itemKey)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
 				dead = true
-				break
+			}
+		}
+		if !dead {
+			if cLSN, ok := ts.pointers.Get([16]byte(ptrHash)); ok && cLSN <= maxTombLSN && enqueueLSN <= cLSN {
+				dead = true
+			}
+		}
+		if !dead && len(ts.rules) > 0 {
+			tsMS := coldqueue.GroupTimestampMS(groupID)
+			for i := range ts.rules {
+				r := &ts.rules[i]
+				if r.GroupScope == groupScope && r.CancelLSN <= maxTombLSN && enqueueLSN <= r.CancelLSN && tsMS >= r.StartMS && tsMS <= r.EndMS {
+					dead = true
+					break
+				}
 			}
 		}
 	}

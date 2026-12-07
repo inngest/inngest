@@ -89,7 +89,7 @@ type ckptSnapshot struct {
 	SeenEntries           []seenRingEntry
 	ScopePriorities       []ckptScopePriority
 	PausedScopes          []ckptPausedScope
-	Singletons            []SingletonSnapshotEntry
+	TrackedRuns           []RunTrackerSnapshotEntry
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -280,22 +280,33 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		dst = binary.LittleEndian.AppendUint64(dst, ps.Version)
 	}
 
-	// Atomic singleton locks (52 bytes/header + 112 bytes/item)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.Singletons)))
-	for _, se := range s.Singletons {
-		dst = append(dst, se.ScopeL4[:]...)
-		dst = append(dst, se.KeyHash[:]...)
-		dst = append(dst, se.GroupID[:]...)
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(se.Items)))
-		for _, it := range se.Items {
+	// Tracked runs (FinalizeOnEmpty, Finalizing, and atomic singleton locks):
+	// min 85 bytes/header: groupID(16) + scope(64) + flags(1) + [sglKey(16)] + itemCount(4) + 32 bytes/item.
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.TrackedRuns)))
+	for _, re := range s.TrackedRuns {
+		dst = append(dst, re.GroupID[:]...)
+		dst = append(dst, re.Scope.L1[:]...)
+		dst = append(dst, re.Scope.L2[:]...)
+		dst = append(dst, re.Scope.L3[:]...)
+		dst = append(dst, re.Scope.L4[:]...)
+		var flags uint8
+		if re.FinalizeOnEmpty {
+			flags |= 1 << 0
+		}
+		if re.Finalizing {
+			flags |= 1 << 1
+		}
+		if re.HasSingleton {
+			flags |= 1 << 2
+		}
+		dst = append(dst, flags)
+		if re.HasSingleton {
+			dst = append(dst, re.SingletonKey[:]...)
+		}
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(re.Items)))
+		for _, it := range re.Items {
 			dst = append(dst, it.ItemIDHash[:]...)
-			dst = append(dst, it.Scope.L1[:]...)
-			dst = append(dst, it.Scope.L2[:]...)
-			dst = append(dst, it.Scope.L3[:]...)
-			dst = append(dst, it.Scope.L4[:]...)
 			dst = append(dst, it.PointerHash[:]...)
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(it.AtMS))
-			dst = binary.LittleEndian.AppendUint64(dst, it.EnqueueLSN)
 		}
 	}
 
@@ -840,78 +851,74 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		}
 	}
 
-	// Atomic singleton locks (min 52 bytes/entry: scopeL4(16) + keyHash(16) + groupID(16) + itemCount(4))
+	// Tracked runs (min 85 bytes/entry: groupID(16) + scope(64) + flags(1) + itemCount(4), +16 if singleton, +32/item)
 	if n, ok = readU32(); !ok {
 		return nil, errBadCheckpoint
 	}
-	if uint64(n)*52 > uint64(len(p)-off) {
+	if uint64(n)*85 > uint64(len(p)-off) {
 		return nil, errBadCheckpoint
 	}
 	if n > 0 {
-		s.Singletons = make([]SingletonSnapshotEntry, n)
-		for i := range s.Singletons {
-			sl4, ok := readBytes(16)
-			if !ok {
-				return nil, errBadCheckpoint
-			}
-			copy(s.Singletons[i].ScopeL4[:], sl4)
-			kh, ok := readBytes(16)
-			if !ok {
-				return nil, errBadCheckpoint
-			}
-			copy(s.Singletons[i].KeyHash[:], kh)
+		s.TrackedRuns = make([]RunTrackerSnapshotEntry, n)
+		for i := range s.TrackedRuns {
 			gid, ok := readBytes(16)
 			if !ok {
 				return nil, errBadCheckpoint
 			}
-			copy(s.Singletons[i].GroupID[:], gid)
+			copy(s.TrackedRuns[i].GroupID[:], gid)
+			l1, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.TrackedRuns[i].Scope.L1[:], l1)
+			l2, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.TrackedRuns[i].Scope.L2[:], l2)
+			l3, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.TrackedRuns[i].Scope.L3[:], l3)
+			l4, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.TrackedRuns[i].Scope.L4[:], l4)
+			fb, ok := readBytes(1)
+			if !ok || fb[0]&^0x07 != 0 {
+				return nil, errBadCheckpoint
+			}
+			s.TrackedRuns[i].FinalizeOnEmpty = fb[0]&(1<<0) != 0
+			s.TrackedRuns[i].Finalizing = fb[0]&(1<<1) != 0
+			s.TrackedRuns[i].HasSingleton = fb[0]&(1<<2) != 0
+			if s.TrackedRuns[i].HasSingleton {
+				sk, ok := readBytes(16)
+				if !ok {
+					return nil, errBadCheckpoint
+				}
+				copy(s.TrackedRuns[i].SingletonKey[:], sk)
+			}
 			itemCnt, ok := readU32()
-			if !ok || uint64(itemCnt)*112 > uint64(len(p)-off) {
+			if !ok || uint64(itemCnt)*32 > uint64(len(p)-off) {
 				return nil, errBadCheckpoint
 			}
 			if itemCnt > 0 {
-				items := make([]SingletonSnapshotItem, itemCnt)
+				items := make([]RunTrackerSnapshotItem, itemCnt)
 				for j := range items {
 					ih, ok := readBytes(16)
 					if !ok {
 						return nil, errBadCheckpoint
 					}
 					copy(items[j].ItemIDHash[:], ih)
-					l1, ok := readBytes(16)
-					if !ok {
-						return nil, errBadCheckpoint
-					}
-					copy(items[j].Scope.L1[:], l1)
-					l2, ok := readBytes(16)
-					if !ok {
-						return nil, errBadCheckpoint
-					}
-					copy(items[j].Scope.L2[:], l2)
-					l3, ok := readBytes(16)
-					if !ok {
-						return nil, errBadCheckpoint
-					}
-					copy(items[j].Scope.L3[:], l3)
-					l4, ok := readBytes(16)
-					if !ok {
-						return nil, errBadCheckpoint
-					}
-					copy(items[j].Scope.L4[:], l4)
 					ph, ok := readBytes(16)
 					if !ok {
 						return nil, errBadCheckpoint
 					}
 					copy(items[j].PointerHash[:], ph)
-					atU, ok := readU64()
-					if !ok {
-						return nil, errBadCheckpoint
-					}
-					items[j].AtMS = int64(atU)
-					if items[j].EnqueueLSN, ok = readU64(); !ok {
-						return nil, errBadCheckpoint
-					}
 				}
-				s.Singletons[i].Items = items
+				s.TrackedRuns[i].Items = items
 			}
 		}
 	}

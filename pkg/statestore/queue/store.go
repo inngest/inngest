@@ -80,6 +80,10 @@ type EnqueueReq struct {
 	// TrackSingleton marks non-system items so follow-up steps of a
 	// lock-holding GroupID are tracked until all live items complete/cancel.
 	TrackSingleton bool
+	// FinalizeOnEmpty marks a Start job. When the lease of this job is
+	// confirmed, the queue tracks its run and atomically enqueues a finalize
+	// job F when the run has no normal jobs left.
+	FinalizeOnEmpty bool
 }
 
 // ReleaseSingletonReq atomically releases a singleton lock scoped by ScopeL4.
@@ -566,6 +570,7 @@ type QueueStore interface {
 	InspectItem(ctx context.Context, itemIDHash ItemKey) (ItemInspection, error)
 	GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool)
 	ReleaseSingleton(ctx context.Context, req ReleaseSingletonReq) ([16]byte, bool, error)
+	InspectRun(scopeL4, groupID [16]byte) InspectRunResp
 	Stats() QueueStats
 	Close() error
 }

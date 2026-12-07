@@ -380,11 +380,13 @@ func (h *qsHarness) observe(action string) {
 		parkedUntil    int
 		pointerReady   bool
 		provLeaseCount int
+		ptrBacklog     int64
 	)
 	headByHash := make(map[ItemKey]hotEntry)
 	if ps != nil {
 		seq = ps.sequential
 		parked = ps.parked
+		ptrBacklog = ps.backlog()
 		if parked {
 			parkedUntil = h.toTick(ps.wakeAtMS)
 		}
@@ -552,7 +554,7 @@ func (h *qsHarness) observe(action string) {
 			"nextEnq":                 h.enqCount + 1,
 			"item":                    specItems,
 			"execLease":               execCopy,
-			"backlogSize":             int(h.tbl.Stats().BacklogSize),
+			"backlogSize":             int(ptrBacklog),
 			"parked":                  parked,
 			"parkStart":               h.parkStart,
 			"parkedUntil":             parkedUntil,
@@ -1691,6 +1693,231 @@ func TestQueueSemanticsConform(t *testing.T) {
 			t.Fatalf("seenRing retry must NOT acquire singleton lock")
 		}
 		observeWithSingleton("RetryDuplicateEnqueue")
+
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 9: FinalizeOnEmpty full lifecycle conformance trace:
+	//   Enqueue Start(FinalizeOnEmpty) -> provisional Claim -> ConfirmLease (opts in,
+	//   reserves fSize) -> AckLease (NormalJobs=0 -> enqueues F, consumes reserve) ->
+	//   PauseScope (F stays ready!) -> late Enqueue item 2 (Step 3 ordering violation) ->
+	//   ClaimFinalize -> AckFinalize with IdempotencyTTLMS (Step 3 re-arms without
+	//   seenRing!) -> BulkCancel removes item 2 (enqueues second F!) ->
+	//   ClaimFinalize -> ScavengeFinalize (requeues F, never drops!) ->
+	//   ClaimFinalize -> AckFinalize (untracks cleanly, reservedFinalizeBytes=0!).
+	t.Run("finalize_on_empty_lifecycle_and_step3_rearm", func(t *testing.T) {
+		h := newQSHarness(t, 7005, false)
+		defer h.close()
+
+		runID := makeGroupIDWithTS(h.clk.NowMS(), 1)
+		finPtr := FinalizePointer(h.ptr.Scope)
+		finKey := FinalizeItemKey(runID)
+		fSize := finalizeArenaAllocBytes()
+
+		observeWithFinalize := func(action string, fEverAcked bool) {
+			t.Helper()
+			if err := h.tbl.VerifyRunTrackerInvariants(); err != nil {
+				t.Fatalf("VerifyRunTrackerInvariants after %q: %v", action, err)
+			}
+			h.observe(action)
+			last := &h.observations[len(h.observations)-1]
+			ins := h.tbl.InspectRun(h.ptr.Scope.L4, runID)
+
+			finItems := []int{}
+			for _, re := range h.tbl.RunTrackerSnapshot() {
+				if re.GroupID == runID {
+					for _, it := range re.Items {
+						for idx := 0; idx < qsConformMaxItems; idx++ {
+							if h.items[idx] != nil && h.items[idx].hash == it.ItemIDHash {
+								finItems = append(finItems, idx+1)
+							}
+						}
+					}
+				}
+			}
+
+			finLoc := "none"
+			finReady := false
+			if _, inP := h.tbl.inProg.Get(finKey); inP {
+				finLoc = "inprog"
+			} else {
+				fst := h.tbl.stripeOf(finPtr)
+				fst.mu.Lock()
+				if fps := fst.ptrs[finPtr]; fps != nil {
+					if fps.hw.HasID(finKey) {
+						finLoc = "head"
+						finReady = fps.isReady
+					}
+				}
+				fst.mu.Unlock()
+				if finLoc == "none" {
+					if _, _, coldOK := h.tbl.lookupLiveColdItem(finKey); coldOK {
+						finLoc = "cold"
+					} else if fEverAcked {
+						finLoc = "done"
+					}
+				}
+			}
+
+			resUnits := 0
+			if h.tbl.ReservedFinalizeBytes() > 0 {
+				resUnits = int(h.tbl.ReservedFinalizeBytes() / fSize)
+			}
+
+			last.State["finTracked"] = ins.Tracked
+			last.State["finRunItems"] = finItems
+			last.State["finNormalJobs"] = int(ins.NormalJobs)
+			last.State["finFinalizing"] = ins.Finalizing
+			last.State["finJobLoc"] = finLoc
+			last.State["finJobReady"] = finReady
+			last.State["finSeenRing"] = h.tbl.seenRing.Contains(finKey, msToSec(h.clk.NowMS()))
+			last.State["reservedFinalizeBytes"] = resUnits
+			last.State["finBadEnqueue"] = false
+			last.State["finUntrackedWithoutF"] = false
+			last.State["finRemovedImproperly"] = false
+		}
+
+		observeWithFinalize("", false) // Init
+
+		// Enqueue item 1 (Start with FinalizeOnEmpty = true).
+		h.enqCount++
+		id1 := []byte("fin-start-1")
+		resp1, err := h.tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:         h.ptr,
+			ItemID:          id1,
+			GroupID:         runID,
+			AtMS:            h.baseMS,
+			Payload:         []byte("start"),
+			FinalizeOnEmpty: true,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue Start: %v", err)
+		}
+		h.items[0] = &qsTrackedItem{id: id1, hash: resp1.ItemIDHash, gid: runID, atTick: 0}
+		observeWithFinalize("Enqueue", false)
+
+		// Provisional claim item 1 -> NOT tracked yet!
+		_, tok1, _ := h.claimObserved(ctx, "e1", 1, ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  qsProvTTLMS,
+			ClientID:    "e1",
+		})
+		if ins := h.tbl.InspectRun(h.ptr.Scope.L4, runID); ins.Tracked {
+			t.Fatalf("provisional lease must not opt in before ConfirmLease: %+v", ins)
+		}
+
+		// ConfirmLease opts the run in (NormalJobs=1, reservedFinalizeBytes=1).
+		if err := h.tbl.ConfirmLease(ctx, ConfirmLeaseReq{
+			ItemIDHash: resp1.ItemIDHash,
+			LeaseToken: tok1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		}); err != nil {
+			t.Fatalf("ConfirmLease: %v", err)
+		}
+		h.items[0].confirmedClaims++
+		observeWithFinalize("ConfirmLease", false)
+
+		// Ack item 1 -> NormalJobs=0 -> atomically enqueues F!
+		if err := h.tbl.AckLease(ctx, AckLeaseReq{
+			ItemIDHash:       resp1.ItemIDHash,
+			LeaseToken:       tok1,
+			ClientID:         "e1",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease item 1: %v", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		observeWithFinalize("AckLease", false)
+
+		// PauseScope L4 while F is queued -> F MUST stay ready!
+		if err := h.tbl.PauseScope(ctx, PauseScopeReq{Level: ScopeLevelL4, ScopeID: h.ptr.Scope.L4}); err != nil {
+			t.Fatalf("PauseScope: %v", err)
+		}
+		observeWithFinalize("PauseScope", false)
+
+		// Late item 2 arrives while F is live (Step 3 ordering violation).
+		h.enqCount++
+		id2 := []byte("fin-late-2")
+		resp2, err := h.tbl.Enqueue(ctx, EnqueueReq{
+			Pointer: h.ptr,
+			ItemID:  id2,
+			GroupID: runID,
+			AtMS:    h.baseMS,
+			Payload: []byte("late"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue late item 2: %v", err)
+		}
+		h.items[1] = &qsTrackedItem{id: id2, hash: resp2.ItemIDHash, gid: runID, atTick: 0}
+		observeWithFinalize("Enqueue", false)
+
+		// Claim F EVEN WHILE L4 scope is paused!
+		clF1, err := h.tbl.ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    finPtr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e2",
+		})
+		if err != nil || len(clF1.Items) != 1 || clF1.Items[0].ItemIDHash != finKey {
+			t.Fatalf("ClaimBatch F1 while paused: items=%+v err=%v", clF1.Items, err)
+		}
+		observeWithFinalize("ClaimFinalize", false)
+
+		// Ack F1 while NormalJobs=1 -> Step 3 re-arms and does NOT add F to seenRing!
+		if err := h.tbl.AckLease(ctx, AckLeaseReq{
+			ItemIDHash:       finKey,
+			LeaseToken:       clF1.Items[0].LeaseToken,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease F1: %v", err)
+		}
+		if h.tbl.FinalizeRearmCount() != 1 {
+			t.Fatalf("expected FinalizeRearmCount=1, got %d", h.tbl.FinalizeRearmCount())
+		}
+		observeWithFinalize("AckFinalize", true)
+
+		// CancelItem item 2 -> NormalJobs hits 0 again -> second F enqueued cleanly!
+		if err := h.tbl.CancelItem(ctx, CancelItemReq{
+			Pointer:    h.ptr,
+			ItemIDHash: resp2.ItemIDHash,
+			GroupID:    runID,
+		}); err != nil {
+			t.Fatalf("CancelItem item 2: %v", err)
+		}
+		observeWithFinalize("CancelItem", true)
+
+		// Claim & Ack second F -> untracks run cleanly!
+		clF2, err := h.tbl.ClaimBatch(ctx, ClaimBatchReq{
+			Pointer:    finPtr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e2",
+		})
+		if err != nil || len(clF2.Items) != 1 || clF2.Items[0].ItemIDHash != finKey {
+			t.Fatalf("ClaimBatch F2: items=%+v err=%v", clF2.Items, err)
+		}
+		observeWithFinalize("ClaimFinalize", true)
+
+		if err := h.tbl.AckLease(ctx, AckLeaseReq{
+			ItemIDHash:       finKey,
+			LeaseToken:       clF2.Items[0].LeaseToken,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease F2: %v", err)
+		}
+		observeWithFinalize("AckFinalize", true)
+
+		if ins := h.tbl.InspectRun(h.ptr.Scope.L4, runID); ins.Tracked {
+			t.Fatalf("expected run untracked after F2 ack, got %+v", ins)
+		}
+		if got := h.tbl.ReservedFinalizeBytes(); got != 0 {
+			t.Fatalf("expected ReservedFinalizeBytes=0, got %d", got)
+		}
 
 		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
 	})

@@ -360,9 +360,52 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	return nil
 }
 
-func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcome) {
+func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
+	var cur InProgEntry
+	var hasCur bool
+	var curMatched bool
+	t.inProg.WithEntry(m.ItemIDHash, func(e InProgEntry) {
+		cur = e
+		hasCur = true
+		curMatched = e.LeaseToken == m.LeaseToken
+	})
+	if !hasCur || !curMatched {
+		if out != nil {
+			if !hasCur && t.tombstones.HasAny() {
+				if _, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash); itemCanceled {
+					out.err = ErrCanceled
+					return nil
+				}
+			}
+			out.err = ErrInvalidLease
+		}
+		return nil
+	}
+
+	// If confirming a FinalizeOnEmpty Start job whose run is not yet opted in,
+	// reserve F's arena bytes BEFORE mutating inProg or runTracker so ErrArenaFull
+	// aborts cleanly and keeps the lease provisional.
+	needFinalizeOptIn := m.Confirm &&
+		(cur.Flags&ItemFlagFinalizeOnEmpty != 0) &&
+		(cur.Flags&ItemFlagFinalize == 0) &&
+		!t.runs.HasFinalizeOnEmpty(cur.GroupID)
+	fSize := finalizeArenaAllocBytes()
+	if needFinalizeOptIn {
+		if !t.arena.TryReserveFinalizeBytes(fSize) {
+			if out != nil {
+				out.err = ErrArenaFull
+			}
+			return ErrArenaFull
+		}
+	}
+
 	found, matched, ptr, wasProvisional, stillProvisional := t.inProg.Extend(m.ItemIDHash, m.LeaseToken, m.LeaseExpiresAt, m.Confirm, lsn)
 	if found && matched {
+		if needFinalizeOptIn {
+			if !t.runs.OnConfirmFinalizeOnEmpty(cur.GroupID, cur.Pointer.Scope, cur.Pointer.PointerHash(), cur.ItemIDHash) {
+				t.arena.AddFinalizeReserved(-fSize)
+			}
+		}
 		t.trackerMu.Lock()
 		t.tracker.UpdateItem(m.ItemIDHash, func(ref *JobRef) {
 			if lsn > ref.LastMutLSN {
@@ -387,21 +430,25 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 			st.mu.Unlock()
 			t.emitEvents(events)
 		}
-		return
+		return nil
+	}
+	if needFinalizeOptIn {
+		t.arena.AddFinalizeReserved(-fSize)
 	}
 	if out == nil {
-		return
+		return nil
 	}
 	if !found && t.tombstones.HasAny() {
 		if _, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash); itemCanceled {
 			out.err = ErrCanceled
-			return
+			return nil
 		}
 	}
 	out.err = ErrInvalidLease
+	return nil
 }
 
-func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool, deferSingletonRemove bool) (bool, PointerKey) {
+func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, deferRunRemove bool) (bool, PointerKey) {
 	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
 	if !ok {
 		return false, PointerKey{}
@@ -424,14 +471,29 @@ func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool, deferSingleton
 	t.tracker.RemoveItem(m.ItemIDHash)
 	t.trackerMu.Unlock()
 
-	if !deferSingletonRemove {
-		t.singletons.OnItemRemoved(m.ItemIDHash)
+	isFinalize := removed.Flags&ItemFlagFinalize != 0
+	var toFinalize []FinalizeSpec
+	if !deferRunRemove {
+		if isFinalize {
+			if t.runs.OnFinalizeAcked(removed.GroupID) {
+				t.finalizeRearms.Add(1)
+				t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+			}
+		} else {
+			toFinalize = t.runs.OnItemRemoved(m.ItemIDHash)
+		}
 	}
 
 	// Record post-ack idempotency atomically while QueueStripe is locked so there
 	// is zero window between lease removal and seenRing visibility.
-	if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
-		t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+	// Finalize jobs F are NEVER added to seenRing (plan 3.4) so a Step-3 second
+	// F with the same FinalizeID is never rejected as an idempotent duplicate.
+	if !isFinalize {
+		if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
+			t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+		} else {
+			t.seenRing.Prune(msToSec(m.NowMS))
+		}
 	} else {
 		t.seenRing.Prune(msToSec(m.NowMS))
 	}
@@ -460,6 +522,9 @@ func (t *Table) applyAckLeaseLocked(m *Mutation, deferPrune bool, deferSingleton
 		t.cold.SetPointerParked(t.vshard, ptr.PointerHash(), false)
 	}
 	t.emitEvents(events)
+	if len(toFinalize) > 0 {
+		t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
+	}
 	return true, ptr
 }
 
@@ -498,7 +563,7 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 			return nil
 		}
 	}
-	if m.ConfirmedScavenge && cur.ScavengeCount+1 >= ScavengeDropLimit {
+	if m.ConfirmedScavenge && cur.ScavengeCount+1 >= ScavengeDropLimit && cur.Flags&ItemFlagFinalize == 0 {
 		drop := Mutation{
 			Op:               OpAckLease,
 			ItemIDHash:       m.ItemIDHash,
@@ -507,7 +572,7 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 			IsScavenge:       true,
 			IdempotencyTTLMS: MaxSeenRingTTLMS,
 		}
-		if acked, _ := t.applyAckLeaseLocked(&drop, false, false); acked {
+		if acked, _ := t.applyAckLeaseLocked(lsn, &drop, false, false); acked {
 			t.scavengeDropped.Add(1)
 			if out != nil {
 				out.scavenged++
@@ -593,8 +658,9 @@ func (t *Table) reinsertFromInProgLocked(
 
 	// Guard: if the item (or its target NewPointer when moving pointers) was
 	// canceled while in-flight, NEVER re-enqueue or resurrect it!
+	// Finalize jobs F are immune to all cancellations.
 	canceled := false
-	if t.tombstones.HasAny() {
+	if removed.Flags&ItemFlagFinalize == 0 && t.tombstones.HasAny() {
 		canceled = t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
 		if !canceled && movePtr {
 			canceled = t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
@@ -611,7 +677,7 @@ func (t *Table) reinsertFromInProgLocked(
 		}
 	}
 	if canceled {
-		t.singletons.OnItemRemoved(removed.ItemIDHash)
+		toFinalize := t.runs.OnItemRemoved(removed.ItemIDHash)
 		_ = t.arena.Free(removed.ArenaHandle)
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 			t.updatePointerReadinessLocked(psOld, &events)
@@ -619,6 +685,9 @@ func (t *Table) reinsertFromInProgLocked(
 		}
 		stOld.mu.Unlock()
 		t.emitEvents(events)
+		if len(toFinalize) > 0 {
+			t.enqueueFinalizeSpecsLocked(lsn, nowMS, toFinalize)
+		}
 		return false, true, nil
 	}
 
@@ -695,7 +764,7 @@ func (t *Table) reinsertFromInProgLocked(
 	}
 	itemFlags := removed.Flags
 	if hasFlags {
-		itemFlags = flags
+		itemFlags = flags | (removed.Flags & ItemFlagFinalize)
 	}
 
 	attempt := removed.Attempt
@@ -767,10 +836,10 @@ func (t *Table) reinsertFromInProgLocked(
 		})
 		t.trackerMu.Unlock()
 	}
-	// Requeue/unclaim is a move, NOT a removal: preserve singleton membership
-	// and update pointer/timestamp metadata if the item moved.
-	if movePtr || atMS != removed.AtMS {
-		t.singletons.OnItemMoved(entry.ItemIDHash, targetPtr.Scope, targetPtr.PointerHash(), atMS)
+	// Requeue/unclaim is a move, NOT a removal: preserve run membership and
+	// relink PtrIdx DLL in O(1) if the item moved to another pointer.
+	if movePtr {
+		t.runs.OnItemMoved(entry.ItemIDHash, targetPtr.PointerHash())
 	}
 	newDepth := ps.backlog()
 	t.updatePointerReadinessLocked(ps, &events)

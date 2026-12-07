@@ -138,10 +138,11 @@ type Arena struct {
 	jumbos    []arenaJumbo
 	freeJumbo []int
 
-	allocChunks   atomic.Int64
-	allocBytes    atomic.Int64
-	reservedBytes atomic.Int64
-	mappedBytes   atomic.Int64
+	allocChunks      atomic.Int64
+	allocBytes       atomic.Int64
+	reservedBytes    atomic.Int64
+	finalizeReserved atomic.Int64
+	mappedBytes      atomic.Int64
 }
 
 // NewArena constructs an off-heap Arena. If maxBytes <= 0, no hard upper bound
@@ -183,6 +184,50 @@ func (a *Arena) ReservedBytes() int64 {
 	return a.reservedBytes.Load()
 }
 
+// FinalizeReservedBytes returns the off-heap capacity bytes permanently
+// reserved for pending queue-generated finalize jobs F (one chunk per tracked
+// FinalizeOnEmpty run that is not yet Finalizing).
+func (a *Arena) FinalizeReservedBytes() int64 {
+	return a.finalizeReserved.Load()
+}
+
+// TryReserveFinalizeBytes atomically reserves delta bytes for a newly tracked
+// FinalizeOnEmpty run if allocBytes + finalizeReserved + delta <= maxBytes
+// (when maxBytes > 0). Returns false without mutating state if full.
+func (a *Arena) TryReserveFinalizeBytes(delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return false
+	}
+	if a.maxBytes > 0 && a.allocBytes.Load()+a.finalizeReserved.Load()+delta > a.maxBytes {
+		return false
+	}
+	a.finalizeReserved.Add(delta)
+	return true
+}
+
+// AddFinalizeReserved adjusts finalizeReserved by delta unconditionally (used
+// for Step 3 re-arm right after freeing F's chunk, or rollback on aborted apply).
+func (a *Arena) AddFinalizeReserved(delta int64) {
+	if delta == 0 {
+		return
+	}
+	a.mu.Lock()
+	a.finalizeReserved.Add(delta)
+	a.mu.Unlock()
+}
+
+// SetFinalizeReserved sets finalizeReserved directly (used by Restore/Clear).
+func (a *Arena) SetFinalizeReserved(n int64) {
+	a.mu.Lock()
+	a.finalizeReserved.Store(n)
+	a.mu.Unlock()
+}
+
 // ReserveBytes atomically pre-reserves needed bytes against maxBytes so
 // concurrent primary writers cannot both pass preflight and cause head-of-line
 // ErrArenaFull stalls during commit drain.
@@ -195,7 +240,7 @@ func (a *Arena) ReserveBytes(needed int64) (int64, bool) {
 	if a.closed {
 		return 0, false
 	}
-	if a.allocBytes.Load()+a.reservedBytes.Load()+needed > a.maxBytes {
+	if a.allocBytes.Load()+a.reservedBytes.Load()+a.finalizeReserved.Load()+needed > a.maxBytes {
 		return 0, false
 	}
 	a.reservedBytes.Add(needed)
@@ -255,13 +300,19 @@ func (a *Arena) alloc(size int, respectReserved bool) (ArenaHandle, []byte, erro
 }
 
 func (a *Arena) allocClassLocked(class, size int, respectReserved bool) (ArenaHandle, []byte, error) {
+	return a.allocClassWithLimitLocked(class, size, respectReserved, false)
+}
+
+func (a *Arena) allocClassWithLimitLocked(class, size int, respectReserved bool, consumeFinalizeReserve bool) (ArenaHandle, []byte, error) {
 	chunkSize := arenaClassSizes[class]
-	used := a.allocBytes.Load()
-	if respectReserved {
-		used += a.reservedBytes.Load()
-	}
-	if a.maxBytes > 0 && used+int64(chunkSize) > a.maxBytes {
-		return InvalidArenaHandle, nil, errArenaOutOfMemory
+	if !consumeFinalizeReserve {
+		used := a.allocBytes.Load() + a.finalizeReserved.Load()
+		if respectReserved {
+			used += a.reservedBytes.Load()
+		}
+		if a.maxBytes > 0 && used+int64(chunkSize) > a.maxBytes {
+			return InvalidArenaHandle, nil, errArenaOutOfMemory
+		}
 	}
 
 	var slabIdx int
@@ -326,13 +377,16 @@ func (a *Arena) allocClassLocked(class, size int, respectReserved bool) (ArenaHa
 
 	a.allocChunks.Add(1)
 	a.allocBytes.Add(int64(chunkSize))
+	if consumeFinalizeReserve {
+		a.finalizeReserved.Add(-int64(chunkSize))
+	}
 	return encodeArenaHandle(class, uint32(slabIdx), chunkIdx, nextTag), buf, nil
 }
 
 func (a *Arena) allocJumboLocked(size int, respectReserved bool) (ArenaHandle, []byte, error) {
 	// Round up to 4 KiB page boundary.
 	mapped := (size + 4095) &^ 4095
-	used := a.allocBytes.Load()
+	used := a.allocBytes.Load() + a.finalizeReserved.Load()
 	if respectReserved {
 		used += a.reservedBytes.Load()
 	}
@@ -632,7 +686,7 @@ func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, const
 	// yields enough headroom and pre-allocate any backing mmap BEFORE freeing
 	// oldHandle so failure leaves oldHandle 100% intact.
 	newChunkBytes := arenaChunkBytes(allocSize)
-	if a.maxBytes > 0 && a.allocBytes.Load()-oldChunkBytes+newChunkBytes > a.maxBytes {
+	if a.maxBytes > 0 && a.allocBytes.Load()+a.finalizeReserved.Load()-oldChunkBytes+newChunkBytes > a.maxBytes {
 		return InvalidArenaHandle, 0, errArenaOutOfMemory
 	}
 
@@ -695,6 +749,29 @@ func (a *Arena) AllocPackedItem(itemID, constraintKeys, payload []byte) (ArenaHa
 // capacity reserved by staged Enqueue/CommitLease/Requeue writes.
 func (a *Arena) AllocPackedItemRespectingReserved(itemID, constraintKeys, payload []byte) (ArenaHandle, uint32, error) {
 	return a.allocPackedItem(itemID, constraintKeys, payload, true)
+}
+
+// AllocPackedFinalizeItem atomically consumes one pre-reserved finalize chunk
+// from finalizeReserved and packs a payload-free finalize job F into the arena.
+// Because its bytes were reserved on FinalizeOnEmpty opt-in (or Step 3 re-arm),
+// this bypasses the normal maxBytes headroom check.
+func (a *Arena) AllocPackedFinalizeItem(itemID []byte) (ArenaHandle, uint32, error) {
+	total := packedItemHeaderLen + len(itemID)
+	class := arenaClassForSize(total)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return InvalidArenaHandle, 0, errArenaClosed
+	}
+	h, dst, err := a.allocClassWithLimitLocked(class, total, false, true)
+	if err != nil {
+		return InvalidArenaHandle, 0, err
+	}
+	binary.LittleEndian.PutUint16(dst[0:2], uint16(len(itemID)))
+	binary.LittleEndian.PutUint32(dst[2:6], 0)
+	binary.LittleEndian.PutUint32(dst[6:10], 0)
+	copy(dst[packedItemHeaderLen:], itemID)
+	return h, uint32(total), nil
 }
 
 func (a *Arena) allocPackedItem(itemID, constraintKeys, payload []byte, respectReserved bool) (ArenaHandle, uint32, error) {

@@ -168,7 +168,16 @@ CONSTANTS
   BugScavengeBurnsAttempt,                    \* ApplyScavenge increments attempt for a confirmed lease expiry
   BugScavengeIgnoresDropLimit,                \* ApplyScavenge requeues an item at ScavengeDropLimit
   BugSingletonSkipRemove,                     \* AckLease skips removing item from singletonRunItems
-  BugSingletonAcquireBeforeSeenRing           \* RetryDuplicateEnqueue acquires singleton lock before checking seenRing
+  BugSingletonAcquireBeforeSeenRing,          \* RetryDuplicateEnqueue acquires singleton lock before checking seenRing
+  BugFinalizeSkipRemovalOnBulkCancel,         \* BulkCancel skips removing tracked items from runTracker
+  BugFinalizeCountRequeueAsRemoval,           \* Requeue/Unclaim erroneously counts as removal from runTracker
+  BugFinalizeLoopOnOwnRemoval,                \* Acking F at NormalJobs = 0 enqueues another F instead of untracking
+  BugFinalizeUntrackWithoutJob,               \* Reaching NormalJobs = 0 untracks run without enqueuing F
+  BugFinalizeCommitLeaseRemoveBeforeAdd,      \* CommitLease removes acked item before adding successor, hitting 0
+  BugFinalizeCancelledByGroup,                \* CancelGroup/BulkCancel removes live F
+  BugFinalizeSeenRingCollision,               \* Acking F adds FinalizeID to seenRing, rejecting second F on Step 3
+  BugFinalizePausedByScope,                   \* Finalize bucket obeys PauseScope instead of bypassing pause
+  BugFinalizeArenaNoReserve                   \* FinalizeOnEmpty opt-in does not reserve arena bytes for F
 
 VARIABLES
   sequential,
@@ -204,7 +213,18 @@ VARIABLES
   staleClaimSnapVer,
   singletonLock,
   singletonRunKey,
-  singletonRunItems
+  singletonRunItems,
+  finTracked,
+  finRunItems,
+  finNormalJobs,
+  finFinalizing,
+  finJobLoc,
+  finJobReady,
+  finSeenRing,
+  reservedFinalizeBytes,
+  finBadEnqueue,
+  finUntrackedWithoutF,
+  finRemovedImproperly
 
 vars == <<sequential, now, nextToken, nextEnq, item, execLease, backlogSize,
           parked, parkStart, parkedUntil, pointerReady, pendingScavenge,
@@ -214,7 +234,10 @@ vars == <<sequential, now, nextToken, nextEnq, item, execLease, backlogSize,
           dupEnqSucceeded, provLeaseCount, claimSpinCount,
           activePointerListed, hubHasPtr, hubWaiting, hubVer,
           staleClaimPending, staleClaimSnapVer,
-          singletonLock, singletonRunKey, singletonRunItems>>
+          singletonLock, singletonRunKey, singletonRunItems,
+          finTracked, finRunItems, finNormalJobs, finFinalizing,
+          finJobLoc, finJobReady, finSeenRing, reservedFinalizeBytes,
+          finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
 
 Items == 1..MaxItems
 SingletonKeys == {"k1"}
@@ -357,6 +380,76 @@ SingletonRemove(S) ==
 SingletonUnchanged ==
   UNCHANGED <<singletonLock, singletonRunKey, singletonRunItems>>
 
+FinUnchanged ==
+  UNCHANGED <<finTracked, finRunItems, finNormalJobs, finFinalizing,
+              finJobLoc, finJobReady, finSeenRing, reservedFinalizeBytes,
+              finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+
+FinReadyFor(loc, isPaused) ==
+  loc = "head" /\ (~isPaused \/ ~BugFinalizePausedByScope)
+
+\* FinApplyRemoval applies removal of normal item set S from runTracker.
+\* When NormalJobs reaches 0 on a tracked FinalizeOnEmpty run that is not
+\* already Finalizing, atomically enqueues F and consumes reservedFinalizeBytes.
+FinApplyRemoval(S, isPaused, cancelF) ==
+  IF ~finTracked THEN
+    FinUnchanged
+  ELSE
+    LET removed   == finRunItems \cap S
+        nextItems == finRunItems \ S
+        nextJobs  == finNormalJobs - Cardinality(removed)
+        hitZero   == (removed # {}) /\ (nextJobs = 0)
+        fLive     == finJobLoc \in {"head", "cold", "inprog"}
+    IN
+    IF cancelF /\ fLive /\ BugFinalizeCancelledByGroup THEN
+      /\ finRunItems' = nextItems
+      /\ finNormalJobs' = nextJobs
+      /\ finJobLoc' = "canceled"
+      /\ finJobReady' = FALSE
+      /\ finRemovedImproperly' = TRUE
+      /\ UNCHANGED <<finTracked, finFinalizing, finSeenRing,
+                     reservedFinalizeBytes, finBadEnqueue, finUntrackedWithoutF>>
+    ELSE IF hitZero /\ ~finFinalizing THEN
+      IF BugFinalizeUntrackWithoutJob THEN
+        /\ finTracked' = FALSE
+        /\ finRunItems' = {}
+        /\ finNormalJobs' = 0
+        /\ finFinalizing' = FALSE
+        /\ finJobLoc' = "none"
+        /\ finJobReady' = FALSE
+        /\ reservedFinalizeBytes' = 0
+        /\ finUntrackedWithoutF' = TRUE
+        /\ UNCHANGED <<finSeenRing, finBadEnqueue, finRemovedImproperly>>
+      ELSE IF finSeenRing THEN
+        \* Second F rejected as idempotent duplicate by seenRing (BugFinalizeSeenRingCollision).
+        /\ finRunItems' = {}
+        /\ finNormalJobs' = 0
+        /\ finUntrackedWithoutF' = TRUE
+        /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+                       finSeenRing, reservedFinalizeBytes, finBadEnqueue, finRemovedImproperly>>
+      ELSE IF reservedFinalizeBytes = 0 THEN
+        \* Enqueue of F fails with ErrArenaFull because bytes were not reserved.
+        /\ finRunItems' = {}
+        /\ finNormalJobs' = 0
+        /\ finUntrackedWithoutF' = TRUE
+        /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+                       finSeenRing, reservedFinalizeBytes, finBadEnqueue, finRemovedImproperly>>
+      ELSE
+        /\ finTracked' = TRUE
+        /\ finRunItems' = {}
+        /\ finNormalJobs' = 0
+        /\ finFinalizing' = TRUE
+        /\ finJobLoc' = "head"
+        /\ finJobReady' = FinReadyFor("head", isPaused)
+        /\ reservedFinalizeBytes' = 0
+        /\ UNCHANGED <<finSeenRing, finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+    ELSE
+      /\ finRunItems' = nextItems
+      /\ finNormalJobs' = nextJobs
+      /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+                     finSeenRing, reservedFinalizeBytes, finBadEnqueue,
+                     finUntrackedWithoutF, finRemovedImproperly>>
+
 Init ==
   /\ sequential \in {TRUE, FALSE}
   /\ now = 0
@@ -392,6 +485,17 @@ Init ==
   /\ singletonLock = [k \in SingletonKeys |-> "none"]
   /\ singletonRunKey = [r \in SingletonRuns |-> "none"]
   /\ singletonRunItems = [r \in SingletonRuns |-> {}]
+  /\ finTracked = FALSE
+  /\ finRunItems = {}
+  /\ finNormalJobs = 0
+  /\ finFinalizing = FALSE
+  /\ finJobLoc = "none"
+  /\ finJobReady = FALSE
+  /\ finSeenRing = FALSE
+  /\ reservedFinalizeBytes = 0
+  /\ finBadEnqueue = FALSE
+  /\ finUntrackedWithoutF = FALSE
+  /\ finRemovedImproperly = FALSE
 
 -----------------------------------------------------------------------------
 \* enqueue and hot/cold tier movement.
@@ -450,6 +554,14 @@ Enqueue ==
                   /\ singletonRunItems' = [singletonRunItems EXCEPT ![holder] = singletonRunItems[holder] \cup {i}]
               ELSE
                 SingletonUnchanged
+           /\ IF finTracked THEN
+                /\ finRunItems' = finRunItems \cup {i}
+                /\ finNormalJobs' = finNormalJobs + 1
+                /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+                               finSeenRing, reservedFinalizeBytes, finBadEnqueue,
+                               finUntrackedWithoutF, finRemovedImproperly>>
+              ELSE
+                FinUnchanged
            /\ UNCHANGED <<sequential, now, nextToken, execLease, parked,
                           parkStart, parkedUntil, pendingScavenge, pendingClaim,
                           pendingUnpark, staleMutationOccurred,
@@ -486,6 +598,7 @@ SpillHeadToCold ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* RefillColdToHead pops the earliest item from coldFIFO into headWindow, or
 \* discards a dead (canceled/deleted) cold item and performs the single-
@@ -521,6 +634,7 @@ RefillColdToHead ==
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 -----------------------------------------------------------------------------
 \* claim (stage vs apply), confirm, extend, ack, unclaim+park, and park pointer.
@@ -559,6 +673,7 @@ ObserveClaim ==
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* ApplyClaim re-checks ~parked, ~scopePaused, sequential InProgSet = {}, head
 \* eligibility, and ordering at apply time.  if a concurrent ParkPointer /
@@ -625,8 +740,11 @@ ApplyClaim ==
                  seenRing, durableSeen, dupEnqSucceeded,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* ConfirmLease promotes a provisional lease to a confirmed lease with LeaseTTL.
+\* For Start item (i = 1) when no successor exists yet (nextEnq = 2) and not
+\* tombstoned, may opt the run into FinalizeOnEmpty tracking (3.1).
 ConfirmLease ==
   /\ ~staleClaimPending
   /\ \E e \in Executors :
@@ -634,15 +752,31 @@ ConfirmLease ==
        /\ ~execLease[e].paused
        /\ LET i   == execLease[e].item
               tok == execLease[e].token
+              canOptIn == ~finTracked /\ i = 1 /\ nextEnq = 2 /\ ~item[i].tombstoned
+                          /\ ~pendingClaim.active /\ ~pendingScavenge.active /\ ~pendingUnpark
+              optChoices == IF canOptIn THEN {FALSE, TRUE} ELSE {FALSE}
           IN
           /\ item[i].loc = "inprog"
           /\ item[i].provisional
           /\ item[i].token = tok
-          /\ item' = [item EXCEPT
-                        ![i].provisional     = FALSE,
-                        ![i].expiresAt       = now + LeaseTTL,
-                        ![i].confirmedClaims = item[i].confirmedClaims + 1]
-          /\ provLeaseCount' = provLeaseCount - 1
+          /\ \E optIn \in optChoices :
+               /\ item' = [item EXCEPT
+                             ![i].provisional     = FALSE,
+                             ![i].expiresAt       = now + LeaseTTL,
+                             ![i].confirmedClaims = item[i].confirmedClaims + 1]
+               /\ provLeaseCount' = provLeaseCount - 1
+               /\ IF optIn THEN
+                    /\ finTracked' = TRUE
+                    /\ finRunItems' = {i}
+                    /\ finNormalJobs' = 1
+                    /\ finFinalizing' = FALSE
+                    /\ finJobLoc' = "none"
+                    /\ finJobReady' = FALSE
+                    /\ finSeenRing' = FALSE
+                    /\ reservedFinalizeBytes' = IF BugFinalizeArenaNoReserve THEN 0 ELSE 1
+                    /\ UNCHANGED <<finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+                  ELSE
+                    FinUnchanged
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, backlogSize,
                  parked, parkStart, parkedUntil, pointerReady,
                  pendingScavenge, pendingClaim, pendingUnpark,
@@ -680,6 +814,7 @@ ExtendLease ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* AckLease completes an in-progress item if the leaseToken matches (Option A),
 \* records it in durable seenRing, unparks the pointer, and re-activates
@@ -722,6 +857,7 @@ AckLease ==
              /\ IF BugSingletonSkipRemove
                 THEN SingletonUnchanged
                 ELSE SingletonRemove({i})
+             /\ FinApplyRemoval({i}, scopePaused, FALSE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, backlogSize,
                  pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
@@ -778,6 +914,9 @@ UnclaimAndPark ==
                \* Requeue is a move (preserves singleton membership); drop of
                \* canceled item removes it from singletonRunItems.
                /\ IF requeue THEN SingletonUnchanged ELSE SingletonRemove({i})
+               /\ IF requeue /\ ~BugFinalizeCountRequeueAsRemoval
+                  THEN FinUnchanged
+                  ELSE FinApplyRemoval({i}, scopePaused, FALSE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
@@ -814,6 +953,7 @@ ParkPointer ==
                  provLeaseCount, claimSpinCount, hubVer,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 -----------------------------------------------------------------------------
 \* executor crash / GC pause, zombie stale-token attempts, and lease scavenge
@@ -834,6 +974,7 @@ ExecutorDieOrPause ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* zombie executor wakes up with a stale token and tries to Ack.
 \* normally rejected; BugStaleTokenAck erroneously accepts it.
@@ -870,10 +1011,12 @@ StaleZombieAck ==
                /\ durableSeen' = durableSeen \cup {i}
                /\ provLeaseCount' = IF wasProv THEN provLeaseCount - 1 ELSE provLeaseCount
                /\ SingletonRemove({i})
+               /\ FinApplyRemoval({i}, scopePaused, FALSE)
              ELSE
                \* stale token properly rejected; no state change to item.
                /\ execLease' = [execLease EXCEPT ![e] = IdleExec]
                /\ SingletonUnchanged
+               /\ FinUnchanged
                /\ UNCHANGED <<item, backlogSize, pointerReady,
                               activePointerListed, hubHasPtr, hubWaiting, hubVer,
                               staleMutationOccurred, seenRing, durableSeen,
@@ -904,6 +1047,7 @@ StaleZombieExtend ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* zombie executor wakes up with a stale token and tries to Unclaim -> rejected.
 StaleZombieUnclaim ==
@@ -925,6 +1069,7 @@ StaleZombieUnclaim ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* ObserveScavenge observes an expired lease (now >= expiresAt) and stages a
 \* pending scavenge (item, token) without immediately removing the lease.
@@ -947,6 +1092,7 @@ ObserveScavenge ==
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* ApplyScavenge re-checks now >= item[i].expiresAt /\ item[i].token = tok at
 \* apply time.  if ExtendLease or ConfirmLease committed first and raised
@@ -1021,9 +1167,13 @@ ApplyScavenge ==
        \* Scavenge requeue is a move (preserves singleton membership);
        \* ScavengeDrop (at ScavengeDropLimit) or canceled drop removes it.
        /\ IF requeue THEN SingletonUnchanged ELSE SingletonRemove({i})
+       /\ IF requeue /\ ~BugFinalizeCountRequeueAsRemoval
+          THEN FinUnchanged
+          ELSE FinApplyRemoval({i}, scopePaused, FALSE)
      ELSE
        /\ pendingScavenge' = NoPendingScavenge
        /\ SingletonUnchanged
+       /\ FinUnchanged
        /\ UNCHANGED <<item, backlogSize, pointerReady, activePointerListed,
                       hubHasPtr, hubWaiting, hubVer, execLease, renewedLeaseEvicted,
                       provLeaseCount, claimSpinCount, seenRing, durableSeen>>
@@ -1068,6 +1218,7 @@ CancelItem ==
           /\ HubAfter(m2, readyNow)
           /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
           /\ SingletonRemove({i})
+          /\ FinApplyRemoval({i}, scopePaused, FALSE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
@@ -1085,7 +1236,7 @@ CancelGroup ==
          m2 == [i \in Items |-> IF i \in targets THEN CancelOne(item[i]) ELSE item[i]]
          readyNow == ShouldBeReady(m2, parked, scopePaused, now)
      IN
-     /\ Cardinality(targets) >= 2
+     /\ (Cardinality(targets) >= 2 \/ finJobLoc \in {"head", "cold", "inprog"})
      /\ item' = m2
      /\ backlogSize' = backlogSize - Cardinality(decTargets)
      /\ pointerReady' = readyNow
@@ -1093,6 +1244,7 @@ CancelGroup ==
      /\ HubAfter(m2, readyNow)
      /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
      /\ SingletonRemove(targets)
+     /\ FinApplyRemoval(targets, scopePaused, TRUE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
@@ -1112,7 +1264,7 @@ BulkCancel ==
          m2 == [i \in Items |-> IF i \in targets THEN CancelOne(item[i]) ELSE item[i]]
          readyNow == ShouldBeReady(m2, parked, scopePaused, now)
      IN
-     /\ targets # {}
+     /\ (targets # {} \/ finJobLoc \in {"head", "cold", "inprog"})
      /\ item' = m2
      /\ backlogSize' = backlogSize - Cardinality(decTargets)
      /\ pointerReady' = readyNow
@@ -1120,6 +1272,10 @@ BulkCancel ==
      /\ HubAfter(m2, readyNow)
      /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
      /\ SingletonRemove(targets)
+     /\ IF BugFinalizeSkipRemovalOnBulkCancel THEN
+          FinUnchanged
+        ELSE
+          FinApplyRemoval(targets, scopePaused, TRUE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
@@ -1165,6 +1321,7 @@ CancelPointer ==
      /\ hubWaiting' = FALSE
      /\ provLeaseCount' = 0
      /\ SingletonRemove({i \in Items : item[i].loc \in {"head", "cold", "inprog"} \/ item[i].inColdSeg})
+     /\ FinApplyRemoval({i \in Items : item[i].loc \in {"head", "cold", "inprog"} \/ item[i].inColdSeg}, scopePaused, FALSE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
                  renewedLeaseEvicted, claimedWhileParked,
@@ -1206,6 +1363,7 @@ UnleasedDelete ==
                          THEN durableSeen
                          ELSE durableSeen \cup {i}
        /\ SingletonRemove({i})
+       /\ FinApplyRemoval({i}, scopePaused, FALSE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, execLease, parked,
                  parkStart, parkedUntil, pendingScavenge, pendingClaim,
                  pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
@@ -1229,6 +1387,7 @@ TakeCheckpoint ==
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* CrashRestart models a process restart that rebuilds the Table from the last
 \* checkpoint and then replays the WAL tail.  the seen ring after the restart
@@ -1246,6 +1405,7 @@ CrashRestart ==
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* RetryDuplicateEnqueue models a retry Enqueue of an item that was acked or
 \* deleted without a lease.  Table.Enqueue rejects the item when the seen ring
@@ -1271,6 +1431,7 @@ RetryDuplicateEnqueue ==
                  claimedWhilePaused, seenRing, durableSeen, provLeaseCount,
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting,
                  hubVer, staleClaimPending, staleClaimSnapVer>>
+  /\ FinUnchanged
 
 \* ReleaseSingleton models CAS (expected = owner) or unconditional (expected = "none")
 \* release of a singleton lock, atomically clearing its run key and tracked items.
@@ -1292,6 +1453,230 @@ ReleaseSingleton ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer>>
+  /\ FinUnchanged
+
+-----------------------------------------------------------------------------
+\* FinalizeOnEmpty: atomic CommitLease and F lifecycle (Spill/Refill/Claim/Scavenge/Ack).
+
+\* CommitLease atomically acks an in-prog item i of the tracked run and enqueues
+\* successor j = nextEnq in the same WAL record. Clean design adds j BEFORE
+\* removing i so NormalJobs never passes through 0; BugFinalizeCommitLeaseRemoveBeforeAdd
+\* removes i first, hitting 0 and enqueuing F prematurely while j is live.
+CommitLease ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ finTracked
+  /\ ~finFinalizing
+  /\ nextEnq <= MaxItems
+  /\ ColdSegSetOf(item) = {}
+  /\ \E e \in Executors :
+       /\ execLease[e].item # 0
+       /\ ~execLease[e].paused
+       /\ LET i   == execLease[e].item
+              tok == execLease[e].token
+              j   == nextEnq
+              at  == IF sequential THEN Max(now, MaxEnqAt) ELSE now
+          IN
+          /\ item[i].loc = "inprog"
+          /\ ~item[i].provisional
+          /\ ~item[i].tombstoned
+          /\ item[i].token = tok
+          /\ i \in finRunItems
+          /\ at <= MaxTime
+          /\ LET m2 == [item EXCEPT
+                          ![i].loc              = "done",
+                          ![i].canceledInFlight = FALSE,
+                          ![i].provisional      = FALSE,
+                          ![i].token            = 0,
+                          ![i].expiresAt        = 0,
+                          ![i].owner            = "none",
+                          ![j] = [EmptyItem EXCEPT !.loc = "head", !.at = at]]
+                 readyNow == ShouldBeReady(m2, FALSE, scopePaused, now)
+                 \* Singleton successor keeps lock alive (add j before removing i).
+                 nextSglRI ==
+                   IF singletonLock["k1"] # "none" /\ i \in singletonRunItems[singletonLock["k1"]] THEN
+                     LET holder == singletonLock["k1"] IN
+                     [singletonRunItems EXCEPT ![holder] = (singletonRunItems[holder] \cup {j}) \ {i}]
+                   ELSE
+                     SingletonNextRunItems({i})
+             IN
+             /\ item' = m2
+             /\ nextEnq' = nextEnq + 1
+             /\ execLease' = [execLease EXCEPT ![e] = IdleExec]
+             /\ backlogSize' = backlogSize + 1
+             /\ parked' = FALSE
+             /\ parkStart' = 0
+             /\ parkedUntil' = 0
+             /\ pointerReady' = readyNow
+             /\ activePointerListed' = ListedOf(m2, FALSE, readyNow)
+             /\ HubAfter(m2, readyNow)
+             /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+             /\ seenRing' = seenRing \cup {i}
+             /\ durableSeen' = durableSeen \cup {i}
+             /\ singletonRunItems' = nextSglRI
+             /\ singletonRunKey'   = SingletonNextRunKey(nextSglRI)
+             /\ singletonLock'     = SingletonNextLock(nextSglRI)
+             /\ IF BugFinalizeCommitLeaseRemoveBeforeAdd /\ finNormalJobs = 1 THEN
+                  \* Bug: removed i before adding j -> hit 0 and enqueued F prematurely!
+                  /\ finRunItems' = {j}
+                  /\ finNormalJobs' = 1
+                  /\ finFinalizing' = TRUE
+                  /\ finJobLoc' = "head"
+                  /\ finJobReady' = FinReadyFor("head", scopePaused)
+                  /\ reservedFinalizeBytes' = 0
+                  /\ finBadEnqueue' = TRUE
+                  /\ UNCHANGED <<finTracked, finSeenRing, finUntrackedWithoutF, finRemovedImproperly>>
+                ELSE
+                  \* Clean: add j first, then remove i -> NormalJobs stays >= 1!
+                  /\ finRunItems' = (finRunItems \cup {j}) \ {i}
+                  /\ finNormalJobs' = finNormalJobs
+                  /\ UNCHANGED <<finTracked, finFinalizing, finJobLoc, finJobReady,
+                                 finSeenRing, reservedFinalizeBytes, finBadEnqueue,
+                                 finUntrackedWithoutF, finRemovedImproperly>>
+  /\ UNCHANGED <<sequential, now, nextToken, pendingScavenge, pendingClaim,
+                 pendingUnpark, staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, dupEnqSucceeded, provLeaseCount,
+                 staleClaimPending, staleClaimSnapVer>>
+
+\* SpillFinalize spills F from HeadWindow to Cold (F stays immune to all cancels).
+SpillFinalize ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ finJobLoc = "head"
+  /\ finJobLoc' = "cold"
+  /\ finJobReady' = FALSE
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer, singletonLock, singletonRunKey,
+                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
+                 finFinalizing, finSeenRing, reservedFinalizeBytes,
+                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+
+\* RefillFinalize refills F from Cold back to HeadWindow (never tombstoned).
+RefillFinalize ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ finJobLoc = "cold"
+  /\ finJobLoc' = "head"
+  /\ finJobReady' = FinReadyFor("head", scopePaused)
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer, singletonLock, singletonRunKey,
+                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
+                 finFinalizing, finSeenRing, reservedFinalizeBytes,
+                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+
+\* ClaimFinalize claims F from its dedicated finalize bucket (even while scopePaused).
+ClaimFinalize ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ finJobLoc = "head"
+  /\ finJobReady
+  /\ finJobLoc' = "inprog"
+  /\ finJobReady' = FALSE
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer, singletonLock, singletonRunKey,
+                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
+                 finFinalizing, finSeenRing, reservedFinalizeBytes,
+                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+
+\* ScavengeFinalize ALWAYS requeues F and NEVER drops it (even at ScavengeDropLimit = 1).
+ScavengeFinalize ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ finJobLoc = "inprog"
+  /\ finJobLoc' = "head"
+  /\ finJobReady' = FinReadyFor("head", scopePaused)
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer, singletonLock, singletonRunKey,
+                 singletonRunItems, finTracked, finRunItems, finNormalJobs,
+                 finFinalizing, finSeenRing, reservedFinalizeBytes,
+                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+
+\* AckFinalize completes F:
+\*   - Step 2 (NormalJobs = 0): untracks run (unless BugFinalizeLoopOnOwnRemoval loops!).
+\*   - Step 3 (NormalJobs > 0): clears Finalizing and re-reserves reservedFinalizeBytes.
+\*   - Never adds F to seenRing (unless BugFinalizeSeenRingCollision).
+AckFinalize ==
+  /\ ~staleClaimPending
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
+  /\ finJobLoc = "inprog"
+  /\ IF finNormalJobs = 0 THEN
+       IF BugFinalizeLoopOnOwnRemoval THEN
+         /\ finJobLoc' = "head"
+         /\ finJobReady' = FinReadyFor("head", scopePaused)
+         /\ finBadEnqueue' = TRUE
+         /\ UNCHANGED <<finTracked, finRunItems, finNormalJobs, finFinalizing,
+                        finSeenRing, reservedFinalizeBytes, finUntrackedWithoutF,
+                        finRemovedImproperly>>
+       ELSE
+         /\ finTracked' = FALSE
+         /\ finRunItems' = {}
+         /\ finNormalJobs' = 0
+         /\ finFinalizing' = FALSE
+         /\ finJobLoc' = "done"
+         /\ finJobReady' = FALSE
+         /\ reservedFinalizeBytes' = 0
+         /\ finSeenRing' = (finSeenRing \/ BugFinalizeSeenRingCollision)
+         /\ UNCHANGED <<finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
+     ELSE
+       \* Step 3: NormalJobs > 0 -> re-arm for next 0 transition and re-reserve bytes!
+       /\ finFinalizing' = FALSE
+       /\ finJobLoc' = "done"
+       /\ finJobReady' = FALSE
+       /\ reservedFinalizeBytes' = IF BugFinalizeArenaNoReserve THEN 0 ELSE 1
+       /\ finSeenRing' = (finSeenRing \/ BugFinalizeSeenRingCollision)
+       /\ UNCHANGED <<finTracked, finRunItems, finNormalJobs, finBadEnqueue,
+                      finUntrackedWithoutF, finRemovedImproperly>>
+  /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, pendingUnpark,
+                 staleMutationOccurred, renewedLeaseEvicted,
+                 claimedWhileParked, prematureUnparkOccurred, scopePaused,
+                 claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
+                 provLeaseCount, claimSpinCount, activePointerListed,
+                 hubHasPtr, hubWaiting, hubVer, staleClaimPending,
+                 staleClaimSnapVer, singletonLock, singletonRunKey,
+                 singletonRunItems>>
 
 -----------------------------------------------------------------------------
 \* scope pause / unpause, dispatch no-spin check, and 2-step stale ClaimWork race.
@@ -1302,10 +1687,11 @@ PauseScope ==
   /\ ~parked
   /\ ~pendingScavenge.active
   /\ ~pendingUnpark
-  /\ LiveQueued # {}
+  /\ (LiveQueued # {} \/ finJobLoc = "head")
   /\ scopePaused' = TRUE
   /\ pointerReady' = FALSE
   /\ activePointerListed' = ListedOf(item, parked, FALSE)
+  /\ finJobReady' = FinReadyFor(finJobLoc, TRUE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, parked, parkStart, parkedUntil, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
@@ -1314,7 +1700,10 @@ PauseScope ==
                  durableSeen, dupEnqSucceeded, provLeaseCount, claimSpinCount,
                  hubHasPtr, hubWaiting, hubVer, staleClaimPending,
                  staleClaimSnapVer,
-                 singletonLock, singletonRunKey, singletonRunItems>>
+                 singletonLock, singletonRunKey, singletonRunItems,
+                 finTracked, finRunItems, finNormalJobs, finFinalizing,
+                 finJobLoc, finSeenRing, reservedFinalizeBytes,
+                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
 
 UnpauseScope ==
   /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
@@ -1325,6 +1714,7 @@ UnpauseScope ==
      /\ activePointerListed' = ListedOf(item, parked, readyNow)
      /\ HubAfter(item, readyNow)
      /\ hubVer' = NextHubVer(hubVer, pointerReady, readyNow, staleClaimPending)
+     /\ finJobReady' = FinReadyFor(finJobLoc, FALSE)
   /\ UNCHANGED <<sequential, now, nextToken, nextEnq, item, execLease,
                  backlogSize, parked, parkStart, parkedUntil, pendingScavenge,
                  pendingClaim, pendingUnpark, staleMutationOccurred,
@@ -1332,7 +1722,10 @@ UnpauseScope ==
                  prematureUnparkOccurred, claimedWhilePaused, seenRing,
                  durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer,
-                 singletonLock, singletonRunKey, singletonRunItems>>
+                 singletonLock, singletonRunKey, singletonRunItems,
+                 finTracked, finRunItems, finNormalJobs, finFinalizing,
+                 finJobLoc, finSeenRing, reservedFinalizeBytes,
+                 finBadEnqueue, finUntrackedWithoutF, finRemovedImproperly>>
 
 \* ClaimWorkPollUnclaimable is one ClaimWork pass in
 \* pkg/execution/queue/ssqueue/local_client.go that gets an empty ClaimBatch
@@ -1367,6 +1760,7 @@ ClaimWorkPollUnclaimable ==
                  provLeaseCount, activePointerListed, hubVer,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* StartStaleClaim models Worker B receiving an empty/paused/parked
 \* ClaimBatchResp at snapshot version hubVer before reconciling readyHub.
@@ -1392,6 +1786,7 @@ StartStaleClaim ==
                  provLeaseCount, claimSpinCount, activePointerListed,
                  hubHasPtr, hubWaiting, hubVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* FinishStaleClaim models Worker B reconciling that stale ClaimBatchResp into
 \* readyHub. Clean design only clears hubHasPtr if hubVer = staleClaimSnapVer
@@ -1413,6 +1808,7 @@ FinishStaleClaim ==
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, claimSpinCount, activePointerListed,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 -----------------------------------------------------------------------------
 \* virtual clock advance, conditional unpark (stage vs apply), and instant wake.
@@ -1439,6 +1835,7 @@ AdvanceTime ==
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* ObserveExpiredPark observes an expired park (parked /\ now >= parkedUntil)
 \* and stages pendingUnpark.  a concurrent ParkPointer or UnclaimAndPark may
@@ -1459,6 +1856,7 @@ ObserveExpiredPark ==
                  claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 \* ApplyConditionalUnpark re-checks parked /\ now >= parkedUntil at apply time.
 \* if a fresh ParkPointer or UnclaimAndPark moved parkedUntil > now, it drops
@@ -1492,6 +1890,7 @@ ApplyConditionalUnpark ==
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 WakePointer ==
   /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
@@ -1511,15 +1910,17 @@ WakePointer ==
                  claimedWhilePaused, seenRing, durableSeen, dupEnqSucceeded,
                  provLeaseCount, staleClaimPending, staleClaimSnapVer,
                  singletonLock, singletonRunKey, singletonRunItems>>
+  /\ FinUnchanged
 
 Next ==
   \/ Enqueue \/ EnqueueSingletonConflict \/ SpillHeadToCold \/ RefillColdToHead
   \/ ObserveClaim \/ ApplyClaim \/ ConfirmLease \/ ExtendLease
-  \/ AckLease \/ UnclaimAndPark \/ ParkPointer
+  \/ AckLease \/ CommitLease \/ UnclaimAndPark \/ ParkPointer
   \/ ExecutorDieOrPause \/ StaleZombieAck \/ StaleZombieExtend \/ StaleZombieUnclaim
   \/ ObserveScavenge \/ ApplyScavenge
   \/ CancelItem \/ CancelGroup \/ BulkCancel \/ CancelPointer \/ UnleasedDelete
   \/ TakeCheckpoint \/ CrashRestart \/ RetryDuplicateEnqueue \/ ReleaseSingleton
+  \/ SpillFinalize \/ RefillFinalize \/ ClaimFinalize \/ ScavengeFinalize \/ AckFinalize
   \/ PauseScope \/ UnpauseScope \/ ClaimWorkPollUnclaimable
   \/ StartStaleClaim \/ FinishStaleClaim
   \/ AdvanceTime \/ ObserveExpiredPark \/ ApplyConditionalUnpark \/ WakePointer
@@ -1664,4 +2065,35 @@ SingletonLockMatchesLiveItems ==
 SingletonItemsSubsetOfLive ==
   \A r \in SingletonRuns :
     \A i \in singletonRunItems[r] : IsLiveItem(item, i)
+
+\* 22. NormalJobs equals exact live non-F jobs of the tracked run and matches finRunItems.
+InvFinalizeNormalJobsExact ==
+  /\ finNormalJobs = Cardinality(finRunItems)
+  /\ (~finTracked => (finRunItems = {} /\ finNormalJobs = 0 /\ ~finFinalizing))
+  /\ (finTracked => finRunItems = {i \in Items : IsLiveItem(item, i)})
+
+\* 23. F is enqueued only when NormalJobs = 0 (never on CommitLease or own-removal loop),
+\*     and at most one F is live per run.
+InvFinalizeAtMostOneLiveAndOnlyAtZero ==
+  /\ ~finBadEnqueue
+  /\ (finJobLoc \in {"head", "cold", "inprog"} => (finTracked /\ finFinalizing))
+
+\* 24. F leaves the queue only through AckLease (never Cancel*, Delete, or ScavengeDrop).
+InvFinalizeOnlyRemovedByAck ==
+  /\ ~finRemovedImproperly
+  /\ finJobLoc # "canceled"
+
+\* 25. Tracked entry with Finalizing is deleted only when F is acked at NormalJobs = 0,
+\*     and no tracked FinalizeOnEmpty run is untracked or stranded without F.
+InvFinalizeUntrackOnlyOnAckAtZero ==
+  /\ ~finUntrackedWithoutF
+  /\ (finFinalizing => (finTracked /\ finJobLoc \in {"head", "cold", "inprog"}))
+
+\* 26. reservedFinalizeBytes equals fSize (1) * count(tracked runs with FinalizeOnEmpty && !Finalizing).
+InvFinalizeArenaReserveExact ==
+  reservedFinalizeBytes = IF finTracked /\ ~finFinalizing THEN 1 ELSE 0
+
+\* 27. F's dedicated finalize bucket is never suppressed by PauseScope.
+InvFinalizeNotPausedByScope ==
+  (finJobLoc = "head") => finJobReady
 =============================================================================

@@ -8,17 +8,32 @@ import (
 
 func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 	// 1. Install group tombstone (leaf-locked) and detach live Hot/L0/InProg
-	//    JobRefs + popped inTransitCold entries under QueueTracker.
+	//    JobRefs + popped inTransitCold entries under QueueTracker (skipping F).
 	if err := t.tombstones.AddGroup(m.GroupID, lsn); err != nil {
 		return err
 	}
-	t.singletons.OnCancelGroup(m.GroupID)
+	toFinalize := t.runs.OnCancelGroup(m.GroupID)
+	fKey := FinalizeItemKey(m.GroupID)
+
 	t.trackerMu.Lock()
 	preRefs := t.tracker.RemoveGroup(m.GroupID)
+	writeIdx := 0
+	for i := range preRefs {
+		if preRefs[i].ItemIDHash == fKey {
+			_ = t.tracker.Upsert(m.GroupID, preRefs[i])
+			continue
+		}
+		preRefs[writeIdx] = preRefs[i]
+		writeIdx++
+	}
+	preRefs = preRefs[:writeIdx]
 	var inTransitDec map[PointerKey]int64
 	if len(t.inTransitCold) > 0 {
 		for id, it := range t.inTransitCold {
 			if !it.FromSpill && it.Item.GroupID == m.GroupID {
+				if id == fKey || it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) {
+					continue
+				}
 				delete(t.inTransitCold, id)
 				if inTransitDec == nil {
 					inTransitDec = make(map[PointerKey]int64)
@@ -73,14 +88,37 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 			groupID: m.GroupID,
 		})
 	}
+	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 	return nil
 }
 
 func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
+	// Finalize jobs F are immune to CancelItem.
+	if IsFinalizePointer(m.Pointer) || IsFinalizeItemKey(m.GroupID, m.ItemIDHash) {
+		return nil
+	}
+	t.trackerMu.Lock()
+	if ref, gid, exists := t.tracker.GetByItem(m.ItemIDHash); exists {
+		if IsFinalizeItemKey(gid, m.ItemIDHash) {
+			t.trackerMu.Unlock()
+			return nil
+		}
+		if p, ok := t.ptrReg.Lookup(ref.PointerHash); ok && IsFinalizePointer(p) {
+			t.trackerMu.Unlock()
+			return nil
+		}
+	}
+	if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
+		(it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) || IsFinalizeItemKey(it.Item.GroupID, m.ItemIDHash)) {
+		t.trackerMu.Unlock()
+		return nil
+	}
+	t.trackerMu.Unlock()
+
 	if err := t.tombstones.AddItem(m.ItemIDHash, lsn); err != nil {
 		return err
 	}
-	t.singletons.OnItemRemoved(m.ItemIDHash)
+	toFinalize := t.runs.OnItemRemoved(m.ItemIDHash)
 	t.trackerMu.Lock()
 	it, inTransit := t.inTransitCold[m.ItemIDHash]
 	removedInTransit := inTransit && !it.FromSpill
@@ -96,9 +134,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 			ptr = p
 		}
 		t.cancelSingleRef(ptr, ref)
-		return nil
-	}
-	if removedInTransit {
+	} else if removedInTransit {
 		var events []ReadyEvent
 		st := t.stripeOf(it.Pointer)
 		st.mu.Lock()
@@ -119,9 +155,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 		} else {
 			st.mu.Unlock()
 		}
-		return nil
-	}
-	if t.coldItemCount.Load() > 0 {
+	} else if t.coldItemCount.Load() > 0 {
 		var zeroPtr PointerKey
 		ptr := m.Pointer
 		hasPtr := ptr != zeroPtr
@@ -146,6 +180,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 			st.mu.Unlock()
 		}
 	}
+	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 	return nil
 }
 
@@ -201,11 +236,15 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) {
 }
 
 func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
+	// Dedicated finalize pointers are immune to CancelPointer.
+	if IsFinalizePointer(m.Pointer) {
+		return nil
+	}
 	ptrHash := m.Pointer.PointerHash()
 	if err := t.tombstones.AddPointer(ptrHash, lsn); err != nil {
 		return err
 	}
-	t.singletons.OnCancelPointer(ptrHash)
+	toFinalize := t.runs.OnCancelPointer(ptrHash)
 
 	var events []ReadyEvent
 	st := t.stripeOf(m.Pointer)
@@ -303,6 +342,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			ptrHash: ptrHash,
 		})
 	}
+	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 	return nil
 }
 
@@ -314,7 +354,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		EndMS:      m.EndMS,
 		CancelLSN:  lsn,
 	})
-	t.singletons.OnBulkCancel(m.GroupScope, m.StartMS, m.EndMS, lsn)
+	toFinalize := t.runs.OnBulkCancel(m.GroupScope, m.StartMS, m.EndMS)
 	ptrs := t.ptrReg.PointersByGroupScope(m.GroupScope)
 
 	var inTransitDec map[PointerKey]int64
@@ -322,6 +362,9 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 	if len(t.inTransitCold) > 0 {
 		for id, it := range t.inTransitCold {
 			if it.FromSpill || it.Pointer.Scope.L4 != m.GroupScope || it.Item.EnqueueLSN > lsn {
+				continue
+			}
+			if it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) || IsFinalizeItemKey(it.Item.GroupID, id) {
 				continue
 			}
 			ts := coldqueue.GroupTimestampMS(it.Item.GroupID)
@@ -338,6 +381,9 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 
 	// Scan inProg ONCE for the entire GroupScope instead of O(|ptrs| * |inProg|).
 	matchedIP := t.inProg.RemoveMatching(func(ip *InProgEntry) bool {
+		if ip.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(ip.Pointer) {
+			return false
+		}
 		if ip.Pointer.Scope.L4 != m.GroupScope || ip.EnqueueLSN > lsn {
 			return false
 		}
@@ -359,8 +405,11 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		}
 	}
 
-	// 2. Visit each matching pointer locking ONE QueueStripe at a time.
+	// 2. Visit each matching pointer locking ONE QueueStripe at a time (skip finalize pointers).
 	for _, ptr := range ptrs {
+		if IsFinalizePointer(ptr) {
+			continue
+		}
 		var events []ReadyEvent
 		st := t.stripeOf(ptr)
 		st.mu.Lock()
@@ -465,9 +514,13 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 		t.emitEvents(events)
 	}
 
-	// 3. Defer O(1) cold block drops until persisted and under coldGateMu.
+	// 3. Defer O(1) cold block drops until persisted and under coldGateMu
+	//    (never drop finalize pointer blocks).
 	if t.cold != nil {
 		for _, ptr := range ptrs {
+			if IsFinalizePointer(ptr) {
+				continue
+			}
 			t.enqueuePendingColdOpLocked(pendingColdOp{
 				lsn:        lsn,
 				kind:       coldOpDropGroupTS,
@@ -478,6 +531,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 			})
 		}
 	}
+	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 }
 
 func (t *Table) applyParkBucketLocked(m *Mutation) {
@@ -558,7 +612,7 @@ func (t *Table) applyPauseScopeLocked(m *Mutation) {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
-			if !pointerMatchesScope(ptr, m.ScopeLevel, m.ScopeID) {
+			if IsFinalizePointer(ptr) || !pointerMatchesScope(ptr, m.ScopeLevel, m.ScopeID) {
 				continue
 			}
 			if ps.isReady {
@@ -589,7 +643,7 @@ func (t *Table) applyUnpauseScopeLocked(m *Mutation) {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
-			if !pointerMatchesScope(ptr, m.ScopeLevel, m.ScopeID) {
+			if IsFinalizePointer(ptr) || !pointerMatchesScope(ptr, m.ScopeLevel, m.ScopeID) {
 				continue
 			}
 			t.updatePointerReadinessLocked(ps, &events)

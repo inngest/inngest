@@ -49,7 +49,7 @@ func (t *Table) Scavenge(ctx context.Context, req ScavengeReq) (ScavengeResp, er
 
 	for _, ex := range expired {
 		canceled := false
-		if t.tombstones.HasAny() {
+		if t.tombstones.HasAny() && !IsFinalizePointer(ex.Pointer) && !IsFinalizeItemKey(ex.GroupID, ex.ItemIDHash) {
 			canceled = t.tombstones.IsColdItemCanceled(ex.Pointer.Scope.L4, ex.Pointer.PointerHash(), ex.GroupID, ex.ItemIDHash, ex.EnqueueLSN)
 		}
 		if canceled {
@@ -300,6 +300,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		return ColdMaintStats{}, err
 	}
 	nowMS = t.EffectiveNowMS(nowMS)
+	t.runs.CompactIfSparse()
 	if t.cold == nil {
 		return ColdMaintStats{
 			TombstonesGCd: t.GCTombstones(0, walOldestRetainedLSN, minCatchupSnapLSN),

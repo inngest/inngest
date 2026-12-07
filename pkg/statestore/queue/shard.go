@@ -45,13 +45,13 @@ type SnapshotFile struct {
 const (
 	// SnapshotEngineTagColdIndex is the snapshot engine tag returned when a
 	// Shard is backed by ODirectFIFOWheelStore and PebbleColdIndex.
-	SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v1"
+	SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v2"
 	// SnapshotEngineTagODirectMemIdx is returned when a Shard is backed by
 	// ODirectFIFOWheelStore and MemColdIndex.
-	SnapshotEngineTagODirectMemIdx = "coldqueue-odirect+memidx/v1"
+	SnapshotEngineTagODirectMemIdx = "coldqueue-odirect+memidx/v2"
 	// SnapshotEngineTagMemMemIdx is returned when a Shard is backed by an
 	// in-memory cold store and MemColdIndex (test stores).
-	SnapshotEngineTagMemMemIdx = "coldqueue-mem+memidx/v1"
+	SnapshotEngineTagMemMemIdx = "coldqueue-mem+memidx/v2"
 )
 
 type shardSnapPin struct {
@@ -1546,9 +1546,9 @@ func (s *Shard) ReclaimWAL(ctx context.Context) error {
 // SnapshotEngineTag returns the catchup snapshot format tag for this shard,
 // distinguishing ODirect vs in-memory cold storage and Pebble vs in-memory cold
 // index:
-//   - "coldqueue-odirect+pebbleidx/v1"
-//   - "coldqueue-odirect+memidx/v1"
-//   - "coldqueue-mem+memidx/v1"
+//   - "coldqueue-odirect+pebbleidx/v2"
+//   - "coldqueue-odirect+memidx/v2"
+//   - "coldqueue-mem+memidx/v2"
 //   - "coldqueue-odirect/v1" (or cold.SnapshotEngineTag()) when ColdIndex == nil.
 func (s *Shard) SnapshotEngineTag() string {
 	coldTag := ""
@@ -1563,11 +1563,10 @@ func (s *Shard) SnapshotEngineTag() string {
 		idxTag = tagger.snapshotIndexTag()
 	}
 	base := "coldqueue-odirect"
-	version := "v1"
+	const version = "v2"
 	if coldTag != "" {
-		if b, v, ok := strings.Cut(coldTag, "/"); ok {
+		if b, _, ok := strings.Cut(coldTag, "/"); ok {
 			base = b
-			version = v
 		} else {
 			base = coldTag
 		}

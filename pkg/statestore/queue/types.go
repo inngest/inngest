@@ -25,6 +25,16 @@ const (
 	// at most 1 item may be in-progress at a time for that pointer.
 	PointerFlagSequential uint16 = 1 << 0
 
+	// Queue-reserved item flags occupy the high bits of Item.Flags so callers
+	// may continue to use lower bits for opaque application flags.
+	//
+	// ItemFlagFinalizeOnEmpty marks a Start job so confirming its lease opts
+	// its run into runTracker and atomically enqueues F when NormalJobs hits 0.
+	ItemFlagFinalizeOnEmpty uint16 = 1 << 15
+	// ItemFlagFinalize marks a queue-generated finalize job F, which is immune
+	// to cancellations, deletes, scavenge drops, scope pause, and seenRing.
+	ItemFlagFinalize uint16 = 1 << 14
+
 	// DefaultScopePriority is the default dispatch priority resolved when no
 	// pointer or ancestor scope priority override is active.
 	DefaultScopePriority uint16 = 100

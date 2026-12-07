@@ -24,10 +24,10 @@ func (t *Table) validateEnqueueReq(req *EnqueueReq) (ItemKey, error) {
 	if len(req.Payload) > MaxItemPayloadBytes {
 		return ItemKey{}, fmt.Errorf("statestore/queue: Payload too large: %w", ErrInvalidArg)
 	}
-	if req.HasSingletonKey {
+	if req.HasSingletonKey || req.FinalizeOnEmpty || (req.Flags&ItemFlagFinalizeOnEmpty != 0) {
 		var zero [16]byte
 		if req.GroupID == zero {
-			return ItemKey{}, fmt.Errorf("statestore/queue: HasSingletonKey requires non-zero GroupID: %w", ErrInvalidArg)
+			return ItemKey{}, fmt.Errorf("statestore/queue: FinalizeOnEmpty/HasSingletonKey requires non-zero GroupID: %w", ErrInvalidArg)
 		}
 	}
 	return HashItemID(req.ItemID), nil
@@ -75,6 +75,10 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 	}
 
 	nowMS := t.stampedNowMS()
+	itemFlags := req.Flags &^ ItemFlagFinalize
+	if req.FinalizeOnEmpty {
+		itemFlags |= ItemFlagFinalizeOnEmpty
+	}
 	mut := Mutation{
 		Op:               OpEnqueue,
 		Pointer:          req.Pointer,
@@ -85,7 +89,7 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 		Payload:          req.Payload,
 		AtMS:             req.AtMS,
 		NowMS:            nowMS,
-		Flags:            req.Flags,
+		Flags:            itemFlags,
 		Attempt:          req.Attempt,
 		Sequential:       req.Sequential || (req.PointerFlags&PointerFlagSequential != 0),
 		SingletonKeyHash: req.SingletonKeyHash,
@@ -261,7 +265,7 @@ func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error
 	// checks (authoritatively re-checked inside applyEnqueueLocked under cmu).
 	if req.HasSingletonKey {
 		lk := singletonLockKey{ScopeL4: req.Pointer.Scope.L4, KeyHash: req.SingletonKeyHash}
-		if err := t.singletons.CheckCanAcquire(lk, req.GroupID); err != nil {
+		if err := t.runs.CheckCanAcquire(lk, req.GroupID); err != nil {
 			st.mu.Unlock()
 			rec.refs = 1
 			t.releaseOverlayRec(rec)
@@ -723,11 +727,20 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req ExtendLeaseReq) (
 		t.telemetry.RecordStaleTokenReject(nowMS, cid)
 		return 0, ErrInvalidLease
 	}
-	if t.tombstones.HasAny() {
+	if cur.Flags&ItemFlagFinalize == 0 && t.tombstones.HasAny() {
 		_, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
 		_, ic := t.tombstones.IsItemCanceled(req.ItemIDHash)
 		if gc || ic {
 			return 0, ErrCanceled
+		}
+	}
+
+	var reservedFinalize int64
+	if req.Confirm && cur.Flags&ItemFlagFinalizeOnEmpty != 0 && cur.Flags&ItemFlagFinalize == 0 && !t.runs.HasFinalizeOnEmpty(cur.GroupID) {
+		var rErr error
+		reservedFinalize, rErr = t.reserveArenaBytes(finalizeArenaAllocBytes())
+		if rErr != nil {
+			return 0, rErr
 		}
 	}
 
@@ -741,8 +754,10 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req ExtendLeaseReq) (
 	}
 	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
 	if err != nil {
+		t.arena.ReleaseReserved(reservedFinalize)
 		return 0, err
 	}
+	rec.reservedArenaBytes.Store(reservedFinalize)
 	s, err := t.stagePreparedLocked(rec)
 	if err != nil {
 		return 0, err
@@ -1003,6 +1018,10 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 				return nil, ErrCanceled
 			}
 		}
+		nextFlags := req.Next[i].Flags &^ ItemFlagFinalize
+		if req.Next[i].FinalizeOnEmpty {
+			nextFlags |= ItemFlagFinalizeOnEmpty
+		}
 		muts = append(muts, Mutation{
 			Op:               OpEnqueue,
 			Pointer:          req.Next[i].Pointer,
@@ -1013,7 +1032,7 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 			Payload:          req.Next[i].Payload,
 			AtMS:             req.Next[i].AtMS,
 			NowMS:            nowMS,
-			Flags:            req.Next[i].Flags,
+			Flags:            nextFlags,
 			Attempt:          req.Next[i].Attempt,
 			Sequential:       req.Next[i].Sequential || (req.Next[i].PointerFlags&PointerFlagSequential != 0),
 			SingletonKeyHash: req.Next[i].SingletonKeyHash,
@@ -1021,7 +1040,7 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 			TrackSingleton:   req.Next[i].TrackSingleton,
 		})
 	}
-	if err := t.singletons.ValidateCommitLease(req.Ack.ItemIDHash, ackedCur.GroupID, muts[1:]); err != nil {
+	if err := t.runs.ValidateCommitLease(req.Ack.ItemIDHash, ackedCur.GroupID, muts[1:]); err != nil {
 		return nil, err
 	}
 	muts = append(muts, prioMuts...)
