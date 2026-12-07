@@ -118,6 +118,7 @@ type QueueClient interface {
 	MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error
 	GetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error)
 	ReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error)
+	InspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error)
 	Close() error
 }
 

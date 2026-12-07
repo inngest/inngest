@@ -399,6 +399,13 @@ func (s *Shard) InspectItem(ctx context.Context, req InspectItemReq) (InspectIte
 			})
 		}
 	}
+	if errors.Is(err, stqueue.ErrNotFound) {
+		if fKey, ok := parseFinalizeJobIDHash(req.JobID); ok {
+			insp, err = s.client.InspectItem(ctx, stqueue.InspectItemReq{
+				ItemIDHash: fKey,
+			})
+		}
+	}
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {
 			return InspectItemResp{}, queue.ErrQueueItemNotFound
@@ -571,7 +578,7 @@ func (s *Shard) buildInspectItemResp(ctx context.Context, nowMS int64, insp stqu
 	var itemRawKeyHash uint64
 	var configuredBuckets uint32
 
-	if len(insp.Item.Payload) > 0 {
+	if len(insp.Item.Payload) > 0 || isFinalizeItem(insp.Item.Flags, insp.Item.Pointer) {
 		decoded, err := DecodeStoredItem(insp.Item)
 		if err != nil {
 			return InspectItemResp{}, err
@@ -583,7 +590,9 @@ func (s *Shard) buildInspectItemResp(ctx context.Context, nowMS int64, insp stqu
 	}
 
 	jobID := string(insp.Item.ItemID)
-	if jobID == "" && qi != nil {
+	if isFinalizeItem(insp.Item.Flags, insp.Item.Pointer) && qi != nil {
+		jobID = qi.ID
+	} else if jobID == "" && qi != nil {
 		jobID = qi.ID
 	}
 

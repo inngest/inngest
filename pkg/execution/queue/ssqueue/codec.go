@@ -1,7 +1,9 @@
 package ssqueue
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/state"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	pb "github.com/inngest/inngest/proto/gen/queue/v1"
 	"github.com/oklog/ulid/v2"
@@ -100,6 +103,14 @@ func DefaultBucketKeyForItem(item queue.QueueItem) BucketKey {
 			BucketID:  xxhash.Sum64String("system:" + qn),
 			KeyHash:   0,
 			KeySample: []byte(qn),
+		}
+	}
+
+	// Queue-generated finalize jobs live in the dedicated FinalizeBucketID.
+	if item.Data.Kind == queue.KindFinalize {
+		return BucketKey{
+			Scope:    scope,
+			BucketID: stqueue.FinalizeBucketID,
 		}
 	}
 
@@ -206,9 +217,103 @@ func mixBucketCount(bucketID uint64, bucketCount uint32) uint64 {
 	return xxhash.Sum64(buf[:])
 }
 
+const finalizeJobIDPrefix = "finalize:"
+
+// FinalizeJobID returns the deterministic UTF-8 QueueItem.ID for a
+// queue-generated finalize job F belonging to runID.
+func FinalizeJobID(runID ulid.ULID) string {
+	return finalizeJobIDPrefix + runID.String()
+}
+
+func parseFinalizeJobIDHash(itemID string) (stqueue.ItemKey, bool) {
+	rest, ok := strings.CutPrefix(itemID, finalizeJobIDPrefix)
+	if !ok {
+		return stqueue.ItemKey{}, false
+	}
+	runID, err := ulid.ParseStrict(rest)
+	if err != nil {
+		return stqueue.ItemKey{}, false
+	}
+	return stqueue.FinalizeItemKey([16]byte(runID)), true
+}
+
 // ItemIDHash returns the 128-bit statestore item key for a queue item's stored ID.
 func ItemIDHash(itemID string) stqueue.ItemKey {
 	return stqueue.HashItemID([]byte(itemID))
+}
+
+func itemIDHashForItem(item queue.QueueItem) stqueue.ItemKey {
+	if item.Data.Kind == queue.KindFinalize && item.ID == FinalizeJobID(item.Data.Identifier.RunID) {
+		return stqueue.FinalizeItemKey([16]byte(item.Data.Identifier.RunID))
+	}
+	return ItemIDHash(item.ID)
+}
+
+func isFinalizeItem(flags uint16, ptr stqueue.PointerKey) bool {
+	return flags&stqueue.ItemFlagFinalize != 0 || stqueue.IsFinalizePointer(ptr)
+}
+
+func finalizeJobID(groupID [16]byte, itemID []byte) string {
+	runID := ulid.ULID(groupID)
+	if len(itemID) == 0 || bytes.Equal(itemID, stqueue.FinalizeItemID(groupID)) {
+		return FinalizeJobID(runID)
+	}
+	if utf8.Valid(itemID) {
+		return string(itemID)
+	}
+	return hex.EncodeToString(itemID)
+}
+
+func synthesizeFinalizeItem(
+	ptr stqueue.PointerKey,
+	groupID [16]byte,
+	itemID []byte,
+	atMS int64,
+	attempt uint32,
+	scavengeCount uint32,
+	inProgress bool,
+	leaseToken uint64,
+	leaseExpiresAtMS int64,
+) queue.QueueItem {
+	acctID := uuid.UUID(ptr.Scope.L1)
+	wsID := uuid.UUID(ptr.Scope.L2)
+	appID := uuid.UUID(ptr.Scope.L3)
+	fnID := uuid.UUID(ptr.Scope.L4)
+	runID := ulid.ULID(groupID)
+
+	id := finalizeJobID(groupID, itemID)
+	idCopy := id
+	at := time.UnixMilli(atMS)
+
+	qi := queue.QueueItem{
+		ID:            id,
+		AtMS:          atMS,
+		WallTimeMS:    atMS,
+		EnqueuedAt:    atMS,
+		FunctionID:    fnID,
+		WorkspaceID:   wsID,
+		ScavengeCount: int(scavengeCount),
+		Data: queue.Item{
+			JobID:       &idCopy,
+			WorkspaceID: wsID,
+			Kind:        queue.KindFinalize,
+			Identifier: state.Identifier{
+				RunID:       runID,
+				WorkflowID:  fnID,
+				WorkspaceID: wsID,
+				AccountID:   acctID,
+				AppID:       appID,
+			},
+			Attempt:    int(attempt),
+			At:         at,
+			EnqueuedAt: at,
+		},
+	}
+	if inProgress && leaseToken != 0 {
+		lid := EncodeLeaseID(leaseExpiresAtMS, ptr.Slot(), leaseToken)
+		qi.LeaseID = &lid
+	}
+	return qi
 }
 
 // GroupIDForItem returns the 16-byte GroupID (RunID) for item.
@@ -281,6 +386,20 @@ func DecodeQueueItem(raw []byte) (queue.QueueItem, error) {
 // Cold, or InProg) into a *queue.QueueItem with authoritative schedule time,
 // attempt count, scavenge count, and active lease metadata restored.
 func DecodeStoredItem(stored stqueue.StoredItem) (*queue.QueueItem, error) {
+	if isFinalizeItem(stored.Flags, stored.Pointer) && len(stored.Payload) == 0 {
+		qi := synthesizeFinalizeItem(
+			stored.Pointer,
+			stored.GroupID,
+			stored.ItemID,
+			stored.AtMS,
+			stored.Attempt,
+			stored.ScavengeCount,
+			stored.InProgress,
+			stored.LeaseToken,
+			stored.LeaseExpiresAtMS,
+		)
+		return &qi, nil
+	}
 	qi, err := DecodeQueueItem(stored.Payload)
 	if err != nil {
 		return nil, err
@@ -316,6 +435,19 @@ func DecodeStoredItem(stored stqueue.StoredItem) (*queue.QueueItem, error) {
 // with authoritative schedule time, attempt count, scavenge count, and active
 // lease metadata restored.
 func DecodeClaimedItem(ci stqueue.ClaimedItem) (queue.QueueItem, error) {
+	if isFinalizeItem(ci.Flags, ci.Pointer) && len(ci.Payload) == 0 {
+		return synthesizeFinalizeItem(
+			ci.Pointer,
+			ci.GroupID,
+			ci.ItemID,
+			ci.AtMS,
+			ci.Attempt,
+			ci.ScavengeCount,
+			true,
+			ci.LeaseToken,
+			ci.LeaseExpiresAtMS,
+		), nil
+	}
 	qi, err := DecodeQueueItem(ci.Payload)
 	if err != nil {
 		return queue.QueueItem{}, err

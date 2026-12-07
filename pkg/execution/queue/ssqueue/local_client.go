@@ -355,6 +355,29 @@ func (b *LocalBackend) ReleaseSingleton(ctx context.Context, req stqueue.Release
 	return b.table.ReleaseSingleton(ctx, req)
 }
 
+func (b *LocalBackend) InspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stqueue.InspectRunResp{}, err
+		}
+	}
+	if b.closed.Load() {
+		return stqueue.InspectRunResp{}, stqueue.ErrClosed
+	}
+	if b.shard != nil {
+		var resp stqueue.InspectRunResp
+		err := b.shard.WithTable(func(tbl *stqueue.Table) error {
+			resp = tbl.InspectRun(scopeL4, groupID)
+			return nil
+		})
+		if err != nil {
+			return stqueue.InspectRunResp{}, err
+		}
+		return resp, nil
+	}
+	return b.table.InspectRun(scopeL4, groupID), nil
+}
+
 func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWorkResp, error) {
 	if b.closed.Load() {
 		return ClaimWorkResp{}, stqueue.ErrClosed

@@ -304,6 +304,13 @@ func (q *clusterQueueClient) ReleaseSingleton(ctx context.Context, req stqueue.R
 	return q.c.QueueReleaseSingleton(ctx, req)
 }
 
+func (q *clusterQueueClient) InspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error) {
+	if q.c == nil {
+		return stqueue.InspectRunResp{}, errNilClusterClient
+	}
+	return q.c.QueueInspectRun(ctx, scopeL4, groupID)
+}
+
 // Close is a no-op; the caller owns the underlying *cluster.Client lifecycle.
 func (q *clusterQueueClient) Close() error { return nil }
 

@@ -401,6 +401,8 @@ func (s *Shard) processClaimedBatch(
 
 		now := s.clock.Now()
 
+		isFinalize := qi.Data.Kind == queue.KindFinalize || stqueue.IsFinalizePointer(ptr)
+
 		// 1. Check AllowQueues / DenyQueues / ExclusiveAccounts.
 		if !s.isItemAllowedByFilters(ctx, qi, qopts) {
 			unclaimRemaining(idx, now.Add(queue.PartitionRequeueExtension).UnixMilli())
@@ -411,7 +413,8 @@ func (s *Shard) processClaimedBatch(
 		// UnpauseScope resumes immediately; fail closed on RPC error). In
 		// cluster mode, ClaimBatch apply on the primary already enforces scope
 		// pauses (D11), avoiding 4 extra client-side IsScopePaused RPCs per item.
-		if !isCluster {
+		// Finalize pointers are immune to scope pause (Section 3.5).
+		if !isCluster && !stqueue.IsFinalizePointer(ptr) {
 			paused, pauseErr := s.isPointerScopePaused(ctx, ptr)
 			if pauseErr != nil {
 				s.opts.log.Warn("ssqueue: scope pause check failed; unclaiming batch (fail-closed)",
@@ -427,27 +430,31 @@ func (s *Shard) processClaimedBatch(
 		}
 
 		// 2b. Check external PartitionPausedGetter (from queueProcessor or shard options).
-		if s.isItemPaused(ctx, qi, qopts) {
+		// Finalize jobs are immune so paused functions still release manual semaphores.
+		if !isFinalize && s.isItemPaused(ctx, qi, qopts) {
 			unclaimRemaining(idx, now.Add(queue.PartitionPausedRequeueExtension).UnixMilli())
 			return
 		}
 
 		// 3. Check migration lock (cached per FunctionID within this batch).
 		// Fail closed on KV errors rather than dispatching a potentially
-		// migration-locked job.
-		scope := queue.ScopeFromQueueItem(qi)
-		lockUntil, migErr := checkMigrationLock(scope)
-		if migErr != nil {
-			s.opts.log.Warn("ssqueue: migration lock lookup failed; unclaiming batch (fail-closed)",
-				"error", migErr,
-				"function_id", scope.FunctionID.String(),
-			)
-			unclaimRemaining(idx, now.Add(time.Second).UnixMilli())
-			return
-		}
-		if lockUntil != nil && lockUntil.After(now) {
-			unclaimRemaining(idx, lockUntil.UnixMilli())
-			return
+		// migration-locked job. Finalize jobs are immune so finishing runs still
+		// release manual semaphores during function migration.
+		if !isFinalize {
+			scope := queue.ScopeFromQueueItem(qi)
+			lockUntil, migErr := checkMigrationLock(scope)
+			if migErr != nil {
+				s.opts.log.Warn("ssqueue: migration lock lookup failed; unclaiming batch (fail-closed)",
+					"error", migErr,
+					"function_id", scope.FunctionID.String(),
+				)
+				unclaimRemaining(idx, now.Add(time.Second).UnixMilli())
+				return
+			}
+			if lockUntil != nil && lockUntil.After(now) {
+				unclaimRemaining(idx, lockUntil.UnixMilli())
+				return
+			}
 		}
 
 		// 4. Acquire 1 local worker semaphore slot right before constraint check /
@@ -466,7 +473,7 @@ func (s *Shard) processClaimedBatch(
 
 		// 5. Run Constraint API check (if CapacityManager is wired on QueueProcessor).
 		var capLease *queue.CapacityLease
-		if hasQP && qp.Options() != nil && qp.Options().CapacityManager != nil && queueNameForItem(qi) == "" {
+		if hasQP && qp.Options() != nil && qp.Options().CapacityManager != nil && queueNameForItem(qi) == "" && !isFinalize {
 			backlog := queue.ItemBacklog(ctx, qi)
 			sp := queue.ItemShadowPartition(ctx, qi)
 			constraints := qp.Options().PartitionConstraintConfigGetter(ctx, sp.Identifier())
@@ -500,13 +507,33 @@ func (s *Shard) processClaimedBatch(
 			})
 			if err != nil {
 				releaseSem()
-				s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease)
+				forceReleaseManual := hasManualSemaphore(qi.Data.Semaphores)
+				// Section 5.1: On ambiguous ConfirmLease failure for a FinalizeOnEmpty
+				// Start holding a capacity lease, verify via GetItem whether our lease
+				// actually confirmed before force-releasing manual semaphores. If it
+				// confirmed, the run is tracked and F now owns releasing them.
+				if ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && capLease != nil && isMutationOutcomeUnknown(err) {
+					checkCtx, cancelCheck := freshCheckCtx(ctx)
+					ptrCopy := ptr
+					stored, getErr := s.client.GetItem(checkCtx, stqueue.GetItemReq{
+						ItemIDHash: ci.ItemIDHash,
+						Pointer:    &ptrCopy,
+						GroupScope: ptr.Scope.L4,
+					})
+					cancelCheck()
+					if getErr == nil && !stored.Provisional && stored.LeaseToken == ci.LeaseToken {
+						capLease.KeepManualSemaphores()
+						forceReleaseManual = false
+					}
+				}
+				s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease, forceReleaseManual)
 				// On an ambiguous/transport error (not a deterministic rejection),
 				// ConfirmLease may have committed with the full leaseTTL. Best-effort
 				// unclaim without parking so we do not orphan a confirmed long-TTL lease.
 				if !errors.Is(err, stqueue.ErrInvalidLease) &&
 					!errors.Is(err, stqueue.ErrNotFound) &&
-					!errors.Is(err, stqueue.ErrCanceled) {
+					!errors.Is(err, stqueue.ErrCanceled) &&
+					!errors.Is(err, stqueue.ErrArenaFull) {
 					unclaimCtx, cancelUnclaim := freshCheckCtx(ctx)
 					s.unclaimItemsBestEffort(unclaimCtx, ptr, []stqueue.AckLeaseReq{{
 						ItemIDHash: ci.ItemIDHash,
@@ -532,7 +559,7 @@ func (s *Shard) processClaimedBatch(
 		})
 		if err != nil {
 			releaseSem()
-			s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease)
+			s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease, hasManualSemaphore(qi.Data.Semaphores))
 			unclaimRemaining(idx, 0)
 			return
 		}
@@ -599,7 +626,22 @@ func (s *Shard) isItemPaused(ctx context.Context, qi queue.QueueItem, qopts *que
 	return false
 }
 
-func (s *Shard) releaseCapacityLeaseBestEffort(qp queue.QueueProcessor, hasQP bool, qi queue.QueueItem, capLease *queue.CapacityLease) {
+func hasManualSemaphore(sems []constraintapi.Semaphore) bool {
+	for _, sem := range sems {
+		if sem.Release == constraintapi.SemaphoreReleaseManual {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Shard) releaseCapacityLeaseBestEffort(
+	qp queue.QueueProcessor,
+	hasQP bool,
+	qi queue.QueueItem,
+	capLease *queue.CapacityLease,
+	forceReleaseSemaphores bool,
+) {
 	if !hasQP || capLease == nil || qp.Options() == nil || qp.Options().CapacityManager == nil {
 		return
 	}
@@ -612,7 +654,8 @@ func (s *Shard) releaseCapacityLeaseBestEffort(qp queue.QueueProcessor, hasQP bo
 			Service:           constraintapi.ServiceExecutor,
 			RunProcessingMode: constraintapi.RunProcessingModeBackground,
 		},
-		LeaseIssuedAt: time.UnixMilli(capLease.IssuedAtMS),
+		LeaseIssuedAt:          time.UnixMilli(capLease.IssuedAtMS),
+		ForceReleaseSemaphores: forceReleaseSemaphores,
 	})
 }
 

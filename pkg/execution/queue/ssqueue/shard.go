@@ -74,6 +74,7 @@ var (
 	_ queue.QueueScanner             = (*Shard)(nil)
 	_ queue.QueueScannerRoleProvider = (*Shard)(nil)
 	_ queue.CapacityReleaseNotifier  = (*Shard)(nil)
+	_ queue.QueueRunInspector        = (*Shard)(nil)
 )
 
 // NewEmbedded creates a self-contained ssqueue.Shard.
@@ -592,17 +593,18 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 	}
 
 	enqReq := stqueue.EnqueueReq{
-		Pointer:        ptr,
-		ItemID:         []byte(i.ID),
-		GroupID:        GroupIDForItem(i),
-		AtMS:           scheduleAtMS,
-		Attempt:        attempt,
-		Sequential:     sequential,
-		ConstraintKeys: EncodeConstraintKeys(i),
-		Payload:        payload,
-		RawKeyHash:     rawKeyHash,
-		KeySample:      keySample,
-		TrackSingleton: queueNameForItem(i) == "",
+		Pointer:         ptr,
+		ItemID:          []byte(i.ID),
+		GroupID:         GroupIDForItem(i),
+		AtMS:            scheduleAtMS,
+		Attempt:         attempt,
+		Sequential:      sequential,
+		ConstraintKeys:  EncodeConstraintKeys(i),
+		Payload:         payload,
+		RawKeyHash:      rawKeyHash,
+		KeySample:       keySample,
+		TrackSingleton:  queueNameForItem(i) == "",
+		FinalizeOnEmpty: opts.FinalizeOnEmpty,
 	}
 	if singleton != nil && singleton.Key != "" {
 		enqReq.HasSingletonKey = true
@@ -650,7 +652,7 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 		leaseDuration = s.opts.leaseTTL
 	}
 
-	targetHash := ItemIDHash(item.ID)
+	targetHash := itemIDHashForItem(item)
 	ptrHint, _ := s.pointerKeyForItem(ctx, item)
 	getReq := stqueue.GetItemReq{
 		ItemIDHash: targetHash,
@@ -836,7 +838,7 @@ func (s *Shard) ExtendLease(ctx context.Context, i queue.QueueItem, leaseID ulid
 	if leaseToken == 0 {
 		return nil, queue.ErrQueueItemLeaseMismatch
 	}
-	itemHash := ItemIDHash(i.ID)
+	itemHash := itemIDHashForItem(i)
 
 	newExpiryMS, err := s.client.ExtendLease(ctx, stqueue.ExtendLeaseReq{
 		ItemIDHash:    itemHash,
@@ -877,7 +879,7 @@ func (s *Shard) Requeue(ctx context.Context, i queue.QueueItem, at time.Time, op
 	idCopy := i.ID
 	i.Data.JobID = &idCopy
 
-	itemHash := ItemIDHash(i.ID)
+	itemHash := itemIDHashForItem(i)
 	if origLease != nil {
 		_, _, leaseToken := DecodeLeaseID(*origLease)
 		if leaseToken == 0 {
@@ -886,9 +888,19 @@ func (s *Shard) Requeue(ctx context.Context, i queue.QueueItem, at time.Time, op
 			}
 			return queue.ErrQueueItemNotFound
 		}
-		payload, err := EncodeQueueItem(i)
-		if err != nil {
-			return err
+		var (
+			payload        []byte
+			replacePayload bool
+		)
+		// Queue-generated KindFinalize jobs stay payload-free in the arena;
+		// requeue only updates schedule time and attempt count.
+		if i.Data.Kind != queue.KindFinalize {
+			var err error
+			payload, err = EncodeQueueItem(i)
+			if err != nil {
+				return err
+			}
+			replacePayload = true
 		}
 		var att uint32
 		if i.Data.Attempt > 0 {
@@ -896,14 +908,14 @@ func (s *Shard) Requeue(ctx context.Context, i queue.QueueItem, at time.Time, op
 		}
 		// Keep NewPointer nil on leased requeue so legacy buckets drain cleanly
 		// and preserve sequential mode and per-bucket telemetry.
-		err = s.client.Requeue(ctx, stqueue.RequeueReq{
+		err := s.client.Requeue(ctx, stqueue.RequeueReq{
 			ItemIDHash:     itemHash,
 			LeaseToken:     leaseToken,
 			NewAtMS:        at.UnixMilli(),
 			NewPointer:     nil,
 			Attempt:        &att,
 			Payload:        payload,
-			ReplacePayload: true,
+			ReplacePayload: replacePayload,
 			ClientID:       s.opts.clientID,
 		})
 		if err != nil {
@@ -1022,7 +1034,7 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 	}
 
 	seenTTLMS := s.idempotencyTTLMSForItem(ctx, i)
-	itemHash := ItemIDHash(i.ID)
+	itemHash := itemIDHashForItem(i)
 
 	if leaseToken != 0 {
 		err := s.client.AckLease(ctx, stqueue.AckLeaseReq{
@@ -1343,8 +1355,29 @@ func itemMatchesPartition(ctx context.Context, qi queue.QueueItem, scope queue.S
 // Readers & InsightsOperations
 // -----------------------------------------------------------------------------
 
+// InspectTrackedRun implements queue.QueueRunInspector. It returns the exact
+// WAL-tracked finalization state for runID, routing to a single queue shard
+// when scope yields a deterministic L4 and fanning out safely otherwise.
+func (s *Shard) InspectTrackedRun(ctx context.Context, scope queue.Scope, runID ulid.ULID) (queue.RunFinalizationStatus, error) {
+	scopeL4 := s.groupScopeForScope(scope, "")
+	resp, err := s.client.InspectRun(ctx, scopeL4, [16]byte(runID))
+	if err != nil {
+		return queue.RunFinalizationStatus{}, err
+	}
+	return queue.RunFinalizationStatus{
+		NormalJobs: resp.NormalJobs,
+		Finalizing: resp.Finalizing,
+		Tracked:    resp.Tracked,
+	}, nil
+}
+
 func (s *Shard) LoadQueueItem(ctx context.Context, itemID string) (*queue.QueueItem, error) {
 	stored, err := s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ItemIDHash(itemID)})
+	if errors.Is(err, stqueue.ErrNotFound) {
+		if fKey, ok := parseFinalizeJobIDHash(itemID); ok {
+			stored, err = s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: fKey})
+		}
+	}
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {
 			return nil, queue.ErrQueueItemNotFound
@@ -1358,10 +1391,19 @@ func (s *Shard) ItemExists(ctx context.Context, scope queue.Scope, jobID string)
 	// groupScopeForScope returns zero when scope.IsSystem is true (without a
 	// queue name, e.g. cron checks) or when bucketFn != nil, avoiding a
 	// guaranteed-wrong 1st hop before scatter-gather.
+	groupScope := s.groupScopeForScope(scope, "")
 	_, err := s.client.GetItem(ctx, stqueue.GetItemReq{
 		ItemIDHash: ItemIDHash(jobID),
-		GroupScope: s.groupScopeForScope(scope, ""),
+		GroupScope: groupScope,
 	})
+	if errors.Is(err, stqueue.ErrNotFound) {
+		if fKey, ok := parseFinalizeJobIDHash(jobID); ok {
+			_, err = s.client.GetItem(ctx, stqueue.GetItemReq{
+				ItemIDHash: fKey,
+				GroupScope: groupScope,
+			})
+		}
+	}
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {
 			return false, nil
