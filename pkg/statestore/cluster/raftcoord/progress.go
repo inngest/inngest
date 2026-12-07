@@ -1,7 +1,6 @@
 package raftcoord
 
 import (
-	"cmp"
 	"errors"
 	"io"
 	"sync"
@@ -139,7 +138,7 @@ var (
 	errRPCNotJoined  = errors.New("raftcoord: refused, this process has not joined a Raft cluster")
 	errVoteNotVoter  = errors.New("raftcoord: vote refused, this server is not a voter in its own configuration")
 	errVoteNotMember = errors.New("raftcoord: vote refused, this server is not a member of its own configuration")
-	errVoteCandidate = errors.New("raftcoord: vote refused, the candidate is not a member of the configuration of this server")
+	errVoteLogBehind = errors.New("raftcoord: vote refused, the log of the candidate is behind the log of this server")
 )
 
 // rpcGate refuses inbound Raft RPCs that this process must not answer.
@@ -157,10 +156,10 @@ type rpcGate struct {
 	// latest configuration and no other server of that configuration has its
 	// Raft address.  it is nil until the Raft instance exists.
 	mayVote atomic.Pointer[func() bool]
-	// hasServer reports whether a server with the ID, or with the Raft
-	// address when the ID is empty, is in the latest configuration of this
-	// server.  it is nil until the Raft instance exists.
-	hasServer atomic.Pointer[func(id raft.ServerID, addr raft.ServerAddress) bool]
+	// lastEntry returns the index and term of the last entry of the Raft
+	// log of this server, or of its last snapshot when that is newer.  it is
+	// nil until the Raft instance exists.
+	lastEntry atomic.Pointer[func() (index, term uint64)]
 
 	once sync.Once
 	out  chan raft.RPC
@@ -172,10 +171,11 @@ type rpcGate struct {
 // RequestPreVote also need this server in its own configuration, as a voter
 // or a nonvoter.  a nonvoter that refuses votes stops every election when the
 // leader dies after it committed the promotion of that nonvoter.  RequestVote
-// also needs the candidate in that configuration.  without it, a removed
-// server that did not learn of its removal raises the term of the voters in
-// each election.  TimeoutNow needs this server to be a voter, so leadership
-// never moves to a nonvoter.
+// also needs a candidate log that is not behind the log of this server, and a
+// refused request leaves the term of this server unchanged.  without it, a
+// removed server that did not learn of its removal raises the term of each
+// voter that has the removal entry.  TimeoutNow needs this server to be a
+// voter, so leadership never moves to a nonvoter.
 func (g *rpcGate) refusal(cmd any) error {
 	switch cmd.(type) {
 	case *raft.RequestVoteRequest, *raft.RequestPreVoteRequest:
@@ -187,10 +187,13 @@ func (g *rpcGate) refusal(cmd any) error {
 			return errVoteNotMember
 		}
 		if req, ok := cmd.(*raft.RequestVoteRequest); ok {
-			has := g.hasServer.Load()
-			addr := raft.ServerAddress(cmp.Or(string(req.Addr), string(req.Candidate)))
-			if has == nil || !(*has)(raft.ServerID(req.ID), addr) {
-				return errVoteCandidate
+			last := g.lastEntry.Load()
+			if last == nil {
+				return errVoteLogBehind
+			}
+			index, term := (*last)()
+			if req.LastLogTerm < term || (req.LastLogTerm == term && req.LastLogIndex < index) {
+				return errVoteLogBehind
 			}
 		}
 	case *raft.TimeoutNowRequest:

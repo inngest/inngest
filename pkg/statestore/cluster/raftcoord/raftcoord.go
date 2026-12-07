@@ -473,8 +473,8 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	c.gate.isVoter.Store(&isVoter)
 	mayVote := c.selfMayVote
 	c.gate.mayVote.Store(&mayVote)
-	hasServer := c.hasServer
-	c.gate.hasServer.Store(&hasServer)
+	lastEntry := c.lastLogEntry
+	c.gate.lastEntry.Store(&lastEntry)
 	c.observer = raft.NewObserver(nil, false, c.onRaftObservation)
 	c.raft.RegisterObserver(c.observer)
 	c.bgWG.Add(2)
@@ -583,19 +583,19 @@ func (c *RaftCoordinator) selfMayVote() bool {
 	return member
 }
 
-// hasServer reports whether the latest Raft configuration of this server has
-// a server with the ID, or with the Raft address when the ID is empty.
-func (c *RaftCoordinator) hasServer(id raft.ServerID, addr raft.ServerAddress) bool {
-	f := c.raft.GetConfiguration()
-	if f.Error() != nil {
-		return false
+// lastLogEntry returns the index and term of the last entry of the Raft log
+// of this server, or of its last snapshot when that is newer.  requestVote of
+// hashicorp/raft compares the same two values with those of the candidate.
+func (c *RaftCoordinator) lastLogEntry() (index, term uint64) {
+	s := c.raft.Stats()
+	logIndex, _ := strconv.ParseUint(s["last_log_index"], 10, 64)
+	logTerm, _ := strconv.ParseUint(s["last_log_term"], 10, 64)
+	snapIndex, _ := strconv.ParseUint(s["last_snapshot_index"], 10, 64)
+	snapTerm, _ := strconv.ParseUint(s["last_snapshot_term"], 10, 64)
+	if logIndex >= snapIndex {
+		return logIndex, logTerm
 	}
-	for _, srv := range f.Configuration().Servers {
-		if (id != "" && srv.ID == id) || (id == "" && srv.Address == addr) {
-			return true
-		}
-	}
-	return false
+	return snapIndex, snapTerm
 }
 
 // NewInmemTransport creates an in-memory HashiCorp Raft transport for tests.
