@@ -107,6 +107,16 @@ export function ActionButton(props: ButtonProps) {
   return <Button size="large" className="w-full text-sm" {...props} />;
 }
 
+/** Disabling a focused input while pending drops focus to the page, so put it
+ * back when the request ends and the screen is still shown. */
+export function useRefocusAfterPending(pending: boolean, focus: () => void) {
+  const wasPending = useRef(pending);
+  useEffect(() => {
+    if (wasPending.current && !pending) focus();
+    wasPending.current = pending;
+  });
+}
+
 /** Keep rapid clicks and rejected adapters safe even before pending props are updated. */
 export function useAction(suppliedPending = false) {
   const busy = useRef(false);

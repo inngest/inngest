@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
 import { codeErrors, phoneErrors } from './copy';
@@ -9,6 +9,7 @@ import {
   Heading,
   Panel,
   useAction,
+  useRefocusAfterPending,
 } from './shared';
 import { VerificationSteps } from './VerificationSteps';
 import { OTPInput } from './OTPInput';
@@ -26,6 +27,8 @@ export function PhoneScreen({
   setPhone: (phone: string) => void;
 }) {
   const action = useAction(state.pending);
+  const input = useRef<HTMLInputElement>(null);
+  useRefocusAfterPending(action.pending, () => input.current?.focus());
   const [validationError, setValidationError] = useState<string>();
   const [edited, setEdited] = useState(false);
   const error =
@@ -73,6 +76,7 @@ export function PhoneScreen({
               +1
             </div>
             <Input
+              ref={input}
               id="verification-phone"
               type="tel"
               inputMode="tel"
@@ -113,6 +117,12 @@ export function CodeScreen({ state, actions }: Props) {
   const [code, setCode] = useState<string[]>(Array(6).fill(''));
   const [edited, setEdited] = useState(false);
   const action = useAction(state.pending);
+  const form = useRef<HTMLFormElement>(null);
+  useRefocusAfterPending(action.pending, () =>
+    form.current
+      ?.querySelector<HTMLInputElement>('input:not(:disabled)')
+      ?.focus(),
+  );
   const limited = state.codeError === 'too-many-attempts';
   const expired = state.codeError === 'expired';
   const error =
@@ -141,6 +151,7 @@ export function CodeScreen({ state, actions }: Props) {
         </div>
       </Heading>
       <form
+        ref={form}
         className="flex flex-col gap-5"
         aria-busy={action.pending}
         onSubmit={(event) => {

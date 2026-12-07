@@ -217,6 +217,29 @@ describe('phone and code interactions', () => {
       ),
     ).toEqual(['9', '2', '3']);
   });
+  it('returns focus to the phone input after a failed send', async () => {
+    let fail = () => {};
+    const actions = callbacks();
+    actions.onSendCode = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => (fail = () => reject(new Error()))),
+    );
+    setup(scenarioState('happy'), actions);
+    const input = screen.getByLabelText<HTMLInputElement>('Mobile number');
+    fireEvent.change(input, { target: { value: '4155550132' } });
+    input.focus();
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(input.disabled).toBe(true));
+    // Browsers drop focus from an input when it's disabled; jsdom doesn't,
+    // so move it away by hand.
+    const elsewhere = document.body.appendChild(
+      document.createElement('button'),
+    );
+    elsewhere.focus();
+    await act(async () => fail());
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    elsewhere.remove();
+  });
   it('keeps cooldown and attempt-limit actions disabled, but lets expired codes be resent', async () => {
     const actions = callbacks();
     const { rerender } = setup(scenarioState('sms-cooldown'), actions);
