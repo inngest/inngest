@@ -25,7 +25,7 @@ import (
 // TestQueueNodeFailClosedAndSharedCacheBudget verifies:
 //   - openShardFS for ShardKindQueue creates only shard-<id>/{queue,queue-idx,catchup}
 //     and never cold/aux/kv;
-//   - mountShard mounts QueueShard for ShardKindQueue and fails closed on unknown kinds;
+//   - mountShardsParallel mounts QueueShard for ShardKindQueue and fails closed on unknown kinds;
 //   - Node.mapFencedError preserves stqueue.ErrMutationOutcomeUnknown and converts
 //     stqueue.ErrFenced into *NotPrimaryError;
 //   - ValidateSharedPebbleCacheBudget enforces combined KV + Queue memtables +
@@ -33,7 +33,7 @@ import (
 //   - mounting a Pebble KV shard and Pebble Queue shard on the same Node shares
 //     one *pebble.Cache and rejects mounts that exceed the combined budget.
 func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
-	t.Run("openShardFS, mountShard, and mapFencedError", func(t *testing.T) {
+	t.Run("openShardFS, mountShardsParallel, and mapFencedError", func(t *testing.T) {
 		dataDir := t.TempDir()
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 		n, err := NewNode(NodeConfig{
@@ -75,10 +75,10 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		_, statErr := os.Stat(filepath.Join(dataDir, "shard-13"))
 		require.True(t, os.IsNotExist(statErr), "unknown shard kind must not create shard directory")
 
-		// mountShard mounts a QueueShard with ReadyHub attached (not Engine/KV/Idem).
-		ms, err := n.mountShard(ShardRow{ShardID: 14, Kind: ShardKindQueue})
-		require.NoError(t, err)
-		require.NotNil(t, ms)
+		// mountShardsParallel mounts a QueueShard with ReadyHub attached (not Engine/KV/Idem).
+		mounted, mountErrs, _ := n.mountShardsParallel([]ShardRow{{ShardID: 14, Kind: ShardKindQueue}})
+		require.NoError(t, mountErrs[14])
+		require.NotNil(t, mounted[14])
 		require.NotNil(t, n.QueueShard(14))
 		require.NotNil(t, n.QueueShard(14).ReadyHub())
 		require.NotNil(t, n.Replica(14))
@@ -167,8 +167,8 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		t.Cleanup(func() { _ = n.Close() })
 
 		// Mount 1st Pebble shard (KV).
-		_, err = n.mountShard(ShardRow{ShardID: 1, Kind: ShardKindKV})
-		require.NoError(t, err)
+		_, mountErrs, _ := n.mountShardsParallel([]ShardRow{{ShardID: 1, Kind: ShardKindKV}})
+		require.NoError(t, mountErrs[1])
 		kvCnt, qCnt := n.mountedPebbleCounts()
 		require.Equal(t, 1, kvCnt)
 		require.Equal(t, 0, qCnt)
@@ -179,8 +179,8 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		require.NotNil(t, sharedCache)
 
 		// Mount 2nd Pebble shard (Queue): must reuse the exact same *pebble.Cache.
-		_, err = n.mountShard(ShardRow{ShardID: 2, Kind: ShardKindQueue})
-		require.NoError(t, err)
+		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 2, Kind: ShardKindQueue}})
+		require.NoError(t, mountErrs[2])
 		kvCnt, qCnt = n.mountedPebbleCounts()
 		require.Equal(t, 1, kvCnt)
 		require.Equal(t, 1, qCnt)
@@ -191,13 +191,13 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		require.Same(t, sharedCache, afterQueueCache, "KV and Queue Pebble shards must share one *pebble.Cache")
 
 		// Mounting a 2nd Queue Pebble shard exceeds combined budget (32 MiB > 24 MiB).
-		_, err = n.mountShard(ShardRow{ShardID: 3, Kind: ShardKindQueue})
-		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 3, Kind: ShardKindQueue}})
+		require.ErrorIs(t, mountErrs[3], statestore.ErrInvalidArg)
 		require.Nil(t, n.QueueShard(3))
 
 		// Mounting a 2nd KV Pebble shard also exceeds combined budget (32 MiB > 24 MiB).
-		_, err = n.mountShard(ShardRow{ShardID: 4, Kind: ShardKindKV})
-		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 4, Kind: ShardKindKV}})
+		require.ErrorIs(t, mountErrs[4], statestore.ErrInvalidArg)
 		require.Nil(t, n.KVShard(4))
 
 		kvCnt, qCnt = n.mountedPebbleCounts()

@@ -938,7 +938,7 @@ func TestKVPrereqShardKindKVTableAndRouting(t *testing.T) {
 	require.ErrorContains(t, bad2.ValidateInvariants(), "kv slot table has 0 slots")
 }
 
-// TestKVPrereqFailClosedSwitches verifies that Node.openShardFS, Node.mountShard,
+// TestKVPrereqFailClosedSwitches verifies that Node.openShardFS, Node.mountShardsParallel,
 // and NewReplica fail closed on unknown ShardKinds and never silently fall into
 // ShardKindRun for ShardKindKV or unknown kinds.
 func TestKVPrereqFailClosedSwitches(t *testing.T) {
@@ -974,17 +974,17 @@ func TestKVPrereqFailClosedSwitches(t *testing.T) {
 	_, statErr = os.Stat(filepath.Join(dataDir, "shard-8"))
 	require.True(t, os.IsNotExist(statErr), "unknown shard kind must not create directories")
 
-	// mountShard mounts a KVShard for ShardKindKV (never opens a run engine)
-	// and fails closed for unknown ShardKind(99).
-	ms9, err := n.mountShard(ShardRow{ShardID: 9, Kind: ShardKindKV})
-	require.NoError(t, err)
-	require.NotNil(t, ms9)
+	// mountShardsParallel mounts a KVShard for ShardKindKV (never opens a run
+	// engine) and fails closed for unknown ShardKind(99).
+	mounted, mountErrs, _ := n.mountShardsParallel([]ShardRow{{ShardID: 9, Kind: ShardKindKV}})
+	require.NoError(t, mountErrs[9])
+	require.NotNil(t, mounted[9])
 	require.Nil(t, n.Engine(9))
 	require.NotNil(t, n.KVShard(9))
 	require.NotNil(t, n.Replica(9))
 
-	_, err = n.mountShard(ShardRow{ShardID: 10, Kind: ShardKind(99)})
-	require.ErrorIs(t, err, ErrInvalidCommand)
+	_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 10, Kind: ShardKind(99)}})
+	require.ErrorIs(t, mountErrs[10], ErrInvalidCommand)
 	require.Nil(t, n.Engine(10))
 
 	// NewReplica fails closed on unknown ShardKind(99) and on non-KV Store with Kind==0.

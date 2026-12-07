@@ -73,7 +73,7 @@ func primaryRunRecords(t *testing.T, clk *sim.SimClock, id statev2.ID) []wal.Rec
 }
 
 // openFollowerEngine opens a run shard engine with the options that
-// Node.mountShard uses.
+// Node.openShardForMount uses.
 func openFollowerEngine(t *testing.T, clk *sim.SimClock, walFS, coldFS *sim.SimFS) *engine.Engine {
 	t.Helper()
 	eng, err := engine.New(

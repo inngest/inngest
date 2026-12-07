@@ -15,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 type pacingNode struct {
@@ -58,7 +59,7 @@ func newPacingNode(
 	eng, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithShardID(shardID),
-		engine.WithArenaBytes(32<<20),
+		engine.WithArenaBytes(128<<20),
 		engine.WithMaxOverflowBytes(32<<20),
 		engine.WithMaxRuns(1<<14),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(seed+100)), cold.WithSyncIO(true)),
@@ -319,10 +320,10 @@ func TestCatchupPacingSlowReplayConvergesWithoutLivelock(t *testing.T) {
 			if ticks%100 == 0 {
 				cl.renewLease()
 			}
-			if cl.primary.replica.CatchupPacingActive() {
+			if cl.primary.replica.CatchupPacingStats().Active {
 				observedPacing.Store(true)
 			}
-			if otherShardRep.IsCatchupPacingActive() {
+			if otherShardRep.CatchupPacingStats().Active {
 				observedOtherPaced.Store(true)
 			}
 			time.Sleep(100 * time.Microsecond)
@@ -392,14 +393,14 @@ func TestCatchupPacingSlowReplayConvergesWithoutLivelock(t *testing.T) {
 	if !observedPacing.Load() {
 		t.Fatalf("expected primary catchup pacing to activate under slow replay (write rate >> replay rate)")
 	}
-	if waits := cl.primary.replica.CatchupPacingWaitCount(); waits == 0 {
+	if waits := cl.primary.replica.CatchupPacingStats().WaitCount; waits == 0 {
 		t.Fatalf("expected primary pacing wait count > 0, got 0")
 	}
-	if observedOtherPaced.Load() || otherShardRep.CatchupPacingWaitCount() != 0 {
+	if observedOtherPaced.Load() || otherShardRep.CatchupPacingStats().WaitCount != 0 {
 		t.Fatalf("unrelated shard 2 was falsely paced: active=%v waits=%d",
-			observedOtherPaced.Load(), otherShardRep.CatchupPacingWaitCount())
+			observedOtherPaced.Load(), otherShardRep.CatchupPacingStats().WaitCount)
 	}
-	if cl.primary.replica.CatchupPacingActive() {
+	if cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatalf("expected pacing to be OFF once follower reached InSync, stats=%+v",
 			cl.primary.replica.CatchupPacingStats())
 	}
@@ -464,7 +465,7 @@ func TestCatchupPacingFastReplayNeverFalselyPaced(t *testing.T) {
 			if ticks%100 == 0 {
 				cl.renewLease()
 			}
-			if cl.primary.replica.CatchupPacingActive() {
+			if cl.primary.replica.CatchupPacingStats().Active {
 				observedPacing.Store(true)
 			}
 			time.Sleep(100 * time.Microsecond)
@@ -521,9 +522,9 @@ func TestCatchupPacingFastReplayNeverFalselyPaced(t *testing.T) {
 	if !cl.followerInSync() {
 		t.Fatalf("follower did not reach InSync")
 	}
-	if observedPacing.Load() || cl.primary.replica.CatchupPacingWaitCount() != 0 {
+	if observedPacing.Load() || cl.primary.replica.CatchupPacingStats().WaitCount != 0 {
 		t.Fatalf("fast replay must never falsely trigger pacing: observedActive=%v waits=%d stats=%+v",
-			observedPacing.Load(), cl.primary.replica.CatchupPacingWaitCount(), cl.primary.replica.CatchupPacingStats())
+			observedPacing.Load(), cl.primary.replica.CatchupPacingStats().WaitCount, cl.primary.replica.CatchupPacingStats())
 	}
 	cl.assertParity()
 }
@@ -592,7 +593,7 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 				t.Fatalf("pass %d check: want OK=true EOF=false, got %+v", pass, resp)
 			}
 		}
-		if !cl.primary.replica.CatchupPacingActive() {
+		if !cl.primary.replica.CatchupPacingStats().Active {
 			t.Fatalf("expected pacing active after %d non-shrinking passes", catchupPhase3aPaceAfterNoShrink)
 		}
 
@@ -607,10 +608,10 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 			blockedWriteDone <- cl.writeOne(cl.ctx)
 		}()
 		deadline := time.Now().Add(2 * time.Second)
-		for cl.primary.replica.CatchupPacingWaitCount() == 0 && time.Now().Before(deadline) {
+		for cl.primary.replica.CatchupPacingStats().WaitCount == 0 && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
-		if cl.primary.replica.CatchupPacingWaitCount() == 0 {
+		if cl.primary.replica.CatchupPacingStats().WaitCount == 0 {
 			t.Fatal("expected second primary write to enter waitCatchupPace")
 		}
 
@@ -624,14 +625,14 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 		// release pacing promptly.
 		cl.clk.Advance(stallTimeout + 10*time.Millisecond)
 		deadline = time.Now().Add(2 * time.Second)
-		for (cl.primary.replica.ActiveCatchupSessions() > 0 || cl.primary.replica.CatchupPacingActive()) && time.Now().Before(deadline) {
+		for (cl.primary.replica.ActiveCatchupSessions() > 0 || cl.primary.replica.CatchupPacingStats().Active) && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
 		if cl.primary.replica.ActiveCatchupSessions() != 0 {
 			t.Fatalf("expected stalled session aborted at 1x StallTimeout, still have %d active",
 				cl.primary.replica.ActiveCatchupSessions())
 		}
-		if cl.primary.replica.CatchupPacingActive() {
+		if cl.primary.replica.CatchupPacingStats().Active {
 			t.Fatalf("expected pacing released immediately after stall abort, stats=%+v",
 				cl.primary.replica.CatchupPacingStats())
 		}
@@ -661,8 +662,8 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 		if !startResp.OK {
 			t.Fatalf("HandleCatchupStart failed: %s", startResp.ErrMsg)
 		}
-		cl.primary.replica.Replicator().SetCatchupSessionPacing(startResp.SessionID, 10*time.Millisecond)
-		if !cl.primary.replica.CatchupPacingActive() {
+		cl.primary.replica.Replicator().SetCatchupSessionPacing(startResp.SessionID, "", 10*time.Millisecond)
+		if !cl.primary.replica.CatchupPacingStats().Active {
 			t.Fatal("expected pacing active")
 		}
 
@@ -673,12 +674,12 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 		}
 
 		deadline := time.Now().Add(2 * time.Second)
-		for (cl.primary.replica.ActiveCatchupSessions() > 0 || cl.primary.replica.CatchupPacingActive()) && time.Now().Before(deadline) {
+		for (cl.primary.replica.ActiveCatchupSessions() > 0 || cl.primary.replica.CatchupPacingStats().Active) && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
-		if cl.primary.replica.ActiveCatchupSessions() != 0 || cl.primary.replica.CatchupPacingActive() {
+		if cl.primary.replica.ActiveCatchupSessions() != 0 || cl.primary.replica.CatchupPacingStats().Active {
 			t.Fatalf("expected disconnect to abort session and release pacing: sessions=%d active=%v",
-				cl.primary.replica.ActiveCatchupSessions(), cl.primary.replica.CatchupPacingActive())
+				cl.primary.replica.ActiveCatchupSessions(), cl.primary.replica.CatchupPacingStats().Active)
 		}
 	})
 
@@ -696,7 +697,7 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 		})
 		defer rep.Stop()
 
-		rep.SetCatchupSessionPacing(99, 50*time.Millisecond)
+		rep.SetCatchupSessionPacing(99, "", 50*time.Millisecond)
 		// First call consumes slot at MonoNow()=0 and sets nextMono=50ms.
 		if err := rep.waitCatchupPace(context.Background()); err != nil {
 			t.Fatalf("first waitCatchupPace: %v", err)
@@ -709,7 +710,7 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 			errCh <- rep.waitCatchupPace(cancelCtx)
 		}()
 		deadline := time.Now().Add(time.Second)
-		for rep.CatchupPacingWaitCount() == 0 && time.Now().Before(deadline) {
+		for rep.CatchupPacingStats().WaitCount == 0 && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
 		cancel()
@@ -728,7 +729,7 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 			errCh2 <- rep.waitCatchupPace(context.Background())
 		}()
 		deadline = time.Now().Add(time.Second)
-		for rep.CatchupPacingWaitCount() < 2 && time.Now().Before(deadline) {
+		for rep.CatchupPacingStats().WaitCount < 2 && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
 		rep.Stop()
@@ -740,7 +741,7 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("waitCatchupPace did not unblock on Replicator.Stop()")
 		}
-		if rep.IsCatchupPacingActive() {
+		if rep.CatchupPacingStats().Active {
 			t.Fatal("expected pacing inactive after Replicator.Stop()")
 		}
 	})
@@ -775,7 +776,7 @@ func TestCatchupPacingNeedCatchupSessionStartsPaced(t *testing.T) {
 		}
 		if err == nil && msgID == MsgCatchupStartReq && observeStartPaced.Load() {
 			if sr, decErr := DecodeCatchupStartResp(resp); decErr == nil && sr.OK {
-				if cl.primary.replica.CatchupPacingActive() {
+				if cl.primary.replica.CatchupPacingStats().Active {
 					startSawPaced.Store(true)
 				}
 			}
@@ -805,7 +806,7 @@ func TestCatchupPacingNeedCatchupSessionStartsPaced(t *testing.T) {
 	if !rep.IsPeerNeedCatchupPaced(cl.follower.id) {
 		t.Fatal("expected primary replicator to latch need_catchup pacing for evicted expanding peer")
 	}
-	if cl.primary.replica.CatchupPacingActive() {
+	if cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatal("pacing must be OFF while idle before retry session starts")
 	}
 
@@ -854,7 +855,7 @@ func TestCatchupPacingNeedCatchupSessionStartsPaced(t *testing.T) {
 	if !cl.followerInSync() {
 		t.Fatal("follower did not reach InSync after need_catchup retry")
 	}
-	if cl.primary.replica.CatchupPacingActive() {
+	if cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatalf("expected pacing OFF after reaching InSync, stats=%+v", cl.primary.replica.CatchupPacingStats())
 	}
 	if rep.IsPeerNeedCatchupPaced(cl.follower.id) {
@@ -920,12 +921,12 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 		if resp.EOF {
 			t.Fatalf("pass %d closed early with gap > CloseAt", pass)
 		}
-		if pass < catchupPhase3aUnpacedPassBudget && cl.primary.replica.CatchupPacingActive() {
+		if pass < catchupPhase3aUnpacedPassBudget && cl.primary.replica.CatchupPacingStats().Active {
 			t.Fatalf("pacing activated prematurely at pass %d before budget expiry", pass)
 		}
 	}
 
-	if !cl.primary.replica.CatchupPacingActive() {
+	if !cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatal("expected pacing to activate on Phase 3a pass budget expiry instead of closing")
 	}
 
@@ -937,7 +938,7 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 		t.Fatalf("converged check: want OK=true EOF=true, got %+v", resp)
 	}
 	// Pacing stays active until CatchupDone/InSync or abort (clause d).
-	if !cl.primary.replica.CatchupPacingActive() {
+	if !cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatal("expected pacing to remain active through Phase 3b until CatchupDone/InSync or abort")
 	}
 
@@ -951,7 +952,7 @@ func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 	if !doneResp.OK {
 		t.Fatalf("HandleCatchupDone(Abort) failed: %+v", doneResp)
 	}
-	if cl.primary.replica.CatchupPacingActive() {
+	if cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatal("expected pacing released immediately on CatchupDone(Abort)")
 	}
 }
@@ -1174,7 +1175,7 @@ func TestCatchupPacingMonoNowZeroTimeBudget(t *testing.T) {
 		}); !resp.OK || resp.EOF {
 			t.Fatalf("second check: %+v", resp)
 		}
-		if !cl.primary.replica.CatchupPacingActive() {
+		if !cl.primary.replica.CatchupPacingStats().Active {
 			t.Fatal("expected Phase 3a time-budget pacing active when started at MonoNow()==0")
 		}
 	})
@@ -1240,8 +1241,8 @@ func TestCatchupPacingStaleExpandingCleared(t *testing.T) {
 		if !startResp.OK {
 			t.Fatalf("HandleCatchupStart: %s", startResp.ErrMsg)
 		}
-		primary.replica.Replicator().SetCatchupSessionPacing(startResp.SessionID, 15*time.Millisecond)
-		if !primary.replica.CatchupPacingActive() {
+		primary.replica.Replicator().SetCatchupSessionPacing(startResp.SessionID, "", 15*time.Millisecond)
+		if !primary.replica.CatchupPacingStats().Active {
 			t.Fatal("expected pacing active before CatchupDone")
 		}
 
@@ -1267,7 +1268,7 @@ func TestCatchupPacingStaleExpandingCleared(t *testing.T) {
 		cl.seedCold(2)
 
 		rep := cl.primary.replica.Replicator()
-		rep.SetCatchupSessionPacing(9201, 20*time.Millisecond)
+		rep.SetCatchupSessionPacing(9201, "", 20*time.Millisecond)
 		rep.TransferSessionPacingToExpanding(9201, cl.follower.id, 30*time.Second)
 		if stats := rep.CatchupPacingStats(); !stats.Active || stats.ExpandingPeers != 1 {
 			t.Fatalf("expected 1 expanding pacing entry before HandleCatchupStart, got %+v", stats)
@@ -1337,7 +1338,7 @@ func TestCatchupPacingStaleExpandingCleared(t *testing.T) {
 
 		// Transfer pacing into expanding for f1, then RegisterExpanding with
 		// boot-old (p.expanding == true, p.tableExpanding == false).
-		rep.SetCatchupSessionPacing(9301, 20*time.Millisecond)
+		rep.SetCatchupSessionPacing(9301, "", 20*time.Millisecond)
 		rep.TransferSessionPacingToExpanding(9301, "f1", 30*time.Second)
 		if !rep.RegisterExpanding("f1", "boot-old", 1) {
 			t.Fatal("RegisterExpanding failed")
@@ -1355,7 +1356,7 @@ func TestCatchupPacingStaleExpandingCleared(t *testing.T) {
 			t.Fatalf("Replicate: %v", err)
 		}
 		deadline := time.Now().Add(2 * time.Second)
-		for (!acked.Load() || rep.IsCatchupPacingActive()) && time.Now().Before(deadline) {
+		for (!acked.Load() || rep.CatchupPacingStats().Active) && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
 		if !acked.Load() {
@@ -1367,11 +1368,15 @@ func TestCatchupPacingStaleExpandingCleared(t *testing.T) {
 	})
 }
 
-// TestCatchupPacingIntervalDecreaseClampsNextMono verifies that when the active
-// pacing interval drops (e.g., a slower catchup session ends while a faster one
-// remains), recomputePacingLocked clamps pacingNextMono to now+maxInterval so
-// woken writers do not spin for the old slower interval or inflate waitCount.
-func TestCatchupPacingIntervalDecreaseClampsNextMono(t *testing.T) {
+// TestCatchupPacingSlotsGoInArrivalOrder checks that paced writes get their
+// slots in arrival order, one pace interval apart.  each write waits about one
+// interval for each write before it, and only the write of a slot wakes when
+// the slot comes.
+func TestCatchupPacingSlotsGoInArrivalOrder(t *testing.T) {
+	const (
+		interval = 10 * time.Millisecond
+		writers  = 5
+	)
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	rep := NewReplicator(ReplicatorConfig{
 		ShardID:  1,
@@ -1384,66 +1389,217 @@ func TestCatchupPacingIntervalDecreaseClampsNextMono(t *testing.T) {
 		Tail:     NewTail(1<<20, 64),
 	})
 	defer rep.Stop()
+	rep.SetCatchupSessionPacing(1, "f1", interval)
 
-	rep.SetCatchupSessionPacing(1, 50*time.Millisecond)
-	rep.SetCatchupSessionPacing(2, 5*time.Millisecond)
-
-	// First call succeeds immediately at now=0 and sets pacingNextMono=50ms.
+	// the first write gets the slot at the current time and does not wait.
 	if err := rep.waitCatchupPace(context.Background()); err != nil {
 		t.Fatalf("first waitCatchupPace: %v", err)
 	}
-
-	// Second call blocks waiting for pacingNextMono=50ms.
-	done := make(chan error, 1)
-	go func() {
-		done <- rep.waitCatchupPace(context.Background())
-	}()
-	deadline := time.Now().Add(time.Second)
-	for rep.CatchupPacingWaitCount() < 1 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if rep.CatchupPacingWaitCount() < 1 {
-		t.Fatal("expected second waitCatchupPace to block")
-	}
-
-	// Advance 1ms and remove the slow 50ms session; remaining interval is 5ms,
-	// so pacingNextMono must clamp from 50ms down to 1ms + 5ms = 6ms.
-	clk.Advance(time.Millisecond)
-	rep.ClearCatchupSessionPacing(1)
-
-	rep.pacingMu.Lock()
-	gotNext := rep.pacingNextMono
-	rep.pacingMu.Unlock()
-	if gotNext != 6*time.Millisecond {
-		t.Fatalf("pacingNextMono = %v, want 6ms after clamping to now+maxInterval", gotNext)
-	}
-
-	// Advancing by 5ms (to now=6ms, well before the old 50ms!) must unblock
-	// the writer immediately without spinning.
-	clk.Advance(5 * time.Millisecond)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("waitCatchupPace returned error: %v", err)
+	done := make(chan int, writers)
+	for i := range writers {
+		go func() {
+			if err := rep.waitCatchupPace(context.Background()); err != nil {
+				t.Errorf("writer %d: %v", i, err)
+			}
+			done <- i
+		}()
+		// writer i waits before writer i+1 arrives.
+		deadline := time.Now().Add(5 * time.Second)
+		for rep.CatchupPacingStats().WaitCount < uint64(i+1) && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Microsecond)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("writer did not unblock at clamped pacingNextMono (6ms)")
+		if got := rep.CatchupPacingStats().WaitCount; got != uint64(i+1) {
+			t.Fatalf("writer %d did not start to wait (waits=%d)", i, got)
+		}
 	}
-	if waits := rep.CatchupPacingWaitCount(); waits > 2 {
-		t.Fatalf("expected <= 2 pacing waits after interval decrease, got %d", waits)
+	for want := range writers {
+		clk.Advance(interval)
+		select {
+		case got := <-done:
+			if got != want {
+				t.Fatalf("slot %d went to writer %d, want writer %d", want+1, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no writer finished at slot %d", want+1)
+		}
+		select {
+		case got := <-done:
+			t.Fatalf("writer %d finished before its slot", got)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if got := rep.CatchupPacingStats().WaitCount; got != writers {
+		t.Fatalf("pacing waits = %d, want %d (one wait for each write)", got, writers)
 	}
 }
 
-// TestCatchupPacingMonotonicIntervalAndRetryLatchSurvivesAbort verifies:
-//   - paceInterval stays non-decreasing once paced (no sawtooth oscillation on a
-//     single fast shrinking batch).
-//   - needCatchupPaced latch stays active across an aborted retry session until
-//     the peer actually reaches InSync (aligned with CatchupSession.tla).
-func TestCatchupPacingMonotonicIntervalAndRetryLatchSurvivesAbort(t *testing.T) {
+// TestCatchupPacingEndsAtBudget checks that a follower that replays slower
+// than the paced writes does not keep the shard paced for ever.  the primary
+// aborts the session when it has been paced for catchupPacingBudgetStalls
+// times CatchupStallTimeout, and the shard writes are no longer paced.
+func TestCatchupPacingEndsAtBudget(t *testing.T) {
+	const stallTimeout = 200 * time.Millisecond
+	cl := newPacingCluster(t, 32, 128, stallTimeout)
+	cl.seedCold(2)
+	startResp := cl.primary.replica.HandleCatchupStart(cl.ctx, CatchupStartReqMsg{
+		ShardID:           cl.shardID,
+		Epoch:             1,
+		Term:              cl.primary.replica.CurrentTerm(),
+		SessionID:         9901,
+		FollowerID:        cl.follower.id,
+		NeedsFullSnapshot: true,
+	})
+	if !startResp.OK {
+		t.Fatalf("HandleCatchupStart: %s", startResp.ErrMsg)
+	}
+	for range 20 {
+		if err := cl.writeOne(cl.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applied := startResp.SnapLSN
+	check := func() CatchupChunkRespMsg {
+		return cl.primary.replica.HandleCatchupBlockChunk(CatchupChunkReqMsg{
+			ShardID:   cl.shardID,
+			SessionID: startResp.SessionID,
+			Offset:    int64(applied),
+			Length:    catchupPhase3aCheckLen,
+		})
+	}
+	if resp := check(); !resp.OK || resp.EOF {
+		t.Fatalf("baseline check: %+v", resp)
+	}
+	step := stallTimeout / 4
+	budget := catchupPacingBudgetStalls * stallTimeout
+	var pacedAt time.Duration
+	for pass := 0; ; pass++ {
+		cl.renewLease()
+		cl.clk.Advance(step)
+		if err := cl.writeOne(cl.ctx); err != nil {
+			t.Fatalf("pass %d write: %v", pass, err)
+		}
+		if pass%2 == 0 {
+			applied++
+		}
+		resp := check()
+		now := cl.clk.MonoNow()
+		if pacedAt == 0 && cl.primary.replica.CatchupPacingStats().Active {
+			pacedAt = now
+		}
+		if !resp.OK {
+			if pacedAt == 0 {
+				t.Fatalf("pass %d: session aborted before pacing started: %s", pass, resp.ErrMsg)
+			}
+			if paced := now - pacedAt; paced < budget || paced > budget+step {
+				t.Fatalf("session aborted after %v of pacing, want %v", paced, budget)
+			}
+			break
+		}
+		if resp.EOF {
+			t.Fatalf("pass %d: the gap closed, the test needs a follower that falls behind", pass)
+		}
+		if pacedAt != 0 && now-pacedAt > budget+step {
+			t.Fatalf("shard still paced %v after pacing started, budget is %v (stats=%+v)",
+				now-pacedAt, budget, cl.primary.replica.CatchupPacingStats())
+		}
+	}
+	if st := cl.primary.replica.CatchupPacingStats(); st.Active || st.ActiveSessions != 0 {
+		t.Fatalf("shard is still paced after the abort: %+v", st)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for cl.primary.replica.ActiveCatchupSessions() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := cl.primary.replica.ActiveCatchupSessions(); n != 0 {
+		t.Fatalf("aborted session still pinned: %d sessions", n)
+	}
+}
+
+// TestCatchupPacingEndsWhenFollowerLeavesReplicas checks that UpdateMembers
+// ends the session pacing of a follower that left Replicas.  the follower
+// sends no more catchup requests, so without it the shard stays paced until
+// the session watchdog fires.
+func TestCatchupPacingEndsWhenFollowerLeavesReplicas(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	rep := NewReplicator(ReplicatorConfig{
+		ShardID:   1,
+		NodeID:    "n1",
+		Epoch:     1,
+		Term:      1,
+		Replicas:  []string{"n1", "f1", "f2"},
+		InSync:    []string{"n1"},
+		Clock:     clk,
+		Transport: NewMemTransport(clk).Client("n1"),
+		Tail:      NewTail(1<<20, 64),
+	})
+	defer rep.Stop()
+	rep.SetCatchupSessionPacing(1, "f1", 10*time.Millisecond)
+	rep.SetCatchupSessionPacing(2, "f2", 5*time.Millisecond)
+
+	rep.UpdateMembers(2, 1, []string{"n1", "f2"}, []string{"n1"}, nil)
+	st := rep.CatchupPacingStats()
+	if !st.Active || st.ActiveSessions != 1 || st.Interval != 5*time.Millisecond {
+		t.Fatalf("after f1 left: %+v, want only the session of f2", st)
+	}
+	rep.UpdateMembers(3, 1, []string{"n1"}, []string{"n1"}, nil)
+	if st := rep.CatchupPacingStats(); st.Active || st.ActiveSessions != 0 {
+		t.Fatalf("after f2 left: %+v, want no pacing", st)
+	}
+}
+
+// TestCatchupPacedWriteDoesNotBlockEngineClose checks that a paced primary
+// write waits for its slot after it releases the engine lifecycle lock.
+// Close, AppendTermBarrier and ResetFromColdSnapshot lock all of it, and
+// without this they wait behind every queued paced write.
+func TestCatchupPacedWriteDoesNotBlockEngineClose(t *testing.T) {
+	cl := newPacingCluster(t, 32, 128, 5*time.Second)
+	rep := cl.primary.replica.Replicator()
+	rep.SetCatchupSessionPacing(1, cl.follower.id, maxCatchupPaceInterval)
+	if err := cl.writeOne(cl.ctx); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	writeErr := make(chan error, 1)
+	go func() { writeErr <- cl.writeOne(cl.ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for rep.CatchupPacingStats().WaitCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Microsecond)
+	}
+	if rep.CatchupPacingStats().WaitCount == 0 {
+		t.Fatal("second write did not start to wait for its pacing slot")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- cl.primary.eng.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("engine Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		cl.clk.Advance(maxCatchupPaceInterval)
+		<-closed
+		t.Fatal("engine Close waited for a paced write")
+	}
+	cl.clk.Advance(maxCatchupPaceInterval)
+	select {
+	case err := <-writeErr:
+		if err != nil {
+			t.Fatalf("paced write: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("paced write did not finish at its slot")
+	}
+}
+
+// TestCatchupPacingIntervalFollowsReplayRateAndRetryLatchSurvivesAbort checks
+// that the pace interval is two times the measured replay time of one record,
+// so paced writes run at half the replay rate.  the interval gets shorter when
+// the replay gets faster.  it also checks that the paced start of the next
+// session stays after an aborted session until the peer is in InSync.
+func TestCatchupPacingIntervalFollowsReplayRateAndRetryLatchSurvivesAbort(t *testing.T) {
 	cl := newPacingCluster(t, 32, 128, 5*time.Second)
 	cl.seedCold(2)
 
-	// 1. Non-decreasing paceInterval while already paced.
+	// 1. the pace interval follows the measured replay rate.
 	startResp := cl.primary.replica.HandleCatchupStart(cl.ctx, CatchupStartReqMsg{
 		ShardID:           cl.shardID,
 		Epoch:             1,
@@ -1484,26 +1640,24 @@ func TestCatchupPacingMonotonicIntervalAndRetryLatchSurvivesAbort(t *testing.T) 
 			t.Fatalf("slow pass: %+v", resp)
 		}
 	}
-	pacedBefore := cl.primary.replica.CatchupPacingStats().Interval
-	if pacedBefore <= minCatchupPaceInterval {
-		t.Fatalf("expected paced interval > %v, got %v", minCatchupPaceInterval, pacedBefore)
+	// one record in 20ms is a replay rate of 50 records per second.
+	if got, want := cl.primary.replica.CatchupPacingStats().Interval, 40*time.Millisecond; got != want {
+		t.Fatalf("pace interval after slow passes = %v, want %v (half of the replay rate)", got, want)
 	}
-	// Now report a very fast shrinking batch (dt=1ms, dRecs=10 -> measured=min).
-	// paceInterval must NOT decrease below pacedBefore.
+	// 10 records in 1ms is a replay rate of 10000 records per second.
 	cl.clk.Advance(time.Millisecond)
 	applied += 10
 	if resp := check(applied); !resp.OK || resp.EOF {
 		t.Fatalf("fast shrinking pass: %+v", resp)
 	}
-	pacedAfter := cl.primary.replica.CatchupPacingStats().Interval
-	if pacedAfter < pacedBefore {
-		t.Fatalf("paceInterval decreased from %v to %v on fast shrinking batch (sawtooth regression)", pacedBefore, pacedAfter)
+	if got, want := cl.primary.replica.CatchupPacingStats().Interval, 200*time.Microsecond; got != want {
+		t.Fatalf("pace interval after a fast pass = %v, want %v (half of the replay rate)", got, want)
 	}
 	cl.primary.replica.abortCatchupSession(startResp.SessionID, ErrCatchupAborted)
 
-	// 2. needCatchupPaced latch survives an aborted retry session.
+	// 2. the paced start of the next session stays after an aborted session.
 	rep := cl.primary.replica.Replicator()
-	rep.MarkPeerNeedCatchupPaced(cl.follower.id)
+	rep.recordExpandingNeedCatchup(cl.follower.id)
 
 	retry1 := cl.primary.replica.HandleCatchupStart(cl.ctx, CatchupStartReqMsg{
 		ShardID:           cl.shardID,
@@ -1517,12 +1671,12 @@ func TestCatchupPacingMonotonicIntervalAndRetryLatchSurvivesAbort(t *testing.T) 
 	if !retry1.OK {
 		t.Fatalf("retry1 HandleCatchupStart: %s", retry1.ErrMsg)
 	}
-	if !cl.primary.replica.CatchupPacingActive() {
+	if !cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatal("expected retry1 to start paced")
 	}
 	// Abort retry1 before CatchupDone.
 	cl.primary.replica.abortCatchupSession(retry1.SessionID, ErrCatchupAborted)
-	if cl.primary.replica.CatchupPacingActive() {
+	if cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatal("expected pacing OFF while idle after retry1 abort")
 	}
 	if !rep.IsPeerNeedCatchupPaced(cl.follower.id) {
@@ -1542,7 +1696,7 @@ func TestCatchupPacingMonotonicIntervalAndRetryLatchSurvivesAbort(t *testing.T) 
 	if !retry2.OK {
 		t.Fatalf("retry2 HandleCatchupStart: %s", retry2.ErrMsg)
 	}
-	if !cl.primary.replica.CatchupPacingActive() {
+	if !cl.primary.replica.CatchupPacingStats().Active {
 		t.Fatal("expected retry2 to also start paced after retry1 aborted")
 	}
 	cl.primary.replica.abortCatchupSession(retry2.SessionID, ErrCatchupAborted)
@@ -1633,4 +1787,100 @@ func TestCatchupPacingPhase3aChecksGapWhenStream0NotInitialized(t *testing.T) {
 		t.Fatal("follower did not reach InSync")
 	}
 	cl.assertParity()
+}
+
+// TestCatchupChunkRejectsNegativeLength checks that a catchup chunk request
+// with a negative Length other than the gap check is refused.  without the
+// check, the primary takes it as a keepalive and the session stays open.
+func TestCatchupChunkRejectsNegativeLength(t *testing.T) {
+	cl := newPacingCluster(t, 32, 128, 5*time.Second)
+	cl.seedCold(2)
+	startResp := cl.primary.replica.HandleCatchupStart(cl.ctx, CatchupStartReqMsg{
+		ShardID:           cl.shardID,
+		Epoch:             1,
+		Term:              cl.primary.replica.CurrentTerm(),
+		SessionID:         9951,
+		FollowerID:        cl.follower.id,
+		NeedsFullSnapshot: true,
+	})
+	if !startResp.OK {
+		t.Fatalf("HandleCatchupStart: %s", startResp.ErrMsg)
+	}
+	req := func(name string, length int32) CatchupChunkRespMsg {
+		return cl.primary.replica.HandleCatchupBlockChunk(CatchupChunkReqMsg{
+			ShardID:   cl.shardID,
+			SessionID: startResp.SessionID,
+			Filename:  name,
+			Offset:    int64(startResp.SnapLSN),
+			Length:    length,
+		})
+	}
+	if resp := req("", 0); !resp.OK {
+		t.Fatalf("keepalive refused: %s", resp.ErrMsg)
+	}
+	if resp := req("", catchupPhase3aCheckLen); !resp.OK {
+		t.Fatalf("gap check refused: %s", resp.ErrMsg)
+	}
+	for _, length := range []int32{-2, -1 << 31} {
+		if resp := req("", length); resp.OK {
+			t.Fatalf("Length %d with no Filename was accepted: %+v", length, resp)
+		}
+	}
+	if resp := req("block-0", catchupPhase3aCheckLen); resp.OK {
+		t.Fatalf("Length %d with a Filename was accepted: %+v", catchupPhase3aCheckLen, resp)
+	}
+}
+
+// TestCatchupPacingWaitMetricIsMeasured checks that the pacing wait histogram
+// records the measured wait.  a wait that ends early when pacing stops counts
+// its real time, not the slot that it waited for.
+func TestCatchupPacingWaitMetricIsMeasured(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	m := &nodeMetrics{}
+	rep := NewReplicator(ReplicatorConfig{
+		ShardID:   1,
+		NodeID:    "n1",
+		Epoch:     1,
+		Term:      1,
+		Replicas:  []string{"n1"},
+		InSync:    []string{"n1"},
+		Clock:     clk,
+		Tail:      NewTail(1<<20, 64),
+		shardKind: ShardKindRun,
+		metrics:   m,
+	})
+	defer rep.Stop()
+	rep.SetCatchupSessionPacing(1, "f1", 50*time.Millisecond)
+	if err := rep.waitCatchupPace(context.Background()); err != nil {
+		t.Fatalf("first waitCatchupPace: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- rep.waitCatchupPace(context.Background()) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for rep.CatchupPacingStats().WaitCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Microsecond)
+	}
+	if rep.CatchupPacingStats().WaitCount == 0 {
+		t.Fatal("second write did not start to wait")
+	}
+	clk.Advance(3 * time.Millisecond)
+	rep.ClearCatchupSessionPacing(1)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("paced wait: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("paced wait did not end when pacing stopped")
+	}
+	k := shardKindIndex(ShardKindRun)
+	if got := m.catchupPacingWaits[k].Load(); got != 1 {
+		t.Fatalf("pacing wait count = %d, want 1", got)
+	}
+	// the boundaries are 1, 2, 5, 10, 25 and 50 ms.  3 ms is in the bucket
+	// up to 5 ms, and the 50 ms slot is in the bucket up to 50 ms.
+	buckets := m.catchupPacingWaitDur[k].Snapshot(metrics.StatestoreMaintenanceDurationBoundaries)
+	if buckets[2] != 1 {
+		t.Fatalf("pacing wait buckets = %v, want one wait of 3ms in the bucket up to 5ms", buckets)
+	}
 }

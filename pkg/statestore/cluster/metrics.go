@@ -478,6 +478,10 @@ type nodeMetrics struct {
 	catchupDur             [2][2]storemetrics.Hist
 	leaseRenewalDur        [2]storemetrics.Hist
 	stuckFencedEscalations atomic.Uint64
+	// catchupPacingWaits and catchupPacingWaitDur count the catchup pacing
+	// waits of primary writes and their measured time in milliseconds.
+	catchupPacingWaits   [shardKindCount]atomic.Int64
+	catchupPacingWaitDur [shardKindCount]storemetrics.Hist
 
 	events storemetrics.Events
 
@@ -522,10 +526,9 @@ type nodeMetrics struct {
 	prevColdWriteErrors          map[uint32]uint64
 	prevColdDefragErrors         map[uint32]uint64
 	prevEarlyTombEvictions       map[uint32]uint64
-	prevCatchupPacingWaits       map[uint32]uint64
-	lastCatchupPacingInterval    map[uint32]time.Duration
 	prevRunIndexSoftRejects      uint64
 	prevRunIndexReplayOverdrafts uint64
+	prevRunIndexReplicatedOvers  uint64
 }
 
 func (m *nodeMetrics) prepare(ctx context.Context) {
@@ -621,6 +624,17 @@ func (m *nodeMetrics) observeQuorumCommit(kind ShardKind, durUS int64, ok bool) 
 		res = resErr
 	}
 	m.quorumCommitDur[shardKindIndex(kind)][res].Observe(metrics.StatestoreLatencyBoundaries, durUS)
+}
+
+// observeCatchupPacingWait records one catchup pacing wait of a primary write
+// with its measured time.
+func (m *nodeMetrics) observeCatchupPacingWait(kind ShardKind, d time.Duration) {
+	if m == nil {
+		return
+	}
+	k := shardKindIndex(kind)
+	m.catchupPacingWaits[k].Add(1)
+	m.catchupPacingWaitDur[k].Observe(metrics.StatestoreMaintenanceDurationBoundaries, max(d, 0).Milliseconds())
 }
 
 func (m *nodeMetrics) observeKVPersist(durUS int64) {
@@ -852,6 +866,7 @@ func (n *Node) FlushMetrics(ctx context.Context, open bool) {
 		for res := range 2 {
 			m.quorumCommitDur[k][res].Flush(ctx, metrics.StatestoreLatencyBoundaries, m.quorumCommitPrep[k][res])
 		}
+		m.catchupPacingWaitDur[k].Flush(ctx, metrics.StatestoreMaintenanceDurationBoundaries, m.catchupPacingWaitPrep[k])
 	}
 
 	// 2. KV persist, catchup, lease renewal histograms, catchup counters, and rare events.
@@ -1096,6 +1111,8 @@ func (n *Node) flushShardAndStorageMetrics(
 		runIndexSoftPressure          int64
 		runIndexSoftRejectsDelta      int64
 		runIndexReplayOverdraftsDelta int64
+		runIndexReplOverdraftBytes    int64
+		runIndexReplOverdraftsDelta   int64
 		runIndexMaxSprigFillPermille  int64
 		earlyTombEvictionsDelta       int64
 		hotSlabBytes                  int64
@@ -1119,19 +1136,18 @@ func (n *Node) flushShardAndStorageMetrics(
 		coldFlushBuckets              [14]uint64
 		coldDefragBuckets             [14]uint64
 
-		tableVersion            int64
-		degraded                bool
-		underReplicated         [shardKindCount]int64
-		singleCopy              [shardKindCount]int64
-		primariesNotOpen        [shardKindCount]int64
-		lagLSNMax               [shardKindCount]int64
-		lagBytesMax             [shardKindCount]int64
-		catchupPacingActive     [shardKindCount]int64
-		catchupPacingWaitsDelta [shardKindCount]int64
-		tombstoneDepth          int64
-		replBudgetUsed          int64
-		replBudgetLimit         int64
-		minLeaseRemainingMS     int64
+		tableVersion        int64
+		degraded            bool
+		underReplicated     [shardKindCount]int64
+		singleCopy          [shardKindCount]int64
+		primariesNotOpen    [shardKindCount]int64
+		lagLSNMax           [shardKindCount]int64
+		lagBytesMax         [shardKindCount]int64
+		catchupPacingActive [shardKindCount]int64
+		tombstoneDepth      int64
+		replBudgetUsed      int64
+		replBudgetLimit     int64
+		minLeaseRemainingMS int64
 	)
 
 	shardCounts := make(map[nodeShardGaugeKey]int64, len(baseNodeShardGaugeKeys))
@@ -1207,42 +1223,18 @@ func (n *Node) flushShardAndStorageMetrics(
 		}
 	}
 
-	type catchupPacingDurSample struct {
-		kindIdx int
-		count   int64
-		durMS   int64
-	}
-	var pacingDurSamples []catchupPacingDurSample
-
 	if !closed {
 		type runShardSnap struct {
 			shardID            uint32
 			coldStats          cold.StoreStats
 			earlyTombEvictions uint64
 		}
-		type catchupPacingSnap struct {
-			shardID   uint32
-			kindIdx   int
-			waitCount uint64
-			interval  time.Duration
-		}
 		runSnaps := make([]runShardSnap, 0, len(replicas))
-		pacingSnaps := make([]catchupPacingSnap, 0, len(replicas))
 
 		for _, ms := range replicas {
 			if ms.replica != nil {
-				if rep := ms.replica.Replicator(); rep != nil {
-					ps := rep.CatchupPacingStats()
-					kIdx := shardKindIndex(ms.kind)
-					if open && ps.Active {
-						catchupPacingActive[kIdx]++
-					}
-					pacingSnaps = append(pacingSnaps, catchupPacingSnap{
-						shardID:   ms.shardID,
-						kindIdx:   kIdx,
-						waitCount: ps.WaitCount,
-						interval:  ps.Interval,
-					})
+				if rep := ms.replica.Replicator(); rep != nil && open && rep.CatchupPacingStats().Active {
+					catchupPacingActive[shardKindIndex(ms.kind)]++
 				}
 			}
 			if ms.eng != nil {
@@ -1419,43 +1411,6 @@ func (n *Node) flushShardAndStorageMetrics(
 				delete(m.prevEarlyTombEvictions, sid)
 			}
 		}
-		if m.prevCatchupPacingWaits == nil {
-			m.prevCatchupPacingWaits = make(map[uint32]uint64, len(pacingSnaps))
-			m.lastCatchupPacingInterval = make(map[uint32]time.Duration, len(pacingSnaps))
-		}
-		activePacingIDs := make(map[uint32]struct{}, len(pacingSnaps))
-		for _, snap := range pacingSnaps {
-			activePacingIDs[snap.shardID] = struct{}{}
-			var delta int64
-			if prev, ok := m.prevCatchupPacingWaits[snap.shardID]; ok {
-				delta = uint64Delta(snap.waitCount, prev)
-			} else {
-				delta = clampUint64ToInt64(snap.waitCount)
-			}
-			m.prevCatchupPacingWaits[snap.shardID] = snap.waitCount
-			interval := snap.interval
-			if interval > 0 {
-				m.lastCatchupPacingInterval[snap.shardID] = interval
-			} else if prevInt := m.lastCatchupPacingInterval[snap.shardID]; prevInt > 0 {
-				interval = prevInt
-			} else {
-				interval = defaultCatchupPaceInterval
-			}
-			if delta > 0 {
-				catchupPacingWaitsDelta[snap.kindIdx] += delta
-				pacingDurSamples = append(pacingDurSamples, catchupPacingDurSample{
-					kindIdx: snap.kindIdx,
-					count:   delta,
-					durMS:   interval.Milliseconds(),
-				})
-			}
-		}
-		for sid := range m.prevCatchupPacingWaits {
-			if _, ok := activePacingIDs[sid]; !ok {
-				delete(m.prevCatchupPacingWaits, sid)
-				delete(m.lastCatchupPacingInterval, sid)
-			}
-		}
 		m.flushMu.Unlock()
 	}
 
@@ -1489,15 +1444,7 @@ func (n *Node) flushShardAndStorageMetrics(
 		gauge(metrics.GaugeStatestoreReplicationLagLSNMax, lagLSNMax[k], tags)
 		gauge(metrics.GaugeStatestoreReplicationLagBytesMax, lagBytesMax[k], tags)
 		gauge(metrics.GaugeStatestoreCatchupPacingActiveShards, catchupPacingActive[k], tags)
-		counter(metrics.IncrStatestoreCatchupPacingWaitsCounter, catchupPacingWaitsDelta[k], tags)
-	}
-	for _, sample := range pacingDurSamples {
-		if p := m.catchupPacingWaitPrep[sample.kindIdx]; p != nil {
-			nSamples := min(sample.count, maxWALFsyncFlushRecords)
-			for range nSamples {
-				p.Record(ctx, sample.durMS)
-			}
-		}
+		counter(metrics.IncrStatestoreCatchupPacingWaitsCounter, m.catchupPacingWaits[k].Swap(0), tags)
 	}
 	var degradedVal int64
 	if degraded {
@@ -1515,12 +1462,14 @@ func (n *Node) flushShardAndStorageMetrics(
 			runIndexBudgetBytes = n.runIndexBudget.LimitBytes()
 			runIndexBudgetUsedBytes = n.runIndexBudget.UsedBytes()
 			runIndexOverdraftBytes = n.runIndexBudget.OverdraftBytes()
+			runIndexReplOverdraftBytes = n.runIndexBudget.ReplicatedApplyOverdraftBytes()
 			if n.runIndexBudget.SoftPressure() {
 				runIndexSoftPressure = 1
 			}
 		}
 		curSoftRejects := n.runIndexBudget.SoftRejects()
 		curReplayOverdrafts := n.runIndexBudget.ReplayOverdrafts()
+		curReplOverdrafts := n.runIndexBudget.ReplicatedApplyOverdrafts()
 		m.flushMu.Lock()
 		if curSoftRejects >= m.prevRunIndexSoftRejects {
 			runIndexSoftRejectsDelta = int64(curSoftRejects - m.prevRunIndexSoftRejects)
@@ -1530,6 +1479,8 @@ func (n *Node) flushShardAndStorageMetrics(
 		m.prevRunIndexSoftRejects = curSoftRejects
 		runIndexReplayOverdraftsDelta = uint64Delta(curReplayOverdrafts, m.prevRunIndexReplayOverdrafts)
 		m.prevRunIndexReplayOverdrafts = curReplayOverdrafts
+		runIndexReplOverdraftsDelta = uint64Delta(curReplOverdrafts, m.prevRunIndexReplicatedOvers)
+		m.prevRunIndexReplicatedOvers = curReplOverdrafts
 		m.flushMu.Unlock()
 	}
 
@@ -1547,6 +1498,8 @@ func (n *Node) flushShardAndStorageMetrics(
 	counter(metrics.IncrStatestoreRunIndexEarlyTombEvictionsCounter, earlyTombEvictionsDelta, nil)
 	counter(metrics.IncrStatestoreRunIndexSoftRejectsCounter, runIndexSoftRejectsDelta, nil)
 	counter(metrics.IncrStatestoreRunIndexReplayOverdraftsCounter, runIndexReplayOverdraftsDelta, nil)
+	gauge(metrics.GaugeStatestoreRunIndexReplicatedApplyOverdraftBytes, runIndexReplOverdraftBytes, nil)
+	counter(metrics.IncrStatestoreRunIndexReplicatedApplyOverdraftsCounter, runIndexReplOverdraftsDelta, nil)
 	gauge(metrics.GaugeStatestoreHotSlabBytes, hotSlabBytes, map[string]any{"shard_kind": "run"})
 	gauge(metrics.GaugeStatestoreHotSlabCapacityBytes, hotSlabCapacityBytes, map[string]any{"shard_kind": "run"})
 	gauge(metrics.GaugeStatestoreHotSlabFreeSlabs, hotSlabFreeSlabs, nil)

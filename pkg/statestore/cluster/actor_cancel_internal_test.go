@@ -12,7 +12,7 @@ import (
 )
 
 // newLoopTestReplica returns a run shard replica for node n1 on shard 1 that
-// builds its engine like Node.mountShard.  it has no coordinator, so a
+// builds its engine like Node.openShardForMount.  it has no coordinator, so a
 // promotion opens without a lease.
 func newLoopTestReplica(t *testing.T, clk *sim.SimClock, seed uint64, transport RPCTransport, tune ...func(*ReplicaConfig)) (*Replica, *engine.Engine) {
 	t.Helper()

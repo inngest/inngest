@@ -114,8 +114,10 @@ const (
 	// acceptSlowLink is the delay of each catchup live batch to a follower
 	// that runs catchup.  in that time the writer adds about twice
 	// acceptLiveBuf records to each run shard, so the subscriber buffer
-	// overflows.  each cold block chunk gets half of this delay, so a full
-	// catchup on a new disk ends within the heal bound.
+	// overflows.  each cold block chunk gets half of this delay.  the primary
+	// ends a session on the overflow, so a full catchup that copies more
+	// chunks than fit in one live batch delay cannot finish until the fault
+	// removes the delay.
 	acceptSlowLink = 8 * acceptLiveBuf * acceptOpInterval
 	// acceptStep is the longest single move of the sim clock.  a timer that
 	// is due every acceptStep keeps clk.Step from jumping further.
@@ -2993,13 +2995,17 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 			ac.waitSim("stuck catchup: writes on the victim WAL", ac.healBound(), func() bool {
 				return w.acked.Load()-acked > int64(4*acceptTailRecords*acceptShards)
 			})
+			// the other shards on the victim must finish their full catchups
+			// and write to its WAL, or the reclaim loop has no segment to
+			// remove.  the slow link stops a catchup that copies more cold
+			// chunks than fit in one live batch delay.
+			ac.slowCatchup(victim, 0)
 			if sr, _ := gc.coord.Table().Shard(stuckShard); slices.Contains(sr.InSync, victim) {
 				t.Fatalf("seed %d: shard %d took node %s back into ISR while its catchup was refused\n%s", seed, stuckShard, victim, gc.shardDiag())
 			}
 			// the stuck shard must not keep the shared WAL of the new disk.
 			newDiskWAL, _ = ac.checkStuckWAL("new disk", victim, stuckShard, restartAt, payload, false)
 			ac.setStuck("", 0)
-			ac.slowCatchup(victim, 0)
 			waitHealed("follower stuck in catchup on a new disk", at, gc.clk.MonoNow()-at)
 		}},
 		{"follower stuck in catchup on its old disk", func() {

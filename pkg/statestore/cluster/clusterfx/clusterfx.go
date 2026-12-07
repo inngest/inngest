@@ -221,6 +221,8 @@ type Config struct {
 	MetricsInterval            time.Duration
 	WALSegmentBytes            int64
 	WALDelay                   time.Duration
+	StuckFenceEscalateBytes    int64
+	StuckFenceEscalateAfter    time.Duration
 	DisableLZ4WAL              bool
 	TopKSampleRate             int64
 	MaxConcurrentCatchups      int
@@ -1052,6 +1054,8 @@ func (s *Store) startLocked(ctx context.Context) error {
 		Transport:                   tr,
 		WALSegmentBytes:             cfg.WALSegmentBytes,
 		WALDelay:                    cfg.WALDelay,
+		StuckFenceEscalateBytes:     cfg.StuckFenceEscalateBytes,
+		StuckFenceEscalateAfter:     cfg.StuckFenceEscalateAfter,
 		DisableLZ4WAL:               cfg.DisableLZ4WAL,
 		ReportInterval:              cfg.ReportInterval,
 		KeyTTL:                      cfg.KeyTTL,

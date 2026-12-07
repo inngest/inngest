@@ -66,10 +66,16 @@ const (
 	// simultaneous shard catchups when NodeConfig.MaxConcurrentCatchups == 0.
 	DefaultMaxConcurrentCatchups = 4
 
-	// DefaultStuckFenceEscalateAfter is the default duration a fenced follower
-	// may remain without WAL checkpoint progress before triggering Design A1
-	// escalation (or ShardReport.Stuck reporting when still InSync).
-	DefaultStuckFenceEscalateAfter = 5 * time.Minute
+	// DefaultStuckFenceEscalateAfter is the default time a fenced follower can
+	// go without WAL checkpoint progress.  after it, a follower outside InSync
+	// needs catchup and releases its shared WAL segments, and an InSync
+	// follower reports ShardReport.Stuck.
+	DefaultStuckFenceEscalateAfter = 10 * time.Minute
+
+	// DefaultStuckFenceEscalateMinBytes is the lowest default byte trigger of a
+	// fenced follower.  the default trigger is the larger of this and 10% of
+	// the free space on the WAL disk.
+	DefaultStuckFenceEscalateMinBytes int64 = 2 << 30
 )
 
 func defaultMountConcurrency() int {
@@ -162,17 +168,18 @@ type NodeConfig struct {
 	WALSegmentBytes    int64
 	WALDelay           time.Duration
 	WALKeepReplayBytes int64
-	// StuckFenceEscalateBytes caps the shared WAL bytes a fenced follower may
-	// pin before Design A1 escalates it to NeedsCatchup (or reports Stuck=true
-	// when still in InSync). Zero derives WALKeepReplayBytes + 2*WALSegmentBytes
-	// clamped to 10% of free disk space (floored at one segment); negative
-	// values disable the byte trigger.
+	// StuckFenceEscalateBytes is the shared WAL bytes a fenced follower can pin
+	// before it needs catchup, or reports Stuck while in InSync.  zero uses the
+	// larger of 10% of the free WAL disk space and
+	// DefaultStuckFenceEscalateMinBytes.  a negative value turns the byte
+	// trigger off.
 	StuckFenceEscalateBytes int64
-	// StuckFenceEscalateAfter caps how long (monotonic clock) a fenced follower
-	// may remain without WAL checkpoint progress before triggering Design A1
-	// escalation (or reporting Stuck=true when still in InSync). Zero defaults
-	// to DefaultStuckFenceEscalateAfter (5m); negative values disable the time
-	// trigger.
+	// StuckFenceEscalateAfter is the time a fenced follower can go without WAL
+	// checkpoint progress before it needs catchup, or reports Stuck while in
+	// InSync.  an InSync follower also reports Stuck from the byte trigger
+	// only after one tenth of this time, so a short fence for a truncate on a
+	// term change is not reported.  zero uses DefaultStuckFenceEscalateAfter,
+	// and a negative value turns the time trigger and that minimum off.
 	StuckFenceEscalateAfter time.Duration
 	LZ4WAL                  bool
 	DisableLZ4WAL           bool
@@ -408,9 +415,9 @@ type replayReclaimableStore interface {
 	ReclaimWAL(keepReplayBytes int64) (int, error)
 }
 
-// stuckFencedEscalatableStore is implemented by shard stores that support
-// Design A1 local escalation of a stuck fenced follower into durable
-// NeedsCatchup before forgetting its shared WAL floor.
+// stuckFencedEscalatableStore is a shard store that can mark a stuck fenced
+// follower as needing catchup on disk before the node forgets its shared WAL
+// floor.
 type stuckFencedEscalatableStore interface {
 	EscalateStuckFenced() (bool, error)
 	NeedsCatchup() bool
@@ -463,8 +470,9 @@ type mountedShard struct {
 	stallCommitted uint64
 	stallSince     time.Duration
 
-	// Design A1 / Item #9 fenced WAL-pinning tracking, guarded by catchupMu
-	// (stuckFenced is read lock-free in SendReport and ReconcileTable).
+	// the fence and WAL checkpoint state of a fenced follower.  catchupMu
+	// protects it.  SendReport and ReconcileTable read stuckFenced with no
+	// lock.
 	fencedTracked          bool
 	fencedSinceMono        time.Duration
 	fencedSafeLSN          uint64
@@ -1404,9 +1412,9 @@ func (n *Node) reportLoop(ctx context.Context) {
 // reclaims obsolete shared WAL segments on a dedicated goroutine so disk I/O
 // never stalls lease renewals in reportLoop.
 func (n *Node) walReclaimLoop(ctx context.Context) {
-	// Bug E (Item #7): run one reclaim pass at startup once initial
-	// ReconcileTable has mounted local shards and registered their WAL floors
-	// so obsolete sealed segments are reclaimed across quick restarts (<30s).
+	// run one reclaim pass at startup after the first ReconcileTable mounted
+	// the shards and registered their WAL floors.  without it, a node that
+	// restarts within 30s keeps sealed WAL segments that nothing needs.
 	if ctx.Err() == nil && n.reconciledVersion.Load() > 0 {
 		// Drain any startup wake queued by initial ReconcileTable/SendReport
 		// before running the startup pass so we do not immediately execute two
@@ -1475,38 +1483,30 @@ func (n *Node) wakeReport() {
 	}
 }
 
-func (n *Node) stuckFenceByteCap(diskFree uint64) int64 {
+func (n *Node) stuckFenceByteCap() int64 {
 	if n.cfg.StuckFenceEscalateBytes < 0 {
 		return 0
 	}
 	if n.cfg.StuckFenceEscalateBytes > 0 {
 		return n.cfg.StuckFenceEscalateBytes
 	}
-	segBytes := n.cfg.WALSegmentBytes
-	if segBytes <= 0 {
-		segBytes = wal.DefaultSegmentBytes
+	walPath := n.cfg.WALDir
+	if walPath == "" {
+		walPath = n.cfg.DataDir
 	}
-	keepReplay := max(n.cfg.WALKeepReplayBytes, 0)
-	// Default byte trigger matches Design A1 (keepReplay + 2*segBytes),
-	// clamped down to 10% of free disk space (floored at one segment) when
-	// local disk headroom is tighter.
-	capBytes := keepReplay + 2*segBytes
-	if diskFree == 0 {
-		walPath := n.cfg.WALDir
-		if walPath == "" {
-			walPath = n.cfg.DataDir
-		}
-		if walPath != "" {
-			diskFree, _ = diskSpaceForPath(walPath)
-		}
+	var diskFree uint64
+	if walPath != "" {
+		diskFree, _ = diskSpaceForPath(walPath)
 	}
-	if diskFree > 0 {
-		diskShare := int64(min(diskFree/10, uint64(math.MaxInt64)))
-		if diskShare > 0 && diskShare < capBytes {
-			capBytes = max(diskShare, segBytes)
-		}
-	}
-	return capBytes
+	return max(int64(min(diskFree/10, uint64(math.MaxInt64))), DefaultStuckFenceEscalateMinBytes)
+}
+
+// stuckFenceMinBytesFence is the time an InSync follower must be fenced before
+// the byte trigger reports it Stuck.  without it, a fence for a truncate on a
+// term change reports Stuck at once and the controller removes the follower
+// from InSync.
+func (n *Node) stuckFenceMinBytesFence() time.Duration {
+	return n.stuckFenceTimeCap() / 10
 }
 
 func (n *Node) stuckFenceTimeCap() time.Duration {
@@ -1575,15 +1575,17 @@ func (n *Node) assessFencedShard(
 	if store.IsFenced() {
 		ms.unfenceReclaimNotified.Store(false)
 	}
-	// Strict Design A1 safety exclusions: never report Stuck or escalate a
-	// serving/promoting primary, a shard with no primary, an active planned
-	// transfer participant, an unfenced shard, or one already in NeedsCatchup.
+	// never report Stuck or escalate a primary, a promoting replica, a shard
+	// with no primary, a planned transfer participant, an unfenced shard, or a
+	// store that already needs catchup.  the follower receiver latch does not
+	// count.  every failed catchup sets it after the fence, and a fenced
+	// follower that skips on it pins the shared WAL until the disk is full.
 	if sr.Primary == "" ||
 		sr.Primary == n.cfg.NodeID ||
 		ms.replica.Mode() == ModePrimary ||
 		ms.replica.IsPromoting() ||
 		ms.replica.HasPlannedTransfer(0) ||
-		ms.replica.NeedsCatchup() ||
+		ms.replica.storeNeedsCatchup() ||
 		!store.IsFenced() {
 		n.resetFencedTracking(ms)
 		return fencedShardAssessment{}
@@ -1607,21 +1609,22 @@ func (n *Node) assessFencedShard(
 	fencedDur := nowMono - ms.fencedSinceMono
 	ms.catchupMu.Unlock()
 
+	inProtectedSet := slices.Contains(sr.InSync, n.cfg.NodeID) ||
+		slices.Contains(sr.PreBarrierInSync, n.cfg.NodeID) ||
+		slices.Contains(sr.Expanding, n.cfg.NodeID)
+
 	var (
 		triggered     bool
 		triggerReason string
 	)
-	if byteCap > 0 && n.isShardPinningWALAbove(ms.shardID, safeLSN, byteCap) {
+	bytesAllowed := !inProtectedSet || fencedDur >= n.stuckFenceMinBytesFence()
+	if byteCap > 0 && bytesAllowed && n.isShardPinningWALAbove(ms.shardID, safeLSN, byteCap) {
 		triggered = true
 		triggerReason = "bytes"
 	} else if timeCap > 0 && fencedDur >= timeCap {
 		triggered = true
 		triggerReason = "time"
 	}
-
-	inProtectedSet := slices.Contains(sr.InSync, n.cfg.NodeID) ||
-		slices.Contains(sr.PreBarrierInSync, n.cfg.NodeID) ||
-		slices.Contains(sr.Expanding, n.cfg.NodeID)
 
 	ms.stuckFenced.Store(triggered)
 	return fencedShardAssessment{
@@ -1643,10 +1646,10 @@ func (n *Node) escalateStuckFencedShard(ms *mountedShard, st fencedShardAssessme
 	return n.escalateStuckFencedShardLocked(ms, st)
 }
 
-// escalateStuckFencedShardLocked cancels any active catchup on ms, re-verifies
-// all Design A1 safety exclusions against the latest routing table and replica
-// state under n.reconcileMu, and escalates the store into durable NeedsCatchup.
-// Caller MUST hold n.reconcileMu (and MUST NOT hold n.mu or ms.catchupMu).
+// escalateStuckFencedShardLocked cancels the catchup on ms, checks the
+// exclusions again against the latest table and replica state, and marks the
+// store as needing catchup on disk.  the caller locks n.reconcileMu and does
+// not lock n.mu or ms.catchupMu.
 func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAssessment) bool {
 	if !st.eligibleForEscalate || !st.triggered {
 		return false
@@ -1656,6 +1659,14 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 	n.mu.RUnlock()
 	if !stillMounted {
 		n.resetFencedTracking(ms)
+		return false
+	}
+	// a follower that has not heard from the primary for a lease TTL, or for two
+	// idle heartbeat intervals when that is longer, keeps its WAL records and
+	// its catchup.  if the primary failed, the controller can elect only a
+	// replica that does not need catchup.
+	maxAge := max(n.tablePtr.Load().LeaseTTL(), 2*defaultIdleHeartbeatInterval)
+	if !ms.replica.heardFromPrimary(st.shardRow.Term, n.clock.MonoNow(), maxAge) {
 		return false
 	}
 
@@ -1702,7 +1713,7 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 		ms.replica.Mode() == ModePrimary ||
 		ms.replica.IsPromoting() ||
 		ms.replica.HasPlannedTransfer(0) ||
-		ms.replica.NeedsCatchup() ||
+		ms.replica.storeNeedsCatchup() ||
 		!store.IsFenced() ||
 		slices.Contains(sr.InSync, n.cfg.NodeID) ||
 		slices.Contains(sr.PreBarrierInSync, n.cfg.NodeID) ||
@@ -1760,7 +1771,7 @@ func (n *Node) evaluateFencedWALPinning(replicas []*mountedShard) {
 		return
 	}
 	nowMono := n.clock.MonoNow()
-	byteCap := n.stuckFenceByteCap(0)
+	byteCap := n.stuckFenceByteCap()
 	timeCap := n.stuckFenceTimeCap()
 	if byteCap <= 0 && timeCap <= 0 {
 		return
@@ -1774,8 +1785,8 @@ func (n *Node) evaluateFencedWALPinning(replicas []*mountedShard) {
 		if st.eligibleForEscalate {
 			n.escalateStuckFencedShard(ms, st)
 		} else {
-			// Still in InSync / PreBarrierInSync / Expanding: report Stuck=true
-			// promptly so the controller can shrink it out of InSync (Item #9).
+			// a follower in InSync, PreBarrierInSync or Expanding reports Stuck
+			// now, so the controller removes it from InSync.
 			wakeReport = true
 		}
 	}
@@ -1933,11 +1944,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	// so delayed responses shorten remaining lease time rather than extending it.
 	reqStartMono := n.clock.MonoNow()
 	tblSnap := n.tablePtr.Load()
-	walDiskFree := diskFree
-	if n.cfg.WALDir != "" && n.cfg.WALDir != n.cfg.DataDir {
-		walDiskFree = 0
-	}
-	byteCap := n.stuckFenceByteCap(walDiskFree)
+	byteCap := n.stuckFenceByteCap()
 	timeCap := n.stuckFenceTimeCap()
 	shards := make(map[uint32]ShardReport, len(replicas))
 	for _, ms := range replicas {
@@ -2258,15 +2265,13 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 			}
 		}
 
-		// Item #9 -> Design A1 handoff: if a previously stuck InSync follower
-		// observes that the controller has removed it from InSync/protected
-		// sets, escalate it locally before ApplyTable runs so its pinned WAL
-		// segments are released promptly and ApplyTable does not clear its
-		// fenced state before full snapshot catchup.
+		// a stuck follower that the controller removed from InSync escalates
+		// before ApplyTable runs.  this releases its shared WAL segments now,
+		// and ApplyTable cannot clear the fence before the snapshot catchup.
 		escalatedAny := false
 		if ms.stuckFenced.Load() {
 			nowMono := n.clock.MonoNow()
-			st := n.assessFencedShard(ms, tbl, nowMono, n.stuckFenceByteCap(0), n.stuckFenceTimeCap())
+			st := n.assessFencedShard(ms, tbl, nowMono, n.stuckFenceByteCap(), n.stuckFenceTimeCap())
 			if st.eligibleForEscalate && st.triggered && n.escalateStuckFencedShardLocked(ms, st) {
 				escalatedAny = true
 			}
@@ -2521,12 +2526,11 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 		return nil, mountErrs, false
 	}
 
-	// Item #4: pre-reserve each planned Run shard's initial RunIndex footprint
-	// from n.runIndexBudget BEFORE launching concurrent mount workers so early
-	// shards growing their index during cold/WAL recovery cannot starve later
-	// sibling Run shards' initial index allocations. Ownership is handed off
-	// atomically to engine.New via WithPreReservedRunIndexBytes (disarming the
-	// rollback release only once NewRunIndexWithConfig adopts the bytes).
+	// reserve the first RunIndex size of each Run shard from n.runIndexBudget
+	// before the mount workers start.  without it, a shard whose index grows
+	// during recovery can take the bytes that a later shard needs to open.
+	// engine.New takes the bytes with WithPreReservedRunIndexBytes, and the
+	// rollback release stops only when NewRunIndexWithConfig owns them.
 	type preReservedRunIndex struct {
 		bytes   int64
 		release func()
@@ -2584,7 +2588,7 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 			outcomes[idx] = shardMountOutcome{err: ErrReplicaClosed}
 			return
 		}
-		ms, err := n.openShardForMount(tasks[idx], true, preReserved[idx].bytes, preReserved[idx].disarm)
+		ms, err := n.openShardForMount(tasks[idx], preReserved[idx].bytes, preReserved[idx].disarm)
 		outcomes[idx] = shardMountOutcome{ms: ms, err: err}
 	}
 
@@ -2636,49 +2640,10 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 	return mounted, mountErrs, false
 }
 
-func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
-	ms, err := n.openShardForMount(sr, false, 0, nil)
-	if err != nil {
-		return nil, err
-	}
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
-		ms.replica.Stop()
-		_ = ms.closeStore()
-		return nil, ErrReplicaClosed
-	}
-	n.replicas[sr.ShardID] = ms
-	n.mu.Unlock()
-	return ms, nil
-}
-
-func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool, preReservedRunBytes int64, disarmPreReserved func()) (*mountedShard, error) {
-	// Validate effective RunIndex / KV cache sizing and memory budgets BEFORE
-	// creating per-shard directories or performing any disk I/O in openShardFS.
-	if !skipBudgetCheck {
-		switch sr.Kind {
-		case ShardKindRun:
-			if err := n.validateRunShardMount(sr, n.mountedRunCount()+1); err != nil {
-				return nil, err
-			}
-		case ShardKindKV:
-			if n.usesPebbleKV() {
-				kvCount, queueCount := n.mountedPebbleCounts()
-				if err := n.validatePebbleKVShardMount(sr, kvCount+1, queueCount); err != nil {
-					return nil, err
-				}
-			}
-		case ShardKindQueue:
-			if n.usesPebbleQueue() {
-				kvCount, queueCount := n.mountedPebbleCounts()
-				if err := n.validatePebbleQueueShardMount(sr, kvCount, queueCount+1); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-
+// openShardForMount opens the stores and the replica of sr.  the caller
+// validates the memory budgets of sr before it calls openShardForMount,
+// because openShardFS creates the shard directories on disk.
+func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmPreReserved func()) (*mountedShard, error) {
 	coldFS, _, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
 	if err != nil {
 		return nil, err

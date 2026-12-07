@@ -563,6 +563,13 @@ type Replica struct {
 
 	primarySnap atomic.Pointer[replicaPrimarySnap]
 
+	// primaryContactTerm and primaryContactMono are the term and the monotonic
+	// time of the last batch or heartbeat from a primary of the current term or
+	// a newer term.  the node does not escalate a stuck fenced follower when
+	// the primary has gone quiet.
+	primaryContactTerm atomic.Uint64
+	primaryContactMono atomic.Int64
+
 	// Event-loop owned state (ONLY read/mutated inside eventLoop).
 	mode                  ReplicaMode
 	promoting             bool
@@ -1132,24 +1139,6 @@ func (r *Replica) Replicator() *Replicator {
 	return nil
 }
 
-// CatchupPacingActive reports whether per-shard catchup write pacing is
-// currently active on this primary replica.
-func (r *Replica) CatchupPacingActive() bool {
-	if rep := r.Replicator(); rep != nil {
-		return rep.IsCatchupPacingActive()
-	}
-	return false
-}
-
-// CatchupPacingWaitCount returns the cumulative number of per-shard catchup
-// write-pacing waits performed on this primary replica's active Replicator.
-func (r *Replica) CatchupPacingWaitCount() uint64 {
-	if rep := r.Replicator(); rep != nil {
-		return rep.CatchupPacingWaitCount()
-	}
-	return 0
-}
-
 // CatchupPacingStats returns a snapshot of this primary shard's catchup write
 // pacing telemetry.
 func (r *Replica) CatchupPacingStats() CatchupPacingStats {
@@ -1212,6 +1201,31 @@ func (r *Replica) HasPlannedTransfer(term uint64) bool {
 		return false
 	}
 	return ps.plannedTransfer && (term == 0 || ps.term == term)
+}
+
+// notePrimaryContact records a batch or a heartbeat from the primary of term.
+// a batch with a term below the current term of the replica comes from a
+// deposed primary and does not count.
+func (r *Replica) notePrimaryContact(term uint64) {
+	if term == 0 || term < r.primaryContactTerm.Load() {
+		return
+	}
+	if ps := r.primarySnap.Load(); ps != nil && term < ps.term {
+		return
+	}
+	r.primaryContactMono.Store(int64(r.cfg.Clock.MonoNow()))
+	r.primaryContactTerm.Store(term)
+}
+
+// heardFromPrimary reports whether the primary of term, or of a newer term,
+// sent a batch or a heartbeat in the last maxAge.  a replica that never heard
+// from that primary returns false.
+func (r *Replica) heardFromPrimary(term uint64, nowMono, maxAge time.Duration) bool {
+	contactTerm := r.primaryContactTerm.Load()
+	if contactTerm == 0 || contactTerm < term {
+		return false
+	}
+	return nowMono-time.Duration(r.primaryContactMono.Load()) <= maxAge
 }
 
 // storeNeedsCatchup reports whether the backing store itself requires full
@@ -2282,9 +2296,9 @@ func (r *Replica) handlePromoteComplete(ev evPromoteComplete) {
 	}
 	r.store.Unfence(ev.term)
 	if r.NeedsCatchup() || r.store.IsFenced() {
-		// Unfence refused to clear the fence because needsCatchup was latched
-		// concurrently (e.g. stuck-fenced escalation); abort promotion so we
-		// never transition a forgotten shard into ModePrimary.
+		// Unfence kept the fence because the store needs catchup, for example
+		// after a stuck fenced escalation.  stop the promotion, so a shard
+		// that the WAL forgot does not become primary.
 		r.detachReplicatorHooks()
 		r.promoting = false
 		r.promoteConfirmRetry = false
@@ -3242,12 +3256,8 @@ func (r *Replica) ExecuteTransferPrimary(ctx context.Context, toNodeID string, e
 	case <-r.evStopCh:
 		return ErrReplicaClosed
 	case <-ctxDone:
-		clk := r.cfg.Clock
-		if clk == nil {
-			clk = sys.NewRealClock()
-		}
 		graceCh := make(chan struct{})
-		timer := clk.AfterFunc(10*time.Millisecond, func() {
+		timer := r.cfg.Clock.AfterFunc(10*time.Millisecond, func() {
 			close(graceCh)
 		})
 		defer timer.Stop()
@@ -4748,6 +4758,7 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 		if err != nil {
 			return 0, nil, err
 		}
+		r.notePrimaryContact(req.Term)
 		if !r.waitDeposedTask(ctx) {
 			var curTerm, curEpoch uint64
 			if ps := r.primarySnap.Load(); ps != nil {

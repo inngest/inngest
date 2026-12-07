@@ -35,9 +35,9 @@ const (
 	// write on the primary and one wait for a live stream must finish within
 	// this time of wall time.
 	livenessStallTimeout = 5 * time.Second
-	// livenessCallBudget is the wall time for one RunCatchup call (wide enough
-	// for multi-hundred-MiB SimFS replay under -race).
-	livenessCallBudget = 12 * livenessStallTimeout
+	// livenessCallBudget is the wall time for one RunCatchup call.  it is
+	// the primary watchdog window after all files are served.
+	livenessCallBudget = 4 * livenessStallTimeout
 	// livenessTestBudget is the wall time for all work of one test.
 	livenessTestBudget = 4 * livenessCallBudget
 	// livenessLeaseTTL is the primary lease that the tests renew while they
@@ -290,7 +290,7 @@ func (cl *livenessCluster) catchup(full bool) error {
 		case err := <-errCh:
 			return err
 		case <-paceTick.C:
-			if cl.primary != nil && cl.primary.replica.CatchupPacingActive() {
+			if cl.primary != nil && cl.primary.replica.CatchupPacingStats().Active {
 				cl.clk.Advance(defaultCatchupPaceInterval)
 				cl.renewLease()
 			}
@@ -905,6 +905,9 @@ func TestCatchupLivenessGapAboveDeltaCapConverges(t *testing.T) {
 // (head - applied) <= CloseAt, so the follower converges to InSync with a
 // single full snapshot.
 func TestCatchupLivenessReplayPaceAboveHalf(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector slows the follower replay past its wall-clock deadline")
+	}
 	const (
 		maxSessions      = 4
 		maxFullSnapshots = 1

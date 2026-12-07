@@ -136,7 +136,7 @@ func newTestReplicaNode(
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithSharedWAL(walCoord),
 		engine.WithReclaimHookWithLSN(reclaimer.Hook),
-		// the same commit tracking and start fence as Node.mountShard, so a
+		// the same commit tracking and start fence as Node.openShardForMount, so a
 		// restart test replays the WAL the way production does.
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),

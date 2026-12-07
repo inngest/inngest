@@ -78,13 +78,11 @@ const (
 	slowFollowerNotifyCooldown = 100 * time.Millisecond
 
 	defaultCatchupPaceInterval = 2 * time.Millisecond
-	minCatchupPaceInterval     = 1 * time.Millisecond
 	maxCatchupPaceInterval     = 100 * time.Millisecond
 	defaultExpandPaceTimeout   = 10 * time.Second
 )
 
-// CatchupPacingStats summarizes per-shard primary write-pacing state driven by
-// Design A3 (revised) catchup sessions.
+// CatchupPacingStats is the catchup write pacing state of one primary shard.
 type CatchupPacingStats struct {
 	Active         bool
 	WaitCount      uint64
@@ -95,7 +93,11 @@ type CatchupPacingStats struct {
 
 type catchupPaceEntry struct {
 	interval time.Duration
-	deadline time.Duration // monotonic deadline for expanding self-expiry (0 = session watchdog)
+	// deadline is the monotonic time when the pacing of an expanding peer
+	// ends.  zero means the catchup session watchdog ends it.
+	deadline time.Duration
+	// peerID is the follower of the catchup session.
+	peerID string
 }
 
 // ReplicatorConfig configures a primary shard Replicator.
@@ -622,9 +624,10 @@ type Replicator struct {
 	stopCh          chan struct{}
 	reclaims        []deferredReclaim
 
-	// Per-shard catchup write pacing (Design A3 revised). pacingMu is strictly
-	// a leaf lock: never acquire r.mu or p.mu while holding pacingMu, and never
-	// hold pacingMu across waits.
+	// catchup write pacing of this shard.  pacingMu is a leaf lock.  do not
+	// lock r.mu or p.mu after it, and do not wait while it is locked.
+	// pacingNextMono is the next free write slot.  each paced write takes the
+	// next slot in arrival order.
 	pacingActive     atomic.Bool
 	pacingWaitCount  atomic.Uint64
 	pacingMu         sync.Mutex
@@ -683,11 +686,16 @@ func (r *Replicator) OnMutationWithLocalSync(ctx context.Context, rec wal.Record
 		r.cfg.metrics.observeQuorumCommit(r.cfg.shardKind, durUS, err == nil)
 	}
 	if err == nil && rec.LSN != 0 && r.pacingActive.Load() {
-		// Apply per-shard catchup write pacing AFTER the write is committed so
-		// Tail LSN ordering and quorum commit latency are unaffected, and a
-		// cancelled context during the pacing sleep never turns a committed
-		// write into ErrMutationOutcomeUnknown.
-		_ = r.waitCatchupPace(ctx)
+		// the pacing wait starts after the commit, so a cancelled context in
+		// the wait cannot make a committed write ErrMutationOutcomeUnknown.  an
+		// engine write waits after it releases its lifecycle lock, so
+		// LockAll does not wait behind paced writes.
+		if slot, offCh, ok := r.takeCatchupPaceSlot(); ok {
+			pace := func() { _ = r.sleepCatchupPace(ctx, slot, offCh) }
+			if !engine.DeferPostCommitWait(ctx, pace) {
+				pace()
+			}
+		}
 	}
 	return err
 }
@@ -785,18 +793,12 @@ func clampCatchupPaceInterval(d time.Duration) time.Duration {
 	if d <= 0 {
 		return defaultCatchupPaceInterval
 	}
-	if d < minCatchupPaceInterval {
-		return minCatchupPaceInterval
-	}
-	if d > maxCatchupPaceInterval {
-		return maxCatchupPaceInterval
-	}
-	return d
+	return min(d, maxCatchupPaceInterval)
 }
 
-// SetCatchupSessionPacing activates or updates per-shard primary write pacing
-// for an active catchup session.
-func (r *Replicator) SetCatchupSessionPacing(sessionID uint64, interval time.Duration) {
+// SetCatchupSessionPacing starts or changes the write pacing of this shard for
+// the catchup session sessionID of follower peerID.
+func (r *Replicator) SetCatchupSessionPacing(sessionID uint64, peerID string, interval time.Duration) {
 	if sessionID == 0 || r.stopped.Load() {
 		return
 	}
@@ -809,12 +811,15 @@ func (r *Replicator) SetCatchupSessionPacing(sessionID uint64, interval time.Dur
 	if r.pacingSessions == nil {
 		r.pacingSessions = make(map[uint64]catchupPaceEntry)
 	}
-	r.pacingSessions[sessionID] = catchupPaceEntry{interval: interval}
+	r.pacingSessions[sessionID] = catchupPaceEntry{
+		interval: interval,
+		peerID:   peerID,
+	}
 	r.recomputePacingLocked()
 	r.pacingMu.Unlock()
 }
 
-// ClearCatchupSessionPacing releases per-shard write pacing held by sessionID.
+// ClearCatchupSessionPacing ends the write pacing of the session sessionID.
 func (r *Replicator) ClearCatchupSessionPacing(sessionID uint64) {
 	if sessionID == 0 {
 		return
@@ -827,10 +832,9 @@ func (r *Replicator) ClearCatchupSessionPacing(sessionID uint64) {
 	r.pacingMu.Unlock()
 }
 
-// TransferSessionPacingToExpanding moves an active catchup session's pacing
-// reservation into the expanding phase for followerID so pacing stays active
-// until followerID reaches InSync, aborts, hits need_catchup, or timeout
-// expires (Design A3 revised clause d).
+// TransferSessionPacingToExpanding moves the pacing of a catchup session to
+// the expanding follower followerID.  pacing then continues until followerID
+// is in InSync, aborts, needs catchup, or timeout expires.
 func (r *Replicator) TransferSessionPacingToExpanding(sessionID uint64, followerID string, timeout time.Duration) {
 	r.pacingMu.Lock()
 	entry, wasPaced := r.pacingSessions[sessionID]
@@ -845,14 +849,14 @@ func (r *Replicator) TransferSessionPacingToExpanding(sessionID uint64, follower
 		r.pacingExpanding[followerID] = catchupPaceEntry{
 			interval: entry.interval,
 			deadline: r.cfg.Clock.MonoNow() + timeout,
+			peerID:   followerID,
 		}
 	}
 	r.recomputePacingLocked()
 	r.pacingMu.Unlock()
 }
 
-// ClearExpandingPacing releases any post-CatchupDone expanding pacing held for
-// followerID.
+// ClearExpandingPacing ends the pacing of followerID after CatchupDone.
 func (r *Replicator) ClearExpandingPacing(followerID string) {
 	if followerID == "" {
 		return
@@ -865,25 +869,9 @@ func (r *Replicator) ClearExpandingPacing(followerID string) {
 	r.pacingMu.Unlock()
 }
 
-// MarkPeerNeedCatchupPaced records that peerID experienced a need_catchup
-// failure so its next catchup session starts paced (Design A3 revised clause c).
-func (r *Replicator) MarkPeerNeedCatchupPaced(peerID string) {
-	if peerID == "" || r.stopped.Load() {
-		return
-	}
-	r.pacingMu.Lock()
-	if !r.stopped.Load() {
-		if r.needCatchupPaced == nil {
-			r.needCatchupPaced = make(map[string]bool)
-		}
-		r.needCatchupPaced[peerID] = true
-	}
-	r.pacingMu.Unlock()
-}
-
-// IsPeerNeedCatchupPaced reports whether peerID is latched to start its next
-// catchup session paced. The latch remains active across aborted retry
-// sessions until the peer reaches InSync or is removed from Replicas.
+// IsPeerNeedCatchupPaced reports whether the next catchup session of peerID
+// starts paced.  the flag stays after an aborted session until the peer is in
+// InSync or leaves Replicas.
 func (r *Replicator) IsPeerNeedCatchupPaced(peerID string) bool {
 	if peerID == "" {
 		return false
@@ -911,31 +899,36 @@ func (r *Replicator) recordExpandingNeedCatchup(peerID string) {
 	r.pacingMu.Unlock()
 }
 
-func (r *Replicator) clearPeerPacingAndRetry(peerID string, clearRetry bool) {
+// clearPeerPacingAndRetry ends the expanding pacing of peerID.  clearRetry
+// also clears the paced start of its next session.  removed also ends the
+// pacing of its catchup sessions, because a follower that left Replicas sends
+// no more catchup requests, and its sessions would keep the shard paced until
+// the session watchdog fires.
+func (r *Replicator) clearPeerPacingAndRetry(peerID string, clearRetry, removed bool) {
 	if peerID == "" {
 		return
 	}
 	r.pacingMu.Lock()
+	changed := false
 	if clearRetry {
 		delete(r.needCatchupPaced, peerID)
 	}
 	if _, ok := r.pacingExpanding[peerID]; ok {
 		delete(r.pacingExpanding, peerID)
+		changed = true
+	}
+	if removed {
+		for id, e := range r.pacingSessions {
+			if e.peerID == peerID {
+				delete(r.pacingSessions, id)
+				changed = true
+			}
+		}
+	}
+	if changed {
 		r.recomputePacingLocked()
 	}
 	r.pacingMu.Unlock()
-}
-
-// IsCatchupPacingActive reports whether per-shard catchup write pacing is
-// currently active on this primary replicator.
-func (r *Replicator) IsCatchupPacingActive() bool {
-	return r.pacingActive.Load()
-}
-
-// CatchupPacingWaitCount returns the cumulative number of pacing waits
-// performed on primary writes to this shard.
-func (r *Replicator) CatchupPacingWaitCount() uint64 {
-	return r.pacingWaitCount.Load()
 }
 
 // CatchupPacingStats returns a snapshot of this shard's catchup pacing state.
@@ -991,20 +984,13 @@ func (r *Replicator) recomputePacingLocked() {
 		return
 	}
 
+	// a changed interval applies to the next slot.  writes that already
+	// wait keep their slots, so the order of the writes does not change.
 	wasActive := r.pacingActive.Swap(true)
-	prevInterval := r.pacingInterval
 	r.pacingInterval = maxInterval
 	if !wasActive {
 		r.pacingNextMono = now
 		r.pacingOffCh = make(chan struct{})
-	} else if maxInterval < prevInterval {
-		if r.pacingNextMono > now+maxInterval {
-			r.pacingNextMono = now + maxInterval
-		}
-		if r.pacingOffCh != nil {
-			close(r.pacingOffCh)
-			r.pacingOffCh = make(chan struct{})
-		}
 	}
 
 	if earliestDeadline > 0 {
@@ -1017,83 +1003,82 @@ func (r *Replicator) recomputePacingLocked() {
 	}
 }
 
+// waitCatchupPace waits for the next free pacing slot of this shard.
 func (r *Replicator) waitCatchupPace(ctx context.Context) error {
-	if !r.pacingActive.Load() {
+	slot, offCh, ok := r.takeCatchupPaceSlot()
+	if !ok {
 		return nil
 	}
-	for {
-		if r.stopped.Load() {
-			return ErrNotPrimary
-		}
-		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
+	return r.sleepCatchupPace(ctx, slot, offCh)
+}
 
-		r.pacingMu.Lock()
-		if !r.pacingActive.Load() || r.pacingInterval <= 0 {
-			r.pacingMu.Unlock()
-			return nil
-		}
-		now := r.cfg.Clock.MonoNow()
-		if len(r.pacingExpanding) > 0 {
-			expired := false
-			for id, e := range r.pacingExpanding {
-				if e.deadline > 0 && now >= e.deadline {
-					delete(r.pacingExpanding, id)
-					expired = true
-				}
-			}
-			if expired {
-				r.recomputePacingLocked()
-				if !r.pacingActive.Load() || r.pacingInterval <= 0 {
-					r.pacingMu.Unlock()
-					return nil
-				}
-			}
-		}
-		interval := r.pacingInterval
-		if now >= r.pacingNextMono {
-			r.pacingNextMono = now + interval
-			r.pacingMu.Unlock()
-			return nil
-		}
-		wait := min(r.pacingNextMono-now, interval)
-		offCh := r.pacingOffCh
-		r.pacingMu.Unlock()
-
-		r.pacingWaitCount.Add(1)
-
-		timerCh := make(chan struct{})
-		timer := r.cfg.Clock.AfterFunc(wait, func() {
-			close(timerCh)
-		})
-		var waitErr error
-		if ctx != nil {
-			select {
-			case <-timerCh:
-			case <-offCh:
-				timer.Stop()
-			case <-r.stopCh:
-				timer.Stop()
-				waitErr = ErrNotPrimary
-			case <-ctx.Done():
-				timer.Stop()
-				waitErr = ctx.Err()
-			}
-		} else {
-			select {
-			case <-timerCh:
-			case <-offCh:
-				timer.Stop()
-			case <-r.stopCh:
-				timer.Stop()
-				waitErr = ErrNotPrimary
-			}
-		}
-		if waitErr != nil {
-			return waitErr
+// takeCatchupPaceSlot gives a paced write the next free slot.  slots go to
+// writes in arrival order, one pacing interval apart, so a write waits about
+// one interval for each write before it.  ok is false when pacing is off or
+// the slot is now.
+func (r *Replicator) takeCatchupPaceSlot() (slot time.Duration, offCh chan struct{}, ok bool) {
+	if !r.pacingActive.Load() {
+		return 0, nil, false
+	}
+	r.pacingMu.Lock()
+	defer r.pacingMu.Unlock()
+	if !r.pacingActive.Load() || r.pacingInterval <= 0 {
+		return 0, nil, false
+	}
+	now := r.cfg.Clock.MonoNow()
+	expired := false
+	for id, e := range r.pacingExpanding {
+		if e.deadline > 0 && now >= e.deadline {
+			delete(r.pacingExpanding, id)
+			expired = true
 		}
 	}
+	if expired {
+		r.recomputePacingLocked()
+		if !r.pacingActive.Load() || r.pacingInterval <= 0 {
+			return 0, nil, false
+		}
+	}
+	slot = max(now, r.pacingNextMono)
+	r.pacingNextMono = slot + r.pacingInterval
+	if slot <= now {
+		return 0, nil, false
+	}
+	return slot, r.pacingOffCh, true
+}
+
+// sleepCatchupPace waits until the monotonic time slot.  it stops early when
+// pacing ends, the replicator stops or ctx is done.
+func (r *Replicator) sleepCatchupPace(ctx context.Context, slot time.Duration, offCh chan struct{}) error {
+	start := r.cfg.Clock.MonoNow()
+	if slot <= start {
+		return nil
+	}
+	r.pacingWaitCount.Add(1)
+	timerCh := make(chan struct{})
+	timer := r.cfg.Clock.AfterFunc(slot-start, func() {
+		close(timerCh)
+	})
+	var (
+		doneCh  <-chan struct{}
+		waitErr error
+	)
+	if ctx != nil {
+		doneCh = ctx.Done()
+	}
+	select {
+	case <-timerCh:
+	case <-offCh:
+		timer.Stop()
+	case <-r.stopCh:
+		timer.Stop()
+		waitErr = ErrNotPrimary
+	case <-doneCh:
+		timer.Stop()
+		waitErr = ctx.Err()
+	}
+	r.cfg.metrics.observeCatchupPacingWait(r.cfg.shardKind, max(r.cfg.Clock.MonoNow()-start, 0))
+	return waitErr
 }
 
 // SetHeadLSN advances the replicator's target head LSN for records already
@@ -1303,11 +1288,12 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 	var toStop []*peerState
 	var clearPacingAndRetry []string
 	var clearPacingOnly []string
+	var removedPeers []string
 	for id, p := range r.peers {
 		if !replicaSet[id] {
 			delete(r.peers, id)
 			toStop = append(toStop, p)
-			clearPacingAndRetry = append(clearPacingAndRetry, id)
+			removedPeers = append(removedPeers, id)
 		}
 	}
 
@@ -1382,10 +1368,13 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
 	r.mu.Unlock()
 	for _, id := range clearPacingAndRetry {
-		r.clearPeerPacingAndRetry(id, true)
+		r.clearPeerPacingAndRetry(id, true, false)
+	}
+	for _, id := range removedPeers {
+		r.clearPeerPacingAndRetry(id, true, true)
 	}
 	for _, id := range clearPacingOnly {
-		r.clearPeerPacingAndRetry(id, false)
+		r.clearPeerPacingAndRetry(id, false, false)
 	}
 	r.fireCommitCallbacks(advLSN, advanced, ready)
 

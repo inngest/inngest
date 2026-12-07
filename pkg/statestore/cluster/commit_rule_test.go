@@ -17,7 +17,7 @@ import (
 )
 
 // newCommitTestNode builds a test node whose engine uses the options that
-// Node.mountShard uses.
+// Node.openShardForMount uses.
 func newCommitTestNode(
 	t *testing.T,
 	nodeID string,

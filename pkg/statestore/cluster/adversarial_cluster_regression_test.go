@@ -18,7 +18,7 @@ import (
 // TestRunConfigValidationAndBudgetMatrix verifies Fixes #8, #9, and #13:
 //   - KV/Idem-only nodes with RunIndexBudgetBytes > 0 are accepted (#8).
 //   - EngineOpts cannot bypass RunIndexBudgetBytes, explicit NodeConfig.Run*
-//     takes precedence, and over-budget mountShard rejects BEFORE openShardFS
+//     takes precedence, and over-budget mountShardsParallel rejects BEFORE openShardFS
 //     creates directories or performs any fsync (#9).
 //   - Upper bounds for RunMaxRuns, RunIndexSprigs, and RunArenaBytes are
 //     validated unconditionally even when RunIndexBudgetBytes == 0 (#13).
@@ -100,13 +100,11 @@ func TestRunConfigValidationAndBudgetMatrix(t *testing.T) {
 		}
 
 		// First Run shard mounts and maps exact EstimateRunIndexBytes(64, 1).
-		ms1, err := node.mountShard(ShardRow{ShardID: 1, Kind: ShardKindRun})
-		if err != nil {
-			t.Fatalf("mountShard(1): %v", err)
+		mounted, mountErrs, _ := node.mountShardsParallel([]ShardRow{{ShardID: 1, Kind: ShardKindRun}})
+		if err := mountErrs[1]; err != nil || mounted[1] == nil {
+			t.Fatalf("mountShardsParallel(1): %v", err)
 		}
-		node.mu.Lock()
-		node.replicas[1] = ms1
-		node.mu.Unlock()
+		ms1 := mounted[1]
 		if got := ms1.eng.IndexStats().AllocatedBytes; got != perReplica {
 			t.Fatalf("shard 1 AllocatedBytes = %d, want exact EstimateRunIndexBytes(64,1)=%d", got, perReplica)
 		}
@@ -116,11 +114,11 @@ func TestRunConfigValidationAndBudgetMatrix(t *testing.T) {
 
 		// Second Run shard exceeds budget (2 * perReplica > perReplica * 3 / 2): MUST fail
 		// BEFORE openShardFS is called (zero directories created / zero fsyncs).
-		if _, err := node.mountShard(ShardRow{ShardID: 2, Kind: ShardKindRun}); !errors.Is(err, statestore.ErrInvalidArg) {
-			t.Fatalf("mountShard(2) over budget = %v, want ErrInvalidArg", err)
+		if _, mountErrs, _ := node.mountShardsParallel([]ShardRow{{ShardID: 2, Kind: ShardKindRun}}); !errors.Is(mountErrs[2], statestore.ErrInvalidArg) {
+			t.Fatalf("mountShardsParallel(2) over budget = %v, want ErrInvalidArg", mountErrs[2])
 		}
 		if openFSCalls.Load() != 1 {
-			t.Fatalf("over-budget mountShard called openShardFS (%d times, want 1)", openFSCalls.Load())
+			t.Fatalf("over-budget mountShardsParallel called openShardFS (%d times, want 1)", openFSCalls.Load())
 		}
 	})
 
