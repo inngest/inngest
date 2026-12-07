@@ -590,8 +590,10 @@ func TestDiscoverAddressReuseAndJoinRejections(t *testing.T) {
 	require.False(t, reply.OK)
 	require.True(t, reply.Rejected)
 
-	// Kill dead and start replacement n9 at dead's RaftAddr: leader evicts
-	// dead and adds n9 as a nonvoter.
+	// kill dead and start n9 at the Raft address of `dead`.  the leader removes
+	// dead and adds n9 as a nonvoter, and does not promote n9 because n9 has no
+	// table row and sends no heartbeat.  TestDiscoverAddressReuseRestoresThreeVoters
+	// shows the promotion back to three voters.
 	h.kill(dead)
 	h.startNode("n9", "10.0.0.9", dead.raddr, nil)
 	h.waitMembers(map[string]bool{

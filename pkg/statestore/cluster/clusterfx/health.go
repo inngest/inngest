@@ -44,6 +44,10 @@ type HealthStatus struct {
 	AssignedShards int    `json:"assigned_shards"`
 	MountedShards  int    `json:"mounted_shards"`
 	OpenPrimaries  int    `json:"open_primaries"`
+	// MissingSeeds names each Join seed or seed address that did not answer
+	// in the last Raft discovery round.  it is empty once the node is in a
+	// Raft cluster.
+	MissingSeeds []string `json:"missing_seeds,omitempty"`
 }
 
 // DebugRaftSummary is a compact Raft leader and term summary included in
@@ -145,6 +149,9 @@ func (s *Store) HealthStatus() HealthStatus {
 // mounted with local primaries open.
 func (s *Store) ReadyStatus() HealthStatus {
 	st := s.baseStatus()
+	if rc := s.raftCoordPtr.Load(); rc != nil {
+		st.MissingSeeds = rc.MissingSeeds()
+	}
 	switch {
 	case s.closed.Load():
 		st.Status = statusNotReady
@@ -164,6 +171,9 @@ func (s *Store) ReadyStatus() HealthStatus {
 	if tbl == nil || tbl.Version == 0 || len(tbl.Shards) == 0 {
 		st.Status = statusNotReady
 		st.Reason = "routing table not initialized"
+		if len(st.MissingSeeds) > 0 {
+			st.Reason += "; seeds did not answer: " + strings.Join(st.MissingSeeds, ", ")
+		}
 		return st
 	}
 

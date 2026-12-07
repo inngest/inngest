@@ -243,6 +243,35 @@ func (ac *autoReplaceCluster) reportAllAlive(ctx context.Context, exclude ...str
 	}
 }
 
+// passLeaderFloor moves the test clock past the leader floor of the current
+// leader.  every live node except exclude reports after each step.
+func (ac *autoReplaceCluster) passLeaderFloor(ctx context.Context, exclude ...string) {
+	ac.t.Helper()
+	clk, ok := ac.clk.(*testMonoClock)
+	require.True(ac.t, ok, "passLeaderFloor needs a test clock")
+	passFloor(clk, ac.waitLeader().coord, func() { ac.reportAllAlive(ctx, exclude...) })
+}
+
+// passFloor moves clk past the leader floor of lead in steps of half of
+// VoterDeadAfter and calls report after each step, so no live member looks
+// dead.  then lead runs a few checks, which write LastSeenMS again.
+func passFloor(clk *testMonoClock, lead *RaftCoordinator, report func()) {
+	lead.autoReplaceMu.Lock()
+	floor := lead.autoReplace.leaderFloor
+	step := lead.autoReplace.deadAfter / 2
+	check := lead.autoReplace.checkInterval
+	lead.autoReplaceMu.Unlock()
+	for moved := time.Duration(0); moved < floor; moved += step {
+		clk.Advance(step)
+		report()
+	}
+	for range 4 {
+		clk.Advance(step)
+		report()
+		time.Sleep(2 * check)
+	}
+}
+
 func (ac *autoReplaceCluster) votersOnLeader() (map[string]bool, *autoReplaceNode) {
 	for _, n := range ac.nodes {
 		if n.killed.Load() || !n.coord.IsLeader() {
@@ -303,9 +332,14 @@ func TestShipOfTheseusAutoVoterReplacement(t *testing.T) {
 		{id: "nv-c", az: "az-c", voter: false},
 	}
 
-	ac := newAutoReplaceCluster(t, sys.NewRealClock(), specs, nil)
+	clk := newTestMonoClock()
+	ac := newAutoReplaceCluster(t, clk, specs, nil)
+	if lead := ac.waitLeader(); lead.id != "v-a" {
+		mdTransfer(t, lead, ac.nodeByID("v-a"))
+	}
 
-	// Start periodic heartbeats for all live nodes.
+	// Start periodic heartbeats for all live nodes.  each tick moves the test
+	// clock by less than VoterDeadAfter, so a live node never looks dead.
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	var hbWG sync.WaitGroup
 	hbWG.Add(1)
@@ -318,6 +352,7 @@ func TestShipOfTheseusAutoVoterReplacement(t *testing.T) {
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
+				clk.Advance(10 * time.Millisecond)
 				for _, n := range ac.nodes {
 					if n.killed.Load() || !n.coord.IsLeader() {
 						continue
@@ -349,6 +384,7 @@ func TestShipOfTheseusAutoVoterReplacement(t *testing.T) {
 		lead := ac.waitLeader()
 		return len(lead.coord.LatestReports()) == 5
 	}, 5*time.Second, 20*time.Millisecond)
+	ac.passLeaderFloor(ctx)
 
 	// Step 1: Kill Voter #1 (v-b in az-b) permanently. Do NOT call ReplaceVoter manually.
 	ac.kill(ac.nodeByID("v-b"))
@@ -517,6 +553,7 @@ func TestAutoVoterReplaceSafetyNoHealthyNonVoter(t *testing.T) {
 		}
 	}
 	require.NotNil(t, victim)
+	ac.passLeaderFloor(ctx)
 
 	ac.kill(victim)
 
@@ -548,12 +585,23 @@ func TestAutoVoterReplaceSafetyNoHealthyNonVoter(t *testing.T) {
 	require.Contains(t, logs, "raftcoord: leadership state changed")
 }
 
-// TestAutoVoterReplaceLeaderFailoverResetsDeadTimer verifies that a Raft
-// leadership change clears voterDeadSince so a newly elected leader always
-// waits a full VoterReplaceAfter window before replacing any voter.
-func TestAutoVoterReplaceLeaderFailoverResetsDeadTimer(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+// TestAutoVoterReplaceLeaderFailoverKeepsDeadTimeAndWaitsFloor first stops
+// only the heartbeat reports of a voter that still answers Raft, and no
+// replacement happens.  then it cuts the Raft transport of the voter and moves
+// leadership more than once.  each new leader waits max(2*VoterDeadAfter,
+// 30s) after it won its term, reads the dead time from LastSeenMS in the
+// routing table, and replaces before its own timer reaches VoterReplaceAfter.
+func TestAutoVoterReplaceLeaderFailoverKeepsDeadTimeAndWaitsFloor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+
+	const (
+		replaceAfter = 40 * time.Second
+		deadAfter    = 1 * time.Second
+		step         = deadAfter / 4
+	)
+	seenRefresh := min(maxLastSeenRefresh, replaceAfter/2)
+	floor := max(2*deadAfter, maxLastSeenRefresh)
 
 	clk := newTestMonoClock()
 	specs := []struct {
@@ -566,17 +614,25 @@ func TestAutoVoterReplaceLeaderFailoverResetsDeadTimer(t *testing.T) {
 		{id: "v-c", az: "az-c", voter: true},
 		{id: "nv-b", az: "az-b", voter: false},
 	}
-
 	ac := newAutoReplaceCluster(t, clk, specs, func(cfg *Config) {
-		cfg.VoterReplaceAfter = 500 * time.Millisecond
-		cfg.VoterDeadAfter = 100 * time.Millisecond
+		cfg.VoterReplaceAfter = replaceAfter
+		cfg.VoterDeadAfter = deadAfter
 		cfg.VoterReplaceCheckInterval = 20 * time.Millisecond
 	})
+	advance := func(d time.Duration, done func() bool, skip ...string) bool {
+		for moved := time.Duration(0); moved < d; moved += step {
+			clk.Advance(step)
+			ac.reportAllAlive(ctx, skip...)
+			time.Sleep(30 * time.Millisecond)
+			if done != nil && done() {
+				return true
+			}
+		}
+		return done != nil && done()
+	}
 
 	ac.reportAllAlive(ctx)
 	lead1 := ac.waitLeader()
-
-	// Pick two non-leader voters: victim (will pause heartbeats) and nextLead (target of failover).
 	var victim, nextLead *autoReplaceNode
 	for _, n := range ac.nodes {
 		if !n.voter || n == lead1 {
@@ -590,54 +646,56 @@ func TestAutoVoterReplaceLeaderFailoverResetsDeadTimer(t *testing.T) {
 	}
 	require.NotNil(t, victim)
 	require.NotNil(t, nextLead)
+	ac.passLeaderFloor(ctx)
 
-	// Pause heartbeats from victim only and advance past VoterDeadAfter so lead1 tracks it dead.
-	clk.Advance(150 * time.Millisecond)
-	ac.reportAllAlive(ctx, victim.id)
-	require.Eventually(t, func() bool {
-		_, tracked := lead1.coord.AutoVoterReplaceDebug().TrackedDeadVoters[victim.id]
-		return tracked
-	}, 5*time.Second, 15*time.Millisecond, "lead1 must begin tracking silent voter as dead")
-
-	// Advance 350ms more (still < VoterReplaceAfter=500ms, so NOT replaced yet).
-	clk.Advance(350 * time.Millisecond)
-	ac.reportAllAlive(ctx, victim.id)
-	time.Sleep(50 * time.Millisecond)
+	// only the heartbeat reports stop.  Raft still reaches the victim.
+	advance(replaceAfter+4*step, nil, victim.id)
 	voters, _ := ac.votersOnLeader()
-	require.True(t, voters[victim.id], "victim must not be replaced before VoterReplaceAfter")
-
-	// Transfer leadership to nextLead.
-	require.NoError(t, lead1.coord.Raft().LeadershipTransferToServer(
-		raft.ServerID(nextLead.id), raft.ServerAddress(nextLead.raddr)).Error())
-	require.Eventually(t, nextLead.coord.IsLeader, 5*time.Second, 15*time.Millisecond)
-
-	// Old leader cleared its tracked dead voters upon losing leadership.
+	require.True(t, voters[victim.id], "a voter that answers Raft must not be replaced")
 	require.Empty(t, lead1.coord.AutoVoterReplaceDebug().TrackedDeadVoters)
-	// New leader starts fresh with empty tracked dead voters.
-	require.Empty(t, nextLead.coord.AutoVoterReplaceDebug().TrackedDeadVoters)
-
-	// Advance 250ms (which would exceed 500ms if lead1's 350ms timer carried over!)
-	// while victim stays silent -> nextLead must STILL NOT have replaced victim!
-	clk.Advance(250 * time.Millisecond)
+	clk.Advance(seenRefresh)
 	ac.reportAllAlive(ctx, victim.id)
-	time.Sleep(60 * time.Millisecond)
-	voters, _ = ac.votersOnLeader()
-	require.True(t, voters[victim.id], "leader failover must reset voterDeadSince and prevent premature replacement")
-	require.Zero(t, nextLead.coord.AutoVoterReplaceDebug().AutoReplacementsOK)
+	mdRequireLastSeen(t, mdLiveCoords(ac), victim.id, clk.NowMS())
 
-	// Victim resumes heartbeating -> nextLead clears it from TrackedDeadVoters and never replaces it.
-	ac.reportAllAlive(ctx)
-	require.Eventually(t, func() bool {
-		return len(nextLead.coord.AutoVoterReplaceDebug().TrackedDeadVoters) == 0
-	}, 5*time.Second, 15*time.Millisecond)
-	for range 15 {
-		clk.Advance(70 * time.Millisecond)
-		ac.reportAllAlive(ctx)
-		time.Sleep(10 * time.Millisecond)
+	// cut Raft to the victim.  lead1 tracks it dead but does not reach
+	// VoterReplaceAfter.
+	for _, n := range ac.nodes {
+		if n != victim {
+			n.trans.Disconnect(victim.trans.LocalAddr())
+			victim.trans.Disconnect(n.trans.LocalAddr())
+		}
 	}
+	cutAt := clk.MonoNow()
+	advance(replaceAfter-3*deadAfter, nil, victim.id)
+	_, tracked := lead1.coord.AutoVoterReplaceDebug().TrackedDeadVoters[victim.id]
+	require.True(t, tracked, "lead1 must track the cut voter as dead")
 	voters, _ = ac.votersOnLeader()
-	require.True(t, voters[victim.id])
-	require.Zero(t, nextLead.coord.AutoVoterReplaceDebug().AutoReplacementsOK)
+	require.True(t, voters[victim.id], "lead1 must not replace before VoterReplaceAfter")
+
+	replaced := func() bool {
+		voters, _ := ac.votersOnLeader()
+		return voters != nil && !voters[victim.id]
+	}
+	// leadership moves before each new leader reaches its floor.  after the
+	// last move the age of LastSeenMS alone is more than VoterReplaceAfter, so
+	// only the floor stops the new leader from a replacement at once.
+	from, to := lead1, nextLead
+	var won time.Duration
+	for {
+		mdTransfer(t, from, to)
+		won = clk.MonoNow()
+		require.False(t, advance(floor-2*step, replaced, victim.id),
+			"a new leader must not replace before max(2*VoterDeadAfter, 30s)")
+		if won-cutAt >= replaceAfter+seenRefresh+step {
+			break
+		}
+		from, to = to, from
+	}
+	require.True(t, advance(replaceAfter, replaced, victim.id),
+		"the new leader must replace the voter once LastSeenMS shows it dead for VoterReplaceAfter")
+	require.Less(t, clk.MonoNow()-won, replaceAfter,
+		"the dead time must survive the leader change, so the new leader replaces before its own timer reaches VoterReplaceAfter")
+	require.Positive(t, to.coord.AutoVoterReplaceDebug().AutoReplacementsOK)
 }
 
 // TestAutoVoterReplaceDisabled verifies DisableAutoVoterReplace: true completely

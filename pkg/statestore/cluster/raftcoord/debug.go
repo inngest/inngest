@@ -14,6 +14,8 @@ import (
 
 // Member describes one server in the local Raft configuration.
 type Member struct {
+	// ID is the Raft server ID.  it is the node ID followed by the store
+	// generation when the Raft store has a generation.
 	ID       string `json:"id"`
 	RaftAddr string `json:"raft_addr"`
 	Addr     string `json:"addr,omitempty"`
@@ -39,9 +41,10 @@ func (c *RaftCoordinator) Members() ([]Member, error) {
 	out := make([]Member, 0, len(servers))
 	for _, s := range servers {
 		id := string(s.ID)
-		addr := addrs[s.ID]
+		nodeID := nodeIDOf(s.ID)
+		addr := addrs[raft.ServerID(nodeID)]
 		if addr == "" && tbl != nil {
-			if row, ok := tbl.Nodes[id]; ok {
+			if row, ok := tbl.Nodes[nodeID]; ok {
 				addr = row.Addr
 			}
 		}
@@ -294,7 +297,7 @@ func (c *RaftCoordinator) DebugReports() ReportsDebug {
 	inRaft := map[string]raft.Server{}
 	if f := c.raft.GetConfiguration(); f.Error() == nil {
 		for _, s := range f.Configuration().Servers {
-			inRaft[string(s.ID)] = s
+			inRaft[nodeIDOf(s.ID)] = s
 		}
 	}
 

@@ -1,6 +1,7 @@
 package raftcoord
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,6 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -60,19 +60,26 @@ type DiscoverRequest struct{}
 
 // DiscoverReply is a peer's response to a DiscoverRequest.
 type DiscoverReply struct {
-	ID         string   `json:"id"`
+	ID string `json:"id"`
+	// RaftID is the Raft server ID of the peer.  an empty RaftID means ID.
+	RaftID     string   `json:"raft_id,omitempty"`
 	RaftAddr   string   `json:"raft_addr"`
 	Addr       string   `json:"addr"`
 	InCluster  bool     `json:"in_cluster"`
 	Fresh      []string `json:"fresh,omitempty"`
 	Leader     string   `json:"leader,omitempty"`
 	LeaderAddr string   `json:"leader_addr,omitempty"`
+	// Members is the latest Raft configuration of the peer.
+	Members []raft.Server `json:"members,omitempty"`
 }
 
 // JoinRequest asks a cluster member (or the Raft leader via Relay) to add this
 // node as a non-voting Raft learner.
 type JoinRequest struct {
-	ID       string `json:"id"`
+	ID string `json:"id"`
+	// RaftID is the Raft server ID of the joining process.  an empty RaftID
+	// means ID.
+	RaftID   string `json:"raft_id,omitempty"`
 	RaftAddr string `json:"raft_addr"`
 	Addr     string `json:"addr,omitempty"`
 	Relay    bool   `json:"relay,omitempty"`
@@ -189,18 +196,21 @@ func (c *RaftCoordinator) InCluster() bool {
 		return false
 	}
 	for _, s := range f.Configuration().Servers {
-		if string(s.ID) == c.cfg.ID {
+		if s.ID == c.raftID {
 			return true
 		}
 	}
 	return false
 }
 
-// LeaderID returns the Raft server ID of the currently known Raft leader, or
-// an empty string if no leader is known.
+// LeaderID returns the node ID of the currently known Raft leader, or an
+// empty string if no leader is known.
 func (c *RaftCoordinator) LeaderID() string {
 	_, id := c.raft.LeaderWithID()
-	return string(id)
+	if id == "" {
+		return ""
+	}
+	return nodeIDOf(id)
 }
 
 // HandleDiscover builds a DiscoverReply describing this node's cluster
@@ -209,8 +219,14 @@ func (c *RaftCoordinator) HandleDiscover() DiscoverReply {
 	c.mu.Lock()
 	fresh := slices.Clone(c.fresh)
 	c.mu.Unlock()
+	var members []raft.Server
+	if f := c.raft.GetConfiguration(); f.Error() == nil {
+		members = f.Configuration().Servers
+	}
 	return DiscoverReply{
+		Members:    members,
 		ID:         c.cfg.ID,
+		RaftID:     string(c.raftID),
 		RaftAddr:   c.raftAddr,
 		Addr:       c.cfg.Addr,
 		InCluster:  c.InCluster(),
@@ -234,8 +250,12 @@ func (c *RaftCoordinator) HandleJoin(ctx context.Context, req JoinRequest) JoinR
 		return JoinReply{Error: "not in cluster"}
 	}
 
+	raftID := cmp.Or(req.RaftID, req.ID)
+	if nodeIDOf(raft.ServerID(raftID)) != req.ID {
+		return JoinReply{Rejected: true, Error: fmt.Sprintf("raft_id %q does not belong to node %q", raftID, req.ID)}
+	}
 	if c.IsLeader() {
-		err := c.addJoiningMember(ctx, req.ID, req.RaftAddr, req.Addr)
+		err := c.addJoiningMember(ctx, raftID, req.RaftAddr, req.Addr)
 		if err != nil {
 			return JoinReply{
 				Rejected:   errors.Is(err, ErrJoinRejected),
@@ -274,7 +294,10 @@ func (c *RaftCoordinator) HandleJoin(ctx context.Context, req JoinRequest) JoinR
 	}
 }
 
+// addJoiningMember adds the Raft server id as a nonvoter.  id is a Raft
+// server ID.  the routing table and the leases use its node ID.
 func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, appAddr string) error {
+	nodeID := nodeIDOf(raft.ServerID(id))
 	term, ok := c.activeLeaderTerm()
 	if !ok {
 		return cluster.ErrNotLeader
@@ -300,9 +323,9 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 		}
 
 		c.mu.Lock()
-		if row, ok := c.table.Nodes[id]; ok && row.Removed {
+		if row, ok := c.table.Nodes[nodeID]; ok && row.Removed {
 			c.mu.Unlock()
-			return fmt.Errorf("%w: node %q was removed from the cluster", ErrJoinRejected, id)
+			return fmt.Errorf("%w: node %q was removed from the cluster", ErrJoinRejected, nodeID)
 		}
 		c.mu.Unlock()
 
@@ -337,8 +360,8 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 			if string(s.Address) != raftAddr || string(s.ID) == id {
 				continue
 			}
-			oldID := string(s.ID)
-			if oldID == c.cfg.ID {
+			oldID := nodeIDOf(s.ID)
+			if s.ID == c.raftID {
 				return fmt.Errorf("%w: raft address %q is in use by active leader %q", ErrJoinRejected, raftAddr, oldID)
 			}
 			nowMono := c.clock.MonoNow()
@@ -354,7 +377,12 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 			oldRow, hasOldRow := c.table.Nodes[oldID]
 			c.mu.Unlock()
 			oldRemoved := hasOldRow && oldRow.Removed
-			if !oldRemoved {
+			// the old server on this Raft address has the node ID of the
+			// joiner, so the joiner is its restart.  the lease of that node
+			// ID now comes from the joiner and does not show the old server
+			// live.
+			sameNode := oldID == nodeID
+			if !oldRemoved && !sameNode {
 				if nowMono < graceUntil {
 					return fmt.Errorf("%w: raft address %q is in use by %q during leader grace window", ErrJoinRejected, raftAddr, oldID)
 				}
@@ -420,6 +448,27 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 			}
 		}
 
+		if addPrevIndex == 0 {
+			// nothing was evicted.  the add passes the pinned index, so it
+			// fails when the configuration changes after this check.
+			cfgIdx, cfgNow, err := c.pinConfigIndexLocked(ctx, term)
+			if err != nil {
+				return err
+			}
+			for _, srv := range cfgNow.Servers {
+				if string(srv.ID) == id && srv.Suffrage == raft.Voter {
+					return fmt.Errorf("%w: node %q is already a voter and cannot rejoin with empty state", ErrJoinRejected, id)
+				}
+				if string(srv.ID) == id && string(srv.Address) == raftAddr {
+					c.SetPeerAddr(id, appAddr)
+					return nil
+				}
+				if string(srv.Address) == raftAddr {
+					return fmt.Errorf("raftcoord: raft address %q of joining node %q was taken by %q during the join", raftAddr, id, srv.ID)
+				}
+			}
+			addPrevIndex = cfgIdx
+		}
 		if !c.isLeaderForTerm(term) {
 			return cluster.ErrNotLeader
 		}
@@ -456,8 +505,15 @@ func (c *RaftCoordinator) discoverRound() bool {
 	result, err := c.discoverOnce()
 	c.metrics.events.Inc(evDiscovery, result, "")
 	if result == "joined" || result == "bootstrapped" {
+		c.mu.Lock()
+		c.missingSeeds = nil
+		c.mu.Unlock()
 		c.discoverWarn.Succeed()
 		return true
+	}
+	missing := c.MissingSeeds()
+	if err == nil && len(missing) > 0 {
+		err = fmt.Errorf("%d seed address(es) did not answer", len(missing))
 	}
 	if err != nil && c.ctx.Err() == nil {
 		if shouldLog, consecutive, suppressed := c.discoverWarn.Fail(c.clock.MonoNow(), c.clock.Now(), err); shouldLog {
@@ -465,6 +521,7 @@ func (c *RaftCoordinator) discoverRound() bool {
 				"node_id", c.cfg.ID,
 				"result", result,
 				"err", err,
+				"missing_seeds", missing,
 				"consecutive_failures", consecutive,
 				"suppressed", suppressed,
 			)
@@ -487,10 +544,12 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 		timeout = min(defaultDiscoveryTimeout, c.applyTimeout)
 	}
 	askCtx, cancelAsk := context.WithTimeout(c.ctx, timeout)
-	replies, probeErrors := c.askSeeds(askCtx)
+	replies, missing := c.askSeeds(askCtx)
 	cancelAsk()
+	probeErrors := len(missing)
 
 	c.mu.Lock()
+	c.missingSeeds = missing
 	for _, r := range replies {
 		if r.ID != "" && r.ID != c.cfg.ID && r.Addr != "" {
 			c.addrs[raft.ServerID(r.ID)] = r.Addr
@@ -505,15 +564,22 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 			continue
 		}
 		seenCluster = true
+		if result, ok := c.bootstrapFromPeer(r.Members); ok {
+			return result, nil
+		}
 		joinCtx, cancelJoin := context.WithTimeout(c.ctx, timeout)
 		reply, err := c.discoveryClient.Join(joinCtx, addr, JoinRequest{
 			ID:       c.cfg.ID,
+			RaftID:   string(c.raftID),
 			RaftAddr: c.raftAddr,
 			Addr:     c.cfg.Addr,
 			Relay:    true,
 		})
 		cancelJoin()
 		if err == nil && reply.OK {
+			// the leader retries each AppendEntries call that this process
+			// refused before this point.
+			c.gate.joined.Store(true)
 			return "joined", nil
 		}
 		if err != nil {
@@ -556,6 +622,7 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 	}
 	byID[c.cfg.ID] = DiscoverReply{
 		ID:       c.cfg.ID,
+		RaftID:   string(c.raftID),
 		RaftAddr: c.raftAddr,
 		Addr:     c.cfg.Addr,
 	}
@@ -580,20 +647,65 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 		}
 		servers = append(servers, raft.Server{
 			Suffrage: raft.Voter,
-			ID:       raft.ServerID(id),
+			ID:       raft.ServerID(cmp.Or(r.RaftID, id)),
 			Address:  raft.ServerAddress(r.RaftAddr),
 		})
 	}
 	if c.ctx.Err() != nil {
 		return "waiting", nil
 	}
+	c.gate.joined.Store(true)
 	if err := c.raft.BootstrapCluster(raft.Configuration{Servers: servers}).Error(); err != nil {
 		return "bootstrap_failed", fmt.Errorf("bootstrap cluster: %w", err)
 	}
 	return "bootstrapped", nil
 }
 
-func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverReply, int) {
+// MissingSeeds returns the seeds and seed addresses that did not answer in the
+// last discovery round.  it is empty once this node is in a Raft cluster.
+// discovery does not bootstrap a new cluster while it is not empty.
+func (c *RaftCoordinator) MissingSeeds() []string {
+	if c == nil || c.InCluster() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.missingSeeds)
+}
+
+// bootstrapFromPeer bootstraps an empty Raft store with the configuration of
+// a peer that is in a cluster and names this Raft server ID as a voter.
+// without it, a fresh node whose peer bootstrapped first refuses every vote,
+// and the first leader cannot be elected.  when the configuration names this
+// server as a nonvoter, a leader added it, so the process counts as joined.
+func (c *RaftCoordinator) bootstrapFromPeer(members []raft.Server) (string, bool) {
+	var self *raft.Server
+	for i := range members {
+		if members[i].ID == c.raftID {
+			self = &members[i]
+			break
+		}
+	}
+	if self == nil {
+		return "", false
+	}
+	if self.Suffrage != raft.Voter {
+		c.gate.joined.Store(true)
+		return "", false
+	}
+	if c.raft.LastIndex() != 0 || c.ctx.Err() != nil {
+		return "", false
+	}
+	c.gate.joined.Store(true)
+	if err := c.raft.BootstrapCluster(raft.Configuration{Servers: slices.Clone(members)}).Error(); err != nil {
+		return "", false
+	}
+	return "bootstrapped", true
+}
+
+// askSeeds probes every address resolved from the Join seeds.  missing lists
+// each seed that did not resolve and each address that did not answer.
+func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverReply, []string) {
 	resolve := c.cfg.Resolve
 	if resolve == nil {
 		resolver := c.cfg.DNSResolver
@@ -602,13 +714,14 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverRepl
 		}
 	}
 	var (
-		addrs       []string
-		probeErrors atomic.Int64
+		addrs   []string
+		mu      sync.Mutex
+		missing []string
 	)
 	for _, seed := range c.cfg.Join {
 		found, err := resolve(ctx, seed)
 		if err != nil {
-			probeErrors.Add(1)
+			missing = append(missing, seed)
 			continue
 		}
 		for _, addr := range found {
@@ -619,7 +732,6 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverRepl
 	}
 
 	var (
-		mu      sync.Mutex
 		wg      sync.WaitGroup
 		sem     = make(chan struct{}, maxAskSeedsConcurrency)
 		replies = make(map[string]DiscoverReply, len(addrs))
@@ -628,9 +740,10 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverRepl
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			probeErrors.Add(int64(len(addrs) - i))
 			wg.Wait()
-			return replies, int(probeErrors.Load())
+			missing = append(missing, addrs[i:]...)
+			slices.Sort(missing)
+			return replies, missing
 		}
 		wg.Add(1)
 		go func(target string) {
@@ -638,7 +751,9 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverRepl
 			defer func() { <-sem }()
 			reply, err := c.discoveryClient.Discover(ctx, target)
 			if err != nil {
-				probeErrors.Add(1)
+				mu.Lock()
+				missing = append(missing, target)
+				mu.Unlock()
 				return
 			}
 			mu.Lock()
@@ -647,5 +762,6 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverRepl
 		}(addr)
 	}
 	wg.Wait()
-	return replies, int(probeErrors.Load())
+	slices.Sort(missing)
+	return replies, missing
 }
