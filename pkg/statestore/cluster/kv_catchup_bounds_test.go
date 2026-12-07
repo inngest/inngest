@@ -336,6 +336,8 @@ func (m *mockBoundShardStore) ResetFromSnapshot(term, snapLSN, prefixHash uint64
 
 func (m *mockBoundShardStore) AbortSnapshotInstall() {}
 
+// makePrimaryTable returns a table with one kv shard.  no term of the shard is
+// confirmed, so a replica with an empty WAL can become its primary.
 func makePrimaryTable(shardID uint32, primary string, replicas, inSync []string, term, epoch uint64) *Table {
 	nodes := make(map[string]NodeRow, len(replicas))
 	for _, id := range replicas {
@@ -352,7 +354,7 @@ func makePrimaryTable(shardID uint32, primary string, replicas, inSync []string,
 				Term:             term,
 				Primary:          primary,
 				PrimaryBootID:    "boot-" + primary,
-				MinCommittedTerm: term,
+				MinCommittedTerm: 0,
 				Replicas:         replicas,
 				InSync:           inSync,
 			},
@@ -1034,6 +1036,14 @@ func TestReplicaBoundedPromotionDrainAndUnhealthyStore(t *testing.T) {
 		const shardID = uint32(22)
 		pStore := newMockBoundShardStore(shardID)
 		fStore := newMockBoundShardStore(shardID)
+		// the coordinator has no row for this shard and cannot confirm a
+		// term.  the table below confirms term 1, so both WALs have the
+		// barrier of that term.
+		for _, st := range []*mockBoundShardStore{pStore, fStore} {
+			if _, err := st.AppendTermBarrier(1); err != nil {
+				t.Fatalf("AppendTermBarrier: %v", err)
+			}
+		}
 
 		primary, err := NewReplica(ReplicaConfig{
 			ShardID:     shardID,
@@ -1070,6 +1080,9 @@ func TestReplicaBoundedPromotionDrainAndUnhealthyStore(t *testing.T) {
 		defer follower.Stop()
 
 		tbl := makePrimaryTable(shardID, "node-1", []string{"node-1", "node-2"}, []string{"node-1", "node-2"}, 1, 1)
+		sr := tbl.Shards[shardID]
+		sr.MinCommittedTerm = 1
+		tbl.Shards[shardID] = sr
 		if err := follower.ApplyTable(ctx, tbl); err != nil {
 			t.Fatalf("follower ApplyTable: %v", err)
 		}

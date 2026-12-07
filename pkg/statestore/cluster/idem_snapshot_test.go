@@ -1012,7 +1012,7 @@ func TestIdemStoreSnapshotUpToConcurrentReclaimAndActualSnapLSN(t *testing.T) {
 					Term:             1,
 					Primary:          "node-1",
 					PrimaryBootID:    "boot-node-1",
-					MinCommittedTerm: 1,
+					MinCommittedTerm: 0,
 					Replicas:         []string{"node-1"},
 					InSync:           []string{"node-1"},
 				},

@@ -761,7 +761,15 @@ func TestSlowPrimaryZeroRFDipTransfer(t *testing.T) {
 			NodeID: slowPrimary,
 			BootID: pBoot,
 			Shards: map[uint32]cluster.ShardReport{
-				s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: primaryUS, DiskReadP99US: 500},
+				s.ShardID: {
+					ShardID:         s.ShardID,
+					Term:            s.Term,
+					LastTerm:        s.Term,
+					DurableLSN:      1,
+					CommittedLSN:    1,
+					LocalApplyP99US: primaryUS,
+					DiskReadP99US:   500,
+				},
 			},
 		})
 		require.NoError(t, err)
@@ -769,7 +777,14 @@ func TestSlowPrimaryZeroRFDipTransfer(t *testing.T) {
 			NodeID: fastFollower,
 			BootID: fBoot,
 			Shards: map[uint32]cluster.ShardReport{
-				s.ShardID: {ShardID: s.ShardID, LocalApplyP99US: followerUS, DiskReadP99US: 500},
+				s.ShardID: {
+					ShardID:         s.ShardID,
+					Term:            s.Term,
+					LastTerm:        s.Term,
+					DurableLSN:      1,
+					LocalApplyP99US: followerUS,
+					DiskReadP99US:   500,
+				},
 			},
 		})
 		require.NoError(t, err)
@@ -1912,6 +1927,7 @@ func TestPeriodicPrimaryRebalanceConvergesToBalanced(t *testing.T) {
 				sr[sid] = cluster.ShardReport{
 					ShardID:         sid,
 					Term:            sh.Term,
+					LastTerm:        sh.Term,
 					Role:            role,
 					Open:            sh.Primary == n.ID,
 					DurableLSN:      100,
@@ -2100,9 +2116,10 @@ func TestPeriodicPrimaryRebalanceHysteresisAndSafetyGates(t *testing.T) {
 				sr[sid] = cluster.ShardReport{
 					ShardID:         sid,
 					Term:            sh.Term,
+					LastTerm:        sh.Term,
 					Role:            role,
 					Open:            sh.Primary == n.ID,
-					NeedsCatchup:    n.ID == "n2" && n2NeedsCatchup,
+					NeedsCatchup:    n.ID == "n2" && n2NeedsCatchup && role == "follower",
 					DurableLSN:      100,
 					CommittedLSN:    100,
 					AppliedLSN:      100,
@@ -2505,11 +2522,15 @@ func TestPeriodicPrimaryRebalancePacesAtIntervalAcrossConfirmWindow(t *testing.T
 	}
 	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
 
+	// a primary that waits for its confirm longer than LeaseTTL+MaxDrift+2s
+	// is failed over.  the lease is long enough that the 7s confirm stall
+	// below does not reach that bound.
 	_, err := coord.Propose(ctx, cluster.Command{
 		Type:        cluster.CmdInit,
 		RF:          3,
 		NumKVShards: 18,
 		Nodes:       nodes,
+		LeaseTTLMS:  10_000,
 	})
 	require.NoError(t, err)
 
@@ -2617,6 +2638,7 @@ func TestPeriodicPrimaryRebalancePacesAtIntervalAcrossConfirmWindow(t *testing.T
 				sr[sid] = cluster.ShardReport{
 					ShardID:         sid,
 					Term:            term,
+					LastTerm:        term,
 					Role:            role,
 					Open:            open,
 					DurableLSN:      100,
@@ -2677,6 +2699,189 @@ func TestPeriodicPrimaryRebalancePacesAtIntervalAcrossConfirmWindow(t *testing.T
 	require.GreaterOrEqual(t, len(transferTimes), beforeSlow+2, "expected stalled-confirm transfer followed by post-reset transfer")
 	gapAfterStalledConfirm := transferTimes[beforeSlow+1] - transferTimes[beforeSlow]
 	require.GreaterOrEqual(t, gapAfterStalledConfirm, 30*time.Second, "exceeding confirm grace must reset the 30s settle timer")
+}
+
+// Decision 5 regression: at default LeaseTTL, if failover bumps a previously
+// rebalanced shard's Term while waiting for its term barrier confirmation,
+// rebalancePrimaries must still reset settle timers for that shard kind.
+func TestPeriodicPrimaryRebalanceResetsSettleWhenFailoverBumpsTerm(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	coord := cluster.NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+
+	kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
+	nodes := []cluster.NodeRow{
+		{ID: "n1", Addr: "127.0.0.1:9411", AZ: "az-a", BootID: "b1", Voter: true, ShardKinds: kvOnly},
+		{ID: "n2", Addr: "127.0.0.1:9412", AZ: "az-b", BootID: "b2", Voter: true, ShardKinds: kvOnly},
+		{ID: "n3", Addr: "127.0.0.1:9413", AZ: "az-c", BootID: "b3", Voter: true, ShardKinds: kvOnly},
+	}
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3"}
+
+	// Use default LeaseTTLMS so a 7s confirm stall triggers failover (Term bump)
+	// before confirmation completes.
+	_, err := coord.Propose(ctx, cluster.Command{
+		Type:        cluster.CmdInit,
+		RF:          3,
+		NumKVShards: 18,
+		Nodes:       nodes,
+	})
+	require.NoError(t, err)
+
+	for _, sid := range coord.Table().KVShardIDs {
+		sh, _ := coord.Table().Shard(sid)
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
+		sh, _ = coord.Table().Shard(sid)
+		if sh.Primary != "n2" {
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  sh.Primary,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        sh.Primary,
+				ToNode:          "n2",
+				CandidateBootID: bootByID["n2"],
+			})
+			require.NoError(t, err)
+			cur, _ := coord.Table().Shard(sid)
+			_, err = coord.Propose(ctx, cluster.Command{
+				Type:           cluster.CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  cur.Epoch,
+				ExpectedTerm:   cur.Term,
+				NodeID:         cur.Primary,
+				ProposerNodeID: cur.Primary,
+				ProposerBootID: cur.PrimaryBootID,
+				Term:           cur.Term,
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	type pendingConfirm struct {
+		shardID    uint32
+		targetTerm uint64
+		confirmAt  time.Duration
+	}
+	var (
+		transferTimes []time.Duration
+		pending       *pendingConfirm
+		sawFailover   bool
+	)
+	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
+		Clock:                    clk,
+		PrimaryRebalanceSettle:   30 * time.Second,
+		PrimaryRebalanceInterval: 15 * time.Second,
+		TransferPrimaryFunc: func(callCtx context.Context, fromNodeID string, shardID uint32, toNodeID string, expectedTerm uint64) error {
+			sh, ok := coord.Table().Shard(shardID)
+			if !ok {
+				return cluster.ErrNotPrimary
+			}
+			_, pErr := coord.Propose(callCtx, cluster.Command{
+				Type:            cluster.CmdTransferPrimary,
+				ShardID:         shardID,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    expectedTerm,
+				ProposerNodeID:  fromNodeID,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        fromNodeID,
+				ToNode:          toNodeID,
+				CandidateBootID: bootByID[toNodeID],
+			})
+			if pErr == nil {
+				cur, _ := coord.Table().Shard(shardID)
+				now := clk.MonoNow()
+				transferTimes = append(transferTimes, now)
+				delay := 2 * time.Second
+				if len(transferTimes) == 1 {
+					// Stall long enough for PlanElect to fail over at default LeaseTTL.
+					delay = 8 * time.Second
+				}
+				pending = &pendingConfirm{shardID: shardID, targetTerm: cur.Term, confirmAt: now + delay}
+			}
+			return pErr
+		},
+	})
+
+	reportAll := func() {
+		tbl := coord.Table()
+		for _, n := range nodes {
+			sr := make(map[uint32]cluster.ShardReport, len(tbl.KVShardIDs))
+			for _, sid := range tbl.KVShardIDs {
+				sh, _ := tbl.Shard(sid)
+				role := "follower"
+				open := false
+				if sh.Primary == n.ID {
+					if sh.MinCommittedTerm < sh.Term {
+						role = "init"
+					} else {
+						role = "primary"
+						open = true
+					}
+				}
+				sr[sid] = cluster.ShardReport{
+					ShardID:         sid,
+					Term:            sh.Term,
+					LastTerm:        sh.Term,
+					Role:            role,
+					Open:            open,
+					DurableLSN:      100,
+					CommittedLSN:    100,
+					AppliedLSN:      100,
+					LocalApplyP99US: 500,
+					DiskReadP99US:   500,
+				}
+			}
+			_, rErr := coord.Report(ctx, cluster.NodeReport{NodeID: n.ID, BootID: n.BootID, Shards: sr})
+			require.NoError(t, rErr)
+		}
+	}
+
+	for range 90 {
+		clk.Advance(time.Second)
+		if pending != nil {
+			sh, _ := coord.Table().Shard(pending.shardID)
+			if sh.Term > pending.targetTerm {
+				sawFailover = true
+			}
+			if clk.MonoNow() >= pending.confirmAt && sh.MinCommittedTerm < sh.Term {
+				_, cErr := coord.Propose(ctx, cluster.Command{
+					Type:           cluster.CmdConfirmTermBarrier,
+					ShardID:        sh.ShardID,
+					ExpectedEpoch:  sh.Epoch,
+					ExpectedTerm:   sh.Term,
+					NodeID:         sh.Primary,
+					ProposerNodeID: sh.Primary,
+					ProposerBootID: sh.PrimaryBootID,
+					Term:           sh.Term,
+				})
+				require.NoError(t, cErr)
+				pending = nil
+			}
+		}
+		reportAll()
+		require.NoError(t, ctrl.Step(ctx))
+		if len(transferTimes) >= 2 {
+			break
+		}
+	}
+
+	require.True(t, sawFailover, "expected default LeaseTTL failover to bump Term during confirm stall")
+	require.GreaterOrEqual(t, len(transferTimes), 2, "expected post-failover transfer after settle reset")
+	require.GreaterOrEqual(t, transferTimes[1]-transferTimes[0], 30*time.Second,
+		"failover bumping Term during rebalance confirm must reset the 30s settle timer")
 }
 
 func TestExecuteTransferPrimaryRespectsCallerCtxCancel(t *testing.T) {

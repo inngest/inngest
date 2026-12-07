@@ -117,6 +117,11 @@ type ReplicatorConfig struct {
 	FlushPrimaryWAL         func() (durableLSN uint64, err error)
 	VerifyPrimaryLease      func() error
 
+	// PeerBootID returns the BootID that the table has for a peer node, or
+	// "" when the table has none.  FlushPeers counts only the acks of that
+	// process, so an ack from a process that a restart ended does not count.
+	PeerBootID func(nodeID string) string
+
 	// BarrierLSN is the LSN of this term's RecTermBarrier, or 0 when the
 	// barrier already committed.  committedLSN does not advance below it, so
 	// records of earlier terms commit only together with the barrier.
@@ -544,6 +549,19 @@ type peerState struct {
 	doneCh        chan struct{}
 	ctx           context.Context
 	cancel        context.CancelFunc
+}
+
+// resetForNewBootLocked drops the progress that the old process of the peer
+// acked.  the new process can have started on an empty disk, so only its own
+// acks count toward commit and toward FlushPeers.
+func (p *peerState) resetForNewBootLocked(bootID string, durableLSN, appliedLSN uint64) {
+	p.bootID = bootID
+	if durableLSN < p.ackedLSN {
+		p.ackedLSN = durableLSN
+		p.nextLSN = durableLSN + 1
+	}
+	p.appliedLSN = min(p.appliedLSN, appliedLSN, p.ackedLSN)
+	p.lastSentCommittedLSN = 0
 }
 
 func (p *peerState) clearOverlayBackpressureLocked() {
@@ -1094,13 +1112,35 @@ func (r *Replicator) stopPeer(p *peerState) {
 	<-p.doneCh
 }
 
+// peerBootIDs returns the table BootID of each peer, or nil without
+// PeerBootID.  it calls PeerBootID without r.mu, because the callback reads
+// the table.
+func (r *Replicator) peerBootIDs() map[string]string {
+	if r.cfg.PeerBootID == nil {
+		return nil
+	}
+	r.mu.Lock()
+	ids := make([]string, 0, len(r.peers))
+	for id := range r.peers {
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+	out := make(map[string]string, len(ids))
+	for _, id := range ids {
+		out[id] = r.cfg.PeerBootID(id)
+	}
+	return out
+}
+
 // FlushPeers waits until the primary's own WAL is durable up to headLSN and
 // all current in-sync followers have durably acknowledged and applied up to
 // headLSN (or ctx expires / replicator stops). Used by planned TransferPrimary
 // so leadership handoff incurs zero RF dip and never advances committedLSN past
-// local WAL durability.
+// local WAL durability.  an ack counts only when it comes from the process
+// that PeerBootID names.
 func (r *Replicator) FlushPeers(ctx context.Context) (uint64, error) {
 	for {
+		wantBoot := r.peerBootIDs()
 		r.mu.Lock()
 		if r.stopped.Load() {
 			lsn := r.committedLSN.Load()
@@ -1132,8 +1172,9 @@ func (r *Replicator) FlushPeers(ctx context.Context) (uint64, error) {
 			p.mu.Lock()
 			inQuorum := p.inSync || p.tableExpanding
 			acked := p.ackedLSN
+			bootCurrent := wantBoot[p.peerID] == "" || p.bootID == wantBoot[p.peerID]
 			p.mu.Unlock()
-			if inQuorum && acked < target {
+			if inQuorum && (acked < target || !bootCurrent) {
 				allCaughtUp = false
 				signalWake(p.wakeCh)
 			}
@@ -2244,6 +2285,7 @@ func (r *Replicator) sendCommitHeartbeat(
 			inQuorum := (p.inSync || p.tableExpanding) && !idleOnly
 			if ack.DurableLSN < p.ackedLSN {
 				p.ackedLSN = ack.DurableLSN
+				p.nextLSN = ack.DurableLSN + 1
 			}
 			if ack.AppliedLSN < p.appliedLSN {
 				p.appliedLSN = ack.AppliedLSN
@@ -2323,6 +2365,8 @@ func (r *Replicator) sendCommitHeartbeat(
 			}
 		} else if p.bootID == "" {
 			p.bootID = ack.BootID
+		} else if p.bootID != ack.BootID {
+			p.resetForNewBootLocked(ack.BootID, ack.DurableLSN, ack.AppliedLSN)
 		}
 	}
 	// an InSync peer that acks below its earlier durable ack lost records.
@@ -2995,6 +3039,10 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 	}
 	leaderCommitted := r.leaderCommittedForPeer()
 	if len(recs) == 0 {
+		var wantBoot string
+		if r.cfg.PeerBootID != nil {
+			wantBoot = r.cfg.PeerBootID(p.peerID)
+		}
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
@@ -3010,6 +3058,9 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 			p.hasExpandProbe = true
 			p.lastExpandProbe = nowMono
 		}
+		// Probe immediately when the table names a newer peer BootID than the
+		// last acked boot so FlushPeers does not wait for defaultIdleHeartbeatInterval.
+		needBootProbe := wantBoot != "" && p.bootID != wantBoot
 		// the primary does not know the commit point of the follower.  a
 		// follower that restarted applies records above its commit point, so
 		// an idle shard repeats the commit point at a slow interval.
@@ -3020,9 +3071,17 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		}
 		p.mu.Unlock()
 		needCommitHeartbeat := leaderCommitted > lastSentCommitted && appliedLSN < min(leaderCommitted, ackedLSN)
-		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe || needIdleHeartbeat {
-			idleOnly := !needCommitHeartbeat && !hasPendingTrunc && !needExpandProbe
+		if needCommitHeartbeat || hasPendingTrunc || needExpandProbe || needBootProbe || needIdleHeartbeat {
+			idleOnly := !needCommitHeartbeat && !hasPendingTrunc && !needExpandProbe && !needBootProbe
 			s, nb := r.sendCommitHeartbeat(p, sentGen, leaderCommitted, hasPendingTrunc, truncLSN, truncTerm, truncHash, idleOnly)
+			if s && !nb && needBootProbe && !needCommitHeartbeat && !hasPendingTrunc && !needExpandProbe {
+				p.mu.Lock()
+				stillMismatched := p.resetGen == sentGen && p.bootID != wantBoot
+				p.mu.Unlock()
+				if stillMismatched {
+					return false, false, true, false, false
+				}
+			}
 			return false, s, nb, true, false
 		}
 		return false, false, expanding, true, false
@@ -3436,6 +3495,8 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			}
 		} else if p.bootID == "" {
 			p.bootID = ack.BootID
+		} else if p.bootID != ack.BootID {
+			p.resetForNewBootLocked(ack.BootID, ackedLSN, ack.AppliedLSN)
 		}
 	}
 	if p.expanding || p.tableExpanding {

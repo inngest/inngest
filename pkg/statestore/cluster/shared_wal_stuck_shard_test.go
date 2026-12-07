@@ -193,6 +193,8 @@ type stuckWALNode struct {
 	kvVals  map[uint32]map[kvstore.Key][]byte
 	kvNext  map[uint32]int
 	maxDisk int64
+	// started is true after the first node process opened the disks.
+	started bool
 }
 
 func newStuckWALNode(t *testing.T, seed uint64) *stuckWALNode {
@@ -292,6 +294,15 @@ func (n *stuckWALNode) open(skip uint32) {
 	})
 	require.NoError(n.t, err)
 	n.node = node
+	if !n.started {
+		// the table confirms stuckNodeTerm, so the WAL of a new node has the
+		// barrier of that term for each shard.
+		for _, sid := range n.shardIDs() {
+			_, err = node.WALCoordinator().WAL().AppendTermBarrier(sid, stuckNodeTerm, 0, 0)
+			require.NoError(n.t, err)
+		}
+		n.started = true
+	}
 	require.NoError(n.t, node.ReconcileTable(n.ctx, n.tableFor(skip)))
 	n.renewLeases(skip)
 	for _, sid := range n.shardIDs() {

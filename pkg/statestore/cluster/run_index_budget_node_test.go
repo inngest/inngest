@@ -19,11 +19,11 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	ensureClusterTestMeterProvider()
 
-	// Use 2 Run shards sharing a single node-wide RunIndexBudget.
-	// With RunMaxRuns=256, RunIndexSprigs=1, EstimateInitialRunIndexBytes(256, 0, 1) = 12,288 B.
-	// With WithInitialMaxRuns(16), each shard starts at 1 page (4,096 B), so 2 shards start at
-	// 8,192 B (33.3% of the 24,576 B budget). Growing shard 1 and shard 2 reaches 24,576 B
-	// (100% >= 85% soft watermark).
+	// two Run shards share one 24,576 B RunIndexBudget.  each shard starts at
+	// one 4,096 B page and grows to 12,288 B at 256 runs, so both shards at 256
+	// runs put the budget past the 85% soft watermark.  RunMaxRuns is 512, so
+	// the next growth of a shard needs 8,192 B more and is shed, not refused as full.
+	const runMaxRuns = 512
 	perShardEst, err := engine.EstimateInitialRunIndexBytes(256, 0, 1)
 	require.NoError(t, err)
 	budgetBytes := perShardEst * 2
@@ -72,7 +72,7 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 		Coordinator:         coord,
 		Transport:           mt.Client(nodeAddr),
 		KeyTTL:              24 * time.Hour,
-		RunMaxRuns:          256,
+		RunMaxRuns:          runMaxRuns,
 		RunIndexSprigs:      1,
 		RunArenaBytes:       4 << 20,
 		RunMaintInterval:    -1,
@@ -177,12 +177,23 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 	require.NotEmpty(t, shard1Runs)
 	require.NotEmpty(t, shard2Runs)
 
-	// 1. New CreateRecord RPC must be shed with engine.ErrIndexBudgetSoftLimit preserved over client_codec!
-	shedID := nextRunIDForShard(runShardIDs[0])
-	_, shedErr := client.CreateRecord(ctx, statestore.CreateRecordReq{
-		ID:   shedID,
-		Meta: statestore.RecordMeta{ID: shedID, Body: []byte(`{"status":"shed"}`)},
-	})
+	// 1. A create that fits a free slot is admitted under soft pressure.  Fill
+	// shard 1 until a create needs a new index page.  The RPC must then return
+	// engine.ErrIndexBudgetSoftLimit through client_codec.
+	var (
+		shedID  ulid.ULID
+		shedErr error
+	)
+	for i := 0; i < runMaxRuns && shedErr == nil; i++ {
+		shedID = nextRunIDForShard(runShardIDs[0])
+		_, shedErr = client.CreateRecord(ctx, statestore.CreateRecordReq{
+			ID:   shedID,
+			Meta: statestore.RecordMeta{ID: shedID, Body: []byte(`{"status":"shed"}`)},
+		})
+		if shedErr == nil {
+			shard1Runs = append(shard1Runs, shedID)
+		}
+	}
 	require.ErrorIs(t, shedErr, engine.ErrIndexBudgetSoftLimit)
 	require.GreaterOrEqual(t, budget.SoftRejects(), uint64(1))
 

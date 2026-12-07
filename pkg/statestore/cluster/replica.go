@@ -1184,6 +1184,14 @@ func (r *Replica) NeedsCatchup() bool {
 	return r.follower.NeedsCatchup()
 }
 
+func (r *Replica) canClearEmptyDiskCatchupForPromotion(shard ShardRow) bool {
+	if r.walHalted() || shard.MinCommittedTerm != 0 {
+		return false
+	}
+	walTerm, walLSN, _ := r.durableWALState()
+	return walTerm == 0 && walLSN == 0
+}
+
 // NeedsPromotionRetry reports whether this replica is designated as primary in
 // shard but is currently idle in ModeInit (neither promoted nor actively
 // promoting, not transferring, and not blocked by storage errors or catchup),
@@ -1198,7 +1206,7 @@ func (r *Replica) NeedsPromotionRetry(shard ShardRow) bool {
 	}
 	if r.follower.NeedsCatchup() {
 		soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
-		if !soleInSync || r.follower.HasFatalDivergence() {
+		if !soleInSync || (r.follower.HasFatalDivergence() && !r.canClearEmptyDiskCatchupForPromotion(shard)) {
 			return false
 		}
 	}
@@ -1875,6 +1883,13 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 	r.plannedTransfer = false
 	if r.mode == ModeInit {
 		r.mode = ModeFollower
+		// a replica that starts on an empty disk has none of the records that
+		// the shard committed.  the latch keeps it out of transfers and
+		// elections until a full catchup.  a restart on the same disk keeps
+		// its WAL and does not set the latch.
+		if walTerm, walLSN, _ := r.durableWALState(); walTerm == 0 && walLSN == 0 && shard.MinCommittedTerm > 0 {
+			r.follower.SetNeedsCatchup(true)
+		}
 	}
 	if r.mode == ModeFollower && !r.NeedsCatchup() && r.store.IsFenced() && !r.taskRunning {
 		walTerm, _, _ := r.durableWALState()
@@ -1888,10 +1903,14 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 func (r *Replica) startPromotionLocked(ctx context.Context, tbl *Table, shard ShardRow, replies []chan applyTableReply) {
 	waitCatchupDone := r.detachFollowerCatchupLocked()
 	if waitCatchupDone == nil && r.NeedsCatchup() {
-		engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || r.storeUnhealthy() != nil
+		engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) || r.storeUnhealthy() != nil
 		soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
-		if soleInSync && !engNeedsCatchup && !r.follower.HasFatalDivergence() {
-			r.follower.ClearGapNeedsCatchup()
+		if soleInSync && !engNeedsCatchup {
+			if !r.follower.HasFatalDivergence() {
+				r.follower.ClearGapNeedsCatchup()
+			} else if r.canClearEmptyDiskCatchupForPromotion(shard) {
+				r.follower.SetNeedsCatchup(false)
+			}
 		}
 		if r.NeedsCatchup() {
 			r.publishSnapshots()
@@ -2004,10 +2023,14 @@ func (r *Replica) runPromotionTask(
 			return
 		}
 		if r.NeedsCatchup() {
-			engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || r.storeUnhealthy() != nil
+			engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) || r.storeUnhealthy() != nil
 			soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
-			if soleInSync && !engNeedsCatchup && !r.follower.HasFatalDivergence() {
-				r.follower.ClearGapNeedsCatchup()
+			if soleInSync && !engNeedsCatchup {
+				if !r.follower.HasFatalDivergence() {
+					r.follower.ClearGapNeedsCatchup()
+				} else if r.canClearEmptyDiskCatchupForPromotion(shard) {
+					r.follower.SetNeedsCatchup(false)
+				}
 			}
 			if r.NeedsCatchup() {
 				r.postPromoteFailed(opID, promotedTerm, ErrCatchupAborted)
@@ -2358,6 +2381,13 @@ func (r *Replica) setupPromotionReplicator(
 	r.follower.SyncFromStore()
 
 	walPrevTerm, walPrevLSN, walPrevHash := r.durableWALState()
+	// a WAL without a record of the last confirmed term, or that ends below
+	// the local commit point, misses committed records.  as primary it would
+	// make the other replicas drop those records.
+	if walPrevTerm < shard.MinCommittedTerm || walPrevLSN < r.store.CommittedLSN() {
+		return nil, 0, 0, false, nil, fmt.Errorf("%w: wal at term %d lsn %d, shard min committed term %d, local committed lsn %d",
+			ErrNeedCatchup, walPrevTerm, walPrevLSN, shard.MinCommittedTerm, r.store.CommittedLSN())
+	}
 
 	var barrierTargetLSN uint64
 	if walPrevTerm < shard.Term {
@@ -2459,6 +2489,10 @@ func (r *Replica) setupPromotionReplicator(
 		CatchupReadyLag:         r.cfg.CatchupReadyLag,
 		RetryBackoff:            r.cfg.RetryBackoff,
 		ResolveAddr:             r.resolveNodeAddr,
+		PeerBootID: func(nodeID string) string {
+			n, _ := r.currentTableForPropose().Node(nodeID)
+			return n.BootID
+		},
 		OnCommitted: func(lsn uint64) {
 			lastCommitted.Store(lsn)
 			if commitForwardEnabled.Load() {
@@ -3250,6 +3284,13 @@ func (r *Replica) runTransferTask(
 	}
 
 	sim.BuggifyYield("replica.transfer.before_flush_peers")
+	// FlushPeers counts only acks from the target process with this BootID,
+	// and the transfer command names it.  the table refuses the transfer when
+	// the target restarts after that ack.
+	var flushBootID string
+	if n, ok := r.currentTableForPropose().Node(toNodeID); ok {
+		flushBootID = n.BootID
+	}
 	var flushedLSN uint64
 	if rep != nil {
 		var err error
@@ -3359,8 +3400,7 @@ func (r *Replica) runTransferTask(
 			lastErr = fmt.Errorf("%w: target %q is not in sync on shard %d", ErrInvalidCommand, toNodeID, r.shardID)
 			break
 		}
-		toNode, nodeOK := tbl.Node(toNodeID)
-		if !nodeOK {
+		if _, nodeOK := tbl.Node(toNodeID); !nodeOK {
 			lastErr = fmt.Errorf("%w: node %q", ErrNodeNotFound, toNodeID)
 			break
 		}
@@ -3377,7 +3417,7 @@ func (r *Replica) runTransferTask(
 			ToNode:          toNodeID,
 			ProposerNodeID:  r.nodeID,
 			ProposerBootID:  r.cfg.BootID,
-			CandidateBootID: toNode.BootID,
+			CandidateBootID: flushBootID,
 		})
 		if propErr == nil {
 			r.emitTraceOffLoop("CommitTransferPrimary", []any{toNodeID, curTerm}, nil)

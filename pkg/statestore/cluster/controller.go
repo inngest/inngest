@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"slices"
@@ -1184,10 +1185,8 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 			continue
 		}
 		if cmd.Type == CmdTransferPrimary {
-			if rep, hasRep := reports[cmd.ToNode]; hasRep {
-				if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
-					continue
-				}
+			if _, ineligible := transferTargetReportIneligible(t, shard, cmd.ToNode, reports, nowMono, c.cfg.NodeDeadAfter, true); ineligible {
+				continue
 			}
 			if c.cfg.TransferPrimaryFunc != nil {
 				if nodeSyncFailed(cmd.FromNode) {
@@ -1545,7 +1544,10 @@ func (c *Controller) SelectElectCandidate(
 	return c.selectElectCandidate(t, shard, reports, nowMono)
 }
 
-func (c *Controller) reportBootMatches(t *Table, reports map[string]NodeReportState, nodeID string) bool {
+func reportBootMatchesTable(t *Table, reports map[string]NodeReportState, nodeID string) bool {
+	if t == nil || reports == nil {
+		return false
+	}
 	nodeRow, ok := t.Nodes[nodeID]
 	if !ok {
 		return false
@@ -1561,6 +1563,70 @@ func (c *Controller) reportBootMatches(t *Table, reports map[string]NodeReportSt
 		return false
 	}
 	return true
+}
+
+// transferTargetReportIneligible checks Layer 2a report telemetry for a planned
+// primary transfer target so doomed transfers (stale boot, catchup/recovering,
+// LastTerm < MinCommittedTerm, or DurableLSN behind a live boot-matched
+// primary's CommittedLSN) are rejected before fencing the primary. Missing
+// reports remain inconclusive so minimal unit tests and cold-started
+// coordinators fall through to the primary's own Layer 2b/3 checks.
+//
+// When strictReportFreshness is true (periodic controller loops), even a
+// slightly older periodic report (e.g. sr.Epoch < shard.Epoch before the
+// follower's next heartbeat tick after term-barrier confirm, or staggered
+// reports under active writes) causes the controller to skip and retry on the
+// next tick. When strictReportFreshness is false (one-shot admin RPC), definite
+// ineligibility (boot mismatch, NeedsCatchup/catchup/recovering/init, or a
+// current-epoch report failing LastTerm/DurableLSN) is rejected immediately
+// without falsely failing healthy targets whose periodic report merely predates
+// the latest epoch or primary heartbeat.
+func transferTargetReportIneligible(
+	t *Table,
+	shard ShardRow,
+	toNode string,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+	deadAfter time.Duration,
+	strictReportFreshness bool,
+) (string, bool) {
+	if t == nil || reports == nil {
+		return "", false
+	}
+	rep, hasRep := reports[toNode]
+	if !hasRep {
+		return "", false
+	}
+	if !reportBootMatchesTable(t, reports, toNode) {
+		return fmt.Sprintf("boot mismatch (report=%q table=%q)", rep.Report.BootID, t.Nodes[toNode].BootID), true
+	}
+	sr, hasSR := rep.Report.Shards[shard.ShardID]
+	if !hasSR {
+		return "", false
+	}
+	if sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" || sr.Role == "init" {
+		return fmt.Sprintf("role=%q needs_catchup=%v", sr.Role, sr.NeedsCatchup), true
+	}
+	reportAtCurrentEpoch := sr.Epoch == 0 || sr.Epoch >= shard.Epoch
+	if (strictReportFreshness || reportAtCurrentEpoch) && sr.LastTerm < shard.MinCommittedTerm {
+		return fmt.Sprintf("last_term=%d < min_committed_term=%d", sr.LastTerm, shard.MinCommittedTerm), true
+	}
+	if shard.Primary != "" && reportBootMatchesTable(t, reports, shard.Primary) {
+		pRep := reports[shard.Primary]
+		primaryLive := deadAfter <= 0 || nowMono-pRep.ReceivedMono <= deadAfter
+		if primaryLive {
+			if primarySR, hasPrimarySR := pRep.Report.Shards[shard.ShardID]; hasPrimarySR && sr.DurableLSN < primarySR.CommittedLSN {
+				if strictReportFreshness || (reportAtCurrentEpoch && (rep.ReceivedMono >= pRep.ReceivedMono || sr.DurableLSN == 0)) {
+					return fmt.Sprintf("durable_lsn=%d < primary_committed_lsn=%d", sr.DurableLSN, primarySR.CommittedLSN), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func (c *Controller) reportBootMatches(t *Table, reports map[string]NodeReportState, nodeID string) bool {
+	return reportBootMatchesTable(t, reports, nodeID)
 }
 
 func (c *Controller) selectElectCandidate(
@@ -2360,10 +2426,8 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 		}
 		if c.coord != nil {
 			reports := c.coord.LatestReports()
-			if rep, ok := reports[toNode]; ok {
-				if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
-					return Command{}, false
-				}
+			if _, ineligible := transferTargetReportIneligible(t, shard, toNode, reports, c.cfg.Clock.MonoNow(), c.cfg.NodeDeadAfter, true); ineligible {
+				return Command{}, false
 			}
 		}
 		return Command{
@@ -2419,7 +2483,16 @@ func (c *Controller) isHealthyFollowerForTransfer(
 		return ShardReport{}, false
 	}
 	sr, hasSR := reports[nodeID].Report.Shards[shard.ShardID]
-	if !hasSR || !c.reportBootMatches(t, reports, nodeID) || sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering" {
+	if !hasSR {
+		return ShardReport{}, false
+	}
+	// the target must report the records that the primary committed, from
+	// its current process.  a replica that restarted on an empty disk can
+	// stay in InSync, and as primary it loses the committed records.
+	if _, hasPrimarySR := reports[shard.Primary].Report.Shards[shard.ShardID]; !hasPrimarySR || !c.reportBootMatches(t, reports, shard.Primary) {
+		return ShardReport{}, false
+	}
+	if _, ineligible := transferTargetReportIneligible(t, shard, nodeID, reports, nowMono, c.cfg.NodeDeadAfter, true); ineligible {
 		return ShardReport{}, false
 	}
 	healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
@@ -2914,10 +2987,8 @@ func (c *Controller) rebalanceReplicas(
 				continue
 			}
 			if cmd.Type == CmdTransferPrimary {
-				if rep, hasRep := reports[cmd.ToNode]; hasRep {
-					if sr, hasSR := rep.Report.Shards[cmd.ShardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
-						continue
-					}
+				if _, ineligible := transferTargetReportIneligible(t, sh, cmd.ToNode, reports, nowMono, c.cfg.NodeDeadAfter, true); ineligible {
+					continue
 				}
 				if c.cfg.TransferPrimaryFunc != nil {
 					if nodeSyncFailed(cmd.FromNode) {
@@ -3544,6 +3615,10 @@ func (c *Controller) rebalancePrimaries(
 				c.lastRebalanceTargetTerm = 0
 			}
 		} else {
+			if exists && sh.Term > c.lastRebalanceTargetTerm {
+				stalledKind = sh.Kind
+				hasStalledKind = true
+			}
 			c.lastRebalanceShardID = 0
 			c.lastRebalanceTargetTerm = 0
 		}

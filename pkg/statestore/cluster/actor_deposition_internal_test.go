@@ -110,9 +110,6 @@ func depositionRaceOnce(t *testing.T, seed uint64, batchTerm uint64) int {
 	defer close(release)
 
 	tbl := oneShardTable(1, 2, "n1", []string{"n1", "n2"}, []string{"n1"})
-	sr := tbl.Shards[1]
-	sr.MinCommittedTerm = 1
-	tbl.Shards[1] = sr
 	tbl.Nodes = raceNodes()
 	go func() { _ = rep.ApplyTable(context.Background(), tbl) }()
 	select {
@@ -216,6 +213,9 @@ func TestRevokeWithNewerSelfTableKeepsQueuedPromotion(t *testing.T) {
 				<-release
 				return nil, ErrTermStale
 			}
+			if cmd.Type == CmdConfirmTermBarrier && cmd.Term == 4 {
+				return nil, nil
+			}
 			return nil, ErrNotLeader
 		}
 	})
@@ -227,9 +227,6 @@ func TestRevokeWithNewerSelfTableKeepsQueuedPromotion(t *testing.T) {
 		}
 	})
 	tbl1 := oneShardTable(1, 1, "n1", []string{"n1"}, []string{"n1"})
-	row := tbl1.Shards[1]
-	row.MinCommittedTerm = 0
-	tbl1.Shards[1] = row
 	first := make(chan error, 1)
 	go func() { first <- rep.ApplyTable(ctx, tbl1) }()
 	select {
@@ -336,9 +333,6 @@ func TestDepositionWaitKeepsNeedsCatchupLatch(t *testing.T) {
 		}
 	})
 	tbl := oneShardTable(1, 1, "n1", []string{"n1"}, []string{"n1"})
-	row := tbl.Shards[1]
-	row.MinCommittedTerm = 0
-	tbl.Shards[1] = row
 	applyErr := make(chan error, 1)
 	go func() { applyErr <- rep.ApplyTable(ctx, tbl) }()
 	select {

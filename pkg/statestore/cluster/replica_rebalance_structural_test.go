@@ -954,8 +954,10 @@ func TestReplicaLastProposalErrAndSlogWarn(t *testing.T) {
 		BootID:    "b1",
 		Clock:     clk,
 		IdemStore: idem,
-		ProposeFunc: func(_ context.Context, _ Command) (*Table, error) {
-			if failPropose.Load() {
+		ProposeFunc: func(_ context.Context, cmd Command) (*Table, error) {
+			// the coordinator confirms the term of the promotion and rejects
+			// the membership proposals.
+			if failPropose.Load() && cmd.Type != CmdConfirmTermBarrier {
 				return nil, propErr
 			}
 			return nil, nil
@@ -976,7 +978,7 @@ func TestReplicaLastProposalErrAndSlogWarn(t *testing.T) {
 		Kind:             ShardKindIdem,
 		Epoch:            1,
 		Term:             1,
-		MinCommittedTerm: 1,
+		MinCommittedTerm: 0,
 		Primary:          "n1",
 		PrimaryBootID:    "b1",
 		Replicas:         []string{"n1", "n2"},

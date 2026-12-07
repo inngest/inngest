@@ -1651,7 +1651,7 @@ func TestControllerStopUnblocksSlowInFlightRPC(t *testing.T) {
 			NodeID: fol,
 			BootID: tbl.Nodes[fol].BootID,
 			Shards: map[uint32]cluster.ShardReport{
-				sid: {ShardID: sid, Term: sr.Term, Role: "follower", Open: false, LocalApplyP99US: 100, DiskReadP99US: 100},
+				sid: {ShardID: sid, Term: sr.Term, LastTerm: sr.Term, DurableLSN: 1, Role: "follower", Open: false, LocalApplyP99US: 100, DiskReadP99US: 100},
 			},
 		})
 		require.NoError(t, rErr)

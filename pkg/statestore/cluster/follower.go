@@ -509,6 +509,9 @@ func (f *Follower) needTruncateAckLocked(reason string) ReplAckMsg {
 
 func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uint64) error {
 	if f.store != nil {
+		if committed := f.store.CommittedLSN(); anchorLSN < committed {
+			return fmt.Errorf("%w: truncate anchor lsn %d below local committed lsn %d", ErrNeedCatchup, anchorLSN, committed)
+		}
 		err := f.store.TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash)
 		if errors.Is(err, engine.ErrSuffixAlreadyApplied) && f.truncateAppliedFallback != nil {
 			// Release f.mu while the replica's control event loop runs WAL-first
@@ -1305,7 +1308,11 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
 		if !anchorVerified {
 			if ok, _ := f.verifyOverlapRecordsLocked(batch.Records[:1], false); !ok {
-				if err := f.executeTruncationLocked(0, 0, 0); err != nil {
+				// the records up to the local commit point are committed.  a
+				// primary that starts a new log at LSN 1 does not have them,
+				// so executeTruncationLocked refuses to drop them.
+				err := f.executeTruncationLocked(0, 0, 0)
+				if err != nil {
 					f.needsCatchup = true
 					detail := fmt.Sprintf("truncate suffix to lsn 0: %v", err)
 					f.recordDivergenceLocked(ctx, "truncate_failed", detail)

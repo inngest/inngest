@@ -4648,10 +4648,8 @@ func (n *Node) executeTransferPrimary(ctx context.Context, shardID uint32, toNod
 		return fmt.Errorf("%w: target %q is not in sync on shard %d", ErrInvalidCommand, toNodeID, shardID)
 	}
 	if reports := n.coord.LatestReports(); reports != nil {
-		if rep, hasRep := reports[toNodeID]; hasRep {
-			if sr, hasSR := rep.Report.Shards[shardID]; hasSR && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
-				return fmt.Errorf("%w: target %q is not eligible for transfer (role=%q needs_catchup=%v)", ErrInvalidCommand, toNodeID, sr.Role, sr.NeedsCatchup)
-			}
+		if reason, ineligible := transferTargetReportIneligible(tbl, shard, toNodeID, reports, n.clock.MonoNow(), tbl.LeaseTTL(), false); ineligible {
+			return fmt.Errorf("%w: target %q is not eligible for transfer (%s)", ErrInvalidCommand, toNodeID, reason)
 		}
 	}
 	if shard.Primary == "" {
@@ -4780,11 +4778,13 @@ func (n *Node) executeMoveShard(ctx context.Context, shardID uint32, fromNodeID,
 		if shard.Primary == fromNodeID {
 			if reports := n.coord.LatestReports(); reports != nil {
 				if rep, hasRep := reports[toNodeID]; hasRep {
-					if sr, hasSR := rep.Report.Shards[shardID]; hasSR && sr.Epoch < shard.Epoch && (sr.NeedsCatchup || sr.Role == "catchup" || sr.Role == "recovering") {
-						if sleepErr := sleepClock(ctx, n.clock, 15*time.Millisecond); sleepErr != nil {
-							return sleepErr
+					if sr, hasSR := rep.Report.Shards[shardID]; hasSR && sr.Epoch < shard.Epoch {
+						if _, ineligible := transferTargetReportIneligible(tbl, shard, toNodeID, reports, n.clock.MonoNow(), tbl.LeaseTTL(), true); ineligible {
+							if sleepErr := sleepClock(ctx, n.clock, 15*time.Millisecond); sleepErr != nil {
+								return sleepErr
+							}
+							continue
 						}
-						continue
 					}
 				}
 			}
