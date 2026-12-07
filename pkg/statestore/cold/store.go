@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -134,19 +136,80 @@ func WithDefragMaxBytesPerSec(bps int64) Option {
 	}
 }
 
+// DefragMaxBytesPerSec returns the configured defragmentation copy throttle in
+// bytes per second (0 means un-paced).
+func (s *Store) DefragMaxBytesPerSec() int64 {
+	return s.defragMaxBytesPerSec
+}
+
+// ReadDurationBoundsUS lists the 15 explicit upper bounds (in microseconds)
+// for cold read duration buckets, matching metrics.StatestoreLatencyBoundaries.
+// Bucket 15 holds overflow observations (> 5_000_000 us).
+var ReadDurationBoundsUS = [15]int64{
+	25, 50, 100, 250, 500,
+	1_000, 2_500, 5_000, 10_000, 25_000, 50_000,
+	100_000, 250_000, 1_000_000, 5_000_000,
+}
+
+// MaintDurationBoundsMS lists the 13 explicit upper bounds (in milliseconds)
+// for cold flush and defrag duration buckets, matching
+// metrics.StatestoreMaintenanceDurationBoundaries. Bucket 13 holds overflow
+// observations (> 30_000 ms).
+var MaintDurationBoundsMS = [13]int64{
+	1, 2, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000, 10_000, 30_000,
+}
+
+func readDurationBucket(us int64) int {
+	for i, bound := range ReadDurationBoundsUS {
+		if us <= bound {
+			return i
+		}
+	}
+	return len(ReadDurationBoundsUS)
+}
+
+func maintDurationBucket(ms int64) int {
+	for i, bound := range MaintDurationBoundsMS {
+		if ms <= bound {
+			return i
+		}
+	}
+	return len(MaintDurationBoundsMS)
+}
+
+// OpDurationBuckets holds drained lock-free duration histogram deltas for
+// cold-tier operations:
+//   - ReadOK / ReadErr: 16 buckets matching metrics.StatestoreLatencyBoundaries (us)
+//   - Flush / Defrag:   14 buckets matching metrics.StatestoreMaintenanceDurationBoundaries (ms)
+type OpDurationBuckets struct {
+	ReadOK  [16]uint64
+	ReadErr [16]uint64
+	Flush   [14]uint64
+	Defrag  [14]uint64
+}
+
 // StoreStats reports cold tier block conservation and I/O counters.
 type StoreStats struct {
-	AllocatedColdBlocks  int64
-	AllocatedJumboBlocks int64
-	FreeBlocks           int64
-	DefraggedBlocks      int64
-	BytesRead            int64
-	BytesWritten         int64
-	PreadCount           int64
-	PwriteCount          int64
-	OpenHandles          int
-	ActiveBlockID        uint32
-	ActiveBlockLiveBytes uint32
+	AllocatedColdBlocks    int64
+	AllocatedJumboBlocks   int64
+	FreeBlocks             int64
+	DefraggedBlocks        int64
+	BytesRead              int64
+	BytesWritten           int64
+	PreadCount             int64
+	PwriteCount            int64
+	OpenHandles            int
+	ActiveBlockID          uint32
+	ActiveBlockLiveBytes   uint32
+	Halted                 bool
+	HaltErr                string
+	ReadErrors             uint64
+	WriteErrors            uint64
+	DefragErrors           uint64
+	ReadDurationBuckets    [16]uint64
+	ReadErrDurationBuckets [16]uint64
+	FlushDurationBuckets   [14]uint64
+	DefragDurationBuckets  [14]uint64
 }
 
 // RecoveredRun describes a live run recovered from cold block files.
@@ -256,9 +319,23 @@ type Store struct {
 	// only tests set it.
 	flushWaitHook func()
 
-	halted  atomic.Bool
-	haltMu  sync.Mutex
-	haltErr error
+	halted     atomic.Bool
+	haltMu     sync.Mutex
+	haltErr    error
+	haltErrStr string
+
+	readErrors   atomic.Uint64
+	writeErrors  atomic.Uint64
+	defragErrors atomic.Uint64
+
+	readOKBucketsCum    [16]atomic.Uint64
+	readOKBucketsDelta  [16]atomic.Uint64
+	readErrBucketsCum   [16]atomic.Uint64
+	readErrBucketsDelta [16]atomic.Uint64
+	flushBucketsCum     [14]atomic.Uint64
+	flushBucketsDelta   [14]atomic.Uint64
+	defragBucketsCum    [14]atomic.Uint64
+	defragBucketsDelta  [14]atomic.Uint64
 
 	closeMu       sync.Mutex
 	opMu          sync.Mutex
@@ -533,12 +610,79 @@ func (s *Store) Halted() bool {
 // Uses leaf haltMu so it is safe to invoke with or without s.mu held.
 func (s *Store) latchHalt(err error) error {
 	s.haltMu.Lock()
-	if s.haltErr == nil {
+	firstHalt := s.haltErr == nil
+	if firstHalt {
 		s.haltErr = err
+		if err != nil {
+			s.haltErrStr = err.Error()
+		}
 	}
 	s.halted.Store(true)
 	s.haltMu.Unlock()
+	if firstHalt {
+		slog.Error("cold: permanently halted on I/O error", "err", err)
+	}
 	return fmt.Errorf("%w: %v", ErrColdHalted, err)
+}
+
+func (s *Store) recordReadOp(start time.Duration, err error) {
+	dur := s.clock.MonoNow() - start
+	if dur < 0 {
+		dur = 0
+	}
+	b := readDurationBucket(dur.Microseconds())
+	if err != nil {
+		s.readErrors.Add(1)
+		s.readErrBucketsCum[b].Add(1)
+		s.readErrBucketsDelta[b].Add(1)
+		return
+	}
+	s.readOKBucketsCum[b].Add(1)
+	s.readOKBucketsDelta[b].Add(1)
+}
+
+func (s *Store) recordFlushOp(start time.Duration, err error) {
+	dur := s.clock.MonoNow() - start
+	if dur < 0 {
+		dur = 0
+	}
+	b := maintDurationBucket(dur.Milliseconds())
+	s.flushBucketsCum[b].Add(1)
+	s.flushBucketsDelta[b].Add(1)
+	if err != nil {
+		s.writeErrors.Add(1)
+	}
+}
+
+func (s *Store) recordDefragOp(start time.Duration, err error) {
+	if errors.Is(err, ErrNoEligibleBlock) {
+		return
+	}
+	dur := s.clock.MonoNow() - start
+	if dur < 0 {
+		dur = 0
+	}
+	b := maintDurationBucket(dur.Milliseconds())
+	s.defragBucketsCum[b].Add(1)
+	s.defragBucketsDelta[b].Add(1)
+	if err != nil {
+		s.defragErrors.Add(1)
+	}
+}
+
+// DrainOpDurations atomically drains and returns the delta duration histogram
+// buckets accumulated since the previous call for periodic OTel export.
+func (s *Store) DrainOpDurations() OpDurationBuckets {
+	var out OpDurationBuckets
+	for i := range out.ReadOK {
+		out.ReadOK[i] = s.readOKBucketsDelta[i].Swap(0)
+		out.ReadErr[i] = s.readErrBucketsDelta[i].Swap(0)
+	}
+	for i := range out.Flush {
+		out.Flush[i] = s.flushBucketsDelta[i].Swap(0)
+		out.Defrag[i] = s.defragBucketsDelta[i].Swap(0)
+	}
+	return out
 }
 
 func (s *Store) checkWritableLocked() error {
@@ -1026,6 +1170,23 @@ func (s *Store) Stats() StoreStats {
 	st.BytesWritten = s.io.BytesWritten()
 	st.PreadCount = s.io.PreadCount()
 	st.PwriteCount = s.io.PwriteCount()
+
+	s.haltMu.Lock()
+	st.Halted = s.halted.Load()
+	st.HaltErr = s.haltErrStr
+	s.haltMu.Unlock()
+
+	st.ReadErrors = s.readErrors.Load()
+	st.WriteErrors = s.writeErrors.Load()
+	st.DefragErrors = s.defragErrors.Load()
+	for i := range st.ReadDurationBuckets {
+		st.ReadDurationBuckets[i] = s.readOKBucketsCum[i].Load()
+		st.ReadErrDurationBuckets[i] = s.readErrBucketsCum[i].Load()
+	}
+	for i := range st.FlushDurationBuckets {
+		st.FlushDurationBuckets[i] = s.flushBucketsCum[i].Load()
+		st.DefragDurationBuckets[i] = s.defragBucketsCum[i].Load()
+	}
 	return st
 }
 
@@ -1213,11 +1374,17 @@ func (s *Store) SealActiveBlockUpTo(maxWALlsn uint64) error {
 	return s.sealActiveBlockWithFence(maxWALlsn, true)
 }
 
-func (s *Store) sealActiveBlockWithFence(maxWALlsn uint64, hasLimit bool) error {
+func (s *Store) sealActiveBlockWithFence(maxWALlsn uint64, hasLimit bool) (retErr error) {
 	if err := s.beginOp(); err != nil {
+		s.writeErrors.Add(1)
 		return err
 	}
 	defer s.endOp()
+	defer func() {
+		if retErr != nil {
+			s.writeErrors.Add(1)
+		}
+	}()
 
 	var flushed []TombstoneEntry
 	defer func() {
@@ -2106,7 +2273,10 @@ func (s *Store) decLiveBytesByEpochLocked(blockID uint32, blockEpoch uint64, pag
 // total size <= 256 KiB and no single step exceeds 256 KiB, or Layout 2
 // (RecManifest + Jumbo blocks, supporting multi-block spanned steps up to
 // MaxStepBytes = 16 MiB) otherwise.
-func (s *Store) WriteRun(data *ColdRunData) (ColdLoc, error) {
+func (s *Store) WriteRun(data *ColdRunData) (_ ColdLoc, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordFlushOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return 0, err
 	}
@@ -2191,10 +2361,13 @@ func (s *Store) WriteRun(data *ColdRunData) (ColdLoc, error) {
 // and write their Jumbo/Manifest records cleanly. On a mid-batch error, every
 // non-zero entry in the returned locs slice is guaranteed Fdatasync-durable on
 // disk while zero entries were not committed.
-func (s *Store) WriteRunsBatch(runs []*ColdRunData) ([]ColdLoc, error) {
+func (s *Store) WriteRunsBatch(runs []*ColdRunData) (_ []ColdLoc, retErr error) {
 	if len(runs) == 0 {
 		return nil, nil
 	}
+	start := s.clock.MonoNow()
+	defer func() { s.recordFlushOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -2514,7 +2687,10 @@ func (s *Store) writeManifestRunWriteLocked(data *ColdRunData) (ColdLoc, error) 
 // written, and the old Manifest block's LiveBytes is decremented.
 //
 // summary replaces the Summary of the run.
-func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedDefers []byte, newSteps []ColdStep, summary Summary) (ColdLoc, error) {
+func (s *Store) AppendDelta(oldLoc ColdLoc, newGen uint32, updatedMeta, updatedDefers []byte, newSteps []ColdStep, summary Summary) (_ ColdLoc, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordFlushOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return 0, err
 	}
@@ -3038,7 +3214,10 @@ func finishColdMeta(full []byte, info coldMetaHeaderInfo) (*ColdMeta, error) {
 // MetaPages == 1 (<= ~3976 B), or 2 Preads (Page 0 + 1 contiguous overflow
 // Pread) when MetaPages > 1. Never touches DeferBytes, Events, or Steps, and
 // drops s.mu before issuing disk I/O.
-func (s *Store) ReadMetadata(loc ColdLoc) (*ColdMeta, error) {
+func (s *Store) ReadMetadata(loc ColdLoc) (_ *ColdMeta, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordReadOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -3105,10 +3284,13 @@ type batchMetaItem struct {
 // by BlockID, sorting by PageOff, pinning each block, and coalescing nearby
 // pages (gaps up to 64 KiB, max 1 MiB per 4 KiB-aligned Pread) into sequential
 // reads. Results are returned in the exact input order of locs.
-func (s *Store) ReadMetadataBatch(locs []ColdLoc) ([]*ColdMeta, error) {
+func (s *Store) ReadMetadataBatch(locs []ColdLoc) (_ []*ColdMeta, retErr error) {
 	if len(locs) == 0 {
 		return nil, nil
 	}
+	start := s.clock.MonoNow()
+	defer func() { s.recordReadOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -3262,7 +3444,17 @@ func (s *Store) readMetadataBatchBlock(blockID uint32, items []batchMetaItem, re
 // ReadStepsWithIDs reads only the requested step IDs by probing StepDir and
 // issuing targeted 4 KiB-aligned Preads for only those step byte ranges
 // without holding s.mu across disk I/O.
-func (s *Store) ReadStepsWithIDs(loc ColdLoc, stepIDs []string) ([]ColdStep, error) {
+func (s *Store) ReadStepsWithIDs(loc ColdLoc, stepIDs []string) (_ []ColdStep, retErr error) {
+	if len(stepIDs) == 0 && !loc.IsZero() {
+		if err := s.beginOp(); err != nil {
+			return nil, err
+		}
+		s.endOp()
+		return nil, nil
+	}
+	start := s.clock.MonoNow()
+	defer func() { s.recordReadOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -3467,7 +3659,10 @@ func (s *Store) ReadStepsWithIDs(loc ColdLoc, stepIDs []string) ([]ColdStep, err
 
 // ReadRun reads and CRC32C-verifies the complete ColdRunData at loc without
 // holding s.mu across disk I/O.
-func (s *Store) ReadRun(loc ColdLoc) (*ColdRunData, error) {
+func (s *Store) ReadRun(loc ColdLoc) (_ *ColdRunData, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordReadOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -3521,7 +3716,10 @@ func (s *Store) ReadRun(loc ColdLoc) (*ColdRunData, error) {
 
 // ReadDefers reads only the DeferBytes section for the run at loc without
 // touching any Jumbo blocks or holding s.mu across disk I/O.
-func (s *Store) ReadDefers(loc ColdLoc) ([]byte, error) {
+func (s *Store) ReadDefers(loc ColdLoc) (_ []byte, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordReadOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -3565,7 +3763,10 @@ func (s *Store) ReadDefers(loc ColdLoc) ([]byte, error) {
 
 // ReadStack reads only the StackIDs slice for the run at loc without touching
 // any Jumbo blocks, decoding step payloads, or holding s.mu across disk I/O.
-func (s *Store) ReadStack(loc ColdLoc) ([]string, error) {
+func (s *Store) ReadStack(loc ColdLoc) (_ []string, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordReadOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -3609,7 +3810,10 @@ func (s *Store) ReadStack(loc ColdLoc) ([]string, error) {
 
 // ReadStepInputs reads only the StepInBytes section for the run at loc without
 // touching any Jumbo blocks, decoding step payloads, or holding s.mu across I/O.
-func (s *Store) ReadStepInputs(loc ColdLoc) ([]byte, error) {
+func (s *Store) ReadStepInputs(loc ColdLoc) (_ []byte, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordReadOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return nil, err
 	}
@@ -4203,11 +4407,17 @@ func (s *Store) hasUnflushedTombstonesLocked(seq, fence uint64, limited bool) bo
 // tombstones queued before it started, and returns without an Fdatasync when
 // an earlier flush wrote them.  a flush writes every eligible pending
 // tombstone, so it also covers the callers that wait for writeMu behind it.
-func (s *Store) flushTombstonesWithFence(maxWALlsn uint64, hasLimit bool) ([]TombstoneEntry, error) {
+func (s *Store) flushTombstonesWithFence(maxWALlsn uint64, hasLimit bool) (_ []TombstoneEntry, retErr error) {
 	if err := s.beginOp(); err != nil {
+		s.writeErrors.Add(1)
 		return nil, err
 	}
 	defer s.endOp()
+	defer func() {
+		if retErr != nil {
+			s.writeErrors.Add(1)
+		}
+	}()
 
 	fence, limited := s.tombFence(maxWALlsn, hasLimit)
 	s.mu.RLock()

@@ -43,8 +43,22 @@ const (
 	DefaultWALCheckpointBudget int64 = 128 << 20
 
 	// defaultDataDirDefragMaxBytesPerSec is the default defrag copy throttle
-	// applied when opening an Engine via WithDataDir.
+	// applied when opening an Engine with a cold store on real disk / clock.
 	defaultDataDirDefragMaxBytesPerSec int64 = 100 << 20
+
+	// defaultMaxDefragBlocksPerTick caps how many sparse sealed cold blocks a
+	// single maintenance tick defrags so sustained cold churn (> 0.8 MiB/s)
+	// keeps cold disk bounded without starving other maintenance stages.
+	defaultMaxDefragBlocksPerTick = 8
+
+	// defaultDefragTickTimeBudget caps wall/monotonic time spent defragmenting
+	// during a single maintenance tick so defrag never starves FlushForPressure
+	// or WAL reclamation.
+	defaultDefragTickTimeBudget = 500 * time.Millisecond
+
+	// defaultPressureMaintKickCooldown rate-limits async maintenance wakeups
+	// triggered when hot slab usage crosses highWaterMark.
+	defaultPressureMaintKickCooldown = 100 * time.Millisecond
 )
 
 type engineConfig struct {
@@ -66,9 +80,11 @@ type engineConfig struct {
 	shardID             uint32
 	dataDir             string
 	walDir              string
-	coldFS              sys.FileStore
-	coldOpts            []cold.Option
-	walFS               sys.FileStore
+	coldFS                  sys.FileStore
+	coldOpts                []cold.Option
+	defragMaxBytesPerSec    int64
+	defragMaxBytesPerSecSet bool
+	walFS                   sys.FileStore
 	walOpts             []wal.Option
 	keyTTL              time.Duration
 	walDelay            time.Duration
@@ -209,6 +225,16 @@ func WithColdStore(fs sys.FileStore, opts ...cold.Option) Option {
 	return func(c *engineConfig) {
 		c.coldFS = fs
 		c.coldOpts = append(c.coldOpts, opts...)
+	}
+}
+
+// WithDefragMaxBytesPerSec configures background cold defragmentation copy
+// pacing in bytes per second. Values <= 0 disable pacing. When unset, engines
+// backed by real disk or real clock default to 100 MiB/s.
+func WithDefragMaxBytesPerSec(bps int64) Option {
+	return func(c *engineConfig) {
+		c.defragMaxBytesPerSec = bps
+		c.defragMaxBytesPerSecSet = true
 	}
 }
 
@@ -416,10 +442,20 @@ type Engine struct {
 	// Background maintenance worker (optional, enabled via WithBackgroundMaintenance).
 	maintInterval          time.Duration
 	maintErrHandler        func(error)
+	maintErrMu             sync.Mutex
+	maintErrors            uint64
+	maintErrorsByStage     map[string]uint64
+	lastMaintErr           string
+	lastMaintStage         string
+	lastMaintErrAt         int64
 	keepReplayBytes        int64
 	maintStop              chan struct{}
 	maintStopOnce          sync.Once
 	maintWG                sync.WaitGroup
+	maintKick              chan struct{}
+	pressureThresholdBytes int64
+	pressureKickCooldown   time.Duration
+	lastPressureKickNS     atomic.Int64
 	coldActiveMu           sync.Mutex
 	coldActiveBlockID      uint32
 	coldActiveFirstSeenSec uint32
@@ -451,8 +487,9 @@ type Engine struct {
 	// and ResetFromColdSnapshot. needsCatchup latches true across an incomplete
 	// install (including crash recovery of install.inprogress) until catchup
 	// completes.
-	snapshotInstalling atomic.Bool
-	needsCatchup       atomic.Bool
+	snapshotInstalling     atomic.Bool
+	needsCatchup           atomic.Bool
+	walForgottenForCatchup atomic.Bool
 	// coldCloseMu is a leaf lock protecting the cold store pointer between
 	// signalColdClosing (before stopMaintenance) and AbandonAfterCrash's detach.
 	coldCloseMu sync.Mutex
@@ -640,10 +677,15 @@ func New(opts ...Option) (*Engine, error) {
 				}
 			}
 		}))
-		if usedDataDir {
+		_, isOSFS := coldFS.(*sys.OSFileStore)
+		_, isRealClock := cfg.clock.(*sys.RealClock)
+		if !cfg.defragMaxBytesPerSecSet && (usedDataDir || isOSFS || isRealClock) {
 			cOpts = append(cOpts, cold.WithDefragMaxBytesPerSec(defaultDataDirDefragMaxBytesPerSec))
 		}
 		cOpts = append(cOpts, cfg.coldOpts...)
+		if cfg.defragMaxBytesPerSecSet {
+			cOpts = append(cOpts, cold.WithDefragMaxBytesPerSec(cfg.defragMaxBytesPerSec))
+		}
 		var err error
 		coldStore, err = cold.Open(coldFS, cOpts...)
 		if err != nil {
@@ -735,6 +777,13 @@ func New(opts ...Option) (*Engine, error) {
 	e.coldDelCond = sync.NewCond(&e.coldDelMu)
 	e.snapshotPauseCond = sync.NewCond(&e.snapshotPauseMu)
 	e.walDelayNS.Store(int64(cfg.walDelay))
+	e.lastPressureKickNS.Store(-1)
+	if cfg.highWaterMark > 0 {
+		e.pressureThresholdBytes = int64(float64(alloc.ArenaBytes()) * cfg.highWaterMark)
+	}
+	if cfg.maintInterval > 0 {
+		e.pressureKickCooldown = min(defaultPressureMaintKickCooldown, max(cfg.maintInterval/4, time.Millisecond))
+	}
 	if cfg.startFenced {
 		e.fenced.Store(true)
 	}
@@ -805,6 +854,7 @@ func New(opts ...Option) (*Engine, error) {
 		go e.tombFlushLoop()
 	}
 	if runMaint {
+		e.maintKick = make(chan struct{}, 1)
 		e.maintWG.Add(1)
 		go e.maintenanceLoop()
 	}
@@ -841,14 +891,133 @@ func (e *Engine) signalColdClosing() {
 	}
 }
 
-func (e *Engine) reportMaintErr(err error) {
-	if err == nil || e.maintErrHandler == nil {
+const (
+	MaintStageFlushPressure   = "flush_pressure"
+	MaintStageFlushAged       = "flush_aged"
+	MaintStageFlushWALBudget  = "flush_wal_budget"
+	MaintStageFlushTombstones = "flush_tombstones"
+	MaintStageSealIdle        = "seal_idle"
+	MaintStageReclaimWAL      = "reclaim_wal"
+	MaintStageDefrag          = "defrag"
+)
+
+// MaintenanceError tags a background maintenance error with the stage that
+// produced it. It implements error and Unwrap so callers using errors.Is or
+// errors.As match both *MaintenanceError (to inspect Stage) and the wrapped Err.
+type MaintenanceError struct {
+	Stage string
+	Err   error
+}
+
+func (e *MaintenanceError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Stage == "" {
+		if e.Err == nil {
+			return ""
+		}
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("maintenance stage %s: %v", e.Stage, e.Err)
+}
+
+func (e *MaintenanceError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// Stats reports engine-level maintenance and cold-tier error diagnostics.
+type Stats struct {
+	MaintErrors        uint64
+	MaintErrorsByStage map[string]uint64
+	LastMaintErr       string
+	LastMaintStage     string
+	LastMaintErrAt     int64
+	ColdHalted         bool
+	ColdHaltErr        string
+	ColdReadErrors     uint64
+	ColdWriteErrors    uint64
+	ColdDefragErrors   uint64
+}
+
+// Stats returns a point-in-time snapshot of engine maintenance errors and
+// cold-tier health counters.
+func (e *Engine) Stats() Stats {
+	var st Stats
+	e.maintErrMu.Lock()
+	st.MaintErrors = e.maintErrors
+	if len(e.maintErrorsByStage) > 0 {
+		st.MaintErrorsByStage = make(map[string]uint64, len(e.maintErrorsByStage))
+		for k, v := range e.maintErrorsByStage {
+			st.MaintErrorsByStage[k] = v
+		}
+	}
+	st.LastMaintErr = e.lastMaintErr
+	st.LastMaintStage = e.lastMaintStage
+	st.LastMaintErrAt = e.lastMaintErrAt
+	e.maintErrMu.Unlock()
+
+	cs := e.ColdStats()
+	st.ColdHalted = cs.Halted
+	st.ColdHaltErr = cs.HaltErr
+	st.ColdReadErrors = cs.ReadErrors
+	st.ColdWriteErrors = cs.WriteErrors
+	st.ColdDefragErrors = cs.DefragErrors
+	return st
+}
+
+func (e *Engine) reportMaintErr(stage string, err error) {
+	if err == nil {
 		return
 	}
 	if errors.Is(err, ErrEngineClosed) || errors.Is(err, ErrFenced) || errors.Is(err, cold.ErrNoEligibleBlock) || errors.Is(err, cold.ErrStoreClosed) {
 		return
 	}
-	e.maintErrHandler(err)
+	nowMS := e.clock.NowMS()
+	e.maintErrMu.Lock()
+	e.maintErrors++
+	if e.maintErrorsByStage == nil {
+		e.maintErrorsByStage = make(map[string]uint64, 7)
+	}
+	e.maintErrorsByStage[stage]++
+	e.lastMaintErr = err.Error()
+	e.lastMaintStage = stage
+	e.lastMaintErrAt = nowMS
+	e.maintErrMu.Unlock()
+
+	if e.maintErrHandler != nil {
+		e.maintErrHandler(&MaintenanceError{Stage: stage, Err: err})
+	}
+}
+
+func (e *Engine) maybeKickPressureMaint() {
+	if e.maintKick == nil || e.cold == nil || e.pressureThresholdBytes <= 0 {
+		return
+	}
+	if e.alloc.AllocatedBytes() <= e.pressureThresholdBytes {
+		return
+	}
+	if e.fenced.Load() || e.persistencePaused() || e.closed.Load() {
+		return
+	}
+	now := int64(e.clock.MonoNow())
+	cooldown := int64(e.pressureKickCooldown)
+	for {
+		last := e.lastPressureKickNS.Load()
+		if last >= 0 && now-last < cooldown {
+			return
+		}
+		if e.lastPressureKickNS.CompareAndSwap(last, now) {
+			break
+		}
+	}
+	select {
+	case e.maintKick <- struct{}{}:
+	default:
+	}
 }
 
 func (e *Engine) maintenanceLoop() {
@@ -861,12 +1030,25 @@ func (e *Engine) maintenanceLoop() {
 			default:
 			}
 		})
-		select {
-		case <-e.maintStop:
-			timer.Stop()
-			return
-		case <-tickCh:
+		for {
+			select {
+			case <-e.maintStop:
+				timer.Stop()
+				return
+			case <-tickCh:
+				goto runFull
+			case <-e.maintKick:
+				if e.closed.Load() {
+					timer.Stop()
+					return
+				}
+				if e.cold != nil && !e.fenced.Load() && !e.persistencePaused() {
+					_, err := e.FlushForPressure()
+					e.reportMaintErr(MaintStageFlushPressure, err)
+				}
+			}
 		}
+	runFull:
 		if e.closed.Load() {
 			return
 		}
@@ -903,6 +1085,20 @@ func (e *Engine) runMaintenanceOnce() {
 	stopped := func() bool {
 		return maintStopped() || e.fenced.Load()
 	}
+	if e.needsCatchup.Load() {
+		if e.walCoord != nil {
+			e.lifecycleMu.RLock(0)
+			if !e.closed.Load() && e.needsCatchup.Load() {
+				e.releaseSharedWALForCatchup()
+			}
+			e.lifecycleMu.RUnlock(0)
+		}
+		if !e.closed.Load() {
+			e.releaseIdleSlabs()
+			_, _ = e.ShrinkIdleSprigs()
+		}
+		return
+	}
 	if maintStopped() {
 		return
 	}
@@ -919,27 +1115,31 @@ func (e *Engine) runMaintenanceOnce() {
 			return
 		}
 		_, err := e.FlushForPressure()
-		e.reportMaintErr(err)
+		e.reportMaintErr(MaintStageFlushPressure, err)
 		if stopped() {
 			return
 		}
 		_, err = e.FlushAgedRuns()
-		e.reportMaintErr(err)
+		e.reportMaintErr(MaintStageFlushAged, err)
 		if stopped() {
 			return
 		}
 		_, err = e.FlushForWALBudget()
-		e.reportMaintErr(err)
+		e.reportMaintErr(MaintStageFlushWALBudget, err)
 	}
 	if e.cold != nil {
 		if stopped() {
 			return
 		}
-		e.reportMaintErr(e.FlushTombstones())
+		e.reportMaintErr(MaintStageFlushTombstones, e.FlushTombstones())
 		if stopped() {
 			return
 		}
-		e.reportMaintErr(e.maybeSealIdleColdBlock())
+		e.reportMaintErr(MaintStageFlushTombstones, e.recycleFreedColdBlocks())
+		if stopped() {
+			return
+		}
+		e.reportMaintErr(MaintStageSealIdle, e.maybeSealIdleColdBlock())
 	}
 	if e.wal != nil && !e.fenced.Load() {
 		if stopped() {
@@ -950,7 +1150,7 @@ func (e *Engine) runMaintenanceOnce() {
 			if e.walRetainedBytes(wst) > e.walCheckpointBudget && wst.SealedSegments == 0 {
 				e.lifecycleMu.RLock(0)
 				if !e.closed.Load() && !e.fenced.Load() && !e.persistencePaused() && e.wal != nil {
-					e.reportMaintErr(e.wal.SealActiveSegment())
+					e.reportMaintErr(MaintStageReclaimWAL, e.wal.SealActiveSegment())
 				}
 				e.lifecycleMu.RUnlock(0)
 			}
@@ -959,14 +1159,23 @@ func (e *Engine) runMaintenanceOnce() {
 			return
 		}
 		_, err := e.ReclaimWAL(e.keepReplayBytes)
-		e.reportMaintErr(err)
+		e.reportMaintErr(MaintStageReclaimWAL, err)
 	}
 	if e.cold != nil {
-		if stopped() {
-			return
+		defragStart := e.clock.MonoNow()
+		for i := 0; i < defaultMaxDefragBlocksPerTick; i++ {
+			if stopped() {
+				return
+			}
+			if i > 0 && e.clock.MonoNow()-defragStart >= defaultDefragTickTimeBudget {
+				break
+			}
+			_, err := e.DefragStep()
+			if err != nil {
+				e.reportMaintErr(MaintStageDefrag, err)
+				break
+			}
 		}
-		_, err := e.DefragStep()
-		e.reportMaintErr(err)
 	}
 	if !maintStopped() {
 		e.releaseIdleSlabs()
@@ -1706,15 +1915,18 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 	}
 
 	// Enforce 85% soft watermark admission shedding on client-initiated new run
-	// creation only (never on WAL replay, recovery, or ApplyReplicated, never
-	// before checking ErrAlreadyExists / ErrTombstoned above, and never when
-	// reusing an existing expired tombstone slot — which consumes zero new
-	// slots/bytes and must not be unlinked onto freeHead by reclaimExpiredLocked).
+	// creation only when the target sprig has no already-allocated free slot and
+	// would need to grow (consuming additional RunIndexBudget bytes). Never shed
+	// on WAL replay, recovery, or ApplyReplicated, never before checking
+	// ErrAlreadyExists / ErrTombstoned above, never when reusing an existing
+	// expired tombstone slot, and never when the sprig already has a free slot
+	// (either on freeHead, below bumpSlot, or reclaimed from expired tombstones)
+	// which costs zero new budget bytes.
 	if rc == nil && reuseSlot == NilSlot && e.index.SoftPressure() {
-		if sp.tombHead != NilSlot {
+		if !sp.canAllocWithoutGrowLocked() && sp.tombHead != NilSlot {
 			sp.reclaimExpiredLocked(curSec, e.index.tombstoneTTLSec, maxTombReclaimPerAlloc, true)
 		}
-		if e.index.SoftPressure() {
+		if e.index.SoftPressure() && !sp.canAllocWithoutGrowLocked() {
 			e.index.budget.RecordSoftReject()
 			sp.mu.Unlock()
 			return statestore.RecordSections{}, ErrIndexBudgetSoftLimit

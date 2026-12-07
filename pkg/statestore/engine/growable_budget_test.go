@@ -543,15 +543,32 @@ func TestRunIndexSharedBudgetSoftWatermarkAndHardCap(t *testing.T) {
 			t.Fatalf("expected SoftPressure() == true after growth (used=%d limit=%d)", budget.UsedBytes(), budget.LimitBytes())
 		}
 
-		// 1. New client CreateRecord on every engine must fail with ErrIndexBudgetSoftLimit.
+		// 1. Under soft pressure, client CreateRecord may still use already-allocated
+		// free slots (zero new budget bytes), and MUST reject with ErrIndexBudgetSoftLimit
+		// once a target sprig is full and would need to grow.
+		usedAtSoftTrip := budget.UsedBytes()
 		beforeRejects := budget.SoftRejects()
 		for i, eng := range engines {
-			seq++
-			newID := makeDeterministicULID(seq)
-			_, err := eng.CreateRecord(ctx, testSimpleCreateReq(newID, fmt.Sprintf("reject-%d", seq)))
-			if !errors.Is(err, ErrIndexBudgetSoftLimit) {
-				t.Fatalf("engine %d CreateRecord under soft pressure = %v, want ErrIndexBudgetSoftLimit", i, err)
+			rejected := false
+			for attempt := 0; attempt < 10_000; attempt++ {
+				seq++
+				newID := makeDeterministicULID(seq)
+				_, err := eng.CreateRecord(ctx, testSimpleCreateReq(newID, fmt.Sprintf("reject-%d", seq)))
+				if err != nil {
+					if !errors.Is(err, ErrIndexBudgetSoftLimit) {
+						t.Fatalf("engine %d CreateRecord under soft pressure = %v, want ErrIndexBudgetSoftLimit", i, err)
+					}
+					rejected = true
+					break
+				}
+				created[i] = append(created[i], newID)
 			}
+			if !rejected {
+				t.Fatalf("engine %d never hit ErrIndexBudgetSoftLimit when filling sprigs under soft pressure", i)
+			}
+		}
+		if gotUsed := budget.UsedBytes(); gotUsed != usedAtSoftTrip {
+			t.Fatalf("budget.UsedBytes grew under soft pressure: before=%d after=%d", usedAtSoftTrip, gotUsed)
 		}
 		if got := budget.SoftRejects(); got != beforeRejects+4 {
 			t.Fatalf("SoftRejects = %d, want %d", got, beforeRejects+4)
@@ -1326,7 +1343,15 @@ func TestCreateRecordReuseExpiredTombstoneUnderSoftPressure(t *testing.T) {
 	}
 	tombGen := tombEnt.Generation
 
-	// Expire the tombstone.
+	// Fill the remaining 15 slots of engA's 16-slot sprig with live runs BEFORE
+	// advancing the clock so id1's unexpired tombstone stays intact at slot 0 and
+	// the sprig has zero free slots left once id1 expires.
+	for i := 0; i < 15; i++ {
+		fillID := makeDeterministicULID(uint64(910010 + i))
+		if _, err := engA.CreateRecord(ctx, testSimpleCreateReq(fillID, fmt.Sprintf("fill-%d", i))); err != nil {
+			t.Fatalf("CreateRecord(fill %d): %v", i, err)
+		}
+	}
 	clk.Advance(10 * time.Second)
 
 	// Open engB to push the shared budget to 100% (>= 85% SoftPressure).
@@ -1357,7 +1382,8 @@ func TestCreateRecordReuseExpiredTombstoneUnderSoftPressure(t *testing.T) {
 			found, liveEnt.IsLive(), liveEnt.Generation, tombGen+1, origGen)
 	}
 
-	// Brand-new run creation must still be rejected under SoftPressure.
+	// Brand-new run creation into the now-full 16/16 sprig would force a grow
+	// and MUST be rejected under SoftPressure.
 	idBlocked := makeDeterministicULID(910002)
 	if _, err := engA.CreateRecord(ctx, testSimpleCreateReq(idBlocked, "k-blocked")); !errors.Is(err, ErrIndexBudgetSoftLimit) {
 		t.Fatalf("CreateRecord(new) under soft pressure = %v, want ErrIndexBudgetSoftLimit", err)

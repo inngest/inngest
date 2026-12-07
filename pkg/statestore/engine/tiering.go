@@ -1785,7 +1785,15 @@ func (e *Engine) tombFlushPass() {
 	done := e.tombPassDone
 	e.tombPassDone = make(chan struct{})
 	e.tombPassMu.Unlock()
-	defer close(done)
+
+	doneClosed := false
+	releaseWaiters := func() {
+		if !doneClosed {
+			doneClosed = true
+			close(done)
+		}
+	}
+	defer releaseWaiters()
 
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
@@ -1793,10 +1801,31 @@ func (e *Engine) tombFlushPass() {
 		return
 	}
 	err := e.flushColdTombstonesUnlocked(e.cold.PendingTombstones() >= coldTombHardCap)
+	// Release foreground DeleteRecord / Migrate waiters as soon as tombstones
+	// are flushed and PendingTombstones drops below coldTombHardCap, BEFORE
+	// RecycleFreedBlocks performs potentially slow per-Jumbo-block Pwrite +
+	// Fdatasync + Truncate I/O.
+	releaseWaiters()
 	if err == nil {
-		_, err = e.cold.RecycleFreedBlocks()
+		if e.cold.PendingTombstones() >= coldTombHardCap {
+			// Another foreground delete burst already re-filled the cap; re-kick
+			// immediately so tombstones flush before slow Jumbo block recycling.
+			e.kickTombFlusher()
+		} else {
+			_, err = e.cold.RecycleFreedBlocks()
+		}
 	}
-	e.reportMaintErr(err)
+	e.reportMaintErr(MaintStageFlushTombstones, err)
+}
+
+func (e *Engine) recycleFreedColdBlocks() error {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.persistencePaused() || e.fenced.Load() || e.cold == nil || e.cold.Halted() {
+		return nil
+	}
+	_, err := e.cold.RecycleFreedBlocks()
+	return err
 }
 
 func (e *Engine) kickTombFlusher() {
@@ -1971,6 +2000,17 @@ func (e *Engine) ColdStats() cold.StoreStats {
 		return cold.StoreStats{}
 	}
 	return e.cold.Stats()
+}
+
+// DrainColdOpDurations atomically drains cold-tier duration histogram buckets
+// accumulated since the previous call (zero value if no cold store is configured).
+func (e *Engine) DrainColdOpDurations() cold.OpDurationBuckets {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.cold == nil {
+		return cold.OpDurationBuckets{}
+	}
+	return e.cold.DrainOpDurations()
 }
 
 // --- Per-Block Safe Tombstone GC ---

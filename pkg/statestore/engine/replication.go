@@ -213,9 +213,44 @@ func (e *Engine) NeedsCatchup() bool {
 	return e.needsCatchup.Load()
 }
 
-// ClearNeedsCatchup clears the catchup-required flag.
+// ClearNeedsCatchup clears the catchup-required flag and re-registers the
+// shard with any shared NodeWALCoordinator if needsCatchup had released its
+// shared WAL retention floor.
 func (e *Engine) ClearNeedsCatchup() {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if !e.closed.Load() {
+		e.reregisterSharedWALAfterCatchup()
+	}
 	e.needsCatchup.Store(false)
+}
+
+// releaseSharedWALForCatchup releases this shard's shared WAL retention floor
+// once when needsCatchup is latched so dead pre-catchup WAL spans never pin
+// sealed shared WAL segments for healthy sibling shards on the same node.
+// Caller MUST hold lifecycleMu (RLock or LockAll) or run during New().
+func (e *Engine) releaseSharedWALForCatchup() {
+	if e.walCoord == nil || !e.needsCatchup.Load() {
+		return
+	}
+	if e.walForgottenForCatchup.Swap(true) {
+		return
+	}
+	e.walCoord.ForgetShard(e.shardID)
+}
+
+// reregisterSharedWALAfterCatchup re-registers this shard with the shared
+// NodeWALCoordinator after catchup completes (clearing the forgotten marker) so
+// subsequent post-snapshot WAL records are retained normally.
+// Caller MUST hold lifecycleMu (RLock or LockAll).
+func (e *Engine) reregisterSharedWALAfterCatchup() {
+	if e.walCoord == nil {
+		e.walForgottenForCatchup.Store(false)
+		return
+	}
+	if e.walForgottenForCatchup.Swap(false) {
+		e.walCoord.RegisterShard(e.shardID)
+	}
 }
 
 // AppliedLSN returns the highest WAL LSN applied to in-memory engine state.
@@ -631,6 +666,9 @@ func (e *Engine) stageWAL(rc *replayCtx, runID ulid.ULID, recType wal.RecordType
 // Any error returned here wraps ErrMutationOutcomeUnknown because the mutation
 // has already been staged to the WAL and may already be durable or replicated.
 func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL) error {
+	if rc == nil {
+		e.maybeKickPressureMaint()
+	}
 	if rc != nil || e.wal == nil || sw.sa.LSN == 0 {
 		return nil
 	}
@@ -2340,6 +2378,7 @@ func (e *Engine) refuseRollbackLocked(maxLSN uint64, err error) error {
 	if mErr := e.writeInstallMarker(); mErr != nil {
 		return errors.Join(err, mErr)
 	}
+	e.releaseSharedWALForCatchup()
 	return err
 }
 
@@ -2387,6 +2426,7 @@ func (e *Engine) WipeColdAndAuxForInstall() error {
 		}
 	}
 	e.coldMaxFlushedLSN.Store(0)
+	e.releaseSharedWALForCatchup()
 	return nil
 }
 
@@ -2413,6 +2453,7 @@ func (e *Engine) AbortSnapshotInstall() {
 			}
 		}
 		e.coldMaxFlushedLSN.Store(0)
+		e.releaseSharedWALForCatchup()
 	}
 	e.snapshotInstalling.Store(false)
 }
@@ -2572,9 +2613,12 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 		resetCkpt = snapLSN + 1
 	}
 	if e.walCoord != nil {
-		// Lower the coordinator checkpoint before AppendShardReset so a
-		// concurrent NodeWALCoordinator.Reclaim cannot overwrite wal.ckpt
-		// back up to a stale pre-reset LSN.
+		// Re-register first if needsCatchup had released this shard's shared
+		// WAL floor via ForgetShard, then lower the coordinator checkpoint
+		// before AppendShardReset so a concurrent NodeWALCoordinator.Reclaim
+		// protects all post-snapshot records and cannot overwrite wal.ckpt back
+		// up to a stale pre-reset LSN.
+		e.reregisterSharedWALAfterCatchup()
 		e.walCoord.ResetShardCheckpoint(e.shardID, resetCkpt)
 	}
 	if e.wal != nil {
@@ -2740,6 +2784,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 				ckpt = cpLSN
 			}
 		}
+		e.reregisterSharedWALAfterCatchup()
 		e.walCoord.ResetShardCheckpoint(e.shardID, ckpt)
 	}
 	rebuilt = true

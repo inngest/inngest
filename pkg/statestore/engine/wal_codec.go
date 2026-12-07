@@ -1728,6 +1728,16 @@ func (e *Engine) FlushWAL() error {
 // so recovery replays from that LSN even when keepReplayBytes retains older
 // segments for followers.
 func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
+	if e.needsCatchup.Load() {
+		if e.walCoord != nil {
+			e.lifecycleMu.RLock(0)
+			if !e.closed.Load() && e.needsCatchup.Load() {
+				e.releaseSharedWALForCatchup()
+			}
+			e.lifecycleMu.RUnlock(0)
+		}
+		return 0, nil
+	}
 	if e.persistencePaused() || e.fenced.Load() {
 		return 0, nil
 	}
@@ -1928,6 +1938,7 @@ func (e *Engine) recoverFromDisk() error {
 		e.committedLSN.Store(0)
 		e.appliedLSN.Store(0)
 		e.needsCatchup.Store(true)
+		e.releaseSharedWALForCatchup()
 		return nil
 	}
 

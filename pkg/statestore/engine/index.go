@@ -1866,6 +1866,13 @@ func (sp *indexSprig) shrinkLocked() (int64, bool) {
 	return freed, true
 }
 
+// canAllocWithoutGrowLocked reports whether sp has an already-allocated slot
+// available on freeHead or below bumpSlot so allocating a slot requires zero
+// additional off-heap RunIndexBudget bytes. Caller MUST hold sp.mu.Lock().
+func (sp *indexSprig) canAllocWithoutGrowLocked() bool {
+	return sp.freeHead != NilSlot || sp.bumpSlot < uint32(len(sp.entries))
+}
+
 // allocSlotLocked allocates a slot within sp in bounded O(1) on non-full
 // sprigs, scanning up to maxTombScan entries to reclaim up to
 // maxTombReclaimPerAlloc expired tombstones from the FIFO head first. When the

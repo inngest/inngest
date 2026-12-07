@@ -180,7 +180,10 @@ func (s *Store) paceDefrag(copiedBytes int64, elapsed time.Duration) error {
 // batched writes), RecManifest, RecDeltaSegment (updating parent Manifests via
 // safe back-pointer resolution), and still-needed RecTombstoneBatch entries
 // into the active write-block before recycling the old block with BlockEpoch++.
-func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
+func (s *Store) DefragOneBlock(cb DefragCallbacks) (_ DefragResult, retErr error) {
+	start := s.clock.MonoNow()
+	defer func() { s.recordDefragOp(start, retErr) }()
+
 	if err := s.beginOp(); err != nil {
 		return DefragResult{}, err
 	}
