@@ -193,12 +193,14 @@ type Table struct {
 	// filled by CmdInit and no command changes it, so a key never moves to
 	// a different shard.
 	IdemSlots  SlotTable `json:"idem_slots"`
-	KVShardIDs []uint32 `json:"kv_shard_ids,omitempty"`
+	KVShardIDs []uint32  `json:"kv_shard_ids,omitempty"`
 	// KVSlots maps each slot to the KV shard that owns its keys.
 	KVSlots       SlotTable `json:"kv_slots"`
 	QueueShardIDs []uint32  `json:"queue_shard_ids,omitempty"`
 	// QueueSlots maps each slot to the queue shard that owns its group scopes.
-	QueueSlots SlotTable        `json:"queue_slots"`
+	// a table with no queue shards leaves the field out, so its bytes are the
+	// same as a table written before queue shards existed.
+	QueueSlots SlotTable        `json:"queue_slots,omitzero"`
 	Epochs     []PlacementEpoch `json:"epochs"`
 }
 

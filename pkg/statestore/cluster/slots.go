@@ -84,6 +84,12 @@ func (s SlotTable) Route(slot uint16) (uint32, bool) {
 	return s.shards[slot], true
 }
 
+// IsZero reports whether s routes no slot.  a table field tagged omitzero
+// leaves out such a slot table, and decode reads a missing field as empty.
+func (s SlotTable) IsZero() bool {
+	return len(s.shards) == 0
+}
+
 // Clone returns a copy that shares no memory with s.
 func (s SlotTable) Clone() SlotTable {
 	return SlotTable{shards: slices.Clone(s.shards)}
