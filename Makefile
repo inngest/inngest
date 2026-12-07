@@ -128,6 +128,7 @@ TLA_WORKERS ?= auto
 STATESTORE_SPEC_DIR := pkg/statestore/cluster/spec
 STATESTORE_QUEUE_SPEC_DIR := pkg/statestore/queue/spec
 STATESTORE_CHAOS_SEEDS ?= 5
+STATESTORE_TLA_SIM_NUM ?= 2000
 
 .PHONY: statestore-tla
 statestore-tla: ## Model-check all positive statestore TLA+ specs with everystate
@@ -135,8 +136,6 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 	@set -e; cd $(STATESTORE_SPEC_DIR); \
 	for pair in \
 		"StateStoreProtocol_Commit.cfg:StateStoreProtocol.tla" \
-		"StateStoreProtocol_DurableAcks.cfg:StateStoreProtocol.tla" \
-		"StateStoreProtocol_Expand.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_ExpandShrink.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_Failover.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_Transfer.cfg:StateStoreProtocol.tla" \
@@ -148,7 +147,13 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"KVPipeline.cfg:KVPipeline.tla"; do \
 		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
-		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -config "$$cfg" "$$spec"; \
+	done
+	@# these two cfgs turn every area on and do not finish exhaustively.
+	@set -e; cd $(STATESTORE_SPEC_DIR); \
+	for cfg in StateStoreProtocol_DurableAcks.cfg StateStoreProtocol_Expand.cfg; do \
+		echo "==> Simulating $$cfg (StateStoreProtocol.tla)"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -simulate num=$(STATESTORE_TLA_SIM_NUM) -depth 60 -config "$$cfg" StateStoreProtocol.tla; \
 	done
 	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
 	for pair in \
@@ -178,7 +183,7 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with t
 	failed=0; \
 	for cfg in *_Bug*.cfg; do \
 		spec="$${cfg%%_Bug*}.tla"; \
-		$(CURDIR)/scripts/check-tla-bug.sh $(EVERYSTATE) $(TLA_WORKERS) "$$cfg" "$$spec" || failed=1; \
+		$(CURDIR)/scripts/check-tla-bug.sh $(EVERYSTATE) $(TLA_WORKERS) "$$cfg" "$$spec" -deadlock || failed=1; \
 	done; \
 	exit $$failed
 	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \

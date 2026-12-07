@@ -6,7 +6,8 @@
 # usage: check-tla-bug.sh EVERYSTATE WORKERS CFG SPEC [everystate flags...]
 #
 # a cfg without an EXPECT line passes on any violation (exit 12 or 13), with
-# a warning.  QueueSemantics bug cfgs must have an EXPECT line.
+# a warning.  QueueSemantics bug cfgs and the bug cfgs in
+# pkg/statestore/cluster/spec must have an EXPECT line.
 set -u
 
 everystate="$1"
@@ -22,7 +23,7 @@ code=$?
 
 if [ -z "$expect" ]; then
 	case "$cfg" in
-	QueueSemantics_*)
+	QueueSemantics_* | StateStoreProtocol_* | ReplicaActor_* | ReplicatorPeer_* | EnginePipeline_* | KVPipeline_*)
 		echo "FAIL (no EXPECT line): $cfg"
 		exit 1
 		;;
@@ -43,7 +44,7 @@ fi
 # everystate does not name the temporal property that failed.  the cfg must
 # list the expected property as its only PROPERTIES entry.
 if printf '%s\n' "$out" | grep -q '^Error: Temporal properties were violated'; then
-	props="$(awk '/^PROPERTIES/{p=1; next} /^[A-Z]/{p=0} p && NF {print $1}' "$cfg")"
+	props="$(awk '/^PROPERT(Y|IES)([ \t]|$)/{p=1; sub(/^PROPERT(Y|IES)/, "")} /^[A-Z]/{p=0} p {for (i = 1; i <= NF; i++) print $i}' "$cfg")"
 	if [ "$props" = "$expect" ]; then
 		echo "OK ($expect violated, code=$code): $cfg"
 		exit 0
