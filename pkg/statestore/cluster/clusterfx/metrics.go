@@ -284,6 +284,8 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		maxPersistLagLSN       uint64
 		maxCheckpointLagLSN    uint64
 		unhealthyShards        int64
+		finalizeRearmsDelta    int64
+		finalizeReservedBytes  int64
 	)
 
 	if node := s.nodePtr.Load(); node != nil {
@@ -295,44 +297,78 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		s.lastQueueClaimWorkRejected = rejected
 		s.metricsMu.Unlock()
 
-		if open {
-			claimWorkActive = node.ClaimWorkActive()
-			if s.coord != nil {
-				if tbl := s.coord.Table(); tbl != nil {
-					for _, sid := range tbl.QueueShardIDs {
-						qs := node.QueueShard(sid)
-						if qs == nil {
-							continue
-						}
-						overlayBytes += qs.OverlayBytes()
-						overlayBudgetBytes += qs.OverlayBudget()
+		var shardRearms map[uint32]uint64
+		if s.coord != nil {
+			if tbl := s.coord.Table(); tbl != nil {
+				for _, sid := range tbl.QueueShardIDs {
+					qs := node.QueueShard(sid)
+					if qs == nil {
+						continue
+					}
+					if shardRearms == nil {
+						shardRearms = make(map[uint32]uint64, len(tbl.QueueShardIDs))
+					}
+					shardRearms[sid] = qs.FinalizeRearmCount()
 
-						committed := qs.CommittedLSN()
-						applied := qs.AppliedLSN()
-						if committed > applied {
-							if lag := committed - applied; lag > maxApplyLagLSN {
-								maxApplyLagLSN = lag
-							}
+					if !open {
+						continue
+					}
+					overlayBytes += qs.OverlayBytes()
+					overlayBudgetBytes += qs.OverlayBudget()
+					finalizeReservedBytes += qs.ReservedFinalizeBytes()
+
+					committed := qs.CommittedLSN()
+					applied := qs.AppliedLSN()
+					if committed > applied {
+						if lag := committed - applied; lag > maxApplyLagLSN {
+							maxApplyLagLSN = lag
 						}
-						persisted := qs.PersistedCommitLSN()
-						if committed > persisted {
-							if lag := committed - persisted; lag > maxPersistLagLSN {
-								maxPersistLagLSN = lag
-							}
+					}
+					persisted := qs.PersistedCommitLSN()
+					if committed > persisted {
+						if lag := committed - persisted; lag > maxPersistLagLSN {
+							maxPersistLagLSN = lag
 						}
-						durable := qs.DurableLSN()
-						ckpt := qs.LastCheckpointLSN()
-						if durable > ckpt {
-							if lag := durable - ckpt; lag > maxCheckpointLagLSN {
-								maxCheckpointLagLSN = lag
-							}
+					}
+					durable := qs.DurableLSN()
+					ckpt := qs.LastCheckpointLSN()
+					if durable > ckpt {
+						if lag := durable - ckpt; lag > maxCheckpointLagLSN {
+							maxCheckpointLagLSN = lag
 						}
-						if qs.UnhealthyError() != nil {
-							unhealthyShards++
-						}
+					}
+					if qs.UnhealthyError() != nil {
+						unhealthyShards++
 					}
 				}
 			}
+		}
+
+		if open {
+			claimWorkActive = node.ClaimWorkActive()
+		}
+
+		if len(shardRearms) > 0 {
+			s.metricsMu.Lock()
+			if s.lastQueueFinalizeRearms == nil {
+				s.lastQueueFinalizeRearms = make(map[uint32]uint64, len(shardRearms))
+			}
+			for sid, cur := range shardRearms {
+				prev := s.lastQueueFinalizeRearms[sid]
+				if cur >= prev {
+					finalizeRearmsDelta += int64(cur - prev)
+				} else {
+					// Underlying Table was replaced (e.g. snapshot install); count new rearms since reset.
+					finalizeRearmsDelta += int64(cur)
+				}
+				s.lastQueueFinalizeRearms[sid] = cur
+			}
+			for sid := range s.lastQueueFinalizeRearms {
+				if _, ok := shardRearms[sid]; !ok {
+					delete(s.lastQueueFinalizeRearms, sid)
+				}
+			}
+			s.metricsMu.Unlock()
 		}
 	}
 
@@ -377,6 +413,17 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_unhealthy_shards",
 		Description: "Number of mounted queue shards reporting a fatal unhealthy error",
+	})
+	metrics.RecordCounterMetric(ctx, finalizeRearmsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_finalize_rearms_total",
+		Description: "Total number of finalize job re-arms caused by jobs enqueued after F was emitted",
+	})
+	metrics.RecordGaugeMetric(ctx, finalizeReservedBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_finalize_reserved_bytes",
+		Description: "Current total off-heap arena bytes reserved for pending finalize jobs across mounted queue shards",
+		Unit:        "By",
 	})
 }
 

@@ -1692,6 +1692,40 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		})
 		return msgID, b, encErr
 
+	case MsgQueueInspectRun:
+		req, err := DecodeQueueInspectRunReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var (
+			ms        *mountedShard
+			zeroScope [16]byte
+		)
+		if req.ScopeL4 != zeroScope {
+			ms, _, err = n.validateQueueShardByGroup(req.Header, req.ScopeL4, false)
+		} else {
+			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+		}
+		if err != nil {
+			b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{Err: EncodeWireError(err)})
+			return msgID, b, encErr
+		}
+		var res stqueue.InspectRunResp
+		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			res = qTbl.InspectRun(req.ScopeL4, req.GroupID)
+			return nil
+		})
+		if err = recheckRead(ms, err); err != nil {
+			res = stqueue.InspectRunResp{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		return msgID, b, encErr
+
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported queue client msgID %d", ErrInvalidMessage, msgID)), nil
 	}

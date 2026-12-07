@@ -2452,3 +2452,87 @@ func (c *Client) QueueReleaseSingleton(ctx context.Context, req stqueue.ReleaseS
 	}
 	return resp.PrevGroupID, resp.Released, nil
 }
+
+// QueueInspectRun reads the WAL-tracked run state for groupID. When scopeL4 is
+// non-zero, it executes a single-shard O(1) read via QueueSlot(scopeL4); when
+// scopeL4 is zero, it fans out across all queue shards, short-circuiting on the
+// first shard where Tracked is true (or returning an empty InspectRunResp when
+// untracked on all shards).
+func (c *Client) QueueInspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error) {
+	var zeroScope [16]byte
+	if scopeL4 != zeroScope {
+		var resp QueueInspectRunResp
+		err := c.callQueueRoute(
+			ctx,
+			scopeL4,
+			MsgQueueInspectRun,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueInspectRunReq(dst, QueueInspectRunReq{
+					Header:  hdr,
+					ScopeL4: scopeL4,
+					GroupID: groupID,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueInspectRunResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return stqueue.InspectRunResp{}, err
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.InspectRunResp{}, mapQueueClientErr(wErr)
+		}
+		return resp.Resp, nil
+	}
+
+	res, err := scatterGatherQueue(ctx, c, nil, zeroScope, func(sctx context.Context, shardID uint32) (stqueue.InspectRunResp, error) {
+		var resp QueueInspectRunResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueInspectRun,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueInspectRunReq(dst, QueueInspectRunReq{
+					Header:  hdr,
+					ScopeL4: zeroScope,
+					GroupID: groupID,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueInspectRunResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.InspectRunResp{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.InspectRunResp{}, mapQueueClientErr(wErr)
+		}
+		if !resp.Resp.Tracked {
+			return stqueue.InspectRunResp{}, stqueue.ErrNotFound
+		}
+		return resp.Resp, nil
+	})
+	if errors.Is(err, stqueue.ErrNotFound) {
+		return stqueue.InspectRunResp{}, nil
+	}
+	if err != nil {
+		return stqueue.InspectRunResp{}, err
+	}
+	return res, nil
+}

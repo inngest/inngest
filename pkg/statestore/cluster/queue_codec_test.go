@@ -74,6 +74,7 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 						SingletonKeyHash:   stqueue.HashSingletonKey("codec-sgl-key"),
 						HasSingletonKey:    true,
 						TrackSingleton:     true,
+						FinalizeOnEmpty:    true,
 					},
 				},
 				want: QueueEnqueueReq{
@@ -97,6 +98,28 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 						SingletonKeyHash:   stqueue.HashSingletonKey("codec-sgl-key"),
 						HasSingletonKey:    true,
 						TrackSingleton:     true,
+						FinalizeOnEmpty:    true,
+					},
+				},
+			},
+			{
+				name: "finalize_on_empty_only",
+				in: QueueEnqueueReq{
+					Header: hdr,
+					Req: stqueue.EnqueueReq{
+						Pointer:         ptr1,
+						ItemID:          []byte("item-fin-only"),
+						GroupID:         gid2,
+						FinalizeOnEmpty: true,
+					},
+				},
+				want: QueueEnqueueReq{
+					Header: hdr,
+					Req: stqueue.EnqueueReq{
+						Pointer:         ptr1,
+						ItemID:          []byte("item-fin-only"),
+						GroupID:         gid2,
+						FinalizeOnEmpty: true,
 					},
 				},
 			},
@@ -936,6 +959,10 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 						PriorityHint:       150,
 						PriorityVersion:    12,
 						PriorityScopeLevel: stqueue.ScopeLevelL4,
+						SingletonKeyHash:   stqueue.HashSingletonKey("commit-sgl-key"),
+						HasSingletonKey:    true,
+						TrackSingleton:     true,
+						FinalizeOnEmpty:    true,
 					},
 				},
 			},
@@ -1465,5 +1492,39 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 		assertCodecRoundTrip(t, "ReleaseSingletonResp/err", QueueReleaseSingletonResp{
 			Err: sampleWireErr,
 		}, EncodeQueueReleaseSingletonResp, DecodeQueueReleaseSingletonResp)
+	})
+
+	t.Run("InspectRun", func(t *testing.T) {
+		assertCodecRoundTrip(t, "InspectRunReq/with_scope", QueueInspectRunReq{
+			Header:  hdr,
+			ScopeL4: scope1,
+			GroupID: gid1,
+		}, EncodeQueueInspectRunReq, DecodeQueueInspectRunReq)
+		assertCodecRoundTrip(t, "InspectRunReq/zero_scope", QueueInspectRunReq{
+			Header:  hdr,
+			GroupID: gid2,
+		}, EncodeQueueInspectRunReq, DecodeQueueInspectRunReq)
+		assertCodecRoundTrip(t, "InspectRunResp/tracked_active", QueueInspectRunResp{
+			Resp: stqueue.InspectRunResp{
+				NormalJobs:   7,
+				Finalizing:   false,
+				Tracked:      true,
+				HasSingleton: true,
+			},
+		}, EncodeQueueInspectRunResp, DecodeQueueInspectRunResp)
+		assertCodecRoundTrip(t, "InspectRunResp/finalizing", QueueInspectRunResp{
+			Resp: stqueue.InspectRunResp{
+				NormalJobs:   0,
+				Finalizing:   true,
+				Tracked:      true,
+				HasSingleton: false,
+			},
+		}, EncodeQueueInspectRunResp, DecodeQueueInspectRunResp)
+		assertCodecRoundTrip(t, "InspectRunResp/untracked", QueueInspectRunResp{
+			Resp: stqueue.InspectRunResp{},
+		}, EncodeQueueInspectRunResp, DecodeQueueInspectRunResp)
+		assertCodecRoundTrip(t, "InspectRunResp/err", QueueInspectRunResp{
+			Err: sampleWireErr,
+		}, EncodeQueueInspectRunResp, DecodeQueueInspectRunResp)
 	})
 }

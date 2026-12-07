@@ -345,6 +345,31 @@ func (s *QueueShard) OverlayBudget() int64 {
 	return 0
 }
 
+// FinalizeRearmCount returns the number of times a finalize job F was acked
+// while NormalJobs > 0 (Section 3.4 Step 3), re-arming F for the next 0
+// transition.
+func (s *QueueShard) FinalizeRearmCount() uint64 {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	if tbl := s.shard.Table(); tbl != nil {
+		return tbl.FinalizeRearmCount()
+	}
+	return 0
+}
+
+// ReservedFinalizeBytes returns the exact off-heap arena bytes currently
+// reserved for pending queue-generated finalize jobs F.
+func (s *QueueShard) ReservedFinalizeBytes() int64 {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	if tbl := s.shard.Table(); tbl != nil {
+		return tbl.ReservedFinalizeBytes()
+	}
+	return 0
+}
+
 // LastApplyError returns the most recent Table apply error, or nil if clear.
 func (s *QueueShard) LastApplyError() error {
 	if tbl := s.shard.Table(); tbl != nil {

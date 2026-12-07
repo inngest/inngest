@@ -124,6 +124,7 @@ const (
 	MsgQueueMutateItemByID    uint8 = 160
 	MsgQueueGetSingleton      uint8 = 161
 	MsgQueueReleaseSingleton  uint8 = 162
+	MsgQueueInspectRun        uint8 = 163
 )
 
 const (

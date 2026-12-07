@@ -556,6 +556,7 @@ type Store struct {
 	emittedShardKeys           map[shardGaugeKey]struct{}
 	lastKVMetrics              cluster.KVNodeMetrics
 	lastQueueClaimWorkRejected uint64
+	lastQueueFinalizeRearms    map[uint32]uint64
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx

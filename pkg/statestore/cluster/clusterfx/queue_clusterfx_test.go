@@ -328,13 +328,15 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		BucketID:  11,
 	}
 
-	// Execute Enqueue -> ClaimWork -> ConfirmLease -> AckLease across the bootstrapped cluster.
+	// Execute Enqueue -> ClaimWork -> ConfirmLease -> AckLease across the bootstrapped cluster
+	// with FinalizeOnEmpty, plus a Step 3 rearm (late job while F is live -> Ack F -> rearm).
 	enqResp, err := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
-		Pointer: ptr,
-		ItemID:  []byte("clusterfx-queue-item-1"),
-		GroupID: groupID,
-		AtMS:    time.Now().UnixMilli() - 100,
-		Payload: []byte("clusterfx-queue-payload"),
+		Pointer:         ptr,
+		ItemID:          []byte("clusterfx-queue-item-1"),
+		GroupID:         groupID,
+		AtMS:            time.Now().UnixMilli() - 100,
+		Payload:         []byte("clusterfx-queue-payload"),
+		FinalizeOnEmpty: true,
 	})
 	require.NoError(t, err)
 	require.Positive(t, enqResp.LSN)
@@ -364,12 +366,91 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, confExp, claimed.LeaseExpiresAtMS)
 
+	// Confirming a FinalizeOnEmpty Start must reserve F's arena bytes and be visible via QueueInspectRun.
+	insp, err := client.QueueInspectRun(ctx, groupScope, groupID)
+	require.NoError(t, err)
+	require.True(t, insp.Tracked)
+	require.Equal(t, uint32(1), insp.NormalJobs)
+	require.False(t, insp.Finalizing)
+
+	// Zero-scope QueueInspectRun fan-out must find the same tracked run.
+	inspFanout, err := client.QueueInspectRun(ctx, [16]byte{}, groupID)
+	require.NoError(t, err)
+	require.Equal(t, insp, inspFanout)
+
+	// Flush on the primary shard owner and verify finalize_reserved_bytes > 0.
+	var primaryStore *Store
+	for _, s := range stores {
+		if qs := s.Node().QueueShard(queueShardIDs[0]); qs != nil && !qs.IsFenced() {
+			primaryStore = s
+			break
+		}
+	}
+	require.NotNil(t, primaryStore)
+	primaryStore.FlushMetrics(ctx)
+	resBytes, ok := gaugeValue(t, "inngest_statestore_queue_finalize_reserved_bytes", nil)
+	require.True(t, ok, "expected finalize_reserved_bytes metric to be emitted")
+	require.Positive(t, resBytes, "expected positive finalize_reserved_bytes while FinalizeOnEmpty run is active")
+
+	// Ack Start -> triggers F atomically.
 	err = client.QueueAckLease(ctx, stqueue.AckLeaseReq{
 		ItemIDHash: claimed.ItemIDHash,
 		LeaseToken: claimed.LeaseToken,
 		ClientID:   "clusterfx-worker-1",
 	})
 	require.NoError(t, err)
+
+	// Enqueue a late job while F is live, then claim+ack F to trigger Step 3 rearm.
+	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("clusterfx-queue-item-late"),
+		GroupID: groupID,
+		AtMS:    time.Now().UnixMilli() + 60_000,
+		Payload: []byte("late"),
+	})
+	require.NoError(t, err)
+
+	fClaim, err := client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:     stqueue.FinalizePointer(ptr.Scope),
+		MaxItems:    1,
+		LeaseTTLMS:  5_000,
+		Provisional: false,
+		OwnerID:     ownerID,
+		ClientID:    "clusterfx-worker-f",
+	})
+	require.NoError(t, err)
+	require.Len(t, fClaim.Items, 1)
+	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash: fClaim.Items[0].ItemIDHash,
+		LeaseToken: fClaim.Items[0].LeaseToken,
+		ClientID:   "clusterfx-worker-f",
+	}))
+
+	primaryStore.FlushMetrics(ctx)
+	rearmsVal, ok := gaugeValue(t, "inngest_statestore_queue_finalize_rearms_total", nil)
+	require.True(t, ok, "expected finalize_rearms_total metric to be emitted")
+	require.GreaterOrEqual(t, rearmsVal, int64(1), "expected finalize_rearms_total >= 1 after Step 3 rearm")
+
+	// Cancel remaining late job and ack second F to reach clean quiescence.
+	require.NoError(t, client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
+		GroupID:    groupID,
+		GroupScope: groupScope,
+	}))
+	fClaim2, err := client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:     stqueue.FinalizePointer(ptr.Scope),
+		MaxItems:    1,
+		LeaseTTLMS:  5_000,
+		Provisional: false,
+		OwnerID:     ownerID,
+		ClientID:    "clusterfx-worker-f",
+	})
+	require.NoError(t, err)
+	require.Len(t, fClaim2.Items, 1)
+	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash: fClaim2.Items[0].ItemIDHash,
+		LeaseToken: fClaim2.Items[0].LeaseToken,
+		ClientID:   "clusterfx-worker-f",
+	}))
 
 	// Flush queue metrics on the first store and verify all queue metrics are emitted cleanly.
 	stores[0].FlushMetrics(ctx)
@@ -382,6 +463,8 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_persist_lag_lsn",
 		"inngest_statestore_queue_checkpoint_lag_lsn",
 		"inngest_statestore_queue_unhealthy_shards",
+		"inngest_statestore_queue_finalize_rearms_total",
+		"inngest_statestore_queue_finalize_reserved_bytes",
 	} {
 		_, ok := gaugeValue(t, metricName, nil)
 		require.True(t, ok, "expected queue metric %s to be emitted", metricName)
@@ -408,6 +491,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_persist_lag_lsn",
 		"inngest_statestore_queue_checkpoint_lag_lsn",
 		"inngest_statestore_queue_unhealthy_shards",
+		"inngest_statestore_queue_finalize_reserved_bytes",
 	} {
 		val, ok := gaugeValue(t, gaugeName, nil)
 		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)

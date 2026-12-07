@@ -758,6 +758,9 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req ClaimWorkReq) (Cl
 }
 
 func isPointerPaused(tbl *Table, ptr PointerKey) bool {
+	if IsFinalizePointer(ptr) {
+		return false
+	}
 	return tbl.IsScopePaused(ScopeLevelL4, ptr.Scope.L4) ||
 		tbl.IsScopePaused(ScopeLevelL3, ptr.Scope.L3) ||
 		tbl.IsScopePaused(ScopeLevelL2, ptr.Scope.L2) ||

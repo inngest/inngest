@@ -25,7 +25,7 @@ func queueBulkResponseMaxBytes() int {
 	return MaxQueueBulkResponseBytes
 }
 
-// Wire message payloads for Queue shard client RPCs (128..160).
+// Wire message payloads for Queue shard client RPCs (128..163).
 //
 // Binary codecs live in queue_codec.go with the signatures:
 //
@@ -391,4 +391,15 @@ type QueueReleaseSingletonResp struct {
 	Err         WireError
 	Released    bool
 	PrevGroupID [16]byte
+}
+
+type QueueInspectRunReq struct {
+	Header  ClientHeader
+	ScopeL4 [16]byte
+	GroupID [16]byte
+}
+
+type QueueInspectRunResp struct {
+	Err  WireError
+	Resp stqueue.InspectRunResp
 }
