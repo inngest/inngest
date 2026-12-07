@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/engine"
-	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"

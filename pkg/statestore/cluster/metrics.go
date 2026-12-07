@@ -324,13 +324,13 @@ var rejectionReasonNames = [rejectionReasonCount]string{
 	rejIndexFull:            "index_full",
 	rejIndexBudgetSoftLimit: "index_budget_soft_limit",
 	rejSlabOOM:              "slab_oom",
-	rejNotPrimary:    "not_primary",
-	rejWrongShard:    "wrong_shard",
-	rejFenced:        "fenced",
-	rejOverloaded:    "overloaded",
-	rejInvalidArg:    "invalid_arg",
-	rejTooLarge:      "too_large",
-	rejTimeout:       "timeout",
+	rejNotPrimary:           "not_primary",
+	rejWrongShard:           "wrong_shard",
+	rejFenced:               "fenced",
+	rejOverloaded:           "overloaded",
+	rejInvalidArg:           "invalid_arg",
+	rejTooLarge:             "too_large",
+	rejTimeout:              "timeout",
 }
 
 func classifyRPCError(err error) (status rpcStatus, rej rejectionReason, isRejection bool) {
@@ -468,19 +468,19 @@ type nodeMetrics struct {
 	events storemetrics.Events
 
 	// Prepared histograms, lazily bound once on first FlushMetrics.
-	prepareOnce      sync.Once
-	opDurationPrep   [opCount]*metrics.PreparedHistogram
-	payloadBytesPrep [shardKindCount][2]*metrics.PreparedHistogram
-	quorumCommitPrep [shardKindCount][2]*metrics.PreparedHistogram
-	kvPersistPrep    *metrics.PreparedHistogram
-	walFsyncPrep     *metrics.PreparedHistogram
-	coldReadDurPrep  [2]*metrics.PreparedHistogram
-	coldFlushDurPrep *metrics.PreparedHistogram
+	prepareOnce       sync.Once
+	opDurationPrep    [opCount]*metrics.PreparedHistogram
+	payloadBytesPrep  [shardKindCount][2]*metrics.PreparedHistogram
+	quorumCommitPrep  [shardKindCount][2]*metrics.PreparedHistogram
+	kvPersistPrep     *metrics.PreparedHistogram
+	walFsyncPrep      *metrics.PreparedHistogram
+	coldReadDurPrep   [2]*metrics.PreparedHistogram
+	coldFlushDurPrep  *metrics.PreparedHistogram
 	coldDefragDurPrep *metrics.PreparedHistogram
-	catchupDurPrep   [2][2]*metrics.PreparedHistogram
-	leaseRenewalPrep [2]*metrics.PreparedHistogram
-	replLagLSNPrep   [shardKindCount]*metrics.PreparedHistogram
-	replLagBytesPrep [shardKindCount]*metrics.PreparedHistogram
+	catchupDurPrep    [2][2]*metrics.PreparedHistogram
+	leaseRenewalPrep  [2]*metrics.PreparedHistogram
+	replLagLSNPrep    [shardKindCount]*metrics.PreparedHistogram
+	replLagBytesPrep  [shardKindCount]*metrics.PreparedHistogram
 
 	// Delta baselines guarded by flushMu (only touched by FlushMetrics).
 	flushMu                 sync.Mutex
@@ -870,24 +870,24 @@ func (n *Node) flushWALMetrics(
 ) {
 	m := &n.metrics
 	var (
-		walBytes         int64
-		activeSegs       int64
-		sealedSegs       int64
-		walHalted        int64
-		walAutoSync      int64
-		diskFreeBytes    int64
-		diskTotalBytes   int64
-		rawDelta         int64
-		diskDelta        int64
-		lz4Delta         int64
-		rawBatDelta      int64
-		reclaimedDelta   int64
-		fsyncErrDelta    int64
-		writeErrDelta    int64
-		rotateErrDelta   int64
-		ckptErrDelta     int64
-		reclaimErrDelta  int64
-		forgetErrDelta   int64
+		walBytes        int64
+		activeSegs      int64
+		sealedSegs      int64
+		walHalted       int64
+		walAutoSync     int64
+		diskFreeBytes   int64
+		diskTotalBytes  int64
+		rawDelta        int64
+		diskDelta       int64
+		lz4Delta        int64
+		rawBatDelta     int64
+		reclaimedDelta  int64
+		fsyncErrDelta   int64
+		writeErrDelta   int64
+		rotateErrDelta  int64
+		ckptErrDelta    int64
+		reclaimErrDelta int64
+		forgetErrDelta  int64
 	)
 	if n.walCoord != nil {
 		if open {
@@ -979,14 +979,14 @@ func (n *Node) flushTransportMetrics(
 		return
 	}
 	var (
-		conns          int64
-		ctrlSlots      int64
-		replSlots      int64
-		coordSlots     int64
-		bulkSlots      int64
-		rbSlots        int64
-		bulkRecvBytes  int64
-		bulkRecvLimit  int64
+		conns         int64
+		ctrlSlots     int64
+		replSlots     int64
+		coordSlots    int64
+		bulkSlots     int64
+		rbSlots       int64
+		bulkRecvBytes int64
+		bulkRecvLimit int64
 	)
 	if open {
 		snap := tp.MetricsSnapshot()

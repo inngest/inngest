@@ -285,7 +285,7 @@ func assertInvariantFails(t *testing.T, tbl *Table) {
 	}
 }
 
-// A run that is Finalizing with no live F gets a new F from the reconcile
+// a run that is Finalizing with no live F gets a new F from the reconcile
 // pass, and the repair replicates to the follower.
 func TestReconcile_EnqueueFinalizeForLostF(t *testing.T) {
 	h := newReconcileHarness(t)
@@ -328,7 +328,7 @@ func TestReconcile_EnqueueFinalizeForLostF(t *testing.T) {
 	h.assertConverged()
 }
 
-// A FinalizeOnEmpty run with no counted jobs that missed its transition to
+// a FinalizeOnEmpty run with no counted jobs that missed its transition to
 // Finalizing gets its F, from the run's own reservation.
 func TestReconcile_EnqueueFinalizeForStuckRun(t *testing.T) {
 	h := newReconcileHarness(t)
@@ -362,7 +362,7 @@ func TestReconcile_EnqueueFinalizeForStuckRun(t *testing.T) {
 	h.assertConverged()
 }
 
-// A counted job that is not in the table is removed from the tracker.  the
+// a counted job that is not in the table is removed from the tracker.  the
 // run reaches 0 and gets its F in the same apply.  a counted job that is only
 // in cold storage on the leader is not removed.
 func TestReconcile_DropMissingJob(t *testing.T) {
@@ -429,7 +429,7 @@ func TestReconcile_DropMissingJob(t *testing.T) {
 	h.assertConverged()
 }
 
-// A run that is Finalizing with counted jobs and no live F is re-armed, so
+// a run that is Finalizing with counted jobs and no live F is re-armed, so
 // its F comes when its jobs finish.
 func TestReconcile_RearmFinalizingWithJobs(t *testing.T) {
 	ctx := context.Background()
@@ -483,7 +483,7 @@ func TestReconcile_RearmFinalizingWithJobs(t *testing.T) {
 	h.assertConverged()
 }
 
-// A live F whose run is not tracked gets its run tracked again as Finalizing,
+// a live F whose run is not tracked gets its run tracked again as Finalizing,
 // so the F handler can finish it.
 func TestReconcile_RetrackOrphanFinalize(t *testing.T) {
 	h := newReconcileHarness(t)
@@ -522,7 +522,7 @@ func TestReconcile_RetrackOrphanFinalize(t *testing.T) {
 	h.assertConverged()
 }
 
-// A record that a later op made stale changes nothing on any replica.
+// a record that a later op made stale changes nothing on any replica.
 func TestReconcile_StaleRecordIsNoOp(t *testing.T) {
 	ctx := context.Background()
 	h := newReconcileHarness(t)
@@ -581,7 +581,7 @@ func TestReconcile_StaleRecordIsNoOp(t *testing.T) {
 	h.assertConverged()
 }
 
-// A deterministic tracker anomaly is counted and leaves the shard healthy,
+// a deterministic tracker anomaly is counted and leaves the shard healthy,
 // and checkpoints keep running.
 func TestReconcile_DeterministicAnomalyKeepsShardHealthy(t *testing.T) {
 	h := newReconcileHarness(t)
@@ -642,7 +642,7 @@ func TestReconcile_DeterministicAnomalyKeepsShardHealthy(t *testing.T) {
 	h.assertConverged()
 }
 
-// A follower whose tracker differs from the primary's reports a digest
+// a follower whose tracker differs from the primary's reports a digest
 // mismatch at the next OpTrackerDigest record.  equal trackers report none.
 func TestReconcile_TrackerDigestMismatch(t *testing.T) {
 	ctx := context.Background()

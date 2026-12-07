@@ -378,9 +378,9 @@ func TestWave2_ParallelRecoveryMatchesSequentialBitForBit(t *testing.T) {
 // delayedReadFS wraps a FileStore and injects wall-clock latency on Pread to
 // verify bounded-QD parallel recovery speedup and concurrency caps.
 type delayedReadFS struct {
-	inner      sys.FileStore
-	preadDelay time.Duration
-	inFlight   atomic.Int32
+	inner       sys.FileStore
+	preadDelay  time.Duration
+	inFlight    atomic.Int32
 	maxInFlight atomic.Int32
 }
 
@@ -391,10 +391,12 @@ func (d *delayedReadFS) Open(name string) (sys.File, error) {
 	}
 	return &delayedReadFile{File: f, parent: d}, nil
 }
-func (d *delayedReadFS) Remove(name string) error          { return d.inner.Remove(name) }
-func (d *delayedReadFS) Rename(oldName, newName string) error { return d.inner.Rename(oldName, newName) }
-func (d *delayedReadFS) List() ([]string, error)           { return d.inner.List() }
-func (d *delayedReadFS) SyncDir() error                    { return d.inner.SyncDir() }
+func (d *delayedReadFS) Remove(name string) error { return d.inner.Remove(name) }
+func (d *delayedReadFS) Rename(oldName, newName string) error {
+	return d.inner.Rename(oldName, newName)
+}
+func (d *delayedReadFS) List() ([]string, error) { return d.inner.List() }
+func (d *delayedReadFS) SyncDir() error          { return d.inner.SyncDir() }
 
 type delayedReadFile struct {
 	sys.File
@@ -784,9 +786,11 @@ func (a *advisingSpyFS) Open(name string) (sys.File, error) {
 	return &advisingSpyFile{File: f, parent: a, name: name}, nil
 }
 
-func (a *advisingSpyFS) Remove(name string) error             { return a.inner.Remove(name) }
-func (a *advisingSpyFS) Rename(oldName, newName string) error { return a.inner.Rename(oldName, newName) }
-func (a *advisingSpyFS) List() ([]string, error)              { return a.inner.List() }
+func (a *advisingSpyFS) Remove(name string) error { return a.inner.Remove(name) }
+func (a *advisingSpyFS) Rename(oldName, newName string) error {
+	return a.inner.Rename(oldName, newName)
+}
+func (a *advisingSpyFS) List() ([]string, error) { return a.inner.List() }
 func (a *advisingSpyFS) SyncDir() error {
 	a.syncDirCnt.Add(1)
 	return a.inner.SyncDir()

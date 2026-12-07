@@ -80,18 +80,18 @@ const (
 
 // ReplicatorConfig configures a primary shard Replicator.
 type ReplicatorConfig struct {
-	ShardID                 uint32
-	NodeID                  string
-	Epoch                   uint64
-	Term                    uint64
-	BaseLSN                 uint64
-	Replicas                []string
-	InSync                  []string
-	Expanding               []string
-	Clock                   sys.Clock
-	Transport               RPCTransport
-	Tail                    *Tail
-	WAL                     *wal.WAL
+	ShardID                      uint32
+	NodeID                       string
+	Epoch                        uint64
+	Term                         uint64
+	BaseLSN                      uint64
+	Replicas                     []string
+	InSync                       []string
+	Expanding                    []string
+	Clock                        sys.Clock
+	Transport                    RPCTransport
+	Tail                         *Tail
+	WAL                          *wal.WAL
 	MaxBatchBytes                int
 	MaxBatchRecords              int
 	MaxInFlightBatches           int
@@ -104,18 +104,18 @@ type ReplicatorConfig struct {
 	SlowFollowerFloorBytesPerSec uint64
 	AckTimeout                   time.Duration
 	BulkAckTimeout               time.Duration
-	SlowFollowerThresholdUS uint64
-	SlowFollowerDuration    time.Duration
-	CatchupReadyLag         uint64
-	RetryBackoff            time.Duration
-	ResolveAddr             func(nodeID string) string
-	OnCommitted             func(lsn uint64)
-	OnSlowFollower          func(peerID string, isHardTimeout bool, p99US uint64)
-	OnBeginExpand           func(peerID string, peerBootID string)
-	OnExpandingReady        func(peerID string, peerBootID string)
-	OnPeerNeedCatchup       func(peerID string, ack ReplAckMsg)
-	FlushPrimaryWAL         func() (durableLSN uint64, err error)
-	VerifyPrimaryLease      func() error
+	SlowFollowerThresholdUS      uint64
+	SlowFollowerDuration         time.Duration
+	CatchupReadyLag              uint64
+	RetryBackoff                 time.Duration
+	ResolveAddr                  func(nodeID string) string
+	OnCommitted                  func(lsn uint64)
+	OnSlowFollower               func(peerID string, isHardTimeout bool, p99US uint64)
+	OnBeginExpand                func(peerID string, peerBootID string)
+	OnExpandingReady             func(peerID string, peerBootID string)
+	OnPeerNeedCatchup            func(peerID string, ack ReplAckMsg)
+	FlushPrimaryWAL              func() (durableLSN uint64, err error)
+	VerifyPrimaryLease           func() error
 
 	// BarrierLSN is the LSN of this term's RecTermBarrier, or 0 when the
 	// barrier already committed.  committedLSN does not advance below it, so
@@ -515,11 +515,11 @@ type peerState struct {
 	pendingTruncateTerm    uint64
 	pendingTruncateHash    uint64
 	truncateAttempts       int
-	inFlight              bool
-	inFlightSeq           uint64
-	inFlightQueue         []*inFlightBatch
-	physicalInFlightBytes int
-	lastSendGate          chan struct{}
+	inFlight               bool
+	inFlightSeq            uint64
+	inFlightQueue          []*inFlightBatch
+	physicalInFlightBytes  int
+	lastSendGate           chan struct{}
 	consecutiveErrs        int
 	hasOverlayBackpressure bool
 	overlayBackpressureAt  time.Duration

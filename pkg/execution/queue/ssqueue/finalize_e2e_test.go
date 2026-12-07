@@ -125,8 +125,8 @@ func newSSQueueFinalizeProdCluster(t *testing.T, arenaMaxBytes int64) *ssqueueTC
 			ClaimTTL:                    24 * time.Hour,
 			KVCacheBytes:                64 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
-			QueueUseMemCold:             false, // Real ODirectFIFOWheelStore
-			QueueUseMemColdIndex:        false, // Real PebbleColdIndex
+			QueueUseMemCold:             false, // real ODirectFIFOWheelStore
+			QueueUseMemColdIndex:        false, // real PebbleColdIndex
 			QueueColdIndexMemTableBytes: 4 << 20,
 			QueueTableOpts: func(_ uint32) stqueue.TableOptions {
 				return stqueue.TableOptions{
@@ -399,7 +399,7 @@ func TestSSQueueFinalize_CodecAndShardOps(t *testing.T) {
 	}, clk.Now(), queue.EnqueueOpts{FinalizeOnEmpty: true})
 	require.NoError(t, err)
 
-	// Queued Start must NOT be tracked before lease confirm.
+	// queued Start must NOT be tracked before lease confirm.
 	st, err := inspector.InspectTrackedRun(ctx, scope, runID)
 	require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 	require.False(t, st.Tracked)
@@ -417,7 +417,7 @@ func TestSSQueueFinalize_CodecAndShardOps(t *testing.T) {
 	require.Equal(t, uint32(1), st.NormalJobs)
 	require.False(t, st.Finalizing)
 
-	// Ack Start -> NormalJobs=0, Finalizing=true, F auto-enqueued.
+	// ack Start -> NormalJobs=0, Finalizing=true, F auto-enqueued.
 	require.NoError(t, shard.Dequeue(ctx, startQI, queue.DequeueMatchItemLease()))
 	st, err = inspector.InspectTrackedRun(ctx, scope, runID)
 	require.NoError(t, err)
@@ -478,7 +478,7 @@ func TestSSQueueFinalize_CodecAndShardOps(t *testing.T) {
 	require.NotNil(t, runInsp.Items[0].Item)
 	require.Equal(t, queue.KindFinalize, runInsp.Items[0].Item.Data.Kind)
 
-	// Claim F via ClaimWork and verify DecodeClaimedItem + Requeue (payload stays empty!) + ExtendLease + Dequeue.
+	// claim F via ClaimWork and verify DecodeClaimedItem + Requeue (payload stays empty!) + ExtendLease + Dequeue.
 	cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{
 		MaxItems:   4,
 		LeaseTTLMS: 5_000,
@@ -551,7 +551,7 @@ func TestSSQueueFinalize_InspectTrackedRunRoutingHint(t *testing.T) {
 		},
 	}
 
-	// Default shard passes scope.FunctionID as L4 hint (O(1) single-shard read).
+	// default shard passes scope.FunctionID as L4 hint (O(1) single-shard read).
 	shDefault, err := ssqueue.NewCluster(spy, ssqueue.NewMemKV(clk), ssqueue.WithClock(clk))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, shDefault.Close()) })
@@ -632,7 +632,7 @@ func TestSSQueueFinalize_ScannerPauseAndMigrationImmunity(t *testing.T) {
 	}, time.Now(), queue.EnqueueOpts{})
 	require.NoError(t, err)
 
-	// Pause both L4 and L1 AND install an active function migration lock!
+	// pause both L4 and L1 AND install an active function migration lock!
 	require.NoError(t, shard.PauseScope(ctx, stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL4, ScopeID: fnID}))
 	require.NoError(t, shard.PauseScope(ctx, stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL1, ScopeID: acctID}))
 	lockUntil := time.Now().Add(time.Minute)
@@ -675,7 +675,7 @@ func TestSSQueueFinalize_ScannerPauseAndMigrationImmunity(t *testing.T) {
 		t.Fatal("timed out waiting for KindFinalize under L4+L1 pause, PartitionPausedGetter, and migration lock")
 	}
 
-	// Give the scanner a brief window to prove normal jobs remain blocked.
+	// give the scanner a brief window to prove normal jobs remain blocked.
 	time.Sleep(100 * time.Millisecond)
 	scanCancel()
 	require.NoError(t, <-scanDone)
@@ -1121,7 +1121,7 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 	})
 }
 
-// TestSSQueueFinalize_EmbeddedScannerNilCapacityManager verifies P0-2:
+// TestSSQueueFinalize_EmbeddedScannerNilCapacityManager verifies that an
 // embedded ssqueue.Shard.Run with CapacityManager == nil still runs ConfirmLease
 // for FinalizeOnEmpty Start jobs so stqueue.Table opts the run into runTracker
 // and emits KindFinalize upon completion.
@@ -1138,7 +1138,7 @@ func TestSSQueueFinalize_EmbeddedScannerNilCapacityManager(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, shard.Close()) })
 
-	// Explicitly construct a QueueProcessor with CapacityManager == nil.
+	// explicitly construct a QueueProcessor with CapacityManager == nil.
 	qp := makeTestProcessor(t, shard)
 	require.Nil(t, qp.Options().CapacityManager)
 
@@ -1243,7 +1243,7 @@ func (c *confirmAmbiguityClient) GetItem(ctx context.Context, req stqueue.GetIte
 // -----------------------------------------------------------------------------
 
 func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
-	// Real 3-node TCP cluster: RF=2, NumKVShards=1, NumQueueShards=2,
+	// real 3-node TCP cluster: RF=2, NumKVShards=1, NumQueueShards=2,
 	// DeferApply=true, bounded 2 MiB ArenaMaxBytes, real PebbleColdIndex,
 	// real ODirectFIFOWheelStore.
 	tc := newSSQueueFinalizeProdCluster(t, 2<<20)
@@ -1381,7 +1381,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 							})
 						}
 
-						// Half the runs intentionally fail inline release so ONLY F releases them.
+						// half the runs intentionally fail inline release so ONLY F releases them.
 						if !failInline[rid] {
 							cm.ReleaseManual(rid)
 							shard.CapacityReleased(ctx, qi)
@@ -1529,7 +1529,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, exists, "provisional expiries must never drop Start")
 
-		// 2. Confirm and expire the Start lease ScavengeDropLimit (20) times.
+		// 2. confirm and expire the Start lease ScavengeDropLimit (20) times.
 		for attempt := 1; attempt <= stqueue.ScavengeDropLimit; attempt++ {
 			var ci stqueue.ClaimedItem
 			waitClusterCond(t, 5*time.Second, fmt.Sprintf("claim Start for confirmed expiry %d", attempt), func() bool {
@@ -1647,14 +1647,15 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 	})
 
 	// -------------------------------------------------------------------------
-	// Subtest C: PauseScope L4 & L1 While F Queued + Step-3 Live-Job Guard
+	// subtest C.  PauseScope L4 and L1 while F is queued, and the re-arm guard
+	// for a live job
 	// -------------------------------------------------------------------------
 	t.Run("C_pause_scope_L4_and_L1_immunity_and_step3_live_job_guard", func(t *testing.T) {
 		acctC, envC, appC := uuid.New(), uuid.New(), uuid.New()
 		fnC := findUUIDForQueueShard(t, tbl, shardIDs[0], 0xF30C)
 		scopeC := queue.Scope{AccountID: acctC, EnvID: envC, FunctionID: fnC}
 
-		// Part 1: Trigger F for runPaused, then pause BOTH L4 and L1 before Scanner runs.
+		// part 1: trigger F for runPaused, then pause BOTH L4 and L1 before Scanner runs.
 		runPaused := ulid.MustNew(ulid.Timestamp(time.Now()), rand.Reader)
 		startData := makeItem(acctC, envC, fnC, runPaused, "pause-start", queue.KindStart)
 		startData.Identifier.AppID = appC
@@ -1670,7 +1671,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		startQI.LeaseID = lid
 		require.NoError(t, shard.Dequeue(ctx, startQI, queue.DequeueMatchItemLease()))
 
-		// Also enqueue a normal job on fnC to prove normal jobs stay paused while F runs.
+		// also enqueue a normal job on fnC to prove normal jobs stay paused while F runs.
 		pausedNormalQI, err := shard.EnqueueItem(ctx, queue.QueueItem{
 			ID:          "paused-normal",
 			FunctionID:  fnC,
@@ -1722,12 +1723,13 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		require.NoError(t, <-scanDone1)
 		require.Zero(t, normalRanWhilePaused.Load(), "normal job must stay paused under L4+L1 PauseScope")
 
-		// Clean up paused normal job and unpause scopes.
+		// clean up paused normal job and unpause scopes.
 		require.NoError(t, shard.CancelItem(ctx, pausedNormalQI.ID))
 		require.NoError(t, shard.UnpauseScope(ctx, stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL4, ScopeID: fnC}))
 		require.NoError(t, shard.UnpauseScope(ctx, stqueue.PauseScopeReq{Level: stqueue.ScopeLevelL1, ScopeID: acctC}))
 
-		// Part 2: Step-3 Live-Job Guard — late job enqueued while F #1 is live.
+		// part 2.  the re-arm guard for a live job.  a late job is enqueued while
+		// F #1 is live.
 		runLate := ulid.MustNew(ulid.Timestamp(time.Now()), rand.Reader)
 		lateStartData := makeItem(acctC, envC, fnC, runLate, "late-start", queue.KindStart)
 		lateStartData.Identifier.AppID = appC
@@ -1743,7 +1745,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		lateStartQI.LeaseID = lateLid
 		require.NoError(t, shard.Dequeue(ctx, lateStartQI, queue.DequeueMatchItemLease()))
 
-		// F #1 is now live. Enqueue a late normal job for runLate scheduled 400ms out
+		// F #1 is now live.  Enqueue a late normal job for runLate scheduled 400ms out
 		// so F #1 runs first while the late job is live!
 		lateEdgeData := makeItem(acctC, envC, fnC, runLate, "late-edge", queue.KindEdge)
 		lateEdgeData.Identifier.AppID = appC
@@ -1755,7 +1757,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		}, time.Now().Add(400*time.Millisecond), queue.EnqueueOpts{})
 		require.NoError(t, err)
 
-		// Verify InspectTrackedRun reports NormalJobs==1 and Finalizing==true.
+		// verify InspectTrackedRun reports NormalJobs==1 and Finalizing==true.
 		stLate, err := shard.InspectTrackedRun(ctx, scopeC, runLate)
 		require.NoError(t, err)
 		require.True(t, stLate.Tracked)
@@ -1792,7 +1794,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 						return zero, nil
 					}
 					if st.NormalJobs > 0 {
-						// Step-3 guard: ack F #1 without finalizing!
+						// the re-arm guard acks F #1 without finalizing.
 						skippedFCount.Add(1)
 						if err := shard.Dequeue(ctx, qi); err != nil {
 							workerErr2.Store(err)

@@ -554,11 +554,11 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 
 	t.Run("default-footprint-estimate-matches-allocated", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			maxRuns     int
-			numSprigs   int
-			wantSprigs  int
-			maxBytes    int64
+			name       string
+			maxRuns    int
+			numSprigs  int
+			wantSprigs int
+			maxBytes   int64
 		}{
 			{
 				name:       "16K-auto",

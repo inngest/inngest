@@ -4,16 +4,16 @@ package queue
 type Op uint8
 
 const (
-	OpEnqueue       Op = 1
-	OpClaim         Op = 2
-	OpExtendLease   Op = 3
-	OpAckLease      Op = 4
-	OpUnclaim       Op = 5
-	OpRequeue       Op = 6
-	OpCancelGroup   Op = 7
-	OpCancelItem    Op = 8
-	OpCancelPointer Op = 9
-	OpBulkCancel    Op = 10
+	OpEnqueue          Op = 1
+	OpClaim            Op = 2
+	OpExtendLease      Op = 3
+	OpAckLease         Op = 4
+	OpUnclaim          Op = 5
+	OpRequeue          Op = 6
+	OpCancelGroup      Op = 7
+	OpCancelItem       Op = 8
+	OpCancelPointer    Op = 9
+	OpBulkCancel       Op = 10
 	OpParkBucket       Op = 11
 	OpUnparkBucket     Op = 12
 	OpSetScopePriority Op = 13
@@ -36,7 +36,7 @@ const (
 	OpTrackerDigest Op = 19
 )
 
-// Repair kinds carried in Mutation.ReconcileKind of an OpReconcileRun record.
+// repair kinds carried in Mutation.ReconcileKind of an OpReconcileRun record.
 const (
 	// ReconcileKindEnqueueFinalize enqueues the finalize job of a
 	// FinalizeOnEmpty run that has no counted jobs and no live finalize job.
@@ -72,34 +72,34 @@ const maxReconcileAdds = maxReconcileKeys / 2
 // atomically at the same LSN (e.g., CommitLease = [OpAckLease, OpEnqueue...],
 // ClaimBatch = [OpUnparkBucket?, OpClaim...], UnclaimAndPark = [OpUnclaim..., OpParkBucket?]).
 type Mutation struct {
-	Op             Op
-	Pointer        PointerKey
-	GroupID        [16]byte
-	GroupScope     [16]byte
-	ItemIDHash     ItemKey
-	ItemID         []byte
-	ConstraintKeys []byte
-	Payload        []byte
-	AtMS                int64
-	NowMS               int64
-	LookaheadMS         int64
-	EnqueueLSN          uint64
-	ExpectedMutLSN      uint64
-	Flags               uint16
-	Attempt             uint32
-	ScavengeCount       uint32
-	ProvisionalExpiries uint32
-	LeaseToken        uint64
-	LeaseExpiresAt    int64
-	OwnerID           [16]byte
-	ClientID          []byte
-	Provisional       bool
-	Sequential     bool
-	Confirm        bool
-	HasPointer        bool
-	HasFlags          bool
-	HasAttempt        bool
-	ReplacePayload    bool
+	Op                      Op
+	Pointer                 PointerKey
+	GroupID                 [16]byte
+	GroupScope              [16]byte
+	ItemIDHash              ItemKey
+	ItemID                  []byte
+	ConstraintKeys          []byte
+	Payload                 []byte
+	AtMS                    int64
+	NowMS                   int64
+	LookaheadMS             int64
+	EnqueueLSN              uint64
+	ExpectedMutLSN          uint64
+	Flags                   uint16
+	Attempt                 uint32
+	ScavengeCount           uint32
+	ProvisionalExpiries     uint32
+	LeaseToken              uint64
+	LeaseExpiresAt          int64
+	OwnerID                 [16]byte
+	ClientID                []byte
+	Provisional             bool
+	Sequential              bool
+	Confirm                 bool
+	HasPointer              bool
+	HasFlags                bool
+	HasAttempt              bool
+	ReplacePayload          bool
 	ProvisionalExpiry       bool
 	ConfirmedScavenge       bool
 	IsScavenge              bool

@@ -5441,4 +5441,3 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 		}
 	}
 }
-

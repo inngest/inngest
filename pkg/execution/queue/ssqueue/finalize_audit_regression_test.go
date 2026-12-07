@@ -67,8 +67,8 @@ func (c *localBackendSpyClient) UnclaimAndPark(ctx context.Context, req stqueue.
 	return c.QueueClient.UnclaimAndPark(ctx, req)
 }
 
-// TestSSQueueFinalize_ConfirmLeaseAmbiguityLocalBackend exercises P0-1 end-to-end
-// against a real LocalBackend wrapped with fault injection on ConfirmLease/GetItem.
+// TestSSQueueFinalize_ConfirmLeaseAmbiguityLocalBackend exercises an ambiguous
+// ConfirmLease end-to-end against a real LocalBackend wrapped with fault injection on ConfirmLease/GetItem.
 func TestSSQueueFinalize_ConfirmLeaseAmbiguityLocalBackend(t *testing.T) {
 	makeStartWithManualSem := func(acctID, envID, appID, fnID uuid.UUID, runID ulid.ULID, jobID string) queue.QueueItem {
 		it := makeItem(acctID, envID, fnID, runID, jobID, queue.KindStart)
@@ -110,7 +110,7 @@ func TestSSQueueFinalize_ConfirmLeaseAmbiguityLocalBackend(t *testing.T) {
 			confirmLeaseFn: func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
 				exp, cErr := lb.ConfirmLease(ctx, req)
 				if cErr == nil && injectedOnce.CompareAndSwap(false, true) {
-					// Simulate commit on backend followed by transport timeout on reply.
+					// simulate commit on backend followed by transport timeout on reply.
 					return 0, context.DeadlineExceeded
 				}
 				return exp, cErr
@@ -227,7 +227,7 @@ func TestSSQueueFinalize_ConfirmLeaseAmbiguityLocalBackend(t *testing.T) {
 			QueueClient: lb,
 			confirmLeaseFn: func(context.Context, stqueue.ConfirmLeaseReq) (int64, error) {
 				confirmCalls.Add(1)
-				// Fail BEFORE committing on backend.
+				// fail BEFORE committing on backend.
 				return 0, context.DeadlineExceeded
 			},
 			getItemFn: func(context.Context, stqueue.GetItemReq) (stqueue.StoredItem, error) {
@@ -297,7 +297,7 @@ func TestSSQueueFinalize_ConfirmLeaseAmbiguityLocalBackend(t *testing.T) {
 	})
 }
 
-// TestSSQueueFinalize_PartitionRequeueDoesNotParkFinalizePointer verifies P1-2:
+// TestSSQueueFinalize_PartitionRequeueDoesNotParkFinalizePointer verifies that
 // PartitionRequeue parks normal function buckets while skipping FinalizePointer.
 func TestSSQueueFinalize_PartitionRequeueDoesNotParkFinalizePointer(t *testing.T) {
 	ctx := context.Background()
@@ -359,7 +359,7 @@ func TestSSQueueFinalize_PartitionRequeueDoesNotParkFinalizePointer(t *testing.T
 	require.Zero(t, finBucket.Bucket.ParkWakeAtMS)
 }
 
-// TestSSQueueFinalize_ScannerFilterMismatchDoesNotParkFinalizePointer verifies P1-2:
+// TestSSQueueFinalize_ScannerFilterMismatchDoesNotParkFinalizePointer verifies that
 // when a worker's AllowQueues/DenyQueues rejects a finalize item, Scanner unclaims
 // without parking FinalizePointer (ParkWakeAtMS == 0).
 func TestSSQueueFinalize_ScannerFilterMismatchDoesNotParkFinalizePointer(t *testing.T) {
@@ -391,7 +391,7 @@ func TestSSQueueFinalize_ScannerFilterMismatchDoesNotParkFinalizePointer(t *test
 		},
 	}
 
-	// Deny this function's partition on the scanner shard.
+	// deny this function's partition on the scanner shard.
 	sh, err := ssqueue.NewCluster(spy, ssqueue.NewMemKV(sys.NewRealClock()),
 		ssqueue.WithClaimBatchSize(4),
 		ssqueue.WithClaimPollTimeout(50*time.Millisecond),
@@ -447,7 +447,7 @@ func TestSSQueueFinalize_ScannerFilterMismatchDoesNotParkFinalizePointer(t *test
 	}
 }
 
-// TestSSQueueFinalize_SynthesizeFinalizeItemZeroAtMS verifies P1-1 secondary:
+// TestSSQueueFinalize_SynthesizeFinalizeItemZeroAtMS verifies that
 // synthesizeFinalizeItem leaves EnqueuedAt and At zero (not 1970-01-01) when AtMS <= 0.
 func TestSSQueueFinalize_SynthesizeFinalizeItemZeroAtMS(t *testing.T) {
 	acctID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -503,10 +503,10 @@ func TestSSQueueFinalize_SynthesizeFinalizeItemZeroAtMS(t *testing.T) {
 	require.Equal(t, time.UnixMilli(positiveAtMS), qiPos.Data.EnqueuedAt)
 }
 
-// TestSSQueueFinalize_JobIDLookupOrderAndBucketFnPinning verifies P2-2:
+// TestSSQueueFinalize_JobIDLookupOrderAndBucketFnPinning verifies two things.
 //  1. LoadQueueItem, ItemExists, InspectItem, RequeueByJobID, and ResetAttemptsByJobID
 //     all resolve FinalizeJobID(runID) on the FIRST backend RPC using FinalizeItemKey.
-//  2. Custom WithBucketFunc cannot move KindFinalize off FinalizeBucketID / BucketVer=0 / KeyHash=0.
+//  2. custom WithBucketFunc cannot move KindFinalize off FinalizeBucketID / BucketVer=0 / KeyHash=0.
 func TestSSQueueFinalize_JobIDLookupOrderAndBucketFnPinning(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 7, 3, 0, 0, 0, time.UTC))
@@ -545,7 +545,7 @@ func TestSSQueueFinalize_JobIDLookupOrderAndBucketFnPinning(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
-	// Create live F by leasing & dequeuing a FinalizeOnEmpty Start job.
+	// create live F by leasing & dequeuing a FinalizeOnEmpty Start job.
 	startData := makeItem(acctID, envID, fnID, runID, "p22-start", queue.KindStart)
 	startData.Identifier.AppID = appID
 	startQI, err := sh.EnqueueItem(ctx, queue.QueueItem{
@@ -610,7 +610,7 @@ func TestSSQueueFinalize_JobIDLookupOrderAndBucketFnPinning(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, afterReset.Data.Attempt)
 
-	// 6. Custom WithBucketFunc must NOT move KindFinalize off FinalizeBucketID / BucketVer=0 / KeyHash=0.
+	// 6. custom WithBucketFunc must NOT move KindFinalize off FinalizeBucketID / BucketVer=0 / KeyHash=0.
 	customShard, err := ssqueue.NewEmbedded("",
 		ssqueue.WithClock(clk),
 		ssqueue.WithMaintenanceInterval(time.Hour),

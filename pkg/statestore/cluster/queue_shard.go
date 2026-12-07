@@ -346,8 +346,7 @@ func (s *QueueShard) OverlayBudget() int64 {
 }
 
 // FinalizeRearmCount returns the number of times a finalize job F was acked
-// while NormalJobs > 0 (Section 3.4 Step 3), re-arming F for the next 0
-// transition.
+// while NormalJobs > 0, re-arming F for the next 0 transition.
 func (s *QueueShard) FinalizeRearmCount() uint64 {
 	if s == nil || s.shard == nil {
 		return 0

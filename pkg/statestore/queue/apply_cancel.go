@@ -5,7 +5,7 @@ import (
 )
 
 func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
-	// Pre-allocate F before mutating tombstones, tracker, or runTracker (B3).
+	// pre-allocate F before mutating tombstones, tracker, or runTracker.
 	var preFin []preallocFinalize
 	if spec, need := t.runs.PeekFinalizeOnCancelGroup(m.GroupID); need {
 		var preErr error
@@ -101,7 +101,7 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 }
 
 func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
-	// Finalize jobs F are immune to CancelItem.  F never spills, so it is
+	// finalize jobs F are immune to CancelItem.  F never spills, so it is
 	// always in the group job tracker, and the decision needs no cold index
 	// read.  every replica installs the same item tombstone.
 	if isFinalizeJob(0, m.Pointer, m.GroupID, m.ItemIDHash) {
@@ -123,7 +123,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 	}
 	t.trackerMu.Unlock()
 
-	// Pre-allocate F before mutating tombstones, tracker, or runTracker (B3).
+	// pre-allocate F before mutating tombstones, tracker, or runTracker.
 	var preFin []preallocFinalize
 	if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
 		var preErr error
@@ -249,12 +249,12 @@ func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) {
 }
 
 func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
-	// Dedicated finalize pointers are immune to CancelPointer.
+	// dedicated finalize pointers are immune to CancelPointer.
 	if IsFinalizePointer(m.Pointer) {
 		return nil
 	}
 	ptrHash := m.Pointer.PointerHash()
-	// Pre-allocate all F chunks before mutating tombstones, queue, or runTracker (B3).
+	// pre-allocate all F chunks before mutating tombstones, queue, or runTracker.
 	var preFin []preallocFinalize
 	if specs := t.runs.PeekFinalizeOnCancelPointer(ptrHash); len(specs) > 0 {
 		var preErr error
@@ -370,7 +370,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 }
 
 func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
-	// Pre-allocate all F chunks before mutating tombstones, queue, or runTracker (B3).
+	// pre-allocate all F chunks before mutating tombstones, queue, or runTracker.
 	var preFin []preallocFinalize
 	if specs := t.runs.PeekFinalizeOnBulkCancel(m.GroupScope, m.StartMS, m.EndMS); len(specs) > 0 {
 		var preErr error
@@ -438,7 +438,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 		}
 	}
 
-	// 2. Visit each matching pointer locking ONE QueueStripe at a time (skip finalize pointers).
+	// 2. visit each matching pointer locking ONE QueueStripe at a time (skip finalize pointers).
 	for _, ptr := range ptrs {
 		if IsFinalizePointer(ptr) {
 			continue
@@ -547,7 +547,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 		t.emitEvents(events)
 	}
 
-	// 3. Defer O(1) cold block drops until persisted and under coldGateMu
+	// 3. defer O(1) cold block drops until persisted and under coldGateMu
 	//    (never drop finalize pointer blocks).  the drop runs outside apply
 	//    and only on some replicas, so it keeps every block with a job
 	//    enqueued after lsn.  those jobs are live and can be counted by the
@@ -572,7 +572,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 }
 
 func (t *Table) applyParkBucketLocked(m *Mutation) {
-	// Dedicated finalize pointers are immune to parking.
+	// dedicated finalize pointers are immune to parking.
 	if IsFinalizePointer(m.Pointer) {
 		return
 	}

@@ -193,7 +193,7 @@ func (a *Arena) FinalizeReservedBytes() int64 {
 
 // TryReserveFinalizeBytes atomically reserves delta bytes for a newly tracked
 // FinalizeOnEmpty run if allocBytes + finalizeReserved + delta <= maxBytes
-// (when maxBytes > 0). Returns false without mutating state if full.
+// (when maxBytes > 0).  returns false without mutating state if full.
 func (a *Arena) TryReserveFinalizeBytes(delta int64) bool {
 	if delta <= 0 {
 		return true
@@ -211,7 +211,7 @@ func (a *Arena) TryReserveFinalizeBytes(delta int64) bool {
 }
 
 // AddFinalizeReserved adjusts finalizeReserved by delta unconditionally (used
-// for Step 3 re-arm right after freeing F's chunk, or rollback on aborted apply).
+// for a re-arm right after freeing F's chunk, or rollback on aborted apply).
 func (a *Arena) AddFinalizeReserved(delta int64) {
 	if delta == 0 {
 		return
@@ -753,7 +753,7 @@ func (a *Arena) AllocPackedItemRespectingReserved(itemID, constraintKeys, payloa
 
 // AllocPackedFinalizeItem atomically consumes one pre-reserved finalize chunk
 // from finalizeReserved and packs a payload-free finalize job F into the arena.
-// Because its bytes were reserved on FinalizeOnEmpty opt-in (or Step 3 re-arm),
+// because its bytes were reserved on FinalizeOnEmpty opt-in (or on a re-arm),
 // this bypasses the normal maxBytes headroom check.
 func (a *Arena) AllocPackedFinalizeItem(itemID []byte) (ArenaHandle, uint32, error) {
 	total := packedItemHeaderLen + len(itemID)

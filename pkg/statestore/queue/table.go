@@ -78,13 +78,13 @@ type TableOptions struct {
 	// Observer receives synchronous DRAM Ready/Empty/Parked pointer transitions.
 	Observer ReadyObserver
 
-	OverlayBytes            int64
-	MaxHotDRAMBytes         int64
-	ArenaMaxBytes           int64
-	MaxKHot                 int
-	MinKHot                 int
-	L0SlotMaxBytes          int64
-	MaxParkTTLMS            int64
+	OverlayBytes              int64
+	MaxHotDRAMBytes           int64
+	ArenaMaxBytes             int64
+	MaxKHot                   int
+	MinKHot                   int
+	L0SlotMaxBytes            int64
+	MaxParkTTLMS              int64
 	DefaultProvisionalTTLMS   int64
 	DefaultLeaseTTLMS         int64
 	DefragAgeRewriteLSNWindow uint64
@@ -290,11 +290,11 @@ type Table struct {
 	ownsColdIdx bool
 	observer    ReadyObserver
 
-	overlayBudget    int64
-	maxHotDRAMBytes  int64
-	maxKHot          int
-	minKHot          int
-	maxParkTTLMS     int64
+	overlayBudget             int64
+	maxHotDRAMBytes           int64
+	maxKHot                   int
+	minKHot                   int
+	maxParkTTLMS              int64
 	defaultProvTTLMS          int64
 	defaultLeaseTTL           int64
 	defragAgeRewriteLSNWindow uint64
@@ -406,8 +406,8 @@ type Table struct {
 	// ScavengeDropLimit since this table opened.  it is not in the checkpoint.
 	scavengeDropped atomic.Int64
 
-	// finalizeRearms counts Step 3 occurrences (F acked while NormalJobs > 0,
-	// re-arming FinalizeOnEmpty for the next 0 transition).
+	// finalizeRearms counts re-arms (F acked while NormalJobs > 0, re-arming
+	// FinalizeOnEmpty for the next 0 transition).
 	finalizeRearms atomic.Uint64
 
 	// runTrackerFatals counts infrastructure failures in apply that left the
@@ -498,33 +498,33 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 
 	t := &Table{
-		vshard:           o.VShard,
-		log:              o.Log,
-		clock:            o.Clock,
-		cold:             o.Cold,
-		coldIdx:          coldIdx,
-		ownsColdIdx:      ownsColdIdx,
-		observer:         o.Observer,
-		overlayBudget:    o.OverlayBytes,
-		maxHotDRAMBytes:  o.MaxHotDRAMBytes,
-		maxKHot:          o.MaxKHot,
-		minKHot:          o.MinKHot,
-		maxParkTTLMS:     o.MaxParkTTLMS,
+		vshard:                    o.VShard,
+		log:                       o.Log,
+		clock:                     o.Clock,
+		cold:                      o.Cold,
+		coldIdx:                   coldIdx,
+		ownsColdIdx:               ownsColdIdx,
+		observer:                  o.Observer,
+		overlayBudget:             o.OverlayBytes,
+		maxHotDRAMBytes:           o.MaxHotDRAMBytes,
+		maxKHot:                   o.MaxKHot,
+		minKHot:                   o.MinKHot,
+		maxParkTTLMS:              o.MaxParkTTLMS,
 		defaultProvTTLMS:          o.DefaultProvisionalTTLMS,
 		defaultLeaseTTL:           o.DefaultLeaseTTLMS,
 		defragAgeRewriteLSNWindow: o.DefragAgeRewriteLSNWindow,
 		leaseTokenPrefix:          o.LeaseTokenPrefix,
-		arena:            NewArena(o.ArenaMaxBytes, o.PoisonOnFree),
-		l0:               newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
-		inProg:           newInProgStore(),
-		seenRing:         newSeenRing(),
-		runs:             newRunTracker(),
-		scopeCtrl:        newScopeControl(),
-		telemetry:        newTelemetryTracker(),
-		ptrReg:           newPointerRegistry(),
-		tracker:          tracker,
-		tombstones:       tombs,
-		inTransitCold:    make(map[ItemKey]inTransitColdItem),
+		arena:                     NewArena(o.ArenaMaxBytes, o.PoisonOnFree),
+		l0:                        newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
+		inProg:                    newInProgStore(),
+		seenRing:                  newSeenRing(),
+		runs:                      newRunTracker(),
+		scopeCtrl:                 newScopeControl(),
+		telemetry:                 newTelemetryTracker(),
+		ptrReg:                    newPointerRegistry(),
+		tracker:                   tracker,
+		tombstones:                tombs,
+		inTransitCold:             make(map[ItemKey]inTransitColdItem),
 	}
 	t.currentSpillEpoch.Store(1)
 	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
@@ -586,7 +586,7 @@ func (t *Table) ReservedFinalizeBytes() int64 {
 }
 
 // FinalizeRearmCount returns the number of times a finalize job F was acked
-// while NormalJobs > 0 (Section 3.4 Step 3), re-arming F for the next 0 transition.
+// while NormalJobs > 0, re-arming F for the next 0 transition.
 func (t *Table) FinalizeRearmCount() uint64 {
 	return t.finalizeRearms.Load()
 }

@@ -25,11 +25,11 @@ const (
 // AutoVoterReplaceDebug is a read-only snapshot of the coordinator's automatic
 // leader-driven dead-voter replacement and 2-voter quorum recovery state.
 type AutoVoterReplaceDebug struct {
-	Enabled             bool             `json:"enabled"`
-	VoterReplaceAfterMS int64            `json:"voter_replace_after_ms,omitempty"`
-	VoterDeadAfterMS    int64            `json:"voter_dead_after_ms,omitempty"`
-	LastVoterReplaceAt  int64            `json:"last_voter_replace_at,omitempty"`
-	LastVoterReplaceErr string           `json:"last_voter_replace_err,omitempty"`
+	Enabled             bool   `json:"enabled"`
+	VoterReplaceAfterMS int64  `json:"voter_replace_after_ms,omitempty"`
+	VoterDeadAfterMS    int64  `json:"voter_dead_after_ms,omitempty"`
+	LastVoterReplaceAt  int64  `json:"last_voter_replace_at,omitempty"`
+	LastVoterReplaceErr string `json:"last_voter_replace_err,omitempty"`
 	// TrackedDeadVoters maps each currently tracked dead voter ID to how long
 	// (in milliseconds) it has been continuously unresponsive.
 	TrackedDeadVoters   map[string]int64 `json:"tracked_dead_voters,omitempty"`

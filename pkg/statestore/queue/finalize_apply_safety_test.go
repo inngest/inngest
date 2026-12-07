@@ -82,7 +82,7 @@ func assertTrackerHealthy(t *testing.T, tbl *Table) {
 	}
 }
 
-// A follower whose arena is fuller than the leader's must still apply a lease
+// a follower whose arena is fuller than the leader's must still apply a lease
 // confirm that the leader admitted, track the run, and enqueue F later.
 func TestFinalizeApplySafety_FollowerConfirmIgnoresArenaLimit(t *testing.T) {
 	ctx := context.Background()
@@ -245,7 +245,7 @@ func finalizeJobCount(t *testing.T, tbl *Table, runID [16]byte) int {
 	return 1
 }
 
-// A finalize spec with no pre-allocated chunk must still enqueue F.
+// a finalize spec with no pre-allocated chunk must still enqueue F.
 func TestFinalizeApplySafety_SpecWithoutChunkStillEnqueuesF(t *testing.T) {
 	tbl, _, clk, _ := newFinalizeTestTable(t, false, 1<<20)
 	sc := makeFullScope(22, 1, 1, 902)
@@ -272,7 +272,7 @@ func TestFinalizeApplySafety_SpecWithoutChunkStillEnqueuesF(t *testing.T) {
 	assertTrackerHealthy(t, tbl)
 }
 
-// When F cannot get an arena chunk after the run is Finalizing, the shard
+// when F cannot get an arena chunk after the run is Finalizing, the shard
 // records a fatal error.  it never leaves a stuck run without a signal.
 func TestFinalizeApplySafety_SpecWithoutChunkAllocFailureIsFatal(t *testing.T) {
 	tbl, _, clk, _ := newFinalizeTestTable(t, false, 1<<20)
@@ -310,7 +310,7 @@ func TestFinalizeApplySafety_SpecWithoutChunkAllocFailureIsFatal(t *testing.T) {
 	}
 }
 
-// A requeue that drops a cancelled job decides the drop with the same
+// a requeue that drops a cancelled job decides the drop with the same
 // predicate that allocated F, so F is enqueued from its pre-allocated chunk.
 func TestFinalizeApplySafety_RequeueToCancelledPointerPreallocatesF(t *testing.T) {
 	ctx := context.Background()
@@ -344,7 +344,7 @@ func TestFinalizeApplySafety_RequeueToCancelledPointerPreallocatesF(t *testing.T
 	assertTrackerHealthy(t, tbl)
 }
 
-// A second F insert for a run that already has a live F is an anomaly that
+// a second F insert for a run that already has a live F is an anomaly that
 // every replica finds.  it is counted, the shard stays healthy, the extra
 // chunk is freed and the live F stays.
 func TestFinalizeApplySafety_DuplicateFinalizeInsertIsAnomaly(t *testing.T) {
@@ -400,7 +400,7 @@ func TestFinalizeApplySafety_DuplicateFinalizeInsertIsAnomaly(t *testing.T) {
 	}
 }
 
-// A GroupJobTracker failure in the F insert is a fatal tracker corruption.
+// a GroupJobTracker failure in the F insert is a fatal tracker corruption.
 // the insert changes no queue state and frees its chunk.
 func TestFinalizeApplySafety_FinalizeInsertTrackerFailureIsFatal(t *testing.T) {
 	tbl, _, clk, _ := newFinalizeTestTable(t, false, 1<<20)
@@ -442,7 +442,7 @@ func TestFinalizeApplySafety_FinalizeInsertTrackerFailureIsFatal(t *testing.T) {
 	}
 }
 
-// A job counted under one run and added to another is an anomaly that every
+// a job counted under one run and added to another is an anomaly that every
 // replica finds.  it is counted and the shard stays healthy.  a singleton-only
 // old run with no jobs left is freed.
 func TestFinalizeApplySafety_CrossRunAddIsAnomaly(t *testing.T) {
@@ -488,7 +488,7 @@ func TestFinalizeApplySafety_CrossRunAddIsAnomaly(t *testing.T) {
 	}
 }
 
-// Every combination of the four tracked-run flags survives the 0x13 encoder
+// every combination of the four tracked-run flags survives the 0x13 encoder
 // and decoder.  restore accepts exactly the combinations the tracker can
 // produce, and a reserved flag bit fails the decode.
 func TestFinalizeApplySafety_TrackedRunFlagsRoundTrip(t *testing.T) {

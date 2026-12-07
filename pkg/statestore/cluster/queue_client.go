@@ -2453,7 +2453,7 @@ func (c *Client) QueueReleaseSingleton(ctx context.Context, req stqueue.ReleaseS
 	return resp.PrevGroupID, resp.Released, nil
 }
 
-// QueueInspectRun reads the WAL-tracked run state for groupID. When scopeL4 is
+// QueueInspectRun reads the WAL-tracked run state for groupID.  when scopeL4 is
 // non-zero, it executes a single-shard O(1) read via QueueSlot(scopeL4); when
 // scopeL4 is zero, it fans out across all queue shards, short-circuiting on the
 // first shard where Tracked is true.  it returns stqueue.ErrRunNotTracked when

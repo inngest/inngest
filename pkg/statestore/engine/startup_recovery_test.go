@@ -711,4 +711,3 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 		}
 	})
 }
-

@@ -726,7 +726,7 @@ func (ts *tombstoneStore) IsSuperseded(itemKey ItemKey, effectiveMutLSN uint64) 
 }
 
 func (ts *tombstoneStore) isColdItemCanceledLocked(groupScope [16]byte, ptrHash coldqueue.PointerHash, groupID [16]byte, itemIDHash ItemKey, enqueueLSN uint64) bool {
-	// Queue-generated finalize jobs F are immune to all cancellation tombstones
+	// queue-generated finalize jobs F are immune to all cancellation tombstones
 	// (group, item, pointer, and bulk rules) even if F spills to cold.
 	if isFinalizeJob(0, PointerKey{}, groupID, itemIDHash) {
 		return false

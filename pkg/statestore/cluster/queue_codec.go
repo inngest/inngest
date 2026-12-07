@@ -38,8 +38,8 @@ const (
 	queueReadyPointersRespHeaderBytes = 2 + 1 + 4      // WireErrNone(2) + Truncated(1) + Count(4)
 	queueItemsByGroupRespHeaderBytes  = 2 + 16 + 1 + 4 // WireErrNone(2) + GroupID(16) + Truncated(1) + Count(4)
 
-	// Bit flags packed into the trailing enqueue flags byte on the wire.
-	// Bit 0 preserves backwards compatibility with the previous TrackSingleton bool byte.
+	// bit flags packed into the trailing enqueue flags byte on the wire.
+	// bit 0 preserves backwards compatibility with the previous TrackSingleton bool byte.
 	queueEnqueueFlagTrackSingleton  uint8 = 1 << 0
 	queueEnqueueFlagFinalizeOnEmpty uint8 = 1 << 1
 )

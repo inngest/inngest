@@ -312,16 +312,16 @@ type Controller struct {
 	coord Coordinator
 	cfg   ControllerConfig
 
-	mu                        sync.Mutex
-	slowPrimarySince          map[uint32]termTimer
-	initPrimarySince          map[uint32]termTimer
-	unhealthyPrimarySince     map[uint32]termTimer
-	wipedPrimaryLogAt         map[uint32]time.Duration
-	slowFollowerSince         map[shardNodeKey]slowFollowerTimer
-	shrinkHistory             map[string][]time.Duration
-	lastShrinkAt              map[shardNodeKey]time.Duration
-	nodeDeadSince             map[string]time.Duration
-	shardHealthySince         map[uint32]termTimer
+	mu                         sync.Mutex
+	slowPrimarySince           map[uint32]termTimer
+	initPrimarySince           map[uint32]termTimer
+	unhealthyPrimarySince      map[uint32]termTimer
+	wipedPrimaryLogAt          map[uint32]time.Duration
+	slowFollowerSince          map[shardNodeKey]slowFollowerTimer
+	shrinkHistory              map[string][]time.Duration
+	lastShrinkAt               map[shardNodeKey]time.Duration
+	nodeDeadSince              map[string]time.Duration
+	shardHealthySince          map[uint32]termTimer
 	replicaRebalanceTerm       uint64
 	activeReplicaMoves         map[uint32]replicaMovePlan
 	abortedReplicaMoveCooldown map[shardNodeKey]time.Duration
@@ -364,17 +364,17 @@ type Controller struct {
 // NewController constructs a Controller backed by coord and cfg.
 func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 	return &Controller{
-		coord:                 coord,
-		cfg:                   cfg.withDefaults(),
-		slowPrimarySince:      map[uint32]termTimer{},
-		initPrimarySince:      map[uint32]termTimer{},
-		unhealthyPrimarySince: map[uint32]termTimer{},
-		wipedPrimaryLogAt:     map[uint32]time.Duration{},
-		slowFollowerSince:     map[shardNodeKey]slowFollowerTimer{},
-		shrinkHistory:         map[string][]time.Duration{},
-		lastShrinkAt:          map[shardNodeKey]time.Duration{},
-		nodeDeadSince:            map[string]time.Duration{},
-		shardHealthySince:        map[uint32]termTimer{},
+		coord:                      coord,
+		cfg:                        cfg.withDefaults(),
+		slowPrimarySince:           map[uint32]termTimer{},
+		initPrimarySince:           map[uint32]termTimer{},
+		unhealthyPrimarySince:      map[uint32]termTimer{},
+		wipedPrimaryLogAt:          map[uint32]time.Duration{},
+		slowFollowerSince:          map[shardNodeKey]slowFollowerTimer{},
+		shrinkHistory:              map[string][]time.Duration{},
+		lastShrinkAt:               map[shardNodeKey]time.Duration{},
+		nodeDeadSince:              map[string]time.Duration{},
+		shardHealthySince:          map[uint32]termTimer{},
 		activeReplicaMoves:         map[uint32]replicaMovePlan{},
 		abortedReplicaMoveCooldown: map[shardNodeKey]time.Duration{},
 		replicaPoolHealthySince:    map[ShardKind]termTimer{},

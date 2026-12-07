@@ -596,9 +596,11 @@ func (s *syncCountingFS) Open(name string) (sys.File, error) {
 	return &syncCountingFile{File: f, fs: s}, nil
 }
 
-func (s *syncCountingFS) Remove(name string) error         { return s.inner.Remove(name) }
-func (s *syncCountingFS) Rename(oldName, newName string) error { return s.inner.Rename(oldName, newName) }
-func (s *syncCountingFS) List() ([]string, error)          { return s.inner.List() }
+func (s *syncCountingFS) Remove(name string) error { return s.inner.Remove(name) }
+func (s *syncCountingFS) Rename(oldName, newName string) error {
+	return s.inner.Rename(oldName, newName)
+}
+func (s *syncCountingFS) List() ([]string, error) { return s.inner.List() }
 func (s *syncCountingFS) SyncDir() error {
 	s.syncDirCalls.Add(1)
 	return s.inner.SyncDir()

@@ -67,9 +67,9 @@ func TestRealTCPPipelinedTemporaryGapAndOverlayFullRecovery(t *testing.T) {
 		follower.UpdateMembership(1, 1)
 
 		var (
-			delayedOnce    atomic.Bool
-			b2Entered      = make(chan struct{}, 1)
-			releaseB1      = make(chan struct{})
+			delayedOnce     atomic.Bool
+			b2Entered       = make(chan struct{}, 1)
+			releaseB1       = make(chan struct{})
 			catchupNotified atomic.Int32
 		)
 
@@ -514,12 +514,12 @@ func TestReplicatorSameLanePipeliningSeparation(t *testing.T) {
 	follower.UpdateMembership(1, 1)
 
 	var (
-		mu             sync.Mutex
-		inFlightCtrl   int
-		inFlightBulk   int
+		mu              sync.Mutex
+		inFlightCtrl    int
+		inFlightBulk    int
 		maxCtrlInFlight int
 		maxBulkInFlight int
-		mixedLanes     bool
+		mixedLanes      bool
 	)
 	mt.Register("node-2", func(_ context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		batch, err := DecodeReplBatch(payload)
@@ -1257,12 +1257,12 @@ func TestReplicatorMediumPayloadBulkCoalescingAndSmallLanePreservation(t *testin
 		b1Started := make(chan struct{}, 1)
 		b1Release := make(chan struct{})
 		var (
-			mu          sync.Mutex
-			callCount   int
-			bulkCalls   int
-			b2Recs      int
-			b2WasBulk   bool
-			seenCtrlB2  bool
+			mu         sync.Mutex
+			callCount  int
+			bulkCalls  int
+			b2Recs     int
+			b2WasBulk  bool
+			seenCtrlB2 bool
 		)
 		mt.SetDropHook(func(_, _ string, _ uint8, payload []byte, isBulk bool) error {
 			mu.Lock()

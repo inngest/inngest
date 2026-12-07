@@ -209,9 +209,9 @@ type Engine struct {
 }
 
 var (
-	_ kvstore.Engine                = (*Engine)(nil)
-	_ kvstore.ListMetaScanner       = (*Engine)(nil)
-	_ kvstore.ListSnapshotter       = (*Engine)(nil)
+	_ kvstore.Engine                  = (*Engine)(nil)
+	_ kvstore.ListMetaScanner         = (*Engine)(nil)
+	_ kvstore.ListSnapshotter         = (*Engine)(nil)
 	_ kvstore.ValueGetterWithMaxBytes = (*Engine)(nil)
 )
 

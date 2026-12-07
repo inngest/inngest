@@ -332,8 +332,8 @@ type preallocFinalize struct {
 
 // preallocFinalizeSpecs allocates arena chunks and ensures GroupJobTracker
 // capacity for every predicted FinalizeSpec BEFORE any queue or runTracker
-// state is mutated (B3). If any allocation fails, all already-allocated chunks
-// are freed and the error is returned with zero state modified.
+// state is mutated.  if any allocation fails, all already-allocated chunks are
+// freed and the error is returned with zero state modified.
 func (t *Table) preallocFinalizeSpecs(specs []FinalizeSpec) ([]preallocFinalize, error) {
 	if len(specs) == 0 {
 		return nil, nil
@@ -414,8 +414,8 @@ func (t *Table) recordRunTrackerAnomaly(kind uint8, groupID [16]byte, err error)
 // using chunks already allocated by preallocFinalizeSpecs.  a spec with no
 // chunk gets one from F's reservation with no arena limit check.  if that
 // allocation fails, the run keeps Finalizing set with no F, so the shard
-// records a fatal error.  the caller locks cmu and must not hold any
-// QueueStripe or QueueTracker lock.
+// records a fatal error.  the caller locks cmu and must not lock any
+// QueueStripe or QueueTracker.
 func (t *Table) commitPreallocFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec, pre []preallocFinalize) {
 	defer t.freePreallocFinalize(pre)
 	if len(specs) == 0 {
@@ -786,7 +786,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	// 4. All validations and allocations succeeded: commit Ack(P) + PriorityHints + Enqueue(S1..Sn).
 	// Defer pruning ackedPtr until after all successor items are inserted so
 	// same-pointer CommitLease preserves per-bucket telemetry (EWMA, sketches).
-	// If any successor keeps ackEntry's tracked run alive (using the exact same
+	// if any successor keeps ackEntry's tracked run alive (using the exact same
 	// predicate as ValidateCommitLease), or if ackEntry itself is F, defer
 	// runTracker removal until AFTER successors are recorded so NormalJobs never
 	// passes through 0 and singleton locks are never transiently dropped.
@@ -794,7 +794,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		t.runs.CommitLeaseKeepsRunAlive(ackMut.ItemIDHash, succs)
 	var preFin []preallocFinalize
 	if deferRunRemove && ackEntry.Flags&ItemFlagFinalize == 0 {
-		// Only pre-allocate defensively if every keeping-alive successor
+		// only pre-allocate defensively if every keeping-alive successor
 		// shares ackMut.ItemIDHash (so OnItemRemoved could still hit 0).
 		distinctKeeper := false
 		for i := range succs {

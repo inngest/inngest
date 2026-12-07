@@ -12,7 +12,7 @@ import (
 
 const (
 	// FinalizeBucketID is the dedicated Pointer.BucketID for queue-generated
-	// finalize jobs F. It is separate from step/edge buckets so step
+	// finalize jobs F.  it is separate from step/edge buckets so step
 	// constraints, throttle, CancelPointer, and PauseScope never block F.
 	FinalizeBucketID uint64 = 0xFFFFFFFFFFFFFFFF
 )
@@ -131,7 +131,7 @@ type RunTrackerSnapshotEntry struct {
 	Items                     []RunTrackerSnapshotItem
 }
 
-// Zero-GC-scan (100% scalar / noscan) slab slots. All indices are 1-based;
+// Zero-GC-scan (100% scalar / noscan) slab slots.  all indices are 1-based;
 // 0 is the nil sentinel.
 
 type scopeSlot struct {
@@ -182,11 +182,11 @@ type singletonLockSlot struct {
 }
 
 // runTracker maintains deterministic, WAL-replicated run membership for both
-// FinalizeOnEmpty runs and atomic singleton locks per queue shard. It is NEVER
+// FinalizeOnEmpty runs and atomic singleton locks per queue shard.  it is NEVER
 // modified by non-WAL cold tiering operations (spill, refill, TrimDeadHead,
 // TrimDeadWheel, Defrag, Scrub).
 //
-// Every slice element and map key/value is 100% scalar (noscan), so Go's GC
+// every slice element and map key/value is 100% scalar (noscan), so Go's GC
 // performs zero pointer scanning on the slabs or maps.
 //
 // runTracker.mu is a strict leaf RWMutex (never acquires any other lock).
@@ -422,7 +422,7 @@ func (r *runTracker) allocRunLocked(groupID [16]byte, scope ScopePath, finalizeO
 	run.FinalizeOnEmpty = finalizeOnEmpty
 	run.inUse = true
 
-	// Link at head of scopes[sIdx].HeadRun DLL.
+	// link at head of scopes[sIdx].HeadRun DLL.
 	sl := r.scopeAt(sIdx)
 	oldHead := sl.HeadRun
 	run.ScopePrev = 0
@@ -450,7 +450,7 @@ func (r *runTracker) freeRunLocked(rIdx uint32) {
 	sIdx := run.ScopeIdx
 	sl := r.scopeAt(sIdx)
 
-	// Unlink from scopes[sIdx].HeadRun DLL.
+	// unlink from scopes[sIdx].HeadRun DLL.
 	if run.ScopePrev != 0 {
 		r.runAt(run.ScopePrev).ScopeNext = run.ScopeNext
 	} else {
@@ -546,7 +546,7 @@ func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqu
 	it.RunIdx = rIdx
 	it.PtrIdx = pIdx
 
-	// Link at head of run.HeadItem DLL.
+	// link at head of run.HeadItem DLL.
 	run := r.runAt(rIdx)
 	oldRunHead := run.HeadItem
 	it.RunPrev = 0
@@ -557,7 +557,7 @@ func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqu
 	run.HeadItem = iIdx
 	run.NormalJobs++
 
-	// Link at head of ptr.HeadItem DLL.
+	// link at head of ptr.HeadItem DLL.
 	pl := r.ptrAt(pIdx)
 	oldPtrHead := pl.HeadItem
 	it.PtrPrev = 0
@@ -581,7 +581,7 @@ func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.Point
 		return
 	}
 	r.digest.sub(r.itemDigestLocked(iIdx))
-	// Unlink from old ptr DLL.
+	// unlink from old ptr DLL.
 	if it.PtrPrev != 0 {
 		r.itemAt(it.PtrPrev).PtrNext = it.PtrNext
 	} else {
@@ -595,7 +595,7 @@ func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.Point
 		r.freePtrLocked(oldPIdx)
 	}
 
-	// Link into new ptr DLL.
+	// link into new ptr DLL.
 	newPIdx := r.internPtrLocked(newPtrHash)
 	newPL := r.ptrAt(newPIdx)
 	oldHead := newPL.HeadItem
@@ -611,7 +611,7 @@ func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.Point
 }
 
 // unlinkItemFromBothLocked removes iIdx from its run DLL, its ptr DLL,
-// itemToIdx, and frees the itemNode slot. Returns the owning rIdx.
+// itemToIdx, and frees the itemNode slot.  returns the owning rIdx.
 func (r *runTracker) unlinkItemFromBothLocked(iIdx uint32, unlinkPtr bool) uint32 {
 	r.digest.sub(r.itemDigestLocked(iIdx))
 	it := r.itemAt(iIdx)
@@ -619,7 +619,7 @@ func (r *runTracker) unlinkItemFromBothLocked(iIdx uint32, unlinkPtr bool) uint3
 	pIdx := it.PtrIdx
 	itemHash := it.ItemHash
 
-	// Unlink from run DLL.
+	// unlink from run DLL.
 	run := r.runAt(rIdx)
 	if it.RunPrev != 0 {
 		r.itemAt(it.RunPrev).RunNext = it.RunNext
@@ -631,7 +631,7 @@ func (r *runTracker) unlinkItemFromBothLocked(iIdx uint32, unlinkPtr bool) uint3
 	}
 	run.NormalJobs--
 
-	// Unlink from ptr DLL when requested (OnCancelPointer frees the whole ptrSlot in bulk).
+	// unlink from ptr DLL when requested (OnCancelPointer frees the whole ptrSlot in bulk).
 	if unlinkPtr {
 		pl := r.ptrAt(pIdx)
 		if it.PtrPrev != 0 {
@@ -686,11 +686,11 @@ func (r *runTracker) clearRunItemsLocked(rIdx uint32) {
 	run.NormalJobs = 0
 }
 
-// onRunReachedZeroLocked executes Step 1 of Section 3.4 when NormalJobs == 0:
-//   - Releases singleton lock immediately (decoupled from F).
-//   - If FinalizeOnEmpty && !Finalizing: sets Finalizing = true, decrements
+// onRunReachedZeroLocked runs when NormalJobs reaches 0.
+//   - releases singleton lock immediately (decoupled from F).
+//   - if FinalizeOnEmpty && !Finalizing: sets Finalizing = true, decrements
 //     unfinalizedCount, and appends a FinalizeSpec to toFinalize.
-//   - If !FinalizeOnEmpty && !Finalizing: frees the trackedRun immediately.
+//   - if !FinalizeOnEmpty && !Finalizing: frees the trackedRun immediately.
 func (r *runTracker) onRunReachedZeroLocked(rIdx uint32, toFinalize *[]FinalizeSpec) {
 	run := r.runAt(rIdx)
 	if run.LockIdx != 0 {
@@ -869,10 +869,10 @@ func (r *runTracker) InspectRun(scopeL4, groupID [16]byte) InspectRunResp {
 	}
 }
 
-// CheckCanAcquire checks whether groupID can hold lk without mutating state.
-// Returns ErrInvalidArg if groupID is already tracked under a different Scope.L4,
-// or ErrSingletonExists if lk is held by a different groupID, or if groupID
-// already holds a different singleton lock key.
+// CheckCanAcquire checks whether groupID can take lk without mutating state.
+// returns ErrInvalidArg if groupID is already tracked under a different Scope.L4,
+// or ErrSingletonExists if a different groupID owns lk, or if groupID already
+// owns a different singleton lock key.
 func (r *runTracker) CheckCanAcquire(lk singletonLockKey, groupID [16]byte) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -954,7 +954,7 @@ func (r *runTracker) ValidateCommitLease(ackItem ItemKey, ackGroupID [16]byte, s
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	// Determine whether acking ackItem releases its owning run's singleton lock
+	// determine whether acking ackItem releases its owning run's singleton lock
 	// and/or frees its trackedRun before successors are enqueued.
 	ackReleasesLock := false
 	ackFreesRun := false
@@ -988,7 +988,7 @@ func (r *runTracker) ValidateCommitLease(ackItem ItemKey, ackGroupID [16]byte, s
 		}
 		gid := succs[i].GroupID
 
-		// Reject acquiring a singleton lock under a different Scope.L4 than an
+		// reject acquiring a singleton lock under a different Scope.L4 than an
 		// already-tracked run (unless acking ackItem frees that run first).
 		if rIdx, ok := r.runIdx[gid]; ok && !(ackFreesRun && gid == ackGroupID) {
 			if r.scopeAt(r.runAt(rIdx).ScopeIdx).Scope.L4 != lk.ScopeL4 {
@@ -1008,7 +1008,7 @@ func (r *runTracker) ValidateCommitLease(ackItem ItemKey, ackGroupID [16]byte, s
 			}
 		}
 
-		// Check effective current lock held by gid.
+		// check the effective current lock that gid owns.
 		if bLK, ok := batchRunToLock[gid]; ok {
 			if bLK.ScopeL4 != lk.ScopeL4 {
 				return ErrInvalidArg
@@ -1034,8 +1034,8 @@ func (r *runTracker) ValidateCommitLease(ackItem ItemKey, ackGroupID [16]byte, s
 }
 
 // OnConfirmFinalizeOnEmpty opts groupID into FinalizeOnEmpty tracking on
-// ConfirmLease of a flagged Start job. Idempotent if FinalizeOnEmpty is
-// already set. Returns newlyReserved == true iff this call transitioned
+// ConfirmLease of a flagged Start job.  idempotent if FinalizeOnEmpty is
+// already set.  returns newlyReserved == true iff this call transitioned
 // FinalizeOnEmpty from false to true (so caller reserves F's arena bytes).
 func (r *runTracker) OnConfirmFinalizeOnEmpty(
 	groupID [16]byte,
@@ -1059,7 +1059,7 @@ func (r *runTracker) OnConfirmFinalizeOnEmpty(
 			r.unfinalizedCount++
 			newlyReserved = true
 		}
-		// Fill full L1..L3 scope if previously partial.
+		// fill full L1..L3 scope if previously partial.
 		sl := r.scopeAt(run.ScopeIdx)
 		var zero [16]byte
 		if sl.Scope.L1 == zero && scope.L1 != zero {
@@ -1082,7 +1082,7 @@ func (r *runTracker) OnConfirmFinalizeOnEmpty(
 	return true
 }
 
-// OnEnqueue records a newly admitted live normal item. Caller MUST only invoke
+// OnEnqueue records a newly admitted live normal item.  Caller MUST only invoke
 // this AFTER duplicate, seenRing, tombstone, and CheckCanAcquire checks pass
 // AND the item is inserted into the queue, and NEVER for ItemFlagFinalize (F).
 func (r *runTracker) OnEnqueue(
@@ -1135,12 +1135,12 @@ func (r *runTracker) OnEnqueue(
 		return
 	}
 	run := r.runAt(rIdx)
-	// System jobs have a different Scope.L4 and NEVER count toward the run.
+	// system jobs have a different Scope.L4 and NEVER count toward the run.
 	if scope.L4 != r.scopeAt(run.ScopeIdx).Scope.L4 {
 		return
 	}
-	// For FinalizeOnEmpty runs, every non-F job under the run's L4 counts
-	// automatically without requiring TrackSingleton. For singleton-only runs,
+	// for FinalizeOnEmpty runs, every non-F job under the run's L4 counts
+	// automatically without requiring TrackSingleton.  for singleton-only runs,
 	// preserve the explicit HasSingletonKey / TrackSingleton opt-in.
 	if !run.FinalizeOnEmpty && !hasKey && !trackSingleton {
 		return
@@ -1152,7 +1152,7 @@ func (r *runTracker) OnEnqueue(
 	}
 }
 
-// OnItemMoved relinks a counted item into newPtrHash in O(1). Never changes
+// OnItemMoved relinks a counted item into newPtrHash in O(1).  never changes
 // NormalJobs or releases a lock.
 func (r *runTracker) OnItemMoved(itemHash ItemKey, newPtrHash coldqueue.PointerHash) {
 	r.mu.Lock()
@@ -1164,8 +1164,8 @@ func (r *runTracker) OnItemMoved(itemHash ItemKey, newPtrHash coldqueue.PointerH
 	r.relinkItemPtrLocked(iIdx, newPtrHash)
 }
 
-// OnItemRemoved idempotently removes itemHash from tracking and executes
-// Step 1 of Section 3.4 when NormalJobs reaches 0.
+// OnItemRemoved idempotently removes itemHash from tracking and runs
+// onRunReachedZeroLocked when NormalJobs reaches 0.
 func (r *runTracker) OnItemRemoved(itemHash ItemKey) (toFinalize []FinalizeSpec) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1183,7 +1183,7 @@ func (r *runTracker) OnItemRemoved(itemHash ItemKey) (toFinalize []FinalizeSpec)
 
 // PeekFinalizeOnItemRemoved returns the FinalizeSpec that OnItemRemoved(itemHash)
 // will emit without mutating tracker state, allowing callers to pre-allocate F's
-// arena chunk before modifying any queue state (B3).
+// arena chunk before modifying any queue state.
 func (r *runTracker) PeekFinalizeOnItemRemoved(itemHash ItemKey) (FinalizeSpec, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1202,7 +1202,7 @@ func (r *runTracker) PeekFinalizeOnItemRemoved(itemHash ItemKey) (FinalizeSpec, 
 }
 
 // PeekFinalizeOnCancelGroup returns the FinalizeSpec that OnCancelGroup(groupID)
-// will emit without mutating tracker state (B3).
+// will emit without mutating tracker state.
 func (r *runTracker) PeekFinalizeOnCancelGroup(groupID [16]byte) (FinalizeSpec, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1221,7 +1221,7 @@ func (r *runTracker) PeekFinalizeOnCancelGroup(groupID [16]byte) (FinalizeSpec, 
 }
 
 // PeekFinalizeOnCancelPointer returns the exact FinalizeSpecs that
-// OnCancelPointer(ptrHash) will emit without mutating tracker state (B3).
+// OnCancelPointer(ptrHash) will emit without mutating tracker state.
 func (r *runTracker) PeekFinalizeOnCancelPointer(ptrHash coldqueue.PointerHash) []FinalizeSpec {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1251,7 +1251,7 @@ func (r *runTracker) PeekFinalizeOnCancelPointer(ptrHash coldqueue.PointerHash) 
 }
 
 // PeekFinalizeOnBulkCancel returns the exact FinalizeSpecs that
-// OnBulkCancel(groupScope, startMS, endMS) will emit without mutating tracker state (B3).
+// OnBulkCancel(groupScope, startMS, endMS) will emit without mutating tracker state.
 func (r *runTracker) PeekFinalizeOnBulkCancel(groupScope [16]byte, startMS, endMS int64) []FinalizeSpec {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1274,14 +1274,14 @@ func (r *runTracker) PeekFinalizeOnBulkCancel(groupScope [16]byte, startMS, endM
 }
 
 // OnFinalizeAcked handles AckLease of the finalize job F:
-//   - Step 2 (NormalJobs == 0 && !SawEnqueueWhileFinalizing): untracks the run
+//   - untrack (NormalJobs == 0 && !SawEnqueueWhileFinalizing): untracks the run
 //     and returns rearmed = false, reEnqueue = nil.
-//   - B1 re-finalize (NormalJobs == 0 && SawEnqueueWhileFinalizing): a normal
+//   - re-finalize (NormalJobs == 0 && SawEnqueueWhileFinalizing): a normal
 //     job J was newly added while F_1 was live and already exited before
-//     AckLease(F_1) applied. Keeps Finalizing = true, clears the bit, and
+//     AckLease(F_1) applied.  keeps Finalizing = true, clears the bit, and
 //     returns reEnqueue != nil so the caller immediately re-enqueues F_2 by
 //     reusing F_1's arena handle directly (zero allocation, infallible).
-//   - Step 3 (NormalJobs > 0): clears Finalizing and SawEnqueueWhileFinalizing,
+//   - re-arm (NormalJobs > 0): clears Finalizing and SawEnqueueWhileFinalizing,
 //     increments unfinalizedCount, and returns rearmed = true so the caller
 //     increments FinalizeRearmCount and re-reserves F's arena bytes.
 func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue *FinalizeSpec) {
@@ -1335,7 +1335,7 @@ func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue 
 }
 
 // OnCancelGroup removes all tracked normal items of groupID in O(jobs in run)
-// and triggers Step 1 (leaving any live F untouched).
+// and runs onRunReachedZeroLocked (leaving any live F untouched).
 func (r *runTracker) OnCancelGroup(groupID [16]byte) (toFinalize []FinalizeSpec) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1350,7 +1350,7 @@ func (r *runTracker) OnCancelGroup(groupID [16]byte) (toFinalize []FinalizeSpec)
 }
 
 // OnCancelPointer removes all tracked normal items on ptrHash in O(k) and
-// triggers Step 1 for every run whose NormalJobs hits 0.
+// runs onRunReachedZeroLocked for every run whose NormalJobs hits 0.
 func (r *runTracker) OnCancelPointer(ptrHash coldqueue.PointerHash) (toFinalize []FinalizeSpec) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1374,7 +1374,7 @@ func (r *runTracker) OnCancelPointer(ptrHash coldqueue.PointerHash) (toFinalize 
 
 // OnBulkCancel walks scopes[groupScope].HeadRun in O(tracked runs of function),
 // removing all tracked normal items of runs whose GroupTimestampMS(GroupID)
-// lies in [startMS, endMS] inclusive, and triggers Step 1 for each.
+// lies in [startMS, endMS] inclusive, and runs onRunReachedZeroLocked for each.
 func (r *runTracker) OnBulkCancel(groupScope [16]byte, startMS, endMS int64) (toFinalize []FinalizeSpec) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1397,7 +1397,7 @@ func (r *runTracker) OnBulkCancel(groupScope [16]byte, startMS, endMS int64) (to
 	return toFinalize
 }
 
-// GetRunID returns the GroupID currently holding singleton lock lk, if any.
+// GetRunID returns the GroupID that currently owns singleton lock lk, if any.
 func (r *runTracker) GetRunID(lk singletonLockKey) ([16]byte, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1408,8 +1408,8 @@ func (r *runTracker) GetRunID(lk singletonLockKey) ([16]byte, bool) {
 	return r.runAt(r.lockAt(lIdx).RunIdx).GroupID, true
 }
 
-// ReleaseRunID atomically releases singleton lock lk if held (and if
-// expectedGroupID is zero or matches the current owner). If the run is not
+// ReleaseRunID atomically releases singleton lock lk if a run owns it (and if
+// expectedGroupID is zero or matches the current owner).  if the run is not
 // tracked for FinalizeOnEmpty/Finalizing, frees its trackedRun and items.
 func (r *runTracker) ReleaseRunID(lk singletonLockKey, expectedGroupID [16]byte) ([16]byte, bool) {
 	r.mu.Lock()
@@ -1443,7 +1443,7 @@ func (r *runTracker) Clear() {
 
 // Snapshot returns a deterministically sorted, lossless copy of all tracked
 // runs (FinalizeOnEmpty, Finalizing, and singleton locks) for 0x13 checkpoints.
-// Never mutates or filters state.
+// never mutates or filters state.
 func (r *runTracker) Snapshot() []RunTrackerSnapshotEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1684,7 +1684,7 @@ func (r *runTracker) VerifyInvariants() error {
 		return fmt.Errorf("runTracker lockActive=%d != len(lockIdx)=%d", r.lockActive, len(r.lockIdx))
 	}
 
-	// Verify scope slabs and per-scope run DLLs.
+	// verify scope slabs and per-scope run DLLs.
 	var totalScopeRuns uint32
 	for l4, sIdx := range r.scopeIdx {
 		if sIdx == 0 || int(sIdx) > len(r.scopes) {
@@ -1717,7 +1717,7 @@ func (r *runTracker) VerifyInvariants() error {
 		return fmt.Errorf("runTracker total scope runs=%d != runActive=%d", totalScopeRuns, r.runActive)
 	}
 
-	// Verify ptr slabs and per-pointer item DLLs.
+	// verify ptr slabs and per-pointer item DLLs.
 	var totalPtrItems uint32
 	for ph, pIdx := range r.ptrIdx {
 		if pIdx == 0 || int(pIdx) > len(r.ptrs) {
@@ -1753,7 +1753,7 @@ func (r *runTracker) VerifyInvariants() error {
 		return fmt.Errorf("runTracker total ptr items=%d != itemActive=%d", totalPtrItems, r.itemActive)
 	}
 
-	// Verify runs, per-run item DLLs, singleton locks, and unfinalizedCount.
+	// verify runs, per-run item DLLs, singleton locks, and unfinalizedCount.
 	var totalRunItems uint32
 	var wantUnfinalized uint32
 	var lockedRuns uint32
@@ -1849,7 +1849,7 @@ func (r *runTracker) VerifyInvariants() error {
 		return fmt.Errorf("runTracker digest=%x != recomputed %x", r.digest, wantDigest)
 	}
 
-	// Verify lockIdx bijection.
+	// verify lockIdx bijection.
 	for lk, lIdx := range r.lockIdx {
 		if lIdx == 0 || int(lIdx) > len(r.locks) {
 			return fmt.Errorf("runTracker invalid lockIdx %d", lIdx)
@@ -1863,7 +1863,7 @@ func (r *runTracker) VerifyInvariants() error {
 		}
 	}
 
-	// Verify free-list accounting across all 5 slabs.
+	// verify free-list accounting across all 5 slabs.
 	checkFree := func(name string, total int, active uint32, head uint32, nextFn func(uint32) uint32) error {
 		var freeCnt uint32
 		limit := uint32(total)

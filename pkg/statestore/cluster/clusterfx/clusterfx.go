@@ -211,13 +211,13 @@ type Config struct {
 
 	// Tuning options forwarded to the underlying node, controller, and Raft
 	// coordinator. Zero values use package defaults.
-	ReportInterval  time.Duration
-	AckTimeout      time.Duration
-	DrainTimeout    time.Duration
-	LeaseTTL        time.Duration
-	MaxDrift        time.Duration
-	StepInterval    time.Duration
-	MetricsInterval time.Duration
+	ReportInterval             time.Duration
+	AckTimeout                 time.Duration
+	DrainTimeout               time.Duration
+	LeaseTTL                   time.Duration
+	MaxDrift                   time.Duration
+	StepInterval               time.Duration
+	MetricsInterval            time.Duration
 	WALSegmentBytes            int64
 	WALDelay                   time.Duration
 	DisableLZ4WAL              bool
@@ -229,8 +229,8 @@ type Config struct {
 	ReplMaxInFlightBytes       int
 	ReplMaxBulkBatchBytes      int
 	EngineOpts                 []engine.Option
-	TuneRaft        func(*raft.Config)
-	SkipDrain       bool
+	TuneRaft                   func(*raft.Config)
+	SkipDrain                  bool
 
 	// Transport security configuration for the cluster RPC TCP transport and
 	// embedded HashiCorp Raft transport.
@@ -697,27 +697,27 @@ type Store struct {
 	advertiseAddr string
 	httpAddr      string
 
-	tr           *tcp.Transport
-	trCfg        tcp.Config
-	raftCoord    *raftcoord.RaftCoordinator
-	raftCoordPtr atomic.Pointer[raftcoord.RaftCoordinator]
-	coord        cluster.Coordinator
-	ctrl         *cluster.Controller
-	node         *cluster.Node
-	nodePtr      atomic.Pointer[cluster.Node]
-	healthSrv    *http.Server
-	healthDone   chan struct{}
-	runCtx       context.Context
-	runCancel    context.CancelFunc
-	bgWG         sync.WaitGroup
-	startOnce    sync.Once
-	stopOnce     sync.Once
-	started      chan struct{}
-	startedFlag  atomic.Bool
-	draining     atomic.Bool
-	closed       atomic.Bool
-	cut          chan struct{}
-	cutOnce      sync.Once
+	tr                         *tcp.Transport
+	trCfg                      tcp.Config
+	raftCoord                  *raftcoord.RaftCoordinator
+	raftCoordPtr               atomic.Pointer[raftcoord.RaftCoordinator]
+	coord                      cluster.Coordinator
+	ctrl                       *cluster.Controller
+	node                       *cluster.Node
+	nodePtr                    atomic.Pointer[cluster.Node]
+	healthSrv                  *http.Server
+	healthDone                 chan struct{}
+	runCtx                     context.Context
+	runCancel                  context.CancelFunc
+	bgWG                       sync.WaitGroup
+	startOnce                  sync.Once
+	stopOnce                   sync.Once
+	started                    chan struct{}
+	startedFlag                atomic.Bool
+	draining                   atomic.Bool
+	closed                     atomic.Bool
+	cut                        chan struct{}
+	cutOnce                    sync.Once
 	metricsMu                  sync.Mutex
 	lastQueueClaimWorkRejected uint64
 	lastQueueFinalizeRearms    map[uint32]queueRearmSample
@@ -1026,23 +1026,23 @@ func (s *Store) startLocked(ctx context.Context) error {
 		nodeRF = cfg.ReplicationFactor
 	}
 	nodeCfg := cluster.NodeConfig{
-		NodeID:          cfg.NodeID,
-		Addr:            advertiseAddr,
-		AZ:              cfg.AZ,
-		ShardKinds:      cfg.ShardKinds,
-		BootID:          cfg.BootID,
-		Voter:           isVoter,
-		RF:              nodeRF,
-		DataDir:         cfg.DataDir,
-		WALDir:          cfg.WALDir,
-		Clock:           cfg.Clock,
-		Coordinator:     s.coord,
-		Controller:      s.ctrl,
-		Transport:       tr,
-		WALSegmentBytes: cfg.WALSegmentBytes,
-		WALDelay:        cfg.WALDelay,
-		DisableLZ4WAL:   cfg.DisableLZ4WAL,
-		ReportInterval:  cfg.ReportInterval,
+		NodeID:                      cfg.NodeID,
+		Addr:                        advertiseAddr,
+		AZ:                          cfg.AZ,
+		ShardKinds:                  cfg.ShardKinds,
+		BootID:                      cfg.BootID,
+		Voter:                       isVoter,
+		RF:                          nodeRF,
+		DataDir:                     cfg.DataDir,
+		WALDir:                      cfg.WALDir,
+		Clock:                       cfg.Clock,
+		Coordinator:                 s.coord,
+		Controller:                  s.ctrl,
+		Transport:                   tr,
+		WALSegmentBytes:             cfg.WALSegmentBytes,
+		WALDelay:                    cfg.WALDelay,
+		DisableLZ4WAL:               cfg.DisableLZ4WAL,
+		ReportInterval:              cfg.ReportInterval,
 		KeyTTL:                      cfg.KeyTTL,
 		ClaimTTL:                    cfg.ClaimTTL,
 		RunMaxRuns:                  cfg.RunMaxRuns,

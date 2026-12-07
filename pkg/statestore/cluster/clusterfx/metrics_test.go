@@ -139,15 +139,15 @@ func scrapeMetrics(t *testing.T, addr string) map[string]*dto.MetricFamily {
 func TestMetricsConfig(t *testing.T) {
 	base := func() Config {
 		return Config{
-			NodeID:     "metrics-cfg",
-			BindAddr:   "127.0.0.1:9001",
-			RaftAddr:   "127.0.0.1:9002",
+			NodeID:         "metrics-cfg",
+			BindAddr:       "127.0.0.1:9001",
+			RaftAddr:       "127.0.0.1:9002",
 			DataDir:        t.TempDir(),
 			ShardCount:     1,
 			IdemShardCount: 1,
 			KeyTTL:         24 * time.Hour,
-			ClaimTTL:   24 * time.Hour,
-			EngineOpts: testEngineOpts(),
+			ClaimTTL:       24 * time.Hour,
+			EngineOpts:     testEngineOpts(),
 		}
 	}
 

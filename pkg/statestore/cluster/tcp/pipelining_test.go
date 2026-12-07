@@ -915,4 +915,3 @@ func TestWatchTableLongPollDoesNotStarveCoordinatorRPCs(t *testing.T) {
 		t.Fatalf("watch handler failed: %v", err)
 	}
 }
-

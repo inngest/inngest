@@ -331,8 +331,8 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		BucketID:  11,
 	}
 
-	// Execute Enqueue -> ClaimWork -> ConfirmLease -> AckLease across the bootstrapped cluster
-	// with FinalizeOnEmpty, plus a Step 3 rearm (late job while F is live -> Ack F -> rearm).
+	// execute Enqueue -> ClaimWork -> ConfirmLease -> AckLease across the bootstrapped cluster
+	// with FinalizeOnEmpty, plus a re-arm (late job while F is live -> Ack F -> re-arm).
 	enqResp, err := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
 		Pointer:         ptr,
 		ItemID:          []byte("clusterfx-queue-item-1"),
@@ -369,7 +369,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, confExp, claimed.LeaseExpiresAtMS)
 
-	// Confirming a FinalizeOnEmpty Start must reserve F's arena bytes and be visible via QueueInspectRun.
+	// confirming a FinalizeOnEmpty Start must reserve F's arena bytes and be visible via QueueInspectRun.
 	insp, err := client.QueueInspectRun(ctx, groupScope, groupID)
 	require.NoError(t, err)
 	require.True(t, insp.Tracked)
@@ -422,7 +422,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	}
 	rearmsBefore, _ := gaugeValue(t, "inngest_statestore_queue_finalize_rearms_total", nil)
 
-	// Ack Start -> triggers F atomically.
+	// ack Start -> triggers F atomically.
 	err = client.QueueAckLease(ctx, stqueue.AckLeaseReq{
 		ItemIDHash: claimed.ItemIDHash,
 		LeaseToken: claimed.LeaseToken,
@@ -430,7 +430,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Enqueue a late job while F is live, then claim+ack F to trigger Step 3 rearm.
+	// enqueue a late job while F is live, then claim+ack F to trigger a re-arm.
 	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
 		Pointer: ptr,
 		ItemID:  []byte("clusterfx-queue-item-late"),
@@ -473,7 +473,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	require.True(t, ok, "expected finalize_rearms_total metric to be emitted")
 	require.Equal(t, int64(1), rearmsVal-rearmsBefore, "finalize_rearms_total must count one rearm once across 3 replicas")
 
-	// Cancel remaining late job and ack second F to reach clean quiescence.
+	// cancel remaining late job and ack second F to reach clean quiescence.
 	require.NoError(t, client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
 		GroupID:    groupID,
 		GroupScope: groupScope,

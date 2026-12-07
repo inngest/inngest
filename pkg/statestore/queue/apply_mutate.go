@@ -53,7 +53,7 @@ func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *apply
 
 func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
 	if m.MutateDelete {
-		// Pre-allocate F before mutating queue or runTracker state (B3).
+		// pre-allocate F before mutating queue or runTracker state.
 		var preFin []preallocFinalize
 		if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
 			var preErr error
@@ -73,7 +73,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			if curTracked {
 				ptr, hasPtr := t.ptrReg.Lookup(curRef.PointerHash)
 				if isFinalizeJob(0, ptr, curGID, m.ItemIDHash) {
-					// Finalize jobs F are immune to MutateItemByID(Delete).
+					// finalize jobs F are immune to MutateItemByID(Delete).
 					t.trackerMu.Unlock()
 					if out != nil {
 						out.err = ErrNotFound

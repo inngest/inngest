@@ -565,8 +565,8 @@ func (s *clockAdvancingStore) ApplyReplicatedWithCommit(recs []wal.Record, leade
 	return nil
 }
 
-func (s *clockAdvancingStore) FlushPendingReplicated() error                      { return nil }
-func (s *clockAdvancingStore) TruncateUnappliedSuffix(_, _, _ uint64) error       { return nil }
+func (s *clockAdvancingStore) FlushPendingReplicated() error                { return nil }
+func (s *clockAdvancingStore) TruncateUnappliedSuffix(_, _, _ uint64) error { return nil }
 func (s *clockAdvancingStore) WALState() (uint64, uint64, uint64, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

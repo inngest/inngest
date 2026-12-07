@@ -24,22 +24,22 @@ type Handler func(ctx context.Context, msgID uint8, payload []byte) (respMsgID u
 
 // Config configures a Transport instance. Zero values use safe defaults.
 type Config struct {
-	ControlStreamsPerNode     int
-	BulkStreamsPerNode        int
-	DialTimeout               time.Duration
-	ReadTimeout               time.Duration
-	WriteTimeout              time.Duration
-	MaxSmallFrameBytes        int
-	MaxBulkFrameBytes         int
-	BulkChunkThreshold        int
-	BulkChunkSize             int
-	TLSConfig                 *tls.Config
-	ServerTLSConfig           *tls.Config
-	ClientTLSConfig           *tls.Config
-	AuthToken                 string
-	AcceptedAuthTokens        []string
-	LoopbackOnly              bool
-	Logger                    logger.Logger
+	ControlStreamsPerNode      int
+	BulkStreamsPerNode         int
+	DialTimeout                time.Duration
+	ReadTimeout                time.Duration
+	WriteTimeout               time.Duration
+	MaxSmallFrameBytes         int
+	MaxBulkFrameBytes          int
+	BulkChunkThreshold         int
+	BulkChunkSize              int
+	TLSConfig                  *tls.Config
+	ServerTLSConfig            *tls.Config
+	ClientTLSConfig            *tls.Config
+	AuthToken                  string
+	AcceptedAuthTokens         []string
+	LoopbackOnly               bool
+	Logger                     logger.Logger
 	MaxConcurrentHandlers      int
 	MaxConcurrentReplHandlers  int
 	MaxConcurrentCoordHandlers int

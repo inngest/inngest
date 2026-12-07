@@ -28,7 +28,7 @@ func TestMaintenanceErrorAndEngineStats(t *testing.T) {
 		WithMaxRuns(64),
 		WithNumSprigs(4),
 		WithFlushAge(time.Second),
-		WithKeyTTL(24 * time.Hour),
+		WithKeyTTL(24*time.Hour),
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 		WithMaintenanceErrorHandler(func(err error) {
 			mu.Lock()

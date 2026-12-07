@@ -157,4 +157,3 @@ func TestReplayedUncommittedColdDeleteLeavesColdStore(t *testing.T) {
 		}
 	}
 }
-

@@ -145,7 +145,7 @@ func refillAll(t *testing.T, tbl *Table, ptr PointerKey) {
 	}
 }
 
-// A successor of a bulk-cancelled run that is enqueued after the rule is a
+// a successor of a bulk-cancelled run that is enqueued after the rule is a
 // live, counted job.  a replica that spills it and then runs the deferred
 // bulk drop must keep it, so both replicas keep the same jobs and trackers.
 func TestFinalizeStructural_BulkCancelSuccessorSurvivesDeferredDrop(t *testing.T) {
@@ -261,7 +261,7 @@ func claimOne(t *testing.T, tbl *Table, ptr PointerKey, provisional bool) Claime
 	return cl.Items[0]
 }
 
-// A customer ItemID of the finalize form is rejected at Enqueue and at
+// a customer ItemID of the finalize form is rejected at Enqueue and at
 // CommitLease, for the run's own GroupID and for any other GroupID.  apply
 // rejects it too, so a record that has one changes nothing.
 func TestFinalizeStructural_FinalizeFormItemIDRejectedAtEveryEntry(t *testing.T) {
@@ -326,7 +326,7 @@ func TestFinalizeStructural_FinalizeFormItemIDRejectedAtEveryEntry(t *testing.T)
 	assertTrackerHealthy(t, tbl)
 }
 
-// A MutateItemByID delete whose job moves from the cold index to a refill
+// a MutateItemByID delete whose job moves from the cold index to a refill
 // between its lookups must still delete the job and remove it from the run
 // tracker.  the follower, which keeps the job hot, must end with the same
 // jobs and the same tracker.
@@ -431,7 +431,7 @@ func TestFinalizeStructural_MutateDeleteRefillRaceKeepsReplicasEqual(t *testing.
 	assertTrackerHealthy(t, follower.tbl)
 }
 
-// A counted job that no tier has on this replica is still removed from the
+// a counted job that no tier has on this replica is still removed from the
 // run tracker by a MutateItemByID delete, and the run gets F.
 func TestFinalizeStructural_MutateDeleteRemovesCountedJobMissingFromTiers(t *testing.T) {
 	ctx := context.Background()
@@ -596,7 +596,7 @@ func TestFinalizeStructural_FinalizeOnEmptyOnlyOnFirstEnqueue(t *testing.T) {
 	assertTrackerHealthy(t, tbl)
 }
 
-// A claim that is not provisional confirms the lease at once.  apply tracks
+// a claim that is not provisional confirms the lease at once.  apply tracks
 // the run there, on the leader and on the follower, and a later ConfirmLease
 // changes nothing.
 func TestFinalizeStructural_NonProvisionalClaimTracksRun(t *testing.T) {
@@ -686,7 +686,7 @@ func TestFinalizeStructural_NonProvisionalClaimTracksRun(t *testing.T) {
 	assertTrackerHealthy(t, leader)
 }
 
-// Finalize jobs F never spill, from the head window or from L0, even under
+// finalize jobs F never spill, from the head window or from L0, even under
 // arena pressure, so F stays claimable from the arena.
 func TestFinalizeStructural_FinalizeJobsNeverSpill(t *testing.T) {
 	ctx := context.Background()
@@ -761,7 +761,7 @@ func TestFinalizeStructural_FinalizeJobsNeverSpill(t *testing.T) {
 	assertTrackerHealthy(t, tbl)
 }
 
-// An error that apply returns after the record is in the WAL matches only
+// an error that apply returns after the record is in the WAL matches only
 // ErrMutationOutcomeUnknown.  a deterministic logical reject is unchanged.
 func TestFinalizeStructural_PostCommitErrorIsOutcomeUnknownOnly(t *testing.T) {
 	tbl, _, _, _ := newFinalizeTestTable(t, false, 1<<20)
@@ -805,8 +805,8 @@ func TestFinalizeStructural_PostCommitErrorIsOutcomeUnknownOnly(t *testing.T) {
 }
 
 // CancelItem apply decides F immunity with no cold index read, so a follower
-// that holds the job in cold installs the same tombstones as a leader that
-// holds it hot.
+// that has the job in cold installs the same tombstones as a leader that has
+// it hot.
 func TestFinalizeStructural_CancelItemNoColdIndexReadInApply(t *testing.T) {
 	ctx := context.Background()
 	leader, follower, clk, replicate := newStructuralReplicaPair(t, 8<<20)
@@ -894,7 +894,7 @@ func TestFinalizeStructural_CancelItemNoColdIndexReadInApply(t *testing.T) {
 	assertTrackerHealthy(t, follower.tbl)
 }
 
-// The replay flush threshold counts only arena bytes a spill can free.  the F
+// the replay flush threshold counts only arena bytes a spill can free.  the F
 // reservation is not allocated, so it never counts.
 func TestFinalizeStructural_ReplayFlushThresholdExcludesFinalizeReservation(t *testing.T) {
 	tbl, _, clk, _ := newFinalizeTestTable(t, true, 1<<20)
@@ -921,7 +921,7 @@ func TestFinalizeStructural_ReplayFlushThresholdExcludesFinalizeReservation(t *t
 	assertTrackerHealthy(t, tbl)
 }
 
-// A Requeue that moves a counted job to a pointer with another L4 is rejected
+// a Requeue that moves a counted job to a pointer with another L4 is rejected
 // at staging, and apply keeps the job on its pointer if a record has the move.
 // a job that no tracked run counts can still move.
 func TestFinalizeStructural_RequeueAcrossL4RejectedForCountedJob(t *testing.T) {

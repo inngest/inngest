@@ -80,7 +80,7 @@ type EnqueueReq struct {
 	// TrackSingleton marks non-system items so follow-up steps of a
 	// lock-holding GroupID are tracked until all live items complete/cancel.
 	TrackSingleton bool
-	// FinalizeOnEmpty marks a Start job. When the lease of this job is
+	// FinalizeOnEmpty marks a Start job.  when the lease of this job is
 	// confirmed, the queue tracks its run and atomically enqueues a finalize
 	// job F when the run has no normal jobs left.
 	FinalizeOnEmpty bool

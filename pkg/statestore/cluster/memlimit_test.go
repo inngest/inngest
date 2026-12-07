@@ -111,7 +111,7 @@ func TestMemLimitEffectiveClampingAndAutoBudget(t *testing.T) {
 	require.Equal(t, MinAutoRunIndexBudgetBytes, autoRunIndexBudgetForMemory(0))
 	require.Equal(t, MinAutoRunIndexBudgetBytes, autoRunIndexBudgetForMemory(-1))
 	require.Equal(t, MinAutoRunIndexBudgetBytes, autoRunIndexBudgetForMemory(100<<20)) // 40 MiB < 64 MiB floor
-	require.Equal(t, int64(4*(1<<30)), autoRunIndexBudgetForMemory(10<<30))           // 40% of 10 GiB = 4 GiB
+	require.Equal(t, int64(4*(1<<30)), autoRunIndexBudgetForMemory(10<<30))            // 40% of 10 GiB = 4 GiB
 	require.Greater(t, autoRunIndexBudgetForMemory(math.MaxInt64), int64(0))
 
 	// Live platform check on macOS/Linux.
@@ -142,7 +142,7 @@ func TestDetectCgroupMemoryFromFS(t *testing.T) {
 
 		writeFile(t, procCgroup, "0::/kubepods.slice/kubepods-burstable.slice/pod123.slice/container.scope\n")
 		writeFile(t, filepath.Join(cgRoot, "memory.max"), "max\n")
-		writeFile(t, filepath.Join(cgRoot, "kubepods.slice/memory.max"), "32212254720\n")                      // 30 GiB
+		writeFile(t, filepath.Join(cgRoot, "kubepods.slice/memory.max"), "32212254720\n")                         // 30 GiB
 		writeFile(t, filepath.Join(cgRoot, "kubepods.slice/kubepods-burstable.slice/memory.max"), "8589934592\n") // 8 GiB
 		writeFile(t, filepath.Join(cgRoot, "kubepods.slice/kubepods-burstable.slice/pod123.slice/memory.max"), "max\n")
 		writeFile(t, filepath.Join(cgRoot, "kubepods.slice/kubepods-burstable.slice/pod123.slice/container.scope/memory.max"), "max\n")
@@ -157,7 +157,7 @@ func TestDetectCgroupMemoryFromFS(t *testing.T) {
 		cgRoot := filepath.Join(root, "cgroup")
 
 		writeFile(t, procCgroup, "0::/system.slice/app.service\n")
-		writeFile(t, filepath.Join(cgRoot, "system.slice/memory.max"), "16106127360\n")             // 15 GiB
+		writeFile(t, filepath.Join(cgRoot, "system.slice/memory.max"), "16106127360\n")            // 15 GiB
 		writeFile(t, filepath.Join(cgRoot, "system.slice/app.service/memory.max"), "2147483648\n") // 2 GiB
 
 		got := detectCgroupMemoryFromFS(procCgroup, cgRoot, hostRAM)

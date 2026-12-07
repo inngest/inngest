@@ -50,14 +50,14 @@ type InspectSnapshot struct {
 type Shard struct {
 	queue.ShadowNoop
 
-	opts    options
-	qopts   *queue.QueueOptions
-	clock   sys.Clock
-	client  QueueClient
-	local   *LocalBackend // non-nil for NewEmbedded
-	kv      KVBackend
-	ownsKV  bool
-	ownsCli bool
+	opts     options
+	qopts    *queue.QueueOptions
+	clock    sys.Clock
+	client   QueueClient
+	local    *LocalBackend // non-nil for NewEmbedded
+	kv       KVBackend
+	ownsKV   bool
+	ownsCli  bool
 	ownerID  [16]byte
 	claimSeq atomic.Uint64
 
@@ -315,7 +315,7 @@ func (s *Shard) bucketInfoForItem(ctx context.Context, item queue.QueueItem) (pt
 			}
 		}
 	}
-	// Pin queue-generated finalize jobs to FinalizeBucketID even when a custom
+	// pin queue-generated finalize jobs to FinalizeBucketID even when a custom
 	// bucketFn is installed so F can never be routed into a normal bucket.
 	if item.Data.Kind == queue.KindFinalize {
 		bk.BucketID = stqueue.FinalizeBucketID
@@ -988,7 +988,7 @@ func (s *Shard) RequeueByJobID(ctx context.Context, jobID string, at time.Time) 
 			UnleasedOnly: true,
 		})
 		if errors.Is(err, stqueue.ErrNotFound) && jobID != hashed {
-			// Also accept an already-hashed / passthrough stored job ID.
+			// also accept an already-hashed / passthrough stored job ID.
 			err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
 				ItemIDHash:   ItemIDHash(jobID),
 				HasAtMS:      true,
@@ -1389,7 +1389,7 @@ func itemMatchesPartition(ctx context.Context, qi queue.QueueItem, scope queue.S
 // Readers & InsightsOperations
 // -----------------------------------------------------------------------------
 
-// InspectTrackedRun implements queue.QueueRunInspector. It returns the exact
+// InspectTrackedRun implements queue.QueueRunInspector.  it returns the exact
 // WAL-tracked finalization state for runID, routing to a single queue shard
 // when scope yields a deterministic L4 and fanning out safely otherwise.
 func (s *Shard) InspectTrackedRun(ctx context.Context, scope queue.Scope, runID ulid.ULID) (queue.RunFinalizationStatus, error) {

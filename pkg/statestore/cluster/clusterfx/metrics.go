@@ -23,6 +23,7 @@ type queueRearmSample struct {
 	primary bool
 	term    uint64
 }
+
 // setupMeter configures the global meter provider for Config.Metrics. It
 // returns nil when metrics are disabled. For MetricsPrometheus, the Prometheus
 // exporter registers with the default registry and should only be initialized

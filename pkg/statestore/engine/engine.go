@@ -77,28 +77,28 @@ type engineConfig struct {
 	preFault            bool
 
 	// Cold tier and LZ4 segmented WAL options.
-	shardID             uint32
-	dataDir             string
-	walDir              string
+	shardID                 uint32
+	dataDir                 string
+	walDir                  string
 	coldFS                  sys.FileStore
 	coldOpts                []cold.Option
 	defragMaxBytesPerSec    int64
 	defragMaxBytesPerSecSet bool
 	walFS                   sys.FileStore
-	walOpts             []wal.Option
-	keyTTL              time.Duration
-	walDelay            time.Duration
-	walDelaySet         bool
-	walStripes          int
-	walStripesSet       bool
-	lz4WAL              bool
-	lz4WALSet           bool
-	flushAgeSec         uint32
-	highWaterMark       float64
-	walCheckpointBudget int64
-	maintInterval       time.Duration
-	maintErrHandler     func(error)
-	keepReplayBytes     int64
+	walOpts                 []wal.Option
+	keyTTL                  time.Duration
+	walDelay                time.Duration
+	walDelaySet             bool
+	walStripes              int
+	walStripesSet           bool
+	lz4WAL                  bool
+	lz4WALSet               bool
+	flushAgeSec             uint32
+	highWaterMark           float64
+	walCheckpointBudget     int64
+	maintInterval           time.Duration
+	maintErrHandler         func(error)
+	keepReplayBytes         int64
 
 	// Replication, shared per-node WAL, and commit-visibility hooks.
 	walCoord           *wal.NodeWALCoordinator

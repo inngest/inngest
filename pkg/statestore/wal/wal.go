@@ -73,9 +73,9 @@ type walConfig struct {
 
 func defaultConfig() walConfig {
 	return walConfig{
-		clock:         nil, // resolved to sys.NewRealClock() in Open
-		segmentBytes:  DefaultSegmentBytes,
-		maxBatchBytes: DefaultMaxBatchBytes,
+		clock:            nil, // resolved to sys.NewRealClock() in Open
+		segmentBytes:     DefaultSegmentBytes,
+		maxBatchBytes:    DefaultMaxBatchBytes,
 		lz4Enabled:       true,
 		lz4MaxBatchBytes: DefaultLZ4MaxBatchBytes,
 		walDelay:         0,
@@ -429,13 +429,13 @@ type WAL struct {
 	active    *segmentMeta
 	nextSegID uint64
 
-	durableLSN        uint64
-	durableLSNAtomic  atomic.Uint64
-	stagedLSN         uint64
-	durableSeq        uint64
-	durableSeqAtomic  atomic.Uint64
-	stagedSeq         uint64
-	oldestRetainedLSN uint64
+	durableLSN         uint64
+	durableLSNAtomic   atomic.Uint64
+	stagedLSN          uint64
+	durableSeq         uint64
+	durableSeqAtomic   atomic.Uint64
+	stagedSeq          uint64
+	oldestRetainedLSN  uint64
 	durableShards      map[uint32]ShardState
 	stagedShards       map[uint32]ShardState
 	shardResetPos      map[uint32]shardResetLoc

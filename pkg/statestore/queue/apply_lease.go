@@ -463,9 +463,9 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		}
 	}
 
-	// Pre-allocate F's arena chunk BEFORE mutating any queue or runTracker
-	// state (B3). For F_1 acks, B1 F_2 reuses F_1's existing ArenaHandle
-	// directly with zero allocation.
+	// pre-allocate F's arena chunk BEFORE mutating any queue or runTracker
+	// state.  when F_1 is acked, the next F (F_2) reuses F_1's existing
+	// ArenaHandle directly with zero allocation.
 	var preFin []preallocFinalize
 	if !isFinalize && !deferRunRemove {
 		if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
@@ -504,8 +504,8 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 	if isFinalize {
 		if deferRunRemove {
 			// CommitLease on F: keep F_1's arena handle alive until
-			// OnFinalizeAcked runs after successors are committed so B1 F_2
-			// can reuse it directly without allocation.
+			// OnFinalizeAcked runs after successors are committed so the next F
+			// (F_2) can reuse it directly without allocation.
 			keptHandle = removed.ArenaHandle
 			keptEncLen = removed.EncodedLen
 		} else {
@@ -532,8 +532,8 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 
 	// Record post-ack idempotency atomically while QueueStripe is locked so there
 	// is zero window between lease removal and seenRing visibility.
-	// Finalize jobs F are NEVER added to seenRing (plan 3.4) so a Step-3 second
-	// F with the same FinalizeID is never rejected as an idempotent duplicate.
+	// finalize jobs F are NEVER added to seenRing.  after a re-arm, the next F
+	// with the same FinalizeID is never rejected as an idempotent duplicate.
 	if !isFinalize {
 		if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
 			t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
@@ -725,8 +725,8 @@ func (t *Table) reinsertFromInProgLocked(
 	provisionalExpiry bool,
 	confirmedScavenge bool,
 ) (requeued bool, droppedCanceled bool, err error) {
-	// Pre-ensure tracker capacity and pre-allocate F if this in-flight item is
-	// canceled and dropping it will reach NormalJobs == 0 (B3).
+	// pre-ensure tracker capacity and pre-allocate F if this in-flight item is
+	// canceled and dropping it will reach NormalJobs == 0.
 	t.trackerMu.Lock()
 	growErr := t.tracker.EnsureCapacity(1)
 	t.trackerMu.Unlock()
@@ -769,7 +769,7 @@ func (t *Table) reinsertFromInProgLocked(
 
 	// Guard: if the item (or its target NewPointer when moving pointers) was
 	// canceled while in-flight, NEVER re-enqueue or resurrect it!
-	// Finalize jobs F are immune to all cancellations.
+	// finalize jobs F are immune to all cancellations.
 	if t.inFlightCanceledLocked(removed, oldPtr, movePtr, newPtr) {
 		t.trackerMu.Lock()
 		t.tracker.RemoveItem(removed.ItemIDHash)

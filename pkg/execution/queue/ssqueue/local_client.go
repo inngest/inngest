@@ -598,4 +598,3 @@ func (b *LocalBackend) Close() error {
 	}
 	return firstErr
 }
-

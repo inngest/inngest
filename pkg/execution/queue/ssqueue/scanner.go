@@ -426,7 +426,7 @@ func (s *Shard) processClaimedBatch(
 		// UnpauseScope resumes immediately; fail closed on RPC error). In
 		// cluster mode, ClaimBatch apply on the primary already enforces scope
 		// pauses (D11), avoiding 4 extra client-side IsScopePaused RPCs per item.
-		// Finalize pointers are immune to scope pause (Section 3.5).
+		// finalize pointers are immune to scope pause.
 		if !isCluster && !stqueue.IsFinalizePointer(ptr) {
 			paused, pauseErr := s.isPointerScopePaused(ctx, ptr)
 			if pauseErr != nil {
@@ -443,7 +443,7 @@ func (s *Shard) processClaimedBatch(
 		}
 
 		// 2b. Check external PartitionPausedGetter (from queueProcessor or shard options).
-		// Finalize jobs are immune so paused functions still release manual semaphores.
+		// finalize jobs are immune so paused functions still release manual semaphores.
 		if !isFinalize && s.isItemPaused(ctx, qi, qopts) {
 			unclaimRemaining(idx, now.Add(queue.PartitionPausedRequeueExtension).UnixMilli())
 			return
@@ -451,7 +451,7 @@ func (s *Shard) processClaimedBatch(
 
 		// 3. Check migration lock (cached per FunctionID within this batch).
 		// Fail closed on KV errors rather than dispatching a potentially
-		// migration-locked job. Finalize jobs are immune so finishing runs still
+		// migration-locked job.  finalize jobs are immune so finishing runs still
 		// release manual semaphores during function migration.
 		if !isFinalize {
 			scope := queue.ScopeFromQueueItem(qi)
@@ -509,10 +509,10 @@ func (s *Shard) processClaimedBatch(
 
 		// 6. Confirm the provisional lease (clears awaitingConfirm deferral on readyHub).
 		// In cluster mode ClaimWork is always provisional (D5), so every item is
-		// confirmed even when CapacityManager is nil. In embedded mode with
+		// confirmed even when CapacityManager is nil.  in embedded mode with
 		// CapacityManager == nil, non-provisional FinalizeOnEmpty Start items must
 		// still run ConfirmLease so stqueue.Table opts the run into runTracker.
-		// Use the server-committed lease expiry rather than recomputing from the
+		// use the server-committed lease expiry rather than recomputing from the
 		// local clock (D11).
 		needsConfirm := ci.Provisional || isCluster ||
 			(ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && ci.Flags&stqueue.ItemFlagFinalize == 0)
@@ -556,8 +556,8 @@ func (s *Shard) processClaimedBatch(
 					// Since rt.Dispatch will not run, Execute() never started for this attempt
 					// and qi still owns its manual semaphores; always force-release them.
 					s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease, hasManualSemaphore(qi.Data.Semaphores))
-					// Best-effort unclaim without parking unless the lease was already
-					// rejected as invalid/missing/canceled so we do not orphan a held lease.
+					// best-effort unclaim without parking unless the lease was already
+					// rejected as invalid/missing/canceled so we do not orphan a live lease.
 					if !errors.Is(err, stqueue.ErrInvalidLease) &&
 						!errors.Is(err, stqueue.ErrNotFound) &&
 						!errors.Is(err, stqueue.ErrCanceled) {

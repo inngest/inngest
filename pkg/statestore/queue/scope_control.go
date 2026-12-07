@@ -376,7 +376,7 @@ func (sc *scopeControl) IsScopePaused(level uint8, scopeID [16]byte) bool {
 }
 
 // IsPointerPaused reports whether any non-zero ancestor scope (L1..L4) of ptr is paused.
-// Dedicated finalize pointers (FinalizeBucketID) are never paused so finished
+// dedicated finalize pointers (FinalizeBucketID) are never paused so finished
 // runs always release their manual semaphores even while their scope is paused.
 func (sc *scopeControl) IsPointerPaused(ptr PointerKey) bool {
 	if IsFinalizePointer(ptr) || !sc.hasPaused.Load() {

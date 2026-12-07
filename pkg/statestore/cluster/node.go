@@ -45,9 +45,9 @@ const (
 	minTableRefreshInterval             = 250 * time.Millisecond
 	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
 	// tombstones when an Idem shard gets a new primary or term.
-	idemRecoveryReemitWindow   = 10 * time.Minute
-	defaultWALReclaimInterval  = 30 * time.Second
-	defaultShardReclaimTimeout = 5 * time.Second
+	idemRecoveryReemitWindow     = 10 * time.Minute
+	defaultWALReclaimInterval    = 30 * time.Second
+	defaultShardReclaimTimeout   = 5 * time.Second
 	minReconcileRetryBackoff     = 250 * time.Millisecond
 	maxReconcileRetryBackoff     = 2 * time.Second
 	defaultCatchupInitialBackoff = 100 * time.Millisecond
@@ -169,15 +169,15 @@ type NodeConfig struct {
 	// IdemPebbleFS optionally overrides the Pebble VFS for ShardKindIdem shards.
 	IdemPebbleFS vfs.FS
 
-	KVUseMemEngine             bool
-	KVCacheBytes               int64
-	KVSharedCache              *pebble.Cache
-	KVMemTableBytes            int
-	KVMinBlockCacheBytes       int64
-	KVOverlayBytes             int64
-	KVOverlayPressureBytes     int64
-	KVCommitPersistInterval    time.Duration
-	KVCommitPersistMinInterval time.Duration
+	KVUseMemEngine                   bool
+	KVCacheBytes                     int64
+	KVSharedCache                    *pebble.Cache
+	KVMemTableBytes                  int
+	KVMinBlockCacheBytes             int64
+	KVOverlayBytes                   int64
+	KVOverlayPressureBytes           int64
+	KVCommitPersistInterval          time.Duration
+	KVCommitPersistMinInterval       time.Duration
 	KVSweepInterval                  time.Duration
 	KVSweepBatchLimit                int
 	KVMaxConcurrentBulkReadsPerShard int
@@ -203,15 +203,15 @@ type NodeConfig struct {
 	// parallel during ReconcileTable. Zero defaults to min(8, max(GOMAXPROCS, 2));
 	// 1 disables parallel mounting; negative values are rejected.
 	MountConcurrency        int
-	AckTimeout                  time.Duration
-	SlowFollowerThresholdUS     uint64
-	SlowFollowerDuration        time.Duration
+	AckTimeout              time.Duration
+	SlowFollowerThresholdUS uint64
+	SlowFollowerDuration    time.Duration
 	// Replication pipelining and bulk batching tuning. Zero values apply
 	// production defaults (4 Control / 2 Bulk, memory-scaled byte budgets).
-	ReplMaxInFlightBatches     int
-	ReplMaxInFlightBulkBatches int
-	ReplMaxInFlightBytes       int
-	ReplMaxBulkBatchBytes      int
+	ReplMaxInFlightBatches           int
+	ReplMaxInFlightBulkBatches       int
+	ReplMaxInFlightBytes             int
+	ReplMaxBulkBatchBytes            int
 	ReplBulkCoalesceRecordBytes      int
 	ReplPipelineMinControlBatchBytes int
 	ReplNodeByteBudgetBytes          int64
@@ -500,8 +500,8 @@ type Node struct {
 	closed                 bool
 	nodeCtx                context.Context
 	nodeCancel             context.CancelFunc
-	reportWakeCh    chan struct{}
-	kvPersistWakeCh chan struct{}
+	reportWakeCh           chan struct{}
+	kvPersistWakeCh        chan struct{}
 	// tombstoneLanes partitions async Delete -> IdemShard tombstone delivery by
 	// target Idem shard so a multi-second failover on one Idem shard cannot
 	// starve deliveries to healthy Idem shards.
@@ -2213,12 +2213,12 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 		BulkCoalesceRecordBytes:      n.cfg.ReplBulkCoalesceRecordBytes,
 		PipelineMinControlBatchBytes: n.cfg.ReplPipelineMinControlBatchBytes,
 		ReplNodeByteBudget:           n.replByteBudget,
-		AckTimeout:              n.cfg.AckTimeout,
-		SlowFollowerThresholdUS: n.cfg.SlowFollowerThresholdUS,
-		SlowFollowerDuration:    n.cfg.SlowFollowerDuration,
-		CatchupFlushBytesPerSec: n.cfg.CatchupBandwidthBytesPerSec,
-		CatchupLimiter:          n.catchupLimiter,
-		CatchupSem:              n.catchupSem,
+		AckTimeout:                   n.cfg.AckTimeout,
+		SlowFollowerThresholdUS:      n.cfg.SlowFollowerThresholdUS,
+		SlowFollowerDuration:         n.cfg.SlowFollowerDuration,
+		CatchupFlushBytesPerSec:      n.cfg.CatchupBandwidthBytesPerSec,
+		CatchupLimiter:               n.catchupLimiter,
+		CatchupSem:                   n.catchupSem,
 		CatchupFSFactory: func() (sys.FileStore, error) {
 			return catchupFS, nil
 		},

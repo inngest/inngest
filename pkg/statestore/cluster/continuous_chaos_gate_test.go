@@ -23,11 +23,11 @@ import (
 )
 
 type runIdemChaosDisk struct {
-	mu       sync.Mutex
-	seed     uint64
-	walFS    *sim.SimFS
-	shards   map[uint32]*kvGateShardFS
-	idemFS   *vfs.MemFS
+	mu     sync.Mutex
+	seed   uint64
+	walFS  *sim.SimFS
+	shards map[uint32]*kvGateShardFS
+	idemFS *vfs.MemFS
 }
 
 func newRunIdemChaosDisk(seed uint64) *runIdemChaosDisk {

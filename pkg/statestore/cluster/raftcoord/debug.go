@@ -71,20 +71,20 @@ func (c *RaftCoordinator) Leader() string {
 // RaftStats is a read-only snapshot of this coordinator's HashiCorp Raft state
 // and committed FSM version.
 type RaftStats struct {
-	NodeID          string            `json:"node_id"`
-	State           string            `json:"state"`
-	Term            uint64            `json:"term"`
-	LastLogIndex    uint64            `json:"last_log_index"`
-	LastLogTerm     uint64            `json:"last_log_term"`
-	CommitIndex     uint64            `json:"commit_index"`
-	AppliedIndex    uint64            `json:"applied_index"`
-	FSMTableVersion uint64            `json:"fsm_table_version"`
-	LeaderID        string            `json:"leader_id,omitempty"`
-	LeaderAddr      string            `json:"leader_addr,omitempty"`
-	LastContactMS   int64             `json:"last_contact_ms"`
-	NumPeers        int               `json:"num_peers"`
-	Voters          int               `json:"voters"`
-	NonVoters       int               `json:"non_voters"`
+	NodeID           string                 `json:"node_id"`
+	State            string                 `json:"state"`
+	Term             uint64                 `json:"term"`
+	LastLogIndex     uint64                 `json:"last_log_index"`
+	LastLogTerm      uint64                 `json:"last_log_term"`
+	CommitIndex      uint64                 `json:"commit_index"`
+	AppliedIndex     uint64                 `json:"applied_index"`
+	FSMTableVersion  uint64                 `json:"fsm_table_version"`
+	LeaderID         string                 `json:"leader_id,omitempty"`
+	LeaderAddr       string                 `json:"leader_addr,omitempty"`
+	LastContactMS    int64                  `json:"last_contact_ms"`
+	NumPeers         int                    `json:"num_peers"`
+	Voters           int                    `json:"voters"`
+	NonVoters        int                    `json:"non_voters"`
 	Members          []Member               `json:"members,omitempty"`
 	MembersError     string                 `json:"members_error,omitempty"`
 	AutoVoterReplace *AutoVoterReplaceDebug `json:"auto_voter_replace,omitempty"`
