@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore/kvpebble"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -48,17 +49,24 @@ const (
 	DefaultKVSweepInterval = 5 * time.Second
 	// DefaultKVSweepBatchLimit is the default maximum number of meta records
 	// scanned per KV shard during one sweep pass.
-	DefaultKVSweepBatchLimit = 256
+	DefaultKVSweepBatchLimit = 2048
+	// maxAdaptiveSweepPasses caps consecutive bounded sweep passes per shard
+	// within one kvSweepLoop tick when a shard is actively draining expirations.
+	maxAdaptiveSweepPasses = 4
+	// maxAdaptiveSweepTimePerShard caps wall-clock time spent sweeping a single
+	// KV shard within one kvSweepLoop tick across adaptive passes.
+	maxAdaptiveSweepTimePerShard = 200 * time.Millisecond
 	// DefaultKVAckTimeout is the default replication ack timeout for KV shards,
 	// sized to tolerate WAL group-commit queueing behind concurrent multi-MiB
 	// KV writes while still detecting frozen or dead peers within seconds.
 	DefaultKVAckTimeout = 2 * time.Second
 	// KV slow-follower / slow-primary / anti-flap latency-SLA defaults are
 	// colocated in controller.go (DefaultKVSlowFollowerThresholdUS et al.).
-	// defaultKVMaxConcurrentBulkReadsPerShard caps concurrent bulk read handlers
+	// DefaultKVMaxConcurrentBulkReadsPerShard caps concurrent bulk read handlers
 	// per mounted KV shard so one stalled shard cannot starve healthy shards on
 	// the same node.
-	defaultKVMaxConcurrentBulkReadsPerShard = 32
+	DefaultKVMaxConcurrentBulkReadsPerShard = 64
+	defaultKVMaxConcurrentBulkReadsPerShard = DefaultKVMaxConcurrentBulkReadsPerShard
 )
 
 // ErrKVBulkReadLimit is returned when a KV shard's per-shard concurrent bulk
@@ -109,6 +117,9 @@ func (c NodeConfig) validateKVConfig() error {
 	if c.KVSweepBatchLimit < 0 {
 		return fmt.Errorf("cluster: NodeConfig.KVSweepBatchLimit must be >= 0 (got %d): %w", c.KVSweepBatchLimit, statestore.ErrInvalidArg)
 	}
+	if c.KVMaxConcurrentBulkReadsPerShard < 0 {
+		return fmt.Errorf("cluster: NodeConfig.KVMaxConcurrentBulkReadsPerShard must be >= 0 (got %d): %w", c.KVMaxConcurrentBulkReadsPerShard, statestore.ErrInvalidArg)
+	}
 	return nil
 }
 
@@ -139,6 +150,9 @@ func (c NodeConfig) withKVDefaults() NodeConfig {
 	}
 	if c.KVSweepBatchLimit == 0 {
 		c.KVSweepBatchLimit = DefaultKVSweepBatchLimit
+	}
+	if c.KVMaxConcurrentBulkReadsPerShard == 0 {
+		c.KVMaxConcurrentBulkReadsPerShard = DefaultKVMaxConcurrentBulkReadsPerShard
 	}
 	return c
 }
@@ -193,22 +207,36 @@ type KVNodeMetrics struct {
 	TotalApplyLagLSN     uint64
 	PersistCalls         uint64
 	PersistErrors        uint64
+	LastPersistErr       string
 	LastPersistLatencyNS int64
 	MaxPersistLatencyNS  int64
 	SweepPasses          uint64
 	SweepKeysDeleted     uint64
 	SweepErrors          uint64
+	LastSweepErr         string
 }
 
 type kvNodeMetricsState struct {
 	overlayPressureWakes atomic.Uint64
 	persistCalls         atomic.Uint64
 	persistErrors        atomic.Uint64
+	lastPersistErr       atomic.Pointer[string]
 	lastPersistLatencyNS atomic.Int64
 	maxPersistLatencyNS  atomic.Int64
 	sweepPasses          atomic.Uint64
 	sweepKeysDeleted     atomic.Uint64
 	sweepErrors          atomic.Uint64
+	lastSweepErr         atomic.Pointer[string]
+	persistErrWarn       storemetrics.WarnLimiter
+	sweepErrWarn         storemetrics.WarnLimiter
+}
+
+func (n *Node) kvClockTimes() (time.Duration, time.Time) {
+	if n.clock != nil {
+		return n.clock.MonoNow(), n.clock.Now()
+	}
+	now := time.Now()
+	return time.Duration(now.UnixNano()), now
 }
 
 func (n *Node) recordKVPersist(elapsedNS int64, err error) {
@@ -226,6 +254,8 @@ func (n *Node) recordKVPersist(elapsedNS int64, err error) {
 	}
 	if err != nil && !errors.Is(err, wal.ErrWALClosed) {
 		n.kvMetrics.persistErrors.Add(1)
+		msg := err.Error()
+		n.kvMetrics.lastPersistErr.Store(&msg)
 	}
 }
 
@@ -247,6 +277,12 @@ func (n *Node) KVMetrics() KVNodeMetrics {
 		SweepPasses:          n.kvMetrics.sweepPasses.Load(),
 		SweepKeysDeleted:     n.kvMetrics.sweepKeysDeleted.Load(),
 		SweepErrors:          n.kvMetrics.sweepErrors.Load(),
+	}
+	if msg := n.kvMetrics.lastPersistErr.Load(); msg != nil {
+		out.LastPersistErr = *msg
+	}
+	if msg := n.kvMetrics.lastSweepErr.Load(); msg != nil {
+		out.LastSweepErr = *msg
 	}
 	for _, kv := range kvShards {
 		if tbl := kv.Table(); tbl != nil {
@@ -376,7 +412,11 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 
 	ms.kv = kvShard
 	ms.kvPebble = isPebble
-	ms.kvBulkReadSem = make(chan struct{}, defaultKVMaxConcurrentBulkReadsPerShard)
+	bulkReadCap := n.cfg.KVMaxConcurrentBulkReadsPerShard
+	if bulkReadCap <= 0 {
+		bulkReadCap = DefaultKVMaxConcurrentBulkReadsPerShard
+	}
+	ms.kvBulkReadSem = make(chan struct{}, bulkReadCap)
 	ms.store = kvShard
 	ms.snap = kvShard
 	repCfg.Store = kvShard
@@ -569,7 +609,17 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 	runPersistPass := func() {
 		cancelEarly()
 		if err := n.PersistKVCommitsNow(); err != nil {
-			slog.Error("cluster: persist kv commits failed", "node_id", n.cfg.NodeID, "err", err)
+			mono, wall := n.kvClockTimes()
+			if shouldLog, consecutive, suppressed := n.kvMetrics.persistErrWarn.Fail(mono, wall, err); shouldLog {
+				slog.Error("cluster: persist kv commits failed",
+					"node_id", n.cfg.NodeID,
+					"err", err,
+					"consecutive", consecutive,
+					"suppressed", suppressed,
+				)
+			}
+		} else {
+			n.kvMetrics.persistErrWarn.Succeed()
 		}
 		now := n.clock.MonoNow()
 		lastPersistMono = now
@@ -730,6 +780,10 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		}
 	}
 
+	batchLimit := n.cfg.KVSweepBatchLimit
+	if batchLimit <= 0 {
+		batchLimit = DefaultKVSweepBatchLimit
+	}
 	for _, ms := range shards {
 		if ctx.Err() != nil {
 			return
@@ -744,39 +798,64 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 			cursors[ms.shardID] = kvstore.SweepStartCursor(seed)
 			initialized[ms.shardID] = true
 		}
-		var (
-			next    []byte
-			deleted int
-		)
-		err := ms.kv.WithTable(func(tbl *kvstore.Table) error {
-			var sweepErr error
-			next, deleted, sweepErr = tbl.Sweep(ctx, cursors[ms.shardID], n.cfg.KVSweepBatchLimit)
-			return sweepErr
-		})
-		n.kvMetrics.sweepPasses.Add(1)
-		if deleted > 0 {
-			n.kvMetrics.sweepKeysDeleted.Add(uint64(deleted))
-		}
-		if err != nil {
-			if errors.Is(err, engine.ErrFenced) || errors.Is(err, ErrNotPrimary) || errors.Is(err, engine.ErrEngineClosed) {
+		shardStart := time.Now()
+		for pass := 0; pass < maxAdaptiveSweepPasses; pass++ {
+			if ctx.Err() != nil {
+				return
+			}
+			if pass > 0 && time.Since(shardStart) >= maxAdaptiveSweepTimePerShard {
+				break
+			}
+			if pass > 0 && (ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil) {
 				delete(cursors, ms.shardID)
 				delete(initialized, ms.shardID)
-				continue
+				break
 			}
-			if errors.Is(err, context.Canceled) {
-				continue
-			}
-			n.kvMetrics.sweepErrors.Add(1)
-			slog.Warn("cluster: kv ttl sweep failed",
-				"node_id", n.cfg.NodeID,
-				"shard_id", ms.shardID,
-				"err", err,
+			var (
+				next    []byte
+				deleted int
 			)
-			continue
+			err := ms.kv.WithTable(func(tbl *kvstore.Table) error {
+				var sweepErr error
+				next, deleted, sweepErr = tbl.Sweep(ctx, cursors[ms.shardID], batchLimit)
+				return sweepErr
+			})
+			n.kvMetrics.sweepPasses.Add(1)
+			if deleted > 0 {
+				n.kvMetrics.sweepKeysDeleted.Add(uint64(deleted))
+			}
+			if err != nil {
+				if errors.Is(err, engine.ErrFenced) || errors.Is(err, ErrNotPrimary) || errors.Is(err, engine.ErrEngineClosed) {
+					delete(cursors, ms.shardID)
+					delete(initialized, ms.shardID)
+					break
+				}
+				if errors.Is(err, context.Canceled) {
+					break
+				}
+				n.kvMetrics.sweepErrors.Add(1)
+				msg := err.Error()
+				n.kvMetrics.lastSweepErr.Store(&msg)
+				mono, wall := n.kvClockTimes()
+				if shouldLog, consecutive, suppressed := n.kvMetrics.sweepErrWarn.Fail(mono, wall, err); shouldLog {
+					slog.Warn("cluster: kv ttl sweep failed",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"err", err,
+						"consecutive", consecutive,
+						"suppressed", suppressed,
+					)
+				}
+				break
+			}
+			n.kvMetrics.sweepErrWarn.Succeed()
+			// Keep initialized[ms.shardID] set when wrapping next == nil so the
+			// following pass sweeps from the start of the keyspace.
+			cursors[ms.shardID] = next
+			if deleted == 0 || next == nil {
+				break
+			}
 		}
-		// Keep initialized[ms.shardID] set when wrapping next == nil so the
-		// following pass sweeps from the start of the keyspace.
-		cursors[ms.shardID] = next
 	}
 }
 

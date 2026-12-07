@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,10 +24,12 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -43,9 +47,11 @@ const (
 	idemRecoveryReemitWindow   = 10 * time.Minute
 	defaultWALReclaimInterval  = 30 * time.Second
 	defaultShardReclaimTimeout = 5 * time.Second
-	minReconcileRetryBackoff   = 250 * time.Millisecond
-	maxReconcileRetryBackoff   = 2 * time.Second
-	defaultTopKSampleRate      = 16
+	minReconcileRetryBackoff     = 250 * time.Millisecond
+	maxReconcileRetryBackoff     = 2 * time.Second
+	defaultCatchupInitialBackoff = 100 * time.Millisecond
+	defaultCatchupMaxBackoff     = 5 * time.Second
+	defaultTopKSampleRate        = 16
 
 	// DefaultRunMaintInterval is the default background maintenance cadence
 	// wired on disk-backed Run shards when NodeConfig.RunMaintInterval == 0.
@@ -171,9 +177,10 @@ type NodeConfig struct {
 	KVOverlayPressureBytes     int64
 	KVCommitPersistInterval    time.Duration
 	KVCommitPersistMinInterval time.Duration
-	KVSweepInterval            time.Duration
-	KVSweepBatchLimit          int
-	KVPebbleFS                 vfs.FS
+	KVSweepInterval                  time.Duration
+	KVSweepBatchLimit                int
+	KVMaxConcurrentBulkReadsPerShard int
+	KVPebbleFS                       vfs.FS
 
 	CatchupBandwidthBytesPerSec int64
 	// MaxConcurrentCatchups bounds the number of shard replicas on this node
@@ -343,6 +350,11 @@ type contextReclaimableStore interface {
 	ReclaimWALContext(ctx context.Context) error
 }
 
+var (
+	_ contextReclaimableStore = (*KVShard)(nil)
+	_ contextReclaimableStore = (*IdemStore)(nil)
+)
+
 // replayReclaimableStore is implemented by shard stores whose WAL reclamation
 // accepts a byte replay retention budget (*engine.Engine).
 type replayReclaimableStore interface {
@@ -374,6 +386,9 @@ type mountedShard struct {
 	catchupDoneTerm  uint64
 	catchupCancel    context.CancelFunc
 	catchupWG        sync.WaitGroup
+	catchupAttempts  atomic.Uint64
+	catchupWarn      *storemetrics.WarnLimiter
+	maintWarn        *storemetrics.WarnLimiter
 }
 
 func (ms *mountedShard) mountedStore() shardStore {
@@ -452,9 +467,16 @@ type Node struct {
 	replicas               map[uint32]*mountedShard
 	tablePtr               atomic.Pointer[Table]
 	reconciledVer          uint64
+	reconciledVersion      atomic.Uint64
 	reconcileFailVer       uint64
 	reconcileNextRetryMono time.Duration
 	reconcileBackoff       time.Duration
+	reconcileWarn          *storemetrics.WarnLimiter
+	reportWarn             *storemetrics.WarnLimiter
+	registerWarn           *storemetrics.WarnLimiter
+	walReclaimWarn         *storemetrics.WarnLimiter
+	walReclaimErrors       atomic.Uint64
+	lastReportOKAt         atomic.Int64
 	lastShardLeases        map[uint32]cachedShardLease
 	lastLeaderNowMS        int64
 	started                bool
@@ -466,12 +488,17 @@ type Node struct {
 	// tombstoneLanes partitions async Delete -> IdemShard tombstone delivery by
 	// target Idem shard so a multi-second failover on one Idem shard cannot
 	// starve deliveries to healthy Idem shards.
-	tombstoneMu      sync.Mutex
-	tombstoneLanes   map[uint32]chan engine.DeletedTombstoneInfo
-	tombstoneQueued  atomic.Int64
-	tombstonePending atomic.Int64
-	tombstoneDrainMu sync.Mutex
-	tombstoneDrainCh chan struct{}
+	tombstoneMu             sync.Mutex
+	tombstoneLanes          map[uint32]chan engine.DeletedTombstoneInfo
+	tombstoneQueued         atomic.Int64
+	tombstonePending        atomic.Int64
+	tombstoneDrainMu        sync.Mutex
+	tombstoneDrainCh        chan struct{}
+	tombstoneDropWarn       *storemetrics.WarnLimiter
+	tombstoneReemitWarn     *storemetrics.WarnLimiter
+	tombstoneDroppedTotal   atomic.Uint64
+	tombstoneExhaustedTotal atomic.Uint64
+	lastTombstoneErr        atomic.Pointer[string]
 
 	// idemReemitPending holds the Idem shards that got a new primary or term
 	// since idemRecoveryReemitLoop last ran.  advanceTable adds to it and must
@@ -592,22 +619,28 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:             cfg,
-		clock:           cfg.Clock,
-		coord:           cfg.Coordinator,
-		transport:       cfg.Transport,
-		walCoord:        walCoord,
-		catchupLimiter:  catchupLimiter,
-		catchupSem:      make(chan struct{}, cfg.MaxConcurrentCatchups),
-		runIndexBudget:  runIndexBudget,
-		replByteBudget:  replByteBudget,
-		replicas:        make(map[uint32]*mountedShard),
-		lastShardLeases: make(map[uint32]cachedShardLease),
-		nodeCtx:         nodeCtx,
-		nodeCancel:      nodeCancel,
-		reportWakeCh:    make(chan struct{}, 1),
-		kvPersistWakeCh: make(chan struct{}, 1),
-		idemReemitWake:  make(chan struct{}, 1),
+		cfg:                 cfg,
+		clock:               cfg.Clock,
+		coord:               cfg.Coordinator,
+		transport:           cfg.Transport,
+		walCoord:            walCoord,
+		catchupLimiter:      catchupLimiter,
+		catchupSem:          make(chan struct{}, cfg.MaxConcurrentCatchups),
+		runIndexBudget:      runIndexBudget,
+		replByteBudget:      replByteBudget,
+		replicas:            make(map[uint32]*mountedShard),
+		lastShardLeases:     make(map[uint32]cachedShardLease),
+		reconcileWarn:       storemetrics.NewWarnLimiter(0),
+		reportWarn:          storemetrics.NewWarnLimiter(0),
+		registerWarn:        storemetrics.NewWarnLimiter(0),
+		walReclaimWarn:      storemetrics.NewWarnLimiter(0),
+		tombstoneDropWarn:   storemetrics.NewWarnLimiter(0),
+		tombstoneReemitWarn: storemetrics.NewWarnLimiter(0),
+		nodeCtx:             nodeCtx,
+		nodeCancel:          nodeCancel,
+		reportWakeCh:        make(chan struct{}, 1),
+		kvPersistWakeCh:     make(chan struct{}, 1),
+		idemReemitWake:      make(chan struct{}, 1),
 	}
 	n.startBGGoroutine(n.idemRecoveryReemitLoop)
 
@@ -914,6 +947,127 @@ func (n *Node) forwardLeaderTimeoutShrink(
 	return ErrNotLeader
 }
 
+func (n *Node) clockTimes() (time.Duration, time.Time) {
+	if n.clock != nil {
+		return n.clock.MonoNow(), n.clock.Now()
+	}
+	now := time.Now()
+	return time.Duration(now.UnixNano()), now
+}
+
+func (n *Node) minPrimaryLeaseRemainingMS() int64 {
+	if n == nil {
+		return 0
+	}
+	n.mu.RLock()
+	if n.closed {
+		n.mu.RUnlock()
+		return 0
+	}
+	replicas := make([]*mountedShard, 0, len(n.replicas))
+	for _, ms := range n.replicas {
+		replicas = append(replicas, ms)
+	}
+	n.mu.RUnlock()
+
+	nowMono, _ := n.clockTimes()
+	var (
+		hasOpenPrimary bool
+		minRemMS       int64
+	)
+	for _, ms := range replicas {
+		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() {
+			continue
+		}
+		var remMS int64
+		if l := ms.replica.Lease(); l != nil {
+			rem := l.Remaining(nowMono)
+			if rem > 0 {
+				remMS = rem.Milliseconds()
+			}
+		}
+		if !hasOpenPrimary || remMS < minRemMS {
+			minRemMS = remMS
+			hasOpenPrimary = true
+		}
+	}
+	if !hasOpenPrimary {
+		return 0
+	}
+	return minRemMS
+}
+
+func jitteredCatchupRetryBackoff(clk sys.Clock, backoff time.Duration) time.Duration {
+	if backoff <= 1 {
+		return backoff
+	}
+	if _, isReal := clk.(*sys.RealClock); !isReal {
+		return backoff
+	}
+	half := backoff / 2
+	if half <= 0 {
+		return backoff
+	}
+	return half + time.Duration(rand.Int64N(int64(half)))
+}
+
+func classifyLeaseRenewalError(err, forwardRPCErr error, noLeader bool) string {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(forwardRPCErr, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if noLeader {
+		return "no_leader"
+	}
+	if forwardRPCErr != nil {
+		return "rpc_err"
+	}
+	if errors.Is(err, ErrNotLeader) {
+		var nle *NotLeaderError
+		if errors.As(err, &nle) && nle.LeaderAddr == "" {
+			return "no_leader"
+		}
+		return "not_leader"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "rpc_err"
+	}
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "dial") || strings.Contains(msg, "connection") || strings.Contains(msg, "transport") || strings.Contains(msg, "rpc") {
+			return "rpc_err"
+		}
+	}
+	return "other"
+}
+
+func classifyTombstoneFailReason(noPrimary bool, rpcErr error, respErrMsg string, permanent bool) string {
+	if noPrimary {
+		return "no_primary"
+	}
+	if permanent {
+		return "permanent"
+	}
+	if rpcErr != nil {
+		return "rpc_err"
+	}
+	if shouldRefreshTableForTombstoneErr(nil, respErrMsg) {
+		return "not_primary"
+	}
+	return "rpc_err"
+}
+
+func (n *Node) setLastTombstoneErr(msg string) {
+	if msg == "" {
+		return
+	}
+	s := msg
+	n.lastTombstoneErr.Store(&s)
+}
+
 func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 	if n.coord == nil {
 		return false
@@ -925,6 +1079,21 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 		}); ok {
 			refreshed, err := refresher.RefreshTable(ctx)
 			if err != nil {
+				metrics.IncrStatestoreNodeRegisterAttemptsCounter(ctx, 1, metrics.CounterOpt{
+					PkgName: storemetrics.PkgName,
+					Tags:    map[string]any{"result": "err"},
+				})
+				if ctx.Err() == nil && !n.isClosed() && n.registerWarn != nil {
+					mono, wall := n.clockTimes()
+					if shouldLog, consecutive, suppressed := n.registerWarn.Fail(mono, wall, err); shouldLog {
+						slog.Warn("cluster: node registration table refresh failed",
+							"node_id", n.cfg.NodeID,
+							"consecutive_errs", consecutive,
+							"suppressed", suppressed,
+							"err", err,
+						)
+					}
+				}
 				return false
 			}
 			tbl = refreshed
@@ -959,7 +1128,35 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 		},
 	}
 	if _, err := n.proposeForward(ctx, cmd); err != nil {
+		metrics.IncrStatestoreNodeRegisterAttemptsCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "err"},
+		})
+		if ctx.Err() == nil && !n.isClosed() && n.registerWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.registerWarn.Fail(mono, wall, err); shouldLog {
+				slog.Warn("cluster: node registration failed",
+					"node_id", n.cfg.NodeID,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", err,
+				)
+			}
+		}
 		return false
+	}
+	metrics.IncrStatestoreNodeRegisterAttemptsCounter(ctx, 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags:    map[string]any{"result": "ok"},
+	})
+	if n.registerWarn != nil {
+		if recovered, prevConsec, suppressed := n.registerWarn.Succeed(); recovered {
+			slog.Info("cluster: node registration recovered",
+				"node_id", n.cfg.NodeID,
+				"prev_consecutive_errs", prevConsec,
+				"suppressed", suppressed,
+			)
+		}
 	}
 	n.registered.Store(true)
 	return true
@@ -1042,6 +1239,13 @@ func (n *Node) watchLoop(ctx context.Context, initialSeenVersion uint64) {
 	for {
 		tbl, err := n.coord.Watch(ctx, seenVersion)
 		if err != nil {
+			if ctx.Err() == nil && !n.isClosed() {
+				slog.Warn("cluster: routing table watch loop exited with error",
+					"node_id", n.cfg.NodeID,
+					"seen_version", seenVersion,
+					"err", err,
+				)
+			}
 			return
 		}
 		if tbl == nil {
@@ -1212,6 +1416,44 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 	if err != nil && firstErr == nil {
 		firstErr = err
 	}
+	if firstErr != nil {
+		result := "err"
+		if errors.Is(firstErr, context.DeadlineExceeded) {
+			result = "timeout"
+		}
+		n.walReclaimErrors.Add(1)
+		metrics.IncrStatestoreWALReclaimsCounter(parentCtx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": result},
+		})
+		if parentCtx.Err() == nil && !n.isClosed() && n.walReclaimWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.walReclaimWarn.Fail(mono, wall, firstErr); shouldLog {
+				slog.Warn("cluster: shared wal reclaim failed",
+					"node_id", n.cfg.NodeID,
+					"result", result,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", firstErr,
+				)
+			}
+		}
+	} else {
+		metrics.IncrStatestoreWALReclaimsCounter(parentCtx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "ok"},
+		})
+		if n.walReclaimWarn != nil {
+			if recovered, prevConsec, suppressed := n.walReclaimWarn.Succeed(); recovered {
+				slog.Info("cluster: shared wal reclaim recovered",
+					"node_id", n.cfg.NodeID,
+					"reclaimed_segments", reclaimed,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed", suppressed,
+				)
+			}
+		}
+	}
 	return reclaimed, firstErr
 }
 
@@ -1273,9 +1515,15 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	reportCtx, cancelReport := withClockTimeout(ctx, n.clock, leaseTTL)
 	defer cancelReport()
 	reply, err := n.coord.Report(reportCtx, rep)
+	var (
+		forwardRPCErr error
+		noLeader      bool
+	)
 	if err != nil && errors.Is(err, ErrNotLeader) {
 		leaderAddr := n.coord.LeaderAddr()
-		if leaderAddr != "" && leaderAddr != n.cfg.Addr && n.transport != nil {
+		if leaderAddr == "" {
+			noLeader = true
+		} else if leaderAddr != n.cfg.Addr && n.transport != nil {
 			reqBytes, encErr := EncodeReportReq(rep)
 			if encErr == nil {
 				callCtx, cancelCall := withClockTimeout(reportCtx, n.clock, leaseTTL/3)
@@ -1283,15 +1531,50 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 				cancelCall()
 				if rpcErr == nil && respID == MsgReportResp {
 					reply, err = DecodeReportResp(respBytes)
+				} else if rpcErr != nil {
+					forwardRPCErr = rpcErr
 				}
 			}
 		}
 	}
 	if err != nil {
 		n.metrics.recordLeaseRenewal(false, max((n.clock.MonoNow()-reqStartMono).Milliseconds(), 0))
+		reason := classifyLeaseRenewalError(err, forwardRPCErr, noLeader)
+		metrics.IncrStatestoreLeaseRenewalErrorsCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"reason": reason},
+		})
+		if ctx.Err() == nil && !n.isClosed() && n.reportWarn != nil {
+			logErr := err
+			if forwardRPCErr != nil {
+				logErr = forwardRPCErr
+			}
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.reportWarn.Fail(mono, wall, logErr); shouldLog {
+				slog.Warn("cluster: node report / lease renewal failed",
+					"node_id", n.cfg.NodeID,
+					"reason", reason,
+					"min_lease_remaining_ms", n.minPrimaryLeaseRemainingMS(),
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", logErr,
+				)
+			}
+		}
 		return ReportReply{}, err
 	}
 	n.metrics.recordLeaseRenewal(true, max((n.clock.MonoNow()-reqStartMono).Milliseconds(), 0))
+	n.lastReportOKAt.Store(n.clock.NowMS())
+	if n.reportWarn != nil {
+		if recovered, prevConsec, suppressed := n.reportWarn.Succeed(); recovered {
+			slog.Info("cluster: node report / lease renewal recovered",
+				"node_id", n.cfg.NodeID,
+				"min_lease_remaining_ms", n.minPrimaryLeaseRemainingMS(),
+				"prev_consecutive_errs", prevConsec,
+				"suppressed", suppressed,
+			)
+		}
+	}
 
 	var adoptedTable *Table
 	n.mu.Lock()
@@ -1491,6 +1774,10 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 	wakeReport := false
 	for _, sr := range assigned {
 		if err, failed := mountErrs[sr.ShardID]; failed {
+			metrics.IncrStatestoreShardMountErrorsCounter(ctx, 1, metrics.CounterOpt{
+				PkgName: storemetrics.PkgName,
+				Tags:    map[string]any{"shard_kind": shardKindNames[shardKindIndex(sr.Kind)]},
+			})
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1562,6 +1849,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.mu.Lock()
 		if tbl.Version > n.reconciledVer {
 			n.reconciledVer = tbl.Version
+			n.reconciledVersion.Store(tbl.Version)
 		}
 		if n.reconcileFailVer <= tbl.Version {
 			n.reconcileFailVer = 0
@@ -1580,6 +1868,40 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		}
 		n.reconcileNextRetryMono = nowMono + n.reconcileBackoff
 		n.mu.Unlock()
+	}
+
+	if firstErr == nil {
+		metrics.IncrStatestoreReconcileCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "ok"},
+		})
+		if n.reconcileWarn != nil {
+			if recovered, prevConsec, suppressed := n.reconcileWarn.Succeed(); recovered {
+				slog.Info("cluster: table reconciliation recovered",
+					"node_id", n.cfg.NodeID,
+					"table_version", tbl.Version,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed", suppressed,
+				)
+			}
+		}
+	} else {
+		metrics.IncrStatestoreReconcileCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "err"},
+		})
+		if ctx.Err() == nil && !n.isClosed() && n.reconcileWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.reconcileWarn.Fail(mono, wall, firstErr); shouldLog {
+				slog.Warn("cluster: table reconciliation failed",
+					"node_id", n.cfg.NodeID,
+					"table_version", tbl.Version,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", firstErr,
+				)
+			}
+		}
 	}
 
 	if mountedAny || (wakeReport && firstErr == nil) {
@@ -1796,9 +2118,11 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 	}
 
 	ms := &mountedShard{
-		shardID:   sr.ShardID,
-		kind:      sr.Kind,
-		catchupFS: catchupFS,
+		shardID:     sr.ShardID,
+		kind:        sr.Kind,
+		catchupFS:   catchupFS,
+		catchupWarn: storemetrics.NewWarnLimiter(0),
+		maintWarn:   storemetrics.NewWarnLimiter(0),
 		topk: topk.NewTracker(topk.TrackerOptions{
 			Now:             n.clock.Now(),
 			SampleRate:      n.cfg.TopKSampleRate,
@@ -1860,17 +2184,35 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 	case ShardKindRun:
 		reclaimer := NewDeferredReclaimer()
 		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+18)
+		nodeID := n.cfg.NodeID
+		shardID := sr.ShardID
+		maintWarn := ms.maintWarn
+		maintErrHandler := func(err error) {
+			stage := "unknown"
+			var me *engine.MaintenanceError
+			if errors.As(err, &me) && me.Stage != "" {
+				stage = me.Stage
+			}
+			metrics.IncrStatestoreRunMaintenanceErrorsCounter(context.Background(), 1, metrics.CounterOpt{
+				PkgName: storemetrics.PkgName,
+				Tags:    map[string]any{"stage": stage},
+			})
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := maintWarn.Fail(mono, wall, err); shouldLog {
+				slog.Warn("cluster: run engine maintenance error",
+					"node_id", nodeID,
+					"shard_id", shardID,
+					"stage", stage,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", err,
+				)
+			}
+		}
 		if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval == 0 {
-			nodeID := n.cfg.NodeID
-			shardID := sr.ShardID
 			opts = append(opts,
 				engine.WithBackgroundMaintenance(DefaultRunMaintInterval),
-				engine.WithMaintenanceErrorHandler(func(err error) {
-					slog.Warn("cluster: run engine maintenance error",
-						"node_id", nodeID,
-						"shard_id", shardID,
-						"err", err)
-				}),
+				engine.WithMaintenanceErrorHandler(maintErrHandler),
 			)
 		}
 		// Apply EngineOpts first so explicit NodeConfig.Run* overrides and
@@ -1894,16 +2236,9 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 		if n.cfg.RunMaintInterval < 0 {
 			opts = append(opts, engine.WithBackgroundMaintenance(0))
 		} else if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval > 0 {
-			nodeID := n.cfg.NodeID
-			shardID := sr.ShardID
 			opts = append(opts,
 				engine.WithBackgroundMaintenance(n.cfg.RunMaintInterval),
-				engine.WithMaintenanceErrorHandler(func(err error) {
-					slog.Warn("cluster: run engine maintenance error",
-						"node_id", nodeID,
-						"shard_id", shardID,
-						"err", err)
-				}),
+				engine.WithMaintenanceErrorHandler(maintErrHandler),
 			)
 		}
 		opts = append(opts,
@@ -1980,6 +2315,9 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 	if err != nil {
 		_ = ms.closeStore()
 		return nil, fmt.Errorf("cluster: create replica shard %d: %w", sr.ShardID, err)
+	}
+	if tail := rep.Tail(); tail != nil {
+		tail.SetShardMeta(sr.ShardID, sr.Kind)
 	}
 	ms.replica = rep
 	return ms, nil
@@ -2196,7 +2534,8 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 			cancel()
 		}()
 
-		backoff := 25 * time.Millisecond
+		backoff := defaultCatchupInitialBackoff
+		kindName := shardKindNames[shardKindIndex(ms.kind)]
 		for {
 			if catchupCtx.Err() != nil {
 				return
@@ -2211,9 +2550,11 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				return
 			}
 			if sr.Primary == "" {
-				if err := sleepClock(catchupCtx, n.clock, backoff); err != nil {
+				delay := jitteredCatchupRetryBackoff(n.clock, backoff)
+				if err := sleepClock(catchupCtx, n.clock, delay); err != nil {
 					return
 				}
+				backoff = min(backoff*2, defaultCatchupMaxBackoff)
 				continue
 			}
 
@@ -2224,6 +2565,18 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				ms.catchupDoneEpoch = sr.Epoch
 				ms.catchupDoneTerm = sr.Term
 				ms.catchupMu.Unlock()
+				if ms.catchupWarn != nil {
+					if recovered, prevConsec, suppressed := ms.catchupWarn.Succeed(); recovered {
+						slog.Info("cluster: shard catchup recovered",
+							"node_id", n.cfg.NodeID,
+							"shard_id", ms.shardID,
+							"shard_kind", kindName,
+							"attempts", ms.catchupAttempts.Load(),
+							"prev_consecutive_errs", prevConsec,
+							"suppressed", suppressed,
+						)
+					}
+				}
 				// Immediately wake the heartbeat reporter so the coordinator
 				// observes the post-catchup follower role instead of a stale
 				// catchup report.
@@ -2233,10 +2586,34 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				}
 				return
 			}
-			if err := sleepClock(catchupCtx, n.clock, backoff); err != nil {
+			if catchupCtx.Err() != nil {
 				return
 			}
-			backoff = min(backoff*2, 250*time.Millisecond)
+			attempt := ms.catchupAttempts.Add(1)
+			metrics.IncrStatestoreCatchupRetriesCounter(catchupCtx, 1, metrics.CounterOpt{
+				PkgName: storemetrics.PkgName,
+				Tags:    map[string]any{"shard_kind": kindName},
+			})
+			delay := jitteredCatchupRetryBackoff(n.clock, backoff)
+			if ms.catchupWarn != nil {
+				mono, wall := n.clockTimes()
+				if shouldLog, consecutive, suppressed := ms.catchupWarn.Fail(mono, wall, err); shouldLog {
+					slog.Warn("cluster: shard catchup failed, retrying",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"shard_kind", kindName,
+						"attempt", attempt,
+						"consecutive_errs", consecutive,
+						"suppressed", suppressed,
+						"backoff", delay,
+						"err", err,
+					)
+				}
+			}
+			if err := sleepClock(catchupCtx, n.clock, delay); err != nil {
+				return
+			}
+			backoff = min(backoff*2, defaultCatchupMaxBackoff)
 		}
 	}()
 }
@@ -3382,6 +3759,24 @@ func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
 		// Drop gracefully under extreme backlog; promotion rescan provides
 		// defense-in-depth re-emission.
 		n.metrics.recordTombstoneRetry("dropped")
+		dropped := n.tombstoneDroppedTotal.Add(1)
+		n.setLastTombstoneErr("tombstone outbox queue full")
+		metrics.IncrStatestoreTombstoneOutboxFailuresCounter(context.Background(), 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"reason": "queue_full"},
+		})
+		if n.tombstoneDropWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.tombstoneDropWarn.Fail(mono, wall, errors.New("tombstone outbox queue full")); shouldLog {
+				slog.Warn("cluster: idem tombstone outbox queue full, dropping entry",
+					"node_id", n.cfg.NodeID,
+					"run_id", item.RunID,
+					"dropped_total", dropped,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+				)
+			}
+		}
 	}
 }
 
@@ -3506,9 +3901,10 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 
 	backoff := defaultIdemTombstoneInitialBackoff
 	var (
-		lastErr    error
-		lastErrMsg string
-		attempts   int
+		lastErr        error
+		lastErrMsg     string
+		lastFailReason = "rpc_err"
+		attempts       int
 	)
 
 	for attempt := range defaultIdemTombstoneAttempts {
@@ -3526,10 +3922,12 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 			respErrMsg string
 			refresh    bool
 			permanent  bool
+			noPrimary  bool
 		)
 
 		idemRow, ok := tbl.RouteIdem(info.GlobalKey.Namespace, info.GlobalKey.Key)
 		if !ok || idemRow.Primary == "" {
+			noPrimary = true
 			respErrMsg = "no primary for idem shard"
 			refresh = true
 		} else {
@@ -3569,6 +3967,7 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 
 		lastErr = rpcErr
 		lastErrMsg = respErrMsg
+		lastFailReason = classifyTombstoneFailReason(noPrimary, rpcErr, respErrMsg, permanent)
 
 		if permanent {
 			n.metrics.recordTombstoneRetry("exhausted")
@@ -3588,11 +3987,23 @@ func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.De
 			n.metrics.recordTombstoneRetry("exhausted")
 		}
 	}
+	n.tombstoneExhaustedTotal.Add(1)
+	if lastErr != nil {
+		n.setLastTombstoneErr(lastErr.Error())
+	} else if lastErrMsg != "" {
+		n.setLastTombstoneErr(lastErrMsg)
+	}
+	metrics.IncrStatestoreTombstoneOutboxFailuresCounter(context.Background(), 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags:    map[string]any{"reason": lastFailReason},
+	})
 	// the Idem shard keeps the key live for the deleted run, so a duplicate
 	// event can create the run again.
 	slog.Error("cluster: idem tombstone delivery failed",
+		"node_id", n.cfg.NodeID,
 		"run_id", info.RunID,
 		"namespace", info.GlobalKey.Namespace,
+		"reason", lastFailReason,
 		"attempts", attempts,
 		"err", lastErr,
 		"resp_err", lastErrMsg,
@@ -3691,8 +4102,40 @@ func (n *Node) reemitIdemTombstonesForShard(idemShardID uint32) {
 				// a failed delivery means the Idem shard is down again.  the next
 				// primary or term change starts the resend again.
 				if !n.deliverIdemTombstoneWithRetry(n.nodeCtx, item) {
+					metrics.IncrStatestoreTombstoneReemitRunsCounter(context.Background(), 1, metrics.CounterOpt{
+						PkgName: storemetrics.PkgName,
+						Tags:    map[string]any{"result": "err"},
+					})
+					if n.nodeCtx.Err() == nil && !n.isClosed() && n.tombstoneReemitWarn != nil {
+						mono, wall := n.clockTimes()
+						if shouldLog, consecutive, suppressed := n.tombstoneReemitWarn.Fail(mono, wall, errors.New("tombstone recovery reemit aborted")); shouldLog {
+							slog.Warn("cluster: idem tombstone recovery reemit aborted",
+								"node_id", n.cfg.NodeID,
+								"idem_shard_id", idemShardID,
+								"run_id", item.RunID,
+								"consecutive_errs", consecutive,
+								"suppressed", suppressed,
+							)
+						}
+					}
 					return
 				}
+			}
+		}
+	}
+	if n.nodeCtx.Err() == nil {
+		metrics.IncrStatestoreTombstoneReemitRunsCounter(context.Background(), 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "ok"},
+		})
+		if n.tombstoneReemitWarn != nil {
+			if recovered, prevConsec, suppressed := n.tombstoneReemitWarn.Succeed(); recovered {
+				slog.Info("cluster: idem tombstone recovery reemit recovered",
+					"node_id", n.cfg.NodeID,
+					"idem_shard_id", idemShardID,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed", suppressed,
+				)
 			}
 		}
 	}

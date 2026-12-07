@@ -15,38 +15,64 @@ import (
 // shard counts by role and kind, shared WAL stats, KV overlay metrics, and
 // TCP transport telemetry when running over tcp.Transport.
 type NodeStatus struct {
-	NodeID                  string                        `json:"node_id"`
-	Addr                    string                        `json:"addr"`
-	AZ                      string                        `json:"az,omitempty"`
-	BootID                  string                        `json:"boot_id,omitempty"`
-	Voter                   bool                          `json:"voter"`
-	Closed                  bool                          `json:"closed"`
-	TableVersion            uint64                        `json:"table_version"`
-	TotalShards             int                           `json:"total_shards"`
-	MountedShards           int                           `json:"mounted_shards"`
-	OpenPrimaries           int                           `json:"open_primaries"`
-	PrimariesByKind         map[string]int                `json:"primaries_by_kind"`
-	FollowersByKind         map[string]int                `json:"followers_by_kind"`
-	WAL                     wal.Stats                     `json:"wal"`
-	KV                      KVNodeMetrics                 `json:"kv"`
-	RunIndexBudgetBytes     int64                         `json:"run_index_budget_bytes,omitempty"`
-	RunIndexBudgetUsedBytes int64                         `json:"run_index_budget_used_bytes,omitempty"`
-	RunIndexSoftPressure    bool                          `json:"run_index_soft_pressure,omitempty"`
-	RunIndexSoftRejects     uint64                        `json:"run_index_soft_rejects,omitempty"`
-	Transport               *tcp.TransportMetricsSnapshot `json:"transport,omitempty"`
+	NodeID                   string                        `json:"node_id"`
+	Addr                     string                        `json:"addr"`
+	AZ                       string                        `json:"az,omitempty"`
+	BootID                   string                        `json:"boot_id,omitempty"`
+	Voter                    bool                          `json:"voter"`
+	Closed                   bool                          `json:"closed"`
+	TableVersion             uint64                        `json:"table_version"`
+	ReconciledVersion        uint64                        `json:"reconciled_version,omitempty"`
+	ReconcileConsecutiveErrs int64                         `json:"reconcile_consecutive_errs,omitempty"`
+	LastReconcileErr         string                        `json:"last_reconcile_err,omitempty"`
+	LastReconcileErrAt       int64                         `json:"last_reconcile_err_at,omitempty"`
+	ReportConsecutiveErrs    int64                         `json:"report_consecutive_errs,omitempty"`
+	LastReportErr            string                        `json:"last_report_err,omitempty"`
+	LastReportErrAt          int64                         `json:"last_report_err_at,omitempty"`
+	LastReportOKAt           int64                         `json:"last_report_ok_at,omitempty"`
+	MinLeaseRemainingMS      int64                         `json:"min_lease_remaining_ms,omitempty"`
+	TotalShards              int                           `json:"total_shards"`
+	MountedShards            int                           `json:"mounted_shards"`
+	OpenPrimaries            int                           `json:"open_primaries"`
+	PrimariesByKind          map[string]int                `json:"primaries_by_kind"`
+	FollowersByKind          map[string]int                `json:"followers_by_kind"`
+	WAL                      wal.Stats                     `json:"wal"`
+	WALReclaimErrors         uint64                        `json:"wal_reclaim_errors,omitempty"`
+	LastWALReclaimErr        string                        `json:"last_wal_reclaim_err,omitempty"`
+	LastWALReclaimErrAt      int64                         `json:"last_wal_reclaim_err_at,omitempty"`
+	WALAutoSyncShards        int                           `json:"wal_autosync_shards,omitempty"`
+	DiskFreeBytes            uint64                        `json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes           uint64                        `json:"disk_total_bytes,omitempty"`
+	KV                       KVNodeMetrics                 `json:"kv"`
+	RunIndexBudgetBytes      int64                         `json:"run_index_budget_bytes,omitempty"`
+	RunIndexBudgetUsedBytes  int64                         `json:"run_index_budget_used_bytes,omitempty"`
+	RunIndexSoftPressure     bool                          `json:"run_index_soft_pressure,omitempty"`
+	RunIndexSoftRejects      uint64                        `json:"run_index_soft_rejects,omitempty"`
+	ReplByteBudgetUsedBytes  int64                         `json:"repl_byte_budget_used_bytes,omitempty"`
+	ReplByteBudgetLimitBytes int64                         `json:"repl_byte_budget_limit_bytes,omitempty"`
+	TombstoneQueueDepth      int64                         `json:"tombstone_queue_depth,omitempty"`
+	TombstoneDroppedTotal    uint64                        `json:"tombstone_dropped_total,omitempty"`
+	TombstoneExhaustedTotal  uint64                        `json:"tombstone_exhausted_total,omitempty"`
+	LastTombstoneErr         string                        `json:"last_tombstone_err,omitempty"`
+	Transport                *tcp.TransportMetricsSnapshot `json:"transport,omitempty"`
+	Controller               *ControllerDebug              `json:"controller,omitempty"`
 }
 
 // PeerReplDebug reports live replication progress and latency for one peer
 // follower tracked by a primary shard's Replicator.
 type PeerReplDebug struct {
-	NodeID          string `json:"node_id"`
-	InSync          bool   `json:"in_sync"`
-	Expanding       bool   `json:"expanding"`
-	AckedLSN        uint64 `json:"acked_lsn"`
-	AppliedLSN      uint64 `json:"applied_lsn"`
-	LagLSN          uint64 `json:"lag_lsn"`
-	AckP99US        uint64 `json:"ack_p99_us,omitempty"`
-	ConsecutiveErrs int    `json:"consecutive_errs,omitempty"`
+	NodeID              string `json:"node_id"`
+	InSync              bool   `json:"in_sync"`
+	Expanding           bool   `json:"expanding"`
+	AckedLSN            uint64 `json:"acked_lsn"`
+	AppliedLSN          uint64 `json:"applied_lsn"`
+	LagLSN              uint64 `json:"lag_lsn"`
+	AckP99US            uint64 `json:"ack_p99_us,omitempty"`
+	ConsecutiveErrs     int    `json:"consecutive_errs,omitempty"`
+	LastErr             string `json:"last_err,omitempty"`
+	LastErrAt           int64  `json:"last_err_at,omitempty"`
+	OverlayBackpressure bool   `json:"overlay_backpressure,omitempty"`
+	TruncateAttempts    int    `json:"truncate_attempts,omitempty"`
 }
 
 // ShardDebug is a read-only operational snapshot of one mounted shard replica.
@@ -68,9 +94,18 @@ type ShardDebug struct {
 	AppliedLSN                 uint64             `json:"applied_lsn"`
 	ApplyLagLSN                uint64             `json:"apply_lag_lsn"`
 	NeedsCatchup               bool               `json:"needs_catchup,omitempty"`
+	ApplyDiverged              bool               `json:"apply_diverged,omitempty"`
+	CatchupAttempts            uint64             `json:"catchup_attempts,omitempty"`
+	CatchupConsecutiveErrs     int64              `json:"catchup_consecutive_errs,omitempty"`
+	LastCatchupErr             string             `json:"last_catchup_err,omitempty"`
+	LastCatchupErrAt           int64              `json:"last_catchup_err_at,omitempty"`
+	ActiveCatchupSessions      int                `json:"active_catchup_sessions,omitempty"`
+	LastProposalErr            string             `json:"last_proposal_err,omitempty"`
+	LeaseRemainingMS           int64              `json:"lease_remaining_ms,omitempty"`
 	UnhealthyErr               string             `json:"unhealthy_err,omitempty"`
 	TailBytes                  int                `json:"tail_bytes,omitempty"`
 	TailRecords                int                `json:"tail_records,omitempty"`
+	TailOverflowedSubscribers  uint64             `json:"tail_overflowed_subscribers,omitempty"`
 	RunIndexLive               int64              `json:"run_index_live,omitempty"`
 	RunIndexTombstones         int64              `json:"run_index_tombstones,omitempty"`
 	RunIndexHot                int64              `json:"run_index_hot,omitempty"`
@@ -81,8 +116,37 @@ type ShardDebug struct {
 	HotSlabBytes               int64              `json:"hot_slab_bytes,omitempty"`
 	HotSlabCapacity            int64              `json:"hot_slab_capacity,omitempty"`
 	ColdBlocks                 int64              `json:"cold_blocks,omitempty"`
+	MaintErrors                uint64             `json:"maint_errors,omitempty"`
+	MaintErrorsByStage         map[string]uint64  `json:"maint_errors_by_stage,omitempty"`
+	LastMaintErr               string             `json:"last_maint_err,omitempty"`
+	LastMaintStage             string             `json:"last_maint_stage,omitempty"`
+	LastMaintErrAt             int64              `json:"last_maint_err_at,omitempty"`
+	ColdHalted                 bool               `json:"cold_halted,omitempty"`
+	ColdHaltErr                string             `json:"cold_halt_err,omitempty"`
+	ColdReadErrors             uint64             `json:"cold_read_errors,omitempty"`
+	ColdWriteErrors            uint64             `json:"cold_write_errors,omitempty"`
+	ColdDefragErrors           uint64             `json:"cold_defrag_errors,omitempty"`
 	KVOverlayBytes             int64              `json:"kv_overlay_bytes,omitempty"`
 	KVOverlayBudget            int64              `json:"kv_overlay_budget,omitempty"`
+	KVApplyErrors              uint64             `json:"kv_apply_errors,omitempty"`
+	KVFlushErrors              uint64             `json:"kv_flush_errors,omitempty"`
+	KVLastApplyErr             string             `json:"kv_last_apply_err,omitempty"`
+	KVLastFlushErr             string             `json:"kv_last_flush_err,omitempty"`
+	KVPebbleCompactionErrors   uint64             `json:"kv_pebble_compaction_errors,omitempty"`
+	KVPebbleFlushErrors        uint64             `json:"kv_pebble_flush_errors,omitempty"`
+	KVPebbleOtherBgErrors      uint64             `json:"kv_pebble_other_bg_errors,omitempty"`
+	KVPebbleWriteStalls        uint64             `json:"kv_pebble_write_stalls,omitempty"`
+	KVPebbleWriteStallsActive  int32              `json:"kv_pebble_write_stalls_active,omitempty"`
+	KVPebbleLastBgErr          string             `json:"kv_pebble_last_bg_err,omitempty"`
+	IdemOverlayItems           int64              `json:"idem_overlay_items,omitempty"`
+	IdemPersistErrors          uint64             `json:"idem_persist_errors,omitempty"`
+	IdemLastPersistErr         string             `json:"idem_last_persist_err,omitempty"`
+	IdemPebbleCompactionErrors uint64             `json:"idem_pebble_compaction_errors,omitempty"`
+	IdemPebbleFlushErrors      uint64             `json:"idem_pebble_flush_errors,omitempty"`
+	IdemPebbleOtherBgErrors    uint64             `json:"idem_pebble_other_bg_errors,omitempty"`
+	IdemPebbleWriteStalls      uint64             `json:"idem_pebble_write_stalls,omitempty"`
+	IdemPebbleWriteStallsActive int32             `json:"idem_pebble_write_stalls_active,omitempty"`
+	IdemPebbleLastBgErr        string             `json:"idem_pebble_last_bg_err,omitempty"`
 	Peers                      []PeerReplDebug    `json:"peers,omitempty"`
 	TopKSummary                *topk.TopKSnapshot `json:"topk_summary,omitempty"`
 }
@@ -103,16 +167,38 @@ func (n *Node) Status() NodeStatus {
 
 	tbl := n.currentTable()
 	out := NodeStatus{
-		NodeID:          n.cfg.NodeID,
-		Addr:            n.cfg.Addr,
-		AZ:              n.cfg.AZ,
-		BootID:          n.cfg.BootID,
-		Voter:           n.cfg.Voter,
-		Closed:          closed,
-		MountedShards:   len(replicas),
-		PrimariesByKind: make(map[string]int),
-		FollowersByKind: make(map[string]int),
-		KV:              n.KVMetrics(),
+		NodeID:                  n.cfg.NodeID,
+		Addr:                    n.cfg.Addr,
+		AZ:                      n.cfg.AZ,
+		BootID:                  n.cfg.BootID,
+		Voter:                   n.cfg.Voter,
+		Closed:                  closed,
+		ReconciledVersion:       n.reconciledVersion.Load(),
+		LastReportOKAt:          n.lastReportOKAt.Load(),
+		MinLeaseRemainingMS:     n.minPrimaryLeaseRemainingMS(),
+		MountedShards:           len(replicas),
+		PrimariesByKind:         make(map[string]int),
+		FollowersByKind:         make(map[string]int),
+		WALReclaimErrors:        n.walReclaimErrors.Load(),
+		KV:                      n.KVMetrics(),
+		TombstoneQueueDepth:     n.tombstoneQueueDepth(),
+		TombstoneDroppedTotal:   n.tombstoneDroppedTotal.Load(),
+		TombstoneExhaustedTotal: n.tombstoneExhaustedTotal.Load(),
+	}
+	if n.reconcileWarn != nil {
+		out.ReconcileConsecutiveErrs, out.LastReconcileErr, out.LastReconcileErrAt = n.reconcileWarn.Snapshot()
+	}
+	if n.reportWarn != nil {
+		out.ReportConsecutiveErrs, out.LastReportErr, out.LastReportErrAt = n.reportWarn.Snapshot()
+	}
+	if n.walReclaimWarn != nil {
+		_, out.LastWALReclaimErr, out.LastWALReclaimErrAt = n.walReclaimWarn.Snapshot()
+	}
+	if msg := n.lastTombstoneErr.Load(); msg != nil {
+		out.LastTombstoneErr = *msg
+	}
+	if n.cfg.DataDir != "" {
+		out.DiskFreeBytes, out.DiskTotalBytes = diskSpaceForPath(n.cfg.DataDir)
 	}
 	if tbl != nil {
 		out.TableVersion = tbl.Version
@@ -145,12 +231,23 @@ func (n *Node) Status() NodeStatus {
 		out.RunIndexSoftPressure = n.runIndexBudget.SoftPressure()
 		out.RunIndexSoftRejects = n.runIndexBudget.SoftRejects()
 	}
-	if n.walCoord != nil && n.walCoord.WAL() != nil {
-		out.WAL = n.walCoord.WAL().Stats()
+	if n.replByteBudget != nil {
+		out.ReplByteBudgetUsedBytes = n.replByteBudget.UsedBytes()
+		out.ReplByteBudgetLimitBytes = n.replByteBudget.Limit()
+	}
+	if n.walCoord != nil {
+		out.WALAutoSyncShards = n.walCoord.AutoSyncCount()
+		if w := n.walCoord.WAL(); w != nil {
+			out.WAL = w.Stats()
+		}
 	}
 	if tp, ok := n.transport.(transportMetricsProvider); ok {
 		snap := tp.MetricsSnapshot()
 		out.Transport = &snap
+	}
+	if n.cfg.Controller != nil {
+		ctrlSnap := n.cfg.Controller.DebugSnapshot()
+		out.Controller = &ctrlSnap
 	}
 	return out
 }
@@ -209,10 +306,14 @@ func (n *Node) allShardsDebug(includeTopKLists bool) []ShardDebug {
 
 func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bool) ShardDebug {
 	sd := ShardDebug{
-		ShardID: ms.shardID,
-		Kind:    ms.kind.String(),
-		Mode:    ModeInit.String(),
-		Role:    "follower",
+		ShardID:         ms.shardID,
+		Kind:            ms.kind.String(),
+		Mode:            ModeInit.String(),
+		Role:            "follower",
+		CatchupAttempts: ms.catchupAttempts.Load(),
+	}
+	if ms.catchupWarn != nil {
+		sd.CatchupConsecutiveErrs, sd.LastCatchupErr, sd.LastCatchupErrAt = ms.catchupWarn.Snapshot()
 	}
 
 	if rep := ms.replica; rep != nil {
@@ -220,6 +321,19 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		sd.Open = rep.IsOpen()
 		sd.Fenced = rep.store.IsFenced()
 		sd.NeedsCatchup = rep.NeedsCatchup()
+		sd.ActiveCatchupSessions = rep.ActiveCatchupSessions()
+		sd.LastProposalErr = rep.LastProposalErr()
+		if fol := rep.Follower(); fol != nil {
+			sd.ApplyDiverged = fol.ApplyDiverged()
+		}
+		if rep.Mode() == ModePrimary && rep.IsOpen() {
+			if l := rep.Lease(); l != nil {
+				nowMono, _ := n.clockTimes()
+				if rem := l.Remaining(nowMono); rem > 0 {
+					sd.LeaseRemainingMS = rem.Milliseconds()
+				}
+			}
+		}
 		if err := rep.storeUnhealthy(); err != nil {
 			sd.UnhealthyErr = err.Error()
 		}
@@ -244,9 +358,16 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			ts := tail.Stats()
 			sd.TailBytes = ts.Bytes
 			sd.TailRecords = ts.Records
+			sd.TailOverflowedSubscribers = tail.OverflowedSubscribers()
 		}
 		if r := rep.Replicator(); r != nil {
-			sd.Peers = r.PeerDebugStats()
+			statuses := r.PeerStatuses()
+			if len(statuses) > 0 {
+				sd.Peers = make([]PeerReplDebug, 0, len(statuses))
+				for _, st := range statuses {
+					sd.Peers = append(sd.Peers, PeerReplDebug(st))
+				}
+			}
 		}
 	}
 
@@ -286,6 +407,18 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 
 		cs := ms.eng.ColdStats()
 		sd.ColdBlocks = cs.AllocatedColdBlocks + cs.AllocatedJumboBlocks
+
+		es := ms.eng.Stats()
+		sd.MaintErrors = es.MaintErrors
+		sd.MaintErrorsByStage = es.MaintErrorsByStage
+		sd.LastMaintErr = es.LastMaintErr
+		sd.LastMaintStage = es.LastMaintStage
+		sd.LastMaintErrAt = es.LastMaintErrAt
+		sd.ColdHalted = es.ColdHalted
+		sd.ColdHaltErr = es.ColdHaltErr
+		sd.ColdReadErrors = es.ColdReadErrors
+		sd.ColdWriteErrors = es.ColdWriteErrors
+		sd.ColdDefragErrors = es.ColdDefragErrors
 	}
 
 	if ms.kv != nil {
@@ -293,11 +426,34 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			sd.KVOverlayBytes = kvTbl.OverlayBytes()
 			sd.KVOverlayBudget = kvTbl.OverlayBudget()
 		}
+		hs := ms.kv.HealthStats()
+		sd.KVApplyErrors = hs.ApplyErrors
+		sd.KVFlushErrors = hs.FlushErrors
+		sd.KVLastApplyErr = hs.LastApplyErr
+		sd.KVLastFlushErr = hs.LastFlushErr
+		sd.KVPebbleCompactionErrors = hs.Pebble.CompactionErrors
+		sd.KVPebbleFlushErrors = hs.Pebble.FlushErrors
+		sd.KVPebbleOtherBgErrors = hs.Pebble.OtherBgErrors
+		sd.KVPebbleWriteStalls = hs.Pebble.WriteStallCount
+		sd.KVPebbleWriteStallsActive = hs.Pebble.WriteStallsActive
+		sd.KVPebbleLastBgErr = hs.Pebble.LastBgErr
 		if n.walCoord != nil && n.walCoord.WAL() != nil {
 			if wc := n.walCoord.WAL().CommittedLSN(ms.shardID); wc > sd.CommittedLSN {
 				sd.CommittedLSN = wc
 			}
 		}
+	}
+	if ms.idem != nil {
+		hs := ms.idem.HealthStats()
+		sd.IdemOverlayItems = hs.OverlayItems
+		sd.IdemPersistErrors = hs.PersistErrors
+		sd.IdemLastPersistErr = hs.LastPersistErr
+		sd.IdemPebbleCompactionErrors = hs.CompactionErrors
+		sd.IdemPebbleFlushErrors = hs.FlushErrors
+		sd.IdemPebbleOtherBgErrors = hs.OtherBgErrors
+		sd.IdemPebbleWriteStalls = hs.WriteStallCount
+		sd.IdemPebbleWriteStallsActive = hs.WriteStallsActive
+		sd.IdemPebbleLastBgErr = hs.LastBgErr
 	}
 	if sd.CommittedLSN > sd.AppliedLSN {
 		sd.ApplyLagLSN = sd.CommittedLSN - sd.AppliedLSN

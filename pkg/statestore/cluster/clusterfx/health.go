@@ -61,7 +61,8 @@ type DebugRaftSummary struct {
 // DebugStatusResponse is the JSON payload served by GET /debug/status.
 type DebugStatusResponse struct {
 	cluster.NodeStatus
-	Raft *DebugRaftSummary `json:"raft,omitempty"`
+	Raft       *DebugRaftSummary        `json:"raft,omitempty"`
+	Controller *cluster.ControllerDebug `json:"controller,omitempty"`
 }
 
 // DebugRaftResponse is the JSON payload served by GET /debug/raft.
@@ -352,6 +353,12 @@ func (s *Store) handleDebugStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	resp := DebugStatusResponse{
 		NodeStatus: node.Status(),
+	}
+	if ctrl := s.Controller(); ctrl != nil {
+		snap := ctrl.DebugSnapshot()
+		resp.Controller = &snap
+	} else if resp.NodeStatus.Controller != nil {
+		resp.Controller = resp.NodeStatus.Controller
 	}
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		rs := rc.RaftStats()
