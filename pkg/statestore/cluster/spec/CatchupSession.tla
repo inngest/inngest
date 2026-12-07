@@ -1,0 +1,656 @@
+--------------------------- MODULE CatchupSession ---------------------------
+(*
+ * one catchup session of one follower against one primary, with a client
+ * that keeps writing.  the code is catchup.go and tail.go in
+ * pkg/statestore/cluster.
+ *
+ * the primary.
+ *   - the Tail keeps the last MaxTail records.  a write evicts the oldest
+ *     record.
+ *   - HandleCatchupStart subscribes to the Tail at the head.  the subscriber
+ *     channel takes BufSize records.  the Tail never waits for a reader.  a
+ *     write to a full channel closes it and marks it overflowed.
+ *   - runCatchupLiveStream takes at most BatchMax records from the channel,
+ *     sends them as one live batch, and waits for the answer before it reads
+ *     again.  when the channel is closed by an overflow, the stream aborts
+ *     the session.  when the follower answers that it is closing, the stream
+ *     detaches the subscriber and stops.
+ *   - HandleCatchupDone rejects the session when the subscriber overflowed,
+ *     when the session was aborted, or for a stall or a lost primary role.
+ *     otherwise it registers the follower as expanding from AppliedLSN+1.
+ *   - the replicator sends AppliedLSN+1 and the rest of the Tail to an
+ *     expanding follower.  when AppliedLSN+1 is no longer in the Tail, the
+ *     follower must run catchup again.  after the follower acks the batch,
+ *     the follower is InSync.
+ *
+ * the follower.
+ *   - a delta session starts when the follower is at most DeltaCap records
+ *     behind.  the primary sends the missing records in the start reply.
+ *     a full session copies the snapshot in CopySteps steps.
+ *   - live batches go to catchupWAL while the session runs.
+ *   - phase 3a replays catchupWAL while the live stream stays open.  it
+ *     stops after MaxPasses passes, or when a later pass finds at most
+ *     Converged records left.
+ *   - phase 3b sets the receiver to closing, replays the rest of catchupWAL
+ *     and sends CatchupDone.
+ *   - a failed session makes the follower start a new one.
+ *
+ * time.  two rates bound the client.  StreamRate is the most writes between
+ * two live batches of a running stream, except for MaxBursts writes in the
+ * whole behaviour.  MaxBurst is the most writes per follower step that does
+ * real work (an RPC, a copy chunk, or a replay batch of ReplayBatch records).
+ * with ReplayCreditByRecords a replay step of k records gives k * MaxBurst /
+ * ReplayBatch writes, rounded up.  without DesignA3 the ASSUME requires
+ * MaxBurst < ReplayBatch.  with a larger MaxBurst a replay pass does not make
+ * the catchupWAL backlog smaller.
+ *
+ * design A3, with DesignA3.  the code does not do this.  phase 3a keeps the
+ * live stream open until catchupWAL has at most CloseAt records left, or
+ * until Budget3a replay steps ran.  when PaceAfter passes in a row find no
+ * smaller backlog, the primary paces the client to PacedBurst writes per
+ * follower step until the session ends.
+ *
+ * all positions are lags behind the Tail head.  a write adds one to each lag.
+ * this keeps the state space finite while the client writes for ever.
+ *
+ * abstractions.  one shard, one follower, no crashes, no term changes, no
+ * divergence, no byte sizes.  the delta records are applied in the start
+ * step.  the shared WAL always has the delta range, so only DeltaCap decides
+ * between delta and full.  MaxRejects bounds the rejects for a stall or a
+ * lost primary role.  MaxStalls bounds the follower pauses.
+ *
+ * configs.
+ *   - CatchupSession.cfg must pass.
+ *   - CatchupSession_LiveStreamRate.cfg has StreamRate > BatchMax.  it fails
+ *     EventuallyInSync.
+ *   - CatchupSession_SlowReplay.cfg writes 2 records per 3 replayed with a
+ *     small Tail.  it fails EventuallyInSync.
+ *   - CatchupSession_BugNoUnsubscribeOnClosing.cfg must fail EventuallyInSync.
+ *   - CatchupSession_BugCloseBeforeReplay.cfg must fail EventuallyInSync.
+ *   - CatchupSession_DesignA3.cfg adds design A3 at slow replay rates.  it
+ *     passes.
+ *   - CatchupSession_DesignA3_BudgetExpires.cfg has a smaller Budget3a.  it
+ *     fails EventuallyInSync.
+ *   - CatchupSession_DesignA3_FalsePacing.cfg fails NoPacingWhenReplayFaster.
+ *
+ * run.
+ *   everystate -workers 14 -config CatchupSession.cfg CatchupSession.tla
+ *)
+EXTENDS Naturals
+
+CONSTANTS
+    MaxTail,                      \* records in the Tail ring
+    BufSize,                      \* records in the subscriber channel
+    BatchMax,                     \* records in one live batch, defaultCatchupLiveBatchMax
+    StreamRate,                   \* client writes between two live batches
+    MaxBursts,                    \* writes above StreamRate in the whole behaviour
+    MaxBurst,                     \* client writes per follower work step
+    ReplayBatch,                  \* records that one replay step applies
+    CopySteps,                    \* follower steps of a full snapshot copy
+    DeltaCap,                     \* largest lag that a delta session accepts
+    MaxPasses,                    \* phase 3a passes, catchupPreCloseMaxPasses
+    Converged,                    \* catchupPreCloseConvergedRecords
+    MaxRejects,                   \* CatchupDone rejects for a stall or a lost role
+    MaxStalls,                    \* follower pauses that give the client MaxBurst writes
+    LagCap,                       \* lags at or above LagCap are stored as LagCap
+    BugNoUnsubscribeOnClosing,    \* the stream stops on closing and keeps the subscriber
+    BugCloseBeforeReplay,         \* phase 3b starts with no phase 3a replay
+    DesignA3,                     \* the close rule and write pacing of design A3
+    CloseAt,                      \* A3 closes when catchupWAL has at most CloseAt records left
+    Budget3a,                     \* A3 closes after this many phase 3a replay steps
+    PaceAfter,                    \* A3 paces after this many passes with no smaller gap
+    PacedBurst,                   \* client writes per follower work step while paced
+    ReplayCreditByRecords         \* a replay step of fewer records gives fewer writes
+
+ASSUME
+    /\ MaxTail \in Nat \ {0}
+    /\ BufSize \in Nat \ {0}
+    /\ BatchMax \in Nat \ {0}
+    /\ StreamRate \in Nat \ {0}
+    /\ MaxBursts \in Nat
+    /\ MaxBurst \in Nat \ {0}
+    /\ ReplayBatch \in Nat \ {0}
+    /\ DesignA3 \/ MaxBurst < ReplayBatch
+    /\ DesignA3 \in BOOLEAN
+    /\ CloseAt \in Nat
+    /\ Budget3a \in Nat \ {0}
+    /\ PaceAfter \in Nat \ {0}
+    /\ PacedBurst \in 1..MaxBurst
+    /\ PacedBurst < ReplayBatch
+    /\ CopySteps \in Nat
+    /\ DeltaCap \in Nat
+    /\ MaxPasses \in Nat \ {0}
+    /\ Converged \in Nat
+    /\ MaxRejects \in Nat
+    /\ MaxStalls \in Nat
+    /\ LagCap > MaxTail /\ LagCap > DeltaCap
+    /\ BugNoUnsubscribeOnClosing \in BOOLEAN
+    /\ BugCloseBeforeReplay \in BOOLEAN
+    /\ ReplayCreditByRecords \in BOOLEAN
+
+VARIABLES
+    credit,       \* writes that the client can make before the next follower step
+    sinceSend,    \* writes since the stream sent its last live batch
+    bursts,       \* writes above StreamRate so far
+    fPhase,       \* the follower phase
+    appliedLag,   \* head minus the applied LSN of the follower
+    snapLag,      \* head minus snapLSN of a full session
+    walLag,       \* head minus the last LSN in catchupWAL
+    targetLag,    \* head minus the last LSN that the current replay pass applies
+    sentLag,      \* head minus the last LSN that the replicator sent
+    replaying,    \* a phase 3a pass is in progress
+    passes,       \* phase 3a passes done
+    copyLeft,     \* copy steps left in a full session
+    recvClosing,  \* the follower receiver refuses live batches
+    sub,          \* the Tail subscriber of the session
+    buf,          \* records in the subscriber channel
+    streamOn,     \* runCatchupLiveStream runs
+    inflight,     \* a live batch waits for its answer
+    inflightLag,  \* head minus the last LSN in the live batch
+    aborted,      \* the primary aborted the session
+    rejects,      \* CatchupDone rejects for a stall or a lost role
+    stalls,       \* follower pauses so far
+    gap,          \* the follower applied a record past one that it did not get
+    steps3a,      \* A3 phase 3a replay steps in this session
+    prevGap,      \* A3 catchupWAL backlog at the start of the previous pass
+    noShrink,     \* A3 passes in a row with no smaller backlog
+    paced,        \* A3 paces the client writes of the shard
+    pacedEver     \* A3 paced the client at least once
+
+vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
+          sentLag, replaying, passes, copyLeft, recvClosing, sub, buf,
+          streamOn, inflight, inflightLag, aborted, rejects, stalls, gap,
+          steps3a, prevGap, noShrink, paced, pacedEver>>
+
+a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver>>
+
+Phases == {"idle", "copy", "pre", "post", "doneSent", "expanding", "acking",
+           "insync"}
+SessionPhases == {"copy", "pre", "post", "doneSent"}
+Lags == 0..LagCap
+
+Min(a, b) == IF a < b THEN a ELSE b
+Inc(x) == IF x >= LagCap THEN LagCap ELSE x + 1
+
+TypeOK ==
+    /\ credit \in 0..MaxBurst
+    /\ sinceSend \in 0..(StreamRate + MaxBursts)
+    /\ bursts \in 0..MaxBursts
+    /\ fPhase \in Phases
+    /\ appliedLag \in Lags
+    /\ snapLag \in Lags
+    /\ walLag \in Lags
+    /\ targetLag \in Lags
+    /\ sentLag \in Lags
+    /\ replaying \in BOOLEAN
+    /\ passes \in 0..MaxPasses
+    /\ copyLeft \in 0..CopySteps
+    /\ recvClosing \in BOOLEAN
+    /\ sub \in {"none", "active", "overflowed"}
+    /\ buf \in 0..BufSize
+    /\ streamOn \in BOOLEAN
+    /\ inflight \in BOOLEAN
+    /\ inflightLag \in Lags
+    /\ aborted \in BOOLEAN
+    /\ rejects \in 0..MaxRejects
+    /\ stalls \in 0..MaxStalls
+    /\ gap \in BOOLEAN
+    /\ steps3a \in 0..Budget3a
+    /\ prevGap \in Lags
+    /\ noShrink \in 0..PaceAfter
+    /\ paced \in BOOLEAN
+    /\ pacedEver \in BOOLEAN
+
+InSync == fPhase = "insync"
+
+\* a fresh follower starts at LagCap and needs a full session.  a restarted
+\* follower can start close enough for a delta session.
+Init ==
+    /\ credit = MaxBurst
+    /\ sinceSend = 0
+    /\ bursts = 0
+    /\ fPhase = "idle"
+    /\ appliedLag \in {LagCap} \cup 0..(DeltaCap + 1)
+    /\ snapLag = 0
+    /\ walLag = 0
+    /\ targetLag = 0
+    /\ sentLag = 0
+    /\ replaying = FALSE
+    /\ passes = 0
+    /\ copyLeft = 0
+    /\ recvClosing = FALSE
+    /\ sub = "none"
+    /\ buf = 0
+    /\ streamOn = FALSE
+    /\ inflight = FALSE
+    /\ inflightLag = 0
+    /\ aborted = FALSE
+    /\ rejects = 0
+    /\ stalls = 0
+    /\ gap = FALSE
+    /\ steps3a = 0
+    /\ prevGap = LagCap
+    /\ noShrink = 0
+    /\ paced = FALSE
+    /\ pacedEver = FALSE
+
+\* A3 state of a new or ended session.  pacing ends with the session.
+ResetPacing ==
+    /\ steps3a' = 0
+    /\ prevGap' = LagCap
+    /\ noShrink' = 0
+    /\ paced' = FALSE
+    /\ UNCHANGED pacedEver
+
+\* the credit that a follower work step gives the client.
+Refill == IF paced THEN PacedBurst ELSE MaxBurst
+
+\* the credit of a replay step that applies k records.  with
+\* ReplayCreditByRecords a short last batch of a pass gives the client fewer
+\* writes, because it takes less time.
+ReplayRefill(k) ==
+    IF ReplayCreditByRecords
+      THEN (k * Refill + ReplayBatch - 1) \div ReplayBatch
+      ELSE Refill
+
+\* the state of a session that ended.
+EndSession ==
+    /\ sub' = "none"
+    /\ buf' = 0
+    /\ streamOn' = FALSE
+    /\ inflight' = FALSE
+    /\ inflightLag' = 0
+    /\ sinceSend' = 0
+    /\ walLag' = 0
+    /\ targetLag' = 0
+    /\ snapLag' = 0
+    /\ recvClosing' = FALSE
+    /\ replaying' = FALSE
+    /\ passes' = 0
+    /\ copyLeft' = 0
+    /\ ResetPacing
+
+-----------------------------------------------------------------------------
+\* the client.
+
+\* a write moves the head, so every lag grows by one.  a lag that the
+\* current phase does not use stays as it is.  the Tail pushes the record to
+\* an active subscriber, or closes a full one.
+Write ==
+    LET over == streamOn /\ sinceSend >= StreamRate
+    IN
+    /\ credit > 0
+    /\ over => bursts < MaxBursts
+    /\ bursts' = IF over THEN bursts + 1 ELSE bursts
+    /\ credit' = credit - 1
+    /\ sinceSend' = IF streamOn THEN sinceSend + 1 ELSE sinceSend
+    /\ appliedLag' = Inc(appliedLag)
+    /\ snapLag' = IF fPhase = "copy" THEN Inc(snapLag) ELSE snapLag
+    /\ walLag' = IF fPhase \in SessionPhases THEN Inc(walLag) ELSE walLag
+    /\ targetLag' = IF fPhase \in SessionPhases THEN Inc(targetLag) ELSE targetLag
+    /\ sentLag' = IF fPhase = "acking" THEN Inc(sentLag) ELSE sentLag
+    /\ inflightLag' = IF inflight THEN Inc(inflightLag) ELSE inflightLag
+    /\ IF sub = "active"
+         THEN IF buf < BufSize
+                THEN /\ buf' = buf + 1
+                     /\ UNCHANGED sub
+                ELSE /\ sub' = "overflowed"
+                     /\ UNCHANGED buf
+         ELSE UNCHANGED <<sub, buf>>
+    /\ UNCHANGED <<fPhase, replaying, passes, copyLeft, recvClosing, streamOn,
+                   inflight, aborted, rejects, stalls, gap>>
+    /\ UNCHANGED a3vars
+
+-----------------------------------------------------------------------------
+\* the primary.
+
+\* runCatchupLiveStream sends the oldest records of the channel as one batch.
+Send ==
+    LET k == Min(buf, BatchMax)
+    IN
+    /\ streamOn
+    /\ sub = "active"
+    /\ ~inflight
+    /\ buf > 0
+    /\ inflight' = TRUE
+    /\ inflightLag' = buf - k
+    /\ buf' = buf - k
+    /\ sinceSend' = 0
+    /\ UNCHANGED <<credit, fPhase, appliedLag, snapLag, walLag, targetLag,
+                   sentLag, replaying, passes, copyLeft, recvClosing, sub,
+                   streamOn, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* the follower answers a live batch.  an open receiver appends it to
+\* catchupWAL.  a closing receiver refuses it, and the stream detaches the
+\* subscriber and stops.  without the detach, later writes fill a channel
+\* that nobody reads, and CatchupDone fails.
+Answer ==
+    /\ inflight
+    /\ inflight' = FALSE
+    /\ IF ~recvClosing
+         THEN /\ walLag' = inflightLag
+              /\ UNCHANGED <<sub, buf, streamOn>>
+         ELSE /\ streamOn' = FALSE
+              /\ sub' = IF sub = "active" /\ ~BugNoUnsubscribeOnClosing
+                          THEN "none"
+                          ELSE sub
+              /\ buf' = IF sub' = "none" THEN 0 ELSE buf
+              /\ UNCHANGED walLag
+    /\ UNCHANGED <<credit, sinceSend, fPhase, appliedLag, snapLag, targetLag,
+                   sentLag, replaying, passes, copyLeft, recvClosing,
+                   inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* the stream finds its channel closed by an overflow and aborts the session
+\* at once.  abortCatchupSession removes the subscriber.
+StreamSeesOverflow ==
+    /\ streamOn
+    /\ sub = "overflowed"
+    /\ ~inflight
+    /\ aborted' = TRUE
+    /\ streamOn' = FALSE
+    /\ sub' = "none"
+    /\ buf' = 0
+    /\ UNCHANGED <<credit, sinceSend, fPhase, appliedLag, snapLag, walLag,
+                   targetLag, sentLag, replaying, passes, copyLeft,
+                   recvClosing, inflight, inflightLag, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* HandleCatchupDone.  it rejects on an overflow mark, on an abort, or for a
+\* stall or a lost primary role.  closeAndUnpin cancels a running stream,
+\* which aborts the session when its channel overflowed.
+HandleDone ==
+    /\ fPhase = "doneSent"
+    /\ \E other \in BOOLEAN :
+         /\ other => rejects < MaxRejects
+         /\ rejects' = IF other THEN rejects + 1 ELSE rejects
+         /\ LET reject == \/ sub = "overflowed"
+                          \/ aborted
+                          \/ (streamOn /\ sub = "overflowed")
+                          \/ other
+            IN fPhase' = IF reject THEN "idle" ELSE "expanding"
+    /\ EndSession
+    /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+
+\* the replicator sends AppliedLSN+1 and the rest of the Tail.  the Tail has
+\* AppliedLSN+1 only while appliedLag is at most MaxTail.
+ExpandSend ==
+    /\ fPhase = "expanding"
+    /\ IF appliedLag > MaxTail
+         THEN /\ fPhase' = "idle"
+              /\ UNCHANGED <<sentLag, gap>>
+         ELSE /\ fPhase' = "acking"
+              /\ sentLag' = 0
+              /\ gap' = (gap \/ appliedLag > MaxTail)
+    /\ UNCHANGED <<credit, sinceSend, appliedLag, snapLag, walLag, targetLag,
+                   replaying, passes, copyLeft, recvClosing, sub, buf,
+                   streamOn, inflight, inflightLag, aborted, rejects>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+-----------------------------------------------------------------------------
+\* the follower.  a step that does real work gives the client MaxBurst writes.
+
+\* CatchupStart subscribes at the head.  a delta session applies the missing
+\* records at once.  a full session copies the snapshot of the head.
+Start ==
+    /\ fPhase = "idle"
+    /\ credit' = Refill
+    /\ sub' = "active"
+    /\ buf' = 0
+    /\ streamOn' = TRUE
+    /\ inflight' = FALSE
+    /\ inflightLag' = 0
+    /\ sinceSend' = 0
+    /\ aborted' = FALSE
+    /\ recvClosing' = FALSE
+    /\ walLag' = 0
+    /\ snapLag' = 0
+    /\ replaying' = FALSE
+    /\ passes' = 0
+    /\ IF appliedLag <= DeltaCap
+         THEN /\ fPhase' = "pre"
+              /\ gap' = (gap \/ appliedLag > DeltaCap)
+              /\ appliedLag' = 0
+              /\ copyLeft' = 0
+         ELSE /\ fPhase' = "copy"
+              /\ copyLeft' = CopySteps
+              /\ UNCHANGED <<appliedLag, gap>>
+    /\ UNCHANGED <<targetLag, sentLag, rejects>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ ResetPacing
+
+\* the next RPC of the follower fails after the primary aborted the session.
+SeeAbort ==
+    /\ fPhase \in {"copy", "pre", "post"}
+    /\ aborted
+    /\ fPhase' = "idle"
+    /\ credit' = Refill
+    /\ EndSession
+    /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+
+CopyStep ==
+    /\ fPhase = "copy"
+    /\ copyLeft > 0
+    /\ copyLeft' = copyLeft - 1
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, fPhase, appliedLag, snapLag, walLag, targetLag,
+                   sentLag, replaying, passes, recvClosing, sub, buf,
+                   streamOn, inflight, inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* the installed snapshot puts the applied LSN at snapLSN.
+Install ==
+    /\ fPhase = "copy"
+    /\ copyLeft = 0
+    /\ fPhase' = "pre"
+    /\ appliedLag' = snapLag
+    /\ snapLag' = 0
+    /\ UNCHANGED <<credit, sinceSend, walLag, targetLag, sentLag, replaying,
+                   passes, copyLeft, recvClosing, sub, buf, streamOn,
+                   inflight, inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* the start of a phase 3a pass.  it closes the receiver when catchupWAL has
+\* nothing new, when a later pass finds at most Converged records, or after
+\* MaxPasses passes.  the receiver keeps catchupWAL up to the close point.
+PassStart ==
+    LET backlog == appliedLag - walLag
+        codeClose == \/ backlog = 0
+                     \/ (passes > 0 /\ backlog <= Converged)
+                     \/ passes = MaxPasses
+        a3Close == backlog <= CloseAt \/ steps3a >= Budget3a
+        close == \/ BugCloseBeforeReplay
+                 \/ IF DesignA3 THEN a3Close ELSE codeClose
+        shrunk == backlog < prevGap
+    IN
+    /\ fPhase = "pre"
+    /\ ~replaying
+    /\ DesignA3 => (close \/ backlog > 0)
+    /\ targetLag' = walLag
+    /\ IF close
+         THEN /\ recvClosing' = TRUE
+              /\ fPhase' = "post"
+              /\ UNCHANGED <<replaying, prevGap, noShrink, paced, pacedEver>>
+         ELSE /\ replaying' = TRUE
+              /\ UNCHANGED <<recvClosing, fPhase>>
+              /\ IF DesignA3
+                   THEN /\ prevGap' = backlog
+                        /\ noShrink' = IF shrunk THEN 0 ELSE Min(noShrink + 1, PaceAfter)
+                        /\ paced' = (paced \/ (~shrunk /\ noShrink + 1 >= PaceAfter))
+                        /\ pacedEver' = (pacedEver \/ paced')
+                   ELSE UNCHANGED <<prevGap, noShrink, paced, pacedEver>>
+    /\ UNCHANGED <<credit, sinceSend, appliedLag, snapLag, walLag, sentLag,
+                   passes, copyLeft, sub, buf, streamOn, inflight,
+                   inflightLag, aborted, rejects, gap, steps3a>>
+    /\ UNCHANGED <<bursts, stalls>>
+
+ReplayStep ==
+    LET k == Min(ReplayBatch, appliedLag - targetLag)
+    IN
+    /\ fPhase = "pre"
+    /\ replaying
+    /\ appliedLag' = appliedLag - k
+    /\ gap' = (gap \/ appliedLag - k < walLag)
+    /\ credit' = ReplayRefill(k)
+    /\ steps3a' = IF DesignA3 THEN Min(steps3a + 1, Budget3a) ELSE steps3a
+    /\ IF appliedLag - k = targetLag
+         THEN /\ replaying' = FALSE
+              /\ passes' = Min(passes + 1, MaxPasses)
+         ELSE UNCHANGED <<replaying, passes>>
+    /\ UNCHANGED <<prevGap, noShrink, paced, pacedEver>>
+    /\ UNCHANGED <<sinceSend, fPhase, snapLag, walLag, targetLag, sentLag,
+                   copyLeft, recvClosing, sub, buf, streamOn, inflight,
+                   inflightLag, aborted, rejects>>
+    /\ UNCHANGED <<bursts, stalls>>
+
+\* phase 3b replays catchupWAL up to the close point.
+PostReplayStep ==
+    LET k == Min(ReplayBatch, appliedLag - targetLag)
+    IN
+    /\ fPhase = "post"
+    /\ appliedLag > targetLag
+    /\ appliedLag' = appliedLag - k
+    /\ gap' = (gap \/ appliedLag - k < walLag)
+    /\ credit' = ReplayRefill(k)
+    /\ UNCHANGED <<sinceSend, fPhase, snapLag, walLag, targetLag, sentLag,
+                   replaying, passes, copyLeft, recvClosing, sub, buf,
+                   streamOn, inflight, inflightLag, aborted, rejects>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+SendDone ==
+    /\ fPhase = "post"
+    /\ appliedLag <= targetLag
+    /\ fPhase' = "doneSent"
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, appliedLag, snapLag, walLag, targetLag, sentLag,
+                   replaying, passes, copyLeft, recvClosing, sub, buf,
+                   streamOn, inflight, inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* the follower applies the replicator batch and acks it.  the follower is
+\* then InSync.
+ExpandAck ==
+    /\ fPhase = "acking"
+    /\ fPhase' = "insync"
+    /\ appliedLag' = sentLag
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, snapLag, walLag, targetLag, sentLag, replaying,
+                   passes, copyLeft, recvClosing, sub, buf, streamOn,
+                   inflight, inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* the follower pauses, for example for a slow disk or a GC pause, while the
+\* client keeps writing.
+Stall ==
+    /\ stalls < MaxStalls
+    /\ stalls' = stalls + 1
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, bursts, fPhase, appliedLag, snapLag, walLag,
+                   targetLag, sentLag, replaying, passes, copyLeft, recvClosing,
+                   sub, buf, streamOn, inflight, inflightLag, aborted, rejects,
+                   gap>>
+    /\ UNCHANGED a3vars
+
+\* an InSync follower applies each batch, so the client keeps writing.
+SteadyApply ==
+    /\ fPhase = "insync"
+    /\ appliedLag' = 0
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, fPhase, snapLag, walLag, targetLag, sentLag,
+                   replaying, passes, copyLeft, recvClosing, sub, buf,
+                   streamOn, inflight, inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+-----------------------------------------------------------------------------
+
+Next ==
+    \/ Write
+    \/ Send
+    \/ Answer
+    \/ StreamSeesOverflow
+    \/ HandleDone
+    \/ ExpandSend
+    \/ Start
+    \/ SeeAbort
+    \/ CopyStep
+    \/ Install
+    \/ PassStart
+    \/ ReplayStep
+    \/ PostReplayStep
+    \/ SendDone
+    \/ ExpandAck
+    \/ SteadyApply
+    \/ Stall
+
+Fairness ==
+    /\ WF_vars(Write)
+    /\ WF_vars(Send)
+    /\ WF_vars(Answer)
+    /\ WF_vars(StreamSeesOverflow)
+    /\ WF_vars(HandleDone)
+    /\ WF_vars(ExpandSend)
+    /\ WF_vars(Start)
+    /\ WF_vars(SeeAbort)
+    /\ WF_vars(CopyStep)
+    /\ WF_vars(Install)
+    /\ WF_vars(PassStart)
+    /\ WF_vars(ReplayStep)
+    /\ WF_vars(PostReplayStep)
+    /\ WF_vars(SendDone)
+    /\ WF_vars(ExpandAck)
+    /\ WF_vars(SteadyApply)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+-----------------------------------------------------------------------------
+\* properties.
+
+\* the follower reaches InSync while the client keeps writing.
+EventuallyInSync == <>InSync
+
+\* the follower applies its records in order with no record left out.
+\* without this the follower has a replica that the primary log does not
+\* match.
+AppliedPrefixHasNoGap == ~gap
+
+\* a subscriber that no stream reads exists only after an overflow.  without
+\* this, writes fill a channel that nobody reads, and CatchupDone fails.
+NoUnreadSubscriber == (sub = "active") => streamOn
+
+\* replay reads only records that catchupWAL has.
+ReplayInsideCatchupWAL ==
+    fPhase \in {"pre", "post"} => walLag <= appliedLag
+
+\* the lags that a session uses never reach LagCap, so the clamp in Inc does
+\* not change a decision.
+LagsExact ==
+    /\ fPhase = "copy" => snapLag < LagCap
+    /\ fPhase \in SessionPhases => walLag < LagCap /\ targetLag < LagCap
+    /\ fPhase \in {"pre", "post", "doneSent", "expanding"} => appliedLag < LagCap
+
+\* A3 pacing ends with the session, so an InSync follower never slows the
+\* client.
+PacingOffWhenInSync == InSync => ~paced
+
+\* A3 pacing never starts while the follower replays faster than the client
+\* writes.  without this a normal catchup slows the client for no reason.
+NoPacingWhenReplayFaster == (MaxBurst < ReplayBatch) => ~pacedEver
+
+\* a reachability check.  it must fail, which shows that an overflow can
+\* happen.
+NeverOverflows == sub # "overflowed"
+
+=============================================================================

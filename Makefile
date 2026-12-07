@@ -144,11 +144,68 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
 		"EnginePipeline.cfg:EnginePipeline.tla" \
-		"KVPipeline.cfg:KVPipeline.tla"; do \
-		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
+		"KVPipeline.cfg:KVPipeline.tla" \
+		"CatchupSession.cfg:CatchupSession.tla" \
+		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
+		"RaftMembership.cfg:RaftMembership.tla" \
+		"RaftMembership_Liveness.cfg:RaftMembership.tla" \
+		"RaftMembership_Discovery.cfg:RaftMembership.tla" \
+		"RaftMembership_DiscoveryExpect2.cfg:RaftMembership.tla" \
+		"RaftMembership_DesignF1F2.cfg:RaftMembership.tla" \
+		"RaftMembership_DesignF1F2Join.cfg:RaftMembership.tla" \
+		"RaftMembership_DesignF3.cfg:RaftMembership.tla" \
+		"RaftMembership_AddressReuse.cfg:RaftMembership.tla" \
+		"RaftMembership_DiscoveryLiveness.cfg:RaftMembership.tla:-lncheck final" \
+		"RaftMembership_DesignNoVoteGuard.cfg:RaftMembership.tla"; do \
+		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
+		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
-		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) $$flags -config "$$cfg" "$$spec"; \
 	done
+
+.PHONY: statestore-tla-slow
+statestore-tla-slow: ## Model-check the statestore TLA+ specs that take more than a minute
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	@set -e; cd $(STATESTORE_SPEC_DIR); \
+	for pair in \
+		"SharedWALReclaim_IfFollowerFenceEnds.cfg:SharedWALReclaim.tla" \
+		"RaftMembership_AddressReuseLiveness.cfg:RaftMembership.tla:-lncheck final" \
+		"RaftMembership_FiveVoters.cfg:RaftMembership.tla:-lncheck final"; do \
+		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
+		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
+		echo "==> Checking $$cfg ($$spec)"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) $$flags -config "$$cfg" "$$spec"; \
+	done
+
+# each cfg below models a known limitation of the code.  the target fails when
+# a cfg passes, so a fix must move its cfg out of this list on purpose.
+.PHONY: statestore-tla-known
+statestore-tla-known: ## Verify each statestore TLA+ known-limitation cfg still fails
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	@set -e; cd $(STATESTORE_SPEC_DIR); \
+	failed=0; \
+	for pair in \
+		"CatchupSession_LiveStreamRate.cfg:CatchupSession.tla" \
+		"CatchupSession_SlowReplay.cfg:CatchupSession.tla" \
+		"SharedWALReclaim_OpenFencedForever.cfg:SharedWALReclaim.tla" \
+		"RaftMembership_OpenStaticPeersAmnesia.cfg:RaftMembership.tla" \
+		"RaftMembership_OpenInMemoryJoinAmnesia.cfg:RaftMembership.tla" \
+		"RaftMembership_OpenPromoteCrash.cfg:RaftMembership.tla:-lncheck final" \
+		"RaftMembership_OpenPrunedNonvoterRestart.cfg:RaftMembership.tla:-lncheck final"; do \
+		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
+		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
+		set +e; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) $$flags -config "$$cfg" "$$spec" >/dev/null 2>&1; \
+		code=$$?; \
+		set -e; \
+		if [ "$$code" -eq 12 ] || [ "$$code" -eq 13 ]; then \
+			echo "OK (known limitation still fails, code=$$code): $$cfg"; \
+		else \
+			echo "FAIL (known limitation no longer fails, got $$code): $$cfg"; \
+			failed=1; \
+		fi; \
+	done; \
+	exit $$failed
 
 .PHONY: statestore-tla-bugs
 statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with safety/liveness violations
@@ -157,8 +214,9 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with s
 	failed=0; \
 	for cfg in *_Bug*.cfg; do \
 		spec="$${cfg%%_Bug*}.tla"; \
+		flags=""; case "$$cfg" in RaftMembership_*) flags="-lncheck final";; esac; \
 		set +e; \
-		$(EVERYSTATE) -workers $(TLA_WORKERS) -config "$$cfg" "$$spec" >/dev/null 2>&1; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) $$flags -config "$$cfg" "$$spec" >/dev/null 2>&1; \
 		code=$$?; \
 		set -e; \
 		if [ "$$code" -eq 12 ] || [ "$$code" -eq 13 ]; then \
