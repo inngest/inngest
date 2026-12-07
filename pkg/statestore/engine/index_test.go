@@ -43,7 +43,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 		id := rng.NewULID(uint64(1_700_000_000_000 + i*1000))
 		ids = append(ids, id)
 		sp, bi := idx.lockSprig(id)
-		slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlot %d: %v", i, err)
@@ -60,7 +60,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 	// All 16 live -> 17th insert must return ErrIndexFull.
 	extraID := rng.NewULID(1_700_000_100_000)
 	sp, _ := idx.lockSprig(extraID)
-	if _, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec); err != ErrIndexFull {
+	if _, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false); err != ErrIndexFull {
 		sp.mu.Unlock()
 		t.Fatalf("allocSlot when full err = %v, want ErrIndexFull", err)
 	}
@@ -85,7 +85,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		nid := rng.NewULID(uint64(1_700_000_200_000 + i*1000))
 		sp, bi := idx.lockSprig(nid)
-		slot, err := sp.allocSlotLocked(1075, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(1075, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlot after TTL %d: %v", i, err)
@@ -204,7 +204,7 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 				t.Fatalf("tryLockSprig failed")
 			}
 			defer sp.mu.Unlock()
-			slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+			slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 			if err != nil {
 				t.Fatalf("allocSlotLocked: %v", err)
 			}
@@ -274,7 +274,7 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 
 		// Reclaiming expired tombstone via allocSlotLocked clears tombMeta.
 		// At t=1066, slot1 (1005 + 60 = 1065) is expired, slot2 (1010 + 60 = 1070) is not.
-		recycled, err := sp.allocSlotLocked(1066, idx.tombstoneTTLSec)
+		recycled, _, _, err := sp.allocSlotLockedWithOverdraft(1066, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlotLocked: %v", err)
@@ -328,7 +328,7 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 		if !ok {
 			t.Fatalf("tryLockSprig failed")
 		}
-		slot1, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+		slot1, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlotLocked: %v", err)
@@ -375,7 +375,7 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 		}
 
 		// Insert a second cold run with override and test pushFreeSlotLocked + Close cleanup.
-		slot2, err := sp.allocSlotLocked(1005, idx.tombstoneTTLSec)
+		slot2, _, _, err := sp.allocSlotLockedWithOverdraft(1005, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlotLocked slot2: %v", err)
@@ -416,7 +416,7 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 			if !ok {
 				t.Fatalf("tryLockSprig failed")
 			}
-			slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+			slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 			if err != nil {
 				sp.mu.Unlock()
 				t.Fatalf("allocSlotLocked: %v", err)
@@ -683,7 +683,7 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 			return NilSlot, ErrIndexClosed
 		}
 		defer sp.mu.Unlock()
-		slot, err := sp.allocSlotLocked(nowSec, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(nowSec, idx.tombstoneTTLSec, false)
 		if err != nil {
 			return NilSlot, err
 		}
@@ -798,7 +798,7 @@ func TestRunIndexConcurrentCloseLifecycleSafety(t *testing.T) {
 		if !ok {
 			t.Fatalf("setup tryLockSprig failed")
 		}
-		slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("setup allocSlotLocked: %v", err)
@@ -876,7 +876,7 @@ func TestRunIndexFullMaxRunsCapacity(t *testing.T) {
 		if !ok {
 			t.Fatalf("tryLockSprig(%d) returned false", i)
 		}
-		slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("insert %d/%d hit unexpected error (hash skew headroom insufficient): %v", i, maxRuns, err)
@@ -920,7 +920,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 				return ErrIndexClosed
 			}
 			defer sp.mu.Unlock()
-			slot, err := sp.allocSlotLocked(nowSec, idx.tombstoneTTLSec)
+			slot, _, _, err := sp.allocSlotLockedWithOverdraft(nowSec, idx.tombstoneTTLSec, false)
 			if err != nil {
 				return err
 			}
@@ -985,7 +985,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 			if !ok {
 				t.Fatalf("tryLockSprig failed")
 			}
-			slot, err := sp.allocSlotLocked(100, idx.tombstoneTTLSec)
+			slot, _, _, err := sp.allocSlotLockedWithOverdraft(100, idx.tombstoneTTLSec, false)
 			if err != nil {
 				sp.mu.Unlock()
 				t.Fatalf("allocSlotLocked: %v", err)
@@ -1042,7 +1042,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 		if !ok {
 			t.Fatalf("tryLockSprig failed")
 		}
-		slot, err := sp.allocSlotLocked(100, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(100, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlotLocked: %v", err)
@@ -1086,7 +1086,7 @@ func TestRunIndexReclaimsExpiredBehindMoreThan64PinnedTombstones(t *testing.T) {
 			return ErrIndexClosed
 		}
 		defer sp.mu.Unlock()
-		slot, err := sp.allocSlotLocked(nowSec, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(nowSec, idx.tombstoneTTLSec, false)
 		if err != nil {
 			return err
 		}
@@ -1153,7 +1153,7 @@ func TestRunIndexPreFaultLifecycle(t *testing.T) {
 	if !ok {
 		t.Fatalf("tryLockSprig failed")
 	}
-	slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+	slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 	if err != nil {
 		sp.mu.Unlock()
 		t.Fatalf("allocSlotLocked: %v", err)
@@ -1216,7 +1216,7 @@ func TestRunIndexStatsAndEarlyTombEvictions(t *testing.T) {
 			return ErrIndexClosed
 		}
 		defer sp.mu.Unlock()
-		slot, err := sp.allocSlotLocked(nowSec, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(nowSec, idx.tombstoneTTLSec, false)
 		if err != nil {
 			return err
 		}
@@ -1430,10 +1430,10 @@ func TestRunIndexLemireNonPowerOfTwoBucketsAndUnlink(t *testing.T) {
 			t.Fatalf("bucketIndex %d out of range [0, %d)", bi, s.numBuckets)
 		}
 		bucketCounts[bi]++
-		slot, err := s.allocSlotLocked(100, idx.tombstoneTTLSec)
+		slot, _, _, err := s.allocSlotLockedWithOverdraft(100, idx.tombstoneTTLSec, false)
 		if err != nil {
 			s.mu.Unlock()
-			t.Fatalf("allocSlotLocked(%d): %v", i, err)
+			t.Fatalf("allocSlotLockedWithOverdraft(%d): %v", i, err)
 		}
 		s.insertNewLocked(bi, slot, makeRunIndexEntry(id, uint64(i+1), 1, TierHot, false))
 		s.liveCount.Store(s.liveCount.Load() + 1)
@@ -1484,10 +1484,10 @@ func TestRunIndexLemireNonPowerOfTwoBucketsAndUnlink(t *testing.T) {
 		if !ok {
 			t.Fatalf("tryLockSprig(new %d) failed", i)
 		}
-		slot, err := s.allocSlotLocked(500, idx.tombstoneTTLSec)
+		slot, _, _, err := s.allocSlotLockedWithOverdraft(500, idx.tombstoneTTLSec, false)
 		if err != nil {
 			s.mu.Unlock()
-			t.Fatalf("allocSlotLocked(new %d): %v", i, err)
+			t.Fatalf("allocSlotLockedWithOverdraft(new %d): %v", i, err)
 		}
 		s.insertNewLocked(bi, slot, makeRunIndexEntry(nid, uint64(1000+i), 1, TierHot, false))
 		s.liveCount.Store(s.liveCount.Load() + 1)

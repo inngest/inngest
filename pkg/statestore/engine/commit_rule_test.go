@@ -58,7 +58,7 @@ func commitRuleRecords(t *testing.T, clk *sim.SimClock, id repID) []wal.Record {
 }
 
 // openCommitRuleFollower opens a follower engine with the options that
-// Node.mountShard uses.
+// Node.openShardForMount uses.
 func openCommitRuleFollower(t *testing.T, clk *sim.SimClock, walFS, coldFS *sim.SimFS) *engine.Engine {
 	t.Helper()
 	eng, err := engine.New(

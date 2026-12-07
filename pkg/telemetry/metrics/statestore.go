@@ -264,6 +264,14 @@ func GaugeStatestoreRunIndexOverdraftBytes(ctx context.Context, val int64, opts 
 	statestoreGauge(ctx, val, "run_index_overdraft_bytes", "Off-heap RunIndex bytes currently reserved above the configured node-wide budget", "By", opts)
 }
 
+func GaugeStatestoreRunIndexReplicatedApplyOverdraftBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_replicated_apply_overdraft_bytes", "RunIndex bytes above the node-wide budget after a follower replicated apply took bytes above it, 0 when the budget is back within its limit", "By", opts)
+}
+
+func IncrStatestoreRunIndexReplicatedApplyOverdraftsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_index_replicated_apply_overdrafts_total", "Follower replicated applies that took RunIndex bytes above the node-wide budget", "", opts)
+}
+
 func IncrStatestoreRunMaintenanceErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
 	statestoreCounter(ctx, n, "run_maintenance_errors_total", "Errors encountered during run engine maintenance, tagged by stage", "", opts)
 }

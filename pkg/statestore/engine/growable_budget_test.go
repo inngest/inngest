@@ -721,10 +721,10 @@ func TestRunIndexSharedBudgetSoftWatermarkAndHardCap(t *testing.T) {
 			if !ok {
 				t.Fatalf("tryLockSprig failed")
 			}
-			slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+			slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 			if err != nil {
 				sp.mu.Unlock()
-				t.Fatalf("allocSlotLocked(%d): %v", i, err)
+				t.Fatalf("allocSlotLockedWithOverdraft(%d): %v", i, err)
 			}
 			sp.insertNewLocked(bi, slot, makeRunIndexEntry(ids[i], uint64(i+1), 1, TierHot, false))
 			sp.liveCount.Add(1)
@@ -744,7 +744,7 @@ func TestRunIndexSharedBudgetSoftWatermarkAndHardCap(t *testing.T) {
 		for i := 0; i < 4; i++ {
 			nid := makeDeterministicULID(uint64(9900 + i))
 			sp, bi, _ := idx.tryLockSprig(nid)
-			slot, err := sp.allocSlotLocked(1020, idx.tombstoneTTLSec)
+			slot, _, _, err := sp.allocSlotLockedWithOverdraft(1020, idx.tombstoneTTLSec, false)
 			if err != nil {
 				sp.mu.Unlock()
 				t.Fatalf("expected early tombstone eviction for insert %d, got err: %v", i, err)
@@ -767,7 +767,7 @@ func TestRunIndexSharedBudgetSoftWatermarkAndHardCap(t *testing.T) {
 		// Now all 128 slots are live -> next alloc MUST return ErrIndexFull!
 		extraID := makeDeterministicULID(99999)
 		sp, _, _ := idx.tryLockSprig(extraID)
-		_, err = sp.allocSlotLocked(1020, idx.tombstoneTTLSec)
+		_, _, _, err = sp.allocSlotLockedWithOverdraft(1020, idx.tombstoneTTLSec, false)
 		sp.mu.Unlock()
 		if !errors.Is(err, ErrIndexFull) {
 			t.Fatalf("expected ErrIndexFull at 100%% live capacity, got %v", err)
@@ -837,10 +837,10 @@ func TestShrinkIdleSprigsCompactionAndHysteresis(t *testing.T) {
 	for i := 0; i < total; i++ {
 		ids[i] = makeDeterministicULID(uint64(20_000 + i))
 		sp, bi, _ := idx.tryLockSprig(ids[i])
-		slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+		slot, _, _, err := sp.allocSlotLockedWithOverdraft(1000, idx.tombstoneTTLSec, false)
 		if err != nil {
 			sp.mu.Unlock()
-			t.Fatalf("allocSlotLocked(%d): %v", i, err)
+			t.Fatalf("allocSlotLockedWithOverdraft(%d): %v", i, err)
 		}
 		tier := TierHot
 		loc := uint64(i + 1)
@@ -1616,7 +1616,7 @@ func TestEmptySparseMapsResetToNilAndNegativeInitialRunsRejected(t *testing.T) {
 	id := makeDeterministicULID(950001)
 
 	sp.mu.Lock()
-	slot, err := sp.allocSlotLocked(100, 5)
+	slot, _, _, err := sp.allocSlotLockedWithOverdraft(100, 5, false)
 	if err != nil {
 		sp.mu.Unlock()
 		t.Fatalf("allocSlotLocked: %v", err)

@@ -785,11 +785,11 @@ func New(opts ...Option) (*Engine, error) {
 		closeBackends()
 		return nil, err
 	}
-	// Reopening a shard that already has persisted WAL/cold state (or a sibling
-	// shard while another shard's recovery is currently holding the shared
-	// budget in overdraft) must not fail startup with ErrIndexFull.
-	cfg.allowInitialOverdraft = hasPersistedShardState(cfg.shardID, walStore, coldFS) ||
-		(cfg.runIndexBudget != nil && cfg.runIndexBudget.OverdraftBytes() > 0 && (walStore != nil || coldStore != nil))
+	// a shard with WAL or cold state on disk reopens above the budget instead
+	// of failing startup with ErrIndexFull.  a new shard must fit the budget.
+	// the node reserves the initial index of each new sibling shard before
+	// the parallel mount starts, so a recovery overdraft cannot starve it.
+	cfg.allowInitialOverdraft = hasPersistedShardState(cfg.shardID, walStore, coldFS)
 	idx, err := newRunIndexForConfig(cfg)
 	if err != nil {
 		_ = alloc.Close()
@@ -802,7 +802,7 @@ func New(opts ...Option) (*Engine, error) {
 	cfg.preReservedRunIndexBytes = 0
 	cfg.disarmPreReservedRunIndex = nil
 	if cfg.runIndexBudget != nil && idx.initOverdraftBytes > 0 {
-		cfg.runIndexBudget.warnReplayOverdraft(cfg.clock.MonoNow(), "initial_reopen", cfg.shardID, idx.allocatedBytes.Load(), idx.initOverdraftBytes)
+		cfg.runIndexBudget.warnReplayOverdraft(cfg.clock.MonoNow(), "initial_reopen", cfg.shardID, idx.initDeltaBytes, idx.initOverdraftBytes)
 	}
 
 	if cfg.preFault {
@@ -2027,9 +2027,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		}
 	}
 	warnOverdraft := func() {
-		if overdraftBytes > 0 {
-			e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, overdraftDelta, overdraftBytes)
-		}
+		e.warnRunIndexOverdraft(overdraftDelta, overdraftBytes)
 	}
 
 	// Build off-heap HeadChunk and any needed linked chunks.
@@ -3859,6 +3857,12 @@ func (e *Engine) migrateInternal(
 			}
 
 			nextGen := e.nextGenAboveColdTombstones(rc, id, 0)
+			abortNew := func(err error) error {
+				sp.pushFreeSlotLocked(newSlot)
+				sp.mu.Unlock()
+				e.warnRunIndexOverdraft(deltaBytes, overdraftBytes)
+				return abortBuild(err)
+			}
 
 			walLSN = 0
 			if e.wal != nil || rc != nil {
@@ -3867,31 +3871,16 @@ func (e *Engine) migrateInternal(
 				} else {
 					payload, encErr := encodeWALMigrateRun(nowMS, req, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
 					if encErr != nil {
-						sp.pushFreeSlotLocked(newSlot)
-						sp.mu.Unlock()
-						if overdraftBytes > 0 {
-							e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
-						}
-						return abortBuild(encErr)
+						return abortNew(encErr)
 					}
 					walSA, err = e.stageWAL(rc, id, wal.RecMigrateRun, payload)
 					if err != nil {
-						sp.pushFreeSlotLocked(newSlot)
-						sp.mu.Unlock()
-						if overdraftBytes > 0 {
-							e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
-						}
-						return abortBuild(err)
+						return abortNew(err)
 					}
 					walLSN = walSA.LSN()
 				}
 			} else if rc == nil && e.fenced.Load() {
-				sp.pushFreeSlotLocked(newSlot)
-				sp.mu.Unlock()
-				if overdraftBytes > 0 {
-					e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
-				}
-				return abortBuild(ErrFenced)
+				return abortNew(ErrFenced)
 			}
 
 			sp.insertNewLocked(bi, newSlot, makeRunIndexEntry(id, uint64(headH), nextGen, TierHot, hdr.InboxHandle != InvalidHandle))
@@ -3901,9 +3890,7 @@ func (e *Engine) migrateInternal(
 			setHotHeadInFlightLSN(headChunk, walLSN)
 			sp.liveCount.Store(sp.liveCount.Load() + 1)
 			sp.mu.Unlock()
-			if overdraftBytes > 0 {
-				e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
-			}
+			e.warnRunIndexOverdraft(deltaBytes, overdraftBytes)
 			break
 		}
 		sp.mu.Unlock()
@@ -6456,11 +6443,20 @@ func (e *Engine) nextGenAboveColdTombstones(rc *replayCtx, runID ulid.ULID, prev
 	return gen
 }
 
-func (e *Engine) replayOverdraftSource() string {
-	if e.inWALRecovery.Load() {
-		return "wal_replay"
+// warnRunIndexOverdraft reports run index bytes that a replayed or replicated
+// record took above the budget.  WAL replay logs a warning.  a follower
+// replicated apply logs an error and counts in the replicated apply overdraft
+// metrics, because nothing stops its growth.
+func (e *Engine) warnRunIndexOverdraft(deltaBytes, overdraftBytes int64) {
+	if overdraftBytes <= 0 {
+		return
 	}
-	return "replicated_apply"
+	now := e.clock.MonoNow()
+	if e.inWALRecovery.Load() {
+		e.index.budget.warnReplayOverdraft(now, "wal_replay", e.shardID, deltaBytes, overdraftBytes)
+		return
+	}
+	e.index.budget.reportReplicatedApplyOverdraft(now, e.shardID, deltaBytes, overdraftBytes)
 }
 
 func cloneMailboxWait(w statestore.MailboxWait) statestore.MailboxWait {

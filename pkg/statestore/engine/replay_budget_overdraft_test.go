@@ -26,7 +26,8 @@ func (h *overdraftWarnCapture) WithAttrs([]slog.Attr) slog.Handler       { retur
 func (h *overdraftWarnCapture) WithGroup(string) slog.Handler            { return h }
 
 func (h *overdraftWarnCapture) Handle(_ context.Context, r slog.Record) error {
-	if strings.Contains(r.Message, "run index budget exceeded during recovery/replay") {
+	if strings.Contains(r.Message, "run index budget exceeded during recovery/replay") ||
+		strings.Contains(r.Message, "follower replicated apply took run index budget above the limit") {
 		h.mu.Lock()
 		h.recs = append(h.recs, r.Clone())
 		h.mu.Unlock()
@@ -646,19 +647,20 @@ func TestReopenWithLoweredRunIndexBudget(t *testing.T) {
 
 		// Populate shard 1 (24 KiB) and shard 2 (12 KiB); shard 3 has no persisted runs yet.
 		initBudget := NewRunIndexBudget(128 << 10)
-		mkEng := func(shardID uint32, wfs, cfs sysFileStorePair, b *RunIndexBudget) *Engine {
-			eng, err := New(
+		mkEng := func(shardID uint32, wfs, cfs sysFileStorePair, b *RunIndexBudget, extra ...Option) *Engine {
+			opts := []Option{
 				WithShardID(shardID),
 				WithClock(clk),
-				WithArenaBytes(16<<20),
+				WithArenaBytes(16 << 20),
 				WithInitialMaxRuns(128),
 				WithNumSprigs(2),
 				WithRunIndexBudget(b),
-				WithTombstoneTTL(4*time.Second),
+				WithTombstoneTTL(4 * time.Second),
 				WithKeyTTL(testDefaultKeyTTL),
 				WithWALStore(wfs.wal),
 				WithColdStore(cfs.cold),
-			)
+			}
+			eng, err := New(append(opts, extra...)...)
 			if err != nil {
 				t.Fatalf("New(shard=%d): %v", shardID, err)
 			}
@@ -696,16 +698,20 @@ func TestReopenWithLoweredRunIndexBudget(t *testing.T) {
 			t.Fatalf("Close(e2): %v", err)
 		}
 
-		// Reopen shard 1 first with a tight 20 KiB shared budget (shard 1 needs 24 KiB -> overdraft!).
-		// Then reopen shard 2 (persisted state) and shard 3 (empty peer) on the SAME budget.
+		// the node reserves the 8 KiB initial index of the new shard 3 before
+		// the mount starts.  shard 1 then reopens on the tight 20 KiB budget
+		// and needs 24 KiB, and shard 2 reopens with its persisted state.
 		restartBudget := NewRunIndexBudget(20 << 10)
+		if !restartBudget.Reserve(8 << 10) {
+			t.Fatalf("pre-reserve for shard 3 failed")
+		}
 		r1 := mkEng(1, p1, p1, restartBudget)
 		if restartBudget.UsedBytes() <= restartBudget.LimitBytes() {
 			t.Fatalf("expected shard 1 replay to push shared budget into overdraft: used=%d limit=%d",
 				restartBudget.UsedBytes(), restartBudget.LimitBytes())
 		}
 		r2 := mkEng(2, p2, p2, restartBudget)
-		r3 := mkEng(3, p3, p3, restartBudget)
+		r3 := mkEng(3, p3, p3, restartBudget, WithPreReservedRunIndexBytes(8<<10, func() {}))
 
 		for _, id := range ids1 {
 			if ok, err := r1.RecordExists(ctx, id); err != nil || !ok {

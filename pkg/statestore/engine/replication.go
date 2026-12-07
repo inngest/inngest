@@ -759,57 +759,22 @@ func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL, mut
 		return wrapAmbiguous(ErrFenced)
 	}
 	hook, obs := e.getHooks()
-	if obs != nil {
-		var localRecorded atomic.Bool
-		defer localRecorded.Store(true)
-		trackLocal := mut != nil && mut.active && !mut.recorded
-		var stripe uint32
-		var startMono time.Duration
-		if trackLocal {
-			stripe, startMono = mut.stripe, mut.startMono
-			// Local durability is handed off to obs's waitWAL callback; mark
-			// recorded now so a failed hook that skips waitWAL does not let
-			// leaveMutation pollute LocalApplyP99US.
-			mut.recorded = true
+	var lsh LocalSyncReplicationHook
+	if obs == nil && hook != nil {
+		lsh, _ = hook.(LocalSyncReplicationHook)
+	}
+	if obs != nil || lsh != nil {
+		waitLocal, done := e.localSyncWait(sw, mut)
+		defer done()
+		var err error
+		if obs != nil {
+			err = obs(sw.rec, waitLocal)
+		} else {
+			err = lsh.OnMutationWithLocalSync(postCommitContext(ctx, mut), sw.rec, waitLocal)
 		}
-		err := obs(sw.rec, func() error {
-			werr := e.wal.WaitDurable(sw.sa)
-			if trackLocal && localRecorded.CompareAndSwap(false, true) {
-				e.recordApplyLatency(stripe, startMono)
-			}
-			return werr
-		})
-		if err != nil {
-			return wrapAmbiguous(err)
-		}
-		return nil
+		return wrapAmbiguous(err)
 	}
 	if hook != nil {
-		if lsh, ok := hook.(LocalSyncReplicationHook); ok {
-			var localRecorded atomic.Bool
-			defer localRecorded.Store(true)
-			trackLocal := mut != nil && mut.active && !mut.recorded
-			var stripe uint32
-			var startMono time.Duration
-			if trackLocal {
-				stripe, startMono = mut.stripe, mut.startMono
-				// Local durability is handed off to lsh's waitLocal callback;
-				// mark recorded now so a failed hook that skips waitLocal does
-				// not let leaveMutation pollute LocalApplyP99US.
-				mut.recorded = true
-			}
-			err := lsh.OnMutationWithLocalSync(ctx, sw.rec, func() error {
-				werr := e.wal.WaitDurable(sw.sa)
-				if trackLocal && localRecorded.CompareAndSwap(false, true) {
-					e.recordApplyLatency(stripe, startMono)
-				}
-				return werr
-			})
-			if err != nil {
-				return wrapAmbiguous(err)
-			}
-			return nil
-		}
 		if err := e.wal.WaitDurable(sw.sa); err != nil {
 			return wrapAmbiguous(err)
 		}
@@ -837,6 +802,60 @@ func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL, mut
 	}
 	e.advanceCommittedLSN(sw.sa.LSN)
 	return nil
+}
+
+// localSyncWait returns the local WAL durability wait that a replication hook
+// or MutationObserver calls for sw.  the wait records the local apply latency
+// of mut when the local WAL write is durable, so follower acks do not count in
+// LocalApplyP99US.  call done when finishWAL returns, and a later wait records
+// nothing.
+func (e *Engine) localSyncWait(sw stagedWAL, mut *mutationTelemetry) (wait func() error, done func()) {
+	var localRecorded atomic.Bool
+	trackLocal := mut != nil && mut.active && !mut.recorded
+	var stripe uint32
+	var startMono time.Duration
+	if trackLocal {
+		stripe, startMono = mut.stripe, mut.startMono
+		// a hook that fails before it calls wait must not let leaveMutation
+		// record the follower ack time as local apply latency.
+		mut.recorded = true
+	}
+	wait = func() error {
+		werr := e.wal.WaitDurable(sw.sa)
+		if trackLocal && localRecorded.CompareAndSwap(false, true) {
+			e.recordApplyLatency(stripe, startMono)
+		}
+		return werr
+	}
+	return wait, func() { localRecorded.Store(true) }
+}
+
+type postCommitKey struct{}
+
+// postCommitContext lets the replication hook give the mutation a wait that
+// leaveMutation runs after the lifecycle lock is released.
+func postCommitContext(ctx context.Context, mut *mutationTelemetry) context.Context {
+	if ctx == nil || mut == nil || !mut.active {
+		return ctx
+	}
+	return context.WithValue(ctx, postCommitKey{}, mut)
+}
+
+// DeferPostCommitWait gives wait to the engine mutation that called the
+// replication hook with ctx.  the engine runs wait after the mutation releases
+// its lifecycle lock, so Close, AppendTermBarrier and ResetFromColdSnapshot do
+// not wait behind it.  it returns false when ctx comes from no engine
+// mutation, and then the caller must run wait itself.
+func DeferPostCommitWait(ctx context.Context, wait func()) bool {
+	if ctx == nil {
+		return false
+	}
+	mut, ok := ctx.Value(postCommitKey{}).(*mutationTelemetry)
+	if !ok || mut == nil || !mut.active {
+		return false
+	}
+	mut.postCommit = wait
+	return true
 }
 
 // --- Recent deleted tombstones ring ---
@@ -3929,6 +3948,10 @@ type mutationTelemetry struct {
 	startMono time.Duration
 	active    bool
 	recorded  bool
+	// postCommit is the wait that the replication hook gave with
+	// DeferPostCommitWait.  leaveMutation runs it after the lifecycle lock is
+	// released.
+	postCommit func()
 }
 
 func (e *Engine) enterMutation(stripe uint32) mutationTelemetry {
@@ -3960,6 +3983,10 @@ func (e *Engine) leaveMutation(mut *mutationTelemetry) {
 	e.telemetry[mut.stripe&telemetryStripeMask].inFlight.Add(-1)
 	if !mut.recorded {
 		e.recordApplyLatency(mut.stripe, mut.startMono)
+	}
+	if wait := mut.postCommit; wait != nil {
+		mut.postCommit = nil
+		wait()
 	}
 }
 

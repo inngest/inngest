@@ -81,7 +81,7 @@ const (
 	maxIndexSprigs = 1 << 20 // 1,048,576 sprigs
 	maxIndexRuns   = 1 << 28 // ~268M runs
 
-	// Bounded O(1) tombstone reclamation limits per allocSlotLocked call.
+	// Bounded O(1) tombstone reclamation limits per allocSlotLockedWithOverdraft call.
 	maxTombReclaimPerAlloc = 8
 	maxTombForceEvict      = 8
 	maxTombScan            = 64
@@ -107,6 +107,13 @@ type RunIndexBudget struct {
 	replayOverdrafts   atomic.Uint64
 	peakOverdraftBytes atomic.Int64
 	overdraftWarn      storemetrics.WarnLimiter
+
+	// replicatedOverdrafts counts follower replicated applies that took bytes
+	// above the limit.  replicatedOverdraftsCleared is the count at the last
+	// read of ReplicatedApplyOverdraftBytes that found no overdraft.
+	replicatedOverdrafts        atomic.Uint64
+	replicatedOverdraftsCleared atomic.Uint64
+	replicatedOverdraftWarn     storemetrics.WarnLimiter
 }
 
 // NewRunIndexBudget creates a shared RunIndexBudget with the given byte cap
@@ -239,6 +246,7 @@ func (b *RunIndexBudget) Release(delta int64) {
 		if b.usedBytes.CompareAndSwap(cur, next) {
 			if limit > 0 && next <= limit {
 				b.overdraftWarn.Succeed()
+				b.replicatedOverdraftWarn.Succeed()
 			}
 			return
 		}
@@ -336,6 +344,62 @@ func (b *RunIndexBudget) warnReplayOverdraft(nowMono time.Duration, source strin
 		"consecutive", consecutive,
 		"suppressed", suppressed,
 	)
+}
+
+// reportReplicatedApplyOverdraft counts a follower replicated apply that took
+// bytes above the limit and logs an error.  replicated apply has no ceiling,
+// so the run index of the node can grow until the process runs out of memory.
+func (b *RunIndexBudget) reportReplicatedApplyOverdraft(nowMono time.Duration, shardID uint32, deltaBytes, overdraftBytes int64) {
+	if b == nil || overdraftBytes <= 0 {
+		return
+	}
+	b.replicatedOverdrafts.Add(1)
+	shouldLog, consecutive, suppressed := b.replicatedOverdraftWarn.Fail(nowMono, time.Time{}, ErrIndexFull)
+	if !shouldLog {
+		return
+	}
+	slog.Error("statestore: follower replicated apply took run index budget above the limit",
+		"source", "replicated_apply",
+		"shard_id", shardID,
+		"delta_bytes", deltaBytes,
+		"used_bytes", b.UsedBytes(),
+		"limit_bytes", b.LimitBytes(),
+		"overdraft_bytes", overdraftBytes,
+		"consecutive", consecutive,
+		"suppressed", suppressed,
+	)
+}
+
+// ReplicatedApplyOverdrafts returns the number of follower replicated applies
+// that took run index bytes above the limit.
+func (b *RunIndexBudget) ReplicatedApplyOverdrafts() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.replicatedOverdrafts.Load()
+}
+
+// ReplicatedApplyOverdraftBytes returns OverdraftBytes after a follower
+// replicated apply took bytes above the limit, and zero again after a read
+// that finds the budget back within its limit.
+func (b *RunIndexBudget) ReplicatedApplyOverdraftBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	n := b.replicatedOverdrafts.Load()
+	if n == b.replicatedOverdraftsCleared.Load() {
+		return 0
+	}
+	over := b.OverdraftBytes()
+	if over > 0 {
+		return over
+	}
+	for {
+		cur := b.replicatedOverdraftsCleared.Load()
+		if cur >= n || b.replicatedOverdraftsCleared.CompareAndSwap(cur, n) {
+			return 0
+		}
+	}
 }
 
 // RunIndexEntry is a 32-byte (half cache line), pointer-free off-heap index
@@ -608,6 +672,7 @@ type RunIndex struct {
 	budget             *RunIndexBudget
 	allocatedBytes     atomic.Int64
 	initOverdraftBytes int64
+	initDeltaBytes     int64
 	sprigs             atomic.Pointer[[]indexSprig]
 	numSprigs          int
 	sprigMask          uint64
@@ -903,7 +968,7 @@ func NewRunIndexWithConfig(cfg RunIndexConfig) (*RunIndex, error) {
 	}
 
 	totalInitBytes := int64(layout.totalBytes)
-	var initOverdraftBytes int64
+	var initOverdraftBytes, initDeltaBytes int64
 	if cfg.Budget != nil {
 		preReserved := cfg.PreReservedBytes
 		diff := totalInitBytes - preReserved
@@ -911,6 +976,7 @@ func NewRunIndexWithConfig(cfg RunIndexConfig) (*RunIndex, error) {
 		case diff > 0:
 			if cfg.AllowInitialOverdraft {
 				initOverdraftBytes = cfg.Budget.ReserveAllowOverdraft(diff)
+				initDeltaBytes = diff
 			} else if !cfg.Budget.Reserve(diff) {
 				return nil, fmt.Errorf("%w: initial run index (%d bytes) exceeds budget", ErrIndexFull, totalInitBytes)
 			}
@@ -940,6 +1006,7 @@ func NewRunIndexWithConfig(cfg RunIndexConfig) (*RunIndex, error) {
 	idx := &RunIndex{
 		budget:             cfg.Budget,
 		initOverdraftBytes: initOverdraftBytes,
+		initDeltaBytes:     initDeltaBytes,
 		numSprigs:          layout.numSprigs,
 		sprigMask:          uint64(layout.numSprigs - 1),
 		tombstoneTTLSec:    tombstoneTTLSec,
@@ -2061,18 +2128,10 @@ func (sp *indexSprig) canAllocWithoutGrowLocked() bool {
 	return sp.freeHead != NilSlot || sp.bumpSlot < uint32(len(sp.entries))
 }
 
-// allocSlotLocked allocates a slot within sp in bounded O(1) on non-full
-// sprigs, scanning up to maxTombScan entries to reclaim up to
-// maxTombReclaimPerAlloc expired tombstones from the FIFO head first. When the
-// sprig is completely full (freeHead == NilSlot && bumpSlot >= len(entries)),
-// it performs a full scan past >64 pinned tombstones to reclaim expired
-// unpinned tombstones, then attempts per-sprig off-heap doubling (growLocked)
-// before falling back to within-TTL tombstone eviction.
-func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, error) {
-	slot, _, _, err := sp.allocSlotLockedWithOverdraft(nowSec, ttlSec, false)
-	return slot, err
-}
-
+// allocSlotLockedWithOverdraft allocates a slot in sp.  it reclaims expired
+// tombstones first, then grows the sprig, then evicts tombstones inside their
+// TTL.  allowOverdraft lets the growth go above the budget, and the call
+// returns the grown bytes and the bytes above the limit.
 func (sp *indexSprig) allocSlotLockedWithOverdraft(nowSec uint32, ttlSec uint32, allowOverdraft bool) (uint32, int64, int64, error) {
 	full := sp.freeHead == NilSlot && int(sp.bumpSlot) >= len(sp.entries)
 	if sp.tombHead != NilSlot {
