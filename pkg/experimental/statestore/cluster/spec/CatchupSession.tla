@@ -107,7 +107,10 @@ CONSTANTS
     Budget3a,                     \* A3 starts pacing after this many phase 3a replay steps
     PaceAfter,                    \* A3 paces after this many passes with no smaller gap
     PacedBurst,                   \* client writes per follower work step while paced
-    ReplayCreditByRecords         \* a replay step of fewer records gives fewer writes
+    ReplayCreditByRecords,        \* a replay step of fewer records gives fewer writes
+    PrewarmOnOverflow,            \* copy-only prewarm + SST reuse + overflow pacing
+    PacedStreamRate,              \* client writes between live batches while paced
+    BugPrewarmDoneWithoutLive     \* bug: prewarm session finishes CatchupDone with no live stream
 
 ASSUME
     /\ MaxTail \in Nat \ {0}
@@ -134,6 +137,9 @@ ASSUME
     /\ BugNoUnsubscribeOnClosing \in BOOLEAN
     /\ BugCloseBeforeReplay \in BOOLEAN
     /\ ReplayCreditByRecords \in BOOLEAN
+    /\ PrewarmOnOverflow \in BOOLEAN
+    /\ PacedStreamRate \in 1..StreamRate
+    /\ BugPrewarmDoneWithoutLive \in BOOLEAN
 
 VARIABLES
     credit,       \* writes that the client can make before the next follower step
@@ -163,16 +169,17 @@ VARIABLES
     noShrink,     \* A3 passes in a row with no smaller primary-measured gap
     paced,        \* A3 paces the client writes of the shard
     pacedEver,    \* A3 paced the client at least once
-    needCatchup   \* A3 previous session ended in need_catchup (Tail eviction)
+    needCatchup,  \* A3 previous session ended in need_catchup or live overflow
+    prewarmed     \* PrewarmOnOverflow: immutable SSTs cached from a prewarm pass
 
 vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
           sentLag, replaying, passes, copyLeft, recvClosing, sub, buf,
           streamOn, inflight, inflightLag, aborted, rejects, stalls, gap,
-          steps3a, prevGap, noShrink, paced, pacedEver, needCatchup>>
+          steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed>>
 
-a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver, needCatchup>>
+a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver, needCatchup, prewarmed>>
 
-Phases == {"idle", "copy", "pre", "post", "doneSent", "expanding", "acking",
+Phases == {"idle", "copy", "prewarm", "pre", "post", "doneSent", "expanding", "acking",
            "insync"}
 SessionPhases == {"copy", "pre", "post", "doneSent"}
 Lags == 0..LagCap
@@ -194,7 +201,7 @@ TypeOK ==
     /\ passes \in 0..MaxPasses
     /\ copyLeft \in 0..CopySteps
     /\ recvClosing \in BOOLEAN
-    /\ sub \in {"none", "active", "overflowed"}
+    /\ sub \in {"none", "active", "overflowed", "skipped"}
     /\ buf \in 0..BufSize
     /\ streamOn \in BOOLEAN
     /\ inflight \in BOOLEAN
@@ -209,6 +216,7 @@ TypeOK ==
     /\ paced \in BOOLEAN
     /\ pacedEver \in BOOLEAN
     /\ needCatchup \in BOOLEAN
+    /\ prewarmed \in BOOLEAN
 
 InSync == fPhase = "insync"
 
@@ -243,6 +251,7 @@ Init ==
     /\ paced = FALSE
     /\ pacedEver = FALSE
     /\ needCatchup = FALSE
+    /\ prewarmed = FALSE
 
 \* A3 per-session replay counters reset at session start or stream teardown.
 ResetReplayState ==
@@ -282,7 +291,7 @@ ClearStream ==
 EndSession ==
     /\ ClearStream
     /\ paced' = FALSE
-    /\ UNCHANGED <<pacedEver, needCatchup>>
+    /\ UNCHANGED <<pacedEver, needCatchup, prewarmed>>
 
 -----------------------------------------------------------------------------
 \* the client.
@@ -291,7 +300,8 @@ EndSession ==
 \* current phase does not use stays as it is.  the Tail pushes the record to
 \* an active subscriber, or closes a full one.
 Write ==
-    LET over == streamOn /\ sinceSend >= StreamRate
+    LET curStreamRate == IF paced /\ PrewarmOnOverflow THEN PacedStreamRate ELSE StreamRate
+        over == streamOn /\ sinceSend >= curStreamRate
     IN
     /\ credit > 0
     /\ over => bursts < MaxBursts
@@ -299,7 +309,7 @@ Write ==
     /\ credit' = credit - 1
     /\ sinceSend' = IF streamOn THEN sinceSend + 1 ELSE sinceSend
     /\ appliedLag' = Inc(appliedLag)
-    /\ snapLag' = IF fPhase = "copy" THEN Inc(snapLag) ELSE snapLag
+    /\ snapLag' = IF fPhase \in {"copy", "prewarm"} THEN Inc(snapLag) ELSE snapLag
     /\ walLag' = IF fPhase \in SessionPhases THEN Inc(walLag) ELSE walLag
     /\ targetLag' = IF fPhase \in SessionPhases THEN Inc(targetLag) ELSE targetLag
     /\ sentLag' = IF fPhase = "acking" THEN Inc(sentLag) ELSE sentLag
@@ -369,31 +379,36 @@ StreamSeesOverflow ==
     /\ sub' = "none"
     /\ buf' = 0
     /\ paced' = FALSE
+    /\ needCatchup' = IF PrewarmOnOverflow THEN TRUE ELSE needCatchup
     /\ UNCHANGED <<credit, sinceSend, fPhase, appliedLag, snapLag, walLag,
                    targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, inflight, inflightLag, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, needCatchup>>
+    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, prewarmed>>
 
-\* HandleCatchupDone.  it rejects on an overflow mark, on an abort, or for a
-\* stall or a lost primary role.  closeAndUnpin cancels a running stream,
-\* which aborts the session when its channel overflowed.  with DesignA3,
-\* pacing stays active into expanding until InSync or need_catchup (clause d),
-\* and ends immediately on reject/abort.
+\* HandleCatchupDone.  it rejects on an overflow mark, on an abort, on a
+\* copy-only SkipLiveStream session (unless BugPrewarmDoneWithoutLive disables
+\* that guard), or for a stall or a lost primary role.  closeAndUnpin cancels a
+\* running stream, which aborts the session when its channel overflowed.  with
+\* DesignA3, pacing stays active into expanding until InSync or need_catchup
+\* (clause d), and ends immediately on reject/abort.
 HandleDone ==
     /\ fPhase = "doneSent"
     /\ \E other \in BOOLEAN :
          /\ other => rejects < MaxRejects
          /\ rejects' = IF other THEN rejects + 1 ELSE rejects
          /\ LET reject == \/ sub = "overflowed"
+                          \/ (sub = "skipped" /\ ~BugPrewarmDoneWithoutLive)
                           \/ aborted
                           \/ (streamOn /\ sub = "overflowed")
                           \/ other
             IN /\ fPhase' = IF reject THEN "idle" ELSE "expanding"
                /\ paced' = IF reject \/ ~DesignA3 THEN FALSE ELSE paced
+               /\ needCatchup' = IF PrewarmOnOverflow /\ sub = "overflowed" THEN TRUE ELSE needCatchup
+               /\ gap' = IF ~reject /\ sub = "skipped" /\ appliedLag > 0 THEN TRUE ELSE gap
     /\ ClearStream
-    /\ UNCHANGED <<pacedEver, needCatchup>>
-    /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, gap>>
+    /\ UNCHANGED <<pacedEver, prewarmed>>
+    /\ UNCHANGED <<credit, appliedLag, sentLag, aborted>>
     /\ UNCHANGED <<bursts, stalls>>
 
 \* the replicator sends AppliedLSN+1 and the rest of the Tail.  the Tail has
@@ -405,8 +420,8 @@ ExpandSend ==
     /\ IF appliedLag > MaxTail
          THEN /\ fPhase' = "idle"
               /\ paced' = FALSE
-              /\ needCatchup' = DesignA3
-              /\ UNCHANGED <<sentLag, gap, steps3a, prevGap, noShrink, pacedEver>>
+              /\ needCatchup' = (DesignA3 \/ PrewarmOnOverflow)
+              /\ UNCHANGED <<sentLag, gap, steps3a, prevGap, noShrink, pacedEver, prewarmed>>
          ELSE /\ fPhase' = "acking"
               /\ sentLag' = 0
               /\ gap' = (gap \/ appliedLag > MaxTail)
@@ -423,7 +438,8 @@ ExpandSend ==
 \* records at once.  a full session copies the snapshot of the head.  with
 \* DesignA3, a session following need_catchup starts paced (clause c).
 Start ==
-    LET startPaced == DesignA3 /\ needCatchup
+    LET startPaced == (DesignA3 \/ PrewarmOnOverflow) /\ needCatchup
+        fullSteps == IF PrewarmOnOverflow /\ prewarmed /\ copyLeft > 0 THEN copyLeft ELSE CopySteps
     IN
     /\ fPhase = "idle"
     /\ credit' = IF startPaced THEN PacedBurst ELSE MaxBurst
@@ -445,23 +461,94 @@ Start ==
               /\ appliedLag' = 0
               /\ copyLeft' = 0
          ELSE /\ fPhase' = "copy"
-              /\ copyLeft' = CopySteps
+              /\ copyLeft' = fullSteps
               /\ UNCHANGED <<appliedLag, gap>>
     /\ ResetReplayState
     /\ paced' = startPaced
     /\ pacedEver' = (pacedEver \/ startPaced)
-    /\ UNCHANGED <<targetLag, sentLag, rejects, needCatchup>>
+    /\ UNCHANGED <<targetLag, sentLag, rejects, needCatchup, prewarmed>>
     /\ UNCHANGED <<bursts, stalls>>
 
 \* the next RPC of the follower fails after the primary aborted the session.
+\* with PrewarmOnOverflow, an abort during cold copy enters a copy-only prewarm
+\* pass (SkipLiveStream) without attaching a Tail subscriber so remaining
+\* immutable SSTs finish transferring without overflowing the live buffer.
 SeeAbort ==
     /\ fPhase \in {"copy", "pre", "post"}
     /\ aborted
-    /\ fPhase' = "idle"
-    /\ credit' = Refill
-    /\ EndSession
-    /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap>>
+    /\ IF PrewarmOnOverflow /\ fPhase = "copy"
+         THEN /\ fPhase' = "prewarm"
+              /\ credit' = IF prewarmed THEN PacedBurst ELSE MaxBurst
+              /\ sub' = "skipped"
+              /\ buf' = 0
+              /\ streamOn' = FALSE
+              /\ inflight' = FALSE
+              /\ inflightLag' = 0
+              /\ sinceSend' = 0
+              /\ walLag' = 0
+              /\ targetLag' = 0
+              /\ snapLag' = 0
+              /\ recvClosing' = FALSE
+              /\ replaying' = FALSE
+              /\ passes' = 0
+              /\ copyLeft' = IF copyLeft > 0 THEN copyLeft ELSE IF CopySteps > 0 THEN 1 ELSE 0
+              /\ aborted' = FALSE
+              /\ ResetReplayState
+              /\ paced' = prewarmed
+              /\ pacedEver' = (pacedEver \/ prewarmed)
+              /\ UNCHANGED <<needCatchup, prewarmed>>
+         ELSE /\ fPhase' = "idle"
+              /\ credit' = Refill
+              /\ EndSession
+              /\ UNCHANGED aborted
+    /\ UNCHANGED <<appliedLag, sentLag, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
+
+\* copy-only prewarm pass (SkipLiveStream): transfers remaining immutable SSTs
+\* with no live Tail subscriber attached (cannot overflow live buffer).
+PrewarmCopyStep ==
+    /\ PrewarmOnOverflow
+    /\ fPhase = "prewarm"
+    /\ copyLeft > 0
+    /\ copyLeft' = copyLeft - 1
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, fPhase, appliedLag, snapLag, walLag, targetLag,
+                   sentLag, replaying, passes, recvClosing, sub, buf,
+                   streamOn, inflight, inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED a3vars
+
+\* prewarm finishes and closes its copy-only session (Abort=true) with
+\* immutable SSTs cached (prewarmed'=TRUE), returning to idle for the final
+\* live round.  only a prewarm whose delta stayed within DeltaCap or that ran
+\* paced shrinks the next live round's cold copy to 1 delta step; an unpaced
+\* prewarm under heavy writes keeps CopySteps until a paced prewarm runs.
+\* with BugPrewarmDoneWithoutLive, the follower erroneously sends CatchupDone
+\* on the SkipLiveStream (sub="skipped") session and HandleDone fails to reject
+\* it, losing writes that occurred during prewarm.
+PrewarmFinish ==
+    /\ PrewarmOnOverflow
+    /\ fPhase = "prewarm"
+    /\ copyLeft = 0
+    /\ IF BugPrewarmDoneWithoutLive
+         THEN /\ fPhase' = "doneSent"
+              /\ appliedLag' = snapLag
+              /\ snapLag' = 0
+              /\ paced' = FALSE
+              /\ UNCHANGED <<sub, prewarmed, copyLeft>>
+         ELSE /\ fPhase' = "idle"
+              /\ sub' = "none"
+              /\ snapLag' = 0
+              /\ prewarmed' = TRUE
+              /\ paced' = FALSE
+              /\ copyLeft' = IF (snapLag <= DeltaCap \/ paced) /\ CopySteps > 0 THEN 1 ELSE CopySteps
+              /\ UNCHANGED appliedLag
+    /\ credit' = Refill
+    /\ UNCHANGED <<sinceSend, walLag, targetLag, sentLag, replaying, passes,
+                   recvClosing, buf, streamOn, inflight,
+                   inflightLag, aborted, rejects, gap>>
+    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, needCatchup>>
 
 CopyStep ==
     /\ fPhase = "copy"
@@ -525,7 +612,7 @@ PassStart ==
                    ELSE UNCHANGED <<prevGap, noShrink, paced, pacedEver>>
     /\ UNCHANGED <<credit, sinceSend, appliedLag, snapLag, walLag, sentLag,
                    passes, copyLeft, sub, buf, streamOn, inflight,
-                   inflightLag, aborted, rejects, gap, steps3a, needCatchup>>
+                   inflightLag, aborted, rejects, gap, steps3a, needCatchup, prewarmed>>
     /\ UNCHANGED <<bursts, stalls>>
 
 ReplayStep ==
@@ -550,7 +637,7 @@ ReplayStep ==
          THEN /\ replaying' = FALSE
               /\ passes' = Min(passes + 1, MaxPasses)
          ELSE UNCHANGED <<replaying, passes>>
-    /\ UNCHANGED <<prevGap, noShrink, needCatchup>>
+    /\ UNCHANGED <<prevGap, noShrink, needCatchup, prewarmed>>
     /\ UNCHANGED <<sinceSend, fPhase, snapLag, walLag, targetLag, sentLag,
                    copyLeft, recvClosing, sub, buf, streamOn, inflight,
                    inflightLag, aborted, rejects>>
@@ -591,6 +678,7 @@ ExpandAck ==
     /\ credit' = MaxBurst
     /\ paced' = FALSE
     /\ needCatchup' = FALSE
+    /\ prewarmed' = FALSE
     /\ UNCHANGED <<sinceSend, snapLag, walLag, targetLag, sentLag, replaying,
                    passes, copyLeft, recvClosing, sub, buf, streamOn,
                    inflight, inflightLag, aborted, rejects, gap>>
@@ -632,6 +720,8 @@ Next ==
     \/ Start
     \/ SeeAbort
     \/ CopyStep
+    \/ PrewarmCopyStep
+    \/ PrewarmFinish
     \/ Install
     \/ PassStart
     \/ ReplayStep
@@ -651,6 +741,8 @@ Fairness ==
     /\ WF_vars(Start)
     /\ WF_vars(SeeAbort)
     /\ WF_vars(CopyStep)
+    /\ WF_vars(PrewarmCopyStep)
+    /\ WF_vars(PrewarmFinish)
     /\ WF_vars(Install)
     /\ WF_vars(PassStart)
     /\ WF_vars(ReplayStep)
@@ -686,6 +778,9 @@ LagsExact ==
     /\ fPhase = "copy" => snapLag < LagCap
     /\ fPhase \in SessionPhases => walLag < LagCap /\ targetLag < LagCap
     /\ fPhase \in {"pre", "post", "doneSent", "expanding"} => appliedLag < LagCap
+
+\* a prewarm pass never attaches a live Tail subscriber.
+NoLiveSubDuringPrewarm == (fPhase = "prewarm") => (sub = "skipped" /\ ~streamOn /\ buf = 0)
 
 \* A3 pacing ends at InSync or abort/need_catchup, so an idle or InSync
 \* follower never slows the client.

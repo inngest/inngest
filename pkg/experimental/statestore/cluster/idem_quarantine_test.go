@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -77,14 +78,23 @@ func quarantineFollower(t *testing.T, clk *sim.SimClock, walFS, snapFS *sim.SimF
 func requireQuarantined(t *testing.T, s *IdemStore, snapFS sys.FileStore) {
 	t.Helper()
 	require.True(t, s.NeedsCatchup())
+	require.True(t, s.IsFenced())
 	names, err := snapFS.List()
 	require.NoError(t, err)
 	require.Contains(t, names, sys.QuarantineDir+"/idem.snap-2-1700000000")
 	require.Contains(t, names, "install.inprogress")
+	// Unfence must refuse to clear fenced while NeedsCatchup is latched, and
+	// the quarantined key K must not exist in the in-memory store.
 	s.Unfence(0)
-	_, st, err := s.LookupContext(context.Background(), "acct", "K")
-	require.NoError(t, err)
-	require.Equal(t, IdemClaimNotFound, st)
+	require.True(t, s.IsFenced())
+	_, _, err = s.LookupContext(context.Background(), "acct", "K")
+	require.ErrorIs(t, err, engine.ErrFenced)
+	st := &s.stripes[idemStripeIndex("acct", "K")]
+	st.mu.RLock()
+	_, found := st.entries[idemMapKey{accountID: "acct", key: "K"}]
+	st.mu.RUnlock()
+	require.False(t, found)
+	require.Zero(t, s.overlayCount.Load())
 }
 
 // the node stops after the RecShardReset of an unmount and before idem.snap
@@ -122,6 +132,11 @@ func TestQuarantineIdemResetCauseLogsInfo(t *testing.T) {
 	require.True(t, f3.NeedsCatchup())
 	require.NoError(t, f3.Restore(nil, 1, 0, 0))
 	require.False(t, f3.NeedsCatchup())
+	f3.Unfence(1)
+	require.False(t, f3.IsFenced())
+	_, st, err := f3.LookupContext(context.Background(), "acct", "K")
+	require.NoError(t, err)
+	require.Equal(t, IdemClaimNotFound, st)
 	names, err := snapFS.List()
 	require.NoError(t, err)
 	require.NotContains(t, names, "install.inprogress")

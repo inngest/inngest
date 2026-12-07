@@ -87,3 +87,25 @@ type PinnedSnapshotStore interface {
 	// identified by pinID.
 	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 }
+
+// ReusableSnapshotStore is an optional extension of FileSnapshotStore for
+// engines with write-once immutable snapshot files (such as Pebble SSTs) whose
+// finalized files can be safely reused across multi-round catchup copy passes
+// when the live stream overflows during a large cold copy.
+type ReusableSnapshotStore interface {
+	// SnapshotInstanceID returns a non-zero opaque identifier unique to the
+	// current live database instance on a primary. It rotates whenever the
+	// database is reopened, wiped, quarantined, or replaced by CommitInstall so
+	// a follower never reuses files across distinct database instances.
+	SnapshotInstanceID() uint64
+
+	// IsImmutableSnapshotFile reports whether (family, name) is write-once
+	// immutable within a single SnapshotInstanceID and safe to reuse across
+	// catchup copy rounds.
+	IsImmutableSnapshotFile(family SnapshotFileFamily, name string) bool
+
+	// PruneSnapshotInstall removes every file in the active install staging
+	// directory whose filename is not in keep, ensuring ResetFromSnapshot sees
+	// the exact file set of the final snapshot manifest.
+	PruneSnapshotInstall(keep map[string]struct{}) error
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
@@ -39,7 +41,32 @@ const (
 	kvMemSnapVersion     = uint8(2)
 )
 
-var kvSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
+var (
+	kvSnapCRC32Table          = crc32.MakeTable(crc32.Castagnoli)
+	fallbackSnapshotInstIDSeq atomic.Uint64
+)
+
+func nextSnapshotInstanceID() uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		if v := binary.LittleEndian.Uint64(b[:]); v != 0 {
+			return v
+		}
+	}
+	v := fallbackSnapshotInstIDSeq.Add(1)
+	if v == 0 {
+		v = fallbackSnapshotInstIDSeq.Add(1)
+	}
+	return v
+}
+
+// ReusableKVSnapshotEngine is an optional extension of KVSnapshotEngine for
+// backends with write-once immutable snapshot files (such as Pebble SSTs).
+type ReusableKVSnapshotEngine interface {
+	SnapshotInstanceID() uint64
+	IsImmutableSnapshotFile(family SnapshotFileFamily, name string) bool
+	PruneSnapshotInstall(keep map[string]struct{}) error
+}
 
 // KVSnapshotEngine abstracts storage engine open, install markers, quarantine,
 // and FileSnapshotStore file transfer for a KVShard so both kvpebble.Engine and
@@ -85,6 +112,8 @@ type PebbleKVSnapshotter struct {
 	opts kvpebble.Options
 	fs   vfs.FS
 
+	instanceID atomic.Uint64
+
 	mu         sync.Mutex
 	nextPinID  uint64
 	pins       []*pebblePinnedSnapshot
@@ -103,8 +132,9 @@ type pebblePinnedSnapshot struct {
 }
 
 var (
-	_ KVSnapshotEngine       = (*PebbleKVSnapshotter)(nil)
-	_ PinnedKVSnapshotEngine = (*PebbleKVSnapshotter)(nil)
+	_ KVSnapshotEngine         = (*PebbleKVSnapshotter)(nil)
+	_ PinnedKVSnapshotEngine   = (*PebbleKVSnapshotter)(nil)
+	_ ReusableKVSnapshotEngine = (*PebbleKVSnapshotter)(nil)
 )
 
 // NewPebbleKVSnapshotter constructs a KVSnapshotEngine backed by kvpebble.Engine
@@ -292,7 +322,53 @@ func (p *PebbleKVSnapshotter) Open() (kvstore.Engine, error) {
 		}
 	}
 
-	return kvpebble.Open(p.opts)
+	eng, err := kvpebble.Open(p.opts)
+	if err != nil {
+		return nil, err
+	}
+	p.instanceID.Store(nextSnapshotInstanceID())
+	return eng, nil
+}
+
+func (p *PebbleKVSnapshotter) SnapshotInstanceID() uint64 {
+	return p.instanceID.Load()
+}
+
+func (p *PebbleKVSnapshotter) IsImmutableSnapshotFile(family SnapshotFileFamily, name string) bool {
+	return family == SnapshotFamilyBlock && validSnapshotFilename(name) && strings.HasSuffix(name, ".sst")
+}
+
+func (p *PebbleKVSnapshotter) PruneSnapshotInstall(keep map[string]struct{}) error {
+	p.mu.Lock()
+	installing := p.installing
+	dir := p.installDir
+	p.mu.Unlock()
+	if !installing || dir == "" {
+		return errors.New("cluster: pebble snapshot install is not active")
+	}
+	names, err := p.fs.List(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	removed := false
+	for _, name := range names {
+		if _, ok := keep[name]; ok {
+			continue
+		}
+		if err := p.fs.RemoveAll(p.fs.PathJoin(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		removed = true
+	}
+	if removed {
+		if err := syncVFSDir(p.fs, dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *PebbleKVSnapshotter) HasInstallMarker() (bool, error) {
@@ -354,6 +430,7 @@ func (p *PebbleKVSnapshotter) HasLocalData() (bool, error) {
 }
 
 func (p *PebbleKVSnapshotter) WipeLocal() error {
+	p.instanceID.Store(0)
 	p.cleanupLeftoverCheckpoints()
 	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -392,6 +469,7 @@ func (p *PebbleKVSnapshotter) dirTotalBytes(dir string) int64 {
 }
 
 func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
+	p.instanceID.Store(0)
 	if _, err := p.fs.Stat(p.opts.Dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -668,6 +746,7 @@ func (p *PebbleKVSnapshotter) WipeForInstall() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.instanceID.Store(0)
 	installDir := p.installDirPath()
 	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -780,6 +859,7 @@ func (p *PebbleKVSnapshotter) CommitInstall(_ uint64) (kvstore.Engine, error) {
 		return nil, err
 	}
 
+	p.instanceID.Store(nextSnapshotInstanceID())
 	p.mu.Lock()
 	p.installing = false
 	p.installDir = ""
@@ -788,6 +868,7 @@ func (p *PebbleKVSnapshotter) CommitInstall(_ uint64) (kvstore.Engine, error) {
 }
 
 func (p *PebbleKVSnapshotter) AbortInstall() {
+	p.instanceID.Store(0)
 	p.mu.Lock()
 	dir := p.installDir
 	p.installing = false
@@ -800,6 +881,7 @@ func (p *PebbleKVSnapshotter) AbortInstall() {
 }
 
 func (p *PebbleKVSnapshotter) Close() error {
+	p.instanceID.Store(0)
 	p.mu.Lock()
 	pins := p.pins
 	p.pins = nil

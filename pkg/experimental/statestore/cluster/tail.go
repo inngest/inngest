@@ -636,6 +636,24 @@ func (t *Tail) IsOverflowed(subID uint64) bool {
 	return t.overflowed[subID]
 }
 
+// SubscriberPressure reports the current queued record count, channel capacity,
+// queued bytes, and byte budget for an active subscriber subID. ok is false if
+// subID is no longer an active subscriber.
+func (t *Tail) SubscriberPressure(subID uint64) (queuedRecs, capRecs int, queuedBytes, maxBytes int64, ok bool) {
+	t.mu.Lock()
+	sub := t.subscribers[subID]
+	if sub == nil || sub.closed {
+		t.mu.Unlock()
+		return 0, 0, 0, 0, false
+	}
+	queuedRecs = len(sub.ch)
+	capRecs = cap(sub.ch)
+	queuedBytes = sub.queuedBytes.Load()
+	maxBytes = sub.maxBytes
+	t.mu.Unlock()
+	return queuedRecs, capRecs, queuedBytes, maxBytes, true
+}
+
 // OverflowedSubscribers returns the cumulative count of subscribers evicted
 // and closed due to channel or queued-byte overflow.
 func (t *Tail) OverflowedSubscribers() uint64 {

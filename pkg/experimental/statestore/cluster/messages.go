@@ -330,6 +330,15 @@ type CatchupStartReqMsg struct {
 	LocalLSN          uint64
 	LocalPrefixHash   uint64
 	NeedsFullSnapshot bool
+	// SkipLiveStream requests a copy-only prewarm snapshot pin without
+	// attaching a live Tail subscriber. Used after a live-buffer overflow on a
+	// slow link so bulk immutable snapshot files (such as Pebble SSTs) can
+	// transfer without overflowing the live buffer before the final live round.
+	SkipLiveStream bool
+	// PacePrewarm requests Design A3 write pacing during a SkipLiveStream
+	// prewarm pass (used after an unpaced prewarm round was not enough to
+	// shrink the delta below the live-buffer window).
+	PacePrewarm bool
 }
 
 // CatchupStartRespMsg returns the pinned snapshot manifest for a catchup
@@ -338,19 +347,20 @@ type CatchupStartReqMsg struct {
 // EngineTag is the SnapshotEngineTag of the primary's FileSnapshotStore.  it
 // is empty in a delta response and in an idempotency snapshot.
 type CatchupStartRespMsg struct {
-	ShardID      uint32
-	OK           bool
-	SessionID    uint64
-	Term         uint64
-	SnapLSN      uint64
-	PrefixHash   uint64
-	EngineTag    string
-	ColdBlocks   []CatchupBlockInfo
-	AuxSegments  []CatchupAuxInfo
-	IdemSnapshot []byte
-	ErrMsg       string
-	DeltaMode    bool
-	DeltaRecords []wal.Record
+	ShardID            uint32
+	OK                 bool
+	SessionID          uint64
+	Term               uint64
+	SnapLSN            uint64
+	PrefixHash         uint64
+	EngineTag          string
+	ColdBlocks         []CatchupBlockInfo
+	AuxSegments        []CatchupAuxInfo
+	IdemSnapshot       []byte
+	ErrMsg             string
+	DeltaMode          bool
+	DeltaRecords       []wal.Record
+	SnapshotInstanceID uint64
 }
 
 // CatchupLiveBatchMsg streams live mutations with LSN > SnapLSN from the

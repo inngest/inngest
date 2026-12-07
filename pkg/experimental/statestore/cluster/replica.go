@@ -612,8 +612,10 @@ type Replica struct {
 	stopOnce   sync.Once
 	batchGate  sync.RWMutex
 
-	catchupMu       sync.Mutex
-	catchupSessions map[uint64]*primaryCatchupSession
+	catchupMu              sync.Mutex
+	catchupSessions        map[uint64]*primaryCatchupSession
+	recentOverflowOrder    []uint64
+	recentOverflowSessions map[uint64]struct{}
 
 	catchupRecvMu sync.Mutex
 	catchupRecv   *followerCatchupReceiver

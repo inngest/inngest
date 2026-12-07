@@ -261,6 +261,7 @@ type idemPebbleBackend struct {
 	installActive bool
 	installDir    string
 	installing    atomic.Bool
+	instanceID    atomic.Uint64
 }
 
 func newIdemPebbleBackend(cfg IdemStoreConfig, clk sys.Clock) (*idemPebbleBackend, error) {
@@ -682,6 +683,7 @@ func (p *idemPebbleBackend) openDB(mustExist bool) (*pebble.DB, uint64, uint64, 
 		_ = db.Close()
 		return nil, 0, 0, 0, fmt.Errorf("cluster: read idem pebble meta %s: %w", p.dir, err)
 	}
+	p.instanceID.Store(nextSnapshotInstanceID())
 	return db, term, lsn, hash, nil
 }
 
@@ -796,6 +798,7 @@ func (p *idemPebbleBackend) hasLocalData() (bool, error) {
 }
 
 func (p *idemPebbleBackend) wipeLocal() error {
+	p.instanceID.Store(0)
 	p.cleanupLeftoverCheckpoints()
 	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -834,6 +837,7 @@ func (p *idemPebbleBackend) dirTotalBytes(dir string) int64 {
 }
 
 func (p *idemPebbleBackend) quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error {
+	p.instanceID.Store(0)
 	if _, err := p.fs.Stat(p.dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -918,6 +922,7 @@ func (p *idemPebbleBackend) quarantine(lsn uint64, now time.Time, level slog.Lev
 }
 
 func (p *idemPebbleBackend) closeDBLocked() error {
+	p.instanceID.Store(0)
 	p.dbMu.Lock()
 	db := p.db
 	p.db = nil
@@ -1804,8 +1809,7 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 			return err
 		}
 		if marked {
-			s.needsCatchup.Store(true)
-			s.fenced.Store(true)
+			s.latchNeedsCatchupAndFence()
 			if err := s.handleMarkedPebbleStartupLocked(); err != nil {
 				return err
 			}
@@ -1871,8 +1875,7 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 		if err := p.writeInstallMarker(); err != nil {
 			return err
 		}
-		s.needsCatchup.Store(true)
-		s.fenced.Store(true)
+		s.latchNeedsCatchupAndFence()
 		p.writeMu.Lock()
 		closeErr := p.closeDBLocked()
 		p.writeMu.Unlock()
@@ -1898,8 +1901,7 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 		if err := p.writeInstallMarker(); err != nil {
 			return err
 		}
-		s.needsCatchup.Store(true)
-		s.fenced.Store(true)
+		s.latchNeedsCatchupAndFence()
 		p.writeMu.Lock()
 		closeErr := p.closeDBLocked()
 		p.writeMu.Unlock()
@@ -1921,9 +1923,8 @@ func (s *IdemStore) recoverPebbleLocked(maxLSN uint64, bounded bool, initialOpen
 	}
 
 	if bounded && memLSN > maxLSN {
-		s.fenced.Store(true)
 		mErr := p.writeInstallMarker()
-		s.needsCatchup.Store(true)
+		s.latchNeedsCatchupAndFence()
 		if mErr != nil {
 			return errors.Join(fmt.Errorf("%w: idempotency pebble lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, memLSN, maxLSN), mErr)
 		}
@@ -2011,7 +2012,7 @@ func (s *IdemStore) installSnapshotPebbleLocked(items []idemSnapItem, term, snap
 	if err := p.writeInstallMarker(); err != nil {
 		return err
 	}
-	s.needsCatchup.Store(true)
+	s.latchNeedsCatchupAndFence()
 
 	// Build, populate, and flush the replacement Pebble DB BEFORE publishing
 	// p.db so concurrent readers never observe a half-populated database.

@@ -491,6 +491,12 @@ func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
 	w.putUint64(m.LocalLSN)
 	w.putUint64(m.LocalPrefixHash)
 	w.putBool(m.NeedsFullSnapshot)
+	if m.SkipLiveStream || m.PacePrewarm {
+		w.putBool(m.SkipLiveStream)
+		if m.PacePrewarm {
+			w.putBool(m.PacePrewarm)
+		}
+	}
 	return w.buf
 }
 
@@ -530,6 +536,16 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 		if m.NeedsFullSnapshot, err = r.getBool(); err != nil {
 			return m, err
 		}
+		if r.remaining() > 0 {
+			if m.SkipLiveStream, err = r.getBool(); err != nil {
+				return m, err
+			}
+		}
+		if r.remaining() > 0 {
+			if m.PacePrewarm, err = r.getBool(); err != nil {
+				return m, err
+			}
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -566,13 +582,16 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 	for i := range m.DeltaRecords {
 		w.putWALRecord(m.DeltaRecords[i])
 	}
-	if len(m.AuxSegments) > 0 {
+	if len(m.AuxSegments) > 0 || m.SnapshotInstanceID != 0 {
 		w.putUint32(uint32(len(m.AuxSegments)))
 		for _, seg := range m.AuxSegments {
 			w.putString(seg.Filename)
 			w.putInt64(seg.Size)
 			w.putString(seg.Kind)
 			w.putUint64(seg.SegID)
+		}
+		if m.SnapshotInstanceID != 0 {
+			w.putUint64(m.SnapshotInstanceID)
 		}
 	}
 	return w.buf
@@ -687,6 +706,11 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 				}
 				m.AuxSegments[i] = seg
 			}
+		}
+	}
+	if r.remaining() > 0 {
+		if m.SnapshotInstanceID, err = r.getUint64(); err != nil {
+			return m, err
 		}
 	}
 	if err := r.checkDone(); err != nil {

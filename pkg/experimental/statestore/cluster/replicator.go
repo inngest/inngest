@@ -631,10 +631,11 @@ type Replicator struct {
 	pacingActive     atomic.Bool
 	pacingWaitCount  atomic.Uint64
 	pacingMu         sync.Mutex
-	pacingSessions   map[uint64]catchupPaceEntry
-	pacingExpanding  map[string]catchupPaceEntry
-	needCatchupPaced map[string]bool
-	pacingInterval   time.Duration
+	pacingSessions          map[uint64]catchupPaceEntry
+	pacingExpanding         map[string]catchupPaceEntry
+	needCatchupPaced        map[string]bool
+	needCatchupPaceInterval map[string]time.Duration
+	pacingInterval          time.Duration
 	pacingNextMono   time.Duration
 	pacingOffCh      chan struct{}
 	pacingTimer      sys.Timer
@@ -656,9 +657,10 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 		commitWaitCh:     make(chan struct{}),
 		peerFailCh:       make(chan struct{}),
 		stopCh:           make(chan struct{}),
-		pacingSessions:   make(map[uint64]catchupPaceEntry),
-		pacingExpanding:  make(map[string]catchupPaceEntry),
-		needCatchupPaced: make(map[string]bool),
+		pacingSessions:          make(map[uint64]catchupPaceEntry),
+		pacingExpanding:         make(map[string]catchupPaceEntry),
+		needCatchupPaced:        make(map[string]bool),
+		needCatchupPaceInterval: make(map[string]time.Duration),
 	}
 	r.committedLSN.Store(cfg.BaseLSN)
 	r.UpdateMembers(cfg.Epoch, cfg.Term, cfg.Replicas, cfg.InSync, cfg.Expanding)
@@ -881,6 +883,57 @@ func (r *Replicator) IsPeerNeedCatchupPaced(peerID string) bool {
 	return r.needCatchupPaced[peerID]
 }
 
+// PeerNeedCatchupPaceInterval returns the initial pacing interval to use when
+// peerID starts its next catchup session after a prior tail eviction or live
+// buffer overflow.
+func (r *Replicator) PeerNeedCatchupPaceInterval(peerID string) (time.Duration, bool) {
+	if peerID == "" {
+		return 0, false
+	}
+	r.pacingMu.Lock()
+	defer r.pacingMu.Unlock()
+	if !r.needCatchupPaced[peerID] {
+		return 0, false
+	}
+	if d := r.needCatchupPaceInterval[peerID]; d > 0 {
+		return d, true
+	}
+	return defaultCatchupPaceInterval, true
+}
+
+func (r *Replicator) recordCatchupOverflow(peerID string, interval time.Duration) {
+	if peerID == "" {
+		return
+	}
+	r.pacingMu.Lock()
+	if !r.stopped.Load() {
+		if r.needCatchupPaced == nil {
+			r.needCatchupPaced = make(map[string]bool)
+		}
+		if r.needCatchupPaceInterval == nil {
+			r.needCatchupPaceInterval = make(map[string]time.Duration)
+		}
+		prev := r.needCatchupPaceInterval[peerID]
+		wasPaced := r.needCatchupPaced[peerID]
+		r.needCatchupPaced[peerID] = true
+
+		next := clampCatchupPaceInterval(interval)
+		if wasPaced {
+			// Escalate exponentially on repeated overflows for the same peer so
+			// a slow link whose first live batch overflows before completing
+			// still converges on an effective pacing interval.
+			base := max(prev, defaultCatchupPaceInterval)
+			if doubled := clampCatchupPaceInterval(base * 2); doubled > next {
+				next = doubled
+			}
+		}
+		if next > prev {
+			r.needCatchupPaceInterval[peerID] = next
+		}
+	}
+	r.pacingMu.Unlock()
+}
+
 func (r *Replicator) recordExpandingNeedCatchup(peerID string) {
 	if peerID == "" {
 		return
@@ -912,6 +965,7 @@ func (r *Replicator) clearPeerPacingAndRetry(peerID string, clearRetry, removed 
 	changed := false
 	if clearRetry {
 		delete(r.needCatchupPaced, peerID)
+		delete(r.needCatchupPaceInterval, peerID)
 	}
 	if _, ok := r.pacingExpanding[peerID]; ok {
 		delete(r.pacingExpanding, peerID)
@@ -2008,6 +2062,7 @@ func (r *Replicator) Stop() {
 	clear(r.pacingSessions)
 	clear(r.pacingExpanding)
 	clear(r.needCatchupPaced)
+	clear(r.needCatchupPaceInterval)
 	r.recomputePacingLocked()
 	r.pacingMu.Unlock()
 

@@ -452,6 +452,9 @@ func TestIdemStoreDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 					if s.NeedsCatchup() {
 						failf("%s: NeedsCatchup still true after catchup Restore", phase)
 					}
+					if s.IsFenced() {
+						s.Unfence(term)
+					}
 					hasMidRestoreFault = false
 					pendingRestoreOracle = nil
 					expectCatchup = false

@@ -2324,6 +2324,16 @@ func (s *IdemStore) readDiskSnapshotFileLocked(filename string) (term, snapLSN, 
 	return term, snapLSN, prefixHash, items, nil
 }
 
+// latchNeedsCatchupAndFence atomically latches needsCatchup and fenced under
+// unfenceMu so a concurrent Unfence/UnfenceFollower cannot clear fenced after
+// quarantine or an incomplete snapshot install latches it.
+func (s *IdemStore) latchNeedsCatchupAndFence() {
+	s.unfenceMu.Lock()
+	s.needsCatchup.Store(true)
+	s.fenced.Store(true)
+	s.unfenceMu.Unlock()
+}
+
 // quarantineSnapLocked writes the install marker, moves idem.snap into
 // quarantine and resets the shard to empty at LSN 0.  the marker is durable
 // first, so after a crash at any step the next open reports NeedsCatchup and
@@ -2332,7 +2342,7 @@ func (s *IdemStore) quarantineSnapLocked(snapLSN, walLSN uint64, bounded bool) e
 	if err := engine.WriteInstallMarker(s.snapFS); err != nil {
 		return err
 	}
-	s.needsCatchup.Store(true)
+	s.latchNeedsCatchupAndFence()
 	level, cause := slog.LevelError, "wal_lost_or_damaged"
 	if bounded {
 		cause = "truncate"
@@ -2356,7 +2366,7 @@ func (s *IdemStore) resetIncompleteSnapshotLocked(snapFound bool, snapLSN, walLS
 	if err := engine.WriteInstallMarker(s.snapFS); err != nil {
 		return err
 	}
-	s.needsCatchup.Store(true)
+	s.latchNeedsCatchupAndFence()
 	return s.installSnapshotLocked(nil, 0, 0, 0, false)
 }
 
@@ -2422,7 +2432,7 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 				s.needsCatchup.Store(false)
 				marked = false
 			} else {
-				s.needsCatchup.Store(true)
+				s.latchNeedsCatchupAndFence()
 			}
 		}
 		if s.wal != nil {
@@ -2468,8 +2478,15 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		if snapFound && bounded && snapLSN > maxLSN {
 			// The persisted snapshot already advanced past the requested
 			// rollback point, so earlier WAL segments may have been reclaimed.
-			// Refuse to skip the snapshot and silently wipe live keys.
-			return fmt.Errorf("%w: idempotency snapshot lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, snapLSN, maxLSN)
+			// Refuse to skip the snapshot and silently wipe live keys; fence
+			// and latch NeedsCatchup so callers fail closed until catchup.
+			mErr := engine.WriteInstallMarker(s.snapFS)
+			s.latchNeedsCatchupAndFence()
+			err := fmt.Errorf("%w: idempotency snapshot lsn %d exceeds requested rollback lsn %d", ErrNeedCatchup, snapLSN, maxLSN)
+			if mErr != nil {
+				return errors.Join(err, mErr)
+			}
+			return err
 		}
 	}
 

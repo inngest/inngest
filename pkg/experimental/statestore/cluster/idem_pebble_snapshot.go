@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
@@ -37,8 +38,9 @@ type idemPebbleFileSnap struct {
 }
 
 var (
-	_ FileSnapshotStore   = idemPebbleFileSnap{}
-	_ PinnedSnapshotStore = idemPebbleFileSnap{}
+	_ FileSnapshotStore     = idemPebbleFileSnap{}
+	_ PinnedSnapshotStore   = idemPebbleFileSnap{}
+	_ ReusableSnapshotStore = idemPebbleFileSnap{}
 )
 
 func (a idemPebbleFileSnap) SnapshotEngineTag() string {
@@ -359,7 +361,7 @@ func (a idemPebbleFileSnap) WipeForInstall() error {
 	if err := p.writeInstallMarker(); err != nil {
 		return err
 	}
-	s.needsCatchup.Store(true)
+	s.latchNeedsCatchupAndFence()
 	p.installing.Store(true)
 
 	p.writeMu.Lock()
@@ -493,6 +495,58 @@ func (a idemPebbleFileSnap) FinalizeSnapshotFile(family SnapshotFileFamily, name
 		return syncErr
 	}
 	return closeErr
+}
+
+func (a idemPebbleFileSnap) SnapshotInstanceID() uint64 {
+	if a.s.closed.Load() {
+		return 0
+	}
+	return a.s.pebble.instanceID.Load()
+}
+
+func (a idemPebbleFileSnap) IsImmutableSnapshotFile(family SnapshotFileFamily, name string) bool {
+	return family == SnapshotFamilyBlock && validSnapshotFilename(name) && strings.HasSuffix(name, ".sst")
+}
+
+func (a idemPebbleFileSnap) PruneSnapshotInstall(keep map[string]struct{}) error {
+	s := a.s
+	if s.closed.Load() {
+		return engine.ErrEngineClosed
+	}
+	p := s.pebble
+	if !p.installing.Load() {
+		return errors.New("cluster: idem pebble snapshot install is not active")
+	}
+	p.snapMu.Lock()
+	active := p.installActive
+	dir := p.installDir
+	p.snapMu.Unlock()
+	if !active || dir == "" {
+		return errors.New("cluster: idem pebble snapshot install is not active")
+	}
+	names, err := p.fs.List(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	removed := false
+	for _, name := range names {
+		if _, ok := keep[name]; ok {
+			continue
+		}
+		if err := p.fs.RemoveAll(p.fs.PathJoin(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		removed = true
+	}
+	if removed {
+		if err := syncVFSDir(p.fs, dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a idemPebbleFileSnap) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
