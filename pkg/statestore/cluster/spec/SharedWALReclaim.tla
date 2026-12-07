@@ -80,10 +80,10 @@
  *     NoNeededRecordReclaimed.
  *   - SharedWALReclaim_DesignA1.cfg adds design A1.  it passes with
  *     MaxSealed = PinTrigger + 1.
- *   - SharedWALReclaim_DesignA1_IgnoreInSync.cfg and
- *     SharedWALReclaim_DesignA1_IgnoreTransfer.cfg drop an exclusion.  they
+ *   - SharedWALReclaim_BugA1IgnoreInSync.cfg and
+ *     SharedWALReclaim_BugA1IgnoreTransfer.cfg drop an exclusion.  they
  *     fail NoNeededRecordReclaimed.
- *   - SharedWALReclaim_DesignA1_ForgetBeforeMarker.cfg fails
+ *   - SharedWALReclaim_BugA1ForgetBeforeMarker.cfg fails
  *     NeededRecordsRetained after a restart.
  *   - SharedWALReclaim_DesignA1_InSyncFenceForever.cfg fails
  *     SegmentsBounded.
