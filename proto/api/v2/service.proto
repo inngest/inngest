@@ -1422,6 +1422,28 @@ service V2 {
     };
   }
 
+  rpc DeleteApp(DeleteAppRequest) returns (DeleteAppResponse) {
+    option (google.api.http) = {
+      delete: "/apps/{app_id}"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "apps:write:delete"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Delete app"
+      tags: "Apps"
+      tags: "Beta"
+      description: "Deletes an app that Inngest compute runs as a connect app. The app is archived, which cancels its runs and stops new ones, and its workers stop within about a minute and stop counting toward compute usage. Unarchiving the app does not start them again: unarchive it and deploy it to run it again. Run history and builds are kept. Deleting an app that is already deleted, or archived with no workers, returns 200 and changes nothing. An active app that compute does not run as a connect app returns 400; archive it instead. Send no request body. The dev server returns 501."
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+    };
+  }
+
   rpc CreateBuild(CreateBuildRequest) returns (CreateBuildResponse) {
     option (google.api.http) = { post: "/builds/{name}" body: "*" };
     option (authz) = { require_authz: true permission: "images:write:create" };
@@ -3878,6 +3900,20 @@ message GetAppRequest {
 }
 
 message GetAppResponse {
+  App data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message DeleteAppRequest {
+  string app_id = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "The user-defined app ID"
+      example: "\"my-app\""
+    }
+  ];
+}
+
+message DeleteAppResponse {
   App data = 1;
   ResponseMetadata metadata = 2;
 }
