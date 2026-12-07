@@ -151,6 +151,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"KVPipeline.cfg:KVPipeline.tla" \
 		"CatchupSession.cfg:CatchupSession.tla" \
 		"CatchupSession_DesignA3_FalsePacing.cfg:CatchupSession.tla:-lncheck final" \
+		"CatchupSession_PrewarmOnOverflow.cfg:CatchupSession.tla:-lncheck final" \
 		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
 		"RaftMembership_DiscoveryExpect2.cfg:RaftMembership.tla" \
 		"RaftMembership_DesignF1F2Join.cfg:RaftMembership.tla" \
@@ -273,7 +274,7 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with t
 .PHONY: statestore-tla-conform
 statestore-tla-conform: ## Run Go trace conformance tests against cluster & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
-	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform' ./pkg/experimental/statestore/cluster
+	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform' ./pkg/experimental/statestore/cluster
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/experimental/statestore/queue
 
 .PHONY: statestore-tla-conform-chaos
@@ -281,6 +282,7 @@ statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_S
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	CGO_ENABLED=0 go test -v -count=1 -run TestGateAcknowledgedWriteDurabilityChaos ./pkg/experimental/statestore/cluster -statestore.chaos.conform -statestore.chaos.seeds=$(STATESTORE_CHAOS_SEEDS)
 	CGO_ENABLED=0 go test -v -count=1 -run TestActorConformChaos ./pkg/experimental/statestore/cluster -statestore.actor.conform.chaos=$(STATESTORE_CHAOS_SEEDS)
+	CGO_ENABLED=0 go test -v -count=1 -run TestKVPipelineClusterConformChaos ./pkg/experimental/statestore/cluster -statestore.kv.conform.chaos=$(STATESTORE_CHAOS_SEEDS)
 
 .PHONY: statestore-tla-all
 statestore-tla-all: statestore-tla statestore-tla-bugs statestore-tla-conform ## Run all statestore TLA+ model checks, bug checks, and trace conformance
@@ -292,5 +294,5 @@ statestore-queue-oracles-long: ## Run the three randomized queue oracles for see
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV & queue tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank
 	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/kvstore/
-	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestQueueShard|TestQueuePrereq' ./pkg/experimental/statestore/cluster/
+	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueShard|TestQueuePrereq' ./pkg/experimental/statestore/cluster/
 	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/ ./pkg/experimental/statestore/coldqueue/

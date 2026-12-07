@@ -77,12 +77,11 @@
  *   AdvanceCommit                     KVShard.SetCommittedLSN / ApplyReplicatedWithCommit
  *                                     (advanceCommittedWatermarkOnly -> Table.AdvanceCommit +
  *                                     WAL.RecordCommittedLSN)
- *   PersistCommit                     WAL.PersistCommittedAll (exists in wal/wal.go; no
- *                                     Node loop calls it yet) and WAL.PersistCommittedLSN
+ *   PersistCommit                     WAL.PersistCommittedAll (called by Node.kvCommitPersistLoop
+ *                                     and Node.PersistKVCommitsNow) and WAL.PersistCommittedLSN
  *                                     in KVShard.persistAndCommitLocked and KVShard.ReclaimWAL
  *   StartApply                        KVShard.ApplyPersisted / runApplyWorker (woken by
- *                                     KVShard.NotifyPersistedCommit, called by resumeApply
- *                                     and tests until Stage 2 Node wires the persist loop),
+ *                                     KVShard.NotifyPersistedCommit from Node.kvCommitPersistLoop),
  *                                     reading KVShard.resetGen and WAL.PersistedCommittedLSN
  *   FinishApply                       Table.Apply, the call to Engine.Apply (including
  *                                     marker-only advance for trailing non-KV WAL records)
@@ -91,18 +90,13 @@
  *   StartReclaim/FinishReclaim        KVShard.ReclaimWAL, before and after Engine.Flush
  *   ExportSnapshot                    KVShard.FlushForSnapshot / PinSnapshot
  *   FenceStore/UnfenceStore           KVShard.Fence / Unfence / UnfenceFollower
- *   TruncateWAL/TruncateOverlay       KVShard.TruncateWAL / KVShard.RebuildFromWAL (Table.Truncate)
+ *   TruncateWAL/TruncateOverlay       KVShard.TruncateWAL / KVShard.TruncateUnappliedSuffix /
+ *                                     KVShard.RebuildFromWAL (Table.Truncate)
  *   CrashAndRecover                   KVShard.openAndRecover
  *   WALExternalLoss/QuarantineStep1/2 KVShard.openAndRecover with the marker above the WAL
  *                                     (WriteInstallMarker, quarantineLocalLocked, resetToEmptyLocked)
  *   BeginInstall                      KVShard.WipeForInstall
  *   CompleteCatchupRestore            KVShard.ResetFromSnapshot
- *
- * differences between the Go code and this spec
- *   PersistCommit    WAL.PersistCommittedAll, KVShard.NotifyPersistedCommit, and
- *                    KVShard.runApplyWorker exist in WAL and KVShard, but no Node loop
- *                    calls WAL.PersistCommittedAll and KVShard.NotifyPersistedCommit yet
- *                    (Stage 2 wires that loop on Node).
  *
  * each Bug constant TRUE adds one wrong behaviour.  with every Bug constant
  * FALSE the spec is the intended design, and everystate must find no error.
@@ -113,8 +107,8 @@
  *   everystate -workers auto -deadlock -config KVPipeline.cfg KVPipeline.tla
  *   everystate -workers auto -deadlock -config KVPipeline_Bug<Name>.cfg KVPipeline.tla
  *
- * run trace conformance once Go trace hooks are wired
- *   everystate conform -stutter -hidden 4 -config KVPipeline.cfg -trace <trace.jsonl> KVPipeline.tla
+ * run trace conformance (unit & cluster simulation via KVShardConfig.TraceSink)
+ *   everystate conform -stutter -hidden 4 -config KVPipeline_Conformance.cfg -trace <trace.jsonl> KVPipeline.tla
  *)
 EXTENDS Naturals, Integers, Sequences, FiniteSets
 

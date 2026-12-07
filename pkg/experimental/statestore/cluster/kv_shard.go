@@ -136,6 +136,13 @@ type KVShardConfig struct {
 	// OnOverlayPressure. Zero defaults to half of OverlayBytes (or half of
 	// kvstore.DefaultOverlayBytes when OverlayBytes is zero).
 	OverlayPressureBytes int64
+
+	// NodeID identifies the hosting node in KV.* trace events when TraceSink is set.
+	NodeID string
+
+	// TraceSink, when non-nil, receives structured KV.* pipeline transition
+	// events for trace conformance checking against spec/KVPipeline.tla.
+	TraceSink func(TraceEvent)
 }
 
 // KVShard connects a kvstore.Table and kvstore.Engine (kvpebble.Engine or
@@ -143,6 +150,8 @@ type KVShardConfig struct {
 // reclamation, quarantine, and FileSnapshotStore catchup lifecycle.
 type KVShard struct {
 	shardID              uint32
+	nodeID               string
+	traceSink            func(TraceEvent)
 	clock                sys.Clock
 	walCoord             *wal.NodeWALCoordinator
 	wal                  *wal.WAL
@@ -267,6 +276,7 @@ var (
 	_ io.Closer                = (*KVShard)(nil)
 	_ FileSnapshotStore        = (*KVShard)(nil)
 	_ PinnedSnapshotStore      = (*KVShard)(nil)
+	_ ReusableSnapshotStore    = (*KVShard)(nil)
 	_ kvstore.Log              = (*kvShardLog)(nil)
 )
 
@@ -299,6 +309,8 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 
 	s := &KVShard{
 		shardID:              cfg.ShardID,
+		nodeID:               cfg.NodeID,
+		traceSink:            cfg.TraceSink,
 		clock:                clk,
 		walCoord:             cfg.WALCoord,
 		wal:                  w,
@@ -327,6 +339,7 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 		}
 		return nil, err
 	}
+	s.emitKVTrace("KV.Open", nil, nil)
 	if s.deferEngineApply {
 		s.applyWakeCh = make(chan struct{}, 1)
 		s.applyStopCh = make(chan struct{})
@@ -427,13 +440,18 @@ func (s *KVShard) openAndRecover() error {
 		}
 		s.needsCatchup.Store(true)
 		s.fenced.Store(true)
+		s.emitKVTrace("KV.QuarantineStep1", []any{markerLSN, walSt.DurableLSN}, nil)
 		if err := eng.Close(); err != nil {
 			return err
 		}
 		if err := s.quarantineLocalLocked(markerLSN, walSt.DurableLSN, false); err != nil {
 			return err
 		}
-		return s.resetToEmptyLocked()
+		if err := s.resetToEmptyLocked(); err != nil {
+			return err
+		}
+		s.emitKVTrace("KV.QuarantineStep2", []any{markerLSN, walSt.DurableLSN}, nil)
+		return nil
 	}
 
 	ckpt := s.wal.Checkpoint(s.shardID)
@@ -681,12 +699,40 @@ func (s *KVShard) resetToEmptyLocked() error {
 	s.appliedLSN.Store(0)
 	s.committedLSN.Store(0)
 	s.walLastLSN.Store(0)
+	s.emitKVTrace("KV.BeginInstall", nil, nil)
 	return nil
 }
 
 // ShardID returns this shard's identifier.
 func (s *KVShard) ShardID() uint32 {
 	return s.shardID
+}
+
+// emitKVTrace reports one KV pipeline lifecycle transition when TraceSink is set.
+func (s *KVShard) emitKVTrace(action string, params []any, extra map[string]any) {
+	if s.traceSink == nil {
+		return
+	}
+	st := map[string]any{
+		"node_id":       s.nodeID,
+		"shard_id":      s.shardID,
+		"kv_shard":      s,
+		"fenced":        s.fenced.Load(),
+		"needs_catchup": s.needsCatchup.Load(),
+		"installing":    s.installing.Load(),
+		"committed_lsn": s.committedLSN.Load(),
+		"applied_lsn":   s.appliedLSN.Load(),
+		"wal_last_lsn":  s.walLastLSN.Load(),
+		"term":          s.term.Load(),
+	}
+	for k, v := range extra {
+		st[k] = v
+	}
+	s.traceSink(TraceEvent{
+		Action: action,
+		Params: params,
+		State:  st,
+	})
 }
 
 // Table returns the active kvstore.Table backed by this shard's engine and WAL.
@@ -939,9 +985,14 @@ func (l *kvShardLog) Finish(ctx context.Context, st kvstore.Staged) error {
 
 	waitLocal := func() error {
 		if s.wal == nil {
+			s.emitKVTrace("KV.Stage", []any{st.LSN}, map[string]any{"lsn": st.LSN})
 			return nil
 		}
-		return s.wal.WaitDurable(st.Append)
+		if err := s.wal.WaitDurable(st.Append); err != nil {
+			return err
+		}
+		s.emitKVTrace("KV.Stage", []any{st.LSN}, map[string]any{"lsn": st.LSN})
+		return nil
 	}
 
 	if hook := s.getReplicationHook(); hook != nil {
@@ -1146,6 +1197,7 @@ func (s *KVShard) advanceCommittedWatermarkOnly(lsn uint64) bool {
 				s.wal.RecordCommittedLSN(s.shardID, lsn)
 			}
 			s.broadcastCommitWaiters()
+			s.emitKVTrace("KV.AdvanceCommit", []any{lsn}, map[string]any{"lsn": lsn})
 			return true
 		}
 	}
@@ -1168,10 +1220,12 @@ func (s *KVShard) persistAndCommitLocked(lsn uint64) error {
 		if err := s.wal.PersistCommittedLSN(s.shardID, lsn); err != nil {
 			return err
 		}
+		s.emitKVTrace("KV.PersistCommit", []any{lsn}, map[string]any{"lsn": lsn})
 	}
 	s.advanceCommittedWatermarkOnly(lsn)
 	tbl := s.table.Load()
 	if tbl != nil {
+		s.emitKVTrace("KV.StartApply", []any{lsn}, map[string]any{"target_lsn": lsn})
 		if err := tbl.Commit(lsn); err != nil {
 			s.applyStateMu.Lock()
 			if !s.closed.Load() && !errors.Is(err, engine.ErrEngineClosed) {
@@ -1185,6 +1239,7 @@ func (s *KVShard) persistAndCommitLocked(lsn uint64) error {
 		s.applyStateMu.Unlock()
 	}
 	s.advanceAppliedLSN(max(lsn, s.engineAppliedLSNLocked()))
+	s.emitKVTrace("KV.FinishApply", []any{lsn}, map[string]any{"target_lsn": lsn})
 	return nil
 }
 
@@ -1463,6 +1518,8 @@ func (s *KVShard) applyPersistedWithGen(persistedLSN, gen uint64) error {
 	s.applyInFlight++
 	s.applyStateMu.Unlock()
 
+	s.emitKVTrace("KV.StartApply", []any{target}, map[string]any{"target_lsn": target})
+
 	err := tbl.Apply(target)
 	var engApplied uint64
 	if err == nil {
@@ -1493,6 +1550,10 @@ func (s *KVShard) applyPersistedWithGen(persistedLSN, gen uint64) error {
 	if stillCurrent {
 		if err == nil {
 			s.applyErrWarn.Succeed()
+			s.emitKVTrace("KV.FinishApply", []any{target, engApplied}, map[string]any{
+				"target_lsn":      target,
+				"eng_applied_lsn": engApplied,
+			})
 		} else if recordApplyErr {
 			s.applyErrors.Add(1)
 			msg := err.Error()
@@ -1880,6 +1941,7 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 			}
 			return err
 		}
+		s.emitKVTrace("KV.Stage", []any{s.walLastLSN.Load()}, map[string]any{"replicated": true})
 	}
 
 	maxLSN := s.walLastLSN.Load()
@@ -2055,6 +2117,7 @@ func (s *KVShard) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint
 	s.term.Store(anchorTerm)
 	s.stageMu.Unlock()
 	s.broadcastCommitWaiters()
+	s.emitKVTrace("KV.TruncateWAL", []any{anchorLSN}, map[string]any{"target_lsn": anchorLSN, "unapplied": true})
 
 	if tbl := s.table.Load(); tbl != nil {
 		tbl.Truncate(anchorLSN)
@@ -2065,6 +2128,7 @@ func (s *KVShard) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint
 	if s.walLastLSN.Load() > anchorLSN {
 		s.walLastLSN.Store(anchorLSN)
 	}
+	s.emitKVTrace("KV.TruncateOverlay", []any{anchorLSN}, map[string]any{"target_lsn": anchorLSN, "unapplied": true})
 	return nil
 }
 
@@ -2105,6 +2169,7 @@ func (s *KVShard) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	s.term.Store(targetTerm)
 	s.stageMu.Unlock()
 	s.broadcastCommitWaiters()
+	s.emitKVTrace("KV.TruncateWAL", []any{targetLSN}, map[string]any{"target_lsn": targetLSN})
 
 	if tbl := s.table.Load(); tbl != nil {
 		tbl.Truncate(targetLSN)
@@ -2115,6 +2180,7 @@ func (s *KVShard) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	if s.walLastLSN.Load() > targetLSN {
 		s.walLastLSN.Store(targetLSN)
 	}
+	s.emitKVTrace("KV.TruncateOverlay", []any{targetLSN}, map[string]any{"target_lsn": targetLSN})
 	return nil
 }
 
@@ -2222,6 +2288,7 @@ func (s *KVShard) RebuildFromWAL(maxLSN uint64) error {
 	if l := s.walLastLSN.Load(); l > maxLSN {
 		s.walLastLSN.Store(maxLSN)
 	}
+	s.emitKVTrace("KV.TruncateOverlay", []any{maxLSN}, map[string]any{"target_lsn": maxLSN})
 	return nil
 }
 
@@ -2244,6 +2311,7 @@ func (s *KVShard) Fence() (term, lastLSN, prefixHash uint64, err error) {
 		}
 	}
 	t, d, _, ph := s.WALState()
+	s.emitKVTrace("KV.Fence", []any{t, d}, nil)
 	return t, d, ph, nil
 }
 
@@ -2253,16 +2321,19 @@ func (s *KVShard) SetFenced(fenced bool) {
 	if fenced {
 		s.fenced.Store(true)
 		s.broadcastCommitWaiters()
+		s.emitKVTrace("KV.Fence", nil, nil)
 		return
 	}
 	s.unfenceMu.Lock()
-	defer s.unfenceMu.Unlock()
 	if s.needsCatchup.Load() {
+		s.unfenceMu.Unlock()
 		return
 	}
 	s.ensureWALRegistered()
 	s.replicaOnly.Store(false)
 	s.fenced.Store(false)
+	s.unfenceMu.Unlock()
+	s.emitKVTrace("KV.Unfence", nil, nil)
 }
 
 // Unfence sets the replication term and re-enables primary writes. It refuses
@@ -2270,28 +2341,32 @@ func (s *KVShard) SetFenced(fenced bool) {
 // was released can never serve as primary before full snapshot catchup.
 func (s *KVShard) Unfence(newTerm uint64) {
 	s.unfenceMu.Lock()
-	defer s.unfenceMu.Unlock()
 	if s.needsCatchup.Load() {
+		s.unfenceMu.Unlock()
 		return
 	}
 	s.ensureWALRegistered()
 	s.replicaOnly.Store(false)
 	s.term.Store(newTerm)
 	s.fenced.Store(false)
+	s.unfenceMu.Unlock()
+	s.emitKVTrace("KV.Unfence", []any{newTerm}, nil)
 }
 
 // UnfenceFollower clears the fenced flag for a follower while keeping client
 // primary writes blocked until the next Unfence.
 func (s *KVShard) UnfenceFollower(newTerm uint64) {
 	s.unfenceMu.Lock()
-	defer s.unfenceMu.Unlock()
 	if !s.fenced.Load() || s.needsCatchup.Load() {
+		s.unfenceMu.Unlock()
 		return
 	}
 	s.ensureWALRegistered()
 	s.replicaOnly.Store(true)
 	s.term.Store(newTerm)
 	s.fenced.Store(false)
+	s.unfenceMu.Unlock()
+	s.emitKVTrace("KV.Unfence", []any{newTerm}, map[string]any{"follower": true})
 }
 
 // IsFenced reports whether writes are currently fenced.
@@ -2349,6 +2424,7 @@ func (s *KVShard) AppendTermBarrier(term uint64) (uint64, error) {
 		tbl.SetLastLSN(lsn)
 	}
 	s.advanceWALLastLSN(lsn)
+	s.emitKVTrace("KV.Stage", []any{lsn}, map[string]any{"lsn": lsn, "barrier": true})
 	return lsn, nil
 }
 
@@ -2611,15 +2687,18 @@ func (s *KVShard) ReclaimWALContext(ctx context.Context) error {
 		return err
 	}
 	s.clearFlushErr(gen)
+	s.emitKVTrace("KV.StartReclaim", []any{flushedLSN}, map[string]any{"flushed_lsn": flushedLSN})
 
 	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
 	if s.closed.Load() {
+		s.applyMu.Unlock()
 		return engine.ErrEngineClosed
 	}
 	if s.fenced.Load() || s.needsCatchup.Load() || s.installing.Load() ||
 		s.wal.ShardResetGen(s.shardID) != walResetGen ||
 		s.walCoord.ShardResetGen(s.shardID) != coordResetGen {
+		s.applyMu.Unlock()
+		s.emitKVTrace("KV.FinishReclaim", []any{flushedLSN, uint64(0)}, map[string]any{"flushed_lsn": flushedLSN, "skipped": true})
 		return nil
 	}
 
@@ -2627,18 +2706,22 @@ func (s *KVShard) ReclaimWALContext(ctx context.Context) error {
 	commitToPersist := min(durableLSN, s.committedLSN.Load())
 	if commitToPersist > 0 {
 		if err := s.wal.PersistCommittedLSN(s.shardID, commitToPersist); err != nil {
+			s.applyMu.Unlock()
 			return err
 		}
 	}
+	var ckpt uint64
 	if flushedLSN > 0 {
 		if flushedLSN > durableLSN {
 			flushedLSN = durableLSN
 		}
 		if flushedLSN > 0 {
-			ckpt := clampCheckpointLSN(flushedLSN)
+			ckpt = clampCheckpointLSN(flushedLSN)
 			s.walCoord.UpdateCheckpointGuarded(s.shardID, ckpt, coordResetGen)
 		}
 	}
+	s.applyMu.Unlock()
+	s.emitKVTrace("KV.FinishReclaim", []any{flushedLSN, ckpt}, map[string]any{"flushed_lsn": flushedLSN, "ckpt": ckpt})
 	return nil
 }
 
@@ -2717,6 +2800,7 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 			return fmt.Errorf("%w: kv flushed lsn %d < snap lsn %d", ErrCatchupAborted, flushedLSN, snapLSN)
 		}
 	}
+	s.emitKVTrace("KV.FlushEngine", []any{flushedLSN}, map[string]any{"flushed_lsn": flushedLSN})
 	return ctx.Err()
 }
 
@@ -2793,6 +2877,7 @@ func (s *KVShard) pinSnapshot(minSnapLSN uint64, withHandle bool) (uint64, uint6
 		unpin()
 		return 0, 0, nil, nil, fmt.Errorf("%w: kv pinned snapshot lsn %d exceeds committed lsn %d", ErrCatchupAborted, pinnedLSN, s.committedLSN.Load())
 	}
+	s.emitKVTrace("KV.ExportSnapshot", []any{pinnedLSN}, map[string]any{"pinned_lsn": pinnedLSN})
 	return pinID, pinnedLSN, files, unpin, nil
 }
 
@@ -2871,6 +2956,7 @@ func (s *KVShard) WipeForInstall() error {
 	s.appliedLSN.Store(0)
 	s.committedLSN.Store(0)
 	s.walLastLSN.Store(0)
+	s.emitKVTrace("KV.BeginInstall", nil, nil)
 	return nil
 }
 
@@ -2896,6 +2982,42 @@ func (s *KVShard) FinalizeSnapshotFile(family SnapshotFileFamily, name string) e
 		return errors.New("cluster: kv snapshot install is not active")
 	}
 	return s.backend.FinalizeSnapshotFile(family, name)
+}
+
+// SnapshotInstanceID returns the backing engine's opaque snapshot instance ID
+// when the backend supports reusable immutable snapshot files, or 0 otherwise.
+func (s *KVShard) SnapshotInstanceID() uint64 {
+	if s.closed.Load() {
+		return 0
+	}
+	if rb, ok := s.backend.(ReusableKVSnapshotEngine); ok {
+		return rb.SnapshotInstanceID()
+	}
+	return 0
+}
+
+// IsImmutableSnapshotFile reports whether (family, name) is write-once
+// immutable within a single SnapshotInstanceID.
+func (s *KVShard) IsImmutableSnapshotFile(family SnapshotFileFamily, name string) bool {
+	if rb, ok := s.backend.(ReusableKVSnapshotEngine); ok {
+		return rb.IsImmutableSnapshotFile(family, name)
+	}
+	return false
+}
+
+// PruneSnapshotInstall removes every file from the active install staging
+// directory that is not present in keep.
+func (s *KVShard) PruneSnapshotInstall(keep map[string]struct{}) error {
+	if s.closed.Load() {
+		return engine.ErrEngineClosed
+	}
+	if !s.installing.Load() {
+		return errors.New("cluster: kv snapshot install is not active")
+	}
+	if rb, ok := s.backend.(ReusableKVSnapshotEngine); ok {
+		return rb.PruneSnapshotInstall(keep)
+	}
+	return nil
 }
 
 // ResetFromSnapshot atomically installs the downloaded snapshot, resets the
@@ -2997,6 +3119,7 @@ func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	s.installing.Store(false)
 	s.needsCatchup.Store(false)
 	s.broadcastCommitWaiters()
+	s.emitKVTrace("KV.CompleteCatchupRestore", []any{term, snapLSN}, map[string]any{"snap_lsn": snapLSN})
 	return nil
 }
 

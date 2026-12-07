@@ -400,6 +400,8 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 	}
 	kvShard, err := OpenKVShard(KVShardConfig{
 		ShardID:              sr.ShardID,
+		NodeID:               n.cfg.NodeID,
+		TraceSink:            n.cfg.TraceSink,
 		Clock:                n.clock,
 		WALCoord:             n.walCoord,
 		WAL:                  w,
@@ -572,6 +574,15 @@ func (n *Node) PersistKVCommitsNow() error {
 	}
 
 	for _, sh := range shards {
+		if persistedAny {
+			if kvs, isKV := sh.(*KVShard); isKV && kvs.traceSink != nil {
+				var persisted uint64
+				if w := n.walCoord.WAL(); w != nil {
+					persisted = w.PersistedCommittedLSN(kvs.ShardID())
+				}
+				kvs.emitKVTrace("KV.PersistCommit", []any{persisted}, map[string]any{"lsn": persisted})
+			}
+		}
 		if sh.HasPendingApply() {
 			sh.NotifyPersistedCommit()
 		} else if persistedAny {

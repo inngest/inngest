@@ -651,9 +651,9 @@ func (r *protocolTraceRecorder) recordInit(t *testing.T, gc *gateCluster, tbl *c
 }
 
 func (r *protocolTraceRecorder) onReplicaTrace(ev cluster.TraceEvent) {
-	// events of the replica event loop model (spec/ReplicaActor.tla) are not
-	// steps of StateStoreProtocol.tla.
-	if strings.HasPrefix(ev.Action, "Actor.") {
+	// events of the replica event loop model (spec/ReplicaActor.tla) and of the
+	// KV pipeline model (spec/KVPipeline.tla) are not steps of StateStoreProtocol.tla.
+	if strings.HasPrefix(ev.Action, "Actor.") || strings.HasPrefix(ev.Action, "KV.") {
 		return
 	}
 	r.mu.Lock()

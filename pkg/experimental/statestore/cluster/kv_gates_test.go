@@ -1126,6 +1126,7 @@ type kvSimClusterOpts struct {
 	kvOverlayBytes          int64
 	kvOverlayPressureBytes  int64
 	kvMemTableBytes         int
+	traceSink               func(TraceEvent)
 }
 
 type kvSimCluster struct {
@@ -1358,6 +1359,7 @@ func (sc *kvSimCluster) createAndStartNode(id, bootID string) error {
 		KVCommitPersistInterval:    sc.opts.kvCommitPersistInterval,
 		KVCommitPersistMinInterval: 5 * time.Millisecond,
 		KVSweepInterval:            sc.opts.kvSweepInterval,
+		TraceSink:                  sc.opts.traceSink,
 		EngineOpts: []engine.Option{
 			engine.WithArenaBytes(4 << 20),
 			engine.WithMaxOverflowBytes(8 << 20),
