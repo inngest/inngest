@@ -1,0 +1,1817 @@
+package queue
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+)
+
+// ============================================================================
+// Primary QueueStore API
+// ============================================================================
+
+// isFinalizeJob reports whether a job is the finalize job F of its run.  every
+// cancel, delete and drop path asks this one function.  staging rejects a
+// customer ItemID of the finalize form, so the flag, the pointer and the key
+// give the same answer for every stored job.
+func isFinalizeJob(flags uint16, ptr PointerKey, groupID [16]byte, itemKey ItemKey) bool {
+	return flags&ItemFlagFinalize != 0 || IsFinalizePointer(ptr) || IsFinalizeItemKey(groupID, itemKey)
+}
+
+// isFinalizeItemID reports whether itemID has the form of a finalize job ID,
+// "finalize" followed by 16 bytes.  a customer job with this ID would share
+// its ItemKey with the F of a run and be skipped by cancels as if it were F.
+func isFinalizeItemID(itemID []byte) bool {
+	return len(itemID) == len(finalizeIDPrefix)+16 && bytes.Equal(itemID[:len(finalizeIDPrefix)], finalizeIDPrefix[:])
+}
+
+// runTrackerCountsItem reports whether the run tracker counts itemKey as a
+// job of a tracked run.  the run tracker changes only in WAL apply, so every
+// replica gives the same answer at the same LSN.
+func (t *Table) runTrackerCountsItem(itemKey ItemKey) bool {
+	t.runs.mu.RLock()
+	_, ok := t.runs.itemToIdx[itemKey]
+	t.runs.mu.RUnlock()
+	return ok
+}
+
+func (t *Table) validateEnqueueReq(req *EnqueueReq) (ItemKey, error) {
+	if len(req.ItemID) == 0 || len(req.ItemID) > MaxItemIDBytes {
+		return ItemKey{}, fmt.Errorf("statestore/queue: invalid ItemID length %d: %w", len(req.ItemID), ErrInvalidArg)
+	}
+	if isFinalizeItemID(req.ItemID) {
+		return ItemKey{}, fmt.Errorf("statestore/queue: ItemID has the finalize job form: %w", ErrInvalidArg)
+	}
+	if IsFinalizePointer(req.Pointer) {
+		return ItemKey{}, fmt.Errorf("statestore/queue: cannot enqueue directly onto finalize pointer: %w", ErrInvalidArg)
+	}
+	if len(req.ConstraintKeys) > MaxConstraintKeysBytes {
+		return ItemKey{}, fmt.Errorf("statestore/queue: ConstraintKeys too large: %w", ErrInvalidArg)
+	}
+	if len(req.Payload) > MaxItemPayloadBytes {
+		return ItemKey{}, fmt.Errorf("statestore/queue: Payload too large: %w", ErrInvalidArg)
+	}
+	if req.HasSingletonKey || req.FinalizeOnEmpty || (req.Flags&ItemFlagFinalizeOnEmpty != 0) {
+		var zero [16]byte
+		if req.GroupID == zero {
+			return ItemKey{}, fmt.Errorf("statestore/queue: FinalizeOnEmpty/HasSingletonKey requires non-zero GroupID: %w", ErrInvalidArg)
+		}
+	}
+	return HashItemID(req.ItemID), nil
+}
+
+// Enqueue stages and commits one item onto req.Pointer.
+func (t *Table) Enqueue(ctx context.Context, req EnqueueReq) (EnqueueResp, error) {
+	if t.closed.Load() {
+		return EnqueueResp{}, ErrClosed
+	}
+	itemHash, err := t.validateEnqueueReq(&req)
+	if err != nil {
+		return EnqueueResp{}, err
+	}
+	var prioMut Mutation
+	hasPrioMut := false
+	if req.PriorityHint > 0 {
+		level := req.PriorityScopeLevel
+		if level == 0 {
+			level = ScopeLevelL4
+		}
+		if !isValidPriorityLevel(level) {
+			return EnqueueResp{}, ErrInvalidArg
+		}
+		sid := scopeIDForLevel(req.Pointer, level)
+		var zeroScope [16]byte
+		if (level == ScopeLevelPointer || sid != zeroScope) &&
+			t.scopeCtrl.NeedsPriorityMutation(level, sid, req.Pointer, req.PriorityHint, req.PriorityVersion, false) {
+			prioMut = Mutation{
+				Op:              OpSetScopePriority,
+				ScopeLevel:      level,
+				ScopeID:         sid,
+				Pointer:         req.Pointer,
+				Priority:        req.PriorityHint,
+				PriorityVersion: req.PriorityVersion,
+				Explicit:        false,
+			}
+			hasPrioMut = true
+		}
+	}
+
+	reservedArena, err := t.reserveArenaCapacity(packedItemSize(req.ItemID, req.ConstraintKeys, req.Payload))
+	if err != nil {
+		return EnqueueResp{}, err
+	}
+
+	nowMS := t.stampedNowMS()
+	itemFlags := req.Flags &^ ItemFlagFinalize
+	if req.FinalizeOnEmpty {
+		itemFlags |= ItemFlagFinalizeOnEmpty
+	}
+	mut := Mutation{
+		Op:               OpEnqueue,
+		Pointer:          req.Pointer,
+		GroupID:          req.GroupID,
+		ItemIDHash:       itemHash,
+		ItemID:           req.ItemID,
+		ConstraintKeys:   req.ConstraintKeys,
+		Payload:          req.Payload,
+		AtMS:             req.AtMS,
+		NowMS:            nowMS,
+		Flags:            itemFlags,
+		Attempt:          req.Attempt,
+		Sequential:       req.Sequential || (req.PointerFlags&PointerFlagSequential != 0),
+		SingletonKeyHash: req.SingletonKeyHash,
+		HasSingletonKey:  req.HasSingletonKey,
+		TrackSingleton:   req.TrackSingleton,
+	}
+
+	var muts []Mutation
+	if hasPrioMut {
+		muts = []Mutation{prioMut, mut}
+	} else {
+		muts = []Mutation{mut}
+	}
+
+	// Compute observability key hash before preparing the overlay record so
+	// applyEnqueueLocked can fold ps.observeRawKeyLocked under st.mu.
+	keyHash := observabilityKeyHash(req)
+
+	// Encode mutation BEFORE acquiring stripe or qmu (QueueOrder).
+	rec, err := t.prepareOverlayRec(muts, true)
+	if err != nil {
+		t.arena.ReleaseReserved(reservedArena)
+		return EnqueueResp{}, err
+	}
+	rec.reservedArenaBytes.Store(reservedArena)
+	rec.setSingleEnqueueObs(keyHash, req.KeySample)
+
+	st := t.stripeOf(req.Pointer)
+	st.mu.Lock()
+	// Check committed live state (hot, in-prog, L0, tracker/Cold) BEFORE
+	// speculative pendingEnqueues so ExistingGroupID always reflects the
+	// committed owning group when present. Verify exact ItemID bytes when an
+	// ItemKey matches a resident item.
+	var residentMismatch bool
+	if ps, ok := st.ptrs[req.Pointer]; ok {
+		if existing, dup := ps.hw.GetByID(itemHash); dup {
+			if t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID) {
+				st.mu.Unlock()
+				rec.refs = 1
+				t.releaseOverlayRec(rec)
+				return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existing.GroupID}, ErrDuplicateItem
+			}
+			residentMismatch = true
+		}
+	}
+	var dupInProg bool
+	var dupInProgGID [16]byte
+	t.inProg.WithEntry(itemHash, func(ip InProgEntry) {
+		if t.arena.PackedItemIDMatches(ip.ArenaHandle, ip.EncodedLen, req.ItemID) {
+			dupInProg = true
+			dupInProgGID = ip.GroupID
+		} else {
+			residentMismatch = true
+		}
+	})
+	if dupInProg {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupInProgGID}, ErrDuplicateItem
+	}
+	var dupL0 bool
+	var dupL0GID [16]byte
+	t.l0.WithEntry(itemHash, func(ent l0Entry) {
+		if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, req.ItemID) {
+			dupL0 = true
+			dupL0GID = ent.Entry.GroupID
+		} else {
+			residentMismatch = true
+		}
+	})
+	if dupL0 {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupL0GID}, ErrDuplicateItem
+	}
+	t.trackerMu.Lock()
+	existingRef, existingGID, tracked := t.tracker.GetByItem(itemHash)
+	var otherHotPtr PointerKey
+	var checkOtherHot bool
+	if tracked && !residentMismatch && existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != req.Pointer.PointerHash() {
+		if p, ok := t.ptrReg.Lookup(existingRef.PointerHash); ok && p != req.Pointer {
+			otherHotPtr = p
+			checkOtherHot = true
+		}
+	}
+	var dupInTransit bool
+	var dupInTransitGID [16]byte
+	if !tracked || residentMismatch || checkOtherHot {
+		if it, inTransit := t.inTransitCold[itemHash]; inTransit &&
+			!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) &&
+			bytes.Equal(it.Item.ItemID, req.ItemID) {
+			dupInTransit = true
+			dupInTransitGID = it.Item.GroupID
+		}
+	}
+	t.trackerMu.Unlock()
+	if dupInTransit {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: dupInTransitGID}, ErrDuplicateItem
+	}
+	if checkOtherHot {
+		st.mu.Unlock()
+		otherSt := t.stripeOf(otherHotPtr)
+		otherSt.mu.Lock()
+		dupOther := false
+		if ops := otherSt.ptrs[otherHotPtr]; ops != nil {
+			if existing, ok := ops.hw.GetByID(itemHash); ok {
+				dupOther = t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID)
+			}
+		}
+		otherSt.mu.Unlock()
+		if dupOther {
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, ErrDuplicateItem
+		}
+		st.mu.Lock()
+		tracked = false
+	}
+	if tracked && !residentMismatch {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, ErrDuplicateItem
+	}
+	ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
+	if coldErr != nil {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{}, coldErr
+	}
+	if ok && bytes.Equal(ent.ItemID, req.ItemID) {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ent.GroupID}, ErrDuplicateItem
+	}
+	if pe, dup := st.pendingEnqueues[itemHash]; dup {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: pe.groupID}, ErrDuplicateItem
+	}
+	// Check post-ack idempotency ring (fast-fail without writing WAL).
+	if t.seenRing.Contains(itemHash, msToSec(nowMS)) {
+		st.mu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{ItemIDHash: itemHash}, ErrIdempotentDuplicate
+	}
+	if t.tombstones.HasAny() {
+		canceled := false
+		if _, ok := t.tombstones.IsGroupCanceled(req.GroupID); ok {
+			canceled = true
+		} else if _, ok := t.tombstones.IsItemCanceled(itemHash); ok {
+			canceled = true
+		} else if _, ok := t.tombstones.IsPointerCanceled(req.Pointer.PointerHash()); ok {
+			canceled = true
+		}
+		if canceled {
+			st.mu.Unlock()
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return EnqueueResp{}, ErrCanceled
+		}
+	}
+	// Fast-fail singleton lock conflict AFTER duplicate, seenRing, and tombstone
+	// checks (authoritatively re-checked inside applyEnqueueLocked under cmu).
+	if req.HasSingletonKey {
+		lk := singletonLockKey{ScopeL4: req.Pointer.Scope.L4, KeyHash: req.SingletonKeyHash}
+		if err := t.runs.CheckCanAcquire(lk, req.GroupID); err != nil {
+			st.mu.Unlock()
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return EnqueueResp{ItemIDHash: itemHash}, err
+		}
+	}
+
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		st.mu.Unlock()
+		return EnqueueResp{}, err
+	}
+	st.pendingEnqueues[itemHash] = pendingEnqueue{lsn: s.LSN, groupID: req.GroupID}
+	st.mu.Unlock()
+
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		st.mu.Lock()
+		if pe, ok := st.pendingEnqueues[itemHash]; ok && pe.lsn == s.LSN {
+			delete(st.pendingEnqueues, itemHash)
+		}
+		st.mu.Unlock()
+		t.releaseOverlayRec(rec)
+		return EnqueueResp{}, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: out.existingGroupID}, out.err
+	}
+
+	// Update non-replicated DRAM observability sketches & rolling telemetry
+	// under the single telemetry leaf mutex (per-bucket observeRawKeyLocked
+	// already ran under st.mu inside applyEnqueueLocked).
+	t.telemetry.RecordEnqueue(nowMS, req.Pointer, keyHash, req.KeySample)
+
+	// Opportunistic cold spill if HeadWindow exceeded Priority Flood Guard / K_hot
+	// and persistedCommitLSN covers older items.
+	if t.cold != nil {
+		t.maybeSpillPointer(req.Pointer)
+	}
+
+	return EnqueueResp{LSN: s.LSN, ItemIDHash: itemHash}, nil
+}
+
+// ClaimBatch leases up to req.MaxItems due items from req.Pointer.
+// In sequential mode (PointerFlagSequential / req.Sequential), at most 1 item
+// may be in-progress at a time for that pointer.
+func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchResp, error) {
+	if t.closed.Load() {
+		return ClaimBatchResp{}, ErrClosed
+	}
+	if req.MaxItems <= 0 {
+		return ClaimBatchResp{}, ErrInvalidArg
+	}
+	if len(req.ClientID) > MaxClientIDBytes {
+		return ClaimBatchResp{}, fmt.Errorf("statestore/queue: ClientID exceeds %d bytes: %w", MaxClientIDBytes, ErrInvalidArg)
+	}
+
+	nowMS := t.stampedNowMS()
+	horizonMS := nowMS + max(L0ImmediateHorizonMS, req.LookaheadMS)
+	claimCutoffMS := nowMS + req.LookaheadMS
+
+	// Fast-fail if any ancestor scope is paused (before doing L0/Cold work).
+	st := t.stripeOf(req.Pointer)
+	if t.scopeCtrl.IsPointerPaused(req.Pointer) {
+		st.mu.Lock()
+		var resp ClaimBatchResp
+		if ps := st.ptrs[req.Pointer]; ps != nil {
+			resp.RemainingCount = ps.backlog()
+			if minAt, ok := ps.minHotOrColdAtMS(); ok {
+				resp.NextAtMS = minAt
+			}
+		}
+		st.mu.Unlock()
+		return resp, nil
+	}
+
+	// 1. Promote any due L0 items for this pointer (off QueueOrder).
+	// Short-circuit immediately when shard or pointer has 0 L0 items without
+	// even acquiring QueueWheel.
+	if t.l0ItemCount.Load() > 0 {
+		st.mu.Lock()
+		hasL0 := false
+		if ps := st.ptrs[req.Pointer]; ps != nil && ps.l0Count > 0 {
+			hasL0 = true
+		}
+		st.mu.Unlock()
+		if hasL0 {
+			t.promoteDueForPointer(req.Pointer, horizonMS)
+		}
+	}
+
+	// 2. Cold refill runs strictly OFF QueueStripe and QueueOrder locks!
+	if t.cold != nil {
+		kHot := t.AdaptiveKHot()
+		ptrHash := req.Pointer.PointerHash()
+		coldWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+		coldWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+		st.mu.Lock()
+		ps := st.ptrs[req.Pointer]
+		needRefill := false
+		if ps != nil && ps.inTransitCount > 0 {
+			// Always drain pending inTransitCold items (e.g. preserved after
+			// an earlier arena-full refill + failed re-append) into HeadWindow.
+			needRefill = true
+		} else if ps != nil && ps.coldCount > 0 {
+			coldMinWM := min(coldWM0, ps.effectiveNormalWatermarkMS(coldWM1))
+			floor := min(ps.hw.coldFloorMS, coldMinWM)
+			if ps.hw.Len() < kHot/2 || ps.hw.Len() < req.MaxItems {
+				needRefill = true
+			} else if head, ok := ps.hw.PeekMin(); ok && coldMinWM < head.AtMS {
+				needRefill = true
+			} else if floor <= claimCutoffMS {
+				// Priority Flood Guard: if cold has items at or earlier than the
+				// claim cutoff, ensure HeadWindow contains at least req.MaxItems
+				// strictly earlier than floor before claiming without refill.
+				beforeCold := 0
+				ps.hw.ForEach(func(e hotEntry) bool {
+					if e.AtMS >= floor {
+						return false
+					}
+					beforeCold++
+					return beforeCold < req.MaxItems
+				})
+				if beforeCold < req.MaxItems {
+					needRefill = true
+				}
+			}
+		}
+		st.mu.Unlock()
+		if needRefill {
+			if err := t.refillPointerFromCold(ctx, req.Pointer, kHot, req.MaxItems); err != nil {
+				return ClaimBatchResp{}, err
+			}
+		}
+	}
+
+	ttlMS := req.LeaseTTLMS
+	if ttlMS <= 0 {
+		if req.Provisional {
+			ttlMS = t.defaultProvTTLMS
+		} else {
+			ttlMS = t.defaultLeaseTTL
+		}
+	}
+	leaseExpMS := nowMS + ttlMS
+
+	st.mu.Lock()
+	ps := st.ptrs[req.Pointer]
+	if ps == nil {
+		st.mu.Unlock()
+		return ClaimBatchResp{}, nil
+	}
+
+	// Re-check scope pause under stripe lock before claiming or staging.
+	if t.scopeCtrl.IsPointerPaused(req.Pointer) {
+		resp := ClaimBatchResp{RemainingCount: ps.backlog()}
+		if minAt, ok := ps.minHotOrColdAtMS(); ok {
+			resp.NextAtMS = minAt
+		}
+		st.mu.Unlock()
+		return resp, nil
+	}
+
+	// Check bucket parking state.
+	needUnpark := false
+	lastUnparked := ps.lastUnparkedAtMS
+	if ps.parked {
+		if nowMS < ps.wakeAtMS {
+			resp := ClaimBatchResp{
+				RemainingCount: ps.backlog(),
+				Parked:         true,
+				WakeAtMS:       ps.wakeAtMS,
+			}
+			st.mu.Unlock()
+			return resp, nil
+		}
+		needUnpark = true
+		lastUnparked = nowMS
+	}
+
+	seqMode := ps.sequential || req.Sequential
+	if seqMode {
+		if ps.inProgCount > 0 {
+			resp := ClaimBatchResp{RemainingCount: ps.backlog()}
+			if minAt, ok := ps.minHotOrColdAtMS(); ok {
+				resp.NextAtMS = minAt
+			}
+			st.mu.Unlock()
+			return resp, nil
+		}
+		if _, busy := st.pendingSeqClaim[req.Pointer]; busy {
+			resp := ClaimBatchResp{RemainingCount: ps.backlog()}
+			if minAt, ok := ps.minHotOrColdAtMS(); ok {
+				resp.NextAtMS = minAt
+			}
+			st.mu.Unlock()
+			return resp, nil
+		}
+	}
+
+	maxTake := req.MaxItems
+	if seqMode && maxTake > 1 {
+		maxTake = 1
+	}
+
+	due := ps.hw.PeekDue(maxTake, claimCutoffMS, func(id ItemKey) bool {
+		_, pending := st.pendingClaims[id]
+		return pending
+	}, nil)
+
+	if len(due) == 0 {
+		resp := ClaimBatchResp{RemainingCount: ps.backlog()}
+		if minAt, ok := ps.minHotOrColdAtMS(); ok {
+			resp.NextAtMS = minAt
+		}
+		st.mu.Unlock()
+		return resp, nil
+	}
+
+	muts := make([]Mutation, 0, len(due)+1)
+	maxBatchWire := overlayMaxPayload / 2
+	batchWire := 0
+	if needUnpark {
+		unparkMut := Mutation{
+			Op:                  OpUnparkBucket,
+			GroupScope:          req.Pointer.Scope.L4,
+			Pointer:             req.Pointer,
+			HasPointer:          true,
+			ConditionalOnExpiry: true,
+			NowMS:               nowMS,
+		}
+		batchWire += mutationWireLen(&unparkMut)
+		muts = append(muts, unparkMut)
+	}
+
+	// Exact fixed OpClaim wire overhead (excluding e.EncodedLen which equals
+	// idLen(2)+id+ckLen(4)+ck+plLen(4)+pl, and optional ExpectedMutLSN(8)).
+	cidLen := min(len(req.ClientID), MaxClientIDBytes)
+	baseClaimFixed := 1 + pointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
+		16 + 8 + 8 + 2 + 4 + 4 + 4
+	if req.LookaheadMS != 0 {
+		baseClaimFixed += 8
+	}
+
+	claimed := make([]ClaimedItem, 0, len(due))
+	for _, e := range due {
+		estLen := baseClaimFixed + int(e.EncodedLen)
+		if e.mutLSN() != 0 {
+			estLen += 8
+		}
+		if len(claimed) > 0 && batchWire+estLen > maxBatchWire {
+			break
+		}
+		idBytes, ckBytes, plBytes, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
+		if err != nil {
+			st.mu.Unlock()
+			return ClaimBatchResp{}, err
+		}
+		tok := t.allocLeaseToken()
+		sysLat, sojLat := computeClaimLatency(nowMS, e.AtMS, lastUnparked)
+		candMut := Mutation{
+			Op:                  OpClaim,
+			Pointer:             req.Pointer,
+			GroupID:             e.GroupID,
+			ItemIDHash:          e.ItemIDHash,
+			ItemID:              idBytes,
+			ConstraintKeys:      ckBytes,
+			Payload:             plBytes,
+			AtMS:                e.AtMS,
+			EnqueueLSN:          e.EnqueueLSN,
+			ExpectedMutLSN:      e.mutLSN(),
+			LookaheadMS:         req.LookaheadMS,
+			Flags:               e.Flags,
+			Attempt:             e.Attempt,
+			ScavengeCount:       e.ScavengeCount,
+			ProvisionalExpiries: e.ProvisionalExpiries,
+			LeaseToken:          tok,
+			LeaseExpiresAt:      leaseExpMS,
+			OwnerID:             req.OwnerID,
+			ClientID:            []byte(req.ClientID),
+			Provisional:         req.Provisional,
+			Sequential:          seqMode,
+			NowMS:               nowMS,
+		}
+		mLen := mutationWireLen(&candMut)
+		if len(claimed) > 0 && batchWire+mLen > maxBatchWire {
+			break
+		}
+		batchWire += mLen
+		muts = append(muts, candMut)
+		claimed = append(claimed, ClaimedItem{
+			Pointer:             req.Pointer,
+			ItemID:              idBytes,
+			ItemIDHash:          e.ItemIDHash,
+			GroupID:             e.GroupID,
+			AtMS:                e.AtMS,
+			EnqueueLSN:          e.EnqueueLSN,
+			Flags:               e.Flags,
+			ConstraintKeys:      ckBytes,
+			Payload:             plBytes,
+			LeaseToken:          tok,
+			LeaseExpiresAtMS:    leaseExpMS,
+			ClientID:            req.ClientID,
+			Provisional:         req.Provisional,
+			Attempt:             e.Attempt,
+			ScavengeCount:       e.ScavengeCount,
+			ProvisionalExpiries: e.ProvisionalExpiries,
+			SystemLatencyMS:     sysLat,
+			SojournLatencyMS:    sojLat,
+		})
+	}
+
+	// Release QueueStripe BEFORE encoding the WAL batch and buggify yield so
+	// large payload serialization and concurrent ParkBucket/ClaimBatch never
+	// keep st.mu locked unnecessarily.
+	st.mu.Unlock()
+
+	// a claim that is not provisional tracks a FinalizeOnEmpty run in apply,
+	// which adds F's reservation with no arena limit check.  this is the only
+	// limit check.  the batch stops before the first job that does not fit.
+	var reservedFinalize int64
+	if !req.Provisional {
+		mutOff := len(muts) - len(claimed)
+		var optIn map[[16]byte]struct{}
+		for i := range claimed {
+			c := &claimed[i]
+			if c.Flags&ItemFlagFinalizeOnEmpty == 0 || c.Flags&ItemFlagFinalize != 0 || t.runs.HasFinalizeOnEmpty(c.GroupID) {
+				continue
+			}
+			if _, dup := optIn[c.GroupID]; dup {
+				continue
+			}
+			n, rErr := t.reserveArenaBytes(finalizeArenaAllocBytes())
+			if rErr != nil {
+				if i == 0 {
+					t.arena.ReleaseReserved(reservedFinalize)
+					return ClaimBatchResp{}, rErr
+				}
+				claimed = claimed[:i]
+				muts = muts[:mutOff+i]
+				break
+			}
+			reservedFinalize += n
+			if optIn == nil {
+				optIn = make(map[[16]byte]struct{})
+			}
+			optIn[c.GroupID] = struct{}{}
+		}
+	}
+
+	rec, err := t.prepareOverlayRec(muts, true)
+	if err != nil {
+		t.arena.ReleaseReserved(reservedFinalize)
+		return ClaimBatchResp{}, err
+	}
+	rec.reservedArenaBytes.Store(reservedFinalize)
+	sim.BuggifyYield("queue.claim.before_stage")
+
+	st.mu.Lock()
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		st.mu.Unlock()
+		return ClaimBatchResp{}, err
+	}
+	for _, c := range claimed {
+		st.pendingClaims[c.ItemIDHash] = s.LSN
+	}
+	if seqMode {
+		st.pendingSeqClaim[req.Pointer] = s.LSN
+	}
+	st.mu.Unlock()
+
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		st.mu.Lock()
+		for _, c := range claimed {
+			if pLSN, ok := st.pendingClaims[c.ItemIDHash]; ok && pLSN == s.LSN {
+				delete(st.pendingClaims, c.ItemIDHash)
+			}
+		}
+		if seqMode {
+			if pLSN, ok := st.pendingSeqClaim[req.Pointer]; ok && pLSN == s.LSN {
+				delete(st.pendingSeqClaim, req.Pointer)
+			}
+		}
+		st.mu.Unlock()
+		t.releaseOverlayRec(rec)
+		return ClaimBatchResp{}, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return ClaimBatchResp{}, out.err
+	}
+
+	// Use authoritative committed outcome when available (guards against
+	// concurrent ParkBucket, Cancel, or competing ClaimBatch committed before OpClaim).
+	var liveClaimed []ClaimedItem
+	if out != nil {
+		liveClaimed = out.claimed
+	} else {
+		liveClaimed = claimed[:0]
+		for _, c := range claimed {
+			if _, ok := t.inProg.Validate(c.ItemIDHash, c.LeaseToken); ok {
+				liveClaimed = append(liveClaimed, c)
+			}
+		}
+	}
+	t.telemetry.RecordClaimBatch(nowMS, req.Pointer, liveClaimed)
+
+	st.mu.Lock()
+	var rem int64
+	var nextAt int64
+	var parked bool
+	var wakeAt int64
+	if ps := st.ptrs[req.Pointer]; ps != nil {
+		rem = ps.backlog()
+		if m, ok := ps.minHotOrColdAtMS(); ok {
+			nextAt = m
+		}
+		if len(liveClaimed) == 0 && ps.parked {
+			parked = true
+			wakeAt = ps.wakeAtMS
+		}
+	}
+	st.mu.Unlock()
+
+	return ClaimBatchResp{
+		Items:          liveClaimed,
+		RemainingCount: rem,
+		NextAtMS:       nextAt,
+		Parked:         parked,
+		WakeAtMS:       wakeAt,
+	}, nil
+}
+
+// ConfirmLease transitions a provisional lease (Provisional: true -> false)
+// and extends its expiry by req.LeaseTTLMS (defaults to DefaultLeaseTTLMS).
+func (t *Table) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) error {
+	_, err := t.ConfirmLeaseWithExpiry(ctx, req)
+	return err
+}
+
+// ConfirmLeaseWithExpiry transitions a provisional lease (Provisional: true -> false)
+// and extends its expiry by req.LeaseTTLMS (defaults to DefaultLeaseTTLMS),
+// returning the committed server LeaseExpiresAtMS.
+func (t *Table) ConfirmLeaseWithExpiry(ctx context.Context, req ConfirmLeaseReq) (int64, error) {
+	ttl := req.LeaseTTLMS
+	if ttl <= 0 {
+		ttl = t.defaultLeaseTTL
+	}
+	return t.ExtendLeaseWithExpiry(ctx, ExtendLeaseReq{
+		ItemIDHash:    req.ItemIDHash,
+		LeaseToken:    req.LeaseToken,
+		NewLeaseTTLMS: ttl,
+		Confirm:       true,
+		ClientID:      req.ClientID,
+	})
+}
+
+// ExtendLease extends (and optionally confirms) an active lease.
+func (t *Table) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
+	_, err := t.ExtendLeaseWithExpiry(ctx, req)
+	return err
+}
+
+// ExtendLeaseWithExpiry extends (and optionally confirms) an active lease and
+// returns the committed server LeaseExpiresAtMS.
+func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req ExtendLeaseReq) (int64, error) {
+	if t.closed.Load() {
+		return 0, ErrClosed
+	}
+	if req.LeaseToken == 0 || req.NewLeaseTTLMS <= 0 {
+		return 0, ErrInvalidArg
+	}
+	nowMS := t.stampedNowMS()
+	cur, ok := t.inProg.Get(req.ItemIDHash)
+	if !ok {
+		if t.tombstones.HasAny() {
+			if _, itemCanceled := t.tombstones.IsItemCanceled(req.ItemIDHash); itemCanceled {
+				return 0, ErrCanceled
+			}
+		}
+		t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
+		return 0, ErrInvalidLease
+	}
+	if cur.LeaseToken != req.LeaseToken {
+		cid := req.ClientID
+		if cid == "" {
+			cid = cur.clientIDString()
+		}
+		t.telemetry.RecordStaleTokenReject(nowMS, cid)
+		return 0, ErrInvalidLease
+	}
+	if cur.Flags&ItemFlagFinalize == 0 && t.tombstones.HasAny() {
+		_, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
+		_, ic := t.tombstones.IsItemCanceled(req.ItemIDHash)
+		if gc || ic {
+			return 0, ErrCanceled
+		}
+	}
+
+	// this is the only arena limit check for F's reservation.  apply adds the
+	// reservation with no check, so every replica applies the same confirm.
+	var reservedFinalize int64
+	if req.Confirm && cur.Flags&ItemFlagFinalizeOnEmpty != 0 && cur.Flags&ItemFlagFinalize == 0 && !t.runs.HasFinalizeOnEmpty(cur.GroupID) {
+		var rErr error
+		reservedFinalize, rErr = t.reserveArenaBytes(finalizeArenaAllocBytes())
+		if rErr != nil {
+			return 0, rErr
+		}
+	}
+
+	leaseExpiresAt := nowMS + req.NewLeaseTTLMS
+	mut := Mutation{
+		Op:             OpExtendLease,
+		ItemIDHash:     req.ItemIDHash,
+		LeaseToken:     req.LeaseToken,
+		LeaseExpiresAt: leaseExpiresAt,
+		Confirm:        req.Confirm,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		t.arena.ReleaseReserved(reservedFinalize)
+		return 0, err
+	}
+	rec.reservedArenaBytes.Store(reservedFinalize)
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return 0, err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return 0, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		if errors.Is(out.err, ErrInvalidLease) {
+			cid := req.ClientID
+			if cid == "" {
+				cid = cur.clientIDString()
+			}
+			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+		}
+		return 0, out.err
+	}
+	return leaseExpiresAt, nil
+}
+
+// AckLease permanently acknowledges and removes an active lease.
+func (t *Table) AckLease(ctx context.Context, req AckLeaseReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if req.LeaseToken == 0 || req.IdempotencyTTLMS < 0 {
+		return ErrInvalidArg
+	}
+	nowMS := t.stampedNowMS()
+	cur, ok := t.inProg.Validate(req.ItemIDHash, req.LeaseToken)
+	if !ok {
+		cid := req.ClientID
+		if cid == "" {
+			if existing, exists := t.inProg.Get(req.ItemIDHash); exists {
+				cid = existing.clientIDString()
+			}
+		}
+		t.telemetry.RecordStaleTokenReject(nowMS, cid)
+		return ErrInvalidLease
+	}
+
+	mut := Mutation{
+		Op:               OpAckLease,
+		ItemIDHash:       req.ItemIDHash,
+		LeaseToken:       req.LeaseToken,
+		NowMS:            nowMS,
+		IdempotencyTTLMS: req.IdempotencyTTLMS,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		if errors.Is(out.err, ErrInvalidLease) {
+			cid := req.ClientID
+			if cid == "" {
+				cid = cur.clientIDString()
+			}
+			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+		}
+		return out.err
+	}
+	if out == nil || out.acked {
+		execMS := nowMS - cur.ClaimedAtMS
+		t.telemetry.RecordAck(nowMS, cur.Pointer, execMS)
+	}
+	return nil
+}
+
+// CommitLease atomically acknowledges req.Ack and enqueues all req.Next items
+// in a single WAL record (zero crash window between ack and enqueue-next).
+func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueResp, error) {
+	if t.closed.Load() {
+		return nil, ErrClosed
+	}
+	if req.Ack.LeaseToken == 0 || req.Ack.IdempotencyTTLMS < 0 {
+		return nil, ErrInvalidArg
+	}
+	nowMS := t.stampedNowMS()
+	ackedCur, ok := t.inProg.Validate(req.Ack.ItemIDHash, req.Ack.LeaseToken)
+	if !ok {
+		cid := req.Ack.ClientID
+		if cid == "" {
+			if existing, exists := t.inProg.Get(req.Ack.ItemIDHash); exists {
+				cid = existing.clientIDString()
+			}
+		}
+		t.telemetry.RecordStaleTokenReject(nowMS, cid)
+		return nil, ErrInvalidLease
+	}
+	muts := make([]Mutation, 0, 1+len(req.Next))
+	muts = append(muts, Mutation{
+		Op:               OpAckLease,
+		ItemIDHash:       req.Ack.ItemIDHash,
+		LeaseToken:       req.Ack.LeaseToken,
+		NowMS:            nowMS,
+		IdempotencyTTLMS: req.Ack.IdempotencyTTLMS,
+	})
+
+	var prioMuts []Mutation
+	hashes := make([]ItemKey, len(req.Next))
+	obsHashes := make([]uint64, len(req.Next))
+	sizes := make([]int, len(req.Next))
+	seenNext := make(map[ItemKey]struct{}, len(req.Next))
+	for i := range req.Next {
+		h, err := t.validateEnqueueReq(&req.Next[i])
+		if err != nil {
+			return nil, err
+		}
+		// a run opts in to FinalizeOnEmpty only through the first enqueue of its
+		// Start job.  a successor that opted in at confirm would track the run
+		// with only that job, and F would run while older jobs still exist.
+		if req.Next[i].FinalizeOnEmpty || req.Next[i].Flags&ItemFlagFinalizeOnEmpty != 0 {
+			return nil, fmt.Errorf("statestore/queue: FinalizeOnEmpty is not allowed on a CommitLease successor: %w", ErrInvalidArg)
+		}
+		if h == req.Ack.ItemIDHash && t.arena.PackedItemIDMatches(ackedCur.ArenaHandle, ackedCur.EncodedLen, req.Next[i].ItemID) {
+			return nil, ErrDuplicateItem
+		}
+		if _, dup := seenNext[h]; dup {
+			return nil, ErrDuplicateItem
+		}
+		seenNext[h] = struct{}{}
+		hashes[i] = h
+		obsHashes[i] = observabilityKeyHash(req.Next[i])
+		sizes[i] = packedItemSize(req.Next[i].ItemID, req.Next[i].ConstraintKeys, req.Next[i].Payload)
+		if req.Next[i].PriorityHint > 0 {
+			level := req.Next[i].PriorityScopeLevel
+			if level == 0 {
+				level = ScopeLevelL4
+			}
+			if !isValidPriorityLevel(level) {
+				return nil, ErrInvalidArg
+			}
+			sid := scopeIDForLevel(req.Next[i].Pointer, level)
+			var zeroScope [16]byte
+			if (level == ScopeLevelPointer || sid != zeroScope) &&
+				t.scopeCtrl.NeedsPriorityMutation(level, sid, req.Next[i].Pointer, req.Next[i].PriorityHint, req.Next[i].PriorityVersion, false) {
+				prioMuts = append(prioMuts, Mutation{
+					Op:              OpSetScopePriority,
+					ScopeLevel:      level,
+					ScopeID:         sid,
+					Pointer:         req.Next[i].Pointer,
+					Priority:        req.Next[i].PriorityHint,
+					PriorityVersion: req.Next[i].PriorityVersion,
+					Explicit:        false,
+				})
+			}
+		}
+		// Check resident live duplicates with exact ItemID verification across
+		// InProg, L0, and HeadWindow before falling back to tracker/tombstones.
+		var residentMismatch bool
+		var dupInProg bool
+		t.inProg.WithEntry(h, func(ip InProgEntry) {
+			if t.arena.PackedItemIDMatches(ip.ArenaHandle, ip.EncodedLen, req.Next[i].ItemID) {
+				dupInProg = true
+			} else {
+				residentMismatch = true
+			}
+		})
+		if dupInProg {
+			return nil, ErrDuplicateItem
+		}
+		var dupL0 bool
+		t.l0.WithEntry(h, func(ent l0Entry) {
+			if t.arena.PackedItemIDMatches(ent.Entry.ArenaHandle, ent.Entry.EncodedLen, req.Next[i].ItemID) {
+				dupL0 = true
+			} else {
+				residentMismatch = true
+			}
+		})
+		if dupL0 {
+			return nil, ErrDuplicateItem
+		}
+		stNext := t.stripeOf(req.Next[i].Pointer)
+		stNext.mu.Lock()
+		dupHot := false
+		if ps := stNext.ptrs[req.Next[i].Pointer]; ps != nil {
+			if existing, ok := ps.hw.GetByID(h); ok {
+				if t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.Next[i].ItemID) {
+					dupHot = true
+				} else {
+					residentMismatch = true
+				}
+			}
+		}
+		stNext.mu.Unlock()
+		if dupHot {
+			return nil, ErrDuplicateItem
+		}
+		// Check canceled/duplicate for next items under QueueTracker and ColdIndex.
+		t.trackerMu.Lock()
+		existingRef, _, tracked := t.tracker.GetByItem(h)
+		var otherHotPtr PointerKey
+		var checkOtherHot bool
+		if tracked && !residentMismatch && existingRef.StateFlags&jobFlagInHot != 0 && existingRef.PointerHash != req.Next[i].Pointer.PointerHash() {
+			if p, ok := t.ptrReg.Lookup(existingRef.PointerHash); ok && p != req.Next[i].Pointer {
+				otherHotPtr = p
+				checkOtherHot = true
+			}
+		}
+		var dupInTransit bool
+		if !tracked || residentMismatch || checkOtherHot {
+			if it, inTransit := t.inTransitCold[h]; inTransit &&
+				!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) &&
+				bytes.Equal(it.Item.ItemID, req.Next[i].ItemID) {
+				dupInTransit = true
+			}
+		}
+		t.trackerMu.Unlock()
+		if dupInTransit {
+			return nil, ErrDuplicateItem
+		}
+		if checkOtherHot {
+			ost := t.stripeOf(otherHotPtr)
+			ost.mu.Lock()
+			dupOther := false
+			if ops := ost.ptrs[otherHotPtr]; ops != nil {
+				if existing, ok := ops.hw.GetByID(h); ok {
+					dupOther = t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.Next[i].ItemID)
+				}
+			}
+			ost.mu.Unlock()
+			if dupOther {
+				return nil, ErrDuplicateItem
+			}
+			tracked = false
+		}
+		if tracked && !residentMismatch {
+			return nil, ErrDuplicateItem
+		}
+		ent, _, ok, coldErr := t.lookupLiveColdItemErr(h)
+		if coldErr != nil {
+			return nil, coldErr
+		}
+		if ok && bytes.Equal(ent.ItemID, req.Next[i].ItemID) {
+			return nil, ErrDuplicateItem
+		}
+		if t.seenRing.Contains(h, msToSec(nowMS)) {
+			return nil, ErrIdempotentDuplicate
+		}
+		if t.tombstones.HasAny() {
+			if _, ok := t.tombstones.IsGroupCanceled(req.Next[i].GroupID); ok {
+				return nil, ErrCanceled
+			}
+			if _, ok := t.tombstones.IsItemCanceled(h); ok {
+				return nil, ErrCanceled
+			}
+			if _, ok := t.tombstones.IsPointerCanceled(req.Next[i].Pointer.PointerHash()); ok {
+				return nil, ErrCanceled
+			}
+		}
+		nextFlags := req.Next[i].Flags &^ (ItemFlagFinalize | ItemFlagFinalizeOnEmpty)
+		muts = append(muts, Mutation{
+			Op:               OpEnqueue,
+			Pointer:          req.Next[i].Pointer,
+			GroupID:          req.Next[i].GroupID,
+			ItemIDHash:       h,
+			ItemID:           req.Next[i].ItemID,
+			ConstraintKeys:   req.Next[i].ConstraintKeys,
+			Payload:          req.Next[i].Payload,
+			AtMS:             req.Next[i].AtMS,
+			NowMS:            nowMS,
+			Flags:            nextFlags,
+			Attempt:          req.Next[i].Attempt,
+			Sequential:       req.Next[i].Sequential || (req.Next[i].PointerFlags&PointerFlagSequential != 0),
+			SingletonKeyHash: req.Next[i].SingletonKeyHash,
+			HasSingletonKey:  req.Next[i].HasSingletonKey,
+			TrackSingleton:   req.Next[i].TrackSingleton,
+		})
+	}
+	if err := t.runs.ValidateCommitLease(req.Ack.ItemIDHash, ackedCur.GroupID, muts[1:]); err != nil {
+		return nil, err
+	}
+	muts = append(muts, prioMuts...)
+	var reservedArena int64
+	if len(sizes) > 0 {
+		var err error
+		reservedArena, err = t.reserveArenaCapacity(sizes...)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	rec, err := t.prepareOverlayRec(muts, true)
+	if err != nil {
+		t.arena.ReleaseReserved(reservedArena)
+		return nil, err
+	}
+	rec.reservedArenaBytes.Store(reservedArena)
+	if len(req.Next) == 1 {
+		rec.setSingleEnqueueObs(obsHashes[0], req.Next[0].KeySample)
+	} else if len(req.Next) > 1 {
+		obsMulti := make([]enqueueObs, len(req.Next))
+		for i := range req.Next {
+			obsMulti[i] = enqueueObs{
+				rawKeyHash: obsHashes[i],
+				keySample:  cloneCappedKeySample(req.Next[i].KeySample),
+			}
+		}
+		rec.obsMulti = obsMulti
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return nil, err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return nil, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		if errors.Is(out.err, ErrInvalidLease) {
+			cid := req.Ack.ClientID
+			if cid == "" {
+				cid = ackedCur.clientIDString()
+			}
+			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+		}
+		return nil, out.err
+	}
+
+	ackExecMS := nowMS - ackedCur.ClaimedAtMS
+	t.telemetry.RecordCommitLease(nowMS, ackedCur.Pointer, ackExecMS, req.Next, obsHashes)
+
+	resps := make([]EnqueueResp, len(req.Next))
+	for i := range req.Next {
+		resps[i] = EnqueueResp{LSN: s.LSN, ItemIDHash: hashes[i]}
+		if t.cold != nil {
+			t.maybeSpillPointer(req.Next[i].Pointer)
+		}
+	}
+	return resps, nil
+}
+
+// UnclaimAndPark returns leased items back to HeadWindow (or L0) and optionally
+// parks the pointer in L0 up to MaxParkTTLMS.
+func (t *Table) UnclaimAndPark(ctx context.Context, req UnclaimAndParkReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if len(req.Items) == 0 && req.ParkWakeAtMS <= 0 && req.ParkTTLMS <= 0 {
+		return ErrInvalidArg
+	}
+	nowMS := t.stampedNowMS()
+	muts := make([]Mutation, 0, len(req.Items)+1)
+	seen := make(map[ItemKey]struct{}, len(req.Items))
+	for _, it := range req.Items {
+		if it.LeaseToken == 0 {
+			return ErrInvalidArg
+		}
+		if _, dup := seen[it.ItemIDHash]; dup {
+			return ErrInvalidArg
+		}
+		seen[it.ItemIDHash] = struct{}{}
+		cur, ok := t.inProg.Validate(it.ItemIDHash, it.LeaseToken)
+		if !ok {
+			cid := it.ClientID
+			if cid == "" {
+				cid = req.ClientID
+			}
+			t.telemetry.RecordStaleTokenReject(nowMS, cid)
+			return ErrInvalidLease
+		}
+		if cur.Pointer != req.Pointer {
+			return ErrInvalidArg
+		}
+		muts = append(muts, Mutation{
+			Op:         OpUnclaim,
+			Pointer:    req.Pointer,
+			ItemIDHash: it.ItemIDHash,
+			LeaseToken: it.LeaseToken,
+			AtMS:       req.RequeueAtMS,
+			NowMS:      nowMS,
+		})
+	}
+	if req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0 {
+		wake := clampParkWakeAtMS(nowMS, req.ParkWakeAtMS, req.ParkTTLMS, t.maxParkTTLMS)
+		muts = append(muts, Mutation{
+			Op:       OpParkBucket,
+			Pointer:  req.Pointer,
+			WakeAtMS: wake,
+			NowMS:    nowMS,
+		})
+	}
+
+	rec, err := t.prepareOverlayRec(muts, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		if errors.Is(out.err, ErrInvalidLease) {
+			t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
+		}
+		return out.err
+	}
+	if (req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0) && !IsFinalizePointer(req.Pointer) {
+		t.telemetry.RecordPark(nowMS, req.Pointer)
+	}
+	return nil
+}
+
+// Requeue returns a leased item back into the queue at req.NewAtMS.
+func (t *Table) Requeue(ctx context.Context, req RequeueReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if req.LeaseToken == 0 {
+		return ErrInvalidArg
+	}
+	if req.ReplacePayload && len(req.Payload) > MaxItemPayloadBytes {
+		return ErrInvalidArg
+	}
+	nowMS := t.stampedNowMS()
+	var cur InProgEntry
+	var ok bool
+	var extraArena int64
+	if req.ReplacePayload {
+		ok = t.inProg.WithValidatedEntry(req.ItemIDHash, req.LeaseToken, func(e InProgEntry) {
+			cur = e
+			if idB, ckB, _, rErr := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen); rErr == nil {
+				newPacked := packedItemSize(idB, ckB, req.Payload)
+				extraArena = arenaChunkBytes(newPacked) - arenaChunkBytes(int(e.EncodedLen))
+			}
+		})
+	} else {
+		cur, ok = t.inProg.Validate(req.ItemIDHash, req.LeaseToken)
+	}
+	if !ok {
+		t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
+		return ErrInvalidLease
+	}
+	if req.NewPointer != nil {
+		if cur.Flags&ItemFlagFinalize != 0 {
+			if *req.NewPointer != cur.Pointer {
+				return ErrInvalidArg
+			}
+		} else if IsFinalizePointer(*req.NewPointer) {
+			return ErrInvalidArg
+		} else if req.NewPointer.Scope.L4 != cur.Pointer.Scope.L4 && t.runTrackerCountsItem(req.ItemIDHash) {
+			// the run tracker counts the job under its run's L4.  on another
+			// L4, a BulkCancel of the new function cancels the job but leaves
+			// it counted, so the run never reaches 0 jobs.
+			return fmt.Errorf("statestore/queue: cannot move a job of a tracked run to another L4: %w", ErrInvalidArg)
+		}
+	}
+	if req.Flags != nil && (*req.Flags^cur.Flags)&ItemFlagFinalizeOnEmpty != 0 {
+		return fmt.Errorf("statestore/queue: Requeue cannot change FinalizeOnEmpty: %w", ErrInvalidArg)
+	}
+
+	var reservedArena int64
+	if extraArena > 0 {
+		var err error
+		reservedArena, err = t.reserveArenaBytes(extraArena)
+		if err != nil {
+			return err
+		}
+	}
+
+	mut := Mutation{
+		Op:             OpRequeue,
+		ItemIDHash:     req.ItemIDHash,
+		LeaseToken:     req.LeaseToken,
+		AtMS:           req.NewAtMS,
+		NowMS:          nowMS,
+		ReplacePayload: req.ReplacePayload,
+		Payload:        req.Payload,
+	}
+	if req.NewPointer != nil {
+		mut.HasPointer = true
+		mut.Pointer = *req.NewPointer
+	}
+	if req.Flags != nil {
+		f := *req.Flags &^ ItemFlagFinalize
+		var zero [16]byte
+		if cur.GroupID == zero {
+			f &^= ItemFlagFinalizeOnEmpty
+		}
+		mut.HasFlags = true
+		mut.Flags = f
+	}
+	if req.Attempt != nil {
+		mut.HasAttempt = true
+		mut.Attempt = *req.Attempt
+	}
+
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		t.arena.ReleaseReserved(reservedArena)
+		return err
+	}
+	rec.reservedArenaBytes.Store(reservedArena)
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		if errors.Is(out.err, ErrInvalidLease) {
+			t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
+		}
+		return out.err
+	}
+	return nil
+}
+
+// CancelGroup cancels all live items belonging to req.GroupID and installs an
+// off-heap tombstone for lazy cold skipping.
+func (t *Table) CancelGroup(ctx context.Context, req CancelGroupReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	mut := Mutation{
+		Op:      OpCancelGroup,
+		GroupID: req.GroupID,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// CancelItem cancels one item by req.ItemIDHash and installs an off-heap
+// tombstone for lazy cold skipping.
+func (t *Table) CancelItem(ctx context.Context, req CancelItemReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	mut := Mutation{
+		Op:         OpCancelItem,
+		Pointer:    req.Pointer,
+		ItemIDHash: req.ItemIDHash,
+		GroupID:    req.GroupID,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// CancelPointer cancels an entire pointer and drops its cold FIFO chain.
+func (t *Table) CancelPointer(ctx context.Context, ptr PointerKey) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	mut := Mutation{
+		Op:      OpCancelPointer,
+		Pointer: ptr,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// BulkCancel installs a BulkCancelRule for req.GroupScope and [StartMS, EndMS],
+// canceling matching hot/L0/in-prog items and dropping matching cold blocks in O(1).
+func (t *Table) BulkCancel(ctx context.Context, req BulkCancelReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if req.EndMS < req.StartMS {
+		return ErrInvalidArg
+	}
+	mut := Mutation{
+		Op:         OpBulkCancel,
+		GroupScope: req.GroupScope,
+		StartMS:    req.StartMS,
+		EndMS:      req.EndMS,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// ParkBucket parks req.Pointer out of ready dispatch until wakeAtMS (clamped to MaxParkTTLMS).
+func (t *Table) ParkBucket(ctx context.Context, req ParkBucketReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if IsFinalizePointer(req.Pointer) {
+		return nil
+	}
+	nowMS := t.stampedNowMS()
+	wake := clampParkWakeAtMS(nowMS, req.WakeAtMS, req.TTLMS, t.maxParkTTLMS)
+	mut := Mutation{
+		Op:       OpParkBucket,
+		Pointer:  req.Pointer,
+		WakeAtMS: wake,
+		NowMS:    nowMS,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	t.telemetry.RecordPark(nowMS, req.Pointer)
+	return nil
+}
+
+// WakeGroup wakes either req.Pointer (when non-nil) or all parked pointers in req.GroupScope.
+func (t *Table) WakeGroup(ctx context.Context, req WakeGroupReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	mut := Mutation{
+		Op:         OpUnparkBucket,
+		GroupScope: req.GroupScope,
+		NowMS:      t.stampedNowMS(),
+	}
+	if req.Pointer != nil {
+		mut.HasPointer = true
+		mut.Pointer = *req.Pointer
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// SetScopePriority sets or clears a replicated dispatch priority for a scope
+// (ScopeLevelL1..ScopeLevelL4 via req.ScopeID) or pointer (ScopeLevelPointer via req.Pointer).
+func (t *Table) SetScopePriority(ctx context.Context, req SetScopePriorityReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	var zeroScope [16]byte
+	if !isValidPriorityLevel(req.Level) || (req.Level != ScopeLevelPointer && req.ScopeID == zeroScope) {
+		return ErrInvalidArg
+	}
+	mut := Mutation{
+		Op:              OpSetScopePriority,
+		ScopeLevel:      req.Level,
+		ScopeID:         req.ScopeID,
+		Pointer:         req.Pointer,
+		Priority:        req.Priority,
+		PriorityVersion: req.Version,
+		Explicit:        req.Explicit,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// PauseScope pauses readiness dispatch for all pointers under (req.Level, req.ScopeID).
+func (t *Table) PauseScope(ctx context.Context, req PauseScopeReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	var zeroScope [16]byte
+	if !isValidScopeLevel(req.Level) || req.ScopeID == zeroScope {
+		return ErrInvalidArg
+	}
+	mut := Mutation{
+		Op:           OpPauseScope,
+		ScopeLevel:   req.Level,
+		ScopeID:      req.ScopeID,
+		PauseVersion: req.Version,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// UnpauseScope resumes readiness dispatch for pointers under (req.Level, req.ScopeID)
+// whose remaining ancestor scopes are also unpaused.
+func (t *Table) UnpauseScope(ctx context.Context, req PauseScopeReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	var zeroScope [16]byte
+	if !isValidScopeLevel(req.Level) || req.ScopeID == zeroScope {
+		return ErrInvalidArg
+	}
+	mut := Mutation{
+		Op:           OpUnpauseScope,
+		ScopeLevel:   req.Level,
+		ScopeID:      req.ScopeID,
+		PauseVersion: req.Version,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// MutateItemByID mutates or deletes an item by ItemIDHash without requiring a
+// LeaseToken or PointerKey, across HeadWindow, L0 wheel, ColdQueueStore, and InProg.
+func (t *Table) MutateItemByID(ctx context.Context, req MutateItemByIDReq) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if req.ItemIDHash.IsZero() || req.IdempotencyTTLMS < 0 {
+		return ErrInvalidArg
+	}
+	if !req.Delete && !req.HasAtMS && !req.ResetAttempt {
+		return ErrInvalidArg
+	}
+
+	const maxMutateRetries = 16
+	for attempt := 0; attempt < maxMutateRetries; attempt++ {
+		cur, curMutLSN, err := t.getItemWithMutLSN(ctx, req.ItemIDHash)
+		if err != nil {
+			return err
+		}
+		if req.UnleasedOnly && (cur.InProgress || cur.Location == ItemLocInProg) {
+			return ErrItemLeased
+		}
+
+		nowMS := t.stampedNowMS()
+		mut := Mutation{
+			Op:                 OpMutateItemByID,
+			ItemIDHash:         req.ItemIDHash,
+			NowMS:              nowMS,
+			MutateDelete:       req.Delete,
+			IdempotencyTTLMS:   req.IdempotencyTTLMS,
+			MutateHasAtMS:      req.HasAtMS,
+			AtMS:               req.NewAtMS,
+			MutateResetAttempt: req.ResetAttempt,
+			MutateUnleasedOnly: req.UnleasedOnly,
+		}
+
+		var reservedArena int64
+		if !req.Delete {
+			finalAttempt := cur.Attempt
+			if req.ResetAttempt {
+				finalAttempt = 0
+			}
+			mut.ExpectedMutLSN = curMutLSN
+			mut.MutateHasSnapshot = true
+			mut.Pointer = cur.Pointer
+			mut.GroupID = cur.GroupID
+			mut.EnqueueLSN = cur.EnqueueLSN
+			mut.Flags = cur.Flags
+			mut.Attempt = finalAttempt
+			mut.ScavengeCount = cur.ScavengeCount
+			mut.ProvisionalExpiries = cur.ProvisionalExpiries
+			mut.ItemID = cur.ItemID
+			mut.ConstraintKeys = cur.ConstraintKeys
+			mut.Payload = cur.Payload
+
+			// When ColdQueueStore is configured, pre-reserve full packed item
+			// bytes even if the item is currently Hot/L0 so that if it spills
+			// to Cold before commit/apply, Cold->Hot promotion never fails with
+			// unreserved ErrArenaFull.
+			if cur.Location == ItemLocCold || t.cold != nil {
+				newPacked := packedItemSize(cur.ItemID, cur.ConstraintKeys, cur.Payload)
+				reservedArena, err = t.reserveArenaCapacity(newPacked)
+				if err != nil {
+					return err
+				}
+			}
+		}
+
+		rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+		if err != nil {
+			t.arena.ReleaseReserved(reservedArena)
+			return err
+		}
+		rec.reservedArenaBytes.Store(reservedArena)
+		s, err := t.stagePreparedLocked(rec)
+		if err != nil {
+			return err
+		}
+		finErr := t.log.Finish(ctx, s)
+		if finErr != nil {
+			t.releaseOverlayRec(rec)
+			return finErr
+		}
+		out := t.waitOverlayOutcome(s.LSN, rec)
+		t.releaseOverlayRec(rec)
+		if out != nil && out.err != nil {
+			if errors.Is(out.err, errMutateStaleSnapshot) && !req.Delete {
+				continue
+			}
+			return out.err
+		}
+		return nil
+	}
+	return errMutateStaleSnapshot
+}
+
+// ReleaseSingleton atomically releases the singleton lock (req.ScopeL4, req.KeyHash)
+// via a replicated WAL mutation. When req.ExpectedGroupID is non-zero, release
+// performs a CAS check against the current owner. Returns the released owner's
+// GroupID and true if a lock was released, or (zero, false, nil) if not held
+// or CAS mismatched.
+func (t *Table) ReleaseSingleton(ctx context.Context, req ReleaseSingletonReq) ([16]byte, bool, error) {
+	if t.closed.Load() {
+		return [16]byte{}, false, ErrClosed
+	}
+	mut := Mutation{
+		Op:               OpReleaseSingleton,
+		GroupScope:       req.ScopeL4,
+		SingletonKeyHash: req.KeyHash,
+		GroupID:          req.ExpectedGroupID,
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		t.releaseOverlayRec(rec)
+		return [16]byte{}, false, finErr
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil {
+		if out.err != nil {
+			return [16]byte{}, false, out.err
+		}
+		return out.singletonPrevGroupID, out.singletonReleased, nil
+	}
+	return [16]byte{}, false, nil
+}

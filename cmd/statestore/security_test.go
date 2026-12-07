@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/statestore/cluster/clusterfx"
-	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/clusterfx"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/stretchr/testify/require"
 )
 

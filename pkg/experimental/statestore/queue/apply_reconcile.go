@@ -1,0 +1,1691 @@
+package queue
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
+)
+
+// run tracker anomaly kinds.  every replica finds each of them at the same
+// LSN, so they are counted and repaired, and do not mark the shard unhealthy.
+const (
+	// RunTrackerAnomalyDuplicateFinalize is an F insert for a run whose F is
+	// already in the hot window.
+	RunTrackerAnomalyDuplicateFinalize uint8 = 1
+	// RunTrackerAnomalyCrossRunAdd is a job counted under one run that was
+	// added to another run.
+	RunTrackerAnomalyCrossRunAdd uint8 = 2
+	// RunTrackerAnomalyPreallocMiss is an F that apply enqueued with no arena
+	// chunk allocated before the op changed state.
+	RunTrackerAnomalyPreallocMiss uint8 = 3
+
+	runTrackerAnomalyKindCount = 4
+)
+
+// RunTrackerAnomalyKinds lists every anomaly kind, for metric labels.
+var RunTrackerAnomalyKinds = []uint8{
+	RunTrackerAnomalyDuplicateFinalize,
+	RunTrackerAnomalyCrossRunAdd,
+	RunTrackerAnomalyPreallocMiss,
+}
+
+// ReconcileKinds lists every OpReconcileRun repair kind, for metric labels.
+var ReconcileKinds = []uint8{
+	ReconcileKindEnqueueFinalize,
+	ReconcileKindRearm,
+	ReconcileKindDropMissing,
+	ReconcileKindRetrackFinalize,
+	ReconcileKindAddMissing,
+}
+
+func runTrackerAnomalyName(kind uint8) string {
+	switch kind {
+	case RunTrackerAnomalyDuplicateFinalize:
+		return "duplicate_finalize"
+	case RunTrackerAnomalyCrossRunAdd:
+		return "cross_run_add"
+	case RunTrackerAnomalyPreallocMiss:
+		return "prealloc_miss"
+	default:
+		return "unknown"
+	}
+}
+
+// RunTrackerAnomalyName returns the metric label of an anomaly kind.
+func RunTrackerAnomalyName(kind uint8) string {
+	return runTrackerAnomalyName(kind)
+}
+
+// ReconcileKindName returns the metric label of an OpReconcileRun repair kind.
+func ReconcileKindName(kind uint8) string {
+	switch kind {
+	case ReconcileKindEnqueueFinalize:
+		return "enqueue_finalize"
+	case ReconcileKindRearm:
+		return "rearm"
+	case ReconcileKindDropMissing:
+		return "drop_missing"
+	case ReconcileKindRetrackFinalize:
+		return "retrack_finalize"
+	case ReconcileKindAddMissing:
+		return "add_missing"
+	default:
+		return "unknown"
+	}
+}
+
+const (
+	defaultReconcileMaxRuns        = 256
+	defaultReconcileMaxItems       = 4096
+	defaultReconcileMaxRepairs     = 32
+	defaultReconcileStripesPerPass = 32
+
+	// reconcileIntervalMS is the least time between two reconcile passes that
+	// ReconcileRunTrackerTick runs.
+	reconcileIntervalMS = 1000
+	// trackerDigestIntervalMS is the least time between two OpTrackerDigest
+	// records that ReconcileRunTrackerTick stages.
+	trackerDigestIntervalMS = 10_000
+	// maxUndercountSuspects is the most runs that InspectTrackedRun queues for
+	// the next reconcile pass.
+	maxUndercountSuspects = 1024
+)
+
+// reconcileState contains the run tracker anomaly and repair counters and the
+// cursors of the reconcile pass.  the counters are not in the checkpoint.
+type reconcileState struct {
+	anomalies [runTrackerAnomalyKindCount]atomic.Uint64
+	// repairs counts applied OpReconcileRun records that changed state, by
+	// kind.  every replica counts them.
+	repairs [reconcileKindCount]atomic.Uint64
+	// found counts the problems that the reconcile pass on this replica found,
+	// by the repair kind that it staged.
+	found            [reconcileKindCount]atomic.Uint64
+	digestChecks     atomic.Uint64
+	digestMismatches atomic.Uint64
+	// undercounts counts the InspectTrackedRun calls that found live jobs the
+	// run tracker does not count.
+	undercounts atomic.Uint64
+
+	// suspects contains the runs, with their L4, that InspectTrackedRun found
+	// undercounted.  the next reconcile pass checks them first.
+	suspectMu sync.Mutex
+	suspects  map[[16]byte][16]byte
+
+	// queuedFinalize and oldestQueuedFinalizeAtMS are the result of the last
+	// full scan of the finalize pointers.  scanDone is false until the first
+	// full scan finishes.
+	queuedFinalize           atomic.Int64
+	oldestQueuedFinalizeAtMS atomic.Int64
+	scanDone                 atomic.Bool
+
+	// mu serializes reconcile passes.  a pass uses TryLock, so it never waits.
+	mu           sync.Mutex
+	runCursor    uint32
+	stripeCursor int
+	scanCount    int64
+	scanOldestMS int64
+	lastPassMS   int64
+	lastDigestMS int64
+}
+
+// ReconcileOptions bounds one reconcile pass.  a zero field takes its default.
+type ReconcileOptions struct {
+	// MaxRuns is the most tracked runs that one pass checks.
+	MaxRuns int
+	// MaxItems is the most counted jobs that one pass checks.
+	MaxItems int
+	// MaxRepairs is the most OpReconcileRun records that one pass stages.
+	MaxRepairs int
+	// StripesPerPass is the number of pointer stripes that one pass scans for
+	// finalize jobs.
+	StripesPerPass int
+}
+
+func (o *ReconcileOptions) withDefaults() ReconcileOptions {
+	out := *o
+	if out.MaxRuns <= 0 {
+		out.MaxRuns = defaultReconcileMaxRuns
+	}
+	if out.MaxItems <= 0 {
+		out.MaxItems = defaultReconcileMaxItems
+	}
+	if out.MaxRepairs <= 0 {
+		out.MaxRepairs = defaultReconcileMaxRepairs
+	}
+	if out.StripesPerPass <= 0 {
+		out.StripesPerPass = defaultReconcileStripesPerPass
+	}
+	if out.StripesPerPass > StripeCount {
+		out.StripesPerPass = StripeCount
+	}
+	return out
+}
+
+// ReconcileStats summarizes one reconcile pass.
+type ReconcileStats struct {
+	RunsChecked  int
+	ItemsChecked int
+	// Staged counts the OpReconcileRun records that the pass staged, by kind.
+	Staged [reconcileKindCount]int
+}
+
+// TotalStaged returns the number of OpReconcileRun records that the pass staged.
+func (s ReconcileStats) TotalStaged() int {
+	n := 0
+	for _, c := range s.Staged {
+		n += c
+	}
+	return n
+}
+
+// RunTrackerStats is a point-in-time view of the run tracker for metrics.
+type RunTrackerStats struct {
+	TrackedRuns         uint64
+	FinalizeOnEmptyRuns uint64
+	FinalizingRuns      uint64
+	CountedJobs         uint64
+	// QueuedFinalizeJobs is the number of finalize jobs in the hot window or
+	// L0 at the last full scan, or -1 before the first full scan.
+	QueuedFinalizeJobs int64
+	// OldestQueuedFinalizeAtMS is the earliest AtMS of those finalize jobs, or
+	// 0 when there were none.
+	OldestQueuedFinalizeAtMS int64
+	Anomalies                [runTrackerAnomalyKindCount]uint64
+	Repairs                  [reconcileKindCount]uint64
+	Found                    [reconcileKindCount]uint64
+	DigestChecks             uint64
+	DigestMismatches         uint64
+	Undercounts              uint64
+}
+
+// RunTrackerStats returns the run tracker gauges and counters.
+func (t *Table) RunTrackerStats() RunTrackerStats {
+	var out RunTrackerStats
+	t.runs.mu.RLock()
+	out.TrackedRuns = uint64(t.runs.runActive)
+	out.FinalizeOnEmptyRuns = uint64(t.runs.foeCount)
+	out.FinalizingRuns = uint64(t.runs.foeCount - t.runs.unfinalizedCount)
+	out.CountedJobs = uint64(t.runs.itemActive)
+	t.runs.mu.RUnlock()
+	if !t.recon.scanDone.Load() {
+		out.QueuedFinalizeJobs = -1
+	} else {
+		out.QueuedFinalizeJobs = t.recon.queuedFinalize.Load()
+		out.OldestQueuedFinalizeAtMS = t.recon.oldestQueuedFinalizeAtMS.Load()
+	}
+	for i := range out.Anomalies {
+		out.Anomalies[i] = t.recon.anomalies[i].Load()
+	}
+	for i := range out.Repairs {
+		out.Repairs[i] = t.recon.repairs[i].Load()
+		out.Found[i] = t.recon.found[i].Load()
+	}
+	out.DigestChecks = t.recon.digestChecks.Load()
+	out.DigestMismatches = t.recon.digestMismatches.Load()
+	out.Undercounts = t.recon.undercounts.Load()
+	return out
+}
+
+// RunTrackerDigest returns the current run tracker digest.  two replicas that
+// applied the same records return the same value.
+func (t *Table) RunTrackerDigest() [2]uint64 {
+	t.runs.mu.RLock()
+	defer t.runs.mu.RUnlock()
+	return t.runs.digest
+}
+
+// --- run tracker access for reconcile ---
+
+// reconcileRunView is a copy of one tracked run for the reconcile pass.
+type reconcileRunView struct {
+	GroupID         [16]byte
+	Scope           ScopePath
+	FinalizeOnEmpty bool
+	Finalizing      bool
+	NormalJobs      uint32
+	Items           []RunTrackerSnapshotItem
+}
+
+// reconcileBatch copies up to maxRuns tracked runs, and up to maxItems of
+// their counted jobs, starting at runs slab index cursor.  it reads at most
+// 8*maxRuns slab slots, so the time it locks mu stays bounded.  it returns
+// the slab index where the next batch starts.
+func (r *runTracker) reconcileBatch(cursor uint32, maxRuns, maxItems int) ([]reconcileRunView, uint32) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n := uint32(len(r.runs))
+	if n == 0 || r.runActive == 0 {
+		return nil, 0
+	}
+	if cursor >= n {
+		cursor = 0
+	}
+	maxScan := maxRuns * 8
+	if maxScan > int(n) {
+		maxScan = int(n)
+	}
+	out := make([]reconcileRunView, 0, min(maxRuns, int(r.runActive)))
+	items := 0
+	idx := cursor
+	for scanned := 0; scanned < maxScan; scanned++ {
+		slot := idx
+		run := &r.runs[slot]
+		if run.inUse {
+			budget := maxItems - items
+			if budget <= 0 && len(out) > 0 {
+				break
+			}
+			if budget <= 0 {
+				budget = 1
+			}
+			v := reconcileRunView{
+				GroupID:         run.GroupID,
+				Scope:           r.scopeAt(run.ScopeIdx).Scope,
+				FinalizeOnEmpty: run.FinalizeOnEmpty,
+				Finalizing:      run.Finalizing,
+				NormalJobs:      run.NormalJobs,
+			}
+			if run.NormalJobs > 0 {
+				v.Items = make([]RunTrackerSnapshotItem, 0, min(int(run.NormalJobs), budget))
+				for cur := run.HeadItem; cur != 0 && len(v.Items) < budget; cur = r.itemAt(cur).RunNext {
+					it := r.itemAt(cur)
+					v.Items = append(v.Items, RunTrackerSnapshotItem{
+						ItemIDHash:  it.ItemHash,
+						PointerHash: r.ptrAt(it.PtrIdx).Hash,
+					})
+				}
+			}
+			items += len(v.Items)
+			out = append(out, v)
+		}
+		idx++
+		if idx >= n {
+			idx = 0
+		}
+		if len(out) >= maxRuns {
+			break
+		}
+	}
+	return out, idx
+}
+
+// reconcileRunState returns the current state of run groupID, without its jobs.
+func (r *runTracker) reconcileRunState(groupID [16]byte) (reconcileRunView, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return reconcileRunView{}, false
+	}
+	run := r.runAt(rIdx)
+	return reconcileRunView{
+		GroupID:         run.GroupID,
+		Scope:           r.scopeAt(run.ScopeIdx).Scope,
+		FinalizeOnEmpty: run.FinalizeOnEmpty,
+		Finalizing:      run.Finalizing,
+		NormalJobs:      run.NormalJobs,
+	}, true
+}
+
+// countedUnder reports whether itemKey is counted under run groupID.
+func (r *runTracker) countedUnder(groupID [16]byte, itemKey ItemKey) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return false
+	}
+	iIdx, ok := r.itemToIdx[itemKey]
+	return ok && r.itemAt(iIdx).RunIdx == rIdx
+}
+
+// isTracked reports whether groupID has a tracked run.
+func (r *runTracker) isTracked(groupID [16]byte) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.runIdx[groupID]
+	return ok
+}
+
+// peekReconcileDrop returns the FinalizeSpec that reconcileDropKeys(groupID,
+// keys) emits, without changing state.
+func (r *runTracker) peekReconcileDrop(groupID [16]byte, keys []ItemKey) (FinalizeSpec, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return FinalizeSpec{}, false
+	}
+	run := r.runAt(rIdx)
+	if !run.FinalizeOnEmpty || run.Finalizing {
+		return FinalizeSpec{}, false
+	}
+	seen := make(map[ItemKey]struct{}, len(keys))
+	var n uint32
+	for _, k := range keys {
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		if iIdx, ok := r.itemToIdx[k]; ok && r.itemAt(iIdx).RunIdx == rIdx {
+			n++
+		}
+	}
+	if n == 0 || n != run.NormalJobs {
+		return FinalizeSpec{}, false
+	}
+	return FinalizeSpec{
+		GroupID: run.GroupID,
+		Scope:   r.scopeAt(run.ScopeIdx).Scope,
+	}, true
+}
+
+// reconcileDropKeys removes the keys counted under run groupID and runs the
+// same steps as OnItemRemoved when the run has no jobs left.  it returns the
+// F specs to enqueue and the number of keys it removed.
+func (r *runTracker) reconcileDropKeys(groupID [16]byte, keys []ItemKey) ([]FinalizeSpec, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return nil, 0
+	}
+	var toFinalize []FinalizeSpec
+	removed := 0
+	for _, k := range keys {
+		iIdx, ok := r.itemToIdx[k]
+		if !ok || r.itemAt(iIdx).RunIdx != rIdx {
+			continue
+		}
+		r.unlinkItemFromBothLocked(iIdx, true)
+		removed++
+		if r.runAt(rIdx).NormalJobs == 0 {
+			r.onRunReachedZeroLocked(rIdx, &toFinalize)
+			break
+		}
+	}
+	r.compactIfEmptyLocked()
+	return toFinalize, removed
+}
+
+// reconcileSetFinalizing sets Finalizing on a FinalizeOnEmpty run with no
+// counted jobs and returns the spec of its F.
+func (r *runTracker) reconcileSetFinalizing(groupID [16]byte) (FinalizeSpec, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return FinalizeSpec{}, false
+	}
+	run := r.runAt(rIdx)
+	if !run.FinalizeOnEmpty || run.Finalizing || run.NormalJobs != 0 {
+		return FinalizeSpec{}, false
+	}
+	var specs []FinalizeSpec
+	r.onRunReachedZeroLocked(rIdx, &specs)
+	if len(specs) != 1 {
+		return FinalizeSpec{}, false
+	}
+	return specs[0], true
+}
+
+// reconcileRearm clears Finalizing on a run that has counted jobs, so the next
+// time the run has no jobs it gets an F.  the caller adds F's reservation.
+func (r *runTracker) reconcileRearm(groupID [16]byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return false
+	}
+	run := r.runAt(rIdx)
+	if !run.Finalizing || !run.FinalizeOnEmpty || run.NormalJobs == 0 {
+		return false
+	}
+	r.updateRunLocked(rIdx, func(run *trackedRun) {
+		run.Finalizing = false
+		run.SawEnqueueWhileFinalizing = false
+	})
+	r.unfinalizedCount++
+	return true
+}
+
+// reconcileRetrack tracks run groupID as FinalizeOnEmpty and Finalizing with
+// no counted jobs.  it changes nothing when the run is already tracked.
+func (r *runTracker) reconcileRetrack(groupID [16]byte, scope ScopePath) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.runIdx[groupID]; ok {
+		return false
+	}
+	rIdx := r.allocRunLocked(groupID, scope, true)
+	r.updateRunLocked(rIdx, func(run *trackedRun) {
+		run.Finalizing = true
+	})
+	r.unfinalizedCount--
+	return true
+}
+
+// reconcileAdd is one job that a ReconcileKindAddMissing record counts.
+type reconcileAdd struct {
+	Key     ItemKey
+	PtrHash coldqueue.PointerHash
+}
+
+// notCountedUnder returns the jobs of adds that are not counted under run
+// groupID.
+func (r *runTracker) notCountedUnder(groupID [16]byte, adds []reconcileAdd) []reconcileAdd {
+	if len(adds) == 0 {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rIdx, tracked := r.runIdx[groupID]
+	var out []reconcileAdd
+	for _, a := range adds {
+		if tracked {
+			if iIdx, ok := r.itemToIdx[a.Key]; ok && r.itemAt(iIdx).RunIdx == rIdx {
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// reconcileAddKeys counts each job of adds under the FinalizeOnEmpty run
+// groupID when the run's L4 is l4.  a job counted under another run moves to
+// groupID and is reported as a cross-run anomaly.  when the run is
+// Finalizing, the F ack re-arms the run or enqueues a new F, and does not end
+// the run.  it returns the number of jobs it counted.
+func (r *runTracker) reconcileAddKeys(groupID, l4 [16]byte, adds []reconcileAdd) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return 0
+	}
+	run := r.runAt(rIdx)
+	if !run.FinalizeOnEmpty || r.scopeAt(run.ScopeIdx).Scope.L4 != l4 {
+		return 0
+	}
+	fKey := FinalizeItemKey(groupID)
+	added := 0
+	for _, a := range adds {
+		if a.Key == fKey {
+			continue
+		}
+		if iIdx, ok := r.itemToIdx[a.Key]; ok && r.itemAt(iIdx).RunIdx == rIdx {
+			continue
+		}
+		if r.addItemLocked(rIdx, a.Key, a.PtrHash) {
+			added++
+		}
+	}
+	run = r.runAt(rIdx)
+	if added > 0 && run.Finalizing && !run.SawEnqueueWhileFinalizing {
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.SawEnqueueWhileFinalizing = true
+		})
+	}
+	return added
+}
+
+// --- table presence checks ---
+
+// finalizeInMemory reports whether the F of groupID is in InProg, the hot
+// window, L0, or moving between the hot window and cold storage.  apply uses
+// it to decide repairs, so it reads no cold storage.
+func (t *Table) finalizeInMemory(groupID [16]byte) bool {
+	key := FinalizeItemKey(groupID)
+	if t.inProg.WithEntry(key, func(InProgEntry) {}) {
+		return true
+	}
+	t.trackerMu.Lock()
+	ok := t.tracker.HasItem(key)
+	if !ok {
+		_, ok = t.inTransitCold[key]
+	}
+	t.trackerMu.Unlock()
+	return ok
+}
+
+// jobInMemoryLive reports whether the job is in InProg, or is a live job in
+// the hot window, L0, or moving between the hot window and cold storage.  a
+// job that a tombstone covers is not live.
+func (t *Table) jobInMemoryLive(key ItemKey) bool {
+	if t.inProg.WithEntry(key, func(InProgEntry) {}) {
+		return true
+	}
+	t.trackerMu.Lock()
+	ref, gid, tracked := t.tracker.GetByItem(key)
+	var it inTransitColdItem
+	var inTransit bool
+	if !tracked {
+		it, inTransit = t.inTransitCold[key]
+	}
+	t.trackerMu.Unlock()
+	if tracked {
+		if !t.tombstones.HasAny() {
+			return true
+		}
+		ptr, ok := t.ptrReg.Lookup(ref.PointerHash)
+		if !ok {
+			return true
+		}
+		return !t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, key, ref.EnqueueLSN)
+	}
+	if inTransit {
+		return !t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, key, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item))
+	}
+	return false
+}
+
+// jobLive reports whether the job is live in memory or in cold storage.  a
+// cold index read error is returned, never read as "missing".
+func (t *Table) jobLive(key ItemKey) (bool, error) {
+	if t.jobInMemoryLive(key) {
+		return true, nil
+	}
+	_, _, ok, err := t.lookupLiveColdItemErr(key)
+	return ok, err
+}
+
+// finalizeLive reports whether the F of groupID is in memory or in cold storage.
+func (t *Table) finalizeLive(groupID [16]byte) (bool, error) {
+	if t.finalizeInMemory(groupID) {
+		return true, nil
+	}
+	_, _, ok, err := t.lookupLiveColdItemErr(FinalizeItemKey(groupID))
+	return ok, err
+}
+
+// --- apply ---
+
+func decodeReconcileKeys(payload []byte) []ItemKey {
+	n := len(payload) / 16
+	if n == 0 {
+		return nil
+	}
+	keys := make([]ItemKey, n)
+	for i := range keys {
+		copy(keys[i][:], payload[i*16:(i+1)*16])
+	}
+	return keys
+}
+
+func encodeReconcileAdds(adds []reconcileAdd) []byte {
+	out := make([]byte, 0, len(adds)*32)
+	for i := range adds {
+		out = append(out, adds[i].Key[:]...)
+		out = append(out, adds[i].PtrHash[:]...)
+	}
+	return out
+}
+
+func decodeReconcileAdds(payload []byte) []reconcileAdd {
+	out := make([]reconcileAdd, len(payload)/32)
+	for i := range out {
+		copy(out[i].Key[:], payload[i*32:i*32+16])
+		copy(out[i].PtrHash[:], payload[i*32+16:(i+1)*32])
+	}
+	return out
+}
+
+func encodeReconcileKeys(keys []ItemKey) []byte {
+	out := make([]byte, 0, len(keys)*16)
+	for i := range keys {
+		out = append(out, keys[i][:]...)
+	}
+	return out
+}
+
+// applyReconcileRunLocked applies one OpReconcileRun record.  it checks the
+// condition again under cmu, so a record that a later op made stale changes
+// nothing.  it reads no cold storage, and every input comes from the record
+// or from tracked state.  the caller locks cmu.
+func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation) error {
+	nowMS := m.NowMS
+	if nowMS <= 0 {
+		nowMS = t.lastAppliedNowMS.Load()
+	}
+	changed := false
+	switch m.ReconcileKind {
+	case ReconcileKindEnqueueFinalize:
+		v, ok := t.runs.reconcileRunState(m.GroupID)
+		if !ok || !v.FinalizeOnEmpty || v.NormalJobs != 0 || t.finalizeInMemory(m.GroupID) {
+			return nil
+		}
+		spec := FinalizeSpec{
+			GroupID: v.GroupID,
+			Scope:   v.Scope,
+		}
+		if v.Finalizing {
+			// the run spent its F reservation when Finalizing was set, so the
+			// chunk comes from a reservation added back here.
+			t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+			pre, err := t.preallocFinalizeSpecs([]FinalizeSpec{spec})
+			if err != nil {
+				t.arena.AddFinalizeReserved(-finalizeArenaAllocBytes())
+				return err
+			}
+			t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, []FinalizeSpec{spec}, pre)
+		} else {
+			pre, err := t.preallocFinalizeSpecs([]FinalizeSpec{spec})
+			if err != nil {
+				return err
+			}
+			got, ok := t.runs.reconcileSetFinalizing(m.GroupID)
+			if !ok {
+				t.freePreallocFinalize(pre)
+				return nil
+			}
+			t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, []FinalizeSpec{got}, pre)
+		}
+		changed = true
+
+	case ReconcileKindRearm:
+		v, ok := t.runs.reconcileRunState(m.GroupID)
+		if !ok || !v.Finalizing || v.NormalJobs == 0 || t.finalizeInMemory(m.GroupID) {
+			return nil
+		}
+		if t.runs.reconcileRearm(m.GroupID) {
+			t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+			changed = true
+		}
+
+	case ReconcileKindDropMissing:
+		keys := decodeReconcileKeys(m.Payload)
+		if len(keys) == 0 {
+			return nil
+		}
+		var pre []preallocFinalize
+		if spec, need := t.runs.peekReconcileDrop(m.GroupID, keys); need {
+			var err error
+			pre, err = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
+			if err != nil {
+				return err
+			}
+		}
+		toFinalize, removed := t.runs.reconcileDropKeys(m.GroupID, keys)
+		t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, toFinalize, pre)
+		changed = removed > 0
+
+	case ReconcileKindRetrackFinalize:
+		if t.runs.isTracked(m.GroupID) || !t.finalizeInMemory(m.GroupID) {
+			return nil
+		}
+		changed = t.runs.reconcileRetrack(m.GroupID, m.Pointer.Scope)
+
+	case ReconcileKindAddMissing:
+		adds := decodeReconcileAdds(m.Payload)
+		if len(adds) == 0 {
+			return nil
+		}
+		changed = t.runs.reconcileAddKeys(m.GroupID, m.Pointer.Scope.L4, adds) > 0
+	}
+	if changed && int(m.ReconcileKind) < len(t.recon.repairs) {
+		t.recon.repairs[m.ReconcileKind].Add(1)
+	}
+	return nil
+}
+
+// applyTrackerDigestLocked compares the digest in an OpTrackerDigest record
+// with the digest this replica had at the same LSN, and stores the current
+// digest for the next record.  a mismatch is counted and logged.  it never
+// fails, so a mismatch never stops apply.  the caller locks cmu.
+func (t *Table) applyTrackerDigestLocked(lsn uint64, m *Mutation) {
+	r := t.runs
+	r.mu.Lock()
+	prevLSN, prev := r.digestLSN, r.digestAt
+	r.digestLSN = lsn
+	r.digestAt = r.digest
+	r.mu.Unlock()
+	if m.EnqueueLSN == 0 || m.EnqueueLSN != prevLSN {
+		return
+	}
+	t.recon.digestChecks.Add(1)
+	want := trackerDigest{
+		binary.LittleEndian.Uint64(m.GroupID[0:8]),
+		binary.LittleEndian.Uint64(m.GroupID[8:16]),
+	}
+	if want == prev {
+		return
+	}
+	n := t.recon.digestMismatches.Add(1)
+	if n&(n-1) == 0 {
+		slog.Error("statestore/queue: run tracker digest differs from the primary",
+			"vshard", t.vshard,
+			"digest_lsn", prevLSN,
+			"primary_digest", fmt.Sprintf("%016x%016x", want[0], want[1]),
+			"local_digest", fmt.Sprintf("%016x%016x", prev[0], prev[1]),
+			"count", n,
+		)
+	}
+}
+
+// --- primary reconcile pass ---
+
+// ReconcileRunTrackerTick runs ReconcileRunTracker at most once per second
+// and stages an OpTrackerDigest record at most once per 10 seconds.  the
+// caller runs it only on the primary.
+func (t *Table) ReconcileRunTrackerTick(ctx context.Context, nowMS int64) (ReconcileStats, error) {
+	if t.closed.Load() {
+		return ReconcileStats{}, ErrClosed
+	}
+	if !t.recon.mu.TryLock() {
+		return ReconcileStats{}, nil
+	}
+	defer t.recon.mu.Unlock()
+	var stats ReconcileStats
+	if nowMS-t.recon.lastPassMS >= reconcileIntervalMS {
+		t.recon.lastPassMS = nowMS
+		var err error
+		stats, err = t.reconcilePassLocked(ctx, ReconcileOptions{})
+		if err != nil {
+			return stats, err
+		}
+	}
+	if nowMS-t.recon.lastDigestMS >= trackerDigestIntervalMS {
+		t.recon.lastDigestMS = nowMS
+		if err := t.StageTrackerDigest(ctx); err != nil {
+			return stats, err
+		}
+	}
+	return stats, nil
+}
+
+// StageTrackerDigest stages an OpTrackerDigest record that carries the digest
+// this replica stored when it applied its last OpTrackerDigest record.
+func (t *Table) StageTrackerDigest(ctx context.Context) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	t.runs.mu.RLock()
+	lsn, d := t.runs.digestLSN, t.runs.digestAt
+	t.runs.mu.RUnlock()
+	m := Mutation{
+		Op:         OpTrackerDigest,
+		EnqueueLSN: lsn,
+	}
+	binary.LittleEndian.PutUint64(m.GroupID[0:8], d[0])
+	binary.LittleEndian.PutUint64(m.GroupID[8:16], d[1])
+	return t.stageReconcileRecord(ctx, m)
+}
+
+// ReconcileRunTracker checks a bounded batch of tracked runs against the jobs
+// in the table and stages one OpReconcileRun record for each problem it
+// finds.  it reads cold storage outside cmu and locks cmu only for in-memory
+// checks.  it runs on the primary only.
+func (t *Table) ReconcileRunTracker(ctx context.Context, opts ReconcileOptions) (ReconcileStats, error) {
+	if t.closed.Load() {
+		return ReconcileStats{}, ErrClosed
+	}
+	t.recon.mu.Lock()
+	defer t.recon.mu.Unlock()
+	return t.reconcilePassLocked(ctx, opts)
+}
+
+func (t *Table) reconcilePassLocked(ctx context.Context, opts ReconcileOptions) (ReconcileStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opts = opts.withDefaults()
+	var stats ReconcileStats
+	if err := t.reconcileSuspects(ctx, opts, &stats); err != nil {
+		return stats, err
+	}
+	views, next := t.runs.reconcileBatch(t.recon.runCursor, opts.MaxRuns, opts.MaxItems)
+	t.recon.runCursor = next
+	for i := range views {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		if stats.TotalStaged() >= opts.MaxRepairs {
+			break
+		}
+		if err := t.reconcileOneRun(ctx, &views[i], &stats); err != nil {
+			return stats, err
+		}
+	}
+	if err := t.reconcileFinalizeScan(ctx, opts, &stats); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}
+
+func (t *Table) reconcileOneRun(ctx context.Context, v *reconcileRunView, stats *ReconcileStats) error {
+	stats.RunsChecked++
+	var suspects []RunTrackerSnapshotItem
+	for _, it := range v.Items {
+		stats.ItemsChecked++
+		live, err := t.jobLive(it.ItemIDHash)
+		if err != nil {
+			return err
+		}
+		if !live {
+			suspects = append(suspects, it)
+		}
+	}
+	if len(suspects) > 0 {
+		// group the keys by the stripe of their pointer.  a stripe lock keeps
+		// enqueue staging into that stripe out while the keys are checked
+		// again and the record is staged.
+		byStripe := make(map[*stripe][]ItemKey)
+		var order []*stripe
+		for _, it := range suspects {
+			var st *stripe
+			if ptr, ok := t.ptrReg.Lookup(it.PointerHash); ok {
+				st = t.stripeOf(ptr)
+			}
+			if _, seen := byStripe[st]; !seen {
+				order = append(order, st)
+			}
+			byStripe[st] = append(byStripe[st], it.ItemIDHash)
+		}
+		for _, st := range order {
+			keys := byStripe[st]
+			for len(keys) > 0 {
+				n := min(len(keys), maxReconcileKeys)
+				if err := t.reconcileDropMissing(ctx, v, st, keys[:n], stats); err != nil {
+					return err
+				}
+				keys = keys[n:]
+			}
+		}
+	}
+	if v.FinalizeOnEmpty {
+		if err := t.reconcileAddMissingRun(ctx, v, stats); err != nil {
+			return err
+		}
+	}
+	if !v.FinalizeOnEmpty || (!v.Finalizing && v.NormalJobs > uint32(len(suspects))) {
+		return nil
+	}
+	fLive, err := t.finalizeLive(v.GroupID)
+	if err != nil || fLive {
+		return err
+	}
+	cur, fLive, err := t.confirmFinalizeState(v.GroupID)
+	if err != nil || fLive {
+		return err
+	}
+	kind := uint8(0)
+	switch {
+	case cur.FinalizeOnEmpty && cur.NormalJobs == 0:
+		kind = ReconcileKindEnqueueFinalize
+	case cur.Finalizing && cur.NormalJobs > 0:
+		kind = ReconcileKindRearm
+	default:
+		return nil
+	}
+	t.recon.found[kind].Add(1)
+	stats.Staged[kind]++
+	return t.stageReconcileRecord(ctx, Mutation{
+		Op:            OpReconcileRun,
+		ReconcileKind: kind,
+		GroupID:       cur.GroupID,
+		Pointer:       FinalizePointer(cur.Scope),
+		NowMS:         t.stampedNowMS(),
+	})
+}
+
+// confirmFinalizeState reads the run state and the in-memory F under cmu, so
+// no apply is half done, and then reads cold storage under coldGateMu, so no
+// refill moves F out of cold storage between the two reads.
+func (t *Table) confirmFinalizeState(groupID [16]byte) (reconcileRunView, bool, error) {
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	t.cmu.Lock()
+	cur, tracked := t.runs.reconcileRunState(groupID)
+	inMem := t.finalizeInMemory(groupID)
+	t.cmu.Unlock()
+	if !tracked {
+		return reconcileRunView{}, true, nil
+	}
+	if inMem {
+		return cur, true, nil
+	}
+	_, _, ok, err := t.lookupLiveColdItemErr(FinalizeItemKey(groupID))
+	return cur, ok, err
+}
+
+// reconcileDropMissing checks keys again and stages one ReconcileKindDropMissing
+// record with the keys that are still counted and still missing.  the
+// in-memory check runs under cmu, the cold check under coldGateMu, and the
+// record is staged under the keys' stripe lock, which keeps out an enqueue of
+// the same keys into that stripe.  st is nil when the pointer is unknown.
+func (t *Table) reconcileDropMissing(ctx context.Context, v *reconcileRunView, st *stripe, keys []ItemKey, stats *ReconcileStats) error {
+	t.coldGateMu.Lock()
+	t.cmu.Lock()
+	if st != nil {
+		st.mu.Lock()
+	}
+	unlockStripe := func() {
+		if st != nil {
+			st.mu.Unlock()
+		}
+	}
+	confirmed := make([]ItemKey, 0, len(keys))
+	for _, k := range keys {
+		if !t.runs.countedUnder(v.GroupID, k) || t.jobInMemoryLive(k) {
+			continue
+		}
+		if st != nil {
+			if _, pending := st.pendingEnqueues[k]; pending {
+				continue
+			}
+		}
+		confirmed = append(confirmed, k)
+	}
+	t.cmu.Unlock()
+	missing := confirmed[:0]
+	for _, k := range confirmed {
+		_, _, ok, err := t.lookupLiveColdItemErr(k)
+		if err != nil {
+			unlockStripe()
+			t.coldGateMu.Unlock()
+			return err
+		}
+		if !ok {
+			missing = append(missing, k)
+		}
+	}
+	t.coldGateMu.Unlock()
+	if len(missing) == 0 {
+		unlockStripe()
+		return nil
+	}
+	rec, err := t.prepareOverlayRec([]Mutation{{
+		Op:            OpReconcileRun,
+		ReconcileKind: ReconcileKindDropMissing,
+		GroupID:       v.GroupID,
+		Pointer:       FinalizePointer(v.Scope),
+		NowMS:         t.stampedNowMS(),
+		Payload:       encodeReconcileKeys(missing),
+	}}, true)
+	if err != nil {
+		unlockStripe()
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	unlockStripe()
+	if err != nil {
+		return err
+	}
+	t.recon.found[ReconcileKindDropMissing].Add(1)
+	stats.Staged[ReconcileKindDropMissing]++
+	return t.finishReconcileRecord(ctx, s, rec)
+}
+
+// reconcileFinalizeScan scans the finalize pointers of a bounded number of
+// stripes.  it counts the queued finalize jobs for metrics and stages a
+// ReconcileKindRetrackFinalize record for each one whose run is not tracked.
+// a leased F is not scanned.  it is acked or returns to the hot window.
+func (t *Table) reconcileFinalizeScan(ctx context.Context, opts ReconcileOptions, stats *ReconcileStats) error {
+	type seenF struct {
+		groupID [16]byte
+		ptr     PointerKey
+	}
+	for i := 0; i < opts.StripesPerPass; i++ {
+		idx := t.recon.stripeCursor
+		t.recon.stripeCursor = (idx + 1) % StripeCount
+		if idx == 0 {
+			t.recon.scanCount = 0
+			t.recon.scanOldestMS = 0
+		}
+		st := &t.stripes[idx]
+		var ptrs []PointerKey
+		var found []seenF
+		note := func(groupID [16]byte, ptr PointerKey, atMS int64) {
+			t.recon.scanCount++
+			if t.recon.scanOldestMS == 0 || atMS < t.recon.scanOldestMS {
+				t.recon.scanOldestMS = atMS
+			}
+			found = append(found, seenF{
+				groupID: groupID,
+				ptr:     ptr,
+			})
+		}
+		st.mu.Lock()
+		for ptr, ps := range st.ptrs {
+			if !IsFinalizePointer(ptr) {
+				continue
+			}
+			ptrs = append(ptrs, ptr)
+			ps.hw.ForEach(func(e hotEntry) bool {
+				if e.Flags&ItemFlagFinalize != 0 {
+					note(e.GroupID, ptr, e.AtMS)
+				}
+				return true
+			})
+		}
+		st.mu.Unlock()
+		for _, ptr := range ptrs {
+			for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
+				if ent.Entry.Flags&ItemFlagFinalize != 0 {
+					note(ent.Entry.GroupID, ptr, ent.Entry.AtMS)
+				}
+			}
+		}
+		if idx == StripeCount-1 {
+			t.recon.queuedFinalize.Store(t.recon.scanCount)
+			t.recon.oldestQueuedFinalizeAtMS.Store(t.recon.scanOldestMS)
+			t.recon.scanDone.Store(true)
+		}
+		for _, f := range found {
+			if stats.TotalStaged() >= opts.MaxRepairs {
+				break
+			}
+			if t.runs.isTracked(f.groupID) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			t.cmu.Lock()
+			orphan := !t.runs.isTracked(f.groupID) && t.finalizeInMemory(f.groupID)
+			t.cmu.Unlock()
+			if !orphan {
+				continue
+			}
+			t.recon.found[ReconcileKindRetrackFinalize].Add(1)
+			stats.Staged[ReconcileKindRetrackFinalize]++
+			if err := t.stageReconcileRecord(ctx, Mutation{
+				Op:            OpReconcileRun,
+				ReconcileKind: ReconcileKindRetrackFinalize,
+				GroupID:       f.groupID,
+				Pointer:       f.ptr,
+				NowMS:         t.stampedNowMS(),
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (t *Table) stageReconcileRecord(ctx context.Context, m Mutation) error {
+	rec, err := t.prepareOverlayRec([]Mutation{m}, true)
+	if err != nil {
+		return err
+	}
+	s, err := t.stagePreparedLocked(rec)
+	if err != nil {
+		return err
+	}
+	return t.finishReconcileRecord(ctx, s, rec)
+}
+
+func (t *Table) finishReconcileRecord(ctx context.Context, s Staged, rec *overlayRec) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := t.log.Finish(ctx, s); err != nil {
+		t.releaseOverlayRec(rec)
+		return err
+	}
+	out := t.waitOverlayOutcome(s.LSN, rec)
+	t.releaseOverlayRec(rec)
+	if out != nil && out.err != nil {
+		return out.err
+	}
+	return nil
+}
+
+// --- undercount repair ---
+
+// ErrRunTrackerUndercount reports that the table has a live job of a
+// FinalizeOnEmpty run that the run tracker does not count.  the finalize job
+// that gets it must retry, because the run can still have running jobs.
+var ErrRunTrackerUndercount = errors.New("statestore/queue: run tracker does not count a live job")
+
+// noteUndercountSuspect queues groupID for the next reconcile pass.
+func (t *Table) noteUndercountSuspect(groupID, l4 [16]byte) {
+	t.recon.suspectMu.Lock()
+	defer t.recon.suspectMu.Unlock()
+	if t.recon.suspects == nil {
+		t.recon.suspects = make(map[[16]byte][16]byte)
+	}
+	if len(t.recon.suspects) < maxUndercountSuspects {
+		t.recon.suspects[groupID] = l4
+	}
+}
+
+// reconcileSuspects stages ReconcileKindAddMissing records for the runs that
+// InspectTrackedRun found undercounted.  a run that it does not reach stays
+// queued for the next pass.
+func (t *Table) reconcileSuspects(ctx context.Context, opts ReconcileOptions, stats *ReconcileStats) error {
+	t.recon.suspectMu.Lock()
+	groups := make([][16]byte, 0, min(len(t.recon.suspects), opts.MaxRuns))
+	for gid := range t.recon.suspects {
+		if len(groups) >= opts.MaxRuns {
+			break
+		}
+		groups = append(groups, gid)
+	}
+	t.recon.suspectMu.Unlock()
+	for _, gid := range groups {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if stats.TotalStaged() >= opts.MaxRepairs {
+			return nil
+		}
+		t.recon.suspectMu.Lock()
+		delete(t.recon.suspects, gid)
+		t.recon.suspectMu.Unlock()
+		v, ok := t.runs.reconcileRunState(gid)
+		if !ok || !v.FinalizeOnEmpty {
+			continue
+		}
+		if err := t.reconcileAddMissingRun(ctx, &v, stats); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// uncountedRunJobs returns the live non-F jobs of groupID under l4 that the
+// run tracker does not count under groupID.  it reads the hot window, L0,
+// InProg, the jobs moving to or from cold storage, and the run tracker under
+// cmu, so no apply is half done.  it reads the cold index after cmu is
+// unlocked.  coldGateMu is locked during all reads, so no spill or refill
+// moves a job between the tiers.  a cold index error is returned and is never
+// read as "no jobs".
+func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
+	fKey := FinalizeItemKey(groupID)
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+
+	t.cmu.Lock()
+	t.trackerMu.Lock()
+	refs := t.tracker.GetGroup(groupID)
+	var transit []inTransitColdItem
+	for _, it := range t.inTransitCold {
+		if it.Item.GroupID == groupID {
+			transit = append(transit, it)
+		}
+	}
+	t.trackerMu.Unlock()
+	seen := make(map[ItemKey]struct{}, len(refs)+len(transit))
+	var live []reconcileAdd
+	for _, ref := range refs {
+		seen[ref.ItemIDHash] = struct{}{}
+		if ref.ItemIDHash == fKey {
+			continue
+		}
+		ptr, ok := t.ptrReg.Lookup(ref.PointerHash)
+		if !ok || ptr.Scope.L4 != l4 || IsFinalizePointer(ptr) {
+			continue
+		}
+		if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(l4, ref.PointerHash, groupID, ref.ItemIDHash, ref.EnqueueLSN) {
+			continue
+		}
+		live = append(live, reconcileAdd{
+			Key:     ref.ItemIDHash,
+			PtrHash: ref.PointerHash,
+		})
+	}
+	for _, it := range transit {
+		key := it.Item.ItemIDHash
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if key == fKey || it.Pointer.Scope.L4 != l4 || IsFinalizePointer(it.Pointer) {
+			continue
+		}
+		ptrHash := it.Pointer.PointerHash()
+		if t.tombstones.IsColdItemDead(l4, ptrHash, groupID, key, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
+			continue
+		}
+		live = append(live, reconcileAdd{
+			Key:     key,
+			PtrHash: ptrHash,
+		})
+	}
+	missing := t.runs.notCountedUnder(groupID, live)
+	t.cmu.Unlock()
+
+	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
+		return missing, nil
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	ents, err := t.coldIdx.ItemsByGroup(groupID, maxValid, aborted)
+	if err != nil {
+		return nil, err
+	}
+	var cold []reconcileAdd
+	for _, ent := range ents {
+		if _, dup := seen[ent.ItemIDHash]; dup || ent.ItemIDHash == fKey {
+			continue
+		}
+		if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
+			continue
+		}
+		ptr, ok := t.ptrReg.Lookup(ent.PointerHash)
+		if !ok || ptr.Scope.L4 != l4 || IsFinalizePointer(ptr) {
+			continue
+		}
+		if t.tombstones.IsColdItemDead(l4, ent.PointerHash, groupID, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN) {
+			continue
+		}
+		seen[ent.ItemIDHash] = struct{}{}
+		cold = append(cold, reconcileAdd{
+			Key:     ent.ItemIDHash,
+			PtrHash: ent.PointerHash,
+		})
+	}
+	return append(missing, t.runs.notCountedUnder(groupID, cold)...), nil
+}
+
+// reconcileAddMissingRun stages ReconcileKindAddMissing records for the live
+// jobs of run v that the run tracker does not count.
+func (t *Table) reconcileAddMissingRun(ctx context.Context, v *reconcileRunView, stats *ReconcileStats) error {
+	missing, err := t.uncountedRunJobs(v.GroupID, v.Scope.L4)
+	if err != nil || len(missing) == 0 {
+		return err
+	}
+	byStripe := make(map[*stripe][]reconcileAdd)
+	var order []*stripe
+	for _, a := range missing {
+		var st *stripe
+		if ptr, ok := t.ptrReg.Lookup(a.PtrHash); ok {
+			st = t.stripeOf(ptr)
+		}
+		if _, seen := byStripe[st]; !seen {
+			order = append(order, st)
+		}
+		byStripe[st] = append(byStripe[st], a)
+	}
+	for _, st := range order {
+		adds := byStripe[st]
+		for len(adds) > 0 {
+			n := min(len(adds), maxReconcileAdds)
+			if err := t.reconcileAddMissing(ctx, v, st, adds[:n], stats); err != nil {
+				return err
+			}
+			adds = adds[n:]
+		}
+	}
+	return nil
+}
+
+// reconcileAddMissing checks adds again and stages one
+// ReconcileKindAddMissing record with the jobs that are still live and still
+// not counted.  it uses the locks of reconcileDropMissing.  it does not stage
+// a job that an overlay record not yet applied removes.
+func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st *stripe, adds []reconcileAdd, stats *ReconcileStats) error {
+	fKey := FinalizeItemKey(v.GroupID)
+	t.coldGateMu.Lock()
+	t.cmu.Lock()
+	if st != nil {
+		st.mu.Lock()
+	}
+	unlockStripe := func() {
+		if st != nil {
+			st.mu.Unlock()
+		}
+	}
+	cur, ok := t.runs.reconcileRunState(v.GroupID)
+	if !ok || !cur.FinalizeOnEmpty || cur.Scope.L4 != v.Scope.L4 {
+		t.cmu.Unlock()
+		t.coldGateMu.Unlock()
+		unlockStripe()
+		return nil
+	}
+	var confirmed, coldCheck []reconcileAdd
+	for _, a := range t.runs.notCountedUnder(v.GroupID, adds) {
+		if a.Key == fKey {
+			continue
+		}
+		if ptr, ok := t.ptrReg.Lookup(a.PtrHash); !ok || ptr.Scope.L4 != v.Scope.L4 || IsFinalizePointer(ptr) {
+			continue
+		}
+		if st != nil {
+			if _, pending := st.pendingEnqueues[a.Key]; pending {
+				continue
+			}
+		}
+		if t.jobInMemoryLive(a.Key) {
+			confirmed = append(confirmed, a)
+		} else {
+			coldCheck = append(coldCheck, a)
+		}
+	}
+	t.cmu.Unlock()
+	for _, a := range coldCheck {
+		ent, _, ok, err := t.lookupLiveColdItemErr(a.Key)
+		if err != nil {
+			t.coldGateMu.Unlock()
+			unlockStripe()
+			return err
+		}
+		if ok && ent.GroupID == v.GroupID {
+			confirmed = append(confirmed, a)
+		}
+	}
+	t.coldGateMu.Unlock()
+
+	// the stripe stays locked until the record is staged.  it is unlocked
+	// before the wait for apply, which locks cmu.
+	for attempt := 0; attempt < 2 && len(confirmed) > 0; attempt++ {
+		rec, err := t.prepareOverlayRec([]Mutation{{
+			Op:            OpReconcileRun,
+			ReconcileKind: ReconcileKindAddMissing,
+			GroupID:       v.GroupID,
+			Pointer:       FinalizePointer(cur.Scope),
+			NowMS:         t.stampedNowMS(),
+			Payload:       encodeReconcileAdds(confirmed),
+		}}, true)
+		if err != nil {
+			unlockStripe()
+			return err
+		}
+		s, staged, removed, err := t.stageAddMissingLocked(rec, v.GroupID, confirmed)
+		if err != nil {
+			unlockStripe()
+			return err
+		}
+		if staged {
+			unlockStripe()
+			t.recon.found[ReconcileKindAddMissing].Add(1)
+			stats.Staged[ReconcileKindAddMissing]++
+			return t.finishReconcileRecord(ctx, s, rec)
+		}
+		if removed == nil {
+			unlockStripe()
+			return nil
+		}
+		kept := confirmed[:0]
+		for _, a := range confirmed {
+			if _, gone := removed[a.Key]; !gone {
+				kept = append(kept, a)
+			}
+		}
+		confirmed = kept
+	}
+	unlockStripe()
+	return nil
+}
+
+// stageAddMissingLocked stages rec under qmu unless an overlay record that is
+// not applied yet removes one of the jobs in adds.  with qmu locked no other
+// record can be staged between the overlay check and rec.  when it does not
+// stage rec it releases rec and returns the keys that the overlay removes, or
+// nil when an overlay record cancels a whole group, pointer or time range
+// that can contain the jobs.
+func (t *Table) stageAddMissingLocked(rec *overlayRec, groupID [16]byte, adds []reconcileAdd) (Staged, bool, map[ItemKey]struct{}, error) {
+	keys := make(map[ItemKey]struct{}, len(adds))
+	ptrs := make(map[coldqueue.PointerHash]struct{}, len(adds))
+	for _, a := range adds {
+		keys[a.Key] = struct{}{}
+		ptrs[a.PtrHash] = struct{}{}
+	}
+	removed := make(map[ItemKey]struct{})
+	wide := false
+	var muts []Mutation
+	t.qmu.Lock()
+	for r := t.overlayHead; r != nil && !wide; r = r.next {
+		var err error
+		muts, err = DecodeMutations(muts[:0], r.payload)
+		if err != nil {
+			wide = true
+			break
+		}
+		for i := range muts {
+			m := &muts[i]
+			switch m.Op {
+			case OpEnqueue, OpClaim, OpExtendLease, OpReconcileRun, OpTrackerDigest:
+			case OpCancelGroup:
+				if m.GroupID == groupID {
+					wide = true
+				}
+			case OpCancelPointer:
+				if _, ok := ptrs[m.Pointer.PointerHash()]; ok {
+					wide = true
+				}
+			case OpBulkCancel:
+				wide = true
+			default:
+				if _, ok := keys[m.ItemIDHash]; ok {
+					removed[m.ItemIDHash] = struct{}{}
+				}
+			}
+		}
+	}
+	if wide || len(removed) > 0 {
+		t.qmu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		if wide {
+			return Staged{}, false, nil, nil
+		}
+		return Staged{}, false, removed, nil
+	}
+	s, err := t.log.Stage(rec.payload)
+	if err != nil {
+		t.qmu.Unlock()
+		rec.refs = 1
+		t.releaseOverlayRec(rec)
+		return Staged{}, false, nil, err
+	}
+	rec.lsn = s.LSN
+	t.enqueueOverlayLocked(rec)
+	t.qmu.Unlock()
+	return s, true, nil, nil
+}
+
+// --- full tracker-vs-table invariant ---
+
+// CheckRunTrackerAgainstTable compares the run tracker with the jobs in the
+// table and returns every disagreement it finds, up to 32.  it checks that
+// every counted job is live in memory or in cold storage, that a
+// FinalizeOnEmpty run counts every live job of its GroupID and L4, that a run
+// is Finalizing exactly when its F is live, that no F in the hot window, L0 or
+// InProg lacks a tracked run, and that ReservedFinalizeBytes is F's chunk
+// size times the FinalizeOnEmpty runs with no live F.  it reads cold storage
+// and takes no cmu, so a consistent result needs a table with no writes in
+// progress.
+func (t *Table) CheckRunTrackerAgainstTable(ctx context.Context) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var errs []error
+	add := func(err error) {
+		if len(errs) < 32 {
+			errs = append(errs, err)
+		}
+	}
+	snap := t.runs.Snapshot()
+	tracked := make(map[[16]byte]struct{}, len(snap))
+	var wantReserved int64
+	for i := range snap {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		e := &snap[i]
+		tracked[e.GroupID] = struct{}{}
+		counted := make(map[ItemKey]struct{}, len(e.Items))
+		for _, it := range e.Items {
+			counted[it.ItemIDHash] = struct{}{}
+			live, err := t.jobLive(it.ItemIDHash)
+			if err != nil {
+				return err
+			}
+			if !live {
+				add(fmt.Errorf("run %x counts job %x that is not in the table", e.GroupID, it.ItemIDHash))
+			}
+		}
+		if e.FinalizeOnEmpty {
+			liveJobs, err := t.liveRunJobs(e.GroupID, e.Scope.L4)
+			if err != nil {
+				return err
+			}
+			for k := range liveJobs {
+				if _, ok := counted[k]; !ok {
+					add(fmt.Errorf("run %x does not count its live job %x", e.GroupID, k))
+				}
+			}
+		}
+		fLive, err := t.finalizeLive(e.GroupID)
+		if err != nil {
+			return err
+		}
+		switch {
+		case e.Finalizing && !fLive:
+			add(fmt.Errorf("run %x is Finalizing with no live finalize job", e.GroupID))
+		case !e.Finalizing && fLive:
+			add(fmt.Errorf("run %x has a live finalize job and is not Finalizing", e.GroupID))
+		}
+		if e.FinalizeOnEmpty && !fLive {
+			wantReserved += finalizeArenaAllocBytes()
+		}
+		if e.FinalizeOnEmpty && !e.Finalizing && len(e.Items) == 0 {
+			add(fmt.Errorf("run %x has no jobs and no finalize job", e.GroupID))
+		}
+	}
+	for _, gid := range t.finalizeJobsInMemory() {
+		if _, ok := tracked[gid]; !ok {
+			add(fmt.Errorf("finalize job of run %x has no tracked run", gid))
+		}
+	}
+	if got := t.ReservedFinalizeBytes(); got != wantReserved {
+		add(fmt.Errorf("reservedFinalizeBytes=%d != %d", got, wantReserved))
+	}
+	return errors.Join(errs...)
+}
+
+// liveRunJobs returns the keys of the live non-F jobs of groupID under l4 in
+// memory and in cold storage.
+func (t *Table) liveRunJobs(groupID [16]byte, l4 [16]byte) (map[ItemKey]struct{}, error) {
+	out := make(map[ItemKey]struct{})
+	fKey := FinalizeItemKey(groupID)
+	t.trackerMu.Lock()
+	refs := t.tracker.GetGroup(groupID)
+	var transit []inTransitColdItem
+	for _, it := range t.inTransitCold {
+		if it.Item.GroupID == groupID {
+			transit = append(transit, it)
+		}
+	}
+	t.trackerMu.Unlock()
+	for _, ref := range refs {
+		if ref.ItemIDHash == fKey {
+			continue
+		}
+		ptr, ok := t.ptrReg.Lookup(ref.PointerHash)
+		if !ok || ptr.Scope.L4 != l4 || IsFinalizePointer(ptr) {
+			continue
+		}
+		if t.tombstones.HasAny() && t.tombstones.IsColdItemCanceled(l4, ref.PointerHash, groupID, ref.ItemIDHash, ref.EnqueueLSN) {
+			continue
+		}
+		out[ref.ItemIDHash] = struct{}{}
+	}
+	for _, it := range transit {
+		if it.Item.ItemIDHash == fKey || it.Pointer.Scope.L4 != l4 || IsFinalizePointer(it.Pointer) {
+			continue
+		}
+		if t.tombstones.IsColdItemDead(l4, it.Pointer.PointerHash(), groupID, it.Item.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
+			continue
+		}
+		out[it.Item.ItemIDHash] = struct{}{}
+	}
+	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
+		return out, nil
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	ents, err := t.coldIdx.ItemsByGroup(groupID, maxValid, aborted)
+	if err != nil {
+		return nil, err
+	}
+	for _, ent := range ents {
+		if ent.ItemIDHash == fKey {
+			continue
+		}
+		if _, ok := out[ent.ItemIDHash]; ok {
+			continue
+		}
+		live, err := t.jobLive(ent.ItemIDHash)
+		if err != nil {
+			return nil, err
+		}
+		if !live {
+			continue
+		}
+		ptr, ok := t.ptrReg.Lookup(ent.PointerHash)
+		if !ok || ptr.Scope.L4 != l4 || IsFinalizePointer(ptr) {
+			continue
+		}
+		out[ent.ItemIDHash] = struct{}{}
+	}
+	return out, nil
+}
+
+// finalizeJobsInMemory returns the GroupIDs of every F in the hot window, L0
+// and InProg.
+func (t *Table) finalizeJobsInMemory() [][16]byte {
+	var out [][16]byte
+	for i := range t.stripes {
+		st := &t.stripes[i]
+		var ptrs []PointerKey
+		st.mu.Lock()
+		for ptr, ps := range st.ptrs {
+			if !IsFinalizePointer(ptr) {
+				continue
+			}
+			ptrs = append(ptrs, ptr)
+			ps.hw.ForEach(func(e hotEntry) bool {
+				if e.Flags&ItemFlagFinalize != 0 {
+					out = append(out, e.GroupID)
+				}
+				return true
+			})
+		}
+		st.mu.Unlock()
+		for _, ptr := range ptrs {
+			for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
+				if ent.Entry.Flags&ItemFlagFinalize != 0 {
+					out = append(out, ent.Entry.GroupID)
+				}
+			}
+		}
+	}
+	for _, e := range t.inProg.Snapshot() {
+		if e.Flags&ItemFlagFinalize != 0 {
+			out = append(out, e.GroupID)
+		}
+	}
+	return out
+}
+
+// AddPhantomRunTrackerJobForTest counts key under the tracked run groupID with
+// no job in the table, which is the state a missed removal leaves.  it exists
+// so tests outside this package can check the reconcile pass.  it returns
+// false when groupID is not tracked or key is already counted.
+func (t *Table) AddPhantomRunTrackerJobForTest(groupID [16]byte, key ItemKey, ptrHash coldqueue.PointerHash) bool {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+	t.runs.mu.Lock()
+	defer t.runs.mu.Unlock()
+	rIdx, ok := t.runs.runIdx[groupID]
+	if !ok {
+		return false
+	}
+	if _, counted := t.runs.itemToIdx[key]; counted {
+		return false
+	}
+	return t.runs.addItemLocked(rIdx, key, ptrHash)
+}

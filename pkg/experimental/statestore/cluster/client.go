@@ -1,0 +1,1491 @@
+package cluster
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/oklog/ulid/v2"
+)
+
+const (
+	defaultClientMaxRetries         = 12
+	defaultClientRetryBackoff       = 20 * time.Millisecond
+	maxClientRetryBackoff           = 250 * time.Millisecond
+	defaultIdempotentAttemptTimeout = 5 * time.Second
+	defaultRefreshCandidateTimeout  = 2 * time.Second
+)
+
+var (
+	_ statestore.Store = (*Client)(nil)
+
+	clientOwnerFallbackSeq atomic.Uint64
+
+	// ErrNoIdemShards is returned when an operation requires a global
+	// idempotency key (explicit GlobalKey on CreateRecord/Migrate or LookupKey)
+	// against a cluster table with zero ShardKindIdem shards configured.
+	ErrNoIdemShards = errors.New("cluster: global idempotency key requires at least one IdemShard")
+)
+
+// ClientConfig configures a State Store cluster Client.
+type ClientConfig struct {
+	Transport    RPCTransport
+	Coordinator  Coordinator
+	Seeds        []string
+	Clock        sys.Clock
+	MaxRetries   int
+	RetryBackoff time.Duration
+}
+
+func (c ClientConfig) withDefaults() ClientConfig {
+	if c.Clock == nil {
+		c.Clock = sys.NewRealClock()
+	}
+	if c.MaxRetries <= 0 {
+		c.MaxRetries = defaultClientMaxRetries
+	}
+	if c.RetryBackoff <= 0 {
+		c.RetryBackoff = defaultClientRetryBackoff
+	}
+	return c
+}
+
+// Client is a sharded State Store cluster client. It caches the immutable
+// routing Table, automatically retries on primary changes and shard routing
+// mismatches, routes large payloads over the bulk transport lane, executes
+// 2-step global TTL key claims with phantom-key recovery, and exposes composite
+// LoadExecutionState and live Admin RPCs.
+type Client struct {
+	transport    RPCTransport
+	coord        Coordinator
+	seeds        []string
+	clock        sys.Clock
+	maxRetries   int
+	retryBackoff time.Duration
+
+	table atomic.Pointer[Table]
+
+	leaderMu   sync.RWMutex
+	leaderAddr string
+
+	claimWorkSeq   atomic.Uint64
+	controlVersion atomic.Uint64
+	defaultOwnerID [16]byte
+}
+
+// NewClient constructs a cluster Client backed by cfg.Transport and either
+// cfg.Coordinator or cfg.Seeds.
+func NewClient(cfg ClientConfig) (*Client, error) {
+	if cfg.Transport == nil {
+		return nil, errors.New("cluster: ClientConfig.Transport is required")
+	}
+	if cfg.Coordinator == nil && len(cfg.Seeds) == 0 {
+		return nil, errors.New("cluster: ClientConfig requires Coordinator or Seeds")
+	}
+	cfg = cfg.withDefaults()
+
+	var defaultOwnerID [16]byte
+	if _, err := rand.Read(defaultOwnerID[:]); err != nil || defaultOwnerID == ([16]byte{}) {
+		binary.LittleEndian.PutUint64(defaultOwnerID[0:8], uint64(cfg.Clock.NowMS()))
+		binary.LittleEndian.PutUint64(defaultOwnerID[8:16], clientOwnerFallbackSeq.Add(1))
+	}
+
+	c := &Client{
+		transport:      cfg.Transport,
+		coord:          cfg.Coordinator,
+		seeds:          slices.Clone(cfg.Seeds),
+		clock:          cfg.Clock,
+		maxRetries:     cfg.MaxRetries,
+		retryBackoff:   cfg.RetryBackoff,
+		defaultOwnerID: defaultOwnerID,
+	}
+
+	if cfg.Coordinator != nil {
+		if tbl := cfg.Coordinator.Table(); tbl != nil && tbl.Version > 0 {
+			c.table.Store(tbl)
+		}
+		if addr := cfg.Coordinator.LeaderAddr(); addr != "" {
+			c.leaderAddr = addr
+		}
+	}
+	return c, nil
+}
+
+// Table returns the currently cached immutable routing table, or nil if no
+// table has been fetched yet.
+func (c *Client) Table() *Table {
+	return c.table.Load()
+}
+
+// RefreshTable fetches the latest routing table from Coordinator or seed nodes
+// and updates the client's atomic table cache.
+func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
+	if c.coord != nil {
+		var (
+			tbl        *Table
+			refreshErr error
+		)
+		if refresher, ok := c.coord.(interface {
+			RefreshTable(context.Context) (*Table, error)
+		}); ok {
+			tbl, refreshErr = refresher.RefreshTable(ctx)
+		}
+		if addr := c.coord.LeaderAddr(); addr != "" {
+			c.setLeaderAddr(addr)
+		}
+		if refreshErr == nil && tbl != nil {
+			c.storeTableIfNewer(tbl)
+			return c.table.Load(), nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cached := c.coord.Table(); cached != nil && (refreshErr == nil || cached.Version > 0 || len(cached.Shards) > 0) {
+			c.storeTableIfNewer(cached)
+			return c.table.Load(), nil
+		}
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		return nil, errors.New("cluster: coordinator returned nil table")
+	}
+
+	var curVer uint64
+	if cur := c.table.Load(); cur != nil {
+		curVer = cur.Version
+	}
+	reqBytes := EncodeGetTableReq(GetTableReq{KnownVersion: curVer})
+
+	candidates := c.candidateAddrs()
+	var (
+		lastErr  error
+		emptyTbl *Table
+	)
+	for _, addr := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		candCtx, candCancel := context.WithTimeout(ctx, defaultRefreshCandidateTimeout)
+		respID, respBytes, err := c.transport.Call(candCtx, addr, MsgGetTableReq, reqBytes)
+		candCancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if respID != MsgGetTableResp {
+			lastErr = fmt.Errorf("%w: unexpected get-table response id %d", ErrInvalidMessage, respID)
+			continue
+		}
+		tbl, leaderAddr, err := DecodeGetTableResp(respBytes)
+		if leaderAddr != "" {
+			c.setLeaderAddr(leaderAddr)
+		}
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if tbl != nil {
+			if tbl.Version == 0 && len(tbl.Shards) == 0 {
+				if emptyTbl == nil {
+					emptyTbl = tbl
+				}
+				continue
+			}
+			c.storeTableIfNewer(tbl)
+			return c.table.Load(), nil
+		}
+	}
+	if emptyTbl != nil {
+		c.storeTableIfNewer(emptyTbl)
+		return c.table.Load(), nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("cluster: unable to fetch routing table from any seed")
+}
+
+func (c *Client) ensureTable(ctx context.Context) (*Table, error) {
+	if tbl := c.table.Load(); tbl != nil && len(tbl.Shards) > 0 {
+		return tbl, nil
+	}
+	tbl, err := c.RefreshTable(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tbl == nil || len(tbl.Shards) == 0 {
+		return nil, errors.New("cluster: routing table has no shards")
+	}
+	return tbl, nil
+}
+
+func (c *Client) storeTableIfNewer(tbl *Table) {
+	if tbl == nil {
+		return
+	}
+	for {
+		cur := c.table.Load()
+		if cur != nil && tbl.Version < cur.Version {
+			return
+		}
+		if c.table.CompareAndSwap(cur, tbl) {
+			return
+		}
+	}
+}
+
+func (c *Client) setLeaderAddr(addr string) {
+	if addr == "" {
+		return
+	}
+	c.leaderMu.Lock()
+	c.leaderAddr = addr
+	c.leaderMu.Unlock()
+}
+
+func (c *Client) getLeaderAddr() string {
+	c.leaderMu.RLock()
+	addr := c.leaderAddr
+	c.leaderMu.RUnlock()
+	return addr
+}
+
+func (c *Client) candidateAddrs() []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(c.seeds)+4)
+	add := func(addr string) {
+		if addr != "" && !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+	if c.coord != nil {
+		add(c.coord.LeaderAddr())
+	}
+	add(c.getLeaderAddr())
+	for _, s := range c.seeds {
+		add(s)
+	}
+	if tbl := c.table.Load(); tbl != nil {
+		for _, n := range tbl.LiveNodes() {
+			add(n.Addr)
+		}
+	}
+	return out
+}
+
+func (c *Client) resolveNodeAddr(tbl *Table, nodeID string) string {
+	if tbl != nil {
+		if n, ok := tbl.Node(nodeID); ok && n.Addr != "" {
+			return n.Addr
+		}
+	}
+	return nodeID
+}
+
+func (c *Client) callNode(
+	ctx context.Context,
+	addr string,
+	msgID uint8,
+	payload []byte,
+	forceBulk bool,
+	idempotent bool,
+) (uint8, []byte, error) {
+	if forceBulk || len(payload) > MaxSmallFrameBytes {
+		return c.transport.CallBulk(ctx, addr, msgID, payload)
+	}
+	respID, respBytes, err := c.transport.Call(ctx, addr, msgID, payload)
+	if err != nil && errors.Is(err, tcp.ErrFrameTooLarge) && (idempotent || (msgID == MsgCreateRun && len(payload) <= MaxSmallFrameBytes)) {
+		// Retry once on the bulk lane when a control-lane response exceeds
+		// MaxSmallFrameBytes (for example oversized metadata or an existing
+		// run returned on a Create collision).
+		recordClientRetry(ctx, msgID, "bulk_fallback")
+		return c.transport.CallBulk(ctx, addr, msgID, payload)
+	}
+	return respID, respBytes, err
+}
+
+func isFatalTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, tcp.ErrOverloaded) {
+		return false
+	}
+	if errors.Is(err, tcp.ErrAuthFailed) || errors.Is(err, tcp.ErrClosed) || errors.Is(err, tcp.ErrFrameTooLarge) {
+		return true
+	}
+	var rem *tcp.RemoteError
+	return errors.As(err, &rem)
+}
+
+// isPreSendDialError reports whether err is a local address/dial failure that
+// occurred before establishing a connection or transmitting any request bytes.
+func isPreSendDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func isRetryableClientError(err error) (retryable bool, hintAddr string, immediate bool) {
+	if err == nil {
+		return false, "", false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, "", false
+	}
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
+		return true, "", false
+	}
+	var npe *NotPrimaryError
+	if errors.As(err, &npe) {
+		return true, npe.PrimaryAddr, npe.PrimaryAddr != ""
+	}
+	var wse *WrongShardError
+	if errors.As(err, &wse) {
+		return true, "", true
+	}
+	if errors.Is(err, engine.ErrFenced) ||
+		errors.Is(err, engine.ErrEngineClosed) ||
+		errors.Is(err, stqueue.ErrFenced) ||
+		errors.Is(err, stqueue.ErrClosed) ||
+		errors.Is(err, ErrNotPrimary) ||
+		errors.Is(err, ErrWrongShard) ||
+		errors.Is(err, ErrReplicaClosed) {
+		return true, "", false
+	}
+	if errors.Is(err, ErrPeerUnavailable) {
+		return true, "", false
+	}
+	return false, "", false
+}
+
+// routeAndCall executes an idempotent shard-routed RPC with automatic table
+// refresh and retry on primary transitions, wrong-shard responses, and
+// transient transport failures. Domain errors are returned immediately without
+// retrying.
+func (c *Client) routeAndCall(
+	ctx context.Context,
+	route func(tbl *Table) (ShardRow, bool),
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) ([]byte, error) {
+	return c.routeAndCallWithPolicy(ctx, route, msgID, buildPayload, forceBulk, true, decodeErr)
+}
+
+func (c *Client) routeAndCallWithPolicy(
+	ctx context.Context,
+	route func(tbl *Table) (ShardRow, bool),
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) ([]byte, error) {
+	return c.routeAndCallWithAttemptTimeout(ctx, route, msgID, buildPayload, forceBulk, idempotent, nil, decodeErr)
+}
+
+func (c *Client) routeAndCallWithAttemptTimeout(
+	ctx context.Context,
+	route func(tbl *Table) (ShardRow, bool),
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	attemptTimeoutFn func() time.Duration,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) ([]byte, error) {
+	backoff := c.retryBackoff
+	var (
+		hintAddr string
+		lastAddr string
+		lastErr  error
+	)
+
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		tbl, err := c.ensureTable(ctx)
+		if err != nil {
+			lastErr = err
+			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "transport")
+				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+					return nil, sleepErr
+				}
+				backoff = min(backoff*2, maxClientRetryBackoff)
+			}
+			continue
+		}
+
+		shard, ok := route(tbl)
+		if !ok {
+			tbl, err = c.RefreshTable(ctx)
+			if err != nil {
+				lastErr = err
+				if attempt < c.maxRetries {
+					recordClientRetry(ctx, msgID, "transport")
+					if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+						return nil, sleepErr
+					}
+					backoff = min(backoff*2, maxClientRetryBackoff)
+				}
+				continue
+			}
+			shard, ok = route(tbl)
+			if !ok {
+				return nil, ErrWrongShard
+			}
+		}
+
+		targetAddr := ""
+		if shard.Primary != "" {
+			targetAddr = c.resolveNodeAddr(tbl, shard.Primary)
+		}
+		if hintAddr != "" && hintAddr != lastAddr && (targetAddr == "" || targetAddr == lastAddr) {
+			targetAddr = hintAddr
+		}
+		hintAddr = ""
+		if targetAddr == "" {
+			lastErr = &NotPrimaryError{ShardID: shard.ShardID, TableVersion: tbl.Version, Reason: "no primary assigned"}
+			_, _ = c.RefreshTable(ctx)
+			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "not_primary")
+				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+					return nil, sleepErr
+				}
+				backoff = min(backoff*2, maxClientRetryBackoff)
+			}
+			continue
+		}
+
+		hdr := ClientHeader{
+			ShardID:      shard.ShardID,
+			Epoch:        shard.Epoch,
+			TableVersion: tbl.Version,
+		}
+		bp := acquireBinBuf(256)
+		payload, err := buildPayload((*bp)[:0], hdr)
+		if err != nil {
+			releaseBinBuf(bp)
+			return nil, err
+		}
+
+		lastAddr = targetAddr
+		callBulk := forceBulk
+		if !callBulk && msgID == MsgCreateRun && len(payload) > MaxSmallFrameBytes/2 {
+			// CreateRunResp echoes the created state with initialized metadata
+			// and stack entries; route requests above half MaxSmallFrameBytes
+			// over the bulk lane so the response never overflows the control
+			// lane post-commit.
+			callBulk = true
+		}
+
+		callCtx := ctx
+		var cancelAttempt context.CancelFunc
+		var perAttemptTimeout time.Duration
+		if attemptTimeoutFn != nil {
+			perAttemptTimeout = attemptTimeoutFn()
+		} else if idempotent && msgID != MsgQueueClaimWork && c.maxRetries > 1 {
+			perAttemptTimeout = defaultIdempotentAttemptTimeout
+		}
+		if perAttemptTimeout > 0 {
+			callCtx, cancelAttempt = context.WithTimeout(ctx, perAttemptTimeout)
+		}
+		respID, respBytes, rpcErr := c.callNode(callCtx, targetAddr, msgID, payload, callBulk, idempotent)
+		var attemptCause error
+		if cancelAttempt != nil {
+			if callCtx.Err() != nil && ctx.Err() == nil {
+				attemptCause = callCtx.Err()
+			}
+			cancelAttempt()
+		}
+		*bp = payload[:0]
+		releaseBinBuf(bp)
+		if rpcErr != nil {
+			if ctx.Err() != nil {
+				if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
+					causeErr := rpcErr
+					if !errors.Is(causeErr, ctx.Err()) {
+						causeErr = fmt.Errorf("%w: %w", ctx.Err(), rpcErr)
+					}
+					if !errors.Is(causeErr, engine.ErrMutationOutcomeUnknown) {
+						return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, causeErr)
+					}
+					return nil, causeErr
+				}
+				return nil, ctx.Err()
+			}
+			// Non-idempotent mutations (e.g. Create, IncrementMetadataSize,
+			// ClaimFinalization, Inbox writes, QueueEnqueue, etc.) may only
+			// retry on errors guaranteed to occur before handler execution
+			// (pre-send dial failures or server-side overload rejection); never
+			// retry on ambiguous post-send transport errors (including
+			// tcp.ErrClosed, tcp.ErrFrameTooLarge on response, or RemoteError)
+			// where the server may have already committed the mutation.
+			if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
+				if !errors.Is(rpcErr, engine.ErrMutationOutcomeUnknown) {
+					return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, rpcErr)
+				}
+				return nil, rpcErr
+			}
+			if isFatalTransportError(rpcErr) {
+				return nil, rpcErr
+			}
+			if attemptCause != nil && errors.Is(attemptCause, context.DeadlineExceeded) {
+				rpcErr = attemptCause
+			}
+			lastErr = rpcErr
+			if !errors.Is(rpcErr, tcp.ErrOverloaded) {
+				_, _ = c.RefreshTable(ctx)
+			}
+			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "transport")
+				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+					return nil, sleepErr
+				}
+				backoff = min(backoff*2, maxClientRetryBackoff)
+			}
+			continue
+		}
+		if respID != msgID {
+			return nil, fmt.Errorf("%w: unexpected client response msgID %d (want %d)", ErrInvalidMessage, respID, msgID)
+		}
+
+		wireErr, decErr := decodeErr(respBytes)
+		if decErr != nil {
+			return nil, decErr
+		}
+		if wireErr == nil {
+			return respBytes, nil
+		}
+
+		retryable, hint, immediate := isRetryableClientError(wireErr)
+		if !idempotent && (errors.Is(wireErr, engine.ErrMutationOutcomeUnknown) || errors.Is(wireErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(wireErr, ErrPeerUnavailable)) {
+			retryable = false
+		}
+		if !retryable {
+			return respBytes, nil
+		}
+
+		lastErr = wireErr
+		hintAddr = hint
+		_, _ = c.RefreshTable(ctx)
+
+		if attempt < c.maxRetries {
+			reason := "transport"
+			switch {
+			case errors.Is(wireErr, ErrWrongShard):
+				reason = "wrong_shard"
+			case errors.Is(wireErr, ErrNotPrimary),
+				errors.Is(wireErr, engine.ErrFenced),
+				errors.Is(wireErr, engine.ErrEngineClosed),
+				errors.Is(wireErr, ErrReplicaClosed):
+				reason = "not_primary"
+			}
+			recordClientRetry(ctx, msgID, reason)
+			// Immediately follow a fresh routing hint to a different node without
+			// sleeping so planned leadership transfers complete with sub-ms retry.
+			if immediate && hintAddr != "" && hintAddr != lastAddr {
+				continue
+			}
+			if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+				return nil, sleepErr
+			}
+			backoff = min(backoff*2, maxClientRetryBackoff)
+		}
+	}
+
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrNotPrimary
+}
+
+func (c *Client) routeRunFunc(runID ulid.ULID) func(*Table) (ShardRow, bool) {
+	return func(tbl *Table) (ShardRow, bool) {
+		sr, _, ok := tbl.RouteRun(runID)
+		return sr, ok
+	}
+}
+
+func (c *Client) routeIdemFunc(accountID, idemKey string) func(*Table) (ShardRow, bool) {
+	return func(tbl *Table) (ShardRow, bool) {
+		return tbl.RouteIdem(accountID, idemKey)
+	}
+}
+
+// Close satisfies statestore.Store. The Client does not own its underlying
+// Transport or Coordinator, so Close is a no-op.
+func (c *Client) Close() error {
+	return nil
+}
+
+// --- Record operations ---
+
+// CreateRecord creates a new record (ReplaceIfExists == false) or atomically
+// replaces an existing record snapshot (ReplaceIfExists == true).
+//
+// When ReplaceIfExists is false and req.Keys.GlobalKey is non-nil on a cluster
+// with IdemShards[], CreateRecord runs the 2-step global TTL key claim with
+// phantom-key recovery before routing to the owning record shard. When
+// ReplaceIfExists is true, CreateRecord claims the global key for req.ID,
+// returns ErrTombstoned when the key belongs to a deleted run, and installs
+// the full record snapshot over the bulk lane.
+func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordReq) (statestore.RecordSections, error) {
+	if req.ID == (ulid.ULID{}) {
+		req.ID = req.Meta.ID
+	}
+	req.Meta.ID = req.ID
+
+	tbl, err := c.ensureTable(ctx)
+	if err != nil {
+		return statestore.RecordSections{}, err
+	}
+
+	hasGlobalKey := req.Keys.GlobalKey != nil && req.Keys.GlobalKey.Key != ""
+	if hasGlobalKey && len(tbl.IdemShardIDs) == 0 {
+		return statestore.RecordSections{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
+	}
+
+	if req.ReplaceIfExists {
+		if hasGlobalKey {
+			ns := req.Keys.GlobalKey.Namespace
+			gk := req.Keys.GlobalKey.Key
+			var claimResp IdemClaimResp
+			_, err := c.routeAndCall(
+				ctx,
+				c.routeIdemFunc(ns, gk),
+				MsgIdemClaim,
+				func(_ []byte, hdr ClientHeader) ([]byte, error) {
+					return EncodeIdemClaimReq(IdemClaimReq{
+						Header:    hdr,
+						AccountID: ns,
+						IdemKey:   gk,
+						RunID:     req.ID,
+					}), nil
+				},
+				false,
+				func(b []byte) (error, error) {
+					var decErr error
+					claimResp, decErr = DecodeIdemClaimResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(claimResp.Err), nil
+				},
+			)
+			if err != nil {
+				return statestore.RecordSections{}, err
+			}
+			if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
+				return statestore.RecordSections{}, claimErr
+			}
+			// a Migrate onto a tombstoned key brings a deleted run back.  a key
+			// that another live run owns stays with that run, and deleting the
+			// migrated run does not tombstone it.
+			if claimResp.Status == IdemClaimTombstone {
+				return statestore.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
+			}
+		}
+
+		var outErr error
+		_, err := c.routeAndCall(
+			ctx,
+			c.routeRunFunc(req.ID),
+			MsgMigrateRun,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendCreateRunReq(dst, CreateRunReq{
+					Header: hdr,
+					Req:    req,
+				}), nil
+			},
+			true,
+			func(b []byte) (error, error) {
+				outErr = DecodeErrorResp(b)
+				return outErr, nil
+			},
+		)
+		if err != nil {
+			return statestore.RecordSections{}, err
+		}
+		return statestore.RecordSections{}, outErr
+	}
+
+	forceBulk := false
+	if hasGlobalKey {
+		ns := req.Keys.GlobalKey.Namespace
+		gk := req.Keys.GlobalKey.Key
+		var claimResp IdemClaimResp
+		_, err := c.routeAndCall(
+			ctx,
+			c.routeIdemFunc(ns, gk),
+			MsgIdemClaim,
+			func(_ []byte, hdr ClientHeader) ([]byte, error) {
+				return EncodeIdemClaimReq(IdemClaimReq{
+					Header:    hdr,
+					AccountID: ns,
+					IdemKey:   gk,
+					RunID:     req.ID,
+				}), nil
+			},
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				claimResp, decErr = DecodeIdemClaimResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(claimResp.Err), nil
+			},
+		)
+		if err != nil {
+			return statestore.RecordSections{}, err
+		}
+		if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
+			return statestore.RecordSections{}, claimErr
+		}
+
+		switch claimResp.Status {
+		case IdemClaimTombstone:
+			return statestore.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
+		case IdemClaimExists:
+			// Switch target ID to the previously claimed ID and proceed to
+			// RunShard CreateRecord so phantom claims are recovered and
+			// live/deleted records return their authoritative ErrAlreadyExists
+			// or ErrTombstoned response. Use the bulk lane because the
+			// existing record's metadata may exceed MaxSmallFrameBytes.
+			req.ID = claimResp.RunID
+			req.Meta.ID = claimResp.RunID
+			forceBulk = true
+		case IdemClaimCreated:
+			// Claim acquired for req.ID; proceed to RunShard CreateRecord.
+		}
+	}
+
+	var resp CreateRunResp
+	_, err = c.routeAndCallWithPolicy(
+		ctx,
+		c.routeRunFunc(req.ID),
+		MsgCreateRun,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendCreateRunReq(dst, CreateRunReq{
+				Header: hdr,
+				Req:    req,
+			}), nil
+		},
+		forceBulk,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeCreateRunResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return statestore.RecordSections{}, err
+	}
+	return resp.Sections, DecodeWireError(resp.Err)
+}
+
+// RecordExists checks whether a live record exists for id.
+func (c *Client) RecordExists(ctx context.Context, id ulid.ULID) (bool, error) {
+	var (
+		out    bool
+		outErr error
+	)
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(id),
+		MsgExists,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendRunIDReq(dst, RunIDReq{Header: hdr, ID: id}), nil
+		},
+		false,
+		func(b []byte) (error, error) {
+			out, outErr = DecodeBoolResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return false, err
+	}
+	return out, outErr
+}
+
+// LoadSections fetches the sections selected by mask alongside the shard's
+// observed RunLSN in a single round trip.
+func (c *Client) LoadSections(ctx context.Context, id ulid.ULID, mask statestore.SectionMask) (statestore.RecordSections, error) {
+	forceBulk := mask&(statestore.SectionEvents|statestore.SectionItems|statestore.SectionItemInputs|statestore.SectionSubRecords|statestore.SectionSubRecordsMeta) != 0
+	var (
+		out    statestore.RecordSections
+		outErr error
+	)
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(id),
+		MsgLoadExecutionState,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendLoadSectionsReq(dst, LoadSectionsReq{
+				Header: hdr,
+				ID:     id,
+				Mask:   mask,
+			}), nil
+		},
+		forceBulk,
+		func(b []byte) (error, error) {
+			out, outErr = DecodeLoadSectionsResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return statestore.RecordSections{}, err
+	}
+	return out, outErr
+}
+
+// LoadItemsByID loads the requested subset of items for id.
+func (c *Client) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []string) (map[string][]byte, error) {
+	var (
+		out    map[string][]byte
+		outErr error
+	)
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(id),
+		MsgLoadStepsWithIDs,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			return EncodeLoadStepsWithIDsReq(LoadStepsWithIDsReq{
+				Header:  hdr,
+				ID:      id,
+				ItemIDs: itemIDs,
+			}), nil
+		},
+		true,
+		func(b []byte) (error, error) {
+			out, outErr = DecodeByteMapResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return out, outErr
+}
+
+// AppendItem persists an item for req.ID. Payloads exceeding MaxSmallFrameBytes
+// automatically travel over CallBulk.
+func (c *Client) AppendItem(ctx context.Context, req statestore.AppendItemReq) (statestore.AppendItemResult, error) {
+	forceBulk := len(req.Data) > MaxSmallFrameBytes
+	var (
+		out    bool
+		outErr error
+	)
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(req.ID),
+		MsgSaveStep,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendSaveStepReq(dst, SaveStepReq{
+				Header: hdr,
+				Req:    req,
+			}), nil
+		},
+		forceBulk,
+		func(b []byte) (error, error) {
+			out, outErr = DecodeBoolResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return statestore.AppendItemResult{}, err
+	}
+	return statestore.AppendItemResult{HasPending: out}, outErr
+}
+
+// SetPending replaces the pending item IDs for id.
+func (c *Client) SetPending(ctx context.Context, id ulid.ULID, pending []string) error {
+	var outErr error
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(id),
+		MsgSavePending,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			return EncodeSavePendingReq(SavePendingReq{
+				Header:  hdr,
+				ID:      id,
+				Pending: pending,
+			}), nil
+		},
+		false,
+		func(b []byte) (error, error) {
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return outErr
+}
+
+// UpdateRecordMeta applies a MetaPatch to id.
+func (c *Client) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch statestore.MetaPatch) error {
+	forceBulk := len(patch.Body) > MaxSmallFrameBytes
+	var outErr error
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(id),
+		MsgUpdateMetadata,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			return EncodeUpdateMetadataReq(UpdateMetadataReq{
+				Header: hdr,
+				ID:     id,
+				Patch:  patch,
+			}), nil
+		},
+		forceBulk,
+		func(b []byte) (error, error) {
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return outErr
+}
+
+// IncrementMetaSize atomically increments the cumulative metadata size counter
+// for id.
+func (c *Client) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int64) error {
+	var outErr error
+	_, err := c.routeAndCallWithPolicy(
+		ctx,
+		c.routeRunFunc(id),
+		MsgIncrementMetadataSize,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			return EncodeIncrementMetadataSizeReq(IncrementMetadataSizeReq{
+				Header: hdr,
+				ID:     id,
+				Delta:  delta,
+			}), nil
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return outErr
+}
+
+// DeleteRecord removes record state for req.ID and triggers asynchronous global
+// key tombstone propagation when req.SkipOutbox is false.
+func (c *Client) DeleteRecord(ctx context.Context, req statestore.DeleteRecordReq) error {
+	var outErr error
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(req.ID),
+		MsgDeleteRun,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendDeleteRunReq(dst, DeleteRunReq{
+				Header: hdr,
+				Req:    req,
+			}), nil
+		},
+		false,
+		func(b []byte) (error, error) {
+			outErr = DecodeErrorResp(b)
+			return outErr, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return outErr
+}
+
+// LookupKey queries the authoritative IdemShard (when configured) for ref to
+// return any active TTL key entry or tombstone.
+func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, _ *statestore.LocalKeyFallback) (statestore.TTLKeyResult, error) {
+	if ref.Key == "" {
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+	}
+	tbl, err := c.ensureTable(ctx)
+	if err != nil {
+		return statestore.TTLKeyResult{}, err
+	}
+	if len(tbl.IdemShardIDs) == 0 {
+		return statestore.TTLKeyResult{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
+	}
+
+	var resp IdemClaimResp
+	_, err = c.routeAndCall(
+		ctx,
+		c.routeIdemFunc(ref.Namespace, ref.Key),
+		MsgIdemLookup,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			return EncodeIdemLookupReq(IdemLookupReq{
+				Header:    hdr,
+				Namespace: ref.Namespace,
+				Key:       ref.Key,
+			}), nil
+		},
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeIdemClaimResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return statestore.TTLKeyResult{}, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return statestore.TTLKeyResult{}, wErr
+	}
+	switch resp.Status {
+	case IdemClaimExists:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyExists, Value: resp.RunID}, nil
+	case IdemClaimTombstone:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyTombstone, Value: resp.RunID}, nil
+	default:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+	}
+}
+
+// --- SubRecord operations ---
+
+func (c *Client) callSubRecordOp(ctx context.Context, req SubRecordOpReq, forceBulk bool) (SubRecordOpResp, error) {
+	var resp SubRecordOpResp
+	_, err := c.routeAndCall(
+		ctx,
+		c.routeRunFunc(req.ID),
+		MsgDeferOp,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			r := req
+			r.Header = hdr
+			return EncodeSubRecordOpReq(r), nil
+		},
+		forceBulk,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeSubRecordOpResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return SubRecordOpResp{}, err
+	}
+	return resp, nil
+}
+
+// PutSubRecord persists a sub-record on the owning record shard under explicit caps.
+func (c *Client) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.PutSubRecordReq) error {
+	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
+		SubOp: SubRecordOpPut,
+		ID:    id,
+		Put:   req,
+	}, len(req.Record.Payload)+len(req.Record.Meta) > MaxSmallFrameBytes)
+	if err != nil {
+		return err
+	}
+	return DecodeWireError(resp.Err)
+}
+
+// SetSubRecordStatus updates a sub-record's status byte atomically, optionally
+// freeing its payload blob chain when dropPayload is true.
+func (c *Client) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key string, status uint8, dropPayload bool) error {
+	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
+		SubOp:       SubRecordOpSetStatus,
+		ID:          id,
+		Key:         key,
+		Status:      status,
+		DropPayload: dropPayload,
+	}, false)
+	if err != nil {
+		return err
+	}
+	return DecodeWireError(resp.Err)
+}
+
+// --- Mailbox operations ---
+
+func (c *Client) callMailboxOp(ctx context.Context, req MailboxOpReq, forceBulk bool, idempotent bool) (MailboxOpResp, error) {
+	var resp MailboxOpResp
+	_, err := c.routeAndCallWithPolicy(
+		ctx,
+		c.routeRunFunc(req.ID),
+		MsgInboxOp,
+		func(_ []byte, hdr ClientHeader) ([]byte, error) {
+			r := req
+			r.Header = hdr
+			return EncodeMailboxOpReq(r)
+		},
+		forceBulk,
+		idempotent,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeMailboxOpResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return MailboxOpResp{}, err
+	}
+	return resp, nil
+}
+
+// SaveMailboxItem appends an item to a mailbox and returns any satisfied wait.
+func (c *Client) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statestore.MailboxAppendReq) (*statestore.MailboxWake, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:  MailboxOpSaveItem,
+		ID:     id,
+		Append: req,
+	}, len(req.Value) > MaxSmallFrameBytes, false)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Wake, DecodeWireError(resp.Err)
+}
+
+// RecordMailboxWait records a single-reader mailbox wait and returns any immediate wake.
+func (c *Client) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait statestore.MailboxWait) (*statestore.MailboxWake, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp: MailboxOpRecordWait,
+		ID:    id,
+		Wait:  wait,
+	}, len(wait.Meta) > MaxSmallFrameBytes, false)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Wake, DecodeWireError(resp.Err)
+}
+
+// TimeoutMailboxWait times out a mailbox wait and saves its timeout payload.
+func (c *Client) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string, data []byte) (*statestore.MailboxWake, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:   MailboxOpTimeoutWait,
+		ID:      id,
+		Mailbox: mailbox,
+		WaitID:  waitID,
+		Data:    data,
+	}, len(data) > MaxSmallFrameBytes, true)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Wake, DecodeWireError(resp.Err)
+}
+
+// CloseMailbox closes a mailbox and returns any satisfied wait and remaining pending flag.
+func (c *Client) CloseMailbox(ctx context.Context, id ulid.ULID, closing statestore.MailboxClose) (*statestore.MailboxWake, bool, error) {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:   MailboxOpClose,
+		ID:      id,
+		Closing: closing,
+	}, false, false)
+	if err != nil {
+		return nil, false, err
+	}
+	return resp.Wake, resp.HasPending, DecodeWireError(resp.Err)
+}
+
+// DeleteMailboxWait removes a recorded mailbox wait and any pending answer.
+func (c *Client) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string) error {
+	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
+		SubOp:   MailboxOpDeleteWait,
+		ID:      id,
+		Mailbox: mailbox,
+		WaitID:  waitID,
+	}, false, true)
+	if err != nil {
+		return err
+	}
+	return DecodeWireError(resp.Err)
+}
+
+// --- Fencing Lease operations ---
+
+// AcquireLease is a documented no-op retained for executor compatibility.
+// Finalization is at-least-once and durable per-run claim leases
+// (claimStore/auxSpill) were removed from the Run engine to eliminate off-heap
+// memory bloat and WAL checkpoint complexity.
+func (c *Client) AcquireLease(_ context.Context, _ ulid.ULID, _ statestore.Key128) (statestore.Lease, error) {
+	return statestore.Lease{Acquired: true}, nil
+}
+
+// ReleaseLease is a documented no-op paired with AcquireLease.
+func (c *Client) ReleaseLease(_ context.Context, _ ulid.ULID, _ statestore.Key128, _ uint64) error {
+	return nil
+}
+
+// --- Live Admin RPCs ---
+
+func (c *Client) callCoordinatorAdmin(
+	ctx context.Context,
+	msgID uint8,
+	payload []byte,
+	decodeErr func(respBytes []byte) (error, error),
+) ([]byte, error) {
+	return c.callCoordinatorAdminWithPolicy(ctx, msgID, payload, true, decodeErr)
+}
+
+func (c *Client) callCoordinatorAdminWithPolicy(
+	ctx context.Context,
+	msgID uint8,
+	payload []byte,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (error, error),
+) ([]byte, error) {
+	backoff := c.retryBackoff
+	var (
+		hintLeader string
+		lastErr    error
+	)
+
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		var targets []string
+		if hintLeader != "" {
+			targets = append(targets, hintLeader)
+			hintLeader = ""
+		}
+		for _, a := range c.candidateAddrs() {
+			if !slices.Contains(targets, a) {
+				targets = append(targets, a)
+			}
+		}
+
+		for _, addr := range targets {
+			respID, respBytes, rpcErr := c.transport.Call(ctx, addr, msgID, payload)
+			if rpcErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if isFatalTransportError(rpcErr) {
+					return nil, rpcErr
+				}
+				if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
+					return nil, rpcErr
+				}
+				lastErr = rpcErr
+				continue
+			}
+			if respID != msgID {
+				return nil, fmt.Errorf("%w: unexpected admin response msgID %d (want %d)", ErrInvalidMessage, respID, msgID)
+			}
+			wErr, decErr := decodeErr(respBytes)
+			if decErr != nil {
+				return nil, decErr
+			}
+			if wErr == nil {
+				c.setLeaderAddr(addr)
+				return respBytes, nil
+			}
+			var nle *NotLeaderError
+			if errors.As(wErr, &nle) {
+				lastErr = wErr
+				if nle.LeaderAddr != "" {
+					c.setLeaderAddr(nle.LeaderAddr)
+					hintLeader = nle.LeaderAddr
+				}
+				continue
+			}
+			return respBytes, nil
+		}
+
+		if attempt < c.maxRetries {
+			if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+				return nil, sleepErr
+			}
+			backoff = min(backoff*2, maxClientRetryBackoff)
+		}
+	}
+
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrNotLeader
+}
+
+// AddEpoch schedules a new future placement epoch starting at startMS (enforcing
+// startMS >= leader clock + MinEpochLeadMS) and updates the client's cached table.
+func (c *Client) AddEpoch(ctx context.Context, startMS int64, shards []WeightedShard) (*Table, error) {
+	payload := EncodeAdminAddEpochReq(AdminAddEpochReq{
+		StartMS: startMS,
+		Shards:  shards,
+	})
+	respBytes, err := c.callCoordinatorAdmin(ctx, MsgAdminAddEpoch, payload, func(b []byte) (error, error) {
+		_, wErr := DecodeProposeResp(b)
+		return wErr, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	tbl, err := DecodeProposeResp(respBytes)
+	if err != nil {
+		return nil, err
+	}
+	if tbl != nil {
+		c.storeTableIfNewer(tbl)
+	}
+	return tbl, nil
+}
+
+// TransferPrimary executes a zero-RF-dip planned primary transfer for shardID
+// onto toNodeID and refreshes the client's routing table.
+func (c *Client) TransferPrimary(ctx context.Context, shardID uint32, toNodeID string) error {
+	payload := EncodeAdminTransferPrimaryReq(AdminTransferPrimaryReq{
+		ShardID:  shardID,
+		ToNodeID: toNodeID,
+	})
+	respBytes, err := c.callCoordinatorAdmin(ctx, MsgAdminTransferPrimary, payload, func(b []byte) (error, error) {
+		return DecodeErrorResp(b), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := DecodeErrorResp(respBytes); err != nil {
+		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}
+
+// MoveShard performs a zero-RF-dip RF+1 replica move of shardID from fromNodeID
+// to toNodeID and refreshes the client's routing table.
+func (c *Client) MoveShard(ctx context.Context, shardID uint32, fromNodeID, toNodeID string) error {
+	payload := EncodeAdminMoveShardReq(AdminMoveShardReq{
+		ShardID:    shardID,
+		FromNodeID: fromNodeID,
+		ToNodeID:   toNodeID,
+	})
+	respBytes, err := c.callCoordinatorAdminWithPolicy(ctx, MsgAdminMoveShard, payload, false, func(b []byte) (error, error) {
+		return DecodeErrorResp(b), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := DecodeErrorResp(respBytes); err != nil {
+		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}
+
+// DrainNode toggles the drain flag for nodeID in the routing table.
+func (c *Client) DrainNode(ctx context.Context, nodeID string, drain bool) error {
+	payload := EncodeAdminDrainNodeReq(AdminDrainNodeReq{
+		NodeID: nodeID,
+		Drain:  drain,
+	})
+	respBytes, err := c.callCoordinatorAdmin(ctx, MsgAdminDrainNode, payload, func(b []byte) (error, error) {
+		return DecodeErrorResp(b), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := DecodeErrorResp(respBytes); err != nil {
+		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}
+
+// ForceRemoveMember forcibly removes a dead non-primary member from shardID's
+// InSync set without primary participation (operator escape hatch) and
+// refreshes the client's routing table.
+func (c *Client) ForceRemoveMember(ctx context.Context, shardID uint32, nodeID string) error {
+	payload := EncodeAdminForceRemoveMemberReq(AdminForceRemoveMemberReq{
+		ShardID: shardID,
+		NodeID:  nodeID,
+	})
+	respBytes, err := c.callCoordinatorAdminWithPolicy(ctx, MsgAdminForceRemoveMember, payload, false, func(b []byte) (error, error) {
+		return DecodeErrorResp(b), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := DecodeErrorResp(respBytes); err != nil {
+		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}
+
+// ForceElect forcibly elects candidateNodeID (which must be in InSync or
+// PreBarrierInSync) as primary for shardID with InSync reset to
+// [candidateNodeID] and WaitLeaseBeforeOpen enabled, then refreshes the
+// client's routing table.
+func (c *Client) ForceElect(ctx context.Context, shardID uint32, candidateNodeID string) error {
+	return c.forceElect(ctx, shardID, candidateNodeID, false)
+}
+
+// ForceElectAllowDataLoss forcibly elects any non-removed replica
+// candidateNodeID (including out-of-sync replicas, explicitly permitting data
+// loss) as primary for shardID with InSync reset to [candidateNodeID] and
+// WaitLeaseBeforeOpen enabled, then refreshes the client's routing table.
+func (c *Client) ForceElectAllowDataLoss(ctx context.Context, shardID uint32, candidateNodeID string) error {
+	return c.forceElect(ctx, shardID, candidateNodeID, true)
+}
+
+func (c *Client) forceElect(ctx context.Context, shardID uint32, candidateNodeID string, allowDataLoss bool) error {
+	payload := EncodeAdminForceElectReq(AdminForceElectReq{
+		ShardID:         shardID,
+		CandidateNodeID: candidateNodeID,
+		AllowDataLoss:   allowDataLoss,
+	})
+	respBytes, err := c.callCoordinatorAdminWithPolicy(ctx, MsgAdminForceElect, payload, false, func(b []byte) (error, error) {
+		return DecodeErrorResp(b), nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := DecodeErrorResp(respBytes); err != nil {
+		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}

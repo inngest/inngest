@@ -1,0 +1,2484 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
+	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	stuckNodeSegBytes     = int64(32 << 10)
+	stuckNodeKeepReplay   = int64(32 << 10)
+	stuckNodeBlobBytes    = 4 << 10
+	stuckNodeWritesPerRnd = 2
+	stuckNodeClaimsPerRnd = 8
+	stuckNodeRecOverhead  = 1 << 10
+	stuckNodeLeaseTTL     = 10 * time.Second
+	stuckNodeRoundStep    = 10 * time.Millisecond
+	stuckNodeTerm         = uint64(1)
+)
+
+// stuckNodeGrowthBound is the most WAL segment bytes the node can keep while
+// every healthy shard flushes each round.  it is the replay retention, one
+// round of healthy writes, the active segment and two segments for rounding.
+func stuckNodeGrowthBound(healthyRun, healthyKV, healthyIdem int) int64 {
+	perRound := int64(healthyRun+healthyKV)*stuckNodeWritesPerRnd*(stuckNodeBlobBytes+stuckNodeRecOverhead) +
+		int64(healthyIdem)*stuckNodeClaimsPerRnd*stuckNodeRecOverhead
+	return stuckNodeKeepReplay + perRound + 3*stuckNodeSegBytes
+}
+
+// stuckNodeDisks are the disks of one node.  they stay when the node
+// crashes, so the next node process opens the same files.
+type stuckNodeDisks struct {
+	walFS    *sim.SimFS
+	shardFS  map[uint32][3]*sim.SimFS
+	kvPebble *vfs.MemFS
+	idPebble *vfs.MemFS
+	// markerFault is the file operation that fails for every install marker
+	// file on the Pebble disks.
+	markerFault atomic.Int32
+}
+
+const (
+	stuckMarkerNoFault int32 = iota
+	stuckMarkerWriteFault
+	stuckMarkerSyncFault
+	stuckMarkerDirFault
+)
+
+var errStuckNodeMarkerFault = errors.New("injected install marker fault")
+
+// stuckMarkerFS applies markerFault to the install marker files on a Pebble
+// disk.
+type stuckMarkerFS struct {
+	vfs.FS
+	d *stuckNodeDisks
+}
+
+func (fs stuckMarkerFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	f, err := fs.FS.Create(name, category)
+	if err != nil || !strings.HasSuffix(name, ".install.inprogress") {
+		return f, err
+	}
+	return stuckMarkerFile{
+		File: f,
+		d:    fs.d,
+	}, nil
+}
+
+// OpenDir reports a missing directory for a directory with an install marker
+// file in it, so the sync of that directory fails.
+func (fs stuckMarkerFS) OpenDir(name string) (vfs.File, error) {
+	if fs.d.markerFault.Load() == stuckMarkerDirFault {
+		names, _ := fs.FS.List(name)
+		for _, n := range names {
+			if strings.HasSuffix(n, ".install.inprogress") {
+				return nil, os.ErrNotExist
+			}
+		}
+	}
+	return fs.FS.OpenDir(name)
+}
+
+type stuckMarkerFile struct {
+	vfs.File
+	d *stuckNodeDisks
+}
+
+func (f stuckMarkerFile) Write(p []byte) (int, error) {
+	if f.d.markerFault.Load() == stuckMarkerWriteFault {
+		return 0, errStuckNodeMarkerFault
+	}
+	return f.File.Write(p)
+}
+
+func (f stuckMarkerFile) Sync() error {
+	if f.d.markerFault.Load() == stuckMarkerSyncFault {
+		return errStuckNodeMarkerFault
+	}
+	return f.File.Sync()
+}
+
+// pebbleFS returns fs with markerFault applied to the install marker files.
+func (d *stuckNodeDisks) pebbleFS(fs vfs.FS) vfs.FS {
+	return stuckMarkerFS{
+		FS: fs,
+		d:  d,
+	}
+}
+
+// newStuckNodeDisks makes every disk of the node up front.  the node mounts
+// shards in parallel and only reads the map, and every seed makes the same
+// disks.
+func newStuckNodeDisks(rng *sim.Rand, shardIDs []uint32) *stuckNodeDisks {
+	d := &stuckNodeDisks{
+		walFS:    sim.NewSimFS(rng.Derive("wal")),
+		shardFS:  make(map[uint32][3]*sim.SimFS, len(shardIDs)),
+		kvPebble: vfs.NewCrashableMem(),
+		idPebble: vfs.NewCrashableMem(),
+	}
+	for _, sid := range shardIDs {
+		d.shardFS[sid] = [3]*sim.SimFS{
+			sim.NewSimFS(rng.Derive(fmt.Sprintf("cold-%d", sid))),
+			sim.NewSimFS(rng.Derive(fmt.Sprintf("aux-%d", sid))),
+			sim.NewSimFS(rng.Derive(fmt.Sprintf("catchup-%d", sid))),
+		}
+	}
+	return d
+}
+
+func (d *stuckNodeDisks) shardFiles(sid uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+	fs, ok := d.shardFS[sid]
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("no disks for shard %d", sid)
+	}
+	return fs[0], fs[1], fs[2], nil
+}
+
+// crash drops every write that was not synced.  the Pebble disks are
+// replaced by a copy that has only their synced data.
+func (d *stuckNodeDisks) crash() {
+	d.walFS.Crash(sim.PowerLossDropAll)
+	for _, sid := range slices.Sorted(maps.Keys(d.shardFS)) {
+		for _, fs := range d.shardFS[sid] {
+			fs.Crash(sim.PowerLossDropAll)
+		}
+	}
+	d.kvPebble = d.kvPebble.CrashClone(vfs.CrashCloneCfg{})
+	d.idPebble = d.idPebble.CrashClone(vfs.CrashCloneCfg{})
+}
+
+type stuckWALNode struct {
+	t     *testing.T
+	ctx   context.Context
+	clk   *sim.SimClock
+	rng   *sim.Rand
+	disks *stuckNodeDisks
+	node  *Node
+	tbl   *Table
+	runs  []uint32
+	kvs   []uint32
+	idems []uint32
+	seq   uint64
+
+	runIDs  map[uint32][]ulid.ULID
+	flushed map[uint32]int
+	claims  map[uint32]map[string]ulid.ULID
+	kvVals  map[uint32]map[kvstore.Key][]byte
+	kvNext  map[uint32]int
+	maxDisk int64
+	// started is true after the first node process opened the disks.
+	started bool
+	// quiet stops the heartbeats that churn sends to the stuck shard, as a
+	// follower that is cut off from its primary sees.
+	quiet bool
+}
+
+func newStuckWALNode(t *testing.T, seed uint64) *stuckWALNode {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(seed)
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "n1",
+		LeaderAddr: "n1",
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+	_, err := coord.Propose(ctx, Command{
+		Type: CmdRegisterNode,
+		Node: NodeRow{
+			ID:     "n1",
+			Addr:   "n1",
+			AZ:     "az-a",
+			BootID: "n1-boot-1",
+			Voter:  true,
+		},
+	})
+	require.NoError(t, err)
+	tbl, err := coord.Propose(ctx, Command{
+		Type:          CmdInit,
+		RF:            1,
+		NumRunShards:  2,
+		NumIdemShards: 2,
+		NumKVShards:   2,
+	})
+	require.NoError(t, err)
+	tbl = tbl.Clone()
+	tbl.Version++
+	for sid, sr := range tbl.Shards {
+		sr.Primary = "n1"
+		sr.PrimaryBootID = "n1-boot-1"
+		sr.Replicas = []string{"n1"}
+		sr.InSync = []string{"n1"}
+		sr.Term = stuckNodeTerm
+		sr.MinCommittedTerm = stuckNodeTerm
+		sr.Epoch = 1
+		tbl.Shards[sid] = sr
+	}
+
+	n := &stuckWALNode{
+		t:       t,
+		ctx:     ctx,
+		clk:     clk,
+		rng:     rng,
+		disks:   newStuckNodeDisks(rng, slices.Sorted(maps.Keys(tbl.Shards))),
+		tbl:     tbl,
+		runs:    tbl.RunShardIDs,
+		kvs:     tbl.KVShardIDs,
+		idems:   tbl.IdemShardIDs,
+		runIDs:  make(map[uint32][]ulid.ULID),
+		flushed: make(map[uint32]int),
+		claims:  make(map[uint32]map[string]ulid.ULID),
+		kvVals:  make(map[uint32]map[kvstore.Key][]byte),
+		kvNext:  make(map[uint32]int),
+	}
+	n.open(0)
+	t.Cleanup(func() {
+		if n.node != nil {
+			_ = n.node.Close()
+		}
+	})
+	return n
+}
+
+// open starts a node process on the disks.  every shard except skip must
+// open as primary.
+func (n *stuckWALNode) open(skip uint32) {
+	n.t.Helper()
+	node, err := NewNode(NodeConfig{
+		NodeID:             "n1",
+		Addr:               "n1",
+		AZ:                 "az-a",
+		BootID:             "n1-boot-1",
+		Voter:              true,
+		WALFS:              n.disks.walFS,
+		WALSegmentBytes:    stuckNodeSegBytes,
+		WALKeepReplayBytes: stuckNodeKeepReplay,
+		// the default byte trigger is 2 GiB.  this node has 32 KiB segments,
+		// so the trigger is two segments above the replay budget.
+		StuckFenceEscalateBytes: stuckNodeKeepReplay + 2*stuckNodeSegBytes,
+		DisableLZ4WAL:           true,
+		ShardFSFactory:          n.disks.shardFiles,
+		IdemPebbleFS:            n.disks.pebbleFS(n.disks.idPebble),
+		KVPebbleFS:              n.disks.pebbleFS(n.disks.kvPebble),
+		Clock:                   n.clk,
+		KeyTTL:                  time.Hour,
+		ClaimTTL:                time.Hour,
+		RunMaintInterval:        -1,
+		KVSweepInterval:         time.Hour,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(8 << 20),
+			engine.WithMaxRuns(1024),
+		},
+	})
+	require.NoError(n.t, err)
+	n.node = node
+	if !n.started {
+		// the table confirms stuckNodeTerm, so the WAL of a new node has the
+		// barrier of that term for each shard.
+		for _, sid := range n.shardIDs() {
+			_, err = node.WALCoordinator().WAL().AppendTermBarrier(sid, stuckNodeTerm, 0, 0)
+			require.NoError(n.t, err)
+		}
+		n.started = true
+	}
+	require.NoError(n.t, node.ReconcileTable(n.ctx, n.tableFor(skip)))
+	n.renewLeases(skip)
+	for _, sid := range n.shardIDs() {
+		if sid == skip {
+			continue
+		}
+		require.True(n.t, node.Replica(sid).IsOpen(), "shard %d not open", sid)
+	}
+}
+
+// tableFor returns the table with shard skip moved to a follower of a
+// primary on another node.  a shard that needs catchup cannot become
+// primary, so a restarted node mounts it as a follower that waits for
+// catchup.
+func (n *stuckWALNode) tableFor(skip uint32) *Table {
+	if skip == 0 {
+		return n.tbl
+	}
+	tbl := n.tbl.Clone()
+	tbl.Version++
+	sr := tbl.Shards[skip]
+	sr.Primary = "n2"
+	sr.PrimaryBootID = "n2-boot-1"
+	sr.Replicas = []string{"n2", "n1"}
+	sr.InSync = []string{"n2"}
+	tbl.Shards[skip] = sr
+	return tbl
+}
+
+// crashAndReopen kills the node process without a clean close, drops every
+// unsynced write and starts a new node process on the same disks.
+func (n *stuckWALNode) crashAndReopen(skip uint32) {
+	n.t.Helper()
+	n.disks.crash()
+	_ = n.node.Close()
+	n.node = nil
+	n.open(skip)
+}
+
+func (n *stuckWALNode) shardIDs() []uint32 {
+	return slices.Sorted(maps.Keys(n.tbl.Shards))
+}
+
+// renewLeases gives every replica on the node except skip a fresh primary
+// lease, so the writes in this test never stop because a lease ran out on
+// the sim clock.
+func (n *stuckWALNode) renewLeases(skip uint32) {
+	n.t.Helper()
+	for _, sid := range n.shardIDs() {
+		if sid == skip {
+			continue
+		}
+		rep := n.node.Replica(sid)
+		require.NotNil(n.t, rep, "shard %d not mounted", sid)
+		rep.OnReportAckTagged(stuckNodeTerm, 1, n.clk.MonoNow(), stuckNodeLeaseTTL, n.clk.NowMS())
+	}
+}
+
+func (n *stuckWALNode) mounted(sid uint32) *mountedShard {
+	n.t.Helper()
+	n.node.mu.RLock()
+	defer n.node.mu.RUnlock()
+	ms := n.node.replicas[sid]
+	require.NotNil(n.t, ms, "shard %d not mounted", sid)
+	return ms
+}
+
+func (n *stuckWALNode) wal() *wal.WAL { return n.node.WALCoordinator().WAL() }
+
+// heartbeat records a batch from the primary n2 of shard sid, as a live
+// primary sends at least once each idle heartbeat interval.  a fenced
+// follower that does not hear from its primary does not escalate.
+func (n *stuckWALNode) heartbeat(sid uint32) {
+	n.t.Helper()
+	n.mounted(sid).replica.notePrimaryContact(stuckNodeTerm)
+}
+
+func (n *stuckWALNode) writeRun(sid uint32) error {
+	id := ulid.MustNew(uint64(n.clk.NowMS()), bytes.NewReader(n.rng.Bytes(10)))
+	_, err := n.node.Engine(sid).CreateRecord(n.ctx, statestore.CreateRecordReq{
+		ID: id,
+		Meta: statestore.RecordMeta{
+			ID: id,
+		},
+		Events: [][]byte{n.rng.Bytes(stuckNodeBlobBytes)},
+	})
+	if err == nil {
+		n.runIDs[sid] = append(n.runIDs[sid], id)
+	}
+	return err
+}
+
+func (n *stuckWALNode) nextKVKey(sid uint32) kvstore.Key {
+	n.t.Helper()
+	for i := n.kvNext[sid]; i < n.kvNext[sid]+50_000; i++ {
+		var tenant [32]byte
+		tenant[0] = byte(i)
+		tenant[1] = byte(i >> 8)
+		tenant[2] = byte(i >> 16)
+		k, err := kvstore.NewKey(tenant, kvstore.KindValue, "stuck", fmt.Sprintf("k_%d", i))
+		require.NoError(n.t, err)
+		if sr, ok := n.tbl.RouteKVKey(k); ok && sr.ShardID == sid {
+			n.kvNext[sid] = i + 1
+			return k
+		}
+	}
+	n.t.Fatalf("no KV key routes to shard %d", sid)
+	return kvstore.Key{}
+}
+
+func (n *stuckWALNode) writeKV(sid uint32) error {
+	key := n.nextKVKey(sid)
+	val := n.rng.Bytes(stuckNodeBlobBytes)
+	err := n.node.KVShard(sid).WithTable(func(tbl *kvstore.Table) error {
+		_, setErr := tbl.Set(n.ctx, kvstore.SetReq{
+			Key:   key,
+			Value: val,
+			TTL:   time.Hour,
+		})
+		return setErr
+	})
+	if err == nil {
+		if n.kvVals[sid] == nil {
+			n.kvVals[sid] = make(map[kvstore.Key][]byte)
+		}
+		n.kvVals[sid][key] = val
+	}
+	return err
+}
+
+func (n *stuckWALNode) writeClaim(sid uint32) error {
+	n.seq++
+	key := fmt.Sprintf("stuck-claim-%06d", n.seq)
+	runID := ulid.MustNew(n.seq, bytes.NewReader(n.rng.Bytes(10)))
+	_, _, err := n.node.IdemStore(sid).Claim(n.ctx, "acct", key, runID, time.Hour)
+	if err == nil {
+		if n.claims[sid] == nil {
+			n.claims[sid] = make(map[string]ulid.ULID)
+		}
+		n.claims[sid][key] = runID
+	}
+	return err
+}
+
+func (n *stuckWALNode) writeShard(sid uint32, flushRuns bool) error {
+	switch n.tbl.Shards[sid].Kind {
+	case ShardKindRun:
+		for j := 0; j < stuckNodeWritesPerRnd; j++ {
+			if err := n.writeRun(sid); err != nil {
+				return fmt.Errorf("run shard %d: %w", sid, err)
+			}
+			n.sample()
+		}
+		if !flushRuns {
+			return nil
+		}
+		// the run maintenance loop flushes runs to cold under WAL pressure.
+		ids := n.runIDs[sid]
+		for _, id := range ids[n.flushed[sid]:] {
+			if err := n.node.Engine(sid).FlushRun(id); err != nil {
+				return fmt.Errorf("run shard %d FlushRun: %w", sid, err)
+			}
+		}
+		n.flushed[sid] = len(ids)
+	case ShardKindKV:
+		for j := 0; j < stuckNodeWritesPerRnd; j++ {
+			if err := n.writeKV(sid); err != nil {
+				return fmt.Errorf("kv shard %d: %w", sid, err)
+			}
+			n.sample()
+		}
+	case ShardKindIdem:
+		for j := 0; j < stuckNodeClaimsPerRnd; j++ {
+			if err := n.writeClaim(sid); err != nil {
+				return fmt.Errorf("idem shard %d: %w", sid, err)
+			}
+		}
+		n.sample()
+	}
+	return nil
+}
+
+// writeRound writes one round on every shard except skip.
+func (n *stuckWALNode) writeRound(skip uint32, flushRuns bool) error {
+	for _, sid := range n.shardIDs() {
+		if sid == skip {
+			continue
+		}
+		if err := n.writeShard(sid, flushRuns); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyKV persists the KV commit points and applies every committed record
+// to the KV engines.  a KV checkpoint can only move past applied records.
+func (n *stuckWALNode) applyKV(skip uint32) {
+	n.t.Helper()
+	require.NoError(n.t, n.node.PersistKVCommitsNow())
+	for _, sid := range n.kvs {
+		if sid == skip {
+			continue
+		}
+		kv := n.node.KVShard(sid)
+		committed := kv.CommittedLSN()
+		require.NoError(n.t, kv.ApplyPersisted(committed))
+		require.Equal(n.t, committed, kv.EngineAppliedLSN(), "kv shard %d did not apply to its commit point", sid)
+	}
+}
+
+func (n *stuckWALNode) sample() {
+	if b := n.wal().Stats().CurrentDiskBytes; b > n.maxDisk {
+		n.maxDisk = b
+	}
+}
+
+// churn writes rounds on every shard except stuck and runs
+// Node.ReclaimSharedWAL after each round, as the node loop does.
+func (n *stuckWALNode) churn(stuck uint32, rounds int, bound int64) {
+	n.t.Helper()
+	w := n.wal()
+	for r := 0; r < rounds; r++ {
+		n.clk.Advance(stuckNodeRoundStep)
+		n.renewLeases(stuck)
+		if err := n.writeRound(stuck, true); err != nil {
+			st := w.Stats()
+			n.t.Fatalf("round %d write failed while shard %d is stuck: %v (halted=%v wal disk=%d sealed=%d bound=%d)",
+				r, stuck, err, errors.Is(err, wal.ErrWALHalted), st.CurrentDiskBytes, st.SealedSegments, bound)
+		}
+		n.applyKV(stuck)
+		if stuck != 0 && !n.quiet {
+			n.heartbeat(stuck)
+		}
+		if _, err := n.node.ReclaimSharedWAL(); err != nil {
+			n.t.Fatalf("round %d ReclaimSharedWAL: %v", r, err)
+		}
+		n.sample()
+		require.False(n.t, w.Halted(), "node WAL halted in round %d", r)
+	}
+}
+
+// requireData checks that every shard in sids still has every run, KV value
+// and idem claim that src wrote to it.
+func (n *stuckWALNode) requireData(src *stuckWALNode, sids []uint32) {
+	n.t.Helper()
+	for _, sid := range sids {
+		switch n.tbl.Shards[sid].Kind {
+		case ShardKindRun:
+			for _, id := range src.runIDs[sid] {
+				ok, err := n.node.Engine(sid).RecordExists(n.ctx, id)
+				require.NoError(n.t, err)
+				require.True(n.t, ok, "run shard %d lost run %s", sid, id)
+			}
+		case ShardKindKV:
+			kv := n.node.KVShard(sid)
+			for key, want := range src.kvVals[sid] {
+				var got []byte
+				require.NoError(n.t, kv.WithTable(func(tbl *kvstore.Table) error {
+					_, v, err := tbl.Get(n.ctx, key, nil)
+					got = v
+					return err
+				}), "kv shard %d read", sid)
+				require.True(n.t, bytes.Equal(want, got), "kv shard %d lost or changed a value", sid)
+			}
+		case ShardKindIdem:
+			idem := n.node.IdemStore(sid)
+			for key, want := range src.claims[sid] {
+				got, status := idem.Lookup("acct", key)
+				require.Equal(n.t, IdemClaimExists, status, "idem shard %d lost claim %s", sid, key)
+				require.Equal(n.t, want, got, "idem shard %d changed claim %s", sid, key)
+			}
+		}
+	}
+}
+
+// installFrom installs shard sid from the primary src, the way a snapshot
+// catchup does.  the follower wipes its files, copies the pinned snapshot
+// files, resets to the snapshot LSN and then applies the records that src
+// wrote after the snapshot.  the shard stays fenced, as it does until the
+// primary accepts CatchupDone.
+func (n *stuckWALNode) installFrom(src *stuckWALNode, sid uint32, afterReset func()) {
+	n.t.Helper()
+	require.NoError(n.t, src.writeShard(sid, false))
+	srcStore := src.mounted(sid).mountedStore()
+	srcSnap := src.mounted(sid).snap
+	require.NotNil(n.t, srcSnap, "source shard %d has no file snapshot", sid)
+	if slices.Contains(src.kvs, sid) {
+		src.applyKV(0)
+	}
+	term, durable, _, prefixHash := srcStore.WALState()
+	require.NoError(n.t, srcSnap.FlushForSnapshot(n.ctx, durable, 0))
+	snapLSN, files, unpin, err := srcSnap.PinSnapshot(durable)
+	require.NoError(n.t, err)
+	require.Equal(n.t, durable, snapLSN, "source pinned a different snapshot LSN")
+
+	dstSnap := n.mounted(sid).snap
+	_, _, _, _ = n.mounted(sid).mountedStore().Fence()
+	require.NoError(n.t, dstSnap.WipeForInstall())
+	buf := make([]byte, 64<<10)
+	for _, f := range files {
+		var off int64
+		for {
+			k, rErr := srcSnap.ReadSnapshotChunk(f.Family, f.Name, off, buf)
+			if k > 0 {
+				require.NoError(n.t, dstSnap.WriteSnapshotChunk(f.Family, f.Name, off, buf[:k]))
+				off += int64(k)
+			}
+			if rErr != nil {
+				require.ErrorIs(n.t, rErr, io.EOF)
+				break
+			}
+			if k == 0 {
+				break
+			}
+		}
+		require.NoError(n.t, dstSnap.FinalizeSnapshotFile(f.Family, f.Name))
+	}
+	unpin()
+	require.NoError(n.t, dstSnap.ResetFromSnapshot(term, snapLSN, prefixHash))
+	// the install must register the shard again before anything else runs.
+	// a forgotten shard has no checkpoint, so the next reclaim can delete
+	// the segments with its reset record and its later records.
+	require.False(n.t, n.wal().IsShardForgotten(sid), "shard %d is still forgotten in wal.ckpt after the install", sid)
+	_, registered := n.node.WALCoordinator().EffectiveSafeLSN(sid)
+	require.True(n.t, registered, "shard %d is not registered with the WAL coordinator after the install", sid)
+	afterReset()
+	_, dstDurable, _, _ := n.mounted(sid).mountedStore().WALState()
+	require.Equal(n.t, snapLSN, dstDurable, "shard %d WAL tip moved away from the snapshot LSN", sid)
+
+	// src writes more after the snapshot.  the follower applies those records
+	// from the source WAL, as the last catchup phase does.
+	for range 3 {
+		require.NoError(n.t, src.writeShard(sid, false))
+	}
+	if slices.Contains(src.kvs, sid) {
+		src.applyKV(0)
+	}
+	var recs []wal.Record
+	require.NoError(n.t, src.wal().ReplayShardRange(sid, snapLSN+1, 0, func(rec wal.Record) error {
+		rec.Payload = bytes.Clone(rec.Payload)
+		recs = append(recs, rec)
+		return nil
+	}))
+	require.NotEmpty(n.t, recs, "source wrote no records after the snapshot")
+	dstStore := n.mounted(sid).mountedStore()
+	require.NoError(n.t, dstStore.ApplyReplicatedWithCommit(recs, recs[len(recs)-1].LSN))
+	require.NoError(n.t, dstStore.FlushPendingReplicated())
+	require.NoError(n.t, n.node.PersistKVCommitsNow())
+}
+
+// stuckNodeKind names one shard kind and the stuck shard of that kind.
+type stuckNodeKind struct {
+	name  string
+	kind  ShardKind
+	shard func(n *stuckWALNode) uint32
+}
+
+func stuckNodeKinds() []stuckNodeKind {
+	return []stuckNodeKind{
+		{
+			name:  "run",
+			kind:  ShardKindRun,
+			shard: func(n *stuckWALNode) uint32 { return n.runs[0] },
+		},
+		{
+			name:  "kv",
+			kind:  ShardKindKV,
+			shard: func(n *stuckWALNode) uint32 { return n.kvs[0] },
+		},
+		{
+			name:  "idem",
+			kind:  ShardKindIdem,
+			shard: func(n *stuckWALNode) uint32 { return n.idems[0] },
+		},
+	}
+}
+
+// stuckNodeMode is one state that a failed snapshot catchup leaves a
+// follower in.  the replica fences the store and wipes its files with
+// WipeForInstall.  a failed copy then calls AbortSnapshotInstall, and a
+// process that stops during the copy leaves the install open.
+type stuckNodeMode struct {
+	name  string
+	enter func(n *stuckWALNode, sid uint32)
+}
+
+func stuckNodeModes() []stuckNodeMode {
+	return []stuckNodeMode{
+		{
+			name: "mid_install",
+			enter: func(n *stuckWALNode, sid uint32) {
+				ms := n.mounted(sid)
+				_, _, _, _ = ms.mountedStore().Fence()
+				require.NoError(n.t, ms.snap.WipeForInstall())
+			},
+		},
+		{
+			name: "aborted_install",
+			enter: func(n *stuckWALNode, sid uint32) {
+				ms := n.mounted(sid)
+				_, _, _, _ = ms.mountedStore().Fence()
+				require.NoError(n.t, ms.snap.WipeForInstall())
+				ms.snap.AbortSnapshotInstall()
+			},
+		},
+	}
+}
+
+func stuckNodeBound(n *stuckWALNode, kind ShardKind) (bound int64, rounds int) {
+	healthyRun, healthyKV, healthyIdem := len(n.runs), len(n.kvs), len(n.idems)
+	switch kind {
+	case ShardKindRun:
+		healthyRun--
+	case ShardKindKV:
+		healthyKV--
+	case ShardKindIdem:
+		healthyIdem--
+	}
+	bound = stuckNodeGrowthBound(healthyRun, healthyKV, healthyIdem)
+	perRound := bound - stuckNodeKeepReplay - 3*stuckNodeSegBytes
+	return bound, int(10*bound/perRound) + 1
+}
+
+// TestNodeSharedWALStuckShardBoundedGrowth checks the node WAL bound for each
+// shard kind and each state that a failed snapshot catchup leaves.  one node
+// has two run, two KV and two idem shards on one WAL.  one shard is stuck with
+// unflushed records in the oldest WAL segment.  the other shards write more
+// than ten times the bound, and Node.ReclaimSharedWAL runs after each round.
+// the WAL disk is capped at four times the bound, so a stuck shard that pins
+// segments makes the healthy writes fail with ErrWALHalted.
+//
+// then the node crashes.  the stuck shard must reopen with NeedsCatchup, and
+// every healthy run, KV value and idem claim must be there.  the stuck shard
+// installs a snapshot from a second node and applies the later records while
+// it stays fenced.  the churn goes on and the node crashes again.  the
+// recovered shard must have all the data of the second node, so its WAL
+// records after the install were kept.
+func TestNodeSharedWALStuckShardBoundedGrowth(t *testing.T) {
+	for _, kind := range stuckNodeKinds() {
+		for _, mode := range stuckNodeModes() {
+			t.Run(kind.name+"/"+mode.name, func(t *testing.T) {
+				n := newStuckWALNode(t, 5501)
+				src := newStuckWALNode(t, 5601)
+				stuck := kind.shard(n)
+				bound, rounds := stuckNodeBound(n, kind.kind)
+				n.disks.walFS.SetCapacityLimit(4 * bound)
+
+				require.NoError(t, n.writeRound(0, false))
+				n.applyKV(0)
+				mode.enter(n, stuck)
+				require.True(t, n.mounted(stuck).snap.NeedsCatchup(), "shard %d must report NeedsCatchup", stuck)
+				reclaimedBefore := n.wal().Stats().ReclaimedSegments
+				n.maxDisk = 0
+
+				n.churn(stuck, rounds, bound)
+				require.LessOrEqual(t, n.maxDisk, bound,
+					"node WAL grew past the bound while %s shard %d is stuck (sealed=%d)", kind.name, stuck, n.wal().Stats().SealedSegments)
+				require.GreaterOrEqual(t, n.wal().Stats().ReclaimedSegments-reclaimedBefore, int64(rounds/2),
+					"ReclaimSharedWAL did not free the healthy segments")
+				require.True(t, n.wal().IsShardForgotten(stuck), "shard %d must be forgotten in wal.ckpt", stuck)
+
+				healthy := slices.DeleteFunc(n.shardIDs(), func(sid uint32) bool { return sid == stuck })
+				n.crashAndReopen(stuck)
+				require.True(t, n.mounted(stuck).snap.NeedsCatchup(),
+					"shard %d reopened without NeedsCatchup after its WAL records were released", stuck)
+				n.requireData(n, healthy)
+				// the restarted node runs reclaim again, and the shard that
+				// needs catchup is forgotten again before its install.
+				n.churn(stuck, 2, bound)
+				require.True(t, n.wal().IsShardForgotten(stuck), "shard %d must be forgotten again after the restart", stuck)
+
+				// the node reclaims and crashes between the snapshot reset and
+				// the replay.  the shard must keep its reset record and come
+				// back at the snapshot LSN without NeedsCatchup.
+				n.installFrom(src, stuck, func() {
+					n.churn(stuck, rounds/4, bound)
+					n.crashAndReopen(stuck)
+					require.False(t, n.mounted(stuck).snap.NeedsCatchup(), "shard %d needs catchup again after the install and a crash", stuck)
+				})
+				require.False(t, n.mounted(stuck).snap.NeedsCatchup(), "shard %d must not need catchup after the install", stuck)
+				n.maxDisk = 0
+				n.churn(stuck, rounds/2, bound)
+
+				n.crashAndReopen(stuck)
+				require.False(t, n.mounted(stuck).snap.NeedsCatchup(), "recovered shard %d must not need catchup after a crash", stuck)
+				n.requireData(n, healthy)
+				n.requireData(src, []uint32{stuck})
+				require.NoError(t, n.writeRound(stuck, true), "healthy shards must stay writable")
+				t.Logf("rounds=%d bound=%d", rounds, bound)
+			})
+		}
+	}
+}
+
+// TestNodeSharedWALFencedShardBoundedGrowth checks a fenced follower outside
+// InSync of each shard kind.  it keeps unflushed records in the oldest WAL
+// segment.  when its pinned WAL bytes pass the byte trigger, it must write
+// install.inprogress, need catchup and release the segments, so the node WAL
+// stays in its bound.  the receiver_latch case also sets the follower receiver
+// latch, as every failed catchup does after the fence.  then it reopens after
+// a crash with NeedsCatchup and recovers with a snapshot install.
+func TestNodeSharedWALFencedShardBoundedGrowth(t *testing.T) {
+	for _, kind := range stuckNodeKinds() {
+		for _, receiverLatch := range []bool{false, true} {
+			name := kind.name
+			if receiverLatch {
+				name += "/receiver_latch"
+			}
+			t.Run(name, func(t *testing.T) {
+				testFencedShardBoundedGrowth(t, kind, receiverLatch)
+			})
+		}
+	}
+}
+
+func testFencedShardBoundedGrowth(t *testing.T, kind stuckNodeKind, receiverLatch bool) {
+	n := newStuckWALNode(t, 5701)
+	src := newStuckWALNode(t, 5702)
+	stuck := kind.shard(n)
+	bound, rounds := stuckNodeBound(n, kind.kind)
+	n.disks.walFS.SetCapacityLimit(4 * bound)
+
+	require.NoError(t, n.writeRound(0, false))
+	n.applyKV(0)
+
+	// stuck becomes a follower of n2 outside InSync.  the fence stops
+	// its WAL checkpoint, as a catchup that keeps failing does.
+	require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
+	_, _, _, err := n.mounted(stuck).mountedStore().Fence()
+	require.NoError(t, err)
+	require.True(t, n.mounted(stuck).mountedStore().IsFenced())
+	require.False(t, n.mounted(stuck).snap.NeedsCatchup())
+	if receiverLatch {
+		n.mounted(stuck).replica.Follower().SetNeedsCatchup(true)
+		require.True(t, n.mounted(stuck).replica.NeedsCatchup())
+	}
+
+	n.maxDisk = 0
+	n.churn(stuck, rounds, bound)
+	require.LessOrEqual(t, n.maxDisk, bound, "node WAL grew past the bound while %s shard %d is fenced", kind.name, stuck)
+	require.True(t, n.mounted(stuck).snap.NeedsCatchup(), "fenced follower %d must escalate to NeedsCatchup", stuck)
+	require.True(t, n.mounted(stuck).replica.NeedsCatchup(), "follower replica %d must report NeedsCatchup", stuck)
+	require.True(t, n.wal().IsShardForgotten(stuck), "escalated shard %d must be forgotten in wal.ckpt", stuck)
+	require.GreaterOrEqual(t, n.node.metrics.stuckFencedEscalations.Load(), uint64(1), "escalation metric must increment")
+
+	// install.inprogress is synced before ForgetShard, so the shard reopens
+	// after a crash with NeedsCatchup.  the healthy shards keep all data.
+	healthy := slices.DeleteFunc(n.shardIDs(), func(sid uint32) bool { return sid == stuck })
+	n.crashAndReopen(stuck)
+	require.True(t, n.mounted(stuck).snap.NeedsCatchup(),
+		"escalated shard %d lost NeedsCatchup after crash-restart", stuck)
+	n.requireData(n, healthy)
+
+	// a snapshot install from the primary recovers the shard.
+	n.installFrom(src, stuck, func() {})
+	require.False(t, n.mounted(stuck).snap.NeedsCatchup(), "recovered shard %d must clear NeedsCatchup", stuck)
+	// the primary accepts CatchupDone.  the follower clears its receiver
+	// latch, and the next table apply removes the fence.  a shard that stays
+	// fenced above the byte trigger needs catchup again.
+	n.mounted(stuck).replica.Follower().SetNeedsCatchup(false)
+	require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
+	require.False(t, n.mounted(stuck).mountedStore().IsFenced(), "shard %d must be unfenced after the catchup", stuck)
+	n.churn(stuck, 2, bound)
+	n.crashAndReopen(stuck)
+	require.False(t, n.mounted(stuck).snap.NeedsCatchup(), "recovered shard %d must stay clear across crash", stuck)
+	n.requireData(n, healthy)
+	n.requireData(src, []uint32{stuck})
+}
+
+// TestNodeSharedWALStuckShardMarkerWriteFault checks that a KV or idem shard
+// that needs catchup is not forgotten in wal.ckpt while its install marker
+// file is not durable.  the marker write on the Pebble disk fails during a
+// refused rollback and during every reclaim.  a crash at that point must
+// leave either the WAL records of the shard or a marker that makes it reopen
+// with NeedsCatchup.  when the disk works again, the next reclaim writes the
+// marker and releases the shard.
+func TestNodeSharedWALStuckShardMarkerWriteFault(t *testing.T) {
+	faults := []struct {
+		name string
+		kind int32
+	}{
+		{
+			name: "write_error",
+			kind: stuckMarkerWriteFault,
+		},
+		{
+			name: "sync_error",
+			kind: stuckMarkerSyncFault,
+		},
+		{
+			name: "dir_sync_error",
+			kind: stuckMarkerDirFault,
+		},
+	}
+	for _, kind := range stuckNodeKinds() {
+		if kind.kind == ShardKindRun {
+			continue
+		}
+		for _, fault := range faults {
+			t.Run(kind.name+"/"+fault.name, func(t *testing.T) {
+				n := newStuckWALNode(t, 5801)
+				stuck := kind.shard(n)
+				bound, _ := stuckNodeBound(n, kind.kind)
+				require.NoError(t, n.writeRound(0, false))
+				n.applyKV(0)
+				// one reclaim moves the idem Pebble data past LSN 1.
+				n.churn(0, 1, bound)
+
+				n.disks.markerFault.Store(fault.kind)
+				var err error
+				if kind.kind == ShardKindKV {
+					err = n.node.KVShard(stuck).RebuildFromWAL(1)
+				} else {
+					err = n.node.IdemStore(stuck).RebuildFromWAL(1)
+				}
+				require.ErrorIs(t, err, ErrNeedCatchup, "rollback below the applied LSN must be refused")
+				require.True(t, n.mounted(stuck).snap.NeedsCatchup(), "shard %d must need catchup after the refused rollback", stuck)
+				n.churn(stuck, 2, bound)
+				if n.wal().IsShardForgotten(stuck) {
+					// the shard was released.  its marker must survive a
+					// crash, else it reopens without the released records.
+					n.disks.markerFault.Store(stuckMarkerNoFault)
+					n.crashAndReopen(stuck)
+					require.True(t, n.mounted(stuck).snap.NeedsCatchup(),
+						"shard %d was forgotten in wal.ckpt without a durable install marker and reopened without NeedsCatchup", stuck)
+					return
+				}
+				_, registered := n.node.WALCoordinator().EffectiveSafeLSN(stuck)
+				require.True(t, registered, "shard %d must stay registered while its install marker is not durable", stuck)
+
+				n.disks.markerFault.Store(stuckMarkerNoFault)
+				n.churn(stuck, 1, bound)
+				require.True(t, n.wal().IsShardForgotten(stuck), "shard %d must be forgotten once its install marker is durable", stuck)
+				n.crashAndReopen(stuck)
+				require.True(t, n.mounted(stuck).snap.NeedsCatchup(), "shard %d must reopen with NeedsCatchup after it was forgotten", stuck)
+			})
+		}
+	}
+}
+
+// TestNodeSharedWALFencedShardTimeTriggerAndMarkerFault verifies the Design A1
+// time trigger (StuckFenceEscalateAfter with byte trigger disabled) across all
+// shard kinds, plus marker-write-fault safety (never forgetting the shard when
+// persisting install.inprogress fails).
+func TestNodeSharedWALFencedShardTimeTriggerAndMarkerFault(t *testing.T) {
+	for _, kind := range stuckNodeKinds() {
+		t.Run(kind.name, func(t *testing.T) {
+			n := newStuckWALNode(t, 5901)
+			stuck := kind.shard(n)
+			// Configure time-only escalation (5m) with byte trigger disabled.
+			n.node.cfg.StuckFenceEscalateBytes = -1
+			n.node.cfg.StuckFenceEscalateAfter = 5 * time.Minute
+
+			require.NoError(t, n.writeRound(0, false))
+			n.applyKV(0)
+			// Seal at least one segment containing stuck's unflushed records.
+			require.NoError(t, n.wal().SealActiveSegment())
+
+			// Demote stuck to a non-InSync follower and fence it.
+			require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
+			_, _, _, err := n.mounted(stuck).mountedStore().Fence()
+			require.NoError(t, err)
+
+			// First reclaim pass starts the fenced-since monotonic clock.
+			_, err = n.node.ReclaimSharedWAL()
+			require.NoError(t, err)
+			require.False(t, n.mounted(stuck).snap.NeedsCatchup())
+			require.False(t, n.wal().IsShardForgotten(stuck))
+
+			// Just under 5 minutes: must not escalate yet.
+			n.clk.Advance(5*time.Minute - time.Second)
+			n.heartbeat(stuck)
+			_, err = n.node.ReclaimSharedWAL()
+			require.NoError(t, err)
+			require.False(t, n.mounted(stuck).snap.NeedsCatchup())
+			require.False(t, n.wal().IsShardForgotten(stuck))
+
+			// For KV/Idem Pebble shards, inject a marker write fault and verify
+			// escalation refuses to latch NeedsCatchup or call ForgetShard.
+			if kind.kind != ShardKindRun {
+				n.disks.markerFault.Store(stuckMarkerWriteFault)
+				n.clk.Advance(2 * time.Second)
+				n.heartbeat(stuck)
+				_, err = n.node.ReclaimSharedWAL()
+				require.NoError(t, err)
+				require.False(t, n.mounted(stuck).snap.NeedsCatchup(),
+					"must not latch NeedsCatchup when install marker write fails")
+				require.False(t, n.wal().IsShardForgotten(stuck),
+					"must not forget shard in wal.ckpt when install marker write fails")
+				n.disks.markerFault.Store(stuckMarkerNoFault)
+			} else {
+				n.clk.Advance(2 * time.Second)
+				n.heartbeat(stuck)
+			}
+
+			// Crossing 5m with healthy disk escalates immediately and forgets WAL.
+			_, err = n.node.ReclaimSharedWAL()
+			require.NoError(t, err)
+			require.True(t, n.mounted(stuck).snap.NeedsCatchup(), "time trigger must escalate to NeedsCatchup")
+			require.True(t, n.mounted(stuck).replica.NeedsCatchup(), "follower replica must latch NeedsCatchup")
+			require.True(t, n.wal().IsShardForgotten(stuck), "escalated shard must be forgotten in wal.ckpt")
+
+			// Crash-restart preserves NeedsCatchup because install.inprogress was
+			// durably synced before ForgetShard.
+			n.crashAndReopen(stuck)
+			require.True(t, n.mounted(stuck).snap.NeedsCatchup(),
+				"shard %d lost NeedsCatchup across crash-restart", stuck)
+		})
+	}
+}
+
+// TestNodeStuckFenceEscalationNeedsLivePrimary checks that a fenced follower
+// outside InSync escalates only while its primary sends batches or
+// heartbeats.  when the primary goes quiet for longer than the lease TTL, the
+// follower keeps its WAL records, so the controller can still elect it if the
+// primary failed.  when the heartbeats resume, it escalates at once.
+func TestNodeStuckFenceEscalationNeedsLivePrimary(t *testing.T) {
+	const escalateAfter = 10 * time.Second
+	for _, tc := range []struct {
+		name string
+		// quiet stops the heartbeats of the primary before the time trigger.
+		quiet bool
+	}{
+		{
+			name: "heartbeats_arrive",
+		},
+		{
+			name:  "heartbeats_stop_then_resume",
+			quiet: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newStuckWALNode(t, 5951)
+			stuck := n.runs[0]
+			n.node.cfg.StuckFenceEscalateBytes = -1
+			n.node.cfg.StuckFenceEscalateAfter = escalateAfter
+			maxAge := max(n.tbl.LeaseTTL(), 2*defaultIdleHeartbeatInterval)
+			step := maxAge / 4
+			// the last heartbeat comes more than maxAge before the time trigger.
+			stopAt := escalateAfter - maxAge - step
+
+			require.NoError(t, n.writeRound(0, false))
+			n.applyKV(0)
+			require.NoError(t, n.wal().SealActiveSegment())
+			require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
+			_, _, _, err := n.mounted(stuck).mountedStore().Fence()
+			require.NoError(t, err)
+			_, durable, _, _ := n.mounted(stuck).mountedStore().WALState()
+
+			// the primary n2 is ahead of the follower, so each heartbeat has an
+			// LSN gap and the follower stays fenced.
+			heartbeat := func() {
+				t.Helper()
+				payload := EncodeReplBatch(ReplBatchMsg{
+					ShardID:            stuck,
+					Epoch:              n.tbl.Shards[stuck].Epoch,
+					Term:               stuckNodeTerm,
+					PrevLSN:            durable + 100,
+					LeaderCommittedLSN: durable + 100,
+				})
+				respID, resp, err := n.node.HandleRPC(n.ctx, MsgReplBatch, payload)
+				require.NoError(t, err)
+				require.Equal(t, MsgReplAck, respID)
+				ack, err := DecodeReplAck(resp)
+				require.NoError(t, err)
+				require.False(t, ack.OK, "the follower must not apply a heartbeat with an LSN gap")
+			}
+			escalated := func() bool {
+				return n.mounted(stuck).snap.NeedsCatchup()
+			}
+
+			heartbeat()
+			_, err = n.node.ReclaimSharedWAL()
+			require.NoError(t, err)
+			fencedAt := n.clk.MonoNow()
+			lastHeartbeat := fencedAt
+			for n.clk.MonoNow()-fencedAt < escalateAfter+2*maxAge {
+				n.clk.Advance(step)
+				if !tc.quiet || n.clk.MonoNow()-fencedAt <= stopAt {
+					heartbeat()
+					lastHeartbeat = n.clk.MonoNow()
+				}
+				_, err = n.node.ReclaimSharedWAL()
+				require.NoError(t, err)
+				if escalated() {
+					require.GreaterOrEqual(t, n.clk.MonoNow()-fencedAt, escalateAfter, "the follower escalated before the time trigger")
+					break
+				}
+			}
+			if !tc.quiet {
+				require.True(t, escalated(), "a fenced follower that hears from its primary must escalate after %s", escalateAfter)
+				require.True(t, n.wal().IsShardForgotten(stuck), "an escalated shard must be forgotten in wal.ckpt")
+				return
+			}
+			require.False(t, escalated(),
+				"a fenced follower must not escalate when its primary has sent nothing for %s (bound %s)",
+				n.clk.MonoNow()-lastHeartbeat, maxAge)
+			require.False(t, n.wal().IsShardForgotten(stuck), "a follower with a quiet primary must keep its WAL records")
+			require.True(t, n.mounted(stuck).stuckFenced.Load(), "the time trigger must still fire")
+
+			// the primary sends again.  the next reclaim escalates the follower
+			// without a new wait for the time trigger.
+			heartbeat()
+			_, err = n.node.ReclaimSharedWAL()
+			require.NoError(t, err)
+			require.True(t, escalated(), "a fenced follower must escalate once its primary sends again")
+			require.True(t, n.mounted(stuck).replica.NeedsCatchup())
+			require.True(t, n.wal().IsShardForgotten(stuck), "an escalated shard must be forgotten in wal.ckpt")
+		})
+	}
+}
+
+// TestNodeStuckFenceByteTriggerIgnoresQuietPrimary checks that a fenced
+// follower outside InSync that hears nothing from its primary escalates when
+// its pinned WAL bytes pass the byte trigger.  the WAL disk is capped at four
+// times the node bound, so a follower that keeps its segments stops the
+// writes of every healthy shard with ErrWALHalted.  the time trigger is off,
+// not yet due, or already due while the primary is quiet.
+func TestNodeStuckFenceByteTriggerIgnoresQuietPrimary(t *testing.T) {
+	for _, kind := range stuckNodeKinds() {
+		for _, tc := range []struct {
+			name string
+			// escalateAfter returns StuckFenceEscalateAfter for the contact
+			// bound maxAge.
+			escalateAfter func(maxAge time.Duration) time.Duration
+			// due is true when the time trigger fires before the byte trigger.
+			due bool
+		}{
+			{
+				name:          "time_trigger_off",
+				escalateAfter: func(time.Duration) time.Duration { return -1 },
+			},
+			{
+				name:          "time_trigger_not_due",
+				escalateAfter: func(time.Duration) time.Duration { return DefaultStuckFenceEscalateAfter },
+			},
+			{
+				name:          "time_trigger_due",
+				escalateAfter: func(maxAge time.Duration) time.Duration { return maxAge },
+				due:           true,
+			},
+		} {
+			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
+				n := newStuckWALNode(t, 5961)
+				stuck := kind.shard(n)
+				maxAge := max(n.tbl.LeaseTTL(), 2*defaultIdleHeartbeatInterval)
+				escalateAfter := tc.escalateAfter(maxAge)
+				n.node.cfg.StuckFenceEscalateAfter = escalateAfter
+				bound, rounds := stuckNodeBound(n, kind.kind)
+				n.disks.walFS.SetCapacityLimit(4 * bound)
+
+				require.NoError(t, n.writeRound(0, false))
+				n.applyKV(0)
+				require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
+				_, _, _, err := n.mounted(stuck).mountedStore().Fence()
+				require.NoError(t, err)
+				n.heartbeat(stuck)
+				_, err = n.node.ReclaimSharedWAL()
+				require.NoError(t, err)
+				fencedAt := n.clk.MonoNow()
+
+				// the primary goes quiet for longer than the contact bound.
+				n.quiet = true
+				n.clk.Advance(maxAge + stuckNodeRoundStep)
+				_, err = n.node.ReclaimSharedWAL()
+				require.NoError(t, err)
+				require.False(t, n.mounted(stuck).replica.heardFromPrimary(stuckNodeTerm, n.clk.MonoNow(), maxAge))
+				require.False(t, n.mounted(stuck).snap.NeedsCatchup(),
+					"a follower below the byte trigger must not escalate while its primary is quiet")
+				require.Equal(t, tc.due, n.mounted(stuck).stuckFenced.Load(),
+					"only a due time trigger can fire below the byte trigger")
+
+				reclaimedBefore := n.wal().Stats().ReclaimedSegments
+				n.maxDisk = 0
+				n.churn(stuck, rounds, bound)
+				require.False(t, n.mounted(stuck).replica.heardFromPrimary(stuckNodeTerm, n.clk.MonoNow(), maxAge))
+				if !tc.due && escalateAfter > 0 {
+					require.Less(t, n.clk.MonoNow()-fencedAt, escalateAfter, "the time trigger must not be due")
+				}
+				require.LessOrEqual(t, n.maxDisk, bound,
+					"node WAL grew past the bound while %s shard %d is fenced and its primary is quiet", kind.name, stuck)
+				require.True(t, n.mounted(stuck).snap.NeedsCatchup(),
+					"the byte trigger must escalate a fenced follower with a quiet primary")
+				require.True(t, n.mounted(stuck).replica.NeedsCatchup())
+				require.True(t, n.wal().IsShardForgotten(stuck), "an escalated shard must be forgotten in wal.ckpt")
+				require.GreaterOrEqual(t, n.wal().Stats().ReclaimedSegments-reclaimedBefore, int64(rounds/2),
+					"ReclaimSharedWAL did not free the segments of the escalated shard")
+			})
+		}
+	}
+}
+
+// TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover verifies Item #9 end to
+// end on a 2-node RF=2 cluster:
+//  1. ShardReport.Stuck round-trips cleanly over JSON/RPC wire encoding.
+//  2. A fenced InSync follower hitting the stuck trigger reports Stuck=true
+//     and does NOT escalate locally while still in InSync.
+//  3. Controller observes Stuck=true with len(InSync) > 1 and healthy primary,
+//     and proposes CmdShrinkInSync.
+//  4. Once the follower observes removal from InSync, A1 local escalation
+//     writes durable install.inprogress, latches NeedsCatchup, forgets the
+//     shard, reclaims pinned WAL segments, catches up via snapshot from the
+//     primary, and rejoins InSync with all data intact.
+func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
+	// Verify wire round-trip of ShardReport.Stuck.
+	wireRep := NodeReport{
+		NodeID: "n2",
+		BootID: "n2-boot",
+		Shards: map[uint32]ShardReport{
+			1: {ShardID: 1, Role: "follower", Term: 1, Stuck: true},
+		},
+	}
+	raw, err := EncodeReportReq(wireRep)
+	require.NoError(t, err)
+	decoded, err := DecodeReportReq(raw)
+	require.NoError(t, err)
+	require.True(t, decoded.Shards[1].Stuck, "ShardReport.Stuck must survive wire encode/decode")
+
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(6101)
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "n1",
+		LeaderAddr: "n1",
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+
+	transport := NewMemTransport(clk)
+	for _, id := range []string{"n1", "n2"} {
+		_, err := coord.Propose(ctx, Command{
+			Type: CmdRegisterNode,
+			Node: NodeRow{
+				ID:     id,
+				Addr:   id,
+				AZ:     "az-" + id,
+				BootID: id + "-boot-1",
+				Voter:  true,
+			},
+		})
+		require.NoError(t, err)
+	}
+	tbl, err := coord.Propose(ctx, Command{
+		Type:          CmdInit,
+		RF:            2,
+		NumRunShards:  2,
+		NumIdemShards: 1,
+	})
+	require.NoError(t, err)
+	// Ensure deterministic primary=n1, replicas=[n1,n2], inSync=[n1,n2] for every shard.
+	for _, sid := range slices.Sorted(maps.Keys(tbl.Shards)) {
+		sr := tbl.Shards[sid]
+		if sr.Primary != "n1" {
+			tbl, err = coord.Propose(ctx, Command{
+				Type:            CmdElectPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sr.Epoch,
+				ExpectedTerm:    sr.Term,
+				NodeID:          "n1",
+				CandidateBootID: "n1-boot-1",
+				CandidateTerm:   sr.MinCommittedTerm,
+				NewInSync:       []string{"n1", "n2"},
+			})
+			require.NoError(t, err)
+		}
+	}
+
+	allShards := slices.Sorted(maps.Keys(tbl.Shards))
+	disks1 := newStuckNodeDisks(rng.Derive("n1"), allShards)
+	disks2 := newStuckNodeDisks(rng.Derive("n2"), allShards)
+
+	makeNode := func(id string, d *stuckNodeDisks) *Node {
+		nd, err := NewNode(NodeConfig{
+			NodeID:                  id,
+			Addr:                    id,
+			AZ:                      "az-" + id,
+			BootID:                  id + "-boot-1",
+			Voter:                   true,
+			WALFS:                   d.walFS,
+			WALSegmentBytes:         stuckNodeSegBytes,
+			WALKeepReplayBytes:      0,
+			DisableLZ4WAL:           true,
+			ShardFSFactory:          d.shardFiles,
+			IdemPebbleFS:            d.pebbleFS(d.idPebble),
+			KVPebbleFS:              d.pebbleFS(d.kvPebble),
+			Clock:                   clk,
+			Coordinator:             coord,
+			Transport:               transport.Client(id),
+			KeyTTL:                  time.Hour,
+			RunMaintInterval:        -1,
+			KVSweepInterval:         time.Hour,
+			AckTimeout:              30 * time.Second,
+			StuckFenceEscalateBytes: -1,
+			StuckFenceEscalateAfter: 10 * time.Second,
+			EngineOpts: []engine.Option{
+				engine.WithArenaBytes(8 << 20),
+				engine.WithMaxRuns(1024),
+			},
+		})
+		require.NoError(t, err)
+		transport.Register(id, nd.HandleRPC)
+		t.Cleanup(func() { _ = nd.Close() })
+		return nd
+	}
+
+	n1 := makeNode("n1", disks1)
+	n2 := makeNode("n2", disks2)
+	sid := tbl.RunShardIDs[0]
+	healthyRun := tbl.RunShardIDs[1]
+
+	ctrl := NewController(coord, ControllerConfig{
+		Clock: clk,
+		PrimaryShrinkFunc: func(ctx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
+			if primaryNodeID == "n1" {
+				return n1.Replica(shardID).ProposeShrinkMember(ctx, targetNodeID, expectedTerm, expectedEpoch)
+			}
+			return n2.Replica(shardID).ProposeShrinkMember(ctx, targetNodeID, expectedTerm, expectedEpoch)
+		},
+	})
+
+	// Wait for n1 to confirm term barriers on ALL shards with n2 and open as primary.
+	require.Eventually(t, func() bool {
+		clk.Advance(50 * time.Millisecond)
+		cur := coord.Table()
+		_ = n1.ReconcileTable(ctx, cur)
+		_ = n2.ReconcileTable(ctx, cur)
+		_, _ = n1.SendReport(ctx)
+		_, _ = n2.SendReport(ctx)
+		cur = coord.Table()
+		for _, id := range allShards {
+			sr := cur.Shards[id]
+			if sr.Primary != "n1" || sr.MinCommittedTerm != sr.Term || !slices.Contains(sr.InSync, "n2") || !n1.Replica(id).IsOpen() {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Write committed runs on primary n1 (replicated to n2).
+	var created []ulid.ULID
+	for i := range 4 {
+		id := ulid.MustNew(uint64(clk.NowMS()+int64(i)), bytes.NewReader(rng.Bytes(10)))
+		_, err := n1.Engine(sid).CreateRecord(ctx, statestore.CreateRecordReq{
+			ID:     id,
+			Meta:   statestore.RecordMeta{ID: id},
+			Events: [][]byte{rng.Bytes(stuckNodeBlobBytes)},
+		})
+		require.NoError(t, err)
+		created = append(created, id)
+	}
+	// Seal n2's WAL so sid has an unflushed record in a sealed segment.
+	require.NoError(t, n2.WALCoordinator().WAL().SealActiveSegment())
+	// Also write enough on healthyRun to produce additional sealed segments on n2.
+	var healthyCreated []ulid.ULID
+	for i := range 10 {
+		id := ulid.MustNew(uint64(clk.NowMS()+100+int64(i)), bytes.NewReader(rng.Bytes(10)))
+		_, err := n1.Engine(healthyRun).CreateRecord(ctx, statestore.CreateRecordReq{
+			ID:     id,
+			Meta:   statestore.RecordMeta{ID: id},
+			Events: [][]byte{rng.Bytes(stuckNodeBlobBytes)},
+		})
+		require.NoError(t, err)
+		healthyCreated = append(healthyCreated, id)
+	}
+	// Ensure n2 has received and applied the replicated commits before flushing.
+	require.NoError(t, n2.Engine(healthyRun).FlushPendingReplicated())
+	for _, id := range healthyCreated {
+		require.Eventually(t, func() bool {
+			_ = n2.Engine(healthyRun).FlushPendingReplicated()
+			return n2.Engine(healthyRun).FlushRun(id) == nil
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+
+	// Ensure n2 has reconciled the latest table version BEFORE fencing sid so
+	// subsequent SendReport replies do not trigger an async ReconcileTable that
+	// unfences the simulated stuck follower.
+	latestTbl := coord.Table()
+	require.NoError(t, n1.ReconcileTable(ctx, latestTbl))
+	require.NoError(t, n2.ReconcileTable(ctx, latestTbl))
+	_, err = n1.SendReport(ctx)
+	require.NoError(t, err)
+	_, err = n2.SendReport(ctx)
+	require.NoError(t, err)
+
+	// Partition replication traffic between n1 and n2 while both still report
+	// to the coordinator, then fence n2 on sid (simulating a fenced InSync
+	// follower whose replication/catchup stream cannot make progress).
+	transport.Partition("n1", "n2")
+	n2.mu.RLock()
+	ms2 := n2.replicas[sid]
+	n2.mu.RUnlock()
+	_, _, _, err = ms2.mountedStore().Fence()
+	require.NoError(t, err)
+
+	// First report starts the fenced-since timer; advance past
+	// StuckFenceEscalateAfter (10s) in lease-preserving steps so n1 keeps its
+	// primary lease live.
+	_, err = n1.SendReport(ctx)
+	require.NoError(t, err)
+	_, err = n2.SendReport(ctx)
+	require.NoError(t, err)
+	require.False(t, coord.LatestReports()["n2"].Report.Shards[sid].Stuck)
+
+	for range 22 {
+		clk.Advance(500 * time.Millisecond)
+		_, err = n1.SendReport(ctx)
+		require.NoError(t, err)
+		_, err = n2.SendReport(ctx)
+		require.NoError(t, err)
+	}
+	require.True(t, ms2.mountedStore().IsFenced(), "n2 shard %d must still be fenced", sid)
+	_, err = n2.ReclaimSharedWAL()
+	require.NoError(t, err)
+
+	// While still in InSync: MUST report Stuck=true and MUST NOT locally escalate!
+	require.True(t, coord.LatestReports()["n2"].Report.Shards[sid].Stuck,
+		"fenced InSync follower must report ShardReport.Stuck=true")
+	require.False(t, ms2.snap.NeedsCatchup(),
+		"Design A1 MUST NOT locally escalate while follower is still in InSync")
+	require.False(t, n2.WALCoordinator().WAL().IsShardForgotten(sid),
+		"InSync follower must not be forgotten before controller shrinks InSync")
+
+	// Controller step shrinks stuck n2 out of InSync.
+	require.NoError(t, ctrl.Step(ctx))
+	afterShrink := coord.Table()
+	require.Equal(t, []string{"n1"}, afterShrink.Shards[sid].InSync,
+		"controller must shrink stuck InSync follower out of InSync")
+
+	// n2 observes removal from InSync in ReconcileTable -> A1 escalates locally,
+	// persists durable install.inprogress, forgets shard, reclaims pinned WAL,
+	// and kicks off snapshot catchup!
+	require.NoError(t, n1.ReconcileTable(ctx, afterShrink))
+	// the partition drops the heartbeats of n1.  n2 records one, as it does
+	// from a live primary whose records it cannot apply, or it does not
+	// escalate.
+	ms2.replica.notePrimaryContact(afterShrink.Shards[sid].Term)
+	require.NoError(t, n2.ReconcileTable(ctx, afterShrink))
+	require.True(t, ms2.snap.NeedsCatchup() || n2.metrics.stuckFencedEscalations.Load() >= 1,
+		"n2 must escalate once shrunk out of InSync")
+	require.GreaterOrEqual(t, n2.metrics.stuckFencedEscalations.Load(), uint64(1))
+
+	// Reclaim frees the previously pinned sealed WAL segments on n2 while
+	// still partitioned from n1.
+	reclaimed, err := n2.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.Greater(t, reclaimed, 0, "pinned sealed WAL segments must be reclaimed after A1 escalation")
+
+	// Heal the n1 <-> n2 link so background snapshot catchup completes and
+	// primary n1 expands n2 back into InSync.
+	transport.Heal("n1", "n2")
+	require.Eventually(t, func() bool {
+		clk.Advance(200 * time.Millisecond)
+		_, _ = n1.SendReport(ctx)
+		_, _ = n2.SendReport(ctx)
+		cur := coord.Table()
+		_ = n1.ReconcileTable(ctx, cur)
+		_ = n2.ReconcileTable(ctx, cur)
+		return slices.Contains(cur.Shards[sid].InSync, "n2") && !ms2.replica.NeedsCatchup()
+	}, 10*time.Second, 20*time.Millisecond, "recovered follower must catch up and rejoin InSync")
+
+	// Verify n2 recovered all committed records written on n1.
+	for _, id := range created {
+		ok, err := n2.Engine(sid).RecordExists(ctx, id)
+		require.NoError(t, err)
+		require.True(t, ok, "recovered follower missing run %s", id)
+	}
+}
+
+// TestNodeSharedWALFencedEscalationSafetyExclusions verifies that Design A1 and
+// Item #9 never escalate or shrink:
+//  1. A serving primary (even if fenced past byte and time triggers).
+//  2. A shard with no primary or with node in PreBarrierInSync / Expanding.
+//  3. The sole remaining InSync member (len(InSync) == 1).
+//  4. An InSync follower when the primary does not cover CommittedLSN.
+func TestNodeSharedWALFencedEscalationSafetyExclusions(t *testing.T) {
+	ctx := context.Background()
+	n := newStuckWALNode(t, 6201)
+	sid := n.runs[0]
+	n.node.cfg.StuckFenceEscalateBytes = stuckNodeSegBytes
+	n.node.cfg.StuckFenceEscalateAfter = 5 * time.Second
+
+	require.NoError(t, n.writeRound(0, false))
+	n.applyKV(0)
+	require.NoError(t, n.wal().SealActiveSegment())
+	// Fence primary sid and advance past both byte & time bounds.
+	_, _, _, err := n.mounted(sid).mountedStore().Fence()
+	require.NoError(t, err)
+	n.clk.Advance(time.Minute)
+	_, err = n.node.ReclaimSharedWAL()
+	require.NoError(t, err)
+	require.False(t, n.mounted(sid).snap.NeedsCatchup(), "primary must NEVER escalate")
+	require.False(t, n.wal().IsShardForgotten(sid), "primary must NEVER be forgotten")
+	require.False(t, n.mounted(sid).stuckFenced.Load(), "primary must NEVER report Stuck")
+
+	// Exclude PreBarrierInSync and Expanding members from local A1 escalation.
+	for _, tc := range []struct {
+		name  string
+		setup func(sr *ShardRow)
+	}{
+		{
+			name: "in_sync",
+			setup: func(sr *ShardRow) {
+				sr.Primary = "n2"
+				sr.Replicas = []string{"n2", "n1"}
+				sr.InSync = []string{"n2", "n1"}
+			},
+		},
+		{
+			name: "pre_barrier_in_sync",
+			setup: func(sr *ShardRow) {
+				sr.Primary = "n2"
+				sr.Replicas = []string{"n2", "n1"}
+				sr.InSync = []string{"n2"}
+				sr.PreBarrierInSync = []string{"n1"}
+			},
+		},
+		{
+			name: "expanding",
+			setup: func(sr *ShardRow) {
+				sr.Primary = "n2"
+				sr.Replicas = []string{"n2", "n1"}
+				sr.InSync = []string{"n2"}
+				sr.Expanding = []string{"n1"}
+			},
+		},
+		{
+			name: "no_primary",
+			setup: func(sr *ShardRow) {
+				sr.Primary = ""
+				sr.Replicas = []string{"n1"}
+				sr.InSync = []string{"n1"}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := n.tbl.Clone()
+			tbl.Version += 10
+			sr := tbl.Shards[sid]
+			tc.setup(&sr)
+			tbl.Shards[sid] = sr
+			n.node.advanceTable(tbl, true)
+			n.clk.Advance(time.Minute)
+			n.heartbeat(sid)
+			_, err := n.node.ReclaimSharedWAL()
+			require.NoError(t, err)
+			require.False(t, n.mounted(sid).snap.NeedsCatchup(), "%s must NOT locally escalate", tc.name)
+			require.False(t, n.wal().IsShardForgotten(sid), "%s must NOT be forgotten", tc.name)
+		})
+	}
+
+	// Controller exclusions: never shrink sole InSync member, primary, or when
+	// primary lacks commit coverage.
+	clk := sim.NewSimClock(time.Date(2026, 12, 7, 2, 0, 0, 0, time.UTC))
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{Clock: clk, LeaderID: "n1", LeaderAddr: "n1"})
+	t.Cleanup(func() { _ = coord.Close() })
+	for _, id := range []string{"n1", "n2"} {
+		_, err := coord.Propose(ctx, Command{
+			Type: CmdRegisterNode,
+			Node: NodeRow{ID: id, Addr: id, AZ: "az-" + id, BootID: id + "-b1", Voter: true},
+		})
+		require.NoError(t, err)
+	}
+	tbl, err := coord.Propose(ctx, Command{Type: CmdInit, RF: 2, NumRunShards: 1})
+	require.NoError(t, err)
+	s0 := tbl.RunShardIDs[0]
+	sr := tbl.Shards[s0]
+	if sr.Term == 0 {
+		tbl, err = coord.Propose(ctx, Command{
+			Type:            CmdElectPrimary,
+			ShardID:         s0,
+			ExpectedEpoch:   sr.Epoch,
+			ExpectedTerm:    sr.Term,
+			NodeID:          "n1",
+			CandidateBootID: "n1-b1",
+			CandidateTerm:   sr.MinCommittedTerm,
+			NewInSync:       []string{"n1", "n2"},
+		})
+		require.NoError(t, err)
+		sr = tbl.Shards[s0]
+	}
+	tbl, err = coord.Propose(ctx, Command{
+		Type: CmdConfirmTermBarrier, ShardID: s0, ExpectedEpoch: sr.Epoch, ExpectedTerm: sr.Term,
+		Term: sr.Term, ProposerNodeID: sr.Primary, ProposerBootID: sr.PrimaryBootID,
+	})
+	require.NoError(t, err)
+	sr = tbl.Shards[s0]
+	primary := sr.Primary
+	follower := "n2"
+	if primary == "n2" {
+		follower = "n1"
+	}
+
+	// Report Stuck=true on follower, but primary DurableLSN < CommittedLSN -> must NOT shrink!
+	_, err = coord.Report(ctx, NodeReport{
+		NodeID: primary, BootID: primary + "-b1", SentMono: clk.MonoNow(),
+		Shards: map[uint32]ShardReport{
+			s0: {ShardID: s0, Role: "primary", Open: true, Term: sr.Term, DurableLSN: 5, CommittedLSN: 10},
+		},
+	})
+	require.NoError(t, err)
+	_, err = coord.Report(ctx, NodeReport{
+		NodeID: follower, BootID: follower + "-b1", SentMono: clk.MonoNow(),
+		Shards: map[uint32]ShardReport{
+			s0: {ShardID: s0, Role: "follower", Term: sr.Term, Stuck: true},
+		},
+	})
+	require.NoError(t, err)
+	ctrl := NewController(coord, ControllerConfig{Clock: clk})
+	require.NoError(t, ctrl.Step(ctx))
+	require.Len(t, coord.Table().Shards[s0].InSync, 2, "must not shrink when primary does not cover CommittedLSN")
+
+	// Shrink to sole InSync member (now primary covers CommittedLSN).
+	_, err = coord.Report(ctx, NodeReport{
+		NodeID: primary, BootID: primary + "-b1", SentMono: clk.MonoNow(),
+		Shards: map[uint32]ShardReport{
+			s0: {ShardID: s0, Role: "primary", Open: true, Term: sr.Term, DurableLSN: 10, CommittedLSN: 10},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Step(ctx))
+	require.Equal(t, []string{primary}, coord.Table().Shards[s0].InSync)
+
+	// Even if sole InSync primary reports Stuck=true, controller must NEVER shrink it.
+	_, err = coord.Report(ctx, NodeReport{
+		NodeID: primary, BootID: primary + "-b1", SentMono: clk.MonoNow(),
+		Shards: map[uint32]ShardReport{
+			s0: {ShardID: s0, Role: "primary", Open: true, Term: sr.Term, DurableLSN: 10, CommittedLSN: 10, Stuck: true},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.Step(ctx))
+	require.Equal(t, []string{primary}, coord.Table().Shards[s0].InSync, "sole InSync member must NEVER be shrunk")
+}
+
+// TestNodeStartupWALReclaimAcrossQuickRestarts verifies Bug E (Item #7):
+// walReclaimLoop runs an immediate startup reclaim pass right after initial
+// ReconcileTable mounts local shards, so obsolete sealed WAL segments are
+// reclaimed across quick restarts (<30s) without waiting for the 30s ticker.
+func TestNodeStartupWALReclaimAcrossQuickRestarts(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 7, 3, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(6301)
+
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "n1",
+		LeaderAddr: "n1",
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+	_, err := coord.Propose(ctx, Command{
+		Type: CmdRegisterNode,
+		Node: NodeRow{ID: "n1", Addr: "n1", AZ: "az-a", BootID: "n1-boot-1", Voter: true},
+	})
+	require.NoError(t, err)
+	tbl, err := coord.Propose(ctx, Command{
+		Type:          CmdInit,
+		RF:            1,
+		NumRunShards:  1,
+		NumIdemShards: 1,
+	})
+	require.NoError(t, err)
+	allShards := slices.Sorted(maps.Keys(tbl.Shards))
+	disks := newStuckNodeDisks(rng, allShards)
+
+	openAndStart := func(bootSeq int) *Node {
+		bootID := fmt.Sprintf("n1-boot-%d", bootSeq)
+		nd, err := NewNode(NodeConfig{
+			NodeID:             "n1",
+			Addr:               "n1",
+			AZ:                 "az-a",
+			BootID:             bootID,
+			Voter:              true,
+			WALFS:              disks.walFS,
+			WALSegmentBytes:    stuckNodeSegBytes,
+			WALKeepReplayBytes: 0,
+			DisableLZ4WAL:      true,
+			ShardFSFactory:     disks.shardFiles,
+			IdemPebbleFS:       disks.pebbleFS(disks.idPebble),
+			KVPebbleFS:         disks.pebbleFS(disks.kvPebble),
+			Clock:              clk,
+			Coordinator:        coord,
+			KeyTTL:             time.Hour,
+			RunMaintInterval:   -1,
+			KVSweepInterval:    time.Hour,
+			EngineOpts: []engine.Option{
+				engine.WithArenaBytes(8 << 20),
+				engine.WithMaxRuns(1024),
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, nd.Start(ctx))
+		// Promote any restarted RF=1 shard if needed via Controller.
+		ctrl := NewController(coord, ControllerConfig{Clock: clk})
+		for range 8 {
+			clk.Advance(time.Second)
+			_, _ = nd.SendReport(ctx)
+			_ = ctrl.Step(ctx)
+			_ = nd.ReconcileTable(ctx, coord.Table())
+			_, _ = nd.SendReport(ctx)
+		}
+		return nd
+	}
+
+	runSID := tbl.RunShardIDs[0]
+	for restart := 1; restart <= 3; restart++ {
+		nd := openAndStart(restart)
+		require.Eventually(t, func() bool {
+			return nd.Replica(runSID) != nil && nd.Replica(runSID).IsOpen()
+		}, 5*time.Second, 10*time.Millisecond)
+
+		// Write enough runs and flush them to cold to roll multiple sealed WAL
+		// segments without advancing the SimClock anywhere near 30s.
+		for i := range 24 {
+			id := ulid.MustNew(uint64(clk.NowMS()+int64(restart*1000+i)), bytes.NewReader(rng.Bytes(10)))
+			_, err := nd.Engine(runSID).CreateRecord(ctx, statestore.CreateRecordReq{
+				ID:     id,
+				Meta:   statestore.RecordMeta{ID: id},
+				Events: [][]byte{rng.Bytes(stuckNodeBlobBytes)},
+			})
+			require.NoError(t, err)
+			require.NoError(t, nd.Engine(runSID).FlushRun(id))
+		}
+		require.GreaterOrEqual(t, nd.WALCoordinator().WAL().Stats().SealedSegments, 2,
+			"restart %d should produce sealed WAL segments before closing", restart)
+		require.NoError(t, nd.Close())
+
+		// Quick restart: advance clock by only 2 seconds before opening (well
+		// under the 30s periodic walReclaimLoop tick; openAndStart advances 8s
+		// total to satisfy WaitLeaseBeforeOpen without ever reaching 30s).
+		clk.Advance(2 * time.Second)
+		reopened := openAndStart(restart*10 + 1)
+		require.True(t, reopened.Replica(runSID).IsOpen(), "restarted primary must be open")
+		// Do NOT advance clock by 30s and do NOT call ReclaimSharedWAL manually:
+		// walReclaimLoop's startup/unfence pass must reclaim obsolete sealed segments!
+		require.Eventually(t, func() bool {
+			return reopened.WALCoordinator().WAL().Stats().ReclaimedSegments > 0
+		}, 5*time.Second, 10*time.Millisecond,
+			"restart %d: startup WAL reclaim did not free obsolete sealed segments without waiting 30s", restart)
+		require.NoError(t, reopened.Close())
+		clk.Advance(2 * time.Second)
+	}
+}
+
+// TestNodeParallelMountPreReservesRunIndexBudget verifies Item #4:
+// mountShardsParallel pre-reserves each planned Run shard's initial RunIndex
+// footprint from n.runIndexBudget BEFORE launching workers, so an early shard
+// whose cold/WAL recovery grows its RunIndex cannot starve sibling Run shards'
+// initial RunIndex allocations.
+func TestNodeParallelMountPreReservesRunIndexBudget(t *testing.T) {
+	const (
+		numShards   = 4
+		numSprigs   = 2
+		initialRuns = 16
+	)
+	perShardInit, err := engine.EstimateInitialRunIndexBytes(0, initialRuns, numSprigs)
+	require.NoError(t, err)
+	require.Greater(t, perShardInit, int64(0))
+
+	// Budget holds all 4 shards' initial allocations PLUS room for only 1 sprig
+	// doubling (~perShardInit). Without upfront pre-reservation, Shard 1
+	// recovering >100 runs would grow its sprigs to consume >3*perShardInit,
+	// starving Shards 2..4 of their initial perShardInit allocation!
+	budgetBytes := int64(numShards)*perShardInit + perShardInit
+
+	for _, concurrency := range []int{1, 4} {
+		t.Run(fmt.Sprintf("workers=%d", concurrency), func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Date(2026, 12, 7, 4, 0, 0, 0, time.UTC))
+			rng := sim.NewRand(6401)
+			coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{Clock: clk, LeaderID: "n1", LeaderAddr: "n1"})
+			t.Cleanup(func() { _ = coord.Close() })
+			_, err := coord.Propose(ctx, Command{
+				Type: CmdRegisterNode,
+				Node: NodeRow{ID: "n1", Addr: "n1", AZ: "az-a", BootID: "n1-b1", Voter: true},
+			})
+			require.NoError(t, err)
+			tbl, err := coord.Propose(ctx, Command{
+				Type:         CmdInit,
+				RF:           1,
+				NumRunShards: numShards,
+			})
+			require.NoError(t, err)
+			tbl = tbl.Clone()
+			tbl.Version++
+			for sid, sr := range tbl.Shards {
+				sr.Primary = "n1"
+				sr.PrimaryBootID = "n1-b1"
+				sr.Replicas = []string{"n1"}
+				sr.InSync = []string{"n1"}
+				sr.Term = 1
+				sr.MinCommittedTerm = 1
+				sr.Epoch = 1
+				tbl.Shards[sid] = sr
+			}
+			shardIDs := slices.Sorted(maps.Keys(tbl.Shards))
+			disks := newStuckNodeDisks(rng, shardIDs)
+
+			// First boot with generous budget: populate shard 1 with enough runs
+			// that recovering it grows both sprigs multiple times.
+			seedNode, err := NewNode(NodeConfig{
+				NodeID:              "n1",
+				Addr:                "n1",
+				AZ:                  "az-a",
+				BootID:              "n1-b1",
+				Voter:               true,
+				WALFS:               disks.walFS,
+				WALSegmentBytes:     1 << 20,
+				DisableLZ4WAL:       true,
+				ShardFSFactory:      disks.shardFiles,
+				Clock:               clk,
+				KeyTTL:              time.Hour,
+				RunMaintInterval:    -1,
+				RunIndexBudgetBytes: budgetBytes * 16,
+				EngineOpts: []engine.Option{
+					engine.WithArenaBytes(8 << 20),
+					engine.WithNumSprigs(numSprigs),
+					engine.WithInitialMaxRuns(initialRuns),
+				},
+			})
+			require.NoError(t, err)
+			for _, sid := range shardIDs {
+				_, err = seedNode.WALCoordinator().WAL().AppendTermBarrier(sid, 1, 0, 0)
+				require.NoError(t, err)
+			}
+			require.NoError(t, seedNode.ReconcileTable(ctx, tbl))
+			for _, sid := range shardIDs {
+				seedNode.Replica(sid).OnReportAckTagged(1, 1, clk.MonoNow(), stuckNodeLeaseTTL, clk.NowMS())
+			}
+			heavyShard := shardIDs[0]
+			for i := range 64 {
+				id := ulid.MustNew(uint64(clk.NowMS()+int64(i)), bytes.NewReader(rng.Bytes(10)))
+				_, err := seedNode.Engine(heavyShard).CreateRecord(ctx, statestore.CreateRecordReq{
+					ID:     id,
+					Meta:   statestore.RecordMeta{ID: id},
+					Events: [][]byte{[]byte("payload")},
+				})
+				require.NoError(t, err)
+			}
+			require.NoError(t, seedNode.Close())
+
+			// Restart with tight budgetBytes: pre-reservation MUST ensure all 4
+			// Run shards reserve their initial footprint cleanly without
+			// heavyShard starving shards 2..4!
+			reopened, err := NewNode(NodeConfig{
+				NodeID:              "n1",
+				Addr:                "n1",
+				AZ:                  "az-a",
+				BootID:              "n1-b2",
+				Voter:               true,
+				WALFS:               disks.walFS,
+				WALSegmentBytes:     1 << 20,
+				DisableLZ4WAL:       true,
+				ShardFSFactory:      disks.shardFiles,
+				Clock:               clk,
+				KeyTTL:              time.Hour,
+				RunMaintInterval:    -1,
+				MountConcurrency:    concurrency,
+				RunIndexBudgetBytes: budgetBytes,
+				EngineOpts: []engine.Option{
+					engine.WithArenaBytes(8 << 20),
+					engine.WithNumSprigs(numSprigs),
+					engine.WithInitialMaxRuns(initialRuns),
+				},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+
+			// Reconcile mounts all 4 shards via mountShardsParallel. Both
+			// heavyShard (via replay overdraft) and all 3 sibling Run shards
+			// (via atomic WithPreReservedRunIndexBytes handoff) MUST mount cleanly!
+			require.NoError(t, reopened.ReconcileTable(ctx, tbl))
+			require.NotNil(t, reopened.Engine(heavyShard),
+				"heavy Run shard %d must mount cleanly via replay overdraft", heavyShard)
+			for _, sid := range shardIDs[1:] {
+				require.NotNil(t, reopened.Engine(sid),
+					"sibling Run shard %d must mount cleanly via initial budget pre-reservation", sid)
+			}
+			// Verify no pre-reserved bytes were leaked in RunIndexBudget.
+			var sumAllocated int64
+			for _, sid := range shardIDs {
+				if eng := reopened.Engine(sid); eng != nil {
+					sumAllocated += eng.IndexStats().AllocatedBytes
+				}
+			}
+			require.Equal(t, sumAllocated, reopened.RunIndexBudget().UsedBytes(),
+				"RunIndexBudget.UsedBytes must equal mounted engines' allocated bytes (zero leak)")
+
+			// Verify Phase 2A RunIndex overdraft debug fields and metrics export cleanly.
+			status := reopened.Status()
+			require.Equal(t, reopened.RunIndexBudget().ReplayOverdrafts(), status.RunIndexReplayOverdrafts)
+			require.Equal(t, reopened.RunIndexBudget().OverdraftBytes(), status.RunIndexOverdraftBytes)
+			require.Equal(t, reopened.RunIndexBudget().PeakOverdraftBytes(), status.RunIndexPeakOverdraftBytes)
+			reopened.FlushMetrics(ctx, true)
+			reopened.FlushMetrics(ctx, false)
+		})
+	}
+}
+
+// TestNodeSharedWALNonPebbleIdemEscalateSurvivesCrashRestart is a regression
+// test for HIGH 2C #3 and MEDIUM 2C #5: a non-Pebble (SnapFS-backed) IdemStore
+// escalated via EscalateStuckFenced must persist install.inprogress, stay
+// forgotten across a crash-restart even when an earlier idem.snap matches the
+// WAL reset anchor, never clear install.inprogress on reopen, refuse Unfence
+// while NeedsCatchup is latched, and return (true, nil) only on the first
+// escalation transition.
+func TestNodeSharedWALNonPebbleIdemEscalateSurvivesCrashRestart(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 7, 5, 0, 0, 0, time.UTC))
+	rng := sim.NewRand(7701)
+
+	walFS := sim.NewSimFS(rng.Derive("wal"))
+	snapFS := sim.NewSimFS(rng.Derive("idem-snap"))
+	const shardID = uint32(11)
+
+	openStack := func() (*wal.WAL, *wal.NodeWALCoordinator, *IdemStore) {
+		w, err := wal.Open(walFS,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithSegmentBytes(stuckNodeSegBytes),
+			wal.WithLZ4(false),
+		)
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		idem, err := NewIdemStore(IdemStoreConfig{
+			ShardID:        shardID,
+			Clock:          clk,
+			WALCoord:       coord,
+			SnapFS:         snapFS,
+			DefaultTTL:     time.Hour,
+			CommitTracking: true,
+			StartFenced:    true,
+		})
+		require.NoError(t, err)
+		return w, coord, idem
+	}
+
+	// Build a valid idempotency snapshot payload from a temporary in-memory
+	// source store and restore it into idem1 so idem.snap exists and matches
+	// the WAL reset anchor (the exact condition where non-Pebble
+	// rebuildFromWAL used to clear install.inprogress when RegisterShard had
+	// already cleared wal.IsShardForgotten).
+	srcIdem, err := NewIdemStore(IdemStoreConfig{
+		ShardID:    shardID,
+		Clock:      clk,
+		DefaultTTL: time.Hour,
+	})
+	require.NoError(t, err)
+	id := ulid.MustNew(uint64(clk.NowMS()), bytes.NewReader(rng.Bytes(10)))
+	_, _, err = srcIdem.Claim(ctx, "acct-1", "k-1", id, time.Hour)
+	require.NoError(t, err)
+	snapPayload, err := srcIdem.Snapshot()
+	require.NoError(t, err)
+	require.NoError(t, srcIdem.Close())
+
+	w1, coord1, idem1 := openStack()
+	require.NoError(t, idem1.Restore(snapPayload, 1, 1, 0x1234))
+	require.False(t, idem1.NeedsCatchup())
+
+	// Fence the follower and escalate it as stuck.
+	_, _, _, err = idem1.Fence()
+	require.NoError(t, err)
+	require.True(t, idem1.IsFenced())
+
+	escalated, err := idem1.EscalateStuckFenced()
+	require.NoError(t, err)
+	require.True(t, escalated, "first EscalateStuckFenced must report false->true transition")
+	require.True(t, idem1.NeedsCatchup())
+	require.True(t, w1.IsShardForgotten(shardID))
+
+	// Repeated EscalateStuckFenced must deduplicate cleanly.
+	escalatedAgain, err := idem1.EscalateStuckFenced()
+	require.NoError(t, err)
+	require.False(t, escalatedAgain, "second EscalateStuckFenced must not double-count transition")
+
+	// Unfence must refuse while NeedsCatchup is latched.
+	idem1.Unfence(2)
+	require.True(t, idem1.IsFenced(), "Unfence must refuse while NeedsCatchup is latched")
+
+	// Simulate sudden crash (drop unsynced data) and restart without calling Close.
+	_ = idem1.Close()
+	_ = coord1.Close()
+	walFS.Crash(sim.PowerLossDropAll)
+	snapFS.Crash(sim.PowerLossDropAll)
+
+	w2, coord2, idem2 := openStack()
+	defer func() {
+		_ = idem2.Close()
+		_ = coord2.Close()
+	}()
+
+	require.True(t, idem2.NeedsCatchup(),
+		"reopened non-Pebble IdemStore must preserve NeedsCatchup after stuck-fenced escalation")
+	marked, err := engine.HasInstallMarker(snapFS)
+	require.NoError(t, err)
+	require.True(t, marked, "install.inprogress marker must remain on disk after restart")
+	require.True(t, w2.IsShardForgotten(shardID),
+		"reopened escalated IdemStore must remain forgotten in shared WAL until catchup restores it")
+	idem2.Unfence(3)
+	require.True(t, idem2.IsFenced(), "Unfence must still refuse on reopened escalated IdemStore")
+}
+
+// TestNodeSharedWALEscalateRaceWithPromotionAndCatchup is a regression test for
+// CRITICAL 2C #1 and #2:
+//   - Promoting primaries (IsPromoting == true) are excluded from assessFencedShard.
+//   - Concurrent EscalateStuckFenced vs Unfence / completePromotion can never
+//     produce a serving primary (ModePrimary or !IsFenced) that is simultaneously
+//     NeedsCatchup or forgotten in the shared WAL.
+//   - Concurrent EscalateStuckFenced vs handleCatchupFinish / active catchup can
+//     never transition a forgotten/NeedsCatchup follower into ModeFollower, and
+//     escalateStuckFencedShard cancels an active catchup goroutine cleanly.
+func TestNodeSharedWALEscalateRaceWithPromotionAndCatchup(t *testing.T) {
+	t.Run("race_with_promotion", func(t *testing.T) {
+		ctx := context.Background()
+		for iter := range 12 {
+			clk := sim.NewSimClock(time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC))
+			rng := sim.NewRand(uint64(8100 + iter))
+			const shardID = uint32(1)
+			disks := newStuckNodeDisks(rng, []uint32{shardID})
+
+			w, err := wal.Open(disks.walFS,
+				wal.WithClock(clk),
+				wal.WithPerShardLSN(true),
+				wal.WithSegmentBytes(stuckNodeSegBytes),
+				wal.WithLZ4(false),
+			)
+			require.NoError(t, err)
+			walCoord := wal.NewNodeWALCoordinator(w, clk)
+
+			eng, err := engine.New(
+				engine.WithShardID(shardID),
+				engine.WithClock(clk),
+				engine.WithSharedWAL(walCoord),
+				engine.WithColdStore(disks.shardFS[shardID][0]),
+				engine.WithCommitTracking(true),
+				engine.WithStartFenced(true),
+				engine.WithKeyTTL(time.Hour),
+				engine.WithArenaBytes(4<<20),
+				engine.WithMaxRuns(256),
+			)
+			require.NoError(t, err)
+
+			rep, err := NewReplica(ReplicaConfig{
+				ShardID:  shardID,
+				Kind:     ShardKindRun,
+				NodeID:   "n1",
+				BootID:   "n1-b1",
+				SelfAddr: "n1",
+				Clock:    clk,
+				WALCoord: walCoord,
+				Engine:   eng,
+			})
+			require.NoError(t, err)
+
+			tbl := NewTable()
+			tbl.Version = 1
+			tbl.RF = 1
+			tbl.Nodes["n1"] = NodeRow{ID: "n1", Addr: "n1", BootID: "n1-b1", Voter: true}
+			tbl.Shards[shardID] = ShardRow{
+				ShardID:          shardID,
+				Kind:             ShardKindRun,
+				Replicas:         []string{"n1"},
+				InSync:           []string{"n1"},
+				Primary:          "n1",
+				PrimaryBootID:    "n1-b1",
+				Term:             1,
+				MinCommittedTerm: 1,
+				Epoch:            1,
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = rep.ApplyTable(ctx, tbl)
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = eng.EscalateStuckFenced()
+			}()
+			wg.Wait()
+
+			// Core Design A1 safety invariant: NEVER both serving/unfenced AND
+			// escalated/forgotten!
+			if rep.Mode() == ModePrimary || !eng.IsFenced() {
+				require.False(t, eng.NeedsCatchup(),
+					"iter %d: serving/unfenced primary must never have NeedsCatchup=true", iter)
+				require.False(t, w.IsShardForgotten(shardID),
+					"iter %d: serving/unfenced primary must never be forgotten in shared WAL", iter)
+			}
+			if eng.NeedsCatchup() || w.IsShardForgotten(shardID) {
+				require.NotEqual(t, ModePrimary, rep.Mode(),
+					"iter %d: escalated/forgotten shard must never reach ModePrimary", iter)
+				require.True(t, eng.IsFenced(),
+					"iter %d: escalated/forgotten shard must stay fenced", iter)
+			}
+
+			rep.Stop()
+			require.NoError(t, eng.Close())
+			require.NoError(t, walCoord.Close())
+		}
+	})
+
+	t.Run("promoting_primary_excluded_from_assessment", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 7, 6, 15, 0, 0, time.UTC))
+		rng := sim.NewRand(8150)
+		const shardID = uint32(1)
+		disks := newStuckNodeDisks(rng, []uint32{shardID})
+
+		n1, err := NewNode(NodeConfig{
+			NodeID:                  "n1",
+			Addr:                    "n1",
+			AZ:                      "az-a",
+			BootID:                  "n1-b1",
+			Voter:                   true,
+			WALFS:                   disks.walFS,
+			WALSegmentBytes:         stuckNodeSegBytes,
+			WALKeepReplayBytes:      stuckNodeKeepReplay,
+			DisableLZ4WAL:           true,
+			ShardFSFactory:          disks.shardFiles,
+			Clock:                   clk,
+			KeyTTL:                  time.Hour,
+			RunMaintInterval:        -1,
+			StuckFenceEscalateAfter: time.Second,
+			EngineOpts: []engine.Option{
+				engine.WithArenaBytes(4 << 20),
+				engine.WithMaxRuns(256),
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n1.Close() })
+
+		// Build a routing table where n1 is promoting asynchronously (WaitLeaseBeforeOpen=true)
+		// so replica sits in ModeInit with IsPromoting() == true while still fenced.
+		promoteTbl := NewTable()
+		promoteTbl.Version = 1
+		promoteTbl.RF = 1
+		promoteTbl.Nodes["n1"] = NodeRow{ID: "n1", Addr: "n1", BootID: "n1-b1", Voter: true}
+		promoteTbl.Shards[shardID] = ShardRow{
+			ShardID:             shardID,
+			Kind:                ShardKindRun,
+			Replicas:            []string{"n1"},
+			InSync:              []string{"n1"},
+			Primary:             "n1",
+			PrimaryBootID:       "n1-b1",
+			Term:                1,
+			MinCommittedTerm:    0,
+			Epoch:               1,
+			WaitLeaseBeforeOpen: true,
+		}
+		require.NoError(t, n1.ReconcileTable(ctx, promoteTbl))
+		rep1 := n1.Replica(shardID)
+		require.True(t, rep1.IsPromoting(), "async promotion must report IsPromoting() == true")
+		require.Equal(t, ModeInit, rep1.Mode())
+
+		// Even if assessFencedShard is given a stale table where Primary != n1,
+		// IsPromoting() must still exclude it from Stuck/escalation!
+		staleTbl := promoteTbl.Clone()
+		sr := staleTbl.Shards[shardID]
+		sr.Primary = "n2"
+		sr.InSync = []string{"n2"}
+		staleTbl.Shards[shardID] = sr
+
+		n1.mu.RLock()
+		ms1 := n1.replicas[shardID]
+		n1.mu.RUnlock()
+		st := n1.assessFencedShard(ms1, staleTbl, clk.MonoNow()+time.Minute, 1, time.Second)
+		require.False(t, st.eligibleForStuck)
+		require.False(t, st.eligibleForEscalate)
+		require.False(t, st.triggered)
+	})
+
+	t.Run("race_with_catchup_finish_and_active_catchup_cancel", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 7, 6, 30, 0, 0, time.UTC))
+		rng := sim.NewRand(8201)
+		const shardID = uint32(1)
+		disks := newStuckNodeDisks(rng, []uint32{shardID})
+
+		coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{Clock: clk, LeaderID: "n1", LeaderAddr: "n1"})
+		t.Cleanup(func() { _ = coord.Close() })
+		_, err := coord.Propose(ctx, Command{
+			Type: CmdRegisterNode,
+			Node: NodeRow{ID: "n1", Addr: "n1", AZ: "az-a", BootID: "n1-b1", Voter: true},
+		})
+		require.NoError(t, err)
+		_, err = coord.Propose(ctx, Command{
+			Type: CmdRegisterNode,
+			Node: NodeRow{ID: "n2", Addr: "n2", AZ: "az-b", BootID: "n2-b1", Voter: true},
+		})
+		require.NoError(t, err)
+		tbl, err := coord.Propose(ctx, Command{
+			Type:         CmdInit,
+			RF:           2,
+			NumRunShards: 1,
+		})
+		require.NoError(t, err)
+		tbl = tbl.Clone()
+		tbl.Version++
+		sr := tbl.Shards[shardID]
+		sr.Primary = "n1"
+		sr.PrimaryBootID = "n1-b1"
+		sr.Replicas = []string{"n1", "n2"}
+		sr.InSync = []string{"n1"} // n2 is out of InSync -> eligible for local escalation
+		sr.Term = 1
+		sr.MinCommittedTerm = 1
+		sr.Epoch = 1
+		tbl.Shards[shardID] = sr
+
+		// Wire a transport where n1 is unreachable so n2's catchup goroutine
+		// loops retrying while n2 stays fenced.
+		tr := NewMemTransport(clk)
+		n2, err := NewNode(NodeConfig{
+			NodeID:                  "n2",
+			Addr:                    "n2",
+			AZ:                      "az-b",
+			BootID:                  "n2-b1",
+			Voter:                   true,
+			WALFS:                   disks.walFS,
+			WALSegmentBytes:         stuckNodeSegBytes,
+			WALKeepReplayBytes:      stuckNodeKeepReplay,
+			DisableLZ4WAL:           true,
+			ShardFSFactory:          disks.shardFiles,
+			Clock:                   clk,
+			Transport:               tr.Client("n2"),
+			KeyTTL:                  time.Hour,
+			RunMaintInterval:        -1,
+			StuckFenceEscalateAfter: 5 * time.Second,
+			EngineOpts: []engine.Option{
+				engine.WithArenaBytes(4 << 20),
+				engine.WithMaxRuns(256),
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n2.Close() })
+
+		// Seed a durable WAL term barrier on n2 so shard 1 is an existing
+		// follower with local WAL data (NeedsCatchup == false) pinning the
+		// shared WAL while out of InSync.
+		_, err = n2.WALCoordinator().WAL().AppendTermBarrier(shardID, 1, 0, 0)
+		require.NoError(t, err)
+		require.NoError(t, n2.ReconcileTable(ctx, tbl))
+		eng2 := n2.Engine(shardID)
+		rep2 := n2.Replica(shardID)
+		require.NotNil(t, eng2)
+		_, _, _, err = eng2.Fence()
+		require.NoError(t, err)
+		require.True(t, eng2.IsFenced())
+		require.False(t, rep2.NeedsCatchup())
+
+		// Confirm a catchup goroutine was launched by ReconcileTable (since n2
+		// is out of InSync), then advance past StuckFenceEscalateAfter and
+		// trigger ReclaimSharedWAL -> escalateStuckFencedShard, which must
+		// cancel the active catchup cleanly and escalate without deadlock/race.
+		_, _ = n2.ReclaimSharedWAL()
+		clk.Advance(6 * time.Second)
+		// n1 is unreachable for the catchup.  n2 records a heartbeat of n1, or
+		// it does not escalate.
+		rep2.notePrimaryContact(1)
+		_, err = n2.ReclaimSharedWAL()
+		require.NoError(t, err)
+		require.True(t, eng2.NeedsCatchup(), "stuck fenced follower must escalate to NeedsCatchup")
+		require.True(t, eng2.IsFenced(), "escalated follower must remain fenced")
+		require.True(t, n2.WALCoordinator().WAL().IsShardForgotten(shardID))
+
+		// Directly exercise handleCatchupFinish after escalation: UnfenceFollower
+		// must refuse to unfence and handleCatchupFinish must reject transition
+		// to ModeFollower with ErrCatchupAborted!
+		doneCh := make(chan struct{})
+		beginCh := make(chan catchupBeginReply, 1)
+		cancelCtx, cancelFn := context.WithCancel(ctx)
+		defer cancelFn()
+		// Wait briefly if a retry catchup started after escalation so we can
+		// stop it and drive the event loop deterministically.
+		n2.mu.RLock()
+		ms2 := n2.replicas[shardID]
+		n2.mu.RUnlock()
+		ms2.catchupMu.Lock()
+		if ms2.catchupCancel != nil {
+			ms2.catchupCancel()
+			ms2.catchupCancel = nil
+		}
+		ms2.catchupMu.Unlock()
+		ms2.catchupWG.Wait()
+
+		require.True(t, rep2.sendEvent(ctx, evCatchupBegin{cancel: cancelFn, doneCh: doneCh, replyCh: beginCh}))
+		beginRes := <-beginCh
+		require.NoError(t, beginRes.err)
+		enterCh := make(chan error, 1)
+		require.True(t, rep2.sendEvent(ctx, evCatchupEnterMode{doneCh: doneCh, replyCh: enterCh}))
+		require.NoError(t, <-enterCh)
+		require.Equal(t, ModeCatchup, rep2.Mode())
+
+		finCh := make(chan error, 1)
+		require.True(t, rep2.sendEvent(ctx, evCatchupFinish{
+			doneCh:  doneCh,
+			success: true,
+			epoch:   1,
+			term:    1,
+			replyCh: finCh,
+		}))
+		finErr := <-finCh
+		require.ErrorIs(t, finErr, ErrCatchupAborted,
+			"handleCatchupFinish must reject completion while store is NeedsCatchup/fenced")
+		require.Equal(t, ModeCatchup, rep2.Mode(),
+			"rejected catchup finish must NOT transition escalated replica to ModeFollower")
+		require.True(t, rep2.NeedsCatchup())
+		require.True(t, eng2.IsFenced())
+		close(doneCh)
+		_ = cancelCtx
+	})
+}
+
+// TestNodeStuckFenceDefaults checks the default triggers of a fenced
+// follower.  the byte trigger is the larger of 10% of the free WAL disk
+// space and 2 GiB, and the time trigger is 10 minutes.  a lower byte trigger
+// makes a follower need catchup at the normal size of the WAL.
+func TestNodeStuckFenceDefaults(t *testing.T) {
+	clk := sim.NewSimClock(time.Date(2026, 12, 7, 7, 0, 0, 0, time.UTC))
+	simNode, err := NewNode(NodeConfig{
+		NodeID: "n1",
+		Addr:   "n1",
+		AZ:     "az-a",
+		BootID: "n1-b1",
+		WALFS:  sim.NewSimFS(sim.NewRand(1)),
+		Clock:  clk,
+		KeyTTL: time.Hour,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = simNode.Close() })
+	require.Equal(t, DefaultStuckFenceEscalateMinBytes, simNode.stuckFenceByteCap(),
+		"a WAL disk with no free space data must use the 2 GiB byte trigger")
+	require.Equal(t, 10*time.Minute, simNode.stuckFenceTimeCap())
+	require.Equal(t, time.Minute, simNode.stuckFenceMinBytesFence())
+
+	walDir := t.TempDir()
+	dirNode, err := NewNode(NodeConfig{
+		NodeID:  "n1",
+		Addr:    "n1",
+		AZ:      "az-a",
+		BootID:  "n1-b1",
+		DataDir: t.TempDir(),
+		WALDir:  walDir,
+		Clock:   clk,
+		KeyTTL:  time.Hour,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dirNode.Close() })
+	freeBefore, _ := diskSpaceForPath(walDir)
+	got := dirNode.stuckFenceByteCap()
+	freeAfter, _ := diskSpaceForPath(walDir)
+	lo := max(int64(min(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes)
+	hi := max(int64(max(freeBefore, freeAfter)/10), DefaultStuckFenceEscalateMinBytes)
+	require.GreaterOrEqual(t, got, lo, "byte trigger must be the larger of 10%% of the WAL disk free space and 2 GiB")
+	require.LessOrEqual(t, got, hi, "byte trigger must be the larger of 10%% of the WAL disk free space and 2 GiB")
+}
+
+// TestNodeSharedWALInSyncByteTriggerWaitsForMinFence checks that a fenced
+// InSync follower that pins WAL bytes above the byte trigger reports Stuck
+// only after one tenth of StuckFenceEscalateAfter.  without the wait, a short
+// fence for a truncate on a term change reports Stuck at once, and the
+// controller removes a healthy follower from InSync.
+func TestNodeSharedWALInSyncByteTriggerWaitsForMinFence(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 7, 7, 0, 0, 0, time.UTC))
+
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "n1",
+		LeaderAddr: "n1",
+	})
+	t.Cleanup(func() { _ = coord.Close() })
+	for _, id := range []string{"n1", "n2"} {
+		_, err := coord.Propose(ctx, Command{
+			Type: CmdRegisterNode,
+			Node: NodeRow{
+				ID:     id,
+				Addr:   id,
+				AZ:     "az-" + id,
+				BootID: id + "-b1",
+				Voter:  true,
+			},
+		})
+		require.NoError(t, err)
+	}
+	tbl, err := coord.Propose(ctx, Command{
+		Type:         CmdInit,
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+	tbl = tbl.Clone()
+	tbl.Version++
+	for sid, sr := range tbl.Shards {
+		sr.Primary = "n1"
+		sr.PrimaryBootID = "n1-b1"
+		sr.Replicas = []string{"n1", "n2"}
+		sr.InSync = []string{"n1", "n2"}
+		sr.Term = 1
+		sr.MinCommittedTerm = 1
+		sr.Epoch = 1
+		tbl.Shards[sid] = sr
+	}
+
+	const escalateAfter = 10 * time.Minute
+	byteCap := stuckNodeKeepReplay + 2*stuckNodeSegBytes
+	n2, err := NewNode(NodeConfig{
+		NodeID:                  "n2",
+		Addr:                    "n2",
+		AZ:                      "az-n2",
+		BootID:                  "n2-b1",
+		Voter:                   true,
+		DataDir:                 t.TempDir(),
+		WALDir:                  t.TempDir(),
+		WALSegmentBytes:         stuckNodeSegBytes,
+		WALKeepReplayBytes:      stuckNodeKeepReplay,
+		StuckFenceEscalateBytes: byteCap,
+		StuckFenceEscalateAfter: escalateAfter,
+		DisableLZ4WAL:           true,
+		Clock:                   clk,
+		Coordinator:             coord,
+		KeyTTL:                  time.Hour,
+		RunMaintInterval:        -1,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(4 << 20),
+			engine.WithMaxRuns(256),
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = n2.Close() })
+
+	// shard 1 has WAL data, so it mounts as a follower that does not need
+	// catchup.
+	w := n2.WALCoordinator().WAL()
+	_, err = w.AppendTermBarrier(1, 1, 0, 0)
+	require.NoError(t, err)
+	require.NoError(t, n2.ReconcileTable(ctx, tbl))
+
+	// shard 1 pins segment 1 while shard 2 fills the WAL past the byte trigger.
+	_, err = w.Append(wal.Record{
+		Type:    wal.RecSaveStep,
+		ShardID: 1,
+		Term:    1,
+		Payload: bytes.Repeat([]byte("p"), 4<<10),
+	})
+	require.NoError(t, err)
+	payload := bytes.Repeat([]byte("x"), 4<<10)
+	for int64(w.Stats().SealedSegments)*stuckNodeSegBytes <= byteCap+stuckNodeSegBytes {
+		_, err := w.Append(wal.Record{
+			Type:    wal.RecSaveStep,
+			ShardID: 2,
+			Term:    1,
+			Payload: payload,
+		})
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.Flush())
+	require.Greater(t, w.ShardExcessSealedMaxLSN(1, byteCap), uint64(0),
+		"shard 1 must pin sealed WAL segments above the byte trigger (stats=%+v)", w.Stats())
+	_, _, _, err = n2.Engine(1).Fence()
+	require.NoError(t, err)
+
+	stuck := func() bool {
+		t.Helper()
+		_, err := n2.SendReport(ctx)
+		require.NoError(t, err)
+		rep, ok := coord.LatestReports()["n2"]
+		require.True(t, ok)
+		return rep.Report.Shards[1].Stuck
+	}
+	minFence := escalateAfter / 10
+	require.False(t, stuck(), "a fence that just started must not report Stuck")
+	clk.Advance(minFence - time.Second)
+	require.False(t, stuck(), "a fence shorter than %v must not report Stuck", minFence)
+	clk.Advance(time.Second)
+	require.True(t, stuck(), "a fence of %v above the byte trigger must report Stuck", minFence)
+	require.False(t, n2.Replica(1).storeNeedsCatchup(), "an InSync follower must not escalate")
+}

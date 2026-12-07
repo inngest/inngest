@@ -1,6 +1,6 @@
 # State Store Operational Playbook
 
-Production operations, sizing, observability, alerting, lifecycle management, and incident response guide for the Inngest replicated State Store (`pkg/statestore`).
+Production operations, sizing, observability, alerting, lifecycle management, and incident response guide for the Inngest replicated State Store (`pkg/experimental/statestore`).
 
 All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time baselines in this guide are grounded in four multi-hour AWS Spot/NVMe soak campaigns totaling **>13 billion operations** across `i8g.4xlarge` and `i8g.16xlarge` clusters in both 3-AZ and single-AZ topologies.
 
@@ -23,11 +23,11 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 
 The State Store separates **control-plane metadata** from **data-plane replication**:
 
-- **Control Plane (Embedded HashiCorp Raft, `pkg/statestore/cluster/raftcoord`):**
+- **Control Plane (Embedded HashiCorp Raft, `pkg/experimental/statestore/cluster/raftcoord`):**
   - Maintains the versioned routing table (`Table`), node leases (`LeaseTTL = 1.5s`, `MaxDrift = 20ms`), shard replica sets (`Replicas`, `InSync`, `Expanding`), and shard `Term` / `Primary`.
   - Runs **`TargetVoters = 3`** Raft voters spread across availability zones (`--az`); additional nodes (`4..N`) join as Raft **non-voters** (learners).
   - The Raft leader runs the **Controller** (`StepInterval = 250ms`) for shard failover, slow-follower shrinking, anti-flap quarantine (`Degraded`), primary/replica rebalancing, and **automatic dead-voter replacement** (`VoterDeadAfter = 10s`, `VoterReplaceAfter = 5m`).
-- **Data Plane (PacificA Primary-Backup Replication, `pkg/statestore/cluster/replicator.go`):**
+- **Data Plane (PacificA Primary-Backup Replication, `pkg/experimental/statestore/cluster/replicator.go`):**
   - Each shard has one **Primary** and `RF - 1` **Followers** (`RF = 3` in production).
   - Writes append to the node-shared **WAL** (`Fdatasync` per group-commit batch, LZ4-compressed by default) and replicate synchronously to **all `InSync` and `tableExpanding` peers** before committing (`ackedLSN >= committed`).
   - Reads are served locally by the primary while it holds a valid monotonic lease (`LeaseTTL + MaxDrift = 1520ms` fencing barrier guarantees linearizable reads with zero follower round-trips).
@@ -117,12 +117,12 @@ Observed steady-state footprints across 5-hour & 2-hour soaks on `i8g.4xlarge` (
 
 **Sizing Formulas (Enforced at Startup/Mount):**
 
-1. **`RunIndexBudget` (Off-Heap mmap, `pkg/statestore/cluster/memlimit.go` & `node.go`):**
+1. **`RunIndexBudget` (Off-Heap mmap, `pkg/experimental/statestore/cluster/memlimit.go` & `node.go`):**
    - Auto-default (`--run-index-budget-bytes=0`): **`40%` of cgroup/host RAM** (min `64 MiB`), e.g. `~49.4 GiB` per `128 GiB` host.
    - **Soft watermark = `85%`** (`DefaultRunIndexSoftWatermarkPermille = 850`): above 85%, new client `CreateRecord` calls are shed with `ErrIndexBudgetSoftLimit` while updates, deletes, cold flushes, and WAL replay/replication continue (via overdraft).
    - **Startup safety guard (`ValidateRunIndexBudgetWithInitial`):** Node refuses to boot if `replicasPerNode * initialRunIndexBytes` (`~2.5 MiB/shard` for `65,536` initial runs across 128 sprigs) exceeds the budget or hits `>= 85%`.
    - **Rule of thumb:** `~45–50 bytes/live-run` in `RunIndex` at steady sprig fill (`60–90%`). Size `--run-index-budget-bytes` for at least **`2×` peak active runs × 64 bytes** across all hosted Run replicas (including failover headroom).
-2. **Pebble Shared Cache (`--kv-cache-bytes`, `pkg/statestore/cluster/kv_shard.go`):**
+2. **Pebble Shared Cache (`--kv-cache-bytes`, `pkg/experimental/statestore/cluster/kv_shard.go`):**
    - Enforced at shard mount:
      ```
      KVCacheBytes >= (kvReplicas * 2 * KVMemTableBytes)
@@ -161,7 +161,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ### Naming, Units & Prometheus Exposition
 
-- Every metric is registered via OpenTelemetry (`pkg/telemetry/metrics/statestore.go`, `pkg/statestore/cluster/metrics.go`, `pkg/statestore/cluster/clusterfx/metrics.go`, `pkg/statestore/cluster/raftcoord/metrics.go`) with the `inngest_` prefix and flushed every **`1s`** (zeroed on graceful shutdown).
+- Every metric is registered via OpenTelemetry (`pkg/telemetry/metrics/statestore.go`, `pkg/experimental/statestore/cluster/metrics.go`, `pkg/experimental/statestore/cluster/clusterfx/metrics.go`, `pkg/experimental/statestore/cluster/raftcoord/metrics.go`) with the `inngest_` prefix and flushed every **`1s`** (zeroed on graceful shutdown).
 - **Prometheus `/metrics` naming transformation:** The OTel Prometheus exporter appends full unit names when the metric name does not already end in the full unit token:
   - Unit `By` → `_bytes` (so `..._wal_bytes_written_total` exports as `inngest_statestore_wal_bytes_written_bytes_total`, and `..._replication_lag_bytes_max` exports as `inngest_statestore_replication_lag_bytes_max_bytes`; names already ending in `_bytes` or `_bytes_total` stay unchanged).
   - Unit `ms` → `_milliseconds` (even when the OTel name ends in `_ms`, e.g., `inngest_statestore_lease_min_remaining_ms_milliseconds`, `inngest_statestore_kv_persist_latency_ms_milliseconds`, `inngest_statestore_raftcoord_raft_last_contact_milliseconds`).

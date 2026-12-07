@@ -1,0 +1,344 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
+	"github.com/oklog/ulid/v2"
+)
+
+type replayDiffRun struct {
+	exists bool
+	body   string
+	auxVer int64
+	steps  map[string]string
+}
+
+type replayDiffSnapshot struct {
+	runs map[ulid.ULID]replayDiffRun
+}
+
+// replayDiffHarness drives one seeded crash-differential run against a WAL
+// engine with an optional cold tier.
+type replayDiffHarness struct {
+	t        *testing.T
+	ctx      context.Context
+	clock    *sim.SimClock
+	rng      *sim.Rand
+	walFS    *sim.SimFS
+	coldFS   *sim.SimFS
+	withCold bool
+	acct     uuid.UUID
+	env      uuid.UUID
+	fn       uuid.UUID
+	keys     []string
+	pool     []ulid.ULID
+	allIDs   []ulid.ULID
+	history  []string
+	stepSeq  int
+	opSeq    int
+	eng      *Engine
+	pclk     *processClock
+}
+
+func (h *replayDiffHarness) open() error {
+	pclk := newProcessClock(h.clock)
+	opts := []Option{
+		WithClock(pclk),
+		WithArenaBytes(16 << 20),
+		WithMaxRuns(512),
+		WithKeyTTL(24 * time.Hour),
+		WithWALStore(h.walFS, wal.WithSegmentBytes(4<<10)),
+		WithWALDelay(0),
+	}
+	if h.withCold {
+		opts = append(opts, WithColdStore(h.coldFS, cold.WithSyncIO(true)))
+	}
+	eng, err := New(opts...)
+	if err != nil {
+		return err
+	}
+	h.eng = eng
+	h.pclk = pclk
+	return nil
+}
+
+func (h *replayDiffHarness) crash() {
+	var coldFS *sim.SimFS
+	if h.withCold {
+		coldFS = h.coldFS
+	}
+	hardCrash(h.t, h.eng, h.pclk, h.walFS, coldFS, sim.PowerLossDropAll)
+}
+
+func (h *replayDiffHarness) newRunID() ulid.ULID {
+	id := h.rng.NewULID(uint64(h.clock.NowMS()))
+	h.allIDs = append(h.allIDs, id)
+	return id
+}
+
+func (h *replayDiffHarness) runName(id ulid.ULID) string {
+	for i, cur := range h.allIDs {
+		if cur == id {
+			return fmt.Sprintf("r%d", i)
+		}
+	}
+	return id.String()
+}
+
+// step runs one random operation and returns an error only for results the
+// engine must never produce.
+func (h *replayDiffHarness) step() error {
+	h.opSeq++
+	op := h.opSeq
+	h.clock.Advance(10 * time.Millisecond)
+	id := h.pool[h.rng.IntN(len(h.pool))]
+	k := h.keys[h.rng.IntN(len(h.keys))]
+	roll := h.rng.IntN(100)
+	switch {
+	case roll < 14:
+		req := testCreateReqFor(id, h.acct, h.fn, k, []byte(fmt.Sprintf(`{"op":%d}`, op)))
+		req.Meta.AuxVersion = int64(op)
+		req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, k, op))
+		_, err := h.eng.CreateRecord(h.ctx, req)
+		h.history = append(h.history, fmt.Sprintf("op=%d Create(%s,%q)=%v", op, h.runName(id), k, err))
+		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
+			return err
+		}
+	case roll < 26:
+		// create a fresh run with a key that other runs used before.
+		fresh := h.newRunID()
+		req := testCreateReqFor(fresh, h.acct, h.fn, k, []byte(fmt.Sprintf(`{"fresh":%d}`, op)))
+		req.Meta.AuxVersion = int64(op)
+		req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, k, op))
+		_, err := h.eng.CreateRecord(h.ctx, req)
+		h.history = append(h.history, fmt.Sprintf("op=%d CreateFresh(%s,%q)=%v", op, h.runName(fresh), k, err))
+		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
+			return err
+		}
+		if err == nil && h.rng.IntN(2) == 0 {
+			h.pool[h.rng.IntN(len(h.pool))] = fresh
+		}
+	case roll < 46:
+		req := testCreateReqFor(id, h.acct, h.fn, k, []byte(fmt.Sprintf(`{"mig":%d}`, op)))
+		req.Meta.AuxVersion = int64(op)
+		req.Meta.Body = []byte(fmt.Sprintf(`{"k":%q,"v":%d}`, k, op))
+		req.Items = []statestore.KeyedBlob{{ID: "m", Data: []byte(fmt.Sprintf(`{"mig":%d}`, op))}}
+		req.Order = []string{"m"}
+		req.ReplaceIfExists = true
+		_, err := h.eng.CreateRecord(h.ctx, req)
+		h.history = append(h.history, fmt.Sprintf("op=%d Migrate(%s,%q)=%v", op, h.runName(id), k, err))
+		if err != nil {
+			return err
+		}
+	case roll < 60:
+		h.stepSeq++
+		sid := fmt.Sprintf("s%d", h.stepSeq)
+		pad := makeIncompressibleJSONString(h.rng, 2+h.rng.IntN(900))
+		_, err := engAppendItem(h.ctx, h.eng, id, sid, []byte(fmt.Sprintf(`{"v":%d,"p":%s}`, h.stepSeq, pad)), 0)
+		h.history = append(h.history, fmt.Sprintf("op=%d SaveStep(%s,%s)=%v", op, h.runName(id), sid, err))
+		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
+			return err
+		}
+	case roll < 72:
+		err := engDelete(h.ctx, h.eng, id)
+		h.history = append(h.history, fmt.Sprintf("op=%d Delete(%s)=%v", op, h.runName(id), err))
+		if err != nil {
+			return err
+		}
+	case roll < 79:
+		if h.withCold {
+			err := h.eng.FlushRun(id)
+			h.history = append(h.history, fmt.Sprintf("op=%d FlushRun(%s)=%v", op, h.runName(id), err))
+			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
+				return err
+			}
+		}
+	case roll < 88:
+		if h.withCold {
+			h.history = append(h.history, fmt.Sprintf("op=%d FlushTombstones", op))
+			if err := h.eng.FlushTombstones(); err != nil {
+				return err
+			}
+		}
+	case roll < 95:
+		h.history = append(h.history, fmt.Sprintf("op=%d ReclaimWAL", op))
+		if _, err := h.eng.ReclaimWAL(0); err != nil {
+			return err
+		}
+	default:
+		advances := []time.Duration{
+			time.Minute,
+			6 * time.Minute,
+			3 * time.Hour,
+			13 * time.Hour,
+		}
+		d := advances[h.rng.IntN(len(advances))]
+		h.clock.Advance(d)
+		h.history = append(h.history, fmt.Sprintf("op=%d Advance(%s)", op, d))
+	}
+	return nil
+}
+
+func (h *replayDiffHarness) snapshot(eng *Engine) (replayDiffSnapshot, error) {
+	snap := replayDiffSnapshot{
+		runs: make(map[ulid.ULID]replayDiffRun, len(h.allIDs)),
+	}
+	for _, id := range h.allIDs {
+		ex, err := eng.RecordExists(h.ctx, id)
+		if err != nil {
+			return snap, err
+		}
+		rs := replayDiffRun{exists: ex}
+		if ex {
+			meta, _, err := engLoadMeta(h.ctx, eng, id)
+			if err != nil {
+				return snap, err
+			}
+			rs.body = string(meta.Body)
+			rs.auxVer = meta.AuxVersion
+			steps, err := engLoadItems(h.ctx, eng, id)
+			if err != nil {
+				return snap, err
+			}
+			rs.steps = make(map[string]string, len(steps))
+			for sk, sv := range steps {
+				rs.steps[sk] = string(sv)
+			}
+		}
+		snap.runs[id] = rs
+	}
+	return snap, nil
+}
+
+func (h *replayDiffHarness) diff(want, got replayDiffSnapshot) string {
+	var out []string
+	for _, id := range h.allIDs {
+		w, g := want.runs[id], got.runs[id]
+		if w.exists != g.exists || w.body != g.body || w.auxVer != g.auxVer || !stepMapsEqual(w.steps, g.steps) {
+			out = append(out, fmt.Sprintf("%s live=%+v recovered=%+v", h.runName(id), w, g))
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, "; ")
+}
+
+func stepMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func newReplayDiffHarness(t *testing.T, seed uint64, withCold bool) *replayDiffHarness {
+	h := &replayDiffHarness{
+		t:        t,
+		ctx:      context.Background(),
+		clock:    sim.NewSimClock(time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)),
+		rng:      sim.NewRand(seed),
+		withCold: withCold,
+		keys: []string{
+			"",
+			"k1",
+			"k2",
+			"k3",
+			"k4",
+		},
+	}
+	h.walFS, h.coldFS = newTieredSimFS(h.rng)
+	h.acct = h.rng.NewUUID()
+	h.env = h.rng.NewUUID()
+	h.fn = h.rng.NewUUID()
+	return h
+}
+
+// runReplayDifferentialSeed returns a description of the first divergence
+// between live state and recovered state, or "" when both match.
+func runReplayDifferentialSeed(t *testing.T, seed uint64, withCold bool) string {
+	h := newReplayDiffHarness(t, seed, withCold)
+	for i := 0; i < 5; i++ {
+		h.pool = append(h.pool, h.newRunID())
+	}
+	if err := h.open(); err != nil {
+		return fmt.Sprintf("open: %v", err)
+	}
+
+	for round := 0; round < 2; round++ {
+		for i := 0; i < 70; i++ {
+			if err := h.step(); err != nil {
+				_ = h.eng.Close()
+				return fmt.Sprintf("round %d op error: %v\n%s", round, err, strings.Join(h.history, "\n"))
+			}
+		}
+		want, err := h.snapshot(h.eng)
+		if err != nil {
+			_ = h.eng.Close()
+			return fmt.Sprintf("round %d live snapshot: %v", round, err)
+		}
+		h.crash()
+		h.history = append(h.history, "CRASH")
+		if err := h.open(); err != nil {
+			return fmt.Sprintf("round %d reopen: %v\n%s", round, err, strings.Join(h.history, "\n"))
+		}
+		got, err := h.snapshot(h.eng)
+		if err != nil {
+			_ = h.eng.Close()
+			return fmt.Sprintf("round %d recovered snapshot: %v", round, err)
+		}
+		if d := h.diff(want, got); d != "" {
+			_ = h.eng.Close()
+			return fmt.Sprintf("round %d: %s\n%s", round, d, strings.Join(h.history, "\n"))
+		}
+	}
+	_ = h.eng.Close()
+	return ""
+}
+
+// TestReplayDifferential compares live state with the state recovered after
+// a hard crash over seeded random Create, Migrate, SaveStep and Delete runs.
+// keys move between runs through Migrate and come back through Create, so any
+// replay that gives a key to the wrong run drops an acknowledged Create.
+func TestReplayDifferential(t *testing.T) {
+	const seeds = 200
+	modes := []struct {
+		name string
+		cold bool
+	}{
+		{"wal_only", false},
+		{"wal_cold", true},
+	}
+	for mi, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			diverged := 0
+			first := ""
+			for seed := uint64(1); seed <= seeds; seed++ {
+				msg := runReplayDifferentialSeed(t, 424200+uint64(mi)*1000+seed, m.cold)
+				if msg == "" {
+					continue
+				}
+				diverged++
+				if first == "" {
+					first = fmt.Sprintf("seed %d: %s", seed, msg)
+				}
+			}
+			if diverged > 0 {
+				t.Fatalf("%d of %d seeds diverged after crash; first %s", diverged, seeds, first)
+			}
+		})
+	}
+}

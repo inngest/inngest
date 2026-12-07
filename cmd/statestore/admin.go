@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/inngest/inngest/pkg/statestore/cluster/admin"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
 	"github.com/urfave/cli/v3"
 )
 

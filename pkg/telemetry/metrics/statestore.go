@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Metrics for the replicated state store in pkg/statestore. Every label value
+// Metrics for the replicated state store in pkg/experimental/statestore. Every label value
 // must come from a small fixed set of low-cardinality names (such as op,
 // status, shard_kind, role, mode, tier, kind, stage, action, reason, lane,
 // direction, or result). High-cardinality identifiers such as node IDs, shard

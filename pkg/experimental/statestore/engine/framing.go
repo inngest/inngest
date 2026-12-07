@@ -1,0 +1,2452 @@
+package engine
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"math"
+	"sort"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/oklog/ulid/v2"
+)
+
+const (
+	hotRunHeaderMagic   uint32 = 0x52554E48 // "RUNH"
+	hotRunHeaderVersion uint16 = 3
+	hotRunHeaderSize           = 256
+	headChunkInlineCap         = (4 << 10) - hotRunHeaderSize // 3840 bytes
+
+	// Fixed byte offsets into hotRunHeader for zero-decode headChunk access.
+	hotHdrOffStateSize         = 60
+	hotHdrOffColdLoc           = 184
+	hotHdrOffFirstUnflushedLSN = 192
+	hotHdrOffLastMutLSN        = 200
+	hotHdrOffInFlightLSN       = 208
+	hotHdrOffLastTouchSec      = 216
+	hotHdrOffColdBlockVer      = 220
+
+	// inlineMaxSteps caps how many framed steps may reside inline inside a
+	// run's 4 KB HeadChunk before promoting to external StepHead/StepDir/Stack
+	// chunks. Scanning <= 16 framed steps in 3 KB of L1 cache takes ~25 ns with
+	// zero extra slab allocations.
+	inlineMaxSteps = 16
+
+	// maxAutoStepChunkClass caps automatic progressive chunk-size growth on
+	// step and stack chains at Class 3 (256 KB). Overflow classes 4 (1 MB) and
+	// 5 (4 MB) are used ONLY when a single step frame itself exceeds 256 KB.
+	maxAutoStepChunkClass = 3
+
+	// Header flags stored in hotRunHeader.Flags.
+	hdrFlagStartedAtSet      uint16 = 1 << 0
+	hdrFlagMigrated          uint16 = 1 << 1
+	hdrFlagColdDelta         uint16 = 1 << 2
+	hdrFlagColdHasStepInputs uint16 = 1 << 3
+	hdrFlagHasLiveIdem       uint16 = 1 << 4
+
+	// Common 16-byte header for linked slab chunks:
+	//   [nextHandle:8][usedBytes:4][meta:4]
+	chunkHeaderSize = 16
+
+	// Step chunk meta flags.
+	stepChunkNormal       uint32 = 0
+	stepChunkSpannedStart uint32 = 1
+	stepChunkSpannedCont  uint32 = 2
+
+	// StepDir entry size (32 bytes per slot):
+	//   [hash:8][handle:8][offset:4][frameLen:4][stackIndex:4][flags:4]
+	stepDirSlotSize = 32
+
+	// Step binary frame overhead: [stepIDLen:2][dataLen:4][crc32c:4] = 10 bytes.
+	stepFrameOverhead = 2 + 4 + 4
+
+	// Maximum chunk-chain hops before treating a chain as corrupt/cyclic.
+	maxChainHops = 65536
+
+	// Keys-first MetaAux binary framing version and field bitmask.
+	//
+	// Layout:
+	//   [version:1][flags:1][keySectionLen:4 (LE)]
+	//   Key section (exact length == keySectionLen, starting at offset 6):
+	//     [metaAuxBitIdemExpiresAt: IdemExpiresAtMS:8 (LE)] (fixed offset 6..14 for in-place patching)
+	//     [metaAuxBitLocalKeys:     count:2 + count*16]
+	//     [metaAuxBitGlobalKey:     nsLen:2 + ns + keyLen:2 + key]
+	//     [metaAuxBitPrevKeys:      count:2 + each(local[16] + hasGlobal:1 + opt(nsLen:2+ns+keyLen:2+key))]
+	//   Body section (starting at offset 6 + keySectionLen):
+	//     [metaAuxBitBody:          bodyLen:4 + body]
+	metaAuxVersion          byte  = 1
+	metaAuxHeaderSize             = 6
+	metaAuxBitIdemExpiresAt uint8 = 1 << 0
+	metaAuxBitLocalKeys     uint8 = 1 << 1
+	metaAuxBitGlobalKey     uint8 = 1 << 2
+	metaAuxBitPrevKeys      uint8 = 1 << 3
+	metaAuxBitBody          uint8 = 1 << 4
+)
+
+var (
+	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+
+	// ErrCorruptFrame is returned when an off-heap frame or header fails CRC32C,
+	// version, or bounds verification.
+	ErrCorruptFrame = errors.New("engine: corrupt step frame CRC32C")
+)
+
+// hotRunHeader is the fixed 256-byte (4 cache lines) binary header stored at
+// offset 0 of every record's 4 KB HeadChunk.
+//
+// Inline HeadChunk layout (4,096 bytes total, 3,840 bytes after header):
+//
+//	[0 .. 256)                            hotRunHeader
+//	[256 .. 256+InlineMetaAuxLen)         inline MetaAux (when MetaAuxHandle == 0)
+//	[metaEnd .. metaEnd+InlineEventsLen)  inline Events  (when EventsHandle == 0)
+//	[eventsEnd .. +InlineStepsLen)        inline framed items growing forward (when StepHead/Dir/Stack == 0)
+//	[4096-InlinePendingLen .. 4096)       inline Pending set anchored at tail (when PendingHandle == 0)
+type hotRunHeader struct {
+	Flags             uint16
+	UserFlags         uint8
+	RunID             ulid.ULID
+	AuxVersion        int64
+	MetadataSize      int64
+	StartedAtMS       int64
+	EventSize         uint32
+	StateSize         uint32
+	StepCount         uint32
+	DeferAggBytes     uint32
+	StepTailOffset    uint32
+	StepDirCap        uint32 // derived from StepDirHandle.Size() / stepDirSlotSize on decode
+	StepDirCount      uint32
+	StackCount        uint32
+	DeferCount        uint16
+	PendingCount      uint16
+	InlineMetaAuxLen  uint16
+	InlineEventsLen   uint16
+	InlineStepsLen    uint16
+	InlinePendingLen  uint16
+	MetaAuxHandle     SlabHandle
+	EventsHandle      SlabHandle
+	StepInputsHandle  SlabHandle
+	StepHeadHandle    SlabHandle
+	StepTailHandle    SlabHandle
+	StepDirHandle     SlabHandle
+	StackHeadHandle   SlabHandle
+	StackTailHandle   SlabHandle
+	PendingHandle     SlabHandle
+	DefersHandle      SlabHandle
+	InboxHandle       SlabHandle
+	ColdLoc           uint64
+	FirstUnflushedLSN uint64
+	LastMutLSN        uint64
+	InFlightLSN       uint64
+	LastTouchSec      uint32
+	ColdBlockVer      uint32
+}
+
+func (h *hotRunHeader) inlineStepsStart() int {
+	return hotRunHeaderSize + int(h.InlineMetaAuxLen) + int(h.InlineEventsLen)
+}
+
+func (h *hotRunHeader) inlineStepsEnd() int {
+	return h.inlineStepsStart() + int(h.InlineStepsLen)
+}
+
+func (h *hotRunHeader) inlineFreeBytes(chunkLen int) int {
+	return chunkLen - int(h.InlinePendingLen) - h.inlineStepsEnd()
+}
+
+func (h *hotRunHeader) isStepsInline() bool {
+	return h.StepHeadHandle == InvalidHandle &&
+		h.StepDirHandle == InvalidHandle &&
+		h.StackHeadHandle == InvalidHandle
+}
+
+func (h *hotRunHeader) encode(dst []byte) {
+	le := binary.LittleEndian
+	le.PutUint32(dst[0:4], hotRunHeaderMagic)
+	le.PutUint16(dst[4:6], hotRunHeaderVersion)
+	le.PutUint16(dst[6:8], h.Flags)
+	dst[8] = h.UserFlags
+	clear(dst[9:16])
+	copy(dst[16:32], h.RunID[:])
+	le.PutUint64(dst[32:40], uint64(h.AuxVersion))
+	le.PutUint64(dst[40:48], uint64(h.MetadataSize))
+	le.PutUint64(dst[48:56], uint64(h.StartedAtMS))
+	le.PutUint32(dst[56:60], h.EventSize)
+	le.PutUint32(dst[60:64], h.StateSize)
+	le.PutUint32(dst[64:68], h.StepCount)
+	le.PutUint32(dst[68:72], h.DeferAggBytes)
+	le.PutUint32(dst[72:76], h.StepTailOffset)
+	le.PutUint32(dst[76:80], h.StepDirCount)
+	le.PutUint32(dst[80:84], h.StackCount)
+	le.PutUint16(dst[84:86], h.DeferCount)
+	le.PutUint16(dst[86:88], h.PendingCount)
+	le.PutUint16(dst[88:90], h.InlineMetaAuxLen)
+	le.PutUint16(dst[90:92], h.InlineEventsLen)
+	le.PutUint16(dst[92:94], h.InlineStepsLen)
+	le.PutUint16(dst[94:96], h.InlinePendingLen)
+	le.PutUint64(dst[96:104], uint64(h.MetaAuxHandle))
+	le.PutUint64(dst[104:112], uint64(h.EventsHandle))
+	le.PutUint64(dst[112:120], uint64(h.StepInputsHandle))
+	le.PutUint64(dst[120:128], uint64(h.StepHeadHandle))
+	le.PutUint64(dst[128:136], uint64(h.StepTailHandle))
+	le.PutUint64(dst[136:144], uint64(h.StepDirHandle))
+	le.PutUint64(dst[144:152], uint64(h.StackHeadHandle))
+	le.PutUint64(dst[152:160], uint64(h.StackTailHandle))
+	le.PutUint64(dst[160:168], uint64(h.PendingHandle))
+	le.PutUint64(dst[168:176], uint64(h.DefersHandle))
+	le.PutUint64(dst[176:184], uint64(h.InboxHandle))
+	le.PutUint64(dst[184:192], h.ColdLoc)
+	le.PutUint64(dst[192:200], h.FirstUnflushedLSN)
+	le.PutUint64(dst[200:208], h.LastMutLSN)
+	le.PutUint64(dst[208:216], h.InFlightLSN)
+	le.PutUint32(dst[216:220], h.LastTouchSec)
+	le.PutUint32(dst[220:224], h.ColdBlockVer)
+	clear(dst[224:256])
+}
+
+func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
+	if len(src) < hotRunHeaderSize {
+		return hotRunHeader{}, ErrInvalidHandle
+	}
+	le := binary.LittleEndian
+	if le.Uint32(src[0:4]) != hotRunHeaderMagic {
+		return hotRunHeader{}, ErrInvalidHandle
+	}
+	if le.Uint16(src[4:6]) != hotRunHeaderVersion {
+		return hotRunHeader{}, ErrCorruptFrame
+	}
+	var h hotRunHeader
+	h.Flags = le.Uint16(src[6:8])
+	h.UserFlags = src[8]
+	copy(h.RunID[:], src[16:32])
+	h.AuxVersion = int64(le.Uint64(src[32:40]))
+	h.MetadataSize = int64(le.Uint64(src[40:48]))
+	h.StartedAtMS = int64(le.Uint64(src[48:56]))
+	h.EventSize = le.Uint32(src[56:60])
+	h.StateSize = le.Uint32(src[60:64])
+	h.StepCount = le.Uint32(src[64:68])
+	h.DeferAggBytes = le.Uint32(src[68:72])
+	h.StepTailOffset = le.Uint32(src[72:76])
+	h.StepDirCount = le.Uint32(src[76:80])
+	h.StackCount = le.Uint32(src[80:84])
+	h.DeferCount = le.Uint16(src[84:86])
+	h.PendingCount = le.Uint16(src[86:88])
+	h.InlineMetaAuxLen = le.Uint16(src[88:90])
+	h.InlineEventsLen = le.Uint16(src[90:92])
+	h.InlineStepsLen = le.Uint16(src[92:94])
+	h.InlinePendingLen = le.Uint16(src[94:96])
+	h.MetaAuxHandle = SlabHandle(le.Uint64(src[96:104]))
+	h.EventsHandle = SlabHandle(le.Uint64(src[104:112]))
+	h.StepInputsHandle = SlabHandle(le.Uint64(src[112:120]))
+	h.StepHeadHandle = SlabHandle(le.Uint64(src[120:128]))
+	h.StepTailHandle = SlabHandle(le.Uint64(src[128:136]))
+	h.StepDirHandle = SlabHandle(le.Uint64(src[136:144]))
+	h.StackHeadHandle = SlabHandle(le.Uint64(src[144:152]))
+	h.StackTailHandle = SlabHandle(le.Uint64(src[152:160]))
+	h.PendingHandle = SlabHandle(le.Uint64(src[160:168]))
+	h.DefersHandle = SlabHandle(le.Uint64(src[168:176]))
+	h.InboxHandle = SlabHandle(le.Uint64(src[176:184]))
+	h.ColdLoc = le.Uint64(src[184:192])
+	h.FirstUnflushedLSN = le.Uint64(src[192:200])
+	h.LastMutLSN = le.Uint64(src[200:208])
+	h.InFlightLSN = le.Uint64(src[208:216])
+	h.LastTouchSec = le.Uint32(src[216:220])
+	h.ColdBlockVer = le.Uint32(src[220:224])
+
+	if h.StepDirHandle != InvalidHandle {
+		sz := h.StepDirHandle.Size()
+		if sz < stepDirSlotSize {
+			return hotRunHeader{}, ErrCorruptFrame
+		}
+		h.StepDirCap = uint32(sz / stepDirSlotSize)
+	}
+
+	inlineFront := uint64(hotRunHeaderSize) + uint64(h.InlineMetaAuxLen) + uint64(h.InlineEventsLen) + uint64(h.InlineStepsLen)
+	inlineBack := uint64(h.InlinePendingLen)
+	if inlineFront+inlineBack > uint64(len(src)) {
+		return hotRunHeader{}, ErrCorruptFrame
+	}
+	if h.InlineStepsLen > 0 && !h.isStepsInline() {
+		return hotRunHeader{}, ErrCorruptFrame
+	}
+	if h.InlinePendingLen > 0 && h.PendingHandle != InvalidHandle {
+		return hotRunHeader{}, ErrCorruptFrame
+	}
+	return h, nil
+}
+
+// Fast zero-decode helpers operating directly on a HeadChunk byte slice.
+
+func hotHeadStateSize(headChunk []byte) uint32 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(headChunk[hotHdrOffStateSize : hotHdrOffStateSize+4])
+}
+
+func hotHeadColdLoc(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffColdLoc : hotHdrOffColdLoc+8])
+}
+
+func setHotHeadColdLoc(headChunk []byte, loc uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffColdLoc:hotHdrOffColdLoc+8], loc)
+}
+
+func hotHeadFirstUnflushedLSN(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffFirstUnflushedLSN : hotHdrOffFirstUnflushedLSN+8])
+}
+
+func setHotHeadFirstUnflushedLSN(headChunk []byte, lsn uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffFirstUnflushedLSN:hotHdrOffFirstUnflushedLSN+8], lsn)
+}
+
+func hotHeadLastMutLSN(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffLastMutLSN : hotHdrOffLastMutLSN+8])
+}
+
+func setHotHeadLastMutLSN(headChunk []byte, lsn uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffLastMutLSN:hotHdrOffLastMutLSN+8], lsn)
+}
+
+func hotHeadInFlightLSN(headChunk []byte) uint64 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffInFlightLSN : hotHdrOffInFlightLSN+8])
+}
+
+func setHotHeadInFlightLSN(headChunk []byte, lsn uint64) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffInFlightLSN:hotHdrOffInFlightLSN+8], lsn)
+}
+
+func hotHeadLastTouchSec(headChunk []byte) uint32 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(headChunk[hotHdrOffLastTouchSec : hotHdrOffLastTouchSec+4])
+}
+
+func setHotHeadLastTouchSec(headChunk []byte, sec uint32) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint32(headChunk[hotHdrOffLastTouchSec:hotHdrOffLastTouchSec+4], sec)
+}
+
+func hotHeadColdBlockVer(headChunk []byte) uint32 {
+	if len(headChunk) < hotRunHeaderSize {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(headChunk[hotHdrOffColdBlockVer : hotHdrOffColdBlockVer+4])
+}
+
+func setHotHeadColdBlockVer(headChunk []byte, ver uint32) {
+	if len(headChunk) < hotRunHeaderSize {
+		return
+	}
+	binary.LittleEndian.PutUint32(headChunk[hotHdrOffColdBlockVer:hotHdrOffColdBlockVer+4], ver)
+}
+
+// --- Blob Chain helpers (arbitrary-size off-heap byte buffers) ---
+
+func writeBlobChain(alloc *SlabAllocator, data []byte, hint uint32) (SlabHandle, error) {
+	if len(data) == 0 {
+		return InvalidHandle, nil
+	}
+	if uint64(len(data)) > math.MaxUint32 {
+		return InvalidHandle, ErrChunkTooLarge
+	}
+	totalLen := len(data)
+	var head SlabHandle
+	var prevChunk []byte
+	rem := data
+
+	for len(rem) > 0 {
+		need := chunkHeaderSize + len(rem)
+		if need > SlabSize {
+			need = SlabSize
+		}
+		h, chunk, err := alloc.AllocHint(need, hint)
+		if err != nil {
+			freeChunkChain(alloc, head, hint)
+			return InvalidHandle, err
+		}
+		avail := len(chunk) - chunkHeaderSize
+		n := len(rem)
+		if n > avail {
+			n = avail
+		}
+		binary.LittleEndian.PutUint64(chunk[0:8], 0)
+		binary.LittleEndian.PutUint32(chunk[8:12], uint32(n))
+		if head == InvalidHandle {
+			binary.LittleEndian.PutUint32(chunk[12:16], uint32(totalLen))
+			head = h
+		} else {
+			binary.LittleEndian.PutUint32(chunk[12:16], 0)
+			binary.LittleEndian.PutUint64(prevChunk[0:8], uint64(h))
+		}
+		copy(chunk[chunkHeaderSize:chunkHeaderSize+n], rem[:n])
+		rem = rem[n:]
+		prevChunk = chunk
+	}
+	return head, nil
+}
+
+func readBlobChain(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, error) {
+	if head == InvalidHandle {
+		return nil, nil
+	}
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	return readBlobChainLocked(alloc, head)
+}
+
+// readBlobChainView returns a zero-copy 3-index subslice into the mmap slab
+// when the blob fits in a single chunk, and falls back to readBlobChainLocked
+// for multi-chunk chains. Callers must keep the run's chunks pinned and
+// immutable (e.g. TierFlushing + Engine.lifecycleMu.RLock) for the lifetime of
+// the returned slice.
+func readBlobChainView(alloc *SlabAllocator, head SlabHandle, hint uint32) ([]byte, error) {
+	if head == InvalidHandle {
+		return nil, nil
+	}
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	first, err := alloc.sliceHintLocked(head)
+	if err != nil {
+		return nil, err
+	}
+	if len(first) < chunkHeaderSize {
+		return nil, ErrCorruptFrame
+	}
+	firstNext := SlabHandle(binary.LittleEndian.Uint64(first[0:8]))
+	if firstNext == InvalidHandle {
+		totalLen := uint64(binary.LittleEndian.Uint32(first[12:16]))
+		firstUsed := uint64(binary.LittleEndian.Uint32(first[8:12]))
+		if firstUsed > uint64(len(first)-chunkHeaderSize) || firstUsed != totalLen {
+			return nil, ErrCorruptFrame
+		}
+		if totalLen == 0 {
+			return nil, nil
+		}
+		end := chunkHeaderSize + int(firstUsed)
+		return first[chunkHeaderSize:end:end], nil
+	}
+	return readBlobChainLocked(alloc, head)
+}
+
+func readBlobChainLocked(alloc *SlabAllocator, head SlabHandle) ([]byte, error) {
+	if head == InvalidHandle {
+		return nil, nil
+	}
+	first, err := alloc.sliceHintLocked(head)
+	if err != nil {
+		return nil, err
+	}
+	if len(first) < chunkHeaderSize {
+		return nil, ErrCorruptFrame
+	}
+	totalLen := uint64(binary.LittleEndian.Uint32(first[12:16]))
+	firstNext := SlabHandle(binary.LittleEndian.Uint64(first[0:8]))
+	firstUsed := uint64(binary.LittleEndian.Uint32(first[8:12]))
+
+	// Fast single-chunk path (most blobs).
+	if firstNext == InvalidHandle {
+		if firstUsed > uint64(len(first)-chunkHeaderSize) || firstUsed != totalLen {
+			return nil, ErrCorruptFrame
+		}
+		out := make([]byte, int(totalLen))
+		copy(out, first[chunkHeaderSize:chunkHeaderSize+int(firstUsed)])
+		return out, nil
+	}
+
+	// Validate full chain length before allocating output so corrupt totalLen
+	// values never cause huge allocations or out-of-bounds copies.
+	var sum uint64
+	cur := head
+	for hops := 0; cur != InvalidHandle; hops++ {
+		if hops >= maxChainHops {
+			return nil, ErrCorruptFrame
+		}
+		chunk, err := alloc.sliceHintLocked(cur)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunk) < chunkHeaderSize {
+			return nil, ErrCorruptFrame
+		}
+		used := uint64(binary.LittleEndian.Uint32(chunk[8:12]))
+		if used > uint64(len(chunk)-chunkHeaderSize) {
+			return nil, ErrCorruptFrame
+		}
+		sum += used
+		if sum > totalLen {
+			return nil, ErrCorruptFrame
+		}
+		cur = SlabHandle(binary.LittleEndian.Uint64(chunk[0:8]))
+	}
+	if sum != totalLen {
+		return nil, ErrCorruptFrame
+	}
+
+	out := make([]byte, int(totalLen))
+	off := 0
+	cur = head
+	for cur != InvalidHandle {
+		chunk, err := alloc.sliceHintLocked(cur)
+		if err != nil {
+			return nil, err
+		}
+		next := SlabHandle(binary.LittleEndian.Uint64(chunk[0:8]))
+		used := int(binary.LittleEndian.Uint32(chunk[8:12]))
+		copy(out[off:off+used], chunk[chunkHeaderSize:chunkHeaderSize+used])
+		off += used
+		cur = next
+	}
+	return out, nil
+}
+
+func freeChunkChain(alloc *SlabAllocator, head SlabHandle, hint uint32) {
+	if alloc == nil || head == InvalidHandle {
+		return
+	}
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	freeChunkChainLocked(alloc, head, hint)
+}
+
+func freeChunkChainLocked(alloc *SlabAllocator, head SlabHandle, hint uint32) {
+	cur := head
+	for hops := 0; cur != InvalidHandle && hops < maxChainHops; hops++ {
+		chunk, err := alloc.sliceHintLocked(cur)
+		if err != nil {
+			return
+		}
+		var next SlabHandle
+		if len(chunk) >= chunkHeaderSize {
+			next = SlabHandle(binary.LittleEndian.Uint64(chunk[0:8]))
+		}
+		_ = alloc.freeInternalLocked(cur, hint, false)
+		cur = next
+	}
+}
+
+// --- Zero-Serialization Binary Step Framing ---
+//
+// Frame layout (Section 3.2):
+//   [stepIDLen:2 (LE)][stepID][dataLen:4 (LE)][raw step JSON][crc32c:4 (LE)]
+
+func stepFrameSize(stepID string, data []byte) int {
+	return stepFrameOverhead + len(stepID) + len(data)
+}
+
+func encodeStepFrameInto(dst []byte, stepID string, data []byte) {
+	idLen := len(stepID)
+	dataLen := len(data)
+	binary.LittleEndian.PutUint16(dst[0:2], uint16(idLen))
+	copy(dst[2:2+idLen], stepID)
+	binary.LittleEndian.PutUint32(dst[2+idLen:6+idLen], uint32(dataLen))
+	copy(dst[6+idLen:6+idLen+dataLen], data)
+	crc := crc32.Checksum(dst[0:6+idLen+dataLen], castagnoliTable)
+	binary.LittleEndian.PutUint32(dst[6+idLen+dataLen:10+idLen+dataLen], crc)
+}
+
+func decodeAndVerifyFrame(frame []byte) (stepID []byte, data []byte, err error) {
+	if len(frame) < stepFrameOverhead {
+		return nil, nil, ErrCorruptFrame
+	}
+	idLen := int(binary.LittleEndian.Uint16(frame[0:2]))
+	if uint64(stepFrameOverhead)+uint64(idLen) > uint64(len(frame)) {
+		return nil, nil, ErrCorruptFrame
+	}
+	dataLen := uint64(binary.LittleEndian.Uint32(frame[2+idLen : 6+idLen]))
+	total := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
+	if total != uint64(len(frame)) {
+		return nil, nil, ErrCorruptFrame
+	}
+	dataEnd := 6 + idLen + int(dataLen)
+	wantCRC := binary.LittleEndian.Uint32(frame[dataEnd : dataEnd+4])
+	gotCRC := crc32.Checksum(frame[0:dataEnd], castagnoliTable)
+	if gotCRC != wantCRC {
+		return nil, nil, ErrCorruptFrame
+	}
+	return frame[2 : 2+idLen], frame[6+idLen : dataEnd], nil
+}
+
+// appendFramedStep appends a step in its final wire/disk binary framing into
+// the run's step chunk chain in O(1) memcpy without touching prior steps.
+// Automatic chunk-size growth is capped at Class 3 (256 KB); Class 4 (1 MB)
+// and Class 5 (4 MB) are used only when a single step frame itself requires them.
+// On error, hdr is left completely unmodified and zero chunks are leaked.
+func appendFramedStep(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, data []byte, hint uint32) (SlabHandle, uint32, uint32, error) {
+	if len(stepID) > math.MaxUint16 {
+		return InvalidHandle, 0, 0, fmt.Errorf("engine: stepID length %d exceeds uint16", len(stepID))
+	}
+	if uint64(len(data)) > uint64(math.MaxUint32-stepFrameOverhead-len(stepID)) {
+		return InvalidHandle, 0, 0, fmt.Errorf("engine: step data length %d exceeds uint32 frame limit", len(data))
+	}
+	fLen := stepFrameSize(stepID, data)
+	maxSingleChunkPayload := SlabSize - chunkHeaderSize
+
+	// Fast path: frame fits inside a single slab chunk (<= ~4 MiB).
+	if fLen <= maxSingleChunkPayload {
+		if hdr.StepTailHandle != InvalidHandle {
+			tailChunk, err := alloc.SliceHint(hdr.StepTailHandle, hint)
+			if err != nil {
+				return InvalidHandle, 0, 0, err
+			}
+			if len(tailChunk) < chunkHeaderSize {
+				return InvalidHandle, 0, 0, ErrCorruptFrame
+			}
+			tailMeta := binary.LittleEndian.Uint32(tailChunk[12:16])
+			tailUsed := int(hdr.StepTailOffset)
+			if tailMeta == stepChunkNormal && tailUsed >= chunkHeaderSize && tailUsed+fLen <= len(tailChunk) {
+				encodeStepFrameInto(tailChunk[tailUsed:tailUsed+fLen], stepID, data)
+				newUsed := uint32(tailUsed + fLen)
+				binary.LittleEndian.PutUint32(tailChunk[8:12], newUsed)
+				hdr.StepTailOffset = newUsed
+				return hdr.StepTailHandle, uint32(tailUsed), uint32(fLen), nil
+			}
+		}
+
+		// Allocate a new chunk; grow size class progressively up to Class 3 (256 KB)
+		// to keep chunk chains short without wasting multi-MB overflow slabs on normal runs.
+		needClass := ClassForSize(chunkHeaderSize + fLen)
+		if needClass < 0 {
+			return InvalidHandle, 0, 0, ErrChunkTooLarge
+		}
+		if hdr.StepTailHandle != InvalidHandle {
+			prevClass := hdr.StepTailHandle.Class()
+			if prevClass >= 0 {
+				growClass := prevClass + 1
+				if growClass > maxAutoStepChunkClass {
+					growClass = maxAutoStepChunkClass
+				}
+				if growClass > needClass {
+					needClass = growClass
+				}
+			}
+		}
+		newH, newChunk, err := alloc.AllocClassHint(needClass, hint)
+		if err != nil {
+			return InvalidHandle, 0, 0, err
+		}
+		binary.LittleEndian.PutUint64(newChunk[0:8], 0)
+		binary.LittleEndian.PutUint32(newChunk[8:12], uint32(chunkHeaderSize+fLen))
+		binary.LittleEndian.PutUint32(newChunk[12:16], stepChunkNormal)
+		encodeStepFrameInto(newChunk[chunkHeaderSize:chunkHeaderSize+fLen], stepID, data)
+
+		if hdr.StepTailHandle != InvalidHandle {
+			prevChunk, err := alloc.SliceHint(hdr.StepTailHandle, hint)
+			if err != nil {
+				_ = alloc.FreeHint(newH, hint)
+				return InvalidHandle, 0, 0, err
+			}
+			binary.LittleEndian.PutUint64(prevChunk[0:8], uint64(newH))
+		} else {
+			hdr.StepHeadHandle = newH
+		}
+		hdr.StepTailHandle = newH
+		hdr.StepTailOffset = uint32(chunkHeaderSize + fLen)
+		return newH, chunkHeaderSize, uint32(fLen), nil
+	}
+
+	// Jumbo/spanned step (> ~4 MiB, up to 32 MiB): stream the exact same binary
+	// frame across consecutive 4 MB chunks.
+	frameBuf := make([]byte, fLen)
+	encodeStepFrameInto(frameBuf, stepID, data)
+
+	var spanHead, spanTail SlabHandle
+	var prevChunk []byte
+	rem := frameBuf
+	for len(rem) > 0 {
+		h, chunk, err := alloc.AllocClassHint(NumSizeClasses-1, hint)
+		if err != nil {
+			freeChunkChain(alloc, spanHead, hint)
+			return InvalidHandle, 0, 0, err
+		}
+		avail := len(chunk) - chunkHeaderSize
+		n := len(rem)
+		if n > avail {
+			n = avail
+		}
+		binary.LittleEndian.PutUint64(chunk[0:8], 0)
+		binary.LittleEndian.PutUint32(chunk[8:12], uint32(chunkHeaderSize+n))
+		if spanHead == InvalidHandle {
+			binary.LittleEndian.PutUint32(chunk[12:16], stepChunkSpannedStart)
+			spanHead = h
+		} else {
+			binary.LittleEndian.PutUint32(chunk[12:16], stepChunkSpannedCont)
+			binary.LittleEndian.PutUint64(prevChunk[0:8], uint64(h))
+		}
+		copy(chunk[chunkHeaderSize:chunkHeaderSize+n], rem[:n])
+		rem = rem[n:]
+		spanTail = h
+		prevChunk = chunk
+	}
+
+	if hdr.StepTailHandle != InvalidHandle {
+		oldTail, err := alloc.SliceHint(hdr.StepTailHandle, hint)
+		if err != nil {
+			freeChunkChain(alloc, spanHead, hint)
+			return InvalidHandle, 0, 0, err
+		}
+		binary.LittleEndian.PutUint64(oldTail[0:8], uint64(spanHead))
+	} else {
+		hdr.StepHeadHandle = spanHead
+	}
+	hdr.StepTailHandle = spanTail
+	hdr.StepTailOffset = SlabSize // force next step onto a fresh chunk
+	return spanHead, chunkHeaderSize, uint32(fLen), nil
+}
+
+// --- Inline HeadChunk Step Packing (1-Chunk Small-Run Fast Path) ---
+
+func inlineStepsSlice(headChunk []byte, hdr *hotRunHeader) []byte {
+	start := hdr.inlineStepsStart()
+	return headChunk[start : start+int(hdr.InlineStepsLen)]
+}
+
+// appendInlineStep appends a binary step frame directly into HeadChunk when
+// the run is in inline mode, has fewer than inlineMaxSteps steps, and has
+// sufficient space before InlinePending. Returns (true, nil) if appended inline,
+// (false, nil) if promotion to external chunks is needed.
+func appendInlineStep(headChunk []byte, hdr *hotRunHeader, stepID string, data []byte) (bool, error) {
+	if len(stepID) > math.MaxUint16 {
+		return false, fmt.Errorf("engine: stepID length %d exceeds uint16", len(stepID))
+	}
+	if uint64(len(data)) > uint64(math.MaxUint32-stepFrameOverhead-len(stepID)) {
+		return false, fmt.Errorf("engine: step data length %d exceeds uint32 frame limit", len(data))
+	}
+	if !hdr.isStepsInline() || hdr.StackCount >= inlineMaxSteps {
+		return false, nil
+	}
+	fLen := stepFrameSize(stepID, data)
+	if fLen > hdr.inlineFreeBytes(len(headChunk)) {
+		return false, nil
+	}
+	end := hdr.inlineStepsEnd()
+	encodeStepFrameInto(headChunk[end:end+fLen], stepID, data)
+	hdr.InlineStepsLen += uint16(fLen)
+	hdr.StackCount++
+	return true, nil
+}
+
+// inlineStepLookup scans inline framed steps inside HeadChunk for stepID and
+// CRC32C-verifies the matching frame.
+func inlineStepLookup(headChunk []byte, hdr *hotRunHeader, stepID string) ([]byte, bool, error) {
+	buf := inlineStepsSlice(headChunk, hdr)
+	off := 0
+	for off < len(buf) {
+		if off+stepFrameOverhead > len(buf) {
+			return nil, false, ErrCorruptFrame
+		}
+		idLen := int(binary.LittleEndian.Uint16(buf[off : off+2]))
+		if off+stepFrameOverhead+idLen > len(buf) {
+			return nil, false, ErrCorruptFrame
+		}
+		dataLen := uint64(binary.LittleEndian.Uint32(buf[off+2+idLen : off+6+idLen]))
+		fLen := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
+		if uint64(off)+fLen > uint64(len(buf)) {
+			return nil, false, ErrCorruptFrame
+		}
+		if idLen == len(stepID) && string(buf[off+2:off+2+idLen]) == stepID {
+			_, data, err := decodeAndVerifyFrame(buf[off : off+int(fLen)])
+			if err != nil {
+				return nil, false, err
+			}
+			return data, true, nil
+		}
+		off += int(fLen)
+	}
+	return nil, false, nil
+}
+
+func loadAllInlineSteps(headChunk []byte, hdr *hotRunHeader, dst map[string][]byte) error {
+	buf := inlineStepsSlice(headChunk, hdr)
+	off := 0
+	for off < len(buf) {
+		if off+stepFrameOverhead > len(buf) {
+			return ErrCorruptFrame
+		}
+		idLen := int(binary.LittleEndian.Uint16(buf[off : off+2]))
+		if off+stepFrameOverhead+idLen > len(buf) {
+			return ErrCorruptFrame
+		}
+		dataLen := uint64(binary.LittleEndian.Uint32(buf[off+2+idLen : off+6+idLen]))
+		fLen := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
+		if uint64(off)+fLen > uint64(len(buf)) {
+			return ErrCorruptFrame
+		}
+		sid, data, err := decodeAndVerifyFrame(buf[off : off+int(fLen)])
+		if err != nil {
+			return err
+		}
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		dst[string(sid)] = cp
+		off += int(fLen)
+	}
+	return nil
+}
+
+func readInlineStack(headChunk []byte, hdr *hotRunHeader) ([]string, error) {
+	buf := inlineStepsSlice(headChunk, hdr)
+	if len(buf) == 0 {
+		return []string{}, nil
+	}
+	initCap := int(hdr.StackCount)
+	if initCap > inlineMaxSteps {
+		initCap = inlineMaxSteps
+	}
+	out := make([]string, 0, initCap)
+	off := 0
+	for off < len(buf) {
+		if off+stepFrameOverhead > len(buf) {
+			return nil, ErrCorruptFrame
+		}
+		idLen := int(binary.LittleEndian.Uint16(buf[off : off+2]))
+		if off+stepFrameOverhead+idLen > len(buf) {
+			return nil, ErrCorruptFrame
+		}
+		dataLen := uint64(binary.LittleEndian.Uint32(buf[off+2+idLen : off+6+idLen]))
+		fLen := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
+		if uint64(off)+fLen > uint64(len(buf)) {
+			return nil, ErrCorruptFrame
+		}
+		out = append(out, string(buf[off+2:off+2+idLen]))
+		off += int(fLen)
+	}
+	return out, nil
+}
+
+// promoteInlineSteps copies any inline framed steps in headChunk into fresh
+// external StepHead, StepDir, and Stack chunks without modifying hdr or
+// headChunk. On error (including OOM), all newly allocated chunks are freed so
+// the caller's inline state stays 100% intact.
+func promoteInlineSteps(alloc *SlabAllocator, headChunk []byte, hdr *hotRunHeader, extraSteps int, hint uint32) (hotRunHeader, error) {
+	tmp := *hdr
+	tmp.InlineStepsLen = 0
+	tmp.StepHeadHandle = InvalidHandle
+	tmp.StepTailHandle = InvalidHandle
+	tmp.StepTailOffset = 0
+	tmp.StepDirHandle = InvalidHandle
+	tmp.StepDirCap = 0
+	tmp.StepDirCount = 0
+	tmp.StackHeadHandle = InvalidHandle
+	tmp.StackTailHandle = InvalidHandle
+	tmp.StackCount = 0
+
+	cleanup := func() {
+		freeChunkChain(alloc, tmp.StepHeadHandle, hint)
+		if tmp.StepDirHandle != InvalidHandle {
+			_ = alloc.FreeHint(tmp.StepDirHandle, hint)
+		}
+		freeChunkChain(alloc, tmp.StackHeadHandle, hint)
+	}
+
+	dirH, dirCap, _, _, err := prepareStepDirCapacity(alloc, &tmp, int(hdr.StackCount)+extraSteps, hint)
+	if err != nil {
+		return hotRunHeader{}, err
+	}
+	tmp.StepDirHandle = dirH
+	tmp.StepDirCap = dirCap
+
+	if hdr.InlineStepsLen > 0 {
+		inlineBytes := inlineStepsSlice(headChunk, hdr)
+		// All inline steps fit in <= 3,840 bytes, guaranteed to fit in a single 4 KB chunk (4,080 B payload).
+		stepH, stepChunk, err := alloc.AllocClassHint(0, hint)
+		if err != nil {
+			cleanup()
+			return hotRunHeader{}, err
+		}
+		binary.LittleEndian.PutUint64(stepChunk[0:8], 0)
+		binary.LittleEndian.PutUint32(stepChunk[8:12], uint32(chunkHeaderSize+len(inlineBytes)))
+		binary.LittleEndian.PutUint32(stepChunk[12:16], stepChunkNormal)
+		copy(stepChunk[chunkHeaderSize:chunkHeaderSize+len(inlineBytes)], inlineBytes)
+		tmp.StepHeadHandle = stepH
+		tmp.StepTailHandle = stepH
+		tmp.StepTailOffset = uint32(chunkHeaderSize + len(inlineBytes))
+
+		off := 0
+		for off < len(inlineBytes) {
+			if off+stepFrameOverhead > len(inlineBytes) {
+				cleanup()
+				return hotRunHeader{}, ErrCorruptFrame
+			}
+			idLen := int(binary.LittleEndian.Uint16(inlineBytes[off : off+2]))
+			if off+stepFrameOverhead+idLen > len(inlineBytes) {
+				cleanup()
+				return hotRunHeader{}, ErrCorruptFrame
+			}
+			dataLen := uint64(binary.LittleEndian.Uint32(inlineBytes[off+2+idLen : off+6+idLen]))
+			fLen := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
+			if uint64(off)+fLen > uint64(len(inlineBytes)) {
+				cleanup()
+				return hotRunHeader{}, ErrCorruptFrame
+			}
+			sid := string(inlineBytes[off+2 : off+2+idLen])
+
+			if err := appendStackID(alloc, &tmp, sid, hint); err != nil {
+				cleanup()
+				return hotRunHeader{}, err
+			}
+			if _, err := stepDirInsertInto(alloc, tmp.StepDirHandle, tmp.StepDirCap, stepDirEntry{
+				Hash:       stepIDHash(sid),
+				Handle:     stepH,
+				Offset:     uint32(chunkHeaderSize + off),
+				FrameLen:   uint32(fLen),
+				StackIndex: tmp.StackCount - 1,
+			}, hint); err != nil {
+				cleanup()
+				return hotRunHeader{}, err
+			}
+			tmp.StepDirCount++
+			off += int(fLen)
+		}
+	}
+	return tmp, nil
+}
+
+// readStepFrame reads and CRC32C-verifies a step frame located at (handle, off, frameLen).
+// Returns owned slices only when spanned; callers returning data externally must copy.
+func readStepFrame(alloc *SlabAllocator, h SlabHandle, off uint32, frameLen uint32, hint uint32) (stepID []byte, data []byte, err error) {
+	if frameLen < stepFrameOverhead {
+		return nil, nil, ErrCorruptFrame
+	}
+	chunk, err := alloc.SliceHint(h, hint)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(chunk) < chunkHeaderSize {
+		return nil, nil, ErrCorruptFrame
+	}
+	used := uint64(binary.LittleEndian.Uint32(chunk[8:12]))
+	if used < chunkHeaderSize || used > uint64(len(chunk)) {
+		return nil, nil, ErrCorruptFrame
+	}
+	meta := binary.LittleEndian.Uint32(chunk[12:16])
+	if meta == stepChunkNormal {
+		if uint64(off) < chunkHeaderSize || uint64(off)+uint64(frameLen) > used {
+			return nil, nil, ErrCorruptFrame
+		}
+		return decodeAndVerifyFrame(chunk[off : off+frameLen])
+	}
+	if meta != stepChunkSpannedStart || uint64(off) < chunkHeaderSize || uint64(off) > used {
+		return nil, nil, ErrCorruptFrame
+	}
+
+	// Verify spanned chain has enough valid bytes before allocating buf.
+	var availTotal uint64
+	cur := h
+	firstOff := uint64(off)
+	for hops := 0; availTotal < uint64(frameLen) && cur != InvalidHandle; hops++ {
+		if hops >= maxChainHops {
+			return nil, nil, ErrCorruptFrame
+		}
+		c, err := alloc.SliceHint(cur, hint)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(c) < chunkHeaderSize {
+			return nil, nil, ErrCorruptFrame
+		}
+		cMeta := binary.LittleEndian.Uint32(c[12:16])
+		if hops > 0 && cMeta != stepChunkSpannedCont {
+			return nil, nil, ErrCorruptFrame
+		}
+		cUsed := uint64(binary.LittleEndian.Uint32(c[8:12]))
+		if cUsed < firstOff || cUsed > uint64(len(c)) {
+			return nil, nil, ErrCorruptFrame
+		}
+		avail := cUsed - firstOff
+		if avail == 0 {
+			return nil, nil, ErrCorruptFrame
+		}
+		availTotal += avail
+		firstOff = chunkHeaderSize
+		cur = SlabHandle(binary.LittleEndian.Uint64(c[0:8]))
+	}
+	if availTotal < uint64(frameLen) {
+		return nil, nil, ErrCorruptFrame
+	}
+
+	// Reassemble spanned step across consecutive 4 MB chunks.
+	buf := make([]byte, int(frameLen))
+	copied := 0
+	cur = h
+	offInt := int(off)
+	for copied < int(frameLen) && cur != InvalidHandle {
+		c, err := alloc.SliceHint(cur, hint)
+		if err != nil {
+			return nil, nil, err
+		}
+		cUsed := int(binary.LittleEndian.Uint32(c[8:12]))
+		avail := cUsed - offInt
+		need := int(frameLen) - copied
+		if avail > need {
+			avail = need
+		}
+		copy(buf[copied:copied+avail], c[offInt:offInt+avail])
+		copied += avail
+		offInt = chunkHeaderSize
+		cur = SlabHandle(binary.LittleEndian.Uint64(c[0:8]))
+	}
+	if copied != int(frameLen) {
+		return nil, nil, ErrCorruptFrame
+	}
+	return decodeAndVerifyFrame(buf)
+}
+
+// stepFrameIDEquals checks whether the step frame at (h, off, frameLen) has
+// stepID == target without allocating on the fast single-chunk path.
+func stepFrameIDEquals(alloc *SlabAllocator, h SlabHandle, off uint32, frameLen uint32, target string, hint uint32) (bool, error) {
+	if frameLen < stepFrameOverhead {
+		return false, ErrCorruptFrame
+	}
+	chunk, err := alloc.SliceHint(h, hint)
+	if err != nil {
+		return false, err
+	}
+	if len(chunk) < chunkHeaderSize {
+		return false, ErrCorruptFrame
+	}
+	used := uint64(binary.LittleEndian.Uint32(chunk[8:12]))
+	if used < chunkHeaderSize || used > uint64(len(chunk)) {
+		return false, ErrCorruptFrame
+	}
+	meta := binary.LittleEndian.Uint32(chunk[12:16])
+	if meta == stepChunkNormal {
+		if uint64(off) < chunkHeaderSize || uint64(off)+uint64(frameLen) > used {
+			return false, ErrCorruptFrame
+		}
+		idLen := int(binary.LittleEndian.Uint16(chunk[off : off+2]))
+		if uint64(off)+2+uint64(idLen) > uint64(off)+uint64(frameLen)-8 {
+			return false, ErrCorruptFrame
+		}
+		if idLen != len(target) {
+			return false, nil
+		}
+		return string(chunk[int(off)+2:int(off)+2+idLen]) == target, nil
+	}
+	// Fallback for spanned frame.
+	sid, _, err := readStepFrame(alloc, h, off, frameLen, hint)
+	if err != nil {
+		return false, err
+	}
+	return string(sid) == target, nil
+}
+
+// --- Off-Heap StepDir (Open-Addressed Hash Table inside a Slab Chunk) ---
+
+type stepDirEntry struct {
+	Hash       uint64
+	Handle     SlabHandle
+	Offset     uint32
+	FrameLen   uint32
+	StackIndex uint32
+	Flags      uint32
+}
+
+func stepIDHash(stepID string) uint64 {
+	h := xxhash.Sum64String(stepID)
+	if h == 0 {
+		h = 1 // 0 is reserved for empty slot
+	}
+	return h
+}
+
+func readStepDirSlot(buf []byte, idx uint32) stepDirEntry {
+	off := int(idx) * stepDirSlotSize
+	le := binary.LittleEndian
+	return stepDirEntry{
+		Hash:       le.Uint64(buf[off : off+8]),
+		Handle:     SlabHandle(le.Uint64(buf[off+8 : off+16])),
+		Offset:     le.Uint32(buf[off+16 : off+20]),
+		FrameLen:   le.Uint32(buf[off+20 : off+24]),
+		StackIndex: le.Uint32(buf[off+24 : off+28]),
+		Flags:      le.Uint32(buf[off+28 : off+32]),
+	}
+}
+
+func writeStepDirSlot(buf []byte, idx uint32, e stepDirEntry) {
+	off := int(idx) * stepDirSlotSize
+	le := binary.LittleEndian
+	le.PutUint64(buf[off:off+8], e.Hash)
+	le.PutUint64(buf[off+8:off+16], uint64(e.Handle))
+	le.PutUint32(buf[off+16:off+20], e.Offset)
+	le.PutUint32(buf[off+20:off+24], e.FrameLen)
+	le.PutUint32(buf[off+24:off+28], e.StackIndex)
+	le.PutUint32(buf[off+28:off+32], e.Flags)
+}
+
+func validateStepDirBounds(dirBuf []byte, capSlots uint32) error {
+	if capSlots == 0 || (capSlots&(capSlots-1)) != 0 {
+		return ErrCorruptFrame
+	}
+	if uint64(capSlots)*stepDirSlotSize > uint64(len(dirBuf)) {
+		return ErrCorruptFrame
+	}
+	return nil
+}
+
+func stepDirLookup(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, hint uint32) (stepDirEntry, bool, error) {
+	if hdr.StepDirHandle == InvalidHandle || hdr.StepDirCap == 0 {
+		return stepDirEntry{}, false, nil
+	}
+	dirBuf, err := alloc.SliceHint(hdr.StepDirHandle, hint)
+	if err != nil {
+		return stepDirEntry{}, false, err
+	}
+	if err := validateStepDirBounds(dirBuf, hdr.StepDirCap); err != nil {
+		return stepDirEntry{}, false, err
+	}
+	h := stepIDHash(stepID)
+	mask := hdr.StepDirCap - 1
+	idx := uint32(h) & mask
+	for probes := uint32(0); probes < hdr.StepDirCap; probes++ {
+		slot := readStepDirSlot(dirBuf, idx)
+		if slot.Hash == 0 {
+			return stepDirEntry{}, false, nil
+		}
+		if slot.Hash == h {
+			eq, err := stepFrameIDEquals(alloc, slot.Handle, slot.Offset, slot.FrameLen, stepID, hint)
+			if err != nil {
+				return stepDirEntry{}, false, err
+			}
+			if eq {
+				return slot, true, nil
+			}
+		}
+		idx = (idx + 1) & mask
+	}
+	return stepDirEntry{}, false, nil
+}
+
+// prepareStepDirCapacity ensures a StepDir chunk has capacity for extra new
+// entries WITHOUT mutating hdr or freeing hdr.StepDirHandle. If allocated is
+// true, the caller owns dirH and MUST either commit it (and free oldDirH) or
+// roll back by freeing dirH.
+func prepareStepDirCapacity(alloc *SlabAllocator, hdr *hotRunHeader, extra int, hint uint32) (dirH SlabHandle, dirCap uint32, oldDirH SlabHandle, allocated bool, err error) {
+	needCount := uint64(hdr.StepDirCount) + uint64(extra)
+	if hdr.StepDirHandle != InvalidHandle && hdr.StepDirCap > 0 && needCount*10 <= uint64(hdr.StepDirCap)*7 {
+		return hdr.StepDirHandle, hdr.StepDirCap, InvalidHandle, false, nil
+	}
+	newCap := uint64(hdr.StepDirCap)
+	if newCap == 0 {
+		newCap = (4 << 10) / stepDirSlotSize // 128 slots in 4 KB
+	}
+	for needCount*10 > newCap*7 {
+		newCap *= 2
+		if newCap > SlabSize/stepDirSlotSize {
+			return InvalidHandle, 0, InvalidHandle, false, ErrChunkTooLarge
+		}
+	}
+	needBytes := int(newCap) * stepDirSlotSize
+	newClass := ClassForSize(needBytes)
+	if newClass < 0 {
+		return InvalidHandle, 0, InvalidHandle, false, ErrChunkTooLarge
+	}
+	// Use the full capacity of the chosen size class (always a power of 2).
+	actualCap := uint32(SizeClasses[newClass] / stepDirSlotSize)
+	newH, newBuf, err := alloc.AllocClassHint(newClass, hint)
+	if err != nil {
+		return InvalidHandle, 0, InvalidHandle, false, err
+	}
+	clear(newBuf[:int(actualCap)*stepDirSlotSize])
+
+	if hdr.StepDirHandle != InvalidHandle {
+		oldBuf, err := alloc.SliceHint(hdr.StepDirHandle, hint)
+		if err != nil {
+			_ = alloc.FreeHint(newH, hint)
+			return InvalidHandle, 0, InvalidHandle, false, err
+		}
+		if err := validateStepDirBounds(oldBuf, hdr.StepDirCap); err != nil {
+			_ = alloc.FreeHint(newH, hint)
+			return InvalidHandle, 0, InvalidHandle, false, err
+		}
+		newMask := actualCap - 1
+		for i := uint32(0); i < hdr.StepDirCap; i++ {
+			slot := readStepDirSlot(oldBuf, i)
+			if slot.Hash == 0 {
+				continue
+			}
+			pos := uint32(slot.Hash) & newMask
+			placed := false
+			for probes := uint32(0); probes < actualCap; probes++ {
+				if readStepDirSlot(newBuf, pos).Hash == 0 {
+					writeStepDirSlot(newBuf, pos, slot)
+					placed = true
+					break
+				}
+				pos = (pos + 1) & newMask
+			}
+			if !placed {
+				_ = alloc.FreeHint(newH, hint)
+				return InvalidHandle, 0, InvalidHandle, false, ErrCorruptFrame
+			}
+		}
+	}
+	return newH, actualCap, hdr.StepDirHandle, true, nil
+}
+
+func stepDirInsertInto(alloc *SlabAllocator, dirH SlabHandle, dirCap uint32, e stepDirEntry, hint uint32) (uint32, error) {
+	dirBuf, err := alloc.SliceHint(dirH, hint)
+	if err != nil {
+		return 0, err
+	}
+	if err := validateStepDirBounds(dirBuf, dirCap); err != nil {
+		return 0, err
+	}
+	mask := dirCap - 1
+	pos := uint32(e.Hash) & mask
+	for probes := uint32(0); probes < dirCap; probes++ {
+		if readStepDirSlot(dirBuf, pos).Hash == 0 {
+			writeStepDirSlot(dirBuf, pos, e)
+			return pos, nil
+		}
+		pos = (pos + 1) & mask
+	}
+	return 0, ErrCorruptFrame
+}
+
+// --- Off-Heap Stack Chain ---
+
+func appendStackID(alloc *SlabAllocator, hdr *hotRunHeader, stepID string, hint uint32) error {
+	if len(stepID) > math.MaxUint16 {
+		return fmt.Errorf("engine: stepID length %d exceeds uint16", len(stepID))
+	}
+	need := 2 + len(stepID)
+	if hdr.StackTailHandle != InvalidHandle {
+		tailChunk, err := alloc.SliceHint(hdr.StackTailHandle, hint)
+		if err != nil {
+			return err
+		}
+		if len(tailChunk) < chunkHeaderSize {
+			return ErrCorruptFrame
+		}
+		used := int(binary.LittleEndian.Uint32(tailChunk[8:12]))
+		if used < chunkHeaderSize || used > len(tailChunk) {
+			return ErrCorruptFrame
+		}
+		if used+need <= len(tailChunk) {
+			binary.LittleEndian.PutUint16(tailChunk[used:used+2], uint16(len(stepID)))
+			copy(tailChunk[used+2:used+need], stepID)
+			newUsed := uint32(used + need)
+			binary.LittleEndian.PutUint32(tailChunk[8:12], newUsed)
+			cnt := binary.LittleEndian.Uint32(tailChunk[12:16])
+			binary.LittleEndian.PutUint32(tailChunk[12:16], cnt+1)
+			hdr.StackCount++
+			return nil
+		}
+	}
+
+	needClass := ClassForSize(chunkHeaderSize + need)
+	if needClass < 0 {
+		return ErrChunkTooLarge
+	}
+	if hdr.StackTailHandle != InvalidHandle {
+		prevClass := hdr.StackTailHandle.Class()
+		if prevClass >= 0 {
+			growClass := prevClass + 1
+			if growClass > maxAutoStepChunkClass {
+				growClass = maxAutoStepChunkClass
+			}
+			if growClass > needClass {
+				needClass = growClass
+			}
+		}
+	}
+	newH, newChunk, err := alloc.AllocClassHint(needClass, hint)
+	if err != nil {
+		return err
+	}
+	binary.LittleEndian.PutUint64(newChunk[0:8], 0)
+	binary.LittleEndian.PutUint32(newChunk[8:12], uint32(chunkHeaderSize+need))
+	binary.LittleEndian.PutUint32(newChunk[12:16], 1)
+	binary.LittleEndian.PutUint16(newChunk[chunkHeaderSize:chunkHeaderSize+2], uint16(len(stepID)))
+	copy(newChunk[chunkHeaderSize+2:chunkHeaderSize+need], stepID)
+
+	if hdr.StackTailHandle != InvalidHandle {
+		prevChunk, err := alloc.SliceHint(hdr.StackTailHandle, hint)
+		if err != nil {
+			_ = alloc.FreeHint(newH, hint)
+			return err
+		}
+		binary.LittleEndian.PutUint64(prevChunk[0:8], uint64(newH))
+	} else {
+		hdr.StackHeadHandle = newH
+	}
+	hdr.StackTailHandle = newH
+	hdr.StackCount++
+	return nil
+}
+
+func readStack(alloc *SlabAllocator, hdr *hotRunHeader, hint uint32) ([]string, error) {
+	initCap := int(hdr.StackCount)
+	if initCap > 1024 {
+		initCap = 1024
+	}
+	out := make([]string, 0, initCap)
+	cur := hdr.StackHeadHandle
+	for hops := 0; cur != InvalidHandle; hops++ {
+		if hops >= maxChainHops {
+			return nil, ErrCorruptFrame
+		}
+		chunk, err := alloc.SliceHint(cur, hint)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunk) < chunkHeaderSize {
+			return nil, ErrCorruptFrame
+		}
+		next := SlabHandle(binary.LittleEndian.Uint64(chunk[0:8]))
+		used := int(binary.LittleEndian.Uint32(chunk[8:12]))
+		if used < chunkHeaderSize || used > len(chunk) {
+			return nil, ErrCorruptFrame
+		}
+		off := chunkHeaderSize
+		for off < used {
+			if off+2 > used {
+				return nil, ErrCorruptFrame
+			}
+			idLen := int(binary.LittleEndian.Uint16(chunk[off : off+2]))
+			off += 2
+			if off+idLen > used {
+				return nil, ErrCorruptFrame
+			}
+			out = append(out, string(chunk[off:off+idLen]))
+			off += idLen
+		}
+		cur = next
+	}
+	return out, nil
+}
+
+// loadAllStepsFromChain reads every step frame in the run's step chunk chain
+// directly into dst (copying payload bytes so returned slices are independent).
+func loadAllStepsFromChain(alloc *SlabAllocator, head SlabHandle, dst map[string][]byte, hint uint32) error {
+	cur := head
+	for hops := 0; cur != InvalidHandle; hops++ {
+		if hops >= maxChainHops {
+			return ErrCorruptFrame
+		}
+		chunk, err := alloc.SliceHint(cur, hint)
+		if err != nil {
+			return err
+		}
+		if len(chunk) < chunkHeaderSize {
+			return ErrCorruptFrame
+		}
+		next := SlabHandle(binary.LittleEndian.Uint64(chunk[0:8]))
+		used := int(binary.LittleEndian.Uint32(chunk[8:12]))
+		if used < chunkHeaderSize || used > len(chunk) {
+			return ErrCorruptFrame
+		}
+		meta := binary.LittleEndian.Uint32(chunk[12:16])
+
+		if meta == stepChunkNormal {
+			off := chunkHeaderSize
+			for off < used {
+				if off+stepFrameOverhead > used {
+					return ErrCorruptFrame
+				}
+				idLen := int(binary.LittleEndian.Uint16(chunk[off : off+2]))
+				if off+stepFrameOverhead+idLen > used {
+					return ErrCorruptFrame
+				}
+				dataLen := uint64(binary.LittleEndian.Uint32(chunk[off+2+idLen : off+6+idLen]))
+				fLen := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
+				if uint64(off)+fLen > uint64(used) {
+					return ErrCorruptFrame
+				}
+				sid, data, err := decodeAndVerifyFrame(chunk[off : off+int(fLen)])
+				if err != nil {
+					return err
+				}
+				cp := make([]byte, len(data))
+				copy(cp, data)
+				dst[string(sid)] = cp
+				off += int(fLen)
+			}
+			cur = next
+		} else if meta == stepChunkSpannedStart {
+			if chunkHeaderSize+2 > used {
+				return ErrCorruptFrame
+			}
+			idLen := int(binary.LittleEndian.Uint16(chunk[chunkHeaderSize : chunkHeaderSize+2]))
+			if chunkHeaderSize+2+idLen+4 > used {
+				return ErrCorruptFrame
+			}
+			dataLen := uint64(binary.LittleEndian.Uint32(chunk[chunkHeaderSize+2+idLen : chunkHeaderSize+6+idLen]))
+			fLen := uint64(stepFrameOverhead) + uint64(idLen) + dataLen
+			if fLen > math.MaxUint32 {
+				return ErrCorruptFrame
+			}
+			sid, data, err := readStepFrame(alloc, cur, chunkHeaderSize, uint32(fLen), hint)
+			if err != nil {
+				return err
+			}
+			cp := make([]byte, len(data))
+			copy(cp, data)
+			dst[string(sid)] = cp
+			// Advance past all continuation chunks of this spanned frame.
+			cur = next
+			for contHops := 0; cur != InvalidHandle; contHops++ {
+				if contHops >= maxChainHops {
+					return ErrCorruptFrame
+				}
+				c, err := alloc.SliceHint(cur, hint)
+				if err != nil {
+					return err
+				}
+				if len(c) < chunkHeaderSize {
+					return ErrCorruptFrame
+				}
+				if binary.LittleEndian.Uint32(c[12:16]) != stepChunkSpannedCont {
+					break
+				}
+				cur = SlabHandle(binary.LittleEndian.Uint64(c[0:8]))
+			}
+		} else {
+			return ErrCorruptFrame
+		}
+	}
+	return nil
+}
+
+// --- Binary Encoding for MetaAux, Events, StepInputs, Pending, Defers, Inbox ---
+
+func appendUint16(b []byte, v uint16) []byte {
+	return binary.LittleEndian.AppendUint16(b, v)
+}
+
+func appendUint32(b []byte, v uint32) []byte {
+	return binary.LittleEndian.AppendUint32(b, v)
+}
+
+func appendUint64(b []byte, v uint64) []byte {
+	return binary.LittleEndian.AppendUint64(b, v)
+}
+
+func appendString16(b []byte, s string) ([]byte, error) {
+	if len(s) > math.MaxUint16 {
+		return nil, fmt.Errorf("engine: string length %d exceeds uint16", len(s))
+	}
+	b = appendUint16(b, uint16(len(s)))
+	return append(b, s...), nil
+}
+
+func appendBytes32(b []byte, v []byte) ([]byte, error) {
+	if uint64(len(v)) > math.MaxUint32 {
+		return nil, fmt.Errorf("engine: byte slice length %d exceeds uint32", len(v))
+	}
+	b = appendUint32(b, uint32(len(v)))
+	return append(b, v...), nil
+}
+
+// prevKeyPair associates a previous local TTL key preserved across a
+// ReplaceIfExists overwrite with its optional paired global key.
+type prevKeyPair struct {
+	Local  statestore.Key128
+	Global *statestore.GlobalKeyRef
+}
+
+// metaAuxKeys carries opaque local and global TTL keys plus expiry persisted
+// in the leading key section of a record's MetaAux blob.
+type metaAuxKeys struct {
+	LocalKeys       []statestore.Key128
+	GlobalKey       *statestore.GlobalKeyRef
+	PrevKeys        []prevKeyPair
+	IdemExpiresAtMS int64
+}
+
+// encodeMetaAux encodes opaque local/global TTL keys (first, before Body) and
+// the opaque caller metadata Body into a compact binary slice.
+//
+// Keys are written BEFORE Body with a leading keySectionLen prefix so
+// extractIdemInfoLocked can parse keys from chunk 0 alone without traversing
+// trailing chunks of a large Body. IdemExpiresAtMS is placed at fixed offset
+// [6..14) when present so phantom-claim recovery can patch it in place without
+// changing the encoded byte length.
+func encodeMetaAux(body []byte, keys metaAuxKeys) ([]byte, error) {
+	return encodeMetaAuxInto(nil, body, keys)
+}
+
+func encodeMetaAuxInto(dst []byte, body []byte, keys metaAuxKeys) ([]byte, error) {
+	var flags uint8
+	if keys.IdemExpiresAtMS > 0 {
+		flags |= metaAuxBitIdemExpiresAt
+	}
+	if len(keys.LocalKeys) > 0 {
+		if len(keys.LocalKeys) > math.MaxUint16 {
+			return nil, fmt.Errorf("engine: localKeys count %d exceeds uint16", len(keys.LocalKeys))
+		}
+		flags |= metaAuxBitLocalKeys
+	}
+	if keys.GlobalKey != nil && keys.GlobalKey.Key != "" {
+		flags |= metaAuxBitGlobalKey
+	}
+	if len(keys.PrevKeys) > 0 {
+		if len(keys.PrevKeys) > math.MaxUint16 {
+			return nil, fmt.Errorf("engine: prevKeys count %d exceeds uint16", len(keys.PrevKeys))
+		}
+		flags |= metaAuxBitPrevKeys
+	}
+	if len(body) > 0 {
+		if uint64(len(body)) > math.MaxUint32 {
+			return nil, fmt.Errorf("engine: meta body length %d exceeds uint32", len(body))
+		}
+		flags |= metaAuxBitBody
+	}
+	if flags == 0 {
+		return nil, nil
+	}
+
+	var err error
+	buf := dst[:0]
+	if cap(buf) == 0 {
+		buf = make([]byte, 0, 64+len(body))
+	}
+	// Reserve 6-byte header: [version:1][flags:1][keySectionLen:4].
+	buf = append(buf, metaAuxVersion, flags, 0, 0, 0, 0)
+
+	// Key section starts at offset 6.
+	if flags&metaAuxBitIdemExpiresAt != 0 {
+		buf = appendUint64(buf, uint64(keys.IdemExpiresAtMS))
+	}
+	if flags&metaAuxBitLocalKeys != 0 {
+		buf = appendUint16(buf, uint16(len(keys.LocalKeys)))
+		for _, k := range keys.LocalKeys {
+			buf = append(buf, k[:]...)
+		}
+	}
+	if flags&metaAuxBitGlobalKey != 0 {
+		if buf, err = appendString16(buf, keys.GlobalKey.Namespace); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, keys.GlobalKey.Key); err != nil {
+			return nil, err
+		}
+	}
+	if flags&metaAuxBitPrevKeys != 0 {
+		buf = appendUint16(buf, uint16(len(keys.PrevKeys)))
+		for _, pk := range keys.PrevKeys {
+			buf = append(buf, pk.Local[:]...)
+			if pk.Global != nil && pk.Global.Key != "" {
+				buf = append(buf, 1)
+				if buf, err = appendString16(buf, pk.Global.Namespace); err != nil {
+					return nil, err
+				}
+				if buf, err = appendString16(buf, pk.Global.Key); err != nil {
+					return nil, err
+				}
+			} else {
+				buf = append(buf, 0)
+			}
+		}
+	}
+
+	keySectionLen := len(buf) - metaAuxHeaderSize
+	if uint64(keySectionLen) > math.MaxUint32 {
+		return nil, fmt.Errorf("engine: metaAux key section length %d exceeds uint32", keySectionLen)
+	}
+	binary.LittleEndian.PutUint32(buf[2:6], uint32(keySectionLen))
+
+	// Opaque caller Body follows immediately after the key section.
+	if flags&metaAuxBitBody != 0 {
+		if buf, err = appendBytes32(buf, body); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+// extractMetaAuxKeys parses the leading key section of MetaAux. It accepts
+// either the full MetaAux buffer or a prefix slice containing at least
+// metaAuxHeaderSize + keySectionLen bytes (e.g., chunk 0 of a multi-chunk blob).
+func extractMetaAuxKeys(buf []byte) (metaAuxKeys, error) {
+	if len(buf) == 0 {
+		return metaAuxKeys{}, nil
+	}
+	if len(buf) < metaAuxHeaderSize || buf[0] != metaAuxVersion {
+		return metaAuxKeys{}, ErrCorruptFrame
+	}
+	le := binary.LittleEndian
+	flags := buf[1]
+	keySectionLen := uint64(le.Uint32(buf[2:6]))
+	if keySectionLen > uint64(len(buf)-metaAuxHeaderSize) {
+		return metaAuxKeys{}, ErrCorruptFrame
+	}
+	end := metaAuxHeaderSize + int(keySectionLen)
+	off := metaAuxHeaderSize
+
+	var out metaAuxKeys
+	if flags&metaAuxBitIdemExpiresAt != 0 {
+		if end-off < 8 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		out.IdemExpiresAtMS = int64(le.Uint64(buf[off : off+8]))
+		off += 8
+	}
+	if flags&metaAuxBitLocalKeys != 0 {
+		if end-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*16 > uint64(end-off) {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		out.LocalKeys = make([]statestore.Key128, cnt)
+		for i := 0; i < cnt; i++ {
+			copy(out.LocalKeys[i][:], buf[off:off+16])
+			off += 16
+		}
+	}
+	if flags&metaAuxBitGlobalKey != 0 {
+		if end-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		nsLen := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if nsLen > end-off {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		ns := string(buf[off : off+nsLen])
+		off += nsLen
+		if end-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		kLen := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if kLen > end-off {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		k := string(buf[off : off+kLen])
+		off += kLen
+		out.GlobalKey = &statestore.GlobalKeyRef{Namespace: ns, Key: k}
+	}
+	if flags&metaAuxBitPrevKeys != 0 {
+		if end-off < 2 {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		cnt := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if uint64(cnt)*17 > uint64(end-off) {
+			return metaAuxKeys{}, ErrCorruptFrame
+		}
+		out.PrevKeys = make([]prevKeyPair, cnt)
+		for i := 0; i < cnt; i++ {
+			if end-off < 17 {
+				return metaAuxKeys{}, ErrCorruptFrame
+			}
+			copy(out.PrevKeys[i].Local[:], buf[off:off+16])
+			off += 16
+			hasGlobal := buf[off]
+			off++
+			if hasGlobal != 0 {
+				if end-off < 2 {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				nsLen := int(le.Uint16(buf[off : off+2]))
+				off += 2
+				if nsLen > end-off {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				ns := string(buf[off : off+nsLen])
+				off += nsLen
+				if end-off < 2 {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				kLen := int(le.Uint16(buf[off : off+2]))
+				off += 2
+				if kLen > end-off {
+					return metaAuxKeys{}, ErrCorruptFrame
+				}
+				k := string(buf[off : off+kLen])
+				off += kLen
+				out.PrevKeys[i].Global = &statestore.GlobalKeyRef{Namespace: ns, Key: k}
+			}
+		}
+	}
+	if off != end {
+		return metaAuxKeys{}, ErrCorruptFrame
+	}
+	return out, nil
+}
+
+// decodeMetaAuxBody skips the leading key section in O(1) and returns an owned
+// copy of the opaque caller metadata Body (or nil when empty).
+func decodeMetaAuxBody(buf []byte) ([]byte, error) {
+	if len(buf) == 0 {
+		return nil, nil
+	}
+	if len(buf) < metaAuxHeaderSize || buf[0] != metaAuxVersion {
+		return nil, ErrCorruptFrame
+	}
+	le := binary.LittleEndian
+	flags := buf[1]
+	keySectionLen := uint64(le.Uint32(buf[2:6]))
+	if keySectionLen > uint64(len(buf)-metaAuxHeaderSize) {
+		return nil, ErrCorruptFrame
+	}
+	off := metaAuxHeaderSize + int(keySectionLen)
+	if flags&metaAuxBitBody == 0 {
+		return nil, nil
+	}
+	if len(buf)-off < 4 {
+		return nil, ErrCorruptFrame
+	}
+	bodyLen := uint64(le.Uint32(buf[off : off+4]))
+	off += 4
+	if bodyLen > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	out := make([]byte, int(bodyLen))
+	copy(out, buf[off:off+int(bodyLen)])
+	return out, nil
+}
+
+// encodedEventsSize returns the exact encoded byte size for evts (0 when empty)
+// without allocating.
+func encodedEventsSize(evts [][]byte) (int, error) {
+	if len(evts) == 0 {
+		return 0, nil
+	}
+	if uint64(len(evts)) > math.MaxUint32 {
+		return 0, fmt.Errorf("engine: events count %d exceeds uint32", len(evts))
+	}
+	size := 4
+	for _, e := range evts {
+		if uint64(len(e)) > math.MaxUint32 {
+			return 0, fmt.Errorf("engine: event size %d exceeds uint32", len(e))
+		}
+		size += 4 + len(e)
+	}
+	return size, nil
+}
+
+// encodeEventsInto writes raw event slices directly into dst (which must have
+// length >= encodedEventsSize(evts)) with zero heap allocations.
+func encodeEventsInto(dst []byte, evts [][]byte) {
+	le := binary.LittleEndian
+	le.PutUint32(dst[0:4], uint32(len(evts)))
+	off := 4
+	for _, e := range evts {
+		le.PutUint32(dst[off:off+4], uint32(len(e)))
+		off += 4
+		copy(dst[off:off+len(e)], e)
+		off += len(e)
+	}
+}
+
+// encodeEvents stores raw event slices without re-parsing on load.
+func encodeEvents(evts [][]byte) ([]byte, error) {
+	size, err := encodedEventsSize(evts)
+	if err != nil || size == 0 {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	encodeEventsInto(buf, evts)
+	return buf, nil
+}
+
+func decodeEvents(buf []byte) ([][]byte, error) {
+	if len(buf) == 0 {
+		return [][]byte{}, nil
+	}
+	if len(buf) < 4 {
+		return nil, ErrCorruptFrame
+	}
+	le := binary.LittleEndian
+	n := uint64(le.Uint32(buf[0:4]))
+	off := 4
+	if n*4 > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	out := make([][]byte, int(n))
+	for i := range out {
+		if len(buf)-off < 4 {
+			return nil, ErrCorruptFrame
+		}
+		l := uint64(le.Uint32(buf[off : off+4]))
+		off += 4
+		if l > uint64(len(buf)-off) {
+			return nil, ErrCorruptFrame
+		}
+		cp := make([]byte, int(l))
+		copy(cp, buf[off:off+int(l)])
+		out[i] = cp
+		off += int(l)
+	}
+	return out, nil
+}
+
+// encodeStepInputs encodes an itemID -> raw bytes map into a compact blob.
+func encodeStepInputs(inputs map[string][]byte) ([]byte, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	if uint64(len(inputs)) > math.MaxUint32 {
+		return nil, fmt.Errorf("engine: step inputs count %d exceeds uint32", len(inputs))
+	}
+	keys := make([]string, 0, len(inputs))
+	size := 4
+	for k, v := range inputs {
+		if len(k) > math.MaxUint16 {
+			return nil, fmt.Errorf("engine: step input key length %d exceeds uint16", len(k))
+		}
+		if uint64(len(v)) > math.MaxUint32 {
+			return nil, fmt.Errorf("engine: step input value length %d exceeds uint32", len(v))
+		}
+		keys = append(keys, k)
+		size += 2 + len(k) + 4 + len(v)
+	}
+	sort.Strings(keys)
+	buf := make([]byte, 0, size)
+	buf = appendUint32(buf, uint32(len(keys)))
+	var err error
+	for _, k := range keys {
+		if buf, err = appendString16(buf, k); err != nil {
+			return nil, err
+		}
+		if buf, err = appendBytes32(buf, inputs[k]); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+func decodeStepInputs(buf []byte) (map[string][]byte, error) {
+	if len(buf) == 0 {
+		return map[string][]byte{}, nil
+	}
+	if len(buf) < 4 {
+		return nil, ErrCorruptFrame
+	}
+	le := binary.LittleEndian
+	n := uint64(le.Uint32(buf[0:4]))
+	off := 4
+	if n*6 > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	out := make(map[string][]byte, int(n))
+	for i := uint64(0); i < n; i++ {
+		if len(buf)-off < 2 {
+			return nil, ErrCorruptFrame
+		}
+		kl := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if kl > len(buf)-off {
+			return nil, ErrCorruptFrame
+		}
+		k := string(buf[off : off+kl])
+		off += kl
+		if len(buf)-off < 4 {
+			return nil, ErrCorruptFrame
+		}
+		vl := uint64(le.Uint32(buf[off : off+4]))
+		off += 4
+		if vl > uint64(len(buf)-off) {
+			return nil, ErrCorruptFrame
+		}
+		cp := make([]byte, int(vl))
+		copy(cp, buf[off:off+int(vl)])
+		off += int(vl)
+		out[k] = cp
+	}
+	return out, nil
+}
+
+func lookupStepInputLen(alloc *SlabAllocator, handle SlabHandle, stepID string, hint uint32) (int, bool, error) {
+	if handle == InvalidHandle {
+		return 0, false, nil
+	}
+	buf, err := readBlobChain(alloc, handle, hint)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(buf) == 0 {
+		return 0, false, nil
+	}
+	if len(buf) < 4 {
+		return 0, false, ErrCorruptFrame
+	}
+	le := binary.LittleEndian
+	n := uint64(le.Uint32(buf[0:4]))
+	off := 4
+	if n*6 > uint64(len(buf)-off) {
+		return 0, false, ErrCorruptFrame
+	}
+	for i := uint64(0); i < n; i++ {
+		if len(buf)-off < 2 {
+			return 0, false, ErrCorruptFrame
+		}
+		kl := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if kl > len(buf)-off {
+			return 0, false, ErrCorruptFrame
+		}
+		k := buf[off : off+kl]
+		off += kl
+		if len(buf)-off < 4 {
+			return 0, false, ErrCorruptFrame
+		}
+		vl := uint64(le.Uint32(buf[off : off+4]))
+		off += 4
+		if vl > uint64(len(buf)-off) {
+			return 0, false, ErrCorruptFrame
+		}
+		if len(k) == len(stepID) && string(k) == stepID {
+			return int(vl), true, nil
+		}
+		off += int(vl)
+	}
+	return 0, false, nil
+}
+
+// --- Pending set encoding ---
+
+func encodePendingSet(ids []string) ([]byte, int, error) {
+	if len(ids) == 0 {
+		return nil, 0, nil
+	}
+	// Deduplicate and sort for deterministic storage & LoadPending parity.
+	cp := make([]string, len(ids))
+	copy(cp, ids)
+	sort.Strings(cp)
+	uniq := cp[:0]
+	for _, s := range cp {
+		if len(uniq) == 0 || uniq[len(uniq)-1] != s {
+			uniq = append(uniq, s)
+		}
+	}
+	if len(uniq) > math.MaxUint16 {
+		return nil, 0, fmt.Errorf("engine: pending count %d exceeds uint16", len(uniq))
+	}
+	size := 4
+	for _, s := range uniq {
+		if len(s) > math.MaxUint16 {
+			return nil, 0, fmt.Errorf("engine: pending stepID length %d exceeds uint16", len(s))
+		}
+		size += 2 + len(s)
+	}
+	buf := make([]byte, 0, size)
+	buf = appendUint32(buf, uint32(len(uniq)))
+	var err error
+	for _, s := range uniq {
+		if buf, err = appendString16(buf, s); err != nil {
+			return nil, 0, err
+		}
+	}
+	return buf, len(uniq), nil
+}
+
+func decodePendingSet(buf []byte) ([]string, error) {
+	if len(buf) == 0 {
+		return []string{}, nil
+	}
+	if len(buf) < 4 {
+		return nil, ErrCorruptFrame
+	}
+	le := binary.LittleEndian
+	n := uint64(le.Uint32(buf[0:4]))
+	off := 4
+	if n*2 > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	out := make([]string, 0, int(n))
+	for i := uint64(0); i < n; i++ {
+		if len(buf)-off < 2 {
+			return nil, ErrCorruptFrame
+		}
+		l := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if l > len(buf)-off {
+			return nil, ErrCorruptFrame
+		}
+		out = append(out, string(buf[off:off+l]))
+		off += l
+	}
+	return out, nil
+}
+
+// --- Defers off-heap directory encoding ---
+// Each sub-record stores its Payload in an independent blob chain
+// (PayloadHandle) so LoadSubRecordsMeta never reads large payloads and
+// dropping a payload frees its slab chain immediately while preserving Meta.
+
+type storedSubRecord struct {
+	Label         string
+	Key           string
+	Status        uint8
+	PayloadLen    uint32
+	PayloadHandle SlabHandle
+	HasMeta       bool
+	Meta          []byte
+}
+
+func encodeStoredSubRecords(records []storedSubRecord) ([]byte, error) {
+	if len(records) == 0 {
+		return nil, nil
+	}
+	if len(records) > math.MaxUint16 {
+		return nil, fmt.Errorf("engine: sub-record count %d exceeds uint16", len(records))
+	}
+	buf := make([]byte, 0, 128*len(records))
+	buf = appendUint16(buf, uint16(len(records)))
+	var err error
+	for _, r := range records {
+		if buf, err = appendString16(buf, r.Label); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, r.Key); err != nil {
+			return nil, err
+		}
+		buf = append(buf, r.Status)
+		buf = appendUint32(buf, r.PayloadLen)
+		buf = appendUint64(buf, uint64(r.PayloadHandle))
+		if r.HasMeta && len(r.Meta) > 0 {
+			buf = append(buf, 1)
+			if buf, err = appendBytes32(buf, r.Meta); err != nil {
+				return nil, err
+			}
+		} else {
+			buf = append(buf, 0)
+		}
+	}
+	return buf, nil
+}
+
+func decodeStoredSubRecords(buf []byte) ([]storedSubRecord, error) {
+	if len(buf) == 0 {
+		return nil, nil
+	}
+	if len(buf) < 2 {
+		return nil, ErrCorruptFrame
+	}
+	le := binary.LittleEndian
+	n := uint64(le.Uint16(buf[0:2]))
+	off := 2
+	// Minimum encoded size per sub-record: 2 (labelLen) + 2 (keyLen) + 1 (status) + 4 (payloadLen) + 8 (payloadHandle) + 1 (hasMeta) = 18.
+	if n*18 > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	out := make([]storedSubRecord, int(n))
+	for i := range out {
+		if len(buf)-off < 2 {
+			return nil, ErrCorruptFrame
+		}
+		ll := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if ll > len(buf)-off {
+			return nil, ErrCorruptFrame
+		}
+		label := string(buf[off : off+ll])
+		off += ll
+
+		if len(buf)-off < 2 {
+			return nil, ErrCorruptFrame
+		}
+		kl := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if kl > len(buf)-off {
+			return nil, ErrCorruptFrame
+		}
+		key := string(buf[off : off+kl])
+		off += kl
+
+		if len(buf)-off < 14 { // 1 + 4 + 8 + 1
+			return nil, ErrCorruptFrame
+		}
+		status := buf[off]
+		off++
+		payloadLen := le.Uint32(buf[off : off+4])
+		off += 4
+		payloadHandle := SlabHandle(le.Uint64(buf[off : off+8]))
+		off += 8
+		hasMeta := buf[off] != 0
+		off++
+		var meta []byte
+		if hasMeta {
+			if len(buf)-off < 4 {
+				return nil, ErrCorruptFrame
+			}
+			ml := uint64(le.Uint32(buf[off : off+4]))
+			off += 4
+			if ml > uint64(len(buf)-off) {
+				return nil, ErrCorruptFrame
+			}
+			if ml > 0 {
+				meta = make([]byte, int(ml))
+				copy(meta, buf[off:off+int(ml)])
+			} else {
+				hasMeta = false
+			}
+			off += int(ml)
+		}
+		out[i] = storedSubRecord{
+			Label:         label,
+			Key:           key,
+			Status:        status,
+			PayloadLen:    payloadLen,
+			PayloadHandle: payloadHandle,
+			HasMeta:       hasMeta,
+			Meta:          meta,
+		}
+	}
+	return out, nil
+}
+
+// --- Mailbox state off-heap encoding ---
+
+type storedMailboxState struct {
+	Waits    map[string]statestore.MailboxWait
+	Closed   map[string]string
+	Answered map[string]statestore.MailboxAnswer // key = mailbox + "\x00" + waitID
+	ItemTags map[string]string                   // itemID -> opaque mailbox tag (non-empty only)
+}
+
+func newStoredMailboxState() *storedMailboxState {
+	return &storedMailboxState{
+		Waits:    make(map[string]statestore.MailboxWait),
+		Closed:   make(map[string]string),
+		Answered: make(map[string]statestore.MailboxAnswer),
+		ItemTags: make(map[string]string),
+	}
+}
+
+func mailboxAnswerKey(mailbox, waitID string) string {
+	return mailbox + "\x00" + waitID
+}
+
+func encodeMailboxState(st *storedMailboxState) ([]byte, error) {
+	if st == nil || (len(st.Waits) == 0 && len(st.Closed) == 0 && len(st.Answered) == 0 && len(st.ItemTags) == 0) {
+		return nil, nil
+	}
+	var err error
+	buf := make([]byte, 0, 256)
+
+	// Waits sorted by Mailbox
+	wKeys := make([]string, 0, len(st.Waits))
+	for k := range st.Waits {
+		wKeys = append(wKeys, k)
+	}
+	sort.Strings(wKeys)
+	buf = appendUint32(buf, uint32(len(wKeys)))
+	for _, k := range wKeys {
+		w := st.Waits[k]
+		if buf, err = appendString16(buf, w.WaitID); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, w.Mailbox); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, w.SeenItemID); err != nil {
+			return nil, err
+		}
+		var flags byte
+		if w.RequirePending {
+			flags |= 1 << 0
+		}
+		if w.Batch != nil {
+			flags |= 1 << 1
+			if w.Batch.Drain {
+				flags |= 1 << 2
+			}
+			if w.Batch.Unread {
+				flags |= 1 << 3
+			}
+			if w.Batch.Max != nil {
+				flags |= 1 << 4
+			}
+		}
+		buf = append(buf, flags)
+		if w.Batch != nil && w.Batch.Max != nil {
+			buf = appendUint64(buf, uint64(int64(*w.Batch.Max)))
+		}
+		if buf, err = appendBytes32(buf, w.Meta); err != nil {
+			return nil, err
+		}
+	}
+
+	// Closed sorted by Mailbox
+	cKeys := make([]string, 0, len(st.Closed))
+	for k := range st.Closed {
+		cKeys = append(cKeys, k)
+	}
+	sort.Strings(cKeys)
+	buf = appendUint32(buf, uint32(len(cKeys)))
+	for _, k := range cKeys {
+		if buf, err = appendString16(buf, k); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, st.Closed[k]); err != nil {
+			return nil, err
+		}
+	}
+
+	// Answered sorted by (Mailbox, WaitID)
+	ans := make([]statestore.MailboxAnswer, 0, len(st.Answered))
+	for _, a := range st.Answered {
+		ans = append(ans, a)
+	}
+	sort.Slice(ans, func(i, j int) bool {
+		if ans[i].Mailbox != ans[j].Mailbox {
+			return ans[i].Mailbox < ans[j].Mailbox
+		}
+		return ans[i].WaitID < ans[j].WaitID
+	})
+	buf = appendUint32(buf, uint32(len(ans)))
+	for _, a := range ans {
+		if buf, err = appendString16(buf, a.Mailbox); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, a.WaitID); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, a.ItemID); err != nil {
+			return nil, err
+		}
+	}
+
+	// ItemTags sorted by ItemID (non-empty tags only)
+	tKeys := make([]string, 0, len(st.ItemTags))
+	for k, v := range st.ItemTags {
+		if v != "" {
+			tKeys = append(tKeys, k)
+		}
+	}
+	sort.Strings(tKeys)
+	buf = appendUint32(buf, uint32(len(tKeys)))
+	for _, k := range tKeys {
+		if buf, err = appendString16(buf, k); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString16(buf, st.ItemTags[k]); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+func decodeMailboxState(buf []byte) (*storedMailboxState, error) {
+	st := newStoredMailboxState()
+	if len(buf) == 0 {
+		return st, nil
+	}
+	le := binary.LittleEndian
+	off := 0
+	readStr := func() (string, error) {
+		if len(buf)-off < 2 {
+			return "", ErrCorruptFrame
+		}
+		l := int(le.Uint16(buf[off : off+2]))
+		off += 2
+		if l > len(buf)-off {
+			return "", ErrCorruptFrame
+		}
+		s := string(buf[off : off+l])
+		off += l
+		return s, nil
+	}
+
+	if len(buf)-off < 4 {
+		return nil, ErrCorruptFrame
+	}
+	nWaits := uint64(le.Uint32(buf[off : off+4]))
+	off += 4
+	// Minimum wait size: 3*2 (strings) + 1 (flags) + 4 (metaLen) = 11 bytes.
+	if nWaits*11 > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	for i := uint64(0); i < nWaits; i++ {
+		var (
+			w   statestore.MailboxWait
+			err error
+		)
+		if w.WaitID, err = readStr(); err != nil {
+			return nil, err
+		}
+		if w.Mailbox, err = readStr(); err != nil {
+			return nil, err
+		}
+		if w.SeenItemID, err = readStr(); err != nil {
+			return nil, err
+		}
+		if len(buf)-off < 1 {
+			return nil, ErrCorruptFrame
+		}
+		flags := buf[off]
+		off++
+		w.RequirePending = flags&(1<<0) != 0
+		if flags&(1<<1) != 0 {
+			b := &statestore.MailboxBatch{
+				Drain:  flags&(1<<2) != 0,
+				Unread: flags&(1<<3) != 0,
+			}
+			if flags&(1<<4) != 0 {
+				if len(buf)-off < 8 {
+					return nil, ErrCorruptFrame
+				}
+				v := int(int64(le.Uint64(buf[off : off+8])))
+				off += 8
+				b.Max = &v
+			}
+			w.Batch = b
+		}
+		if len(buf)-off < 4 {
+			return nil, ErrCorruptFrame
+		}
+		ml := uint64(le.Uint32(buf[off : off+4]))
+		off += 4
+		if ml > uint64(len(buf)-off) {
+			return nil, ErrCorruptFrame
+		}
+		if ml > 0 {
+			w.Meta = make([]byte, int(ml))
+			copy(w.Meta, buf[off:off+int(ml)])
+			off += int(ml)
+		}
+		st.Waits[w.Mailbox] = w
+	}
+
+	if len(buf)-off < 4 {
+		return nil, ErrCorruptFrame
+	}
+	nClosed := uint64(le.Uint32(buf[off : off+4]))
+	off += 4
+	if nClosed*4 > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	for i := uint64(0); i < nClosed; i++ {
+		mailbox, err := readStr()
+		if err != nil {
+			return nil, err
+		}
+		itemID, err := readStr()
+		if err != nil {
+			return nil, err
+		}
+		st.Closed[mailbox] = itemID
+	}
+
+	if len(buf)-off < 4 {
+		return nil, ErrCorruptFrame
+	}
+	nAns := uint64(le.Uint32(buf[off : off+4]))
+	off += 4
+	if nAns*6 > uint64(len(buf)-off) {
+		return nil, ErrCorruptFrame
+	}
+	for i := uint64(0); i < nAns; i++ {
+		var (
+			a   statestore.MailboxAnswer
+			err error
+		)
+		if a.Mailbox, err = readStr(); err != nil {
+			return nil, err
+		}
+		if a.WaitID, err = readStr(); err != nil {
+			return nil, err
+		}
+		if a.ItemID, err = readStr(); err != nil {
+			return nil, err
+		}
+		st.Answered[mailboxAnswerKey(a.Mailbox, a.WaitID)] = a
+	}
+
+	if len(buf)-off >= 4 {
+		nTags := uint64(le.Uint32(buf[off : off+4]))
+		off += 4
+		if nTags*4 > uint64(len(buf)-off) {
+			return nil, ErrCorruptFrame
+		}
+		for i := uint64(0); i < nTags; i++ {
+			itemID, err := readStr()
+			if err != nil {
+				return nil, err
+			}
+			tag, err := readStr()
+			if err != nil {
+				return nil, err
+			}
+			if tag != "" {
+				st.ItemTags[itemID] = tag
+			}
+		}
+	}
+	return st, nil
+}
+
+// freeRunChunks releases 100% of slab chunks owned by a run (including all
+// defer Input chains, step chunks, step dir, stack, pending, inbox, etc.).
+func freeRunChunks(alloc *SlabAllocator, headHandle SlabHandle, hint uint32) {
+	if alloc == nil || headHandle == InvalidHandle {
+		return
+	}
+	// Pin alloc.lifecycleMu once across the entire traversal so mmap reads and
+	// frees cannot race with alloc.Close() even when called outside Engine.lifecycleMu
+	// (such as deferred reclaim release() callbacks).
+	alloc.lifecycleMu.RLock(hint)
+	defer alloc.lifecycleMu.RUnlock(hint)
+	if alloc.closed.Load() {
+		return
+	}
+	headChunk, err := alloc.sliceHintLocked(headHandle)
+	if err != nil {
+		return
+	}
+	hdr, err := decodeHotRunHeader(headChunk)
+	if err != nil {
+		_ = alloc.freeInternalLocked(headHandle, hint, false)
+		return
+	}
+
+	freeChunkChainLocked(alloc, hdr.MetaAuxHandle, hint)
+	freeChunkChainLocked(alloc, hdr.EventsHandle, hint)
+	freeChunkChainLocked(alloc, hdr.StepInputsHandle, hint)
+	freeChunkChainLocked(alloc, hdr.StepHeadHandle, hint)
+	if hdr.StepDirHandle != InvalidHandle {
+		_ = alloc.freeInternalLocked(hdr.StepDirHandle, hint, false)
+	}
+	freeChunkChainLocked(alloc, hdr.StackHeadHandle, hint)
+	freeChunkChainLocked(alloc, hdr.PendingHandle, hint)
+
+	if hdr.DefersHandle != InvalidHandle {
+		if defBuf, err := readBlobChainLocked(alloc, hdr.DefersHandle); err == nil {
+			if recs, err := decodeStoredSubRecords(defBuf); err == nil {
+				for _, r := range recs {
+					freeChunkChainLocked(alloc, r.PayloadHandle, hint)
+				}
+			}
+		}
+		freeChunkChainLocked(alloc, hdr.DefersHandle, hint)
+	}
+
+	freeChunkChainLocked(alloc, hdr.InboxHandle, hint)
+	_ = alloc.freeInternalLocked(headHandle, hint, false)
+}

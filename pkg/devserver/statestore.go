@@ -6,11 +6,11 @@ import (
 
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/execution/state"
-	execstatestore "github.com/inngest/inngest/pkg/execution/state/statestore"
+	execstatestore "github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/statestore/cluster"
-	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"go.uber.org/fx"
 )
 

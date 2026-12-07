@@ -1,0 +1,2547 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	randv2 "math/rand/v2"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+)
+
+const (
+	claimWorkLimitMinBackoff   = 50 * time.Millisecond
+	claimWorkLimitBaseBackoff  = 100 * time.Millisecond
+	claimWorkLimitMaxBackoff   = 1500 * time.Millisecond
+	claimWorkAttemptHeadroom   = 750 * time.Millisecond
+	minClaimWorkAttemptTimeout = 1 * time.Second
+	queueFanoutConcurrency     = 8
+)
+
+func claimWorkLimitBackoff(capDur time.Duration) time.Duration {
+	if capDur <= 0 {
+		return 0
+	}
+	// Full jitter over [1ms, capDur] with exponential cap progression
+	// (100ms -> 200ms -> 400ms -> 800ms -> 1500ms).
+	minDur := min(time.Millisecond, capDur)
+	span := capDur - minDur
+	if span <= 0 {
+		return minDur
+	}
+	return minDur + time.Duration(randv2.Int64N(int64(span)+1))
+}
+
+func (c *Client) nextControlVersion() uint64 {
+	now := uint64(max(c.clock.NowMS(), 1))
+	for {
+		prev := c.controlVersion.Load()
+		next := max(now, prev+1)
+		if c.controlVersion.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func mapQueueClientErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) && !errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
+		return fmt.Errorf("%w: %w", stqueue.ErrMutationOutcomeUnknown, err)
+	}
+	return err
+}
+
+// QueueShardIDs returns a sorted copy of the cluster's queue shard IDs from
+// the cached routing table, refreshing the table once if not yet cached.
+func (c *Client) QueueShardIDs() []uint32 {
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		ctx, cancel := withClockTimeout(context.Background(), c.clock, 5*time.Second)
+		refreshed, err := c.RefreshTable(ctx)
+		cancel()
+		if err == nil && refreshed != nil {
+			tbl = refreshed
+		}
+	}
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		return nil
+	}
+	ids := slices.Clone(tbl.QueueShardIDs)
+	slices.Sort(ids)
+	return ids
+}
+
+// callQueue routes a queue shard RPC via routeFn, enforcing the local
+// tcp.MaxBulkFrameBytes size check before sending (D12), mapping
+// ErrWrongShard && routeMissing to ErrShardNotFound, and retrying transient
+// stqueue.ErrOverlayFull responses with backoff because overlay rejection
+// happens before WAL staging and leaves no side effects.
+func (c *Client) callQueue(
+	ctx context.Context,
+	routeFn func(tbl *Table) (ShardRow, bool),
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) error {
+	backoff := c.retryBackoff
+	wrappedBuild := func(dst []byte, hdr ClientHeader) ([]byte, error) {
+		b, err := buildPayload(dst, hdr)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > tcp.MaxBulkFrameBytes {
+			return nil, fmt.Errorf("cluster: encoded queue request size %d exceeds max bulk frame size %d: %w",
+				len(b), tcp.MaxBulkFrameBytes, stqueue.ErrInvalidArg)
+		}
+		return b, nil
+	}
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var (
+			routeMissing bool
+			overlayFull  bool
+		)
+		route := func(tbl *Table) (ShardRow, bool) {
+			sr, ok := routeFn(tbl)
+			routeMissing = !ok
+			return sr, ok
+		}
+		wrappedDecodeErr := func(respBytes []byte) (error, error) {
+			wErr, decErr := decodeErr(respBytes)
+			overlayFull = decErr == nil && errors.Is(wErr, stqueue.ErrOverlayFull)
+			return wErr, decErr
+		}
+		_, err := c.routeAndCallWithPolicy(ctx, route, msgID, wrappedBuild, forceBulk, idempotent, wrappedDecodeErr)
+		if err != nil {
+			if errors.Is(err, ErrWrongShard) && routeMissing {
+				return ErrShardNotFound
+			}
+			return mapQueueClientErr(err)
+		}
+		if !overlayFull || attempt == c.maxRetries {
+			return nil
+		}
+		if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+			return sleepErr
+		}
+		backoff = min(backoff*2, maxClientRetryBackoff)
+	}
+	return nil
+}
+
+// callQueueRoute routes a queue shard RPC by groupScope (ScopePath.L4) via
+// Table.RouteQueueGroup.
+func (c *Client) callQueueRoute(
+	ctx context.Context,
+	groupScope [16]byte,
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) error {
+	return c.callQueue(
+		ctx,
+		func(tbl *Table) (ShardRow, bool) {
+			return tbl.RouteQueueGroup(groupScope)
+		},
+		msgID,
+		buildPayload,
+		forceBulk,
+		idempotent,
+		decodeErr,
+	)
+}
+
+// callQueueLease routes a queue shard RPC by the top 20-bit shard ID embedded
+// in leaseToken via Table.RouteQueueLease.
+func (c *Client) callQueueLease(
+	ctx context.Context,
+	leaseToken uint64,
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) error {
+	if leaseToken == 0 {
+		return stqueue.ErrInvalidArg
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// QueueShardIDs is fixed at cluster init (D4). Validate the embedded
+	// 20-bit shard ID against the cached table (performing at most one refresh
+	// if the table is not yet cached) so forged or corrupted lease tokens never
+	// thrash the coordinator on every call.
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return err
+		}
+		tbl = refreshed
+	}
+	if tbl == nil {
+		return ErrShardNotFound
+	}
+	if _, ok := tbl.RouteQueueLease(leaseToken); !ok {
+		return ErrShardNotFound
+	}
+	return c.callQueue(
+		ctx,
+		func(tbl *Table) (ShardRow, bool) {
+			return tbl.RouteQueueLease(leaseToken)
+		},
+		msgID,
+		buildPayload,
+		forceBulk,
+		idempotent,
+		decodeErr,
+	)
+}
+
+// QueueEnqueue enqueues one item on the queue shard owning req.Pointer.Scope.L4.
+// When the item is a live duplicate, QueueEnqueue returns both the existing
+// item's ExistingGroupID (and ItemIDHash) and stqueue.ErrDuplicateItem (D7).
+func (c *Client) QueueEnqueue(ctx context.Context, req stqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
+	var resp QueueEnqueueResp
+	err := c.callQueueRoute(
+		ctx,
+		req.Pointer.Scope.L4,
+		MsgQueueEnqueue,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueEnqueueReq(dst, QueueEnqueueReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueEnqueueResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return stqueue.EnqueueResp{}, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		if errors.Is(wErr, stqueue.ErrDuplicateItem) {
+			return stqueue.EnqueueResp{
+				ItemIDHash:      resp.ItemIDHash,
+				ExistingGroupID: resp.ExistingGroupID,
+			}, wErr
+		}
+		if errors.Is(wErr, stqueue.ErrIdempotentDuplicate) {
+			return stqueue.EnqueueResp{
+				ItemIDHash: resp.ItemIDHash,
+			}, wErr
+		}
+		return stqueue.EnqueueResp{}, mapQueueClientErr(wErr)
+	}
+	return stqueue.EnqueueResp{
+		LSN:        resp.LSN,
+		ItemIDHash: resp.ItemIDHash,
+	}, nil
+}
+
+// QueueClaimBatch leases up to req.MaxItems due items from req.Pointer on the
+// queue shard owning req.Pointer.Scope.L4. It uses the bulk transport lane
+// because claimed batches may exceed MaxSmallFrameBytes.
+func (c *Client) QueueClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq) (stqueue.ClaimBatchResp, error) {
+	var resp QueueClaimBatchResp
+	err := c.callQueueRoute(
+		ctx,
+		req.Pointer.Scope.L4,
+		MsgQueueClaimBatch,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueClaimBatchReq(dst, QueueClaimBatchReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		true,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueClaimBatchResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return stqueue.ClaimBatchResp{}, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return stqueue.ClaimBatchResp{}, mapQueueClientErr(wErr)
+	}
+	return resp.Resp, nil
+}
+
+// QueueClaimWork long-polls shardID for ready work from the highest-priority
+// or earliest-due ready pointer on that shard (Stage 5 D5/D8).
+//
+// It always routes over the bulk transport lane (CallBulk), forces provisional
+// claims with a 2s default TTL, assigns a stable (OwnerID, Seq) nonce preserved
+// across all retries so primary replay deduplicates after
+// ErrMutationOutcomeUnknown or dropped replies, recomputes MaxWait from the
+// remaining budget before each attempt, and backs off on ErrLimitExceeded
+// (50-200ms with jitter) and ErrOverlayFull while time remains.
+func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue.ClaimWorkReq) (stqueue.ClaimWorkResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stqueue.ClaimWorkResp{}, err
+	}
+
+	req.Provisional = true
+	if req.LeaseTTLMS <= 0 {
+		req.LeaseTTLMS = stqueue.DefaultProvisionalLeaseTTL.Milliseconds()
+	}
+	var zeroOwner [16]byte
+	if req.OwnerID == zeroOwner {
+		req.OwnerID = c.defaultOwnerID
+	}
+	if req.Seq == 0 {
+		req.Seq = c.claimWorkSeq.Add(1)
+	}
+	req.ShardID = shardID
+
+	initialMaxWait := req.MaxWait
+	if initialMaxWait < 0 {
+		initialMaxWait = 0
+	}
+	startMono := c.clock.MonoNow()
+	waitDeadlineMono := startMono + initialMaxWait
+	ctxDL, hasCtxDL := ctx.Deadline()
+
+	remainingBudget := func() time.Duration {
+		rem := waitDeadlineMono - c.clock.MonoNow()
+		if rem < 0 {
+			rem = 0
+		}
+		if hasCtxDL {
+			untilDL := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin
+			if untilDL < 0 {
+				untilDL = 0
+			}
+			if untilDL < rem {
+				rem = untilDL
+			}
+		}
+		return rem
+	}
+
+	computeMaxWait := func() time.Duration {
+		rem := remainingBudget()
+		if rem > stqueue.MaxClaimWorkParkSlice {
+			rem = stqueue.MaxClaimWorkParkSlice
+		}
+		return rem
+	}
+
+	limitBackoffCap := claimWorkLimitBaseBackoff
+	overlayBackoff := c.retryBackoff
+	outerRetryBackoff := c.retryBackoff
+	nonBlockingRetries := 0
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return stqueue.ClaimWorkResp{}, err
+		}
+
+		var (
+			routeMissing   bool
+			resp           QueueClaimWorkResp
+			attemptMaxWait time.Duration
+		)
+		route := func(tbl *Table) (ShardRow, bool) {
+			if tbl == nil {
+				routeMissing = true
+				return ShardRow{}, false
+			}
+			sr, ok := tbl.Shard(shardID)
+			if !ok || sr.Kind != ShardKindQueue {
+				routeMissing = true
+				return ShardRow{}, false
+			}
+			routeMissing = false
+			return sr, true
+		}
+
+		buildPayload := func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			attemptReq := req
+			attemptMaxWait = computeMaxWait()
+			attemptReq.MaxWait = attemptMaxWait
+			b, err := appendQueueClaimWorkReq(dst, QueueClaimWorkReq{
+				Header: hdr,
+				Req:    attemptReq,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if len(b) > tcp.MaxBulkFrameBytes {
+				return nil, fmt.Errorf("cluster: encoded queue request size %d exceeds max bulk frame size %d: %w",
+					len(b), tcp.MaxBulkFrameBytes, stqueue.ErrInvalidArg)
+			}
+			return b, nil
+		}
+
+		attemptTimeoutFn := func() time.Duration {
+			d := attemptMaxWait + claimWorkAttemptHeadroom
+			if d < minClaimWorkAttemptTimeout {
+				d = minClaimWorkAttemptTimeout
+			}
+			if hasCtxDL {
+				if until := time.Until(ctxDL); until > 0 && until < d {
+					d = until
+				}
+			}
+			return d
+		}
+
+		decodeErr := func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueClaimWorkResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		}
+
+		_, err := c.routeAndCallWithAttemptTimeout(ctx, route, MsgQueueClaimWork, buildPayload, true, true, attemptTimeoutFn, decodeErr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return stqueue.ClaimWorkResp{}, ctx.Err()
+			}
+			if errors.Is(err, ErrWrongShard) && routeMissing {
+				return stqueue.ClaimWorkResp{}, ErrShardNotFound
+			}
+			if isFatalTransportError(err) || errors.Is(err, ErrInvalidMessage) || errors.Is(err, stqueue.ErrInvalidArg) {
+				return stqueue.ClaimWorkResp{}, mapQueueClientErr(err)
+			}
+			if initialMaxWait <= 0 {
+				return stqueue.ClaimWorkResp{}, mapQueueClientErr(err)
+			}
+			rem := remainingBudget()
+			if rem <= 0 {
+				return stqueue.ClaimWorkResp{}, mapQueueClientErr(err)
+			}
+			sleepDur := min(outerRetryBackoff, rem)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkResp{}, sleepErr
+			}
+			outerRetryBackoff = min(outerRetryBackoff*2, maxClientRetryBackoff)
+			continue
+		}
+
+		wErr := DecodeWireError(resp.Err)
+		if wErr == nil {
+			return resp.Resp, nil
+		}
+
+		if errors.Is(wErr, statestore.ErrLimitExceeded) {
+			var sleepDur time.Duration
+			if initialMaxWait > 0 {
+				rem := remainingBudget()
+				if rem <= 0 {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				sleepDur = min(claimWorkLimitBackoff(limitBackoffCap), rem)
+			} else {
+				if nonBlockingRetries >= c.maxRetries {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				if hasCtxDL && time.Until(ctxDL) <= stqueue.DefaultClaimWorkMargin {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				nonBlockingRetries++
+				sleepDur = claimWorkLimitBackoff(limitBackoffCap)
+				if hasCtxDL {
+					if avail := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+						sleepDur = avail
+					}
+				}
+			}
+			limitBackoffCap = min(limitBackoffCap*2, claimWorkLimitMaxBackoff)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkResp{}, sleepErr
+			}
+			continue
+		}
+
+		if errors.Is(wErr, stqueue.ErrOverlayFull) {
+			var sleepDur time.Duration
+			if initialMaxWait > 0 {
+				rem := remainingBudget()
+				if rem <= 0 {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				sleepDur = min(overlayBackoff, rem)
+			} else {
+				if nonBlockingRetries >= c.maxRetries {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				if hasCtxDL && time.Until(ctxDL) <= stqueue.DefaultClaimWorkMargin {
+					return stqueue.ClaimWorkResp{}, wErr
+				}
+				nonBlockingRetries++
+				sleepDur = overlayBackoff
+				if hasCtxDL {
+					if avail := time.Until(ctxDL) - stqueue.DefaultClaimWorkMargin; avail > 0 && sleepDur > avail {
+						sleepDur = avail
+					}
+				}
+			}
+			overlayBackoff = min(overlayBackoff*2, maxClientRetryBackoff)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return stqueue.ClaimWorkResp{}, sleepErr
+			}
+			continue
+		}
+
+		return stqueue.ClaimWorkResp{}, mapQueueClientErr(wErr)
+	}
+}
+
+// QueueConfirmLease confirms a provisional lease on the shard encoded in
+// req.LeaseToken >> 44 and returns the server-committed LeaseExpiresAtMS (D11).
+// ConfirmLease is strictly idempotent for a fixed LeaseToken, so retries across
+// a primary failover safely confirm the same active lease (or return
+// ErrInvalidLease if expired/acked) without cancelling in-flight work.
+func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
+	var resp QueueConfirmLeaseResp
+	err := c.callQueueLease(
+		ctx,
+		req.LeaseToken,
+		MsgQueueConfirmLease,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueConfirmLeaseReq(dst, QueueConfirmLeaseReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueConfirmLeaseResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return 0, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return 0, mapQueueClientErr(wErr)
+	}
+	return resp.LeaseExpiresAtMS, nil
+}
+
+// QueueExtendLease extends (and optionally confirms) an active lease on the
+// shard encoded in req.LeaseToken >> 44 and returns the server-committed
+// LeaseExpiresAtMS (D11). ExtendLease is strictly idempotent for a fixed
+// LeaseToken, so retries across a primary failover safely extend the same
+// active lease (or return ErrInvalidLease if expired/acked) without cancelling
+// in-flight work.
+func (c *Client) QueueExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error) {
+	var resp QueueExtendLeaseResp
+	err := c.callQueueLease(
+		ctx,
+		req.LeaseToken,
+		MsgQueueExtendLease,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueExtendLeaseReq(dst, QueueExtendLeaseReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueExtendLeaseResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return 0, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return 0, mapQueueClientErr(wErr)
+	}
+	return resp.LeaseExpiresAtMS, nil
+}
+
+// QueueAckLease permanently acknowledges and removes an active lease on the
+// shard encoded in req.LeaseToken >> 44.
+func (c *Client) QueueAckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
+	var resp QueueAckLeaseResp
+	err := c.callQueueLease(
+		ctx,
+		req.LeaseToken,
+		MsgQueueAckLease,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueAckLeaseReq(dst, QueueAckLeaseReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueAckLeaseResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return mapQueueClientErr(DecodeWireError(resp.Err))
+}
+
+// QueueRequeue returns a leased item back into the queue on the shard encoded
+// in req.LeaseToken >> 44. Moving to a NewPointer on a different shard fails
+// with stqueue.ErrInvalidArg (D7).
+func (c *Client) QueueRequeue(ctx context.Context, req stqueue.RequeueReq) error {
+	var resp QueueRequeueResp
+	err := c.callQueueLease(
+		ctx,
+		req.LeaseToken,
+		MsgQueueRequeue,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueRequeueReq(dst, QueueRequeueReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueRequeueResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return mapQueueClientErr(DecodeWireError(resp.Err))
+}
+
+// QueueUnclaimAndPark returns leased items back to the queue and optionally
+// parks req.Pointer on the queue shard owning req.Pointer.Scope.L4.
+func (c *Client) QueueUnclaimAndPark(ctx context.Context, req stqueue.UnclaimAndParkReq) error {
+	var resp QueueUnclaimAndParkResp
+	err := c.callQueueRoute(
+		ctx,
+		req.Pointer.Scope.L4,
+		MsgQueueUnclaimAndPark,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueUnclaimAndParkReq(dst, QueueUnclaimAndParkReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueUnclaimAndParkResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return mapQueueClientErr(DecodeWireError(resp.Err))
+}
+
+// --- Fan-Out / Scatter-Gather Routing Helpers ---
+
+func (c *Client) queueShardIDs(ctx context.Context) ([]uint32, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return nil, err
+		}
+		tbl = refreshed
+	}
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		return nil, ErrShardNotFound
+	}
+	ids := slices.Clone(tbl.QueueShardIDs)
+	slices.Sort(ids)
+	return ids, nil
+}
+
+func (c *Client) callQueueShardID(
+	ctx context.Context,
+	shardID uint32,
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) error {
+	return c.callQueue(
+		ctx,
+		func(tbl *Table) (ShardRow, bool) {
+			if tbl == nil {
+				return ShardRow{}, false
+			}
+			sr, ok := tbl.Shard(shardID)
+			if !ok || sr.Kind != ShardKindQueue {
+				return ShardRow{}, false
+			}
+			return sr, true
+		},
+		msgID,
+		buildPayload,
+		forceBulk,
+		idempotent,
+		decodeErr,
+	)
+}
+
+// fanoutQueueShards executes fn across shardIDs with bounded concurrency
+// (queueFanoutConcurrency). When cancelOnErr is true (reads), the first shard
+// error cancels sibling RPCs. When cancelOnErr is false (idempotent writes),
+// all shards are attempted so healthy shards converge immediately and any
+// failed shard errors are returned via errors.Join for retry convergence (D7).
+func fanoutQueueShards[T any](
+	ctx context.Context,
+	shardIDs []uint32,
+	cancelOnErr bool,
+	fn func(ctx context.Context, shardID uint32) (T, error),
+) ([]T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(shardIDs) == 0 {
+		return nil, ErrShardNotFound
+	}
+	if len(shardIDs) == 1 {
+		v, err := fn(ctx, shardIDs[0])
+		if err != nil {
+			return nil, err
+		}
+		return []T{v}, nil
+	}
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if cancelOnErr {
+		runCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
+
+	results := make([]T, len(shardIDs))
+	errs := make([]error, len(shardIDs))
+	sem := make(chan struct{}, min(queueFanoutConcurrency, len(shardIDs)))
+	var wg sync.WaitGroup
+
+	for i, sid := range shardIDs {
+		wg.Add(1)
+		go func(idx int, shardID uint32) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-runCtx.Done():
+				errs[idx] = runCtx.Err()
+				return
+			}
+			v, err := fn(runCtx, shardID)
+			if err != nil {
+				errs[idx] = err
+				if cancel != nil {
+					cancel()
+				}
+				return
+			}
+			results[idx] = v
+		}(i, sid)
+	}
+	wg.Wait()
+
+	var nonNilErrs []error
+	for _, err := range errs {
+		if err != nil {
+			nonNilErrs = append(nonNilErrs, err)
+		}
+	}
+	if len(nonNilErrs) == 1 {
+		return nil, nonNilErrs[0]
+	}
+	if len(nonNilErrs) > 1 {
+		return nil, errors.Join(nonNilErrs...)
+	}
+	return results, nil
+}
+
+func hintGroupScope(ptr *stqueue.PointerKey, groupScope [16]byte) ([16]byte, bool) {
+	var zero [16]byte
+	if ptr != nil && ptr.Scope.L4 != zero {
+		return ptr.Scope.L4, true
+	}
+	if groupScope != zero {
+		return groupScope, true
+	}
+	return zero, false
+}
+
+// scatterGatherQueue executes a point lookup/mutation by optional L4 hint
+// first; on stqueue.ErrNotFound (or when no hint is provided) it falls back to
+// bounded-concurrency scatter-gather across all remaining queue shards.
+//
+// Per D7 error precedence: if no shard finds the item, any transport error,
+// ErrMutationOutcomeUnknown, or other non-ErrNotFound error wins over
+// stqueue.ErrNotFound from sibling shards.
+func scatterGatherQueue[T any](
+	ctx context.Context,
+	c *Client,
+	hintPtr *stqueue.PointerKey,
+	hintScope [16]byte,
+	fn func(ctx context.Context, shardID uint32) (T, error),
+) (T, error) {
+	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return zero, err
+	}
+
+	remaining := shardIDs
+	if l4, hasHint := hintGroupScope(hintPtr, hintScope); hasHint {
+		if tbl := c.table.Load(); tbl != nil {
+			if hintRow, ok := tbl.RouteQueueGroup(l4); ok {
+				val, hErr := fn(ctx, hintRow.ShardID)
+				if hErr == nil {
+					return val, nil
+				}
+				if !errors.Is(hErr, stqueue.ErrNotFound) {
+					return zero, hErr
+				}
+				remaining = make([]uint32, 0, len(shardIDs)-1)
+				for _, sid := range shardIDs {
+					if sid != hintRow.ShardID {
+						remaining = append(remaining, sid)
+					}
+				}
+			}
+		}
+	}
+
+	if len(remaining) == 0 {
+		return zero, stqueue.ErrNotFound
+	}
+	if len(remaining) == 1 {
+		return fn(ctx, remaining[0])
+	}
+
+	sgCtx, sgCancel := context.WithCancel(ctx)
+	defer sgCancel()
+
+	vals := make([]T, len(remaining))
+	errs := make([]error, len(remaining))
+	found := make([]bool, len(remaining))
+	sem := make(chan struct{}, min(queueFanoutConcurrency, len(remaining)))
+	var wg sync.WaitGroup
+
+	for i, sid := range remaining {
+		wg.Add(1)
+		go func(idx int, shardID uint32) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-sgCtx.Done():
+				errs[idx] = sgCtx.Err()
+				return
+			}
+			v, callErr := fn(sgCtx, shardID)
+			if callErr != nil {
+				errs[idx] = callErr
+				return
+			}
+			vals[idx] = v
+			found[idx] = true
+			// Short-circuit immediately on any healthy shard hit: cancel
+			// sibling shard RPCs so a failing-over or unavailable unrelated
+			// shard never stalls or fails the lookup.
+			sgCancel()
+		}(i, sid)
+	}
+	wg.Wait()
+
+	for i := range remaining {
+		if found[i] {
+			return vals[i], nil
+		}
+	}
+
+	var nonNotFound []error
+	for _, callErr := range errs {
+		if callErr != nil && !errors.Is(callErr, stqueue.ErrNotFound) {
+			nonNotFound = append(nonNotFound, callErr)
+		}
+	}
+	if len(nonNotFound) == 1 {
+		return zero, nonNotFound[0]
+	}
+	if len(nonNotFound) > 1 {
+		return zero, errors.Join(nonNotFound...)
+	}
+	return zero, stqueue.ErrNotFound
+}
+
+// --- Extended Queue Client RPCs (D7/D11/D12) ---
+
+// QueueCommitLease atomically acknowledges req.Ack and enqueues all same-shard
+// follow-up items in req.Next on the shard encoded in req.Ack.LeaseToken >> 44.
+func (c *Client) QueueCommitLease(ctx context.Context, req stqueue.CommitLeaseReq) ([]stqueue.EnqueueResp, error) {
+	var resp QueueCommitLeaseResp
+	err := c.callQueueLease(
+		ctx,
+		req.Ack.LeaseToken,
+		MsgQueueCommitLease,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueCommitLeaseReq(dst, QueueCommitLeaseReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		true,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueCommitLeaseResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return nil, mapQueueClientErr(wErr)
+	}
+	return resp.Results, nil
+}
+
+// QueueCancelItem cancels one item. When req.Pointer.Scope.L4 is non-zero, it
+// routes to the owning queue shard; otherwise it fans out idempotently to all
+// queue shards (D7).
+func (c *Client) QueueCancelItem(ctx context.Context, req stqueue.CancelItemReq) error {
+	var zeroScope [16]byte
+	if req.Pointer.Scope.L4 != zeroScope {
+		var resp QueueCancelItemResp
+		err := c.callQueueRoute(
+			ctx,
+			req.Pointer.Scope.L4,
+			MsgQueueCancelItem,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueCancelItemReq(dst, QueueCancelItemReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueCancelItemResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		return mapQueueClientErr(DecodeWireError(resp.Err))
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+		var resp QueueCancelItemResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueCancelItem,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueCancelItemReq(dst, QueueCancelItemReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueCancelItemResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return struct{}{}, callErr
+		}
+		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
+	})
+	return err
+}
+
+// QueueCancelPointer cancels ptr on the queue shard owning ptr.Scope.L4.
+func (c *Client) QueueCancelPointer(ctx context.Context, ptr stqueue.PointerKey) error {
+	var resp QueueCancelPointerResp
+	err := c.callQueueRoute(
+		ctx,
+		ptr.Scope.L4,
+		MsgQueueCancelPointer,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueCancelPointerReq(dst, QueueCancelPointerReq{
+				Header:  hdr,
+				Pointer: ptr,
+			})
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueCancelPointerResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return mapQueueClientErr(DecodeWireError(resp.Err))
+}
+
+// QueueCancelGroup cancels all items belonging to req.GroupID. When
+// req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
+// when zero, it fans out across all queue shards (D7/D11).
+func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupReq) error {
+	var zeroScope [16]byte
+	if req.GroupScope != zeroScope {
+		var resp QueueCancelGroupResp
+		err := c.callQueueRoute(
+			ctx,
+			req.GroupScope,
+			MsgQueueCancelGroup,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueCancelGroupReq(dst, QueueCancelGroupReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueCancelGroupResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		return mapQueueClientErr(DecodeWireError(resp.Err))
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+		var resp QueueCancelGroupResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueCancelGroup,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueCancelGroupReq(dst, QueueCancelGroupReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueCancelGroupResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return struct{}{}, callErr
+		}
+		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
+	})
+	return err
+}
+
+// QueueBulkCancel installs a BulkCancelRule for [req.StartMS, req.EndMS]. When
+// req.GroupScope is non-zero, it routes to that L4 shard; when zero, it fans
+// out to all queue shards (D7).
+func (c *Client) QueueBulkCancel(ctx context.Context, req stqueue.BulkCancelReq) error {
+	if req.EndMS < req.StartMS {
+		return stqueue.ErrInvalidArg
+	}
+	var zeroScope [16]byte
+	if req.GroupScope != zeroScope {
+		var resp QueueBulkCancelResp
+		err := c.callQueueRoute(
+			ctx,
+			req.GroupScope,
+			MsgQueueBulkCancel,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueBulkCancelReq(dst, QueueBulkCancelReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueBulkCancelResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		return mapQueueClientErr(DecodeWireError(resp.Err))
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+		var resp QueueBulkCancelResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueBulkCancel,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueBulkCancelReq(dst, QueueBulkCancelReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueBulkCancelResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return struct{}{}, callErr
+		}
+		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
+	})
+	return err
+}
+
+// QueueParkBucket parks req.Pointer on the queue shard owning req.Pointer.Scope.L4.
+func (c *Client) QueueParkBucket(ctx context.Context, req stqueue.ParkBucketReq) error {
+	var resp QueueParkBucketResp
+	err := c.callQueueRoute(
+		ctx,
+		req.Pointer.Scope.L4,
+		MsgQueueParkBucket,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueParkBucketReq(dst, QueueParkBucketReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		false,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueParkBucketResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return mapQueueClientErr(DecodeWireError(resp.Err))
+}
+
+// QueueWakeGroup unparks req.Pointer or all parked pointers under req.GroupScope
+// on the single queue shard owning that L4 group scope (D7).
+func (c *Client) QueueWakeGroup(ctx context.Context, req stqueue.WakeGroupReq) error {
+	var zeroScope [16]byte
+	if req.Pointer == nil && req.GroupScope == zeroScope {
+		return stqueue.ErrInvalidArg
+	}
+	var resp QueueWakeGroupResp
+	err := c.callQueueRoute(
+		ctx,
+		wakeGroupScope(req),
+		MsgQueueWakeGroup,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueWakeGroupReq(dst, QueueWakeGroupReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueWakeGroupResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return mapQueueClientErr(DecodeWireError(resp.Err))
+}
+
+// QueueScavenge runs one Scavenge pass across every queue shard and sums the
+// resulting counts.
+func (c *Client) QueueScavenge(ctx context.Context, req stqueue.ScavengeReq) (stqueue.ScavengeResp, error) {
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return stqueue.ScavengeResp{}, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (stqueue.ScavengeResp, error) {
+		var resp QueueScavengeResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueScavenge,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueScavengeReq(dst, QueueScavengeReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueScavengeResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.ScavengeResp{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.ScavengeResp{}, mapQueueClientErr(wErr)
+		}
+		return resp.Resp, nil
+	})
+	if err != nil {
+		return stqueue.ScavengeResp{}, err
+	}
+	var merged stqueue.ScavengeResp
+	for _, r := range perShard {
+		merged.Requeued += r.Requeued
+		merged.ProvisionalRequeued += r.ProvisionalRequeued
+		merged.ConfirmedRequeued += r.ConfirmedRequeued
+		merged.DroppedCanceled += r.DroppedCanceled
+		merged.ScavengeDropped += r.ScavengeDropped
+	}
+	return merged, nil
+}
+
+// QueueItemsByGroup returns tracked live items for req.GroupID, transparently
+// auto-paginating per shard when a shard response hits MaxQueueBulkResponseBytes.
+// When req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
+// when zero, it fans out across all queue shards and concatenates items (D7/D11).
+func (c *Client) QueueItemsByGroup(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error) {
+	fetchPages := func(
+		callPage func(ctx context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error,
+	) (stqueue.ItemsByGroupResp, error) {
+		var (
+			merged         = stqueue.ItemsByGroupResp{GroupID: req.GroupID}
+			hasAfterCursor bool
+			afterKey       stqueue.ItemKey
+		)
+		for {
+			var resp QueueItemsByGroupResp
+			if err := callPage(ctx, QueueItemsByGroupReq{
+				Req:             req,
+				HasAfterCursor:  hasAfterCursor,
+				AfterItemIDHash: afterKey,
+			}, &resp); err != nil {
+				return stqueue.ItemsByGroupResp{}, err
+			}
+			if wErr := DecodeWireError(resp.Err); wErr != nil {
+				return stqueue.ItemsByGroupResp{}, mapQueueClientErr(wErr)
+			}
+			if resp.GroupID != ([16]byte{}) {
+				merged.GroupID = resp.GroupID
+			}
+			merged.Items = append(merged.Items, resp.Items...)
+			if !resp.Truncated || len(resp.Items) == 0 {
+				return merged, nil
+			}
+			lastKey := resp.Items[len(resp.Items)-1].ItemIDHash
+			if hasAfterCursor && bytes.Compare(lastKey[:], afterKey[:]) <= 0 {
+				merged.Truncated = true
+				return merged, nil
+			}
+			hasAfterCursor = true
+			afterKey = lastKey
+		}
+	}
+
+	var zeroScope [16]byte
+	if req.GroupScope != zeroScope {
+		return fetchPages(func(pctx context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error {
+			return c.callQueueRoute(
+				pctx,
+				req.GroupScope,
+				MsgQueueItemsByGroup,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueItemsByGroupReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueItemsByGroupResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return stqueue.ItemsByGroupResp{}, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (stqueue.ItemsByGroupResp, error) {
+		return fetchPages(func(_ context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error {
+			return c.callQueueShardID(
+				sctx,
+				shardID,
+				MsgQueueItemsByGroup,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueItemsByGroupReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueItemsByGroupResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
+	})
+	if err != nil {
+		return stqueue.ItemsByGroupResp{}, err
+	}
+	merged := stqueue.ItemsByGroupResp{GroupID: req.GroupID}
+	for _, r := range perShard {
+		merged.Items = append(merged.Items, r.Items...)
+		if r.Truncated {
+			merged.Truncated = true
+		}
+	}
+	return merged, nil
+}
+
+// QueueStats fans out across every queue shard and sums count/byte fields ONLY,
+// leaving per-shard LSNs and AdaptiveKHot zero (D7).
+func (c *Client) QueueStats(ctx context.Context) (stqueue.QueueStats, error) {
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return stqueue.QueueStats{}, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (stqueue.QueueStats, error) {
+		var resp QueueStatsResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueStats,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueStatsReq(dst, QueueStatsReq{Header: hdr})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueStatsResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.QueueStats{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.QueueStats{}, mapQueueClientErr(wErr)
+		}
+		return resp.Stats, nil
+	})
+	if err != nil {
+		return stqueue.QueueStats{}, err
+	}
+	var merged stqueue.QueueStats
+	for _, s := range perShard {
+		merged.BacklogSize += s.BacklogSize
+		merged.InProgCount += s.InProgCount
+		merged.ReadyPointerCount += s.ReadyPointerCount
+		merged.ParkedPointerCount += s.ParkedPointerCount
+		merged.HotItemCount += s.HotItemCount
+		merged.L0ItemCount += s.L0ItemCount
+		merged.ColdItemCount += s.ColdItemCount
+		merged.AllocatedHotChunks += s.AllocatedHotChunks
+		merged.AllocatedHotBytes += s.AllocatedHotBytes
+		merged.OverlayBytes += s.OverlayBytes
+		merged.CanceledGroups += s.CanceledGroups
+		merged.CanceledItems += s.CanceledItems
+		merged.CanceledPointers += s.CanceledPointers
+		merged.BulkCancelRules += s.BulkCancelRules
+		merged.ScavengeDropped += s.ScavengeDropped
+	}
+	return merged, nil
+}
+
+// QueueGroupSketches fetches DRAM observability sketches for groupScope (L4)
+// from its single owning queue shard (D7).
+func (c *Client) QueueGroupSketches(ctx context.Context, groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool, error) {
+	var resp QueueGroupSketchesResp
+	err := c.callQueueRoute(
+		ctx,
+		groupScope,
+		MsgQueueGroupSketches,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueGroupSketchesReq(dst, QueueGroupSketchesReq{
+				Header:     hdr,
+				GroupScope: groupScope,
+			})
+		},
+		false,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueGroupSketchesResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return stqueue.GroupSketchesSnapshot{}, false, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return stqueue.GroupSketchesSnapshot{}, false, mapQueueClientErr(wErr)
+	}
+	return resp.Snapshot, resp.Found, nil
+}
+
+// QueueTelemetrySnapshot fans out across all queue shards and merges snapshots
+// via stqueue.MergeTopKSnapshots (D7).
+func (c *Client) QueueTelemetrySnapshot(ctx context.Context, nowMS int64, opts stqueue.TopKOptions) (stqueue.TopKSnapshot, error) {
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return stqueue.TopKSnapshot{}, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (stqueue.TopKSnapshot, error) {
+		var resp QueueTelemetrySnapshotResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueTelemetrySnapshot,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueTelemetrySnapshotReq(dst, QueueTelemetrySnapshotReq{
+					Header: hdr,
+					NowMS:  nowMS,
+					Opts:   opts,
+				})
+			},
+			true,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueTelemetrySnapshotResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.TopKSnapshot{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.TopKSnapshot{}, mapQueueClientErr(wErr)
+		}
+		return resp.Snapshot, nil
+	})
+	if err != nil {
+		return stqueue.TopKSnapshot{}, err
+	}
+	return stqueue.MergeTopKSnapshots(perShard...), nil
+}
+
+// QueueClientDeathStats fans out across all queue shards and merges snapshots
+// via stqueue.MergeClientDeathSnapshots (D7).
+func (c *Client) QueueClientDeathStats(ctx context.Context) (stqueue.ClientDeathSnapshot, error) {
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return stqueue.ClientDeathSnapshot{}, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (stqueue.ClientDeathSnapshot, error) {
+		var resp QueueClientDeathStatsResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueClientDeathStats,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueClientDeathStatsReq(dst, QueueClientDeathStatsReq{Header: hdr})
+			},
+			true,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueClientDeathStatsResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.ClientDeathSnapshot{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.ClientDeathSnapshot{}, mapQueueClientErr(wErr)
+		}
+		return resp.Snapshot, nil
+	})
+	if err != nil {
+		return stqueue.ClientDeathSnapshot{}, err
+	}
+	return stqueue.MergeClientDeathSnapshots(perShard...), nil
+}
+
+// QueueInspectBucket inspects ptr on the queue shard owning ptr.Scope.L4.
+func (c *Client) QueueInspectBucket(ctx context.Context, ptr stqueue.PointerKey) (stqueue.BucketInspection, bool, error) {
+	var resp QueueInspectBucketResp
+	err := c.callQueueRoute(
+		ctx,
+		ptr.Scope.L4,
+		MsgQueueInspectBucket,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueInspectBucketReq(dst, QueueInspectBucketReq{
+				Header:  hdr,
+				Pointer: ptr,
+			})
+		},
+		true,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueInspectBucketResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return stqueue.BucketInspection{}, false, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return stqueue.BucketInspection{}, false, mapQueueClientErr(wErr)
+	}
+	return resp.Inspection, resp.Found, nil
+}
+
+// QueueInspectItem inspects one item by ItemIDHash, trying the optional
+// Pointer/GroupScope hint shard first and falling back to scatter-gather on
+// stqueue.ErrNotFound (D7/D11).
+func (c *Client) QueueInspectItem(ctx context.Context, req stqueue.InspectItemReq) (stqueue.ItemInspection, error) {
+	return scatterGatherQueue(ctx, c, req.Pointer, req.GroupScope, func(sctx context.Context, shardID uint32) (stqueue.ItemInspection, error) {
+		var resp QueueInspectItemResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueInspectItem,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueInspectItemReq(dst, QueueInspectItemReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			true,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueInspectItemResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.ItemInspection{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.ItemInspection{}, mapQueueClientErr(wErr)
+		}
+		return resp.Inspection, nil
+	})
+}
+
+// QueueSetScopePriority sets or clears dispatch priority. Pointer and L4 forms
+// route to 1 shard; L1..L3 forms fan out idempotently across all shards (D7).
+func (c *Client) QueueSetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error {
+	var zeroScope [16]byte
+	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelPointer ||
+		(req.Level != stqueue.ScopeLevelPointer && req.ScopeID == zeroScope) {
+		return stqueue.ErrInvalidArg
+	}
+	if req.Version == 0 {
+		req.Version = c.nextControlVersion()
+	}
+	if req.Level == stqueue.ScopeLevelPointer || req.Level == stqueue.ScopeLevelL4 {
+		l4 := req.ScopeID
+		if req.Level == stqueue.ScopeLevelPointer {
+			l4 = req.Pointer.Scope.L4
+		}
+		var resp QueueSetScopePriorityResp
+		err := c.callQueueRoute(
+			ctx,
+			l4,
+			MsgQueueSetScopePriority,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueSetScopePriorityReq(dst, QueueSetScopePriorityReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueSetScopePriorityResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		return mapQueueClientErr(DecodeWireError(resp.Err))
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+		var resp QueueSetScopePriorityResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueSetScopePriority,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueSetScopePriorityReq(dst, QueueSetScopePriorityReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueSetScopePriorityResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return struct{}{}, callErr
+		}
+		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
+	})
+	return err
+}
+
+// QueuePauseScope pauses readiness dispatch for (req.Level, req.ScopeID).
+// ScopeLevelL4 routes to 1 shard; L1..L3 fan out idempotently across all shards (D7).
+func (c *Client) QueuePauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
+	var zeroScope [16]byte
+	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelL4 || req.ScopeID == zeroScope {
+		return stqueue.ErrInvalidArg
+	}
+	if req.Version == 0 {
+		req.Version = c.nextControlVersion()
+	}
+	if req.Level == stqueue.ScopeLevelL4 {
+		var resp QueuePauseScopeResp
+		err := c.callQueueRoute(
+			ctx,
+			req.ScopeID,
+			MsgQueuePauseScope,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueuePauseScopeReq(dst, QueuePauseScopeReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueuePauseScopeResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		return mapQueueClientErr(DecodeWireError(resp.Err))
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+		var resp QueuePauseScopeResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueuePauseScope,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueuePauseScopeReq(dst, QueuePauseScopeReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueuePauseScopeResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return struct{}{}, callErr
+		}
+		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
+	})
+	return err
+}
+
+// QueueUnpauseScope unpauses readiness dispatch for (req.Level, req.ScopeID).
+// ScopeLevelL4 routes to 1 shard; L1..L3 fan out idempotently across all shards (D7).
+func (c *Client) QueueUnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
+	var zeroScope [16]byte
+	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelL4 || req.ScopeID == zeroScope {
+		return stqueue.ErrInvalidArg
+	}
+	if req.Version == 0 {
+		req.Version = c.nextControlVersion()
+	}
+	if req.Level == stqueue.ScopeLevelL4 {
+		var resp QueueUnpauseScopeResp
+		err := c.callQueueRoute(
+			ctx,
+			req.ScopeID,
+			MsgQueueUnpauseScope,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueUnpauseScopeReq(dst, QueueUnpauseScopeReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueUnpauseScopeResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return err
+		}
+		return mapQueueClientErr(DecodeWireError(resp.Err))
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+		var resp QueueUnpauseScopeResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueUnpauseScope,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueUnpauseScopeReq(dst, QueueUnpauseScopeReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueUnpauseScopeResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return struct{}{}, callErr
+		}
+		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
+	})
+	return err
+}
+
+// QueueIsScopePaused reports whether (level, scopeID) is paused. ScopeLevelL4
+// queries 1 shard; L1..L3 fan out across all shards and return true if ANY
+// shard reports paused (D7).
+func (c *Client) QueueIsScopePaused(ctx context.Context, level uint8, scopeID [16]byte) (bool, error) {
+	var zeroScope [16]byte
+	if level < stqueue.ScopeLevelL1 || level > stqueue.ScopeLevelL4 || scopeID == zeroScope {
+		return false, nil
+	}
+	if level == stqueue.ScopeLevelL4 {
+		var resp QueueIsScopePausedResp
+		err := c.callQueueRoute(
+			ctx,
+			scopeID,
+			MsgQueueIsScopePaused,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueIsScopePausedReq(dst, QueueIsScopePausedReq{
+					Header:  hdr,
+					Level:   level,
+					ScopeID: scopeID,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueIsScopePausedResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return false, err
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return false, mapQueueClientErr(wErr)
+		}
+		return resp.Paused, nil
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return false, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (bool, error) {
+		var resp QueueIsScopePausedResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueIsScopePaused,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueIsScopePausedReq(dst, QueueIsScopePausedReq{
+					Header:  hdr,
+					Level:   level,
+					ScopeID: scopeID,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueIsScopePausedResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return false, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return false, mapQueueClientErr(wErr)
+		}
+		return resp.Paused, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	for _, paused := range perShard {
+		if paused {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// QueueGetItem fetches one live item by ItemIDHash, trying the optional
+// Pointer/GroupScope hint shard first and falling back to scatter-gather on
+// stqueue.ErrNotFound (D7/D11).
+func (c *Client) QueueGetItem(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
+	return scatterGatherQueue(ctx, c, req.Pointer, req.GroupScope, func(sctx context.Context, shardID uint32) (stqueue.StoredItem, error) {
+		var resp QueueGetItemResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueGetItem,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueGetItemReq(dst, QueueGetItemReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			true,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueGetItemResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.StoredItem{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.StoredItem{}, mapQueueClientErr(wErr)
+		}
+		return resp.Item, nil
+	})
+}
+
+// QueuePeekPointer non-destructively reads a bounded sorted slice of items for
+// req.Pointer from its single owning queue shard, returning Truncated when the
+// response hit the < 32 MiB wire ceiling (D7/D12).
+func (c *Client) QueuePeekPointer(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error) {
+	var resp QueuePeekPointerResp
+	err := c.callQueueRoute(
+		ctx,
+		req.Pointer.Scope.L4,
+		MsgQueuePeekPointer,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueuePeekPointerReq(dst, QueuePeekPointerReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		true,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueuePeekPointerResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return stqueue.PeekPointerResp{}, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return stqueue.PeekPointerResp{}, mapQueueClientErr(wErr)
+	}
+	return stqueue.PeekPointerResp{
+		Items:     resp.Items,
+		Truncated: resp.Truncated,
+	}, nil
+}
+
+// QueueScopeStats aggregates per-scope queue counts. ScopeLevelL4 with non-zero
+// scope.L4 routes to 1 shard; L1..L3 fan out across all shards and sum counts (D7).
+func (c *Client) QueueScopeStats(ctx context.Context, scope stqueue.ScopePath, level uint8) (stqueue.ScopeStatsResp, error) {
+	if level < stqueue.ScopeLevelL1 || level > stqueue.ScopeLevelL4 {
+		return stqueue.ScopeStatsResp{}, nil
+	}
+	var zeroScope [16]byte
+	if level == stqueue.ScopeLevelL4 && scope.L4 != zeroScope {
+		var resp QueueScopeStatsResp
+		err := c.callQueueRoute(
+			ctx,
+			scope.L4,
+			MsgQueueScopeStats,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueScopeStatsReq(dst, QueueScopeStatsReq{
+					Header: hdr,
+					Scope:  scope,
+					Level:  level,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueScopeStatsResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return stqueue.ScopeStatsResp{}, err
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.ScopeStatsResp{}, mapQueueClientErr(wErr)
+		}
+		return resp.Stats, nil
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return stqueue.ScopeStatsResp{}, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (stqueue.ScopeStatsResp, error) {
+		var resp QueueScopeStatsResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueScopeStats,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueScopeStatsReq(dst, QueueScopeStatsReq{
+					Header: hdr,
+					Scope:  scope,
+					Level:  level,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueScopeStatsResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.ScopeStatsResp{}, callErr
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.ScopeStatsResp{}, mapQueueClientErr(wErr)
+		}
+		return resp.Stats, nil
+	})
+	if err != nil {
+		return stqueue.ScopeStatsResp{}, err
+	}
+	var merged stqueue.ScopeStatsResp
+	for _, s := range perShard {
+		merged.ReadyCount += s.ReadyCount
+		merged.FutureCount += s.FutureCount
+		merged.InProgCount += s.InProgCount
+		merged.ParkedCount += s.ParkedCount
+		merged.ColdCount += s.ColdCount
+		merged.PointerCount += s.PointerCount
+	}
+	return merged, nil
+}
+
+// QueueListPointers lists active pointer summaries matching (scope, level),
+// transparently auto-paginating per shard when a response hits
+// MaxQueueBulkResponseBytes. ScopeLevelL4 with non-zero scope.L4 routes to 1
+// shard; level 0 and L1..L3 fan out across all shards and concatenate summaries (D7).
+func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error) {
+	if level != 0 && (level < stqueue.ScopeLevelL1 || level > stqueue.ScopeLevelL4) {
+		return nil, nil
+	}
+	fetchPages := func(
+		callPage func(wireReq QueueListPointersReq, resp *QueueListPointersResp) error,
+	) ([]stqueue.PointerSummary, error) {
+		var (
+			all              []stqueue.PointerSummary
+			hasAfterCursor   bool
+			afterPointerHash [16]byte
+		)
+		for {
+			var resp QueueListPointersResp
+			if err := callPage(QueueListPointersReq{
+				Scope:            scope,
+				Level:            level,
+				HasAfterCursor:   hasAfterCursor,
+				AfterPointerHash: afterPointerHash,
+			}, &resp); err != nil {
+				return nil, err
+			}
+			if wErr := DecodeWireError(resp.Err); wErr != nil {
+				return nil, mapQueueClientErr(wErr)
+			}
+			all = append(all, resp.Pointers...)
+			if !resp.Truncated || len(resp.Pointers) == 0 {
+				return all, nil
+			}
+			lastHash := [16]byte(resp.Pointers[len(resp.Pointers)-1].Pointer.PointerHash())
+			if hasAfterCursor && bytes.Compare(lastHash[:], afterPointerHash[:]) <= 0 {
+				return all, nil
+			}
+			hasAfterCursor = true
+			afterPointerHash = lastHash
+		}
+	}
+
+	var zeroScope [16]byte
+	if level == stqueue.ScopeLevelL4 && scope.L4 != zeroScope {
+		return fetchPages(func(wireReq QueueListPointersReq, resp *QueueListPointersResp) error {
+			return c.callQueueRoute(
+				ctx,
+				scope.L4,
+				MsgQueueListPointers,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueListPointersReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueListPointersResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
+	}
+
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) ([]stqueue.PointerSummary, error) {
+		return fetchPages(func(wireReq QueueListPointersReq, resp *QueueListPointersResp) error {
+			return c.callQueueShardID(
+				sctx,
+				shardID,
+				MsgQueueListPointers,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					wireReq.Header = hdr
+					return appendQueueListPointersReq(dst, wireReq)
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					*resp, decErr = DecodeQueueListPointersResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	var merged []stqueue.PointerSummary
+	for _, list := range perShard {
+		merged = append(merged, list...)
+	}
+	return merged, nil
+}
+
+// QueueReadyPointers fans out across all queue shards, transparently
+// auto-paginating per shard when a response hits MaxQueueBulkResponseBytes,
+// and concatenates ready pointer snapshots (D7).
+func (c *Client) QueueReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error) {
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) ([]stqueue.ReadyEvent, error) {
+		var (
+			all              []stqueue.ReadyEvent
+			hasAfterCursor   bool
+			afterPointerHash [16]byte
+		)
+		for {
+			var resp QueueReadyPointersResp
+			callErr := c.callQueueShardID(
+				sctx,
+				shardID,
+				MsgQueueReadyPointers,
+				func(dst []byte, hdr ClientHeader) ([]byte, error) {
+					return appendQueueReadyPointersReq(dst, QueueReadyPointersReq{
+						Header:           hdr,
+						HasAfterCursor:   hasAfterCursor,
+						AfterPointerHash: afterPointerHash,
+					})
+				},
+				true,
+				true,
+				func(b []byte) (error, error) {
+					var decErr error
+					resp, decErr = DecodeQueueReadyPointersResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(resp.Err), nil
+				},
+			)
+			if callErr != nil {
+				return nil, callErr
+			}
+			if wErr := DecodeWireError(resp.Err); wErr != nil {
+				return nil, mapQueueClientErr(wErr)
+			}
+			all = append(all, resp.Events...)
+			if !resp.Truncated || len(resp.Events) == 0 {
+				return all, nil
+			}
+			lastHash := [16]byte(resp.Events[len(resp.Events)-1].Pointer.PointerHash())
+			if hasAfterCursor && bytes.Compare(lastHash[:], afterPointerHash[:]) <= 0 {
+				return all, nil
+			}
+			hasAfterCursor = true
+			afterPointerHash = lastHash
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	var merged []stqueue.ReadyEvent
+	for _, list := range perShard {
+		merged = append(merged, list...)
+	}
+	return merged, nil
+}
+
+// QueueMutateItemByID mutates or deletes an item by ItemIDHash, trying the
+// optional Pointer/GroupScope hint shard first and falling back to
+// scatter-gather on stqueue.ErrNotFound (D7).
+func (c *Client) QueueMutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error {
+	_, err := scatterGatherQueue(ctx, c, req.Pointer, req.GroupScope, func(sctx context.Context, shardID uint32) (struct{}, error) {
+		var resp QueueMutateItemByIDResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueMutateItemByID,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueMutateItemByIDReq(dst, QueueMutateItemByIDReq{
+					Header: hdr,
+					Req:    req,
+				})
+			},
+			false,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueMutateItemByIDResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return struct{}{}, callErr
+		}
+		return struct{}{}, mapQueueClientErr(DecodeWireError(resp.Err))
+	})
+	return err
+}
+
+// QueueGetSingleton reads the current owner GroupID of the singleton lock
+// (scopeL4, keyHash) from the queue shard owning QueueSlot(scopeL4).
+func (c *Client) QueueGetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error) {
+	var resp QueueGetSingletonResp
+	err := c.callQueueRoute(
+		ctx,
+		scopeL4,
+		MsgQueueGetSingleton,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueGetSingletonReq(dst, QueueGetSingletonReq{
+				Header:  hdr,
+				ScopeL4: scopeL4,
+				KeyHash: keyHash,
+			})
+		},
+		false,
+		true,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueGetSingletonResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return [16]byte{}, false, mapQueueClientErr(wErr)
+	}
+	return resp.GroupID, resp.Found, nil
+}
+
+// QueueReleaseSingleton atomically releases the singleton lock (req.ScopeL4,
+// req.KeyHash) on the queue shard owning QueueSlot(req.ScopeL4). When
+// req.ExpectedGroupID is non-zero, release performs a CAS check and is retried
+// idempotently on ambiguous errors.
+func (c *Client) QueueReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error) {
+	var resp QueueReleaseSingletonResp
+	var zero [16]byte
+	idempotent := req.ExpectedGroupID != zero
+	err := c.callQueueRoute(
+		ctx,
+		req.ScopeL4,
+		MsgQueueReleaseSingleton,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			return appendQueueReleaseSingletonReq(dst, QueueReleaseSingletonReq{
+				Header: hdr,
+				Req:    req,
+			})
+		},
+		false,
+		idempotent,
+		func(b []byte) (error, error) {
+			var decErr error
+			resp, decErr = DecodeQueueReleaseSingletonResp(b)
+			if decErr != nil {
+				return nil, decErr
+			}
+			return DecodeWireError(resp.Err), nil
+		},
+	)
+	if err != nil {
+		return [16]byte{}, false, err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return [16]byte{}, false, mapQueueClientErr(wErr)
+	}
+	return resp.PrevGroupID, resp.Released, nil
+}
+
+// QueueInspectRun reads the WAL-tracked run state for groupID.  when scopeL4 is
+// non-zero, it executes a single-shard O(1) read via QueueSlot(scopeL4); when
+// scopeL4 is zero, it fans out across all queue shards, short-circuiting on the
+// first shard where Tracked is true.  it returns stqueue.ErrRunNotTracked when
+// no shard tracks the run, and any other shard error when no shard tracks it.
+func (c *Client) QueueInspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error) {
+	var zeroScope [16]byte
+	if scopeL4 != zeroScope {
+		var resp QueueInspectRunResp
+		err := c.callQueueRoute(
+			ctx,
+			scopeL4,
+			MsgQueueInspectRun,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueInspectRunReq(dst, QueueInspectRunReq{
+					Header:  hdr,
+					ScopeL4: scopeL4,
+					GroupID: groupID,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueInspectRunResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if err != nil {
+			return stqueue.InspectRunResp{}, err
+		}
+		if wErr := DecodeWireError(resp.Err); wErr != nil {
+			return stqueue.InspectRunResp{}, mapQueueClientErr(wErr)
+		}
+		// a server that answers Tracked false with no error must not read as
+		// "no jobs".
+		if !resp.Resp.Tracked {
+			return stqueue.InspectRunResp{}, stqueue.ErrRunNotTracked
+		}
+		return resp.Resp, nil
+	}
+
+	res, err := scatterGatherQueue(ctx, c, nil, zeroScope, func(sctx context.Context, shardID uint32) (stqueue.InspectRunResp, error) {
+		var resp QueueInspectRunResp
+		callErr := c.callQueueShardID(
+			sctx,
+			shardID,
+			MsgQueueInspectRun,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueInspectRunReq(dst, QueueInspectRunReq{
+					Header:  hdr,
+					ScopeL4: zeroScope,
+					GroupID: groupID,
+				})
+			},
+			false,
+			true,
+			func(b []byte) (error, error) {
+				var decErr error
+				resp, decErr = DecodeQueueInspectRunResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(resp.Err), nil
+			},
+		)
+		if callErr != nil {
+			return stqueue.InspectRunResp{}, callErr
+		}
+		// scatterGatherQueue skips shards that answer ErrNotFound and returns
+		// any other shard error, so a shard that cannot answer is never read as
+		// "not tracked".
+		wErr := DecodeWireError(resp.Err)
+		if errors.Is(wErr, stqueue.ErrRunNotTracked) || (wErr == nil && !resp.Resp.Tracked) {
+			return stqueue.InspectRunResp{}, stqueue.ErrNotFound
+		}
+		if wErr != nil {
+			return stqueue.InspectRunResp{}, mapQueueClientErr(wErr)
+		}
+		return resp.Resp, nil
+	})
+	if err != nil {
+		if errors.Is(err, stqueue.ErrNotFound) {
+			return stqueue.InspectRunResp{}, stqueue.ErrRunNotTracked
+		}
+		return stqueue.InspectRunResp{}, err
+	}
+	return res, nil
+}

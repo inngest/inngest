@@ -9,7 +9,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/urfave/cli/v3"
 )
 

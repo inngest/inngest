@@ -5,9 +5,7 @@
 #
 # usage: check-tla-bug.sh EVERYSTATE WORKERS CFG SPEC [everystate flags...]
 #
-# a cfg without an EXPECT line passes on any violation (exit 12 or 13), with
-# a warning.  QueueSemantics bug cfgs and the bug cfgs in
-# pkg/statestore/cluster/spec must have an EXPECT line.
+# a cfg without an EXPECT line makes the gate fail.
 set -u
 
 everystate="$1"
@@ -22,17 +20,7 @@ out="$("$everystate" -workers "$workers" "$@" -config "$cfg" "$spec" 2>&1)"
 code=$?
 
 if [ -z "$expect" ]; then
-	case "$cfg" in
-	QueueSemantics_* | StateStoreProtocol_* | ReplicaActor_* | ReplicatorPeer_* | EnginePipeline_* | KVPipeline_*)
-		echo "FAIL (no EXPECT line): $cfg"
-		exit 1
-		;;
-	esac
-	if [ "$code" -eq 12 ] || [ "$code" -eq 13 ]; then
-		echo "OK (violation code=$code, WARNING: no EXPECT line): $cfg"
-		exit 0
-	fi
-	echo "FAIL (expected exit 12 or 13, got $code): $cfg"
+	echo "FAIL (no EXPECT line): $cfg"
 	exit 1
 fi
 

@@ -12,8 +12,8 @@ import (
 
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/statestore/cluster"
-	"github.com/inngest/inngest/pkg/statestore/cluster/clusterfx"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/clusterfx"
 	"github.com/urfave/cli/v3"
 )
 
