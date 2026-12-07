@@ -29,13 +29,15 @@ export function SandboxesAccess() {
   else if (summary) {
     switch (summary.status) {
       case 'REQUIRED': {
-        const completed = summary.checks.filter((check) => check.passed).length;
+        // The page shows phone and card as its two steps; email passes on its own.
+        const steps = summary.checks.filter((check) => check.kind !== 'EMAIL');
+        const completed = steps.filter((check) => check.passed).length;
         state = summary.canVerify
           ? {
               status: 'required',
               canVerify: true,
               started: completed > 0,
-              progress: { completed, total: summary.checks.length },
+              progress: { completed, total: steps.length },
             }
           : { status: 'required', canVerify: false };
         break;
@@ -45,6 +47,8 @@ export function SandboxesAccess() {
         break;
       case 'VERIFIED':
       case 'EXEMPT':
+        // The monthly free cutoff can take the entitlement away again.
+        if (!account?.ents.sandboxes.enabled) return <SandboxesEmptyState />;
         return (
           <SandboxesLayout key={environment.id}>
             <SandboxesList />

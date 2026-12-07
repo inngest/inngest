@@ -96,11 +96,15 @@ describe('sandbox backend eligibility', () => {
     expect(screen.queryByRole('button', { name: 'Upgrade plan' })).toBeNull();
   });
   it.each([Status.Verified, Status.Exempt])(
-    'shows the sandbox list after %s',
+    'shows the sandbox list after %s only with the entitlement',
     (status) => {
-      setup(status);
+      setup(status, true);
       expect(screen.getByText('Sandbox list')).toBeTruthy();
       expect(screen.queryByRole('button')).toBeNull();
+      cleanup();
+      // The monthly free cutoff sets sandbox_concurrency back to 0.
+      setup(status, false);
+      expect(screen.queryByText('Sandbox list')).toBeNull();
     },
   );
   it('preserves an existing entitled account outside verification', () => {

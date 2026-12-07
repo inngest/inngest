@@ -123,8 +123,9 @@ describe('shared sandbox list/detail UI policy', () => {
   it.each([
     [Status.Required, true, false],
     [Status.Suspended, true, false],
-    [Status.Verified, false, true],
-    [Status.Exempt, false, true],
+    [Status.Verified, true, true],
+    [Status.Verified, false, false],
+    [Status.Exempt, false, false],
     [Status.NotEligible, true, true],
     [Status.NotEligible, false, false],
     [undefined, true, true],

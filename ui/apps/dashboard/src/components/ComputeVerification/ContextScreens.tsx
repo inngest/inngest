@@ -136,9 +136,10 @@ const blockedCopy = {
   },
   'early-access-unavailable': {
     icon: 'calendar',
-    title: 'Early access isn’t available yet',
-    description: 'This account doesn’t have early access to Compute.',
-    label: 'Back to dashboard',
+    title: 'Compute is in early access',
+    description:
+      'Compute and Sandboxes are available to select accounts. Contact us if you’re interested.',
+    label: 'Contact us',
   },
   locked: {
     icon: 'lock',
@@ -177,9 +178,7 @@ export function BlockedScreen({
   const copy = blockedCopy[screen];
   const action = useAction(state.pending);
   const handler =
-    screen === 'early-access-unavailable'
-      ? actions.onReturn
-      : ['unavailable', 'rate-limited', 'finalizing'].includes(screen)
+    ['unavailable', 'rate-limited', 'finalizing'].includes(screen)
       ? actions.onRetry
       : screen === 'admin-required'
       ? actions.onReturn

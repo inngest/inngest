@@ -149,5 +149,7 @@ export function allowsSandboxList(
   // Without a status, such as when the verification read fails, keep the plan's entitlement.
   if (!status) return enabled;
   if (status === 'REQUIRED' || status === 'SUSPENDED') return false;
-  return status === 'VERIFIED' || status === 'EXEMPT' || enabled;
+  // Verifying grants sandbox_concurrency, and the monthly free cutoff sets it
+  // back to 0, so the entitlement decides for every other status.
+  return enabled;
 }
