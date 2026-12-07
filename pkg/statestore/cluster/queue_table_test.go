@@ -1,6 +1,7 @@
 package cluster_test
 
 import (
+	"context"
 	"encoding/binary"
 	"testing"
 
@@ -285,13 +286,15 @@ func TestQueueTableValidateInvariantsShardIDLimit(t *testing.T) {
 }
 
 func TestAllowLatencyShrinkIsolatesKVAndQueueShards(t *testing.T) {
+	ctx := context.Background()
 	clk := newFakeClock()
 	coord := cluster.NewMemCoordinator(clk)
 	defer func() { _ = coord.Close() }()
 
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
+	nodes := threeAZNodes()[:3]
+	_, err := coord.Propose(ctx, cluster.Command{
 		Type:           cluster.CmdInit,
-		Nodes:          threeAZNodes(),
+		Nodes:          nodes,
 		RF:             2,
 		NumRunShards:   4,
 		NumIdemShards:  4,
@@ -300,23 +303,51 @@ func TestAllowLatencyShrinkIsolatesKVAndQueueShards(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Circuit breaker trips at 25% of shards of the same kind (1 out of 4).
+	// the breaker trips at 25% of the shards of one kind, which is 1 of 4.
+	// across all 16 shards, 1 shard at RF=1 is under 25%, so a breaker that
+	// counted every kind together would not trip.
 	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
 		Clock:                  clk,
 		RF1CircuitBreakerRatio: 0.25,
 	})
-	now := clk.MonoNow()
 
-	// Helper that puts the first shard in ids into RF=1 (only Primary in InSync).
-	shrinkFirstToRF1 := func(t *cluster.Table, ids []uint32) *cluster.Table {
-		next := t.Clone()
-		sh := next.Shards[ids[0]]
-		sh.InSync = []string{sh.Primary}
-		next.Shards[ids[0]] = sh
-		return next
+	tbl := coord.Table()
+	for sid, sh := range tbl.Shards {
+		_, err = coord.Propose(ctx, cluster.Command{
+			Type:           cluster.CmdConfirmTermBarrier,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			NodeID:         sh.Primary,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			Term:           sh.Term,
+		})
+		require.NoError(t, err)
 	}
-	followerOf := func(t *cluster.Table, id uint32) string {
-		sh := t.Shards[id]
+	tbl = coord.Table()
+	for _, n := range nodes {
+		shards := map[uint32]cluster.ShardReport{}
+		for sid, sh := range tbl.Shards {
+			if sh.Primary != n.ID {
+				continue
+			}
+			shards[sid] = cluster.ShardReport{
+				ShardID: sid,
+				Term:    sh.Term,
+				Role:    "primary",
+				Open:    true,
+			}
+		}
+		_, err = coord.Report(ctx, cluster.NodeReport{
+			NodeID: n.ID,
+			BootID: n.BootID,
+			Shards: shards,
+		})
+		require.NoError(t, err)
+	}
+
+	follower := func(sh cluster.ShardRow) string {
 		for _, r := range sh.InSync {
 			if r != sh.Primary {
 				return r
@@ -324,30 +355,34 @@ func TestAllowLatencyShrinkIsolatesKVAndQueueShards(t *testing.T) {
 		}
 		return ""
 	}
+	timeoutShrink := func(sid uint32) error {
+		sh, ok := coord.Table().Shard(sid)
+		require.True(t, ok)
+		return ctrl.ProposeTimeoutShrink(ctx, sid, follower(sh), sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch)
+	}
 
-	// Initially all kinds allow a latency shrink.
-	require.True(t, ctrl.AllowLatencyShrink(tbl, tbl.RunShardIDs[1], followerOf(tbl, tbl.RunShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(tbl, tbl.IdemShardIDs[1], followerOf(tbl, tbl.IdemShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(tbl, tbl.KVShardIDs[1], followerOf(tbl, tbl.KVShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(tbl, tbl.QueueShardIDs[1], followerOf(tbl, tbl.QueueShardIDs[1]), now))
+	// a latency shrink never takes an RF=2 shard of any kind down to one copy.
+	now := clk.MonoNow()
+	for _, ids := range [][]uint32{tbl.RunShardIDs, tbl.IdemShardIDs, tbl.KVShardIDs, tbl.QueueShardIDs} {
+		sh, _ := tbl.Shard(ids[1])
+		require.False(t, ctrl.AllowLatencyShrink(tbl, sh.ShardID, follower(sh), now))
+	}
 
-	// Put 1/4 Queue shards at RF=1: Queue shrinks are tripped, while KV/Run/Idem remain allowed.
-	queueTripped := shrinkFirstToRF1(tbl, tbl.QueueShardIDs)
-	require.False(t, ctrl.AllowLatencyShrink(queueTripped, queueTripped.QueueShardIDs[1], followerOf(queueTripped, queueTripped.QueueShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(queueTripped, queueTripped.KVShardIDs[1], followerOf(queueTripped, queueTripped.KVShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(queueTripped, queueTripped.RunShardIDs[1], followerOf(queueTripped, queueTripped.RunShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(queueTripped, queueTripped.IdemShardIDs[1], followerOf(queueTripped, queueTripped.IdemShardIDs[1]), now))
-
-	// Put 1/4 KV shards at RF=1: KV shrinks are tripped, while Queue/Run/Idem remain allowed.
-	kvTripped := shrinkFirstToRF1(tbl, tbl.KVShardIDs)
-	require.False(t, ctrl.AllowLatencyShrink(kvTripped, kvTripped.KVShardIDs[1], followerOf(kvTripped, kvTripped.KVShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(kvTripped, kvTripped.QueueShardIDs[1], followerOf(kvTripped, kvTripped.QueueShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(kvTripped, kvTripped.RunShardIDs[1], followerOf(kvTripped, kvTripped.RunShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(kvTripped, kvTripped.IdemShardIDs[1], followerOf(kvTripped, kvTripped.IdemShardIDs[1]), now))
-
-	// Put 1/4 Run shards at RF=1: Run shrinks are tripped, while KV and Queue remain allowed.
-	runTripped := shrinkFirstToRF1(tbl, tbl.RunShardIDs)
-	require.False(t, ctrl.AllowLatencyShrink(runTripped, runTripped.RunShardIDs[1], followerOf(runTripped, runTripped.RunShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(runTripped, runTripped.KVShardIDs[1], followerOf(runTripped, runTripped.KVShardIDs[1]), now))
-	require.True(t, ctrl.AllowLatencyShrink(runTripped, runTripped.QueueShardIDs[1], followerOf(runTripped, runTripped.QueueShardIDs[1]), now))
+	// each kind gets its own breaker.  the first shard of a kind may drop to
+	// RF=1 even when shards of other kinds are already at RF=1, and the second
+	// shard of the same kind is refused.
+	for _, kind := range []struct {
+		name string
+		ids  []uint32
+	}{
+		{name: "queue", ids: tbl.QueueShardIDs},
+		{name: "kv", ids: tbl.KVShardIDs},
+		{name: "run", ids: tbl.RunShardIDs},
+		{name: "idem", ids: tbl.IdemShardIDs},
+	} {
+		require.NoError(t, timeoutShrink(kind.ids[0]), "%s: first RF=1 shrink of this kind must pass", kind.name)
+		sh, _ := coord.Table().Shard(kind.ids[0])
+		require.Len(t, sh.InSync, 1, kind.name)
+		require.ErrorIs(t, timeoutShrink(kind.ids[1]), cluster.ErrCircuitBreakerOpen, "%s: second RF=1 shrink of this kind must trip the breaker", kind.name)
+	}
 }

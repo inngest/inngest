@@ -575,19 +575,19 @@ type finalizeMultiOpDropTransport struct {
 	ackEvery     int
 	commitEvery  int
 
-	mu                sync.Mutex
-	enqueueHits       int
-	confirmHits       int
-	ackHits           int
-	commitHits        int
-	droppedEnqueue    int
-	droppedConfirm    int
-	droppedAck        int
-	droppedCommit     int
-	droppedEnqIDs     map[string]bool
-	droppedConfTok    map[uint64]bool
-	droppedAckTok     map[uint64]bool
-	droppedCommitTok  map[uint64]bool
+	mu               sync.Mutex
+	enqueueHits      int
+	confirmHits      int
+	ackHits          int
+	commitHits       int
+	droppedEnqueue   int
+	droppedConfirm   int
+	droppedAck       int
+	droppedCommit    int
+	droppedEnqIDs    map[string]bool
+	droppedConfTok   map[uint64]bool
+	droppedAckTok    map[uint64]bool
+	droppedCommitTok map[uint64]bool
 }
 
 func newFinalizeMultiOpDropTransport(inner RPCTransport, enqueueEvery, confirmEvery, ackEvery, commitEvery int) *finalizeMultiOpDropTransport {
@@ -2044,12 +2044,39 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		ownerID := testBytes16(0x54)
 		payload2K := bytes.Repeat([]byte("C"), 2048)
 
+		// a leadership change under load fails an enqueue with an unknown
+		// outcome, a not-primary error or a deadline.  every enqueue here has an
+		// ItemID, so a retry is safe, and a duplicate after an unknown outcome
+		// means the first attempt committed.
+		leaderChangeErr := func(err error) bool {
+			return errors.Is(err, stqueue.ErrMutationOutcomeUnknown) ||
+				errors.Is(err, engine.ErrMutationOutcomeUnknown) ||
+				errors.Is(err, ErrNotPrimary) ||
+				errors.Is(err, context.DeadlineExceeded)
+		}
+		committedDuplicate := func(err error, sawLeaderChange bool) bool {
+			return sawLeaderChange &&
+				(errors.Is(err, stqueue.ErrDuplicateItem) || errors.Is(err, stqueue.ErrIdempotentDuplicate))
+		}
+		leaderChangeBackoff := func(n int) time.Duration {
+			return min(time.Duration(n)*20*time.Millisecond, 250*time.Millisecond)
+		}
+
 		enqueueRetry := func(req stqueue.EnqueueReq) stqueue.ItemKey {
 			t.Helper()
+			leaderChanges := 0
 			for attempt := range 80 {
 				resp, err := c.QueueEnqueue(ctx, req)
 				if err == nil {
 					return resp.ItemIDHash
+				}
+				if committedDuplicate(err, leaderChanges > 0) {
+					return stqueue.HashItemID(req.ItemID)
+				}
+				if leaderChangeErr(err) && leaderChanges < 40 {
+					leaderChanges++
+					time.Sleep(leaderChangeBackoff(leaderChanges))
+					continue
 				}
 				if errors.Is(err, stqueue.ErrArenaFull) || errors.Is(err, stqueue.ErrOverlayFull) {
 					fc.kickColdSpill(fc.sid0)
@@ -2094,8 +2121,18 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		// Enqueue 4 earlier filler jobs on ptrColdLast plus runCold's last step at the tail
-		// (beyond MaxKHot=2) so runCold's last step spills to cold storage!
+		// a spill evicts the hot window tail, which is the largest AtMS, and only
+		// items whose LSN is persisted.  the last step has the largest AtMS and
+		// the lowest LSN of the five items, so every spill takes it first.  if
+		// the fillers came first, a spill during the last enqueue could evict
+		// fillers and leave the last step hot.
+		lastStepKey := enqueueRetry(stqueue.EnqueueReq{
+			Pointer: ptrColdLast,
+			ItemID:  []byte("sc4-cold-last-step"),
+			GroupID: runCold,
+			AtMS:    nowMS - 10,
+			Payload: payload2K,
+		})
 		fillerKeys := make([]stqueue.ItemKey, 4)
 		for i := range 4 {
 			fillerKeys[i] = enqueueRetry(stqueue.EnqueueReq{
@@ -2106,13 +2143,6 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 				Payload: payload2K,
 			})
 		}
-		lastStepKey := enqueueRetry(stqueue.EnqueueReq{
-			Pointer: ptrColdLast,
-			ItemID:  []byte("sc4-cold-last-step"),
-			GroupID: runCold,
-			AtMS:    nowMS - 10,
-			Payload: payload2K,
-		})
 		// Ack Start so lastStepKey is the ONLY remaining job of runCold.
 		require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
 			ItemIDHash: cbStart.Items[0].ItemIDHash,
@@ -2209,8 +2239,16 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		// Enqueue 80 cold filler items + runPtrCancel's cold step onto ptrBulkCold
-		// (past MaxKHot=2 so all tail items including pcStepKey spill to cold FIFO).
+		// the step goes in before the 80 fillers for the same reason as the last
+		// step above.  it has the largest AtMS and the lowest LSN, so the first
+		// spill of ptrBulkCold always moves it to cold.
+		pcStepKey := enqueueRetry(stqueue.EnqueueReq{
+			Pointer: ptrBulkCold,
+			ItemID:  []byte("sc4-ptr-cancel-step"),
+			GroupID: runPtrCancel,
+			AtMS:    nowMS - 10,
+			Payload: payload2K,
+		})
 		for i := range 80 {
 			enqueueRetry(stqueue.EnqueueReq{
 				Pointer: ptrBulkCold,
@@ -2220,13 +2258,6 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 				Payload: payload2K,
 			})
 		}
-		pcStepKey := enqueueRetry(stqueue.EnqueueReq{
-			Pointer: ptrBulkCold,
-			ItemID:  []byte("sc4-ptr-cancel-step"),
-			GroupID: runPtrCancel,
-			AtMS:    nowMS - 10,
-			Payload: payload2K,
-		})
 		require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
 			ItemIDHash: cbPC.Items[0].ItemIDHash,
 			LeaseToken: cbPC.Items[0].LeaseToken,
@@ -2298,10 +2329,16 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 						Payload:         []byte("q"),
 						FinalizeOnEmpty: true,
 					}
+					leaderChanges := 0
 					for attempt := range 120 {
 						_, eErr := c.QueueEnqueue(ctx, req)
-						if eErr == nil {
+						if eErr == nil || committedDuplicate(eErr, leaderChanges > 0) {
 							break
+						}
+						if leaderChangeErr(eErr) && leaderChanges < 40 {
+							leaderChanges++
+							time.Sleep(leaderChangeBackoff(leaderChanges))
+							continue
 						}
 						if errors.Is(eErr, stqueue.ErrArenaFull) || errors.Is(eErr, stqueue.ErrOverlayFull) {
 							fc.kickColdSpill(fc.sid0)

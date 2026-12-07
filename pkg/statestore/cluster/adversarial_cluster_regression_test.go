@@ -455,12 +455,17 @@ func TestFlushMetricsCreditsPostResetEarlyTombEvictionDelta(t *testing.T) {
 	// (prev = curEvictions + 50 > curEvictions).
 	m := &emb.Node().metrics
 	m.flushMu.Lock()
-	if m.prevEarlyTombEvictions == nil {
-		m.prevEarlyTombEvictions = make(map[uint32]uint64)
+	// FlushMetrics creates all eight baseline maps together, so the test seeds
+	// all of them.  a nil map here makes the next FlushMetrics panic.
+	if m.prevColdPreads == nil {
 		m.prevColdPreads = make(map[uint32]int64)
 		m.prevColdPwrites = make(map[uint32]int64)
 		m.prevColdWriteBytes = make(map[uint32]int64)
 		m.prevColdDefragged = make(map[uint32]int64)
+		m.prevColdReadErrors = make(map[uint32]uint64)
+		m.prevColdWriteErrors = make(map[uint32]uint64)
+		m.prevColdDefragErrors = make(map[uint32]uint64)
+		m.prevEarlyTombEvictions = make(map[uint32]uint64)
 	}
 	m.prevEarlyTombEvictions[embeddedRunID] = curEvictions + 50
 	m.flushMu.Unlock()
