@@ -5,6 +5,8 @@ package dnscache
 import (
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func setTCPUserTimeout(network, _ string, c syscall.RawConn) error {
@@ -13,7 +15,7 @@ func setTCPUserTimeout(network, _ string, c syscall.RawConn) error {
 	}
 	var serr error
 	if err := c.Control(func(fd uintptr) {
-		serr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_USER_TIMEOUT, int(tcpUserTimeout.Milliseconds()))
+		serr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(tcpUserTimeout.Milliseconds()))
 	}); err != nil {
 		return err
 	}

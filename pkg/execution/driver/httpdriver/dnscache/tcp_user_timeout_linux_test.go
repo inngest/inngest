@@ -5,11 +5,11 @@ package dnscache
 import (
 	"context"
 	"net"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestDialerSetsTCPUserTimeout(t *testing.T) {
@@ -54,7 +54,7 @@ func tcpUserTimeoutMillis(t *testing.T, conn net.Conn) int {
 	var got int
 	var gerr error
 	require.NoError(t, raw.Control(func(fd uintptr) {
-		got, gerr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_USER_TIMEOUT)
+		got, gerr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT)
 	}))
 	require.NoError(t, gerr)
 	return got
