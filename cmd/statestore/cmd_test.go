@@ -235,6 +235,7 @@ func TestCommandShardKinds(t *testing.T) {
 		"--kv-shards", "18",
 		"--rf", "3",
 		"--bootstrap-expect", "3",
+		"--join", "127.0.0.1:9001",
 	)...)
 	require.NoError(t, err)
 	require.Zero(t, code)

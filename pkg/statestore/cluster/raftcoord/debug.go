@@ -467,7 +467,7 @@ func (c *RaftCoordinator) DiscoverRound(ctx context.Context) DiscoveryDebug {
 		probeCtx, cancel := context.WithTimeout(parentCtx, timeout)
 		go func() {
 			defer cancel()
-			replies := c.askSeeds(probeCtx)
+			replies, _ := c.askSeeds(probeCtx)
 			res := DiscoveryDebug{
 				Configured: true,
 				Seeds:      slices.Clone(c.cfg.Join),

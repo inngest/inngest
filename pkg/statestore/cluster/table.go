@@ -298,6 +298,12 @@ type Command struct {
 	// Operator override fields (CmdRemoveNode, CmdShrinkInSync, CmdElectPrimary).
 	Force         bool `json:"force,omitempty"`
 	AllowDataLoss bool `json:"allow_data_loss,omitempty"`
+
+	// ExpectedRaftTerm, when non-zero, is stamped by RaftCoordinator.ProposeForTerm
+	// and verified deterministically in the Raft FSM against log.Term before
+	// mutating Table so a decision computed under one leader term can never
+	// commit under a newer term after step-down and re-election.
+	ExpectedRaftTerm uint64 `json:"expected_raft_term,omitempty"`
 }
 
 // EncodeCommand deterministically encodes cmd as JSON.

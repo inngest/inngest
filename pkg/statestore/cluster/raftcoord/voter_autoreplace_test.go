@@ -822,8 +822,9 @@ func TestAutoVoterReplaceAZDiversityPreference(t *testing.T) {
 
 	// Dead voter is v-b (az-b). Remaining voters are in az-a and az-c.
 	// Even though nv-a-first is lexically earlier, nv-b-1 MUST win (missing AZ az-b, lexical tie-break over nv-b-2, ignoring degraded nv-b-deg).
-	cand, ok := c.selectReplacementNonvoter("v-b", voters, nonvoters, tbl, reports, now, 10*time.Second)
-	require.True(t, ok)
+	cands := c.selectReplacementNonvoters("v-b", voters, nonvoters, tbl, reports, now, 10*time.Second)
+	require.NotEmpty(t, cands)
+	cand := cands[0]
 	require.Equal(t, "nv-b-1", cand.id)
 	require.Equal(t, "az-b", cand.az)
 	require.True(t, cand.missingAZ)
@@ -834,8 +835,9 @@ func TestAutoVoterReplaceAZDiversityPreference(t *testing.T) {
 	r.ReceivedMono = now - 15*time.Second
 	staleReports["nv-b-1"] = r
 
-	cand, ok = c.selectReplacementNonvoter("v-b", voters, nonvoters, tbl, staleReports, now, 10*time.Second)
-	require.True(t, ok)
+	cands = c.selectReplacementNonvoters("v-b", voters, nonvoters, tbl, staleReports, now, 10*time.Second)
+	require.NotEmpty(t, cands)
+	cand = cands[0]
 	require.Equal(t, "nv-b-2", cand.id)
 }
 
@@ -920,6 +922,332 @@ func TestAutoVoterReplacePrunesRemovedNonvoter(t *testing.T) {
 	voters, err := lead.coord.VoterCount()
 	require.NoError(t, err)
 	require.Equal(t, 3, voters, "pruning a removed non-voter must preserve 3 voters")
+}
+
+// TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters verifies
+// CRITICAL #1: voterOpMu serializes ReplaceVoter against voterAutoReplaceLoop's
+// degraded-2-voter promotion so even when ReplaceVoter pauses at the 2-voter
+// window ("old_removed") and autoReplaceWake fires repeatedly, voter count
+// NEVER exceeds 3 (never creates a 4-voter quorum) and Election Safety holds.
+func TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	clk := newTestMonoClock()
+	specs := []struct {
+		id    string
+		az    string
+		voter bool
+	}{
+		{id: "v-a", az: "az-a", voter: true},
+		{id: "v-b", az: "az-b", voter: true},
+		{id: "v-c", az: "az-c", voter: true},
+		{id: "nv-b", az: "az-b", voter: false},
+		{id: "nv-c", az: "az-c", voter: false},
+	}
+
+	enteredOldRemoved := make(chan struct{}, 1)
+	releaseOldRemoved := make(chan struct{})
+	var (
+		pauseOnce         sync.Once
+		maxObservedVoters atomic.Int32
+	)
+	maxObservedVoters.Store(3)
+
+	ac := newAutoReplaceCluster(t, clk, specs, func(cfg *Config) {
+		cfg.VoterReplaceAfter = 10 * time.Second
+		cfg.VoterDeadAfter = 5 * time.Second
+		cfg.VoterReplaceCheckInterval = 10 * time.Millisecond
+		origHook := cfg.OnVoterReplaceStep
+		cfg.OnVoterReplaceStep = func(stage string, voterCount int) {
+			if origHook != nil {
+				origHook(stage, voterCount)
+			}
+			for {
+				cur := maxObservedVoters.Load()
+				if int32(voterCount) <= cur || maxObservedVoters.CompareAndSwap(cur, int32(voterCount)) {
+					break
+				}
+			}
+			if stage == "old_removed" {
+				pauseOnce.Do(func() {
+					enteredOldRemoved <- struct{}{}
+					<-releaseOldRemoved
+				})
+			}
+		}
+	})
+
+	// Report all 5 nodes alive so nv-b and nv-c are both eligible healthy
+	// non-voter promotion candidates for voterAutoReplaceLoop.
+	ac.reportAllAlive(ctx)
+	lead := ac.waitLeader()
+
+	var victim *autoReplaceNode
+	for _, n := range ac.nodes {
+		if n.voter && n != lead {
+			victim = n
+			break
+		}
+	}
+	require.NotNil(t, victim)
+	nvB := ac.nodeByID("nv-b")
+
+	replaceErrCh := make(chan error, 1)
+	go func() {
+		replaceErrCh <- lead.coord.ReplaceVoter(ctx, victim.id, nvB.id, nvB.raddr, nvB.addr)
+	}()
+
+	select {
+	case <-enteredOldRemoved:
+	case err := <-replaceErrCh:
+		t.Fatalf("ReplaceVoter returned before old_removed pause: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for ReplaceVoter to reach old_removed")
+	}
+
+	// While ReplaceVoter is paused in the transient 2-voter window holding
+	// voterOpMu, repeatedly wake voterAutoReplaceLoop and verify it cannot
+	// interleave a concurrent promotion (voter count stays 2, never jumps to 3
+	// before ReplaceVoter promotes nv-b -> which would overshoot to 4).
+	for range 12 {
+		lead.coord.triggerAutoVoterReplace()
+		time.Sleep(15 * time.Millisecond)
+
+		vCount, err := lead.coord.VoterCount()
+		require.NoError(t, err)
+		require.Equal(t, 2, vCount, "concurrent auto-promote must block on voterOpMu during ReplaceVoter")
+		for {
+			cur := maxObservedVoters.Load()
+			if int32(vCount) <= cur || maxObservedVoters.CompareAndSwap(cur, int32(vCount)) {
+				break
+			}
+		}
+
+		// Verify Election Safety: at most one leader at any instant.
+		leaders := 0
+		for _, n := range ac.nodes {
+			if !n.killed.Load() && n.coord.IsLeader() {
+				leaders++
+			}
+		}
+		require.LessOrEqual(t, leaders, 1, "Election Safety violated: observed %d simultaneous leaders", leaders)
+	}
+
+	close(releaseOldRemoved)
+	require.NoError(t, <-replaceErrCh)
+
+	// Give voterAutoReplaceLoop several more ticks after unblocking from voterOpMu
+	// to verify it re-checks VoterCount() == 3 and refuses to promote nv-c (never 4 voters).
+	for range 10 {
+		lead.coord.triggerAutoVoterReplace()
+		time.Sleep(15 * time.Millisecond)
+		vCount, err := lead.coord.VoterCount()
+		require.NoError(t, err)
+		require.Equal(t, 3, vCount, "voter count must stay 3 and never overshoot to 4")
+		for {
+			cur := maxObservedVoters.Load()
+			if int32(vCount) <= cur || maxObservedVoters.CompareAndSwap(cur, int32(vCount)) {
+				break
+			}
+		}
+	}
+
+	require.LessOrEqual(t, maxObservedVoters.Load(), int32(3), "voter count must NEVER exceed 3")
+	members, _ := ac.allMembersOnLeader()
+	require.Equal(t, raft.Voter, members[nvB.id])
+	require.Equal(t, raft.Nonvoter, members["nv-c"], "second non-voter must not be promoted to create 4 voters")
+	_, oldStillPresent := members[victim.id]
+	require.False(t, oldStillPresent)
+}
+
+// TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster verifies
+// CRITICAL #1: when Raft is already degraded to 2 voters, discover.go
+// addJoiningMember MUST refuse to evict a voter on Raft address reuse so Raft
+// can NEVER drop from 2 voters to 1 voter.
+func TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	noAuto := func(cfg *Config) {
+		cfg.DisableAutoVoterReplace = true
+	}
+	n0 := h.startNode("n0", "10.0.0.1", "raft-n0", noAuto)
+	n1 := h.startNode("n1", "10.0.0.2", "raft-n1", noAuto)
+	n2 := h.startNode("n2", "10.0.0.3", "raft-n2", noAuto)
+	h.waitMembers(map[string]bool{"n0": true, "n1": true, "n2": true})
+
+	lead := h.waitLeader()
+	var dead, keep *discNode
+	for _, n := range []*discNode{n0, n1, n2} {
+		if n == lead {
+			continue
+		}
+		if dead == nil {
+			dead = n
+		} else {
+			keep = n
+		}
+	}
+
+	_, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: lead.id, Addr: lead.addr, AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: keep.id, Addr: keep.addr, AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: dead.id, Addr: dead.addr, AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	// Kill dead and remove it so the cluster is in a degraded 2-voter state
+	// (lead + keep). Keep remains connected at the Raft layer so lead retains
+	// 2/2 quorum and passes barrierLeader, while we advance the clock past the
+	// leader grace window and let keep's lease expire so address-reuse eviction
+	// would otherwise fire.
+	h.kill(dead)
+	require.NoError(t, lead.coord.RemoveServer(ctx, dead.id))
+	voters, err := lead.coord.VoterCount()
+	require.NoError(t, err)
+	require.Equal(t, 2, voters)
+
+	h.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + time.Second)
+
+	// Attempting to join a replacement node reusing keep's Raft address MUST be
+	// rejected rather than evicting keep and dropping 2 -> 1 voters.
+	reply := lead.coord.HandleJoin(ctx, JoinRequest{
+		ID:       "n9",
+		RaftAddr: keep.raddr,
+		Addr:     "10.0.0.9",
+	})
+	require.False(t, reply.OK)
+	require.True(t, reply.Rejected, "degraded-quorum eviction refusal must return Rejected=true")
+	require.Contains(t, reply.Error, "refusing to evict voter")
+	require.Contains(t, reply.Error, "2 voters")
+
+	// Voter count MUST stay 2 (never dropped to 1) and keep must remain a voter.
+	voters, err = lead.coord.VoterCount()
+	require.NoError(t, err)
+	require.Equal(t, 2, voters, "voter count must stay 2 and never drop to 1")
+	cfg, err := lead.coord.Configuration()
+	require.NoError(t, err)
+	voterIDs := map[string]bool{}
+	for _, s := range cfg.Servers {
+		if s.Suffrage == raft.Voter {
+			voterIDs[string(s.ID)] = true
+		}
+	}
+	require.Equal(t, map[string]bool{lead.id: true, keep.id: true}, voterIDs)
+
+	// ReplaceVoter must also refuse to drop 2 -> 1 while quorum is degraded.
+	err = lead.coord.ReplaceVoter(ctx, keep.id, "n9", "raft-n9", "10.0.0.9")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "degraded")
+	voters, err = lead.coord.VoterCount()
+	require.NoError(t, err)
+	require.Equal(t, 2, voters)
+}
+
+// TestAutoVoterReplaceReconcilesStaleVoterMetadata verifies MEDIUM #4: when an
+// active Raft voter has Table.Nodes[id].Voter == false (for example after a
+// pre-registration promotion or transient Propose failure during promotion),
+// checkAutoVoterReplace idempotently reconciles Table.Nodes[id].Voter to true.
+func TestAutoVoterReplaceReconcilesStaleVoterMetadata(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	clk := newTestMonoClock()
+	specs := []struct {
+		id    string
+		az    string
+		voter bool
+	}{
+		{id: "v-a", az: "az-a", voter: true},
+		{id: "v-b", az: "az-b", voter: true},
+		{id: "v-c", az: "az-c", voter: true},
+	}
+
+	ac := newAutoReplaceCluster(t, clk, specs, func(cfg *Config) {
+		cfg.VoterReplaceAfter = 10 * time.Second
+		cfg.VoterDeadAfter = 5 * time.Second
+		cfg.VoterReplaceCheckInterval = 20 * time.Millisecond
+	})
+
+	ac.reportAllAlive(ctx)
+	lead := ac.waitLeader()
+
+	var victim *autoReplaceNode
+	for _, n := range ac.nodes {
+		if n.voter && n != lead {
+			victim = n
+			break
+		}
+	}
+	require.NotNil(t, victim)
+
+	// Start a fresh 4th node nv-late WITHOUT registering it in Table.Nodes yet,
+	// then promote it via ReplaceVoter so syncPromotedVoterMetadata during
+	// ReplaceVoter is a no-op.
+	_, nvTrans := NewInmemTransport("raft-nv-late")
+	allTrans := make([]*raft.InmemTransport, 0, len(ac.nodes)+1)
+	for _, n := range ac.nodes {
+		allTrans = append(allTrans, n.trans)
+	}
+	allTrans = append(allTrans, nvTrans)
+	ConnectInmemTransports(allTrans...)
+
+	nvCoord, err := New(Config{
+		ID:            "nv-late",
+		Addr:          "10.90.98.1:7000",
+		RaftAddr:      "raft-nv-late",
+		NoBootstrap:   true,
+		InMemory:      true,
+		Clock:         clk,
+		RaftTransport: nvTrans,
+		TuneRaft:      stableAutoReplaceRaft,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = nvCoord.Close() })
+
+	require.NoError(t, lead.coord.ReplaceVoter(ctx, victim.id, "nv-late", "raft-nv-late", "10.90.98.1:7000"))
+
+	// Confirm nv-late is an active Raft voter, but still absent from Table.Nodes.
+	members, _ := ac.allMembersOnLeader()
+	require.Equal(t, raft.Voter, members["nv-late"])
+	_, exists := lead.coord.Table().Node("nv-late")
+	require.False(t, exists)
+
+	// Register nv-late AFTER promotion with Voter: false (simulating either a
+	// pre-registration promotion or a transient sync failure).
+	_, err = lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:     "nv-late",
+			Addr:   "10.90.98.1:7000",
+			AZ:     victim.az,
+			BootID: "boot-nv-late",
+			Voter:  false,
+		},
+	})
+	require.NoError(t, err)
+
+	// checkAutoVoterReplace must idempotently reconcile Table.Nodes["nv-late"].Voter to true.
+	lead.coord.triggerAutoVoterReplace()
+	require.Eventually(t, func() bool {
+		row, ok := lead.coord.Table().Node("nv-late")
+		return ok && row.Voter
+	}, 5*time.Second, 20*time.Millisecond, "checkAutoVoterReplace must reconcile Table.Nodes[nv-late].Voter to true")
+
+	// Verify idempotency: subsequent ticks must not keep mutating the routing table.
+	reconciledVersion := lead.coord.Table().Version
+	for range 5 {
+		lead.coord.triggerAutoVoterReplace()
+		time.Sleep(25 * time.Millisecond)
+	}
+	require.Equal(t, reconciledVersion, lead.coord.Table().Version, "reconciliation must be idempotent once Voter=true")
 }
 
 type lockedWriter struct {

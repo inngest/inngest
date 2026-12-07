@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -285,91 +286,147 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 		return cluster.ErrNotLeader
 	}
 
-	c.mu.Lock()
-	if row, ok := c.table.Nodes[id]; ok && row.Removed {
-		c.mu.Unlock()
-		return fmt.Errorf("%w: node %q was removed from the cluster", ErrJoinRejected, id)
-	}
-	c.mu.Unlock()
-
-	cfg, err := c.Configuration()
-	if err != nil {
-		return mapRaftErr(err)
-	}
-	for _, s := range cfg.Servers {
-		// A voter restarting with an empty store has lost its persisted vote
-		// record and must rejoin under a new ID rather than reusing the old
-		// voter ID.
-		if string(s.ID) == id && s.Suffrage == raft.Voter {
-			return fmt.Errorf("%w: node %q is already a voter and cannot rejoin with empty state", ErrJoinRejected, id)
-		}
-		if string(s.ID) == id && string(s.Address) == raftAddr {
-			c.SetPeerAddr(id, appAddr)
-			return nil
-		}
-	}
-
-	// Only one process can listen on a Raft address. When a replacement node
-	// reuses a dead server's Raft address, evict the dead entry first while
-	// never evicting the leader itself, a live server, or any server while the
-	// leader is still within its leadership grace window.
 	evictedVoter := false
-	for _, s := range cfg.Servers {
-		if string(s.Address) != raftAddr || string(s.ID) == id {
-			continue
+	err := func() error {
+		if err := c.acquireVoterOp(ctx); err != nil {
+			return err
 		}
-		oldID := string(s.ID)
-		if oldID == c.cfg.ID {
-			return fmt.Errorf("%w: raft address %q is in use by active leader %q", ErrJoinRejected, raftAddr, oldID)
-		}
-		nowMono := c.clock.MonoNow()
-		c.leaderMu.Lock()
-		stillLeader := c.isLeaderForTermLocked(term)
-		graceUntil, leaseLeader := c.leases.GraceState()
-		grantedUntil, hasGranted := c.leases.GrantedUntil(oldID)
-		c.leaderMu.Unlock()
-		if !stillLeader || !leaseLeader {
-			return cluster.ErrNotLeader
-		}
-		c.mu.Lock()
-		oldRow, hasOldRow := c.table.Nodes[oldID]
-		c.mu.Unlock()
-		oldRemoved := hasOldRow && oldRow.Removed
-		if !oldRemoved {
-			if nowMono < graceUntil {
-				return fmt.Errorf("%w: raft address %q is in use by %q during leader grace window", ErrJoinRejected, raftAddr, oldID)
-			}
-			if hasGranted && nowMono < grantedUntil {
-				return fmt.Errorf("%w: raft address %q is in use by live node %q", ErrJoinRejected, raftAddr, oldID)
-			}
+		defer c.releaseVoterOp()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if !c.isLeaderForTerm(term) {
 			return cluster.ErrNotLeader
 		}
-		rmErr := c.waitIndexFuture(ctx, c.raft.RemoveServer(s.ID, 0, c.applyTimeout))
-		c.metrics.events.Inc(evMembership, "remove_address_reuse", resultOf(rmErr))
-		if rmErr != nil {
-			return rmErr
-		}
-		if c.progress != nil {
-			c.progress.resetPeer(s.ID)
-		}
-		c.pruneRemovedAddrs()
-		if s.Suffrage == raft.Voter {
-			evictedVoter = true
-			slog.Warn("raftcoord: evicted dead voter on raft address reuse; auto-voter-replacer will restore quorum once a healthy non-voter catches up",
-				"node_id", c.cfg.ID,
-				"evicted_voter", oldID,
-				"joining_node", id,
-				"raft_addr", raftAddr,
-			)
-		}
-	}
 
-	if !c.isLeaderForTerm(term) {
-		return cluster.ErrNotLeader
-	}
-	if err := c.AddNonvoterWithAddr(ctx, id, raftAddr, appAddr); err != nil {
+		c.mu.Lock()
+		if row, ok := c.table.Nodes[id]; ok && row.Removed {
+			c.mu.Unlock()
+			return fmt.Errorf("%w: node %q was removed from the cluster", ErrJoinRejected, id)
+		}
+		c.mu.Unlock()
+
+		cfg, err := c.Configuration()
+		if err != nil {
+			return mapRaftErr(err)
+		}
+		voterCount := 0
+		for _, s := range cfg.Servers {
+			if s.Suffrage == raft.Voter {
+				voterCount++
+			}
+			// A voter restarting with an empty store has lost its persisted vote
+			// record and must rejoin under a new ID rather than reusing the old
+			// voter ID.
+			if string(s.ID) == id && s.Suffrage == raft.Voter {
+				return fmt.Errorf("%w: node %q is already a voter and cannot rejoin with empty state", ErrJoinRejected, id)
+			}
+			if string(s.ID) == id && string(s.Address) == raftAddr {
+				c.SetPeerAddr(id, appAddr)
+				return nil
+			}
+		}
+
+		// Only one process can listen on a Raft address. When a replacement node
+		// reuses a dead server's Raft address, evict the dead entry first while
+		// never evicting the leader itself, a live server, any server while the
+		// leader is still within its leadership grace window, or any voter when
+		// quorum is already degraded (<= 2 voters).
+		var addPrevIndex uint64
+		for _, s := range cfg.Servers {
+			if string(s.Address) != raftAddr || string(s.ID) == id {
+				continue
+			}
+			oldID := string(s.ID)
+			if oldID == c.cfg.ID {
+				return fmt.Errorf("%w: raft address %q is in use by active leader %q", ErrJoinRejected, raftAddr, oldID)
+			}
+			nowMono := c.clock.MonoNow()
+			c.leaderMu.Lock()
+			stillLeader := c.isLeaderForTermLocked(term)
+			graceUntil, leaseLeader := c.leases.GraceState()
+			grantedUntil, hasGranted := c.leases.GrantedUntil(oldID)
+			c.leaderMu.Unlock()
+			if !stillLeader || !leaseLeader {
+				return cluster.ErrNotLeader
+			}
+			c.mu.Lock()
+			oldRow, hasOldRow := c.table.Nodes[oldID]
+			c.mu.Unlock()
+			oldRemoved := hasOldRow && oldRow.Removed
+			if !oldRemoved {
+				if nowMono < graceUntil {
+					return fmt.Errorf("%w: raft address %q is in use by %q during leader grace window", ErrJoinRejected, raftAddr, oldID)
+				}
+				if hasGranted && nowMono < grantedUntil {
+					return fmt.Errorf("%w: raft address %q is in use by live node %q", ErrJoinRejected, raftAddr, oldID)
+				}
+			}
+			if s.Suffrage == raft.Voter && voterCount <= 2 {
+				return fmt.Errorf("%w: refusing to evict voter %q while quorum is degraded (%d voters)", ErrJoinRejected, s.ID, voterCount)
+			}
+			// Pin a fresh non-zero configuration index and re-verify membership
+			// so RemoveServer executes as an atomic prevIndex CAS against the
+			// exact configuration we validated.
+			cfgIdx, cfgNow, err := c.pinConfigIndexLocked(ctx, term)
+			if err != nil {
+				return err
+			}
+			curVoters := 0
+			stillPresent := false
+			targetIsVoter := false
+			for _, srv := range cfgNow.Servers {
+				if srv.Suffrage == raft.Voter {
+					curVoters++
+				}
+				if string(srv.ID) == id && srv.Suffrage == raft.Voter {
+					return fmt.Errorf("%w: node %q is already a voter and cannot rejoin with empty state", ErrJoinRejected, id)
+				}
+				if srv.ID == s.ID && string(srv.Address) == raftAddr {
+					stillPresent = true
+					targetIsVoter = srv.Suffrage == raft.Voter
+				}
+			}
+			if !stillPresent {
+				addPrevIndex = cfgIdx
+				continue
+			}
+			if targetIsVoter && curVoters <= 2 {
+				return fmt.Errorf("%w: refusing to evict voter %q while quorum is degraded (%d voters)", ErrJoinRejected, s.ID, curVoters)
+			}
+			if !c.isLeaderForTerm(term) {
+				return cluster.ErrNotLeader
+			}
+			rmFuture := c.raft.RemoveServer(s.ID, cfgIdx, c.applyTimeout)
+			rmErr := c.waitIndexFuture(ctx, rmFuture)
+			c.metrics.events.Inc(evMembership, "remove_address_reuse", resultOf(rmErr))
+			if rmErr != nil {
+				return rmErr
+			}
+			addPrevIndex = rmFuture.Index()
+			if c.progress != nil {
+				c.progress.resetPeer(s.ID)
+			}
+			c.pruneRemovedAddrs()
+			if targetIsVoter {
+				voterCount = curVoters - 1
+				evictedVoter = true
+				slog.Warn("raftcoord: evicted dead voter on raft address reuse; auto-voter-replacer will restore quorum once a healthy non-voter catches up",
+					"node_id", c.cfg.ID,
+					"evicted_voter", oldID,
+					"joining_node", id,
+					"raft_addr", raftAddr,
+				)
+			}
+		}
+
+		if !c.isLeaderForTerm(term) {
+			return cluster.ErrNotLeader
+		}
+		_, err = c.addNonvoterWithAddrIndexLocked(ctx, id, raftAddr, appAddr, addPrevIndex)
+		return err
+	}()
+	if err != nil {
 		return err
 	}
 	if evictedVoter {
@@ -430,7 +487,7 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 		timeout = min(defaultDiscoveryTimeout, c.applyTimeout)
 	}
 	askCtx, cancelAsk := context.WithTimeout(c.ctx, timeout)
-	replies := c.askSeeds(askCtx)
+	replies, probeErrors := c.askSeeds(askCtx)
 	cancelAsk()
 
 	c.mu.Lock()
@@ -480,6 +537,17 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 		return "waiting", nil
 	}
 
+	// Fail closed on partial seed visibility: if any configured seed failed to
+	// resolve or any resolved peer timed out/errored, an existing cluster could
+	// be running on the unreachable seed(s). Never bootstrap under partial
+	// visibility and clear c.fresh so peers do not mistake us for agreeing.
+	if probeErrors > 0 {
+		c.mu.Lock()
+		c.fresh = nil
+		c.mu.Unlock()
+		return "waiting", fmt.Errorf("partial seed visibility (%d seed error(s)); refusing to bootstrap", probeErrors)
+	}
+
 	byID := map[string]DiscoverReply{}
 	for _, r := range replies {
 		if !r.InCluster && r.ID != "" {
@@ -525,7 +593,7 @@ func (c *RaftCoordinator) discoverOnce() (string, error) {
 	return "bootstrapped", nil
 }
 
-func (c *RaftCoordinator) askSeeds(ctx context.Context) map[string]DiscoverReply {
+func (c *RaftCoordinator) askSeeds(ctx context.Context) (map[string]DiscoverReply, int) {
 	resolve := c.cfg.Resolve
 	if resolve == nil {
 		resolver := c.cfg.DNSResolver
@@ -533,10 +601,14 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) map[string]DiscoverReply
 			return ResolveSeed(rctx, resolver, seed)
 		}
 	}
-	var addrs []string
+	var (
+		addrs       []string
+		probeErrors atomic.Int64
+	)
 	for _, seed := range c.cfg.Join {
 		found, err := resolve(ctx, seed)
 		if err != nil {
+			probeErrors.Add(1)
 			continue
 		}
 		for _, addr := range found {
@@ -552,12 +624,13 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) map[string]DiscoverReply
 		sem     = make(chan struct{}, maxAskSeedsConcurrency)
 		replies = make(map[string]DiscoverReply, len(addrs))
 	)
-	for _, addr := range addrs {
+	for i, addr := range addrs {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			probeErrors.Add(int64(len(addrs) - i))
 			wg.Wait()
-			return replies
+			return replies, int(probeErrors.Load())
 		}
 		wg.Add(1)
 		go func(target string) {
@@ -565,6 +638,7 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) map[string]DiscoverReply
 			defer func() { <-sem }()
 			reply, err := c.discoveryClient.Discover(ctx, target)
 			if err != nil {
+				probeErrors.Add(1)
 				return
 			}
 			mu.Lock()
@@ -573,5 +647,5 @@ func (c *RaftCoordinator) askSeeds(ctx context.Context) map[string]DiscoverReply
 		}(addr)
 	}
 	wg.Wait()
-	return replies
+	return replies, int(probeErrors.Load())
 }

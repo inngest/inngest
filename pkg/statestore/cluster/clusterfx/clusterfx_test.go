@@ -281,7 +281,26 @@ func TestConfigValidate(t *testing.T) {
 		require.ErrorContains(t, kvOnly.Validate(), "BootstrapExpect")
 
 		kvOnly.BootstrapExpect = 3
+		kvOnly.Join = []string{"127.0.0.1:9001"}
 		require.NoError(t, kvOnly.Validate())
+	})
+
+	t.Run("rejects multi-node BootstrapExpect without Peers or Join", func(t *testing.T) {
+		cfg := validBase()
+		cfg.BootstrapExpect = 3
+		cfg.Peers = nil
+		cfg.Join = nil
+		cfg.NoBootstrap = false
+		require.ErrorContains(t, cfg.Validate(), "requires Peers or Join")
+
+		// Adding Join, Peers, or NoBootstrap satisfies the check.
+		withJoin := cfg
+		withJoin.Join = []string{"127.0.0.1:9001"}
+		require.NoError(t, withJoin.Validate())
+
+		withNoBootstrap := cfg
+		withNoBootstrap.NoBootstrap = true
+		require.NoError(t, withNoBootstrap.Validate())
 	})
 
 	t.Run("validates KVMemTableBytes range", func(t *testing.T) {
@@ -983,6 +1002,10 @@ func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
 	require.Equal(t, http.StatusOK, rCode)
 	require.Equal(t, statusReady, rSt.Status)
 	require.Equal(t, 9, rSt.TotalShards)
+
+	joinerRow, ok := joiner.Coordinator().Table().Node("disc-4")
+	require.True(t, ok)
+	require.False(t, joinerRow.Voter, "join-only node without static Peers must not register Voter=true")
 }
 
 func TestInitHasNodesForCounts(t *testing.T) {

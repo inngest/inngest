@@ -316,6 +316,9 @@ func (c Config) Validate() error {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
 		}
 	}
+	if c.RaftAddr != "" && !c.NoBootstrap && c.BootstrapExpect > 1 && len(c.Peers) == 0 && len(c.Join) == 0 {
+		return fmt.Errorf("clusterfx: BootstrapExpect (%d) > 1 requires Peers or Join (or NoBootstrap) to avoid split-brain single-node bootstrap", c.BootstrapExpect)
+	}
 	if c.ShardKinds.Accepts(cluster.ShardKindRun) {
 		effectiveBudget := c.RunIndexBudgetBytes
 		if effectiveBudget == 0 {
@@ -825,10 +828,16 @@ func (s *Store) startLocked(ctx context.Context) error {
 	isVoter := false
 	if cfg.RaftAddr != "" {
 		peers := s.buildRaftPeers(advertiseAddr)
-		for _, p := range peers {
-			if p.ID == cfg.NodeID && p.Voter {
-				isVoter = true
-				break
+		// When joining via dynamic seed discovery without static Peers, this
+		// node does not know at startup whether it will be an initial voter or
+		// a non-voting learner (Raft reconciliation updates Table.Nodes[].Voter
+		// once elected/promoted).
+		if len(cfg.Peers) > 0 || len(cfg.Join) == 0 {
+			for _, p := range peers {
+				if p.ID == cfg.NodeID && p.Voter {
+					isVoter = true
+					break
+				}
 			}
 		}
 		var raftBootstrapExpect int

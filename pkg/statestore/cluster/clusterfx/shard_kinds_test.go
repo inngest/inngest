@@ -50,11 +50,13 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 
 	cfg.KVCacheBytes = 0
 	cfg.BootstrapExpect = 3
+	cfg.Join = []string{"127.0.0.1:9001"}
 	cfg.ReplicationFactor = 2
 	// ceil(24*2/3) = 16 replicas/node -> 16*40 MiB + 256 MiB = 896 MiB <= 1 GiB.
 	require.NoError(t, cfg.Validate())
 
 	cfg.BootstrapExpect = 0
+	cfg.Join = nil
 	cfg.ReplicationFactor = 1
 	cfg.KVUseMemEngine = true
 	require.NoError(t, cfg.Validate())

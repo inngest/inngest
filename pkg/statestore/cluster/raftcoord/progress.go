@@ -28,6 +28,23 @@ func (t *progressTracker) resetPeer(id raft.ServerID) {
 	t.mu.Unlock()
 }
 
+func (t *progressTracker) clearMatched() {
+	t.mu.Lock()
+	clear(t.matched)
+	t.broadcastLocked()
+	t.mu.Unlock()
+}
+
+func (t *progressTracker) matchedIndex(id raft.ServerID) uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	m := t.matched[id]
+	t.mu.Unlock()
+	return m
+}
+
 func (t *progressTracker) prunePeers(keep map[raft.ServerID]struct{}) {
 	t.mu.Lock()
 	for id := range t.matched {
@@ -61,12 +78,6 @@ func (t *progressTracker) recordAppend(id raft.ServerID, args *raft.AppendEntrie
 		idx = args.PrevLogEntry
 	}
 	t.recordIndex(id, idx)
-}
-
-func (t *progressTracker) notify() {
-	t.mu.Lock()
-	t.broadcastLocked()
-	t.mu.Unlock()
 }
 
 func (t *progressTracker) broadcastLocked() {

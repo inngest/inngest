@@ -46,6 +46,8 @@ type autoVoterReplaceState struct {
 
 	trackedLeaderTerm uint64
 	voterDeadSince    map[string]time.Duration
+	candCooldown      time.Duration
+	candCooldownUntil map[string]time.Duration
 	lastReplaceMono   time.Duration
 	hasReplaced       bool
 
@@ -64,6 +66,7 @@ type nonvoterCandidate struct {
 	az            string
 	missingAZ     bool
 	matchesDeadAZ bool
+	matched       uint64
 }
 
 func (c *RaftCoordinator) initAutoVoterReplace() {
@@ -84,21 +87,35 @@ func (c *RaftCoordinator) initAutoVoterReplace() {
 	if settleAfter < checkInterval {
 		settleAfter = min(checkInterval, maxVoterReplaceSettleCooldown)
 	}
+	candCooldown := min(replaceAfter, defaultVoterReplaceTimeout)
+	if minCooldown := 3 * checkInterval; candCooldown < minCooldown {
+		candCooldown = min(minCooldown, defaultVoterReplaceTimeout)
+	}
 
 	c.autoReplace = autoVoterReplaceState{
-		enabled:        enabled,
-		replaceAfter:   replaceAfter,
-		checkInterval:  checkInterval,
-		deadAfter:      deadAfter,
-		settleAfter:    settleAfter,
-		voterDeadSince: map[string]time.Duration{},
+		enabled:           enabled,
+		replaceAfter:      replaceAfter,
+		checkInterval:     checkInterval,
+		deadAfter:         deadAfter,
+		settleAfter:       settleAfter,
+		candCooldown:      candCooldown,
+		voterDeadSince:    map[string]time.Duration{},
+		candCooldownUntil: map[string]time.Duration{},
 	}
+}
+
+func (c *RaftCoordinator) voterReplaceTimeout() time.Duration {
+	if c.cfg.ApplyTimeout > 0 {
+		return c.cfg.ApplyTimeout
+	}
+	return defaultVoterReplaceTimeout
 }
 
 func (c *RaftCoordinator) resetAutoVoterReplaceTracking() {
 	c.autoReplaceMu.Lock()
 	c.autoReplace.trackedLeaderTerm = 0
 	clear(c.autoReplace.voterDeadSince)
+	clear(c.autoReplace.candCooldownUntil)
 	c.autoReplace.hasReplaced = false
 	c.autoReplace.lastReplaceMono = 0
 	c.autoReplaceMu.Unlock()
@@ -205,11 +222,12 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 		return
 	}
 	if c.autoReplace.trackedLeaderTerm != term {
-		// Always reset dead-voter timers on a new leadership term so a newly
-		// elected leader waits a full VoterReplaceAfter window before replacing
-		// any voter.
+		// Always reset dead-voter timers and candidate cooldowns on a new
+		// leadership term so a newly elected leader waits a full
+		// VoterReplaceAfter window before replacing any voter.
 		c.autoReplace.trackedLeaderTerm = term
 		clear(c.autoReplace.voterDeadSince)
+		clear(c.autoReplace.candCooldownUntil)
 		c.autoReplace.hasReplaced = false
 		c.autoReplace.lastReplaceMono = 0
 	}
@@ -243,6 +261,30 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 	tbl := c.Table()
 	reports := snap.Reports
 
+	// Idempotently reconcile Table.Nodes[id].Voter for any active Raft voter
+	// whose routing table row still reports Voter=false (for example after a
+	// transient Propose failure during promotion or pre-registration promotion).
+	if tbl != nil && tbl.Version > 0 {
+		reconciled := false
+		for _, v := range voters {
+			id := string(v.ID)
+			row, ok := tbl.Nodes[id]
+			if !ok || row.Removed || row.Voter || row.BootID == "" {
+				continue
+			}
+			if !c.isLeaderForTerm(term) {
+				return
+			}
+			syncCtx, cancel := context.WithTimeout(c.ctx, defaultApplyTimeout)
+			c.syncPromotedVoterMetadata(syncCtx, term, id)
+			cancel()
+			reconciled = true
+		}
+		if reconciled {
+			tbl = c.Table()
+		}
+	}
+
 	// Prune Raft non-voters that were explicitly removed from the cluster
 	// routing table (e.g., via scale-down `clusterctl remove`) so the leader
 	// stops replicating Raft RPCs to terminated non-voter IPs forever.
@@ -260,11 +302,12 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 		if inCooldown {
 			return
 		}
-		cand, ok := c.selectReplacementNonvoter("", voters, nonvoters, tbl, reports, nowMono, deadAfter)
+		cands := c.selectReplacementNonvoters("", voters, nonvoters, tbl, reports, nowMono, deadAfter)
+		cand, ok := c.pickReplacementCandidate(cands, nowMono)
 		if !ok {
 			return
 		}
-		c.executeAutoPromoteDegradedQuorum(term, cand)
+		c.executeAutoPromoteDegradedQuorum(term, cand, cands)
 		return
 	}
 
@@ -347,7 +390,8 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 	})
 
 	dead := eligible[0]
-	cand, ok := c.selectReplacementNonvoter(dead.id, voters, nonvoters, tbl, reports, nowMono, deadAfter)
+	cands := c.selectReplacementNonvoters(dead.id, voters, nonvoters, tbl, reports, nowMono, deadAfter)
+	cand, ok := c.pickReplacementCandidate(cands, nowMono)
 	if !ok {
 		noCandErr := fmt.Errorf("no healthy non-voter available to replace dead voter %q", dead.id)
 		if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(nowMono, c.clock.Now(), noCandErr); shouldLog {
@@ -363,16 +407,50 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 		return
 	}
 
-	c.executeAutoReplaceVoter(term, dead.id, dead.deadFor, nodeAZ(dead.id, tbl), cand)
+	c.executeAutoReplaceVoter(term, dead.id, dead.deadFor, nodeAZ(dead.id, tbl), cand, cands)
 }
 
 func (c *RaftCoordinator) pruneRemovedNonvoters(term uint64, nonvoters []raft.Server, tbl *cluster.Table) bool {
 	if tbl == nil || len(nonvoters) == 0 {
 		return false
 	}
-	pruned := false
+	hasRemoved := false
 	for _, nv := range nonvoters {
 		id := string(nv.ID)
+		if id == c.cfg.ID {
+			continue
+		}
+		if row, ok := tbl.Nodes[id]; ok && row.Removed {
+			hasRemoved = true
+			break
+		}
+	}
+	if !hasRemoved {
+		return false
+	}
+
+	if err := c.acquireVoterOp(c.ctx); err != nil {
+		return false
+	}
+	defer c.releaseVoterOp()
+	if c.ctx.Err() != nil || !c.isLeaderForTerm(term) {
+		return false
+	}
+	cfg, err := c.Configuration()
+	if err != nil {
+		return false
+	}
+	tbl = c.Table()
+	if tbl == nil {
+		return false
+	}
+
+	pruned := false
+	for _, srv := range cfg.Servers {
+		if srv.Suffrage != raft.Nonvoter {
+			continue
+		}
+		id := string(srv.ID)
 		if id == c.cfg.ID {
 			continue
 		}
@@ -383,8 +461,8 @@ func (c *RaftCoordinator) pruneRemovedNonvoters(term uint64, nonvoters []raft.Se
 		if !c.isLeaderForTerm(term) {
 			return pruned
 		}
-		rmCtx, cancel := context.WithTimeout(c.ctx, defaultVoterReplaceTimeout)
-		err := c.RemoveServer(rmCtx, id)
+		rmCtx, cancel := context.WithTimeout(c.ctx, c.voterReplaceTimeout())
+		_, err := c.removeServerLocked(rmCtx, id, 0)
 		cancel()
 		if err != nil {
 			if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(c.clock.MonoNow(), c.clock.Now(), err); shouldLog {
@@ -407,7 +485,7 @@ func (c *RaftCoordinator) pruneRemovedNonvoters(term uint64, nonvoters []raft.Se
 	return pruned
 }
 
-func (c *RaftCoordinator) executeAutoReplaceVoter(term uint64, deadID string, deadFor time.Duration, deadAZ string, cand nonvoterCandidate) {
+func (c *RaftCoordinator) executeAutoReplaceVoter(term uint64, deadID string, deadFor time.Duration, deadAZ string, cand nonvoterCandidate, cands []nonvoterCandidate) {
 	if !c.isLeaderForTerm(term) {
 		return
 	}
@@ -421,17 +499,21 @@ func (c *RaftCoordinator) executeAutoReplaceVoter(term uint64, deadID string, de
 		"dead_for", deadFor.String(),
 	)
 
-	replaceCtx, cancel := context.WithTimeout(c.ctx, defaultVoterReplaceTimeout)
+	replaceCtx, cancel := context.WithTimeout(c.ctx, c.voterReplaceTimeout())
 	defer cancel()
 
 	err := c.ReplaceVoter(replaceCtx, deadID, cand.id, cand.raftAddr, cand.appAddr)
 	if err != nil {
 		c.recordAutoReplaceFailure(err, "replace_voter", deadID, cand.id)
+		if c.isLeaderForTerm(term) && c.hasUncooledCandidate(cands, c.clock.MonoNow()) {
+			c.triggerAutoVoterReplace()
+		}
 		return
 	}
 
 	c.autoReplaceMu.Lock()
 	delete(c.autoReplace.voterDeadSince, deadID)
+	delete(c.autoReplace.candCooldownUntil, cand.id)
 	c.autoReplace.autoReplacementsOK++
 	c.autoReplace.lastVoterReplaceAt = c.clock.NowMS()
 	c.autoReplace.lastVoterReplaceErr = ""
@@ -450,7 +532,7 @@ func (c *RaftCoordinator) executeAutoReplaceVoter(term uint64, deadID string, de
 	)
 }
 
-func (c *RaftCoordinator) executeAutoPromoteDegradedQuorum(term uint64, cand nonvoterCandidate) {
+func (c *RaftCoordinator) executeAutoPromoteDegradedQuorum(term uint64, cand nonvoterCandidate, cands []nonvoterCandidate) {
 	if !c.isLeaderForTerm(term) {
 		return
 	}
@@ -461,16 +543,20 @@ func (c *RaftCoordinator) executeAutoPromoteDegradedQuorum(term uint64, cand non
 		"new_az", cand.az,
 	)
 
-	promoteCtx, cancel := context.WithTimeout(c.ctx, defaultVoterReplaceTimeout)
+	promoteCtx, cancel := context.WithTimeout(c.ctx, c.voterReplaceTimeout())
 	defer cancel()
 
 	err := c.promoteCaughtUpNonvoter(promoteCtx, term, cand)
 	if err != nil {
 		c.recordAutoReplaceFailure(err, "restore_quorum", "", cand.id)
+		if c.isLeaderForTerm(term) && c.hasUncooledCandidate(cands, c.clock.MonoNow()) {
+			c.triggerAutoVoterReplace()
+		}
 		return
 	}
 
 	c.autoReplaceMu.Lock()
+	delete(c.autoReplace.candCooldownUntil, cand.id)
 	c.autoReplace.autoReplacementsOK++
 	c.autoReplace.lastVoterReplaceAt = c.clock.NowMS()
 	c.autoReplace.lastVoterReplaceErr = ""
@@ -487,27 +573,76 @@ func (c *RaftCoordinator) executeAutoPromoteDegradedQuorum(term uint64, cand non
 }
 
 func (c *RaftCoordinator) promoteCaughtUpNonvoter(ctx context.Context, term uint64, cand nonvoterCandidate) error {
-	if err := c.verifyLeader(ctx); err != nil {
+	if err := c.acquireVoterOp(ctx); err != nil {
 		return err
 	}
-	targetIndex := c.raft.CommitIndex()
-	if err := c.waitLearnerCaughtUp(ctx, cand.id, targetIndex); err != nil {
+	defer c.releaseVoterOp()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !c.isLeaderForTerm(term) {
 		return cluster.ErrNotLeader
 	}
-	voters, err := c.VoterCount()
+	cfg, err := c.Configuration()
+	if err != nil {
+		return mapRaftErr(err)
+	}
+	voters := 0
+	isNonvoter := false
+	for _, srv := range cfg.Servers {
+		if srv.Suffrage == raft.Voter {
+			voters++
+		}
+		if string(srv.ID) == cand.id && srv.Suffrage == raft.Nonvoter {
+			isNonvoter = true
+		}
+	}
+	if voters != 2 {
+		return fmt.Errorf("raftcoord: voter count changed to %d before promotion of %q", voters, cand.id)
+	}
+	if !isNonvoter {
+		return fmt.Errorf("raftcoord: candidate %q is no longer a nonvoter in configuration", cand.id)
+	}
+
+	// Reset prior replication progress and commit an idempotent AddNonvoter to
+	// obtain a fresh non-zero config index for prevIndex CAS and require fresh
+	// replication acknowledgement past cfgIdx before promotion.
+	if c.progress != nil {
+		c.progress.resetPeer(raft.ServerID(cand.id))
+	}
+	cfgIdx, err := c.addNonvoterWithAddrIndexLocked(ctx, cand.id, cand.raftAddr, cand.appAddr, 0)
+	if err != nil {
+		return err
+	}
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+	voters, err = c.VoterCount()
 	if err != nil {
 		return mapRaftErr(err)
 	}
 	if voters != 2 {
 		return fmt.Errorf("raftcoord: voter count changed to %d before promotion of %q", voters, cand.id)
 	}
-	if err := c.AddVoterWithAddr(ctx, cand.id, cand.raftAddr, cand.appAddr); err != nil {
+
+	targetIndex := max(cfgIdx, c.raft.CommitIndex())
+	if err := c.waitLearnerCaughtUp(ctx, term, cand.id, targetIndex); err != nil {
 		return err
 	}
-	c.syncPromotedVoterMetadata(ctx, cand.id)
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+	voters, err = c.VoterCount()
+	if err != nil {
+		return mapRaftErr(err)
+	}
+	if voters != 2 {
+		return fmt.Errorf("raftcoord: voter count changed to %d before promotion of %q", voters, cand.id)
+	}
+	if _, err := c.addVoterLocked(ctx, cand.id, cand.raftAddr, cand.appAddr, cfgIdx); err != nil {
+		return err
+	}
+	c.syncPromotedVoterMetadata(ctx, term, cand.id)
 	return nil
 }
 
@@ -515,12 +650,19 @@ func (c *RaftCoordinator) recordAutoReplaceFailure(err error, action, oldID, new
 	if errors.Is(err, context.Canceled) && c.ctx.Err() != nil {
 		return
 	}
+	nowMono := c.clock.MonoNow()
 	c.autoReplaceMu.Lock()
 	c.autoReplace.autoReplacementsErr++
 	c.autoReplace.lastVoterReplaceErr = err.Error()
+	if newID != "" && !errors.Is(err, cluster.ErrNotLeader) && c.autoReplace.candCooldown > 0 {
+		if c.autoReplace.candCooldownUntil == nil {
+			c.autoReplace.candCooldownUntil = map[string]time.Duration{}
+		}
+		c.autoReplace.candCooldownUntil[newID] = nowMono + c.autoReplace.candCooldown
+	}
 	c.autoReplaceMu.Unlock()
 
-	if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(c.clock.MonoNow(), c.clock.Now(), err); shouldLog {
+	if shouldLog, consecutive, suppressed := c.autoReplace.warnLimiter.Fail(nowMono, c.clock.Now(), err); shouldLog {
 		slog.Warn("raftcoord: automatic voter replacement failed",
 			"node_id", c.cfg.ID,
 			"action", action,
@@ -533,7 +675,51 @@ func (c *RaftCoordinator) recordAutoReplaceFailure(err error, action, oldID, new
 	}
 }
 
-func (c *RaftCoordinator) selectReplacementNonvoter(
+func (c *RaftCoordinator) pickReplacementCandidate(candidates []nonvoterCandidate, nowMono time.Duration) (nonvoterCandidate, bool) {
+	if len(candidates) == 0 {
+		return nonvoterCandidate{}, false
+	}
+	c.autoReplaceMu.Lock()
+	defer c.autoReplaceMu.Unlock()
+
+	for id, until := range c.autoReplace.candCooldownUntil {
+		if nowMono >= until {
+			delete(c.autoReplace.candCooldownUntil, id)
+		}
+	}
+	for _, cand := range candidates {
+		if until, cooled := c.autoReplace.candCooldownUntil[cand.id]; !cooled || nowMono >= until {
+			return cand, true
+		}
+	}
+	// All candidates are currently in cooldown; fall back to the candidate whose
+	// cooldown expires earliest (tie-breaking by ranked order).
+	bestIdx := 0
+	bestUntil := c.autoReplace.candCooldownUntil[candidates[0].id]
+	for i := 1; i < len(candidates); i++ {
+		if u := c.autoReplace.candCooldownUntil[candidates[i].id]; u < bestUntil {
+			bestUntil = u
+			bestIdx = i
+		}
+	}
+	return candidates[bestIdx], true
+}
+
+func (c *RaftCoordinator) hasUncooledCandidate(candidates []nonvoterCandidate, nowMono time.Duration) bool {
+	if len(candidates) == 0 {
+		return false
+	}
+	c.autoReplaceMu.Lock()
+	defer c.autoReplaceMu.Unlock()
+	for _, cand := range candidates {
+		if until, cooled := c.autoReplace.candCooldownUntil[cand.id]; !cooled || nowMono >= until {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *RaftCoordinator) selectReplacementNonvoters(
 	deadVoterID string,
 	voters []raft.Server,
 	nonvoters []raft.Server,
@@ -541,9 +727,9 @@ func (c *RaftCoordinator) selectReplacementNonvoter(
 	reports map[string]cluster.NodeReportState,
 	nowMono time.Duration,
 	deadAfter time.Duration,
-) (nonvoterCandidate, bool) {
+) []nonvoterCandidate {
 	if len(nonvoters) == 0 {
-		return nonvoterCandidate{}, false
+		return nil
 	}
 
 	remainingVoterAZs := make(map[string]bool, len(voters))
@@ -589,10 +775,11 @@ func (c *RaftCoordinator) selectReplacementNonvoter(
 			az:            az,
 			missingAZ:     az != "" && !remainingVoterAZs[az],
 			matchesDeadAZ: deadAZ != "" && az == deadAZ,
+			matched:       c.progress.matchedIndex(s.ID),
 		})
 	}
 	if len(candidates) == 0 {
-		return nonvoterCandidate{}, false
+		return nil
 	}
 
 	slices.SortFunc(candidates, func(a, b nonvoterCandidate) int {
@@ -608,12 +795,24 @@ func (c *RaftCoordinator) selectReplacementNonvoter(
 			}
 			return 1
 		}
+		if (a.matched > 0) != (b.matched > 0) {
+			if a.matched > 0 {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(b.matched, a.matched); c != 0 {
+			return c
+		}
 		return cmp.Compare(a.id, b.id)
 	})
-	return candidates[0], true
+	return candidates
 }
 
-func (c *RaftCoordinator) syncPromotedVoterMetadata(ctx context.Context, nodeID string) {
+func (c *RaftCoordinator) syncPromotedVoterMetadata(ctx context.Context, term uint64, nodeID string) {
+	if !c.isLeaderForTerm(term) {
+		return
+	}
 	tbl := c.Table()
 	if tbl == nil || tbl.Version == 0 {
 		return
@@ -624,7 +823,7 @@ func (c *RaftCoordinator) syncPromotedVoterMetadata(ctx context.Context, nodeID 
 	}
 	updated := row
 	updated.Voter = true
-	if _, err := c.Propose(ctx, cluster.Command{
+	if _, err := c.ProposeForTerm(ctx, term, cluster.Command{
 		Type: cluster.CmdRegisterNode,
 		Node: updated,
 	}); err != nil {

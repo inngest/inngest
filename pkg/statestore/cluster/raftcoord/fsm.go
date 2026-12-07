@@ -31,6 +31,10 @@ func (f *fsm) Apply(l *raft.Log) any {
 	if kind == "" {
 		kind = "unknown"
 	}
+	if cmd.ExpectedRaftTerm != 0 && l.Term != cmd.ExpectedRaftTerm {
+		c.metrics.events.Inc(evCommands, kind, "rejected")
+		return applyResult{err: cluster.ErrNotLeader}
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
