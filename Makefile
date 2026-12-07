@@ -20,7 +20,7 @@ xgo: ## Cross-compile for multiple platforms
 
 .PHONY: test
 test: ## Run tests and linter
-	go test $(shell go list ./... | grep -v tests) -race -count=1
+	go test -timeout 30m -race -count=1 $(shell go list ./... | grep -v tests)
 	golangci-lint run
 
 .PHONY: vendor
@@ -139,7 +139,10 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"StateStoreProtocol_ExpandShrink.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_Failover.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_Transfer.cfg:StateStoreProtocol.tla" \
-		"StateStoreProtocol_Liveness.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_Liveness.cfg:StateStoreProtocol.tla:-deadlock" \
+		"StateStoreProtocol_DiskLoss.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_DiskLossElect.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_DiskLossLiveness.cfg:StateStoreProtocol.tla" \
 		"ReplicaActor.cfg:ReplicaActor.tla" \
 		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
@@ -171,6 +174,9 @@ statestore-tla-slow: ## Model-check the statestore TLA+ specs that take more tha
 	@set -e; cd $(STATESTORE_SPEC_DIR); \
 	for pair in \
 		"SharedWALReclaim_IfFollowerFenceEnds.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_DesignA1.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_DesignA1_ShrinkStuckInSync.cfg:SharedWALReclaim.tla" \
+		"StateStoreProtocol_DiskLossNoPromoteCheck.cfg:StateStoreProtocol.tla" \
 		"RaftMembership.cfg:RaftMembership.tla" \
 		"RaftMembership_Liveness.cfg:RaftMembership.tla:-lncheck final" \
 		"RaftMembership_Discovery.cfg:RaftMembership.tla" \

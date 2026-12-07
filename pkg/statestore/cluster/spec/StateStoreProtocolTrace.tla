@@ -68,7 +68,8 @@ Tick ==
                    envIdx>>
 DeliverTable(n) == P!DeliverTable(n) /\ Free
 \* a report that only updates reportedLSN (never read) or updates reportedTerm/
-\* reportedBoot when no ElectPrimary remains changes no observable state.
+\* reportedBoot when no ElectPrimary or PrepareTransfer remains changes no
+\* observable state.
 SendReport(n) ==
     /\ P!SendReport(n)
     /\ \/ <<nodeTerm', nodePrimary', appliedInSync', appliedExpanding',
@@ -79,7 +80,7 @@ SendReport(n) ==
               serving, promoting, plannedTransfer, transferTarget,
               abortConfirmed, localLeaseExpiry, openNotBefore,
               acked, expandBoot, replCommit, ackBoot, transferTargetBoot>>
-       \/ /\ HasLater("ElectPrimary")
+       \/ /\ HasLater("ElectPrimary") \/ HasLater("PrepareTransfer")
           /\ (reportedTerm'[n] # reportedTerm[n] \/ reportedBoot'[n] # reportedBoot[n])
     /\ Free
 ClientWrite(p) == P!ClientWrite(p) /\ Free
