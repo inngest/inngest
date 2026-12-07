@@ -511,11 +511,16 @@ func TestIdemPebbleQuarantineAndInstallMarker(t *testing.T) {
 	defer func() { _ = s3.Close() }()
 	require.True(t, s3.NeedsCatchup())
 
-	// Lookup after unfencing sees empty store (old K is quarantined).
+	// Unfence must refuse to clear fenced while NeedsCatchup is latched, and
+	// the quarantined key K must not exist in Pebble or the overlay.
 	s3.Unfence(0)
-	_, st, err := s3.LookupContext(ctx, "acct", "K")
+	require.True(t, s3.IsFenced())
+	_, _, err = s3.LookupContext(ctx, "acct", "K")
+	require.ErrorIs(t, err, engine.ErrFenced)
+	_, found, err := s3.pebble.get(idemMapKey{accountID: "acct", key: "K"})
 	require.NoError(t, err)
-	require.Equal(t, IdemClaimNotFound, st)
+	require.False(t, found)
+	require.Zero(t, s3.overlayCount.Load())
 }
 
 func transferIdemFileSnapshot(

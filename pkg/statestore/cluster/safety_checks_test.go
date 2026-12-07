@@ -217,7 +217,7 @@ func TestTransferSkipsNeedsCatchupTargetWithFourInSync(t *testing.T) {
 	slices.Sort(followers)
 	stale, healthy, slower := followers[0], followers[1], followers[2]
 	latency := map[string]uint64{
-		sr.Primary: 20_000,
+		sr.Primary: cluster.DefaultSlowPrimaryThresholdUS + 10_000,
 		stale:      100,
 		healthy:    500,
 		slower:     900,

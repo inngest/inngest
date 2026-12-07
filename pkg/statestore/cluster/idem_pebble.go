@@ -1545,7 +1545,14 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 	if len(p.sweepCursor) > 0 && bytes.Compare(p.sweepCursor, upperBound) < 0 {
 		seekKey = p.sweepCursor
 	}
-	startWall := time.Now()
+	clk := p.clock
+	if clk == nil {
+		clk = s.clock
+	}
+	if clk == nil {
+		clk = sys.NewRealClock()
+	}
+	startMono := clk.MonoNow()
 	scanned := 0
 	removed := 0
 
@@ -1553,7 +1560,7 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 		if err := ctx.Err(); err != nil {
 			return removed, contextCauseOrErr(ctx)
 		}
-		if scanned > 0 && time.Since(startWall) >= maxDur {
+		if scanned > 0 && clk.MonoNow()-startMono >= maxDur {
 			return removed, nil
 		}
 		if s.closed.Load() || s.fenced.Load() || p.installing.Load() {

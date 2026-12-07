@@ -275,15 +275,22 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		s.startPebbleOverlayFlusher()
 		return s, nil
 	}
-	if s.walCoord != nil {
-		s.walCoord.RegisterShard(s.shardID)
-	}
+	// Run RebuildFromWALAll BEFORE calling RegisterShard so rebuildFromWAL can
+	// observe whether this shard was forgotten in the shared WAL (e.g. after
+	// stuck-fenced escalation) and preserve install.inprogress / NeedsCatchup.
 	if s.wal != nil || s.snapFS != nil {
 		if err := s.RebuildFromWALAll(); err != nil {
-			if s.walCoord != nil {
-				s.walCoord.UnregisterShard(s.shardID)
-			}
 			return nil, err
+		}
+	}
+	if s.walCoord != nil {
+		if s.needsCatchup.Load() {
+			s.releaseWALForNeedsCatchup()
+			if !s.walForgotten.Load() {
+				s.walCoord.RegisterShard(s.shardID)
+			}
+		} else {
+			s.walCoord.RegisterShard(s.shardID)
 		}
 	}
 	return s, nil
@@ -734,7 +741,7 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 	cutoffMS := s.sweepCutoffMS()
 	trackCommit := s.commitTracking.Load()
 	safeLSN := s.committedLSN.Load()
-	deadline := time.Now().Add(defaultIdemSweepTimeBudget)
+	startMono := s.clock.MonoNow()
 	budget := defaultIdemSweepBatchLimit
 	removed := 0
 
@@ -746,7 +753,7 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 			s.sweepStripe.Store(uint32(idx))
 			return removed, contextCauseOrErr(ctx)
 		}
-		if budget <= 0 || (removed > 0 && time.Now().After(deadline)) {
+		if budget <= 0 || (removed > 0 && s.clock.MonoNow()-startMono >= defaultIdemSweepTimeBudget) {
 			s.sweepStripe.Store(uint32(idx))
 			completedAllStripes = false
 			break
@@ -808,7 +815,8 @@ func (s *IdemStore) SweepExpiredContext(ctx context.Context) (int, error) {
 	}
 
 	if s.pebble != nil && budget > 0 {
-		remaining := time.Until(deadline)
+		elapsed := s.clock.MonoNow() - startMono
+		remaining := defaultIdemSweepTimeBudget - elapsed
 		if remaining > 0 {
 			pebbleRemoved, err := s.sweepPebbleExpired(ctx, cutoffMS, budget, remaining)
 			removed += pebbleRemoved
@@ -1022,6 +1030,53 @@ func (s *IdemStore) ensureWALRegistered() {
 	if s.walCoord != nil && s.walForgotten.Swap(false) {
 		s.walCoord.RegisterShard(s.shardID)
 	}
+}
+
+// EscalateStuckFenced transitions a fenced IdemStore that is pinning the shared
+// WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for healthy
+// shards. It durably persists the install marker BEFORE latching needsCatchup
+// or calling ForgetShard so a crash always reopens in NeedsCatchup. It returns
+// (true, nil) only on the actual false -> true transition into NeedsCatchup.
+func (s *IdemStore) EscalateStuckFenced() (bool, error) {
+	if s.closed.Load() {
+		return false, engine.ErrEngineClosed
+	}
+	if !s.fenced.Load() || s.needsCatchup.Load() || (s.pebble != nil && s.pebble.installing.Load()) {
+		return false, nil
+	}
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.unfenceMu.Lock()
+	if s.closed.Load() {
+		s.unfenceMu.Unlock()
+		return false, engine.ErrEngineClosed
+	}
+	if !s.fenced.Load() || s.needsCatchup.Load() || (s.pebble != nil && s.pebble.installing.Load()) {
+		s.unfenceMu.Unlock()
+		return false, nil
+	}
+	var err error
+	switch {
+	case s.pebble != nil:
+		err = s.pebble.writeInstallMarker()
+	case s.snapFS != nil:
+		err = engine.WriteInstallMarker(s.snapFS)
+	default:
+		s.unfenceMu.Unlock()
+		return false, nil
+	}
+	if err != nil {
+		s.unfenceMu.Unlock()
+		return false, err
+	}
+	s.needsCatchup.Store(true)
+	s.unfenceMu.Unlock()
+	if s.walCoord != nil && s.walForgotten.CompareAndSwap(false, true) {
+		s.walCoord.ForgetShard(s.shardID)
+	}
+	return true, nil
 }
 
 // releaseWALForNeedsCatchup releases this shard's shared WAL retention floor
@@ -2356,8 +2411,11 @@ func (s *IdemStore) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 			// If a previous Restore crashed after AppendShardReset with a
 			// valid snapshot matching the WAL baseline (either promoted from
 			// idem.snap.tmp or already committed to idem.snap), finish the
-			// install cleanly by removing the marker.
-			if snapFound && snapLSN > 0 && (promotedTmp || s.snapMatchesWALResetLocked(snapTerm, snapLSN, snapHash)) {
+			// install cleanly by removing the marker — unless the shard was
+			// forgotten in the WAL (e.g. stuck-fenced escalation), in which
+			// case post-snapshot WAL records may already be reclaimed.
+			walForgotten := s.wal != nil && s.wal.IsShardForgotten(s.shardID)
+			if !walForgotten && snapFound && snapLSN > 0 && (promotedTmp || s.snapMatchesWALResetLocked(snapTerm, snapLSN, snapHash)) {
 				if err := engine.RemoveInstallMarker(s.snapFS); err != nil {
 					return err
 				}
@@ -2527,13 +2585,16 @@ func (s *IdemStore) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	return t, d, ph, nil
 }
 
-// Unfence sets the replication term and re-enables primary mutations.
+// Unfence sets the replication term and re-enables primary mutations. It
+// refuses to unfence while needsCatchup is latched so a shard whose shared WAL
+// floor was released can never serve as primary before full snapshot catchup.
 func (s *IdemStore) Unfence(term uint64) {
 	s.unfenceMu.Lock()
 	defer s.unfenceMu.Unlock()
-	if !s.needsCatchup.Load() {
-		s.ensureWALRegistered()
+	if s.needsCatchup.Load() {
+		return
 	}
+	s.ensureWALRegistered()
 	s.replicaOnly.Store(false)
 	s.term.Store(term)
 	s.fenced.Store(false)
@@ -2546,12 +2607,10 @@ func (s *IdemStore) Unfence(term uint64) {
 func (s *IdemStore) UnfenceFollower(term uint64) {
 	s.unfenceMu.Lock()
 	defer s.unfenceMu.Unlock()
-	if !s.fenced.Load() {
+	if !s.fenced.Load() || s.needsCatchup.Load() {
 		return
 	}
-	if !s.needsCatchup.Load() {
-		s.ensureWALRegistered()
-	}
+	s.ensureWALRegistered()
 	s.replicaOnly.Store(true)
 	s.term.Store(term)
 	s.fenced.Store(false)

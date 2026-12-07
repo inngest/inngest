@@ -1427,14 +1427,14 @@ func TestForceElectSucceedsWithBenignLSNGapNeedsCatchup(t *testing.T) {
 		return fol.eng.AppliedLSN() >= prim.eng.CommittedLSN()
 	})
 
-	// Deliver a synthetic ReplBatch with an LSN gap to latch benign needsCatchup
-	// without fatal applyDiverged.
+	// Deliver a synthetic ReplBatch with an LSN gap beyond the reorder window
+	// to latch benign needsCatchup without fatal applyDiverged.
 	_, durLSN, _, _ := fol.eng.WALState()
 	ack := fol.replica.Follower().HandleBatch(cluster.ReplBatchMsg{
 		ShardID: 1,
 		Epoch:   sr.Epoch,
 		Term:    sr.Term,
-		Records: []wal.Record{{ShardID: 1, Term: sr.Term, LSN: durLSN + 10}},
+		Records: []wal.Record{{ShardID: 1, Term: sr.Term, LSN: durLSN + 5000}},
 	})
 	require.False(t, ack.OK)
 	require.True(t, ack.NeedCatchup)

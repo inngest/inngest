@@ -1129,12 +1129,51 @@ func (r *Replica) Replicator() *Replicator {
 	return nil
 }
 
+// CatchupPacingActive reports whether per-shard catchup write pacing is
+// currently active on this primary replica.
+func (r *Replica) CatchupPacingActive() bool {
+	if rep := r.Replicator(); rep != nil {
+		return rep.IsCatchupPacingActive()
+	}
+	return false
+}
+
+// CatchupPacingWaitCount returns the cumulative number of per-shard catchup
+// write-pacing waits performed on this primary replica's active Replicator.
+func (r *Replica) CatchupPacingWaitCount() uint64 {
+	if rep := r.Replicator(); rep != nil {
+		return rep.CatchupPacingWaitCount()
+	}
+	return 0
+}
+
+// CatchupPacingStats returns a snapshot of this primary shard's catchup write
+// pacing telemetry.
+func (r *Replica) CatchupPacingStats() CatchupPacingStats {
+	if rep := r.Replicator(); rep != nil {
+		return rep.CatchupPacingStats()
+	}
+	return CatchupPacingStats{}
+}
+
 // Mode returns the replica's current lifecycle state.
 func (r *Replica) Mode() ReplicaMode {
 	if ps := r.primarySnap.Load(); ps != nil {
 		return ps.mode
 	}
 	return ModeInit
+}
+
+// IsPromoting reports whether the replica is currently executing primary
+// promotion (ModeInit with promoting == true).
+func (r *Replica) IsPromoting() bool {
+	if r == nil {
+		return false
+	}
+	if ps := r.primarySnap.Load(); ps != nil {
+		return ps.promoting
+	}
+	return false
 }
 
 // CurrentTerm returns the replica's last reconciled routing-table term.
@@ -1172,20 +1211,37 @@ func (r *Replica) HasPlannedTransfer(term uint64) bool {
 	return ps.plannedTransfer && (term == 0 || ps.term == term)
 }
 
-// NeedsCatchup reports whether either the backing engine or the follower
-// receiver requires catchup before participating in elections or replication.
-func (r *Replica) NeedsCatchup() bool {
+// storeNeedsCatchup reports whether the backing store itself requires full
+// snapshot catchup (distinct from the follower receiver's transient gap/catchup
+// latch held during an in-flight snapshot install).
+func (r *Replica) storeNeedsCatchup() bool {
 	if r.storeUnhealthy() != nil {
 		return true
 	}
 	if (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
 		return true
 	}
+	if esc, ok := r.store.(stuckFencedEscalatableStore); ok && esc.NeedsCatchup() {
+		return true
+	}
+	return false
+}
+
+// NeedsCatchup reports whether either the backing engine or the follower
+// receiver requires catchup before participating in elections or replication.
+func (r *Replica) NeedsCatchup() bool {
+	if r.storeNeedsCatchup() {
+		return true
+	}
 	return r.follower.NeedsCatchup()
 }
 
+// canClearEmptyDiskCatchupForPromotion reports whether a forced election with
+// data loss can clear the divergence latch of this replica.  a latch for any
+// other divergence stays, because the store can contain records that the WAL
+// does not.
 func (r *Replica) canClearEmptyDiskCatchupForPromotion(shard ShardRow) bool {
-	if r.walHalted() || shard.MinCommittedTerm != 0 {
+	if r.walHalted() || shard.MinCommittedTerm != 0 || !r.follower.EmptyDiskNeedsCatchup() {
 		return false
 	}
 	walTerm, walLSN, _ := r.durableWALState()
@@ -1888,7 +1944,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 		// elections until a full catchup.  a restart on the same disk keeps
 		// its WAL and does not set the latch.
 		if walTerm, walLSN, _ := r.durableWALState(); walTerm == 0 && walLSN == 0 && shard.MinCommittedTerm > 0 {
-			r.follower.SetNeedsCatchup(true)
+			r.follower.SetEmptyDiskNeedsCatchup()
 		}
 	}
 	if r.mode == ModeFollower && !r.NeedsCatchup() && r.store.IsFenced() && !r.taskRunning {
@@ -2203,6 +2259,16 @@ func (r *Replica) handlePromoteComplete(ev evPromoteComplete) {
 		}
 	}
 
+	if r.NeedsCatchup() {
+		r.promoting = false
+		r.promoteConfirmRetry = false
+		r.replicator = nil
+		r.publishSnapshots()
+		r.resolvePromoteWaiters(ErrNeedCatchup)
+		ev.replyCh <- ErrNeedCatchup
+		return
+	}
+
 	// the hooks go in after the op check, so a deposed promotion never leaves
 	// its replicator in the store.  they go in before the unfence, so no write
 	// can stage without the replicator.
@@ -2212,6 +2278,19 @@ func (r *Replica) handlePromoteComplete(ev evPromoteComplete) {
 		r.cfg.DeferredReclaimer.SetReplicator(ev.rep)
 	}
 	r.store.Unfence(ev.term)
+	if r.NeedsCatchup() || r.store.IsFenced() {
+		// Unfence refused to clear the fence because needsCatchup was latched
+		// concurrently (e.g. stuck-fenced escalation); abort promotion so we
+		// never transition a forgotten shard into ModePrimary.
+		r.detachReplicatorHooks()
+		r.promoting = false
+		r.promoteConfirmRetry = false
+		r.replicator = nil
+		r.publishSnapshots()
+		r.resolvePromoteWaiters(ErrNeedCatchup)
+		ev.replyCh <- ErrNeedCatchup
+		return
+	}
 	// the promotion task cancels its own context when it returns.  the next
 	// task must not cancel it, because completePromotion can still be waiting
 	// for this reply, and on a cancel it stops the replicator installed here.
@@ -2288,7 +2367,8 @@ func isDefinitivePromotionErr(err error) bool {
 		errors.Is(err, ErrNotPrimary) ||
 		errors.Is(err, ErrShardNotFound) ||
 		errors.Is(err, ErrNodeNotFound) ||
-		errors.Is(err, ErrReplicaClosed)
+		errors.Is(err, ErrReplicaClosed) ||
+		errors.Is(err, ErrNeedCatchup)
 }
 
 func (r *Replica) runAsyncPromotion(
@@ -2457,22 +2537,22 @@ func (r *Replica) setupPromotionReplicator(
 		r.store.SetCommittedLSN(lastCommitted.Load())
 	}
 	rep := NewReplicator(ReplicatorConfig{
-		ShardID:                 r.shardID,
-		NodeID:                  r.nodeID,
-		Epoch:                   shard.Epoch,
-		Term:                    promotedTerm,
-		BaseLSN:                 commitBase,
-		BarrierLSN:              repBarrierLSN,
-		TermConfirmed:           commitForwardEnabled.Load,
-		shardKind:               r.kind,
-		metrics:                 r.cfg.metrics,
-		Replicas:                shard.Replicas,
-		InSync:                  shard.InSync,
-		Expanding:               shard.Expanding,
-		Clock:                   r.cfg.Clock,
-		Transport:               r.cfg.Transport,
-		Tail:                    r.tail,
-		WAL:                     repWAL,
+		ShardID:                      r.shardID,
+		NodeID:                       r.nodeID,
+		Epoch:                        shard.Epoch,
+		Term:                         promotedTerm,
+		BaseLSN:                      commitBase,
+		BarrierLSN:                   repBarrierLSN,
+		TermConfirmed:                commitForwardEnabled.Load,
+		shardKind:                    r.kind,
+		metrics:                      r.cfg.metrics,
+		Replicas:                     shard.Replicas,
+		InSync:                       shard.InSync,
+		Expanding:                    shard.Expanding,
+		Clock:                        r.cfg.Clock,
+		Transport:                    r.cfg.Transport,
+		Tail:                         r.tail,
+		WAL:                          repWAL,
 		MaxBatchBytes:                r.cfg.MaxBatchBytes,
 		MaxBatchRecords:              r.cfg.MaxBatchRecords,
 		MaxInFlightBatches:           r.cfg.MaxInFlightBatches,
@@ -2484,11 +2564,11 @@ func (r *Replica) setupPromotionReplicator(
 		NodeByteBudget:               r.cfg.ReplNodeByteBudget,
 		SlowFollowerFloorBytesPerSec: r.cfg.SlowFollowerFloorBytesPerSec,
 		AckTimeout:                   r.cfg.AckTimeout,
-		SlowFollowerThresholdUS: r.cfg.SlowFollowerThresholdUS,
-		SlowFollowerDuration:    r.cfg.SlowFollowerDuration,
-		CatchupReadyLag:         r.cfg.CatchupReadyLag,
-		RetryBackoff:            r.cfg.RetryBackoff,
-		ResolveAddr:             r.resolveNodeAddr,
+		SlowFollowerThresholdUS:      r.cfg.SlowFollowerThresholdUS,
+		SlowFollowerDuration:         r.cfg.SlowFollowerDuration,
+		CatchupReadyLag:              r.cfg.CatchupReadyLag,
+		RetryBackoff:                 r.cfg.RetryBackoff,
+		ResolveAddr:                  r.resolveNodeAddr,
 		PeerBootID: func(nodeID string) string {
 			n, _ := r.currentTableForPropose().Node(nodeID)
 			return n.BootID
@@ -2734,6 +2814,11 @@ func (r *Replica) completePromotion(
 	}
 
 	sim.BuggifyYield("replica.promote.before_complete_event")
+	if r.NeedsCatchup() {
+		r.open.Store(false)
+		r.stopSupersededReplicator(rep)
+		return ErrNeedCatchup
+	}
 	replyCh := make(chan error, 1)
 	if !r.sendEvent(promoteCtx, evPromoteComplete{
 		opID:           opID,
@@ -3130,14 +3215,21 @@ func (r *Replica) ExecuteTransferPrimary(ctx context.Context, toNodeID string, e
 	case <-r.evStopCh:
 		return ErrReplicaClosed
 	case <-ctxDone:
-		timer := time.NewTimer(10 * time.Millisecond)
+		clk := r.cfg.Clock
+		if clk == nil {
+			clk = sys.NewRealClock()
+		}
+		graceCh := make(chan struct{})
+		timer := clk.AfterFunc(10*time.Millisecond, func() {
+			close(graceCh)
+		})
 		defer timer.Stop()
 		select {
 		case err := <-replyCh:
 			return err
 		case <-r.evStopCh:
 			return ErrReplicaClosed
-		case <-timer.C:
+		case <-graceCh:
 			return ctx.Err()
 		}
 	}
@@ -4303,6 +4395,9 @@ func (r *Replica) handleBeginExpand(expectedTerm uint64, peerID string, peerBoot
 		if !ok || shard.Term != expectedTerm || shard.Primary != r.nodeID || !slices.Contains(shard.Replicas, peerID) {
 			return
 		}
+		if peerRow, ok := t.Nodes[peerID]; !ok || peerRow.Degraded || peerRow.Drain || peerRow.Removed {
+			return
+		}
 		if slices.Contains(shard.InSync, peerID) || slices.Contains(shard.Expanding, peerID) {
 			r.adoptCommittedPrimaryTable(rep, expectedTerm, t)
 			return
@@ -4592,13 +4687,14 @@ func (r *Replica) BuildReport() ShardReport {
 
 	var localApplyP99US, diskReadP99US uint64
 	var queueDepth uint32
-	if r.eng != nil {
-		tel := r.eng.Telemetry()
-		localApplyP99US = tel.LocalApplyP99US
-		diskReadP99US = tel.DiskReadP99US
-		queueDepth = tel.QueueDepth
-	}
-	if mode != ModePrimary && fApplyP99US > localApplyP99US {
+	if mode == ModePrimary {
+		if r.eng != nil {
+			tel := r.eng.Telemetry()
+			localApplyP99US = tel.LocalApplyP99US
+			diskReadP99US = tel.DiskReadP99US
+			queueDepth = tel.QueueDepth
+		}
+	} else {
 		localApplyP99US = fApplyP99US
 	}
 
@@ -4948,6 +5044,23 @@ func (r *Replica) handleCatchupFinish(ev evCatchupFinish) {
 			return
 		}
 		r.store.UnfenceFollower(ev.term)
+		if r.storeNeedsCatchup() || r.store.IsFenced() {
+			// Store was concurrently escalated into NeedsCatchup (or remains
+			// fenced); reject catchup completion and stay in catchup state
+			// instead of transitioning to ModeFollower.
+			r.follower.SetNeedsCatchup(true)
+			if r.catchupDoneWaitCh == ev.waitCh && ev.waitCh != nil {
+				r.pendingCloseWaitChs = append(r.pendingCloseWaitChs, r.catchupDoneWaitCh)
+				r.catchupDoneWaitCh = nil
+			}
+			r.followerCatchupCancel = nil
+			r.followerCatchupDone = nil
+			r.catchupStarting = false
+			r.publishSnapshots()
+			ev.replyCh <- ErrCatchupAborted
+			r.finishCatchupTaskLocked()
+			return
+		}
 		r.keepCommitTrackingEnabled()
 		r.follower.SyncFromStore()
 		r.follower.UpdateMembership(ev.epoch, ev.term)

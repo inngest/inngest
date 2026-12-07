@@ -64,6 +64,11 @@ const (
 	// DefaultMaxConcurrentCatchups is the default node-wide limit on
 	// simultaneous shard catchups when NodeConfig.MaxConcurrentCatchups == 0.
 	DefaultMaxConcurrentCatchups = 4
+
+	// DefaultStuckFenceEscalateAfter is the default duration a fenced follower
+	// may remain without WAL checkpoint progress before triggering Design A1
+	// escalation (or ShardReport.Stuck reporting when still InSync).
+	DefaultStuckFenceEscalateAfter = 5 * time.Minute
 )
 
 func defaultMountConcurrency() int {
@@ -156,6 +161,18 @@ type NodeConfig struct {
 	WALSegmentBytes    int64
 	WALDelay           time.Duration
 	WALKeepReplayBytes int64
+	// StuckFenceEscalateBytes caps the shared WAL bytes a fenced follower may
+	// pin before Design A1 escalates it to NeedsCatchup (or reports Stuck=true
+	// when still in InSync). Zero derives WALKeepReplayBytes + 2*WALSegmentBytes
+	// clamped to 10% of free disk space (floored at one segment); negative
+	// values disable the byte trigger.
+	StuckFenceEscalateBytes int64
+	// StuckFenceEscalateAfter caps how long (monotonic clock) a fenced follower
+	// may remain without WAL checkpoint progress before triggering Design A1
+	// escalation (or reporting Stuck=true when still in InSync). Zero defaults
+	// to DefaultStuckFenceEscalateAfter (5m); negative values disable the time
+	// trigger.
+	StuckFenceEscalateAfter time.Duration
 	LZ4WAL             bool
 	DisableLZ4WAL      bool
 	WireLZ4Threshold   int
@@ -379,6 +396,20 @@ type replayReclaimableStore interface {
 	ReclaimWAL(keepReplayBytes int64) (int, error)
 }
 
+// stuckFencedEscalatableStore is implemented by shard stores that support
+// Design A1 local escalation of a stuck fenced follower into durable
+// NeedsCatchup before forgetting its shared WAL floor.
+type stuckFencedEscalatableStore interface {
+	EscalateStuckFenced() (bool, error)
+	NeedsCatchup() bool
+}
+
+var (
+	_ stuckFencedEscalatableStore = (*engine.Engine)(nil)
+	_ stuckFencedEscalatableStore = (*IdemStore)(nil)
+	_ stuckFencedEscalatableStore = (*KVShard)(nil)
+)
+
 type mountedShard struct {
 	shardID       uint32
 	kind          ShardKind
@@ -417,6 +448,14 @@ type mountedShard struct {
 	stallDurable   uint64
 	stallCommitted uint64
 	stallSince     time.Duration
+
+	// Design A1 / Item #9 fenced WAL-pinning tracking, guarded by catchupMu
+	// (stuckFenced is read lock-free in SendReport and ReconcileTable).
+	fencedTracked          bool
+	fencedSinceMono        time.Duration
+	fencedSafeLSN          uint64
+	stuckFenced            atomic.Bool
+	unfenceReclaimNotified atomic.Bool
 }
 
 func (ms *mountedShard) mountedStore() shardStore {
@@ -511,8 +550,9 @@ type Node struct {
 	closed                 bool
 	nodeCtx                context.Context
 	nodeCancel             context.CancelFunc
-	reportWakeCh    chan struct{}
-	kvPersistWakeCh chan struct{}
+	reportWakeCh     chan struct{}
+	walReclaimWakeCh chan struct{}
+	kvPersistWakeCh  chan struct{}
 	// tombstoneLanes partitions async Delete -> IdemShard tombstone delivery by
 	// target Idem shard so a multi-second failover on one Idem shard cannot
 	// starve deliveries to healthy Idem shards.
@@ -667,6 +707,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		nodeCtx:             nodeCtx,
 		nodeCancel:          nodeCancel,
 		reportWakeCh:        make(chan struct{}, 1),
+		walReclaimWakeCh:    make(chan struct{}, 1),
 		kvPersistWakeCh:     make(chan struct{}, 1),
 		idemReemitWake:      make(chan struct{}, 1),
 	}
@@ -1334,6 +1375,20 @@ func (n *Node) reportLoop(ctx context.Context) {
 // reclaims obsolete shared WAL segments on a dedicated goroutine so disk I/O
 // never stalls lease renewals in reportLoop.
 func (n *Node) walReclaimLoop(ctx context.Context) {
+	// Bug E (Item #7): run one reclaim pass at startup once initial
+	// ReconcileTable has mounted local shards and registered their WAL floors
+	// so obsolete sealed segments are reclaimed across quick restarts (<30s).
+	if ctx.Err() == nil && n.reconciledVersion.Load() > 0 {
+		// Drain any startup wake queued by initial ReconcileTable/SendReport
+		// before running the startup pass so we do not immediately execute two
+		// back-to-back ReclaimSharedWAL passes on boot.
+		select {
+		case <-n.walReclaimWakeCh:
+		default:
+		}
+		_, _ = n.ReclaimSharedWAL()
+	}
+
 	tickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex
 	stopped := false
@@ -1366,10 +1421,337 @@ func (n *Node) walReclaimLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-n.walReclaimWakeCh:
+			if n.reconciledVersion.Load() > 0 {
+				_, _ = n.ReclaimSharedWAL()
+			}
 		case <-tickCh:
 			_, _ = n.ReclaimSharedWAL()
 			scheduleNext()
 		}
+	}
+}
+
+func (n *Node) wakeWALReclaim() {
+	select {
+	case n.walReclaimWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) wakeReport() {
+	select {
+	case n.reportWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) stuckFenceByteCap(diskFree uint64) int64 {
+	if n.cfg.StuckFenceEscalateBytes < 0 {
+		return 0
+	}
+	if n.cfg.StuckFenceEscalateBytes > 0 {
+		return n.cfg.StuckFenceEscalateBytes
+	}
+	segBytes := n.cfg.WALSegmentBytes
+	if segBytes <= 0 {
+		segBytes = wal.DefaultSegmentBytes
+	}
+	keepReplay := max(n.cfg.WALKeepReplayBytes, 0)
+	// Default byte trigger matches Design A1 (keepReplay + 2*segBytes),
+	// clamped down to 10% of free disk space (floored at one segment) when
+	// local disk headroom is tighter.
+	capBytes := keepReplay + 2*segBytes
+	if diskFree == 0 {
+		walPath := n.cfg.WALDir
+		if walPath == "" {
+			walPath = n.cfg.DataDir
+		}
+		if walPath != "" {
+			diskFree, _ = diskSpaceForPath(walPath)
+		}
+	}
+	if diskFree > 0 {
+		diskShare := int64(min(diskFree/10, uint64(math.MaxInt64)))
+		if diskShare > 0 && diskShare < capBytes {
+			capBytes = max(diskShare, segBytes)
+		}
+	}
+	return capBytes
+}
+
+func (n *Node) stuckFenceTimeCap() time.Duration {
+	if n.cfg.StuckFenceEscalateAfter < 0 {
+		return 0
+	}
+	if n.cfg.StuckFenceEscalateAfter > 0 {
+		return n.cfg.StuckFenceEscalateAfter
+	}
+	return DefaultStuckFenceEscalateAfter
+}
+
+func (n *Node) isShardPinningWALAbove(shardID uint32, safeLSN uint64, byteCap int64) bool {
+	if n.walCoord == nil || byteCap <= 0 {
+		return false
+	}
+	w := n.walCoord.WAL()
+	if w == nil {
+		return false
+	}
+	effMax := w.ShardExcessSealedMaxLSN(shardID, byteCap)
+	return effMax > 0 && effMax >= safeLSN
+}
+
+type fencedShardAssessment struct {
+	eligibleForStuck    bool
+	eligibleForEscalate bool
+	triggered           bool
+	triggerReason       string
+	fencedDur           time.Duration
+	shardRow            ShardRow
+}
+
+func (n *Node) resetFencedTracking(ms *mountedShard) {
+	ms.catchupMu.Lock()
+	ms.fencedTracked = false
+	ms.fencedSinceMono = 0
+	ms.fencedSafeLSN = 0
+	ms.catchupMu.Unlock()
+	ms.stuckFenced.Store(false)
+}
+
+func (n *Node) assessFencedShard(
+	ms *mountedShard,
+	tbl *Table,
+	nowMono time.Duration,
+	byteCap int64,
+	timeCap time.Duration,
+) fencedShardAssessment {
+	if ms == nil || ms.replica == nil || tbl == nil || n.walCoord == nil || n.walCoord.WAL() == nil {
+		if ms != nil {
+			n.resetFencedTracking(ms)
+		}
+		return fencedShardAssessment{}
+	}
+	store := ms.mountedStore()
+	if store == nil {
+		n.resetFencedTracking(ms)
+		return fencedShardAssessment{}
+	}
+	sr, ok := tbl.Shard(ms.shardID)
+	if !ok {
+		n.resetFencedTracking(ms)
+		return fencedShardAssessment{}
+	}
+	if store.IsFenced() {
+		ms.unfenceReclaimNotified.Store(false)
+	}
+	// Strict Design A1 safety exclusions: never report Stuck or escalate a
+	// serving/promoting primary, a shard with no primary, an active planned
+	// transfer participant, an unfenced shard, or one already in NeedsCatchup.
+	if sr.Primary == "" ||
+		sr.Primary == n.cfg.NodeID ||
+		ms.replica.Mode() == ModePrimary ||
+		ms.replica.IsPromoting() ||
+		ms.replica.HasPlannedTransfer(0) ||
+		ms.replica.NeedsCatchup() ||
+		!store.IsFenced() {
+		n.resetFencedTracking(ms)
+		return fencedShardAssessment{}
+	}
+	if esc, ok := store.(stuckFencedEscalatableStore); ok && esc.NeedsCatchup() {
+		n.resetFencedTracking(ms)
+		return fencedShardAssessment{}
+	}
+	safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
+	if !registered {
+		n.resetFencedTracking(ms)
+		return fencedShardAssessment{}
+	}
+
+	ms.catchupMu.Lock()
+	if !ms.fencedTracked || safeLSN > ms.fencedSafeLSN {
+		ms.fencedTracked = true
+		ms.fencedSinceMono = nowMono
+		ms.fencedSafeLSN = safeLSN
+	}
+	fencedDur := nowMono - ms.fencedSinceMono
+	ms.catchupMu.Unlock()
+
+	var (
+		triggered     bool
+		triggerReason string
+	)
+	if byteCap > 0 && n.isShardPinningWALAbove(ms.shardID, safeLSN, byteCap) {
+		triggered = true
+		triggerReason = "bytes"
+	} else if timeCap > 0 && fencedDur >= timeCap {
+		triggered = true
+		triggerReason = "time"
+	}
+
+	inProtectedSet := slices.Contains(sr.InSync, n.cfg.NodeID) ||
+		slices.Contains(sr.PreBarrierInSync, n.cfg.NodeID) ||
+		slices.Contains(sr.Expanding, n.cfg.NodeID)
+
+	ms.stuckFenced.Store(triggered)
+	return fencedShardAssessment{
+		eligibleForStuck:    true,
+		eligibleForEscalate: !inProtectedSet,
+		triggered:           triggered,
+		triggerReason:       triggerReason,
+		fencedDur:           fencedDur,
+		shardRow:            sr,
+	}
+}
+
+func (n *Node) escalateStuckFencedShard(ms *mountedShard, st fencedShardAssessment) bool {
+	if !st.eligibleForEscalate || !st.triggered {
+		return false
+	}
+	n.reconcileMu.Lock()
+	defer n.reconcileMu.Unlock()
+	return n.escalateStuckFencedShardLocked(ms, st)
+}
+
+// escalateStuckFencedShardLocked cancels any active catchup on ms, re-verifies
+// all Design A1 safety exclusions against the latest routing table and replica
+// state under n.reconcileMu, and escalates the store into durable NeedsCatchup.
+// Caller MUST hold n.reconcileMu (and MUST NOT hold n.mu or ms.catchupMu).
+func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAssessment) bool {
+	if !st.eligibleForEscalate || !st.triggered {
+		return false
+	}
+	n.mu.RLock()
+	stillMounted := !n.closed && n.replicas[ms.shardID] == ms
+	n.mu.RUnlock()
+	if !stillMounted {
+		n.resetFencedTracking(ms)
+		return false
+	}
+
+	// Cancel and wait for any active catchup goroutine on this shard before
+	// escalating so a stuck/looping catchup cannot race MsgCatchupDoneReq or
+	// UnfenceFollower against EscalateStuckFenced.
+	ms.catchupMu.Lock()
+	if ms.catchupCancel != nil {
+		ms.catchupCancel()
+		ms.catchupCancel = nil
+	}
+	ms.catchupMu.Unlock()
+	ms.catchupWG.Wait()
+
+	// Re-verify live mounted state, latest routing table (including any fresher
+	// coordinator table), and replica mode under reconcileMu to eliminate
+	// TOCTOU races against concurrent promotion, InSync expansion, or unfence.
+	n.mu.RLock()
+	stillMounted = !n.closed && n.replicas[ms.shardID] == ms
+	n.mu.RUnlock()
+	if !stillMounted {
+		n.resetFencedTracking(ms)
+		return false
+	}
+	tbl := n.tablePtr.Load()
+	if n.coord != nil {
+		if coordTbl := n.coord.Table(); coordTbl != nil && (tbl == nil || coordTbl.Version > tbl.Version) {
+			tbl = coordTbl
+		}
+	}
+	if tbl == nil {
+		n.resetFencedTracking(ms)
+		return false
+	}
+	sr, ok := tbl.Shard(ms.shardID)
+	if !ok {
+		n.resetFencedTracking(ms)
+		return false
+	}
+	store := ms.mountedStore()
+	if store == nil ||
+		sr.Primary == "" ||
+		sr.Primary == n.cfg.NodeID ||
+		ms.replica.Mode() == ModePrimary ||
+		ms.replica.IsPromoting() ||
+		ms.replica.HasPlannedTransfer(0) ||
+		ms.replica.NeedsCatchup() ||
+		!store.IsFenced() ||
+		slices.Contains(sr.InSync, n.cfg.NodeID) ||
+		slices.Contains(sr.PreBarrierInSync, n.cfg.NodeID) ||
+		slices.Contains(sr.Expanding, n.cfg.NodeID) {
+		n.resetFencedTracking(ms)
+		return false
+	}
+
+	esc, ok := store.(stuckFencedEscalatableStore)
+	if !ok {
+		return false
+	}
+	if esc.NeedsCatchup() {
+		n.resetFencedTracking(ms)
+		return false
+	}
+	escalated, err := esc.EscalateStuckFenced()
+	if err != nil {
+		if !errors.Is(err, engine.ErrEngineClosed) {
+			slog.Warn("cluster: failed to escalate stuck fenced follower; keeping shared WAL pinned",
+				"node_id", n.cfg.NodeID,
+				"shard_id", ms.shardID,
+				"shard_kind", shardKindNames[shardKindIndex(ms.kind)],
+				"trigger", st.triggerReason,
+				"err", err,
+			)
+		}
+		return false
+	}
+	if !escalated {
+		// Store was concurrently unfenced, escalated, or began installing.
+		return false
+	}
+	if f := ms.replica.Follower(); f != nil {
+		f.SetNeedsCatchup(true)
+	}
+	n.resetFencedTracking(ms)
+	n.metrics.recordStuckFencedEscalation(ms.kind, st.triggerReason)
+	slog.Warn("cluster: escalated stuck fenced follower to needs-catchup to reclaim shared WAL",
+		"node_id", n.cfg.NodeID,
+		"shard_id", ms.shardID,
+		"shard_kind", shardKindNames[shardKindIndex(ms.kind)],
+		"trigger", st.triggerReason,
+		"fenced_duration", st.fencedDur,
+		"primary", sr.Primary,
+	)
+	n.wakeReport()
+	n.maybeStartCatchup(ms, sr)
+	return true
+}
+
+func (n *Node) evaluateFencedWALPinning(replicas []*mountedShard) {
+	tbl := n.tablePtr.Load()
+	if tbl == nil || n.walCoord == nil || n.walCoord.WAL() == nil {
+		return
+	}
+	nowMono := n.clock.MonoNow()
+	byteCap := n.stuckFenceByteCap(0)
+	timeCap := n.stuckFenceTimeCap()
+	if byteCap <= 0 && timeCap <= 0 {
+		return
+	}
+	wakeReport := false
+	for _, ms := range replicas {
+		st := n.assessFencedShard(ms, tbl, nowMono, byteCap, timeCap)
+		if !st.triggered {
+			continue
+		}
+		if st.eligibleForEscalate {
+			n.escalateStuckFencedShard(ms, st)
+		} else {
+			// Still in InSync / PreBarrierInSync / Expanding: report Stuck=true
+			// promptly so the controller can shrink it out of InSync (Item #9).
+			wakeReport = true
+		}
+	}
+	if wakeReport {
+		n.wakeReport()
 	}
 }
 
@@ -1440,6 +1822,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 			}
 		}
 	}
+	n.evaluateFencedWALPinning(replicas)
 	reclaimed, err := n.walCoord.Reclaim(n.cfg.WALKeepReplayBytes)
 	if err != nil && firstErr == nil {
 		firstErr = err
@@ -1512,11 +1895,6 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	}
 	n.mu.RUnlock()
 
-	shards := make(map[uint32]ShardReport, len(replicas))
-	for _, ms := range replicas {
-		shards[ms.shardID] = ms.replica.BuildReport()
-	}
-
 	var diskFree, diskTotal uint64
 	if n.cfg.DataDir != "" {
 		diskFree, diskTotal = diskSpaceForPath(n.cfg.DataDir)
@@ -1525,6 +1903,23 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	// Capture local monotonic timestamp strictly BEFORE calling Coordinator.Report
 	// so delayed responses shorten remaining lease time rather than extending it.
 	reqStartMono := n.clock.MonoNow()
+	tblSnap := n.tablePtr.Load()
+	walDiskFree := diskFree
+	if n.cfg.WALDir != "" && n.cfg.WALDir != n.cfg.DataDir {
+		walDiskFree = 0
+	}
+	byteCap := n.stuckFenceByteCap(walDiskFree)
+	timeCap := n.stuckFenceTimeCap()
+	shards := make(map[uint32]ShardReport, len(replicas))
+	for _, ms := range replicas {
+		sr := ms.replica.BuildReport()
+		if byteCap > 0 || timeCap > 0 {
+			if st := n.assessFencedShard(ms, tblSnap, reqStartMono, byteCap, timeCap); st.triggered {
+				sr.Stuck = true
+			}
+		}
+		shards[ms.shardID] = sr
+	}
 	rep := NodeReport{
 		NodeID:            n.cfg.NodeID,
 		BootID:            n.cfg.BootID,
@@ -1706,13 +2101,24 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		r.OnReportAckTagged(grantedTerm, tblEpoch, reqStartMono, shardTTL, effectiveLeaderNowMS)
 	}
 	if tbl != nil && !closed {
+		wakeStartupReclaim := false
 		for _, ms := range current {
+			if st := ms.mountedStore(); st != nil {
+				if st.IsFenced() {
+					ms.unfenceReclaimNotified.Store(false)
+				} else if ms.unfenceReclaimNotified.CompareAndSwap(false, true) {
+					wakeStartupReclaim = true
+				}
+			}
 			n.checkFollowerStall(ms, tbl)
 			if ms.replica.NeedsCatchup() {
 				if sr, ok := tbl.Shard(ms.shardID); ok && sr.Primary != "" && sr.Primary != n.cfg.NodeID {
 					n.maybeStartCatchup(ms, sr)
 				}
 			}
+		}
+		if wakeStartupReclaim {
+			n.wakeWALReclaim()
 		}
 	}
 
@@ -1823,9 +2229,33 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 			}
 		}
 
+		// Item #9 -> Design A1 handoff: if a previously stuck InSync follower
+		// observes that the controller has removed it from InSync/protected
+		// sets, escalate it locally before ApplyTable runs so its pinned WAL
+		// segments are released promptly and ApplyTable does not clear its
+		// fenced state before full snapshot catchup.
+		escalatedAny := false
+		if ms.stuckFenced.Load() {
+			nowMono := n.clock.MonoNow()
+			st := n.assessFencedShard(ms, tbl, nowMono, n.stuckFenceByteCap(0), n.stuckFenceTimeCap())
+			if st.eligibleForEscalate && st.triggered && n.escalateStuckFencedShardLocked(ms, st) {
+				escalatedAny = true
+			}
+		}
+
 		applyErr := ms.replica.ApplyTable(ctx, tbl)
 		if applyErr != nil && firstErr == nil {
 			firstErr = applyErr
+		}
+		if st := ms.mountedStore(); st != nil {
+			if st.IsFenced() {
+				ms.unfenceReclaimNotified.Store(false)
+			} else if ms.unfenceReclaimNotified.CompareAndSwap(false, true) {
+				escalatedAny = true
+			}
+		}
+		if escalatedAny {
+			n.wakeWALReclaim()
 		}
 
 		if sr.Primary == n.cfg.NodeID {
@@ -1874,8 +2304,12 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.forgetOrphanWALShards(assignedSet)
 	}
 
+	wakeInitialReclaim := false
 	if firstErr == nil && tbl.Version > 0 {
 		n.mu.Lock()
+		if n.reconciledVer == 0 {
+			wakeInitialReclaim = true
+		}
 		if tbl.Version > n.reconciledVer {
 			n.reconciledVer = tbl.Version
 			n.reconciledVersion.Store(tbl.Version)
@@ -1933,6 +2367,9 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		}
 	}
 
+	if wakeInitialReclaim {
+		n.wakeWALReclaim()
+	}
 	if mountedAny || (wakeReport && firstErr == nil) {
 		select {
 		case n.reportWakeCh <- struct{}{}:
@@ -2045,6 +2482,52 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 		return nil, mountErrs, false
 	}
 
+	// Item #4: pre-reserve each planned Run shard's initial RunIndex footprint
+	// from n.runIndexBudget BEFORE launching concurrent mount workers so early
+	// shards growing their index during cold/WAL recovery cannot starve later
+	// sibling Run shards' initial index allocations. Ownership is handed off
+	// atomically to engine.New via WithPreReservedRunIndexBytes (disarming the
+	// rollback release only once NewRunIndexWithConfig adopts the bytes).
+	type preReservedRunIndex struct {
+		bytes   int64
+		release func()
+		disarm  func()
+	}
+	preReserved := make([]preReservedRunIndex, len(tasks))
+	if n.runIndexBudget != nil && plannedRun > 0 {
+		maxRuns, initialRuns, numSprigs, _ := n.cfg.effectiveRunSizing()
+		if perRunInitBytes, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err == nil && perRunInitBytes > 0 {
+			for i, sr := range tasks {
+				if sr.Kind != ShardKindRun {
+					continue
+				}
+				if n.runIndexBudget.Reserve(perRunInitBytes) {
+					var handled atomic.Bool
+					budget := n.runIndexBudget
+					bytes := perRunInitBytes
+					preReserved[i] = preReservedRunIndex{
+						bytes: bytes,
+						release: func() {
+							if handled.CompareAndSwap(false, true) {
+								budget.Release(bytes)
+							}
+						},
+						disarm: func() {
+							handled.Store(true)
+						},
+					}
+				}
+			}
+		}
+	}
+	defer func() {
+		for _, pr := range preReserved {
+			if pr.release != nil {
+				pr.release()
+			}
+		}
+	}()
+
 	workers := n.cfg.MountConcurrency
 	if workers <= 0 {
 		workers = defaultMountConcurrency()
@@ -2055,11 +2538,14 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 
 	outcomes := make([]shardMountOutcome, len(tasks))
 	runTask := func(idx int) {
+		if rel := preReserved[idx].release; rel != nil {
+			defer rel()
+		}
 		if n.isClosed() {
 			outcomes[idx] = shardMountOutcome{err: ErrReplicaClosed}
 			return
 		}
-		ms, err := n.openShardForMount(tasks[idx], true)
+		ms, err := n.openShardForMount(tasks[idx], true, preReserved[idx].bytes, preReserved[idx].disarm)
 		outcomes[idx] = shardMountOutcome{ms: ms, err: err}
 	}
 
@@ -2112,7 +2598,7 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 }
 
 func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
-	ms, err := n.openShardForMount(sr, false)
+	ms, err := n.openShardForMount(sr, false, 0, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2128,7 +2614,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 	return ms, nil
 }
 
-func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedShard, error) {
+func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool, preReservedRunBytes int64, disarmPreReserved func()) (*mountedShard, error) {
 	// Validate effective RunIndex / KV cache sizing and memory budgets BEFORE
 	// creating per-shard directories or performing any disk I/O in openShardFS.
 	if !skipBudgetCheck {
@@ -2285,6 +2771,9 @@ func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedSha
 		)
 		if n.runIndexBudget != nil {
 			opts = append(opts, engine.WithRunIndexBudget(n.runIndexBudget))
+			if preReservedRunBytes > 0 {
+				opts = append(opts, engine.WithPreReservedRunIndexBytes(preReservedRunBytes, disarmPreReserved))
+			}
 		}
 		if n.walCoord != nil {
 			opts = append(opts, engine.WithSharedWAL(n.walCoord))

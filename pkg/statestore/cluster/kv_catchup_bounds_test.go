@@ -701,13 +701,13 @@ func TestCatchupRollingRestartDeltaCatchup(t *testing.T) {
 			t.Fatalf("follower ApplyTable: %v", err)
 		}
 
-		// Simulate a benign LSN-gap latch (like primary trying to send LSN > 11
-		// after restart) before catchup begins.
+		// Simulate a benign LSN-gap latch (beyond the reorder wait window)
+		// before catchup begins.
 		_ = follower.Follower().HandleBatch(ReplBatchMsg{
 			ShardID: shardID,
 			Epoch:   1,
 			Term:    1,
-			Records: []wal.Record{{ShardID: shardID, Term: 1, LSN: baseLSN + 14}},
+			Records: []wal.Record{{ShardID: shardID, Term: 1, LSN: baseLSN + 10 + maxFollowerReorderGapLSN + 2}},
 		})
 		if !follower.Follower().NeedsCatchup() || follower.Follower().HasFatalDivergence() {
 			t.Fatal("expected benign gap NeedsCatchup without fatal divergence")

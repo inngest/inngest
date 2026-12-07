@@ -237,11 +237,33 @@ func TestFollowerReorderWaitHardeningAndAdmissionToken(t *testing.T) {
 			t.Fatalf("seed LSN 1 failed: %+v", ack)
 		}
 
+		runWithSimTimeout := func(msg ReplBatchMsg) ReplAckMsg {
+			ackCh := make(chan ReplAckMsg, 1)
+			go func() {
+				ackCh <- f.HandleBatchWithToken(context.Background(), msg, f.AbortGen())
+			}()
+			deadline := time.Now().Add(time.Second)
+			for clk.Pending() == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if clk.Pending() == 0 {
+				t.Fatal("reorder waiter did not schedule SimClock timer")
+			}
+			clk.Advance(defaultFollowerReorderWait)
+			select {
+			case ack := <-ackCh:
+				return ack
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for SimClock-driven reorder timeout")
+				return ReplAckMsg{}
+			}
+		}
+
 		// Pipelined=true batch with missing LSN 2 times out without latching needsCatchup.
-		ackPipe := f.HandleBatchWithToken(context.Background(), ReplBatchMsg{
+		ackPipe := runWithSimTimeout(ReplBatchMsg{
 			ShardID: 1, Epoch: 1, Term: 1, Pipelined: true,
 			Records: []wal.Record{{Type: wal.RecSaveStep, ShardID: 1, Term: 1, LSN: 3, PrefixHash: 0x3, Payload: []byte("r3")}},
-		}, f.AbortGen())
+		})
 		if ackPipe.OK || ackPipe.NeedCatchup {
 			t.Fatalf("expected Pipelined=true gap to return OK=false NeedCatchup=false, got %+v", ackPipe)
 		}
@@ -250,10 +272,10 @@ func TestFollowerReorderWaitHardeningAndAdmissionToken(t *testing.T) {
 		}
 
 		// Non-pipelined head batch (Pipelined=false) with genuine gap MUST still latch NeedCatchup=true.
-		ackHead := f.HandleBatchWithToken(context.Background(), ReplBatchMsg{
+		ackHead := runWithSimTimeout(ReplBatchMsg{
 			ShardID: 1, Epoch: 1, Term: 1, Pipelined: false,
 			Records: []wal.Record{{Type: wal.RecSaveStep, ShardID: 1, Term: 1, LSN: 3, PrefixHash: 0x3, Payload: []byte("r3")}},
-		}, f.AbortGen())
+		})
 		if ackHead.OK || !ackHead.NeedCatchup {
 			t.Fatalf("expected Pipelined=false deliberate gap to return NeedCatchup=true, got %+v", ackHead)
 		}

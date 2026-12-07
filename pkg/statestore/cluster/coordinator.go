@@ -51,6 +51,7 @@ type ShardReport struct {
 	Open               bool              `json:"open"`
 	TermBarrierDurable bool              `json:"term_barrier_durable"`
 	NeedsCatchup       bool              `json:"needs_catchup,omitempty"`
+	Stuck              bool              `json:"stuck,omitempty"`
 	LocalApplyP99US    uint64            `json:"local_apply_p99_us"`
 	DiskReadP99US      uint64            `json:"disk_read_p99_us"`
 	QueueDepth         uint32            `json:"queue_depth"`

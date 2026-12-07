@@ -2206,7 +2206,8 @@ func (s *KVShard) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	return t, d, ph, nil
 }
 
-// SetFenced explicitly sets or clears the fenced flag.
+// SetFenced explicitly sets or clears the fenced flag. Clearing the fence is
+// ignored while needsCatchup is latched.
 func (s *KVShard) SetFenced(fenced bool) {
 	if fenced {
 		s.fenced.Store(true)
@@ -2214,21 +2215,25 @@ func (s *KVShard) SetFenced(fenced bool) {
 		return
 	}
 	s.unfenceMu.Lock()
-	if !s.needsCatchup.Load() {
-		s.ensureWALRegistered()
+	defer s.unfenceMu.Unlock()
+	if s.needsCatchup.Load() {
+		return
 	}
+	s.ensureWALRegistered()
 	s.replicaOnly.Store(false)
 	s.fenced.Store(false)
-	s.unfenceMu.Unlock()
 }
 
-// Unfence sets the replication term and re-enables primary writes.
+// Unfence sets the replication term and re-enables primary writes. It refuses
+// to unfence while needsCatchup is latched so a shard whose shared WAL floor
+// was released can never serve as primary before full snapshot catchup.
 func (s *KVShard) Unfence(newTerm uint64) {
 	s.unfenceMu.Lock()
 	defer s.unfenceMu.Unlock()
-	if !s.needsCatchup.Load() {
-		s.ensureWALRegistered()
+	if s.needsCatchup.Load() {
+		return
 	}
+	s.ensureWALRegistered()
 	s.replicaOnly.Store(false)
 	s.term.Store(newTerm)
 	s.fenced.Store(false)
@@ -2239,12 +2244,10 @@ func (s *KVShard) Unfence(newTerm uint64) {
 func (s *KVShard) UnfenceFollower(newTerm uint64) {
 	s.unfenceMu.Lock()
 	defer s.unfenceMu.Unlock()
-	if !s.fenced.Load() {
+	if !s.fenced.Load() || s.needsCatchup.Load() {
 		return
 	}
-	if !s.needsCatchup.Load() {
-		s.ensureWALRegistered()
-	}
+	s.ensureWALRegistered()
 	s.replicaOnly.Store(true)
 	s.term.Store(newTerm)
 	s.fenced.Store(false)
@@ -2354,6 +2357,47 @@ func (s *KVShard) ensureWALRegistered() {
 	if s.walCoord != nil && s.walForgotten.Swap(false) {
 		s.walCoord.RegisterShard(s.shardID)
 	}
+}
+
+// EscalateStuckFenced transitions a fenced KVShard that is pinning the shared
+// WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for healthy
+// shards. It durably persists install.inprogress BEFORE latching needsCatchup
+// or calling ForgetShard so a crash always reopens in NeedsCatchup. It returns
+// (true, nil) only on the actual false -> true transition into NeedsCatchup.
+func (s *KVShard) EscalateStuckFenced() (bool, error) {
+	if s.closed.Load() || s.closing.Load() {
+		return false, engine.ErrEngineClosed
+	}
+	if !s.fenced.Load() || s.installing.Load() || s.needsCatchup.Load() {
+		return false, nil
+	}
+	s.reclaimMu.Lock()
+	defer s.reclaimMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.unfenceMu.Lock()
+	if s.closed.Load() || s.closing.Load() {
+		s.unfenceMu.Unlock()
+		return false, engine.ErrEngineClosed
+	}
+	if !s.fenced.Load() || s.installing.Load() || s.needsCatchup.Load() {
+		s.unfenceMu.Unlock()
+		return false, nil
+	}
+	if s.backend == nil {
+		s.unfenceMu.Unlock()
+		return false, nil
+	}
+	if err := s.backend.WriteInstallMarker(); err != nil {
+		s.unfenceMu.Unlock()
+		return false, err
+	}
+	s.needsCatchup.Store(true)
+	s.unfenceMu.Unlock()
+	if s.walCoord != nil && s.walForgotten.CompareAndSwap(false, true) {
+		s.walCoord.ForgetShard(s.shardID)
+	}
+	return true, nil
 }
 
 // releaseWALForNeedsCatchup releases this shard's shared WAL retention floor

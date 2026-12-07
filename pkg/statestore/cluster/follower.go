@@ -36,7 +36,6 @@ const (
 	followerAckAnchorsMax          = 32
 	defaultFollowerReorderWait     = 50 * time.Millisecond
 	defaultFollowerBulkReorderWait = 300 * time.Millisecond
-	simFollowerReorderWallCap      = 15 * time.Millisecond
 	maxFollowerReorderGapLSN       = 4096
 )
 
@@ -67,7 +66,11 @@ type Follower struct {
 	applyDiverged           bool
 	truncating              bool
 	abortGen                uint64
-	orderWaitCh             chan struct{}
+	orderWaitCh chan struct{}
+	// applyLatMu is a strict leaf mutex protecting applyLat so ReportStats,
+	// ApplyP99US, and RecordApplyLatency never contend with f.mu during WAL
+	// fsync or suffix truncation.
+	applyLatMu              sync.Mutex
 	applyLat                *latencyWindow
 	recentHistory           map[uint64]appliedMeta
 	historyRing             []uint64
@@ -102,6 +105,11 @@ type Follower struct {
 	// atomicStalled is the LSN-gap latch that MarkStalled sets.  every place
 	// that clears needsCatchup clears it too.
 	atomicStalled atomic.Bool
+	// atomicEmptyDiskLatch is true when SetEmptyDiskNeedsCatchup set the
+	// current divergence latch.  every other set or clear of applyDiverged
+	// clears it.  only this latch can be cleared to promote after a forced
+	// election with data loss.
+	atomicEmptyDiskLatch atomic.Bool
 }
 
 func (f *Follower) syncAtomicsLocked() {
@@ -214,6 +222,7 @@ func (f *Follower) recordDivergenceLocked(ctx context.Context, reason string, de
 
 func (f *Follower) recordApplyDivergedLocked(ctx context.Context, stage string, err error) {
 	f.applyDiverged = true
+	f.atomicEmptyDiskLatch.Store(false)
 	f.needsCatchup = true
 	if ctx == nil {
 		ctx = context.Background()
@@ -542,6 +551,7 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	f.needsCatchup = false
 	f.atomicStalled.Store(false)
 	f.applyDiverged = false
+	f.atomicEmptyDiskLatch.Store(false)
 	f.trimHistoryAfterLocked(anchorLSN)
 	f.syncAtomicsLocked()
 	f.notifyOrderWaitersLocked()
@@ -713,6 +723,7 @@ func (f *Follower) SyncFromStore() {
 	f.needsCatchup = false
 	f.atomicStalled.Store(false)
 	f.applyDiverged = false
+	f.atomicEmptyDiskLatch.Store(false)
 	f.warnDiv.Succeed()
 	f.verifiedTerm = 0
 	f.verifiedLSN = 0
@@ -798,14 +809,15 @@ func (f *Follower) State() (lastTerm, durableLSN, appliedLSN, prefixHash uint64)
 	return f.lastTerm, f.durableLSN, f.appliedLSN, f.prefixHash
 }
 
-// ReportStats returns a lock-free atomic snapshot of follower watermarks,
-// apply P99 latency, and catchup flag for BuildReport.
+// ReportStats returns a snapshot of follower watermarks, windowed apply P99
+// latency, and catchup flag for BuildReport without acquiring f.mu.
 func (f *Follower) ReportStats() (lastTerm, durableLSN, appliedLSN, prefixHash, applyP99US uint64, needsCatchup bool) {
+	p99 := f.refreshApplyP99(f.clock.MonoNow())
 	return f.atomicLastTerm.Load(),
 		f.atomicDurableLSN.Load(),
 		f.atomicAppliedLSN.Load(),
 		f.atomicPrefixHash.Load(),
-		f.atomicApplyP99US.Load(),
+		p99,
 		f.atomicNeedsCatchup.Load() || f.atomicApplyDiverged.Load() || f.atomicStalled.Load()
 }
 
@@ -867,18 +879,55 @@ func (f *Follower) SetNeedsCatchup(v bool) {
 	f.applyDiverged = v
 	f.atomicNeedsCatchup.Store(v)
 	f.atomicApplyDiverged.Store(v)
+	f.atomicEmptyDiskLatch.Store(false)
 	f.notifyOrderWaitersLocked()
 	f.mu.Unlock()
+}
+
+// SetEmptyDiskNeedsCatchup sets the same latch as SetNeedsCatchup(true) for a
+// replica that starts with an empty WAL while the shard has committed
+// records.  a forced election with data loss can clear only this latch, so a
+// replica that diverged for another reason does not become primary.
+func (f *Follower) SetEmptyDiskNeedsCatchup() {
+	f.mu.Lock()
+	f.needsCatchup = true
+	f.atomicStalled.Store(false)
+	f.applyDiverged = true
+	f.atomicNeedsCatchup.Store(true)
+	f.atomicApplyDiverged.Store(true)
+	f.atomicEmptyDiskLatch.Store(true)
+	f.notifyOrderWaitersLocked()
+	f.mu.Unlock()
+}
+
+// EmptyDiskNeedsCatchup reports whether SetEmptyDiskNeedsCatchup set the
+// current divergence latch.
+func (f *Follower) EmptyDiskNeedsCatchup() bool {
+	return f.atomicEmptyDiskLatch.Load()
+}
+
+// RecordApplyLatency records a follower apply latency sample (in microseconds)
+// at nowMono and updates the cached windowed P99.
+func (f *Follower) RecordApplyLatency(nowMono time.Duration, durUS uint64) {
+	f.applyLatMu.Lock()
+	f.applyLat.add(nowMono, durUS)
+	p99, _ := f.applyLat.p99(nowMono)
+	f.atomicApplyP99US.Store(p99)
+	f.applyLatMu.Unlock()
+}
+
+func (f *Follower) refreshApplyP99(nowMono time.Duration) uint64 {
+	f.applyLatMu.Lock()
+	p99, _ := f.applyLat.p99(nowMono)
+	f.atomicApplyP99US.Store(p99)
+	f.applyLatMu.Unlock()
+	return p99
 }
 
 // ApplyP99US returns the follower's recent P99 local apply latency in
 // microseconds.
 func (f *Follower) ApplyP99US() uint64 {
-	nowMono := f.clock.MonoNow()
-	f.mu.Lock()
-	p99, _ := f.applyLat.p99(nowMono)
-	f.mu.Unlock()
-	return p99
+	return f.refreshApplyP99(f.clock.MonoNow())
 }
 
 func (f *Follower) canWaitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) bool {
@@ -957,16 +1006,6 @@ func (f *Follower) waitForReorderLocked(ctx context.Context, batch ReplBatchMsg,
 	})
 	defer clockTimer.Stop()
 
-	var wallCh <-chan time.Time
-	var wallTimer *time.Timer
-	if _, isReal := f.clock.(*sys.RealClock); !isReal {
-		// Cap wall-time wait when driven by a simulated clock so synchronous
-		// single-goroutine callers delivering a deliberate gap never deadlock.
-		wallTimer = time.NewTimer(simFollowerReorderWallCap)
-		wallCh = wallTimer.C
-		defer wallTimer.Stop()
-	}
-
 	var ctxDone <-chan struct{}
 	if ctx != nil {
 		ctxDone = ctx.Done()
@@ -990,8 +1029,6 @@ func (f *Follower) waitForReorderLocked(ctx context.Context, batch ReplBatchMsg,
 		case <-ctxDone:
 			ctxCanceled = true
 		case <-clockExpired:
-			timedOut = true
-		case <-wallCh:
 			timedOut = true
 		}
 		f.mu.Lock()
@@ -1389,6 +1426,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
 			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
 		}
+		f.refreshApplyP99(f.clock.MonoNow())
 		return ReplAckMsg{
 			ShardID:    f.shardID,
 			Epoch:      f.epoch,
@@ -1532,6 +1570,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
 			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
 		}
+		f.refreshApplyP99(f.clock.MonoNow())
 		return ReplAckMsg{
 			ShardID:    f.shardID,
 			Epoch:      f.epoch,
@@ -1639,9 +1678,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 	}
 	endMono := f.clock.MonoNow()
 	applyUS := uint64(max(endMono-startMono, 0) / time.Microsecond)
-	f.applyLat.add(endMono, applyUS)
-	p99, _ := f.applyLat.p99(endMono)
-	f.atomicApplyP99US.Store(p99)
+	f.RecordApplyLatency(endMono, applyUS)
 	f.needsCatchup = false
 	f.atomicStalled.Store(false)
 	f.warnDiv.Succeed()

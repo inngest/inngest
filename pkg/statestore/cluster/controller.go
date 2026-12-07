@@ -445,7 +445,7 @@ func (c *Controller) warnLimiterForAction(action string) *storemetrics.WarnLimit
 	switch action {
 	case "elect_primary":
 		return &c.warnElect
-	case "slow_follower_shrink":
+	case "slow_follower_shrink", "stuck_follower_shrink":
 		return &c.warnShrink
 	case "mark_degraded":
 		return &c.warnDegrade
@@ -822,6 +822,130 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		}
 		_, failed := failedSyncNodes[nodeID]
 		return failed
+	}
+
+	// Stuck fenced WAL-pinning follower ShrinkInSync (Item #9).
+	// A fenced InSync follower cannot locally escalate via A1 while still in
+	// InSync; shrink it out of InSync (when len(InSync) > 1 and the primary is
+	// live/open with commit coverage) so A1 local escalation can free the
+	// shared WAL and trigger snapshot recovery.
+	for _, shardID := range sortedShardIDs(t) {
+		if syncBudgetExceeded() {
+			break
+		}
+		shard := t.Shards[shardID]
+		if shard.Primary == "" || shard.MinCommittedTerm != shard.Term || len(shard.InSync) <= 1 ||
+			!c.isNodeLive(t, reports, shard.Primary, nowMono) ||
+			!t.IsPrimaryBootCurrent(shardID) ||
+			!c.reportBootMatches(t, reports, shard.Primary) {
+			continue
+		}
+		c.mu.Lock()
+		transferInFlight := c.rebalanceInFlight && c.rebalanceInFlightShardID == shardID
+		c.mu.Unlock()
+		if transferInFlight {
+			continue
+		}
+		primaryRep, ok := reports[shard.Primary]
+		if !ok || nowMono >= primaryRep.GrantedUntilMono {
+			continue
+		}
+		primarySR, ok := primaryRep.Report.Shards[shard.ShardID]
+		if !ok || !primarySR.Open || primarySR.Role != "primary" || (primarySR.Term != 0 && primarySR.Term != shard.Term) {
+			continue
+		}
+		primaryBootID := shard.PrimaryBootID
+		if primaryRep.Report.BootID != "" {
+			primaryBootID = primaryRep.Report.BootID
+		}
+		for _, followerID := range slices.Clone(shard.InSync) {
+			if followerID == shard.Primary {
+				continue
+			}
+			if !c.isNodeLive(t, reports, followerID, nowMono) || !c.reportBootMatches(t, reports, followerID) {
+				continue
+			}
+			fRep := reports[followerID]
+			fSR, hasFSR := fRep.Report.Shards[shard.ShardID]
+			if !hasFSR || !fSR.Stuck || fSR.Role == "primary" || (fSR.Term != 0 && fSR.Term != shard.Term) {
+				continue
+			}
+			if !c.canControllerLatencyShrink(t, shard, followerID, primarySR, reports) {
+				continue
+			}
+			var (
+				shrinkErr error
+				nextTbl   *Table
+			)
+			if c.cfg.PrimaryShrinkFunc != nil {
+				if syncBudgetExceeded() || nodeSyncFailed(shard.Primary) {
+					c.recordActionSkippedBudget(ctx, "stuck_follower_shrink", c.cfg.Clock.MonoNow(),
+						"shard_id", shard.ShardID,
+						"primary", shard.Primary,
+						"follower", followerID,
+					)
+					break
+				}
+				shrinkErr = c.cfg.PrimaryShrinkFunc(ctx, shard.Primary, shard.ShardID, followerID, shard.Term, shard.Epoch)
+				if shrinkErr != nil {
+					markFailedSyncNode(shard.Primary, shrinkErr)
+				}
+			} else {
+				nextTbl, shrinkErr = proposeCmd(Command{
+					Type:           CmdShrinkInSync,
+					ShardID:        shard.ShardID,
+					ExpectedEpoch:  shard.Epoch,
+					ExpectedTerm:   shard.Term,
+					ProposerNodeID: shard.Primary,
+					ProposerBootID: primaryBootID,
+					NodeID:         followerID,
+				})
+				if errors.Is(shrinkErr, ErrNotLeader) {
+					c.clearRebalanceHealth()
+					c.recordStepOutcome(ctx, "not_leader", nil)
+					return nil
+				}
+			}
+			if shrinkErr == nil {
+				c.recordActionOK(ctx, "stuck_follower_shrink")
+				if nextTbl != nil {
+					t = nextTbl
+				} else {
+					t = c.coord.Table()
+				}
+				if t == nil {
+					c.recordStepOutcome(ctx, "ok", nil)
+					return nil
+				}
+				updatedShard, stillExists := t.Shards[shardID]
+				if !stillExists ||
+					len(updatedShard.InSync) <= 1 ||
+					updatedShard.Primary != shard.Primary ||
+					updatedShard.Term != shard.Term ||
+					updatedShard.MinCommittedTerm != updatedShard.Term {
+					break
+				}
+				shard = updatedShard
+			} else if ctx.Err() != nil {
+				c.recordStepOutcome(ctx, "err", ctx.Err())
+				return ctx.Err()
+			} else {
+				c.recordActionErr(ctx, "stuck_follower_shrink", c.cfg.Clock.MonoNow(), shrinkErr,
+					"shard_id", shard.ShardID,
+					"shard_kind", shard.Kind.String(),
+					"primary", shard.Primary,
+					"follower", followerID,
+				)
+			}
+			if syncBudgetExceeded() {
+				break
+			}
+		}
+	}
+
+	if syncBudgetExceeded() {
+		c.recordSyncBudgetCutoff(ctx, "stuck_follower_shrink", c.cfg.Clock.MonoNow())
+		return nil
 	}
 
 	// Latency-triggered slow follower ShrinkInSync (gated by circuit breaker).
@@ -1574,9 +1698,8 @@ func reportBootMatchesTable(t *Table, reports map[string]NodeReportState, nodeID
 //
 // When strictReportFreshness is true (periodic controller loops), even a
 // slightly older periodic report (e.g. sr.Epoch < shard.Epoch before the
-// follower's next heartbeat tick after term-barrier confirm, or staggered
-// reports under active writes) causes the controller to skip and retry on the
-// next tick. When strictReportFreshness is false (one-shot admin RPC), definite
+// follower's next heartbeat tick after term-barrier confirm) causes the
+// controller to skip and retry on the next tick. When strictReportFreshness is false (one-shot admin RPC), definite
 // ineligibility (boot mismatch, NeedsCatchup/catchup/recovering/init, or a
 // current-epoch report failing LastTerm/DurableLSN) is rejected immediately
 // without falsely failing healthy targets whose periodic report merely predates
@@ -1616,7 +1739,12 @@ func transferTargetReportIneligible(
 		primaryLive := deadAfter <= 0 || nowMono-pRep.ReceivedMono <= deadAfter
 		if primaryLive {
 			if primarySR, hasPrimarySR := pRep.Report.Shards[shard.ShardID]; hasPrimarySR && sr.DurableLSN < primarySR.CommittedLSN {
-				if strictReportFreshness || (reportAtCurrentEpoch && (rep.ReceivedMono >= pRep.ReceivedMono || sr.DurableLSN == 0)) {
+				// under steady writes a follower report that arrived before the
+				// primary report is always below its commit point.  the transfer
+				// flush waits for the durable ack of the target, so only a newer
+				// report or an empty WAL refuses the target here.
+				compareDurable := rep.ReceivedMono >= pRep.ReceivedMono || sr.DurableLSN == 0
+				if compareDurable && (strictReportFreshness || reportAtCurrentEpoch) {
 					return fmt.Sprintf("durable_lsn=%d < primary_committed_lsn=%d", sr.DurableLSN, primarySR.CommittedLSN), true
 				}
 			}
@@ -1940,7 +2068,7 @@ func (c *Controller) isClusterWideLatencySpike(t *Table, kind ShardKind, nowMono
 			continue
 		}
 		sr, ok := rep.Report.Shards[s.ShardID]
-		if !ok {
+		if !ok || sr.Role != "primary" || (sr.Term != 0 && sr.Term != s.Term) {
 			continue
 		}
 		threshold := c.slowFollowerThresholdUS(s.Kind)
@@ -2070,7 +2198,7 @@ func (c *Controller) isCorrelatedAZBrownout(t *Table, targetShard ShardRow, foll
 			continue
 		}
 		sr, ok := rep.Report.Shards[s.ShardID]
-		if !ok {
+		if !ok || sr.Role != "primary" || (sr.Term != 0 && sr.Term != s.Term) {
 			continue
 		}
 		threshold := c.slowFollowerThresholdUS(s.Kind)
@@ -2347,7 +2475,7 @@ func (c *Controller) CanExpandInSync(nodeID string, shardID uint32, nowMono time
 	if t == nil {
 		return false
 	}
-	if node, ok := t.Nodes[nodeID]; !ok || node.Removed || node.Degraded {
+	if node, ok := t.Nodes[nodeID]; !ok || node.Removed || node.Degraded || node.Drain {
 		return false
 	}
 
@@ -2426,8 +2554,48 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 		}
 		if c.coord != nil {
 			reports := c.coord.LatestReports()
-			if _, ineligible := transferTargetReportIneligible(t, shard, toNode, reports, c.cfg.Clock.MonoNow(), c.cfg.NodeDeadAfter, true); ineligible {
+			nowMono := c.cfg.Clock.MonoNow()
+			if _, ineligible := transferTargetReportIneligible(t, shard, toNode, reports, nowMono, c.cfg.NodeDeadAfter, true); ineligible {
 				return Command{}, false
+			}
+			healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
+			primaryAckP99 := c.primaryFollowerAckP99US(t, shard, reports, nowMono)
+			peerExceedsHealthyLimit := func(nodeID string) bool {
+				if sr, hasSR := reports[nodeID].Report.Shards[shardID]; hasSR && (sr.LocalApplyP99US >= healthyLimit || sr.DiskReadP99US >= healthyLimit) {
+					return true
+				}
+				if primaryAckP99 != nil && primaryAckP99[nodeID] >= healthyLimit {
+					return true
+				}
+				return false
+			}
+			if peerExceedsHealthyLimit(toNode) {
+				fromRow, hasFromRow := t.Nodes[fromNode]
+				urgentMove := !hasFromRow || fromRow.Drain || fromRow.Degraded || fromRow.Removed
+				if !urgentMove {
+					return Command{}, false
+				}
+				// Urgent moves off a draining/degraded/removed primary still prefer
+				// a healthy peer when any eligible InSync peer is < healthyLimit,
+				// but do not deadlock when every eligible peer is moderately slow.
+				for _, peerID := range shard.InSync {
+					if peerID == fromNode || peerID == toNode {
+						continue
+					}
+					peerNode, ok := t.Nodes[peerID]
+					if !ok || peerNode.Removed || peerNode.Degraded || peerNode.Drain || !peerNode.ShardKinds.Accepts(shard.Kind) {
+						continue
+					}
+					if !c.isNodeLive(t, reports, peerID, nowMono) || !c.reportBootMatches(t, reports, peerID) {
+						continue
+					}
+					if _, ineligible := transferTargetReportIneligible(t, shard, peerID, reports, nowMono, c.cfg.NodeDeadAfter, true); ineligible {
+						continue
+					}
+					if !peerExceedsHealthyLimit(peerID) {
+						return Command{}, false
+					}
+				}
 			}
 		}
 		return Command{
@@ -2468,7 +2636,23 @@ func (c *Controller) PlanMoveShard(t *Table, shardID uint32, fromNode, toNode st
 	}, true
 }
 
-func (c *Controller) isHealthyFollowerForTransfer(
+func (c *Controller) primaryFollowerAckP99US(
+	t *Table,
+	shard ShardRow,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) map[string]uint64 {
+	if shard.Primary == "" || !c.isNodeLive(t, reports, shard.Primary, nowMono) || !c.reportBootMatches(t, reports, shard.Primary) {
+		return nil
+	}
+	primarySR, ok := reports[shard.Primary].Report.Shards[shard.ShardID]
+	if !ok || primarySR.Role != "primary" || (primarySR.Term != 0 && primarySR.Term != shard.Term) {
+		return nil
+	}
+	return primarySR.FollowerAckP99US
+}
+
+func (c *Controller) followerTransferSelfHealth(
 	t *Table,
 	shard ShardRow,
 	nodeID string,
@@ -2502,25 +2686,84 @@ func (c *Controller) isHealthyFollowerForTransfer(
 	return sr, true
 }
 
+func (c *Controller) isHealthyFollowerForTransfer(
+	t *Table,
+	shard ShardRow,
+	nodeID string,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) (ShardReport, bool) {
+	sr, ok := c.followerTransferSelfHealth(t, shard, nodeID, reports, nowMono)
+	if !ok {
+		return ShardReport{}, false
+	}
+	healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
+	if primaryAckP99 := c.primaryFollowerAckP99US(t, shard, reports, nowMono); primaryAckP99 != nil {
+		if ackLat := primaryAckP99[nodeID]; ackLat >= healthyLimit {
+			return ShardReport{}, false
+		}
+	}
+	return sr, true
+}
+
 func (c *Controller) pickHealthyFollowerForTransfer(
 	t *Table,
 	shard ShardRow,
 	reports map[string]NodeReportState,
 	nowMono time.Duration,
 ) string {
+	healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
+	primaryAckP99 := c.primaryFollowerAckP99US(t, shard, reports, nowMono)
+
 	bestNode := ""
 	var bestLatency uint64
+	fallbackNode := ""
+	var fallbackLatency uint64
+	liveFollowers := 0
+	allLiveRejectedSolelyByPrimaryAck := true
+
 	for _, n := range shard.InSync {
-		sr, ok := c.isHealthyFollowerForTransfer(t, shard, n, reports, nowMono)
-		if !ok {
+		if n == shard.Primary || !c.isNodeLive(t, reports, n, nowMono) {
 			continue
 		}
-		if bestNode == "" || sr.LocalApplyP99US < bestLatency || (sr.LocalApplyP99US == bestLatency && n < bestNode) {
-			bestNode = n
-			bestLatency = sr.LocalApplyP99US
+		liveFollowers++
+		sr, selfOK := c.followerTransferSelfHealth(t, shard, n, reports, nowMono)
+		if !selfOK {
+			allLiveRejectedSolelyByPrimaryAck = false
+			continue
+		}
+		var ackLat uint64
+		if primaryAckP99 != nil {
+			ackLat = primaryAckP99[n]
+		}
+		if ackLat < healthyLimit {
+			allLiveRejectedSolelyByPrimaryAck = false
+			candLatency := max(sr.LocalApplyP99US, sr.DiskReadP99US, ackLat)
+			if bestNode == "" || candLatency < bestLatency || (candLatency == bestLatency && n < bestNode) {
+				bestNode = n
+				bestLatency = candLatency
+			}
+			continue
+		}
+		// Candidate passed self-reported health and was rejected solely by
+		// primary-observed FollowerAckP99US >= healthyLimit.
+		selfLat := max(sr.LocalApplyP99US, sr.DiskReadP99US)
+		if fallbackNode == "" || selfLat < fallbackLatency || (selfLat == fallbackLatency && n < fallbackNode) {
+			fallbackNode = n
+			fallbackLatency = selfLat
 		}
 	}
-	return bestNode
+	if bestNode != "" {
+		return bestNode
+	}
+	// If every live InSync follower self-reports healthy latency while every
+	// single one was rejected solely by primary-observed FollowerAckP99US,
+	// treat it as primary-side NIC/CPU degradation and fail over to the
+	// follower with the lowest self-reported latency.
+	if liveFollowers > 0 && allLiveRejectedSolelyByPrimaryAck {
+		return fallbackNode
+	}
+	return ""
 }
 
 func (c *Controller) clearRebalanceHealth() {
@@ -4027,8 +4270,62 @@ func (c *Controller) activeReplacementTarget(
 			return ""
 		}
 	}
-	slices.Sort(healthyInSync)
-	return healthyInSync[0]
+	healthyLimit := c.slowPrimaryHealthyFollowerUS(shard.Kind)
+	primaryAckP99 := c.primaryFollowerAckP99US(t, shard, reports, nowMono)
+	type targetCand struct {
+		id         string
+		ineligible bool
+		belowLimit bool
+		effLatency uint64
+	}
+	cands := make([]targetCand, 0, len(healthyInSync))
+	for _, id := range healthyInSync {
+		var lat uint64
+		if sr, hasSR := reports[id].Report.Shards[shard.ShardID]; hasSR {
+			lat = max(sr.LocalApplyP99US, sr.DiskReadP99US)
+		}
+		if primaryAckP99 != nil {
+			lat = max(lat, primaryAckP99[id])
+		}
+		ineligible := false
+		if shard.Primary == fromNode {
+			_, ineligible = transferTargetReportIneligible(t, shard, id, reports, nowMono, c.cfg.NodeDeadAfter, true)
+		}
+		cands = append(cands, targetCand{
+			id:         id,
+			ineligible: ineligible,
+			belowLimit: lat < healthyLimit,
+			effLatency: lat,
+		})
+	}
+	slices.SortFunc(cands, func(a, b targetCand) int {
+		if a.ineligible != b.ineligible {
+			if !a.ineligible {
+				return -1
+			}
+			return 1
+		}
+		if a.belowLimit != b.belowLimit {
+			if a.belowLimit {
+				return -1
+			}
+			return 1
+		}
+		if a.effLatency < b.effLatency {
+			return -1
+		}
+		if a.effLatency > b.effLatency {
+			return 1
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	return cands[0].id
 }
 
 func (c *Controller) selectReplacementNode(

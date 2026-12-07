@@ -36,9 +36,6 @@ import (
 
 var flagAcceptSeeds = flag.Int("statestore.accept.seeds", 4, "number of seeds to run in TestAcceptanceTinyLimits")
 
-var flagAcceptSlowFollowerReadd = flag.Bool("statestore.accept.slowfollower.readd", false,
-	"fail TestAcceptanceTinyLimits when a follower that the controller removed for latency does not rejoin the ISR")
-
 var flagAcceptSprigFull = flag.Bool("statestore.accept.sprigfull", false,
 	"fail TestAcceptanceTinyLimits when a restart fails because the WAL replay fills a run index sprig")
 
@@ -1761,57 +1758,6 @@ func (ac *acceptCluster) controllerShrinkAt(id string, shardID uint32) (time.Dur
 	return 0, false
 }
 
-// staleLatencyNode returns the node that stays out of the ISR only because
-// of a stale apply P99, or "" if there is none.  the node must be the only
-// member missing from each shard that is not full, and have every committed
-// record applied there.  for each such shard the controller must have removed
-// it for latency at or after the sim time since, and its last report must
-// keep the P99 of that removal at or above the re-add limit.
-func (ac *acceptCluster) staleLatencyNode(since time.Duration) string {
-	tbl := ac.gc.coord.Table()
-	reports := ac.gc.coord.LatestReports()
-	ac.hookMu.Lock()
-	removals := slices.Clone(ac.removals)
-	ac.hookMu.Unlock()
-	missing := ""
-	for _, sr := range tbl.Shards {
-		if len(sr.InSync) == acceptRF {
-			continue
-		}
-		if len(sr.InSync) != acceptRF-1 {
-			return ""
-		}
-		var out string
-		for _, id := range sr.Replicas {
-			if !slices.Contains(sr.InSync, id) {
-				out = id
-			}
-		}
-		if out == "" || missing != "" && out != missing {
-			return ""
-		}
-		missing = out
-		st := reports[out].Report.Shards[sr.ShardID]
-		if st.AppliedLSN < st.CommittedLSN || st.LocalApplyP99US < cluster.DefaultAntiFlapHealthyLatencyUS {
-			return ""
-		}
-		shrinkAt, ok := ac.controllerShrinkAt(out, sr.ShardID)
-		if !ok || shrinkAt < since {
-			return ""
-		}
-		var removal *acceptRemoval
-		for i := range removals {
-			if r := &removals[i]; r.node == out && r.shard == sr.ShardID && r.at >= since {
-				removal = r
-			}
-		}
-		if removal == nil || removal.p99 != st.LocalApplyP99US {
-			return ""
-		}
-	}
-	return missing
-}
-
 // removalDiag lists the ISR removals since the sim time since, with the
 // time of the last controller shrink of each removed replica.
 func (ac *acceptCluster) removalDiag(since time.Duration) string {
@@ -2872,20 +2818,8 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 		ac.faultActive.Store(true)
 		bound := at + faultLen + ac.healBound() - gc.clk.MonoNow()
 		if !ac.trySim(name+": every shard back to full ISR", bound, ac.fullISR) {
-			// KNOWN LIMITATION: a follower that the controller removed for
-			// latency can keep reporting a high apply P99 after it caught
-			// up, and the controller does not take it back while that P99
-			// is high.  the test then restarts the follower, which resets
-			// its P99.
-			id := ac.staleLatencyNode(at)
-			if *flagAcceptSlowFollowerReadd || id == "" {
-				t.Fatalf("seed %d: %s: the ISR of every shard was not full %s after the fault\n%s%s%s",
-					seed, name, faultLen+ac.healBound(), gc.shardDiag(), ac.writerDiag(), ac.removalDiag(at))
-			}
-			t.Logf("seed %d: KNOWN LIMITATION: %s: node %s caught up but stays out of the ISR with a high apply P99.  the test restarts it", seed, name, id)
-			ac.crash(id)
-			ac.restart(id)
-			ac.waitSim(name+": every shard back to full ISR after the restart", ac.healBound(), ac.fullISR)
+			t.Fatalf("seed %d: %s: the ISR of every shard was not full %s after the fault\n%s%s%s",
+				seed, name, faultLen+ac.healBound(), gc.shardDiag(), ac.writerDiag(), ac.removalDiag(at))
 		}
 		healTimes[name] = gc.clk.MonoNow() - at
 		// a primary ends a session of a dead follower on its stall timeout.
@@ -3313,13 +3247,13 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 	if !ac.softSeen.Load() {
 		t.Errorf("seed %d: reach: run index never reached the soft watermark", seed)
 	}
-	// the writer adds one record to the replay shard per acceptOpInterval,
-	// so the primary writes acceptReplaySyncDelay/acceptOpInterval records
-	// in each slow sync of the last replay before a CatchupDone.  that is
-	// more than acceptPreCloseRecords, which the follower can leave to
-	// replay after it closes the live stream.
-	if minCloseGap := max(uint64(acceptReplaySyncDelay/acceptOpInterval), acceptPreCloseRecords+1); phase3Starts == 0 || closeGap < minCloseGap {
-		t.Errorf("seed %d: reach: the slow replay follower started %d replays and was at most %d records behind its primary at an accepted CatchupDone, want at least %d", seed, phase3Starts, closeGap, minCloseGap)
+	// The slow replay follower must enter Phase 3 with a real replay backlog
+	// above 2*acceptPreCloseRecords while its disk is slow; Design A3 primary
+	// catchup pacing then intentionally bounds closeGap below the Tail window
+	// before CatchupDone rather than letting unpaced writes accumulate past
+	// acceptReplaySyncDelay/acceptOpInterval.
+	if minPending := max(uint64(acceptReplaySyncDelay/acceptOpInterval), 2*acceptPreCloseRecords+1); phase3Starts == 0 || phase3Pending < minPending {
+		t.Errorf("seed %d: reach: the slow replay follower started %d replays with peak pending %d records, want at least %d", seed, phase3Starts, phase3Pending, minPending)
 	}
 	// a follower whose replay is slower than the writes must still finish a
 	// catchup while its disk stays slow.  a refusal after a subscriber

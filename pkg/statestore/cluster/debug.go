@@ -44,10 +44,13 @@ type NodeStatus struct {
 	DiskFreeBytes            uint64                        `json:"disk_free_bytes,omitempty"`
 	DiskTotalBytes           uint64                        `json:"disk_total_bytes,omitempty"`
 	KV                       KVNodeMetrics                 `json:"kv"`
-	RunIndexBudgetBytes      int64                         `json:"run_index_budget_bytes,omitempty"`
-	RunIndexBudgetUsedBytes  int64                         `json:"run_index_budget_used_bytes,omitempty"`
-	RunIndexSoftPressure     bool                          `json:"run_index_soft_pressure,omitempty"`
-	RunIndexSoftRejects      uint64                        `json:"run_index_soft_rejects,omitempty"`
+	RunIndexBudgetBytes        int64                         `json:"run_index_budget_bytes,omitempty"`
+	RunIndexBudgetUsedBytes    int64                         `json:"run_index_budget_used_bytes,omitempty"`
+	RunIndexSoftPressure       bool                          `json:"run_index_soft_pressure,omitempty"`
+	RunIndexSoftRejects        uint64                        `json:"run_index_soft_rejects,omitempty"`
+	RunIndexReplayOverdrafts   uint64                        `json:"run_index_replay_overdrafts,omitempty"`
+	RunIndexOverdraftBytes     int64                         `json:"run_index_overdraft_bytes,omitempty"`
+	RunIndexPeakOverdraftBytes int64                         `json:"run_index_peak_overdraft_bytes,omitempty"`
 	ReplByteBudgetUsedBytes  int64                         `json:"repl_byte_budget_used_bytes,omitempty"`
 	ReplByteBudgetLimitBytes int64                         `json:"repl_byte_budget_limit_bytes,omitempty"`
 	TombstoneQueueDepth      int64                         `json:"tombstone_queue_depth,omitempty"`
@@ -99,8 +102,9 @@ type ShardDebug struct {
 	CatchupConsecutiveErrs     int64              `json:"catchup_consecutive_errs,omitempty"`
 	LastCatchupErr             string             `json:"last_catchup_err,omitempty"`
 	LastCatchupErrAt           int64              `json:"last_catchup_err_at,omitempty"`
-	ActiveCatchupSessions      int                `json:"active_catchup_sessions,omitempty"`
-	LastProposalErr            string             `json:"last_proposal_err,omitempty"`
+	ActiveCatchupSessions      int                 `json:"active_catchup_sessions,omitempty"`
+	CatchupPacing              *CatchupPacingStats `json:"catchup_pacing,omitempty"`
+	LastProposalErr            string              `json:"last_proposal_err,omitempty"`
 	LeaseRemainingMS           int64              `json:"lease_remaining_ms,omitempty"`
 	UnhealthyErr               string             `json:"unhealthy_err,omitempty"`
 	TailBytes                  int                `json:"tail_bytes,omitempty"`
@@ -230,6 +234,9 @@ func (n *Node) Status() NodeStatus {
 		out.RunIndexBudgetUsedBytes = n.runIndexBudget.UsedBytes()
 		out.RunIndexSoftPressure = n.runIndexBudget.SoftPressure()
 		out.RunIndexSoftRejects = n.runIndexBudget.SoftRejects()
+		out.RunIndexReplayOverdrafts = n.runIndexBudget.ReplayOverdrafts()
+		out.RunIndexOverdraftBytes = n.runIndexBudget.OverdraftBytes()
+		out.RunIndexPeakOverdraftBytes = n.runIndexBudget.PeakOverdraftBytes()
 	}
 	if n.replByteBudget != nil {
 		out.ReplByteBudgetUsedBytes = n.replByteBudget.UsedBytes()
@@ -361,6 +368,9 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			sd.TailOverflowedSubscribers = tail.OverflowedSubscribers()
 		}
 		if r := rep.Replicator(); r != nil {
+			if ps := r.CatchupPacingStats(); ps.Active || ps.WaitCount > 0 || ps.ActiveSessions > 0 || ps.ExpandingPeers > 0 {
+				sd.CatchupPacing = &ps
+			}
 			statuses := r.PeerStatuses()
 			if len(statuses) > 0 {
 				sd.Peers = make([]PeerReplDebug, 0, len(statuses))

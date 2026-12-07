@@ -780,6 +780,10 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		}
 	}
 
+	clk := n.clock
+	if clk == nil {
+		clk = sys.NewRealClock()
+	}
 	batchLimit := n.cfg.KVSweepBatchLimit
 	if batchLimit <= 0 {
 		batchLimit = DefaultKVSweepBatchLimit
@@ -794,16 +798,16 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 			continue
 		}
 		if !initialized[ms.shardID] {
-			seed := kvSweepSeed(ms.shardID, n.cfg.BootID, n.clock.Now().UnixNano())
+			seed := kvSweepSeed(ms.shardID, n.cfg.BootID, clk.Now().UnixNano())
 			cursors[ms.shardID] = kvstore.SweepStartCursor(seed)
 			initialized[ms.shardID] = true
 		}
-		shardStart := time.Now()
+		shardStartMono := clk.MonoNow()
 		for pass := 0; pass < maxAdaptiveSweepPasses; pass++ {
 			if ctx.Err() != nil {
 				return
 			}
-			if pass > 0 && time.Since(shardStart) >= maxAdaptiveSweepTimePerShard {
+			if pass > 0 && clk.MonoNow()-shardStartMono >= maxAdaptiveSweepTimePerShard {
 				break
 			}
 			if pass > 0 && (ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil) {
