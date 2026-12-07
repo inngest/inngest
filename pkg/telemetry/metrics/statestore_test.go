@@ -49,29 +49,60 @@ func TestStatestoreMetrics(t *testing.T) {
 		"rpc_received_bytes_total":         {fn: IncrStatestoreRPCReceivedBytesCounter, unit: "By"},
 		"rejections_total":                 {fn: IncrStatestoreRejectionsCounter},
 		"payload_bytes_total":              {fn: IncrStatestorePayloadBytesCounter, unit: "By"},
-		"transport_dials_total":            {fn: IncrStatestoreTransportDialsCounter},
-		"transport_cancel_frames_total":    {fn: IncrStatestoreTransportCancelFramesCounter},
-		"cold_reads_total":                 {fn: IncrStatestoreColdReadsCounter},
-		"cold_flushes_total":               {fn: IncrStatestoreColdFlushesCounter},
-		"cold_flush_bytes_total":           {fn: IncrStatestoreColdFlushBytesCounter, unit: "By"},
-		"cold_defrags_total":               {fn: IncrStatestoreColdDefragsCounter},
-		"wal_bytes_written_total":          {fn: IncrStatestoreWALBytesWrittenCounter, unit: "By"},
+		"transport_dials_total":                {fn: IncrStatestoreTransportDialsCounter},
+		"transport_cancel_frames_total":        {fn: IncrStatestoreTransportCancelFramesCounter},
+		"transport_overloads_total":            {fn: IncrStatestoreTransportOverloadsCounter},
+		"transport_accept_errors_total":        {fn: IncrStatestoreTransportAcceptErrorsCounter},
+		"transport_stream_errors_total":        {fn: IncrStatestoreTransportStreamErrorsCounter},
+		"cold_reads_total":                     {fn: IncrStatestoreColdReadsCounter},
+		"cold_flushes_total":                   {fn: IncrStatestoreColdFlushesCounter},
+		"cold_flush_bytes_total":               {fn: IncrStatestoreColdFlushBytesCounter, unit: "By"},
+		"cold_defrags_total":                   {fn: IncrStatestoreColdDefragsCounter},
+		"wal_bytes_written_total":              {fn: IncrStatestoreWALBytesWrittenCounter, unit: "By"},
 		"wal_batches_total":                    {fn: IncrStatestoreWALBatchesCounter},
+		"wal_errors_total":                     {fn: IncrStatestoreWALErrorsCounter},
+		"wal_reclaims_total":                   {fn: IncrStatestoreWALReclaimsCounter},
+		"wal_reclaimed_segments_total":         {fn: IncrStatestoreWALReclaimedSegmentsCounter},
 		"run_index_early_tomb_evictions_total": {fn: IncrStatestoreRunIndexEarlyTombEvictionsCounter},
 		"run_index_soft_rejects_total":         {fn: IncrStatestoreRunIndexSoftRejectsCounter},
-		"kv_overlay_pressure_wakes_total":  {fn: IncrStatestoreKVOverlayPressureWakesCounter},
-		"kv_persist_errors_total":          {fn: IncrStatestoreKVPersistErrorsCounter},
-		"kv_sweep_runs_total":              {fn: IncrStatestoreKVSweepRunsCounter},
-		"kv_sweep_keys_deleted_total":      {fn: IncrStatestoreKVSweepKeysDeletedCounter},
-		"kv_sweep_errors_total":            {fn: IncrStatestoreKVSweepErrorsCounter},
-		"fences_total":                     {fn: IncrStatestoreFencesCounter},
-		"catchup_transfers_total":          {fn: IncrStatestoreCatchupTransfersCounter},
-		"catchup_transfer_bytes_total":     {fn: IncrStatestoreCatchupTransferBytesCounter, unit: "By"},
-		"lease_renewals_total":             {fn: IncrStatestoreLeaseRenewalsCounter},
-		"slow_follower_events_total":       {fn: IncrStatestoreSlowFollowerEventsCounter},
-		"isr_changes_total":                {fn: IncrStatestoreISRChangesCounter},
-		"tombstone_outbox_retries_total":   {fn: IncrStatestoreTombstoneOutboxRetriesCounter},
-		"tombstone_outbox_delivered_total": {fn: IncrStatestoreTombstoneOutboxDeliveredCounter},
+		"run_maintenance_errors_total":         {fn: IncrStatestoreRunMaintenanceErrorsCounter},
+		"kv_overlay_pressure_wakes_total":      {fn: IncrStatestoreKVOverlayPressureWakesCounter},
+		"kv_persist_errors_total":              {fn: IncrStatestoreKVPersistErrorsCounter},
+		"kv_sweep_runs_total":                  {fn: IncrStatestoreKVSweepRunsCounter},
+		"kv_sweep_keys_deleted_total":          {fn: IncrStatestoreKVSweepKeysDeletedCounter},
+		"kv_sweep_errors_total":                {fn: IncrStatestoreKVSweepErrorsCounter},
+		"kv_apply_errors_total":                {fn: IncrStatestoreKVApplyErrorsCounter},
+		"kv_pebble_bg_errors_total":            {fn: IncrStatestoreKVPebbleBgErrorsCounter},
+		"kv_pebble_write_stalls_total":         {fn: IncrStatestoreKVPebbleWriteStallsCounter},
+		"kv_flush_errors_total":                {fn: IncrStatestoreKVFlushErrorsCounter},
+		"idem_persist_errors_total":            {fn: IncrStatestoreIdemPersistErrorsCounter},
+		"idem_pebble_bg_errors_total":          {fn: IncrStatestoreIdemPebbleBgErrorsCounter},
+		"idem_pebble_write_stalls_total":       {fn: IncrStatestoreIdemPebbleWriteStallsCounter},
+		"fences_total":                         {fn: IncrStatestoreFencesCounter},
+		"catchup_transfers_total":              {fn: IncrStatestoreCatchupTransfersCounter},
+		"catchup_transfer_bytes_total":         {fn: IncrStatestoreCatchupTransferBytesCounter, unit: "By"},
+		"catchup_failures_total":               {fn: IncrStatestoreCatchupFailuresCounter},
+		"catchup_retries_total":                {fn: IncrStatestoreCatchupRetriesCounter},
+		"tail_subscriber_overflows_total":      {fn: IncrStatestoreTailSubscriberOverflowsCounter},
+		"repl_batch_errors_total":              {fn: IncrStatestoreReplBatchErrorsCounter},
+		"repl_budget_blocks_total":             {fn: IncrStatestoreReplBudgetBlocksCounter},
+		"follower_divergences_total":           {fn: IncrStatestoreFollowerDivergencesCounter},
+		"replica_proposals_total":              {fn: IncrStatestoreReplicaProposalsCounter},
+		"controller_steps_total":               {fn: IncrStatestoreControllerStepsCounter},
+		"controller_actions_total":             {fn: IncrStatestoreControllerActionsCounter},
+		"controller_failover_blocked_total":    {fn: IncrStatestoreControllerFailoverBlockedCounter},
+		"lease_renewals_total":                 {fn: IncrStatestoreLeaseRenewalsCounter},
+		"lease_renewal_errors_total":           {fn: IncrStatestoreLeaseRenewalErrorsCounter},
+		"reconcile_total":                      {fn: IncrStatestoreReconcileCounter},
+		"shard_mount_errors_total":             {fn: IncrStatestoreShardMountErrorsCounter},
+		"node_register_attempts_total":         {fn: IncrStatestoreNodeRegisterAttemptsCounter},
+		"remote_coord_watch_errors_total":      {fn: IncrStatestoreRemoteCoordWatchErrorsCounter},
+		"slow_follower_events_total":           {fn: IncrStatestoreSlowFollowerEventsCounter},
+		"isr_changes_total":                    {fn: IncrStatestoreISRChangesCounter},
+		"tombstone_outbox_retries_total":       {fn: IncrStatestoreTombstoneOutboxRetriesCounter},
+		"tombstone_outbox_delivered_total":     {fn: IncrStatestoreTombstoneOutboxDeliveredCounter},
+		"tombstone_outbox_failures_total":      {fn: IncrStatestoreTombstoneOutboxFailuresCounter},
+		"tombstone_reemit_runs_total":          {fn: IncrStatestoreTombstoneReemitRunsCounter},
 	}
 
 	type gaugeCase struct {
@@ -81,8 +112,10 @@ func TestStatestoreMetrics(t *testing.T) {
 	gauges := map[string]gaugeCase{
 		"rpc_in_flight":                  {fn: GaugeStatestoreRPCInFlight},
 		"rpc_connections":                {fn: GaugeStatestoreRPCConnections},
-		"transport_handler_slots_in_use": {fn: GaugeStatestoreTransportHandlerSlotsInUse},
-		"live_records":                   {fn: GaugeStatestoreLiveRecords},
+		"transport_handler_slots_in_use":    {fn: GaugeStatestoreTransportHandlerSlotsInUse},
+		"transport_bulk_recv_bytes":         {fn: GaugeStatestoreTransportBulkRecvBytes, unit: "By"},
+		"transport_bulk_recv_limit_bytes":   {fn: GaugeStatestoreTransportBulkRecvLimitBytes, unit: "By"},
+		"live_records":                      {fn: GaugeStatestoreLiveRecords},
 		"hot_slab_bytes":                    {fn: GaugeStatestoreHotSlabBytes, unit: "By"},
 		"hot_slab_capacity_bytes":           {fn: GaugeStatestoreHotSlabCapacityBytes, unit: "By"},
 		"hot_slab_free_slabs":               {fn: GaugeStatestoreHotSlabFreeSlabs},
@@ -95,22 +128,32 @@ func TestStatestoreMetrics(t *testing.T) {
 		"run_index_max_sprig_fill_permille": {fn: GaugeStatestoreRunIndexMaxSprigFillPermille},
 		"cold_disk_bytes":                   {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
 		"cold_blocks":                       {fn: GaugeStatestoreColdBlocks},
+		"cold_halted":                       {fn: GaugeStatestoreColdHalted},
 		"wal_bytes":                         {fn: GaugeStatestoreWALBytes, unit: "By"},
 		"wal_segments":                      {fn: GaugeStatestoreWALSegments},
-		"kv_overlay_bytes":               {fn: GaugeStatestoreKVOverlayBytes, unit: "By"},
-		"kv_overlay_budget_bytes":        {fn: GaugeStatestoreKVOverlayBudgetBytes, unit: "By"},
-		"kv_apply_lag_lsn":               {fn: GaugeStatestoreKVApplyLagLSN},
-		"kv_persist_latency_ms":          {fn: GaugeStatestoreKVPersistLatencyMS, unit: "ms"},
-		"kv_persist_latency_us":          {fn: GaugeStatestoreKVPersistLatencyUS, unit: "us"},
-		"shards":                         {fn: GaugeStatestoreShards},
-		"shards_under_replicated":        {fn: GaugeStatestoreShardsUnderReplicated},
-		"shards_single_copy":             {fn: GaugeStatestoreShardsSingleCopy},
-		"primaries_not_open":             {fn: GaugeStatestorePrimariesNotOpen},
-		"node_degraded":                  {fn: GaugeStatestoreNodeDegraded},
-		"table_version":                  {fn: GaugeStatestoreTableVersion},
-		"replication_lag_lsn_max":        {fn: GaugeStatestoreReplicationLagLSNMax},
-		"replication_lag_bytes_max":      {fn: GaugeStatestoreReplicationLagBytesMax, unit: "By"},
-		"tombstone_outbox_depth":         {fn: GaugeStatestoreTombstoneOutboxDepth},
+		"wal_halted":                        {fn: GaugeStatestoreWALHalted},
+		"wal_autosync_shards":               {fn: GaugeStatestoreWALAutoSyncShards},
+		"disk_free_bytes":                   {fn: GaugeStatestoreDiskFreeBytes, unit: "By"},
+		"disk_total_bytes":                  {fn: GaugeStatestoreDiskTotalBytes, unit: "By"},
+		"kv_overlay_bytes":                  {fn: GaugeStatestoreKVOverlayBytes, unit: "By"},
+		"kv_overlay_budget_bytes":           {fn: GaugeStatestoreKVOverlayBudgetBytes, unit: "By"},
+		"kv_apply_lag_lsn":                  {fn: GaugeStatestoreKVApplyLagLSN},
+		"kv_persist_latency_ms":             {fn: GaugeStatestoreKVPersistLatencyMS, unit: "ms"},
+		"kv_persist_latency_us":             {fn: GaugeStatestoreKVPersistLatencyUS, unit: "us"},
+		"kv_pebble_write_stalls_active":     {fn: GaugeStatestoreKVPebbleWriteStallsActive},
+		"idem_overlay_items":                {fn: GaugeStatestoreIdemOverlayItems},
+		"shards":                            {fn: GaugeStatestoreShards},
+		"shards_under_replicated":           {fn: GaugeStatestoreShardsUnderReplicated},
+		"shards_single_copy":                {fn: GaugeStatestoreShardsSingleCopy},
+		"primaries_not_open":                {fn: GaugeStatestorePrimariesNotOpen},
+		"node_degraded":                     {fn: GaugeStatestoreNodeDegraded},
+		"table_version":                     {fn: GaugeStatestoreTableVersion},
+		"replication_lag_lsn_max":           {fn: GaugeStatestoreReplicationLagLSNMax},
+		"replication_lag_bytes_max":         {fn: GaugeStatestoreReplicationLagBytesMax, unit: "By"},
+		"repl_byte_budget_used_bytes":       {fn: GaugeStatestoreReplByteBudgetUsedBytes, unit: "By"},
+		"repl_byte_budget_limit_bytes":      {fn: GaugeStatestoreReplByteBudgetLimitBytes, unit: "By"},
+		"lease_min_remaining_ms":            {fn: GaugeStatestoreLeaseMinRemainingMS, unit: "ms"},
+		"tombstone_outbox_depth":            {fn: GaugeStatestoreTombstoneOutboxDepth},
 	}
 
 	type histCase struct {
@@ -308,6 +351,11 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreTransportDialsCounter(ctx, 1, cOpt)
 	GaugeStatestoreTransportHandlerSlotsInUse(ctx, 4, gOpt)
 	IncrStatestoreTransportCancelFramesCounter(ctx, 1, cOpt)
+	GaugeStatestoreTransportBulkRecvBytes(ctx, 1024, gOpt)
+	GaugeStatestoreTransportBulkRecvLimitBytes(ctx, 65536, gOpt)
+	IncrStatestoreTransportOverloadsCounter(ctx, 1, cOpt)
+	IncrStatestoreTransportAcceptErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreTransportStreamErrorsCounter(ctx, 1, cOpt)
 
 	GaugeStatestoreLiveRecords(ctx, 10, gOpt)
 	GaugeStatestoreHotSlabBytes(ctx, 4096, gOpt)
@@ -322,8 +370,10 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreRunIndexMaxSprigFillPermille(ctx, 250, gOpt)
 	IncrStatestoreRunIndexEarlyTombEvictionsCounter(ctx, 1, cOpt)
 	IncrStatestoreRunIndexSoftRejectsCounter(ctx, 1, cOpt)
+	IncrStatestoreRunMaintenanceErrorsCounter(ctx, 1, cOpt)
 	GaugeStatestoreColdDiskBytes(ctx, 8192, gOpt)
 	GaugeStatestoreColdBlocks(ctx, 2, gOpt)
+	GaugeStatestoreColdHalted(ctx, 0, gOpt)
 	IncrStatestoreColdReadsCounter(ctx, 1, cOpt)
 	HistogramStatestoreColdReadDuration(ctx, 500*time.Microsecond, hOpt)
 	IncrStatestoreColdFlushesCounter(ctx, 1, cOpt)
@@ -336,6 +386,13 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreWALBytesWrittenCounter(ctx, 512, cOpt)
 	IncrStatestoreWALBatchesCounter(ctx, 1, cOpt)
 	HistogramStatestoreWALFsyncDuration(ctx, 200*time.Microsecond, hOpt)
+	GaugeStatestoreWALHalted(ctx, 0, gOpt)
+	IncrStatestoreWALErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreWALReclaimsCounter(ctx, 1, cOpt)
+	IncrStatestoreWALReclaimedSegmentsCounter(ctx, 1, cOpt)
+	GaugeStatestoreWALAutoSyncShards(ctx, 4, gOpt)
+	GaugeStatestoreDiskFreeBytes(ctx, 1024*1024, gOpt)
+	GaugeStatestoreDiskTotalBytes(ctx, 2048*1024, gOpt)
 
 	GaugeStatestoreKVOverlayBytes(ctx, 4096, gOpt)
 	GaugeStatestoreKVOverlayBudgetBytes(ctx, 65536, gOpt)
@@ -348,6 +405,15 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreKVSweepRunsCounter(ctx, 1, cOpt)
 	IncrStatestoreKVSweepKeysDeletedCounter(ctx, 12, cOpt)
 	IncrStatestoreKVSweepErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreKVApplyErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreKVPebbleBgErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreKVPebbleWriteStallsCounter(ctx, 1, cOpt)
+	GaugeStatestoreKVPebbleWriteStallsActive(ctx, 0, gOpt)
+	IncrStatestoreKVFlushErrorsCounter(ctx, 1, cOpt)
+	GaugeStatestoreIdemOverlayItems(ctx, 5, gOpt)
+	IncrStatestoreIdemPersistErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreIdemPebbleBgErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreIdemPebbleWriteStallsCounter(ctx, 1, cOpt)
 
 	GaugeStatestoreShards(ctx, 4, gOpt)
 	GaugeStatestoreShardsUnderReplicated(ctx, 0, gOpt)
@@ -371,17 +437,37 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreTombstoneOutboxDepth(ctx, 3, gOpt)
 	IncrStatestoreTombstoneOutboxRetriesCounter(ctx, 1, cOpt)
 	IncrStatestoreTombstoneOutboxDeliveredCounter(ctx, 2, cOpt)
+	IncrStatestoreTombstoneOutboxFailuresCounter(ctx, 1, cOpt)
+	IncrStatestoreTombstoneReemitRunsCounter(ctx, 1, cOpt)
+	IncrStatestoreCatchupFailuresCounter(ctx, 1, cOpt)
+	IncrStatestoreCatchupRetriesCounter(ctx, 1, cOpt)
+	IncrStatestoreTailSubscriberOverflowsCounter(ctx, 1, cOpt)
+	IncrStatestoreReplBatchErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreReplBudgetBlocksCounter(ctx, 1, cOpt)
+	GaugeStatestoreReplByteBudgetUsedBytes(ctx, 1024, gOpt)
+	GaugeStatestoreReplByteBudgetLimitBytes(ctx, 65536, gOpt)
+	IncrStatestoreFollowerDivergencesCounter(ctx, 1, cOpt)
+	IncrStatestoreReplicaProposalsCounter(ctx, 1, cOpt)
+	IncrStatestoreControllerStepsCounter(ctx, 1, cOpt)
+	IncrStatestoreControllerActionsCounter(ctx, 1, cOpt)
+	IncrStatestoreControllerFailoverBlockedCounter(ctx, 1, cOpt)
+	IncrStatestoreReconcileCounter(ctx, 1, cOpt)
+	IncrStatestoreShardMountErrorsCounter(ctx, 1, cOpt)
+	IncrStatestoreLeaseRenewalErrorsCounter(ctx, 1, cOpt)
+	GaugeStatestoreLeaseMinRemainingMS(ctx, 5000, gOpt)
+	IncrStatestoreNodeRegisterAttemptsCounter(ctx, 1, cOpt)
+	IncrStatestoreRemoteCoordWatchErrorsCounter(ctx, 1, cOpt)
 
 	families, err := promReg.Gather()
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	// Expect every metric family to gather cleanly (73 statestore metrics + target_info).
+	// Expect every metric family to gather cleanly (116 statestore metrics + target_info).
 	var statestoreCount int
 	for _, fam := range families {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
 	}
-	require.Equal(t, 73, statestoreCount)
+	require.Equal(t, 116, statestoreCount)
 }
