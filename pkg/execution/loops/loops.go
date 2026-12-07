@@ -52,14 +52,22 @@ const (
 	ReturnStepID = "inngest.loop.return"
 )
 
+// InboxWatermark records the unread count and arrival-sequence watermark of
+// one inbox at the start of a loop run.  PeekUpTo(MaxSeq) returns only events
+// that were already in the inbox when the run started.
+type InboxWatermark struct {
+	Count  int    `json:"count"`
+	MaxSeq uint64 `json:"max_seq"`
+}
+
 // InboxSnapshot is saved per run in InboxStore on the first request of a loop
-// run.  Inboxes has the ids of the unread events of each inbox at that time,
-// oldest first.  every request of the run and the inbox API give the SDK only
-// these events, so a retry sees the same events and never an event that
-// arrived later.
+// run.  Inboxes records each subscribed inbox's unread count and
+// arrival-sequence watermark at that time.  every request of the run and the
+// inbox API give the SDK only events up to MaxSeq, so a retry sees the same
+// events and never an event that arrived later.
 type InboxSnapshot struct {
-	LoopID  ulid.ULID              `json:"loop_id"`
-	Inboxes map[string][]ulid.ULID `json:"inboxes"`
+	LoopID  ulid.ULID                 `json:"loop_id"`
+	Inboxes map[string]InboxWatermark `json:"inboxes"`
 }
 
 // input kinds say why a run was started.  the executor derives one from
@@ -354,6 +362,10 @@ type Snapshot struct {
 	// each commit.  a record that Open created and no run has committed is
 	// at 0.
 	Counter int64
+	// Version is the monotonic kv version of the entry returned by Open,
+	// Load, or Commit.  passing it back to Commit, End, or Expire enables a
+	// single compare-and-set without re-reading the record.
+	Version int64
 	// UpdatedAt is when the last Open or Commit wrote the record.  a Touch
 	// does not change it.
 	UpdatedAt time.Time
@@ -368,22 +380,18 @@ func (s Snapshot) IsExpired(now time.Time) bool {
 	return !s.ExpiresAt.IsZero() && !s.ExpiresAt.After(now)
 }
 
-// Commit represents a commit to the loops state, which happens at the end of a function
-// run.  each loop is an iteration over a snapshot of state by a single run.
+// Commit represents a commit to the loops state, which happens at the end of a
+// function run.  each loop is an iteration over a Base snapshot by a single run.
 type Commit struct {
-	ID    ID
+	// Base is the snapshot the run loaded.  Commit writes with a single
+	// compare-and-set on Base.Version, preserving Base.LoopID and using
+	// Base.State and Base.Card when State or Card is nil.
+	Base  Snapshot
 	RunID domain.RunID
-	// LoopID is the LoopID of the snapshot the run loaded.  when non-zero,
-	// the commit fails with ErrConflict if the stored record has a different
-	// LoopID.
-	LoopID ulid.ULID
-	// Counter is the Counter of the snapshot the run loaded.  the commit
-	// happens only when the store is still at it.
-	Counter int64
-	// State is the new state.  nil leaves the state unchanged.  for empty
+	// State is the new state.  nil leaves Base.State unchanged.  for empty
 	// state write the JSON object "{}".
 	State json.RawMessage
-	// Card is the new status card.  nil leaves the card unchanged; "null"
+	// Card is the new status card.  nil leaves Base.Card unchanged; "null"
 	// clears it.
 	Card json.RawMessage
 	// ExpiresAt sets the instance's expiry deadline.  zero clears the deadline.

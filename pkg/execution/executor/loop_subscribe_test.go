@@ -16,10 +16,13 @@ import (
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/execution/state/kv"
+	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/oklog/ulid/v2"
+	"github.com/redis/rueidis"
 	"github.com/stretchr/testify/require"
 )
 
@@ -291,7 +294,7 @@ func TestLoopInboxRead(t *testing.T) {
 	h.withLoopCleanup(t)
 	loopID := h.subscribeOrders(t)
 	first := h.pushOrder(t, loopID, 1)
-	second := h.pushOrder(t, loopID, 2)
+	h.pushOrder(t, loopID, 2)
 	wantMeta := map[string]driver.SDKLoopInbox{
 		testInbox: {Count: 2},
 	}
@@ -326,16 +329,22 @@ func TestLoopInboxRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 
-	// InboxStore holds the per-run snapshot (not run state actions/stack).
+	// InboxStore holds the per-run watermark snapshot (not run state actions/stack).
 	tenant := h.loopID("user-1").Tenant
+	inStat, err := h.e.loopInbox.Stat(h.ctx, loops.Inbox{
+		Tenant: tenant,
+		LoopID: loopID,
+		Name:   testInbox,
+	})
+	require.NoError(t, err)
 	savedSnap, err := h.e.loopInbox.LoadSnapshot(h.ctx, tenant, id.RunID)
 	require.NoError(t, err)
 	require.Equal(t, loops.InboxSnapshot{
 		LoopID: loopID,
-		Inboxes: map[string][]ulid.ULID{
+		Inboxes: map[string]loops.InboxWatermark{
 			testInbox: {
-				first.ID,
-				second.ID,
+				Count:  2,
+				MaxSeq: inStat.LastSeq,
 			},
 		},
 	}, savedSnap)
@@ -809,4 +818,121 @@ func TestLoopInboxSnapshotDeletedOnFailure(t *testing.T) {
 
 	_, err = h.e.loopInbox.LoadSnapshot(h.ctx, h.loopID("user-1").Tenant, id.RunID)
 	require.ErrorIs(t, err, loops.ErrSnapshotNotFound)
+}
+
+type instrumentedInboxKV struct {
+	kv.Store
+	kv.ListStore
+}
+
+// TestLoopReturnSingleSubReadAndBlindCAS verifies end-to-end KV operation
+// counts during loop runs:
+//   - Touch uses Extend (0 Get, 0 Set on loops).
+//   - Happy-path Commit and End use blind CAS (no extra Get on loops).
+//   - loopInboxMeta uses Stat instead of Peek on loop_inbox.
+//   - LoopReturn with both Subscribe and Unsubscribe reads loop_subs at most once.
+func TestLoopReturnSingleSubReadAndBlindCAS(t *testing.T) {
+	h := newLoopHarness(t)
+	h.withLoopCleanup(t)
+	loopID := h.subscribeOrders(t)
+	h.pushOrder(t, loopID, 1)
+
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{h.mr.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(rc.Close)
+
+	type opKey struct {
+		ns string
+		op kv.Op
+	}
+	counts := map[opKey]int{}
+	hook := kv.HookFunc(func(_ context.Context, op kv.Operation) {
+		counts[opKey{ns: op.Namespace, op: op.Op}]++
+	})
+	rawKV := kvredis.New(rc, "")
+	h.e.loops = loops.NewStore(kv.Instrument(rawKV, hook))
+	h.store = h.e.loops
+	h.e.loopInbox = loops.NewInboxStore(instrumentedInboxKV{
+		Store:     kv.Instrument(rawKV, hook),
+		ListStore: kv.InstrumentList(rawKV, hook),
+	})
+
+	// Run 1: tick run that both unsubscribes and subscribes (including
+	// re-subscribing the unsubscribed inbox name).
+	tick := h.tick(t)
+	req, id := h.request(tick)
+	_, _, err = h.e.Schedule(h.ctx, req)
+	require.NoError(t, err)
+
+	clear(counts)
+	d := &loopInboxDriver{
+		calls: [][]*state.GeneratorOpcode{
+			{
+				loopReturnOp(t, state.LoopReturn{
+					State:       json.RawMessage(`{"n":2}`),
+					Unsubscribe: []string{testInbox},
+					Subscribe: []state.LoopSubscribe{
+						{
+							ID:    testInbox,
+							Event: testInboxEvent,
+							If:    testInboxIf,
+						},
+						{
+							ID:    "shipments",
+							Event: "app/shipment.created",
+						},
+					},
+				}),
+			},
+		},
+	}
+	h.e.driverv1 = map[string]driver.DriverV1{d.Name(): d}
+	resp, err := h.execute(t, id)
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+
+	// Loop record: 1 Get in loopRequest, 1 Extend in Touch, 1 Set in blind Commit.
+	require.Equal(t, 1, counts[opKey{ns: loops.Namespace, op: kv.OpGet}])
+	require.Equal(t, 1, counts[opKey{ns: loops.Namespace, op: kv.OpExtend}])
+	require.Equal(t, 1, counts[opKey{ns: loops.Namespace, op: kv.OpSet}])
+
+	// Inbox metadata: 1 Stat, 0 Peek on loop_inbox.
+	require.Equal(t, 1, counts[opKey{ns: loops.InboxNamespace, op: kv.OpStat}])
+	require.Equal(t, 0, counts[opKey{ns: loops.InboxNamespace, op: kv.OpPeek}])
+
+	// Subscriptions: 1 read in loopInboxMeta + 1 single read in LoopReturn
+	// (despite having checkLoopSubscriptionCount, Unsubscribe, and Subscribe).
+	require.Equal(t, 2, counts[opKey{ns: loops.SubscriptionNamespace, op: kv.OpPeek}])
+	require.Equal(t, []string{testInbox, "shipments"}, h.subscriptionNames(t, loopID))
+
+	// Run 2: End the loop; verify 1 Get in loopRequest, 1 Extend in Touch,
+	// and 1 blind Delete in End (0 extra Gets).
+	tick2 := h.tick(t)
+	req2, id2 := h.request(tick2)
+	_, _, err = h.e.Schedule(h.ctx, req2)
+	require.NoError(t, err)
+
+	clear(counts)
+	d2 := &loopInboxDriver{
+		calls: [][]*state.GeneratorOpcode{
+			{
+				loopReturnOp(t, state.LoopReturn{
+					State: json.RawMessage(`{"done":true}`),
+					End:   true,
+				}),
+			},
+		},
+	}
+	h.e.driverv1 = map[string]driver.DriverV1{d2.Name(): d2}
+	resp2, err := h.execute(t, id2)
+	require.NoError(t, err)
+	require.Nil(t, resp2.Err)
+
+	require.Equal(t, 1, counts[opKey{ns: loops.Namespace, op: kv.OpGet}])
+	require.Equal(t, 1, counts[opKey{ns: loops.Namespace, op: kv.OpExtend}])
+	require.Equal(t, 0, counts[opKey{ns: loops.Namespace, op: kv.OpSet}])
+	require.Equal(t, 1, counts[opKey{ns: loops.Namespace, op: kv.OpDelete}])
 }

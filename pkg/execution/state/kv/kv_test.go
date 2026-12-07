@@ -112,12 +112,18 @@ func TestKeyValidate(t *testing.T) {
 func TestApplyOptions(t *testing.T) {
 	o := ApplyOptions()
 	require.Nil(t, o.Expected)
+	require.Nil(t, o.ExpectedExpiresAt)
 	require.Zero(t, o.TTL)
+	require.True(t, o.ExpiresAt.IsZero())
 
-	o = ApplyOptions(WithExpected(0), WithTTL(time.Minute))
+	exp := time.Now().Add(time.Hour).UTC()
+	o = ApplyOptions(WithExpected(0), WithTTL(time.Minute), WithExpiresAt(exp), WithExpectedExpiresAt(exp))
 	require.NotNil(t, o.Expected)
 	require.Equal(t, int64(0), *o.Expected)
 	require.Equal(t, time.Minute, o.TTL)
+	require.True(t, exp.Equal(o.ExpiresAt))
+	require.NotNil(t, o.ExpectedExpiresAt)
+	require.True(t, exp.Equal(*o.ExpectedExpiresAt))
 
 	o = ApplyOptions(WithExpected(3), WithExpected(7))
 	require.Equal(t, int64(7), *o.Expected)

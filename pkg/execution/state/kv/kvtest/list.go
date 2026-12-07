@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/domain"
@@ -30,6 +31,8 @@ func RunListStore(t *testing.T, newStore func(t *testing.T) kv.ListStore) {
 		"MaxBytes":             listMaxBytes,
 		"Missing":              listMissing,
 		"Clear":                listClear,
+		"StatAndPeekUpTo":      listStatAndPeekUpTo,
+		"MonotonicSeqOnClear":  listMonotonicSeqOnClear,
 		"ConcurrentMaxItems":   listConcurrentMaxItems,
 		"ConcurrentMaxBytes":   listConcurrentMaxBytes,
 		"ConcurrentDuplicate":  listConcurrentDuplicate,
@@ -291,6 +294,121 @@ func listClear(t *testing.T, s kv.ListStore) {
 	// not a duplicate.
 	require.True(t, push(t, s, k, item(1)))
 	require.Equal(t, []string{item(1).ID}, ids(t, s, k))
+}
+
+func listStatAndPeekUpTo(t *testing.T, s kv.ListStore) {
+	ctx := context.Background()
+	k := newKey()
+
+	// missing list returns zero stat and empty PeekUpTo.
+	st, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Equal(t, kv.ListStat{}, st)
+	got, err := s.PeekUpTo(ctx, k, 100, 0)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	i1, i2, i3 := item(1), item(2), item(3)
+	require.True(t, push(t, s, k, i1))
+	require.True(t, push(t, s, k, i2))
+
+	st12, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Equal(t, 2, st12.Count)
+	require.Equal(t, int64(len(i1.Value)+len(i2.Value)), st12.Bytes)
+	require.Greater(t, st12.LastSeq, uint64(0))
+	require.True(t, st12.ExpiresAt.IsZero())
+
+	// push i3 after taking the watermark.
+	require.True(t, push(t, s, k, i3))
+	st123, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Equal(t, 3, st123.Count)
+	require.Equal(t, int64(len(i1.Value)+len(i2.Value)+len(i3.Value)), st123.Bytes)
+	require.Greater(t, st123.LastSeq, st12.LastSeq)
+
+	// peek returns items with strictly increasing arrival numbers.
+	all, err := s.Peek(ctx, k, 0)
+	require.NoError(t, err)
+	requireItems(t, []kv.Item{i1, i2, i3}, all)
+	require.Greater(t, all[0].Seq, uint64(0))
+	require.Greater(t, all[1].Seq, all[0].Seq)
+	require.Greater(t, all[2].Seq, all[1].Seq)
+	require.Equal(t, st12.LastSeq, all[1].Seq)
+	require.Equal(t, st123.LastSeq, all[2].Seq)
+
+	// maxSeq of 0 returns no items even when the list has items.
+	none, err := s.PeekUpTo(ctx, k, 0, 0)
+	require.NoError(t, err)
+	require.Empty(t, none)
+	noneLimited, err := s.PeekUpTo(ctx, k, 0, 10)
+	require.NoError(t, err)
+	require.Empty(t, noneLimited)
+
+	// bounded peek excludes items pushed after the watermark.
+	bounded, err := s.PeekUpTo(ctx, k, st12.LastSeq, 0)
+	require.NoError(t, err)
+	requireItems(t, []kv.Item{i1, i2}, bounded)
+
+	// bounded peek respects limit.
+	limited, err := s.PeekUpTo(ctx, k, st12.LastSeq, 1)
+	require.NoError(t, err)
+	requireItems(t, []kv.Item{i1}, limited)
+
+	// overwrite keeps the item's arrival number and updates Bytes.
+	updated := kv.Item{ID: i1.ID, Value: []byte(`{"n":1,"extra":true}`)}
+	require.True(t, push(t, s, k, updated, kv.WithOverwrite()))
+	stUpd, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Equal(t, 3, stUpd.Count)
+	require.Equal(t, int64(len(updated.Value)+len(i2.Value)+len(i3.Value)), stUpd.Bytes)
+	require.Equal(t, st123.LastSeq, stUpd.LastSeq)
+	bounded, err = s.PeekUpTo(ctx, k, st12.LastSeq, 0)
+	require.NoError(t, err)
+	requireItems(t, []kv.Item{updated, i2}, bounded)
+	require.Equal(t, all[0].Seq, bounded[0].Seq)
+
+	// partial remove updates Count and Bytes without lowering LastSeq.
+	require.NoError(t, s.Remove(ctx, k, []string{i1.ID, i2.ID}, kv.WithTTL(time.Hour)))
+	stAfterRem, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Equal(t, 1, stAfterRem.Count)
+	require.Equal(t, int64(len(i3.Value)), stAfterRem.Bytes)
+	require.Equal(t, st123.LastSeq, stAfterRem.LastSeq)
+	require.False(t, stAfterRem.ExpiresAt.IsZero())
+	bounded, err = s.PeekUpTo(ctx, k, st12.LastSeq, 0)
+	require.NoError(t, err)
+	require.Empty(t, bounded)
+
+	// removing the last item deletes the list so Stat returns the zero value.
+	require.NoError(t, s.Remove(ctx, k, []string{i3.ID}, kv.WithTTL(time.Hour)))
+	stEmpty, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Zero(t, stEmpty.Count)
+	require.Zero(t, stEmpty.Bytes)
+	require.Zero(t, stEmpty.LastSeq)
+	require.True(t, stEmpty.ExpiresAt.IsZero())
+	require.Equal(t, kv.ListStat{}, stEmpty)
+}
+
+func listMonotonicSeqOnClear(t *testing.T, s kv.ListStore) {
+	ctx := context.Background()
+	k := newKey()
+
+	prev := uint64(0)
+	for range 5 {
+		for i := range 3 {
+			require.True(t, push(t, s, k, item(i)))
+		}
+		st, err := s.Stat(ctx, k)
+		require.NoError(t, err)
+		require.Greater(t, st.LastSeq, prev)
+		items, err := s.Peek(ctx, k, 0)
+		require.NoError(t, err)
+		require.Greater(t, items[0].Seq, prev)
+		prev = st.LastSeq
+		require.NoError(t, s.Clear(ctx, k))
+	}
 }
 
 // pushAll starts one push per item at the same time and returns each

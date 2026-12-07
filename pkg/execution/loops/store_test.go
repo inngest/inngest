@@ -9,6 +9,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/domain"
+	"github.com/inngest/inngest/pkg/execution/state/kv"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/oklog/ulid/v2"
@@ -85,63 +86,50 @@ func TestOpenCreatesOnce(t *testing.T) {
 	// a commit preserves the loop id.
 	run := ulid.Make()
 	committed, err := s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   run,
-		LoopID:  snap.LoopID,
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"n":1}`),
+		Base:  snap,
+		RunID: run,
+		State: json.RawMessage(`{"n":1}`),
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), committed.Counter)
 	require.Equal(t, loopID, committed.LoopID)
 
-	// a commit with a mismatched loop id conflicts.
+	// a commit against an older snapshot conflicts.
 	_, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		LoopID:  ulid.Make(),
-		Counter: committed.Counter,
-		State:   json.RawMessage(`{"n":99}`),
+		Base:  snap,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"n":99}`),
 	})
 	require.ErrorIs(t, err, ErrConflict)
 
-	// a commit with unchanged state preserves the loop id.
+	// a commit with unchanged state preserves the loop id and state.
 	committed, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: committed.Counter,
+		Base:  committed,
+		RunID: ulid.Make(),
 	})
 	require.NoError(t, err)
 	require.Equal(t, loopID, committed.LoopID)
-
-	// a commit without a loop id preserves it from the record as well.
-	committed, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: committed.Counter,
-		State:   json.RawMessage(`{"n":2}`),
-	})
-	require.NoError(t, err)
-	require.Equal(t, loopID, committed.LoopID)
-	require.JSONEq(t, `{"n":2}`, string(committed.State))
+	require.JSONEq(t, `{"n":1}`, string(committed.State))
 
 	// open on an existing instance returns it unchanged.
 	again, err = s.Open(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, committed, again)
 
-	// an end with a mismatched loop id conflicts.
-	wrongEnd := committed
-	wrongEnd.LoopID = ulid.Make()
-	require.ErrorIs(t, s.End(ctx, wrongEnd), ErrConflict)
+	// an end with a stale snapshot conflicts.
+	require.ErrorIs(t, s.End(ctx, snap), ErrConflict)
 
-	// an end and a new open gives a new loop id.
+	// an end and a new open gives a new loop id and a strictly higher version.
 	require.NoError(t, s.End(ctx, committed))
 	fresh, err := s.Open(ctx, id)
 	require.NoError(t, err)
 	require.NotEqual(t, ulid.ULID{}, fresh.LoopID)
 	require.NotEqual(t, loopID, fresh.LoopID)
 	require.Equal(t, int64(0), fresh.Counter)
+	require.Greater(t, fresh.Version, committed.Version)
+
+	// an end with a snapshot from the earlier instance conflicts against the new instance.
+	require.ErrorIs(t, s.End(ctx, snap), ErrConflict)
 }
 
 func TestOpenUsesTenantTTL(t *testing.T) {
@@ -218,10 +206,9 @@ func TestCommit(t *testing.T) {
 
 	run1 := ulid.Make()
 	c1, err := s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   run1,
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"n":1}`),
+		Base:  snap,
+		RunID: run1,
+		State: json.RawMessage(`{"n":1}`),
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), c1.Counter)
@@ -238,9 +225,8 @@ func TestCommit(t *testing.T) {
 	// an unchanged commit bumps the counter and keeps the state.
 	run2 := ulid.Make()
 	c2, err := s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   run2,
-		Counter: c1.Counter,
+		Base:  c1,
+		RunID: run2,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(2), c2.Counter)
@@ -262,10 +248,9 @@ func TestCommitSameRunRetry(t *testing.T) {
 
 	run := ulid.Make()
 	c := Commit{
-		ID:      id,
-		RunID:   run,
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"n":1}`),
+		Base:  snap,
+		RunID: run,
+		State: json.RawMessage(`{"n":1}`),
 	}
 	first, err := s.Commit(ctx, c)
 	require.NoError(t, err)
@@ -283,10 +268,9 @@ func TestCommitSameRunRetry(t *testing.T) {
 	// a retry after another run committed is a conflict.
 	other := ulid.Make()
 	_, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   other,
-		Counter: first.Counter,
-		State:   json.RawMessage(`{"n":2}`),
+		Base:  first,
+		RunID: other,
+		State: json.RawMessage(`{"n":2}`),
 	})
 	require.NoError(t, err)
 	_, err = s.Commit(ctx, c)
@@ -301,18 +285,20 @@ func TestCommitStaleCounter(t *testing.T) {
 	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
 
+	stale := snap
+	stale.Version = snap.Version + 1
+	stale.Counter = snap.Counter + 1
+
 	_, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: snap.Counter + 1,
-		State:   json.RawMessage(`{"n":1}`),
+		Base:  stale,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"n":1}`),
 	})
 	require.ErrorIs(t, err, ErrConflict)
 
 	_, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: snap.Counter + 1,
+		Base:  stale,
+		RunID: ulid.Make(),
 	})
 	require.ErrorIs(t, err, ErrConflict)
 
@@ -323,10 +309,9 @@ func TestCommitStaleCounter(t *testing.T) {
 	// a commit to an ended instance is a conflict, not a create.
 	require.NoError(t, s.End(ctx, snap))
 	_, err = s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"n":1}`),
+		Base:  snap,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"n":1}`),
 	})
 	require.ErrorIs(t, err, ErrConflict)
 	_, err = s.Load(ctx, id)
@@ -342,10 +327,9 @@ func TestEndStaleCounter(t *testing.T) {
 	require.NoError(t, err)
 
 	committed, err := s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: snap.Counter,
-		State:   json.RawMessage(`{"n":1}`),
+		Base:  snap,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"n":1}`),
 	})
 	require.NoError(t, err)
 
@@ -373,6 +357,7 @@ func TestEndMissing(t *testing.T) {
 	require.ErrorIs(t, s.End(ctx, Snapshot{
 		ID:      id,
 		Counter: 3,
+		Version: 99,
 	}), ErrNotFound)
 }
 
@@ -386,11 +371,10 @@ func TestCommitTTL(t *testing.T) {
 	require.NoError(t, err)
 	requireTTL(t, r, key, OpenTTL+ExpiredTTL)
 
-	expires := time.Now().Add(time.Hour)
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
 	c1, err := s.Commit(ctx, Commit{
-		ID:        id,
+		Base:      snap,
 		RunID:     ulid.Make(),
-		Counter:   snap.Counter,
 		State:     json.RawMessage(`{"n":1}`),
 		ExpiresAt: expires,
 	})
@@ -403,9 +387,8 @@ func TestCommitTTL(t *testing.T) {
 
 	// a commit without an expiry stores zero and never expires.
 	c2, err := s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: c1.Counter,
+		Base:  c1,
+		RunID: ulid.Make(),
 	})
 	require.NoError(t, err)
 	require.True(t, c2.ExpiresAt.IsZero())
@@ -415,9 +398,8 @@ func TestCommitTTL(t *testing.T) {
 	// an expired record stays in the store until ExpiredTTL after its
 	// expiry.
 	c3, err := s.Commit(ctx, Commit{
-		ID:        id,
+		Base:      c2,
 		RunID:     ulid.Make(),
-		Counter:   c2.Counter,
 		ExpiresAt: time.Now().Add(time.Minute),
 	})
 	require.NoError(t, err)
@@ -446,7 +428,7 @@ func TestExpire(t *testing.T) {
 	require.NoError(t, err)
 
 	// Expire fails with ErrConflict if a Touch extended ExpiresAt.
-	touchedAt := time.Now().Add(2 * OpenTTL)
+	touchedAt := time.Now().Add(2 * OpenTTL).UTC().Truncate(time.Millisecond)
 	require.NoError(t, s.Touch(ctx, id, touchedAt))
 	require.ErrorIs(t, s.Expire(ctx, snap, time.Now().Add(OpenTTL+time.Minute)), ErrConflict)
 
@@ -454,22 +436,18 @@ func TestExpire(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, touchedAt.Equal(loaded.ExpiresAt))
 
-	// Expire fails with ErrConflict if loop id or counter doesn't match.
-	wrongLoopID := loaded
-	wrongLoopID.LoopID = ulid.Make()
+	// Expire fails with ErrConflict if version does not match.
+	wrongVersion := loaded
+	wrongVersion.Version++
 	expired := touchedAt.Add(time.Minute)
-	require.ErrorIs(t, s.Expire(ctx, wrongLoopID, expired), ErrConflict)
-
-	wrongCounter := loaded
-	wrongCounter.Counter++
-	require.ErrorIs(t, s.Expire(ctx, wrongCounter, expired), ErrConflict)
+	require.ErrorIs(t, s.Expire(ctx, wrongVersion, expired), ErrConflict)
 
 	// a record with no expiry never expires.
 	noExpiry := loaded
 	noExpiry.ExpiresAt = time.Time{}
 	require.ErrorIs(t, s.Expire(ctx, noExpiry, expired), ErrConflict)
 
-	// Expire succeeds when loop id, counter, and ExpiresAt all match.
+	// Expire succeeds when version and ExpiresAt match.
 	require.NoError(t, s.Expire(ctx, loaded, expired))
 	_, err = s.Load(ctx, id)
 	require.ErrorIs(t, err, ErrNotFound)
@@ -488,23 +466,22 @@ func TestTouch(t *testing.T) {
 	require.NoError(t, err)
 	run := ulid.Make()
 	committed, err := s.Commit(ctx, Commit{
-		ID:        id,
+		Base:      snap,
 		RunID:     run,
-		LoopID:    snap.LoopID,
-		Counter:   snap.Counter,
 		State:     json.RawMessage(`{"n":1}`),
 		ExpiresAt: time.Now().Add(time.Minute),
 	})
 	require.NoError(t, err)
 
 	// a touch moves the stored expiry and leaves the counter and state as they are.
-	expires := time.Now().Add(time.Hour)
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
 	require.NoError(t, s.Touch(ctx, id, expires))
 	requireTTL(t, r, key, time.Hour+ExpiredTTL)
 	loaded, err := s.Load(ctx, id)
 	require.NoError(t, err)
 	require.True(t, expires.Equal(loaded.ExpiresAt))
 	require.Equal(t, committed.Counter, loaded.Counter)
+	require.Equal(t, committed.Version, loaded.Version)
 	require.Equal(t, committed.State, loaded.State)
 	require.Equal(t, committed.UpdatedAt, loaded.UpdatedAt)
 
@@ -514,11 +491,11 @@ func TestTouch(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, expires.Equal(loaded.ExpiresAt))
 
-	// a commit on the counter from before the touch is the next commit.
+	// a commit on the snapshot from before the touch succeeds because Extend
+	// does not change the kv version.
 	next, err := s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: committed.Counter,
+		Base:  committed,
+		RunID: ulid.Make(),
 	})
 	require.NoError(t, err)
 	require.Equal(t, committed.Counter+1, next.Counter)
@@ -545,7 +522,7 @@ func TestTouchOpened(t *testing.T) {
 	// a record with no commit stays at counter 0 with its null state.
 	snap, err := s.Open(ctx, id)
 	require.NoError(t, err)
-	expires := time.Now().Add(2 * OpenTTL)
+	expires := time.Now().Add(2 * OpenTTL).UTC().Truncate(time.Millisecond)
 	require.NoError(t, s.Touch(ctx, id, expires))
 	requireTTL(t, r, key, 2*OpenTTL+ExpiredTTL)
 
@@ -570,11 +547,10 @@ func TestExpiresAt(t *testing.T) {
 	require.Equal(t, snap, loaded)
 
 	// a commit stores the commit's expiry.
-	expires := time.Now().Add(time.Hour)
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond)
 	c1, err := s.Commit(ctx, Commit{
-		ID:        id,
+		Base:      snap,
 		RunID:     ulid.Make(),
-		Counter:   snap.Counter,
 		State:     json.RawMessage(`{"n":1}`),
 		ExpiresAt: expires,
 	})
@@ -585,7 +561,7 @@ func TestExpiresAt(t *testing.T) {
 	require.Equal(t, c1, loaded)
 
 	// a touch updates the stored expiry in utc.
-	touched := time.Now().Add(2 * time.Hour)
+	touched := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Millisecond)
 	require.NoError(t, s.Touch(ctx, id, touched))
 	loaded, err = s.Load(ctx, id)
 	require.NoError(t, err)
@@ -595,9 +571,8 @@ func TestExpiresAt(t *testing.T) {
 
 	// a commit with no expiry stores zero.
 	c2, err := s.Commit(ctx, Commit{
-		ID:      id,
-		RunID:   ulid.Make(),
-		Counter: c1.Counter,
+		Base:  c1,
+		RunID: ulid.Make(),
 	})
 	require.NoError(t, err)
 	require.True(t, c2.ExpiresAt.IsZero())
@@ -606,11 +581,10 @@ func TestExpiresAt(t *testing.T) {
 	require.Equal(t, c2, loaded)
 
 	// an expiry in another location is stored in utc.
-	local := time.Now().In(time.FixedZone("x", 3*60*60)).Add(time.Hour)
+	local := time.Now().In(time.FixedZone("x", 3*60*60)).Add(time.Hour).Truncate(time.Millisecond)
 	c3, err := s.Commit(ctx, Commit{
-		ID:        id,
+		Base:      c2,
 		RunID:     ulid.Make(),
-		Counter:   c2.Counter,
 		ExpiresAt: local,
 	})
 	require.NoError(t, err)
@@ -882,4 +856,97 @@ func TestInputFromEvent(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestStoreBlindCASAndTouchOpCounts(t *testing.T) {
+	ctx := context.Background()
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{r.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(rc.Close)
+
+	counts := map[kv.Op]int{}
+	resetCounts := func() {
+		clear(counts)
+	}
+	hook := kv.HookFunc(func(_ context.Context, op kv.Operation) {
+		counts[op.Op]++
+	})
+	s := NewStore(kv.Instrument(kvredis.New(rc, ""), hook))
+	id := testID()
+
+	snap, err := s.Open(ctx, id)
+	require.NoError(t, err)
+	require.Greater(t, snap.Version, int64(0))
+
+	// Touch does 0 Get, 0 Set, 1 Extend.
+	resetCounts()
+	touchedAt := time.Now().Add(2 * OpenTTL).UTC().Truncate(time.Millisecond)
+	require.NoError(t, s.Touch(ctx, id, touchedAt))
+	require.Equal(t, map[kv.Op]int{kv.OpExtend: 1}, counts)
+
+	// Happy-path blind Commit does 0 Get, 1 Set.
+	resetCounts()
+	run1 := ulid.Make()
+	c1, err := s.Commit(ctx, Commit{
+		Base:      snap,
+		RunID:     run1,
+		State:     json.RawMessage(`{"n":1}`),
+		Card:      json.RawMessage(`{"status":"ok"}`),
+		ExpiresAt: time.Now().Add(time.Hour).UTC().Truncate(time.Millisecond),
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[kv.Op]int{kv.OpSet: 1}, counts)
+	require.Equal(t, int64(1), c1.Counter)
+	require.Greater(t, c1.Version, snap.Version)
+
+	// Happy-path blind partial Commit (nil State and Card) also does 0 Get, 1 Set.
+	resetCounts()
+	run2 := ulid.Make()
+	c2, err := s.Commit(ctx, Commit{
+		Base:      c1,
+		RunID:     run2,
+		ExpiresAt: time.Now().Add(2 * time.Hour).UTC().Truncate(time.Millisecond),
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[kv.Op]int{kv.OpSet: 1}, counts)
+	require.JSONEq(t, `{"n":1}`, string(c2.State))
+	require.JSONEq(t, `{"status":"ok"}`, string(c2.Card))
+
+	// Same-run retry falls back to Get only on conflict and succeeds idempotently.
+	resetCounts()
+	c2Retry, err := s.Commit(ctx, Commit{
+		Base:      c1,
+		RunID:     run2,
+		ExpiresAt: time.Now().Add(2 * time.Hour).UTC().Truncate(time.Millisecond),
+	})
+	require.NoError(t, err)
+	require.Equal(t, c2, c2Retry)
+	require.Equal(t, map[kv.Op]int{kv.OpSet: 1, kv.OpGet: 1}, counts)
+
+	// Happy-path blind End does 0 Get, 1 Delete.
+	resetCounts()
+	require.NoError(t, s.End(ctx, c2))
+	require.Equal(t, map[kv.Op]int{kv.OpDelete: 1}, counts)
+
+	// Reopening the same key produces a strictly higher KV version, so a stale
+	// blind Commit from an earlier instance at Counter 0 conflicts instead of
+	// overwriting the new instance.
+	fresh, err := s.Open(ctx, id)
+	require.NoError(t, err)
+	require.Greater(t, fresh.Version, c2.Version)
+	_, err = s.Commit(ctx, Commit{
+		Base:  snap,
+		RunID: ulid.Make(),
+		State: json.RawMessage(`{"stale":true}`),
+	})
+	require.ErrorIs(t, err, ErrConflict)
+
+	// Happy-path blind Expire does 0 Get, 1 Delete.
+	resetCounts()
+	require.NoError(t, s.Expire(ctx, fresh, fresh.ExpiresAt.Add(time.Minute)))
+	require.Equal(t, map[kv.Op]int{kv.OpDelete: 1}, counts)
 }
