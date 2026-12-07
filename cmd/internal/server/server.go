@@ -3,6 +3,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -50,11 +51,9 @@ func ConnectGRPCConfig(ctx context.Context, cmd *cli.Command) (connectconfig.Con
 	), nil
 }
 
-// SetupTracers sends the user spans and the system spans of the process to
-// the server on port over OTLP HTTP.  systemEndpoint and systemURLPath send
-// the system spans elsewhere when they are not empty.  the tracers are
-// process-wide and can be set once, so a tracer read before SetupTracers stays
-// a no-op.  the returned function closes both tracers.
+// SetupTracers sends user spans to the local server. Only export system spans
+// when configured because the local server has no system trace receiver.
+// Both tracers are process-wide and must be set up before their first use.
 func SetupTracers(ctx context.Context, port int, systemEndpoint, systemURLPath string) (func(), error) {
 	endpoint := fmt.Sprintf("localhost:%d", port)
 	if err := itrace.NewUserTracer(ctx, itrace.TracerOpts{
@@ -66,18 +65,7 @@ func SetupTracers(ctx context.Context, port int, systemEndpoint, systemURLPath s
 		return nil, fmt.Errorf("could not set up the user tracer: %w", err)
 	}
 
-	if systemEndpoint == "" {
-		systemEndpoint = endpoint
-	}
-	if systemURLPath == "" {
-		systemURLPath = "/dev/traces/system"
-	}
-	if err := itrace.NewSystemTracer(ctx, itrace.TracerOpts{
-		ServiceName:   "tracing-system",
-		TraceEndpoint: systemEndpoint,
-		TraceURLPath:  systemURLPath,
-		Type:          itrace.TracerTypeOTLPHTTP,
-	}); err != nil {
+	if err := itrace.NewSystemTracer(ctx, systemTracerOpts(endpoint, systemEndpoint, systemURLPath)); err != nil {
 		_ = itrace.CloseUserTracer(ctx)
 		return nil, fmt.Errorf("could not set up the system tracer: %w", err)
 	}
@@ -86,6 +74,16 @@ func SetupTracers(ctx context.Context, port int, systemEndpoint, systemURLPath s
 		_ = itrace.CloseSystemTracer(ctx)
 		_ = itrace.CloseUserTracer(ctx)
 	}, nil
+}
+
+func systemTracerOpts(localEndpoint, endpoint, path string) itrace.TracerOpts {
+	opts := itrace.TracerOpts{ServiceName: "tracing-system", Type: itrace.TracerTypeNoop}
+	if endpoint != "" || path != "" {
+		opts.Type = itrace.TracerTypeOTLPHTTP
+		opts.TraceEndpoint = cmp.Or(endpoint, localEndpoint)
+		opts.TraceURLPath = cmp.Or(path, "/dev/traces/system")
+	}
+	return opts
 }
 
 // ExitAfterSignals exits the process with code 0 when it receives the
