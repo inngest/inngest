@@ -227,6 +227,48 @@ func (e *Engine) ClearNeedsCatchup() {
 	}
 }
 
+// EscalateStuckFenced transitions a fenced engine that is pinning the shared
+// WAL into NeedsCatchup so obsolete WAL segments can be reclaimed for healthy
+// shards. It durably persists install.inprogress BEFORE latching needsCatchup
+// or calling ForgetShard so a crash always reopens in NeedsCatchup rather than
+// recovering against reclaimed WAL segments. It returns (true, nil) only on the
+// actual false -> true transition into NeedsCatchup.
+func (e *Engine) EscalateStuckFenced() (bool, error) {
+	if e.closed.Load() {
+		return false, ErrEngineClosed
+	}
+	if !e.fenced.Load() || e.snapshotInstalling.Load() || e.needsCatchup.Load() {
+		return false, nil
+	}
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	e.reclaimMu.Lock()
+	defer e.reclaimMu.Unlock()
+	e.unfenceMu.Lock()
+	if e.closed.Load() {
+		e.unfenceMu.Unlock()
+		return false, ErrEngineClosed
+	}
+	if !e.fenced.Load() || e.snapshotInstalling.Load() || e.needsCatchup.Load() {
+		e.unfenceMu.Unlock()
+		return false, nil
+	}
+	if e.installMarkerFS() == nil {
+		e.unfenceMu.Unlock()
+		return false, nil
+	}
+	if err := e.writeInstallMarker(); err != nil {
+		e.unfenceMu.Unlock()
+		return false, err
+	}
+	e.needsCatchup.Store(true)
+	e.unfenceMu.Unlock()
+	if e.walCoord != nil && !e.walForgottenForCatchup.Swap(true) {
+		e.walCoord.ForgetShard(e.shardID)
+	}
+	return true, nil
+}
+
 // releaseSharedWALForCatchup calls ForgetShard once when needsCatchup is set,
 // so the old WAL records of this shard do not keep sealed shared WAL segments
 // on disk for the other shards.  it calls ForgetShard only after
@@ -571,10 +613,15 @@ func (e *Engine) Fence() (term, lastLSN, prefixHash uint64, err error) {
 }
 
 // Unfence sets the shard's replication term to newTerm and clears the fenced
-// flag so primary mutations may resume.
+// flag so primary mutations may resume. It refuses to unfence when needsCatchup
+// is latched (e.g. after stuck-fenced escalation) so a shard whose shared WAL
+// floor was released can never serve as primary before full snapshot catchup.
 func (e *Engine) Unfence(newTerm uint64) {
 	e.unfenceMu.Lock()
 	defer e.unfenceMu.Unlock()
+	if e.needsCatchup.Load() {
+		return
+	}
 	e.replicaOnly.Store(false)
 	e.term.Store(newTerm)
 	e.fenced.Store(false)
@@ -588,7 +635,7 @@ func (e *Engine) Unfence(newTerm uint64) {
 func (e *Engine) UnfenceFollower(newTerm uint64) {
 	e.unfenceMu.Lock()
 	defer e.unfenceMu.Unlock()
-	if !e.fenced.Load() {
+	if !e.fenced.Load() || e.needsCatchup.Load() {
 		return
 	}
 	e.replicaOnly.Store(true)
@@ -681,13 +728,17 @@ func (e *Engine) stageWAL(rc *replayCtx, runID ulid.ULID, recType wal.RecordType
 
 // finishWAL runs any installed MutationObserver or ReplicationHook and waits
 // for local WAL durability after all sprig/aux locks have been released.
+// When mut is active and a MutationObserver or ReplicationHook is installed,
+// local apply latency is recorded as soon as local WAL durability (WaitDurable)
+// completes so remote follower quorum ack waits do not inflate LocalApplyP99US.
 // Any error returned here wraps ErrMutationOutcomeUnknown because the mutation
 // has already been staged to the WAL and may already be durable or replicated.
-func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL) error {
-	if rc == nil {
-		e.maybeKickPressureMaint()
+func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL, mut *mutationTelemetry) error {
+	if rc != nil {
+		return nil
 	}
-	if rc != nil || e.wal == nil || sw.sa.LSN == 0 {
+	e.maybeKickPressureMaint()
+	if e.wal == nil || sw.sa.LSN == 0 {
 		return nil
 	}
 	// Primary mutations update in-memory state before releasing sprig/aux locks
@@ -709,24 +760,62 @@ func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL) err
 	}
 	hook, obs := e.getHooks()
 	if obs != nil {
-		if err := obs(sw.rec, func() error {
-			return e.wal.WaitDurable(sw.sa)
-		}); err != nil {
+		var localRecorded atomic.Bool
+		defer localRecorded.Store(true)
+		trackLocal := mut != nil && mut.active && !mut.recorded
+		var stripe uint32
+		var startMono time.Duration
+		if trackLocal {
+			stripe, startMono = mut.stripe, mut.startMono
+			// Local durability is handed off to obs's waitWAL callback; mark
+			// recorded now so a failed hook that skips waitWAL does not let
+			// leaveMutation pollute LocalApplyP99US.
+			mut.recorded = true
+		}
+		err := obs(sw.rec, func() error {
+			werr := e.wal.WaitDurable(sw.sa)
+			if trackLocal && localRecorded.CompareAndSwap(false, true) {
+				e.recordApplyLatency(stripe, startMono)
+			}
+			return werr
+		})
+		if err != nil {
 			return wrapAmbiguous(err)
 		}
 		return nil
 	}
 	if hook != nil {
 		if lsh, ok := hook.(LocalSyncReplicationHook); ok {
-			if err := lsh.OnMutationWithLocalSync(ctx, sw.rec, func() error {
-				return e.wal.WaitDurable(sw.sa)
-			}); err != nil {
+			var localRecorded atomic.Bool
+			defer localRecorded.Store(true)
+			trackLocal := mut != nil && mut.active && !mut.recorded
+			var stripe uint32
+			var startMono time.Duration
+			if trackLocal {
+				stripe, startMono = mut.stripe, mut.startMono
+				// Local durability is handed off to lsh's waitLocal callback;
+				// mark recorded now so a failed hook that skips waitLocal does
+				// not let leaveMutation pollute LocalApplyP99US.
+				mut.recorded = true
+			}
+			err := lsh.OnMutationWithLocalSync(ctx, sw.rec, func() error {
+				werr := e.wal.WaitDurable(sw.sa)
+				if trackLocal && localRecorded.CompareAndSwap(false, true) {
+					e.recordApplyLatency(stripe, startMono)
+				}
+				return werr
+			})
+			if err != nil {
 				return wrapAmbiguous(err)
 			}
 			return nil
 		}
 		if err := e.wal.WaitDurable(sw.sa); err != nil {
 			return wrapAmbiguous(err)
+		}
+		if mut != nil && mut.active && !mut.recorded {
+			e.recordApplyLatency(mut.stripe, mut.startMono)
+			mut.recorded = true
 		}
 		if err := hook.OnMutation(ctx, sw.rec); err != nil {
 			return wrapAmbiguous(err)
@@ -2758,14 +2847,16 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 			}
 			// with commit tracking a rebuild keeps the old commit point, so it
 			// replays the records above it as uncommitted, the same as a restart.
-			e.inWALRecovery.Store(true)
-			err := e.wal.ReplayShardRange(e.shardID, fromLSN, replayCap, func(rec wal.Record) error {
-				if rec.LSN > lastReplayedLSN {
-					lastReplayedLSN = rec.LSN
-				}
-				return e.applyWALRecord(ctx, rec, coldFlushedLSN, true, true)
-			})
-			e.inWALRecovery.Store(false)
+			err := func() error {
+				e.inWALRecovery.Store(true)
+				defer e.inWALRecovery.Store(false)
+				return e.wal.ReplayShardRange(e.shardID, fromLSN, replayCap, func(rec wal.Record) error {
+					if rec.LSN > lastReplayedLSN {
+						lastReplayedLSN = rec.LSN
+					}
+					return e.applyWALRecord(ctx, rec, coldFlushedLSN, true, true)
+				})
+			}()
 			if err != nil {
 				return fmt.Errorf("engine: replay wal during rebuild: %w", err)
 			}
@@ -3793,9 +3884,23 @@ const (
 	telemetryStripes          = 64
 	telemetryStripeMask       = telemetryStripes - 1
 	telemetrySamplesPerStripe = 4
-	telemetryUSBits           = 32
-	telemetryUSMask           = (uint64(1) << telemetryUSBits) - 1
+	telemetryTSBaseBit        = 32
+	telemetryValidBit         = uint64(1) << 31
+	telemetryUSMask           = telemetryValidBit - 1
+	defaultApplyLatencyWindow = 10 * time.Second
+	telemetryMaxFutureSkewMS  = int32(1000)
 )
+
+// packLatencySample encodes a latency sample in microseconds (bits 0..30) with
+// a 1-bit valid flag (bit 31) and the lower 32 bits of the monotonic ms clock
+// (bits 32..63). Bit 31 guarantees every written sample is non-zero even when
+// MonoNow() == 0 and latency is 0us, keeping unwritten/cleared slots (0)
+// unambiguously distinguishable.
+func packLatencySample(now time.Duration, us uint64) uint64 {
+	us = min(us, telemetryUSMask)
+	tsMS := uint64(uint32(max(now/time.Millisecond, 0)))
+	return (tsMS << telemetryTSBaseBit) | telemetryValidBit | us
+}
 
 // telemetryStripe packs a stripe's in-flight mutation count and its 4 most
 // recent apply latency samples onto a single 64-byte cache line so parallel
@@ -3816,26 +3921,46 @@ func telemetryStripeFor(id ulid.ULID) uint32 {
 	return (uint32(id[15]) ^ uint32(id[14])) & telemetryStripeMask
 }
 
-func (e *Engine) enterMutation(stripe uint32) {
-	e.telemetry[stripe&telemetryStripeMask].inFlight.Add(1)
+// mutationTelemetry tracks a single primary mutation's stripe and start time so
+// local apply latency can be recorded when local WAL durability finishes rather
+// than after remote follower quorum acks return.
+type mutationTelemetry struct {
+	stripe    uint32
+	startMono time.Duration
+	active    bool
+	recorded  bool
 }
 
-func (e *Engine) leaveMutation(stripe uint32, startMono time.Duration) {
+func (e *Engine) enterMutation(stripe uint32) mutationTelemetry {
+	s := stripe & telemetryStripeMask
+	e.telemetry[s].inFlight.Add(1)
+	return mutationTelemetry{
+		stripe:    s,
+		startMono: e.clock.MonoNow(),
+		active:    true,
+	}
+}
+
+func (e *Engine) recordApplyLatency(stripe uint32, startMono time.Duration) {
 	st := &e.telemetry[stripe&telemetryStripeMask]
-	st.inFlight.Add(-1)
 	now := e.clock.MonoNow()
 	d := now - startMono
 	if d < 0 {
 		d = 0
 	}
-	us := uint64(d / time.Microsecond)
-	if us > telemetryUSMask {
-		us = telemetryUSMask
-	}
-	tsMS := uint64(max(now/time.Millisecond, 0))
-	packed := (tsMS << telemetryUSBits) | us
+	packed := packLatencySample(now, uint64(d/time.Microsecond))
 	idx := st.count.Add(1) - 1
 	st.samples[idx&(telemetrySamplesPerStripe-1)].Store(packed)
+}
+
+func (e *Engine) leaveMutation(mut *mutationTelemetry) {
+	if mut == nil || !mut.active {
+		return
+	}
+	e.telemetry[mut.stripe&telemetryStripeMask].inFlight.Add(-1)
+	if !mut.recorded {
+		e.recordApplyLatency(mut.stripe, mut.startMono)
+	}
 }
 
 func (e *Engine) inFlightMutationCount() int64 {
@@ -3849,11 +3974,14 @@ func (e *Engine) inFlightMutationCount() int64 {
 	return total
 }
 
-func (e *Engine) applyLatencyP99US() uint64 {
+func (e *Engine) applyLatencyP99US(now time.Duration) uint64 {
 	type latSample struct {
 		tsMS uint32
 		us   uint64
 	}
+	nowMS := uint32(max(now/time.Millisecond, 0))
+	const windowMS = int32(defaultApplyLatencyWindow / time.Millisecond)
+
 	var all [telemetryStripes * telemetrySamplesPerStripe]latSample
 	total := 0
 	for i := range e.telemetry {
@@ -3867,8 +3995,21 @@ func (e *Engine) applyLatencyP99US() uint64 {
 		}
 		for j := uint64(0); j < n; j++ {
 			packed := st.samples[j].Load()
+			if packed == 0 {
+				continue
+			}
+			tsMS := uint32(packed >> telemetryTSBaseBit)
+			// Expire samples older than defaultApplyLatencyWindow so an idle or
+			// recovered primary's LocalApplyP99US decays back to 0 cleanly.
+			// Lazily CAS-zero expired slots so stale samples cannot resurrect
+			// across 32-bit monotonic millisecond wraparound (~49.7 days).
+			ageMS := int32(nowMS - tsMS)
+			if ageMS > windowMS || ageMS < -telemetryMaxFutureSkewMS {
+				st.samples[j].CompareAndSwap(packed, 0)
+				continue
+			}
 			all[total] = latSample{
-				tsMS: uint32(packed >> telemetryUSBits),
+				tsMS: tsMS,
 				us:   packed & telemetryUSMask,
 			}
 			total++
@@ -3922,12 +4063,13 @@ type latencyRing struct {
 	count   atomic.Uint64
 }
 
-func (r *latencyRing) recordUS(us uint64) {
+func (r *latencyRing) recordUS(now time.Duration, us uint64) {
+	packed := packLatencySample(now, us)
 	idx := r.count.Add(1) - 1
-	r.samples[idx%telemetryWindowSize].Store(us)
+	r.samples[idx%telemetryWindowSize].Store(packed)
 }
 
-func (r *latencyRing) p99US() uint64 {
+func (r *latencyRing) p99US(now time.Duration) uint64 {
 	n := r.count.Load()
 	if n == 0 {
 		return 0
@@ -3936,12 +4078,30 @@ func (r *latencyRing) p99US() uint64 {
 	if size > telemetryWindowSize {
 		size = telemetryWindowSize
 	}
+	nowMS := uint32(max(now/time.Millisecond, 0))
+	const windowMS = int32(defaultApplyLatencyWindow / time.Millisecond)
+
 	var buf [telemetryWindowSize]uint64
+	total := 0
 	for i := 0; i < size; i++ {
-		buf[i] = r.samples[i].Load()
+		packed := r.samples[i].Load()
+		if packed == 0 {
+			continue
+		}
+		tsMS := uint32(packed >> telemetryTSBaseBit)
+		ageMS := int32(nowMS - tsMS)
+		if ageMS > windowMS || ageMS < -telemetryMaxFutureSkewMS {
+			r.samples[i].CompareAndSwap(packed, 0)
+			continue
+		}
+		buf[total] = packed & telemetryUSMask
+		total++
+	}
+	if total == 0 {
+		return 0
 	}
 	// Stack-allocated insertion sort over <= 64 samples (zero allocations).
-	for i := 1; i < size; i++ {
+	for i := 1; i < total; i++ {
 		v := buf[i]
 		j := i - 1
 		for j >= 0 && buf[j] > v {
@@ -3950,12 +4110,12 @@ func (r *latencyRing) p99US() uint64 {
 		}
 		buf[j+1] = v
 	}
-	p99Idx := (size*99+99)/100 - 1
+	p99Idx := (total*99+99)/100 - 1
 	if p99Idx < 0 {
 		p99Idx = 0
 	}
-	if p99Idx >= size {
-		p99Idx = size - 1
+	if p99Idx >= total {
+		p99Idx = total - 1
 	}
 	return buf[p99Idx]
 }
@@ -3972,19 +4132,21 @@ type EngineTelemetry struct {
 // latency, cold disk read P99 latency, and active in-flight mutation count.
 func (e *Engine) Telemetry() EngineTelemetry {
 	depth := e.inFlightMutationCount()
+	now := e.clock.MonoNow()
 	return EngineTelemetry{
-		LocalApplyP99US: e.applyLatencyP99US(),
-		DiskReadP99US:   e.coldReadLatency.p99US(),
+		LocalApplyP99US: e.applyLatencyP99US(now),
+		DiskReadP99US:   e.coldReadLatency.p99US(now),
 		QueueDepth:      uint32(depth),
 	}
 }
 
 func (e *Engine) recordDurationUS(ring *latencyRing, start time.Duration) {
-	d := e.clock.MonoNow() - start
+	now := e.clock.MonoNow()
+	d := now - start
 	if d < 0 {
 		d = 0
 	}
-	ring.recordUS(uint64(d / time.Microsecond))
+	ring.recordUS(now, uint64(d/time.Microsecond))
 }
 
 func (e *Engine) coldReadRun(loc cold.ColdLoc) (*cold.ColdRunData, error) {

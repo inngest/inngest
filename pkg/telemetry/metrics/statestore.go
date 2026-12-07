@@ -256,6 +256,14 @@ func IncrStatestoreRunIndexSoftRejectsCounter(ctx context.Context, n int64, opts
 	statestoreCounter(ctx, n, "run_index_soft_rejects_total", "Client CreateRecord calls shed because the node-wide RunIndex budget reached its soft watermark", "", opts)
 }
 
+func IncrStatestoreRunIndexReplayOverdraftsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_index_replay_overdrafts_total", "Recovery, replay, and replication RunIndex reservations that exceeded the configured node-wide budget", "", opts)
+}
+
+func GaugeStatestoreRunIndexOverdraftBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_overdraft_bytes", "Off-heap RunIndex bytes currently reserved above the configured node-wide budget", "By", opts)
+}
+
 func IncrStatestoreRunMaintenanceErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
 	statestoreCounter(ctx, n, "run_maintenance_errors_total", "Errors encountered during run engine maintenance, tagged by stage", "", opts)
 }
@@ -616,6 +624,32 @@ func HistogramStatestoreCatchupTransferDuration(ctx context.Context, dur time.Du
 
 func PrepareStatestoreCatchupTransferDuration(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
 	return PrepareHistogram(ctx, statestoreCatchupTransferDurationOpt(opts))
+}
+
+func GaugeStatestoreCatchupPacingActiveShards(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "catchup_pacing_active_shards", "Shards currently executing paced catchup transfers on this node", "", opts)
+}
+
+func IncrStatestoreCatchupPacingWaitsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_pacing_waits_total", "Catchup pacing waits incurred while acquiring catchup concurrency slots or I/O tokens, tagged by reason", "", opts)
+}
+
+func statestoreCatchupPacingWaitDurationOpt(opts HistogramOpt) HistogramOpt {
+	return statestoreHistogramOpt(
+		"catchup_pacing_wait_duration",
+		"Duration of catchup pacing waits in milliseconds, tagged by reason",
+		"ms",
+		StatestoreMaintenanceDurationBoundaries,
+		opts,
+	)
+}
+
+func HistogramStatestoreCatchupPacingWaitDuration(ctx context.Context, dur time.Duration, opts HistogramOpt) {
+	RecordIntHistogramMetric(ctx, dur.Milliseconds(), statestoreCatchupPacingWaitDurationOpt(opts))
+}
+
+func PrepareStatestoreCatchupPacingWaitDuration(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
+	return PrepareHistogram(ctx, statestoreCatchupPacingWaitDurationOpt(opts))
 }
 
 func IncrStatestoreLeaseRenewalsCounter(ctx context.Context, n int64, opts CounterOpt) {
