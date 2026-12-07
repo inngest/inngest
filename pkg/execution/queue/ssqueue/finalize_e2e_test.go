@@ -401,7 +401,7 @@ func TestSSQueueFinalize_CodecAndShardOps(t *testing.T) {
 
 	// Queued Start must NOT be tracked before lease confirm.
 	st, err := inspector.InspectTrackedRun(ctx, scope, runID)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 	require.False(t, st.Tracked)
 	require.Zero(t, st.NormalJobs)
 	require.False(t, st.Finalizing)
@@ -526,7 +526,7 @@ func TestSSQueueFinalize_CodecAndShardOps(t *testing.T) {
 	require.NoError(t, shard.Dequeue(ctx, *loaded, queue.DequeueMatchItemLease()))
 
 	st, err = inspector.InspectTrackedRun(ctx, scope, runID)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 	require.False(t, st.Tracked)
 	require.Zero(t, st.NormalJobs)
 	require.False(t, st.Finalizing)
@@ -557,7 +557,7 @@ func TestSSQueueFinalize_InspectTrackedRunRoutingHint(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, shDefault.Close()) })
 
 	_, err = shDefault.InspectTrackedRun(ctx, scope, ulid.Make())
-	require.NoError(t, err)
+	require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 	require.Equal(t, [][16]byte{[16]byte(fnID)}, observedScopes)
 
 	// Shard with custom WithBucketFunc passes zero L4 so cluster.Client fans out safely.
@@ -572,7 +572,7 @@ func TestSSQueueFinalize_InspectTrackedRunRoutingHint(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, shCustom.Close()) })
 
 	_, err = shCustom.InspectTrackedRun(ctx, scope, ulid.Make())
-	require.NoError(t, err)
+	require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 	var zero [16]byte
 	require.Equal(t, [][16]byte{zero}, observedScopes)
 }
@@ -1220,7 +1220,7 @@ func TestSSQueueFinalize_EmbeddedScannerNilCapacityManager(t *testing.T) {
 	require.True(t, startSeen.Load())
 
 	stEnd, err := shard.InspectTrackedRun(ctx, scope, runID)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 	require.False(t, stEnd.Tracked)
 	require.Zero(t, stEnd.NormalJobs)
 	require.False(t, stEnd.Finalizing)
@@ -1323,8 +1323,8 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		// Before leasing, queued Starts MUST report Tracked == false.
 		for _, rid := range runIDs {
 			st, err := shard.InspectTrackedRun(ctx, scopeA, rid)
-			require.NoError(t, err)
-			require.False(t, st.Tracked, "queued Start %s must not be tracked before lease confirm", rid)
+			require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "queued Start %s must not be tracked before lease confirm", rid)
+			require.False(t, st.Tracked)
 		}
 
 		var (
@@ -1463,8 +1463,8 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 
 		for _, rid := range runIDs {
 			st, err := shard.InspectTrackedRun(ctx, scopeA, rid)
-			require.NoError(t, err)
-			require.False(t, st.Tracked, "run %s must be untracked at quiescence", rid)
+			require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "run %s must be untracked at quiescence", rid)
+			require.False(t, st.Tracked)
 			require.Zero(t, st.NormalJobs)
 			require.False(t, st.Finalizing)
 		}
@@ -1523,8 +1523,8 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		}
 
 		st, err := shard.InspectTrackedRun(ctx, scopeB, runLost)
-		require.NoError(t, err)
-		require.False(t, st.Tracked, "provisional expiries must never track the run")
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "provisional expiries must never track the run")
+		require.False(t, st.Tracked)
 		exists, err := shard.ItemExists(ctx, scopeB, startQI.ID)
 		require.NoError(t, err)
 		require.True(t, exists, "provisional expiries must never drop Start")
@@ -1640,7 +1640,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		require.Equal(t, runLost, fQI.Data.Identifier.RunID)
 
 		stFinal, err := shard.InspectTrackedRun(ctx, scopeB, runLost)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 		require.False(t, stFinal.Tracked)
 		require.Zero(t, stFinal.NormalJobs)
 		require.False(t, stFinal.Finalizing)
@@ -1840,8 +1840,8 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		require.Equal(t, int32(1), finalizedCnt.Load(), "F #2 must arrive and finalize once late job completes")
 
 		stEnd, err := shard.InspectTrackedRun(ctx, scopeC, runLate)
-		require.NoError(t, err)
-		require.False(t, stEnd.Tracked, "runLate must be untracked after F #2 acks")
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "runLate must be untracked after F #2 acks")
+		require.False(t, stEnd.Tracked)
 		require.Zero(t, stEnd.NormalJobs)
 		require.False(t, stEnd.Finalizing)
 	})

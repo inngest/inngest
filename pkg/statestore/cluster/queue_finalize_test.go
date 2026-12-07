@@ -57,6 +57,9 @@ type finalizeProdCluster struct {
 	l0SlotMaxBytes    int64
 	queueLeaderIntv   time.Duration
 	queueMaintIntv    time.Duration
+	kvPersistIntv     time.Duration
+	kvPersistMinIntv  time.Duration
+	handlerWrap       func(id string, h Handler) Handler
 	ctx               context.Context
 	cancel            context.CancelFunc
 }
@@ -68,6 +71,13 @@ type finalizeProdClusterOpts struct {
 	l0SlotMaxBytes  int64
 	queueLeaderIntv time.Duration
 	queueMaintIntv  time.Duration
+	// kvPersistIntv and kvPersistMinIntv set how often a follower applies
+	// committed queue records.  a longer interval leaves a deferred-apply
+	// backlog on the follower.
+	kvPersistIntv    time.Duration
+	kvPersistMinIntv time.Duration
+	// ctxTimeout bounds the whole cluster context.  the default is 90s.
+	ctxTimeout time.Duration
 }
 
 func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finalizeProdCluster {
@@ -91,6 +101,15 @@ func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finaliz
 	if opts.queueMaintIntv <= 0 {
 		opts.queueMaintIntv = 150 * time.Millisecond
 	}
+	if opts.kvPersistIntv <= 0 {
+		opts.kvPersistIntv = 20 * time.Millisecond
+	}
+	if opts.kvPersistMinIntv <= 0 {
+		opts.kvPersistMinIntv = 5 * time.Millisecond
+	}
+	if opts.ctxTimeout <= 0 {
+		opts.ctxTimeout = 90 * time.Second
+	}
 
 	const (
 		numNodes       = 3
@@ -101,29 +120,31 @@ func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finaliz
 		reportInterval = 60 * time.Millisecond
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), opts.ctxTimeout)
 	clk := sys.NewRealClock()
 	fc := &finalizeProdCluster{
-		t:               t,
-		clk:             clk,
-		nodeIDs:         []string{"fin1", "fin2", "fin3"},
-		azs:             map[string]string{"fin1": "az-a", "fin2": "az-b", "fin3": "az-c"},
-		dataDirs:        make(map[string]string, numNodes),
-		bootSeq:         make(map[string]int, numNodes),
-		addrs:           make(map[string]string, numNodes),
-		rawTransports:   make(map[string]*tcp.Transport, numNodes),
-		spyTransports:   make(map[string]*catchupStartSpyTransport, numNodes),
-		nodes:           make(map[string]*Node, numNodes),
-		handlers:        make(map[string]Handler, numNodes),
-		closedNodes:     make(map[string]bool, numNodes),
-		arenaMaxBytes:   opts.arenaMaxBytes,
-		maxKHot:         opts.maxKHot,
-		minKHot:         opts.minKHot,
-		l0SlotMaxBytes:  opts.l0SlotMaxBytes,
-		queueLeaderIntv: opts.queueLeaderIntv,
-		queueMaintIntv:  opts.queueMaintIntv,
-		ctx:             ctx,
-		cancel:          cancel,
+		t:                t,
+		clk:              clk,
+		nodeIDs:          []string{"fin1", "fin2", "fin3"},
+		azs:              map[string]string{"fin1": "az-a", "fin2": "az-b", "fin3": "az-c"},
+		dataDirs:         make(map[string]string, numNodes),
+		bootSeq:          make(map[string]int, numNodes),
+		addrs:            make(map[string]string, numNodes),
+		rawTransports:    make(map[string]*tcp.Transport, numNodes),
+		spyTransports:    make(map[string]*catchupStartSpyTransport, numNodes),
+		nodes:            make(map[string]*Node, numNodes),
+		handlers:         make(map[string]Handler, numNodes),
+		closedNodes:      make(map[string]bool, numNodes),
+		arenaMaxBytes:    opts.arenaMaxBytes,
+		maxKHot:          opts.maxKHot,
+		minKHot:          opts.minKHot,
+		l0SlotMaxBytes:   opts.l0SlotMaxBytes,
+		queueLeaderIntv:  opts.queueLeaderIntv,
+		queueMaintIntv:   opts.queueMaintIntv,
+		kvPersistIntv:    opts.kvPersistIntv,
+		kvPersistMinIntv: opts.kvPersistMinIntv,
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 
 	for _, id := range fc.nodeIDs {
@@ -322,8 +343,8 @@ func (fc *finalizeProdCluster) makeNodeConfig(id, addr, bootID string, tr RPCTra
 		},
 		QueueLeaderInterval:        fc.queueLeaderIntv,
 		QueueMaintInterval:         fc.queueMaintIntv,
-		KVCommitPersistInterval:    20 * time.Millisecond,
-		KVCommitPersistMinInterval: 5 * time.Millisecond,
+		KVCommitPersistInterval:    fc.kvPersistIntv,
+		KVCommitPersistMinInterval: fc.kvPersistMinIntv,
 	}
 }
 
@@ -386,7 +407,7 @@ func (fc *finalizeProdCluster) wipeAndRestartNode(id string) *catchupStartSpyTra
 	require.NoError(fc.t, nErr, "restart NewNode %s", id)
 
 	fc.handlerMu.Lock()
-	fc.handlers[id] = node.HandleRPC
+	fc.handlers[id] = fc.wrapHandlerLocked(id, node.HandleRPC)
 	fc.handlerMu.Unlock()
 
 	fc.closedMu.Lock()
@@ -399,6 +420,28 @@ func (fc *finalizeProdCluster) wipeAndRestartNode(id string) *catchupStartSpyTra
 
 	require.NoError(fc.t, node.Start(fc.ctx), "restart Start %s", id)
 	return spy
+}
+
+// wrapHandlerLocked returns h wrapped by fc.handlerWrap.  the caller must
+// lock fc.handlerMu.
+func (fc *finalizeProdCluster) wrapHandlerLocked(id string, h Handler) Handler {
+	if fc.handlerWrap == nil {
+		return h
+	}
+	return fc.handlerWrap(id, h)
+}
+
+// setHandlerWrap wraps the RPC handler of every live node now and of every
+// node that restarts later.
+func (fc *finalizeProdCluster) setHandlerWrap(wrap func(id string, h Handler) Handler) {
+	fc.handlerMu.Lock()
+	defer fc.handlerMu.Unlock()
+	fc.handlerWrap = wrap
+	for id := range fc.handlers {
+		if n := fc.nodes[id]; n != nil {
+			fc.handlers[id] = fc.wrapHandlerLocked(id, n.HandleRPC)
+		}
+	}
 }
 
 func (fc *finalizeProdCluster) close() {
@@ -1419,14 +1462,12 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 			require.True(t, r.fRequeuedOnce, "finalize run %d must have exercised F requeue retry", r.idx)
 		}
 		// InspectRun (single-shard and zero-scope fan-out) must report untracked.
-		ins, err := c.QueueInspectRun(ctx, sc.l4, r.groupID)
-		require.NoError(t, err)
-		require.False(t, ins.Tracked, "run %d must be untracked at quiescence", r.idx)
+		_, err := c.QueueInspectRun(ctx, sc.l4, r.groupID)
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "run %d must be untracked at quiescence", r.idx)
 
 		if r.idx%4 == 0 {
-			insZero, err := c.QueueInspectRun(ctx, [16]byte{}, r.groupID)
-			require.NoError(t, err)
-			require.False(t, insZero.Tracked, "run %d zero-scope fanout must be untracked at quiescence", r.idx)
+			_, err := c.QueueInspectRun(ctx, [16]byte{}, r.groupID)
+			require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "run %d zero-scope fanout must be untracked at quiescence", r.idx)
 		}
 	}
 	require.Equal(t, 28, finalizeRunCount)
@@ -1576,9 +1617,8 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			LeaseToken: fClaim1.Items[0].LeaseToken,
 			ClientID:   "sc1-w",
 		}))
-		ins, err = c.QueueInspectRun(ctx, l4, run1)
-		require.NoError(t, err)
-		require.False(t, ins.Tracked)
+		_, err = c.QueueInspectRun(ctx, l4, run1)
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 
 		// --- Run R2: Start + 10 steps -> BulkCancel triggers F -> second BulkCancel
 		//     while F is live leaves F intact -> claim & ack F! ---
@@ -1793,9 +1833,8 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, cwEmpty.Items, "normal job must remain paused while L4 and L1 are paused")
 
-		ins, err = c.QueueInspectRun(ctx, l4, runID)
-		require.NoError(t, err)
-		require.False(t, ins.Tracked)
+		_, err = c.QueueInspectRun(ctx, l4, runID)
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 
 		snap := fc.assertReplicaRunTrackerParity(fc.sid0, 2, "sc2_paused_quiescence")
 		require.Empty(t, snap)
@@ -1860,8 +1899,7 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		require.Zero(t, stored.ScavengeCount, "provisional expiries must not increment ScavengeCount")
 		require.Equal(t, uint32(3), stored.ProvisionalExpiries)
 		ins, err := c.QueueInspectRun(ctx, l4, runID)
-		require.NoError(t, err)
-		require.False(t, ins.Tracked, "provisional expiries must not track run")
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "provisional expiries must not track run")
 		require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 
 		// 2. Drive 20 confirmed lease expiries, with primary kill + failover after expiry 10!
@@ -1974,9 +2012,8 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, fClaimAgain.Items)
 
-		ins, err = c.QueueInspectRun(ctx, l4, runID)
-		require.NoError(t, err)
-		require.False(t, ins.Tracked)
+		_, err = c.QueueInspectRun(ctx, l4, runID)
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 
 		snap := fc.assertReplicaRunTrackerParity(fc.sid0, 1, "sc3_quiescence")
 		require.Empty(t, snap)

@@ -524,10 +524,13 @@ func (s *Shard) processClaimedBatch(
 				ClientID:   s.opts.clientID,
 			})
 			if err != nil {
-				definitiveReject := errors.Is(err, stqueue.ErrInvalidLease) ||
-					errors.Is(err, stqueue.ErrNotFound) ||
-					errors.Is(err, stqueue.ErrCanceled) ||
-					errors.Is(err, stqueue.ErrArenaFull)
+				// an error that also matches ErrMutationOutcomeUnknown came after
+				// the confirm was in the WAL, so it is never a definitive reject.
+				definitiveReject := !errors.Is(err, stqueue.ErrMutationOutcomeUnknown) &&
+					(errors.Is(err, stqueue.ErrInvalidLease) ||
+						errors.Is(err, stqueue.ErrNotFound) ||
+						errors.Is(err, stqueue.ErrCanceled) ||
+						errors.Is(err, stqueue.ErrArenaFull))
 				confirmed := false
 				if !definitiveReject {
 					checkCtx, cancelCheck := confirmCheckCtx(ctx)

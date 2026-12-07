@@ -202,7 +202,7 @@ func TestSSQueueFinalize_ConfirmLeaseAmbiguityLocalBackend(t *testing.T) {
 		require.Zero(t, cm.InUse(), "KindFinalize must release manual semaphore")
 
 		stEnd, err := sh.InspectTrackedRun(ctx, scope, runID)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, stqueue.ErrRunNotTracked)
 		require.False(t, stEnd.Tracked)
 	})
 

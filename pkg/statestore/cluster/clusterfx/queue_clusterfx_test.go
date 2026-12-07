@@ -378,19 +378,46 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, insp, inspFanout)
 
-	// Flush on the primary shard owner and verify finalize_reserved_bytes > 0.
-	var primaryStore *Store
-	for _, s := range stores {
-		if qs := s.Node().QueueShard(queueShardIDs[0]); qs != nil && !qs.IsFenced() {
-			primaryStore = s
-			break
+	// pick the replica in primary mode for queueShardIDs[0].  a follower is
+	// also unfenced, so IsFenced cannot tell them apart.
+	primaryOf := func(sid uint32) *Store {
+		var found *Store
+		for _, st := range stores {
+			if rep := st.Node().Replica(sid); rep != nil && rep.Mode() == cluster.ModePrimary {
+				require.Nil(t, found, "shard %d has two replicas in primary mode", sid)
+				found = st
+			}
 		}
+		require.NotNil(t, found, "shard %d has no replica in primary mode", sid)
+		return found
 	}
-	require.NotNil(t, primaryStore)
-	primaryStore.FlushMetrics(ctx)
-	resBytes, ok := gaugeValue(t, "inngest_statestore_queue_finalize_reserved_bytes", nil)
-	require.True(t, ok, "expected finalize_reserved_bytes metric to be emitted")
-	require.Positive(t, resBytes, "expected positive finalize_reserved_bytes while FinalizeOnEmpty run is active")
+	primaryStore := primaryOf(queueShardIDs[0])
+	otherPrimary := primaryOf(queueShardIDs[1])
+
+	// every replica of queueShardIDs[0] contains the same reservation, but only
+	// the primary reports it.  the prometheus registry is shared by the three
+	// stores, so the gauge shows the value of the last store flushed.
+	wantReserved := primaryStore.Node().QueueShard(queueShardIDs[0]).ReservedFinalizeBytes()
+	require.Positive(t, wantReserved)
+	for _, st := range stores {
+		qs := st.Node().QueueShard(queueShardIDs[0])
+		require.NotNil(t, qs)
+		require.Eventually(t, func() bool {
+			return qs.ReservedFinalizeBytes() == wantReserved
+		}, 5*time.Second, 10*time.Millisecond, "store %s must apply the confirm", st.NodeID())
+
+		st.FlushMetrics(ctx)
+		resBytes, ok := gaugeValue(t, "inngest_statestore_queue_finalize_reserved_bytes", nil)
+		require.True(t, ok, "expected finalize_reserved_bytes metric to be emitted")
+		want := int64(0)
+		if st == primaryStore {
+			want = wantReserved
+		} else if st == otherPrimary {
+			want = otherPrimary.Node().QueueShard(queueShardIDs[1]).ReservedFinalizeBytes()
+		}
+		require.Equal(t, want, resBytes, "store %s finalize_reserved_bytes", st.NodeID())
+	}
+	rearmsBefore, _ := gaugeValue(t, "inngest_statestore_queue_finalize_rearms_total", nil)
 
 	// Ack Start -> triggers F atomically.
 	err = client.QueueAckLease(ctx, stqueue.AckLeaseReq{
@@ -426,10 +453,22 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		ClientID:   "clusterfx-worker-f",
 	}))
 
-	primaryStore.FlushMetrics(ctx)
+	// the rearm is applied on all three replicas.  flushing every store twice
+	// must add exactly one to the counter.
+	for _, st := range stores {
+		qs := st.Node().QueueShard(queueShardIDs[0])
+		require.Eventually(t, func() bool {
+			return qs.FinalizeRearmCount() == 1
+		}, 5*time.Second, 10*time.Millisecond, "store %s must apply the rearm", st.NodeID())
+	}
+	for range 2 {
+		for _, st := range stores {
+			st.FlushMetrics(ctx)
+		}
+	}
 	rearmsVal, ok := gaugeValue(t, "inngest_statestore_queue_finalize_rearms_total", nil)
 	require.True(t, ok, "expected finalize_rearms_total metric to be emitted")
-	require.GreaterOrEqual(t, rearmsVal, int64(1), "expected finalize_rearms_total >= 1 after Step 3 rearm")
+	require.Equal(t, int64(1), rearmsVal-rearmsBefore, "finalize_rearms_total must count one rearm once across 3 replicas")
 
 	// Cancel remaining late job and ack second F to reach clean quiescence.
 	require.NoError(t, client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{

@@ -2456,8 +2456,8 @@ func (c *Client) QueueReleaseSingleton(ctx context.Context, req stqueue.ReleaseS
 // QueueInspectRun reads the WAL-tracked run state for groupID. When scopeL4 is
 // non-zero, it executes a single-shard O(1) read via QueueSlot(scopeL4); when
 // scopeL4 is zero, it fans out across all queue shards, short-circuiting on the
-// first shard where Tracked is true (or returning an empty InspectRunResp when
-// untracked on all shards).
+// first shard where Tracked is true.  it returns stqueue.ErrRunNotTracked when
+// no shard tracks the run, and any other shard error when no shard tracks it.
 func (c *Client) QueueInspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error) {
 	var zeroScope [16]byte
 	if scopeL4 != zeroScope {
@@ -2490,6 +2490,11 @@ func (c *Client) QueueInspectRun(ctx context.Context, scopeL4, groupID [16]byte)
 		if wErr := DecodeWireError(resp.Err); wErr != nil {
 			return stqueue.InspectRunResp{}, mapQueueClientErr(wErr)
 		}
+		// a server that answers Tracked false with no error must not read as
+		// "no jobs".
+		if !resp.Resp.Tracked {
+			return stqueue.InspectRunResp{}, stqueue.ErrRunNotTracked
+		}
 		return resp.Resp, nil
 	}
 
@@ -2520,18 +2525,22 @@ func (c *Client) QueueInspectRun(ctx context.Context, scopeL4, groupID [16]byte)
 		if callErr != nil {
 			return stqueue.InspectRunResp{}, callErr
 		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return stqueue.InspectRunResp{}, mapQueueClientErr(wErr)
-		}
-		if !resp.Resp.Tracked {
+		// scatterGatherQueue skips shards that answer ErrNotFound and returns
+		// any other shard error, so a shard that cannot answer is never read as
+		// "not tracked".
+		wErr := DecodeWireError(resp.Err)
+		if errors.Is(wErr, stqueue.ErrRunNotTracked) || (wErr == nil && !resp.Resp.Tracked) {
 			return stqueue.InspectRunResp{}, stqueue.ErrNotFound
+		}
+		if wErr != nil {
+			return stqueue.InspectRunResp{}, mapQueueClientErr(wErr)
 		}
 		return resp.Resp, nil
 	})
-	if errors.Is(err, stqueue.ErrNotFound) {
-		return stqueue.InspectRunResp{}, nil
-	}
 	if err != nil {
+		if errors.Is(err, stqueue.ErrNotFound) {
+			return stqueue.InspectRunResp{}, stqueue.ErrRunNotTracked
+		}
 		return stqueue.InspectRunResp{}, err
 	}
 	return res, nil

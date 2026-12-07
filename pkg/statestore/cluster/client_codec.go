@@ -136,6 +136,7 @@ const (
 	WireErrQueueClosed
 	WireErrQueueFenced
 	WireErrQueueSingletonExists
+	WireErrQueueRunNotTracked
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -243,6 +244,8 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrQueueFenced, Msg: err.Error()}
 	case errors.Is(err, stqueue.ErrSingletonExists):
 		return WireError{Code: WireErrQueueSingletonExists, Msg: err.Error()}
+	case errors.Is(err, stqueue.ErrRunNotTracked):
+		return WireError{Code: WireErrQueueRunNotTracked, Msg: err.Error()}
 
 	case errors.Is(err, engine.ErrEngineClosed):
 		return WireError{Code: WireErrEngineClosed, Msg: err.Error()}
@@ -488,6 +491,8 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(stqueue.ErrFenced, we.Msg)
 	case WireErrQueueSingletonExists:
 		return wrapSentinel(stqueue.ErrSingletonExists, we.Msg)
+	case WireErrQueueRunNotTracked:
+		return wrapSentinel(stqueue.ErrRunNotTracked, we.Msg)
 	default:
 		if we.Msg == "" {
 			return errors.New("cluster: remote error")

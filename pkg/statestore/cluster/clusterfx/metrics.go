@@ -24,8 +24,10 @@ type shardGaugeKey struct {
 }
 
 type queueRearmSample struct {
-	tbl   *stqueue.Table
-	count uint64
+	tbl     *stqueue.Table
+	count   uint64
+	primary bool
+	term    uint64
 }
 
 var (
@@ -187,6 +189,7 @@ func (s *Store) flushMetrics(ctx context.Context, open bool) {
 
 	s.flushKVMetrics(ctx, open)
 	s.flushQueueMetrics(ctx, open)
+	s.flushQueueRunTrackerMetrics(ctx, open)
 
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		rc.FlushMetrics(ctx)
@@ -315,13 +318,26 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 					if qs == nil {
 						continue
 					}
+					// every replica applies the same finalize records.  only the
+					// primary reports finalize metrics, or a sum across nodes counts
+					// each rearm and each reserved byte once per replica.
+					var (
+						primary bool
+						term    uint64
+					)
+					if rep := node.Replica(sid); rep != nil {
+						primary = rep.Mode() == cluster.ModePrimary
+						term = rep.CurrentTerm()
+					}
 					if qt := qs.Table(); qt != nil {
 						if shardRearms == nil {
 							shardRearms = make(map[uint32]queueRearmSample, len(tbl.QueueShardIDs))
 						}
 						shardRearms[sid] = queueRearmSample{
-							tbl:   qt,
-							count: qt.FinalizeRearmCount(),
+							tbl:     qt,
+							count:   qt.FinalizeRearmCount(),
+							primary: primary,
+							term:    term,
 						}
 					}
 
@@ -330,7 +346,9 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 					}
 					overlayBytes += qs.OverlayBytes()
 					overlayBudgetBytes += qs.OverlayBudget()
-					finalizeReservedBytes += qs.ReservedFinalizeBytes()
+					if primary {
+						finalizeReservedBytes += qs.ReservedFinalizeBytes()
+					}
 
 					committed := qs.CommittedLSN()
 					applied := qs.AppliedLSN()
@@ -436,15 +454,15 @@ func (s *Store) recordQueueFinalizeRearms(shardRearms map[uint32]queueRearmSampl
 		s.lastQueueFinalizeRearms = make(map[uint32]queueRearmSample, len(shardRearms))
 	}
 	for sid, cur := range shardRearms {
+		// a sample adds rearms only when this replica was primary in the same
+		// term on the same Table at both samples.  a new Table, a restore and a
+		// replay apply past records again, and a promoted follower already
+		// applied rearms that the old primary reported.  any other sample only
+		// sets the baseline, so rearms applied between the last sample and a
+		// promotion are not reported.
 		prev, ok := s.lastQueueFinalizeRearms[sid]
-		if ok && prev.tbl == cur.tbl {
-			if cur.count >= prev.count {
-				delta += int64(cur.count - prev.count)
-			}
-		} else {
-			// New shard mount or underlying *stqueue.Table was replaced (e.g. snapshot install);
-			// count all rearms observed on this Table instance.
-			delta += int64(cur.count)
+		if ok && cur.primary && prev.primary && prev.tbl == cur.tbl && prev.term == cur.term && cur.count >= prev.count {
+			delta += int64(cur.count - prev.count)
 		}
 		s.lastQueueFinalizeRearms[sid] = cur
 	}
@@ -468,5 +486,200 @@ func shardKindLabel(k cluster.ShardKind) string {
 		return cluster.ShardKindQueue.String()
 	default:
 		return "unknown"
+	}
+}
+
+// queueRunTrackerSample is one shard's run tracker stats at one metrics flush.
+type queueRunTrackerSample struct {
+	tbl     *stqueue.Table
+	primary bool
+	term    uint64
+	stats   stqueue.RunTrackerStats
+}
+
+// queueRunTrackerTotals contains the run tracker values that one flush emits.
+type queueRunTrackerTotals struct {
+	trackedRuns       int64
+	finalizeOnEmpty   int64
+	finalizingRuns    int64
+	queuedFinalize    int64
+	oldestQueuedAgeMS int64
+	repairs           map[uint8]int64
+	anomalies         map[uint8]int64
+	checkFailures     map[uint8]int64
+	digestMismatches  int64
+	undercounts       int64
+}
+
+// flushQueueRunTrackerMetrics emits the run tracker gauges and counters.
+// every replica applies the same records, so gauges and the repair, anomaly
+// and check failure counters come only from primaries.  digest mismatches
+// come from every replica, because a mismatch shows on the follower.
+// undercounts come from the replica that answered the finalize job's run
+// inspection, which is not replicated.
+func (s *Store) flushQueueRunTrackerMetrics(ctx context.Context, open bool) {
+	samples := make(map[uint32]queueRunTrackerSample)
+	totals := queueRunTrackerTotals{
+		repairs:       make(map[uint8]int64, len(stqueue.ReconcileKinds)),
+		anomalies:     make(map[uint8]int64, len(stqueue.RunTrackerAnomalyKinds)),
+		checkFailures: make(map[uint8]int64, len(stqueue.ReconcileKinds)),
+	}
+	if node := s.nodePtr.Load(); node != nil && s.coord != nil {
+		if tbl := s.coord.Table(); tbl != nil {
+			for _, sid := range tbl.QueueShardIDs {
+				qs := node.QueueShard(sid)
+				if qs == nil {
+					continue
+				}
+				qt := qs.Table()
+				if qt == nil {
+					continue
+				}
+				var (
+					primary bool
+					term    uint64
+				)
+				if rep := node.Replica(sid); rep != nil {
+					primary = rep.Mode() == cluster.ModePrimary
+					term = rep.CurrentTerm()
+				}
+				st := qt.RunTrackerStats()
+				samples[sid] = queueRunTrackerSample{
+					tbl:     qt,
+					primary: primary,
+					term:    term,
+					stats:   st,
+				}
+				if !open || !primary {
+					continue
+				}
+				totals.trackedRuns += int64(st.TrackedRuns)
+				totals.finalizeOnEmpty += int64(st.FinalizeOnEmptyRuns)
+				totals.finalizingRuns += int64(st.FinalizingRuns)
+				if st.QueuedFinalizeJobs > 0 {
+					totals.queuedFinalize += st.QueuedFinalizeJobs
+					if st.OldestQueuedFinalizeAtMS > 0 {
+						age := qt.EffectiveNowMS(time.Now().UnixMilli()) - st.OldestQueuedFinalizeAtMS
+						if age > totals.oldestQueuedAgeMS {
+							totals.oldestQueuedAgeMS = age
+						}
+					}
+				}
+			}
+		}
+	}
+	s.recordQueueRunTrackerDeltas(samples, &totals)
+
+	metrics.RecordGaugeMetric(ctx, totals.trackedRuns, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_tracked_runs",
+		Description: "Current number of runs in the queue run tracker across primary queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, totals.finalizeOnEmpty, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_finalize_on_empty_runs",
+		Description: "Current number of tracked runs that get a finalize job when they have no jobs, across primary queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, totals.finalizingRuns, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_finalizing_runs",
+		Description: "Current number of tracked runs with a live finalize job across primary queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, totals.queuedFinalize, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_finalize_jobs_queued",
+		Description: "Number of finalize jobs waiting in the hot window or L0 at the last full scan, across primary queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, totals.oldestQueuedAgeMS, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_finalize_oldest_queued_age_ms",
+		Description: "Time since the earliest due time of a queued finalize job at the last full scan, across primary queue shards",
+		Unit:        "ms",
+	})
+	for _, kind := range stqueue.ReconcileKinds {
+		metrics.RecordCounterMetric(ctx, totals.repairs[kind], metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_run_tracker_repairs_total",
+			Description: "Total number of run tracker repairs applied by reconcile records, by repair kind",
+			Tags: map[string]any{
+				"kind": stqueue.ReconcileKindName(kind),
+			},
+		})
+		metrics.RecordCounterMetric(ctx, totals.checkFailures[kind], metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_run_tracker_check_failures_total",
+			Description: "Total number of run tracker and table disagreements found by the reconcile pass, by repair kind",
+			Tags: map[string]any{
+				"kind": stqueue.ReconcileKindName(kind),
+			},
+		})
+	}
+	for _, kind := range stqueue.RunTrackerAnomalyKinds {
+		metrics.RecordCounterMetric(ctx, totals.anomalies[kind], metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_run_tracker_anomalies_total",
+			Description: "Total number of run tracker anomalies found in apply, by anomaly kind",
+			Tags: map[string]any{
+				"kind": stqueue.RunTrackerAnomalyName(kind),
+			},
+		})
+	}
+	metrics.RecordCounterMetric(ctx, totals.digestMismatches, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_run_tracker_digest_mismatches_total",
+		Description: "Total number of tracker digest records whose digest differed from this replica's digest at the same LSN",
+	})
+	metrics.RecordCounterMetric(ctx, totals.undercounts, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_run_tracker_undercounts_total",
+		Description: "Total number of finalize run inspections that found live jobs the run tracker does not count",
+	})
+}
+
+// recordQueueRunTrackerDeltas adds the counter deltas since the last flush to
+// totals and stores samples as the next baseline.  a repair, anomaly or check
+// failure delta counts only when the replica was primary in the same term on
+// the same Table at both samples, so a promoted follower, a restore and a
+// replay do not report records again.  a digest mismatch or undercount delta
+// counts when the Table is the same at both samples.
+func (s *Store) recordQueueRunTrackerDeltas(samples map[uint32]queueRunTrackerSample, totals *queueRunTrackerTotals) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if s.lastQueueRunTracker == nil {
+		s.lastQueueRunTracker = make(map[uint32]queueRunTrackerSample, len(samples))
+	}
+	for sid, cur := range samples {
+		prev, ok := s.lastQueueRunTracker[sid]
+		s.lastQueueRunTracker[sid] = cur
+		if !ok || prev.tbl != cur.tbl {
+			continue
+		}
+		if d := cur.stats.DigestMismatches; d >= prev.stats.DigestMismatches {
+			totals.digestMismatches += int64(d - prev.stats.DigestMismatches)
+		}
+		if d := cur.stats.Undercounts; d >= prev.stats.Undercounts {
+			totals.undercounts += int64(d - prev.stats.Undercounts)
+		}
+		if !cur.primary || !prev.primary || prev.term != cur.term {
+			continue
+		}
+		for _, kind := range stqueue.ReconcileKinds {
+			if c, p := cur.stats.Repairs[kind], prev.stats.Repairs[kind]; c >= p {
+				totals.repairs[kind] += int64(c - p)
+			}
+			if c, p := cur.stats.Found[kind], prev.stats.Found[kind]; c >= p {
+				totals.checkFailures[kind] += int64(c - p)
+			}
+		}
+		for _, kind := range stqueue.RunTrackerAnomalyKinds {
+			if c, p := cur.stats.Anomalies[kind], prev.stats.Anomalies[kind]; c >= p {
+				totals.anomalies[kind] += int64(c - p)
+			}
+		}
+	}
+	for sid := range s.lastQueueRunTracker {
+		if _, ok := samples[sid]; !ok {
+			delete(s.lastQueueRunTracker, sid)
+		}
 	}
 }

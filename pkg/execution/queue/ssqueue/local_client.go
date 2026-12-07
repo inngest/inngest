@@ -367,15 +367,16 @@ func (b *LocalBackend) InspectRun(ctx context.Context, scopeL4, groupID [16]byte
 	if b.shard != nil {
 		var resp stqueue.InspectRunResp
 		err := b.shard.WithTable(func(tbl *stqueue.Table) error {
-			resp = tbl.InspectRun(scopeL4, groupID)
-			return nil
+			var inspErr error
+			resp, inspErr = tbl.InspectTrackedRun(scopeL4, groupID)
+			return inspErr
 		})
 		if err != nil {
 			return stqueue.InspectRunResp{}, err
 		}
 		return resp, nil
 	}
-	return b.table.InspectRun(scopeL4, groupID), nil
+	return b.table.InspectTrackedRun(scopeL4, groupID)
 }
 
 func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWorkResp, error) {

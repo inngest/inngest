@@ -436,6 +436,19 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 						"err", sErr,
 					)
 				}
+				if shardCtx.Err() != nil || ms.queue.IsFenced() {
+					return nil
+				}
+				// the reconcile tick repairs runs whose tracker state disagrees
+				// with the table, through OpReconcileRun records.  it runs at most
+				// once per second and checks a bounded batch of runs.
+				if _, rErr := tbl.ReconcileRunTrackerTick(shardCtx, nowMS); rErr != nil && !isIgnorableQueueLoopErr(rErr) {
+					slog.Warn("cluster: queue run tracker reconcile failed",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"err", rErr,
+					)
+				}
 				return nil
 			})
 			if err != nil && !isIgnorableQueueLoopErr(err) {
@@ -1711,11 +1724,18 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
+		// a follower table can lag its WAL.  the read must start and end while
+		// this replica is an open primary, or a stale "no jobs" answer for a run
+		// that still has jobs can reach the finalize job during a promotion.
 		var res stqueue.InspectRunResp
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
-			res = qTbl.InspectRun(req.ScopeL4, req.GroupID)
-			return nil
-		})
+		err = recheckRead(ms, nil)
+		if err == nil {
+			err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+				var inspErr error
+				res, inspErr = qTbl.InspectTrackedRun(req.ScopeL4, req.GroupID)
+				return inspErr
+			})
+		}
 		if err = recheckRead(ms, err); err != nil {
 			res = stqueue.InspectRunResp{}
 		}

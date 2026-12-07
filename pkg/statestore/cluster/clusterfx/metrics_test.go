@@ -475,43 +475,59 @@ func TestRecordQueueFinalizeRearmsSwapAndUnconditionalPrune(t *testing.T) {
 	var s Store
 	tblA := new(stqueue.Table)
 	tblB := new(stqueue.Table)
-	tblC := new(stqueue.Table)
 	tbl2 := new(stqueue.Table)
+	tbl3 := new(stqueue.Table)
 
-	// Initial sample for shard 1 and shard 2.
+	// the first sample of a mount only sets the baseline.  shard 3 is a
+	// follower.
 	delta := s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblA, count: 3},
-		2: {tbl: tbl2, count: 4},
+		1: {tbl: tblA, count: 3, primary: true, term: 1},
+		2: {tbl: tbl2, count: 4, primary: true, term: 1},
+		3: {tbl: tbl3, count: 9, term: 1},
 	})
-	require.Equal(t, int64(7), delta)
+	require.Zero(t, delta)
+	require.Len(t, s.lastQueueFinalizeRearms, 3)
+
+	// primary increments on the same Table count.  follower increments never
+	// count.
+	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblA, count: 5, primary: true, term: 1},
+		2: {tbl: tbl2, count: 4, primary: true, term: 1},
+		3: {tbl: tbl3, count: 12, term: 1},
+	})
+	require.Equal(t, int64(2), delta)
+
+	// a Table swap on shard 1 replays past rearms and only sets the baseline.
+	// shard 3 is promoted, and the rearms it applied as a follower do not count.
+	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblB, count: 7, primary: true, term: 1},
+		2: {tbl: tbl2, count: 6, primary: true, term: 1},
+		3: {tbl: tbl3, count: 15, primary: true, term: 2},
+	})
+	require.Equal(t, int64(2), delta)
+
+	// shard 1 counts again on the new Table.  shard 3 counts after its first
+	// primary sample.  shard 2 loses and regains primary in a new term while
+	// the count moves, and that interval does not count.
+	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblB, count: 8, primary: true, term: 1},
+		2: {tbl: tbl2, count: 9, primary: true, term: 3},
+		3: {tbl: tbl3, count: 16, primary: true, term: 2},
+	})
+	require.Equal(t, int64(2), delta)
+
+	// a count that goes down on the same Table (restore in place) does not
+	// count, and shard 2 unmounts.
+	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblB, count: 2, primary: true, term: 1},
+		3: {tbl: tbl3, count: 16, primary: true, term: 2},
+	})
+	require.Zero(t, delta)
 	require.Len(t, s.lastQueueFinalizeRearms, 2)
-
-	// Monotonic increment on the same *stqueue.Table instances.
-	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblA, count: 5},
-		2: {tbl: tbl2, count: 4},
-	})
-	require.Equal(t, int64(2), delta)
-
-	// Table swap on shard 1 (e.g. snapshot install) where new count >= prev count
-	// must count all rearms on the new Table instead of dropping prev.count.
-	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblB, count: 7},
-		2: {tbl: tbl2, count: 6},
-	})
-	require.Equal(t, int64(9), delta)
-
-	// Table swap on shard 1 where new count < prev count, while shard 2 unmounts.
-	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblC, count: 2},
-	})
-	require.Equal(t, int64(2), delta)
-	require.Len(t, s.lastQueueFinalizeRearms, 1)
 	_, hasShard2 := s.lastQueueFinalizeRearms[2]
 	require.False(t, hasShard2, "unmounted shard 2 must be pruned")
 
-	// When all queue shards unmount (empty map), lastQueueFinalizeRearms must be
-	// pruned unconditionally so no stale shard entries or Table pointers leak.
+	// when all queue shards unmount, every entry and Table pointer is pruned.
 	delta = s.recordQueueFinalizeRearms(nil)
 	require.Zero(t, delta)
 	require.Empty(t, s.lastQueueFinalizeRearms)

@@ -557,6 +557,7 @@ type Store struct {
 	lastKVMetrics              cluster.KVNodeMetrics
 	lastQueueClaimWorkRejected uint64
 	lastQueueFinalizeRearms    map[uint32]queueRearmSample
+	lastQueueRunTracker        map[uint32]queueRunTrackerSample
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx
