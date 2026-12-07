@@ -69,11 +69,3 @@ pnpm type-check
 Browser review also covered all nine fixtures, Start/Continue handoff, returning
 without completing, simulated completion, keyboard activation, and widths of
 320, 375, 768, 1024, and 1440px without horizontal overflow.
-
-## Screenshots
-
-![Desktop: partially completed verification beside the existing zero state](./sandbox-verification-entry/desktop.jpg)
-
-![Mobile: verification callout stacked above the existing zero state](./sandbox-verification-entry/mobile.jpg)
-
-![Free plan: upgrade-only zero state without verification](./sandbox-verification-entry/free.jpg)

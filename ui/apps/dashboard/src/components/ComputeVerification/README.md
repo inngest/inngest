@@ -23,10 +23,6 @@ Stripe fields instead. Demo return/support callbacks remain local. The demo
 reuses native menus with service fixtures and explicit organization/profile
 choices. None of these fixture adapters is imported by the production route.
 
-Review screenshots from the UI work: [phone](../../../docs/compute-verification/phone.jpg),
-[SMS error](../../../docs/compute-verification/sms-error.jpg), and
-[card error](../../../docs/compute-verification/card-error.jpg).
-
 ## Presentation contract
 
 `VerificationState` is the frontend presentation type. The production adapter
