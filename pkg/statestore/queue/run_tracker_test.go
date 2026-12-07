@@ -1296,6 +1296,917 @@ func TestFinalizeScenario_CombinedSingletonAndCheckpointParity(t *testing.T) {
 }
 
 // ============================================================================
+// 2b. Adversarial Audit Regression Tests
+// ============================================================================
+
+// TestAuditP0_1_CommitLeaseKeepAliveUnified verifies that ValidateCommitLease
+// and applyCommitLeaseLocked use the exact same keep-alive predicate in both
+// directions:
+//   - (a) G1 (!FinalizeOnEmpty) holds (L4, K); CommitLease(I1, [S1(G1, L4, untracked), S2(G2, L4, HasSingletonKey: K)])
+//     releases G1's lock first so G2 acquires (L4, K) and G3 is rejected with ErrSingletonExists.
+//   - (b) G1 (!FinalizeOnEmpty) holds (L4, K); CommitLease(I1, [S1(G1, L4_other, TrackSingleton: true), S2(G2, L4, HasSingletonKey: K)])
+//     does NOT falsely reject G2, and transfers (L4, K) cleanly to G2.
+func TestAuditP0_1_CommitLeaseKeepAliveUnified(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("untracked_same_L4_successor_transfers_lock", func(t *testing.T) {
+		tbl, _, clk, _ := newFinalizeTestTable(t, false, 0)
+		sc := makeFullScope(10, 1, 1, 501)
+		ptr := makeRunTestPtr(sc, 1)
+		kHash := HashSingletonKey("sgl-p01-a")
+
+		g1 := makeGroupIDWithTS(clk.NowMS(), 1)
+		g2 := makeGroupIDWithTS(clk.NowMS(), 2)
+		g3 := makeGroupIDWithTS(clk.NowMS(), 3)
+
+		r1, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:          ptr,
+			ItemID:           []byte("p01a-i1"),
+			GroupID:          g1,
+			AtMS:             clk.NowMS(),
+			Payload:          []byte("i1"),
+			SingletonKeyHash: kHash,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue I1: %v", err)
+		}
+		cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w1"})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("Claim I1: items=%d err=%v", len(cl.Items), err)
+		}
+
+		if _, err := tbl.CommitLease(ctx, CommitLeaseReq{
+			Ack: AckLeaseReq{ItemIDHash: r1.ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, ClientID: "w1"},
+			Next: []EnqueueReq{
+				{
+					Pointer: ptr,
+					ItemID:  []byte("p01a-s1-untracked"),
+					GroupID: g1,
+					AtMS:    clk.NowMS(),
+					Payload: []byte("s1"),
+				},
+				{
+					Pointer:          ptr,
+					ItemID:           []byte("p01a-s2-g2"),
+					GroupID:          g2,
+					AtMS:             clk.NowMS(),
+					Payload:          []byte("s2"),
+					SingletonKeyHash: kHash,
+					HasSingletonKey:  true,
+					TrackSingleton:   true,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CommitLease should succeed and transfer lock to G2: %v", err)
+		}
+
+		owner, held := tbl.GetSingletonRunID(sc.L4, kHash)
+		if !held || owner != g2 {
+			t.Fatalf("want (L4, K) held by G2=%x, got held=%v owner=%x", g2, held, owner)
+		}
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:          ptr,
+			ItemID:           []byte("p01a-g3"),
+			GroupID:          g3,
+			AtMS:             clk.NowMS(),
+			Payload:          []byte("g3"),
+			SingletonKeyHash: kHash,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		}); !errors.Is(err, ErrSingletonExists) {
+			t.Fatalf("expected ErrSingletonExists for G3, got %v", err)
+		}
+		if err := tbl.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+		}
+	})
+
+	t.Run("different_L4_track_singleton_successor_transfers_lock", func(t *testing.T) {
+		tbl, _, clk, _ := newFinalizeTestTable(t, false, 0)
+		sc := makeFullScope(10, 1, 1, 502)
+		scOther := makeFullScope(10, 1, 1, 9502)
+		ptr := makeRunTestPtr(sc, 1)
+		ptrOther := makeRunTestPtr(scOther, 1)
+		kHash := HashSingletonKey("sgl-p01-b")
+
+		g1 := makeGroupIDWithTS(clk.NowMS(), 11)
+		g2 := makeGroupIDWithTS(clk.NowMS(), 12)
+		g3 := makeGroupIDWithTS(clk.NowMS(), 13)
+
+		r1, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:          ptr,
+			ItemID:           []byte("p01b-i1"),
+			GroupID:          g1,
+			AtMS:             clk.NowMS(),
+			Payload:          []byte("i1"),
+			SingletonKeyHash: kHash,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue I1: %v", err)
+		}
+		cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w1"})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("Claim I1: items=%d err=%v", len(cl.Items), err)
+		}
+
+		if _, err := tbl.CommitLease(ctx, CommitLeaseReq{
+			Ack: AckLeaseReq{ItemIDHash: r1.ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, ClientID: "w1"},
+			Next: []EnqueueReq{
+				{
+					Pointer:        ptrOther,
+					ItemID:         []byte("p01b-s1-other-l4"),
+					GroupID:        g1,
+					AtMS:           clk.NowMS(),
+					Payload:        []byte("s1"),
+					TrackSingleton: true,
+				},
+				{
+					Pointer:          ptr,
+					ItemID:           []byte("p01b-s2-g2"),
+					GroupID:          g2,
+					AtMS:             clk.NowMS(),
+					Payload:          []byte("s2"),
+					SingletonKeyHash: kHash,
+					HasSingletonKey:  true,
+					TrackSingleton:   true,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CommitLease should NOT falsely reject G2: %v", err)
+		}
+
+		owner, held := tbl.GetSingletonRunID(sc.L4, kHash)
+		if !held || owner != g2 {
+			t.Fatalf("want (L4, K) held by G2=%x, got held=%v owner=%x", g2, held, owner)
+		}
+		if _, err := tbl.Enqueue(ctx, EnqueueReq{
+			Pointer:          ptr,
+			ItemID:           []byte("p01b-g3"),
+			GroupID:          g3,
+			AtMS:             clk.NowMS(),
+			Payload:          []byte("g3"),
+			SingletonKeyHash: kHash,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		}); !errors.Is(err, ErrSingletonExists) {
+			t.Fatalf("expected ErrSingletonExists for G3, got %v", err)
+		}
+		if err := tbl.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+		}
+	})
+}
+
+// TestAuditP0_2_MismatchedScopeL4SingletonAndTransactionalCompact verifies:
+//   - Acquiring a singleton lock for an already-tracked run under a different
+//     Scope.L4 is rejected with ErrInvalidArg in both NormalJobs > 0 and
+//     Finalizing == true / NormalJobs == 0 states, across Enqueue & CommitLease.
+//   - OnEnqueue itself guards Scope.L4 before allocLockLocked.
+//   - Checkpoint round-trip and CompactIfSparse preserve all tracked runs
+//     transactionally (even if restoreLocked fails on corrupt state).
+func TestAuditP0_2_MismatchedScopeL4SingletonAndTransactionalCompact(t *testing.T) {
+	ctx := context.Background()
+	tbl, log, clk, _ := newFinalizeTestTable(t, false, 0)
+
+	scA := makeFullScope(11, 1, 1, 601)
+	scB := makeFullScope(11, 1, 1, 602)
+	ptrA := makeRunTestPtr(scA, 1)
+	ptrB := makeRunTestPtr(scB, 1)
+	g := makeGroupIDWithTS(clk.NowMS(), 21)
+	kB := HashSingletonKey("sgl-mismatch-b")
+
+	// Track G under L4_A with FinalizeOnEmpty=true, LockIdx==0, NormalJobs==1.
+	startResp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer:         ptrA,
+		ItemID:          []byte("p02-start"),
+		GroupID:         g,
+		AtMS:            clk.NowMS(),
+		Payload:         []byte("start"),
+		FinalizeOnEmpty: true,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue start: %v", err)
+	}
+	clStart, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrA, MaxItems: 1, Provisional: true, LeaseTTLMS: 2000, ClientID: "w1"})
+	if err != nil || len(clStart.Items) != 1 {
+		t.Fatalf("Claim start: items=%d err=%v", len(clStart.Items), err)
+	}
+	if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, LeaseTTLMS: 10_000, ClientID: "w1"}); err != nil {
+		t.Fatalf("ConfirmLease: %v", err)
+	}
+
+	// Case 1: NormalJobs > 0, LockIdx == 0 -> Enqueue with L4_B + HasSingletonKey rejected!
+	if _, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer:          ptrB,
+		ItemID:           []byte("p02-bad-enq-active"),
+		GroupID:          g,
+		AtMS:             clk.NowMS(),
+		Payload:          []byte("bad"),
+		SingletonKeyHash: kB,
+		HasSingletonKey:  true,
+		TrackSingleton:   true,
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for mismatched Scope.L4 singleton (NormalJobs>0), got %v", err)
+	}
+
+	// Case 2: CommitLease on G (FinalizeOnEmpty=true, NormalJobs==1) with Next on L4_B + HasSingletonKey rejected!
+	if _, err := tbl.CommitLease(ctx, CommitLeaseReq{
+		Ack: AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, ClientID: "w1"},
+		Next: []EnqueueReq{{
+			Pointer:          ptrB,
+			ItemID:           []byte("p02-bad-commit-next"),
+			GroupID:          g,
+			AtMS:             clk.NowMS(),
+			Payload:          []byte("bad"),
+			SingletonKeyHash: kB,
+			HasSingletonKey:  true,
+			TrackSingleton:   true,
+		}},
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for mismatched Scope.L4 in CommitLease, got %v", err)
+	}
+
+	// Ack Start -> G enters Finalizing=true, NormalJobs=0.
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, ClientID: "w1"}); err != nil {
+		t.Fatalf("Ack start: %v", err)
+	}
+	if ins := tbl.InspectRun(scA.L4, g); !ins.Tracked || ins.NormalJobs != 0 || !ins.Finalizing {
+		t.Fatalf("expected Finalizing=true NormalJobs=0, got %+v", ins)
+	}
+
+	// Case 3: Finalizing == true, NormalJobs == 0 -> Enqueue with L4_B + HasSingletonKey rejected!
+	if _, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer:          ptrB,
+		ItemID:           []byte("p02-bad-enq-finalizing"),
+		GroupID:          g,
+		AtMS:             clk.NowMS(),
+		Payload:          []byte("bad"),
+		SingletonKeyHash: kB,
+		HasSingletonKey:  true,
+		TrackSingleton:   true,
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for mismatched Scope.L4 singleton (Finalizing=true), got %v", err)
+	}
+
+	// Direct defense-in-depth check on runTracker.OnEnqueue.
+	tbl.runs.OnEnqueue(singletonLockKey{ScopeL4: scB.L4, KeyHash: kB}, true, true, g, HashItemID([]byte("direct-bad")), scB, ptrB.PointerHash())
+	if _, held := tbl.GetSingletonRunID(scB.L4, kB); held {
+		t.Fatal("OnEnqueue must not allocate lock for mismatched Scope.L4")
+	}
+
+	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
+		t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+	}
+
+	// Checkpoint/restore round-trip must succeed cleanly.
+	ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, log.LastLSN())
+	if err != nil || !wrote {
+		t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+	tbl2, err := NewTable(TableOptions{VShard: 1, Log: NewLocalLog(), Clock: clk, PoisonOnFree: true})
+	if err != nil {
+		t.Fatalf("NewTable tbl2: %v", err)
+	}
+	defer func() { _ = tbl2.Close() }()
+	if err := tbl2.RestoreFromCheckpoint(ckpt); err != nil {
+		t.Fatalf("RestoreFromCheckpoint: %v", err)
+	}
+	if err := tbl2.VerifyRunTrackerInvariants(); err != nil {
+		t.Fatalf("tbl2 VerifyRunTrackerInvariants: %v", err)
+	}
+
+	// Transactional CompactIfSparse: corrupt entry must NOT wipe surviving runs.
+	rt := newRunTracker()
+	const burstN = 1200
+	gids := make([][16]byte, burstN)
+	items := make([]ItemKey, burstN)
+	for i := 0; i < burstN; i++ {
+		gids[i] = makeGroupIDWithTS(3000+int64(i), uint64(i+1))
+		items[i] = HashItemID([]byte(fmt.Sprintf("p02-burst-%d", i)))
+		rt.OnConfirmFinalizeOnEmpty(gids[i], scA, ptrA.PointerHash(), items[i])
+	}
+	for i := 2; i < burstN; i++ {
+		rt.OnItemRemoved(items[i])
+		rt.OnFinalizeAcked(gids[i])
+	}
+	// Inject a deliberately corrupt flag combination on gids[1] so restoreLocked returns an error.
+	rt.mu.Lock()
+	badRun := rt.runAt(rt.runIdx[gids[1]])
+	badRun.FinalizeOnEmpty = false
+	badRun.Finalizing = true
+	rt.unfinalizedCount--
+	rt.mu.Unlock()
+
+	rt.CompactIfSparse()
+	if ins := rt.InspectRun(scA.L4, gids[0]); !ins.Tracked || ins.NormalJobs != 1 {
+		t.Fatalf("transactional CompactIfSparse wiped valid run gids[0] on restore error: %+v", ins)
+	}
+	if rt.runActive != 2 {
+		t.Fatalf("transactional CompactIfSparse lost active runs on restore error: got runActive=%d, want 2", rt.runActive)
+	}
+	// Fix corruption and verify CompactIfSparse now succeeds and shrinks cleanly.
+	rt.mu.Lock()
+	badRun.FinalizeOnEmpty = true
+	rt.mu.Unlock()
+	rt.CompactIfSparse()
+	if cap(rt.runs) >= burstN {
+		t.Fatalf("expected CompactIfSparse to shrink cap(runs) below %d, got %d", burstN, cap(rt.runs))
+	}
+	if ins := rt.InspectRun(scA.L4, gids[0]); !ins.Tracked || ins.NormalJobs != 1 {
+		t.Fatalf("gids[0] missing after successful CompactIfSparse: %+v", ins)
+	}
+	if err := rt.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after CompactIfSparse: %v", err)
+	}
+}
+
+// TestAuditP0_3_ProtectFinalizeFlagAndPointer verifies that ItemFlagFinalize
+// and FinalizePointer are protected across Enqueue, CommitLease, Table.Requeue,
+// applyRequeueLocked, and reinsertFromInProgLocked.
+func TestAuditP0_3_ProtectFinalizeFlagAndPointer(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _ := newFinalizeTestTable(t, false, 0)
+
+	sc := makeFullScope(12, 1, 1, 701)
+	ptrStep := makeRunTestPtr(sc, 1)
+	ptrStep2 := makeRunTestPtr(sc, 2)
+	ptrFin := FinalizePointer(sc)
+	runID := makeGroupIDWithTS(clk.NowMS(), 31)
+
+	// 1. Direct Enqueue onto FinalizePointer -> ErrInvalidArg.
+	if _, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer: ptrFin,
+		ItemID:  []byte("p03-direct-fin"),
+		GroupID: runID,
+		AtMS:    clk.NowMS(),
+		Payload: []byte("bad"),
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("direct Enqueue onto FinalizePointer: want ErrInvalidArg, got %v", err)
+	}
+
+	// 2. Normal tracked FinalizeOnEmpty item: Requeue with ItemFlagFinalize stripped &
+	//    Requeue with NewPointer=FinalizePointer rejected.
+	startResp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer:         ptrStep,
+		ItemID:          []byte("p03-start"),
+		GroupID:         runID,
+		AtMS:            clk.NowMS(),
+		Payload:         []byte("start"),
+		FinalizeOnEmpty: true,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue start: %v", err)
+	}
+	clStart, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, Provisional: true, LeaseTTLMS: 2000, ClientID: "w1"})
+	if err != nil || len(clStart.Items) != 1 {
+		t.Fatalf("Claim start: items=%d err=%v", len(clStart.Items), err)
+	}
+	if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, LeaseTTLMS: 10_000, ClientID: "w1"}); err != nil {
+		t.Fatalf("ConfirmLease: %v", err)
+	}
+
+	// CommitLease targeting FinalizePointer -> ErrInvalidArg.
+	if _, err := tbl.CommitLease(ctx, CommitLeaseReq{
+		Ack: AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, ClientID: "w1"},
+		Next: []EnqueueReq{{
+			Pointer: ptrFin,
+			ItemID:  []byte("p03-commit-fin"),
+			GroupID: runID,
+			AtMS:    clk.NowMS(),
+			Payload: []byte("bad"),
+		}},
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("CommitLease targeting FinalizePointer: want ErrInvalidArg, got %v", err)
+	}
+
+	// Requeue normal item with NewPointer = FinalizePointer -> ErrInvalidArg.
+	if err := tbl.Requeue(ctx, RequeueReq{
+		ItemIDHash: startResp.ItemIDHash,
+		LeaseToken: clStart.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		NewPointer: &ptrFin,
+		ClientID:   "w1",
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("Requeue normal item to FinalizePointer: want ErrInvalidArg, got %v", err)
+	}
+
+	// Requeue normal item with Flags = ItemFlagFinalize -> flag stripped, AckLease triggers F!
+	badFlags := ItemFlagFinalize | ItemFlagFinalizeOnEmpty
+	if err := tbl.Requeue(ctx, RequeueReq{
+		ItemIDHash: startResp.ItemIDHash,
+		LeaseToken: clStart.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		Flags:      &badFlags,
+		ClientID:   "w1",
+	}); err != nil {
+		t.Fatalf("Requeue normal item with ItemFlagFinalize: %v", err)
+	}
+	clStart2, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w1"})
+	if err != nil || len(clStart2.Items) != 1 {
+		t.Fatalf("re-claim start: items=%d err=%v", len(clStart2.Items), err)
+	}
+	if clStart2.Items[0].Flags&ItemFlagFinalize != 0 {
+		t.Fatalf("ItemFlagFinalize was not stripped on Requeue: flags=0x%x", clStart2.Items[0].Flags)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart2.Items[0].LeaseToken, ClientID: "w1"}); err != nil {
+		t.Fatalf("Ack start2: %v", err)
+	}
+	if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || ins.NormalJobs != 0 || !ins.Finalizing {
+		t.Fatalf("expected F triggered after acking requeued normal item, got %+v", ins)
+	}
+
+	// 3. Requeue F with non-finalize NewPointer -> ErrInvalidArg, F stays on FinalizePointer!
+	clF, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w-fin"})
+	if err != nil || len(clF.Items) != 1 {
+		t.Fatalf("Claim F: items=%d err=%v", len(clF.Items), err)
+	}
+	if err := tbl.Requeue(ctx, RequeueReq{
+		ItemIDHash: clF.Items[0].ItemIDHash,
+		LeaseToken: clF.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		NewPointer: &ptrStep2,
+		ClientID:   "w-fin",
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("Requeue F to non-finalize pointer: want ErrInvalidArg, got %v", err)
+	}
+	// Requeue F cleanly (same pointer, Flags=0) -> ItemFlagFinalize preserved and stays on ptrFin!
+	zeroFlags := uint16(0)
+	if err := tbl.Requeue(ctx, RequeueReq{
+		ItemIDHash: clF.Items[0].ItemIDHash,
+		LeaseToken: clF.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		Flags:      &zeroFlags,
+		ClientID:   "w-fin",
+	}); err != nil {
+		t.Fatalf("Requeue F on same pointer: %v", err)
+	}
+	clF2, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w-fin"})
+	if err != nil || len(clF2.Items) != 1 || clF2.Items[0].Flags&ItemFlagFinalize == 0 {
+		t.Fatalf("F must remain on FinalizePointer with ItemFlagFinalize preserved: items=%+v err=%v", clF2.Items, err)
+	}
+
+	// Defense-in-depth WAL replay check: raw OpRequeue trying to move F off FinalizePointer
+	// must keep F on FinalizePointer with ItemFlagFinalize intact.
+	tbl.cmu.Lock()
+	rawMoveF := Mutation{
+		Op:         OpRequeue,
+		ItemIDHash: clF2.Items[0].ItemIDHash,
+		LeaseToken: clF2.Items[0].LeaseToken,
+		AtMS:       clk.NowMS(),
+		NowMS:      clk.NowMS(),
+		HasPointer: true,
+		Pointer:    ptrStep2,
+		HasFlags:   true,
+		Flags:      0,
+	}
+	if err := tbl.applyRequeueLocked(tbl.AppliedLSN()+1, &rawMoveF, nil); err != nil {
+		tbl.cmu.Unlock()
+		t.Fatalf("applyRequeueLocked defense-in-depth for F: %v", err)
+	}
+	tbl.cmu.Unlock()
+	clF3, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w-fin"})
+	if err != nil || len(clF3.Items) != 1 || clF3.Items[0].Flags&ItemFlagFinalize == 0 {
+		t.Fatalf("WAL replay OpRequeue must never move F off FinalizePointer: items=%+v err=%v", clF3.Items, err)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: clF3.Items[0].ItemIDHash, LeaseToken: clF3.Items[0].LeaseToken, ClientID: "w-fin"}); err != nil {
+		t.Fatalf("Ack F: %v", err)
+	}
+
+	// 4. Zero-GroupID item Requeue with ItemFlagFinalizeOnEmpty | ItemFlagFinalize -> both stripped!
+	zeroResp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer: ptrStep,
+		ItemID:  []byte("p03-zero-gid"),
+		GroupID: [16]byte{},
+		AtMS:    clk.NowMS(),
+		Payload: []byte("z"),
+	})
+	if err != nil {
+		t.Fatalf("Enqueue zero-GroupID item: %v", err)
+	}
+	clZero, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w1"})
+	if err != nil || len(clZero.Items) != 1 {
+		t.Fatalf("Claim zero-GroupID item: items=%d err=%v", len(clZero.Items), err)
+	}
+	bothBadFlags := ItemFlagFinalize | ItemFlagFinalizeOnEmpty
+	if err := tbl.Requeue(ctx, RequeueReq{
+		ItemIDHash: zeroResp.ItemIDHash,
+		LeaseToken: clZero.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		Flags:      &bothBadFlags,
+		ClientID:   "w1",
+	}); err != nil {
+		t.Fatalf("Requeue zero-GroupID item: %v", err)
+	}
+	clZero2, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w1"})
+	if err != nil || len(clZero2.Items) != 1 {
+		t.Fatalf("re-claim zero-GroupID item: items=%d err=%v", len(clZero2.Items), err)
+	}
+	if clZero2.Items[0].Flags&(ItemFlagFinalize|ItemFlagFinalizeOnEmpty) != 0 {
+		t.Fatalf("zero-GroupID Requeue must strip ItemFlagFinalize and ItemFlagFinalizeOnEmpty, got flags=0x%x", clZero2.Items[0].Flags)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: zeroResp.ItemIDHash, LeaseToken: clZero2.Items[0].LeaseToken, ClientID: "w1"}); err != nil {
+		t.Fatalf("Ack zero-GroupID item: %v", err)
+	}
+	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
+		t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+	}
+}
+
+// TestAuditP1_1_FinalizeAllocFailureRollbackAndSurfaceError verifies that if
+// AllocPackedFinalizeItem fails when enqueuing F, run.Finalizing and
+// unfinalizedCount are rolled back so arena.FinalizeReservedBytes stays in
+// exact bijection with unfinalizedCount, AND the error is surfaced via
+// LastApplyError and the caller return value (never silently dropped).
+func TestAuditP1_1_FinalizeAllocFailureRollbackAndSurfaceError(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _ := newFinalizeTestTable(t, false, 0)
+
+	sc := makeFullScope(13, 1, 1, 801)
+	ptrStep := makeRunTestPtr(sc, 1)
+	runID := makeGroupIDWithTS(clk.NowMS(), 41)
+	fSize := finalizeArenaAllocBytes()
+
+	startResp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer:         ptrStep,
+		ItemID:          []byte("p11-start"),
+		GroupID:         runID,
+		AtMS:            clk.NowMS(),
+		Payload:         []byte("start"),
+		FinalizeOnEmpty: true,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue start: %v", err)
+	}
+	cl, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, Provisional: true, LeaseTTLMS: 2000, ClientID: "w1"})
+	if err != nil || len(cl.Items) != 1 {
+		t.Fatalf("Claim start: items=%d err=%v", len(cl.Items), err)
+	}
+	if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, LeaseTTLMS: 10_000, ClientID: "w1"}); err != nil {
+		t.Fatalf("ConfirmLease: %v", err)
+	}
+	if tbl.ReservedFinalizeBytes() != fSize || tbl.runs.UnfinalizedCount() != 1 {
+		t.Fatalf("pre-failure reservation mismatch: res=%d unfin=%d", tbl.ReservedFinalizeBytes(), tbl.runs.UnfinalizedCount())
+	}
+
+	// Simulate AllocPackedFinalizeItem infrastructure failure without clearing
+	// finalizeReserved (mimics OS mmapAnon failure / slab limit exhaustion).
+	tbl.arena.mu.Lock()
+	tbl.arena.closed = true
+	tbl.arena.mu.Unlock()
+	defer func() {
+		tbl.arena.mu.Lock()
+		tbl.arena.closed = false
+		tbl.arena.mu.Unlock()
+	}()
+
+	ackErr := tbl.AckLease(ctx, AckLeaseReq{
+		ItemIDHash: startResp.ItemIDHash,
+		LeaseToken: cl.Items[0].LeaseToken,
+		ClientID:   "w1",
+	})
+	if !errors.Is(ackErr, errArenaClosed) {
+		t.Fatalf("expected AckLease to surface AllocPackedFinalizeItem error (%v), got %v", errArenaClosed, ackErr)
+	}
+	if got := tbl.LastApplyError(); !errors.Is(got, errArenaClosed) {
+		t.Fatalf("expected LastApplyError=%v, got %v", errArenaClosed, got)
+	}
+	if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || ins.Finalizing {
+		t.Fatalf("expected run Finalizing rolled back to false, got %+v", ins)
+	}
+	if got := tbl.runs.UnfinalizedCount(); got != 1 {
+		t.Fatalf("expected unfinalizedCount rolled back to 1, got %d", got)
+	}
+	if got := tbl.ReservedFinalizeBytes(); got != fSize {
+		t.Fatalf("expected ReservedFinalizeBytes=%d in bijection with unfinalizedCount=1, got %d", fSize, got)
+	}
+}
+
+// TestAuditP1_2_RejectFinalizingWithoutFinalizeOnEmpty verifies that
+// Finalizing && !FinalizeOnEmpty is rejected in Restore, VerifyInvariants, and
+// handled safely without bogus rearming in OnFinalizeAcked.
+func TestAuditP1_2_RejectFinalizingWithoutFinalizeOnEmpty(t *testing.T) {
+	sc := makeFullScope(14, 1, 1, 901)
+	p1 := makeRunTestPtr(sc, 1).PointerHash()
+	gid := makeGroupIDWithTS(5000, 51)
+	i1 := HashItemID([]byte("p12-item-1"))
+
+	// Restore must reject Finalizing=true, FinalizeOnEmpty=false (0 items or >0 items) with errBadCheckpoint.
+	badSnaps := [][]RunTrackerSnapshotEntry{
+		{{GroupID: gid, Scope: sc, FinalizeOnEmpty: false, Finalizing: true}},
+		{{GroupID: gid, Scope: sc, FinalizeOnEmpty: false, Finalizing: true, Items: []RunTrackerSnapshotItem{{ItemIDHash: i1, PointerHash: p1}}}},
+	}
+	for idx, snap := range badSnaps {
+		rt := newRunTracker()
+		err := rt.Restore(snap)
+		if !errors.Is(err, errBadCheckpoint) {
+			t.Fatalf("bad snap %d: want errBadCheckpoint, got %v", idx, err)
+		}
+		if rt.runActive != 0 || rt.unfinalizedCount != 0 {
+			t.Fatalf("bad snap %d: failed Restore left partial state (runActive=%d unfin=%d)", idx, rt.runActive, rt.unfinalizedCount)
+		}
+	}
+
+	// VerifyInvariants must reject Finalizing=true, FinalizeOnEmpty=false,
+	// and OnFinalizeAcked must NOT rearm or increment unfinalizedCount.
+	rt := newRunTracker()
+	rt.OnConfirmFinalizeOnEmpty(gid, sc, p1, i1)
+	// Calling OnFinalizeAcked while !Finalizing must be a safe no-op.
+	if rearmed := rt.OnFinalizeAcked(gid); rearmed {
+		t.Fatal("OnFinalizeAcked when !Finalizing must return false")
+	}
+	if ins := rt.InspectRun(sc.L4, gid); !ins.Tracked || ins.NormalJobs != 1 || ins.Finalizing {
+		t.Fatalf("OnFinalizeAcked when !Finalizing mutated run: %+v", ins)
+	}
+
+	// Corrupt run into Finalizing=true, FinalizeOnEmpty=false (NormalJobs=1, LockIdx=0).
+	rt.mu.Lock()
+	run := rt.runAt(rt.runIdx[gid])
+	run.FinalizeOnEmpty = false
+	run.Finalizing = true
+	rt.unfinalizedCount = 0
+	rt.mu.Unlock()
+
+	if err := rt.VerifyInvariants(); err == nil {
+		t.Fatal("VerifyInvariants must reject Finalizing && !FinalizeOnEmpty")
+	}
+	if rearmed := rt.OnFinalizeAcked(gid); rearmed {
+		t.Fatal("OnFinalizeAcked on Finalizing && !FinalizeOnEmpty must NOT rearm")
+	}
+	if rt.UnfinalizedCount() != 0 {
+		t.Fatalf("unfinalizedCount must stay 0, got %d", rt.UnfinalizedCount())
+	}
+	if ins := rt.InspectRun(sc.L4, gid); ins.Tracked {
+		t.Fatalf("orphaned run with !FinalizeOnEmpty && LockIdx==0 should be freed by OnFinalizeAcked, got %+v", ins)
+	}
+	if err := rt.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after cleanup: %v", err)
+	}
+}
+
+// TestAuditP1_3_AddItemCrossRunDetachKeepsInvariants verifies that
+// runTracker.addItemLocked detaching an existing itemHash from a different run
+// never orphans oldRun or violates VerifyInvariants across all oldRun states.
+func TestAuditP1_3_AddItemCrossRunDetachKeepsInvariants(t *testing.T) {
+	sc := makeFullScope(15, 1, 1, 1001)
+	p1 := makeRunTestPtr(sc, 1).PointerHash()
+	p2 := makeRunTestPtr(sc, 2).PointerHash()
+	sharedHash := HashItemID([]byte("p13-shared-hash"))
+	otherHash := HashItemID([]byte("p13-other-hash"))
+
+	t.Run("old_singleton_only_single_item", func(t *testing.T) {
+		rt := newRunTracker()
+		g1 := makeGroupIDWithTS(6000, 1)
+		g2 := makeGroupIDWithTS(6000, 2)
+		lk1 := singletonLockKey{ScopeL4: sc.L4, KeyHash: HashSingletonKey("k1")}
+		lk2 := singletonLockKey{ScopeL4: sc.L4, KeyHash: HashSingletonKey("k2")}
+
+		rt.OnEnqueue(lk1, true, true, g1, sharedHash, sc, p1)
+		rt.OnEnqueue(lk2, true, true, g2, sharedHash, sc, p2)
+
+		if err := rt.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants failed: %v", err)
+		}
+		if _, held := rt.GetRunID(lk1); held {
+			t.Fatal("old singleton-only run's lock must be released when its last item is detached")
+		}
+		if ins := rt.InspectRun(sc.L4, g1); ins.Tracked {
+			t.Fatalf("old singleton-only run should be freed, got %+v", ins)
+		}
+		if ins := rt.InspectRun(sc.L4, g2); !ins.Tracked || ins.NormalJobs != 1 || !ins.HasSingleton {
+			t.Fatalf("new run g2 should own detached item: %+v", ins)
+		}
+	})
+
+	t.Run("old_finalize_on_empty_single_item", func(t *testing.T) {
+		rt := newRunTracker()
+		g1 := makeGroupIDWithTS(6000, 3)
+		g2 := makeGroupIDWithTS(6000, 4)
+
+		rt.OnConfirmFinalizeOnEmpty(g1, sc, p1, sharedHash)
+		rt.OnConfirmFinalizeOnEmpty(g2, sc, p2, sharedHash)
+
+		if err := rt.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants failed: %v", err)
+		}
+		if rt.UnfinalizedCount() != 1 {
+			t.Fatalf("want unfinalizedCount=1, got %d", rt.UnfinalizedCount())
+		}
+	})
+
+	t.Run("old_finalizing_with_arrived_item_and_lock", func(t *testing.T) {
+		rt := newRunTracker()
+		g1 := makeGroupIDWithTS(6000, 5)
+		g2 := makeGroupIDWithTS(6000, 6)
+		lk1 := singletonLockKey{ScopeL4: sc.L4, KeyHash: HashSingletonKey("k1-fin")}
+		lk2 := singletonLockKey{ScopeL4: sc.L4, KeyHash: HashSingletonKey("k2-fin")}
+
+		rt.OnConfirmFinalizeOnEmpty(g1, sc, p1, otherHash)
+		rt.OnItemRemoved(otherHash) // g1 is now Finalizing=true, NormalJobs=0
+		rt.OnEnqueue(lk1, true, true, g1, sharedHash, sc, p1)
+		rt.OnEnqueue(lk2, true, true, g2, sharedHash, sc, p2)
+
+		if err := rt.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants failed: %v", err)
+		}
+		if ins := rt.InspectRun(sc.L4, g1); !ins.Tracked || !ins.Finalizing || ins.NormalJobs != 0 || ins.HasSingleton {
+			t.Fatalf("old finalizing run should stay Finalizing=true with lock released: %+v", ins)
+		}
+	})
+
+	t.Run("old_run_with_two_items", func(t *testing.T) {
+		rt := newRunTracker()
+		g1 := makeGroupIDWithTS(6000, 7)
+		g2 := makeGroupIDWithTS(6000, 8)
+
+		rt.OnConfirmFinalizeOnEmpty(g1, sc, p1, sharedHash)
+		rt.OnEnqueue(singletonLockKey{}, false, false, g1, otherHash, sc, p1)
+		rt.OnConfirmFinalizeOnEmpty(g2, sc, p2, sharedHash)
+
+		if err := rt.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants failed: %v", err)
+		}
+		if ins := rt.InspectRun(sc.L4, g1); !ins.Tracked || ins.NormalJobs != 1 {
+			t.Fatalf("old run should retain remaining item: %+v", ins)
+		}
+	})
+}
+
+// TestAuditT2P1_2_ParkBucketExemptsFinalizePointer verifies that ParkBucket and
+// UnclaimAndPark never park FinalizePointer, leaving F immediately claimable.
+func TestAuditT2P1_2_ParkBucketExemptsFinalizePointer(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _ := newFinalizeTestTable(t, false, 0)
+
+	sc := makeFullScope(16, 1, 1, 1101)
+	ptrStep := makeRunTestPtr(sc, 1)
+	ptrFin := FinalizePointer(sc)
+	runID := makeGroupIDWithTS(clk.NowMS(), 61)
+
+	startResp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer:         ptrStep,
+		ItemID:          []byte("park-start"),
+		GroupID:         runID,
+		AtMS:            clk.NowMS(),
+		Payload:         []byte("s"),
+		FinalizeOnEmpty: true,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	clStart, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, Provisional: true, LeaseTTLMS: 2000, ClientID: "w1"})
+	if err != nil || len(clStart.Items) != 1 {
+		t.Fatalf("Claim start: items=%d err=%v", len(clStart.Items), err)
+	}
+	if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, LeaseTTLMS: 5000, ClientID: "w1"}); err != nil {
+		t.Fatalf("ConfirmLease: %v", err)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, ClientID: "w1"}); err != nil {
+		t.Fatalf("Ack start: %v", err)
+	}
+
+	// ParkBucket on FinalizePointer must be a no-op -> F remains immediately claimable.
+	if err := tbl.ParkBucket(ctx, ParkBucketReq{Pointer: ptrFin, TTLMS: 60_000}); err != nil {
+		t.Fatalf("ParkBucket on FinalizePointer: %v", err)
+	}
+	clF, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w-fin"})
+	if err != nil || len(clF.Items) != 1 || clF.Items[0].ItemIDHash != FinalizeItemKey(runID) {
+		t.Fatalf("F must remain immediately claimable after ParkBucket: items=%+v err=%v", clF.Items, err)
+	}
+
+	// UnclaimAndPark on FinalizePointer must unclaim F WITHOUT parking ptrFin!
+	if err := tbl.UnclaimAndPark(ctx, UnclaimAndParkReq{
+		Pointer: ptrFin,
+		Items: []AckLeaseReq{{
+			ItemIDHash: clF.Items[0].ItemIDHash,
+			LeaseToken: clF.Items[0].LeaseToken,
+			ClientID:   "w-fin",
+		}},
+		RequeueAtMS: clk.NowMS(),
+		ParkTTLMS:   60_000,
+		ClientID:    "w-fin",
+	}); err != nil {
+		t.Fatalf("UnclaimAndPark on FinalizePointer: %v", err)
+	}
+	clF2, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w-fin"})
+	if err != nil || len(clF2.Items) != 1 || clF2.Items[0].ItemIDHash != FinalizeItemKey(runID) {
+		t.Fatalf("F must remain immediately claimable after UnclaimAndPark: items=%+v err=%v", clF2.Items, err)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: clF2.Items[0].ItemIDHash, LeaseToken: clF2.Items[0].LeaseToken, ClientID: "w-fin"}); err != nil {
+		t.Fatalf("Ack F: %v", err)
+	}
+}
+
+// TestAuditP2_ArenaCloseAdaptiveKHotColdCancelF verifies P2-1, P2-2, and P2-3:
+//   - P2-1: Arena.Close() resets finalizeReserved to 0.
+//   - P2-2: Table.AdaptiveKHot() accounts for FinalizeReservedBytes().
+//   - P2-3: CancelItem with zero Pointer & zero GroupID on a cold-spilled F
+//     does NOT pollute tombstones.items.
+func TestAuditP2_ArenaCloseAdaptiveKHotColdCancelF(t *testing.T) {
+	ctx := context.Background()
+
+	// P2-1: Arena.Close() resets finalizeReserved.
+	fSize := finalizeArenaAllocBytes()
+	a := NewArena(fSize*10, false)
+	if !a.TryReserveFinalizeBytes(fSize * 3) {
+		t.Fatal("TryReserveFinalizeBytes failed")
+	}
+	if got := a.FinalizeReservedBytes(); got != fSize*3 {
+		t.Fatalf("want FinalizeReservedBytes=%d, got %d", fSize*3, got)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("Arena.Close: %v", err)
+	}
+	if got := a.FinalizeReservedBytes(); got != 0 {
+		t.Fatalf("Arena.Close must reset finalizeReserved to 0, got %d", got)
+	}
+
+	// P2-2: AdaptiveKHot includes FinalizeReservedBytes.
+	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	logK := NewLocalLog()
+	tblK, err := NewTable(TableOptions{
+		VShard:          1,
+		Log:             logK,
+		Clock:           clk,
+		MaxHotDRAMBytes: fSize * 10,
+		MinKHot:         1,
+		MaxKHot:         64,
+	})
+	if err != nil {
+		t.Fatalf("NewTable tblK: %v", err)
+	}
+	logK.BindTable(tblK)
+	defer func() { _ = tblK.Close() }()
+	baseK := tblK.AdaptiveKHot()
+	tblK.arena.AddFinalizeReserved(fSize * 10) // 100% of MaxHotDRAMBytes reserved for F
+	pressuredK := tblK.AdaptiveKHot()
+	if pressuredK >= baseK || pressuredK != 1 {
+		t.Fatalf("AdaptiveKHot must drop to minKHot=1 under FinalizeReservedBytes pressure: base=%d pressured=%d", baseK, pressuredK)
+	}
+
+	// P2-3: CancelItem(zero Pointer, zero GroupID) on cold-spilled F must not pollute tombstones.items.
+	tbl, _, clk2, _ := newFinalizeTestTable(t, true, 0)
+	sc := makeFullScope(17, 1, 1, 1201)
+	ptrStep := makeRunTestPtr(sc, 1)
+	ptrFin := FinalizePointer(sc)
+	runID := makeGroupIDWithTS(clk2.NowMS(), 71)
+	fKey := FinalizeItemKey(runID)
+
+	startResp, err := tbl.Enqueue(ctx, EnqueueReq{
+		Pointer:         ptrStep,
+		ItemID:          []byte("p23-start"),
+		GroupID:         runID,
+		AtMS:            clk2.NowMS(),
+		Payload:         []byte("s"),
+		FinalizeOnEmpty: true,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	clStart, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, Provisional: true, LeaseTTLMS: 2000, ClientID: "w1"})
+	if err != nil || len(clStart.Items) != 1 {
+		t.Fatalf("Claim start: items=%d err=%v", len(clStart.Items), err)
+	}
+	if err := tbl.ConfirmLease(ctx, ConfirmLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, LeaseTTLMS: 5000, ClientID: "w1"}); err != nil {
+		t.Fatalf("ConfirmLease: %v", err)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, ClientID: "w1"}); err != nil {
+		t.Fatalf("Ack start: %v", err)
+	}
+
+	// Force-spill F to ColdQueueStore so it is absent from hot tracker and inTransitCold.
+	if err := tbl.spillPointerUpTo(ptrFin, 0, tbl.Stats().PersistedCommitLSN); err != nil {
+		t.Fatalf("spillPointerUpTo ptrFin: %v", err)
+	}
+	if st := tbl.Stats(); st.ColdItemCount != 1 || st.HotItemCount != 0 {
+		t.Fatalf("expected F spilled to cold: %+v", st)
+	}
+
+	// CancelItem with zero Pointer & zero GroupID must detect cold F and skip tombstones.AddItem!
+	if err := tbl.CancelItem(ctx, CancelItemReq{ItemIDHash: fKey}); err != nil {
+		t.Fatalf("CancelItem on cold F: %v", err)
+	}
+	if _, canceled := tbl.tombstones.IsItemCanceled(fKey); canceled {
+		t.Fatal("CancelItem(zero Pointer, zero GroupID) on cold F polluted tombstones.items")
+	}
+
+	// F must still be claimable & ackable cleanly.
+	clF, err := tbl.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrFin, MaxItems: 1, LeaseTTLMS: 5000, ClientID: "w-fin"})
+	if err != nil || len(clF.Items) != 1 || clF.Items[0].ItemIDHash != fKey {
+		t.Fatalf("cold F must remain claimable after CancelItem: items=%+v err=%v", clF.Items, err)
+	}
+	if err := tbl.AckLease(ctx, AckLeaseReq{ItemIDHash: fKey, LeaseToken: clF.Items[0].LeaseToken, ClientID: "w-fin"}); err != nil {
+		t.Fatalf("Ack cold F: %v", err)
+	}
+	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
+		t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+	}
+}
+
+// ============================================================================
 // 3. Memory Benchmark (Section 3.2: exact bytes/run & bytes/item at 10K & 100K)
 // ============================================================================
 

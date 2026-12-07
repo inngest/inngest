@@ -900,6 +900,7 @@ func (a *Arena) Close() error {
 	a.allocChunks.Store(0)
 	a.allocBytes.Store(0)
 	a.reservedBytes.Store(0)
+	a.finalizeReserved.Store(0)
 	a.mappedBytes.Store(0)
 	return firstErr
 }

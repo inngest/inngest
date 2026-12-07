@@ -448,10 +448,10 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 	return nil
 }
 
-func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, deferRunRemove bool) (bool, PointerKey) {
+func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, deferRunRemove bool) (bool, PointerKey, error) {
 	cur, ok := t.inProg.Validate(m.ItemIDHash, m.LeaseToken)
 	if !ok {
-		return false, PointerKey{}
+		return false, PointerKey{}, nil
 	}
 	var events []ReadyEvent
 	var unparkCold bool
@@ -462,7 +462,7 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 	removed, found, matched := t.inProg.Remove(m.ItemIDHash, m.LeaseToken, true)
 	if !found || !matched {
 		st.mu.Unlock()
-		return false, PointerKey{}
+		return false, PointerKey{}, nil
 	}
 	_ = t.arena.Free(removed.ArenaHandle)
 	t.releaseInProgCountsLocked(removed)
@@ -523,9 +523,11 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 	}
 	t.emitEvents(events)
 	if len(toFinalize) > 0 {
-		t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
+		if err := t.enqueueFinalizeSpecsLocked(lsn, m.NowMS, toFinalize); err != nil {
+			return true, ptr, err
+		}
 	}
-	return true, ptr
+	return true, ptr, nil
 }
 
 func (t *Table) applyUnclaimLocked(lsn uint64, m *Mutation) error {
@@ -572,7 +574,14 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 			IsScavenge:       true,
 			IdempotencyTTLMS: MaxSeenRingTTLMS,
 		}
-		if acked, _ := t.applyAckLeaseLocked(lsn, &drop, false, false); acked {
+		acked, _, err := t.applyAckLeaseLocked(lsn, &drop, false, false)
+		if err != nil {
+			if out != nil {
+				out.err = err
+			}
+			return err
+		}
+		if acked {
 			t.scavengeDropped.Add(1)
 			if out != nil {
 				out.scavenged++
@@ -584,7 +593,11 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 	}
 	targetPtr := cur.Pointer
 	if m.HasPointer {
-		targetPtr = m.Pointer
+		if cur.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(m.Pointer) {
+			targetPtr = cur.Pointer
+		} else {
+			targetPtr = m.Pointer
+		}
 	}
 	// a lease that ends by scavenge is a lost worker, not a run of the job, so
 	// only the worker's own requeue raises Attempt.  the WAL record carries both
@@ -655,6 +668,12 @@ func (t *Table) reinsertFromInProgLocked(
 	if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 		psOld.releaseInProgLocked(removed)
 	}
+	if movePtr {
+		if removed.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(newPtr) {
+			movePtr = false
+			newPtr = removed.Pointer
+		}
+	}
 
 	// Guard: if the item (or its target NewPointer when moving pointers) was
 	// canceled while in-flight, NEVER re-enqueue or resurrect it!
@@ -686,7 +705,9 @@ func (t *Table) reinsertFromInProgLocked(
 		stOld.mu.Unlock()
 		t.emitEvents(events)
 		if len(toFinalize) > 0 {
-			t.enqueueFinalizeSpecsLocked(lsn, nowMS, toFinalize)
+			if err := t.enqueueFinalizeSpecsLocked(lsn, nowMS, toFinalize); err != nil {
+				return false, true, err
+			}
 		}
 		return false, true, nil
 	}
@@ -764,7 +785,11 @@ func (t *Table) reinsertFromInProgLocked(
 	}
 	itemFlags := removed.Flags
 	if hasFlags {
-		itemFlags = flags | (removed.Flags & ItemFlagFinalize)
+		itemFlags = (flags &^ ItemFlagFinalize) | (removed.Flags & ItemFlagFinalize)
+		var zero [16]byte
+		if removed.GroupID == zero {
+			itemFlags &^= ItemFlagFinalizeOnEmpty
+		}
 	}
 
 	attempt := removed.Attempt

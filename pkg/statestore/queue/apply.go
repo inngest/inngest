@@ -226,7 +226,13 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				return out, err
 			}
 		case OpAckLease:
-			acked, _ := t.applyAckLeaseLocked(lsn, m, false, false)
+			acked, _, err := t.applyAckLeaseLocked(lsn, m, false, false)
+			if err != nil {
+				if out != nil {
+					out.err = err
+				}
+				return out, err
+			}
 			if out != nil {
 				if acked {
 					out.acked = true
@@ -269,7 +275,12 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				return out, err
 			}
 		case OpBulkCancel:
-			t.applyBulkCancelLocked(lsn, m)
+			if err := t.applyBulkCancelLocked(lsn, m); err != nil {
+				if out != nil {
+					out.err = err
+				}
+				return out, err
+			}
 		case OpParkBucket:
 			t.applyParkBucketLocked(m)
 		case OpUnparkBucket:
@@ -305,26 +316,35 @@ func (t *Table) applyReleaseSingletonLocked(m *Mutation, out *applyOutcome) {
 // enqueueFinalizeSpecsLocked enqueues queue-generated finalize jobs F for every
 // run whose NormalJobs reached 0 in this WAL apply. Caller locks cmu and MUST
 // NOT hold any QueueStripe or QueueTracker lock.
-func (t *Table) enqueueFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec) {
+func (t *Table) enqueueFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec) error {
 	if len(specs) == 0 {
-		return
+		return nil
 	}
 	if nowMS <= 0 {
 		nowMS = t.lastAppliedNowMS.Load()
 	}
 	for i := range specs {
-		t.enqueueFinalizeItemLocked(lsn, nowMS, specs[i])
+		if err := t.enqueueFinalizeItemLocked(lsn, nowMS, specs[i]); err != nil {
+			for j := i; j < len(specs); j++ {
+				t.runs.RollbackFinalizeEnqueue(specs[j].GroupID)
+			}
+			return err
+		}
 	}
+	return nil
 }
 
-func (t *Table) enqueueFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec) {
+func (t *Table) enqueueFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec) error {
 	ptr := FinalizePointer(spec.Scope)
 	idBuf := finalizeItemIDBuf(spec.GroupID)
 	itemKey := HashItemID(idBuf[:])
 
 	h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
 	if err != nil {
-		return
+		if errors.Is(err, errArenaOutOfMemory) {
+			return ErrArenaFull
+		}
+		return err
 	}
 
 	var events []ReadyEvent
@@ -346,7 +366,7 @@ func (t *Table) enqueueFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeS
 		_ = t.arena.Free(h)
 		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
-		return
+		return nil
 	}
 	t.hotItemCount.Add(1)
 	t.backlogSize.Add(1)
@@ -367,6 +387,7 @@ func (t *Table) enqueueFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeS
 
 	t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
+	return nil
 }
 
 // applyCommitLeaseLocked applies CommitLease(P, [S1..Sn]) all-or-nothing:
@@ -615,21 +636,22 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	// 4. All validations and allocations succeeded: commit Ack(P) + PriorityHints + Enqueue(S1..Sn).
 	// Defer pruning ackedPtr until after all successor items are inserted so
 	// same-pointer CommitLease preserves per-bucket telemetry (EWMA, sketches).
-	// If any successor keeps ackEntry.GroupID alive (same GroupID with matching
-	// L4 or singleton tracking), or if ackEntry itself is F, defer runTracker
-	// removal until AFTER successors are recorded so NormalJobs never passes
-	// through 0 and singleton locks are never transiently dropped between steps.
-	deferRunRemove := ackEntry.Flags&ItemFlagFinalize != 0
-	if !deferRunRemove {
-		for i := range succs {
-			if succs[i].GroupID == ackEntry.GroupID &&
-				(succs[i].Pointer.Scope.L4 == ackEntry.Pointer.Scope.L4 || succs[i].HasSingletonKey || succs[i].TrackSingleton) {
-				deferRunRemove = true
-				break
-			}
+	// If any successor keeps ackEntry's tracked run alive (using the exact same
+	// predicate as ValidateCommitLease), or if ackEntry itself is F, defer
+	// runTracker removal until AFTER successors are recorded so NormalJobs never
+	// passes through 0 and singleton locks are never transiently dropped.
+	deferRunRemove := ackEntry.Flags&ItemFlagFinalize != 0 ||
+		t.runs.CommitLeaseKeepsRunAlive(ackMut.ItemIDHash, succs)
+	acked, ackedPtr, ackErr := t.applyAckLeaseLocked(lsn, ackMut, true, deferRunRemove)
+	if ackErr != nil {
+		for _, h := range handles {
+			_ = t.arena.Free(h)
 		}
+		if out != nil {
+			out.err = ackErr
+		}
+		return ackErr
 	}
-	acked, ackedPtr := t.applyAckLeaseLocked(lsn, ackMut, true, deferRunRemove)
 	if !acked {
 		for _, h := range handles {
 			_ = t.arena.Free(h)
@@ -649,6 +671,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		obsHash, obsSample := rec.enqueueObsAt(i)
 		t.commitPreallocatedEnqueueLocked(lsn, &succs[i], handles[i], encLens[i], obsHash, obsSample)
 	}
+	var finErr error
 	if deferRunRemove {
 		if ackEntry.Flags&ItemFlagFinalize != 0 {
 			if t.runs.OnFinalizeAcked(ackEntry.GroupID) {
@@ -657,7 +680,7 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 			}
 		} else {
 			toFin := t.runs.OnItemRemoved(ackMut.ItemIDHash)
-			t.enqueueFinalizeSpecsLocked(lsn, ackMut.NowMS, toFin)
+			finErr = t.enqueueFinalizeSpecsLocked(lsn, ackMut.NowMS, toFin)
 		}
 	}
 	ackSt := t.stripeOf(ackedPtr)
@@ -666,6 +689,12 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		t.maybePrunePointerLocked(ackSt, ps)
 	}
 	ackSt.mu.Unlock()
+	if finErr != nil {
+		if out != nil {
+			out.err = finErr
+		}
+		return finErr
+	}
 	return nil
 }
 

@@ -18,6 +18,9 @@ func (t *Table) validateEnqueueReq(req *EnqueueReq) (ItemKey, error) {
 	if len(req.ItemID) == 0 || len(req.ItemID) > MaxItemIDBytes {
 		return ItemKey{}, fmt.Errorf("statestore/queue: invalid ItemID length %d: %w", len(req.ItemID), ErrInvalidArg)
 	}
+	if IsFinalizePointer(req.Pointer) {
+		return ItemKey{}, fmt.Errorf("statestore/queue: cannot enqueue directly onto finalize pointer: %w", ErrInvalidArg)
+	}
 	if len(req.ConstraintKeys) > MaxConstraintKeysBytes {
 		return ItemKey{}, fmt.Errorf("statestore/queue: ConstraintKeys too large: %w", ErrInvalidArg)
 	}
@@ -1178,7 +1181,7 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req UnclaimAndParkReq) error
 		}
 		return out.err
 	}
-	if req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0 {
+	if (req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0) && !IsFinalizePointer(req.Pointer) {
 		t.telemetry.RecordPark(nowMS, req.Pointer)
 	}
 	return nil
@@ -1196,21 +1199,32 @@ func (t *Table) Requeue(ctx context.Context, req RequeueReq) error {
 		return ErrInvalidArg
 	}
 	nowMS := t.stampedNowMS()
+	var cur InProgEntry
 	var ok bool
 	var extraArena int64
 	if req.ReplacePayload {
-		ok = t.inProg.WithValidatedEntry(req.ItemIDHash, req.LeaseToken, func(cur InProgEntry) {
-			if idB, ckB, _, rErr := t.arena.ReadPackedItemCopy(cur.ArenaHandle, cur.EncodedLen); rErr == nil {
+		ok = t.inProg.WithValidatedEntry(req.ItemIDHash, req.LeaseToken, func(e InProgEntry) {
+			cur = e
+			if idB, ckB, _, rErr := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen); rErr == nil {
 				newPacked := packedItemSize(idB, ckB, req.Payload)
-				extraArena = arenaChunkBytes(newPacked) - arenaChunkBytes(int(cur.EncodedLen))
+				extraArena = arenaChunkBytes(newPacked) - arenaChunkBytes(int(e.EncodedLen))
 			}
 		})
 	} else {
-		_, ok = t.inProg.Validate(req.ItemIDHash, req.LeaseToken)
+		cur, ok = t.inProg.Validate(req.ItemIDHash, req.LeaseToken)
 	}
 	if !ok {
 		t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
 		return ErrInvalidLease
+	}
+	if req.NewPointer != nil {
+		if cur.Flags&ItemFlagFinalize != 0 {
+			if *req.NewPointer != cur.Pointer {
+				return ErrInvalidArg
+			}
+		} else if IsFinalizePointer(*req.NewPointer) {
+			return ErrInvalidArg
+		}
 	}
 
 	var reservedArena int64
@@ -1236,8 +1250,13 @@ func (t *Table) Requeue(ctx context.Context, req RequeueReq) error {
 		mut.Pointer = *req.NewPointer
 	}
 	if req.Flags != nil {
+		f := *req.Flags &^ ItemFlagFinalize
+		var zero [16]byte
+		if cur.GroupID == zero {
+			f &^= ItemFlagFinalizeOnEmpty
+		}
 		mut.HasFlags = true
-		mut.Flags = *req.Flags
+		mut.Flags = f
 	}
 	if req.Attempt != nil {
 		mut.HasAttempt = true
@@ -1404,6 +1423,9 @@ func (t *Table) BulkCancel(ctx context.Context, req BulkCancelReq) error {
 func (t *Table) ParkBucket(ctx context.Context, req ParkBucketReq) error {
 	if t.closed.Load() {
 		return ErrClosed
+	}
+	if IsFinalizePointer(req.Pointer) {
+		return nil
 	}
 	nowMS := t.stampedNowMS()
 	wake := clampParkWakeAtMS(nowMS, req.WakeAtMS, req.TTLMS, t.maxParkTTLMS)

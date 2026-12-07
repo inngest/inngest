@@ -800,7 +800,7 @@ func (t *Table) reserveArenaBytes(needed int64) (int64, error) {
 
 // AdaptiveKHot returns the current per-pointer HeadWindow capacity given DRAM pressure.
 func (t *Table) AdaptiveKHot() int {
-	return computeAdaptiveKHot(t.arena.AllocatedBytes(), t.maxHotDRAMBytes, t.minKHot, t.maxKHot)
+	return computeAdaptiveKHot(t.arena.AllocatedBytes()+t.arena.FinalizeReservedBytes(), t.maxHotDRAMBytes, t.minKHot, t.maxKHot)
 }
 
 func (t *Table) stripeOf(ptr PointerKey) *stripe {

@@ -88,8 +88,7 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 			groupID: m.GroupID,
 		})
 	}
-	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
-	return nil
+	return t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 }
 
 func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
@@ -97,8 +96,10 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 	if IsFinalizePointer(m.Pointer) || IsFinalizeItemKey(m.GroupID, m.ItemIDHash) {
 		return nil
 	}
+	var inHotOrTransit bool
 	t.trackerMu.Lock()
 	if ref, gid, exists := t.tracker.GetByItem(m.ItemIDHash); exists {
+		inHotOrTransit = true
 		if IsFinalizeItemKey(gid, m.ItemIDHash) {
 			t.trackerMu.Unlock()
 			return nil
@@ -108,12 +109,20 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 			return nil
 		}
 	}
-	if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
-		(it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) || IsFinalizeItemKey(it.Item.GroupID, m.ItemIDHash)) {
-		t.trackerMu.Unlock()
-		return nil
+	if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit {
+		inHotOrTransit = true
+		if it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) || IsFinalizeItemKey(it.Item.GroupID, m.ItemIDHash) {
+			t.trackerMu.Unlock()
+			return nil
+		}
 	}
 	t.trackerMu.Unlock()
+	if !inHotOrTransit {
+		if ent, ptr, ok := t.lookupLiveColdItem(m.ItemIDHash); ok &&
+			(IsFinalizePointer(ptr) || IsFinalizeItemKey(ent.GroupID, m.ItemIDHash)) {
+			return nil
+		}
+	}
 
 	if err := t.tombstones.AddItem(m.ItemIDHash, lsn); err != nil {
 		return err
@@ -180,8 +189,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 			st.mu.Unlock()
 		}
 	}
-	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
-	return nil
+	return t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 }
 
 func (t *Table) cancelSingleRef(ptr PointerKey, ref JobRef) {
@@ -342,11 +350,10 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			ptrHash: ptrHash,
 		})
 	}
-	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
-	return nil
+	return t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 }
 
-func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
+func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 	// 1. Install BulkCancelRule (leaf-locked) and resolve affected pointers.
 	t.tombstones.AddBulkRule(BulkCancelRule{
 		GroupScope: m.GroupScope,
@@ -531,10 +538,14 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) {
 			})
 		}
 	}
-	t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
+	return t.enqueueFinalizeSpecsLocked(lsn, 0, toFinalize)
 }
 
 func (t *Table) applyParkBucketLocked(m *Mutation) {
+	// Dedicated finalize pointers are immune to parking.
+	if IsFinalizePointer(m.Pointer) {
+		return
+	}
 	var events []ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()

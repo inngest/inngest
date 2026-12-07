@@ -401,8 +401,22 @@ func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqu
 			r.relinkItemPtrLocked(existingIdx, ptrHash)
 			return
 		}
-		// Defensive: detach from previous run before re-attaching.
-		r.unlinkItemFromBothLocked(existingIdx, true)
+		// Defensive: detach from previous run before re-attaching, cleaning up
+		// the previous run if its last tracked item was moved away so slab and
+		// lock invariants always hold.
+		oldRIdx := r.unlinkItemFromBothLocked(existingIdx, true)
+		oldRun := r.runAt(oldRIdx)
+		if oldRun.NormalJobs == 0 {
+			if oldRun.LockIdx != 0 {
+				r.releaseLockOnlyLocked(oldRIdx)
+			}
+			if !oldRun.Finalizing {
+				if oldRun.FinalizeOnEmpty {
+					r.unfinalizedCount--
+				}
+				r.freeRunLocked(oldRIdx)
+			}
+		}
 	}
 
 	pIdx := r.internPtrLocked(ptrHash)
@@ -639,8 +653,36 @@ func (r *runTracker) CompactIfSparse() {
 		return
 	}
 	snap := r.snapshotLocked()
-	r.resetLocked()
-	_ = r.restoreLocked(snap)
+	tmp := newRunTracker()
+	if err := tmp.restoreLocked(snap); err != nil {
+		return
+	}
+	r.scopes = tmp.scopes
+	r.scopeFreeHead = tmp.scopeFreeHead
+	r.scopeActive = tmp.scopeActive
+	r.scopeIdx = tmp.scopeIdx
+
+	r.ptrs = tmp.ptrs
+	r.ptrFreeHead = tmp.ptrFreeHead
+	r.ptrActive = tmp.ptrActive
+	r.ptrIdx = tmp.ptrIdx
+
+	r.runs = tmp.runs
+	r.runFreeHead = tmp.runFreeHead
+	r.runActive = tmp.runActive
+	r.runIdx = tmp.runIdx
+
+	r.items = tmp.items
+	r.itemFreeHead = tmp.itemFreeHead
+	r.itemActive = tmp.itemActive
+	r.itemToIdx = tmp.itemToIdx
+
+	r.locks = tmp.locks
+	r.lockFreeHead = tmp.lockFreeHead
+	r.lockActive = tmp.lockActive
+	r.lockIdx = tmp.lockIdx
+
+	r.unfinalizedCount = tmp.unfinalizedCount
 }
 
 // UnfinalizedCount returns the number of tracked runs with
@@ -686,11 +728,18 @@ func (r *runTracker) InspectRun(scopeL4, groupID [16]byte) InspectRunResp {
 }
 
 // CheckCanAcquire checks whether groupID can hold lk without mutating state.
-// Returns ErrSingletonExists if lk is held by a different groupID, or if
-// groupID already holds a different singleton lock key.
+// Returns ErrInvalidArg if groupID is already tracked under a different Scope.L4,
+// or ErrSingletonExists if lk is held by a different groupID, or if groupID
+// already holds a different singleton lock key.
 func (r *runTracker) CheckCanAcquire(lk singletonLockKey, groupID [16]byte) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if rIdx, ok := r.runIdx[groupID]; ok {
+		run := r.runAt(rIdx)
+		if r.scopeAt(run.ScopeIdx).Scope.L4 != lk.ScopeL4 {
+			return ErrInvalidArg
+		}
+	}
 	if lIdx, ok := r.lockIdx[lk]; ok {
 		owner := r.runAt(r.lockAt(lIdx).RunIdx).GroupID
 		if owner != groupID {
@@ -708,6 +757,40 @@ func (r *runTracker) CheckCanAcquire(lk singletonLockKey, groupID [16]byte) erro
 		}
 	}
 	return nil
+}
+
+// commitLeaseKeepsRunAliveLocked reports whether at least one successor in
+// succs will be counted into run by OnEnqueue, keeping run alive across an
+// atomic CommitLease without dropping NormalJobs through 0.
+func (r *runTracker) commitLeaseKeepsRunAliveLocked(run *trackedRun, succs []Mutation) bool {
+	owner := run.GroupID
+	ownerL4 := r.scopeAt(run.ScopeIdx).Scope.L4
+	for i := range succs {
+		s := &succs[i]
+		if s.Flags&ItemFlagFinalize != 0 {
+			continue
+		}
+		if s.GroupID == owner &&
+			s.Pointer.Scope.L4 == ownerL4 &&
+			(run.FinalizeOnEmpty || s.HasSingletonKey || s.TrackSingleton) {
+			return true
+		}
+	}
+	return false
+}
+
+// CommitLeaseKeepsRunAlive reports whether ackItem is currently tracked and at
+// least one successor in succs will be counted into ackItem's run on enqueue,
+// keeping the run alive across an atomic CommitLease.
+func (r *runTracker) CommitLeaseKeepsRunAlive(ackItem ItemKey, succs []Mutation) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	iIdx, ok := r.itemToIdx[ackItem]
+	if !ok {
+		return false
+	}
+	run := r.runAt(r.itemAt(iIdx).RunIdx)
+	return r.commitLeaseKeepsRunAliveLocked(run, succs)
 }
 
 // ValidateCommitLease checks whether all successor mutations in an atomic
@@ -729,31 +812,23 @@ func (r *runTracker) ValidateCommitLease(ackItem ItemKey, ackGroupID [16]byte, s
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	// Determine whether acking ackItem releases its owning run's singleton lock.
+	// Determine whether acking ackItem releases its owning run's singleton lock
+	// and/or frees its trackedRun before successors are enqueued.
 	ackReleasesLock := false
+	ackFreesRun := false
 	var ackReleasedLK singletonLockKey
 	if iIdx, ok := r.itemToIdx[ackItem]; ok {
 		rIdx := r.itemAt(iIdx).RunIdx
 		run := r.runAt(rIdx)
-		if run.LockIdx != 0 && run.NormalJobs == 1 {
-			owner := run.GroupID
-			ownerL4 := r.scopeAt(run.ScopeIdx).Scope.L4
-			keptAlive := false
-			for i := range succs {
-				if succs[i].GroupID != owner {
-					continue
-				}
-				if succs[i].HasSingletonKey || succs[i].TrackSingleton ||
-					(run.FinalizeOnEmpty && succs[i].Pointer.Scope.L4 == ownerL4) {
-					keptAlive = true
-					break
-				}
-			}
-			if !keptAlive {
+		if run.NormalJobs == 1 && !r.commitLeaseKeepsRunAliveLocked(run, succs) {
+			ackGroupID = run.GroupID
+			if run.LockIdx != 0 {
 				ls := r.lockAt(run.LockIdx)
 				ackReleasesLock = true
 				ackReleasedLK = singletonLockKey{ScopeL4: ls.ScopeL4, KeyHash: ls.KeyHash}
-				ackGroupID = owner
+			}
+			if !run.FinalizeOnEmpty && !run.Finalizing {
+				ackFreesRun = true
 			}
 		}
 	}
@@ -771,6 +846,14 @@ func (r *runTracker) ValidateCommitLease(ackItem ItemKey, ackGroupID [16]byte, s
 		}
 		gid := succs[i].GroupID
 
+		// Reject acquiring a singleton lock under a different Scope.L4 than an
+		// already-tracked run (unless acking ackItem frees that run first).
+		if rIdx, ok := r.runIdx[gid]; ok && !(ackFreesRun && gid == ackGroupID) {
+			if r.scopeAt(r.runAt(rIdx).ScopeIdx).Scope.L4 != lk.ScopeL4 {
+				return ErrInvalidArg
+			}
+		}
+
 		// Check effective current owner of lk.
 		if bOwner, ok := batchLocks[lk]; ok {
 			if bOwner != gid {
@@ -785,6 +868,9 @@ func (r *runTracker) ValidateCommitLease(ackItem ItemKey, ackGroupID [16]byte, s
 
 		// Check effective current lock held by gid.
 		if bLK, ok := batchRunToLock[gid]; ok {
+			if bLK.ScopeL4 != lk.ScopeL4 {
+				return ErrInvalidArg
+			}
 			if bLK != lk {
 				return ErrSingletonExists
 			}
@@ -870,6 +956,9 @@ func (r *runTracker) OnEnqueue(
 	}
 
 	if hasKey {
+		if lk.ScopeL4 != scope.L4 {
+			return
+		}
 		if lIdx, ok := r.lockIdx[lk]; ok {
 			owner := r.runAt(r.lockAt(lIdx).RunIdx).GroupID
 			if owner != groupID {
@@ -878,6 +967,9 @@ func (r *runTracker) OnEnqueue(
 		} else {
 			if rIdx, exists := r.runIdx[groupID]; exists {
 				run := r.runAt(rIdx)
+				if scope.L4 != r.scopeAt(run.ScopeIdx).Scope.L4 {
+					return
+				}
 				if run.LockIdx != 0 {
 					ls := r.lockAt(run.LockIdx)
 					if ls.ScopeL4 != lk.ScopeL4 || ls.KeyHash != lk.KeyHash {
@@ -940,6 +1032,26 @@ func (r *runTracker) OnItemRemoved(itemHash ItemKey) (toFinalize []FinalizeSpec)
 	return toFinalize
 }
 
+// RollbackFinalizeEnqueue undoes the Finalizing transition from
+// onRunReachedZeroLocked if materializing F in the arena fails, preserving
+// exact conservation between unfinalizedCount and arena.FinalizeReservedBytes().
+func (r *runTracker) RollbackFinalizeEnqueue(groupID [16]byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return
+	}
+	run := r.runAt(rIdx)
+	if !run.Finalizing {
+		return
+	}
+	run.Finalizing = false
+	if run.FinalizeOnEmpty {
+		r.unfinalizedCount++
+	}
+}
+
 // OnFinalizeAcked handles AckLease of the finalize job F:
 //   - Step 2 (NormalJobs == 0): untracks the run and returns rearmed = false.
 //   - Step 3 (NormalJobs > 0): clears Finalizing, increments unfinalizedCount,
@@ -953,23 +1065,26 @@ func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool) {
 		return false
 	}
 	run := r.runAt(rIdx)
+	if !run.Finalizing {
+		return false
+	}
+	run.Finalizing = false
 	if run.NormalJobs == 0 {
 		if run.LockIdx != 0 {
 			r.releaseLockOnlyLocked(rIdx)
-		}
-		if run.FinalizeOnEmpty && !run.Finalizing {
-			r.unfinalizedCount--
 		}
 		r.freeRunLocked(rIdx)
 		r.compactIfEmptyLocked()
 		return false
 	}
-	if run.Finalizing {
-		run.Finalizing = false
-		if run.FinalizeOnEmpty {
-			r.unfinalizedCount++
-		}
+	if run.FinalizeOnEmpty {
+		r.unfinalizedCount++
 		return true
+	}
+	if run.LockIdx == 0 {
+		r.clearRunItemsLocked(rIdx)
+		r.freeRunLocked(rIdx)
+		r.compactIfEmptyLocked()
 	}
 	return false
 }
@@ -1191,6 +1306,9 @@ func (r *runTracker) Restore(entries []RunTrackerSnapshotEntry) error {
 func (r *runTracker) restoreLocked(entries []RunTrackerSnapshotEntry) error {
 	for i := range entries {
 		e := &entries[i]
+		if e.Finalizing && !e.FinalizeOnEmpty {
+			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has Finalizing without FinalizeOnEmpty: %w", i, errBadCheckpoint)
+		}
 		if !e.FinalizeOnEmpty && !e.Finalizing && !e.HasSingleton {
 			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has no tracking reason: %w", i, errBadCheckpoint)
 		}
@@ -1394,6 +1512,9 @@ func (r *runTracker) VerifyInvariants() error {
 		if !run.inUse || run.GroupID != gid {
 			return fmt.Errorf("runTracker run slot %d mismatch", rIdx)
 		}
+		if run.Finalizing && !run.FinalizeOnEmpty {
+			return fmt.Errorf("runTracker run %x has Finalizing=true without FinalizeOnEmpty", gid)
+		}
 		if !run.FinalizeOnEmpty && !run.Finalizing && run.LockIdx == 0 {
 			return fmt.Errorf("runTracker orphaned run %x with no tracking flags or lock", gid)
 		}
@@ -1414,6 +1535,9 @@ func (r *runTracker) VerifyInvariants() error {
 			ls := r.lockAt(run.LockIdx)
 			if ls.RunIdx != rIdx {
 				return fmt.Errorf("runTracker lock %d RunIdx=%d != %d", run.LockIdx, ls.RunIdx, rIdx)
+			}
+			if ls.ScopeL4 != r.scopeAt(run.ScopeIdx).Scope.L4 {
+				return fmt.Errorf("runTracker lock %d ScopeL4 mismatch with run %x scope", run.LockIdx, gid)
 			}
 			lk := singletonLockKey{ScopeL4: ls.ScopeL4, KeyHash: ls.KeyHash}
 			if gotLIdx, ok := r.lockIdx[lk]; !ok || gotLIdx != run.LockIdx {
