@@ -564,7 +564,7 @@ func TestConcurrentDropPointerFIFOAndPopFIFO_Race(t *testing.T) {
 					return
 				}
 			} else {
-				if _, _, derr := s.DropBlocksInGroupTSRange(vshard, ptr, now, now+2000); derr != nil {
+				if _, _, derr := s.DropBlocksInGroupTSRange(vshard, ptr, now, now+2000, ^uint64(0)); derr != nil {
 					errCh <- derr
 					return
 				}
@@ -941,7 +941,7 @@ func TestDropPointerFIFO_StagingBeforeRetireAndParkedPtrRetention(t *testing.T) 
 			t.Fatalf("AppendFIFO it2: %v", err)
 		}
 
-		_, dropped, err := s.DropBlocksInGroupTSRange(vshard, ptr, now, now+1000)
+		_, dropped, err := s.DropBlocksInGroupTSRange(vshard, ptr, now, now+1000, ^uint64(0))
 		if err != nil {
 			t.Fatalf("DropBlocksInGroupTSRange: %v", err)
 		}

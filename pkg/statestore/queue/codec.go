@@ -183,6 +183,12 @@ func mutationWireLen(m *Mutation) int {
 			n += 16
 		}
 		return n
+	case OpReconcileRun:
+		// op(1) + kind(1) + groupID(16) + ptr(84) + nowMS(8) + keyCount(2) + keys(16 each)
+		return 1 + 1 + 16 + pointerKeyWireLen + 8 + 2 + len(m.Payload)
+	case OpTrackerDigest:
+		// op(1) + digestLSN(8) + digest(16)
+		return 1 + 8 + 16
 	default:
 		return 1
 	}
@@ -482,6 +488,17 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		if m.GroupID != zero {
 			dst = append(dst, m.GroupID[:]...)
 		}
+	case OpReconcileRun:
+		dst = append(dst, m.ReconcileKind)
+		dst = append(dst, m.GroupID[:]...)
+		m.Pointer.encodeCanonical(&ptrBuf)
+		dst = append(dst, ptrBuf[:]...)
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.Payload)/16))
+		dst = append(dst, m.Payload...)
+	case OpTrackerDigest:
+		dst = binary.LittleEndian.AppendUint64(dst, m.EnqueueLSN)
+		dst = append(dst, m.GroupID[:]...)
 	}
 	return dst
 }
@@ -1088,6 +1105,46 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 			copy(m.GroupID[:], p[off:off+16])
 			off += 16
 		}
+		return off, true
+
+	case OpReconcileRun:
+		const fixed = 1 + 16 + pointerKeyWireLen + 8 + 2
+		if len(p)-off < fixed {
+			return 0, false
+		}
+		m.ReconcileKind = p[off]
+		off++
+		if m.ReconcileKind == 0 || m.ReconcileKind >= reconcileKindCount {
+			return 0, false
+		}
+		copy(m.GroupID[:], p[off:off+16])
+		off += 16
+		m.Pointer = decodePointerKey(p[off : off+pointerKeyWireLen])
+		off += pointerKeyWireLen
+		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
+		off += 8
+		n := int(binary.LittleEndian.Uint16(p[off:]))
+		off += 2
+		if n > maxReconcileKeys || len(p)-off < n*16 {
+			return 0, false
+		}
+		if m.ReconcileKind == ReconcileKindAddMissing && n%2 != 0 {
+			return 0, false
+		}
+		if n > 0 {
+			m.Payload = p[off : off+n*16 : off+n*16]
+			off += n * 16
+		}
+		return off, true
+
+	case OpTrackerDigest:
+		if len(p)-off < 8+16 {
+			return 0, false
+		}
+		m.EnqueueLSN = binary.LittleEndian.Uint64(p[off:])
+		off += 8
+		copy(m.GroupID[:], p[off:off+16])
+		off += 16
 		return off, true
 
 	default:

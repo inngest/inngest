@@ -3109,8 +3109,10 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 }
 
 // DropBlocksInGroupTSRange drops in O(1) (zero disk reads) every cold FIFO
-// segment/block of (vshard, ptr) whose [MinGroupTS, MaxGroupTS] ⊆ [startMS, endMS].
-func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr PointerHash, startMS, endMS int64) (int, int64, error) {
+// segment/block of (vshard, ptr) whose [MinGroupTS, MaxGroupTS] ⊆ [startMS, endMS]
+// and whose items all have an effective LSN at or below upToLSN.  a segment
+// with a newer item stays, and the reader skips its dead items one by one.
+func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr PointerHash, startMS, endMS int64, upToLSN uint64) (int, int64, error) {
 	if endMS < startMS {
 		return 0, 0, fmt.Errorf("%w: endMS < startMS", ErrInvalidArg)
 	}
@@ -3141,7 +3143,7 @@ func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr Po
 		// cannot be flushed into a new segment behind segsCopy while unlocked.
 		if st.staging != nil {
 			slab := st.staging
-			if slab.itemCount > slab.consumedIdx && slab.minGroupTS >= startMS && slab.maxGroupTS <= endMS {
+			if slab.itemCount > slab.consumedIdx && slab.minGroupTS >= startMS && slab.maxGroupTS <= endMS && slab.maxEnqueueLSN <= upToLSN {
 				itemsDropped += int64(slab.itemCount - slab.consumedIdx)
 				s.detachStagingSlabLocked(slab)
 				st.tier2Bytes = computeFIFOTier2BytesLocked(st)
@@ -3158,7 +3160,7 @@ func (s *ODirectFIFOWheelStore) DropBlocksInGroupTSRange(vshard VShardID, ptr Po
 			if !seg.live {
 				continue
 			}
-			if seg.minGroupTS >= startMS && seg.maxGroupTS <= endMS {
+			if seg.minGroupTS >= startMS && seg.maxGroupTS <= endMS && seg.maxEnqueueLSN <= upToLSN {
 				if seg.totalItems > seg.consumedIdx {
 					itemsDropped += int64(seg.totalItems - seg.consumedIdx)
 				}

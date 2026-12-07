@@ -140,7 +140,7 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(Pointe
 					t.recordColdFatalErr(err)
 				}
 			case coldOpDropGroupTS:
-				_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS)
+				_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS, op.lsn)
 				if err == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
 				} else {

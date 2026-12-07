@@ -2,6 +2,7 @@ package queue
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"sync"
@@ -220,6 +221,104 @@ type runTracker struct {
 	// unfinalizedCount is the exact count of tracked runs with
 	// FinalizeOnEmpty && !Finalizing.
 	unfinalizedCount uint32
+
+	// foeCount is the exact count of tracked runs with FinalizeOnEmpty.
+	foeCount uint32
+
+	// digest is the sum of one hash per tracked run and one hash per counted
+	// job.  it depends only on the tracked state and not on slab layout, so
+	// replicas that applied the same records have the same digest.
+	digest trackerDigest
+
+	// digestLSN is the LSN of the last applied OpTrackerDigest record and
+	// digestAt is the digest at that record.  Clear and Restore reset them, so
+	// a replica compares digests only at records it applied itself.
+	digestLSN uint64
+	digestAt  trackerDigest
+
+	// onCorrupt receives each anomaly that the tracker finds during apply.
+	// the Table sets it to count the anomaly.  it runs with mu locked and must
+	// not take a lock.
+	onCorrupt func(kind uint8, groupID [16]byte, err error)
+}
+
+// trackerDigest is a 128-bit multiset hash of the run tracker state.
+type trackerDigest [2]uint64
+
+func (d *trackerDigest) add(h trackerDigest) {
+	d[0] += h[0]
+	d[1] += h[1]
+}
+
+func (d *trackerDigest) sub(h trackerDigest) {
+	d[0] -= h[0]
+	d[1] -= h[1]
+}
+
+func digestMix(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+func digestOf(tag uint64, a, b, c [16]byte, flags uint64) trackerDigest {
+	words := [8]uint64{
+		binary.LittleEndian.Uint64(a[0:8]),
+		binary.LittleEndian.Uint64(a[8:16]),
+		binary.LittleEndian.Uint64(b[0:8]),
+		binary.LittleEndian.Uint64(b[8:16]),
+		binary.LittleEndian.Uint64(c[0:8]),
+		binary.LittleEndian.Uint64(c[8:16]),
+		flags,
+		tag,
+	}
+	h0 := uint64(0x9e3779b97f4a7c15)
+	h1 := uint64(0xc2b2ae3d27d4eb4f)
+	for _, w := range words {
+		h0 = digestMix(h0 ^ w)
+		h1 = digestMix(h1 + w*0xff51afd7ed558ccd)
+	}
+	return trackerDigest{h0, h1}
+}
+
+// runDigestLocked returns the digest term of run rIdx.  it covers GroupID,
+// Scope.L4, the run flags, and the singleton lock key.
+func (r *runTracker) runDigestLocked(rIdx uint32) trackerDigest {
+	run := r.runAt(rIdx)
+	var flags uint64
+	if run.FinalizeOnEmpty {
+		flags |= 1
+	}
+	if run.Finalizing {
+		flags |= 2
+	}
+	if run.SawEnqueueWhileFinalizing {
+		flags |= 4
+	}
+	var lockKey [16]byte
+	if run.LockIdx != 0 {
+		flags |= 8
+		lockKey = r.lockAt(run.LockIdx).KeyHash
+	}
+	return digestOf(1, run.GroupID, r.scopeAt(run.ScopeIdx).Scope.L4, lockKey, flags)
+}
+
+// itemDigestLocked returns the digest term of counted job iIdx.  it covers the
+// job key, the owning GroupID, and the job's pointer.
+func (r *runTracker) itemDigestLocked(iIdx uint32) trackerDigest {
+	it := r.itemAt(iIdx)
+	return digestOf(2, it.ItemHash, r.runAt(it.RunIdx).GroupID, [16]byte(r.ptrAt(it.PtrIdx).Hash), 0)
+}
+
+// updateRunLocked applies fn to run rIdx and keeps the digest in step with
+// the run's flags.
+func (r *runTracker) updateRunLocked(rIdx uint32, fn func(run *trackedRun)) {
+	r.digest.sub(r.runDigestLocked(rIdx))
+	fn(r.runAt(rIdx))
+	r.digest.add(r.runDigestLocked(rIdx))
 }
 
 func newRunTracker() *runTracker {
@@ -336,12 +435,18 @@ func (r *runTracker) allocRunLocked(groupID [16]byte, scope ScopePath, finalizeO
 	r.runIdx[groupID] = rIdx
 	if finalizeOnEmpty {
 		r.unfinalizedCount++
+		r.foeCount++
 	}
+	r.digest.add(r.runDigestLocked(rIdx))
 	return rIdx
 }
 
 func (r *runTracker) freeRunLocked(rIdx uint32) {
 	run := r.runAt(rIdx)
+	r.digest.sub(r.runDigestLocked(rIdx))
+	if run.FinalizeOnEmpty {
+		r.foeCount--
+	}
 	sIdx := run.ScopeIdx
 	sl := r.scopeAt(sIdx)
 
@@ -363,6 +468,7 @@ func (r *runTracker) freeRunLocked(rIdx uint32) {
 }
 
 func (r *runTracker) allocLockLocked(lk singletonLockKey, rIdx uint32) uint32 {
+	r.digest.sub(r.runDigestLocked(rIdx))
 	var lIdx uint32
 	if r.lockFreeHead != 0 {
 		lIdx = r.lockFreeHead
@@ -375,6 +481,7 @@ func (r *runTracker) allocLockLocked(lk singletonLockKey, rIdx uint32) uint32 {
 	r.lockActive++
 	r.lockIdx[lk] = lIdx
 	r.runAt(rIdx).LockIdx = lIdx
+	r.digest.add(r.runDigestLocked(rIdx))
 	return lIdx
 }
 
@@ -384,6 +491,7 @@ func (r *runTracker) releaseLockOnlyLocked(rIdx uint32) {
 	if lIdx == 0 {
 		return
 	}
+	r.digest.sub(r.runDigestLocked(rIdx))
 	ls := r.lockAt(lIdx)
 	lk := singletonLockKey{ScopeL4: ls.ScopeL4, KeyHash: ls.KeyHash}
 	if cur, ok := r.lockIdx[lk]; ok && cur == lIdx {
@@ -393,6 +501,7 @@ func (r *runTracker) releaseLockOnlyLocked(rIdx uint32) {
 	r.lockFreeHead = lIdx
 	r.lockActive--
 	run.LockIdx = 0
+	r.digest.add(r.runDigestLocked(rIdx))
 }
 
 func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqueue.PointerHash) bool {
@@ -402,19 +511,19 @@ func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqu
 			r.relinkItemPtrLocked(existingIdx, ptrHash)
 			return false
 		}
-		// Defensive: detach from previous run before re-attaching, cleaning up
-		// the previous run if its last tracked item was moved away so slab and
-		// lock invariants always hold.
+		// a job counted under another run means the tracker missed a removal.
+		// the job moves to rIdx.  an old FinalizeOnEmpty run left with no jobs
+		// stays tracked with no F, and the reconcile pass enqueues its F.
 		oldRIdx := r.unlinkItemFromBothLocked(existingIdx, true)
 		oldRun := r.runAt(oldRIdx)
+		if r.onCorrupt != nil {
+			r.onCorrupt(RunTrackerAnomalyCrossRunAdd, oldRun.GroupID, fmt.Errorf("job %x counted under run %x was added to run %x", itemHash, oldRun.GroupID, r.runAt(rIdx).GroupID))
+		}
 		if oldRun.NormalJobs == 0 {
 			if oldRun.LockIdx != 0 {
 				r.releaseLockOnlyLocked(oldRIdx)
 			}
-			if !oldRun.Finalizing {
-				if oldRun.FinalizeOnEmpty {
-					r.unfinalizedCount--
-				}
+			if !oldRun.Finalizing && !oldRun.FinalizeOnEmpty {
 				r.freeRunLocked(oldRIdx)
 			}
 		}
@@ -460,6 +569,7 @@ func (r *runTracker) addItemLocked(rIdx uint32, itemHash ItemKey, ptrHash coldqu
 	pl.Count++
 
 	r.itemToIdx[itemHash] = iIdx
+	r.digest.add(r.itemDigestLocked(iIdx))
 	return true
 }
 
@@ -470,6 +580,7 @@ func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.Point
 	if oldPL.Hash == newPtrHash {
 		return
 	}
+	r.digest.sub(r.itemDigestLocked(iIdx))
 	// Unlink from old ptr DLL.
 	if it.PtrPrev != 0 {
 		r.itemAt(it.PtrPrev).PtrNext = it.PtrNext
@@ -496,11 +607,13 @@ func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.Point
 	}
 	newPL.HeadItem = iIdx
 	newPL.Count++
+	r.digest.add(r.itemDigestLocked(iIdx))
 }
 
 // unlinkItemFromBothLocked removes iIdx from its run DLL, its ptr DLL,
 // itemToIdx, and frees the itemNode slot. Returns the owning rIdx.
 func (r *runTracker) unlinkItemFromBothLocked(iIdx uint32, unlinkPtr bool) uint32 {
+	r.digest.sub(r.itemDigestLocked(iIdx))
 	it := r.itemAt(iIdx)
 	rIdx := it.RunIdx
 	pIdx := it.PtrIdx
@@ -546,6 +659,7 @@ func (r *runTracker) clearRunItemsLocked(rIdx uint32) {
 	run := r.runAt(rIdx)
 	cur := run.HeadItem
 	for cur != 0 {
+		r.digest.sub(r.itemDigestLocked(cur))
 		it := r.itemAt(cur)
 		next := it.RunNext
 		pIdx := it.PtrIdx
@@ -584,8 +698,10 @@ func (r *runTracker) onRunReachedZeroLocked(rIdx uint32, toFinalize *[]FinalizeS
 	}
 	if run.FinalizeOnEmpty {
 		if !run.Finalizing {
-			run.Finalizing = true
-			run.SawEnqueueWhileFinalizing = false
+			r.updateRunLocked(rIdx, func(run *trackedRun) {
+				run.Finalizing = true
+				run.SawEnqueueWhileFinalizing = false
+			})
 			r.unfinalizedCount--
 			*toFinalize = append(*toFinalize, FinalizeSpec{
 				GroupID: run.GroupID,
@@ -636,15 +752,30 @@ func (r *runTracker) resetLocked() {
 	r.lockIdx = make(map[singletonLockKey]uint32)
 
 	r.unfinalizedCount = 0
+	r.foeCount = 0
+	r.digest = trackerDigest{}
+	r.digestLSN = 0
+	r.digestAt = trackerDigest{}
 }
 
+// runTrackerCompactMaxActive is the largest number of live runs plus counted
+// jobs that CompactIfSparse rebuilds.  the rebuild locks mu, and apply waits
+// on mu, so a larger rebuild adds its whole duration to apply latency.  above
+// this size the slabs keep their capacity until the tracker gets smaller.
+const runTrackerCompactMaxActive = 1 << 15
+
 // CompactIfSparse shrinks backing slabs and maps after burst peaks when empty
-// or when active counts fall below 1/8 of slab capacity (> 1024).
+// or when active counts fall below 1/8 of slab capacity (> 1024).  it does not
+// rebuild a tracker with more than runTrackerCompactMaxActive live runs and
+// jobs, so the time it locks mu stays bounded.
 func (r *runTracker) CompactIfSparse() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.runActive == 0 && r.itemActive == 0 && r.lockActive == 0 && r.scopeActive == 0 && r.ptrActive == 0 {
 		r.compactIfEmptyLocked()
+		return
+	}
+	if int(r.runActive)+int(r.itemActive) > runTrackerCompactMaxActive {
 		return
 	}
 	sparse := (cap(r.runs) > 1024 && int(r.runActive)*8 < cap(r.runs)) ||
@@ -655,6 +786,12 @@ func (r *runTracker) CompactIfSparse() {
 	if !sparse {
 		return
 	}
+	r.compactRebuildLocked()
+}
+
+// compactRebuildLocked rebuilds every slab and map at its live size.  it
+// takes time in proportion to n log n for n live runs and jobs.
+func (r *runTracker) compactRebuildLocked() {
 	snap := r.snapshotLocked()
 	tmp := newRunTracker()
 	if err := tmp.restoreLocked(snap); err != nil {
@@ -686,6 +823,8 @@ func (r *runTracker) CompactIfSparse() {
 	r.lockIdx = tmp.lockIdx
 
 	r.unfinalizedCount = tmp.unfinalizedCount
+	r.foeCount = tmp.foeCount
+	r.digest = tmp.digest
 }
 
 // UnfinalizedCount returns the number of tracked runs with
@@ -912,7 +1051,10 @@ func (r *runTracker) OnConfirmFinalizeOnEmpty(
 		if run.FinalizeOnEmpty {
 			return false
 		}
-		run.FinalizeOnEmpty = true
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.FinalizeOnEmpty = true
+		})
+		r.foeCount++
 		if !run.Finalizing {
 			r.unfinalizedCount++
 			newlyReserved = true
@@ -1003,8 +1145,10 @@ func (r *runTracker) OnEnqueue(
 	if !run.FinalizeOnEmpty && !hasKey && !trackSingleton {
 		return
 	}
-	if r.addItemLocked(rIdx, itemHash, ptrHash) && run.Finalizing {
-		run.SawEnqueueWhileFinalizing = true
+	if r.addItemLocked(rIdx, itemHash, ptrHash) && run.Finalizing && !run.SawEnqueueWhileFinalizing {
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.SawEnqueueWhileFinalizing = true
+		})
 	}
 }
 
@@ -1152,7 +1296,11 @@ func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue 
 		return false, nil
 	}
 	sawEnqueue := run.SawEnqueueWhileFinalizing
-	run.SawEnqueueWhileFinalizing = false
+	if sawEnqueue {
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.SawEnqueueWhileFinalizing = false
+		})
+	}
 	if run.NormalJobs == 0 {
 		if sawEnqueue && run.FinalizeOnEmpty {
 			spec := FinalizeSpec{
@@ -1161,7 +1309,9 @@ func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue 
 			}
 			return false, &spec
 		}
-		run.Finalizing = false
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.Finalizing = false
+		})
 		if run.LockIdx != 0 {
 			r.releaseLockOnlyLocked(rIdx)
 		}
@@ -1169,7 +1319,9 @@ func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue 
 		r.compactIfEmptyLocked()
 		return false, nil
 	}
-	run.Finalizing = false
+	r.updateRunLocked(rIdx, func(run *trackedRun) {
+		run.Finalizing = false
+	})
 	if run.FinalizeOnEmpty {
 		r.unfinalizedCount++
 		return true, nil
@@ -1426,8 +1578,10 @@ func (r *runTracker) restoreLocked(entries []RunTrackerSnapshotEntry) error {
 		}
 		rIdx := r.allocRunLocked(e.GroupID, e.Scope, e.FinalizeOnEmpty)
 		if e.Finalizing {
-			r.runAt(rIdx).Finalizing = true
-			r.runAt(rIdx).SawEnqueueWhileFinalizing = e.SawEnqueueWhileFinalizing
+			r.updateRunLocked(rIdx, func(run *trackedRun) {
+				run.Finalizing = true
+				run.SawEnqueueWhileFinalizing = e.SawEnqueueWhileFinalizing
+			})
 			if e.FinalizeOnEmpty {
 				r.unfinalizedCount--
 			}
@@ -1676,6 +1830,23 @@ func (r *runTracker) VerifyInvariants() error {
 	}
 	if wantUnfinalized != r.unfinalizedCount {
 		return fmt.Errorf("runTracker unfinalizedCount=%d != want=%d", r.unfinalizedCount, wantUnfinalized)
+	}
+	var wantFOE uint32
+	var wantDigest trackerDigest
+	for _, rIdx := range r.runIdx {
+		if r.runAt(rIdx).FinalizeOnEmpty {
+			wantFOE++
+		}
+		wantDigest.add(r.runDigestLocked(rIdx))
+	}
+	for _, iIdx := range r.itemToIdx {
+		wantDigest.add(r.itemDigestLocked(iIdx))
+	}
+	if wantFOE != r.foeCount {
+		return fmt.Errorf("runTracker foeCount=%d != want=%d", r.foeCount, wantFOE)
+	}
+	if wantDigest != r.digest {
+		return fmt.Errorf("runTracker digest=%x != recomputed %x", r.digest, wantDigest)
 	}
 
 	// Verify lockIdx bijection.

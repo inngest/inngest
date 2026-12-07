@@ -3,6 +3,8 @@ package queue
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"log/slog"
 )
 
 // applyRecordLocked deterministically applies all mutations in one committed
@@ -297,6 +299,15 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 			}
 		case OpReleaseSingleton:
 			t.applyReleaseSingletonLocked(m, out)
+		case OpReconcileRun:
+			if err := t.applyReconcileRunLocked(lsn, m); err != nil {
+				if out != nil {
+					out.err = err
+				}
+				return out, err
+			}
+		case OpTrackerDigest:
+			t.applyTrackerDigestLocked(lsn, m)
 		}
 	}
 	return out, nil
@@ -365,52 +376,116 @@ func (t *Table) freePreallocFinalize(pre []preallocFinalize) {
 	}
 }
 
+// ErrRunTrackerCorrupt marks an apply step that found the run tracker and the
+// queue out of agreement after the op had already changed state.
+var ErrRunTrackerCorrupt = errors.New("statestore/queue: run tracker corrupt")
+
+// recordRunTrackerFatal counts a replica-local infrastructure failure (mmap,
+// closed arena) that left the run tracker and the queue out of agreement, and
+// latches it in the cold index fatal error slot.  Shard.UnhealthyError then
+// reports the shard, and 0x13 checkpoints stop until state is restored, so the
+// state is never written to a checkpoint.
+func (t *Table) recordRunTrackerFatal(err error) {
+	t.runTrackerFatals.Add(1)
+	t.recordColdIdxFatalErr(fmt.Errorf("%w: %v", ErrRunTrackerCorrupt, err))
+}
+
+// recordRunTrackerAnomaly counts a run tracker anomaly that every replica
+// finds at the same LSN.  it does not mark the shard unhealthy or stop
+// checkpoints, because that would stop the shard on every replica and let the
+// WAL grow.  the reconcile pass on the primary repairs the run.
+func (t *Table) recordRunTrackerAnomaly(kind uint8, groupID [16]byte, err error) {
+	if int(kind) >= len(t.recon.anomalies) {
+		kind = 0
+	}
+	n := t.recon.anomalies[kind].Add(1)
+	if n&(n-1) == 0 {
+		slog.Warn("statestore/queue: run tracker anomaly",
+			"vshard", t.vshard,
+			"kind", runTrackerAnomalyName(kind),
+			"group_id", fmt.Sprintf("%x", groupID),
+			"count", n,
+			"err", err,
+		)
+	}
+}
+
 // commitPreallocFinalizeSpecsLocked inserts queue-generated finalize jobs F
-// using chunks already allocated by preallocFinalizeSpecs. Because allocation
-// happened before any state mutation, this commit path cannot fail. Caller
-// locks cmu and MUST NOT hold any QueueStripe or QueueTracker lock.
+// using chunks already allocated by preallocFinalizeSpecs.  a spec with no
+// chunk gets one from F's reservation with no arena limit check.  if that
+// allocation fails, the run keeps Finalizing set with no F, so the shard
+// records a fatal error.  the caller locks cmu and must not hold any
+// QueueStripe or QueueTracker lock.
 func (t *Table) commitPreallocFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec, pre []preallocFinalize) {
+	defer t.freePreallocFinalize(pre)
 	if len(specs) == 0 {
-		t.freePreallocFinalize(pre)
 		return
 	}
 	if nowMS <= 0 {
 		nowMS = t.lastAppliedNowMS.Load()
 	}
-	if len(pre) == 1 && len(specs) == 1 && pre[0].spec.GroupID == specs[0].GroupID && pre[0].handle != InvalidArenaHandle {
-		h, encLen := pre[0].handle, pre[0].encLen
-		pre[0].handle = InvalidArenaHandle
-		t.insertFinalizeItemLocked(lsn, nowMS, specs[0], h, encLen)
-		return
-	}
-	byGID := make(map[[16]byte]int, len(pre))
-	for i := range pre {
-		if pre[i].handle != InvalidArenaHandle {
-			byGID[pre[i].spec.GroupID] = i
+	var byGID map[[16]byte]int
+	if len(pre) > 1 {
+		byGID = make(map[[16]byte]int, len(pre))
+		for i := range pre {
+			if pre[i].handle != InvalidArenaHandle {
+				byGID[pre[i].spec.GroupID] = i
+			}
 		}
 	}
 	for i := range specs {
-		idx, ok := byGID[specs[i].GroupID]
-		if !ok {
-			continue
+		idx := -1
+		if byGID != nil {
+			if j, ok := byGID[specs[i].GroupID]; ok {
+				idx = j
+				delete(byGID, specs[i].GroupID)
+			}
+		} else if len(pre) == 1 && pre[0].handle != InvalidArenaHandle && pre[0].spec.GroupID == specs[i].GroupID {
+			idx = 0
 		}
-		h, encLen := pre[idx].handle, pre[idx].encLen
-		pre[idx].handle = InvalidArenaHandle
-		delete(byGID, specs[i].GroupID)
+		var h ArenaHandle
+		var encLen uint32
+		if idx >= 0 {
+			h, encLen = pre[idx].handle, pre[idx].encLen
+			pre[idx].handle = InvalidArenaHandle
+		} else {
+			t.finalizePreallocMisses.Add(1)
+			t.recordRunTrackerAnomaly(RunTrackerAnomalyPreallocMiss, specs[i].GroupID, errors.New("finalize job had no pre-allocated arena chunk"))
+			idBuf := finalizeItemIDBuf(specs[i].GroupID)
+			var err error
+			h, encLen, err = t.arena.AllocPackedFinalizeItem(idBuf[:])
+			if err != nil {
+				// the run is Finalizing, so its reservation is spent even
+				// though no F exists.
+				t.arena.AddFinalizeReserved(-finalizeArenaAllocBytes())
+				t.recordRunTrackerFatal(fmt.Errorf("no arena chunk for the finalize job of run %x: %v", specs[i].GroupID, err))
+				continue
+			}
+		}
 		t.insertFinalizeItemLocked(lsn, nowMS, specs[i], h, encLen)
 	}
-	t.freePreallocFinalize(pre)
 }
 
 // insertFinalizeItemLocked inserts a finalize job F into its dedicated
 // FinalizePointer using an already-allocated (or reused from F_1) arena handle.
-// Never allocates and cannot fail.
+// it never allocates arena bytes.  the caller has already set Finalizing on
+// the run.  a GroupJobTracker failure records a fatal shard error and frees h.
+// an F that is already in the hot window is an anomaly, and h is freed.
 func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec, h ArenaHandle, encLen uint32) {
 	if atMS <= 0 {
 		atMS = t.lastAppliedNowMS.Load()
 	}
 	ptr := FinalizePointer(spec.Scope)
 	itemKey := FinalizeItemKey(spec.GroupID)
+
+	t.trackerMu.Lock()
+	growErr := t.tracker.EnsureCapacity(1)
+	t.trackerMu.Unlock()
+	if growErr != nil {
+		_ = t.arena.Free(h)
+		t.recordRunTrackerFatal(fmt.Errorf("group job tracker capacity for the finalize job of run %x: %v", spec.GroupID, growErr))
+		return
+	}
 
 	var events []ReadyEvent
 	st := t.stripeOf(ptr)
@@ -431,13 +506,13 @@ func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSp
 		_ = t.arena.Free(h)
 		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
+		t.recordRunTrackerAnomaly(RunTrackerAnomalyDuplicateFinalize, spec.GroupID, fmt.Errorf("finalize job of run %x is already in the hot window", spec.GroupID))
 		return
 	}
 	t.hotItemCount.Add(1)
 	t.backlogSize.Add(1)
 	t.trackerMu.Lock()
-	_ = t.tracker.EnsureCapacity(1)
-	_ = t.tracker.Upsert(spec.GroupID, JobRef{
+	upErr := t.tracker.Upsert(spec.GroupID, JobRef{
 		ItemIDHash:  itemKey,
 		PointerHash: ptr.PointerHash(),
 		AtMS:        atMS,
@@ -450,6 +525,9 @@ func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSp
 	newDepth := ps.backlog()
 	st.mu.Unlock()
 
+	if upErr != nil {
+		t.recordRunTrackerFatal(fmt.Errorf("group job tracker upsert for the finalize job of run %x: %v", spec.GroupID, upErr))
+	}
 	t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
 }
@@ -495,12 +573,15 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	residentMismatch := make([]bool, len(succs))
 	for i := range succs {
 		s := &succs[i]
-		if s.Op != OpEnqueue {
+		if s.Op != OpEnqueue || isFinalizeItemID(s.ItemID) {
 			if out != nil {
 				out.err = ErrInvalidArg
 			}
 			return nil
 		}
+		// staging rejects FinalizeOnEmpty on a successor.  a record that has it
+		// commits without it on every replica.
+		s.Flags &^= ItemFlagFinalize | ItemFlagFinalizeOnEmpty
 		if s.ItemIDHash == ackMut.ItemIDHash && t.arena.PackedItemIDMatches(ackEntry.ArenaHandle, ackEntry.EncodedLen, s.ItemID) {
 			if out != nil {
 				out.err = ErrDuplicateItem
@@ -658,8 +739,13 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 		}
 	}
 	if logicalErr == nil {
+		growBy := len(succs)
+		if ackEntry.Flags&ItemFlagFinalize != 0 {
+			// an ack of F can enqueue the next F after the successors.
+			growBy++
+		}
 		t.trackerMu.Lock()
-		trackerGrowErr = t.tracker.EnsureCapacity(len(succs))
+		trackerGrowErr = t.tracker.EnsureCapacity(growBy)
 		t.trackerMu.Unlock()
 	}
 	if logicalErr != nil {
@@ -880,6 +966,14 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 }
 
 func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, out *applyOutcome, obsRawKeyHash uint64, obsKeySample []byte) error {
+	if isFinalizeItemID(m.ItemID) || IsFinalizePointer(m.Pointer) {
+		// staging rejects these.  only apply enqueues F, through
+		// insertFinalizeItemLocked.
+		if out != nil {
+			out.err = ErrInvalidArg
+		}
+		return nil
+	}
 	var events []ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()

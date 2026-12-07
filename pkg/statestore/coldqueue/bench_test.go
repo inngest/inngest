@@ -276,7 +276,7 @@ func BenchmarkB5_LazyCancelAndPop(b *testing.B) {
 		}
 
 		// O(1) bulk-drop whole blocks in [1000..2000].
-		if _, _, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(1), 1000, 2000); err != nil {
+		if _, _, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(1), 1000, 2000, ^uint64(0)); err != nil {
 			b.Fatalf("DropBlocksInGroupTSRange: %v", err)
 		}
 

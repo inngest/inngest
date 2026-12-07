@@ -448,14 +448,43 @@ type stageOnlyLog interface {
 	isStageOnly() bool
 }
 
+// wrapPostCommitApplyErr maps the error of a committed record for its caller.
+// a logical reject that apply gives the same on every replica is returned as
+// is.  any other error, such as ErrArenaFull, a cold index read error or a
+// tracker growth error, came from this replica's own state after the record
+// was in the WAL, so it becomes ErrMutationOutcomeUnknown.  the original error
+// is kept only as text, so a caller cannot match it as a clean reject.
 func wrapPostCommitApplyErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrArenaFull) && !errors.Is(err, ErrMutationOutcomeUnknown) {
-		return fmt.Errorf("%w: %w", ErrMutationOutcomeUnknown, err)
+	if errors.Is(err, ErrArenaFull) {
+		return fmt.Errorf("%w: %v", ErrMutationOutcomeUnknown, err)
 	}
-	return err
+	unknown := errors.Is(err, ErrMutationOutcomeUnknown)
+	switch det := isDeterministicApplyReject(err); {
+	case det && !unknown:
+		return err
+	case unknown && !det:
+		return err
+	default:
+		return fmt.Errorf("%w: %v", ErrMutationOutcomeUnknown, err)
+	}
+}
+
+// isDeterministicApplyReject reports whether err is a logical outcome that
+// apply records with no state change, and that every replica reaches the same
+// way at the same LSN.
+func isDeterministicApplyReject(err error) bool {
+	return errors.Is(err, ErrNotFound) ||
+		errors.Is(err, ErrDuplicateItem) ||
+		errors.Is(err, ErrIdempotentDuplicate) ||
+		errors.Is(err, ErrInvalidLease) ||
+		errors.Is(err, ErrItemLeased) ||
+		errors.Is(err, ErrInvalidArg) ||
+		errors.Is(err, ErrCanceled) ||
+		errors.Is(err, ErrSingletonExists) ||
+		errors.Is(err, errMutateStaleSnapshot)
 }
 
 // waitOverlayOutcome returns the authoritative applyOutcome for a caller's

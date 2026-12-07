@@ -321,6 +321,15 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	}
 	t.trackerMu.Unlock()
 
+	// a claim that is not provisional confirms the lease at once, and no
+	// ConfirmLease follows.  the run is tracked here, so a worker that takes a
+	// concurrency slot for this Start job always gets F later.  staging checked
+	// the arena limit for F's reservation, and apply adds it with no check.
+	if !m.Provisional && entry.Flags&ItemFlagFinalizeOnEmpty != 0 && entry.Flags&ItemFlagFinalize == 0 &&
+		t.runs.OnConfirmFinalizeOnEmpty(entry.GroupID, m.Pointer.Scope, m.Pointer.PointerHash(), entry.ItemIDHash) {
+		t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+	}
+
 	if out != nil {
 		idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(entry.ArenaHandle, entry.EncodedLen)
 		if readErr != nil {
@@ -382,28 +391,20 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 		return nil
 	}
 
-	// If confirming a FinalizeOnEmpty Start job whose run is not yet opted in,
-	// reserve F's arena bytes BEFORE mutating inProg or runTracker so ErrArenaFull
-	// aborts cleanly and keeps the lease provisional.
+	// the arena limit for F's reservation is checked only when the confirm is
+	// staged.  apply adds the reservation with no limit check, because a
+	// follower or a replay can have a fuller arena than the primary, and a
+	// failed apply there forces a full catchup.
 	needFinalizeOptIn := m.Confirm &&
 		(cur.Flags&ItemFlagFinalizeOnEmpty != 0) &&
 		(cur.Flags&ItemFlagFinalize == 0) &&
 		!t.runs.HasFinalizeOnEmpty(cur.GroupID)
-	fSize := finalizeArenaAllocBytes()
-	if needFinalizeOptIn {
-		if !t.arena.TryReserveFinalizeBytes(fSize) {
-			if out != nil {
-				out.err = ErrArenaFull
-			}
-			return ErrArenaFull
-		}
-	}
 
 	found, matched, ptr, wasProvisional, stillProvisional := t.inProg.Extend(m.ItemIDHash, m.LeaseToken, m.LeaseExpiresAt, m.Confirm, lsn)
 	if found && matched {
 		if needFinalizeOptIn {
-			if !t.runs.OnConfirmFinalizeOnEmpty(cur.GroupID, cur.Pointer.Scope, cur.Pointer.PointerHash(), cur.ItemIDHash) {
-				t.arena.AddFinalizeReserved(-fSize)
+			if t.runs.OnConfirmFinalizeOnEmpty(cur.GroupID, cur.Pointer.Scope, cur.Pointer.PointerHash(), cur.ItemIDHash) {
+				t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
 			}
 		}
 		t.trackerMu.Lock()
@@ -432,9 +433,6 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 		}
 		return nil
 	}
-	if needFinalizeOptIn {
-		t.arena.AddFinalizeReserved(-fSize)
-	}
 	if out == nil {
 		return nil
 	}
@@ -454,6 +452,16 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		return false, PointerKey{}, InvalidArenaHandle, 0, nil
 	}
 	isFinalize := cur.Flags&ItemFlagFinalize != 0
+	if isFinalize {
+		// an ack of F can enqueue the next F, which needs a GroupJobTracker
+		// slot.  growing the tracker here keeps a failure before any state change.
+		t.trackerMu.Lock()
+		growErr := t.tracker.EnsureCapacity(1)
+		t.trackerMu.Unlock()
+		if growErr != nil {
+			return false, PointerKey{}, InvalidArenaHandle, 0, growErr
+		}
+	}
 
 	// Pre-allocate F's arena chunk BEFORE mutating any queue or runTracker
 	// state (B3). For F_1 acks, B1 F_2 reuses F_1's existing ArenaHandle
@@ -639,6 +647,14 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 			targetPtr = m.Pointer
 		}
 	}
+	if targetPtr.Scope.L4 != cur.Pointer.Scope.L4 && t.runTrackerCountsItem(m.ItemIDHash) {
+		// staging rejects this move.  a job counted under its run's L4 stays
+		// on that L4 on every replica.
+		if out != nil {
+			out.err = ErrInvalidArg
+		}
+		return nil
+	}
 	// a lease that ends by scavenge is a lost worker, not a run of the job, so
 	// only the worker's own requeue raises Attempt.  the WAL record carries both
 	// flags, so the leader, followers and replay give the same Attempt.
@@ -669,6 +685,28 @@ func (t *Table) applyRequeueLocked(lsn uint64, m *Mutation, out *applyOutcome) e
 	return nil
 }
 
+// inFlightCanceledLocked reports whether a job that leaves InProg through
+// requeue or unclaim is cancelled and must be dropped.  reinsertFromInProgLocked
+// calls it both before the op, to allocate F's chunk, and for the real drop,
+// so the two decisions cannot differ.  F is never cancelled, and a move to a
+// finalize pointer is ignored.
+func (t *Table) inFlightCanceledLocked(e *InProgEntry, oldPtr PointerKey, movePtr bool, newPtr PointerKey) bool {
+	if e.Flags&ItemFlagFinalize != 0 || !t.tombstones.HasAny() {
+		return false
+	}
+	if t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), e.GroupID, e.ItemIDHash, e.EnqueueLSN) {
+		return true
+	}
+	if !movePtr || IsFinalizePointer(newPtr) {
+		return false
+	}
+	if t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), e.GroupID, e.ItemIDHash, e.EnqueueLSN) {
+		return true
+	}
+	_, ptrCanceled := t.tombstones.IsPointerCanceled(newPtr.PointerHash())
+	return ptrCanceled
+}
+
 func (t *Table) reinsertFromInProgLocked(
 	lsn uint64,
 	oldPtr PointerKey,
@@ -696,18 +734,8 @@ func (t *Table) reinsertFromInProgLocked(
 		return false, false, growErr
 	}
 	var preFin []preallocFinalize
-	if cur, ok := t.inProg.Validate(itemIDHash, leaseToken); ok && cur.Flags&ItemFlagFinalize == 0 && t.tombstones.HasAny() {
-		effMovePtr := movePtr && !IsFinalizePointer(newPtr)
-		willCancel := t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), cur.GroupID, cur.ItemIDHash, cur.EnqueueLSN)
-		if !willCancel && effMovePtr {
-			willCancel = t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), cur.GroupID, cur.ItemIDHash, cur.EnqueueLSN)
-			if !willCancel {
-				if _, ptrCanceled := t.tombstones.IsPointerCanceled(newPtr.PointerHash()); ptrCanceled {
-					willCancel = true
-				}
-			}
-		}
-		if willCancel {
+	if cur, ok := t.inProg.Validate(itemIDHash, leaseToken); ok {
+		if t.inFlightCanceledLocked(&cur, oldPtr, movePtr, newPtr) {
 			if spec, need := t.runs.PeekFinalizeOnItemRemoved(itemIDHash); need {
 				var preErr error
 				preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
@@ -742,24 +770,10 @@ func (t *Table) reinsertFromInProgLocked(
 	// Guard: if the item (or its target NewPointer when moving pointers) was
 	// canceled while in-flight, NEVER re-enqueue or resurrect it!
 	// Finalize jobs F are immune to all cancellations.
-	canceled := false
-	if removed.Flags&ItemFlagFinalize == 0 && t.tombstones.HasAny() {
-		canceled = t.tombstones.IsColdItemCanceled(oldPtr.Scope.L4, oldPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
-		if !canceled && movePtr {
-			canceled = t.tombstones.IsColdItemCanceled(newPtr.Scope.L4, newPtr.PointerHash(), removed.GroupID, removed.ItemIDHash, removed.EnqueueLSN)
-			if !canceled {
-				if _, ok := t.tombstones.IsPointerCanceled(newPtr.PointerHash()); ok {
-					canceled = true
-				}
-			}
-		}
-		if canceled {
-			t.trackerMu.Lock()
-			t.tracker.RemoveItem(removed.ItemIDHash)
-			t.trackerMu.Unlock()
-		}
-	}
-	if canceled {
+	if t.inFlightCanceledLocked(removed, oldPtr, movePtr, newPtr) {
+		t.trackerMu.Lock()
+		t.tracker.RemoveItem(removed.ItemIDHash)
+		t.trackerMu.Unlock()
 		toFinalize := t.runs.OnItemRemoved(removed.ItemIDHash)
 		_ = t.arena.Free(removed.ArenaHandle)
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
@@ -847,11 +861,11 @@ func (t *Table) reinsertFromInProgLocked(
 	}
 	itemFlags := removed.Flags
 	if hasFlags {
-		itemFlags = (flags &^ ItemFlagFinalize) | (removed.Flags & ItemFlagFinalize)
-		var zero [16]byte
-		if removed.GroupID == zero {
-			itemFlags &^= ItemFlagFinalizeOnEmpty
-		}
+		// staging rejects a change of FinalizeOnEmpty.  apply keeps the job's
+		// own bit, so a record that has the change applies the same on every
+		// replica.
+		keep := ItemFlagFinalize | ItemFlagFinalizeOnEmpty
+		itemFlags = (flags &^ keep) | (removed.Flags & keep)
 	}
 
 	attempt := removed.Attempt

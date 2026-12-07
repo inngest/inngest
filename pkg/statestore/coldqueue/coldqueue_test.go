@@ -360,7 +360,7 @@ func TestDropPointerFIFO_BulkCancelGroupTS_AndSkipDrainLiveItems(t *testing.T) {
 	}
 
 	readsBefore := fs.Stats().BytesRead
-	_, dropped, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(100), 1000, 2000)
+	_, dropped, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(100), 1000, 2000, ^uint64(0))
 	if err != nil {
 		t.Fatalf("DropBlocksInGroupTSRange: %v", err)
 	}

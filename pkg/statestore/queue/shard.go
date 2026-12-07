@@ -607,7 +607,7 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 				prevApplied := tbl.AppliedLSN()
 				err := tbl.Commit(limit)
 				if err == nil {
-					if arenaFlushThreshold > 0 && tbl.ArenaAllocatedBytes()+tbl.ReservedFinalizeBytes() >= arenaFlushThreshold && s.cold != nil {
+					if arenaFlushThreshold > 0 && tbl.replaySpillPressureBytes() >= arenaFlushThreshold && s.cold != nil {
 						persistTarget := min(limit, maxSeen)
 						if persistTarget > 0 {
 							if pErr := s.wal.PersistCommittedLSN(s.shardID, persistTarget); pErr != nil {
@@ -674,7 +674,7 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 
 			if rec.LSN <= replayCommitCap {
 				overOverlay := overlayFlushThreshold > 0 && tbl.OverlayBytes() >= overlayFlushThreshold
-				overArena := arenaFlushThreshold > 0 && tbl.ArenaAllocatedBytes()+tbl.ReservedFinalizeBytes() >= arenaFlushThreshold
+				overArena := arenaFlushThreshold > 0 && tbl.replaySpillPressureBytes() >= arenaFlushThreshold
 				if overOverlay || overArena {
 					if err := drainReplayUpTo(rec.LSN); err != nil {
 						return err

@@ -292,7 +292,7 @@ func (f *fakeColdQueueStore) DropPointerFIFO(vshard coldqueue.VShardID, ptr cold
 	return freed, nil
 }
 
-func (f *fakeColdQueueStore) DropBlocksInGroupTSRange(vshard coldqueue.VShardID, ptr coldqueue.PointerHash, startMS, endMS int64) (int, int64, error) {
+func (f *fakeColdQueueStore) DropBlocksInGroupTSRange(vshard coldqueue.VShardID, ptr coldqueue.PointerHash, startMS, endMS int64, _ uint64) (int, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.dropRangeCalls++

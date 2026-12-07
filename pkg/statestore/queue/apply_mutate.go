@@ -4,6 +4,53 @@ import (
 	"errors"
 )
 
+// mutateDeleteLocateRounds bounds the tier lookups of one MutateItemByID
+// delete.  under cmu a job only moves forward, from hot to a spill to cold to
+// a refill, so a few rounds always find it.
+const mutateDeleteLocateRounds = 8
+
+// mutateDeleteBeforeColdLookupHook runs between the in-memory lookups and the
+// cold index lookup of a MutateItemByID delete.  tests set it to move a job
+// at that point.  it is nil in production.
+var mutateDeleteBeforeColdLookupHook func()
+
+// finishMutateDeleteNotLocated ends a MutateItemByID delete that found the job
+// in no tier.  exhausted is true when every round saw the job move before it
+// could be deleted.  the run tracker and the WAL decide the result, not this
+// replica's spill timing.  a job that the run tracker counts, or that kept
+// moving, is removed from the run tracker and every copy at or below lsn is
+// marked dead, so every replica keeps the same jobs and the same tracker.
+func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *applyOutcome, exhausted bool, preFin []preallocFinalize) error {
+	counted := t.runTrackerCountsItem(m.ItemIDHash)
+	if !exhausted && !counted {
+		if out != nil {
+			out.err = ErrNotFound
+		}
+		return nil
+	}
+	if err := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn, lsn); err != nil {
+		if out != nil {
+			out.err = err
+		}
+		return err
+	}
+	t.trackerMu.Lock()
+	toFinalize := t.runs.OnItemRemoved(m.ItemIDHash)
+	if exhausted {
+		if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
+			t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+		} else {
+			t.seenRing.Prune(msToSec(m.NowMS))
+		}
+	}
+	t.trackerMu.Unlock()
+	t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+	if !exhausted && out != nil {
+		out.err = ErrNotFound
+	}
+	return nil
+}
+
 func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
 	if m.MutateDelete {
 		// Pre-allocate F before mutating queue or runTracker state (B3).
@@ -19,12 +66,13 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			}
 			defer t.freePreallocFinalize(preFin)
 		}
-		for retry := 0; retry < 4; retry++ {
+		absent := false
+		for round := 0; round < mutateDeleteLocateRounds; round++ {
 			t.trackerMu.Lock()
 			curRef, curGID, curTracked := t.tracker.GetByItem(m.ItemIDHash)
 			if curTracked {
 				ptr, hasPtr := t.ptrReg.Lookup(curRef.PointerHash)
-				if (hasPtr && IsFinalizePointer(ptr)) || IsFinalizeItemKey(curGID, m.ItemIDHash) {
+				if isFinalizeJob(0, ptr, curGID, m.ItemIDHash) {
 					// Finalize jobs F are immune to MutateItemByID(Delete).
 					t.trackerMu.Unlock()
 					if out != nil {
@@ -135,7 +183,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			}
 			if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
 				!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, m.ItemIDHash, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item)) {
-				if it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) || IsFinalizeItemKey(it.Item.GroupID, m.ItemIDHash) {
+				if isFinalizeJob(it.Item.Flags, it.Pointer, it.Item.GroupID, m.ItemIDHash) {
 					t.trackerMu.Unlock()
 					if out != nil {
 						out.err = ErrNotFound
@@ -190,6 +238,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			}
 			t.trackerMu.Unlock()
 
+			if mutateDeleteBeforeColdLookupHook != nil {
+				mutateDeleteBeforeColdLookupHook()
+			}
 			ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
 			if coldErr != nil {
 				if out != nil {
@@ -198,7 +249,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				return coldErr
 			}
 			if ok {
-				if IsFinalizePointer(ptr) || IsFinalizeItemKey(ent.GroupID, m.ItemIDHash) {
+				if isFinalizeJob(0, ptr, ent.GroupID, m.ItemIDHash) {
 					if out != nil {
 						out.err = ErrNotFound
 					}
@@ -223,12 +274,19 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
 				return nil
 			}
+			// a refill registers a job in inTransitCold before it retires the
+			// cold index entry, so a job that left the index between the two
+			// lookups above is in inTransitCold now.  look again.
+			t.trackerMu.Lock()
+			_, moved := t.inTransitCold[m.ItemIDHash]
+			t.trackerMu.Unlock()
+			if moved {
+				continue
+			}
+			absent = true
 			break
 		}
-		if out != nil {
-			out.err = ErrNotFound
-		}
-		return nil
+		return t.finishMutateDeleteNotLocated(lsn, m, out, !absent, preFin)
 	}
 
 	// Non-delete metadata mutation: bounded re-dispatch loop handles concurrent

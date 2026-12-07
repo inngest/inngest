@@ -14,9 +14,37 @@ import (
 // Primary QueueStore API
 // ============================================================================
 
+// isFinalizeJob reports whether a job is the finalize job F of its run.  every
+// cancel, delete and drop path asks this one function.  staging rejects a
+// customer ItemID of the finalize form, so the flag, the pointer and the key
+// give the same answer for every stored job.
+func isFinalizeJob(flags uint16, ptr PointerKey, groupID [16]byte, itemKey ItemKey) bool {
+	return flags&ItemFlagFinalize != 0 || IsFinalizePointer(ptr) || IsFinalizeItemKey(groupID, itemKey)
+}
+
+// isFinalizeItemID reports whether itemID has the form of a finalize job ID,
+// "finalize" followed by 16 bytes.  a customer job with this ID would share
+// its ItemKey with the F of a run and be skipped by cancels as if it were F.
+func isFinalizeItemID(itemID []byte) bool {
+	return len(itemID) == len(finalizeIDPrefix)+16 && bytes.Equal(itemID[:len(finalizeIDPrefix)], finalizeIDPrefix[:])
+}
+
+// runTrackerCountsItem reports whether the run tracker counts itemKey as a
+// job of a tracked run.  the run tracker changes only in WAL apply, so every
+// replica gives the same answer at the same LSN.
+func (t *Table) runTrackerCountsItem(itemKey ItemKey) bool {
+	t.runs.mu.RLock()
+	_, ok := t.runs.itemToIdx[itemKey]
+	t.runs.mu.RUnlock()
+	return ok
+}
+
 func (t *Table) validateEnqueueReq(req *EnqueueReq) (ItemKey, error) {
 	if len(req.ItemID) == 0 || len(req.ItemID) > MaxItemIDBytes {
 		return ItemKey{}, fmt.Errorf("statestore/queue: invalid ItemID length %d: %w", len(req.ItemID), ErrInvalidArg)
+	}
+	if isFinalizeItemID(req.ItemID) {
+		return ItemKey{}, fmt.Errorf("statestore/queue: ItemID has the finalize job form: %w", ErrInvalidArg)
 	}
 	if IsFinalizePointer(req.Pointer) {
 		return ItemKey{}, fmt.Errorf("statestore/queue: cannot enqueue directly onto finalize pointer: %w", ErrInvalidArg)
@@ -588,10 +616,45 @@ func (t *Table) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchRe
 	// keep st.mu locked unnecessarily.
 	st.mu.Unlock()
 
+	// a claim that is not provisional tracks a FinalizeOnEmpty run in apply,
+	// which adds F's reservation with no arena limit check.  this is the only
+	// limit check.  the batch stops before the first job that does not fit.
+	var reservedFinalize int64
+	if !req.Provisional {
+		mutOff := len(muts) - len(claimed)
+		var optIn map[[16]byte]struct{}
+		for i := range claimed {
+			c := &claimed[i]
+			if c.Flags&ItemFlagFinalizeOnEmpty == 0 || c.Flags&ItemFlagFinalize != 0 || t.runs.HasFinalizeOnEmpty(c.GroupID) {
+				continue
+			}
+			if _, dup := optIn[c.GroupID]; dup {
+				continue
+			}
+			n, rErr := t.reserveArenaBytes(finalizeArenaAllocBytes())
+			if rErr != nil {
+				if i == 0 {
+					t.arena.ReleaseReserved(reservedFinalize)
+					return ClaimBatchResp{}, rErr
+				}
+				claimed = claimed[:i]
+				muts = muts[:mutOff+i]
+				break
+			}
+			reservedFinalize += n
+			if optIn == nil {
+				optIn = make(map[[16]byte]struct{})
+			}
+			optIn[c.GroupID] = struct{}{}
+		}
+	}
+
 	rec, err := t.prepareOverlayRec(muts, true)
 	if err != nil {
+		t.arena.ReleaseReserved(reservedFinalize)
 		return ClaimBatchResp{}, err
 	}
+	rec.reservedArenaBytes.Store(reservedFinalize)
 	sim.BuggifyYield("queue.claim.before_stage")
 
 	st.mu.Lock()
@@ -738,6 +801,8 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req ExtendLeaseReq) (
 		}
 	}
 
+	// this is the only arena limit check for F's reservation.  apply adds the
+	// reservation with no check, so every replica applies the same confirm.
 	var reservedFinalize int64
 	if req.Confirm && cur.Flags&ItemFlagFinalizeOnEmpty != 0 && cur.Flags&ItemFlagFinalize == 0 && !t.runs.HasFinalizeOnEmpty(cur.GroupID) {
 		var rErr error
@@ -885,6 +950,12 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 		if err != nil {
 			return nil, err
 		}
+		// a run opts in to FinalizeOnEmpty only through the first enqueue of its
+		// Start job.  a successor that opted in at confirm would track the run
+		// with only that job, and F would run while older jobs still exist.
+		if req.Next[i].FinalizeOnEmpty || req.Next[i].Flags&ItemFlagFinalizeOnEmpty != 0 {
+			return nil, fmt.Errorf("statestore/queue: FinalizeOnEmpty is not allowed on a CommitLease successor: %w", ErrInvalidArg)
+		}
 		if h == req.Ack.ItemIDHash && t.arena.PackedItemIDMatches(ackedCur.ArenaHandle, ackedCur.EncodedLen, req.Next[i].ItemID) {
 			return nil, ErrDuplicateItem
 		}
@@ -1021,10 +1092,7 @@ func (t *Table) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueR
 				return nil, ErrCanceled
 			}
 		}
-		nextFlags := req.Next[i].Flags &^ ItemFlagFinalize
-		if req.Next[i].FinalizeOnEmpty {
-			nextFlags |= ItemFlagFinalizeOnEmpty
-		}
+		nextFlags := req.Next[i].Flags &^ (ItemFlagFinalize | ItemFlagFinalizeOnEmpty)
 		muts = append(muts, Mutation{
 			Op:               OpEnqueue,
 			Pointer:          req.Next[i].Pointer,
@@ -1224,7 +1292,15 @@ func (t *Table) Requeue(ctx context.Context, req RequeueReq) error {
 			}
 		} else if IsFinalizePointer(*req.NewPointer) {
 			return ErrInvalidArg
+		} else if req.NewPointer.Scope.L4 != cur.Pointer.Scope.L4 && t.runTrackerCountsItem(req.ItemIDHash) {
+			// the run tracker counts the job under its run's L4.  on another
+			// L4, a BulkCancel of the new function cancels the job but leaves
+			// it counted, so the run never reaches 0 jobs.
+			return fmt.Errorf("statestore/queue: cannot move a job of a tracked run to another L4: %w", ErrInvalidArg)
 		}
+	}
+	if req.Flags != nil && (*req.Flags^cur.Flags)&ItemFlagFinalizeOnEmpty != 0 {
+		return fmt.Errorf("statestore/queue: Requeue cannot change FinalizeOnEmpty: %w", ErrInvalidArg)
 	}
 
 	var reservedArena int64

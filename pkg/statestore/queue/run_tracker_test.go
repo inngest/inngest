@@ -1776,7 +1776,8 @@ func TestAuditP0_3_ProtectFinalizeFlagAndPointer(t *testing.T) {
 		t.Fatalf("Ack F: %v", err)
 	}
 
-	// 4. Zero-GroupID item Requeue with ItemFlagFinalizeOnEmpty | ItemFlagFinalize -> both stripped!
+	// 4. Zero-GroupID item Requeue.  a change of ItemFlagFinalizeOnEmpty is
+	// rejected, and ItemFlagFinalize is stripped.
 	zeroResp, err := tbl.Enqueue(ctx, EnqueueReq{
 		Pointer: ptrStep,
 		ItemID:  []byte("p03-zero-gid"),
@@ -1797,6 +1798,16 @@ func TestAuditP0_3_ProtectFinalizeFlagAndPointer(t *testing.T) {
 		LeaseToken: clZero.Items[0].LeaseToken,
 		NewAtMS:    clk.NowMS(),
 		Flags:      &bothBadFlags,
+		ClientID:   "w1",
+	}); !errors.Is(err, ErrInvalidArg) {
+		t.Fatalf("Requeue zero-GroupID item with FinalizeOnEmpty: err=%v, want ErrInvalidArg", err)
+	}
+	finOnly := ItemFlagFinalize
+	if err := tbl.Requeue(ctx, RequeueReq{
+		ItemIDHash: zeroResp.ItemIDHash,
+		LeaseToken: clZero.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		Flags:      &finOnly,
 		ClientID:   "w1",
 	}); err != nil {
 		t.Fatalf("Requeue zero-GroupID item: %v", err)
@@ -1864,7 +1875,7 @@ func TestAuditP1_1_FinalizeAllocFailurePreallocPreservesState(t *testing.T) {
 		LeaseToken: cl.Items[0].LeaseToken,
 		ClientID:   "w1",
 	})
-	if !errors.Is(ackErr, errArenaClosed) {
+	if !postCommitUnknownWith(ackErr, errArenaClosed) {
 		t.Fatalf("expected AckLease to surface AllocPackedFinalizeItem error (%v), got %v", errArenaClosed, ackErr)
 	}
 	if got := tbl.LastApplyError(); !errors.Is(got, errArenaClosed) {
@@ -1873,16 +1884,16 @@ func TestAuditP1_1_FinalizeAllocFailurePreallocPreservesState(t *testing.T) {
 
 	// CancelItem / CancelGroup / CancelPointer / BulkCancel / MutateItemByID(Delete)
 	// must ALSO abort BEFORE mutating any state when pre-allocation fails.
-	if err := tbl.CancelItem(ctx, CancelItemReq{Pointer: ptrStep, ItemIDHash: startResp.ItemIDHash, GroupID: runID}); !errors.Is(err, errArenaClosed) {
+	if err := tbl.CancelItem(ctx, CancelItemReq{Pointer: ptrStep, ItemIDHash: startResp.ItemIDHash, GroupID: runID}); !postCommitUnknownWith(err, errArenaClosed) {
 		t.Fatalf("expected CancelItem to fail pre-alloc with %v, got %v", errArenaClosed, err)
 	}
-	if err := tbl.CancelGroup(ctx, CancelGroupReq{GroupID: runID}); !errors.Is(err, errArenaClosed) {
+	if err := tbl.CancelGroup(ctx, CancelGroupReq{GroupID: runID}); !postCommitUnknownWith(err, errArenaClosed) {
 		t.Fatalf("expected CancelGroup to fail pre-alloc with %v, got %v", errArenaClosed, err)
 	}
-	if err := tbl.CancelPointer(ctx, ptrStep); !errors.Is(err, errArenaClosed) {
+	if err := tbl.CancelPointer(ctx, ptrStep); !postCommitUnknownWith(err, errArenaClosed) {
 		t.Fatalf("expected CancelPointer to fail pre-alloc with %v, got %v", errArenaClosed, err)
 	}
-	if err := tbl.BulkCancel(ctx, BulkCancelReq{GroupScope: sc.L4, StartMS: clk.NowMS() - 1000, EndMS: clk.NowMS() + 1000}); !errors.Is(err, errArenaClosed) {
+	if err := tbl.BulkCancel(ctx, BulkCancelReq{GroupScope: sc.L4, StartMS: clk.NowMS() - 1000, EndMS: clk.NowMS() + 1000}); !postCommitUnknownWith(err, errArenaClosed) {
 		t.Fatalf("expected BulkCancel to fail pre-alloc with %v, got %v", errArenaClosed, err)
 	}
 	tbl.cmu.Lock()
@@ -1997,9 +2008,11 @@ func TestAuditP1_2_RejectFinalizingWithoutFinalizeOnEmpty(t *testing.T) {
 
 	// Corrupt run into Finalizing=true, FinalizeOnEmpty=false (NormalJobs=1, LockIdx=0).
 	rt.mu.Lock()
-	run := rt.runAt(rt.runIdx[gid])
-	run.FinalizeOnEmpty = false
-	run.Finalizing = true
+	rt.updateRunLocked(rt.runIdx[gid], func(run *trackedRun) {
+		run.FinalizeOnEmpty = false
+		run.Finalizing = true
+	})
+	rt.foeCount--
 	rt.unfinalizedCount = 0
 	rt.mu.Unlock()
 
@@ -2059,14 +2072,24 @@ func TestAuditP1_3_AddItemCrossRunDetachKeepsInvariants(t *testing.T) {
 		g1 := makeGroupIDWithTS(6000, 3)
 		g2 := makeGroupIDWithTS(6000, 4)
 
+		var corrupt []error
+		rt.onCorrupt = func(_ uint8, _ [16]byte, err error) { corrupt = append(corrupt, err) }
 		rt.OnConfirmFinalizeOnEmpty(g1, sc, p1, sharedHash)
 		rt.OnConfirmFinalizeOnEmpty(g2, sc, p2, sharedHash)
 
-		if err := rt.VerifyInvariants(); err != nil {
-			t.Fatalf("VerifyInvariants failed: %v", err)
+		// the old run has no F, so it stays tracked for repair and the
+		// tracker check reports it.
+		if len(corrupt) != 1 {
+			t.Fatalf("want one corruption report, got %v", corrupt)
 		}
-		if rt.UnfinalizedCount() != 1 {
-			t.Fatalf("want unfinalizedCount=1, got %d", rt.UnfinalizedCount())
+		if ins := rt.InspectRun(sc.L4, g1); !ins.Tracked || ins.NormalJobs != 0 || ins.Finalizing {
+			t.Fatalf("old run should stay tracked with no jobs: %+v", ins)
+		}
+		if err := rt.VerifyInvariants(); err == nil {
+			t.Fatal("VerifyInvariants must report the old run with no jobs and no F")
+		}
+		if rt.UnfinalizedCount() != 2 {
+			t.Fatalf("want unfinalizedCount=2, got %d", rt.UnfinalizedCount())
 		}
 	})
 
@@ -2250,15 +2273,15 @@ func TestAuditP2_ArenaCloseAdaptiveKHotColdCancelF(t *testing.T) {
 		t.Fatalf("Ack start: %v", err)
 	}
 
-	// Force-spill F to ColdQueueStore so it is absent from hot tracker and inTransitCold.
+	// a spill of the finalize pointer leaves F in the arena.
 	if err := tbl.spillPointerUpTo(ptrFin, 0, tbl.Stats().PersistedCommitLSN); err != nil {
 		t.Fatalf("spillPointerUpTo ptrFin: %v", err)
 	}
-	if st := tbl.Stats(); st.ColdItemCount != 1 || st.HotItemCount != 0 {
-		t.Fatalf("expected F spilled to cold: %+v", st)
+	if st := tbl.Stats(); st.ColdItemCount != 0 || st.HotItemCount != 1 {
+		t.Fatalf("expected F to stay hot after a spill: %+v", st)
 	}
 
-	// CancelItem with zero Pointer & zero GroupID must detect cold F and skip tombstones.AddItem!
+	// CancelItem with zero Pointer & zero GroupID must detect F and skip tombstones.AddItem!
 	if err := tbl.CancelItem(ctx, CancelItemReq{ItemIDHash: fKey}); err != nil {
 		t.Fatalf("CancelItem on cold F: %v", err)
 	}

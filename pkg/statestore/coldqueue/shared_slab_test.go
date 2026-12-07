@@ -430,7 +430,7 @@ func TestMidChainSharedSlotDropDoesNotResurrectOnRecover(t *testing.T) {
 	}
 
 	// Drop middle slot (GroupTS=5000) while slot 0 (SeqNum=1) and slot 2 (SeqNum=3) stay live!
-	_, dropped, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(333), 4000, 6000)
+	_, dropped, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(333), 4000, 6000, ^uint64(0))
 	if err != nil || dropped != 1 {
 		t.Fatalf("DropBlocksInGroupTSRange: dropped=%d err=%v, want 1", dropped, err)
 	}

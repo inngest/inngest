@@ -634,21 +634,21 @@ func TestRefillHonorsReservedArenaAndBlockedApplySurfacesError(t *testing.T) {
 			t.Fatalf("expected LastApplyError=ErrArenaFull, got %v", tbl.LastApplyError())
 		}
 
-		// Subsequent callers whose records commit behind the blocked head MUST
-		// receive ErrArenaFull (never silent nil / 0 claimed items!).
+		// callers whose records commit behind the blocked head get outcome
+		// unknown, never a silent nil or 0 claimed jobs.
 		if err := tbl.CancelItem(ctx, CancelItemReq{
 			Pointer:    ptr,
 			ItemIDHash: HashItemID([]byte("fill-1")),
 			GroupID:    gid,
-		}); !errors.Is(err, ErrArenaFull) {
-			t.Fatalf("expected CancelItem behind blocked apply to return ErrArenaFull, got %v", err)
+		}); !postCommitUnknownWith(err, ErrArenaFull) {
+			t.Fatalf("expected CancelItem behind blocked apply to return outcome unknown, got %v", err)
 		}
 		if _, err := tbl.ClaimBatch(ctx, ClaimBatchReq{
 			Pointer:  ptr,
 			MaxItems: 1,
 			ClientID: "w1",
-		}); !errors.Is(err, ErrArenaFull) {
-			t.Fatalf("expected ClaimBatch behind blocked apply to return ErrArenaFull, got %v", err)
+		}); !postCommitUnknownWith(err, ErrArenaFull) {
+			t.Fatalf("expected ClaimBatch behind blocked apply to return outcome unknown, got %v", err)
 		}
 	})
 }

@@ -410,6 +410,19 @@ type Table struct {
 	// re-arming FinalizeOnEmpty for the next 0 transition).
 	finalizeRearms atomic.Uint64
 
+	// runTrackerFatals counts infrastructure failures in apply that left the
+	// run tracker and the queue out of agreement.  each one also latches
+	// ErrRunTrackerCorrupt.
+	runTrackerFatals atomic.Uint64
+
+	// finalizePreallocMisses counts finalize jobs F that apply had to
+	// allocate because the op did not allocate a chunk before it changed state.
+	finalizePreallocMisses atomic.Uint64
+
+	// recon contains the run tracker anomaly and repair counters and the
+	// state of the primary reconcile pass.
+	recon reconcileState
+
 	closed atomic.Bool
 }
 
@@ -515,6 +528,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 	t.currentSpillEpoch.Store(1)
 	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
+	t.runs.onCorrupt = t.recordRunTrackerAnomaly
 	for i := range t.stripes {
 		t.stripes[i].ptrs = make(map[PointerKey]*pointerState)
 		t.stripes[i].pendingEnqueues = make(map[ItemKey]pendingEnqueue)
@@ -575,6 +589,18 @@ func (t *Table) ReservedFinalizeBytes() int64 {
 // while NormalJobs > 0 (Section 3.4 Step 3), re-arming F for the next 0 transition.
 func (t *Table) FinalizeRearmCount() uint64 {
 	return t.finalizeRearms.Load()
+}
+
+// RunTrackerFatalCount returns the number of infrastructure failures that
+// left the run tracker and the queue out of agreement since this table opened.
+func (t *Table) RunTrackerFatalCount() uint64 {
+	return t.runTrackerFatals.Load()
+}
+
+// FinalizePreallocMissCount returns the number of finalize jobs F that apply
+// allocated without a chunk from before the op changed state.
+func (t *Table) FinalizePreallocMissCount() uint64 {
+	return t.finalizePreallocMisses.Load()
 }
 
 // LastAppliedNowMS returns the highest wall-clock timestamp (ms) observed on

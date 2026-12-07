@@ -393,7 +393,11 @@ type ColdQueueStore interface {
 	PopFIFO(ctx context.Context, vshard VShardID, ptr PointerHash, lane LaneID,
 		maxItems int, maxBytes int64, isCanceled ItemTombstoneCheck, dst *[]ColdItem) (PopStats, error)
 	DropPointerFIFO(vshard VShardID, ptr PointerHash, upToLSN uint64) (blocksFreed int, err error)
-	DropBlocksInGroupTSRange(vshard VShardID, ptr PointerHash, startMS, endMS int64) (blocksFreed int, itemsDropped int64, err error)
+	// DropBlocksInGroupTSRange drops only segments whose items all have an
+	// effective LSN at or below upToLSN.  a job enqueued after the bulk cancel
+	// at upToLSN is live, so a drop that ignored the LSN would delete it on
+	// the replicas that run the drop and keep it on the others.
+	DropBlocksInGroupTSRange(vshard VShardID, ptr PointerHash, startMS, endMS int64, upToLSN uint64) (blocksFreed int, itemsDropped int64, err error)
 	SetPointerParked(vshard VShardID, ptr PointerHash, parked bool)
 	ColdWatermarkMS(vshard VShardID, ptr PointerHash, lane LaneID) int64
 

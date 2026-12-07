@@ -594,7 +594,8 @@ func (w *l0Wheel) CollectSpillableFuture(maxItems int, persistedCommitLSN uint64
 	n := 0
 	for i := range w.farFuture {
 		ent := w.farFuture[i]
-		if len(out) < maxItems && ent.Entry.mutLSN() <= persistedCommitLSN {
+		// finalize jobs F never spill.  see spillPointerUpToLocked.
+		if len(out) < maxItems && ent.Entry.mutLSN() <= persistedCommitLSN && !IsFinalizePointer(ent.Pointer) {
 			out = append(out, ent)
 			w.inTransit[ent.Entry.ItemIDHash] = ent
 			w.index[ent.Entry.ItemIDHash] = l0Loc{slot: l0IndexInTransit}

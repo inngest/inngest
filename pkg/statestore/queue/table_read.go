@@ -3,6 +3,7 @@ package queue
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -28,10 +29,46 @@ func (t *Table) GetSingletonRunID(scopeL4, keyHash [16]byte) ([16]byte, bool) {
 	return t.runs.GetRunID(singletonLockKey{ScopeL4: scopeL4, KeyHash: keyHash})
 }
 
+// ErrRunNotTracked reports that the run tracker has no entry for a GroupID, or
+// has one under another L4.  a caller that reads it as "no jobs" can finalize
+// a run that still has jobs, so it must retry or fail instead.
+var ErrRunNotTracked = errors.New("statestore/queue: run not tracked")
+
 // InspectRun returns the exact WAL-tracked run membership state for groupID
-// (optionally filtered by non-zero scopeL4).
+// (optionally filtered by non-zero scopeL4).  it returns a zero response with
+// Tracked false for a run it cannot see.  RPC handlers and finalize callers use
+// InspectTrackedRun.
 func (t *Table) InspectRun(scopeL4, groupID [16]byte) InspectRunResp {
 	return t.runs.InspectRun(scopeL4, groupID)
+}
+
+// InspectTrackedRun returns the tracked state of groupID.  it returns
+// ErrRunNotTracked when groupID is not tracked, or is tracked under an L4 other
+// than a non-zero scopeL4.  for a FinalizeOnEmpty run it also lists the run's
+// live jobs in every tier, cold storage included.  when the run tracker does
+// not count one of them it returns ErrRunTrackerUndercount and queues the run
+// for the reconcile pass, so the finalize job retries and never finalizes a
+// run that still has jobs.  a cold index read error is returned.
+func (t *Table) InspectTrackedRun(scopeL4, groupID [16]byte) (InspectRunResp, error) {
+	if !t.runs.InspectRun(scopeL4, groupID).Tracked {
+		return InspectRunResp{}, ErrRunNotTracked
+	}
+	if v, ok := t.runs.reconcileRunState(groupID); ok && v.FinalizeOnEmpty {
+		missing, err := t.uncountedRunJobs(groupID, v.Scope.L4)
+		if err != nil {
+			return InspectRunResp{}, fmt.Errorf("statestore/queue: list live jobs of run %x: %w", groupID, err)
+		}
+		if len(missing) > 0 {
+			t.recon.undercounts.Add(1)
+			t.noteUndercountSuspect(groupID, v.Scope.L4)
+			return InspectRunResp{}, fmt.Errorf("%w: run %x has %d live jobs that the run tracker does not count", ErrRunTrackerUndercount, groupID, len(missing))
+		}
+	}
+	resp := t.runs.InspectRun(scopeL4, groupID)
+	if !resp.Tracked {
+		return InspectRunResp{}, ErrRunNotTracked
+	}
+	return resp, nil
 }
 
 // SingletonSnapshot returns a deterministically sorted snapshot of all active

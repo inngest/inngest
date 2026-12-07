@@ -21,7 +21,49 @@ const (
 	OpUnpauseScope     Op = 15
 	OpMutateItemByID   Op = 16
 	OpReleaseSingleton Op = 17
+
+	// OpReconcileRun repairs one tracked run that disagrees with the jobs in
+	// the table.  GroupID names the run, ReconcileKind names the repair,
+	// Pointer.Scope is the run's scope, NowMS is the finalize job's AtMS, and
+	// Payload packs the 16-byte keys of the counted jobs that the primary found
+	// missing from the table.
+	OpReconcileRun Op = 18
+
+	// OpTrackerDigest carries the run tracker digest that the primary computed
+	// when it applied its previous OpTrackerDigest record.  EnqueueLSN is the
+	// LSN of that record and GroupID contains the 128-bit digest.  every
+	// replica compares it with its own digest at the same LSN.
+	OpTrackerDigest Op = 19
 )
+
+// Repair kinds carried in Mutation.ReconcileKind of an OpReconcileRun record.
+const (
+	// ReconcileKindEnqueueFinalize enqueues the finalize job of a
+	// FinalizeOnEmpty run that has no counted jobs and no live finalize job.
+	ReconcileKindEnqueueFinalize uint8 = 1
+	// ReconcileKindRearm clears Finalizing on a run that has counted jobs and
+	// no live finalize job, so the next time the run has no jobs it gets one.
+	ReconcileKindRearm uint8 = 2
+	// ReconcileKindDropMissing removes counted jobs that are not in the table
+	// from the run tracker.
+	ReconcileKindDropMissing uint8 = 3
+	// ReconcileKindRetrackFinalize tracks the run of a live finalize job that
+	// has no tracked run, as Finalizing with no counted jobs.
+	ReconcileKindRetrackFinalize uint8 = 4
+	// ReconcileKindAddMissing counts live jobs of a FinalizeOnEmpty run that
+	// the run tracker does not count.  Payload packs a 16-byte key and the
+	// 16-byte hash of its pointer for each job.
+	ReconcileKindAddMissing uint8 = 5
+
+	reconcileKindCount = 6
+)
+
+// maxReconcileKeys is the most 16-byte values one OpReconcileRun record
+// carries.  a ReconcileKindAddMissing record carries two for each job.
+const maxReconcileKeys = 256
+
+// maxReconcileAdds is the most jobs one ReconcileKindAddMissing record adds.
+const maxReconcileAdds = maxReconcileKeys / 2
 
 // Mutation is one resolved queue state change written to the WAL by the primary
 // and replayed deterministically without reading any clock or RNG.
@@ -83,4 +125,5 @@ type Mutation struct {
 	SingletonKeyHash        [16]byte
 	HasSingletonKey         bool
 	TrackSingleton          bool
+	ReconcileKind           uint8
 }

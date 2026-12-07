@@ -8,6 +8,15 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/sim"
 )
 
+// replaySpillPressureBytes returns the arena bytes that Shard.openAndRecover
+// compares with its replay flush threshold.  the F reservation is left out,
+// because those bytes are not allocated and no spill can free them.  a
+// threshold that counted them could stay crossed for the whole replay, and
+// replay would then persist and spill after every record.
+func (t *Table) replaySpillPressureBytes() int64 {
+	return t.arena.AllocatedBytes()
+}
+
 func (t *Table) spillForArenaHeadroom() error {
 	persistedLSN := t.persistedCommitLSN.Load()
 	if t.cold == nil || persistedLSN == 0 {
@@ -86,6 +95,13 @@ func (t *Table) spillPointerUpToLocked(ptr PointerKey, kHot int, persistedLSN ui
 	if t.cold == nil || persistedLSN == 0 {
 		return nil
 	}
+	// finalize jobs F stay in the arena.  their bytes come from the F
+	// reservation, and a refill or a claim from cold allocates against the
+	// full arena limit, so a spilled F could fail to come back.
+	if IsFinalizePointer(ptr) {
+		return nil
+	}
+
 	// Caller locks coldGateMu (QueueColdGate), which serializes with
 	// SpillAndCheckpoint, RestoreFromCheckpoint, refillPointerFromCold, and
 	// drainPendingColdOps. Run strictly OFF QueueCommit (t.cmu) and QueueStripe

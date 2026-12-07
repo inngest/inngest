@@ -1,8 +1,6 @@
 package queue
 
 import (
-	"errors"
-
 	"github.com/inngest/inngest/pkg/statestore/coldqueue"
 )
 
@@ -41,7 +39,7 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 	if len(t.inTransitCold) > 0 {
 		for id, it := range t.inTransitCold {
 			if !it.FromSpill && it.Item.GroupID == m.GroupID {
-				if id == fKey || it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) {
+				if isFinalizeJob(it.Item.Flags, it.Pointer, it.Item.GroupID, id) {
 					continue
 				}
 				delete(t.inTransitCold, id)
@@ -103,37 +101,27 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 }
 
 func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
-	// Finalize jobs F are immune to CancelItem.
-	if IsFinalizePointer(m.Pointer) || IsFinalizeItemKey(m.GroupID, m.ItemIDHash) {
+	// Finalize jobs F are immune to CancelItem.  F never spills, so it is
+	// always in the group job tracker, and the decision needs no cold index
+	// read.  every replica installs the same item tombstone.
+	if isFinalizeJob(0, m.Pointer, m.GroupID, m.ItemIDHash) {
 		return nil
 	}
-	var inHotOrTransit bool
 	t.trackerMu.Lock()
 	if ref, gid, exists := t.tracker.GetByItem(m.ItemIDHash); exists {
-		inHotOrTransit = true
-		if IsFinalizeItemKey(gid, m.ItemIDHash) {
-			t.trackerMu.Unlock()
-			return nil
-		}
-		if p, ok := t.ptrReg.Lookup(ref.PointerHash); ok && IsFinalizePointer(p) {
+		p, _ := t.ptrReg.Lookup(ref.PointerHash)
+		if isFinalizeJob(0, p, gid, m.ItemIDHash) {
 			t.trackerMu.Unlock()
 			return nil
 		}
 	}
 	if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit {
-		inHotOrTransit = true
-		if it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) || IsFinalizeItemKey(it.Item.GroupID, m.ItemIDHash) {
+		if isFinalizeJob(it.Item.Flags, it.Pointer, it.Item.GroupID, m.ItemIDHash) {
 			t.trackerMu.Unlock()
 			return nil
 		}
 	}
 	t.trackerMu.Unlock()
-	if !inHotOrTransit {
-		if ent, ptr, ok := t.lookupLiveColdItem(m.ItemIDHash); ok &&
-			(IsFinalizePointer(ptr) || IsFinalizeItemKey(ent.GroupID, m.ItemIDHash)) {
-			return nil
-		}
-	}
 
 	// Pre-allocate F before mutating tombstones, tracker, or runTracker (B3).
 	var preFin []preallocFinalize
@@ -187,28 +175,22 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 			st.mu.Unlock()
 		}
 	} else if t.coldItemCount.Load() > 0 {
+		// the item tombstone already hides a cold copy.  marking its pointer
+		// dirty only lets a refill drop it sooner.  with no pointer in the
+		// request, the group scan runs after apply, off cmu.
 		var zeroPtr PointerKey
-		ptr := m.Pointer
-		hasPtr := ptr != zeroPtr
-		if !hasPtr && t.coldIdx != nil {
-			maxValid, aborted := t.coldIdxReadState()
-			ent, ok, err := t.coldIdx.GetItem(m.ItemIDHash, maxValid, aborted)
-			if err != nil {
-				if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
-					t.recordColdIdxRetryErr(err)
-				}
-			} else if ok {
-				if p, pok := t.ptrReg.Lookup(ent.PointerHash); pok {
-					ptr = p
-					hasPtr = true
-				}
-			}
-		}
-		if hasPtr {
-			st := t.stripeOf(ptr)
+		var zeroGID [16]byte
+		if m.Pointer != zeroPtr {
+			st := t.stripeOf(m.Pointer)
 			st.mu.Lock()
-			st.markColdDirtyLocked(ptr.PointerHash())
+			st.markColdDirtyLocked(m.Pointer.PointerHash())
 			st.mu.Unlock()
+		} else if m.GroupID != zeroGID && t.cold != nil && t.coldIdx != nil {
+			t.enqueuePendingColdOpLocked(pendingColdOp{
+				lsn:     lsn,
+				kind:    coldOpMarkGroupDirty,
+				groupID: m.GroupID,
+			})
 		}
 	}
 	t.commitPreallocFinalizeSpecsLocked(lsn, 0, toFinalize, preFin)
@@ -415,7 +397,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 			if it.FromSpill || it.Pointer.Scope.L4 != m.GroupScope || it.Item.EnqueueLSN > lsn {
 				continue
 			}
-			if it.Item.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(it.Pointer) || IsFinalizeItemKey(it.Item.GroupID, id) {
+			if isFinalizeJob(it.Item.Flags, it.Pointer, it.Item.GroupID, id) {
 				continue
 			}
 			ts := coldqueue.GroupTimestampMS(it.Item.GroupID)
@@ -432,7 +414,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 
 	// Scan inProg ONCE for the entire GroupScope instead of O(|ptrs| * |inProg|).
 	matchedIP := t.inProg.RemoveMatching(func(ip *InProgEntry) bool {
-		if ip.Flags&ItemFlagFinalize != 0 || IsFinalizePointer(ip.Pointer) {
+		if isFinalizeJob(ip.Flags, ip.Pointer, ip.GroupID, ip.ItemIDHash) {
 			return false
 		}
 		if ip.Pointer.Scope.L4 != m.GroupScope || ip.EnqueueLSN > lsn {
@@ -566,7 +548,10 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 	}
 
 	// 3. Defer O(1) cold block drops until persisted and under coldGateMu
-	//    (never drop finalize pointer blocks).
+	//    (never drop finalize pointer blocks).  the drop runs outside apply
+	//    and only on some replicas, so it keeps every block with a job
+	//    enqueued after lsn.  those jobs are live and can be counted by the
+	//    run tracker.
 	if t.cold != nil {
 		for _, ptr := range ptrs {
 			if IsFinalizePointer(ptr) {

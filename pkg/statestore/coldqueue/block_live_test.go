@@ -256,7 +256,7 @@ func TestRetireSharedSlotKeepsLiveItemsExact(t *testing.T) {
 
 	// DropBlocksInGroupTSRange on ptr 2 retires slot 1 with 4 unconsumed items -> LiveItems must drop to 2.
 	ptr2TS := GroupTimestampMS(items[1][0].GroupID)
-	_, dropped, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(2), ptr2TS-1, ptr2TS+1)
+	_, dropped, err := s.DropBlocksInGroupTSRange(1, PointerHashFromUint64(2), ptr2TS-1, ptr2TS+1, ^uint64(0))
 	if err != nil || dropped != 4 {
 		t.Fatalf("DropBlocksInGroupTSRange ptr 2: dropped=%d err=%v, want 4, nil", dropped, err)
 	}
