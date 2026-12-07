@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -67,6 +68,7 @@ type walConfig struct {
 	walDelay             time.Duration
 	perShardLSN          bool
 	emitPrefixHashV2Flag bool
+	disableSync          bool
 }
 
 func defaultConfig() walConfig {
@@ -181,6 +183,16 @@ func WithEmitPrefixHashV2Flag(enabled bool) Option {
 	}
 }
 
+// WithDisableSync disables Fdatasync and SyncDir calls on the WAL (default
+// false, keeping full fsync durability by default). Only use for purely
+// ephemeral temporary WALs (such as catchup staging) where data is discarded
+// on failure and does not require crash durability.
+func WithDisableSync(disable bool) Option {
+	return func(cfg *walConfig) {
+		cfg.disableSync = disable
+	}
+}
+
 // StagedAppend is returned by AppendStaged after atomically assigning an LSN
 // and staging the record in memory (without blocking on disk Fdatasync).
 // Call WaitDurable(sa) AFTER releasing caller shard/sprig locks.
@@ -237,6 +249,13 @@ type Stats struct {
 	LastFsyncUS          int64
 	MaxFsyncUS           int64
 	Halted               bool
+	HaltErr              string
+	FsyncErrors          uint64
+	WriteErrors          uint64
+	RotateErrors         uint64
+	CheckpointErrors     uint64
+	ReclaimErrors        uint64
+	ForgetErrors         uint64
 }
 
 type segmentMeta struct {
@@ -402,6 +421,7 @@ type WAL struct {
 	lz4MaxBatchBytes     int
 	perShardLSN          bool
 	emitPrefixHashV2Flag bool
+	disableSync          bool
 	walDelayNS           atomic.Int64
 
 	segments  []*segmentMeta
@@ -459,8 +479,16 @@ type WAL struct {
 	halted       bool
 	haltedAtomic atomic.Bool
 	haltErr      error
+	haltErrStr   string
 	closed       bool
 	closedAtomic atomic.Bool
+
+	fsyncErrors      atomic.Uint64
+	writeErrors      atomic.Uint64
+	rotateErrors     atomic.Uint64
+	checkpointErrors atomic.Uint64
+	reclaimErrors    atomic.Uint64
+	forgetErrors     atomic.Uint64
 
 	// ckptMu serializes SetCheckpoint, PersistCommittedLSN,
 	// PersistCommittedAll, and Close, and is locked before mu. File I/O for
@@ -552,6 +580,7 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 		lz4MaxBatchBytes:     cfg.lz4MaxBatchBytes,
 		perShardLSN:          cfg.perShardLSN,
 		emitPrefixHashV2Flag: cfg.emitPrefixHashV2Flag,
+		disableSync:          cfg.disableSync,
 		nextSegID:            1,
 		durableShards:        make(map[uint32]ShardState),
 		stagedShards:         make(map[uint32]ShardState),
@@ -643,7 +672,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 			if rmErr := w.fs.Remove(sf.name); rmErr != nil {
 				return fmt.Errorf("statestore/wal: remove orphan trailing segment %s: %w", sf.name, rmErr)
 			}
-			if syncErr := w.fs.SyncDir(); syncErr != nil {
+			if syncErr := w.syncDir(); syncErr != nil {
 				return fmt.Errorf("statestore/wal: sync dir after removing orphan %s: %w", sf.name, syncErr)
 			}
 			return nil
@@ -981,11 +1010,11 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 				return fmt.Errorf("statestore/wal: truncate %s to %d: %w", sf.name, lastValidOff, tErr)
 			}
 		}
-		if sErr := f.Fdatasync(); sErr != nil {
+		if sErr := w.syncFile(f); sErr != nil {
 			_ = f.Close()
 			return fmt.Errorf("statestore/wal: fdatasync %s on recovery: %w", sf.name, sErr)
 		}
-		if dErr := w.fs.SyncDir(); dErr != nil {
+		if dErr := w.syncDir(); dErr != nil {
 			_ = f.Close()
 			return fmt.Errorf("statestore/wal: sync dir %s on recovery: %w", sf.name, dErr)
 		}
@@ -2671,14 +2700,52 @@ func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint
 	return doneCh, mySeq
 }
 
+func (w *WAL) syncFile(f sys.File) error {
+	if w.disableSync {
+		return nil
+	}
+	return f.Fdatasync()
+}
+
+func (w *WAL) syncDir() error {
+	if w.disableSync {
+		return nil
+	}
+	return w.fs.SyncDir()
+}
+
+func (w *WAL) recordOpError(op string) {
+	switch op {
+	case "fsync":
+		w.fsyncErrors.Add(1)
+	case "write":
+		w.writeErrors.Add(1)
+	case "rotate":
+		w.rotateErrors.Add(1)
+	case "checkpoint":
+		w.checkpointErrors.Add(1)
+	case "reclaim":
+		w.reclaimErrors.Add(1)
+	case "forget":
+		w.forgetErrors.Add(1)
+	}
+}
+
 func (w *WAL) haltedErrLocked() error {
 	return fmt.Errorf("%w: %w", ErrWALHalted, w.haltErr)
 }
 
-func (w *WAL) haltLocked(cause error) error {
-	w.halted = true
-	w.haltErr = cause
-	w.haltedAtomic.Store(true)
+func (w *WAL) haltLocked(op string, cause error) error {
+	w.recordOpError(op)
+	if !w.halted {
+		w.halted = true
+		w.haltErr = cause
+		if cause != nil {
+			w.haltErrStr = cause.Error()
+		}
+		w.haltedAtomic.Store(true)
+		slog.Error("wal: permanently halted on I/O error", "op", op, "err", cause)
+	}
 	w.stopFlushTimerLocked()
 	if len(w.pendingPooled) > 0 {
 		for i := range w.pending {
@@ -2759,11 +2826,11 @@ func (w *WAL) createSegmentFile(segID uint64, createdSec int64, baseLSN uint64, 
 		}
 		return nil, wErr
 	}
-	if sErr := f.Fdatasync(); sErr != nil {
+	if sErr := w.syncFile(f); sErr != nil {
 		_ = f.Close()
 		return nil, sErr
 	}
-	if dErr := w.fs.SyncDir(); dErr != nil {
+	if dErr := w.syncDir(); dErr != nil {
 		_ = f.Close()
 		return nil, dErr
 	}
@@ -2834,7 +2901,7 @@ func (w *WAL) leadFlushLocked() error {
 
 		w.mu.Lock()
 		if err != nil {
-			hErr := w.haltLocked(err)
+			hErr := w.haltLocked("rotate", err)
 			w.flushing = false
 			w.inFlightMaxSeq = 0
 			w.leaderCond.Broadcast()
@@ -2974,6 +3041,7 @@ func (w *WAL) leadFlushLocked() error {
 	w.mu.Unlock()
 
 	var ioErr error
+	ioOp := "write"
 	w.encScratch.lz4MaxBatchBytes = lz4MaxBatchBytes
 	frame, rawLen, compressed, encErr := encodeBatchFrameFullWithScratch(activeSegID, batch, batchCommits, lz4Enabled, perShardLSN, emitPrefixHashV2Flag, &w.encScratch)
 	if len(batchPooled) > 0 {
@@ -2987,6 +3055,7 @@ func (w *WAL) leadFlushLocked() error {
 	}
 	if encErr != nil {
 		ioErr = encErr
+		ioOp = "write"
 	} else {
 		ioStart := w.clock.MonoNow()
 		n, wErr := activeFile.Pwrite(frame, batchOff)
@@ -2995,15 +3064,19 @@ func (w *WAL) leadFlushLocked() error {
 				wErr = io.ErrShortWrite
 			}
 			ioErr = wErr
-		} else if sErr := activeFile.Fdatasync(); sErr != nil {
-			// fsyncgate: never retry Fdatasync; immediately latch halted state.
-			ioErr = sErr
-		} else {
-			dur := w.clock.MonoNow() - ioStart
-			if dur < 0 {
-				dur = 0
+			ioOp = "write"
+		} else if !w.disableSync {
+			if sErr := activeFile.Fdatasync(); sErr != nil {
+				// fsyncgate: never retry Fdatasync; immediately latch halted state.
+				ioErr = sErr
+				ioOp = "fsync"
+			} else {
+				dur := w.clock.MonoNow() - ioStart
+				if dur < 0 {
+					dur = 0
+				}
+				w.recordFsyncDuration(dur.Microseconds())
 			}
-			w.recordFsyncDuration(dur.Microseconds())
 		}
 	}
 
@@ -3012,7 +3085,7 @@ func (w *WAL) leadFlushLocked() error {
 	if ioErr != nil {
 		clear(batch)
 		w.encScratch.resetOrShrink(walScratchMaxCap)
-		err := w.haltLocked(ioErr)
+		err := w.haltLocked(ioOp, ioErr)
 		if batchDone != nil {
 			close(batchDone)
 		}
@@ -3269,7 +3342,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	}
 	footerAndTrailer, err := encodeFooterAndTrailer(seg.id, seg.sealNonce, uint64(footerOff), seg.minLSN, seg.maxLSN, spans, commits, trailerFlags)
 	if err != nil {
-		return w.haltLocked(err)
+		return w.haltLocked("rotate", err)
 	}
 
 	oldFile := seg.file
@@ -3291,7 +3364,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 			wErr = io.ErrShortWrite
 		}
 		sealErr = wErr
-	} else if sErr := oldFile.Fdatasync(); sErr != nil {
+	} else if sErr := w.syncFile(oldFile); sErr != nil {
 		sealErr = sErr
 	}
 
@@ -3304,7 +3377,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	w.mu.Lock()
 
 	if sealErr != nil {
-		return w.haltLocked(sealErr)
+		return w.haltLocked("rotate", sealErr)
 	}
 
 	// Footer is durable; detach oldFile under exclusive w.mu.Lock(). If any
@@ -3324,7 +3397,7 @@ func (w *WAL) sealAndRotateOffLockLocked() error {
 	}
 
 	if openErr != nil {
-		return w.haltLocked(openErr)
+		return w.haltLocked("rotate", openErr)
 	}
 
 	w.segments = append(w.segments, newSeg)
@@ -3909,7 +3982,7 @@ func (w *WAL) reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 	}
 	var syncErr error
 	if removeErr == nil && reclaimed > 0 {
-		syncErr = w.fs.SyncDir()
+		syncErr = w.syncDir()
 	}
 
 	w.mu.Lock()
@@ -3954,10 +4027,10 @@ func (w *WAL) reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 	}
 
 	if removeErr != nil {
-		return reclaimed, w.haltLocked(removeErr)
+		return reclaimed, w.haltLocked("reclaim", removeErr)
 	}
 	if syncErr != nil {
-		return reclaimed, w.haltLocked(syncErr)
+		return reclaimed, w.haltLocked("reclaim", syncErr)
 	}
 	return reclaimed, nil
 }
@@ -4118,7 +4191,12 @@ func (w *WAL) ForgetShard(shardID uint32) error {
 	return w.forgetShardGuarded(shardID, nil)
 }
 
-func (w *WAL) forgetShardGuarded(shardID uint32, guard func() bool) error {
+func (w *WAL) forgetShardGuarded(shardID uint32, guard func() bool) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			w.forgetErrors.Add(1)
+		}
+	}()
 	if w.closedAtomic.Load() {
 		return ErrWALClosed
 	}
@@ -4240,7 +4318,12 @@ func (w *WAL) UnforgetShard(shardID uint32) error {
 	return w.unforgetShardGuarded(shardID, nil)
 }
 
-func (w *WAL) unforgetShardGuarded(shardID uint32, guard func() bool) error {
+func (w *WAL) unforgetShardGuarded(shardID uint32, guard func() bool) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			w.forgetErrors.Add(1)
+		}
+	}()
 	if w.closedAtomic.Load() {
 		return ErrWALClosed
 	}
@@ -4605,7 +4688,7 @@ func (w *WAL) persistCheckpointsLocked() error {
 	halt := func(cause error) error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		err := w.haltLocked(cause)
+		err := w.haltLocked("checkpoint", cause)
 		w.leaderCond.Broadcast()
 		return err
 	}
@@ -4623,7 +4706,7 @@ func (w *WAL) persistCheckpointsLocked() error {
 		err = f.Truncate(int64(len(buf)))
 	}
 	if err == nil {
-		err = f.Fdatasync()
+		err = w.syncFile(f)
 	}
 	if cErr := f.Close(); err == nil {
 		err = cErr
@@ -4634,7 +4717,7 @@ func (w *WAL) persistCheckpointsLocked() error {
 	if err := w.fs.Rename(checkpointTmpFilename, checkpointFilename); err != nil {
 		return halt(fmt.Errorf("statestore/wal: rename %s: %w", checkpointTmpFilename, err))
 	}
-	if err := w.fs.SyncDir(); err != nil {
+	if err := w.syncDir(); err != nil {
 		return halt(err)
 	}
 
@@ -5367,5 +5450,12 @@ func (w *WAL) Stats() Stats {
 		LastFsyncUS:          w.lastFsyncUS.Load(),
 		MaxFsyncUS:           w.maxFsyncUS.Load(),
 		Halted:               w.halted,
+		HaltErr:              w.haltErrStr,
+		FsyncErrors:          w.fsyncErrors.Load(),
+		WriteErrors:          w.writeErrors.Load(),
+		RotateErrors:         w.rotateErrors.Load(),
+		CheckpointErrors:     w.checkpointErrors.Load(),
+		ReclaimErrors:        w.reclaimErrors.Load(),
+		ForgetErrors:         w.forgetErrors.Load(),
 	}
 }

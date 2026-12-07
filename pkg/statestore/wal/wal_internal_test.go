@@ -1218,7 +1218,7 @@ func TestWALPooledLargePayloadsErrorPathsReleaseCleanly(t *testing.T) {
 	// 5. Halt with staged large record releases w.pendingPooled, and subsequent
 	// calls return ErrWALHalted without leaking.
 	w.mu.Lock()
-	_ = w.haltLocked(errors.New("injected disk error"))
+	_ = w.haltLocked("write", errors.New("injected disk error"))
 	w.mu.Unlock()
 	assertPendingPooled(0, "after haltLocked")
 
