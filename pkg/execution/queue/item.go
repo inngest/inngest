@@ -620,8 +620,8 @@ func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return *p, nil
-	case KindLatencyTrack:
-		// No payload for latency tracking items.
+	case KindLatencyTrack, KindFinalize:
+		// No payload for latency tracking or finalize items.
 		return nil, nil
 	default:
 		return payload, nil

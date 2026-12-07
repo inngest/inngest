@@ -1575,7 +1575,9 @@ func (e *executor) schedule(
 
 	// Schedule for async functons (the default)
 	_, queueSpan := e.conditionalTracer.NewUserSpan(ctx, "executor.schedule.queue_enqueue", req.AccountID, req.WorkspaceID, req.Function.ID)
-	enqueueOpts := queue.EnqueueOpts{}
+	enqueueOpts := queue.EnqueueOpts{
+		FinalizeOnEmpty: hasManualSemaphores(metadata.Config.Semaphores),
+	}
 	var enqueueListeners []execution.EnqueueLifecycleListener
 	if req.FastPath.Enabled {
 		for _, listener := range e.lifecycles {
@@ -1807,6 +1809,10 @@ func (e SkippedError) Is(target error) bool {
 // Execute loads a workflow and the current run state, then executes the
 // function's step via the necessary driver.
 func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.Item, edge inngest.Edge) (*state.DriverResponse, error) {
+	if item.Kind == queue.KindFinalize {
+		return nil, e.executeFinalizeJob(ctx, id, item)
+	}
+
 	conditionalTraceCtx, conditionalSpan := e.conditionalTracer.NewUserSpan(ctx, "executor.Execute", id.AccountID, id.WorkspaceID, id.WorkflowID)
 	defer conditionalSpan.End()
 
@@ -5591,12 +5597,16 @@ func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx exe
 
 		return nil
 	} else if err != nil {
+		if span != nil {
+			span.Drop()
+		}
 		logger.StdlibLogger(ctx).Error(
 			"failed to enqueue invoke function pause timeout",
 			"error", err,
 			"run_id", runCtx.Metadata().ID.RunID,
 			"workspace_id", runCtx.Metadata().ID.Tenant.EnvID,
 		)
+		return fmt.Errorf("error enqueueing invoke function pause timeout: %w", err)
 	}
 
 	if span != nil {

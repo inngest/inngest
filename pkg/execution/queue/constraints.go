@@ -417,9 +417,11 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 ) (ItemLeaseConstraintCheckResult, error) {
 	l := logger.StdlibLogger(ctx)
 
-	// Disable lease checks for system queues
+	// Disable lease checks for system queues and finalize jobs.
+	// Finalize jobs release resources for finished runs and must not be blocked
+	// by function/account/custom concurrency, throttle, or semaphores.
 	// NOTE: This also disables constraint updates during processing, for consistency.
-	if shadowPart.SystemQueueName != nil {
+	if shadowPart.SystemQueueName != nil || (item != nil && item.Data.Kind == KindFinalize) {
 		return ItemLeaseConstraintCheckResult{}, nil
 	}
 

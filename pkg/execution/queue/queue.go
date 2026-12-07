@@ -125,6 +125,10 @@ type EnqueueOpts struct {
 	// the lease, and the caller runs it without leasing it again. Queues that
 	// do not support it ignore it and enqueue normally.
 	CallerLease *CallerLease `json:"-"`
+	// FinalizeOnEmpty marks a Start job so that once its lease is confirmed,
+	// the queue tracks the run and atomically enqueues a KindFinalize job when
+	// no normal jobs remain for the run.
+	FinalizeOnEmpty bool
 }
 
 // CallerLease is an enqueue's request to be leased for its caller.
@@ -319,6 +323,20 @@ type RunQueueReader interface {
 
 	// ItemsByRunID retrieves all queue items via runID.
 	ItemsByRunID(ctx context.Context, queueShard QueueShard, scope Scope, runID ulid.ULID) ([]*QueueItem, error)
+}
+
+// RunFinalizationStatus is returned by QueueRunInspector.InspectTrackedRun.
+type RunFinalizationStatus struct {
+	NormalJobs uint32
+	Finalizing bool
+	Tracked    bool
+}
+
+// QueueRunInspector is optionally implemented by queue shards that track
+// opted-in runs (e.g. ssqueue) so KindFinalize can verify no live non-F
+// jobs remain before finalizing.
+type QueueRunInspector interface {
+	InspectTrackedRun(ctx context.Context, scope Scope, runID ulid.ULID) (RunFinalizationStatus, error)
 }
 
 // QueueStatusReader reads function-level queue status counters.

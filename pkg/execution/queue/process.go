@@ -592,8 +592,18 @@ func (q *queueProcessor) ProcessItem(
 		stopItemLeaseRenewal()
 		keptSemaphores := keepSemaphoresIfAsked()
 
-		if ShouldRetry(err, qi.Data.Attempt, qi.Data.GetMaxAttempts()) {
-			at := q.backoffFunc(qi.Data.Attempt)
+		// KindFinalize must never be dropped on error: it may be the only path
+		// left to release a run's manual semaphores and finalize run state.
+		// Always requeue with capped backoff regardless of Attempt/MaxAttempts
+		// or RetryableError wrapping.
+		isFinalize := qi.Data.Kind == KindFinalize
+		if isFinalize || ShouldRetry(err, qi.Data.Attempt, qi.Data.GetMaxAttempts()) {
+			var at time.Time
+			if isFinalize {
+				at = finalizeRetryAt(q.Clock().Now(), qi.Data.Attempt)
+			} else {
+				at = q.backoffFunc(qi.Data.Attempt)
+			}
 
 			// Attempt to find any RetryAtSpecifier in the error tree.
 			if specifier := AsRetryAtError(err); specifier != nil {
@@ -601,7 +611,7 @@ func (q *queueProcessor) ProcessItem(
 				at = *next
 			}
 
-			if !IsAlwaysRetryable(err) {
+			if isFinalize || !IsAlwaysRetryable(err) {
 				qi.Data.Attempt += 1
 			}
 
@@ -685,4 +695,26 @@ func (q *queueProcessor) ProcessItem(
 	}
 
 	return processResult, nil
+}
+
+// finalizeRetryBackoff caps KindFinalize retry delays at 1 minute so transient
+// state/semaphore failures recover quickly and remain well below the finalize
+// job age alert threshold.
+var finalizeRetryBackoff = []time.Duration{
+	1 * time.Second,
+	2 * time.Second,
+	5 * time.Second,
+	10 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+}
+
+func finalizeRetryAt(now time.Time, attempt int) time.Time {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(finalizeRetryBackoff) {
+		attempt = len(finalizeRetryBackoff) - 1
+	}
+	return now.Add(finalizeRetryBackoff[attempt])
 }

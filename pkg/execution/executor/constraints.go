@@ -278,6 +278,12 @@ func stepSemaphores(md sv2.Metadata) []constraintapi.Semaphore {
 	return constraintapi.AutoReleaseSemaphores(md.Config.Semaphores)
 }
 
+// hasManualSemaphores reports whether any semaphore in sems requires manual
+// release on run finalization (function run concurrency).
+func hasManualSemaphores(sems []constraintapi.Semaphore) bool {
+	return len(constraintapi.ManualReleaseSemaphores(sems)) > 0
+}
+
 // takesFnConcurrencySlot reports whether the queue took a function
 // concurrency slot for the item when it leased it.  only a start item that
 // still carries its manual-release semaphores takes one.
@@ -285,7 +291,7 @@ func takesFnConcurrencySlot(item queue.Item) bool {
 	if item.Kind != queue.KindStart || item.RunInfo == nil || item.RunInfo.CapacityLease == nil {
 		return false
 	}
-	return len(constraintapi.ManualReleaseSemaphores(item.Semaphores)) > 0
+	return hasManualSemaphores(item.Semaphores)
 }
 
 // semaphoresToRelease returns the function concurrency semaphores of a run

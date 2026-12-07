@@ -253,6 +253,8 @@ func (s *Service) Run(ctx context.Context) error {
 		switch item.Kind {
 		case queue.KindStart, queue.KindEdge, queue.KindSleep, queue.KindEdgeError:
 			continuation, err = s.handleQueueItem(ctx, item)
+		case queue.KindFinalize:
+			_, err = s.exec.Execute(ctx, item.Identifier, item, inngest.Edge{})
 		case queue.KindPause:
 			err = s.handlePauseTimeout(ctx, item)
 		case queue.KindDebounce:

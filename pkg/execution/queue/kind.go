@@ -24,4 +24,5 @@ const (
 	KindLoopExpire             = "loop-expire"              // expires and cleans up a loop instance.  the payload is PayloadLoop.
 	KindLoopInbox              = "loop-inbox"               // starts a loop run after an event goes into an inbox.  the payload is PayloadLoop.
 	KindLoopSubscriptionExpire = "loop-subscription-expire" // removes a loop subscription at its ttl and starts a loop run.  the payload is PayloadLoop.
+	KindFinalize               = "finalize"                 // finalizes a tracked run once no normal jobs remain
 )

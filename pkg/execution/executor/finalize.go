@@ -512,6 +512,9 @@ func (e *executor) buildDeferEvents(
 // finalizeRemoveJobs removes any other jobs for a finalized run, as the function is
 // marked as finished and no other jobs need to execute.
 func (e *executor) finalizeRemoveJobs(ctx context.Context, opts execution.FinalizeOpts) {
+	if e.shards == nil || e.queue == nil {
+		return
+	}
 	l := logger.StdlibLogger(ctx)
 
 	shard, err := e.shards.Resolve(ctx, queue.Scope{
@@ -578,6 +581,10 @@ func (e *executor) doRemoveRunJobs(ctx context.Context, l logger.Logger, shard q
 		jobID := queue.JobIDFromContext(ctx)
 		if jobID != "" && qi.ID == jobID {
 			// Do not dequeue the current job that we're working on.
+			continue
+		}
+		if qi.Data.Kind == queue.KindFinalize {
+			// Only an ack of F removes F (Section 3.5).
 			continue
 		}
 
