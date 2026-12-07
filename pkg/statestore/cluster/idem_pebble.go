@@ -342,11 +342,7 @@ func (p *idemPebbleBackend) quarantineRoot() string {
 }
 
 func (p *idemPebbleBackend) clockTimes() (time.Duration, time.Time) {
-	if p.clock != nil {
-		return p.clock.MonoNow(), p.clock.Now()
-	}
-	now := time.Now()
-	return time.Duration(now.UnixNano()), now
+	return p.clock.MonoNow(), p.clock.Now()
 }
 
 func isIgnoredIdemPebbleFlushErr(err error) bool {
@@ -1546,12 +1542,6 @@ func (s *IdemStore) sweepPebbleExpired(ctx context.Context, cutoffMS int64, maxK
 		seekKey = p.sweepCursor
 	}
 	clk := p.clock
-	if clk == nil {
-		clk = s.clock
-	}
-	if clk == nil {
-		clk = sys.NewRealClock()
-	}
 	startMono := clk.MonoNow()
 	scanned := 0
 	removed := 0

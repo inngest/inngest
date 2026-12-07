@@ -159,8 +159,7 @@ func TestGateUncommittedSuffixDivergenceUnderPartition(t *testing.T) {
 			catchupStartsBeforeHeal.Add(1)
 		}
 		if msgID == cluster.MsgReplBatch {
-			gc.replClockMu.RLock()
-			defer gc.replClockMu.RUnlock()
+			defer gc.replClock.enter(f2Node, payload)()
 		}
 		return f2Node.HandleRPC(c, msgID, payload)
 	})

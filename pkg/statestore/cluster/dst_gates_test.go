@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"reflect"
 	"runtime"
 	"slices"
@@ -252,10 +253,9 @@ type gateCluster struct {
 	svc             *statestore.Service
 	ctx             context.Context
 	cancel          context.CancelFunc
-	// replClockMu prevents discrete SimClock jumps from straddling synchronous
-	// MsgReplBatch ApplyReplicated calls when walDelay == 0, avoiding synthetic
-	// multi-hundred-millisecond apply latency samples in tests.
-	replClockMu sync.RWMutex
+	// replClock keeps SimClock jumps out of MsgReplBatch handlers.  every
+	// node handler and advanceClock go through it.
+	replClock replClockGate
 	// onCrash and onRestart run in the test goroutine after crashNode and
 	// restartNode.  the trace recorder uses them to record the faults.
 	onCrash   func(nodeID string)
@@ -555,8 +555,7 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 	observe := gc.opts.rpcObserver
 	gc.mt.Register(spec.Addr, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		if msgID == cluster.MsgReplBatch {
-			gc.replClockMu.RLock()
-			defer gc.replClockMu.RUnlock()
+			defer gc.replClock.enter(node, payload)()
 		}
 		if msgID == cluster.MsgCatchupStartReq {
 			// HandleCatchupStart reads CatchupLiveBufSize without a lock.  the
@@ -663,9 +662,105 @@ func (gc *gateCluster) applyReplicaLimits(node *cluster.Node, shardIDs []uint32)
 }
 
 func (gc *gateCluster) advanceClock(d time.Duration) {
-	gc.replClockMu.Lock()
-	gc.clk.Advance(d)
-	gc.replClockMu.Unlock()
+	gc.replClock.advance(gc.clk, d)
+}
+
+// replClockGate keeps SimClock jumps out of follower applies.  a jump inside
+// an apply gives a follower an apply latency sample of hundreds of
+// milliseconds, and the controller then treats a healthy follower as slow.  a
+// handler whose batch waits for an earlier missing batch does not stop a jump,
+// because only a jump can end that wait.
+type replClockGate struct {
+	mu sync.Mutex
+	// advancing is closed when the current jump ends.  it is nil when no jump
+	// runs.
+	advancing chan struct{}
+	nextID    uint64
+	inflight  map[uint64]replBatchInFlight
+}
+
+// replBatchInFlight is one MsgReplBatch that a node handles now.
+type replBatchInFlight struct {
+	node     *cluster.Node
+	shardID  uint32
+	firstLSN uint64
+}
+
+// waitingForEarlierBatch reports whether the follower can only reorder-wait
+// or reject b, and does no apply.  an empty batch or a batch it cannot decode
+// counts as an apply.
+func (b replBatchInFlight) waitingForEarlierBatch() bool {
+	if b.firstLSN == 0 {
+		return false
+	}
+	rep := b.node.Replica(b.shardID)
+	if rep == nil || rep.Follower() == nil {
+		return true
+	}
+	_, durable, _, _ := rep.Follower().State()
+	return b.firstLSN > durable+1
+}
+
+// waitAdvanceLocked waits until no jump runs.  the caller must lock g.mu.
+func (g *replClockGate) waitAdvanceLocked() {
+	for g.advancing != nil {
+		done := g.advancing
+		g.mu.Unlock()
+		<-done
+		g.mu.Lock()
+	}
+}
+
+// enter records a MsgReplBatch that node is about to handle and returns the
+// func that removes it.  it waits while a jump runs.
+func (g *replClockGate) enter(node *cluster.Node, payload []byte) func() {
+	b := replBatchInFlight{
+		node: node,
+	}
+	if batch, err := cluster.DecodeReplBatch(payload); err == nil && batch.TruncateToLSN == 0 && len(batch.Records) > 0 {
+		b.shardID = batch.ShardID
+		b.firstLSN = batch.Records[0].LSN
+	}
+	g.mu.Lock()
+	g.waitAdvanceLocked()
+	if g.inflight == nil {
+		g.inflight = make(map[uint64]replBatchInFlight)
+	}
+	g.nextID++
+	id := g.nextID
+	g.inflight[id] = b
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		delete(g.inflight, id)
+		g.mu.Unlock()
+	}
+}
+
+// advance moves clk forward by d after each MsgReplBatch in flight finished
+// or waits for an earlier batch.  new batches wait until the jump ends.
+func (g *replClockGate) advance(clk *sim.SimClock, d time.Duration) {
+	g.mu.Lock()
+	g.waitAdvanceLocked()
+	done := make(chan struct{})
+	g.advancing = done
+	for {
+		inflight := slices.Collect(maps.Values(g.inflight))
+		g.mu.Unlock()
+		busy := slices.ContainsFunc(inflight, func(b replBatchInFlight) bool {
+			return !b.waitingForEarlierBatch()
+		})
+		if !busy {
+			break
+		}
+		time.Sleep(50 * time.Microsecond)
+		g.mu.Lock()
+	}
+	clk.Advance(d)
+	g.mu.Lock()
+	g.advancing = nil
+	close(done)
+	g.mu.Unlock()
 }
 
 // simWaitWallLimit stops a sim-time wait whose condition never advances the

@@ -838,9 +838,6 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 	}
 
 	clk := n.clock
-	if clk == nil {
-		clk = sys.NewRealClock()
-	}
 	batchLimit := n.cfg.KVSweepBatchLimit
 	if batchLimit <= 0 {
 		batchLimit = DefaultKVSweepBatchLimit

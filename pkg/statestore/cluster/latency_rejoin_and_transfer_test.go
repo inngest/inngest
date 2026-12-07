@@ -190,8 +190,8 @@ func TestLatencyTransferAndRebalanceRejectSlowFollowerByPrimaryAck(t *testing.T)
 		require.Equal(t, "n3", to, "rebalancePrimaries must never pick slow follower n2")
 	}
 
-	// Case 4: PlanMoveShard Step 3 refuses slow follower n2 (by primary-observed ack latency)
-	// and accepts healthy follower n3 when RF+1 in-sync peers allow leadership handoff.
+	// Case 4: PlanMoveShard Step 3 does not give the primary to n2, which is slow
+	// by the primary ack latency, and gives it to the healthy n3.
 	tbl, err = coord.Propose(ctx, Command{
 		Type: CmdRegisterNode,
 		Node: NodeRow{
@@ -225,8 +225,11 @@ func TestLatencyTransferAndRebalanceRejectSlowFollowerByPrimaryAck(t *testing.T)
 		require.NoError(t, err)
 	}
 	sendReports(0, healthyLimit+5_000, 600, 400)
-	_, okMoveN2 := ctrl.PlanMoveShard(coord.Table(), sid1, "n1", "n2")
-	require.False(t, okMoveN2, "PlanMoveShard Step 3 must reject slow follower n2")
+	// a voluntary move to the slow n2 gives the primary to a healthy peer.
+	cmdN2, okMoveN2 := ctrl.PlanMoveShard(coord.Table(), sid1, "n1", "n2")
+	require.True(t, okMoveN2, "a voluntary move to slow n2 must move the primary to a healthy peer")
+	require.Equal(t, CmdTransferPrimary, cmdN2.Type)
+	require.NotEqual(t, "n2", cmdN2.ToNode, "PlanMoveShard Step 3 must not give the primary to slow n2")
 	cmdN3, okMoveN3 := ctrl.PlanMoveShard(coord.Table(), sid1, "n1", "n3")
 	require.True(t, okMoveN3, "PlanMoveShard Step 3 must accept healthy follower n3")
 	require.Equal(t, CmdTransferPrimary, cmdN3.Type)
@@ -417,12 +420,12 @@ func TestLatencyDemotedPrimaryDoesNotCarryOverPrimaryApplyP99(t *testing.T) {
 		"demoted follower must report only its fast follower apply latency")
 }
 
-// TestLatencyFollowerWindowDecayCatchupRefreshAndRejoin verifies Item #6
-// (Bug B — windowed decay, heartbeat refresh, catchup apply recording, and
-// post-cooldown rejoin):
+// TestLatencyFollowerWindowDecayCatchupRefreshAndRejoin checks the follower
+// apply latency window.
 //   - Follower.ReportStats() evaluates P99 against f.clock.MonoNow() so old
 //     slow samples expire once SimClock advances past defaultLatencyWindowDuration.
-//   - Heartbeats refresh atomicApplyP99US without injecting fake 0ms samples.
+//   - a window with fewer than minSlowLatencySamples samples reports zero.
+//   - Heartbeats do not inject fake 0ms samples.
 //   - Catchup applies (applyCatchupBatchWithDrain) record actual apply duration
 //     into f.applyLat (fast catchup -> low P99, slow catchup -> high P99).
 //   - After AntiFlapCooldown + latency window expiry, CanExpandInSync allows
@@ -435,9 +438,12 @@ func TestLatencyFollowerWindowDecayCatchupRefreshAndRejoin(t *testing.T) {
 		f := NewFollower(1, nil, clk)
 		f.UpdateMembership(1, 1)
 
-		// Record a high follower apply latency sample.
+		// one slow apply does not make the follower slow.  the second does.
 		f.RecordApplyLatency(clk.MonoNow(), 80_000)
 		_, _, _, _, p99, _ := f.ReportStats()
+		require.Equal(t, uint64(0), p99, "one slow apply must not count as a slow follower")
+		f.RecordApplyLatency(clk.MonoNow(), 80_000)
+		_, _, _, _, p99, _ = f.ReportStats()
 		require.Equal(t, uint64(80_000), p99)
 
 		// Send an empty heartbeat within the latency window: it must NOT inject
@@ -457,18 +463,6 @@ func TestLatencyFollowerWindowDecayCatchupRefreshAndRejoin(t *testing.T) {
 		clk.Advance(defaultLatencyWindowDuration)
 		_, _, _, _, p99, _ = f.ReportStats()
 		require.Equal(t, uint64(0), p99, "ReportStats must expire old slow samples once window passes")
-
-		// Also verify atomicApplyP99US itself is refreshed by an empty heartbeat.
-		f.RecordApplyLatency(clk.MonoNow(), 75_000)
-		require.Equal(t, uint64(75_000), f.atomicApplyP99US.Load())
-		clk.Advance(defaultLatencyWindowDuration + time.Second)
-		hbAck = f.HandleBatch(ReplBatchMsg{
-			ShardID: 1,
-			Epoch:   1,
-			Term:    1,
-		})
-		require.True(t, hbAck.OK)
-		require.Equal(t, uint64(0), f.atomicApplyP99US.Load(), "empty heartbeat must refresh atomicApplyP99US")
 	})
 
 	t.Run("CatchupApplyRecordsActualLatency", func(t *testing.T) {
@@ -545,9 +539,11 @@ func TestLatencyFollowerWindowDecayCatchupRefreshAndRejoin(t *testing.T) {
 		}))
 		require.GreaterOrEqual(t, len(recs), 3)
 
-		// 1. Slow catchup apply (70ms WAL spike) records high follower latency.
+		// 1. two slow catchup applies (70ms WAL spike) record high follower
+		// latency.  one sample is not enough to count as slow.
 		walFS.InjectLatencySpike(70*time.Millisecond, 5)
 		require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, recs[:1], recs[0].LSN, nil))
+		require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, recs[1:2], recs[1].LSN, nil))
 		walFS.InjectLatencySpike(0, 0)
 
 		_, _, _, _, p99Slow, _ := rep.follower.ReportStats()
@@ -556,7 +552,7 @@ func TestLatencyFollowerWindowDecayCatchupRefreshAndRejoin(t *testing.T) {
 
 		// 2. Advance past latency window and apply a healthy fast catchup batch.
 		clk.Advance(defaultLatencyWindowDuration + time.Second)
-		require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, recs[1:2], recs[1].LSN, nil))
+		require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, recs[2:3], recs[2].LSN, nil))
 		_, _, _, _, p99Fast, _ := rep.follower.ReportStats()
 		require.Less(t, p99Fast, uint64(10_000),
 			"fast catchup apply after window expiry must report low follower latency")
@@ -1392,6 +1388,52 @@ func TestLatencyUrgentDrainPrefersHealthyPeerAndCompletesUnderLoadSpike(t *testi
 	_, okVoluntary := ctrl.PlanMoveShard(tbl, sid, "n1", "n3")
 	require.False(t, okVoluntary,
 		"voluntary PlanMoveShard Step 3 must still enforce strict < healthyLimit")
+
+	// a voluntary move to a slow n3 moves the primary to the healthy n4.
+	// without it the shard stays at RF+1 while n3 is slow, and every other
+	// voluntary move of the shard kind waits for it.
+	publish(
+		map[string]uint64{"n1": 500, "n2": 40_000, "n3": 30_000, "n4": 1_000},
+		map[string]uint64{"n2": 40_000, "n3": 30_000, "n4": 1_000},
+	)
+	cmdPeer, okPeer := ctrl.PlanMoveShard(coord.Table(), sid, "n1", "n3")
+	require.True(t, okPeer, "a voluntary move to a slow target must move the primary to a healthy peer")
+	require.Equal(t, CmdTransferPrimary, cmdPeer.Type)
+	require.Equal(t, "n4", cmdPeer.ToNode)
+	require.Equal(t, coord.Table().Nodes["n4"].BootID, cmdPeer.CandidateBootID)
+
+	// a stuck follower cannot take the primary or be a move target.
+	cur := coord.Table()
+	curSh = cur.Shards[sid]
+	_, rErr := coord.Report(ctx, NodeReport{
+		NodeID: "n4",
+		BootID: cur.Nodes["n4"].BootID,
+		Shards: map[uint32]ShardReport{
+			sid: {
+				ShardID:         sid,
+				Epoch:           curSh.Epoch,
+				Term:            curSh.Term,
+				LastTerm:        curSh.Term,
+				DurableLSN:      20,
+				AppliedLSN:      20,
+				CommittedLSN:    20,
+				Role:            "follower",
+				LocalApplyP99US: 1_000,
+				Stuck:           true,
+			},
+		},
+	})
+	require.NoError(t, rErr)
+	reports = coord.LatestReports()
+	now = clk.MonoNow()
+	_, okStuck := ctrl.PlanMoveShard(cur, sid, "n1", "n4")
+	require.False(t, okStuck, "PlanMoveShard must not transfer the primary to a stuck follower")
+	_, okStuckPeer := ctrl.PlanMoveShard(cur, sid, "n1", "n3")
+	require.False(t, okStuckPeer, "a voluntary move must not move the primary to a stuck peer")
+	require.Equal(t, "", ctrl.pickHealthyFollowerForTransfer(cur, curSh, reports, now),
+		"a stuck follower must not take the primary")
+	require.NotEqual(t, "n4", ctrl.activeReplacementTarget(cur, curSh, "n1", reports, now),
+		"a stuck follower must not be a replacement target")
 }
 
 type catchupLatencyStubStore struct {
@@ -1475,7 +1517,9 @@ func TestLatencyBulkCatchupBatchThroughputNormalized(t *testing.T) {
 	// 2. Slow disk on 8 MiB batch: 200ms (~40 MiB/s < 64 MiB/s floor) ->
 	// 200ms - ~125ms allowance ≈ 75ms (>= 25ms).
 	clk.Advance(defaultLatencyWindowDuration + time.Second)
+	// two slow batches, because one sample does not count as slow.
 	stub.applyDelay = 200 * time.Millisecond
+	require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, bulkBatch, numRecs, nil))
 	require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, bulkBatch, numRecs, nil))
 	_, _, _, _, p99SlowBulk, _ := rep.follower.ReportStats()
 	require.GreaterOrEqual(t, p99SlowBulk, uint64(60_000),
@@ -1486,21 +1530,18 @@ func TestLatencyBulkCatchupBatchThroughputNormalized(t *testing.T) {
 	smallBatch := []wal.Record{{ShardID: 1, Term: 1, LSN: numRecs + 1, Payload: make([]byte, 128)}}
 	stub.applyDelay = 40 * time.Millisecond
 	require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, smallBatch, numRecs+1, nil))
+	require.NoError(t, rep.applyCatchupBatchWithDrain(ctx, smallBatch, numRecs+1, nil))
 	_, _, _, _, p99SlowSmall, _ := rep.follower.ReportStats()
 	require.GreaterOrEqual(t, p99SlowSmall, uint64(35_000),
 		"slow-disk small catchup batch must register high apply latency")
 }
 
-// TestLatencyPrimaryBrownoutFallbackAndRoleTermGuard verifies:
-//   - Primary-side NIC/CPU brownout: when every live InSync follower self-reports
-//     < healthyLimit while primary reports FollowerAckP99US >= 50ms for all of
-//     them, pickHealthyFollowerForTransfer falls back to the follower with the
-//     lowest self-reported latency instead of returning "".
-//   - When any live InSync follower also fails self-reported latency, the
-//     fallback does not fire.
-//   - Stale FollowerAckP99US from a non-primary role or stale term report is
-//     ignored by isHealthyFollowerForTransfer, pickHealthyFollowerForTransfer,
-//     and PlanMoveShard.
+// TestLatencyPrimaryBrownoutFallbackAndRoleTermGuard checks that
+// pickHealthyFollowerForTransfer returns no target when the primary reports a
+// FollowerAckP99US at or above the healthy limit for every follower, also
+// when the followers report a low apply latency.  a slow follower must not
+// take the primary.  FollowerAckP99US from a report with a role other than
+// primary or with an old term is ignored.
 func TestLatencyPrimaryBrownoutFallbackAndRoleTermGuard(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_765_000_000, 0))
@@ -1649,16 +1690,16 @@ func TestLatencyPrimaryBrownoutFallbackAndRoleTermGuard(t *testing.T) {
 		}
 	}
 
-	// 1. Primary-side brownout: all followers self-report < 1ms, primary reports
-	// FollowerAckP99US >= 50ms for all -> fallback picks n3 (lowest self latency).
+	// 1. the followers report less than 1ms, and the primary reports a
+	// FollowerAckP99US of 50ms or more for each.  no follower is healthy.
 	reportAll("primary", sh.Term, 800, 400, map[string]uint64{"n2": 60_000, "n3": 55_000})
-	require.Equal(t, "n3", ctrl.pickHealthyFollowerForTransfer(tbl, sh, coord.LatestReports(), clk.MonoNow()),
-		"primary-side brownout must fall back to lowest self-reported latency follower n3")
+	require.Equal(t, "", ctrl.pickHealthyFollowerForTransfer(tbl, sh, coord.LatestReports(), clk.MonoNow()),
+		"a follower with a slow ack latency must not take the primary")
 
-	// 2. If n2 genuinely self-reports high latency (60ms), fallback must NOT fire.
+	// 2. n2 also reports a high apply latency.
 	reportAll("primary", sh.Term, 60_000, 400, map[string]uint64{"n2": 60_000, "n3": 55_000})
 	require.Equal(t, "", ctrl.pickHealthyFollowerForTransfer(tbl, sh, coord.LatestReports(), clk.MonoNow()),
-		"brownout fallback must not fire when a live follower fails self-reported latency")
+		"a follower with a slow apply latency must not take the primary")
 
 	// 3. Stale role ("follower") on primary report: FollowerAckP99US must be ignored.
 	reportAll("follower", sh.Term, 200, 900, map[string]uint64{"n2": 80_000, "n3": 100})

@@ -59,24 +59,24 @@ type Follower struct {
 	clock   sys.Clock
 	store   followerStore
 
-	mu                      sync.Mutex
-	shardKind               ShardKind
-	wal                     *wal.WAL
-	warnDiv                 storemetrics.WarnLimiter
-	epoch                   uint64
-	term                    uint64
-	lastTerm                uint64
-	durableLSN              uint64
-	appliedLSN              uint64
-	prefixHash              uint64
-	needsCatchup            bool
-	applyDiverged           bool
-	truncating              bool
-	abortGen                uint64
-	orderWaitCh chan struct{}
-	// applyLatMu is a strict leaf mutex protecting applyLat so ReportStats,
-	// ApplyP99US, and RecordApplyLatency never contend with f.mu during WAL
-	// fsync or suffix truncation.
+	mu            sync.Mutex
+	shardKind     ShardKind
+	wal           *wal.WAL
+	warnDiv       storemetrics.WarnLimiter
+	epoch         uint64
+	term          uint64
+	lastTerm      uint64
+	durableLSN    uint64
+	appliedLSN    uint64
+	prefixHash    uint64
+	needsCatchup  bool
+	applyDiverged bool
+	truncating    bool
+	abortGen      uint64
+	orderWaitCh   chan struct{}
+	// applyLatMu is a leaf mutex for applyLat.  ReportStats and
+	// RecordApplyLatency then do not wait for f.mu during a WAL fsync or a
+	// suffix truncation.
 	applyLatMu              sync.Mutex
 	applyLat                *latencyWindow
 	recentHistory           map[uint64]appliedMeta
@@ -100,7 +100,6 @@ type Follower struct {
 	atomicPrefixHash    atomic.Uint64
 	atomicNeedsCatchup  atomic.Bool
 	atomicApplyDiverged atomic.Bool
-	atomicApplyP99US    atomic.Uint64
 	atomicAbortGen      atomic.Uint64
 
 	// atomicLeaderCommitted is the highest LeaderCommittedLSN of a batch or a
@@ -819,7 +818,7 @@ func (f *Follower) State() (lastTerm, durableLSN, appliedLSN, prefixHash uint64)
 // ReportStats returns a snapshot of follower watermarks, windowed apply P99
 // latency, and catchup flag for BuildReport without acquiring f.mu.
 func (f *Follower) ReportStats() (lastTerm, durableLSN, appliedLSN, prefixHash, applyP99US uint64, needsCatchup bool) {
-	p99 := f.refreshApplyP99(f.clock.MonoNow())
+	p99 := f.applyP99(f.clock.MonoNow())
 	return f.atomicLastTerm.Load(),
 		f.atomicDurableLSN.Load(),
 		f.atomicAppliedLSN.Load(),
@@ -914,27 +913,25 @@ func (f *Follower) EmptyDiskNeedsCatchup() bool {
 }
 
 // RecordApplyLatency records a follower apply latency sample (in microseconds)
-// at nowMono and updates the cached windowed P99.
+// at nowMono.
 func (f *Follower) RecordApplyLatency(nowMono time.Duration, durUS uint64) {
 	f.applyLatMu.Lock()
 	f.applyLat.add(nowMono, durUS)
-	p99, _ := f.applyLat.p99(nowMono)
-	f.atomicApplyP99US.Store(p99)
 	f.applyLatMu.Unlock()
 }
 
-func (f *Follower) refreshApplyP99(nowMono time.Duration) uint64 {
+// applyP99 returns the P99 apply latency of the window at nowMono.  a window
+// with fewer than minSlowLatencySamples samples returns zero, as the primary
+// does for FollowerAckP99US, so one slow apply does not make the follower
+// slow.
+func (f *Follower) applyP99(nowMono time.Duration) uint64 {
 	f.applyLatMu.Lock()
-	p99, _ := f.applyLat.p99(nowMono)
-	f.atomicApplyP99US.Store(p99)
+	p99, n := f.applyLat.p99(nowMono)
 	f.applyLatMu.Unlock()
+	if n < minSlowLatencySamples {
+		return 0
+	}
 	return p99
-}
-
-// ApplyP99US returns the follower's recent P99 local apply latency in
-// microseconds.
-func (f *Follower) ApplyP99US() uint64 {
-	return f.refreshApplyP99(f.clock.MonoNow())
 }
 
 func (f *Follower) canWaitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) bool {
@@ -1446,7 +1443,6 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
 			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
 		}
-		f.refreshApplyP99(f.clock.MonoNow())
 		return ReplAckMsg{
 			ShardID:    f.shardID,
 			Epoch:      f.epoch,
@@ -1603,7 +1599,6 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
 			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
 		}
-		f.refreshApplyP99(f.clock.MonoNow())
 		return ReplAckMsg{
 			ShardID:    f.shardID,
 			Epoch:      f.epoch,

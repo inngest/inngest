@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -1001,4 +1002,217 @@ func TestReplicaLastProposalErrAndSlogWarn(t *testing.T) {
 		}
 	}
 	require.True(t, foundProposalWarn, "expected slog.Warn on replica membership proposal failure")
+}
+
+// TestReplicaRebalanceBlockedPrimaryMoveAborts checks a voluntary move off the
+// primary when every InSync peer is too slow to take the primary.  the move
+// waits at RF+1 until ReplicaMoveTimeout.  then the controller removes toNode
+// from InSync and from Replicas, so the shard is back at RF, and a later move
+// of the shard can start again.
+func TestReplicaRebalanceBlockedPrimaryMoveAborts(t *testing.T) {
+	for _, rf := range []int{1, 2} {
+		t.Run(fmt.Sprintf("rf%d", rf), func(t *testing.T) {
+			logCap := installTestSlogCapture(t)
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+			coord := NewMemCoordinator(clk)
+			t.Cleanup(func() { _ = coord.Close() })
+
+			var nodes []NodeRow
+			for i := 1; i <= rf; i++ {
+				nodes = append(nodes, NodeRow{
+					ID:     fmt.Sprintf("n%d", i),
+					Addr:   fmt.Sprintf("n%d:9000", i),
+					AZ:     fmt.Sprintf("az-%d", i),
+					BootID: fmt.Sprintf("b%d", i),
+					Voter:  true,
+				})
+			}
+			_, err := coord.Propose(ctx, Command{
+				Type:         CmdInit,
+				RF:           rf,
+				NumRunShards: 2,
+				Nodes:        nodes,
+			})
+			require.NoError(t, err)
+			confirmAllShardBarriers(t, coord)
+			target := NodeRow{
+				ID:     "nt",
+				Addr:   "nt:9000",
+				AZ:     "az-t",
+				BootID: "bt",
+			}
+			_, err = coord.Propose(ctx, Command{
+				Type: CmdRegisterNode,
+				Node: target,
+			})
+			require.NoError(t, err)
+			nodes = append(nodes, target)
+
+			const (
+				moveTimeout   = 30 * time.Second
+				abortCooldown = 20 * time.Second
+				step          = time.Second
+			)
+			ctrl := NewController(coord, ControllerConfig{
+				Clock:                     clk,
+				ReplicaRebalanceSettle:    step,
+				ReplicaRebalanceInterval:  step,
+				MaxConcurrentReplicaMoves: 1,
+				ReplicaMoveTimeout:        moveTimeout,
+				ReplicaMoveAbortCooldown:  abortCooldown,
+				DisablePrimaryRebalance:   true,
+				PrimaryShrinkFunc: func(callCtx context.Context, primaryNodeID string, shardID uint32, targetNodeID string, expectedTerm, expectedEpoch uint64) error {
+					sh, ok := coord.Table().Shard(shardID)
+					if !ok {
+						return ErrShardNotFound
+					}
+					_, pErr := coord.Propose(callCtx, Command{
+						Type:           CmdShrinkInSync,
+						ShardID:        shardID,
+						ExpectedEpoch:  expectedEpoch,
+						ExpectedTerm:   expectedTerm,
+						ProposerNodeID: primaryNodeID,
+						ProposerBootID: sh.PrimaryBootID,
+						NodeID:         targetNodeID,
+					})
+					return pErr
+				},
+				TransferPrimaryFunc: func(context.Context, string, uint32, string, uint64) error {
+					t.Errorf("the primary must not move to a slow peer")
+					return errors.New("unexpected primary transfer")
+				},
+			})
+			// a peer between the healthy limit and the slow follower threshold
+			// cannot take the primary, and the controller does not shrink it.
+			slowUS := (ctrl.cfg.SlowPrimaryHealthyFollowerUS + ctrl.cfg.SlowFollowerThresholdUS) / 2
+			report := func() {
+				t.Helper()
+				tbl := coord.Table()
+				for _, n := range nodes {
+					shards := make(map[uint32]ShardReport, len(tbl.Shards))
+					for sid, sh := range tbl.Shards {
+						if !slices.Contains(sh.Replicas, n.ID) {
+							continue
+						}
+						rep := ShardReport{
+							ShardID:         sid,
+							Term:            sh.Term,
+							LastTerm:        sh.Term,
+							Role:            "follower",
+							NeedsCatchup:    !slices.Contains(sh.InSync, n.ID),
+							DurableLSN:      100,
+							CommittedLSN:    100,
+							AppliedLSN:      100,
+							LocalApplyP99US: slowUS,
+						}
+						if sh.Primary == n.ID {
+							rep.Role = "primary"
+							rep.Open = true
+							rep.LocalApplyP99US = 400
+						}
+						shards[sid] = rep
+					}
+					_, err := coord.Report(ctx, NodeReport{
+						NodeID: n.ID,
+						BootID: n.BootID,
+						Shards: shards,
+					})
+					require.NoError(t, err)
+				}
+			}
+			stepCtrl := func() {
+				t.Helper()
+				clk.Advance(step)
+				report()
+				require.NoError(t, ctrl.Step(ctx))
+			}
+
+			// the first step starts the settle timer and starts no move.
+			report()
+			require.NoError(t, ctrl.Step(ctx))
+			for _, sh := range coord.Table().Shards {
+				require.Len(t, sh.Replicas, rf)
+			}
+
+			// the move of shard sid off its primary has nt in InSync.
+			sid := coord.Table().RunShardIDs[0]
+			sh := coord.Table().Shards[sid]
+			fromNode := sh.Primary
+			for _, cmdType := range []CommandType{CmdAddReplica, CmdBeginExpand, CmdExpandInSync} {
+				sh = coord.Table().Shards[sid]
+				_, err = coord.Propose(ctx, Command{
+					Type:            cmdType,
+					ShardID:         sid,
+					ExpectedEpoch:   sh.Epoch,
+					ExpectedTerm:    sh.Term,
+					NodeID:          "nt",
+					ProposerNodeID:  sh.Primary,
+					ProposerBootID:  sh.PrimaryBootID,
+					CandidateBootID: "bt",
+				})
+				require.NoError(t, err)
+			}
+			ctrl.mu.Lock()
+			ctrl.activeReplicaMoves[sid] = replicaMovePlan{
+				fromNode:     fromNode,
+				toNode:       "nt",
+				startedAt:    clk.MonoNow(),
+				hasStartedAt: true,
+			}
+			ctrl.mu.Unlock()
+
+			stepCtrl()
+			ctrl.mu.Lock()
+			plan := ctrl.activeReplicaMoves[sid]
+			ctrl.mu.Unlock()
+			require.True(t, plan.hasBlockedSince, "the move must find no healthy target for the primary")
+
+			// before the timeout the move waits at RF+1.
+			for clk.MonoNow()+step-plan.blockedSince < moveTimeout {
+				stepCtrl()
+				cur := coord.Table().Shards[sid]
+				require.Len(t, cur.Replicas, rf+1, "the move must wait before ReplicaMoveTimeout")
+				require.Contains(t, cur.InSync, "nt")
+				require.Equal(t, fromNode, cur.Primary)
+			}
+
+			// at the timeout the controller aborts the move back to RF.
+			stepCtrl()
+			cur := coord.Table().Shards[sid]
+			require.Len(t, cur.Replicas, rf, "an aborted move must return the shard to RF")
+			require.NotContains(t, cur.Replicas, "nt")
+			require.NotContains(t, cur.InSync, "nt")
+			require.NotContains(t, cur.PreBarrierInSync, "nt")
+			require.NotContains(t, cur.Expanding, "nt")
+			require.Len(t, cur.InSync, rf)
+			require.Equal(t, fromNode, cur.Primary)
+			ctrl.mu.Lock()
+			_, stillActive := ctrl.activeReplicaMoves[sid]
+			ctrl.mu.Unlock()
+			require.False(t, stillActive, "an aborted move must not stay active")
+
+			var abortWarn *capturedSlogRecord
+			for _, rec := range logCap.records() {
+				if rec.level == slog.LevelWarn && rec.msg == "controller: aborting stalled voluntary replica move" {
+					abortWarn = &rec
+				}
+			}
+			require.NotNil(t, abortWarn, "the abort must log a warning")
+			require.EqualValues(t, sid, abortWarn.attrs["shard_id"])
+			require.Equal(t, "nt", abortWarn.attrs["to_node"])
+			require.Equal(t, "no healthy primary transfer target", abortWarn.attrs["reason"])
+
+			// after the cooldown a new move of the shard starts.
+			restarted := false
+			for range 3 * int((moveTimeout+abortCooldown)/step) {
+				stepCtrl()
+				if len(coord.Table().Shards[sid].Replicas) > rf {
+					restarted = true
+					break
+				}
+			}
+			require.True(t, restarted, "a new move of shard %d must start after the abort", sid)
+		})
+	}
 }
