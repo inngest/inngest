@@ -2770,7 +2770,7 @@ func (r *Replicator) sendCommitHeartbeat(
 		p.ackedLSN = ack.DurableLSN
 		p.nextLSN = ack.DurableLSN + 1
 	}
-	if p.expanding || p.tableExpanding {
+	if (p.expanding || p.tableExpanding) && bootIDChangedFrom == "" {
 		if ack.DurableLSN < p.ackedLSN {
 			p.ackedLSN = ack.DurableLSN
 			p.nextLSN = ack.DurableLSN + 1
@@ -2816,7 +2816,13 @@ func (r *Replicator) sendCommitHeartbeat(
 	if truncCredited {
 		advLSN, advanced, ready, _ = r.recomputeCommittedLocked()
 	}
-	action, expandBootID := r.checkExpandLocked(p, endMono)
+	var (
+		action       expandAction
+		expandBootID string
+	)
+	if bootIDChangedFrom == "" {
+		action, expandBootID = r.checkExpandLocked(p, endMono)
+	}
 	close(r.commitWaitCh)
 	r.commitWaitCh = make(chan struct{})
 	r.mu.Unlock()
@@ -3919,7 +3925,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			p.resetForNewBootLocked(ack.BootID, ackedLSN, ack.AppliedLSN)
 		}
 	}
-	if p.expanding || p.tableExpanding {
+	if (p.expanding || p.tableExpanding) && bootIDChangedFrom == "" {
 		p.seenPostCatchupAck = true
 	}
 	if ackedLSN > p.ackedLSN {
@@ -4015,9 +4021,13 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 		return false, false
 	}
 	advLSN, advanced, ready, _ := r.recomputeCommittedLocked()
-	// Check expansion readiness under r.mu BEFORE releasing so concurrent
-	// writers cannot advance headLSN ahead of p.ackedLSN in the handoff window.
-	action, expandBootID := r.checkExpandLocked(p, nowMono)
+	var (
+		action       expandAction
+		expandBootID string
+	)
+	if bootIDChangedFrom == "" {
+		action, expandBootID = r.checkExpandLocked(p, nowMono)
+	}
 	// FlushPeers waits for the acked LSN of each peer, which can move when
 	// committedLSN does not.  wake its waiters on every ack.
 	close(r.commitWaitCh)
@@ -4067,7 +4077,6 @@ const (
 )
 
 func (r *Replicator) checkExpandLocked(p *peerState, nowMono time.Duration) (expandAction, string) {
-	headLSN := max(r.headLSN, r.cfg.Tail.MaxLSN())
 	committed := r.committedLSN.Load()
 	minTail := r.cfg.Tail.MinLSN()
 
@@ -4089,7 +4098,9 @@ func (r *Replicator) checkExpandLocked(p *peerState, nowMono time.Duration) (exp
 		if p.hasExpandAttempt && nowMono-p.lastExpandAttempt < defaultExpandRetryInterval {
 			return expandActionNone, ""
 		}
-		if p.ackedLSN >= headLSN && p.ackedLSN >= committed {
+		// a peer leaves Expanding once it has acked the current commit point.
+		// a target that moves with every write keeps a busy shard in Expanding.
+		if p.ackedLSN >= committed {
 			p.hasExpandAttempt = true
 			p.lastExpandAttempt = nowMono
 			return expandActionFinish, p.bootID

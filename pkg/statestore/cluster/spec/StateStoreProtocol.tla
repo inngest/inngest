@@ -989,8 +989,9 @@ BeginExpandStep(p, f) ==
                    recovering, recoverAnchor, partitioned, reportVars,
                    committed, needsCatchup>>
 
-\* CmdExpandInSync.  the replicator of p applied f as Expanding and saw f ack
-\* the head of the log of p.
+\* CmdExpandInSync.  the replicator of p applied f as Expanding (so f already
+\* gates every quorum commit) and saw f ack through replCommit[p] (Go also
+\* requires f to ack the headLSN snapshotted when entering Expanding).
 CommitExpandInSync(p, f) ==
     /\ epoch < MaxEpoch
     /\ IsPrimaryBootCurrent(p)
@@ -1004,7 +1005,6 @@ CommitExpandInSync(p, f) ==
     /\ f \notin inSync
     /\ f \in appliedExpanding[p]
     /\ expandBoot[p][f] = nodeBoot[f]
-    /\ acked[p][f] >= Len(durableLog[p])
     /\ acked[p][f] >= replCommit[p]
     /\ inSync' = inSync \union {f}
     /\ expanding' = expanding \ {f}

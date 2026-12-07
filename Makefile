@@ -146,6 +146,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"ReplicaActor.cfg:ReplicaActor.tla" \
 		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
+		"ReplicatorPeer_ExpandContinuousWrites.cfg:ReplicatorPeer.tla" \
 		"EnginePipeline.cfg:EnginePipeline.tla" \
 		"KVPipeline.cfg:KVPipeline.tla" \
 		"CatchupSession.cfg:CatchupSession.tla" \

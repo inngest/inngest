@@ -87,7 +87,8 @@ CONSTANTS
   BugIdleExpandDeadPeer,       \* replicator.go:1619 idle shard fires OnExpandingReady without live probe ack
   BugOverlapMissesCommit,      \* follower.go:996  full-overlap non-empty batch omits SetCommittedLSN on restarted follower
   BugNoIdleCommitHeartbeat,    \* replicator.go:1627 / follower.go:905 idle-follower commit heartbeat / SetCommittedLSN off
-  BugStaleSameTermTrunc        \* follower.go:787  delayed same-term TruncateToLSN truncates records already written in batch.Term
+  BugStaleSameTermTrunc,       \* follower.go:787  delayed same-term TruncateToLSN truncates records already written in batch.Term
+  BugExpandRequiresHead        \* replicator.go:4092 checkExpandLocked requires ackedLSN >= headLSN instead of committedLSN
 
 VARIABLES
   primLog,             \* primary WAL/Tail sequence of terms (index = LSN)
@@ -469,9 +470,11 @@ ApplyAckToPeer(ps, ack) ==
                    ELSE IF ack.durableLSN < ack.lastSent THEN ack.durableLSN + 1
                    ELSE Max(ps.nextLSN, credited + 1)
         newLive == ps.liveAcked \/ ps.expanding \/ ps.tableExpanding
-        \* checkExpandLocked (replicator.go:2059-2068): only fires after a live ack!
+        \* checkExpandLocked (replicator.go): only fires after a live ack once
+        \* the peer acks the current commit point (or live head with BugExpandRequiresHead).
         readyNow == ps.expandReady \/ (ps.tableExpanding /\ ~ps.inSync /\ newLive
-                                       /\ newAcked >= Len(primLog) /\ newAcked >= primCommit)
+                                       /\ newAcked >= primCommit
+                                       /\ (~BugExpandRequiresHead \/ newAcked >= Len(primLog)))
     IN [ps EXCEPT !.hasTrunc    = IF ack.hadTrunc THEN FALSE ELSE @,
                   !.truncLSN    = IF ack.hadTrunc THEN 0     ELSE @,
                   !.ackedLSN    = newAcked,
@@ -565,7 +568,8 @@ BeginExpand ==
 IdleCheckExpandReady ==
   /\ BugIdleExpandDeadPeer
   /\ peer["f2"].tableExpanding /\ ~peer["f2"].inSync /\ ~peer["f2"].expandReady
-  /\ peer["f2"].ackedLSN >= Len(primLog) /\ peer["f2"].ackedLSN >= primCommit
+  /\ peer["f2"].ackedLSN >= primCommit
+  /\ (~BugExpandRequiresHead \/ peer["f2"].ackedLSN >= Len(primLog))
   /\ peer' = [peer EXCEPT !["f2"].expandReady = TRUE]
   /\ UNCHANGED <<primLog, primCommit, primEpoch, xferState,
                  fol, batchCh, ackCh, dupTrunc, staleAck, faults,
@@ -757,6 +761,100 @@ IdleLivenessSpec ==
 
 IdleRestartedFollowerLearnsCommit ==
   <>(fol["f1"].commit = primCommit)
+
+-----------------------------------------------------------------------------
+\* Dedicated continuous-write expansion liveness sub-spec.
+\* Models a busy primary where an uncommitted write is always staged while
+\* each replication batch to tableExpanding peer "f2" is in flight, so
+\* Len(primLog) stays one record ahead of f2's ackedLSN across every RTT.
+\* Under BugExpandRequiresHead = FALSE, f2 becomes expandReady after acking
+\* the commit point; under BugExpandRequiresHead = TRUE, f2 starves forever.
+
+InitExpandContinuous ==
+  /\ primLog = <<1, 2, 2>>
+  /\ primCommit = 2
+  /\ primEpoch = 1
+  /\ xferState = "none"
+  /\ peer = [p \in Peers |->
+               IF p = "f1"
+               THEN [inSync |-> TRUE, expanding |-> FALSE, tableExpanding |-> FALSE,
+                     liveAcked |-> TRUE, expandReady |-> FALSE, resetGen |-> 1,
+                     nextLSN |-> 4, ackedLSN |-> 3, sentCommit |-> 2,
+                     hasTrunc |-> FALSE, truncLSN |-> 0]
+               ELSE [inSync |-> FALSE, expanding |-> TRUE, tableExpanding |-> TRUE,
+                     liveAcked |-> FALSE, expandReady |-> FALSE, resetGen |-> 1,
+                     nextLSN |-> 3, ackedLSN |-> 2, sentCommit |-> 2,
+                     hasTrunc |-> FALSE, truncLSN |-> 0]]
+  /\ fol = [p \in Peers |->
+              IF p = "f1"
+              THEN [term |-> PrimTerm, log |-> <<1, 2, 2>>, applied |-> 3, commit |-> 2,
+                    verifiedTerm |-> PrimTerm, verifiedLSN |-> 3, alive |-> TRUE]
+              ELSE [term |-> PrimTerm, log |-> <<1, 2>>, applied |-> 2, commit |-> 2,
+                    verifiedTerm |-> PrimTerm, verifiedLSN |-> 2, alive |-> TRUE]]
+  /\ batchCh  = [p \in Peers |-> <<>>]
+  /\ ackCh    = [p \in Peers |-> <<>>]
+  /\ dupTrunc = <<>>
+  /\ staleAck = <<>>
+  /\ faults = 0
+  /\ badStaleTerm = FALSE
+  /\ badTruncBelowCommit = FALSE
+  /\ badOverlapCommit = FALSE
+
+\* Send LSN 3 to f2 while a concurrent client write stages uncommitted LSN 4
+\* on the primary during the batch RTT.
+SendContinuousExpandBatch ==
+  /\ ~peer["f2"].expandReady
+  /\ batchCh["f2"] = <<>> /\ ackCh["f2"] = <<>>
+  /\ Len(primLog) = 3 /\ peer["f2"].nextLSN = 3
+  /\ LET msg == [term         |-> PrimTerm,
+                 gen          |-> peer["f2"].resetGen,
+                 firstLSN     |-> 3,
+                 lastLSN      |-> 3,
+                 prevLSN      |-> 2,
+                 leaderCommit |-> primCommit,
+                 hasTrunc     |-> FALSE,
+                 truncLSN     |-> 0]
+     IN /\ primLog' = Append(primLog, PrimTerm)
+        /\ batchCh' = [batchCh EXCEPT !["f2"] = <<msg>>]
+        /\ UNCHANGED <<primCommit, primEpoch, xferState, peer, fol, ackCh,
+                       dupTrunc, staleAck, faults,
+                       badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
+
+\* If f2 acked LSN 3 (advancing primCommit to 3) without becoming expandReady,
+\* slide the window back by 1 LSN to model the next RTT with another fresh write.
+ShiftContinuousExpandWindow ==
+  /\ ~peer["f2"].expandReady
+  /\ batchCh["f2"] = <<>> /\ ackCh["f2"] = <<>>
+  /\ Len(primLog) = 4 /\ peer["f2"].ackedLSN = 3 /\ primCommit = 3
+  /\ primLog' = <<1, 2, 2>>
+  /\ primCommit' = 2
+  /\ peer' = [peer EXCEPT !["f2"].nextLSN    = 3,
+                          !["f2"].ackedLSN   = 2,
+                          !["f2"].sentCommit = 2]
+  /\ fol' = [fol EXCEPT !["f2"].log         = <<1, 2>>,
+                        !["f2"].applied     = 2,
+                        !["f2"].commit      = 2,
+                        !["f2"].verifiedLSN = 2]
+  /\ UNCHANGED <<primEpoch, xferState, batchCh, ackCh, dupTrunc, staleAck,
+                 faults, badStaleTerm, badTruncBelowCommit, badOverlapCommit>>
+
+NextExpandContinuous ==
+  \/ SendContinuousExpandBatch
+  \/ DeliverBatch("f2")
+  \/ DeliverAck("f2")
+  \/ ShiftContinuousExpandWindow
+  \/ (peer["f2"].expandReady /\ UNCHANGED vars)
+
+ExpandContinuousLivenessSpec ==
+  /\ InitExpandContinuous
+  /\ [][NextExpandContinuous]_vars
+  /\ WF_vars(SendContinuousExpandBatch)
+  /\ WF_vars(DeliverBatch("f2"))
+  /\ WF_vars(DeliverAck("f2"))
+  /\ WF_vars(ShiftContinuousExpandWindow)
+
+EventuallyExpandReady ==
+  <>peer["f2"].expandReady
 
 -----------------------------------------------------------------------------
 \* Safety invariants.
