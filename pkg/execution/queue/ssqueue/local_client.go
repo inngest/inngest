@@ -210,6 +210,10 @@ func (b *LocalBackend) maintenanceLoop() {
 			_, _ = b.table.PromoteDue(context.Background(), nowMS)
 			_, _ = b.table.UnparkExpired(context.Background(), nowMS)
 			_, _ = b.table.Scavenge(context.Background(), stqueue.ScavengeReq{MaxItems: 128})
+			// the reconcile tick repairs runs whose tracker state disagrees with
+			// the table.  without it a run with an uncounted job keeps its
+			// finalize job retrying, and a lost finalize job is never enqueued.
+			_, _ = b.table.ReconcileRunTrackerTick(context.Background(), nowMS)
 			if b.shard != nil {
 				_, _ = b.shard.MaintainCold(context.Background(), nowMS, 0)
 			} else if b.table != nil {
