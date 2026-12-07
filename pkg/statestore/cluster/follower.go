@@ -99,6 +99,16 @@ type Follower struct {
 	atomicApplyDiverged atomic.Bool
 	atomicApplyP99US    atomic.Uint64
 	atomicAbortGen      atomic.Uint64
+
+	// atomicLeaderCommitted is the highest LeaderCommittedLSN of a batch or a
+	// heartbeat from a primary of the current term, and leaderCommittedTerm is
+	// that term.  a higher term sets it back to zero.  the node compares it
+	// with the durable LSN to find a follower that the primary does not feed.
+	atomicLeaderCommitted atomic.Uint64
+	leaderCommittedTerm   uint64
+	// atomicStalled is the LSN-gap latch that MarkStalled sets.  every place
+	// that clears needsCatchup clears it too.
+	atomicStalled atomic.Bool
 }
 
 func (f *Follower) syncAtomicsLocked() {
@@ -534,6 +544,7 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	f.lastTerm = anchorTerm
 	f.prefixHash = anchorHash
 	f.needsCatchup = false
+	f.atomicStalled.Store(false)
 	f.applyDiverged = false
 	f.trimHistoryAfterLocked(anchorLSN)
 	f.syncAtomicsLocked()
@@ -704,6 +715,7 @@ func (f *Follower) SyncFromStore() {
 		f.prefixHash = 0
 	}
 	f.needsCatchup = false
+	f.atomicStalled.Store(false)
 	f.applyDiverged = false
 	f.warnDiv.Succeed()
 	f.verifiedTerm = 0
@@ -772,6 +784,10 @@ func (f *Follower) UpdateMembership(epoch, term uint64) {
 		f.term = term
 		changed = true
 	}
+	if term > f.leaderCommittedTerm {
+		f.leaderCommittedTerm = term
+		f.atomicLeaderCommitted.Store(0)
+	}
 	if changed {
 		f.notifyOrderWaitersLocked()
 	}
@@ -794,13 +810,27 @@ func (f *Follower) ReportStats() (lastTerm, durableLSN, appliedLSN, prefixHash, 
 		f.atomicAppliedLSN.Load(),
 		f.atomicPrefixHash.Load(),
 		f.atomicApplyP99US.Load(),
-		f.atomicNeedsCatchup.Load() || f.atomicApplyDiverged.Load()
+		f.atomicNeedsCatchup.Load() || f.atomicApplyDiverged.Load() || f.atomicStalled.Load()
+}
+
+// LeaderCommittedLSN returns the highest commit point that the primary sent
+// to this follower.
+func (f *Follower) LeaderCommittedLSN() uint64 {
+	return f.atomicLeaderCommitted.Load()
 }
 
 // NeedsCatchup reports whether the follower latched a gap or divergence
 // requiring catchup. Lock-free so BuildReport and hot paths never block.
 func (f *Follower) NeedsCatchup() bool {
-	return f.atomicNeedsCatchup.Load() || f.atomicApplyDiverged.Load()
+	return f.atomicNeedsCatchup.Load() || f.atomicApplyDiverged.Load() || f.atomicStalled.Load()
+}
+
+// MarkStalled sets the LSN-gap catchup latch for a follower that the primary
+// does not feed.  it does not set the divergence latch, so the catchup can be
+// a delta catchup.  it does not lock f.mu, so a batch that waits on a WAL
+// fsync does not block the caller.
+func (f *Follower) MarkStalled() {
+	f.atomicStalled.Store(true)
 }
 
 // HasFatalDivergence reports whether the follower latched an unrecoverable
@@ -820,6 +850,9 @@ func (f *Follower) ApplyDiverged() bool {
 // local divergence has been recorded.
 func (f *Follower) ClearGapNeedsCatchup() {
 	f.mu.Lock()
+	if !f.applyDiverged {
+		f.atomicStalled.Store(false)
+	}
 	if !f.applyDiverged && f.needsCatchup {
 		f.needsCatchup = false
 		f.atomicNeedsCatchup.Store(false)
@@ -834,6 +867,7 @@ func (f *Follower) ClearGapNeedsCatchup() {
 func (f *Follower) SetNeedsCatchup(v bool) {
 	f.mu.Lock()
 	f.needsCatchup = v
+	f.atomicStalled.Store(false)
 	f.applyDiverged = v
 	f.atomicNeedsCatchup.Store(v)
 	f.atomicApplyDiverged.Store(v)
@@ -1160,6 +1194,12 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 			ErrMsg:     ErrTermStale.Error(),
 		}
 	}
+	if batch.Term > f.leaderCommittedTerm {
+		f.leaderCommittedTerm = batch.Term
+		f.atomicLeaderCommitted.Store(batch.LeaderCommittedLSN)
+	} else if batch.LeaderCommittedLSN > f.atomicLeaderCommitted.Load() {
+		f.atomicLeaderCommitted.Store(batch.LeaderCommittedLSN)
+	}
 
 	// Execute in-band suffix truncation before contiguity/overlap checks when
 	// instructed by the primary (either to an explicit TruncateToLSN > 0, or
@@ -1476,6 +1516,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 	}
 	if applyStart >= len(batch.Records) {
 		f.needsCatchup = false
+		f.atomicStalled.Store(false)
 		if batch.Term > f.term {
 			f.term = batch.Term
 		}
@@ -1628,6 +1669,7 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 	p99, _ := f.applyLat.p99(endMono)
 	f.atomicApplyP99US.Store(p99)
 	f.needsCatchup = false
+	f.atomicStalled.Store(false)
 	f.warnDiv.Succeed()
 
 	if batch.Term > f.term {

@@ -1618,20 +1618,36 @@ func (sp *indexSprig) evictWithinTTLLocked(maxEvict int, fullScan bool) int {
 	return reclaimed
 }
 
-// growLocked doubles this sprig's off-heap mmap region (clamped to sp.maxCap)
-// when space permits in any attached RunIndexBudget. Existing slot indices,
-// tombMeta, coldVer, hotSlots, and tombstone prev/next links stay unchanged.
-func (sp *indexSprig) growLocked() bool {
+// growTargetLocked returns the slot capacity that the next growLocked maps
+// and the RunIndexBudget bytes that it reserves, which are 0 when the growth
+// fits in the current 4 KiB pages.  ok is false when the sprig cannot grow.
+// the caller must lock sp.mu.
+func (sp *indexSprig) growTargetLocked() (newCap int, deltaBytes int64, ok bool) {
 	curCap := uint32(len(sp.entries))
 	if curCap == 0 || curCap >= sp.maxCap {
-		return false
+		return 0, 0, false
 	}
 	newCap64 := uint64(curCap) * 2
 	if newCap64 > uint64(sp.maxCap) {
 		newCap64 = uint64(sp.maxCap)
 	}
-	newCap := int(newCap64)
+	newCap = int(newCap64)
 	if newCap <= int(curCap) {
+		return 0, 0, false
+	}
+	_, _, newRegionBytes, err := sprigRegionLayout(newCap)
+	if err != nil {
+		return 0, 0, false
+	}
+	return newCap, int64(newRegionBytes) - int64(len(sp.region)), true
+}
+
+// growLocked doubles this sprig's off-heap mmap region (clamped to sp.maxCap)
+// when space permits in any attached RunIndexBudget. Existing slot indices,
+// tombMeta, coldVer, hotSlots, and tombstone prev/next links stay unchanged.
+func (sp *indexSprig) growLocked() bool {
+	newCap, deltaBytes, ok := sp.growTargetLocked()
+	if !ok {
 		return false
 	}
 
@@ -1640,7 +1656,6 @@ func (sp *indexSprig) growLocked() bool {
 		return false
 	}
 	oldRegion := sp.region
-	deltaBytes := int64(newRegionBytes) - int64(len(oldRegion))
 
 	idx := sp.owner
 	if idx != nil && idx.budget != nil && deltaBytes > 0 {

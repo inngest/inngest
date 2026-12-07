@@ -125,6 +125,10 @@ type NodeRow struct {
 	// node sends it in each CmdRegisterNode, and the zero value accepts
 	// every kind.
 	ShardKinds ShardKindSet `json:"shard_kinds,omitempty"`
+	// LastSeenMS is the Raft leader wall clock when a leader last saw the
+	// node live.  CmdMarkNodesSeen sets it about every 30s.  a new Raft
+	// leader reads it to know how long a voter is dead.
+	LastSeenMS int64 `json:"last_seen_ms,omitempty"`
 }
 
 // ShardRow records the authoritative ownership and replication membership of
@@ -249,6 +253,7 @@ const (
 	CmdRemoveReplica      CommandType = "remove_replica"
 	CmdSetNodeDegraded    CommandType = "set_node_degraded"
 	CmdRemoveNode         CommandType = "remove_node"
+	CmdMarkNodesSeen      CommandType = "mark_nodes_seen"
 )
 
 // Command is a tagged, JSON-serializable state-machine command applied to Table.
@@ -302,6 +307,9 @@ type Command struct {
 	// CmdTransferPrimary fields.
 	FromNode string `json:"from_node,omitempty"`
 	ToNode   string `json:"to_node,omitempty"`
+
+	// CmdMarkNodesSeen fields.  the command also uses LeaderNowMS.
+	SeenNodes []string `json:"seen_nodes,omitempty"`
 
 	// CmdSetNodeDegraded fields.
 	Degraded *bool `json:"degraded,omitempty"`
@@ -733,6 +741,8 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		err = next.applySetNodeDegraded(cmd)
 	case CmdRemoveNode:
 		err = next.applyRemoveNode(cmd)
+	case CmdMarkNodesSeen:
+		err = next.applyMarkNodesSeen(cmd)
 	default:
 		return nil, fmt.Errorf("%w: unknown command type %q", ErrInvalidCommand, cmd.Type)
 	}
@@ -1147,6 +1157,7 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		// restart without the flag makes the node accept every kind again.
 		// the replicas that are on the node at that time stay there.
 		ShardKinds: cmd.Node.ShardKinds,
+		LastSeenMS: old.LastSeenMS,
 	}
 
 	if rebooted {
@@ -1951,6 +1962,25 @@ func (t *Table) applyRemoveReplica(cmd Command) error {
 	shard.Expanding = withoutString(shard.Expanding, cmd.NodeID)
 	shard.Epoch++
 	t.Shards[cmd.ShardID] = shard
+	return nil
+}
+
+// applyMarkNodesSeen sets LastSeenMS of each node in cmd.SeenNodes to
+// cmd.LeaderNowMS.  LastSeenMS never moves back.  it skips unknown and
+// removed nodes, so a node removed after the leader read the table does not
+// fail the command.
+func (t *Table) applyMarkNodesSeen(cmd Command) error {
+	if cmd.LeaderNowMS <= 0 || len(cmd.SeenNodes) == 0 {
+		return fmt.Errorf("%w: LeaderNowMS and SeenNodes are required", ErrInvalidCommand)
+	}
+	for _, id := range cmd.SeenNodes {
+		node, ok := t.Nodes[id]
+		if !ok || node.Removed || node.LastSeenMS >= cmd.LeaderNowMS {
+			continue
+		}
+		node.LastSeenMS = cmd.LeaderNowMS
+		t.Nodes[id] = node
+	}
 	return nil
 }
 

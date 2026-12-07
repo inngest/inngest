@@ -11,8 +11,10 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"os"
+	"math/rand/v2"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +30,14 @@ import (
 const (
 	defaultApplyTimeout = 10 * time.Second
 	learnerPollInterval = 25 * time.Millisecond
+
+	// storeGenerationKey is the key in the Raft stable store (raft.db) that
+	// keeps the store generation.  New writes it once, when it creates a new
+	// store in discovery mode.
+	storeGenerationKey = "raftcoord_store_generation"
+	// raftIDGenSep separates the node ID and the store generation in a Raft
+	// server ID.
+	raftIDGenSep = "@g"
 )
 
 // Peer describes one Raft cluster member in the initial bootstrap topology.
@@ -139,6 +149,12 @@ type Config struct {
 	// during ReplaceVoter ("nonvoter_caught_up", "old_removed", "new_promoted")
 	// along with the current voting quorum size.
 	OnVoterReplaceStep func(stage string, voterCount int)
+	// OnBeforeAddVoter runs after the leader term checks and just before each
+	// AddVoter call to Raft, with the prevIndex that call uses.  this includes
+	// the AddVoter of the leader itself that pins a configuration index.  it
+	// is nil in production.  tests set it to change leadership or membership
+	// between the decision and the Raft call.
+	OnBeforeAddVoter func(id string, prevIndex uint64)
 }
 
 type barrierFlight struct {
@@ -149,7 +165,11 @@ type barrierFlight struct {
 // RaftCoordinator is a HashiCorp Raft backed implementation of
 // cluster.Coordinator.
 type RaftCoordinator struct {
-	cfg             Config
+	cfg Config
+	// raftID is the Raft server ID of this process.  it is cfg.ID followed
+	// by the store generation, or cfg.ID for a store without a generation.
+	raftID          raft.ServerID
+	gate            *rpcGate
 	clock           sys.Clock
 	applyTimeout    time.Duration
 	raftAddr        string
@@ -201,6 +221,10 @@ type RaftCoordinator struct {
 	fresh   []string
 	changed chan struct{}
 	closed  bool
+
+	// missingSeeds lists the seeds that did not answer in the last
+	// discovery round.  /ready shows them.  mu guards it.
+	missingSeeds []string
 }
 
 // New starts a RaftCoordinator backed by HashiCorp Raft and begins tracking
@@ -229,6 +253,7 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		stopCh:          make(chan struct{}),
 		autoReplaceWake: make(chan struct{}, 1),
 		voterOpSem:      make(chan struct{}, 1),
+		gate:            &rpcGate{stop: make(chan struct{})},
 		table:           cluster.NewTable(),
 		addrs:           map[raft.ServerID]string{},
 		changed:         make(chan struct{}),
@@ -283,6 +308,7 @@ func New(cfg Config) (*RaftCoordinator, error) {
 
 	fail := func(err error) (*RaftCoordinator, error) {
 		cancel()
+		close(c.gate.stop)
 		if c.boltStore != nil {
 			_ = c.boltStore.Close()
 		}
@@ -306,7 +332,7 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		if cfg.DataDir == "" {
 			return fail(errors.New("DataDir is required when InMemory is false"))
 		}
-		if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		if err := sys.MkdirAllSynced(dataDirs, cfg.DataDir); err != nil {
 			return fail(err)
 		}
 		store, err := raftboltdb.NewBoltStore(filepath.Join(cfg.DataDir, "raft.db"))
@@ -317,6 +343,12 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		logs, stable = store, store
 		snaps, err = raft.NewFileSnapshotStore(cfg.DataDir, 2, logOut)
 		if err != nil {
+			return fail(err)
+		}
+		// raft.db and the snapshots dir are entries in DataDir.  a power loss
+		// can delete them until DataDir is synced, and the node then restarts
+		// with no stored term or vote.
+		if err := dataDirs.SyncDir(cfg.DataDir); err != nil {
 			return fail(err)
 		}
 	}
@@ -339,7 +371,8 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		c.raftAddr = raftAddr
 	}
 
-	progress, raftTrans := wrapProgressTransport(trans)
+	progress, raftTrans := wrapProgressTransport(trans, c.gate)
+	progress.nowMono = clk.MonoNow
 	c.progress = progress
 
 	existing, err := raft.HasExistingState(logs, stable, snaps)
@@ -347,6 +380,14 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		return fail(err)
 	}
 	discoverMode := len(cfg.Join) > 0 || cfg.BootstrapExpect > 0
+	c.raftID, err = storeRaftID(cfg, stable, existing, discoverMode)
+	if err != nil {
+		return fail(err)
+	}
+	conf.LocalID = c.raftID
+	// a process that discovers its cluster answers Raft RPCs only after it
+	// joins.  with static peers or a store that has state, it answers at once.
+	c.gate.joined.Store(existing || !discoverMode)
 	if !existing && !cfg.NoBootstrap && !discoverMode && len(servers) > 0 {
 		membership := raft.Configuration{Servers: servers}
 		if err := raft.BootstrapCluster(conf, logs, stable, snaps, raftTrans, membership); err != nil {
@@ -359,6 +400,8 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		return fail(err)
 	}
 	c.raft = r
+	isVoter := c.selfIsVoter
+	c.gate.isVoter.Store(&isVoter)
 	c.observer = raft.NewObserver(nil, false, c.onRaftObservation)
 	c.raft.RegisterObserver(c.observer)
 	c.bgWG.Add(2)
@@ -373,6 +416,72 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		go c.discoverLoop()
 	}
 	return c, nil
+}
+
+// storeRaftID returns the Raft server ID of this process.  in discovery mode
+// a new Raft store on disk gets a random generation in its ID, so a process
+// that restarts with an empty disk never answers as the voter that lost its
+// log.  a store with state and no generation keeps the node ID.
+func storeRaftID(cfg Config, stable raft.StableStore, existing, discoverMode bool) (raft.ServerID, error) {
+	if cfg.InMemory || !discoverMode {
+		return raft.ServerID(cfg.ID), nil
+	}
+	gen, err := stable.GetUint64([]byte(storeGenerationKey))
+	if err != nil && !errors.Is(err, raftboltdb.ErrKeyNotFound) {
+		return "", fmt.Errorf("read store generation: %w", err)
+	}
+	if gen == 0 && !existing {
+		for gen == 0 {
+			gen = rand.Uint64()
+		}
+		if err := stable.SetUint64([]byte(storeGenerationKey), gen); err != nil {
+			return "", fmt.Errorf("write store generation: %w", err)
+		}
+	}
+	return raftServerID(cfg.ID, gen), nil
+}
+
+func raftServerID(nodeID string, gen uint64) raft.ServerID {
+	if gen == 0 {
+		return raft.ServerID(nodeID)
+	}
+	return raft.ServerID(nodeID + raftIDGenSep + strconv.FormatUint(gen, 36))
+}
+
+// nodeIDOf returns the node ID of a Raft server ID.  the routing table, the
+// heartbeat reports and the leases use node IDs.  the Raft configuration uses
+// Raft server IDs.
+func nodeIDOf(id raft.ServerID) string {
+	s := string(id)
+	i := strings.LastIndex(s, raftIDGenSep)
+	if i <= 0 {
+		return s
+	}
+	if _, err := strconv.ParseUint(s[i+len(raftIDGenSep):], 36, 64); err != nil {
+		return s
+	}
+	return s[:i]
+}
+
+// RaftID returns the Raft server ID of this process.
+func (c *RaftCoordinator) RaftID() string {
+	return string(c.raftID)
+}
+
+// selfIsVoter reports whether this server is a voter in its own latest Raft
+// configuration.  GetConfiguration reads a copy that raft keeps for readers,
+// so this call never waits for the raft main loop.
+func (c *RaftCoordinator) selfIsVoter() bool {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return false
+	}
+	for _, srv := range f.Configuration().Servers {
+		if srv.ID == c.raftID {
+			return srv.Suffrage == raft.Voter
+		}
+	}
+	return false
 }
 
 // NewInmemTransport creates an in-memory HashiCorp Raft transport for tests.
@@ -780,7 +889,7 @@ func (c *RaftCoordinator) SetPeerAddr(nodeID, appAddr string) {
 		return
 	}
 	c.mu.Lock()
-	c.addrs[raft.ServerID(nodeID)] = appAddr
+	c.addrs[raft.ServerID(nodeIDOf(raft.ServerID(nodeID)))] = appAddr
 	c.mu.Unlock()
 }
 
@@ -792,7 +901,7 @@ func (c *RaftCoordinator) LeaderAddr() string {
 		return ""
 	}
 	c.mu.Lock()
-	addr := c.addrs[id]
+	addr := c.addrs[raft.ServerID(nodeIDOf(id))]
 	c.mu.Unlock()
 	if addr != "" {
 		return addr
@@ -851,7 +960,7 @@ func (c *RaftCoordinator) pinConfigIndexLocked(ctx context.Context, term uint64)
 	}
 	var selfAddr raft.ServerAddress
 	for _, srv := range cfg.Servers {
-		if string(srv.ID) == c.cfg.ID && srv.Suffrage == raft.Voter {
+		if srv.ID == c.raftID && srv.Suffrage == raft.Voter {
 			selfAddr = srv.Address
 			break
 		}
@@ -859,7 +968,12 @@ func (c *RaftCoordinator) pinConfigIndexLocked(ctx context.Context, term uint64)
 	if selfAddr == "" {
 		return 0, raft.Configuration{}, cluster.ErrNotLeader
 	}
-	f := c.raft.AddVoter(raft.ServerID(c.cfg.ID), selfAddr, 0, c.applyTimeout)
+	if c.cfg.OnBeforeAddVoter != nil {
+		c.cfg.OnBeforeAddVoter(string(c.raftID), 0)
+	}
+	// this call has no earlier index to pass, so prevIndex is 0.  the entry
+	// adds and removes no server while this leader is a voter at selfAddr.
+	f := c.raft.AddVoter(c.raftID, selfAddr, 0, c.applyTimeout)
 	if err := c.waitIndexFuture(ctx, f); err != nil {
 		return 0, raft.Configuration{}, err
 	}
@@ -938,7 +1052,7 @@ func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaf
 	if newRaftAddr == "" {
 		return fmt.Errorf("raftcoord: raft address is required for replacement voter %q", newID)
 	}
-	if oldID == c.cfg.ID {
+	if oldID == string(c.raftID) {
 		return fmt.Errorf("raftcoord: cannot replace active leader %q; transfer leadership first", oldID)
 	}
 
@@ -954,9 +1068,11 @@ func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaf
 		return cluster.ErrNotLeader
 	}
 
-	cfg, err := c.Configuration()
+	// the AddNonvoter below passes pinIdx, so it fails when the configuration
+	// changes after this check.
+	pinIdx, cfg, err := c.pinConfigIndexLocked(ctx, term)
 	if err != nil {
-		return mapRaftErr(err)
+		return err
 	}
 	var (
 		oldIsVoter bool
@@ -987,7 +1103,7 @@ func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaf
 	if !c.isLeaderForTerm(term) {
 		return cluster.ErrNotLeader
 	}
-	addIdx, err := c.addNonvoterWithAddrIndexLocked(ctx, newID, newRaftAddr, newAppAddr, 0)
+	addIdx, err := c.addNonvoterWithAddrIndexLocked(ctx, newID, newRaftAddr, newAppAddr, pinIdx)
 	if err != nil {
 		return err
 	}
@@ -1140,6 +1256,9 @@ func (c *RaftCoordinator) addVoterLocked(ctx context.Context, id, raftAddr, appA
 	if appAddr != "" {
 		c.SetPeerAddr(id, appAddr)
 	}
+	if c.cfg.OnBeforeAddVoter != nil {
+		c.cfg.OnBeforeAddVoter(id, prevIndex)
+	}
 	f := c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), prevIndex, c.applyTimeout)
 	err := c.waitIndexFuture(ctx, f)
 	c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
@@ -1188,8 +1307,10 @@ func (c *RaftCoordinator) pruneRemovedAddrs() {
 		return
 	}
 	inRaft := make(map[raft.ServerID]struct{}, len(cfg.Servers))
+	inRaftNodes := make(map[raft.ServerID]struct{}, len(cfg.Servers))
 	for _, s := range cfg.Servers {
 		inRaft[s.ID] = struct{}{}
+		inRaftNodes[raft.ServerID(nodeIDOf(s.ID))] = struct{}{}
 	}
 	if c.progress != nil {
 		c.progress.prunePeers(inRaft)
@@ -1198,7 +1319,7 @@ func (c *RaftCoordinator) pruneRemovedAddrs() {
 	tbl := c.table
 	if tbl != nil {
 		for id := range c.addrs {
-			if _, member := inRaft[id]; member {
+			if _, member := inRaftNodes[id]; member {
 				continue
 			}
 			if row, ok := tbl.Nodes[string(id)]; ok && row.Removed {
@@ -1346,6 +1467,7 @@ func (c *RaftCoordinator) Close() error {
 
 	c.cancel()
 	close(c.stopCh)
+	close(c.gate.stop)
 	c.bgWG.Wait()
 
 	if c.observer != nil {

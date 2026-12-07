@@ -1382,11 +1382,16 @@ func TestCreateRecordReuseExpiredTombstoneUnderSoftPressure(t *testing.T) {
 			found, liveEnt.IsLive(), liveEnt.Generation, tombGen+1, origGen)
 	}
 
-	// Brand-new run creation into the now-full 16/16 sprig would force a grow
-	// and MUST be rejected under SoftPressure.
-	idBlocked := makeDeterministicULID(910002)
-	if _, err := engA.CreateRecord(ctx, testSimpleCreateReq(idBlocked, "k-blocked")); !errors.Is(err, ErrIndexBudgetSoftLimit) {
-		t.Fatalf("CreateRecord(new) under soft pressure = %v, want ErrIndexBudgetSoftLimit", err)
+	// a new run in the full 16 slot sprig grows it to 32 slots.  both sizes map
+	// one 4 KiB page, so the growth reserves 0 budget bytes and the create is
+	// admitted under soft pressure.
+	usedBefore := budget.UsedBytes()
+	idGrow := makeDeterministicULID(910002)
+	if _, err := engA.CreateRecord(ctx, testSimpleCreateReq(idGrow, "k-grow")); err != nil {
+		t.Fatalf("CreateRecord(new) with a 0 byte growth under soft pressure: %v", err)
+	}
+	if got := budget.UsedBytes(); got != usedBefore {
+		t.Fatalf("budget use moved from %d to %d on a 0 byte growth", usedBefore, got)
 	}
 
 	// Release engB so budget exits SoftPressure, then create other runs and assert

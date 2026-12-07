@@ -227,13 +227,13 @@ func (e *Engine) ClearNeedsCatchup() {
 	}
 }
 
-// releaseSharedWALForCatchup releases this shard's shared WAL retention floor
-// once when needsCatchup is latched so dead pre-catchup WAL spans never pin
-// sealed shared WAL segments for healthy sibling shards on the same node.
-// It refuses to call ForgetShard unless the durable install.inprogress marker
-// is verified on disk (creating it first if missing), so a crash-restart after
-// WAL reclamation can never silently replay a truncated WAL prefix.
-// Caller MUST hold lifecycleMu (RLock or LockAll) or run during New().
+// releaseSharedWALForCatchup calls ForgetShard once when needsCatchup is set,
+// so the old WAL records of this shard do not keep sealed shared WAL segments
+// on disk for the other shards.  it calls ForgetShard only after
+// writeInstallMarker returns nil in this call, because a power loss can delete
+// a marker file that is not synced and the shard then reopens without
+// NeedsCatchup and without the released WAL records.  the caller must lock
+// lifecycleMu (RLock or LockAll) or run during New().
 func (e *Engine) releaseSharedWALForCatchup() {
 	if e.walCoord == nil || !e.needsCatchup.Load() || e.walForgottenForCatchup.Load() {
 		return
@@ -246,19 +246,10 @@ func (e *Engine) releaseSharedWALForCatchup() {
 	if e.installMarkerFS() == nil {
 		return
 	}
-	hasMarker, err := e.hasInstallMarker()
-	if err != nil || !hasMarker {
-		if wErr := e.writeInstallMarker(); wErr != nil {
-			slog.Warn("engine: keeping shared WAL pinned because install marker could not be persisted",
-				"shard_id", e.shardID, "check_err", err, "write_err", wErr)
-			return
-		}
-		hasMarker, err = e.hasInstallMarker()
-		if err != nil || !hasMarker {
-			slog.Warn("engine: keeping shared WAL pinned because install marker is missing after write",
-				"shard_id", e.shardID, "check_err", err)
-			return
-		}
+	if err := e.writeInstallMarker(); err != nil {
+		slog.Warn("engine: keeping shared WAL pinned because install marker could not be persisted",
+			"shard_id", e.shardID, "write_err", err)
+		return
 	}
 	if e.walForgottenForCatchup.Swap(true) {
 		return
@@ -2720,11 +2711,9 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 	defer func() {
 		if !rebuilt {
 			if e.installMarkerFS() != nil {
-				if has, hErr := e.hasInstallMarker(); hErr != nil || !has {
-					if mErr := e.writeInstallMarker(); mErr != nil {
-						slog.Error("statestore: failed to write install marker after rebuildFromWAL failure",
-							"shard_id", e.shardID, "err", mErr)
-					}
+				if mErr := e.writeInstallMarker(); mErr != nil {
+					slog.Error("statestore: failed to write install marker after rebuildFromWAL failure",
+						"shard_id", e.shardID, "err", mErr)
 				}
 			}
 			e.needsCatchup.Store(true)

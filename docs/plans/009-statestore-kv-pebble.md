@@ -46,6 +46,12 @@ Targets:
   move. An extraction would make one interface serve two models: `IdemStore` applies uncommitted
   records to memory and keeps older versions, and the table keeps them in an overlay.
 - **A list is one record for each item** (2026-12-04). The layout is in [Lists](#lists).
+- **The value cap is 8 MiB and the memtable is 20 MiB** (2026-12-04). Agent history is
+  expected to be a list, so few values come near the cap. Pebble copies a batch into the
+  memtable only below about half the memtable, which is 10 MiB, so a value of the cap never
+  forces a flush (`TestMaxValueStaysInMemtable`). `kvpebble.DefaultMemTableBytes` is the one
+  number, and `cluster.DefaultKVMemTableBytes` takes its value. A WAL or a memory engine
+  snapshot with a value above 8 MiB no longer decodes.
 - **No loop data is in a deployed Redis** (2026-12-04). The `kv` contract, `kvredis` and the
   loops code are changed to match this store after the store is done. They get no code that
   reads records in the old form.
@@ -223,7 +229,8 @@ lifecycle layer. WAL kept on disk is bounded by the memtable size plus the flush
 
 ### Limits
 
-- **Value hard cap: 16 MiB**, enforced by the store whatever options a caller passes. It must
+- **Value hard cap: 8 MiB** (`kvstore.MaxValueBytes`, lowered from 16 MiB on 2026-12-04),
+  enforced by the store whatever options a caller passes. It must
   stay under the 40 MiB bulk frame (`tcp/protocol.go:27`). One list item has the same cap. A
   list has no total cap in the store. The caller sets one with `MaxItems` and `MaxBytes`, and a
   `Peek` response must fit the bulk frame.
@@ -793,108 +800,156 @@ had:
 
 Open, in code. The most severe is first:
 
-- [ ] **A read on a closed Pebble engine stops the process** (test, two reviewers). Pebble
+- [x] **A read on a closed Pebble engine stops the process** (test, two reviewers). Pebble
       panics on `Get` and `NewIter` after `Close`. `WipeForInstall` and `Close` wait for
       writers and for the apply worker, and not for readers or `Sweep`. No `recover` is in
       `cluster` or `cluster/tcp`. A `Get`, `Peek`, `Stat` or `Sweep` that is in the engine
       when the shard unmounts or starts an install ends the node. The memory engine returns
       an error, so the half of the tests that runs on it cannot fail this way, and the
       lifecycle test runs its install step on the memory engine only for this reason. The
-      run engine takes `lifecycleMu` for reads.
-- [ ] **The commit persist loop runs on every node and for every kind** (test). The run
+      run engine takes `lifecycleMu` for reads. At `4f3bd469c`: fixed. Each handler and the
+      sweep go through `KVShard.WithTable`, and `Close`, `WipeForInstall`,
+      `ResetFromSnapshot` and `AbortSnapshotInstall` drain it (`0e7530b18`, `4f3bd469c`,
+      `TestKVShardWithTableConcurrentInstallAndClosePebble`). `KVShard.Table()` is still
+      exported and still panics after close. No production code calls it.
+- [x] **The commit persist loop runs on every node and for every kind** (test). The run
       engine and `IdemStore` also call `RecordCommittedLSN`, so a node with no KV shard
       writes `wal.ckpt` at each tick while it has writes: 8 rewrites in 1.5 s, against 0
       with the loop off. Before, `wal.ckpt` was written at reclaim, each 30 s. A failed
       rewrite halts the WAL of the node, and the loop drops the error. Start the loop only
-      when a KV shard is mounted, or persist only when a KV shard is behind.
+      when a KV shard is mounted, or persist only when a KV shard is behind. At `4f3bd469c`:
+      fixed. With no KV shard mounted the loop does no I/O: 0 rewrites in 1.5 s
+      (`4f3bd469c`, `TestNodeWithoutKVShardsSkipsKVCommitPersist`).
 - [ ] **A stalled apply makes the loop write `wal.ckpt` with no pause** (test). Overlay
       pressure wakes the loop at each write, and the loop can only persist again. With the
       apply blocked: 31 rewrites in 2 s, against 3. A wake is of use only when the
-      persisted commit point is below the commit point.
-- [ ] **Each restart of a KV replica under writes is a full install** (test, more than 20
+      persisted commit point is below the commit point. At `4f3bd469c`: still open, and
+      worse. The same probe gives 59 rewrites in 2 s (test). The pressure wake in
+      `Node.kvCommitPersistLoop` still persists at the 10 ms minimum interval.
+- [x] **Each restart of a KV replica under writes is a full install** (test, more than 20
       of 20 restarts). The delta catchup needs the durable LSN at or below the commit point
       and the applied LSN (`catchup.go:1438`). After a restart the commit point is the one
       in `wal.ckpt`, which is up to one tick behind. The replica wipes its Pebble directory
       and copies the shard, and the shard has one replica in sync until the copy ends. A
-      rolling restart does this for every shard.
+      rolling restart does this for every shard. At `4f3bd469c`: fixed in `668309c81`. The
+      delta needs the applied LSN and the commit point at or below the durable LSN
+      (`catchup.go:1513`, `TestKVClusterRollingRestartUsesDeltaCatchup`). The test covers a
+      clean stop of a follower only. The rule also changed for run and idem shards.
 - [ ] **`Peek` has no bound in bytes, and no start** (test). Three items of 14 MiB make a
       response above the 40 MiB bulk frame. The primary builds the response two times and
       the transport then refuses it with `tcp.ErrFrameTooLarge`, which the client does not
       try again. A limit of zero reads the whole list into memory. The items after the first
       frame cannot be read until earlier items are removed. `Engine.ScanListItems` has the
-      lower bound, and `Table.Peek` and the message do not.
-- [ ] **All 32 client message IDs, 32 to 63, are in use.** KV took 9. The next client
+      lower bound, and `Table.Peek` and the message do not. At `4f3bd469c`: partly fixed in
+      `b823b7cc7`. `Table.PeekBounded` and `EncodeKVListPeekResp` cut at 32 MiB. The message
+      still has no start and no flag for a cut, and the two bounds disagree, so a large list
+      fails (test, see the review of `4f3bd469c`).
+- [x] **All 32 client message IDs, 32 to 63, are in use.** KV took 9. The next client
       message needs a new range in `HandleRPC` and in the two lane tests of
       `tcp/protocol.go`. The defer, inbox and finalization messages use one ID and an
-      operation byte.
+      operation byte. At `4f3bd469c`: fixed in `b823b7cc7` (read). IDs 128 to 191 are for
+      clients and `HandleRPC` uses `IsClientMessageID`. No message uses the range yet.
 - [ ] **`KVGet` and `KVListPeek` always use the bulk lane, which has 64 handler slots for
       the node** (test). 70 reads that wait for a commit on one shard made a `KVGet` on a
       second shard of the same node fail. A handler does not get the deadline of the
       client. `callNode` already sends an idempotent call again on the bulk lane after
-      `ErrFrameTooLarge`, so a `Get` can start on the small lane.
-- [ ] **A follower's overlay has no budget, and no code reads `KVShard.LastApplyError`**
+      `ErrFrameTooLarge`, so a `Get` can start on the small lane. At `4f3bd469c`: partly
+      fixed. The node has 256 bulk slots, each shard 32 bulk reads, and a client cancel
+      cancels the handler. `KVGet` still forces the bulk lane, and 300 stalled reads on one
+      shard still stop the lane for the node (test, see the review of `4f3bd469c`).
+- [x] **A follower's overlay has no budget, and no code reads `KVShard.LastApplyError`**
       (test). With the apply blocked on the follower: 1.8 MiB against a budget of 256 KiB
       after 400 writes, and the follower stays in sync. An engine that fails each apply is
       tried again at each tick, with no fence, no catchup flag and no field in the report.
       On a primary the same state is `ErrOverlayFull` for each write while it keeps the
-      lease.
+      lease. At `4f3bd469c`: fixed in `0e7530b18`. The follower overlay stays in its budget
+      (`TestKVShardFollowerOverlayBudgetBackpressure`), and the replica reads
+      `KVShard.UnhealthyError`. Both fixes bring new faults: the admission check is too low,
+      and one slow flush marks the shard unhealthy (see the review of `4f3bd469c`).
 - [ ] **The cache budget is checked against an estimate at start and not at mount** (test).
       A node with a budget for 7 replicas mounted 11. The estimate divides by all nodes and
       not by the nodes that take KV shards. After the loss of one node of three, the two
       that stay have 24 replicas each and need 1,216 MiB against the default 1,024. A node
       that joins with seeds only gets an estimate of every shard and refuses a good
-      config. `NodeConfig.KVMinBlockCacheBytes` has a default and a check and no reader.
+      config. `NodeConfig.KVMinBlockCacheBytes` has a default and a check and no reader. At
+      `4f3bd469c`: still open. The old probe again mounts 11 replicas (test), and
+      `clusterfx` and `cmd/statestore` did not change.
 - [ ] **`--kv-memtable-bytes` has no range check** (test). 1024 panics in `pebble.Open` at
-      the first mount. 4 GiB or more fails each mount.
-- [ ] **Two values of 16 MiB one after the other fail with the default overlay** (test). A
-      value of 16 MiB costs 32 MiB of the 64 MiB budget. Of four `KVSet` calls in a row the
-      first passed and three got `ErrOverlayFull`. The overlay is empty again 18 to 34 ms
-      later. The client does not try again, so the caller needs a loop.
+      the first mount. 4 GiB or more fails each mount. At `4f3bd469c`: still open (test).
+      Only a value below 0 is refused.
+- [x] **Two values of 16 MiB one after the other failed with the default overlay** (test). A
+      value of 16 MiB cost 32 MiB of the 64 MiB budget. Resolved: a value above 1 MiB costs
+      its exact size (`7b6fe80d3`, `TestLargeOverlayBuffersExactSizing`) and the cap is 8 MiB,
+      so seven values of the cap fit the budget. At `4f3bd469c`: the client tries again after
+      `ErrOverlayFull` (`TestKVClientRetriesOnErrOverlayFull`), and the overlay default of a
+      node is 128 MiB, not 64 (`node_kv.go:31`).
 - [ ] **The sweep reads 51 meta records each second for each shard**: 256 each 5 s, with no
       flag. One pass over 8 to 25 million keys in a shard takes 45 hours to 5.6 days. The
       cursor is in memory and starts again at the first key after a restart or a loss of
       the lease, so the last slots can stay not swept. One goroutine sweeps the shards in
       turn and waits for each commit, so one shard that waits for a follower delays all of
       them. This is enough when loops delete their keys. It is not enough for optional
-      loops item 6.
+      loops item 6. At `4f3bd469c`: partly fixed in `7b6fe80d3` (read). The cursor starts at
+      a seeded slot and wraps, and one shard has up to 32 commit waits at once. The rate, the
+      missing flag, and one goroutine with no timeout for each shard did not change.
 - [ ] **A node that restarts after a shard moved away does not reclaim WAL again** (test, in
       `wal` and not through a `Node`). `NodeWALCoordinator.ForgetShard` is in memory only.
       After the restart the shard is not registered and not forgotten, and it pins the
-      first segment. This is older than the KV work. A KV cluster grows by shard moves.
+      first segment. This is older than the KV work. A KV cluster grows by shard moves. At
+      `4f3bd469c`: partly fixed in `a31f3fadb`. `ForgetShard` is in `wal.ckpt` version 3
+      (`TestKVClusterForgetShardReclaimsWALAfterRestart`). A shard removed while the node was
+      down, or an unmount that stopped at an error return in `node.go:1305-1325`, still pins
+      its segments (test). No pass at start forgets a shard the table no longer gives the node.
 - [ ] **`TruncateWAL` and `TruncateUnappliedSuffix` do not keep `Stage` out** (test). They
       take `stageMu` for reading, as `Stage` does, and do not check the fence. On a primary
       that is not fenced an acknowledged write is lost in less than 0.5 s. `replica.go`
       fences before each truncate, so no production path reaches it. `AppendShardReset`
       increments `stageGen` before the WAL change, and four error paths return after the WAL
       changed with no increment. Each of those leaves the shard fenced or marked for
-      catchup.
-- [ ] The persist loop and the sweep loop drop their errors, with no log and no metric.
-- [ ] A value above about 40 MiB returns `tcp.ErrFrameTooLarge` and not
+      catchup. At `4f3bd469c`: still open (test, two reviewers: 4 acknowledged sets lost in
+      under 1 s, and 3 of 1,203 on a second probe). No production path reaches it, as before.
+- [ ] The persist loop and the sweep loop drop their errors, with no log and no metric. At
+      `4f3bd469c`: partly fixed (read). The persist loop logs. `Node.kvSweepLoop` still drops
+      each error (`node_kv.go:535-541`). Neither has a metric.
+- [x] A value above about 40 MiB returns `tcp.ErrFrameTooLarge` and not
       `kvstore.ErrTooLarge`, and a value of 16 to 40 MiB is sent in full before the node
-      refuses it. Check the length in `KVSet` and `KVListPush` before the encode.
+      refuses it. Check the length in `KVSet` and `KVListPush` before the encode. At
+      `4f3bd469c`: fixed in `b823b7cc7` (`TestKVClientLocalValueSizeCheck`).
 - [ ] `KVListRemove` has no limit on the number of IDs. `Table.Remove` reads the engine one
-      time for each ID with the stripe locked, before it can refuse the size.
-- [ ] `ResetFromSnapshot` refuses an engine marker above the snapshot LSN and accepts one
-      below it. An empty batch then raises the marker, so a short snapshot is not found.
+      time for each ID with the stripe locked, before it can refuse the size. At
+      `4f3bd469c`: still open (test). 2,000,000 IDs took 1.5 s and 222 MiB, and the refusal
+      is `ErrTooLarge`, "value too large".
+- [x] `ResetFromSnapshot` refuses an engine marker above the snapshot LSN and accepts one
+      below it. An empty batch then raises the marker, so a short snapshot is not found. At
+      `4f3bd469c`: fixed. A marker that is not equal to the snapshot LSN is an error
+      (`TestKVShardResetFromSnapshotRequiresExactAppliedLSN`).
 - [ ] A shard FS factory that returns nil for the KV kind gets a memory engine with no file
       store over a WAL on disk. A restart loses each record below the WAL checkpoint and
       does not set the catchup flag (test). `clusterfx` cannot make this config.
-      `makeKVSimShardFSFactory` in `kv_cluster_test.go` is this config.
+      `makeKVSimShardFSFactory` in `kv_cluster_test.go` is this config. At `4f3bd469c`:
+      partly fixed. The restart now sets the catchup flag (test). The config is still
+      possible (`node_kv.go:153-158`), and that node still loses the records.
 - [ ] A write that the caller gave up, by its deadline or a broken stream, can still commit.
       The handler gets the context of the stream. A `KVSet` with `Expected` then returns
       `ErrConflict` to a second try for its own write, and `KVSet` returns no `Meta` on
-      these paths.
+      these paths. At `4f3bd469c`: still open (read). A cancel now frees the handler slot.
+      The write is still in the WAL and can commit, and a second try cannot know its own
+      write.
 - [ ] `KVSet` and `KVListPush` copy the value one more time than the working rule permits,
       in the decoder. `KVGet` copies it two times, and does not encode from the pinned
-      slice.
+      slice. At `4f3bd469c`: still open (read).
 - [ ] `node.go` imports Pebble and `NodeConfig` has `*pebble.Cache` and `vfs.FS` fields, so
       the line in [Layers](#layers) that nothing above the engine interface knows the
-      engine is not true for `Node`.
+      engine is not true for `Node`. At `4f3bd469c`: still open (read).
 - [ ] The comments in `node_kv.go`, `kv_client.go`, `kv_messages.go` and
       `kv_cluster_test.go` do not follow the comment rules. `gofmt -l` lists
-      `messages.go`, `node.go`, `kv_cluster_test.go` and `kv_prereq_test.go`.
+      `messages.go`, `node.go`, `kv_cluster_test.go` and `kv_prereq_test.go`. At
+      `4f3bd469c`: still open. `gofmt -l` also lists `kv_catchup_bounds_test.go` and
+      `kvbench/cluster_baseline_test.go`, and the new comments of the fix commits start with
+      capitals.
 - [x] A key with a byte that `ValidPart` refuses passed `validKey` and the message decoder,
-      and the follower refused the record, so the shard stopped. Fixed in `81b944579`.
+      and the follower refused the record, so the shard stopped. Fixed in `81b944579`. At
+      `4f3bd469c`: still fixed (test).
 
 Open, in tests. 80 single mutations of the code in the three commits: the tests found 29,
 and 51 passed all of them. The client and wire error tests found 11 of 11.
@@ -904,29 +959,41 @@ and 51 passed all of them. The client and wire error tests found 11 of 11.
       one. Without the call at `kv_shard_lifecycle_test.go:729` the test passes on the code
       and fails 3 of 4 seeds with the guards off. The install steps need a change to the
       model of the test first. Its `clientErr` tests `ErrFenced` before
-      `ErrMutationOutcomeUnknown`, so each run logs `outcome unknown 0`.
+      `ErrMutationOutcomeUnknown`, so each run logs `outcome unknown 0`. At `4f3bd469c`:
+      still open (test). With every guard off it passes with `-race`. It now has a sweeper
+      and runs its install step on Pebble.
 - [ ] `TestKVShardOldTableCannotStageAfterResetFromSnapshot` passes with the table check in
       `Stage` off. It checks the durable LSN, and the record is staged and not synced. Add
-      a check that the staged LSN is 0.
+      a check that the staged LSN is 0. At `4f3bd469c`: still open (test).
 - [ ] Of 18 single mutations of the guard, 16 pass. No test finds the loss of the term
       compare, of one table check, or of one `stageGen` increment. No test has a writer in
-      the commit wait across a truncate, or the `Finish` path with a replication hook.
+      the commit wait across a truncate, or the `Finish` path with a replication hook. At
+      `4f3bd469c`: not run again. No new test covers the term compare or one `stageGen`
+      increment (read).
 - [ ] No test sends a request to a `Node` that a correct `Client` does not send. These pass
       all tests: no route check, no primary check for writes, no primary check at all for
       `KVListPeek` and `KVListStat`, no second check after a read, and a shard of another
-      kind taken as a KV shard.
+      kind taken as a KV shard. At `4f3bd469c`: still open. No test calls
+      `handleKVClientRPC` or `validateKVShardAccess`, and with the route check removed all
+      cluster tests and the gates pass (test).
 - [ ] Mount options with no test: `StartFenced`, `DeferEngineApply`, the overlay pressure
       callback, the shared cache and its release at close, the memtable size. The sweep
       passes with no cursor and with a batch of 1. `mountedStore` passes with no KV case,
-      which leaves Pebble open at unmount.
+      which leaves Pebble open at unmount. At `4f3bd469c`: not run again. The cluster sweep
+      test still uses the memory engine (read).
 - [ ] The codec tests are round trips only. A swap of two fields in the encoder and the
-      decoder passes. The test of the key length bound does not reach the bound.
+      decoder passes. The test of the key length bound does not reach the bound. At
+      `4f3bd469c`: still open (read). The two new codec tests cover the ID range and the
+      peek size, and no test checks fixed bytes.
 - [ ] `TestKVShardAppendTermBarrierNoDeadlockWithConcurrentWrites` now ignores `ErrFenced`
-      on each write and passes when every write fails.
+      on each write and passes when every write fails. At `4f3bd469c`: still open (read).
 - [ ] Not tested on a mounted node: a restart with KV shards, a truncate and a return to
       the shard, a second mount of the same shard ID, `ReclaimSharedWAL` on a KV shard, a
       stalled apply seen by a client, the sweep on Pebble, a halted WAL. The reviewers'
-      probes for the first five passed and are not in the tree.
+      probes for the first five passed and are not in the tree. At `4f3bd469c`: partly
+      fixed. A restart with KV shards and `ReclaimSharedWAL` after a forgotten shard have
+      tests (`TestKVClusterRollingRestartUsesDeltaCatchup`,
+      `TestKVClusterForgetShardReclaimsWALAfterRestart`). The other five do not.
 
 Work in the three commits that this plan put later or left for a decision (resolved 2026-12-04):
 
@@ -946,6 +1013,143 @@ Work in the three commits that this plan put later or left for a decision (resol
   `kvstore.ErrOverlayFull`.
 - The item record in Pebble has the item ID in the key and only the value in the value
   (avoiding an extra value copy in `kvpebble.Engine.Apply`).
+
+#### Review of `4f3bd469c` (2026-12-04)
+
+Eight reviewers read the nine commits `81b944579` to `4f3bd469c`. Six did not read this plan
+and each took one part: the WAL, `KVShard`, the `kvstore` table, replication with catchup and
+TCP, the node with its handlers and client, and the `kvstatestore` adapter. One checked each
+item of the review of `73469b7d8`, and one ran mutations. All eight stopped early at a usage
+limit. The most partial is the mutation run: 73 of 225 prepared mutants have a verdict, and 1
+of the 54 survivors of the last round ran again. "test" is a test or probe that failed in a
+private copy of the tree, and "read" is a trace through the code. Each finding in bold below
+was also read in the code at `4f3bd469c` when the reports were merged.
+`52904e1b5` is not reviewed. The reports are in `~/.claude/jobs/4e0a7421/tmp/reports/`.
+
+What held:
+
+- The WAL opened correctly after a crash at each of 368 file calls, in three power-loss
+  modes, with resets, forgets, segment rolls and reclaim on one goroutine. A WAL written by
+  `73469b7d8` opens with the new code.
+- The overlay byte count is exact on each path, and the coalesced apply gives the same
+  engine as an apply of one record at a time: 1,500 seeds of 1,500 steps. `PeekBounded` and
+  the pipelined `Sweep` passed concurrent probes with `-race`.
+- The replicator lost no wakeup in 3 runs of 20,000 records sent out of order, with
+  cancelled callers and link errors. A cancel cannot reach another request.
+- Each KV handler and the sweep go through `WithTable`. Each error path after a snapshot pin
+  releases the pin.
+- The `kv` conformance suite passes on the adapter on 3 nodes, with Pebble and with the
+  memory engine. Keys, versions and expiry map correctly. Loops cannot reach any adapter
+  finding at its present limits. No production code calls `kvstatestore.New` yet.
+- Each of the four mutations of `TestGateKVEngineBoundaryMutations` fails its gate, and
+  everystate refuses each mutated trace.
+
+Open, in code. The most severe is first:
+
+- [ ] **A commit point from before a shard reset comes back at the next open** (test). In
+      `WAL.AppendShardReset`, between `WaitDurable` of the reset record and the increment of
+      `shardResetGen`, a flush of another shard in `leadFlushLocked` writes the old commit
+      point of the shard after the reset record. Recovery clamps at the reset and then takes
+      the later value. After a clean close and open, `CommittedLSN` was 18 on a shard whose
+      log ends at 5, in 147 of 300 runs. `AppendShardTruncate` then refuses a truncate below
+      18, and the engine takes records of the new history up to 18 as committed. All kinds.
+- [ ] **One slow flush takes a KV shard out of service** (test, three reviewers).
+      `KVShard.ReclaimWALContext` and `FlushPendingReplicatedContext` record a deadline as
+      `flushErr`. `UnhealthyError` then closes the primary, the follower refuses each batch,
+      and `runCatchup` forces a full install. The node gives each shard 5 s, including the
+      wait for `reclaimMu`. On 2 nodes with Pebble, writes failed for about 25 s on a healthy
+      disk. Only an unfenced reclaim clears it, so a candidate whose promotion drain passed
+      10 s stays fenced and unhealthy until a restart, also when it is the sole replica in sync.
+- [ ] **The follower overlay check is too low, so a batch goes to the WAL and then fails**
+      (test, three reviewers). `Table.CanAdmitOverlay` counts one record and one buffer for
+      the batch. `addReplicated` charges 512 bytes for each mutation and one buffer for each
+      value: 2 to 10 times more for small records. The follower then marks itself diverged,
+      and the next catchup wipes and copies the shard. Overlay pressure on a follower costs a
+      full install, not backpressure. A batch with a reset or truncate skips the check.
+- [ ] **`KVListPeek` cannot read a list above 32 MiB** (test, four reviewers).
+      `Table.PeekBounded` cuts at 32 MiB of values. `EncodeKVListPeekResp` counts 16 bytes
+      and the ID of each item against the same 32 MiB and replaces the whole response with
+      `ErrTooLarge`. 4 items of 8 MiB, or small items whose values pass 32 MiB, fail at each
+      limit above the cut. A cut that works has no flag, and the message has no start.
+      700,000 items of 1 byte allocate 201 MiB before the refusal.
+- [ ] **The bulk lane of a node still stops for every shard** (test, three reviewers).
+      `acquireKVBulkReadSem` waits for one of 32 shard slots while it uses one of 256
+      transport slots. At 256, `serverStream.readLoop` waits and does not read the cancel
+      frames, so a cancel frees nothing. 300 reads on one stalled shard made `KVGet` on a
+      second shard and a run call of 300 KiB time out, also after every caller cancelled.
+- [ ] **A Pebble background error is never cleared on an idle engine** (test).
+      `kvpebble.Engine.FlushContext` returns before the clear when nothing was applied. A
+      follower with the error refuses each batch, so nothing is applied. One passing
+      compaction error costs a failover and a full install.
+- [ ] **A rollback to `73469b7d8` loses acknowledged records** (test). `batchFlagHasCommits`
+      came with `batchVersion` still 1. The old code takes a new batch at the tail as torn and
+      drops it, and refuses a sealed segment with commits and a `wal.ckpt` of version 3. The
+      TCP cancel frame has no version either. The goal line "no change to the WAL format" is
+      not true.
+- [ ] **The catchup replay batch has no byte bound** (test, on `KVShard`). `runCatchup`
+      sends 256 records as one batch, and the follower refuses a batch above its 128 MiB
+      overlay. 256 records of 600 KiB: none applied, and the catchup has no retry (read).
+- [ ] **`WAL.Reclaim` can rewrite `wal.ckpt` with no end** (test, 1 in about 3,600 runs with
+      `-race`). The window of the first item leaves the persisted commit point above the
+      commit point in memory. Reclaim then made 180,028 fsyncs in 2 s with `reclaimMu` locked.
+- [ ] **A failed first open with an empty WAL wipes the engine** (test).
+      `KVShard.canRetryEmptyOpen` cannot tell a first open from a lost WAL. With one passing
+      `Open` error, an engine with an acknowledged key is wiped and the shard is healthy and
+      empty. Without the error it goes to quarantine and catchup. `refuseMissingPrefix`
+      also wipes and does not quarantine (read).
+- [ ] **A call with no deadline cancels its handler after 30 s** (test, on the transport). The
+      client `ReadTimeout` now sends a cancel. `Client.MoveShard` stops at RF+1 after 30 s,
+      and the primary's `FlushForSnapshot` of a catchup is cancelled (read).
+- [ ] **One key with many overlay records costs quadratic time with its stripe locked**
+      (test). `Table.unlinkRun` and `findListItemLocked` walk the chain of the key: 8,000
+      pushes and one commit take 1.3 s, 4 times more for each doubling. The code is older.
+      The bounded follower overlay lets about 143,000 such pushes wait.
+- [ ] Lower (test unless marked): `ForgetShard` and `RegisterShard` at the same time leave a
+      shard registered and forgotten in `wal.ckpt` (2 in 20,000 runs). The scan of
+      `w.committed` costs 905 µs for each flush at 65,536 shards, against 23 µs before. A
+      rejected follower batch drops its commit point (read). The apply batch has no record bound (read). `validKey`
+      accepts padding bytes. The memory engine scans in an order that Pebble does not.
+      `seedTailFromWAL` has no byte bound (read). A value above the overlay budget gets
+      `ErrOverlayFull` for ever. A write across `AppendTermBarrier` returns "outcome unknown"
+      and commits.
+- [ ] The plan is out of date in these places, by the code: the Stage 2 item on an `Open`
+      error is done (`TestKVShardFirstOpenCrashRetryOnEmptyShard`). The 150 ms tick no longer
+      persists, and commit points now go in WAL batches. The gates check the last
+      acknowledged state with one writer for each key, not linearizability, and accept exit
+      12 or 20. Values above 1 MiB get a new buffer, not a pooled one. Not in the plan: 256
+      bulk slots, 32 bulk reads for each shard, a peek cap of 32 MiB, a replication batch of
+      1,024 records, a tail of 128 MiB, a reclaim flush timeout of 5 s.
+
+Open, in tests. 73 mutants ran: 47 found, 3 found only by a test that also fails under load,
+22 passed all tests. The one old survivor that ran again still passes.
+
+- [ ] Three of the four checks for a missing WAL prefix in `KVShard.openAndRecover`
+      (`kv_shard.go:455`, `458`, `497`) can be removed with no failure.
+      `TestKVShardBoundedStartupWALReplay` persists the commit point before close, so the
+      persist before the first drain is not tested.
+- [ ] In `wal`, no test reaches the reset generation check after a flush, a watermark after
+      the reset record, or `loadCheckpoint` with records after a forget. Removing each check
+      passes. `TestCommitWatermarkPiggyback_ResetAndTruncateNotOverwrittenByInFlightBatch` has
+      no truncate case.
+- [ ] Removing each of these passes: `AckSubscriberRecords` in the live catchup stream, the
+      Pebble pin checks in `ReadSnapshotChunkForPin` and `removePinLocked`, the checks of a
+      cancel frame, and `Expected` on the adapter's `Delete`.
+- [ ] Three of the four mutations in `TestGateKVEngineBoundaryMutations` are in a test
+      wrapper and do not test a production guard. The clamp in `applyPersistedWithGen` never
+      binds. With no everystate binary the gate passes with no skip and no log, and nothing in
+      `.github/` installs it (read).
+- [ ] Tests that check less than their name: `TestKVClusterStalledShardBulkIsolation` uses
+      70 reads against 256 slots. `TestKVClusterSequential16MiBWritesSucceed` writes 8 MiB
+      and cannot see `ErrOverlayFull`, which the client retries.
+      `TestKVClusterListPeekBoundedBelow40MiB` asserts the silent cut. The replica tests of
+      the unhealthy state use a mock store.
+- [ ] `TestGateKVChaosFailoverCatchupLinearizability/seed_101` failed one time each for two
+      reviewers under load ("list LastSeq regressed: got 11 < maxObserved 13"), and 15 runs
+      on the code passed. The cause is not known. The check compares a peek of 32 items with
+      a value that `Stat.LastSeq` also feeds, so a removed newest item fails it.
+- [ ] Not done in this round: 152 mutants, 53 old survivors, `make statestore-lockrank`, a
+      `-count=3` run, global LSN mode in `wal`, `KVPipeline.tla`, fuzzing of the KV decoders,
+      and a crash test of the new directory syncs.
 
 ### Cleanup: its own commit, not part of Stage 2
 
@@ -1169,11 +1373,10 @@ At `64 MiB` memtables, even `16` warmed shards/node reserve `2 GiB` (starving a 
 `CacheSize >= replicas * 2 * memTable + minBlockCache` (at least `256 MiB`
 for index+Bloom filters). Choosing `MemTableBytes` trades reservation against large-batch
 flushables (`largeBatchThreshold ≈ MemTableBytes / 2`):
-- **`20 MiB`** (chosen default, `40 MiB`/warmed shard): keeps `8 MiB` loop state inside the
-  memtable; a `16 MiB` value becomes a large-batch flushable.
-- **`36 MiB`** (optional for heavy 16 MiB write workloads, `72 MiB`/warmed shard): keeps a full
-  `16 MiB` `MaxValueSize` inside the memtable (`16` shards/node reserves `1.15 GiB`, so
-  `Cache >= 2 GiB`).
+- **`20 MiB`** (decided 2026-12-04, `40 MiB`/warmed shard): keeps a value of the `8 MiB` cap
+  inside the memtable.
+- **`36 MiB`** (`72 MiB`/warmed shard) was the size for a `16 MiB` cap. The cap is `8 MiB` now,
+  so no workload needs it.
 
 ### 6. List layout: one record for each item
 

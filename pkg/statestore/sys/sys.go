@@ -144,11 +144,92 @@ type OSFileStore struct {
 
 // NewOSFileStore creates dir if needed and returns an OSFileStore rooted there.
 func NewOSFileStore(dir string) (*OSFileStore, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := MkdirAllSynced(osDirs, dir); err != nil {
 		return nil, err
 	}
 	return &OSFileStore{dir: dir}, nil
 }
+
+// DirStore is the directory part of a filesystem that MkdirAllSynced uses.
+type DirStore interface {
+	Exists(dir string) (bool, error)
+	MkdirAll(dir string) error
+	SyncDir(dir string) error
+	ParentDir(dir string) string
+}
+
+// MkdirAllSynced creates dir and each missing parent.  it then syncs dir and
+// each parent up to the first one that existed before, and it syncs dir and
+// its parent also when dir exists.  without these syncs a power loss can delete
+// a new directory and every file in it, also a file that was synced.
+func MkdirAllSynced(fs DirStore, dir string) error {
+	missing := 0
+	for d := dir; ; {
+		ok, err := fs.Exists(d)
+		if err != nil {
+			return err
+		}
+		if ok {
+			break
+		}
+		missing++
+		parent := fs.ParentDir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	if err := fs.MkdirAll(dir); err != nil {
+		return err
+	}
+	if err := fs.SyncDir(dir); err != nil {
+		return err
+	}
+	for d, i := dir, 0; i < max(missing, 1); i++ {
+		parent := fs.ParentDir(d)
+		if parent == d {
+			break
+		}
+		if err := fs.SyncDir(parent); err != nil {
+			return err
+		}
+		d = parent
+	}
+	return nil
+}
+
+// OSDirs is the DirStore of the OS filesystem.
+var OSDirs DirStore = osDirStore{}
+
+// osDirs is the DirStore that NewOSFileStore uses.  tests replace it to record
+// the directory syncs.
+var osDirs = OSDirs
+
+type osDirStore struct{}
+
+func (osDirStore) Exists(dir string) (bool, error) {
+	_, err := os.Stat(dir)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (osDirStore) MkdirAll(dir string) error { return os.MkdirAll(dir, 0o755) }
+
+func (osDirStore) SyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+func (osDirStore) ParentDir(dir string) string { return filepath.Dir(dir) }
 
 func (s *OSFileStore) Open(name string) (File, error) {
 	f, err := os.OpenFile(filepath.Join(s.dir, name), os.O_CREATE|os.O_RDWR, 0o644)

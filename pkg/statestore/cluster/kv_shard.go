@@ -2401,8 +2401,7 @@ func (s *KVShard) ensureWALRegistered() {
 // once when needsCatchup is latched. Because local engine state is already
 // invalid and must be wiped and replaced by a full snapshot before serving or
 // promoting, keeping older sealed WAL segments pinned would starve healthy
-// shards sharing the same node WAL. It refuses to call ForgetShard unless a
-// durable install.inprogress marker is verified on disk (writing one if absent).
+// shards sharing the same node WAL.
 func (s *KVShard) releaseWALForNeedsCatchup() {
 	if s.walCoord == nil || s.walForgotten.Load() {
 		return
@@ -2414,27 +2413,19 @@ func (s *KVShard) releaseWALForNeedsCatchup() {
 	s.releaseWALForNeedsCatchupLocked()
 }
 
-// releaseWALForNeedsCatchupLocked verifies that install.inprogress is durably
-// present on disk (writing it first if absent) before releasing this shard's
-// shared WAL retention floor via ForgetShard. Caller must hold reclaimMu and
-// applyMu.
+// releaseWALForNeedsCatchupLocked calls ForgetShard only after
+// WriteInstallMarker returns nil in this call.  a power loss can delete a
+// marker file that is not synced, and the shard then reopens without
+// NeedsCatchup and without the released WAL records.  the caller must lock
+// reclaimMu and applyMu.
 func (s *KVShard) releaseWALForNeedsCatchupLocked() {
 	if s.walCoord == nil || s.closed.Load() || !s.needsCatchup.Load() || s.walForgotten.Load() {
 		return
 	}
-	hasMarker, err := s.backend.HasInstallMarker()
-	if err != nil || !hasMarker {
-		if wErr := s.backend.WriteInstallMarker(); wErr != nil {
-			slog.Warn("cluster: keeping shared WAL pinned for kv shard because install marker could not be persisted",
-				"shard_id", s.shardID, "check_err", err, "write_err", wErr)
-			return
-		}
-		hasMarker, err = s.backend.HasInstallMarker()
-		if err != nil || !hasMarker {
-			slog.Warn("cluster: keeping shared WAL pinned for kv shard because install marker is missing after write",
-				"shard_id", s.shardID, "check_err", err)
-			return
-		}
+	if err := s.backend.WriteInstallMarker(); err != nil {
+		slog.Warn("cluster: keeping shared WAL pinned for kv shard because install marker could not be persisted",
+			"shard_id", s.shardID, "write_err", err)
+		return
 	}
 	if s.walForgotten.CompareAndSwap(false, true) {
 		s.walCoord.ForgetShard(s.shardID)

@@ -343,6 +343,9 @@ func (c Config) Validate() error {
 	if c.BootstrapExpect < 0 {
 		return fmt.Errorf("clusterfx: BootstrapExpect must be >= 0, got %d", c.BootstrapExpect)
 	}
+	if c.RaftAddr != "" && !c.NoBootstrap && c.BootstrapExpect > 1 && len(c.Peers) == 0 && len(c.Join) == 0 {
+		return fmt.Errorf("clusterfx: BootstrapExpect (%d) > 1 requires Peers or Join (or NoBootstrap) to avoid split-brain single-node bootstrap", c.BootstrapExpect)
+	}
 	if !c.NoBootstrap && len(c.Join) == 0 && len(c.Seeds) == 0 && c.effectiveBootstrapExpect() > 0 && !c.hasBootstrapShards() {
 		return fmt.Errorf("clusterfx: bootstrap node requires at least one shard (set ShardCount, IdemShardCount, KVShardCount, or QueueShardCount, or set NoBootstrap/Join/Seeds to join an existing cluster): %w", statestore.ErrInvalidArg)
 	}
@@ -352,9 +355,6 @@ func (c Config) Validate() error {
 		if expect < rf {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
 		}
-	}
-	if c.RaftAddr != "" && !c.NoBootstrap && c.BootstrapExpect > 1 && len(c.Peers) == 0 && len(c.Join) == 0 {
-		return fmt.Errorf("clusterfx: BootstrapExpect (%d) > 1 requires Peers or Join (or NoBootstrap) to avoid split-brain single-node bootstrap", c.BootstrapExpect)
 	}
 	if c.ShardKinds.Accepts(cluster.ShardKindRun) {
 		effectiveBudget := c.RunIndexBudgetBytes

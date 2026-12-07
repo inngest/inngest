@@ -1,8 +1,11 @@
 package raftcoord
 
 import (
+	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/hashicorp/raft"
 )
@@ -13,13 +16,45 @@ type progressTracker struct {
 	mu      sync.Mutex
 	matched map[raft.ServerID]uint64
 	changed chan struct{}
+	// contact is the monotonic time of the last reply from each peer to an
+	// AppendEntries or InstallSnapshot call of this leader.  New sets nowMono.
+	// while nowMono is nil, no contact is recorded.
+	contact map[raft.ServerID]time.Duration
+	nowMono func() time.Duration
 }
 
 func newProgressTracker() *progressTracker {
 	return &progressTracker{
 		matched: make(map[raft.ServerID]uint64),
 		changed: make(chan struct{}),
+		contact: make(map[raft.ServerID]time.Duration),
 	}
+}
+
+func (t *progressTracker) recordContact(id raft.ServerID) {
+	if t.nowMono == nil {
+		return
+	}
+	now := t.nowMono()
+	t.mu.Lock()
+	t.contact[id] = now
+	t.mu.Unlock()
+}
+
+// inContact reports whether the peer replied to this leader in the last
+// within of monotonic time.  the voter replacement loop does not replace a
+// voter that is in contact, even when its heartbeat reports stop.
+func (t *progressTracker) inContact(id raft.ServerID, nowMono, within time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	at, ok := t.contact[id]
+	t.mu.Unlock()
+	if !ok {
+		return false
+	}
+	return nowMono < at || nowMono-at <= within
 }
 
 func (t *progressTracker) resetPeer(id raft.ServerID) {
@@ -31,6 +66,7 @@ func (t *progressTracker) resetPeer(id raft.ServerID) {
 func (t *progressTracker) clearMatched() {
 	t.mu.Lock()
 	clear(t.matched)
+	clear(t.contact)
 	t.broadcastLocked()
 	t.mu.Unlock()
 }
@@ -50,6 +86,11 @@ func (t *progressTracker) prunePeers(keep map[raft.ServerID]struct{}) {
 	for id := range t.matched {
 		if _, ok := keep[id]; !ok {
 			delete(t.matched, id)
+		}
+	}
+	for id := range t.contact {
+		if _, ok := keep[id]; !ok {
+			delete(t.contact, id)
 		}
 	}
 	t.mu.Unlock()
@@ -93,11 +134,99 @@ func (t *progressTracker) matchAndWaitCh(id raft.ServerID) (uint64, <-chan struc
 	return m, ch
 }
 
+var (
+	errRPCNotJoined = errors.New("raftcoord: refused, this process has not joined a Raft cluster")
+	errVoteNotVoter = errors.New("raftcoord: vote refused, this server is not a voter in its own configuration")
+)
+
+// rpcGate refuses inbound Raft RPCs that this process must not answer.
+// hashicorp/raft does not check the target server ID, so a process on the
+// Raft address of a dead server gets the RPCs sent to that server.  without
+// the gate, a candidate without a committed entry can win with its vote.
+type rpcGate struct {
+	// joined is true once this process has a Raft store with state, has
+	// bootstrapped, or a leader has accepted its join request.
+	joined atomic.Bool
+	// isVoter reports whether this server is a voter in its own latest
+	// configuration.  it is nil until the Raft instance exists.
+	isVoter atomic.Pointer[func() bool]
+
+	once sync.Once
+	out  chan raft.RPC
+	stop chan struct{}
+}
+
+// refusal returns the error for an RPC that this process must refuse, or nil.
+// AppendEntries and InstallSnapshot need only the join.  RequestVote,
+// RequestPreVote and TimeoutNow also need this server to be a voter.
+func (g *rpcGate) refusal(cmd any) error {
+	switch cmd.(type) {
+	case *raft.RequestVoteRequest, *raft.RequestPreVoteRequest, *raft.TimeoutNowRequest:
+		if !g.joined.Load() {
+			return errRPCNotJoined
+		}
+		fn := g.isVoter.Load()
+		if fn == nil || !(*fn)() {
+			return errVoteNotVoter
+		}
+	case *raft.AppendEntriesRequest, *raft.InstallSnapshotRequest:
+		if !g.joined.Load() {
+			return errRPCNotJoined
+		}
+	}
+	return nil
+}
+
+// refuse answers rpc with err and an empty response of the right type, and
+// reads the snapshot data of an InstallSnapshot first.  the term of neither
+// side changes, and the sender retries later.  the in-memory pipeline of
+// hashicorp/raft reads the response also when the call fails.
+func refuse(rpc raft.RPC, err error) {
+	if rpc.Reader != nil {
+		_, _ = io.Copy(io.Discard, rpc.Reader)
+	}
+	var resp any
+	switch rpc.Command.(type) {
+	case *raft.AppendEntriesRequest:
+		resp = &raft.AppendEntriesResponse{}
+	case *raft.InstallSnapshotRequest:
+		resp = &raft.InstallSnapshotResponse{}
+	case *raft.RequestVoteRequest:
+		resp = &raft.RequestVoteResponse{}
+	case *raft.RequestPreVoteRequest:
+		resp = &raft.RequestPreVoteResponse{}
+	case *raft.TimeoutNowRequest:
+		resp = &raft.TimeoutNowResponse{}
+	}
+	rpc.Respond(resp, err)
+}
+
+func (g *rpcGate) forward(in <-chan raft.RPC) {
+	for {
+		select {
+		case <-g.stop:
+			return
+		case rpc := <-in:
+			if err := g.refusal(rpc.Command); err != nil {
+				refuse(rpc, err)
+				continue
+			}
+			select {
+			case g.out <- rpc:
+			case <-g.stop:
+				refuse(rpc, raft.ErrRaftShutdown)
+				return
+			}
+		}
+	}
+}
+
 // progressTransport wraps a raft.Transport to observe successful outbound
 // AppendEntries and InstallSnapshot acknowledgements per peer.
 type progressTransport struct {
 	base    raft.Transport
 	tracker *progressTracker
+	gate    *rpcGate
 }
 
 type progressPreVoteTransport struct {
@@ -105,9 +234,9 @@ type progressPreVoteTransport struct {
 	preVote raft.WithPreVote
 }
 
-func wrapProgressTransport(base raft.Transport) (*progressTracker, raft.Transport) {
+func wrapProgressTransport(base raft.Transport, gate *rpcGate) (*progressTracker, raft.Transport) {
 	tr := newProgressTracker()
-	pt := &progressTransport{base: base, tracker: tr}
+	pt := &progressTransport{base: base, tracker: tr, gate: gate}
 	if pv, ok := base.(raft.WithPreVote); ok {
 		return tr, &progressPreVoteTransport{progressTransport: pt, preVote: pv}
 	}
@@ -115,7 +244,12 @@ func wrapProgressTransport(base raft.Transport) (*progressTracker, raft.Transpor
 }
 
 func (p *progressTransport) Consumer() <-chan raft.RPC {
-	return p.base.Consumer()
+	g := p.gate
+	g.once.Do(func() {
+		g.out = make(chan raft.RPC)
+		go g.forward(p.base.Consumer())
+	})
+	return g.out
 }
 
 func (p *progressTransport) LocalAddr() raft.ServerAddress {
@@ -132,6 +266,9 @@ func (p *progressTransport) AppendEntriesPipeline(id raft.ServerID, target raft.
 
 func (p *progressTransport) AppendEntries(id raft.ServerID, target raft.ServerAddress, args *raft.AppendEntriesRequest, resp *raft.AppendEntriesResponse) error {
 	err := p.base.AppendEntries(id, target, args, resp)
+	if err == nil {
+		p.tracker.recordContact(id)
+	}
 	if err == nil && resp != nil && resp.Success {
 		p.tracker.recordAppend(id, args)
 	}
@@ -144,6 +281,9 @@ func (p *progressTransport) RequestVote(id raft.ServerID, target raft.ServerAddr
 
 func (p *progressTransport) InstallSnapshot(id raft.ServerID, target raft.ServerAddress, args *raft.InstallSnapshotRequest, resp *raft.InstallSnapshotResponse, data io.Reader) error {
 	err := p.base.InstallSnapshot(id, target, args, resp, data)
+	if err == nil {
+		p.tracker.recordContact(id)
+	}
 	if err == nil && resp != nil && resp.Success && args != nil {
 		p.tracker.recordIndex(id, args.LastLogIndex)
 	}
@@ -159,7 +299,17 @@ func (p *progressTransport) DecodePeer(buf []byte) raft.ServerAddress {
 }
 
 func (p *progressTransport) SetHeartbeatHandler(cb func(rpc raft.RPC)) {
-	p.base.SetHeartbeatHandler(cb)
+	if cb == nil {
+		p.base.SetHeartbeatHandler(nil)
+		return
+	}
+	p.base.SetHeartbeatHandler(func(rpc raft.RPC) {
+		if err := p.gate.refusal(rpc.Command); err != nil {
+			refuse(rpc, err)
+			return
+		}
+		cb(rpc)
+	})
 }
 
 func (p *progressTransport) TimeoutNow(id raft.ServerID, target raft.ServerAddress, args *raft.TimeoutNowRequest, resp *raft.TimeoutNowResponse) error {
@@ -209,6 +359,7 @@ func (p *progressPipeline) forward() {
 				return
 			}
 			if f.Error() == nil {
+				p.tracker.recordContact(p.id)
 				if resp := f.Response(); resp != nil && resp.Success {
 					p.tracker.recordAppend(p.id, f.Request())
 				}

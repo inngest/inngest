@@ -75,8 +75,14 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EstimateInitialRunIndexBytes: %v", err)
 		}
-		if err := cluster.ValidateRunIndexBudget(perShard*2, 1024, 4, 2); err != nil {
-			t.Fatalf("ValidateRunIndexBudget exact fit failed: %v", err)
+		// minFit is the smallest budget that keeps the initial footprint of 2
+		// shards below the soft watermark.
+		minFit := perShard*2*1000/engine.DefaultRunIndexSoftWatermarkPermille + 1
+		if err := cluster.ValidateRunIndexBudget(minFit, 1024, 4, 2); err != nil {
+			t.Fatalf("ValidateRunIndexBudget below the soft watermark failed: %v", err)
+		}
+		if err := cluster.ValidateRunIndexBudget(minFit-1, 1024, 4, 2); !errors.Is(err, statestore.ErrInvalidArg) {
+			t.Fatalf("ValidateRunIndexBudget at the soft watermark err = %v, want ErrInvalidArg", err)
 		}
 		if err := cluster.ValidateRunIndexBudget(perShard*2-1, 1024, 4, 2); !errors.Is(err, statestore.ErrInvalidArg) {
 			t.Fatalf("ValidateRunIndexBudget under-budget err = %v, want ErrInvalidArg", err)
@@ -125,7 +131,7 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 			RunFlushAge:         30 * time.Second,
 			RunHighWaterMark:    0.7,
 			RunMaintInterval:    -1, // disable background ticks on SimClock
-			RunIndexBudgetBytes: perShard,
+			RunIndexBudgetBytes: perShard * 2,
 		})
 		if err != nil {
 			t.Fatalf("NewNode(n-sized): %v", err)

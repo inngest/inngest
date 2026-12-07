@@ -83,7 +83,18 @@ func ValidateRunIndexBudget(budgetBytes int64, maxRuns, numSprigs, replicasPerNo
 // RunIndex mmap footprint for replicasPerNode mounted Run shards (configured
 // with maxRuns, initialRuns, and numSprigs in growable budget mode) fits within
 // budgetBytes. A zero budgetBytes disables the check.
+//
+// it also rejects a footprint at or above the soft watermark of the budget.
+// such a node rejects every create that needs a new sprig page from startup,
+// so its run index never grows.
 func ValidateRunIndexBudgetWithInitial(budgetBytes int64, maxRuns, initialRuns, numSprigs, replicasPerNode int) error {
+	return validateRunIndexBudget(budgetBytes, maxRuns, initialRuns, numSprigs, replicasPerNode, engine.DefaultRunIndexSoftWatermarkPermille)
+}
+
+// validateRunIndexBudget rejects an initial run index footprint above
+// budgetBytes, or at or above limitPermille of budgetBytes when limitPermille
+// is below 1000.
+func validateRunIndexBudget(budgetBytes int64, maxRuns, initialRuns, numSprigs, replicasPerNode int, limitPermille int64) error {
 	if budgetBytes < 0 || maxRuns < 0 || initialRuns < 0 || numSprigs < 0 || replicasPerNode < 0 {
 		return fmt.Errorf("cluster: run index budget arguments must be non-negative: %w", statestore.ErrInvalidArg)
 	}
@@ -102,6 +113,13 @@ func ValidateRunIndexBudgetWithInitial(budgetBytes int64, maxRuns, initialRuns, 
 	if required > budgetBytes {
 		return fmt.Errorf("cluster: run index budget %d bytes < required %d bytes (%d replicas * %d bytes): %w",
 			budgetBytes, required, replicasPerNode, perReplica, statestore.ErrInvalidArg)
+	}
+	// limitBytes is ceil(budgetBytes * limitPermille / 1000) without overflow.
+	limitBytes := budgetBytes/1000*limitPermille + (budgetBytes%1000*limitPermille+999)/1000
+	if limitPermille < 1000 && required >= limitBytes {
+		return fmt.Errorf("cluster: initial run index footprint %d bytes (%d replicas * %d bytes) is %.1f%% of run index budget %d bytes, at or above the %.1f%% soft watermark: %w",
+			required, replicasPerNode, perReplica, 100*float64(required)/float64(budgetBytes), budgetBytes,
+			float64(limitPermille)/10, statestore.ErrInvalidArg)
 	}
 	return nil
 }
@@ -403,6 +421,16 @@ type mountedShard struct {
 	catchupAttempts  atomic.Uint64
 	catchupWarn      *storemetrics.WarnLimiter
 	maintWarn        *storemetrics.WarnLimiter
+
+	// checkFollowerStall reads and writes the stall fields under catchupMu.
+	// it resets them when the durable LSN moves, when the replica is not a
+	// follower that the check applies to, and after the check fires.
+	// stallDurable and stallSince are the durable LSN and the time of the last
+	// reset.  stallCommitted is the primary commit point at the last reset, or
+	// the first one above stallDurable after it.
+	stallDurable   uint64
+	stallCommitted uint64
+	stallSince     time.Duration
 }
 
 func (ms *mountedShard) mountedStore() shardStore {
@@ -1708,6 +1736,7 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	}
 	if tbl != nil && !closed {
 		for _, ms := range current {
+			n.checkFollowerStall(ms, tbl)
 			if ms.replica.NeedsCatchup() {
 				if sr, ok := tbl.Shard(ms.shardID); ok && sr.Primary != "" && sr.Primary != n.cfg.NodeID {
 					n.maybeStartCatchup(ms, sr)
@@ -1980,13 +2009,18 @@ func (n *Node) validateRunShardMount(sr ShardRow, targetRunCount int) error {
 	if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
 		return fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
 	}
+	// a mount during a table apply is checked against the full budget only.
+	// a node that crosses the soft watermark after a rebalance keeps the shard
+	// and sheds new runs, while a rejected mount leaves the shard assigned and
+	// unmounted.
 	if n.cfg.RunIndexBudgetBytes > 0 {
-		if err := ValidateRunIndexBudgetWithInitial(
+		if err := validateRunIndexBudget(
 			n.cfg.RunIndexBudgetBytes,
 			maxRuns,
 			initialRuns,
 			numSprigs,
 			targetRunCount,
+			1000,
 		); err != nil {
 			return fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
 		}
@@ -2550,6 +2584,48 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 		return nil, nil, nil, fmt.Errorf("cluster: sync data dir for shard %d: %w", shardID, err)
 	}
 	return coldFS, auxFS, catchupFS, nil
+}
+
+// checkFollowerStall sets the LSN-gap latch of a follower whose durable LSN
+// does not move for SlowFollowerDuration while the commit point that its
+// primary sends moves past it more than once.  the follower then runs a delta
+// catchup when the shared WAL still has the records.  the commit point comes
+// only from batches and heartbeats, and a primary sends a heartbeat to a peer
+// outside InSync and Expanding only when the next record of that peer left the
+// primary Tail.  so the check covers a live primary that can no longer feed
+// such a peer and whose batch with the LSN gap does not arrive.
+func (n *Node) checkFollowerStall(ms *mountedShard, tbl *Table) {
+	r := ms.replica
+	sr, ok := tbl.Shard(ms.shardID)
+	now := n.clock.MonoNow()
+	bound := n.cfg.SlowFollowerDuration
+	if bound <= 0 {
+		bound = DefaultSlowFollowerDuration
+	}
+	// catchupMu covers the reads, the decision and the latch.  a catchup starts
+	// and ends under catchupMu, so it cannot start or end between them, and the
+	// reads see the durable LSN of a catchup that ended before the lock.  the
+	// reads and the latch are lock-free and do not wait on a WAL fsync.
+	ms.catchupMu.Lock()
+	defer ms.catchupMu.Unlock()
+	_, durable, _, _, _, _ := r.follower.ReportStats()
+	committed := r.follower.LeaderCommittedLSN()
+	switch {
+	case !ok || sr.Primary == "" || sr.Primary == n.cfg.NodeID || ms.catchingUp || r.Mode() != ModeFollower ||
+		durable != ms.stallDurable || committed <= durable:
+		ms.stallDurable = durable
+		ms.stallCommitted = committed
+		ms.stallSince = now
+	case ms.stallCommitted <= durable:
+		// the first commit point above the durable LSN.  the follower does not
+		// start a catchup for a primary that stops after it sent this commit
+		// point.
+		ms.stallCommitted = committed
+	case committed > ms.stallCommitted && now-ms.stallSince >= bound:
+		ms.stallCommitted = committed
+		ms.stallSince = now
+		r.follower.MarkStalled()
+	}
 }
 
 func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
