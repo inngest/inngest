@@ -91,6 +91,7 @@ type fakeClusterQueueClient struct {
 	ackLeaseFn       func(ctx context.Context, req stqueue.AckLeaseReq) error
 	unclaimAndParkFn func(ctx context.Context, req stqueue.UnclaimAndParkReq) error
 	isScopePausedFn  func(ctx context.Context, level uint8, scopeID [16]byte) (bool, error)
+	getItemFn        func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error)
 }
 
 var (
@@ -139,6 +140,16 @@ func (f *fakeClusterQueueClient) IsScopePaused(ctx context.Context, level uint8,
 		return f.isScopePausedFn(ctx, level, scopeID)
 	}
 	return false, nil
+}
+
+func (f *fakeClusterQueueClient) GetItem(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
+	if f.getItemFn != nil {
+		return f.getItemFn(ctx, req)
+	}
+	if f.QueueClient != nil {
+		return f.QueueClient.GetItem(ctx, req)
+	}
+	return stqueue.StoredItem{}, stqueue.ErrNotFound
 }
 
 func (f *fakeClusterQueueClient) Close() error { return nil }

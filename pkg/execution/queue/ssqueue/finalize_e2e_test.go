@@ -702,7 +702,7 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 		}
 	}
 
-	t.Run("ambiguous_committed_keeps_manual_semaphore_for_F", func(t *testing.T) {
+	t.Run("ambiguous_committed_recovers_and_dispatches", func(t *testing.T) {
 		ctx := context.Background()
 		runID := ulid.Make()
 		qi := makeFinalizeStartItem(runID, "ambig-committed")
@@ -711,12 +711,12 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 		ptr, _ := ssqueue.PointerKeyForItem(qi)
 		itemHash := ssqueue.ItemIDHash(qi.ID)
 		const leaseTok uint64 = (1 << 44) | 0x101
+		confirmedExpiryMS := time.Now().Add(30 * time.Second).UnixMilli()
 
 		var claimedOnce atomic.Bool
 		var getItemCalls atomic.Int32
 		var unclaimCalls atomic.Int32
-		doneCh := make(chan struct{})
-		var doneOnce sync.Once
+		dispatchedCh := make(chan queue.ProcessItem, 1)
 
 		fakeCli := &fakeClusterQueueClient{
 			shardIDsFn: func() []uint32 { return []uint32{1} },
@@ -742,11 +742,11 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 				return ssqueue.ClaimWorkResp{}, ctx.Err()
 			},
 			confirmLeaseFn: func(context.Context, stqueue.ConfirmLeaseReq) (int64, error) {
-				return 0, stqueue.ErrMutationOutcomeUnknown
+				// Raw transport timeout (NOT wrapped in ErrMutationOutcomeUnknown).
+				return 0, context.DeadlineExceeded
 			},
 			unclaimAndParkFn: func(context.Context, stqueue.UnclaimAndParkReq) error {
 				unclaimCalls.Add(1)
-				doneOnce.Do(func() { close(doneCh) })
 				return nil
 			},
 		}
@@ -758,11 +758,12 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 				require.Equal(t, ptr.Scope.L4, req.GroupScope)
 				// ConfirmLease DID commit on primary: !Provisional and matching LeaseToken.
 				return stqueue.StoredItem{
-					Pointer:     ptr,
-					ItemIDHash:  itemHash,
-					Provisional: false,
-					LeaseToken:  leaseTok,
-					InProgress:  true,
+					Pointer:          ptr,
+					ItemIDHash:       itemHash,
+					Provisional:      false,
+					LeaseToken:       leaseTok,
+					LeaseExpiresAtMS: confirmedExpiryMS,
+					InProgress:       true,
 				}, nil
 			},
 		}
@@ -786,8 +787,13 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 		rt := queue.QueueScannerRuntime{
 			WorkerSemaphore: sem,
 			Leaser:          qp.(queue.QueueItemLeaser),
-			Dispatch: func(context.Context, queue.ProcessItem) (queue.DispatchedItem, error) {
+			Dispatch: func(_ context.Context, item queue.ProcessItem) (queue.DispatchedItem, error) {
+				defer sem.Release(1)
 				dispatched.Add(1)
+				select {
+				case dispatchedCh <- item:
+				default:
+				}
 				var zero queue.DispatchedItem
 				return zero, nil
 			},
@@ -796,22 +802,24 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 		scanDone := make(chan error, 1)
 		go func() { scanDone <- sh.Run(scanCtx, rt) }()
 
+		var gotItem queue.ProcessItem
 		select {
-		case <-doneCh:
+		case gotItem = <-dispatchedCh:
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for ambiguous ConfirmLease handling")
+			t.Fatal("timed out waiting for recovered dispatch after committed ConfirmLease transport error")
 		}
 		scanCancel()
 		require.NoError(t, <-scanDone)
 
-		require.Zero(t, dispatched.Load())
-		require.Equal(t, int32(1), getItemCalls.Load(), "must inspect item via GetItem on ErrMutationOutcomeUnknown")
-		require.Equal(t, int32(1), unclaimCalls.Load(), "must best-effort unclaim confirmed lease")
+		require.Equal(t, int32(1), dispatched.Load(), "committed ConfirmLease must recover and dispatch qi")
+		require.Equal(t, int32(1), getItemCalls.Load(), "must inspect item via GetItem on transport error")
+		require.Zero(t, unclaimCalls.Load(), "recovered committed lease must NOT be unclaimed")
+		require.NotNil(t, gotItem.I.LeaseID)
+		require.Equal(t, ssqueue.EncodeLeaseID(confirmedExpiryMS, ptr.Slot(), leaseTok), *gotItem.I.LeaseID)
+		require.NotNil(t, gotItem.CapacityLease, "recovered dispatch must retain capLease")
 
-		rels := cm.ReleaseCalls()
-		require.Len(t, rels, 1)
-		require.False(t, rels[0].ForceReleaseSemaphores, "committed ConfirmLease must NOT force-release manual semaphore; F owns release")
-		require.Equal(t, 1, cm.InUse(), "manual semaphore must stay held for F")
+		require.Empty(t, cm.ReleaseCalls(), "recovered dispatch must NOT prematurely release capLease")
+		require.Equal(t, 1, cm.InUse(), "manual semaphore must remain held by dispatched worker")
 	})
 
 	t.Run("ambiguous_uncommitted_releases_manual_semaphore", func(t *testing.T) {
@@ -853,7 +861,7 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 				return ssqueue.ClaimWorkResp{}, ctx.Err()
 			},
 			confirmLeaseFn: func(context.Context, stqueue.ConfirmLeaseReq) (int64, error) {
-				return 0, stqueue.ErrMutationOutcomeUnknown
+				return 0, context.DeadlineExceeded
 			},
 			unclaimAndParkFn: func(context.Context, stqueue.UnclaimAndParkReq) error {
 				doneOnce.Do(func() { close(doneCh) })
@@ -889,10 +897,12 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 
 		scanCtx, scanCancel := context.WithCancel(ctx)
 		defer scanCancel()
+		var dispatched atomic.Int32
 		rt := queue.QueueScannerRuntime{
 			WorkerSemaphore: util.NewTrackingSemaphore(4),
 			Leaser:          qp.(queue.QueueItemLeaser),
 			Dispatch: func(context.Context, queue.ProcessItem) (queue.DispatchedItem, error) {
+				dispatched.Add(1)
 				var zero queue.DispatchedItem
 				return zero, nil
 			},
@@ -909,11 +919,110 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 		scanCancel()
 		require.NoError(t, <-scanDone)
 
+		require.Zero(t, dispatched.Load())
 		require.Equal(t, int32(1), getItemCalls.Load())
 		rels := cm.ReleaseCalls()
 		require.Len(t, rels, 1)
 		require.True(t, rels[0].ForceReleaseSemaphores, "uncommitted ConfirmLease must force-release manual semaphore immediately")
 		require.Zero(t, cm.InUse(), "manual semaphore must be freed immediately")
+	})
+
+	t.Run("ambiguous_get_item_failure_aborts_and_force_releases_manual_semaphore", func(t *testing.T) {
+		ctx := context.Background()
+		runID := ulid.Make()
+		qi := makeFinalizeStartItem(runID, "ambig-getitem-fail")
+		payload, err := ssqueue.EncodeQueueItem(qi)
+		require.NoError(t, err)
+		ptr, _ := ssqueue.PointerKeyForItem(qi)
+		itemHash := ssqueue.ItemIDHash(qi.ID)
+		const leaseTok uint64 = (1 << 44) | 0x203
+
+		var claimedOnce atomic.Bool
+		var getItemCalls atomic.Int32
+		doneCh := make(chan struct{})
+		var doneOnce sync.Once
+
+		fakeCli := &fakeClusterQueueClient{
+			shardIDsFn: func() []uint32 { return []uint32{1} },
+			claimWorkFn: func(ctx context.Context, req ssqueue.ClaimWorkReq) (ssqueue.ClaimWorkResp, error) {
+				if claimedOnce.CompareAndSwap(false, true) {
+					return ssqueue.ClaimWorkResp{
+						Pointer: ptr,
+						Items: []stqueue.ClaimedItem{{
+							Pointer:          ptr,
+							ItemID:           []byte(qi.ID),
+							ItemIDHash:       itemHash,
+							GroupID:          [16]byte(runID),
+							AtMS:             time.Now().UnixMilli(),
+							Flags:            stqueue.ItemFlagFinalizeOnEmpty,
+							Payload:          payload,
+							LeaseToken:       leaseTok,
+							LeaseExpiresAtMS: time.Now().Add(2 * time.Second).UnixMilli(),
+							Provisional:      true,
+						}},
+					}, nil
+				}
+				<-ctx.Done()
+				return ssqueue.ClaimWorkResp{}, ctx.Err()
+			},
+			confirmLeaseFn: func(context.Context, stqueue.ConfirmLeaseReq) (int64, error) {
+				return 0, context.DeadlineExceeded
+			},
+			unclaimAndParkFn: func(context.Context, stqueue.UnclaimAndParkReq) error {
+				doneOnce.Do(func() { close(doneCh) })
+				return nil
+			},
+		}
+		getItemWrapper := &confirmAmbiguityClient{
+			fakeClusterQueueClient: fakeCli,
+			getItemFn: func(_ context.Context, _ stqueue.GetItemReq) (stqueue.StoredItem, error) {
+				getItemCalls.Add(1)
+				return stqueue.StoredItem{}, context.DeadlineExceeded
+			},
+		}
+
+		sh, err := ssqueue.NewCluster(getItemWrapper, ssqueue.NewMemKV(sys.NewRealClock()))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sh.Close()) })
+
+		cm := newManualSemaphorePool(10, 50*time.Millisecond)
+		qp := makeTestProcessor(t, sh,
+			queue.WithCapacityManager(cm),
+			queue.WithPartitionConstraintConfigGetter(func(context.Context, queue.PartitionIdentifier) queue.PartitionConstraintConfig {
+				return queue.PartitionConstraintConfig{}
+			}),
+		)
+
+		scanCtx, scanCancel := context.WithCancel(ctx)
+		defer scanCancel()
+		var dispatched atomic.Int32
+		rt := queue.QueueScannerRuntime{
+			WorkerSemaphore: util.NewTrackingSemaphore(4),
+			Leaser:          qp.(queue.QueueItemLeaser),
+			Dispatch: func(context.Context, queue.ProcessItem) (queue.DispatchedItem, error) {
+				dispatched.Add(1)
+				var zero queue.DispatchedItem
+				return zero, nil
+			},
+		}
+
+		scanDone := make(chan error, 1)
+		go func() { scanDone <- sh.Run(scanCtx, rt) }()
+
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for failed GetItem ConfirmLease handling")
+		}
+		scanCancel()
+		require.NoError(t, <-scanDone)
+
+		require.Zero(t, dispatched.Load())
+		require.Equal(t, int32(1), getItemCalls.Load())
+		rels := cm.ReleaseCalls()
+		require.Len(t, rels, 1)
+		require.True(t, rels[0].ForceReleaseSemaphores)
+		require.Zero(t, cm.InUse())
 	})
 
 	t.Run("deterministic_err_arena_full_releases_manual_semaphore_without_get_item", func(t *testing.T) {
@@ -928,6 +1037,7 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 
 		var claimedOnce atomic.Bool
 		var getItemCalls atomic.Int32
+		var unclaimCalls atomic.Int32
 		var confirmCalled atomic.Bool
 
 		fakeCli := &fakeClusterQueueClient{
@@ -956,6 +1066,10 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 			confirmLeaseFn: func(context.Context, stqueue.ConfirmLeaseReq) (int64, error) {
 				confirmCalled.Store(true)
 				return 0, stqueue.ErrArenaFull
+			},
+			unclaimAndParkFn: func(context.Context, stqueue.UnclaimAndParkReq) error {
+				unclaimCalls.Add(1)
+				return nil
 			},
 		}
 		getItemWrapper := &confirmAmbiguityClient{
@@ -992,18 +1106,124 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 		scanDone := make(chan error, 1)
 		go func() { scanDone <- sh.Run(scanCtx, rt) }()
 
-		waitClusterCond(t, 5*time.Second, "deterministic ConfirmLease release", func() bool {
-			return confirmCalled.Load() && len(cm.ReleaseCalls()) == 1
+		waitClusterCond(t, 5*time.Second, "deterministic ConfirmLease release and unclaim", func() bool {
+			return confirmCalled.Load() && len(cm.ReleaseCalls()) == 1 && unclaimCalls.Load() == 1
 		})
 		scanCancel()
 		require.NoError(t, <-scanDone)
 
 		require.Zero(t, getItemCalls.Load(), "deterministic ConfirmLease error must not call GetItem")
+		require.Equal(t, int32(1), unclaimCalls.Load(), "ErrArenaFull still holds lease and must unclaim promptly")
 		rels := cm.ReleaseCalls()
 		require.Len(t, rels, 1)
 		require.True(t, rels[0].ForceReleaseSemaphores)
 		require.Zero(t, cm.InUse())
 	})
+}
+
+// TestSSQueueFinalize_EmbeddedScannerNilCapacityManager verifies P0-2:
+// embedded ssqueue.Shard.Run with CapacityManager == nil still runs ConfirmLease
+// for FinalizeOnEmpty Start jobs so stqueue.Table opts the run into runTracker
+// and emits KindFinalize upon completion.
+func TestSSQueueFinalize_EmbeddedScannerNilCapacityManager(t *testing.T) {
+	ctx := context.Background()
+	acctID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+	runID := ulid.MustNew(ulid.Timestamp(time.Now()), rand.Reader)
+
+	shard, err := ssqueue.NewEmbedded("",
+		ssqueue.WithClaimBatchSize(4),
+		ssqueue.WithClaimPollTimeout(50*time.Millisecond),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shard.Close()) })
+
+	// Explicitly construct a QueueProcessor with CapacityManager == nil.
+	qp := makeTestProcessor(t, shard)
+	require.Nil(t, qp.Options().CapacityManager)
+
+	startData := makeItem(acctID, envID, fnID, runID, "embedded-nil-cm-start", queue.KindStart)
+	startData.Identifier.AppID = appID
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "embedded-nil-cm-start",
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		Data:        startData,
+	}, time.Now().Add(-50*time.Millisecond), queue.EnqueueOpts{FinalizeOnEmpty: true})
+	require.NoError(t, err)
+
+	scanCtx, scanCancel := context.WithCancel(ctx)
+	defer scanCancel()
+	sem := util.NewTrackingSemaphore(4)
+
+	var (
+		startSeen   atomic.Bool
+		finalizeGot = make(chan queue.QueueItem, 1)
+		workerErr   atomic.Value
+	)
+
+	rt := queue.QueueScannerRuntime{
+		WorkerSemaphore: sem,
+		Leaser:          qp.(queue.QueueItemLeaser),
+		Dispatch: func(_ context.Context, item queue.ProcessItem) (queue.DispatchedItem, error) {
+			defer sem.Release(1)
+			var zero queue.DispatchedItem
+			qi := item.I
+			switch qi.Data.Kind {
+			case queue.KindStart:
+				st, err := shard.InspectTrackedRun(ctx, scope, runID)
+				if err != nil {
+					workerErr.Store(err)
+					return zero, nil
+				}
+				if !st.Tracked || st.NormalJobs != 1 {
+					workerErr.Store(fmt.Errorf("expected tracked run with NormalJobs=1 on Start dispatch, got %+v", st))
+					return zero, nil
+				}
+				startSeen.Store(true)
+				if err := shard.Dequeue(ctx, qi, queue.DequeueMatchItemLease()); err != nil {
+					workerErr.Store(err)
+				}
+			case queue.KindFinalize:
+				if err := shard.Dequeue(ctx, qi, queue.DequeueMatchItemLease()); err != nil {
+					workerErr.Store(err)
+					return zero, nil
+				}
+				select {
+				case finalizeGot <- qi:
+				default:
+				}
+			}
+			return zero, nil
+		},
+	}
+
+	scanDone := make(chan error, 1)
+	go func() { scanDone <- shard.Run(scanCtx, rt) }()
+
+	select {
+	case fQI := <-finalizeGot:
+		require.Equal(t, queue.KindFinalize, fQI.Data.Kind)
+		require.Equal(t, ssqueue.FinalizeJobID(runID), fQI.ID)
+		require.Equal(t, runID, fQI.Data.Identifier.RunID)
+		require.Equal(t, appID, fQI.Data.Identifier.AppID)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for KindFinalize in embedded scanner with CapacityManager==nil (startSeen=%v err=%v)",
+			startSeen.Load(), workerErr.Load())
+	}
+
+	scanCancel()
+	require.NoError(t, <-scanDone)
+	if v := workerErr.Load(); v != nil {
+		t.Fatalf("worker error: %v", v)
+	}
+	require.True(t, startSeen.Load())
+
+	stEnd, err := shard.InspectTrackedRun(ctx, scope, runID)
+	require.NoError(t, err)
+	require.False(t, stEnd.Tracked)
+	require.Zero(t, stEnd.NormalJobs)
+	require.False(t, stEnd.Finalizing)
 }
 
 type confirmAmbiguityClient struct {

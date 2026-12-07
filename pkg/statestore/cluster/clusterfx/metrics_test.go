@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
@@ -468,4 +469,50 @@ func TestStoreKVMetricsEmission(t *testing.T) {
 		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)
 		require.Equal(t, int64(0), val, "gauge %s should be 0 after stop", gaugeName)
 	}
+}
+
+func TestRecordQueueFinalizeRearmsSwapAndUnconditionalPrune(t *testing.T) {
+	var s Store
+	tblA := new(stqueue.Table)
+	tblB := new(stqueue.Table)
+	tblC := new(stqueue.Table)
+	tbl2 := new(stqueue.Table)
+
+	// Initial sample for shard 1 and shard 2.
+	delta := s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblA, count: 3},
+		2: {tbl: tbl2, count: 4},
+	})
+	require.Equal(t, int64(7), delta)
+	require.Len(t, s.lastQueueFinalizeRearms, 2)
+
+	// Monotonic increment on the same *stqueue.Table instances.
+	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblA, count: 5},
+		2: {tbl: tbl2, count: 4},
+	})
+	require.Equal(t, int64(2), delta)
+
+	// Table swap on shard 1 (e.g. snapshot install) where new count >= prev count
+	// must count all rearms on the new Table instead of dropping prev.count.
+	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblB, count: 7},
+		2: {tbl: tbl2, count: 6},
+	})
+	require.Equal(t, int64(9), delta)
+
+	// Table swap on shard 1 where new count < prev count, while shard 2 unmounts.
+	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
+		1: {tbl: tblC, count: 2},
+	})
+	require.Equal(t, int64(2), delta)
+	require.Len(t, s.lastQueueFinalizeRearms, 1)
+	_, hasShard2 := s.lastQueueFinalizeRearms[2]
+	require.False(t, hasShard2, "unmounted shard 2 must be pruned")
+
+	// When all queue shards unmount (empty map), lastQueueFinalizeRearms must be
+	// pruned unconditionally so no stale shard entries or Table pointers leak.
+	delta = s.recordQueueFinalizeRearms(nil)
+	require.Zero(t, delta)
+	require.Empty(t, s.lastQueueFinalizeRearms)
 }

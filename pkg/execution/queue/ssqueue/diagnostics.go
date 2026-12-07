@@ -389,21 +389,25 @@ func (s *Shard) InspectItem(ctx context.Context, req InspectItemReq) (InspectIte
 		return InspectItemResp{}, stqueue.ErrInvalidArg
 	}
 
-	insp, err := s.client.InspectItem(ctx, stqueue.InspectItemReq{
-		ItemIDHash: ItemIDHash(req.JobID),
-	})
-	if errors.Is(err, stqueue.ErrNotFound) {
-		if hashed := queue.HashID(ctx, req.JobID); hashed != req.JobID {
-			insp, err = s.client.InspectItem(ctx, stqueue.InspectItemReq{
-				ItemIDHash: ItemIDHash(hashed),
-			})
-		}
+	var (
+		insp stqueue.ItemInspection
+		err  = stqueue.ErrNotFound
+	)
+	if fKey, ok := parseFinalizeJobIDHash(req.JobID); ok {
+		insp, err = s.client.InspectItem(ctx, stqueue.InspectItemReq{
+			ItemIDHash: fKey,
+		})
 	}
 	if errors.Is(err, stqueue.ErrNotFound) {
-		if fKey, ok := parseFinalizeJobIDHash(req.JobID); ok {
-			insp, err = s.client.InspectItem(ctx, stqueue.InspectItemReq{
-				ItemIDHash: fKey,
-			})
+		insp, err = s.client.InspectItem(ctx, stqueue.InspectItemReq{
+			ItemIDHash: ItemIDHash(req.JobID),
+		})
+		if errors.Is(err, stqueue.ErrNotFound) {
+			if hashed := queue.HashID(ctx, req.JobID); hashed != req.JobID {
+				insp, err = s.client.InspectItem(ctx, stqueue.InspectItemReq{
+					ItemIDHash: ItemIDHash(hashed),
+				})
+			}
 		}
 	}
 	if err != nil {

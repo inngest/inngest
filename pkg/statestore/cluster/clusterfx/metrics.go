@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore/cluster"
+	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
@@ -20,6 +21,11 @@ type shardGaugeKey struct {
 	shardKind string
 	role      string
 	mode      string
+}
+
+type queueRearmSample struct {
+	tbl   *stqueue.Table
+	count uint64
 }
 
 var (
@@ -297,18 +303,27 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		s.lastQueueClaimWorkRejected = rejected
 		s.metricsMu.Unlock()
 
-		var shardRearms map[uint32]uint64
+		var (
+			shardRearms map[uint32]queueRearmSample
+			hasTable    bool
+		)
 		if s.coord != nil {
 			if tbl := s.coord.Table(); tbl != nil {
+				hasTable = true
 				for _, sid := range tbl.QueueShardIDs {
 					qs := node.QueueShard(sid)
 					if qs == nil {
 						continue
 					}
-					if shardRearms == nil {
-						shardRearms = make(map[uint32]uint64, len(tbl.QueueShardIDs))
+					if qt := qs.Table(); qt != nil {
+						if shardRearms == nil {
+							shardRearms = make(map[uint32]queueRearmSample, len(tbl.QueueShardIDs))
+						}
+						shardRearms[sid] = queueRearmSample{
+							tbl:   qt,
+							count: qt.FinalizeRearmCount(),
+						}
 					}
-					shardRearms[sid] = qs.FinalizeRearmCount()
 
 					if !open {
 						continue
@@ -348,27 +363,8 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 			claimWorkActive = node.ClaimWorkActive()
 		}
 
-		if len(shardRearms) > 0 {
-			s.metricsMu.Lock()
-			if s.lastQueueFinalizeRearms == nil {
-				s.lastQueueFinalizeRearms = make(map[uint32]uint64, len(shardRearms))
-			}
-			for sid, cur := range shardRearms {
-				prev := s.lastQueueFinalizeRearms[sid]
-				if cur >= prev {
-					finalizeRearmsDelta += int64(cur - prev)
-				} else {
-					// Underlying Table was replaced (e.g. snapshot install); count new rearms since reset.
-					finalizeRearmsDelta += int64(cur)
-				}
-				s.lastQueueFinalizeRearms[sid] = cur
-			}
-			for sid := range s.lastQueueFinalizeRearms {
-				if _, ok := shardRearms[sid]; !ok {
-					delete(s.lastQueueFinalizeRearms, sid)
-				}
-			}
-			s.metricsMu.Unlock()
+		if hasTable {
+			finalizeRearmsDelta = s.recordQueueFinalizeRearms(shardRearms)
 		}
 	}
 
@@ -425,6 +421,39 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		Description: "Current total off-heap arena bytes reserved for pending finalize jobs across mounted queue shards",
 		Unit:        "By",
 	})
+}
+
+func (s *Store) recordQueueFinalizeRearms(shardRearms map[uint32]queueRearmSample) int64 {
+	var delta int64
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+
+	if len(shardRearms) == 0 {
+		clear(s.lastQueueFinalizeRearms)
+		return 0
+	}
+	if s.lastQueueFinalizeRearms == nil {
+		s.lastQueueFinalizeRearms = make(map[uint32]queueRearmSample, len(shardRearms))
+	}
+	for sid, cur := range shardRearms {
+		prev, ok := s.lastQueueFinalizeRearms[sid]
+		if ok && prev.tbl == cur.tbl {
+			if cur.count >= prev.count {
+				delta += int64(cur.count - prev.count)
+			}
+		} else {
+			// New shard mount or underlying *stqueue.Table was replaced (e.g. snapshot install);
+			// count all rearms observed on this Table instance.
+			delta += int64(cur.count)
+		}
+		s.lastQueueFinalizeRearms[sid] = cur
+	}
+	for sid := range s.lastQueueFinalizeRearms {
+		if _, ok := shardRearms[sid]; !ok {
+			delete(s.lastQueueFinalizeRearms, sid)
+		}
+	}
+	return delta
 }
 
 func shardKindLabel(k cluster.ShardKind) string {

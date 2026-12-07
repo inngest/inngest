@@ -365,6 +365,9 @@ func (s *Shard) processClaimedBatch(
 		if startIdx >= len(items) {
 			return
 		}
+		if stqueue.IsFinalizePointer(ptr) {
+			parkWakeAtMS = 0
+		}
 		reqs := make([]stqueue.AckLeaseReq, 0, len(items)-startIdx)
 		for j := startIdx; j < len(items); j++ {
 			reqs = append(reqs, stqueue.AckLeaseReq{
@@ -385,16 +388,22 @@ func (s *Shard) processClaimedBatch(
 			// item stays intact in the queue for a newer binary to process.
 			const decodeFailureParkTTLMS int64 = 2_000
 			nowMS := s.clock.NowMS()
+			parkWakeAtMS := nowMS + decodeFailureParkTTLMS
+			parkTTLMS := decodeFailureParkTTLMS
+			if stqueue.IsFinalizePointer(ptr) {
+				parkWakeAtMS = 0
+				parkTTLMS = 0
+			}
 			s.opts.log.Warn("ssqueue: failed to decode claimed item payload; unclaiming with short park backoff",
 				"error", err,
 				"item_hash", ci.ItemIDHash.String(),
-				"park_ttl_ms", decodeFailureParkTTLMS,
+				"park_ttl_ms", parkTTLMS,
 			)
 			s.unclaimItemsBestEffort(context.WithoutCancel(ctx), ptr, []stqueue.AckLeaseReq{{
 				ItemIDHash: ci.ItemIDHash,
 				LeaseToken: ci.LeaseToken,
 				ClientID:   s.opts.clientID,
-			}}, nowMS+decodeFailureParkTTLMS, decodeFailureParkTTLMS)
+			}}, parkWakeAtMS, parkTTLMS)
 			continue
 		}
 		slot := ci.Pointer.Slot()
@@ -405,7 +414,11 @@ func (s *Shard) processClaimedBatch(
 
 		// 1. Check AllowQueues / DenyQueues / ExclusiveAccounts.
 		if !s.isItemAllowedByFilters(ctx, qi, qopts) {
-			unclaimRemaining(idx, now.Add(queue.PartitionRequeueExtension).UnixMilli())
+			parkWakeAtMS := now.Add(queue.PartitionRequeueExtension).UnixMilli()
+			if isFinalize {
+				parkWakeAtMS = 0
+			}
+			unclaimRemaining(idx, parkWakeAtMS)
 			return
 		}
 
@@ -496,9 +509,14 @@ func (s *Shard) processClaimedBatch(
 
 		// 6. Confirm the provisional lease (clears awaitingConfirm deferral on readyHub).
 		// In cluster mode ClaimWork is always provisional (D5), so every item is
-		// confirmed even when CapacityManager is nil. Use the server-committed
-		// lease expiry rather than recomputing from the local clock (D11).
-		if ci.Provisional || isCluster {
+		// confirmed even when CapacityManager is nil. In embedded mode with
+		// CapacityManager == nil, non-provisional FinalizeOnEmpty Start items must
+		// still run ConfirmLease so stqueue.Table opts the run into runTracker.
+		// Use the server-committed lease expiry rather than recomputing from the
+		// local clock (D11).
+		needsConfirm := ci.Provisional || isCluster ||
+			(ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && ci.Flags&stqueue.ItemFlagFinalize == 0)
+		if needsConfirm {
 			confirmedExpiryMS, err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 				ItemIDHash: ci.ItemIDHash,
 				LeaseToken: ci.LeaseToken,
@@ -506,43 +524,50 @@ func (s *Shard) processClaimedBatch(
 				ClientID:   s.opts.clientID,
 			})
 			if err != nil {
-				releaseSem()
-				forceReleaseManual := hasManualSemaphore(qi.Data.Semaphores)
-				// Section 5.1: On ambiguous ConfirmLease failure for a FinalizeOnEmpty
-				// Start holding a capacity lease, verify via GetItem whether our lease
-				// actually confirmed before force-releasing manual semaphores. If it
-				// confirmed, the run is tracked and F now owns releasing them.
-				if ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && capLease != nil && isMutationOutcomeUnknown(err) {
-					checkCtx, cancelCheck := freshCheckCtx(ctx)
+				definitiveReject := errors.Is(err, stqueue.ErrInvalidLease) ||
+					errors.Is(err, stqueue.ErrNotFound) ||
+					errors.Is(err, stqueue.ErrCanceled) ||
+					errors.Is(err, stqueue.ErrArenaFull)
+				confirmed := false
+				if !definitiveReject {
+					checkCtx, cancelCheck := confirmCheckCtx(ctx)
 					ptrCopy := ptr
 					stored, getErr := s.client.GetItem(checkCtx, stqueue.GetItemReq{
 						ItemIDHash: ci.ItemIDHash,
 						Pointer:    &ptrCopy,
 						GroupScope: ptr.Scope.L4,
 					})
-					cancelCheck()
 					if getErr == nil && !stored.Provisional && stored.LeaseToken == ci.LeaseToken {
-						capLease.KeepManualSemaphores()
-						forceReleaseManual = false
+						if ci.Provisional {
+							confirmedExpiryMS = stored.LeaseExpiresAtMS
+							confirmed = true
+						} else if insp, inspErr := s.client.InspectRun(checkCtx, ptr.Scope.L4, ci.GroupID); inspErr == nil && insp.Tracked {
+							confirmedExpiryMS = stored.LeaseExpiresAtMS
+							confirmed = true
+						}
 					}
+					cancelCheck()
 				}
-				s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease, forceReleaseManual)
-				// On an ambiguous/transport error (not a deterministic rejection),
-				// ConfirmLease may have committed with the full leaseTTL. Best-effort
-				// unclaim without parking so we do not orphan a confirmed long-TTL lease.
-				if !errors.Is(err, stqueue.ErrInvalidLease) &&
-					!errors.Is(err, stqueue.ErrNotFound) &&
-					!errors.Is(err, stqueue.ErrCanceled) &&
-					!errors.Is(err, stqueue.ErrArenaFull) {
-					unclaimCtx, cancelUnclaim := freshCheckCtx(ctx)
-					s.unclaimItemsBestEffort(unclaimCtx, ptr, []stqueue.AckLeaseReq{{
-						ItemIDHash: ci.ItemIDHash,
-						LeaseToken: ci.LeaseToken,
-						ClientID:   s.opts.clientID,
-					}}, 0, 0)
-					cancelUnclaim()
+				if !confirmed {
+					releaseSem()
+					// Since rt.Dispatch will not run, Execute() never started for this attempt
+					// and qi still owns its manual semaphores; always force-release them.
+					s.releaseCapacityLeaseBestEffort(qp, hasQP, qi, capLease, hasManualSemaphore(qi.Data.Semaphores))
+					// Best-effort unclaim without parking unless the lease was already
+					// rejected as invalid/missing/canceled so we do not orphan a held lease.
+					if !errors.Is(err, stqueue.ErrInvalidLease) &&
+						!errors.Is(err, stqueue.ErrNotFound) &&
+						!errors.Is(err, stqueue.ErrCanceled) {
+						unclaimCtx, cancelUnclaim := freshCheckCtx(ctx)
+						s.unclaimItemsBestEffort(unclaimCtx, ptr, []stqueue.AckLeaseReq{{
+							ItemIDHash: ci.ItemIDHash,
+							LeaseToken: ci.LeaseToken,
+							ClientID:   s.opts.clientID,
+						}}, 0, 0)
+						cancelUnclaim()
+					}
+					continue
 				}
-				continue
 			}
 
 			confirmedLeaseID := EncodeLeaseID(confirmedExpiryMS, slot, ci.LeaseToken)
@@ -635,6 +660,13 @@ func hasManualSemaphore(sems []constraintapi.Semaphore) bool {
 	return false
 }
 
+func confirmCheckCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil || ctx.Err() != nil {
+		return context.WithTimeout(context.Background(), 2*time.Second)
+	}
+	return context.WithTimeout(ctx, 2*time.Second)
+}
+
 func (s *Shard) releaseCapacityLeaseBestEffort(
 	qp queue.QueueProcessor,
 	hasQP bool,
@@ -647,7 +679,7 @@ func (s *Shard) releaseCapacityLeaseBestEffort(
 	}
 	_, _ = qp.Options().CapacityManager.Release(context.Background(), &constraintapi.CapacityReleaseRequest{
 		AccountID:      qi.Data.Identifier.AccountID,
-		IdempotencyKey: qi.ID,
+		IdempotencyKey: capLease.LeaseID.String(),
 		LeaseID:        capLease.LeaseID,
 		Source: constraintapi.LeaseSource{
 			Location:          constraintapi.CallerLocationItemLease,

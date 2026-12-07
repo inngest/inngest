@@ -315,6 +315,16 @@ func (s *Shard) bucketInfoForItem(ctx context.Context, item queue.QueueItem) (pt
 			}
 		}
 	}
+	// Pin queue-generated finalize jobs to FinalizeBucketID even when a custom
+	// bucketFn is installed so F can never be routed into a normal bucket.
+	if item.Data.Kind == queue.KindFinalize {
+		bk.BucketID = stqueue.FinalizeBucketID
+		bk.BucketVer = 0
+		bk.KeyHash = 0
+		bk.KeySample = nil
+		rawKeyHash = 0
+		configuredBuckets = 0
+	}
 	return bk.PointerKey(), rawKeyHash, bk.KeySample, configuredBuckets
 }
 
@@ -960,21 +970,32 @@ func (s *Shard) RequeueByJobID(ctx context.Context, jobID string, at time.Time) 
 		at = now
 	}
 
-	hashed := queue.HashID(ctx, jobID)
-	err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
-		ItemIDHash:   ItemIDHash(hashed),
-		HasAtMS:      true,
-		NewAtMS:      at.UnixMilli(),
-		UnleasedOnly: true,
-	})
-	if errors.Is(err, stqueue.ErrNotFound) && jobID != hashed {
-		// Also accept an already-hashed / passthrough stored job ID.
+	err := stqueue.ErrNotFound
+	if fKey, ok := parseFinalizeJobIDHash(jobID); ok {
 		err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
-			ItemIDHash:   ItemIDHash(jobID),
+			ItemIDHash:   fKey,
 			HasAtMS:      true,
 			NewAtMS:      at.UnixMilli(),
 			UnleasedOnly: true,
 		})
+	}
+	if errors.Is(err, stqueue.ErrNotFound) {
+		hashed := queue.HashID(ctx, jobID)
+		err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+			ItemIDHash:   ItemIDHash(hashed),
+			HasAtMS:      true,
+			NewAtMS:      at.UnixMilli(),
+			UnleasedOnly: true,
+		})
+		if errors.Is(err, stqueue.ErrNotFound) && jobID != hashed {
+			// Also accept an already-hashed / passthrough stored job ID.
+			err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+				ItemIDHash:   ItemIDHash(jobID),
+				HasAtMS:      true,
+				NewAtMS:      at.UnixMilli(),
+				UnleasedOnly: true,
+			})
+		}
 	}
 	if err != nil {
 		if errors.Is(err, stqueue.ErrItemLeased) {
@@ -990,18 +1011,28 @@ func (s *Shard) RequeueByJobID(ctx context.Context, jobID string, at time.Time) 
 
 func (s *Shard) ResetAttemptsByJobID(ctx context.Context, scope queue.Scope, jobID string) error {
 	groupScope := s.groupScopeForScope(scope, "")
-	err := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
-		ItemIDHash:   ItemIDHash(jobID),
-		GroupScope:   groupScope,
-		ResetAttempt: true,
-	})
+	err := stqueue.ErrNotFound
+	if fKey, ok := parseFinalizeJobIDHash(jobID); ok {
+		err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+			ItemIDHash:   fKey,
+			GroupScope:   groupScope,
+			ResetAttempt: true,
+		})
+	}
 	if errors.Is(err, stqueue.ErrNotFound) {
-		if hashed := queue.HashID(ctx, jobID); hashed != jobID {
-			err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
-				ItemIDHash:   ItemIDHash(hashed),
-				GroupScope:   groupScope,
-				ResetAttempt: true,
-			})
+		err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+			ItemIDHash:   ItemIDHash(jobID),
+			GroupScope:   groupScope,
+			ResetAttempt: true,
+		})
+		if errors.Is(err, stqueue.ErrNotFound) {
+			if hashed := queue.HashID(ctx, jobID); hashed != jobID {
+				err = s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+					ItemIDHash:   ItemIDHash(hashed),
+					GroupScope:   groupScope,
+					ResetAttempt: true,
+				})
+			}
 		}
 	}
 	if err != nil {
@@ -1195,6 +1226,9 @@ func (s *Shard) PartitionRequeue(ctx context.Context, p *queue.QueuePartition, a
 		return err
 	}
 	for _, ptr := range ptrs {
+		if stqueue.IsFinalizePointer(ptr) {
+			continue
+		}
 		if err := s.client.ParkBucket(ctx, stqueue.ParkBucketReq{
 			Pointer:  ptr,
 			WakeAtMS: at.UnixMilli(),
@@ -1372,11 +1406,17 @@ func (s *Shard) InspectTrackedRun(ctx context.Context, scope queue.Scope, runID 
 }
 
 func (s *Shard) LoadQueueItem(ctx context.Context, itemID string) (*queue.QueueItem, error) {
-	stored, err := s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ItemIDHash(itemID)})
-	if errors.Is(err, stqueue.ErrNotFound) {
-		if fKey, ok := parseFinalizeJobIDHash(itemID); ok {
-			stored, err = s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: fKey})
+	var (
+		stored stqueue.StoredItem
+		err    error
+	)
+	if fKey, ok := parseFinalizeJobIDHash(itemID); ok {
+		stored, err = s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: fKey})
+		if errors.Is(err, stqueue.ErrNotFound) {
+			stored, err = s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ItemIDHash(itemID)})
 		}
+	} else {
+		stored, err = s.client.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: ItemIDHash(itemID)})
 	}
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {
@@ -1392,17 +1432,23 @@ func (s *Shard) ItemExists(ctx context.Context, scope queue.Scope, jobID string)
 	// queue name, e.g. cron checks) or when bucketFn != nil, avoiding a
 	// guaranteed-wrong 1st hop before scatter-gather.
 	groupScope := s.groupScopeForScope(scope, "")
-	_, err := s.client.GetItem(ctx, stqueue.GetItemReq{
-		ItemIDHash: ItemIDHash(jobID),
-		GroupScope: groupScope,
-	})
-	if errors.Is(err, stqueue.ErrNotFound) {
-		if fKey, ok := parseFinalizeJobIDHash(jobID); ok {
+	var err error
+	if fKey, ok := parseFinalizeJobIDHash(jobID); ok {
+		_, err = s.client.GetItem(ctx, stqueue.GetItemReq{
+			ItemIDHash: fKey,
+			GroupScope: groupScope,
+		})
+		if errors.Is(err, stqueue.ErrNotFound) {
 			_, err = s.client.GetItem(ctx, stqueue.GetItemReq{
-				ItemIDHash: fKey,
+				ItemIDHash: ItemIDHash(jobID),
 				GroupScope: groupScope,
 			})
 		}
+	} else {
+		_, err = s.client.GetItem(ctx, stqueue.GetItemReq{
+			ItemIDHash: ItemIDHash(jobID),
+			GroupScope: groupScope,
+		})
 	}
 	if err != nil {
 		if errors.Is(err, stqueue.ErrNotFound) {

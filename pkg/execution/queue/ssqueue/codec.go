@@ -283,13 +283,22 @@ func synthesizeFinalizeItem(
 
 	id := finalizeJobID(groupID, itemID)
 	idCopy := id
-	at := time.UnixMilli(atMS)
+	var (
+		at         time.Time
+		enqueuedAt time.Time
+		qiAtMS     int64
+	)
+	if atMS > 0 {
+		at = time.UnixMilli(atMS)
+		enqueuedAt = at
+		qiAtMS = atMS
+	}
 
 	qi := queue.QueueItem{
 		ID:            id,
-		AtMS:          atMS,
-		WallTimeMS:    atMS,
-		EnqueuedAt:    atMS,
+		AtMS:          qiAtMS,
+		WallTimeMS:    qiAtMS,
+		EnqueuedAt:    qiAtMS,
 		FunctionID:    fnID,
 		WorkspaceID:   wsID,
 		ScavengeCount: int(scavengeCount),
@@ -306,7 +315,7 @@ func synthesizeFinalizeItem(
 			},
 			Attempt:    int(attempt),
 			At:         at,
-			EnqueuedAt: at,
+			EnqueuedAt: enqueuedAt,
 		},
 	}
 	if inProgress && leaseToken != 0 {
