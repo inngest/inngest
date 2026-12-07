@@ -1027,8 +1027,6 @@ func (s *IdemStore) ensureWALRegistered() {
 // releaseWALForNeedsCatchup releases this shard's shared WAL retention floor
 // once when needsCatchup is latched so a replica awaiting full snapshot catchup
 // does not pin sealed WAL segments shared with healthy shards on the same node.
-// It refuses to call ForgetShard unless a durable install.inprogress marker is
-// verified on disk (writing one if absent).
 func (s *IdemStore) releaseWALForNeedsCatchup() {
 	if s.walCoord == nil || s.walForgotten.Load() {
 		return
@@ -1040,47 +1038,28 @@ func (s *IdemStore) releaseWALForNeedsCatchup() {
 	s.releaseWALForNeedsCatchupLocked()
 }
 
-// releaseWALForNeedsCatchupLocked verifies that install.inprogress is durably
-// present on disk (writing it first if absent) before releasing this shard's
-// shared WAL retention floor via ForgetShard. Pure in-memory stores with no
-// Pebble or SnapFS backend have no durable marker store and keep the WAL
-// pinned so crash-restart can never silently replay a truncated WAL prefix.
-// Caller must hold reclaimMu and applyMu.
+// releaseWALForNeedsCatchupLocked calls ForgetShard only after the install
+// marker write returns nil in this call, and the caller must lock reclaimMu and
+// applyMu.  a power loss can delete a marker file that is not synced, and the
+// shard then reopens without NeedsCatchup and without the released WAL records.
+// a store with no Pebble or SnapFS backend has no marker file and keeps the WAL
+// pinned.
 func (s *IdemStore) releaseWALForNeedsCatchupLocked() {
 	if s.walCoord == nil || s.closed.Load() || !s.needsCatchup.Load() || s.walForgotten.Load() {
 		return
 	}
-	if s.pebble != nil {
-		hasMarker, err := s.pebble.hasInstallMarker()
-		if err != nil || !hasMarker {
-			if wErr := s.pebble.writeInstallMarker(); wErr != nil {
-				slog.Warn("cluster: keeping shared WAL pinned for pebble idem shard because install marker could not be persisted",
-					"shard_id", s.shardID, "check_err", err, "write_err", wErr)
-				return
-			}
-			hasMarker, err = s.pebble.hasInstallMarker()
-			if err != nil || !hasMarker {
-				slog.Warn("cluster: keeping shared WAL pinned for pebble idem shard because install marker is missing after write",
-					"shard_id", s.shardID, "check_err", err)
-				return
-			}
-		}
-	} else if s.snapFS != nil {
-		hasMarker, err := engine.HasInstallMarker(s.snapFS)
-		if err != nil || !hasMarker {
-			if wErr := engine.WriteInstallMarker(s.snapFS); wErr != nil {
-				slog.Warn("cluster: keeping shared WAL pinned for idem shard because install marker could not be persisted",
-					"shard_id", s.shardID, "check_err", err, "write_err", wErr)
-				return
-			}
-			hasMarker, err = engine.HasInstallMarker(s.snapFS)
-			if err != nil || !hasMarker {
-				slog.Warn("cluster: keeping shared WAL pinned for idem shard because install marker is missing after write",
-					"shard_id", s.shardID, "check_err", err)
-				return
-			}
-		}
-	} else {
+	var err error
+	switch {
+	case s.pebble != nil:
+		err = s.pebble.writeInstallMarker()
+	case s.snapFS != nil:
+		err = engine.WriteInstallMarker(s.snapFS)
+	default:
+		return
+	}
+	if err != nil {
+		slog.Warn("cluster: keeping shared WAL pinned for idem shard because install marker could not be persisted",
+			"shard_id", s.shardID, "pebble", s.pebble != nil, "write_err", err)
 		return
 	}
 	if s.walForgotten.CompareAndSwap(false, true) {

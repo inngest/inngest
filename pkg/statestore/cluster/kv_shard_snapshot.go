@@ -308,7 +308,7 @@ func (p *PebbleKVSnapshotter) HasInstallMarker() (bool, error) {
 
 func (p *PebbleKVSnapshotter) WriteInstallMarker() error {
 	parent := p.parentDir()
-	if err := p.fs.MkdirAll(parent, 0o755); err != nil {
+	if err := sys.MkdirAllSynced(vfsDirs{fs: p.fs}, parent); err != nil {
 		return fmt.Errorf("cluster: mkdir for kv install marker: %w", err)
 	}
 	f, err := p.fs.Create(p.markerPath(), vfs.WriteCategoryUnspecified)

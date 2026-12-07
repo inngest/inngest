@@ -582,11 +582,33 @@ func (p *idemPebbleBackend) cleanupLeftoverCheckpoints() {
 	}
 }
 
+// vfsDirs is the sys.DirStore of a Pebble VFS.
+type vfsDirs struct {
+	fs vfs.FS
+}
+
+func (d vfsDirs) Exists(dir string) (bool, error) {
+	_, err := d.fs.Stat(dir)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (d vfsDirs) MkdirAll(dir string) error { return d.fs.MkdirAll(dir, 0o755) }
+
+func (d vfsDirs) SyncDir(dir string) error { return syncParentDir(d.fs, dir) }
+
+func (d vfsDirs) ParentDir(dir string) string { return d.fs.PathDir(dir) }
+
 func (p *idemPebbleBackend) openDB(mustExist bool) (*pebble.DB, uint64, uint64, uint64, error) {
 	if !mustExist {
 		p.cleanupLeftoverCheckpoints()
 
-		if err := p.fs.MkdirAll(p.parentDir(), 0o755); err != nil {
+		if err := sys.MkdirAllSynced(vfsDirs{fs: p.fs}, p.parentDir()); err != nil {
 			return nil, 0, 0, 0, fmt.Errorf("cluster: mkdir idem pebble parent dir: %w", err)
 		}
 
@@ -732,7 +754,7 @@ func (p *idemPebbleBackend) hasInstallMarker() (bool, error) {
 
 func (p *idemPebbleBackend) writeInstallMarker() error {
 	parent := p.parentDir()
-	if err := p.fs.MkdirAll(parent, 0o755); err != nil {
+	if err := sys.MkdirAllSynced(vfsDirs{fs: p.fs}, parent); err != nil {
 		return fmt.Errorf("cluster: mkdir for idem install marker: %w", err)
 	}
 	f, err := p.fs.Create(p.markerPath(), vfs.WriteCategoryUnspecified)
@@ -750,7 +772,7 @@ func (p *idemPebbleBackend) writeInstallMarker() error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("cluster: close idem install marker: %w", err)
 	}
-	if err := syncParentDir(p.fs, parent); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := syncParentDir(p.fs, parent); err != nil {
 		return fmt.Errorf("cluster: sync parent dir for idem install marker: %w", err)
 	}
 	return nil

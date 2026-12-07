@@ -4928,7 +4928,8 @@ func (f *blockingColdFile) Pwrite(p []byte, off int64) (int, error) {
 }
 
 func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 
 	primWALFS := sim.NewSimFS(sim.NewRand(9510))
@@ -4994,6 +4995,27 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		return nil
 	})
 
+	// commitWaits gets the LSN of a commit wait when the channel is empty.  in
+	// part A only FlushDirtyForSnapshot waits for a commit, so each value shows
+	// that it scanned id1 and waits for the step with that LSN.  the test waits
+	// for each value, so a slow FlushDirtyForSnapshot goroutine cannot fall
+	// behind the steps.
+	commitWaits := make(chan uint64, 1)
+	var prim *engine.Engine
+	commitWaiter := func(waitCtx context.Context, lsn uint64) error {
+		select {
+		case commitWaits <- lsn:
+		default:
+		}
+		for prim.CommittedLSN() < lsn {
+			if err := waitCtx.Err(); err != nil {
+				return err
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+		return nil
+	}
+
 	prim, err := engine.New(
 		engine.WithClock(clk),
 		engine.WithShardID(1),
@@ -5002,6 +5024,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		engine.WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		engine.WithReplicationHook(hook),
+		engine.WithReadCommitWaiter(commitWaiter),
 
 		engine.WithKeyTTL(24*time.Hour),
 	)
@@ -5041,8 +5064,32 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 
 	// Hold SaveStep #1 inside ReplicationHook so id1 has FirstUnflushedLSN <=
 	// snapLSN and InFlightLSN > committedLSN before FlushDirtyForSnapshot starts.
+	// waitBound limits each receive, so a regression fails with what the test
+	// waited for and does not stop until the go test timeout.
+	const waitBound = 10 * time.Second
+	recvLSN := func(ch <-chan uint64, what string) uint64 {
+		t.Helper()
+		select {
+		case v := <-ch:
+			return v
+		case <-time.After(waitBound):
+			t.Fatalf("no %s after %v", what, waitBound)
+			return 0
+		}
+	}
+	recvErr := func(ch <-chan error, what string) error {
+		t.Helper()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(waitBound):
+			t.Fatalf("no %s after %v", what, waitBound)
+			return nil
+		}
+	}
+
 	prevOp := launchStep("s1")
-	prevLSN := <-entered
+	prevLSN := recvLSN(entered, "step 1 in ReplicationHook")
 	if prevLSN <= snapLSN {
 		t.Fatalf("expected step1 LSN > snapLSN (%d), got %d", snapLSN, prevLSN)
 	}
@@ -5051,51 +5098,46 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	go func() {
 		snapDone <- prim.FlushDirtyForSnapshot(ctx, snapLSN, 0)
 	}()
-
-	// Feed subsequent SaveStep calls on id1 while always keeping the newest
-	// InFlightLSN uncommitted before committing the prior one. After at most
-	// two retries (uncommittedRetries >= 2), FlushDirtyForSnapshot activates
-	// snapshotPauseWrites, which deterministically blocks the probe write from
-	// reaching ReplicationHook until FlushDirtyForSnapshot finishes.
-	var (
-		pausedOp       *stepOp
-		pausedDetected bool
-		committedSteps = 0
-	)
-	for attempt := 2; attempt <= 64; attempt++ {
+	waitForCommitWait := func(step string, want uint64) {
+		t.Helper()
 		select {
-		case err := <-snapDone:
-			t.Fatalf("FlushDirtyForSnapshot returned early while LSN %d was uncommitted: %v", prevLSN, err)
-		default:
-		}
-
-		nextOp := launchStep(fmt.Sprintf("s%d", attempt))
-		select {
-		case nextLSN := <-entered:
-			// Not yet paused by snapshotPauseWrites: commit and release prevLSN
-			// while nextLSN is already staged as InFlightLSN > committedLSN so
-			// FlushDirtyForSnapshot wakes and hits another uncommitted retry.
-			prim.SetCommittedLSN(prevLSN)
-			releaseLSN(prevLSN)
-			if err := <-prevOp.errCh; err != nil {
-				t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
+		case lsn := <-commitWaits:
+			if lsn != want {
+				t.Fatalf("FlushDirtyForSnapshot waits for LSN %d, want %s LSN %d", lsn, step, want)
 			}
-			committedSteps++
-			prevOp = nextOp
-			prevLSN = nextLSN
-		case <-time.After(40 * time.Millisecond):
-			// Probe write blocked in waitSnapshotWritePause before reaching
-			// ReplicationHook, proving uncommittedRetries >= 2 activated
-			// snapshotPauseWrites!
-			pausedOp = &nextOp
-			pausedDetected = true
-		}
-		if pausedDetected {
-			break
+		case err := <-snapDone:
+			t.Fatalf("FlushDirtyForSnapshot returned early while %s LSN %d was uncommitted: %v", step, want, err)
+		case <-time.After(waitBound):
+			t.Fatalf("FlushDirtyForSnapshot did not wait for %s LSN %d after %v", step, want, waitBound)
 		}
 	}
-	if !pausedDetected {
-		t.Fatalf("expected FlushDirtyForSnapshot to activate snapshotPauseWrites after >= 2 uncommitted retries")
+	waitForCommitWait("step 1", prevLSN)
+
+	// step 2 enters ReplicationHook before the pause, because
+	// FlushDirtyForSnapshot has made one uncommitted retry only.  the commit of
+	// step 1 wakes FlushDirtyForSnapshot, it finds step 2 uncommitted, starts
+	// snapshotPauseWrites and waits for step 2.
+	committedSteps := 0
+	nextOp := launchStep("s2")
+	nextLSN := recvLSN(entered, "step 2 in ReplicationHook, the write pause started before 2 uncommitted retries")
+	prim.SetCommittedLSN(prevLSN)
+	releaseLSN(prevLSN)
+	if err := recvErr(prevOp.errCh, "result of step 1"); err != nil {
+		t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
+	}
+	committedSteps++
+	prevOp = nextOp
+	prevLSN = nextLSN
+	waitForCommitWait("step 2", prevLSN)
+
+	// the probe write must stop in waitSnapshotWritePause and not reach
+	// ReplicationHook while FlushDirtyForSnapshot runs.
+	probeOp := launchStep("s3")
+	pausedOp := &probeOp
+	select {
+	case lsn := <-entered:
+		t.Fatalf("probe write LSN %d reached ReplicationHook, the write pause did not start by 2 uncommitted retries", lsn)
+	case <-time.After(40 * time.Millisecond):
 	}
 
 	// FlushDirtyForSnapshot must STILL be waiting on prevLSN.
@@ -5109,21 +5151,21 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	// snapshotPauseWrites, and completes.
 	prim.SetCommittedLSN(prevLSN)
 	releaseLSN(prevLSN)
-	if err := <-prevOp.errCh; err != nil {
+	if err := recvErr(prevOp.errCh, "result of step 2"); err != nil {
 		t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
 	}
 	committedSteps++
 
-	if err := <-snapDone; err != nil {
+	if err := recvErr(snapDone, "FlushDirtyForSnapshot result for part A"); err != nil {
 		t.Fatalf("FlushDirtyForSnapshot Part A: %v", err)
 	}
 
 	// Once FlushDirtyForSnapshot released snapshotPauseWrites, the paused
 	// probe write must unblock, enter ReplicationHook, and succeed cleanly.
-	pausedLSN := <-entered
+	pausedLSN := recvLSN(entered, "probe write in ReplicationHook after the write pause ended")
 	prim.SetCommittedLSN(pausedLSN)
 	releaseLSN(pausedLSN)
-	if err := <-pausedOp.errCh; err != nil {
+	if err := recvErr(pausedOp.errCh, "result of the probe write"); err != nil {
 		t.Fatalf("SaveStep paused op (lsn=%d) failed: %v", pausedLSN, err)
 	}
 	if committedSteps < 2 {
@@ -5224,7 +5266,11 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	go func() {
 		flushRunDone <- prim.FlushRun(id2.RunID)
 	}()
-	<-coldFS.entered
+	select {
+	case <-coldFS.entered:
+	case <-time.After(waitBound):
+		t.Fatalf("FlushRun(id2) did not reach the cold write after %v", waitBound)
+	}
 
 	snap2Done := make(chan error, 1)
 	go func() {
@@ -5241,10 +5287,10 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 	// Release coldFS write -> FlushRun transitions id2 to TierCold and notifies
 	// flushEpoch -> FlushDirtyForSnapshot completes cleanly.
 	close(coldFS.release)
-	if err := <-flushRunDone; err != nil {
+	if err := recvErr(flushRunDone, "FlushRun(id2) result"); err != nil {
 		t.Fatalf("FlushRun(id2): %v", err)
 	}
-	if err := <-snap2Done; err != nil {
+	if err := recvErr(snap2Done, "FlushDirtyForSnapshot result for part B"); err != nil {
 		t.Fatalf("FlushDirtyForSnapshot Part B: %v", err)
 	}
 
