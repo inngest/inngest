@@ -60,6 +60,10 @@ type finHarness struct {
 	optedIn  map[string]bool
 	envSteps int
 	trace    []finObs
+	// trackerLags skips the tracker-against-table comparison in observe.  a test
+	// sets it while the run tracker counts a job that is gone from the table,
+	// which is the state a reconcile record repairs.
+	trackerLags bool
 }
 
 const (
@@ -534,7 +538,7 @@ func (h *finHarness) observe(action string, params map[string]any) {
 					live = append(live, n)
 				}
 			}
-			if !slices.Equal(items, live) {
+			if !h.trackerLags && !slices.Equal(items, live) {
 				t.Fatalf("after %s: tracker counts %v for %s, the table has live jobs %v", action, items, r, live)
 			}
 			rec = map[string]any{

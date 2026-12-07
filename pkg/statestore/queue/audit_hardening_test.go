@@ -1193,7 +1193,9 @@ func TestShardCluster_AdvanceCommitFinishNeverSilentNilOutcome(t *testing.T) {
 		t.Fatalf("waitOverlayOutcome(uncommitted on non-stage-only log) = %+v, want ErrMutationOutcomeUnknown", out)
 	}
 
-	// Verify post-commit ErrArenaFull is wrapped in ErrMutationOutcomeUnknown.
+	// a post-commit ErrArenaFull must match ErrMutationOutcomeUnknown and must
+	// not match ErrArenaFull, so the caller never treats a committed record as
+	// a clean reject.
 	ll := NewLocalLog()
 	smallTbl, err := NewTable(TableOptions{
 		Log:           ll,
@@ -1230,8 +1232,8 @@ func TestShardCluster_AdvanceCommitFinishNeverSilentNilOutcome(t *testing.T) {
 	err = smallTbl.CancelItem(ctx, CancelItemReq{
 		Pointer: ptr, ItemIDHash: HashItemID([]byte("fill")), GroupID: gid,
 	})
-	if !errors.Is(err, ErrMutationOutcomeUnknown) || !errors.Is(err, ErrArenaFull) {
-		t.Fatalf("post-commit ErrArenaFull = %v, want wrapped in ErrMutationOutcomeUnknown", err)
+	if !postCommitUnknownWith(err, ErrArenaFull) {
+		t.Fatalf("post-commit ErrArenaFull = %v, want ErrMutationOutcomeUnknown that does not match ErrArenaFull", err)
 	}
 }
 

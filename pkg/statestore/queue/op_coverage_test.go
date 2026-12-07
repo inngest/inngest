@@ -379,29 +379,41 @@ func opProbeMutation(op Op, itemHash ItemKey, gid [16]byte, ptr PointerKey) Muta
 }
 
 // tableAPIOps lists the WAL ops that each Table method can write.  the gate
-// uses it for semantics_conformance_test.go, whose trace mapping observes
-// Table method calls and not WAL records.
+// uses it for the QueueSemantics.tla trace tests in semanticsTraceFiles, whose
+// trace mapping observes Table method calls and not WAL records.
 var tableAPIOps = map[string][]Op{
-	"Enqueue":          {OpEnqueue, OpSetScopePriority},
-	"ClaimBatch":       {OpClaim, OpUnparkBucket},
-	"ExtendLease":      {OpExtendLease},
-	"ConfirmLease":     {OpExtendLease},
-	"AckLease":         {OpAckLease},
-	"CommitLease":      {OpAckLease, OpEnqueue},
-	"UnclaimAndPark":   {OpUnclaim, OpParkBucket},
-	"Requeue":          {OpRequeue},
-	"Scavenge":         {OpRequeue, OpAckLease},
-	"CancelGroup":      {OpCancelGroup},
-	"CancelItem":       {OpCancelItem},
-	"CancelPointer":    {OpCancelPointer},
-	"BulkCancel":       {OpBulkCancel},
-	"UnparkExpired":    {OpUnparkBucket},
-	"WakeGroup":        {OpUnparkBucket},
-	"SetScopePriority": {OpSetScopePriority},
-	"PauseScope":       {OpPauseScope},
-	"UnpauseScope":     {OpUnpauseScope},
-	"MutateItemByID":   {OpMutateItemByID},
-	"ReleaseSingleton": {OpReleaseSingleton},
+	"Enqueue":                 {OpEnqueue, OpSetScopePriority},
+	"ClaimBatch":              {OpClaim, OpUnparkBucket},
+	"ExtendLease":             {OpExtendLease},
+	"ConfirmLease":            {OpExtendLease},
+	"AckLease":                {OpAckLease},
+	"CommitLease":             {OpAckLease, OpEnqueue},
+	"UnclaimAndPark":          {OpUnclaim, OpParkBucket},
+	"Requeue":                 {OpRequeue},
+	"Scavenge":                {OpRequeue, OpAckLease},
+	"CancelGroup":             {OpCancelGroup},
+	"CancelItem":              {OpCancelItem},
+	"CancelPointer":           {OpCancelPointer},
+	"BulkCancel":              {OpBulkCancel},
+	"UnparkExpired":           {OpUnparkBucket},
+	"WakeGroup":               {OpUnparkBucket},
+	"SetScopePriority":        {OpSetScopePriority},
+	"PauseScope":              {OpPauseScope},
+	"UnpauseScope":            {OpUnpauseScope},
+	"MutateItemByID":          {OpMutateItemByID},
+	"ReleaseSingleton":        {OpReleaseSingleton},
+	"ReconcileRunTrackerTick": {OpReconcileRun, OpTrackerDigest},
+	"ReconcileRunTracker":     {OpReconcileRun},
+	"StageTrackerDigest":      {OpTrackerDigest},
+}
+
+// semanticsTraceFiles are the tests that check real Table traces against
+// QueueSemantics.tla.  finalize_conformance_test.go and
+// finalize_reconcile_conformance_test.go check FinSpec traces.
+var semanticsTraceFiles = []string{
+	"semantics_conformance_test.go",
+	"finalize_conformance_test.go",
+	"finalize_reconcile_conformance_test.go",
 }
 
 func parseTestFile(t *testing.T, name string) *ast.File {
@@ -414,21 +426,23 @@ func parseTestFile(t *testing.T, name string) *ast.File {
 }
 
 // semanticsMappedOps returns the ops that the Table method calls in
-// semantics_conformance_test.go can write, read from the source.
+// semanticsTraceFiles can write, read from the source.
 func semanticsMappedOps(t *testing.T) map[Op]bool {
 	out := make(map[Op]bool)
-	ast.Inspect(parseTestFile(t, "semantics_conformance_test.go"), func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-			for _, op := range tableAPIOps[sel.Sel.Name] {
-				out[op] = true
+	for _, name := range semanticsTraceFiles {
+		ast.Inspect(parseTestFile(t, name), func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
 			}
-		}
-		return true
-	})
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+				for _, op := range tableAPIOps[sel.Sel.Name] {
+					out[op] = true
+				}
+			}
+			return true
+		})
+	}
 	return out
 }
 
@@ -476,14 +490,20 @@ var opCoverageWaivers = map[string]map[Op]string{
 	"differential": {
 		OpCancelPointer:    "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
 		OpReleaseSingleton: "singleton lock operations are verified by singleton_test.go, semantics_conformance_test.go, and 3-node cluster parity tests.",
+		OpReconcileRun:     genNoTracker,
+		OpTrackerDigest:    genNoTracker,
 	},
 	"realcold": {
 		OpCancelPointer:    "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
 		OpReleaseSingleton: "singleton lock operations are verified by singleton_test.go, semantics_conformance_test.go, and 3-node cluster parity tests.",
+		OpReconcileRun:     genNoTracker,
+		OpTrackerDigest:    genNoTracker,
 	},
 	"simfs": {
 		OpCancelPointer:    "CancelPointer tombstones the whole pointer and every generator reuses a fixed set of pointers.  arena_test.go and provisional_lease_test.go test CancelPointer directly.",
 		OpReleaseSingleton: "singleton lock operations are verified by singleton_test.go, semantics_conformance_test.go, and 3-node cluster parity tests.",
+		OpReconcileRun:     genNoTracker,
+		OpTrackerDigest:    genNoTracker,
 	},
 	"pipeline": {
 		OpExtendLease:      "QueuePipeline.tla models the WAL record, overlay and cold copy of one item.  a lease extension changes no field that the spec tracks.",
@@ -495,11 +515,10 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpUnpauseScope:     "unpausing changes pointer readiness, which QueuePipeline.tla does not model.",
 		OpMutateItemByID:   "QueuePipeline.tla has no mutate action.  QueueWorkConservation.tla models MutateItemByID against the cold copy.",
 		OpReleaseSingleton: "QueuePipeline.tla does not model singleton locks; QueueSemantics.tla models singleton lock lifecycle and ReleaseSingleton.",
+		OpReconcileRun:     "QueuePipeline.tla models the WAL record, overlay and cold copy of one customer item.  a reconcile record changes the run tracker and the run's finalize job.  QueueSemantics.tla models it as TrkReconcile.",
+		OpTrackerDigest:    "a digest record changes no item.  it compares the run tracker digest of each replica, which QueuePipeline.tla does not model.",
 	},
-	"semantics": {
-		OpCancelGroup: "QueueSemantics.tla has a CancelGroup action, but the trace in semantics_conformance_test.go never calls CancelGroup.  the three generators issue it.",
-		OpBulkCancel:  "QueueSemantics.tla has a BulkCancel action, but the trace in semantics_conformance_test.go never calls BulkCancel.  the three generators issue it.",
-	},
+	"semantics": {},
 	"workconservation": {
 		OpExtendLease:      wcLeaseOnly,
 		OpUnclaim:          wcLeaseOnly,
@@ -513,6 +532,8 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpPauseScope:       wcReadinessOnly,
 		OpUnpauseScope:     wcReadinessOnly,
 		OpReleaseSingleton: "QueueWorkConservation.tla models item tiering and cold copies, not singleton locks.",
+		OpReconcileRun:     "QueueWorkConservation.tla models item tiering and cold copies, not the run tracker.  QueueSemantics.tla models the reconcile record as TrkReconcile.",
+		OpTrackerDigest:    "QueueWorkConservation.tla models item tiering and cold copies, not the run tracker digest.",
 	},
 }
 
@@ -520,6 +541,7 @@ const (
 	wcLeaseOnly     = "QueueWorkConservation.tla models the tier and cold copy of each item.  this op changes only lease fields of an InProg item, and the trace never writes it."
 	wcNoCancel      = "QueueWorkConservation.tla has no cancel action.  QueueSemantics.tla and QueuePipeline.tla model cancel."
 	wcReadinessOnly = "this op changes pointer readiness or dispatch order, which QueueWorkConservation.tla does not model."
+	genNoTracker    = "the generators enqueue no FinalizeOnEmpty job, so the run tracker is empty and a reconcile pass stages nothing.  finalize_reconcile_conformance_test.go checks this op against QueueSemantics.tla."
 )
 
 func TestOpCoverageGate(t *testing.T) {
