@@ -4080,20 +4080,21 @@ func TestKVShardOverlayFullCommitDeadlockBreaksAndDrains(t *testing.T) {
 		require.Zero(t, f.CommittedLSN(), "precondition: overlay filled while uncommitted")
 		require.Zero(t, fCoord.WAL().CommittedLSN(f.ShardID()))
 
-		// Next batch exceeds overlay budget while leaderCommittedLSN advances past
-		// the already-durable WAL prefix. Must return ErrOverlayFull AND still
-		// advance CommittedLSN + WAL.CommittedLSN on the durable prefix so the
-		// commit-persist/applier loop can drain the overlay instead of deadlocking.
+		// a rejected batch never reaches the WAL prefix check, so the shard cannot
+		// know that its local prefix matches the leader.  the commit watermark
+		// stays put and the follower sends its verified commit in a second call.
 		pressureBefore := pressureHits.Load()
 		err = f.ApplyReplicatedWithCommit(recs[2:3], recs[2].LSN)
 		require.ErrorIs(t, err, kvstore.ErrOverlayFull)
 		require.Equal(t, durableBefore, f.DurableLSN(), "rejected batch must not append to WAL")
-		require.Equal(t, durableBefore, f.CommittedLSN(), "CommittedLSN must advance on already-durable prefix before returning ErrOverlayFull")
-		require.Equal(t, durableBefore, fCoord.WAL().CommittedLSN(f.ShardID()), "WAL.RecordCommittedLSN must record durable prefix commit")
+		require.Zero(t, f.CommittedLSN(), "rejected batch must not advance CommittedLSN")
+		require.Zero(t, fCoord.WAL().CommittedLSN(f.ShardID()), "rejected batch must not record a commit")
 		require.Greater(t, pressureHits.Load(), pressureBefore, "OnOverlayPressure must fire to wake commit-persist loop")
 
-		// Persist the recorded commit watermark and wake the background applier;
-		// the overlay must drain to 0 without any separate commit-only heartbeat.
+		// the verified commit-only call advances the durable prefix and the
+		// applier drains the overlay.
+		require.NoError(t, f.ApplyReplicatedWithCommit(nil, durableBefore))
+		require.Equal(t, durableBefore, f.CommittedLSN())
 		require.NoError(t, fCoord.WAL().PersistCommittedAll())
 		f.NotifyPersistedCommit()
 		require.Eventually(t, func() bool {
