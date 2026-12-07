@@ -1352,6 +1352,11 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 	}
 
 	delta := sess.isDeltaMode()
+	// Detach the live tail subscriber BEFORE checking IsOverflowed so no
+	// concurrent write can overflow the subscriber between the check and
+	// closeAndUnpin's unsubscribe (DetachSubscriber preserves any prior
+	// overflow mark).
+	sess.stopLiveSubscription(r.tail)
 	overflowDetected := false
 	if !req.Abort && r.tail.IsOverflowed(sess.subID) {
 		overflowDetected = true
@@ -1781,7 +1786,10 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		LocalPrefixHash:   localHash,
 		NeedsFullSnapshot: needsFull,
 	})
-	startCtx, cancelStart := withClockTimeout(catchupCtx, r.cfg.Clock, r.catchupRPCTimeout())
+	// Match armCatchupWatchdog's wider 4x phase3Timeout for MsgCatchupStartReq
+	// so legitimate dirty-run FlushForSnapshot or 36 MiB WAL delta scans do not
+	// falsely time out at a single per-chunk CatchupStallTimeout window.
+	startCtx, cancelStart := withClockTimeout(catchupCtx, r.cfg.Clock, 4*r.catchupRPCTimeout())
 	respID, respPayload, releaseResp, err := callBulkPooled(startCtx, r.cfg.Transport, primaryAddr, MsgCatchupStartReq, startPayload)
 	err = clockTimeoutErr(startCtx, catchupCtx, err)
 	cancelStart()

@@ -451,19 +451,21 @@ func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T)
 	}
 }
 
-// TestCatchupRPCTimeoutUnblocksStalledPrimary verifies P2-2: hung CatchupStart,
-// CatchupBlockChunk, and CatchupDone RPCs each time out cleanly at
-// CatchupStallTimeout with context.DeadlineExceeded, release CatchupSem, and
-// emit the matching follower catchup_failures_total reason.
+// TestCatchupRPCTimeoutUnblocksStalledPrimary verifies P2-2 and MEDIUM #6:
+// hung CatchupStart (4*CatchupStallTimeout), CatchupBlockChunk (1x), and
+// CatchupDone (1x) RPCs each time out cleanly at their bound with
+// context.DeadlineExceeded, release CatchupSem, and emit the matching follower
+// catchup_failures_total reason.
 func TestCatchupRPCTimeoutUnblocksStalledPrimary(t *testing.T) {
 	cases := []struct {
 		name         string
 		hangMsgID    uint8
+		timeoutMult  int
 		expectReason string
 	}{
-		{name: "catchup_start_hangs", hangMsgID: MsgCatchupStartReq, expectReason: catchupFailStartRPC},
-		{name: "catchup_chunk_hangs", hangMsgID: MsgCatchupBlockChunkReq, expectReason: catchupFailChunkCopy},
-		{name: "catchup_done_hangs", hangMsgID: MsgCatchupDoneReq, expectReason: catchupFailDoneRPC},
+		{name: "catchup_start_hangs", hangMsgID: MsgCatchupStartReq, timeoutMult: 4, expectReason: catchupFailStartRPC},
+		{name: "catchup_chunk_hangs", hangMsgID: MsgCatchupBlockChunkReq, timeoutMult: 1, expectReason: catchupFailChunkCopy},
+		{name: "catchup_done_hangs", hangMsgID: MsgCatchupDoneReq, timeoutMult: 1, expectReason: catchupFailDoneRPC},
 	}
 
 	for _, tc := range cases {
@@ -533,8 +535,21 @@ func TestCatchupRPCTimeoutUnblocksStalledPrimary(t *testing.T) {
 				t.Fatalf("timed out waiting for hung RPC msgID=%d", tc.hangMsgID)
 			}
 
-			// Advance simulated clock past CatchupStallTimeout (100ms).
-			clk.Advance(150 * time.Millisecond)
+			if tc.timeoutMult > 1 {
+				// Advance past 1x CatchupStallTimeout (100ms) and verify
+				// MsgCatchupStartReq does NOT prematurely time out before 4x.
+				clk.Advance(150 * time.Millisecond)
+				select {
+				case gotErr := <-errCh:
+					t.Fatalf("MsgCatchupStartReq timed out prematurely before 4*CatchupStallTimeout: %v", gotErr)
+				case <-time.After(30 * time.Millisecond):
+				}
+				// Advance past 4*CatchupStallTimeout (400ms total).
+				clk.Advance(300 * time.Millisecond)
+			} else {
+				// Advance simulated clock past CatchupStallTimeout (100ms).
+				clk.Advance(150 * time.Millisecond)
+			}
 
 			select {
 			case gotErr := <-errCh:
@@ -817,6 +832,256 @@ func TestCatchupDisableSyncAndFailureMetrics(t *testing.T) {
 		afterPrimOverflow, _ := clusterMetricValue(t, "inngest_statestore_catchup_failures_total", primaryOverflowTags)
 		if afterPrimOverflow <= beforePrimOverflow {
 			t.Fatalf("primary tail_overflow catchup_failures_total did not increment: before=%d after=%d", beforePrimOverflow, afterPrimOverflow)
+		}
+	})
+}
+
+// TestCatchupStartSlowFlushSucceedsWithinWidenedTimeout verifies MEDIUM #6:
+// MsgCatchupStartReq uses 4 * CatchupStallTimeout so a legitimate slow
+// FlushForSnapshot or large WAL delta scan (> 1x stall timeout, < 4x) completes
+// cleanly instead of spuriously timing out.
+func TestCatchupStartSlowFlushSucceedsWithinWidenedTimeout(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	defer func() { _ = coord.Close() }()
+	mt := NewMemTransport(clk)
+
+	const stallTimeout = 100 * time.Millisecond
+	primary, follower := setupRF1PrimaryAndCatchupFollower(
+		t, clk, coord, mt,
+		structuralNodeOpts{shardID: 1, catchupStallTimeout: stallTimeout},
+		structuralNodeOpts{shardID: 1, catchupStallTimeout: stallTimeout},
+	)
+	defer primary.close()
+	defer follower.close()
+
+	id, err := structuralCreateRun(ctx, primary.eng, 6001, "slow-start-seed")
+	if err != nil {
+		t.Fatalf("seed create: %v", err)
+	}
+	if err := primary.eng.FlushRun(id); err != nil {
+		t.Fatalf("FlushRun: %v", err)
+	}
+
+	startEntered := make(chan struct{}, 1)
+	releaseStart := make(chan struct{})
+	var delayOnce sync.Once
+	mt.Register(primary.addr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		if msgID == MsgCatchupStartReq {
+			var shouldDelay bool
+			delayOnce.Do(func() { shouldDelay = true })
+			if shouldDelay {
+				startEntered <- struct{}{}
+				select {
+				case <-releaseStart:
+				case <-rpcCtx.Done():
+					return 0, nil, rpcCtx.Err()
+				}
+			}
+		}
+		return primary.replica.HandleRPC(rpcCtx, msgID, payload)
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- follower.replica.RunFullCatchup(ctx, primary.addr, sim.NewSimFS(sim.NewRand(16001)))
+	}()
+
+	select {
+	case <-startEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for MsgCatchupStartReq")
+	}
+
+	// Simulate a 2.5 * CatchupStallTimeout (250ms) dirty-run flush before
+	// releasing the response; under the old 1x timeout this failed with
+	// context.DeadlineExceeded.
+	clk.Advance(250 * time.Millisecond)
+	close(releaseStart)
+
+	select {
+	case gotErr := <-errCh:
+		if gotErr != nil {
+			t.Fatalf("RunFullCatchup failed during slow start (< 4*CatchupStallTimeout): %v", gotErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for RunFullCatchup to finish")
+	}
+
+	waitStructuralCondition(t, 5*time.Second, "follower expanded into InSync", func() bool {
+		r, _ := coord.Table().Shard(1)
+		return slices.Contains(r.InSync, follower.id)
+	})
+}
+
+// TestCatchupDoneDetachesSubscriptionBeforeOverflowCheck verifies LOW #9:
+// HandleCatchupDone calls sess.stopLiveSubscription(r.tail) BEFORE checking
+// r.tail.IsOverflowed(sess.subID), both eliminating post-arrival overflow races
+// during shutdown and preserving genuine prior overflow marks.
+func TestCatchupDoneDetachesSubscriptionBeforeOverflowCheck(t *testing.T) {
+	t.Run("preserves_prior_overflow", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		coord := NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+		mt := NewMemTransport(clk)
+
+		primary, follower := setupRF1PrimaryAndCatchupFollower(
+			t, clk, coord, mt,
+			structuralNodeOpts{shardID: 1, catchupLiveBufSize: 2},
+			structuralNodeOpts{shardID: 1},
+		)
+		defer primary.close()
+		defer follower.close()
+
+		liveBlocked := make(chan struct{}, 1)
+		var blockOnce sync.Once
+		mt.Register(follower.addr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == MsgCatchupLiveBatch {
+				var shouldBlock bool
+				blockOnce.Do(func() { shouldBlock = true })
+				if shouldBlock {
+					liveBlocked <- struct{}{}
+					<-rpcCtx.Done()
+					return 0, nil, rpcCtx.Err()
+				}
+			}
+			return follower.replica.HandleRPC(rpcCtx, msgID, payload)
+		})
+
+		row, _ := coord.Table().Shard(1)
+		startResp := primary.replica.HandleCatchupStart(ctx, CatchupStartReqMsg{
+			ShardID:           1,
+			Epoch:             row.Epoch,
+			Term:              row.Term,
+			SessionID:         7701,
+			FollowerID:        follower.id,
+			FollowerAddr:      follower.addr,
+			NeedsFullSnapshot: true,
+		})
+		if !startResp.OK {
+			t.Fatalf("HandleCatchupStart failed: %+v", startResp)
+		}
+
+		// Trigger and block live stream RPC, then overflow CatchupLiveBufSize=2.
+		if _, err := structuralCreateRun(ctx, primary.eng, 7001, "block-trigger"); err != nil {
+			t.Fatalf("trigger write: %v", err)
+		}
+		select {
+		case <-liveBlocked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for live stream RPC to block")
+		}
+		for i := uint64(1); i <= 10; i++ {
+			if _, err := structuralCreateRun(ctx, primary.eng, 7010+i, fmt.Sprintf("pre-overflow-%d", i)); err != nil {
+				t.Fatalf("overflow write %d: %v", i, err)
+			}
+		}
+
+		// HandleCatchupDone must detach first yet STILL detect the prior overflow
+		// and reject the session with ErrCatchupStalled.
+		doneResp := primary.replica.HandleCatchupDone(CatchupDoneReqMsg{
+			ShardID:        1,
+			SessionID:      7701,
+			FollowerID:     follower.id,
+			FollowerBootID: "boot-" + follower.id,
+			AppliedLSN:     startResp.SnapLSN,
+			Abort:          false,
+		})
+		if doneResp.OK {
+			t.Fatalf("HandleCatchupDone must reject already-overflowed session, got OK=true")
+		}
+		if primary.replica.Tail().OverflowedSubscribers() == 0 {
+			t.Fatal("expected Tail.OverflowedSubscribers() > 0")
+		}
+	})
+
+	t.Run("detaches_before_check_under_concurrent_writes", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		coord := NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+		mt := NewMemTransport(clk)
+
+		primary, follower := setupRF1PrimaryAndCatchupFollower(
+			t, clk, coord, mt,
+			structuralNodeOpts{shardID: 1, catchupLiveBufSize: 2},
+			structuralNodeOpts{shardID: 1},
+		)
+		defer primary.close()
+		defer follower.close()
+
+		liveBlocked := make(chan struct{}, 1)
+		rpcCanceled := make(chan struct{}, 1)
+		var blockOnce sync.Once
+		var burstErr atomic.Value
+		mt.Register(follower.addr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			if msgID == MsgCatchupLiveBatch {
+				var shouldBlock bool
+				blockOnce.Do(func() { shouldBlock = true })
+				if shouldBlock {
+					liveBlocked <- struct{}{}
+					<-rpcCtx.Done()
+					// Burst 10 writes right as closeAndUnpin cancels the live
+					// stream RPC: because HandleCatchupDone already detached the
+					// subscriber before IsOverflowed and closeAndUnpin, zero tail
+					// overflows can occur!
+					for i := uint64(1); i <= 10; i++ {
+						if _, wErr := structuralCreateRun(ctx, primary.eng, 8100+i, fmt.Sprintf("post-detach-%d", i)); wErr != nil {
+							burstErr.Store(wErr)
+							break
+						}
+					}
+					rpcCanceled <- struct{}{}
+					return 0, nil, rpcCtx.Err()
+				}
+			}
+			return follower.replica.HandleRPC(rpcCtx, msgID, payload)
+		})
+
+		row, _ := coord.Table().Shard(1)
+		startResp := primary.replica.HandleCatchupStart(ctx, CatchupStartReqMsg{
+			ShardID:           1,
+			Epoch:             row.Epoch,
+			Term:              row.Term,
+			SessionID:         7702,
+			FollowerID:        follower.id,
+			FollowerAddr:      follower.addr,
+			NeedsFullSnapshot: true,
+		})
+		if !startResp.OK {
+			t.Fatalf("HandleCatchupStart failed: %+v", startResp)
+		}
+
+		// Write 1 record to park runCatchupLiveStream inside the blocked RPC
+		// (0 queued records in sub.ch, so NOT overflowed).
+		if _, err := structuralCreateRun(ctx, primary.eng, 8001, "park-live"); err != nil {
+			t.Fatalf("park write: %v", err)
+		}
+		select {
+		case <-liveBlocked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for live stream RPC to block")
+		}
+
+		doneResp := primary.replica.HandleCatchupDone(CatchupDoneReqMsg{
+			ShardID:        1,
+			SessionID:      7702,
+			FollowerID:     follower.id,
+			FollowerBootID: "boot-" + follower.id,
+			AppliedLSN:     startResp.SnapLSN,
+			Abort:          false,
+		})
+		<-rpcCanceled
+		if v := burstErr.Load(); v != nil {
+			t.Fatalf("burst write failed: %v", v)
+		}
+		if !doneResp.OK {
+			t.Fatalf("HandleCatchupDone failed unexpectedly: %+v", doneResp)
+		}
+		if got := primary.replica.Tail().OverflowedSubscribers(); got != 0 {
+			t.Fatalf("expected 0 OverflowedSubscribers after early detach, got %d", got)
 		}
 	})
 }

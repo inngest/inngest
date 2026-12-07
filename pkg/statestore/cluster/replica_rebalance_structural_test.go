@@ -323,6 +323,226 @@ func TestReplicaRebalanceStuckMoveTimesOutAndDoesNotWedgeOtherShards(t *testing.
 	require.NotContains(t, coord.Table().Shards[shardA].Replicas, "n4")
 }
 
+// TestReplicaRebalanceFailoverFallbackIdentifiesStuckNonInSyncTarget verifies
+// MEDIUM #5: after controller leader failover mid-voluntary-RF+1-move, when
+// rawCounts give the stuck non-InSync target equal or higher replica count than
+// an InSync peer, pickFallbackReplicaMove prefers the !inSync replica as toNode
+// so the new controller cleanly aborts it back to RF=3 after DefaultReplicaMoveTimeout.
+func TestReplicaRebalanceFailoverFallbackIdentifiesStuckNonInSyncTarget(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	t.Cleanup(func() { _ = coord.Close() })
+
+	nodes := []NodeRow{
+		{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "n3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+	_, err := coord.Propose(ctx, Command{
+		Type:         CmdInit,
+		RF:           3,
+		NumRunShards: 4,
+		Nodes:        nodes,
+	})
+	require.NoError(t, err)
+	confirmAllShardBarriers(t, coord)
+
+	n4 := NodeRow{ID: "n4", Addr: "n4:9000", AZ: "az-a", BootID: "b4"}
+	_, err = coord.Propose(ctx, Command{Type: CmdRegisterNode, Node: n4})
+	require.NoError(t, err)
+	nodes = append(nodes, n4)
+
+	// Direct unit verification of pickFallbackReplicaMove for both equal-count
+	// and higher-count (Expanding) non-InSync targets.
+	unitCtrl := NewController(coord, ControllerConfig{Clock: clk})
+	unitTbl := coord.Table()
+	equalSh := ShardRow{
+		ShardID:  100,
+		Kind:     ShardKindRun,
+		Primary:  "n1",
+		Replicas: []string{"n1", "n2", "n3", "n4"},
+		InSync:   []string{"n1", "n2", "n3"},
+	}
+	from, to := unitCtrl.pickFallbackReplicaMove(unitTbl, equalSh, map[string]int{
+		"n1": 4,
+		"n2": 3,
+		"n3": 3,
+		"n4": 3, // equal to InSync peers n2/n3 and lexically greater ("n4" > "n2")
+	})
+	require.Equal(t, "n1", from)
+	require.Equal(t, "n4", to, "equal-count non-InSync target must be selected as toNode over InSync peers")
+
+	higherExpandingSh := ShardRow{
+		ShardID:   101,
+		Kind:      ShardKindRun,
+		Primary:   "n1",
+		Replicas:  []string{"n1", "n2", "n3", "n4"},
+		InSync:    []string{"n1", "n2", "n3"},
+		Expanding: []string{"n4"},
+	}
+	from, to = unitCtrl.pickFallbackReplicaMove(unitTbl, higherExpandingSh, map[string]int{
+		"n1": 4,
+		"n2": 2, // strictly lower count than non-InSync target n4!
+		"n3": 3,
+		"n4": 3,
+	})
+	require.Equal(t, "n1", from)
+	require.Equal(t, "n4", to, "higher-count non-InSync Expanding target must be selected as toNode over lower-count InSync peer")
+
+	// End-to-end controller failover scenario:
+	// Arrange the 4 shards so that:
+	//   - Shard s1: Replicas [n1, n2, n3, n4], InSync [n1, n2, n3] (stuck voluntary RF+1 target n4)
+	//   - Shard s2: Replicas [n1, n2, n4], InSync [n1, n2, n4] (moved off n3 onto n4)
+	//   - Shard s3: Replicas [n1, n3, n4], InSync [n1, n3, n4] (moved off n2 onto n4)
+	//   - Shard s4: Replicas [n1, n2, n3], InSync [n1, n2, n3]
+	// Resulting rawCounts: n1=4, n2=3, n3=3, n4=3 (stuck non-InSync target n4
+	// has equal count to InSync peers n2 and n3 and lexically greater ID!).
+	bootByID := map[string]string{"n1": "b1", "n2": "b2", "n3": "b3", "n4": "b4"}
+	moveShardOff := func(sid uint32, dropNode string) {
+		t.Helper()
+		sh := coord.Table().Shards[sid]
+		_, pErr := coord.Propose(ctx, Command{
+			Type:          CmdAddReplica,
+			ShardID:       sid,
+			ExpectedEpoch: sh.Epoch,
+			NodeID:        "n4",
+		})
+		require.NoError(t, pErr)
+		sh = coord.Table().Shards[sid]
+		_, pErr = coord.Propose(ctx, Command{
+			Type:            CmdBeginExpand,
+			ShardID:         sid,
+			ExpectedEpoch:   sh.Epoch,
+			ExpectedTerm:    sh.Term,
+			NodeID:          "n4",
+			ProposerNodeID:  sh.Primary,
+			ProposerBootID:  sh.PrimaryBootID,
+			CandidateBootID: "b4",
+		})
+		require.NoError(t, pErr)
+		sh = coord.Table().Shards[sid]
+		_, pErr = coord.Propose(ctx, Command{
+			Type:            CmdExpandInSync,
+			ShardID:         sid,
+			ExpectedEpoch:   sh.Epoch,
+			ExpectedTerm:    sh.Term,
+			NodeID:          "n4",
+			ProposerNodeID:  sh.Primary,
+			ProposerBootID:  sh.PrimaryBootID,
+			CandidateBootID: "b4",
+		})
+		require.NoError(t, pErr)
+		sh = coord.Table().Shards[sid]
+		if sh.Primary == dropNode {
+			_, pErr = coord.Propose(ctx, Command{
+				Type:            CmdTransferPrimary,
+				ShardID:         sid,
+				ExpectedEpoch:   sh.Epoch,
+				ExpectedTerm:    sh.Term,
+				ProposerNodeID:  dropNode,
+				ProposerBootID:  sh.PrimaryBootID,
+				FromNode:        dropNode,
+				ToNode:          "n1",
+				CandidateBootID: bootByID["n1"],
+			})
+			require.NoError(t, pErr)
+			sh = coord.Table().Shards[sid]
+			_, pErr = coord.Propose(ctx, Command{
+				Type:           CmdConfirmTermBarrier,
+				ShardID:        sid,
+				ExpectedEpoch:  sh.Epoch,
+				ExpectedTerm:   sh.Term,
+				NodeID:         sh.Primary,
+				ProposerNodeID: sh.Primary,
+				ProposerBootID: sh.PrimaryBootID,
+				Term:           sh.Term,
+			})
+			require.NoError(t, pErr)
+			sh = coord.Table().Shards[sid]
+		}
+		_, pErr = coord.Propose(ctx, Command{
+			Type:           CmdShrinkInSync,
+			ShardID:        sid,
+			ExpectedEpoch:  sh.Epoch,
+			ExpectedTerm:   sh.Term,
+			ProposerNodeID: sh.Primary,
+			ProposerBootID: sh.PrimaryBootID,
+			NodeID:         dropNode,
+		})
+		require.NoError(t, pErr)
+		sh = coord.Table().Shards[sid]
+		_, pErr = coord.Propose(ctx, Command{
+			Type:          CmdRemoveReplica,
+			ShardID:       sid,
+			ExpectedEpoch: sh.Epoch,
+			NodeID:        dropNode,
+		})
+		require.NoError(t, pErr)
+	}
+
+	sids := slices.Clone(coord.Table().RunShardIDs)
+	require.Len(t, sids, 4)
+	s1, s2, s3 := sids[0], sids[1], sids[2]
+	moveShardOff(s2, "n3")
+	moveShardOff(s3, "n2")
+
+	// Start an RF+1 voluntary move on s1 onto n4 that gets stuck before InSync.
+	sh1 := coord.Table().Shards[s1]
+	_, err = coord.Propose(ctx, Command{
+		Type:          CmdAddReplica,
+		ShardID:       s1,
+		ExpectedEpoch: sh1.Epoch,
+		NodeID:        "n4",
+	})
+	require.NoError(t, err)
+
+	// Verify exact rawCounts precondition: n1=4, n2=3, n3=3, n4=3, and n4 is not InSync on s1.
+	counts := map[string]int{}
+	for _, sid := range sids {
+		for _, rid := range coord.Table().Shards[sid].Replicas {
+			counts[rid]++
+		}
+	}
+	require.Equal(t, map[string]int{"n1": 4, "n2": 3, "n3": 3, "n4": 3}, counts)
+	require.NotContains(t, coord.Table().Shards[s1].InSync, "n4")
+
+	// Simulate controller leader failover: brand-new Controller with zero in-memory
+	// activeReplicaMoves and default ReplicaMoveTimeout (DefaultReplicaMoveTimeout).
+	failoverCtrl := NewController(coord, ControllerConfig{
+		Clock:                   clk,
+		DisablePrimaryRebalance: true,
+	})
+
+	// First step lazily records startedAt for s1 with toNode="n4".
+	reportAllNodesHealthy(t, coord, nodes)
+	require.NoError(t, failoverCtrl.Step(ctx))
+	require.Len(t, coord.Table().Shards[s1].Replicas, 4)
+
+	// Advance up to just before DefaultReplicaMoveTimeout while keeping all nodes live:
+	// s1 must remain RF+1 with all 3 InSync replicas intact.
+	const stepSize = 5 * time.Second
+	for elapsed := time.Duration(0); elapsed+stepSize < DefaultReplicaMoveTimeout; elapsed += stepSize {
+		clk.Advance(stepSize)
+		reportAllNodesHealthy(t, coord, nodes)
+		require.NoError(t, failoverCtrl.Step(ctx))
+		cur := coord.Table().Shards[s1]
+		require.Len(t, cur.Replicas, 4, "s1 must remain RF+1 before DefaultReplicaMoveTimeout (elapsed=%v)", elapsed+stepSize)
+		require.Len(t, cur.InSync, 3)
+	}
+
+	// Cross DefaultReplicaMoveTimeout: failover controller MUST identify stuck
+	// non-InSync target n4 and abort it cleanly back to RF=3.
+	clk.Advance(2 * stepSize)
+	reportAllNodesHealthy(t, coord, nodes)
+	require.NoError(t, failoverCtrl.Step(ctx))
+
+	finalSh1 := coord.Table().Shards[s1]
+	require.Len(t, finalSh1.Replicas, 3, "failover controller must abort stuck non-InSync target n4 back to RF=3")
+	require.NotContains(t, finalSh1.Replicas, "n4")
+	require.Len(t, finalSh1.InSync, 3, "zero RF dip invariant preserved on abort")
+}
+
 func TestControllerDebugSnapshotAndSlogWarnings(t *testing.T) {
 	logCap := installTestSlogCapture(t)
 	ctx := context.Background()

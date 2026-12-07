@@ -2644,6 +2644,12 @@ func (c *Controller) pickFallbackReplicaMove(
 			better = true
 		} else if fromShrunk && inSync != toInSync {
 			better = inSync
+		} else if !fromShrunk && len(sh.InSync) <= t.RF && inSync != toInSync {
+			// When InSync has not yet expanded past RF, a non-InSync replica is
+			// the catching-up voluntary move target; prefer it over InSync peers
+			// regardless of replicaCounts or lexical ID so failover controllers
+			// identify and time out stalled targets cleanly.
+			better = !inSync
 		} else if cnt != toCount {
 			better = cnt < toCount
 		} else {
