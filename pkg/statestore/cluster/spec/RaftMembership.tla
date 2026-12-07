@@ -1252,12 +1252,16 @@ Next ==
     \/ \E l \in Addr, a \in RemoveNodes :
           TablePut(l, a) \/ OperatorRemove(l, a)
 
+\* hashicorp/raft sends a removed server its removal one time, and that call
+\* can fail.  so a server in Dropped(l) gets no fairness, and a process that
+\* was down at that time can miss its removal for ever.
 Fairness ==
     /\ WF_vars(\E c \in Addr :
                 \E G \in SUBSET (LCfg(c).v \ {rid[c]}) : Elect(c, G))
     /\ \A l \in Addr :
           /\ WF_vars(Commit(l))
-          /\ \A x \in Ids : WF_vars(AppendAll(l, x))
+          /\ \A x \in Ids :
+                WF_vars(x \in Servers(LCfg(l)) /\ AppendAll(l, x))
     /\ \A a \in Addr :
           /\ WF_vars(Restart(a))
           /\ WF_vars(Heal(a))
