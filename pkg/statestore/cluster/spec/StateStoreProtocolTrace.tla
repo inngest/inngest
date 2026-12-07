@@ -26,7 +26,8 @@ VARIABLES
     recoverAnchor, plannedTransfer, transferTarget, abortConfirmed,
     localLeaseExpiry, openNotBefore, acked,
     expandBoot, partitioned, reportedTerm, reportedLSN, reportedBoot,
-    committed, faultBudget,
+    committed, faultBudget, ackBoot, transferTargetBoot,
+    needsCatchup,
     envIdx            \* number of scheduled actions taken
 
 P == INSTANCE StateStoreProtocol
@@ -63,6 +64,7 @@ Tick ==
                    transferTarget, abortConfirmed, acked, expandBoot, replCommit,
                    durableLog, commitLSN, recovering, recoverAnchor, partitioned,
                    reportedTerm, reportedLSN, reportedBoot, committed, faultBudget,
+                   ackBoot, transferTargetBoot, needsCatchup,
                    envIdx>>
 DeliverTable(n) == P!DeliverTable(n) /\ Free
 \* a report that only updates reportedLSN (never read) or updates reportedTerm/
@@ -72,11 +74,11 @@ SendReport(n) ==
     /\ \/ <<nodeTerm', nodePrimary', appliedInSync', appliedExpanding',
             serving', promoting', plannedTransfer', transferTarget',
             abortConfirmed', localLeaseExpiry', openNotBefore',
-            acked', expandBoot', replCommit'>>
+            acked', expandBoot', replCommit', ackBoot', transferTargetBoot'>>
           # <<nodeTerm, nodePrimary, appliedInSync, appliedExpanding,
               serving, promoting, plannedTransfer, transferTarget,
               abortConfirmed, localLeaseExpiry, openNotBefore,
-              acked, expandBoot, replCommit>>
+              acked, expandBoot, replCommit, ackBoot, transferTargetBoot>>
        \/ /\ HasLater("ElectPrimary")
           /\ (reportedTerm'[n] # reportedTerm[n] \/ reportedBoot'[n] # reportedBoot[n])
     /\ Free
@@ -85,6 +87,7 @@ PromoteAppendBarrier(p) == P!PromoteAppendBarrier(p) /\ Free
 ReplicateRecord(p, f) == P!ReplicateRecord(p, f) /\ Free
 AdvanceFollowerCommit(p, f) == P!AdvanceFollowerCommit(p, f) /\ Free
 CommitTo(p, idx) == P!CommitTo(p, idx) /\ Free
+HeartbeatAck(p, f) == P!HeartbeatAck(p, f) /\ Free
 TruncateUnapplied(p, f) == P!TruncateUnapplied(p, f) /\ Free
 ExecRecoverTruncate(f) == P!ExecRecoverTruncate(f) /\ Free
 \* only one of the two paths that end the truncate task emits a trace event.
@@ -104,6 +107,7 @@ RegisterExpanding(p, f) ==
 CatchupInstall(p, f) == P!CatchupInstall(p, f) /\ Free
 CompletePromotion(p) == P!CompletePromotion(p) /\ Free
 PromotionFailed(p) == P!PromotionFailed(p) /\ Free
+PromoteRefused(p) == P!PromoteRefused(p) /\ Free
 FenceTransfer(from) == P!FenceTransfer(from) /\ Free
 ProposeTransfer(from) == P!ProposeTransfer(from) /\ Free
 
@@ -137,6 +141,7 @@ TraceNext ==
     \/ \E p, f \in Nodes : ReplicateRecord(p, f)
     \/ \E p, f \in Nodes : AdvanceFollowerCommit(p, f)
     \/ \E p \in Nodes : \E idx \in 1..Len(durableLog[p]) : CommitTo(p, idx)
+    \/ \E p, f \in Nodes : HeartbeatAck(p, f)
     \/ \E p, f \in Nodes : TruncateUnapplied(p, f)
     \/ \E p, f \in Nodes : EnterRecovering(p, f)
     \/ \E f \in Nodes : ExecRecoverTruncate(f)
@@ -152,6 +157,7 @@ TraceNext ==
     \/ \E p \in Nodes : ConfirmTermBarrier(p)
     \/ \E p \in Nodes : CompletePromotion(p)
     \/ \E p \in Nodes : PromotionFailed(p)
+    \/ \E p \in Nodes : PromoteRefused(p)
     \/ \E from, to \in Nodes : PrepareTransfer(from, to)
     \/ \E from \in Nodes : FenceTransfer(from)
     \/ \E from \in Nodes : ProposeTransfer(from)
