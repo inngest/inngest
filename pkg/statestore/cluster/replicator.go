@@ -2355,7 +2355,9 @@ func (r *Replicator) sendCommitHeartbeat(
 
 	if bootIDChangedFrom != "" {
 		r.recordPeerWarnOnly(p, "boot_id_changed", fmt.Errorf("expanding peer restarted: boot_id %q -> %q", bootIDChangedFrom, ack.BootID), "heartbeat", true, "abort_table_expand", abortTableExpand)
-	} else {
+	} else if minTail := r.cfg.Tail.MinLSN(); minTail == 0 || ackedSnapshot+1 >= minTail {
+		// a heartbeat to a peer whose next record left the Tail does not feed
+		// the peer.  its ack is not a recovery.
 		r.recordPeerRecovered(p, ackedSnapshot)
 	}
 
@@ -2943,6 +2945,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		// and escalate to hard shrink/abort if the peer is in InSync or Expanding.
 		r.recordReplBatchError(p, "need_catchup", fmt.Errorf("peer nextLSN %d evicted from tail", nextLSN), true, "next_lsn", nextLSN)
 		nowMono := r.cfg.Clock.MonoNow()
+		minTail := r.cfg.Tail.MinLSN()
 		p.mu.Lock()
 		if p.resetGen != sentGen {
 			p.mu.Unlock()
@@ -2957,6 +2960,14 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 		if shouldNotify {
 			p.lastNeedCatchupAt = nowMono
 		}
+		// the next batch starts at the oldest record in the Tail.  a follower
+		// without the records before it sees an LSN gap and asks for a catchup.
+		// without this the primary sends the follower nothing, and a follower
+		// outside InSync and Expanding never starts a new catchup.
+		moved := minTail > p.nextLSN
+		if moved {
+			p.nextLSN = minTail
+		}
 		p.mu.Unlock()
 		if shouldNotify && r.cfg.OnPeerNeedCatchup != nil {
 			r.cfg.OnPeerNeedCatchup(p.peerID, ReplAckMsg{
@@ -2964,8 +2975,21 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 				NeedCatchup: true,
 			})
 		}
+		if shouldNotify && !inQuorum {
+			// the heartbeat tells the follower the commit point of the primary.
+			// a follower whose durable LSN stays below a moving commit point
+			// starts a catchup on its own, also when it does not get the batch
+			// with the LSN gap.  a peer in InSync or Expanding gets no
+			// heartbeat, because its ack resets the errors that shrink the peer.
+			r.sendCommitHeartbeat(p, sentGen, r.leaderCommittedForPeer(), false, 0, 0, 0, true)
+		}
 		if inQuorum && errs >= 3 {
 			r.notifySlowFollower(p, true, 0)
+		}
+		if moved {
+			// send the batch at once.  after a backoff the writes can evict the
+			// new first record too.
+			return false, true, false, false, false
 		}
 		return false, false, true, false, false
 	}
@@ -3567,7 +3591,10 @@ func (r *Replicator) checkExpandLocked(p *peerState, nowMono time.Duration) (exp
 	if p.inSync {
 		return expandActionNone, ""
 	}
-	if minTail != 0 && p.nextLSN < minTail {
+	// the guard reads the acked LSN of the peer.  the eviction branch of the
+	// dispatch moves nextLSN to the Tail start before the peer has the records
+	// below it.
+	if minTail != 0 && p.ackedLSN+1 < minTail {
 		return expandActionNone, ""
 	}
 	if p.expanding && !p.seenPostCatchupAck {

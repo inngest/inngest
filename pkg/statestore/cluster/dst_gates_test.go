@@ -8,12 +8,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/state"
@@ -45,6 +47,12 @@ type gateNodeDisk struct {
 	seed   uint64
 	walFS  *sim.SimFS
 	shards map[uint32]*gateShardFS
+	// shardCapBytes caps each cold, aux and catchup SimFS that shardFactory
+	// makes.  zero means no cap.
+	shardCapBytes int64
+	// walWrap, when set, wraps the shared WAL file store that createNode
+	// gives the node.  nil gives the SimFS.
+	walWrap func(fs sys.FileStore) sys.FileStore
 }
 
 func newGateNodeDisk(seed uint64) *gateNodeDisk {
@@ -68,6 +76,13 @@ func (d *gateNodeDisk) shardFactory() cluster.ShardFSFactory {
 			}
 			if kind != cluster.ShardKindIdem {
 				sfs.aux = sim.NewSimFS(sim.NewRand(base + 2))
+			}
+			if d.shardCapBytes > 0 {
+				sfs.cold.SetCapacityLimit(d.shardCapBytes)
+				sfs.catchup.SetCapacityLimit(d.shardCapBytes)
+				if sfs.aux != nil {
+					sfs.aux.SetCapacityLimit(d.shardCapBytes)
+				}
 			}
 			d.shards[shardID] = sfs
 		}
@@ -191,6 +206,31 @@ type gateClusterOpts struct {
 	partitionable   bool
 	prodTopology    bool
 	traceSink       func(cluster.TraceEvent)
+
+	// the fields below default to zero, which keeps the node defaults.
+	numKVShards         int
+	walKeepReplayBytes  int64
+	runIndexBudgetBytes int64
+	runMaxRuns          int
+	runIndexSprigs      int
+	runFlushAge         time.Duration
+	runMaintInterval    time.Duration
+	ackTimeout          time.Duration
+	// walFSCapacityBytes caps the shared WAL SimFS of each node.
+	// shardFSCapacityBytes caps each cold, aux and catchup SimFS of each node.
+	// a write past the cap fails with sim.ErrNoSpace.
+	walFSCapacityBytes   int64
+	shardFSCapacityBytes int64
+	// tailMaxRecords, tailMaxBytes and catchupLiveBufSize have no NodeConfig
+	// field.  applyReplicaLimits writes them into each mounted replica.
+	tailMaxRecords     int
+	tailMaxBytes       int
+	catchupLiveBufSize int
+	// walFSWrap, when set, wraps the shared WAL file store of each node disk
+	// that newNodeDisk makes.
+	walFSWrap func(d *gateNodeDisk, fs sys.FileStore) sys.FileStore
+	// rpcObserver sees each RPC that a node handles, after the node replies.
+	rpcObserver func(nodeID string, msgID uint8, payload []byte, respID uint8, resp []byte, err error)
 }
 
 type gateCluster struct {
@@ -296,7 +336,7 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 		}
 		gc.nodeOrder = append(gc.nodeOrder, spec.ID)
 		gc.nodeSpecs[spec.ID] = spec
-		gc.disks[spec.ID] = newGateNodeDisk(uint64((i + 1) * 10_000))
+		gc.disks[spec.ID] = gc.newNodeDisk(uint64((i + 1) * 10_000))
 		gc.nodePart[spec.ID] = &atomic.Bool{}
 		initRows[i] = cluster.NodeRow{
 			ID:     spec.ID,
@@ -322,6 +362,7 @@ func newGateCluster(t *testing.T, opts gateClusterOpts) *gateCluster {
 		RF:            opts.rf,
 		NumRunShards:  opts.numRunShards,
 		NumIdemShards: opts.numIdemShards,
+		NumKVShards:   opts.numKVShards,
 	}); err != nil {
 		gc.close()
 		t.Fatalf("CmdInit: %v", err)
@@ -475,12 +516,16 @@ func (gc *gateCluster) ctrlForNode(nodeID string) *cluster.Controller {
 func (gc *gateCluster) createNode(nodeID, bootID string) error {
 	spec := gc.nodeSpecs[nodeID]
 	disk := gc.disks[nodeID]
+	var walFS sys.FileStore = disk.walFS
+	if disk.walWrap != nil {
+		walFS = disk.walWrap(disk.walFS)
+	}
 	node, err := cluster.NewNode(cluster.NodeConfig{
 		NodeID:          spec.ID,
 		Addr:            spec.Addr,
 		AZ:              spec.AZ,
 		BootID:          bootID,
-		WALFS:           disk.walFS,
+		WALFS:           walFS,
 		ShardFSFactory:  disk.shardFactory(),
 		Clock:           gc.clk,
 		Coordinator:     gc.coordForNode(nodeID),
@@ -492,6 +537,14 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		EngineOpts:      gc.opts.engineOpts,
 		TraceSink:       gc.opts.traceSink,
 
+		WALKeepReplayBytes:  gc.opts.walKeepReplayBytes,
+		RunIndexBudgetBytes: gc.opts.runIndexBudgetBytes,
+		RunMaxRuns:          gc.opts.runMaxRuns,
+		RunIndexSprigs:      gc.opts.runIndexSprigs,
+		RunFlushAge:         gc.opts.runFlushAge,
+		RunMaintInterval:    gc.opts.runMaintInterval,
+		AckTimeout:          gc.opts.ackTimeout,
+
 		KeyTTL:   24 * time.Hour,
 		ClaimTTL: 24 * time.Hour,
 	})
@@ -499,14 +552,114 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		return err
 	}
 	gc.nodes[nodeID] = node
+	observe := gc.opts.rpcObserver
 	gc.mt.Register(spec.Addr, func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 		if msgID == cluster.MsgReplBatch {
 			gc.replClockMu.RLock()
 			defer gc.replClockMu.RUnlock()
 		}
-		return node.HandleRPC(ctx, msgID, payload)
+		if msgID == cluster.MsgCatchupStartReq {
+			// HandleCatchupStart reads CatchupLiveBufSize without a lock.  the
+			// limits are written here, before the node handles the request,
+			// so no catchup session gets the default buffer size.
+			gc.applyReplicaLimits(node, gateShardIDs(gc.coord.Table()))
+		}
+		respID, resp, err := node.HandleRPC(ctx, msgID, payload)
+		if observe != nil {
+			observe(nodeID, msgID, payload, respID, resp, err)
+		}
+		return respID, resp, err
 	})
 	return nil
+}
+
+// newNodeDisk makes a node disk with the SimFS caps from gc.opts.
+func (gc *gateCluster) newNodeDisk(seed uint64) *gateNodeDisk {
+	d := newGateNodeDisk(seed)
+	if gc.opts.walFSCapacityBytes > 0 {
+		d.walFS.SetCapacityLimit(gc.opts.walFSCapacityBytes)
+	}
+	d.shardCapBytes = gc.opts.shardFSCapacityBytes
+	if wrap := gc.opts.walFSWrap; wrap != nil {
+		d.walWrap = func(fs sys.FileStore) sys.FileStore {
+			return wrap(d, fs)
+		}
+	}
+	return d
+}
+
+// gateShardIDs returns the ID of each shard in tbl.
+func gateShardIDs(tbl *cluster.Table) []uint32 {
+	ids := make([]uint32, 0, len(tbl.Shards))
+	for id := range tbl.Shards {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// applyReplicaLimits writes the tail and catchup limits from gc.opts into
+// each replica that node mounted, and returns the number it changed.  the
+// limits have no NodeConfig field, so it sets them through reflection and a
+// renamed field fails the test.  any goroutine can call it.
+func (gc *gateCluster) applyReplicaLimits(node *cluster.Node, shardIDs []uint32) int {
+	o := gc.opts
+	if node == nil || (o.tailMaxRecords <= 0 && o.tailMaxBytes <= 0 && o.catchupLiveBufSize <= 0) {
+		return 0
+	}
+	found := true
+	field := func(v reflect.Value, name string) reflect.Value {
+		f := v.FieldByName(name)
+		if !f.IsValid() {
+			gc.t.Errorf("applyReplicaLimits: field %s not found on %s", name, v.Type())
+			found = false
+			return reflect.New(reflect.TypeFor[int]()).Elem()
+		}
+		return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
+	}
+	changed := 0
+	for _, sid := range shardIDs {
+		rep := node.Replica(sid)
+		if rep == nil || rep.Tail() == nil {
+			continue
+		}
+		tv := reflect.ValueOf(rep.Tail()).Elem()
+		muField := field(tv, "mu")
+		maxRecords := field(tv, "maxRecords")
+		maxBytes := field(tv, "maxBytes")
+		cfg := field(reflect.ValueOf(rep).Elem(), "cfg")
+		if !found {
+			return changed
+		}
+		liveBuf := field(cfg, "CatchupLiveBufSize")
+		if !found {
+			return changed
+		}
+		tailMu := muField.Addr().Interface().(*sync.Mutex)
+
+		// the tail mutex orders these writes with tail appends and with
+		// other callers.  HandleCatchupStart reads CatchupLiveBufSize
+		// without it, so the caller must write the limits before the replica
+		// handles its first catchup start.
+		tailMu.Lock()
+		dirty := false
+		if o.catchupLiveBufSize > 0 && liveBuf.Int() != int64(o.catchupLiveBufSize) {
+			liveBuf.SetInt(int64(o.catchupLiveBufSize))
+			dirty = true
+		}
+		if o.tailMaxRecords > 0 && maxRecords.Int() != int64(o.tailMaxRecords) {
+			maxRecords.SetInt(int64(o.tailMaxRecords))
+			dirty = true
+		}
+		if o.tailMaxBytes > 0 && maxBytes.Int() != int64(o.tailMaxBytes) {
+			maxBytes.SetInt(int64(o.tailMaxBytes))
+			dirty = true
+		}
+		tailMu.Unlock()
+		if dirty {
+			changed++
+		}
+	}
+	return changed
 }
 
 func (gc *gateCluster) advanceClock(d time.Duration) {
@@ -593,7 +746,7 @@ func (gc *gateCluster) addAndStartNode(spec gateNodeSpec, bootID string) *cluste
 	}
 	gc.nodeOrder = append(gc.nodeOrder, spec.ID)
 	gc.nodeSpecs[spec.ID] = spec
-	gc.disks[spec.ID] = newGateNodeDisk(uint64(len(gc.nodeOrder) * 10_000))
+	gc.disks[spec.ID] = gc.newNodeDisk(uint64(len(gc.nodeOrder) * 10_000))
 	gc.nodePart[spec.ID] = &atomic.Bool{}
 
 	if err := gc.createNode(spec.ID, bootID); err != nil {

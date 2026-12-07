@@ -85,7 +85,7 @@ func TestRunConfigValidationAndBudgetMatrix(t *testing.T) {
 			RunMaxRuns:          64,
 			RunIndexSprigs:      1,
 			RunArenaBytes:       4 << 20,
-			RunIndexBudgetBytes: perReplica, // fits exactly 1 Run replica
+			RunIndexBudgetBytes: perReplica * 3 / 2, // 1 Run replica is below the soft watermark and 2 are over the budget
 			EngineOpts:          []engine.Option{engine.WithMaxRuns(16384), engine.WithNumSprigs(8)},
 		})
 		if err != nil {
@@ -114,7 +114,7 @@ func TestRunConfigValidationAndBudgetMatrix(t *testing.T) {
 			t.Fatalf("openFSCalls after mount 1 = %d, want 1", openFSCalls.Load())
 		}
 
-		// Second Run shard exceeds budget (2 * perReplica > perReplica): MUST fail
+		// Second Run shard exceeds budget (2 * perReplica > perReplica * 3 / 2): MUST fail
 		// BEFORE openShardFS is called (zero directories created / zero fsyncs).
 		if _, err := node.mountShard(ShardRow{ShardID: 2, Kind: ShardKindRun}); !errors.Is(err, statestore.ErrInvalidArg) {
 			t.Fatalf("mountShard(2) over budget = %v, want ErrInvalidArg", err)
