@@ -33,7 +33,7 @@ const (
 
 	// storeGenerationKey is the key in the Raft stable store (raft.db) that
 	// keeps the store generation.  New writes it once, when it creates a new
-	// store in discovery mode.
+	// store.
 	storeGenerationKey = "raftcoord_store_generation"
 	// raftIDGenSep separates the node ID and the store generation in a Raft
 	// server ID.
@@ -167,8 +167,15 @@ type barrierFlight struct {
 type RaftCoordinator struct {
 	cfg Config
 	// raftID is the Raft server ID of this process.  it is cfg.ID followed
-	// by the store generation, or cfg.ID for a store without a generation.
-	raftID          raft.ServerID
+	// by the store generation.
+	raftID raft.ServerID
+	// rejoinAfter is how long a process in discovery mode waits without
+	// contact from a Raft leader before it checks that the cluster still has
+	// it in its configuration.
+	rejoinAfter time.Duration
+	// bootstrapVoters names the node IDs that can bootstrap a cluster with
+	// static Peers.  it is nil in Join mode, where any fresh node can.
+	bootstrapVoters map[string]bool
 	gate            *rpcGate
 	clock           sys.Clock
 	applyTimeout    time.Duration
@@ -222,6 +229,12 @@ type RaftCoordinator struct {
 	changed chan struct{}
 	closed  bool
 
+	// lastSeenMS maps a node ID to the leader wall clock when a leader last
+	// saw the node live.  CmdMarkNodesSeen sets it about every 30s, and a new
+	// leader reads it to know how long a member is dead.  a Raft snapshot
+	// keeps it with the table.  mu guards it.
+	lastSeenMS map[string]int64
+
 	// missingSeeds lists the seeds that did not answer in the last
 	// discovery round.  /ready shows them.  mu guards it.
 	missingSeeds []string
@@ -232,6 +245,41 @@ type RaftCoordinator struct {
 func New(cfg Config) (*RaftCoordinator, error) {
 	if cfg.ID == "" {
 		return nil, fmt.Errorf("raftcoord: node ID is required")
+	}
+	if strings.Contains(cfg.ID, "@") {
+		return nil, fmt.Errorf("raftcoord: node ID %q must not contain '@'", cfg.ID)
+	}
+	var (
+		peerSeeds  []string
+		peerVoters = map[string]bool{}
+	)
+	for _, p := range cfg.Peers {
+		if strings.Contains(p.ID, "@") {
+			return nil, fmt.Errorf("raftcoord: peer ID %q must not contain '@'", p.ID)
+		}
+		if p.Voter {
+			peerVoters[p.ID] = true
+		}
+		if p.ID == cfg.ID {
+			continue
+		}
+		if p.Addr == "" && len(cfg.Join) == 0 && cfg.BootstrapExpect == 0 && !cfg.NoBootstrap {
+			return nil, fmt.Errorf("raftcoord: peer %q needs Addr, because static Peers find their cluster through it", p.ID)
+		}
+		peerSeeds = append(peerSeeds, p.Addr)
+	}
+	// each process gets a new Raft server ID when its store is empty, so a
+	// process with static Peers learns the IDs of the other peers through
+	// discovery.  it joins when a peer is in a cluster, and the voter Peers
+	// bootstrap together only when none is.
+	if len(peerSeeds) > 0 && cfg.BootstrapExpect > 0 && len(cfg.Join) == 0 {
+		return nil, errors.New("raftcoord: static Peers cannot be combined with BootstrapExpect without Join")
+	}
+	var bootstrapVoters map[string]bool
+	if len(peerSeeds) > 0 && len(cfg.Join) == 0 && cfg.BootstrapExpect == 0 && !cfg.NoBootstrap {
+		cfg.Join = peerSeeds
+		cfg.BootstrapExpect = len(peerVoters)
+		bootstrapVoters = peerVoters
 	}
 	clk := cfg.Clock
 	if clk == nil {
@@ -250,11 +298,13 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		leases:          cluster.NewCoordinatorLeaseBook(cfg.LeaseTTL, cfg.MaxDrift),
 		ctx:             ctx,
 		cancel:          cancel,
+		bootstrapVoters: bootstrapVoters,
 		stopCh:          make(chan struct{}),
 		autoReplaceWake: make(chan struct{}, 1),
 		voterOpSem:      make(chan struct{}, 1),
 		gate:            &rpcGate{stop: make(chan struct{})},
 		table:           cluster.NewTable(),
+		lastSeenMS:      map[string]int64{},
 		addrs:           map[raft.ServerID]string{},
 		changed:         make(chan struct{}),
 	}
@@ -268,21 +318,11 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		c.discoveryClient = NewRPCDiscoveryClient(cfg.Transport)
 	}
 
-	var servers []raft.Server
 	raftAddr := cfg.RaftAddr
 	for _, p := range cfg.Peers {
 		if p.ID == cfg.ID && raftAddr == "" {
 			raftAddr = p.RaftAddr
 		}
-		suffrage := raft.Nonvoter
-		if p.Voter {
-			suffrage = raft.Voter
-		}
-		servers = append(servers, raft.Server{
-			Suffrage: suffrage,
-			ID:       raft.ServerID(p.ID),
-			Address:  raft.ServerAddress(p.RaftAddr),
-		})
 		if p.Addr != "" {
 			c.addrs[raft.ServerID(p.ID)] = p.Addr
 		}
@@ -305,6 +345,16 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	if cfg.TuneRaft != nil {
 		cfg.TuneRaft(conf)
 	}
+	// requestPreVote of hashicorp/raft refuses a candidate that is a nonvoter
+	// in the configuration of the receiver, and the rpcGate cannot remove that
+	// check.  with PreVote, a promoted server that has the committed promotion
+	// entry never starts the election that it must win.  a follower still
+	// refuses each vote while it has contact with a leader.
+	conf.PreVoteDisabled = true
+	// a follower that gets no heartbeat for HeartbeatTimeout starts an
+	// election.  after two heartbeat timeouts and two elections, a live
+	// cluster that has this server has sent it a heartbeat.
+	c.rejoinAfter = 2 * (conf.HeartbeatTimeout + conf.ElectionTimeout)
 
 	fail := func(err error) (*RaftCoordinator, error) {
 		cancel()
@@ -380,16 +430,35 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		return fail(err)
 	}
 	discoverMode := len(cfg.Join) > 0 || cfg.BootstrapExpect > 0
-	c.raftID, err = storeRaftID(cfg, stable, existing, discoverMode)
+	if discoverMode && c.discoveryClient == nil {
+		if bootstrapVoters != nil {
+			return fail(errors.New("static Peers with other peers need Transport or DiscoveryClient"))
+		}
+		return fail(errors.New("discovery mode needs Transport or DiscoveryClient"))
+	}
+	c.raftID, err = storeRaftID(cfg.ID, stable, existing)
 	if err != nil {
 		return fail(err)
 	}
 	conf.LocalID = c.raftID
 	// a process that discovers its cluster answers Raft RPCs only after it
-	// joins.  with static peers or a store that has state, it answers at once.
+	// joins.  with NoBootstrap, with Peers that name only this process or with
+	// a store that has state, it answers at once.
 	c.gate.joined.Store(existing || !discoverMode)
-	if !existing && !cfg.NoBootstrap && !discoverMode && len(servers) > 0 {
-		membership := raft.Configuration{Servers: servers}
+	if !existing && !cfg.NoBootstrap && !discoverMode && len(cfg.Peers) > 0 {
+		// Peers names only this process, because other peers start discovery.
+		membership := raft.Configuration{}
+		for _, p := range cfg.Peers {
+			suffrage := raft.Nonvoter
+			if p.Voter {
+				suffrage = raft.Voter
+			}
+			membership.Servers = append(membership.Servers, raft.Server{
+				Suffrage: suffrage,
+				ID:       c.raftID,
+				Address:  raft.ServerAddress(cmp.Or(p.RaftAddr, c.raftAddr)),
+			})
+		}
 		if err := raft.BootstrapCluster(conf, logs, stable, snaps, raftTrans, membership); err != nil {
 			return fail(err)
 		}
@@ -402,6 +471,10 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	c.raft = r
 	isVoter := c.selfIsVoter
 	c.gate.isVoter.Store(&isVoter)
+	mayVote := c.selfMayVote
+	c.gate.mayVote.Store(&mayVote)
+	hasServer := c.hasServer
+	c.gate.hasServer.Store(&hasServer)
 	c.observer = raft.NewObserver(nil, false, c.onRaftObservation)
 	c.raft.RegisterObserver(c.observer)
 	c.bgWG.Add(2)
@@ -418,19 +491,19 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	return c, nil
 }
 
-// storeRaftID returns the Raft server ID of this process.  in discovery mode
-// a new Raft store on disk gets a random generation in its ID, so a process
-// that restarts with an empty disk never answers as the voter that lost its
-// log.  a store with state and no generation keeps the node ID.
-func storeRaftID(cfg Config, stable raft.StableStore, existing, discoverMode bool) (raft.ServerID, error) {
-	if cfg.InMemory || !discoverMode {
-		return raft.ServerID(cfg.ID), nil
-	}
+// storeRaftID returns the Raft server ID of this process.  a new Raft store,
+// on disk or in memory, gets a random generation in its ID.  so a process
+// that restarts with an empty store never answers as the server that
+// acknowledged the lost log.
+func storeRaftID(nodeID string, stable raft.StableStore, existing bool) (raft.ServerID, error) {
 	gen, err := stable.GetUint64([]byte(storeGenerationKey))
 	if err != nil && !errors.Is(err, raftboltdb.ErrKeyNotFound) {
 		return "", fmt.Errorf("read store generation: %w", err)
 	}
-	if gen == 0 && !existing {
+	if gen == 0 {
+		if existing {
+			return "", errors.New("the Raft store has state but no store generation")
+		}
 		for gen == 0 {
 			gen = rand.Uint64()
 		}
@@ -438,29 +511,34 @@ func storeRaftID(cfg Config, stable raft.StableStore, existing, discoverMode boo
 			return "", fmt.Errorf("write store generation: %w", err)
 		}
 	}
-	return raftServerID(cfg.ID, gen), nil
+	return raftServerID(nodeID, gen), nil
 }
 
 func raftServerID(nodeID string, gen uint64) raft.ServerID {
-	if gen == 0 {
-		return raft.ServerID(nodeID)
-	}
 	return raft.ServerID(nodeID + raftIDGenSep + strconv.FormatUint(gen, 36))
+}
+
+// parseRaftServerID returns the node ID of a Raft server ID of the form
+// <node>@g<gen>.  hasGen is true when the ID ends in a valid base-36 store
+// generation.
+func parseRaftServerID(id raft.ServerID) (nodeID string, hasGen bool) {
+	s := string(id)
+	i := strings.LastIndex(s, raftIDGenSep)
+	if i <= 0 {
+		return s, false
+	}
+	if _, err := strconv.ParseUint(s[i+len(raftIDGenSep):], 36, 64); err != nil {
+		return s, false
+	}
+	return s[:i], true
 }
 
 // nodeIDOf returns the node ID of a Raft server ID.  the routing table, the
 // heartbeat reports and the leases use node IDs.  the Raft configuration uses
 // Raft server IDs.
 func nodeIDOf(id raft.ServerID) string {
-	s := string(id)
-	i := strings.LastIndex(s, raftIDGenSep)
-	if i <= 0 {
-		return s
-	}
-	if _, err := strconv.ParseUint(s[i+len(raftIDGenSep):], 36, 64); err != nil {
-		return s
-	}
-	return s[:i]
+	nodeID, _ := parseRaftServerID(id)
+	return nodeID
 }
 
 // RaftID returns the Raft server ID of this process.
@@ -479,6 +557,42 @@ func (c *RaftCoordinator) selfIsVoter() bool {
 	for _, srv := range f.Configuration().Servers {
 		if srv.ID == c.raftID {
 			return srv.Suffrage == raft.Voter
+		}
+	}
+	return false
+}
+
+// selfMayVote reports whether this server is in its own latest Raft
+// configuration, as a voter or a nonvoter, and no other server of that
+// configuration has the Raft address of this process.  a process on the Raft
+// address of a removed or dead server gets the votes requested from that
+// server, and it must not give them.
+func (c *RaftCoordinator) selfMayVote() bool {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return false
+	}
+	member := false
+	for _, srv := range f.Configuration().Servers {
+		if srv.ID == c.raftID {
+			member = true
+		} else if string(srv.Address) == c.raftAddr {
+			return false
+		}
+	}
+	return member
+}
+
+// hasServer reports whether the latest Raft configuration of this server has
+// a server with the ID, or with the Raft address when the ID is empty.
+func (c *RaftCoordinator) hasServer(id raft.ServerID, addr raft.ServerAddress) bool {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return false
+	}
+	for _, srv := range f.Configuration().Servers {
+		if (id != "" && srv.ID == id) || (id == "" && srv.Address == addr) {
+			return true
 		}
 	}
 	return false
@@ -726,6 +840,9 @@ func (c *RaftCoordinator) ProposeForTerm(ctx context.Context, expectedTerm uint6
 		// Always stamp the leader's wall clock before encoding so remote
 		// callers cannot bypass the minimum epoch lead-time guard.
 		cmd.LeaderNowMS = c.clock.NowMS()
+	}
+	if cmd.Type == cluster.CmdInit {
+		cmd.TargetVoters = c.configTargetVoters()
 	}
 	cmd.ExpectedRaftTerm = expectedTerm
 	data, err := cluster.EncodeCommand(cmd)

@@ -36,12 +36,6 @@ import (
 
 var flagAcceptSeeds = flag.Int("statestore.accept.seeds", 4, "number of seeds to run in TestAcceptanceTinyLimits")
 
-var flagAcceptSlowFollowerReadd = flag.Bool("statestore.accept.slowfollower.readd", false,
-	"fail TestAcceptanceTinyLimits when a follower that the controller removed for latency does not rejoin the ISR")
-
-var flagAcceptNewDiskPrimary = flag.Bool("statestore.accept.newdisk.primary", false,
-	"fail TestAcceptanceTinyLimits when a node that restarts on a new disk becomes primary of a shard it did not catch up")
-
 var flagAcceptSprigFull = flag.Bool("statestore.accept.sprigfull", false,
 	"fail TestAcceptanceTinyLimits when a restart fails because the WAL replay fills a run index sprig")
 
@@ -152,23 +146,8 @@ type acceptRun struct {
 	// the run was live.
 	lost  bool
 	steps map[string][]byte
-	// ackedAt is the sim time of the acknowledged create, and stepAt has the
-	// sim time of each acknowledged step.
+	// ackedAt is the sim time of the acknowledged create.
 	ackedAt time.Duration
-	stepAt  map[string]time.Duration
-}
-
-type acceptLostRun struct {
-	run *acceptRun
-	msg string
-}
-
-// acceptLostStep is an acknowledged step that a read before a delete did not
-// find.
-type acceptLostStep struct {
-	run *acceptRun
-	key string
-	msg string
 }
 
 // acceptKV is the oracle of one kv key.  acked is the last acknowledged
@@ -381,12 +360,10 @@ type acceptCluster struct {
 	// syncWaits counts, per disk, the node WAL syncs that wait now.
 	syncWaits map[*gateNodeDisk]int
 	// promotions has each change of a shard primary to a new term, with the
-	// LSNs that the last reports gave at that time.  lossWindows has the
-	// writes that a promotion of an empty replica can lose.
+	// LSNs that the last reports gave at that time.
 	promotions []acceptPromotion
 	// injections has the sim time of each fault injection.
-	injections  []time.Duration
-	lossWindows []acceptLossWindow
+	injections []time.Duration
 	// emptyPrimaries has each promotion of an empty replica, and
 	// laggingPrimaries each promotion of a replica that is not empty but
 	// misses committed records.  commitSeries has, per shard, the highest
@@ -398,11 +375,8 @@ type acceptCluster struct {
 	removals         []acceptRemoval
 	laggingPrimaries []acceptPromotion
 	commitSeries     map[uint32][]acceptLSNAt
-	// emptySince has, per shard, the sim time of the last promotion of an
-	// empty replica.
-	emptySince   map[uint32]time.Duration
-	newDiskSnap  map[acceptNodeShard]uint64
-	newDiskNodes map[string]bool
+	newDiskSnap      map[acceptNodeShard]uint64
+	newDiskNodes     map[string]bool
 	// degradedClears counts, per fault, the degraded marks that the test
 	// cleared.  only the test goroutine uses it.
 	degradedClears map[string]int
@@ -911,15 +885,6 @@ func (p acceptPromotion) String() string {
 		p.node, p.shard, p.term, p.at, p.walLSN, p.appliedLSN, p.newDisk, p.snapLSN, p.oldCommitted)
 }
 
-// acceptLossWindow allows the loss of the writes that shard acknowledged
-// before the sim time before, when the shard had committed past aboveLSN at
-// the first sample after the acknowledgement.
-type acceptLossWindow struct {
-	shard    uint32
-	before   time.Duration
-	aboveLSN uint64
-}
-
 // acceptLSNAt is the highest committed LSN of a shard that the test saw up to
 // the sim time at.
 type acceptLSNAt struct {
@@ -999,9 +964,7 @@ func (ac *acceptCluster) onTableApply(_ cluster.Command, prev, next *cluster.Tab
 			p.oldCommitted = sr.CommittedLSN
 		}
 		ac.hookMu.Lock()
-		// the promotion of an empty replica starts a new LSN history of the
-		// shard, so the commits of the shard before it do not count.
-		if series := ac.commitSeries[id]; len(series) > 0 && series[len(series)-1].at >= ac.emptySince[id] {
+		if series := ac.commitSeries[id]; len(series) > 0 {
 			p.oldCommitted = max(p.oldCommitted, series[len(series)-1].lsn)
 		}
 		p.snapLSN, p.newDisk = ac.newDiskSnap[acceptNodeShard{node: p.node, shardID: id}]
@@ -1011,69 +974,11 @@ func (ac *acceptCluster) onTableApply(_ cluster.Command, prev, next *cluster.Tab
 		case p.nodeLSN >= p.oldCommitted:
 		case p.empty:
 			ac.emptyPrimaries = append(ac.emptyPrimaries, p)
-			ac.emptySince[id] = p.at
-			if !*flagAcceptNewDiskPrimary {
-				ac.lossWindows = append(ac.lossWindows, acceptLossWindow{
-					shard:    id,
-					before:   p.at,
-					aboveLSN: p.nodeLSN,
-				})
-			}
 		default:
 			ac.laggingPrimaries = append(ac.laggingPrimaries, p)
 		}
 		ac.hookMu.Unlock()
 	}
-}
-
-// committedAfter returns the highest committed LSN of shardID that the test
-// saw at the first sample at or after the sim time at.  the caller holds
-// hookMu.
-func (ac *acceptCluster) committedAfter(shardID uint32, at time.Duration) uint64 {
-	series := ac.commitSeries[shardID]
-	i := sort.Search(len(series), func(i int) bool { return series[i].at >= at })
-	if i == len(series) {
-		return 0
-	}
-	return series[i].lsn
-}
-
-// promotionsSince returns the promotions of node at or after the sim time
-// since.
-func (ac *acceptCluster) promotionsSince(node string, since time.Duration) []acceptPromotion {
-	ac.hookMu.Lock()
-	defer ac.hookMu.Unlock()
-	var out []acceptPromotion
-	for _, p := range ac.promotions {
-		if p.node == node && p.at >= since {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// lossAllowed reports whether the loss of a write to run r that its shard
-// acknowledged at the sim time at is a known limitation.
-func (ac *acceptCluster) lossAllowed(r *acceptRun, at time.Duration) bool {
-	row, _, ok := ac.gc.coord.Table().RouteRun(r.id.RunID)
-	return ok && ac.inLossWindow(row.ShardID, at)
-}
-
-// kvLossAllowed is lossAllowed for kv key k.
-func (ac *acceptCluster) kvLossAllowed(k kvstore.Key, at time.Duration) bool {
-	row, ok := ac.gc.coord.Table().RouteKVKey(k)
-	return ok && ac.inLossWindow(row.ShardID, at)
-}
-
-func (ac *acceptCluster) inLossWindow(shardID uint32, at time.Duration) bool {
-	ac.hookMu.Lock()
-	defer ac.hookMu.Unlock()
-	for _, lw := range ac.lossWindows {
-		if lw.shard == shardID && at < lw.before && ac.committedAfter(shardID, at) > lw.aboveLSN {
-			return true
-		}
-	}
-	return false
 }
 
 // acceptNodeKV returns the kv shard that node n mounts for shardID, or nil.
@@ -1151,7 +1056,6 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 			w.mu.Lock()
 			deleted, unknown, lost := r.deleted, r.deleteTried && !r.deleted, r.lost
 			steps := maps.Clone(r.steps)
-			stepAt := maps.Clone(r.stepAt)
 			w.mu.Unlock()
 			if unknown || lost {
 				continue
@@ -1179,9 +1083,7 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 					continue
 				}
 				if !exists {
-					if !ac.lossAllowed(r, r.ackedAt) {
-						problems = append(problems, fmt.Sprintf("node %s shard %d misses acknowledged run %s", id, row.ShardID, r.id.RunID))
-					}
+					problems = append(problems, fmt.Sprintf("node %s shard %d misses acknowledged run %s", id, row.ShardID, r.id.RunID))
 					continue
 				}
 				got, err := eng.LoadItemsByID(ctx, r.id.RunID, keys)
@@ -1190,7 +1092,7 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 					continue
 				}
 				for _, k := range keys {
-					if v, ok := got[k]; (!ok || !bytes.Equal(v, steps[k])) && !ac.lossAllowed(r, stepAt[k]) {
+					if v, ok := got[k]; !ok || !bytes.Equal(v, steps[k]) {
 						problems = append(problems, fmt.Sprintf("node %s shard %d run %s misses acknowledged step %q (present=%v)", id, row.ShardID, r.id.RunID, k, ok))
 					}
 				}
@@ -1856,57 +1758,6 @@ func (ac *acceptCluster) controllerShrinkAt(id string, shardID uint32) (time.Dur
 	return 0, false
 }
 
-// staleLatencyNode returns the node that stays out of the ISR only because
-// of a stale apply P99, or "" if there is none.  the node must be the only
-// member missing from each shard that is not full, and have every committed
-// record applied there.  for each such shard the controller must have removed
-// it for latency at or after the sim time since, and its last report must
-// keep the P99 of that removal at or above the re-add limit.
-func (ac *acceptCluster) staleLatencyNode(since time.Duration) string {
-	tbl := ac.gc.coord.Table()
-	reports := ac.gc.coord.LatestReports()
-	ac.hookMu.Lock()
-	removals := slices.Clone(ac.removals)
-	ac.hookMu.Unlock()
-	missing := ""
-	for _, sr := range tbl.Shards {
-		if len(sr.InSync) == acceptRF {
-			continue
-		}
-		if len(sr.InSync) != acceptRF-1 {
-			return ""
-		}
-		var out string
-		for _, id := range sr.Replicas {
-			if !slices.Contains(sr.InSync, id) {
-				out = id
-			}
-		}
-		if out == "" || missing != "" && out != missing {
-			return ""
-		}
-		missing = out
-		st := reports[out].Report.Shards[sr.ShardID]
-		if st.AppliedLSN < st.CommittedLSN || st.LocalApplyP99US < cluster.DefaultAntiFlapHealthyLatencyUS {
-			return ""
-		}
-		shrinkAt, ok := ac.controllerShrinkAt(out, sr.ShardID)
-		if !ok || shrinkAt < since {
-			return ""
-		}
-		var removal *acceptRemoval
-		for i := range removals {
-			if r := &removals[i]; r.node == out && r.shard == sr.ShardID && r.at >= since {
-				removal = r
-			}
-		}
-		if removal == nil || removal.p99 != st.LocalApplyP99US {
-			return ""
-		}
-	}
-	return missing
-}
-
 // removalDiag lists the ISR removals since the sim time since, with the
 // time of the last controller shrink of each removed replica.
 func (ac *acceptCluster) removalDiag(since time.Duration) string {
@@ -2184,10 +2035,10 @@ type acceptWriter struct {
 	outside []string
 	// lost lists acknowledged runs that a later write did not find, with
 	// the write and its error.  the lost-write check fails the run on them.
-	lost []acceptLostRun
+	lost []string
 	// lostSteps lists acknowledged steps that a read before a delete did
 	// not find.
-	lostSteps []acceptLostStep
+	lostSteps []string
 
 	// refillOK and refillShed count creates after the soft pressure cleared.
 	refillOK   atomic.Int64
@@ -2278,11 +2129,8 @@ func (w *acceptWriter) noteLost(r *acceptRun, op string, err error) {
 		w.live = slices.Delete(w.live, i, i+1)
 	}
 	row, _, _ := w.ac.gc.coord.Table().RouteRun(r.id.RunID)
-	w.lost = append(w.lost, acceptLostRun{
-		run: r,
-		msg: fmt.Sprintf("acknowledged run %s on shard %d is lost: created at %s, %s at %s returned %v (%d steps acknowledged)",
-			r.id.RunID, row.ShardID, r.ackedAt, op, w.ac.gc.clk.MonoNow(), err, len(r.steps)),
-	})
+	w.lost = append(w.lost, fmt.Sprintf("acknowledged run %s on shard %d is lost: created at %s, %s at %s returned %v (%d steps acknowledged)",
+		r.id.RunID, row.ShardID, r.ackedAt, op, w.ac.gc.clk.MonoNow(), err, len(r.steps)))
 }
 
 // checkBeforeDelete reads run r through the client and records a lost write
@@ -2314,11 +2162,7 @@ func (w *acceptWriter) checkBeforeDelete(r *acceptRun) {
 	for k, want := range r.steps {
 		if got, ok := steps[k]; !ok || !bytes.Equal(got, want) {
 			row, _, _ := w.ac.gc.coord.Table().RouteRun(r.id.RunID)
-			w.lostSteps = append(w.lostSteps, acceptLostStep{
-				run: r,
-				key: k,
-				msg: fmt.Sprintf("acknowledged step %q of run %s on shard %d is lost before its delete (present=%v)", k, r.id.RunID, row.ShardID, ok),
-			})
+			w.lostSteps = append(w.lostSteps, fmt.Sprintf("acknowledged step %q of run %s on shard %d is lost before its delete (present=%v)", k, r.id.RunID, row.ShardID, ok))
 		}
 	}
 }
@@ -2336,9 +2180,6 @@ func (w *acceptWriter) kvMismatch(kv *acceptKV, found bool, got []byte) string {
 		if found && bytes.Equal(got, v) {
 			return ""
 		}
-	}
-	if ackedOK && w.ac.kvLossAllowed(kv.key, ackedAt) {
-		return ""
 	}
 	return fmt.Sprintf("found=%v value %.24q, want the value acknowledged at %s or one of %d failed writes after it", found, got, ackedAt, len(maybe))
 }
@@ -2440,7 +2281,6 @@ func (w *acceptWriter) create(seq uint64, refill bool) {
 		id:      id,
 		idemKey: fmt.Sprintf("accept-%d-%d", w.seed, seq),
 		steps:   map[string][]byte{},
-		stepAt:  map[string]time.Duration{},
 	}
 	ctx, cancel := w.opCtx()
 	_, err := w.svc.Create(ctx, gateCreateState(id, r.idemKey, w.payload))
@@ -2516,7 +2356,6 @@ func (w *acceptWriter) saveRunStep(r *acceptRun, seq uint64) {
 		w.acked.Add(1)
 		w.mu.Lock()
 		r.steps[key] = body
-		r.stepAt[key] = w.ac.gc.clk.MonoNow()
 		w.mu.Unlock()
 	case isAcceptRunNotFound(err):
 		w.noteLost(r, "save step", err)
@@ -2605,20 +2444,10 @@ func (w *acceptWriter) verify() string {
 		return err
 	}
 	w.mu.Lock()
-	lostRuns := slices.Clone(w.lost)
+	lost := slices.Concat(w.lost, w.lostSteps)
 	w.mu.Unlock()
-	for _, l := range lostRuns {
-		if !w.ac.lossAllowed(l.run, l.run.ackedAt) {
-			return l.msg
-		}
-	}
-	w.mu.Lock()
-	lostSteps := slices.Clone(w.lostSteps)
-	w.mu.Unlock()
-	for _, l := range lostSteps {
-		if !w.ac.lossAllowed(l.run, l.run.stepAt[l.key]) {
-			return l.msg
-		}
+	if len(lost) > 0 {
+		return lost[0]
 	}
 	for _, r := range w.runs {
 		if r.lost {
@@ -2653,9 +2482,6 @@ func (w *acceptWriter) verify() string {
 			continue
 		}
 		if !exists {
-			if w.ac.lossAllowed(r, r.ackedAt) {
-				continue
-			}
 			return fmt.Sprintf("acknowledged run %s is lost", r.id.RunID)
 		}
 		dupErr := call("verify idempotency", func(ctx context.Context) error {
@@ -2676,7 +2502,7 @@ func (w *acceptWriter) verify() string {
 			return fmt.Sprintf("LoadSteps(%s): %v", r.id.RunID, err)
 		}
 		for k, want := range r.steps {
-			if got, ok := steps[k]; (!ok || !bytes.Equal(got, want)) && !w.ac.lossAllowed(r, r.stepAt[k]) {
+			if got, ok := steps[k]; !ok || !bytes.Equal(got, want) {
 				return fmt.Sprintf("acknowledged step %q of run %s is lost (present=%v)", k, r.id.RunID, ok)
 			}
 		}
@@ -2779,7 +2605,6 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 		wals:           map[*wal.WAL]*acceptWALSample{},
 		lastWAL:        map[string]*wal.WAL{},
 		commitSeries:   map[uint32][]acceptLSNAt{},
-		emptySince:     map[uint32]time.Duration{},
 		newDiskSnap:    map[acceptNodeShard]uint64{},
 		newDiskNodes:   map[string]bool{},
 		degradedClears: map[string]int{},
@@ -2993,20 +2818,8 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 		ac.faultActive.Store(true)
 		bound := at + faultLen + ac.healBound() - gc.clk.MonoNow()
 		if !ac.trySim(name+": every shard back to full ISR", bound, ac.fullISR) {
-			// KNOWN LIMITATION: a follower that the controller removed for
-			// latency can keep reporting a high apply P99 after it caught
-			// up, and the controller does not take it back while that P99
-			// is high.  the test then restarts the follower, which resets
-			// its P99.
-			id := ac.staleLatencyNode(at)
-			if *flagAcceptSlowFollowerReadd || id == "" {
-				t.Fatalf("seed %d: %s: the ISR of every shard was not full %s after the fault\n%s%s%s",
-					seed, name, faultLen+ac.healBound(), gc.shardDiag(), ac.writerDiag(), ac.removalDiag(at))
-			}
-			t.Logf("seed %d: KNOWN LIMITATION: %s: node %s caught up but stays out of the ISR with a high apply P99.  the test restarts it", seed, name, id)
-			ac.crash(id)
-			ac.restart(id)
-			ac.waitSim(name+": every shard back to full ISR after the restart", ac.healBound(), ac.fullISR)
+			t.Fatalf("seed %d: %s: the ISR of every shard was not full %s after the fault\n%s%s%s",
+				seed, name, faultLen+ac.healBound(), gc.shardDiag(), ac.writerDiag(), ac.removalDiag(at))
 		}
 		healTimes[name] = gc.clk.MonoNow() - at
 		// a primary ends a session of a dead follower on its stall timeout.
@@ -3180,25 +2993,11 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 			ac.waitSim("stuck catchup: writes on the victim WAL", ac.healBound(), func() bool {
 				return w.acked.Load()-acked > int64(4*acceptTailRecords*acceptShards)
 			})
-			// KNOWN LIMITATION: a replica that restarts with an empty disk can
-			// become primary, and the writes that the shard committed before
-			// are lost.  the primary transfer checks neither the durable LSN of
-			// the target nor that the target restarted, and the other replicas
-			// then catch up from the empty primary.
-			dShards := map[uint32]bool{}
-			for _, p := range ac.promotionsSince(victim, restartAt) {
-				if p.empty && p.nodeLSN < p.oldCommitted {
-					dShards[p.shard] = true
-					t.Logf("seed %d: KNOWN LIMITATION: node %s restarted on a new disk and %s", seed, victim, p)
-				}
-			}
-			if sr, _ := gc.coord.Table().Shard(stuckShard); slices.Contains(sr.InSync, victim) && !dShards[stuckShard] {
+			if sr, _ := gc.coord.Table().Shard(stuckShard); slices.Contains(sr.InSync, victim) {
 				t.Fatalf("seed %d: shard %d took node %s back into ISR while its catchup was refused\n%s", seed, stuckShard, victim, gc.shardDiag())
 			}
 			// the stuck shard must not keep the shared WAL of the new disk.
-			if !dShards[stuckShard] {
-				newDiskWAL, _ = ac.checkStuckWAL("new disk", victim, stuckShard, restartAt, payload, false)
-			}
+			newDiskWAL, _ = ac.checkStuckWAL("new disk", victim, stuckShard, restartAt, payload, false)
 			ac.setStuck("", 0)
 			ac.slowCatchup(victim, 0)
 			waitHealed("follower stuck in catchup on a new disk", at, gc.clk.MonoNow()-at)
@@ -3382,14 +3181,13 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 	if lost != "" {
 		t.Fatalf("seed %d: lost write: %s", seed, lost)
 	}
-	// with -statestore.accept.newdisk.primary, a promotion of an empty
-	// replica fails the run also when the writer read none of its lost
-	// writes.
+	// a promotion of an empty replica fails the run also when the writer
+	// read none of its lost writes.
 	ac.hookMu.Lock()
 	empties := slices.Clone(ac.emptyPrimaries)
 	lagging := slices.Clone(ac.laggingPrimaries)
 	ac.hookMu.Unlock()
-	if *flagAcceptNewDiskPrimary && len(empties) > 0 {
+	if len(empties) > 0 {
 		t.Errorf("seed %d: promotion of an empty replica: %v", seed, empties)
 	}
 	// a replica that has records but misses committed ones must never become
@@ -3449,13 +3247,13 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 	if !ac.softSeen.Load() {
 		t.Errorf("seed %d: reach: run index never reached the soft watermark", seed)
 	}
-	// the writer adds one record to the replay shard per acceptOpInterval,
-	// so the primary writes acceptReplaySyncDelay/acceptOpInterval records
-	// in each slow sync of the last replay before a CatchupDone.  that is
-	// more than acceptPreCloseRecords, which the follower can leave to
-	// replay after it closes the live stream.
-	if minCloseGap := max(uint64(acceptReplaySyncDelay/acceptOpInterval), acceptPreCloseRecords+1); phase3Starts == 0 || closeGap < minCloseGap {
-		t.Errorf("seed %d: reach: the slow replay follower started %d replays and was at most %d records behind its primary at an accepted CatchupDone, want at least %d", seed, phase3Starts, closeGap, minCloseGap)
+	// The slow replay follower must enter Phase 3 with a real replay backlog
+	// above 2*acceptPreCloseRecords while its disk is slow; Design A3 primary
+	// catchup pacing then intentionally bounds closeGap below the Tail window
+	// before CatchupDone rather than letting unpaced writes accumulate past
+	// acceptReplaySyncDelay/acceptOpInterval.
+	if minPending := max(uint64(acceptReplaySyncDelay/acceptOpInterval), 2*acceptPreCloseRecords+1); phase3Starts == 0 || phase3Pending < minPending {
+		t.Errorf("seed %d: reach: the slow replay follower started %d replays with peak pending %d records, want at least %d", seed, phase3Starts, phase3Pending, minPending)
 	}
 	// a follower whose replay is slower than the writes must still finish a
 	// catchup while its disk stays slow.  a refusal after a subscriber

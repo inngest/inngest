@@ -25,13 +25,14 @@ type debugTestNode struct {
 type debugTestCluster struct {
 	t     *testing.T
 	clk   *testMonoClock
+	sp    *StaticNet
 	nodes []*debugTestNode
 }
 
 func newDebugTestCluster(t *testing.T, count int, cfgOpts ...func(*Config)) *debugTestCluster {
 	t.Helper()
 	clk := newTestMonoClock()
-	tc := &debugTestCluster{t: t, clk: clk}
+	tc := &debugTestCluster{t: t, clk: clk, sp: NewStaticNet(clk)}
 
 	peers := make([]Peer, 0, count)
 	transports := make([]*raft.InmemTransport, 0, count)
@@ -70,7 +71,7 @@ func newDebugTestCluster(t *testing.T, count int, cfgOpts ...func(*Config)) *deb
 		for _, opt := range cfgOpts {
 			opt(&cfg)
 		}
-		coord, err := New(cfg)
+		coord, err := tc.sp.Start(cfg)
 		require.NoError(t, err)
 		n.coord = coord
 	}
@@ -158,7 +159,7 @@ func TestDebugRaftStatsSingleNode(t *testing.T) {
 	members, err := lead.coord.Members()
 	require.NoError(t, err)
 	require.Equal(t, []Member{{
-		ID:       lead.id,
+		ID:       lead.coord.RaftID(),
 		RaftAddr: lead.raddr,
 		Addr:     lead.addr,
 		Suffrage: raft.Voter.String(),
@@ -231,13 +232,13 @@ func TestDebugRaftStatsThreeNodeClusterAndNonVoter(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = learnerCoord.Close() })
 
-	require.NoError(t, lead.coord.AddNonvoterWithAddr(ctx, "n4", "raft-n4", "10.10.4.1:7000"))
+	require.NoError(t, lead.coord.AddNonvoterWithAddr(ctx, learnerCoord.RaftID(), "raft-n4", "10.10.4.1:7000"))
 
 	wantMembers := []Member{
-		{ID: "n1", RaftAddr: "raft-n1", Addr: "10.10.1.1:7000", Suffrage: raft.Voter.String(), Voter: true},
-		{ID: "n2", RaftAddr: "raft-n2", Addr: "10.10.2.1:7000", Suffrage: raft.Voter.String(), Voter: true},
-		{ID: "n3", RaftAddr: "raft-n3", Addr: "10.10.3.1:7000", Suffrage: raft.Voter.String(), Voter: true},
-		{ID: "n4", RaftAddr: "raft-n4", Addr: "10.10.4.1:7000", Suffrage: raft.Nonvoter.String(), Voter: false},
+		{ID: tc.nodes[0].coord.RaftID(), RaftAddr: "raft-n1", Addr: "10.10.1.1:7000", Suffrage: raft.Voter.String(), Voter: true},
+		{ID: tc.nodes[1].coord.RaftID(), RaftAddr: "raft-n2", Addr: "10.10.2.1:7000", Suffrage: raft.Voter.String(), Voter: true},
+		{ID: tc.nodes[2].coord.RaftID(), RaftAddr: "raft-n3", Addr: "10.10.3.1:7000", Suffrage: raft.Voter.String(), Voter: true},
+		{ID: learnerCoord.RaftID(), RaftAddr: "raft-n4", Addr: "10.10.4.1:7000", Suffrage: raft.Nonvoter.String(), Voter: false},
 	}
 
 	require.Eventually(t, func() bool {
@@ -565,9 +566,10 @@ func TestDebugDiscoverRoundNonMutating(t *testing.T) {
 	require.False(t, p0.coord.InCluster())
 	require.False(t, p1.coord.InCluster())
 
-	// Join seeds configured without a DiscoveryClient returns a clean error.
+	// Join seeds configured without a DiscoveryClient or Transport must be
+	// rejected by New, while DiscoverRound itself stays nil-client safe.
 	_, noClientTrans := NewInmemTransport("raft-noclient")
-	noClientCoord, err := New(Config{
+	_, err = New(Config{
 		ID:                "noclient",
 		Addr:              "10.2.0.1:7000",
 		RaftAddr:          "raft-noclient",
@@ -578,9 +580,11 @@ func TestDebugDiscoverRoundNonMutating(t *testing.T) {
 		RaftTransport:     noClientTrans,
 		TuneRaft:          fastInternalRaft,
 	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = noClientCoord.Close() })
+	require.ErrorContains(t, err, "Transport or DiscoveryClient")
 
+	noClientCoord := &RaftCoordinator{
+		cfg: Config{Join: []string{"10.2.0.2:7000"}},
+	}
 	noClientDisc := noClientCoord.DiscoverRound(ctx)
 	require.True(t, noClientDisc.Configured)
 	require.Equal(t, []string{"10.2.0.2:7000"}, noClientDisc.Seeds)

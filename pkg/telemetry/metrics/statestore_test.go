@@ -65,6 +65,7 @@ func TestStatestoreMetrics(t *testing.T) {
 		"wal_reclaimed_segments_total":         {fn: IncrStatestoreWALReclaimedSegmentsCounter},
 		"run_index_early_tomb_evictions_total": {fn: IncrStatestoreRunIndexEarlyTombEvictionsCounter},
 		"run_index_soft_rejects_total":         {fn: IncrStatestoreRunIndexSoftRejectsCounter},
+		"run_index_replay_overdrafts_total":    {fn: IncrStatestoreRunIndexReplayOverdraftsCounter},
 		"run_maintenance_errors_total":         {fn: IncrStatestoreRunMaintenanceErrorsCounter},
 		"kv_overlay_pressure_wakes_total":      {fn: IncrStatestoreKVOverlayPressureWakesCounter},
 		"kv_persist_errors_total":              {fn: IncrStatestoreKVPersistErrorsCounter},
@@ -81,6 +82,7 @@ func TestStatestoreMetrics(t *testing.T) {
 		"fences_total":                         {fn: IncrStatestoreFencesCounter},
 		"catchup_transfers_total":              {fn: IncrStatestoreCatchupTransfersCounter},
 		"catchup_transfer_bytes_total":         {fn: IncrStatestoreCatchupTransferBytesCounter, unit: "By"},
+		"catchup_pacing_waits_total":           {fn: IncrStatestoreCatchupPacingWaitsCounter},
 		"catchup_failures_total":               {fn: IncrStatestoreCatchupFailuresCounter},
 		"catchup_retries_total":                {fn: IncrStatestoreCatchupRetriesCounter},
 		"tail_subscriber_overflows_total":      {fn: IncrStatestoreTailSubscriberOverflowsCounter},
@@ -124,6 +126,7 @@ func TestStatestoreMetrics(t *testing.T) {
 		"run_index_bytes":                   {fn: GaugeStatestoreRunIndexBytes, unit: "By"},
 		"run_index_budget_used_bytes":       {fn: GaugeStatestoreRunIndexBudgetUsedBytes, unit: "By"},
 		"run_index_budget_bytes":            {fn: GaugeStatestoreRunIndexBudgetBytes, unit: "By"},
+		"run_index_overdraft_bytes":         {fn: GaugeStatestoreRunIndexOverdraftBytes, unit: "By"},
 		"run_index_soft_pressure":           {fn: GaugeStatestoreRunIndexSoftPressure},
 		"run_index_max_sprig_fill_permille": {fn: GaugeStatestoreRunIndexMaxSprigFillPermille},
 		"cold_disk_bytes":                   {fn: GaugeStatestoreColdDiskBytes, unit: "By"},
@@ -154,6 +157,7 @@ func TestStatestoreMetrics(t *testing.T) {
 		"repl_byte_budget_limit_bytes":      {fn: GaugeStatestoreReplByteBudgetLimitBytes, unit: "By"},
 		"lease_min_remaining_ms":            {fn: GaugeStatestoreLeaseMinRemainingMS, unit: "ms"},
 		"tombstone_outbox_depth":            {fn: GaugeStatestoreTombstoneOutboxDepth},
+		"catchup_pacing_active_shards":      {fn: GaugeStatestoreCatchupPacingActiveShards},
 	}
 
 	type histCase struct {
@@ -221,6 +225,13 @@ func TestStatestoreMetrics(t *testing.T) {
 				HistogramStatestoreCatchupTransferDuration(ctx, 150*time.Millisecond, o)
 			},
 			prepare: PrepareStatestoreCatchupTransferDuration,
+			unit:    "ms",
+		},
+		"catchup_pacing_wait_duration": {
+			record: func(ctx context.Context, o HistogramOpt) {
+				HistogramStatestoreCatchupPacingWaitDuration(ctx, 40*time.Millisecond, o)
+			},
+			prepare: PrepareStatestoreCatchupPacingWaitDuration,
 			unit:    "ms",
 		},
 		"lease_renewal_duration": {
@@ -366,10 +377,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	GaugeStatestoreRunIndexBytes(ctx, 65536, gOpt)
 	GaugeStatestoreRunIndexBudgetUsedBytes(ctx, 65536, gOpt)
 	GaugeStatestoreRunIndexBudgetBytes(ctx, 131072, gOpt)
+	GaugeStatestoreRunIndexOverdraftBytes(ctx, 4096, gOpt)
 	GaugeStatestoreRunIndexSoftPressure(ctx, 0, gOpt)
 	GaugeStatestoreRunIndexMaxSprigFillPermille(ctx, 250, gOpt)
 	IncrStatestoreRunIndexEarlyTombEvictionsCounter(ctx, 1, cOpt)
 	IncrStatestoreRunIndexSoftRejectsCounter(ctx, 1, cOpt)
+	IncrStatestoreRunIndexReplayOverdraftsCounter(ctx, 1, cOpt)
 	IncrStatestoreRunMaintenanceErrorsCounter(ctx, 1, cOpt)
 	GaugeStatestoreColdDiskBytes(ctx, 8192, gOpt)
 	GaugeStatestoreColdBlocks(ctx, 2, gOpt)
@@ -429,6 +442,9 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	IncrStatestoreCatchupTransfersCounter(ctx, 1, cOpt)
 	IncrStatestoreCatchupTransferBytesCounter(ctx, 65536, cOpt)
 	HistogramStatestoreCatchupTransferDuration(ctx, 100*time.Millisecond, hOpt)
+	GaugeStatestoreCatchupPacingActiveShards(ctx, 2, gOpt)
+	IncrStatestoreCatchupPacingWaitsCounter(ctx, 1, cOpt)
+	HistogramStatestoreCatchupPacingWaitDuration(ctx, 25*time.Millisecond, hOpt)
 	IncrStatestoreLeaseRenewalsCounter(ctx, 1, cOpt)
 	HistogramStatestoreLeaseRenewalDuration(ctx, 3*time.Millisecond, hOpt)
 	HistogramStatestoreQuorumCommitDuration(ctx, 350*time.Microsecond, hOpt)
@@ -462,12 +478,12 @@ func TestStatestoreMetricsPrometheusGather(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, families)
 
-	// Expect every metric family to gather cleanly (116 statestore metrics + target_info).
+	// Expect every metric family to gather cleanly (121 statestore metrics + target_info).
 	var statestoreCount int
 	for _, fam := range families {
 		if len(fam.GetName()) >= len("inngest_statestore_") && fam.GetName()[:len("inngest_statestore_")] == "inngest_statestore_" {
 			statestoreCount++
 		}
 	}
-	require.Equal(t, 116, statestoreCount)
+	require.Equal(t, 121, statestoreCount)
 }

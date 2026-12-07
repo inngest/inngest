@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,9 +67,12 @@ type engineConfig struct {
 	arenaBytes          int
 	maxRuns             int
 	maxRunsSet          bool
-	initialMaxRuns      int
-	runIndexBudget      *RunIndexBudget
-	numSprigs           int
+	initialMaxRuns            int
+	runIndexBudget            *RunIndexBudget
+	allowInitialOverdraft     bool
+	preReservedRunIndexBytes  int64
+	disarmPreReservedRunIndex func()
+	numSprigs                 int
 	tombstoneTTLSec     uint32
 	poisonOnFree        bool
 	reclaimHook         ReclaimFunc
@@ -144,6 +148,25 @@ func WithInitialMaxRuns(n int) Option {
 // CreateRecord calls.
 func WithRunIndexBudget(b *RunIndexBudget) Option {
 	return func(c *engineConfig) { c.runIndexBudget = b }
+}
+
+// WithPreReservedRunIndexBytes hands off bytes already reserved against the
+// configured RunIndexBudget directly into Engine's initial RunIndex allocation
+// without releasing them back to the shared pool during startup disk I/O.
+// disarm (if non-nil) is invoked once NewRunIndexWithConfig adopts ownership
+// of the pre-reserved bytes so the caller's deferred rollback release becomes
+// a no-op; if Engine construction fails before ownership transfer, disarm is
+// not invoked and the caller remains responsible for releasing bytes.
+func WithPreReservedRunIndexBytes(bytes int64, disarm func()) Option {
+	return func(c *engineConfig) {
+		if bytes > 0 {
+			c.preReservedRunIndexBytes = bytes
+			c.disarmPreReservedRunIndex = disarm
+		} else {
+			c.preReservedRunIndexBytes = 0
+			c.disarmPreReservedRunIndex = nil
+		}
+	}
 }
 
 // WithNumSprigs sets the number of lock-striped RunIndex sprigs (rounded up to
@@ -573,12 +596,40 @@ func ResolveRunIndexSizing(opts ...Option) (maxRuns, initialRuns, numSprigs, are
 
 func newRunIndexForConfig(cfg engineConfig) (*RunIndex, error) {
 	return NewRunIndexWithConfig(RunIndexConfig{
-		MaxRuns:         cfg.maxRuns,
-		InitialRuns:     cfg.initialMaxRuns,
-		NumSprigs:       cfg.numSprigs,
-		TombstoneTTLSec: cfg.tombstoneTTLSec,
-		Budget:          cfg.runIndexBudget,
+		MaxRuns:               cfg.maxRuns,
+		InitialRuns:           cfg.initialMaxRuns,
+		NumSprigs:             cfg.numSprigs,
+		TombstoneTTLSec:       cfg.tombstoneTTLSec,
+		Budget:                cfg.runIndexBudget,
+		AllowInitialOverdraft: cfg.allowInitialOverdraft,
+		PreReservedBytes:      cfg.preReservedRunIndexBytes,
+		DisarmPreReserved:     cfg.disarmPreReservedRunIndex,
 	})
+}
+
+func hasPersistedShardState(shardID uint32, walStore *wal.WAL, coldFS sys.FileStore) bool {
+	if walStore != nil {
+		if st, ok := walStore.ShardState(shardID); ok && (st.DurableLSN > 0 || st.LastTerm > 0) {
+			return true
+		}
+		if (shardID == 0 && !walStore.PerShardLSN() && walStore.DurableLSN() > 0) ||
+			walStore.Checkpoint(shardID) > 0 ||
+			walStore.CommittedLSN(shardID) > 0 {
+			return true
+		}
+	}
+	if coldFS != nil {
+		names, err := coldFS.List()
+		if err == nil {
+			for _, name := range names {
+				if (strings.HasPrefix(name, "blk-") && strings.HasSuffix(name, ".dat")) ||
+					name == "install.inprogress" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // New constructs an off-heap tiered Engine with the provided options.
@@ -734,11 +785,24 @@ func New(opts ...Option) (*Engine, error) {
 		closeBackends()
 		return nil, err
 	}
+	// Reopening a shard that already has persisted WAL/cold state (or a sibling
+	// shard while another shard's recovery is currently holding the shared
+	// budget in overdraft) must not fail startup with ErrIndexFull.
+	cfg.allowInitialOverdraft = hasPersistedShardState(cfg.shardID, walStore, coldFS) ||
+		(cfg.runIndexBudget != nil && cfg.runIndexBudget.OverdraftBytes() > 0 && (walStore != nil || coldStore != nil))
 	idx, err := newRunIndexForConfig(cfg)
 	if err != nil {
 		_ = alloc.Close()
 		closeBackends()
 		return nil, err
+	}
+	// Pre-reserved bytes are one-shot for initial New() construction; clear
+	// them before saving initCfg so any later resetInMemoryStateAllLocked does
+	// not re-adopt already-transferred bytes.
+	cfg.preReservedRunIndexBytes = 0
+	cfg.disarmPreReservedRunIndex = nil
+	if cfg.runIndexBudget != nil && idx.initOverdraftBytes > 0 {
+		cfg.runIndexBudget.warnReplayOverdraft(cfg.clock.MonoNow(), "initial_reopen", cfg.shardID, idx.allocatedBytes.Load(), idx.initOverdraftBytes)
 	}
 
 	if cfg.preFault {
@@ -837,6 +901,20 @@ func New(opts ...Option) (*Engine, error) {
 		if err := e.recoverFromDisk(); err != nil {
 			_ = e.Close()
 			return nil, err
+		}
+		// Reclaim transient replay bloat (e.g., sprigs that grew for runs
+		// created and later deleted earlier in the WAL) once recovery finishes
+		// if the shared RunIndexBudget is under soft pressure or in overdraft.
+		// Executed in New (outside recoverFromDisk) so recoverFromDisk stays
+		// free of node-local clock reads.
+		if e.index != nil && e.index.budget != nil && e.index.budget.SoftPressure() {
+			nowSec := e.nowSec()
+			for {
+				shrunk, _ := e.index.ShrinkIdleSprigsAt(nowSec)
+				if shrunk == 0 {
+					break
+				}
+			}
 		}
 	}
 	if !e.needsCatchup.Load() {
@@ -1722,10 +1800,10 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		id = req.Meta.ID
 	}
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
 	if rc == nil {
-		stripe := telemetryStripeFor(id)
-		e.enterMutation(stripe)
-		defer e.leaveMutation(stripe, e.clock.MonoNow())
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
 	}
 	lockStripe := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
@@ -1939,11 +2017,18 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 	}
 
 	slot := NilSlot
+	var overdraftDelta, overdraftBytes int64
 	if reuseSlot == NilSlot {
-		slot, err = sp.allocSlotLocked(curSec, e.index.tombstoneTTLSec)
+		allowOverdraft := rc != nil
+		slot, overdraftDelta, overdraftBytes, err = sp.allocSlotLockedWithOverdraft(curSec, e.index.tombstoneTTLSec, allowOverdraft)
 		if err != nil {
 			sp.mu.Unlock()
 			return statestore.RecordSections{}, err
+		}
+	}
+	warnOverdraft := func() {
+		if overdraftBytes > 0 {
+			e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, overdraftDelta, overdraftBytes)
 		}
 	}
 
@@ -1954,6 +2039,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 			sp.pushFreeSlotLocked(slot)
 		}
 		sp.mu.Unlock()
+		warnOverdraft()
 		return statestore.RecordSections{}, err
 	}
 
@@ -1978,6 +2064,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 			sp.pushFreeSlotLocked(slot)
 		}
 		sp.mu.Unlock()
+		warnOverdraft()
 	}
 
 	// Store MetaAux and Events inline inside HeadChunk when they fit.
@@ -2114,11 +2201,12 @@ func (e *Engine) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 	setHotHeadInFlightLSN(headChunk, walLSN)
 	sp.liveCount.Store(sp.liveCount.Load() + 1)
 
-	// Release sprig.mu BEFORE waiting on WAL Fdatasync and constructing the
-	// returned RecordSections.
+	// Release sprig.mu BEFORE emitting any overdraft warning, waiting on WAL
+	// Fdatasync, and constructing the returned RecordSections.
 	sp.mu.Unlock()
+	warnOverdraft()
 
-	if err := e.finishWAL(ctx, rc, walSA); err != nil {
+	if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 		return statestore.RecordSections{}, err
 	}
 
@@ -2196,10 +2284,10 @@ func (e *Engine) DeleteRecordWithInfo(ctx context.Context, req statestore.Delete
 
 func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bool, outInfo *[]DeletedTombstoneInfo) error {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
 	if rc == nil {
-		stripe := telemetryStripeFor(id)
-		e.enterMutation(stripe)
-		defer e.leaveMutation(stripe, e.clock.MonoNow())
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
 	}
 
 	var (
@@ -2430,7 +2518,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 	}
 
 	// Wait for WAL durability and replication completely off sprig, idem, and checkpoint locks.
-	waitErr := e.finishWAL(ctx, rc, walSA)
+	waitErr := e.finishWAL(ctx, rc, walSA, &mut)
 
 	// Free immediately under lifecycleMu.RLock when no deferred reclaim hook is installed.
 	if wasLive && oldHandle != InvalidHandle && !hasHook {
@@ -2547,10 +2635,10 @@ func (e *Engine) RecordExists(ctx context.Context, id ulid.ULID) (bool, error) {
 
 func (e *Engine) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch statestore.MetaPatch) error {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
 	if rc == nil {
-		stripe := telemetryStripeFor(id)
-		e.enterMutation(stripe)
-		defer e.leaveMutation(stripe, e.clock.MonoNow())
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
 	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
@@ -2684,13 +2772,18 @@ func (e *Engine) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch state
 		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA)
+	return e.finishWAL(ctx, rc, walSA, &mut)
 }
 
 // IncrementMetaSize adjusts a live record's MetaSize by delta (signed).
 // Missing or deleted records return statestore.ErrNotFound.
 func (e *Engine) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int64) error {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -2748,17 +2841,17 @@ func (e *Engine) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int6
 		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA)
+	return e.finishWAL(ctx, rc, walSA, &mut)
 }
 
 // --- Items & Pending ---
 
 func (e *Engine) AppendItem(ctx context.Context, req statestore.AppendItemReq) (statestore.AppendItemResult, error) {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
 	if rc == nil {
-		stripe := telemetryStripeFor(req.ID)
-		e.enterMutation(stripe)
-		defer e.leaveMutation(stripe, e.clock.MonoNow())
+		mut = e.enterMutation(telemetryStripeFor(req.ID))
+		defer e.leaveMutation(&mut)
 	}
 	hint := uint32(e.index.SprigFor(req.ID))
 	if rc == nil || !rc.holdLifecycle {
@@ -2771,11 +2864,11 @@ func (e *Engine) AppendItem(ctx context.Context, req statestore.AppendItemReq) (
 	if rc == nil && e.fenced.Load() {
 		return statestore.AppendItemResult{}, ErrFenced
 	}
-	hasPending, err := e.saveStepLocked(ctx, req.ID, req.ItemID, req.Data, req.MetaSizeDelta, req.Tag, hint)
+	hasPending, err := e.saveStepLocked(ctx, req.ID, req.ItemID, req.Data, req.MetaSizeDelta, req.Tag, hint, &mut)
 	return statestore.AppendItemResult{HasPending: hasPending}, err
 }
 
-func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string, data []byte, metaSizeDelta int64, itemTag string, hint uint32) (bool, error) {
+func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string, data []byte, metaSizeDelta int64, itemTag string, hint uint32, mut *mutationTelemetry) (bool, error) {
 	rc := e.getReplayCtx(ctx)
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
@@ -3008,7 +3101,7 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 		}
 		hasPending := hdr.PendingCount > 0
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA); err != nil {
+		if err := e.finishWAL(ctx, rc, walSA, mut); err != nil {
 			return false, err
 		}
 		return hasPending, nil
@@ -3017,10 +3110,10 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 
 func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string) error {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
 	if rc == nil {
-		stripe := telemetryStripeFor(id)
-		e.enterMutation(stripe)
-		defer e.leaveMutation(stripe, e.clock.MonoNow())
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
 	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
@@ -3120,7 +3213,7 @@ func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string)
 		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA)
+	return e.finishWAL(ctx, rc, walSA, &mut)
 }
 
 // migrateIdem lists the opaque keys that the local TTL key table maps to a
@@ -3205,10 +3298,10 @@ func (e *Engine) migrateInternal(
 	req.Meta.ID = id
 
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
 	if rc == nil {
-		stripe := telemetryStripeFor(id)
-		e.enterMutation(stripe)
-		defer e.leaveMutation(stripe, e.clock.MonoNow())
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
 	}
 	var (
 		oldHandle       SlabHandle
@@ -3758,7 +3851,8 @@ func (e *Engine) migrateInternal(
 			setHotHeadLastMutLSN(headChunk, walLSN)
 			setHotHeadInFlightLSN(headChunk, walLSN)
 		} else {
-			newSlot, err := sp.allocSlotLocked(nowSec, e.index.tombstoneTTLSec)
+			allowOverdraft := rc != nil
+			newSlot, deltaBytes, overdraftBytes, err := sp.allocSlotLockedWithOverdraft(nowSec, e.index.tombstoneTTLSec, allowOverdraft)
 			if err != nil {
 				sp.mu.Unlock()
 				return abortBuild(err)
@@ -3775,12 +3869,18 @@ func (e *Engine) migrateInternal(
 					if encErr != nil {
 						sp.pushFreeSlotLocked(newSlot)
 						sp.mu.Unlock()
+						if overdraftBytes > 0 {
+							e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
+						}
 						return abortBuild(encErr)
 					}
 					walSA, err = e.stageWAL(rc, id, wal.RecMigrateRun, payload)
 					if err != nil {
 						sp.pushFreeSlotLocked(newSlot)
 						sp.mu.Unlock()
+						if overdraftBytes > 0 {
+							e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
+						}
 						return abortBuild(err)
 					}
 					walLSN = walSA.LSN()
@@ -3788,6 +3888,9 @@ func (e *Engine) migrateInternal(
 			} else if rc == nil && e.fenced.Load() {
 				sp.pushFreeSlotLocked(newSlot)
 				sp.mu.Unlock()
+				if overdraftBytes > 0 {
+					e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
+				}
 				return abortBuild(ErrFenced)
 			}
 
@@ -3797,12 +3900,17 @@ func (e *Engine) migrateInternal(
 			setHotHeadLastMutLSN(headChunk, walLSN)
 			setHotHeadInFlightLSN(headChunk, walLSN)
 			sp.liveCount.Store(sp.liveCount.Load() + 1)
+			sp.mu.Unlock()
+			if overdraftBytes > 0 {
+				e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), e.replayOverdraftSource(), e.shardID, deltaBytes, overdraftBytes)
+			}
+			break
 		}
 		sp.mu.Unlock()
 		break
 	}
 
-	waitErr := e.finishWAL(ctx, rc, walSA)
+	waitErr := e.finishWAL(ctx, rc, walSA, &mut)
 	if waitErr == nil && rc == nil && walLSN > 0 {
 		if sp, bi, ok := e.index.tryLockSprig(id); ok {
 			if slot, ent, found := sp.findLocked(bi, id); found && ent.IsLive() {
@@ -4036,6 +4144,11 @@ func (e *Engine) loadStateSectionsUnlocked(runID ulid.ULID, hint uint32) (states
 
 func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.PutSubRecordReq) error {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -4182,7 +4295,7 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.
 			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 		}
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA); err != nil {
+		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 			return err
 		}
 		return statestore.ErrAggregateExceeded
@@ -4269,11 +4382,16 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.
 		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA)
+	return e.finishWAL(ctx, rc, walSA, &mut)
 }
 
 func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key string, status uint8, dropPayload bool) error {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -4397,7 +4515,7 @@ func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key strin
 		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA)
+	return e.finishWAL(ctx, rc, walSA, &mut)
 }
 
 // --- Mailbox ---
@@ -4419,6 +4537,11 @@ func coldBaseLookupStep(coldBase *cold.ColdRunData, stepID string) ([]byte, bool
 
 func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statestore.MailboxAppendReq) (*statestore.MailboxWake, error) {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -4622,7 +4745,7 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 				}
 			}
 			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA); err != nil {
+			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 				return nil, err
 			}
 			return nil, nil
@@ -4654,7 +4777,7 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 					}
 				}
 				sp.mu.Unlock()
-				if err := e.finishWAL(ctx, rc, walSA); err != nil {
+				if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 					return nil, err
 				}
 				return nil, nil
@@ -4713,7 +4836,7 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 					}
 				}
 				sp.mu.Unlock()
-				if err := e.finishWAL(ctx, rc, walSA); err != nil {
+				if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 					return nil, err
 				}
 				return nil, nil
@@ -4742,7 +4865,7 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 		}
 		hasPend := hdr.PendingCount > 0
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA); err != nil {
+		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 			return nil, err
 		}
 		return &statestore.MailboxWake{
@@ -4755,6 +4878,11 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 
 func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait statestore.MailboxWait) (*statestore.MailboxWake, error) {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -4847,7 +4975,7 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 			}
 			hasPend := hdr.PendingCount > 0
 			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA); err != nil {
+			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 				return nil, err
 			}
 			return &statestore.MailboxWake{
@@ -4980,7 +5108,7 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 				}
 				hasPend := hdr.PendingCount > 0
 				sp.mu.Unlock()
-				if err := e.finishWAL(ctx, rc, walSA); err != nil {
+				if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 					return nil, err
 				}
 				return &statestore.MailboxWake{
@@ -5003,7 +5131,7 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 				e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 			}
 			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA); err != nil {
+			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 				return nil, err
 			}
 			return nil, nil
@@ -5049,7 +5177,7 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 			}
 			hasPend := hdr.PendingCount > 0
 			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA); err != nil {
+			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 				return nil, err
 			}
 			return &statestore.MailboxWake{
@@ -5079,7 +5207,7 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 			e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
 		}
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA); err != nil {
+		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -5088,6 +5216,11 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 
 func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string, data []byte) (*statestore.MailboxWake, error) {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -5224,7 +5357,7 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 		}
 		hasPend := hdr.PendingCount > 0
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA); err != nil {
+		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 			return nil, err
 		}
 		return &statestore.MailboxWake{
@@ -5237,6 +5370,11 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 
 func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing statestore.MailboxClose) (*statestore.MailboxWake, bool, error) {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -5405,7 +5543,7 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing statest
 			}
 			hp := hdr.PendingCount > 0
 			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA); err != nil {
+			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 				return nil, false, err
 			}
 			return &statestore.MailboxWake{
@@ -5423,7 +5561,7 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing statest
 		}
 		hp := hdr.PendingCount > 0
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA); err != nil {
+		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
 			return nil, false, err
 		}
 		return nil, hp, nil
@@ -5432,6 +5570,11 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing statest
 
 func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string) error {
 	rc := e.getReplayCtx(ctx)
+	var mut mutationTelemetry
+	if rc == nil {
+		mut = e.enterMutation(telemetryStripeFor(id))
+		defer e.leaveMutation(&mut)
+	}
 	hint := uint32(e.index.SprigFor(id))
 	if rc == nil || !rc.holdLifecycle {
 		e.lifecycleMu.RLock(hint)
@@ -5525,7 +5668,7 @@ func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA)
+	return e.finishWAL(ctx, rc, walSA, &mut)
 }
 
 // --- Internal helpers ---
@@ -6311,6 +6454,13 @@ func (e *Engine) nextGenAboveColdTombstones(rc *replayCtx, runID ulid.ULID, prev
 		}
 	}
 	return gen
+}
+
+func (e *Engine) replayOverdraftSource() string {
+	if e.inWALRecovery.Load() {
+		return "wal_replay"
+	}
+	return "replicated_apply"
 }
 
 func cloneMailboxWait(w statestore.MailboxWait) statestore.MailboxWait {

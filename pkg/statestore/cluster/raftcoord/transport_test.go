@@ -25,6 +25,7 @@ import (
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/stretchr/testify/require"
 )
 
@@ -316,9 +317,10 @@ func TestMTLSClusterElectsLeaderAndReplicates(t *testing.T) {
 		}
 	}
 
+	sp := NewStaticNet(sys.NewRealClock())
 	coords := make([]*RaftCoordinator, 3)
 	for i, p := range peers {
-		c, newErr := New(Config{
+		c, newErr := sp.Start(Config{
 			ID:            p.ID,
 			Addr:          p.Addr,
 			RaftAddr:      p.RaftAddr,

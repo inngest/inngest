@@ -1,14 +1,16 @@
 ---------------------------- MODULE RaftMembership ----------------------------
 (*
  * the Raft membership layer of the shard table.  the code is discover.go,
- * raftcoord.go and voter_autoreplace.go in pkg/statestore/cluster/raftcoord,
- * on top of hashicorp/raft v1.7.3.
+ * progress.go, raftcoord.go and voter_autoreplace.go in
+ * pkg/statestore/cluster/raftcoord, on top of hashicorp/raft v1.7.3.
  *
  * processes.  each address runs at most one process.  a process has a raft
  * ID, a raft store and a running raft instance.  a process that dies comes
- * back with its raft store, or with an empty raft store.  with an empty
- * store it keeps its raft ID when ReuseId is TRUE, as the default node ID
- * (the hostname) does.  otherwise it gets a new raft ID.
+ * back with its raft store, or with an empty raft store.  an in-memory store
+ * is always empty after a restart.  an empty store gets a new store
+ * generation, on disk and in memory, and the raft ID is the node ID with it.
+ * ReuseId TRUE keeps the raft ID instead, and models a store without a
+ * generation.
  *
  * raft.  each process keeps its log, its current term and its vote.  every
  * log entry carries the configuration in effect after it.  an entry is a
@@ -19,28 +21,43 @@
  * ID, so the candidate counts the vote under the ID that it sent to.  a
  * process with an empty configuration grants any vote.  with CandidateCheck
  * a process refuses a candidate that is no voter of its own latest
- * configuration, as requestVote of v1.7.3 does.  AppendEntries also
- * goes to the address, and the leader counts the answer under the target
- * ID.  a commit needs the matches of a majority of the voters of the latest
- * configuration of the leader.  a leader takes a configuration change only
- * when its latest configuration and its no-op entry are committed.
- * checkConfiguration refuses two servers on one address.  AddVoter,
- * AddNonvoter and RemoveServer take a prevIndex, and 0 means no check.  a
- * caller waits for the commit of its entry and gets an error when the
- * leader loses its term first.
+ * configuration, as requestVote of v1.7.3 does when the request has the
+ * candidate ID.  the rpcGate clears that ID, so CandidateCheck is FALSE in
+ * the code.  with PreVote a candidate first needs a majority of pre-votes,
+ * and requestPreVote always checks the candidate ID.  the code disables
+ * PreVote.  with Sticky a process refuses every vote while it has a leader,
+ * and a leader has itself.  a failed election raises the term of the
+ * candidate and of each process that takes the request, and a leader that
+ * later sends AppendEntries to such a process steps down.  AppendEntries
+ * also goes to the address, and the leader counts the answer under the
+ * target ID.  a leader that removes a server sends AppendEntries to its
+ * address one more time, as startStopReplication of v1.7.3 does, so a live
+ * removed process can store the entry that removes it.  the model allows
+ * this while the removal is the latest configuration change of the leader.
+ * a commit needs the matches of a majority of the voters of the
+ * latest configuration of the leader.  a leader takes a configuration
+ * change only when its latest configuration and its no-op entry are
+ * committed.  checkConfiguration refuses two servers on one address.
+ * AddVoter, AddNonvoter and RemoveServer take a prevIndex, and 0 means no
+ * check.  a caller waits for the commit of its entry and gets an error when
+ * the leader loses its term first.
  *
  * raftcoord.
- *   - raft.NewRaft runs before discovery.  in discovery mode a new disk
- *     store gets a store generation, and the raft ID is the node ID with
- *     the generation.  ReuseId FALSE models it.  static Peers and an
- *     in-memory store keep the node ID as the raft ID.
- *   - rpcGate.  with StartLate a process with an empty store in discovery
- *     mode refuses all raft calls until it bootstraps, a leader accepts its
- *     join, or a peer shows it in a configuration.  VoteRule "voter" is
- *     the code.  a process refuses a vote unless its own ID is a voter of
- *     its latest configuration.
+ *   - raft.NewRaft runs before discovery.  static Peers set Join to the
+ *     other peers and BootstrapExpect to the voter count of Peers, so each
+ *     process runs discovery.  the discovery configs also check static
+ *     Peers.
+ *   - rpcGate.  with StartLate a process with an empty store refuses all
+ *     raft calls until it bootstraps, a leader accepts its join, or a peer
+ *     shows it in a configuration.  VoteRule "memberaddr" is the code.  a
+ *     process refuses a vote unless its own ID is in its latest
+ *     configuration and no other ID of that configuration has its address.
  *   - discoverLoop runs while the own latest configuration of the process
- *     does not have its raft ID.  discoverOnce probes every other
+ *     does not have its raft ID.  it stops for the life of the process when
+ *     the process was in that configuration, or got a configuration without
+ *     its raft ID at a higher index than its store had at start.  a process
+ *     that stores its own removal joins again only after a restart with its
+ *     raft store.  discoverOnce probes every other
  *     address.  a probe gets ok from a live process, refused from an empty
  *     address, or a timeout from either.  a reply carries the ID,
  *     InCluster, the latest configuration and the fresh list of the peer.
@@ -50,8 +67,10 @@
  *     probe that does not get ok stops the bootstrap and clears the fresh
  *     list.  otherwise the first BootstrapExpect fresh IDs bootstrap when
  *     every one of them reports the same first BootstrapExpect.
- *   - with StaticPeers a process with an empty store bootstraps the static
- *     Peers again.
+ *   - rejoinIfRemoved runs after discoverLoop.  a process with its raft ID
+ *     in its own latest configuration and no leader probes every other
+ *     address.  it asks to join when the latest configuration of a peer in
+ *     a cluster does not have its raft ID.
  *   - clusterfx refuses BootstrapExpect > 1 with no Join and no Peers.
  *   - pinConfigIndexLocked commits an AddVoter of the leader itself with
  *     prevIndex 0 and reads the configuration again.  every membership
@@ -61,57 +80,66 @@
  *     and adds the joiner as a nonvoter.  it refuses a joiner that is a
  *     voter, and it refuses to remove a voter when there are 2 voters.
  *   - the replace loop prunes a dead nonvoter, promotes a live nonvoter
- *     while the voter count is below Target, and replaces a dead voter with
- *     a live nonvoter at Target voters or more.  Target is BootstrapExpect,
- *     else the voter count of Peers, else 3.  ReplaceVoter adds the
- *     nonvoter, waits for its catch up, removes the dead voter and promotes
- *     the nonvoter.
+ *     while the voter count is below the target, and replaces a dead voter
+ *     with a live nonvoter at the target or more.  bootstrap stores the
+ *     target in the table, and every leader reads it.  with StoredTarget
+ *     FALSE a process in JoinOnly uses 3.  ReplaceVoter adds the nonvoter,
+ *     waits for its catch up, removes the dead voter and promotes the
+ *     nonvoter.
  *   - voterOpSem lets one membership operation run on each process.
  *   - every decision is a read step.  every raft call is a separate apply
  *     step, so a leader can lose and win its role between the two.
  *
- * abstractions.  the routing table, leases, heartbeats, AZs, timers and
- * PreVote are not modelled.  the replace loop can act at any time after a
- * death.  this includes every time that the dead time floor and LastSeenMS
- * allow.  the model knows which processes are live, so a live member that
- * the code takes as dead is not modelled.  an election and an AppendEntries
- * call are one step each.  AppendEntries starts at the last index where the
- * two logs agree.  waitLearnerCaughtUp waits while the learner is live.  a
- * timeout and a leader step down each use one of the MaxBounces
- * disruptions.  operator calls are not modelled.
+ * abstractions.  the routing table, leases, AZs and timers are not
+ * modelled.  a process has a leader when it got AppendEntries from the
+ * leader of its term and that leader still sends them to its address.
+ * when the leader stops, the process loses it at once.  a process that a
+ * live leader sends to gets AppendEntries before its election timeout.  an
+ * election or a failed election that loses this race uses one of the
+ * MaxBounces disruptions.  a cut stops all raft calls of one process and
+ * uses one disruption.  the replace loop can act at any time after a death,
+ * and it takes a cut process as live.  the model knows which processes are
+ * live, so a live member that the code takes as dead is not modelled.  an
+ * election and an AppendEntries call are one step each.  AppendEntries
+ * starts at the last index where the two logs agree.  waitLearnerCaughtUp
+ * waits while the learner is live.  a catch up timeout and a leader step
+ * down each use one disruption.  rejoinIfRemoved acts at once when the
+ * process has no leader.  operator calls are not modelled.  a failed
+ * election and the election after it use two terms, so a liveness config
+ * needs MaxTerm of at least 1 + MaxFaults + 2 * MaxBounces.
  *
- * KNOWN LIMITATION: a cluster with 2 voters that promotes a third stops
- * when the leader dies after the commit and one of the other two lacks the
- * entry.  the process with the entry asks the other for its vote, and
- * requestVote refuses a candidate that is no voter.  the process without
- * the entry is refused by the "voter" rule.  the old leader comes back
- * with a new raft ID, so nothing changes.
- * RaftMembership_OpenPromoteCrash.cfg shows it.
- *
- * KNOWN LIMITATION: the replace loop prunes a dead nonvoter.  when it comes
- * back with its raft store, its own configuration still has its raft ID,
- * so discoverLoop does not run and it never asks to join.
- * RaftMembership_OpenPrunedNonvoterRestart.cfg shows it.
- *
- * KNOWN LIMITATION: static Peers and an in-memory store in discovery mode
- * keep the raft ID when the store is empty.  such a process becomes a voter
- * in its own configuration again and votes without the log that it
- * acknowledged.  RaftMembership_OpenStaticPeersAmnesia.cfg and
- * RaftMembership_OpenInMemoryJoinAmnesia.cfg show it.
+ * KNOWN LIMITATION: the code disables PreVote, so each failed election
+ * raises the term of its candidate.  a voter that the leader replaced while
+ * it was down comes back with its raft store, and its own configuration
+ * still has it as a voter.  its failed elections raise its term.
+ * rejoinIfRemoved asks to join, the leader adds it as a nonvoter, and the
+ * first AppendEntries makes the leader step down.  the cluster then elects
+ * a leader one more time.  RaftMembership_OpenRemovedRejoin.cfg shows it.
  *
  * configs.
  *   - RaftMembership.cfg, RaftMembership_Liveness.cfg,
  *     RaftMembership_AddressReuse*.cfg and RaftMembership_FiveVoters.cfg
- *     check the code in discovery mode with a disk store.
+ *     check the code with a disk store.
+ *   - RaftMembership_StaticPeersEmptyRestart.cfg and
+ *     RaftMembership_InMemoryRestart.cfg check empty restarts with static
+ *     Peers and with an in-memory store.
+ *   - RaftMembership_PromoteCrash.cfg,
+ *     RaftMembership_PrunedNonvoterRestart.cfg,
+ *     RaftMembership_PartitionedMember.cfg and
+ *     RaftMembership_JoinOnlyTarget.cfg check the vote rule,
+ *     rejoinIfRemoved and the stored voter target.
+ *   - RaftMembership_RemovedRestart.cfg checks that a process that stored
+ *     its removal joins again after a restart with its raft store.
  *   - RaftMembership_Discovery*.cfg check a bootstrap of fresh processes.
- *   - each RaftMembership_Bug*.cfg removes one guard of the code, and
+ *   - each RaftMembership_Bug*.cfg removes one part of the code, and
  *     everystate must find a counterexample.
  *   - RaftMembership_Open*.cfg show the known limitation and fail.
- *   - RaftMembership_Design*.cfg check designs for the address reuse loss
- *     without bootstrapFromPeer.  F1 refuses a vote unless the voter is in
- *     its own latest configuration.  F2 gives a new raft ID to an empty
- *     store.  F3 starts raft only after the join.  F1F2Join is F1 and F2,
- *     and refuses all raft calls until the join is accepted.
+ *   - RaftMembership_Design*.cfg check older designs for the address reuse
+ *     loss without bootstrapFromPeer, on the defaults of hashicorp/raft.
+ *     F1 refuses a vote unless the voter is in its own latest
+ *     configuration.  F2 gives a new raft ID to an empty store.  F3 starts
+ *     raft only after the join.  F1F2Join is F1 and F2, and refuses all
+ *     raft calls until the join is accepted.
  *
  * run.
  *   everystate -workers 14 -config RaftMembership.cfg RaftMembership.tla
@@ -121,10 +149,11 @@ EXTENDS Naturals, FiniteSets, Sequences
 CONSTANTS
     NA,                 \* addresses 1..NA
     MaxGen,             \* the last store generation of a process
-    Target,             \* the voter count that the replace loop restores
+    Target,             \* the voter target that bootstrap stores in the table
     Expect,             \* BootstrapExpect
     MaxFaults,          \* process deaths in one behaviour
-    MaxBounces,         \* leader step downs and catch up timeouts
+    MaxBounces,         \* step downs, catch up timeouts, failed elections and
+                        \* partitions
     MaxTerm,            \* the largest raft term that is explored
     MaxIdx,             \* the longest log that is explored
     MaxData,            \* data entries that a leader writes, 0 or 1
@@ -133,8 +162,10 @@ CONSTANTS
     StartDegraded,      \* that cluster has Target - 1 voters and the rest of
                         \* the addresses as nonvoters
     EmptyDisk,          \* a process can come back with an empty raft store
+    InMemory,           \* the raft store is in memory, so it is always empty
+                        \* after a restart
     ReuseId,            \* a process with an empty store keeps its raft ID
-    VoteRule,           \* when a process grants a vote, see Grants
+    VoteRule,           \* when a process grants a vote, see VoteAllowed
     StartLate,          \* raft starts after the bootstrap or join decision
     EmptySeeds,         \* each process has no Join and no Peers
     RejectEmptySeeds,   \* clusterfx refuses BootstrapExpect > 1 with no seeds
@@ -142,10 +173,17 @@ CONSTANTS
     PrevIndexZero,      \* every raft call passes prevIndex 0
     ReplaceLoop,        \* the leader runs the replace loop
     PeerBoot,           \* discovery runs bootstrapFromPeer
-    StaticPeers,        \* an empty store bootstraps the static Peers again
     ProbeFails,         \* a probe can get no ok from a live process
     MinorityFaults,     \* only a voter dies, and a live majority stays
-    CandidateCheck      \* requestVote refuses a candidate that is no voter
+    CandidateCheck,     \* requestVote gets the candidate ID and checks it
+    PreVote,            \* a candidate runs a pre-vote round first
+    Sticky,             \* requestVote refuses while the process has a leader
+    Rejoin,             \* rejoinIfRemoved runs
+    RejoinAlways,       \* rejoinIfRemoved also asks when the peer has its ID
+    Partitions,         \* one process at a time can lose all raft traffic
+    JoinOnly,           \* addresses with no BootstrapExpect and no Peers
+    StoredTarget,       \* every leader reads the voter target from the table
+    Latch               \* when discoverLoop stops, see Probe
 
 ASSUME
     /\ NA \in Nat \ {0}
@@ -163,6 +201,8 @@ ASSUME
     /\ StartDegraded \in BOOLEAN
     /\ StartDegraded => StartBootstrapped /\ Target > 1
     /\ EmptyDisk \in BOOLEAN
+    /\ InMemory \in BOOLEAN
+    /\ InMemory => EmptyDisk
     /\ ReuseId \in BOOLEAN
     /\ VoteRule \in {"any", "voter", "member", "memberaddr"}
     /\ StartLate \in BOOLEAN
@@ -172,11 +212,17 @@ ASSUME
     /\ PrevIndexZero \in BOOLEAN
     /\ ReplaceLoop \in BOOLEAN
     /\ PeerBoot \in BOOLEAN
-    /\ StaticPeers \in BOOLEAN
     /\ ProbeFails \in BOOLEAN
     /\ MinorityFaults \in BOOLEAN
     /\ CandidateCheck \in BOOLEAN
-    /\ StaticPeers => ReuseId /\ ~StartLate /\ Expect = 0
+    /\ PreVote \in BOOLEAN
+    /\ Sticky \in BOOLEAN
+    /\ Rejoin \in BOOLEAN
+    /\ RejoinAlways \in BOOLEAN
+    /\ Partitions \in BOOLEAN
+    /\ JoinOnly \subseteq 1..NA
+    /\ StoredTarget \in BOOLEAN
+    /\ Latch \in {"removal", "start", "none"}
     /\ Expect > 0 => Target = Expect
     /\ Target >= 2
 
@@ -192,21 +238,29 @@ VARIABLES
     cidx,      \* the commit index that the process knows
     start,     \* the index of the no-op entry of a leader
     match,     \* the match index of each target ID, as the leader knows it
+    heard,     \* the process got AppendEntries from a leader in its term
     view,      \* the fresh list that the process reports to probes
     disc,      \* the decision of the last probe that waits for its second step
+    sidx,      \* the index of the latest configuration in the store at start
+    life,      \* "in" when the process was in its own configuration in this
+               \* life, "new" when it got a configuration without its raft ID
+               \* at an index above sidx
     op,        \* the membership operation that the process runs
+    cut,       \* the addresses that send and get no raft calls
     committed, \* the entry that a leader committed at each index
     lost,      \* the kinds of committed entries that a leader lost
     everLed,   \* the bootstrap voter sets of the clusters that had a leader
     faults,    \* deaths so far
-    bounces,   \* step downs so far
-    data       \* data entries written so far
+    bounces,   \* disruptions so far
+    data,      \* data entries written so far
+    taint,     \* who raised the current term of the process, see Campaign
+    marks      \* the events that the properties forbid, see Campaign
 
 procVars == <<up, gen, rid, running>>
-raftVars == <<log, cur, voted, role, cidx, start, match>>
-discVars == <<view, disc>>
-ghostVars == <<committed, lost, everLed, faults, bounces, data>>
-vars == <<procVars, raftVars, discVars, op, ghostVars>>
+raftVars == <<log, cur, voted, role, cidx, start, match, heard>>
+discVars == <<view, disc, sidx, life>>
+ghostVars == <<committed, lost, everLed, faults, bounces, data, taint, marks>>
+vars == <<procVars, raftVars, discVars, op, cut, ghostVars>>
 
 Addr == 1..NA
 Gens == 0..MaxGen
@@ -220,6 +274,8 @@ Kinds == {"c", "n", "d", "x"}
 NoEntry == [t |-> 0, v |-> {}, nv |-> {}, k |-> "x", cl |-> {}]
 ZeroMatch == [x \in Ids |-> 0]
 Idx == 1..MaxIdx
+Taints == {"none", "own", "vote", "member"}
+Marks == {"own", "vote", "member", "hit", "win", "rejoin", "again"}
 
 Steps == {"none", "jpin", "jpinw", "jchk", "jrm", "jrmw", "jadd", "jaddw",
           "ppin", "ppinw", "pchk", "padd", "pw",
@@ -234,10 +290,12 @@ Servers(c) == c.v \cup c.nv
 \* field that names the cluster.
 Entry(t, c, k, cl) == [t |-> t, v |-> c.v, nv |-> c.nv, k |-> k, cl |-> cl]
 CfgOf(e) == [v |-> e.v, nv |-> e.nv]
-LCfg(a) == IF log[a] = <<>> THEN NoCfg ELSE CfgOf(log[a][Len(log[a])])
+LogCfg(s) == IF s = <<>> THEN NoCfg ELSE CfgOf(s[Len(s)])
+LCfg(a) == LogCfg(log[a])
 \* the index of the latest configuration change, as hashicorp latestIndex.
-LCI(a) == LET I == {i \in 1..Len(log[a]) : log[a][i].k = "c"} IN
-          IF I = {} THEN 0 ELSE CHOOSE i \in I : \A j \in I : j <= i
+LogCI(s) == LET I == {i \in 1..Len(s) : s[i].k = "c"} IN
+            IF I = {} THEN 0 ELSE CHOOSE i \in I : \A j \in I : j <= i
+LCI(a) == LogCI(log[a])
 LastTerm(a) == IF log[a] = <<>> THEN 0 ELSE log[a][Len(log[a])].t
 DupAddr(c) == \E x, y \in Servers(c) : x /= y /\ x[1] = y[1]
 
@@ -258,6 +316,10 @@ NextCfg(c, kind, id) ==
                            ELSE [v |-> c.v, nv |-> c.nv \cup {id}]
       [] kind = "rm"    -> [v |-> c.v \ {id}, nv |-> c.nv \ {id}]
 
+\* the voter target of the replace loop on the leader a.  a join-only process
+\* uses 3 when it does not read the target from the table.
+LTarget(a) == IF StoredTarget \/ a \notin JoinOnly THEN Target ELSE 3
+
 TypeOK ==
     /\ up \in [Addr -> BOOLEAN]
     /\ gen \in [Addr -> Gens]
@@ -272,16 +334,23 @@ TypeOK ==
     /\ cidx \in [Addr -> 0..MaxIdx]
     /\ start \in [Addr -> 0..MaxIdx]
     /\ match \in [Addr -> [Ids -> 0..MaxIdx]]
+    /\ heard \in [Addr -> BOOLEAN]
     /\ view \in [Addr -> SUBSET Ids]
-    /\ disc \in [Addr -> [kind : {"none", "boot", "join"}, set : SUBSET Ids]]
+    /\ disc \in [Addr -> [kind : {"none", "boot", "join", "rejoin"},
+                          set : SUBSET Ids]]
+    /\ sidx \in [Addr -> 0..MaxIdx]
+    /\ life \in [Addr -> SUBSET {"in", "new"}]
     /\ op \in [Addr -> [kind : {"none", "join", "promote", "replace", "prune"},
                         step : Steps, term : 0..MaxTerm, idx : 0..MaxIdx,
                         at : 0..MaxTerm, who : Ids \cup {NoId},
                         old : Ids \cup {NoId}]]
+    /\ cut \subseteq Addr
     /\ lost \subseteq Kinds
     /\ faults \in 0..MaxFaults
     /\ bounces \in 0..MaxBounces
     /\ data \in 0..MaxData
+    /\ taint \in [Addr -> Taints]
+    /\ marks \subseteq Marks
 
 InitVoters == {<<a, 0>> : a \in 1..Target}
 BootEntry(S) == Entry(0, [v |-> S, nv |-> {}], "c", S)
@@ -307,9 +376,13 @@ Init ==
     /\ cidx = [a \in Addr |-> 0]
     /\ start = [a \in Addr |-> 0]
     /\ match = [a \in Addr |-> [x \in Ids |-> 0]]
+    /\ heard = [a \in Addr |-> FALSE]
     /\ view = [a \in Addr |-> {}]
     /\ disc = [a \in Addr |-> NoDisc]
+    /\ sidx = [a \in Addr |-> IF Member0(a) THEN 1 ELSE 0]
+    /\ life = [a \in Addr |-> IF Member0(a) THEN {"in"} ELSE {}]
     /\ op = [a \in Addr |-> NoOp]
+    /\ cut = {}
     /\ committed = [i \in Idx |-> IF StartBootstrapped /\ i = 1
                                    THEN InitEntry ELSE NoEntry]
     /\ lost = {}
@@ -317,6 +390,61 @@ Init ==
     /\ faults = 0
     /\ bounces = 0
     /\ data = 0
+    /\ taint = [a \in Addr |-> "none"]
+    /\ marks = {}
+
+----------------------------------------------------------------------------
+\* leader contact.
+
+\* two processes with the same cluster ghost are in one cluster.
+SameCluster(x, y) == Cl(x) /= {} /\ Cl(x) = Cl(y)
+
+\* the leader l sends AppendEntries to the address p.  hashicorp/raft sends
+\* to the address of each server of its latest configuration.
+Reaches(l, p) ==
+    /\ \E x \in Servers(LCfg(l)) : x[1] = p /\ x /= rid[l]
+    /\ l \notin cut
+    /\ p \notin cut
+
+\* no process that the leader l reaches has a higher term.  a higher term
+\* elsewhere does not end the term of l, because l never learns it.
+Undeposed(l) ==
+    /\ IsLdr(l)
+    /\ \A p \in Addr : up[p] /\ running[p] /\ Reaches(l, p) => cur[p] <= cur[l]
+
+\* the process p has a leader.  it got AppendEntries from the leader of its
+\* term, and that leader still sends them.  hashicorp/raft clears the leader
+\* after a heartbeat timeout with no AppendEntries.  the model clears it at
+\* once.
+Heard(p) ==
+    /\ heard[p]
+    /\ \E l \in Addr : /\ IsLdr(l)
+                      /\ cur[l] = cur[p]
+                      /\ SameCluster(l, p)
+                      /\ (l = p \/ Reaches(l, p))
+
+\* a live leader of the cluster of c sends AppendEntries to c.  c gets them
+\* before its election timeout, unless the step uses a disruption.
+Contact(c) ==
+    \E l \in Addr \ {c} : Undeposed(l) /\ SameCluster(l, c) /\ Reaches(l, c)
+
+\* a live leader of the cluster of c committed its latest configuration, and
+\* that configuration does not have the raft ID of c.  before the commit, c
+\* is still a voter of the committed configuration and can win an election.
+Removed(c) ==
+    \E l \in Addr \ {c} :
+        /\ Undeposed(l)
+        /\ SameCluster(l, c)
+        /\ LCI(l) <= cidx[l]
+        /\ rid[c] \notin Servers(LCfg(l))
+
+\* the latest configuration of a live leader of the cluster of a has the raft
+\* ID of a.
+Member(a) ==
+    \E l \in Addr \ {a} :
+        /\ Undeposed(l)
+        /\ SameCluster(l, a)
+        /\ rid[a] \in Servers(LCfg(l))
 
 ----------------------------------------------------------------------------
 \* raft.
@@ -328,7 +456,8 @@ UpToDate(c, p) ==
 \* the vote rule of the rpcGate.  "voter" grants only when the own raft ID is
 \* a voter of the own latest configuration.  "member" also grants as a
 \* nonvoter.  "memberaddr" is "member" when no other raft ID of the
-\* configuration has the address of p.  "any" is hashicorp/raft alone.
+\* configuration has the address of p.  "any" is hashicorp/raft alone.  the
+\* rpcGate refuses RequestVote and RequestPreVote with this rule.
 VoteAllowed(p) ==
     LET Cp == LCfg(p) IN
     CASE VoteRule = "voter"      -> rid[p] \in Cp.v
@@ -338,40 +467,41 @@ VoteAllowed(p) ==
             /\ ~\E s \in Servers(Cp) : s[1] = p /\ s /= rid[p]
       [] OTHER                   -> TRUE
 
-\* requestVote of hashicorp/raft on the process p for the candidate c.
+\* requestVote of hashicorp/raft on the process p for the candidate c.  with
+\* CandidateCheck it refuses a candidate that is no voter of its latest
+\* configuration.  requestPreVote checks this always, because the rpcGate
+\* clears the ID only in RequestVote.  with Sticky, p refuses while it has a
+\* leader, and a leader always has itself.
 Grants(p, c, T) ==
     LET Cp == LCfg(p) IN
     /\ up[p]
     /\ running[p]
+    /\ p \notin cut
     /\ \/ T > cur[p]
        \/ T = cur[p] /\ role[p] /= "l" /\ voted[p] \in {NoId, rid[c]}
     /\ CandidateCheck /\ Servers(Cp) /= {} => rid[c] \in Cp.v
+    /\ PreVote /\ Servers(Cp) /= {} => rid[c] \in Cp.v
+    /\ Sticky => ~Heard(p)
     /\ VoteAllowed(p)
     /\ UpToDate(c, p)
 
-\* two processes with the same cluster ghost are in one cluster.
-SameCluster(x, y) == Cl(x) /= {} /\ Cl(x) = Cl(y)
-
-\* a live leader in the cluster of c that no process of that cluster with a
-\* higher term deposed.  a leader of another cluster does not stop c.
-LeaderExists(c) ==
-    \E l \in Addr :
-        /\ IsLdr(l)
-        /\ SameCluster(l, c)
-        /\ \A p \in Addr : up[p] /\ SameCluster(p, c) => cur[p] <= cur[l]
-
 \* one election at term T.  G is the set of target IDs whose processes grant
 \* the vote.  G is the smallest set that gives a majority with the vote of c.
+\* c has no leader.  when a live leader still sends to c, c lost the race
+\* with its heartbeat, and the election uses a disruption.
 ElectAt(c, G, T) ==
     LET C == LCfg(c)
         Gp == {x[1] : x \in G}
         n == Len(log[c])
+        dis == Contact(c)
     IN
     /\ up[c]
     /\ running[c]
+    /\ c \notin cut
     /\ role[c] /= "l"
     /\ rid[c] \in C.v
-    /\ ~LeaderExists(c)
+    /\ ~Heard(c)
+    /\ dis => bounces < MaxBounces
     /\ T <= MaxTerm
     /\ n < MaxIdx
     /\ G \subseteq C.v \ {rid[c]}
@@ -388,6 +518,12 @@ ElectAt(c, G, T) ==
                                ELSE IF p \in Gp THEN 0 ELSE start[p]]
     /\ match' = [p \in Addr |-> IF p = c \/ p \in Gp THEN ZeroMatch
                                ELSE match[p]]
+    /\ heard' = [p \in Addr |-> IF p = c THEN TRUE
+                               ELSE IF p \in Gp THEN FALSE ELSE heard[p]]
+    /\ taint' = [p \in Addr |-> IF p = c \/ p \in Gp THEN "none"
+                               ELSE taint[p]]
+    /\ marks' = IF Removed(c) THEN marks \cup {"win"} ELSE marks
+    /\ bounces' = IF dis THEN bounces + 1 ELSE bounces
     /\ everLed' = everLed \cup {Cl(c)}
     \* the new leader must store every committed entry of its cluster.  the
     \* first entry is a bootstrap configuration, and bootstrapFromPeer can
@@ -398,7 +534,7 @@ ElectAt(c, G, T) ==
                   i \in {j \in 2..MaxIdx : /\ committed[j] /= NoEntry
                                           /\ \/ j > n
                                              \/ log[c][j] /= committed[j]}}
-    /\ UNCHANGED <<procVars, discVars, op, committed, faults, bounces, data>>
+    /\ UNCHANGED <<procVars, discVars, op, cut, committed, faults, data>>
 
 \* a voter with a higher term rejects c, and c adopts that term and runs
 \* again.  the second term choice models both elections in one step.
@@ -407,6 +543,64 @@ Elect(c, G) ==
     LET hi == {cur[c]} \cup {cur[x[1]] : x \in G}
         top == CHOOSE m \in hi : \A k \in hi : k <= m
     IN \E T \in {cur[c] + 1, top + 1} : ElectAt(c, G, T)
+
+\* requestVote of hashicorp/raft raises the term of p to T and refuses the
+\* vote.  with CandidateCheck it first refuses a candidate that is in no
+\* role in its latest configuration, and then the term stays.
+Bumps(p, c, T) ==
+    LET Cp == LCfg(p) IN
+    /\ up[p]
+    /\ running[p]
+    /\ p \notin cut
+    /\ c \notin cut
+    /\ VoteAllowed(p)
+    /\ CandidateCheck /\ Servers(Cp) /= {} => rid[c] \in Servers(Cp)
+    /\ Sticky => ~Heard(p)
+    /\ T > cur[p]
+
+\* an election that c does not win.  without PreVote, c takes the next term
+\* and sends RequestVote to the address of each voter of its latest
+\* configuration.  each process that takes the request without a vote also
+\* takes the term.  a leader that later sends AppendEntries to such a process
+\* steps down.  each failed election uses one disruption.  taint records
+\* whether a removed process or a member started the term, for the marks.
+Campaign(c) ==
+    LET C == LCfg(c)
+        T == cur[c] + 1
+        R == {p \in Addr \ {c} : (\E x \in C.v : x[1] = p) /\ Bumps(p, c, T)}
+        rm == Removed(c)
+    IN
+    /\ ~PreVote
+    /\ up[c]
+    /\ running[c]
+    /\ role[c] /= "l"
+    /\ rid[c] \in C.v
+    /\ ~Heard(c)
+    /\ T <= MaxTerm
+    /\ bounces < MaxBounces
+    /\ cur' = [p \in Addr |-> IF p = c \/ p \in R THEN T ELSE cur[p]]
+    /\ voted' = [p \in Addr |-> IF p = c THEN rid[c]
+                               ELSE IF p \in R THEN NoId ELSE voted[p]]
+    /\ role' = [p \in Addr |-> IF p \in R THEN "f" ELSE role[p]]
+    /\ cidx' = [p \in Addr |-> IF p \in R /\ role[p] = "l" THEN 0
+                              ELSE cidx[p]]
+    /\ start' = [p \in Addr |-> IF p \in R /\ role[p] = "l" THEN 0
+                               ELSE start[p]]
+    /\ match' = [p \in Addr |-> IF p \in R /\ role[p] = "l" THEN ZeroMatch
+                               ELSE match[p]]
+    /\ heard' = [p \in Addr |-> IF p = c \/ p \in R THEN FALSE ELSE heard[p]]
+    /\ taint' = [p \in Addr |->
+                   CASE ~rm /\ (p = c \/ p \in R) -> "member"
+                     [] p = c                      -> "own"
+                     [] p \in R                    -> "vote"
+                     [] OTHER                      -> taint[p]]
+    \* "hit" is a removed process that raises the term of a leader or of a
+    \* process that has a leader.
+    /\ marks' = IF rm /\ \E p \in R : (role[p] = "l" \/ Heard(p))
+                THEN marks \cup {"hit"} ELSE marks
+    /\ bounces' = bounces + 1
+    /\ UNCHANGED <<procVars, log, discVars, op, cut, committed, lost, everLed,
+                   faults, data>>
 
 \* the last index where the logs of p and l have the same term.
 MatchPoint(p, l) ==
@@ -421,17 +615,29 @@ Merge(p, m, ents) ==
        THEN log[p]
        ELSE SubSeq(log[p], 1, m) \o ents
 
+\* the servers that the latest configuration change of the leader l removed.
+\* l sends AppendEntries to them one more time.
+Dropped(l) ==
+    LET i == LCI(l) IN
+    IF i <= 1 THEN {} ELSE Servers(CfgOf(log[l][i - 1])) \ Servers(LCfg(l))
+
 \* AppendEntries from the leader l to the target ID x with n entries.  the
-\* process on the address of x answers with its own state.
+\* process on the address of x answers with its own state.  a leader that
+\* gets a higher term steps down, and marks records who raised that term.
+\* life records what discoverLoop of p reads from the new log.
 AppendN(l, x, n) ==
     LET p == x[1]
         m == MatchPoint(p, l)
+        nl == Merge(p, m, SubSeq(log[l], m + 1, m + n))
+        isIn == rid[p] \in Servers(LogCfg(nl))
     IN
     /\ IsLdr(l)
-    /\ x \in Servers(LCfg(l)) \ {rid[l]}
+    /\ x \in (Servers(LCfg(l)) \cup Dropped(l)) \ {rid[l]}
     /\ p /= l
     /\ up[p]
     /\ running[p]
+    /\ l \notin cut
+    /\ p \notin cut
     /\ IF cur[p] > cur[l]
        THEN /\ cur' = [cur EXCEPT ![l] = cur[p]]
             /\ voted' = [voted EXCEPT ![l] = NoId]
@@ -439,17 +645,28 @@ AppendN(l, x, n) ==
             /\ cidx' = [cidx EXCEPT ![l] = 0]
             /\ start' = [start EXCEPT ![l] = 0]
             /\ match' = [match EXCEPT ![l] = ZeroMatch]
-            /\ UNCHANGED log
+            /\ heard' = [heard EXCEPT ![l] = FALSE]
+            /\ taint' = [taint EXCEPT ![l] = "none"]
+            /\ marks' = IF taint[p] = "none" THEN marks
+                        ELSE marks \cup {taint[p]}
+            /\ UNCHANGED <<log, life>>
        ELSE /\ cur' = [cur EXCEPT ![p] = cur[l]]
             /\ voted' = [voted EXCEPT ![p] =
                             IF cur[l] > cur[p] THEN NoId ELSE @]
             /\ role' = [role EXCEPT ![p] = "f"]
             /\ cidx' = [cidx EXCEPT ![p] = 0]
             /\ start' = [start EXCEPT ![p] = 0]
-            /\ log' = [log EXCEPT ![p] =
-                          Merge(p, m, SubSeq(log[l], m + 1, m + n))]
+            /\ log' = [log EXCEPT ![p] = nl]
+            /\ life' = [life EXCEPT ![p] =
+                    @ \cup (IF InCluster(p) \/ isIn THEN {"in"} ELSE {})
+                      \cup (IF ~isIn /\ LogCI(nl) > sidx[p] THEN {"new"}
+                            ELSE {})]
             /\ match' = [match EXCEPT ![p] = ZeroMatch, ![l][x] = Max(@, m + n)]
-    /\ UNCHANGED <<procVars, discVars, op, ghostVars>>
+            /\ heard' = [heard EXCEPT ![p] = TRUE]
+            /\ taint' = [taint EXCEPT ![p] = "none"]
+            /\ UNCHANGED marks
+    /\ UNCHANGED <<procVars, view, disc, sidx, op, cut, committed, lost,
+                   everLed, faults, bounces, data>>
 
 \* one entry or all of them.  a batch of one entry lets a process store a
 \* configuration entry before the entry after it.
@@ -489,8 +706,9 @@ Commit(l) ==
            /\ cidx' = [cidx EXCEPT ![l] = IF out THEN 0 ELSE N]
            /\ start' = [start EXCEPT ![l] = IF out THEN 0 ELSE @]
            /\ match' = [match EXCEPT ![l] = IF out THEN ZeroMatch ELSE @]
-        /\ UNCHANGED <<procVars, log, cur, voted, discVars, op,
-                       everLed, faults, bounces, data>>
+           /\ heard' = [heard EXCEPT ![l] = IF out THEN FALSE ELSE @]
+        /\ UNCHANGED <<procVars, log, cur, voted, discVars, op, cut,
+                       everLed, faults, bounces, data, taint, marks>>
 
 StepDown(l) ==
     /\ IsLdr(l)
@@ -499,9 +717,10 @@ StepDown(l) ==
     /\ cidx' = [cidx EXCEPT ![l] = 0]
     /\ start' = [start EXCEPT ![l] = 0]
     /\ match' = [match EXCEPT ![l] = ZeroMatch]
+    /\ heard' = [heard EXCEPT ![l] = FALSE]
     /\ bounces' = bounces + 1
-    /\ UNCHANGED <<procVars, log, cur, voted, discVars, op,
-                   committed, lost, everLed, faults, data>>
+    /\ UNCHANGED <<procVars, log, cur, voted, discVars, op, cut,
+                   committed, lost, everLed, faults, data, taint, marks>>
 
 WriteData(l) ==
     /\ IsLdr(l)
@@ -510,8 +729,28 @@ WriteData(l) ==
     /\ log' = [log EXCEPT ![l] =
                   Append(@, Entry(cur[l], LCfg(l), "d", Cl(l)))]
     /\ data' = data + 1
-    /\ UNCHANGED <<procVars, cur, voted, role, cidx, start, match, discVars, op,
-                   committed, lost, everLed, faults, bounces>>
+    /\ UNCHANGED <<procVars, cur, voted, role, cidx, start, match, heard,
+                   discVars, op, cut, committed, lost, everLed, faults,
+                   bounces, taint, marks>>
+
+\* the process a loses all raft traffic, and later gets it back.  each cut
+\* uses one disruption.  probes and join requests still pass, as ProbeFails
+\* allows.  the replace loop still sees a as live, so the cut is shorter
+\* than the dead time floor.
+Cut(a) ==
+    /\ Partitions
+    /\ up[a]
+    /\ cut = {}
+    /\ bounces < MaxBounces
+    /\ cut' = {a}
+    /\ bounces' = bounces + 1
+    /\ UNCHANGED <<procVars, raftVars, discVars, op, committed, lost, everLed,
+                   faults, data, taint, marks>>
+
+Heal(a) ==
+    /\ a \in cut
+    /\ cut' = cut \ {a}
+    /\ UNCHANGED <<procVars, raftVars, discVars, op, ghostVars>>
 
 ----------------------------------------------------------------------------
 \* processes.
@@ -538,25 +777,29 @@ Die(a) ==
     /\ cidx' = [cidx EXCEPT ![a] = 0]
     /\ start' = [start EXCEPT ![a] = 0]
     /\ match' = [match EXCEPT ![a] = ZeroMatch]
+    /\ heard' = [heard EXCEPT ![a] = FALSE]
     /\ faults' = faults + 1
     /\ op' = [op EXCEPT ![a] = NoOp]
     /\ disc' = [disc EXCEPT ![a] = NoDisc]
-    /\ UNCHANGED <<gen, rid, running, log, cur, voted, view,
-                   committed, lost, everLed, bounces, data>>
+    /\ UNCHANGED <<gen, rid, running, log, cur, voted, view, sidx, life, cut,
+                   committed, lost, everLed, bounces, data, taint, marks>>
 
 \* the process comes back with its raft store.  a store with a term or a
 \* log is existing state, and the process answers raft calls at once.
 RestartDisk(a) ==
     /\ Starts
+    /\ ~InMemory
     /\ ~up[a]
     /\ up' = [up EXCEPT ![a] = TRUE]
     /\ running' = [running EXCEPT ![a] =
                       log[a] /= <<>> \/ cur[a] > 0 \/ ~StartLate]
-    /\ UNCHANGED <<gen, rid, log, cur, voted, role, cidx, start, match,
-                   discVars, op, ghostVars>>
+    /\ sidx' = [sidx EXCEPT ![a] = LCI(a)]
+    /\ life' = [life EXCEPT ![a] = IF InCluster(a) THEN {"in"} ELSE {}]
+    /\ UNCHANGED <<gen, rid, raftVars, view, disc, op, cut, ghostVars>>
 
-\* the process comes back with an empty raft store.  with StaticPeers,
-\* raftcoord.New bootstraps the static Peers again under the same raft ID.
+\* the process comes back with an empty raft store.  New writes a new store
+\* generation, and the raft ID is the node ID with it.  ReuseId TRUE keeps
+\* the raft ID, as the code did without a generation.
 RestartEmpty(a) ==
     /\ Starts
     /\ EmptyDisk
@@ -566,12 +809,15 @@ RestartEmpty(a) ==
     /\ gen' = [gen EXCEPT ![a] = @ + 1]
     /\ rid' = [rid EXCEPT ![a] = IF ReuseId THEN @ ELSE <<a, gen[a] + 1>>]
     /\ running' = [running EXCEPT ![a] = ~StartLate]
-    /\ log' = [log EXCEPT ![a] =
-                  IF StaticPeers THEN <<BootEntry(InitVoters)>> ELSE <<>>]
+    /\ log' = [log EXCEPT ![a] = <<>>]
     /\ cur' = [cur EXCEPT ![a] = 0]
     /\ voted' = [voted EXCEPT ![a] = NoId]
     /\ view' = [view EXCEPT ![a] = {}]
-    /\ UNCHANGED <<role, cidx, start, match, disc, op, ghostVars>>
+    /\ sidx' = [sidx EXCEPT ![a] = 0]
+    /\ life' = [life EXCEPT ![a] = {}]
+    /\ taint' = [taint EXCEPT ![a] = "none"]
+    /\ UNCHANGED <<role, cidx, start, match, heard, disc, op, cut, committed,
+                   lost, everLed, faults, bounces, data, marks>>
 
 Restart(a) == RestartDisk(a) \/ RestartEmpty(a)
 
@@ -586,8 +832,8 @@ SoloBoot(a) ==
     /\ up[a]
     /\ log[a] = <<>>
     /\ Boot(a, {rid[a]})
-    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, discVars,
-                   op, ghostVars>>
+    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, heard,
+                   discVars, op, cut, ghostVars>>
 
 \* discoverOnce with b, a peer in a cluster.  bootstrapFromPeer copies the
 \* latest configuration of b when it has the raft ID of a as a voter.  when it
@@ -607,7 +853,11 @@ PeerStep(a, b) ==
 
 \* one discoverOnce round.  R is the set of peers whose probe gets ok.
 \* discoverLoop runs while the own latest configuration of the process does
-\* not have its raft ID.
+\* not have its raft ID.  a join-only process never bootstraps.  with Latch
+\* "removal" a process stops discovery when life is not empty, as the code
+\* does.  "start" also stops a process whose store had a configuration at
+\* start.  "none" never stops it.  "again" marks a round of a process that
+\* was in its own configuration in this life.
 Probe(a, R) ==
     LET seen  == {b \in R : InCluster(b)}
         fr    == {rid[b] : b \in R \ seen} \cup {rid[a]}
@@ -620,15 +870,19 @@ Probe(a, R) ==
     /\ ~EmptySeeds
     /\ up[a]
     /\ ~InCluster(a)
+    /\ CASE Latch = "removal" -> life[a] = {}
+         [] Latch = "start"   -> life[a] = {} /\ sidx[a] = 0
+         [] OTHER             -> TRUE
     /\ disc[a].kind = "none"
     /\ R \subseteq UpOthers(a)
-    /\ ~StaticPeers
+    /\ marks' = IF "in" \in life[a] THEN marks \cup {"again"} ELSE marks
     /\ IF seen /= {}
        THEN \E b \in seen : PeerStep(a, b)
        ELSE IF failed /\ ~DropTimedOutProbes
        THEN /\ view' = [view EXCEPT ![a] = {}]
             /\ UNCHANGED <<disc, running, log>>
        ELSE /\ Expect > 0
+            /\ a \notin JoinOnly
             /\ view' = [view EXCEPT ![a] = fr]
             /\ disc' = [disc EXCEPT ![a] =
                    IF /\ Cardinality(fr) >= Expect
@@ -637,13 +891,39 @@ Probe(a, R) ==
                    THEN [kind |-> "boot", set |-> first]
                    ELSE NoDisc]
             /\ UNCHANGED <<running, log>>
-    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, op,
-                   ghostVars>>
+    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, heard,
+                   sidx, life, op, cut, committed, lost, everLed, faults,
+                   bounces, data, taint>>
 
 ProbeAny(a) ==
     \E R \in IF ProbeFails THEN SUBSET UpOthers(a) ELSE {UpOthers(a)} :
         Probe(a, R)
 ProbeGood(a) == Probe(a, UpOthers(a))
+
+\* rejoinIfRemoved.  a process that is in its own latest configuration and
+\* has no leader probes the seeds.  it asks to join when the latest
+\* configuration of a peer in a cluster does not have its raft ID.  the
+\* leader removes a nonvoter that is down, and the nonvoter never gets that
+\* entry.  "rejoin" marks a request from a process that a live leader has.
+ReProbe(a, R) ==
+    LET seen == {b \in R : InCluster(b)} IN
+    /\ Rejoin
+    /\ ~EmptySeeds
+    /\ up[a]
+    /\ InCluster(a)
+    /\ ~Heard(a)
+    /\ disc[a].kind = "none"
+    /\ R \subseteq UpOthers(a)
+    /\ \E b \in seen : RejoinAlways \/ rid[a] \notin Servers(LCfg(b))
+    /\ disc' = [disc EXCEPT ![a] = [kind |-> "rejoin", set |-> {}]]
+    /\ marks' = IF Member(a) THEN marks \cup {"rejoin"} ELSE marks
+    /\ UNCHANGED <<procVars, raftVars, view, sidx, life, op, cut, committed,
+                   lost, everLed, faults, bounces, data, taint>>
+
+ReProbeAny(a) ==
+    \E R \in IF ProbeFails THEN SUBSET UpOthers(a) ELSE {UpOthers(a)} :
+        ReProbe(a, R)
+ReProbeGood(a) == ReProbe(a, UpOthers(a))
 
 \* BootstrapCluster.  it fails on a process with a raft store.
 ActBoot(a) ==
@@ -653,18 +933,20 @@ ActBoot(a) ==
     /\ IF log[a] /= <<>>
        THEN UNCHANGED <<log, running>>
        ELSE Boot(a, disc[a].set)
-    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, view, op,
-                   ghostVars>>
+    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, heard,
+                   view, sidx, life, op, cut, ghostVars>>
 
 \* the join request reaches the leader L.  HandleJoin waits for voterOpSem
 \* and a barrier, then addJoiningMember reads the configuration.  this is the
 \* read step of the join.  every join pins a configuration index first.
-\* with StartLate an accepted joiner starts to answer raft calls.
+\* with StartLate an accepted joiner starts to answer raft calls.  a join of
+\* discoverLoop stops when the process is in a cluster.
 ActJoin(a) ==
     /\ up[a]
-    /\ disc[a].kind = "join"
+    /\ disc[a].kind \in {"join", "rejoin"}
     /\ disc' = [disc EXCEPT ![a] = NoDisc]
-    /\ IF (~\E L \in Addr : IsLdr(L)) \/ InCluster(a)
+    /\ IF \/ ~\E L \in Addr : IsLdr(L)
+          \/ disc[a].kind = "join" /\ InCluster(a)
        THEN UNCHANGED <<running, op>>
        ELSE \E L \in Addr :
               LET n == rid[a]
@@ -689,7 +971,7 @@ ActJoin(a) ==
                                 who |-> n, old |-> old]]
                         /\ UNCHANGED running
     /\ UNCHANGED <<up, gen, rid, log, cur, voted, role, cidx, start, match,
-                   view, ghostVars>>
+                   heard, view, sidx, life, cut, ghostVars>>
 
 \* the replace loop prunes a nonvoter whose process is down or whose address
 \* has a process with another raft ID.
@@ -702,7 +984,7 @@ NewOp(a, kind, step, who, old) ==
 
 \* the replace loop on the leader.  this is the read step of a prune, of a
 \* promotion or of a replacement.  the loop promotes while the voter count
-\* is below Target, and replaces a dead voter at Target voters or more.
+\* is below the target, and replaces a dead voter at the target or more.
 LoopStep(a) ==
     LET C == LCfg(a)
         me == rid[a]
@@ -714,17 +996,17 @@ LoopStep(a) ==
     /\ \/ \E nv \in C.nv \ {me} :
              /\ PruneDead(nv)
              /\ NewOp(a, "prune", "xpin", nv, NoId)
-       \/ /\ Cardinality(C.v) < Target
+       \/ /\ Cardinality(C.v) < LTarget(a)
           /\ \E cand \in C.nv \ {me} :
                 /\ Live(cand)
                 /\ NewOp(a, "promote", "ppin", cand, NoId)
-       \/ /\ Cardinality(C.v) >= Target
+       \/ /\ Cardinality(C.v) >= LTarget(a)
           /\ \E dead \in C.v \ {me}, cand \in C.nv :
                 /\ ~Live(dead)
                 /\ cand /= dead
                 /\ Live(cand)
                 /\ NewOp(a, "replace", "rpin", cand, dead)
-    /\ UNCHANGED <<procVars, raftVars, discVars, ghostVars>>
+    /\ UNCHANGED <<procVars, raftVars, discVars, cut, ghostVars>>
 
 ----------------------------------------------------------------------------
 \* membership operation steps.
@@ -830,7 +1112,9 @@ OpStep(a) ==
          [] o.step = "ppin"   -> Pin(a, "ppinw")
          [] o.step = "ppinw"  -> WaitCommit(a, pin, "pchk")
          [] o.step = "pchk"   ->
-                Catch(a, pin /\ Cardinality(C.v) < Target /\ o.who \in C.nv,
+                Catch(a, /\ pin
+                         /\ Cardinality(C.v) < LTarget(a)
+                         /\ o.who \in C.nv,
                       caught, "padd")
          [] o.step = "padd"   -> RaftCall(a, "addv", o.who, o.idx, "pw")
          [] o.step = "pw"     -> WaitCommit(a, TRUE, "none")
@@ -860,8 +1144,9 @@ OpStep(a) ==
                 Go(a, pin /\ o.who \in C.nv /\ PruneDead(o.who), "xrm")
          [] o.step = "xrm"    -> RaftCall(a, "rm", o.who, o.idx, "xrmw")
          [] o.step = "xrmw"   -> WaitCommit(a, TRUE, "none")
-    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, discVars,
-                   lost, everLed, faults, bounces, data>>
+    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, heard,
+                   discVars, cut, lost, everLed, faults, bounces, data, taint,
+                   marks>>
 
 \* waitLearnerCaughtUp times out while the learner is live, and the
 \* operation stops.  each timeout uses one of the MaxBounces disruptions.
@@ -871,20 +1156,25 @@ OpTimeout(a) ==
     /\ bounces < MaxBounces
     /\ bounces' = bounces + 1
     /\ Abort(a)
-    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, discVars,
-                   lost, everLed, faults, data>>
+    /\ UNCHANGED <<up, gen, rid, cur, voted, role, cidx, start, match, heard,
+                   discVars, cut, lost, everLed, faults, data, taint, marks>>
 
 ----------------------------------------------------------------------------
 
 Next ==
     \/ \E c \in Addr : \E G \in SUBSET (LCfg(c).v \ {rid[c]}) : Elect(c, G)
-    \/ \E l \in Addr : \E x \in Servers(LCfg(l)) : AppendEntries(l, x)
+    \/ \E l \in Addr : \E x \in Servers(LCfg(l)) \cup Dropped(l) :
+          AppendEntries(l, x)
     \/ \E l \in Addr : Commit(l) \/ StepDown(l) \/ WriteData(l)
     \/ \E a \in Addr :
+          \/ Campaign(a)
+          \/ Cut(a)
+          \/ Heal(a)
           \/ Die(a)
           \/ Restart(a)
           \/ SoloBoot(a)
           \/ ProbeAny(a)
+          \/ ReProbeAny(a)
           \/ ActBoot(a)
           \/ ActJoin(a)
           \/ LoopStep(a)
@@ -899,7 +1189,9 @@ Fairness ==
           /\ \A x \in Ids : WF_vars(AppendAll(l, x))
     /\ \A a \in Addr :
           /\ WF_vars(Restart(a))
+          /\ WF_vars(Heal(a))
           /\ WF_vars(ProbeGood(a))
+          /\ WF_vars(ReProbeGood(a))
           /\ WF_vars(ActBoot(a))
           /\ SF_vars(ActJoin(a))
           /\ SF_vars(LoopStep(a))
@@ -922,6 +1214,37 @@ VotersInRange ==
 \* commits another entry at the index of a committed entry.
 NoCommittedConfigLost == "c" \notin lost
 NoCommittedDataLost == "d" \notin lost
+
+\* a removed process never raises the term of a live leader or of a process
+\* that has that leader, and never wins an election while that leader is
+\* live.  the leader keeps its term.
+RemovedCannotDepose == marks \cap {"hit", "win"} = {}
+
+\* the term that a removed process took in its own failed elections never
+\* ends the term of a leader.  the leader adds it back with that term.
+NoRejoinDepose == "own" \notin marks
+
+\* the term that a removed process gave to a process without a leader never
+\* ends the term of a leader.
+NoVoteDepose == "vote" \notin marks
+
+\* the failed elections of a member never end the term of a leader.
+NoMemberDepose == "member" \notin marks
+
+\* a process whose raft ID a live leader has never asks to join again.
+NoMemberRejoin == "rejoin" \notin marks
+
+\* a process that was in its own configuration and left it never runs
+\* discovery again before it restarts.
+NoRejoinInLife == "again" \notin marks
+
+\* a process that comes back with a raft store whose configuration does not
+\* have its raft ID joins again.  only its death or a newer removal that it
+\* stores in this life stops it.
+RestartRejoins ==
+    \A a \in Addr :
+        (up[a] /\ life[a] = {} /\ LCI(a) > 0 /\ ~InCluster(a))
+            ~> (InCluster(a) \/ ~up[a] \/ "new" \in life[a])
 
 \* the logs are equal after index 1.  bootstrapFromPeer can store another
 \* configuration with the same term at index 1, and raft never replaces it.

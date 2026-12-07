@@ -791,25 +791,43 @@ func TestFollowerReorderWaitOutOfOrderAndTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("FrozenSimClockDeliberateGapDoesNotDeadlock", func(t *testing.T) {
+	t.Run("SimClockDeliberateGapExpiresOnClockAdvance", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 		const shardID = uint32(22)
 		f := cluster.NewFollower(shardID, nil, clk)
 		f.UpdateMembership(1, 1)
 
-		start := time.Now()
-		ack := f.HandleBatch(cluster.ReplBatchMsg{
-			ShardID: shardID,
-			Epoch:   1,
-			Term:    1,
-			Records: []wal.Record{{ShardID: shardID, Term: 1, LSN: 10}},
-		})
-		elapsed := time.Since(start)
-		if ack.OK || !ack.NeedCatchup {
-			t.Fatalf("expected NeedCatchup for deliberate gap, got %+v", ack)
+		ackCh := make(chan cluster.ReplAckMsg, 1)
+		go func() {
+			ackCh <- f.HandleBatch(cluster.ReplBatchMsg{
+				ShardID: shardID,
+				Epoch:   1,
+				Term:    1,
+				Records: []wal.Record{{ShardID: shardID, Term: 1, LSN: 10}},
+			})
+		}()
+		deadline := time.Now().Add(time.Second)
+		for clk.Pending() == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
 		}
-		if elapsed > 500*time.Millisecond {
-			t.Fatalf("frozen SimClock gap took %v, expected bounded fast return", elapsed)
+		if clk.Pending() == 0 {
+			t.Fatal("reorder waiter did not register SimClock timer")
+		}
+		// Must not fire early on real wall time while SimClock is frozen.
+		select {
+		case ack := <-ackCh:
+			t.Fatalf("reorder waiter returned early while SimClock was frozen: %+v", ack)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		clk.Advance(60 * time.Millisecond)
+		select {
+		case ack := <-ackCh:
+			if ack.OK || !ack.NeedCatchup {
+				t.Fatalf("expected NeedCatchup for deliberate gap, got %+v", ack)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for SimClock-driven deliberate gap timeout")
 		}
 	})
 

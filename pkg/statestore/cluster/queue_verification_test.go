@@ -203,9 +203,10 @@ func newRestartableQueueTCPClusterWithOpts(
 		if len(tbl.QueueShardIDs) != numQueueShards {
 			return false
 		}
+		expectedISR := min(rf, numNodes)
 		for _, sid := range tbl.QueueShardIDs {
 			sr, ok := tbl.Shard(sid)
-			if !ok || sr.Primary == "" || sr.MinCommittedTerm < sr.Term {
+			if !ok || sr.Primary == "" || len(sr.InSync) < expectedISR || sr.MinCommittedTerm < sr.Term {
 				return false
 			}
 			rep := nodes[sr.Primary].Replica(sid)
@@ -1344,6 +1345,12 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 				if qs.AppliedLSN() < pCommitted || qs.LastApplyError() != nil || qs.HasPendingApply() {
 					return false
 				}
+				// Compare logical queue state across all live replicas.
+				// Tombstone counts (CanceledGroups/Items/Pointers, BulkCancelRules)
+				// are intentionally omitted: MaintainCold GCs obsolete tombstones
+				// using each replica's local minLiveColdSegLSN and WAL checkpoint,
+				// so a large-arena replica (qv1) that never spilled can GC them
+				// earlier than a tight-arena replica (qv2/qv3) with cold segments.
 				st := qs.Table().Stats()
 				if st.BacklogSize != pStats.BacklogSize ||
 					st.InProgCount != pStats.InProgCount ||
@@ -1351,11 +1358,7 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 					st.ParkedPointerCount != pStats.ParkedPointerCount ||
 					st.HotItemCount != pStats.HotItemCount ||
 					st.L0ItemCount != pStats.L0ItemCount ||
-					st.ColdItemCount != pStats.ColdItemCount ||
-					st.CanceledGroups != pStats.CanceledGroups ||
-					st.CanceledItems != pStats.CanceledItems ||
-					st.CanceledPointers != pStats.CanceledPointers ||
-					st.BulkCancelRules != pStats.BulkCancelRules {
+					st.ColdItemCount != pStats.ColdItemCount {
 					return false
 				}
 			}

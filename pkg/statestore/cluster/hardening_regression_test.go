@@ -1427,14 +1427,14 @@ func TestForceElectSucceedsWithBenignLSNGapNeedsCatchup(t *testing.T) {
 		return fol.eng.AppliedLSN() >= prim.eng.CommittedLSN()
 	})
 
-	// Deliver a synthetic ReplBatch with an LSN gap to latch benign needsCatchup
-	// without fatal applyDiverged.
+	// Deliver a synthetic ReplBatch with an LSN gap beyond the reorder window
+	// to latch benign needsCatchup without fatal applyDiverged.
 	_, durLSN, _, _ := fol.eng.WALState()
 	ack := fol.replica.Follower().HandleBatch(cluster.ReplBatchMsg{
 		ShardID: 1,
 		Epoch:   sr.Epoch,
 		Term:    sr.Term,
-		Records: []wal.Record{{ShardID: 1, Term: sr.Term, LSN: durLSN + 10}},
+		Records: []wal.Record{{ShardID: 1, Term: sr.Term, LSN: durLSN + 5000}},
 	})
 	require.False(t, ack.OK)
 	require.True(t, ack.NeedCatchup)
@@ -1651,7 +1651,7 @@ func TestControllerStopUnblocksSlowInFlightRPC(t *testing.T) {
 			NodeID: fol,
 			BootID: tbl.Nodes[fol].BootID,
 			Shards: map[uint32]cluster.ShardReport{
-				sid: {ShardID: sid, Term: sr.Term, Role: "follower", Open: false, LocalApplyP99US: 100, DiskReadP99US: 100},
+				sid: {ShardID: sid, Term: sr.Term, LastTerm: sr.Term, DurableLSN: 1, Role: "follower", Open: false, LocalApplyP99US: 100, DiskReadP99US: 100},
 			},
 		})
 		require.NoError(t, rErr)

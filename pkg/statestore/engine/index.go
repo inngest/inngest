@@ -3,13 +3,16 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -98,9 +101,12 @@ var (
 // RunIndexBudget is a thread-safe, lock-free node-wide off-heap byte budget
 // shared across multiple RunIndex/Engine instances on the same node.
 type RunIndexBudget struct {
-	limitBytes  atomic.Int64 // <= 0 means unlimited
-	usedBytes   atomic.Int64
-	softRejects atomic.Uint64
+	limitBytes         atomic.Int64 // <= 0 means unlimited
+	usedBytes          atomic.Int64
+	softRejects        atomic.Uint64
+	replayOverdrafts   atomic.Uint64
+	peakOverdraftBytes atomic.Int64
+	overdraftWarn      storemetrics.WarnLimiter
 }
 
 // NewRunIndexBudget creates a shared RunIndexBudget with the given byte cap
@@ -187,11 +193,43 @@ func (b *RunIndexBudget) Reserve(delta int64) bool {
 	}
 }
 
+// ReserveAllowOverdraft atomically adds delta bytes to usedBytes even when
+// usedBytes+delta exceeds limitBytes, clamping against int64 overflow. It is
+// used by recovery and replay paths that must materialize already-committed
+// WAL/cold state rather than failing startup with ErrIndexFull. When limitBytes
+// is positive and the resulting usedBytes sits above limitBytes, it records a
+// replay overdraft and returns the number of bytes above limitBytes (0 when
+// within limit or unlimited).
+func (b *RunIndexBudget) ReserveAllowOverdraft(delta int64) (overdraftBytes int64) {
+	if b == nil || delta <= 0 {
+		return 0
+	}
+	limit := b.limitBytes.Load()
+	for {
+		cur := b.usedBytes.Load()
+		var next int64
+		if cur > math.MaxInt64-delta {
+			next = math.MaxInt64
+		} else {
+			next = cur + delta
+		}
+		if b.usedBytes.CompareAndSwap(cur, next) {
+			if limit > 0 && next > limit {
+				overdraft := next - limit
+				b.RecordReplayOverdraft(overdraft)
+				return overdraft
+			}
+			return 0
+		}
+	}
+}
+
 // Release atomically returns delta bytes to the budget, clamped at >= 0.
 func (b *RunIndexBudget) Release(delta int64) {
 	if b == nil || delta <= 0 {
 		return
 	}
+	limit := b.limitBytes.Load()
 	for {
 		cur := b.usedBytes.Load()
 		next := cur - delta
@@ -199,6 +237,9 @@ func (b *RunIndexBudget) Release(delta int64) {
 			next = 0
 		}
 		if b.usedBytes.CompareAndSwap(cur, next) {
+			if limit > 0 && next <= limit {
+				b.overdraftWarn.Succeed()
+			}
 			return
 		}
 	}
@@ -219,6 +260,82 @@ func (b *RunIndexBudget) SoftRejects() uint64 {
 		return 0
 	}
 	return b.softRejects.Load()
+}
+
+// RecordReplayOverdraft increments the recovery/replay overdraft counter and
+// updates the observed peak overdraft bytes above limitBytes.
+func (b *RunIndexBudget) RecordReplayOverdraft(overdraftBytes int64) {
+	if b == nil {
+		return
+	}
+	b.replayOverdrafts.Add(1)
+	if overdraftBytes <= 0 {
+		return
+	}
+	for {
+		cur := b.peakOverdraftBytes.Load()
+		if overdraftBytes <= cur {
+			return
+		}
+		if b.peakOverdraftBytes.CompareAndSwap(cur, overdraftBytes) {
+			return
+		}
+	}
+}
+
+// ReplayOverdrafts returns the total number of recovery/replay reservations
+// that exceeded the configured RunIndexBudget limit.
+func (b *RunIndexBudget) ReplayOverdrafts() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.replayOverdrafts.Load()
+}
+
+// OverdraftBytes returns how many bytes UsedBytes currently sits above
+// LimitBytes, or 0 if within limit or unlimited.
+func (b *RunIndexBudget) OverdraftBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	limit := b.limitBytes.Load()
+	if limit <= 0 {
+		return 0
+	}
+	used := b.usedBytes.Load()
+	if used <= limit {
+		return 0
+	}
+	return used - limit
+}
+
+// PeakOverdraftBytes returns the maximum bytes above LimitBytes reached by any
+// recovery/replay overdraft reservation.
+func (b *RunIndexBudget) PeakOverdraftBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.peakOverdraftBytes.Load()
+}
+
+func (b *RunIndexBudget) warnReplayOverdraft(nowMono time.Duration, source string, shardID uint32, deltaBytes, overdraftBytes int64) {
+	if b == nil || overdraftBytes <= 0 {
+		return
+	}
+	shouldLog, consecutive, suppressed := b.overdraftWarn.Fail(nowMono, time.Time{}, ErrIndexFull)
+	if !shouldLog {
+		return
+	}
+	slog.Warn("statestore: run index budget exceeded during recovery/replay",
+		"source", source,
+		"shard_id", shardID,
+		"delta_bytes", deltaBytes,
+		"used_bytes", b.UsedBytes(),
+		"limit_bytes", b.LimitBytes(),
+		"overdraft_bytes", overdraftBytes,
+		"consecutive", consecutive,
+		"suppressed", suppressed,
+	)
 }
 
 // RunIndexEntry is a 32-byte (half cache line), pointer-free off-heap index
@@ -457,6 +574,26 @@ type RunIndexConfig struct {
 
 	// Budget is an optional node-wide shared atomic byte budget.
 	Budget *RunIndexBudget
+
+	// AllowInitialOverdraft allows NewRunIndexWithConfig to reserve the
+	// initial off-heap footprint via Budget.ReserveAllowOverdraft rather than
+	// failing with ErrIndexFull when reopening a persisted shard whose peer
+	// shards' recovery temporarily pushed Budget past LimitBytes (or after an
+	// operator lowered the budget).
+	AllowInitialOverdraft bool
+
+	// PreReservedBytes is an optional count of bytes already reserved against
+	// Budget by the caller (e.g., during parallel shard mounting) to be adopted
+	// directly by NewRunIndexWithConfig without releasing them back to the
+	// shared pool before mmap. Ignored when Budget == nil or == 0.
+	PreReservedBytes int64
+
+	// DisarmPreReserved, if non-nil, is invoked once NewRunIndexWithConfig
+	// adopts ownership of PreReservedBytes so the caller's deferred rollback
+	// becomes a no-op. It is not called if NewRunIndexWithConfig fails before
+	// adopting PreReservedBytes; if mmap fails afterward, NewRunIndexWithConfig
+	// releases the full adopted footprint itself.
+	DisarmPreReserved func()
 }
 
 // RunIndex is an off-heap mmap-backed primary index partitioned across
@@ -467,14 +604,15 @@ type RunIndex struct {
 	// be configured before concurrent index operations begin.
 	CanReclaimTombstone func(slotIdx uint32, ent *RunIndexEntry) bool
 
-	closeMu         sync.Mutex
-	budget          *RunIndexBudget
-	allocatedBytes  atomic.Int64
-	sprigs          atomic.Pointer[[]indexSprig]
-	numSprigs       int
-	sprigMask       uint64
-	tombstoneTTLSec uint32
-	closed          atomic.Bool
+	closeMu            sync.Mutex
+	budget             *RunIndexBudget
+	allocatedBytes     atomic.Int64
+	initOverdraftBytes int64
+	sprigs             atomic.Pointer[[]indexSprig]
+	numSprigs          int
+	sprigMask          uint64
+	tombstoneTTLSec    uint32
+	closed             atomic.Bool
 }
 
 type runIndexLayout struct {
@@ -524,12 +662,16 @@ func sprigRegionLayout(slots int) (buckets int, entriesBytes int, regionBytes in
 	return buckets, entriesBytes, regionBytes, nil
 }
 
+// runIndexMmapFn indirection allows tests to deterministically simulate mmap
+// failures during RunIndex construction.
+var runIndexMmapFn = mmapAnon
+
 func mapSprigRegion(slots int) (region []byte, entries []RunIndexEntry, buckets []uint32, numBuckets uint32, err error) {
 	bCnt, entriesBytes, regionBytes, err := sprigRegionLayout(slots)
 	if err != nil {
 		return nil, nil, nil, 0, err
 	}
-	region, err = mmapAnon(regionBytes)
+	region, err = runIndexMmapFn(regionBytes)
 	if err != nil {
 		return nil, nil, nil, 0, fmt.Errorf("engine: mmap run index (%d bytes): %w", regionBytes, err)
 	}
@@ -743,8 +885,9 @@ func NewRunIndex(maxRuns int, numSprigs int, tombstoneTTLSec uint32) (*RunIndex,
 // cfg.Budget != nil or cfg.InitialRuns > 0, each sprig starts small and grows
 // independently by doubling on demand up to its cap and shared Budget.
 func NewRunIndexWithConfig(cfg RunIndexConfig) (*RunIndex, error) {
-	if cfg.InitialRuns < 0 {
-		return nil, fmt.Errorf("engine: invalid run index bounds (maxRuns=%d, initialRuns=%d, numSprigs=%d)", cfg.MaxRuns, cfg.InitialRuns, cfg.NumSprigs)
+	if cfg.InitialRuns < 0 || cfg.PreReservedBytes < 0 {
+		return nil, fmt.Errorf("engine: invalid run index bounds (maxRuns=%d, initialRuns=%d, numSprigs=%d, preReserved=%d)",
+			cfg.MaxRuns, cfg.InitialRuns, cfg.NumSprigs, cfg.PreReservedBytes)
 	}
 	var (
 		layout runIndexLayout
@@ -760,9 +903,32 @@ func NewRunIndexWithConfig(cfg RunIndexConfig) (*RunIndex, error) {
 	}
 
 	totalInitBytes := int64(layout.totalBytes)
+	var initOverdraftBytes int64
 	if cfg.Budget != nil {
-		if !cfg.Budget.Reserve(totalInitBytes) {
-			return nil, fmt.Errorf("%w: initial run index (%d bytes) exceeds budget", ErrIndexFull, totalInitBytes)
+		preReserved := cfg.PreReservedBytes
+		diff := totalInitBytes - preReserved
+		switch {
+		case diff > 0:
+			if cfg.AllowInitialOverdraft {
+				initOverdraftBytes = cfg.Budget.ReserveAllowOverdraft(diff)
+			} else if !cfg.Budget.Reserve(diff) {
+				return nil, fmt.Errorf("%w: initial run index (%d bytes) exceeds budget", ErrIndexFull, totalInitBytes)
+			}
+			if preReserved > 0 && cfg.DisarmPreReserved != nil {
+				cfg.DisarmPreReserved()
+			}
+		case diff == 0:
+			if preReserved > 0 && cfg.DisarmPreReserved != nil {
+				cfg.DisarmPreReserved()
+			}
+		default:
+			// Caller pre-reserved more than totalInitBytes: adopt ownership
+			// first, then release only the excess so reserved bytes never dip
+			// below totalInitBytes.
+			if cfg.DisarmPreReserved != nil {
+				cfg.DisarmPreReserved()
+			}
+			cfg.Budget.Release(-diff)
 		}
 	}
 
@@ -772,10 +938,11 @@ func NewRunIndexWithConfig(cfg RunIndexConfig) (*RunIndex, error) {
 	}
 
 	idx := &RunIndex{
-		budget:          cfg.Budget,
-		numSprigs:       layout.numSprigs,
-		sprigMask:       uint64(layout.numSprigs - 1),
-		tombstoneTTLSec: tombstoneTTLSec,
+		budget:             cfg.Budget,
+		initOverdraftBytes: initOverdraftBytes,
+		numSprigs:          layout.numSprigs,
+		sprigMask:          uint64(layout.numSprigs - 1),
+		tombstoneTTLSec:    tombstoneTTLSec,
 	}
 
 	sprigs := make([]indexSprig, layout.numSprigs)
@@ -1643,24 +1810,30 @@ func (sp *indexSprig) growTargetLocked() (newCap int, deltaBytes int64, ok bool)
 }
 
 // growLocked doubles this sprig's off-heap mmap region (clamped to sp.maxCap)
-// when space permits in any attached RunIndexBudget. Existing slot indices,
-// tombMeta, coldVer, hotSlots, and tombstone prev/next links stay unchanged.
-func (sp *indexSprig) growLocked() bool {
+// when space permits in any attached RunIndexBudget. When allowOverdraft is
+// true, budget reservations use ReserveAllowOverdraft so recovery/replay of
+// already-committed WAL or cold state never fails with ErrIndexFull. Returns
+// whether growth succeeded along with the reserved byte delta and any overdraft
+// above Budget.LimitBytes. Existing slot indices, tombMeta, coldVer, hotSlots,
+// and tombstone prev/next links stay unchanged.
+func (sp *indexSprig) growLocked(allowOverdraft bool) (grown bool, deltaBytes int64, overdraftBytes int64) {
 	newCap, deltaBytes, ok := sp.growTargetLocked()
 	if !ok {
-		return false
+		return false, 0, 0
 	}
 
 	newBucketsCnt, entriesBytes, newRegionBytes, err := sprigRegionLayout(newCap)
 	if err != nil {
-		return false
+		return false, 0, 0
 	}
 	oldRegion := sp.region
 
 	idx := sp.owner
 	if idx != nil && idx.budget != nil && deltaBytes > 0 {
-		if !idx.budget.Reserve(deltaBytes) {
-			return false
+		if allowOverdraft {
+			overdraftBytes = idx.budget.ReserveAllowOverdraft(deltaBytes)
+		} else if !idx.budget.Reserve(deltaBytes) {
+			return false, 0, 0
 		}
 	}
 
@@ -1669,7 +1842,7 @@ func (sp *indexSprig) growLocked() bool {
 		if idx != nil && idx.budget != nil && deltaBytes > 0 {
 			idx.budget.Release(deltaBytes)
 		}
-		return false
+		return false, 0, 0
 	}
 
 	newEntries := unsafe.Slice((*RunIndexEntry)(unsafe.Pointer(&newRegion[0])), newCap)
@@ -1708,7 +1881,7 @@ func (sp *indexSprig) growLocked() bool {
 		idx.allocatedBytes.Add(deltaBytes)
 	}
 	_ = munmapAnon(oldRegion)
-	return true
+	return true, deltaBytes, overdraftBytes
 }
 
 // shrinkLocked compacts active entries and halves this sprig's off-heap region
@@ -1896,6 +2069,11 @@ func (sp *indexSprig) canAllocWithoutGrowLocked() bool {
 // unpinned tombstones, then attempts per-sprig off-heap doubling (growLocked)
 // before falling back to within-TTL tombstone eviction.
 func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, error) {
+	slot, _, _, err := sp.allocSlotLockedWithOverdraft(nowSec, ttlSec, false)
+	return slot, err
+}
+
+func (sp *indexSprig) allocSlotLockedWithOverdraft(nowSec uint32, ttlSec uint32, allowOverdraft bool) (uint32, int64, int64, error) {
 	full := sp.freeHead == NilSlot && int(sp.bumpSlot) >= len(sp.entries)
 	if sp.tombHead != NilSlot {
 		sp.reclaimExpiredLocked(nowSec, ttlSec, maxTombReclaimPerAlloc, full)
@@ -1907,7 +2085,7 @@ func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, err
 		sp.clearTombMetaLocked(slot)
 		sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
 		sp.unmarkHotLocked(slot)
-		return slot, nil
+		return slot, 0, 0, nil
 	}
 	if int(sp.bumpSlot) < len(sp.entries) {
 		slot := sp.bumpSlot
@@ -1916,19 +2094,19 @@ func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, err
 		sp.clearTombMetaLocked(slot)
 		sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
 		sp.unmarkHotLocked(slot)
-		return slot, nil
+		return slot, 0, 0, nil
 	}
 	// Sprig is full and all expired unpinned tombstones have been checked:
 	// try doubling this sprig's off-heap mmap before resorting to early
 	// within-TTL tombstone eviction.
-	if sp.growLocked() && int(sp.bumpSlot) < len(sp.entries) {
+	if grown, deltaBytes, overdraftBytes := sp.growLocked(allowOverdraft); grown && int(sp.bumpSlot) < len(sp.entries) {
 		slot := sp.bumpSlot
 		sp.bumpSlot++
 		sp.entries[slot] = RunIndexEntry{NextAndState: NilSlot}
 		sp.clearTombMetaLocked(slot)
 		sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
 		sp.unmarkHotLocked(slot)
-		return slot, nil
+		return slot, deltaBytes, overdraftBytes, nil
 	}
 	// Sprig is completely out of free slots and cannot grow: last-resort
 	// eviction of oldest reclaimable tombstones, scanning past >64 pinned
@@ -1941,10 +2119,10 @@ func (sp *indexSprig) allocSlotLocked(nowSec uint32, ttlSec uint32) (uint32, err
 			sp.clearTombMetaLocked(slot)
 			sp.clearColdVerOverrideLocked(slot, &sp.entries[slot])
 			sp.unmarkHotLocked(slot)
-			return slot, nil
+			return slot, 0, 0, nil
 		}
 	}
-	return NilSlot, ErrIndexFull
+	return NilSlot, 0, 0, ErrIndexFull
 }
 
 // insertNewLocked inserts a freshly allocated slot into its current hash bucket

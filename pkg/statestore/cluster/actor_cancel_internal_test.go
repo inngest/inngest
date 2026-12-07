@@ -52,6 +52,8 @@ func newLoopTestReplica(t *testing.T, clk *sim.SimClock, seed uint64, transport 
 }
 
 // oneShardTable returns a table with one run shard whose primary is primary.
+// no term of the shard is confirmed, so a replica with an empty WAL can become
+// its primary.
 func oneShardTable(version, term uint64, primary string, replicas, inSync []string) *Table {
 	return &Table{
 		Version:     version,
@@ -63,7 +65,7 @@ func oneShardTable(version, term uint64, primary string, replicas, inSync []stri
 				Kind:             ShardKindRun,
 				Epoch:            version,
 				Term:             term,
-				MinCommittedTerm: term,
+				MinCommittedTerm: 0,
 				Primary:          primary,
 				Replicas:         replicas,
 				InSync:           inSync,
@@ -212,9 +214,6 @@ func TestDeposedPromotionLeavesNoHooks(t *testing.T) {
 	})
 
 	tbl := oneShardTable(1, 1, "n1", []string{"n1"}, []string{"n1"})
-	row := tbl.Shards[1]
-	row.MinCommittedTerm = 0
-	tbl.Shards[1] = row
 	applyErr := make(chan error, 1)
 	go func() { applyErr <- rep.ApplyTable(ctx, tbl) }()
 	select {
@@ -262,9 +261,6 @@ func TestFollowerStaysFencedWhileCancelledTaskRuns(t *testing.T) {
 	})
 
 	tbl := oneShardTable(1, 1, "n1", []string{"n1"}, []string{"n1"})
-	row := tbl.Shards[1]
-	row.MinCommittedTerm = 0
-	tbl.Shards[1] = row
 	applyErr := make(chan error, 1)
 	go func() { applyErr <- rep.ApplyTable(ctx, tbl) }()
 	select {
@@ -300,6 +296,9 @@ func TestOlderTableDoesNotDropQueuedTable(t *testing.T) {
 				<-release
 				return nil, ErrTermStale
 			}
+			if cmd.Type == CmdConfirmTermBarrier && cmd.Term == 3 {
+				return nil, nil
+			}
 			return nil, ErrNotLeader
 		}
 	})
@@ -312,9 +311,6 @@ func TestOlderTableDoesNotDropQueuedTable(t *testing.T) {
 	})
 
 	tbl1 := oneShardTable(1, 1, "n1", []string{"n1"}, []string{"n1"})
-	row := tbl1.Shards[1]
-	row.MinCommittedTerm = 0
-	tbl1.Shards[1] = row
 	first := make(chan error, 1)
 	go func() { first <- rep.ApplyTable(ctx, tbl1) }()
 	select {
@@ -356,6 +352,9 @@ func TestRevokeWithOlderTableKeepsQueuedTable(t *testing.T) {
 				<-release
 				return nil, ErrTermStale
 			}
+			if cmd.Type == CmdConfirmTermBarrier && cmd.Term == 3 {
+				return nil, nil
+			}
 			return nil, ErrNotLeader
 		}
 	})
@@ -368,9 +367,6 @@ func TestRevokeWithOlderTableKeepsQueuedTable(t *testing.T) {
 	})
 
 	tbl1 := oneShardTable(1, 1, "n1", []string{"n1"}, []string{"n1"})
-	row := tbl1.Shards[1]
-	row.MinCommittedTerm = 0
-	tbl1.Shards[1] = row
 	first := make(chan error, 1)
 	go func() { first <- rep.ApplyTable(ctx, tbl1) }()
 	select {

@@ -40,12 +40,18 @@
  * durable install marker, latch needsCatchup and call ForgetShard.  the code
  * does not do this.
  *
- * design A1, with DesignA1.  the code does not do this.  the reclaim pass
- * escalates a fenced follower that is not InSync when it keeps PinTrigger
- * sealed segments, or when TimeTrigger passes in a row find it fenced.  it
- * writes the durable install marker, latches needsCatchup and then calls
- * ForgetShard.  a primary in a planned transfer and an InSync follower do
- * not escalate.  InSyncFenceBound bounds the fence of an InSync follower.
+ * design A1, with DesignA1.  the reclaim pass escalates a fenced follower that
+ * is not InSync when it keeps PinTrigger sealed segments, or when TimeTrigger
+ * passes in a row find it fenced.  it writes the durable install marker,
+ * latches needsCatchup and then calls ForgetShard.  a primary in a planned
+ * transfer and an InSync follower do not escalate.  InSyncFenceBound bounds the
+ * fence of an InSync follower.
+ *
+ * item #9, with ShrinkStuckInSync.  when an InSync fenced follower crosses
+ * A1Trigger, it reports ShardReport.Stuck (stuck[s] = TRUE).  the controller
+ * then shrinks it out of InSync via CmdShrinkInSync (ShrinkStuckInSyncFollower)
+ * before the next segment seals, allowing A1 local escalation on the next
+ * reclaim pass without any exogenous InSyncFenceBound.
  *
  * restarts.  with MaxCrashes > 0 the node can restart in the write phase.  a
  * shard with an install marker starts in needsCatchup.  every other shard
@@ -81,6 +87,9 @@
  *     NeededRecordsRetained after a restart.
  *   - SharedWALReclaim_DesignA1_InSyncFenceForever.cfg fails
  *     SegmentsBounded.
+ *   - SharedWALReclaim_DesignA1_ShrinkStuckInSync.cfg enables Item #9
+ *     (ShrinkStuckInSync = TRUE) with InSyncFenceBound = 0 and MaxCrashes = 0.
+ *     it passes with MaxSealed = PinTrigger + MaxTransferRounds + 1.
  *
  * run.
  *   everystate -workers 14 -config SharedWALReclaim_CandidateEscalate.cfg \
@@ -105,7 +114,8 @@ CONSTANTS
     MaxCrashes,             \* node restarts in the whole behaviour
     A1IgnoreInSync,         \* A1 also escalates an InSync follower
     A1IgnoreTransfer,       \* A1 also escalates a shard in a planned transfer
-    A1ForgetBeforeMarker    \* A1 calls ForgetShard before the install marker is durable
+    A1ForgetBeforeMarker,   \* A1 calls ForgetShard before the install marker is durable
+    ShrinkStuckInSync       \* Item #9: stuck InSync follower is shrunk by controller
 
 ASSUME
     /\ IsFiniteSet(Shards) /\ Shards # {}
@@ -125,6 +135,7 @@ ASSUME
     /\ A1IgnoreInSync \in BOOLEAN
     /\ A1IgnoreTransfer \in BOOLEAN
     /\ A1ForgetBeforeMarker \in BOOLEAN
+    /\ ShrinkStuckInSync \in BOOLEAN
 
 VARIABLES
     segs,         \* sealed segments, oldest first
@@ -146,13 +157,14 @@ VARIABLES
     keepCopy,     \* the cluster counts on the records of the shard
     marker,       \* the durable install marker of the shard
     markerLater,  \* the shard forgot its WAL and the marker is not yet durable
-    crashes       \* node restarts so far
+    crashes,      \* node restarts so far
+    stuck         \* Item #9: fenced InSync follower reported ShardReport.Stuck
 
 vars == <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
           forgotten, resetSeg, fenceRounds, phase, maintDone, lost,
-          inSync, keepCopy, marker, markerLater, crashes>>
+          inSync, keepCopy, marker, markerLater, crashes, stuck>>
 
-a1vars == <<inSync, keepCopy, marker, markerLater, crashes>>
+a1vars == <<inSync, keepCopy, marker, markerLater, crashes, stuck>>
 
 Modes == {"normal", "fenced", "needsCatchup"}
 FenceKinds == {"none", "follower", "transfer"}
@@ -194,6 +206,7 @@ TypeOK ==
     /\ marker \in [Shards -> BOOLEAN]
     /\ markerLater \in [Shards -> BOOLEAN]
     /\ crashes \in 0..MaxCrashes
+    /\ stuck \in [Shards -> BOOLEAN]
 
 Init ==
     /\ segs = <<>>
@@ -216,6 +229,7 @@ Init ==
     /\ marker = [s \in Shards |-> FALSE]
     /\ markerLater = [s \in Shards |-> FALSE]
     /\ crashes = 0
+    /\ stuck = [s \in Shards |-> FALSE]
 
 -----------------------------------------------------------------------------
 \* the write phase.
@@ -242,20 +256,44 @@ Fence(s) ==
          inSync' = [inSync EXCEPT ![s] = b /\ fenceKind'[s] = "follower"]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, forgotten,
                    resetSeg, fenceRounds, phase, maintDone, lost>>
-    /\ UNCHANGED <<keepCopy, marker, markerLater, crashes>>
+    /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
 
-\* the table adds the fenced follower to InSync or removes it.
+\* the table adds the fenced follower to InSync or removes it.  with
+\* ShrinkStuckInSync a fenced follower that was already shrunk out of InSync
+\* cannot re-enter InSync until catchup unfences it.
 SetInSync(s) ==
     /\ DesignA1
     /\ phase = "write"
     /\ mode[s] = "fenced"
     /\ fenceKind[s] = "follower"
+    /\ (~ShrinkStuckInSync \/ inSync[s])
     /\ inSync' = [inSync EXCEPT ![s] = ~inSync[s]]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
                    forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
-    /\ UNCHANGED <<keepCopy, marker, markerLater, crashes>>
+    /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
 
-\* Unfence on a promotion, UnfenceFollower, or the end of a transfer.
+\* Item #9: the controller observes ShardReport.Stuck on a fenced InSync
+\* follower and proposes CmdShrinkInSync so A1 local escalation can run.
+\* stuck stays set until ShardReclaim(normal) flushes or FencedReclaim escalates
+\* so a Shrink -> Unfence -> Fence(inSync) flap in one write phase cannot erase
+\* stuck without reclaiming the WAL.
+ShrinkStuckInSyncFollower(s) ==
+    /\ DesignA1
+    /\ ShrinkStuckInSync
+    /\ phase = "write"
+    /\ mode[s] = "fenced"
+    /\ fenceKind[s] = "follower"
+    /\ inSync[s]
+    /\ stuck[s]
+    /\ inSync' = [inSync EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
+                   forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
+    /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
+
+\* Unfence on a promotion, UnfenceFollower, or the end of a transfer.  just like
+\* fenceRounds, stuck stays until ShardReclaim(normal) actually flushes the
+\* checkpoint so an Unfence -> Fence flap within the same write phase cannot
+\* erase a stuck report without reclaiming the pinned WAL.
 Unfence(s) ==
     /\ phase = "write"
     /\ mode[s] = "fenced"
@@ -264,7 +302,7 @@ Unfence(s) ==
     /\ inSync' = [inSync EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, forgotten,
                    resetSeg, fenceRounds, phase, maintDone, lost>>
-    /\ UNCHANGED <<keepCopy, marker, markerLater, crashes>>
+    /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
 
 \* a refused rollback, a failed recovery or WipeForInstall latches
 \* needsCatchup.  the install marker is durable first, so a restart keeps
@@ -276,6 +314,7 @@ LatchNeedsCatchup(s) ==
     /\ fenceKind' = [fenceKind EXCEPT ![s] = "none"]
     /\ fenceRounds' = [fenceRounds EXCEPT ![s] = 0]
     /\ inSync' = [inSync EXCEPT ![s] = FALSE]
+    /\ stuck' = [stuck EXCEPT ![s] = FALSE]
     /\ marker' = [marker EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, forgotten,
                    resetSeg, phase, maintDone, lost>>
@@ -307,7 +346,7 @@ Install(s) ==
     /\ marker' = [marker EXCEPT ![s] = FALSE]
     /\ markerLater' = [markerLater EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<segs, nextId, fenceKind, fenceRounds, phase, maintDone, lost>>
-    /\ UNCHANGED <<inSync, crashes>>
+    /\ UNCHANGED <<inSync, crashes, stuck>>
 
 \* with A1ForgetBeforeMarker the install marker becomes durable after
 \* ForgetShard.
@@ -317,7 +356,7 @@ WriteMarkerLate(s) ==
     /\ markerLater' = [markerLater EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
                    forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
-    /\ UNCHANGED <<inSync, keepCopy, crashes>>
+    /\ UNCHANGED <<inSync, keepCopy, crashes, stuck>>
 
 \* the node restarts.  the WAL files, the flushed state and the install markers
 \* stay.  a shard with a marker starts in needsCatchup.  every other shard
@@ -332,6 +371,7 @@ Crash ==
     /\ forgotten' = [s \in Shards |-> FALSE]
     /\ fenceRounds' = [s \in Shards |-> 0]
     /\ inSync' = [s \in Shards |-> FALSE]
+    /\ stuck' = [s \in Shards |-> FALSE]
     /\ markerLater' = [s \in Shards |-> FALSE]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, resetSeg,
                    phase, maintDone, lost, keepCopy, marker>>
@@ -381,6 +421,9 @@ Tick ==
     /\ \A s \in Shards :
          (mode[s] = "fenced" /\ inSync[s] /\ InSyncFenceBound > 0)
            => fenceRounds[s] < InSyncFenceBound
+    /\ \A s \in Shards :
+         (ShrinkStuckInSync /\ mode[s] = "fenced" /\ fenceKind[s] = "follower" /\ inSync[s] /\ stuck[s])
+           => FALSE
     /\ IF \E s \in Shards : active[s].has
          THEN /\ segs' = Append(segs, [id |-> nextId, span |-> active])
               /\ nextId' = nextId + 1
@@ -401,6 +444,7 @@ FencedReclaim(s) ==
     LET rounds == fenceRounds[s] + 1
         candidate == EscalateAfter > 0 /\ fenceKind[s] = "follower" /\ rounds >= EscalateAfter
         a1 == DesignA1 /\ A1Eligible(s) /\ A1Trigger(s, rounds)
+        reportStuck == DesignA1 /\ ShrinkStuckInSync /\ fenceKind[s] = "follower" /\ inSync[s] /\ A1Trigger(s, rounds)
     IN
     IF candidate \/ a1
       THEN /\ mode' = [mode EXCEPT ![s] = "needsCatchup"]
@@ -408,6 +452,7 @@ FencedReclaim(s) ==
            /\ forgotten' = [forgotten EXCEPT ![s] = TRUE]
            /\ fenceRounds' = [fenceRounds EXCEPT ![s] = 0]
            /\ inSync' = [inSync EXCEPT ![s] = FALSE]
+           /\ stuck' = [stuck EXCEPT ![s] = FALSE]
            /\ keepCopy' = [keepCopy EXCEPT ![s] = Counted(s)]
            /\ IF a1 /\ A1ForgetBeforeMarker
                 THEN /\ markerLater' = [markerLater EXCEPT ![s] = TRUE]
@@ -418,6 +463,9 @@ FencedReclaim(s) ==
            /\ forgotten' = IF BugFencedShardForgets
                              THEN [forgotten EXCEPT ![s] = TRUE]
                              ELSE forgotten
+           /\ stuck' = IF reportStuck
+                         THEN [stuck EXCEPT ![s] = TRUE]
+                         ELSE stuck
            /\ UNCHANGED <<mode, fenceKind, inSync, keepCopy, marker, markerLater>>
 
 \* the reclaim pass of one shard.  a normal shard flushes and moves its
@@ -433,6 +481,7 @@ ShardReclaim(s) ==
               /\ ckpt' = [ckpt EXCEPT ![s] = Max(ckpt[s], lsn[s] + 1)]
               /\ forgotten' = [forgotten EXCEPT ![s] = FALSE]
               /\ fenceRounds' = [fenceRounds EXCEPT ![s] = 0]
+              /\ stuck' = [stuck EXCEPT ![s] = FALSE]
               /\ UNCHANGED <<mode, fenceKind, inSync, keepCopy, marker, markerLater>>
          [] mode[s] = "fenced" ->
               /\ FencedReclaim(s)
@@ -442,7 +491,7 @@ ShardReclaim(s) ==
                                 THEN forgotten
                                 ELSE [forgotten EXCEPT ![s] = TRUE]
               /\ UNCHANGED <<flushed, ckpt, fenceRounds, mode, fenceKind>>
-              /\ UNCHANGED <<inSync, keepCopy, marker, markerLater>>
+              /\ UNCHANGED <<inSync, keepCopy, marker, markerLater, stuck>>
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, resetSeg, phase, lost, crashes>>
 
 SegFree(seg) == \A s \in Shards : SpanFree(seg, s)
@@ -484,6 +533,7 @@ Next ==
          \/ Install(s)
          \/ ShardReclaim(s)
          \/ SetInSync(s)
+         \/ ShrinkStuckInSyncFollower(s)
          \/ WriteMarkerLate(s)
     \/ Tick
     \/ Crash

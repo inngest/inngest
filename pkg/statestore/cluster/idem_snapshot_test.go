@@ -440,10 +440,12 @@ func TestIdemRebuildRefusalResetsShardOnDisk(t *testing.T) {
 		_ = coord2.Close()
 	}()
 	require.LessOrEqual(t, f2.AppliedLSN(), f2.DurableLSN())
+	require.True(t, f2.NeedsCatchup())
 	f2.Unfence(1)
-	_, st, err := f2.LookupContext(ctx, "acct", "J")
-	require.NoError(t, err)
-	require.Equal(t, IdemClaimNotFound, st)
+	require.True(t, f2.IsFenced())
+	_, _, err = f2.LookupContext(ctx, "acct", "J")
+	require.ErrorIs(t, err, engine.ErrFenced)
+	require.Empty(t, f2.stripes[idemStripeIndex("acct", "J")].entries)
 }
 
 // the node stops after the RecShardReset of an unmount and before idem.snap
@@ -474,10 +476,12 @@ func TestIdemStartupIgnoresSnapshotPastWALReset(t *testing.T) {
 		_ = coord2.Close()
 	}()
 	require.Equal(t, uint64(0), f2.AppliedLSN())
+	require.True(t, f2.NeedsCatchup())
 	f2.Unfence(0)
-	_, st, err := f2.LookupContext(ctx, "acct", "K")
-	require.NoError(t, err)
-	require.Equal(t, IdemClaimNotFound, st)
+	require.True(t, f2.IsFenced())
+	_, _, err = f2.LookupContext(ctx, "acct", "K")
+	require.ErrorIs(t, err, engine.ErrFenced)
+	require.Empty(t, f2.stripes[idemStripeIndex("acct", "K")].entries)
 
 	// the reset is durable, so a second start finds the same empty shard.
 	_ = f2.Close()
@@ -1012,7 +1016,7 @@ func TestIdemStoreSnapshotUpToConcurrentReclaimAndActualSnapLSN(t *testing.T) {
 					Term:             1,
 					Primary:          "node-1",
 					PrimaryBootID:    "boot-node-1",
-					MinCommittedTerm: 1,
+					MinCommittedTerm: 0,
 					Replicas:         []string{"node-1"},
 					InSync:           []string{"node-1"},
 				},

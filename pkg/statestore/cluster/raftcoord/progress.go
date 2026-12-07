@@ -1,6 +1,7 @@
 package raftcoord
 
 import (
+	"cmp"
 	"errors"
 	"io"
 	"sync"
@@ -135,8 +136,10 @@ func (t *progressTracker) matchAndWaitCh(id raft.ServerID) (uint64, <-chan struc
 }
 
 var (
-	errRPCNotJoined = errors.New("raftcoord: refused, this process has not joined a Raft cluster")
-	errVoteNotVoter = errors.New("raftcoord: vote refused, this server is not a voter in its own configuration")
+	errRPCNotJoined  = errors.New("raftcoord: refused, this process has not joined a Raft cluster")
+	errVoteNotVoter  = errors.New("raftcoord: vote refused, this server is not a voter in its own configuration")
+	errVoteNotMember = errors.New("raftcoord: vote refused, this server is not a member of its own configuration")
+	errVoteCandidate = errors.New("raftcoord: vote refused, the candidate is not a member of the configuration of this server")
 )
 
 // rpcGate refuses inbound Raft RPCs that this process must not answer.
@@ -150,6 +153,14 @@ type rpcGate struct {
 	// isVoter reports whether this server is a voter in its own latest
 	// configuration.  it is nil until the Raft instance exists.
 	isVoter atomic.Pointer[func() bool]
+	// mayVote reports whether this server is a voter or a nonvoter in its own
+	// latest configuration and no other server of that configuration has its
+	// Raft address.  it is nil until the Raft instance exists.
+	mayVote atomic.Pointer[func() bool]
+	// hasServer reports whether a server with the ID, or with the Raft
+	// address when the ID is empty, is in the latest configuration of this
+	// server.  it is nil until the Raft instance exists.
+	hasServer atomic.Pointer[func(id raft.ServerID, addr raft.ServerAddress) bool]
 
 	once sync.Once
 	out  chan raft.RPC
@@ -157,11 +168,32 @@ type rpcGate struct {
 }
 
 // refusal returns the error for an RPC that this process must refuse, or nil.
-// AppendEntries and InstallSnapshot need only the join.  RequestVote,
-// RequestPreVote and TimeoutNow also need this server to be a voter.
+// AppendEntries and InstallSnapshot need only the join.  RequestVote and
+// RequestPreVote also need this server in its own configuration, as a voter
+// or a nonvoter.  a nonvoter that refuses votes stops every election when the
+// leader dies after it committed the promotion of that nonvoter.  RequestVote
+// also needs the candidate in that configuration.  without it, a removed
+// server that did not learn of its removal raises the term of the voters in
+// each election.  TimeoutNow needs this server to be a voter, so leadership
+// never moves to a nonvoter.
 func (g *rpcGate) refusal(cmd any) error {
 	switch cmd.(type) {
-	case *raft.RequestVoteRequest, *raft.RequestPreVoteRequest, *raft.TimeoutNowRequest:
+	case *raft.RequestVoteRequest, *raft.RequestPreVoteRequest:
+		if !g.joined.Load() {
+			return errRPCNotJoined
+		}
+		fn := g.mayVote.Load()
+		if fn == nil || !(*fn)() {
+			return errVoteNotMember
+		}
+		if req, ok := cmd.(*raft.RequestVoteRequest); ok {
+			has := g.hasServer.Load()
+			addr := raft.ServerAddress(cmp.Or(string(req.Addr), string(req.Candidate)))
+			if has == nil || !(*has)(raft.ServerID(req.ID), addr) {
+				return errVoteCandidate
+			}
+		}
+	case *raft.TimeoutNowRequest:
 		if !g.joined.Load() {
 			return errRPCNotJoined
 		}
@@ -201,6 +233,23 @@ func refuse(rpc raft.RPC, err error) {
 	rpc.Respond(resp, err)
 }
 
+// anonymousVote returns a copy of a RequestVote without the candidate ID.
+// requestVote of hashicorp/raft refuses a candidate that is a nonvoter in the
+// configuration of this server, and it skips that check when the ID is
+// empty.  without the copy, a promoted server that has the committed
+// promotion entry gets no vote from a voter that lacks it, and no leader is
+// elected.  the copy leaves the request of the candidate unchanged, because
+// the in-memory transport sends the same request to every voter.
+func anonymousVote(cmd any) any {
+	req, ok := cmd.(*raft.RequestVoteRequest)
+	if !ok {
+		return cmd
+	}
+	anon := *req
+	anon.ID = nil
+	return &anon
+}
+
 func (g *rpcGate) forward(in <-chan raft.RPC) {
 	for {
 		select {
@@ -211,6 +260,7 @@ func (g *rpcGate) forward(in <-chan raft.RPC) {
 				refuse(rpc, err)
 				continue
 			}
+			rpc.Command = anonymousVote(rpc.Command)
 			select {
 			case g.out <- rpc:
 			case <-g.stop:

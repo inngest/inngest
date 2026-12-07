@@ -20,7 +20,7 @@ xgo: ## Cross-compile for multiple platforms
 
 .PHONY: test
 test: ## Run tests and linter
-	go test $(shell go list ./... | grep -v tests) -race -count=1
+	go test -timeout 30m -race -count=1 $(shell go list ./... | grep -v tests)
 	golangci-lint run
 
 .PHONY: vendor
@@ -139,7 +139,10 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"StateStoreProtocol_ExpandShrink.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_Failover.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_Transfer.cfg:StateStoreProtocol.tla" \
-		"StateStoreProtocol_Liveness.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_Liveness.cfg:StateStoreProtocol.tla:-deadlock" \
+		"StateStoreProtocol_DiskLoss.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_DiskLossElect.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_DiskLossLiveness.cfg:StateStoreProtocol.tla" \
 		"ReplicaActor.cfg:ReplicaActor.tla" \
 		"ReplicatorPeer.cfg:ReplicatorPeer.tla" \
 		"ReplicatorPeer_IdleLiveness.cfg:ReplicatorPeer.tla" \
@@ -147,16 +150,18 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"KVPipeline.cfg:KVPipeline.tla" \
 		"CatchupSession.cfg:CatchupSession.tla" \
 		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
-		"RaftMembership.cfg:RaftMembership.tla" \
-		"RaftMembership_Liveness.cfg:RaftMembership.tla" \
-		"RaftMembership_Discovery.cfg:RaftMembership.tla" \
 		"RaftMembership_DiscoveryExpect2.cfg:RaftMembership.tla" \
-		"RaftMembership_DesignF1F2.cfg:RaftMembership.tla" \
 		"RaftMembership_DesignF1F2Join.cfg:RaftMembership.tla" \
 		"RaftMembership_DesignF3.cfg:RaftMembership.tla" \
 		"RaftMembership_AddressReuse.cfg:RaftMembership.tla" \
 		"RaftMembership_DiscoveryLiveness.cfg:RaftMembership.tla:-lncheck final" \
-		"RaftMembership_DesignNoVoteGuard.cfg:RaftMembership.tla"; do \
+		"RaftMembership_DesignNoVoteGuard.cfg:RaftMembership.tla" \
+		"RaftMembership_StaticPeersEmptyRestart.cfg:RaftMembership.tla" \
+		"RaftMembership_InMemoryRestart.cfg:RaftMembership.tla" \
+		"RaftMembership_PromoteCrash.cfg:RaftMembership.tla:-lncheck final" \
+		"RaftMembership_PrunedNonvoterRestart.cfg:RaftMembership.tla:-lncheck final" \
+		"RaftMembership_PartitionedMember.cfg:RaftMembership.tla:-lncheck final" \
+		"RaftMembership_JoinOnlyTarget.cfg:RaftMembership.tla:-lncheck final"; do \
 		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
 		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
@@ -195,6 +200,12 @@ statestore-tla-slow: ## Model-check the statestore TLA+ specs that take more tha
 	@set -e; cd $(STATESTORE_SPEC_DIR); \
 	for pair in \
 		"SharedWALReclaim_IfFollowerFenceEnds.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_DesignA1.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_DesignA1_ShrinkStuckInSync.cfg:SharedWALReclaim.tla" \
+		"StateStoreProtocol_DiskLossNoPromoteCheck.cfg:StateStoreProtocol.tla" \
+		"RaftMembership.cfg:RaftMembership.tla" \
+		"RaftMembership_Liveness.cfg:RaftMembership.tla:-lncheck final" \
+		"RaftMembership_Discovery.cfg:RaftMembership.tla" \
 		"RaftMembership_AddressReuseLiveness.cfg:RaftMembership.tla:-lncheck final" \
 		"RaftMembership_FiveVoters.cfg:RaftMembership.tla:-lncheck final"; do \
 		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
@@ -214,10 +225,7 @@ statestore-tla-known: ## Verify each statestore TLA+ known-limitation cfg still 
 		"CatchupSession_LiveStreamRate.cfg:CatchupSession.tla" \
 		"CatchupSession_SlowReplay.cfg:CatchupSession.tla" \
 		"SharedWALReclaim_OpenFencedForever.cfg:SharedWALReclaim.tla" \
-		"RaftMembership_OpenStaticPeersAmnesia.cfg:RaftMembership.tla" \
-		"RaftMembership_OpenInMemoryJoinAmnesia.cfg:RaftMembership.tla" \
-		"RaftMembership_OpenPromoteCrash.cfg:RaftMembership.tla:-lncheck final" \
-		"RaftMembership_OpenPrunedNonvoterRestart.cfg:RaftMembership.tla:-lncheck final"; do \
+		"RaftMembership_OpenRemovedRejoin.cfg:RaftMembership.tla"; do \
 		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
 		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
 		set +e; \

@@ -2426,7 +2426,7 @@ func (f *slowColdReadFile) Pread(p []byte, off int64) (int, error) {
 func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
-	walFS := sim.NewSimFS(sim.NewRand(9240))
+	walFS := newSlowSyncWALFS(sim.NewSimFS(sim.NewRand(9240)), clk, 3*time.Millisecond)
 	rawColdFS := sim.NewSimFS(sim.NewRand(9241))
 	coldFS := &slowColdReadFS{FileStore: rawColdFS, clk: clk, delay: 5 * time.Millisecond}
 
@@ -2438,7 +2438,9 @@ func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 		if d := eng.Telemetry().QueueDepth; d > seenQueueDepth.Load() {
 			seenQueueDepth.Store(d)
 		}
-		clk.Advance(3 * time.Millisecond)
+		// Simulate remote replication wait after local WAL durability; plain
+		// ReplicationHook latency must be excluded from LocalApplyP99US.
+		clk.Advance(50 * time.Millisecond)
 		eng.SetCommittedLSN(rec.LSN)
 		return nil
 	})
@@ -2480,7 +2482,10 @@ func TestEngineTelemetryTracksApplyAndColdReadLatency(t *testing.T) {
 		t.Fatalf("expected QueueDepth == 0 at rest, got %d", telAfterWrite.QueueDepth)
 	}
 	if telAfterWrite.LocalApplyP99US < 3000 {
-		t.Fatalf("LocalApplyP99US = %d, want >= 3000 (3ms)", telAfterWrite.LocalApplyP99US)
+		t.Fatalf("LocalApplyP99US = %d, want >= 3000 (3ms local WAL sync)", telAfterWrite.LocalApplyP99US)
+	}
+	if telAfterWrite.LocalApplyP99US >= 50_000 {
+		t.Fatalf("LocalApplyP99US = %d, want < 50000 (must exclude 50ms plain ReplicationHook wait)", telAfterWrite.LocalApplyP99US)
 	}
 	if telAfterWrite.DiskReadP99US != 0 {
 		t.Fatalf("hot-only workload should have DiskReadP99US == 0, got %d", telAfterWrite.DiskReadP99US)

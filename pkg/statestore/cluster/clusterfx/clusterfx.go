@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -253,6 +254,10 @@ type Config struct {
 func (c Config) Validate() error {
 	if c.NodeID == "" {
 		return errors.New("clusterfx: NodeID is required")
+	}
+	// a Raft server ID is the node ID, '@' and the store generation.
+	if strings.Contains(c.NodeID, "@") {
+		return fmt.Errorf("clusterfx: NodeID %q must not contain '@'", c.NodeID)
 	}
 	if c.BindAddr == "" {
 		return errors.New("clusterfx: BindAddr is required")
@@ -510,8 +515,14 @@ func (c Config) Validate() error {
 		if p.ID == "" {
 			return fmt.Errorf("clusterfx: Peers[%d].ID is required", i)
 		}
+		if strings.Contains(p.ID, "@") {
+			return fmt.Errorf("clusterfx: Peers[%d].ID %q must not contain '@'", i, p.ID)
+		}
 		if p.RaftAddr == "" {
 			return fmt.Errorf("clusterfx: Peers[%d].RaftAddr is required", i)
+		}
+		if len(c.Join) == 0 && !c.NoBootstrap && p.ID != c.NodeID && p.Addr == "" {
+			return fmt.Errorf("clusterfx: Peers[%d].Addr is required for peer %q when using static Peers", i, p.ID)
 		}
 	}
 	return nil
@@ -1121,7 +1132,10 @@ func (s *Store) startLocked(ctx context.Context) error {
 
 func (s *Store) buildRaftPeers(advertiseAddr string) []raftcoord.Peer {
 	if len(s.cfg.Peers) == 0 {
-		if s.cfg.NoBootstrap {
+		// with Join, discovery finds the voters.  a Peers list with only
+		// this node sets the voter target in the routing table to 1, and the
+		// leader then never promotes a nonvoter to replace a voter.
+		if s.cfg.NoBootstrap || len(s.cfg.Join) > 0 {
 			return nil
 		}
 		return []raftcoord.Peer{{

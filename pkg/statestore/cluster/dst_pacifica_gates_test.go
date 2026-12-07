@@ -1355,9 +1355,16 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 			MaxDrift:      maxDrift,
 			RaftTransport: v.raftTrans,
 			TuneRaft:      fastRaft,
+			Transport:     mt.Client(v.addr),
+			// the peer addresses are names of the in-memory transport, not
+			// DNS names.
+			Resolve: func(_ context.Context, seed string) ([]string, error) {
+				return []string{seed}, nil
+			},
 		})
 		require.NoError(t, err)
 		v.coord = coord
+		mt.Register(v.addr, discoveryThen(coord, nil))
 	}
 
 	waitRaftLeader := func(excludeID string) *liveVoterNode {
@@ -1440,7 +1447,7 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 		})
 		require.NoError(t, err)
 		v.node = node
-		mt.Register(v.addr, node.HandleRPC)
+		mt.Register(v.addr, discoveryThen(v.coord, node.HandleRPC))
 	}
 
 	// Propose CmdInit on the active Raft leader with 3 run shards (one primary
@@ -1782,5 +1789,21 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 				require.Equal(t, rec.stepBody, []byte(pSteps[rec.stepKey]), "surviving replica %s step mismatch on %s", peerID, rec.id.RunID)
 			}
 		}
+	}
+}
+
+// discoveryThen serves the discovery RPCs of coord and passes every other RPC
+// to next.  coordinators with static Peers find each other through the
+// discovery RPCs before the storage nodes start.
+func discoveryThen(coord *raftcoord.RaftCoordinator, next cluster.Handler) cluster.Handler {
+	return func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		respID, resp, handled, err := coord.HandleDiscoveryRPC(ctx, msgID, payload)
+		if handled {
+			return respID, resp, err
+		}
+		if next == nil {
+			return 0, nil, cluster.ErrPeerUnavailable
+		}
+		return next(ctx, msgID, payload)
 	}
 }

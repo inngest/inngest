@@ -114,3 +114,101 @@ func TestValidateBootstrapExpectNeedsPeersOrJoin(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildRaftPeersJoinGivesNoPeers checks that a node with Join and no
+// Peers gives the coordinator no Peers.  a Peers list with only this node
+// sets the voter target in the routing table to 1 when this node proposes
+// CmdInit.
+func TestBuildRaftPeersJoinGivesNoPeers(t *testing.T) {
+	cfg := Config{
+		NodeID:   "node-1",
+		RaftAddr: "127.0.0.1:9002",
+		Join:     []string{"seeds.statestore.local:9001"},
+	}
+	s := &Store{cfg: cfg}
+	require.Nil(t, s.buildRaftPeers("127.0.0.1:9001"), "a node with Join must find its peers through discovery")
+
+	cfg.Join = nil
+	s = &Store{cfg: cfg}
+	require.Len(t, s.buildRaftPeers("127.0.0.1:9001"), 1, "a node without Join and Peers bootstraps alone")
+}
+
+// TestValidateRejectsAtInNodeID checks that Validate refuses '@' in NodeID
+// and in a peer ID.  a Raft server ID is the node ID, '@' and the store
+// generation, so '@' in a node ID makes the node ID of a server unknown.
+func TestValidateRejectsAtInNodeID(t *testing.T) {
+	base := Config{
+		NodeID:            "node-1",
+		BindAddr:          "127.0.0.1:9001",
+		RaftAddr:          "127.0.0.1:9002",
+		HTTPAddr:          "127.0.0.1:8080",
+		DataDir:           t.TempDir(),
+		ShardCount:        4,
+		IdemShardCount:    2,
+		ReplicationFactor: 1,
+		KeyTTL:            24 * time.Hour,
+		ClaimTTL:          24 * time.Hour,
+	}
+	require.NoError(t, base.Validate())
+
+	cfg := base
+	cfg.NodeID = "node@1"
+	require.ErrorContains(t, cfg.Validate(), "must not contain '@'")
+
+	cfg = base
+	cfg.Peers = []PeerConfig{
+		{
+			ID:       "node-1",
+			RaftAddr: "127.0.0.1:9002",
+			Addr:     "127.0.0.1:9001",
+			Voter:    true,
+		},
+		{
+			ID:       "node@2",
+			RaftAddr: "127.0.0.2:9002",
+			Addr:     "127.0.0.2:9001",
+			Voter:    true,
+		},
+	}
+	require.ErrorContains(t, cfg.Validate(), "must not contain '@'")
+}
+
+// TestValidateStaticPeersRequireRemoteAddr checks that a static Peers
+// bootstrap, with Join empty and NoBootstrap false, needs Addr on each remote
+// peer.  Addr can be empty on this node, or when Join or NoBootstrap is set.
+func TestValidateStaticPeersRequireRemoteAddr(t *testing.T) {
+	base := func(t *testing.T) Config {
+		return Config{
+			NodeID:            "node-1",
+			BindAddr:          "127.0.0.1:9001",
+			RaftAddr:          "127.0.0.1:9002",
+			HTTPAddr:          "127.0.0.1:8080",
+			DataDir:           t.TempDir(),
+			ShardCount:        4,
+			IdemShardCount:    2,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Peers: []PeerConfig{
+				{ID: "node-1", RaftAddr: "127.0.0.1:9002", Addr: "", Voter: true},
+				{ID: "node-2", RaftAddr: "127.0.0.2:9002", Addr: "", Voter: true},
+			},
+		}
+	}
+
+	cfg := base(t)
+	require.ErrorContains(t, cfg.Validate(), "Peers[1].Addr")
+
+	// the remote peer has Addr, so Validate succeeds also when this node has no Addr.
+	cfg = base(t)
+	cfg.Peers[1].Addr = "127.0.0.2:9001"
+	require.NoError(t, cfg.Validate())
+
+	// a remote peer needs no Addr when NoBootstrap or Join is set.
+	cfg = base(t)
+	cfg.NoBootstrap = true
+	require.NoError(t, cfg.Validate())
+
+	cfg = base(t)
+	cfg.Join = []string{"127.0.0.2:9001"}
+	require.NoError(t, cfg.Validate())
+}

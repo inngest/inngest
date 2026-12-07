@@ -553,6 +553,7 @@ func TestKVNodeHardeningOrphanShardWALCleanup(t *testing.T) {
 	}
 
 	node1 := openNode("n1-boot-1")
+	appendTermOneBarriers(t, node1, s1, s2)
 	require.NoError(t, node1.ReconcileTable(ctx, tbl1))
 	for _, sid := range []uint32{s1, s2} {
 		rep := node1.Replica(sid)
@@ -725,6 +726,7 @@ func TestKVNodeHardeningCacheBudgetAndMemTableRange(t *testing.T) {
 			tbl.KVShardIDs = append(tbl.KVShardIDs, i)
 		}
 
+		appendTermOneBarriers(t, node, tbl.KVShardIDs...)
 		err = node.ReconcileTable(ctx, tbl)
 		require.Error(t, err, "reconciling 11 Pebble KV shards on a 7-replica budget must fail")
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
@@ -734,6 +736,18 @@ func TestKVNodeHardeningCacheBudgetAndMemTableRange(t *testing.T) {
 		require.Len(t, mounted, 7, "node must mount exactly 7 Pebble KV shards and refuse the 8th..11th")
 		require.Equal(t, 7, node.KVMetrics().MountedShards)
 	})
+}
+
+// appendTermOneBarriers writes the term 1 barrier of each shard to the WAL of
+// n.  the tables in these tests confirm term 1, so every replica of the shard
+// has that barrier.
+func appendTermOneBarriers(t *testing.T, n *Node, shardIDs ...uint32) {
+	t.Helper()
+	w := n.WALCoordinator().WAL()
+	for _, sid := range shardIDs {
+		_, err := w.AppendTermBarrier(sid, 1, 0, 0)
+		require.NoError(t, err)
+	}
 }
 
 type failingSweepBackend struct {
@@ -771,6 +785,12 @@ func TestKVNodeHardeningSweepLoggingAndMetrics(t *testing.T) {
 	require.NoError(t, err)
 	wc := wal.NewNodeWALCoordinator(w, clk)
 	t.Cleanup(func() { _ = wc.Close() })
+	// the tables below confirm term 1, so the WAL has the barrier of each
+	// shard.
+	for _, sid := range []uint32{1, 2} {
+		_, err = w.AppendTermBarrier(sid, 1, 0, 0)
+		require.NoError(t, err)
+	}
 
 	var logBuf bytes.Buffer
 	prevLogger := slog.Default()
@@ -997,6 +1017,9 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 
 	n1 := makeNode("n1", "n1-boot-1")
 	n2 := makeNode("n2", "n2-boot-1")
+	for _, n := range []*Node{n1, n2} {
+		appendTermOneBarriers(t, n, runSID, idemSID, kvPrimarySID, kvFollowerSID)
+	}
 	t.Cleanup(func() { _ = n1.Close(); _ = n2.Close() })
 
 	require.NoError(t, n2.ReconcileTable(ctx, tbl))

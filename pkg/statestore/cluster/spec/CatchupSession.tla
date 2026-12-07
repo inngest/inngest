@@ -44,11 +44,14 @@
  * MaxBurst < ReplayBatch.  with a larger MaxBurst a replay pass does not make
  * the catchupWAL backlog smaller.
  *
- * design A3, with DesignA3.  the code does not do this.  phase 3a keeps the
- * live stream open until catchupWAL has at most CloseAt records left, or
- * until Budget3a replay steps ran.  when PaceAfter passes in a row find no
- * smaller backlog, the primary paces the client to PacedBurst writes per
- * follower step until the session ends.
+ * design A3 (revised), with DesignA3.  the primary measures the gap as
+ * head - applied (= appliedLag) and phase 3a keeps the live stream open
+ * until appliedLag <= CloseAt (clause a).  when Budget3a replay steps run
+ * without converging, pacing starts instead of closing (clause b).  a session
+ * that follows need_catchup (Tail eviction in ExpandSend) starts paced
+ * (clause c).  pacing stays active until InSync or abort/reject/need_catchup
+ * (clause d).  pacing activates when appliedLag has not shrunk for PaceAfter
+ * passes in a row while the follower kept replaying (clause e).
  *
  * all positions are lags behind the Tail head.  a write adds one to each lag.
  * this keeps the state space finite while the client writes for ever.
@@ -67,11 +70,15 @@
  *     small Tail.  it fails EventuallyInSync.
  *   - CatchupSession_BugNoUnsubscribeOnClosing.cfg must fail EventuallyInSync.
  *   - CatchupSession_BugCloseBeforeReplay.cfg must fail EventuallyInSync.
- *   - CatchupSession_DesignA3.cfg adds design A3 at slow replay rates.  it
- *     passes.
- *   - CatchupSession_DesignA3_BudgetExpires.cfg has a smaller Budget3a.  it
- *     fails EventuallyInSync.
- *   - CatchupSession_DesignA3_FalsePacing.cfg fails NoPacingWhenReplayFaster.
+ *   - CatchupSession_DesignA3.cfg adds design A3 (revised) at slow replay
+ *     rates.  it passes.
+ *   - CatchupSession_DesignA3_BudgetExpires.cfg has a smaller Budget3a.
+ *     with revised A3 budget expiry activates pacing instead of closing, so
+ *     it passes EventuallyInSync.
+ *   - CatchupSession_DesignA3_FalsePacing.cfg verifies NoPacingWhenReplayFaster
+ *     with primary-measured gap (head - applied).  it passes.
+ *   - CatchupSession_DesignA3_WriteGeReplay.cfg tests write rate >= replay
+ *     rate (MaxBurst = ReplayBatch).  it passes EventuallyInSync.
  *
  * run.
  *   everystate -workers 14 -config CatchupSession.cfg CatchupSession.tla
@@ -96,8 +103,8 @@ CONSTANTS
     BugNoUnsubscribeOnClosing,    \* the stream stops on closing and keeps the subscriber
     BugCloseBeforeReplay,         \* phase 3b starts with no phase 3a replay
     DesignA3,                     \* the close rule and write pacing of design A3
-    CloseAt,                      \* A3 closes when catchupWAL has at most CloseAt records left
-    Budget3a,                     \* A3 closes after this many phase 3a replay steps
+    CloseAt,                      \* A3 closes when primary gap (head - applied) <= CloseAt
+    Budget3a,                     \* A3 starts pacing after this many phase 3a replay steps
     PaceAfter,                    \* A3 paces after this many passes with no smaller gap
     PacedBurst,                   \* client writes per follower work step while paced
     ReplayCreditByRecords         \* a replay step of fewer records gives fewer writes
@@ -152,17 +159,18 @@ VARIABLES
     stalls,       \* follower pauses so far
     gap,          \* the follower applied a record past one that it did not get
     steps3a,      \* A3 phase 3a replay steps in this session
-    prevGap,      \* A3 catchupWAL backlog at the start of the previous pass
-    noShrink,     \* A3 passes in a row with no smaller backlog
+    prevGap,      \* A3 primary-measured gap (head - applied) at the previous pass
+    noShrink,     \* A3 passes in a row with no smaller primary-measured gap
     paced,        \* A3 paces the client writes of the shard
-    pacedEver     \* A3 paced the client at least once
+    pacedEver,    \* A3 paced the client at least once
+    needCatchup   \* A3 previous session ended in need_catchup (Tail eviction)
 
 vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
           sentLag, replaying, passes, copyLeft, recvClosing, sub, buf,
           streamOn, inflight, inflightLag, aborted, rejects, stalls, gap,
-          steps3a, prevGap, noShrink, paced, pacedEver>>
+          steps3a, prevGap, noShrink, paced, pacedEver, needCatchup>>
 
-a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver>>
+a3vars == <<steps3a, prevGap, noShrink, paced, pacedEver, needCatchup>>
 
 Phases == {"idle", "copy", "pre", "post", "doneSent", "expanding", "acking",
            "insync"}
@@ -200,6 +208,7 @@ TypeOK ==
     /\ noShrink \in 0..PaceAfter
     /\ paced \in BOOLEAN
     /\ pacedEver \in BOOLEAN
+    /\ needCatchup \in BOOLEAN
 
 InSync == fPhase = "insync"
 
@@ -233,14 +242,13 @@ Init ==
     /\ noShrink = 0
     /\ paced = FALSE
     /\ pacedEver = FALSE
+    /\ needCatchup = FALSE
 
-\* A3 state of a new or ended session.  pacing ends with the session.
-ResetPacing ==
+\* A3 per-session replay counters reset at session start or stream teardown.
+ResetReplayState ==
     /\ steps3a' = 0
     /\ prevGap' = LagCap
     /\ noShrink' = 0
-    /\ paced' = FALSE
-    /\ UNCHANGED pacedEver
 
 \* the credit that a follower work step gives the client.
 Refill == IF paced THEN PacedBurst ELSE MaxBurst
@@ -253,8 +261,8 @@ ReplayRefill(k) ==
       THEN (k * Refill + ReplayBatch - 1) \div ReplayBatch
       ELSE Refill
 
-\* the state of a session that ended.
-EndSession ==
+\* clears stream and replay state when a session's Phase 1-3 ends.
+ClearStream ==
     /\ sub' = "none"
     /\ buf' = 0
     /\ streamOn' = FALSE
@@ -268,7 +276,13 @@ EndSession ==
     /\ replaying' = FALSE
     /\ passes' = 0
     /\ copyLeft' = 0
-    /\ ResetPacing
+    /\ ResetReplayState
+
+\* the state of a session that aborted.  pacing ends immediately on abort (clause d).
+EndSession ==
+    /\ ClearStream
+    /\ paced' = FALSE
+    /\ UNCHANGED <<pacedEver, needCatchup>>
 
 -----------------------------------------------------------------------------
 \* the client.
@@ -345,7 +359,7 @@ Answer ==
     /\ UNCHANGED a3vars
 
 \* the stream finds its channel closed by an overflow and aborts the session
-\* at once.  abortCatchupSession removes the subscriber.
+\* at once.  abortCatchupSession removes the subscriber and releases pacing.
 StreamSeesOverflow ==
     /\ streamOn
     /\ sub = "overflowed"
@@ -354,15 +368,18 @@ StreamSeesOverflow ==
     /\ streamOn' = FALSE
     /\ sub' = "none"
     /\ buf' = 0
+    /\ paced' = FALSE
     /\ UNCHANGED <<credit, sinceSend, fPhase, appliedLag, snapLag, walLag,
                    targetLag, sentLag, replaying, passes, copyLeft,
                    recvClosing, inflight, inflightLag, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver, needCatchup>>
 
 \* HandleCatchupDone.  it rejects on an overflow mark, on an abort, or for a
 \* stall or a lost primary role.  closeAndUnpin cancels a running stream,
-\* which aborts the session when its channel overflowed.
+\* which aborts the session when its channel overflowed.  with DesignA3,
+\* pacing stays active into expanding until InSync or need_catchup (clause d),
+\* and ends immediately on reject/abort.
 HandleDone ==
     /\ fPhase = "doneSent"
     /\ \E other \in BOOLEAN :
@@ -372,35 +389,44 @@ HandleDone ==
                           \/ aborted
                           \/ (streamOn /\ sub = "overflowed")
                           \/ other
-            IN fPhase' = IF reject THEN "idle" ELSE "expanding"
-    /\ EndSession
+            IN /\ fPhase' = IF reject THEN "idle" ELSE "expanding"
+               /\ paced' = IF reject \/ ~DesignA3 THEN FALSE ELSE paced
+    /\ ClearStream
+    /\ UNCHANGED <<pacedEver, needCatchup>>
     /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, gap>>
     /\ UNCHANGED <<bursts, stalls>>
 
 \* the replicator sends AppliedLSN+1 and the rest of the Tail.  the Tail has
-\* AppliedLSN+1 only while appliedLag is at most MaxTail.
+\* AppliedLSN+1 only while appliedLag is at most MaxTail.  on Tail eviction
+\* (need_catchup), pacing turns off while idle and needCatchup is latched so
+\* the next session starts paced (clauses c and d).
 ExpandSend ==
     /\ fPhase = "expanding"
     /\ IF appliedLag > MaxTail
          THEN /\ fPhase' = "idle"
-              /\ UNCHANGED <<sentLag, gap>>
+              /\ paced' = FALSE
+              /\ needCatchup' = DesignA3
+              /\ UNCHANGED <<sentLag, gap, steps3a, prevGap, noShrink, pacedEver>>
          ELSE /\ fPhase' = "acking"
               /\ sentLag' = 0
               /\ gap' = (gap \/ appliedLag > MaxTail)
+              /\ UNCHANGED a3vars
     /\ UNCHANGED <<credit, sinceSend, appliedLag, snapLag, walLag, targetLag,
                    replaying, passes, copyLeft, recvClosing, sub, buf,
                    streamOn, inflight, inflightLag, aborted, rejects>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
 
 -----------------------------------------------------------------------------
 \* the follower.  a step that does real work gives the client MaxBurst writes.
 
 \* CatchupStart subscribes at the head.  a delta session applies the missing
-\* records at once.  a full session copies the snapshot of the head.
+\* records at once.  a full session copies the snapshot of the head.  with
+\* DesignA3, a session following need_catchup starts paced (clause c).
 Start ==
+    LET startPaced == DesignA3 /\ needCatchup
+    IN
     /\ fPhase = "idle"
-    /\ credit' = Refill
+    /\ credit' = IF startPaced THEN PacedBurst ELSE MaxBurst
     /\ sub' = "active"
     /\ buf' = 0
     /\ streamOn' = TRUE
@@ -421,9 +447,11 @@ Start ==
          ELSE /\ fPhase' = "copy"
               /\ copyLeft' = CopySteps
               /\ UNCHANGED <<appliedLag, gap>>
-    /\ UNCHANGED <<targetLag, sentLag, rejects>>
+    /\ ResetReplayState
+    /\ paced' = startPaced
+    /\ pacedEver' = (pacedEver \/ startPaced)
+    /\ UNCHANGED <<targetLag, sentLag, rejects, needCatchup>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ ResetPacing
 
 \* the next RPC of the follower fails after the primary aborted the session.
 SeeAbort ==
@@ -459,22 +487,29 @@ Install ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
 
-\* the start of a phase 3a pass.  it closes the receiver when catchupWAL has
-\* nothing new, when a later pass finds at most Converged records, or after
-\* MaxPasses passes.  the receiver keeps catchupWAL up to the close point.
+\* the start of a phase 3a pass.  without DesignA3 it closes the receiver when
+\* catchupWAL has nothing new, when a later pass finds at most Converged
+\* records, or after MaxPasses passes.  with DesignA3 (revised):
+\*   (a) primary measures gap = head - applied (= appliedLag) and closes only
+\*       when appliedLag <= CloseAt.
+\*   (b) Budget3a expiry activates pacing instead of closing.
+\*   (e) pacing activates when appliedLag has not shrunk for PaceAfter passes
+\*       while the follower kept replaying (passes > 0).
 PassStart ==
     LET backlog == appliedLag - walLag
         codeClose == \/ backlog = 0
                      \/ (passes > 0 /\ backlog <= Converged)
                      \/ passes = MaxPasses
-        a3Close == backlog <= CloseAt \/ steps3a >= Budget3a
+        a3Close == appliedLag <= CloseAt
         close == \/ BugCloseBeforeReplay
                  \/ IF DesignA3 THEN a3Close ELSE codeClose
-        shrunk == backlog < prevGap
+        shrunk == passes = 0 \/ appliedLag < prevGap
+        nextNoShrink == IF shrunk THEN 0 ELSE Min(noShrink + 1, PaceAfter)
+        nextPaced == paced \/ steps3a >= Budget3a \/ (~shrunk /\ nextNoShrink >= PaceAfter)
     IN
     /\ fPhase = "pre"
     /\ ~replaying
-    /\ DesignA3 => (close \/ backlog > 0)
+    /\ DesignA3 => (close \/ backlog >= Min(ReplayBatch, appliedLag))
     /\ targetLag' = walLag
     /\ IF close
          THEN /\ recvClosing' = TRUE
@@ -483,30 +518,39 @@ PassStart ==
          ELSE /\ replaying' = TRUE
               /\ UNCHANGED <<recvClosing, fPhase>>
               /\ IF DesignA3
-                   THEN /\ prevGap' = backlog
-                        /\ noShrink' = IF shrunk THEN 0 ELSE Min(noShrink + 1, PaceAfter)
-                        /\ paced' = (paced \/ (~shrunk /\ noShrink + 1 >= PaceAfter))
-                        /\ pacedEver' = (pacedEver \/ paced')
+                   THEN /\ prevGap' = appliedLag
+                        /\ noShrink' = nextNoShrink
+                        /\ paced' = nextPaced
+                        /\ pacedEver' = (pacedEver \/ nextPaced)
                    ELSE UNCHANGED <<prevGap, noShrink, paced, pacedEver>>
     /\ UNCHANGED <<credit, sinceSend, appliedLag, snapLag, walLag, sentLag,
                    passes, copyLeft, sub, buf, streamOn, inflight,
-                   inflightLag, aborted, rejects, gap, steps3a>>
+                   inflightLag, aborted, rejects, gap, steps3a, needCatchup>>
     /\ UNCHANGED <<bursts, stalls>>
 
 ReplayStep ==
     LET k == Min(ReplayBatch, appliedLag - targetLag)
+        nextSteps == IF DesignA3 THEN Min(steps3a + 1, Budget3a) ELSE steps3a
+        budgetPaced == DesignA3 /\ nextSteps >= Budget3a /\ (appliedLag - k) > CloseAt
+        nextPaced == paced \/ budgetPaced
+        stepRefill == IF nextPaced THEN PacedBurst ELSE MaxBurst
+        stepCredit == IF ReplayCreditByRecords
+                        THEN (k * stepRefill + ReplayBatch - 1) \div ReplayBatch
+                        ELSE stepRefill
     IN
     /\ fPhase = "pre"
     /\ replaying
     /\ appliedLag' = appliedLag - k
     /\ gap' = (gap \/ appliedLag - k < walLag)
-    /\ credit' = ReplayRefill(k)
-    /\ steps3a' = IF DesignA3 THEN Min(steps3a + 1, Budget3a) ELSE steps3a
+    /\ credit' = stepCredit
+    /\ steps3a' = nextSteps
+    /\ paced' = nextPaced
+    /\ pacedEver' = (pacedEver \/ nextPaced)
     /\ IF appliedLag - k = targetLag
          THEN /\ replaying' = FALSE
               /\ passes' = Min(passes + 1, MaxPasses)
          ELSE UNCHANGED <<replaying, passes>>
-    /\ UNCHANGED <<prevGap, noShrink, paced, pacedEver>>
+    /\ UNCHANGED <<prevGap, noShrink, needCatchup>>
     /\ UNCHANGED <<sinceSend, fPhase, snapLag, walLag, targetLag, sentLag,
                    copyLeft, recvClosing, sub, buf, streamOn, inflight,
                    inflightLag, aborted, rejects>>
@@ -539,17 +583,19 @@ SendDone ==
     /\ UNCHANGED a3vars
 
 \* the follower applies the replicator batch and acks it.  the follower is
-\* then InSync.
+\* then InSync, and pacing ends (clause d).
 ExpandAck ==
     /\ fPhase = "acking"
     /\ fPhase' = "insync"
     /\ appliedLag' = sentLag
-    /\ credit' = Refill
+    /\ credit' = MaxBurst
+    /\ paced' = FALSE
+    /\ needCatchup' = FALSE
     /\ UNCHANGED <<sinceSend, snapLag, walLag, targetLag, sentLag, replaying,
                    passes, copyLeft, recvClosing, sub, buf, streamOn,
                    inflight, inflightLag, aborted, rejects, gap>>
     /\ UNCHANGED <<bursts, stalls>>
-    /\ UNCHANGED a3vars
+    /\ UNCHANGED <<steps3a, prevGap, noShrink, pacedEver>>
 
 \* the follower pauses, for example for a slow disk or a GC pause, while the
 \* client keeps writing.
@@ -641,9 +687,9 @@ LagsExact ==
     /\ fPhase \in SessionPhases => walLag < LagCap /\ targetLag < LagCap
     /\ fPhase \in {"pre", "post", "doneSent", "expanding"} => appliedLag < LagCap
 
-\* A3 pacing ends with the session, so an InSync follower never slows the
-\* client.
-PacingOffWhenInSync == InSync => ~paced
+\* A3 pacing ends at InSync or abort/need_catchup, so an idle or InSync
+\* follower never slows the client.
+PacingOffWhenInSync == (fPhase = "idle" \/ InSync) => ~paced
 
 \* A3 pacing never starts while the follower replays faster than the client
 \* writes.  without this a normal catchup slows the client for no reason.

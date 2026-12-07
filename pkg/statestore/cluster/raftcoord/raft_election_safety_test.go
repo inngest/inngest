@@ -214,7 +214,7 @@ func TestAcquireVoterOpHonorsContextCancelAndClose(t *testing.T) {
 	defer replaceCancel()
 	replaceErrCh := make(chan error, 1)
 	go func() {
-		replaceErrCh <- lead.coord.ReplaceVoter(replaceCtx, victim.id, "nv-unreachable", "raft-unreachable", "10.90.99.9:7000")
+		replaceErrCh <- lead.coord.ReplaceVoter(replaceCtx, victim.coord.RaftID(), "nv-unreachable", "raft-unreachable", "10.90.99.9:7000")
 	}()
 
 	// Wait until ReplaceVoter has acquired voterOpSem.
@@ -227,6 +227,7 @@ func TestAcquireVoterOpHonorsContextCancelAndClose(t *testing.T) {
 	joinCtx, joinCancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	reply := lead.coord.HandleJoin(joinCtx, JoinRequest{
 		ID:       "nv-late",
+		RaftID:   "nv-late@g1",
 		RaftAddr: "raft-nv-late",
 		Addr:     "10.90.99.10:7000",
 	})
@@ -238,7 +239,7 @@ func TestAcquireVoterOpHonorsContextCancelAndClose(t *testing.T) {
 	// RemoveServer with a short timeout MUST also return context.DeadlineExceeded promptly.
 	rmStart := time.Now()
 	rmCtx, rmCancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	rmErr := lead.coord.RemoveServer(rmCtx, victim.id)
+	rmErr := lead.coord.RemoveServer(rmCtx, victim.coord.RaftID())
 	rmCancel()
 	require.ErrorIs(t, rmErr, context.DeadlineExceeded)
 	require.Less(t, time.Since(rmStart), time.Second, "RemoveServer must honor context timeout while voterOpSem is held")
@@ -300,7 +301,7 @@ func TestAutoVoterReplaceSkipsBrokenRaftNonvoterCandidate(t *testing.T) {
 	if lead.id == "v-b" {
 		target := ac.nodeByID("v-a")
 		require.NoError(t, lead.coord.Raft().LeadershipTransferToServer(
-			raft.ServerID(target.id), raft.ServerAddress(target.raddr)).Error())
+			raft.ServerID(target.coord.RaftID()), raft.ServerAddress(target.raddr)).Error())
 		require.Eventually(t, target.coord.IsLeader, 5*time.Second, 15*time.Millisecond)
 		lead = target
 	}
@@ -362,7 +363,7 @@ func TestAutoVoterReplaceSkipsBrokenRaftNonvoterCandidate(t *testing.T) {
 	// timeout, cools down nv-broken, and promotes nv-healthy back to 3 voters!
 	vB := ac.nodeByID("v-b")
 	ac.kill(vB)
-	require.NoError(t, lead.coord.RemoveServer(ctx, vB.id))
+	require.NoError(t, lead.coord.RemoveServer(ctx, vB.coord.RaftID()))
 	lead.coord.triggerAutoVoterReplace()
 
 	require.Eventually(t, func() bool {
@@ -409,7 +410,7 @@ func TestProgressTrackerClearedOnLoseLeadership(t *testing.T) {
 	lead := ac.waitLeader()
 	// Confirm the leader has recorded positive replication progress for nv-1.
 	require.Eventually(t, func() bool {
-		return lead.coord.progress.matchedIndex("nv-1") > 0
+		return lead.coord.progress.matchedIndex(raft.ServerID(ac.nodeByID("nv-1").coord.RaftID())) > 0
 	}, 5*time.Second, 15*time.Millisecond, "leader should record replication progress for non-voter")
 
 	// Transfer leadership to another voter.
@@ -422,14 +423,14 @@ func TestProgressTrackerClearedOnLoseLeadership(t *testing.T) {
 	}
 	require.NotNil(t, nextLead)
 	require.NoError(t, lead.coord.Raft().LeadershipTransferToServer(
-		raft.ServerID(nextLead.id), raft.ServerAddress(nextLead.raddr)).Error())
+		raft.ServerID(nextLead.coord.RaftID()), raft.ServerAddress(nextLead.raddr)).Error())
 	require.Eventually(t, nextLead.coord.IsLeader, 5*time.Second, 15*time.Millisecond)
 	require.Eventually(t, func() bool {
 		return !lead.coord.IsLeader()
 	}, 5*time.Second, 15*time.Millisecond)
 
 	// Old leader's progressTracker.matched MUST be completely cleared on step-down.
-	require.Zero(t, lead.coord.progress.matchedIndex("nv-1"), "stale match index must be cleared on lose leadership")
+	require.Zero(t, lead.coord.progress.matchedIndex(raft.ServerID(ac.nodeByID("nv-1").coord.RaftID())), "stale match index must be cleared on lose leadership")
 	lead.coord.progress.mu.Lock()
 	remaining := len(lead.coord.progress.matched)
 	lead.coord.progress.mu.Unlock()

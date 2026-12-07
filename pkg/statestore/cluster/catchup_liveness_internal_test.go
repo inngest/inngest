@@ -35,9 +35,9 @@ const (
 	// write on the primary and one wait for a live stream must finish within
 	// this time of wall time.
 	livenessStallTimeout = 5 * time.Second
-	// livenessCallBudget is the wall time for one RunCatchup call.  it is
-	// the primary watchdog window after all files are served.
-	livenessCallBudget = 4 * livenessStallTimeout
+	// livenessCallBudget is the wall time for one RunCatchup call (wide enough
+	// for multi-hundred-MiB SimFS replay under -race).
+	livenessCallBudget = 12 * livenessStallTimeout
 	// livenessTestBudget is the wall time for all work of one test.
 	livenessTestBudget = 4 * livenessCallBudget
 	// livenessLeaseTTL is the primary lease that the tests renew while they
@@ -278,13 +278,27 @@ func (cl *livenessCluster) catchup(full bool) error {
 		}
 		errCh <- cl.follower.replica.RunCatchup(ctx, cl.primary.addr, catchupFS)
 	}()
-	select {
-	case err := <-errCh:
-		return err
-	case <-time.After(livenessCallBudget + livenessStallTimeout):
-		cl.t.Fatalf("catchup did not return within %v after its context deadline of %v (writer error %v)",
-			livenessStallTimeout, livenessCallBudget, cl.w.firstErr())
-		return nil
+	deadline := time.NewTimer(livenessCallBudget + livenessStallTimeout)
+	defer deadline.Stop()
+	// Advance SimClock while primary catchup write pacing is active so
+	// deterministic clock-based pacing timers fire during synchronous catchup
+	// calls (e.g., retry catchup after need_catchup).
+	paceTick := time.NewTicker(time.Millisecond)
+	defer paceTick.Stop()
+	for {
+		select {
+		case err := <-errCh:
+			return err
+		case <-paceTick.C:
+			if cl.primary != nil && cl.primary.replica.CatchupPacingActive() {
+				cl.clk.Advance(defaultCatchupPaceInterval)
+				cl.renewLease()
+			}
+		case <-deadline.C:
+			cl.t.Fatalf("catchup did not return within %v after its context deadline of %v (writer error %v)",
+				livenessStallTimeout, livenessCallBudget, cl.w.firstErr())
+			return nil
+		}
 	}
 }
 
@@ -356,16 +370,6 @@ func (cl *livenessCluster) doneErrors() []string {
 	return slices.Clone(cl.doneErr)
 }
 
-func (cl *livenessCluster) fullSnapshots() int {
-	n := 0
-	for _, s := range cl.startsSnapshot() {
-		if s.ok && !s.deltaMode {
-			n++
-		}
-	}
-	return n
-}
-
 func (cl *livenessCluster) followerInSync() bool {
 	row, _ := cl.coord.Table().Shard(1)
 	return slices.Contains(row.InSync, cl.follower.id)
@@ -380,6 +384,22 @@ func (cl *livenessCluster) followerRecvClosing() bool {
 	fr.catchupRecvMu.Unlock()
 	if recv == nil {
 		return false
+	}
+	recv.mu.Lock()
+	defer recv.mu.Unlock()
+	return recv.closing
+}
+
+// followerRecvRefusingLive reports whether the follower currently refuses
+// inbound catchup live batches (either its receiver is closing or has already
+// been torn down on abort).
+func (cl *livenessCluster) followerRecvRefusingLive() bool {
+	fr := cl.follower.replica
+	fr.catchupRecvMu.Lock()
+	recv := fr.catchupRecv
+	fr.catchupRecvMu.Unlock()
+	if recv == nil {
+		return true
 	}
 	recv.mu.Lock()
 	defer recv.mu.Unlock()
@@ -878,19 +898,13 @@ func TestCatchupLivenessGapAboveDeltaCapConverges(t *testing.T) {
 	}
 }
 
-// TestCatchupLivenessReplayPaceAboveHalf writes one 1 MiB record for each
-// three records that the follower replays.  each replay pass before the
-// follower closes the live stream then shrinks the backlog by one third only.
-//
-// KNOWN LIMITATION: catchupPreCloseMaxPasses stops the replay passes before
-// the backlog is small.  the writes during the last replay then evict the
-// next record of the follower from the Tail and are above the delta cap, so
-// each retry is a full snapshot and the follower never reaches InSync.  run
-// with -statestore.catchup.known.
+// TestCatchupLivenessReplayPaceAboveHalf writes one 1 MiB record and its
+// delete (2 WAL records) for each three records that the follower replays, so
+// each replay pass shrinks the backlog by one third only. With Design A3
+// (revised), Phase 3a keeps Stream 0 open until the primary measures
+// (head - applied) <= CloseAt, so the follower converges to InSync with a
+// single full snapshot.
 func TestCatchupLivenessReplayPaceAboveHalf(t *testing.T) {
-	if !*flagCatchupKnown {
-		t.Skip("known limitation, run with -statestore.catchup.known")
-	}
 	const (
 		maxSessions      = 4
 		maxFullSnapshots = 1
@@ -934,7 +948,7 @@ func TestCatchupLivenessLiveOverflowFailsSession(t *testing.T) {
 			return
 		}
 		close(blocked)
-		for deadline := time.Now().Add(livenessCallBudget); !cl.followerRecvClosing(); time.Sleep(50 * time.Microsecond) {
+		for deadline := time.Now().Add(livenessCallBudget); !cl.followerRecvRefusingLive(); time.Sleep(50 * time.Microsecond) {
 			if time.Now().After(deadline) {
 				cl.w.fail(errors.New("follower did not refuse live batches within the catchup call budget"))
 				return

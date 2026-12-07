@@ -342,7 +342,7 @@ func (h *discHarness) waitMembers(want map[string]bool) {
 			return false
 		}
 		for _, srv := range cfg.Servers {
-			voter, ok := want[string(srv.ID)]
+			voter, ok := want[nodeIDOf(srv.ID)]
 			if !ok || (srv.Suffrage == raft.Voter) != voter {
 				return false
 			}
@@ -570,13 +570,13 @@ func TestDiscoverAddressReuseAndJoinRejections(t *testing.T) {
 	require.NoError(t, err)
 
 	// Rejoining with an existing voter ID must be rejected.
-	reply := lead.coord.HandleJoin(ctx, JoinRequest{ID: keep.id, RaftAddr: keep.raddr, Addr: keep.addr})
+	reply := lead.coord.HandleJoin(ctx, JoinRequest{ID: keep.id, RaftID: keep.coord.RaftID(), RaftAddr: keep.raddr, Addr: keep.addr})
 	require.False(t, reply.OK)
 	require.True(t, reply.Rejected)
 
 	// While still inside the leader's grace window, reusing dead's RaftAddr
 	// must be refused.
-	reply = lead.coord.HandleJoin(ctx, JoinRequest{ID: "n9", RaftAddr: dead.raddr, Addr: "10.0.0.9:7000"})
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{ID: "n9", RaftID: "n9@g1", RaftAddr: dead.raddr, Addr: "10.0.0.9:7000"})
 	require.False(t, reply.OK)
 	require.True(t, reply.Rejected)
 
@@ -586,7 +586,7 @@ func TestDiscoverAddressReuseAndJoinRejections(t *testing.T) {
 	require.NoError(t, err)
 
 	// Reusing keep's RaftAddr while keep has an active lease must be refused.
-	reply = lead.coord.HandleJoin(ctx, JoinRequest{ID: "n9", RaftAddr: keep.raddr, Addr: "10.0.0.9:7000"})
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{ID: "n9", RaftID: "n9@g1", RaftAddr: keep.raddr, Addr: "10.0.0.9:7000"})
 	require.False(t, reply.OK)
 	require.True(t, reply.Rejected)
 
@@ -613,7 +613,7 @@ func TestDiscoverAddressReuseAndJoinRejections(t *testing.T) {
 		NodeID: "retired",
 	})
 	require.NoError(t, err)
-	reply = lead.coord.HandleJoin(ctx, JoinRequest{ID: "retired", RaftAddr: "raft-retired", Addr: "10.0.0.88:7000"})
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{ID: "retired", RaftID: "retired@g1", RaftAddr: "raft-retired", Addr: "10.0.0.88:7000"})
 	require.False(t, reply.OK)
 	require.True(t, reply.Rejected)
 }
@@ -689,7 +689,7 @@ func TestOnBecomeLeaderWaitsForBarrierBeforeAdvertisingLeadership(t *testing.T) 
 	require.Equal(t, uint64(1), target.coord.Table().Version)
 
 	// Transfer Raft leadership to target while its FSM is still behind at v1.
-	require.NoError(t, lead.coord.Raft().LeadershipTransferToServer(raft.ServerID(target.id), raft.ServerAddress(target.raddr)).Error())
+	require.NoError(t, lead.coord.Raft().LeadershipTransferToServer(raft.ServerID(target.coord.RaftID()), raft.ServerAddress(target.raddr)).Error())
 	require.Eventually(t, func() bool {
 		return target.coord.Raft().State() == raft.Leader
 	}, 5*time.Second, 10*time.Millisecond)
@@ -738,7 +738,7 @@ func TestOnBecomeLeaderWaitsForBarrierBeforeAdvertisingLeadership(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for secondTarget FSM to block")
 	}
-	require.NoError(t, target.coord.Raft().LeadershipTransferToServer(raft.ServerID(secondTarget.id), raft.ServerAddress(secondTarget.raddr)).Error())
+	require.NoError(t, target.coord.Raft().LeadershipTransferToServer(raft.ServerID(secondTarget.coord.RaftID()), raft.ServerAddress(secondTarget.raddr)).Error())
 	require.Eventually(t, func() bool {
 		return secondTarget.coord.Raft().State() == raft.Leader
 	}, 5*time.Second, 10*time.Millisecond)
@@ -803,7 +803,7 @@ func TestRemovedNodesPrunedFromLeaseBookAndProgress(t *testing.T) {
 	// Confirm n3 is tracked in progress, addrs, and lease book before removal.
 	require.Eventually(t, func() bool {
 		lead.coord.progress.mu.Lock()
-		_, hasMatched := lead.coord.progress.matched[raft.ServerID("n3")]
+		_, hasMatched := lead.coord.progress.matched[raft.ServerID(n3.coord.RaftID())]
 		lead.coord.progress.mu.Unlock()
 		return hasMatched
 	}, 5*time.Second, 15*time.Millisecond, "leader must track replication progress for learner n3")
@@ -822,12 +822,12 @@ func TestRemovedNodesPrunedFromLeaseBookAndProgress(t *testing.T) {
 		NodeID: "n3",
 	})
 	require.NoError(t, err)
-	require.NoError(t, lead.coord.RemoveServer(ctx, "n3"))
+	require.NoError(t, lead.coord.RemoveServer(ctx, n3.coord.RaftID()))
 	h.kill(n3)
 
 	// progress.matched and addrs must be pruned immediately on RemoveServer.
 	lead.coord.progress.mu.Lock()
-	_, hasMatchedAfter := lead.coord.progress.matched[raft.ServerID("n3")]
+	_, hasMatchedAfter := lead.coord.progress.matched[raft.ServerID(n3.coord.RaftID())]
 	lead.coord.progress.mu.Unlock()
 	require.False(t, hasMatchedAfter, "progressTracker.matched must be pruned on RemoveServer")
 

@@ -43,6 +43,17 @@
  *   - StateStoreProtocol_Reach.cfg must fail on each of its invariants.  each
  *     invariant names a scenario that the bounds must reach, so run it with
  *     one invariant at a time.
+ *   - StateStoreProtocol_DiskLoss.cfg and StateStoreProtocol_DiskLossElect.cfg
+ *     check a replica that restarts on an empty disk and stays in InSync,
+ *     with transfers or with elections.
+ *     StateStoreProtocol_DiskLossLiveness.cfg checks that the shard serves
+ *     again and that the empty replica gets back into InSync.
+ *   - StateStoreProtocol_BugEmptyReplicaPromotion.cfg puts back the code
+ *     before the three disk loss checks and must fail.
+ *     StateStoreProtocol_BugDiskLossNoLatch.cfg and
+ *     StateStoreProtocol_BugDiskLossNoTargetCheck.cfg each turn one check off
+ *     and must fail.  StateStoreProtocol_DiskLossNoPromoteCheck.cfg turns the
+ *     promotion check off and passes.
  *   - StateStoreProtocol_Liveness.cfg checks liveness under finite faults.
  *   - StateStoreProtocol_Conformance.cfg is for everystate conform with
  *     StateStoreProtocolTrace.tla on traces of the real cluster.
@@ -107,7 +118,14 @@ VARIABLES
     localLeaseExpiry, \* 0 when the lease is revoked or expired
     openNotBefore,    \* 0 when no WaitLeaseBeforeOpen wait is pending
     acked,            \* acked[p][m] is the LSN that m acked to the replicator of p
+    \* ackBoot[p][m] is the boot of the process of m that sent acked[p][m].
+    \* it is 0 when p presumes the ack and no ack came yet.
+    ackBoot,
     expandBoot,       \* expandBoot[p][m] is the boot that the replicator of p bound to the catchup of m
+    \* the boot of the target when the fence of a planned transfer checked
+    \* the acks.  CmdTransferPrimary carries it.
+    transferTargetBoot,
+    needsCatchup,     \* the follower refuses batches until a catchup installs
     partitioned,
 
     \* the last report of each node that the controller received.
@@ -127,13 +145,14 @@ tableVars == <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
 
 replVars == <<nodePrimary, appliedInSync, appliedExpanding, serving, promoting,
               plannedTransfer, transferTarget, abortConfirmed,
-              localLeaseExpiry, openNotBefore, acked, expandBoot, replCommit>>
+              localLeaseExpiry, openNotBefore, acked, expandBoot, replCommit,
+              ackBoot, transferTargetBoot>>
 
 reportVars == <<reportedTerm, reportedLSN, reportedBoot>>
 
 vars == <<tableVars, now, localBoot, nodeTerm, replVars, durableLog,
           commitLSN, recovering, recoverAnchor, partitioned, reportVars,
-          committed, faultBudget>>
+          committed, faultBudget, needsCatchup>>
 
 NodeSymmetry == Permutations(Nodes)
 
@@ -231,6 +250,41 @@ CanCommitAsPrimary(p) ==
        \/ serving[p] /\ now < localLeaseExpiry[p]
        \/ plannedTransfer[p] /\ now < localLeaseExpiry[p]
 
+\* the three checks against a replica that restarts on an empty disk.  each
+\* bug name turns one check off, which is the code before the check.
+\*   - NoEmptyRestartLatch.  a restart with an empty WAL while the shard has
+\*     committed data does not latch NeedsCatchup.
+\*   - NoTransferTargetCheck.  the controller does not compare the report of
+\*     the target with MinCommittedTerm, FlushPeers counts acks of a peer
+\*     process that a restart ended, and CmdTransferPrimary names the target
+\*     boot that the table has when the proposer sends it.
+\*   - NoPromoteCommitCheck.  a new primary does not compare its WAL with
+\*     MinCommittedTerm and its local commit point before it appends its
+\*     barrier.
+Fix(bug) == bug \notin Bugs
+
+\* the last report of n comes from its running process and says
+\* NeedsCatchup.  the controller does not elect n or pick n as a transfer
+\* target then.
+ReportsNeedsCatchup(n) ==
+    needsCatchup[n] /\ reportedBoot[n] = localBoot[n]
+
+\* a process that starts with an empty WAL while the table says the shard has
+\* committed data latches NeedsCatchup.  without the latch it takes batches
+\* from LSN 1 and reports a last term that the controller can elect.
+RestartNeedsCatchup(log) ==
+    /\ Fix("NoEmptyRestartLatch")
+    /\ Len(log) = 0
+    /\ minCommittedTerm > 0
+
+\* the WAL of a new primary before it appends its barrier
+\* (Replica.setupPromotionReplicator).  a WAL below MinCommittedTerm or below
+\* the local commit point lost committed records, so the promotion fails.
+PromoteWALOK(p) ==
+    \/ ~Fix("NoPromoteCommitCheck")
+    \/ /\ LastTerm(durableLog[p]) >= minCommittedTerm
+       /\ LastLSN(durableLog[p]) >= commitLSN[p]
+
 \* the checks of Table.applyTransferPrimary.  the table cannot see the local
 \* state of the proposer, so a delayed copy of m applies whenever these hold.
 \* the spec has no degraded, draining or removed flags on the target.
@@ -285,6 +339,9 @@ InitWithPrimary(p0) ==
     /\ openNotBefore = [n \in Nodes |-> 0]
     /\ acked = [n \in Nodes |-> IF n = p0 THEN [m \in Nodes |-> IF m = p0 THEN 0 ELSE 1] ELSE NoAcks]
     /\ expandBoot = [n \in Nodes |-> NoBoots]
+    /\ ackBoot = [n \in Nodes |-> IF n = p0 THEN [m \in Nodes |-> IF m = p0 THEN 0 ELSE 1] ELSE NoBoots]
+    /\ transferTargetBoot = [n \in Nodes |-> 0]
+    /\ needsCatchup = [n \in Nodes |-> FALSE]
     /\ partitioned = [n \in Nodes |-> FALSE]
     /\ reportedTerm = [n \in Nodes |-> 1]
     /\ reportedLSN = [n \in Nodes |-> 1]
@@ -329,6 +386,9 @@ LivenessInit ==
     /\ openNotBefore = [n \in Nodes |-> 0]
     /\ acked = [n \in Nodes |-> NoAcks]
     /\ expandBoot = [n \in Nodes |-> NoBoots]
+    /\ ackBoot = [n \in Nodes |-> NoBoots]
+    /\ transferTargetBoot = [n \in Nodes |-> 0]
+    /\ needsCatchup = [n \in Nodes |-> FALSE]
     /\ partitioned = [n \in Nodes |-> FALSE]
     /\ reportedTerm = [n \in Nodes |-> 0]
     /\ reportedLSN = [n \in Nodes |-> 0]
@@ -353,7 +413,7 @@ TickStep ==
                    appliedExpanding, promoting, plannedTransfer, transferTarget,
                    abortConfirmed, acked, expandBoot, replCommit, durableLog,
                    commitLSN, recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, ackBoot, transferTargetBoot, needsCatchup>>
 
 -----------------------------------------------------------------------------
 \* table delivery and reports
@@ -373,8 +433,10 @@ StartPromotionLocal(n, leaseExpiry) ==
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![n] = leaseExpiry]
     /\ openNotBefore' = [openNotBefore EXCEPT ![n] = IF waitLeaseBeforeOpen THEN now + LeaseTTL ELSE 0]
     /\ acked' = [acked EXCEPT ![n] = FreshAcks(n, inSync, commitLSN[n])]
+    /\ ackBoot' = [ackBoot EXCEPT ![n] = NoBoots]
     /\ expandBoot' = [expandBoot EXCEPT ![n] = NoBoots]
     /\ replCommit' = [replCommit EXCEPT ![n] = commitLSN[n]]
+    /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![n] = 0]
 
 \* the term that n takes from a table that does not make it the primary.  a
 \* rebooted node that the table still lists as primary keeps its term until
@@ -397,8 +459,10 @@ DeposeLocal(n) ==
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![n] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![n] = 0]
     /\ acked' = [acked EXCEPT ![n] = NoAcks]
+    /\ ackBoot' = [ackBoot EXCEPT ![n] = NoBoots]
     /\ expandBoot' = [expandBoot EXCEPT ![n] = NoBoots]
     /\ replCommit' = [replCommit EXCEPT ![n] = 0]
+    /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![n] = 0]
 
 DeposeNeeded(n) ==
     \/ nodeTerm[n] # DeposedTerm(n)
@@ -433,12 +497,14 @@ DeliverTable(n) ==
                /\ UNCHANGED <<nodeTerm, nodePrimary, serving, promoting,
                               plannedTransfer, transferTarget, abortConfirmed,
                               localLeaseExpiry, openNotBefore, acked,
-                              expandBoot, replCommit>>
+                              expandBoot, replCommit, ackBoot,
+                              transferTargetBoot>>
            ELSE
                /\ DeposeNeeded(n)
                /\ DeposeLocal(n)
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, durableLog, commitLSN, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed,
+                   needsCatchup>>
 
 \* n sends a report and the controller answers (Node.reportOnce and
 \* CoordinatorLeaseBook.RecordReport).  the controller records the report.  it
@@ -477,12 +543,13 @@ SendReport(n) ==
                /\ serving' = [serving EXCEPT ![n] = IF canReopen THEN TRUE ELSE @]
                /\ UNCHANGED <<nodeTerm, nodePrimary, promoting, plannedTransfer,
                               transferTarget, abortConfirmed, openNotBefore,
-                              acked, expandBoot, replCommit>>
+                              acked, expandBoot, replCommit, ackBoot,
+                              transferTargetBoot>>
            ELSE
                /\ reportChanged \/ DeposeNeeded(n)
                /\ DeposeLocal(n)
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, durableLog, commitLSN, recovering,
-                   recoverAnchor, partitioned, committed>>
+                   recoverAnchor, partitioned, committed, needsCatchup>>
 
 -----------------------------------------------------------------------------
 \* the data plane
@@ -499,20 +566,23 @@ ClientWrite(p) ==
        IN durableLog' = [durableLog EXCEPT ![p] = Append(@, nextRec)]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, replVars, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 \* a promoting primary appends RecTermBarrier once per term
-\* (Replica.setupPromotionReplicator).  the commit point does not move.
+\* (Replica.setupPromotionReplicator).  the commit point does not move.  a
+\* WAL that fails PromoteWALOK gets no barrier, and PromoteRefused ends the
+\* promotion.
 PromoteAppendBarrier(p) ==
     /\ promoting[p]
     /\ ~recovering[p]
     /\ nodePrimary[p] = p
     /\ LastTerm(durableLog[p]) < nodeTerm[p]
+    /\ PromoteWALOK(p)
     /\ LET barrierRec == [term |-> nodeTerm[p], lsn |-> LastLSN(durableLog[p]) + 1, isBarrier |-> TRUE]
        IN durableLog' = [durableLog EXCEPT ![p] = Append(@, barrierRec)]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, replVars, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 \* the replicator of p sends the next record to f.  f checks that the record
 \* follows its own last record, appends it and acks it.  a batch at a higher
@@ -522,6 +592,7 @@ ReplicateRecord(p, f) ==
     /\ Streaming(p)
     /\ f \in ReplPeers(p)
     /\ ~recovering[f]
+    /\ ~needsCatchup[f]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ nodeTerm[p] >= nodeTerm[f]
@@ -547,16 +618,21 @@ ReplicateRecord(p, f) ==
                /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![f] = 0]
                /\ openNotBefore' = [openNotBefore EXCEPT ![f] = 0]
                /\ acked' = [acked EXCEPT ![p][f] = newLen, ![f] = NoAcks]
+               /\ ackBoot' = [ackBoot EXCEPT ![p][f] = localBoot[f], ![f] = NoBoots]
                /\ expandBoot' = [expandBoot EXCEPT ![f] = NoBoots]
                /\ replCommit' = [replCommit EXCEPT ![f] = 0]
+               /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![f] = 0]
            ELSE
                /\ acked' = [acked EXCEPT ![p][f] = newLen]
+               /\ ackBoot' = [ackBoot EXCEPT ![p][f] = localBoot[f]]
                /\ UNCHANGED <<nodePrimary, appliedInSync, appliedExpanding,
                               serving, promoting, plannedTransfer,
                               transferTarget, abortConfirmed, localLeaseExpiry,
-                              openNotBefore, expandBoot, replCommit>>
+                              openNotBefore, expandBoot, replCommit,
+                              transferTargetBoot>>
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, commitLSN, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed,
+                   needsCatchup>>
 
 \* the commit point that the replicator of p sends to followers.  while p
 \* promotes, it sends the commit point that it started at, because the table
@@ -576,6 +652,7 @@ AdvanceFollowerCommit(p, f) ==
     /\ Streaming(p)
     /\ f \in ReplPeers(p)
     /\ ~recovering[f]
+    /\ ~needsCatchup[f]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ nodeTerm[p] = nodeTerm[f]
@@ -585,7 +662,7 @@ AdvanceFollowerCommit(p, f) ==
            commitLSN' = [commitLSN EXCEPT ![f] = c]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, replVars, durableLog,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 \* the replicator of p moves its commit point to idx when every member acked
 \* idx (Replicator.recomputeCommittedLocked).  idx is at or above the barrier
@@ -610,7 +687,31 @@ CommitTo(p, idx) ==
                    appliedInSync, appliedExpanding, serving, promoting,
                    plannedTransfer, transferTarget, abortConfirmed, localLeaseExpiry,
                    openNotBefore, acked, expandBoot, durableLog, recovering,
-                   recoverAnchor, partitioned, reportVars>>
+                   recoverAnchor, partitioned, reportVars, ackBoot,
+                   transferTargetBoot, needsCatchup>>
+
+\* the replicator of p gets the first heartbeat reply from the running process
+\* of f.  p binds the boot of that process to its ack.  an ack above the
+\* durable LSN of the reply goes down to it, so the reply of an empty process
+\* sets the ack to 0.  until this reply, p counts the ack of the earlier
+\* process.  a reply to an ack of 0 changes no ack, and the next
+\* ReplicateRecord binds the boot, so the spec skips that reply.
+HeartbeatAck(p, f) ==
+    /\ Streaming(p)
+    /\ f \in ReplPeers(p)
+    /\ ~partitioned[p]
+    /\ ~partitioned[f]
+    /\ acked[p][f] > 0
+    /\ ackBoot[p][f] # localBoot[f]
+    /\ ackBoot' = [ackBoot EXCEPT ![p][f] = localBoot[f]]
+    /\ acked' = [acked EXCEPT ![p][f] = Min2(@, Len(durableLog[f]))]
+    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm,
+                   nodePrimary, appliedInSync, appliedExpanding, serving,
+                   promoting, plannedTransfer, transferTarget, abortConfirmed,
+                   localLeaseExpiry, openNotBefore, expandBoot, replCommit,
+                   transferTargetBoot, durableLog, commitLSN, recovering,
+                   recoverAnchor, partitioned, reportVars, committed,
+                   needsCatchup>>
 
 -----------------------------------------------------------------------------
 \* ModeRecovering
@@ -622,6 +723,7 @@ EnterRecovering(p, f) ==
     /\ Streaming(p)
     /\ f \in ReplPeers(p)
     /\ ~recovering[f]
+    /\ ~needsCatchup[f]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ nodeTerm[p] >= nodeTerm[f]
@@ -640,14 +742,16 @@ EnterRecovering(p, f) ==
         /\ promoting' = [promoting EXCEPT ![f] = FALSE]
         /\ plannedTransfer' = [plannedTransfer EXCEPT ![f] = IF nodeTerm[p] > nodeTerm[f] THEN FALSE ELSE @]
         /\ transferTarget' = [transferTarget EXCEPT ![f] = IF nodeTerm[p] > nodeTerm[f] THEN "none" ELSE @]
+        /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![f] = IF nodeTerm[p] > nodeTerm[f] THEN 0 ELSE @]
         /\ abortConfirmed' = [abortConfirmed EXCEPT ![f] = IF nodeTerm[p] > nodeTerm[f] THEN FALSE ELSE @]
         /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![f] = 0]
         /\ openNotBefore' = [openNotBefore EXCEPT ![f] = 0]
         /\ acked' = [acked EXCEPT ![f] = NoAcks]
+        /\ ackBoot' = [ackBoot EXCEPT ![f] = NoBoots]
         /\ expandBoot' = [expandBoot EXCEPT ![f] = NoBoots]
         /\ replCommit' = [replCommit EXCEPT ![f] = 0]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, durableLog, commitLSN,
-                   partitioned, reportVars, committed>>
+                   partitioned, reportVars, committed, needsCatchup>>
 
 \* f gets a batch from p that conflicts with a suffix of f that f did not
 \* apply.  f truncates its WAL to the anchor in the same step, without
@@ -657,6 +761,7 @@ TruncateUnapplied(p, f) ==
     /\ Streaming(p)
     /\ f \in ReplPeers(p)
     /\ ~recovering[f]
+    /\ ~needsCatchup[f]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ nodeTerm[p] >= nodeTerm[f]
@@ -680,12 +785,15 @@ TruncateUnapplied(p, f) ==
            /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![f] = 0]
            /\ openNotBefore' = [openNotBefore EXCEPT ![f] = 0]
            /\ acked' = [acked EXCEPT ![f] = NoAcks]
+           /\ ackBoot' = [ackBoot EXCEPT ![f] = NoBoots]
            /\ expandBoot' = [expandBoot EXCEPT ![f] = NoBoots]
            /\ replCommit' = [replCommit EXCEPT ![f] = 0]
+           /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![f] = 0]
        ELSE
            UNCHANGED replVars
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, commitLSN, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed,
+                   needsCatchup>>
 
 \* f appends RecShardTruncate before it rebuilds memory
 \* (Replica.runTruncateTask).  the WAL refuses a truncate below the local
@@ -697,7 +805,7 @@ ExecRecoverTruncate(f) ==
     /\ durableLog' = [durableLog EXCEPT ![f] = SubSeq(@, 1, recoverAnchor[f])]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, replVars, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 \* the truncate task ends, with or without the truncate, and f is a follower
 \* again (Replica.handleTruncateDone).
@@ -706,21 +814,20 @@ FinishRecover(f) ==
     /\ recovering' = [recovering EXCEPT ![f] = FALSE]
     /\ recoverAnchor' = [recoverAnchor EXCEPT ![f] = 0]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, replVars, durableLog,
-                   commitLSN, partitioned, reportVars, committed>>
+                   commitLSN, partitioned, reportVars, committed, needsCatchup>>
 
 -----------------------------------------------------------------------------
 \* faults
 
-\* the process of n stops and starts again with the next boot.  the WAL
-\* stays.  the new engine starts at the persisted commit point, which can be
-\* lower than the commit point before the crash.  the new process has applied
-\* no table, so its term is 0.  the table and the reports do not change until
-\* RegisterNode.
-CrashStep(n) ==
+\* local state of the next process of n.  it has applied no table, so its
+\* term is 0.  the table and the reports do not change until RegisterNode.
+\* the replicator of every other node keeps the ack of the earlier process
+\* until HeartbeatAck.
+RestartLocal(n, log) ==
     /\ localBoot[n] < MaxBoot
     /\ localBoot[n] = nodeBoot[n]
     /\ localBoot' = [localBoot EXCEPT ![n] = @ + 1]
-    /\ \E c \in 0..commitLSN[n] : commitLSN' = [commitLSN EXCEPT ![n] = c]
+    /\ needsCatchup' = [needsCatchup EXCEPT ![n] = RestartNeedsCatchup(log)]
     /\ nodeTerm' = [nodeTerm EXCEPT ![n] = 0]
     /\ nodePrimary' = [nodePrimary EXCEPT ![n] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![n] = {}]
@@ -735,10 +842,26 @@ CrashStep(n) ==
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![n] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![n] = 0]
     /\ acked' = [acked EXCEPT ![n] = NoAcks]
+    /\ ackBoot' = [ackBoot EXCEPT ![n] = NoBoots]
     /\ expandBoot' = [expandBoot EXCEPT ![n] = NoBoots]
     /\ replCommit' = [replCommit EXCEPT ![n] = 0]
-    /\ UNCHANGED <<tableVars, now, durableLog, partitioned, reportVars,
-                   committed>>
+    /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![n] = 0]
+    /\ UNCHANGED <<tableVars, now, partitioned, reportVars, committed>>
+
+\* the process of n stops and starts again on the same disk.  the WAL stays.
+\* the new engine starts at the persisted commit point, which can be lower
+\* than the commit point before the crash.  n keeps its place in InSync.
+CrashStep(n) ==
+    /\ RestartLocal(n, durableLog[n])
+    /\ \E c \in 0..commitLSN[n] : commitLSN' = [commitLSN EXCEPT ![n] = c]
+    /\ UNCHANGED durableLog
+
+\* the process of n starts again on a new empty disk.  the WAL and the engine
+\* are empty.  the table still lists n in InSync with no change.
+DiskLossStep(n) ==
+    /\ RestartLocal(n, <<>>)
+    /\ durableLog' = [durableLog EXCEPT ![n] = <<>>]
+    /\ commitLSN' = [commitLSN EXCEPT ![n] = 0]
 
 \* CmdRegisterNode commits the new boot of n and n reports again.
 RegisterNode(n) ==
@@ -751,13 +874,13 @@ RegisterNode(n) ==
     /\ UNCHANGED <<faultBudget, epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
                    expanding, preBarrierInSync, waitLeaseBeforeOpen, transferCmds,
                    now, localBoot, nodeTerm, replVars, durableLog, commitLSN,
-                   recovering, recoverAnchor, partitioned, committed>>
+                   recovering, recoverAnchor, partitioned, committed, needsCatchup>>
 
 TogglePartitionStep(n) ==
     /\ partitioned' = [partitioned EXCEPT ![n] = ~@]
     /\ UNCHANGED <<tableVars, now, localBoot, nodeTerm, replVars, durableLog,
                    commitLSN, recovering, recoverAnchor, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 -----------------------------------------------------------------------------
 \* commands that the primary proposes to the table
@@ -779,20 +902,22 @@ ShrinkInSync(p, f) ==
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
                    localBoot, nodeTerm, replVars, durableLog, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 \* a follower f outside InSync installs a catchup from the open primary p
 \* (Replica.runCatchup).  p waits until it committed the snapshot LSN, so the
 \* snapshot is a committed prefix of the log of p.  the install writes
 \* RecShardReset, after which the WAL of f holds that prefix and f starts at
 \* its end as the commit point.  the spec takes the snapshot at the commit
-\* point of p.  a delta catchup ends with the same log and commit point.
+\* point of p.  a delta catchup ends with the same log and commit point.  a
+\* follower that latched NeedsCatchup runs a catchup also while it is in
+\* InSync (Node.maybeStartCatchup), and the install clears the latch.
 CatchupInstall(p, f) ==
     /\ serving[p]
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ f # p
-    /\ f \notin inSync
+    /\ f \notin inSync \/ needsCatchup[f]
     /\ nodePrimary[f] # f
     /\ ~promoting[f]
     /\ ~recovering[f]
@@ -804,6 +929,7 @@ CatchupInstall(p, f) ==
         /\ durableLog[f] # snap \/ commitLSN[f] # replCommit[p]
         /\ durableLog' = [durableLog EXCEPT ![f] = snap]
         /\ commitLSN' = [commitLSN EXCEPT ![f] = replCommit[p]]
+    /\ needsCatchup' = [needsCatchup EXCEPT ![f] = FALSE]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, replVars,
                    recovering, recoverAnchor, partitioned, reportVars,
                    committed>>
@@ -824,18 +950,20 @@ RegisterExpanding(p, f) ==
     /\ ~partitioned[p]
     /\ ~partitioned[f]
     /\ ~recovering[f]
+    /\ ~needsCatchup[f]
     /\ nodePrimary[f] # f
     /\ LET from == MatchingPrefixLen(durableLog[p], durableLog[f])
        IN
         /\ expandBoot[p][f] # localBoot[f] \/ acked[p][f] # from
         /\ expandBoot' = [expandBoot EXCEPT ![p][f] = localBoot[f]]
         /\ acked' = [acked EXCEPT ![p][f] = from]
+        /\ ackBoot' = [ackBoot EXCEPT ![p][f] = localBoot[f]]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, nodePrimary,
                    appliedInSync, appliedExpanding, serving, promoting,
                    plannedTransfer, transferTarget, abortConfirmed, localLeaseExpiry,
                    openNotBefore, replCommit, durableLog, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, transferTargetBoot, needsCatchup>>
 
 \* CmdBeginExpand.  the replicator of p saw f ack at or above the commit
 \* point.  the table checks the bound boot against NodeRow.BootID.
@@ -859,7 +987,7 @@ BeginExpandStep(p, f) ==
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
                    localBoot, nodeTerm, replVars, durableLog, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 \* CmdExpandInSync.  the replicator of p applied f as Expanding and saw f ack
 \* the head of the log of p.
@@ -886,7 +1014,7 @@ CommitExpandInSync(p, f) ==
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
                    localBoot, nodeTerm, replVars, durableLog, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 \* CmdAbortExpand.
 AbortExpand(p, f) ==
@@ -902,17 +1030,19 @@ AbortExpand(p, f) ==
                    preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, now,
                    localBoot, nodeTerm, replVars, durableLog, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
-                   committed>>
+                   committed, needsCatchup>>
 
 -----------------------------------------------------------------------------
 \* election and promotion
 
 \* a candidate that Controller.PlanElect can pick.  the controller sees only
 \* the table and the reports.  it can think that any node is live or dead,
-\* so it can pick any candidate from the first or the second pass.
+\* so it can pick any candidate from the first or the second pass.  it skips
+\* a candidate whose report says NeedsCatchup.
 ElectEligible(c) ==
     /\ ReportBootMatches(c)
     /\ reportedTerm[c] >= minCommittedTerm
+    /\ ~ReportsNeedsCatchup(c)
     /\ \/ c \in inSync
        \/ minCommittedTerm < term /\ c \in preBarrierInSync
 
@@ -948,7 +1078,8 @@ ElectPrimary(c, newISR) ==
     /\ transferCmds' = {}
     /\ UNCHANGED <<faultBudget, minCommittedTerm, nodeBoot, now, localBoot, nodeTerm,
                    replVars, durableLog, commitLSN, recovering, recoverAnchor,
-                   partitioned, reportVars, committed>>
+                   partitioned, reportVars, committed,
+                   needsCatchup>>
 
 \* CmdConfirmTermBarrier.  p waited for openNotBefore and its replicator
 \* committed the barrier of the term (Replica.completePromotion).
@@ -972,7 +1103,7 @@ ConfirmTermBarrier(p) ==
     /\ committed' = committed \union PrefixSet(durableLog[p], replCommit[p])
     /\ UNCHANGED <<faultBudget, term, primary, primaryBoot, inSync, expanding, nodeBoot,
                    now, localBoot, nodeTerm, replVars, durableLog, commitLSN,
-                   recovering, recoverAnchor, partitioned, reportVars>>
+                   recovering, recoverAnchor, partitioned, reportVars, needsCatchup>>
 
 \* the promotion task ends (Replica.handlePromoteComplete).  the table confirmed
 \* the barrier of the term of p and no later barrier.  p opens only with a
@@ -990,7 +1121,8 @@ CompletePromotion(p) ==
                    appliedInSync, appliedExpanding, plannedTransfer,
                    transferTarget, abortConfirmed, localLeaseExpiry, openNotBefore, acked,
                    expandBoot, replCommit, durableLog, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed, ackBoot,
+                   transferTargetBoot, needsCatchup>>
 
 \* the promotion task fails (Replica.handlePromoteFailed).  p stops its
 \* replicator and stays closed until the next table starts a new promotion.
@@ -1002,18 +1134,34 @@ PromotionFailed(p) ==
     /\ appliedInSync' = [appliedInSync EXCEPT ![p] = {}]
     /\ appliedExpanding' = [appliedExpanding EXCEPT ![p] = {}]
     /\ acked' = [acked EXCEPT ![p] = NoAcks]
+    /\ ackBoot' = [ackBoot EXCEPT ![p] = NoBoots]
     /\ expandBoot' = [expandBoot EXCEPT ![p] = NoBoots]
     /\ replCommit' = [replCommit EXCEPT ![p] = 0]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, serving,
                    plannedTransfer, transferTarget, abortConfirmed, localLeaseExpiry,
                    openNotBefore, durableLog, commitLSN, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed,
+                   transferTargetBoot, needsCatchup>>
+
+\* the new primary p refuses its promotion because its WAL fails
+\* PromoteWALOK, and the promotion task fails.  without the refusal, a
+\* primary that promotes from a WAL without the committed records drops them
+\* from every follower that takes its log.
+PromoteRefused(p) ==
+    /\ Fix("NoPromoteCommitCheck")
+    /\ ~recovering[p]
+    /\ ~PromoteWALOK(p)
+    /\ PromotionFailed(p)
 
 -----------------------------------------------------------------------------
 \* planned transfer (Replica.handleTransferPrimary and runTransferTask)
 
 \* from closes and marks the transfer.  it is still ModePrimary and keeps its
-\* lease and its replicator.
+\* lease and its replicator.  the controller does not pick a target whose
+\* report says NeedsCatchup or ends below MinCommittedTerm
+\* (Controller.isHealthyFollowerForTransfer).  the spec has no reported
+\* commit point, so it omits the check of the reported durable LSN, which
+\* lets more targets through.
 PrepareTransferStep(from, to) ==
     /\ nodePrimary[from] = from
     /\ ~promoting[from]
@@ -1021,6 +1169,8 @@ PrepareTransferStep(from, to) ==
     /\ ~recovering[from]
     /\ ~partitioned[from]
     /\ to \in appliedInSync[from] \ {from}
+    /\ ~ReportsNeedsCatchup(to)
+    /\ Fix("NoTransferTargetCheck") => reportedTerm[to] >= minCommittedTerm
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![from] = TRUE]
     /\ transferTarget' = [transferTarget EXCEPT ![from] = to]
     /\ serving' = [serving EXCEPT ![from] = FALSE]
@@ -1028,19 +1178,37 @@ PrepareTransferStep(from, to) ==
                    appliedInSync, appliedExpanding, promoting,
                    abortConfirmed, localLeaseExpiry, openNotBefore, acked, expandBoot,
                    replCommit, durableLog, commitLSN, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed, ackBoot,
+                   transferTargetBoot, needsCatchup>>
+
+\* the fence point of the planned transfer of from.
+FencedLSN(from) ==
+    Max2(replCommit[from], FlushLSN(from))
+
+\* FlushPeers returns only when each member acked the fence point from the
+\* process that the table registers for it.  without the check, FlushPeers
+\* counts the ack of a process that restarted on an empty disk.
+FenceCheckOK(from) ==
+    Fix("NoTransferTargetCheck") =>
+        \A m \in ReplMembers(from) :
+            /\ ackBoot[from][m] = nodeBoot[m]
+            /\ acked[from][m] >= FencedLSN(from)
 
 \* FlushPeers returned at some earlier head, then from fences its store,
 \* revokes its lease, stops its replicator and becomes a follower
 \* (Replica.enterFencedTransferFollower).  the recorded commit point is the
-\* higher of the commit point and the flushed LSN.
+\* higher of the commit point and the flushed LSN.  from records the boot
+\* that the table has for the target when FlushPeers checks the acks.
 FenceTransfer(from) ==
     /\ plannedTransfer[from]
     /\ nodePrimary[from] = from
-    /\ LET fenced == Max2(replCommit[from], FlushLSN(from))
+    /\ FenceCheckOK(from)
+    /\ LET fenced == FencedLSN(from)
        IN
         /\ replCommit' = [replCommit EXCEPT ![from] = fenced]
         /\ committed' = committed \union PrefixSet(durableLog[from], fenced)
+    /\ transferTargetBoot' =
+           [transferTargetBoot EXCEPT ![from] = nodeBoot[transferTarget[from]]]
     /\ nodePrimary' = [nodePrimary EXCEPT ![from] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![from] = {}]
     /\ appliedExpanding' = [appliedExpanding EXCEPT ![from] = {}]
@@ -1048,14 +1216,19 @@ FenceTransfer(from) ==
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![from] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![from] = 0]
     /\ acked' = [acked EXCEPT ![from] = NoAcks]
+    /\ ackBoot' = [ackBoot EXCEPT ![from] = NoBoots]
     /\ expandBoot' = [expandBoot EXCEPT ![from] = NoBoots]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, promoting,
                    plannedTransfer, transferTarget, abortConfirmed, durableLog, commitLSN,
-                   recovering, recoverAnchor, partitioned, reportVars>>
+                   recovering, recoverAnchor, partitioned, reportVars,
+                   needsCatchup>>
 
-\* the fenced from proposes CmdTransferPrimary at the epoch, term and boots of
+\* the fenced from proposes CmdTransferPrimary at the epoch, term and boot of
 \* the table that it reads (Replica.runTransferTask).  the command goes into
-\* the network and the proposer does not wait for it here.
+\* the network and the proposer does not wait for it here.  the target boot
+\* is the boot that the fence checked, so the table refuses the command after
+\* the target restarts.  without the check, it is the boot that the table has
+\* when from proposes.
 ProposeTransfer(from) ==
     /\ plannedTransfer[from]
     /\ nodePrimary[from] = "none"
@@ -1069,7 +1242,9 @@ ProposeTransfer(from) ==
                    epoch    |-> epoch,
                    term     |-> term,
                    fromBoot |-> localBoot[from],
-                   toBoot   |-> nodeBoot[transferTarget[from]]]
+                   toBoot   |-> IF Fix("NoTransferTargetCheck")
+                                THEN transferTargetBoot[from]
+                                ELSE nodeBoot[transferTarget[from]]]
        IN
         /\ cmd \notin transferCmds
         /\ transferCmds' = transferCmds \union {cmd}
@@ -1077,7 +1252,8 @@ ProposeTransfer(from) ==
                    primaryBoot, inSync, expanding, preBarrierInSync,
                    waitLeaseBeforeOpen, nodeBoot, now, localBoot, nodeTerm,
                    replVars, durableLog, commitLSN, recovering, recoverAnchor,
-                   partitioned, reportVars, committed>>
+                   partitioned, reportVars, committed,
+                   needsCatchup>>
 
 \* the table applies one copy of a CmdTransferPrimary from the network.  it
 \* checks only the command and the table, so a delayed or duplicated copy
@@ -1102,7 +1278,8 @@ CommitTransferPrimary(from, to) ==
     /\ transferCmds' = {}
     /\ UNCHANGED <<faultBudget, minCommittedTerm, inSync, nodeBoot, now, localBoot,
                    nodeTerm, replVars, durableLog, commitLSN, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed,
+                   needsCatchup>>
 
 \* the transfer fails before the fence.  from reopens if its lease is valid
 \* (Replica.handleTransferPreFenceAbort).
@@ -1116,7 +1293,8 @@ AbortTransferPreFence(from) ==
                    appliedInSync, appliedExpanding, promoting,
                    abortConfirmed, localLeaseExpiry, openNotBefore, acked, expandBoot,
                    replCommit, durableLog, commitLSN, recovering,
-                   recoverAnchor, partitioned, reportVars, committed>>
+                   recoverAnchor, partitioned, reportVars, committed, ackBoot,
+                   transferTargetBoot, needsCatchup>>
 
 \* the fenced transfer did not commit, or its result is not known.  from
 \* proposes CmdConfirmTermBarrier at its own term (Replica.confirmTransferAbort).
@@ -1145,7 +1323,8 @@ ConfirmTransferAbort(from) ==
                    plannedTransfer, transferTarget, localLeaseExpiry,
                    openNotBefore, acked, expandBoot, replCommit, durableLog,
                    commitLSN, recovering, recoverAnchor, partitioned,
-                   reportVars, committed>>
+                   reportVars, committed, ackBoot,
+                   transferTargetBoot, needsCatchup>>
 
 \* the table applied the abort confirm and still lists from as the primary of
 \* the term.  from restores as a closed, promoting primary at the same term
@@ -1170,16 +1349,19 @@ AbortTransfer(from) ==
     /\ localLeaseExpiry' = [localLeaseExpiry EXCEPT ![from] = 0]
     /\ openNotBefore' = [openNotBefore EXCEPT ![from] = 0]
     /\ acked' = [acked EXCEPT ![from] = FreshAcks(from, inSync, replCommit[from])]
+    /\ ackBoot' = [ackBoot EXCEPT ![from] = NoBoots]
+    /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![from] = 0]
     /\ commitLSN' = [commitLSN EXCEPT ![from] = Max2(@, replCommit[from])]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, expandBoot,
                    replCommit, durableLog, recovering, recoverAnchor,
-                   partitioned, reportVars, committed>>
+                   partitioned, reportVars, committed, needsCatchup>>
 
 -----------------------------------------------------------------------------
 \* safety specification
 
 Tick == TickStep /\ UNCHANGED faultBudget
 Crash(n) == CrashStep(n) /\ UNCHANGED faultBudget
+DiskLoss(n) == DiskLossStep(n) /\ UNCHANGED faultBudget
 TogglePartition(n) == TogglePartitionStep(n) /\ UNCHANGED faultBudget
 PrepareTransfer(from, to) == PrepareTransferStep(from, to) /\ UNCHANGED faultBudget
 BeginExpand(p, f) == BeginExpandStep(p, f) /\ UNCHANGED faultBudget
@@ -1191,6 +1373,8 @@ Next ==
     \/ Tick
     \/ On("crash") /\ \E n \in Nodes : Crash(n)
     \/ On("crash") /\ \E n \in Nodes : RegisterNode(n)
+    \/ On("diskloss") /\ \E n \in Nodes : DiskLoss(n)
+    \/ On("diskloss") /\ \E n \in Nodes : RegisterNode(n)
     \/ On("partition") /\ \E n \in Nodes : TogglePartition(n)
     \/ \E n \in Nodes : DeliverTable(n)
     \/ \E n \in Nodes : SendReport(n)
@@ -1199,6 +1383,7 @@ Next ==
     \/ \E p, f \in Nodes : ReplicateRecord(p, f)
     \/ \E p, f \in Nodes : AdvanceFollowerCommit(p, f)
     \/ \E p \in Nodes : \E idx \in 1..Len(durableLog[p]) : CommitTo(p, idx)
+    \/ \E p, f \in Nodes : HeartbeatAck(p, f)
     \/ On("truncate") /\ \E p, f \in Nodes : TruncateUnapplied(p, f)
     \/ On("truncate") /\ \E p, f \in Nodes : EnterRecovering(p, f)
     \/ \E f \in Nodes : ExecRecoverTruncate(f)
@@ -1213,6 +1398,7 @@ Next ==
     \/ \E p \in Nodes : ConfirmTermBarrier(p)
     \/ \E p \in Nodes : CompletePromotion(p)
     \/ On("promotefail") /\ \E p \in Nodes : PromotionFailed(p)
+    \/ \E p \in Nodes : PromoteRefused(p)
     \/ On("transfer") /\ \E from, to \in Nodes : PrepareTransfer(from, to)
     \/ \E from \in Nodes : FenceTransfer(from)
     \/ \E from \in Nodes : ProposeTransfer(from)
@@ -1246,6 +1432,14 @@ CausePartition(n) ==
 
 BudgetedCrash(n) == Spend(CrashStep(n))
 
+\* one replica at a time loses its disk, and another InSync replica keeps
+\* the committed records.  when the last such replica loses its disk, the
+\* controller can elect no node and the shard stays without a primary.
+BudgetedDiskLoss(n) ==
+    /\ \A m \in Nodes : ~needsCatchup[m]
+    /\ inSync \ {n} # {}
+    /\ Spend(DiskLossStep(n))
+
 BudgetedPrepareTransfer(from, to) == Spend(PrepareTransferStep(from, to))
 
 BudgetedBeginExpand(p, f) == Spend(BeginExpandStep(p, f))
@@ -1273,10 +1467,43 @@ LivenessAbortDeadExpand(p, f) ==
     /\ partitioned[f] \/ expandBoot[p][f] # nodeBoot[f]
     /\ AbortExpand(p, f)
 
+\* a planned transfer whose fence check fails times out before the fence
+\* (Replica.handleTransferPreFenceAbort).
+LivenessAbortBlockedTransfer(from) ==
+    /\ ~FenceCheckOK(from)
+    /\ AbortTransferPreFence(from)
+
+\* p gets no ack from a latched follower and proposes a hard AckTimeout
+\* shrink, also while p promotes (Controller.ProposeTimeoutShrink).  a
+\* catchup needs an open primary, so without the shrink a new primary with a
+\* latched InSync follower never commits its barrier.
+LivenessShrinkLatchedPeer(p, f) ==
+    /\ needsCatchup[f]
+    /\ acked[p][f] < Len(durableLog[p])
+    /\ ShrinkInSync(p, f)
+
+\* a follower that latched NeedsCatchup runs a catchup until it installs.
+LivenessCatchup(p, f) ==
+    /\ needsCatchup[f]
+    /\ CatchupInstall(p, f)
+
+\* the primary takes a caught up replica outside InSync back through
+\* Expanding.  only the disk loss configs need it, because only a replica
+\* that lost its disk must come back.
+LivenessRegisterRejoin(p, f) ==
+    /\ On("diskloss")
+    /\ f \notin inSync
+    /\ RegisterExpanding(p, f)
+
+LivenessBeginRejoin(p, f) ==
+    /\ On("diskloss")
+    /\ BeginExpand(p, f)
+
 \* Areas turns the faults and the planned operations on, as in Next.
 LivenessNext ==
     \/ On("partition") /\ \E n \in Nodes : CausePartition(n)
     \/ On("crash") /\ \E n \in Nodes : BudgetedCrash(n)
+    \/ On("diskloss") /\ \E n \in Nodes : BudgetedDiskLoss(n)
     \/ On("transfer") /\ \E from, to \in Nodes : BudgetedPrepareTransfer(from, to)
     \/ On("expand") /\ \E p, f \in Nodes : BudgetedBeginExpand(p, f)
     \/ BudgetedTick
@@ -1306,6 +1533,13 @@ LivenessNext ==
     \/ \E p \in Nodes : ConfirmTermBarrier(p)
     \/ \E p \in Nodes : CompletePromotion(p)
     \/ WaitLeaseTick
+    \/ \E p, f \in Nodes : HeartbeatAck(p, f)
+    \/ \E p \in Nodes : PromoteRefused(p)
+    \/ \E from \in Nodes : LivenessAbortBlockedTransfer(from)
+    \/ \E p, f \in Nodes : LivenessShrinkLatchedPeer(p, f)
+    \/ \E p, f \in Nodes : LivenessCatchup(p, f)
+    \/ \E p, f \in Nodes : LivenessRegisterRejoin(p, f)
+    \/ \E p, f \in Nodes : LivenessBeginRejoin(p, f)
 
 LivenessFairness ==
     /\ \A n \in Nodes : WF_vars(HealPartition(n))
@@ -1335,6 +1569,13 @@ LivenessFairness ==
     /\ \A p \in Nodes : WF_vars(ConfirmTermBarrier(p))
     /\ \A p \in Nodes : WF_vars(CompletePromotion(p))
     /\ WF_vars(WaitLeaseTick)
+    /\ \A p, f \in Nodes : WF_vars(HeartbeatAck(p, f))
+    /\ \A p \in Nodes : WF_vars(PromoteRefused(p))
+    /\ \A from \in Nodes : WF_vars(LivenessAbortBlockedTransfer(from))
+    /\ \A p, f \in Nodes : WF_vars(LivenessShrinkLatchedPeer(p, f))
+    /\ \A p, f \in Nodes : WF_vars(LivenessCatchup(p, f))
+    /\ \A p, f \in Nodes : WF_vars(LivenessRegisterRejoin(p, f))
+    /\ \A p, f \in Nodes : WF_vars(LivenessBeginRejoin(p, f))
 
 LivenessSpec == LivenessInit /\ [][LivenessNext]_vars /\ LivenessFairness
 
@@ -1376,8 +1617,11 @@ LogMatching ==
                 /\ i = j
                 /\ \A k \in 1..i : durableLog[a][k] = durableLog[b][k]
 
+\* a primary whose process restarted cannot act until a new term names its
+\* new boot, so only the process that the table names must have the records.
 LeaderCompleteness ==
-    \A rec \in committed : LogContains(durableLog[primary], rec)
+    localBoot[primary] = primaryBoot =>
+        \A rec \in committed : LogContains(durableLog[primary], rec)
 
 NoCommittedRecordLost ==
     \A n \in Nodes :
@@ -1390,8 +1634,12 @@ LocalCommitSound ==
         /\ commitLSN[n] <= Len(durableLog[n])
         /\ serving[n] => \A i \in 1..commitLSN[n] : durableLog[n][i] \in committed
 
-\* a node that the table can elect, now or after a fresh report.
+\* a node that the table can elect, now or after a fresh report.  an election
+\* of a process that stopped names a primary that never acts.  a node that
+\* latched NeedsCatchup reports it, and the controller skips it.
 CouldElect(c) ==
+    /\ localBoot[c] = nodeBoot[c]
+    /\ ~needsCatchup[c]
     /\ \/ c \in inSync
        \/ minCommittedTerm < term /\ c \in preBarrierInSync
     /\ \/ reportedTerm[c] >= minCommittedTerm
@@ -1507,5 +1755,10 @@ EventuallyServing ==
 
 AlwaysRecoversToServing ==
     (\A n \in Nodes : ~serving[n]) ~> (\E n \in Nodes : serving[n])
+
+\* a replica that restarts on an empty disk installs a catchup and is in
+\* InSync again.
+EmptyReplicaRejoins ==
+    \A n \in Nodes : needsCatchup[n] ~> (~needsCatchup[n] /\ n \in inSync)
 
 =============================================================================

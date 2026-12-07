@@ -770,7 +770,7 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 		Replicas:         []string{"n1"},
 		InSync:           []string{"n1"},
 		Term:             1,
-		MinCommittedTerm: 1,
+		MinCommittedTerm: 0,
 		Epoch:            1,
 	}
 	sweepTbl.KVShardIDs = []uint32{60}

@@ -2309,6 +2309,10 @@ func TestReplicaStopCancelsInFlightTombstoneReemit(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, extSvc(eng).Delete(ctx, id))
 	_, _, _, _ = eng.Fence()
+	// the table below confirms term 2, so the WAL has the barrier of that
+	// term.
+	_, err = eng.AppendTermBarrier(2)
+	require.NoError(t, err)
 
 	reemitStarted := make(chan struct{})
 	reemitCtxErr := make(chan error, 1)

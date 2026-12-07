@@ -2019,7 +2019,7 @@ func (e *Engine) recoverFromColdFiltered(
 		if !ok {
 			return ErrEngineClosed
 		}
-		slot, err := sp.allocSlotLocked(0, e.index.tombstoneTTLSec)
+		slot, deltaBytes, overdraftBytes, err := sp.allocSlotLockedWithOverdraft(0, e.index.tombstoneTTLSec, true)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
@@ -2032,6 +2032,9 @@ func (e *Engine) recoverFromColdFiltered(
 		sp.setColdVerOverrideLocked(slot, ent, gen)
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
+		if overdraftBytes > 0 {
+			e.index.budget.warnReplayOverdraft(e.clock.MonoNow(), "cold_recovery", e.shardID, deltaBytes, overdraftBytes)
+		}
 		if sum.flushedLSN > 0 {
 			advanceAtomicMax(&e.coldMaxFlushedLSN, sum.flushedLSN)
 			// Only retain coldFlushedLSN entries that could overlap a retained
