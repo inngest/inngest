@@ -68,13 +68,15 @@ const (
 
 	// DefaultStuckFenceEscalateAfter is the default time a fenced follower can
 	// go without WAL checkpoint progress.  after it, a follower outside InSync
-	// needs catchup and releases its shared WAL segments, and an InSync
-	// follower reports ShardReport.Stuck.
+	// that heard from its primary within the lease TTL needs catchup and
+	// releases its shared WAL segments, and an InSync follower reports
+	// ShardReport.Stuck.
 	DefaultStuckFenceEscalateAfter = 10 * time.Minute
 
 	// DefaultStuckFenceEscalateMinBytes is the lowest default byte trigger of a
 	// fenced follower.  the default trigger is the larger of this and 10% of
-	// the free space on the WAL disk.
+	// the free space on the WAL disk.  the byte trigger escalates a follower
+	// outside InSync also when its primary is silent.
 	DefaultStuckFenceEscalateMinBytes int64 = 2 << 30
 )
 
@@ -169,17 +171,21 @@ type NodeConfig struct {
 	WALDelay           time.Duration
 	WALKeepReplayBytes int64
 	// StuckFenceEscalateBytes is the shared WAL bytes a fenced follower can pin
-	// before it needs catchup, or reports Stuck while in InSync.  zero uses the
-	// larger of 10% of the free WAL disk space and
-	// DefaultStuckFenceEscalateMinBytes.  a negative value turns the byte
-	// trigger off.
+	// before it needs catchup, or reports Stuck while in InSync.  a follower
+	// outside InSync needs catchup at this limit also when it has not heard
+	// from its primary, so the WAL disk does not fill.  zero uses the larger
+	// of 10% of the free WAL disk space and DefaultStuckFenceEscalateMinBytes.
+	// a negative value turns the byte trigger off.
 	StuckFenceEscalateBytes int64
 	// StuckFenceEscalateAfter is the time a fenced follower can go without WAL
 	// checkpoint progress before it needs catchup, or reports Stuck while in
-	// InSync.  an InSync follower also reports Stuck from the byte trigger
-	// only after one tenth of this time, so a short fence for a truncate on a
-	// term change is not reported.  zero uses DefaultStuckFenceEscalateAfter,
-	// and a negative value turns the time trigger and that minimum off.
+	// InSync.  a follower outside InSync needs catchup at this time only when
+	// it heard from its primary within the lease TTL, so the controller can
+	// still elect it if the primary failed.  an InSync follower also reports
+	// Stuck from the byte trigger only after one tenth of this time, so a
+	// short fence for a truncate on a term change is not reported.  zero uses
+	// DefaultStuckFenceEscalateAfter, and a negative value turns the time
+	// trigger and that minimum off.
 	StuckFenceEscalateAfter time.Duration
 	LZ4WAL                  bool
 	DisableLZ4WAL           bool
@@ -1661,12 +1667,13 @@ func (n *Node) escalateStuckFencedShardLocked(ms *mountedShard, st fencedShardAs
 		n.resetFencedTracking(ms)
 		return false
 	}
-	// a follower that has not heard from the primary for a lease TTL, or for two
-	// idle heartbeat intervals when that is longer, keeps its WAL records and
-	// its catchup.  if the primary failed, the controller can elect only a
-	// replica that does not need catchup.
+	// on the time trigger, a follower that has not heard from the primary for a
+	// lease TTL, or for two idle heartbeat intervals when that is longer, keeps
+	// its WAL records.  if the primary failed, the controller can elect only a
+	// replica that does not need catchup.  the byte trigger escalates without
+	// this check, because a full WAL disk stops every shard on the node.
 	maxAge := max(n.tablePtr.Load().LeaseTTL(), 2*defaultIdleHeartbeatInterval)
-	if !ms.replica.heardFromPrimary(st.shardRow.Term, n.clock.MonoNow(), maxAge) {
+	if st.triggerReason != "bytes" && !ms.replica.heardFromPrimary(st.shardRow.Term, n.clock.MonoNow(), maxAge) {
 		return false
 	}
 

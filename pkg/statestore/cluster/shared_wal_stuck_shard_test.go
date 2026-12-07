@@ -189,6 +189,9 @@ type stuckWALNode struct {
 	maxDisk int64
 	// started is true after the first node process opened the disks.
 	started bool
+	// quiet stops the heartbeats that churn sends to the stuck shard, as a
+	// follower that is cut off from its primary sees.
+	quiet bool
 }
 
 func newStuckWALNode(t *testing.T, seed uint64) *stuckWALNode {
@@ -531,7 +534,7 @@ func (n *stuckWALNode) churn(stuck uint32, rounds int, bound int64) {
 				r, stuck, err, errors.Is(err, wal.ErrWALHalted), st.CurrentDiskBytes, st.SealedSegments, bound)
 		}
 		n.applyKV(stuck)
-		if stuck != 0 {
+		if stuck != 0 && !n.quiet {
 			n.heartbeat(stuck)
 		}
 		if _, err := n.node.ReclaimSharedWAL(); err != nil {
@@ -1110,6 +1113,86 @@ func TestNodeStuckFenceEscalationNeedsLivePrimary(t *testing.T) {
 			require.True(t, n.mounted(stuck).replica.NeedsCatchup())
 			require.True(t, n.wal().IsShardForgotten(stuck), "an escalated shard must be forgotten in wal.ckpt")
 		})
+	}
+}
+
+// TestNodeStuckFenceByteTriggerIgnoresQuietPrimary checks that a fenced
+// follower outside InSync that hears nothing from its primary escalates when
+// its pinned WAL bytes pass the byte trigger.  the WAL disk is capped at four
+// times the node bound, so a follower that keeps its segments stops the
+// writes of every healthy shard with ErrWALHalted.  the time trigger is off,
+// not yet due, or already due while the primary is quiet.
+func TestNodeStuckFenceByteTriggerIgnoresQuietPrimary(t *testing.T) {
+	for _, kind := range stuckNodeKinds() {
+		for _, tc := range []struct {
+			name string
+			// escalateAfter returns StuckFenceEscalateAfter for the contact
+			// bound maxAge.
+			escalateAfter func(maxAge time.Duration) time.Duration
+			// due is true when the time trigger fires before the byte trigger.
+			due bool
+		}{
+			{
+				name:          "time_trigger_off",
+				escalateAfter: func(time.Duration) time.Duration { return -1 },
+			},
+			{
+				name:          "time_trigger_not_due",
+				escalateAfter: func(time.Duration) time.Duration { return DefaultStuckFenceEscalateAfter },
+			},
+			{
+				name:          "time_trigger_due",
+				escalateAfter: func(maxAge time.Duration) time.Duration { return maxAge },
+				due:           true,
+			},
+		} {
+			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
+				n := newStuckWALNode(t, 5961)
+				stuck := kind.shard(n)
+				maxAge := max(n.tbl.LeaseTTL(), 2*defaultIdleHeartbeatInterval)
+				escalateAfter := tc.escalateAfter(maxAge)
+				n.node.cfg.StuckFenceEscalateAfter = escalateAfter
+				bound, rounds := stuckNodeBound(n, kind.kind)
+				n.disks.walFS.SetCapacityLimit(4 * bound)
+
+				require.NoError(t, n.writeRound(0, false))
+				n.applyKV(0)
+				require.NoError(t, n.node.ReconcileTable(n.ctx, n.tableFor(stuck)))
+				_, _, _, err := n.mounted(stuck).mountedStore().Fence()
+				require.NoError(t, err)
+				n.heartbeat(stuck)
+				_, err = n.node.ReclaimSharedWAL()
+				require.NoError(t, err)
+				fencedAt := n.clk.MonoNow()
+
+				// the primary goes quiet for longer than the contact bound.
+				n.quiet = true
+				n.clk.Advance(maxAge + stuckNodeRoundStep)
+				_, err = n.node.ReclaimSharedWAL()
+				require.NoError(t, err)
+				require.False(t, n.mounted(stuck).replica.heardFromPrimary(stuckNodeTerm, n.clk.MonoNow(), maxAge))
+				require.False(t, n.mounted(stuck).snap.NeedsCatchup(),
+					"a follower below the byte trigger must not escalate while its primary is quiet")
+				require.Equal(t, tc.due, n.mounted(stuck).stuckFenced.Load(),
+					"only a due time trigger can fire below the byte trigger")
+
+				reclaimedBefore := n.wal().Stats().ReclaimedSegments
+				n.maxDisk = 0
+				n.churn(stuck, rounds, bound)
+				require.False(t, n.mounted(stuck).replica.heardFromPrimary(stuckNodeTerm, n.clk.MonoNow(), maxAge))
+				if !tc.due && escalateAfter > 0 {
+					require.Less(t, n.clk.MonoNow()-fencedAt, escalateAfter, "the time trigger must not be due")
+				}
+				require.LessOrEqual(t, n.maxDisk, bound,
+					"node WAL grew past the bound while %s shard %d is fenced and its primary is quiet", kind.name, stuck)
+				require.True(t, n.mounted(stuck).snap.NeedsCatchup(),
+					"the byte trigger must escalate a fenced follower with a quiet primary")
+				require.True(t, n.mounted(stuck).replica.NeedsCatchup())
+				require.True(t, n.wal().IsShardForgotten(stuck), "an escalated shard must be forgotten in wal.ckpt")
+				require.GreaterOrEqual(t, n.wal().Stats().ReclaimedSegments-reclaimedBefore, int64(rounds/2),
+					"ReclaimSharedWAL did not free the segments of the escalated shard")
+			})
+		}
 	}
 }
 

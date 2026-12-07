@@ -47,6 +47,13 @@
  * transfer and an InSync follower do not escalate.  InSyncFenceBound bounds the
  * fence of an InSync follower.
  *
+ * primary contact, with DesignA1.  contact[s] is true while the follower of s
+ * hears from its primary within the lease TTL.  the network can cut it or
+ * heal it in any write phase, so a cut can last for ever.  the time trigger
+ * escalates only with contact, so the controller can still elect the
+ * follower if the primary failed.  the byte trigger escalates without
+ * contact, so a long partition does not fill the WAL disk.
+ *
  * item #9, with ShrinkStuckInSync.  when an InSync fenced follower crosses
  * A1Trigger, it reports ShardReport.Stuck (stuck[s] = TRUE).  the controller
  * then shrinks it out of InSync via CmdShrinkInSync (ShrinkStuckInSyncFollower)
@@ -87,6 +94,10 @@
  *     NeededRecordsRetained after a restart.
  *   - SharedWALReclaim_DesignA1_InSyncFenceForever.cfg fails
  *     SegmentsBounded.
+ *   - SharedWALReclaim_BugByteTriggerNeedsLivePrimary.cfg escalates on the
+ *     byte trigger only with contact.  it fails SegmentsBounded.
+ *   - SharedWALReclaim_BugTimeTriggerIgnoresContact.cfg escalates on the time
+ *     trigger without contact.  it fails NoTimeEscalationWithoutContact.
  *   - SharedWALReclaim_DesignA1_ShrinkStuckInSync.cfg enables Item #9
  *     (ShrinkStuckInSync = TRUE) with InSyncFenceBound = 0 and MaxCrashes = 0.
  *     it passes with MaxSealed = PinTrigger + MaxTransferRounds + 1.
@@ -115,7 +126,9 @@ CONSTANTS
     A1IgnoreInSync,         \* A1 also escalates an InSync follower
     A1IgnoreTransfer,       \* A1 also escalates a shard in a planned transfer
     A1ForgetBeforeMarker,   \* A1 calls ForgetShard before the install marker is durable
-    ShrinkStuckInSync       \* Item #9: stuck InSync follower is shrunk by controller
+    ShrinkStuckInSync,      \* Item #9: stuck InSync follower is shrunk by controller
+    ByteTriggerNeedsContact,  \* A1 escalates on PinTrigger only with primary contact
+    TimeTriggerIgnoresContact \* A1 escalates on TimeTrigger also without primary contact
 
 ASSUME
     /\ IsFiniteSet(Shards) /\ Shards # {}
@@ -136,6 +149,8 @@ ASSUME
     /\ A1IgnoreTransfer \in BOOLEAN
     /\ A1ForgetBeforeMarker \in BOOLEAN
     /\ ShrinkStuckInSync \in BOOLEAN
+    /\ ByteTriggerNeedsContact \in BOOLEAN
+    /\ TimeTriggerIgnoresContact \in BOOLEAN
 
 VARIABLES
     segs,         \* sealed segments, oldest first
@@ -158,13 +173,18 @@ VARIABLES
     marker,       \* the durable install marker of the shard
     markerLater,  \* the shard forgot its WAL and the marker is not yet durable
     crashes,      \* node restarts so far
-    stuck         \* Item #9: fenced InSync follower reported ShardReport.Stuck
+    stuck,        \* Item #9: fenced InSync follower reported ShardReport.Stuck
+    contact,      \* the follower heard from its primary within the lease TTL
+    quietEscalated \* A1 escalated a shard below PinTrigger without contact
 
 vars == <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
           forgotten, resetSeg, fenceRounds, phase, maintDone, lost,
-          inSync, keepCopy, marker, markerLater, crashes, stuck>>
+          inSync, keepCopy, marker, markerLater, crashes, stuck, contact,
+          quietEscalated>>
 
 a1vars == <<inSync, keepCopy, marker, markerLater, crashes, stuck>>
+
+contactVars == <<contact, quietEscalated>>
 
 Modes == {"normal", "fenced", "needsCatchup"}
 FenceKinds == {"none", "follower", "transfer"}
@@ -207,6 +227,8 @@ TypeOK ==
     /\ markerLater \in [Shards -> BOOLEAN]
     /\ crashes \in 0..MaxCrashes
     /\ stuck \in [Shards -> BOOLEAN]
+    /\ contact \in [Shards -> BOOLEAN]
+    /\ quietEscalated \in BOOLEAN
 
 Init ==
     /\ segs = <<>>
@@ -230,6 +252,8 @@ Init ==
     /\ markerLater = [s \in Shards |-> FALSE]
     /\ crashes = 0
     /\ stuck = [s \in Shards |-> FALSE]
+    /\ contact = [s \in Shards |-> TRUE]
+    /\ quietEscalated = FALSE
 
 -----------------------------------------------------------------------------
 \* the write phase.
@@ -244,6 +268,7 @@ Write(s) ==
     /\ UNCHANGED <<segs, nextId, gen, flushed, ckpt, mode, fenceKind, forgotten,
                    resetSeg, fenceRounds, phase, maintDone, lost>>
     /\ UNCHANGED a1vars
+    /\ UNCHANGED contactVars
 
 \* a follower fence, or the fence of a primary in a planned transfer.  with
 \* DesignA1 the table can list a fenced follower as InSync.
@@ -257,6 +282,7 @@ Fence(s) ==
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, forgotten,
                    resetSeg, fenceRounds, phase, maintDone, lost>>
     /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
+    /\ UNCHANGED contactVars
 
 \* the table adds the fenced follower to InSync or removes it.  with
 \* ShrinkStuckInSync a fenced follower that was already shrunk out of InSync
@@ -271,6 +297,7 @@ SetInSync(s) ==
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
                    forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
     /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
+    /\ UNCHANGED contactVars
 
 \* Item #9: the controller observes ShardReport.Stuck on a fenced InSync
 \* follower and proposes CmdShrinkInSync so A1 local escalation can run.
@@ -289,6 +316,7 @@ ShrinkStuckInSyncFollower(s) ==
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
                    forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
     /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
+    /\ UNCHANGED contactVars
 
 \* Unfence on a promotion, UnfenceFollower, or the end of a transfer.  just like
 \* fenceRounds, stuck stays until ShardReclaim(normal) actually flushes the
@@ -300,9 +328,11 @@ Unfence(s) ==
     /\ mode' = [mode EXCEPT ![s] = "normal"]
     /\ fenceKind' = [fenceKind EXCEPT ![s] = "none"]
     /\ inSync' = [inSync EXCEPT ![s] = FALSE]
+    /\ contact' = [contact EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, forgotten,
                    resetSeg, fenceRounds, phase, maintDone, lost>>
     /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
+    /\ UNCHANGED quietEscalated
 
 \* a refused rollback, a failed recovery or WipeForInstall latches
 \* needsCatchup.  the install marker is durable first, so a restart keeps
@@ -316,9 +346,11 @@ LatchNeedsCatchup(s) ==
     /\ inSync' = [inSync EXCEPT ![s] = FALSE]
     /\ stuck' = [stuck EXCEPT ![s] = FALSE]
     /\ marker' = [marker EXCEPT ![s] = TRUE]
+    /\ contact' = [contact EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, forgotten,
                    resetSeg, phase, maintDone, lost>>
     /\ UNCHANGED <<keepCopy, markerLater, crashes>>
+    /\ UNCHANGED quietEscalated
 
 \* the snapshot is durable at snapLSN, so the shard needs only the records
 \* above snapLSN.  RecShardReset goes in the active segment and replaces the
@@ -347,6 +379,7 @@ Install(s) ==
     /\ markerLater' = [markerLater EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<segs, nextId, fenceKind, fenceRounds, phase, maintDone, lost>>
     /\ UNCHANGED <<inSync, crashes, stuck>>
+    /\ UNCHANGED contactVars
 
 \* with A1ForgetBeforeMarker the install marker becomes durable after
 \* ForgetShard.
@@ -357,6 +390,7 @@ WriteMarkerLate(s) ==
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
                    forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
     /\ UNCHANGED <<inSync, keepCopy, crashes, stuck>>
+    /\ UNCHANGED contactVars
 
 \* the node restarts.  the WAL files, the flushed state and the install markers
 \* stay.  a shard with a marker starts in needsCatchup.  every other shard
@@ -373,8 +407,34 @@ Crash ==
     /\ inSync' = [s \in Shards |-> FALSE]
     /\ stuck' = [s \in Shards |-> FALSE]
     /\ markerLater' = [s \in Shards |-> FALSE]
+    /\ contact' = [s \in Shards |-> TRUE]
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, resetSeg,
                    phase, maintDone, lost, keepCopy, marker>>
+    /\ UNCHANGED quietEscalated
+
+\* the network cuts the follower of s off from its primary.  the model tracks
+\* contact only for a fenced follower.  a shard that leaves the fence gets
+\* contact back, and the network can cut it again in the same write phase.
+LoseContact(s) ==
+    /\ DesignA1
+    /\ phase = "write"
+    /\ mode[s] = "fenced"
+    /\ fenceKind[s] = "follower"
+    /\ contact[s]
+    /\ contact' = [contact EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
+                   forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
+    /\ UNCHANGED <<a1vars, quietEscalated>>
+
+\* the partition heals and the follower of s hears from its primary again.
+RegainContact(s) ==
+    /\ DesignA1
+    /\ phase = "write"
+    /\ ~contact[s]
+    /\ contact' = [contact EXCEPT ![s] = TRUE]
+    /\ UNCHANGED <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
+                   forgotten, resetSeg, fenceRounds, phase, maintDone, lost>>
+    /\ UNCHANGED <<a1vars, quietEscalated>>
 
 \* a fence can last this many reclaim passes in a row.  0 means no bound.
 FenceBound(s) ==
@@ -408,9 +468,19 @@ A1Eligible(s) ==
     \/ fenceKind[s] = "follower" /\ (~inSync[s] \/ A1IgnoreInSync)
     \/ fenceKind[s] = "transfer" /\ A1IgnoreTransfer
 
-A1Trigger(s, rounds) ==
-    \/ PinTrigger > 0 /\ Pinned(s) >= PinTrigger
-    \/ TimeTrigger > 0 /\ rounds >= TimeTrigger
+BytesDue(s) == PinTrigger > 0 /\ Pinned(s) >= PinTrigger
+
+TimeDue(rounds) == TimeTrigger > 0 /\ rounds >= TimeTrigger
+
+A1Trigger(s, rounds) == BytesDue(s) \/ TimeDue(rounds)
+
+\* A1 escalates on the byte trigger with or without contact, and on the time
+\* trigger only with contact.  a follower that escalates on the time trigger
+\* without contact needs catchup, so the controller cannot elect it when the
+\* primary failed.
+A1Escalate(s, rounds) ==
+    \/ BytesDue(s) /\ (contact[s] \/ ~ByteTriggerNeedsContact)
+    \/ TimeDue(rounds) /\ (contact[s] \/ TimeTriggerIgnoresContact)
 
 \* the round ends.  a non-empty active segment is sealed.  a fence that
 \* reached its bound must end first.
@@ -434,6 +504,7 @@ Tick ==
     /\ UNCHANGED <<lsn, gen, flushed, ckpt, mode, fenceKind, forgotten,
                    resetSeg, fenceRounds, lost>>
     /\ UNCHANGED a1vars
+    /\ UNCHANGED contactVars
 
 -----------------------------------------------------------------------------
 \* the maint phase.
@@ -443,7 +514,7 @@ Tick ==
 FencedReclaim(s) ==
     LET rounds == fenceRounds[s] + 1
         candidate == EscalateAfter > 0 /\ fenceKind[s] = "follower" /\ rounds >= EscalateAfter
-        a1 == DesignA1 /\ A1Eligible(s) /\ A1Trigger(s, rounds)
+        a1 == DesignA1 /\ A1Eligible(s) /\ A1Escalate(s, rounds)
         reportStuck == DesignA1 /\ ShrinkStuckInSync /\ fenceKind[s] = "follower" /\ inSync[s] /\ A1Trigger(s, rounds)
     IN
     IF candidate \/ a1
@@ -454,6 +525,8 @@ FencedReclaim(s) ==
            /\ inSync' = [inSync EXCEPT ![s] = FALSE]
            /\ stuck' = [stuck EXCEPT ![s] = FALSE]
            /\ keepCopy' = [keepCopy EXCEPT ![s] = Counted(s)]
+           /\ quietEscalated' = (quietEscalated \/ (a1 /\ ~contact[s] /\ ~BytesDue(s)))
+           /\ contact' = [contact EXCEPT ![s] = TRUE]
            /\ IF a1 /\ A1ForgetBeforeMarker
                 THEN /\ markerLater' = [markerLater EXCEPT ![s] = TRUE]
                      /\ UNCHANGED marker
@@ -467,6 +540,7 @@ FencedReclaim(s) ==
                          THEN [stuck EXCEPT ![s] = TRUE]
                          ELSE stuck
            /\ UNCHANGED <<mode, fenceKind, inSync, keepCopy, marker, markerLater>>
+           /\ UNCHANGED contactVars
 
 \* the reclaim pass of one shard.  a normal shard flushes and moves its
 \* checkpoint.  a fenced shard keeps its checkpoint, because a fenced shard
@@ -483,6 +557,7 @@ ShardReclaim(s) ==
               /\ fenceRounds' = [fenceRounds EXCEPT ![s] = 0]
               /\ stuck' = [stuck EXCEPT ![s] = FALSE]
               /\ UNCHANGED <<mode, fenceKind, inSync, keepCopy, marker, markerLater>>
+              /\ UNCHANGED contactVars
          [] mode[s] = "fenced" ->
               /\ FencedReclaim(s)
               /\ UNCHANGED <<flushed, ckpt>>
@@ -492,6 +567,7 @@ ShardReclaim(s) ==
                                 ELSE [forgotten EXCEPT ![s] = TRUE]
               /\ UNCHANGED <<flushed, ckpt, fenceRounds, mode, fenceKind>>
               /\ UNCHANGED <<inSync, keepCopy, marker, markerLater, stuck>>
+              /\ UNCHANGED contactVars
     /\ UNCHANGED <<segs, active, nextId, lsn, gen, resetSeg, phase, lost, crashes>>
 
 SegFree(seg) == \A s \in Shards : SpanFree(seg, s)
@@ -521,6 +597,7 @@ CoordReclaim ==
     /\ UNCHANGED <<active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
                    forgotten, resetSeg, fenceRounds, maintDone>>
     /\ UNCHANGED a1vars
+    /\ UNCHANGED contactVars
 
 -----------------------------------------------------------------------------
 
@@ -535,6 +612,8 @@ Next ==
          \/ SetInSync(s)
          \/ ShrinkStuckInSyncFollower(s)
          \/ WriteMarkerLate(s)
+         \/ LoseContact(s)
+         \/ RegainContact(s)
     \/ Tick
     \/ Crash
     \/ CoordReclaim
@@ -551,6 +630,11 @@ SegmentsBounded == Len(segs) <= MaxSealed
 \* reclaim never removes a record that a shard needs to recover.  without
 \* this a restart loses acknowledged writes of that shard.
 NoNeededRecordReclaimed == ~lost
+
+\* A1 never escalates a follower on the time trigger while it has no contact
+\* with its primary and keeps fewer than PinTrigger segments.  without this
+\* the controller cannot elect that follower when the primary failed.
+NoTimeEscalationWithoutContact == ~quietEscalated
 
 \* every needed record is still in the WAL.
 NeededRecordsRetained ==
