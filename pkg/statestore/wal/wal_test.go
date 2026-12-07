@@ -6665,3 +6665,177 @@ func TestWALConcurrentLargeAndSmallAppendStaged(t *testing.T) {
 	checkShard(1, largePayloads)
 	checkShard(2, smallPayloads)
 }
+
+func TestShardMinRetainedLSN(t *testing.T) {
+	for _, perShard := range []bool{false, true} {
+		name := "global"
+		if perShard {
+			name = "per_shard"
+		}
+		t.Run(name, func(t *testing.T) {
+			fs := sim.NewSimFS(sim.NewRand(9101))
+			clk := sim.NewSimClock(time.Unix(1_760_000_000, 0))
+			openWAL := func() *wal.WAL {
+				w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(perShard))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				return w
+			}
+
+			w := openWAL()
+
+			// Empty WAL returns 0.
+			if got := w.ShardMinRetainedLSN(1); got != 0 {
+				t.Fatalf("empty WAL ShardMinRetainedLSN(1) = %d, want 0", got)
+			}
+
+			// Active segment only.
+			s1LSN1, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("s1-1")})
+			if err != nil {
+				t.Fatalf("append s1-1: %v", err)
+			}
+			s2LSN1, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 2, Term: 1, Payload: []byte("s2-1")})
+			if err != nil {
+				t.Fatalf("append s2-1: %v", err)
+			}
+			s1LSN2, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("s1-2")})
+			if err != nil {
+				t.Fatalf("append s1-2: %v", err)
+			}
+
+			if got := w.ShardMinRetainedLSN(1); got != s1LSN1 {
+				t.Fatalf("active-only ShardMinRetainedLSN(1) = %d, want %d", got, s1LSN1)
+			}
+			if got := w.ShardMinRetainedLSN(2); got != s2LSN1 {
+				t.Fatalf("active-only ShardMinRetainedLSN(2) = %d, want %d", got, s2LSN1)
+			}
+			if got := w.ShardMinRetainedLSN(99); got != 0 {
+				t.Fatalf("active-only ShardMinRetainedLSN(99) = %d, want 0", got)
+			}
+
+			// Seal first segment and append only shard 1 to the new active segment.
+			if err := w.SealActiveSegment(); err != nil {
+				t.Fatalf("SealActiveSegment: %v", err)
+			}
+			s1LSN3, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("s1-3")})
+			if err != nil {
+				t.Fatalf("append s1-3: %v", err)
+			}
+
+			// Sealed + active segments: still reports oldest retained LSN.
+			if got := w.ShardMinRetainedLSN(1); got != s1LSN1 {
+				t.Fatalf("sealed+active ShardMinRetainedLSN(1) = %d, want %d", got, s1LSN1)
+			}
+			if got := w.ShardMinRetainedLSN(2); got != s2LSN1 {
+				t.Fatalf("sealed+active ShardMinRetainedLSN(2) = %d, want %d", got, s2LSN1)
+			}
+
+			// Persists identically across Close + Open.
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			// Closed WAL returns 0.
+			if got := w.ShardMinRetainedLSN(1); got != 0 {
+				t.Fatalf("closed WAL ShardMinRetainedLSN(1) = %d, want 0", got)
+			}
+
+			w = openWAL()
+			if got := w.ShardMinRetainedLSN(1); got != s1LSN1 {
+				t.Fatalf("reopened ShardMinRetainedLSN(1) = %d, want %d", got, s1LSN1)
+			}
+			if got := w.ShardMinRetainedLSN(2); got != s2LSN1 {
+				t.Fatalf("reopened ShardMinRetainedLSN(2) = %d, want %d", got, s2LSN1)
+			}
+
+			// Reclaim first sealed segment (contains s1LSN1..s1LSN2 and s2LSN1).
+			reclaimed, err := w.Reclaim(func(sid uint32) uint64 {
+				switch sid {
+				case 1:
+					return s1LSN2 + 1
+				case 2:
+					return s2LSN1 + 1
+				default:
+					return 0
+				}
+			}, 0)
+			if err != nil || reclaimed != 1 {
+				t.Fatalf("Reclaim first segment = (%d, %v), want (1, nil)", reclaimed, err)
+			}
+			if got := w.ShardMinRetainedLSN(1); got != s1LSN3 {
+				t.Fatalf("post-reclaim ShardMinRetainedLSN(1) = %d, want %d", got, s1LSN3)
+			}
+			if got := w.ShardMinRetainedLSN(2); got != 0 {
+				t.Fatalf("post-reclaim ShardMinRetainedLSN(2) = %d, want 0", got)
+			}
+
+			// Seal and reclaim remaining segment for shard 1.
+			if err := w.SealActiveSegment(); err != nil {
+				t.Fatalf("SealActiveSegment 2: %v", err)
+			}
+			reclaimed, err = w.Reclaim(func(uint32) uint64 { return s1LSN3 + 1 }, 0)
+			if err != nil || reclaimed != 1 {
+				t.Fatalf("Reclaim second segment = (%d, %v), want (1, nil)", reclaimed, err)
+			}
+			if got := w.ShardMinRetainedLSN(1); got != 0 {
+				t.Fatalf("all-reclaimed ShardMinRetainedLSN(1) = %d, want 0", got)
+			}
+
+			if perShard {
+				// ShardReset to LSN 0 followed by record at LSN 1 in the same
+				// segment must never return 0 once a positive-LSN record exists.
+				if err := w.AppendShardReset(1, 0, 0, 0); err != nil {
+					t.Fatalf("AppendShardReset(0): %v", err)
+				}
+				if got := w.ShardMinRetainedLSN(1); got != 0 {
+					t.Fatalf("after reset(0) only, ShardMinRetainedLSN(1) = %d, want 0", got)
+				}
+				lsnAfterReset, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 1, Payload: []byte("after-reset-0")})
+				if err != nil {
+					t.Fatalf("append after reset(0): %v", err)
+				}
+				if got := w.ShardMinRetainedLSN(1); got == 0 || got > lsnAfterReset {
+					t.Fatalf("after reset(0)+append(%d), ShardMinRetainedLSN(1) = %d, want in [1, %d]", lsnAfterReset, got, lsnAfterReset)
+				}
+
+				// Seal, reopen, and verify same conservative bound after reset(0).
+				if err := w.SealActiveSegment(); err != nil {
+					t.Fatalf("SealActiveSegment after reset(0): %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close after reset(0): %v", err)
+				}
+				w = openWAL()
+				if got := w.ShardMinRetainedLSN(1); got == 0 || got > lsnAfterReset {
+					t.Fatalf("reopened after reset(0)+append(%d), ShardMinRetainedLSN(1) = %d, want in [1, %d]", lsnAfterReset, got, lsnAfterReset)
+				}
+
+				// Reset to a higher LSN in a new segment skips pre-reset segments.
+				if err := w.AppendShardReset(1, 2, 500, 0x1234); err != nil {
+					t.Fatalf("AppendShardReset(500): %v", err)
+				}
+				lsn501, err := w.Append(wal.Record{Type: wal.RecSaveStep, ShardID: 1, Term: 2, Payload: []byte("after-reset-500")})
+				if err != nil {
+					t.Fatalf("append after reset(500): %v", err)
+				}
+				minAfterReset := w.ShardMinRetainedLSN(1)
+				if minAfterReset < 500 || minAfterReset > lsn501 {
+					t.Fatalf("after reset(500)+append(%d), ShardMinRetainedLSN(1) = %d, want in [500, %d]", lsn501, minAfterReset, lsn501)
+				}
+				// Verify conservative invariant against ReplayShard.
+				if err := w.ReplayShard(1, 0, func(r wal.Record) error {
+					if r.LSN < minAfterReset {
+						t.Fatalf("ReplayShard delivered LSN %d < ShardMinRetainedLSN %d", r.LSN, minAfterReset)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("ReplayShard: %v", err)
+				}
+			}
+
+			if err := w.Close(); err != nil {
+				t.Fatalf("final Close: %v", err)
+			}
+		})
+	}
+}

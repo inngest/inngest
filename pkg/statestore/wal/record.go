@@ -123,6 +123,36 @@ func DecodeTermBarrier(b []byte) (TermBarrierPayload, error) {
 	}, nil
 }
 
+// LegacyNextPrefixHash computes the v1 per-shard prefix hash chain used by
+// legacy batch frames written before the v2 payload-hash prefix chain:
+// xxhash64(prevHash || term || lsn || type || payload).
+func LegacyNextPrefixHash(prevHash, term, lsn uint64, recType RecordType, payload []byte) uint64 {
+	const (
+		hdrSize         = 25
+		maxStackPayload = 4096
+	)
+	if len(payload) <= maxStackPayload {
+		var buf [hdrSize + maxStackPayload]byte
+		binary.LittleEndian.PutUint64(buf[0:8], prevHash)
+		binary.LittleEndian.PutUint64(buf[8:16], term)
+		binary.LittleEndian.PutUint64(buf[16:24], lsn)
+		buf[24] = byte(recType)
+		copy(buf[hdrSize:], payload)
+		return xxhash.Sum64(buf[:hdrSize+len(payload)])
+	}
+
+	var hdr [hdrSize]byte
+	binary.LittleEndian.PutUint64(hdr[0:8], prevHash)
+	binary.LittleEndian.PutUint64(hdr[8:16], term)
+	binary.LittleEndian.PutUint64(hdr[16:24], lsn)
+	hdr[24] = byte(recType)
+
+	d := xxhash.New()
+	_, _ = d.Write(hdr[:])
+	_, _ = d.Write(payload)
+	return d.Sum64()
+}
+
 func nextPrefixHashWithPayloadHash(prevHash, term, lsn uint64, recType RecordType, payloadHash uint64) uint64 {
 	var buf [33]byte
 	binary.LittleEndian.PutUint64(buf[0:8], prevHash)
@@ -133,7 +163,7 @@ func nextPrefixHashWithPayloadHash(prevHash, term, lsn uint64, recType RecordTyp
 	return xxhash.Sum64(buf[:])
 }
 
-// NextPrefixHash computes the deterministic per-shard prefix hash chain:
+// NextPrefixHash computes the deterministic v2 per-shard prefix hash chain:
 // xxhash64(prevHash || term || lsn || type || xxhash64(payload)).
 func NextPrefixHash(prevHash, term, lsn uint64, recType RecordType, payload []byte) uint64 {
 	return nextPrefixHashWithPayloadHash(prevHash, term, lsn, recType, xxhash.Sum64(payload))
@@ -174,7 +204,7 @@ func appendEncodedRecord(dst []byte, rec *Record) []byte {
 	return dst
 }
 
-func decodeRecordAt(raw []byte, off int) (Record, int, error) {
+func decodeRecordAt(raw []byte, off int, zeroCopy bool) (Record, int, error) {
 	if off < 0 || len(raw)-off < recordHeaderSize {
 		return Record{}, 0, errors.New("truncated record header")
 	}
@@ -193,8 +223,14 @@ func decodeRecordAt(raw []byte, off int) (Record, int, error) {
 	}
 	var payload []byte
 	if payloadLen > 0 {
-		payload = make([]byte, payloadLen)
-		copy(payload, raw[bodyOff:bodyOff+payloadLen])
+		if zeroCopy {
+			// Full 3-index slice caps capacity to payloadLen so callers cannot
+			// accidentally overwrite adjacent records via append.
+			payload = raw[bodyOff : bodyOff+payloadLen : bodyOff+payloadLen]
+		} else {
+			payload = make([]byte, payloadLen)
+			copy(payload, raw[bodyOff:bodyOff+payloadLen])
+		}
 	}
 	rec := Record{
 		Type:       recType,

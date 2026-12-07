@@ -32,7 +32,6 @@ func newTestEngineServiceFactory(arenaBytes int, poison bool) statestoretest.Ser
 			engine.WithMaxRuns(4096),
 			engine.WithPoisonOnFree(poison),
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("engine.New: %v", err)
@@ -47,7 +46,10 @@ func newTestEngineServiceFactory(arenaBytes int, poison bool) statestoretest.Ser
 }
 
 func TestEngineConformance(t *testing.T) {
-	statestoretest.RunConformance(t, newTestEngineServiceFactory(32<<20, true))
+	statestoretest.RunConformance(t, newTestEngineServiceFactory(32<<20, true),
+		statestoretest.WithNoopFinalizationClaim(),
+		statestoretest.WithRunOnlyEngine(),
+	)
 }
 
 func TestEngineDifferentialFuzzStrict(t *testing.T) {
@@ -56,18 +58,22 @@ func TestEngineDifferentialFuzzStrict(t *testing.T) {
 		seed := seed
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
 			h1 := statestoretest.RunDifferentialFuzz(t, statestoretest.FuzzConfig{
-				Seed:            seed,
-				Ops:             1000,
-				MaxRuns:         24,
-				RedisCompatMode: false,
+				Seed:                  seed,
+				Ops:                   1000,
+				MaxRuns:               24,
+				RedisCompatMode:       false,
+				NoopFinalizationClaim: true,
+				RunOnlyEngine:         true,
 			}, newTestEngineServiceFactory(32<<20, true))
 			if seed == 42 {
 				// Prove bit-for-bit identical determinism on replay.
 				h2 := statestoretest.RunDifferentialFuzz(t, statestoretest.FuzzConfig{
-					Seed:            seed,
-					Ops:             1000,
-					MaxRuns:         24,
-					RedisCompatMode: false,
+					Seed:                  seed,
+					Ops:                   1000,
+					MaxRuns:               24,
+					RedisCompatMode:       false,
+					NoopFinalizationClaim: true,
+					RunOnlyEngine:         true,
 				}, newTestEngineServiceFactory(32<<20, true))
 				if h1 != h2 {
 					t.Fatalf("non-deterministic fuzz transcript: %s vs %s", h1, h2)
@@ -236,7 +242,6 @@ func TestTieredConformanceWithWALAndCold(t *testing.T) {
 			engine.WithMaxRuns(4096),
 			engine.WithPoisonOnFree(true),
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 			engine.WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		)
@@ -250,36 +255,10 @@ func TestTieredConformanceWithWALAndCold(t *testing.T) {
 		})
 		return statestore.NewEngineService(eng, statestore.WithPauseDeleter(pd))
 	}
-	statestoretest.RunConformance(t, factory)
-
-	t.Run("WithAuxSpillStore", func(t *testing.T) {
-		auxFactory := func(t *testing.T, clock *sim.SimClock, rng *sim.Rand, pd statestoretest.PauseDeleteRecorder) statev2.RunService {
-			t.Helper()
-			walFS, coldFS := newTieredSimFS(rng)
-			auxFS := sim.NewSimFS(rng.Derive("aux"))
-			eng, err := engine.New(
-				engine.WithClock(clock),
-				engine.WithArenaBytes(32<<20),
-				engine.WithMaxRuns(4096),
-				engine.WithPoisonOnFree(true),
-				engine.WithKeyTTL(24*time.Hour),
-				engine.WithClaimTTL(24*time.Hour),
-				engine.WithWALStore(walFS, wal.WithSegmentBytes(256<<10)),
-				engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-				engine.WithAuxSpillStore(auxFS),
-			)
-			if err != nil {
-				t.Fatalf("engine.New: %v", err)
-			}
-			t.Cleanup(func() {
-				if err := eng.Close(); err != nil {
-					t.Errorf("engine.Close: %v", err)
-				}
-			})
-			return statestore.NewEngineService(eng, statestore.WithPauseDeleter(pd))
-		}
-		statestoretest.RunConformance(t, auxFactory)
-	})
+	statestoretest.RunConformance(t, factory,
+		statestoretest.WithNoopFinalizationClaim(),
+		statestoretest.WithRunOnlyEngine(),
+	)
 
 	t.Run("QuiescenceConservationAfterColdLifecycle", func(t *testing.T) {
 		ctx := context.Background()
@@ -291,7 +270,6 @@ func TestTieredConformanceWithWALAndCold(t *testing.T) {
 			engine.WithArenaBytes(32<<20),
 			engine.WithPoisonOnFree(true),
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 			engine.WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
 		)
@@ -398,7 +376,6 @@ func TestTieredWALCrashRecoveryFuzz(t *testing.T) {
 					engine.WithMaxRuns(2048),
 					engine.WithPoisonOnFree(true),
 					engine.WithKeyTTL(24*time.Hour),
-					engine.WithClaimTTL(24*time.Hour),
 					engine.WithFlushAge(20*time.Second),
 					engine.WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 					engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
@@ -526,15 +503,7 @@ func TestTieredWALCrashRecoveryFuzz(t *testing.T) {
 					t.Fatalf("seed=%d op=%d [%s] LoadInboxWaits(%s): oracle=(%+v,%v) engine=(%+v,%v)",
 						seed, step, label, id.RunID, oIW, oErr, eIW, eErr)
 				}
-
-				if idemKey != "" {
-					oI, oErr := oracle.LookupIdempotency(ctx, id, idemKey)
-					eI, eErr := svc.LookupIdempotency(ctx, id, idemKey)
-					if !sameErr(oErr, eErr) || !reflect.DeepEqual(oI, eI) {
-						t.Fatalf("seed=%d op=%d [%s] LookupIdempotency(%s,%q): oracle=(%+v,%v) engine=(%+v,%v)",
-							seed, step, label, id.RunID, idemKey, oI, oErr, eI, eErr)
-					}
-				}
+				_ = idemKey
 			}
 
 			crashAndRecover := func(op int, mode sim.PowerLossMode) {
@@ -845,7 +814,7 @@ func TestTieredWALCrashRecoveryFuzz(t *testing.T) {
 					}
 
 				case roll < 91:
-					// ClaimFinalization / Release
+					// ClaimFinalization / Release (no-op at-least-once on statestore.Service)
 					if len(claims) > 0 && rng.Chance(0.45) {
 						idx := rng.IntN(len(claims))
 						c := claims[idx]
@@ -857,9 +826,9 @@ func TestTieredWALCrashRecoveryFuzz(t *testing.T) {
 						md := statev2.Metadata{ID: r.id, Config: statev2.Config{Idempotency: r.idemKey}}
 						oC, _, oErr := statev2.TryClaimFinalization(ctx, oracle, md)
 						eC, _, eErr := statev2.TryClaimFinalization(ctx, svc, md)
-						if !sameErr(oErr, eErr) || oC.Claimed() != eC.Claimed() {
-							t.Fatalf("seed=%d op=%d ClaimFinalization: oracle=(%v,%v) engine=(%v,%v)",
-								seed, op, oC.Claimed(), oErr, eC.Claimed(), eErr)
+						if eErr != nil || !eC.Claimed() {
+							t.Fatalf("seed=%d op=%d ClaimFinalization no-op engine=(%v,%v), want (true,nil)",
+								seed, op, eC.Claimed(), eErr)
 						}
 						if oErr == nil && oC.Claimed() {
 							claims = append(claims, activeClaim{o: oC, e: eC})

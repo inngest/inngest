@@ -230,10 +230,6 @@ func TestCatchupThreePhaseConcurrentWritesAndParity(t *testing.T) {
 	if err != nil || !bytes.Equal(steps0["s2-concurrent"], []byte(`"updated-during-catchup"`)) {
 		t.Fatalf("concurrent update to cold run missing: %+v err=%v", steps0, err)
 	}
-	// Aux finalization claim on initialIDs[0] must be preserved on caught-up follower.
-	if c, err := extClaim(ctx, freshFollower.eng, statev2.Metadata{ID: initialIDs[0]}); err != nil || c.Claimed() {
-		t.Fatalf("aux finalization claim not preserved after catchup: claimed=%v err=%v", c.Claimed(), err)
-	}
 
 	for i, id := range concurrentIDs {
 		exists, err := freshFollower.eng.RecordExists(ctx, id.RunID)
@@ -601,11 +597,11 @@ func TestCatchupFastWALDeltaRejoinSkipsColdTransfer(t *testing.T) {
 		deltaIDs = append(deltaIDs, id)
 	}
 
-	// Heal partition and count any MsgCatchupBlockChunkReq / MsgCatchupAuxChunkReq RPCs.
+	// Heal partition and count any MsgCatchupBlockChunkReq RPCs.
 	mt.Heal(n1.addr, n2.addr)
 	var chunkRPCs atomic.Int32
 	mt.SetDropHook(func(_, _ string, msgID uint8, _ []byte, _ bool) error {
-		if msgID == cluster.MsgCatchupBlockChunkReq || msgID == cluster.MsgCatchupAuxChunkReq {
+		if msgID == cluster.MsgCatchupBlockChunkReq {
 			chunkRPCs.Add(1)
 		}
 		return nil

@@ -11,15 +11,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// hugePageMinBytes is the minimum anonymous mmap size for requesting
+// transparent hugepages (MADV_HUGEPAGE). Small/growing RunIndex sprigs stay on
+// 4 KiB pages to avoid premature 2 MiB faults, while multi-GB slab arenas keep
+// hugepages.
+const hugePageMinBytes = 16 << 20
+
 // mmapAnon allocates an anonymous private read/write memory mapping of size
-// bytes and best-effort hints transparent hugepages (MADV_HUGEPAGE) on Linux.
+// bytes and best-effort hints transparent hugepages (MADV_HUGEPAGE) on Linux
+// for mappings >= hugePageMinBytes.
 func mmapAnon(size int) ([]byte, error) {
 	b, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
 	if err != nil {
 		return nil, err
 	}
-	// Best-effort 2 MB hugepage hint to cut dTLB misses on multi-GB arenas.
-	_ = unix.Madvise(b, unix.MADV_HUGEPAGE)
+	// Best-effort 2 MB hugepage hint to cut dTLB misses on large (>= 16 MiB) arenas.
+	if size >= hugePageMinBytes {
+		_ = unix.Madvise(b, unix.MADV_HUGEPAGE)
+	}
 	return b, nil
 }
 

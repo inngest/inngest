@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
@@ -1312,7 +1313,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 	// createRun writes one run through the client.  after a failover the
 	// client can still route to the old primary, so a write that reaches no
 	// replica is sent again once the client refreshes its table.
-	createRun := func(t *testing.T, gc *gateCluster, idem string) {
+	createRun := func(t *testing.T, gc *gateCluster, _ string) {
 		t.Helper()
 		id := gateRunID(uint64(gc.clk.NowMS()), runSeq.Add(1))
 		var lastErr error
@@ -1321,7 +1322,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 			go func() {
 				opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
-				_, err := extCreate(opCtx, gc.client, gateCreateState(id, idem, 64))
+				_, err := extCreate(opCtx, gc.client, gateCreateState(id, "", 64))
 				errCh <- err
 			}()
 			conformWait(t, gc, 20*time.Second, "client write", func() bool {
@@ -1603,5 +1604,148 @@ func TestEverystateTraceConformance(t *testing.T) {
 		settle(t, gc, rec, sid, "all 3 nodes have the primary commit point")
 
 		checkTrace(t, rec, "primary_crash", 10)
+	})
+
+	t.Run("Term1_Term2_Term3_ReadABA", func(t *testing.T) {
+		gc, rec, sid, p0, followers := bootRF3(t, 1_766_500_000_000)
+		p1 := followers[0]
+		eng0 := gc.nodes[p0].Engine(sid)
+		require.NotNil(t, eng0)
+
+		// 1. Seed a committed run in Term 1 across all 3 nodes.
+		runID := gateRunID(uint64(gc.clk.NowMS()), runSeq.Add(1))
+		runClientOp(t, gc, func() error {
+			_, err := extCreate(ctx, gc.client, gateCreateState(runID, "", 64))
+			return err
+		})
+		flushPrimary(t, gc, sid, p0)
+		gc.sendAllReports(ctx)
+		settle(t, gc, rec, sid, "term 1 seed run is committed on all nodes")
+
+		// 2. Pause a Term-1 MsgLoadExecutionState read inside ReadCommitWaiter
+		// by briefly partitioning p0 from followers while staging a step write.
+		origWaiter := gc.nodes[p0].Replica(sid).Replicator().WaitCommitted
+		entered := make(chan struct{})
+		committed := make(chan struct{})
+		resume := make(chan struct{})
+		var enterOnce, commitOnce, resumeOnce sync.Once
+		unblockRead := func() { resumeOnce.Do(func() { close(resume) }) }
+		defer unblockRead()
+
+		eng0.SetReadCommitWaiter(func(wctx context.Context, lsn uint64) error {
+			enterOnce.Do(func() { close(entered) })
+			err := origWaiter(wctx, lsn)
+			if err == nil {
+				commitOnce.Do(func() { close(committed) })
+				<-resume
+			}
+			return err
+		})
+
+		isolateNode(gc, rec, p0)
+		stageErrCh := make(chan error, 1)
+		go func() {
+			_, err := eng0.AppendItem(ctx, statestore.AppendItemReq{
+				ID:     runID.RunID,
+				ItemID: "aba-s1",
+				Data:   []byte(`"term1-aba-secret"`),
+			})
+			stageErrCh <- err
+		}()
+		waitUntil(t, 5*time.Second, "term 1 step write stages on p0", func() bool {
+			_, _, staged, _ := eng0.WALState()
+			return staged > eng0.CommittedLSN()
+		})
+
+		tbl1 := gc.coord.Table()
+		sr1, _ := tbl1.Shard(sid)
+		type readRes struct {
+			body []byte
+			err  error
+		}
+		readCh := make(chan readRes, 1)
+		go func() {
+			_, b, err := gc.nodes[p0].HandleRPC(ctx, cluster.MsgLoadExecutionState, cluster.EncodeLoadSectionsReq(cluster.LoadSectionsReq{
+				Header: cluster.ClientHeader{
+					ShardID:      sid,
+					Epoch:        sr1.Epoch,
+					TableVersion: tbl1.Version,
+				},
+				ID:   runID.RunID,
+				Mask: statestore.SectionItems,
+			}))
+			readCh <- readRes{body: b, err: err}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Term-1 read did not enter ReadCommitWaiter")
+		}
+
+		// 3. Reconnect p0 so the Term-1 write commits and the read parks at <-resume.
+		reconnectNode(gc, rec, p0)
+		conformWait(t, gc, 15*time.Second, "term 1 step write commits and read parks", func() bool {
+			gc.advanceClock(5 * time.Millisecond)
+			gc.sendAllReports(ctx)
+			select {
+			case <-committed:
+				return true
+			default:
+				return false
+			}
+		})
+		require.NoError(t, <-stageErrCh)
+		flushPrimary(t, gc, sid, p0)
+		settle(t, gc, rec, sid, "term 1 step write is committed on all nodes")
+
+		// 4. Transfer primary p0 -> p1 (Term 2) and commit a Term-2 write on p1.
+		runClientOp(t, gc, func() error {
+			return gc.client.TransferPrimary(ctx, sid, p1)
+		})
+		conformWait(t, gc, 20*time.Second, "p1 opens in term 2", func() bool {
+			gc.advanceClock(25 * time.Millisecond)
+			gc.sendAllReports(ctx)
+			sr, _ := gc.coord.Table().Shard(sid)
+			return sr.Primary == p1 && sr.Term == 2 && sr.MinCommittedTerm == 2 && gc.nodes[p1].Replica(sid).IsOpen()
+		})
+		flushPrimary(t, gc, sid, p1)
+		settle(t, gc, rec, sid, "term 2 barrier is committed on all nodes")
+
+		createRun(t, gc, "conf-aba-w2")
+		flushPrimary(t, gc, sid, p1)
+		settle(t, gc, rec, sid, "term 2 write is committed on all nodes")
+
+		// 5. Transfer primary p1 -> p0 (Term 3) so p0 regains primaryship with
+		// a fresh valid Term-3 lease and !IsFenced().
+		runClientOp(t, gc, func() error {
+			return gc.client.TransferPrimary(ctx, sid, p0)
+		})
+		conformWait(t, gc, 20*time.Second, "p0 reopens in term 3", func() bool {
+			gc.advanceClock(25 * time.Millisecond)
+			gc.sendAllReports(ctx)
+			sr, _ := gc.coord.Table().Shard(sid)
+			return sr.Primary == p0 && sr.Term == 3 && sr.MinCommittedTerm == 3 && gc.nodes[p0].Replica(sid).IsOpen()
+		})
+		flushPrimary(t, gc, sid, p0)
+		settle(t, gc, rec, sid, "term 3 barrier is committed on all nodes")
+		require.NoError(t, gc.nodes[p0].Replica(sid).CheckPrimaryRead())
+		require.False(t, eng0.IsFenced())
+
+		// 6. Unblock the paused Term-1 read: must reject with NotPrimaryError
+		// carrying Term=3 and zero stale payload.
+		unblockRead()
+		res := <-readCh
+		require.NoError(t, res.err)
+		sec, wireErr := cluster.DecodeLoadSectionsResp(res.body)
+		require.ErrorIs(t, wireErr, cluster.ErrNotPrimary)
+		var npe *cluster.NotPrimaryError
+		require.ErrorAs(t, wireErr, &npe)
+		require.Equal(t, uint64(3), npe.Term)
+		require.Contains(t, npe.Reason, "read term changed from 1 to 3")
+		require.Equal(t, statestore.RecordSections{}, sec)
+
+		// 7. Verify the entire Term 1 -> Term 2 -> Term 3 trace conforms to
+		// spec/StateStoreProtocol.tla via everystate conform.
+		checkTrace(t, rec, "read_term_aba", 12)
 	})
 }

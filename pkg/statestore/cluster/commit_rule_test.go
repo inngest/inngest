@@ -44,16 +44,13 @@ func newCommitTestNode(
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxOverflowBytes(32<<20),
 		engine.WithMaxRuns(1024),
-		engine.WithAuxMaxEntries(2048),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithAuxSpillStore(auxFS),
 		engine.WithSharedWAL(walCoord),
 		engine.WithReclaimHookWithLSN(reclaimer.Hook),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	addr := nodeID + ":9000"
@@ -139,7 +136,6 @@ func newCommitTestFollower(t *testing.T, clk *sim.SimClock, seed uint64) (*clust
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = eng.Close() })

@@ -2,6 +2,7 @@ package wal
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"sync"
 	"time"
@@ -237,11 +238,13 @@ func (c *NodeWALCoordinator) RegisterShard(shardID uint32) {
 	c.mu.Unlock()
 
 	if w != nil && (wasForgotten || w.IsShardForgotten(shardID)) {
-		_ = w.unforgetShardGuarded(shardID, func() bool {
+		if err := w.unforgetShardGuarded(shardID, func() bool {
 			c.mu.RLock()
 			defer c.mu.RUnlock()
 			return c.resetGen[shardID] == gen
-		})
+		}); err != nil {
+			slog.Warn("wal: failed to unforget shard", "shard_id", shardID, "err", err)
+		}
 	}
 }
 
@@ -276,11 +279,13 @@ func (c *NodeWALCoordinator) ForgetShard(shardID uint32) {
 	c.mu.Unlock()
 
 	if w != nil {
-		_ = w.forgetShardGuarded(shardID, func() bool {
+		if err := w.forgetShardGuarded(shardID, func() bool {
 			c.mu.RLock()
 			defer c.mu.RUnlock()
 			return c.resetGen[shardID] == gen
-		})
+		}); err != nil {
+			slog.Warn("wal: failed to forget shard", "shard_id", shardID, "err", err)
+		}
 	}
 }
 

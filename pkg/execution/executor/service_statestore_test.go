@@ -68,7 +68,6 @@ func newStatestoreRunServiceForTest(t *testing.T, opts ...execstatestore.Option)
 	t.Helper()
 	eng, err := engine.New(
 		engine.WithKeyTTL(consts.FunctionIdempotencyPeriod),
-		engine.WithClaimTTL(consts.FunctionIdempotencyPeriod),
 		engine.WithArenaBytes(16<<20),
 	)
 	require.NoError(t, err)

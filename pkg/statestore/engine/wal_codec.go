@@ -72,6 +72,25 @@ func readBytes32(src []byte, off int) ([]byte, int, error) {
 	return cp, off + int(n), nil
 }
 
+// readBytes32View returns a zero-copy 3-index subslice of src without
+// allocating. Callers must ensure src remains immutable for the lifetime of the
+// returned slice (or clone the source payload once before decoding).
+func readBytes32View(src []byte, off int) ([]byte, int, error) {
+	if len(src)-off < 4 {
+		return nil, off, ErrCorruptFrame
+	}
+	n := uint64(binary.LittleEndian.Uint32(src[off : off+4]))
+	off += 4
+	if n > uint64(len(src)-off) {
+		return nil, off, ErrCorruptFrame
+	}
+	if n == 0 {
+		return nil, off, nil
+	}
+	end := off + int(n)
+	return src[off:end:end], end, nil
+}
+
 func readUint64(src []byte, off int) (uint64, int, error) {
 	if len(src)-off < 8 {
 		return 0, off, ErrCorruptFrame
@@ -188,15 +207,15 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 		return decodedWALCreateRun{}, err
 	}
 
-	metaAux, off, err := readBytes32(src, off)
+	metaAux, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	encEvents, off, err := readBytes32(src, off)
+	encEvents, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
-	encStepInputs, off, err := readBytes32(src, off)
+	encStepInputs, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALCreateRun{}, err
 	}
@@ -252,7 +271,7 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 			if err != nil {
 				return decodedWALCreateRun{}, err
 			}
-			raw, nextOff, err := readBytes32(src, nextOff)
+			raw, nextOff, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALCreateRun{}, err
 			}
@@ -351,7 +370,7 @@ func decodeWALSaveStep(src []byte) (decodedWALSaveStep, error) {
 	if err != nil {
 		return decodedWALSaveStep{}, err
 	}
-	data, off, err := readBytes32(src, off)
+	data, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALSaveStep{}, err
 	}
@@ -522,7 +541,7 @@ func decodeWALUpdateMeta(src []byte) (decodedWALUpdateMeta, error) {
 		off = nextOff
 	}
 	if flags&walMetaPatchReplaceBody != 0 {
-		body, _, err := readBytes32(src, off)
+		body, _, err := readBytes32View(src, off)
 		if err != nil {
 			return decodedWALUpdateMeta{}, err
 		}
@@ -578,9 +597,10 @@ func decodeWALIncrementMetaSize(src []byte) (decodedWALIncrementMetaSize, error)
 
 // --- RecDeleteRun ---
 
-// walDeleteTomb is one idempotency tombstone written by a live Delete.
+// walDeleteTomb is a legacy local idempotency tombstone entry preserved in
+// RecDeleteRun wire decoding for backward compatibility.
 type walDeleteTomb struct {
-	Key         idemKey
+	Key         statestore.Key128
 	ExpiresAtMS int64
 }
 
@@ -847,14 +867,14 @@ func decodeWALSubRecordOp(src []byte) (decodedWALSubRecordOp, error) {
 		nextOff++
 		var meta []byte
 		if hasMeta {
-			m, n2, err := readBytes32(src, nextOff)
+			m, n2, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALSubRecordOp{}, err
 			}
 			meta = m
 			nextOff = n2
 		}
-		payload, nextOff, err := readBytes32(src, nextOff)
+		payload, nextOff, err := readBytes32View(src, nextOff)
 		if err != nil {
 			return decodedWALSubRecordOp{}, err
 		}
@@ -1033,7 +1053,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
-		val, nextOff, err := readBytes32(src, nextOff)
+		val, nextOff, err := readBytes32View(src, nextOff)
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
@@ -1059,7 +1079,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 		}
 		return res, nil
 	case mailboxSubRecordWait:
-		enc, _, err := readBytes32(src, off)
+		enc, _, err := readBytes32View(src, off)
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
@@ -1080,7 +1100,7 @@ func decodeWALMailboxOp(src []byte) (decodedWALMailboxOp, error) {
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
-		data, _, err := readBytes32(src, nextOff)
+		data, _, err := readBytes32View(src, nextOff)
 		if err != nil {
 			return decodedWALMailboxOp{}, err
 		}
@@ -1299,15 +1319,15 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		return decodedWALMigrateRun{}, err
 	}
 
-	metaAux, off, err := readBytes32(src, off)
+	metaAux, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	encEvents, off, err := readBytes32(src, off)
+	encEvents, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
-	encStepInputs, off, err := readBytes32(src, off)
+	encStepInputs, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
@@ -1362,7 +1382,7 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
-			v, nextOff, err := readBytes32(src, nextOff)
+			v, nextOff, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
@@ -1447,14 +1467,14 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 			nextOff++
 			var meta []byte
 			if hasMeta {
-				m, n2, err := readBytes32(src, nextOff)
+				m, n2, err := readBytes32View(src, nextOff)
 				if err != nil {
 					return decodedWALMigrateRun{}, err
 				}
 				meta = m
 				nextOff = n2
 			}
-			payload, nextOff, err := readBytes32(src, nextOff)
+			payload, nextOff, err := readBytes32View(src, nextOff)
 			if err != nil {
 				return decodedWALMigrateRun{}, err
 			}
@@ -1469,7 +1489,7 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		}
 	}
 
-	encMailbox, off, err := readBytes32(src, off)
+	encMailbox, off, err := readBytes32View(src, off)
 	if err != nil {
 		return decodedWALMigrateRun{}, err
 	}
@@ -1528,158 +1548,43 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	}, nil
 }
 
-// --- RecClaimFinalization & RecReleaseFinalization ---
-
-func encodeWALClaimFinalization(ck claimKey, token uint64, expiresAtMS int64) []byte {
-	buf := make([]byte, 1+16+8+8)
-	buf[0] = walPayloadVersion
-	copy(buf[1:17], ck[:])
-	binary.LittleEndian.PutUint64(buf[17:25], token)
-	binary.LittleEndian.PutUint64(buf[25:33], uint64(expiresAtMS))
-	return buf
-}
-
-func decodeWALClaimFinalization(src []byte) (claimKey, uint64, int64, error) {
-	if len(src) != 33 || src[0] != walPayloadVersion {
-		return claimKey{}, 0, 0, ErrCorruptFrame
-	}
-	var ck claimKey
-	copy(ck[:], src[1:17])
-	token := binary.LittleEndian.Uint64(src[17:25])
-	expiresAtMS := int64(binary.LittleEndian.Uint64(src[25:33]))
-	return ck, token, expiresAtMS, nil
-}
-
-func encodeWALReleaseFinalization(ck claimKey, token uint64) []byte {
-	buf := make([]byte, 1+16+8)
-	buf[0] = walPayloadVersion
-	copy(buf[1:17], ck[:])
-	binary.LittleEndian.PutUint64(buf[17:25], token)
-	return buf
-}
-
-func decodeWALReleaseFinalization(src []byte) (claimKey, uint64, error) {
-	if len(src) != 25 || src[0] != walPayloadVersion {
-		return claimKey{}, 0, ErrCorruptFrame
-	}
-	var ck claimKey
-	copy(ck[:], src[1:17])
-	token := binary.LittleEndian.Uint64(src[17:25])
-	return ck, token, nil
-}
-
-// --- RecCheckpoint (24h active claims & idempotency tombstones) ---
-
-const maxCheckpointEntriesPerRecord = 4096
-
-type walCheckpointClaim struct {
-	KeyDigest   claimKey
-	Token       uint64
-	ExpiresAtMS int64
-}
-
-type walCheckpointIdem struct {
-	KeyDigest   idemKey
-	RunID       ulid.ULID
-	ExpiresAtMS int64
-	IsTombstone bool
-	WALLSN      uint64 // in-memory only; not serialized into RecCheckpoint
-}
-
-func encodeWALCheckpoint(claims []walCheckpointClaim, idems []walCheckpointIdem) []byte {
-	buf := make([]byte, 0, 1+4+4+len(claims)*32+len(idems)*41)
-	buf = append(buf, walPayloadVersion)
-	buf = appendUint32(buf, uint32(len(claims)))
-	for _, c := range claims {
-		buf = append(buf, c.KeyDigest[:]...)
-		buf = appendUint64(buf, c.Token)
-		buf = appendUint64(buf, uint64(c.ExpiresAtMS))
-	}
-	buf = appendUint32(buf, uint32(len(idems)))
-	for _, id := range idems {
-		buf = append(buf, id.KeyDigest[:]...)
-		buf = append(buf, id.RunID[:]...)
-		buf = appendUint64(buf, uint64(id.ExpiresAtMS))
-		if id.IsTombstone {
-			buf = append(buf, 1)
-		} else {
-			buf = append(buf, 0)
-		}
-	}
-	return buf
-}
-
-func decodeWALCheckpoint(src []byte) ([]walCheckpointClaim, []walCheckpointIdem, error) {
-	if len(src) == 0 {
-		return nil, nil, nil
-	}
-	if src[0] != walPayloadVersion {
-		return nil, nil, ErrCorruptFrame
-	}
-	off := 1
-	nClaims, off, err := readUint32(src, off)
-	if err != nil {
-		return nil, nil, err
-	}
-	if uint64(nClaims)*32 > uint64(len(src)-off) {
-		return nil, nil, ErrCorruptFrame
-	}
-	var claims []walCheckpointClaim
-	if nClaims > 0 {
-		claims = make([]walCheckpointClaim, nClaims)
-		for i := uint32(0); i < nClaims; i++ {
-			copy(claims[i].KeyDigest[:], src[off:off+16])
-			claims[i].Token = binary.LittleEndian.Uint64(src[off+16 : off+24])
-			claims[i].ExpiresAtMS = int64(binary.LittleEndian.Uint64(src[off+24 : off+32]))
-			off += 32
-		}
-	}
-	nIdems, off, err := readUint32(src, off)
-	if err != nil {
-		return nil, nil, err
-	}
-	if uint64(nIdems)*41 > uint64(len(src)-off) {
-		return nil, nil, ErrCorruptFrame
-	}
-	var idems []walCheckpointIdem
-	if nIdems > 0 {
-		idems = make([]walCheckpointIdem, nIdems)
-		for i := uint32(0); i < nIdems; i++ {
-			copy(idems[i].KeyDigest[:], src[off:off+16])
-			copy(idems[i].RunID[:], src[off+16:off+32])
-			idems[i].ExpiresAtMS = int64(binary.LittleEndian.Uint64(src[off+32 : off+40]))
-			idems[i].IsTombstone = src[off+40] != 0
-			off += 41
-		}
-	}
-	return claims, idems, nil
-}
-
 // --- Engine WAL Integration & Public API ---
 
-func (e *Engine) recordFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, lsn uint64) {
+func (e *Engine) recordFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {
 	if lsn == 0 {
 		return
 	}
-	sm := &sp.syncMeta[slot]
-	if sm.FirstUnflushedLSN == 0 {
-		sm.FirstUnflushedLSN = lsn
+	headChunk := e.slotHeadChunkLocked(ent, hint)
+	if headChunk == nil {
+		return
 	}
-	if lsn > sm.LastMutLSN {
-		sm.LastMutLSN = lsn
+	if hotHeadFirstUnflushedLSN(headChunk) == 0 {
+		setHotHeadFirstUnflushedLSN(headChunk, lsn)
+	}
+	if lsn > hotHeadLastMutLSN(headChunk) {
+		setHotHeadLastMutLSN(headChunk, lsn)
 	}
 }
 
 // recordInFlightLSNLocked raises the slot's InFlightLSN to lsn.  WAL replay
 // and follower apply set it too.  after a restart, a read of a run with a
 // replayed record above the commit point then waits until that record commits.
-func (e *Engine) recordInFlightLSNLocked(_ *replayCtx, sp *indexSprig, slot uint32, lsn uint64) {
+func (e *Engine) recordInFlightLSNLocked(_ *replayCtx, sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {
 	if lsn == 0 {
 		return
 	}
-	sm := &sp.syncMeta[slot]
-	if lsn > sm.InFlightLSN {
-		sm.InFlightLSN = lsn
+	if ent.TierState() == TierTombstone {
+		tm := sp.tombMetaLocked(slot)
+		if lsn > tm.InFlightLSN {
+			tm.InFlightLSN = lsn
+			sp.setTombMetaLocked(slot, tm)
+		}
+		return
+	}
+	if headChunk := e.slotHeadChunkLocked(ent, hint); headChunk != nil {
+		if lsn > hotHeadInFlightLSN(headChunk) {
+			setHotHeadInFlightLSN(headChunk, lsn)
+		}
 	}
 }
 
@@ -1753,27 +1658,34 @@ func (e *Engine) checkpointLSNUnlocked() uint64 {
 		for i := range sprigs {
 			sp := &sprigs[i]
 			sp.mu.RLock()
-			limit := int(sp.bumpSlot)
-			if limit > len(sp.entries) {
-				limit = len(sp.entries)
-			}
-			for slot := 0; slot < limit; slot++ {
+			for slot := range sp.hotSlots {
+				if int(slot) >= len(sp.entries) {
+					continue
+				}
 				ent := &sp.entries[slot]
-				if ent.TierState == TierHot || ent.TierState == TierColdWithHotDelta || ent.TierState == TierFlushing {
-					if lsn := sp.syncMeta[slot].FirstUnflushedLSN; lsn > 0 && lsn < minLSN {
+				tier := ent.TierState()
+				if tier == TierHot || tier == TierColdWithHotDelta || tier == TierFlushing {
+					if lsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i)); lsn > 0 && lsn < minLSN {
 						minLSN = lsn
 					}
-				} else if ent.TierState == TierTombstone {
-					sm := &sp.syncMeta[slot]
-					if sm.coldTombState() == coldTombPending && sm.DeleteLSN > 0 && sm.DeleteLSN < minLSN {
-						minLSN = sm.DeleteLSN
-					}
-					// a truncate can still remove a Delete record above
-					// snapshotLSN.  the WAL from FirstUnflushedLSN then
-					// rebuilds the run's committed hot state.
-					if sm.DeleteLSN > snapshotLSN && sm.FirstUnflushedLSN > 0 && sm.FirstUnflushedLSN < minLSN {
-						minLSN = sm.FirstUnflushedLSN
-					}
+				}
+			}
+			for slot, tm := range sp.tombMeta {
+				if int(slot) >= len(sp.entries) {
+					continue
+				}
+				ent := &sp.entries[slot]
+				if ent.TierState() != TierTombstone {
+					continue
+				}
+				if ent.ColdTombState() == coldTombPending && tm.DeleteLSN > 0 && tm.DeleteLSN < minLSN {
+					minLSN = tm.DeleteLSN
+				}
+				// a truncate can still remove a Delete record above
+				// snapshotLSN.  the WAL from FirstUnflushedLSN then
+				// rebuilds the run's committed hot state.
+				if tm.DeleteLSN > snapshotLSN && tm.FirstUnflushedLSN > 0 && tm.FirstUnflushedLSN < minLSN {
+					minLSN = tm.FirstUnflushedLSN
 				}
 			}
 			sp.mu.RUnlock()
@@ -1790,205 +1702,7 @@ func (e *Engine) checkpointLSNUnlocked() uint64 {
 	}
 	e.tombMu.Unlock()
 
-	e.pendingClaimReleaseMu.Lock()
-	for lsn := range e.pendingClaimReleases {
-		if lsn > 0 && lsn < minLSN {
-			minLSN = lsn
-		}
-	}
-	e.pendingClaimReleaseMu.Unlock()
-
 	return minLSN
-}
-
-type stagedCheckpointChunk struct {
-	sa     wal.StagedAppend
-	claims []walCheckpointClaim
-	idems  []walCheckpointIdem
-}
-
-// stageAuxCheckpointLocked snapshots any unexpired 24h FinalizationClaims and
-// 24h idempotency tombstones backed by WAL LSNs < cutoffLSN and stages
-// RecCheckpoint record(s) into the WAL WITHOUT blocking on Fdatasync. Caller
-// MUST hold e.walCkptMu.Lock(), release e.walCkptMu.Unlock(), and then call
-// e.wal.WaitDurable(chunk.sa) completely off walCkptMu so concurrent Delete,
-// Migrate, and ClaimFinalization operations never stall behind disk Fdatasync.
-func (e *Engine) stageAuxCheckpointLocked(cutoffLSN uint64) ([]stagedCheckpointChunk, error) {
-	if cutoffLSN == 0 {
-		return nil, nil
-	}
-	nowMS := e.sweepCutoffMS()
-
-	claims := e.claims.collectExpiringBeforeLSN(cutoffLSN, nowMS)
-	idems := e.idem.collectTombstonesBeforeLSN(cutoffLSN, nowMS)
-	if len(claims) == 0 && len(idems) == 0 {
-		return nil, nil
-	}
-
-	// Coordinate with Fence() via stageMu so RecCheckpoint can never advance
-	// the shard's WAL LSN or PrefixHash after Fence() returns.
-	e.stageMu.RLock(0)
-	defer e.stageMu.RUnlock(0)
-	if e.fenced.Load() {
-		return nil, ErrFenced
-	}
-
-	var chunks []stagedCheckpointChunk
-	term := e.term.Load()
-	ci, ii := 0, 0
-	for ci < len(claims) || ii < len(idems) {
-		cEnd := ci + maxCheckpointEntriesPerRecord
-		if cEnd > len(claims) {
-			cEnd = len(claims)
-		}
-		rem := maxCheckpointEntriesPerRecord - (cEnd - ci)
-		iEnd := ii + rem
-		if iEnd > len(idems) {
-			iEnd = len(idems)
-		}
-		cSlice := claims[ci:cEnd]
-		iSlice := idems[ii:iEnd]
-		payload := encodeWALCheckpoint(cSlice, iSlice)
-		sa, wErr := e.wal.AppendStaged(wal.Record{
-			Type:    wal.RecCheckpoint,
-			ShardID: e.shardID,
-			Term:    term,
-			Payload: payload,
-		}, true)
-		if wErr != nil {
-			return chunks, wErr
-		}
-		chunks = append(chunks, stagedCheckpointChunk{
-			sa:     sa,
-			claims: cSlice,
-			idems:  iSlice,
-		})
-		ci = cEnd
-		ii = iEnd
-	}
-	return chunks, nil
-}
-
-// spillReclaimAuxUnlocked durably persists aux entries whose backing WAL
-// segment is about to be reclaimed into immutable NVMe aux-*.seg files, then
-// removes exact matches from hot mmap so they never need WAL RecCheckpoint
-// carry-forward. Caller must NOT hold walCkptMu.
-func (e *Engine) spillReclaimAuxUnlocked(idems []walCheckpointIdem, claims []walCheckpointClaim) error {
-	// Always serialize behind auxSpillMu even when idems and claims are empty
-	// so any in-flight SpillAux / spillClaimStripeIfConfigured finishes writing
-	// IsReleased overrides before ReclaimWAL deletes obsolete WAL segments.
-	e.auxSpillMu.Lock()
-	defer e.auxSpillMu.Unlock()
-	if len(idems) == 0 && len(claims) == 0 {
-		return nil
-	}
-
-	commitTracking := e.commitTrackingEnabled.Load()
-	var committedLSN uint64
-	if commitTracking {
-		committedLSN = e.committedLSN.Load()
-	}
-
-	if len(idems) > 0 {
-		spilled := make([]spilledIdemEntry, 0, len(idems))
-		var maxIdemLSN uint64
-		for _, id := range idems {
-			if commitTracking && id.WALLSN > committedLSN {
-				continue
-			}
-			if id.WALLSN > maxIdemLSN {
-				maxIdemLSN = id.WALLSN
-			}
-			spilled = append(spilled, spilledIdemEntry{
-				Key:         id.KeyDigest,
-				RunID:       id.RunID,
-				ExpiresAtMS: id.ExpiresAtMS,
-				IsTombstone: id.IsTombstone,
-			})
-		}
-		if len(spilled) > 0 {
-			if commitTracking {
-				if err := e.persistCommittedBeforeAuxWrite(maxIdemLSN, committedLSN); err != nil {
-					return err
-				}
-			}
-			if err := e.auxSpill.SpillIdem(spilled); err != nil {
-				return err
-			}
-			if maxIdemLSN > 0 {
-				advanceAtomicMax(&e.auxSpillMaxLSN, maxIdemLSN)
-			}
-			for _, cand := range spilled {
-				st := e.idem.stripeForKey(cand.Key)
-				st.mu.Lock()
-				if len(st.slots) > 0 {
-					if slot := st.findSlotLocked(cand.Key); slot != NilSlot {
-						cur := &st.slots[slot]
-						if cur.occupied &&
-							cur.keyDigest == cand.Key &&
-							cur.runID == cand.RunID &&
-							cur.expiresAtMS == cand.ExpiresAtMS &&
-							cur.isTombstone == cand.IsTombstone {
-							st.freeSlotLocked(slot)
-						}
-					}
-				}
-				st.mu.Unlock()
-			}
-		}
-	}
-
-	if len(claims) > 0 {
-		// Re-verify each candidate under st.mu and mark spilling=true so a
-		// claim released between collectExpiringBeforeLSN and auxSpillMu.Lock
-		// is skipped, and any concurrent Release during SpillClaims triggers
-		// an IsReleased:true override via commitSpilledClaimsLocked.
-		spilled := make([]spilledClaimEntry, 0, len(claims))
-		var maxClaimLSN uint64
-		for _, cl := range claims {
-			st := e.claims.stripeFor(cl.KeyDigest)
-			st.mu.Lock()
-			if len(st.slots) > 0 {
-				if slot := st.findSlotLocked(cl.KeyDigest); slot != NilSlot {
-					cur := &st.slots[slot]
-					if cur.occupied &&
-						!cur.released &&
-						cur.keyDigest == cl.KeyDigest &&
-						cur.token == cl.Token &&
-						cur.expiresAtMS == cl.ExpiresAtMS &&
-						(!commitTracking || cur.walLSN <= committedLSN) {
-						cur.spilling = true
-						if cur.walLSN > maxClaimLSN {
-							maxClaimLSN = cur.walLSN
-						}
-						spilled = append(spilled, spilledClaimEntry{
-							Key:         cl.KeyDigest,
-							Token:       cl.Token,
-							ExpiresAtMS: cl.ExpiresAtMS,
-							IsReleased:  false,
-						})
-					}
-				}
-			}
-			st.mu.Unlock()
-		}
-		if len(spilled) > 0 {
-			if commitTracking {
-				if err := e.persistCommittedBeforeAuxWrite(maxClaimLSN, committedLSN); err != nil {
-					e.rollbackSpillingClaims(spilled)
-					return err
-				}
-			}
-			if _, _, err := e.commitSpilledClaimsLocked(spilled, nil); err != nil {
-				return err
-			}
-			if maxClaimLSN > 0 {
-				advanceAtomicMax(&e.auxSpillMaxLSN, maxClaimLSN)
-			}
-		}
-	}
-
-	return nil
 }
 
 // FlushWAL forces an immediate Fdatasync of all pending buffered WAL records.
@@ -2009,220 +1723,117 @@ func (e *Engine) FlushWAL() error {
 //
 // Any buffered cold-delete tombstones are flushed to the cold store first so
 // reclaiming a WAL segment containing RecDeleteRun can never allow a deleted
-// cold run to resurrect on crash recovery. Any unexpired 24h finalization
-// claims or 24h idempotency tombstones backed by WAL segments about to be
-// reclaimed are staged under walCkptMu.Lock(), flushed durably via WaitDurable
-// completely OFF walCkptMu (so concurrent Delete, Migrate, and ClaimFinalization
-// never stall behind disk Fdatasync), and then old segments are reclaimed.
-//
-// after the aux entries are durable, the cutoff goes to wal.SetCheckpoint.
-// recovery replays from that LSN, so the segments that keepReplayBytes keeps
-// for followers add no replay work and no hot memory at startup.
+// cold run to resurrect on crash recovery. The cutoff is then persisted via
+// wal.WriteCheckpointsGuarded (or NodeWALCoordinator.UpdateCheckpointGuarded)
+// so recovery replays from that LSN even when keepReplayBytes retains older
+// segments for followers.
 func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
-	if e.snapshotInstalling.Load() || e.fenced.Load() {
+	if e.needsCatchup.Load() {
+		if e.walCoord != nil {
+			e.lifecycleMu.RLock(0)
+			if !e.closed.Load() && e.needsCatchup.Load() {
+				e.releaseSharedWALForCatchup()
+			}
+			e.lifecycleMu.RUnlock(0)
+		}
 		return 0, nil
 	}
-	// a replayed release keeps its record pinned until it is applied.
-	if err := e.applyCommittedClaimReleases(); err != nil {
-		return 0, err
+	if e.persistencePaused() || e.fenced.Load() {
+		return 0, nil
 	}
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return 0, ErrEngineClosed
 	}
-	if e.wal == nil || e.snapshotInstalling.Load() || e.fenced.Load() {
+	if e.wal == nil || e.persistencePaused() || e.fenced.Load() {
 		return 0, nil
 	}
 	e.reclaimMu.Lock()
 	defer e.reclaimMu.Unlock()
-	if e.snapshotInstalling.Load() || e.fenced.Load() {
+	if e.persistencePaused() || e.fenced.Load() {
 		return 0, nil
 	}
 
-	if e.auxSpill != nil && e.hasPendingClaimReleaseOverrides() {
-		e.auxSpillMu.Lock()
-		err := e.drainPendingClaimReleaseOverridesLocked()
-		e.auxSpillMu.Unlock()
-		if err != nil {
-			return 0, err
-		}
-	}
 	if e.cold != nil && !e.cold.Halted() && e.hasUnpersistedColdDeletes() {
 		if err := e.flushColdTombstonesUnlocked(true); err != nil {
 			return 0, err
 		}
 	}
-	reclaimPass := func(keepBytes int64, minRequiredCP uint64) (reclaimed int, wroteCkpt bool, ckptLSN uint64, err error) {
-		e.walCkptMu.Lock()
-		if e.snapshotInstalling.Load() || e.fenced.Load() {
-			e.walCkptMu.Unlock()
-			return 0, false, 0, nil
-		}
-
-		// Snapshot per-shard reset generations BEFORE computing reclaimCutoff so
-		// any concurrent RecShardReset or RecShardTruncate invalidates this
-		// pass's checkpoint write and segment reclamation.
-		walResetGen := e.wal.ShardResetGen(e.shardID)
-		var coordResetGen uint64
-		if e.walCoord != nil {
-			coordResetGen = e.walCoord.ShardResetGen(e.shardID)
-		}
-
-		commitAndReclaim := func(cutoff uint64) (int, error) {
-			if e.fenced.Load() || e.snapshotInstalling.Load() {
-				return 0, nil
-			}
-			if e.wal.ShardResetGen(e.shardID) != walResetGen {
-				return 0, nil
-			}
-			if e.walCoord != nil {
-				e.walCoord.UpdateCheckpointGuarded(e.shardID, cutoff, coordResetGen)
-				return 0, nil
-			}
-			expectedGens := map[uint32]uint64{e.shardID: walResetGen}
-			if err := e.wal.WriteCheckpointsGuarded(
-				map[uint32]uint64{e.shardID: cutoff},
-				expectedGens,
-				func(_ uint32, lsn uint64) (uint64, bool) {
-					if e.fenced.Load() || e.snapshotInstalling.Load() {
-						return 0, false
-					}
-					return lsn, true
-				},
-			); err != nil {
-				return 0, err
-			}
-			if e.fenced.Load() || e.snapshotInstalling.Load() || e.wal.ShardResetGen(e.shardID) != walResetGen {
-				return 0, nil
-			}
-			return e.wal.ReclaimGuarded(func(shardID uint32) uint64 {
-				if shardID == e.shardID {
-					if e.fenced.Load() || e.snapshotInstalling.Load() {
-						return 0
-					}
-					return cutoff
-				}
-				return math.MaxUint64
-			}, keepBytes, expectedGens)
-		}
-
-		st := e.wal.Stats()
-		if st.SealedSegments == 0 && e.walCoord == nil {
-			e.walCkptMu.Unlock()
-			return 0, false, 0, nil
-		}
-		cpLSN := e.checkpointLSNUnlocked()
-		if minRequiredCP > 0 && cpLSN <= minRequiredCP {
-			e.walCkptMu.Unlock()
-			return 0, false, 0, nil
-		}
-		reclaimCutoff := cpLSN
-		if e.wal.PerShardLSN() {
-			if e.walCoord == nil {
-				sealedMax := e.wal.ShardSealedMaxLSN(e.shardID)
-				if sealedMax < math.MaxUint64 {
-					if maxCutoff := sealedMax + 1; reclaimCutoff > maxCutoff {
-						reclaimCutoff = maxCutoff
-					}
-				}
-			} else {
-				shardDur := e.wal.ShardDurableLSN(e.shardID)
-				if shardDur < math.MaxUint64 {
-					if maxCutoff := shardDur + 1; reclaimCutoff > maxCutoff {
-						reclaimCutoff = maxCutoff
-					}
-				}
-			}
-		} else if st.SealedMaxLSN < math.MaxUint64 {
-			if maxCutoff := st.SealedMaxLSN + 1; reclaimCutoff > maxCutoff {
-				reclaimCutoff = maxCutoff
-			}
-		}
-		if reclaimCutoff == 0 {
-			e.walCkptMu.Unlock()
-			return 0, false, 0, nil
-		}
-		if e.auxSpill != nil {
-			// When NVMe auxSpill is configured, spill aux entries backed by
-			// segments about to be reclaimed directly to immutable NVMe
-			// aux-*.seg files instead of carrying them forward as WAL
-			// RecCheckpoint records (eliminating WAL write-doubling and
-			// keeping WAL replay compact).
-			nowMS := e.sweepCutoffMS()
-			claims := e.claims.collectExpiringBeforeLSN(reclaimCutoff, nowMS)
-			idems := e.idem.collectTombstonesBeforeLSN(reclaimCutoff, nowMS)
-			e.walCkptMu.Unlock()
-
-			if err := e.spillReclaimAuxUnlocked(idems, claims); err != nil {
-				return 0, false, 0, err
-			}
-			reclaimed, err = commitAndReclaim(reclaimCutoff)
-			return reclaimed, false, 0, err
-		}
-
-		// When commit tracking is enabled without an aux spill store, do not
-		// stage un-replicated RecCheckpoint records that would bypass
-		// replication hooks and diverge WAL prefix hashes. Instead keep active
-		// claims and idempotency tombstones pinned in the WAL.
-		if e.commitTrackingEnabled.Load() {
-			nowMS := e.sweepCutoffMS()
-			reclaimCutoff = e.claims.minActiveClaimLSN(reclaimCutoff, nowMS)
-			reclaimCutoff = e.idem.minTombstoneLSN(reclaimCutoff, nowMS)
-			e.walCkptMu.Unlock()
-			if reclaimCutoff == 0 {
-				return 0, false, 0, nil
-			}
-			reclaimed, err = commitAndReclaim(reclaimCutoff)
-			return reclaimed, false, 0, err
-		}
-
-		chunks, stageErr := e.stageAuxCheckpointLocked(reclaimCutoff)
-		// Release walCkptMu BEFORE waiting for WAL Fdatasync so concurrent
-		// Delete, Migrate, and ClaimFinalization never stall behind disk I/O.
-		e.walCkptMu.Unlock()
-
-		var waitErr error
-		for _, ch := range chunks {
-			if wErr := e.wal.WaitDurable(ch.sa); wErr != nil && waitErr == nil {
-				waitErr = wErr
-			}
-		}
-		if stageErr != nil {
-			return 0, false, 0, stageErr
-		}
-		if waitErr != nil {
-			return 0, false, 0, waitErr
-		}
-		for _, ch := range chunks {
-			wroteCkpt = true
-			ckptLSN = ch.sa.LSN
-			e.advanceAppliedLSN(ch.sa.LSN)
-			e.claims.advanceCheckpointedLSN(ch.claims, ch.sa.LSN)
-			e.idem.advanceCheckpointedLSN(ch.idems, ch.sa.LSN)
-		}
-		reclaimed, err = commitAndReclaim(reclaimCutoff)
-		return reclaimed, wroteCkpt, ckptLSN, err
+	if e.persistencePaused() || e.fenced.Load() {
+		return 0, nil
 	}
 
-	reclaimed, wroteCkpt, ckptLSN, err := reclaimPass(keepReplayBytes, 0)
-	if err != nil {
-		return reclaimed, err
+	// Snapshot per-shard reset generations BEFORE computing reclaimCutoff so
+	// any concurrent RecShardReset or RecShardTruncate invalidates this
+	// pass's checkpoint write and segment reclamation.
+	walResetGen := e.wal.ShardResetGen(e.shardID)
+	var coordResetGen uint64
+	if e.walCoord != nil {
+		coordResetGen = e.walCoord.ShardResetGen(e.shardID)
 	}
 
-	// Edge case: if writing RecCheckpoint pushed the active WAL segment over
-	// segmentBytes and rotated it to sealed while no live run pins it, roll the
-	// checkpoint once into the fresh active segment so zero sealed segments
-	// remain pinned at quiescence.
-	if wroteCkpt && keepReplayBytes == 0 && e.wal.PinnedSegments() > 0 && e.wal.Stats().SealedSegments == 1 {
-		extra, _, _, rErr := reclaimPass(0, ckptLSN)
-		reclaimed += extra
-		if rErr != nil {
-			return reclaimed, rErr
+	st := e.wal.Stats()
+	if st.SealedSegments == 0 && e.walCoord == nil {
+		return 0, nil
+	}
+	reclaimCutoff := e.checkpointLSNUnlocked()
+	if e.wal.PerShardLSN() {
+		if e.walCoord == nil {
+			sealedMax := e.wal.ShardSealedMaxLSN(e.shardID)
+			if sealedMax < math.MaxUint64 {
+				if maxCutoff := sealedMax + 1; reclaimCutoff > maxCutoff {
+					reclaimCutoff = maxCutoff
+				}
+			}
+		} else {
+			shardDur := e.wal.ShardDurableLSN(e.shardID)
+			if shardDur < math.MaxUint64 {
+				if maxCutoff := shardDur + 1; reclaimCutoff > maxCutoff {
+					reclaimCutoff = maxCutoff
+				}
+			}
+		}
+	} else if st.SealedMaxLSN < math.MaxUint64 {
+		if maxCutoff := st.SealedMaxLSN + 1; reclaimCutoff > maxCutoff {
+			reclaimCutoff = maxCutoff
 		}
 	}
-
-	return reclaimed, nil
+	if reclaimCutoff == 0 {
+		return 0, nil
+	}
+	if e.fenced.Load() || e.persistencePaused() || e.wal.ShardResetGen(e.shardID) != walResetGen {
+		return 0, nil
+	}
+	if e.walCoord != nil {
+		e.walCoord.UpdateCheckpointGuarded(e.shardID, reclaimCutoff, coordResetGen)
+		return 0, nil
+	}
+	expectedGens := map[uint32]uint64{e.shardID: walResetGen}
+	if err := e.wal.WriteCheckpointsGuarded(
+		map[uint32]uint64{e.shardID: reclaimCutoff},
+		expectedGens,
+		func(_ uint32, lsn uint64) (uint64, bool) {
+			if e.fenced.Load() || e.persistencePaused() {
+				return 0, false
+			}
+			return lsn, true
+		},
+	); err != nil {
+		return 0, err
+	}
+	if e.fenced.Load() || e.persistencePaused() || e.wal.ShardResetGen(e.shardID) != walResetGen {
+		return 0, nil
+	}
+	return e.wal.ReclaimGuarded(func(shardID uint32) uint64 {
+		if shardID == e.shardID {
+			if e.fenced.Load() || e.persistencePaused() {
+				return 0
+			}
+			return reclaimCutoff
+		}
+		return math.MaxUint64
+	}, keepReplayBytes, expectedGens)
 }
 
 // AppendTermBarrier writes a durable RecTermBarrier that starts term on the
@@ -2300,15 +1911,9 @@ func (e *Engine) WALStats() wal.Stats {
 
 // --- Authoritative Cold + WAL Recovery (called once during New) ---
 
-type coldRecoveredIdem struct {
-	RunID       ulid.ULID
-	KeyDigest   idemKey
-	ExpiresAtMS int64
-}
-
 func (e *Engine) recoverFromDisk() error {
-	// with the install.inprogress marker, each open deletes the cold blocks and
-	// aux segments, resets the shard WAL to LSN 0 and reports NeedsCatchup.
+	// with the install.inprogress marker, each open deletes the cold blocks,
+	// resets the shard WAL to LSN 0 and reports NeedsCatchup.
 	// only ResetFromColdSnapshot removes the marker.  if an open removes it, a
 	// second restart before the catchup reports an empty replica as electable.
 	inProgress, err := e.hasInstallMarker()
@@ -2319,11 +1924,6 @@ func (e *Engine) recoverFromDisk() error {
 		if e.cold != nil {
 			if err := e.cold.Wipe(); err != nil {
 				return fmt.Errorf("engine: wipe partial cold snapshot: %w", err)
-			}
-		}
-		if e.auxSpill != nil {
-			if err := e.auxSpill.Wipe(); err != nil {
-				return fmt.Errorf("engine: wipe partial aux spill: %w", err)
 			}
 		}
 		if e.walCoord != nil {
@@ -2338,38 +1938,33 @@ func (e *Engine) recoverFromDisk() error {
 		e.committedLSN.Store(0)
 		e.appliedLSN.Store(0)
 		e.needsCatchup.Store(true)
+		e.releaseSharedWALForCatchup()
 		return nil
 	}
 
 	var coldFlushedLSN map[ulid.ULID]uint64
 	var hasColdTombstones bool
-	var coldIdems []coldRecoveredIdem
 	if e.cold != nil {
 		var err error
-		coldFlushedLSN, hasColdTombstones, coldIdems, err = e.recoverFromCold()
+		coldFlushedLSN, hasColdTombstones, err = e.recoverFromCold()
 		if err != nil {
 			return fmt.Errorf("engine: cold recovery: %w", err)
 		}
 	}
-	// with commit tracking a cold block or an aux segment contains only
-	// records that were in the WAL, so cold blocks or aux segments with no WAL
-	// state for the shard, or a WAL state at LSN 0, mean the WAL was lost or
-	// reset.  a FileStore cannot move the cold and aux directories, so the
-	// install marker path deletes them and the replica needs a full catchup.
+	// with commit tracking a cold block contains only records that were in the
+	// WAL, so cold blocks with no WAL state for the shard, or a WAL state at
+	// LSN 0, mean the WAL was lost or reset.  a FileStore cannot move the cold
+	// directory, so the install marker path deletes it and the replica needs a
+	// full catchup.
 	flsn := e.coldMaxFlushedLSN.Load()
-	var auxSegs int
-	if e.auxSpill != nil {
-		st := e.auxSpill.Stats()
-		auxSegs = st.IdemSegments + st.ClaimSegments
-	}
 	var coldBlocks int64
 	if e.cold != nil {
 		coldBlocks = e.cold.Stats().AllocatedColdBlocks
 	}
-	if (flsn > 0 || auxSegs > 0 || coldBlocks > 0 || hasColdTombstones) && e.wal != nil && e.commitTrackingEnabled.Load() {
+	if (flsn > 0 || coldBlocks > 0 || hasColdTombstones) && e.wal != nil && e.commitTrackingEnabled.Load() {
 		if st, ok := e.wal.ShardState(e.shardID); !ok || st.DurableLSN == 0 {
 			slog.Error("statestore: local data ahead of the WAL is deleted", "cause", "wal_lost_or_damaged", "fork", false,
-				"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", 0, "cold_blocks", coldBlocks, "aux_segments", auxSegs)
+				"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", 0, "cold_blocks", coldBlocks)
 			if err := e.writeInstallMarker(); err != nil {
 				return err
 			}
@@ -2380,20 +1975,10 @@ func (e *Engine) recoverFromDisk() error {
 			return e.recoverFromDisk()
 		}
 	}
-	var deletedInWAL map[ulid.ULID]struct{}
 	if e.wal != nil {
-		var err error
-		deletedInWAL, err = e.replayFromWAL(coldFlushedLSN)
-		if err != nil {
+		if err := e.replayFromWAL(coldFlushedLSN); err != nil {
 			return fmt.Errorf("engine: wal replay: %w", err)
 		}
-	}
-
-	// Restore cold-recovered idempotency keys AFTER replayFromWAL so a key
-	// tombstoned or reused by a newer WAL record is never shadowed or blocked
-	// during WAL replay.
-	if err := e.restoreColdRecoveredIdems(coldIdems, deletedInWAL); err != nil {
-		return err
 	}
 
 	// Retain cold-flushed LSNs above the shard's current durable WAL LSN so a
@@ -2404,264 +1989,135 @@ func (e *Engine) recoverFromDisk() error {
 	return nil
 }
 
-func (e *Engine) restoreColdRecoveredIdems(coldIdems []coldRecoveredIdem, deletedInWAL map[ulid.ULID]struct{}) error {
-	if len(coldIdems) == 0 {
-		return nil
+func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, error) {
+	var (
+		hasWAL    = e.wal != nil
+		walDur    uint64
+		walMinLSN uint64
+	)
+	if hasWAL {
+		walDur = e.shardDurableLSN()
+		walMinLSN = e.wal.ShardMinRetainedLSN(e.shardID)
 	}
-	// coldIdems is ordered by ascending ExpiresAtMS; scan newest-first so if a
-	// key was reused after an earlier run's 24h expiry, the newest live run
-	// wins over an older expired cold run sharing the same KeyDigest.
-	var pending []coldRecoveredIdem
-	seen := make(map[idemKey]struct{}, len(coldIdems))
-	for i := len(coldIdems) - 1; i >= 0; i-- {
-		ci := coldIdems[i]
-		if ci.ExpiresAtMS <= 0 {
-			continue
-		}
-		// Skip runs whose pre-delete cold snapshot was superseded by a WAL
-		// delete; any post-delete Create or Migrate in WAL already restored
-		// the replacement keys.
-		if deletedInWAL != nil {
-			if _, deleted := deletedInWAL[ci.RunID]; deleted {
-				continue
-			}
-		}
-		ent, found := e.index.Lookup(ci.RunID)
-		if !found || !ent.IsLive() {
-			continue
-		}
-		if _, dup := seen[ci.KeyDigest]; dup {
-			continue
-		}
-		seen[ci.KeyDigest] = struct{}{}
-		// Skip if already covered (same run or newer run) in hot idemStore.
-		st := e.idem.stripeForKey(ci.KeyDigest)
-		st.mu.Lock()
-		alreadyHot := false
-		if len(st.slots) > 0 {
-			if slot := st.findSlotLocked(ci.KeyDigest); slot != NilSlot {
-				hotEnt := &st.slots[slot]
-				if hotEnt.runID == ci.RunID || hotEnt.expiresAtMS >= ci.ExpiresAtMS {
-					alreadyHot = true
-				}
-			}
-		}
-		st.mu.Unlock()
-		if alreadyHot {
-			continue
-		}
-		pending = append(pending, ci)
-	}
-	// Restore FIFO order (oldest first) when inserting into hot idemStore.
-	for l, r := 0, len(pending)-1; l < r; l, r = l+1, r-1 {
-		pending[l], pending[r] = pending[r], pending[l]
-	}
-
-	// Probe auxSpill once in sorted page-cached order so keys already
-	// durable in auxSpill (same run or newer run) are neither re-inserted
-	// into hot RAM nor re-spilled on restart.
-	var inSpill []bool
-	if e.auxSpill != nil && len(pending) > 0 {
-		var err error
-		inSpill, err = e.auxSpill.BatchHasIdemCovering(pending)
-		if err != nil {
-			return fmt.Errorf("engine: cold idem recovery aux spill lookup: %w", err)
-		}
-	}
-
-	for i, ci := range pending {
-		if i < len(inSpill) && inSpill[i] {
-			continue
-		}
-		if err := e.restoreIdemWithSpill(ci.KeyDigest, ci.RunID, false, ci.ExpiresAtMS, 0, 0); err != nil {
-			return fmt.Errorf("engine: cold idem recovery restore: %w", err)
-		}
-	}
-	return nil
+	return e.recoverFromColdFiltered(hasWAL, walDur, walMinLSN)
 }
 
-func (e *Engine) recoverFromCold() (map[ulid.ULID]uint64, bool, []coldRecoveredIdem, error) {
-	rec, err := e.cold.Recover()
-	if err != nil {
-		return nil, false, nil, err
-	}
+func (e *Engine) recoverFromColdFiltered(
+	trackDedup bool,
+	walDur uint64,
+	walMinLSN uint64,
+) (map[ulid.ULID]uint64, bool, error) {
+	var (
+		coldFlushedLSN    map[ulid.ULID]uint64
+		legacyRuns        []cold.RecoveredRun
+		hasColdTombstones bool
+	)
+	spPtr := e.index.sprigs.Load()
 
-	// 1. Re-populate recovered live cold runs FIRST (oldest idempotency expiry
-	// first) so deferred cold idem restoration preserves FIFO expiration order.
-	// each run comes from the summary in its block footer.  the runs whose
-	// summary is missing or names more keys than it stores read their metadata
-	// in one coalesced batch.
-	type recoveredLive struct {
-		rr  cold.RecoveredRun
-		sum coldSummary
-		cm  *decodedColdMeta // only for runs that read their metadata
-	}
-	lives := make([]recoveredLive, 0, len(rec.LiveRuns))
-	var metaIdx []int
-	for _, rr := range rec.LiveRuns {
-		sum, ok := decodeColdSummary(&rr.Summary)
-		if !ok || sum.readMeta {
-			metaIdx = append(metaIdx, len(lives))
-		}
-		lives = append(lives, recoveredLive{
-			rr:  rr,
-			sum: sum,
-		})
-	}
-	if len(metaIdx) > 0 {
-		locs := make([]cold.ColdLoc, len(metaIdx))
-		for i, li := range metaIdx {
-			locs[i] = lives[li].rr.Loc
-		}
-		rawMetas, err := e.cold.ReadMetadataBatch(locs)
-		if err != nil {
-			return nil, false, nil, fmt.Errorf("read cold metadata batch (%d runs): %w", len(locs), err)
-		}
-		if len(rawMetas) != len(locs) {
-			return nil, false, nil, fmt.Errorf("read cold metadata batch: got %d entries, want %d", len(rawMetas), len(locs))
-		}
-		for i, li := range metaIdx {
-			item := &lives[li]
-			if rawMetas[i] == nil {
-				return nil, false, nil, fmt.Errorf("read cold metadata for %s: nil metadata", item.rr.RunID)
-			}
-			cm, err := decodeColdMetaBytes(rawMetas[i].MetaBytes)
-			if err != nil {
-				return nil, false, nil, fmt.Errorf("decode cold metadata for %s: %w", item.rr.RunID, err)
-			}
-			auxKeys, err := extractMetaAuxKeys(cm.MetaAux)
-			if err != nil {
-				return nil, false, nil, fmt.Errorf("decode cold metadata aux for %s: %w", item.rr.RunID, err)
-			}
-			item.cm = cm
-			item.sum = newColdSummary(item.rr.RunID, cm, auxKeys, e.keyTTL.Milliseconds())
-		}
-		e.recovery.coldMetaReads += len(metaIdx)
-	}
-
-	sort.Slice(lives, func(i, j int) bool {
-		if lives[i].sum.idemExpiresAtMS != lives[j].sum.idemExpiresAtMS {
-			return lives[i].sum.idemExpiresAtMS < lives[j].sum.idemExpiresAtMS
-		}
-		return lives[i].rr.RunID.Compare(lives[j].rr.RunID) < 0
-	})
-
-	coldFlushedLSN := make(map[ulid.ULID]uint64, len(lives))
-	var coldIdems []coldRecoveredIdem
-	for _, item := range lives {
-		rr := item.rr
-		sum := &item.sum
-
+	insertRecovered := func(rr cold.RecoveredRun, sum *coldSummary) error {
 		sp, bi, ok := e.index.tryLockSprig(rr.RunID)
 		if !ok {
-			return nil, false, nil, ErrEngineClosed
+			return ErrEngineClosed
 		}
 		slot, err := sp.allocSlotLocked(0, e.index.tombstoneTTLSec)
 		if err != nil {
 			sp.mu.Unlock()
-			return nil, false, nil, err
+			return err
 		}
 		gen := rr.Generation
 		if gen == 0 {
 			gen = 1
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:          rr.RunID,
-			ColdLoc:        uint64(rr.Loc),
-			Generation:     gen,
-			StateSize:      sum.stateSize,
-			LastTouchSec:   sum.lastTouchSec,
-			MetadataSize:   sum.metadataSize,
-			StepCount:      sum.stepCount,
-			ReqVersion:     sum.reqVersion,
-			TierState:      TierCold,
-			Flags:          sum.flags,
-			DeferCount:     sum.deferCount,
-			PendingCount:   sum.pendingCount,
-			StartedAtDelta: sum.startedAtDelta,
-		})
-		sp.syncMeta[slot].setColdBlockVer(gen)
-		if sum.flushedLSN > 0 {
-			sp.syncMeta[slot].LastMutLSN = sum.flushedLSN
-		}
+		ent := sp.insertNewLocked(bi, slot, makeRunIndexEntry(rr.RunID, uint64(rr.Loc), gen, TierCold, sum.hasInbox))
+		sp.setColdVerOverrideLocked(slot, ent, gen)
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 		if sum.flushedLSN > 0 {
-			coldFlushedLSN[rr.RunID] = sum.flushedLSN
 			advanceAtomicMax(&e.coldMaxFlushedLSN, sum.flushedLSN)
-		}
-
-		// Defer 24h idempotency key restoration until AFTER replayFromWAL.
-		expMS := sum.idemExpiresAtMS
-		if expMS <= 0 {
-			continue
-		}
-		if !sum.readMeta {
-			if sum.hasIdem {
-				coldIdems = append(coldIdems, coldRecoveredIdem{
-					RunID:       rr.RunID,
-					KeyDigest:   sum.idemKey,
-					ExpiresAtMS: expMS,
-				})
-			}
-			continue
-		}
-		cm := item.cm
-		auxKeys, _ := extractMetaAuxKeys(cm.MetaAux)
-		if cm.HdrFlags&hdrFlagMigrated == 0 || cm.HdrFlags&hdrFlagHasLiveIdem != 0 {
-			for _, lk := range auxKeys.LocalKeys {
-				coldIdems = append(coldIdems, coldRecoveredIdem{
-					RunID:       rr.RunID,
-					KeyDigest:   idemKey(lk),
-					ExpiresAtMS: expMS,
-				})
+			// Only retain coldFlushedLSN entries that could overlap a retained
+			// WAL record during replay (>= walMinLSN) or survive catchup dedup
+			// (> walDur). Historical cold runs strictly below both bounds can
+			// never match any replayed or catchup WAL record, avoiding an O(runs)
+			// Go-heap map allocation during startup recovery.
+			if trackDedup && ((walMinLSN > 0 && sum.flushedLSN >= walMinLSN) || sum.flushedLSN > walDur) {
+				if coldFlushedLSN == nil {
+					coldFlushedLSN = make(map[ulid.ULID]uint64)
+				}
+				coldFlushedLSN[rr.RunID] = sum.flushedLSN
 			}
 		}
-		for _, pk := range auxKeys.PrevKeys {
-			coldIdems = append(coldIdems, coldRecoveredIdem{
-				RunID:       rr.RunID,
-				KeyDigest:   idemKey(pk.Local),
-				ExpiresAtMS: expMS,
-			})
-		}
+		return nil
 	}
 
-	// 2. Track recovered cold tombstones WITHOUT inserting them into RunIndex
-	// slots so reopening with the exact same WithMaxRuns never hits ErrIndexFull
-	// even after millions of historical cold deletes.
-	hasColdTombstones := false
-	spPtr := e.index.sprigs.Load()
-	for runID := range rec.Tombstones {
-		if _, isLive := rec.LiveRuns[runID]; isLive {
-			continue
-		}
-		hasColdTombstones = true
-		if spPtr != nil {
-			sprigs := *spPtr
-			si := e.index.SprigFor(runID)
-			sprigs[si].earlyTombEvicted.Store(true)
-		}
+	// Stream recovered live runs directly into RunIndex without allocating an
+	// intermediate map[ulid.ULID]cold.RecoveredRun or staging slice. Only legacy
+	// blocks lacking a valid footer summary are deferred to one ReadMetadataBatch.
+	_, err := e.cold.RecoverInto(
+		func(rr cold.RecoveredRun) error {
+			sum, ok := decodeColdSummary(&rr.Summary)
+			if !ok {
+				legacyRuns = append(legacyRuns, rr)
+				return nil
+			}
+			return insertRecovered(rr, &sum)
+		},
+		func(runID ulid.ULID, _ uint32) error {
+			// Track recovered cold tombstones WITHOUT inserting them into RunIndex
+			// slots so reopening with the exact same WithMaxRuns never hits
+			// ErrIndexFull even after millions of historical cold deletes.
+			hasColdTombstones = true
+			if spPtr != nil {
+				sprigs := *spPtr
+				si := e.index.SprigFor(runID)
+				sprigs[si].earlyTombEvicted.Store(true)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, false, err
 	}
 
-	return coldFlushedLSN, hasColdTombstones, coldIdems, nil
-}
+	if len(legacyRuns) > 0 {
+		locs := make([]cold.ColdLoc, len(legacyRuns))
+		for i, rr := range legacyRuns {
+			locs[i] = rr.Loc
+		}
+		rawMetas, err := e.cold.ReadMetadataBatch(locs)
+		if err != nil {
+			return nil, false, fmt.Errorf("read cold metadata batch (%d runs): %w", len(locs), err)
+		}
+		if len(rawMetas) != len(locs) {
+			return nil, false, fmt.Errorf("read cold metadata batch: got %d entries, want %d", len(rawMetas), len(locs))
+		}
+		for i, rr := range legacyRuns {
+			if rawMetas[i] == nil {
+				return nil, false, fmt.Errorf("read cold metadata for %s: nil metadata", rr.RunID)
+			}
+			cm, err := decodeColdMetaBytes(rawMetas[i].MetaBytes)
+			if err != nil {
+				return nil, false, fmt.Errorf("decode cold metadata for %s: %w", rr.RunID, err)
+			}
+			sum := newColdSummary(cm)
+			if err := insertRecovered(rr, &sum); err != nil {
+				return nil, false, err
+			}
+		}
+		e.recovery.coldMetaReads += len(legacyRuns)
+	}
 
-type claimReleaseKey struct {
-	ck    claimKey
-	token uint64
+	return coldFlushedLSN, hasColdTombstones, nil
 }
 
 func (e *Engine) replayFromWAL(
 	coldFlushedLSN map[ulid.ULID]uint64,
-) (map[ulid.ULID]struct{}, error) {
+) error {
 	e.replayActive.Add(1)
 	defer e.replayActive.Add(-1)
 	e.inWALRecovery.Store(true)
 	defer e.inWALRecovery.Store(false)
 
 	ctx := context.Background()
-	releasedClaims := make(map[claimReleaseKey]struct{})
-	deletedInWAL := make(map[ulid.ULID]struct{})
 
 	replayRec := func(rec wal.Record) error {
 		if rec.ShardID != e.shardID {
@@ -2669,12 +2125,12 @@ func (e *Engine) replayFromWAL(
 		}
 		e.recovery.walRecords++
 		e.recovery.peakHotBytes = max(e.recovery.peakHotBytes, e.alloc.AllocatedBytes())
-		return e.applyWALRecord(ctx, rec, coldFlushedLSN, releasedClaims, deletedInWAL, true, false)
+		return e.applyWALRecord(ctx, rec, coldFlushedLSN, true, false)
 	}
-	// records below the checkpoint are durable in cold, in the spill store or
-	// in later RecCheckpoint records.  replaying them again rebuilds runs that
-	// were flushed and deleted long ago, which can fill the slab arena.
+	// records below the checkpoint are durable in cold. replaying them again
+	// rebuilds runs that were flushed and deleted long ago, which can fill the
+	// slab arena.
 	err := e.wal.ReplayShard(e.shardID, e.wal.Checkpoint(e.shardID), replayRec)
 	e.recovery.peakHotBytes = max(e.recovery.peakHotBytes, e.alloc.AllocatedBytes())
-	return deletedInWAL, err
+	return err
 }

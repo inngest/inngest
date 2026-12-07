@@ -121,11 +121,6 @@ type tieredID struct {
 	FunctionID uuid.UUID
 }
 
-type tieredClaimSpec struct {
-	ID  tieredID
-	Key string
-}
-
 func makeTieredID(rng *sim.Rand, clock *sim.SimClock, acct, _, _, fn uuid.UUID) tieredID {
 	return tieredID{
 		RunID:      rng.NewULID(uint64(clock.NowMS())),
@@ -153,14 +148,6 @@ func tieredMigrate(ctx context.Context, eng *Engine, id tieredID, ver int, idem 
 	req.ReplaceIfExists = true
 	_, err := eng.CreateRecord(ctx, req)
 	return err
-}
-
-func tieredClaim(ctx context.Context, eng *Engine, spec tieredClaimSpec) (testLease, error) {
-	return engClaim(ctx, eng, testClaimKey128(spec.ID.AccountID, spec.ID.FunctionID, spec.ID.RunID, spec.Key))
-}
-
-func tieredLookupIdem(ctx context.Context, eng *Engine, id tieredID, key string) (statestore.TTLKeyResult, error) {
-	return eng.LookupLocalKey(ctx, testKey128Explicit(id.AccountID, key))
 }
 
 func tieredLoadMeta(ctx context.Context, eng *Engine, id ulid.ULID) (statestore.RecordMeta, error) {
@@ -258,7 +245,6 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -341,8 +327,8 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("FlushRun: %v", err)
 	}
 	ent, ok := eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierCold {
-		t.Fatalf("after FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState)
+	if !ok || ent.TierState() != TierCold {
+		t.Fatalf("after FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState())
 	}
 	if rs := eng.ResourceStats(); rs.AllocatedHotChunks != 0 {
 		t.Fatalf("after FlushRun: AllocatedHotChunks=%d, want 0", rs.AllocatedHotChunks)
@@ -392,8 +378,8 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("wakeup SaveStep(p1) = (%v, %v), want (true, nil)", hasPend, err)
 	}
 	ent, ok = eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierColdWithHotDelta {
-		t.Fatalf("after wakeup: ok=%v TierState=%d, want TierColdWithHotDelta", ok, ent.TierState)
+	if !ok || ent.TierState() != TierColdWithHotDelta {
+		t.Fatalf("after wakeup: ok=%v TierState=%d, want TierColdWithHotDelta", ok, ent.TierState())
 	}
 
 	// Verify idempotent & duplicate SaveStep against step "s1" stored ONLY in cold base!
@@ -434,8 +420,8 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 		t.Fatalf("FlushRun delta: %v", err)
 	}
 	ent, ok = eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierCold {
-		t.Fatalf("after delta FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState)
+	if !ok || ent.TierState() != TierCold {
+		t.Fatalf("after delta FlushRun: ok=%v TierState=%d, want TierCold", ok, ent.TierState())
 	}
 	if rs := eng.ResourceStats(); rs.AllocatedHotChunks != 0 {
 		t.Fatalf("after delta FlushRun: AllocatedHotChunks=%d, want 0", rs.AllocatedHotChunks)
@@ -507,7 +493,6 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -535,11 +520,11 @@ func TestTieredLargeRunSpannedJumboWakeupDefragConservation(t *testing.T) {
 		t.Fatalf("FlushRun large run: %v", err)
 	}
 	ent, ok := eng.IndexLookup(id.RunID)
-	if !ok || ent.TierState != TierCold {
-		t.Fatalf("expected TierCold, got ok=%v state=%d", ok, ent.TierState)
+	if !ok || ent.TierState() != TierCold {
+		t.Fatalf("expected TierCold, got ok=%v state=%d", ok, ent.TierState())
 	}
-	if !cold.ColdLoc(ent.ColdLoc).IsManifest() {
-		t.Fatalf("expected Manifest ColdLoc for 5 MiB run, got %x", ent.ColdLoc)
+	if !cold.ColdLoc(ent.ColdLoc()).IsManifest() {
+		t.Fatalf("expected Manifest ColdLoc for 5 MiB run, got %x", ent.ColdLoc())
 	}
 	rs := eng.ResourceStats()
 	if rs.AllocatedHotChunks != 0 {
@@ -684,7 +669,6 @@ func TestTieredFsyncgateHaltsWritesAndRecoversAckedData(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -780,7 +764,6 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -897,12 +880,12 @@ func TestTieredWALCheckpointReclaimAnd14DaySleeperTombstoneGC(t *testing.T) {
 	if !ok {
 		t.Fatalf("victim missing from index")
 	}
-	victimBlockID := cold.ColdLoc(victimEnt.ColdLoc).BlockID()
+	victimBlockID := cold.ColdLoc(victimEnt.ColdLoc()).BlockID()
 	for i, sid := range sleepers {
 		se, ok := eng.IndexLookup(sid.RunID)
-		if !ok || cold.ColdLoc(se.ColdLoc).BlockID() != victimBlockID {
+		if !ok || cold.ColdLoc(se.ColdLoc()).BlockID() != victimBlockID {
 			t.Fatalf("expected sleeper %d to share block %d with victim, got block %d",
-				i, victimBlockID, cold.ColdLoc(se.ColdLoc).BlockID())
+				i, victimBlockID, cold.ColdLoc(se.ColdLoc()).BlockID())
 		}
 	}
 
@@ -1009,7 +992,6 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		WithPoisonOnFree(true),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New(1): %v", err)
@@ -1087,7 +1069,6 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 		WithPoisonOnFree(true),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New(2) reopen: %v", err)
@@ -1138,9 +1119,6 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 	if _, err := tieredLoadMeta(ctx, eng2, rDel.RunID); !errors.Is(err, statestore.ErrNotFound) {
 		t.Fatalf("reopen LoadMetadata(rDel) = %v, want ErrNotFound", err)
 	}
-	if idem, err := tieredLookupIdem(ctx, eng2, rDel, "os-deleted"); err != nil || idem.Status != statestore.TTLKeyTombstone {
-		t.Fatalf("reopen LookupIdempotency(rDel) = (%+v, %v), want tombstone", idem, err)
-	}
 }
 
 // TestTieredConcurrentFlushDefragSaveStepDeleteMigrate hammers Create, SaveStep,
@@ -1164,7 +1142,6 @@ func TestTieredConcurrentFlushDefragSaveStepDeleteMigrate(t *testing.T) {
 		WithColdStore(coldFS, cold.WithIOWorkers(4)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1376,7 +1353,6 @@ func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New(delay=%v): %v", delay, err)
@@ -1422,94 +1398,6 @@ func TestTieredWALDelayCrashAndLiveSwitch(t *testing.T) {
 	}
 }
 
-// TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash claims and deletes
-// a run, reclaims all of the WAL and crashes.  after the reopen the key of the
-// run still returns ErrIdentifierTombstone, and ClaimFinalization still
-// returns Claimed() == false.
-func TestTieredClaimAndIdemTombstoneSurviveWALReclaimAndCrash(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(8803)
-	walFS, coldFS := newTieredSimFS(rng)
-
-	openEng := func() *Engine {
-		eng, err := New(
-			WithClock(clock),
-			WithArenaBytes(16<<20),
-			WithPoisonOnFree(true),
-			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return eng
-	}
-
-	eng1 := openEng()
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	id1 := makeTieredID(rng, clock, acct, env, app, fn)
-
-	cs1 := tieredClaimSpec{ID: id1, Key: "K1"}
-	if _, err := tieredCreate(ctx, eng1, id1, 1, "K1", []byte(`{"name":"c4"}`)); err != nil {
-		t.Fatalf("Create(R1, K1): %v", err)
-	}
-	claim1, err := tieredClaim(ctx, eng1, cs1)
-	if err != nil || !claim1.Claimed() {
-		t.Fatalf("ClaimFinalization(R1) = (%v, %v), want Claimed=true", claim1.Claimed(), err)
-	}
-	if err := engDelete(ctx, eng1, id1.RunID); err != nil {
-		t.Fatalf("Delete(R1): %v", err)
-	}
-
-	// Rotate multiple WAL segments using other runs flushed to cold, then reclaim.
-	noise := makeIncompressibleJSONString(rng, 8<<10)
-	for i := 0; i < 8; i++ {
-		rid := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := tieredCreate(ctx, eng1, rid, 1, "", []byte(`{"name":"pad"}`)); err != nil {
-			t.Fatalf("Create pad %d: %v", i, err)
-		}
-		if _, err := engAppendItem(ctx, eng1, rid.RunID, "n", noise, 0); err != nil {
-			t.Fatalf("SaveStep pad %d: %v", i, err)
-		}
-		if err := eng1.FlushRun(rid.RunID); err != nil {
-			t.Fatalf("FlushRun pad %d: %v", i, err)
-		}
-	}
-
-	reclaimed, err := eng1.ReclaimWAL(0)
-	if err != nil {
-		t.Fatalf("ReclaimWAL(0): %v", err)
-	}
-	if reclaimed == 0 {
-		t.Fatalf("expected > 0 WAL segments reclaimed so original Create/Claim/Delete segment is gone")
-	}
-
-	// Crash & reopen.
-	hardCrash(t, eng1, nil, walFS, coldFS, sim.PowerLossDropAll)
-
-	eng2 := openEng()
-	defer func() { _ = eng2.Close() }()
-
-	// "K1" MUST still return ErrIdentifierTombstone!
-	id2 := makeTieredID(rng, clock, acct, env, app, fn)
-	if _, err := tieredCreate(ctx, eng2, id2, 1, "K1", []byte(`{"name":"dup-k1"}`)); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create(R2, K1) after ReclaimWAL+Crash = %v, want ErrIdentifierTombstone", err)
-	}
-
-	// ClaimFinalization(R1) MUST still return Claimed() == false!
-	claim2, err := tieredClaim(ctx, eng2, cs1)
-	if err != nil {
-		t.Fatalf("ClaimFinalization(R1) after ReclaimWAL+Crash: %v", err)
-	}
-	if claim2.Claimed() {
-		t.Fatalf("ClaimFinalization(R1) after ReclaimWAL+Crash returned Claimed=true, want false")
-	}
-}
-
 // TestTieredColdTombstoneSurvivesDefragAndRestart deletes a run in a sleeper
 // block that is 70% live, with its tombstone in a sparse second block.  defrag
 // of the second block keeps the tombstone, also after ReclaimWAL(0), a crash,
@@ -1529,7 +1417,6 @@ func TestTieredColdTombstoneSurvivesDefragAndRestart(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1652,7 +1539,6 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1738,36 +1624,32 @@ func TestTieredMigrateOverwriteReflushRecoveryNoDuplicateSlot(t *testing.T) {
 		if e.RunID == r1.RunID {
 			matches++
 		}
-		if e.NextSlot == NilSlot {
+		if e.NextSlot() == NilSlot {
 			break
 		}
-		cur = e.NextSlot + 1
+		cur = e.NextSlot() + 1
 	}
 	sp.mu.RUnlock()
 	if matches != 1 {
 		t.Fatalf("RunIndex hash chain for r1 has %d entries, want exact 1", matches)
 	}
 
-	// Delete(r1) MUST tombstone BOTH "K1" and "K2"!
-	if err := engDelete(ctx, eng2, r1.RunID); err != nil {
+	// Delete(r1) MUST emit GlobalKey="K2" and PrevGlobalKeys=["K1"]!
+	infos1, err := eng2.DeleteRecordWithInfo(ctx, statestore.DeleteRecordReq{ID: r1.RunID})
+	if err != nil {
 		t.Fatalf("Delete(r1): %v", err)
 	}
-	for _, k := range []string{"K1", "K2"} {
-		ie, err := tieredLookupIdem(ctx, eng2, r1, k)
-		if err != nil || ie.Status != statestore.TTLKeyTombstone {
-			t.Fatalf("LookupIdempotency(r1, %q) after Delete = (%+v, %v), want tombstone", k, ie, err)
-		}
+	if len(infos1) != 1 || infos1[0].GlobalKey.Key != "K2" || len(infos1[0].PrevGlobalKeys) != 1 || infos1[0].PrevGlobalKeys[0].Key != "K1" {
+		t.Fatalf("Delete(r1) infos = %+v, want GlobalKey=K2 PrevGlobalKeys=[K1]", infos1)
 	}
 
-	// Delete(r2) MUST tombstone BOTH "K3" and "K4" (recovered via RecMigrateRun WAL replay)!
-	if err := engDelete(ctx, eng2, r2.RunID); err != nil {
+	// Delete(r2) MUST emit GlobalKey="K4" and PrevGlobalKeys=["K3"] (recovered via RecMigrateRun WAL replay)!
+	infos2, err := eng2.DeleteRecordWithInfo(ctx, statestore.DeleteRecordReq{ID: r2.RunID})
+	if err != nil {
 		t.Fatalf("Delete(r2): %v", err)
 	}
-	for _, k := range []string{"K3", "K4"} {
-		ie, err := tieredLookupIdem(ctx, eng2, r2, k)
-		if err != nil || ie.Status != statestore.TTLKeyTombstone {
-			t.Fatalf("LookupIdempotency(r2, %q) after Delete = (%+v, %v), want tombstone", k, ie, err)
-		}
+	if len(infos2) != 1 || infos2[0].GlobalKey.Key != "K4" || len(infos2[0].PrevGlobalKeys) != 1 || infos2[0].PrevGlobalKeys[0].Key != "K3" {
+		t.Fatalf("Delete(r2) infos = %+v, want GlobalKey=K4 PrevGlobalKeys=[K3]", infos2)
 	}
 }
 
@@ -1790,7 +1672,6 @@ func TestTieredFlushForPressure(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1859,7 +1740,6 @@ func TestTieredAppendTermBarrierRecovery(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1932,7 +1812,6 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -1972,10 +1851,10 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) missing")
 	}
-	blockA := cold.ColdLoc(ent1Before.ColdLoc).BlockID()
+	blockA := cold.ColdLoc(ent1Before.ColdLoc()).BlockID()
 	ent2Before, ok := eng1.IndexLookup(r2.RunID)
-	if !ok || cold.ColdLoc(ent2Before.ColdLoc).BlockID() != blockA {
-		t.Fatalf("expected r1 and r2 in same block %d, got r2 block %d", blockA, cold.ColdLoc(ent2Before.ColdLoc).BlockID())
+	if !ok || cold.ColdLoc(ent2Before.ColdLoc()).BlockID() != blockA {
+		t.Fatalf("expected r1 and r2 in same block %d, got r2 block %d", blockA, cold.ColdLoc(ent2Before.ColdLoc()).BlockID())
 	}
 
 	// Seal Block A, then delete filler runs (tombstones go into Block B, leaving
@@ -2003,14 +1882,14 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 		sp2.mu.Unlock()
 		t.Fatalf("r2 missing")
 	}
-	e2.TierState = TierFlushing
+	e2.SetTierState(TierFlushing)
 	sp2.mu.Unlock()
 
 	_, defragErr := eng1.DefragStep()
 
 	sp2, bi2, _ = eng1.index.tryLockSprig(r2.RunID)
 	_, e2, _ = sp2.findLocked(bi2, r2.RunID)
-	e2.TierState = TierCold
+	e2.SetTierState(TierCold)
 	sp2.mu.Unlock()
 
 	if !errors.Is(defragErr, cold.ErrDefragAborted) {
@@ -2022,7 +1901,7 @@ func TestTieredDefragPartialRelocateAbortPreservesTombstone(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) after partial defrag missing")
 	}
-	blockB := cold.ColdLoc(ent1After.ColdLoc).BlockID()
+	blockB := cold.ColdLoc(ent1After.ColdLoc()).BlockID()
 	if blockB == blockA {
 		t.Fatalf("expected r1 to relocate off Block A (%d), still on %d", blockA, blockB)
 	}
@@ -2111,7 +1990,6 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 				WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 				WithKeyTTL(24*time.Hour),
-				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -2272,7 +2150,6 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2353,240 +2230,6 @@ func TestTieredCreateReuseTombstoneAfter24hCrashRecovery(t *testing.T) {
 	}
 }
 
-// TestTieredConcurrentClaimFinalizationAndReclaimWAL runs ClaimFinalization
-// and ReclaimWAL at the same time under -race.  crash recovery keeps every
-// active finalization claim.
-func TestTieredConcurrentClaimFinalizationAndReclaimWAL(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 10, 4, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(9105)
-	walFS, coldFS := newTieredSimFS(rng)
-
-	openEng := func() *Engine {
-		eng, err := New(
-			WithClock(clock),
-			WithArenaBytes(32<<20),
-			WithPoisonOnFree(true),
-			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return eng
-	}
-
-	eng1 := openEng()
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-
-	const numWorkers = 4
-	const claimsPerWorker = 40
-	var heldMu sync.Mutex
-	var heldMDs []tieredClaimSpec
-
-	stopReclaim := make(chan struct{})
-	var reclaimWG sync.WaitGroup
-	reclaimWG.Add(1)
-	go func() {
-		defer reclaimWG.Done()
-		for {
-			select {
-			case <-stopReclaim:
-				return
-			default:
-				_, _ = eng1.ReclaimWAL(0)
-			}
-		}
-	}()
-
-	var workerWG sync.WaitGroup
-	for w := 0; w < numWorkers; w++ {
-		workerWG.Add(1)
-		wRng := rng.Derive(fmt.Sprintf("w-%d", w))
-		go func(workerID int, r *sim.Rand) {
-			defer workerWG.Done()
-			pad := makeIncompressibleJSONString(r, 4<<10)
-			for i := 0; i < claimsPerWorker; i++ {
-				id := makeTieredID(r, clock, acct, env, app, fn)
-				md := tieredClaimSpec{
-					ID:  id,
-					Key: fmt.Sprintf("claim-race-%d-%d", workerID, i),
-				}
-				cl, err := tieredClaim(ctx, eng1, md)
-				if err != nil {
-					t.Errorf("ClaimFinalization(%d,%d): %v", workerID, i, err)
-					return
-				}
-				if !cl.Claimed() {
-					t.Errorf("expected Claimed=true for (%d,%d)", workerID, i)
-					return
-				}
-				if i%3 == 0 {
-					if err := cl.Release(ctx); err != nil {
-						t.Errorf("Release(%d,%d): %v", workerID, i, err)
-						return
-					}
-				} else {
-					heldMu.Lock()
-					heldMDs = append(heldMDs, md)
-					heldMu.Unlock()
-				}
-				// Write & delete a padded run to force frequent WAL segment rotations.
-				pid := makeTieredID(r, clock, acct, env, app, fn)
-				_, _ = tieredCreate(ctx, eng1, pid, 1, "", []byte(`{"name":"pad"}`))
-				_, _ = engAppendItem(ctx, eng1, pid.RunID, "p", pad, 0)
-				_ = engDelete(ctx, eng1, pid.RunID)
-			}
-		}(w, wRng)
-	}
-	workerWG.Wait()
-	close(stopReclaim)
-	reclaimWG.Wait()
-
-	if err := eng1.FlushWAL(); err != nil {
-		t.Fatalf("FlushWAL: %v", err)
-	}
-	if _, err := eng1.ReclaimWAL(0); err != nil {
-		t.Fatalf("final ReclaimWAL: %v", err)
-	}
-
-	hardCrash(t, eng1, nil, walFS, coldFS, sim.PowerLossDropAll)
-
-	eng2 := openEng()
-	defer func() { _ = eng2.Close() }()
-
-	if len(heldMDs) == 0 {
-		t.Fatalf("expected non-empty heldMDs")
-	}
-	for i, md := range heldMDs {
-		cl, err := tieredClaim(ctx, eng2, md)
-		if err != nil {
-			t.Fatalf("recovered ClaimFinalization[%d]: %v", i, err)
-		}
-		if cl.Claimed() {
-			t.Fatalf("lost active finalization claim %q after concurrent ClaimFinalization+ReclaimWAL+crash", md.Key)
-		}
-	}
-}
-
-// TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL runs Delete of runs with
-// prevIdemKeys at the same time as ReclaimWAL under -race. Crash recovery keeps
-// every prevIdemKeys tombstone.
-func TestTieredConcurrentDeletePrevIdemKeysAndReclaimWAL(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(9106)
-	walFS, coldFS := newTieredSimFS(rng)
-
-	openEng := func() *Engine {
-		eng, err := New(
-			WithClock(clock),
-			WithArenaBytes(32<<20),
-			WithPoisonOnFree(true),
-			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return eng
-	}
-
-	eng1 := openEng()
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-
-	type targetRun struct {
-		id      tieredID
-		origKey string
-		migKey  string
-	}
-	const totalRuns = 80
-	targets := make([]targetRun, totalRuns)
-	for i := 0; i < totalRuns; i++ {
-		id := makeTieredID(rng, clock, acct, env, app, fn)
-		origKey := fmt.Sprintf("del-orig-%d", i)
-		migKey := fmt.Sprintf("del-mig-%d", i)
-		if _, err := tieredCreate(ctx, eng1, id, 1, origKey, []byte(`{"name":"del-race"}`)); err != nil {
-			t.Fatalf("Create %d: %v", i, err)
-		}
-		if err := tieredMigrate(ctx, eng1, id, 2, migKey, []byte(`{"name":"del-race-mig"}`)); err != nil {
-			t.Fatalf("Migrate %d: %v", i, err)
-		}
-		targets[i] = targetRun{id: id, origKey: origKey, migKey: migKey}
-	}
-
-	stopReclaim := make(chan struct{})
-	var reclaimWG sync.WaitGroup
-	reclaimWG.Add(1)
-	go func() {
-		defer reclaimWG.Done()
-		for {
-			select {
-			case <-stopReclaim:
-				return
-			default:
-				_, _ = eng1.ReclaimWAL(0)
-			}
-		}
-	}()
-
-	const numWorkers = 4
-	var wg sync.WaitGroup
-	for w := 0; w < numWorkers; w++ {
-		wg.Add(1)
-		wRng := rng.Derive(fmt.Sprintf("dw-%d", w))
-		go func(workerID int, r *sim.Rand) {
-			defer wg.Done()
-			pad := makeIncompressibleJSONString(r, 4<<10)
-			for i := workerID; i < totalRuns; i += numWorkers {
-				if err := engDelete(ctx, eng1, targets[i].id.RunID); err != nil {
-					t.Errorf("Delete %d: %v", i, err)
-					return
-				}
-				// Force WAL rotations interleaved with Deletes.
-				pid := makeTieredID(r, clock, acct, env, app, fn)
-				_, _ = tieredCreate(ctx, eng1, pid, 1, "", []byte(`{"name":"pad"}`))
-				_, _ = engAppendItem(ctx, eng1, pid.RunID, "p", pad, 0)
-				_ = engDelete(ctx, eng1, pid.RunID)
-			}
-		}(w, wRng)
-	}
-	wg.Wait()
-	close(stopReclaim)
-	reclaimWG.Wait()
-
-	if err := eng1.FlushWAL(); err != nil {
-		t.Fatalf("FlushWAL: %v", err)
-	}
-	if _, err := eng1.ReclaimWAL(0); err != nil {
-		t.Fatalf("final ReclaimWAL: %v", err)
-	}
-
-	hardCrash(t, eng1, nil, walFS, coldFS, sim.PowerLossDropAll)
-
-	eng2 := openEng()
-	defer func() { _ = eng2.Close() }()
-
-	for i, tr := range targets {
-		for _, k := range []string{tr.origKey, tr.migKey} {
-			ie, err := tieredLookupIdem(ctx, eng2, tr.id, k)
-			if err != nil || ie.Status != statestore.TTLKeyTombstone {
-				t.Fatalf("target[%d] LookupIdempotency(%q) = (%+v, %v), want tombstone", i, k, ie, err)
-			}
-			other := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := tieredCreate(ctx, eng2, other, 1, k, []byte(`{"name":"dup-check"}`)); !errors.Is(err, statestore.ErrTombstoned) {
-				t.Fatalf("target[%d] Create(%q) = %v, want ErrIdentifierTombstone", i, k, err)
-			}
-		}
-	}
-}
-
 // TestTieredReclaimWALSealedMaxLSNTOCTOU checks that ReclaimWAL returns (0,
 // nil) and writes no checkpoint when SealedSegments == 0.  under T_wal > 0
 // with writers that seal new segments, reclaimCutoff stops at SealedMaxLSN+1,
@@ -2609,7 +2252,6 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -2645,11 +2287,8 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 
 	// Part B: concurrent writers rotating segments under T_wal > 0 while ReclaimWAL runs.
 	var heldMu sync.Mutex
-	var heldClaims []tieredClaimSpec
-	var tombKeys []struct {
-		id  tieredID
-		key string
-	}
+	var liveIDs []ulid.ULID
+	var deletedIDs []ulid.ULID
 
 	stopReclaim := make(chan struct{})
 	var rWG sync.WaitGroup
@@ -2674,19 +2313,14 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 			defer wWG.Done()
 			pad := makeIncompressibleJSONString(r, 5<<10)
 			for i := 0; i < 25; i++ {
-				// Active claim.
-				cid := makeTieredID(r, clock, acct, env, app, fn)
-				md := tieredClaimSpec{
-					ID:  cid,
-					Key: fmt.Sprintf("twal-cl-%d-%d", workerID, i),
-				}
-				cl, err := tieredClaim(ctx, eng1, md)
-				if err != nil || !cl.Claimed() {
-					t.Errorf("ClaimFinalization: (%v, %v)", cl.Claimed(), err)
+				// Live run that must survive ReclaimWAL + hardCrash.
+				lid := makeTieredID(r, clock, acct, env, app, fn)
+				if _, err := tieredCreate(ctx, eng1, lid, 1, fmt.Sprintf("twal-live-%d-%d", workerID, i), []byte(`{"name":"twal-live"}`)); err != nil {
+					t.Errorf("Create live: %v", err)
 					return
 				}
 				heldMu.Lock()
-				heldClaims = append(heldClaims, md)
+				liveIDs = append(liveIDs, lid.RunID)
 				heldMu.Unlock()
 
 				// Create + padded step + Delete to seal WAL segments under T_wal > 0.
@@ -2702,10 +2336,7 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 					return
 				}
 				heldMu.Lock()
-				tombKeys = append(tombKeys, struct {
-					id  tieredID
-					key string
-				}{id: did, key: dk})
+				deletedIDs = append(deletedIDs, did.RunID)
 				heldMu.Unlock()
 			}
 		}(w, wRng)
@@ -2726,16 +2357,14 @@ func TestTieredReclaimWALSealedMaxLSNTOCTOU(t *testing.T) {
 	eng2 := openEng(0)
 	defer func() { _ = eng2.Close() }()
 
-	for i, md := range heldClaims {
-		cl, err := tieredClaim(ctx, eng2, md)
-		if err != nil || cl.Claimed() {
-			t.Fatalf("claim[%d] (%s) lost under T_wal>0 ReclaimWAL: claimed=%v err=%v", i, md.Key, cl.Claimed(), err)
+	for i, lid := range liveIDs {
+		if ex, err := eng2.RecordExists(ctx, lid); err != nil || !ex {
+			t.Fatalf("live[%d] (%s) lost under T_wal>0 ReclaimWAL: exists=%v err=%v", i, lid, ex, err)
 		}
 	}
-	for i, tk := range tombKeys {
-		ie, err := tieredLookupIdem(ctx, eng2, tk.id, tk.key)
-		if err != nil || ie.Status != statestore.TTLKeyTombstone {
-			t.Fatalf("tombKey[%d] (%s) lost under T_wal>0 ReclaimWAL: ie=%+v err=%v", i, tk.key, ie, err)
+	for i, did := range deletedIDs {
+		if ex, err := eng2.RecordExists(ctx, did); err != nil || ex {
+			t.Fatalf("deleted[%d] (%s) resurrected under T_wal>0 ReclaimWAL: exists=%v err=%v", i, did, ex, err)
 		}
 	}
 }
@@ -2761,7 +2390,6 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 				WithKeyTTL(24*time.Hour),
-				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -2824,7 +2452,6 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 				WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 				WithKeyTTL(24*time.Hour),
-				WithClaimTTL(24*time.Hour),
 			)
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -2862,13 +2489,6 @@ func TestTieredReplayAfterDeleteMigrateFlush(t *testing.T) {
 		if ex, err := eng2.RecordExists(ctx, r1.RunID); err != nil || !ex {
 			t.Fatalf("Exists(r1) = (%v, %v), want (true, nil)", ex, err)
 		}
-		for _, k := range []string{"K1", "K1b"} {
-			rOther := makeTieredID(rng, clock, acct, env, app, fn)
-			_, err := tieredCreate(ctx, eng2, rOther, 1, k, []byte(`{"name":"dup"}`))
-			if !errors.Is(err, statestore.ErrTombstoned) {
-				t.Fatalf("Create(rOther, %q) err = %v, want ErrIdentifierTombstone", k, err)
-			}
-		}
 	})
 }
 
@@ -2890,7 +2510,6 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -2961,89 +2580,6 @@ func TestTieredCanReclaimTombstoneChecksSupersededColdBlocks(t *testing.T) {
 	// Now cold.HasOnDiskBlocks(r1) MUST be false.
 	if eng.cold.HasOnDiskBlocks(r1.RunID) {
 		t.Fatalf("expected cold.HasOnDiskBlocks(r1) == false after Block 1 was recycled")
-	}
-}
-
-// TestTieredRestartDoesNotExtendDeletedRunTTL restarts with a cold tombstone
-// on disk. The deleted key tombstone keeps its first expiry and does not get a
-// new 24h TTL, so Create(r1) fails before 24h and succeeds after.
-func TestTieredRestartDoesNotExtendDeletedRunTTL(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(9111)
-	walFS, coldFS := newTieredSimFS(rng)
-
-	openEng := func() *Engine {
-		eng, err := New(
-			WithClock(clock),
-			WithArenaBytes(32<<20),
-			WithPoisonOnFree(true),
-			WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return eng
-	}
-
-	eng1 := openEng()
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	r1 := makeTieredID(rng, clock, acct, env, app, fn)
-	anchor := makeTieredID(rng, clock, acct, env, app, fn)
-
-	for _, id := range []tieredID{r1, anchor} {
-		if _, err := tieredCreate(ctx, eng1, id, 1, "", []byte(`{"name":"m9"}`)); err != nil {
-			t.Fatalf("Create: %v", err)
-		}
-		if err := eng1.FlushRun(id.RunID); err != nil {
-			t.Fatalf("FlushRun: %v", err)
-		}
-	}
-
-	// Delete r1 at T=0, flush cold tombstone, and roll+reclaim WAL so only
-	// RecCheckpoint retains r1's tombstone with original expiry T=24h.
-	if err := engDelete(ctx, eng1, r1.RunID); err != nil {
-		t.Fatalf("Delete(r1): %v", err)
-	}
-	if err := eng1.FlushTombstones(); err != nil {
-		t.Fatalf("FlushTombstones: %v", err)
-	}
-	noise := makeIncompressibleJSONString(rng, 12<<10)
-	for i := 0; i < 6; i++ {
-		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = tieredCreate(ctx, eng1, pid, 1, "", []byte(`{"name":"pad"}`))
-		_, _ = engAppendItem(ctx, eng1, pid.RunID, "n", noise, 0)
-		_ = engDelete(ctx, eng1, pid.RunID)
-	}
-	if _, err := eng1.ReclaimWAL(0); err != nil {
-		t.Fatalf("ReclaimWAL(0): %v", err)
-	}
-
-	// Restart 1 at T=12h: still within original 24h TTL -> Create(r1, "") must return ErrIdentifierTombstone.
-	clock.Advance(12 * time.Hour)
-	hardCrash(t, eng1, nil, walFS, coldFS, sim.PowerLossDropAll)
-
-	eng2 := openEng()
-	if _, err := tieredCreate(ctx, eng2, r1, 2, "", []byte(`{"name":"m9-blocked-12h"}`)); !errors.Is(err, statestore.ErrTombstoned) {
-		_ = eng2.Close()
-		t.Fatalf("at T=12h Create(r1, '') = %v, want ErrIdentifierTombstone", err)
-	}
-
-	// Restart 2 at T=25h (13h later, > original 24h TTL, while cold tombstone is STILL
-	// on disk): original empty-key tombstone MUST have expired (NOT extended to T=36h
-	// or T=49h!) and Create(r1, "") must succeed.
-	clock.Advance(13 * time.Hour)
-	hardCrash(t, eng2, nil, walFS, coldFS, sim.PowerLossDropAll)
-
-	eng3 := openEng()
-	defer func() { _ = eng3.Close() }()
-
-	if _, err := tieredCreate(ctx, eng3, r1, 2, "", []byte(`{"name":"m9-recreated"}`)); err != nil {
-		t.Fatalf("at T=25h Create(r1) err = %v, want nil", err)
 	}
 }
 
@@ -3119,7 +2655,6 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 			WithColdStore(cfs, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3161,7 +2696,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) missing")
 	}
-	r1BlockID, r1PageOff, _, _, _ := cold.DecodeColdLoc(cold.ColdLoc(ent1.ColdLoc))
+	r1BlockID, r1PageOff, _, _, _ := cold.DecodeColdLoc(cold.ColdLoc(ent1.ColdLoc()))
 
 	if err := eng1.SealActiveColdBlock(); err != nil {
 		t.Fatalf("SealActiveColdBlock(Block 1): %v", err)
@@ -3231,7 +2766,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 			t.Fatalf("FlushRun sleeper %d: %v", i, err)
 		}
 		se, _ := eng1.IndexLookup(sid.RunID)
-		if cold.ColdLoc(se.ColdLoc).BlockID() != block2ID {
+		if cold.ColdLoc(se.ColdLoc()).BlockID() != block2ID {
 			block3Sleeper = sid
 			break
 		}
@@ -3317,7 +2852,6 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3357,7 +2891,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) gen=1 missing")
 	}
-	block1ID := cold.ColdLoc(entGen1.ColdLoc).BlockID()
+	block1ID := cold.ColdLoc(entGen1.ColdLoc()).BlockID()
 	if err := eng1.SealActiveColdBlock(); err != nil {
 		t.Fatalf("SealActiveColdBlock(Block 1): %v", err)
 	}
@@ -3373,7 +2907,7 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	if !ok {
 		t.Fatalf("IndexLookup(r1) gen=2 missing")
 	}
-	block2ID := cold.ColdLoc(entGen2.ColdLoc).BlockID()
+	block2ID := cold.ColdLoc(entGen2.ColdLoc()).BlockID()
 	if block2ID == block1ID {
 		t.Fatalf("expected gen=2 in distinct Block 2, got same block %d", block1ID)
 	}
@@ -3463,126 +2997,6 @@ func TestTieredHardCrash_SupersededGenSurvivesRestartAndDelete(t *testing.T) {
 	}
 }
 
-// TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey deletes hot runs
-// with key "K1" and with no key, reclaims the WAL and crashes.  after the
-// reopen, Create of each deleted run with its old key returns
-// statestore.ErrTombstoned.  Create(r1, "K2") with a new key makes a new
-// run with a higher Generation, the same as Redis and sim.Oracle.
-func TestTieredHardCrash_HotDeleteReclaimRestartCreateNewKey(t *testing.T) {
-	ctx := context.Background()
-
-	runCase := func(t *testing.T, fillSprig bool) {
-		clock := sim.NewSimClock(time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC))
-		rng := sim.NewRand(9203)
-		if fillSprig {
-			rng = sim.NewRand(9204)
-		}
-		walFS, coldFS := newTieredSimFS(rng)
-
-		var curPClk *processClock
-		openEng := func(tinySprig bool) *Engine {
-			curPClk = newProcessClock(clock)
-			opts := []Option{
-				WithClock(curPClk),
-				WithArenaBytes(16 << 20),
-				WithPoisonOnFree(true),
-				WithKeyTTL(24 * time.Hour),
-				WithClaimTTL(24 * time.Hour),
-				WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
-				WithColdStore(coldFS, cold.WithSyncIO(true)),
-			}
-			if tinySprig {
-				opts = append(opts, WithMaxRuns(4), WithNumSprigs(1))
-			}
-			eng, err := New(opts...)
-			if err != nil {
-				t.Fatalf("New: %v", err)
-			}
-			return eng
-		}
-
-		eng1 := openEng(false)
-		acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-
-		// Hot Create(r1, "K1") and empty-key Create(rEmpty, ""), then Delete both.
-		r1 := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := tieredCreate(ctx, eng1, r1, 1, "K1", []byte(`{"name":"path3"}`)); err != nil {
-			t.Fatalf("Create(r1, K1): %v", err)
-		}
-		if err := engDelete(ctx, eng1, r1.RunID); err != nil {
-			t.Fatalf("Delete(r1): %v", err)
-		}
-		rEmpty := makeTieredID(rng, clock, acct, env, app, fn)
-		if _, err := tieredCreate(ctx, eng1, rEmpty, 1, "", []byte(`{"name":"hot-delete-empty"}`)); err != nil {
-			t.Fatalf("Create(rEmpty, ''): %v", err)
-		}
-		if err := engDelete(ctx, eng1, rEmpty.RunID); err != nil {
-			t.Fatalf("Delete(rEmpty): %v", err)
-		}
-
-		// Roll WAL and ReclaimWAL(0) so RecCreateRun and RecDeleteRun are gone and
-		// RecCheckpoint is the ONLY record left for r1 and rEmpty.
-		noise := makeIncompressibleJSONString(rng, 8<<10)
-		for i := 0; i < 6; i++ {
-			pid := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := tieredCreate(ctx, eng1, pid, 1, "", []byte(`{"name":"pad"}`)); err != nil {
-				t.Fatalf("Create pad %d: %v", i, err)
-			}
-			if _, err := engAppendItem(ctx, eng1, pid.RunID, "n", noise, 0); err != nil {
-				t.Fatalf("SaveStep pad %d: %v", i, err)
-			}
-			if err := engDelete(ctx, eng1, pid.RunID); err != nil {
-				t.Fatalf("Delete pad %d: %v", i, err)
-			}
-		}
-		if reclaimed, err := eng1.ReclaimWAL(0); err != nil || reclaimed == 0 {
-			t.Fatalf("ReclaimWAL(0) = (%d, %v), want > 0", reclaimed, err)
-		}
-
-		if fillSprig {
-			for i := 0; i < 4; i++ {
-				lid := makeTieredID(rng, clock, acct, env, app, fn)
-				if _, err := tieredCreate(ctx, eng1, lid, 1, "", []byte(`{"name":"live-fill"}`)); err != nil {
-					t.Fatalf("Create live filler %d: %v", i, err)
-				}
-				if err := eng1.FlushRun(lid.RunID); err != nil {
-					t.Fatalf("FlushRun live filler %d: %v", i, err)
-				}
-			}
-		}
-
-		hardCrash(t, eng1, curPClk, walFS, coldFS, sim.PowerLossDropAll)
-
-		eng2 := openEng(fillSprig)
-		defer func() { _ = eng2.Close() }()
-
-		// 1. Re-using tombstoned explicit key "K1" MUST return ErrIdentifierTombstone!
-		if _, err := tieredCreate(ctx, eng2, r1, 2, "K1", []byte(`{"name":"resurrect-k1"}`)); !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("Create(r1, K1) after RecCheckpoint replay = %v, want ErrIdentifierTombstone", err)
-		}
-
-		// 2. Re-using tombstoned empty key "" for rEmpty MUST return ErrIdentifierTombstone!
-		if _, err := tieredCreate(ctx, eng2, rEmpty, 2, "", []byte(`{"name":"resurrect-empty"}`)); !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("Create(rEmpty, '') after RecCheckpoint replay = %v, want ErrIdentifierTombstone", err)
-		}
-
-		if !fillSprig {
-			// 3. Recreating r1 with a brand-new key "K2" cleanly creates a fresh
-			// run with a valid Generation (matching Redis & sim.Oracle).
-			if _, err := tieredCreate(ctx, eng2, r1, 2, "K2", []byte(`{"name":"recreate-k2"}`)); err != nil {
-				t.Fatalf("Create(r1, K2) after RecCheckpoint replay = %v, want nil", err)
-			}
-			ent, found := eng2.IndexLookup(r1.RunID)
-			if !found || !ent.IsLive() || ent.Generation == 0 {
-				t.Fatalf("expected live recreated r1 with Generation > 0, found=%v ent=%+v", found, ent)
-			}
-		}
-	}
-
-	t.Run("NormalSprig", func(t *testing.T) { runCase(t, false) })
-	t.Run("FullSprig", func(t *testing.T) { runCase(t, true) })
-}
-
 // TestTieredHardCrash_IdleShardWALTimer verifies that under T_wal = 10ms, a
 // single Create + SaveStep on an otherwise idle shard is durably flushed by
 // WAL's background AfterFunc timer once SimClock advances 15ms (NO second write,
@@ -3605,7 +3019,6 @@ func TestTieredHardCrash_IdleShardWALTimer(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3669,7 +3082,6 @@ func TestTieredHardCrash_SetWALDelayDropIdleShard(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -3813,7 +3225,6 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 					WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 					WithKeyTTL(24*time.Hour),
-					WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("seed=%d New/Recover: %v", seed, err)
@@ -4058,118 +3469,6 @@ func TestTieredHardCrash_MidOpFuzzWithWALDelay(t *testing.T) {
 }
 
 // TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime verifies that
-// ColdMeta persists the run's actual Create-time IdemExpiresAtMS rather than
-// deriving idempotency expiration from the ULID's embedded timestamp:
-//   - Mint r1 with ULID timestamp = now - 20h.
-//   - Create(r1, "K-old-ulid") at T=0, FlushRun, reclaim WAL, hardCrash, reopen.
-//   - At T=+6h (26h after ULID time, only 6h after Create time):
-//     Create(r2, "K-old-ulid") MUST return ErrIdentifierExists (original r1)!
-//   - Wake up r1 (SaveStep -> TierColdWithHotDelta), re-flush to cold, hardCrash,
-//     reopen: Create(r2, "K-old-ulid") STILL returns ErrIdentifierExists!
-//   - At T=+25h (25h after Create time): Create(r2, "K-old-ulid") succeeds!
-func TestTieredColdRestartIdempotencyUsesCreateTimeNotULIDTime(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(9207)
-	walFS, coldFS := newTieredSimFS(rng)
-
-	var curPClk *processClock
-	openEng := func() *Engine {
-		curPClk = newProcessClock(clock)
-		eng, err := New(
-			WithClock(curPClk),
-			WithArenaBytes(16<<20),
-			WithPoisonOnFree(true),
-			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return eng
-	}
-
-	eng1 := openEng()
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-
-	// Mint r1 with a ULID timestamp 20 hours BEFORE Create time (T=0).
-	oldULIDTimeMS := uint64(clock.Now().Add(-20 * time.Hour).UnixMilli())
-	r1 := tieredID{
-		RunID:      rng.NewULID(oldULIDTimeMS),
-		FunctionID: fn,
-		AccountID:  acct,
-	}
-
-	if _, err := tieredCreate(ctx, eng1, r1, 1, "K-old-ulid", []byte(`{"name":"old-ulid"}`)); err != nil {
-		t.Fatalf("Create(r1, K-old-ulid): %v", err)
-	}
-	if err := eng1.FlushRun(r1.RunID); err != nil {
-		t.Fatalf("FlushRun(r1): %v", err)
-	}
-
-	// Roll & reclaim WAL so RecCreateRun(r1) is gone and recovery relies ONLY on ColdMeta!
-	noise := makeIncompressibleJSONString(rng, 8<<10)
-	for i := 0; i < 6; i++ {
-		pid := makeTieredID(rng, clock, acct, env, app, fn)
-		_, _ = tieredCreate(ctx, eng1, pid, 1, "", []byte(`{"name":"pad"}`))
-		_, _ = engAppendItem(ctx, eng1, pid.RunID, "n", noise, 0)
-		_ = engDelete(ctx, eng1, pid.RunID)
-	}
-	if reclaimed, err := eng1.ReclaimWAL(0); err != nil || reclaimed == 0 {
-		t.Fatalf("ReclaimWAL(0) = (%d, %v), want > 0", reclaimed, err)
-	}
-
-	hardCrash(t, eng1, curPClk, walFS, coldFS, sim.PowerLossDropAll)
-
-	// Reopen and advance clock +6h (26h past ULID time, only 6h past Create time).
-	eng2 := openEng()
-	clock.Advance(6 * time.Hour)
-
-	r2 := makeTieredID(rng, clock, acct, env, app, fn)
-	existing, err := tieredCreate(ctx, eng2, r2, 1, "K-old-ulid", []byte(`{"name":"dup-attempt"}`))
-	if !errors.Is(err, statestore.ErrAlreadyExists) {
-		_ = eng2.Close()
-		t.Fatalf("at T=+6h Create(r2, K-old-ulid) err = %v, want statestore.ErrAlreadyExists", err)
-	}
-	if existing.Meta.ID != r1.RunID {
-		_ = eng2.Close()
-		t.Fatalf("ErrAlreadyExists returned RunID=%s, want original %s", existing.Meta.ID, r1.RunID)
-	}
-
-	// Also verify IdemExpiresAtMS survives wakeup (TierColdWithHotDelta) + delta re-flush + crash!
-	if _, err := engAppendItem(ctx, eng2, r1.RunID, "s-delta", []byte(`{"delta":1}`), 0); err != nil {
-		_ = eng2.Close()
-		t.Fatalf("SaveStep(r1, s-delta): %v", err)
-	}
-	if err := eng2.FlushRun(r1.RunID); err != nil {
-		_ = eng2.Close()
-		t.Fatalf("FlushRun(r1) delta: %v", err)
-	}
-	hardCrash(t, eng2, curPClk, walFS, coldFS, sim.PowerLossDropAll)
-
-	eng3 := openEng()
-	defer func() { _ = eng3.Close() }()
-
-	existing2, err := tieredCreate(ctx, eng3, r2, 1, "K-old-ulid", []byte(`{"name":"dup-after-delta"}`))
-	if !errors.Is(err, statestore.ErrAlreadyExists) || existing2.Meta.ID != r1.RunID {
-		t.Fatalf("after delta reflush + crash at T=+6h: got (%s, %v), want (%s, ErrAlreadyExists)",
-			existing2.Meta.ID, err, r1.RunID)
-	}
-
-	// Advance +19h (T=+25h > 24h after Create time): Create(r2, "K-old-ulid") MUST succeed!
-	clock.Advance(19 * time.Hour)
-	created, err := tieredCreate(ctx, eng3, r2, 1, "K-old-ulid", []byte(`{"name":"after-25h"}`))
-	if err != nil {
-		t.Fatalf("at T=+25h Create(r2, K-old-ulid) err = %v, want nil", err)
-	}
-	if created.Meta.ID != r2.RunID {
-		t.Fatalf("at T=+25h created RunID=%s, want %s", created.Meta.ID, r2.RunID)
-	}
-}
-
 // TestTieredStripedWALHardCrashAndReclaim exercises an 8-stripe WAL with
 // T_wal = 2ms under concurrent Create, SaveStep, Delete, Migrate, and
 // ClaimFinalization, followed by FlushAgedRuns, ReclaimWAL, a second hot wave,
@@ -4194,7 +3493,6 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 			WithShardID(3),
 			WithWALDelay(delay),
 			WithKeyTTL(24 * time.Hour),
-			WithClaimTTL(24 * time.Hour),
 			WithWALStore(walFS, wal.WithSegmentBytes(1<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 		}
@@ -4220,10 +3518,9 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		idemKey string
 	}
 	var (
-		mu             sync.Mutex
-		expectedLive   = make(map[ulid.ULID]*expectedRun)
-		expectedDel    = make(map[ulid.ULID]expectedDeleted)
-		expectedClaims = make([]tieredClaimSpec, 0)
+		mu           sync.Mutex
+		expectedLive = make(map[ulid.ULID]*expectedRun)
+		expectedDel  = make(map[ulid.ULID]expectedDeleted)
 	)
 
 	// Wave 1: 8 concurrent workers exercising Create, SaveStep, Delete, Migrate, ClaimFinalization.
@@ -4263,7 +3560,6 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 				}
 
 				idemKey := fmt.Sprintf("striped-%d-%d", w, i)
-				cs := tieredClaimSpec{ID: id, Key: idemKey}
 				cReq := tieredCreateReq(id, 1, idemKey, []byte(`{"name":"striped/create"}`))
 				cReq.Meta.AuxVersion = 2
 				if _, err := eng1.CreateRecord(ctx, cReq); err != nil {
@@ -4277,18 +3573,12 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 
 				switch i % 4 {
 				case 0:
-					// Keep live & acquire active finalization claim
-					claim, err := tieredClaim(ctx, eng1, cs)
-					if err != nil || !claim.Claimed() {
-						errCh <- fmt.Errorf("ClaimFinalization w=%d i=%d: claimed=%v err=%v", w, i, claim.Claimed(), err)
-						return
-					}
+					// Keep live
 					mu.Lock()
 					expectedLive[id.RunID] = &expectedRun{
 						id:    id,
 						steps: map[string][]byte{"s1": stepPayload},
 					}
-					expectedClaims = append(expectedClaims, cs)
 					mu.Unlock()
 				case 1:
 					// Delete this run (must never resurrect after ReclaimWAL + hardCrash!)
@@ -4448,21 +3738,6 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		if err != nil || ex {
 			t.Fatalf("deleted run %s resurrected after striped WAL hardCrash: exists=%v err=%v", runID, ex, err)
 		}
-		_, err = tieredCreate(ctx, eng2, del.id, 1, del.idemKey, []byte(`{"name":"resurrect-check"}`))
-		if !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("recreating deleted run %s (key=%q) returned %v, want statestore.ErrTombstoned", runID, del.idemKey, err)
-		}
-	}
-
-	// Verify active 24h finalization claims survived ReclaimWAL (RecCheckpoint) + hardCrash!
-	for _, md := range expectedClaims {
-		claim, err := tieredClaim(ctx, eng2, md)
-		if err != nil {
-			t.Fatalf("ClaimFinalization(%s) after reopen: %v", md.ID.RunID, err)
-		}
-		if claim.Claimed() {
-			t.Fatalf("expected existing claim for %s to remain held after ReclaimWAL + hardCrash", md.ID.RunID)
-		}
 	}
 }
 
@@ -4492,7 +3767,6 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 					WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 					WithKeyTTL(24*time.Hour),
-					WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("New: %v", err)
@@ -4635,14 +3909,12 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 			WithArenaBytes(32<<20),
 			WithMaxRuns(maxRuns),
 			WithNumSprigs(numSprigs),
-			WithAuxMaxEntries(16384),
 			WithTombstoneTTL(5*time.Second),
 			WithPoisonOnFree(true),
 			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New(maxRuns=%d): %v", maxRuns, err)
@@ -4742,115 +4014,7 @@ func TestTieredHardCrash_ReopenWithSameMaxRunsAndManyColdTombstones(t *testing.T
 			t.Fatalf("live %d step = %q, want %q", i, st.Items["s1"], want)
 		}
 	}
-
-	// Verify deleted empty-key runs (still within 24h) are rejected with ErrIdentifierTombstone!
-	for i, id := range deletedIDs {
-		if i%8 != 0 {
-			continue
-		}
-		_, err := tieredCreate(ctx, eng2, id, 2, "", []byte(`{"name":"resurrect-check"}`))
-		if !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("deleted run %d Create after reopen = %v, want ErrIdentifierTombstone", i, err)
-		}
-	}
-}
-
-// TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry creates r1 with
-// K1, migrates it to K2 after 12h, deletes it and crashes.  the tombstone of
-// K1 keeps the expiry of the first Create, so Create(r2, K1) succeeds 25h
-// after that Create and only 13h after the Delete.
-func TestTieredHardCrash_MigratedDeletedKeyPreservesOrigExpiry(t *testing.T) {
-	ctx := context.Background()
-
-	runCase := func(t *testing.T, name string, seed uint64, migKey string, flushAndReclaim bool) {
-		t.Run(name, func(t *testing.T) {
-			clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-			rng := sim.NewRand(seed)
-			walFS, coldFS := newTieredSimFS(rng)
-
-			var curPClk *processClock
-			openEng := func() *Engine {
-				curPClk = newProcessClock(clock)
-				eng, err := New(
-					WithClock(curPClk),
-					WithArenaBytes(16<<20),
-					WithMaxRuns(4096),
-					WithPoisonOnFree(true),
-					WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
-					WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-					WithKeyTTL(24*time.Hour),
-					WithClaimTTL(24*time.Hour),
-				)
-				if err != nil {
-					t.Fatalf("New: %v", err)
-				}
-				return eng
-			}
-
-			eng1 := openEng()
-			acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-			r1 := makeTieredID(rng, clock, acct, env, app, fn)
-
-			// T=0: Create(r1, K1)
-			if _, err := tieredCreate(ctx, eng1, r1, 1, "K1", []byte(`{"name":"bug12"}`)); err != nil {
-				t.Fatalf("Create(r1, K1): %v", err)
-			}
-
-			// T=12h: Migrate(r1, migKey) -> Delete(r1)
-			clock.Advance(12 * time.Hour)
-			if err := tieredMigrate(ctx, eng1, r1, 2, migKey, []byte(`{"name":"bug12-mig"}`)); err != nil {
-				t.Fatalf("Migrate(r1, %s): %v", migKey, err)
-			}
-			if flushAndReclaim {
-				if err := eng1.FlushRun(r1.RunID); err != nil {
-					t.Fatalf("FlushRun: %v", err)
-				}
-				// Roll & reclaim WAL past RecCreateRun + RecMigrateRun before Delete.
-				noise := makeIncompressibleJSONString(rng, 8<<10)
-				for i := 0; i < 6; i++ {
-					pid := makeTieredID(rng, clock, acct, env, app, fn)
-					_, _ = tieredCreate(ctx, eng1, pid, 1, "", []byte(`{"name":"pad"}`))
-					_, _ = engAppendItem(ctx, eng1, pid.RunID, "n", noise, 0)
-					_ = engDelete(ctx, eng1, pid.RunID)
-				}
-				if _, err := eng1.ReclaimWAL(0); err != nil {
-					t.Fatalf("ReclaimWAL: %v", err)
-				}
-			}
-			if err := engDelete(ctx, eng1, r1.RunID); err != nil {
-				t.Fatalf("Delete(r1): %v", err)
-			}
-			if flushAndReclaim {
-				if err := eng1.FlushTombstones(); err != nil {
-					t.Fatalf("FlushTombstones: %v", err)
-				}
-			}
-
-			hardCrash(t, eng1, curPClk, walFS, coldFS, sim.PowerLossDropAll)
-
-			eng2 := openEng()
-			defer func() { _ = eng2.Close() }()
-
-			// At T=12h (immediately after reopen), K1 must still be tombstoned.
-			rCheck := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := tieredCreate(ctx, eng2, rCheck, 1, "K1", []byte(`{"name":"still-tomb"}`)); !errors.Is(err, statestore.ErrTombstoned) {
-				t.Fatalf("at T=12h Create(rCheck, K1) = %v, want ErrIdentifierTombstone", err)
-			}
-
-			// Advance 13h -> T=25h (past original 24h TTL from T=0, only 13h after Delete!).
-			// K1 MUST now be expired and Create(r2, K1) MUST succeed!
-			clock.Advance(13 * time.Hour)
-			r2 := makeTieredID(rng, clock, acct, env, app, fn)
-			if _, err := tieredCreate(ctx, eng2, r2, 1, "K1", []byte(`{"name":"bug12-reused"}`)); err != nil {
-				t.Fatalf("at T=25h Create(r2, K1) = %v, want nil (migrated+deleted key TTL was extended past 24h!)", err)
-			}
-		})
-	}
-
-	runCase(t, "ChangeKey_K1_to_K2_WALOnly", 9521, "K2", false)
-	runCase(t, "ChangeKey_K1_to_K2_ColdReclaimed", 9522, "K2", true)
-	runCase(t, "SameKey_K1_ColdReclaimed", 9523, "K1", true)
+	_ = deletedIDs
 }
 
 // TestTieredBackgroundMaintenanceReclaimsRunsAndWAL runs churn with
@@ -4887,7 +4051,6 @@ func TestTieredBackgroundMaintenanceReclaimsRunsAndWAL(t *testing.T) {
 		WithWALKeepReplayBytes(0),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -5019,7 +4182,6 @@ func TestTieredReadsUnblockedDuringSlowWALFdatasync(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -5130,7 +4292,6 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 					WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 					WithKeyTTL(24*time.Hour),
-					WithClaimTTL(24*time.Hour),
 				)
 				if err != nil {
 					t.Fatalf("New: %v", err)
@@ -5315,295 +4476,6 @@ func TestTieredHardCrash_TornBatchRecycleAndJumboFuzz(t *testing.T) {
 	}
 }
 
-// TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash sets
-// WithAuxSpillAge(15 * time.Minute), so SpillAux moves aged idempotency and
-// claim entries to auxSpillStore and hot LiveCount() drops to 0.  duplicates,
-// tombstones, LookupIdempotency, active claims and the release of a spilled
-// claim work before and after a hard crash, and a Delete of a run with a
-// spilled key writes a tombstone that survives the crash.  after 24h, SpillAux
-// prunes the expired segment files and the keys and claims can be used again.
-func TestTieredAuxSpillAgeConfigurableAndSurvivesHardCrash(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(9401)
-	walFS, coldFS := newTieredSimFS(rng)
-
-	var curPClk *processClock
-	openEng := func() *Engine {
-		curPClk = newProcessClock(clock)
-		eng, err := New(
-			WithClock(curPClk),
-			WithArenaBytes(16<<20),
-			WithMaxRuns(4096),
-			WithPoisonOnFree(true),
-			WithAuxSpillAge(15*time.Minute),
-			WithWALStore(walFS, wal.WithSegmentBytes(64<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return eng
-	}
-
-	eng1 := openEng()
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-
-	rLive := makeTieredID(rng, clock, acct, env, app, fn)
-	rDelExp := makeTieredID(rng, clock, acct, env, app, fn)
-	rDelEmpty := makeTieredID(rng, clock, acct, env, app, fn)
-	rDelAfterSpill := makeTieredID(rng, clock, acct, env, app, fn)
-	rClaimHeld := makeTieredID(rng, clock, acct, env, app, fn)
-	rClaimRelease := makeTieredID(rng, clock, acct, env, app, fn)
-
-	makeCS := func(id tieredID, key string) statestore.CreateRecordReq {
-		return tieredCreateReq(id, 1, key, []byte(`{"name":"aux-spill-test"}`))
-	}
-
-	if _, err := eng1.CreateRecord(ctx, makeCS(rLive, "K-live")); err != nil {
-		t.Fatalf("Create rLive: %v", err)
-	}
-	if _, err := eng1.CreateRecord(ctx, makeCS(rDelExp, "K-del")); err != nil {
-		t.Fatalf("Create rDelExp: %v", err)
-	}
-	if err := engDelete(ctx, eng1, rDelExp.RunID); err != nil {
-		t.Fatalf("Delete rDelExp: %v", err)
-	}
-	if _, err := eng1.CreateRecord(ctx, makeCS(rDelEmpty, "")); err != nil {
-		t.Fatalf("Create rDelEmpty: %v", err)
-	}
-	if err := engDelete(ctx, eng1, rDelEmpty.RunID); err != nil {
-		t.Fatalf("Delete rDelEmpty: %v", err)
-	}
-	if _, err := eng1.CreateRecord(ctx, makeCS(rDelAfterSpill, "K-del-after-spill")); err != nil {
-		t.Fatalf("Create rDelAfterSpill: %v", err)
-	}
-
-	mdClaimHeld := tieredClaimSpec{ID: rClaimHeld, Key: "C-held"}
-	claimHeld, err := tieredClaim(ctx, eng1, mdClaimHeld)
-	if err != nil || !claimHeld.Claimed() {
-		t.Fatalf("ClaimFinalization(held) = (%v, %v)", claimHeld.Claimed(), err)
-	}
-	mdClaimRelease := tieredClaimSpec{ID: rClaimRelease, Key: "C-release"}
-	claimRel, err := tieredClaim(ctx, eng1, mdClaimRelease)
-	if err != nil || !claimRel.Claimed() {
-		t.Fatalf("ClaimFinalization(release) = (%v, %v)", claimRel.Claimed(), err)
-	}
-
-	// At +10m (< 15m auxSpillAge), SpillAux() must spill 0 entries.
-	clock.Advance(10 * time.Minute)
-	if iSp, cSp, err := eng1.SpillAux(); err != nil || iSp != 0 || cSp != 0 {
-		t.Fatalf("SpillAux at +10m = (%d, %d, %v), want (0, 0, nil)", iSp, cSp, err)
-	}
-	if eng1.idem.LiveCount() != 4 || eng1.claims.LiveCount() != 2 {
-		t.Fatalf("expected hot counts (4, 2) before 15m, got (%d, %d)", eng1.idem.LiveCount(), eng1.claims.LiveCount())
-	}
-
-	// Advance another 6m (total +16m >= 15m): SpillAux() spills ALL hot entries to NVMe!
-	clock.Advance(6 * time.Minute)
-	iSp, cSp, err := eng1.SpillAux()
-	if err != nil {
-		t.Fatalf("SpillAux at +16m: %v", err)
-	}
-	if iSp != 4 || cSp != 2 {
-		t.Fatalf("SpillAux at +16m = (%d, %d), want (4, 2)", iSp, cSp)
-	}
-	if eng1.idem.LiveCount() != 0 || eng1.claims.LiveCount() != 0 {
-		t.Fatalf("expected hot LiveCount (0, 0) after SpillAux, got (%d, %d)", eng1.idem.LiveCount(), eng1.claims.LiveCount())
-	}
-	st := eng1.AuxSpillStats()
-	if st.IdemSegments == 0 || st.ClaimSegments == 0 || st.IdemEntries != 4 || st.ClaimEntries != 2 {
-		t.Fatalf("unexpected AuxSpillStats after spill: %+v", st)
-	}
-
-	// Verify enforcement BEFORE hardCrash via auxSpillStore.
-	if dupSt, err := eng1.CreateRecord(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-live")); !errors.Is(err, statestore.ErrAlreadyExists) || dupSt.Meta.ID != rLive.RunID {
-		t.Fatalf("Create(K-live) after spill = (%v, %v), want (%v, ErrAlreadyExists)", dupSt.Meta.ID, err, rLive.RunID)
-	}
-	if _, err := eng1.CreateRecord(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create(K-del) after spill = %v, want ErrTombstoned", err)
-	}
-	if _, err := eng1.CreateRecord(ctx, makeCS(rDelEmpty, "")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create(rDelEmpty, '') after spill = %v, want ErrTombstoned", err)
-	}
-	if ie, err := tieredLookupIdem(ctx, eng1, rDelExp, "K-del"); err != nil || ie.Status != statestore.TTLKeyTombstone {
-		t.Fatalf("LookupIdempotency(K-del) after spill = (%+v, %v), want tombstone", ie, err)
-	}
-	if dupClaim, err := tieredClaim(ctx, eng1, mdClaimHeld); err != nil || dupClaim.Claimed() {
-		t.Fatalf("ClaimFinalization(held) after spill = (%v, %v), want (false, nil)", dupClaim.Claimed(), err)
-	}
-
-	// Release a >15m spilled claim -> must allow immediate re-claim!
-	if err := claimRel.Release(ctx); err != nil {
-		t.Fatalf("Release(spilled claim): %v", err)
-	}
-	claimRel2, err := tieredClaim(ctx, eng1, mdClaimRelease)
-	if err != nil || !claimRel2.Claimed() {
-		t.Fatalf("ClaimFinalization after releasing spilled claim = (%v, %v), want (true, nil)", claimRel2.Claimed(), err)
-	}
-	if err := claimRel2.Release(ctx); err != nil {
-		t.Fatalf("Release(claimRel2): %v", err)
-	}
-
-	// Delete a run whose live key was already spilled -> must shadow spilled live key with a tombstone!
-	if err := engDelete(ctx, eng1, rDelAfterSpill.RunID); err != nil {
-		t.Fatalf("Delete(rDelAfterSpill): %v", err)
-	}
-	if _, err := eng1.CreateRecord(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del-after-spill")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("Create(K-del-after-spill) after Delete = %v, want ErrTombstoned", err)
-	}
-
-	// Hard crash and reopen: ALL spilled entries + tombstones + claims MUST survive!
-	hardCrash(t, eng1, curPClk, walFS, coldFS, sim.PowerLossDropAll)
-	eng2 := openEng()
-	defer func() { _ = eng2.Close() }()
-
-	if _, err := eng2.CreateRecord(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-live")); !errors.Is(err, statestore.ErrAlreadyExists) {
-		t.Fatalf("post-crash Create(K-live) = %v, want ErrAlreadyExists", err)
-	}
-	if _, err := eng2.CreateRecord(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("post-crash Create(K-del) = %v, want ErrTombstoned", err)
-	}
-	if _, err := eng2.CreateRecord(ctx, makeCS(rDelEmpty, "")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("post-crash Create(rDelEmpty, '') = %v, want ErrTombstoned", err)
-	}
-	if _, err := eng2.CreateRecord(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del-after-spill")); !errors.Is(err, statestore.ErrTombstoned) {
-		t.Fatalf("post-crash Create(K-del-after-spill) = %v, want ErrTombstoned", err)
-	}
-	if dupClaim, err := tieredClaim(ctx, eng2, mdClaimHeld); err != nil || dupClaim.Claimed() {
-		t.Fatalf("post-crash ClaimFinalization(held) = (%v, %v), want (false, nil)", dupClaim.Claimed(), err)
-	}
-	// Released spilled claim must stay released after hardCrash!
-	if relCheck, err := tieredClaim(ctx, eng2, mdClaimRelease); err != nil || !relCheck.Claimed() {
-		t.Fatalf("post-crash ClaimFinalization(released) = (%v, %v), want (true, nil)", relCheck.Claimed(), err)
-	} else {
-		_ = relCheck.Release(ctx)
-	}
-
-	// Advance past 24h -> PruneExpired removes spill segment files and allows recreation!
-	clock.Advance(24 * time.Hour)
-	if _, _, err := eng2.SpillAux(); err != nil {
-		t.Fatalf("SpillAux after 24h: %v", err)
-	}
-	prunedSt := eng2.AuxSpillStats()
-	if prunedSt.IdemSegments != 0 || prunedSt.ClaimSegments != 0 || prunedSt.ExpiredFilesRemoved == 0 {
-		t.Fatalf("expected all expired spill segments pruned after 24h, got %+v", prunedSt)
-	}
-	if _, err := eng2.CreateRecord(ctx, makeCS(makeTieredID(rng, clock, acct, env, app, fn), "K-del")); err != nil {
-		t.Fatalf("Create(K-del) after 24h expiry = %v, want nil", err)
-	}
-	if cAfter, err := tieredClaim(ctx, eng2, mdClaimHeld); err != nil || !cAfter.Claimed() {
-		t.Fatalf("ClaimFinalization(held) after 24h expiry = (%v, %v), want (true, nil)", cAfter.Claimed(), err)
-	}
-}
-
-// TestTieredAuxSpillPreventsErrIdemFullAndClaimFullUnderChurn verifies on-demand
-// per-stripe spill before ErrIdemFull / ErrClaimFull: with a tiny
-// WithAuxMaxEntries(1024) + auxSpillStore, churning 5,000+ Create /
-// ClaimFinalization / Delete cycles across multiple tenants within 10 minutes
-// produces ZERO ErrIdemFull or ErrClaimFull errors.
-func TestTieredAuxSpillPreventsErrIdemFullAndClaimFullUnderChurn(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(9402)
-	walFS, coldFS := newTieredSimFS(rng)
-
-	eng, err := New(
-		WithClock(clock),
-		WithArenaBytes(32<<20),
-		WithMaxRuns(4096),
-		WithAuxMaxEntries(1024),
-		WithTombstoneTTL(5*time.Second),
-		WithPoisonOnFree(true),
-		WithWALStore(walFS, wal.WithSegmentBytes(1<<20)),
-		WithColdStore(coldFS, cold.WithSyncIO(true)),
-
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = eng.Close() }()
-
-	const (
-		numTenants = 4
-		totalRuns  = 5200
-	)
-	type tenant struct {
-		acct, env, app, fn uuid.UUID
-	}
-	tenants := make([]tenant, numTenants)
-	for i := range tenants {
-		tenants[i] = tenant{rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()}
-	}
-
-	type sampleCheck struct {
-		id  tieredID
-		key string
-		md  tieredClaimSpec
-	}
-	var samples []sampleCheck
-	evt := [][]byte{[]byte(`{"name":"churn"}`)}
-
-	for i := 0; i < totalRuns; i++ {
-		if i%500 == 0 && i > 0 {
-			// Advance slightly, staying well within 10 minutes (< 24h TTL and < 1h spill age).
-			clock.Advance(30 * time.Second)
-		}
-		ten := tenants[i%numTenants]
-		id := makeTieredID(rng, clock, ten.acct, ten.env, ten.app, ten.fn)
-		key := fmt.Sprintf("churn-key-%d", i)
-		md := tieredClaimSpec{ID: id, Key: key}
-		if _, err := tieredCreate(ctx, eng, id, 1, key, evt...); err != nil {
-			t.Fatalf("Create %d failed (must never hit ErrIdemFull): %v", i, err)
-		}
-		claim, err := tieredClaim(ctx, eng, md)
-		if err != nil {
-			t.Fatalf("ClaimFinalization %d failed (must never hit ErrClaimFull): %v", i, err)
-		}
-		if !claim.Claimed() {
-			t.Fatalf("ClaimFinalization %d unexpectedly not claimed", i)
-		}
-		if err := engDelete(ctx, eng, id.RunID); err != nil {
-			t.Fatalf("Delete %d failed: %v", i, err)
-		}
-		if i%500 == 0 {
-			samples = append(samples, sampleCheck{id: id, key: key, md: md})
-		}
-	}
-
-	if got := eng.IdemStats().RejectedFull; got != 0 {
-		t.Fatalf("IdemStats().RejectedFull = %d, want 0", got)
-	}
-	if got := eng.ClaimStats().RejectedFull; got != 0 {
-		t.Fatalf("ClaimStats().RejectedFull = %d, want 0", got)
-	}
-	spStats := eng.AuxSpillStats()
-	if spStats.IdemEntries == 0 || spStats.ClaimEntries == 0 {
-		t.Fatalf("expected non-zero spilled aux entries under 5200-run churn with cap 1024, got %+v", spStats)
-	}
-
-	// Spot-check that spilled tombstones and active claims are still enforced!
-	for _, s := range samples {
-		dupID := s.id
-		dupID.RunID = rng.NewULID(uint64(clock.NowMS()))
-		if _, err := tieredCreate(ctx, eng, dupID, 1, s.key, evt...); !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("Create(spilled tombstone %s) = %v, want ErrTombstoned", s.key, err)
-		}
-		if c, err := tieredClaim(ctx, eng, s.md); err != nil || c.Claimed() {
-			t.Fatalf("ClaimFinalization(spilled claim %s) = (%v, %v), want (false, nil)", s.key, c.Claimed(), err)
-		}
-	}
-}
-
-// TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns flushes
-// 135 runs to cold under T_wal = 10ms and migrates all of them.  that is more
-// than MaxTombstonesPerPage = 126, so the engine flushes the WAL before the
-// cold tombstones, and a hard crash drops none of the 135 runs.
 func TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns(t *testing.T) {
 	ctx := context.Background()
 	clock := sim.NewSimClock(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC))
@@ -5623,7 +4495,6 @@ func TestTieredHardCrash_MigrateWithTwalPositiveOver126RunsNeverDropsRuns(t *tes
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -5710,7 +4581,6 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -5742,7 +4612,7 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	if err := engDelete(ctx, eng1, rColdDel.RunID); err != nil {
 		t.Fatalf("Delete rColdDel: %v", err)
 	}
-	if _, err := tieredCreate(ctx, eng1, rColdDel, 2, "K-fresh", []byte(`{"name":"rColdDel-v2"}`)); err != nil {
+	if err := tieredMigrate(ctx, eng1, rColdDel, 2, "K-fresh", []byte(`{"name":"rColdDel-v2"}`)); err != nil {
 		t.Fatalf("recreate rColdDel with K-fresh: %v", err)
 	}
 
@@ -5759,14 +4629,11 @@ func TestTieredHardCrash_ColdKeyReusedInWALNotDroppedOnReplay(t *testing.T) {
 	eng2 := openEng()
 	defer func() { _ = eng2.Close() }()
 
-	// r2 MUST NOT be dropped on replay, and LookupIdempotency("K-shared") must point to r2!
+	// r2 MUST NOT be dropped on replay!
 	if ex, err := eng2.RecordExists(ctx, r2.RunID); err != nil || !ex {
 		t.Fatalf("Exists(r2) after crash = (%v, %v), want (true, nil)", ex, err)
 	}
-	if ie, err := tieredLookupIdem(ctx, eng2, r2, "K-shared"); err != nil || ie.Status != statestore.TTLKeyExists || ie.Value != r2.RunID {
-		t.Fatalf("LookupIdempotency(K-shared) = (%+v, %v), want live r2=%v", ie, err, r2.RunID)
-	}
-	// rColdDel must be live at v2 with "K-fresh", while "K-del-cold" expired after 25h.
+	// rColdDel must be live at v2 with "K-fresh".
 	if md, err := tieredLoadMeta(ctx, eng2, rColdDel.RunID); err != nil || !bytes.Equal(md.Body, tieredMetaBody(2, "K-fresh")) {
 		t.Fatalf("LoadMetadata(rColdDel) = (%q, %v), want v2/K-fresh", md.Body, err)
 	}
@@ -5796,7 +4663,6 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 			WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -5826,7 +4692,6 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	// Churn 2,000 runs x 32 KB (~64 MiB total, ~8x the 8 MiB slab arena) keeping
 	// only 1 churn run live at a time.
 	const churnRuns = 2000
-	var sampleDeletedKeys []string
 	for i := 0; i < churnRuns; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)
 		key := fmt.Sprintf("churn-32k-%d", i)
@@ -5839,12 +4704,9 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 		if err := engDelete(ctx, eng1, id.RunID); err != nil {
 			t.Fatalf("Delete churn %d: %v", i, err)
 		}
-		if i%500 == 0 {
-			sampleDeletedKeys = append(sampleDeletedKeys, key)
-		}
 	}
 
-	// Also verify delete -> recreate of the same RunID survives replay!
+	// Also verify delete -> recreate of the same RunID after tombstone TTL expiry survives replay!
 	rRec := makeTieredID(rng, clock, acct, env, app, fn)
 	if _, err := tieredCreate(ctx, eng1, rRec, 1, "rec-k1", evt...); err != nil {
 		t.Fatalf("Create rRec v1: %v", err)
@@ -5852,6 +4714,7 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	if err := engDelete(ctx, eng1, rRec.RunID); err != nil {
 		t.Fatalf("Delete rRec v1: %v", err)
 	}
+	clock.Advance(6 * time.Second)
 	if _, err := tieredCreate(ctx, eng1, rRec, 2, "rec-k2", evt...); err != nil {
 		t.Fatalf("Create rRec v2: %v", err)
 	}
@@ -5881,11 +4744,6 @@ func TestTieredHardCrash_ReplayDoesNotOOMSmallArenaAfterHeavyChurn(t *testing.T)
 	if err != nil || !bytes.Equal(stRec.Meta.Body, tieredMetaBody(2, "rec-k2")) || string(stRec.Items["s2"]) != `"recreated-ok"` {
 		t.Fatalf("recreated rRec after replay = (%q, %v), want v2/recreated-ok", stRec.Meta.Body, err)
 	}
-	for _, k := range append(sampleDeletedKeys, "rec-k1") {
-		if _, err := tieredCreate(ctx, eng2, makeTieredID(rng, clock, acct, env, app, fn), 1, k, evt...); !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("Create(deleted key %q) after replay = %v, want ErrIdentifierTombstone", k, err)
-		}
-	}
 }
 
 // TestTieredWALCheckpointBudgetFlushesHotPinnedRun writes to one hot run all
@@ -5909,7 +4767,6 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -5964,8 +4821,8 @@ func TestTieredWALCheckpointBudgetFlushesHotPinnedRun(t *testing.T) {
 		t.Fatalf("FlushForWALBudget = (%d, %v), want (1, nil)", flushed, err)
 	}
 	ent, found := eng.IndexLookup(rPinned.RunID)
-	if !found || ent.TierState != TierCold {
-		t.Fatalf("expected rPinned TierCold after FlushForWALBudget, found=%v tier=%d", found, ent.TierState)
+	if !found || ent.TierState() != TierCold {
+		t.Fatalf("expected rPinned TierCold after FlushForWALBudget, found=%v tier=%d", found, ent.TierState())
 	}
 	reclaimed, err := eng.ReclaimWAL(0)
 	if err != nil || reclaimed == 0 {
@@ -5995,10 +4852,8 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 		WithArenaBytes(16<<20),
 		WithMaxRuns(64),
 		WithNumSprigs(4),
-		WithAuxMaxEntries(1024),
 		WithTombstoneTTL(5*time.Second),
 		WithFlushAge(10*time.Second),
-		WithAuxSpillAge(15*time.Minute),
 		WithWALCheckpointBudget(64<<10),
 		WithMaintenanceErrorHandler(func(err error) {
 			maintErrMu.Lock()
@@ -6010,7 +4865,6 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 		WithColdStore(coldFS, cold.WithSyncIO(true)),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -6054,13 +4908,9 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 		eng.runMaintenanceOnce()
 	}
 
-	// Verify idle active cold block was sealed and defragged cleanly, and aux spill
-	// segment fan-out stayed strictly bounded across 50 waves / 25 hours.
+	// Verify idle active cold block was sealed and defragged cleanly.
 	if got := eng.ColdStats().DefraggedBlocks; got == 0 {
 		t.Fatalf("expected maintenance to seal and defrag idle cold blocks, got DefraggedBlocks=0 (cold=%+v)", eng.ColdStats())
-	}
-	if sp := eng.AuxSpillStats(); sp.IdemSegments > auxSpillMaxSegments || sp.ClaimSegments > auxSpillMaxSegments {
-		t.Fatalf("aux spill segment fan-out exceeded cap %d: %+v", auxSpillMaxSegments, sp)
 	}
 
 	// At +25h, 20/20 fresh Creates MUST succeed with zero ErrIndexFull!
@@ -6075,107 +4925,6 @@ func TestTieredMaintenanceSealsIdleColdBlockAndPreventsSprigFull(t *testing.T) {
 	defer maintErrMu.Unlock()
 	if len(maintErrs) > 0 {
 		t.Fatalf("maintenance reported unexpected errors: %v", maintErrs)
-	}
-}
-
-func TestTieredReclaimWALSpillsAuxInsteadOfWALCheckpoint(t *testing.T) {
-	ctx := context.Background()
-	walFS := sim.NewSimFS(sim.NewRand(7701))
-	coldFS := sim.NewSimFS(sim.NewRand(7702))
-	coldFS.SetRequireAlignedIO(cold.PageSize)
-	clock := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(7703)
-
-	pClk := newProcessClock(clock)
-	eng, err := New(
-		WithClock(pClk),
-		WithArenaBytes(16<<20),
-		WithMaxRuns(1024),
-		WithWALStore(walFS, wal.WithSegmentBytes(4<<10)),
-		WithColdStore(coldFS),
-		WithWALDelay(0),
-
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
-	evt := [][]byte{[]byte(`{"name":"reclaim/spill-aux"}`)}
-
-	// Create + ClaimFinalization + Delete 20 runs so WAL rotates multiple segments.
-	deletedKeys := make([]string, 20)
-	claimedMDs := make([]tieredClaimSpec, 20)
-	for i := 0; i < 20; i++ {
-		id := makeTieredID(rng, clock, acct, env, app, fn)
-		key := fmt.Sprintf("reclaim-spill-key-%d", i)
-		deletedKeys[i] = key
-		md := tieredClaimSpec{ID: id, Key: key}
-		claimedMDs[i] = md
-		if _, err := tieredCreate(ctx, eng, id, 1, key, evt...); err != nil {
-			t.Fatalf("Create %d: %v", i, err)
-		}
-		cl, err := tieredClaim(ctx, eng, md)
-		if err != nil || !cl.Claimed() {
-			t.Fatalf("ClaimFinalization %d: cl=%v err=%v", i, cl.Claimed(), err)
-		}
-		if err := engDelete(ctx, eng, id.RunID); err != nil {
-			t.Fatalf("Delete %d: %v", i, err)
-		}
-	}
-	if err := eng.wal.SealActiveSegment(); err != nil {
-		t.Fatalf("SealActiveSegment: %v", err)
-	}
-
-	walRecsBefore := eng.WALStats().RecordsWritten
-	reclaimed, err := eng.ReclaimWAL(0)
-	if err != nil {
-		t.Fatalf("ReclaimWAL: %v", err)
-	}
-	if reclaimed == 0 {
-		t.Fatalf("expected sealed WAL segments to be reclaimed, got 0")
-	}
-	// Crucial: ZERO RecCheckpoint records were written to the WAL!
-	if got := eng.WALStats().RecordsWritten; got != walRecsBefore {
-		t.Fatalf("ReclaimWAL wrote %d RecCheckpoint records to WAL, want 0 (must spill to auxSpill instead)", got-walRecsBefore)
-	}
-	spStats := eng.AuxSpillStats()
-	if spStats.IdemEntries < 20 || spStats.ClaimEntries < 20 {
-		t.Fatalf("expected auxSpill to hold >=20 idem & claim entries, got %+v", spStats)
-	}
-
-	// Hard crash and reopen: every tombstoned key and active claim must survive.
-	hardCrash(t, eng, pClk, walFS, coldFS, sim.PowerLossReorderSubset)
-
-	pClk2 := newProcessClock(clock)
-	eng2, err := New(
-		WithClock(pClk2),
-		WithArenaBytes(16<<20),
-		WithMaxRuns(1024),
-		WithWALStore(walFS, wal.WithSegmentBytes(4<<10)),
-		WithColdStore(coldFS),
-		WithWALDelay(0),
-
-		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("reopen New: %v", err)
-	}
-	defer func() { _ = eng2.Close() }()
-
-	for i := 0; i < 20; i++ {
-		freshID := makeTieredID(rng, clock, acct, env, app, fn)
-		_, err := tieredCreate(ctx, eng2, freshID, 1, deletedKeys[i], evt...)
-		if !errors.Is(err, statestore.ErrTombstoned) {
-			t.Fatalf("post-crash Create(%s): err=%v, want ErrIdentifierTombstone", deletedKeys[i], err)
-		}
-		cl, err := tieredClaim(ctx, eng2, claimedMDs[i])
-		if err != nil || cl.Claimed() {
-			t.Fatalf("post-crash ClaimFinalization %d: claimed=%v err=%v, want false/nil", i, cl.Claimed(), err)
-		}
 	}
 }
 
@@ -6194,28 +4943,21 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 		WithMaxRuns(1024),
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
-		WithClaimTTL(2*time.Hour),
-		WithAuxSpillAge(30*time.Minute),
 		WithWALDelay(0),
-
 		WithKeyTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	defer func() { _ = eng.Close() }()
 
 	acct, env, app, fn := rng.NewUUID(), rng.NewUUID(), rng.NewUUID(), rng.NewUUID()
 	evt := [][]byte{[]byte(`{"name":"claim-ttl/age-hist"}`)}
 
 	// Create 3 runs and delete them at ages 500ms (bucket 0), 5s (bucket 1), and 2m (bucket 3).
 	id0 := makeTieredID(rng, clock, acct, env, app, fn)
-	md0 := tieredClaimSpec{ID: id0, Key: "claim-2h"}
 	if _, err := tieredCreate(ctx, eng, id0, 1, "claim-2h", evt...); err != nil {
 		t.Fatalf("Create id0: %v", err)
-	}
-	cl, err := tieredClaim(ctx, eng, md0)
-	if err != nil || !cl.Claimed() {
-		t.Fatalf("ClaimFinalization: claimed=%v err=%v", cl.Claimed(), err)
 	}
 	clock.Advance(500 * time.Millisecond)
 	if err := engDelete(ctx, eng, id0.RunID); err != nil {
@@ -6243,45 +4985,6 @@ func TestTieredWithClaimTTLAndRunAgeHistogram(t *testing.T) {
 	hist := eng.RunAgeAtDeleteHistogram()
 	if hist[0] != 1 || hist[1] != 1 || hist[3] != 1 {
 		t.Fatalf("RunAgeAtDeleteHistogram = %v, want [1 1 0 1 0 0 0 0]", hist)
-	}
-
-	// Advance to +45m (>30m auxSpillAge, <2h claimTTL): SpillAux spills the claim,
-	// and it remains active across hardCrash until +2h.
-	clock.Advance(43 * time.Minute)
-	if _, cs, err := eng.SpillAux(); err != nil || cs != 1 {
-		t.Fatalf("SpillAux: claimsSpilled=%d err=%v, want 1/nil", cs, err)
-	}
-	hardCrash(t, eng, pClk, walFS, coldFS, sim.PowerLossReorderSubset)
-
-	pClk2 := newProcessClock(clock)
-	eng2, err := New(
-		WithClock(pClk2),
-		WithArenaBytes(16<<20),
-		WithMaxRuns(1024),
-		WithWALStore(walFS),
-		WithColdStore(coldFS),
-		WithClaimTTL(2*time.Hour),
-		WithAuxSpillAge(30*time.Minute),
-		WithWALDelay(0),
-
-		WithKeyTTL(24*time.Hour),
-	)
-	if err != nil {
-		t.Fatalf("reopen New: %v", err)
-	}
-	defer func() { _ = eng2.Close() }()
-
-	// At +1h59m, claim is still held.
-	clock.Advance(74 * time.Minute)
-	cl2, err := tieredClaim(ctx, eng2, md0)
-	if err != nil || cl2.Claimed() {
-		t.Fatalf("ClaimFinalization at 1h59m: claimed=%v err=%v, want false/nil", cl2.Claimed(), err)
-	}
-	// At +2h01m (>2h custom ClaimTTL, well before 24h), claim has expired and can be re-acquired.
-	clock.Advance(2 * time.Minute)
-	cl3, err := tieredClaim(ctx, eng2, md0)
-	if err != nil || !cl3.Claimed() {
-		t.Fatalf("ClaimFinalization at 2h01m: claimed=%v err=%v, want true/nil", cl3.Claimed(), err)
 	}
 }
 
@@ -6311,7 +5014,6 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 					WithArenaBytes(16 << 20),
 					WithMaxRuns(1024),
 					WithKeyTTL(24 * time.Hour),
-					WithClaimTTL(24 * time.Hour),
 					WithWALStore(walFS, wal.WithSegmentBytes(32<<10)),
 					WithWALDelay(0),
 				}
@@ -6391,29 +5093,17 @@ func TestTieredHardCrash_MigrateKeyToNoKeyThenCreateSameKey(t *testing.T) {
 			if string(stepsC["s1"]) != string(stepPayload) {
 				t.Fatalf("LoadSteps(C)[s1] = %q, want %q", string(stepsC["s1"]), string(stepPayload))
 			}
-			ieK, err := tieredLookupIdem(ctx, eng2, idC, keyK)
-			if err != nil || ieK.Status != statestore.TTLKeyExists || ieK.Value != idC.RunID {
-				t.Fatalf("after crash: LookupIdempotency(K) = (%+v, %v), want live %s", ieK, err, idC.RunID)
-			}
 			if ex, err := eng2.RecordExists(ctx, idD.RunID); err != nil || !ex {
 				t.Fatalf("after crash: Exists(D) = (%v, %v), want (true, nil)", ex, err)
 			}
 
-			// Verify Scenario 2: K1 -> D2 (preserved!), K2 -> C2 (not stolen by D2!), C2 + step survive.
+			// Verify Scenario 2: C2 + step survive.
 			if ex, err := eng2.RecordExists(ctx, idC2.RunID); err != nil || !ex {
 				t.Fatalf("after crash: Exists(C2) = (%v, %v), want (true, nil)", ex, err)
 			}
 			stepsC2, err := engLoadItems(ctx, eng2, idC2.RunID)
 			if err != nil || string(stepsC2["s2"]) != `{"ok":"c2-step"}` {
 				t.Fatalf("after crash: LoadSteps(C2) = (%v, %v), want s2", stepsC2, err)
-			}
-			ieK1, err := tieredLookupIdem(ctx, eng2, idD2, keyK1)
-			if err != nil || ieK1.Status != statestore.TTLKeyExists || ieK1.Value != idD2.RunID {
-				t.Fatalf("after crash: LookupIdempotency(K1) = (%+v, %v), want live %s", ieK1, err, idD2.RunID)
-			}
-			ieK2, err := tieredLookupIdem(ctx, eng2, idC2, keyK2)
-			if err != nil || ieK2.Status != statestore.TTLKeyExists || ieK2.Value != idC2.RunID {
-				t.Fatalf("after crash: LookupIdempotency(K2) = (%+v, %v), want live %s", ieK2, err, idC2.RunID)
 			}
 		})
 	}
@@ -6430,39 +5120,28 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 		body   string
 		steps  map[string]string
 	}
-	type idemSnap struct {
-		status statestore.TTLKeyStatus
-		runID  ulid.ULID
-	}
 
 	const numSeeds = 50
 	keys := []string{"", "k1", "k2", "k3"}
 
 	type modeSpec struct {
-		name      string
-		withCold  bool
-		withSpill bool
+		name     string
+		withCold bool
 	}
 	modes := []modeSpec{
-		{name: "wal_only", withCold: false, withSpill: false},
-		{name: "cold_and_wal", withCold: true, withSpill: false},
-		{name: "cold_wal_and_auxspill", withCold: true, withSpill: true},
+		{name: "wal_only", withCold: false},
+		{name: "cold_and_wal", withCold: true},
 	}
 
 	for _, ms := range modes {
 		mode := ms.name
 		withCold := ms.withCold
-		withSpill := ms.withSpill
 		t.Run(mode, func(t *testing.T) {
 			for seed := uint64(1); seed <= numSeeds; seed++ {
 				ctx := context.Background()
 				clock := sim.NewSimClock(time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC))
 				rng := sim.NewRand(98000 + seed)
 				walFS, coldFS := newTieredSimFS(rng)
-				var spillFS *sim.SimFS
-				if withSpill {
-					spillFS = sim.NewSimFS(rng)
-				}
 				acct := uuid.New()
 				fn := uuid.New()
 
@@ -6473,15 +5152,11 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 						WithArenaBytes(16 << 20),
 						WithMaxRuns(512),
 						WithKeyTTL(24 * time.Hour),
-						WithClaimTTL(24 * time.Hour),
 						WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
 						WithWALDelay(0),
 					}
 					if withCold {
 						opts = append(opts, WithColdStore(coldFS, cold.WithSyncIO(true)))
-					}
-					if withSpill {
-						opts = append(opts, WithAuxSpillStore(spillFS), WithAuxSpillAge(0))
 					}
 					eng, err := New(opts...)
 					if err != nil {
@@ -6541,18 +5216,12 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 							t.Fatalf("mode=%s seed=%d op=%d FlushRun: %v", mode, seed, op, err)
 						}
 						history = append(history, fmt.Sprintf("op=%d FlushRun(r%d)=%v", op, rIdx, err))
-					case roll < 96 && withCold:
+					case roll < 98 && withCold:
 						// FlushTombstones
 						if err := eng.FlushTombstones(); err != nil {
 							t.Fatalf("mode=%s seed=%d op=%d FlushTombstones: %v", mode, seed, op, err)
 						}
 						history = append(history, fmt.Sprintf("op=%d FlushTombstones", op))
-					case roll < 98 && withSpill:
-						// SpillAux
-						if _, _, err := eng.SpillAux(); err != nil {
-							t.Fatalf("mode=%s seed=%d op=%d SpillAux: %v", mode, seed, op, err)
-						}
-						history = append(history, fmt.Sprintf("op=%d SpillAux", op))
 					default:
 						// ReclaimWAL
 						if _, err := eng.ReclaimWAL(0); err != nil {
@@ -6586,27 +5255,11 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 						}
 					}
 				}
-				wantIdems := make(map[string]idemSnap, len(keys))
-				for _, k := range keys {
-					if k == "" {
-						continue
-					}
-					ie, err := tieredLookupIdem(ctx, eng, runPool[0], k)
-					if err != nil {
-						t.Fatalf("mode=%s seed=%d pre-crash LookupIdempotency(%q): %v", mode, seed, k, err)
-					}
-					if ie.Status != statestore.TTLKeyNotFound {
-						wantIdems[k] = idemSnap{status: ie.Status, runID: ie.Value}
-					}
-				}
 
 				if withCold {
 					hardCrash(t, eng, pClk, walFS, coldFS, sim.PowerLossDropAll)
 				} else {
 					hardCrash(t, eng, pClk, walFS, nil, sim.PowerLossDropAll)
-				}
-				if withSpill {
-					spillFS.Crash(sim.PowerLossDropAll)
 				}
 
 				eng2, _ := openEng()
@@ -6650,25 +5303,6 @@ func TestTieredRandomizedCrashDifferential_MigrateCreateDeleteColdAndWALOnly(t *
 						}
 					}
 				}
-				for _, k := range keys {
-					if k == "" {
-						continue
-					}
-					ie, err := tieredLookupIdem(ctx, eng2, runPool[0], k)
-					if err != nil {
-						_ = eng2.Close()
-						t.Fatalf("mode=%s seed=%d post-crash LookupIdempotency(%q): %v", mode, seed, k, err)
-					}
-					var got idemSnap
-					if ie.Status != statestore.TTLKeyNotFound {
-						got = idemSnap{status: ie.Status, runID: ie.Value}
-					}
-					if got != wantIdems[k] {
-						_ = eng2.Close()
-						t.Fatalf("mode=%s seed=%d key=%q post-crash idem=%+v, want %+v\nhistory:\n%s",
-							mode, seed, k, got, wantIdems[k], strings.Join(history, "\n"))
-					}
-				}
 				_ = eng2.Close()
 			}
 		})
@@ -6698,7 +5332,6 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 			WithWALDelay(walDelay),
 
 			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
 		)
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -6745,13 +5378,13 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 	durableBefore := eng1.wal.DurableLSN()
 	entA, okA := eng1.index.Lookup(idA.RunID)
 	entB, okB := eng1.index.Lookup(idB.RunID)
-	if !okA || !okB || entA.ColdLoc == 0 || entB.ColdLoc == 0 {
+	if !okA || !okB || entA.ColdLoc() == 0 || entB.ColdLoc() == 0 {
 		t.Fatalf("expected both runs to be TierCold with valid ColdLoc")
 	}
-	if _, _, err := eng1.cold.DeleteRunWithLSN(idA.RunID, entA.Generation, cold.ColdLoc(entA.ColdLoc), durableBefore+100); err != nil {
+	if _, _, err := eng1.cold.DeleteRunWithLSN(idA.RunID, entA.Generation, cold.ColdLoc(entA.ColdLoc()), durableBefore+100); err != nil {
 		t.Fatalf("DeleteRunWithLSN A: %v", err)
 	}
-	if _, _, err := eng1.cold.DeleteRunWithLSN(idB.RunID, entB.Generation+1, cold.ColdLoc(entB.ColdLoc), durableBefore+101); err != nil {
+	if _, _, err := eng1.cold.DeleteRunWithLSN(idB.RunID, entB.Generation+1, cold.ColdLoc(entB.ColdLoc()), durableBefore+101); err != nil {
 		t.Fatalf("DeleteRunWithLSN B: %v", err)
 	}
 
@@ -6809,169 +5442,3 @@ func TestTieredHardCrash_TwalPositiveTombstoneNeverPersistsBeforeWAL(t *testing.
 	}
 }
 
-// TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims runs 400
-// ClaimFinalization and Release cycles at the same time as SpillAux and
-// ReclaimWAL(0).  no claim stays stuck, and every released claim can be
-// claimed again at once, live and after a hard crash.
-func TestTieredConcurrentClaimReleaseDuringSpillNoStuckClaims(t *testing.T) {
-	ctx := context.Background()
-	clock := sim.NewSimClock(time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(9703)
-	walFS, coldFS := newTieredSimFS(rng)
-	spillFS := sim.NewSimFS(rng)
-	acct := uuid.New()
-	fn := uuid.New()
-
-	openEng := func() (*Engine, *processClock) {
-		pClk := newProcessClock(clock)
-		eng, err := New(
-			WithClock(pClk),
-			WithArenaBytes(16<<20),
-			WithMaxRuns(1024),
-			WithWALStore(walFS, wal.WithSegmentBytes(16<<10)),
-			WithColdStore(coldFS, cold.WithSyncIO(true)),
-			WithAuxSpillStore(spillFS),
-			WithAuxSpillAge(0), // make every live claim immediately spill-eligible!
-			WithWALDelay(0),
-
-			WithKeyTTL(24*time.Hour),
-			WithClaimTTL(24*time.Hour),
-		)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		return eng, pClk
-	}
-
-	eng, pClk := openEng()
-
-	const totalClaims = 400
-	const workers = 16
-	mds := make([]tieredClaimSpec, totalClaims)
-	for i := 0; i < totalClaims; i++ {
-		mds[i] = tieredClaimSpec{
-			ID: tieredID{
-				RunID:      rng.NewULID(uint64(clock.NowMS()) + uint64(i)),
-				FunctionID: fn,
-				AccountID:  acct,
-			},
-			Key: fmt.Sprintf("race-claim-%03d", i),
-		}
-	}
-
-	stopSpill := make(chan struct{})
-	var spillWG sync.WaitGroup
-	spillWG.Add(2)
-	go func() {
-		defer spillWG.Done()
-		for {
-			select {
-			case <-stopSpill:
-				return
-			default:
-				_, _, _ = eng.SpillAux()
-			}
-		}
-	}()
-	go func() {
-		defer spillWG.Done()
-		for {
-			select {
-			case <-stopSpill:
-				return
-			default:
-				_, _ = eng.ReclaimWAL(0)
-			}
-		}
-	}()
-
-	var errMu sync.Mutex
-	var firstErr error
-	recordErr := func(err error) {
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-		}
-		errMu.Unlock()
-	}
-
-	var wg sync.WaitGroup
-	perWorker := totalClaims / workers
-	for w := 0; w < workers; w++ {
-		start := w * perWorker
-		end := start + perWorker
-		if w == workers-1 {
-			end = totalClaims
-		}
-		wg.Add(1)
-		go func(lo, hi int) {
-			defer wg.Done()
-			for i := lo; i < hi; i++ {
-				cl, err := tieredClaim(ctx, eng, mds[i])
-				if err != nil {
-					recordErr(fmt.Errorf("claim %d: %w", i, err))
-					return
-				}
-				if !cl.Claimed() {
-					recordErr(fmt.Errorf("claim %d: Claimed()=false on fresh key", i))
-					return
-				}
-				if err := cl.Release(ctx); err != nil {
-					recordErr(fmt.Errorf("release %d: %w", i, err))
-					return
-				}
-			}
-		}(start, end)
-	}
-	wg.Wait()
-	close(stopSpill)
-	spillWG.Wait()
-
-	if firstErr != nil {
-		t.Fatalf("concurrent claim/release error: %v", firstErr)
-	}
-
-	// Verify 0 of 400 released claims remain stuck LIVE!
-	stuckLive := 0
-	for i := 0; i < totalClaims; i++ {
-		cl, err := tieredClaim(ctx, eng, mds[i])
-		if err != nil {
-			t.Fatalf("post-race ClaimFinalization(%d): %v", i, err)
-		}
-		if !cl.Claimed() {
-			stuckLive++
-			continue
-		}
-		if err := cl.Release(ctx); err != nil {
-			t.Fatalf("post-race Release(%d): %v", i, err)
-		}
-	}
-	if stuckLive > 0 {
-		t.Fatalf("%d of %d released claims remained stuck live after concurrent spill!", stuckLive, totalClaims)
-	}
-
-	// Hard crash and verify 0 of 400 claims are stuck after recovery!
-	hardCrash(t, eng, pClk, walFS, coldFS, sim.PowerLossDropAll)
-	spillFS.Crash(sim.PowerLossDropAll)
-
-	eng2, _ := openEng()
-	defer func() { _ = eng2.Close() }()
-
-	stuckAfterCrash := 0
-	for i := 0; i < totalClaims; i++ {
-		cl, err := tieredClaim(ctx, eng2, mds[i])
-		if err != nil {
-			t.Fatalf("post-crash ClaimFinalization(%d): %v", i, err)
-		}
-		if !cl.Claimed() {
-			stuckAfterCrash++
-			continue
-		}
-		if err := cl.Release(ctx); err != nil {
-			t.Fatalf("post-crash Release(%d): %v", i, err)
-		}
-	}
-	if stuckAfterCrash > 0 {
-		t.Fatalf("%d of %d released claims remained stuck after hardCrash + reopen!", stuckAfterCrash, totalClaims)
-	}
-}

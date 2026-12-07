@@ -26,25 +26,22 @@ var (
 )
 
 // engineStoreAdapter wraps a single-node *engine.Engine to satisfy
-// rootstatestore.Store (ignoring cluster routeIDs and using local TTL key
-// lookups).
+// rootstatestore.Store. Fencing leases are no-ops and global TTL key lookups
+// require ShardKindIdem (use cluster.NewEmbedded for full Run+Idem semantics).
 type engineStoreAdapter struct {
 	*engine.Engine
 }
 
-func (a *engineStoreAdapter) AcquireLease(ctx context.Context, _ ulid.ULID, key rootstatestore.Key128) (rootstatestore.Lease, error) {
-	return a.Engine.AcquireLease(ctx, key)
+func (a *engineStoreAdapter) AcquireLease(_ context.Context, _ ulid.ULID, _ rootstatestore.Key128) (rootstatestore.Lease, error) {
+	return rootstatestore.Lease{Acquired: true}, nil
 }
 
-func (a *engineStoreAdapter) ReleaseLease(ctx context.Context, _ ulid.ULID, key rootstatestore.Key128, token uint64) error {
-	return a.Engine.ReleaseLease(ctx, key, token)
+func (a *engineStoreAdapter) ReleaseLease(_ context.Context, _ ulid.ULID, _ rootstatestore.Key128, _ uint64) error {
+	return nil
 }
 
-func (a *engineStoreAdapter) LookupKey(ctx context.Context, _ rootstatestore.GlobalKeyRef, fallback *rootstatestore.LocalKeyFallback) (rootstatestore.TTLKeyResult, error) {
-	if fallback == nil {
-		return rootstatestore.TTLKeyResult{Status: rootstatestore.TTLKeyNotFound}, nil
-	}
-	return a.Engine.LookupLocalKey(ctx, fallback.Key)
+func (a *engineStoreAdapter) LookupKey(_ context.Context, _ rootstatestore.GlobalKeyRef, _ *rootstatestore.LocalKeyFallback) (rootstatestore.TTLKeyResult, error) {
+	return rootstatestore.TTLKeyResult{Status: rootstatestore.TTLKeyNotFound}, nil
 }
 
 // Option configures a Service.
@@ -471,20 +468,12 @@ func (s *Service) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string
 	return out, nil
 }
 
-func (s *Service) ClaimFinalization(ctx context.Context, md statev2.Metadata) (statev2.FinalizationClaim, error) {
-	key := ClaimKeyForMetadata(md)
-	lease, err := s.store.AcquireLease(ctx, md.ID.RunID, key)
-	if err != nil {
-		return statev2.FinalizationClaim{}, err
-	}
-	if !lease.Acquired {
-		return statev2.NewFinalizationClaim(false, nil), nil
-	}
-	token := lease.Token
-	routeID := md.ID.RunID
-	return statev2.NewFinalizationClaim(true, func(relCtx context.Context) error {
-		return s.store.ReleaseLease(relCtx, routeID, key, token)
-	}), nil
+// ClaimFinalization is a documented no-op retained so *Service continues to
+// satisfy statev2.FinalizationClaimAdapter. Finalization is at-least-once and
+// durable per-run claim leases (claimStore/auxSpill) were removed from the Run
+// engine to eliminate off-heap memory bloat and WAL checkpoint complexity.
+func (s *Service) ClaimFinalization(_ context.Context, _ statev2.Metadata) (statev2.FinalizationClaim, error) {
+	return statev2.NewFinalizationClaim(true, func(context.Context) error { return nil }), nil
 }
 
 func (s *Service) IncrementMetadataSize(ctx context.Context, id statev2.ID, delta int) error {

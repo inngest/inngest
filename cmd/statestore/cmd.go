@@ -40,9 +40,20 @@ func Command() *cli.Command {
 				Sources: env("SEEDS"),
 				Usage:   "Cluster RPC addresses (host:port) of voter coordinator nodes.",
 			},
+			&cli.StringFlag{
+				Name:    "node-addr",
+				Sources: cli.EnvVars(envPrefix+"NODE_ADDR", envPrefix+"ADDR"),
+				Usage:   "Cluster RPC address (host:port) of a single node for status and debug commands.",
+			},
+			&cli.BoolFlag{
+				Name:  "json",
+				Usage: "Output command results as JSON.",
+			},
 		}, securityFlags()...),
 		Commands: []*cli.Command{
 			nodeCommand(),
+			statusCommand(),
+			debugCommand(),
 		},
 	}
 }
@@ -62,7 +73,9 @@ The first SIGINT or SIGTERM drains primary shard ownership for at most
 /health on --http-addr returns 200 while the node is alive. /ready returns 200
 once the routing table is initialized, the node is registered, and all assigned
 shards are mounted and healthy. With --metrics prometheus, /metrics serves
-Prometheus metrics on --http-addr.`
+Prometheus metrics on --http-addr. JSON /debug/* inspection endpoints are also
+served on --http-addr (unless --disable-debug-http is set) and require Bearer
+or X-Statestore-Auth-Token authentication whenever --auth-token is configured.`
 
 func nodeCommand() *cli.Command {
 	return &cli.Command{
@@ -105,7 +118,12 @@ func nodeCommand() *cli.Command {
 				Name:    "http-addr",
 				Value:   ":8080",
 				Sources: env("HTTP_ADDR"),
-				Usage:   "HTTP address serving /health, /ready, and /metrics. Empty disables the HTTP server.",
+				Usage:   "HTTP address serving /health, /ready, /metrics, and /debug/* (authenticated via --auth-token when set). Empty disables the HTTP server.",
+			},
+			&cli.BoolFlag{
+				Name:    "disable-debug-http",
+				Sources: env("DISABLE_DEBUG_HTTP"),
+				Usage:   "Disable JSON /debug/* inspection endpoints on --http-addr.",
 			},
 			&cli.StringFlag{
 				Name:      "data-dir",
@@ -162,6 +180,12 @@ func nodeCommand() *cli.Command {
 				Sources: env("IDEM_SHARDS"),
 				Usage:   "Number of idempotency shards to initialize on cluster bootstrap (defaults to 0 when --shard-kinds excludes idem).",
 			},
+			&cli.Int64Flag{
+				Name:    "idem-pebble-cache-bytes",
+				Value:   cluster.DefaultIdemPebbleCacheBytes,
+				Sources: env("IDEM_PEBBLE_CACHE_BYTES"),
+				Usage:   "Shared Pebble block cache size in bytes across disk-backed idempotency shards.",
+			},
 			&cli.IntFlag{
 				Name:    "kv-shards",
 				Value:   0,
@@ -213,7 +237,42 @@ func nodeCommand() *cli.Command {
 				Name:    "claim-ttl",
 				Value:   consts.FunctionIdempotencyPeriod,
 				Sources: env("CLAIM_TTL"),
-				Usage:   "Retention TTL for run fencing leases (must be > 0).",
+				Usage:   "Deprecated (no-op): finalization claims are no longer persisted on run shards.",
+			},
+			&cli.IntFlag{
+				Name:    "run-max-runs",
+				Sources: env("RUN_MAX_RUNS"),
+				Usage:   "Optional hard per-shard RunIndex ceiling in runs (0 is uncapped per shard, governed by --run-index-budget-bytes).",
+			},
+			&cli.IntFlag{
+				Name:    "run-index-sprigs",
+				Sources: env("RUN_INDEX_SPRIGS"),
+				Usage:   "Number of lock-striped RunIndex sprigs per run shard (0 uses engine default).",
+			},
+			&cli.IntFlag{
+				Name:    "run-arena-bytes",
+				Sources: env("RUN_ARENA_BYTES"),
+				Usage:   "Per-shard hot off-heap slab arena size in bytes (0 uses engine default).",
+			},
+			&cli.DurationFlag{
+				Name:    "run-flush-age",
+				Sources: env("RUN_FLUSH_AGE"),
+				Usage:   "Age threshold before hot run records are flushed to cold storage (0 uses engine default).",
+			},
+			&cli.Float64Flag{
+				Name:    "run-high-watermark",
+				Sources: env("RUN_HIGH_WATERMARK"),
+				Usage:   "Hot slab arena fill ratio [0, 1] triggering pressure flushes to cold storage (0 uses engine default).",
+			},
+			&cli.DurationFlag{
+				Name:    "run-maint-interval",
+				Sources: env("RUN_MAINT_INTERVAL"),
+				Usage:   "Background maintenance interval for run shards (0 defaults to 5s; negative disables).",
+			},
+			&cli.Int64Flag{
+				Name:    "run-index-budget-bytes",
+				Sources: env("RUN_INDEX_BUDGET_BYTES"),
+				Usage:   "Node-wide off-heap byte budget shared across mounted RunIndex tables (0 auto-derives 40% of cgroup/host RAM).",
 			},
 			&cli.DurationFlag{
 				Name:    "report-interval",
@@ -272,6 +331,45 @@ func nodeCommand() *cli.Command {
 				Sources: env("DISABLE_LZ4_WAL"),
 				Usage:   "Disable LZ4 compression on the node's shared WAL.",
 			},
+			&cli.DurationFlag{
+				Name:    "wal-delay",
+				Sources: env("WAL_DELAY"),
+				Usage:   "WAL group-commit linger delay (0 = immediate per-batch Fdatasync).",
+			},
+			&cli.IntFlag{
+				Name:    "max-concurrent-catchups",
+				Value:   cluster.DefaultMaxConcurrentCatchups,
+				Sources: env("MAX_CONCURRENT_CATCHUPS"),
+				Usage:   "Maximum number of shard replicas executing catchup concurrently on this node.",
+			},
+			&cli.IntFlag{
+				Name:    "mount-concurrency",
+				Sources: env("MOUNT_CONCURRENCY"),
+				Usage:   "Maximum number of shards mounted concurrently during table reconciliation (0 uses default).",
+			},
+			&cli.IntFlag{
+				Name:    "repl-max-in-flight",
+				Value:   cluster.DefaultNodeReplMaxInFlightBatches,
+				Sources: env("REPL_MAX_IN_FLIGHT"),
+				Usage:   "Maximum concurrent in-flight Control-lane replication batches per (shard, peer).",
+			},
+			&cli.IntFlag{
+				Name:    "repl-max-in-flight-bulk",
+				Value:   cluster.DefaultNodeReplMaxInFlightBulkBatches,
+				Sources: env("REPL_MAX_IN_FLIGHT_BULK"),
+				Usage:   "Maximum concurrent in-flight Bulk-lane replication batches per (shard, peer).",
+			},
+			&cli.IntFlag{
+				Name:    "repl-max-in-flight-bytes",
+				Sources: env("REPL_MAX_IN_FLIGHT_BYTES"),
+				Usage:   "Maximum in-flight replication bytes per (shard, peer) (0 auto-scales from host/cgroup RAM).",
+			},
+			&cli.IntFlag{
+				Name:    "repl-max-bulk-batch-bytes",
+				Value:   cluster.DefaultReplMaxBulkBatchBytes,
+				Sources: env("REPL_MAX_BULK_BATCH_BYTES"),
+				Usage:   "Maximum encoded bulk replication batch size in bytes when coalescing large records.",
+			},
 		},
 		Action: runNode,
 	}
@@ -319,13 +417,14 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 
 	// When --shard-kinds restricts a node away from run or idem shards, do not
 	// apply the built-in non-zero defaults for those kinds unless explicitly
-	// set via flag or environment variable.
+	// set via flag or environment variable. Keep the default idem-shards when
+	// run shards are still enabled so Run clusters always bootstrap Idem shards.
 	shardCount := cmd.Int("shards")
 	if !cmd.IsSet("shards") && !shardKinds.Accepts(cluster.ShardKindRun) {
 		shardCount = 0
 	}
 	idemShardCount := cmd.Int("idem-shards")
-	if !cmd.IsSet("idem-shards") && !shardKinds.Accepts(cluster.ShardKindIdem) {
+	if !cmd.IsSet("idem-shards") && !shardKinds.Accepts(cluster.ShardKindIdem) && shardCount == 0 {
 		idemShardCount = 0
 	}
 
@@ -337,6 +436,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		AdvertiseAddr:     cmd.String("advertise-addr"),
 		RaftAddr:          cmd.String("raft-addr"),
 		HTTPAddr:          cmd.String("http-addr"),
+		DisableDebugHTTP:  cmd.Bool("disable-debug-http"),
 		Pprof:             cmd.Bool("pprof"),
 		Metrics:           cmd.String("metrics"),
 		DataDir:           cmd.String("data-dir"),
@@ -347,8 +447,9 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		DiscoveryTimeout:  cmd.Duration("discovery-timeout"),
 		Peers:             peers,
 		NoBootstrap:       cmd.Bool("no-bootstrap"),
-		ShardCount:        shardCount,
-		IdemShardCount:    idemShardCount,
+		ShardCount:                  shardCount,
+		IdemShardCount:              idemShardCount,
+		IdemPebbleCacheBytes:        cmd.Int64("idem-pebble-cache-bytes"),
 		KVShardCount:                cmd.Int("kv-shards"),
 		KVCacheBytes:                cmd.Int64("kv-cache-bytes"),
 		KVMemTableBytes:             cmd.Int("kv-memtable-bytes"),
@@ -357,16 +458,30 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 		ClaimWorkLimit:              cmd.Int("claim-work-limit"),
 		ReplicationFactor: cmd.Int("rf"),
 		BootstrapExpect:   cmd.Int("bootstrap-expect"),
-		KeyTTL:            cmd.Duration("key-ttl"),
-		ClaimTTL:          cmd.Duration("claim-ttl"),
+		KeyTTL:              cmd.Duration("key-ttl"),
+		ClaimTTL:            cmd.Duration("claim-ttl"),
+		RunMaxRuns:          cmd.Int("run-max-runs"),
+		RunIndexSprigs:      cmd.Int("run-index-sprigs"),
+		RunArenaBytes:       cmd.Int("run-arena-bytes"),
+		RunFlushAge:         cmd.Duration("run-flush-age"),
+		RunHighWaterMark:    cmd.Float64("run-high-watermark"),
+		RunMaintInterval:    cmd.Duration("run-maint-interval"),
+		RunIndexBudgetBytes: cmd.Int64("run-index-budget-bytes"),
 		ReportInterval:    cmd.Duration("report-interval"),
 		AckTimeout:        cmd.Duration("ack-timeout"),
 		DrainTimeout:      cmd.Duration("drain-timeout"),
 		LeaseTTL:          cmd.Duration("lease-ttl"),
 		MaxDrift:          cmd.Duration("max-drift"),
-		MetricsInterval:   cmd.Duration("metrics-interval"),
-		DisableLZ4WAL:     cmd.Bool("disable-lz4-wal"),
-		SkipDrain:         cmd.Bool("skip-drain"),
+		MetricsInterval:       cmd.Duration("metrics-interval"),
+		DisableLZ4WAL:         cmd.Bool("disable-lz4-wal"),
+		WALDelay:              cmd.Duration("wal-delay"),
+		MaxConcurrentCatchups:      cmd.Int("max-concurrent-catchups"),
+		MountConcurrency:           cmd.Int("mount-concurrency"),
+		ReplMaxInFlightBatches:     cmd.Int("repl-max-in-flight"),
+		ReplMaxInFlightBulkBatches: cmd.Int("repl-max-in-flight-bulk"),
+		ReplMaxInFlightBytes:       cmd.Int("repl-max-in-flight-bytes"),
+		ReplMaxBulkBatchBytes:      cmd.Int("repl-max-bulk-batch-bytes"),
+		SkipDrain:                  cmd.Bool("skip-drain"),
 		AuthToken:         authToken,
 		ServerTLS:         tlsCfg.server,
 		ClientTLS:         tlsCfg.client,

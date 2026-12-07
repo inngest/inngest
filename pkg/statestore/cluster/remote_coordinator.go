@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 const (
@@ -67,6 +70,8 @@ type RemoteCoordinator struct {
 	seedIdx    int
 	closed     bool
 	closeCh    chan struct{}
+
+	watchWarn storemetrics.WarnLimiter
 }
 
 // NewRemoteCoordinator constructs a RemoteCoordinator backed by cfg.Transport
@@ -191,6 +196,10 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 
 		addrs := rc.rotatedWatchAddrs()
 		hadSuccess := false
+		var (
+			lastErr  error
+			lastAddr string
+		)
 		for _, addr := range addrs {
 			if rc.isClosed() {
 				return nil, context.Canceled
@@ -207,9 +216,19 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
+				lastErr = err
+				lastAddr = addr
+				metrics.IncrStatestoreRemoteCoordWatchErrorsCounter(watchCtx, 1, metrics.CounterOpt{
+					PkgName: storemetrics.PkgName,
+				})
 				continue
 			}
 			if respID != MsgWatchTableResp {
+				lastErr = fmt.Errorf("%w: unexpected watch response id %d", ErrInvalidMessage, respID)
+				lastAddr = addr
+				metrics.IncrStatestoreRemoteCoordWatchErrorsCounter(watchCtx, 1, metrics.CounterOpt{
+					PkgName: storemetrics.PkgName,
+				})
 				continue
 			}
 			tbl, leaderAddr, decErr := DecodeWatchTableResp(respBytes)
@@ -217,9 +236,22 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				rc.setLeaderAddr(leaderAddr)
 			}
 			if decErr != nil {
+				lastErr = decErr
+				lastAddr = addr
+				metrics.IncrStatestoreRemoteCoordWatchErrorsCounter(watchCtx, 1, metrics.CounterOpt{
+					PkgName: storemetrics.PkgName,
+				})
 				continue
 			}
 			hadSuccess = true
+			if recovered, prevConsec, suppressed := rc.watchWarn.Succeed(); recovered {
+				slog.Info("remote_coordinator: watch reconnected",
+					"addr", addr,
+					"after_version", afterVersion,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed_warns", suppressed,
+				)
+			}
 			backoff = rc.retryBackoff
 			if tbl != nil {
 				rc.storeTableIfNewer(tbl)
@@ -233,6 +265,19 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 		}
 
 		if !hadSuccess {
+			if lastErr == nil {
+				lastErr = errors.New("no coordinator seeds available")
+			}
+			if shouldLog, consec, suppressed := rc.watchWarn.Fail(rc.clock.MonoNow(), rc.clock.Now(), lastErr); shouldLog {
+				slog.Warn("remote_coordinator: watch failed across all seeds",
+					"last_addr", lastAddr,
+					"seeds_tried", len(addrs),
+					"after_version", afterVersion,
+					"err", lastErr,
+					"consecutive_errs", consec,
+					"suppressed_warns", suppressed,
+				)
+			}
 			if err := sleepClock(watchCtx, rc.clock, backoff); err != nil {
 				if rc.isClosed() {
 					return nil, context.Canceled

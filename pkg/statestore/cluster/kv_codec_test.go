@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
@@ -424,6 +428,7 @@ func TestKVCodecRoundTripAndFraming(t *testing.T) {
 						{ID: "b", Seq: 2, Value: nil},
 						{ID: "c", Seq: 3, Value: []byte{}},
 					},
+					Version:   42,
 					Truncated: true,
 				},
 				want: KVListPeekResp{
@@ -432,13 +437,14 @@ func TestKVCodecRoundTripAndFraming(t *testing.T) {
 						{ID: "b", Seq: 2, Value: nil},
 						{ID: "c", Seq: 3, Value: nil},
 					},
+					Version:   42,
 					Truncated: true,
 				},
 			},
 			{
 				name: "empty_items",
-				in:   KVListPeekResp{Items: nil, Truncated: false},
-				want: KVListPeekResp{Items: nil, Truncated: false},
+				in:   KVListPeekResp{Items: nil, Version: 7, Truncated: false},
+				want: KVListPeekResp{Items: nil, Version: 7, Truncated: false},
 			},
 			{
 				name: "err",
@@ -771,6 +777,8 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	var badPeek []byte
 	badPeek = binary.LittleEndian.AppendUint16(badPeek, uint16(WireErrNone))
 	badPeek = append(badPeek, 0)                                   // Truncated = false
+	badPeek = binary.LittleEndian.AppendUint64(badPeek, 1)         // Version = 1
+	badPeek = binary.LittleEndian.AppendUint64(badPeek, 1)         // LastSeq = 1
 	badPeek = binary.LittleEndian.AppendUint32(badPeek, 1_000_000) // claims 1M items with 0 bytes remaining
 	if _, err := DecodeKVListPeekResp(badPeek); !errors.Is(err, ErrInvalidMessage) {
 		t.Fatalf("DecodeKVListPeekResp(implausible count): got %v, want ErrInvalidMessage", err)
@@ -1373,10 +1381,14 @@ func TestKVCodecGoldenWireLayout(t *testing.T) {
 				{ID: "p1", Seq: 0x4142434445464748, Value: []byte("v1")},
 				{ID: "p2", Seq: 0x5152535455565758, Value: []byte("v22")},
 			},
+			Version:   0x6162636465666768,
+			LastSeq:   0x7172737475767778,
 			Truncated: true,
 		}
 		respWant := appendOK(nil)
 		respWant = append(respWant, 1) // Truncated = true
+		respWant = binary.LittleEndian.AppendUint64(respWant, respIn.Version)
+		respWant = binary.LittleEndian.AppendUint64(respWant, respIn.LastSeq)
 		respWant = binary.LittleEndian.AppendUint32(respWant, 2)
 		for _, it := range respIn.Items {
 			respWant = appendStr(respWant, it.ID)
@@ -1488,4 +1500,249 @@ func TestKVCodecGoldenWireLayout(t *testing.T) {
 			t.Fatalf("DecodeKVListStatResp: dec=%+v err=%v", respDec, err)
 		}
 	})
+}
+
+func TestKVGetLargeValueShortCircuitsControlLaneBeforeEncode(t *testing.T) {
+	// Unset / nil contexts report 0 (no stream limit).
+	if got := tcp.MaxResponseBytes(context.Background()); got != 0 {
+		t.Fatalf("MaxResponseBytes(Background) = %d, want 0", got)
+	}
+	if got := tcp.MaxResponseBytes(nil); got != 0 { //nolint:staticcheck // intentional nil-context guard check
+		t.Fatalf("MaxResponseBytes(nil) = %d, want 0", got)
+	}
+
+	clk := sys.NewRealClock()
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "mem-leader",
+		LeaderAddr: "mem-leader",
+	})
+	defer func() { _ = coord.Close() }()
+
+	type kvGetObservation struct {
+		maxResp int
+		respLen int
+		err     error
+	}
+	var (
+		obsMu   sync.Mutex
+		obsList []kvGetObservation
+		handler atomic.Pointer[Handler]
+	)
+
+	srvTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 1,
+		BulkStreamsPerNode:    1,
+	})
+	defer func() { _ = srvTr.Close() }()
+
+	addr, err := srvTr.Listen("127.0.0.1:0", func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		hp := handler.Load()
+		if hp == nil {
+			return 0, nil, ErrPeerUnavailable
+		}
+		respID, respBytes, err := (*hp)(ctx, msgID, payload)
+		if msgID == MsgKVGet {
+			obsMu.Lock()
+			obsList = append(obsList, kvGetObservation{
+				maxResp: tcp.MaxResponseBytes(ctx),
+				respLen: len(respBytes),
+				err:     err,
+			})
+			obsMu.Unlock()
+		}
+		return respID, respBytes, err
+	})
+	if err != nil {
+		t.Fatalf("tcp Listen: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := coord.Propose(ctx, Command{
+		Type: CmdInit,
+		Nodes: []NodeRow{{
+			ID:     "n1",
+			Addr:   addr,
+			AZ:     "az-a",
+			BootID: "n1-boot-1",
+			Voter:  true,
+		}},
+		RF:           1,
+		NumRunShards: 1,
+		NumKVShards:  1,
+	}); err != nil {
+		t.Fatalf("CmdInit: %v", err)
+	}
+
+	node, err := NewNode(NodeConfig{
+		NodeID:         "n1",
+		Addr:           addr,
+		AZ:             "az-a",
+		BootID:         "n1-boot-1",
+		Clock:          clk,
+		Coordinator:    coord,
+		Transport:      srvTr,
+		DataDir:        t.TempDir(),
+		ReportInterval: 50 * time.Millisecond,
+		KeyTTL:         time.Hour,
+		ClaimTTL:       time.Hour,
+		KVUseMemEngine: true,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(2 << 20),
+			engine.WithMaxOverflowBytes(4 << 20),
+			engine.WithMaxRuns(64),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = node.Close() }()
+	h := Handler(node.HandleRPC)
+	handler.Store(&h)
+
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("node.Start: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tbl := coord.Table()
+		ready := len(tbl.Shards) > 0
+		for _, sr := range tbl.Shards {
+			if sr.Primary != "n1" || sr.MinCommittedTerm < sr.Term {
+				ready = false
+				break
+			}
+			rep := node.Replica(sr.ShardID)
+			if rep == nil || !rep.IsOpen() {
+				ready = false
+				break
+			}
+		}
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := node.SendReport(ctx); err != nil {
+		t.Fatalf("SendReport: %v", err)
+	}
+
+	clientTr := tcp.New(tcp.Config{
+		ControlStreamsPerNode: 1,
+		BulkStreamsPerNode:    1,
+	})
+	defer func() { _ = clientTr.Close() }()
+
+	client, err := NewClient(ClientConfig{
+		Transport:    clientTr,
+		Seeds:        []string{addr},
+		Clock:        clk,
+		MaxRetries:   5,
+		RetryBackoff: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	const eightMiB = 8 << 20
+	bigVal := make([]byte, eightMiB)
+	for i := range bigVal {
+		bigVal[i] = byte((i*17 + 3) & 0xff)
+	}
+	bigKey := testKVKey(t, kvstore.KindValue, 42, "big_ns", "big_8mib")
+	wantMeta, err := client.KVSet(ctx, kvstore.SetReq{
+		Key:   bigKey,
+		Value: bigVal,
+	})
+	if err != nil {
+		t.Fatalf("KVSet(8MiB): %v", err)
+	}
+
+	// Build a direct control-lane MsgKVGet request and invoke it 8 times to
+	// verify the handler short-circuits with tcp.ErrFrameTooLarge without
+	// allocating or encoding an 8 MiB response buffer.
+	tbl := coord.Table()
+	sr, ok := tbl.RouteKVKey(bigKey)
+	if !ok {
+		t.Fatalf("RouteKVKey failed")
+	}
+	reqWire, err := EncodeKVGetReq(KVGetReq{
+		Header: ClientHeader{
+			ShardID:      sr.ShardID,
+			Epoch:        sr.Epoch,
+			TableVersion: tbl.Version,
+		},
+		Key: bigKey,
+	})
+	if err != nil {
+		t.Fatalf("EncodeKVGetReq: %v", err)
+	}
+
+	// Warm up control connection once before measuring allocations.
+	if _, _, err := clientTr.Call(ctx, addr, MsgKVGet, reqWire); !errors.Is(err, tcp.ErrFrameTooLarge) {
+		t.Fatalf("warmup control Call(MsgKVGet) err = %v, want tcp.ErrFrameTooLarge", err)
+	}
+	obsMu.Lock()
+	obsList = nil
+	obsMu.Unlock()
+
+	var msBefore, msAfter runtime.MemStats
+	runtime.ReadMemStats(&msBefore)
+	const probes = 8
+	for range probes {
+		if _, _, err := clientTr.Call(ctx, addr, MsgKVGet, reqWire); !errors.Is(err, tcp.ErrFrameTooLarge) {
+			t.Fatalf("control Call(MsgKVGet) err = %v, want tcp.ErrFrameTooLarge", err)
+		}
+	}
+	runtime.ReadMemStats(&msAfter)
+
+	// Without short-circuiting, 8 x 8 MiB EncodeKVGetResp calls allocate >= 64 MiB.
+	// With short-circuiting, total allocations across all 8 probes stay tiny.
+	allocDelta := msAfter.TotalAlloc - msBefore.TotalAlloc
+	if allocDelta >= 4<<20 {
+		t.Fatalf("control-lane MsgKVGet probes allocated %d bytes across %d calls; expected short-circuit before 8 MiB response encode", allocDelta, probes)
+	}
+
+	obsMu.Lock()
+	if len(obsList) != probes {
+		obsMu.Unlock()
+		t.Fatalf("observed %d control-lane MsgKVGet calls, want %d", len(obsList), probes)
+	}
+	for i, o := range obsList {
+		if o.maxResp != tcp.MaxSmallFrameBytes {
+			obsMu.Unlock()
+			t.Fatalf("probe %d: MaxResponseBytes = %d, want %d", i, o.maxResp, tcp.MaxSmallFrameBytes)
+		}
+		if o.respLen != 0 || !errors.Is(o.err, tcp.ErrFrameTooLarge) {
+			obsMu.Unlock()
+			t.Fatalf("probe %d: respLen=%d err=%v, want (0, tcp.ErrFrameTooLarge)", i, o.respLen, o.err)
+		}
+	}
+	obsList = nil
+	obsMu.Unlock()
+
+	// Full Client.KVGet starts on control lane (short-circuits cleanly) and falls
+	// back to bulk lane to return the exact 8 MiB value.
+	gotMeta, gotVal, err := client.KVGet(ctx, bigKey)
+	if err != nil {
+		t.Fatalf("Client.KVGet(8MiB): %v", err)
+	}
+	if gotMeta.Version != wantMeta.Version || !bytes.Equal(gotVal, bigVal) {
+		t.Fatalf("Client.KVGet(8MiB) mismatch: ver=%d want=%d len=%d", gotMeta.Version, wantMeta.Version, len(gotVal))
+	}
+
+	obsMu.Lock()
+	defer obsMu.Unlock()
+	if len(obsList) != 2 {
+		t.Fatalf("Client.KVGet(8MiB) observed %d RPCs, want 2 (control short-circuit + bulk)", len(obsList))
+	}
+	if obsList[0].maxResp != tcp.MaxSmallFrameBytes || obsList[0].respLen != 0 || !errors.Is(obsList[0].err, tcp.ErrFrameTooLarge) {
+		t.Fatalf("first attempt = %+v, want control-lane short-circuit ErrFrameTooLarge", obsList[0])
+	}
+	if obsList[1].maxResp != tcp.MaxBulkFrameBytes || obsList[1].respLen != kvGetRespEncodedLen(eightMiB) || obsList[1].err != nil {
+		t.Fatalf("second attempt = %+v, want bulk-lane encoded 8 MiB response", obsList[1])
+	}
 }

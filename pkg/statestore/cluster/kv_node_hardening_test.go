@@ -41,7 +41,6 @@ func hardeningEngineOpts() []engine.Option {
 		engine.WithArenaBytes(16 << 20),
 		engine.WithMaxOverflowBytes(16 << 20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 	}
 }
 
@@ -1018,7 +1017,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 
 	// 1. Key routing to a different shard -> WrongShardError with expected shard ID.
 	t.Run("wrong shard routing returns WrongShardError with expected shard", func(t *testing.T) {
-		_, _, err := n1.validateKVShardAccess(ClientHeader{ShardID: kvFollowerSID}, keyOnPrimary, true)
+		_, _, _, err := n1.validateKVShardAccess(ClientHeader{ShardID: kvFollowerSID}, keyOnPrimary, true)
 		var wse *WrongShardError
 		require.ErrorAs(t, err, &wse)
 		require.Equal(t, kvFollowerSID, wse.ShardID)
@@ -1133,7 +1132,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 			{name: "run shard", sid: runSID},
 			{name: "idem shard", sid: idemSID},
 		} {
-			_, _, accessErr := n1.validateKVShardAccess(ClientHeader{ShardID: nonKV.sid}, keyOnPrimary, true)
+			_, _, _, accessErr := n1.validateKVShardAccess(ClientHeader{ShardID: nonKV.sid}, keyOnPrimary, true)
 			var wse *WrongShardError
 			require.ErrorAs(t, accessErr, &wse, nonKV.name)
 			require.Equal(t, nonKV.sid, wse.ShardID)
@@ -1162,7 +1161,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 			},
 		}
 		for _, sid := range []uint32{runSID, idemSID} {
-			_, _, err := nNoTbl.validateKVShardAccess(ClientHeader{ShardID: sid}, keyOnPrimary, false)
+			_, _, _, err := nNoTbl.validateKVShardAccess(ClientHeader{ShardID: sid}, keyOnPrimary, false)
 			var wse *WrongShardError
 			require.ErrorAs(t, err, &wse)
 			require.Contains(t, wse.Reason, "kv shard not mounted")
@@ -1277,7 +1276,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 		n1.mu.RLock()
 		msP := n1.replicas[kvPrimarySID]
 		n1.mu.RUnlock()
-		require.ErrorIs(t, recheckRead(msP, nil), ErrNotPrimary)
+		require.ErrorIs(t, recheckRead(msP, 1, nil), ErrNotPrimary)
 		_ = slices.Contains(tbl.KVShardIDs, kvPrimarySID)
 	})
 }
@@ -1416,4 +1415,105 @@ func TestKVZeroCopyDecodeAndPeekPagination(t *testing.T) {
 	require.Len(t, page2, 1)
 	require.Equal(t, "big-3", page2[0].ID)
 	require.Len(t, page2[0].Value, kvstore.MaxValueBytes)
+}
+
+// TestKVNodeHardeningBulkReadSheddingRetriesAndRecovers verifies end-to-end on a
+// real Node that transient kvBulkReadSem saturation triggers ErrKVBulkReadLimit
+// retries in Client.KVGet and Client.KVListPeek so reads recover once a slot
+// frees, while persistent saturation exhausts retries with both
+// ErrKVBulkReadLimit and statestore.ErrLimitExceeded.
+func TestKVNodeHardeningBulkReadSheddingRetriesAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	h := newKVTestCluster(t, kvClusterOpts{
+		numNodes:     2,
+		numKVShards:  1,
+		rf:           2,
+		useMemEngine: true,
+	})
+
+	valKey := kvstore.Key{Kind: kvstore.KindValue}
+	valKey.NSLen = uint8(copy(valKey.NS[:], "shed"))
+	valKey.NameLen = uint8(copy(valKey.Name[:], "val1"))
+	listKey := kvstore.Key{Kind: kvstore.KindList}
+	listKey.NSLen = uint8(copy(listKey.NS[:], "shed"))
+	listKey.NameLen = uint8(copy(listKey.Name[:], "list1"))
+
+	wantVal := []byte("recovered-after-shed")
+	_, err := h.client.KVSet(ctx, kvstore.SetReq{Key: valKey, Value: wantVal, TTL: time.Hour})
+	require.NoError(t, err)
+	pushed, err := h.client.KVListPush(ctx, kvstore.PushReq{
+		Key:  listKey,
+		Item: kvstore.Item{ID: "i1", Value: []byte("item-val")},
+		TTL:  time.Hour,
+	})
+	require.NoError(t, err)
+	require.True(t, pushed)
+
+	tbl := h.coord.Table()
+	sr, ok := tbl.RouteKVKey(valKey)
+	require.True(t, ok)
+	primaryNode := h.nodes[sr.Primary]
+	primaryNode.mu.RLock()
+	ms := primaryNode.replicas[sr.ShardID]
+	primaryNode.mu.RUnlock()
+	require.NotNil(t, ms)
+
+	// 1. Saturate all kvBulkReadSem slots transiently, start KVGet + KVListPeek,
+	// then free the slots after 35 ms; both calls must retry and succeed.
+	semCap := cap(ms.kvBulkReadSem)
+	for range semCap {
+		ms.kvBulkReadSem <- struct{}{}
+	}
+	releaseTimer := time.AfterFunc(35*time.Millisecond, func() {
+		for range semCap {
+			<-ms.kvBulkReadSem
+		}
+	})
+	defer releaseTimer.Stop()
+
+	var wg sync.WaitGroup
+	var getErr, peekErr error
+	var gotVal []byte
+	var gotItems []kvstore.Item
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, gotVal, getErr = h.client.KVGet(ctx, valKey)
+	}()
+	go func() {
+		defer wg.Done()
+		gotItems, peekErr = h.client.KVListPeek(ctx, listKey, 10, kvstore.NoMaxSeq)
+	}()
+	wg.Wait()
+
+	require.NoError(t, getErr, "KVGet should recover after transient bulk read shedding")
+	require.Equal(t, wantVal, gotVal)
+	require.NoError(t, peekErr, "KVListPeek should recover after transient bulk read shedding")
+	require.Len(t, gotItems, 1)
+	require.Equal(t, "i1", gotItems[0].ID)
+
+	// 2. Keep all slots held until a short-retry client exhausts retries; verify
+	// it surfaces an error matching both ErrKVBulkReadLimit and ErrLimitExceeded.
+	for range semCap {
+		ms.kvBulkReadSem <- struct{}{}
+	}
+	defer func() {
+		for range semCap {
+			<-ms.kvBulkReadSem
+		}
+	}()
+
+	shortClient, err := NewClient(ClientConfig{
+		Transport:    h.client.transport,
+		Coordinator:  h.coord,
+		Clock:        h.client.clock,
+		MaxRetries:   2,
+		RetryBackoff: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	_, _, err = shortClient.KVGet(ctx, valKey)
+	require.ErrorIs(t, err, ErrKVBulkReadLimit)
+	require.ErrorIs(t, err, statestore.ErrLimitExceeded)
 }

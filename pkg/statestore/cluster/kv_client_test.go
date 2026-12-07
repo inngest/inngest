@@ -1344,3 +1344,205 @@ func TestKVClientGetControlLaneAndBulkFallbackOverTCP(t *testing.T) {
 		t.Fatalf("after large KVGet: control=%d bulk=%d, want 2 and 1", st2.ControlRequests, st2.BulkRequests)
 	}
 }
+
+func TestWireErrorKVBulkReadLimitCompatibility(t *testing.T) {
+	// Verify WireErrKVBulkReadLimit is appended after existing codes without
+	// renumbering prior wire error codes.
+	if WireErrKVBulkReadLimit != WireErrIndexBudgetSoftLimit+1 {
+		t.Fatalf("WireErrKVBulkReadLimit = %d, want %d (appended after WireErrIndexBudgetSoftLimit)",
+			WireErrKVBulkReadLimit, WireErrIndexBudgetSoftLimit+1)
+	}
+
+	wrapped := fmt.Errorf("cluster: kv shard 7 concurrent bulk read limit (32) exceeded: %w: %w",
+		ErrKVBulkReadLimit, statestore.ErrLimitExceeded)
+	we := EncodeWireError(wrapped)
+	if we.Code != WireErrKVBulkReadLimit {
+		t.Fatalf("EncodeWireError(ErrKVBulkReadLimit) code = %d, want %d", we.Code, WireErrKVBulkReadLimit)
+	}
+	decoded := DecodeWireError(we)
+	if !errors.Is(decoded, ErrKVBulkReadLimit) {
+		t.Fatalf("decoded err %v does not match ErrKVBulkReadLimit", decoded)
+	}
+	if !errors.Is(decoded, statestore.ErrLimitExceeded) {
+		t.Fatalf("decoded err %v does not match statestore.ErrLimitExceeded", decoded)
+	}
+	if decoded.Error() != wrapped.Error() {
+		t.Fatalf("decoded err message = %q, want %q", decoded.Error(), wrapped.Error())
+	}
+
+	// Empty-message fallback still preserves both sentinels.
+	decodedEmpty := DecodeWireError(WireError{Code: WireErrKVBulkReadLimit})
+	if !errors.Is(decodedEmpty, ErrKVBulkReadLimit) || !errors.Is(decodedEmpty, statestore.ErrLimitExceeded) {
+		t.Fatalf("empty-msg decoded err %v must match both sentinels", decodedEmpty)
+	}
+
+	// Unrelated statestore.ErrLimitExceeded must remain WireErrLimitExceeded
+	// and must NOT match ErrKVBulkReadLimit.
+	plainLimit := EncodeWireError(fmt.Errorf("quota exceeded: %w", statestore.ErrLimitExceeded))
+	if plainLimit.Code != WireErrLimitExceeded {
+		t.Fatalf("EncodeWireError(statestore.ErrLimitExceeded) code = %d, want %d", plainLimit.Code, WireErrLimitExceeded)
+	}
+	decodedPlain := DecodeWireError(plainLimit)
+	if !errors.Is(decodedPlain, statestore.ErrLimitExceeded) {
+		t.Fatalf("decoded plain limit err %v does not match statestore.ErrLimitExceeded", decodedPlain)
+	}
+	if errors.Is(decodedPlain, ErrKVBulkReadLimit) {
+		t.Fatalf("decoded plain limit err %v must NOT match ErrKVBulkReadLimit", decodedPlain)
+	}
+}
+
+func TestKVClientRetriesOnErrKVBulkReadLimit(t *testing.T) {
+	coord, _ := newTestKVCoord(t, 2)
+	valKey := testKVKey(t, kvstore.KindValue, 41, "ns", "bulk_lim_val")
+	listKey := testKVKey(t, kvstore.KindList, 42, "ns", "bulk_lim_list")
+	bulkLimitErr := fmt.Errorf("cluster: kv shard 1 concurrent bulk read limit (32) exceeded: %w: %w",
+		ErrKVBulkReadLimit, statestore.ErrLimitExceeded)
+
+	t.Run("KVGet_transient_bulk_read_limit_succeeds", func(t *testing.T) {
+		beforeRetries, _ := clusterMetricValue(t, "inngest_statestore_client_retries_total", map[string]string{
+			"op":     "kv_get",
+			"reason": "kv_bulk_read_limit",
+		})
+		var attempts int
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				if attempts <= 2 {
+					b, err := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(bulkLimitErr)})
+					return msgID, b, err
+				}
+				b, err := EncodeKVGetResp(KVGetResp{
+					Meta:  kvstore.Meta{Version: 9, ValueLen: 5},
+					Value: []byte("hello"),
+				})
+				return msgID, b, err
+			},
+		}
+		client := newTestKVClient(t, tr, coord)
+		meta, val, err := client.KVGet(context.Background(), valKey)
+		if err != nil {
+			t.Fatalf("KVGet retry after transient ErrKVBulkReadLimit failed: %v", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts)
+		}
+		if meta.Version != 9 || string(val) != "hello" {
+			t.Fatalf("unexpected result after retry: meta=%+v val=%q", meta, val)
+		}
+		if got, _ := clusterMetricValue(t, "inngest_statestore_client_retries_total", map[string]string{
+			"op":     "kv_get",
+			"reason": "kv_bulk_read_limit",
+		}); got < beforeRetries+2 {
+			t.Fatalf("expected kv_get kv_bulk_read_limit retries >= %d, got %d", beforeRetries+2, got)
+		}
+	})
+
+	t.Run("KVListPeek_transient_bulk_read_limit_succeeds", func(t *testing.T) {
+		beforeRetries, _ := clusterMetricValue(t, "inngest_statestore_client_retries_total", map[string]string{
+			"op":     "kv_list_peek",
+			"reason": "kv_bulk_read_limit",
+		})
+		var attempts int
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				if attempts == 1 {
+					b, err := EncodeKVListPeekResp(KVListPeekResp{Err: EncodeWireError(bulkLimitErr)})
+					return msgID, b, err
+				}
+				b, err := EncodeKVListPeekResp(KVListPeekResp{
+					Items: []kvstore.Item{{ID: "item-1", Seq: 1, Value: []byte("ok")}},
+				})
+				return msgID, b, err
+			},
+		}
+		client := newTestKVClient(t, tr, coord)
+		items, err := client.KVListPeek(context.Background(), listKey, 10, kvstore.NoMaxSeq)
+		if err != nil {
+			t.Fatalf("KVListPeek retry after transient ErrKVBulkReadLimit failed: %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts)
+		}
+		if len(items) != 1 || items[0].ID != "item-1" {
+			t.Fatalf("unexpected items after retry: %+v", items)
+		}
+		if got, _ := clusterMetricValue(t, "inngest_statestore_client_retries_total", map[string]string{
+			"op":     "kv_list_peek",
+			"reason": "kv_bulk_read_limit",
+		}); got < beforeRetries+1 {
+			t.Fatalf("expected kv_list_peek kv_bulk_read_limit retries >= %d, got %d", beforeRetries+1, got)
+		}
+	})
+
+	t.Run("KVGet_exhausts_retries_returns_both_sentinels", func(t *testing.T) {
+		var attempts int
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				b, err := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(bulkLimitErr)})
+				return msgID, b, err
+			},
+		}
+		client := newTestKVClient(t, tr, coord) // MaxRetries = 4 -> 5 attempts
+		_, _, err := client.KVGet(context.Background(), valKey)
+		if !errors.Is(err, ErrKVBulkReadLimit) || !errors.Is(err, statestore.ErrLimitExceeded) {
+			t.Fatalf("exhausted KVGet err = %v, want match for both ErrKVBulkReadLimit and statestore.ErrLimitExceeded", err)
+		}
+		if attempts != 5 {
+			t.Fatalf("expected 5 attempts (1 + MaxRetries=4), got %d", attempts)
+		}
+	})
+
+	t.Run("unrelated_ErrLimitExceeded_not_retried", func(t *testing.T) {
+		var attempts int
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				b, err := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(statestore.ErrLimitExceeded)})
+				return msgID, b, err
+			},
+		}
+		client := newTestKVClient(t, tr, coord)
+		_, _, err := client.KVGet(context.Background(), valKey)
+		if !errors.Is(err, statestore.ErrLimitExceeded) {
+			t.Fatalf("got err = %v, want statestore.ErrLimitExceeded", err)
+		}
+		if errors.Is(err, ErrKVBulkReadLimit) {
+			t.Fatalf("unrelated ErrLimitExceeded must not match ErrKVBulkReadLimit: %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("unrelated ErrLimitExceeded must not be retried: got %d attempts, want 1", attempts)
+		}
+	})
+
+	t.Run("context_cancel_stops_bulk_read_limit_retry", func(t *testing.T) {
+		var attempts int
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, _ string, msgID uint8, _ []byte, _ bool) (uint8, []byte, error) {
+				attempts++
+				cancel()
+				b, err := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(bulkLimitErr)})
+				return msgID, b, err
+			},
+		}
+		client, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Coordinator:  coord,
+			MaxRetries:   5,
+			RetryBackoff: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, _, err = client.KVGet(ctx, valKey)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("expected 1 attempt before cancel, got %d", attempts)
+		}
+	})
+}

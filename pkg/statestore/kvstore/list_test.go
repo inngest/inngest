@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/inngest/inngest/pkg/statestore"
@@ -203,6 +205,18 @@ func (e *spyListEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq 
 	e.lastScanMin = minSeq
 	e.lastScanMax = maxSeq
 	return e.MemEngine.ScanListItems(k, minSeq, maxSeq, fn)
+}
+
+func (e *spyListEngine) ScanListWithMeta(
+	k Key,
+	minSeq, maxSeq uint64,
+	checkMeta func(Meta) bool,
+	fn func(seq uint64, itemID string, val []byte) bool,
+) (Meta, bool, error) {
+	e.scanListCalls++
+	e.lastScanMin = minSeq
+	e.lastScanMax = maxSeq
+	return e.MemEngine.ScanListWithMeta(k, minSeq, maxSeq, checkMeta, fn)
 }
 
 func TestRemoveMaxIDsBound(t *testing.T) {
@@ -470,4 +484,328 @@ func TestPeekRangeBounded(t *testing.T) {
 			t.Fatalf("page 2 seq range = [%d, %d], want [%d, %d]", p2[0].Seq, p2[len(p2)-1].Seq, wantPage1+1, totalItems)
 		}
 	})
+}
+
+type atomicPeekProbeEngine struct {
+	Engine
+	mem          *MemEngine
+	beforeScan   func()
+	getMetaCalls atomic.Int64
+	scanCalls    atomic.Int64
+	snapCalls    atomic.Int64
+}
+
+func newAtomicPeekProbeEngine() *atomicPeekProbeEngine {
+	m := NewMemEngine()
+	return &atomicPeekProbeEngine{Engine: m, mem: m}
+}
+
+func (e *atomicPeekProbeEngine) GetMeta(k Key) (Meta, bool, error) {
+	e.getMetaCalls.Add(1)
+	return e.mem.GetMeta(k)
+}
+
+func (e *atomicPeekProbeEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	e.scanCalls.Add(1)
+	if f := e.beforeScan; f != nil {
+		e.beforeScan = nil
+		f()
+	}
+	return e.mem.ScanListItems(k, minSeq, maxSeq, fn)
+}
+
+func (e *atomicPeekProbeEngine) ScanListWithMeta(
+	k Key,
+	minSeq, maxSeq uint64,
+	checkMeta func(Meta) bool,
+	fn func(seq uint64, itemID string, val []byte) bool,
+) (Meta, bool, error) {
+	e.snapCalls.Add(1)
+	if f := e.beforeScan; f != nil {
+		e.beforeScan = nil
+		f()
+	}
+	return e.mem.ScanListWithMeta(k, minSeq, maxSeq, checkMeta, fn)
+}
+
+func TestPeekAtomicMetaAndItemsNoExpiredLeak(t *testing.T) {
+	t.Run("deterministic overwrite with elapsed expiry before engine scan", func(t *testing.T) {
+		clk := newFakeClock(10_000)
+		eng := newAtomicPeekProbeEngine()
+		log := newFakeLog()
+		tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		k := listKey(t, 1, "atomic-peek")
+
+		// Seed a live committed list in the engine.
+		mustPush(t, tbl, PushReq{
+			Key:         k,
+			Item:        Item{ID: "live", Value: []byte("live-val")},
+			ExpiresAtMS: 20_000,
+		})
+		mustCommit(t, tbl, log.last())
+
+		eng.getMetaCalls.Store(0)
+		eng.scanCalls.Store(0)
+		eng.snapCalls.Store(0)
+
+		// Right as Peek enters the engine read, overwrite and commit the list
+		// with an already-expired timestamp and a new item payload.
+		eng.beforeScan = func() {
+			if eng.getMetaCalls.Load() != 0 {
+				t.Errorf("Peek called GetMeta before ScanListWithMeta (%d times)", eng.getMetaCalls.Load())
+			}
+			mustPush(t, tbl, PushReq{
+				Key:         k,
+				Item:        Item{ID: "expired-item", Value: []byte("should-not-leak")},
+				ExpiresAtMS: 9_999,
+			})
+			mustCommit(t, tbl, log.last())
+			eng.getMetaCalls.Store(0)
+		}
+
+		items, trunc, err := tbl.PeekRangeBounded(bg, k, 0, 0, NoMaxSeq, 0, 0)
+		if err != nil {
+			t.Fatalf("PeekRangeBounded: %v", err)
+		}
+		if trunc || len(items) != 0 {
+			t.Fatalf("PeekRangeBounded = (%v, trunc=%v), want empty non-truncated slice", items, trunc)
+		}
+		if eng.snapCalls.Load() != 1 || eng.getMetaCalls.Load() != 0 || eng.scanCalls.Load() != 0 {
+			t.Fatalf("expected single ScanListWithMeta without split GetMeta/ScanListItems, got snap=%d getMeta=%d scan=%d",
+				eng.snapCalls.Load(), eng.getMetaCalls.Load(), eng.scanCalls.Load())
+		}
+	})
+
+	t.Run("concurrent overwrite between live and expired never leaks expired items", func(t *testing.T) {
+		clk := newFakeClock(50_000)
+		eng := NewMemEngine()
+		log := newFakeLog()
+		log.blocking = true
+		tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+		if err != nil {
+			t.Fatalf("NewTable: %v", err)
+		}
+		k := listKey(t, 2, "concurrent-expiry")
+
+		var stopCommit atomic.Bool
+		commitDone := make(chan struct{})
+		go func() {
+			defer close(commitDone)
+			for {
+				last := stopCommit.Load()
+				c := log.commitTo(log.last())
+				if err := tbl.Commit(c); err != nil {
+					t.Errorf("Commit(%d): %v", c, err)
+					return
+				}
+				if last {
+					return
+				}
+			}
+		}()
+		defer func() {
+			stopCommit.Store(true)
+			<-commitDone
+		}()
+
+		// Seed initial committed state so readers hit the r == nil engine path.
+		mustPush(t, tbl, PushReq{
+			Key:         k,
+			Item:        Item{ID: "live", Value: []byte("ok")},
+			ExpiresAtMS: 100_000,
+		})
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					items, err := tbl.Peek(bg, k, 0, NoMaxSeq)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					for _, it := range items {
+						if it.ID == "expired" {
+							errCh <- fmt.Errorf("Peek leaked expired item: %+v", it)
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		for i := range 300 {
+			if i%2 == 0 {
+				if err := tbl.Clear(bg, k); err != nil {
+					t.Fatalf("Clear: %v", err)
+				}
+				mustPush(t, tbl, PushReq{
+					Key:         k,
+					Item:        Item{ID: "expired", Value: []byte("bad")},
+					ExpiresAtMS: 49_999,
+				})
+			} else {
+				mustPush(t, tbl, PushReq{
+					Key:         k,
+					Item:        Item{ID: "live", Value: []byte("ok")},
+					ExpiresAtMS: 100_000,
+				})
+			}
+		}
+		stop.Store(true)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPeekRangeBoundedDetectsTruncateRecommitABA(t *testing.T) {
+	clk := newFakeClock(10_000)
+	eng := newAtomicPeekProbeEngine()
+	log := newFakeLog()
+	tbl, err := NewTable(TableOptions{Engine: eng, Log: log, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	k := listKey(t, 1, "aba-list")
+
+	// Seed LSN 1 in the engine.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "e1", Value: []byte("base")}})
+	mustCommit(t, tbl, log.last())
+	if eng.AppliedLSN() != 1 || tbl.committed.Load() != 1 {
+		t.Fatalf("unexpected initial state: applied=%d committed=%d", eng.AppliedLSN(), tbl.committed.Load())
+	}
+
+	// Stage LSN 2 and raise the in-memory commit point without applying to the
+	// engine so PeekRangeBounded enters the r != nil overlay-merge path.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "old_overlay", Value: []byte("pre-truncate")}})
+	if log.last() != 2 {
+		t.Fatalf("log.last() = %d, want 2", log.last())
+	}
+	tbl.AdvanceCommit(2)
+	if eng.AppliedLSN() != 1 || tbl.committed.Load() != 2 {
+		t.Fatalf("unexpected pre-ABA state: applied=%d committed=%d", eng.AppliedLSN(), tbl.committed.Load())
+	}
+
+	// Pause PeekRangeBounded inside mergeOverlayAndEngine (right after it
+	// snapshotted the pre-truncate overlay record and released the stripe lock),
+	// then Truncate back to LSN 1 and re-commit a different LSN 2 so tbl.committed
+	// returns to the exact same value (2) it had before the Truncate.
+	hookRan := false
+	eng.beforeScan = func() {
+		hookRan = true
+		tbl.Truncate(1)
+		log.mu.Lock()
+		log.committed = 1
+		log.mu.Unlock()
+		log.truncateTo(1)
+		mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "new_committed", Value: []byte("post-truncate")}})
+		if log.last() != 2 {
+			t.Errorf("post-truncate log.last() = %d, want 2", log.last())
+		}
+		mustCommit(t, tbl, 2)
+		if got := tbl.committed.Load(); got != 2 {
+			t.Errorf("committed after Truncate+re-commit = %d, want 2 (ABA)", got)
+		}
+	}
+
+	items, trunc, err := tbl.PeekRangeBounded(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil {
+		t.Fatalf("PeekRangeBounded: %v", err)
+	}
+	if trunc {
+		t.Fatalf("expected non-truncated result, got trunc=true")
+	}
+	if !hookRan {
+		t.Fatalf("expected ScanListItems hook to run on overlay-merge path")
+	}
+	if eng.scanCalls.Load() != 1 || eng.snapCalls.Load() != 1 {
+		t.Fatalf("expected 1 stale overlay merge scan followed by 1 engine retry, got scan=%d snap=%d",
+			eng.scanCalls.Load(), eng.snapCalls.Load())
+	}
+
+	gotIDs := make([]string, len(items))
+	for i, it := range items {
+		gotIDs[i] = it.ID
+		if it.ID == "old_overlay" {
+			t.Fatalf("PeekRangeBounded returned pre-truncate overlay item %+v in hybrid list %+v", it, items)
+		}
+	}
+	if len(gotIDs) != 2 || gotIDs[0] != "e1" || gotIDs[1] != "new_committed" {
+		t.Fatalf("PeekRangeBounded IDs = %v, want [e1 new_committed]", gotIDs)
+	}
+	if !bytes.Equal(items[1].Value, []byte("post-truncate")) {
+		t.Fatalf("item[1].Value = %q, want post-truncate", items[1].Value)
+	}
+}
+
+func TestPeekRangeBoundedWithVersionMonotonicAcrossClearAndRecreate(t *testing.T) {
+	clk := newFakeClock(1000)
+	tbl, _, log := newTestTable(t, clk)
+	k := listKey(t, 1, "ver-list")
+
+	// Missing list returns version 0.
+	items, ver0, trunc, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || trunc || len(items) != 0 || ver0 != 0 {
+		t.Fatalf("missing list = (%v, ver=%d, trunc=%v, err=%v), want empty ver=0", items, ver0, trunc, err)
+	}
+
+	// Overlay-only list returns non-zero version.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "a", Value: []byte("1")}})
+	items, ver1, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 1 || ver1 == 0 {
+		t.Fatalf("overlay push 1 = (len=%d, ver=%d, err=%v), want len=1 ver>0", len(items), ver1, err)
+	}
+
+	// Engine-only list preserves the exact same version after Commit.
+	mustCommit(t, tbl, log.last())
+	items, ver1Eng, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 1 || ver1Eng != ver1 {
+		t.Fatalf("engine peek = (len=%d, ver=%d, err=%v), want len=1 ver=%d", len(items), ver1Eng, err, ver1)
+	}
+
+	// Merged overlay + engine increments version strictly.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "b", Value: []byte("2")}})
+	items, ver2, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 2 || ver2 <= ver1 {
+		t.Fatalf("merged peek = (len=%d, ver=%d, err=%v), want len=2 ver>%d", len(items), ver2, err, ver1)
+	}
+
+	// Clear resets visible version to 0 (both overlay and after commit).
+	if err := tbl.Clear(bg, k); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	items, verCleared, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 0 || verCleared != 0 {
+		t.Fatalf("cleared overlay peek = (len=%d, ver=%d, err=%v), want empty ver=0", len(items), verCleared, err)
+	}
+
+	// Recreate on overlay cleared-barrier gets a strictly higher version than before Clear.
+	mustPush(t, tbl, PushReq{Key: k, Item: Item{ID: "new1", Value: []byte("3")}})
+	items, ver3, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, 0, NoMaxSeq, 0, 0)
+	if err != nil || len(items) != 1 || items[0].ID != "new1" || ver3 <= ver2 {
+		t.Fatalf("recreated overlay peek = (items=%v, ver=%d, err=%v), want [new1] ver>%d", items, ver3, err, ver2)
+	}
+
+	// Empty sequence range on a live list still returns the live version so
+	// paginated callers notice version changes even when a page returns 0 items.
+	emptyInRange, verEmptyRange, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, items[0].Seq+1, NoMaxSeq, 0, 0)
+	if err != nil || len(emptyInRange) != 0 || verEmptyRange != ver3 {
+		t.Fatalf("empty range overlay peek = (len=%d, ver=%d, err=%v), want len=0 ver=%d", len(emptyInRange), verEmptyRange, err, ver3)
+	}
+	mustCommit(t, tbl, log.last())
+	emptyInRangeEng, verEmptyRangeEng, _, err := tbl.PeekRangeBoundedWithVersion(bg, k, 0, items[0].Seq+1, NoMaxSeq, 0, 0)
+	if err != nil || len(emptyInRangeEng) != 0 || verEmptyRangeEng != ver3 {
+		t.Fatalf("empty range engine peek = (len=%d, ver=%d, err=%v), want len=0 ver=%d", len(emptyInRangeEng), verEmptyRangeEng, err, ver3)
+	}
 }

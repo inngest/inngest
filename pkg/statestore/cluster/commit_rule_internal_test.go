@@ -26,7 +26,6 @@ func TestFailedTruncateLatchesCatchupForStaleOp(t *testing.T) {
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()

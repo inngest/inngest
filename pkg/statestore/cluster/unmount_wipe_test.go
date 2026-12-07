@@ -40,7 +40,6 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 	coldFS := &openFailFS{
 		FileStore: sim.NewSimFS(sim.NewRand(5602)),
 	}
-	auxFS := sim.NewSimFS(sim.NewRand(5603))
 	w, err := wal.Open(sim.NewSimFS(sim.NewRand(5601)), wal.WithPerShardLSN(true), wal.WithClock(clk))
 	require.NoError(t, err)
 	walCoord := wal.NewNodeWALCoordinator(w, clk)
@@ -53,10 +52,8 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-			engine.WithAuxSpillStore(auxFS),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		require.NoError(t, err)
 		return eng

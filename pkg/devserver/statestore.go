@@ -1,6 +1,7 @@
 package devserver
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/inngest/inngest/pkg/consts"
@@ -8,6 +9,7 @@ import (
 	execstatestore "github.com/inngest/inngest/pkg/execution/state/statestore"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"go.uber.org/fx"
 )
@@ -16,33 +18,39 @@ import (
 // local development does not reserve gigabytes of virtual memory.
 const defaultDevStatestoreArenaBytes = 64 << 20
 
-// newEmbeddedStatestoreRunService constructs a single-node embedded statestore
-// engine wrapped as an execution sv2.RunService and registers eng.Close on the
-// Fx stop lifecycle. Because newRedisState runs before servicefx.Runner is
-// constructed, Fx invokes eng.Close after all services have stopped.
+// newEmbeddedStatestoreRunService constructs a single-node in-process
+// statestore cluster (1 Run shard + 1 Idem shard, RF=1) wrapped as an
+// execution sv2.RunService and registers emb.Start/emb.Close on the Fx
+// lifecycle so storage and background loops only open during OnStart.
 func newEmbeddedStatestoreRunService(
 	opts StartOpts,
 	pauseDeleter state.PauseDeleter,
 	log logger.Logger,
 	lifecycle fx.Lifecycle,
 ) (sv2.RunService, error) {
-	engOpts := []engine.Option{
-		engine.WithKeyTTL(consts.FunctionIdempotencyPeriod),
-		engine.WithClaimTTL(consts.FunctionIdempotencyPeriod),
-		engine.WithArenaBytes(defaultDevStatestoreArenaBytes),
-	}
-	if opts.StatestoreDir != "" {
-		engOpts = append(engOpts, engine.WithDataDir(opts.StatestoreDir))
-	}
-
-	eng, err := engine.New(engOpts...)
+	emb, err := cluster.NewEmbeddedStopped(cluster.EmbeddedConfig{
+		DataDir: opts.StatestoreDir,
+		KeyTTL:  consts.FunctionIdempotencyPeriod,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(defaultDevStatestoreArenaBytes),
+		},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("could not create embedded statestore engine: %w", err)
+		return nil, fmt.Errorf("could not create embedded statestore cluster: %w", err)
 	}
 
-	lifecycle.Append(fx.StopHook(eng.Close))
+	lifecycle.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			if err := emb.Start(ctx); err != nil {
+				return fmt.Errorf("could not start embedded statestore cluster: %w", err)
+			}
+			log.Info("using embedded statestore run service", "dir", opts.StatestoreDir)
+			return nil
+		},
+		OnStop: func(context.Context) error {
+			return emb.Close()
+		},
+	})
 
-	log.Info("using embedded statestore run service", "dir", opts.StatestoreDir)
-
-	return execstatestore.NewEngineService(eng, execstatestore.WithPauseDeleter(pauseDeleter)), nil
+	return execstatestore.New(emb.Client(), execstatestore.WithPauseDeleter(pauseDeleter)), nil
 }

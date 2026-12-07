@@ -404,7 +404,6 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 					engine.WithArenaBytes(4 << 20),
 					engine.WithMaxOverflowBytes(4 << 20),
 					engine.WithMaxRuns(512),
-					engine.WithAuxMaxEntries(1024),
 				},
 			})
 
@@ -656,7 +655,7 @@ func TestGatePowerLossTornPageAndReorderSubsetDurability(t *testing.T) {
 							c2, c2Err = extClaim(opCtx, gc.client, md)
 						})
 						require.NoError(t, c2Err)
-						require.False(t, c2.Claimed(), "%s: duplicate ClaimFinalization on %s", stage, rid)
+						require.True(t, c2.Claimed(), "%s: no-op ClaimFinalization on %s", stage, rid)
 					}
 				}
 			}
@@ -890,10 +889,8 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 			engine.WithArenaBytes(12 << 20),
 			engine.WithMaxOverflowBytes(8 << 20),
 			engine.WithMaxRuns(512),
-			engine.WithAuxMaxEntries(1024),
 			engine.WithHighWaterMark(0.20),
 			engine.WithFlushAge(2 * time.Second),
-			engine.WithAuxSpillAge(2 * time.Second),
 			engine.WithTombstoneTTL(2 * time.Second),
 			engine.WithWALKeepReplayBytes(0),
 			engine.WithBackgroundMaintenance(50 * time.Millisecond),
@@ -989,21 +986,17 @@ func TestGateClusterBackgroundMaintenanceColdTiering(t *testing.T) {
 		}
 	}
 
-	// Advance SimClock past FlushAge + AuxSpillAge (keeping leases renewed!) so
-	// background maintenance automatically flushes runs to cold and spills aux
-	// claims on all 3 replicas.
+	// Advance SimClock past FlushAge (keeping leases renewed!) so
+	// background maintenance automatically flushes runs to cold on all 3 replicas.
 	srA, _ := gc.coord.Table().Shard(runShardID)
 	primA := srA.Primary
-	waitUntil(t, 15*time.Second, "background maintenance flushes cold blocks and spills aux", func() bool {
+	waitUntil(t, 15*time.Second, "background maintenance flushes cold blocks", func() bool {
 		gc.advanceClock(100 * time.Millisecond)
 		gc.sendAllReports(ctx)
 		time.Sleep(2 * time.Millisecond)
 		for _, nid := range gc.nodeOrder {
 			eng := gc.nodes[nid].Engine(runShardID)
 			if eng.ColdStats().BytesWritten == 0 {
-				return false
-			}
-			if eng.AuxSpillStats().ClaimEntries == 0 {
 				return false
 			}
 		}
@@ -1440,7 +1433,6 @@ func TestGateLiveRaftCoordinatorFailoverWithStorageNodes(t *testing.T) {
 				engine.WithArenaBytes(4 << 20),
 				engine.WithMaxOverflowBytes(4 << 20),
 				engine.WithMaxRuns(512),
-				engine.WithAuxMaxEntries(1024),
 			},
 
 			KeyTTL:   24 * time.Hour,

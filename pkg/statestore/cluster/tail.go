@@ -1,10 +1,15 @@
 package cluster
 
 import (
+	"context"
+	"log/slog"
+	"math"
 	"sync"
 	"sync/atomic"
 
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 const (
@@ -48,10 +53,12 @@ type Tail struct {
 	maxRecords int
 
 	// Circular buffer storage.
-	ring  []wal.Record
-	head  int
-	count int
-	bytes int
+	ring         []wal.Record
+	ringCumStart []uint64
+	totalEncoded uint64
+	head         int
+	count        int
+	bytes        int
 
 	// Out-of-order reorder buffer for concurrent writers arriving slightly
 	// ahead of maxLSN+1.
@@ -71,10 +78,31 @@ type Tail struct {
 	subscribers map[uint64]*tailSubscriber
 	overflowed  map[uint64]bool
 
+	// Optional shard metadata for structured overflow logs and metrics.
+	shardID   uint32
+	shardKind string
+
 	// Telemetry counters.
 	evictedRecords        uint64
 	evictedBytes          uint64
 	overflowedSubscribers uint64
+}
+
+type tailOverflowEvent struct {
+	subID       uint64
+	snapLSN     uint64
+	maxLSN      uint64
+	queuedBytes int64
+	maxBytes    int64
+}
+
+// SetShardMeta binds shard identity metadata used when emitting tail overflow
+// warnings and telemetry counters.
+func (t *Tail) SetShardMeta(shardID uint32, kind ShardKind) {
+	t.mu.Lock()
+	t.shardID = shardID
+	t.shardKind = shardKindNames[shardKindIndex(kind)]
+	t.mu.Unlock()
 }
 
 // NewTail creates a bounded replication tail ring capped by maxBytes and
@@ -127,24 +155,38 @@ func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 	stored := cloneWALRecord(rec)
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	var (
+		maxLSN    uint64
+		overflows []tailOverflowEvent
+		shardID   uint32
+		shardKind string
+	)
 
 	if stored.LSN <= t.maxLSN {
 		// Ignore duplicate or older records.
-		return t.maxLSN
+		maxLSN = t.maxLSN
+		t.mu.Unlock()
+		return maxLSN
 	}
 
 	if stored.LSN == t.maxLSN+1 {
-		t.commitRecordLocked(stored)
+		overflows = t.commitRecordLocked(stored, overflows)
 		for len(t.pending) > 0 {
 			next, ok := t.pending[t.maxLSN+1]
 			if !ok {
 				break
 			}
 			delete(t.pending, next.LSN)
-			t.commitRecordLocked(next)
+			overflows = t.commitRecordLocked(next, overflows)
 		}
-		return t.maxLSN
+		maxLSN = t.maxLSN
+		if len(overflows) > 0 {
+			shardID = t.shardID
+			shardKind = t.shardKind
+		}
+		t.mu.Unlock()
+		emitTailOverflows(shardID, shardKind, overflows)
+		return maxLSN
 	}
 
 	// Out-of-order arrival within the reorder window: buffer until the missing
@@ -155,7 +197,9 @@ func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 			t.pending = make(map[uint64]wal.Record)
 		}
 		t.pending[stored.LSN] = stored
-		return t.maxLSN
+		maxLSN = t.maxLSN
+		t.mu.Unlock()
+		return maxLSN
 	}
 
 	// Discontinuity beyond the reorder window: clear older entries so the tail
@@ -165,11 +209,45 @@ func (t *Tail) AppendAndHead(rec wal.Record) uint64 {
 	t.baseLSN = stored.LSN - 1
 	t.baseTerm = 0
 	t.basePrefixHash = 0
-	t.commitRecordLocked(stored)
-	return t.maxLSN
+	overflows = t.commitRecordLocked(stored, overflows)
+	maxLSN = t.maxLSN
+	if len(overflows) > 0 {
+		shardID = t.shardID
+		shardKind = t.shardKind
+	}
+	t.mu.Unlock()
+	emitTailOverflows(shardID, shardKind, overflows)
+	return maxLSN
 }
 
-func (t *Tail) commitRecordLocked(stored wal.Record) {
+func emitTailOverflows(shardID uint32, shardKind string, overflows []tailOverflowEvent) {
+	if len(overflows) == 0 {
+		return
+	}
+	kind := shardKind
+	if kind == "" {
+		kind = "unknown"
+	}
+	for _, ev := range overflows {
+		metrics.IncrStatestoreTailSubscriberOverflowsCounter(context.Background(), 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags: map[string]any{
+				"shard_kind": kind,
+			},
+		})
+		slog.Warn("cluster: tail subscriber overflowed",
+			"shard_id", shardID,
+			"shard_kind", kind,
+			"sub_id", ev.subID,
+			"snap_lsn", ev.snapLSN,
+			"max_lsn", ev.maxLSN,
+			"queued_bytes", ev.queuedBytes,
+			"max_bytes", ev.maxBytes,
+		)
+	}
+}
+
+func (t *Tail) commitRecordLocked(stored wal.Record, overflows []tailOverflowEvent) []tailOverflowEvent {
 	t.pushLocked(stored)
 	t.maxLSN = stored.LSN
 	t.headTerm = stored.Term
@@ -189,25 +267,33 @@ func (t *Tail) commitRecordLocked(stored wal.Record) {
 			continue
 		}
 		if sub.maxBytes > 0 && sub.queuedBytes.Load()+recBytes > sub.maxBytes {
-			t.overflowSubscriberLocked(id, sub)
+			overflows = append(overflows, t.overflowSubscriberLocked(id, sub))
 			continue
 		}
 		select {
 		case sub.ch <- stored:
 			sub.queuedBytes.Add(recBytes)
 		default:
-			t.overflowSubscriberLocked(id, sub)
+			overflows = append(overflows, t.overflowSubscriberLocked(id, sub))
 		}
 	}
+	return overflows
 }
 
-func (t *Tail) overflowSubscriberLocked(id uint64, sub *tailSubscriber) {
+func (t *Tail) overflowSubscriberLocked(id uint64, sub *tailSubscriber) tailOverflowEvent {
 	sub.overflowed = true
 	sub.closed = true
 	close(sub.ch)
 	delete(t.subscribers, id)
 	t.overflowed[id] = true
 	t.overflowedSubscribers++
+	return tailOverflowEvent{
+		subID:       id,
+		snapLSN:     sub.snapLSN,
+		maxLSN:      t.maxLSN,
+		queuedBytes: sub.queuedBytes.Load(),
+		maxBytes:    sub.maxBytes,
+	}
 }
 
 func (t *Tail) pushLocked(rec wal.Record) {
@@ -227,15 +313,21 @@ func (t *Tail) pushLocked(rec wal.Record) {
 			t.popOldestLocked()
 		} else {
 			grown := make([]wal.Record, newCap)
+			grownCum := make([]uint64, newCap)
 			for i := range t.count {
-				grown[i] = t.ring[(t.head+i)%len(t.ring)]
+				src := (t.head + i) % len(t.ring)
+				grown[i] = t.ring[src]
+				grownCum[i] = t.ringCumStart[src]
 			}
 			t.ring = grown
+			t.ringCumStart = grownCum
 			t.head = 0
 		}
 	}
 	idx := (t.head + t.count) % len(t.ring)
 	t.ring[idx] = rec
+	t.ringCumStart[idx] = t.totalEncoded
+	t.totalEncoded += uint64(len(rec.Payload) + 33)
 	t.count++
 	t.bytes += tailRecordSize(rec)
 }
@@ -320,6 +412,37 @@ func (t *Tail) Range(fromLSN uint64, maxBytes int) ([]wal.Record, bool) {
 		totalBytes += sz
 	}
 	return out, true
+}
+
+// PendingInfo returns in O(1) the total approximate encoded byte size of all
+// contiguous records starting at fromLSN and the payload length of the record
+// at fromLSN. It returns (0, 0, true) when caught up (fromLSN == maxLSN+1) and
+// (0, 0, false) when fromLSN has been evicted or lies beyond maxLSN+1.
+func (t *Tail) PendingInfo(fromLSN uint64) (pendingBytes int, firstPayloadLen int, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if fromLSN == 0 {
+		fromLSN = 1
+	}
+	if t.count == 0 {
+		if fromLSN == t.maxLSN+1 {
+			return 0, 0, true
+		}
+		return 0, 0, false
+	}
+	if fromLSN == t.maxLSN+1 {
+		return 0, 0, true
+	}
+	if fromLSN < t.minLSN || fromLSN > t.maxLSN+1 {
+		return 0, 0, false
+	}
+	idx := (t.head + int(fromLSN-t.minLSN)) % len(t.ring)
+	diff := t.totalEncoded - t.ringCumStart[idx]
+	if diff > math.MaxInt {
+		diff = math.MaxInt
+	}
+	return int(diff), len(t.ring[idx].Payload), true
 }
 
 // PrevStateFor returns the (prevLSN, prevPrefixHash) immediately preceding lsn
@@ -489,12 +612,36 @@ func (t *Tail) ackSubscriberBytes(subID uint64, n int64) {
 	}
 }
 
+// DetachSubscriber removes subID from active fan-out and closes its channel
+// without clearing any prior overflow status recorded in t.overflowed. Calling
+// the unsubscribe closure returned by Subscribe later remains safe and
+// idempotent and cleans up the overflow map entry.
+func (t *Tail) DetachSubscriber(subID uint64) {
+	t.mu.Lock()
+	if s, ok := t.subscribers[subID]; ok {
+		delete(t.subscribers, subID)
+		if !s.closed {
+			s.closed = true
+			close(s.ch)
+		}
+	}
+	t.mu.Unlock()
+}
+
 // IsOverflowed reports whether subscriber subID was evicted and closed due to
 // channel overflow before unsubscribing.
 func (t *Tail) IsOverflowed(subID uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.overflowed[subID]
+}
+
+// OverflowedSubscribers returns the cumulative count of subscribers evicted
+// and closed due to channel or queued-byte overflow.
+func (t *Tail) OverflowedSubscribers() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.overflowedSubscribers
 }
 
 // Reset clears the ring and anchors the tail at baseLSN.
@@ -523,6 +670,20 @@ func (t *Tail) ResetWithState(baseTerm, baseLSN, basePrefixHash uint64) {
 		}
 		delete(t.subscribers, id)
 	}
+}
+
+// MaxBytes returns the configured maximum byte capacity of the tail ring.
+func (t *Tail) MaxBytes() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.maxBytes
+}
+
+// MaxRecords returns the configured maximum record capacity of the tail ring.
+func (t *Tail) MaxRecords() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.maxRecords
 }
 
 // MinLSN returns the lowest LSN currently retained in the ring, or 0 if empty.

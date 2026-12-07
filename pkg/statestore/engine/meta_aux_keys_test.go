@@ -38,9 +38,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 		WithArenaBytes(16<<20),
 		WithMaxOverflowBytes(16<<20),
 		WithMaxRuns(128),
-		WithAuxMaxEntries(512),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -77,7 +75,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatal("record not found")
 		}
-		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle), hint)
+		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle()), hint)
 		if err != nil {
 			sp.mu.RUnlock()
 			t.Fatalf("SliceHint head: %v", err)
@@ -91,7 +89,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatalf("expected inline MetaAux, got handle=%v inlineLen=%d", hdr.MetaAuxHandle, hdr.InlineMetaAuxLen)
 		}
-		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle), hint)
+		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle()), hint)
 		sp.mu.RUnlock()
 		if err != nil {
 			t.Fatalf("extractIdemInfoLocked: %v", err)
@@ -131,7 +129,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp64.mu.RUnlock()
 			t.Fatal("64KiB record not found")
 		}
-		head64, err := eng.alloc.SliceHint(SlabHandle(ent64.HotHandle), hint64)
+		head64, err := eng.alloc.SliceHint(SlabHandle(ent64.HotHandle()), hint64)
 		if err != nil {
 			sp64.mu.RUnlock()
 			t.Fatalf("SliceHint head64: %v", err)
@@ -145,7 +143,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp64.mu.RUnlock()
 			t.Fatal("expected overflow MetaAuxHandle for 64 KiB Body")
 		}
-		info64, err := eng.extractIdemInfoLocked(SlabHandle(ent64.HotHandle), hint64)
+		info64, err := eng.extractIdemInfoLocked(SlabHandle(ent64.HotHandle()), hint64)
 		sp64.mu.RUnlock()
 		if err != nil {
 			t.Fatalf("extractIdemInfoLocked 64KiB: %v", err)
@@ -184,7 +182,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatal("record not found")
 		}
-		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle), hint)
+		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle()), hint)
 		if err != nil {
 			sp.mu.RUnlock()
 			t.Fatalf("SliceHint head: %v", err)
@@ -220,7 +218,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 		savedChunk1Used := binary.LittleEndian.Uint32(chunk1[8:12])
 		binary.LittleEndian.PutUint32(chunk1[8:12], 0xFFFFFFFF)
 
-		info, extractErr := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle), hint)
+		info, extractErr := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle()), hint)
 		sp.mu.RUnlock()
 
 		if extractErr != nil {
@@ -283,7 +281,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 			sp.mu.RUnlock()
 			t.Fatal("record not found")
 		}
-		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle), hint)
+		headChunk, err := eng.alloc.SliceHint(SlabHandle(ent.HotHandle()), hint)
 		if err != nil {
 			sp.mu.RUnlock()
 			t.Fatalf("SliceHint head: %v", err)
@@ -327,7 +325,7 @@ func TestExtractIdemInfoKeysFirstChunk0FastPath(t *testing.T) {
 		hdr.encode(headChunk)
 		freeChunkChain(eng.alloc, oldHandle, hint)
 
-		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle), hint)
+		info, err := eng.extractIdemInfoLocked(SlabHandle(ent.HotHandle()), hint)
 		sp.mu.RUnlock()
 		if err != nil {
 			t.Fatalf("extractIdemInfoLocked fallback: %v", err)
@@ -349,9 +347,7 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 		WithArenaBytes(16<<20),
 		WithMaxOverflowBytes(16<<20),
 		WithMaxRuns(128),
-		WithAuxMaxEntries(512),
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -359,7 +355,6 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 	defer func() { _ = eng.Close() }()
 
 	r1 := makeMetaAuxTestULID(1_760_000_000_000, 10)
-	r2 := makeMetaAuxTestULID(1_760_000_000_001, 11)
 
 	localA := makeTestKey128(0xA1)
 	localB := makeTestKey128(0xB2)
@@ -381,7 +376,7 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 		t.Fatalf("CreateRecord R1: %v", err)
 	}
 
-	// 2. Replace R1 with (localB, globalB) -> prevKeys holds (localA -> globalA).
+	// 2. Replace R1 with (localB, globalB) -> prevKeys holds globalA.
 	if _, err := eng.CreateRecord(ctx, statestore.CreateRecordReq{
 		ID:              r1,
 		Meta:            statestore.RecordMeta{ID: r1, Body: []byte(`{"step":2}`)},
@@ -391,18 +386,8 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Replace R1 -> B: %v", err)
 	}
-	// Seed localB in idem table as live for R1 so the second migration preserves
-	// (localB -> globalB) alongside (localA -> globalA).
-	nowMS := clk.NowMS()
-	sb := eng.idem.stripeForKey(idemKey(localB))
-	sb.mu.Lock()
-	if _, err := sb.tryPutLocked(idemKey(localB), r1, false, nowMS); err != nil {
-		sb.mu.Unlock()
-		t.Fatalf("tryPutLocked localB: %v", err)
-	}
-	sb.mu.Unlock()
 
-	// 3. Replace R1 with (localC, globalC) -> prevKeys holds [(localB -> globalB), (localA -> globalA)].
+	// 3. Replace R1 with (localC, globalC) -> prevKeys holds [globalB, globalA].
 	if _, err := eng.CreateRecord(ctx, statestore.CreateRecordReq{
 		ID:              r1,
 		Meta:            statestore.RecordMeta{ID: r1, Body: []byte(`{"step":3}`)},
@@ -413,21 +398,9 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 		t.Fatalf("Replace R1 -> C: %v", err)
 	}
 
-	// 4. Reassign localA in the local key table to a different record R2.
-	sa := eng.idem.stripeForKey(idemKey(localA))
-	sa.mu.Lock()
-	if ent := sa.getActiveLocked(idemKey(localA), nowMS); ent != nil {
-		ent.runID = r2
-	} else {
-		sa.mu.Unlock()
-		t.Fatal("expected localA active entry")
-	}
-	sa.mu.Unlock()
-
-	// 5. Delete R1 and inspect emitted tombstone info:
+	// 4. Delete R1 and inspect emitted tombstone info:
 	//    - GlobalKey must be globalC
-	//    - PrevGlobalKeys must contain ONLY globalB (localB tombstoned for R1)
-	//      and MUST NOT contain globalA (localA is now owned by R2).
+	//    - PrevGlobalKeys must carry forward both globalB and globalA.
 	infos, err := eng.DeleteRecordWithInfo(ctx, statestore.DeleteRecordReq{ID: r1})
 	if err != nil {
 		t.Fatalf("DeleteRecordWithInfo: %v", err)
@@ -438,17 +411,7 @@ func TestMigratePairedPrevKeyDeleteEmitsOnlyOwnedPrevGlobalKey(t *testing.T) {
 	if infos[0].GlobalKey != globalC {
 		t.Fatalf("GlobalKey = %+v, want %+v", infos[0].GlobalKey, globalC)
 	}
-	if len(infos[0].PrevGlobalKeys) != 1 || infos[0].PrevGlobalKeys[0] != globalB {
-		t.Fatalf("PrevGlobalKeys = %+v, want [%+v] (globalA must not be emitted)", infos[0].PrevGlobalKeys, globalB)
-	}
-
-	// Verify localB was tombstoned for R1 while localA remains live for R2.
-	resB, err := eng.LookupLocalKey(ctx, localB)
-	if err != nil || resB.Status != statestore.TTLKeyTombstone || resB.Value != r1 {
-		t.Fatalf("LookupLocalKey(localB) = (%+v, %v), want tombstone for R1", resB, err)
-	}
-	resA, err := eng.LookupLocalKey(ctx, localA)
-	if err != nil || resA.Status != statestore.TTLKeyExists || resA.Value != r2 {
-		t.Fatalf("LookupLocalKey(localA) = (%+v, %v), want live for R2", resA, err)
+	if len(infos[0].PrevGlobalKeys) != 2 || infos[0].PrevGlobalKeys[0] != globalB || infos[0].PrevGlobalKeys[1] != globalA {
+		t.Fatalf("PrevGlobalKeys = %+v, want [%+v, %+v]", infos[0].PrevGlobalKeys, globalB, globalA)
 	}
 }

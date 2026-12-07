@@ -250,7 +250,6 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 				engine.WithArenaBytes(4 << 20),
 				engine.WithMaxOverflowBytes(8 << 20),
 				engine.WithMaxRuns(128),
-				engine.WithAuxMaxEntries(256),
 			},
 		}
 		if opts.useMemTransport {
@@ -447,7 +446,6 @@ func (tc *kvTestCluster) startRestartedNode(id string) *Node {
 			engine.WithArenaBytes(4 << 20),
 			engine.WithMaxOverflowBytes(8 << 20),
 			engine.WithMaxRuns(128),
-			engine.WithAuxMaxEntries(256),
 		},
 	}
 

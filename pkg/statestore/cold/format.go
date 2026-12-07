@@ -55,14 +55,15 @@ const (
 
 	// BlockHeaderSize is the serialized header payload at the start of Page 0.
 	BlockHeaderSize = 60
-	// SummarySize is the size of the Summary in every record header and
-	// footer entry.
-	SummarySize = 56
-	// RecordHeaderSize is the fixed 112-byte self-delimiting frame header.  56
-	// bytes of fields come before the Summary.
+	// SummarySize is the fixed 16-byte size of the Summary in every record
+	// header and footer entry.
+	SummarySize = 16
+	// RecordHeaderSize is the fixed 72-byte self-delimiting frame header (8-byte
+	// aligned).  56 bytes of fields come before the 16-byte Summary.
 	RecordHeaderSize = 56 + SummarySize
-	// FooterEntrySize is the fixed 84-byte trailing footer index entry.  28
-	// bytes of fields come before the Summary.
+	// FooterEntrySize is the fixed 44-byte trailing footer index entry (fitting
+	// 93 entries per 4 KiB footer page).  28 bytes of fields come before the
+	// 16-byte Summary.
 	FooterEntrySize = 28 + SummarySize
 	// BlockTrailerSize is the fixed 64-byte trailer at the end of Page 1023.
 	BlockTrailerSize = 64
@@ -323,7 +324,7 @@ func decodeBlockHeader(src []byte) (BlockHeader, error) {
 // fields of every run at startup reads the metadata of every run.
 type Summary [SummarySize]byte
 
-// RecordHeader is the 112-byte self-delimiting frame header at the start of
+// RecordHeader is the 72-byte self-delimiting frame header at the start of
 // every 4 KiB-aligned record in a standard write-block.
 type RecordHeader struct {
 	BlockEpoch   uint64
@@ -380,6 +381,29 @@ func appendRecordFrame(dst []byte, h RecordHeader, payload []byte) []byte {
 	clear(frame[RecordHeaderSize+len(payload):])
 	stampRecordHeader(frame, h)
 	return dst
+}
+
+// appendNormalRunRecordFrame encodes a Layout 1 RecNormalRun directly into the
+// page-aligned frame buffer dst without allocating an intermediate payload slice.
+func appendNormalRunRecordFrame(dst []byte, h RecordHeader, data *ColdRunData, payloadLen int) ([]byte, error) {
+	totalBytes := alignUpPage(RecordHeaderSize + payloadLen)
+	start := len(dst)
+	if cap(dst)-start < totalBytes {
+		grown := make([]byte, start+totalBytes)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+totalBytes]
+	}
+	frame := dst[start : start+totalBytes]
+	h.PageCount = uint16(totalBytes / PageSize)
+	h.PayloadLen = uint32(payloadLen)
+	if err := encodeNormalRunPayloadInto(frame[RecordHeaderSize:RecordHeaderSize+payloadLen], data); err != nil {
+		return dst[:start], err
+	}
+	clear(frame[RecordHeaderSize+payloadLen:])
+	stampRecordHeader(frame, h)
+	return dst, nil
 }
 
 // stampRecordHeader writes h into the first RecordHeaderSize bytes of buf and
@@ -454,7 +478,7 @@ func verifyRecordFrame(frame []byte) (RecordHeader, []byte, error) {
 	return h, frame[RecordHeaderSize : RecordHeaderSize+int(h.PayloadLen)], nil
 }
 
-// FooterEntry is the 84-byte record descriptor packed backward from Page 1023.
+// FooterEntry is the 44-byte record descriptor packed backward from Page 1023.
 type FooterEntry struct {
 	RunID      ulid.ULID
 	PageOff    uint16
@@ -565,6 +589,10 @@ func decodeBlockTrailer(page1023 []byte) (BlockTrailer, error) {
 }
 
 func decodeFooterEntries(footerBuf []byte, bt BlockTrailer) ([]FooterEntry, error) {
+	return decodeFooterEntriesInto(nil, footerBuf, bt)
+}
+
+func decodeFooterEntriesInto(dst []FooterEntry, footerBuf []byte, bt BlockTrailer) ([]FooterEntry, error) {
 	if len(footerBuf) != int(bt.FooterPageCount)*PageSize {
 		return nil, ErrCorruptData
 	}
@@ -577,7 +605,13 @@ func decodeFooterEntries(footerBuf []byte, bt BlockTrailer) ([]FooterEntry, erro
 	if crc32c(footerBuf[entriesOff:trailerOff]) != bt.FooterCRC32C {
 		return nil, ErrCorruptData
 	}
-	entries := make([]FooterEntry, bt.EntryCount)
+	n := int(bt.EntryCount)
+	var entries []FooterEntry
+	if cap(dst) >= n {
+		entries = dst[:n]
+	} else {
+		entries = make([]FooterEntry, n)
+	}
 	for i := range entries {
 		entries[i] = decodeFooterEntry(footerBuf[entriesOff+i*FooterEntrySize:])
 	}

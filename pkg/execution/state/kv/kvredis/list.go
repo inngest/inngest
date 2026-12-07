@@ -33,15 +33,22 @@ const (
 
 var _ kv.ListStore = (*Store)(nil)
 
-// pushScript adds or replaces one item.  a new list seeds its arrival number
-// from redis server time in microseconds and later items add 1.  ARGV[1] is
-// the item id, ARGV[2] is the item bytes, ARGV[3] is the most items or 0 for
-// no limit, ARGV[4] is the most value bytes or 0 for no limit, ARGV[5] is the
-// ttl in milliseconds or 0 for none, ARGV[6] is '1' to overwrite an existing
-// item or '0' to ignore duplicates, and ARGV[7] is the absolute expiry in unix
-// milliseconds or empty for none.  it returns 1 when added or replaced, 0 when
-// duplicate, and -1 when full.
-var pushScript = rueidis.NewLuaScript(`
+// pushScript adds or replaces one item.  KEYS[1] is the list hash key and the
+// store-wide monotonic counter key is passed in KEYS[2] (when the store prefix
+// carries a hash tag so both keys share a slot) or ARGV[8] (for untagged
+// standalone prefixes).  the counter key is never deleted or expired; when
+// absent, it seeds from the greater of the list's last arrival number and the
+// redis server time in microseconds so arrival numbers stay above any
+// pre-existing time-seeded lists, and each newly added item advances it by at
+// least 1.  ARGV[1] is the item id, ARGV[2] is the item bytes, ARGV[3] is the
+// most items or 0 for no limit, ARGV[4] is the most value bytes or 0 for no
+// limit, ARGV[5] is the ttl in milliseconds or 0 for none, ARGV[6] is '1' to
+// overwrite an existing item or '0' to ignore duplicates, ARGV[7] is the
+// absolute expiry in unix milliseconds or empty for none, and ARGV[8] is the
+// fallback counter key when KEYS[2] is omitted.  it returns 1 when added or
+// replaced, 0 when duplicate, and -1 when full.
+const pushScriptSrc = `
+if redis.replicate_commands then redis.replicate_commands() end
 local function setExpiry(key, ttlArg, expArg)
 	if expArg ~= '' then
 		local expAt = tonumber(expArg)
@@ -99,29 +106,36 @@ end
 if maxBytes > 0 and size + #ARGV[2] > maxBytes then
 	return -1
 end
+local seqKey = KEYS[2] or ARGV[8]
 local curSeq = tonumber(redis.call('HGET', KEYS[1], '` + fieldSeq + `') or '0')
+local last = tonumber(redis.call('GET', seqKey) or '0')
 local seq
-if curSeq == 0 then
+if last == 0 then
 	local t = redis.call('TIME')
-	seq = tonumber(t[1]) * 1000000 + tonumber(t[2])
+	local nowUs = tonumber(t[1]) * 1000000 + tonumber(t[2])
+	seq = math.max(curSeq, nowUs) + 1
 	if seq < 1 then
 		seq = 1
 	end
 else
-	seq = curSeq + 1
+	seq = math.max(last, curSeq) + 1
 end
 local seqStr = string.format('%.0f', seq)
+redis.call('SET', seqKey, seqStr)
 redis.call('HSET', KEYS[1], '` + fieldSeq + `', seqStr, ARGV[1], seqStr .. ':' .. ARGV[2])
 redis.call('HINCRBY', KEYS[1], '` + fieldSize + `', #ARGV[2])
 setExpiry(KEYS[1], ARGV[5], ARGV[7])
 return 1
-`)
+`
+
+var pushScript = rueidis.NewLuaScript(pushScriptSrc)
 
 // removeScript removes items.  ARGV[1] is the ttl in milliseconds or 0 for
 // none, ARGV[2] is the absolute expiry in unix milliseconds or empty for none,
 // and every later argument is one item id.  it returns the number of items
 // that were removed.  the key is deleted when the last item is removed.
-var removeScript = rueidis.NewLuaScript(`
+const removeScriptSrc = `
+if redis.replicate_commands then redis.replicate_commands() end
 local removed = 0
 local freed = 0
 for i = 3, #ARGV do
@@ -166,11 +180,13 @@ if removed > 0 then
 	end
 end
 return removed
-`)
+`
+
+var removeScript = rueidis.NewLuaScript(removeScriptSrc)
 
 // statScript returns {count, bytes, lastSeq, expiresAtMS} without reading item
 // values.  a missing key returns {0, 0, 0, 0}.
-var statScript = rueidis.NewLuaScript(`
+const statScriptSrc = `
 if redis.call('EXISTS', KEYS[1]) == 0 then
 	return {0, 0, 0, 0}
 end
@@ -182,7 +198,9 @@ local size = tonumber(redis.call('HGET', KEYS[1], '` + fieldSize + `') or '0')
 local seq = tonumber(redis.call('HGET', KEYS[1], '` + fieldSeq + `') or '0')
 local exp = tonumber(redis.call('HGET', KEYS[1], '` + fieldExp + `') or '0')
 return {n, size, seq, exp}
-`)
+`
+
+var statScript = rueidis.NewLuaScript(statScriptSrc)
 
 // Push adds one item to the end of a list.
 func (s *Store) Push(ctx context.Context, k kv.Key, it kv.Item, opts ...kv.Option) (bool, error) {
@@ -197,6 +215,7 @@ func (s *Store) Push(ctx context.Context, k kv.Key, it kv.Item, opts ...kv.Optio
 	if o.Overwrite {
 		overwrite = "1"
 	}
+	keys, seqArg := s.scriptKeys(s.listKey(k))
 	args := []string{
 		it.ID,
 		rueidis.BinaryString(it.Value),
@@ -205,8 +224,9 @@ func (s *Store) Push(ctx context.Context, k kv.Key, it kv.Item, opts ...kv.Optio
 		strconv.FormatInt(o.TTL.Milliseconds(), 10),
 		overwrite,
 		expiresAtArg(o),
+		seqArg,
 	}
-	v, err := pushScript.Exec(ctx, s.rc, []string{s.listKey(k)}, args).AsInt64()
+	v, err := pushScript.Exec(ctx, s.rc, keys, args).AsInt64()
 	if err != nil {
 		return false, err
 	}

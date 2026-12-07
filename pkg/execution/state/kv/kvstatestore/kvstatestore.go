@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/inngest/inngest/pkg/execution/state/kv"
@@ -13,19 +15,35 @@ import (
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
 )
 
+type kvClient interface {
+	KVGet(ctx context.Context, k kvstore.Key) (kvstore.Meta, []byte, error)
+	KVSet(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, error)
+	KVDelete(ctx context.Context, req kvstore.DeleteReq) error
+	KVExtend(ctx context.Context, k kvstore.Key, expiresAtMS int64) error
+	KVListPush(ctx context.Context, req kvstore.PushReq) (bool, error)
+	KVListPeekPageWithMeta(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, kvstore.Meta, bool, error)
+	KVListStat(ctx context.Context, k kvstore.Key) (kvstore.ListStat, error)
+	KVListRemove(ctx context.Context, req kvstore.RemoveReq) error
+	KVListClear(ctx context.Context, k kvstore.Key) error
+}
+
 // Store implements kv.Store and kv.ListStore on top of a statestore cluster
 // client.
 type Store struct {
-	client *cluster.Client
+	client kvClient
 }
 
 var (
 	_ kv.Store     = (*Store)(nil)
 	_ kv.ListStore = (*Store)(nil)
+	_ kvClient     = (*cluster.Client)(nil)
 )
 
 // New returns a Store backed by client.
 func New(client *cluster.Client) *Store {
+	if client == nil {
+		return &Store{}
+	}
 	return &Store{client: client}
 }
 
@@ -170,18 +188,97 @@ func (s *Store) PeekUpTo(ctx context.Context, k kv.Key, maxSeq uint64, limit int
 	return s.peek(ctx, key, limit, maxSeq)
 }
 
-func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, maxSeq uint64) ([]kv.Item, error) {
-	raw, err := s.client.KVListPeek(ctx, key, limit, maxSeq)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	items := make([]kv.Item, len(raw))
-	for i, it := range raw {
-		items[i] = kv.Item{
-			ID:    it.ID,
-			Seq:   it.Seq,
-			Value: json.RawMessage(it.Value),
+const maxPeekVersionRetries = 8
+
+func (s *Store) peek(ctx context.Context, key kvstore.Key, limit int, origMaxSeq uint64) ([]kv.Item, error) {
+	items := make([]kv.Item, 0)
+	var (
+		minSeq         uint64
+		maxSeq         = origMaxSeq
+		pinnedMax      = origMaxSeq != kvstore.NoMaxSeq
+		seen           map[string]struct{}
+		pageVersion    uint64
+		hasPageVersion bool
+		retries        int
+	)
+	for {
+		remaining := 0
+		if limit > 0 {
+			remaining = limit - len(items)
+			if remaining <= 0 {
+				break
+			}
 		}
+		page, meta, truncated, err := s.client.KVListPeekPageWithMeta(ctx, key, remaining, minSeq, maxSeq)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		if !hasPageVersion {
+			pageVersion = meta.Version
+			hasPageVersion = true
+			if !pinnedMax && meta.LastSeq > 0 {
+				// Pin the upper sequence bound directly from the first page's
+				// snapshot metadata so unbounded Peek terminates under
+				// concurrent pushes without a racy separate KVListStat call.
+				maxSeq = meta.LastSeq
+				pinnedMax = true
+			}
+		} else if meta.Version != pageVersion {
+			// The list was mutated, cleared, or recreated between pages;
+			// discard partial results and restart from minSeq = 0 so callers
+			// only observe an atomic point-in-time snapshot.
+			if retries >= maxPeekVersionRetries {
+				return nil, fmt.Errorf("kvstatestore: list modified concurrently during paginated peek: %w", kv.ErrConflict)
+			}
+			retries++
+			items = items[:0]
+			minSeq = 0
+			maxSeq = origMaxSeq
+			pinnedMax = origMaxSeq != kvstore.NoMaxSeq
+			seen = nil
+			pageVersion = 0
+			hasPageVersion = false
+			continue
+		}
+		skippedDup := false
+		for _, it := range page {
+			if seen != nil {
+				if _, dup := seen[it.ID]; dup {
+					skippedDup = true
+					continue
+				}
+				seen[it.ID] = struct{}{}
+			}
+			items = append(items, kv.Item{
+				ID:    it.ID,
+				Seq:   it.Seq,
+				Value: json.RawMessage(it.Value),
+			})
+			if limit > 0 && len(items) >= limit {
+				break
+			}
+		}
+		if len(page) == 0 {
+			break
+		}
+		if limit > 0 && len(items) >= limit {
+			break
+		}
+		needMoreForLimit := skippedDup && limit > 0 && len(page) >= remaining
+		if !truncated && !needMoreForLimit {
+			break
+		}
+		lastSeq := page[len(page)-1].Seq
+		if lastSeq >= maxSeq || lastSeq == math.MaxUint64 {
+			break
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(items))
+			for _, it := range items {
+				seen[it.ID] = struct{}{}
+			}
+		}
+		minSeq = lastSeq + 1
 	}
 	return items, nil
 }

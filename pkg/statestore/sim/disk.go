@@ -166,27 +166,109 @@ func (s *SimFS) SetRequireAlignedIO(align int64) {
 }
 
 // InjectWriteError causes the next count Pwrite or Truncate calls to fail with err.
+// A negative count injects a sticky permanent fault until cleared via ClearFaults
+// or overwritten. A zero count or nil err clears the write fault.
 func (s *SimFS) InjectWriteError(err error, count int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err == nil || count == 0 {
+		s.writeErr = nil
+		s.writeErrCount = 0
+		return
+	}
 	s.writeErr = err
 	s.writeErrCount = count
 }
 
+// InjectPermanentWriteError causes every subsequent Pwrite and Truncate call to
+// fail with err until ClearFaults or another InjectWriteError call clears it.
+func (s *SimFS) InjectPermanentWriteError(err error) {
+	s.InjectWriteError(err, -1)
+}
+
 // InjectReadError causes the next count Pread calls to fail with err.
+// A negative count injects a sticky permanent fault until cleared via ClearFaults
+// or overwritten. A zero count or nil err clears the read fault.
 func (s *SimFS) InjectReadError(err error, count int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err == nil || count == 0 {
+		s.readErr = nil
+		s.readErrCount = 0
+		return
+	}
 	s.readErr = err
 	s.readErrCount = count
 }
 
+// InjectPermanentReadError causes every subsequent Pread call to fail with err
+// until ClearFaults or another InjectReadError call clears it.
+func (s *SimFS) InjectPermanentReadError(err error) {
+	s.InjectReadError(err, -1)
+}
+
 // InjectSyncError causes the next count Fdatasync or SyncDir calls to fail with err.
+// A negative count injects a sticky permanent fault until cleared via ClearFaults
+// or overwritten. A zero count or nil err clears the sync fault.
 func (s *SimFS) InjectSyncError(err error, count int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err == nil || count == 0 {
+		s.syncErr = nil
+		s.syncErrCount = 0
+		return
+	}
 	s.syncErr = err
 	s.syncErrCount = count
+}
+
+// InjectPermanentSyncError causes every subsequent Fdatasync and SyncDir call to
+// fail with err until ClearFaults or another InjectSyncError call clears it.
+func (s *SimFS) InjectPermanentSyncError(err error) {
+	s.InjectSyncError(err, -1)
+}
+
+// ClearFaults disarms all injected write, read, and sync errors (both counted
+// and permanent).
+func (s *SimFS) ClearFaults() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writeErr = nil
+	s.writeErrCount = 0
+	s.readErr = nil
+	s.readErrCount = 0
+	s.syncErr = nil
+	s.syncErrCount = 0
+}
+
+func (s *SimFS) consumeWriteErrLocked() error {
+	if s.writeErr == nil || s.writeErrCount == 0 {
+		return nil
+	}
+	if s.writeErrCount > 0 {
+		s.writeErrCount--
+	}
+	return s.writeErr
+}
+
+func (s *SimFS) consumeReadErrLocked() error {
+	if s.readErr == nil || s.readErrCount == 0 {
+		return nil
+	}
+	if s.readErrCount > 0 {
+		s.readErrCount--
+	}
+	return s.readErr
+}
+
+func (s *SimFS) consumeSyncErrLocked() error {
+	if s.syncErr == nil || s.syncErrCount == 0 {
+		return nil
+	}
+	if s.syncErrCount > 0 {
+		s.syncErrCount--
+	}
+	return s.syncErr
 }
 
 // SetClock attaches a SimClock to SimFS for simulated FTL I/O latency spikes.
@@ -362,9 +444,8 @@ func (s *SimFS) List() ([]string, error) {
 func (s *SimFS) SyncDir() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.syncErrCount > 0 {
-		s.syncErrCount--
-		return s.syncErr
+	if err := s.consumeSyncErrLocked(); err != nil {
+		return err
 	}
 	s.stats.SyncDirCount++
 	next := make(map[string]*simInode, len(s.liveDir))
@@ -565,9 +646,8 @@ func (h *simFileHandle) Pread(p []byte, off int64) (int, error) {
 	if h.fs.align > 0 && (off%h.fs.align != 0 || int64(len(p))%h.fs.align != 0) {
 		return 0, ErrUnalignedIO
 	}
-	if h.fs.readErrCount > 0 {
-		h.fs.readErrCount--
-		return 0, h.fs.readErr
+	if err := h.fs.consumeReadErrLocked(); err != nil {
+		return 0, err
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -610,9 +690,8 @@ func (h *simFileHandle) Pwrite(p []byte, off int64) (int, error) {
 	if h.fs.align > 0 && (off%h.fs.align != 0 || int64(len(p))%h.fs.align != 0) {
 		return 0, ErrUnalignedIO
 	}
-	if h.fs.writeErrCount > 0 {
-		h.fs.writeErrCount--
-		return 0, h.fs.writeErr
+	if err := h.fs.consumeWriteErrLocked(); err != nil {
+		return 0, err
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -648,13 +727,12 @@ func (h *simFileHandle) Fdatasync() error {
 	if h.closed || h.epoch != h.fs.crashEpoch {
 		return ErrFileClosed
 	}
-	if h.fs.syncErrCount > 0 {
-		h.fs.syncErrCount--
+	if err := h.fs.consumeSyncErrLocked(); err != nil {
 		// Linux fsyncgate semantics: a failed fdatasync clears dirty page flags
 		// without persisting pending writes to durable storage, so a subsequent
 		// retry returns nil while those writes are lost on crash.
 		h.data.pending = nil
-		return h.fs.syncErr
+		return err
 	}
 	h.fs.stats.FdatasyncCount++
 	for _, op := range h.data.pending {
@@ -679,9 +757,8 @@ func (h *simFileHandle) Truncate(size int64) error {
 	if h.closed || h.epoch != h.fs.crashEpoch {
 		return ErrFileClosed
 	}
-	if h.fs.writeErrCount > 0 {
-		h.fs.writeErrCount--
-		return h.fs.writeErr
+	if err := h.fs.consumeWriteErrLocked(); err != nil {
+		return err
 	}
 	if h.fs.maxTotalBytes > 0 && size > int64(len(h.data.live)) {
 		growth := size - int64(len(h.data.live))

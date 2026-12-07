@@ -78,8 +78,8 @@ const (
 	WireErrEngineClosed
 	WireErrFenced
 	WireErrMutationOutcomeUnknown
-	WireErrIdemFull
-	WireErrClaimFull
+	WireErrIdemFull  // deprecated; reserved for wire compatibility
+	WireErrClaimFull // deprecated; reserved for wire compatibility
 	WireErrIndexFull
 	WireErrIndexClosed
 	WireErrOutOfMemory
@@ -89,9 +89,9 @@ const (
 	WireErrArenaClosed
 	WireErrCorruptFreeChunk
 	WireErrCorruptFrame
-	WireErrAuxSpillClosed
-	WireErrCorruptAuxSpill
-	WireErrAuxSpillNotConfigured
+	WireErrAuxSpillClosed        // deprecated; reserved for wire compatibility
+	WireErrCorruptAuxSpill       // deprecated; reserved for wire compatibility
+	WireErrAuxSpillNotConfigured // deprecated; reserved for wire compatibility
 	WireErrColdNotConfigured
 
 	// Cluster routing and control-plane sentinels.
@@ -122,6 +122,12 @@ const (
 	WireErrKVTooLarge
 	WireErrKVOverlayFull
 	WireErrKVInvalidKey
+
+	// Growable RunIndex budget sentinels (appended for wire compatibility).
+	WireErrIndexBudgetSoftLimit
+
+	// KV per-shard concurrent bulk read shedding sentinel (appended for wire compatibility).
+	WireErrKVBulkReadLimit
 
 	// Queue store sentinels.
 	WireErrQueueNotFound
@@ -156,6 +162,16 @@ type wireWrappedError struct {
 
 func (e *wireWrappedError) Error() string { return e.msg }
 func (e *wireWrappedError) Unwrap() error { return e.sentinel }
+
+// wireMultiWrappedError preserves both the exact remote message and errors.Is
+// matching against multiple canonical sentinel errors.
+type wireMultiWrappedError struct {
+	sentinels []error
+	msg       string
+}
+
+func (e *wireMultiWrappedError) Error() string   { return e.msg }
+func (e *wireMultiWrappedError) Unwrap() []error { return e.sentinels }
 
 // EncodeWireError converts err into a structured WireError that preserves
 // typed cluster routing errors and canonical domain sentinels.
@@ -206,6 +222,8 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrDuplicateItem, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrIdempotentItem):
 		return WireError{Code: WireErrIdempotentItem, Msg: err.Error()}
+	case errors.Is(err, ErrKVBulkReadLimit):
+		return WireError{Code: WireErrKVBulkReadLimit, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrLimitExceeded):
 		return WireError{Code: WireErrLimitExceeded, Msg: err.Error()}
 	case errors.Is(err, statestore.ErrAggregateExceeded):
@@ -251,12 +269,10 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrEngineClosed, Msg: err.Error()}
 	case errors.Is(err, engine.ErrFenced):
 		return WireError{Code: WireErrFenced, Msg: err.Error()}
-	case errors.Is(err, engine.ErrIdemFull):
-		return WireError{Code: WireErrIdemFull, Msg: err.Error()}
-	case errors.Is(err, engine.ErrClaimFull):
-		return WireError{Code: WireErrClaimFull, Msg: err.Error()}
 	case errors.Is(err, engine.ErrIndexFull):
 		return WireError{Code: WireErrIndexFull, Msg: err.Error()}
+	case errors.Is(err, engine.ErrIndexBudgetSoftLimit):
+		return WireError{Code: WireErrIndexBudgetSoftLimit, Msg: err.Error()}
 	case errors.Is(err, engine.ErrIndexClosed):
 		return WireError{Code: WireErrIndexClosed, Msg: err.Error()}
 	case errors.Is(err, engine.ErrOutOfMemory):
@@ -273,12 +289,6 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrCorruptFreeChunk, Msg: err.Error()}
 	case errors.Is(err, engine.ErrCorruptFrame):
 		return WireError{Code: WireErrCorruptFrame, Msg: err.Error()}
-	case errors.Is(err, engine.ErrAuxSpillClosed):
-		return WireError{Code: WireErrAuxSpillClosed, Msg: err.Error()}
-	case errors.Is(err, engine.ErrCorruptAuxSpill):
-		return WireError{Code: WireErrCorruptAuxSpill, Msg: err.Error()}
-	case errors.Is(err, engine.ErrAuxSpillNotConfigured):
-		return WireError{Code: WireErrAuxSpillNotConfigured, Msg: err.Error()}
 	case errors.Is(err, engine.ErrColdNotConfigured):
 		return WireError{Code: WireErrColdNotConfigured, Msg: err.Error()}
 
@@ -392,12 +402,10 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(engine.ErrFenced, we.Msg)
 	case WireErrMutationOutcomeUnknown:
 		return wrapSentinel(engine.ErrMutationOutcomeUnknown, we.Msg)
-	case WireErrIdemFull:
-		return wrapSentinel(engine.ErrIdemFull, we.Msg)
-	case WireErrClaimFull:
-		return wrapSentinel(engine.ErrClaimFull, we.Msg)
 	case WireErrIndexFull:
 		return wrapSentinel(engine.ErrIndexFull, we.Msg)
+	case WireErrIndexBudgetSoftLimit:
+		return wrapSentinel(engine.ErrIndexBudgetSoftLimit, we.Msg)
 	case WireErrIndexClosed:
 		return wrapSentinel(engine.ErrIndexClosed, we.Msg)
 	case WireErrOutOfMemory:
@@ -414,12 +422,6 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(engine.ErrCorruptFreeChunk, we.Msg)
 	case WireErrCorruptFrame:
 		return wrapSentinel(engine.ErrCorruptFrame, we.Msg)
-	case WireErrAuxSpillClosed:
-		return wrapSentinel(engine.ErrAuxSpillClosed, we.Msg)
-	case WireErrCorruptAuxSpill:
-		return wrapSentinel(engine.ErrCorruptAuxSpill, we.Msg)
-	case WireErrAuxSpillNotConfigured:
-		return wrapSentinel(engine.ErrAuxSpillNotConfigured, we.Msg)
 	case WireErrColdNotConfigured:
 		return wrapSentinel(engine.ErrColdNotConfigured, we.Msg)
 
@@ -467,6 +469,15 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(kvstore.ErrOverlayFull, we.Msg)
 	case WireErrKVInvalidKey:
 		return wrapSentinel(kvstore.ErrInvalidKey, we.Msg)
+	case WireErrKVBulkReadLimit:
+		msg := we.Msg
+		if msg == "" {
+			msg = ErrKVBulkReadLimit.Error()
+		}
+		return &wireMultiWrappedError{
+			sentinels: []error{ErrKVBulkReadLimit, statestore.ErrLimitExceeded},
+			msg:       msg,
+		}
 	case WireErrQueueNotFound:
 		return wrapSentinel(stqueue.ErrNotFound, we.Msg)
 	case WireErrQueueDuplicateItem:

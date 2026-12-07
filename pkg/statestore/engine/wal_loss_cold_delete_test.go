@@ -83,42 +83,6 @@ func TestWALLostNeedsCatchupSurvivesRestarts(t *testing.T) {
 	requireNeedsCatchupMarker(t, m, false, "open after the catchup install")
 }
 
-// the aux spill store has a committed claim and the cold store has no block.
-// a normal restart keeps the claim.  when the WAL is lost, the open deletes
-// the aux segments and reports NeedsCatchup.
-func TestWALLostWithAuxOnlyNeedsCatchup(t *testing.T) {
-	ctx := context.Background()
-	seed := uint64(11200)
-	m := newFencedMarkerTestEngine(t, seed)
-	runID := makeFenceTestRunID(seed + 1)
-	claim, _, err := engAcquireLease(ctx, m.eng, makeFenceTestClaimKey(runID, ""))
-	if err != nil || !claim.Claimed() {
-		t.Fatalf("AcquireLease: claimed=%v err=%v", claim.Claimed(), err)
-	}
-	token := m.claimToken(t, runID)
-	_, committed, _, _ := m.eng.WALState()
-	if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
-		t.Fatalf("FlushDirtyForSnapshot: %v", err)
-	}
-	if st := m.eng.cold.Stats(); st.AllocatedColdBlocks != 0 {
-		t.Fatalf("cold blocks = %d, want 0", st.AllocatedColdBlocks)
-	}
-
-	m.restart(t)
-	requireNeedsCatchupMarker(t, m, false, "open with the WAL")
-	requireAuxClaimActive(t, m.eng, runID, token, "after a restart with the WAL")
-	if err := m.eng.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	m.walFS = sim.NewSimFS(sim.NewRand(seed + 9))
-	m.eng = m.open(t, true)
-	requireNeedsCatchupMarker(t, m, true, "open after the WAL is lost")
-	if st := m.eng.auxSpill.Stats(); st.IdemSegments+st.ClaimSegments != 0 {
-		t.Fatalf("aux segments after the open = %d idem, %d claim, want 0", st.IdemSegments, st.ClaimSegments)
-	}
-}
-
 // setupSecondColdDelete makes a cold run, migrates it with a failed wait,
 // commits the Migrate with a write on another run, and flushes the migrated
 // run to cold again.  the Migrate cold delete still waits.
@@ -154,7 +118,7 @@ func setupSecondColdDelete(t *testing.T, seed uint64) (*markerTestEngine, ulid.U
 	}
 	sp, bi, _ := m.eng.index.tryRLockSprig(id)
 	_, ent, found := sp.findLocked(bi, id)
-	loc := cold.ColdLoc(ent.ColdLoc)
+	loc := cold.ColdLoc(ent.ColdLoc())
 	sp.mu.RUnlock()
 	if !found || loc.IsZero() {
 		t.Fatalf("migrated run is not cold: found=%v", found)
@@ -572,7 +536,7 @@ func TestColdDeleteUnknownOutcomeAndDeleteRunErrorDoNotWedge(t *testing.T) {
 				}
 				sp, bi, _ := m.eng.index.tryRLockSprig(id)
 				_, ent, found := sp.findLocked(bi, id)
-				oldLoc := cold.ColdLoc(ent.ColdLoc)
+				oldLoc := cold.ColdLoc(ent.ColdLoc())
 				sp.mu.RUnlock()
 				if !found || oldLoc.IsZero() {
 					t.Fatalf("expected cold run, found=%v loc=%x", found, uint64(oldLoc))
@@ -779,7 +743,7 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 	// Record target's cold block location before Delete.
 	sp, bi, _ := m.eng.index.tryRLockSprig(idTarget)
 	_, ent, found := sp.findLocked(bi, idTarget)
-	origLoc := cold.ColdLoc(ent.ColdLoc)
+	origLoc := cold.ColdLoc(ent.ColdLoc())
 	sp.mu.RUnlock()
 	if !found || origLoc.IsZero() {
 		t.Fatalf("target run not in cold: found=%v loc=%x", found, uint64(origLoc))
@@ -823,16 +787,18 @@ func TestDeleteRecordsUnpersistedPinBeforeReleasingSprig(t *testing.T) {
 		// Return without calling waitLocal so local WAL durability stays < delLSN.
 		return errors.New("skip local sync")
 	}))
-	_, _ = m.eng.CreateRecord(ctx, makeFenceTestCreateState(idTarget, "del-pin-recreate"))
+	recreateReq := makeFenceTestCreateState(idTarget, "del-pin-recreate")
+	recreateReq.ReplaceIfExists = true
+	_, _ = m.eng.CreateRecord(ctx, recreateReq)
 
 	// Verify Create reused the slot (run is now TierHot with ColdLoc==0, so
 	// syncMeta no longer carries coldTombPending or DeleteLSN).
 	sp, bi, _ = m.eng.index.tryRLockSprig(idTarget)
 	_, curEnt, curFound := sp.findLocked(bi, idTarget)
 	sp.mu.RUnlock()
-	if !curFound || curEnt.TierState != TierHot || curEnt.ColdLoc != 0 {
+	if !curFound || curEnt.TierState() != TierHot || curEnt.ColdLoc() != 0 {
 		close(delResume)
-		t.Fatalf("expected Create to reuse tombstone slot as TierHot without ColdLoc, got found=%v tier=%v loc=%x (delErr=%v)", curFound, curEnt.TierState, curEnt.ColdLoc, <-delDone)
+		t.Fatalf("expected Create to reuse tombstone slot as TierHot without ColdLoc, got found=%v tier=%v loc=%x (delErr=%v)", curFound, curEnt.TierState(), curEnt.ColdLoc(), <-delDone)
 	}
 
 	// Even though Create wiped syncMeta on the tombstone slot, the unpersisted

@@ -515,3 +515,130 @@ func TestListInstrumented(t *testing.T) {
 	}
 	require.Equal(t, want, ops)
 }
+
+func TestListMonotonicSeqFrozenAndBackwardClock(t *testing.T) {
+	for _, prefix := range []string{"{kv}:", "kv:", ""} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			ctx := context.Background()
+			s, r := newStore(t, prefix)
+			base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			r.SetTime(base)
+			k := testKey()
+			rk := s.listKey(k)
+
+			// Push -> Remove-all (deleting the empty list) -> Push with a frozen clock.
+			require.NoError(t, push(s, k, testItem(1)))
+			st1, err := s.Stat(ctx, k)
+			require.NoError(t, err)
+			seq1 := st1.LastSeq
+			require.Greater(t, seq1, uint64(0))
+			require.True(t, r.Exists(s.seqKey()))
+			require.Zero(t, r.TTL(s.seqKey()))
+
+			require.NoError(t, s.Remove(ctx, k, []string{testItem(1).ID}))
+			require.False(t, r.Exists(rk))
+			require.True(t, r.Exists(s.seqKey()))
+			require.Zero(t, r.TTL(s.seqKey()))
+
+			require.NoError(t, push(s, k, testItem(2)))
+			items2, err := s.Peek(ctx, k, 0)
+			require.NoError(t, err)
+			require.Len(t, items2, 1)
+			require.Greater(t, items2[0].Seq, seq1)
+			bounded, err := s.PeekUpTo(ctx, k, seq1, 0)
+			require.NoError(t, err)
+			require.Empty(t, bounded)
+
+			// Stepping the Redis clock backwards before Clear -> Push must still advance Seq.
+			r.SetTime(base.Add(-time.Hour))
+			require.NoError(t, s.Clear(ctx, k))
+			require.False(t, r.Exists(rk))
+			require.True(t, r.Exists(s.seqKey()))
+
+			require.NoError(t, push(s, k, testItem(3)))
+			items3, err := s.Peek(ctx, k, 0)
+			require.NoError(t, err)
+			require.Len(t, items3, 1)
+			require.Greater(t, items3[0].Seq, items2[0].Seq)
+			bounded, err = s.PeekUpTo(ctx, k, items2[0].Seq, 0)
+			require.NoError(t, err)
+			require.Empty(t, bounded)
+
+			// Rapid burst pushes curSeq well past nowUs; emptying and recreating under a
+			// frozen clock must still produce strictly higher arrival numbers.
+			r.SetTime(base)
+			require.NoError(t, s.Clear(ctx, k))
+			burstIDs := make([]string, 0, 50)
+			for i := range 50 {
+				it := testItem(100 + i)
+				require.NoError(t, push(s, k, it))
+				burstIDs = append(burstIDs, it.ID)
+			}
+			stBurst, err := s.Stat(ctx, k)
+			require.NoError(t, err)
+			require.NoError(t, s.Remove(ctx, k, burstIDs))
+			require.False(t, r.Exists(rk))
+
+			require.NoError(t, push(s, k, testItem(200)))
+			afterBurst, err := s.Peek(ctx, k, 0)
+			require.NoError(t, err)
+			require.Len(t, afterBurst, 1)
+			require.Greater(t, afterBurst[0].Seq, stBurst.LastSeq)
+			bounded, err = s.PeekUpTo(ctx, k, stBurst.LastSeq, 0)
+			require.NoError(t, err)
+			require.Empty(t, bounded)
+
+			// Expiring a list via TTL must leave the counter key intact without TTL.
+			require.NoError(t, push(s, k, testItem(201), kv.WithTTL(time.Second)))
+			stExp, err := s.Stat(ctx, k)
+			require.NoError(t, err)
+			r.FastForward(2 * time.Second)
+			stGone, err := s.Stat(ctx, k)
+			require.NoError(t, err)
+			require.Equal(t, kv.ListStat{}, stGone)
+			require.True(t, r.Exists(s.seqKey()))
+			require.Zero(t, r.TTL(s.seqKey()))
+
+			r.SetTime(base.Add(-2 * time.Hour))
+			require.NoError(t, push(s, k, testItem(202)))
+			afterExpire, err := s.Peek(ctx, k, 0)
+			require.NoError(t, err)
+			require.Len(t, afterExpire, 1)
+			require.Greater(t, afterExpire[0].Seq, stExp.LastSeq)
+			bounded, err = s.PeekUpTo(ctx, k, stExp.LastSeq, 0)
+			require.NoError(t, err)
+			require.Empty(t, bounded)
+		})
+	}
+}
+
+func TestListMonotonicSeqUpgradeFromExistingList(t *testing.T) {
+	ctx := context.Background()
+	s, r := newStore(t, "{kv}:")
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r.SetTime(base)
+	k := testKey()
+	rk := s.listKey(k)
+
+	// Simulate a list written before the store-wide counter key existed, whose
+	// arrival number was already pushed above nowUs by a burst.
+	preExisting := uint64(base.UnixMicro() + 500)
+	preStr := strconv.FormatUint(preExisting, 10)
+	r.HSet(rk, fieldSeq, preStr, fieldSize, "1", "item-0", preStr+":1")
+	require.False(t, r.Exists(s.seqKey()))
+
+	require.NoError(t, push(s, k, testItem(1)))
+	st1, err := s.Stat(ctx, k)
+	require.NoError(t, err)
+	require.Greater(t, st1.LastSeq, preExisting)
+
+	require.NoError(t, s.Clear(ctx, k))
+	require.NoError(t, push(s, k, testItem(2)))
+	items, err := s.Peek(ctx, k, 0)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Greater(t, items[0].Seq, st1.LastSeq)
+	bounded, err := s.PeekUpTo(ctx, k, st1.LastSeq, 0)
+	require.NoError(t, err)
+	require.Empty(t, bounded)
+}

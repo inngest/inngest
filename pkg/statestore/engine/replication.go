@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
@@ -27,7 +28,6 @@ import (
 var (
 	ErrFenced                 = errors.New("statestore/engine: shard fenced")
 	ErrMutationOutcomeUnknown = errors.New("statestore/engine: mutation outcome unknown")
-	ErrAuxSpillNotConfigured  = errors.New("statestore/engine: aux spill store not configured")
 	ErrSuffixAlreadyApplied   = errors.New("statestore/engine: truncation anchor already applied to memory")
 	ErrNeedCatchup            = errors.New("statestore/engine: cold state exceeds rollback LSN; full catchup required")
 )
@@ -114,24 +114,33 @@ func WithStartFenced(enabled bool) Option {
 func (e *Engine) SetReplicationHook(hook ReplicationHook) {
 	e.hookMu.Lock()
 	e.repHook = hook
-	e.refreshCommitTrackingLocked()
+	enabled := e.refreshCommitTrackingLocked()
 	e.hookMu.Unlock()
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
 // SetMutationObserver replaces the engine's MutationObserver at runtime.
 func (e *Engine) SetMutationObserver(fn MutationObserver) {
 	e.hookMu.Lock()
 	e.mutObserver = fn
-	e.refreshCommitTrackingLocked()
+	enabled := e.refreshCommitTrackingLocked()
 	e.hookMu.Unlock()
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
 // SetReadCommitWaiter replaces the engine's ReadCommitWaiter at runtime.
 func (e *Engine) SetReadCommitWaiter(fn ReadCommitWaiter) {
 	e.hookMu.Lock()
 	e.readCommitWaiter = fn
-	e.refreshCommitTrackingLocked()
+	enabled := e.refreshCommitTrackingLocked()
 	e.hookMu.Unlock()
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
 // EnableCommitTracking explicitly enables or disables persistent commit
@@ -139,13 +148,26 @@ func (e *Engine) SetReadCommitWaiter(fn ReadCommitWaiter) {
 // while fenced until unfenced or commit tracking is disabled).
 func (e *Engine) EnableCommitTracking(enabled bool) {
 	e.commitTrackingEnabled.Store(enabled)
+	if enabled {
+		e.syncCommittedToWAL()
+	}
 }
 
-func (e *Engine) refreshCommitTrackingLocked() {
+func (e *Engine) refreshCommitTrackingLocked() bool {
 	enabled := e.repHook != nil || e.mutObserver != nil || e.readCommitWaiter != nil
 	e.commitWaitEnabled.Store(enabled)
 	if enabled {
 		e.commitTrackingEnabled.Store(true)
+	}
+	return enabled
+}
+
+func (e *Engine) syncCommittedToWAL() {
+	if e.wal == nil || !e.commitTrackingEnabled.Load() {
+		return
+	}
+	if cur := e.committedLSN.Load(); cur > 0 {
+		e.wal.RecordCommittedLSN(e.shardID, cur)
 	}
 }
 
@@ -191,9 +213,71 @@ func (e *Engine) NeedsCatchup() bool {
 	return e.needsCatchup.Load()
 }
 
-// ClearNeedsCatchup clears the catchup-required flag.
+// ClearNeedsCatchup clears the catchup-required flag and re-registers the
+// shard with any shared NodeWALCoordinator if needsCatchup had released its
+// shared WAL retention floor.
 func (e *Engine) ClearNeedsCatchup() {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	e.reclaimMu.Lock()
+	defer e.reclaimMu.Unlock()
 	e.needsCatchup.Store(false)
+	if !e.closed.Load() {
+		e.reregisterSharedWALAfterCatchup()
+	}
+}
+
+// releaseSharedWALForCatchup releases this shard's shared WAL retention floor
+// once when needsCatchup is latched so dead pre-catchup WAL spans never pin
+// sealed shared WAL segments for healthy sibling shards on the same node.
+// It refuses to call ForgetShard unless the durable install.inprogress marker
+// is verified on disk (creating it first if missing), so a crash-restart after
+// WAL reclamation can never silently replay a truncated WAL prefix.
+// Caller MUST hold lifecycleMu (RLock or LockAll) or run during New().
+func (e *Engine) releaseSharedWALForCatchup() {
+	if e.walCoord == nil || !e.needsCatchup.Load() || e.walForgottenForCatchup.Load() {
+		return
+	}
+	e.reclaimMu.Lock()
+	defer e.reclaimMu.Unlock()
+	if !e.needsCatchup.Load() || e.walForgottenForCatchup.Load() {
+		return
+	}
+	if e.installMarkerFS() == nil {
+		return
+	}
+	hasMarker, err := e.hasInstallMarker()
+	if err != nil || !hasMarker {
+		if wErr := e.writeInstallMarker(); wErr != nil {
+			slog.Warn("engine: keeping shared WAL pinned because install marker could not be persisted",
+				"shard_id", e.shardID, "check_err", err, "write_err", wErr)
+			return
+		}
+		hasMarker, err = e.hasInstallMarker()
+		if err != nil || !hasMarker {
+			slog.Warn("engine: keeping shared WAL pinned because install marker is missing after write",
+				"shard_id", e.shardID, "check_err", err)
+			return
+		}
+	}
+	if e.walForgottenForCatchup.Swap(true) {
+		return
+	}
+	e.walCoord.ForgetShard(e.shardID)
+}
+
+// reregisterSharedWALAfterCatchup re-registers this shard with the shared
+// NodeWALCoordinator after catchup completes (clearing the forgotten marker) so
+// subsequent post-snapshot WAL records are retained normally.
+// Caller MUST hold lifecycleMu (RLock or LockAll).
+func (e *Engine) reregisterSharedWALAfterCatchup() {
+	if e.walCoord == nil {
+		e.walForgottenForCatchup.Store(false)
+		return
+	}
+	if e.walForgottenForCatchup.Swap(false) {
+		e.walCoord.RegisterShard(e.shardID)
+	}
 }
 
 // AppliedLSN returns the highest WAL LSN applied to in-memory engine state.
@@ -236,7 +320,7 @@ func (e *Engine) advanceCommittedLSN(lsn uint64) {
 			return
 		}
 		if e.committedLSN.CompareAndSwap(cur, lsn) {
-			if e.wal != nil {
+			if e.wal != nil && e.commitTrackingEnabled.Load() {
 				e.wal.RecordCommittedLSN(e.shardID, lsn)
 			}
 			e.broadcastCommitWaiters()
@@ -247,27 +331,14 @@ func (e *Engine) advanceCommittedLSN(lsn uint64) {
 
 // persistCommitPointForExternalWrite ensures commitPoint is durably persisted
 // in wal.ckpt before any state with LSN <= commitPoint is materialized outside
-// the WAL (cold blocks, cold tombstones, or auxSpill segments) when commit
-// tracking is enabled. When wal.ckpt already durably records >= commitPoint,
+// the WAL (cold blocks or cold tombstones) when commit tracking is enabled.
+// When wal.ckpt already durably records >= commitPoint,
 // WAL.PersistCommittedLSN is a zero-I/O no-op.
 func (e *Engine) persistCommitPointForExternalWrite(commitPoint uint64) error {
 	if e.wal == nil || !e.commitTrackingEnabled.Load() || commitPoint == 0 {
 		return nil
 	}
 	return e.wal.PersistCommittedLSN(e.shardID, commitPoint)
-}
-
-func (e *Engine) persistCommittedBeforeAuxWrite(maxEntryLSN, commitPoint uint64) error {
-	if e.wal == nil || !e.commitTrackingEnabled.Load() {
-		return nil
-	}
-	if maxEntryLSN > e.shardDurableLSN() {
-		if err := e.wal.Flush(); err != nil {
-			return err
-		}
-	}
-	persistLSN := min(commitPoint, e.shardDurableLSN())
-	return e.persistCommitPointForExternalWrite(persistLSN)
 }
 
 func (e *Engine) broadcastCommitWaiters() {
@@ -277,13 +348,6 @@ func (e *Engine) broadcastCommitWaiters() {
 		e.commitWaitCh = nil
 	}
 	e.commitWaitMu.Unlock()
-
-	e.pendingClaimReleaseMu.Lock()
-	if e.claimReleaseWaitCh != nil {
-		close(e.claimReleaseWaitCh)
-		e.claimReleaseWaitCh = nil
-	}
-	e.pendingClaimReleaseMu.Unlock()
 }
 
 func (e *Engine) waitCommittedLSN(ctx context.Context, lsn uint64) error {
@@ -347,7 +411,8 @@ func (e *Engine) waitSlotCommitted(ctx context.Context, hint uint32, sp *indexSp
 	if !found || (!e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load()) {
 		return false, nil
 	}
-	inFlight := sp.syncMeta[slot].InFlightLSN
+	ent := &sp.entries[slot]
+	inFlight := e.slotInFlightLSNLocked(sp, slot, ent, hint)
 	if inFlight <= e.committedLSN.Load() {
 		return false, nil
 	}
@@ -381,7 +446,8 @@ func (e *Engine) waitMutSlotCommitted(ctx context.Context, rc *replayCtx, hint u
 	if !e.commitWaitEnabled.Load() && !e.commitTrackingEnabled.Load() {
 		return false, nil
 	}
-	inFlight := sp.syncMeta[slot].InFlightLSN
+	ent := &sp.entries[slot]
+	inFlight := e.slotInFlightLSNLocked(sp, slot, ent, hint)
 	if inFlight <= e.committedLSN.Load() {
 		return false, nil
 	}
@@ -627,6 +693,9 @@ func (e *Engine) stageWAL(rc *replayCtx, runID ulid.ULID, recType wal.RecordType
 // Any error returned here wraps ErrMutationOutcomeUnknown because the mutation
 // has already been staged to the WAL and may already be durable or replicated.
 func (e *Engine) finishWAL(ctx context.Context, rc *replayCtx, sw stagedWAL) error {
+	if rc == nil {
+		e.maybeKickPressureMaint()
+	}
 	if rc != nil || e.wal == nil || sw.sa.LSN == 0 {
 		return nil
 	}
@@ -708,30 +777,94 @@ type DeletedTombstoneInfo struct {
 	DeletedAtMS    int64
 }
 
+// recentDeleteRing is a fixed-capacity ring buffer of recently deleted
+// global-key tombstones. Memory is allocated lazily on the first global-key
+// deletion and overwrites the oldest entry in O(1) when full.
+type recentDeleteRing struct {
+	buf   []DeletedTombstoneInfo
+	head  int
+	count int
+}
+
+func (r *recentDeleteRing) push(info DeletedTombstoneInfo) {
+	if r.buf == nil {
+		r.buf = make([]DeletedTombstoneInfo, maxRecentDeletedTombstones)
+	}
+	if r.count < len(r.buf) {
+		idx := (r.head + r.count) % len(r.buf)
+		r.buf[idx] = info
+		r.count++
+		return
+	}
+	r.buf[r.head] = info
+	r.head = (r.head + 1) % len(r.buf)
+}
+
+func (r *recentDeleteRing) findLatest(runID ulid.ULID) (DeletedTombstoneInfo, bool) {
+	if r.count == 0 {
+		return DeletedTombstoneInfo{}, false
+	}
+	capN := len(r.buf)
+	for i := r.count - 1; i >= 0; i-- {
+		item := r.buf[(r.head+i)%capN]
+		if item.RunID == runID {
+			return item, true
+		}
+	}
+	return DeletedTombstoneInfo{}, false
+}
+
+func (r *recentDeleteRing) scanSince(sinceMS int64) []DeletedTombstoneInfo {
+	if r.count == 0 {
+		return nil
+	}
+	var out []DeletedTombstoneInfo
+	capN := len(r.buf)
+	for i := 0; i < r.count; i++ {
+		item := r.buf[(r.head+i)%capN]
+		if item.DeletedAtMS >= sinceMS {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (r *recentDeleteRing) snapshot() []DeletedTombstoneInfo {
+	if r.count == 0 {
+		return nil
+	}
+	out := make([]DeletedTombstoneInfo, r.count)
+	capN := len(r.buf)
+	for i := 0; i < r.count; i++ {
+		out[i] = r.buf[(r.head+i)%capN]
+	}
+	return out
+}
+
+func (r *recentDeleteRing) reset() {
+	clear(r.buf)
+	r.buf = nil
+	r.head = 0
+	r.count = 0
+}
+
 func (e *Engine) recordRecentDeletedTombstone(info DeletedTombstoneInfo) {
+	// Most runs have no global idempotency key, and primary tombstone
+	// re-emission only acts on runs with global keys. Return before taking
+	// recentDelMu to eliminate global mutex contention on keyless deletes.
+	if info.GlobalKey.Key == "" && len(info.PrevGlobalKeys) == 0 {
+		return
+	}
+	e.recentDelMu.Lock()
+	e.recentDeletes.push(info)
+	e.recentDelMu.Unlock()
+}
+
+// recentDeletedTombstone returns the newest recorded deletion of runID.
+func (e *Engine) recentDeletedTombstone(runID ulid.ULID) (DeletedTombstoneInfo, bool) {
 	e.recentDelMu.Lock()
 	defer e.recentDelMu.Unlock()
-
-	cutoff := info.DeletedAtMS - recentDeleteMaxAgeMS
-	if len(e.recentDeletes) >= maxRecentDeletedTombstones {
-		// Drop expired entries first; if still full, drop oldest quarter.
-		kept := e.recentDeletes[:0]
-		for _, item := range e.recentDeletes {
-			if item.DeletedAtMS >= cutoff {
-				kept = append(kept, item)
-			}
-		}
-		if len(kept) >= maxRecentDeletedTombstones {
-			drop := len(kept) / 4
-			if drop < 1 {
-				drop = 1
-			}
-			n := copy(kept, kept[drop:])
-			kept = kept[:n]
-		}
-		e.recentDeletes = kept
-	}
-	e.recentDeletes = append(e.recentDeletes, info)
+	return e.recentDeletes.findLatest(runID)
 }
 
 // ScanRecentDeletedTombstones returns all recorded run deletions with
@@ -740,19 +873,22 @@ func (e *Engine) ScanRecentDeletedTombstones(since time.Time) []DeletedTombstone
 	sinceMS := since.UnixMilli()
 	e.recentDelMu.Lock()
 	defer e.recentDelMu.Unlock()
-	if len(e.recentDeletes) == 0 {
-		return nil
-	}
-	var out []DeletedTombstoneInfo
-	for _, item := range e.recentDeletes {
-		if item.DeletedAtMS >= sinceMS {
-			out = append(out, item)
-		}
-	}
-	return out
+	return e.recentDeletes.scanSince(sinceMS)
 }
 
 // --- Thread-safe Follower ApplyReplicated & Shared WAL Record Applier ---
+
+// decodedWALRecord holds a pre-validated, pre-decoded WAL record payload so
+// ApplyReplicatedWithCommit decodes each record once instead of decoding during
+// validation, cloning raw bytes, and decoding again during apply.
+type decodedWALRecord struct {
+	rec         wal.Record
+	runID       ulid.ULID
+	hasRun      bool
+	payload     any
+	borrowed    bool
+	borrowedRaw []byte
+}
 
 func cloneEngineWALRecord(rec wal.Record) wal.Record {
 	if len(rec.Payload) == 0 {
@@ -787,16 +923,28 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if e.snapshotInstalling.Load() {
+		return ErrFenced
+	}
 
-	hasEligiblePending := len(e.pendingReplicated) > 0 &&
-		(e.pendingReplicated[0].Type == wal.RecShardReset || e.pendingReplicated[0].LSN <= leaderCommittedLSN)
+	headBlocked := len(e.pendingReplicated) > 0 &&
+		e.pendingReplicated[0].rec.Type != wal.RecShardReset &&
+		e.pendingReplicated[0].rec.LSN > leaderCommittedLSN
+
+	var decoded []decodedWALRecord
+	if len(recs) > 0 {
+		var err error
+		decoded, err = e.decodeReplicatedPayloads(recs, leaderCommittedLSN, headBlocked)
+		if err != nil {
+			return err
+		}
+	}
+
+	hasEligiblePending := len(e.pendingReplicated) > 0 && !headBlocked
 	if len(recs) == 0 && !hasEligiblePending {
-		if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].Type != wal.RecShardReset {
+		if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].rec.Type != wal.RecShardReset {
 			if preCommit := min(leaderCommittedLSN, e.appliedLSN.Load()); preCommit > e.committedLSN.Load() {
 				e.advanceCommittedLSN(preCommit)
-			}
-			if e.hasCommittedClaimReleases() {
-				return e.applyCommittedClaimReleases()
 			}
 		}
 		return nil
@@ -805,23 +953,23 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	// Collect records that will be applied to in-memory state during this call
 	// so concurrent cold flushes skip only those specific runs while WAL
 	// checkpoints remain capped at appliedLSN.
-	var toApplyPreview []wal.Record
-	for _, rec := range e.pendingReplicated {
+	pendingEligibleEnd := 0
+	for pendingEligibleEnd < len(e.pendingReplicated) {
+		rec := e.pendingReplicated[pendingEligibleEnd].rec
 		if rec.Type != wal.RecShardReset && rec.LSN > leaderCommittedLSN {
 			break
 		}
-		toApplyPreview = append(toApplyPreview, rec)
+		pendingEligibleEnd++
 	}
-	for _, rec := range recs {
-		if rec.ShardID != e.shardID {
-			continue
-		}
-		if rec.Type == wal.RecShardReset || rec.LSN <= leaderCommittedLSN {
-			toApplyPreview = append(toApplyPreview, rec)
+	hasNewEligible := false
+	for i := range decoded {
+		if decoded[i].rec.Type == wal.RecShardReset || decoded[i].rec.LSN <= leaderCommittedLSN {
+			hasNewEligible = true
+			break
 		}
 	}
-	if len(toApplyPreview) > 0 {
-		e.beginApplyingBatch(toApplyPreview)
+	if pendingEligibleEnd > 0 || hasNewEligible {
+		e.beginApplyingDecodedBatch(e.pendingReplicated[:pendingEligibleEnd], decoded, leaderCommittedLSN)
 		defer e.finishApplyingBatch()
 	}
 
@@ -835,23 +983,28 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 			e.lifecycleMu.RUnlock(0)
 			return ErrEngineClosed
 		}
+		if e.snapshotInstalling.Load() {
+			e.lifecycleMu.RUnlock(0)
+			return ErrFenced
+		}
 		var walErr error
 		if e.wal != nil {
-			walErr = e.appendReplicatedToWALLocked(recs)
+			walErr = e.validateReplicatedWALChainLocked(recs)
+			if walErr == nil {
+				walErr = e.appendReplicatedToWALLocked(recs)
+			}
 		}
 		if walErr == nil {
 			// Step 2: Queue durably persisted records in strict order and
 			// publish pendingMinLSN BEFORE releasing lifecycleMu so a
 			// concurrent AppendTermBarrier under lifecycleMu.LockAll always
 			// observes the pending floor.
-			for _, rec := range recs {
-				if rec.ShardID != e.shardID {
-					continue
+			for i := range decoded {
+				d := decoded[i]
+				if d.rec.Type == wal.RecShardReset {
+					e.trimPendingAfterLocked(d.rec.LSN)
 				}
-				if rec.Type == wal.RecShardReset {
-					e.trimPendingAfterLocked(rec.LSN)
-				}
-				e.pendingReplicated = append(e.pendingReplicated, cloneEngineWALRecord(rec))
+				e.pendingReplicated = append(e.pendingReplicated, d)
 			}
 			e.syncPendingMinLSNLocked()
 		}
@@ -862,7 +1015,13 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	}
 
 	// Step 3: Drain from the front of pendingReplicated only committed records.
-	return e.drainPendingReplicatedLocked(leaderCommittedLSN)
+	err := e.drainPendingReplicatedLocked(leaderCommittedLSN)
+	if err != nil {
+		// If draining stopped early while borrowed records remain queued, detach
+		// them from the caller's input buffers before returning.
+		e.detachPendingBorrowedLocked()
+	}
+	return err
 }
 
 // FlushPendingReplicated drains all remaining durably replicated records in
@@ -875,8 +1034,11 @@ func (e *Engine) FlushPendingReplicated() error {
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if e.snapshotInstalling.Load() {
+		return ErrFenced
+	}
 	if len(e.pendingReplicated) > 0 {
-		e.beginApplyingBatch(e.pendingReplicated)
+		e.beginApplyingDecodedBatch(e.pendingReplicated, nil, math.MaxUint64)
 		err := e.drainPendingReplicatedLocked(math.MaxUint64)
 		e.finishApplyingBatch()
 		if err != nil {
@@ -886,7 +1048,7 @@ func (e *Engine) FlushPendingReplicated() error {
 	if durLSN := e.shardDurableLSN(); durLSN > 0 {
 		e.advanceAppliedLSN(durLSN)
 	}
-	return e.applyCommittedClaimReleases()
+	return nil
 }
 
 // TruncateUnappliedSuffix appends a durable RecShardTruncate(shardID,
@@ -966,43 +1128,12 @@ func (e *Engine) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	return nil
 }
 
-// flushSnapshotAuxLocked mirrors all unexpired hot idempotency entries and
-// finalization claims <= snapLSN into e.auxSpill. Caller must hold
-// e.lifecycleMu.RLock.
-func (e *Engine) flushSnapshotAuxLocked(snapLSN uint64) error {
-	if e.auxSpill == nil {
-		return nil
-	}
-	nowMS := e.sweepCutoffMS()
-	idems := e.idem.collectSnapshotIdemEntries(snapLSN, nowMS)
-	claims := e.claims.collectSnapshotClaimEntries(snapLSN, nowMS)
-	if len(idems) == 0 && len(claims) == 0 && !e.hasPendingClaimReleaseOverrides() {
-		return nil
-	}
-	e.auxSpillMu.Lock()
-	err := e.drainPendingClaimReleaseOverridesLocked()
-	if err == nil && len(idems) > 0 {
-		err = e.auxSpill.SpillIdem(idems)
-	}
-	if err == nil && len(claims) > 0 {
-		err = e.mirrorSnapshotClaimsLocked(claims)
-	}
-	e.auxSpillMu.Unlock()
-	if err != nil {
-		return err
-	}
-	if snapLSN > 0 && (len(idems) > 0 || len(claims) > 0) {
-		advanceAtomicMax(&e.auxSpillMaxLSN, snapLSN)
-	}
-	return nil
-}
-
 func (e *Engine) syncPendingMinLSNLocked() {
 	if len(e.pendingReplicated) == 0 {
 		e.pendingMinLSN.Store(0)
 		return
 	}
-	minLSN := e.pendingReplicated[0].LSN
+	minLSN := e.pendingReplicated[0].rec.LSN
 	if minLSN == 0 {
 		// Sentinel 1 maps minLSN-1 == 0 when a zero-LSN record sits at front.
 		minLSN = 1
@@ -1016,14 +1147,12 @@ func (e *Engine) trimPendingAfterLocked(anchorLSN uint64) {
 		return
 	}
 	kept := e.pendingReplicated[:0]
-	for _, rec := range e.pendingReplicated {
-		if rec.LSN <= anchorLSN {
-			kept = append(kept, rec)
+	for _, d := range e.pendingReplicated {
+		if d.rec.LSN <= anchorLSN {
+			kept = append(kept, d)
 		}
 	}
-	for i := len(kept); i < len(e.pendingReplicated); i++ {
-		e.pendingReplicated[i] = wal.Record{}
-	}
+	clear(e.pendingReplicated[len(kept):])
 	if len(kept) == 0 {
 		e.pendingReplicated = nil
 	} else {
@@ -1032,23 +1161,40 @@ func (e *Engine) trimPendingAfterLocked(anchorLSN uint64) {
 	e.syncPendingMinLSNLocked()
 }
 
+func (e *Engine) detachPendingBorrowedLocked() {
+	for i := range e.pendingReplicated {
+		if !e.pendingReplicated[i].borrowed {
+			continue
+		}
+		raw := e.pendingReplicated[i].borrowedRaw
+		meta := e.pendingReplicated[i].rec
+		if len(raw) > 0 {
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			meta.Payload = cp
+		}
+		if owned, err := decodeWALRecord(meta); err == nil {
+			e.pendingReplicated[i] = owned
+		} else {
+			e.pendingReplicated[i].borrowed = false
+			e.pendingReplicated[i].borrowedRaw = nil
+		}
+	}
+}
+
 func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
-	// Materialize any claim ops parked during WAL recovery whose LSNs are now
-	// covered by leaderCommittedLSN before applying newer replicated records.
-	if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].Type != wal.RecShardReset {
+	if e.snapshotInstalling.Load() {
+		return ErrFenced
+	}
+	if len(e.pendingReplicated) == 0 || e.pendingReplicated[0].rec.Type != wal.RecShardReset {
 		if preCommit := min(leaderCommittedLSN, e.appliedLSN.Load()); preCommit > e.committedLSN.Load() {
 			e.advanceCommittedLSN(preCommit)
-		}
-		if e.hasCommittedClaimReleases() {
-			if err := e.applyCommittedClaimReleases(); err != nil {
-				return err
-			}
 		}
 	}
 
 	drainCount := 0
 	for drainCount < len(e.pendingReplicated) {
-		rec := e.pendingReplicated[drainCount]
+		rec := e.pendingReplicated[drainCount].rec
 		if rec.Type != wal.RecShardReset && rec.LSN > leaderCommittedLSN {
 			break
 		}
@@ -1064,29 +1210,33 @@ func (e *Engine) drainPendingReplicatedLocked(leaderCommittedLSN uint64) error {
 	ctx := context.Background()
 	applied := 0
 	for applied < drainCount {
-		rec := e.pendingReplicated[applied]
+		d := &e.pendingReplicated[applied]
 		if e.closed.Load() {
 			e.consumePendingLocked(applied)
 			return ErrEngineClosed
 		}
-		if err := e.applyWALRecord(ctx, rec, e.catchupColdFlushedLSN, nil, nil, false, false); err != nil {
+		if e.snapshotInstalling.Load() {
+			e.consumePendingLocked(applied)
+			return ErrFenced
+		}
+		if err := e.applyDecodedWALRecord(ctx, d, e.catchupColdFlushedLSN, false, false); err != nil {
 			e.consumePendingLocked(applied)
 			return err
 		}
-		if rec.Type == wal.RecShardReset {
+		if d.rec.Type == wal.RecShardReset {
 			e.catchupColdFlushedLSN = nil
 			e.catchupColdMaxFlushedLSN = 0
-			e.term.Store(rec.Term)
-			e.appliedLSN.Store(rec.LSN)
-			e.committedLSN.Store(rec.LSN)
+			e.term.Store(d.rec.Term)
+			e.appliedLSN.Store(d.rec.LSN)
+			e.committedLSN.Store(d.rec.LSN)
 			e.broadcastCommitWaiters()
 		} else {
-			if e.catchupColdFlushedLSN != nil && rec.LSN > e.catchupColdMaxFlushedLSN {
+			if e.catchupColdFlushedLSN != nil && d.rec.LSN > e.catchupColdMaxFlushedLSN {
 				e.catchupColdFlushedLSN = nil
 				e.catchupColdMaxFlushedLSN = 0
 			}
-			e.advanceAppliedLSN(rec.LSN)
-			e.advanceCommittedLSN(rec.LSN)
+			e.advanceAppliedLSN(d.rec.LSN)
+			e.advanceCommittedLSN(d.rec.LSN)
 		}
 		applied++
 		// a test runs background work here, between two records of one batch.
@@ -1108,31 +1258,279 @@ func (e *Engine) consumePendingLocked(n int) {
 		return
 	}
 	copy(e.pendingReplicated, e.pendingReplicated[n:])
-	for i := rem; i < len(e.pendingReplicated); i++ {
-		e.pendingReplicated[i] = wal.Record{}
-	}
+	clear(e.pendingReplicated[rem:])
 	e.pendingReplicated = e.pendingReplicated[:rem]
 	e.syncPendingMinLSNLocked()
+}
+
+func (e *Engine) decodeReplicatedPayloads(recs []wal.Record, leaderCommittedLSN uint64, headBlocked bool) ([]decodedWALRecord, error) {
+	seenReset := false
+	out := make([]decodedWALRecord, 0, len(recs))
+	blocked := headBlocked
+	for _, rec := range recs {
+		if rec.ShardID != e.shardID {
+			continue
+		}
+		if seenReset {
+			return nil, fmt.Errorf("%w: trailing record after shard reset at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+		}
+		if rec.Type == wal.RecShardReset {
+			seenReset = true
+			out = append(out, decodedWALRecord{
+				rec: wal.Record{
+					Type:       rec.Type,
+					ShardID:    rec.ShardID,
+					Term:       rec.Term,
+					LSN:        rec.LSN,
+					PrefixHash: rec.PrefixHash,
+				},
+			})
+			continue
+		}
+		willBuffer := blocked || rec.LSN > leaderCommittedLSN
+		if rec.LSN > leaderCommittedLSN {
+			blocked = true
+		}
+		var (
+			d   decodedWALRecord
+			err error
+		)
+		if willBuffer && len(rec.Payload) > 0 {
+			// Clone payload once before decoding so the queued decoded record
+			// never retains references into the caller's RPC buffer.
+			owned := cloneEngineWALRecord(rec)
+			d, err = decodeWALRecord(owned)
+		} else {
+			d, err = decodeWALRecord(rec)
+			if err == nil && len(rec.Payload) > 0 {
+				d.borrowed = true
+				d.borrowedRaw = rec.Payload
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func decodeWALRecord(rec wal.Record) (decodedWALRecord, error) {
+	meta := wal.Record{
+		Type:       rec.Type,
+		ShardID:    rec.ShardID,
+		Term:       rec.Term,
+		LSN:        rec.LSN,
+		PrefixHash: rec.PrefixHash,
+	}
+	d := decodedWALRecord{rec: meta}
+	switch rec.Type {
+	case 0:
+		return decodedWALRecord{}, fmt.Errorf("%w: zero record type at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+	case wal.RecShardReset, wal.RecShardTruncate:
+		return d, nil
+	case wal.RecTermBarrier:
+		tb, err := wal.DecodeTermBarrier(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.payload = tb
+		return d, nil
+	case wal.RecCreateRun:
+		dec, err := decodeWALCreateRun(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.Req.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecSaveStep:
+		dec, err := decodeWALSaveStep(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecSavePending:
+		dec, err := decodeWALSavePending(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecUpdateMeta:
+		dec, err := decodeWALUpdateMeta(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecIncrementMetaSize:
+		dec, err := decodeWALIncrementMetaSize(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecDeleteRun:
+		dec, err := decodeWALDeleteRun(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecDeferOp:
+		dec, err := decodeWALSubRecordOp(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecInboxOp:
+		dec, err := decodeWALMailboxOp(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	case wal.RecMigrateRun:
+		dec, err := decodeWALMigrateRun(rec.Payload)
+		if err != nil {
+			return decodedWALRecord{}, err
+		}
+		d.runID = dec.Req.ID
+		d.hasRun = true
+		d.payload = &dec
+		return d, nil
+	default:
+		// a Run shard that accepts a record it cannot apply still advances its
+		// LSN and replays the record after a restart.
+		return decodedWALRecord{}, fmt.Errorf("%w: record type %s is not a Run shard record at lsn %d", wal.ErrInvalidRecord, rec.Type, rec.LSN)
+	}
+}
+
+// validateReplicatedWALChainLocked pre-validates LSN monotonicity, term
+// invariants, and the per-shard PrefixHash chain across recs before any record
+// in the batch is staged into the local WAL, preventing partial-batch WAL
+// appends from diverging from in-memory pendingReplicated state.
+func (e *Engine) validateReplicatedWALChainLocked(recs []wal.Record) error {
+	prevSt, _ := e.wal.ShardState(e.shardID)
+	perShardLSN := e.wal.PerShardLSN()
+	globalLSN := e.wal.StagedLSN()
+	havePrev := e.wal.ShardStagedLSN(e.shardID) == prevSt.DurableLSN
+
+	for _, rec := range recs {
+		if rec.ShardID != e.shardID {
+			continue
+		}
+		if rec.Type == wal.RecShardReset || rec.Type == wal.RecShardTruncate {
+			prevSt = wal.ShardState{
+				ShardID:    e.shardID,
+				LastTerm:   rec.Term,
+				DurableLSN: rec.LSN,
+				PrefixHash: rec.PrefixHash,
+			}
+			havePrev = true
+			continue
+		}
+		if !havePrev {
+			continue
+		}
+		if rec.LSN > 0 {
+			if perShardLSN {
+				if rec.LSN <= prevSt.DurableLSN {
+					return fmt.Errorf("%w: shard %d got %d, last %d", wal.ErrNonMonotonicLSN, rec.ShardID, rec.LSN, prevSt.DurableLSN)
+				}
+			} else if rec.LSN <= globalLSN {
+				return fmt.Errorf("%w: got %d, last %d", wal.ErrNonMonotonicLSN, rec.LSN, globalLSN)
+			}
+		}
+		if rec.Type == wal.RecTermBarrier {
+			tb, err := wal.DecodeTermBarrier(rec.Payload)
+			if err != nil {
+				return err
+			}
+			if tb.Term != rec.Term || tb.Term <= prevSt.LastTerm || tb.PrevTerm != prevSt.LastTerm || tb.PrevLSN != prevSt.DurableLSN {
+				return fmt.Errorf("%w: shard %d record term %d barrier %+v, shard last term %d last lsn %d",
+					wal.ErrInvalidTermBarrier, rec.ShardID, rec.Term, tb, prevSt.LastTerm, prevSt.DurableLSN)
+			}
+		} else if rec.Term < prevSt.LastTerm {
+			return fmt.Errorf("%w: shard %d term %d, last term %d", wal.ErrStaleTerm, rec.ShardID, rec.Term, prevSt.LastTerm)
+		}
+		if rec.LSN > 0 {
+			expectedHash := wal.NextPrefixHash(prevSt.PrefixHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
+			if rec.PrefixHash != 0 && rec.PrefixHash != expectedHash {
+				return fmt.Errorf("%w: shard %d lsn %d got 0x%x want 0x%x",
+					wal.ErrPrefixHashMismatch, rec.ShardID, rec.LSN, rec.PrefixHash, expectedHash)
+			}
+			prevSt.DurableLSN = rec.LSN
+			prevSt.PrefixHash = expectedHash
+			if !perShardLSN {
+				globalLSN = rec.LSN
+			}
+		} else {
+			havePrev = false
+		}
+		if rec.Term > prevSt.LastTerm {
+			prevSt.LastTerm = rec.Term
+		}
+	}
+	return nil
 }
 
 func (e *Engine) appendReplicatedToWALLocked(recs []wal.Record) error {
 	// Follower ApplyReplicated must always flush and Fdatasync before returning
 	// regardless of WALDelay so follower acknowledgments reflect durable disk state.
 	const forceSync = true
-	var lastSA wal.StagedAppend
-	hasStaged := false
 
+	flushChunk := func(chunk []wal.Record) error {
+		if len(chunk) == 0 {
+			return nil
+		}
+		sa, err := e.wal.AppendBatchStaged(chunk, forceSync)
+		if err != nil {
+			return err
+		}
+		return e.wal.WaitDurable(sa)
+	}
+
+	// Fast path: every record belongs to this shard and none is a reset.
+	fast := true
+	for i := range recs {
+		if recs[i].ShardID != e.shardID || recs[i].Type == wal.RecShardReset {
+			fast = false
+			break
+		}
+	}
+	if fast {
+		return flushChunk(recs)
+	}
+
+	var chunk []wal.Record
 	for _, rec := range recs {
 		if rec.ShardID != e.shardID {
 			continue
 		}
 		if rec.Type == wal.RecShardReset {
-			if hasStaged {
-				if err := e.wal.WaitDurable(lastSA); err != nil {
-					return err
-				}
-				hasStaged = false
+			if err := flushChunk(chunk); err != nil {
+				return err
 			}
+			chunk = chunk[:0]
 			if e.walCoord != nil {
 				var resetCkpt uint64
 				if rec.LSN > 0 {
@@ -1145,32 +1543,44 @@ func (e *Engine) appendReplicatedToWALLocked(recs []wal.Record) error {
 			}
 			continue
 		}
-		sa, err := e.wal.AppendStagedSync(rec, forceSync)
-		if err != nil {
-			return err
-		}
-		lastSA = sa
-		hasStaged = true
+		chunk = append(chunk, rec)
 	}
-	if hasStaged {
-		return e.wal.WaitDurable(lastSA)
-	}
-	return nil
+	return flushChunk(chunk)
 }
 
-// applyWALRecord applies a single WAL record to in-memory engine state using an
-// explicit stack-allocated replayCtx passed through ctx (never mutating shared
-// replay fields on Engine). Used by startup recovery, RebuildFromWAL, and
-// follower ApplyReplicated.
+// applyWALRecord decodes and applies a single WAL record to in-memory engine
+// state using an explicit stack-allocated replayCtx passed through ctx (never
+// mutating shared replay fields on Engine). Used by startup recovery and
+// RebuildFromWAL.
 func (e *Engine) applyWALRecord(
 	baseCtx context.Context,
 	rec wal.Record,
 	coldFlushedLSN map[ulid.ULID]uint64,
-	releasedClaims map[claimReleaseKey]struct{},
-	deletedInWAL map[ulid.ULID]struct{},
 	skipTombFlush bool,
 	holdLifecycle bool,
 ) error {
+	if rec.ShardID != e.shardID {
+		return nil
+	}
+	if rec.Type == wal.RecShardReset {
+		e.term.Store(rec.Term)
+		return nil
+	}
+	d, err := decodeWALRecord(rec)
+	if err != nil {
+		return err
+	}
+	return e.applyDecodedWALRecord(baseCtx, &d, coldFlushedLSN, skipTombFlush, holdLifecycle)
+}
+
+func (e *Engine) applyDecodedWALRecord(
+	baseCtx context.Context,
+	d *decodedWALRecord,
+	coldFlushedLSN map[ulid.ULID]uint64,
+	skipTombFlush bool,
+	holdLifecycle bool,
+) error {
+	rec := d.rec
 	if rec.ShardID != e.shardID {
 		return nil
 	}
@@ -1182,134 +1592,19 @@ func (e *Engine) applyWALRecord(
 		e.term.Store(rec.Term)
 	}
 
-	restoreDeleteTombstones := func(dec decodedWALDeleteRun, lsn uint64) error {
-		if !holdLifecycle {
-			e.lifecycleMu.RLock(0)
-			defer e.lifecycleMu.RUnlock(0)
-			if e.closed.Load() {
-				return ErrEngineClosed
-			}
-		}
-		for _, tb := range dec.Tombs {
-			if err := e.restoreDeleteTombstoneWithSpill(tb.Key, dec.ID, tb.ExpiresAtMS, lsn, dec.NowMS); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
 	switch rec.Type {
 	case wal.RecTermBarrier:
-		tb, err := wal.DecodeTermBarrier(rec.Payload)
-		if err != nil {
-			return err
-		}
+		tb := d.payload.(wal.TermBarrierPayload)
 		if tb.Term > e.term.Load() {
 			e.term.Store(tb.Term)
 		}
 		return nil
 
-	case wal.RecCheckpoint:
-		claims, idems, err := decodeWALCheckpoint(rec.Payload)
-		if err != nil {
-			return err
-		}
-		if !holdLifecycle {
-			e.lifecycleMu.RLock(0)
-			defer e.lifecycleMu.RUnlock(0)
-			if e.closed.Load() {
-				return ErrEngineClosed
-			}
-		}
-		for _, c := range claims {
-			if releasedClaims != nil {
-				if _, released := releasedClaims[claimReleaseKey{ck: c.KeyDigest, token: c.Token}]; released {
-					continue
-				}
-			}
-			if err := e.replayClaimWithSpill(c.KeyDigest, c.Token, c.ExpiresAtMS, rec.LSN); err != nil {
-				return err
-			}
-		}
-		for _, id := range idems {
-			if err := e.restoreIdemWithSpill(id.KeyDigest, id.RunID, id.IsTombstone, id.ExpiresAtMS, rec.LSN, 0); err != nil {
-				return err
-			}
-		}
-		return nil
-
-	case wal.RecClaimFinalization:
-		ck, token, expiresAtMS, err := decodeWALClaimFinalization(rec.Payload)
-		if err != nil {
-			return err
-		}
-		if !holdLifecycle {
-			e.lifecycleMu.RLock(0)
-			defer e.lifecycleMu.RUnlock(0)
-			if e.closed.Load() {
-				return ErrEngineClosed
-			}
-		}
-		return e.replayClaimWithSpill(ck, token, expiresAtMS, rec.LSN)
-
-	case wal.RecReleaseFinalization:
-		ck, token, err := decodeWALReleaseFinalization(rec.Payload)
-		if err != nil {
-			return err
-		}
-		if !holdLifecycle {
-			e.lifecycleMu.RLock(0)
-			defer e.lifecycleMu.RUnlock(0)
-			if e.closed.Load() {
-				return ErrEngineClosed
-			}
-		}
-		if releasedClaims != nil {
-			releasedClaims[claimReleaseKey{ck: ck, token: token}] = struct{}{}
-		}
-		// a restart or a bounded rebuild can replay a release above the commit
-		// point.  the claim then stays taken, the same as during a live release,
-		// until the record commits or a truncate removes it.  also park behind
-		// any earlier parked claim op for the same key so releases never outrun
-		// a parked re-claim.
-		if (e.inWALRecovery.Load() && e.commitTrackingEnabled.Load() && rec.LSN > e.committedLSN.Load()) ||
-			e.hasAwaitingClaimOpBefore(ck, rec.LSN) {
-			e.claims.replayRelease(ck, token, true)
-			e.awaitClaimReleaseCommit(ck, token, rec.LSN)
-			return nil
-		}
-		e.claims.replayRelease(ck, token, false)
-		if e.auxSpill != nil && e.auxSpill.MayContainClaim(ck, 0) {
-			spilled, found, lErr := e.auxSpill.LookupClaim(ck, 0)
-			if lErr != nil {
-				return lErr
-			}
-			if found && spilled.Token == token {
-				if e.commitTrackingEnabled.Load() && rec.LSN > 0 {
-					if pErr := e.persistCommitPointForExternalWrite(rec.LSN); pErr != nil {
-						return pErr
-					}
-				}
-				if sErr := e.auxSpill.SpillClaims([]spilledClaimEntry{{
-					Key:         ck,
-					Token:       token,
-					ExpiresAtMS: spilled.ExpiresAtMS,
-					IsReleased:  true,
-				}}); sErr != nil {
-					return sErr
-				}
-				if rec.LSN > 0 {
-					advanceAtomicMax(&e.auxSpillMaxLSN, rec.LSN)
-				}
-			}
-		}
+	case wal.RecShardTruncate:
 		return nil
 
 	case wal.RecCreateRun:
-		dec, err := decodeWALCreateRun(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALCreateRun)
 		runID := dec.Req.ID
 		expiresAtMS := dec.IdemExpiresAtMS
 		if expiresAtMS <= 0 {
@@ -1328,31 +1623,14 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		_, err = e.CreateRecord(withReplayCtx(baseCtx, &rc), dec.Req)
+		_, err := e.CreateRecord(withReplayCtx(baseCtx, &rc), dec.Req)
 		if err != nil && !errors.Is(err, statestore.ErrAlreadyExists) && !errors.Is(err, statestore.ErrTombstoned) {
 			return err
-		}
-		if err == nil && expiresAtMS > 0 && len(dec.Req.Keys.LocalKeys) > 0 {
-			if !holdLifecycle {
-				e.lifecycleMu.RLock(0)
-				defer e.lifecycleMu.RUnlock(0)
-				if e.closed.Load() {
-					return ErrEngineClosed
-				}
-			}
-			for _, lk := range dec.Req.Keys.LocalKeys {
-				if rErr := e.restoreIdemWithSpill(idemKey(lk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); rErr != nil {
-					return rErr
-				}
-			}
 		}
 		return nil
 
 	case wal.RecSaveStep:
-		dec, err := decodeWALSaveStep(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALSaveStep)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1360,7 +1638,7 @@ func (e *Engine) applyWALRecord(
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
 		sctx := withReplayCtx(baseCtx, &rc)
-		_, err = e.AppendItem(sctx, statestore.AppendItemReq{
+		_, err := e.AppendItem(sctx, statestore.AppendItemReq{
 			ID:            dec.ID,
 			ItemID:        dec.StepID,
 			Data:          dec.Data,
@@ -1376,61 +1654,49 @@ func (e *Engine) applyWALRecord(
 		return nil
 
 	case wal.RecSavePending:
-		dec, err := decodeWALSavePending(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALSavePending)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.SetPending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
+		err := e.SetPending(withReplayCtx(baseCtx, &rc), dec.ID, dec.Pending)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
 
 	case wal.RecUpdateMeta:
-		dec, err := decodeWALUpdateMeta(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALUpdateMeta)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.UpdateRecordMeta(withReplayCtx(baseCtx, &rc), dec.ID, dec.Patch)
+		err := e.UpdateRecordMeta(withReplayCtx(baseCtx, &rc), dec.ID, dec.Patch)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
 
 	case wal.RecIncrementMetaSize:
-		dec, err := decodeWALIncrementMetaSize(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALIncrementMetaSize)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
 			}
 		}
 		rc := replayCtx{nowMS: dec.NowMS, lsn: rec.LSN, skipTombFlush: skipTombFlush, holdLifecycle: holdLifecycle}
-		err = e.IncrementMetaSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
+		err := e.IncrementMetaSize(withReplayCtx(baseCtx, &rc), dec.ID, dec.Delta)
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			return err
 		}
 		return nil
 
 	case wal.RecDeleteRun:
-		dec, err := decodeWALDeleteRun(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALDeleteRun)
 		if !dec.SkipOutbox {
 			expMS := dec.IdemExpiresAtMS
 			if expMS == 0 && len(dec.Tombs) > 0 {
@@ -1446,11 +1712,8 @@ func (e *Engine) applyWALRecord(
 		}
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
-				return restoreDeleteTombstones(dec, rec.LSN)
+				return nil
 			}
-		}
-		if deletedInWAL != nil {
-			deletedInWAL[dec.ID] = struct{}{}
 		}
 		var alreadyAbsentOrTomb bool
 		if !holdLifecycle {
@@ -1459,14 +1722,19 @@ func (e *Engine) applyWALRecord(
 		if !e.closed.Load() {
 			if sp, bi, ok := e.index.tryLockSprig(dec.ID); ok {
 				slot, ent, found := sp.findLocked(bi, dec.ID)
-				if !found || ent.TierState == TierTombstone {
+				if !found || ent.TierState() == TierTombstone {
 					delSec := uint32(max(dec.NowMS/1000, 0))
 					if found {
-						sp.syncMeta[slot].DeleteLSN = rec.LSN
+						tm := sp.tombMetaLocked(slot)
+						tm.DeleteLSN = rec.LSN
+						tm.LastTouchSec = delSec
+						if rec.LSN > tm.LastMutLSN {
+							tm.LastMutLSN = rec.LSN
+						}
+						sp.setTombMetaLocked(slot, tm)
 						if dec.Generation > ent.Generation {
 							ent.Generation = dec.Generation
 						}
-						ent.LastTouchSec = delSec
 						sp.repositionTombstoneLocked(slot)
 					} else {
 						sp.earlyTombEvicted.Store(true)
@@ -1480,7 +1748,7 @@ func (e *Engine) applyWALRecord(
 			e.lifecycleMu.RUnlock(uint32(e.index.SprigFor(dec.ID)))
 		}
 		if alreadyAbsentOrTomb {
-			return restoreDeleteTombstones(dec, rec.LSN)
+			return nil
 		}
 		rc := replayCtx{
 			nowMS:         dec.NowMS,
@@ -1489,19 +1757,13 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		if err := e.DeleteRecord(withReplayCtx(baseCtx, &rc), statestore.DeleteRecordReq{
+		return e.DeleteRecord(withReplayCtx(baseCtx, &rc), statestore.DeleteRecordReq{
 			ID:         dec.ID,
 			SkipOutbox: dec.SkipOutbox,
-		}); err != nil {
-			return err
-		}
-		return restoreDeleteTombstones(dec, rec.LSN)
+		})
 
 	case wal.RecDeferOp:
-		dec, err := decodeWALSubRecordOp(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALSubRecordOp)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1511,7 +1773,7 @@ func (e *Engine) applyWALRecord(
 		dctx := withReplayCtx(baseCtx, &rc)
 		switch dec.SubOp {
 		case subRecSubPut:
-			err = e.PutSubRecord(dctx, dec.ID, dec.PutReq)
+			err := e.PutSubRecord(dctx, dec.ID, dec.PutReq)
 			if err != nil &&
 				!errors.Is(err, statestore.ErrNotFound) &&
 				!errors.Is(err, statestore.ErrLimitExceeded) &&
@@ -1519,7 +1781,7 @@ func (e *Engine) applyWALRecord(
 				return err
 			}
 		case subRecSubSetStatus:
-			err = e.SetSubRecordStatus(dctx, dec.ID, dec.Key, dec.Status, dec.DropPayload)
+			err := e.SetSubRecordStatus(dctx, dec.ID, dec.Key, dec.Status, dec.DropPayload)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) && !errors.Is(err, statestore.ErrSubRecordNotFound) {
 				return err
 			}
@@ -1527,10 +1789,7 @@ func (e *Engine) applyWALRecord(
 		return nil
 
 	case wal.RecInboxOp:
-		dec, err := decodeWALMailboxOp(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALMailboxOp)
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[dec.ID]; ok && rec.LSN <= fLSN {
 				return nil
@@ -1540,7 +1799,7 @@ func (e *Engine) applyWALRecord(
 		ictx := withReplayCtx(baseCtx, &rc)
 		switch dec.SubOp {
 		case mailboxSubSaveItem:
-			_, err = e.SaveMailboxItem(ictx, dec.ID, dec.Append)
+			_, err := e.SaveMailboxItem(ictx, dec.ID, dec.Append)
 			if err != nil &&
 				!errors.Is(err, statestore.ErrNotFound) &&
 				!errors.Is(err, statestore.ErrMailboxClosed) &&
@@ -1550,22 +1809,22 @@ func (e *Engine) applyWALRecord(
 				return err
 			}
 		case mailboxSubRecordWait:
-			_, err = e.RecordMailboxWait(ictx, dec.ID, dec.Wait)
+			_, err := e.RecordMailboxWait(ictx, dec.ID, dec.Wait)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case mailboxSubTimeoutWait:
-			_, err = e.TimeoutMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID, dec.Data)
+			_, err := e.TimeoutMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID, dec.Data)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case mailboxSubClose:
-			_, _, err = e.CloseMailbox(ictx, dec.ID, dec.Closing)
+			_, _, err := e.CloseMailbox(ictx, dec.ID, dec.Closing)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
 		case mailboxSubDeleteWait:
-			err = e.DeleteMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID)
+			err := e.DeleteMailboxWait(ictx, dec.ID, dec.Mailbox, dec.WaitID)
 			if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 				return err
 			}
@@ -1573,10 +1832,7 @@ func (e *Engine) applyWALRecord(
 		return nil
 
 	case wal.RecMigrateRun:
-		dec, err := decodeWALMigrateRun(rec.Payload)
-		if err != nil {
-			return err
-		}
+		dec := d.payload.(*decodedWALMigrateRun)
 		runID := dec.Req.ID
 		if coldFlushedLSN != nil {
 			if fLSN, ok := coldFlushedLSN[runID]; ok && rec.LSN <= fLSN {
@@ -1590,57 +1846,25 @@ func (e *Engine) applyWALRecord(
 			skipTombFlush: skipTombFlush,
 			holdLifecycle: holdLifecycle,
 		}
-		if err := e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.Req, dec.Idem); err != nil {
-			return err
-		}
-		expiresAtMS := dec.Idem.expiresAtMS
-		if expiresAtMS <= 0 {
-			createdMS := runCreatedAtMS(runID, uint32(max(dec.NowMS/1000, 0)))
-			expiresAtMS = createdMS + e.keyTTL.Milliseconds()
-		}
-		if dec.NowMS >= expiresAtMS {
-			return nil
-		}
-		if !holdLifecycle {
-			e.lifecycleMu.RLock(0)
-			defer e.lifecycleMu.RUnlock(0)
-			if e.closed.Load() {
-				return ErrEngineClosed
-			}
-		}
-		if dec.Idem.hasLive {
-			for _, lk := range dec.Req.Keys.LocalKeys {
-				if err := e.restoreIdemWithSpill(idemKey(lk), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
-					return err
-				}
-			}
-		}
-		for _, pk := range dec.Idem.prevKeys {
-			if err := e.restoreIdemWithSpill(idemKey(pk.Local), runID, false, expiresAtMS, rec.LSN, dec.NowMS); err != nil {
-				return err
-			}
-		}
-		return nil
+		return e.migrateInternal(withReplayCtx(baseCtx, &rc), dec.Req, dec.Idem)
 
 	default:
-		return nil
+		return fmt.Errorf("%w: record type %s is not a Run shard record at lsn %d", wal.ErrInvalidRecord, rec.Type, rec.LSN)
 	}
 }
 
 // --- Catchup Snapshot, Raw Transfer, Deposition Reset, and Drain Hooks ---
 
-// CatchupSnapshot holds pinned cold block files and aux spill segments for raw
-// catchup transfer. Always call Unpin() when transfer completes or aborts.
+// CatchupSnapshot holds pinned cold block files for raw catchup transfer.
+// Always call Unpin() when transfer completes or aborts.
 type CatchupSnapshot struct {
-	ColdBlocks  []cold.BlockFileInfo
-	AuxSegments []AuxSegmentFileInfo
+	ColdBlocks []cold.BlockFileInfo
 
 	unpinOnce sync.Once
 	unpinFn   func()
 }
 
-// Unpin releases all cold block and aux spill segment pins held by this
-// snapshot. It is idempotent.
+// Unpin releases all cold block pins held by this snapshot. It is idempotent.
 func (cs *CatchupSnapshot) Unpin() {
 	if cs == nil {
 		return
@@ -1655,8 +1879,7 @@ func (cs *CatchupSnapshot) Unpin() {
 // FlushDirtyForSnapshot flushes all hot and ColdWithHotDelta runs with
 // FirstUnflushedLSN <= snapLSN, waits for any in-flight TierFlushing runs with
 // FirstUnflushedLSN <= snapLSN to complete, persists eligible cold tombstones
-// up to snapLSN, seals the active cold block, and flushes unexpired hot aux
-// entries up to snapLSN into auxSpill so the on-disk cold + auxSpill files form
+// up to snapLSN, and seals the active cold block so the on-disk cold files form
 // a complete snapshot at snapLSN. When snapLSN == 0, returns immediately
 // without flushing runs whose FirstUnflushedLSN > 0. If maxBytesPerSec > 0,
 // flushing is paced via the engine's sys.Clock with lifecycleMu released across
@@ -1685,57 +1908,6 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 	if e.applyingBatch.Load() > 0 {
 		if err := e.waitApplyBatchDoneCtx(ctx); err != nil {
 			return err
-		}
-	}
-	// every release at or below snapLSN must reach the claim table and the aux
-	// spill store before the snapshot copies them.  until then the release
-	// keeps its pin in pendingClaimReleases, and the snapshot waits.
-	for {
-		if err := e.applyCommittedClaimReleases(); err != nil {
-			return err
-		}
-		var (
-			wait    chan struct{}
-			recheck bool
-		)
-		// a release stages its record and adds its pin under walCkptMu, so the
-		// scan does not run between those two steps.
-		e.walCkptMu.Lock()
-		e.pendingClaimReleaseMu.Lock()
-		commitTracking := e.commitTrackingEnabled.Load()
-		committed := e.committedLSN.Load()
-		for lsn := range e.pendingClaimReleases {
-			if lsn <= snapLSN {
-				if _, parked := e.claimReleasesAwaitingCommit[lsn]; parked && (!commitTracking || lsn <= committed) {
-					recheck = true
-					wait = nil
-					break
-				}
-				if e.hasPendingClaimReleaseOverrideLSNLocked(lsn) {
-					recheck = true
-					wait = nil
-					break
-				}
-				if wait == nil {
-					if e.claimReleaseWaitCh == nil {
-						e.claimReleaseWaitCh = make(chan struct{})
-					}
-					wait = e.claimReleaseWaitCh
-				}
-			}
-		}
-		e.pendingClaimReleaseMu.Unlock()
-		e.walCkptMu.Unlock()
-		if recheck {
-			continue
-		}
-		if wait == nil {
-			break
-		}
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return ctx.Err()
 		}
 	}
 
@@ -1780,20 +1952,20 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 		for i := range sprigs {
 			sp := &sprigs[i]
 			sp.mu.RLock()
-			limit := int(sp.bumpSlot)
-			if limit > len(sp.entries) {
-				limit = len(sp.entries)
-			}
-			for slot := 0; slot < limit; slot++ {
-				ent := &sp.entries[slot]
-				if ent.TierState != TierHot && ent.TierState != TierColdWithHotDelta {
+			for slot := range sp.hotSlots {
+				if int(slot) >= len(sp.entries) {
 					continue
 				}
-				flsn := sp.syncMeta[slot].FirstUnflushedLSN
+				ent := &sp.entries[slot]
+				tier := ent.TierState()
+				if tier != TierHot && tier != TierColdWithHotDelta {
+					continue
+				}
+				flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i))
 				if flsn > snapLSN {
 					continue
 				}
-				sz := int64(ent.StateSize)
+				sz := int64(e.slotStateSizeLocked(ent, uint32(i)))
 				if sz < cold.PageSize {
 					sz = cold.PageSize
 				}
@@ -1857,7 +2029,7 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if e.snapshotInstalling.Load() {
+		if e.persistencePaused() {
 			return ErrFenced
 		}
 		if e.applyingBatch.Load() > 0 {
@@ -1883,22 +2055,28 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 			for i := range sprigs {
 				sp := &sprigs[i]
 				sp.mu.RLock()
-				limit := int(sp.bumpSlot)
-				if limit > len(sp.entries) {
-					limit = len(sp.entries)
-				}
-				for slot := 0; slot < limit; slot++ {
+				for slot := range sp.hotSlots {
+					if int(slot) >= len(sp.entries) {
+						continue
+					}
 					ent := &sp.entries[slot]
-					flsn := sp.syncMeta[slot].FirstUnflushedLSN
+					tier := ent.TierState()
+					if tier != TierFlushing && tier != TierHot && tier != TierColdWithHotDelta {
+						continue
+					}
+					flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, uint32(i))
 					if flsn == 0 || flsn > snapLSN {
 						continue
 					}
-					switch ent.TierState {
+					switch tier {
 					case TierFlushing:
 						hasFlushing = true
 					case TierHot, TierColdWithHotDelta:
 						if trackCommit {
-							needLSN := max(sp.syncMeta[slot].LastMutLSN, sp.syncMeta[slot].InFlightLSN)
+							needLSN := max(
+								e.slotLastMutLSNLocked(sp, slot, ent, uint32(i)),
+								e.slotInFlightLSNLocked(sp, slot, ent, uint32(i)),
+							)
 							if needLSN > committed {
 								if needLSN > waitForCommitLSN {
 									waitForCommitLSN = needLSN
@@ -1907,12 +2085,25 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 							}
 						}
 						retryIDs = append(retryIDs, ulid.ULID(ent.RunID))
-					case TierTombstone:
+					}
+				}
+				if trackCommit {
+					for slot, tm := range sp.tombMeta {
+						if int(slot) >= len(sp.entries) {
+							continue
+						}
+						ent := &sp.entries[slot]
+						if ent.TierState() != TierTombstone {
+							continue
+						}
+						if tm.FirstUnflushedLSN == 0 || tm.FirstUnflushedLSN > snapLSN {
+							continue
+						}
 						// the run's committed hot state is not in cold.  a
 						// truncate of the Delete brings it back, so the
 						// snapshot waits until the Delete commits.
-						if delLSN := sp.syncMeta[slot].DeleteLSN; trackCommit && delLSN > committed && delLSN > waitForCommitLSN {
-							waitForCommitLSN = delLSN
+						if tm.DeleteLSN > committed && tm.DeleteLSN > waitForCommitLSN {
+							waitForCommitLSN = tm.DeleteLSN
 						}
 					}
 				}
@@ -1931,15 +2122,19 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 				// wait for their in-flight LSNs to commit before retrying.
 				committedNow := e.committedLSN.Load()
 				for _, rid := range retryIDs {
+					hint := uint32(e.index.SprigFor(rid))
 					sp, bi, ok := e.index.tryRLockSprig(rid)
 					if !ok {
 						return ErrEngineClosed
 					}
 					slot, ent, found := sp.findLocked(bi, rid)
-					if found && (ent.TierState == TierHot || ent.TierState == TierColdWithHotDelta) {
-						flsn := sp.syncMeta[slot].FirstUnflushedLSN
+					if found && (ent.TierState() == TierHot || ent.TierState() == TierColdWithHotDelta) {
+						flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint)
 						if flsn > 0 && flsn <= snapLSN {
-							needLSN := max(sp.syncMeta[slot].LastMutLSN, sp.syncMeta[slot].InFlightLSN)
+							needLSN := max(
+								e.slotLastMutLSNLocked(sp, slot, ent, hint),
+								e.slotInFlightLSNLocked(sp, slot, ent, hint),
+							)
 							if needLSN > committedNow && needLSN > waitForCommitLSN {
 								waitForCommitLSN = needLSN
 							}
@@ -2003,15 +2198,14 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 				}
 				sp := &sprigs[i]
 				sp.mu.RLock()
-				limit := int(sp.bumpSlot)
-				if limit > len(sp.entries) {
-					limit = len(sp.entries)
-				}
-				for slot := 0; slot < limit; slot++ {
+				for slot, tm := range sp.tombMeta {
+					if int(slot) >= len(sp.entries) {
+						continue
+					}
 					ent := &sp.entries[slot]
-					if ent.TierState == TierTombstone &&
-						sp.syncMeta[slot].coldTombState() == coldTombPending &&
-						sp.syncMeta[slot].DeleteLSN <= snapLSN {
+					if ent.TierState() == TierTombstone &&
+						ent.ColdTombState() == coldTombPending &&
+						tm.DeleteLSN <= snapLSN {
 						hasPendingColdDel = true
 						break
 					}
@@ -2082,156 +2276,32 @@ func (e *Engine) FlushDirtyForSnapshot(ctx context.Context, snapLSN uint64, maxB
 	if err := e.cold.SealActiveBlockUpTo(snapLSN); err != nil {
 		return err
 	}
-
-	// Flush hot unexpired aux entries into auxSpill so raw snapshot transfer includes them.
-	if e.auxSpill != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := e.flushSnapshotAuxLocked(snapLSN); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// mirrorSnapshotClaimsLocked mirrors hot unexpired finalization claims into
-// e.auxSpill for raw snapshot transfer while leaving live claims hot in
-// e.claims. Each mirrored live slot is marked everSpilled=true so a subsequent
-// hot Release emits an IsReleased:true override to e.auxSpill, and any claim
-// released or replaced while SpillClaims is in flight receives an immediate
-// IsReleased:true override before returning. Caller must hold e.auxSpillMu.Lock().
-func (e *Engine) mirrorSnapshotClaimsLocked(claims []spilledClaimEntry) error {
-	live := make([]spilledClaimEntry, 0, len(claims))
-	for _, cl := range claims {
-		st := e.claims.stripeFor(cl.Key)
-		st.mu.Lock()
-		if !e.claims.closed.Load() && len(st.slots) > 0 {
-			if slot := st.findSlotLocked(cl.Key); slot != NilSlot {
-				cur := &st.slots[slot]
-				if cur.occupied && !cur.released && cur.keyDigest == cl.Key && cur.token == cl.Token {
-					cur.spilling = true
-					live = append(live, spilledClaimEntry{
-						Key:         cl.Key,
-						Token:       cl.Token,
-						ExpiresAtMS: cur.expiresAtMS,
-						IsReleased:  false,
-					})
-				}
-			}
-		}
-		st.mu.Unlock()
-	}
-	if len(live) == 0 {
-		return nil
-	}
-
-	if err := e.auxSpill.SpillClaims(live); err != nil {
-		e.rollbackSpillingClaims(live)
-		return err
-	}
-
-	var releasedOverrides []spilledClaimEntry
-	for _, cand := range live {
-		cst := e.claims.stripeFor(cand.Key)
-		cst.mu.Lock()
-		needOverride := true
-		if !e.claims.closed.Load() && len(cst.slots) > 0 {
-			if slot := cst.findSlotLocked(cand.Key); slot != NilSlot {
-				cur := &cst.slots[slot]
-				if cur.occupied && cur.keyDigest == cand.Key {
-					if cur.token == cand.Token && !cur.released {
-						cur.spilling = false
-						cur.everSpilled = true
-						needOverride = false
-					} else if cur.token == cand.Token {
-						cur.spilling = false
-						cur.overridePending++
-					}
-				}
-			}
-		}
-		cst.mu.Unlock()
-		if needOverride {
-			releasedOverrides = append(releasedOverrides, spilledClaimEntry{
-				Key:         cand.Key,
-				Token:       cand.Token,
-				ExpiresAtMS: cand.ExpiresAtMS,
-				IsReleased:  true,
-			})
-		}
-	}
-
-	if len(releasedOverrides) > 0 {
-		maxRelLSN := e.maxSpillingClaimReleaseLSN(releasedOverrides)
-		var err error
-		if e.commitTrackingEnabled.Load() && maxRelLSN > 0 {
-			err = e.persistCommittedBeforeAuxWrite(maxRelLSN, e.committedLSN.Load())
-		}
-		if err == nil {
-			err = e.auxSpill.SpillClaims(releasedOverrides)
-		}
-		if err != nil {
-			e.retainFailedClaimReleaseOverrides(releasedOverrides)
-		} else {
-			if maxRelLSN > 0 {
-				advanceAtomicMax(&e.auxSpillMaxLSN, maxRelLSN)
-			}
-			e.clearSpillingClaimReleases(releasedOverrides)
-		}
-		for _, ov := range releasedOverrides {
-			cst := e.claims.stripeFor(ov.Key)
-			cst.mu.Lock()
-			if !e.claims.closed.Load() && len(cst.slots) > 0 {
-				if slot := cst.findSlotLocked(ov.Key); slot != NilSlot {
-					cur := &cst.slots[slot]
-					if cur.occupied && cur.keyDigest == ov.Key {
-						if cur.overridePending > 0 {
-							cur.overridePending--
-						}
-						if err != nil {
-							if cur.token == ov.Token {
-								cur.everSpilled = true
-							} else if cur.released && !cur.spilling && cur.overridePending == 0 && !cur.everSpilled {
-								cst.freeSlotLocked(slot)
-							}
-						} else if cur.released && !cur.spilling && cur.overridePending == 0 && (cur.token == ov.Token || !cur.everSpilled) {
-							cst.freeSlotLocked(slot)
-						}
-					}
-				}
-			}
-			cst.mu.Unlock()
-		}
-		if err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
 // PinCatchupSnapshot seals the active cold block and pins all live cold block
-// files and aux spill segments so they can be streamed cleanly without races
-// against defragmentation, jumbo recycling, or aux expiry pruning.
+// files so they can be streamed cleanly without races against defragmentation
+// or jumbo recycling.
 func (e *Engine) PinCatchupSnapshot() (*CatchupSnapshot, error) {
 	return e.PinCatchupSnapshotUpTo(0)
 }
 
 // PinCatchupSnapshotUpTo flushes eligible pending cold tombstones up to snapLSN
 // (or unfenced when snapLSN == 0), seals the active cold block, and pins all
-// live cold block files and aux spill segments for raw catchup transfer.
+// live cold block files for raw catchup transfer.
 func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error) {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
+	if snapLSN > 0 && e.commitTrackingEnabled.Load() && e.committedLSN.Load() < snapLSN {
+		return nil, ErrFenced
+	}
 
 	var (
 		blocks    []cold.BlockFileInfo
 		unpinCold func()
-		auxSegs   []AuxSegmentFileInfo
-		unpinAux  func()
 		err       error
 	)
 	if e.cold != nil {
@@ -2240,25 +2310,12 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 			return nil, err
 		}
 	}
-	if e.auxSpill != nil {
-		auxSegs, unpinAux, err = e.auxSpill.PinSegments()
-		if err != nil {
-			if unpinCold != nil {
-				unpinCold()
-			}
-			return nil, err
-		}
-	}
 
 	return &CatchupSnapshot{
-		ColdBlocks:  blocks,
-		AuxSegments: auxSegs,
+		ColdBlocks: blocks,
 		unpinFn: func() {
 			if unpinCold != nil {
 				unpinCold()
-			}
-			if unpinAux != nil {
-				unpinAux()
 			}
 		},
 	}, nil
@@ -2278,27 +2335,10 @@ func (e *Engine) ReadColdBlockChunk(filename string, off int64, buf []byte) (int
 	return e.cold.ReadBlockChunk(filename, off, buf)
 }
 
-// ReadAuxSegmentChunk reads a raw chunk from an aux spill segment via the
-// engine's aux spill store (using its injected sys.FileStore).
-func (e *Engine) ReadAuxSegmentChunk(filename string, off int64, buf []byte) (int, error) {
-	e.lifecycleMu.RLock(0)
-	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
-		return 0, ErrEngineClosed
-	}
-	if e.auxSpill == nil {
-		return 0, ErrAuxSpillNotConfigured
-	}
-	return e.auxSpill.ReadSegmentChunk(filename, off, buf)
-}
-
 const installInProgressMarker = "install.inprogress"
 
 func (e *Engine) installMarkerFS() sys.FileStore {
-	if e.coldFS != nil {
-		return e.coldFS
-	}
-	return e.auxSpillFS
+	return e.coldFS
 }
 
 func (e *Engine) writeInstallMarker() error { return WriteInstallMarker(e.installMarkerFS()) }
@@ -2359,12 +2399,14 @@ func (e *Engine) refuseRollbackLocked(maxLSN uint64, err error) error {
 	if e.shardDurableLSN() > maxLSN {
 		return err
 	}
-	e.needsCatchup.Store(true)
 	slog.Error("statestore: local data ahead of the WAL is deleted at the next restart or catchup", "cause", "truncate", "fork", true,
-		"shard_id", e.shardID, "snapshot_lsn", max(e.coldMaxFlushedLSN.Load(), e.auxSpillMaxLSN.Load()), "wal_durable_lsn", e.shardDurableLSN())
+		"shard_id", e.shardID, "snapshot_lsn", e.coldMaxFlushedLSN.Load(), "wal_durable_lsn", e.shardDurableLSN())
 	if mErr := e.writeInstallMarker(); mErr != nil {
+		e.needsCatchup.Store(true)
 		return errors.Join(err, mErr)
 	}
+	e.needsCatchup.Store(true)
+	e.releaseSharedWALForCatchup()
 	return err
 }
 
@@ -2388,10 +2430,12 @@ func RemoveInstallMarker(fs sys.FileStore) error {
 // drains any in-flight maintenance passes, writes a durable crash marker
 // ("install.inprogress"), and deletes all local cold block files and aux spill
 // segment files so incoming raw catchup snapshot files can be written cleanly.
-// Background maintenance remains paused until ResetFromColdSnapshot succeeds
-// or AbortSnapshotInstall is called.
+// Background maintenance and WAL reclamation remain paused until
+// ResetFromColdSnapshot succeeds.
 func (e *Engine) WipeColdAndAuxForInstall() error {
 	e.snapshotInstalling.Store(true)
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
 	e.lifecycleMu.LockAll()
 	defer e.lifecycleMu.UnlockAll()
 	if e.closed.Load() {
@@ -2410,19 +2454,35 @@ func (e *Engine) WipeColdAndAuxForInstall() error {
 		}
 	}
 	e.coldMaxFlushedLSN.Store(0)
-	if e.auxSpill != nil {
-		if err := e.auxSpill.Wipe(); err != nil {
-			e.snapshotInstalling.Store(false)
-			return err
-		}
-	}
-	e.auxSpillMaxLSN.Store(0)
+	e.releaseSharedWALForCatchup()
 	return nil
 }
 
-// AbortSnapshotInstall resumes background maintenance and cold/aux flushes
-// after a failed or aborted catchup snapshot installation.
+// AbortSnapshotInstall cleans up a failed or aborted catchup snapshot
+// installation by re-wiping any partially transferred cold files while
+// preserving the install.inprogress marker and NeedsCatchup latch so
+// maintenance, flushes, and WAL reclamation stay paused until
+// ResetFromColdSnapshot succeeds.
 func (e *Engine) AbortSnapshotInstall() {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	e.lifecycleMu.LockAll()
+	defer e.lifecycleMu.UnlockAll()
+	if e.closed.Load() {
+		e.snapshotInstalling.Store(false)
+		return
+	}
+	if e.snapshotInstalling.Load() || e.needsCatchup.Load() {
+		e.needsCatchup.Store(true)
+		if e.cold != nil {
+			if err := e.cold.Wipe(); err != nil {
+				slog.Error("statestore: failed to wipe cold store during aborted snapshot install",
+					"shard_id", e.shardID, "err", err)
+			}
+		}
+		e.coldMaxFlushedLSN.Store(0)
+		e.releaseSharedWALForCatchup()
+	}
 	e.snapshotInstalling.Store(false)
 }
 
@@ -2440,8 +2500,8 @@ func (e *Engine) WriteColdBlockChunk(filename string, off int64, data []byte) er
 	return e.cold.WriteBlockFile(filename, off, data)
 }
 
-// FinalizeColdBlock durably Fdatasyncs a transferred cold block file and syncs
-// the cold directory.
+// FinalizeColdBlock durably Fdatasyncs a transferred cold block file; the cold
+// directory is synced once when ResetFromColdSnapshot reloads the snapshot.
 func (e *Engine) FinalizeColdBlock(filename string) error {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
@@ -2454,38 +2514,9 @@ func (e *Engine) FinalizeColdBlock(filename string) error {
 	return e.cold.FinalizeBlockFile(filename)
 }
 
-// WriteAuxSegmentChunk writes a raw chunk of an aux spill segment during
-// snapshot installation.
-func (e *Engine) WriteAuxSegmentChunk(filename string, off int64, data []byte) error {
-	e.lifecycleMu.RLock(0)
-	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
-		return ErrEngineClosed
-	}
-	if e.auxSpill == nil {
-		return ErrAuxSpillNotConfigured
-	}
-	return e.auxSpill.WriteSegmentFile(filename, off, data)
-}
-
-// FinalizeAuxSegment durably Fdatasyncs a transferred aux spill segment and
-// syncs its directory.
-func (e *Engine) FinalizeAuxSegment(filename string) error {
-	e.lifecycleMu.RLock(0)
-	defer e.lifecycleMu.RUnlock(0)
-	if e.closed.Load() {
-		return ErrEngineClosed
-	}
-	if e.auxSpill == nil {
-		return ErrAuxSpillNotConfigured
-	}
-	return e.auxSpill.FinalizeSegmentFile(filename)
-}
-
-// resetInMemoryStateAllLocked replaces the off-heap slab allocator, RunIndex,
-// idemStore, and claimStore with clean instances using the engine's original
-// sizing configuration and resets transient maps. Caller MUST hold
-// e.lifecycleMu.LockAll().
+// resetInMemoryStateAllLocked replaces the off-heap slab allocator and resets
+// the RunIndex in-place to its initial capacity floor while resetting transient
+// maps. Caller MUST hold e.lifecycleMu.LockAll().
 func (e *Engine) resetInMemoryStateAllLocked() error {
 	alloc, err := NewSlabAllocatorWithConfig(SlabConfig{
 		ArenaBytes:       e.initCfg.arenaBytes,
@@ -2495,74 +2526,38 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	if err != nil {
 		return err
 	}
-	idx, err := NewRunIndex(e.initCfg.maxRuns, e.initCfg.numSprigs, e.initCfg.tombstoneTTLSec)
-	if err != nil {
-		_ = alloc.Close()
-		return err
-	}
-	idemCap := e.initCfg.maxIdemEntries
-	if idemCap == 0 {
-		idemCap = defaultAuxCapForMaxRuns(e.initCfg.maxRuns)
-	}
-	idem, err := newIdemStoreWithCap(idemCap, e.keyTTL)
-	if err != nil {
-		_ = idx.Close()
-		_ = alloc.Close()
-		return err
-	}
-	claimCap := e.initCfg.maxClaimEntries
-	if claimCap == 0 {
-		claimCap = defaultAuxCapForMaxRuns(e.initCfg.maxRuns)
-	}
-	claims, err := newClaimStoreWithCap(claimCap, e.claimTTL)
-	if err != nil {
-		_ = idem.Close()
-		_ = idx.Close()
-		_ = alloc.Close()
-		return err
+	if e.index != nil {
+		if err := e.index.Reset(); err != nil {
+			_ = alloc.Close()
+			return err
+		}
+	} else {
+		idx, err := newRunIndexForConfig(e.initCfg)
+		if err != nil {
+			_ = alloc.Close()
+			return err
+		}
+		if e.cold != nil || e.wal != nil {
+			idx.CanReclaimTombstone = e.canReclaimTombstone
+		} else {
+			idx.CanReclaimTombstone = e.userCanReclaimTomb
+		}
+		e.index = idx
 	}
 	if e.initCfg.preFault {
-		idx.PreFault()
-		idem.PreFault()
-		claims.PreFault()
-	}
-	if e.claims != nil {
-		claims.advanceNextToken(e.claims.nextToken.Load())
-	}
-	if e.cold != nil || e.wal != nil {
-		idx.CanReclaimTombstone = e.canReclaimTombstone
-	} else {
-		idx.CanReclaimTombstone = e.userCanReclaimTomb
+		e.index.PreFault()
 	}
 
 	oldAlloc := e.alloc
-	oldIdx := e.index
-	oldIdem := e.idem
-	oldClaims := e.claims
-
 	e.alloc = alloc
-	e.index = idx
-	e.idem = idem
-	e.claims = claims
 
 	e.tombMu.Lock()
 	e.unpersistedColdDeletes = make(map[ulid.ULID][]unpersistedColdDelete)
 	e.coldDeletesAwaitingCommit = nil
 	e.tombMu.Unlock()
 
-	e.pendingClaimReleaseMu.Lock()
-	e.pendingClaimReleases = make(map[uint64]int)
-	e.claimReleasesAwaitingCommit = nil
-	e.pendingClaimReleaseOverrides = nil
-	e.spillingReleaseLSNs = nil
-	if e.claimReleaseWaitCh != nil {
-		close(e.claimReleaseWaitCh)
-		e.claimReleaseWaitCh = nil
-	}
-	e.pendingClaimReleaseMu.Unlock()
-
 	e.recentDelMu.Lock()
-	e.recentDeletes = nil
+	e.recentDeletes.reset()
 	e.recentDelMu.Unlock()
 
 	e.catchupColdFlushedLSN = nil
@@ -2571,24 +2566,15 @@ func (e *Engine) resetInMemoryStateAllLocked() error {
 	e.pendingReplicated = nil
 	e.pendingMinLSN.Store(0)
 
-	if oldIdx != nil {
-		_ = oldIdx.Close()
-	}
 	if oldAlloc != nil {
 		_ = oldAlloc.Close()
-	}
-	if oldIdem != nil {
-		_ = oldIdem.Close()
-	}
-	if oldClaims != nil {
-		_ = oldClaims.Close()
 	}
 	return nil
 }
 
-// ResetFromColdSnapshot resets all in-memory hot state, reloads cold blocks and
-// aux spill segments from disk, appends a durable RecShardReset(shardID, term,
-// snapLSN, prefixHash) to the WAL, removes the install-in-progress marker, and
+// ResetFromColdSnapshot resets all in-memory hot state, reloads cold blocks
+// from disk, appends a durable RecShardReset(shardID, term, snapLSN,
+// prefixHash) to the WAL, removes the install-in-progress marker, and
 // repopulates RunIndex from the newly installed cold snapshot.
 func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	e.broadcastCommitWaiters()
@@ -2601,37 +2587,26 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 	}
 
 	e.recentDelMu.Lock()
-	prevRecentDeletes := e.recentDeletes
+	prevRecentDeletes := e.recentDeletes.snapshot()
 	e.recentDelMu.Unlock()
 
 	if err := e.resetInMemoryStateAllLocked(); err != nil {
 		return fmt.Errorf("engine: reset in-memory state: %w", err)
 	}
 	e.coldMaxFlushedLSN.Store(0)
-	e.auxSpillMaxLSN.Store(0)
 
-	if e.auxSpill != nil {
-		if err := e.auxSpill.Reload(); err != nil {
-			return fmt.Errorf("engine: reload aux spill: %w", err)
-		}
-		e.claims.advanceNextToken(e.auxSpill.MaxClaimToken())
-	}
-	e.seedClaimNextToken()
-
-	var (
-		coldFlushedLSN map[ulid.ULID]uint64
-		coldIdems      []coldRecoveredIdem
-	)
+	var coldFlushedLSN map[ulid.ULID]uint64
 	if e.cold != nil {
 		var err error
-		coldFlushedLSN, _, coldIdems, err = e.recoverFromCold()
+		// ResetFromColdSnapshot does not replay local WAL; it only passes
+		// coldFlushedLSN to retainCatchupColdDedup(snapLSN, ...), which keeps
+		// entries with flushedLSN > snapLSN. Filter directly against snapLSN
+		// so a stale pre-reset local WAL durable LSN cannot drop catchup dedup
+		// entries and historical runs <= snapLSN do not populate the map.
+		coldFlushedLSN, _, err = e.recoverFromColdFiltered(true, snapLSN, 0)
 		if err != nil {
 			return fmt.Errorf("engine: reload cold snapshot: %w", err)
 		}
-	}
-
-	if err := e.restoreColdRecoveredIdems(coldIdems, nil); err != nil {
-		return err
 	}
 
 	// Preserve recent delete entries for runs that are not live in the newly
@@ -2648,7 +2623,9 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 		}
 		if len(kept) > 0 {
 			e.recentDelMu.Lock()
-			e.recentDeletes = kept
+			for _, item := range kept {
+				e.recentDeletes.push(item)
+			}
 			e.recentDelMu.Unlock()
 		}
 	}
@@ -2664,9 +2641,12 @@ func (e *Engine) ResetFromColdSnapshot(term, snapLSN, prefixHash uint64) error {
 		resetCkpt = snapLSN + 1
 	}
 	if e.walCoord != nil {
-		// Lower the coordinator checkpoint before AppendShardReset so a
-		// concurrent NodeWALCoordinator.Reclaim cannot overwrite wal.ckpt
-		// back up to a stale pre-reset LSN.
+		// Re-register first if needsCatchup had released this shard's shared
+		// WAL floor via ForgetShard, then lower the coordinator checkpoint
+		// before AppendShardReset so a concurrent NodeWALCoordinator.Reclaim
+		// protects all post-snapshot records and cannot overwrite wal.ckpt back
+		// up to a stale pre-reset LSN.
+		e.reregisterSharedWALAfterCatchup()
 		e.walCoord.ResetShardCheckpoint(e.shardID, resetCkpt)
 	}
 	if e.wal != nil {
@@ -2723,16 +2703,13 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		return ErrEngineClosed
 	}
 
-	// Reject bounded rollback before wiping in-memory state whenever cold or
-	// auxSpill has already persisted records past maxLSN.
+	// Reject bounded rollback before wiping in-memory state whenever cold has
+	// already persisted records past maxLSN.
 	if bounded {
 		if flsn := e.coldMaxFlushedLSN.Load(); flsn > maxLSN {
 			return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: cold flushed lsn %d exceeds rollback lsn %d", ErrNeedCatchup, flsn, maxLSN))
 		}
-		if auxLSN := e.auxSpillMaxLSN.Load(); auxLSN > maxLSN {
-			return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: aux spill lsn %d exceeds rollback lsn %d", ErrNeedCatchup, auxLSN, maxLSN))
-		}
-		if e.wal != nil {
+		if e.wal != nil && e.commitTrackingEnabled.Load() {
 			if cp := e.wal.PersistedCommittedLSN(e.shardID); cp > maxLSN {
 				return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: persisted commit lsn %d exceeds rollback lsn %d", ErrNeedCatchup, cp, maxLSN))
 			}
@@ -2742,6 +2719,14 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 	rebuilt := false
 	defer func() {
 		if !rebuilt {
+			if e.installMarkerFS() != nil {
+				if has, hErr := e.hasInstallMarker(); hErr != nil || !has {
+					if mErr := e.writeInstallMarker(); mErr != nil {
+						slog.Error("statestore: failed to write install marker after rebuildFromWAL failure",
+							"shard_id", e.shardID, "err", mErr)
+					}
+				}
+			}
 			e.needsCatchup.Store(true)
 		}
 	}()
@@ -2750,31 +2735,21 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		return fmt.Errorf("engine: reset in-memory state: %w", err)
 	}
 
-	if e.auxSpill != nil {
-		if err := e.auxSpill.Reload(); err != nil {
-			return fmt.Errorf("engine: reload aux spill: %w", err)
+	if e.wal != nil {
+		if err := e.wal.Flush(); err != nil {
+			return fmt.Errorf("engine: flush wal before rebuild: %w", err)
 		}
-		e.claims.advanceNextToken(e.auxSpill.MaxClaimToken())
 	}
 
-	var (
-		coldFlushedLSN map[ulid.ULID]uint64
-		coldIdems      []coldRecoveredIdem
-	)
+	var coldFlushedLSN map[ulid.ULID]uint64
 	if e.cold != nil {
 		var err error
-		coldFlushedLSN, _, coldIdems, err = e.recoverFromCold()
+		coldFlushedLSN, _, err = e.recoverFromCold()
 		if err != nil {
 			return fmt.Errorf("engine: cold recovery during rebuild: %w", err)
 		}
 		if bounded {
-			var coldRecoveredMaxLSN uint64
-			for _, flsn := range coldFlushedLSN {
-				if flsn > coldRecoveredMaxLSN {
-					coldRecoveredMaxLSN = flsn
-				}
-			}
-			if coldRecoveredMaxLSN > maxLSN {
+			if coldRecoveredMaxLSN := e.coldMaxFlushedLSN.Load(); coldRecoveredMaxLSN > maxLSN {
 				return e.refuseRollbackLocked(maxLSN, fmt.Errorf("%w: recovered cold lsn %d exceeds rollback lsn %d", ErrNeedCatchup, coldRecoveredMaxLSN, maxLSN))
 			}
 		}
@@ -2783,15 +2758,10 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 	e.replayActive.Add(1)
 	defer e.replayActive.Add(-1)
 
-	deletedInWAL := make(map[ulid.ULID]struct{})
 	var lastReplayedLSN uint64
 	if e.wal != nil {
-		if err := e.wal.Flush(); err != nil {
-			return fmt.Errorf("engine: flush wal before rebuild: %w", err)
-		}
 		if !bounded || maxLSN > 0 {
 			ctx := context.Background()
-			releasedClaims := make(map[claimReleaseKey]struct{})
 			fromLSN := e.wal.Checkpoint(e.shardID)
 			replayCap := uint64(0)
 			if bounded {
@@ -2804,7 +2774,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 				if rec.LSN > lastReplayedLSN {
 					lastReplayedLSN = rec.LSN
 				}
-				return e.applyWALRecord(ctx, rec, coldFlushedLSN, releasedClaims, deletedInWAL, true, true)
+				return e.applyWALRecord(ctx, rec, coldFlushedLSN, true, true)
 			})
 			e.inWALRecovery.Store(false)
 			if err != nil {
@@ -2812,11 +2782,6 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 			}
 		}
 	}
-
-	if err := e.restoreColdRecoveredIdems(coldIdems, deletedInWAL); err != nil {
-		return err
-	}
-	e.seedClaimNextToken()
 
 	var endLSN uint64
 	if bounded {
@@ -2833,7 +2798,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 		}
 		if commitLSN > 0 {
 			e.committedLSN.Store(commitLSN)
-			if e.wal != nil {
+			if e.wal != nil && e.commitTrackingEnabled.Load() {
 				e.wal.RecordCommittedLSN(e.shardID, commitLSN)
 			}
 		} else {
@@ -2855,6 +2820,7 @@ func (e *Engine) rebuildFromWAL(maxLSN uint64, bounded bool) error {
 				ckpt = cpLSN
 			}
 		}
+		e.reregisterSharedWALAfterCatchup()
 		e.walCoord.ResetShardCheckpoint(e.shardID, ckpt)
 	}
 	rebuilt = true
@@ -2870,7 +2836,7 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return 0, nil
 	}
 	lcLocked := false
@@ -2893,7 +2859,7 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 	if err := lockLC(); err != nil {
 		return 0, err
 	}
-	if e.snapshotInstalling.Load() {
+	if e.persistencePaused() {
 		return 0, nil
 	}
 	if e.wal != nil {
@@ -2915,16 +2881,16 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 		for i := range sprigs {
 			sp := &sprigs[i]
 			sp.mu.RLock()
-			limit := int(sp.bumpSlot)
-			if limit > len(sp.entries) {
-				limit = len(sp.entries)
-			}
-			for slot := 0; slot < limit; slot++ {
-				ent := &sp.entries[slot]
-				if ent.TierState != TierHot && ent.TierState != TierColdWithHotDelta {
+			for slot := range sp.hotSlots {
+				if int(slot) >= len(sp.entries) {
 					continue
 				}
-				sz := int64(ent.StateSize)
+				ent := &sp.entries[slot]
+				tier := ent.TierState()
+				if tier != TierHot && tier != TierColdWithHotDelta {
+					continue
+				}
+				sz := int64(e.slotStateSizeLocked(ent, uint32(i)))
 				if sz < cold.PageSize {
 					sz = cold.PageSize
 				}
@@ -2966,6 +2932,9 @@ func (e *Engine) DrainBufferedHotRuns(ctx context.Context, limiter *wal.DrainLim
 			if err := lockLC(); err != nil {
 				return flushedTotal, err
 			}
+			if e.persistencePaused() {
+				return flushedTotal, nil
+			}
 		}
 	}
 	return flushedTotal, nil
@@ -3006,8 +2975,8 @@ func (e *Engine) LoadSections(ctx context.Context, id ulid.ULID, mask statestore
 		}
 
 		runLSN := e.CommittedLSN()
-		tier := ent.TierState
-		coldLoc := cold.ColdLoc(ent.ColdLoc)
+		tier := ent.TierState()
+		coldLoc := e.slotColdLocLocked(ent, hint)
 
 		// Pure hot record (or first-time flushing record with no cold base yet).
 		if tier == TierHot || (tier == TierFlushing && coldLoc.IsZero()) {
@@ -3638,48 +3607,37 @@ func (e *Engine) retainCatchupColdDedup(
 // walRecordRunID extracts the target RunID directly from a WAL record payload
 // without full decoding. Returns ok=false for non-run records (such as term
 // barriers, checkpoints, or finalization claims).
-func walRecordRunID(rec wal.Record) (ulid.ULID, bool) {
-	var off int
-	switch rec.Type {
-	case wal.RecCreateRun,
-		wal.RecSaveStep,
-		wal.RecSavePending,
-		wal.RecUpdateMeta,
-		wal.RecIncrementMetaSize,
-		wal.RecDeleteRun,
-		wal.RecMigrateRun:
-		off = 1 + 8
-	case wal.RecDeferOp, wal.RecInboxOp:
-		off = 1 + 1 + 8
-	default:
-		return ulid.ULID{}, false
-	}
-	if len(rec.Payload) < off+16 || rec.Payload[0] != walPayloadVersion {
-		return ulid.ULID{}, false
-	}
-	var rid ulid.ULID
-	copy(rid[:], rec.Payload[off:off+16])
-	return rid, true
-}
-
-func (e *Engine) beginApplyingBatch(recs []wal.Record) {
+func (e *Engine) beginApplyingDecodedBatch(pendingEligible []decodedWALRecord, newRecs []decodedWALRecord, leaderCommittedLSN uint64) {
 	e.applyingRunsMu.Lock()
 	if e.applyingRuns == nil {
-		e.applyingRuns = make(map[ulid.ULID]struct{}, len(recs))
+		e.applyingRuns = make(map[ulid.ULID]struct{}, len(pendingEligible)+len(newRecs))
 	} else {
 		clear(e.applyingRuns)
 	}
 	e.applyingAllRuns = false
-	for _, rec := range recs {
-		if rec.ShardID != e.shardID {
-			continue
-		}
-		if rec.Type == wal.RecShardReset {
+	for i := range pendingEligible {
+		d := &pendingEligible[i]
+		if d.rec.Type == wal.RecShardReset {
 			e.applyingAllRuns = true
 			break
 		}
-		if rid, ok := walRecordRunID(rec); ok {
-			e.applyingRuns[rid] = struct{}{}
+		if d.hasRun {
+			e.applyingRuns[d.runID] = struct{}{}
+		}
+	}
+	if !e.applyingAllRuns {
+		for i := range newRecs {
+			d := &newRecs[i]
+			if d.rec.Type != wal.RecShardReset && d.rec.LSN > leaderCommittedLSN {
+				continue
+			}
+			if d.rec.Type == wal.RecShardReset {
+				e.applyingAllRuns = true
+				break
+			}
+			if d.hasRun {
+				e.applyingRuns[d.runID] = struct{}{}
+			}
 		}
 	}
 	e.applyingRunsMu.Unlock()
@@ -3841,19 +3799,132 @@ func (e *Engine) waitColdDeleteEpochCtx(ctx context.Context, epoch uint64) error
 	return nil
 }
 
-// seedClaimNextToken floors the finalization claim fencing token generator at
-// the engine clock's current Unix nanosecond timestamp so tokens never repeat
-// across restarts even after full WAL reclamation and claim expiry pruning.
-func (e *Engine) seedClaimNextToken() {
-	if e.claims == nil || e.clock == nil {
-		return
-	}
-	if ns := e.clock.Now().UnixNano(); ns > 0 {
-		e.claims.advanceNextToken(uint64(ns))
-	}
+const (
+	telemetryWindowSize       = 64
+	telemetryStripes          = 64
+	telemetryStripeMask       = telemetryStripes - 1
+	telemetrySamplesPerStripe = 4
+	telemetryUSBits           = 32
+	telemetryUSMask           = (uint64(1) << telemetryUSBits) - 1
+)
+
+// telemetryStripe packs a stripe's in-flight mutation count and its 4 most
+// recent apply latency samples onto a single 64-byte cache line so parallel
+// primary mutations on distinct runs touch disjoint cache lines.
+type telemetryStripe struct {
+	inFlight atomic.Int64
+	count    atomic.Uint64
+	samples  [telemetrySamplesPerStripe]atomic.Uint64
+	_        [16]byte
 }
 
-const telemetryWindowSize = 64
+// Compile-time assertion: telemetryStripe MUST be exactly 64 bytes (1 cache line).
+var _ [64]byte = [unsafe.Sizeof(telemetryStripe{})]byte{}
+
+func telemetryStripeFor(id ulid.ULID) uint32 {
+	// ULID bytes 6..15 are random entropy; mix the last two bytes for uniform
+	// distribution across all 64 stripes without reading Engine.index.
+	return (uint32(id[15]) ^ uint32(id[14])) & telemetryStripeMask
+}
+
+func (e *Engine) enterMutation(stripe uint32) {
+	e.telemetry[stripe&telemetryStripeMask].inFlight.Add(1)
+}
+
+func (e *Engine) leaveMutation(stripe uint32, startMono time.Duration) {
+	st := &e.telemetry[stripe&telemetryStripeMask]
+	st.inFlight.Add(-1)
+	now := e.clock.MonoNow()
+	d := now - startMono
+	if d < 0 {
+		d = 0
+	}
+	us := uint64(d / time.Microsecond)
+	if us > telemetryUSMask {
+		us = telemetryUSMask
+	}
+	tsMS := uint64(max(now/time.Millisecond, 0))
+	packed := (tsMS << telemetryUSBits) | us
+	idx := st.count.Add(1) - 1
+	st.samples[idx&(telemetrySamplesPerStripe-1)].Store(packed)
+}
+
+func (e *Engine) inFlightMutationCount() int64 {
+	var total int64
+	for i := range e.telemetry {
+		total += e.telemetry[i].inFlight.Load()
+	}
+	if total < 0 {
+		return 0
+	}
+	return total
+}
+
+func (e *Engine) applyLatencyP99US() uint64 {
+	type latSample struct {
+		tsMS uint32
+		us   uint64
+	}
+	var all [telemetryStripes * telemetrySamplesPerStripe]latSample
+	total := 0
+	for i := range e.telemetry {
+		st := &e.telemetry[i]
+		n := st.count.Load()
+		if n == 0 {
+			continue
+		}
+		if n > telemetrySamplesPerStripe {
+			n = telemetrySamplesPerStripe
+		}
+		for j := uint64(0); j < n; j++ {
+			packed := st.samples[j].Load()
+			all[total] = latSample{
+				tsMS: uint32(packed >> telemetryUSBits),
+				us:   packed & telemetryUSMask,
+			}
+			total++
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	// If more than telemetryWindowSize samples exist across stripes, keep the
+	// newest telemetryWindowSize samples by monotonic millisecond timestamp so
+	// stale slow samples on idle stripes cannot pin P99 indefinitely.
+	if total > telemetryWindowSize {
+		for i := 1; i < total; i++ {
+			v := all[i]
+			j := i - 1
+			for j >= 0 && int32(v.tsMS-all[j].tsMS) > 0 {
+				all[j+1] = all[j]
+				j--
+			}
+			all[j+1] = v
+		}
+		total = telemetryWindowSize
+	}
+	var buf [telemetryWindowSize]uint64
+	for i := 0; i < total; i++ {
+		buf[i] = all[i].us
+	}
+	for i := 1; i < total; i++ {
+		v := buf[i]
+		j := i - 1
+		for j >= 0 && buf[j] > v {
+			buf[j+1] = buf[j]
+			j--
+		}
+		buf[j+1] = v
+	}
+	p99Idx := (total*99+99)/100 - 1
+	if p99Idx < 0 {
+		p99Idx = 0
+	}
+	if p99Idx >= total {
+		p99Idx = total - 1
+	}
+	return buf[p99Idx]
+}
 
 // latencyRing is a fixed-size, lock-free sliding window for computing P99
 // latency in microseconds with zero heap allocations.
@@ -3911,12 +3982,9 @@ type EngineTelemetry struct {
 // Telemetry returns a point-in-time snapshot of local mutation apply P99
 // latency, cold disk read P99 latency, and active in-flight mutation count.
 func (e *Engine) Telemetry() EngineTelemetry {
-	depth := e.inFlightMutations.Load()
-	if depth < 0 {
-		depth = 0
-	}
+	depth := e.inFlightMutationCount()
 	return EngineTelemetry{
-		LocalApplyP99US: e.applyLatency.p99US(),
+		LocalApplyP99US: e.applyLatencyP99US(),
 		DiskReadP99US:   e.coldReadLatency.p99US(),
 		QueueDepth:      uint32(depth),
 	}
@@ -3928,11 +3996,6 @@ func (e *Engine) recordDurationUS(ring *latencyRing, start time.Duration) {
 		d = 0
 	}
 	ring.recordUS(uint64(d / time.Microsecond))
-}
-
-func (e *Engine) endPrimaryMutation(startMono time.Duration) {
-	e.inFlightMutations.Add(-1)
-	e.recordDurationUS(&e.applyLatency, startMono)
 }
 
 func (e *Engine) coldReadRun(loc cold.ColdLoc) (*cold.ColdRunData, error) {

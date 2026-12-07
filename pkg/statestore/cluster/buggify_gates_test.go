@@ -431,9 +431,8 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 					if runOp(func() error { return <-done }) == nil {
 						stateMu.Lock()
 						ackedRuns = append(ackedRuns, ackedRun{
-							id:      id,
-							idemKey: key,
-							steps:   map[string]string{},
+							id:    id,
+							steps: map[string]string{},
 						})
 						stateMu.Unlock()
 					}
@@ -713,17 +712,20 @@ func TestGatePacificABuggifyChaosAndLinearizability(t *testing.T) {
 				return nil
 			}))
 			for _, ar := range allRuns {
-				dupID := gateRunID(uint64(gc.clk.NowMS()), seq.Add(1))
+				checkID := ar.id
+				if ar.idemKey != "" {
+					checkID = gateRunID(uint64(gc.clk.NowMS()), seq.Add(1))
+				}
 				var gotSt statev2.State
 				gotErr := runOp(func() error {
 					opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 					defer cancel()
 					var err error
-					gotSt, err = extCreate(opCtx, gc.client, gateCreateState(dupID, ar.idemKey, 64))
+					gotSt, err = extCreate(opCtx, gc.client, gateCreateState(checkID, ar.idemKey, 64))
 					return err
 				})
 				if !errors.Is(gotErr, statestore.ErrAlreadyExists) {
-					t.Fatalf("seed %d: duplicate key %q returned err=%v, want ErrAlreadyExists", seed, ar.idemKey, gotErr)
+					t.Fatalf("seed %d: duplicate key %q (run=%s) returned err=%v, want ErrAlreadyExists", seed, ar.idemKey, ar.id.RunID, gotErr)
 				}
 				require.Equal(t, ar.id.RunID, gotSt.Metadata.ID.RunID)
 			}

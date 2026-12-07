@@ -44,6 +44,46 @@ type Engine interface {
 	Close() error
 }
 
+// ListMetaScanner is an optional Engine capability that reads a list's header
+// metadata and scans its items from one consistent committed snapshot.
+type ListMetaScanner interface {
+	// ScanListWithMeta reads the meta record of list k and, if present and
+	// checkMeta returns true (or checkMeta is nil), calls fn for each item
+	// with minSeq <= seq <= maxSeq in ascending arrival order from the same
+	// committed snapshot.  When checkMeta returns false, ScanListWithMeta
+	// returns (meta, true, nil) without calling fn.  val is valid only for
+	// the duration of fn.
+	ScanListWithMeta(
+		k Key,
+		minSeq, maxSeq uint64,
+		checkMeta func(Meta) bool,
+		fn func(seq uint64, itemID string, val []byte) bool,
+	) (Meta, bool, error)
+}
+
+// ListSnapshot is an immutable point-in-time read view of committed list items
+// in an Engine. Callers must call Close when done.
+type ListSnapshot interface {
+	ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error
+	Close() error
+}
+
+// ListSnapshotter is an optional Engine capability that captures an immutable
+// point-in-time snapshot of committed list items so Table can snapshot the
+// engine under the stripe lock alongside the overlay and scan off-lock without
+// retrying on concurrent writes.
+type ListSnapshotter interface {
+	NewListSnapshot(k Key) (ListSnapshot, error)
+}
+
+// ValueGetterWithMaxBytes is an optional Engine capability that checks
+// Meta.ValueLen from the metadata record before loading the value record in
+// the same snapshot. When maxValBytes >= 0 and Meta.ValueLen > uint32(maxValBytes),
+// it returns (meta, Pinned{}, true, ErrTooLarge) without reading the value blob.
+type ValueGetterWithMaxBytes interface {
+	GetWithMaxBytes(k Key, maxValBytes int) (Meta, Pinned, bool, error)
+}
+
 // Pinned is a value that the engine keeps valid until Release.  Bytes must
 // not be changed and must not be used after Release.
 type Pinned struct {

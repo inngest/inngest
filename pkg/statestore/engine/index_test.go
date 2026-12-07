@@ -15,12 +15,12 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-func TestRunIndexEntrySizeExact64Bytes(t *testing.T) {
-	if sz := unsafe.Sizeof(RunIndexEntry{}); sz != 64 {
-		t.Fatalf("unsafe.Sizeof(RunIndexEntry{}) = %d, want 64", sz)
+func TestRunIndexEntrySizeExact32Bytes(t *testing.T) {
+	if sz := unsafe.Sizeof(RunIndexEntry{}); sz != 32 {
+		t.Fatalf("unsafe.Sizeof(RunIndexEntry{}) = %d, want 32", sz)
 	}
-	if sz := unsafe.Sizeof(indexSprig{}); sz%64 != 0 {
-		t.Fatalf("unsafe.Sizeof(indexSprig{}) = %d, want multiple of 64", sz)
+	if sz := unsafe.Sizeof(indexSprig{}); sz != 192 || sz%64 != 0 {
+		t.Fatalf("unsafe.Sizeof(indexSprig{}) = %d, want 192 (multiple of 64)", sz)
 	}
 }
 
@@ -48,13 +48,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlot %d: %v", i, err)
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:        id,
-			HotHandle:    uint64(i + 1),
-			Generation:   1,
-			TierState:    TierHot,
-			LastTouchSec: 1000,
-		})
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, uint64(i+1), 1, TierHot, false))
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
@@ -79,7 +73,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 			t.Fatalf("Delete(%d) = (%x, %d, %v), want (%x, 2, true)", i, oldH, gen, wasLive, i+1)
 		}
 		ent, ok := idx.Lookup(ids[i])
-		if !ok || ent.TierState != TierTombstone || ent.HotHandle != 0 || ent.Generation != 2 {
+		if !ok || ent.TierState() != TierTombstone || ent.HotHandle() != 0 || ent.Generation != 2 {
 			t.Fatalf("post-Delete Lookup(%d) = (%+v, %v)", i, ent, ok)
 		}
 	}
@@ -96,13 +90,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlot after TTL %d: %v", i, err)
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:        nid,
-			HotHandle:    uint64(100 + i),
-			Generation:   1,
-			TierState:    TierHot,
-			LastTouchSec: 1075,
-		})
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(nid, uint64(100+i), 1, TierHot, false))
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
@@ -113,7 +101,7 @@ func TestRunIndexHashCollisionsTombstonesAndRecycling(t *testing.T) {
 	// Verify all surviving original runs (ids[8..15]) are still intact across chains.
 	for i := 8; i < 16; i++ {
 		ent, ok := idx.Lookup(ids[i])
-		if !ok || !ent.IsLive() || ent.HotHandle != uint64(i+1) {
+		if !ok || !ent.IsLive() || ent.HotHandle() != uint64(i+1) {
 			t.Fatalf("surviving run %d corrupted: %+v ok=%v", i, ent, ok)
 		}
 	}
@@ -139,7 +127,6 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 		}),
 
 		WithKeyTTL(24*time.Hour),
-		WithClaimTTL(24*time.Hour),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -200,113 +187,434 @@ func TestDeferredReclaimHookAndNoResurrection(t *testing.T) {
 	}
 }
 
-func TestRunIndexSlotSyncMetaSizeAndLifecycle(t *testing.T) {
-	if sz := unsafe.Sizeof(SlotSyncMeta{}); sz != 40 {
-		t.Fatalf("unsafe.Sizeof(SlotSyncMeta{}) = %d, want 40", sz)
-	}
+func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
+	t.Run("sparse-tombMeta-lifecycle", func(t *testing.T) {
+		idx, err := NewRunIndex(8, 1, 60)
+		if err != nil {
+			t.Fatalf("NewRunIndex: %v", err)
+		}
 
-	idx, err := NewRunIndex(16, 2, 60)
-	if err != nil {
-		t.Fatalf("NewRunIndex: %v", err)
-	}
+		rng := sim.NewRand(123)
+		id1 := rng.NewULID(1_700_000_000_000)
+		id2 := rng.NewULID(1_700_000_001_000)
 
-	rng := sim.NewRand(123)
-	id := rng.NewULID(1_700_000_000_000)
-	sprigIdx := idx.SprigFor(id)
+		insert := func(id ulid.ULID, handle uint64) uint32 {
+			sp, bi, ok := idx.tryLockSprig(id)
+			if !ok {
+				t.Fatalf("tryLockSprig failed")
+			}
+			defer sp.mu.Unlock()
+			slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+			if err != nil {
+				t.Fatalf("allocSlotLocked: %v", err)
+			}
+			sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, handle, 1, TierHot, false))
+			sp.liveCount.Store(sp.liveCount.Load() + 1)
+			return slot
+		}
 
-	sp, bi, ok := idx.tryLockSprig(id)
-	if !ok {
-		t.Fatalf("tryLockSprig returned false")
-	}
-	slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
-	if err != nil {
+		slot1 := insert(id1, 1)
+		slot2 := insert(id2, 2)
+
+		// Live slots should not allocate tombMeta.
+		sp, _, ok := idx.tryLockSprig(id1)
+		if !ok {
+			t.Fatalf("tryLockSprig failed")
+		}
+		if sp.tombMeta != nil {
+			sp.mu.Unlock()
+			t.Fatalf("expected nil tombMeta while only live runs exist, got len=%d", len(sp.tombMeta))
+		}
+		if got := sp.tombMetaLocked(slot1); got != (tombSlotMeta{}) {
+			sp.mu.Unlock()
+			t.Fatalf("tombMetaLocked on empty map = %+v, want zero", got)
+		}
 		sp.mu.Unlock()
-		t.Fatalf("allocSlotLocked: %v", err)
-	}
-	sp.insertNewLocked(bi, slot, RunIndexEntry{
-		RunID:        id,
-		HotHandle:    1,
-		Generation:   1,
-		TierState:    TierHot,
-		LastTouchSec: 1000,
+
+		// Delete both runs -> tombMeta lazily allocated and LastTouchSec populated.
+		if _, _, wasLive := idx.Delete(id1, 1020); !wasLive {
+			t.Fatalf("Delete(id1) returned wasLive=false")
+		}
+		if _, _, wasLive := idx.Delete(id2, 1010); !wasLive {
+			t.Fatalf("Delete(id2) returned wasLive=false")
+		}
+
+		sp, _, ok = idx.tryLockSprig(id1)
+		if !ok {
+			t.Fatalf("tryLockSprig failed")
+		}
+		wantMeta1 := tombSlotMeta{
+			LastTouchSec:      1005,
+			ColdBlockVer:      7,
+			DeleteLSN:         88,
+			FirstUnflushedLSN: 42,
+			LastMutLSN:        99,
+			InFlightLSN:       101,
+		}
+		sp.setTombMetaLocked(slot1, wantMeta1)
+		if got := sp.tombMetaLocked(slot1); got != wantMeta1 {
+			sp.mu.Unlock()
+			t.Fatalf("tombMetaLocked(slot1) = %+v, want %+v", got, wantMeta1)
+		}
+		if got := sp.tombLastTouchSecLocked(slot1); got != 1005 {
+			sp.mu.Unlock()
+			t.Fatalf("tombLastTouchSecLocked(slot1) = %d, want 1005", got)
+		}
+
+		// repositionTombstoneLocked moves slot1 ahead of slot2 (1005 < 1010) and preserves tombMeta.
+		sp.repositionTombstoneLocked(slot1)
+		if sp.tombHead != slot1 || sp.tombTail != slot2 {
+			sp.mu.Unlock()
+			t.Fatalf("after reposition: head=%d tail=%d, want head=%d tail=%d", sp.tombHead, sp.tombTail, slot1, slot2)
+		}
+		if got := sp.tombMetaLocked(slot1); got != wantMeta1 {
+			sp.mu.Unlock()
+			t.Fatalf("tombMeta not preserved across repositionTombstoneLocked: got %+v, want %+v", got, wantMeta1)
+		}
+
+		// Reclaiming expired tombstone via allocSlotLocked clears tombMeta.
+		// At t=1066, slot1 (1005 + 60 = 1065) is expired, slot2 (1010 + 60 = 1070) is not.
+		recycled, err := sp.allocSlotLocked(1066, idx.tombstoneTTLSec)
+		if err != nil {
+			sp.mu.Unlock()
+			t.Fatalf("allocSlotLocked: %v", err)
+		}
+		if recycled != slot1 {
+			sp.mu.Unlock()
+			t.Fatalf("expected recycled slot %d, got %d", slot1, recycled)
+		}
+		if got := sp.tombMetaLocked(slot1); got != (tombSlotMeta{}) {
+			sp.mu.Unlock()
+			t.Fatalf("tombMeta not cleared on reclaim/allocSlotLocked: %+v", got)
+		}
+		if _, exists := sp.tombMeta[slot1]; exists {
+			sp.mu.Unlock()
+			t.Fatalf("slot1 key still present in sp.tombMeta after reclaim")
+		}
+
+		// pushFreeSlotLocked also clears tombMeta directly.
+		sp.setTombMetaLocked(slot1, wantMeta1)
+		sp.pushFreeSlotLocked(slot1)
+		if _, exists := sp.tombMeta[slot1]; exists {
+			sp.mu.Unlock()
+			t.Fatalf("slot1 key still present in sp.tombMeta after pushFreeSlotLocked")
+		}
+		// Keep slot2's tombMeta populated to verify Close clears it.
+		if _, exists := sp.tombMeta[slot2]; !exists {
+			sp.mu.Unlock()
+			t.Fatalf("expected slot2 in sp.tombMeta before Close")
+		}
+		sp.mu.Unlock()
+
+		if err := idx.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if sp.tombMeta != nil {
+			t.Fatalf("sp.tombMeta not nil after Close")
+		}
 	})
-	sp.liveCount.Store(sp.liveCount.Load() + 1)
 
-	sm := sp.syncMetaAt(slot)
-	sm.InFlightLSN = 101
-	sm.FirstUnflushedLSN = 42
-	sm.LastMutLSN = 99
-	sm.DeleteLSN = 0
-	sm.ColdTargetBlock = 7
-	sp.mu.Unlock()
+	t.Run("sparse-coldVer-override-lifecycle", func(t *testing.T) {
+		idx, err := NewRunIndex(8, 1, 60)
+		if err != nil {
+			t.Fatalf("NewRunIndex: %v", err)
+		}
 
-	got, ok := idx.LoadSyncMeta(sprigIdx, slot)
-	if !ok || got.InFlightLSN != 101 || got.FirstUnflushedLSN != 42 || got.LastMutLSN != 99 || got.ColdTargetBlock != 7 {
-		t.Fatalf("LoadSyncMeta(%d, %d) = (%+v, %v)", sprigIdx, slot, got, ok)
-	}
-	if !idx.WithSyncMeta(sprigIdx, slot, func(m *SlotSyncMeta) {
-		m.DeleteLSN = 88
-	}) {
-		t.Fatalf("WithSyncMeta(%d, %d) returned false", sprigIdx, slot)
-	}
-	got, ok = idx.LoadSyncMeta(sprigIdx, slot)
-	if !ok || got.DeleteLSN != 88 {
-		t.Fatalf("LoadSyncMeta after WithSyncMeta = (%+v, %v), want DeleteLSN=88", got, ok)
-	}
-	if idx.WithSyncMeta(sprigIdx, slot, nil) {
-		t.Fatalf("WithSyncMeta with nil fn must return false")
-	}
-	if _, ok := idx.LoadSyncMeta(-1, 0); ok {
-		t.Fatalf("LoadSyncMeta(-1, 0) must return false")
-	}
-	if _, ok := idx.LoadSyncMeta(idx.NumSprigs(), 0); ok {
-		t.Fatalf("LoadSyncMeta(NumSprigs, 0) must return false")
-	}
-	if _, ok := idx.LoadSyncMeta(0, 999999); ok {
-		t.Fatalf("LoadSyncMeta(0, 999999) must return false")
-	}
-	if idx.WithSyncMeta(-1, 0, func(*SlotSyncMeta) {}) || idx.WithSyncMeta(idx.NumSprigs(), 0, func(*SlotSyncMeta) {}) || idx.WithSyncMeta(0, 999999, func(*SlotSyncMeta) {}) {
-		t.Fatalf("WithSyncMeta out-of-bounds must return false")
-	}
+		rng := sim.NewRand(124)
+		id1 := rng.NewULID(1_700_000_000_000)
+		id2 := rng.NewULID(1_700_000_001_000)
 
-	// Delete and recycle slot -> SlotSyncMeta must reset to zero.
-	_, _, wasLive := idx.Delete(id, 1005)
-	if !wasLive {
-		t.Fatalf("expected Delete to return wasLive=true")
-	}
-	id2 := rng.NewULID(1_700_000_100_000)
-	for idx.SprigFor(id2) != sprigIdx {
-		id2 = rng.NewULID(1_700_000_100_000)
-	}
-	sp, _, ok = idx.tryLockSprig(id2)
-	if !ok {
-		t.Fatalf("tryLockSprig(id2) failed")
-	}
-	slot2, err := sp.allocSlotLocked(1100, idx.tombstoneTTLSec)
-	if err != nil {
+		sp, bi1, ok := idx.tryLockSprig(id1)
+		if !ok {
+			t.Fatalf("tryLockSprig failed")
+		}
+		slot1, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+		if err != nil {
+			sp.mu.Unlock()
+			t.Fatalf("allocSlotLocked: %v", err)
+		}
+		e1 := sp.insertNewLocked(bi1, slot1, makeRunIndexEntry(id1, 0x1234, 5, TierCold, false))
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
+
+		// Setting coldBlockVer == Generation (or 0) must NOT allocate sp.coldVer or set ColdVerOverride bit.
+		sp.setColdVerOverrideLocked(slot1, e1, 5)
+		sp.setColdVerOverrideLocked(slot1, e1, 0)
+		if sp.coldVer != nil || e1.HasColdVerOverride() || sp.coldVerOverrideLocked(slot1, e1) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("unexpected coldVer allocation when ver==Generation: map=%v flag=%v val=%d", sp.coldVer, e1.HasColdVerOverride(), sp.coldVerOverrideLocked(slot1, e1))
+		}
+
+		// Setting coldBlockVer != Generation allocates override and sets bit.
+		sp.setColdVerOverrideLocked(slot1, e1, 3)
+		if !e1.HasColdVerOverride() || sp.coldVerOverrideLocked(slot1, e1) != 3 {
+			sp.mu.Unlock()
+			t.Fatalf("expected coldVer override=3, flag=%v val=%d", e1.HasColdVerOverride(), sp.coldVerOverrideLocked(slot1, e1))
+		}
+
+		// Transitioning back to ver == Generation clears bit and deletes map key.
+		sp.setColdVerOverrideLocked(slot1, e1, 5)
+		if e1.HasColdVerOverride() || sp.coldVerOverrideLocked(slot1, e1) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("expected coldVer override cleared when ver==Generation")
+		}
+		if _, exists := sp.coldVer[slot1]; exists {
+			sp.mu.Unlock()
+			t.Fatalf("slot1 still present in sp.coldVer after clearing")
+		}
+
+		// Re-set override, then transition to Tombstone via markTombstoneLocked -> must clear coldVer.
+		sp.setColdVerOverrideLocked(slot1, e1, 2)
+		sp.markTombstoneLocked(slot1, 1005)
+		if e1.HasColdVerOverride() {
+			sp.mu.Unlock()
+			t.Fatalf("ColdVerOverride bit not cleared on markTombstoneLocked")
+		}
+		if _, exists := sp.coldVer[slot1]; exists {
+			sp.mu.Unlock()
+			t.Fatalf("slot1 still present in sp.coldVer after markTombstoneLocked")
+		}
+
+		// Insert a second cold run with override and test pushFreeSlotLocked + Close cleanup.
+		slot2, err := sp.allocSlotLocked(1005, idx.tombstoneTTLSec)
+		if err != nil {
+			sp.mu.Unlock()
+			t.Fatalf("allocSlotLocked slot2: %v", err)
+		}
+		e2 := sp.insertNewLocked(0, slot2, makeRunIndexEntry(id2, 0x5678, 9, TierCold, false))
+		sp.setColdVerOverrideLocked(slot2, e2, 4)
+		sp.pushFreeSlotLocked(slot2)
+		if _, exists := sp.coldVer[slot2]; exists {
+			sp.mu.Unlock()
+			t.Fatalf("slot2 still present in sp.coldVer after pushFreeSlotLocked")
+		}
+
+		// Leave an entry in sp.coldVer and verify Close clears sp.coldVer.
+		sp.setColdVerOverrideLocked(slot2, e2, 11)
 		sp.mu.Unlock()
-		t.Fatalf("allocSlotLocked after TTL: %v", err)
-	}
-	if slot2 != slot {
-		sp.mu.Unlock()
-		t.Fatalf("expected expired tombstone slot %d to be recycled, got %d", slot, slot2)
-	}
-	sm2 := sp.syncMetaAt(slot2)
-	if *sm2 != (SlotSyncMeta{}) {
-		sp.mu.Unlock()
-		t.Fatalf("recycled SlotSyncMeta not cleared: %+v", *sm2)
-	}
-	sp.mu.Unlock()
 
-	if err := idx.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if _, ok := idx.LoadSyncMeta(sprigIdx, slot); ok {
-		t.Fatalf("LoadSyncMeta after Close must return false")
-	}
-	if idx.WithSyncMeta(sprigIdx, slot, func(*SlotSyncMeta) {}) {
-		t.Fatalf("WithSyncMeta after Close must return false")
-	}
+		if err := idx.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if sp.coldVer != nil {
+			t.Fatalf("sp.coldVer not nil after Close")
+		}
+	})
+
+	t.Run("packed-tombstone-links-in-Loc", func(t *testing.T) {
+		idx, err := NewRunIndex(8, 1, 60)
+		if err != nil {
+			t.Fatalf("NewRunIndex: %v", err)
+		}
+		defer func() { _ = idx.Close() }()
+
+		rng := sim.NewRand(125)
+		ids := make([]ulid.ULID, 5)
+		slots := make([]uint32, 5)
+		for i := range ids {
+			ids[i] = rng.NewULID(uint64(1_700_000_000_000 + i*1000))
+			sp, bi, ok := idx.tryLockSprig(ids[i])
+			if !ok {
+				t.Fatalf("tryLockSprig failed")
+			}
+			slot, err := sp.allocSlotLocked(1000, idx.tombstoneTTLSec)
+			if err != nil {
+				sp.mu.Unlock()
+				t.Fatalf("allocSlotLocked: %v", err)
+			}
+			sp.insertNewLocked(bi, slot, makeRunIndexEntry(ids[i], uint64(i+100), 1, TierHot, false))
+			sp.liveCount.Store(sp.liveCount.Load() + 1)
+			slots[i] = slot
+			sp.mu.Unlock()
+		}
+
+		// Delete 0..4 in FIFO order at t=100,110,120,130,140.
+		for i := range ids {
+			if _, _, wasLive := idx.Delete(ids[i], uint32(100+i*10)); !wasLive {
+				t.Fatalf("Delete(%d) wasLive=false", i)
+			}
+		}
+
+		sp, _, ok := idx.tryLockSprig(ids[0])
+		if !ok {
+			t.Fatalf("tryLockSprig failed")
+		}
+		defer sp.mu.Unlock()
+
+		walkForward := func() []uint32 {
+			var out []uint32
+			cur := sp.tombHead
+			for cur != NilSlot {
+				out = append(out, cur)
+				nextEnc := sp.entries[cur].tombNext()
+				if nextEnc == 0 {
+					break
+				}
+				cur = nextEnc - 1
+			}
+			return out
+		}
+		walkBackward := func() []uint32 {
+			var out []uint32
+			cur := sp.tombTail
+			for cur != NilSlot {
+				out = append(out, cur)
+				prevEnc := sp.entries[cur].tombPrev()
+				if prevEnc == 0 {
+					break
+				}
+				cur = prevEnc - 1
+			}
+			return out
+		}
+		assertOrder := func(want []uint32) {
+			t.Helper()
+			fwd := walkForward()
+			if len(fwd) != len(want) {
+				t.Fatalf("forward list = %v, want %v", fwd, want)
+			}
+			for i := range want {
+				if fwd[i] != want[i] {
+					t.Fatalf("forward[%d] = %d, want %d (full=%v)", i, fwd[i], want[i], fwd)
+				}
+			}
+			bwd := walkBackward()
+			if len(bwd) != len(want) {
+				t.Fatalf("backward list = %v, want %v", bwd, want)
+			}
+			for i := range want {
+				if bwd[i] != want[len(want)-1-i] {
+					t.Fatalf("backward[%d] = %d, want %d (full=%v)", i, bwd[i], want[len(want)-1-i], bwd)
+				}
+			}
+			if int(sp.tombCount.Load()) != len(want) {
+				t.Fatalf("tombCount = %d, want %d", sp.tombCount.Load(), len(want))
+			}
+		}
+
+		assertOrder([]uint32{slots[0], slots[1], slots[2], slots[3], slots[4]})
+
+		// Unlink middle (slots[2]): Loc must be zeroed and neighbors re-linked.
+		if !sp.unlinkTombstoneLocked(slots[2]) {
+			t.Fatalf("unlink middle returned false")
+		}
+		if sp.entries[slots[2]].Loc != 0 {
+			t.Fatalf("Loc not zeroed after unlink middle: %#x", sp.entries[slots[2]].Loc)
+		}
+		assertOrder([]uint32{slots[0], slots[1], slots[3], slots[4]})
+
+		// Unlink head (slots[0]): Loc zeroed, head advances to slots[1].
+		if !sp.unlinkTombstoneLocked(slots[0]) {
+			t.Fatalf("unlink head returned false")
+		}
+		if sp.entries[slots[0]].Loc != 0 {
+			t.Fatalf("Loc not zeroed after unlink head: %#x", sp.entries[slots[0]].Loc)
+		}
+		assertOrder([]uint32{slots[1], slots[3], slots[4]})
+
+		// Unlink tail (slots[4]): Loc zeroed, tail moves back to slots[3].
+		if !sp.unlinkTombstoneLocked(slots[4]) {
+			t.Fatalf("unlink tail returned false")
+		}
+		if sp.entries[slots[4]].Loc != 0 {
+			t.Fatalf("Loc not zeroed after unlink tail: %#x", sp.entries[slots[4]].Loc)
+		}
+		assertOrder([]uint32{slots[1], slots[3]})
+
+		// Reposition slots[3] (130 -> 105, before slots[1]=110) -> becomes new head.
+		m3 := sp.tombMetaLocked(slots[3])
+		m3.LastTouchSec = 105
+		sp.setTombMetaLocked(slots[3], m3)
+		sp.repositionTombstoneLocked(slots[3])
+		assertOrder([]uint32{slots[3], slots[1]})
+
+		// Reposition slots[2] (120) back into list -> becomes new tail.
+		sp.repositionTombstoneLocked(slots[2])
+		assertOrder([]uint32{slots[3], slots[1], slots[2]})
+
+		// Reposition slots[0] (108) -> inserted in the middle between slots[3](105) and slots[1](110).
+		m0 := sp.tombMetaLocked(slots[0])
+		m0.LastTouchSec = 108
+		sp.setTombMetaLocked(slots[0], m0)
+		sp.repositionTombstoneLocked(slots[0])
+		assertOrder([]uint32{slots[3], slots[0], slots[1], slots[2]})
+
+		// Unlink all remaining -> head and tail become NilSlot, Loc zeroed.
+		for _, s := range []uint32{slots[3], slots[0], slots[1], slots[2]} {
+			if !sp.unlinkTombstoneLocked(s) {
+				t.Fatalf("unlink %d returned false", s)
+			}
+			if sp.entries[s].Loc != 0 {
+				t.Fatalf("Loc not zeroed for slot %d: %#x", s, sp.entries[s].Loc)
+			}
+		}
+		if sp.tombHead != NilSlot || sp.tombTail != NilSlot || sp.tombCount.Load() != 0 {
+			t.Fatalf("expected empty tombstone list, got head=%d tail=%d count=%d", sp.tombHead, sp.tombTail, sp.tombCount.Load())
+		}
+	})
+
+	t.Run("default-footprint-estimate-matches-allocated", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			maxRuns     int
+			numSprigs   int
+			wantSprigs  int
+			maxBytes    int64
+		}{
+			{
+				name:       "16K-auto",
+				maxRuns:    16384,
+				numSprigs:  0,
+				wantSprigs: 4,
+				maxBytes:   1 << 20, // ~0.63 MiB
+			},
+			{
+				name:       "128K-auto",
+				maxRuns:    DefaultMaxRuns,
+				numSprigs:  0,
+				wantSprigs: 32,
+				maxBytes:   (5 << 20) + (512 << 10), // < 5.5 MiB (~5.01 MiB)
+			},
+			{
+				name:       "128K-explicit-128-sprigs",
+				maxRuns:    DefaultMaxRuns,
+				numSprigs:  DefaultIndexSprigs,
+				wantSprigs: DefaultIndexSprigs,
+				maxBytes:   6 << 20, // ~5.33 MiB with 1.25x Lemire buckets
+			},
+			{
+				name:       "1M-auto",
+				maxRuns:    1_000_000,
+				numSprigs:  0,
+				wantSprigs: DefaultIndexSprigs,
+				maxBytes:   42 << 20, // < 42 MiB (~37.36 MiB / ~39.2 MB)
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				est, err := EstimateRunIndexBytes(tc.maxRuns, tc.numSprigs)
+				if err != nil {
+					t.Fatalf("EstimateRunIndexBytes(%d, %d): %v", tc.maxRuns, tc.numSprigs, err)
+				}
+				idx, err := NewRunIndex(tc.maxRuns, tc.numSprigs, DefaultTombstoneTTLSec)
+				if err != nil {
+					t.Fatalf("NewRunIndex(%d, %d): %v", tc.maxRuns, tc.numSprigs, err)
+				}
+				defer func() { _ = idx.Close() }()
+
+				st := idx.Stats()
+				if st.NumSprigs != tc.wantSprigs {
+					t.Fatalf("NumSprigs = %d, want %d", st.NumSprigs, tc.wantSprigs)
+				}
+				if st.AllocatedBytes != est {
+					t.Fatalf("AllocatedBytes = %d, want EstimateRunIndexBytes = %d", st.AllocatedBytes, est)
+				}
+				if st.AllocatedBytes >= tc.maxBytes {
+					t.Fatalf("AllocatedBytes = %d (%.2f MiB), want < %d (%.2f MiB)",
+						st.AllocatedBytes, float64(st.AllocatedBytes)/(1<<20),
+						tc.maxBytes, float64(tc.maxBytes)/(1<<20))
+				}
+			})
+		}
+	})
 }
 
 func TestRunIndexNextPow2AndConstructorOverflow(t *testing.T) {
@@ -379,13 +687,7 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 		if err != nil {
 			return NilSlot, err
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:        id,
-			HotHandle:    1,
-			Generation:   1,
-			TierState:    TierHot,
-			LastTouchSec: nowSec,
-		})
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, 1, 1, TierHot, false))
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		return slot, nil
 	}
@@ -410,13 +712,13 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 	if _, err := insert(nid1, 175); err != nil {
 		t.Fatalf("insert nid1 with pinned head: %v", err)
 	}
-	if ent, ok := idx.Lookup(ids[0]); !ok || ent.TierState != TierTombstone {
+	if ent, ok := idx.Lookup(ids[0]); !ok || ent.TierState() != TierTombstone {
 		t.Fatalf("pinned expired tombstone ids[0] was wrongly reclaimed: %+v ok=%v", ent, ok)
 	}
 	if _, ok := idx.Lookup(ids[1]); ok {
 		t.Fatalf("expired unpinned tombstone ids[1] should have been reclaimed")
 	}
-	if ent, ok := idx.Lookup(ids[2]); !ok || ent.TierState != TierTombstone {
+	if ent, ok := idx.Lookup(ids[2]); !ok || ent.TierState() != TierTombstone {
 		t.Fatalf("within-TTL tombstone ids[2] should still be present: %+v ok=%v", ent, ok)
 	}
 
@@ -439,7 +741,7 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 		t.Fatalf("tryLockSprig(ids[2]) failed")
 	}
 	slot2, ent2, found := sp.findLocked(bi, ids[2])
-	if !found || ent2.TierState != TierTombstone {
+	if !found || ent2.TierState() != TierTombstone {
 		sp.mu.Unlock()
 		t.Fatalf("expected ids[2] tombstone before unlink")
 	}
@@ -447,8 +749,9 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 		sp.mu.Unlock()
 		t.Fatalf("unlinkTombstoneLocked(slot2) returned false")
 	}
-	ent2.TierState = TierHot
-	ent2.HotHandle = 99
+	sp.clearTombMetaLocked(slot2)
+	ent2.SetTierState(TierHot)
+	ent2.SetHotHandle(99)
 	sp.liveCount.Store(sp.liveCount.Load() + 1)
 	sp.mu.Unlock()
 
@@ -460,7 +763,7 @@ func TestRunIndexFIFOTombstoneAndCanReclaimHook(t *testing.T) {
 	if _, ok := idx.Lookup(ids[0]); ok {
 		t.Fatalf("ids[0] should have been reclaimed")
 	}
-	if ent, ok := idx.Lookup(ids[2]); !ok || !ent.IsLive() || ent.HotHandle != 99 {
+	if ent, ok := idx.Lookup(ids[2]); !ok || !ent.IsLive() || ent.HotHandle() != 99 {
 		t.Fatalf("unlinked live ids[2] corrupted: %+v ok=%v", ent, ok)
 	}
 	if idx.LiveRuns() != 8 {
@@ -500,13 +803,7 @@ func TestRunIndexConcurrentCloseLifecycleSafety(t *testing.T) {
 			sp.mu.Unlock()
 			t.Fatalf("setup allocSlotLocked: %v", err)
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:        ids[i],
-			HotHandle:    uint64(i + 1),
-			Generation:   1,
-			TierState:    TierHot,
-			LastTouchSec: 1000,
-		})
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(ids[i], uint64(i+1), 1, TierHot, false))
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
@@ -520,11 +817,11 @@ func TestRunIndexConcurrentCloseLifecycleSafety(t *testing.T) {
 			for i := 0; !stop.Load(); i++ {
 				id := ids[(worker*7+i)%len(ids)]
 				_, _ = idx.Lookup(id)
-				sprig := idx.SprigFor(id)
-				_, _ = idx.LoadSyncMeta(sprig, 0)
-				_ = idx.WithSyncMeta(sprig, 0, func(m *SlotSyncMeta) {
-					m.InFlightLSN++
-				})
+				_ = idx.Stats()
+				if sp, _, ok := idx.tryLockSprig(id); ok {
+					_ = sp.tombMetaLocked(0)
+					sp.mu.Unlock()
+				}
 				if i%5 == 0 {
 					idx.Delete(id, 1010)
 				}
@@ -584,13 +881,7 @@ func TestRunIndexFullMaxRunsCapacity(t *testing.T) {
 			sp.mu.Unlock()
 			t.Fatalf("insert %d/%d hit unexpected error (hash skew headroom insufficient): %v", i, maxRuns, err)
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:        id,
-			HotHandle:    uint64(i + 1),
-			Generation:   1,
-			TierState:    TierHot,
-			LastTouchSec: 1000,
-		})
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, uint64(i+1), 1, TierHot, false))
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 	}
@@ -602,7 +893,7 @@ func TestRunIndexFullMaxRunsCapacity(t *testing.T) {
 	// Spot-check lookups across the entire table.
 	for i := 0; i < maxRuns; i += 37 {
 		ent, ok := idx.Lookup(ids[i])
-		if !ok || !ent.IsLive() || ent.HotHandle != uint64(i+1) {
+		if !ok || !ent.IsLive() || ent.HotHandle() != uint64(i+1) {
 			t.Fatalf("Lookup(%d) = (%+v, %v), want live handle %d", i, ent, ok, i+1)
 		}
 	}
@@ -633,13 +924,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			sp.insertNewLocked(bi, slot, RunIndexEntry{
-				RunID:        id,
-				HotHandle:    1,
-				Generation:   1,
-				TierState:    TierHot,
-				LastTouchSec: nowSec,
-			})
+			sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, 1, 1, TierHot, false))
 			sp.liveCount.Store(sp.liveCount.Load() + 1)
 			return nil
 		}
@@ -671,7 +956,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 			}
 		}
 		for i := 0; i < 16; i++ {
-			if ent, ok := idx.Lookup(ids[i]); !ok || ent.TierState != TierTombstone {
+			if ent, ok := idx.Lookup(ids[i]); !ok || ent.TierState() != TierTombstone {
 				t.Fatalf("pinned tombstone ids[%d] was wrongly reclaimed: %+v ok=%v", i, ent, ok)
 			}
 		}
@@ -705,13 +990,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 				sp.mu.Unlock()
 				t.Fatalf("allocSlotLocked: %v", err)
 			}
-			sp.insertNewLocked(bi, slot, RunIndexEntry{
-				RunID:        ids[i],
-				HotHandle:    1,
-				Generation:   1,
-				TierState:    TierHot,
-				LastTouchSec: 100,
-			})
+			sp.insertNewLocked(bi, slot, makeRunIndexEntry(ids[i], 1, 1, TierHot, false))
 			sp.liveCount.Store(sp.liveCount.Load() + 1)
 			sp.mu.Unlock()
 		}
@@ -723,29 +1002,29 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 		if !ok {
 			t.Fatalf("tryLockSprig failed")
 		}
-		if sp.tombCount != 2 {
+		if sp.tombCount.Load() != 2 {
 			sp.mu.Unlock()
-			t.Fatalf("tombCount before stale overwrite = %d, want 2", sp.tombCount)
+			t.Fatalf("tombCount before stale overwrite = %d, want 2", sp.tombCount.Load())
 		}
 
 		// Simulate stale non-tombstone link at head; reclaimExpiredLocked must
 		// unlink it AND decrement sp.tombCount.
 		head0 := sp.tombHead
-		sp.entries[head0].TierState = TierHot
+		sp.entries[head0].SetTierState(TierHot)
 		sp.reclaimExpiredLocked(120, idx.tombstoneTTLSec, maxTombReclaimPerAlloc, false)
-		if sp.tombCount != 1 {
+		if sp.tombCount.Load() != 1 {
 			sp.mu.Unlock()
-			t.Fatalf("tombCount after reclaimExpiredLocked stale cleanup = %d, want 1", sp.tombCount)
+			t.Fatalf("tombCount after reclaimExpiredLocked stale cleanup = %d, want 1", sp.tombCount.Load())
 		}
 
 		// Simulate stale non-tombstone link on the second entry; evictWithinTTLLocked
 		// must unlink it AND decrement sp.tombCount to 0.
 		head1 := sp.tombHead
-		sp.entries[head1].TierState = TierHot
+		sp.entries[head1].SetTierState(TierHot)
 		sp.evictWithinTTLLocked(maxTombForceEvict, false)
-		if sp.tombCount != 0 || sp.tombHead != NilSlot {
+		if sp.tombCount.Load() != 0 || sp.tombHead != NilSlot {
 			sp.mu.Unlock()
-			t.Fatalf("after evictWithinTTLLocked stale cleanup: tombCount=%d tombHead=%d, want 0 and NilSlot", sp.tombCount, sp.tombHead)
+			t.Fatalf("after evictWithinTTLLocked stale cleanup: tombCount=%d tombHead=%d, want 0 and NilSlot", sp.tombCount.Load(), sp.tombHead)
 		}
 		sp.mu.Unlock()
 	})
@@ -768,13 +1047,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 			sp.mu.Unlock()
 			t.Fatalf("allocSlotLocked: %v", err)
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:        id,
-			HotHandle:    7,
-			Generation:   math.MaxUint32,
-			TierState:    TierHot,
-			LastTouchSec: 100,
-		})
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, 7, math.MaxUint32, TierHot, false))
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		sp.mu.Unlock()
 
@@ -783,7 +1056,7 @@ func TestRunIndexPinnedHeadScanTombCountAndGenWrap(t *testing.T) {
 			t.Fatalf("Delete on MaxUint32 gen = (%x, %d, %v), want (7, 1, true)", oldH, gen, wasLive)
 		}
 		ent, ok := idx.Lookup(id)
-		if !ok || ent.TierState != TierTombstone || ent.Generation != 1 {
+		if !ok || ent.TierState() != TierTombstone || ent.Generation != 1 {
 			t.Fatalf("Lookup after gen wrap = (%+v, %v), want Tombstone with Generation=1", ent, ok)
 		}
 	})
@@ -817,13 +1090,7 @@ func TestRunIndexReclaimsExpiredBehindMoreThan64PinnedTombstones(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		sp.insertNewLocked(bi, slot, RunIndexEntry{
-			RunID:        id,
-			HotHandle:    1,
-			Generation:   1,
-			TierState:    TierHot,
-			LastTouchSec: nowSec,
-		})
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, 1, 1, TierHot, false))
 		sp.liveCount.Store(sp.liveCount.Load() + 1)
 		return nil
 	}
@@ -861,7 +1128,7 @@ func TestRunIndexReclaimsExpiredBehindMoreThan64PinnedTombstones(t *testing.T) {
 		t.Fatalf("newly inserted run missing or not live: %+v ok=%v", ent, ok)
 	}
 	for i := 0; i < pinnedCount; i++ {
-		if ent, ok := idx.Lookup(ids[i]); !ok || ent.TierState != TierTombstone {
+		if ent, ok := idx.Lookup(ids[i]); !ok || ent.TierState() != TierTombstone {
 			t.Fatalf("pinned tombstone ids[%d] was wrongly reclaimed: %+v ok=%v", i, ent, ok)
 		}
 	}
@@ -891,27 +1158,16 @@ func TestRunIndexPreFaultLifecycle(t *testing.T) {
 		sp.mu.Unlock()
 		t.Fatalf("allocSlotLocked: %v", err)
 	}
-	sp.insertNewLocked(bi, slot, RunIndexEntry{
-		RunID:        id,
-		HotHandle:    42,
-		Generation:   3,
-		TierState:    TierHot,
-		LastTouchSec: 1000,
-	})
-	sp.syncMetaAt(slot).InFlightLSN = 777
+	sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, 42, 3, TierHot, false))
 	sp.liveCount.Store(sp.liveCount.Load() + 1)
 	sp.mu.Unlock()
 
-	// PreFault on a live RunIndex must succeed and preserve existing entry & syncMeta.
+	// PreFault on a live RunIndex must succeed and preserve existing entry.
 	idx.PreFault()
 
 	ent, ok := idx.Lookup(id)
-	if !ok || ent.HotHandle != 42 || ent.Generation != 3 || !ent.IsLive() {
+	if !ok || ent.HotHandle() != 42 || ent.Generation != 3 || !ent.IsLive() {
 		t.Fatalf("entry corrupted after PreFault: (%+v, %v)", ent, ok)
-	}
-	sm, ok := idx.LoadSyncMeta(idx.SprigFor(id), slot)
-	if !ok || sm.InFlightLSN != 777 {
-		t.Fatalf("syncMeta corrupted after PreFault: (%+v, %v)", sm, ok)
 	}
 
 	// Concurrent PreFault + Close must be race-free.
@@ -931,4 +1187,341 @@ func TestRunIndexPreFaultLifecycle(t *testing.T) {
 
 	// Post-close PreFault must be a safe no-op.
 	idx.PreFault()
+}
+
+func TestRunIndexStatsAndEarlyTombEvictions(t *testing.T) {
+	// Single sprig with exact capacity of 8 slots, TTL = 300s.
+	const capSlots = 8
+	estBytes, err := EstimateRunIndexBytes(capSlots, 1)
+	if err != nil {
+		t.Fatalf("EstimateRunIndexBytes: %v", err)
+	}
+	idx, err := NewRunIndex(capSlots, 1, 300)
+	if err != nil {
+		t.Fatalf("NewRunIndex: %v", err)
+	}
+
+	st := idx.Stats()
+	if st.LiveRuns != 0 || st.Tombstones != 0 || st.Capacity != capSlots || st.NumSprigs != 1 || st.MaxSprigCapacity != capSlots || st.MaxSprigUsed != 0 || st.MaxSprigFillRatio != 0 || st.EarlyTombEvictions != 0 {
+		t.Fatalf("initial Stats = %+v, unexpected", st)
+	}
+	if st.AllocatedBytes != estBytes || st.AllocatedBytes <= 0 {
+		t.Fatalf("AllocatedBytes = %d, want exact EstimateRunIndexBytes %d (> 0)", st.AllocatedBytes, estBytes)
+	}
+
+	rng := sim.NewRand(20261205)
+	insert := func(id ulid.ULID, nowSec uint32) error {
+		sp, bi, ok := idx.tryLockSprig(id)
+		if !ok {
+			return ErrIndexClosed
+		}
+		defer sp.mu.Unlock()
+		slot, err := sp.allocSlotLocked(nowSec, idx.tombstoneTTLSec)
+		if err != nil {
+			return err
+		}
+		sp.insertNewLocked(bi, slot, makeRunIndexEntry(id, 1, 1, TierHot, false))
+		sp.liveCount.Store(sp.liveCount.Load() + 1)
+		return nil
+	}
+
+	ids := make([]ulid.ULID, capSlots)
+	for i := range ids {
+		ids[i] = rng.NewULID(uint64(1_700_000_000_000 + i*1000))
+		if err := insert(ids[i], 100); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	st = idx.Stats()
+	if st.LiveRuns != capSlots || st.Tombstones != 0 || st.MaxSprigUsed != capSlots || st.MaxSprigFillRatio != 1.0 {
+		t.Fatalf("full-live Stats = %+v", st)
+	}
+
+	// Delete 3 runs within TTL -> 5 live + 3 tombstones, still 100% sprig fill.
+	for i := 0; i < 3; i++ {
+		idx.Delete(ids[i], 110+uint32(i))
+	}
+	st = idx.Stats()
+	if st.LiveRuns != 5 || st.Tombstones != 3 || st.MaxSprigUsed != 8 || st.MaxSprigFillRatio != 1.0 || st.EarlyTombEvictions != 0 {
+		t.Fatalf("after 3 deletes Stats = %+v", st)
+	}
+
+	// Inserting a new run at t=120 (< TTL) must trigger early within-TTL
+	// tombstone eviction of all 3 reclaimable tombstones (maxTombForceEvict=8).
+	extraID := rng.NewULID(1_700_001_000_000)
+	if err := insert(extraID, 120); err != nil {
+		t.Fatalf("insert triggering early eviction: %v", err)
+	}
+	st = idx.Stats()
+	if st.LiveRuns != 6 || st.Tombstones != 0 || st.MaxSprigUsed != 6 || st.MaxSprigFillRatio != 0.75 || st.EarlyTombEvictions != 3 {
+		t.Fatalf("after early eviction Stats = %+v, want Live=6 Tomb=0 Used=6 Ratio=0.75 EarlyEvict=3", st)
+	}
+
+	// Closing must zero Stats() cleanly without racing.
+	if err := idx.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if closedStats := idx.Stats(); closedStats != (RunIndexStats{}) {
+		t.Fatalf("post-close Stats = %+v, want zero", closedStats)
+	}
+}
+
+func TestEngineIndexStatsAndMaintenanceReleaseIdleSlabs(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	rng := sim.NewRand(20261206)
+
+	// 8 slabs (32 MiB) so keepFree = max(8/4, 4) = 4, leaving 4 idle slabs eligible for release.
+	eng, err := New(
+		WithClock(clk),
+		WithArenaBytes(8*SlabSize),
+		WithMaxRuns(64),
+		WithNumSprigs(4),
+		WithKeyTTL(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	id1 := rng.NewULID(uint64(clk.NowMS()))
+	id2 := rng.NewULID(uint64(clk.NowMS()) + 1)
+	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id1, "k1")); err != nil {
+		t.Fatalf("CreateRecord id1: %v", err)
+	}
+	if _, err := eng.CreateRecord(ctx, makeFenceTestCreateState(id2, "k2")); err != nil {
+		t.Fatalf("CreateRecord id2: %v", err)
+	}
+	if err := engDelete(ctx, eng, id2); err != nil {
+		t.Fatalf("Delete id2: %v", err)
+	}
+
+	ist := eng.IndexStats()
+	if ist.LiveRuns != 1 || ist.Tombstones != 1 || ist.NumSprigs != 4 || ist.Capacity < 64 || ist.AllocatedBytes <= 0 {
+		t.Fatalf("Engine.IndexStats = %+v", ist)
+	}
+	if ist.MaxSprigFillRatio <= 0 || ist.MaxSprigFillRatio > 1 {
+		t.Fatalf("MaxSprigFillRatio = %v, want in (0, 1]", ist.MaxSprigFillRatio)
+	}
+
+	// Delete id1 so all slabs become free, then verify runMaintenanceOnce releases
+	// excess idle slabs both when unfenced and when fenced (follower mode).
+	if err := engDelete(ctx, eng, id1); err != nil {
+		t.Fatalf("Delete id1: %v", err)
+	}
+	if _, _, _, err := eng.Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	eng.runMaintenanceOnce()
+	ss := eng.SlabStats()
+	if ss.ReleasedSlabs == 0 {
+		t.Fatalf("expected fenced runMaintenanceOnce to release excess idle slabs (TotalSlabs=%d FreeSlabs=%d ReleasedSlabs=%d)",
+			ss.TotalSlabs, ss.FreeSlabs, ss.ReleasedSlabs)
+	}
+}
+
+func TestRunIndexAutoScaleNumSprigs(t *testing.T) {
+	cases := []struct {
+		maxRuns    int
+		wantSprigs int
+	}{
+		{maxRuns: 1, wantSprigs: 1},
+		{maxRuns: 100, wantSprigs: 1},
+		{maxRuns: 4096, wantSprigs: 1},
+		{maxRuns: 4097, wantSprigs: 2},
+		{maxRuns: 8192, wantSprigs: 2},
+		{maxRuns: 8193, wantSprigs: 4},
+		{maxRuns: 16384, wantSprigs: 4},
+		{maxRuns: DefaultMaxRuns, wantSprigs: 32},
+		{maxRuns: 524288, wantSprigs: 128},
+		{maxRuns: 1_000_000, wantSprigs: 128},
+	}
+
+	for _, tc := range cases {
+		if got := defaultNumSprigsFor(tc.maxRuns); got != tc.wantSprigs {
+			t.Errorf("defaultNumSprigsFor(%d) = %d, want %d", tc.maxRuns, got, tc.wantSprigs)
+		}
+		layout, err := computeRunIndexLayout(tc.maxRuns, 0)
+		if err != nil {
+			t.Fatalf("computeRunIndexLayout(%d, 0): %v", tc.maxRuns, err)
+		}
+		if layout.numSprigs != tc.wantSprigs {
+			t.Errorf("computeRunIndexLayout(%d, 0).numSprigs = %d, want %d", tc.maxRuns, layout.numSprigs, tc.wantSprigs)
+		}
+	}
+
+	// Explicit numSprigs > 0 must still be honored (rounded up to power of 2).
+	for _, tc := range []struct {
+		maxRuns    int
+		explicit   int
+		wantSprigs int
+	}{
+		{maxRuns: 4096, explicit: 8, wantSprigs: 8},
+		{maxRuns: 4096, explicit: 3, wantSprigs: 4},
+		{maxRuns: DefaultMaxRuns, explicit: 1, wantSprigs: 1},
+		{maxRuns: DefaultMaxRuns, explicit: DefaultIndexSprigs, wantSprigs: DefaultIndexSprigs},
+	} {
+		layout, err := computeRunIndexLayout(tc.maxRuns, tc.explicit)
+		if err != nil {
+			t.Fatalf("computeRunIndexLayout(%d, %d): %v", tc.maxRuns, tc.explicit, err)
+		}
+		if layout.numSprigs != tc.wantSprigs {
+			t.Errorf("computeRunIndexLayout(%d, %d).numSprigs = %d, want %d", tc.maxRuns, tc.explicit, layout.numSprigs, tc.wantSprigs)
+		}
+	}
+
+	// Verify ResolveRunSizing and Engine default to numSprigs == 0 (auto-scaled).
+	maxRuns, numSprigs, _ := ResolveRunSizing(WithMaxRuns(16384))
+	if maxRuns != 16384 || numSprigs != 0 {
+		t.Fatalf("ResolveRunSizing(WithMaxRuns(16384)) = (%d, %d), want (16384, 0)", maxRuns, numSprigs)
+	}
+	est16K, err := EstimateRunIndexBytes(maxRuns, numSprigs)
+	if err != nil {
+		t.Fatalf("EstimateRunIndexBytes: %v", err)
+	}
+	eng, err := New(
+		WithArenaBytes(4<<20),
+		WithMaxRuns(16384),
+		WithKeyTTL(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+	ist := eng.IndexStats()
+	if ist.NumSprigs != 4 || ist.AllocatedBytes != est16K {
+		t.Fatalf("Engine(WithMaxRuns(16384)) IndexStats = (NumSprigs=%d, AllocatedBytes=%d), want (4, %d)",
+			ist.NumSprigs, ist.AllocatedBytes, est16K)
+	}
+}
+
+func TestRunIndexLemireNonPowerOfTwoBucketsAndUnlink(t *testing.T) {
+	// Single sprig with 200 slots -> 250 buckets (not a power of 2).
+	const capSlots = 200
+	idx, err := NewRunIndex(capSlots, 1, 30)
+	if err != nil {
+		t.Fatalf("NewRunIndex: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	spPtr := idx.sprigs.Load()
+	sp := &(*spPtr)[0]
+	if sp.numBuckets != 250 {
+		t.Fatalf("numBuckets = %d, want 250 (1.25x of 200)", sp.numBuckets)
+	}
+	if sp.numBuckets&(sp.numBuckets-1) == 0 {
+		t.Fatalf("expected non-power-of-2 numBuckets, got %d", sp.numBuckets)
+	}
+
+	rng := sim.NewRand(20261207)
+	ids := make([]ulid.ULID, capSlots)
+	bucketCounts := make([]int, sp.numBuckets)
+
+	for i := 0; i < capSlots; i++ {
+		id := rng.NewULID(uint64(1_700_000_000_000 + i*100))
+		ids[i] = id
+		s, bi, ok := idx.tryLockSprig(id)
+		if !ok {
+			t.Fatalf("tryLockSprig(%d) failed", i)
+		}
+		if bi >= s.numBuckets {
+			s.mu.Unlock()
+			t.Fatalf("bucketIndex %d out of range [0, %d)", bi, s.numBuckets)
+		}
+		bucketCounts[bi]++
+		slot, err := s.allocSlotLocked(100, idx.tombstoneTTLSec)
+		if err != nil {
+			s.mu.Unlock()
+			t.Fatalf("allocSlotLocked(%d): %v", i, err)
+		}
+		s.insertNewLocked(bi, slot, makeRunIndexEntry(id, uint64(i+1), 1, TierHot, false))
+		s.liveCount.Store(s.liveCount.Load() + 1)
+		s.mu.Unlock()
+	}
+
+	// Verify reasonable distribution across non-pow2 buckets and that collisions
+	// actually occur (so chain traversal and unlinkHashLocked are exercised).
+	nonEmpty := 0
+	withCollisions := 0
+	for _, c := range bucketCounts {
+		if c > 0 {
+			nonEmpty++
+		}
+		if c >= 2 {
+			withCollisions++
+		}
+	}
+	if nonEmpty < 100 {
+		t.Fatalf("poor Lemire bucket distribution: only %d/%d buckets populated for %d keys", nonEmpty, sp.numBuckets, capSlots)
+	}
+	if withCollisions == 0 {
+		t.Fatalf("expected at least some hash collisions in %d keys across %d buckets", capSlots, sp.numBuckets)
+	}
+
+	// Every inserted key must be found with exact handle.
+	for i, id := range ids {
+		ent, ok := idx.Lookup(id)
+		if !ok || !ent.IsLive() || ent.HotHandle() != uint64(i+1) {
+			t.Fatalf("Lookup(%d) = (%+v, %v), want live handle %d", i, ent, ok, i+1)
+		}
+	}
+
+	// Delete all keys -> tombstones, then reclaim all via new inserts after TTL
+	// to exercise unlinkHashLocked across head, middle, and tail of every chain.
+	for i, id := range ids {
+		oldH, gen, wasLive := idx.Delete(id, 100+uint32(i%10))
+		if !wasLive || oldH != SlabHandle(i+1) || gen != 2 {
+			t.Fatalf("Delete(%d) = (%d, %d, %v), want (%d, 2, true)", i, oldH, gen, wasLive, i+1)
+		}
+	}
+
+	newIDs := make([]ulid.ULID, capSlots)
+	for i := 0; i < capSlots; i++ {
+		nid := rng.NewULID(uint64(1_700_010_000_000 + i*100))
+		newIDs[i] = nid
+		s, bi, ok := idx.tryLockSprig(nid)
+		if !ok {
+			t.Fatalf("tryLockSprig(new %d) failed", i)
+		}
+		slot, err := s.allocSlotLocked(500, idx.tombstoneTTLSec)
+		if err != nil {
+			s.mu.Unlock()
+			t.Fatalf("allocSlotLocked(new %d): %v", i, err)
+		}
+		s.insertNewLocked(bi, slot, makeRunIndexEntry(nid, uint64(1000+i), 1, TierHot, false))
+		s.liveCount.Store(s.liveCount.Load() + 1)
+		s.mu.Unlock()
+	}
+
+	// All original keys must be cleanly unlinked and gone; all new keys must be found.
+	for i, id := range ids {
+		if ent, ok := idx.Lookup(id); ok {
+			t.Fatalf("old key %d still present after unlink/reclaim: %+v", i, ent)
+		}
+	}
+	for i, nid := range newIDs {
+		ent, ok := idx.Lookup(nid)
+		if !ok || !ent.IsLive() || ent.HotHandle() != uint64(1000+i) {
+			t.Fatalf("Lookup(new %d) = (%+v, %v), want live handle %d", i, ent, ok, 1000+i)
+		}
+	}
+
+	// Delete and explicitly unlink all new keys, then verify every bucket head is 0.
+	for _, nid := range newIDs {
+		idx.Delete(nid, 600)
+	}
+	sp.mu.Lock()
+	reclaimed := sp.reclaimExpiredLocked(700, idx.tombstoneTTLSec, capSlots, true)
+	if reclaimed != capSlots {
+		sp.mu.Unlock()
+		t.Fatalf("reclaimExpiredLocked = %d, want %d", reclaimed, capSlots)
+	}
+	for bi, head := range sp.buckets {
+		if head != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("bucket[%d] = %d after reclaiming all entries, want 0", bi, head)
+		}
+	}
+	sp.mu.Unlock()
 }

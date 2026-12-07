@@ -67,7 +67,6 @@ func (h *crashEnv) open() {
 		WithArenaBytes(64 << 20),
 		WithMaxRuns(16 << 10),
 		WithKeyTTL(24 * time.Hour),
-		WithClaimTTL(24 * time.Hour),
 		WithWALStore(h.walFS, wal.WithSegmentBytes(256<<10)),
 		WithColdStore(h.coldStore, cold.WithSyncIO(true)),
 	}
@@ -245,14 +244,9 @@ func TestDeleteTombstoneWaitsForWAL(t *testing.T) {
 		h.mustStep(r1, []byte(`"durable"`))
 		return
 	}
-	res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, "K"))
-	if err != nil || res.Status != statestore.TTLKeyTombstone || res.Value != r1 {
-		t.Fatalf("key of deleted run = (%+v, %v), want a tombstone for %s", res, err, r1)
-	}
-	r2 := h.newID()
-	sec, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(r2, h.acct, h.fn, "K", []byte(`{"name":"again"}`)))
-	if !errors.Is(err, statestore.ErrTombstoned) || sec.TombstoneID != r1 {
-		t.Fatalf("Create with the key of deleted run = (%s, %v), want ErrTombstoned for %s", sec.TombstoneID, err, r1)
+	// Run was durably deleted; verify it is no longer present.
+	if _, err := engLoadAll(h.ctx, h.eng, r1); !errors.Is(err, statestore.ErrNotFound) {
+		t.Fatalf("LoadAll(deleted run) = %v, want ErrNotFound", err)
 	}
 }
 
@@ -586,8 +580,8 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		if _, err := engAppendItem(h.ctx, h.eng, deltas[i], "s2", []byte(`"delta"`), 0); err != nil {
 			t.Fatalf("AppendItem: %v", err)
 		}
-		if ent, _ := h.eng.IndexLookup(deltas[i]); ent.TierState != TierColdWithHotDelta {
-			t.Fatalf("woken run tier = %d, want TierColdWithHotDelta", ent.TierState)
+		if ent, _ := h.eng.IndexLookup(deltas[i]); ent.TierState() != TierColdWithHotDelta {
+			t.Fatalf("woken run tier = %d, want TierColdWithHotDelta", ent.TierState())
 		}
 	}
 	hot := make([]ulid.ULID, hotRuns)
@@ -607,8 +601,8 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		t.Fatalf("FlushAgedRuns flushed %d runs, want %d", got, hotRuns+deltaRuns)
 	}
 	for _, id := range append(hot, deltas...) {
-		if ent, _ := h.eng.IndexLookup(id); ent.TierState != TierCold {
-			t.Fatalf("run %s tier = %d after one pass, want TierCold", id, ent.TierState)
+		if ent, _ := h.eng.IndexLookup(id); ent.TierState() != TierCold {
+			t.Fatalf("run %s tier = %d after one pass, want TierCold", id, ent.TierState())
 		}
 	}
 	if max := int64(deltaRuns + 16); syncs > max {

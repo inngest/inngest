@@ -56,3 +56,31 @@ func (o *osFile) Preallocate(size int64) error {
 	}
 	return allocErr
 }
+
+// AdviseDontNeed hints via posix_fadvise(POSIX_FADV_DONTNEED) that pages in
+// [off, off+length) (or the whole file when length == 0) can be evicted from
+// the OS page cache.
+func (o *osFile) AdviseDontNeed(off, length int64) error {
+	if off < 0 || length < 0 {
+		return nil
+	}
+	raw, err := o.f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var advErr error
+	if err := raw.Control(func(fd uintptr) {
+		for {
+			advErr = unix.Fadvise(int(fd), off, length, unix.FADV_DONTNEED)
+			if !errors.Is(advErr, unix.EINTR) {
+				break
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	if errors.Is(advErr, unix.EOPNOTSUPP) || errors.Is(advErr, unix.ENOSYS) {
+		return nil
+	}
+	return advErr
+}

@@ -222,20 +222,21 @@ type leaderGauges struct {
 // leader is still within its leadership grace window.
 func (c *RaftCoordinator) computeLeaderGauges(nowMono time.Duration) leaderGauges {
 	var g leaderGauges
-	if !c.IsLeader() {
-		return g
-	}
-	graceUntil := c.leases.LeaderGraceUntil()
-	if nowMono < graceUntil {
-		return g
-	}
-
 	c.leaderMu.Lock()
+	_, active := c.activeLeaderTerm()
+	if !active || c.leases == nil {
+		c.leaderMu.Unlock()
+		return g
+	}
+	snap := c.leases.Snapshot()
 	leaderSince := c.leaderSinceMono
 	c.leaderMu.Unlock()
+	if !snap.IsLeader || nowMono < snap.GraceUntil {
+		return g
+	}
 
 	tbl := c.Table()
-	reports := c.leases.LatestReports()
+	reports := snap.Reports
 	liveNodes := make(map[string]bool, len(tbl.Nodes))
 
 	for id, row := range tbl.Nodes {
@@ -307,6 +308,7 @@ func (c *RaftCoordinator) flushMetrics(ctx context.Context, open bool) {
 		nonvoters   int64
 	)
 	if open && c.raft != nil {
+		c.pruneRemovedState(c.clock.MonoNow())
 		state = c.raft.State()
 		_, id := c.raft.LeaderWithID()
 		leaderKnown = id != ""

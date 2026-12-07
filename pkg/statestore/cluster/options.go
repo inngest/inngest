@@ -113,8 +113,8 @@ func WithKeyTTL(d time.Duration) NodeOption {
 	}
 }
 
-// WithClaimTTL configures the retention TTL for fencing leases on every mounted
-// run shard.
+// WithClaimTTL is deprecated and retained as a no-op for configuration
+// compatibility; durable per-run claim leases were removed from the Run engine.
 func WithClaimTTL(d time.Duration) NodeOption {
 	return func(c *NodeConfig) {
 		c.ClaimTTL = d

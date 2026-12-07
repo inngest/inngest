@@ -19,6 +19,9 @@ type fsm RaftCoordinator
 
 func (f *fsm) Apply(l *raft.Log) any {
 	c := (*RaftCoordinator)(f)
+	if hookPtr := c.onBeforeFSMApply.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)(l)
+	}
 	cmd, err := cluster.DecodeCommand(l.Data)
 	if err != nil {
 		c.metrics.events.Inc(evCommands, "unknown", "decode_error")
@@ -27,6 +30,10 @@ func (f *fsm) Apply(l *raft.Log) any {
 	kind := string(cmd.Type)
 	if kind == "" {
 		kind = "unknown"
+	}
+	if cmd.ExpectedRaftTerm != 0 && l.Term != cmd.ExpectedRaftTerm {
+		c.metrics.events.Inc(evCommands, kind, "rejected")
+		return applyResult{err: cluster.ErrNotLeader}
 	}
 
 	c.mu.Lock()

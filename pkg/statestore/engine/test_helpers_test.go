@@ -29,39 +29,12 @@ const (
 	testMetaFlagHasAI     uint8 = 1 << 1
 )
 
-// testLease is a small generic lease handle for internal engine tests.
-type testLease struct {
-	acquired bool
-	token    uint64
-	release  func(context.Context) error
-}
-
-func (l testLease) Claimed() bool { return l.acquired }
-
-func (l testLease) Release(ctx context.Context) error {
-	if l.release == nil {
-		return nil
-	}
-	return l.release(ctx)
-}
-
 func testKey128Explicit(acct uuid.UUID, key string) statestore.Key128 {
 	return statestore.Key128(digestExplicitKey(auxDomainIdemExplicit, acct, key))
 }
 
 func testKey128Implicit(acct, fn uuid.UUID, id ulid.ULID) statestore.Key128 {
 	return statestore.Key128(digestImplicitKey(auxDomainIdemImplicit, acct, fn, id))
-}
-
-func testClaimKey128(acct, fn uuid.UUID, id ulid.ULID, key string) statestore.Key128 {
-	if key != "" {
-		return statestore.Key128(digestExplicitKey(auxDomainClaimExplicit, acct, key))
-	}
-	return statestore.Key128(digestImplicitKey(auxDomainClaimImplicit, acct, fn, id))
-}
-
-func testClaimKeyGeneric(acct, fn uuid.UUID, id ulid.ULID, key string) claimKey {
-	return claimKey(testClaimKey128(acct, fn, id, key))
 }
 
 func testKeysGeneric(id ulid.ULID, acct, fn uuid.UUID, key string) statestore.RecordKeys {
@@ -149,62 +122,6 @@ func testExtractTag(raw []byte) string {
 		return ""
 	}
 	return s
-}
-
-func (s *idemStore) lookupExplicit(acct uuid.UUID, key string, nowMS int64) (ulid.ULID, bool, bool) {
-	if key == "" {
-		return ulid.ULID{}, false, false
-	}
-	return s.lookupKey(explicitIdemKey(acct, key), nowMS)
-}
-
-func (s *claimStore) tryClaimGeneric(ck claimKey, nowMS int64) (testLease, error) {
-	lease, err := s.tryClaimKey(ck, nowMS)
-	if err != nil {
-		return testLease{}, err
-	}
-	if !lease.Acquired {
-		return testLease{}, nil
-	}
-	tok := lease.Token
-	return testLease{
-		acquired: true,
-		token:    tok,
-		release: func(_ context.Context) error {
-			return s.releaseKey(ck, tok)
-		},
-	}, nil
-}
-
-func (s *claimStore) claimGeneric(ck claimKey, nowMS int64) testLease {
-	c, err := s.tryClaimGeneric(ck, nowMS)
-	if err != nil {
-		return testLease{}
-	}
-	return c
-}
-
-func engAcquireLease(ctx context.Context, eng *Engine, ck statestore.Key128) (testLease, uint64, error) {
-	lease, err := eng.AcquireLease(ctx, ck)
-	if err != nil {
-		return testLease{}, 0, err
-	}
-	if !lease.Acquired {
-		return testLease{}, 0, nil
-	}
-	tok := lease.Token
-	return testLease{
-		acquired: true,
-		token:    tok,
-		release: func(relCtx context.Context) error {
-			return eng.ReleaseLease(relCtx, ck, tok)
-		},
-	}, tok, nil
-}
-
-func engClaim(ctx context.Context, eng *Engine, ck statestore.Key128) (testLease, error) {
-	c, _, err := engAcquireLease(ctx, eng, ck)
-	return c, err
 }
 
 func engAppendItem(ctx context.Context, eng *Engine, id ulid.ULID, itemID string, data []byte, metaSizeDelta int64) (bool, error) {

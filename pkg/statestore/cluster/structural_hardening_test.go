@@ -950,14 +950,14 @@ func TestClientCreateNearMaxSmallFrameRoutesToBulkLane(t *testing.T) {
 
 	// Small run (< 224 KiB): must use small control lane.
 	smallID := gateRunID(uint64(clk.NowMS()), 1)
-	_, err = extCreate(ctx, cli, gateCreateState(smallID, "small-create", 128))
+	_, err = extCreate(ctx, cli, gateCreateState(smallID, "", 128))
 	require.NoError(t, err)
 	require.Equal(t, int32(1), spy.smallCall.Load())
 	require.Equal(t, int32(0), spy.bulkCall.Load())
 
 	// Near-limit run (~235 KiB, between 224 KiB and 256 KiB): must use bulk lane!
 	nearLimitID := gateRunID(uint64(clk.NowMS()), 2)
-	cs := gateCreateState(nearLimitID, "near-limit-create", 0)
+	cs := gateCreateState(nearLimitID, "", 0)
 	bigPayload := `{"data":"` + strings.Repeat("x", 235*1024) + `"}`
 	cs.Events = []json.RawMessage{json.RawMessage(bigPayload)}
 	_, err = extCreate(ctx, cli, cs)

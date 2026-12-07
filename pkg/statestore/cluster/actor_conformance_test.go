@@ -440,16 +440,13 @@ func newActorNode(
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxOverflowBytes(32<<20),
 		engine.WithMaxRuns(1024),
-		engine.WithAuxMaxEntries(2048),
 		engine.WithColdStore(sim.NewSimFS(sim.NewRand(seed+100)), cold.WithSyncIO(true)),
-		engine.WithAuxSpillStore(sim.NewSimFS(sim.NewRand(seed+200))),
 		engine.WithSharedWAL(walCoord),
 		engine.WithReclaimHookWithLSN(reclaimer.Hook),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	addr := nodeID + ":9000"
@@ -986,7 +983,6 @@ func runActorChaosSeed(t *testing.T, seed uint64, rec *actorTraceRecorder) {
 			engine.WithArenaBytes(4 << 20),
 			engine.WithMaxOverflowBytes(4 << 20),
 			engine.WithMaxRuns(256),
-			engine.WithAuxMaxEntries(512),
 		},
 	})
 	gc.waitAllShardsOpen(30 * time.Second)

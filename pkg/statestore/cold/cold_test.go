@@ -2496,8 +2496,8 @@ func TestColdRecoverTwoPageBlockBitRot(t *testing.T) {
 		if _, err := st2.Recover(); err != nil {
 			t.Fatalf("Recover(uncommitted zero Page 1) unexpected err = %v", err)
 		}
-		if m, ok := st2.BlockMetaCopy(1); !ok || m.State != cold.BlockFree {
-			t.Fatalf("block 1 meta = (%+v, %v), want BlockFree", m, ok)
+		if m, ok := st2.BlockMetaCopy(1); ok {
+			t.Fatalf("block 1 meta = (%+v, %v), want retired (removed)", m, ok)
 		}
 	})
 }
@@ -4099,6 +4099,160 @@ func TestColdDefragKeepsDeltaOfNewestManifestUntilTombstoneDurable(t *testing.T)
 	}
 }
 
+// writeCompactedManifestRun writes a large run and 255 deltas.  the last
+// AppendDelta compacts the run into a new manifest in its own sealed block.
+// it returns the run and the loc and generation of that manifest.
+func writeCompactedManifestRun(t *testing.T, st *cold.Store, clk *sim.SimClock, rng *sim.Rand) (*cold.ColdRunData, cold.ColdLoc, uint32) {
+	t.Helper()
+	run := makeRunData(rng, uint64(clk.NowMS()), 1, 512, 256, 256, 512, []int{300 << 10})
+	loc, err := st.WriteRun(run)
+	if err != nil {
+		t.Fatalf("WriteRun: %v", err)
+	}
+	gen := uint32(1)
+	appendOne := func(i int) {
+		gen++
+		step := cold.ColdStep{
+			ID:   fmt.Sprintf("d-%03d", i),
+			Data: rng.Bytes(1024),
+		}
+		next, err := st.AppendDelta(loc, gen, rng.Bytes(512), nil, []cold.ColdStep{step}, cold.Summary{})
+		if err != nil {
+			t.Fatalf("AppendDelta %d: %v", i, err)
+		}
+		loc = next
+	}
+	// 254 deltas give 255 segments, so the next AppendDelta compacts.
+	for i := 0; i < 254; i++ {
+		appendOne(i)
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(before compaction): %v", err)
+	}
+	preCompactLoc := loc
+	appendOne(254)
+	if loc.BlockID() == preCompactLoc.BlockID() {
+		t.Fatalf("setup: compacted manifest is in block %d with the previous manifest", loc.BlockID())
+	}
+	if err := st.SealActiveBlock(); err != nil {
+		t.Fatalf("SealActiveBlock(compacted manifest): %v", err)
+	}
+	return run, loc, gen
+}
+
+// defragDeletedRunBlock pins every other sealed block so DefragOneBlock picks
+// target.  the callbacks report every run as not live, as the engine does once
+// the WAL record of a Delete is durable.
+func defragDeletedRunBlock(t *testing.T, st *cold.Store, target uint32) (cold.DefragResult, error) {
+	t.Helper()
+	for id := uint32(1); id < 256; id++ {
+		if id == target {
+			continue
+		}
+		if m, ok := st.BlockMetaCopy(id); ok && m.State == cold.BlockSealed {
+			if err := st.PinBlock(id); err != nil {
+				t.Fatalf("PinBlock(%d): %v", id, err)
+			}
+			defer st.UnpinBlock(id)
+		}
+	}
+	return st.DefragOneBlock(cold.DefragCallbacks{
+		IsLive: func(ulid.ULID, uint32, cold.ColdLoc) bool { return false },
+		LookupCurrentLoc: func(ulid.ULID) (cold.ColdLoc, uint32, bool) {
+			return 0, 0, false
+		},
+		IsTombstoneNeeded: func(id ulid.ULID, _ uint32) bool {
+			return st.HasOnDiskBlocks(id)
+		},
+	})
+}
+
+// TestColdDefragKeepsManifestOfDeletedRunUntilTombstoneDurable checks that
+// defrag does not recycle the block with the newest manifest of a deleted run
+// while its tombstone is pending.  the older manifest references compacted
+// deltas, so Recover fails after a crash if that block is recycled.
+func TestColdDefragKeepsManifestOfDeletedRunUntilTombstoneDurable(t *testing.T) {
+	st, fs, clk, rng := newTestEnv(t, 424_242)
+	run, manLoc, manGen := writeCompactedManifestRun(t, st, clk, rng)
+
+	if _, _, err := st.DeleteRun(run.RunID, manGen+1, manLoc); err != nil {
+		t.Fatalf("DeleteRun: %v", err)
+	}
+	if got := st.PendingTombstones(); got != 1 {
+		t.Fatalf("PendingTombstones = %d, want 1", got)
+	}
+
+	if _, err := defragDeletedRunBlock(t, st, manLoc.BlockID()); !errors.Is(err, cold.ErrDefragAborted) {
+		t.Fatalf("DefragOneBlock with a pending tombstone err = %v, want ErrDefragAborted", err)
+	}
+	if meta, ok := st.BlockMetaCopy(manLoc.BlockID()); !ok || meta.State != cold.BlockSealed {
+		t.Fatalf("manifest block meta = (%+v, %v), want BlockSealed", meta, ok)
+	}
+
+	// the crash loses the pending tombstone.  the WAL replays the Delete.
+	fs.Crash(sim.PowerLossDropAll)
+	st2, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
+	if err != nil {
+		t.Fatalf("Open after crash: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	rec, err := st2.Recover()
+	if err != nil {
+		t.Fatalf("Recover after crash: %v", err)
+	}
+	rr, ok := rec.LiveRuns[run.RunID]
+	if !ok || rr.Generation != manGen || rr.Loc != manLoc {
+		t.Fatalf("recovered run = (%+v, %v), want generation %d at %v", rr, ok, manGen, manLoc)
+	}
+	got, err := st2.ReadRun(rr.Loc)
+	if err != nil {
+		t.Fatalf("ReadRun after crash: %v", err)
+	}
+	if want := len(run.Steps) + 255; len(got.Steps) != want {
+		t.Fatalf("recovered run has %d steps, want %d", len(got.Steps), want)
+	}
+}
+
+// TestColdDefragDropsManifestOfDeletedRunOnceTombstoneDurable checks that
+// defrag drops the newest manifest of a deleted run and recycles its block
+// once the tombstone is durable, and that the run stays deleted after a crash.
+func TestColdDefragDropsManifestOfDeletedRunOnceTombstoneDurable(t *testing.T) {
+	st, fs, clk, rng := newTestEnv(t, 424_243)
+	run, manLoc, manGen := writeCompactedManifestRun(t, st, clk, rng)
+
+	if _, _, err := st.DeleteRun(run.RunID, manGen+1, manLoc); err != nil {
+		t.Fatalf("DeleteRun: %v", err)
+	}
+	if _, err := st.FlushTombstones(); err != nil {
+		t.Fatalf("FlushTombstones: %v", err)
+	}
+
+	res, err := defragDeletedRunBlock(t, st, manLoc.BlockID())
+	if err != nil {
+		t.Fatalf("DefragOneBlock with a durable tombstone: %v", err)
+	}
+	if res.BlockID != manLoc.BlockID() || res.RecordsDropped == 0 || res.NewEpoch <= res.OldEpoch {
+		t.Fatalf("defrag result = %+v, want block %d recycled with its manifest dropped", res, manLoc.BlockID())
+	}
+	if meta, ok := st.BlockMetaCopy(manLoc.BlockID()); !ok || meta.State != cold.BlockFree {
+		t.Fatalf("manifest block meta = (%+v, %v), want BlockFree", meta, ok)
+	}
+
+	fs.Crash(sim.PowerLossDropAll)
+	st2, err := cold.Open(fs, cold.WithClock(clk), cold.WithSyncIO(true))
+	if err != nil {
+		t.Fatalf("Open after crash: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	rec, err := st2.Recover()
+	if err != nil {
+		t.Fatalf("Recover after crash: %v", err)
+	}
+	if _, ok := rec.LiveRuns[run.RunID]; ok {
+		t.Fatalf("deleted run %v came back after defrag dropped its manifest", run.RunID)
+	}
+}
+
 // TestColdDefragCoalescedBatchAndOffLockReads checks that DefragOneBlock
 // coalesces live RecNormalRun reads and writes into chunks of at most 1 MiB,
 // and that ReadMetadata, ReadRun, Stats and HasOnDiskBlocks run off s.mu while
@@ -4884,8 +5038,8 @@ func TestColdRecoverTornUncommittedJumboStartsCleanly(t *testing.T) {
 			t.Fatalf("recovered %d runs, want 1", len(rec.LiveRuns))
 		}
 		for _, id := range []uint32{10, 11, 12} {
-			if m, ok := st2.BlockMetaCopy(id); !ok || m.State != cold.BlockFree {
-				t.Fatalf("block %d meta = (%+v, %v), want BlockFree", id, m, ok)
+			if m, ok := st2.BlockMetaCopy(id); ok {
+				t.Fatalf("block %d meta = (%+v, %v), want retired (removed)", id, m, ok)
 			}
 		}
 	})
@@ -6470,4 +6624,155 @@ func TestColdDefragDoesNotRecycleDeltaCoveredOnlyByStaleTombstone(t *testing.T) 
 		t.Fatalf("ReadRun(M3): %v", err)
 	}
 	assertRunDataEqual(t, got, &want)
+}
+
+func TestColdRecoverDoesNotResetRecycledBlockEpochToOne(t *testing.T) {
+	cases := []struct {
+		name      string
+		writeTorn func(t *testing.T, fs *sim.SimFS, filename string)
+	}{
+		{
+			name: "short_torn_page0_under_2_pages",
+			writeTorn: func(t *testing.T, fs *sim.SimFS, filename string) {
+				t.Helper()
+				f, err := fs.Open(filename)
+				if err != nil {
+					t.Fatalf("Open(%s): %v", filename, err)
+				}
+				torn := make([]byte, cold.PageSize)
+				copy(torn[0:4], []byte("TORN"))
+				if _, err := f.Pwrite(torn, 0); err != nil {
+					t.Fatalf("Pwrite(%s): %v", filename, err)
+				}
+				if err := f.Truncate(cold.PageSize); err != nil {
+					t.Fatalf("Truncate(%s): %v", filename, err)
+				}
+				if err := f.Fdatasync(); err != nil {
+					t.Fatalf("Fdatasync(%s): %v", filename, err)
+				}
+				_ = f.Close()
+			},
+		},
+		{
+			name: "two_page_torn_page0_zero_page1",
+			writeTorn: func(t *testing.T, fs *sim.SimFS, filename string) {
+				t.Helper()
+				f, err := fs.Open(filename)
+				if err != nil {
+					t.Fatalf("Open(%s): %v", filename, err)
+				}
+				torn := make([]byte, 2*cold.PageSize)
+				copy(torn[0:4], []byte("TORN"))
+				if _, err := f.Pwrite(torn, 0); err != nil {
+					t.Fatalf("Pwrite(%s): %v", filename, err)
+				}
+				if err := f.Truncate(2 * cold.PageSize); err != nil {
+					t.Fatalf("Truncate(%s): %v", filename, err)
+				}
+				if err := f.Fdatasync(); err != nil {
+					t.Fatalf("Fdatasync(%s): %v", filename, err)
+				}
+				_ = f.Close()
+			},
+		},
+		{
+			name: "jumbo_sized_torn_page0_non_record_page1",
+			writeTorn: func(t *testing.T, fs *sim.SimFS, filename string) {
+				t.Helper()
+				f, err := fs.Open(filename)
+				if err != nil {
+					t.Fatalf("Open(%s): %v", filename, err)
+				}
+				torn := make([]byte, 64<<10)
+				copy(torn[0:4], []byte("TORN"))
+				copy(torn[cold.PageSize:cold.PageSize+8], []byte("JUMBODAT"))
+				if _, err := f.Pwrite(torn, 0); err != nil {
+					t.Fatalf("Pwrite(%s): %v", filename, err)
+				}
+				if err := f.Truncate(int64(len(torn))); err != nil {
+					t.Fatalf("Truncate(%s): %v", filename, err)
+				}
+				if err := f.Fdatasync(); err != nil {
+					t.Fatalf("Fdatasync(%s): %v", filename, err)
+				}
+				_ = f.Close()
+			},
+		},
+	}
+
+	for ci, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, fs, clk, rng := newTestEnv(t, uint64(98_300+ci))
+
+			// Write a run to block 1 (epoch 1), seal it, delete it, and defrag so
+			// block 1 recycles to BlockEpoch >= 2.
+			run1 := makeRunData(rng, uint64(clk.NowMS()), 1, 256, 128, 128, 256, []int{2048})
+			loc1, err := st.WriteRun(run1)
+			if err != nil {
+				t.Fatalf("WriteRun(run1): %v", err)
+			}
+			block1 := loc1.BlockID()
+			if err := st.SealActiveBlock(); err != nil {
+				t.Fatalf("SealActiveBlock: %v", err)
+			}
+			if _, _, err := st.DeleteRun(run1.RunID, run1.Generation, loc1); err != nil {
+				t.Fatalf("DeleteRun: %v", err)
+			}
+			if _, err := st.FlushTombstones(); err != nil {
+				t.Fatalf("FlushTombstones: %v", err)
+			}
+			if _, err := st.DefragOneBlock(cold.DefragCallbacks{
+				IsLive:            func(ulid.ULID, uint32, cold.ColdLoc) bool { return false },
+				IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return false },
+			}); err != nil {
+				t.Fatalf("DefragOneBlock: %v", err)
+			}
+			metaBefore, ok := st.BlockMetaCopy(block1)
+			if !ok || metaBefore.State != cold.BlockFree || metaBefore.BlockEpoch < 2 {
+				t.Fatalf("recycled block %d meta = (%+v, %v), want BlockFree with BlockEpoch >= 2", block1, metaBefore, ok)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Tear Page 0 of the recycled block file so Recover cannot parse its prior epoch.
+			blockName := fmt.Sprintf("blk-%06d.dat", block1)
+			tc.writeTorn(t, fs, blockName)
+			if err := fs.SyncDir(); err != nil {
+				t.Fatalf("SyncDir: %v", err)
+			}
+
+			st2, rec, err := recoverFresh(t, fs, clk)
+			if err != nil {
+				t.Fatalf("Recover: %v", err)
+			}
+			if len(rec.LiveRuns) != 0 {
+				t.Fatalf("LiveRuns = %d, want 0", len(rec.LiveRuns))
+			}
+
+			// The torn recycled block must be retired (removed) rather than reset to BlockEpoch == 1.
+			if m, exists := st2.BlockMetaCopy(block1); exists {
+				t.Fatalf("torn recycled block %d was kept with meta %+v (epoch=%d), want retired", block1, m, m.BlockEpoch)
+			}
+			names, err := fs.List()
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			for _, name := range names {
+				if name == blockName {
+					t.Fatalf("torn recycled block file %s still exists on disk after Recover", blockName)
+				}
+			}
+
+			// Subsequent writes must allocate a fresh BlockID > block1, never reusing block1@epoch1.
+			run2 := makeRunData(rng, uint64(clk.NowMS()+1), 1, 256, 128, 128, 256, []int{2048})
+			loc2, err := st2.WriteRun(run2)
+			if err != nil {
+				t.Fatalf("WriteRun(run2): %v", err)
+			}
+			if loc2.BlockID() == block1 {
+				t.Fatalf("subsequent WriteRun reused retired torn block %d (loc=%v)", block1, loc2)
+			}
+		})
+	}
 }

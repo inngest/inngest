@@ -66,6 +66,7 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 
 	t.Run("hasBootstrapShards includes QueueShardCount", func(t *testing.T) {
 		cfg := base()
+		cfg.Join = []string{"127.0.0.1:9001"}
 		cfg.ReplicationFactor = 3
 		cfg.BootstrapExpect = 2
 		require.ErrorContains(t, cfg.Validate(), "BootstrapExpect")
@@ -119,6 +120,7 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		// 48 * 2 * 4 MiB + 256 MiB = 640 MiB > 512 MiB -> must be rejected by Validate().
 		cfg := base()
 		cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
+		cfg.Join = []string{"127.0.0.1:9001"}
 		cfg.BootstrapExpect = 10
 		cfg.ReplicationFactor = 2
 		cfg.QueueShardCount = 48
@@ -182,16 +184,17 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	nonQueueTCP := (Config{
 		ShardKinds: cluster.NewShardKindSet(cluster.ShardKindRun),
 	}).transportConfig(logger.VoidLogger())
-	require.Zero(t, nonQueueTCP.MaxConcurrentBulkHandlers)
+	require.Equal(t, 256, nonQueueTCP.MaxConcurrentBulkHandlers)
 
 	// Zero-valued ShardKinds with QueueShardCount == 0 (existing Run/Idem/KV-only
-	// clusters) must not be bumped to queue bulk handler concurrency.
+	// clusters) must keep the base bulk handler sizing and not be bumped to
+	// queue ClaimWork headroom.
 	defaultNonQueueTCP := (Config{
 		ShardCount:     16,
 		IdemShardCount: 4,
 		KVShardCount:   4,
 	}).transportConfig(logger.VoidLogger())
-	require.Zero(t, defaultNonQueueTCP.MaxConcurrentBulkHandlers)
+	require.Equal(t, 256, defaultNonQueueTCP.MaxConcurrentBulkHandlers)
 
 	// Bootstrap a 3-node cluster with QueueShardCount=2 and KVShardCount=1.
 	const claimWorkLimit = 600

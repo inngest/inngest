@@ -115,7 +115,6 @@ func newTCPTestCluster(t *testing.T, numRunShards, numIdemShards int) *tcpTestCl
 				engine.WithArenaBytes(16 << 20),
 				engine.WithMaxOverflowBytes(32 << 20),
 				engine.WithMaxRuns(1024),
-				engine.WithAuxMaxEntries(2048),
 			},
 
 			KeyTTL:   24 * time.Hour,
@@ -250,7 +249,6 @@ func newSimTestCluster(t *testing.T, baseMS int64, numRunShards, numIdemShards i
 				engine.WithArenaBytes(16 << 20),
 				engine.WithMaxOverflowBytes(32 << 20),
 				engine.WithMaxRuns(1024),
-				engine.WithAuxMaxEntries(2048),
 			},
 
 			KeyTTL:   24 * time.Hour,
@@ -678,17 +676,17 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		t.Fatalf("full ExecutionState incomplete: events=%d steps=%d stack=%d", len(esFull.Events), len(esFull.Steps), len(esFull.Stack))
 	}
 
-	// FinalizationClaim: acquire -> duplicate blocked -> survives Delete -> release -> re-acquire succeeds.
+	// FinalizationClaim is a documented at-least-once no-op.
 	claim1, err := extClaim(ctx, c, md2)
 	if err != nil || !claim1.Claimed() {
 		t.Fatalf("ClaimFinalization #1: got (%v, %v), want (true, nil)", claim1.Claimed(), err)
 	}
 	claimDup, err := extClaim(ctx, c, md2)
-	if err != nil || claimDup.Claimed() {
-		t.Fatalf("ClaimFinalization duplicate: got (%v, %v), want (false, nil)", claimDup.Claimed(), err)
+	if err != nil || !claimDup.Claimed() {
+		t.Fatalf("ClaimFinalization duplicate no-op: got (%v, %v), want (true, nil)", claimDup.Claimed(), err)
 	}
 
-	// Delete the run and verify finalization claim survives Delete.
+	// Delete the run and verify it is removed cleanly.
 	if err := svc.Delete(ctx, id); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -696,18 +694,12 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	if err != nil || existsAfterDel {
 		t.Fatalf("Exists after Delete: got (%v, %v), want (false, nil)", existsAfterDel, err)
 	}
-	claimAfterDel, err := extClaim(ctx, c, md2)
-	if err != nil || claimAfterDel.Claimed() {
-		t.Fatalf("ClaimFinalization after Delete should remain claimed: got (%v, %v)", claimAfterDel.Claimed(), err)
-	}
 	if err := claim1.Release(ctx); err != nil {
 		t.Fatalf("claim1.Release: %v", err)
 	}
-	claimReacquired, err := extClaim(ctx, c, md2)
-	if err != nil || !claimReacquired.Claimed() {
-		t.Fatalf("ClaimFinalization after Release: got (%v, %v), want (true, nil)", claimReacquired.Claimed(), err)
+	if err := claimDup.Release(ctx); err != nil {
+		t.Fatalf("claimDup.Release: %v", err)
 	}
-	_ = claimReacquired.Release(ctx)
 
 	// Migrate + Delete(WithIsMigration).
 	migID := makeNowRunID(nowMS+1, 9)
@@ -1240,8 +1232,8 @@ func TestClientCodecRoundTrip(t *testing.T) {
 		statestore.ErrInvalidArg,
 		engine.ErrEngineClosed,
 		engine.ErrFenced,
-		engine.ErrIdemFull,
-		engine.ErrClaimFull,
+		engine.ErrIndexFull,
+		engine.ErrOutOfMemory,
 		cluster.ErrClockSkewTooHigh,
 		cluster.ErrEpochMismatch,
 		cluster.ErrInvalidCommand,
@@ -1370,16 +1362,10 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 		t.Fatalf("LoadMetadata: %v", err)
 	}
 
-	// Acquire finalization claim on initial primary.
+	// Acquire no-op finalization claim before and after TransferPrimary.
 	claim1, err := extClaim(ctx, c, md)
 	if err != nil || !claim1.Claimed() {
 		t.Fatalf("ClaimFinalization 1: claimed=%v err=%v", claim1.Claimed(), err)
-	}
-
-	// Competing acquire must see Claimed == false.
-	claimDup, err := extClaim(ctx, c, md)
-	if err != nil || claimDup.Claimed() {
-		t.Fatalf("ClaimFinalization dup: claimed=%v err=%v", claimDup.Claimed(), err)
 	}
 
 	// Planned TransferPrimary to the follower node.
@@ -1392,22 +1378,13 @@ func TestFinalizationClaimReleaseSurvivesTransferPrimary(t *testing.T) {
 		t.Fatalf("TransferPrimary: %v", err)
 	}
 
-	// Claim must still be held on the new primary.
-	claimAfterTransfer, err := extClaim(ctx, c, md)
-	if err != nil || claimAfterTransfer.Claimed() {
-		t.Fatalf("ClaimFinalization after transfer should still be held: claimed=%v err=%v", claimAfterTransfer.Claimed(), err)
-	}
-
-	// Releasing the original claim handle routes to the new primary using the
-	// durable WAL-replicated token and succeeds cleanly!
 	if err := claim1.Release(ctx); err != nil {
 		t.Fatalf("claim1.Release after TransferPrimary: %v", err)
 	}
 
-	// A new finalization claim must now succeed on the new primary.
 	claim2, err := extClaim(ctx, c, md)
 	if err != nil || !claim2.Claimed() {
-		t.Fatalf("ClaimFinalization after Release on new primary: claimed=%v err=%v", claim2.Claimed(), err)
+		t.Fatalf("ClaimFinalization on new primary: claimed=%v err=%v", claim2.Claimed(), err)
 	}
 	if err := claim2.Release(ctx); err != nil {
 		t.Fatalf("claim2.Release: %v", err)
@@ -1450,9 +1427,8 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	nowMS := uint64(time.Now().UnixMilli())
 	id := makeNowRunID(nowMS, 73)
 	cfg := statev2.Config{
-		Idempotency: "delta-and-bulk-key",
-		StartedAt:   time.Unix(int64(nowMS/1000), 0).UTC(),
-		EventIDs:    []ulid.ULID{id.RunID},
+		StartedAt: time.Unix(int64(nowMS/1000), 0).UTC(),
+		EventIDs:  []ulid.ULID{id.RunID},
 	}
 	statev2.InitConfig(&cfg)
 	if _, err := extCreate(ctx, c, statev2.CreateState{
@@ -1484,9 +1460,8 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	// real TCP transport must transparently fall back once to CallBulk!
 	bigID := makeNowRunID(nowMS+1, 74)
 	bigCfg := statev2.Config{
-		Idempotency: "oversized-meta-key",
-		StartedAt:   time.Unix(int64(nowMS/1000), 0).UTC(),
-		EventIDs:    []ulid.ULID{bigID.RunID},
+		StartedAt: time.Unix(int64(nowMS/1000), 0).UTC(),
+		EventIDs:  []ulid.ULID{bigID.RunID},
 		Context: map[string]any{
 			"blob": strings.Repeat("Z", 300<<10), // > 256 KiB MaxSmallFrameBytes
 		},
@@ -1571,7 +1546,7 @@ func TestClientRefreshTableUsesRemoteCoordinator(t *testing.T) {
 
 	// Verify a normal Client operation also succeeds using the refreshed table.
 	id := makeNowRunID(uint64(time.Now().UnixMilli()), 81)
-	if _, err := extCreate(ctx, cli, makeClusterCreateState(id, "remote-coord-refresh")); err != nil {
+	if _, err := extCreate(ctx, cli, makeClusterCreateState(id, "")); err != nil {
 		t.Fatalf("Create via RemoteCoordinator-backed client: %v", err)
 	}
 

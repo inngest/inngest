@@ -28,7 +28,6 @@ func newLoopTestReplica(t *testing.T, clk *sim.SimClock, seed uint64, transport 
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = eng.Close() })

@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/rand/v2"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,22 +24,87 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/engine"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/statestore/queue"
 	"github.com/inngest/inngest/pkg/statestore/sys"
+	"github.com/inngest/inngest/pkg/statestore/topk"
 	"github.com/inngest/inngest/pkg/statestore/wal"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/oklog/ulid/v2"
 )
 
 const (
-	defaultNodeReportInterval    = 300 * time.Millisecond
-	defaultIdemTombstoneAttempts = 10
-	defaultIdemTombstoneWorkers  = 4
-	defaultIdemTombstoneQueue    = 1024
-	defaultWALReclaimInterval    = 30 * time.Second
-	defaultShardReclaimTimeout   = 5 * time.Second
+	defaultNodeReportInterval           = 300 * time.Millisecond
+	defaultIdemTombstoneAttempts        = 20
+	defaultIdemTombstoneInitialBackoff  = 25 * time.Millisecond
+	defaultIdemTombstoneMaxBackoff      = 2 * time.Second
+	defaultIdemTombstoneWorkersPerShard = 2
+	defaultIdemTombstoneShardQueue      = 1024
+	defaultIdemTombstoneMaxLanes        = 64
+	minTableRefreshInterval             = 250 * time.Millisecond
+	// idemRecoveryReemitWindow is how far back a Run shard primary resends Idem
+	// tombstones when an Idem shard gets a new primary or term.
+	idemRecoveryReemitWindow   = 10 * time.Minute
+	defaultWALReclaimInterval  = 30 * time.Second
+	defaultShardReclaimTimeout = 5 * time.Second
 	minReconcileRetryBackoff     = 250 * time.Millisecond
 	maxReconcileRetryBackoff     = 2 * time.Second
+	defaultCatchupInitialBackoff = 100 * time.Millisecond
+	defaultCatchupMaxBackoff     = 5 * time.Second
+	defaultTopKSampleRate        = 16
+
+	// DefaultRunMaintInterval is the default background maintenance cadence
+	// wired on disk-backed Run shards when NodeConfig.RunMaintInterval == 0.
+	DefaultRunMaintInterval = 5 * time.Second
+
+	// DefaultIdemPebbleCacheBytes is the default shared Pebble block cache size
+	// across disk-backed IdemStore shards on a node (64 MiB).
+	DefaultIdemPebbleCacheBytes int64 = 64 << 20
+
+	// DefaultMaxConcurrentCatchups is the default node-wide limit on
+	// simultaneous shard catchups when NodeConfig.MaxConcurrentCatchups == 0.
+	DefaultMaxConcurrentCatchups = 4
 )
+
+func defaultMountConcurrency() int {
+	return min(8, max(runtime.GOMAXPROCS(0), 2))
+}
+
+// ValidateRunIndexBudget verifies that the combined initial off-heap RunIndex
+// mmap footprint for replicasPerNode mounted Run shards (configured with
+// maxRuns and numSprigs in growable budget mode) fits within budgetBytes. A
+// zero budgetBytes disables the check.
+func ValidateRunIndexBudget(budgetBytes int64, maxRuns, numSprigs, replicasPerNode int) error {
+	return ValidateRunIndexBudgetWithInitial(budgetBytes, maxRuns, 0, numSprigs, replicasPerNode)
+}
+
+// ValidateRunIndexBudgetWithInitial verifies that the combined initial off-heap
+// RunIndex mmap footprint for replicasPerNode mounted Run shards (configured
+// with maxRuns, initialRuns, and numSprigs in growable budget mode) fits within
+// budgetBytes. A zero budgetBytes disables the check.
+func ValidateRunIndexBudgetWithInitial(budgetBytes int64, maxRuns, initialRuns, numSprigs, replicasPerNode int) error {
+	if budgetBytes < 0 || maxRuns < 0 || initialRuns < 0 || numSprigs < 0 || replicasPerNode < 0 {
+		return fmt.Errorf("cluster: run index budget arguments must be non-negative: %w", statestore.ErrInvalidArg)
+	}
+	if budgetBytes == 0 || replicasPerNode == 0 {
+		return nil
+	}
+	perReplica, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs)
+	if err != nil {
+		return fmt.Errorf("cluster: estimate run index bytes: %v: %w", err, statestore.ErrInvalidArg)
+	}
+	if perReplica > 0 && int64(replicasPerNode) > math.MaxInt64/perReplica {
+		return fmt.Errorf("cluster: run index budget overflow for %d replicas * %d bytes: %w",
+			replicasPerNode, perReplica, statestore.ErrInvalidArg)
+	}
+	required := int64(replicasPerNode) * perReplica
+	if required > budgetBytes {
+		return fmt.Errorf("cluster: run index budget %d bytes < required %d bytes (%d replicas * %d bytes): %w",
+			budgetBytes, required, replicasPerNode, perReplica, statestore.ErrInvalidArg)
+	}
+	return nil
+}
 
 // ShardFSFactory constructs isolated FileStore instances for one shard mounted
 // on a Node. For ShardKindIdem shards, coldFS and auxFS may be nil.
@@ -56,6 +126,10 @@ type NodeConfig struct {
 	WALDir         string
 	WALFS          sys.FileStore
 	ShardFSFactory ShardFSFactory
+	// InMemory runs the node without WAL, cold storage, or disk snapshots when
+	// WALFS, WALDir, and DataDir are all unset. Intended for single-node
+	// embedded/dev-server clusters.
+	InMemory bool
 
 	Clock       sys.Clock
 	Coordinator Coordinator
@@ -63,16 +137,37 @@ type NodeConfig struct {
 	Transport   RPCTransport
 
 	WALSegmentBytes    int64
+	WALDelay           time.Duration
 	WALKeepReplayBytes int64
 	LZ4WAL             bool
 	DisableLZ4WAL      bool
 	WireLZ4Threshold   int
 	ReportInterval     time.Duration
 
-	KeyTTL   time.Duration
+	KeyTTL time.Duration
+	// ClaimTTL is deprecated and ignored; durable per-run claim leases were
+	// removed from the Run engine.
 	ClaimTTL time.Duration
 
+	// Run engine sizing & maintenance configuration. Zero values use engine/node
+	// defaults; negative RunMaintInterval explicitly disables background
+	// maintenance on Run shards.
+	RunMaxRuns          int
+	RunIndexSprigs      int
+	RunArenaBytes       int
+	RunFlushAge         time.Duration
+	RunHighWaterMark    float64
+	RunMaintInterval    time.Duration
+	RunIndexBudgetBytes int64
+
 	EngineOpts []engine.Option
+
+	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes across
+	// disk-backed ShardKindIdem shards mounted on this node. Zero defaults to
+	// DefaultIdemPebbleCacheBytes (64 MiB).
+	IdemPebbleCacheBytes int64
+	// IdemPebbleFS optionally overrides the Pebble VFS for ShardKindIdem shards.
+	IdemPebbleFS vfs.FS
 
 	KVUseMemEngine             bool
 	KVCacheBytes               int64
@@ -83,9 +178,10 @@ type NodeConfig struct {
 	KVOverlayPressureBytes     int64
 	KVCommitPersistInterval    time.Duration
 	KVCommitPersistMinInterval time.Duration
-	KVSweepInterval            time.Duration
-	KVSweepBatchLimit          int
-	KVPebbleFS                 vfs.FS
+	KVSweepInterval                  time.Duration
+	KVSweepBatchLimit                int
+	KVMaxConcurrentBulkReadsPerShard int
+	KVPebbleFS                       vfs.FS
 
 	QueueUseMemCold             bool
 	QueueUseMemColdIndex        bool
@@ -99,14 +195,117 @@ type NodeConfig struct {
 	ClaimWorkLimit              int
 
 	CatchupBandwidthBytesPerSec int64
+	// MaxConcurrentCatchups bounds the number of shard replicas on this node
+	// executing catchup simultaneously. Zero defaults to
+	// DefaultMaxConcurrentCatchups (4); negative values are rejected.
+	MaxConcurrentCatchups int
+	// MountConcurrency bounds the number of newly assigned shards mounted in
+	// parallel during ReconcileTable. Zero defaults to min(8, max(GOMAXPROCS, 2));
+	// 1 disables parallel mounting; negative values are rejected.
+	MountConcurrency        int
 	AckTimeout                  time.Duration
 	SlowFollowerThresholdUS     uint64
 	SlowFollowerDuration        time.Duration
+	// Replication pipelining and bulk batching tuning. Zero values apply
+	// production defaults (4 Control / 2 Bulk, memory-scaled byte budgets).
+	ReplMaxInFlightBatches     int
+	ReplMaxInFlightBulkBatches int
+	ReplMaxInFlightBytes       int
+	ReplMaxBulkBatchBytes      int
+	ReplBulkCoalesceRecordBytes      int
+	ReplPipelineMinControlBatchBytes int
+	ReplNodeByteBudgetBytes          int64
+
+	// TopKSampleRate configures 1-in-N non-error sampling on per-shard rolling
+	// Top-K trackers (errors are always recorded 1-in-1). Values <= 0 default
+	// to 16; set to 1 to record every operation without sampling.
+	TopKSampleRate int64
 
 	TraceSink func(TraceEvent)
 }
 
 var bootIDSeq atomic.Uint64
+
+func (c NodeConfig) effectiveRunSizing() (maxRuns, initialRuns, numSprigs, arenaBytes int) {
+	opts := make([]engine.Option, 0, len(c.EngineOpts)+4)
+	opts = append(opts, c.EngineOpts...)
+	if c.RunIndexBudgetBytes > 0 {
+		opts = append(opts, engine.WithRunIndexBudget(engine.NewRunIndexBudget(c.RunIndexBudgetBytes)))
+	}
+	if c.RunMaxRuns != 0 {
+		opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
+	}
+	if c.RunIndexSprigs != 0 {
+		opts = append(opts, engine.WithNumSprigs(c.RunIndexSprigs))
+	}
+	if c.RunArenaBytes != 0 {
+		opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
+	}
+	return engine.ResolveRunIndexSizing(opts...)
+}
+
+func (c NodeConfig) validateRunConfig() error {
+	if c.RunMaxRuns < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunMaxRuns must be >= 0 (got %d): %w", c.RunMaxRuns, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexSprigs < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunIndexSprigs must be >= 0 (got %d): %w", c.RunIndexSprigs, statestore.ErrInvalidArg)
+	}
+	if c.RunArenaBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunArenaBytes must be >= 0 (got %d): %w", c.RunArenaBytes, statestore.ErrInvalidArg)
+	}
+	if c.RunFlushAge < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunFlushAge must be >= 0 (got %v): %w", c.RunFlushAge, statestore.ErrInvalidArg)
+	}
+	if math.IsNaN(c.RunHighWaterMark) || c.RunHighWaterMark < 0 || c.RunHighWaterMark > 1 {
+		return fmt.Errorf("cluster: NodeConfig.RunHighWaterMark must be in [0, 1] (got %v): %w", c.RunHighWaterMark, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexBudgetBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if c.IdemPebbleCacheBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
+	}
+	if c.ShardKinds.Accepts(ShardKindRun) {
+		maxRuns, initialRuns, numSprigs, arenaBytes := c.effectiveRunSizing()
+		if c.RunIndexBudgetBytes > 0 {
+			if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+				return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
+		} else {
+			if initialRuns < 0 {
+				return fmt.Errorf("cluster: invalid run index sizing: negative initialMaxRuns %d: %w", initialRuns, statestore.ErrInvalidArg)
+			}
+			if initialRuns > 0 {
+				if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+					return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+				}
+			} else if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+				return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
+		}
+		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
+			return fmt.Errorf("cluster: %w", err)
+		}
+		if c.RunIndexBudgetBytes > 0 {
+			if err := ValidateRunIndexBudgetWithInitial(c.RunIndexBudgetBytes, maxRuns, initialRuns, numSprigs, 1); err != nil {
+				return err
+			}
+		}
+	} else {
+		if c.RunMaxRuns > 0 || c.RunIndexSprigs > 0 {
+			if _, err := engine.EstimateRunIndexBytes(c.RunMaxRuns, c.RunIndexSprigs); err != nil {
+				return fmt.Errorf("cluster: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
+		}
+		if c.RunArenaBytes > 0 {
+			if err := engine.ValidateArenaBytes(c.RunArenaBytes); err != nil {
+				return fmt.Errorf("cluster: %w", err)
+			}
+		}
+	}
+	return nil
+}
 
 func (c NodeConfig) withDefaults() NodeConfig {
 	if c.Clock == nil {
@@ -117,6 +316,36 @@ func (c NodeConfig) withDefaults() NodeConfig {
 	}
 	if c.ReportInterval <= 0 {
 		c.ReportInterval = defaultNodeReportInterval
+	}
+	if c.TopKSampleRate <= 0 {
+		c.TopKSampleRate = defaultTopKSampleRate
+	}
+	if c.IdemPebbleCacheBytes == 0 {
+		c.IdemPebbleCacheBytes = DefaultIdemPebbleCacheBytes
+	}
+	if c.MaxConcurrentCatchups == 0 {
+		c.MaxConcurrentCatchups = DefaultMaxConcurrentCatchups
+	}
+	if c.MountConcurrency == 0 {
+		c.MountConcurrency = defaultMountConcurrency()
+	}
+	if c.ReplMaxInFlightBatches == 0 {
+		c.ReplMaxInFlightBatches = DefaultNodeReplMaxInFlightBatches
+	}
+	if c.ReplMaxInFlightBulkBatches == 0 {
+		c.ReplMaxInFlightBulkBatches = DefaultNodeReplMaxInFlightBulkBatches
+	}
+	if c.ReplMaxBulkBatchBytes == 0 {
+		c.ReplMaxBulkBatchBytes = DefaultReplMaxBulkBatchBytes
+	}
+	if c.ReplBulkCoalesceRecordBytes == 0 {
+		c.ReplBulkCoalesceRecordBytes = DefaultNodeBulkCoalesceRecordBytes
+	}
+	if c.ReplPipelineMinControlBatchBytes == 0 {
+		c.ReplPipelineMinControlBatchBytes = DefaultNodePipelineMinControlBatchBytes
+	}
+	if c.ReplNodeByteBudgetBytes == 0 {
+		c.ReplNodeByteBudgetBytes = DefaultNodeReplByteBudgetBytes()
 	}
 	return c.withKVDefaults().withQueueDefaults()
 }
@@ -132,6 +361,11 @@ type reclaimableStore interface {
 type contextReclaimableStore interface {
 	ReclaimWALContext(ctx context.Context) error
 }
+
+var (
+	_ contextReclaimableStore = (*KVShard)(nil)
+	_ contextReclaimableStore = (*IdemStore)(nil)
+)
 
 // replayReclaimableStore is implemented by shard stores whose WAL reclamation
 // accepts a byte replay retention budget (*engine.Engine).
@@ -154,6 +388,11 @@ type mountedShard struct {
 	reclaimer     *DeferredReclaimer
 	replica       *Replica
 	catchupFS     sys.FileStore
+	topk          *topk.Tracker
+
+	// Guarded by Node.reconcileMu; tracks last observed primary ISR for metric deltas.
+	lastInSyncInit bool
+	lastInSync     []string
 
 	catchupMu        sync.Mutex
 	catchingUp       bool
@@ -161,6 +400,9 @@ type mountedShard struct {
 	catchupDoneTerm  uint64
 	catchupCancel    context.CancelFunc
 	catchupWG        sync.WaitGroup
+	catchupAttempts  atomic.Uint64
+	catchupWarn      *storemetrics.WarnLimiter
+	maintWarn        *storemetrics.WarnLimiter
 }
 
 func (ms *mountedShard) mountedStore() shardStore {
@@ -195,6 +437,9 @@ func (ms *mountedShard) snapshotStore() FileSnapshotStore {
 	if ms.eng != nil {
 		return runEngineSnapshot{Engine: ms.eng}
 	}
+	if ms.idem != nil && ms.idem.HasFileSnapshot() {
+		return ms.idem.FileSnapshotStore()
+	}
 	if snap, ok := ms.mountedStore().(FileSnapshotStore); ok {
 		return snap
 	}
@@ -225,27 +470,59 @@ type Node struct {
 	transport      RPCTransport
 	walCoord       *wal.NodeWALCoordinator
 	catchupLimiter *wal.DrainLimiter
+	catchupSem     chan struct{}
+	runIndexBudget *engine.RunIndexBudget
+	replByteBudget *ReplByteBudget
 	registered     atomic.Bool
 
-	reconcileMu      sync.Mutex
-	reconcileRunning atomic.Bool
+	reconcileMu          sync.Mutex
+	reconcileRunning     atomic.Bool
+	tableRefreshRunning  atomic.Bool
+	tableRefreshLastMono atomic.Int64
 
 	mu                     sync.RWMutex
 	replicas               map[uint32]*mountedShard
-	table                  *Table
+	tablePtr               atomic.Pointer[Table]
 	reconciledVer          uint64
+	reconciledVersion      atomic.Uint64
 	reconcileFailVer       uint64
 	reconcileNextRetryMono time.Duration
 	reconcileBackoff       time.Duration
+	reconcileWarn          *storemetrics.WarnLimiter
+	reportWarn             *storemetrics.WarnLimiter
+	registerWarn           *storemetrics.WarnLimiter
+	walReclaimWarn         *storemetrics.WarnLimiter
+	walReclaimErrors       atomic.Uint64
+	lastReportOKAt         atomic.Int64
 	lastShardLeases        map[uint32]cachedShardLease
 	lastLeaderNowMS        int64
 	started                bool
 	closed                 bool
 	nodeCtx                context.Context
 	nodeCancel             context.CancelFunc
-	reportWakeCh           chan struct{}
-	kvPersistWakeCh        chan struct{}
-	tombstoneCh            chan engine.DeletedTombstoneInfo
+	reportWakeCh    chan struct{}
+	kvPersistWakeCh chan struct{}
+	// tombstoneLanes partitions async Delete -> IdemShard tombstone delivery by
+	// target Idem shard so a multi-second failover on one Idem shard cannot
+	// starve deliveries to healthy Idem shards.
+	tombstoneMu             sync.Mutex
+	tombstoneLanes          map[uint32]chan engine.DeletedTombstoneInfo
+	tombstoneQueued         atomic.Int64
+	tombstonePending        atomic.Int64
+	tombstoneDrainMu        sync.Mutex
+	tombstoneDrainCh        chan struct{}
+	tombstoneDropWarn       *storemetrics.WarnLimiter
+	tombstoneReemitWarn     *storemetrics.WarnLimiter
+	tombstoneDroppedTotal   atomic.Uint64
+	tombstoneExhaustedTotal atomic.Uint64
+	lastTombstoneErr        atomic.Pointer[string]
+
+	// idemReemitPending holds the Idem shards that got a new primary or term
+	// since idemRecoveryReemitLoop last ran.  advanceTable adds to it and must
+	// not take n.mu, because ReconcileTable calls it with n.mu locked.
+	idemReemitMu      sync.Mutex
+	idemReemitPending map[uint32]struct{}
+	idemReemitWake    chan struct{}
 
 	kvCacheMu     sync.Mutex
 	kvSharedCache *pebble.Cache
@@ -254,6 +531,12 @@ type Node struct {
 
 	claimWorkActive   atomic.Int64
 	claimWorkRejected atomic.Uint64
+
+	idemCacheMu sync.Mutex
+	idemCache   *pebble.Cache
+
+	adminDebugHandler atomic.Pointer[Handler]
+	metrics           nodeMetrics
 
 	bgWG sync.WaitGroup
 }
@@ -264,14 +547,41 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if cfg.NodeID == "" {
 		return nil, errors.New("cluster: NodeConfig.NodeID is required")
 	}
-	if cfg.RF != 0 && cfg.RF != 2 && cfg.RF != 3 {
-		return nil, fmt.Errorf("%w: NodeConfig.RF must be 2 or 3, got %d", ErrInvalidCommand, cfg.RF)
+	if cfg.RF != 0 && cfg.RF != 1 && cfg.RF != 2 && cfg.RF != 3 {
+		return nil, fmt.Errorf("%w: NodeConfig.RF must be between 1 and 3, got %d", ErrInvalidCommand, cfg.RF)
 	}
 	if cfg.KeyTTL <= 0 || cfg.KeyTTL.Milliseconds() <= 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.KeyTTL must be > 0 (got %v): %w", cfg.KeyTTL, statestore.ErrInvalidArg)
 	}
-	if cfg.ClaimTTL <= 0 || cfg.ClaimTTL.Milliseconds() <= 0 {
-		return nil, fmt.Errorf("cluster: NodeConfig.ClaimTTL must be > 0 (got %v): %w", cfg.ClaimTTL, statestore.ErrInvalidArg)
+	if cfg.MaxConcurrentCatchups < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.MaxConcurrentCatchups must be >= 0 (got %d): %w", cfg.MaxConcurrentCatchups, statestore.ErrInvalidArg)
+	}
+	if cfg.MountConcurrency < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.MountConcurrency must be >= 0 (got %d): %w", cfg.MountConcurrency, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplMaxInFlightBatches < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxInFlightBatches must be >= 0 (got %d): %w", cfg.ReplMaxInFlightBatches, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplMaxInFlightBulkBatches < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxInFlightBulkBatches must be >= 0 (got %d): %w", cfg.ReplMaxInFlightBulkBatches, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplMaxInFlightBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxInFlightBytes must be >= 0 (got %d): %w", cfg.ReplMaxInFlightBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplMaxBulkBatchBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplMaxBulkBatchBytes must be >= 0 (got %d): %w", cfg.ReplMaxBulkBatchBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplBulkCoalesceRecordBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplBulkCoalesceRecordBytes must be >= 0 (got %d): %w", cfg.ReplBulkCoalesceRecordBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplPipelineMinControlBatchBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplPipelineMinControlBatchBytes must be >= 0 (got %d): %w", cfg.ReplPipelineMinControlBatchBytes, statestore.ErrInvalidArg)
+	}
+	if cfg.ReplNodeByteBudgetBytes < 0 {
+		return nil, fmt.Errorf("cluster: NodeConfig.ReplNodeByteBudgetBytes must be >= 0 (got %d): %w", cfg.ReplNodeByteBudgetBytes, statestore.ErrInvalidArg)
+	}
+	if err := cfg.validateRunConfig(); err != nil {
+		return nil, err
 	}
 	if err := cfg.validateKVConfig(); err != nil {
 		return nil, err
@@ -281,60 +591,81 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	cfg = cfg.withDefaults()
 
-	walFS := cfg.WALFS
-	if walFS == nil {
-		walDir := cfg.WALDir
-		if walDir == "" && cfg.DataDir != "" {
-			walDir = filepath.Join(cfg.DataDir, "wal")
+	var walCoord *wal.NodeWALCoordinator
+	pureInMemory := cfg.InMemory && cfg.WALFS == nil && cfg.WALDir == "" && cfg.DataDir == ""
+	if !pureInMemory {
+		walFS := cfg.WALFS
+		if walFS == nil {
+			walDir := cfg.WALDir
+			if walDir == "" && cfg.DataDir != "" {
+				walDir = filepath.Join(cfg.DataDir, "wal")
+			}
+			if walDir == "" {
+				return nil, errors.New("cluster: NodeConfig requires WALFS, WALDir, or DataDir")
+			}
+			var err error
+			walFS, err = sys.NewOSFileStore(walDir)
+			if err != nil {
+				return nil, fmt.Errorf("cluster: open wal dir %q: %w", walDir, err)
+			}
 		}
-		if walDir == "" {
-			return nil, errors.New("cluster: NodeConfig requires WALFS, WALDir, or DataDir")
-		}
-		var err error
-		walFS, err = sys.NewOSFileStore(walDir)
-		if err != nil {
-			return nil, fmt.Errorf("cluster: open wal dir %q: %w", walDir, err)
-		}
-	}
 
-	walOpts := []wal.Option{
-		wal.WithPerShardLSN(true),
-		wal.WithClock(cfg.Clock),
-		wal.WithLZ4(!cfg.DisableLZ4WAL),
+		walOpts := []wal.Option{
+			wal.WithPerShardLSN(true),
+			wal.WithClock(cfg.Clock),
+			wal.WithLZ4(!cfg.DisableLZ4WAL),
+		}
+		if cfg.WALSegmentBytes > 0 {
+			walOpts = append(walOpts, wal.WithSegmentBytes(cfg.WALSegmentBytes))
+		}
+		if cfg.WALDelay > 0 {
+			walOpts = append(walOpts, wal.WithWALDelay(cfg.WALDelay))
+		}
+		w, err := wal.Open(walFS, walOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("cluster: open node wal: %w", err)
+		}
+		walCoord = wal.NewNodeWALCoordinator(w, cfg.Clock)
 	}
-	if cfg.WALSegmentBytes > 0 {
-		walOpts = append(walOpts, wal.WithSegmentBytes(cfg.WALSegmentBytes))
-	}
-	w, err := wal.Open(walFS, walOpts...)
-	if err != nil {
-		return nil, fmt.Errorf("cluster: open node wal: %w", err)
-	}
-	walCoord := wal.NewNodeWALCoordinator(w, cfg.Clock)
 
 	var catchupLimiter *wal.DrainLimiter
 	if cfg.CatchupBandwidthBytesPerSec > 0 {
 		catchupLimiter = wal.NewDrainLimiter(cfg.CatchupBandwidthBytesPerSec, cfg.Clock)
 	}
 
+	var runIndexBudget *engine.RunIndexBudget
+	if cfg.RunIndexBudgetBytes > 0 {
+		runIndexBudget = engine.NewRunIndexBudget(cfg.RunIndexBudgetBytes)
+	}
+
+	replByteBudget := NewReplByteBudget(cfg.ReplNodeByteBudgetBytes, DefaultNodeReplOversizedSlots())
+
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:             cfg,
-		clock:           cfg.Clock,
-		coord:           cfg.Coordinator,
-		transport:       cfg.Transport,
-		walCoord:        walCoord,
-		catchupLimiter:  catchupLimiter,
-		replicas:        make(map[uint32]*mountedShard),
-		lastShardLeases: make(map[uint32]cachedShardLease),
-		nodeCtx:         nodeCtx,
-		nodeCancel:      nodeCancel,
-		reportWakeCh:    make(chan struct{}, 1),
-		kvPersistWakeCh: make(chan struct{}, 1),
-		tombstoneCh:     make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneQueue),
+		cfg:                 cfg,
+		clock:               cfg.Clock,
+		coord:               cfg.Coordinator,
+		transport:           cfg.Transport,
+		walCoord:            walCoord,
+		catchupLimiter:      catchupLimiter,
+		catchupSem:          make(chan struct{}, cfg.MaxConcurrentCatchups),
+		runIndexBudget:      runIndexBudget,
+		replByteBudget:      replByteBudget,
+		replicas:            make(map[uint32]*mountedShard),
+		lastShardLeases:     make(map[uint32]cachedShardLease),
+		reconcileWarn:       storemetrics.NewWarnLimiter(0),
+		reportWarn:          storemetrics.NewWarnLimiter(0),
+		registerWarn:        storemetrics.NewWarnLimiter(0),
+		walReclaimWarn:      storemetrics.NewWarnLimiter(0),
+		tombstoneDropWarn:   storemetrics.NewWarnLimiter(0),
+		tombstoneReemitWarn: storemetrics.NewWarnLimiter(0),
+		nodeCtx:             nodeCtx,
+		nodeCancel:          nodeCancel,
+		reportWakeCh:        make(chan struct{}, 1),
+		kvPersistWakeCh:     make(chan struct{}, 1),
+		idemReemitWake:      make(chan struct{}, 1),
 	}
-	for range defaultIdemTombstoneWorkers {
-		n.startBGGoroutine(n.tombstoneWorkerLoop)
-	}
+	n.startBGGoroutine(n.idemRecoveryReemitLoop)
 
 	if n.coord != nil {
 		if tbl := n.coord.Table(); tbl != nil && tbl.Version > 0 {
@@ -354,8 +685,55 @@ func (n *Node) ID() string { return n.cfg.NodeID }
 // Addr returns this node's advertised RPC address.
 func (n *Node) Addr() string { return n.cfg.Addr }
 
+// Transport returns the node's configured RPC transport.
+func (n *Node) Transport() RPCTransport { return n.transport }
+
+// SetAdminDebugHandler registers (or clears when fn is nil) the handler for
+// read-only Admin Debug RPCs (MsgAdminStatus..MsgAdminDebugTenant).
+func (n *Node) SetAdminDebugHandler(fn Handler) {
+	if fn == nil {
+		n.adminDebugHandler.Store(nil)
+		return
+	}
+	n.adminDebugHandler.Store(&fn)
+}
+
 // WALCoordinator returns the node's shared WAL coordinator.
 func (n *Node) WALCoordinator() *wal.NodeWALCoordinator { return n.walCoord }
+
+// RunIndexBudget returns the node-wide shared RunIndexBudget, or nil when no
+// RunIndex byte budget is configured.
+func (n *Node) RunIndexBudget() *engine.RunIndexBudget {
+	if n == nil {
+		return nil
+	}
+	return n.runIndexBudget
+}
+
+func (n *Node) getOrCreateIdemCache() *pebble.Cache {
+	n.idemCacheMu.Lock()
+	defer n.idemCacheMu.Unlock()
+	if n.idemCache != nil {
+		return n.idemCache
+	}
+	cacheBytes := n.cfg.IdemPebbleCacheBytes
+	if cacheBytes <= 0 {
+		cacheBytes = DefaultIdemPebbleCacheBytes
+	}
+	n.idemCache = pebble.NewCache(cacheBytes)
+	return n.idemCache
+}
+
+// closeIdemCache releases the node-owned shared Pebble block cache after all
+// mounted IdemStore shards have closed their Pebble databases.
+func (n *Node) closeIdemCache() {
+	n.idemCacheMu.Lock()
+	if n.idemCache != nil {
+		n.idemCache.Unref()
+		n.idemCache = nil
+	}
+	n.idemCacheMu.Unlock()
+}
 
 // Replica returns the mounted *Replica for shardID, or nil if not hosted here.
 func (n *Node) Replica(shardID uint32) *Replica {
@@ -501,11 +879,7 @@ func (n *Node) proposeForward(ctx context.Context, cmd Command) (*Table, error) 
 		}
 	}
 	if err == nil && tbl != nil {
-		n.mu.Lock()
-		if n.table == nil || tbl.Version > n.table.Version {
-			n.table = tbl
-		}
-		n.mu.Unlock()
+		n.advanceTable(tbl, false)
 	}
 	return tbl, err
 }
@@ -602,6 +976,127 @@ func (n *Node) forwardLeaderTimeoutShrink(
 	return ErrNotLeader
 }
 
+func (n *Node) clockTimes() (time.Duration, time.Time) {
+	if n.clock != nil {
+		return n.clock.MonoNow(), n.clock.Now()
+	}
+	now := time.Now()
+	return time.Duration(now.UnixNano()), now
+}
+
+func (n *Node) minPrimaryLeaseRemainingMS() int64 {
+	if n == nil {
+		return 0
+	}
+	n.mu.RLock()
+	if n.closed {
+		n.mu.RUnlock()
+		return 0
+	}
+	replicas := make([]*mountedShard, 0, len(n.replicas))
+	for _, ms := range n.replicas {
+		replicas = append(replicas, ms)
+	}
+	n.mu.RUnlock()
+
+	nowMono, _ := n.clockTimes()
+	var (
+		hasOpenPrimary bool
+		minRemMS       int64
+	)
+	for _, ms := range replicas {
+		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() {
+			continue
+		}
+		var remMS int64
+		if l := ms.replica.Lease(); l != nil {
+			rem := l.Remaining(nowMono)
+			if rem > 0 {
+				remMS = rem.Milliseconds()
+			}
+		}
+		if !hasOpenPrimary || remMS < minRemMS {
+			minRemMS = remMS
+			hasOpenPrimary = true
+		}
+	}
+	if !hasOpenPrimary {
+		return 0
+	}
+	return minRemMS
+}
+
+func jitteredCatchupRetryBackoff(clk sys.Clock, backoff time.Duration) time.Duration {
+	if backoff <= 1 {
+		return backoff
+	}
+	if _, isReal := clk.(*sys.RealClock); !isReal {
+		return backoff
+	}
+	half := backoff / 2
+	if half <= 0 {
+		return backoff
+	}
+	return half + time.Duration(rand.Int64N(int64(half)))
+}
+
+func classifyLeaseRenewalError(err, forwardRPCErr error, noLeader bool) string {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(forwardRPCErr, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if noLeader {
+		return "no_leader"
+	}
+	if forwardRPCErr != nil {
+		return "rpc_err"
+	}
+	if errors.Is(err, ErrNotLeader) {
+		var nle *NotLeaderError
+		if errors.As(err, &nle) && nle.LeaderAddr == "" {
+			return "no_leader"
+		}
+		return "not_leader"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "rpc_err"
+	}
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "dial") || strings.Contains(msg, "connection") || strings.Contains(msg, "transport") || strings.Contains(msg, "rpc") {
+			return "rpc_err"
+		}
+	}
+	return "other"
+}
+
+func classifyTombstoneFailReason(noPrimary bool, rpcErr error, respErrMsg string, permanent bool) string {
+	if noPrimary {
+		return "no_primary"
+	}
+	if permanent {
+		return "permanent"
+	}
+	if rpcErr != nil {
+		return "rpc_err"
+	}
+	if shouldRefreshTableForTombstoneErr(nil, respErrMsg) {
+		return "not_primary"
+	}
+	return "rpc_err"
+}
+
+func (n *Node) setLastTombstoneErr(msg string) {
+	if msg == "" {
+		return
+	}
+	s := msg
+	n.lastTombstoneErr.Store(&s)
+}
+
 func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 	if n.coord == nil {
 		return false
@@ -613,6 +1108,21 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 		}); ok {
 			refreshed, err := refresher.RefreshTable(ctx)
 			if err != nil {
+				metrics.IncrStatestoreNodeRegisterAttemptsCounter(ctx, 1, metrics.CounterOpt{
+					PkgName: storemetrics.PkgName,
+					Tags:    map[string]any{"result": "err"},
+				})
+				if ctx.Err() == nil && !n.isClosed() && n.registerWarn != nil {
+					mono, wall := n.clockTimes()
+					if shouldLog, consecutive, suppressed := n.registerWarn.Fail(mono, wall, err); shouldLog {
+						slog.Warn("cluster: node registration table refresh failed",
+							"node_id", n.cfg.NodeID,
+							"consecutive_errs", consecutive,
+							"suppressed", suppressed,
+							"err", err,
+						)
+					}
+				}
 				return false
 			}
 			tbl = refreshed
@@ -647,7 +1157,35 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 		},
 	}
 	if _, err := n.proposeForward(ctx, cmd); err != nil {
+		metrics.IncrStatestoreNodeRegisterAttemptsCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "err"},
+		})
+		if ctx.Err() == nil && !n.isClosed() && n.registerWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.registerWarn.Fail(mono, wall, err); shouldLog {
+				slog.Warn("cluster: node registration failed",
+					"node_id", n.cfg.NodeID,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", err,
+				)
+			}
+		}
 		return false
+	}
+	metrics.IncrStatestoreNodeRegisterAttemptsCounter(ctx, 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags:    map[string]any{"result": "ok"},
+	})
+	if n.registerWarn != nil {
+		if recovered, prevConsec, suppressed := n.registerWarn.Succeed(); recovered {
+			slog.Info("cluster: node registration recovered",
+				"node_id", n.cfg.NodeID,
+				"prev_consecutive_errs", prevConsec,
+				"suppressed", suppressed,
+			)
+		}
 	}
 	n.registered.Store(true)
 	return true
@@ -669,8 +1207,8 @@ func (n *Node) triggerAsyncReconcile(tbl *Table) {
 			}
 			n.mu.RLock()
 			var next *Table
-			if !n.closed && n.table != nil && n.table.Version > n.reconciledVer {
-				next = n.table
+			if curTbl := n.tablePtr.Load(); !n.closed && curTbl != nil && curTbl.Version > n.reconciledVer {
+				next = curTbl
 			}
 			n.mu.RUnlock()
 			if next == nil || next.Version <= cur.Version {
@@ -687,11 +1225,11 @@ func (n *Node) triggerAsyncReconcile(tbl *Table) {
 func (n *Node) maybeRetryReconcile() {
 	nowMono := n.clock.MonoNow()
 	n.mu.RLock()
-	if n.closed || n.table == nil {
+	tbl := n.tablePtr.Load()
+	if n.closed || tbl == nil {
 		n.mu.RUnlock()
 		return
 	}
-	tbl := n.table
 	if n.reconcileFailVer == tbl.Version && nowMono < n.reconcileNextRetryMono {
 		n.mu.RUnlock()
 		return
@@ -730,6 +1268,13 @@ func (n *Node) watchLoop(ctx context.Context, initialSeenVersion uint64) {
 	for {
 		tbl, err := n.coord.Watch(ctx, seenVersion)
 		if err != nil {
+			if ctx.Err() == nil && !n.isClosed() {
+				slog.Warn("cluster: routing table watch loop exited with error",
+					"node_id", n.cfg.NodeID,
+					"seen_version", seenVersion,
+					"err", err,
+				)
+			}
 			return
 		}
 		if tbl == nil {
@@ -831,11 +1376,10 @@ func (n *Node) walReclaimLoop(ctx context.Context) {
 
 // ReclaimSharedWAL advances per-shard WAL checkpoints across all mounted run
 // and idempotency shards and reclaims obsolete sealed segments from the node's
-// shared WAL.
+// shared WAL. When running purely in memory (walCoord == nil), it still sweeps
+// expired keys from mounted IdemStores so long-running dev servers do not leak
+// expired entries.
 func (n *Node) ReclaimSharedWAL() (int, error) {
-	if n.walCoord == nil {
-		return 0, nil
-	}
 	n.mu.RLock()
 	if n.closed {
 		n.mu.RUnlock()
@@ -846,6 +1390,15 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		replicas = append(replicas, ms)
 	}
 	n.mu.RUnlock()
+
+	if n.walCoord == nil {
+		for _, ms := range replicas {
+			if ms.idem != nil {
+				ms.idem.SweepExpired()
+			}
+		}
+		return 0, nil
+	}
 
 	parentCtx := n.nodeCtx
 	if parentCtx == nil {
@@ -892,6 +1445,44 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 	if err != nil && firstErr == nil {
 		firstErr = err
 	}
+	if firstErr != nil {
+		result := "err"
+		if errors.Is(firstErr, context.DeadlineExceeded) {
+			result = "timeout"
+		}
+		n.walReclaimErrors.Add(1)
+		metrics.IncrStatestoreWALReclaimsCounter(parentCtx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": result},
+		})
+		if parentCtx.Err() == nil && !n.isClosed() && n.walReclaimWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.walReclaimWarn.Fail(mono, wall, firstErr); shouldLog {
+				slog.Warn("cluster: shared wal reclaim failed",
+					"node_id", n.cfg.NodeID,
+					"result", result,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", firstErr,
+				)
+			}
+		}
+	} else {
+		metrics.IncrStatestoreWALReclaimsCounter(parentCtx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "ok"},
+		})
+		if n.walReclaimWarn != nil {
+			if recovered, prevConsec, suppressed := n.walReclaimWarn.Succeed(); recovered {
+				slog.Info("cluster: shared wal reclaim recovered",
+					"node_id", n.cfg.NodeID,
+					"reclaimed_segments", reclaimed,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed", suppressed,
+				)
+			}
+		}
+	}
 	return reclaimed, firstErr
 }
 
@@ -917,8 +1508,8 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 		replicas = append(replicas, ms)
 	}
 	var knownVer uint64
-	if n.table != nil {
-		knownVer = n.table.Version
+	if curTbl := n.tablePtr.Load(); curTbl != nil {
+		knownVer = curTbl.Version
 	}
 	n.mu.RUnlock()
 
@@ -953,9 +1544,15 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	reportCtx, cancelReport := withClockTimeout(ctx, n.clock, leaseTTL)
 	defer cancelReport()
 	reply, err := n.coord.Report(reportCtx, rep)
+	var (
+		forwardRPCErr error
+		noLeader      bool
+	)
 	if err != nil && errors.Is(err, ErrNotLeader) {
 		leaderAddr := n.coord.LeaderAddr()
-		if leaderAddr != "" && leaderAddr != n.cfg.Addr && n.transport != nil {
+		if leaderAddr == "" {
+			noLeader = true
+		} else if leaderAddr != n.cfg.Addr && n.transport != nil {
 			reqBytes, encErr := EncodeReportReq(rep)
 			if encErr == nil {
 				callCtx, cancelCall := withClockTimeout(reportCtx, n.clock, leaseTTL/3)
@@ -963,19 +1560,57 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 				cancelCall()
 				if rpcErr == nil && respID == MsgReportResp {
 					reply, err = DecodeReportResp(respBytes)
+				} else if rpcErr != nil {
+					forwardRPCErr = rpcErr
 				}
 			}
 		}
 	}
 	if err != nil {
+		n.metrics.recordLeaseRenewal(false, max((n.clock.MonoNow()-reqStartMono).Milliseconds(), 0))
+		reason := classifyLeaseRenewalError(err, forwardRPCErr, noLeader)
+		metrics.IncrStatestoreLeaseRenewalErrorsCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"reason": reason},
+		})
+		if ctx.Err() == nil && !n.isClosed() && n.reportWarn != nil {
+			logErr := err
+			if forwardRPCErr != nil {
+				logErr = forwardRPCErr
+			}
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.reportWarn.Fail(mono, wall, logErr); shouldLog {
+				slog.Warn("cluster: node report / lease renewal failed",
+					"node_id", n.cfg.NodeID,
+					"reason", reason,
+					"min_lease_remaining_ms", n.minPrimaryLeaseRemainingMS(),
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", logErr,
+				)
+			}
+		}
 		return ReportReply{}, err
+	}
+	n.metrics.recordLeaseRenewal(true, max((n.clock.MonoNow()-reqStartMono).Milliseconds(), 0))
+	n.lastReportOKAt.Store(n.clock.NowMS())
+	if n.reportWarn != nil {
+		if recovered, prevConsec, suppressed := n.reportWarn.Succeed(); recovered {
+			slog.Info("cluster: node report / lease renewal recovered",
+				"node_id", n.cfg.NodeID,
+				"min_lease_remaining_ms", n.minPrimaryLeaseRemainingMS(),
+				"prev_consecutive_errs", prevConsec,
+				"suppressed", suppressed,
+			)
+		}
 	}
 
 	var adoptedTable *Table
 	n.mu.Lock()
-	if reply.Table != nil && (n.table == nil || reply.Table.Version > n.table.Version) {
-		n.table = reply.Table
-		adoptedTable = reply.Table
+	if reply.Table != nil {
+		if _, installed := n.advanceTable(reply.Table, false); installed {
+			adoptedTable = reply.Table
+		}
 	}
 	if reply.RaftLeaderNowMS > n.lastLeaderNowMS {
 		n.lastLeaderNowMS = reply.RaftLeaderNowMS
@@ -1110,12 +1745,12 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.mu.Unlock()
 		return nil
 	}
-	if tbl.Version > 0 && n.table != nil && n.table.Version > tbl.Version {
+	if curTbl := n.tablePtr.Load(); tbl.Version > 0 && curTbl != nil && curTbl.Version > tbl.Version {
 		// Reconcile the freshest known table rather than letting a delayed
 		// caller (e.g. an async SendReport goroutine) regress replicas.
-		tbl = n.table
-	} else if n.table == nil || tbl.Version >= n.table.Version {
-		n.table = tbl
+		tbl = curTbl
+	} else if curTbl == nil || tbl.Version >= curTbl.Version {
+		n.advanceTable(tbl, true)
 	}
 	leaderNowMS := n.lastLeaderNowMS
 	existing := make(map[uint32]*mountedShard, len(n.replicas))
@@ -1138,21 +1773,50 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.unmountShard(ms, true)
 	}
 
-	// Mount newly assigned shards and reconcile all assigned shards.
+	// Collect newly assigned shards (assigned is already in deterministic
+	// ShardID order) and mount them concurrently with bounded parallelism.
+	var toMount []ShardRow
+	for _, sr := range assigned {
+		if existing[sr.ShardID] == nil {
+			toMount = append(toMount, sr)
+		}
+	}
+
+	var (
+		newlyMounted map[uint32]*mountedShard
+		mountErrs    map[uint32]error
+	)
+	if len(toMount) > 0 {
+		var closedDuringMount bool
+		newlyMounted, mountErrs, closedDuringMount = n.mountShardsParallel(toMount)
+		if closedDuringMount {
+			return ErrReplicaClosed
+		}
+		for sid, ms := range newlyMounted {
+			existing[sid] = ms
+		}
+	}
+
+	// Reconcile all assigned shards in deterministic ShardID order.
 	var firstErr error
 	mountedAny := false
 	wakeReport := false
 	for _, sr := range assigned {
+		if err, failed := mountErrs[sr.ShardID]; failed {
+			metrics.IncrStatestoreShardMountErrorsCounter(ctx, 1, metrics.CounterOpt{
+				PkgName: storemetrics.PkgName,
+				Tags:    map[string]any{"shard_kind": shardKindNames[shardKindIndex(sr.Kind)]},
+			})
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
 		ms := existing[sr.ShardID]
 		if ms == nil {
-			var err error
-			ms, err = n.mountShard(sr)
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
+			continue
+		}
+		if _, wasNew := newlyMounted[sr.ShardID]; wasNew {
 			mountedAny = true
 			if leaderNowMS > 0 {
 				ms.replica.OnReportAckTagged(0, 0, 0, 0, leaderNowMS)
@@ -1162,6 +1826,26 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		applyErr := ms.replica.ApplyTable(ctx, tbl)
 		if applyErr != nil && firstErr == nil {
 			firstErr = applyErr
+		}
+
+		if sr.Primary == n.cfg.NodeID {
+			if ms.lastInSyncInit {
+				for _, id := range sr.InSync {
+					if !slices.Contains(ms.lastInSync, id) {
+						n.metrics.recordISRChange("expand", "reconcile")
+					}
+				}
+				for _, id := range ms.lastInSync {
+					if !slices.Contains(sr.InSync, id) {
+						n.metrics.recordISRChange("shrink", "reconcile")
+					}
+				}
+			}
+			ms.lastInSync = slices.Clone(sr.InSync)
+			ms.lastInSyncInit = true
+		} else {
+			ms.lastInSync = nil
+			ms.lastInSyncInit = false
 		}
 
 		if sr.Primary == n.cfg.NodeID && (sr.PrimaryBootID == "" || sr.PrimaryBootID == n.cfg.BootID) && !ms.replica.HasPlannedTransfer(sr.Term) {
@@ -1194,6 +1878,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.mu.Lock()
 		if tbl.Version > n.reconciledVer {
 			n.reconciledVer = tbl.Version
+			n.reconciledVersion.Store(tbl.Version)
 		}
 		if n.reconcileFailVer <= tbl.Version {
 			n.reconcileFailVer = 0
@@ -1214,6 +1899,40 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 		n.mu.Unlock()
 	}
 
+	if firstErr == nil {
+		metrics.IncrStatestoreReconcileCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "ok"},
+		})
+		if n.reconcileWarn != nil {
+			if recovered, prevConsec, suppressed := n.reconcileWarn.Succeed(); recovered {
+				slog.Info("cluster: table reconciliation recovered",
+					"node_id", n.cfg.NodeID,
+					"table_version", tbl.Version,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed", suppressed,
+				)
+			}
+		}
+	} else {
+		metrics.IncrStatestoreReconcileCounter(ctx, 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "err"},
+		})
+		if ctx.Err() == nil && !n.isClosed() && n.reconcileWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.reconcileWarn.Fail(mono, wall, firstErr); shouldLog {
+				slog.Warn("cluster: table reconciliation failed",
+					"node_id", n.cfg.NodeID,
+					"table_version", tbl.Version,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", firstErr,
+				)
+			}
+		}
+	}
+
 	if mountedAny || (wakeReport && firstErr == nil) {
 		select {
 		case n.reportWakeCh <- struct{}{}:
@@ -1224,16 +1943,247 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 	return firstErr
 }
 
+func (n *Node) mountedRunCount() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	count := 0
+	for _, ms := range n.replicas {
+		if ms.kind == ShardKindRun && ms.eng != nil {
+			count++
+		}
+	}
+	return count
+}
+
+func (n *Node) isClosed() bool {
+	n.mu.RLock()
+	closed := n.closed
+	n.mu.RUnlock()
+	return closed
+}
+
+func (n *Node) validateRunShardMount(sr ShardRow, targetRunCount int) error {
+	maxRuns, initialRuns, numSprigs, arenaBytes := n.cfg.effectiveRunSizing()
+	if n.cfg.RunIndexBudgetBytes > 0 {
+		if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		}
+	} else if initialRuns > 0 {
+		if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		}
+	} else {
+		if _, err := engine.EstimateRunIndexBytes(maxRuns, numSprigs); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %v: %w", sr.ShardID, err, statestore.ErrInvalidArg)
+		}
+	}
+	if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
+		return fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+	}
+	if n.cfg.RunIndexBudgetBytes > 0 {
+		if err := ValidateRunIndexBudgetWithInitial(
+			n.cfg.RunIndexBudgetBytes,
+			maxRuns,
+			initialRuns,
+			numSprigs,
+			targetRunCount,
+		); err != nil {
+			return fmt.Errorf("cluster: mount run shard %d: %w", sr.ShardID, err)
+		}
+	}
+	return nil
+}
+
+type shardMountOutcome struct {
+	ms  *mountedShard
+	err error
+}
+
+// mountShardsParallel validates per-shard memory budgets in deterministic
+// ShardID order, opens the eligible shards concurrently using a bounded worker
+// pool, and inserts the successfully opened shards into n.replicas in
+// deterministic ShardID order. If the node closes while mounting is in flight,
+// all newly opened shards are stopped and closed cleanly.
+func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*mountedShard, mountErrs map[uint32]error, closed bool) {
+	// Pre-validate sizing and cumulative node budgets in deterministic ShardID
+	// order BEFORE creating shard directories or launching concurrent workers
+	// so parallel mounts cannot bypass RunIndex or KV cache budget caps.
+	existingRun := n.mountedRunCount()
+	existingPebbleKV, existingPebbleQueue := n.mountedPebbleCounts()
+	usesPebbleKV := n.usesPebbleKV()
+	usesPebbleQueue := n.usesPebbleQueue()
+	plannedRun := 0
+	plannedPebbleKV := 0
+	plannedPebbleQueue := 0
+
+	mountErrs = make(map[uint32]error)
+	tasks := make([]ShardRow, 0, len(toMount))
+	for _, sr := range toMount {
+		switch sr.Kind {
+		case ShardKindRun:
+			if err := n.validateRunShardMount(sr, existingRun+plannedRun+1); err != nil {
+				mountErrs[sr.ShardID] = err
+				continue
+			}
+			plannedRun++
+		case ShardKindKV:
+			if usesPebbleKV {
+				if err := n.validatePebbleKVShardMount(sr, existingPebbleKV+plannedPebbleKV+1, existingPebbleQueue+plannedPebbleQueue); err != nil {
+					mountErrs[sr.ShardID] = err
+					continue
+				}
+				plannedPebbleKV++
+			}
+		case ShardKindQueue:
+			if usesPebbleQueue {
+				if err := n.validatePebbleQueueShardMount(sr, existingPebbleKV+plannedPebbleKV, existingPebbleQueue+plannedPebbleQueue+1); err != nil {
+					mountErrs[sr.ShardID] = err
+					continue
+				}
+				plannedPebbleQueue++
+			}
+		}
+		tasks = append(tasks, sr)
+	}
+
+	if len(tasks) == 0 {
+		return nil, mountErrs, false
+	}
+
+	workers := n.cfg.MountConcurrency
+	if workers <= 0 {
+		workers = defaultMountConcurrency()
+	}
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+
+	outcomes := make([]shardMountOutcome, len(tasks))
+	runTask := func(idx int) {
+		if n.isClosed() {
+			outcomes[idx] = shardMountOutcome{err: ErrReplicaClosed}
+			return
+		}
+		ms, err := n.openShardForMount(tasks[idx], true)
+		outcomes[idx] = shardMountOutcome{ms: ms, err: err}
+	}
+
+	if workers <= 1 {
+		for i := range tasks {
+			runTask(i)
+		}
+	} else {
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(tasks) {
+						return
+					}
+					runTask(idx)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	mounted = make(map[uint32]*mountedShard, len(tasks))
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		for _, out := range outcomes {
+			if out.ms != nil {
+				out.ms.replica.Stop()
+				_ = out.ms.closeStore()
+			}
+		}
+		return nil, nil, true
+	}
+	for i, sr := range tasks {
+		out := outcomes[i]
+		if out.err != nil {
+			mountErrs[sr.ShardID] = out.err
+			continue
+		}
+		n.replicas[sr.ShardID] = out.ms
+		mounted[sr.ShardID] = out.ms
+	}
+	n.mu.Unlock()
+	return mounted, mountErrs, false
+}
+
 func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
-	coldFS, auxFS, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
+	ms, err := n.openShardForMount(sr, false)
+	if err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		ms.replica.Stop()
+		_ = ms.closeStore()
+		return nil, ErrReplicaClosed
+	}
+	n.replicas[sr.ShardID] = ms
+	n.mu.Unlock()
+	return ms, nil
+}
+
+func (n *Node) openShardForMount(sr ShardRow, skipBudgetCheck bool) (*mountedShard, error) {
+	// Validate effective RunIndex / KV cache sizing and memory budgets BEFORE
+	// creating per-shard directories or performing any disk I/O in openShardFS.
+	if !skipBudgetCheck {
+		switch sr.Kind {
+		case ShardKindRun:
+			if err := n.validateRunShardMount(sr, n.mountedRunCount()+1); err != nil {
+				return nil, err
+			}
+		case ShardKindKV:
+			if n.usesPebbleKV() {
+				kvCount, queueCount := n.mountedPebbleCounts()
+				if err := n.validatePebbleKVShardMount(sr, kvCount+1, queueCount); err != nil {
+					return nil, err
+				}
+			}
+		case ShardKindQueue:
+			if n.usesPebbleQueue() {
+				kvCount, queueCount := n.mountedPebbleCounts()
+				if err := n.validatePebbleQueueShardMount(sr, kvCount, queueCount+1); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	coldFS, _, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
 	if err != nil {
 		return nil, err
 	}
 
 	ms := &mountedShard{
-		shardID:   sr.ShardID,
-		kind:      sr.Kind,
-		catchupFS: catchupFS,
+		shardID:     sr.ShardID,
+		kind:        sr.Kind,
+		catchupFS:   catchupFS,
+		catchupWarn: storemetrics.NewWarnLimiter(0),
+		maintWarn:   storemetrics.NewWarnLimiter(0),
+		topk: topk.NewTracker(topk.TrackerOptions{
+			Now:             n.clock.Now(),
+			SampleRate:      n.cfg.TopKSampleRate,
+			ErrorSampleRate: 1,
+		}),
+	}
+
+	replMaxInFlightBytes := n.cfg.ReplMaxInFlightBytes
+	if replMaxInFlightBytes <= 0 {
+		totalShards := 1
+		if tbl := n.tablePtr.Load(); tbl != nil && len(tbl.Shards) > 0 {
+			totalShards = len(tbl.Shards)
+		}
+		replMaxInFlightBytes = DefaultPerPeerReplMaxInFlightBytes(totalShards)
 	}
 
 	repCfg := ReplicaConfig{
@@ -1256,38 +2206,104 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			default:
 			}
 		},
+		MaxInFlightBatches:           n.cfg.ReplMaxInFlightBatches,
+		MaxInFlightBulkBatches:       n.cfg.ReplMaxInFlightBulkBatches,
+		MaxInFlightBytes:             replMaxInFlightBytes,
+		MaxBulkBatchBytes:            n.cfg.ReplMaxBulkBatchBytes,
+		BulkCoalesceRecordBytes:      n.cfg.ReplBulkCoalesceRecordBytes,
+		PipelineMinControlBatchBytes: n.cfg.ReplPipelineMinControlBatchBytes,
+		ReplNodeByteBudget:           n.replByteBudget,
 		AckTimeout:              n.cfg.AckTimeout,
 		SlowFollowerThresholdUS: n.cfg.SlowFollowerThresholdUS,
 		SlowFollowerDuration:    n.cfg.SlowFollowerDuration,
 		CatchupFlushBytesPerSec: n.cfg.CatchupBandwidthBytesPerSec,
 		CatchupLimiter:          n.catchupLimiter,
+		CatchupSem:              n.catchupSem,
 		CatchupFSFactory: func() (sys.FileStore, error) {
 			return catchupFS, nil
 		},
 		OnReemitIdemTombstone: n.onReemitIdemTombstone,
 		TraceSink:             n.cfg.TraceSink,
+		metrics:               &n.metrics,
 	}
 
 	switch sr.Kind {
 	case ShardKindRun:
 		reclaimer := NewDeferredReclaimer()
-		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+12)
+		opts := make([]engine.Option, 0, len(n.cfg.EngineOpts)+18)
+		nodeID := n.cfg.NodeID
+		shardID := sr.ShardID
+		maintWarn := ms.maintWarn
+		maintErrHandler := func(err error) {
+			stage := "unknown"
+			var me *engine.MaintenanceError
+			if errors.As(err, &me) && me.Stage != "" {
+				stage = me.Stage
+			}
+			metrics.IncrStatestoreRunMaintenanceErrorsCounter(context.Background(), 1, metrics.CounterOpt{
+				PkgName: storemetrics.PkgName,
+				Tags:    map[string]any{"stage": stage},
+			})
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := maintWarn.Fail(mono, wall, err); shouldLog {
+				slog.Warn("cluster: run engine maintenance error",
+					"node_id", nodeID,
+					"shard_id", shardID,
+					"stage", stage,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+					"err", err,
+				)
+			}
+		}
+		if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval == 0 {
+			opts = append(opts,
+				engine.WithBackgroundMaintenance(DefaultRunMaintInterval),
+				engine.WithMaintenanceErrorHandler(maintErrHandler),
+			)
+		}
+		// Apply EngineOpts first so explicit NodeConfig.Run* overrides and
+		// node-owned invariants take precedence consistently with validation.
 		opts = append(opts, n.cfg.EngineOpts...)
+		if n.cfg.RunMaxRuns > 0 {
+			opts = append(opts, engine.WithMaxRuns(n.cfg.RunMaxRuns))
+		}
+		if n.cfg.RunIndexSprigs > 0 {
+			opts = append(opts, engine.WithNumSprigs(n.cfg.RunIndexSprigs))
+		}
+		if n.cfg.RunArenaBytes > 0 {
+			opts = append(opts, engine.WithArenaBytes(n.cfg.RunArenaBytes))
+		}
+		if n.cfg.RunFlushAge > 0 {
+			opts = append(opts, engine.WithFlushAge(n.cfg.RunFlushAge))
+		}
+		if n.cfg.RunHighWaterMark > 0 {
+			opts = append(opts, engine.WithHighWaterMark(n.cfg.RunHighWaterMark))
+		}
+		if n.cfg.RunMaintInterval < 0 {
+			opts = append(opts, engine.WithBackgroundMaintenance(0))
+		} else if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval > 0 {
+			opts = append(opts,
+				engine.WithBackgroundMaintenance(n.cfg.RunMaintInterval),
+				engine.WithMaintenanceErrorHandler(maintErrHandler),
+			)
+		}
 		opts = append(opts,
 			engine.WithClock(n.clock),
 			engine.WithShardID(sr.ShardID),
-			engine.WithSharedWAL(n.walCoord),
 			engine.WithReclaimHookWithLSN(reclaimer.Hook),
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),
 			engine.WithKeyTTL(n.cfg.KeyTTL),
-			engine.WithClaimTTL(n.cfg.ClaimTTL),
 		)
+		if n.runIndexBudget != nil {
+			opts = append(opts, engine.WithRunIndexBudget(n.runIndexBudget))
+		}
+		if n.walCoord != nil {
+			opts = append(opts, engine.WithSharedWAL(n.walCoord))
+		}
 		if coldFS != nil {
 			opts = append(opts, engine.WithColdStore(coldFS, cold.WithSyncIO(true)))
-		}
-		if auxFS != nil {
-			opts = append(opts, engine.WithAuxSpillStore(auxFS))
 		}
 
 		eng, err := engine.New(opts...)
@@ -1302,7 +2318,7 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		repCfg.DeferredReclaimer = reclaimer
 
 	case ShardKindIdem:
-		idem, err := NewIdemStore(IdemStoreConfig{
+		idemCfg := IdemStoreConfig{
 			ShardID:        sr.ShardID,
 			Clock:          n.clock,
 			WALCoord:       n.walCoord,
@@ -1310,21 +2326,36 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 			DefaultTTL:     n.cfg.KeyTTL,
 			CommitTracking: true,
 			StartFenced:    true,
-		})
+		}
+		if !n.cfg.InMemory && ((n.cfg.ShardFSFactory == nil && n.cfg.DataDir != "") || n.cfg.IdemPebbleFS != nil) {
+			if n.cfg.DataDir != "" {
+				idemCfg.PebbleDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("shard-%d", sr.ShardID), "idem")
+			} else {
+				idemCfg.PebbleDir = fmt.Sprintf("shard-%d/idem", sr.ShardID)
+			}
+			idemCfg.PebbleSharedCache = n.getOrCreateIdemCache()
+			idemCfg.PebbleCacheBytes = n.cfg.IdemPebbleCacheBytes
+			idemCfg.PebbleFS = n.cfg.IdemPebbleFS
+			idemCfg.SnapFS = nil
+		}
+		idem, err := NewIdemStore(idemCfg)
 		if err != nil {
 			return nil, fmt.Errorf("cluster: open idem store shard %d: %w", sr.ShardID, err)
 		}
 		ms.idem = idem
 		ms.store = idem
+		if idem.HasFileSnapshot() {
+			ms.snap = idem.FileSnapshotStore()
+		}
 		repCfg.IdemStore = idem
 
 	case ShardKindKV:
-		if err := n.mountKVShard(sr, coldFS, ms, &repCfg); err != nil {
+		if err := n.mountKVShard(sr, coldFS, ms, &repCfg, true); err != nil {
 			return nil, err
 		}
 
 	case ShardKindQueue:
-		if err := n.mountQueueShard(sr, coldFS, auxFS, ms, &repCfg); err != nil {
+		if err := n.mountQueueShard(sr, coldFS, ms, &repCfg, true); err != nil {
 			return nil, err
 		}
 
@@ -1337,17 +2368,10 @@ func (n *Node) mountShard(sr ShardRow) (*mountedShard, error) {
 		_ = ms.closeStore()
 		return nil, fmt.Errorf("cluster: create replica shard %d: %w", sr.ShardID, err)
 	}
-	ms.replica = rep
-
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
-		rep.Stop()
-		_ = ms.closeStore()
-		return nil, ErrReplicaClosed
+	if tail := rep.Tail(); tail != nil {
+		tail.SetShardMeta(sr.ShardID, sr.Kind)
 	}
-	n.replicas[sr.ShardID] = ms
-	n.mu.Unlock()
+	ms.replica = rep
 	return ms, nil
 }
 
@@ -1404,7 +2428,7 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	}
 	if ms.idem != nil {
 		if forgetWAL {
-			_ = ms.idem.WipeDiskSnapshot()
+			_ = ms.idem.wipeDiskSnapshot(false)
 		}
 		_ = ms.idem.Close()
 	}
@@ -1472,7 +2496,16 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 	if n.cfg.ShardFSFactory != nil {
 		return n.cfg.ShardFSFactory(shardID, kind)
 	}
+	if n.cfg.InMemory && n.cfg.DataDir == "" {
+		return nil, nil, nil, nil
+	}
 	if n.cfg.DataDir == "" {
+		if kind == ShardKindIdem && n.cfg.IdemPebbleFS != nil {
+			return nil, nil, nil, nil
+		}
+		if kind == ShardKindKV && n.cfg.KVPebbleFS != nil {
+			return nil, nil, nil, nil
+		}
 		return nil, nil, nil, fmt.Errorf("cluster: NodeConfig requires ShardFSFactory or DataDir for shard %d", shardID)
 	}
 	base := filepath.Join(n.cfg.DataDir, fmt.Sprintf("shard-%d", shardID))
@@ -1485,10 +2518,6 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "cold"))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("cluster: open cold dir for shard %d: %w", shardID, err)
-		}
-		auxFS, err = sys.NewOSFileStore(filepath.Join(base, "aux"))
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("cluster: open aux dir for shard %d: %w", shardID, err)
 		}
 	case ShardKindIdem:
 		coldFS, err = sys.NewOSFileStore(filepath.Join(base, "idem"))
@@ -1566,7 +2595,8 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 			cancel()
 		}()
 
-		backoff := 25 * time.Millisecond
+		backoff := defaultCatchupInitialBackoff
+		kindName := shardKindNames[shardKindIndex(ms.kind)]
 		for {
 			if catchupCtx.Err() != nil {
 				return
@@ -1581,9 +2611,11 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				return
 			}
 			if sr.Primary == "" {
-				if err := sleepClock(catchupCtx, n.clock, backoff); err != nil {
+				delay := jitteredCatchupRetryBackoff(n.clock, backoff)
+				if err := sleepClock(catchupCtx, n.clock, delay); err != nil {
 					return
 				}
+				backoff = min(backoff*2, defaultCatchupMaxBackoff)
 				continue
 			}
 
@@ -1594,6 +2626,18 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				ms.catchupDoneEpoch = sr.Epoch
 				ms.catchupDoneTerm = sr.Term
 				ms.catchupMu.Unlock()
+				if ms.catchupWarn != nil {
+					if recovered, prevConsec, suppressed := ms.catchupWarn.Succeed(); recovered {
+						slog.Info("cluster: shard catchup recovered",
+							"node_id", n.cfg.NodeID,
+							"shard_id", ms.shardID,
+							"shard_kind", kindName,
+							"attempts", ms.catchupAttempts.Load(),
+							"prev_consecutive_errs", prevConsec,
+							"suppressed", suppressed,
+						)
+					}
+				}
 				// Immediately wake the heartbeat reporter so the coordinator
 				// observes the post-catchup follower role instead of a stale
 				// catchup report.
@@ -1603,10 +2647,34 @@ func (n *Node) maybeStartCatchup(ms *mountedShard, row ShardRow) {
 				}
 				return
 			}
-			if err := sleepClock(catchupCtx, n.clock, backoff); err != nil {
+			if catchupCtx.Err() != nil {
 				return
 			}
-			backoff = min(backoff*2, 250*time.Millisecond)
+			attempt := ms.catchupAttempts.Add(1)
+			metrics.IncrStatestoreCatchupRetriesCounter(catchupCtx, 1, metrics.CounterOpt{
+				PkgName: storemetrics.PkgName,
+				Tags:    map[string]any{"shard_kind": kindName},
+			})
+			delay := jitteredCatchupRetryBackoff(n.clock, backoff)
+			if ms.catchupWarn != nil {
+				mono, wall := n.clockTimes()
+				if shouldLog, consecutive, suppressed := ms.catchupWarn.Fail(mono, wall, err); shouldLog {
+					slog.Warn("cluster: shard catchup failed, retrying",
+						"node_id", n.cfg.NodeID,
+						"shard_id", ms.shardID,
+						"shard_kind", kindName,
+						"attempt", attempt,
+						"consecutive_errs", consecutive,
+						"suppressed", suppressed,
+						"backoff", delay,
+						"err", err,
+					)
+				}
+			}
+			if err := sleepClock(catchupCtx, n.clock, delay); err != nil {
+				return
+			}
+			backoff = min(backoff*2, defaultCatchupMaxBackoff)
 		}
 	}()
 }
@@ -1652,6 +2720,7 @@ func (n *Node) Close() error {
 		}
 	}
 	n.closeKVCache()
+	n.closeIdemCache()
 	if n.walCoord != nil {
 		if err := n.walCoord.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -1660,21 +2729,39 @@ func (n *Node) Close() error {
 	return firstErr
 }
 
+// advanceTable atomically advances n.tablePtr to tbl when tbl has a higher
+// version than the current table (or equal version when allowEqual is true).
+func (n *Node) advanceTable(tbl *Table, allowEqual bool) (*Table, bool) {
+	if tbl == nil {
+		return n.tablePtr.Load(), false
+	}
+	for {
+		cur := n.tablePtr.Load()
+		if cur != nil {
+			if tbl.Version < cur.Version || (!allowEqual && tbl.Version == cur.Version) {
+				return cur, false
+			}
+		}
+		if n.tablePtr.CompareAndSwap(cur, tbl) {
+			n.noteRecoveredIdemShards(cur, tbl)
+			return tbl, true
+		}
+	}
+}
+
 func (n *Node) currentTable() *Table {
-	var coordTbl *Table
-	if n.coord != nil {
-		coordTbl = n.coord.Table()
+	cur := n.tablePtr.Load()
+	if n.coord == nil {
+		return cur
 	}
-	n.mu.Lock()
-	if coordTbl != nil && coordTbl.Version > 0 && (n.table == nil || coordTbl.Version > n.table.Version) {
-		n.table = coordTbl
+	coordTbl := n.coord.Table()
+	if coordTbl != nil && coordTbl.Version > 0 && (cur == nil || coordTbl.Version > cur.Version) {
+		cur, _ = n.advanceTable(coordTbl, false)
 	}
-	best := n.table
-	if best == nil {
-		best = coordTbl
+	if cur == nil {
+		return coordTbl
 	}
-	n.mu.Unlock()
-	return best
+	return cur
 }
 
 func (n *Node) resolveNodeAddrCurrent(nodeID string) string {
@@ -1755,23 +2842,16 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 			OK:        false,
 			ErrMsg:    ErrWrongShard.Error(),
 		}), nil
-	case MsgCatchupBlockChunkReq:
+	case MsgCatchupBlockChunkReq, MsgCatchupAuxChunkReq:
 		req, err := DecodeCatchupChunkReq(payload)
 		if err != nil {
 			return 0, nil, err
 		}
-		return MsgCatchupBlockChunkResp, EncodeCatchupChunkResp(CatchupChunkRespMsg{
-			ShardID:   shardID,
-			SessionID: req.SessionID,
-			OK:        false,
-			ErrMsg:    ErrWrongShard.Error(),
-		}), nil
-	case MsgCatchupAuxChunkReq:
-		req, err := DecodeCatchupChunkReq(payload)
-		if err != nil {
-			return 0, nil, err
+		respID := MsgCatchupBlockChunkResp
+		if msgID == MsgCatchupAuxChunkReq {
+			respID = MsgCatchupAuxChunkResp
 		}
-		return MsgCatchupAuxChunkResp, EncodeCatchupChunkResp(CatchupChunkRespMsg{
+		return respID, EncodeCatchupChunkResp(CatchupChunkRespMsg{
 			ShardID:   shardID,
 			SessionID: req.SessionID,
 			OK:        false,
@@ -1813,14 +2893,14 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 
 // --- Client RPC Dispatch (32..63) ---
 
-func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write bool) (*mountedShard, *Table, error) {
+func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		if runID != (ulid.ULID{}) {
 			if expected, _, ok := tbl.RouteRun(runID); ok && expected.ShardID != hdr.ShardID {
-				return nil, tbl, &WrongShardError{
+				return nil, tbl, 0, &WrongShardError{
 					ShardID:         hdr.ShardID,
 					ExpectedShardID: expected.ShardID,
 					TableVersion:    tableVer,
@@ -1840,7 +2920,7 @@ func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write b
 				expectedID = expected.ShardID
 			}
 		}
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
@@ -1850,23 +2930,24 @@ func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write b
 
 	if write {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, err
+			return ms, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return nil, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return ms, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
-func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey string, write bool) (*mountedShard, *Table, error) {
+func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey string, write bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		if expected, ok := tbl.RouteIdem(accountID, idemKey); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, &WrongShardError{
+			return nil, tbl, 0, &WrongShardError{
 				ShardID:         hdr.ShardID,
 				ExpectedShardID: expected.ShardID,
 				TableVersion:    tableVer,
@@ -1885,7 +2966,7 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 				expectedID = expected.ShardID
 			}
 		}
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
@@ -1895,23 +2976,38 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 
 	if write {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, err
+			return ms, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return nil, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return ms, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
-// recheckRead checks the primary lease and the store fence again after a
-// read returns.  a read can wait for a commit or a cold block read, and a new
-// primary can commit writes after this lease expires.  a read that ends
-// without a valid lease returns that error and not its data.
-func recheckRead(ms *mountedShard, err error) error {
-	if leaseErr := ms.replica.CheckPrimaryRead(); leaseErr != nil {
+// recheckRead checks the primary lease, primary term continuity, and store
+// fence again after a read returns. A read can wait for a commit or a cold
+// block read, and a new primary can commit writes after this lease expires —
+// even if this node later regains primaryship in a higher term (Term 1 ->
+// Term 2 -> Term 3 ABA) with a fresh valid lease and an unfenced store.
+// Comparing term (not epoch) rejects cross-term ABA reads while still allowing
+// safe same-term membership epoch bumps.
+func recheckRead(ms *mountedShard, termBefore uint64, err error) error {
+	termAfter, leaseErr := ms.replica.CheckPrimaryReadTerm()
+	if leaseErr != nil {
 		return leaseErr
+	}
+	if termBefore != 0 && termAfter != termBefore {
+		npe := ms.replica.notPrimaryErr(
+			ms.replica.primarySnap.Load(),
+			fmt.Sprintf("read term changed from %d to %d", termBefore, termAfter),
+		)
+		if npe.Term == 0 {
+			npe.Term = termAfter
+		}
+		return npe
 	}
 	if ms.replica.store.IsFenced() {
 		return engine.ErrFenced
@@ -1957,6 +3053,11 @@ func (n *Node) checkClockSkew(tbl *Table, rep *Replica, runID ulid.ULID) error {
 		return nil
 	}
 	raftNowMS := rep.RaftLeaderNowMS()
+	if n.cfg.RF == 1 && n.coord != nil && n.coord.IsLeader() {
+		if localNowMS := n.clock.NowMS(); localNowMS > raftNowMS {
+			raftNowMS = localNowMS
+		}
+	}
 	if raftNowMS <= 0 {
 		return &NotPrimaryError{
 			ShardID: rep.ShardID(),
@@ -1966,29 +3067,119 @@ func (n *Node) checkClockSkew(tbl *Table, rep *Replica, runID ulid.ULID) error {
 	return tbl.CheckCreateClockSkew(runID, raftNowMS, MaxAllowedClockSkewMS)
 }
 
+type clientRPCOutcome struct {
+	ms         *mountedShard
+	shardKind  ShardKind
+	wireErr    error
+	readBytes  int64
+	writeBytes int64
+	tenant     string
+	namespace  string
+	key        string
+	kvKey      kvstore.Key
+	hasKVKey   bool
+	runID      ulid.ULID
+	hasRunID   bool
+}
+
+func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, status rpcStatus, isError bool) {
+	if out.ms == nil || out.ms.topk == nil {
+		return
+	}
+	weight, ok := out.ms.topk.ShouldSample(isError)
+	if !ok {
+		return
+	}
+	tenant := out.tenant
+	namespace := out.namespace
+	key := out.key
+	if out.hasKVKey {
+		tenant = topk.FormatTenantBytes(out.kvKey.Tenant)
+		namespace = string(out.kvKey.NS[:out.kvKey.NSLen])
+		key = string(out.kvKey.Name[:out.kvKey.NameLen])
+	} else if out.hasRunID && key == "" {
+		key = out.runID.String()
+	}
+	var errReason string
+	if isError {
+		errReason = statusNames[status]
+	}
+	out.ms.topk.RecordSampled(n.clock.Now(), topk.Event{
+		Tenant:     tenant,
+		Namespace:  namespace,
+		Key:        key,
+		ShardKind:  shardKindNames[kindIdx],
+		Op:         opNames[op],
+		IsWrite:    opIsWrite[op],
+		IsError:    isError,
+		ErrReason:  errReason,
+		ReadBytes:  out.readBytes,
+		WriteBytes: out.writeBytes,
+	}, weight)
+}
+
 func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 	if msgID >= MinExtClientMsgID && msgID <= MaxExtClientMsgID {
 		return n.handleQueueClientRPC(ctx, msgID, payload)
 	}
+	op := rpcOpForMsgID(msgID)
+	defaultKindIdx := opShardKindIdx[op]
+	n.metrics.inFlight[defaultKindIdx].Add(1)
+	defer n.metrics.inFlight[defaultKindIdx].Add(-1)
+
+	startMono := n.clock.MonoNow()
+	respID, respBytes, out, encErr := n.dispatchClientRPC(ctx, msgID, payload)
+	durUS := max((n.clock.MonoNow() - startMono).Microseconds(), 0)
+
+	effErr := out.wireErr
+	if effErr == nil {
+		effErr = encErr
+	}
+	kindIdx := defaultKindIdx
+	if out.shardKind != 0 {
+		kindIdx = shardKindIndex(out.shardKind)
+	}
+	status, _ := n.metrics.recordClientRPC(op, kindIdx, effErr, durUS, out.readBytes, out.writeBytes)
+	n.recordTopKOutcome(&out, op, kindIdx, status, effErr != nil)
+	return respID, respBytes, encErr
+}
+
+func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	switch msgID {
 	case MsgCreateRun:
 		req, err := DecodeCreateRunReq(payload)
 		if err != nil {
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
-			return msgID, b, encErr
+			return msgID, b, clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, encErr
 		}
-		ms, tbl, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		var tenant string
+		if req.Req.Keys.GlobalKey != nil {
+			tenant = req.Req.Keys.GlobalKey.Namespace
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			tenant:     tenant,
+			namespace:  "run",
+			runID:      req.Req.ID,
+			hasRunID:   true,
+		}
+		ms, tbl, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
+			out.wireErr = err
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
-			return msgID, b, encErr
+			return msgID, b, out, encErr
 		}
 		if err := n.checkClockSkew(tbl, ms.replica, req.Req.ID); err != nil {
+			out.wireErr = err
 			b, encErr := EncodeCreateRunResp(CreateRunResp{Err: EncodeWireError(err)})
-			return msgID, b, encErr
+			return msgID, b, out, encErr
 		}
 		req.Req.ReplaceIfExists = false
 		sec, createErr := ms.eng.CreateRecord(ctx, req.Req)
 		createErr = n.mapFencedError(req.Header.ShardID, createErr)
+		out.wireErr = createErr
 		var (
 			hasSections bool
 			respMask    statestore.SectionMask
@@ -2015,203 +3206,368 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 			Mask:        respMask,
 			Sections:    sec,
 		})
-		return msgID, b, encErr
+		return msgID, b, out, encErr
 
 	case MsgExists:
 		req, err := DecodeRunIDReq(payload)
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			return msgID, EncodeBoolResp(false, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			runID:     req.ID,
+			hasRunID:  true,
+		}
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			out.wireErr = err
+			return msgID, EncodeBoolResp(false, err), out, nil
 		}
 		ok, err := ms.eng.RecordExists(ctx, req.ID)
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			ok = false
 		}
-		return msgID, EncodeBoolResp(ok, n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		b := EncodeBoolResp(ok, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgLoadSteps:
 		req, err := DecodeRunIDReq(payload)
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			runID:     req.ID,
+			hasRunID:  true,
+		}
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			out.wireErr = err
+			return msgID, EncodeByteMapResp(nil, err), out, nil
 		}
 		sec, err := ms.eng.LoadSections(ctx, req.ID, statestore.SectionItems)
 		if errors.Is(err, statestore.ErrNotFound) {
 			sec.Items = map[string][]byte{}
 			err = nil
 		}
-		return msgID, EncodeByteMapResp(sec.Items, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			sec = statestore.RecordSections{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		b := EncodeByteMapResp(sec.Items, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgLoadStepsWithIDs:
 		req, err := DecodeLoadStepsWithIDsReq(payload)
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			return msgID, EncodeByteMapResp(nil, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			runID:     req.ID,
+			hasRunID:  true,
+		}
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeByteMapResp(nil, err), nil
+			out.wireErr = err
+			return msgID, EncodeByteMapResp(nil, err), out, nil
 		}
 		items, err := ms.eng.LoadItemsByID(ctx, req.ID, req.ItemIDs)
-		return msgID, EncodeByteMapResp(items, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			items = nil
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		b := EncodeByteMapResp(items, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgLoadExecutionState:
 		req, err := DecodeLoadSectionsReq(payload)
 		if err != nil {
-			return msgID, EncodeLoadSectionsResp(0, statestore.RecordSections{}, err), nil
+			return msgID, EncodeLoadSectionsResp(0, statestore.RecordSections{}, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out := clientRPCOutcome{
+			shardKind: ShardKindRun,
+			namespace: "run",
+			runID:     req.ID,
+			hasRunID:  true,
+		}
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeLoadSectionsResp(req.Mask, statestore.RecordSections{}, err), nil
+			out.wireErr = err
+			return msgID, EncodeLoadSectionsResp(req.Mask, statestore.RecordSections{}, err), out, nil
 		}
 		sec, err := ms.eng.LoadSections(ctx, req.ID, req.Mask)
-		return msgID, EncodeLoadSectionsResp(req.Mask, sec, n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))), nil
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			sec = statestore.RecordSections{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		b := EncodeLoadSectionsResp(req.Mask, sec, err)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, nil
 
 	case MsgSaveStep:
 		req, err := DecodeSaveStepReq(payload)
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			return msgID, EncodeBoolResp(false, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			runID:      req.Req.ID,
+			hasRunID:   true,
+		}
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeBoolResp(false, err), nil
+			out.wireErr = err
+			return msgID, EncodeBoolResp(false, err), out, nil
 		}
 		res, err := ms.eng.AppendItem(ctx, req.Req)
-		return msgID, EncodeBoolResp(res.HasPending, n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		return msgID, EncodeBoolResp(res.HasPending, err), out, nil
 
 	case MsgSavePending:
 		req, err := DecodeSavePendingReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			runID:      req.ID,
+			hasRunID:   true,
+		}
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
-		err = ms.eng.SetPending(ctx, req.ID, req.Pending)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, ms.eng.SetPending(ctx, req.ID, req.Pending))
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgUpdateMetadata:
 		req, err := DecodeUpdateMetadataReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			runID:      req.ID,
+			hasRunID:   true,
+		}
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
-		err = ms.eng.UpdateRecordMeta(ctx, req.ID, req.Patch)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, ms.eng.UpdateRecordMeta(ctx, req.ID, req.Patch))
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgIncrementMetadataSize:
 		req, err := DecodeIncrementMetadataSizeReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			runID:      req.ID,
+			hasRunID:   true,
+		}
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
-		err = ms.eng.IncrementMetaSize(ctx, req.ID, req.Delta)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, ms.eng.IncrementMetaSize(ctx, req.ID, req.Delta))
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgUpdateStack:
 		req, err := DecodeUpdateStackReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		if _, _, err := n.validateRunShardAccess(req.Header, req.ID, true); err != nil {
-			return msgID, EncodeErrorResp(err), nil
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			runID:      req.ID,
+			hasRunID:   true,
 		}
-		return msgID, EncodeErrorResp(fmt.Errorf("%w: order is managed via AppendItem and ReplaceIfExists", ErrInvalidCommand)), nil
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
+		}
+		err = fmt.Errorf("%w: order is managed via AppendItem and ReplaceIfExists", ErrInvalidCommand)
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgDeleteRun:
 		req, err := DecodeDeleteRunReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			namespace:  "run",
+			runID:      req.Req.ID,
+			hasRunID:   true,
+		}
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
 		infos, err := ms.eng.DeleteRecordWithInfo(ctx, req.Req)
 		err = n.mapFencedError(req.Header.ShardID, err)
 		if err == nil && !req.Req.SkipOutbox && len(infos) > 0 {
 			n.enqueueDeletedIdemTombstones(infos)
 		}
-		return msgID, EncodeErrorResp(err), nil
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgMigrateRun:
 		req, err := DecodeCreateRunReq(payload)
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		var tenant string
+		if req.Req.Keys.GlobalKey != nil {
+			tenant = req.Req.Keys.GlobalKey.Namespace
+		}
+		out := clientRPCOutcome{
+			shardKind:  ShardKindRun,
+			writeBytes: int64(len(payload)),
+			tenant:     tenant,
+			namespace:  "run",
+			runID:      req.Req.ID,
+			hasRunID:   true,
+		}
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeErrorResp(err), nil
+			out.wireErr = err
+			return msgID, EncodeErrorResp(err), out, nil
 		}
 		req.Req.ReplaceIfExists = true
 		_, err = ms.eng.CreateRecord(ctx, req.Req)
-		return msgID, EncodeErrorResp(n.mapFencedError(req.Header.ShardID, err)), nil
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		return msgID, EncodeErrorResp(err), out, nil
 
 	case MsgDeferOp:
-		return n.handleSubRecordOp(ctx, msgID, payload)
+		return n.dispatchSubRecordOp(ctx, msgID, payload)
 
 	case MsgInboxOp:
-		return n.handleMailboxOp(ctx, msgID, payload)
+		return n.dispatchMailboxOp(ctx, msgID, payload)
 
 	case MsgFinalizationClaim:
-		return n.handleFinalizationClaim(ctx, msgID, payload)
+		return n.dispatchFinalizationClaim(ctx, msgID, payload)
 
 	case MsgIdemClaim:
 		req, err := DecodeIdemClaimReq(payload)
 		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindIdem, wireErr: err}, nil
 		}
-		ms, tbl, err := n.validateIdemShardAccess(req.Header, req.AccountID, req.IdemKey, true)
+		out := clientRPCOutcome{
+			shardKind:  ShardKindIdem,
+			writeBytes: int64(len(payload)),
+			tenant:     req.AccountID,
+			namespace:  "idem",
+			key:        req.IdemKey,
+		}
+		ms, tbl, _, err := n.validateIdemShardAccess(req.Header, req.AccountID, req.IdemKey, true)
+		out.ms = ms
 		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			out.wireErr = err
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 		}
 		if err := n.checkClockSkew(tbl, ms.replica, req.RunID); err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			out.wireErr = err
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 		}
 		runID, status, err := ms.idem.Claim(ctx, req.AccountID, req.IdemKey, req.RunID, 0)
 		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{
 			Err:    EncodeWireError(err),
 			RunID:  runID,
 			Status: status,
-		}), nil
+		}), out, nil
 
 	case MsgIdemLookup:
 		req, err := DecodeIdemLookupReq(payload)
 		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindIdem, wireErr: err}, nil
 		}
-		return n.handleIdemLookup(ctx, msgID, req)
+		return n.dispatchIdemLookup(ctx, msgID, req)
 
 	case MsgKVGet, MsgKVSet, MsgKVDelete, MsgKVExtend,
 		MsgKVListPush, MsgKVListPeek, MsgKVListRemove, MsgKVListClear, MsgKVListStat:
-		return n.handleKVClientRPC(ctx, msgID, payload)
+		return n.dispatchKVClientRPC(ctx, msgID, payload)
 
 	default:
-		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported client msgID %d", ErrInvalidMessage, msgID)), nil
+		err := fmt.Errorf("%w: unsupported client msgID %d", ErrInvalidMessage, msgID)
+		return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 	}
 }
 
-func (n *Node) handleSubRecordOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+func (n *Node) dispatchSubRecordOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	req, err := DecodeSubRecordOpReq(payload)
 	if err != nil {
-		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err)}), nil
+		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	out := clientRPCOutcome{
+		shardKind:  ShardKindRun,
+		writeBytes: int64(len(payload)),
+		namespace:  "run",
+		runID:      req.ID,
+		hasRunID:   true,
+	}
+	ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	out.ms = ms
 	if err != nil {
-		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err), SubOp: req.SubOp}), nil
+		out.wireErr = err
+		return msgID, EncodeSubRecordOpResp(SubRecordOpResp{Err: EncodeWireError(err), SubOp: req.SubOp}), out, nil
 	}
 
 	resp := SubRecordOpResp{SubOp: req.SubOp}
@@ -2223,20 +3579,31 @@ func (n *Node) handleSubRecordOp(ctx context.Context, msgID uint8, payload []byt
 	default:
 		err = fmt.Errorf("%w: unknown sub-record sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
-	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
-	return msgID, EncodeSubRecordOpResp(resp), nil
+	err = n.mapFencedError(req.Header.ShardID, err)
+	out.wireErr = err
+	resp.Err = EncodeWireError(err)
+	return msgID, EncodeSubRecordOpResp(resp), out, nil
 }
 
-func (n *Node) handleMailboxOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+func (n *Node) dispatchMailboxOp(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	req, err := DecodeMailboxOpReq(payload)
 	if err != nil {
 		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err)})
-		return msgID, b, encErr
+		return msgID, b, clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, encErr
 	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	out := clientRPCOutcome{
+		shardKind:  ShardKindRun,
+		writeBytes: int64(len(payload)),
+		namespace:  "run",
+		runID:      req.ID,
+		hasRunID:   true,
+	}
+	ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	out.ms = ms
 	if err != nil {
+		out.wireErr = err
 		b, encErr := EncodeMailboxOpResp(MailboxOpResp{Err: EncodeWireError(err), SubOp: req.SubOp})
-		return msgID, b, encErr
+		return msgID, b, out, encErr
 	}
 
 	resp := MailboxOpResp{SubOp: req.SubOp}
@@ -2254,100 +3621,194 @@ func (n *Node) handleMailboxOp(ctx context.Context, msgID uint8, payload []byte)
 	default:
 		err = fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
-	resp.Err = EncodeWireError(n.mapFencedError(req.Header.ShardID, err))
+	err = n.mapFencedError(req.Header.ShardID, err)
+	out.wireErr = err
+	resp.Err = EncodeWireError(err)
 	b, encErr := EncodeMailboxOpResp(resp)
-	return msgID, b, encErr
+	return msgID, b, out, encErr
 }
 
 func (n *Node) handleFinalizationClaim(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	id, b, _, err := n.dispatchFinalizationClaim(ctx, msgID, payload)
+	return id, b, err
+}
+
+func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
 	req, err := DecodeFinalizationClaimReq(payload)
 	if err != nil {
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+	}
+	out := clientRPCOutcome{
+		shardKind:  ShardKindRun,
+		writeBytes: int64(len(payload)),
+		namespace:  "run",
+		runID:      req.RouteID,
+		hasRunID:   true,
 	}
 	// every node answers the reserved renew sub-op with an error, so the
 	// request never changes a claim and is not sent to another node.
 	if req.SubOp == FinalizationClaimRenew {
+		err = fmt.Errorf("%w: finalization claim renew is not supported", ErrInvalidMessage)
+		out.wireErr = err
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Err: EncodeWireError(fmt.Errorf("%w: finalization claim renew is not supported", ErrInvalidMessage)),
-		}), nil
+			Err: EncodeWireError(err),
+		}), out, nil
 	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, true)
+	ms, _, _, err := n.validateRunShardAccess(req.Header, req.RouteID, true)
+	out.ms = ms
 	if err != nil {
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
+		out.wireErr = err
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
 
+	// Rolling-upgrade safety: durable per-run claim leases were removed from the
+	// Run engine (finalization is at-least-once), so older clients sending
+	// Acquire/Release RPCs receive no-op success responses.
 	switch req.SubOp {
 	case FinalizationClaimAcquire:
-		lease, err := ms.eng.AcquireLease(ctx, req.Key)
-		err = n.mapFencedError(req.Header.ShardID, err)
-		if err != nil {
-			return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(err)}), nil
-		}
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Claimed:     lease.Acquired,
-			HandleID:    lease.Token,
-			ExpiresAtMS: lease.ExpiresAtMS,
-		}), nil
+			Claimed: true,
+		}), out, nil
 
 	case FinalizationClaimRelease:
-		relErr := n.mapFencedError(req.Header.ShardID, ms.eng.ReleaseLease(ctx, req.Key, req.HandleID))
-		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{Err: EncodeWireError(relErr)}), nil
+		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{}), out, nil
 
 	default:
+		err = fmt.Errorf("%w: unknown finalization claim sub-op %d", ErrInvalidMessage, req.SubOp)
+		out.wireErr = err
 		return msgID, EncodeFinalizationClaimResp(FinalizationClaimResp{
-			Err: EncodeWireError(fmt.Errorf("%w: unknown finalization claim sub-op %d", ErrInvalidMessage, req.SubOp)),
-		}), nil
+			Err: EncodeWireError(err),
+		}), out, nil
 	}
 }
 
-func (n *Node) handleIdemLookup(ctx context.Context, msgID uint8, req IdemLookupReq) (uint8, []byte, error) {
-	n.mu.RLock()
-	ms := n.replicas[req.Header.ShardID]
-	n.mu.RUnlock()
-
-	if ms != nil && ms.idem != nil {
-		ms, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
-		if err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
-		}
-		runID, status, err := ms.idem.LookupContext(ctx, req.Namespace, req.Key)
-		if err = recheckRead(ms, err); err != nil {
-			return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
-		}
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{
-			RunID:  runID,
-			Status: status,
-		}), nil
+func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLookupReq) (uint8, []byte, clientRPCOutcome, error) {
+	out := clientRPCOutcome{
+		shardKind: ShardKindIdem,
+		tenant:    req.Namespace,
+		namespace: "idem",
+		key:       req.Key,
 	}
-
-	// Fallback when looking up directly on a run shard (e.g., when the cluster
-	// has no dedicated idempotency shards or for migrated runs).
-	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, false)
+	ms, _, termBefore, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
+	out.ms = ms
 	if err != nil {
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), nil
+		out.wireErr = err
+		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
-	res, err := ms.eng.LookupLocalKey(ctx, req.LocalKey)
-	if err = recheckRead(ms, err); err != nil {
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(n.mapFencedError(req.Header.ShardID, err))}), nil
+	runID, status, err := ms.idem.LookupContext(ctx, req.Namespace, req.Key)
+	if err = recheckRead(ms, termBefore, err); err != nil {
+		err = n.mapFencedError(req.Header.ShardID, err)
+		out.wireErr = err
+		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
-	if res.Status == statestore.TTLKeyNotFound {
-		return msgID, EncodeIdemClaimResp(IdemClaimResp{Status: IdemClaimNotFound}), nil
-	}
-	return msgID, EncodeIdemClaimResp(IdemClaimResp{
-		RunID:  res.Value,
-		Status: IdemClaimStatus(res.Status),
-	}), nil
+	b := EncodeIdemClaimResp(IdemClaimResp{
+		RunID:  runID,
+		Status: status,
+	})
+	out.readBytes = int64(len(b))
+	return msgID, b, out, nil
 }
 
 // --- Async IdemShard Tombstone Propagation ---
 
-func (n *Node) tombstoneWorkerLoop() {
+func (n *Node) tombstoneQueueDepth() int64 {
+	if d := n.tombstoneQueued.Load(); d > 0 {
+		return d
+	}
+	return 0
+}
+
+func (n *Node) tombstoneLaneForItem(item engine.DeletedTombstoneInfo) uint32 {
+	if tbl := n.currentTable(); tbl != nil && len(tbl.IdemShardIDs) > 0 {
+		if row, ok := tbl.RouteIdem(item.GlobalKey.Namespace, item.GlobalKey.Key); ok {
+			return row.ShardID % defaultIdemTombstoneMaxLanes
+		}
+	}
+	return 0
+}
+
+func (n *Node) getOrCreateTombstoneLane(laneID uint32) (chan engine.DeletedTombstoneInfo, bool) {
+	n.tombstoneMu.Lock()
+	defer n.tombstoneMu.Unlock()
+	if ch, ok := n.tombstoneLanes[laneID]; ok {
+		return ch, true
+	}
+	if n.nodeCtx == nil || n.nodeCtx.Err() != nil {
+		return nil, false
+	}
+	ch := make(chan engine.DeletedTombstoneInfo, defaultIdemTombstoneShardQueue)
+	startedAny := false
+	for range defaultIdemTombstoneWorkersPerShard {
+		if n.startBGGoroutine(func() { n.tombstoneWorkerLoop(ch) }) {
+			startedAny = true
+		}
+	}
+	if !startedAny {
+		return nil, false
+	}
+	if n.tombstoneLanes == nil {
+		n.tombstoneLanes = make(map[uint32]chan engine.DeletedTombstoneInfo)
+	}
+	n.tombstoneLanes[laneID] = ch
+	return ch, true
+}
+
+func (n *Node) tombstoneWorkerLoop(ch chan engine.DeletedTombstoneInfo) {
 	for {
+		if n.nodeCtx.Err() != nil {
+			return
+		}
 		select {
 		case <-n.nodeCtx.Done():
 			return
-		case item := <-n.tombstoneCh:
+		case item := <-ch:
+			n.tombstoneQueued.Add(-1)
+			if n.nodeCtx.Err() != nil {
+				n.finishPendingTombstone()
+				return
+			}
 			n.deliverIdemTombstoneWithRetry(n.nodeCtx, item)
+			n.finishPendingTombstone()
+		}
+	}
+}
+
+func (n *Node) finishPendingTombstone() {
+	if n.tombstonePending.Add(-1) == 0 {
+		n.tombstoneDrainMu.Lock()
+		if n.tombstoneDrainCh != nil {
+			close(n.tombstoneDrainCh)
+			n.tombstoneDrainCh = nil
+		}
+		n.tombstoneDrainMu.Unlock()
+	}
+}
+
+// DrainTombstones waits until all queued and in-flight async Delete -> IdemShard
+// tombstones have finished delivery, or until ctx or the node context ends.
+func (n *Node) DrainTombstones(ctx context.Context) error {
+	for {
+		if n.tombstonePending.Load() == 0 {
+			return nil
+		}
+		n.tombstoneDrainMu.Lock()
+		if n.tombstonePending.Load() == 0 {
+			n.tombstoneDrainMu.Unlock()
+			return nil
+		}
+		ch := n.tombstoneDrainCh
+		if ch == nil {
+			ch = make(chan struct{})
+			n.tombstoneDrainCh = ch
+		}
+		n.tombstoneDrainMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.nodeCtx.Done():
+			return n.nodeCtx.Err()
 		}
 	}
 }
@@ -2370,13 +3831,45 @@ func (n *Node) enqueueDeletedIdemTombstones(infos []engine.DeletedTombstoneInfo)
 }
 
 func (n *Node) enqueueSingleTombstone(item engine.DeletedTombstoneInfo) {
+	if n.nodeCtx == nil || n.nodeCtx.Err() != nil {
+		return
+	}
+	ch, ok := n.getOrCreateTombstoneLane(n.tombstoneLaneForItem(item))
+	if !ok {
+		return
+	}
+	n.tombstonePending.Add(1)
+	n.tombstoneQueued.Add(1)
 	select {
 	case <-n.nodeCtx.Done():
+		n.tombstoneQueued.Add(-1)
+		n.finishPendingTombstone()
 		return
-	case n.tombstoneCh <- item:
+	case ch <- item:
 	default:
+		n.tombstoneQueued.Add(-1)
+		n.finishPendingTombstone()
 		// Drop gracefully under extreme backlog; promotion rescan provides
 		// defense-in-depth re-emission.
+		n.metrics.recordTombstoneRetry("dropped")
+		dropped := n.tombstoneDroppedTotal.Add(1)
+		n.setLastTombstoneErr("tombstone outbox queue full")
+		metrics.IncrStatestoreTombstoneOutboxFailuresCounter(context.Background(), 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"reason": "queue_full"},
+		})
+		if n.tombstoneDropWarn != nil {
+			mono, wall := n.clockTimes()
+			if shouldLog, consecutive, suppressed := n.tombstoneDropWarn.Fail(mono, wall, errors.New("tombstone outbox queue full")); shouldLog {
+				slog.Warn("cluster: idem tombstone outbox queue full, dropping entry",
+					"node_id", n.cfg.NodeID,
+					"run_id", item.RunID,
+					"dropped_total", dropped,
+					"consecutive_errs", consecutive,
+					"suppressed", suppressed,
+				)
+			}
+		}
 	}
 }
 
@@ -2395,48 +3888,348 @@ func (n *Node) onReemitIdemTombstone(ctx context.Context, info engine.DeletedTom
 	}
 }
 
-func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.DeletedTombstoneInfo) {
-	if info.GlobalKey.Key == "" || n.transport == nil {
+func idemTombstoneRetryDelay(backoff time.Duration, runID ulid.ULID, attempt int) time.Duration {
+	if backoff <= 0 {
+		return 0
+	}
+	// Deterministic [-20%, 0%] jitter derived from runID + attempt so concurrent
+	// retries across runs spread out without breaking SimClock determinism.
+	h := uint64(runID[15]) ^ (uint64(runID[14]) << 8) ^ uint64(attempt+1)*0x9e3779b97f4a7c15
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	maxSub := backoff / 5
+	if maxSub <= 0 {
+		return backoff
+	}
+	return backoff - time.Duration(h%uint64(maxSub+1))
+}
+
+func shouldRefreshTableForTombstoneErr(rpcErr error, respErrMsg string) bool {
+	if rpcErr != nil {
+		return true
+	}
+	if respErrMsg == "" {
+		return false
+	}
+	return strings.Contains(respErrMsg, ErrNotPrimary.Error()) ||
+		strings.Contains(respErrMsg, engine.ErrFenced.Error()) ||
+		strings.Contains(respErrMsg, ErrWrongShard.Error()) ||
+		strings.Contains(respErrMsg, ErrReplicaClosed.Error()) ||
+		strings.Contains(respErrMsg, engine.ErrEngineClosed.Error()) ||
+		strings.Contains(respErrMsg, "not an idempotency shard") ||
+		strings.Contains(respErrMsg, "fenced")
+}
+
+func isPermanentIdemTombstoneErr(respErrMsg string) bool {
+	return respErrMsg != "" && strings.Contains(respErrMsg, statestore.ErrInvalidArg.Error())
+}
+
+// triggerAsyncTableRefresh asynchronously refreshes the node's routing table
+// when an RPC hits stale routing (ErrNotPrimary, ErrFenced, no primary, or
+// connection error). Throttled by minTableRefreshInterval and coalesced via
+// tableRefreshRunning so bursts of failing retries cannot trigger a storm.
+func (n *Node) triggerAsyncTableRefresh() {
+	if n.coord == nil || n.nodeCtx == nil || n.nodeCtx.Err() != nil {
 		return
 	}
-	backoff := 20 * time.Millisecond
+	nowMono := n.clock.MonoNow()
+	prev := n.tableRefreshLastMono.Load()
+	if prev > 0 && nowMono-time.Duration(prev-1) < minTableRefreshInterval {
+		return
+	}
+	if !n.tableRefreshLastMono.CompareAndSwap(prev, int64(nowMono)+1) {
+		return
+	}
+
+	if refresher, ok := n.coord.(interface {
+		RefreshTable(context.Context) (*Table, error)
+	}); ok {
+		if !n.tableRefreshRunning.CompareAndSwap(false, true) {
+			return
+		}
+		started := n.startBGGoroutine(func() {
+			defer n.tableRefreshRunning.Store(false)
+			refCtx, cancel := withClockTimeout(n.nodeCtx, n.clock, 2*time.Second)
+			defer cancel()
+			if tbl, err := refresher.RefreshTable(refCtx); err == nil && tbl != nil {
+				n.advanceTable(tbl, false)
+			}
+		})
+		if !started {
+			n.tableRefreshRunning.Store(false)
+		}
+		return
+	}
+
+	// Local coordinator: pull any newer committed table immediately and nudge
+	// reportLoop (if started) so a Raft follower can also learn a newer table
+	// from the leader's ReportReply.
+	_ = n.currentTable()
+	select {
+	case n.reportWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// deliverIdemTombstoneWithRetry reports whether the Idem shard acked the
+// tombstone.
+func (n *Node) deliverIdemTombstoneWithRetry(ctx context.Context, info engine.DeletedTombstoneInfo) bool {
+	if info.GlobalKey.Key == "" || n.transport == nil {
+		return true
+	}
+
+	// Bind delivery to both caller ctx and n.nodeCtx so Node.Close() aborts
+	// in-flight RPCs and retry sleeps immediately without hanging.
+	deliverCtx := ctx
+	if n.nodeCtx != nil && ctx != n.nodeCtx {
+		var cancelDeliver context.CancelFunc
+		deliverCtx, cancelDeliver = context.WithCancel(ctx)
+		stopAfter := context.AfterFunc(n.nodeCtx, cancelDeliver)
+		defer func() {
+			stopAfter()
+			cancelDeliver()
+		}()
+	}
+
+	backoff := defaultIdemTombstoneInitialBackoff
+	var (
+		lastErr        error
+		lastErrMsg     string
+		lastFailReason = "rpc_err"
+		attempts       int
+	)
 
 	for attempt := range defaultIdemTombstoneAttempts {
-		if ctx.Err() != nil || n.nodeCtx.Err() != nil {
-			return
+		if deliverCtx.Err() != nil || (n.nodeCtx != nil && n.nodeCtx.Err() != nil) {
+			return false
 		}
+		attempts = attempt + 1
 		tbl := n.currentTable()
 		if tbl == nil || len(tbl.IdemShardIDs) == 0 {
-			return
+			return true
 		}
+
+		var (
+			rpcErr     error
+			respErrMsg string
+			refresh    bool
+			permanent  bool
+			noPrimary  bool
+		)
+
 		idemRow, ok := tbl.RouteIdem(info.GlobalKey.Namespace, info.GlobalKey.Key)
 		if !ok || idemRow.Primary == "" {
-			if err := sleepClock(ctx, n.clock, backoff); err != nil {
-				return
+			noPrimary = true
+			respErrMsg = "no primary for idem shard"
+			refresh = true
+		} else {
+			addr := n.resolveNodeAddr(tbl, idemRow.Primary)
+			payload := EncodeIdemTombstoneReq(IdemTombstoneReqMsg{
+				ShardID:       idemRow.ShardID,
+				AccountID:     info.GlobalKey.Namespace,
+				IdemKey:       info.GlobalKey.Key,
+				RunID:         info.RunID,
+				OrigExpiresMS: info.ExpiresAtMS,
+			})
+			callCtx, cancel := withClockTimeout(deliverCtx, n.clock, 2*time.Second)
+			respID, respBytes, err := n.transport.Call(callCtx, addr, MsgIdemTombstoneReq, payload)
+			cancel()
+			if err == nil && respID == MsgIdemTombstoneResp {
+				if resp, decErr := DecodeIdemTombstoneResp(respBytes); decErr == nil {
+					if resp.OK {
+						n.metrics.recordTombstoneDelivered()
+						return true
+					}
+					respErrMsg = resp.ErrMsg
+				} else {
+					rpcErr = decErr
+				}
+			} else if err != nil {
+				rpcErr = err
+			} else {
+				rpcErr = fmt.Errorf("%w: unexpected idem tombstone response id %d", ErrInvalidMessage, respID)
 			}
-			continue
+			refresh = shouldRefreshTableForTombstoneErr(rpcErr, respErrMsg)
+			permanent = rpcErr == nil && isPermanentIdemTombstoneErr(respErrMsg)
 		}
-		addr := n.resolveNodeAddr(tbl, idemRow.Primary)
-		payload := EncodeIdemTombstoneReq(IdemTombstoneReqMsg{
-			ShardID:       idemRow.ShardID,
-			AccountID:     info.GlobalKey.Namespace,
-			IdemKey:       info.GlobalKey.Key,
-			RunID:         info.RunID,
-			OrigExpiresMS: info.ExpiresAtMS,
-		})
-		callCtx, cancel := withClockTimeout(ctx, n.clock, 2*time.Second)
-		respID, respBytes, err := n.transport.Call(callCtx, addr, MsgIdemTombstoneReq, payload)
-		cancel()
-		if err == nil && respID == MsgIdemTombstoneResp {
-			if resp, decErr := DecodeIdemTombstoneResp(respBytes); decErr == nil && resp.OK {
-				return
-			}
+
+		if deliverCtx.Err() != nil || (n.nodeCtx != nil && n.nodeCtx.Err() != nil) {
+			return false
+		}
+
+		lastErr = rpcErr
+		lastErrMsg = respErrMsg
+		lastFailReason = classifyTombstoneFailReason(noPrimary, rpcErr, respErrMsg, permanent)
+
+		if permanent {
+			n.metrics.recordTombstoneRetry("exhausted")
+			break
+		}
+		if refresh {
+			n.triggerAsyncTableRefresh()
 		}
 		if attempt+1 < defaultIdemTombstoneAttempts {
-			if err := sleepClock(ctx, n.clock, backoff); err != nil {
-				return
+			n.metrics.recordTombstoneRetry("retry")
+			delay := idemTombstoneRetryDelay(backoff, info.RunID, attempt)
+			if err := sleepClock(deliverCtx, n.clock, delay); err != nil {
+				return false
 			}
-			backoff = min(backoff*2, 500*time.Millisecond)
+			backoff = min(backoff*2, defaultIdemTombstoneMaxBackoff)
+		} else {
+			n.metrics.recordTombstoneRetry("exhausted")
+		}
+	}
+	n.tombstoneExhaustedTotal.Add(1)
+	if lastErr != nil {
+		n.setLastTombstoneErr(lastErr.Error())
+	} else if lastErrMsg != "" {
+		n.setLastTombstoneErr(lastErrMsg)
+	}
+	metrics.IncrStatestoreTombstoneOutboxFailuresCounter(context.Background(), 1, metrics.CounterOpt{
+		PkgName: storemetrics.PkgName,
+		Tags:    map[string]any{"reason": lastFailReason},
+	})
+	// the Idem shard keeps the key live for the deleted run, so a duplicate
+	// event can create the run again.
+	slog.Error("cluster: idem tombstone delivery failed",
+		"node_id", n.cfg.NodeID,
+		"run_id", info.RunID,
+		"namespace", info.GlobalKey.Namespace,
+		"reason", lastFailReason,
+		"attempts", attempts,
+		"err", lastErr,
+		"resp_err", lastErrMsg,
+	)
+	return false
+}
+
+// noteRecoveredIdemShards marks each Idem shard whose primary or term differs
+// between cur and next.  idemRecoveryReemitLoop then resends recent Idem
+// tombstones to it.  tombstones that failed while that shard had no reachable
+// primary are otherwise lost.
+func (n *Node) noteRecoveredIdemShards(cur, next *Table) {
+	if cur == nil || next == nil {
+		return
+	}
+	var marked bool
+	for _, sid := range next.IdemShardIDs {
+		row, ok := next.Shard(sid)
+		if !ok || row.Primary == "" {
+			continue
+		}
+		old, ok := cur.Shard(sid)
+		if ok && old.Primary == row.Primary && old.Term == row.Term {
+			continue
+		}
+		n.idemReemitMu.Lock()
+		if n.idemReemitPending == nil {
+			n.idemReemitPending = make(map[uint32]struct{})
+		}
+		n.idemReemitPending[sid] = struct{}{}
+		n.idemReemitMu.Unlock()
+		marked = true
+	}
+	if marked {
+		select {
+		case n.idemReemitWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (n *Node) idemRecoveryReemitLoop() {
+	for {
+		select {
+		case <-n.nodeCtx.Done():
+			return
+		case <-n.idemReemitWake:
+		}
+		n.idemReemitMu.Lock()
+		pending := n.idemReemitPending
+		n.idemReemitPending = nil
+		n.idemReemitMu.Unlock()
+		for sid := range pending {
+			n.reemitIdemTombstonesForShard(sid)
+		}
+	}
+}
+
+// reemitIdemTombstonesForShard resends the Idem tombstones of keyed deletes
+// from the last idemRecoveryReemitWindow, from every Run shard this node is
+// primary for, to Idem shard idemShardID.  the Idem shard ignores a tombstone
+// it already has.
+func (n *Node) reemitIdemTombstonesForShard(idemShardID uint32) {
+	since := n.clock.Now().Add(-idemRecoveryReemitWindow)
+	n.mu.RLock()
+	engines := make([]*engine.Engine, 0, len(n.replicas))
+	for _, ms := range n.replicas {
+		if ms.kind == ShardKindRun && ms.eng != nil && ms.replica != nil && ms.replica.Mode() == ModePrimary {
+			engines = append(engines, ms.eng)
+		}
+	}
+	n.mu.RUnlock()
+
+	for _, eng := range engines {
+		for _, info := range eng.ScanRecentDeletedTombstones(since) {
+			keys := make([]statestore.GlobalKeyRef, 0, 1+len(info.PrevGlobalKeys))
+			if info.GlobalKey.Key != "" {
+				keys = append(keys, info.GlobalKey)
+			}
+			for _, k := range info.PrevGlobalKeys {
+				if k.Key != "" && k != info.GlobalKey {
+					keys = append(keys, k)
+				}
+			}
+			for _, k := range keys {
+				if n.nodeCtx.Err() != nil {
+					return
+				}
+				row, ok := n.currentTable().RouteIdem(k.Namespace, k.Key)
+				if !ok || row.ShardID != idemShardID {
+					continue
+				}
+				item := info
+				item.GlobalKey = k
+				item.PrevGlobalKeys = nil
+				// a failed delivery means the Idem shard is down again.  the next
+				// primary or term change starts the resend again.
+				if !n.deliverIdemTombstoneWithRetry(n.nodeCtx, item) {
+					metrics.IncrStatestoreTombstoneReemitRunsCounter(context.Background(), 1, metrics.CounterOpt{
+						PkgName: storemetrics.PkgName,
+						Tags:    map[string]any{"result": "err"},
+					})
+					if n.nodeCtx.Err() == nil && !n.isClosed() && n.tombstoneReemitWarn != nil {
+						mono, wall := n.clockTimes()
+						if shouldLog, consecutive, suppressed := n.tombstoneReemitWarn.Fail(mono, wall, errors.New("tombstone recovery reemit aborted")); shouldLog {
+							slog.Warn("cluster: idem tombstone recovery reemit aborted",
+								"node_id", n.cfg.NodeID,
+								"idem_shard_id", idemShardID,
+								"run_id", item.RunID,
+								"consecutive_errs", consecutive,
+								"suppressed", suppressed,
+							)
+						}
+					}
+					return
+				}
+			}
+		}
+	}
+	if n.nodeCtx.Err() == nil {
+		metrics.IncrStatestoreTombstoneReemitRunsCounter(context.Background(), 1, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName,
+			Tags:    map[string]any{"result": "ok"},
+		})
+		if n.tombstoneReemitWarn != nil {
+			if recovered, prevConsec, suppressed := n.tombstoneReemitWarn.Succeed(); recovered {
+				slog.Info("cluster: idem tombstone recovery reemit recovered",
+					"node_id", n.cfg.NodeID,
+					"idem_shard_id", idemShardID,
+					"prev_consecutive_errs", prevConsec,
+					"suppressed", suppressed,
+				)
+			}
 		}
 	}
 }
@@ -2674,6 +4467,14 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 		}
 		err = n.executeForceElect(ctx, req.ShardID, req.CandidateNodeID, req.AllowDataLoss)
 		return msgID, EncodeErrorResp(err), nil
+
+	case MsgAdminStatus, MsgAdminDebugRaft, MsgAdminDebugReports,
+		MsgAdminDebugShard, MsgAdminDebugShards, MsgAdminDebugReady,
+		MsgAdminDebugTopK, MsgAdminDebugTenant:
+		if h := n.adminDebugHandler.Load(); h != nil && *h != nil {
+			return (*h)(ctx, msgID, payload)
+		}
+		return msgID, EncodeErrorResp(fmt.Errorf("%w: admin debug handler not registered", ErrInvalidMessage)), nil
 
 	default:
 		return msgID, EncodeErrorResp(fmt.Errorf("%w: unsupported admin msgID %d", ErrInvalidMessage, msgID)), nil

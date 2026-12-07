@@ -80,11 +80,12 @@ type Oracle struct {
 	rng          *sim.Rand
 	pauseDeleter PauseDeleteRecorder
 
-	runs      map[ulid.ULID]*oracleRun
-	idem      map[idemKey]*oracleIdem
-	emptyIdem map[emptyIdemKey]*oracleIdem
-	claims    map[finalizationClaimKey]*oracleClaim
-	nextToken uint64
+	runs                 map[ulid.ULID]*oracleRun
+	idem                 map[idemKey]*oracleIdem
+	emptyIdem            map[emptyIdemKey]*oracleIdem
+	claims               map[finalizationClaimKey]*oracleClaim
+	nextToken            uint64
+	runIndexTombstoneTTL time.Duration
 }
 
 var (
@@ -99,6 +100,13 @@ type OracleOption func(*Oracle)
 // WithPauseDeleter attaches a PauseDeleteRecorder invoked on non-migration Delete.
 func WithPauseDeleter(pd PauseDeleteRecorder) OracleOption {
 	return func(o *Oracle) { o.pauseDeleter = pd }
+}
+
+// WithRunIndexTombstoneTTL configures Oracle's empty-idempotency-key tombstone
+// expiration to match RunIndex's coarse-second TombstoneTTL window (used when
+// fuzzing a standalone Run-only engine without ShardKindIdem).
+func WithRunIndexTombstoneTTL(ttl time.Duration) OracleOption {
+	return func(o *Oracle) { o.runIndexTombstoneTTL = ttl }
 }
 
 // NewOracle constructs a deterministic reference Oracle backed by clock and rng.
@@ -148,6 +156,13 @@ func (o *Oracle) getActiveEmptyIdemLocked(k emptyIdemKey, nowMS int64) *oracleId
 	entry, ok := o.emptyIdem[k]
 	if !ok {
 		return nil
+	}
+	if o.runIndexTombstoneTTL > 0 && entry.isTombstone {
+		if nowMS/1000 >= entry.expiresAtMS/1000 {
+			delete(o.emptyIdem, k)
+			return nil
+		}
+		return entry
 	}
 	if nowMS >= entry.expiresAtMS {
 		delete(o.emptyIdem, k)
@@ -320,7 +335,15 @@ func (o *Oracle) Delete(ctx context.Context, id statev2.ID, opts ...statev2.Dele
 			functionID: run.metadata.ID.FunctionID,
 			runID:      id.RunID,
 		}
-		if existing := o.getActiveEmptyIdemLocked(ek, nowMS); existing != nil && existing.runID == id.RunID {
+		if o.runIndexTombstoneTTL > 0 {
+			delSec := nowMS / 1000
+			ttlSec := int64(o.runIndexTombstoneTTL / time.Second)
+			o.emptyIdem[ek] = &oracleIdem{
+				runID:       id.RunID,
+				isTombstone: true,
+				expiresAtMS: (delSec + ttlSec) * 1000,
+			}
+		} else if existing := o.getActiveEmptyIdemLocked(ek, nowMS); existing != nil && existing.runID == id.RunID {
 			existing.isTombstone = true
 		}
 		delete(o.runs, id.RunID)
@@ -546,6 +569,17 @@ func (o *Oracle) Migrate(ctx context.Context, s statev2.MigrateState) error {
 		waits:      waits,
 		closed:     closed,
 		answered:   answered,
+	}
+	if key := md.Config.Idempotency; key != "" {
+		ik := idemKey{accountID: md.ID.Tenant.AccountID, key: key}
+		nowMS := o.nowMS()
+		if o.getActiveIdemLocked(ik, nowMS) == nil {
+			o.idem[ik] = &oracleIdem{
+				runID:       md.ID.RunID,
+				isTombstone: false,
+				expiresAtMS: nowMS + consts.FunctionIdempotencyPeriod.Milliseconds(),
+			}
+		}
 	}
 	return nil
 }

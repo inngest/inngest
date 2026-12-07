@@ -85,12 +85,10 @@ func openCountingFollower(
 		engine.WithShardID(1),
 		engine.WithArenaBytes(4<<20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 		engine.WithSharedWAL(wc),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	f := cluster.NewFollower(1, eng, clk)

@@ -18,9 +18,9 @@ import (
 	"github.com/inngest/inngest/pkg/execution/state/statestore"
 	"github.com/inngest/inngest/pkg/execution/state/statestore/statestoretest"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/inngest/inngest/pkg/statestore/engine"
 	"github.com/inngest/inngest/pkg/statestore/sim"
-	"github.com/oklog/ulid/v2"
 	"github.com/redis/rueidis"
 )
 
@@ -70,12 +70,37 @@ func newTestRedisBackend(t *testing.T, clock *sim.SimClock, pd state.PauseDelete
 
 func newTestEngineBackend(t *testing.T, clock *sim.SimClock, pd state.PauseDeleter) *statestore.Service {
 	t.Helper()
+	emb, err := cluster.NewEmbedded(context.Background(), cluster.EmbeddedConfig{
+		KeyTTL: 24 * time.Hour,
+		Clock:  clock,
+		EngineOpts: []engine.Option{
+			engine.WithArenaBytes(32 << 20),
+			engine.WithMaxRuns(4096),
+			engine.WithPoisonOnFree(true),
+		},
+	})
+	if err != nil {
+		t.Fatalf("cluster.NewEmbedded: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := emb.Close(); err != nil {
+			t.Errorf("embedded.Close: %v", err)
+		}
+	})
+	var svcOpts []statestore.Option
+	if pd != nil {
+		svcOpts = append(svcOpts, statestore.WithPauseDeleter(pd))
+	}
+	return statestore.New(emb.Client(), svcOpts...)
+}
+
+func newTestStandaloneEngineBackend(t *testing.T, clock *sim.SimClock, pd state.PauseDeleter) *statestore.Service {
+	t.Helper()
 	engOpts := []engine.Option{
 		engine.WithArenaBytes(32 << 20),
 		engine.WithMaxRuns(4096),
 		engine.WithPoisonOnFree(true),
 		engine.WithKeyTTL(24 * time.Hour),
-		engine.WithClaimTTL(24 * time.Hour),
 	}
 	if clock != nil {
 		engOpts = append(engOpts, engine.WithClock(clock))
@@ -585,14 +610,16 @@ func TestCanaryRampUpAndRollbackInFlightRuns(t *testing.T) {
 			t.Fatalf("CloseInbox = (%+v, %v), want Closed=true", cw, err)
 		}
 
-		// ClaimFinalization must route to originStore and enforce mutual exclusion.
+		// ClaimFinalization routes to originStore: Legacy (Redis) enforces mutual
+		// exclusion, while Canary (statestore.Service) is an at-least-once no-op.
 		c1, supported, err := statev2.TryClaimFinalization(ctx, router, mdAfter)
 		if err != nil || !supported || !c1.Claimed() {
 			t.Fatalf("ClaimFinalization 1 = (%v, %v, %v), want (true, true, nil)", c1.Claimed(), supported, err)
 		}
 		c2, _, err := statev2.TryClaimFinalization(ctx, router, mdAfter)
-		if err != nil || c2.Claimed() {
-			t.Fatalf("ClaimFinalization 2 = (%v, %v), want (false, nil)", c2.Claimed(), err)
+		wantDupClaimed := originBackendName == statestore.BackendCanary
+		if err != nil || c2.Claimed() != wantDupClaimed {
+			t.Fatalf("ClaimFinalization 2 = (%v, %v), want (%v, nil)", c2.Claimed(), err, wantDupClaimed)
 		}
 		if err := c1.Release(ctx); err != nil {
 			t.Fatalf("c1.Release: %v", err)
@@ -628,6 +655,16 @@ func TestCanaryRampUpAndRollbackInFlightRuns(t *testing.T) {
 		}
 
 		// Post-delete tombstone is still discoverable via LookupIdempotency fallback.
+		// On Canary (embedded Run+Idem), wait briefly for async tombstone propagation.
+		if originBackendName == statestore.BackendCanary {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if ent, _ := canary.LookupIdempotency(ctx, id, idemKey); ent != nil && ent.IsTombstone {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
 		tomb, err := router.LookupIdempotency(ctx, id, idemKey)
 		if err != nil || tomb == nil || tomb.RunID != id.RunID || !tomb.IsTombstone {
 			t.Fatalf("LookupIdempotency after Delete = (%+v, %v), want tombstone for %v", tomb, err, id.RunID)
@@ -712,6 +749,15 @@ func TestCanaryCheckBothOnIdempotency(t *testing.T) {
 		if err := router.Delete(ctx, id1); err != nil {
 			t.Fatalf("Delete id1: %v", err)
 		}
+		if firstPct == 100 {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if ent, _ := canary.LookupIdempotency(ctx, id1, "cross-store-idem"); ent != nil && ent.IsTombstone {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
 		tombSt, err := router.Create(ctx, cs2)
 		if !errors.Is(err, state.ErrIdentifierTombstone) || tombSt.Metadata.ID.RunID != id1.RunID {
 			t.Fatalf("Create after Delete across flip = (RunID=%v, err=%v), want (RunID=%v, ErrIdentifierTombstone)",
@@ -788,7 +834,7 @@ func TestCanaryConcurrentRolloutFlips(t *testing.T) {
 			rng := sim.NewRand(uint64(w + 1))
 			for j := 0; j < runsPerWorker; j++ {
 				id := statev2.ID{
-					RunID:      ulid.Make(),
+					RunID:      rng.NewULID(uint64(clock.NowMS())),
 					FunctionID: rng.NewUUID(),
 					Tenant: statev2.Tenant{
 						AppID:     rng.NewUUID(),
@@ -849,7 +895,7 @@ func TestCanaryConformanceRedisAndEngineAt50Percent(t *testing.T) {
 	factory := func(t *testing.T, clock *sim.SimClock, _ *sim.Rand, pd statestoretest.PauseDeleteRecorder) statev2.RunService {
 		t.Helper()
 		legacy := newTestRedisBackend(t, clock, pd)
-		canary := newTestEngineBackend(t, clock, pd)
+		canary := newTestStandaloneEngineBackend(t, clock, pd)
 		router, err := statestore.NewCanaryRouter(statestore.CanaryConfig{
 			Legacy:                 legacy,
 			Canary:                 canary,
@@ -862,14 +908,18 @@ func TestCanaryConformanceRedisAndEngineAt50Percent(t *testing.T) {
 		return router
 	}
 
-	statestoretest.RunConformance(t, factory, statestoretest.WithRedisCompatMode())
+	statestoretest.RunConformance(t, factory,
+		statestoretest.WithRedisCompatMode(),
+		statestoretest.WithNoopFinalizationClaim(),
+		statestoretest.WithRunOnlyEngine(),
+	)
 }
 
 func TestCanaryConformanceDualEngineAt50Percent(t *testing.T) {
 	factory := func(t *testing.T, clock *sim.SimClock, _ *sim.Rand, pd statestoretest.PauseDeleteRecorder) statev2.RunService {
 		t.Helper()
-		legacy := newTestEngineBackend(t, clock, pd)
-		canary := newTestEngineBackend(t, clock, pd)
+		legacy := newTestStandaloneEngineBackend(t, clock, pd)
+		canary := newTestStandaloneEngineBackend(t, clock, pd)
 		router, err := statestore.NewCanaryRouter(statestore.CanaryConfig{
 			Legacy:                 legacy,
 			Canary:                 canary,
@@ -882,5 +932,8 @@ func TestCanaryConformanceDualEngineAt50Percent(t *testing.T) {
 		return router
 	}
 
-	statestoretest.RunConformance(t, factory)
+	statestoretest.RunConformance(t, factory,
+		statestoretest.WithNoopFinalizationClaim(),
+		statestoretest.WithRunOnlyEngine(),
+	)
 }

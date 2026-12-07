@@ -117,6 +117,11 @@ func NewPebbleKVSnapshotter(opts kvpebble.Options) (*PebbleKVSnapshotter, error)
 	if fs == nil {
 		fs = vfs.Default
 	}
+	opts.Dir = fs.PathJoin(opts.Dir)
+	if opts.Dir == "" || opts.Dir == "." || opts.Dir == "/" ||
+		strings.HasSuffix(opts.Dir, "/") || strings.HasSuffix(opts.Dir, string(os.PathSeparator)) {
+		return nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires a non-root Dir: %w", statestore.ErrInvalidArg)
+	}
 	opts.FS = fs
 	return &PebbleKVSnapshotter{
 		opts: opts,
@@ -140,6 +145,10 @@ func (p *PebbleKVSnapshotter) markerPath() string {
 	return p.opts.Dir + ".install.inprogress"
 }
 
+func (p *PebbleKVSnapshotter) initDirPath() string {
+	return p.opts.Dir + ".init"
+}
+
 func (p *PebbleKVSnapshotter) installDirPath() string {
 	return p.opts.Dir + ".install"
 }
@@ -150,6 +159,9 @@ func (p *PebbleKVSnapshotter) quarantineRoot() string {
 
 func syncVFSDir(fs vfs.FS, dir string) error {
 	d, err := fs.OpenDir(dir)
+	if err != nil && dir == "." && errors.Is(err, os.ErrNotExist) {
+		d, err = fs.OpenDir("")
+	}
 	if err != nil {
 		return err
 	}
@@ -165,13 +177,32 @@ func (p *PebbleKVSnapshotter) cleanupLeftoverCheckpoints() {
 	parent := p.parentDir()
 	prefix := p.baseName() + ".ckpt-"
 	names, err := p.fs.List(parent)
+	if err != nil && parent == "." && errors.Is(err, os.ErrNotExist) {
+		names, err = p.fs.List("")
+	}
 	if err != nil {
 		return
 	}
+	p.mu.Lock()
+	active := make(map[string]struct{}, len(p.pins))
+	for _, pin := range p.pins {
+		active[p.fs.PathBase(pin.dir)] = struct{}{}
+	}
+	p.mu.Unlock()
+	removed := false
 	for _, name := range names {
-		if strings.HasPrefix(name, prefix) {
-			_ = p.fs.RemoveAll(p.fs.PathJoin(parent, name))
+		if !strings.HasPrefix(name, prefix) {
+			continue
 		}
+		if _, pinned := active[name]; pinned {
+			continue
+		}
+		if rmErr := p.fs.RemoveAll(p.fs.PathJoin(parent, name)); rmErr == nil {
+			removed = true
+		}
+	}
+	if removed {
+		_ = syncParentDir(p.fs, parent)
 	}
 }
 
@@ -193,19 +224,75 @@ func syncParentDir(fs vfs.FS, dir string) error {
 
 func (p *PebbleKVSnapshotter) Open() (kvstore.Engine, error) {
 	p.cleanupLeftoverCheckpoints()
-	_, statErr := p.fs.Stat(p.opts.Dir)
-	created := errors.Is(statErr, os.ErrNotExist)
-	eng, err := kvpebble.Open(p.opts)
-	if err != nil {
-		return nil, err
+
+	// Remove any leftover staging directory from an interrupted first-time
+	// initialization. Existing non-empty database directories are never wiped.
+	initDir := p.initDirPath()
+	if _, err := p.fs.Stat(initDir); err == nil {
+		if rmErr := p.fs.RemoveAll(initDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("cluster: remove leftover kv init dir: %w", rmErr)
+		}
+		if syncErr := syncParentDir(p.fs, p.parentDir()); syncErr != nil && !errors.Is(syncErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("cluster: sync parent dir after removing leftover kv init dir: %w", syncErr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("cluster: stat kv init dir: %w", err)
 	}
-	if created {
+
+	needsInit := false
+	removeEmptyDir := false
+	info, statErr := p.fs.Stat(p.opts.Dir)
+	switch {
+	case errors.Is(statErr, os.ErrNotExist):
+		needsInit = true
+	case statErr != nil:
+		return nil, fmt.Errorf("cluster: stat kv dir: %w", statErr)
+	case info.IsDir():
+		names, listErr := p.fs.List(p.opts.Dir)
+		if listErr != nil {
+			return nil, fmt.Errorf("cluster: list kv dir: %w", listErr)
+		}
+		if len(names) == 0 {
+			needsInit = true
+			removeEmptyDir = true
+		}
+	}
+
+	if needsInit {
+		// Initialize brand-new databases in a sibling staging directory and
+		// rename atomically so a crash during initial Pebble creation cannot
+		// leave a corrupt partial database at opts.Dir.
+		initOpts := p.opts
+		initOpts.Dir = initDir
+		eng, err := kvpebble.Open(initOpts)
+		if err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, err
+		}
+		if err := eng.Close(); err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, fmt.Errorf("cluster: close staged kv init engine: %w", err)
+		}
+		if err := syncVFSDir(p.fs, initDir); err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, fmt.Errorf("cluster: sync staged kv init dir: %w", err)
+		}
+		if removeEmptyDir {
+			if err := p.fs.Remove(p.opts.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = p.fs.RemoveAll(initDir)
+				return nil, fmt.Errorf("cluster: remove empty kv dir before init rename: %w", err)
+			}
+		}
+		if err := p.fs.Rename(initDir, p.opts.Dir); err != nil {
+			_ = p.fs.RemoveAll(initDir)
+			return nil, fmt.Errorf("cluster: rename staged kv init dir: %w", err)
+		}
 		if err := syncParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			_ = eng.Close()
 			return nil, fmt.Errorf("cluster: sync parent dir after creating kv dir: %w", err)
 		}
 	}
-	return eng, nil
+
+	return kvpebble.Open(p.opts)
 }
 
 func (p *PebbleKVSnapshotter) HasInstallMarker() (bool, error) {
@@ -268,6 +355,9 @@ func (p *PebbleKVSnapshotter) HasLocalData() (bool, error) {
 
 func (p *PebbleKVSnapshotter) WipeLocal() error {
 	p.cleanupLeftoverCheckpoints()
+	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := p.fs.RemoveAll(p.installDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -323,8 +413,12 @@ func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.L
 	entry := baseEntry
 	dest := p.fs.PathJoin(quarRoot, entry)
 	for suffix := 1; ; suffix++ {
-		if _, err := p.fs.Stat(dest); errors.Is(err, os.ErrNotExist) {
+		_, err := p.fs.Stat(dest)
+		if errors.Is(err, os.ErrNotExist) {
 			break
+		}
+		if err != nil {
+			return err
 		}
 		entry = fmt.Sprintf("%s-%d", baseEntry, suffix)
 		dest = p.fs.PathJoin(quarRoot, entry)
@@ -342,11 +436,38 @@ func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.L
 	if err != nil {
 		return err
 	}
-	unixTS := func(n string) int64 {
-		v, _ := strconv.ParseInt(n[strings.LastIndex(n, "-")+1:], 10, 64)
-		return v
+	prefix := p.baseName() + "-"
+	parseQuarantineOrder := func(n string) (int64, int64) {
+		var tsField, suffixField string
+		if rest, ok := strings.CutPrefix(n, prefix); ok {
+			parts := strings.SplitN(rest, "-", 3)
+			if len(parts) >= 2 {
+				tsField = parts[1]
+			}
+			if len(parts) >= 3 {
+				suffixField = parts[2]
+			}
+		} else {
+			parts := strings.Split(n, "-")
+			if len(parts) >= 3 {
+				tsField = parts[2]
+			}
+			if len(parts) >= 4 {
+				suffixField = parts[3]
+			}
+		}
+		ts, _ := strconv.ParseInt(tsField, 10, 64)
+		sfx, _ := strconv.ParseInt(suffixField, 10, 64)
+		return ts, sfx
 	}
-	slices.SortFunc(names, func(a, b string) int { return cmp.Compare(unixTS(b), unixTS(a)) })
+	slices.SortFunc(names, func(a, b string) int {
+		aTS, aSfx := parseQuarantineOrder(a)
+		bTS, bSfx := parseQuarantineOrder(b)
+		if c := cmp.Compare(bTS, aTS); c != 0 {
+			return c
+		}
+		return cmp.Compare(bSfx, aSfx)
+	})
 	var total int64
 	for _, n := range names {
 		full := p.fs.PathJoin(quarRoot, n)
@@ -379,6 +500,7 @@ func (p *PebbleKVSnapshotter) PinSnapshotWithHandle(eng kvstore.Engine, _ uint64
 	p.mu.Unlock()
 
 	ckptDir := fmt.Sprintf("%s.ckpt-%d", p.opts.Dir, pinID)
+	_ = p.fs.RemoveAll(ckptDir)
 	lsn, err := pe.Checkpoint(ckptDir)
 	if err != nil {
 		_ = p.fs.RemoveAll(ckptDir)
@@ -448,6 +570,7 @@ func (p *PebbleKVSnapshotter) releasePin(pin *pebblePinnedSnapshot) {
 	p.mu.Unlock()
 	if removeDir != "" {
 		_ = p.fs.RemoveAll(removeDir)
+		_ = syncParentDir(p.fs, p.parentDir())
 	}
 }
 
@@ -546,6 +669,9 @@ func (p *PebbleKVSnapshotter) WipeForInstall() error {
 	defer p.mu.Unlock()
 
 	installDir := p.installDirPath()
+	if err := p.fs.RemoveAll(p.initDirPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := p.fs.RemoveAll(installDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

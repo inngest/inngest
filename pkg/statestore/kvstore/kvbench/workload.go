@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -304,7 +305,7 @@ func (r *LatencyRecorder) Summary() LatencySummary {
 	copy(cp, r.samples)
 	slices.Sort(cp)
 	pct := func(p float64) time.Duration {
-		idx := int(float64(n-1) * p)
+		idx := int(math.Ceil(p*float64(n))) - 1
 		if idx < 0 {
 			idx = 0
 		}

@@ -56,7 +56,9 @@ func (m *mockPauseDeleter) count() int {
 type ConformanceOption func(*conformanceConfig)
 
 type conformanceConfig struct {
-	redisCompatMode bool
+	redisCompatMode       bool
+	noopFinalizationClaim bool
+	runOnlyEngine         bool
 }
 
 // WithRedisCompatMode skips conformance assertions that expose known legacy
@@ -66,6 +68,25 @@ type conformanceConfig struct {
 func WithRedisCompatMode() ConformanceOption {
 	return func(c *conformanceConfig) {
 		c.redisCompatMode = true
+	}
+}
+
+// WithNoopFinalizationClaim configures RunConformance for backends whose
+// ClaimFinalization is an at-least-once no-op (always returning Claimed=true
+// with a no-op Release) rather than an exclusive distributed lease.
+func WithNoopFinalizationClaim() ConformanceOption {
+	return func(c *conformanceConfig) {
+		c.noopFinalizationClaim = true
+	}
+}
+
+// WithRunOnlyEngine configures RunConformance for a standalone Run engine
+// without a dedicated IdemShard (dedup is RunID-scoped via RunIndex tombstones;
+// cross-RunID explicit idempotency keys and LookupIdempotency live on
+// ShardKindIdem).
+func WithRunOnlyEngine() ConformanceOption {
+	return func(c *conformanceConfig) {
+		c.runOnlyEngine = true
 	}
 }
 
@@ -269,30 +290,49 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		}
 
 		// Duplicate Create with same idempotency key returns original RunID + ErrIdentifierExists.
-		dupID := makeRunID(rng, clock)
-		dupID.FunctionID = id.FunctionID
-		dupID.Tenant = id.Tenant
-		csDup := cs
-		csDup.Metadata.ID = dupID
-		dupState, err := svc.Create(ctx, csDup)
-		if !errors.Is(err, state.ErrIdentifierExists) || dupState.Metadata.ID.RunID != id.RunID {
-			t.Fatalf("Create dup = (%v, %v), want (origRunID=%v, ErrIdentifierExists)", dupState.Metadata.ID.RunID, err, id.RunID)
-		}
+		if !cfg.runOnlyEngine {
+			dupID := makeRunID(rng, clock)
+			dupID.FunctionID = id.FunctionID
+			dupID.Tenant = id.Tenant
+			csDup := cs
+			csDup.Metadata.ID = dupID
+			dupState, err := svc.Create(ctx, csDup)
+			if !errors.Is(err, state.ErrIdentifierExists) || dupState.Metadata.ID.RunID != id.RunID {
+				t.Fatalf("Create dup = (%v, %v), want (origRunID=%v, ErrIdentifierExists)", dupState.Metadata.ID.RunID, err, id.RunID)
+			}
 
-		// Delete with WithIsMigration skips PauseDeleter; normal Delete invokes it.
-		if err := svc.Delete(ctx, id, statev2.WithIsMigration()); err != nil {
-			t.Fatalf("Delete(WithIsMigration): %v", err)
+			// Delete with WithIsMigration skips PauseDeleter; normal Delete invokes it.
+			if err := svc.Delete(ctx, id, statev2.WithIsMigration()); err != nil {
+				t.Fatalf("Delete(WithIsMigration): %v", err)
+			}
+			if pd.count() != 0 {
+				t.Fatalf("Delete(WithIsMigration) called PauseDeleter %d times, want 0", pd.count())
+			}
+			// Post-delete: idempotency key is tombstoned & returns original RunID + ErrIdentifierTombstone
+			// with initialized Config (EventID() must not panic).
+			tombState, err := svc.Create(ctx, csDup)
+			if !errors.Is(err, state.ErrIdentifierTombstone) || tombState.Metadata.ID.RunID != id.RunID {
+				t.Fatalf("Create after Delete = (%v, %v), want (origRunID=%v, ErrIdentifierTombstone)", tombState.Metadata.ID.RunID, err, id.RunID)
+			}
+			_ = tombState.Metadata.Config.EventID()
+		} else {
+			// Standalone Run engine deduplicates by RunID (live + RunIndex tombstone).
+			dupState, err := svc.Create(ctx, cs)
+			if !errors.Is(err, state.ErrIdentifierExists) || dupState.Metadata.ID.RunID != id.RunID {
+				t.Fatalf("Create dup same RunID = (%v, %v), want (origRunID=%v, ErrIdentifierExists)", dupState.Metadata.ID.RunID, err, id.RunID)
+			}
+			if err := svc.Delete(ctx, id, statev2.WithIsMigration()); err != nil {
+				t.Fatalf("Delete(WithIsMigration): %v", err)
+			}
+			if pd.count() != 0 {
+				t.Fatalf("Delete(WithIsMigration) called PauseDeleter %d times, want 0", pd.count())
+			}
+			tombState, err := svc.Create(ctx, cs)
+			if !errors.Is(err, state.ErrIdentifierTombstone) || tombState.Metadata.ID.RunID != id.RunID {
+				t.Fatalf("Create same RunID after Delete = (%v, %v), want (origRunID=%v, ErrIdentifierTombstone)", tombState.Metadata.ID.RunID, err, id.RunID)
+			}
+			_ = tombState.Metadata.Config.EventID()
 		}
-		if pd.count() != 0 {
-			t.Fatalf("Delete(WithIsMigration) called PauseDeleter %d times, want 0", pd.count())
-		}
-		// Post-delete: idempotency key is tombstoned & returns original RunID + ErrIdentifierTombstone
-		// with initialized Config (EventID() must not panic).
-		tombState, err := svc.Create(ctx, csDup)
-		if !errors.Is(err, state.ErrIdentifierTombstone) || tombState.Metadata.ID.RunID != id.RunID {
-			t.Fatalf("Create after Delete = (%v, %v), want (origRunID=%v, ErrIdentifierTombstone)", tombState.Metadata.ID.RunID, err, id.RunID)
-		}
-		_ = tombState.Metadata.Config.EventID()
 		// No resurrection on late SaveStep / UpdateMetadata.
 		if _, err := svc.SaveStep(ctx, id, "late", []byte(`{}`)); !statev2.IsRunNotFound(err) {
 			t.Fatalf("late SaveStep err = %v, want ErrRunNotFound", err)
@@ -596,6 +636,19 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		if err != nil || !supported || !c1.Claimed() {
 			t.Fatalf("Claim 1 = (%v, %v, %v), want (true, true, nil)", c1.Claimed(), supported, err)
 		}
+		if cfg.noopFinalizationClaim {
+			cDup, dupSup, dupErr := statev2.TryClaimFinalization(ctx, svc, md)
+			if dupErr != nil || !dupSup || !cDup.Claimed() {
+				t.Fatalf("No-op Claim dup = (%v, %v, %v), want (true, true, nil)", cDup.Claimed(), dupSup, dupErr)
+			}
+			if err := c1.Release(ctx); err != nil {
+				t.Fatalf("c1.Release: %v", err)
+			}
+			if err := cDup.Release(ctx); err != nil {
+				t.Fatalf("cDup.Release: %v", err)
+			}
+			return
+		}
 		cDup, _, err := statev2.TryClaimFinalization(ctx, svc, md)
 		if err != nil || cDup.Claimed() {
 			t.Fatalf("Claim dup = (%v, %v), want (false, nil)", cDup.Claimed(), err)
@@ -731,9 +784,11 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		if _, err := svc.Create(ctx, cs); err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		ent, err := svc.LookupIdempotency(ctx, id, "lk-1")
-		if err != nil || ent == nil || ent.RunID != id.RunID || ent.IsTombstone {
-			t.Fatalf("LookupIdempotency(live) = (%+v, %v), want (RunID=%v, tombstone=false)", ent, err, id.RunID)
+		if !cfg.runOnlyEngine {
+			ent, err := svc.LookupIdempotency(ctx, id, "lk-1")
+			if err != nil || ent == nil || ent.RunID != id.RunID || ent.IsTombstone {
+				t.Fatalf("LookupIdempotency(live) = (%+v, %v), want (RunID=%v, tombstone=false)", ent, err, id.RunID)
+			}
 		}
 
 		// SaveStep with WithMetadataSizeDelta + optional IncrementMetadataSize.
@@ -772,14 +827,16 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		if err := svc.Delete(ctx, id); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
-		ent, err = svc.LookupIdempotency(ctx, id, "lk-1")
-		if err != nil || ent == nil || ent.RunID != id.RunID || !ent.IsTombstone {
-			t.Fatalf("LookupIdempotency(tombstone) = (%+v, %v), want (RunID=%v, tombstone=true)", ent, err, id.RunID)
-		}
-		clock.Advance(consts.FunctionIdempotencyPeriod + time.Second)
-		ent, err = svc.LookupIdempotency(ctx, id, "lk-1")
-		if err != nil || ent != nil {
-			t.Fatalf("LookupIdempotency(expired) = (%+v, %v), want (nil, nil)", ent, err)
+		if !cfg.runOnlyEngine {
+			ent, err := svc.LookupIdempotency(ctx, id, "lk-1")
+			if err != nil || ent == nil || ent.RunID != id.RunID || !ent.IsTombstone {
+				t.Fatalf("LookupIdempotency(tombstone) = (%+v, %v), want (RunID=%v, tombstone=true)", ent, err, id.RunID)
+			}
+			clock.Advance(consts.FunctionIdempotencyPeriod + time.Second)
+			ent, err = svc.LookupIdempotency(ctx, id, "lk-1")
+			if err != nil || ent != nil {
+				t.Fatalf("LookupIdempotency(expired) = (%+v, %v), want (nil, nil)", ent, err)
+			}
 		}
 	})
 
@@ -941,9 +998,33 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 		if len(dstDef) != len(srcDef) || string(dstDef["mig-d1"].Input) != `{"k":"v"}` {
 			t.Fatalf("Migrate defers mismatch: %+v", dstDef)
 		}
+		if !cfg.runOnlyEngine && !cfg.redisCompatMode {
+			// Migrating with an explicit idempotency key must register it on
+			// ShardKindIdem so LookupIdempotency finds it and duplicate Create
+			// with a different RunID is rejected.
+			ent, err := svc.LookupIdempotency(ctx, dstID, "mig-dst-1")
+			if err != nil {
+				t.Fatalf("LookupIdempotency after Migrate: %v", err)
+			}
+			if ent == nil || ent.RunID != dstID.RunID || ent.IsTombstone {
+				t.Fatalf("LookupIdempotency after Migrate = %+v, want live entry for %s", ent, dstID.RunID)
+			}
+			dupID := dstID
+			dupID.RunID = rng.NewULID(uint64(clock.NowMS()) + 99)
+			dupCS := basicCreateState(dupID, clock)
+			dupCS.Metadata.Config.Idempotency = "mig-dst-1"
+			dupSt, err := svc.Create(ctx, dupCS)
+			if !errors.Is(err, state.ErrIdentifierExists) || dupSt.Metadata.ID.RunID != dstID.RunID {
+				t.Fatalf("Create(dupID, idem=mig-dst-1) after Migrate = (RunID=%v, err=%v), want (RunID=%v, ErrIdentifierExists)",
+					dupSt.Metadata.ID.RunID, err, dstID.RunID)
+			}
+		}
 	})
 
 	t.Run("MigratePreservesExistingIdempotencyKey", func(t *testing.T) {
+		if cfg.runOnlyEngine {
+			t.Skip("cross-RunID explicit idempotency key preservation is enforced by ShardKindIdem")
+		}
 		clock := sim.NewSimClock(time.Time{})
 		rng := sim.NewRand(110)
 		svc := newSvc(t, clock, rng, nil)
@@ -982,6 +1063,9 @@ func RunConformance(t *testing.T, newSvc ServiceFactory, opts ...ConformanceOpti
 	t.Run("MigrateDeleteDoesNotResurrectAfterTombstoneWindow", func(t *testing.T) {
 		if cfg.redisCompatMode {
 			t.Skip("legacy redis_state Delete only tombstones post-Migrate metadata key and New resurrects missing RunID")
+		}
+		if cfg.runOnlyEngine {
+			t.Skip("24h cross-RunID explicit idempotency tombstones live on ShardKindIdem")
 		}
 		clock := sim.NewSimClock(time.Time{})
 		rng := sim.NewRand(114)
@@ -1195,6 +1279,13 @@ type FuzzConfig struct {
 	// StateSize accounting on CreateState.StepInputs). Leave false for our
 	// custom state store engine!
 	RedisCompatMode bool
+	// NoopFinalizationClaim asserts no-op at-least-once ClaimFinalization
+	// semantics on target instead of mutual exclusion against Oracle.
+	NoopFinalizationClaim bool
+	// RunOnlyEngine restricts fuzzing to RunID-scoped dedup (no cross-RunID
+	// explicit idempotency collisions or LookupIdempotency) for standalone Run
+	// engines without ShardKindIdem.
+	RunOnlyEngine bool
 }
 
 // RunDifferentialFuzz executes a seeded deterministic workload against both
@@ -1216,7 +1307,11 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 
 	clock := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	root := sim.NewRand(cfg.Seed)
-	oracle := NewOracle(clock, root.Derive("oracle"))
+	var oracleOpts []OracleOption
+	if cfg.RunOnlyEngine {
+		oracleOpts = append(oracleOpts, WithRunIndexTombstoneTTL(300*time.Second))
+	}
+	oracle := NewOracle(clock, root.Derive("oracle"), oracleOpts...)
 	target := newTarget(t, clock, root.Derive("target"), nil)
 	work := root.Derive("workload")
 	ctx := context.Background()
@@ -1278,12 +1373,12 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 			}
 			idem := ""
 			if len(pool) > 0 && work.Chance(0.15) {
-				// Retry an existing/deleted run's exact ID with empty Idempotency to fuzz 24h empty-key tombstones.
+				// Retry an existing/deleted run's exact ID with empty Idempotency to fuzz tombstones.
 				existing := pool[work.IntN(len(pool))]
 				if existing.idemKey == "" {
 					id = existing.id
 				}
-			} else if work.Chance(0.6) {
+			} else if !cfg.RunOnlyEngine && work.Chance(0.6) {
 				idem = fmt.Sprintf("idem-%d", work.IntN(cfg.MaxRuns))
 			}
 			cs := statev2.CreateState{
@@ -1515,7 +1610,7 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 
 		case roll < 67:
 			r := pool[work.IntN(len(pool))]
-			if work.Chance(0.6) {
+			if !cfg.RunOnlyEngine && work.Chance(0.6) {
 				lookupKey := r.idemKey
 				if work.Chance(0.2) {
 					lookupKey = ""
@@ -1706,7 +1801,11 @@ func RunDifferentialFuzz(t *testing.T, cfg FuzzConfig, newTarget ServiceFactory)
 				oC, oSup, oErr := statev2.TryClaimFinalization(ctx, oracle, md)
 				tC, tSup, tErr := statev2.TryClaimFinalization(ctx, target, md)
 				if oSup && tSup {
-					if !sameErrorClass(oErr, tErr) || oC.Claimed() != tC.Claimed() {
+					if cfg.NoopFinalizationClaim {
+						if tErr != nil || !tC.Claimed() {
+							fail(opIdx, "ClaimFinalization no-op target=(%v,%v), want (true,nil)", tC.Claimed(), tErr)
+						}
+					} else if !sameErrorClass(oErr, tErr) || oC.Claimed() != tC.Claimed() {
 						fail(opIdx, "ClaimFinalization oracle=(%v,%v) target=(%v,%v)", oC.Claimed(), oErr, tC.Claimed(), tErr)
 					}
 					if oErr == nil && oC.Claimed() {

@@ -6,8 +6,6 @@ import (
 	"os"
 	"sort"
 	"sync"
-
-	"github.com/oklog/ulid/v2"
 )
 
 // BlockFileInfo describes a live on-disk cold block file pinned for raw block
@@ -46,6 +44,11 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 	}
 	defer s.endOp()
 
+	var flushed []TombstoneEntry
+	defer func() {
+		s.notifyTombstonesFlushed(flushed)
+	}()
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -53,7 +56,9 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 		return nil, nil, err
 	}
 
-	if err := s.sealActiveBlockUpToWriteLocked(maxWALlsn, maxWALlsn > 0); err != nil {
+	var err error
+	flushed, err = s.sealActiveBlockUpToWriteLocked(maxWALlsn, maxWALlsn > 0)
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -143,7 +148,11 @@ func (s *Store) ReadBlockChunk(filename string, off int64, buf []byte) (int, err
 	}
 	defer s.releaseHandle(h)
 
-	return s.io.Pread(h.file, buf, off)
+	n, err := s.io.Pread(h.file, buf, off)
+	if n > 0 {
+		adviseDontNeed(h.file, off, int64(n))
+	}
+	return n, err
 }
 
 // Wipe closes cached block file handles, deletes every blk-*.dat file in the
@@ -164,16 +173,7 @@ func (s *Store) Wipe() error {
 		return err
 	}
 
-	s.handleMu.Lock()
-	for id, h := range s.handles {
-		delete(s.handles, id)
-		if h.inUse == 0 {
-			_ = h.file.Close()
-		} else {
-			h.evicting = true
-		}
-	}
-	s.handleMu.Unlock()
+	_ = s.closeAllHandles(false)
 
 	names, err := s.fs.List()
 	if err != nil {
@@ -192,14 +192,17 @@ func (s *Store) Wipe() error {
 	}
 
 	s.mu.Lock()
+	var resetErr error
 	s.blocks = make(map[uint32]*blockSlot)
-	s.largeRuns = make(map[ColdLoc]*largeRunAccounting)
+	s.resetLargeRunsLocked()
 	s.freeBlocks = nil
 	s.recycledMaxEpoch = make(map[uint32]uint64)
-	s.runBlocks = make(map[ulid.ULID]runBlockSet)
-	s.blockRuns = make(map[uint32][]ulid.ULID)
-	s.runTombBlocks = make(map[ulid.ULID]runTombSet)
-	s.blockTombRuns = make(map[uint32][]ulid.ULID)
+	if err := s.runBlockIdx.reset(0); err != nil && resetErr == nil {
+		resetErr = err
+	}
+	if err := s.tombBlockIdx.reset(0); err != nil && resetErr == nil {
+		resetErr = err
+	}
 	s.nextBlockID = 1
 	s.activeBlockID = 0
 	s.activeCursor = 0
@@ -210,12 +213,15 @@ func (s *Store) Wipe() error {
 	s.tombInFlight = 0
 	s.recycleQueue = nil
 	s.mu.Unlock()
-	return nil
+	return resetErr
 }
 
 // WriteBlockFile writes a raw data chunk into cold block file filename at byte
-// offset off through the store's sys.FileStore. Call FinalizeBlockFile after
-// all chunks for filename have been written.
+// offset off through the store's sys.FileStore. Safe to call concurrently
+// across disjoint block files (or disjoint offsets within a block) during
+// snapshot installation. Call FinalizeBlockFile after all chunks for filename
+// have been written, followed by a single SyncColdDir once all blocks are
+// finalized.
 func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 	blockID, ok := parseBlockFileName(filename)
 	if !ok {
@@ -228,9 +234,6 @@ func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 		return err
 	}
 	defer s.endOp()
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 
 	if err := s.checkWritable(); err != nil {
 		return err
@@ -247,8 +250,10 @@ func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 	return s.pwriteFull(h.file, data, off)
 }
 
-// FinalizeBlockFile durably Fdatasyncs block file filename and syncs the
-// directory after chunked installation completes.
+// FinalizeBlockFile durably Fdatasyncs block file filename and advises the OS
+// page cache to drop its pages after chunked installation completes. Call
+// SyncColdDir once after finalizing all snapshot blocks (Reload and
+// ResetAndRecover also sync the directory once before returning).
 func (s *Store) FinalizeBlockFile(filename string) error {
 	blockID, ok := parseBlockFileName(filename)
 	if !ok {
@@ -258,9 +263,6 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 		return err
 	}
 	defer s.endOp()
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 
 	if err := s.checkWritable(); err != nil {
 		return err
@@ -273,7 +275,22 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 		s.releaseHandle(h)
 		return s.latchHalt(err)
 	}
+	adviseDontNeed(h.file, 0, 0)
 	s.releaseHandle(h)
+	return nil
+}
+
+// SyncColdDir durably syncs the cold block directory once so newly created or
+// finalized snapshot block files survive power loss.
+func (s *Store) SyncColdDir() error {
+	if err := s.beginOp(); err != nil {
+		return err
+	}
+	defer s.endOp()
+
+	if err := s.checkWritable(); err != nil {
+		return err
+	}
 	if err := s.io.SyncDir(s.fs); err != nil {
 		return s.latchHalt(err)
 	}
@@ -281,8 +298,9 @@ func (s *Store) FinalizeBlockFile(filename string) error {
 }
 
 // InstallSnapshotBlocks wipes existing cold block files and durably installs
-// every block image in blocks through the store's sys.FileStore. Call Reload
-// or ResetAndRecover afterwards to rebuild in-memory block metadata.
+// every block image in blocks through the store's sys.FileStore, syncing the
+// cold directory once at the end. Call Reload or ResetAndRecover afterwards to
+// rebuild in-memory block metadata.
 func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 	if err := s.Wipe(); err != nil {
 		return err
@@ -295,6 +313,11 @@ func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 			return err
 		}
 	}
+	if len(blocks) > 0 {
+		if err := s.SyncColdDir(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -302,13 +325,20 @@ func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 // rebuilding the block table, free list, and active block state, and returns
 // all live recovered runs sorted by RunID.
 func (s *Store) Reload() ([]RecoveredRun, error) {
-	rec, err := s.Recover()
+	var runs []RecoveredRun
+	_, _, _, err := s.recoverInternal(
+		false,
+		func(liveCount int) {
+			runs = make([]RecoveredRun, 0, liveCount)
+		},
+		func(rr RecoveredRun) error {
+			runs = append(runs, rr)
+			return nil
+		},
+		nil,
+	)
 	if err != nil {
 		return nil, err
-	}
-	runs := make([]RecoveredRun, 0, len(rec.LiveRuns))
-	for _, rr := range rec.LiveRuns {
-		runs = append(runs, rr)
 	}
 	sort.Slice(runs, func(i, j int) bool {
 		return runs[i].RunID.Compare(runs[j].RunID) < 0

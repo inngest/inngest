@@ -346,14 +346,12 @@ func TestEventLoopSerializesApplyTableAndTransferWithBuggify(t *testing.T) {
 			engine.WithArenaBytes(2<<20),
 			engine.WithMaxRuns(1024),
 			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-			engine.WithAuxSpillStore(auxFS),
 			engine.WithSharedWAL(wc),
 			engine.WithReclaimHookWithLSN(reclaimer.Hook),
 			engine.WithCommitTracking(true),
 			engine.WithStartFenced(true),
 
 			engine.WithKeyTTL(24*time.Hour),
-			engine.WithClaimTTL(24*time.Hour),
 		)
 		require.NoError(t, err)
 		rep, err := cluster.NewReplica(cluster.ReplicaConfig{
@@ -590,14 +588,12 @@ func TestBuildReportLockFreeDuringFollowerTruncation(t *testing.T) {
 		engine.WithArenaBytes(2<<20),
 		engine.WithMaxRuns(1024),
 		engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
-		engine.WithAuxSpillStore(auxFS),
 		engine.WithSharedWAL(wcF),
 		engine.WithReclaimHookWithLSN(recF.Hook),
 		engine.WithCommitTracking(true),
 		engine.WithStartFenced(true),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	repF, err := cluster.NewReplica(cluster.ReplicaConfig{

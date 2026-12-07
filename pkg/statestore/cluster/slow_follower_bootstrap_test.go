@@ -140,6 +140,20 @@ func newBootstrapSlowHarness(t *testing.T, numShards int) *bootstrapSlowHarness 
 				return 0, nil, decErr
 			}
 			if d := time.Duration(h.ackDelayNS[pid].Load()); d > 0 {
+				if pid == "n2" && h.ackDelayNS["n3"].Load() == 0 && len(batch.Records) > 0 {
+					// Let fast peer n3 complete its RPC and record 0ms RTT before
+					// advancing the shared SimClock, preventing -race scheduling
+					// from attributing n2's simulated delay to n3 as well.
+					last := batch.Records[len(batch.Records)-1].LSN
+					if rep := h.reps[batch.ShardID]; rep != nil {
+						for range 1000 {
+							if rep.PeerAckedLSN("n3") >= last {
+								break
+							}
+							time.Sleep(50 * time.Microsecond)
+						}
+					}
+				}
 				clk.Advance(d)
 			}
 			dur := peerDur[batch.ShardID]

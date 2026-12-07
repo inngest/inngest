@@ -30,10 +30,8 @@ func newRaceReplica(t *testing.T, clk *sim.SimClock, seed uint64, propose func(c
 		engine.WithArenaBytes(1<<20),
 		engine.WithMaxOverflowBytes(2<<20),
 		engine.WithMaxRuns(64),
-		engine.WithAuxMaxEntries(64),
 
 		engine.WithKeyTTL(24*time.Hour),
-		engine.WithClaimTTL(24*time.Hour),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = eng.Close() })

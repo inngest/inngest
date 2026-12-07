@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"github.com/inngest/inngest/pkg/service/servicefx"
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/statestore/engine"
@@ -91,8 +93,14 @@ type Config struct {
 	// non-voter storage node) must be set.
 	RaftAddr string
 	// HTTPAddr is the TCP address for the HTTP server serving /health, /ready,
-	// /metrics, and optional /debug/pprof. Empty disables the HTTP server.
+	// /metrics, JSON /debug/* inspection endpoints, and optional /debug/pprof.
+	// Empty disables the HTTP server. When AuthToken or AcceptedAuthTokens is
+	// configured, /debug/* endpoints require a matching Bearer or
+	// X-Statestore-Auth-Token header.
 	HTTPAddr string
+	// DisableDebugHTTP disables registering the JSON /debug/* inspection
+	// endpoints on HTTPAddr (/health, /ready, and /metrics remain unaffected).
+	DisableDebugHTTP bool
 	// Pprof enables /debug/pprof endpoints on HTTPAddr.
 	Pprof bool
 	// Metrics controls metrics exposition (MetricsNone, MetricsPrometheus, or
@@ -140,6 +148,10 @@ type Config struct {
 	// IdemShardCount is the number of idempotency shards to initialize on
 	// cluster bootstrap.
 	IdemShardCount int
+	// IdemPebbleCacheBytes is the shared Pebble block cache size in bytes
+	// across disk-backed idempotency shards mounted on this node. Zero defaults
+	// to cluster.DefaultIdemPebbleCacheBytes (64 MiB).
+	IdemPebbleCacheBytes int64
 	// KVShardCount is the number of KV shards to initialize on cluster
 	// bootstrap. Zero disables KV shards.
 	KVShardCount int
@@ -182,9 +194,20 @@ type Config struct {
 	// KeyTTL is the retention TTL for idempotency keys and tombstones across
 	// all mounted shards. Required (> 0).
 	KeyTTL time.Duration
-	// ClaimTTL is the retention TTL for fencing leases across all mounted run
-	// shards. Required (> 0).
+	// ClaimTTL is deprecated and ignored; durable per-run claim leases were
+	// removed from the Run engine.
 	ClaimTTL time.Duration
+
+	// Run engine sizing and maintenance tuning forwarded to cluster.NodeConfig.
+	// Zero values use engine/node defaults; negative RunMaintInterval disables
+	// background maintenance on mounted Run shards.
+	RunMaxRuns          int
+	RunIndexSprigs      int
+	RunArenaBytes       int
+	RunFlushAge         time.Duration
+	RunHighWaterMark    float64
+	RunMaintInterval    time.Duration
+	RunIndexBudgetBytes int64
 
 	// Tuning options forwarded to the underlying node, controller, and Raft
 	// coordinator. Zero values use package defaults.
@@ -195,9 +218,17 @@ type Config struct {
 	MaxDrift        time.Duration
 	StepInterval    time.Duration
 	MetricsInterval time.Duration
-	WALSegmentBytes int64
-	DisableLZ4WAL   bool
-	EngineOpts      []engine.Option
+	WALSegmentBytes            int64
+	WALDelay                   time.Duration
+	DisableLZ4WAL              bool
+	TopKSampleRate             int64
+	MaxConcurrentCatchups      int
+	MountConcurrency           int
+	ReplMaxInFlightBatches     int
+	ReplMaxInFlightBulkBatches int
+	ReplMaxInFlightBytes       int
+	ReplMaxBulkBatchBytes      int
+	EngineOpts                 []engine.Option
 	TuneRaft        func(*raft.Config)
 	SkipDrain       bool
 
@@ -238,8 +269,23 @@ func (c Config) Validate() error {
 	if c.KeyTTL <= 0 || c.KeyTTL.Milliseconds() <= 0 {
 		return fmt.Errorf("clusterfx: KeyTTL must be > 0 (got %v): %w", c.KeyTTL, statestore.ErrInvalidArg)
 	}
-	if c.ClaimTTL <= 0 || c.ClaimTTL.Milliseconds() <= 0 {
-		return fmt.Errorf("clusterfx: ClaimTTL must be > 0 (got %v): %w", c.ClaimTTL, statestore.ErrInvalidArg)
+	if c.RunMaxRuns < 0 {
+		return fmt.Errorf("clusterfx: RunMaxRuns must be >= 0 (got %d): %w", c.RunMaxRuns, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexSprigs < 0 {
+		return fmt.Errorf("clusterfx: RunIndexSprigs must be >= 0 (got %d): %w", c.RunIndexSprigs, statestore.ErrInvalidArg)
+	}
+	if c.RunArenaBytes < 0 {
+		return fmt.Errorf("clusterfx: RunArenaBytes must be >= 0 (got %d): %w", c.RunArenaBytes, statestore.ErrInvalidArg)
+	}
+	if c.RunFlushAge < 0 {
+		return fmt.Errorf("clusterfx: RunFlushAge must be >= 0 (got %v): %w", c.RunFlushAge, statestore.ErrInvalidArg)
+	}
+	if math.IsNaN(c.RunHighWaterMark) || c.RunHighWaterMark < 0 || c.RunHighWaterMark > 1 {
+		return fmt.Errorf("clusterfx: RunHighWaterMark must be in [0, 1] (got %v): %w", c.RunHighWaterMark, statestore.ErrInvalidArg)
+	}
+	if c.RunIndexBudgetBytes < 0 {
+		return fmt.Errorf("clusterfx: RunIndexBudgetBytes must be >= 0 (got %d): %w", c.RunIndexBudgetBytes, statestore.ErrInvalidArg)
 	}
 	switch c.Metrics {
 	case "", MetricsNone, MetricsPrometheus, MetricsOTLP:
@@ -255,11 +301,29 @@ func (c Config) Validate() error {
 	if c.IdemShardCount < 0 {
 		return fmt.Errorf("clusterfx: IdemShardCount must be >= 0, got %d", c.IdemShardCount)
 	}
+	if c.IdemPebbleCacheBytes < 0 {
+		return fmt.Errorf("clusterfx: IdemPebbleCacheBytes must be >= 0 (got %d): %w", c.IdemPebbleCacheBytes, statestore.ErrInvalidArg)
+	}
+	if c.ShardCount > 0 && c.IdemShardCount == 0 {
+		return fmt.Errorf("clusterfx: Run shards (ShardCount=%d) require IdemShardCount > 0: %w", c.ShardCount, statestore.ErrInvalidArg)
+	}
 	if c.KVShardCount < 0 {
 		return fmt.Errorf("clusterfx: KVShardCount must be >= 0, got %d", c.KVShardCount)
 	}
 	if c.KVCacheBytes < 0 {
 		return fmt.Errorf("clusterfx: KVCacheBytes must be >= 0, got %d", c.KVCacheBytes)
+	}
+	if c.ReplMaxInFlightBatches < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBatches must be >= 0, got %d", c.ReplMaxInFlightBatches)
+	}
+	if c.ReplMaxInFlightBulkBatches < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBulkBatches must be >= 0, got %d", c.ReplMaxInFlightBulkBatches)
+	}
+	if c.ReplMaxInFlightBytes < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxInFlightBytes must be >= 0, got %d", c.ReplMaxInFlightBytes)
+	}
+	if c.ReplMaxBulkBatchBytes < 0 {
+		return fmt.Errorf("clusterfx: ReplMaxBulkBatchBytes must be >= 0, got %d", c.ReplMaxBulkBatchBytes)
 	}
 	if err := cluster.ValidateKVMemTableBytes(c.KVMemTableBytes); err != nil {
 		return fmt.Errorf("clusterfx: %w", err)
@@ -287,6 +351,62 @@ func (c Config) Validate() error {
 		rf := c.effectiveRF()
 		if expect < rf {
 			return fmt.Errorf("clusterfx: BootstrapExpect (%d) must be >= ReplicationFactor (%d)", expect, rf)
+		}
+	}
+	if c.RaftAddr != "" && !c.NoBootstrap && c.BootstrapExpect > 1 && len(c.Peers) == 0 && len(c.Join) == 0 {
+		return fmt.Errorf("clusterfx: BootstrapExpect (%d) > 1 requires Peers or Join (or NoBootstrap) to avoid split-brain single-node bootstrap", c.BootstrapExpect)
+	}
+	if c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		effectiveBudget := c.RunIndexBudgetBytes
+		if effectiveBudget == 0 {
+			effectiveBudget = cluster.DefaultAutoRunIndexBudgetBytes()
+		}
+		opts := make([]engine.Option, 0, len(c.EngineOpts)+4)
+		opts = append(opts, c.EngineOpts...)
+		if effectiveBudget > 0 {
+			opts = append(opts, engine.WithRunIndexBudget(engine.NewRunIndexBudget(effectiveBudget)))
+		}
+		if c.RunMaxRuns > 0 {
+			opts = append(opts, engine.WithMaxRuns(c.RunMaxRuns))
+		}
+		if c.RunIndexSprigs > 0 {
+			opts = append(opts, engine.WithNumSprigs(c.RunIndexSprigs))
+		}
+		if c.RunArenaBytes > 0 {
+			opts = append(opts, engine.WithArenaBytes(c.RunArenaBytes))
+		}
+		maxRuns, initialRuns, numSprigs, arenaBytes := engine.ResolveRunIndexSizing(opts...)
+		if _, err := engine.EstimateInitialRunIndexBytes(maxRuns, initialRuns, numSprigs); err != nil {
+			return fmt.Errorf("clusterfx: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+		}
+		if err := engine.ValidateArenaBytes(arenaBytes); err != nil {
+			return fmt.Errorf("clusterfx: %w", err)
+		}
+		if effectiveBudget > 0 {
+			estReplicas := c.estimateRunReplicasPerNode()
+			if estReplicas < 1 {
+				estReplicas = 1
+			}
+			if err := cluster.ValidateRunIndexBudgetWithInitial(
+				effectiveBudget,
+				maxRuns,
+				initialRuns,
+				numSprigs,
+				estReplicas,
+			); err != nil {
+				return fmt.Errorf("clusterfx: %w", err)
+			}
+		}
+	} else {
+		if c.RunMaxRuns > 0 || c.RunIndexSprigs > 0 {
+			if _, err := engine.EstimateRunIndexBytes(c.RunMaxRuns, c.RunIndexSprigs); err != nil {
+				return fmt.Errorf("clusterfx: invalid run index sizing: %v: %w", err, statestore.ErrInvalidArg)
+			}
+		}
+		if c.RunArenaBytes > 0 {
+			if err := engine.ValidateArenaBytes(c.RunArenaBytes); err != nil {
+				return fmt.Errorf("clusterfx: %w", err)
+			}
 		}
 	}
 	var kvReplicas, queueReplicas int
@@ -349,6 +469,18 @@ func (c Config) Validate() error {
 	}
 	if c.WALSegmentBytes < 0 {
 		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.WALSegmentBytes)
+	}
+	if c.WALDelay < 0 {
+		return fmt.Errorf("clusterfx: WALDelay must be >= 0, got %s", c.WALDelay)
+	}
+	if c.TopKSampleRate < 0 {
+		return fmt.Errorf("clusterfx: TopKSampleRate must be >= 0, got %d", c.TopKSampleRate)
+	}
+	if c.MaxConcurrentCatchups < 0 {
+		return fmt.Errorf("clusterfx: MaxConcurrentCatchups must be >= 0 (got %d): %w", c.MaxConcurrentCatchups, statestore.ErrInvalidArg)
+	}
+	if c.MountConcurrency < 0 {
+		return fmt.Errorf("clusterfx: MountConcurrency must be >= 0 (got %d): %w", c.MountConcurrency, statestore.ErrInvalidArg)
 	}
 	if c.LoopbackOnly {
 		if !tcp.IsLoopbackAddr(c.BindAddr) {
@@ -413,6 +545,28 @@ func (c Config) isRoleScoped() bool {
 	return c.ShardKinds != 0 && c.ShardKinds != allShardKindSet
 }
 
+func (c Config) estimateRunReplicasPerNode() int {
+	if c.ShardCount <= 0 {
+		return 0
+	}
+	if (c.RaftAddr == "" || c.NoBootstrap || len(c.Join) > 0) && c.BootstrapExpect == 0 && len(c.Peers) == 0 {
+		return 1
+	}
+	rf := c.effectiveRF()
+	nodes := c.effectiveBootstrapExpect()
+	if nodes < rf {
+		nodes = rf
+	}
+	if nodes <= 0 {
+		return 1
+	}
+	est := (c.ShardCount*rf + nodes - 1) / nodes
+	if est < 1 {
+		est = 1
+	}
+	return est
+}
+
 func (c Config) estimateReplicasPerNode(shardCount int) int {
 	if shardCount <= 0 {
 		return 0
@@ -457,14 +611,18 @@ func (c Config) estimateQueueReplicasPerNode() int {
 }
 
 func (c Config) transportConfig(logr logger.Logger) tcp.Config {
+	totalShards := c.ShardCount + c.IdemShardCount + c.KVShardCount + c.QueueShardCount
 	tcpCfg := tcp.Config{
-		TLSConfig:          c.TLSConfig,
-		ServerTLSConfig:    cmp.Or(c.ServerTLS, c.TLSConfig),
-		ClientTLSConfig:    cmp.Or(c.ClientTLS, c.TLSConfig),
-		AuthToken:          c.AuthToken,
-		AcceptedAuthTokens: c.AcceptedAuthTokens,
-		LoopbackOnly:       c.LoopbackOnly,
-		Logger:             logr,
+		TLSConfig:                 c.TLSConfig,
+		ServerTLSConfig:           cmp.Or(c.ServerTLS, c.TLSConfig),
+		ClientTLSConfig:           cmp.Or(c.ClientTLS, c.TLSConfig),
+		AuthToken:                 c.AuthToken,
+		AcceptedAuthTokens:        c.AcceptedAuthTokens,
+		LoopbackOnly:              c.LoopbackOnly,
+		Logger:                    logr,
+		MaxConcurrentReplHandlers: max(512, 8*totalShards),
+		MaxConcurrentBulkHandlers: max(256, 4*totalShards),
+		MaxNodeBulkRecvBytes:      cluster.DefaultNodeBulkRecvBudgetBytes(),
 	}
 	// Reserve headroom above ClaimWorkLimit on the bulk lane so parked
 	// ClaimWork long-polls cannot starve snapshots, catchup, or KV/Queue bulk
@@ -492,6 +650,12 @@ func (c Config) withDefaults() Config {
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = defaultDrainTimeout
 	}
+	if c.RunIndexBudgetBytes == 0 && c.ShardKinds.Accepts(cluster.ShardKindRun) {
+		c.RunIndexBudgetBytes = cluster.DefaultAutoRunIndexBudgetBytes()
+	}
+	if c.IdemPebbleCacheBytes == 0 {
+		c.IdemPebbleCacheBytes = cluster.DefaultIdemPebbleCacheBytes
+	}
 	if c.KVCacheBytes == 0 {
 		c.KVCacheBytes = cluster.DefaultKVCacheBytes
 	}
@@ -503,6 +667,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.ClaimWorkLimit == 0 {
 		c.ClaimWorkLimit = cluster.DefaultClaimWorkLimit
+	}
+	if c.MaxConcurrentCatchups == 0 {
+		c.MaxConcurrentCatchups = cluster.DefaultMaxConcurrentCatchups
 	}
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
@@ -551,10 +718,7 @@ type Store struct {
 	closed       atomic.Bool
 	cut          chan struct{}
 	cutOnce      sync.Once
-
 	metricsMu                  sync.Mutex
-	emittedShardKeys           map[shardGaugeKey]struct{}
-	lastKVMetrics              cluster.KVNodeMetrics
 	lastQueueClaimWorkRejected uint64
 	lastQueueFinalizeRearms    map[uint32]queueRearmSample
 	lastQueueRunTracker        map[uint32]queueRunTrackerSample
@@ -636,6 +800,12 @@ func (s *Store) Coordinator() cluster.Coordinator {
 	if !s.startedFlag.Load() {
 		return nil
 	}
+	return s.currentCoord()
+}
+
+func (s *Store) currentCoord() cluster.Coordinator {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.coord
 }
 
@@ -670,6 +840,31 @@ func (s *Store) Transport() *tcp.Transport {
 // store's cluster.
 func (s *Store) ClientTransport() *tcp.Transport {
 	return s.cfg.ClientTransport()
+}
+
+// readySnapshot evaluates readiness through ReadyStatus so the admin debug RPC
+// and HTTP /ready report identical readiness and diagnostic details.
+func (s *Store) readySnapshot() (bool, map[string]any) {
+	st := s.ReadyStatus()
+	details := map[string]any{
+		"status":          st.Status,
+		"started":         st.Started,
+		"draining":        st.Draining,
+		"closed":          st.Closed,
+		"is_leader":       st.IsLeader,
+		"table_version":   st.TableVersion,
+		"total_shards":    st.TotalShards,
+		"assigned_shards": st.AssignedShards,
+		"mounted_shards":  st.MountedShards,
+		"open_primaries":  st.OpenPrimaries,
+	}
+	if st.LeaderAddr != "" {
+		details["leader_addr"] = st.LeaderAddr
+	}
+	if st.Reason != "" {
+		details["reason"] = st.Reason
+	}
+	return st.Status == statusReady, details
 }
 
 func (s *Store) task() servicefx.Task {
@@ -739,10 +934,16 @@ func (s *Store) startLocked(ctx context.Context) error {
 	isVoter := false
 	if cfg.RaftAddr != "" {
 		peers := s.buildRaftPeers(advertiseAddr)
-		for _, p := range peers {
-			if p.ID == cfg.NodeID && p.Voter {
-				isVoter = true
-				break
+		// When joining via dynamic seed discovery without static Peers, this
+		// node does not know at startup whether it will be an initial voter or
+		// a non-voting learner (Raft reconciliation updates Table.Nodes[].Voter
+		// once elected/promoted).
+		if len(cfg.Peers) > 0 || len(cfg.Join) == 0 {
+			for _, p := range peers {
+				if p.ID == cfg.NodeID && p.Voter {
+					isVoter = true
+					break
+				}
 			}
 		}
 		var raftBootstrapExpect int
@@ -781,7 +982,9 @@ func (s *Store) startLocked(ctx context.Context) error {
 		}
 		s.raftCoord = rc
 		s.raftCoordPtr.Store(rc)
+		s.mu.Lock()
 		s.coord = rc
+		s.mu.Unlock()
 
 		s.ctrl = cluster.NewController(rc, cluster.ControllerConfig{
 			Clock:        cfg.Clock,
@@ -813,7 +1016,9 @@ func (s *Store) startLocked(ctx context.Context) error {
 			_ = s.closeAll()
 			return fmt.Errorf("clusterfx: create remote coordinator: %w", err)
 		}
+		s.mu.Lock()
 		s.coord = rc
+		s.mu.Unlock()
 	}
 
 	nodeRF := 0
@@ -835,11 +1040,20 @@ func (s *Store) startLocked(ctx context.Context) error {
 		Controller:      s.ctrl,
 		Transport:       tr,
 		WALSegmentBytes: cfg.WALSegmentBytes,
+		WALDelay:        cfg.WALDelay,
 		DisableLZ4WAL:   cfg.DisableLZ4WAL,
 		ReportInterval:  cfg.ReportInterval,
-		KeyTTL:          cfg.KeyTTL,
-		ClaimTTL:        cfg.ClaimTTL,
-		EngineOpts:      cfg.EngineOpts,
+		KeyTTL:                      cfg.KeyTTL,
+		ClaimTTL:                    cfg.ClaimTTL,
+		RunMaxRuns:                  cfg.RunMaxRuns,
+		RunIndexSprigs:              cfg.RunIndexSprigs,
+		RunArenaBytes:               cfg.RunArenaBytes,
+		RunFlushAge:                 cfg.RunFlushAge,
+		RunHighWaterMark:            cfg.RunHighWaterMark,
+		RunMaintInterval:            cfg.RunMaintInterval,
+		RunIndexBudgetBytes:         cfg.RunIndexBudgetBytes,
+		EngineOpts:                  cfg.EngineOpts,
+		IdemPebbleCacheBytes:        cfg.IdemPebbleCacheBytes,
 		KVUseMemEngine:              cfg.KVUseMemEngine,
 		KVCacheBytes:                cfg.KVCacheBytes,
 		KVMemTableBytes:             cfg.KVMemTableBytes,
@@ -847,13 +1061,21 @@ func (s *Store) startLocked(ctx context.Context) error {
 		QueueUseMemColdIndex:        cfg.QueueUseMemColdIndex,
 		QueueColdIndexMemTableBytes: cfg.QueueColdIndexMemTableBytes,
 		ClaimWorkLimit:              cfg.ClaimWorkLimit,
+		MaxConcurrentCatchups:       cfg.MaxConcurrentCatchups,
+		MountConcurrency:            cfg.MountConcurrency,
 		AckTimeout:                  cfg.AckTimeout,
+		TopKSampleRate:              cfg.TopKSampleRate,
+		ReplMaxInFlightBatches:      cfg.ReplMaxInFlightBatches,
+		ReplMaxInFlightBulkBatches:  cfg.ReplMaxInFlightBulkBatches,
+		ReplMaxInFlightBytes:        cfg.ReplMaxInFlightBytes,
+		ReplMaxBulkBatchBytes:       cfg.ReplMaxBulkBatchBytes,
 	}
 	node, err := cluster.NewNode(nodeCfg)
 	if err != nil {
 		_ = s.closeAll()
 		return fmt.Errorf("clusterfx: create storage node: %w", err)
 	}
+	admin.NewServer(node, s.raftCoord, s.readySnapshot).Register()
 	s.node = node
 	s.nodePtr.Store(node)
 

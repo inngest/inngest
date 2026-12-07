@@ -11,34 +11,59 @@ import (
 
 // Binary encoding helpers for compact, allocation-light wire codecs.
 
-const maxPooledBinBufCap = 64 << 10
+// Tiered encoding buffer pools covering small control frames up through
+// coalesced 4 MiB bulk replication batches without pinning buffers > 4 MiB.
+var binBufMaxCaps = [4]int{
+	64 << 10,
+	256 << 10,
+	1 << 20,
+	4 << 20,
+}
 
-var binBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 512)
-		return &b
-	},
+var binBufPools = [4]sync.Pool{
+	{New: func() any { b := make([]byte, 0, 512); return &b }},
+	{New: func() any { b := make([]byte, 0, 256<<10); return &b }},
+	{New: func() any { b := make([]byte, 0, 1<<20); return &b }},
+	{New: func() any { b := make([]byte, 0, 4<<20); return &b }},
+}
+
+func binBufClass(size int) int {
+	for i, maxCap := range binBufMaxCaps {
+		if size <= maxCap {
+			return i
+		}
+	}
+	return -1
 }
 
 func acquireBinBuf(capHint int) *[]byte {
-	bp := binBufPool.Get().(*[]byte)
-	if cap(*bp) < capHint {
-		*bp = make([]byte, 0, capHint)
-	} else {
-		*bp = (*bp)[:0]
+	if cls := binBufClass(capHint); cls >= 0 {
+		bp := binBufPools[cls].Get().(*[]byte)
+		if cap(*bp) < capHint {
+			*bp = make([]byte, 0, capHint)
+		} else {
+			*bp = (*bp)[:0]
+		}
+		return bp
 	}
-	return bp
+	b := make([]byte, 0, capHint)
+	return &b
 }
 
 func releaseBinBuf(bp *[]byte) {
 	if bp == nil {
 		return
 	}
-	if cap(*bp) > maxPooledBinBufCap {
+	c := cap(*bp)
+	if c == 0 {
+		return
+	}
+	cls := binBufClass(c)
+	if cls < 0 {
 		return
 	}
 	*bp = (*bp)[:0]
-	binBufPool.Put(bp)
+	binBufPools[cls].Put(bp)
 }
 
 type binWriter struct {
@@ -244,7 +269,7 @@ func EncodeReplBatch(m ReplBatchMsg) []byte {
 }
 
 func encodeReplBatchInto(dst []byte, m ReplBatchMsg) []byte {
-	hint := 72
+	hint := 73
 	for i := range m.Records {
 		hint += 33 + len(m.Records[i].Payload)
 	}
@@ -262,6 +287,9 @@ func encodeReplBatchInto(dst []byte, m ReplBatchMsg) []byte {
 	w.putUint64(m.TruncateToLSN)
 	w.putUint64(m.TruncateToTerm)
 	w.putUint64(m.TruncateToHash)
+	if m.Pipelined {
+		w.putBool(true)
+	}
 	return w.buf
 }
 
@@ -315,6 +343,11 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 		if m.TruncateToHash, err = r.getUint64(); err != nil {
 			return m, err
 		}
+		if r.remaining() > 0 {
+			if m.Pipelined, err = r.getBool(); err != nil {
+				return m, err
+			}
+		}
 	}
 	if err := r.checkDone(); err != nil {
 		return m, err
@@ -324,9 +357,14 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 
 // EncodeReplAck encodes a ReplAckMsg to compact binary form.
 func EncodeReplAck(m ReplAckMsg) []byte {
+	hasTruncate := m.NeedTruncate || len(m.Anchors) > 0
+	hasQueueWait := m.QueueWaitLatencyUS > 0
 	hint := 72 + len(m.ErrMsg) + len(m.BootID)
-	if m.NeedTruncate || len(m.Anchors) > 0 {
+	if hasTruncate || hasQueueWait {
 		hint += 5 + len(m.Anchors)*24
+	}
+	if hasQueueWait {
+		hint += 8
 	}
 	w := newBinWriter(hint)
 	w.putUint32(m.ShardID)
@@ -340,10 +378,10 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 	w.putUint64(m.PrefixHash)
 	w.putUint64(m.ApplyLatencyUS)
 	w.putString(m.ErrMsg)
-	if m.BootID != "" || m.NeedTruncate || len(m.Anchors) > 0 {
+	if m.BootID != "" || hasTruncate || hasQueueWait {
 		w.putString(m.BootID)
 	}
-	if m.NeedTruncate || len(m.Anchors) > 0 {
+	if hasTruncate || hasQueueWait {
 		w.putBool(m.NeedTruncate)
 		w.putUint32(uint32(len(m.Anchors)))
 		for _, a := range m.Anchors {
@@ -351,6 +389,9 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 			w.putUint64(a.Term)
 			w.putUint64(a.PrefixHash)
 		}
+	}
+	if hasQueueWait {
+		w.putUint64(m.QueueWaitLatencyUS)
 	}
 	return w.buf
 }
@@ -424,6 +465,11 @@ func DecodeReplAck(b []byte) (ReplAckMsg, error) {
 				}
 				m.Anchors[i] = a
 			}
+		}
+	}
+	if r.remaining() > 0 {
+		if m.QueueWaitLatencyUS, err = r.getUint64(); err != nil {
+			return m, err
 		}
 	}
 	if err := r.checkDone(); err != nil {
@@ -513,19 +559,21 @@ func EncodeCatchupStartResp(m CatchupStartRespMsg) []byte {
 		w.putBool(blk.IsJumbo)
 		w.putUint32(blk.BlockEpoch)
 	}
-	w.putUint32(uint32(len(m.AuxSegments)))
-	for _, seg := range m.AuxSegments {
-		w.putString(seg.Filename)
-		w.putInt64(seg.Size)
-		w.putString(seg.Kind)
-		w.putUint64(seg.SegID)
-	}
 	w.putBytes(m.IdemSnapshot)
 	w.putString(m.ErrMsg)
 	w.putBool(m.DeltaMode)
 	w.putUint32(uint32(len(m.DeltaRecords)))
 	for i := range m.DeltaRecords {
 		w.putWALRecord(m.DeltaRecords[i])
+	}
+	if len(m.AuxSegments) > 0 {
+		w.putUint32(uint32(len(m.AuxSegments)))
+		for _, seg := range m.AuxSegments {
+			w.putString(seg.Filename)
+			w.putInt64(seg.Size)
+			w.putString(seg.Kind)
+			w.putUint64(seg.SegID)
+		}
 	}
 	return w.buf
 }
@@ -585,32 +633,6 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 			m.ColdBlocks[i] = blk
 		}
 	}
-	numAux, err := r.getUint32()
-	if err != nil {
-		return m, err
-	}
-	if uint64(numAux) > uint64(r.remaining()/24+1) {
-		return m, fmt.Errorf("%w: implausible aux count %d", ErrInvalidMessage, numAux)
-	}
-	if numAux > 0 {
-		m.AuxSegments = make([]CatchupAuxInfo, numAux)
-		for i := range numAux {
-			var seg CatchupAuxInfo
-			if seg.Filename, err = r.getString(); err != nil {
-				return m, err
-			}
-			if seg.Size, err = r.getInt64(); err != nil {
-				return m, err
-			}
-			if seg.Kind, err = r.getString(); err != nil {
-				return m, err
-			}
-			if seg.SegID, err = r.getUint64(); err != nil {
-				return m, err
-			}
-			m.AuxSegments[i] = seg
-		}
-	}
 	if m.IdemSnapshot, err = r.getBytes(); err != nil {
 		return m, err
 	}
@@ -636,6 +658,34 @@ func DecodeCatchupStartResp(b []byte) (CatchupStartRespMsg, error) {
 					return m, err
 				}
 				m.DeltaRecords[i] = rec
+			}
+		}
+	}
+	if r.remaining() > 0 {
+		numAux, err := r.getUint32()
+		if err != nil {
+			return m, err
+		}
+		if uint64(numAux) > uint64(r.remaining()/24+1) {
+			return m, fmt.Errorf("%w: implausible aux count %d", ErrInvalidMessage, numAux)
+		}
+		if numAux > 0 {
+			m.AuxSegments = make([]CatchupAuxInfo, numAux)
+			for i := range numAux {
+				var seg CatchupAuxInfo
+				if seg.Filename, err = r.getString(); err != nil {
+					return m, err
+				}
+				if seg.Size, err = r.getInt64(); err != nil {
+					return m, err
+				}
+				if seg.Kind, err = r.getString(); err != nil {
+					return m, err
+				}
+				if seg.SegID, err = r.getUint64(); err != nil {
+					return m, err
+				}
+				m.AuxSegments[i] = seg
 			}
 		}
 	}

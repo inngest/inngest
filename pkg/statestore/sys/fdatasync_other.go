@@ -10,3 +10,8 @@ func (o *osFile) Fdatasync() error {
 func (o *osFile) Preallocate(int64) error {
 	return nil
 }
+
+// AdviseDontNeed is a no-op on platforms without Linux posix_fadvise.
+func (o *osFile) AdviseDontNeed(int64, int64) error {
+	return nil
+}

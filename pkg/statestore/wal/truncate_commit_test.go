@@ -94,3 +94,193 @@ func TestTruncateBelowRecordedCommitRefused(t *testing.T) {
 		t.Fatalf("reopened PersistedCommittedLSN(1) = %d, want 30..38", got)
 	}
 }
+
+func TestAppendBatchTruncateGlobalLSN(t *testing.T) {
+	t.Run("explicit_and_auto_lsn_after_truncate_in_same_batch", func(t *testing.T) {
+		for idx, sealBeforeReopen := range []bool{false, true} {
+			name := "unsealed"
+			if sealBeforeReopen {
+				name = "sealed"
+			}
+			t.Run(name, func(t *testing.T) {
+				fs := sim.NewSimFS(sim.NewRand(uint64(9401 + idx)))
+				clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+				w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(false))
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+
+				var hashAt5 uint64
+				for i := 1; i <= 10; i++ {
+					lsn, err := w.Append(wal.Record{
+						Type:    wal.RecKVOp,
+						ShardID: 1,
+						Term:    1,
+						Payload: []byte(fmt.Sprintf("orig-%d", i)),
+					})
+					if err != nil {
+						t.Fatalf("Append %d: %v", i, err)
+					}
+					if lsn != uint64(i) {
+						t.Fatalf("Append %d got LSN %d", i, lsn)
+					}
+					if i == 5 {
+						st, _ := w.ShardState(1)
+						hashAt5 = st.PrefixHash
+					}
+				}
+
+				// Batch containing [RecShardTruncate(5), RecKVOp(6)] must succeed
+				// in global-LSN mode rather than failing with ErrNonMonotonicLSN.
+				lastLSN, err := w.AppendBatch([]wal.Record{
+					{
+						Type:       wal.RecShardTruncate,
+						ShardID:    1,
+						Term:       1,
+						LSN:        5,
+						PrefixHash: hashAt5,
+					},
+					{
+						Type:    wal.RecKVOp,
+						ShardID: 1,
+						Term:    1,
+						LSN:     6,
+						Payload: []byte("new-6"),
+					},
+				})
+				if err != nil {
+					t.Fatalf("AppendBatch([Truncate(5), KVOp(6)]): %v", err)
+				}
+				if lastLSN != 6 || w.StagedLSN() != 6 || w.DurableLSN() != 6 || w.ShardDurableLSN(1) != 6 {
+					t.Fatalf("after batch truncate+6: last=%d staged=%d durable=%d shard=%d, want all 6",
+						lastLSN, w.StagedLSN(), w.DurableLSN(), w.ShardDurableLSN(1))
+				}
+
+				// Auto-assigned LSN (0) after RecShardTruncate(5) in the same batch
+				// must also assign LSN 6 cleanly.
+				if _, err := w.Append(wal.Record{
+					Type:    wal.RecKVOp,
+					ShardID: 1,
+					Term:    1,
+					Payload: []byte("extra-7"),
+				}); err != nil {
+					t.Fatalf("Append extra-7: %v", err)
+				}
+				lastLSN, err = w.AppendBatch([]wal.Record{
+					{
+						Type:       wal.RecShardTruncate,
+						ShardID:    1,
+						Term:       1,
+						LSN:        5,
+						PrefixHash: hashAt5,
+					},
+					{
+						Type:    wal.RecKVOp,
+						ShardID: 1,
+						Term:    1,
+						LSN:     0,
+						Payload: []byte("auto-6"),
+					},
+				})
+				if err != nil {
+					t.Fatalf("AppendBatch([Truncate(5), KVOp(auto)]): %v", err)
+				}
+				if lastLSN != 6 || w.StagedLSN() != 6 || w.DurableLSN() != 6 || w.ShardDurableLSN(1) != 6 {
+					t.Fatalf("after auto batch truncate+6: last=%d staged=%d durable=%d shard=%d, want all 6",
+						lastLSN, w.StagedLSN(), w.DurableLSN(), w.ShardDurableLSN(1))
+				}
+
+				if sealBeforeReopen {
+					if err := w.SealActiveSegment(); err != nil {
+						t.Fatalf("SealActiveSegment: %v", err)
+					}
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				w2, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(false))
+				if err != nil {
+					t.Fatalf("reopen: %v", err)
+				}
+				defer func() { _ = w2.Close() }()
+
+				if w2.DurableLSN() != 6 || w2.ShardDurableLSN(1) != 6 {
+					t.Fatalf("reopened durable=%d shard=%d, want 6, 6", w2.DurableLSN(), w2.ShardDurableLSN(1))
+				}
+				var payloads []string
+				var lsns []uint64
+				if err := w2.ReplayShard(1, 0, func(rec wal.Record) error {
+					lsns = append(lsns, rec.LSN)
+					payloads = append(payloads, string(rec.Payload))
+					return nil
+				}); err != nil {
+					t.Fatalf("ReplayShard: %v", err)
+				}
+				if len(lsns) != 6 || lsns[0] != 1 || lsns[5] != 6 || payloads[5] != "auto-6" {
+					t.Fatalf("replayed lsns=%v payloads=%v, want [1..6] ending with auto-6", lsns, payloads)
+				}
+			})
+		}
+	})
+
+	t.Run("multi_shard_global_lsn_does_not_regress", func(t *testing.T) {
+		fs := sim.NewSimFS(sim.NewRand(9405))
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(false))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		var hashAt2 uint64
+		for i := 1; i <= 3; i++ {
+			if _, err := w.Append(wal.Record{
+				Type:    wal.RecKVOp,
+				ShardID: 1,
+				Term:    1,
+				Payload: []byte(fmt.Sprintf("s1-%d", i)),
+			}); err != nil {
+				t.Fatalf("append s1 %d: %v", i, err)
+			}
+			if i == 2 {
+				st, _ := w.ShardState(1)
+				hashAt2 = st.PrefixHash
+			}
+		}
+		// Introduce shard 2 at global LSN 4.
+		if lsn, err := w.Append(wal.Record{
+			Type:    wal.RecKVOp,
+			ShardID: 2,
+			Term:    1,
+			Payload: []byte("s2-4"),
+		}); err != nil || lsn != 4 {
+			t.Fatalf("append s2: lsn=%d err=%v, want 4 nil", lsn, err)
+		}
+
+		// With 2 shards in global-LSN mode, truncating shard 1 to 2 must NOT
+		// regress global LSN below shard 2's LSN 4.
+		lastLSN, err := w.AppendBatch([]wal.Record{
+			{
+				Type:       wal.RecShardTruncate,
+				ShardID:    1,
+				Term:       1,
+				LSN:        2,
+				PrefixHash: hashAt2,
+			},
+			{
+				Type:    wal.RecKVOp,
+				ShardID: 1,
+				Term:    1,
+				LSN:     0,
+				Payload: []byte("s1-5"),
+			},
+		})
+		if err != nil {
+			t.Fatalf("multi-shard AppendBatch: %v", err)
+		}
+		if lastLSN != 5 || w.DurableLSN() != 5 {
+			t.Fatalf("multi-shard lastLSN=%d DurableLSN=%d, want 5, 5", lastLSN, w.DurableLSN())
+		}
+	})
+}

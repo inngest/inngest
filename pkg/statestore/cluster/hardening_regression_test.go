@@ -45,7 +45,7 @@ func TestPowerLossSingleSurvivorElection(t *testing.T) {
 			ids := make([]statev2.ID, 5)
 			for i := range ids {
 				id := gateRunID(uint64(gc.clk.NowMS()), uint64(100+i))
-				_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("power-loss-%d", i), 64))
+				_, err := extCreate(ctx, gc.client, gateCreateState(id, "", 64))
 				require.NoError(t, err)
 				ids[i] = id
 			}

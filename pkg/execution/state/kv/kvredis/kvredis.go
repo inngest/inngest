@@ -19,33 +19,49 @@ const (
 	fieldVersion   = "v"
 	fieldData      = "d"
 	fieldExpiresAt = "e"
+
+	// seqKeySuffix names the store-wide monotonic counter key.  a kv key text
+	// starts with the tenant hex and never contains '#', so prefix+seqKeySuffix
+	// never collides with an entry or list key and shares any {tag} hash slot
+	// present in prefix.
+	seqKeySuffix = "#seq"
 )
 
-// setScript writes the data and bumps the version.  a new key starts at the
-// redis server time in microseconds and later writes add 1.  ARGV[1] is the
-// data, ARGV[2] is the expected version or empty for none, ARGV[3] is the
-// ttl in milliseconds or 0 for none, and ARGV[4] is the absolute expiry in
-// unix milliseconds or empty for none (takes precedence over ARGV[3]).  it
-// returns {newVersion, expiresAtMS}, or {-1, 0} when the expected version
-// does not match.
-var setScript = rueidis.NewLuaScript(`
+// setScript writes the data and bumps the version.  KEYS[1] is the entry hash
+// key and the store-wide monotonic counter key is passed in KEYS[2] (when the
+// store prefix carries a hash tag so both keys share a slot) or ARGV[5] (for
+// untagged standalone prefixes).  the counter key is never deleted or expired;
+// when absent, it seeds from the greater of the current entry version and the
+// redis server time in microseconds so versions stay above any pre-existing
+// time-seeded keys, and every write advances it by at least 1.  ARGV[1] is the
+// data, ARGV[2] is the expected version or empty for none, ARGV[3] is the ttl
+// in milliseconds or 0 for none, ARGV[4] is the absolute expiry in unix
+// milliseconds or empty for none (takes precedence over ARGV[3]), and ARGV[5]
+// is the fallback counter key when KEYS[2] is omitted.  it returns
+// {newVersion, expiresAtMS}, or {-1, 0} when the expected version does not
+// match.
+const setScriptSrc = `
+if redis.replicate_commands then redis.replicate_commands() end
 local cur = tonumber(redis.call('HGET', KEYS[1], '` + fieldVersion + `') or '0')
 if ARGV[2] ~= '' and tonumber(ARGV[2]) ~= cur then
 	return {-1, 0}
 end
+local seqKey = KEYS[2] or ARGV[5]
 local t = redis.call('TIME')
 local nowUs = tonumber(t[1]) * 1000000 + tonumber(t[2])
 local nowMs = math.floor(nowUs / 1000)
+local last = tonumber(redis.call('GET', seqKey) or '0')
 local nv
-if cur == 0 then
-	nv = nowUs
+if last == 0 then
+	nv = math.max(cur, nowUs) + 1
 	if nv < 1 then
 		nv = 1
 	end
 else
-	nv = cur + 1
+	nv = math.max(last, cur) + 1
 end
 local nvStr = string.format('%.0f', nv)
+redis.call('SET', seqKey, nvStr)
 local expAt = 0
 if ARGV[4] ~= '' then
 	expAt = tonumber(ARGV[4])
@@ -68,13 +84,15 @@ else
 	redis.call('PERSIST', KEYS[1])
 end
 return {nv, expAt}
-`)
+`
+
+var setScript = rueidis.NewLuaScript(setScriptSrc)
 
 // deleteScript removes the key.  ARGV[1] is the expected version or empty
 // for none, and ARGV[2] is the expected expiry in unix milliseconds ('0' for
 // no expiry or missing) or empty for none.  it returns 0, or -1 when a check
 // does not match.
-var deleteScript = rueidis.NewLuaScript(`
+const deleteScriptSrc = `
 local cur = tonumber(redis.call('HGET', KEYS[1], '` + fieldVersion + `') or '0')
 if ARGV[1] ~= '' and tonumber(ARGV[1]) ~= cur then
 	return -1
@@ -87,12 +105,14 @@ if ARGV[2] ~= '' then
 end
 redis.call('DEL', KEYS[1])
 return 0
-`)
+`
+
+var deleteScript = rueidis.NewLuaScript(deleteScriptSrc)
 
 // extendScript moves the expiry to an absolute unix millisecond timestamp when
 // strictly later than the current expiry.  ARGV[1] is the new expiry in unix
 // milliseconds (0 for none).  it returns 0, or -1 when the key is missing.
-var extendScript = rueidis.NewLuaScript(`
+const extendScriptSrc = `
 if redis.call('EXISTS', KEYS[1]) == 0 then
 	return -1
 end
@@ -104,19 +124,27 @@ if curExp > 0 and newExp > curExp then
 	redis.call('PEXPIREAT', KEYS[1], expStr)
 end
 return 0
-`)
+`
+
+var extendScript = rueidis.NewLuaScript(extendScriptSrc)
 
 // Store is a kv.Store backed by redis.
 type Store struct {
 	rc     rueidis.Client
 	prefix string
+	seq    string
+	tagged bool
 }
 
-// New returns a Store with keys prefixed by the given string.
+// New returns a Store with keys prefixed by the given string.  when using
+// redis cluster, prefix should include a hash tag (such as "{kv}:") so entry,
+// list, and sequence counter keys map to the same hash slot.
 func New(rc rueidis.Client, prefix string) *Store {
 	return &Store{
 		rc:     rc,
 		prefix: prefix,
+		seq:    prefix + seqKeySuffix,
+		tagged: hasHashTag(prefix),
 	}
 }
 
@@ -165,13 +193,15 @@ func (s *Store) Set(ctx context.Context, e kv.Entry, opts ...kv.Option) (kv.Entr
 	// rueidis copies the arguments into its write buffer before Exec
 	// returns, so the string view over e.Value does not outlive the call.
 	val := unsafe.String(unsafe.SliceData(e.Value), len(e.Value))
+	keys, seqArg := s.scriptKeys(s.redisKey(e.Key))
 	args := []string{
 		val,
 		expectedArg(o),
 		strconv.FormatInt(o.TTL.Milliseconds(), 10),
 		expiresAtArg(o),
+		seqArg,
 	}
-	arr, err := setScript.Exec(ctx, s.rc, []string{s.redisKey(e.Key)}, args).ToArray()
+	arr, err := setScript.Exec(ctx, s.rc, keys, args).ToArray()
 	if err != nil {
 		return kv.Entry{}, err
 	}
@@ -281,4 +311,36 @@ func (s *Store) redisKey(k kv.Key) string {
 	sb.WriteString(s.prefix)
 	sb.Write(text)
 	return sb.String()
+}
+
+// seqKey returns the redis key of the store-wide monotonic counter.
+func (s *Store) seqKey() string {
+	if s.seq != "" {
+		return s.seq
+	}
+	return s.prefix + seqKeySuffix
+}
+
+// scriptKeys returns the KEYS slice and optional fallback counter key argument
+// for scripts that read and update the store-wide counter alongside dataKey.
+// When the prefix contains a Redis Cluster hash tag, both keys share a slot and
+// are passed in KEYS; otherwise the counter key is passed via ARGV so rueidis's
+// client-side cross-slot check allows untagged standalone prefixes.
+func (s *Store) scriptKeys(dataKey string) ([]string, string) {
+	seq := s.seqKey()
+	if s.tagged || (s.seq == "" && hasHashTag(s.prefix)) {
+		return []string{dataKey, seq}, ""
+	}
+	return []string{dataKey}, seq
+}
+
+// hasHashTag reports whether prefix contains a non-empty Redis Cluster hash tag
+// "{...}".
+func hasHashTag(prefix string) bool {
+	start := strings.IndexByte(prefix, '{')
+	if start < 0 {
+		return false
+	}
+	end := strings.IndexByte(prefix[start+1:], '}')
+	return end > 0
 }

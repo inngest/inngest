@@ -733,3 +733,66 @@ func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
 		require.ErrorContains(t, err, "accept kv shards")
 	})
 }
+
+func TestApplyTransferPrimaryRejectsIncompatibleShardKind(t *testing.T) {
+	nodes := threeAZNodes()[:3]
+	tbl, err := cluster.NewTable().Apply(cluster.Command{
+		Type:        cluster.CmdInit,
+		Nodes:       nodes,
+		RF:          3,
+		NumKVShards: 2,
+	})
+	require.NoError(t, err)
+
+	sid := tbl.KVShardIDs[0]
+	sh, ok := tbl.Shard(sid)
+	require.True(t, ok)
+
+	// Confirm term barrier so planned transfer is otherwise eligible.
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        sid,
+		ExpectedEpoch:  sh.Epoch,
+		ExpectedTerm:   sh.Term,
+		NodeID:         sh.Primary,
+		ProposerNodeID: sh.Primary,
+		ProposerBootID: sh.PrimaryBootID,
+		Term:           sh.Term,
+	})
+	require.NoError(t, err)
+	sh, _ = tbl.Shard(sid)
+
+	var follower string
+	for _, peer := range sh.InSync {
+		if peer != sh.Primary {
+			follower = peer
+			break
+		}
+	}
+	require.NotEmpty(t, follower)
+	fNode, ok := tbl.Node(follower)
+	require.True(t, ok)
+
+	// Re-register the InSync follower as run-only while it still holds a KV replica.
+	fNode.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
+	tbl, err = tbl.Apply(cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: fNode,
+	})
+	require.NoError(t, err)
+
+	// Transferring KV primary ownership to the run-only follower must be rejected.
+	_, err = tbl.Apply(cluster.Command{
+		Type:            cluster.CmdTransferPrimary,
+		ShardID:         sid,
+		ExpectedEpoch:   sh.Epoch,
+		ExpectedTerm:    sh.Term,
+		ProposerNodeID:  sh.Primary,
+		ProposerBootID:  sh.PrimaryBootID,
+		FromNode:        sh.Primary,
+		ToNode:          follower,
+		CandidateBootID: fNode.BootID,
+	})
+	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	require.ErrorContains(t, err, "does not accept")
+}

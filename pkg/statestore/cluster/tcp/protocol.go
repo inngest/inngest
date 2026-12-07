@@ -27,8 +27,8 @@ const (
 	MaxBulkFrameBytes = 40 << 20
 
 	// BulkChunkThreshold is the payload size above which bulk messages are
-	// automatically streamed in chunks to bound per-connection buffer memory (4 MiB).
-	BulkChunkThreshold = 4 << 20
+	// automatically streamed in chunks to bound per-connection buffer memory (1 MiB).
+	BulkChunkThreshold = 1 << 20
 
 	// BulkChunkSize is the maximum payload slice per chunk frame (1 MiB).
 	BulkChunkSize = 1 << 20
@@ -39,21 +39,24 @@ const (
 
 	// DefaultBulkStreamsPerNode is the default number of pooled bulk streams
 	// dialed per remote node.
-	DefaultBulkStreamsPerNode = 4
+	DefaultBulkStreamsPerNode = 8
 )
 
 const (
-	defaultDialTimeout               = 3 * time.Second
-	defaultReadTimeout               = 30 * time.Second
-	defaultWriteTimeout              = 10 * time.Second
-	defaultKeepAlivePeriod           = 15 * time.Second
-	defaultAuthTimeout               = 5 * time.Second
-	defaultMaxConcurrentHandlers     = 2048
-	defaultMaxConcurrentReplHandlers = 256
-	defaultMaxConcurrentBulkHandlers = 256
-	dialFailureCooldown              = 15 * time.Millisecond
-	chunkCancelTimeout               = 10 * time.Millisecond
-	maxActiveReassemblies            = 64
+	defaultDialTimeout                = 3 * time.Second
+	defaultReadTimeout                = 30 * time.Second
+	defaultWriteTimeout               = 10 * time.Second
+	defaultKeepAlivePeriod            = 15 * time.Second
+	defaultAuthTimeout                = 5 * time.Second
+	defaultMaxConcurrentHandlers      = 2048
+	defaultMaxConcurrentReplHandlers  = 256
+	defaultMaxConcurrentCoordHandlers = 128
+	defaultMaxConcurrentBulkHandlers  = 256
+	defaultMaxNodeBulkRecvBytes       = 256 << 20
+	dialFailureCooldown               = 15 * time.Millisecond
+	chunkCancelTimeout                = 10 * time.Millisecond
+	maxActiveReassemblies             = 64
+	maxRejectedChunks                 = 1024
 
 	// Wire frame layout:
 	//   [0:4]   uint32 BE frameLen = 10 + len(chunkBody)
@@ -91,7 +94,12 @@ const (
 	bulkBufSize    = 128 << 10
 
 	controlWriteQueueCap = 256
-	bulkWriteQueueCap    = 8
+	bulkWriteQueueCap    = 32
+	maxCancelQueueCap    = 1024
+	// maxOverloadQueue caps pending ErrOverloaded replies per server stream
+	// (16,384 * 16 B = 256 KiB). Exceeding it fails the stream instead of
+	// silently dropping replies.
+	maxOverloadQueue = 16384
 
 	maxErrorPayloadBytes = 64 << 10
 )
@@ -114,7 +122,36 @@ var (
 
 	// ErrBadHandshake is returned when the peer sends an invalid stream handshake.
 	ErrBadHandshake = errors.New("tcp: invalid stream handshake")
+
+	// ErrOverloaded is returned when the peer's handler and pending queues are
+	// saturated and the request is rejected before execution.
+	ErrOverloaded = errors.New("tcp: server overloaded")
 )
+
+var errOverloadedBytes = []byte(ErrOverloaded.Error())
+
+type maxResponseBytesKey struct{}
+
+// withMaxResponseBytes attaches the stream's maximum response payload size to
+// ctx once when a server stream is created.
+func withMaxResponseBytes(ctx context.Context, limit int) context.Context {
+	return context.WithValue(ctx, maxResponseBytesKey{}, limit)
+}
+
+// MaxResponseBytes returns the maximum response payload size in bytes allowed
+// on the active TCP server stream, or 0 if ctx has no configured limit.
+// Handlers can check this before allocating or encoding large responses that
+// would be rejected with ErrFrameTooLarge on the control lane.
+func MaxResponseBytes(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	v, _ := ctx.Value(maxResponseBytesKey{}).(int)
+	if v < 0 {
+		return 0
+	}
+	return v
+}
 
 // RemoteError represents an error returned by the remote Handler.
 type RemoteError struct {
@@ -134,8 +171,11 @@ func (e *RemoteError) Unwrap() error {
 
 func decodeRemoteError(body []byte) error {
 	msg := string(body)
-	if msg == ErrFrameTooLarge.Error() {
+	switch msg {
+	case ErrFrameTooLarge.Error():
 		return &RemoteError{Message: msg, cause: ErrFrameTooLarge}
+	case ErrOverloaded.Error():
+		return &RemoteError{Message: msg, cause: ErrOverloaded}
 	}
 	return &RemoteError{Message: msg}
 }
@@ -157,8 +197,22 @@ func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token strin
 		timeout = defaultAuthTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	usedCtxDeadline := false
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
+		usedCtxDeadline = true
+	}
+	mapHandshakeIOErr := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if usedCtxDeadline {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return context.DeadlineExceeded
+			}
+		}
+		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
 	}
 	var (
 		deadlineMu   sync.Mutex
@@ -194,18 +248,12 @@ func clientHandshake(ctx context.Context, conn net.Conn, lane uint8, token strin
 	copy(buf[10:], token)
 
 	if _, err := conn.Write(buf); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
+		return mapHandshakeIOErr(err)
 	}
 
 	var ack [1]byte
 	if _, err := io.ReadFull(conn, ack[:]); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("%w: %v", ErrBadHandshake, err)
+		return mapHandshakeIOErr(err)
 	}
 
 	// Synchronize with AfterFunc before clearing the deadline so a late context
@@ -287,10 +335,25 @@ func encodeFrameHeader(dst []byte, bodyLen int, msgID uint8, reqID uint64, flags
 }
 
 // isPriorityControlMsg reports whether msgID belongs to the replication/catchup
-// (1..31) or coordinator/routing (64..95) ranges so saturated client/admin RPC
-// handlers cannot starve latency-sensitive control traffic.
+// (1..31) range so saturated client/admin RPC handlers cannot starve
+// latency-sensitive replication traffic.
 func isPriorityControlMsg(msgID uint8) bool {
-	return (msgID >= 1 && msgID <= 31) || (msgID >= 64 && msgID <= 95)
+	return msgID >= 1 && msgID <= 31
+}
+
+// msgIDWatchTableReq is the wire message ID for long-polling
+// cluster.MsgWatchTableReq. Long-polling watches hold their handler slot for
+// seconds waiting on routing table updates, so they stay on the high-capacity
+// controlHandlerSem rather than sharing the bounded short-RPC coordHandlerSem
+// with lease/heartbeat RPCs.
+const msgIDWatchTableReq uint8 = 70
+
+// isCoordinatorMsg reports whether msgID belongs to the short-lived
+// coordinator/routing (64..95, excluding long-polling MsgWatchTableReq=70)
+// range so replication bursts and long-lived table watches cannot starve
+// coordinator/lease RPCs.
+func isCoordinatorMsg(msgID uint8) bool {
+	return msgID >= 64 && msgID <= 95 && msgID != msgIDWatchTableReq
 }
 
 // isPriorityBulkMsg reports whether msgID belongs to the replication/catchup

@@ -3,12 +3,10 @@ package engine
 import (
 	"errors"
 	"fmt"
-	"strings"
-	"sync/atomic"
+	"io"
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
 	"github.com/inngest/inngest/pkg/statestore/sys"
@@ -200,7 +198,7 @@ func TestSecondEngineOnDataDirFailsAtNew(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-			opts := append(tc.opts(t), WithClock(clock), WithArenaBytes(16<<20), WithKeyTTL(24*time.Hour), WithClaimTTL(24*time.Hour))
+			opts := append(tc.opts(t), WithClock(clock), WithArenaBytes(16<<20), WithKeyTTL(24*time.Hour))
 			h := newCrashEnv(t, 7304)
 
 			first, err := New(opts...)
@@ -218,9 +216,6 @@ func TestSecondEngineOnDataDirFailsAtNew(t *testing.T) {
 			}
 			if _, err := first.ReclaimWAL(0); err != nil {
 				t.Fatalf("ReclaimWAL: %v", err)
-			}
-			if _, _, err := first.SpillAux(); err != nil {
-				t.Fatalf("SpillAux: %v", err)
 			}
 
 			if second, err := New(opts...); !errors.Is(err, sys.ErrLocked) {
@@ -260,7 +255,6 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 		WithArenaBytes(64 << 20),
 		WithMaxRuns(32 << 10),
 		WithFlushAge(time.Second),
-		WithAuxSpillAge(time.Second),
 		WithWALStore(h.walFS, wal.WithSegmentBytes(1<<20)),
 	}
 	h.open()
@@ -297,11 +291,6 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	if idem, _, err := h.eng.SpillAux(); err != nil || idem == 0 {
-		t.Fatalf("SpillAux = (%d, %v), want spilled keys", idem, err)
-	}
-	hotIdemsBefore := h.eng.idem.LiveCount()
-	spillSegsBefore := h.eng.AuxSpillStats().IdemSegments
 	if err := h.eng.wal.SealActiveSegment(); err != nil {
 		t.Fatalf("SealActiveSegment: %v", err)
 	}
@@ -311,7 +300,7 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 	want := make([]RunIndexEntry, len(ids))
 	for i, id := range ids {
 		ent, ok := h.eng.index.Lookup(id)
-		if !ok || ent.TierState != TierCold {
+		if !ok || ent.TierState() != TierCold {
 			t.Fatalf("run %d before crash = (%+v, %v), want TierCold", i, ent, ok)
 		}
 		want[i] = ent
@@ -325,9 +314,8 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 	defer func() { _ = h.eng.Close() }()
 	read := h.coldFS.Stats().BytesRead - readBefore
 	data := h.coldFS.Stats().TotalDurableBytes
-	spillStats := h.eng.AuxSpillStats()
-	t.Logf("recovered %d runs from %d cold bytes: read %d bytes (%.2f%%), %d metadata reads, %d spill page reads, %d hot idems, %v",
-		len(ids), data, read, 100*float64(read)/float64(data), h.eng.recovery.coldMetaReads, spillStats.DiskReads, h.eng.idem.LiveCount(), elapsed)
+	t.Logf("recovered %d runs from %d cold bytes: read %d bytes (%.2f%%), %d metadata reads, %v",
+		len(ids), data, read, 100*float64(read)/float64(data), h.eng.recovery.coldMetaReads, elapsed)
 
 	if got := h.eng.ResourceStats().LiveRuns; got != int64(len(ids)) {
 		t.Fatalf("LiveRuns = %d, want %d", got, len(ids))
@@ -338,608 +326,389 @@ func TestColdRecoveryReadsFootersOnly(t *testing.T) {
 	if got := h.eng.recovery.coldMetaReads; got != 0 {
 		t.Fatalf("recovery read the metadata of %d runs, want 0", got)
 	}
-	if got := spillStats.DiskReads; got > 300 {
-		t.Fatalf("recovery read %d spill entry pages, want <= 300", got)
-	}
-	if got := h.eng.idem.LiveCount(); got != hotIdemsBefore {
-		t.Fatalf("hot idem LiveCount after recovery = %d, want %d (spilled keys stay in auxSpill)", got, hotIdemsBefore)
-	}
-	if got := spillStats.IdemSegments; got != spillSegsBefore {
-		t.Fatalf("auxSpill IdemSegments after recovery = %d, want %d (no re-spilling on restart)", got, spillSegsBefore)
-	}
 	for i, id := range ids {
 		got, ok := h.eng.index.Lookup(id)
 		w := want[i]
-		w.NextSlot, got.NextSlot = 0, 0
+		w.SetNextSlot(0)
+		got.SetNextSlot(0)
 		if !ok || got != w {
 			t.Fatalf("run %d RunIndexEntry after recovery = %+v, want %+v", i, got, w)
 		}
 	}
-	for i := 0; i < runs; i += 10 {
-		res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, fmt.Sprintf("k-%d", i)))
-		if err != nil || res.Status != statestore.TTLKeyExists || res.Value != ids[i] {
-			t.Fatalf("key k-%d after recovery = (%+v, %v), want live run %d", i, res, err, i)
-		}
-	}
-	for _, i := range []int{1, 777, runs - 1} {
-		got, err := lookupIdemDigest(h.eng, implicitIdemKey(h.acct, h.fn, ids[i]))
-		if err != nil || !got.present || got.runID != ids[i] || got.isTombstone {
-			t.Fatalf("implicit key of run %d after recovery = (%+v, %v), want live", i, got, err)
-		}
-	}
 }
 
-// TestColdRecoverySkipsAlreadySpilledIdems verifies that reopening 20K
-// cold runs whose idempotency keys are already spilled to auxSpill (even when
-// WAL segments containing RecCreateRun are retained) reads each spill page at
-// most once (<= 300 reads), does not re-insert spilled keys into hot RAM, and
-// does not create new spill segments — both when hot idemStore is smaller than
-// 20K and when it has room for all 20K keys.
-func TestColdRecoverySkipsAlreadySpilledIdems(t *testing.T) {
-	const runs = 20_000
-	cases := []struct {
-		name           string
-		maxIdemEntries int
-	}{
-		{name: "small_hot_idem", maxIdemEntries: 4096},
-		{name: "large_hot_idem", maxIdemEntries: 32 << 10},
-	}
+// TestColdFlushedLSNFilteredDuringRecovery verifies that recoverFromCold skips
+// populating coldFlushedLSN for historical cold runs below the retained WAL
+// window while still restoring e.coldMaxFlushedLSN, preserving entries that
+// overlap retained WAL records, preserving catchup dedup entries above walDur
+// (and across ResetFromColdSnapshot), and preserving bounded rollback guards.
+func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
+	t.Run("reclaimed_wal_yields_empty_coldFlushedLSN", func(t *testing.T) {
+		h := newCrashEnv(t, 7310)
+		h.opts = []Option{
+			WithArenaBytes(8 << 20),
+			WithMaxRuns(512),
+			WithWALStore(h.walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(16<<10)),
+		}
+		h.open()
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newCrashEnv(t, 7306)
-			h.opts = []Option{
-				WithArenaBytes(64 << 20),
-				WithMaxRuns(32 << 10),
-				WithMaxIdemEntries(tc.maxIdemEntries),
-				WithFlushAge(time.Second),
-				WithAuxSpillAge(time.Second),
-				WithWALStore(h.walFS, wal.WithSegmentBytes(2<<20)),
-			}
-			h.open()
-
-			ids := make([]ulid.ULID, runs)
-			for i := range ids {
-				ids[i] = h.newID()
-				key := ""
-				if i%10 == 0 {
-					key = fmt.Sprintf("spilled-k-%d", i)
-				}
-				if _, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(ids[i], h.acct, h.fn, key, []byte(`"e"`))); err != nil {
-					t.Fatalf("Create %d: %v", i, err)
-				}
-				if i%1000 == 999 {
-					h.clock.Advance(2 * time.Second)
-					if _, err := h.eng.FlushAgedRuns(); err != nil {
-						t.Fatalf("FlushAgedRuns: %v", err)
-					}
-					if _, _, err := h.eng.SpillAux(); err != nil {
-						t.Fatalf("SpillAux: %v", err)
-					}
-				}
-			}
-			h.clock.Advance(2 * time.Second)
-			if _, _, err := h.eng.SpillAux(); err != nil {
-				t.Fatalf("final SpillAux: %v", err)
-			}
-			if got := h.eng.idem.LiveCount(); got != 0 {
-				t.Fatalf("hot idem LiveCount before crash = %d, want 0", got)
-			}
-			spillSegsBefore := h.eng.AuxSpillStats().IdemSegments
-			if spillSegsBefore == 0 {
-				t.Fatalf("expected spilled idem segments before crash")
-			}
-
-			// Deliberately keep WAL segments (do NOT ReclaimWAL) so replayFromWAL
-			// also visits RecCreateRun records with LSN <= coldFlushedLSN.
-			hardCrash(t, h.eng, h.pclk, h.walFS, h.coldFS, sim.PowerLossDropAll)
-			h.open()
-			defer func() { _ = h.eng.Close() }()
-
-			spillStats := h.eng.AuxSpillStats()
-			t.Logf("%s: recovered %d runs, %d spill segments, %d spill page reads, %d hot idems",
-				tc.name, h.eng.ResourceStats().LiveRuns, spillStats.IdemSegments, spillStats.DiskReads, h.eng.idem.LiveCount())
-
-			if got := h.eng.ResourceStats().LiveRuns; got != runs {
-				t.Fatalf("LiveRuns = %d, want %d", got, runs)
-			}
-			if got := spillStats.DiskReads; got > 300 {
-				t.Fatalf("recovery read %d spill entry pages, want <= 300", got)
-			}
-			if got := h.eng.idem.LiveCount(); got != 0 {
-				t.Fatalf("hot idem LiveCount after recovery = %d, want 0", got)
-			}
-			if got := spillStats.IdemSegments; got != spillSegsBefore {
-				t.Fatalf("auxSpill IdemSegments after recovery = %d, want %d", got, spillSegsBefore)
-			}
-
-			for _, i := range []int{0, 5000, runs - 10} {
-				res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, fmt.Sprintf("spilled-k-%d", i)))
-				if err != nil || res.Status != statestore.TTLKeyExists || res.Value != ids[i] {
-					t.Fatalf("key spilled-k-%d after recovery = (%+v, %v), want live", i, res, err)
-				}
-			}
-			for _, i := range []int{1, 9999, runs - 1} {
-				got, err := lookupIdemDigest(h.eng, implicitIdemKey(h.acct, h.fn, ids[i]))
-				if err != nil || !got.present || got.runID != ids[i] || got.isTombstone {
-					t.Fatalf("implicit key of run %d after recovery = (%+v, %v), want live", i, got, err)
-				}
-			}
-		})
-	}
-}
-
-// TestColdRecoverySparseTombstoneNoiseZeroSpillReads populates auxSpill
-// with 20,000 deleted runs (tombstone noise spread across multiple spill
-// segments) alongside 2,000 live cold runs aged past a 1-hour auxSpillAge.
-// Reopening after a hard crash must skip all cold keys at or below the durable
-// spill watermark with zero spill page reads, zero hot idem re-insertions, and
-// zero new spill segments while preserving exact idempotency for every live
-// cold run and sampled deleted tombstones.
-func TestColdRecoverySparseTombstoneNoiseZeroSpillReads(t *testing.T) {
-	const (
-		waves        = 10
-		deletedPerWv = 2_000
-		livePerWv    = 200
-		totalDeleted = waves * deletedPerWv
-		totalLive    = waves * livePerWv
-	)
-
-	h := newCrashEnv(t, 7310)
-	h.opts = []Option{
-		WithArenaBytes(64 << 20),
-		WithMaxRuns(32 << 10),
-		WithFlushAge(time.Second),
-		WithAuxSpillAge(time.Hour),
-		WithWALStore(h.walFS, wal.WithSegmentBytes(2<<20)),
-	}
-	h.open()
-
-	liveIDs := make([]ulid.ULID, 0, totalLive)
-	var sampledDeleted []struct {
-		id  ulid.ULID
-		key string
-	}
-
-	for w := 0; w < waves; w++ {
-		for i := 0; i < deletedPerWv; i++ {
-			id := h.newID()
-			key := fmt.Sprintf("tomb-%d-%d", w, i)
-			if _, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(id, h.acct, h.fn, key, []byte(`"d"`))); err != nil {
-				t.Fatalf("Create deleted w=%d i=%d: %v", w, i, err)
-			}
-			if err := engDelete(h.ctx, h.eng, id); err != nil {
-				t.Fatalf("Delete w=%d i=%d: %v", w, i, err)
-			}
-			if i%500 == 0 {
-				sampledDeleted = append(sampledDeleted, struct {
-					id  ulid.ULID
-					key string
-				}{id: id, key: key})
+		ids := make([]ulid.ULID, 25)
+		for i := range ids {
+			ids[i] = h.newID()
+			h.create(ids[i], "", []byte(`"v"`))
+			if err := h.eng.FlushRun(ids[i]); err != nil {
+				t.Fatalf("FlushRun %d: %v", i, err)
 			}
 		}
-
-		for i := 0; i < livePerWv; i++ {
-			idx := len(liveIDs)
-			id := h.newID()
-			key := ""
-			if idx%2 == 0 {
-				key = fmt.Sprintf("live-cold-%d", idx)
-			}
-			if _, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(id, h.acct, h.fn, key, []byte(`"l"`))); err != nil {
-				t.Fatalf("Create live %d: %v", idx, err)
-			}
-			liveIDs = append(liveIDs, id)
+		wantMaxFlushed := h.eng.coldMaxFlushedLSN.Load()
+		if wantMaxFlushed == 0 {
+			t.Fatal("expected coldMaxFlushedLSN > 0 after FlushRun")
+		}
+		if err := h.eng.wal.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+		if _, err := h.eng.ReclaimWAL(0); err != nil {
+			t.Fatalf("ReclaimWAL: %v", err)
+		}
+		if got := h.eng.wal.ShardMinRetainedLSN(h.eng.shardID); got != 0 {
+			t.Fatalf("ShardMinRetainedLSN after full reclaim = %d, want 0", got)
 		}
 
-		// Age past both flushAge (1s) and auxSpillAge (1h) + 1m watermark safety
-		// margin; 10 waves x 62m = 10h20m < 24h so every key and tombstone stays active.
-		h.clock.Advance(62 * time.Minute)
-		if _, err := h.eng.FlushAgedRuns(); err != nil {
-			t.Fatalf("FlushAgedRuns w=%d: %v", w, err)
+		// Re-run recoverFromCold directly against the reclaimed WAL (zero
+		// retained records): coldFlushedLSN must be empty while coldMaxFlushedLSN
+		// is restored accurately.
+		h.eng.lifecycleMu.LockAll()
+		if err := h.eng.resetInMemoryStateAllLocked(); err != nil {
+			h.eng.lifecycleMu.UnlockAll()
+			t.Fatalf("resetInMemoryStateAllLocked: %v", err)
 		}
-		if _, _, err := h.eng.SpillAux(); err != nil {
-			t.Fatalf("SpillAux w=%d: %v", w, err)
-		}
-	}
-
-	if err := h.eng.SealActiveColdBlock(); err != nil {
-		t.Fatalf("SealActiveColdBlock: %v", err)
-	}
-	if err := h.eng.wal.SealActiveSegment(); err != nil {
-		t.Fatalf("SealActiveSegment: %v", err)
-	}
-	if _, err := h.eng.ReclaimWAL(0); err != nil {
-		t.Fatalf("ReclaimWAL: %v", err)
-	}
-
-	if got := h.eng.idem.LiveCount(); got != 0 {
-		t.Fatalf("hot idem LiveCount before crash = %d, want 0", got)
-	}
-	spillBefore := h.eng.AuxSpillStats()
-	if spillBefore.IdemSegments < waves {
-		t.Fatalf("IdemSegments before crash = %d, want >= %d", spillBefore.IdemSegments, waves)
-	}
-
-	hardCrash(t, h.eng, h.pclk, h.walFS, h.coldFS, sim.PowerLossDropAll)
-	h.open()
-	defer func() { _ = h.eng.Close() }()
-
-	spillAfter := h.eng.AuxSpillStats()
-	t.Logf("sparse tombstone startup: %d deleted tombstones + %d live cold runs across %d spill segments -> DiskReads=%d, hotIdem=%d",
-		totalDeleted, totalLive, spillAfter.IdemSegments, spillAfter.DiskReads, h.eng.idem.LiveCount())
-
-	if got := h.eng.idem.LiveCount(); got != 0 {
-		t.Fatalf("hot idem LiveCount after recovery = %d, want 0", got)
-	}
-	if spillAfter.IdemSegments != spillBefore.IdemSegments {
-		t.Fatalf("IdemSegments after recovery = %d, want %d (no new spill segments)", spillAfter.IdemSegments, spillBefore.IdemSegments)
-	}
-	if got := h.eng.ResourceStats().LiveRuns; got != totalLive {
-		t.Fatalf("LiveRuns after recovery = %d, want %d", got, totalLive)
-	}
-
-	// Every one of the 2,000 live cold runs must enforce exact idempotency.
-	for i, id := range liveIDs {
-		if i%2 == 0 {
-			res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, fmt.Sprintf("live-cold-%d", i)))
-			if err != nil || res.Status != statestore.TTLKeyExists || res.Value != id {
-				t.Fatalf("live explicit key %d after recovery = (%+v, %v), want live run %s", i, res, err, id)
-			}
-		} else {
-			got, err := lookupIdemDigest(h.eng, implicitIdemKey(h.acct, h.fn, id))
-			if err != nil || !got.present || got.runID != id || got.isTombstone {
-				t.Fatalf("live implicit key %d after recovery = (%+v, %v), want live run %s", i, got, err, id)
-			}
-		}
-	}
-
-	// Sampled deleted runs must remain tombstoned and block reuse.
-	for i, del := range sampledDeleted {
-		res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, del.key))
-		if err != nil || res.Status != statestore.TTLKeyTombstone || res.Value != del.id {
-			t.Fatalf("deleted sample %d (%s) after recovery = (%+v, %v), want tombstone", i, del.key, res, err)
-		}
-		if i < 5 {
-			_, err = h.eng.CreateRecord(h.ctx, testCreateReqFor(h.newID(), h.acct, h.fn, del.key))
-			if !errors.Is(err, statestore.ErrTombstoned) {
-				t.Fatalf("Create with deleted key %s = %v, want ErrTombstoned", del.key, err)
-			}
-		}
-	}
-}
-
-// TestColdRecoveryWithoutSpillWatermark verifies that when SpillAux has
-// never run (watermark == 0 and auxSpill has no segments), cold runs recover
-// cleanly with zero auxSpill disk reads and preserve all idempotency keys.
-func TestColdRecoveryWithoutSpillWatermark(t *testing.T) {
-	const runs = 200
-	h := newCrashEnv(t, 7311)
-	h.opts = []Option{
-		WithAuxSpillAge(time.Hour),
-	}
-	h.open()
-
-	ids := make([]ulid.ULID, runs)
-	for i := range ids {
-		ids[i] = h.newID()
-		key := ""
-		if i%2 == 0 {
-			key = fmt.Sprintf("nospill-%d", i)
-		}
-		h.create(ids[i], key, []byte(`"v"`))
-	}
-	h.makeColdOnly(ids...)
-
-	if got := h.eng.auxSpill.IdemWatermarkExpMS(); got != 0 {
-		t.Fatalf("IdemWatermarkExpMS before crash = %d, want 0", got)
-	}
-	if got := h.eng.AuxSpillStats().IdemSegments; got != 0 {
-		t.Fatalf("IdemSegments before crash = %d, want 0", got)
-	}
-
-	h.crashAndReopen()
-	defer func() { _ = h.eng.Close() }()
-
-	if got := h.eng.auxSpill.IdemWatermarkExpMS(); got != 0 {
-		t.Fatalf("IdemWatermarkExpMS after recovery = %d, want 0", got)
-	}
-	if got := h.eng.AuxSpillStats().DiskReads; got != 0 {
-		t.Fatalf("AuxSpill DiskReads after recovery = %d, want 0", got)
-	}
-	if got := h.eng.ResourceStats().LiveRuns; got != runs {
-		t.Fatalf("LiveRuns = %d, want %d", got, runs)
-	}
-	if got := h.eng.idem.LiveCount(); got != runs {
-		t.Fatalf("hot idem LiveCount = %d, want %d", got, runs)
-	}
-
-	for i, id := range ids {
-		if i%2 == 0 {
-			key := fmt.Sprintf("nospill-%d", i)
-			res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, key))
-			if err != nil || res.Status != statestore.TTLKeyExists || res.Value != id {
-				t.Fatalf("explicit key %s after recovery = (%+v, %v), want live", key, res, err)
-			}
-		} else {
-			got, err := lookupIdemDigest(h.eng, implicitIdemKey(h.acct, h.fn, id))
-			if err != nil || !got.present || got.runID != id || got.isTombstone {
-				t.Fatalf("implicit key %d after recovery = (%+v, %v), want live", i, got, err)
-			}
-		}
-	}
-	_, err := h.eng.CreateRecord(h.ctx, testCreateReqFor(h.newID(), h.acct, h.fn, "nospill-0"))
-	if !errors.Is(err, statestore.ErrAlreadyExists) {
-		t.Fatalf("duplicate Create after recovery = %v, want ErrAlreadyExists", err)
-	}
-}
-
-// hookSpillRenameFS intercepts Rename/Remove/Open on aux-idem segments to
-// simulate crashes immediately before or immediately after the atomic .tmp ->
-// .seg rename during SpillAux.
-type hookSpillRenameFS struct {
-	sys.FileStore
-	failBeforeRename atomic.Bool
-	failAfterRename  atomic.Bool
-	renamedSeg       atomic.Value // stores string
-}
-
-func (fs *hookSpillRenameFS) Rename(oldName, newName string) error {
-	if strings.HasPrefix(newName, auxSpillIdemPrefix) && fs.failBeforeRename.CompareAndSwap(true, false) {
-		return sim.ErrInjectedIO
-	}
-	if err := fs.FileStore.Rename(oldName, newName); err != nil {
-		return err
-	}
-	if strings.HasPrefix(newName, auxSpillIdemPrefix) && fs.failAfterRename.Load() {
-		fs.renamedSeg.Store(newName)
-	}
-	return nil
-}
-
-func (fs *hookSpillRenameFS) Remove(name string) error {
-	// Keep the synced .tmp orphan on disk when simulating a crash right before
-	// rename so reopen exercises orphan .tmp cleanup too.
-	if strings.HasPrefix(name, auxSpillIdemPrefix) && strings.HasSuffix(name, auxSpillTmpSuffix) && fs.renamedSeg.Load() == "keep-tmp" {
-		return nil
-	}
-	return fs.FileStore.Remove(name)
-}
-
-func (fs *hookSpillRenameFS) Open(name string) (sys.File, error) {
-	if v := fs.renamedSeg.Load(); v != nil {
-		if target, ok := v.(string); ok && target == name && fs.failAfterRename.CompareAndSwap(true, false) {
-			return nil, sim.ErrInjectedIO
-		}
-	}
-	return fs.FileStore.Open(name)
-}
-
-// TestColdRecoveryMidSpillAuxCrash verifies both sides of the atomic
-// .tmp -> .seg rename crash boundary in SpillAux: crashing right before rename
-// leaves watermark == 0 and restores all cold keys into hot RAM, while crashing
-// right after rename+SyncDir recovers watermark > 0, skips cold keys with zero
-// spill page reads, and serves every key from auxSpill.
-func TestColdRecoveryMidSpillAuxCrash(t *testing.T) {
-	const runs = 60
-
-	for _, crashAfterRename := range []bool{false, true} {
-		name := "before_rename"
-		if crashAfterRename {
-			name = "after_rename"
-		}
-		t.Run(name, func(t *testing.T) {
-			h := newCrashEnv(t, 7312)
-			spillSimFS := sim.NewSimFS(sim.NewRand(7313))
-			spillSimFS.SetRequireAlignedIO(4096)
-			hookFS := &hookSpillRenameFS{FileStore: spillSimFS}
-
-			h.opts = []Option{
-				WithAuxSpillStore(hookFS),
-				WithAuxSpillAge(time.Hour),
-			}
-			h.open()
-
-			ids := make([]ulid.ULID, runs)
-			for i := range ids {
-				ids[i] = h.newID()
-				key := ""
-				if i%2 == 0 {
-					key = fmt.Sprintf("midspill-%d", i)
-				}
-				h.create(ids[i], key, []byte(`"m"`))
-			}
-			h.makeColdOnly(ids...)
-			h.clock.Advance(2 * time.Hour)
-
-			if crashAfterRename {
-				hookFS.failAfterRename.Store(true)
-			} else {
-				hookFS.renamedSeg.Store("keep-tmp")
-				hookFS.failBeforeRename.Store(true)
-			}
-
-			if _, _, err := h.eng.SpillAux(); err == nil {
-				t.Fatalf("expected SpillAux to fail at injected %s crash point", name)
-			}
-			hookFS.renamedSeg.Store("")
-
-			hardCrash(t, h.eng, h.pclk, h.walFS, h.coldFS, sim.PowerLossDropAll)
-			spillSimFS.Crash(sim.PowerLossDropAll)
-
-			// Reopen directly on spillSimFS (clean disk after power loss).
-			h.opts = []Option{
-				WithAuxSpillStore(spillSimFS),
-				WithAuxSpillAge(time.Hour),
-			}
-			h.open()
-			defer func() { _ = h.eng.Close() }()
-
-			if crashAfterRename {
-				if got := h.eng.AuxSpillStats().IdemSegments; got != 1 {
-					t.Fatalf("after_rename: IdemSegments = %d, want 1", got)
-				}
-				if got := h.eng.idem.LiveCount(); got != 0 {
-					t.Fatalf("after_rename: hot idem LiveCount = %d, want 0", got)
-				}
-			} else {
-				if got := h.eng.auxSpill.IdemWatermarkExpMS(); got != 0 {
-					t.Fatalf("before_rename: IdemWatermarkExpMS = %d, want 0", got)
-				}
-				if got := h.eng.AuxSpillStats().IdemSegments; got != 0 {
-					t.Fatalf("before_rename: IdemSegments = %d, want 0", got)
-				}
-				if got := h.eng.idem.LiveCount(); got != runs {
-					t.Fatalf("before_rename: hot idem LiveCount = %d, want %d", got, runs)
-				}
-			}
-
-			for i, id := range ids {
-				if i%2 == 0 {
-					key := fmt.Sprintf("midspill-%d", i)
-					res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, key))
-					if err != nil || res.Status != statestore.TTLKeyExists || res.Value != id {
-						t.Fatalf("%s: explicit key %s after recovery = (%+v, %v), want live", name, key, res, err)
-					}
-				} else {
-					got, err := lookupIdemDigest(h.eng, implicitIdemKey(h.acct, h.fn, id))
-					if err != nil || !got.present || got.runID != id || got.isTombstone {
-						t.Fatalf("%s: implicit key %d after recovery = (%+v, %v), want live", name, i, got, err)
-					}
-				}
-			}
-		})
-	}
-}
-
-// steppableClock wraps a sys.Clock so wall-clock time (Now/NowMS) can be
-// stepped backward to simulate NTP adjustments while keeping timers monotonic.
-type steppableClock struct {
-	sys.Clock
-	offsetMS atomic.Int64
-}
-
-func (c *steppableClock) Now() time.Time {
-	return time.UnixMilli(c.NowMS()).UTC()
-}
-
-func (c *steppableClock) NowMS() int64 {
-	return c.Clock.NowMS() + c.offsetMS.Load()
-}
-
-// TestColdRecoveryBackwardClockStepPreservesAllIdems creates run A, steps
-// the wall clock backward by 30s, creates run B in the same idempotency stripe,
-// flushes both to cold, advances past auxSpillAge, runs SpillAux, and crashes.
-// Keeping idemStripe FIFO sorted by ascending expiresAtMS ensures SpillAux's
-// early stop never skips B behind A, so both A and B retain their idempotency
-// keys after recovery.
-func TestColdRecoveryBackwardClockStepPreservesAllIdems(t *testing.T) {
-	h := newCrashEnv(t, 7314)
-	var wallOffsetMS atomic.Int64
-	openWithStepClock := func() {
-		h.t.Helper()
-		h.pclk = newProcessClock(h.clock)
-		sclk := &steppableClock{Clock: h.pclk}
-		sclk.offsetMS.Store(wallOffsetMS.Load())
-		opts := []Option{
-			WithClock(sclk),
-			WithArenaBytes(64 << 20),
-			WithMaxRuns(16 << 10),
-			WithAuxSpillAge(10 * time.Second),
-			WithKeyTTL(24 * time.Hour),
-			WithClaimTTL(24 * time.Hour),
-			WithWALStore(h.walFS, wal.WithSegmentBytes(256<<10)),
-			WithColdStore(h.coldStore, cold.WithSyncIO(true)),
-		}
-		eng, err := New(opts...)
+		h.eng.coldMaxFlushedLSN.Store(0)
+		coldFlushed, _, err := h.eng.recoverFromCold()
+		h.eng.lifecycleMu.UnlockAll()
 		if err != nil {
-			t.Fatalf("New: %v", err)
+			t.Fatalf("recoverFromCold (all reclaimed): %v", err)
 		}
-		h.eng = eng
-	}
-	openWithStepClock()
-	sclk := h.eng.clock.(*steppableClock)
-
-	// Pick keys A and B that land in the exact same idemStripe so B follows A
-	// in the same FIFO list after the backward wall-clock jump.
-	keyA := "ntp-key-A"
-	stripeA := auxStripeIndex(explicitIdemKey(h.acct, keyA))
-	keyB := ""
-	for n := 0; keyB == ""; n++ {
-		cand := fmt.Sprintf("ntp-key-B-%d", n)
-		if auxStripeIndex(explicitIdemKey(h.acct, cand)) == stripeA {
-			keyB = cand
+		if len(coldFlushed) != 0 {
+			t.Fatalf("len(coldFlushedLSN) with fully reclaimed WAL = %d, want 0", len(coldFlushed))
 		}
-	}
-
-	// Anchor run C created earlier so SpillAux always has at least one aged
-	// entry and advances the spill watermark even if a broken FIFO skipped B.
-	idC := h.newID()
-	h.create(idC, "ntp-key-C", []byte(`"c"`))
-
-	h.clock.Advance(30 * time.Second)
-	idA := h.newID()
-	h.create(idA, keyA, []byte(`"a"`))
-
-	// Step wall clock backward by 30s and create B in the same stripe as A.
-	wallOffsetMS.Add(-30_000)
-	sclk.offsetMS.Store(wallOffsetMS.Load())
-	idB := h.newID()
-	h.create(idB, keyB, []byte(`"b"`))
-
-	h.makeColdOnly(idC, idA, idB)
-
-	// Advance 35s so B (aged 35s) is <= watermarkExpMS (cutoff - 5s margin = +20s)
-	// while A (aged 5s) is still > spillCutoffExpMS (+25s). Without FIFO expiry
-	// ordering, A would block SpillAux from spilling B even as C advances the
-	// watermark past B.
-	h.clock.Advance(35 * time.Second)
-	if _, _, err := h.eng.SpillAux(); err != nil {
-		t.Fatalf("SpillAux(partial): %v", err)
-	}
-
-	hardCrash(t, h.eng, h.pclk, h.walFS, h.coldFS, sim.PowerLossDropAll)
-	openWithStepClock()
-
-	for _, tc := range []struct {
-		name string
-		id   ulid.ULID
-		key  string
-	}{
-		{"A", idA, keyA},
-		{"B", idB, keyB},
-		{"C", idC, "ntp-key-C"},
-	} {
-		res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, tc.key))
-		if err != nil || res.Status != statestore.TTLKeyExists || res.Value != tc.id {
-			t.Fatalf("after partial spill crash: key %s (%s) = (%+v, %v), want live run %s", tc.name, tc.key, res, err, tc.id)
+		if got := h.eng.coldMaxFlushedLSN.Load(); got != wantMaxFlushed {
+			t.Fatalf("coldMaxFlushedLSN = %d, want %d", got, wantMaxFlushed)
 		}
-	}
 
-	// Also advance past auxSpillAge for A as well, spill, crash, and reopen.
-	h.clock.Advance(30 * time.Second)
-	if _, _, err := h.eng.SpillAux(); err != nil {
-		t.Fatalf("SpillAux(all): %v", err)
-	}
-	hardCrash(t, h.eng, h.pclk, h.walFS, h.coldFS, sim.PowerLossDropAll)
-	openWithStepClock()
-	defer func() { _ = h.eng.Close() }()
-
-	if got := h.eng.idem.LiveCount(); got != 0 {
-		t.Fatalf("after full spill crash: hot idem LiveCount = %d, want 0", got)
-	}
-	for _, tc := range []struct {
-		name string
-		id   ulid.ULID
-		key  string
-	}{
-		{"A", idA, keyA},
-		{"B", idB, keyB},
-		{"C", idC, "ntp-key-C"},
-	} {
-		res, err := h.eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, tc.key))
-		if err != nil || res.Status != statestore.TTLKeyExists || res.Value != tc.id {
-			t.Fatalf("after full spill crash: key %s (%s) = (%+v, %v), want live run %s", tc.name, tc.key, res, err, tc.id)
+		// Now append a new hot run strictly above all cold runs so WAL retains
+		// records with walMinLSN > wantMaxFlushed: coldFlushedLSN must still be empty.
+		hotID := h.newID()
+		h.create(hotID, "", []byte(`"hot"`))
+		if got := h.eng.wal.ShardMinRetainedLSN(h.eng.shardID); got <= wantMaxFlushed {
+			t.Fatalf("ShardMinRetainedLSN = %d, want > %d", got, wantMaxFlushed)
 		}
-	}
+
+		h.eng.lifecycleMu.LockAll()
+		if err := h.eng.resetInMemoryStateAllLocked(); err != nil {
+			h.eng.lifecycleMu.UnlockAll()
+			t.Fatalf("resetInMemoryStateAllLocked 2: %v", err)
+		}
+		h.eng.coldMaxFlushedLSN.Store(0)
+		coldFlushed, _, err = h.eng.recoverFromCold()
+		h.eng.lifecycleMu.UnlockAll()
+		if err != nil {
+			t.Fatalf("recoverFromCold (retained WAL strictly newer): %v", err)
+		}
+		if len(coldFlushed) != 0 {
+			t.Fatalf("len(coldFlushedLSN) when all cold flushedLSN < walMinLSN = %d, want 0", len(coldFlushed))
+		}
+		if got := h.eng.coldMaxFlushedLSN.Load(); got != wantMaxFlushed {
+			t.Fatalf("coldMaxFlushedLSN (2) = %d, want %d", got, wantMaxFlushed)
+		}
+
+		// Full crash+reopen restores every cold run and the hot run.
+		h.crashAndReopen()
+		defer func() { _ = h.eng.Close() }()
+		if got := h.eng.coldMaxFlushedLSN.Load(); got != wantMaxFlushed {
+			t.Fatalf("reopened coldMaxFlushedLSN = %d, want %d", got, wantMaxFlushed)
+		}
+		for i, id := range append(ids, hotID) {
+			if ex, err := h.eng.RecordExists(h.ctx, id); err != nil || !ex {
+				t.Fatalf("run %d exists=(%v, %v), want (true, nil)", i, ex, err)
+			}
+		}
+	})
+
+	t.Run("overlapping_wal_retained_and_deduplicates_replay", func(t *testing.T) {
+		h := newCrashEnv(t, 7311)
+		h.opts = []Option{
+			WithArenaBytes(8 << 20),
+			WithMaxRuns(512),
+			WithWALStore(h.walFS, wal.WithPerShardLSN(true), wal.WithSegmentBytes(16<<10)),
+		}
+		h.open()
+
+		// Old cold run whose WAL segment will be reclaimed.
+		oldID := h.newID()
+		h.create(oldID, "", []byte(`"old"`))
+		if err := h.eng.FlushRun(oldID); err != nil {
+			t.Fatalf("FlushRun oldID: %v", err)
+		}
+		if err := h.eng.wal.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+		if _, err := h.eng.ReclaimWAL(0); err != nil {
+			t.Fatalf("ReclaimWAL: %v", err)
+		}
+
+		// Overlapping cold run whose WAL records stay in the active segment:
+		// non-idempotent +50 before flush, then +25 after flush.
+		overlapID := h.newID()
+		h.create(overlapID, "", []byte(`"overlap"`))
+		if err := h.eng.IncrementMetaSize(h.ctx, overlapID, 50); err != nil {
+			t.Fatalf("IncrementMetaSize(+50): %v", err)
+		}
+		if err := h.eng.FlushRun(overlapID); err != nil {
+			t.Fatalf("FlushRun overlapID: %v", err)
+		}
+		if err := h.eng.IncrementMetaSize(h.ctx, overlapID, 25); err != nil {
+			t.Fatalf("IncrementMetaSize(+25): %v", err)
+		}
+		beforeMeta, _, err := engLoadMeta(h.ctx, h.eng, overlapID)
+		if err != nil {
+			t.Fatalf("engLoadMeta before crash: %v", err)
+		}
+
+		// Verify recoverFromCold retains ONLY overlapID (not oldID).
+		h.eng.lifecycleMu.LockAll()
+		if err := h.eng.resetInMemoryStateAllLocked(); err != nil {
+			h.eng.lifecycleMu.UnlockAll()
+			t.Fatalf("resetInMemoryStateAllLocked: %v", err)
+		}
+		coldFlushed, _, err := h.eng.recoverFromCold()
+		h.eng.lifecycleMu.UnlockAll()
+		if err != nil {
+			t.Fatalf("recoverFromCold: %v", err)
+		}
+		if len(coldFlushed) != 1 {
+			t.Fatalf("len(coldFlushedLSN) = %d, want 1 (only overlapID)", len(coldFlushed))
+		}
+		if _, ok := coldFlushed[overlapID]; !ok {
+			t.Fatalf("expected overlapID in coldFlushedLSN")
+		}
+		if _, ok := coldFlushed[oldID]; ok {
+			t.Fatalf("expected oldID (below walMinLSN) to be filtered out of coldFlushedLSN")
+		}
+
+		// Full crash+reopen must deduplicate the +50 already in cold and apply
+		// the +25 post-flush WAL record exactly once.
+		h.crashAndReopen()
+		defer func() { _ = h.eng.Close() }()
+		afterMeta, _, err := engLoadMeta(h.ctx, h.eng, overlapID)
+		if err != nil {
+			t.Fatalf("engLoadMeta after crash: %v", err)
+		}
+		if afterMeta.MetaSize != beforeMeta.MetaSize {
+			t.Fatalf("overlapID MetaSize after replay = %d, want %d", afterMeta.MetaSize, beforeMeta.MetaSize)
+		}
+	})
+
+	t.Run("catchup_dedup_above_walDur_preserved_across_reset_and_restart", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_760_720_000, 0))
+		primWALFS := sim.NewSimFS(sim.NewRand(7312))
+		primColdFS := sim.NewSimFS(sim.NewRand(7313))
+
+		prim, err := New(
+			WithClock(clk),
+			WithShardID(1),
+			WithArenaBytes(4<<20),
+			WithMaxRuns(256),
+			WithWALStore(primWALFS, wal.WithPerShardLSN(true)),
+			WithColdStore(primColdFS, cold.WithSyncIO(true)),
+			WithKeyTTL(24*time.Hour),
+		)
+		if err != nil {
+			t.Fatalf("new primary: %v", err)
+		}
+		defer func() { _ = prim.Close() }()
+
+		h := newCrashEnv(t, 7314)
+		// Run 1 flushed BEFORE snapLSN (must be filtered out of catchupColdFlushedLSN).
+		idBefore := h.newID()
+		if _, err := prim.CreateRecord(h.ctx, testCreateReqFor(idBefore, h.acct, h.fn, "", []byte(`"before"`))); err != nil {
+			t.Fatalf("Create idBefore: %v", err)
+		}
+		if err := prim.FlushRun(idBefore); err != nil {
+			t.Fatalf("FlushRun idBefore: %v", err)
+		}
+		// Run 2 created before snapLSN, incremented (+70) AFTER snapLSN, then
+		// flushed to cold so its cold flushedLSN > snapLSN.
+		idAhead := h.newID()
+		if _, err := prim.CreateRecord(h.ctx, testCreateReqFor(idAhead, h.acct, h.fn, "", []byte(`"ahead"`))); err != nil {
+			t.Fatalf("Create idAhead: %v", err)
+		}
+		_, snapLSN, _, snapHash := prim.WALState()
+		if err := prim.IncrementMetaSize(h.ctx, idAhead, 70); err != nil {
+			t.Fatalf("IncrementMetaSize(+70): %v", err)
+		}
+		if err := prim.FlushRun(idAhead); err != nil {
+			t.Fatalf("FlushRun idAhead: %v", err)
+		}
+		primMeta, _, err := engLoadMeta(h.ctx, prim, idAhead)
+		if err != nil {
+			t.Fatalf("prim engLoadMeta: %v", err)
+		}
+
+		snap, err := prim.PinCatchupSnapshotUpTo(snapLSN)
+		if err != nil {
+			t.Fatalf("PinCatchupSnapshotUpTo: %v", err)
+		}
+		defer snap.Unpin()
+
+		// Prepare a follower whose pre-reset local WAL is HIGHER than snapLSN
+		// and reclaimed, exercising that ResetFromColdSnapshot filters against
+		// snapLSN rather than the stale pre-reset walDur.
+		follWALFS := sim.NewSimFS(sim.NewRand(7315))
+		follColdFS := sim.NewSimFS(sim.NewRand(7316))
+		openFollower := func() *Engine {
+			f, err := New(
+				WithClock(clk),
+				WithShardID(1),
+				WithArenaBytes(4<<20),
+				WithMaxRuns(256),
+				WithWALStore(follWALFS, wal.WithPerShardLSN(true)),
+				WithColdStore(follColdFS, cold.WithSyncIO(true)),
+				WithKeyTTL(24*time.Hour),
+			)
+			if err != nil {
+				t.Fatalf("open follower: %v", err)
+			}
+			return f
+		}
+		foll := openFollower()
+		for i := 0; i < 10; i++ {
+			divID := h.newID()
+			if _, err := foll.CreateRecord(h.ctx, testCreateReqFor(divID, h.acct, h.fn, "", []byte(`"div"`))); err != nil {
+				t.Fatalf("divergent create %d: %v", i, err)
+			}
+			if err := foll.FlushRun(divID); err != nil {
+				t.Fatalf("divergent flush %d: %v", i, err)
+			}
+		}
+		if err := foll.wal.SealActiveSegment(); err != nil {
+			t.Fatalf("foll SealActiveSegment: %v", err)
+		}
+		if _, err := foll.ReclaimWAL(0); err != nil {
+			t.Fatalf("foll ReclaimWAL: %v", err)
+		}
+		if foll.shardDurableLSN() <= snapLSN {
+			t.Fatalf("expected follower pre-reset durable LSN (%d) > snapLSN (%d)", foll.shardDurableLSN(), snapLSN)
+		}
+
+		if err := foll.WipeColdAndAuxForInstall(); err != nil {
+			t.Fatalf("WipeColdAndAuxForInstall: %v", err)
+		}
+		buf := make([]byte, 64<<10)
+		for _, b := range snap.ColdBlocks {
+			var off int64
+			for off < b.Size {
+				want := min(int64(len(buf)), b.Size-off)
+				n, rErr := prim.ReadColdBlockChunk(b.Filename, off, buf[:want])
+				if rErr != nil && !errors.Is(rErr, io.EOF) {
+					t.Fatalf("ReadColdBlockChunk: %v", rErr)
+				}
+				if n == 0 {
+					break
+				}
+				if err := foll.WriteColdBlockChunk(b.Filename, off, buf[:n]); err != nil {
+					t.Fatalf("WriteColdBlockChunk: %v", err)
+				}
+				off += int64(n)
+			}
+			if err := foll.FinalizeColdBlock(b.Filename); err != nil {
+				t.Fatalf("FinalizeColdBlock: %v", err)
+			}
+		}
+
+		if err := foll.ResetFromColdSnapshot(0, snapLSN, snapHash); err != nil {
+			t.Fatalf("ResetFromColdSnapshot: %v", err)
+		}
+		if len(foll.catchupColdFlushedLSN) != 1 {
+			t.Fatalf("after ResetFromColdSnapshot: len(catchupColdFlushedLSN) = %d, want 1", len(foll.catchupColdFlushedLSN))
+		}
+		if _, ok := foll.catchupColdFlushedLSN[idAhead]; !ok {
+			t.Fatalf("after ResetFromColdSnapshot: expected idAhead in catchupColdFlushedLSN")
+		}
+
+		// Restart follower BEFORE applying post-snapshot WAL records; startup
+		// recoverFromCold must STILL keep idAhead (> walDur == snapLSN) and drop
+		// idBefore (<= walDur).
+		if err := foll.Close(); err != nil {
+			t.Fatalf("close follower: %v", err)
+		}
+		foll = openFollower()
+		defer func() { _ = foll.Close() }()
+		if len(foll.catchupColdFlushedLSN) != 1 {
+			t.Fatalf("after follower restart: len(catchupColdFlushedLSN) = %d, want 1", len(foll.catchupColdFlushedLSN))
+		}
+		if _, ok := foll.catchupColdFlushedLSN[idAhead]; !ok {
+			t.Fatalf("after follower restart: expected idAhead in catchupColdFlushedLSN")
+		}
+
+		var postRecs []wal.Record
+		if err := prim.wal.ReplayShard(1, snapLSN+1, func(r wal.Record) error {
+			cp := r
+			cp.Payload = append([]byte(nil), r.Payload...)
+			postRecs = append(postRecs, cp)
+			return nil
+		}); err != nil {
+			t.Fatalf("ReplayShard: %v", err)
+		}
+		if err := foll.ApplyReplicated(postRecs); err != nil {
+			t.Fatalf("ApplyReplicated: %v", err)
+		}
+		follMeta, _, err := engLoadMeta(h.ctx, foll, idAhead)
+		if err != nil {
+			t.Fatalf("foll engLoadMeta: %v", err)
+		}
+		if follMeta.MetaSize != primMeta.MetaSize {
+			t.Fatalf("follower MetaSize = %d, want %d (must not double-apply +70)", follMeta.MetaSize, primMeta.MetaSize)
+		}
+	})
+
+	t.Run("bounded_rebuild_refuses_rollback_past_filtered_cold", func(t *testing.T) {
+		h := newCrashEnv(t, 7317)
+		h.opts = []Option{
+			WithArenaBytes(4 << 20),
+			WithMaxRuns(256),
+			WithWALStore(h.walFS, wal.WithPerShardLSN(true)),
+		}
+		h.open()
+		defer func() { _ = h.eng.Close() }()
+
+		id1 := h.newID()
+		h.create(id1, "", []byte(`"a"`))
+		_, lsn1, _, _ := h.eng.WALState()
+		id2 := h.newID()
+		h.create(id2, "", []byte(`"b"`))
+		if err := h.eng.FlushRun(id1); err != nil {
+			t.Fatalf("FlushRun id1: %v", err)
+		}
+		if err := h.eng.FlushRun(id2); err != nil {
+			t.Fatalf("FlushRun id2: %v", err)
+		}
+		if err := h.eng.wal.SealActiveSegment(); err != nil {
+			t.Fatalf("SealActiveSegment: %v", err)
+		}
+		if _, err := h.eng.ReclaimWAL(0); err != nil {
+			t.Fatalf("ReclaimWAL: %v", err)
+		}
+		// Simulate coldMaxFlushedLSN being 0 before RebuildFromWAL while WAL
+		// has no retained records (so coldFlushedLSN is empty): RebuildFromWAL
+		// must still refuse rollback past id2's flushed LSN using the restored
+		// coldMaxFlushedLSN.
+		h.eng.coldMaxFlushedLSN.Store(0)
+		if err := h.eng.RebuildFromWAL(lsn1); !errors.Is(err, ErrNeedCatchup) {
+			t.Fatalf("RebuildFromWAL(%d) after full WAL reclaim = %v, want ErrNeedCatchup", lsn1, err)
+		}
+		if !h.eng.NeedsCatchup() {
+			t.Fatal("expected NeedsCatchup() == true after post-wipe rollback refusal")
+		}
+	})
 }
+

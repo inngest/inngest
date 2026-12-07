@@ -32,6 +32,11 @@ var (
 	_ statestore.Store = (*Client)(nil)
 
 	clientOwnerFallbackSeq atomic.Uint64
+
+	// ErrNoIdemShards is returned when an operation requires a global
+	// idempotency key (explicit GlobalKey on CreateRecord/Migrate or LookupKey)
+	// against a cluster table with zero ShardKindIdem shards configured.
+	ErrNoIdemShards = errors.New("cluster: global idempotency key requires at least one IdemShard")
 )
 
 // ClientConfig configures a State Store cluster Client.
@@ -306,6 +311,7 @@ func (c *Client) callNode(
 		// Retry once on the bulk lane when a control-lane response exceeds
 		// MaxSmallFrameBytes (for example oversized metadata or an existing
 		// run returned on a Create collision).
+		recordClientRetry(ctx, msgID, "bulk_fallback")
 		return c.transport.CallBulk(ctx, addr, msgID, payload)
 	}
 	return respID, respBytes, err
@@ -313,6 +319,9 @@ func (c *Client) callNode(
 
 func isFatalTransportError(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, tcp.ErrOverloaded) {
 		return false
 	}
 	if errors.Is(err, tcp.ErrAuthFailed) || errors.Is(err, tcp.ErrClosed) || errors.Is(err, tcp.ErrFrameTooLarge) {
@@ -422,6 +431,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 		if err != nil {
 			lastErr = err
 			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "transport")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 					return nil, sleepErr
 				}
@@ -436,6 +446,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			if err != nil {
 				lastErr = err
 				if attempt < c.maxRetries {
+					recordClientRetry(ctx, msgID, "transport")
 					if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 						return nil, sleepErr
 					}
@@ -461,6 +472,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			lastErr = &NotPrimaryError{ShardID: shard.ShardID, TableVersion: tbl.Version, Reason: "no primary assigned"}
 			_, _ = c.RefreshTable(ctx)
 			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "not_primary")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 					return nil, sleepErr
 				}
@@ -514,7 +526,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 		releaseBinBuf(bp)
 		if rpcErr != nil {
 			if ctx.Err() != nil {
-				if !idempotent && !isPreSendDialError(rpcErr) {
+				if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
 					causeErr := rpcErr
 					if !errors.Is(causeErr, ctx.Err()) {
 						causeErr = fmt.Errorf("%w: %w", ctx.Err(), rpcErr)
@@ -528,12 +540,12 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			}
 			// Non-idempotent mutations (e.g. Create, IncrementMetadataSize,
 			// ClaimFinalization, Inbox writes, QueueEnqueue, etc.) may only
-			// retry on pre-send dial failures where no request bytes were
-			// transmitted; never retry on ambiguous post-send transport errors
-			// (including tcp.ErrClosed, tcp.ErrFrameTooLarge on response, or
-			// RemoteError) where the server may have already committed the
-			// mutation.
-			if !idempotent && !isPreSendDialError(rpcErr) {
+			// retry on errors guaranteed to occur before handler execution
+			// (pre-send dial failures or server-side overload rejection); never
+			// retry on ambiguous post-send transport errors (including
+			// tcp.ErrClosed, tcp.ErrFrameTooLarge on response, or RemoteError)
+			// where the server may have already committed the mutation.
+			if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
 				if !errors.Is(rpcErr, engine.ErrMutationOutcomeUnknown) {
 					return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, rpcErr)
 				}
@@ -546,8 +558,11 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 				rpcErr = attemptCause
 			}
 			lastErr = rpcErr
-			_, _ = c.RefreshTable(ctx)
+			if !errors.Is(rpcErr, tcp.ErrOverloaded) {
+				_, _ = c.RefreshTable(ctx)
+			}
 			if attempt < c.maxRetries {
+				recordClientRetry(ctx, msgID, "transport")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 					return nil, sleepErr
 				}
@@ -580,6 +595,17 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 		_, _ = c.RefreshTable(ctx)
 
 		if attempt < c.maxRetries {
+			reason := "transport"
+			switch {
+			case errors.Is(wireErr, ErrWrongShard):
+				reason = "wrong_shard"
+			case errors.Is(wireErr, ErrNotPrimary),
+				errors.Is(wireErr, engine.ErrFenced),
+				errors.Is(wireErr, engine.ErrEngineClosed),
+				errors.Is(wireErr, ErrReplicaClosed):
+				reason = "not_primary"
+			}
+			recordClientRetry(ctx, msgID, reason)
 			// Immediately follow a fresh routing hint to a different node without
 			// sleeping so planned leadership transfers complete with sub-ms retry.
 			if immediate && hintAddr != "" && hintAddr != lastAddr {
@@ -625,15 +651,66 @@ func (c *Client) Close() error {
 // When ReplaceIfExists is false and req.Keys.GlobalKey is non-nil on a cluster
 // with IdemShards[], CreateRecord runs the 2-step global TTL key claim with
 // phantom-key recovery before routing to the owning record shard. When
-// ReplaceIfExists is true, global key claiming is skipped and the full record
-// snapshot is installed over the bulk lane.
+// ReplaceIfExists is true, CreateRecord claims the global key for req.ID,
+// returns ErrTombstoned when the key belongs to a deleted run, and installs
+// the full record snapshot over the bulk lane.
 func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordReq) (statestore.RecordSections, error) {
 	if req.ID == (ulid.ULID{}) {
 		req.ID = req.Meta.ID
 	}
 	req.Meta.ID = req.ID
 
+	tbl, err := c.ensureTable(ctx)
+	if err != nil {
+		return statestore.RecordSections{}, err
+	}
+
+	hasGlobalKey := req.Keys.GlobalKey != nil && req.Keys.GlobalKey.Key != ""
+	if hasGlobalKey && len(tbl.IdemShardIDs) == 0 {
+		return statestore.RecordSections{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
+	}
+
 	if req.ReplaceIfExists {
+		if hasGlobalKey {
+			ns := req.Keys.GlobalKey.Namespace
+			gk := req.Keys.GlobalKey.Key
+			var claimResp IdemClaimResp
+			_, err := c.routeAndCall(
+				ctx,
+				c.routeIdemFunc(ns, gk),
+				MsgIdemClaim,
+				func(_ []byte, hdr ClientHeader) ([]byte, error) {
+					return EncodeIdemClaimReq(IdemClaimReq{
+						Header:    hdr,
+						AccountID: ns,
+						IdemKey:   gk,
+						RunID:     req.ID,
+					}), nil
+				},
+				false,
+				func(b []byte) (error, error) {
+					var decErr error
+					claimResp, decErr = DecodeIdemClaimResp(b)
+					if decErr != nil {
+						return nil, decErr
+					}
+					return DecodeWireError(claimResp.Err), nil
+				},
+			)
+			if err != nil {
+				return statestore.RecordSections{}, err
+			}
+			if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
+				return statestore.RecordSections{}, claimErr
+			}
+			// a Migrate onto a tombstoned key brings a deleted run back.  a key
+			// that another live run owns stays with that run, and deleting the
+			// migrated run does not tombstone it.
+			if claimResp.Status == IdemClaimTombstone {
+				return statestore.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
+			}
+		}
+
 		var outErr error
 		_, err := c.routeAndCall(
 			ctx,
@@ -657,13 +734,8 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		return statestore.RecordSections{}, outErr
 	}
 
-	tbl, err := c.ensureTable(ctx)
-	if err != nil {
-		return statestore.RecordSections{}, err
-	}
-
 	forceBulk := false
-	if req.Keys.GlobalKey != nil && req.Keys.GlobalKey.Key != "" && len(tbl.IdemShardIDs) > 0 {
+	if hasGlobalKey {
 		ns := req.Keys.GlobalKey.Namespace
 		gk := req.Keys.GlobalKey.Key
 		var claimResp IdemClaimResp
@@ -963,70 +1035,28 @@ func (c *Client) DeleteRecord(ctx context.Context, req statestore.DeleteRecordRe
 	return outErr
 }
 
-// LookupKey queries the authoritative IdemShard (when configured) for ref or
-// falls back to the RunShard specified in fallback to return any active TTL
-// key entry or tombstone.
-func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, fallback *statestore.LocalKeyFallback) (statestore.TTLKeyResult, error) {
+// LookupKey queries the authoritative IdemShard (when configured) for ref to
+// return any active TTL key entry or tombstone.
+func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, _ *statestore.LocalKeyFallback) (statestore.TTLKeyResult, error) {
+	if ref.Key == "" {
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+	}
 	tbl, err := c.ensureTable(ctx)
 	if err != nil {
 		return statestore.TTLKeyResult{}, err
 	}
-
-	if ref.Key != "" && len(tbl.IdemShardIDs) > 0 {
-		var resp IdemClaimResp
-		_, err := c.routeAndCall(
-			ctx,
-			c.routeIdemFunc(ref.Namespace, ref.Key),
-			MsgIdemLookup,
-			func(_ []byte, hdr ClientHeader) ([]byte, error) {
-				return EncodeIdemLookupReq(IdemLookupReq{
-					Header:    hdr,
-					Namespace: ref.Namespace,
-					Key:       ref.Key,
-				}), nil
-			},
-			false,
-			func(b []byte) (error, error) {
-				var decErr error
-				resp, decErr = DecodeIdemClaimResp(b)
-				if decErr != nil {
-					return nil, decErr
-				}
-				return DecodeWireError(resp.Err), nil
-			},
-		)
-		if err != nil {
-			return statestore.TTLKeyResult{}, err
-		}
-		if wErr := DecodeWireError(resp.Err); wErr != nil {
-			return statestore.TTLKeyResult{}, wErr
-		}
-		switch resp.Status {
-		case IdemClaimExists:
-			return statestore.TTLKeyResult{Status: statestore.TTLKeyExists, Value: resp.RunID}, nil
-		case IdemClaimTombstone:
-			return statestore.TTLKeyResult{Status: statestore.TTLKeyTombstone, Value: resp.RunID}, nil
-		case IdemClaimNotFound:
-			if fallback == nil || fallback.RouteID == (ulid.ULID{}) {
-				return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
-			}
-		}
-	}
-
-	if fallback == nil || fallback.RouteID == (ulid.ULID{}) {
-		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+	if len(tbl.IdemShardIDs) == 0 {
+		return statestore.TTLKeyResult{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
 	}
 
 	var resp IdemClaimResp
 	_, err = c.routeAndCall(
 		ctx,
-		c.routeRunFunc(fallback.RouteID),
+		c.routeIdemFunc(ref.Namespace, ref.Key),
 		MsgIdemLookup,
 		func(_ []byte, hdr ClientHeader) ([]byte, error) {
 			return EncodeIdemLookupReq(IdemLookupReq{
 				Header:    hdr,
-				RouteID:   fallback.RouteID,
-				LocalKey:  fallback.Key,
 				Namespace: ref.Namespace,
 				Key:       ref.Key,
 			}), nil
@@ -1047,10 +1077,14 @@ func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, fal
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
 		return statestore.TTLKeyResult{}, wErr
 	}
-	return statestore.TTLKeyResult{
-		Status: statestore.TTLKeyStatus(resp.Status),
-		Value:  resp.RunID,
-	}, nil
+	switch resp.Status {
+	case IdemClaimExists:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyExists, Value: resp.RunID}, nil
+	case IdemClaimTombstone:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyTombstone, Value: resp.RunID}, nil
+	default:
+		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+	}
 }
 
 // --- SubRecord operations ---
@@ -1211,80 +1245,17 @@ func (c *Client) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 
 // --- Fencing Lease operations ---
 
-// AcquireLease acquires a first-writer-wins fencing lease for key on the shard
-// owning routeID. The lease survives record Delete until released or expired.
-func (c *Client) AcquireLease(ctx context.Context, routeID ulid.ULID, key statestore.Key128) (statestore.Lease, error) {
-	var resp FinalizationClaimResp
-	_, err := c.routeAndCallWithPolicy(
-		ctx,
-		c.routeRunFunc(routeID),
-		MsgFinalizationClaim,
-		func(_ []byte, hdr ClientHeader) ([]byte, error) {
-			return EncodeFinalizationClaimReq(FinalizationClaimReq{
-				Header:  hdr,
-				SubOp:   FinalizationClaimAcquire,
-				RouteID: routeID,
-				Key:     key,
-			})
-		},
-		false,
-		false,
-		func(b []byte) (error, error) {
-			var decErr error
-			resp, decErr = DecodeFinalizationClaimResp(b)
-			if decErr != nil {
-				return nil, decErr
-			}
-			return DecodeWireError(resp.Err), nil
-		},
-	)
-	if err != nil {
-		return statestore.Lease{}, err
-	}
-	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return statestore.Lease{}, wErr
-	}
-	return statestore.Lease{
-		Token:       resp.HandleID,
-		Acquired:    resp.Claimed,
-		ExpiresAtMS: resp.ExpiresAtMS,
-	}, nil
+// AcquireLease is a documented no-op retained for executor compatibility.
+// Finalization is at-least-once and durable per-run claim leases
+// (claimStore/auxSpill) were removed from the Run engine to eliminate off-heap
+// memory bloat and WAL checkpoint complexity.
+func (c *Client) AcquireLease(_ context.Context, _ ulid.ULID, _ statestore.Key128) (statestore.Lease, error) {
+	return statestore.Lease{Acquired: true}, nil
 }
 
-// ReleaseLease durably releases the fencing lease identified by (routeID, key)
-// if its active fencing token matches token.
-func (c *Client) ReleaseLease(ctx context.Context, routeID ulid.ULID, key statestore.Key128, token uint64) error {
-	if token == 0 {
-		return nil
-	}
-	var resp FinalizationClaimResp
-	_, err := c.routeAndCall(
-		ctx,
-		c.routeRunFunc(routeID),
-		MsgFinalizationClaim,
-		func(_ []byte, hdr ClientHeader) ([]byte, error) {
-			return EncodeFinalizationClaimReq(FinalizationClaimReq{
-				Header:   hdr,
-				SubOp:    FinalizationClaimRelease,
-				RouteID:  routeID,
-				Key:      key,
-				HandleID: token,
-			})
-		},
-		false,
-		func(b []byte) (error, error) {
-			var decErr error
-			resp, decErr = DecodeFinalizationClaimResp(b)
-			if decErr != nil {
-				return nil, decErr
-			}
-			return DecodeWireError(resp.Err), nil
-		},
-	)
-	if err != nil {
-		return err
-	}
-	return DecodeWireError(resp.Err)
+// ReleaseLease is a documented no-op paired with AcquireLease.
+func (c *Client) ReleaseLease(_ context.Context, _ ulid.ULID, _ statestore.Key128, _ uint64) error {
+	return nil
 }
 
 // --- Live Admin RPCs ---
@@ -1336,7 +1307,7 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 				if isFatalTransportError(rpcErr) {
 					return nil, rpcErr
 				}
-				if !idempotent && !isPreSendDialError(rpcErr) {
+				if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
 					return nil, rpcErr
 				}
 				lastErr = rpcErr

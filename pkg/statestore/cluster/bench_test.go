@@ -112,7 +112,6 @@ func newBench2NodeTCPCluster(b *testing.B) *benchTCPCluster {
 				engine.WithArenaBytes(32 << 20),
 				engine.WithMaxOverflowBytes(64 << 20),
 				engine.WithMaxRuns(16384),
-				engine.WithAuxMaxEntries(16384),
 			},
 
 			KeyTTL:   24 * time.Hour,

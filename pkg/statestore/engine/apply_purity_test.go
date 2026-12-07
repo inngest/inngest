@@ -13,9 +13,6 @@ import (
 var applyPurityAllow = map[string]string{
 	"clock * e.clock.MonoNow()":                                "monotonic time feeds latency metrics only",
 	"clock Engine.recordDurationUS d < 0":                      "clamps a latency metric",
-	"clock Engine.seedClaimNextToken e.clock.Now()":            "seeds the token of the next client claim, and the claim record carries that token",
-	"clock Engine.seedClaimNextToken ns > 0":                   "seeds the token of the next client claim, and the claim record carries that token",
-	"clock claimStore.advanceNextToken minToken <= cur":        "raises the token of the next client claim, and the claim record carries that token",
 	"generation bumpGeneration ent.Generation++":               "only called by replicated WAL mutations (never local flushes) and cold storage tracks its own coldBlockVer",
 	"generation indexSprig.markTombstoneLocked e.Generation++": "standalone RunIndex.Delete helper, unreachable from Engine apply/replay (deleteInternal uses markTombstoneWithGenLocked)",
 }
@@ -37,8 +34,6 @@ func TestApplyPurity(t *testing.T) {
 			"Engine.RebuildFromWALAll",
 			"Engine.recoverFromDisk",
 			"Engine.replayFromWAL",
-			"Engine.replayClaimWithSpill",
-			"Engine.applyCommittedClaimReleases",
 			"Engine.ResetFromColdSnapshot",
 		},
 		ReplayType: "replayCtx",

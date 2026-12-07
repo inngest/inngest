@@ -13,32 +13,23 @@ import (
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/cold"
 	"github.com/inngest/inngest/pkg/statestore/sim"
-	"github.com/inngest/inngest/pkg/statestore/sys"
 	"github.com/inngest/inngest/pkg/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
 
-type replayDiffIdem struct {
-	present     bool
-	runID       ulid.ULID
-	isTombstone bool
-}
-
 type replayDiffRun struct {
-	exists   bool
-	body     string
-	auxVer   int64
-	steps    map[string]string
-	implicit replayDiffIdem
+	exists bool
+	body   string
+	auxVer int64
+	steps  map[string]string
 }
 
 type replayDiffSnapshot struct {
-	runs  map[ulid.ULID]replayDiffRun
-	idems map[string]replayDiffIdem
+	runs map[ulid.ULID]replayDiffRun
 }
 
 // replayDiffHarness drives one seeded crash-differential run against a WAL
-// engine with an optional cold tier and an optional aux spill store.
+// engine with an optional cold tier.
 type replayDiffHarness struct {
 	t        *testing.T
 	ctx      context.Context
@@ -46,8 +37,6 @@ type replayDiffHarness struct {
 	rng      *sim.Rand
 	walFS    *sim.SimFS
 	coldFS   *sim.SimFS
-	spillFS  *sim.SimFS
-	spill    sys.FileStore
 	withCold bool
 	acct     uuid.UUID
 	env      uuid.UUID
@@ -69,19 +58,11 @@ func (h *replayDiffHarness) open() error {
 		WithArenaBytes(16 << 20),
 		WithMaxRuns(512),
 		WithKeyTTL(24 * time.Hour),
-		WithClaimTTL(24 * time.Hour),
 		WithWALStore(h.walFS, wal.WithSegmentBytes(4<<10)),
 		WithWALDelay(0),
 	}
 	if h.withCold {
 		opts = append(opts, WithColdStore(h.coldFS, cold.WithSyncIO(true)))
-	}
-	if h.spillFS != nil {
-		spill := h.spill
-		if spill == nil {
-			spill = h.spillFS
-		}
-		opts = append(opts, WithAuxSpillStore(spill), WithAuxSpillAge(time.Millisecond))
 	}
 	eng, err := New(opts...)
 	if err != nil {
@@ -98,9 +79,6 @@ func (h *replayDiffHarness) crash() {
 		coldFS = h.coldFS
 	}
 	hardCrash(h.t, h.eng, h.pclk, h.walFS, coldFS, sim.PowerLossDropAll)
-	if h.spillFS != nil {
-		h.spillFS.Crash(sim.PowerLossDropAll)
-	}
 }
 
 func (h *replayDiffHarness) newRunID() ulid.ULID {
@@ -186,17 +164,12 @@ func (h *replayDiffHarness) step() error {
 				return err
 			}
 		}
-	case roll < 81:
+	case roll < 88:
 		if h.withCold {
 			h.history = append(h.history, fmt.Sprintf("op=%d FlushTombstones", op))
 			if err := h.eng.FlushTombstones(); err != nil {
 				return err
 			}
-		}
-	case roll < 88:
-		h.history = append(h.history, fmt.Sprintf("op=%d SpillAux", op))
-		if _, _, err := h.eng.SpillAux(); err != nil {
-			return err
 		}
 	case roll < 95:
 		h.history = append(h.history, fmt.Sprintf("op=%d ReclaimWAL", op))
@@ -219,8 +192,7 @@ func (h *replayDiffHarness) step() error {
 
 func (h *replayDiffHarness) snapshot(eng *Engine) (replayDiffSnapshot, error) {
 	snap := replayDiffSnapshot{
-		runs:  make(map[ulid.ULID]replayDiffRun, len(h.allIDs)),
-		idems: make(map[string]replayDiffIdem, len(h.keys)),
+		runs: make(map[ulid.ULID]replayDiffRun, len(h.allIDs)),
 	}
 	for _, id := range h.allIDs {
 		ex, err := eng.RecordExists(h.ctx, id)
@@ -244,28 +216,7 @@ func (h *replayDiffHarness) snapshot(eng *Engine) (replayDiffSnapshot, error) {
 				rs.steps[sk] = string(sv)
 			}
 		}
-		imp, err := lookupIdemDigest(eng, implicitIdemKey(h.acct, h.fn, id))
-		if err != nil {
-			return snap, err
-		}
-		rs.implicit = imp
 		snap.runs[id] = rs
-	}
-	for _, k := range h.keys {
-		if k == "" {
-			continue
-		}
-		res, err := eng.LookupLocalKey(h.ctx, testKey128Explicit(h.acct, k))
-		if err != nil {
-			return snap, err
-		}
-		if res.Status != statestore.TTLKeyNotFound {
-			snap.idems[k] = replayDiffIdem{
-				present:     true,
-				runID:       res.Value,
-				isTombstone: res.Status == statestore.TTLKeyTombstone,
-			}
-		}
 	}
 	return snap, nil
 }
@@ -274,60 +225,12 @@ func (h *replayDiffHarness) diff(want, got replayDiffSnapshot) string {
 	var out []string
 	for _, id := range h.allIDs {
 		w, g := want.runs[id], got.runs[id]
-		if w.exists != g.exists || w.body != g.body || w.auxVer != g.auxVer || w.implicit != g.implicit || !stepMapsEqual(w.steps, g.steps) {
+		if w.exists != g.exists || w.body != g.body || w.auxVer != g.auxVer || !stepMapsEqual(w.steps, g.steps) {
 			out = append(out, fmt.Sprintf("%s live=%+v recovered=%+v", h.runName(id), w, g))
-		}
-	}
-	for _, k := range h.keys {
-		if k == "" {
-			continue
-		}
-		if want.idems[k] != got.idems[k] {
-			out = append(out, fmt.Sprintf("key %q live=%s recovered=%s", k, h.idemString(want.idems[k]), h.idemString(got.idems[k])))
 		}
 	}
 	sort.Strings(out)
 	return strings.Join(out, "; ")
-}
-
-func (h *replayDiffHarness) idemString(s replayDiffIdem) string {
-	if !s.present {
-		return "none"
-	}
-	if s.isTombstone {
-		return "tomb:" + h.runName(s.runID)
-	}
-	return "live:" + h.runName(s.runID)
-}
-
-// lookupIdemDigest reads one key from the hot table and then the spill tier,
-// the same order Create uses.
-func lookupIdemDigest(eng *Engine, ik idemKey) (replayDiffIdem, error) {
-	nowMS := eng.nowMS()
-	st := eng.idem.stripeForKey(ik)
-	st.mu.Lock()
-	ent := st.getActiveLocked(ik, nowMS)
-	var out replayDiffIdem
-	if ent != nil {
-		out = replayDiffIdem{
-			present:     true,
-			runID:       ent.runID,
-			isTombstone: ent.isTombstone,
-		}
-	}
-	st.mu.Unlock()
-	if ent != nil || eng.auxSpill == nil || !eng.auxSpill.MayContainIdem(ik, nowMS) {
-		return out, nil
-	}
-	spilled, found, err := eng.auxSpill.LookupIdem(ik, nowMS)
-	if err != nil || !found {
-		return out, err
-	}
-	return replayDiffIdem{
-		present:     true,
-		runID:       spilled.RunID,
-		isTombstone: spilled.IsTombstone,
-	}, nil
 }
 
 func stepMapsEqual(a, b map[string]string) bool {
@@ -342,7 +245,7 @@ func stepMapsEqual(a, b map[string]string) bool {
 	return true
 }
 
-func newReplayDiffHarness(t *testing.T, seed uint64, withCold, withSpill bool) *replayDiffHarness {
+func newReplayDiffHarness(t *testing.T, seed uint64, withCold bool) *replayDiffHarness {
 	h := &replayDiffHarness{
 		t:        t,
 		ctx:      context.Background(),
@@ -358,9 +261,6 @@ func newReplayDiffHarness(t *testing.T, seed uint64, withCold, withSpill bool) *
 		},
 	}
 	h.walFS, h.coldFS = newTieredSimFS(h.rng)
-	if withSpill {
-		h.spillFS = sim.NewSimFS(h.rng.Derive("spill"))
-	}
 	h.acct = h.rng.NewUUID()
 	h.env = h.rng.NewUUID()
 	h.fn = h.rng.NewUUID()
@@ -369,8 +269,8 @@ func newReplayDiffHarness(t *testing.T, seed uint64, withCold, withSpill bool) *
 
 // runReplayDifferentialSeed returns a description of the first divergence
 // between live state and recovered state, or "" when both match.
-func runReplayDifferentialSeed(t *testing.T, seed uint64, withCold, withSpill bool) string {
-	h := newReplayDiffHarness(t, seed, withCold, withSpill)
+func runReplayDifferentialSeed(t *testing.T, seed uint64, withCold bool) string {
+	h := newReplayDiffHarness(t, seed, withCold)
 	for i := 0; i < 5; i++ {
 		h.pool = append(h.pool, h.newRunID())
 	}
@@ -416,21 +316,18 @@ func runReplayDifferentialSeed(t *testing.T, seed uint64, withCold, withSpill bo
 func TestReplayDifferential(t *testing.T) {
 	const seeds = 200
 	modes := []struct {
-		name  string
-		cold  bool
-		spill bool
+		name string
+		cold bool
 	}{
-		{"wal_only", false, false},
-		{"wal_spill", false, true},
-		{"wal_cold", true, false},
-		{"wal_cold_spill", true, true},
+		{"wal_only", false},
+		{"wal_cold", true},
 	}
 	for mi, m := range modes {
 		t.Run(m.name, func(t *testing.T) {
 			diverged := 0
 			first := ""
 			for seed := uint64(1); seed <= seeds; seed++ {
-				msg := runReplayDifferentialSeed(t, 424200+uint64(mi)*1000+seed, m.cold, m.spill)
+				msg := runReplayDifferentialSeed(t, 424200+uint64(mi)*1000+seed, m.cold)
 				if msg == "" {
 					continue
 				}

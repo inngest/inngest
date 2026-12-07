@@ -193,7 +193,6 @@ func TestKVPrereqZeroByteSnapshotFilesCatchup(t *testing.T) {
 			{family: SnapshotFamilyBlock, name: "marker.manifest.000001"}:       {},
 			{family: SnapshotFamilyBlock, name: "marker.format-version.000019"}: {},
 			{family: SnapshotFamilyBlock, name: "000002.log"}:                   {},
-			{family: SnapshotFamilyAux, name: "empty.aux"}:                      {},
 		}
 
 		makeRep := func(nodeID string, seed uint64, files map[prereqZeroFileKey][]byte) (*prereqZeroFileStore, *Replica) {

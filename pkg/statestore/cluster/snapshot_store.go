@@ -12,7 +12,8 @@ const (
 	// and move with MsgCatchupBlockChunkReq.
 	SnapshotFamilyBlock SnapshotFileFamily = iota
 	// SnapshotFamilyAux files are listed in CatchupStartRespMsg.AuxSegments
-	// and move with MsgCatchupAuxChunkReq.
+	// and move with MsgCatchupAuxChunkReq (used by multi-family stores such as
+	// QueueShard's coldqueue blocks + PebbleColdIndex files).
 	SnapshotFamilyAux
 )
 

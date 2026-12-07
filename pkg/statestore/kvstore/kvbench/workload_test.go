@@ -295,3 +295,78 @@ func TestWorkloadEndToEndPebbleAndWAL(t *testing.T) {
 		t.Fatalf("expected non-zero WAL bytes")
 	}
 }
+
+func TestLatencyRecorderPercentilesNearestRank(t *testing.T) {
+	cases := []struct {
+		name     string
+		n        int
+		wantP50  time.Duration
+		wantP99  time.Duration
+		wantP999 time.Duration
+	}{
+		{
+			name:     "n=1",
+			n:        1,
+			wantP50:  1,
+			wantP99:  1,
+			wantP999: 1,
+		},
+		{
+			name:     "n=2_does_not_drop_outlier",
+			n:        2,
+			wantP50:  1,
+			wantP99:  2,
+			wantP999: 2,
+		},
+		{
+			name:     "n=100_p999_is_max",
+			n:        100,
+			wantP50:  50,
+			wantP99:  99,
+			wantP999: 100,
+		},
+		{
+			name:     "n=500_p999_is_max",
+			n:        500,
+			wantP50:  250,
+			wantP99:  495,
+			wantP999: 500,
+		},
+		{
+			name:     "n=1000_exact_nearest_rank",
+			n:        1000,
+			wantP50:  500,
+			wantP99:  990,
+			wantP999: 999,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := NewLatencyRecorder(tc.n)
+			// Record in reverse order to verify Summary sorts a copy without mutating order.
+			for i := tc.n; i >= 1; i-- {
+				rec.Record(time.Duration(i))
+			}
+			sum := rec.Summary()
+			if sum.Count != tc.n {
+				t.Fatalf("Count = %d, want %d", sum.Count, tc.n)
+			}
+			if sum.Min != 1 || sum.Max != time.Duration(tc.n) {
+				t.Fatalf("Min/Max = (%v, %v), want (1, %v)", sum.Min, sum.Max, time.Duration(tc.n))
+			}
+			if sum.P50 != tc.wantP50 {
+				t.Fatalf("P50 = %v, want %v", sum.P50, tc.wantP50)
+			}
+			if sum.P99 != tc.wantP99 {
+				t.Fatalf("P99 = %v, want %v", sum.P99, tc.wantP99)
+			}
+			if sum.P999 != tc.wantP999 {
+				t.Fatalf("P999 = %v, want %v", sum.P999, tc.wantP999)
+			}
+			if rec.samples[0] != int64(tc.n) {
+				t.Fatalf("Summary mutated recorded sample order: samples[0]=%d, want %d", rec.samples[0], tc.n)
+			}
+		})
+	}
+}

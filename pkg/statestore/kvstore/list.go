@@ -200,63 +200,107 @@ func (t *Table) PeekBounded(ctx context.Context, k Key, limit int, maxSeq uint64
 // can resume from items[len(items)-1].Seq + 1.  if the very first matching
 // item exceeds maxBytes it returns (nil, false, ErrTooLarge).
 func (t *Table) PeekRangeBounded(ctx context.Context, k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
+	items, _, truncated, err := t.PeekRangeBoundedWithVersion(ctx, k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
+	return items, truncated, err
+}
+
+// PeekRangeBoundedWithVersion behaves like PeekRangeBounded and also returns
+// the list metadata version observed for the snapshot (0 when the list is
+// missing, expired, or the requested sequence range is empty).  Meta.Version
+// increases monotonically across mutations, clears, expiries, and recreations,
+// so paginated callers can compare versions across pages to guarantee a
+// consistent point-in-time snapshot.
+func (t *Table) PeekRangeBoundedWithVersion(ctx context.Context, k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, uint64, bool, error) {
+	items, meta, truncated, err := t.PeekRangeBoundedWithMeta(ctx, k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
+	return items, meta.Version, truncated, err
+}
+
+// PeekRangeBoundedWithMeta behaves like PeekRangeBounded and also returns the
+// list Meta (Version, LastSeq, Count, Bytes, ExpiresAtMS) observed from the
+// exact same point-in-time snapshot that produced the page.
+func (t *Table) PeekRangeBoundedWithMeta(ctx context.Context, k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, Meta, bool, error) {
 	if !validKey(&k, KindList) {
-		return nil, false, ErrInvalidKey
+		return nil, Meta{}, false, ErrInvalidKey
 	}
 	if maxSeq == 0 || minSeq > maxSeq {
-		return nil, false, nil
+		return nil, Meta{}, false, nil
 	}
 	st := t.stripeOf(&k)
 	var known uint64
 	for {
 		st.mu.Lock()
-		r, wait, committed := t.readLocked(st, &k, known)
+		r, wait, committed, truncGen := t.readLocked(st, &k, known)
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {
-				return nil, false, err
+				return nil, Meta{}, false, err
 			}
 			known = wait
 			continue
 		}
 		if r == nil {
 			st.mu.Unlock()
-			meta, ok, err := t.eng.GetMeta(k)
-			if err != nil {
-				return nil, false, err
-			}
-			if !ok || expired(meta.ExpiresAtMS, t.clock.NowMS()) {
-				return nil, false, nil
-			}
-			return t.scanEngineList(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
+			return t.scanEngineListWithMeta(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
 		}
 
 		if r.op == OpDelete || expired(r.meta.ExpiresAtMS, t.clock.NowMS()) {
 			st.mu.Unlock()
-			return nil, false, nil
+			return nil, Meta{}, false, nil
 		}
 
 		// copy staged mutations under the stripe lock so the engine scan runs
 		// without holding the lock and never touches a released overlay rec.
 		rLSN := r.lsn
+		meta := r.meta
 		snap := snapshotOverlayLocked(r, limit, minSeq, maxSeq, maxBytes, perItemOverhead)
-		st.mu.Unlock()
 		if snap.cleared {
+			st.mu.Unlock()
 			if snap.tooLarge {
-				return nil, false, ErrTooLarge
+				return nil, Meta{}, false, ErrTooLarge
 			}
-			return snap.items, snap.truncated, nil
+			return snap.items, meta, snap.truncated, nil
 		}
 
-		items, truncated, err := t.mergeOverlayAndEngine(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead, snap)
+		if snapshotter, ok := t.eng.(ListSnapshotter); ok {
+			engSnap, err := snapshotter.NewListSnapshot(k)
+			if err != nil {
+				st.mu.Unlock()
+				return nil, Meta{}, false, err
+			}
+			// Verify under st.mu that Apply did not commit a record of k newer
+			// than r before NewListSnapshot was taken. If it did, close the
+			// unused snapshot (zero I/O) and re-read at the newer cut.
+			if t.engineAhead(st, r, committed, truncGen) {
+				st.mu.Unlock()
+				_ = engSnap.Close()
+				continue
+			}
+			st.mu.Unlock()
+			items, truncated, err := t.mergeOverlayAndScanner(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead, snap, engSnap.ScanListItems)
+			closeErr := engSnap.Close()
+			if err != nil {
+				return nil, Meta{}, false, err
+			}
+			if closeErr != nil {
+				return nil, Meta{}, false, closeErr
+			}
+			return items, meta, truncated, nil
+		}
+
+		st.mu.Unlock()
+		items, truncated, err := t.mergeOverlayAndScanner(k, limit, minSeq, maxSeq, maxBytes, perItemOverhead, snap, t.eng.ScanListItems)
 		st.mu.Lock()
 		cur := st.recs[k]
-		stale := t.committed.Load() != committed && (cur != r || cur.lsn != rLSN)
+		stale := t.truncateGen.Load() != truncGen || (t.committed.Load() != committed && (cur != r || cur.lsn != rLSN))
 		st.mu.Unlock()
 		if stale {
+			t.peekScanRetries.Add(1)
 			continue
 		}
-		return items, truncated, err
+		if err != nil {
+			return nil, Meta{}, false, err
+		}
+		return items, meta, truncated, nil
 	}
 }
 
@@ -267,12 +311,14 @@ func peekItemCost(idLen, valLen, perItemOverhead int) int {
 	return valLen
 }
 
-func (t *Table) scanEngineList(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, bool, error) {
+func (t *Table) scanEngineListWithMeta(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int) ([]Item, Meta, bool, error) {
+	now := t.clock.NowMS()
 	var out []Item
 	var totalBytes int
 	var tooLarge bool
 	var truncated bool
-	err := t.eng.ScanListItems(k, minSeq, maxSeq, func(seq uint64, id string, val []byte) bool {
+	var outMeta Meta
+	visit := func(seq uint64, id string, val []byte) bool {
 		cost := peekItemCost(len(id), len(val), perItemOverhead)
 		if maxBytes > 0 && totalBytes+cost > maxBytes {
 			if len(out) == 0 {
@@ -289,14 +335,35 @@ func (t *Table) scanEngineList(k Key, limit int, minSeq, maxSeq uint64, maxBytes
 		})
 		totalBytes += cost
 		return limit <= 0 || len(out) < limit
-	})
-	if err != nil {
-		return nil, false, err
+	}
+	if scanner, ok := t.eng.(ListMetaScanner); ok {
+		meta, found, err := scanner.ScanListWithMeta(k, minSeq, maxSeq, func(m Meta) bool {
+			return !expired(m.ExpiresAtMS, now)
+		}, visit)
+		if err != nil {
+			return nil, Meta{}, false, err
+		}
+		if !found || expired(meta.ExpiresAtMS, now) {
+			return nil, Meta{}, false, nil
+		}
+		outMeta = meta
+	} else {
+		meta, found, err := t.eng.GetMeta(k)
+		if err != nil {
+			return nil, Meta{}, false, err
+		}
+		if !found || expired(meta.ExpiresAtMS, now) {
+			return nil, Meta{}, false, nil
+		}
+		outMeta = meta
+		if err := t.eng.ScanListItems(k, minSeq, maxSeq, visit); err != nil {
+			return nil, Meta{}, false, err
+		}
 	}
 	if tooLarge {
-		return nil, false, ErrTooLarge
+		return nil, Meta{}, false, ErrTooLarge
 	}
-	return out, truncated, nil
+	return out, outMeta, truncated, nil
 }
 
 type overlayListItem struct {
@@ -442,7 +509,14 @@ func snapshotOverlayLocked(r *rec, limit int, minSeq, maxSeq uint64, maxBytes, p
 	}
 }
 
-func (t *Table) mergeOverlayAndEngine(k Key, limit int, minSeq, maxSeq uint64, maxBytes, perItemOverhead int, snap overlayListSnap) ([]Item, bool, error) {
+func (t *Table) mergeOverlayAndScanner(
+	k Key,
+	limit int,
+	minSeq, maxSeq uint64,
+	maxBytes, perItemOverhead int,
+	snap overlayListSnap,
+	scanFn func(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error,
+) ([]Item, bool, error) {
 	var out []Item
 	var totalBytes int
 	var tooLarge bool
@@ -472,7 +546,7 @@ func (t *Table) mergeOverlayAndEngine(k Key, limit int, minSeq, maxSeq uint64, m
 	}
 
 	oi := 0
-	err := t.eng.ScanListItems(k, minSeq, maxSeq, func(seq uint64, id string, val []byte) bool {
+	err := scanFn(k, minSeq, maxSeq, func(seq uint64, id string, val []byte) bool {
 		for oi < len(snap.ov) && snap.ov[oi].item.Seq < seq {
 			if limit > 0 && len(out) >= limit {
 				stopped = true
@@ -720,7 +794,7 @@ func (t *Table) Stat(ctx context.Context, k Key) (ListStat, error) {
 	var known uint64
 	for {
 		st.mu.Lock()
-		r, wait, _ := t.readLocked(st, &k, known)
+		r, wait, _, _ := t.readLocked(st, &k, known)
 		if wait != 0 {
 			st.mu.Unlock()
 			if err := t.log.WaitCommitted(ctx, wait); err != nil {

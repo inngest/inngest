@@ -323,6 +323,24 @@ func requireSameState(t testing.TB, got, want kvstore.Engine, keys []kvstore.Key
 					require.Equal(t, wLen, gLen)
 				}
 			}
+			if gotSnap, ok := got.(kvstore.ListMetaScanner); ok {
+				if wantSnap, ok := want.(kvstore.ListMetaScanner); ok {
+					var wantSnapItems, gotSnapItems []kvstore.Item
+					wm, wFound, err := wantSnap.ScanListWithMeta(k, 0, kvstore.NoMaxSeq, nil, func(seq uint64, id string, val []byte) bool {
+						wantSnapItems = append(wantSnapItems, kvstore.Item{ID: id, Seq: seq, Value: bytes.Clone(val)})
+						return true
+					})
+					require.NoError(t, err)
+					gm, gFound, err := gotSnap.ScanListWithMeta(k, 0, kvstore.NoMaxSeq, nil, func(seq uint64, id string, val []byte) bool {
+						gotSnapItems = append(gotSnapItems, kvstore.Item{ID: id, Seq: seq, Value: bytes.Clone(val)})
+						return true
+					})
+					require.NoError(t, err)
+					require.Equal(t, wFound, gFound, "ScanListWithMeta found, key %s/%s", k.Namespace(), k.PartName())
+					require.Equal(t, wm, gm, "ScanListWithMeta meta, key %s/%s", k.Namespace(), k.PartName())
+					require.Equal(t, wantSnapItems, gotSnapItems, "ScanListWithMeta items, key %s/%s", k.Namespace(), k.PartName())
+				}
+			}
 			continue
 		}
 

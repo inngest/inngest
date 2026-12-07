@@ -21,6 +21,20 @@ type RPCTransport interface {
 	CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, err error)
 }
 
+// KeyedTransport is an optional interface implemented by transports (such as
+// tcp.Transport) that support deterministic stream affinity by routing key
+// (e.g. ShardID) so pipelined RPCs for the same shard share a single TCP stream
+// without head-of-line blocking unrelated shards.
+type KeyedTransport interface {
+	CallKeyed(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, err error)
+	CallBulkKeyed(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, err error)
+}
+
+type orderedKeyedTransport interface {
+	CallKeyedOrdered(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte, onEnqueued func()) (respMsgID uint8, respPayload []byte, err error)
+	CallBulkKeyedOrdered(ctx context.Context, addr string, key uint64, msgID uint8, payload []byte, onEnqueued func()) (respMsgID uint8, respPayload []byte, err error)
+}
+
 type pooledBulkRPCTransport interface {
 	CallBulkPooled(ctx context.Context, addr string, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, release func(), err error)
 }

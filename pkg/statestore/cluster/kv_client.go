@@ -4,16 +4,38 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"time"
 
 	"github.com/inngest/inngest/pkg/statestore"
 	"github.com/inngest/inngest/pkg/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/statestore/sys"
 )
+
+func jitteredKVRetryBackoff(clk sys.Clock, backoff time.Duration) time.Duration {
+	if backoff <= 1 {
+		return backoff
+	}
+	// Preserve deterministic backoff under SimClock/custom clocks while adding
+	// equal jitter [backoff/2, backoff) under RealClock so transient
+	// ErrOverlayFull / ErrKVBulkReadLimit bursts desynchronize instead of
+	// creating thundering-herd retry waves.
+	if _, isReal := clk.(*sys.RealClock); !isReal {
+		return backoff
+	}
+	half := backoff / 2
+	if half <= 0 {
+		return backoff
+	}
+	return half + time.Duration(rand.Int64N(int64(half)))
+}
 
 // callKV routes a KV shard RPC via Table.RouteKVKey, refreshing the routing
 // table when no KV shard is mapped and returning ErrShardNotFound when the
 // cluster has no KV shards configured. It also retries transient
-// kvstore.ErrOverlayFull responses with backoff because overlay rejection
-// happens before WAL staging and leaves no side effects.
+// kvstore.ErrOverlayFull and ErrKVBulkReadLimit responses with backoff because
+// both rejections happen before WAL staging or read execution and leave no side
+// effects.
 func (c *Client) callKV(
 	ctx context.Context,
 	k kvstore.Key,
@@ -33,7 +55,7 @@ func (c *Client) callKV(
 		}
 		var (
 			routeMissing bool
-			overlayFull  bool
+			retryReason  string
 		)
 		route := func(tbl *Table) (ShardRow, bool) {
 			sr, ok := tbl.RouteKVKey(k)
@@ -42,7 +64,18 @@ func (c *Client) callKV(
 		}
 		wrappedDecodeErr := func(respBytes []byte) (error, error) {
 			wErr, decErr := decodeErr(respBytes)
-			overlayFull = decErr == nil && errors.Is(wErr, kvstore.ErrOverlayFull)
+			if decErr == nil {
+				switch {
+				case errors.Is(wErr, kvstore.ErrOverlayFull):
+					retryReason = "overlay_full"
+				case errors.Is(wErr, ErrKVBulkReadLimit):
+					retryReason = "kv_bulk_read_limit"
+				default:
+					retryReason = ""
+				}
+			} else {
+				retryReason = ""
+			}
 			return wErr, decErr
 		}
 		_, err := c.routeAndCallWithPolicy(ctx, route, msgID, buildPayload, forceBulk, idempotent, wrappedDecodeErr)
@@ -52,10 +85,11 @@ func (c *Client) callKV(
 			}
 			return err
 		}
-		if !overlayFull || attempt == c.maxRetries {
+		if retryReason == "" || attempt == c.maxRetries {
 			return nil
 		}
-		if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
+		recordClientRetry(ctx, msgID, retryReason)
+		if sleepErr := sleepClock(ctx, c.clock, jitteredKVRetryBackoff(c.clock, backoff)); sleepErr != nil {
 			return sleepErr
 		}
 		backoff = min(backoff*2, maxClientRetryBackoff)
@@ -272,6 +306,25 @@ func (c *Client) KVListPeek(ctx context.Context, k kvstore.Key, limit int, maxSe
 // from items[len(items)-1].Seq + 1. It always uses the bulk transport lane
 // because responses can exceed MaxSmallFrameBytes.
 func (c *Client) KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, bool, error) {
+	items, _, truncated, err := c.KVListPeekPageWithVersion(ctx, k, limit, minSeq, maxSeq)
+	return items, truncated, err
+}
+
+// KVListPeekPageWithVersion behaves like KVListPeekPage and also returns the
+// list metadata version observed at the snapshot for this page. Paginating
+// callers can compare versions across pages to detect concurrent mutations,
+// clears, or recreations.
+func (c *Client) KVListPeekPageWithVersion(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, uint64, bool, error) {
+	items, meta, truncated, err := c.KVListPeekPageWithMeta(ctx, k, limit, minSeq, maxSeq)
+	return items, meta.Version, truncated, err
+}
+
+// KVListPeekPageWithMeta behaves like KVListPeekPage and also returns the
+// list metadata (Version and LastSeq) observed from the exact same point-in-time
+// snapshot as the returned page. Paginating callers can pin maxSeq from
+// meta.LastSeq on page 1 without a separate KVListStat round-trip and compare
+// meta.Version across pages to preserve linearizability across concurrent clears.
+func (c *Client) KVListPeekPageWithMeta(ctx context.Context, k kvstore.Key, limit int, minSeq, maxSeq uint64) ([]kvstore.Item, kvstore.Meta, bool, error) {
 	var resp KVListPeekResp
 	err := c.callKV(
 		ctx,
@@ -298,12 +351,12 @@ func (c *Client) KVListPeekPage(ctx context.Context, k kvstore.Key, limit int, m
 		},
 	)
 	if err != nil {
-		return nil, false, err
+		return nil, kvstore.Meta{}, false, err
 	}
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return nil, false, wErr
+		return nil, kvstore.Meta{}, false, wErr
 	}
-	return resp.Items, resp.Truncated, nil
+	return resp.Items, kvstore.Meta{Version: resp.Version, LastSeq: resp.LastSeq}, resp.Truncated, nil
 }
 
 // KVListRemove removes the named item IDs from a list on the owning KV shard.

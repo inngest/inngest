@@ -35,6 +35,7 @@ const (
 	batchFlagLZ4             uint8  = 1 << 0
 	batchFlagPerShardLSN     uint8  = 1 << 1
 	batchFlagHasCommits      uint8  = 1 << 2
+	batchFlagPrefixHashV2    uint8  = 1 << 3
 	trailerFlagPerShardLSN   uint16 = 1 << 0
 	trailerFlagHasShardReset uint16 = 1 << 1
 	trailerFlagHasCommits    uint16 = 1 << 2
@@ -46,9 +47,18 @@ const (
 	// maxDecodableBatchRawBytes caps single-batch allocation during recovery so
 	// a corrupted RawLen header cannot trigger an OOM panic.
 	maxDecodableBatchRawBytes = 128 << 20
+	// DefaultLZ4MaxBatchBytes is the default upper bound (1 MiB) on raw batch
+	// size eligible for LZ4 compression so single-threaded LZ4 flush time stays
+	// bounded and does not stall sibling shards sharing a WAL.
+	DefaultLZ4MaxBatchBytes int = 1 << 20
+
 	// minLZ4BatchBytes skips LZ4 compression attempts on tiny batch frames
 	// where compression overhead rarely pays off.
 	minLZ4BatchBytes = 512
+	// lz4SampleThresholdBytes enables the fast 16 KiB head-sample pre-check
+	// above 256 KiB so incompressible large payloads bypass full-batch LZ4.
+	lz4SampleThresholdBytes = 256 << 10
+	lz4SampleBytes          = 16 << 10
 	// maxSegmentBytes caps segment size so uint32 shard offsets in the footer
 	// cannot overflow.
 	maxSegmentBytes int64 = math.MaxUint32 - (64 << 20)
@@ -61,6 +71,9 @@ var (
 	trailerMagic = [4]byte{'I', 'E', 'N', 'D'}
 
 	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+	errUnsupportedBatchFormat = errors.New("unsupported batch format")
+	errBatchCRCMismatch       = errors.New("batch crc mismatch")
 )
 
 // ShardSpan records the byte range, LSN bounds, and latest shard state for a
@@ -433,6 +446,10 @@ func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 	if ver != segmentVersion {
 		return segmentHeader{}, fmt.Errorf("unsupported segment version %d", ver)
 	}
+	flags := binary.LittleEndian.Uint16(buf[6:8])
+	if flags & ^segmentFlagPerShardLSN != 0 {
+		return segmentHeader{}, fmt.Errorf("unsupported segment flags 0x%x", flags)
+	}
 	stateBytes := buf[SegmentHeaderSize:]
 	if len(stateBytes)%shardStateSize != 0 {
 		return segmentHeader{}, errors.New("segment shard states length mismatch")
@@ -469,7 +486,7 @@ func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 //
 //	[0..4)   BatchMagic    "IBAT"
 //	[4..5)   Version       uint8 (1)
-//	[5..6)   Flags         uint8 (bit0 = LZ4)
+//	[5..6)   Flags         uint8 (bit0 = LZ4, bit1 = PerShardLSN, bit2 = HasCommits, bit3 = PrefixHashV2)
 //	[6..8)   Reserved      uint16 LE (0)
 //	[8..12)  CompressedLen uint32 LE
 //	[12..16) RawLen        uint32 LE
@@ -490,11 +507,21 @@ type batchHeader struct {
 }
 
 type batchEncoderScratch struct {
-	rawBuf       []byte
-	rawBufPool   *[]byte
-	frameBuf     []byte
-	frameBufPool *[]byte
-	lz4Comp      lz4.Compressor
+	rawBuf           []byte
+	rawBufPool       *[]byte
+	frameBuf         []byte
+	frameBufPool     *[]byte
+	sampleBuf        []byte
+	lz4Comp          lz4.Compressor
+	lz4MaxBatchBytes int
+}
+
+func (s *batchEncoderScratch) ensureSampleBuf(needed int) []byte {
+	if cap(s.sampleBuf) >= needed {
+		return s.sampleBuf[:needed]
+	}
+	s.sampleBuf = make([]byte, needed)
+	return s.sampleBuf
 }
 
 func (s *batchEncoderScratch) ensureRawBuf(needed int) []byte {
@@ -565,10 +592,10 @@ func computeBatchCRC32C(segID uint64, hdrFields []byte, payload []byte) uint32 {
 }
 
 func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
-	return encodeBatchFrameFullWithScratch(segID, recs, nil, useLZ4, false, sc)
+	return encodeBatchFrameFullWithScratch(segID, recs, nil, useLZ4, false, false, sc)
 }
 
-func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []checkpointEntry, useLZ4 bool, perShardMode bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
+func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []checkpointEntry, useLZ4 bool, perShardMode bool, emitPrefixHashV2Flag bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
 	if len(recs) == 0 {
 		return nil, 0, false, errors.New("empty batch")
 	}
@@ -608,7 +635,22 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 	}
 	sc.rawBuf = raw
 
-	tryLZ4 := useLZ4 && len(raw) >= minLZ4BatchBytes
+	maxLZ4 := sc.lz4MaxBatchBytes
+	if maxLZ4 <= 0 {
+		maxLZ4 = DefaultLZ4MaxBatchBytes
+	}
+	tryLZ4 := useLZ4 && len(raw) >= minLZ4BatchBytes && len(raw) <= maxLZ4
+	if tryLZ4 && len(raw) > lz4SampleThresholdBytes {
+		sample := raw[:lz4SampleBytes]
+		sampleBound := lz4.CompressBlockBound(len(sample))
+		sampleDst := sc.ensureSampleBuf(sampleBound)
+		sn, serr := sc.lz4Comp.CompressBlock(sample, sampleDst)
+		// Skip full-batch LZ4 if the 16 KiB head sample fails to shrink below
+		// 90% of its input size (compressed ratio > 0.90).
+		if serr != nil || sn == 0 || sn*10 > len(sample)*9 {
+			tryLZ4 = false
+		}
+	}
 	bound := 0
 	if tryLZ4 {
 		bound = lz4.CompressBlockBound(len(raw))
@@ -622,6 +664,9 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 
 	var payloadLen int
 	var flags uint8
+	if emitPrefixHashV2Flag {
+		flags |= batchFlagPrefixHashV2
+	}
 	if perShardMode || hasReset {
 		flags |= batchFlagPerShardLSN
 	}
@@ -693,13 +738,13 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 		CRC32C:        binary.LittleEndian.Uint32(buf[36:40]),
 	}
 	if h.Version != batchVersion {
-		return batchHeader{}, fmt.Errorf("unsupported batch version %d", h.Version)
+		return batchHeader{}, fmt.Errorf("%w: unsupported batch version %d", errUnsupportedBatchFormat, h.Version)
 	}
-	if h.Flags & ^(batchFlagLZ4|batchFlagPerShardLSN|batchFlagHasCommits) != 0 {
-		return batchHeader{}, fmt.Errorf("unknown batch flags 0x%x", h.Flags)
+	if h.Flags & ^(batchFlagLZ4|batchFlagPerShardLSN|batchFlagHasCommits|batchFlagPrefixHashV2) != 0 {
+		return batchHeader{}, fmt.Errorf("%w: unknown batch flags 0x%x", errUnsupportedBatchFormat, h.Flags)
 	}
 	if h.Reserved != 0 {
-		return batchHeader{}, errors.New("non-zero batch reserved bytes")
+		return batchHeader{}, fmt.Errorf("%w: non-zero batch reserved bytes", errUnsupportedBatchFormat)
 	}
 	if h.RecordCount == 0 || h.RawLen == 0 || h.CompressedLen == 0 {
 		return batchHeader{}, errors.New("empty batch dimensions")
@@ -724,29 +769,51 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 	return h, nil
 }
 
-func decodeBatchPayload(segID uint64, hdrBytes []byte, hdr batchHeader, payload []byte) ([]Record, error) {
-	recs, _, err := decodeBatchPayloadWithCommits(segID, hdrBytes, hdr, payload)
-	return recs, err
+func decodeBatchPayloadWithCommits(segID uint64, hdrBytes []byte, hdr batchHeader, payload []byte) ([]Record, []checkpointEntry, error) {
+	recs, commits, _, err := decodeBatchPayloadWithCommitsInto(segID, hdrBytes, hdr, payload, nil, false, false)
+	return recs, commits, err
 }
 
-func decodeBatchPayloadWithCommits(segID uint64, hdrBytes []byte, hdr batchHeader, payload []byte) ([]Record, []checkpointEntry, error) {
+// decodeBatchPayloadWithCommitsInto verifies the batch CRC32C, optionally
+// decompresses LZ4 into rawScratch (when reuseRawScratch is true), and decodes
+// records. When zeroCopy is true, each Record.Payload is a bounded 3-index
+// subslice of the batch buffer instead of an individually allocated copy.
+func decodeBatchPayloadWithCommitsInto(
+	segID uint64,
+	hdrBytes []byte,
+	hdr batchHeader,
+	payload []byte,
+	rawScratch []byte,
+	reuseRawScratch bool,
+	zeroCopy bool,
+) ([]Record, []checkpointEntry, []byte, error) {
 	if uint32(len(payload)) != hdr.CompressedLen {
-		return nil, nil, errors.New("batch payload length mismatch")
+		return nil, nil, rawScratch, errors.New("batch payload length mismatch")
 	}
 	gotCRC := computeBatchCRC32C(segID, hdrBytes[4:36], payload)
 	if gotCRC != hdr.CRC32C {
-		return nil, nil, errors.New("batch crc mismatch")
+		return nil, nil, rawScratch, errBatchCRCMismatch
 	}
 
 	var raw []byte
 	if hdr.Flags&batchFlagLZ4 != 0 {
-		raw = make([]byte, hdr.RawLen)
+		rawLen := int(hdr.RawLen)
+		if reuseRawScratch {
+			if cap(rawScratch) < rawLen {
+				rawScratch = make([]byte, rawLen)
+			} else {
+				rawScratch = rawScratch[:rawLen]
+			}
+			raw = rawScratch
+		} else {
+			raw = make([]byte, rawLen)
+		}
 		n, err := lz4.UncompressBlock(payload, raw)
 		if err != nil {
-			return nil, nil, fmt.Errorf("lz4 decompress: %w", err)
+			return nil, nil, rawScratch, fmt.Errorf("lz4 decompress: %w", err)
 		}
 		if uint32(n) != hdr.RawLen {
-			return nil, nil, fmt.Errorf("lz4 decompress size %d, want %d", n, hdr.RawLen)
+			return nil, nil, rawScratch, fmt.Errorf("lz4 decompress size %d, want %d", n, hdr.RawLen)
 		}
 	} else {
 		raw = payload
@@ -762,19 +829,19 @@ func decodeBatchPayloadWithCommits(segID uint64, hdrBytes []byte, hdr batchHeade
 		prevByShard = make(map[uint32]uint64)
 	}
 	for i := uint32(0); i < hdr.RecordCount; i++ {
-		rec, nextOff, err := decodeRecordAt(raw, off)
+		rec, nextOff, err := decodeRecordAt(raw, off, zeroCopy)
 		if err != nil {
-			return nil, nil, fmt.Errorf("record %d: %w", i, err)
+			return nil, nil, rawScratch, fmt.Errorf("record %d: %w", i, err)
 		}
 		if perShard {
 			if rec.Type == RecShardReset || rec.Type == RecShardTruncate {
 				prevByShard[rec.ShardID] = rec.LSN
 			} else {
 				if rec.LSN == 0 {
-					return nil, nil, fmt.Errorf("record %d zero LSN", i)
+					return nil, nil, rawScratch, fmt.Errorf("record %d zero LSN", i)
 				}
 				if prev, ok := prevByShard[rec.ShardID]; ok && rec.LSN <= prev {
-					return nil, nil, fmt.Errorf("record %d shard %d non-monotonic LSN %d after %d", i, rec.ShardID, rec.LSN, prev)
+					return nil, nil, rawScratch, fmt.Errorf("record %d shard %d non-monotonic LSN %d after %d", i, rec.ShardID, rec.LSN, prev)
 				}
 				prevByShard[rec.ShardID] = rec.LSN
 			}
@@ -786,7 +853,7 @@ func decodeBatchPayloadWithCommits(segID uint64, hdrBytes []byte, hdr batchHeade
 			}
 		} else {
 			if rec.LSN == 0 || (i > 0 && rec.LSN <= prevLSN) {
-				return nil, nil, fmt.Errorf("record %d non-monotonic LSN %d after %d", i, rec.LSN, prevLSN)
+				return nil, nil, rawScratch, fmt.Errorf("record %d non-monotonic LSN %d after %d", i, rec.LSN, prevLSN)
 			}
 			prevLSN = rec.LSN
 		}
@@ -797,38 +864,38 @@ func decodeBatchPayloadWithCommits(segID uint64, hdrBytes []byte, hdr batchHeade
 	var commits []checkpointEntry
 	if hdr.Flags&batchFlagHasCommits != 0 {
 		if len(raw)-off < 4 {
-			return nil, nil, errors.New("truncated batch commit watermark count")
+			return nil, nil, rawScratch, errors.New("truncated batch commit watermark count")
 		}
 		commitCount := binary.LittleEndian.Uint32(raw[off : off+4])
 		off += 4
 		if commitCount == 0 {
-			return nil, nil, errors.New("empty batch commit watermark section")
+			return nil, nil, rawScratch, errors.New("empty batch commit watermark section")
 		}
 		need := uint64(commitCount) * uint64(checkpointEntrySize)
 		if need != uint64(len(raw)-off) {
-			return nil, nil, fmt.Errorf("batch commit watermark length mismatch: have %d, want %d", len(raw)-off, need)
+			return nil, nil, rawScratch, fmt.Errorf("batch commit watermark length mismatch: have %d, want %d", len(raw)-off, need)
 		}
 		var ok bool
 		commits, ok = decodeCheckpointEntries(raw, off, commitCount)
 		if !ok {
-			return nil, nil, errors.New("unsorted batch commit watermarks")
+			return nil, nil, rawScratch, errors.New("unsorted batch commit watermarks")
 		}
 		for _, c := range commits {
 			if c.LSN == 0 {
-				return nil, nil, errors.New("zero LSN in batch commit watermarks")
+				return nil, nil, rawScratch, errors.New("zero LSN in batch commit watermarks")
 			}
 		}
 	} else if off != len(raw) {
-		return nil, nil, fmt.Errorf("trailing %d bytes after %d records", len(raw)-off, hdr.RecordCount)
+		return nil, nil, rawScratch, fmt.Errorf("trailing %d bytes after %d records", len(raw)-off, hdr.RecordCount)
 	}
 	if perShard {
 		if minLSN != hdr.FirstLSN || maxLSN != hdr.LastLSN {
-			return nil, nil, errors.New("batch header LSN bounds mismatch")
+			return nil, nil, rawScratch, errors.New("batch header LSN bounds mismatch")
 		}
 	} else if recs[0].LSN != hdr.FirstLSN || recs[len(recs)-1].LSN != hdr.LastLSN {
-		return nil, nil, errors.New("batch header LSN bounds mismatch")
+		return nil, nil, rawScratch, errors.New("batch header LSN bounds mismatch")
 	}
-	return recs, commits, nil
+	return recs, commits, rawScratch, nil
 }
 
 // Segment footer layout (variable length, immediately preceding SegmentTrailer):
@@ -860,7 +927,7 @@ func decodeBatchPayloadWithCommits(segID uint64, hdrBytes []byte, hdr batchHeade
 //	[12..16) FooterCRC32C uint32 LE (CRC32C over SegmentID_LE8 || SealNonce_LE8 || footerBytes || trailer[0..12) || trailer[16..24))
 //	[16..20) TrailerMagic "IEND"
 //	[20..22) Version      uint16 LE (1)
-//	[22..24) Flags        uint16 LE (0)
+//	[22..24) Flags        uint16 LE (bit0 = PerShardLSN, bit1 = HasShardReset, bit2 = HasCommits)
 //
 // The (SegmentID, SealNonce) salt ties the footer to its own segment header.
 // Record payloads are user input, so without the unguessable per-segment

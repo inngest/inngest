@@ -132,19 +132,30 @@ func (n *Node) ClaimWorkLimitRejected() uint64 {
 	return n.claimWorkRejected.Load()
 }
 
-func (n *Node) mountQueueShard(sr ShardRow, coldFS, _ sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig) error {
-	useMemColdIdx := n.cfg.QueueUseMemColdIndex || (n.cfg.DataDir == "" && n.cfg.QueuePebbleFS == nil)
-	if !useMemColdIdx {
+func (n *Node) usesPebbleQueue() bool {
+	return !n.cfg.QueueUseMemColdIndex && (n.cfg.DataDir != "" || n.cfg.QueuePebbleFS != nil)
+}
+
+func (n *Node) validatePebbleQueueShardMount(sr ShardRow, targetKVCount, targetQueueCount int) error {
+	if err := ValidateSharedPebbleCacheBudget(
+		n.cfg.KVCacheBytes,
+		n.cfg.KVMinBlockCacheBytes,
+		targetKVCount,
+		int64(n.cfg.KVMemTableBytes),
+		targetQueueCount,
+		int64(n.cfg.QueueColdIndexMemTableBytes),
+	); err != nil {
+		return fmt.Errorf("cluster: mount queue shard %d: %w", sr.ShardID, err)
+	}
+	return nil
+}
+
+func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig, skipBudgetCheck bool) error {
+	useMemColdIdx := !n.usesPebbleQueue()
+	if !useMemColdIdx && !skipBudgetCheck {
 		kvCount, queueCount := n.mountedPebbleCounts()
-		if err := ValidateSharedPebbleCacheBudget(
-			n.cfg.KVCacheBytes,
-			n.cfg.KVMinBlockCacheBytes,
-			kvCount,
-			int64(n.cfg.KVMemTableBytes),
-			queueCount+1,
-			int64(n.cfg.QueueColdIndexMemTableBytes),
-		); err != nil {
-			return fmt.Errorf("cluster: mount queue shard %d: %w", sr.ShardID, err)
+		if err := n.validatePebbleQueueShardMount(sr, kvCount, queueCount+1); err != nil {
+			return err
 		}
 	}
 
@@ -555,13 +566,13 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 
 // --- Queue Client RPC Validation & Dispatch (128..191) ---
 
-func (n *Node) validateQueueShardByGroup(hdr ClientHeader, groupScope [16]byte, isWrite bool) (*mountedShard, *Table, error) {
+func (n *Node) validateQueueShardByGroup(hdr ClientHeader, groupScope [16]byte, isWrite bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		if expected, ok := tbl.RouteQueueGroup(groupScope); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, &WrongShardError{
+			return nil, tbl, 0, &WrongShardError{
 				ShardID:         hdr.ShardID,
 				ExpectedShardID: expected.ShardID,
 				TableVersion:    tableVer,
@@ -580,7 +591,7 @@ func (n *Node) validateQueueShardByGroup(hdr ClientHeader, groupScope [16]byte, 
 				expectedID = expected.ShardID
 			}
 		}
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
@@ -590,26 +601,27 @@ func (n *Node) validateQueueShardByGroup(hdr ClientHeader, groupScope [16]byte, 
 
 	if isWrite {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, err
+			return nil, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return nil, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return nil, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
-func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, isWrite bool) (*mountedShard, *Table, error) {
+func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, isWrite bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	if leaseToken == 0 {
-		return nil, tbl, stqueue.ErrInvalidArg
+		return nil, tbl, 0, stqueue.ErrInvalidArg
 	}
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		if expected, ok := tbl.RouteQueueLease(leaseToken); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, &WrongShardError{
+			return nil, tbl, 0, &WrongShardError{
 				ShardID:         hdr.ShardID,
 				ExpectedShardID: expected.ShardID,
 				TableVersion:    tableVer,
@@ -618,7 +630,7 @@ func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, is
 		}
 	}
 	if tokenShard := stqueue.ShardIDFromLeaseToken(leaseToken); tokenShard != hdr.ShardID {
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: tokenShard,
 			TableVersion:    tableVer,
@@ -636,7 +648,7 @@ func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, is
 				expectedID = expected.ShardID
 			}
 		}
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
@@ -646,24 +658,25 @@ func (n *Node) validateQueueShardByLease(hdr ClientHeader, leaseToken uint64, is
 
 	if isWrite {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, err
+			return nil, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return nil, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return nil, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
-func (n *Node) validateQueueShardDirect(hdr ClientHeader, isWrite bool) (*mountedShard, *Table, error) {
+func (n *Node) validateQueueShardDirect(hdr ClientHeader, isWrite bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		sr, ok := tbl.Shard(hdr.ShardID)
 		if !ok || sr.Kind != ShardKindQueue {
-			return nil, tbl, &WrongShardError{
+			return nil, tbl, 0, &WrongShardError{
 				ShardID:      hdr.ShardID,
 				TableVersion: tableVer,
 				Reason:       "shard is not a queue shard",
@@ -675,7 +688,7 @@ func (n *Node) validateQueueShardDirect(hdr ClientHeader, isWrite bool) (*mounte
 	ms := n.replicas[hdr.ShardID]
 	n.mu.RUnlock()
 	if ms == nil || ms.queue == nil {
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:      hdr.ShardID,
 			TableVersion: tableVer,
 			Reason:       "queue shard not mounted on node",
@@ -684,14 +697,15 @@ func (n *Node) validateQueueShardDirect(hdr ClientHeader, isWrite bool) (*mounte
 
 	if isWrite {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, tbl, err
+			return nil, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return nil, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return nil, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
 func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
@@ -702,7 +716,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		if err != nil {
 			b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -728,7 +742,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		if err != nil {
 			b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -752,7 +766,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
 		if err != nil {
 			b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -776,7 +790,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
 		if err != nil {
 			b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -800,7 +814,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
 		if err != nil {
 			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -820,7 +834,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, tbl, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		ms, tbl, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
 		if err != nil {
 			b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -849,7 +863,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		if err != nil {
 			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -883,7 +897,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		}
 		defer n.claimWorkActive.Add(-1)
 
-		ms, _, err := n.validateQueueShardDirect(req.Header, true)
+		ms, _, _, err := n.validateQueueShardDirect(req.Header, true)
 		if err != nil {
 			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -937,7 +951,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, tbl, err := n.validateQueueShardByLease(req.Header, req.Req.Ack.LeaseToken, true)
+		ms, tbl, _, err := n.validateQueueShardByLease(req.Header, req.Req.Ack.LeaseToken, true)
 		if err != nil {
 			b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -980,9 +994,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			zeroScope [16]byte
 		)
 		if req.Req.Pointer.Scope.L4 != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+			ms, _, _, err = n.validateQueueShardDirect(req.Header, true)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
@@ -1001,7 +1015,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, true)
+		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, true)
 		if err != nil {
 			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1024,9 +1038,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			zeroScope [16]byte
 		)
 		if req.Req.GroupScope != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, true)
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, true)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+			ms, _, _, err = n.validateQueueShardDirect(req.Header, true)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
@@ -1050,9 +1064,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			zeroScope [16]byte
 		)
 		if req.Req.GroupScope != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, true)
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, true)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+			ms, _, _, err = n.validateQueueShardDirect(req.Header, true)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
@@ -1071,7 +1085,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		if err != nil {
 			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1094,7 +1108,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(stqueue.ErrInvalidArg)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, wakeGroupScope(req.Req), true)
+		ms, _, _, err := n.validateQueueShardByGroup(req.Header, wakeGroupScope(req.Req), true)
 		if err != nil {
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1112,7 +1126,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, true)
+		ms, _, _, err := n.validateQueueShardDirect(req.Header, true)
 		if err != nil {
 			b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1140,13 +1154,14 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var (
-			ms        *mountedShard
-			zeroScope [16]byte
+			ms         *mountedShard
+			termBefore uint64
+			zeroScope  [16]byte
 		)
 		if req.Req.GroupScope != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, false)
+			ms, _, termBefore, err = n.validateQueueShardByGroup(req.Header, req.Req.GroupScope, false)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+			ms, _, termBefore, err = n.validateQueueShardDirect(req.Header, false)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueItemsByGroupResp(QueueItemsByGroupResp{Err: EncodeWireError(err)})
@@ -1159,7 +1174,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return opErr
 		})
 		var truncated bool
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			res = stqueue.ItemsByGroupResp{}
 		} else {
 			res.Items = filterItemsByGroupCursor(res.Items, req.HasAfterCursor, req.AfterItemIDHash)
@@ -1180,7 +1195,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueStatsResp(QueueStatsResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
 		if err != nil {
 			b, encErr := EncodeQueueStatsResp(QueueStatsResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1190,7 +1205,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			stats = qTbl.Stats()
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			stats = stqueue.QueueStats{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1206,7 +1221,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.GroupScope, false)
+		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, req.GroupScope, false)
 		if err != nil {
 			b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1219,7 +1234,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			snap, found = qTbl.GroupSketches(req.GroupScope)
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			snap = stqueue.GroupSketchesSnapshot{}
 			found = false
 		}
@@ -1237,7 +1252,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
 		if err != nil {
 			b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1247,7 +1262,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			snap = qTbl.TelemetrySnapshot(req.NowMS, req.Opts)
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			snap = stqueue.TopKSnapshot{}
 		} else {
 			boundTelemetrySnapshot(&snap, queueBulkResponseMaxBytes())
@@ -1265,7 +1280,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
 		if err != nil {
 			b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1275,7 +1290,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			snap = qTbl.ClientDeathStats()
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			snap = stqueue.ClientDeathSnapshot{}
 		} else {
 			boundClientDeathSnapshot(&snap, queueBulkResponseMaxBytes())
@@ -1293,7 +1308,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, false)
+		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, req.Pointer.Scope.L4, false)
 		if err != nil {
 			b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1306,7 +1321,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			ins, found = qTbl.InspectBucket(req.Pointer)
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			ins = stqueue.BucketInspection{}
 			found = false
 		} else if found {
@@ -1326,7 +1341,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
 		if err != nil {
 			b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1337,7 +1352,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			ins, opErr = qTbl.InspectItemByReq(ctx, req.Req)
 			return opErr
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			ins = stqueue.ItemInspection{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1359,11 +1374,11 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		)
 		switch {
 		case req.Req.Level == stqueue.ScopeLevelPointer:
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
 		case req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zeroScope:
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
 		default:
-			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+			ms, _, _, err = n.validateQueueShardDirect(req.Header, true)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
@@ -1387,9 +1402,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			zeroScope [16]byte
 		)
 		if req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+			ms, _, _, err = n.validateQueueShardDirect(req.Header, true)
 		}
 		if err != nil {
 			b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
@@ -1413,9 +1428,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			zeroScope [16]byte
 		)
 		if req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.ScopeID, true)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, true)
+			ms, _, _, err = n.validateQueueShardDirect(req.Header, true)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
@@ -1435,13 +1450,14 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var (
-			ms        *mountedShard
-			zeroScope [16]byte
+			ms         *mountedShard
+			termBefore uint64
+			zeroScope  [16]byte
 		)
 		if req.Level == stqueue.ScopeLevelL4 && req.ScopeID != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.ScopeID, false)
+			ms, _, termBefore, err = n.validateQueueShardByGroup(req.Header, req.ScopeID, false)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+			ms, _, termBefore, err = n.validateQueueShardDirect(req.Header, false)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueIsScopePausedResp(QueueIsScopePausedResp{Err: EncodeWireError(err)})
@@ -1452,7 +1468,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			paused = qTbl.IsScopePaused(req.Level, req.ScopeID)
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			paused = false
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1468,7 +1484,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
 		if err != nil {
 			b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1479,7 +1495,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			item, opErr = qTbl.GetItemByReq(ctx, req.Req)
 			return opErr
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			item = stqueue.StoredItem{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1495,7 +1511,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
 		if err != nil {
 			b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1507,7 +1523,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return opErr
 		})
 		var truncated bool
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			items = nil
 		} else {
 			items, truncated = truncatePeekPointerItems(items, queueBulkResponseMaxBytes())
@@ -1527,13 +1543,14 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var (
-			ms        *mountedShard
-			zeroScope [16]byte
+			ms         *mountedShard
+			termBefore uint64
+			zeroScope  [16]byte
 		)
 		if req.Level == stqueue.ScopeLevelL4 && req.Scope.L4 != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Scope.L4, false)
+			ms, _, termBefore, err = n.validateQueueShardByGroup(req.Header, req.Scope.L4, false)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+			ms, _, termBefore, err = n.validateQueueShardDirect(req.Header, false)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueScopeStatsResp(QueueScopeStatsResp{Err: EncodeWireError(err)})
@@ -1544,7 +1561,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			stats = qTbl.ScopeStats(req.Scope, req.Level)
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			stats = stqueue.ScopeStatsResp{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1561,13 +1578,14 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var (
-			ms        *mountedShard
-			zeroScope [16]byte
+			ms         *mountedShard
+			termBefore uint64
+			zeroScope  [16]byte
 		)
 		if req.Level == stqueue.ScopeLevelL4 && req.Scope.L4 != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.Scope.L4, false)
+			ms, _, termBefore, err = n.validateQueueShardByGroup(req.Header, req.Scope.L4, false)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+			ms, _, termBefore, err = n.validateQueueShardDirect(req.Header, false)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueListPointersResp(QueueListPointersResp{Err: EncodeWireError(err)})
@@ -1579,7 +1597,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return nil
 		})
 		var truncated bool
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			ptrs = nil
 		} else {
 			ptrs = filterListPointersCursor(ptrs, req.HasAfterCursor, req.AfterPointerHash)
@@ -1599,7 +1617,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, false)
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
 		if err != nil {
 			b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1610,7 +1628,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return nil
 		})
 		var truncated bool
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			events = nil
 		} else {
 			events = filterReadyPointersCursor(events, req.HasAfterCursor, req.AfterPointerHash)
@@ -1630,7 +1648,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardDirect(req.Header, true)
+		ms, _, _, err := n.validateQueueShardDirect(req.Header, true)
 		if err != nil {
 			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1648,7 +1666,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.ScopeL4, false)
+		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, req.ScopeL4, false)
 		if err != nil {
 			b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1661,7 +1679,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			gid, found = qTbl.GetSingletonRunID(req.ScopeL4, req.KeyHash)
 			return nil
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			gid = [16]byte{}
 			found = false
 		}
@@ -1679,7 +1697,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		ms, _, err := n.validateQueueShardByGroup(req.Header, req.Req.ScopeL4, true)
+		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.ScopeL4, true)
 		if err != nil {
 			b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
@@ -1712,13 +1730,14 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var (
-			ms        *mountedShard
-			zeroScope [16]byte
+			ms         *mountedShard
+			termBefore uint64
+			zeroScope  [16]byte
 		)
 		if req.ScopeL4 != zeroScope {
-			ms, _, err = n.validateQueueShardByGroup(req.Header, req.ScopeL4, false)
+			ms, _, termBefore, err = n.validateQueueShardByGroup(req.Header, req.ScopeL4, false)
 		} else {
-			ms, _, err = n.validateQueueShardDirect(req.Header, false)
+			ms, _, termBefore, err = n.validateQueueShardDirect(req.Header, false)
 		}
 		if err != nil {
 			b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{Err: EncodeWireError(err)})
@@ -1728,7 +1747,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		// this replica is an open primary, or a stale "no jobs" answer for a run
 		// that still has jobs can reach the finalize job during a promotion.
 		var res stqueue.InspectRunResp
-		err = recheckRead(ms, nil)
+		err = recheckRead(ms, termBefore, nil)
 		if err == nil {
 			err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
 				var inspErr error
@@ -1736,7 +1755,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 				return inspErr
 			})
 		}
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			res = stqueue.InspectRunResp{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)

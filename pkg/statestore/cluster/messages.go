@@ -87,6 +87,14 @@ const (
 	MsgAdminDrainNode         uint8 = 100
 	MsgAdminForceRemoveMember uint8 = 101
 	MsgAdminForceElect        uint8 = 102
+	MsgAdminStatus            uint8 = 103
+	MsgAdminDebugRaft         uint8 = 104
+	MsgAdminDebugReports      uint8 = 105
+	MsgAdminDebugShard        uint8 = 106
+	MsgAdminDebugShards       uint8 = 107
+	MsgAdminDebugReady        uint8 = 108
+	MsgAdminDebugTopK         uint8 = 109
+	MsgAdminDebugTenant       uint8 = 110
 
 	// Extended State Store Client RPCs (128..191) — Queue shard RPCs.
 	MsgQueueEnqueue           uint8 = 128
@@ -262,25 +270,31 @@ type ReplBatchMsg struct {
 	TruncateToTerm     uint64
 	TruncateToHash     uint64
 	Records            []wal.Record
+	// Pipelined marks a non-head batch dispatched while an earlier batch for the
+	// same (shard, peer) is already in flight. Followers treat reorder wait
+	// timeouts on pipelined batches as retryable (NeedCatchup: false) so delayed
+	// or overlay-rejected predecessors never latch f.needsCatchup.
+	Pipelined bool
 }
 
 // ReplAckMsg acknowledges a ReplBatchMsg or reports a term/LSN/hash mismatch
 // (including recent durable anchors for in-band suffix truncation).
 type ReplAckMsg struct {
-	ShardID        uint32
-	Epoch          uint64
-	Term           uint64
-	OK             bool
-	NeedCatchup    bool
-	NeedTruncate   bool
-	LastTerm       uint64
-	DurableLSN     uint64
-	AppliedLSN     uint64
-	PrefixHash     uint64
-	ApplyLatencyUS uint64
-	ErrMsg         string
-	BootID         string
-	Anchors        []LogAnchor
+	ShardID            uint32
+	Epoch              uint64
+	Term               uint64
+	OK                 bool
+	NeedCatchup        bool
+	NeedTruncate       bool
+	LastTerm           uint64
+	DurableLSN         uint64
+	AppliedLSN         uint64
+	PrefixHash         uint64
+	ApplyLatencyUS     uint64
+	QueueWaitLatencyUS uint64
+	ErrMsg             string
+	BootID             string
+	Anchors            []LogAnchor
 }
 
 // CatchupBlockInfo describes one pinned cold block file in a catchup snapshot.
@@ -292,8 +306,8 @@ type CatchupBlockInfo struct {
 	BlockEpoch uint32
 }
 
-// CatchupAuxInfo describes one pinned aux spill segment file in a catchup
-// snapshot.
+// CatchupAuxInfo describes one pinned secondary-family snapshot file (such as
+// QueueShard's PebbleColdIndex files) in a catchup snapshot.
 type CatchupAuxInfo struct {
 	Filename string
 	Size     int64

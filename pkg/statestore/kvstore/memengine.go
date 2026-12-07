@@ -87,6 +87,11 @@ type MemEngine struct {
 	undo         []memUndo
 }
 
+var (
+	_ Engine          = (*MemEngine)(nil)
+	_ ListMetaScanner = (*MemEngine)(nil)
+)
+
 // NewMemEngine returns an empty engine with applied LSN zero.
 func NewMemEngine() *MemEngine {
 	return &MemEngine{
@@ -373,6 +378,10 @@ func (e *MemEngine) GetMeta(k Key) (Meta, bool, error) {
 }
 
 func (e *MemEngine) Get(k Key) (Meta, Pinned, bool, error) {
+	return e.GetWithMaxBytes(k, -1)
+}
+
+func (e *MemEngine) GetWithMaxBytes(k Key, maxValBytes int) (Meta, Pinned, bool, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.closed {
@@ -381,6 +390,13 @@ func (e *MemEngine) Get(k Key) (Meta, Pinned, bool, error) {
 	ent, ok := e.live[k]
 	if !ok {
 		return Meta{}, Pinned{}, false, nil
+	}
+	valLen := ent.meta.ValueLen
+	if valLen == 0 && len(ent.val) > 0 {
+		valLen = uint32(len(ent.val))
+	}
+	if maxValBytes >= 0 && uint64(valLen) > uint64(maxValBytes) {
+		return ent.meta, Pinned{}, true, ErrTooLarge
 	}
 	return ent.meta, NewPinned(ent.val, nil), true, nil
 }
@@ -403,6 +419,56 @@ type memListScanRow struct {
 	seq uint64
 	id  string
 	val []byte
+}
+
+type memListSnapshot struct {
+	rows []memListScanRow
+}
+
+func (s *memListSnapshot) ScanListItems(_ Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	if maxSeq == 0 || minSeq > maxSeq {
+		return nil
+	}
+	for i := range s.rows {
+		row := &s.rows[i]
+		if row.seq < minSeq {
+			continue
+		}
+		if row.seq > maxSeq {
+			break
+		}
+		if !fn(row.seq, row.id, row.val) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *memListSnapshot) Close() error { return nil }
+
+func (e *MemEngine) NewListSnapshot(k Key) (ListSnapshot, error) {
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		return nil, errMemEngineClosed
+	}
+	ml := e.liveLists[k]
+	var rows []memListScanRow
+	if ml != nil && len(ml.items) > 0 {
+		rows = make([]memListScanRow, 0, len(ml.items))
+		for seq, it := range ml.items {
+			rows = append(rows, memListScanRow{
+				seq: seq,
+				id:  it.id,
+				val: it.val,
+			})
+		}
+	}
+	e.mu.RUnlock()
+	slices.SortFunc(rows, func(a, b memListScanRow) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	return &memListSnapshot{rows: rows}, nil
 }
 
 func (e *MemEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
@@ -442,6 +508,62 @@ func (e *MemEngine) ScanListItems(k Key, minSeq, maxSeq uint64, fn func(seq uint
 		}
 	}
 	return nil
+}
+
+// ScanListWithMeta reads k's meta record and scans its items in [minSeq, maxSeq]
+// from the same committed state under one RLock acquisition.
+func (e *MemEngine) ScanListWithMeta(
+	k Key,
+	minSeq, maxSeq uint64,
+	checkMeta func(Meta) bool,
+	fn func(seq uint64, itemID string, val []byte) bool,
+) (Meta, bool, error) {
+	e.mu.RLock()
+	if e.closed {
+		e.mu.RUnlock()
+		return Meta{}, false, errMemEngineClosed
+	}
+	ent, ok := e.live[k]
+	if !ok {
+		e.mu.RUnlock()
+		return Meta{}, false, nil
+	}
+	meta := ent.meta
+	if checkMeta != nil && !checkMeta(meta) {
+		e.mu.RUnlock()
+		return meta, true, nil
+	}
+	if maxSeq == 0 || minSeq > maxSeq {
+		e.mu.RUnlock()
+		return meta, true, nil
+	}
+	ml := e.liveLists[k]
+	if ml == nil || len(ml.items) == 0 {
+		e.mu.RUnlock()
+		return meta, true, nil
+	}
+	rows := make([]memListScanRow, 0, len(ml.items))
+	for seq, it := range ml.items {
+		if seq < minSeq || seq > maxSeq {
+			continue
+		}
+		rows = append(rows, memListScanRow{
+			seq: seq,
+			id:  it.id,
+			val: it.val,
+		})
+	}
+	e.mu.RUnlock()
+
+	slices.SortFunc(rows, func(a, b memListScanRow) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	for i := range rows {
+		if !fn(rows[i].seq, rows[i].id, rows[i].val) {
+			break
+		}
+	}
+	return meta, true, nil
 }
 
 // memScanRow is one meta record of a scan with its position in key order.

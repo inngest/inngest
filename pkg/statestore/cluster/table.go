@@ -308,6 +308,12 @@ type Command struct {
 	// Operator override fields (CmdRemoveNode, CmdShrinkInSync, CmdElectPrimary).
 	Force         bool `json:"force,omitempty"`
 	AllowDataLoss bool `json:"allow_data_loss,omitempty"`
+
+	// ExpectedRaftTerm, when non-zero, is stamped by RaftCoordinator.ProposeForTerm
+	// and verified deterministically in the Raft FSM against log.Term before
+	// mutating Table so a decision computed under one leader term can never
+	// commit under a newer term after step-down and re-election.
+	ExpectedRaftTerm uint64 `json:"expected_raft_term,omitempty"`
 }
 
 // EncodeCommand deterministically encodes cmd as JSON.
@@ -1702,6 +1708,9 @@ func (t *Table) applyTransferPrimary(cmd Command) error {
 	}
 	if toNode.Removed || toNode.Degraded || toNode.Drain {
 		return fmt.Errorf("%w: target %q is removed, degraded, or draining", ErrInvalidCommand, cmd.ToNode)
+	}
+	if !toNode.ShardKinds.Accepts(shard.Kind) {
+		return fmt.Errorf("%w: target %q does not accept %s shards", ErrInvalidCommand, cmd.ToNode, shard.Kind)
 	}
 	if !slices.Contains(shard.InSync, cmd.ToNode) {
 		return fmt.Errorf("%w: target %q is not in sync on shard %d", ErrInvalidCommand, cmd.ToNode, cmd.ShardID)

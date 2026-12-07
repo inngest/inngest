@@ -7,9 +7,9 @@ import (
 
 // Metrics for the replicated state store in pkg/statestore. Every label value
 // must come from a small fixed set of low-cardinality names (such as op,
-// status, shard_kind, role, mode, tier, kind, stage, action, or reason).
-// High-cardinality identifiers such as node IDs, shard IDs, run IDs, or
-// accounts must never be placed in tags.
+// status, shard_kind, role, mode, tier, kind, stage, action, reason, lane,
+// direction, or result). High-cardinality identifiers such as node IDs, shard
+// IDs, run IDs, or accounts must never be placed in tags.
 
 var (
 	// StatestoreLatencyBoundaries are the histogram buckets for sub-millisecond
@@ -44,6 +44,13 @@ var (
 	StatestoreLagBytesBoundaries = []float64{
 		0, 1024, 16 * 1024, 64 * 1024, 256 * 1024,
 		1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024, 256 * 1024 * 1024,
+	}
+
+	// StatestorePayloadBytesBoundaries are the histogram buckets for state store
+	// operation payload sizes, in bytes.
+	StatestorePayloadBytesBoundaries = []float64{
+		64, 256, 1024, 4 * 1024, 16 * 1024, 64 * 1024,
+		256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024,
 	}
 )
 
@@ -94,7 +101,7 @@ func IncrStatestoreOpCounter(ctx context.Context, n int64, opts CounterOpt) {
 func statestoreOpDurationOpt(opts HistogramOpt) HistogramOpt {
 	return statestoreHistogramOpt(
 		"op_duration",
-		"Latency of state store operations in microseconds, tagged by op, status, and shard_kind",
+		"Latency of state store operations in microseconds, tagged by op and shard_kind",
 		"us",
 		StatestoreLatencyBoundaries,
 		opts,
@@ -131,6 +138,66 @@ func IncrStatestoreRPCReceivedBytesCounter(ctx context.Context, n int64, opts Co
 	statestoreCounter(ctx, n, "rpc_received_bytes_total", "Bytes read by the state store cluster transport", "By", opts)
 }
 
+func IncrStatestoreRejectionsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "rejections_total", "State store requests rejected before completion, tagged by shard_kind and reason", "", opts)
+}
+
+func IncrStatestorePayloadBytesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "payload_bytes_total", "Payload bytes processed by state store operations, tagged by shard_kind and direction", "By", opts)
+}
+
+func statestorePayloadBytesOpt(opts HistogramOpt) HistogramOpt {
+	return statestoreHistogramOpt(
+		"payload_bytes",
+		"Distribution of state store operation payload sizes in bytes, tagged by shard_kind and direction",
+		"By",
+		StatestorePayloadBytesBoundaries,
+		opts,
+	)
+}
+
+func HistogramStatestorePayloadBytes(ctx context.Context, bytes int64, opts HistogramOpt) {
+	RecordIntHistogramMetric(ctx, bytes, statestorePayloadBytesOpt(opts))
+}
+
+// PrepareStatestorePayloadBytes binds the payload bytes histogram (unit: bytes)
+// to opts.Tags once for hot-path recording via PreparedHistogram.Record.
+func PrepareStatestorePayloadBytes(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
+	return PrepareHistogram(ctx, statestorePayloadBytesOpt(opts))
+}
+
+func IncrStatestoreTransportDialsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "transport_dials_total", "TCP dials initiated by the state store cluster transport, tagged by result", "", opts)
+}
+
+func GaugeStatestoreTransportHandlerSlotsInUse(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "transport_handler_slots_in_use", "Active handler concurrency slots in use on the state store transport, tagged by lane", "", opts)
+}
+
+func IncrStatestoreTransportCancelFramesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "transport_cancel_frames_total", "Transport request cancellation frames processed, tagged by direction", "", opts)
+}
+
+func GaugeStatestoreTransportBulkRecvBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "transport_bulk_recv_bytes", "Bytes currently buffered in transport bulk-lane receive queues", "By", opts)
+}
+
+func GaugeStatestoreTransportBulkRecvLimitBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "transport_bulk_recv_limit_bytes", "Configured byte limit for transport bulk-lane receive buffers", "By", opts)
+}
+
+func IncrStatestoreTransportOverloadsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "transport_overloads_total", "Transport requests rejected due to overload, tagged by lane and reason", "", opts)
+}
+
+func IncrStatestoreTransportAcceptErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "transport_accept_errors_total", "TCP accept errors encountered by the state store transport listener", "", opts)
+}
+
+func IncrStatestoreTransportStreamErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "transport_stream_errors_total", "Transport stream read/write errors, tagged by direction and reason", "", opts)
+}
+
 // ========================
 //
 //	Engine Storage & Tiering
@@ -145,8 +212,52 @@ func GaugeStatestoreHotSlabBytes(ctx context.Context, val int64, opts GaugeOpt) 
 	statestoreGauge(ctx, val, "hot_slab_bytes", "Bytes currently allocated in the hot off-heap slab arena, tagged by shard_kind", "By", opts)
 }
 
+func GaugeStatestoreHotSlabCapacityBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "hot_slab_capacity_bytes", "Total capacity of the hot off-heap slab arena in bytes, tagged by shard_kind", "By", opts)
+}
+
 func GaugeStatestoreHotSlabFreeSlabs(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "hot_slab_free_slabs", "Free slabs available in the hot slab allocator pool", "", opts)
+}
+
+func GaugeStatestoreRunIndexEntries(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_entries", "Entries in the off-heap RunIndex, tagged by state", "", opts)
+}
+
+func GaugeStatestoreRunIndexCapacity(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_capacity", "Total entry slot capacity across mounted RunIndex tables", "", opts)
+}
+
+func GaugeStatestoreRunIndexBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_bytes", "Off-heap anonymous mmap bytes allocated for mounted RunIndex tables", "By", opts)
+}
+
+func GaugeStatestoreRunIndexMaxSprigFillPermille(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_max_sprig_fill_permille", "Maximum RunIndex sprig occupancy across mounted Run shards in permille (0..1000)", "", opts)
+}
+
+func IncrStatestoreRunIndexEarlyTombEvictionsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_index_early_tomb_evictions_total", "Within-TTL RunIndex tombstones evicted early due to sprig pressure", "", opts)
+}
+
+func GaugeStatestoreRunIndexBudgetUsedBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_budget_used_bytes", "Off-heap RunIndex bytes currently reserved against the node-wide budget", "By", opts)
+}
+
+func GaugeStatestoreRunIndexBudgetBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_budget_bytes", "Configured node-wide off-heap byte budget for mounted RunIndex tables", "By", opts)
+}
+
+func GaugeStatestoreRunIndexSoftPressure(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "run_index_soft_pressure", "1 while the node-wide RunIndex budget is at or above its 85% soft watermark, 0 otherwise", "", opts)
+}
+
+func IncrStatestoreRunIndexSoftRejectsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_index_soft_rejects_total", "Client CreateRecord calls shed because the node-wide RunIndex budget reached its soft watermark", "", opts)
+}
+
+func IncrStatestoreRunMaintenanceErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "run_maintenance_errors_total", "Errors encountered during run engine maintenance, tagged by stage", "", opts)
 }
 
 func GaugeStatestoreColdDiskBytes(ctx context.Context, val int64, opts GaugeOpt) {
@@ -233,6 +344,10 @@ func PrepareStatestoreColdDefragDuration(ctx context.Context, opts HistogramOpt)
 	return PrepareHistogram(ctx, statestoreColdDefragDurationOpt(opts))
 }
 
+func GaugeStatestoreColdHalted(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "cold_halted", "1 while cold storage is halted due to a fatal I/O error, 0 otherwise", "", opts)
+}
+
 func GaugeStatestoreWALBytes(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "wal_bytes", "Current disk bytes retained across active and sealed WAL segments", "By", opts)
 }
@@ -269,20 +384,134 @@ func PrepareStatestoreWALFsyncDuration(ctx context.Context, opts HistogramOpt) (
 	return PrepareHistogram(ctx, statestoreWALFsyncDurationOpt(opts))
 }
 
-func GaugeStatestoreAuxSpillSegments(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "aux_spill_segments", "Immutable auxiliary spill segments on disk, tagged by kind", "", opts)
+func GaugeStatestoreWALHalted(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "wal_halted", "1 while the WAL is halted due to a fatal I/O error, 0 otherwise", "", opts)
 }
 
-func GaugeStatestoreAuxSpillEntries(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "aux_spill_entries", "Entries stored in auxiliary spill segments on disk, tagged by kind", "", opts)
+func IncrStatestoreWALErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "wal_errors_total", "WAL I/O and persistence errors encountered, tagged by op", "", opts)
 }
 
-func GaugeStatestoreAuxSpillDiskBytes(ctx context.Context, val int64, opts GaugeOpt) {
-	statestoreGauge(ctx, val, "aux_spill_disk_bytes", "Disk bytes occupied by auxiliary spill segments", "By", opts)
+func IncrStatestoreWALReclaimsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "wal_reclaims_total", "WAL segment reclamation passes executed, tagged by result", "", opts)
 }
 
-func IncrStatestoreAuxSpillsCounter(ctx context.Context, n int64, opts CounterOpt) {
-	statestoreCounter(ctx, n, "aux_spills_total", "Auxiliary table spill flushes to disk, tagged by kind and result", "", opts)
+func IncrStatestoreWALReclaimedSegmentsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "wal_reclaimed_segments_total", "Sealed WAL segments reclaimed and deleted", "", opts)
+}
+
+func GaugeStatestoreWALAutoSyncShards(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "wal_autosync_shards", "Shards currently participating in WAL auto-sync", "", opts)
+}
+
+func GaugeStatestoreDiskFreeBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "disk_free_bytes", "Available free disk bytes on the state store data volume", "By", opts)
+}
+
+func GaugeStatestoreDiskTotalBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "disk_total_bytes", "Total disk bytes on the state store data volume", "By", opts)
+}
+
+// ========================
+//
+//	KV Storage & Overlay
+//
+// ========================
+
+func GaugeStatestoreKVOverlayBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "kv_overlay_bytes", "Bytes currently buffered in the KV in-memory write overlay", "By", opts)
+}
+
+func GaugeStatestoreKVOverlayBudgetBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "kv_overlay_budget_bytes", "Configured byte budget for the KV in-memory write overlay", "By", opts)
+}
+
+func IncrStatestoreKVOverlayPressureWakesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_overlay_pressure_wakes_total", "Background persist wakes triggered by KV overlay memory pressure", "", opts)
+}
+
+func GaugeStatestoreKVApplyLagLSN(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "kv_apply_lag_lsn", "LSN lag between the newest applied KV mutation and the persisted checkpoint", "", opts)
+}
+
+func GaugeStatestoreKVPersistLatencyMS(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "kv_persist_latency_ms", "Latency of the most recent KV overlay persist flush in milliseconds", "ms", opts)
+}
+
+func GaugeStatestoreKVPersistLatencyUS(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "kv_persist_latency_us", "Latency of the most recent KV overlay persist flush in microseconds", "us", opts)
+}
+
+func statestoreKVPersistDurationOpt(opts HistogramOpt) HistogramOpt {
+	return statestoreHistogramOpt(
+		"kv_persist_duration",
+		"Duration of KV overlay persist flushes in microseconds",
+		"us",
+		StatestoreLatencyBoundaries,
+		opts,
+	)
+}
+
+func HistogramStatestoreKVPersistDuration(ctx context.Context, dur time.Duration, opts HistogramOpt) {
+	RecordIntHistogramMetric(ctx, dur.Microseconds(), statestoreKVPersistDurationOpt(opts))
+}
+
+// PrepareStatestoreKVPersistDuration binds the KV persist duration histogram
+// (unit: microseconds) to opts.Tags once for hot-path recording.
+func PrepareStatestoreKVPersistDuration(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
+	return PrepareHistogram(ctx, statestoreKVPersistDurationOpt(opts))
+}
+
+func IncrStatestoreKVPersistErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_persist_errors_total", "Errors encountered while persisting KV overlay batches to disk", "", opts)
+}
+
+func IncrStatestoreKVSweepRunsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_sweep_runs_total", "Expired-key sweep passes executed on KV shards", "", opts)
+}
+
+func IncrStatestoreKVSweepKeysDeletedCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_sweep_keys_deleted_total", "Expired keys deleted by KV sweep passes", "", opts)
+}
+
+func IncrStatestoreKVSweepErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_sweep_errors_total", "Errors encountered during KV expired-key sweep passes", "", opts)
+}
+
+func IncrStatestoreKVApplyErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_apply_errors_total", "Errors encountered while applying replicated KV mutations", "", opts)
+}
+
+func IncrStatestoreKVPebbleBgErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_pebble_bg_errors_total", "Background Pebble errors reported on KV shards, tagged by kind", "", opts)
+}
+
+func IncrStatestoreKVPebbleWriteStallsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_pebble_write_stalls_total", "Pebble write stall events observed on KV shards", "", opts)
+}
+
+func GaugeStatestoreKVPebbleWriteStallsActive(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "kv_pebble_write_stalls_active", "Number of KV shards currently experiencing an active Pebble write stall", "", opts)
+}
+
+func IncrStatestoreKVFlushErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "kv_flush_errors_total", "Errors encountered while flushing KV Pebble memtables", "", opts)
+}
+
+func GaugeStatestoreIdemOverlayItems(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "idem_overlay_items", "Entries currently buffered in the idempotency in-memory write overlay", "", opts)
+}
+
+func IncrStatestoreIdemPersistErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "idem_persist_errors_total", "Errors encountered while persisting idempotency overlay batches to disk", "", opts)
+}
+
+func IncrStatestoreIdemPebbleBgErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "idem_pebble_bg_errors_total", "Background Pebble errors reported on idempotency stores, tagged by kind", "", opts)
+}
+
+func IncrStatestoreIdemPebbleWriteStallsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "idem_pebble_write_stalls_total", "Pebble write stall events observed on idempotency stores", "", opts)
 }
 
 // ========================
@@ -297,6 +526,22 @@ func GaugeStatestoreShards(ctx context.Context, val int64, opts GaugeOpt) {
 
 func GaugeStatestoreShardsUnderReplicated(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "shards_under_replicated", "Shards led by this node whose in-sync replica set is smaller than target RF, tagged by shard_kind", "", opts)
+}
+
+func GaugeStatestoreShardsSingleCopy(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "shards_single_copy", "Shards led by this node whose in-sync replica set has only the primary while target RF is above 1, tagged by shard_kind", "", opts)
+}
+
+func GaugeStatestorePrimariesNotOpen(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "primaries_not_open", "Shards whose primary in the routing table is this node and whose replica is not open, tagged by shard_kind", "", opts)
+}
+
+func GaugeStatestoreNodeDegraded(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "node_degraded", "1 while this node is operating in a degraded state, 0 when healthy", "", opts)
+}
+
+func IncrStatestoreFencesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "fences_total", "Fencing operations executed by primaries on this node, tagged by shard_kind and reason", "", opts)
 }
 
 func GaugeStatestoreTableVersion(ctx context.Context, val int64, opts GaugeOpt) {
@@ -433,4 +678,84 @@ func IncrStatestoreTombstoneOutboxRetriesCounter(ctx context.Context, n int64, o
 
 func IncrStatestoreTombstoneOutboxDeliveredCounter(ctx context.Context, n int64, opts CounterOpt) {
 	statestoreCounter(ctx, n, "tombstone_outbox_delivered_total", "Cross-shard tombstone outbox entries acknowledged and retired", "", opts)
+}
+
+func IncrStatestoreTombstoneOutboxFailuresCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "tombstone_outbox_failures_total", "Cross-shard tombstone outbox delivery failures, tagged by reason", "", opts)
+}
+
+func IncrStatestoreTombstoneReemitRunsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "tombstone_reemit_runs_total", "Cross-shard tombstone re-emission passes executed, tagged by result", "", opts)
+}
+
+func IncrStatestoreCatchupFailuresCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_failures_total", "Shard catchup failures encountered, tagged by shard_kind, kind, role, and reason", "", opts)
+}
+
+func IncrStatestoreCatchupRetriesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_retries_total", "Shard catchup attempts retried, tagged by shard_kind", "", opts)
+}
+
+func IncrStatestoreTailSubscriberOverflowsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "tail_subscriber_overflows_total", "Replication tail subscriber queue overflows, tagged by shard_kind", "", opts)
+}
+
+func IncrStatestoreReplBatchErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "repl_batch_errors_total", "Replication batch processing errors, tagged by shard_kind and reason", "", opts)
+}
+
+func IncrStatestoreReplBudgetBlocksCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "repl_budget_blocks_total", "Replication sends blocked by the byte budget, tagged by shard_kind", "", opts)
+}
+
+func GaugeStatestoreReplByteBudgetUsedBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "repl_byte_budget_used_bytes", "Bytes currently reserved against the replication byte budget", "By", opts)
+}
+
+func GaugeStatestoreReplByteBudgetLimitBytes(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "repl_byte_budget_limit_bytes", "Configured byte limit for the replication byte budget", "By", opts)
+}
+
+func IncrStatestoreFollowerDivergencesCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "follower_divergences_total", "Follower log divergences detected against the primary, tagged by shard_kind and reason", "", opts)
+}
+
+func IncrStatestoreReplicaProposalsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "replica_proposals_total", "Replica membership proposals processed, tagged by shard_kind, action, and result", "", opts)
+}
+
+func IncrStatestoreControllerStepsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "controller_steps_total", "Cluster controller reconciliation steps executed, tagged by result", "", opts)
+}
+
+func IncrStatestoreControllerActionsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "controller_actions_total", "Cluster controller actions executed, tagged by action and result", "", opts)
+}
+
+func IncrStatestoreControllerFailoverBlockedCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "controller_failover_blocked_total", "Cluster controller failover attempts blocked, tagged by reason", "", opts)
+}
+
+func IncrStatestoreReconcileCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "reconcile_total", "Node shard reconciliation passes executed, tagged by result", "", opts)
+}
+
+func IncrStatestoreShardMountErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "shard_mount_errors_total", "Errors encountered while mounting shard replicas, tagged by shard_kind", "", opts)
+}
+
+func IncrStatestoreLeaseRenewalErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "lease_renewal_errors_total", "Primary lease renewal errors encountered, tagged by reason", "", opts)
+}
+
+func GaugeStatestoreLeaseMinRemainingMS(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "lease_min_remaining_ms", "Minimum remaining primary lease duration across shards led by this node in milliseconds", "ms", opts)
+}
+
+func IncrStatestoreNodeRegisterAttemptsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "node_register_attempts_total", "Cluster node registration attempts executed, tagged by result", "", opts)
+}
+
+func IncrStatestoreRemoteCoordWatchErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "remote_coord_watch_errors_total", "Errors encountered while watching the remote cluster coordinator", "", opts)
 }

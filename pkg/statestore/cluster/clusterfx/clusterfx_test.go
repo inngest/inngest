@@ -43,7 +43,6 @@ func testEngineOpts() []engine.Option {
 		engine.WithArenaBytes(4 << 20),
 		engine.WithMaxOverflowBytes(8 << 20),
 		engine.WithMaxRuns(256),
-		engine.WithAuxMaxEntries(512),
 	}
 }
 
@@ -176,14 +175,83 @@ func TestConfigValidate(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects zero or negative ClaimTTL", func(t *testing.T) {
+	t.Run("accepts zero or negative ClaimTTL as deprecated no-op", func(t *testing.T) {
 		for _, ttl := range []time.Duration{0, -time.Second, 500 * time.Microsecond} {
 			cfg := validBase()
 			cfg.ClaimTTL = ttl
-			err := cfg.Validate()
-			require.ErrorIs(t, err, statestore.ErrInvalidArg)
-			require.ErrorContains(t, err, "ClaimTTL")
+			require.NoError(t, cfg.Validate())
 		}
+	})
+
+	t.Run("validates Run engine sizing and budget fields", func(t *testing.T) {
+		cfg := validBase()
+		cfg.RunMaxRuns = -1
+		require.ErrorContains(t, cfg.Validate(), "RunMaxRuns")
+
+		cfg = validBase()
+		cfg.RunIndexSprigs = -1
+		require.ErrorContains(t, cfg.Validate(), "RunIndexSprigs")
+
+		cfg = validBase()
+		cfg.RunArenaBytes = -1
+		require.ErrorContains(t, cfg.Validate(), "RunArenaBytes")
+
+		cfg = validBase()
+		cfg.RunFlushAge = -time.Second
+		require.ErrorContains(t, cfg.Validate(), "RunFlushAge")
+
+		cfg = validBase()
+		cfg.RunHighWaterMark = 1.1
+		require.ErrorContains(t, cfg.Validate(), "RunHighWaterMark")
+
+		cfg = validBase()
+		cfg.RunMaintInterval = -time.Second // negative explicitly disables maintenance
+		require.NoError(t, cfg.Validate())
+
+		cfg = validBase()
+		cfg.ShardCount = 4
+		cfg.IdemShardCount = 1
+		cfg.RunMaxRuns = 1024
+		cfg.RunIndexSprigs = 4
+		cfg.RunIndexBudgetBytes = 1024 // far too small for 4 run replicas
+		err := cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "run index budget")
+
+		cfg = validBase()
+		cfg.IdemPebbleCacheBytes = -1
+		err = cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "IdemPebbleCacheBytes")
+
+		cfg = validBase()
+		cfg.MaxConcurrentCatchups = -1
+		err = cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "MaxConcurrentCatchups")
+
+		cfg = validBase()
+		cfg.MountConcurrency = -1
+		err = cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "MountConcurrency")
+
+		// Auto-derivation of RunIndexBudgetBytes, IdemPebbleCacheBytes, and MaxConcurrentCatchups defaults.
+		cfg = validBase()
+		require.NoError(t, cfg.Validate())
+		def := cfg.withDefaults()
+		require.Equal(t, cluster.DefaultAutoRunIndexBudgetBytes(), def.RunIndexBudgetBytes)
+		require.Equal(t, cluster.DefaultIdemPebbleCacheBytes, def.IdemPebbleCacheBytes)
+		require.Equal(t, cluster.DefaultMaxConcurrentCatchups, def.MaxConcurrentCatchups)
+
+		kvOnly := validBase()
+		kvOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+		kvOnly.ShardCount = 0
+		kvOnly.IdemShardCount = 0
+		kvOnly.KVShardCount = 1
+		kvOnly.KVUseMemEngine = true
+		require.NoError(t, kvOnly.Validate())
+		require.Zero(t, kvOnly.withDefaults().RunIndexBudgetBytes)
 	})
 
 	t.Run("rejects invalid replication factor", func(t *testing.T) {
@@ -213,7 +281,26 @@ func TestConfigValidate(t *testing.T) {
 		require.ErrorContains(t, kvOnly.Validate(), "BootstrapExpect")
 
 		kvOnly.BootstrapExpect = 3
+		kvOnly.Join = []string{"127.0.0.1:9001"}
 		require.NoError(t, kvOnly.Validate())
+	})
+
+	t.Run("rejects multi-node BootstrapExpect without Peers or Join", func(t *testing.T) {
+		cfg := validBase()
+		cfg.BootstrapExpect = 3
+		cfg.Peers = nil
+		cfg.Join = nil
+		cfg.NoBootstrap = false
+		require.ErrorContains(t, cfg.Validate(), "requires Peers or Join")
+
+		// Adding Join, Peers, or NoBootstrap satisfies the check.
+		withJoin := cfg
+		withJoin.Join = []string{"127.0.0.1:9001"}
+		require.NoError(t, withJoin.Validate())
+
+		withNoBootstrap := cfg
+		withNoBootstrap.NoBootstrap = true
+		require.NoError(t, withNoBootstrap.Validate())
 	})
 
 	t.Run("validates KVMemTableBytes range", func(t *testing.T) {
@@ -916,6 +1003,10 @@ func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
 	require.Equal(t, http.StatusOK, rCode)
 	require.Equal(t, statusReady, rSt.Status)
 	require.Equal(t, 9, rSt.TotalShards)
+
+	joinerRow, ok := joiner.Coordinator().Table().Node("disc-4")
+	require.True(t, ok)
+	require.False(t, joinerRow.Voter, "join-only node without static Peers must not register Voter=true")
 }
 
 func TestInitHasNodesForCounts(t *testing.T) {

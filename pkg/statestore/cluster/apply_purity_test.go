@@ -11,9 +11,14 @@ import (
 // state.  the key is the rule, the function, or "*" for any function, and the
 // flagged expression.
 var clusterApplyPurityAllow = map[string]string{
-	"clock * f.clock.MonoNow()":                          "times the apply for the follower latency metric",
-	"clock latencyWindow.p99 s.atMono >= cutoff":         "reads the follower latency metric window",
-	"clock IdemStore.quarantineSnapLocked s.clock.Now()": "names the quarantined idem.snap file",
+	"clock * f.clock.MonoNow()":                               "times the apply for the follower latency metric",
+	"clock latencyWindow.p99 s.atMono >= cutoff":              "reads the follower latency metric window",
+	"clock Follower.recordDivergenceLocked f.clock.Now()":     "timestamps rate-limited divergence warning logs",
+	"clock IdemStore.quarantineSnapLocked s.clock.Now()":      "names the quarantined idem.snap file",
+	"clock IdemStore.quarantinePebbleLocked s.clock.Now()":    "names the quarantined idem-pebble directory",
+	"clock idemPebbleBackend.clockTimes p.clock.MonoNow()":    "timestamps rate-limited Pebble background warning logs",
+	"clock idemPebbleBackend.clockTimes p.clock.Now()":        "timestamps rate-limited Pebble background warning logs",
+	"clock idemPebbleBackend.clockTimes time.Now()":           "fallback wall clock for rate-limited Pebble warning logs",
 }
 
 // TestApplyPurityIdemAndFollower checks that the apply and replay paths of
@@ -35,6 +40,7 @@ func TestApplyPurityIdemAndFollower(t *testing.T) {
 		},
 		Files: []string{
 			"idem_shard.go",
+			"idem_pebble.go",
 			"follower.go",
 		},
 	})

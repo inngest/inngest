@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/statestore/cluster"
+	"github.com/inngest/inngest/pkg/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/statestore/sys"
 )
 
@@ -110,6 +113,23 @@ type Config struct {
 	// Defaults to 1 second when zero.
 	MetricsInterval time.Duration
 
+	// VoterReplaceAfter is how long a non-leader Raft voter must remain
+	// continuously dead/unresponsive (or marked Drain/Removed in the routing
+	// table) before the Raft leader automatically replaces it with a healthy,
+	// caught-up non-voting peer. Defaults to 5 minutes when zero. Set to a
+	// negative duration or set DisableAutoVoterReplace to opt out.
+	VoterReplaceAfter time.Duration
+	// VoterReplaceCheckInterval controls how often the Raft leader checks
+	// voter liveness for automatic dead-voter replacement. Defaults to 5
+	// seconds when zero.
+	VoterReplaceCheckInterval time.Duration
+	// VoterDeadAfter is how long without a heartbeat report before a non-leader
+	// Raft voter counts as dead/unresponsive. Defaults to 10 seconds when zero.
+	VoterDeadAfter time.Duration
+	// DisableAutoVoterReplace disables leader-driven automatic dead-voter
+	// replacement and 2-voter quorum recovery. False by default (enabled).
+	DisableAutoVoterReplace bool
+
 	// RaftTransport injects a custom Raft transport (e.g., InmemTransport for
 	// multi-node tests). When nil, a TCP transport is bound to RaftAddr.
 	RaftTransport raft.Transport
@@ -155,6 +175,24 @@ type RaftCoordinator struct {
 	barrierRunning *barrierFlight
 	barrierNext    *barrierFlight
 
+	discoverRoundMu     sync.Mutex
+	discoverRoundFlight *discoverFlight
+	discoverWarn        storemetrics.WarnLimiter
+
+	autoReplaceMu   sync.Mutex
+	autoReplace     autoVoterReplaceState
+	autoReplaceWake chan struct{}
+
+	// voterOpSem is a buffer-1 semaphore serializing multi-step Raft
+	// membership mutations (ReplaceVoter, promoteCaughtUpNonvoter,
+	// pruneRemovedNonvoters, addJoiningMember, and single-step membership
+	// calls) while honoring context cancellation and coordinator shutdown.
+	// Lock ordering: voterOpSem is always acquired at the outer boundary and
+	// NEVER while holding mu, leaderMu, or autoReplaceMu.
+	voterOpSem chan struct{}
+
+	onBeforeFSMApply atomic.Pointer[func(*raft.Log)]
+
 	metrics coordMetrics
 
 	mu      sync.Mutex
@@ -182,17 +220,23 @@ func New(cfg Config) (*RaftCoordinator, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &RaftCoordinator{
-		cfg:          cfg,
-		clock:        clk,
-		applyTimeout: applyTimeout,
-		leases:       cluster.NewCoordinatorLeaseBook(cfg.LeaseTTL, cfg.MaxDrift),
-		ctx:          ctx,
-		cancel:       cancel,
-		stopCh:       make(chan struct{}),
-		table:        cluster.NewTable(),
-		addrs:        map[raft.ServerID]string{},
-		changed:      make(chan struct{}),
+		cfg:             cfg,
+		clock:           clk,
+		applyTimeout:    applyTimeout,
+		leases:          cluster.NewCoordinatorLeaseBook(cfg.LeaseTTL, cfg.MaxDrift),
+		ctx:             ctx,
+		cancel:          cancel,
+		stopCh:          make(chan struct{}),
+		autoReplaceWake: make(chan struct{}, 1),
+		voterOpSem:      make(chan struct{}, 1),
+		table:           cluster.NewTable(),
+		addrs:           map[raft.ServerID]string{},
+		changed:         make(chan struct{}),
 	}
+	c.initAutoVoterReplace()
+	// Start the lease book in non-leader mode until Raft elects this node and
+	// finishes its leadership barrier.
+	c.leases.OnLoseLeadership()
 	if cfg.DiscoveryClient != nil {
 		c.discoveryClient = cfg.DiscoveryClient
 	} else if cfg.Transport != nil {
@@ -320,6 +364,10 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	c.bgWG.Add(2)
 	go c.watchLeadership()
 	go c.metricsLoop()
+	if c.autoReplace.enabled {
+		c.bgWG.Add(1)
+		go c.voterAutoReplaceLoop()
+	}
 	if discoverMode {
 		c.bgWG.Add(1)
 		go c.discoverLoop()
@@ -357,34 +405,78 @@ func (c *RaftCoordinator) onRaftObservation(o *raft.Observation) bool {
 }
 
 func (c *RaftCoordinator) onBecomeLeader() {
-	c.leaderMu.Lock()
-	defer c.leaderMu.Unlock()
+	for {
+		if c.ctx.Err() != nil {
+			return
+		}
+		term := c.raft.CurrentTerm()
+		if term == 0 || c.raft.State() != raft.Leader {
+			return
+		}
+		if c.leaderTerm.Load() == term && c.isLeader.Load() {
+			return
+		}
 
-	term := c.raft.CurrentTerm()
-	if term == 0 || c.raft.State() != raft.Leader {
+		// Ensure the local FSM has applied every committed log entry through
+		// this term before advertising leadership or accepting reports.
+		if err := c.barrierLeader(c.ctx); err != nil {
+			if c.ctx.Err() != nil || c.raft.State() != raft.Leader {
+				return
+			}
+			if c.raft.CurrentTerm() != term {
+				continue
+			}
+			if errors.Is(err, cluster.ErrNotLeader) {
+				return
+			}
+			select {
+			case <-c.stopCh:
+				return
+			case <-c.ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+				continue
+			}
+		}
+
+		c.leaderMu.Lock()
+		if c.ctx.Err() != nil || c.raft.State() != raft.Leader {
+			c.leaderMu.Unlock()
+			return
+		}
+		curTerm := c.raft.CurrentTerm()
+		if curTerm != term {
+			// Leadership flipped to a newer term while waiting on Barrier;
+			// run a fresh barrier for the new term before advertising leader.
+			c.leaderMu.Unlock()
+			continue
+		}
+		if c.leaderTerm.Load() == term && c.isLeader.Load() {
+			c.leaderMu.Unlock()
+			return
+		}
+
+		nowMono := c.clock.MonoNow()
+		c.leases.OnBecomeLeader(nowMono)
+
+		// Re-check after initializing the grace window in case Raft stepped down
+		// just before its observer acquired leaderMu.
+		if c.raft.State() != raft.Leader || c.raft.CurrentTerm() != term {
+			c.leaderTerm.Store(0)
+			c.leaderSinceMono = 0
+			c.isLeader.Store(false)
+			c.leases.OnLoseLeadership()
+			c.leaderMu.Unlock()
+			return
+		}
+
+		c.leaderSinceMono = nowMono
+		c.leaderTerm.Store(term)
+		if !c.isLeader.Swap(true) {
+			c.metrics.events.Inc(evLeaderChanges, "gained", "")
+		}
+		c.leaderMu.Unlock()
 		return
-	}
-	if c.leaderTerm.Load() == term && c.isLeader.Load() {
-		return
-	}
-
-	nowMono := c.clock.MonoNow()
-	c.leases.OnBecomeLeader(nowMono)
-
-	// Re-check after initializing the grace window in case Raft stepped down
-	// just before its observer acquired leaderMu.
-	if c.raft.State() != raft.Leader || c.raft.CurrentTerm() != term {
-		c.leaderTerm.Store(0)
-		c.leaderSinceMono = 0
-		c.isLeader.Store(false)
-		c.leases.OnLoseLeadership()
-		return
-	}
-
-	c.leaderSinceMono = nowMono
-	c.leaderTerm.Store(term)
-	if !c.isLeader.Swap(true) {
-		c.metrics.events.Inc(evLeaderChanges, "gained", "")
 	}
 }
 
@@ -396,11 +488,12 @@ func (c *RaftCoordinator) onLoseLeadership() {
 	c.leaderTerm.Store(0)
 	c.leaderSinceMono = 0
 	c.leases.OnLoseLeadership()
+	c.resetAutoVoterReplaceTracking()
 	if wasLeader {
 		c.metrics.events.Inc(evLeaderChanges, "lost", "")
 	}
 	if c.progress != nil {
-		c.progress.notify()
+		c.progress.clearMatched()
 	}
 }
 
@@ -417,6 +510,11 @@ func (c *RaftCoordinator) watchLeadership() {
 		case <-c.stopCh:
 			return
 		case isLeader := <-leaderCh:
+			slog.Info("raftcoord: leadership state changed",
+				"node_id", c.cfg.ID,
+				"is_leader", isLeader,
+				"term", c.raft.CurrentTerm(),
+			)
 			if isLeader {
 				c.onBecomeLeader()
 			} else {
@@ -439,7 +537,7 @@ func (c *RaftCoordinator) publishLocked(next *cluster.Table) {
 		c.leases.SetBounds(leaseTTL, maxDrift)
 	}
 	for id, n := range next.Nodes {
-		if n.Addr != "" {
+		if !n.Removed && n.Addr != "" {
 			c.addrs[raft.ServerID(id)] = n.Addr
 		}
 	}
@@ -485,6 +583,22 @@ func (c *RaftCoordinator) Watch(ctx context.Context, afterVersion uint64) (*clus
 // table once committed. Returns cluster.ErrNotLeader when called on a
 // non-leader node.
 func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (tbl *cluster.Table, err error) {
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		kind := string(cmd.Type)
+		if kind == "" {
+			kind = "unknown"
+		}
+		c.metrics.events.Inc(evProposals, kind, proposeStatusOf(cluster.ErrNotLeader))
+		return nil, cluster.ErrNotLeader
+	}
+	return c.ProposeForTerm(ctx, term, cmd)
+}
+
+// ProposeForTerm replicates cmd through Raft only if this node remains the
+// active Raft leader for expectedTerm. This prevents decisions computed under
+// one leadership term from committing after a rapid step-down and re-election.
+func (c *RaftCoordinator) ProposeForTerm(ctx context.Context, expectedTerm uint64, cmd cluster.Command) (tbl *cluster.Table, err error) {
 	defer func() {
 		kind := string(cmd.Type)
 		if kind == "" {
@@ -496,7 +610,7 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (tbl
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !c.IsLeader() {
+	if !c.isLeaderForTerm(expectedTerm) {
 		return nil, cluster.ErrNotLeader
 	}
 	if cmd.Type == cluster.CmdAddEpoch {
@@ -504,9 +618,13 @@ func (c *RaftCoordinator) Propose(ctx context.Context, cmd cluster.Command) (tbl
 		// callers cannot bypass the minimum epoch lead-time guard.
 		cmd.LeaderNowMS = c.clock.NowMS()
 	}
+	cmd.ExpectedRaftTerm = expectedTerm
 	data, err := cluster.EncodeCommand(cmd)
 	if err != nil {
 		return nil, err
+	}
+	if !c.isLeaderForTerm(expectedTerm) {
+		return nil, cluster.ErrNotLeader
 	}
 
 	start := time.Now()
@@ -624,6 +742,30 @@ func (c *RaftCoordinator) isLeaderForTermLocked(term uint64) bool {
 	return c.raft.State() == raft.Leader && c.raft.CurrentTerm() == term
 }
 
+func (c *RaftCoordinator) isLeaderForTerm(term uint64) bool {
+	c.leaderMu.Lock()
+	ok := c.isLeaderForTermLocked(term)
+	c.leaderMu.Unlock()
+	return ok
+}
+
+// LeaderSnapshot atomically captures the active Raft leader term, committed
+// routing table, and lease-book snapshot under leaderMu. When this node is not
+// the active leader, ok is false and snap.GraceUntil is math.MaxInt64.
+func (c *RaftCoordinator) LeaderSnapshot() (uint64, *cluster.Table, cluster.LeaseBookSnapshot, bool) {
+	c.leaderMu.Lock()
+	defer c.leaderMu.Unlock()
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		return 0, nil, cluster.LeaseBookSnapshot{GraceUntil: math.MaxInt64}, false
+	}
+	snap := c.leases.Snapshot()
+	if !snap.IsLeader {
+		return 0, nil, snap, false
+	}
+	return term, c.Table(), snap, true
+}
+
 // IsLeader reports whether this node is the active Raft leader and has
 // initialized its leadership grace window for the current Raft term.
 func (c *RaftCoordinator) IsLeader() bool {
@@ -670,36 +812,100 @@ func (c *RaftCoordinator) LeaseBook() *cluster.CoordinatorLeaseBook {
 	return c.leases
 }
 
-// AddNonvoter adds a learning (non-voting) member to the Raft configuration so
-// it can catch up via snapshot and log replication before being promoted.
-func (c *RaftCoordinator) AddNonvoter(ctx context.Context, id, raftAddr string) error {
+func (c *RaftCoordinator) acquireVoterOp(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !c.IsLeader() {
+	select {
+	case <-c.stopCh:
+		return cluster.ErrNotLeader
+	default:
+	}
+	select {
+	case c.voterOpSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.stopCh:
 		return cluster.ErrNotLeader
 	}
-	err := c.waitIndexFuture(ctx, c.raft.AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
-	c.metrics.events.Inc(evMembership, "add_nonvoter", resultOf(err))
+}
+
+func (c *RaftCoordinator) releaseVoterOp() {
+	<-c.voterOpSem
+}
+
+// pinConfigIndexLocked commits an idempotent AddVoter for this leader to obtain
+// a fresh non-zero Raft configuration index suitable for prevIndex CAS on the
+// next membership change, and returns the configuration observed afterward.
+func (c *RaftCoordinator) pinConfigIndexLocked(ctx context.Context, term uint64) (uint64, raft.Configuration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, raft.Configuration{}, err
+	}
+	if !c.isLeaderForTerm(term) {
+		return 0, raft.Configuration{}, cluster.ErrNotLeader
+	}
+	cfg, err := c.Configuration()
+	if err != nil {
+		return 0, raft.Configuration{}, mapRaftErr(err)
+	}
+	var selfAddr raft.ServerAddress
+	for _, srv := range cfg.Servers {
+		if string(srv.ID) == c.cfg.ID && srv.Suffrage == raft.Voter {
+			selfAddr = srv.Address
+			break
+		}
+	}
+	if selfAddr == "" {
+		return 0, raft.Configuration{}, cluster.ErrNotLeader
+	}
+	f := c.raft.AddVoter(raft.ServerID(c.cfg.ID), selfAddr, 0, c.applyTimeout)
+	if err := c.waitIndexFuture(ctx, f); err != nil {
+		return 0, raft.Configuration{}, err
+	}
+	if !c.isLeaderForTerm(term) {
+		return 0, raft.Configuration{}, cluster.ErrNotLeader
+	}
+	cfgNow, err := c.Configuration()
+	if err != nil {
+		return 0, raft.Configuration{}, mapRaftErr(err)
+	}
+	return f.Index(), cfgNow, nil
+}
+
+// AddNonvoter adds a learning (non-voting) member to the Raft configuration so
+// it can catch up via snapshot and log replication before being promoted.
+func (c *RaftCoordinator) AddNonvoter(ctx context.Context, id, raftAddr string) error {
+	if err := c.acquireVoterOp(ctx); err != nil {
+		return err
+	}
+	defer c.releaseVoterOp()
+	_, err := c.addNonvoterWithAddrIndexLocked(ctx, id, raftAddr, "", 0)
 	return err
 }
 
 // AddNonvoterWithAddr registers the peer's application RPC address and adds it
 // as a learning (non-voting) member to the Raft configuration.
 func (c *RaftCoordinator) AddNonvoterWithAddr(ctx context.Context, id, raftAddr, appAddr string) error {
-	_, err := c.addNonvoterWithAddrIndex(ctx, id, raftAddr, appAddr)
+	if err := c.acquireVoterOp(ctx); err != nil {
+		return err
+	}
+	defer c.releaseVoterOp()
+	_, err := c.addNonvoterWithAddrIndexLocked(ctx, id, raftAddr, appAddr, 0)
 	return err
 }
 
-func (c *RaftCoordinator) addNonvoterWithAddrIndex(ctx context.Context, id, raftAddr, appAddr string) (uint64, error) {
+func (c *RaftCoordinator) addNonvoterWithAddrIndexLocked(ctx context.Context, id, raftAddr, appAddr string, prevIndex uint64) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if !c.IsLeader() {
 		return 0, cluster.ErrNotLeader
 	}
-	c.SetPeerAddr(id, appAddr)
-	f := c.raft.AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout)
+	if appAddr != "" {
+		c.SetPeerAddr(id, appAddr)
+	}
+	f := c.raft.AddNonvoter(raft.ServerID(id), raft.ServerAddress(raftAddr), prevIndex, c.applyTimeout)
 	err := c.waitIndexFuture(ctx, f)
 	c.metrics.events.Inc(evMembership, "add_nonvoter", resultOf(err))
 	if err != nil {
@@ -736,12 +942,30 @@ func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaf
 		return fmt.Errorf("raftcoord: cannot replace active leader %q; transfer leadership first", oldID)
 	}
 
+	if err := c.acquireVoterOp(ctx); err != nil {
+		return err
+	}
+	defer c.releaseVoterOp()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		return cluster.ErrNotLeader
+	}
+
 	cfg, err := c.Configuration()
 	if err != nil {
 		return mapRaftErr(err)
 	}
-	var oldIsVoter bool
+	var (
+		oldIsVoter bool
+		voterCount int
+	)
 	for _, srv := range cfg.Servers {
+		if srv.Suffrage == raft.Voter {
+			voterCount++
+		}
 		if srv.ID == raft.ServerID(oldID) && srv.Suffrage == raft.Voter {
 			oldIsVoter = true
 		}
@@ -752,36 +976,57 @@ func (c *RaftCoordinator) ReplaceVoter(ctx context.Context, oldID, newID, newRaf
 	if !oldIsVoter {
 		return fmt.Errorf("raftcoord: voter %q not found in configuration", oldID)
 	}
+	if voterCount <= 2 {
+		return fmt.Errorf("raftcoord: refusing to replace voter %q while quorum is degraded (%d voters); promote a non-voter first", oldID, voterCount)
+	}
 
 	// Reset any prior match progress for newID before adding it as a learner so
 	// catch-up requires a fresh replication acknowledgement at or past addIdx.
 	c.progress.resetPeer(raft.ServerID(newID))
 
-	addIdx, err := c.addNonvoterWithAddrIndex(ctx, newID, newRaftAddr, newAppAddr)
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+	addIdx, err := c.addNonvoterWithAddrIndexLocked(ctx, newID, newRaftAddr, newAppAddr, 0)
 	if err != nil {
 		return err
 	}
 	targetIndex := max(addIdx, c.raft.CommitIndex())
-	if err := c.waitLearnerCaughtUp(ctx, newID, targetIndex); err != nil {
+	if err := c.waitLearnerCaughtUp(ctx, term, newID, targetIndex); err != nil {
 		return err
+	}
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
 	}
 	c.notifyVoterReplaceStep("nonvoter_caught_up")
 
 	// Remove the old voter BEFORE promoting the caught-up learner so voter
 	// count transitions 3 -> 2 -> 3 and never creates an even 4-voter quorum.
-	if err := c.RemoveServer(ctx, oldID); err != nil {
+	// prevIndex=addIdx atomically fences against any concurrent config change.
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+	rmIdx, err := c.removeServerLocked(ctx, oldID, addIdx)
+	if err != nil {
 		return err
+	}
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
 	}
 	c.notifyVoterReplaceStep("old_removed")
 
-	if err := c.AddVoterWithAddr(ctx, newID, newRaftAddr, newAppAddr); err != nil {
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+	if _, err := c.addVoterLocked(ctx, newID, newRaftAddr, newAppAddr, rmIdx); err != nil {
 		return err
 	}
 	c.notifyVoterReplaceStep("new_promoted")
+	c.syncPromotedVoterMetadata(ctx, term, newID)
 	return nil
 }
 
-func (c *RaftCoordinator) waitLearnerCaughtUp(ctx context.Context, id string, targetIndex uint64) error {
+func (c *RaftCoordinator) waitLearnerCaughtUp(ctx context.Context, term uint64, id string, targetIndex uint64) error {
 	peerID := raft.ServerID(id)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -792,7 +1037,7 @@ func (c *RaftCoordinator) waitLearnerCaughtUp(ctx context.Context, id string, ta
 			return cluster.ErrNotLeader
 		default:
 		}
-		if !c.IsLeader() {
+		if !c.isLeaderForTerm(term) {
 			return cluster.ErrNotLeader
 		}
 
@@ -800,6 +1045,9 @@ func (c *RaftCoordinator) waitLearnerCaughtUp(ctx context.Context, id string, ta
 		if matched >= targetIndex {
 			if err := c.verifyLeader(ctx); err != nil {
 				return err
+			}
+			if !c.isLeaderForTerm(term) {
+				return cluster.ErrNotLeader
 			}
 			cfg, err := c.Configuration()
 			if err != nil {
@@ -863,43 +1111,112 @@ func (c *RaftCoordinator) VoterCount() (int, error) {
 
 // AddVoter adds or promotes a member to a voting Raft peer.
 func (c *RaftCoordinator) AddVoter(ctx context.Context, id, raftAddr string) error {
-	if err := ctx.Err(); err != nil {
+	if err := c.acquireVoterOp(ctx); err != nil {
 		return err
 	}
-	if !c.IsLeader() {
-		return cluster.ErrNotLeader
-	}
-	err := c.waitIndexFuture(ctx, c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
-	c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
+	defer c.releaseVoterOp()
+	_, err := c.addVoterLocked(ctx, id, raftAddr, "", 0)
 	return err
 }
 
 // AddVoterWithAddr registers the peer's application RPC address and adds or
 // promotes it to a voting Raft peer.
 func (c *RaftCoordinator) AddVoterWithAddr(ctx context.Context, id, raftAddr, appAddr string) error {
-	if err := ctx.Err(); err != nil {
+	if err := c.acquireVoterOp(ctx); err != nil {
 		return err
 	}
-	if !c.IsLeader() {
-		return cluster.ErrNotLeader
-	}
-	c.SetPeerAddr(id, appAddr)
-	err := c.waitIndexFuture(ctx, c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, c.applyTimeout))
-	c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
+	defer c.releaseVoterOp()
+	_, err := c.addVoterLocked(ctx, id, raftAddr, appAddr, 0)
 	return err
+}
+
+func (c *RaftCoordinator) addVoterLocked(ctx context.Context, id, raftAddr, appAddr string, prevIndex uint64) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !c.IsLeader() {
+		return 0, cluster.ErrNotLeader
+	}
+	if appAddr != "" {
+		c.SetPeerAddr(id, appAddr)
+	}
+	f := c.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), prevIndex, c.applyTimeout)
+	err := c.waitIndexFuture(ctx, f)
+	c.metrics.events.Inc(evMembership, "add_voter", resultOf(err))
+	if err != nil {
+		return 0, err
+	}
+	return f.Index(), nil
 }
 
 // RemoveServer removes a member from the Raft configuration.
 func (c *RaftCoordinator) RemoveServer(ctx context.Context, id string) error {
-	if err := ctx.Err(); err != nil {
+	if err := c.acquireVoterOp(ctx); err != nil {
 		return err
 	}
-	if !c.IsLeader() {
-		return cluster.ErrNotLeader
-	}
-	err := c.waitIndexFuture(ctx, c.raft.RemoveServer(raft.ServerID(id), 0, c.applyTimeout))
-	c.metrics.events.Inc(evMembership, "remove_server", resultOf(err))
+	defer c.releaseVoterOp()
+	_, err := c.removeServerLocked(ctx, id, 0)
 	return err
+}
+
+func (c *RaftCoordinator) removeServerLocked(ctx context.Context, id string, prevIndex uint64) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !c.IsLeader() {
+		return 0, cluster.ErrNotLeader
+	}
+	f := c.raft.RemoveServer(raft.ServerID(id), prevIndex, c.applyTimeout)
+	err := c.waitIndexFuture(ctx, f)
+	c.metrics.events.Inc(evMembership, "remove_server", resultOf(err))
+	if err != nil {
+		return 0, err
+	}
+	if c.progress != nil {
+		c.progress.resetPeer(raft.ServerID(id))
+	}
+	c.pruneRemovedAddrs()
+	return f.Index(), nil
+}
+
+func (c *RaftCoordinator) pruneRemovedAddrs() {
+	if c == nil || c.raft == nil {
+		return
+	}
+	cfg, err := c.Configuration()
+	if err != nil {
+		return
+	}
+	inRaft := make(map[raft.ServerID]struct{}, len(cfg.Servers))
+	for _, s := range cfg.Servers {
+		inRaft[s.ID] = struct{}{}
+	}
+	if c.progress != nil {
+		c.progress.prunePeers(inRaft)
+	}
+	c.mu.Lock()
+	tbl := c.table
+	if tbl != nil {
+		for id := range c.addrs {
+			if _, member := inRaft[id]; member {
+				continue
+			}
+			if row, ok := tbl.Nodes[string(id)]; ok && row.Removed {
+				delete(c.addrs, id)
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *RaftCoordinator) pruneRemovedState(nowMono time.Duration) {
+	if c == nil {
+		return
+	}
+	if c.leases != nil {
+		c.leases.PruneRemoved(c.Table(), nowMono)
+	}
+	c.pruneRemovedAddrs()
 }
 
 // Snapshot triggers an immediate Raft snapshot of the current routing table.

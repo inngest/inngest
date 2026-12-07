@@ -14,6 +14,15 @@ const (
 	// buffer.  it covers the rec struct.
 	recCost = 512
 
+	// applyMutationOverhead is the fixed byte cost charged per mutation in
+	// Apply batches so metadata-only records (deletes, meta updates, empty
+	// puts) cannot accumulate unbounded Mutation slices in one batch.
+	applyMutationOverhead = 256
+
+	// maxApplyBatchMutations caps the number of mutations packed into a single
+	// Apply batch (except when a single WAL record itself contains more).
+	maxApplyBatchMutations = 4096
+
 	// pooled overlay buffers have capacities from 1<<minBufShift to
 	// 1<<maxPoolBufShift (1 MiB) bytes.  larger payloads allocate exact-sized
 	// buffers so large writes do not round up to the next power of two.
@@ -52,8 +61,11 @@ type rec struct {
 	// Log.Finish.  the rec and its buffer go back to their pools at zero.
 	refs int32
 
-	// older is the previous record of the same key.
+	// older and newer form a doubly-linked list of overlay records for the
+	// same key (st.recs[key] points to the newest record with newer == nil),
+	// allowing O(1) unlinking under the stripe lock.
 	older *rec
+	newer *rec
 	// next is the record after this one in the queue.
 	next *rec
 }
@@ -294,8 +306,7 @@ func (t *Table) stageLocked(st *stripe, r *rec) (Staged, error) {
 	t.enqueueLocked(r, r)
 	t.qmu.Unlock()
 
-	r.older = st.recs[r.key]
-	st.recs[r.key] = r
+	linkRecLocked(st, r)
 	return s, nil
 }
 
@@ -375,8 +386,7 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation) (*rec, Staged, err
 	// stop at last before reading last.next because enqueueLocked can link
 	// later records onto it once qmu is unlocked.
 	for r := first; ; {
-		r.older = st.recs[r.key]
-		st.recs[r.key] = r
+		linkRecLocked(st, r)
 		if r == last {
 			break
 		}
@@ -424,26 +434,39 @@ func (t *Table) release(r *rec) {
 	recPool.Put(r)
 }
 
+// linkRecLocked prepends r as the newest overlay record for r.key.
+// the caller holds st.mu.
+func linkRecLocked(st *stripe, r *rec) {
+	prev := st.recs[r.key]
+	r.older = prev
+	r.newer = nil
+	if prev != nil {
+		prev.newer = r
+	}
+	st.recs[r.key] = r
+}
+
 // unlinkRun removes a consecutive run of records sharing the same key from
-// st.recs under one stripe lock so readers never see a partial WAL record.
+// st.recs in O(1) per record under one stripe lock so readers never see a
+// partial WAL record.
 func (t *Table) unlinkRun(first, last *rec) {
 	st := t.stripeOf(&first.key)
 	st.mu.Lock()
 	for r := first; ; {
-		p := st.recs[r.key]
-		switch {
-		case p == r && r.older == nil:
-			delete(st.recs, r.key)
-		case p == r:
-			st.recs[r.key] = r.older
-		default:
-			for p != nil && p.older != r {
-				p = p.older
-			}
-			if p != nil {
-				p.older = r.older
+		if r.newer != nil {
+			r.newer.older = r.older
+		} else if st.recs[r.key] == r {
+			if r.older == nil {
+				delete(st.recs, r.key)
+			} else {
+				st.recs[r.key] = r.older
 			}
 		}
+		if r.older != nil {
+			r.older.newer = r.newer
+		}
+		r.older = nil
+		r.newer = nil
 		if r == last {
 			break
 		}
@@ -566,8 +589,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 		st := t.stripeOf(&runFirst.key)
 		st.mu.Lock()
 		for p := runFirst; ; p = p.next {
-			p.older = st.recs[p.key]
-			st.recs[p.key] = p
+			linkRecLocked(st, p)
 			if p == runLast {
 				break
 			}
@@ -662,14 +684,16 @@ func (t *Table) Apply(lsn uint64) error {
 	}
 
 	for {
-		// the batch ends at the byte bound, and only between two LSNs.  the
-		// mutations of one WAL record must reach the engine in one Apply.
+		// the batch ends at the byte or mutation-count bound, and only between
+		// two LSNs.  the mutations of one WAL record must reach the engine in
+		// one Apply.
 		t.batch = t.batch[:0]
 		size := 0
 		var last *rec
 		t.qmu.Lock()
 		for r := t.head; r != nil && r.lsn <= target; r = r.next {
-			if last != nil && r.lsn != last.lsn && size+len(r.val) > t.batchBytes {
+			mutBytes := len(r.val) + applyMutationOverhead
+			if last != nil && r.lsn != last.lsn && (size+mutBytes > t.batchBytes || len(t.batch) >= maxApplyBatchMutations) {
 				break
 			}
 			t.batch = append(t.batch, Mutation{
@@ -681,7 +705,7 @@ func (t *Table) Apply(lsn uint64) error {
 				ItemID:    r.itemID,
 				Value:     r.val,
 			})
-			size += len(r.val)
+			size += mutBytes
 			last = r
 		}
 		first := t.head
@@ -693,6 +717,11 @@ func (t *Table) Apply(lsn uint64) error {
 		t.batch = t.coalesceValueBatch(t.batch)
 		err := t.eng.Apply(t.batch, last.lsn)
 		clear(t.batch)
+		if cap(t.batch) > 2*maxApplyBatchMutations {
+			// Release oversized scratch backing array after an unusually large
+			// single-LSN record so it is not pinned indefinitely.
+			t.batch = nil
+		}
 		if err != nil {
 			return err
 		}
@@ -766,4 +795,8 @@ func (t *Table) Truncate(lsn uint64) {
 	if dropFirst != nil {
 		t.unlinkAndReleaseRange(dropFirst, dropLast)
 	}
+	// Advance truncateGen after unlinking while still holding cmu so any reader
+	// that observed pre-truncate overlay or commit state sees a changed
+	// generation even if a subsequent re-commit restores the same committed LSN.
+	t.truncateGen.Add(1)
 }

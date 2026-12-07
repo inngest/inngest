@@ -26,7 +26,8 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 
-	// 1. NewNode rejects non-positive KeyTTL or ClaimTTL with statestore.ErrInvalidArg.
+	// 1. NewNode rejects non-positive KeyTTL with statestore.ErrInvalidArg,
+	// while deprecated ClaimTTL is optional and accepted at <= 0.
 	badCases := []struct {
 		name     string
 		keyTTL   time.Duration
@@ -35,8 +36,6 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 		{name: "both_zero", keyTTL: 0, claimTTL: 0},
 		{name: "key_ttl_zero", keyTTL: 0, claimTTL: 5 * time.Minute},
 		{name: "key_ttl_negative", keyTTL: -time.Second, claimTTL: 5 * time.Minute},
-		{name: "claim_ttl_zero", keyTTL: 24 * time.Hour, claimTTL: 0},
-		{name: "claim_ttl_negative", keyTTL: 24 * time.Hour, claimTTL: -time.Second},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,6 +55,91 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 			}
 		})
 	}
+	t.Run("claim_ttl_optional_zero", func(t *testing.T) {
+		n, err := cluster.NewNode(cluster.NodeConfig{
+			NodeID:   "n-ok",
+			Addr:     "n-ok:9000",
+			WALFS:    sim.NewSimFS(sim.NewRand(2)),
+			Clock:    clk,
+			KeyTTL:   24 * time.Hour,
+			ClaimTTL: 0,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(claim_ttl=0) err = %v, want nil", err)
+		}
+		_ = n.Close()
+	})
+
+	t.Run("run_sizing_and_budget_validation", func(t *testing.T) {
+		perShard, err := engine.EstimateInitialRunIndexBytes(1024, 0, 4)
+		if err != nil {
+			t.Fatalf("EstimateInitialRunIndexBytes: %v", err)
+		}
+		if err := cluster.ValidateRunIndexBudget(perShard*2, 1024, 4, 2); err != nil {
+			t.Fatalf("ValidateRunIndexBudget exact fit failed: %v", err)
+		}
+		if err := cluster.ValidateRunIndexBudget(perShard*2-1, 1024, 4, 2); !errors.Is(err, statestore.ErrInvalidArg) {
+			t.Fatalf("ValidateRunIndexBudget under-budget err = %v, want ErrInvalidArg", err)
+		}
+		// Reject invalid Run config in NewNode.
+		n, err := cluster.NewNode(cluster.NodeConfig{
+			NodeID:           "n-bad-hwm",
+			Addr:             "n-bad-hwm:9000",
+			WALFS:            sim.NewSimFS(sim.NewRand(3)),
+			Clock:            clk,
+			KeyTTL:           time.Hour,
+			RunHighWaterMark: 1.5,
+		})
+		if n != nil {
+			_ = n.Close()
+		}
+		if !errors.Is(err, statestore.ErrInvalidArg) {
+			t.Fatalf("NewNode(RunHighWaterMark=1.5) err = %v, want ErrInvalidArg", err)
+		}
+
+		// Verify Run sizing options forward into mounted Run shards.
+		coord2 := cluster.NewMemCoordinator(clk)
+		defer func() { _ = coord2.Close() }()
+		if _, err := coord2.Propose(ctx, cluster.Command{
+			Type:         cluster.CmdInit,
+			Nodes:        []cluster.NodeRow{{ID: "n-sized", Addr: "n-sized:9000", AZ: "az-a", BootID: "b1", Voter: true}},
+			RF:           1,
+			NumRunShards: 1,
+		}); err != nil {
+			t.Fatalf("CmdInit: %v", err)
+		}
+		mt2 := cluster.NewMemTransport(clk)
+		n2, err := cluster.NewNode(cluster.NodeConfig{
+			NodeID:              "n-sized",
+			Addr:                "n-sized:9000",
+			BootID:              "b1",
+			RF:                  1,
+			DataDir:             t.TempDir(),
+			Clock:               clk,
+			Coordinator:         coord2,
+			Transport:           mt2.Client("n-sized:9000"),
+			KeyTTL:              time.Hour,
+			RunMaxRuns:          1024,
+			RunIndexSprigs:      4,
+			RunArenaBytes:       2 * engine.SlabSize,
+			RunFlushAge:         30 * time.Second,
+			RunHighWaterMark:    0.7,
+			RunMaintInterval:    -1, // disable background ticks on SimClock
+			RunIndexBudgetBytes: perShard,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(n-sized): %v", err)
+		}
+		defer func() { _ = n2.Close() }()
+		shards := n2.AllShardsDebug()
+		if len(shards) != 1 {
+			t.Fatalf("expected 1 mounted run shard, got %d", len(shards))
+		}
+		if shards[0].RunIndexBytes != perShard || shards[0].HotSlabCapacity != 2*engine.SlabSize {
+			t.Fatalf("mounted Run shard sizing mismatch: bytes=%d (want %d), slabCap=%d (want %d)",
+				shards[0].RunIndexBytes, perShard, shards[0].HotSlabCapacity, 2*engine.SlabSize)
+		}
+	})
 
 	// 2. NodeConfig.KeyTTL and NodeConfig.ClaimTTL override any WithKeyTTL/WithClaimTTL
 	// passed inside EngineOpts so run shards and idem shards never diverge.
@@ -98,7 +182,6 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 			engine.WithArenaBytes(16 << 20),
 			engine.WithMaxRuns(256),
 			engine.WithKeyTTL(48 * time.Hour),
-			engine.WithClaimTTL(48 * time.Hour),
 		},
 	})
 	if err != nil {
@@ -142,17 +225,8 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 		Tenant:     statev2.Tenant{AccountID: acct, EnvID: env, AppID: app},
 	}
 
-	// Acquire a fencing lease on the run shard: must expire after nodeClaimTTL (2m),
-	// NOT after EngineOpts' 48h.
-	var claimKey statestore.Key128
-	copy(claimKey[:], run1.RunID[:])
-	lease1, err := eng.AcquireLease(ctx, claimKey)
-	if err != nil || !lease1.Acquired {
-		t.Fatalf("AcquireLease #1 = (%+v, %v), want acquired", lease1, err)
-	}
-
-	// Create a run with a local key on the run shard and claim a key on the idem shard:
-	// both must expire after nodeKeyTTL (10m), NOT after EngineOpts' 48h.
+	// Create a run on the run shard and claim a key on the idem shard:
+	// the idem shard key must expire after nodeKeyTTL (10m), NOT after EngineOpts' 48h.
 	if _, err := extCreate(ctx, eng, statev2.CreateState{
 		Metadata: statev2.Metadata{
 			ID:     run1,
@@ -166,41 +240,23 @@ func TestNewNodeTTLValidationAndOverridesEngineOpts(t *testing.T) {
 		t.Fatalf("idemStore.Claim = (%v, %v), want Created", st, err)
 	}
 
-	// Advance past nodeClaimTTL (2m) but before nodeKeyTTL (10m): lease expires, keys stay live.
+	// Advance 3m (< nodeKeyTTL 10m): idem key stays live.
 	// Refresh node heartbeat report after the simulated clock jump so the shard lease stays valid.
 	clk.Advance(3 * time.Minute)
 	if _, err := n1.SendReport(ctx); err != nil {
 		t.Fatalf("SendReport after 3m: %v", err)
 	}
-	lease2, err := eng.AcquireLease(ctx, claimKey)
-	if err != nil || !lease2.Acquired {
-		t.Fatalf("AcquireLease after 3m (> nodeClaimTTL 2m) = (%+v, %v), want acquired", lease2, err)
-	}
 	if _, st := idemStore.Lookup(acct.String(), "override-key"); st != cluster.IdemClaimExists {
 		t.Fatalf("idemStore key at 3m = %v, want Exists", st)
 	}
 
-	// Advance past nodeKeyTTL (10m): both run-shard local key and idem-shard key expire.
+	// Advance past nodeKeyTTL (10m): idem-shard key expires.
 	clk.Advance(8 * time.Minute)
 	if _, err := n1.SendReport(ctx); err != nil {
 		t.Fatalf("SendReport after 11m: %v", err)
 	}
 	if _, st := idemStore.Lookup(acct.String(), "override-key"); st != cluster.IdemClaimNotFound {
 		t.Fatalf("idemStore key at 11m (> nodeKeyTTL 10m) = %v, want NotFound", st)
-	}
-	run2 := statev2.ID{
-		RunID:      ulid.MustNew(uint64(clk.NowMS())+1, nil),
-		FunctionID: fn,
-		Tenant:     statev2.Tenant{AccountID: acct, EnvID: env, AppID: app},
-	}
-	if _, err := extCreate(ctx, eng, statev2.CreateState{
-		Metadata: statev2.Metadata{
-			ID:     run2,
-			Config: *statev2.InitConfig(&statev2.Config{FunctionVersion: 1, Idempotency: "override-key"}),
-		},
-		Events: []json.RawMessage{json.RawMessage(`{"name":"e2"}`)},
-	}); err != nil {
-		t.Fatalf("Create run2 with expired local key at 11m (> nodeKeyTTL 10m): %v", err)
 	}
 }
 
@@ -277,7 +333,6 @@ func newTombstoneOwnerCluster(t *testing.T, numRunShards, numIdemShards int) *to
 			EngineOpts: []engine.Option{
 				engine.WithArenaBytes(16 << 20),
 				engine.WithMaxRuns(512),
-				engine.WithAuxMaxEntries(1024),
 			},
 		})
 		if err != nil {
@@ -467,17 +522,8 @@ func runMigratedDeleteOwnerCheck(t *testing.T, wantSameShard bool) {
 		t.Fatalf("Create(runC, K) err = %v, want statestore.ErrAlreadyExists (NOT ErrTombstoned)", err)
 	}
 
-	// 7. Also verify direct local lookup on Run B's RunShard engine still sees K live for Run B.
-	engB := tc.nodes[shardB.Primary].Engine(shardB.ShardID)
-	localRes, err := engB.LookupLocalKey(ctx, keysB.LocalKeys[0])
-	if err != nil {
-		t.Fatalf("LookupLocalKey on shardB: %v", err)
-	}
-	if localRes.Status != statestore.TTLKeyExists || localRes.Value != runB.RunID {
-		t.Fatalf("shardB LookupLocalKey = %+v, want Status=TTLKeyExists Value=%v", localRes, runB.RunID)
-	}
-
-	// 8. Run B itself must still exist and be readable.
+	// 7. Run B itself must still exist and be readable.
+	_ = keysB
 	if ex, err := tc.client.RecordExists(ctx, runB.RunID); err != nil || !ex {
 		t.Fatalf("Exists(runB) = (%v, %v), want (true, nil)", ex, err)
 	}
