@@ -1559,81 +1559,84 @@ func (r *Replica) keepCommitTrackingEnabled() {
 // CheckPrimaryRead verifies that this replica is currently an open primary with
 // a valid monotonic lease. Lock-free on the hot data plane.
 func (r *Replica) CheckPrimaryRead() error {
-	return r.checkPrimary("read")
+	_, err := r.checkPrimaryTerm("read")
+	return err
+}
+
+// CheckPrimaryReadTerm verifies that this replica is currently an open primary
+// with a valid monotonic lease and returns the primary's term from the same
+// lock-free check. Callers pass the returned term into recheckRead to detect
+// cross-term ABA transitions (Term 1 -> Term 2 -> Term 3) across a read.
+func (r *Replica) CheckPrimaryReadTerm() (uint64, error) {
+	return r.checkPrimaryTerm("read")
 }
 
 // CheckPrimaryWrite verifies that this replica is currently an open primary
 // with a valid monotonic lease. Lock-free on the hot data plane.
 func (r *Replica) CheckPrimaryWrite() error {
-	return r.checkPrimary("write")
+	_, err := r.checkPrimaryTerm("write")
+	return err
 }
 
-func (r *Replica) checkPrimary(op string) error {
-	ps := r.primarySnap.Load()
-	var (
-		mode        ReplicaMode
-		primaryNode string
-		primaryAddr string
-		epoch       uint64
-		term        uint64
-		tableVer    uint64
-	)
-	if ps != nil {
-		mode = ps.mode
-		primaryNode = ps.primaryNode
-		primaryAddr = ps.primaryAddr
-		epoch = ps.epoch
-		term = ps.term
-		tableVer = ps.tableVersion
+func (r *Replica) notPrimaryErr(ps *replicaPrimarySnap, reason string) *NotPrimaryError {
+	npe := &NotPrimaryError{
+		ShardID: r.shardID,
+		Reason:  reason,
 	}
+	if ps != nil {
+		npe.PrimaryNode = ps.primaryNode
+		npe.PrimaryAddr = ps.primaryAddr
+		npe.Epoch = ps.epoch
+		npe.Term = ps.term
+		npe.TableVersion = ps.tableVersion
+	}
+	return npe
+}
 
+func (r *Replica) checkPrimaryTerm(op string) (uint64, error) {
 	// Read-only check: never mutate r.open from a snapshot that a concurrent
 	// promotion or lease renewal on the event loop may have already superseded.
-	if mode != ModePrimary {
-		return &NotPrimaryError{
-			ShardID:      r.shardID,
-			PrimaryNode:  primaryNode,
-			PrimaryAddr:  primaryAddr,
-			Epoch:        epoch,
-			Term:         term,
-			TableVersion: tableVer,
-			Reason:       fmt.Sprintf("%s rejected in mode %s", op, mode),
-		}
-	}
+	//
+	// Check lease and open before loading primarySnap so a goroutine preempted
+	// inside recheckRead across Term 1 -> Term 2 -> Term 3 cannot pair a stale
+	// Term-1 primarySnap with a fresh Term-3 lease/open flag. Any Term-3 lease
+	// renewal happens-after startPromotionLocked publishes the non-Term-1
+	// primarySnap, so the snapshot loaded below is guaranteed to reflect at
+	// least the term of the lease that passed.
 	if !r.lease.Valid(r.cfg.Clock.MonoNow()) {
-		return &NotPrimaryError{
-			ShardID:      r.shardID,
-			PrimaryNode:  primaryNode,
-			PrimaryAddr:  primaryAddr,
-			Epoch:        epoch,
-			Term:         term,
-			TableVersion: tableVer,
-			Reason:       fmt.Sprintf("%s rejected: monotonic lease expired", op),
+		ps := r.primarySnap.Load()
+		if ps == nil || ps.mode != ModePrimary {
+			mode := ModeInit
+			if ps != nil {
+				mode = ps.mode
+			}
+			return 0, r.notPrimaryErr(ps, fmt.Sprintf("%s rejected in mode %s", op, mode))
 		}
+		return 0, r.notPrimaryErr(ps, fmt.Sprintf("%s rejected: monotonic lease expired", op))
 	}
 	if err := r.storeUnhealthy(); err != nil {
-		return &NotPrimaryError{
-			ShardID:      r.shardID,
-			PrimaryNode:  primaryNode,
-			PrimaryAddr:  primaryAddr,
-			Epoch:        epoch,
-			Term:         term,
-			TableVersion: tableVer,
-			Reason:       fmt.Sprintf("%s rejected: store unhealthy: %v", op, err),
-		}
+		return 0, r.notPrimaryErr(r.primarySnap.Load(), fmt.Sprintf("%s rejected: store unhealthy: %v", op, err))
 	}
 	if !r.open.Load() {
-		return &NotPrimaryError{
-			ShardID:      r.shardID,
-			PrimaryNode:  primaryNode,
-			PrimaryAddr:  primaryAddr,
-			Epoch:        epoch,
-			Term:         term,
-			TableVersion: tableVer,
-			Reason:       fmt.Sprintf("%s rejected: replica not open", op),
+		ps := r.primarySnap.Load()
+		if ps == nil || ps.mode != ModePrimary {
+			mode := ModeInit
+			if ps != nil {
+				mode = ps.mode
+			}
+			return 0, r.notPrimaryErr(ps, fmt.Sprintf("%s rejected in mode %s", op, mode))
 		}
+		return 0, r.notPrimaryErr(ps, fmt.Sprintf("%s rejected: replica not open", op))
 	}
-	return nil
+	ps := r.primarySnap.Load()
+	if ps == nil || ps.mode != ModePrimary {
+		mode := ModeInit
+		if ps != nil {
+			mode = ps.mode
+		}
+		return 0, r.notPrimaryErr(ps, fmt.Sprintf("%s rejected in mode %s", op, mode))
+	}
+	return ps.term, nil
 }
 
 // ApplyTable reconciles this replica's role, replication membership, term

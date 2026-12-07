@@ -2828,14 +2828,14 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 
 // --- Client RPC Dispatch (32..63) ---
 
-func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write bool) (*mountedShard, *Table, error) {
+func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		if runID != (ulid.ULID{}) {
 			if expected, _, ok := tbl.RouteRun(runID); ok && expected.ShardID != hdr.ShardID {
-				return nil, tbl, &WrongShardError{
+				return nil, tbl, 0, &WrongShardError{
 					ShardID:         hdr.ShardID,
 					ExpectedShardID: expected.ShardID,
 					TableVersion:    tableVer,
@@ -2855,7 +2855,7 @@ func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write b
 				expectedID = expected.ShardID
 			}
 		}
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
@@ -2865,23 +2865,24 @@ func (n *Node) validateRunShardAccess(hdr ClientHeader, runID ulid.ULID, write b
 
 	if write {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return ms, tbl, err
+			return ms, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return ms, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return ms, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
-func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey string, write bool) (*mountedShard, *Table, error) {
+func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey string, write bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		if expected, ok := tbl.RouteIdem(accountID, idemKey); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, &WrongShardError{
+			return nil, tbl, 0, &WrongShardError{
 				ShardID:         hdr.ShardID,
 				ExpectedShardID: expected.ShardID,
 				TableVersion:    tableVer,
@@ -2900,7 +2901,7 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 				expectedID = expected.ShardID
 			}
 		}
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
@@ -2910,23 +2911,38 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 
 	if write {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return ms, tbl, err
+			return ms, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return ms, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return ms, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
-// recheckRead checks the primary lease and the store fence again after a
-// read returns.  a read can wait for a commit or a cold block read, and a new
-// primary can commit writes after this lease expires.  a read that ends
-// without a valid lease returns that error and not its data.
-func recheckRead(ms *mountedShard, err error) error {
-	if leaseErr := ms.replica.CheckPrimaryRead(); leaseErr != nil {
+// recheckRead checks the primary lease, primary term continuity, and store
+// fence again after a read returns. A read can wait for a commit or a cold
+// block read, and a new primary can commit writes after this lease expires —
+// even if this node later regains primaryship in a higher term (Term 1 ->
+// Term 2 -> Term 3 ABA) with a fresh valid lease and an unfenced store.
+// Comparing term (not epoch) rejects cross-term ABA reads while still allowing
+// safe same-term membership epoch bumps.
+func recheckRead(ms *mountedShard, termBefore uint64, err error) error {
+	termAfter, leaseErr := ms.replica.CheckPrimaryReadTerm()
+	if leaseErr != nil {
 		return leaseErr
+	}
+	if termBefore != 0 && termAfter != termBefore {
+		npe := ms.replica.notPrimaryErr(
+			ms.replica.primarySnap.Load(),
+			fmt.Sprintf("read term changed from %d to %d", termBefore, termAfter),
+		)
+		if npe.Term == 0 {
+			npe.Term = termAfter
+		}
+		return npe
 	}
 	if ms.replica.store.IsFenced() {
 		return engine.ErrFenced
@@ -3080,7 +3096,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.Req.ID,
 			hasRunID:   true,
 		}
-		ms, tbl, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		ms, tbl, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3135,14 +3151,14 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:     req.ID,
 			hasRunID:  true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
 			return msgID, EncodeBoolResp(false, err), out, nil
 		}
 		ok, err := ms.eng.RecordExists(ctx, req.ID)
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			ok = false
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -3164,7 +3180,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:     req.ID,
 			hasRunID:  true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3175,7 +3191,10 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			sec.Items = map[string][]byte{}
 			err = nil
 		}
-		err = n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			sec = statestore.RecordSections{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		b := EncodeByteMapResp(sec.Items, err)
 		if err == nil {
@@ -3194,14 +3213,17 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:     req.ID,
 			hasRunID:  true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
 			return msgID, EncodeByteMapResp(nil, err), out, nil
 		}
 		items, err := ms.eng.LoadItemsByID(ctx, req.ID, req.ItemIDs)
-		err = n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			items = nil
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		b := EncodeByteMapResp(items, err)
 		if err == nil {
@@ -3220,14 +3242,17 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:     req.ID,
 			hasRunID:  true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, false)
+		ms, _, termBefore, err := n.validateRunShardAccess(req.Header, req.ID, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
 			return msgID, EncodeLoadSectionsResp(req.Mask, statestore.RecordSections{}, err), out, nil
 		}
 		sec, err := ms.eng.LoadSections(ctx, req.ID, req.Mask)
-		err = n.mapFencedError(req.Header.ShardID, recheckRead(ms, err))
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			sec = statestore.RecordSections{}
+		}
+		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		b := EncodeLoadSectionsResp(req.Mask, sec, err)
 		if err == nil {
@@ -3247,7 +3272,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.Req.ID,
 			hasRunID:   true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3270,7 +3295,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.ID,
 			hasRunID:   true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3292,7 +3317,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.ID,
 			hasRunID:   true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3314,7 +3339,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.ID,
 			hasRunID:   true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3336,7 +3361,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.ID,
 			hasRunID:   true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3358,7 +3383,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.Req.ID,
 			hasRunID:   true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3389,7 +3414,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			runID:      req.Req.ID,
 			hasRunID:   true,
 		}
-		ms, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
+		ms, _, _, err := n.validateRunShardAccess(req.Header, req.Req.ID, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3422,7 +3447,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			namespace:  "idem",
 			key:        req.IdemKey,
 		}
-		ms, tbl, err := n.validateIdemShardAccess(req.Header, req.AccountID, req.IdemKey, true)
+		ms, tbl, _, err := n.validateIdemShardAccess(req.Header, req.AccountID, req.IdemKey, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3470,7 +3495,7 @@ func (n *Node) dispatchSubRecordOp(ctx context.Context, msgID uint8, payload []b
 		runID:      req.ID,
 		hasRunID:   true,
 	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	out.ms = ms
 	if err != nil {
 		out.wireErr = err
@@ -3505,7 +3530,7 @@ func (n *Node) dispatchMailboxOp(ctx context.Context, msgID uint8, payload []byt
 		runID:      req.ID,
 		hasRunID:   true,
 	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
+	ms, _, _, err := n.validateRunShardAccess(req.Header, req.ID, true)
 	out.ms = ms
 	if err != nil {
 		out.wireErr = err
@@ -3561,7 +3586,7 @@ func (n *Node) dispatchFinalizationClaim(ctx context.Context, msgID uint8, paylo
 			Err: EncodeWireError(err),
 		}), out, nil
 	}
-	ms, _, err := n.validateRunShardAccess(req.Header, req.RouteID, true)
+	ms, _, _, err := n.validateRunShardAccess(req.Header, req.RouteID, true)
 	out.ms = ms
 	if err != nil {
 		out.wireErr = err
@@ -3596,14 +3621,14 @@ func (n *Node) dispatchIdemLookup(ctx context.Context, msgID uint8, req IdemLook
 		namespace: "idem",
 		key:       req.Key,
 	}
-	ms, _, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
+	ms, _, termBefore, err := n.validateIdemShardAccess(req.Header, req.Namespace, req.Key, false)
 	out.ms = ms
 	if err != nil {
 		out.wireErr = err
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil
 	}
 	runID, status, err := ms.idem.LookupContext(ctx, req.Namespace, req.Key)
-	if err = recheckRead(ms, err); err != nil {
+	if err = recheckRead(ms, termBefore, err); err != nil {
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		return msgID, EncodeIdemClaimResp(IdemClaimResp{Err: EncodeWireError(err)}), out, nil

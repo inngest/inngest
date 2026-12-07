@@ -1017,7 +1017,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 
 	// 1. Key routing to a different shard -> WrongShardError with expected shard ID.
 	t.Run("wrong shard routing returns WrongShardError with expected shard", func(t *testing.T) {
-		_, _, err := n1.validateKVShardAccess(ClientHeader{ShardID: kvFollowerSID}, keyOnPrimary, true)
+		_, _, _, err := n1.validateKVShardAccess(ClientHeader{ShardID: kvFollowerSID}, keyOnPrimary, true)
 		var wse *WrongShardError
 		require.ErrorAs(t, err, &wse)
 		require.Equal(t, kvFollowerSID, wse.ShardID)
@@ -1132,7 +1132,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 			{name: "run shard", sid: runSID},
 			{name: "idem shard", sid: idemSID},
 		} {
-			_, _, accessErr := n1.validateKVShardAccess(ClientHeader{ShardID: nonKV.sid}, keyOnPrimary, true)
+			_, _, _, accessErr := n1.validateKVShardAccess(ClientHeader{ShardID: nonKV.sid}, keyOnPrimary, true)
 			var wse *WrongShardError
 			require.ErrorAs(t, accessErr, &wse, nonKV.name)
 			require.Equal(t, nonKV.sid, wse.ShardID)
@@ -1161,7 +1161,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 			},
 		}
 		for _, sid := range []uint32{runSID, idemSID} {
-			_, _, err := nNoTbl.validateKVShardAccess(ClientHeader{ShardID: sid}, keyOnPrimary, false)
+			_, _, _, err := nNoTbl.validateKVShardAccess(ClientHeader{ShardID: sid}, keyOnPrimary, false)
 			var wse *WrongShardError
 			require.ErrorAs(t, err, &wse)
 			require.Contains(t, wse.Reason, "kv shard not mounted")
@@ -1276,7 +1276,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 		n1.mu.RLock()
 		msP := n1.replicas[kvPrimarySID]
 		n1.mu.RUnlock()
-		require.ErrorIs(t, recheckRead(msP, nil), ErrNotPrimary)
+		require.ErrorIs(t, recheckRead(msP, 1, nil), ErrNotPrimary)
 		_ = slices.Contains(tbl.KVShardIDs, kvPrimarySID)
 	})
 }

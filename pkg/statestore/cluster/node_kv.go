@@ -859,13 +859,13 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 	}
 }
 
-func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite bool) (*mountedShard, *Table, error) {
+func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite bool) (*mountedShard, *Table, uint64, error) {
 	tbl := n.currentTable()
 	var tableVer uint64
 	if tbl != nil {
 		tableVer = tbl.Version
 		if expected, ok := tbl.RouteKVKey(key); ok && expected.ShardID != hdr.ShardID {
-			return nil, tbl, &WrongShardError{
+			return nil, tbl, 0, &WrongShardError{
 				ShardID:         hdr.ShardID,
 				ExpectedShardID: expected.ShardID,
 				TableVersion:    tableVer,
@@ -884,7 +884,7 @@ func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite 
 				expectedID = expected.ShardID
 			}
 		}
-		return nil, tbl, &WrongShardError{
+		return nil, tbl, 0, &WrongShardError{
 			ShardID:         hdr.ShardID,
 			ExpectedShardID: expectedID,
 			TableVersion:    tableVer,
@@ -894,14 +894,15 @@ func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite 
 
 	if isWrite {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return ms, tbl, err
+			return ms, tbl, 0, err
 		}
-	} else {
-		if err := ms.replica.CheckPrimaryRead(); err != nil {
-			return ms, tbl, err
-		}
+		return ms, tbl, 0, nil
 	}
-	return ms, tbl, nil
+	term, err := ms.replica.CheckPrimaryReadTerm()
+	if err != nil {
+		return ms, tbl, 0, err
+	}
+	return ms, tbl, term, nil
 }
 
 // acquireKVBulkReadSem claims a per-shard bulk read slot without blocking so a
@@ -945,7 +946,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
 		}
 		out := kvOutcomeForKey(req.Key)
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, false)
+		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -994,7 +995,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			}
 			return getErr
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			err = n.mapFencedError(req.Header.ShardID, err)
 			out.wireErr = err
 			b, errEnc := EncodeKVGetResp(KVGetResp{
@@ -1016,7 +1017,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(req.Value))
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1051,7 +1052,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1080,7 +1081,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1105,7 +1106,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(req.Item.Value))
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1141,7 +1142,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
 		}
 		out := kvOutcomeForKey(req.Key)
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, false)
+		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1173,7 +1174,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			)
 			return peekErr
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			items = nil
 			meta = kvstore.Meta{}
 			truncated = false
@@ -1204,7 +1205,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1234,7 +1235,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1258,7 +1259,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
 		}
 		out := kvOutcomeForKey(req.Key)
-		ms, _, err := n.validateKVShardAccess(req.Header, req.Key, false)
+		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1271,7 +1272,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			stat, statErr = kvTbl.Stat(ctx, req.Key)
 			return statErr
 		})
-		if err = recheckRead(ms, err); err != nil {
+		if err = recheckRead(ms, termBefore, err); err != nil {
 			stat = kvstore.ListStat{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
