@@ -18,11 +18,12 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/state"
+	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore/statestoretest"
-	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -54,6 +55,9 @@ type gateNodeDisk struct {
 	// walWrap, when set, wraps the shared WAL file store that createNode
 	// gives the node.  nil gives the SimFS.
 	walWrap func(fs sys.FileStore) sys.FileStore
+	// pebbleFS, when non-nil, backs Pebble-mounted KV shards on a crashable
+	// in-memory VFS so simulated power loss drops unflushed memtables.
+	pebbleFS *vfs.MemFS
 }
 
 func newGateNodeDisk(seed uint64) *gateNodeDisk {
@@ -62,6 +66,15 @@ func newGateNodeDisk(seed uint64) *gateNodeDisk {
 		walFS:  sim.NewSimFS(sim.NewRand(seed)),
 		shards: make(map[uint32]*gateShardFS),
 	}
+}
+
+func (d *gateNodeDisk) currentPebbleFS() vfs.FS {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pebbleFS == nil {
+		return nil
+	}
+	return d.pebbleFS
 }
 
 func (d *gateNodeDisk) shardFactory() cluster.ShardFSFactory {
@@ -97,6 +110,9 @@ func (d *gateNodeDisk) shardFactory() cluster.ShardFSFactory {
 func (d *gateNodeDisk) crashAll(mode sim.PowerLossMode) {
 	d.walFS.Crash(mode)
 	d.mu.Lock()
+	if d.pebbleFS != nil {
+		d.pebbleFS = d.pebbleFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+	}
 	shards := make([]*gateShardFS, 0, len(d.shards))
 	for _, s := range d.shards {
 		shards = append(shards, s)
@@ -209,14 +225,23 @@ type gateClusterOpts struct {
 	traceSink       func(cluster.TraceEvent)
 
 	// the fields below default to zero, which keeps the node defaults.
-	numKVShards         int
-	walKeepReplayBytes  int64
-	runIndexBudgetBytes int64
-	runMaxRuns          int
-	runIndexSprigs      int
-	runFlushAge         time.Duration
-	runMaintInterval    time.Duration
-	ackTimeout          time.Duration
+	numKVShards                int
+	kvPebble                   bool
+	kvCacheBytes               int64
+	kvMemTableBytes            int
+	kvMinBlockCacheBytes       int64
+	kvOverlayBytes             int64
+	kvOverlayPressureBytes     int64
+	kvCommitPersistInterval    time.Duration
+	kvCommitPersistMinInterval time.Duration
+	kvSweepInterval            time.Duration
+	walKeepReplayBytes         int64
+	runIndexBudgetBytes        int64
+	runMaxRuns                 int
+	runIndexSprigs             int
+	runFlushAge                time.Duration
+	runMaintInterval           time.Duration
+	ackTimeout                 time.Duration
 	// walFSCapacityBytes caps the shared WAL SimFS of each node.
 	// shardFSCapacityBytes caps each cold, aux and catchup SimFS of each node.
 	// a write past the cap fails with sim.ErrNoSpace.
@@ -545,6 +570,16 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		RunMaintInterval:    gc.opts.runMaintInterval,
 		AckTimeout:          gc.opts.ackTimeout,
 
+		KVPebbleFS:                 disk.currentPebbleFS(),
+		KVCacheBytes:               gc.opts.kvCacheBytes,
+		KVMemTableBytes:            gc.opts.kvMemTableBytes,
+		KVMinBlockCacheBytes:       gc.opts.kvMinBlockCacheBytes,
+		KVOverlayBytes:             gc.opts.kvOverlayBytes,
+		KVOverlayPressureBytes:     gc.opts.kvOverlayPressureBytes,
+		KVCommitPersistInterval:    gc.opts.kvCommitPersistInterval,
+		KVCommitPersistMinInterval: gc.opts.kvCommitPersistMinInterval,
+		KVSweepInterval:            gc.opts.kvSweepInterval,
+
 		KeyTTL:   24 * time.Hour,
 		ClaimTTL: 24 * time.Hour,
 	})
@@ -575,6 +610,9 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 // newNodeDisk makes a node disk with the SimFS caps from gc.opts.
 func (gc *gateCluster) newNodeDisk(seed uint64) *gateNodeDisk {
 	d := newGateNodeDisk(seed)
+	if gc.opts.kvPebble {
+		d.pebbleFS = vfs.NewCrashableMem()
+	}
 	if gc.opts.walFSCapacityBytes > 0 {
 		d.walFS.SetCapacityLimit(gc.opts.walFSCapacityBytes)
 	}

@@ -24,8 +24,8 @@ import (
 	"unsafe"
 
 	"github.com/inngest/inngest/pkg/execution/state"
-	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
@@ -104,7 +104,17 @@ const (
 	// catchup WAL keeps at most this many records that it did not replay.
 	acceptPreCloseRecords = 32
 	// acceptKVKeys is the number of kv keys that the writer sets in turn.
-	acceptKVKeys = 32
+	acceptKVKeys  = 32
+	acceptKVLists = 8
+	// tiny KV production-shape limits: real Pebble with 1 MiB memtables,
+	// 16 MiB shared cache, 64 KiB overlay budget, and 8 KiB early persist
+	// wake threshold so KV overlay pressure and Pebble flushes/checkpoints
+	// are crossed on every seed.
+	acceptKVOverlayBytes         = 64 << 10
+	acceptKVOverlayPressureBytes = 8 << 10
+	acceptKVMemTableBytes        = 1 << 20
+	acceptKVCacheBytes           = 16 << 20
+	acceptKVMinBlockCacheBytes   = 4 << 20
 	// acceptReplaySyncDelay is the wait of each node WAL Fdatasync of the
 	// slow replay follower while it replays its catchup WAL.
 	acceptReplaySyncDelay = 500 * time.Millisecond
@@ -156,11 +166,21 @@ type acceptRun struct {
 // value.  maybe has the values of the writes after it that failed, because
 // each of them can be stored or not.
 type acceptKV struct {
-	key     kvstore.Key
-	acked   []byte
-	ackedOK bool
-	ackedAt time.Duration
-	maybe   [][]byte
+	key          kvstore.Key
+	acked        []byte
+	ackedOK      bool
+	ackedAt      time.Duration
+	maybe        [][]byte
+	maybeDeleted bool
+}
+
+// acceptKVList is the oracle of one kv per-item list key.
+type acceptKVList struct {
+	key          kvstore.Key
+	acked        map[string][]byte
+	maybePresent map[string][]byte
+	maybeRemoved map[string]bool
+	nextItem     uint64
 }
 
 // acceptSessionKey names one catchup session on one primary.  session IDs
@@ -251,6 +271,8 @@ type acceptCatchupStats struct {
 	started        int
 	fullDone       int
 	deltaDone      int
+	kvFullDone     int
+	kvDeltaDone    int
 	maxLiveBatch   int
 	liveBatches    int
 	doneRejected   int
@@ -321,6 +343,7 @@ type acceptCluster struct {
 	tailOverBytes []string
 	wals          map[*wal.WAL]*acceptWALSample
 	lastWAL       map[string]*wal.WAL
+	kvNodeMetrics map[*cluster.Node]cluster.KVNodeMetrics
 	peakWALBytes  int64
 	// peakWALAt says where and when peakWALBytes was seen.  faultName is the
 	// fault that runs now.
@@ -527,8 +550,14 @@ func (ac *acceptCluster) observe(nodeID string, msgID uint8, payload []byte, res
 			s.doneRejected++
 		case known && delta:
 			s.deltaDone++
+			if row.Kind == cluster.ShardKindKV {
+				s.kvDeltaDone++
+			}
 		case known:
 			s.fullDone++
+			if row.Kind == cluster.ShardKindKV {
+				s.kvFullDone++
+			}
 		}
 		s.mu.Unlock()
 	case cluster.MsgCatchupLiveBatch:
@@ -983,31 +1012,6 @@ func (ac *acceptCluster) onTableApply(_ cluster.Command, prev, next *cluster.Tab
 	}
 }
 
-// acceptNodeKV returns the kv shard that node n mounts for shardID, or nil.
-func acceptNodeKV(n *cluster.Node, shardID uint32) *cluster.KVShard {
-	nv := reflect.ValueOf(n).Elem()
-	muV, ok := acceptUnexported(nv, "mu")
-	if !ok {
-		panic("accept: Node has no field mu")
-	}
-	mu := muV.Addr().Interface().(*sync.RWMutex)
-	mu.RLock()
-	defer mu.RUnlock()
-	reps, ok := acceptUnexported(nv, "replicas")
-	if !ok {
-		panic("accept: Node has no field replicas")
-	}
-	ms := reps.MapIndex(reflect.ValueOf(shardID))
-	if !ms.IsValid() || ms.IsNil() {
-		return nil
-	}
-	kv, ok := acceptUnexported(ms.Elem(), "kv")
-	if !ok {
-		panic("accept: mountedShard has no field kv")
-	}
-	return kv.Interface().(*cluster.KVShard)
-}
-
 // replicasCaughtUp reports whether every ISR member of every shard applied
 // the committed LSN of the primary.
 func (ac *acceptCluster) replicasCaughtUp() bool {
@@ -1024,6 +1028,12 @@ func (ac *acceptCluster) replicasCaughtUp() bool {
 			}
 			if rep := n.Replica(row.ShardID).BuildReport(); rep.AppliedLSN < committed {
 				return false
+			}
+			if row.Kind == cluster.ShardKindKV {
+				kvs := n.KVShard(row.ShardID)
+				if kvs == nil || kvs.EngineAppliedLSN() < committed || kvs.HasPendingApply() {
+					return false
+				}
 			}
 		}
 	}
@@ -1049,6 +1059,7 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 	w.mu.Lock()
 	runs := slices.Clone(w.runs)
 	kvs := slices.Clone(w.kvs)
+	kvLists := slices.Clone(w.kvLists)
 	w.mu.Unlock()
 	tbl := ac.gc.coord.Table()
 	var problems []string
@@ -1103,8 +1114,8 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 				return
 			}
 		}
-		for i, kv := range kvs {
-			row, ok := tbl.RouteKVKey(kv.key)
+		for _, sid := range tbl.KVShardIDs {
+			row, ok := tbl.Shard(sid)
 			if !ok {
 				continue
 			}
@@ -1113,7 +1124,30 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 				if n == nil {
 					continue
 				}
-				kvs := acceptNodeKV(n, row.ShardID)
+				kvs := n.KVShard(sid)
+				if kvs == nil {
+					problems = append(problems, fmt.Sprintf("node %s missing KVShard %d", id, sid))
+					continue
+				}
+				if err := kvs.UnhealthyError(); err != nil {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv unhealthy: %v", id, sid, err))
+				}
+			}
+		}
+		for i, kv := range kvs {
+			row, ok := tbl.RouteKVKey(kv.key)
+			if !ok {
+				continue
+			}
+			var refSet bool
+			var refFound bool
+			var refVal []byte
+			for _, id := range row.InSync {
+				n := ac.liveNode(id)
+				if n == nil {
+					continue
+				}
+				kvs := n.KVShard(row.ShardID)
 				if kvs == nil {
 					continue
 				}
@@ -1125,6 +1159,50 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 				}
 				if msg := w.kvMismatch(kv, found, got); msg != "" {
 					problems = append(problems, fmt.Sprintf("node %s shard %d kv key %d: %s", id, row.ShardID, i, msg))
+				}
+				if !refSet {
+					refSet, refFound, refVal = true, found, slices.Clone(got)
+				} else if found != refFound || !bytes.Equal(got, refVal) {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv key %d diverged across ISR (found=%v want=%v)", id, row.ShardID, i, found, refFound))
+				}
+			}
+		}
+		for i, kl := range kvLists {
+			row, ok := tbl.RouteKVKey(kl.key)
+			if !ok {
+				continue
+			}
+			var refSet bool
+			var refItems []kvstore.Item
+			for _, id := range row.InSync {
+				n := ac.liveNode(id)
+				if n == nil {
+					continue
+				}
+				kvs := n.KVShard(row.ShardID)
+				if kvs == nil {
+					continue
+				}
+				items, err := kvs.Table().Peek(ctx, kl.key, 0, kvstore.NoMaxSeq)
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d peek: %v", id, row.ShardID, i, err))
+					continue
+				}
+				st, err := kvs.Table().Stat(ctx, kl.key)
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d stat: %v", id, row.ShardID, i, err))
+					continue
+				}
+				if int(st.Count) != len(items) {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d stat count=%d != peek len=%d", id, row.ShardID, i, st.Count, len(items)))
+				}
+				if msg := w.kvListMismatch(kl, items); msg != "" {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d: %s", id, row.ShardID, i, msg))
+				}
+				if !refSet {
+					refSet, refItems = true, items
+				} else if !acceptKVItemsEqual(refItems, items) {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d diverged across ISR (len=%d want=%d)", id, row.ShardID, i, len(items), len(refItems)))
 				}
 			}
 		}
@@ -1468,6 +1546,9 @@ func (ac *acceptCluster) sample() {
 		}
 		if b := n.RunIndexBudget(); b != nil && (b.SoftPressure() || b.SoftRejects() > 0) {
 			ac.softSeen.Store(true)
+		}
+		if km := n.KVMetrics(); km.MountedShards > 0 {
+			ac.kvNodeMetrics[n] = km
 		}
 		if wc := n.WALCoordinator(); wc != nil && wc.WAL() != nil {
 			w := wc.WAL()
@@ -2026,6 +2107,8 @@ type acceptWriter struct {
 	runs        []*acceptRun
 	live        []*acceptRun
 	kvs         []*acceptKV
+	kvLists     []*acceptKVList
+	kvAcked     atomic.Int64
 	phase       int
 	peakLive    int
 	drainTarget int
@@ -2173,9 +2256,9 @@ func (w *acceptWriter) checkBeforeDelete(r *acceptRun) {
 // oracle, or "" when it matches.  the caller must not lock w.mu.
 func (w *acceptWriter) kvMismatch(kv *acceptKV, found bool, got []byte) string {
 	w.mu.Lock()
-	acked, ackedOK, ackedAt, maybe := kv.acked, kv.ackedOK, kv.ackedAt, slices.Clone(kv.maybe)
+	acked, ackedOK, ackedAt, maybe, maybeDel := kv.acked, kv.ackedOK, kv.ackedAt, slices.Clone(kv.maybe), kv.maybeDeleted
 	w.mu.Unlock()
-	if found && ackedOK && bytes.Equal(got, acked) || !found && !ackedOK {
+	if found && ackedOK && bytes.Equal(got, acked) || !found && (!ackedOK || maybeDel) {
 		return ""
 	}
 	for _, v := range maybe {
@@ -2183,7 +2266,54 @@ func (w *acceptWriter) kvMismatch(kv *acceptKV, found bool, got []byte) string {
 			return ""
 		}
 	}
-	return fmt.Sprintf("found=%v value %.24q, want the value acknowledged at %s or one of %d failed writes after it", found, got, ackedAt, len(maybe))
+	return fmt.Sprintf("found=%v value %.24q, want the value acknowledged at %s or one of %d failed writes after it (maybeDel=%v)", found, got, ackedAt, len(maybe), maybeDel)
+}
+
+func (w *acceptWriter) kvListMismatch(kl *acceptKVList, items []kvstore.Item) string {
+	w.mu.Lock()
+	acked := maps.Clone(kl.acked)
+	maybePresent := maps.Clone(kl.maybePresent)
+	maybeRemoved := maps.Clone(kl.maybeRemoved)
+	w.mu.Unlock()
+
+	got := make(map[string][]byte, len(items))
+	for _, it := range items {
+		got[it.ID] = it.Value
+	}
+	for id, wantVal := range acked {
+		gotVal, ok := got[id]
+		if !ok {
+			if maybeRemoved[id] {
+				continue
+			}
+			return fmt.Sprintf("missing acknowledged list item %q", id)
+		}
+		if !bytes.Equal(gotVal, wantVal) {
+			return fmt.Sprintf("list item %q value mismatch", id)
+		}
+	}
+	for id, gotVal := range got {
+		if _, ok := acked[id]; ok {
+			continue
+		}
+		if wantVal, ok := maybePresent[id]; ok && bytes.Equal(gotVal, wantVal) {
+			continue
+		}
+		return fmt.Sprintf("unexpected list item %q", id)
+	}
+	return ""
+}
+
+func acceptKVItemsEqual(a, b []kvstore.Item) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Seq != b[i].Seq || !bytes.Equal(a[i].Value, b[i].Value) {
+			return false
+		}
+	}
+	return true
 }
 
 // isAcceptRunNotFound reports whether err says that the run does not exist.
@@ -2403,26 +2533,87 @@ func (w *acceptWriter) deleteOldest() {
 }
 
 func (w *acceptWriter) writeKV(seq uint64) {
+	op := seq / 4
+	// Every 3rd KV op exercises per-item list operations (Push / Remove).
+	if op%3 == 0 && len(w.kvLists) > 0 {
+		w.writeKVList(op)
+		return
+	}
 	w.mu.Lock()
-	kv := w.kvs[int(seq/4)%len(w.kvs)]
+	kv := w.kvs[int(op)%len(w.kvs)]
+	ackedOK := kv.ackedOK
 	w.mu.Unlock()
-	val := bytes.Repeat([]byte{byte('a' + seq%26)}, 128)
+
+	// Periodically exercise Extend and Delete on acknowledged keys.
+	if op%5 == 0 && ackedOK {
+		ctx, cancel := w.opCtx()
+		err := w.client.KVExtend(ctx, kv.key, w.ac.gc.clk.NowMS()+(2*time.Hour).Milliseconds())
+		w.checkCtx(ctx, "kv extend")
+		cancel()
+		switch {
+		case err == nil:
+			w.acked.Add(1)
+			w.kvAcked.Add(1)
+		case errors.Is(err, kvstore.ErrNotFound):
+			// Possible if a prior unknown-outcome delete actually committed.
+		case isAcceptStorageErr(err):
+			w.fail("kv extend: %v", err)
+		default:
+			w.noteTransient("kv extend", err)
+		}
+		return
+	}
+	if op%7 == 0 && ackedOK {
+		ctx, cancel := w.opCtx()
+		err := w.client.KVDelete(ctx, kvstore.DeleteReq{Key: kv.key})
+		w.checkCtx(ctx, "kv delete")
+		cancel()
+		switch {
+		case err == nil:
+			w.acked.Add(1)
+			w.kvAcked.Add(1)
+			w.mu.Lock()
+			kv.acked = nil
+			kv.ackedOK = false
+			kv.ackedAt = w.ac.gc.clk.MonoNow()
+			kv.maybe = nil
+			kv.maybeDeleted = false
+			w.mu.Unlock()
+		case isAcceptStorageErr(err):
+			w.fail("kv delete: %v", err)
+		default:
+			w.mu.Lock()
+			kv.maybeDeleted = true
+			w.mu.Unlock()
+			w.noteTransient("kv delete", err)
+		}
+		return
+	}
+
+	valSize := min(max(w.payload, 256), 1024)
+	val := bytes.Repeat([]byte{byte('a' + seq%26)}, valSize)
 	val = append(val, fmt.Sprintf("-%d", seq)...)
-	ctx, cancel := w.opCtx()
-	_, err := w.client.KVSet(ctx, kvstore.SetReq{
+	req := kvstore.SetReq{
 		Key:   kv.key,
 		Value: val,
-	})
+	}
+	if op%2 == 1 {
+		req.TTL = time.Hour
+	}
+	ctx, cancel := w.opCtx()
+	_, err := w.client.KVSet(ctx, req)
 	w.checkCtx(ctx, "kv set")
 	cancel()
 	switch {
 	case err == nil:
 		w.acked.Add(1)
+		w.kvAcked.Add(1)
 		w.mu.Lock()
 		kv.acked = val
 		kv.ackedOK = true
 		kv.ackedAt = w.ac.gc.clk.MonoNow()
 		kv.maybe = nil
+		kv.maybeDeleted = false
 		w.mu.Unlock()
 	case isAcceptStorageErr(err):
 		w.fail("kv set: %v", err)
@@ -2431,6 +2622,81 @@ func (w *acceptWriter) writeKV(seq uint64) {
 		kv.maybe = append(kv.maybe, val)
 		w.mu.Unlock()
 		w.noteTransient("kv set", err)
+	}
+}
+
+func (w *acceptWriter) writeKVList(op uint64) {
+	w.mu.Lock()
+	kl := w.kvLists[int(op/3)%len(w.kvLists)]
+	var removeID string
+	if len(kl.acked) >= 6 {
+		for id := range kl.acked {
+			if removeID == "" || id < removeID {
+				removeID = id
+			}
+		}
+	}
+	w.mu.Unlock()
+
+	if removeID != "" {
+		ctx, cancel := w.opCtx()
+		err := w.client.KVListRemove(ctx, kvstore.RemoveReq{
+			Key: kl.key,
+			IDs: []string{removeID},
+		})
+		w.checkCtx(ctx, "kv list remove")
+		cancel()
+		switch {
+		case err == nil:
+			w.acked.Add(1)
+			w.kvAcked.Add(1)
+			w.mu.Lock()
+			delete(kl.acked, removeID)
+			delete(kl.maybePresent, removeID)
+			delete(kl.maybeRemoved, removeID)
+			w.mu.Unlock()
+		case isAcceptStorageErr(err):
+			w.fail("kv list remove: %v", err)
+		default:
+			w.mu.Lock()
+			kl.maybeRemoved[removeID] = true
+			w.mu.Unlock()
+			w.noteTransient("kv list remove", err)
+		}
+		return
+	}
+
+	w.mu.Lock()
+	kl.nextItem++
+	itemID := fmt.Sprintf("i-%06d", kl.nextItem)
+	w.mu.Unlock()
+	itemVal := bytes.Repeat([]byte{byte('A' + op%26)}, 256)
+	itemVal = append(itemVal, itemID...)
+
+	ctx, cancel := w.opCtx()
+	_, err := w.client.KVListPush(ctx, kvstore.PushReq{
+		Key:  kl.key,
+		Item: kvstore.Item{ID: itemID, Value: itemVal},
+		TTL:  time.Hour,
+	})
+	w.checkCtx(ctx, "kv list push")
+	cancel()
+	switch {
+	case err == nil:
+		w.acked.Add(1)
+		w.kvAcked.Add(1)
+		w.mu.Lock()
+		kl.acked[itemID] = itemVal
+		delete(kl.maybePresent, itemID)
+		delete(kl.maybeRemoved, itemID)
+		w.mu.Unlock()
+	case isAcceptStorageErr(err):
+		w.fail("kv list push: %v", err)
+	default:
+		w.mu.Lock()
+		kl.maybePresent[itemID] = itemVal
+		w.mu.Unlock()
+		w.noteTransient("kv list push", err)
 	}
 }
 
@@ -2528,6 +2794,32 @@ func (w *acceptWriter) verify() string {
 			return fmt.Sprintf("kv key %d through the primary: %s", i, msg)
 		}
 	}
+	for i, kl := range w.kvLists {
+		var items []kvstore.Item
+		err := call("verify kv list", func(ctx context.Context) error {
+			var err error
+			items, err = w.client.KVListPeek(ctx, kl.key, 0, kvstore.NoMaxSeq)
+			return err
+		})
+		if err != nil {
+			return fmt.Sprintf("kv list %d peek failed: %v", i, err)
+		}
+		var st kvstore.ListStat
+		err = call("verify kv list stat", func(ctx context.Context) error {
+			var err error
+			st, err = w.client.KVListStat(ctx, kl.key)
+			return err
+		})
+		if err != nil {
+			return fmt.Sprintf("kv list %d stat failed: %v", i, err)
+		}
+		if int(st.Count) != len(items) {
+			return fmt.Sprintf("kv list %d through the primary: stat count=%d != peek len=%d", i, st.Count, len(items))
+		}
+		if msg := w.kvListMismatch(kl, items); msg != "" {
+			return fmt.Sprintf("kv list %d through the primary: %s", i, msg)
+		}
+	}
 	return ""
 }
 
@@ -2606,6 +2898,7 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 		tails:          map[*cluster.Tail]acceptTailSample{},
 		wals:           map[*wal.WAL]*acceptWALSample{},
 		lastWAL:        map[string]*wal.WAL{},
+		kvNodeMetrics:  map[*cluster.Node]cluster.KVNodeMetrics{},
 		commitSeries:   map[uint32][]acceptLSNAt{},
 		newDiskSnap:    map[acceptNodeShard]uint64{},
 		newDiskNodes:   map[string]bool{},
@@ -2644,17 +2937,23 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 		{ID: "n3", AZ: "az-c"},
 	}
 	gc := newGateCluster(t, gateClusterOpts{
-		baseMS:          1_770_000_000_000 + int64(seed)*1_000_000,
-		nodes:           specs,
-		rf:              acceptRF,
-		numRunShards:    acceptRunShards,
-		numIdemShards:   acceptIdemShards,
-		numKVShards:     acceptKVShards,
-		walSegmentBytes: acceptSegmentBytes,
-		disableLZ4WAL:   true,
-		reportInterval:  acceptReportInterval,
-		controllerCfg:   ctrlCfg,
-		partitionable:   true,
+		baseMS:                 1_770_000_000_000 + int64(seed)*1_000_000,
+		nodes:                  specs,
+		rf:                     acceptRF,
+		numRunShards:           acceptRunShards,
+		numIdemShards:          acceptIdemShards,
+		numKVShards:            acceptKVShards,
+		kvPebble:               true,
+		kvCacheBytes:           acceptKVCacheBytes,
+		kvMemTableBytes:        acceptKVMemTableBytes,
+		kvMinBlockCacheBytes:   acceptKVMinBlockCacheBytes,
+		kvOverlayBytes:         acceptKVOverlayBytes,
+		kvOverlayPressureBytes: acceptKVOverlayPressureBytes,
+		walSegmentBytes:        acceptSegmentBytes,
+		disableLZ4WAL:          true,
+		reportInterval:         acceptReportInterval,
+		controllerCfg:          ctrlCfg,
+		partitionable:          true,
 		engineOpts: []engine.Option{
 			// four slabs, so a create of acceptLargePayload gets a slab of
 			// the next chunk class.
@@ -2716,6 +3015,15 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 				t.Fatalf("seed %d: node %s shard %d tail keeps %d records, want %d", seed, id, sid, got, acceptTailRecords)
 			}
 		}
+		for _, sid := range gc.coord.Table().KVShardIDs {
+			kvs := gc.nodes[id].KVShard(sid)
+			if kvs == nil {
+				t.Fatalf("seed %d: node %s missing mounted KVShard %d", seed, id, sid)
+			}
+			if tag := kvs.SnapshotEngineTag(); tag != "pebble/v1" {
+				t.Fatalf("seed %d: node %s KVShard %d engine tag = %q, want %q", seed, id, sid, tag, "pebble/v1")
+			}
+		}
 	}
 
 	w := &acceptWriter{
@@ -2735,6 +3043,18 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 			t.Fatalf("NewKey: %v", err)
 		}
 		w.kvs = append(w.kvs, &acceptKV{key: k})
+	}
+	for i := range acceptKVLists {
+		k, err := kvstore.NewKey(tenant, kvstore.KindList, "accept", fmt.Sprintf("l%d", i))
+		if err != nil {
+			t.Fatalf("NewKey(list): %v", err)
+		}
+		w.kvLists = append(w.kvLists, &acceptKVList{
+			key:          k,
+			acked:        map[string][]byte{},
+			maybePresent: map[string][]byte{},
+			maybeRemoved: map[string]bool{},
+		})
 	}
 
 	writerStop := make(chan struct{})
@@ -3215,6 +3535,7 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 	cs.mu.Lock()
 	started := cs.started
 	fullDone, deltaDone := cs.fullDone, cs.deltaDone
+	kvFullDone, kvDeltaDone := cs.kvFullDone, cs.kvDeltaDone
 	maxBatch, batches := cs.maxLiveBatch, cs.liveBatches
 	doneRejected, startRejected := cs.doneRejected, cs.startRejected
 	phase3Starts, phase3Pending := cs.phase3Starts, cs.phase3Pending
@@ -3235,8 +3556,36 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 		seed, evicted, ac.tailByteBound, overflowed, batches, maxBatch, written, autoReclaimed, ac.peakWALBytes, walCap, ac.walPeakRatio, ac.walSteadyRatio, d4WAL, newDiskWAL, d4Time)
 	t.Logf("seed %d: peak WAL %d bytes on %s", seed, ac.peakWALBytes, ac.peakWALAt)
 	t.Logf("seed %d: slow replay starts=%d pending=%d closeGap=%d closeGapRejected=%d closeGapOverflow=%d okWhileSlow=%d", seed, phase3Starts, phase3Pending, closeGap, closeGapRejected, closeGapOverflow, okWhileSlow)
-	t.Logf("seed %d: catchup subscribes=%d started=%d full=%d delta=%d failed=%d doneRejected=%d startRejected=%d heal=%v bound=%s",
-		seed, subscribes, started, fullDone, deltaDone, failedSessions, doneRejected, startRejected, healTimes, ac.healBound())
+	var kvPressureWakes, kvPersistCalls uint64
+	for _, n := range gc.nodes {
+		if n != nil {
+			if km := n.KVMetrics(); km.MountedShards > 0 {
+				ac.kvNodeMetrics[n] = km
+			}
+		}
+	}
+	for _, km := range ac.kvNodeMetrics {
+		kvPressureWakes += km.OverlayPressureWakes
+		kvPersistCalls += km.PersistCalls
+	}
+
+	t.Logf("seed %d: catchup subscribes=%d started=%d full=%d delta=%d kvFull=%d kvDelta=%d failed=%d doneRejected=%d startRejected=%d heal=%v bound=%s",
+		seed, subscribes, started, fullDone, deltaDone, kvFullDone, kvDeltaDone, failedSessions, doneRejected, startRejected, healTimes, ac.healBound())
+	t.Logf("seed %d: kv acked=%d pressureWakes=%d persistCalls=%d",
+		seed, w.kvAcked.Load(), kvPressureWakes, kvPersistCalls)
+
+	if w.kvAcked.Load() == 0 {
+		t.Errorf("seed %d: reach: no KV operations were acknowledged", seed)
+	}
+	if kvFullDone == 0 {
+		t.Errorf("seed %d: reach: no KV Pebble shard completed a full snapshot catchup (kvDelta=%d)", seed, kvDeltaDone)
+	}
+	if kvPressureWakes == 0 {
+		t.Errorf("seed %d: reach: KV overlay never crossed its %d byte early pressure threshold", seed, acceptKVOverlayPressureBytes)
+	}
+	if kvPersistCalls == 0 {
+		t.Errorf("seed %d: reach: node KV commit persist loop never persisted wal.ckpt", seed)
+	}
 
 	// reach.  each limit must be crossed in this seed.  the partition fault
 	// already checks that a tail eviction or the delta cap forced a full
