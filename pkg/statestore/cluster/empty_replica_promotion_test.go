@@ -828,3 +828,78 @@ func TestTransferTargetReportIneligibleUniformChecks(t *testing.T) {
 	require.ErrorIs(t, cluster.DecodeErrorResp(respBytes), cluster.ErrInvalidCommand)
 	require.Zero(t, transferReqs.Load())
 }
+
+// Force+AllowDataLoss resets MinCommittedTerm to 0, so it must not admit extra
+// unverified replicas into NewInSync: only nil/empty or [candidate] is valid.
+func TestForceElectAllowDataLossRejectsMultiMemberNewInSync(t *testing.T) {
+	tbl := cluster.NewTable()
+	tbl, err := tbl.Apply(cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1"},
+			{ID: "n2", Addr: "n2:9000", AZ: "az-b", BootID: "b2"},
+		},
+		RF:           2,
+		NumRunShards: 1,
+	})
+	require.NoError(t, err)
+	sid := tbl.RunShardIDs[0]
+	sr, ok := tbl.Shard(sid)
+	require.True(t, ok)
+
+	tbl, err = tbl.Apply(cluster.Command{
+		Type:           cluster.CmdConfirmTermBarrier,
+		ShardID:        sid,
+		ExpectedEpoch:  sr.Epoch,
+		ExpectedTerm:   sr.Term,
+		NodeID:         sr.Primary,
+		ProposerNodeID: sr.Primary,
+		ProposerBootID: sr.PrimaryBootID,
+		Term:           sr.Term,
+	})
+	require.NoError(t, err)
+	sr, _ = tbl.Shard(sid)
+
+	cand := sr.Primary
+	extra := "n2"
+	if cand == "n2" {
+		extra = "n1"
+	}
+
+	// Reject multi-member NewInSync = [P, E] and non-candidate single-member [E].
+	for _, invalid := range [][]string{{cand, extra}, {extra}, {cand, cand}} {
+		_, err = tbl.Apply(cluster.Command{
+			Type:            cluster.CmdElectPrimary,
+			ShardID:         sid,
+			ExpectedEpoch:   sr.Epoch,
+			ExpectedTerm:    sr.Term,
+			NodeID:          cand,
+			CandidateBootID: tbl.Nodes[cand].BootID,
+			NewInSync:       invalid,
+			Force:           true,
+			AllowDataLoss:   true,
+		})
+		require.ErrorIs(t, err, cluster.ErrInvalidCommand, "AllowDataLoss must reject NewInSync=%v", invalid)
+	}
+
+	// Accept NewInSync = nil and NewInSync = [P].
+	for _, valid := range [][]string{nil, {cand}} {
+		nextTbl, err := tbl.Apply(cluster.Command{
+			Type:            cluster.CmdElectPrimary,
+			ShardID:         sid,
+			ExpectedEpoch:   sr.Epoch,
+			ExpectedTerm:    sr.Term,
+			NodeID:          cand,
+			CandidateBootID: tbl.Nodes[cand].BootID,
+			NewInSync:       valid,
+			Force:           true,
+			AllowDataLoss:   true,
+		})
+		require.NoError(t, err, "AllowDataLoss must accept NewInSync=%v", valid)
+		nextS, _ := nextTbl.Shard(sid)
+		require.Equal(t, cand, nextS.Primary)
+		require.Equal(t, []string{cand}, nextS.InSync)
+		require.Equal(t, []string{cand}, nextS.PreBarrierInSync)
+		require.Zero(t, nextS.MinCommittedTerm)
+	}
+}

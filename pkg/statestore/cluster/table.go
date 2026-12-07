@@ -1480,6 +1480,9 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 
 	var nextInSync []string
 	if len(cmd.NewInSync) > 0 {
+		if cmd.Force && cmd.AllowDataLoss && (len(cmd.NewInSync) != 1 || cmd.NewInSync[0] != cmd.NodeID) {
+			return fmt.Errorf("%w: force elect with AllowDataLoss requires new_in_sync to be empty or [%q] on shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
+		}
 		if !slices.Contains(cmd.NewInSync, cmd.NodeID) {
 			return fmt.Errorf("%w: new_in_sync must include elected primary %q on shard %d", ErrInvalidCommand, cmd.NodeID, cmd.ShardID)
 		}
@@ -1519,10 +1522,8 @@ func (t *Table) applyElectPrimary(cmd Command) error {
 	if cmd.Force && cmd.AllowDataLoss {
 		// the operator accepts the loss of the records that the new primary
 		// does not have.  without the reset, a primary whose WAL ends below
-		// the last confirmed term refuses to open and the shard stays closed.
-		// Scope PreBarrierInSync to only the force-elected candidate so a
-		// failover before barrier confirmation cannot pick an old member that
-		// restarted on an empty disk.
+		// the last confirmed term refuses to open, and a failover before the
+		// term barrier can pick an old member that restarted on an empty disk.
 		shard.MinCommittedTerm = 0
 		shard.PreBarrierInSync = []string{cmd.NodeID}
 	} else if shard.MinCommittedTerm == shard.Term || len(shard.PreBarrierInSync) == 0 {

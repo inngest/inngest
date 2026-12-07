@@ -1,6 +1,7 @@
 package raftcoord
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -104,10 +105,9 @@ func (f *fsm) Restore(rc io.ReadCloser) error {
 	if err := json.Unmarshal(b, &snap); err != nil {
 		return fmt.Errorf("raftcoord: decode snapshot: %w", err)
 	}
-	rawTable := []byte(snap.Table)
-	if len(rawTable) == 0 {
-		// Pre-envelope snapshots stored the raw JSON-encoded routing table.
-		rawTable = b
+	rawTable := bytes.TrimSpace(snap.Table)
+	if len(rawTable) == 0 || bytes.Equal(rawTable, []byte("null")) {
+		return fmt.Errorf("raftcoord: decode snapshot: missing table")
 	}
 	t, err := cluster.DecodeTable(rawTable)
 	if err != nil {

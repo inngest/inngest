@@ -473,6 +473,8 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	c.gate.isVoter.Store(&isVoter)
 	mayVote := c.selfMayVote
 	c.gate.mayVote.Store(&mayVote)
+	hasServer := c.hasServer
+	c.gate.hasServer.Store(&hasServer)
 	c.observer = raft.NewObserver(nil, false, c.onRaftObservation)
 	c.raft.RegisterObserver(c.observer)
 	c.bgWG.Add(2)
@@ -516,8 +518,9 @@ func raftServerID(nodeID string, gen uint64) raft.ServerID {
 	return raft.ServerID(nodeID + raftIDGenSep + strconv.FormatUint(gen, 36))
 }
 
-// parseRaftServerID splits a generation-suffixed Raft server ID ("<node>@g<gen>")
-// into its node ID and whether a valid base-36 store generation suffix was present.
+// parseRaftServerID returns the node ID of a Raft server ID of the form
+// <node>@g<gen>.  hasGen is true when the ID ends in a valid base-36 store
+// generation.
 func parseRaftServerID(id raft.ServerID) (nodeID string, hasGen bool) {
 	s := string(id)
 	i := strings.LastIndex(s, raftIDGenSep)
@@ -578,6 +581,21 @@ func (c *RaftCoordinator) selfMayVote() bool {
 		}
 	}
 	return member
+}
+
+// hasServer reports whether the latest Raft configuration of this server has
+// a server with the ID, or with the Raft address when the ID is empty.
+func (c *RaftCoordinator) hasServer(id raft.ServerID, addr raft.ServerAddress) bool {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return false
+	}
+	for _, srv := range f.Configuration().Servers {
+		if (id != "" && srv.ID == id) || (id == "" && srv.Address == addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewInmemTransport creates an in-memory HashiCorp Raft transport for tests.

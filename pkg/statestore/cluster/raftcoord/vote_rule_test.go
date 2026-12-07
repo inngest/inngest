@@ -1,6 +1,7 @@
 package raftcoord
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -127,4 +128,78 @@ func TestVoteRulePromotionLagLeaderCrash(t *testing.T) {
 			}, vrElectionBound(), 10*time.Millisecond, "two live voters of three must elect a leader")
 		})
 	}
+}
+
+func vrStat(t *testing.T, n *discNode, key string) uint64 {
+	t.Helper()
+	v, err := strconv.ParseUint(n.coord.Raft().Stats()[key], 10, 64)
+	require.NoError(t, err)
+	return v
+}
+
+// TestVoteRuleRemovedServerCannotRaiseTerm removes the voter removed while it
+// is cut from the cluster, so it keeps its old configuration and log.  then
+// the leader dies and other is the only live voter, with no leader.  a
+// RequestVote from removed at a much higher term must not change the term of
+// other.  without the check, removed raises the term of the voters in each
+// election and the live voters lose their leader.
+func TestVoteRuleRemovedServerCannotRaiseTerm(t *testing.T) {
+	h := newDiscHarness(t)
+	voters := []*discNode{
+		h.startNode("n0", "10.0.0.1", "raft-n0", vrNoReplace),
+		h.startNode("n1", "10.0.0.2", "raft-n1", vrNoReplace),
+		h.startNode("n2", "10.0.0.3", "raft-n2", vrNoReplace),
+	}
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(voters...)
+		if l == nil {
+			return false
+		}
+		n, err := l.coord.VoterCount()
+		return err == nil && n == 3
+	}, 20*time.Second, 15*time.Millisecond)
+
+	lead := h.waitLeader()
+	var other, removed *discNode
+	for _, n := range voters {
+		switch {
+		case n == lead:
+		case other == nil:
+			other = n
+		default:
+			removed = n
+		}
+	}
+	mdCut(lead, removed)
+	mdCut(other, removed)
+	require.NoError(t, lead.coord.Raft().RemoveServer(raft.ServerID(removed.coord.RaftID()), 0, 5*time.Second).Error())
+	require.Eventually(t, func() bool {
+		_, ok := vrSuffrage(other, removed.coord.RaftID())
+		return !ok
+	}, 5*time.Second, 10*time.Millisecond, "other must apply the removal")
+	_, ok := vrSuffrage(removed, removed.coord.RaftID())
+	require.True(t, ok, "removed must keep its old configuration")
+	h.kill(lead)
+	require.Eventually(t, func() bool {
+		addr, _ := other.coord.Raft().LeaderWithID()
+		return addr == ""
+	}, vrElectionBound(), 10*time.Millisecond, "other must lose its leader")
+
+	mdLink(other, removed)
+	term := other.coord.Raft().CurrentTerm() + 1000
+	req := &raft.RequestVoteRequest{
+		RPCHeader: raft.RPCHeader{
+			ProtocolVersion: raft.ProtocolVersionMax,
+			ID:              []byte(removed.coord.RaftID()),
+			Addr:            []byte(removed.raddr),
+		},
+		Term:         term,
+		LastLogIndex: removed.coord.Raft().LastIndex(),
+		LastLogTerm:  vrStat(t, removed, "last_log_term"),
+	}
+	var resp raft.RequestVoteResponse
+	err := removed.trans.RequestVote(raft.ServerID(other.coord.RaftID()), raft.ServerAddress(other.raddr), req, &resp)
+	require.Less(t, other.coord.Raft().CurrentTerm(), term, "a removed server must not raise the term of a voter")
+	require.ErrorIs(t, err, errVoteCandidate)
+	require.False(t, resp.Granted)
 }

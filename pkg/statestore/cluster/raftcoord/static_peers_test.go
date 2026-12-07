@@ -51,8 +51,18 @@ func TestStaticPeersConfigValidation(t *testing.T) {
 			Addr:     "10.0.0.1:7000",
 			RaftAddr: "raft-n1",
 			Peers: []Peer{
-				{ID: "n1", RaftAddr: "raft-n1", Addr: "10.0.0.1:7000", Voter: true},
-				{ID: "n2", RaftAddr: "raft-n2", Addr: "", Voter: true},
+				{
+					ID:       "n1",
+					RaftAddr: "raft-n1",
+					Addr:     "10.0.0.1:7000",
+					Voter:    true,
+				},
+				{
+					ID:       "n2",
+					RaftAddr: "raft-n2",
+					Addr:     "",
+					Voter:    true,
+				},
 			},
 			InMemory:      true,
 			RaftTransport: trans,
@@ -68,8 +78,18 @@ func TestStaticPeersConfigValidation(t *testing.T) {
 			Addr:     "10.0.0.1:7000",
 			RaftAddr: "raft-n1",
 			Peers: []Peer{
-				{ID: "n1", RaftAddr: "raft-n1", Addr: "10.0.0.1:7000", Voter: true},
-				{ID: "n2", RaftAddr: "raft-n2", Addr: "10.0.0.2:7000", Voter: true},
+				{
+					ID:       "n1",
+					RaftAddr: "raft-n1",
+					Addr:     "10.0.0.1:7000",
+					Voter:    true,
+				},
+				{
+					ID:       "n2",
+					RaftAddr: "raft-n2",
+					Addr:     "10.0.0.2:7000",
+					Voter:    true,
+				},
 			},
 			InMemory:      true,
 			RaftTransport: trans,
@@ -101,8 +121,18 @@ func TestStaticPeersConfigValidation(t *testing.T) {
 			Addr:     "10.0.0.1:7000",
 			RaftAddr: "raft-n1",
 			Peers: []Peer{
-				{ID: "n1", RaftAddr: "raft-n1", Addr: "10.0.0.1:7000", Voter: true},
-				{ID: "n2", RaftAddr: "raft-n2", Addr: "10.0.0.2:7000", Voter: true},
+				{
+					ID:       "n1",
+					RaftAddr: "raft-n1",
+					Addr:     "10.0.0.1:7000",
+					Voter:    true,
+				},
+				{
+					ID:       "n2",
+					RaftAddr: "raft-n2",
+					Addr:     "10.0.0.2:7000",
+					Voter:    true,
+				},
 			},
 			BootstrapExpect: 2,
 			Transport:       net.net.Client("10.0.0.1:7000"),
@@ -120,7 +150,12 @@ func TestStaticPeersConfigValidation(t *testing.T) {
 			Addr:     "10.0.0.1:7000",
 			RaftAddr: "raft-single",
 			Peers: []Peer{
-				{ID: "n1", RaftAddr: "", Addr: "10.0.0.1:7000", Voter: true},
+				{
+					ID:       "n1",
+					RaftAddr: "",
+					Addr:     "10.0.0.1:7000",
+					Voter:    true,
+				},
 			},
 			InMemory:      true,
 			RaftTransport: trans,
@@ -140,10 +175,17 @@ func TestHandleJoinRejectsInvalidIDs(t *testing.T) {
 	ctx := context.Background()
 	_, trans := NewInmemTransport("raft-n1")
 	c, err := New(Config{
-		ID:            "n1",
-		Addr:          "10.0.0.1:7000",
-		RaftAddr:      "raft-n1",
-		Peers:         []Peer{{ID: "n1", RaftAddr: "raft-n1", Addr: "10.0.0.1:7000", Voter: true}},
+		ID:       "n1",
+		Addr:     "10.0.0.1:7000",
+		RaftAddr: "raft-n1",
+		Peers: []Peer{
+			{
+				ID:       "n1",
+				RaftAddr: "raft-n1",
+				Addr:     "10.0.0.1:7000",
+				Voter:    true,
+			},
+		},
 		InMemory:      true,
 		RaftTransport: trans,
 		TuneRaft:      fastInternalRaft,
@@ -158,15 +200,30 @@ func TestHandleJoinRejectsInvalidIDs(t *testing.T) {
 	}{
 		{
 			name: "at sign in node ID",
-			req:  JoinRequest{ID: "bad@node", RaftID: "bad@node@g1", RaftAddr: "raft-bad", Addr: "10.0.0.9:7000"},
+			req: JoinRequest{
+				ID:       "bad@node",
+				RaftID:   "bad@node@g1",
+				RaftAddr: "raft-bad",
+				Addr:     "10.0.0.9:7000",
+			},
 		},
 		{
 			name: "bare generation-less RaftID",
-			req:  JoinRequest{ID: "n2", RaftID: "n2", RaftAddr: "raft-n2", Addr: "10.0.0.2:7000"},
+			req: JoinRequest{
+				ID:       "n2",
+				RaftID:   "n2",
+				RaftAddr: "raft-n2",
+				Addr:     "10.0.0.2:7000",
+			},
 		},
 		{
 			name: "mismatched RaftID",
-			req:  JoinRequest{ID: "n2", RaftID: "n3@g1", RaftAddr: "raft-n2", Addr: "10.0.0.2:7000"},
+			req: JoinRequest{
+				ID:       "n2",
+				RaftID:   "n3@g1",
+				RaftAddr: "raft-n2",
+				Addr:     "10.0.0.2:7000",
+			},
 		},
 	}
 	for _, tc := range cases {

@@ -318,9 +318,9 @@ func (c *RaftCoordinator) checkAutoVoterReplace() {
 		return
 	}
 
-	// Do not promote or replace voters before CmdInit commits TargetVoters so a
-	// join-only node cannot replace a voter and later commit CmdInit with the
-	// wrong configTargetVoters().
+	// promotion and voter replacement wait until CmdInit commits TargetVoters.
+	// without the wait, a process that only joined can replace a voter and
+	// then commit CmdInit with the wrong result of configTargetVoters.
 	targetVoters := c.targetVoters()
 	if targetVoters <= 0 {
 		c.autoReplaceMu.Lock()

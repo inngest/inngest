@@ -524,8 +524,10 @@ func (c *RaftCoordinator) discoverLoop() {
 					// Give the leader rejoinAfter to replicate AddNonvoter
 					// before retrying Join if InCluster() is still false.
 					nextDiscover = time.Now().Add(c.rejoinAfter)
+					lastProbe = time.Time{}
+				} else {
+					lastProbe = time.Now()
 				}
-				lastProbe = time.Now()
 			}
 		}
 		if !wait() {

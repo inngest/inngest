@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/inngest/inngest/pkg/statestore/cluster"
 	"github.com/stretchr/testify/require"
 )
 
@@ -158,47 +159,124 @@ func TestRejoinPartitionedMemberSendsNoJoin(t *testing.T) {
 	require.True(t, rjInConfig(h.waitLeader(), rid))
 }
 
-// TestRejoinWhenInClusterDropsToFalse verifies that a live nonvoter which
-// receives its own RemoveServer entry (so InCluster() drops true -> false)
-// is not stranded and cleanly rejoins via the unified discoverLoop.
+// TestRejoinWhenInClusterDropsToFalse verifies both sides of the latch-free
+// discoverLoop rule when a node's InCluster() drops true -> false:
+//   - a non-Removed node cleanly rejoins as a nonvoter after rejoinAfter, and
+//   - a node marked Removed in Table.Nodes does not rejoin.
 func TestRejoinWhenInClusterDropsToFalse(t *testing.T) {
-	h := newDiscHarness(t)
-	voters := []*discNode{
-		h.startNode("n0", "10.0.0.1", "raft-n0", nil),
-		h.startNode("n1", "10.0.0.2", "raft-n1", nil),
-		h.startNode("n2", "10.0.0.3", "raft-n2", nil),
-	}
-	require.Eventually(t, func() bool {
-		l := vrLeaderAmong(voters...)
-		if l == nil {
-			return false
+	t.Run("non_removed_rejoins", func(t *testing.T) {
+		h := newDiscHarness(t)
+		voters := []*discNode{
+			h.startNode("n0", "10.0.0.1", "raft-n0", nil),
+			h.startNode("n1", "10.0.0.2", "raft-n1", nil),
+			h.startNode("n2", "10.0.0.3", "raft-n2", nil),
 		}
-		n, err := l.coord.VoterCount()
-		return err == nil && n == 3
-	}, 20*time.Second, 15*time.Millisecond)
+		require.Eventually(t, func() bool {
+			l := vrLeaderAmong(voters...)
+			if l == nil {
+				return false
+			}
+			n, err := l.coord.VoterCount()
+			return err == nil && n == 3
+		}, 20*time.Second, 15*time.Millisecond)
 
-	n3 := h.startNode("n3", "10.0.0.4", "raft-n3", nil)
-	require.Eventually(t, n3.coord.InCluster, 20*time.Second, 15*time.Millisecond)
-	rid := n3.coord.RaftID()
+		n3 := h.startNode("n3", "10.0.0.4", "raft-n3", nil)
+		require.Eventually(t, n3.coord.InCluster, 20*time.Second, 15*time.Millisecond)
+		rid := n3.coord.RaftID()
 
-	// Remove n3 directly from Raft while it is connected so n3 observes its
-	// own removal and InCluster() transitions true -> false.
-	lead := h.waitLeader()
-	require.NoError(t, lead.coord.Raft().RemoveServer(raft.ServerID(rid), 0, 5*time.Second).Error())
-	require.Eventually(t, func() bool {
-		return !n3.coord.InCluster()
-	}, 10*time.Second, 5*time.Millisecond, "n3 must observe its own removal")
+		// Remove n3 directly from Raft while connected (without marking it
+		// Removed in Table.Nodes) so n3 observes RemoveServer and InCluster()
+		// drops true -> false.
+		lead := h.waitLeader()
+		require.NoError(t, lead.coord.Raft().RemoveServer(raft.ServerID(rid), 0, 5*time.Second).Error())
+		require.Eventually(t, func() bool {
+			return !n3.coord.InCluster()
+		}, 10*time.Second, 5*time.Millisecond, "n3 must observe its own removal")
 
-	// Without restarting n3, the unified discoverLoop must rejoin after rejoinAfter.
-	bound := 10 * rjRejoinAfter(fastInternalRaft)
-	require.Eventually(t, func() bool {
-		return n3.coord.InCluster() && rjInConfig(h.waitLeader(), rid)
-	}, bound, 15*time.Millisecond, "nonvoter whose InCluster() dropped to false must rejoin cleanly")
+		// Without restarting n3, discoverLoop must rejoin it as a nonvoter after rejoinAfter.
+		bound := 10 * rjRejoinAfter(fastInternalRaft)
+		require.Eventually(t, func() bool {
+			suffrage, ok := vrSuffrage(h.waitLeader(), rid)
+			return n3.coord.InCluster() && ok && suffrage == raft.Nonvoter
+		}, bound, 15*time.Millisecond, "non-Removed node whose InCluster() dropped to false must rejoin as a nonvoter")
+	})
+
+	t.Run("removed_in_table_does_not_rejoin", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		h := newDiscHarness(t)
+		noAuto := func(cfg *Config) {
+			cfg.DisableAutoVoterReplace = true
+		}
+		voters := []*discNode{
+			h.startNode("n0", "10.0.0.1", "raft-n0", noAuto),
+			h.startNode("n1", "10.0.0.2", "raft-n1", noAuto),
+			h.startNode("n2", "10.0.0.3", "raft-n2", noAuto),
+		}
+		require.Eventually(t, func() bool {
+			l := vrLeaderAmong(voters...)
+			if l == nil {
+				return false
+			}
+			n, err := l.coord.VoterCount()
+			return err == nil && n == 3
+		}, 20*time.Second, 15*time.Millisecond)
+
+		var client *rjCountingClient
+		n3 := h.startNode("n3", "10.0.0.4", "raft-n3", rjCounting(&client))
+		require.Eventually(t, n3.coord.InCluster, 20*time.Second, 15*time.Millisecond)
+		rid := n3.coord.RaftID()
+
+		lead := h.waitLeader()
+		_, err := lead.coord.Propose(ctx, cluster.Command{
+			Type: cluster.CmdInit,
+			Nodes: []cluster.NodeRow{
+				{ID: "n0", Addr: "10.0.0.1:7000", AZ: "az-a", BootID: "b0", Voter: true},
+				{ID: "n1", Addr: "10.0.0.2:7000", AZ: "az-b", BootID: "b1", Voter: true},
+				{ID: "n2", Addr: "10.0.0.3:7000", AZ: "az-c", BootID: "b2", Voter: true},
+			},
+			RF:           2,
+			NumRunShards: 2,
+		})
+		require.NoError(t, err)
+		_, err = lead.coord.Propose(ctx, cluster.Command{
+			Type: cluster.CmdRegisterNode,
+			Node: cluster.NodeRow{
+				ID:     "n3",
+				Addr:   "10.0.0.4:7000",
+				AZ:     "az-a",
+				BootID: "b3",
+				Voter:  false,
+			},
+		})
+		require.NoError(t, err)
+		_, err = lead.coord.Propose(ctx, cluster.Command{
+			Type:   cluster.CmdRemoveNode,
+			NodeID: "n3",
+		})
+		require.NoError(t, err)
+
+		require.Eventually(t, n3.coord.selfRemovedInTable, 10*time.Second, 10*time.Millisecond,
+			"n3 must apply CmdRemoveNode before leaving Raft")
+
+		require.NoError(t, lead.coord.Raft().RemoveServer(raft.ServerID(rid), 0, 5*time.Second).Error())
+		require.Eventually(t, func() bool {
+			return !n3.coord.InCluster()
+		}, 10*time.Second, 5*time.Millisecond, "n3 must observe its own removal")
+
+		joinsBefore := client.join.Load()
+		time.Sleep(4 * rjRejoinAfter(fastInternalRaft))
+		require.Equal(t, joinsBefore, client.join.Load(), "node marked Removed in Table.Nodes must not send Join")
+		require.False(t, n3.coord.InCluster(), "node marked Removed in Table.Nodes must stay out of Raft")
+		require.False(t, rjInConfig(h.waitLeader(), rid), "node marked Removed in Table.Nodes must remain absent from leader config")
+	})
 }
 
-// rjDropFirstJoinClient returns JoinReply{OK: true} on the first Join without
-// contacting the leader (simulating a JoinReply that succeeded before
-// AddNonvoter replicated and the node was pruned), then forwards later Joins.
+// rjDropFirstJoinClient answers the first Join with an OK JoinReply and does
+// not send it to the leader.  the process then has an OK reply but is not in
+// the configuration, as when the leader pruned it before its AddNonvoter entry
+// replicated.  each later Join goes to inner.
 type rjDropFirstJoinClient struct {
 	inner DiscoveryClient
 	joins atomic.Int64
@@ -215,9 +293,9 @@ func (c *rjDropFirstJoinClient) Join(ctx context.Context, addr string, req JoinR
 	return c.inner.Join(ctx, addr, req)
 }
 
-// TestRejoinAfterUnreplicatedInitialJoin verifies that a node which receives
-// JoinReply{OK: true} before AddNonvoter ever replicates is not permanently
-// stranded and retries discovery after rejoinAfter to join cleanly.
+// TestRejoinAfterUnreplicatedInitialJoin gives n3 an OK JoinReply for a join
+// that never gets to the leader.  n3 must ask the seeds again after
+// rejoinAfter and join the cluster.
 func TestRejoinAfterUnreplicatedInitialJoin(t *testing.T) {
 	h := newDiscHarness(t)
 	voters := []*discNode{
@@ -245,9 +323,9 @@ func TestRejoinAfterUnreplicatedInitialJoin(t *testing.T) {
 	}, bound, 15*time.Millisecond, "node must retry Join after rejoinAfter when initial Join did not replicate")
 }
 
-// rjRejectingClient delegates to inner until reject is set, after which every
-// Discover reports an in-cluster seed missing the caller and every Join returns
-// Rejected=true so we can verify rejoinIfRemoved stops on the first rejection.
+// rjRejectingClient forwards to inner until reject is set.  after that, each
+// Discover shows a seed in the cluster without the caller, and each Join gets
+// a Rejected reply.
 type rjRejectingClient struct {
 	inner  DiscoveryClient
 	reject atomic.Bool
@@ -303,8 +381,8 @@ func TestRejoinIfRemovedStopsOnRejected(t *testing.T) {
 	for _, n := range voters {
 		mdCut(n, n3)
 	}
-	// Wait until LastContact is older than rejoinAfter, then switch to rejecting
-	// mode and invoke rejoinIfRemoved once across all 3 seeds.
+	// wait until the last leader contact of n3 is older than rejoinAfter.  then
+	// the client rejects, and one rejoinIfRemoved call asks all 3 seeds.
 	rejoinAfter := rjRejoinAfter(fastInternalRaft)
 	time.Sleep(rejoinAfter + 20*time.Millisecond)
 	client.reject.Store(true)

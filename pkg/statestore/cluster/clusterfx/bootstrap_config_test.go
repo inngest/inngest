@@ -173,9 +173,9 @@ func TestValidateRejectsAtInNodeID(t *testing.T) {
 	require.ErrorContains(t, cfg.Validate(), "must not contain '@'")
 }
 
-// TestValidateStaticPeersRequireRemoteAddr checks that static Peers bootstrap
-// (Join empty and NoBootstrap false) requires Addr on every remote peer while
-// allowing empty Addr on self or when Join/NoBootstrap is set.
+// TestValidateStaticPeersRequireRemoteAddr checks that a static Peers
+// bootstrap, with Join empty and NoBootstrap false, needs Addr on each remote
+// peer.  Addr can be empty on this node, or when Join or NoBootstrap is set.
 func TestValidateStaticPeersRequireRemoteAddr(t *testing.T) {
 	base := func(t *testing.T) Config {
 		return Config{
@@ -198,12 +198,12 @@ func TestValidateStaticPeersRequireRemoteAddr(t *testing.T) {
 	cfg := base(t)
 	require.ErrorContains(t, cfg.Validate(), "Peers[1].Addr")
 
-	// Setting Addr on the remote peer succeeds even if self Addr is empty.
+	// the remote peer has Addr, so Validate succeeds also when this node has no Addr.
 	cfg = base(t)
 	cfg.Peers[1].Addr = "127.0.0.2:9001"
 	require.NoError(t, cfg.Validate())
 
-	// Remote peer Addr is not required when NoBootstrap or Join is set.
+	// a remote peer needs no Addr when NoBootstrap or Join is set.
 	cfg = base(t)
 	cfg.NoBootstrap = true
 	require.NoError(t, cfg.Validate())

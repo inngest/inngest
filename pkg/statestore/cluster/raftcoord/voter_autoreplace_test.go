@@ -179,11 +179,13 @@ func newAutoReplaceCluster(
 	}, 10*time.Second, 25*time.Millisecond, "CmdInit failed: %v", err)
 
 	for _, n := range ac.nodes {
-		if !n.voter {
+		if n.voter {
+			require.Eventually(t, n.coord.InCluster, 10*time.Second, 15*time.Millisecond, "voter %s must join cluster before test starts", n.id)
+		} else {
 			require.NoError(t, lead.coord.AddNonvoterWithAddr(ctx, n.coord.RaftID(), n.raddr, n.addr))
-			_, err := n.coord.Watch(ctx, 0)
-			require.NoError(t, err)
 		}
+		_, err := n.coord.Watch(ctx, 0)
+		require.NoError(t, err)
 	}
 	return ac
 }
@@ -1116,8 +1118,16 @@ func TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters(t *testing.
 	members, _ := ac.allMembersOnLeader()
 	require.Equal(t, raft.Voter, members[nvB.id])
 	require.Equal(t, raft.Nonvoter, members["nv-c"], "second non-voter must not be promoted to create 4 voters")
-	_, oldStillPresent := members[victim.id]
-	require.False(t, oldStillPresent)
+	finalVoters := 0
+	for _, s := range members {
+		if s == raft.Voter {
+			finalVoters++
+		}
+	}
+	require.Equal(t, 3, finalVoters, "final voter count must be 3")
+	if suffrage, oldStillPresent := members[victim.id]; oldStillPresent {
+		require.NotEqual(t, raft.Voter, suffrage, "replaced old voter must not remain a voter (may rejoin as a spare nonvoter)")
+	}
 }
 
 // TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster verifies

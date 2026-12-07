@@ -1,6 +1,7 @@
 package raftcoord
 
 import (
+	"cmp"
 	"errors"
 	"io"
 	"sync"
@@ -138,6 +139,7 @@ var (
 	errRPCNotJoined  = errors.New("raftcoord: refused, this process has not joined a Raft cluster")
 	errVoteNotVoter  = errors.New("raftcoord: vote refused, this server is not a voter in its own configuration")
 	errVoteNotMember = errors.New("raftcoord: vote refused, this server is not a member of its own configuration")
+	errVoteCandidate = errors.New("raftcoord: vote refused, the candidate is not a member of the configuration of this server")
 )
 
 // rpcGate refuses inbound Raft RPCs that this process must not answer.
@@ -155,6 +157,10 @@ type rpcGate struct {
 	// latest configuration and no other server of that configuration has its
 	// Raft address.  it is nil until the Raft instance exists.
 	mayVote atomic.Pointer[func() bool]
+	// hasServer reports whether a server with the ID, or with the Raft
+	// address when the ID is empty, is in the latest configuration of this
+	// server.  it is nil until the Raft instance exists.
+	hasServer atomic.Pointer[func(id raft.ServerID, addr raft.ServerAddress) bool]
 
 	once sync.Once
 	out  chan raft.RPC
@@ -165,8 +171,11 @@ type rpcGate struct {
 // AppendEntries and InstallSnapshot need only the join.  RequestVote and
 // RequestPreVote also need this server in its own configuration, as a voter
 // or a nonvoter.  a nonvoter that refuses votes stops every election when the
-// leader dies after it committed the promotion of that nonvoter.  TimeoutNow
-// needs this server to be a voter, so leadership never moves to a nonvoter.
+// leader dies after it committed the promotion of that nonvoter.  RequestVote
+// also needs the candidate in that configuration.  without it, a removed
+// server that did not learn of its removal raises the term of the voters in
+// each election.  TimeoutNow needs this server to be a voter, so leadership
+// never moves to a nonvoter.
 func (g *rpcGate) refusal(cmd any) error {
 	switch cmd.(type) {
 	case *raft.RequestVoteRequest, *raft.RequestPreVoteRequest:
@@ -176,6 +185,13 @@ func (g *rpcGate) refusal(cmd any) error {
 		fn := g.mayVote.Load()
 		if fn == nil || !(*fn)() {
 			return errVoteNotMember
+		}
+		if req, ok := cmd.(*raft.RequestVoteRequest); ok {
+			has := g.hasServer.Load()
+			addr := raft.ServerAddress(cmp.Or(string(req.Addr), string(req.Candidate)))
+			if has == nil || !(*has)(raft.ServerID(req.ID), addr) {
+				return errVoteCandidate
+			}
 		}
 	case *raft.TimeoutNowRequest:
 		if !g.joined.Load() {

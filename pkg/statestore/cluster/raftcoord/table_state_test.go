@@ -269,11 +269,11 @@ func TestTableMarkNodesSeenOutsideTable(t *testing.T) {
 	mdRequireLastSeen(t, []*RaftCoordinator{next.coord}, "n0", seenAt)
 }
 
-// TestFSMRestoreLegacyRawTableSnapshot verifies that fsm.Restore remains
-// backward-compatible with pre-envelope snapshots containing raw JSON-encoded
-// cluster.Table bytes, and that envelope snapshots prune stale/removed entries
-// from lastSeenMS.
-func TestFSMRestoreLegacyRawTableSnapshot(t *testing.T) {
+// TestFSMRestoreRequiresTableKey verifies that fsm.Restore rejects snapshot
+// JSON lacking a "table" key (such as empty `{}` or legacy raw-table payloads)
+// without installing an empty table, and that valid envelope snapshots restore
+// the table and prune stale/removed entries from lastSeenMS.
+func TestFSMRestoreRequiresTableKey(t *testing.T) {
 	tbl := cluster.NewTable()
 	tbl, err := tbl.Apply(cluster.Command{
 		Type:         cluster.CmdInit,
@@ -296,11 +296,11 @@ func TestFSMRestoreLegacyRawTableSnapshot(t *testing.T) {
 	rawTable, err := tbl.MarshalBinary()
 	require.NoError(t, err)
 
-	_, trans := NewInmemTransport("raft-legacy-restore")
+	_, trans := NewInmemTransport("raft-envelope-restore")
 	c, err := New(Config{
 		ID:            "n1",
 		Addr:          "10.0.0.1:7000",
-		RaftAddr:      "raft-legacy-restore",
+		RaftAddr:      "raft-envelope-restore",
 		NoBootstrap:   true,
 		InMemory:      true,
 		RaftTransport: trans,
@@ -309,21 +309,8 @@ func TestFSMRestoreLegacyRawTableSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
-	// Pre-seed lastSeenMS to verify legacy restore resets it cleanly.
-	c.mu.Lock()
-	c.lastSeenMS["stale"] = 12345
-	c.mu.Unlock()
-
-	require.NoError(t, (*fsm)(c).Restore(io.NopCloser(bytes.NewReader(rawTable))))
-	got := c.Table()
-	require.Equal(t, tbl.Version, got.Version)
-	require.Equal(t, 3, got.TargetVoters)
-	require.Len(t, got.Shards, 2)
-	require.Contains(t, got.Nodes, "n1")
-	require.True(t, got.Nodes["n2"].Removed)
-	require.Empty(t, c.lastSeenSnapshot())
-
-	// Restoring an envelope snapshot must keep active nodes and prune removed/unknown entries.
+	// Restoring a valid envelope snapshot must install the table, keep active
+	// nodes in lastSeenMS, and prune removed/unknown entries.
 	envBytes, err := json.Marshal(snapshotData{
 		Table: rawTable,
 		LastSeenMS: map[string]int64{
@@ -334,7 +321,30 @@ func TestFSMRestoreLegacyRawTableSnapshot(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, (*fsm)(c).Restore(io.NopCloser(bytes.NewReader(envBytes))))
+	got := c.Table()
+	require.Equal(t, tbl.Version, got.Version)
+	require.Equal(t, 3, got.TargetVoters)
+	require.Len(t, got.Shards, 2)
+	require.Contains(t, got.Nodes, "n1")
+	require.True(t, got.Nodes["n2"].Removed)
 	require.Equal(t, map[string]int64{"n1": 5000}, c.lastSeenSnapshot())
+
+	// Snapshots lacking a valid "table" key must be rejected and leave existing state untouched.
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "empty object", body: []byte(`{}`)},
+		{name: "raw table without envelope", body: rawTable},
+		{name: "null table", body: []byte(`{"table":null}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (*fsm)(c).Restore(io.NopCloser(bytes.NewReader(tc.body)))
+			require.Error(t, err)
+			require.Equal(t, tbl.Version, c.Table().Version, "failed restore must not overwrite table")
+			require.Equal(t, map[string]int64{"n1": 5000}, c.lastSeenSnapshot(), "failed restore must not overwrite lastSeenMS")
+		})
+	}
 }
 
 // TestFSMApplyCmdRemoveNodePrunesLastSeen verifies that applying CmdRemoveNode
@@ -388,9 +398,10 @@ func TestFSMApplyCmdRemoveNodePrunesLastSeen(t *testing.T) {
 	require.Equal(t, map[string]int64{"n1": 9000}, c.lastSeenSnapshot())
 }
 
-// TestAutoVoterReplaceSkippedBeforeCmdInit verifies that before CmdInit commits
-// TargetVoters (> 0), dead-voter replacement does not fire so a join-only node
-// cannot replace a voter and later commit CmdInit with the wrong target.
+// TestAutoVoterReplaceSkippedBeforeCmdInit checks that dead-voter replacement
+// does not start before CmdInit commits a TargetVoters above zero.  without
+// this, a process that only joined can replace a voter and then commit CmdInit
+// with the wrong target.
 func TestAutoVoterReplaceSkippedBeforeCmdInit(t *testing.T) {
 	h := newDiscHarness(t)
 	voters := []*discNode{
