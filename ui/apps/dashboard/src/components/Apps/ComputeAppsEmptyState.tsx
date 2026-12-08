@@ -85,18 +85,18 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
     <section
       ref={section}
       aria-labelledby="first-app-heading"
-      className="text-basis mx-auto w-full max-w-[732px] space-y-6"
+      className="text-basis mx-auto w-full max-w-[836px] space-y-8"
     >
       <div>
         <h1 id="first-app-heading" className="text-2xl font-medium">
           Sync your first app
         </h1>
-        <p className="text-subtle mt-2 text-sm">
+        <p className="text-subtle mt-2 text-base">
           Sync an app you host elsewhere or deploy on Inngest Compute.
         </p>
       </div>
       <Card>
-        <Card.Header className="bg-canvasSubtle">
+        <Card.Header className="bg-canvasSubtle min-h-[50px] justify-center pl-4">
           <h2 className="text-subtle flex items-center gap-2 text-sm font-normal">
             <span aria-hidden="true">
               <AppsIcon className="text-muted h-4 w-4" />
@@ -104,20 +104,21 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
             Deploy on Inngest Compute
           </h2>
         </Card.Header>
-        <Card.Content className="space-y-5 py-5">
+        <Card.Content className="space-y-5 pb-5 pt-6">
           <div>
             <h3 className="font-medium">1. Log in</h3>
-            <p className="text-subtle mb-3 text-sm">
+            <p className="text-subtle mb-3 mt-1 text-sm">
               Choose Production in the browser.
             </p>
             <CodeLine
+              className="min-h-14"
               code="npx inngest-cli@latest login"
               onCopyClick={() => track('login_copy_clicked')}
             />
           </div>
           <div>
             <h3 className="font-medium">2. Deploy your app</h3>
-            <p className="text-subtle mb-3 text-sm">
+            <p className="text-subtle mb-3 mt-1 text-sm">
               Start Docker and open your app folder.{' '}
               <Link
                 className="inline-block"
@@ -128,6 +129,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
               </Link>
             </p>
             <CodeLine
+              className="min-h-14"
               code="npx inngest-cli@latest deploy"
               onCopyClick={() => track('deploy_copy_clicked')}
             />
@@ -138,7 +140,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
         </Card.Content>
       </Card>
       <Card>
-        <Card.Content className="bg-canvasSubtle flex flex-wrap items-center justify-between gap-3 py-2">
+        <Card.Content className="bg-canvasSubtle flex flex-wrap items-center justify-between gap-3 px-4 py-2">
           <p className="text-subtle flex items-center gap-2 text-sm">
             <RiCloudLine className="h-4 w-4" aria-hidden="true" />
             Hosting on another platform?
