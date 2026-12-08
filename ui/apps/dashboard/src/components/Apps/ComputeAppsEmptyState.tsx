@@ -3,6 +3,7 @@ import { Button } from '@inngest/components/Button';
 import { Card } from '@inngest/components/Card';
 import { CodeLine } from '@inngest/components/CodeLine';
 import { Link } from '@inngest/components/Link';
+import { AppsIcon } from '@inngest/components/icons/sections/Apps';
 import { RiCloudLine } from '@remixicon/react';
 import { useNavigate } from '@tanstack/react-router';
 import {
@@ -95,9 +96,11 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
         </p>
       </div>
       <Card>
-        <Card.Header className="bg-primary-moderate/10">
-          <h2 className="flex items-center gap-2 text-base font-medium">
-            <RiCloudLine className="h-5 w-5" aria-hidden="true" />
+        <Card.Header className="bg-canvasSubtle">
+          <h2 className="text-subtle flex items-center gap-2 text-sm font-normal">
+            <span aria-hidden="true">
+              <AppsIcon className="text-muted h-4 w-4" />
+            </span>
             Deploy on Inngest Compute
           </h2>
         </Card.Header>
@@ -137,17 +140,28 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
         </Card.Footer>
       </Card>
       <Card>
-        <Card.Content className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-sm font-medium">Hosting on another platform?</p>
-          <Button
-            kind="secondary"
-            appearance="outlined"
-            label="Sync app"
-            onClick={() => {
-              track('sync_button_clicked');
-              void navigate({ to: syncPath });
-            }}
-          />
+        <Card.Content className="bg-canvasSubtle flex flex-wrap items-center justify-between gap-3 py-2">
+          <p className="text-subtle flex items-center gap-2 text-sm">
+            <RiCloudLine className="h-4 w-4" aria-hidden="true" />
+            Hosting on another platform?
+          </p>
+          <div className="flex items-center gap-3">
+            <Link
+              href="https://www.inngest.com/docs/platform-and-operations/apps-and-syncs#sync-an-app"
+              onClick={() => track('sync_docs_clicked')}
+            >
+              Learn more
+            </Link>
+            <Button
+              kind="secondary"
+              appearance="outlined"
+              label="Sync app"
+              onClick={() => {
+                track('sync_button_clicked');
+                void navigate({ to: syncPath });
+              }}
+            />
+          </div>
         </Card.Content>
       </Card>
     </section>
