@@ -19,8 +19,8 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 )

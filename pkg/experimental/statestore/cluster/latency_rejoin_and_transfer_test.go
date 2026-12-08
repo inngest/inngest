@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -355,7 +355,7 @@ func TestLatencyDemotedPrimaryDoesNotCarryOverPrimaryApplyP99(t *testing.T) {
 
 	require.NoError(t, engines[primaryID].FlushRun(createReq.ID))
 	coldFSes[primaryID].InjectLatencySpike(60*time.Millisecond, 10)
-	_, err = engines[primaryID].LoadSections(ctx, createReq.ID, statestore.SectionAll)
+	_, err = engines[primaryID].LoadSections(ctx, createReq.ID, record.SectionAll)
 	require.NoError(t, err)
 	coldFSes[primaryID].InjectLatencySpike(0, 0)
 
@@ -1067,7 +1067,7 @@ func buildTestRunCluster(
 	return replicas, engines
 }
 
-func makeLatencyTestCreateReq(n uint64, label string) statestore.CreateRecordReq {
+func makeLatencyTestCreateReq(n uint64, label string) record.CreateRecordReq {
 	var id ulid.ULID
 	id[0] = byte(n >> 56)
 	id[1] = byte(n >> 48)
@@ -1078,9 +1078,9 @@ func makeLatencyTestCreateReq(n uint64, label string) statestore.CreateRecordReq
 	id[6] = byte(n >> 8)
 	id[7] = byte(n)
 	id[15] = 1
-	return statestore.CreateRecordReq{
+	return record.CreateRecordReq{
 		ID:     id,
-		Meta:   statestore.RecordMeta{Body: []byte(`{"label":"` + label + `"}`)},
+		Meta:   record.RecordMeta{Body: []byte(`{"label":"` + label + `"}`)},
 		Events: [][]byte{[]byte(`{"name":"test/event"}`)},
 	}
 }

@@ -23,9 +23,10 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -73,7 +74,7 @@ type ReusableKVSnapshotEngine interface {
 // kvstore.MemEngine share one shard lifecycle shell.
 type KVSnapshotEngine interface {
 	EngineTag() string
-	Open() (kvstore.Engine, error)
+	Open() (kvengine.Engine, error)
 	HasInstallMarker() (bool, error)
 	WriteInstallMarker() error
 	RemoveInstallMarker() error
@@ -81,12 +82,12 @@ type KVSnapshotEngine interface {
 	WipeLocal() error
 	Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error
 
-	PinSnapshot(eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error)
+	PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error)
 	ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 	WipeForInstall() error
 	WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error
 	FinalizeSnapshotFile(family SnapshotFileFamily, name string) error
-	CommitInstall(snapLSN uint64) (kvstore.Engine, error)
+	CommitInstall(snapLSN uint64) (kvengine.Engine, error)
 	AbortInstall()
 	Close() error
 }
@@ -95,7 +96,7 @@ type KVSnapshotEngine interface {
 // binds each snapshot pin to a unique handle so overlapping catchup sessions
 // always read chunks from their own pinned snapshot files.
 type PinnedKVSnapshotEngine interface {
-	PinSnapshotWithHandle(eng kvstore.Engine, minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
+	PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (pinID uint64, actualSnapLSN uint64, files []SnapshotFile, unpin func(), err error)
 	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 }
 
@@ -252,7 +253,7 @@ func syncParentDir(fs vfs.FS, dir string) error {
 	return syncVFSDir(fs, dir)
 }
 
-func (p *PebbleKVSnapshotter) Open() (kvstore.Engine, error) {
+func (p *PebbleKVSnapshotter) Open() (kvengine.Engine, error) {
 	p.cleanupLeftoverCheckpoints()
 
 	// Remove any leftover staging directory from an interrupted first-time
@@ -561,12 +562,12 @@ func (p *PebbleKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.L
 	return syncVFSDir(p.fs, quarRoot)
 }
 
-func (p *PebbleKVSnapshotter) PinSnapshot(eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+func (p *PebbleKVSnapshotter) PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
 	_, lsn, files, unpin, err := p.PinSnapshotWithHandle(eng, minSnapLSN)
 	return lsn, files, unpin, err
 }
 
-func (p *PebbleKVSnapshotter) PinSnapshotWithHandle(eng kvstore.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+func (p *PebbleKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	pe, ok := eng.(*kvpebble.Engine)
 	if !ok || pe == nil {
 		return 0, 0, nil, nil, fmt.Errorf("cluster: PebbleKVSnapshotter requires *kvpebble.Engine, got %T", eng)
@@ -832,7 +833,7 @@ func (p *PebbleKVSnapshotter) FinalizeSnapshotFile(family SnapshotFileFamily, na
 	return closeErr
 }
 
-func (p *PebbleKVSnapshotter) CommitInstall(_ uint64) (kvstore.Engine, error) {
+func (p *PebbleKVSnapshotter) CommitInstall(_ uint64) (kvengine.Engine, error) {
 	p.mu.Lock()
 	installing := p.installing
 	dir := p.installDir
@@ -913,7 +914,7 @@ type MemKVSnapshotter struct {
 	metaFS sys.FileStore
 
 	mu         sync.Mutex
-	initialEng *kvstore.MemEngine
+	initialEng *kvengine.MemEngine
 	memMarker  bool
 	nextPinID  uint64
 	pins       []*memPinnedSnapshot
@@ -935,7 +936,7 @@ var (
 
 // NewMemKVSnapshotter constructs an in-memory KVSnapshotEngine wrapping eng
 // (or a fresh kvstore.NewMemEngine() when eng is nil).
-func NewMemKVSnapshotter(eng *kvstore.MemEngine) *MemKVSnapshotter {
+func NewMemKVSnapshotter(eng *kvengine.MemEngine) *MemKVSnapshotter {
 	return &MemKVSnapshotter{
 		initialEng: eng,
 	}
@@ -943,7 +944,7 @@ func NewMemKVSnapshotter(eng *kvstore.MemEngine) *MemKVSnapshotter {
 
 // NewMemKVSnapshotterWithFS constructs a KVSnapshotEngine wrapping eng with
 // durable snapshot persistence, install markers, and quarantine on metaFS.
-func NewMemKVSnapshotterWithFS(eng *kvstore.MemEngine, metaFS sys.FileStore) *MemKVSnapshotter {
+func NewMemKVSnapshotterWithFS(eng *kvengine.MemEngine, metaFS sys.FileStore) *MemKVSnapshotter {
 	return &MemKVSnapshotter{
 		initialEng: eng,
 		metaFS:     metaFS,
@@ -951,7 +952,7 @@ func NewMemKVSnapshotterWithFS(eng *kvstore.MemEngine, metaFS sys.FileStore) *Me
 }
 
 type memPersistingEngine struct {
-	*kvstore.MemEngine
+	*kvengine.MemEngine
 	metaFS sys.FileStore
 }
 
@@ -976,7 +977,7 @@ func (m *MemKVSnapshotter) EngineTag() string {
 	return KVMemSnapshotEngineTag
 }
 
-func (m *MemKVSnapshotter) Open() (kvstore.Engine, error) {
+func (m *MemKVSnapshotter) Open() (kvengine.Engine, error) {
 	m.mu.Lock()
 	initEng := m.initialEng
 	m.initialEng = nil
@@ -996,7 +997,7 @@ func (m *MemKVSnapshotter) Open() (kvstore.Engine, error) {
 		}
 	}
 	if initEng == nil {
-		initEng = kvstore.NewMemEngine()
+		initEng = kvengine.NewMemEngine()
 	}
 	if m.metaFS != nil {
 		return &memPersistingEngine{MemEngine: initEng, metaFS: m.metaFS}, nil
@@ -1084,12 +1085,12 @@ func (m *MemKVSnapshotter) Quarantine(lsn uint64, now time.Time, level slog.Leve
 	return sys.QuarantineFile(m.metaFS, kvMemSnapFilename, lsn, now, level, attrs...)
 }
 
-func (m *MemKVSnapshotter) PinSnapshot(eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+func (m *MemKVSnapshotter) PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
 	_, lsn, files, unpin, err := m.PinSnapshotWithHandle(eng, minSnapLSN)
 	return lsn, files, unpin, err
 }
 
-func (m *MemKVSnapshotter) PinSnapshotWithHandle(eng kvstore.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
+func (m *MemKVSnapshotter) PinSnapshotWithHandle(eng kvengine.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	if eng == nil {
 		return 0, 0, nil, nil, errors.New("cluster: MemKVSnapshotter cannot pin nil engine")
 	}
@@ -1258,7 +1259,7 @@ func (m *MemKVSnapshotter) FinalizeSnapshotFile(family SnapshotFileFamily, name 
 	return nil
 }
 
-func (m *MemKVSnapshotter) CommitInstall(_ uint64) (kvstore.Engine, error) {
+func (m *MemKVSnapshotter) CommitInstall(_ uint64) (kvengine.Engine, error) {
 	m.mu.Lock()
 	if !m.installing {
 		m.mu.Unlock()
@@ -1320,7 +1321,7 @@ type kvMemSnapEntry struct {
 	items []kvstore.Item
 }
 
-func encodeMemEngineSnapshot(eng kvstore.Engine, appliedLSN uint64) ([]byte, error) {
+func encodeMemEngineSnapshot(eng kvengine.Engine, appliedLSN uint64) ([]byte, error) {
 	var entries []kvMemSnapEntry
 	var cursor []byte
 	for {
@@ -1412,7 +1413,7 @@ func encodeMemEngineSnapshot(eng kvstore.Engine, appliedLSN uint64) ([]byte, err
 	return w.buf, nil
 }
 
-func decodeMemEngineSnapshot(blob []byte) (*kvstore.MemEngine, error) {
+func decodeMemEngineSnapshot(blob []byte) (*kvengine.MemEngine, error) {
 	const minHeaderBytes = 4 + 1 + 8 + 4 + 4
 	if len(blob) < minHeaderBytes {
 		return nil, fmt.Errorf("%w: truncated kv mem snapshot (%d bytes)", ErrInvalidMessage, len(blob))
@@ -1452,7 +1453,7 @@ func decodeMemEngineSnapshot(blob []byte) (*kvstore.MemEngine, error) {
 		return nil, fmt.Errorf("%w: implausible kv mem snapshot entry count %d", ErrInvalidMessage, count)
 	}
 
-	muts := make([]kvstore.Mutation, 0, count)
+	muts := make([]kvengine.Mutation, 0, count)
 	for range count {
 		if r.remaining() < 32+1+1 {
 			return nil, fmt.Errorf("%w: truncated kv mem snapshot key", ErrInvalidMessage)
@@ -1517,8 +1518,8 @@ func decodeMemEngineSnapshot(blob []byte) (*kvstore.MemEngine, error) {
 			r.off += int(valLen)
 			meta.ValueLen = valLen
 
-			muts = append(muts, kvstore.Mutation{
-				Op:    kvstore.OpPut,
+			muts = append(muts, kvengine.Mutation{
+				Op:    kvengine.OpPut,
 				Key:   k,
 				Meta:  meta,
 				Value: val,
@@ -1561,8 +1562,8 @@ func decodeMemEngineSnapshot(blob []byte) (*kvstore.MemEngine, error) {
 				val := bytes.Clone(r.b[r.off : r.off+int(valLen)])
 				r.off += int(valLen)
 
-				muts = append(muts, kvstore.Mutation{
-					Op:        kvstore.OpPutListItem,
+				muts = append(muts, kvengine.Mutation{
+					Op:        kvengine.OpPutListItem,
 					Key:       k,
 					ItemSeq:   seq,
 					ItemIDLen: idLen,
@@ -1570,8 +1571,8 @@ func decodeMemEngineSnapshot(blob []byte) (*kvstore.MemEngine, error) {
 					Value:     val,
 				})
 			}
-			muts = append(muts, kvstore.Mutation{
-				Op:   kvstore.OpSetMeta,
+			muts = append(muts, kvengine.Mutation{
+				Op:   kvengine.OpSetMeta,
 				Key:  k,
 				Meta: meta,
 			})
@@ -1583,7 +1584,7 @@ func decodeMemEngineSnapshot(blob []byte) (*kvstore.MemEngine, error) {
 		return nil, err
 	}
 
-	eng := kvstore.NewMemEngine()
+	eng := kvengine.NewMemEngine()
 	if appliedLSN > 0 {
 		if err := eng.Apply(muts, appliedLSN); err != nil {
 			_ = eng.Close()

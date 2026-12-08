@@ -11,8 +11,10 @@ import (
 	"github.com/inngest/inngest/pkg/execution/state"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	rootstatestore "github.com/inngest/inngest/pkg/experimental/statestore"
+	recordclient "github.com/inngest/inngest/pkg/experimental/statestore/clients/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 )
@@ -22,27 +24,7 @@ var (
 	_ statev2.FinalizationClaimAdapter = (*Service)(nil)
 	_ statev2.MetadataSizeIncrementer  = (*Service)(nil)
 	_ sys.ConservationReporter         = (*Service)(nil)
-	_ rootstatestore.Store             = (*engineStoreAdapter)(nil)
 )
-
-// engineStoreAdapter wraps a single-node *engine.Engine to satisfy
-// rootstatestore.Store. Fencing leases are no-ops and global TTL key lookups
-// require ShardKindIdem (use cluster.NewEmbedded for full Run+Idem semantics).
-type engineStoreAdapter struct {
-	*engine.Engine
-}
-
-func (a *engineStoreAdapter) AcquireLease(_ context.Context, _ ulid.ULID, _ rootstatestore.Key128) (rootstatestore.Lease, error) {
-	return rootstatestore.Lease{Acquired: true}, nil
-}
-
-func (a *engineStoreAdapter) ReleaseLease(_ context.Context, _ ulid.ULID, _ rootstatestore.Key128, _ uint64) error {
-	return nil
-}
-
-func (a *engineStoreAdapter) LookupKey(_ context.Context, _ rootstatestore.GlobalKeyRef, _ *rootstatestore.LocalKeyFallback) (rootstatestore.TTLKeyResult, error) {
-	return rootstatestore.TTLKeyResult{Status: rootstatestore.TTLKeyNotFound}, nil
-}
 
 // Option configures a Service.
 type Option func(*Service)
@@ -53,10 +35,10 @@ func WithPauseDeleter(pd state.PauseDeleter) Option {
 	return func(s *Service) { s.pauseDeleter = pd }
 }
 
-// Service adapts a statestore.Store (cluster Client or single-node Engine) to
-// execution statev2.RunService and its optional extensions.
+// Service maps execution state to the record store.  it uses a cluster client
+// or a local record engine.
 type Service struct {
-	store        rootstatestore.Store
+	store        record.Store
 	client       *cluster.Client
 	eng          *engine.Engine
 	pauseDeleter state.PauseDeleter
@@ -85,7 +67,7 @@ func NewEngineService(eng *engine.Engine, opts ...Option) *Service {
 		panic("statestore: nil engine")
 	}
 	s := &Service{
-		store: &engineStoreAdapter{Engine: eng},
+		store: recordclient.NewLocal(eng),
 		eng:   eng,
 	}
 	for _, opt := range opts {
@@ -116,7 +98,7 @@ func (s *Service) ResourceStats() sys.ResourceStats {
 }
 
 // LoadExecutionState fetches a masked composite execution-state snapshot.
-func (s *Service) LoadExecutionState(ctx context.Context, id statev2.ID, mask rootstatestore.SectionMask) (ExecutionState, error) {
+func (s *Service) LoadExecutionState(ctx context.Context, id statev2.ID, mask record.SectionMask) (ExecutionState, error) {
 	sec, err := s.store.LoadSections(ctx, id.RunID, mask)
 	if err != nil {
 		return ExecutionState{}, mapRunNotFoundError(err)
@@ -148,7 +130,7 @@ func (s *Service) Create(ctx context.Context, st statev2.CreateState) (statev2.S
 
 func (s *Service) Delete(ctx context.Context, id statev2.ID, opts ...statev2.DeleteOption) error {
 	dopts := statev2.ApplyDeleteOpts(opts)
-	err := s.store.DeleteRecord(ctx, rootstatestore.DeleteRecordReq{
+	err := s.store.DeleteRecord(ctx, record.DeleteRecordReq{
 		ID:         id.RunID,
 		SkipOutbox: dopts.IsMigration,
 	})
@@ -171,7 +153,7 @@ func (s *Service) UpdateMetadata(ctx context.Context, id statev2.ID, config stat
 }
 
 func (s *Service) SaveStep(ctx context.Context, id statev2.ID, stepID string, data []byte) (bool, error) {
-	res, err := s.store.AppendItem(ctx, rootstatestore.AppendItemReq{
+	res, err := s.store.AppendItem(ctx, record.AppendItemReq{
 		ID:            id.RunID,
 		ItemID:        stepID,
 		Data:          data,
@@ -199,14 +181,14 @@ func (s *Service) LookupIdempotency(ctx context.Context, id statev2.ID, key stri
 		return nil, nil
 	}
 	localKey := ExplicitIdemKey(id.Tenant.AccountID, key)
-	var fb *rootstatestore.LocalKeyFallback
+	var fb *record.LocalKeyFallback
 	if s.eng != nil || id.RunID != (ulid.ULID{}) {
-		fb = &rootstatestore.LocalKeyFallback{
+		fb = &record.LocalKeyFallback{
 			RouteID: id.RunID,
 			Key:     localKey,
 		}
 	}
-	res, err := s.store.LookupKey(ctx, rootstatestore.GlobalKeyRef{
+	res, err := s.store.LookupKey(ctx, record.GlobalKeyRef{
 		Namespace: id.Tenant.AccountID.String(),
 		Key:       key,
 	}, fb)
@@ -214,9 +196,9 @@ func (s *Service) LookupIdempotency(ctx context.Context, id statev2.ID, key stri
 		return nil, err
 	}
 	switch res.Status {
-	case rootstatestore.TTLKeyExists:
+	case record.TTLKeyExists:
 		return &statev2.IdempotencyEntry{RunID: res.Value, IsTombstone: false}, nil
-	case rootstatestore.TTLKeyTombstone:
+	case record.TTLKeyTombstone:
 		return &statev2.IdempotencyEntry{RunID: res.Value, IsTombstone: true}, nil
 	default:
 		return nil, nil
@@ -238,7 +220,7 @@ func (s *Service) ConsumePause(ctx context.Context, p state.Pause, opts state.Co
 			return state.ConsumePauseResult{}, fmt.Errorf("statestore: marshal pause data: %w", err)
 		}
 	}
-	res, err := s.store.AppendItem(ctx, rootstatestore.AppendItemReq{
+	res, err := s.store.AppendItem(ctx, record.AppendItemReq{
 		ID:     id.RunID,
 		ItemID: p.DataKey,
 		Data:   raw,
@@ -257,7 +239,7 @@ func (s *Service) ConsumePause(ctx context.Context, p state.Pause, opts state.Co
 }
 
 func (s *Service) SaveInboxMessage(ctx context.Context, id statev2.ID, msg statev2.InboxMessage) (*statev2.InboxWake, error) {
-	w, err := s.store.SaveMailboxItem(ctx, id.RunID, rootstatestore.MailboxAppendReq{
+	w, err := s.store.SaveMailboxItem(ctx, id.RunID, record.MailboxAppendReq{
 		Mailbox:      msg.Inbox,
 		ItemID:       msg.StepID,
 		Value:        msg.Value,
@@ -292,7 +274,7 @@ func (s *Service) TimeoutInboxWait(ctx context.Context, id statev2.ID, inbox str
 }
 
 func (s *Service) CloseInbox(ctx context.Context, id statev2.ID, closing statev2.InboxClose) (*statev2.InboxWake, bool, error) {
-	w, hasPending, err := s.store.CloseMailbox(ctx, id.RunID, rootstatestore.MailboxClose{
+	w, hasPending, err := s.store.CloseMailbox(ctx, id.RunID, record.MailboxClose{
 		Mailbox: closing.Inbox,
 		ItemID:  closing.StepID,
 	})
@@ -311,7 +293,7 @@ func (s *Service) DeleteInboxWait(ctx context.Context, id statev2.ID, inbox stri
 }
 
 func (s *Service) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.InboxWaitSet, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionMailboxWaits)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionMailboxWaits)
 	if errors.Is(err, rootstatestore.ErrNotFound) {
 		return statev2.InboxWaitSet{}, nil
 	}
@@ -322,7 +304,7 @@ func (s *Service) LoadInboxWaits(ctx context.Context, id statev2.ID) (statev2.In
 }
 
 func (s *Service) SaveDefer(ctx context.Context, id statev2.ID, d statev2.Defer) error {
-	return mapSaveDeferError(s.store.PutSubRecord(ctx, id.RunID, rootstatestore.PutSubRecordReq{
+	return mapSaveDeferError(s.store.PutSubRecord(ctx, id.RunID, record.PutSubRecordReq{
 		Record:           deferToSubRecord(d),
 		MaxCount:         consts.MaxDefersPerRun,
 		MaxAggPayload:    consts.MaxDeferInputAggregateSize,
@@ -337,8 +319,8 @@ func (s *Service) SetDeferStatus(ctx context.Context, id statev2.ID, hashedID st
 }
 
 func (s *Service) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug string, hashedID string) error {
-	return mapSaveDeferError(s.store.PutSubRecord(ctx, id.RunID, rootstatestore.PutSubRecordReq{
-		Record: rootstatestore.SubRecord{
+	return mapSaveDeferError(s.store.PutSubRecord(ctx, id.RunID, record.PutSubRecordReq{
+		Record: record.SubRecord{
 			Key:    hashedID,
 			Label:  fnSlug,
 			Status: uint8(enums.DeferStatusRejected),
@@ -349,9 +331,9 @@ func (s *Service) SaveRejectedDefer(ctx context.Context, id statev2.ID, fnSlug s
 
 func (s *Service) LoadMetadata(ctx context.Context, id statev2.ID, opts ...statev2.LoadMetadataOption) (statev2.Metadata, error) {
 	lopts := statev2.ApplyLoadMetadataOpts(opts)
-	mask := rootstatestore.SectionMeta | rootstatestore.SectionOrder
+	mask := record.SectionMeta | record.SectionOrder
 	if lopts.OmitStackAndStepMetrics {
-		mask = rootstatestore.SectionMeta
+		mask = record.SectionMeta
 	}
 	sec, err := s.store.LoadSections(ctx, id.RunID, mask)
 	if err != nil {
@@ -361,7 +343,7 @@ func (s *Service) LoadMetadata(ctx context.Context, id statev2.ID, opts ...state
 }
 
 func (s *Service) LoadEvents(ctx context.Context, id statev2.ID) ([]json.RawMessage, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionEvents)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionEvents)
 	if err != nil {
 		return nil, mapLoadEventsError(err)
 	}
@@ -369,7 +351,7 @@ func (s *Service) LoadEvents(ctx context.Context, id statev2.ID) ([]json.RawMess
 }
 
 func (s *Service) LoadSteps(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionItems)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionItems)
 	if errors.Is(err, rootstatestore.ErrNotFound) {
 		return map[string]json.RawMessage{}, nil
 	}
@@ -380,7 +362,7 @@ func (s *Service) LoadSteps(ctx context.Context, id statev2.ID) (map[string]json
 }
 
 func (s *Service) LoadStepInputs(ctx context.Context, id statev2.ID) (map[string]json.RawMessage, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionItemInputs)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionItemInputs)
 	if errors.Is(err, rootstatestore.ErrNotFound) {
 		return map[string]json.RawMessage{}, nil
 	}
@@ -399,7 +381,7 @@ func (s *Service) LoadStepsWithIDs(ctx context.Context, id statev2.ID, stepIDs [
 }
 
 func (s *Service) LoadStack(ctx context.Context, id statev2.ID) ([]string, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionOrder)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionOrder)
 	if errors.Is(err, rootstatestore.ErrNotFound) {
 		return []string{}, nil
 	}
@@ -413,7 +395,7 @@ func (s *Service) LoadStack(ctx context.Context, id statev2.ID) ([]string, error
 }
 
 func (s *Service) LoadPending(ctx context.Context, id statev2.ID) ([]string, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionPending)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionPending)
 	if errors.Is(err, rootstatestore.ErrNotFound) {
 		return []string{}, nil
 	}
@@ -430,7 +412,7 @@ func (s *Service) LoadState(ctx context.Context, id statev2.ID) (statev2.State, 
 	sec, err := s.store.LoadSections(
 		ctx,
 		id.RunID,
-		rootstatestore.SectionMeta|rootstatestore.SectionEvents|rootstatestore.SectionItems|rootstatestore.SectionOrder,
+		record.SectionMeta|record.SectionEvents|record.SectionItems|record.SectionOrder,
 	)
 	if err != nil {
 		return statev2.State{}, mapRunNotFoundError(err)
@@ -439,7 +421,7 @@ func (s *Service) LoadState(ctx context.Context, id statev2.ID) (statev2.State, 
 }
 
 func (s *Service) LoadDefers(ctx context.Context, id statev2.ID) (map[string]statev2.Defer, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionSubRecords)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionSubRecords)
 	if errors.Is(err, rootstatestore.ErrNotFound) {
 		return map[string]statev2.Defer{}, nil
 	}
@@ -454,7 +436,7 @@ func (s *Service) LoadDefers(ctx context.Context, id statev2.ID) (map[string]sta
 }
 
 func (s *Service) LoadDefersMeta(ctx context.Context, id statev2.ID) (map[string]statev2.DeferMeta, error) {
-	sec, err := s.store.LoadSections(ctx, id.RunID, rootstatestore.SectionSubRecordsMeta)
+	sec, err := s.store.LoadSections(ctx, id.RunID, record.SectionSubRecordsMeta)
 	if errors.Is(err, rootstatestore.ErrNotFound) {
 		return map[string]statev2.DeferMeta{}, nil
 	}

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -410,12 +410,12 @@ func TestIdemPebbleClusterEndToEnd(t *testing.T) {
 	})
 
 	for key, wantRunID := range expected {
-		got, err := client.LookupKey(ctx, statestore.GlobalKeyRef{
+		got, err := client.LookupKey(ctx, record.GlobalKeyRef{
 			Namespace: "acct-1",
 			Key:       key,
 		}, nil)
 		require.NoError(t, err, "lookup %s", key)
-		require.Equal(t, statestore.TTLKeyExists, got.Status, "key=%s", key)
+		require.Equal(t, record.TTLKeyExists, got.Status, "key=%s", key)
 		require.Equal(t, wantRunID, got.Value, "key=%s", key)
 	}
 }

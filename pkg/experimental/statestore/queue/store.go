@@ -3,8 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
-
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
+	"math"
 )
 
 // Sentinel errors returned by QueueStore, Table, and Shard operations.
@@ -35,7 +34,7 @@ const (
 	MaxClientIDBytes = 64
 	// MaxConstraintKeysBytes is the maximum allowed byte length of ConstraintKeys,
 	// aligned with coldqueue.MaxColdConstraintKeysBytes (65535).
-	MaxConstraintKeysBytes = coldqueue.MaxColdConstraintKeysBytes
+	MaxConstraintKeysBytes = math.MaxUint16
 	// MaxItemPayloadBytes is the maximum allowed byte length of a single item
 	// payload (3 MiB), guaranteed to fit inside coldqueue.MaxColdItemRecordBytes
 	// even with maximum header, ItemID, and ConstraintKeys.
@@ -268,14 +267,14 @@ type ScavengeResp struct {
 // GroupJobSummary describes one tracked live job for a GroupID.
 type GroupJobSummary struct {
 	ItemIDHash  ItemKey
-	PointerHash coldqueue.PointerHash
+	PointerHash PointerHash
 	Pointer     PointerKey
 	AtMS        int64
 	EnqueueLSN  uint64
 	InProg      bool
 	InL0        bool
 	InCold      bool
-	ColdLoc     coldqueue.ColdLocHint
+	ColdLoc     ColdLocHint
 }
 
 // ItemsByGroupReq requests all live tracked jobs for GroupID, with an optional
@@ -574,3 +573,8 @@ type QueueStore interface {
 	Stats() QueueStats
 	Close() error
 }
+
+// ErrRunNotTracked reports that the run tracker has no entry for a GroupID, or
+// has one under another L4.  a caller that reads it as "no jobs" can finalize
+// a run that still has jobs, so it must retry or fail instead.
+var ErrRunNotTracked = errors.New("statestore/queue: run not tracked")

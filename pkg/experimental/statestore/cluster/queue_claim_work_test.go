@@ -17,8 +17,9 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +128,7 @@ type claimWorkDropOnceTransport struct {
 	mu               sync.Mutex
 	claimWorkCalls   int
 	usedControlLane  bool
-	seenNonces       []stqueue.ClaimWorkNonceKey
+	seenNonces       []queueengine.ClaimWorkNonceKey
 	firstDroppedResp QueueClaimWorkResp
 }
 
@@ -153,7 +154,7 @@ func (t *claimWorkDropOnceTransport) CallBulk(ctx context.Context, addr string, 
 	t.mu.Lock()
 	t.claimWorkCalls++
 	callNum := t.claimWorkCalls
-	t.seenNonces = append(t.seenNonces, stqueue.ClaimWorkNonceKey{
+	t.seenNonces = append(t.seenNonces, queueengine.ClaimWorkNonceKey{
 		OwnerID: req.Req.OwnerID,
 		Seq:     req.Req.Seq,
 	})
@@ -1321,8 +1322,8 @@ func TestQueueClaimWorkResponseByteCap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tc := newRestartableQueueTCPClusterWithOpts(t, 1, 1, 1, func(_ string, _ uint32) stqueue.TableOptions {
-		return stqueue.TableOptions{
+	tc := newRestartableQueueTCPClusterWithOpts(t, 1, 1, 1, func(_ string, _ uint32) queueengine.TableOptions {
+		return queueengine.TableOptions{
 			OverlayBytes:  64 << 20,
 			ArenaMaxBytes: 64 << 20,
 			MaxKHot:       64,

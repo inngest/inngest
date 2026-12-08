@@ -5,7 +5,7 @@
  * leases, monotonic lease tokens, executor crash/GC pause + zombie stale-token
  * fencing, lease scavenging, bounded pointer parking, multi-tier cancel
  * (head/cold/in-flight), and ready-pointer watchdog semantics for one queue
- * pointer across pkg/experimental/statestore/queue/ and pkg/experimental/statestore/coldqueue/.
+ * pointer across pkg/experimental/statestore/queue/ and pkg/experimental/statestore/queue/engine/cold/.
  *
  * Init branches over sequential \in {TRUE, FALSE} so every model check
  * exhaustively verifies BOTH strict sequential FIFO pointers and best-effort
@@ -1448,7 +1448,7 @@ PtrNext ==
 -----------------------------------------------------------------------------
 \* FinSpec models the run tracker, the finalize job F, and the singleton lock.
 \*
-\* FinSpec models pkg/experimental/statestore/queue/run_tracker.go and the WAL apply paths
+\* FinSpec models pkg/experimental/statestore/queue/engine/run_tracker.go and the WAL apply paths
 \* that change it.  it uses its own job set and leaves every variable of Spec
 \* unchanged.  Spec checks dispatch on one pointer.  FinSpec checks which jobs
 \* count for which run, when F is enqueued, and when a run is untracked.

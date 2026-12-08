@@ -15,8 +15,9 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
 )
@@ -332,8 +333,8 @@ func (fc *finalizeProdCluster) makeNodeConfig(id, addr, bootID string, tr RPCTra
 		QueueUseMemCold:             false, // Real ODirectFIFOWheelStore on DataDir
 		QueueUseMemColdIndex:        false, // Real PebbleColdIndex sharing node's bounded *pebble.Cache
 		QueueColdIndexMemTableBytes: 4 << 20,
-		QueueTableOpts: func(_ uint32) stqueue.TableOptions {
-			return stqueue.TableOptions{
+		QueueTableOpts: func(_ uint32) queueengine.TableOptions {
+			return queueengine.TableOptions{
 				OverlayBytes:   4 << 20,
 				ArenaMaxBytes:  fc.arenaMaxBytes,
 				MaxKHot:        fc.maxKHot,
@@ -499,9 +500,9 @@ func (fc *finalizeProdCluster) primaryQueueShard(shardID uint32) *QueueShard {
 // assertReplicaRunTrackerParity waits until every InSync replica of shardID has
 // applied up to the primary's CommittedLSN and asserts bit-for-bit identical
 // RunTrackerSnapshot(), VerifyRunTrackerInvariants() == nil, and UnhealthyError() == nil.
-func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, minInSync int, label string) []stqueue.RunTrackerSnapshotEntry {
+func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, minInSync int, label string) []queueengine.RunTrackerSnapshotEntry {
 	fc.t.Helper()
-	var primarySnap []stqueue.RunTrackerSnapshotEntry
+	var primarySnap []queueengine.RunTrackerSnapshotEntry
 	queueTCPWaitUntil(fc.t, 12*time.Second, "runTracker parity "+label, func() bool {
 		sr, exists := fc.coord.Table().Shard(shardID)
 		if !exists || sr.Primary == "" || len(sr.InSync) < minInSync {
@@ -537,7 +538,7 @@ func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, min
 			if qs.UnhealthyError() != nil || qs.Table().VerifyRunTrackerInvariants() != nil {
 				return false
 			}
-			if !stqueue.RunTrackerSnapshotsEqual(pSnap, qs.Table().RunTrackerSnapshot()) {
+			if !queueengine.RunTrackerSnapshotsEqual(pSnap, qs.Table().RunTrackerSnapshot()) {
 				return false
 			}
 		}
@@ -555,7 +556,7 @@ func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, min
 		require.NotNil(fc.t, qs)
 		require.NoError(fc.t, qs.UnhealthyError(), "%s: node %s unhealthy", label, nid)
 		require.NoError(fc.t, qs.Table().VerifyRunTrackerInvariants(), "%s: node %s runTracker invariants", label, nid)
-		require.True(fc.t, stqueue.RunTrackerSnapshotsEqual(primarySnap, qs.Table().RunTrackerSnapshot()),
+		require.True(fc.t, queueengine.RunTrackerSnapshotsEqual(primarySnap, qs.Table().RunTrackerSnapshot()),
 			"%s: node %s runTracker snapshot diverged from primary", label, nid)
 	}
 	return primarySnap
@@ -1048,7 +1049,7 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 			FinalizeOnEmpty: true,
 		})
 
-		for expiry := 1; expiry <= stqueue.ScavengeDropLimit; expiry++ {
+		for expiry := 1; expiry <= queueengine.ScavengeDropLimit; expiry++ {
 			var claimed stqueue.ClaimedItem
 			queueTCPWaitUntil(t, 6*time.Second, fmt.Sprintf("claim scavenge run %d iter %d", r.idx, expiry), func() bool {
 				cb, err := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
@@ -1903,7 +1904,7 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 
 		// 2. Drive 20 confirmed lease expiries, with primary kill + failover after expiry 10!
-		for expiry := 1; expiry <= stqueue.ScavengeDropLimit; expiry++ {
+		for expiry := 1; expiry <= queueengine.ScavengeDropLimit; expiry++ {
 			var claimed stqueue.ClaimedItem
 			queueTCPWaitUntil(t, 6*time.Second, fmt.Sprintf("confirmed claim %d", expiry), func() bool {
 				cb, cErr := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
@@ -1957,12 +1958,12 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 				})
 			}
 
-			if expiry == stqueue.ScavengeDropLimit-1 {
+			if expiry == queueengine.ScavengeDropLimit-1 {
 				// After 19th confirmed expiry: Start must still be alive, not yet finalizing.
 				queueTCPWaitUntil(t, 4*time.Second, "sc3 19th expiry requeued", func() bool {
 					_, _ = c.QueueScavenge(ctx, stqueue.ScavengeReq{MaxItems: 32})
 					it, gErr := c.QueueGetItem(ctx, stqueue.GetItemReq{ItemIDHash: startKey, Pointer: &ptrStep})
-					return gErr == nil && !it.InProgress && it.ScavengeCount == stqueue.ScavengeDropLimit-1
+					return gErr == nil && !it.InProgress && it.ScavengeCount == queueengine.ScavengeDropLimit-1
 				})
 				ins, err = c.QueueInspectRun(ctx, l4, runID)
 				require.NoError(t, err)

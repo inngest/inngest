@@ -11,7 +11,7 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 )
 
 // HasFileSnapshot reports whether this IdemStore uses chunked FileSnapshotStore

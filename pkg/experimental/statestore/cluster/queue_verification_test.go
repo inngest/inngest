@@ -15,10 +15,11 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -42,7 +43,7 @@ type restartableQueueTCPCluster struct {
 	transports map[string]*tcp.Transport
 	handlerMu  *sync.RWMutex
 	handlers   map[string]Handler
-	tableOpts  func(nodeID string, shardID uint32) stqueue.TableOptions
+	tableOpts  func(nodeID string, shardID uint32) queueengine.TableOptions
 	clientTr   *tcp.Transport
 	client     *Client
 	ctx        context.Context
@@ -59,7 +60,7 @@ func newRestartableQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf in
 func newRestartableQueueTCPClusterWithOpts(
 	t *testing.T,
 	numNodes, numQueueShards, rf int,
-	tableOpts func(nodeID string, shardID uint32) stqueue.TableOptions,
+	tableOpts func(nodeID string, shardID uint32) queueengine.TableOptions,
 ) *restartableQueueTCPCluster {
 	t.Helper()
 
@@ -147,9 +148,9 @@ func newRestartableQueueTCPClusterWithOpts(
 	nodes := make(map[string]*Node, numNodes)
 	for _, id := range nodeIDs {
 		nodeID := id
-		var qTableOpts func(uint32) stqueue.TableOptions
+		var qTableOpts func(uint32) queueengine.TableOptions
 		if tableOpts != nil {
-			qTableOpts = func(shardID uint32) stqueue.TableOptions {
+			qTableOpts = func(shardID uint32) queueengine.TableOptions {
 				return tableOpts(nodeID, shardID)
 			}
 		}
@@ -324,9 +325,9 @@ func (tc *restartableQueueTCPCluster) restartNode(id string) {
 	})
 	require.NoError(tc.t, err, "restart tcp listen %s", id)
 
-	var qTableOpts func(uint32) stqueue.TableOptions
+	var qTableOpts func(uint32) queueengine.TableOptions
 	if tc.tableOpts != nil {
-		qTableOpts = func(shardID uint32) stqueue.TableOptions {
+		qTableOpts = func(shardID uint32) queueengine.TableOptions {
 			return tc.tableOpts(nodeID, shardID)
 		}
 	}
@@ -404,7 +405,7 @@ type periodicMultiOpDropTransport struct {
 	droppedEnqueue int
 	droppedConfirm int
 	droppedAck     int
-	droppedNonce   map[stqueue.ClaimWorkNonceKey]bool
+	droppedNonce   map[queueengine.ClaimWorkNonceKey]bool
 	droppedEnqIDs  map[string]bool
 	droppedConfTok map[uint64]bool
 	droppedAckTok  map[uint64]bool
@@ -417,7 +418,7 @@ func newPeriodicMultiOpDropTransport(inner RPCTransport, claimEvery, enqueueEver
 		enqueueEvery:   enqueueEvery,
 		confirmEvery:   confirmEvery,
 		ackEvery:       ackEvery,
-		droppedNonce:   make(map[stqueue.ClaimWorkNonceKey]bool),
+		droppedNonce:   make(map[queueengine.ClaimWorkNonceKey]bool),
 		droppedEnqIDs:  make(map[string]bool),
 		droppedConfTok: make(map[uint64]bool),
 		droppedAckTok:  make(map[uint64]bool),
@@ -508,7 +509,7 @@ func (t *periodicMultiOpDropTransport) CallBulk(ctx context.Context, addr string
 		return respID, respBytes, nil
 	}
 
-	nonce := stqueue.ClaimWorkNonceKey{OwnerID: req.Req.OwnerID, Seq: req.Req.Seq}
+	nonce := queueengine.ClaimWorkNonceKey{OwnerID: req.Req.OwnerID, Seq: req.Req.Seq}
 	t.mu.Lock()
 	if !t.droppedNonce[nonce] {
 		t.claimHits++
@@ -587,16 +588,16 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	// so followers genuinely hit ErrArenaFull and spill to cold storage during
 	// the 150-item (~300 KiB/shard) oracle run while retaining headroom for
 	// unspillable hot (4) + in-prog (3) + L0 (2) chunks (~36 KiB).
-	tc := newRestartableQueueTCPClusterWithOpts(t, 3, 2, 2, func(nodeID string, _ uint32) stqueue.TableOptions {
+	tc := newRestartableQueueTCPClusterWithOpts(t, 3, 2, 2, func(nodeID string, _ uint32) queueengine.TableOptions {
 		if nodeID != "qv1" {
-			return stqueue.TableOptions{
+			return queueengine.TableOptions{
 				ArenaMaxBytes:  48 << 10,
 				MaxKHot:        2,
 				MinKHot:        1,
 				L0SlotMaxBytes: 512,
 			}
 		}
-		return stqueue.TableOptions{}
+		return queueengine.TableOptions{}
 	})
 	ctx := context.Background()
 
@@ -1490,7 +1491,7 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 		WALCoord:         wc1,
 		WAL:              wc1.WAL(),
 		ColdStore:        cold1,
-		ColdIndex:        stqueue.NewMemColdIndex(),
+		ColdIndex:        queueengine.NewMemColdIndex(),
 		StartFenced:      true,
 		CommitTracking:   true,
 		DeferApply:       true,
@@ -1505,7 +1506,7 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 		WALCoord:         wc2,
 		WAL:              wc2.WAL(),
 		ColdStore:        delayedCold2,
-		ColdIndex:        stqueue.NewMemColdIndex(),
+		ColdIndex:        queueengine.NewMemColdIndex(),
 		StartFenced:      true,
 		CommitTracking:   true,
 		DeferApply:       true,
@@ -1587,7 +1588,7 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 	nowMS := clk.NowMS()
 
 	for i := range numSuffixItems {
-		require.NoError(t, qs1.WithTable(func(qt *stqueue.Table) error {
+		require.NoError(t, qs1.WithTable(func(qt *queueengine.Table) error {
 			_, opErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
 				Pointer: ptr0,
 				ItemID:  []byte(fmt.Sprintf("uncomm-suffix-%02d", i)),
@@ -1661,7 +1662,7 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 
 	// Immediate WithTable must succeed without ErrFenced and expose all 16 items.
 	var stats stqueue.QueueStats
-	require.NoError(t, qs2.WithTable(func(qt *stqueue.Table) error {
+	require.NoError(t, qs2.WithTable(func(qt *queueengine.Table) error {
 		stats = qt.Stats()
 		return nil
 	}))
@@ -1715,7 +1716,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 				Clock:          clk,
 				WALCoord:       wc,
 				ColdStore:      coldStore,
-				ColdIndex:      stqueue.NewMemColdIndex(),
+				ColdIndex:      queueengine.NewMemColdIndex(),
 				StartFenced:    true,
 				CommitTracking: true,
 				DeferApply:     true,
@@ -2038,7 +2039,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		}, "promoted shard unfenced and resynced")
 
 		var claimedCount int
-		require.NoError(t, qs.WithTable(func(qt *stqueue.Table) error {
+		require.NoError(t, qs.WithTable(func(qt *queueengine.Table) error {
 			resp, err := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
 				Pointer:     ptr,
 				MaxItems:    2,
@@ -2173,7 +2174,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		require.True(t, hasDL)
 
 		start := time.Now()
-		resp, err := stqueue.RunClaimWork(dlCtx, stqueue.ClaimWorkDeps{
+		resp, err := queueengine.RunClaimWork(dlCtx, queueengine.ClaimWorkDeps{
 			Clock:     clk,
 			Hub:       qs.ReadyHub(),
 			WithTable: qs.WithTable,
@@ -2315,7 +2316,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		var item1Hash stqueue.ItemKey
 		var item1Tok uint64
 		var item1ConfExp int64
-		require.NoError(t, qsA.WithTable(func(qt *stqueue.Table) error {
+		require.NoError(t, qsA.WithTable(func(qt *queueengine.Table) error {
 			e1, opErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
 				Pointer: ptr,
 				ItemID:  []byte("skew-leased-1"),
@@ -2410,7 +2411,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		// 4. Enqueue a new item-3 on Node B and verify every term-2 WAL mutation stamps NowMS >= nodeAFloorMS.
 		var item2Claim stqueue.ClaimedItem
 		var item1ExtExp int64
-		require.NoError(t, qsB.WithTable(func(qt *stqueue.Table) error {
+		require.NoError(t, qsB.WithTable(func(qt *queueengine.Table) error {
 			scavResp, opErr := qt.Scavenge(ctx, stqueue.ScavengeReq{})
 			if opErr != nil {
 				return opErr
@@ -2467,7 +2468,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 			if rec.Term < 2 || rec.Type != wal.RecQueueOp {
 				return nil
 			}
-			muts, decErr := stqueue.DecodeMutations(nil, rec.Payload)
+			muts, decErr := queueengine.DecodeMutations(nil, rec.Payload)
 			if decErr != nil {
 				return decErr
 			}
@@ -2477,7 +2478,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 					require.GreaterOrEqual(t, m.NowMS, nodeAFloorMS,
 						"Node B WAL op=%d stamped NowMS=%d < lastAppliedNowMS=%d", m.Op, m.NowMS, nodeAFloorMS)
 				}
-				if m.Op == stqueue.OpExtendLease {
+				if m.Op == queueengine.OpExtendLease {
 					term2ExtendsChecked++
 					require.GreaterOrEqual(t, m.LeaseExpiresAt, nodeAFloorMS+6_000,
 						"Node B WAL ExtendLease stamped LeaseExpiresAt=%d < %d", m.LeaseExpiresAt, nodeAFloorMS+6_000)
@@ -2508,8 +2509,8 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 		numQueueShards: 1,
 		rf:             2,
 		useMemColdIdx:  true,
-		tableOpts: func(_ string, _ uint32) stqueue.TableOptions {
-			return stqueue.TableOptions{
+		tableOpts: func(_ string, _ uint32) queueengine.TableOptions {
+			return queueengine.TableOptions{
 				OverlayBytes:   4 << 20,
 				ArenaMaxBytes:  4 << 20, // Small arena (4 MiB; each hot item uses one 4 KiB slab chunk).
 				MaxKHot:        16,
@@ -2549,7 +2550,7 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 	nowMS := tc.clk.NowMS()
 	// Schedule well beyond L0MaxHorizonMS (60s) so every item enters farFuture ->
 	// cold wheel even as SimClock advances slightly during tight-arena enqueues.
-	dueAtMS := nowMS + stqueue.L0MaxHorizonMS + 120_000
+	dueAtMS := nowMS + queueengine.L0MaxHorizonMS + 120_000
 	payload := bytes.Repeat([]byte("W"), 256)
 
 	expectedIDs := make(map[string]bool, totalItems)
@@ -2558,7 +2559,7 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 		expectedIDs[id] = true
 		ptr := ptrs[i%numPtrs]
 		tc.waitUntil(5*time.Second, fmt.Sprintf("enqueue cold-wheel item %s under tight arena", id), func() bool {
-			err := primaryQS.WithTable(func(qt *stqueue.Table) error {
+			err := primaryQS.WithTable(func(qt *queueengine.Table) error {
 				_, opErr := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
 					Pointer: ptr,
 					ItemID:  []byte(id),
@@ -2641,7 +2642,7 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 
 	// Advance SimClock past dueAtMS + 500ms so all 500 cold-wheel items become
 	// simultaneously due (midnight cron backlog).
-	tc.clk.Advance(time.Duration(stqueue.L0MaxHorizonMS+125_000) * time.Millisecond)
+	tc.clk.Advance(time.Duration(queueengine.L0MaxHorizonMS+125_000) * time.Millisecond)
 	_, err := tc.nodes[survivingFollower].SendReport(tc.ctx)
 	require.NoError(t, err, "renew survivingFollower primary lease at advanced SimClock")
 
@@ -2954,8 +2955,8 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 			QueueUseMemCold:             false, // Real ODirectFIFOWheelStore on DataDir
 			QueueUseMemColdIndex:        false, // Real PebbleColdIndex sharing node's bounded *pebble.Cache
 			QueueColdIndexMemTableBytes: 4 << 20,
-			QueueTableOpts: func(_ uint32) stqueue.TableOptions {
-				return stqueue.TableOptions{
+			QueueTableOpts: func(_ uint32) queueengine.TableOptions {
+				return queueengine.TableOptions{
 					OverlayBytes:   4 << 20,
 					ArenaMaxBytes:  64 << 10, // Tight 64 KiB arena forcing live cold spills on primary & followers
 					MaxKHot:        8,
@@ -3660,8 +3661,8 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 			QueueUseMemCold:             false,
 			QueueUseMemColdIndex:        false,
 			QueueColdIndexMemTableBytes: 4 << 20,
-			QueueTableOpts: func(_ uint32) stqueue.TableOptions {
-				return stqueue.TableOptions{
+			QueueTableOpts: func(_ uint32) queueengine.TableOptions {
+				return queueengine.TableOptions{
 					OverlayBytes:   4 << 20,
 					ArenaMaxBytes:  512 << 10,
 					MaxKHot:        2,
@@ -3838,7 +3839,7 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 	// SingletonSnapshot(), and satisfy VerifySingletonInvariants() == nil.
 	assertReplicaSingletonParity := func(label string) {
 		t.Helper()
-		var primarySnap []stqueue.SingletonSnapshotEntry
+		var primarySnap []queueengine.SingletonSnapshotEntry
 		queueTCPWaitUntil(t, 8*time.Second, "singleton parity: "+label, func() bool {
 			sr, exists := coord.Table().Shard(sid)
 			if !exists || sr.Primary == "" || len(sr.InSync) < rf {
@@ -3861,7 +3862,7 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 				if qs.Table().VerifySingletonInvariants() != nil {
 					return false
 				}
-				if !stqueue.SingletonSnapshotsEqual(pSnap, qs.Table().SingletonSnapshot()) {
+				if !queueengine.SingletonSnapshotsEqual(pSnap, qs.Table().SingletonSnapshot()) {
 					return false
 				}
 			}
@@ -3873,7 +3874,7 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 		for _, nid := range sr.InSync {
 			qs := nodes[nid].QueueShard(sid)
 			require.NoError(t, qs.Table().VerifySingletonInvariants(), "%s node %s invariants", label, nid)
-			require.True(t, stqueue.SingletonSnapshotsEqual(primarySnap, qs.Table().SingletonSnapshot()),
+			require.True(t, queueengine.SingletonSnapshotsEqual(primarySnap, qs.Table().SingletonSnapshot()),
 				"%s node %s singleton snapshot diverged from primary", label, nid)
 		}
 	}

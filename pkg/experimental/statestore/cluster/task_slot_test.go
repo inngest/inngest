@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -137,9 +137,9 @@ func TestSingleTaskSlotSerializesTruncateAndPromotion(t *testing.T) {
 		var ent [16]byte
 		binary.LittleEndian.PutUint64(ent[:8], uint64(7710+i))
 		runID := ulid.MustNew(uint64(clk.NowMS())+uint64(i), bytes.NewReader(ent[:]))
-		_, cErr := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, cErr := eng.CreateRecord(ctx, record.CreateRecordReq{
 			ID:   runID,
-			Meta: statestore.RecordMeta{ID: runID},
+			Meta: record.RecordMeta{ID: runID},
 		})
 		require.NoError(t, cErr)
 	}
@@ -388,9 +388,9 @@ func TestSingleTaskSlotQueuesSecondTruncate(t *testing.T) {
 		var ent [16]byte
 		binary.LittleEndian.PutUint64(ent[:8], uint64(7810+i))
 		runID := ulid.MustNew(uint64(clk.NowMS())+uint64(i), bytes.NewReader(ent[:]))
-		_, cErr := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, cErr := eng.CreateRecord(ctx, record.CreateRecordReq{
 			ID:   runID,
-			Meta: statestore.RecordMeta{ID: runID},
+			Meta: record.RecordMeta{ID: runID},
 		})
 		require.NoError(t, cErr)
 	}

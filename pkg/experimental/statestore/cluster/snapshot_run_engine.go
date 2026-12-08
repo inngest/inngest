@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 )
 
 const runEngineSnapshotTag = "run-engine/1"

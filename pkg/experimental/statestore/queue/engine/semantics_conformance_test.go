@@ -1,0 +1,1531 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+)
+
+const (
+	qsConformMaxItems    = 6
+	qsConformHiddenSteps = 4
+	qsTickMS             = int64(1000) // 1 spec tick = 1000 ms
+	qsProvTTLMS          = 1 * qsTickMS
+	qsLeaseTTLMS         = 2 * qsTickMS
+	qsMaxParkTTLMS       = 2 * qsTickMS
+)
+
+type qsSpecItem struct {
+	Loc                string `json:"loc"`
+	At                 int    `json:"at"`
+	Priority           bool   `json:"priority"`
+	Tombstoned         bool   `json:"tombstoned"`
+	CanceledInFlight   bool   `json:"canceledInFlight"`
+	InColdSeg          bool   `json:"inColdSeg"`
+	AlreadyDec         bool   `json:"alreadyDec"`
+	Provisional        bool   `json:"provisional"`
+	Token              int    `json:"token"`
+	ExpiresAt          int    `json:"expiresAt"`
+	Owner              string `json:"owner"`
+	ConfirmedClaims    int    `json:"confirmedClaims"`
+	ConfirmedScavenges int    `json:"confirmedScavenges"`
+	Attempt            int    `json:"attempt"`
+}
+
+type qsSpecExec struct {
+	Item   int  `json:"item"`
+	Token  int  `json:"token"`
+	Paused bool `json:"paused"`
+}
+
+type qsPendingScavenge struct {
+	Active bool `json:"active"`
+	Item   int  `json:"item"`
+	Token  int  `json:"token"`
+}
+
+type qsPendingClaim struct {
+	Active      bool   `json:"active"`
+	Exec        string `json:"exec"`
+	Item        int    `json:"item"`
+	Provisional bool   `json:"provisional"`
+}
+
+type qsObs struct {
+	Action string         `json:"action,omitempty"`
+	State  map[string]any `json:"state,omitempty"`
+}
+
+func qsEmptyItem() qsSpecItem {
+	return qsSpecItem{
+		Loc:   "none",
+		Owner: "none",
+	}
+}
+
+func qsIdleExec() qsSpecExec {
+	return qsSpecExec{Item: 0, Token: 0, Paused: false}
+}
+
+func qsNoPendingScavenge() qsPendingScavenge {
+	return qsPendingScavenge{Active: false, Item: 0, Token: 0}
+}
+
+func qsNoPendingClaim() qsPendingClaim {
+	return qsPendingClaim{Active: false, Exec: "none", Item: 0, Provisional: false}
+}
+
+func requireQueueSemanticsConform(t *testing.T, everystateBin, name string, obs []qsObs) {
+	t.Helper()
+	tracePath := writeQueueTrace(t, name, obs)
+	out, err := runQueueConform(t, everystateBin, "QueueSemantics.tla", "QueueSemantics_Conformance.cfg", tracePath, qsConformHiddenSteps)
+	if err != nil {
+		traceBytes, _ := os.ReadFile(tracePath)
+		t.Fatalf("everystate conform (%s) failed (%v):\n%s\ntrace (%s):\n%s",
+			name, err, out, tracePath, string(traceBytes))
+	}
+	t.Logf("%s (%d observations): %s", name, len(obs), strings.TrimSpace(out))
+}
+
+type qsTrackedItem struct {
+	id                 []byte
+	hash               queue.ItemKey
+	gid                [16]byte
+	atTick             int
+	confirmedClaims    int
+	confirmedScavenges int
+	canceledInFlt      bool
+}
+
+type qsHarness struct {
+	t                       *testing.T
+	sequential              bool
+	baseMS                  int64
+	clk                     *sim.SimClock
+	coldFS                  *sim.SimFS
+	cold                    *coldqueue.ODirectFIFOWheelStore
+	log                     *LocalLog
+	tbl                     *Table
+	ptr                     queue.PointerKey
+	items                   [qsConformMaxItems]*qsTrackedItem
+	enqCount                int
+	execs                   map[string]qsSpecExec
+	parkStart               int
+	pendingScavenge         qsPendingScavenge
+	pendingClaim            qsPendingClaim
+	pendingUnpark           bool
+	staleMutated            bool
+	renewedLeaseEvicted     bool
+	claimedWhileParked      bool
+	prematureUnparkOccurred bool
+	claimedWhilePaused      bool
+	dupEnqSucceeded         bool
+	unleasedDeleted         map[int]bool
+	goTokToSpec             map[uint64]int
+	lastGoTok               uint64
+	nextSpecTok             int
+	observations            []qsObs
+}
+
+func newQSHarness(t *testing.T, seed uint64, sequential bool) *qsHarness {
+	t.Helper()
+	baseTime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	coldFS := sim.NewSimFS(sim.NewRand(seed))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:     coldFS,
+		Clock:  clk,
+		SyncIO: true,
+	})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	log := NewLocalLog()
+	tbl, err := NewTable(qsTableOptions(log, clk, cold))
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	log.BindTable(tbl)
+
+	return &qsHarness{
+		t:               t,
+		sequential:      sequential,
+		baseMS:          baseTime.UnixMilli(),
+		clk:             clk,
+		coldFS:          coldFS,
+		cold:            cold,
+		log:             log,
+		tbl:             tbl,
+		ptr:             makePtr(2, 1, 2002),
+		execs:           map[string]qsSpecExec{"e1": qsIdleExec(), "e2": qsIdleExec()},
+		pendingScavenge: qsNoPendingScavenge(),
+		pendingClaim:    qsNoPendingClaim(),
+		unleasedDeleted: make(map[int]bool),
+		goTokToSpec:     make(map[uint64]int),
+		nextSpecTok:     1,
+	}
+}
+
+func qsTableOptions(log *LocalLog, clk *sim.SimClock, cold *coldqueue.ODirectFIFOWheelStore) TableOptions {
+	return TableOptions{
+		VShard:                  1,
+		Log:                     log,
+		Clock:                   clk,
+		Cold:                    cold,
+		MaxKHot:                 4,
+		MinKHot:                 1,
+		MaxParkTTLMS:            qsMaxParkTTLMS,
+		DefaultProvisionalTTLMS: qsProvTTLMS,
+		DefaultLeaseTTLMS:       qsLeaseTTLMS,
+		PoisonOnFree:            true,
+	}
+}
+
+// checkpoint writes a checkpoint of the Table with Table.SpillAndCheckpoint.
+func (h *qsHarness) checkpoint(ctx context.Context) coldqueue.CheckpointData {
+	h.t.Helper()
+	ckpt, wrote, err := h.tbl.SpillAndCheckpoint(ctx, h.log.LastLSN())
+	if err != nil || !wrote {
+		h.t.Fatalf("SpillAndCheckpoint: wrote=%v err=%v", wrote, err)
+	}
+	return ckpt
+}
+
+// restart closes the Table and builds a new one from ckpt plus the WAL records
+// in the LocalLog after ckpt.  this is the same recovery path a process restart
+// uses, so the seen ring after restart comes only from the checkpoint and the
+// replayed records.
+func (h *qsHarness) restart(ctx context.Context, ckpt coldqueue.CheckpointData) {
+	h.t.Helper()
+	recs := h.log.RecordsAfter(ckpt.CheckpointLSN)
+	_ = h.tbl.Close()
+	if err := h.cold.Recover(ctx); err != nil {
+		h.t.Fatalf("cold.Recover: %v", err)
+	}
+	tbl, err := NewTable(qsTableOptions(h.log, h.clk, h.cold))
+	if err != nil {
+		h.t.Fatalf("NewTable on restart: %v", err)
+	}
+	if err := tbl.RestoreFromCheckpoint(ckpt); err != nil {
+		h.t.Fatalf("RestoreFromCheckpoint: %v", err)
+	}
+	for _, r := range recs {
+		if err := tbl.AddReplicated(r.LSN, r.Payload); err != nil {
+			h.t.Fatalf("replay AddReplicated(%d): %v", r.LSN, err)
+		}
+		if err := tbl.Commit(r.LSN); err != nil {
+			h.t.Fatalf("replay Commit(%d): %v", r.LSN, err)
+		}
+		tbl.SetPersistedCommitLSN(r.LSN)
+	}
+	h.tbl = tbl
+	h.log.BindTable(tbl)
+}
+
+// retryEnqueue enqueues the ID of tracked item idx again and reports whether
+// Table.Enqueue accepted the duplicate.
+func (h *qsHarness) retryEnqueue(ctx context.Context, idx int) bool {
+	h.t.Helper()
+	ti := h.items[idx-1]
+	_, err := h.tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: h.ptr,
+		ItemID:  ti.id,
+		GroupID: makeGroupIDWithTS(h.clk.NowMS(), uint64(100+idx)),
+		AtMS:    h.baseMS + int64(ti.atTick)*qsTickMS,
+		Payload: []byte(fmt.Sprintf("retry-payload-%d", idx)),
+	})
+	if err != nil && !errors.Is(err, queue.ErrIdempotentDuplicate) {
+		h.t.Fatalf("retry Enqueue item %d: %v", idx, err)
+	}
+	return err == nil
+}
+
+func (h *qsHarness) close() {
+	if h.tbl != nil {
+		_ = h.tbl.Close()
+	}
+	if h.cold != nil {
+		_ = h.cold.Close()
+	}
+}
+
+func (h *qsHarness) nowTick() int {
+	return int((h.clk.NowMS() - h.baseMS) / qsTickMS)
+}
+
+func (h *qsHarness) toTick(ms int64) int {
+	if ms <= 0 {
+		return 0
+	}
+	return int((ms - h.baseMS) / qsTickMS)
+}
+
+// mapCommittedToken assigns a strictly monotonic spec token (1, 2, ...) to each
+// distinct committed Go LeaseToken while asserting Go's tokens are strictly
+// increasing. Aborted claims never commit a lease so spec nextToken stays
+// aligned with QueueSemantics.tla's ApplyClaim.
+func (h *qsHarness) mapCommittedToken(goTok uint64) int {
+	h.t.Helper()
+	if goTok == 0 {
+		return 0
+	}
+	if spec, ok := h.goTokToSpec[goTok]; ok {
+		return spec
+	}
+	if goTok <= h.lastGoTok {
+		h.t.Fatalf("non-monotonic Go lease token: got %d after %d", goTok, h.lastGoTok)
+	}
+	h.lastGoTok = goTok
+	spec := h.nextSpecTok
+	h.nextSpecTok++
+	h.goTokToSpec[goTok] = spec
+	return spec
+}
+
+func (h *qsHarness) enqueue(ctx context.Context, atTick int) int {
+	h.t.Helper()
+	h.enqCount++
+	idx := h.enqCount
+	id := []byte(fmt.Sprintf("sem-item-%d", idx))
+	gid := makeGroupIDWithTS(h.clk.NowMS(), uint64(idx))
+	var ptrFlags uint16
+	if h.sequential {
+		ptrFlags = queue.PointerFlagSequential
+	}
+	resp, err := h.tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:      h.ptr,
+		ItemID:       id,
+		GroupID:      gid,
+		AtMS:         h.baseMS + int64(atTick)*qsTickMS,
+		PointerFlags: ptrFlags,
+		Payload:      []byte(fmt.Sprintf("payload-%d", idx)),
+	})
+	if err != nil {
+		h.t.Fatalf("Enqueue item %d: %v", idx, err)
+	}
+	h.items[idx-1] = &qsTrackedItem{
+		id:     id,
+		hash:   resp.ItemIDHash,
+		gid:    gid,
+		atTick: atTick,
+	}
+	return idx
+}
+
+// claimObserved executes a real ClaimBatch while capturing ObserveClaim at
+// queue.claim.before_stage and ApplyClaim after commit.
+func (h *qsHarness) claimObserved(ctx context.Context, execID string, expectedItemIdx int, req queue.ClaimBatchReq) (queue.ClaimBatchResp, uint64, int) {
+	h.t.Helper()
+	var hookFired atomic.Bool
+	sim.SetPointHook(func(point string) {
+		if point == "queue.claim.before_stage" && hookFired.CompareAndSwap(false, true) {
+			h.pendingClaim = qsPendingClaim{
+				Active:      true,
+				Exec:        execID,
+				Item:        expectedItemIdx,
+				Provisional: req.Provisional,
+			}
+			h.observe("ObserveClaim")
+		}
+	})
+	resp, err := h.tbl.ClaimBatch(ctx, req)
+	sim.SetPointHook(nil)
+	if err != nil {
+		h.t.Fatalf("ClaimBatch(%s, item=%d): %v", execID, expectedItemIdx, err)
+	}
+	if !hookFired.Load() {
+		h.t.Fatalf("expected queue.claim.before_stage hook to fire for %s item %d", execID, expectedItemIdx)
+	}
+	if len(resp.Items) != 1 || resp.Items[0].ItemIDHash != h.items[expectedItemIdx-1].hash {
+		h.t.Fatalf("unexpected ClaimBatch(%s) result: %+v (want item %d hash=%x)",
+			execID, resp.Items, expectedItemIdx, h.items[expectedItemIdx-1].hash)
+	}
+	goTok := resp.Items[0].LeaseToken
+	specTok := h.mapCommittedToken(goTok)
+	if !req.Provisional {
+		h.items[expectedItemIdx-1].confirmedClaims++
+	}
+	h.pendingClaim = qsNoPendingClaim()
+	h.execs[execID] = qsSpecExec{Item: expectedItemIdx, Token: specTok, Paused: false}
+	h.observe("ApplyClaim")
+	return resp, goTok, specTok
+}
+
+func (h *qsHarness) observe(action string) {
+	h.t.Helper()
+
+	nowMS := h.clk.NowMS()
+	if viols := h.tbl.VerifyWatchdogInvariants(nowMS); len(viols) != 0 {
+		h.t.Fatalf("watchdog invariant violation after %q: %+v", action, viols)
+	}
+
+	st := h.tbl.stripeOf(h.ptr)
+	st.mu.Lock()
+	ps := st.ptrs[h.ptr]
+	var (
+		seq            = h.sequential
+		parked         bool
+		parkedUntil    int
+		pointerReady   bool
+		provLeaseCount int
+		ptrBacklog     int64
+	)
+	headByHash := make(map[queue.ItemKey]hotEntry)
+	if ps != nil {
+		seq = ps.sequential
+		parked = ps.parked
+		ptrBacklog = ps.backlog()
+		if parked {
+			parkedUntil = h.toTick(ps.wakeAtMS)
+		}
+		if minAt, hasMin := ps.minHotOrColdAtMS(); ps.isReady && hasMin && minAt <= nowMS {
+			pointerReady = true
+		}
+		provLeaseCount = int(ps.provisionalCount)
+		ps.hw.ForEach(func(e hotEntry) bool {
+			headByHash[e.ItemIDHash] = e
+			return true
+		})
+	}
+	st.mu.Unlock()
+
+	// activePointerListed is the real ListPointers result for the whole shard.
+	activePointerListed := false
+	for _, sum := range h.tbl.ListPointers(queue.ScopePath{}, 0) {
+		if sum.Pointer == h.ptr {
+			activePointerListed = true
+			break
+		}
+	}
+
+	if !parked {
+		h.parkStart = 0
+	}
+
+	// Inspect physical unconsumed cold segments directly from coldqueue
+	// (no shadow bookkeeping) so dead/canceled cold items accurately report
+	// inColdSeg=true until popped/trimmed or zeroed by CancelPointer.
+	coldSegItems := make(map[queue.ItemKey]struct{})
+	if h.cold != nil {
+		for _, lane := range []coldqueue.LaneID{coldqueue.LanePriority, coldqueue.LaneNormal} {
+			if raw, err := h.cold.PeekFIFO(context.Background(), 1, h.ptr.PointerHash(), lane, 0, 0, qsConformMaxItems+4, nil); err == nil {
+				for i := range raw {
+					coldSegItems[raw[i].ItemIDHash] = struct{}{}
+				}
+			}
+		}
+	}
+
+	specItems := make([]any, qsConformMaxItems)
+	seenRingIDs := make([]int, 0)
+	nowSec := msToSec(nowMS)
+	for i := 0; i < qsConformMaxItems; i++ {
+		ti := h.items[i]
+		if ti == nil {
+			specItems[i] = qsEmptyItem()
+			continue
+		}
+
+		// Inspect real Table state for item i+1.
+		ip, inProg := h.tbl.inProg.Get(ti.hash)
+		he, inHead := headByHash[ti.hash]
+		_, inColdSeg := coldSegItems[ti.hash]
+
+		h.tbl.trackerMu.Lock()
+		_, _, tracked := h.tbl.tracker.GetByItem(ti.hash)
+		_, itemCanceled := h.tbl.tombstones.IsItemCanceled(ti.hash)
+		_, ptrCanceled := h.tbl.tombstones.IsPointerCanceled(h.ptr.PointerHash())
+		inTransitItem, inTransit := h.tbl.inTransitCold[ti.hash]
+		h.tbl.trackerMu.Unlock()
+
+		var coldEnt ColdIndexEntry
+		var inCold bool
+		if !inProg && !inHead && !itemCanceled && !ptrCanceled {
+			if inTransit {
+				coldEnt = ColdIndexEntry{AtMS: inTransitItem.Item.AtMS}
+				inCold = true
+			} else if ent, _, ok := h.tbl.lookupLiveColdItem(ti.hash); ok {
+				coldEnt = ent
+				inCold = true
+			}
+		}
+		// DRAM groupJobTracker MUST hold Hot + L0 + InProg ONLY (zero cold items).
+		if inCold && tracked {
+			h.t.Fatalf("DRAM tracker invariant violated: cold item %d is still in groupJobTracker", i+1)
+		}
+
+		if h.tbl.seenRing.Contains(ti.hash, nowSec) {
+			seenRingIDs = append(seenRingIDs, i+1)
+		}
+
+		it := qsEmptyItem()
+		it.At = ti.atTick
+		it.ConfirmedClaims = ti.confirmedClaims
+
+		switch {
+		case inProg:
+			it.Loc = "inprog"
+			it.At = h.toTick(ip.AtMS)
+			it.Provisional = ip.Provisional
+			it.Token = h.mapCommittedToken(ip.LeaseToken)
+			it.ExpiresAt = h.toTick(ip.LeaseExpiresAtMS)
+			it.Owner = ip.clientIDString()
+			it.ConfirmedScavenges = int(ip.ScavengeCount)
+			ti.confirmedScavenges = int(ip.ScavengeCount)
+			it.Attempt = int(ip.Attempt)
+			specItems[i] = it
+		case inHead:
+			it.Loc = "head"
+			it.At = h.toTick(he.AtMS)
+			it.ConfirmedScavenges = int(he.ScavengeCount)
+			ti.confirmedScavenges = int(he.ScavengeCount)
+			it.Attempt = int(he.Attempt)
+			specItems[i] = it
+		case inCold:
+			it.Loc = "cold"
+			it.At = h.toTick(coldEnt.AtMS)
+			it.InColdSeg = true
+			specItems[i] = it
+		case itemCanceled || ptrCanceled:
+			if ti.canceledInFlt {
+				// Go eagerly removes canceled in-flight leases from inProg;
+				// match every observed Go field while letting spec's confirmedScavenges
+				// account for the expired confirmed lease on ApplyScavenge.
+				specItems[i] = map[string]any{
+					"loc":              "canceled",
+					"at":               ti.atTick,
+					"tombstoned":       true,
+					"canceledInFlight": false,
+					"inColdSeg":        false,
+					"alreadyDec":       false,
+					"provisional":      false,
+					"token":            0,
+					"expiresAt":        0,
+					"owner":            "none",
+					"confirmedClaims":  ti.confirmedClaims,
+					"...":              0,
+				}
+			} else {
+				it.Loc = "canceled"
+				it.Tombstoned = true
+				it.InColdSeg = inColdSeg
+				specItems[i] = it
+			}
+		case h.unleasedDeleted[i+1]:
+			it.Loc = "canceled"
+			it.Tombstoned = false
+			it.InColdSeg = inColdSeg
+			specItems[i] = it
+		default:
+			it.Loc = "done"
+			it.ConfirmedScavenges = ti.confirmedScavenges
+			specItems[i] = it
+		}
+	}
+
+	execCopy := map[string]qsSpecExec{
+		"e1": h.execs["e1"],
+		"e2": h.execs["e2"],
+	}
+
+	// the trace leaves out durableSeen because the spec derives it from the
+	// observed seen ring and checkpoints.  it leaves out hubHasPtr, hubWaiting,
+	// hubVer, claimSpinCount, staleClaimPending, and staleClaimSnapVer because
+	// they describe the readyHub and ClaimWork in pkg/execution/queue/ssqueue,
+	// which this harness does not run.
+	h.observations = append(h.observations, qsObs{
+		Action: action,
+		State: map[string]any{
+			"sequential":              seq,
+			"now":                     h.nowTick(),
+			"nextToken":               h.nextSpecTok,
+			"nextEnq":                 h.enqCount + 1,
+			"item":                    specItems,
+			"execLease":               execCopy,
+			"backlogSize":             int(ptrBacklog),
+			"parked":                  parked,
+			"parkStart":               h.parkStart,
+			"parkedUntil":             parkedUntil,
+			"pointerReady":            pointerReady,
+			"pendingScavenge":         h.pendingScavenge,
+			"pendingClaim":            h.pendingClaim,
+			"pendingUnpark":           h.pendingUnpark,
+			"staleMutationOccurred":   h.staleMutated,
+			"renewedLeaseEvicted":     h.renewedLeaseEvicted,
+			"claimedWhileParked":      h.claimedWhileParked,
+			"prematureUnparkOccurred": h.prematureUnparkOccurred,
+			"scopePaused":             h.tbl.scopeCtrl.IsPointerPaused(h.ptr),
+			"claimedWhilePaused":      h.claimedWhilePaused,
+			"seenRing":                seenRingIDs,
+			"dupEnqSucceeded":         h.dupEnqSucceeded,
+			"provLeaseCount":          provLeaseCount,
+			"activePointerListed":     activePointerListed,
+		},
+	})
+}
+
+func findClientDeathEntry(snap queue.ClientDeathSnapshot, clientID string) (queue.ClientDeathEntry, bool) {
+	for _, c := range snap.Clients {
+		if c.ClientID == clientID {
+			return c, true
+		}
+	}
+	return queue.ClientDeathEntry{}, false
+}
+
+// ============================================================================
+// TestQueueSemanticsConform: Real everystate conform against QueueSemantics.tla
+// ============================================================================
+
+func TestQueueSemanticsConform(t *testing.T) {
+	everystateBin := lookupQueueEverystateBinary(t)
+	ctx := context.Background()
+
+	var (
+		seqObs                  []qsObs
+		seqClaim1Idx            int
+		seqZombieAckIdx         int
+		renewObs                []qsObs
+		renewApplyScavIdx       int
+		parkObs                 []qsObs
+		parkApplyClaimIdx       int
+		freshParkApplyUnparkIdx int
+		parObs                  []qsObs
+		unclaimParkIdx          int
+	)
+
+	// Scenario 1: Sequential FIFO (`PointerFlagSequential`) -> Enqueue 2 items ->
+	// Spill item 2 to real ODirectFIFOWheelStore -> Provisional ObserveClaim/ApplyClaim
+	// item 1 by e1 -> e1 dies -> ObserveScavenge/ApplyScavenge (ProvisionalExpiries==1,
+	// ScavengeCount==0) -> Confirmed claim item 1 by e2 -> Zombie e1 AckLease &
+	// ExtendLease rejected (ErrInvalidLease, ClientDeathStats tracks e1) ->
+	// e2 acks item 1 -> refill item 2 from cold -> claim & ack item 2!
+	t.Run("sequential_fifo_executor_death_zombie_fence", func(t *testing.T) {
+		h := newQSHarness(t, 5001, true)
+		defer h.close()
+
+		h.observe("") // Init (sequential = TRUE)
+
+		// Enqueue item 1 (at=0) and item 2 (at=1).
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		h.enqueue(ctx, 1)
+		h.observe("Enqueue")
+
+		// Spill item 2 (tail) to real ODirectFIFOWheelStore on aligned SimFS.
+		h.tbl.spillPointerUpTo(h.ptr, 1, h.tbl.Stats().PersistedCommitLSN)
+		if err := h.cold.FlushUpTo(ctx, 1, h.tbl.Stats().PersistedCommitLSN); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || st.BacklogSize != 2 {
+			t.Fatalf("expected 1 hot + 1 cold after spill, got %+v", st)
+		}
+		if cs := h.cold.Stats(); cs.LiveItems != 1 {
+			t.Fatalf("expected cold LiveItems=1, got %+v", cs)
+		}
+		h.observe("SpillHeadToCold")
+
+		// Provisional ObserveClaim/ApplyClaim item 1 by e1 (TTL = ProvisionalTTL = 1 tick).
+		claim1, tok1, specTok1 := h.claimObserved(ctx, "e1", 1, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    2, // sequential pointer must cap to 1!
+			Provisional: true,
+			LeaseTTLMS:  qsProvTTLMS,
+			ClientID:    "e1",
+		})
+		if !claim1.Items[0].Provisional {
+			t.Fatalf("expected provisional lease on claim1: %+v", claim1.Items[0])
+		}
+		seqClaim1Idx = len(h.observations) - 1
+
+		// Verify sequential mutual exclusion: second ClaimBatch while item 1 is in-prog returns 0 items.
+		overlap, err := h.tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e2",
+		})
+		if err != nil || len(overlap.Items) != 0 {
+			t.Fatalf("sequential overlap must be blocked: items=%d err=%v", len(overlap.Items), err)
+		}
+
+		// e1 dies / pauses.
+		h.execs["e1"] = qsSpecExec{Item: 1, Token: specTok1, Paused: true}
+		h.observe("ExecutorDieOrPause")
+
+		// Advance SimClock past ProvisionalTTL (now = 1).
+		h.clk.Advance(time.Duration(qsProvTTLMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		// ObserveScavenge / ApplyScavenge on expired provisional lease:
+		// ProvisionalExpiries==1, ScavengeCount==0!
+		var scavHookFired atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.scavenge.before_stage" && scavHookFired.CompareAndSwap(false, true) {
+				h.pendingScavenge = qsPendingScavenge{Active: true, Item: 1, Token: specTok1}
+				h.observe("ObserveScavenge")
+			}
+		})
+		scav, err := h.tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
+		sim.SetPointHook(nil)
+		if err != nil {
+			t.Fatalf("Scavenge: %v", err)
+		}
+		if !scavHookFired.Load() {
+			t.Fatalf("expected queue.scavenge.before_stage hook to fire")
+		}
+		if scav.Requeued != 1 || scav.ProvisionalRequeued != 1 || scav.ConfirmedRequeued != 0 {
+			t.Fatalf("expected 1 provisional requeue, got %+v", scav)
+		}
+		cd1, ok := findClientDeathEntry(h.tbl.ClientDeathStats(), "e1")
+		if !ok || cd1.ProvisionalDeaths != 1 || cd1.ConfirmedDeaths != 0 {
+			t.Fatalf("expected e1 ProvisionalDeaths=1 ConfirmedDeaths=0, got %+v ok=%v", cd1, ok)
+		}
+		h.pendingScavenge = qsNoPendingScavenge()
+		h.observe("ApplyScavenge")
+
+		// Confirmed ObserveClaim/ApplyClaim item 1 by e2 (TTL = LeaseTTL = 2 ticks).
+		claim2, tok2, _ := h.claimObserved(ctx, "e2", 1, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    2,
+			Provisional: false,
+			LeaseTTLMS:  qsLeaseTTLMS,
+			ClientID:    "e2",
+		})
+		if claim2.Items[0].ProvisionalExpiries != 1 || claim2.Items[0].ScavengeCount != 0 {
+			t.Fatalf("provisional expiry must not burn confirmed attempt: got ProvisionalExpiries=%d ScavengeCount=%d",
+				claim2.Items[0].ProvisionalExpiries, claim2.Items[0].ScavengeCount)
+		}
+
+		// Zombie e1 attempts ExtendLease AND AckLease with stale tok1 -> BOTH rejected
+		// with ErrInvalidLease and tracked in ClientDeathStats!
+		if err := h.tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+			ItemIDHash:    h.items[0].hash,
+			LeaseToken:    tok1,
+			NewLeaseTTLMS: qsLeaseTTLMS,
+			ClientID:      "e1",
+		}); !errors.Is(err, queue.ErrInvalidLease) {
+			t.Fatalf("zombie ExtendLease must fail with ErrInvalidLease, got %v", err)
+		}
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: h.items[0].hash,
+			LeaseToken: tok1,
+			ClientID:   "e1",
+		}); !errors.Is(err, queue.ErrInvalidLease) {
+			t.Fatalf("zombie AckLease must fail with ErrInvalidLease, got %v", err)
+		}
+		cdZombie, ok := findClientDeathEntry(h.tbl.ClientDeathStats(), "e1")
+		if !ok || cdZombie.StaleTokenRejects != 2 || cdZombie.ProvisionalDeaths != 1 {
+			t.Fatalf("expected e1 StaleTokenRejects=2 ProvisionalDeaths=1, got %+v ok=%v", cdZombie, ok)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.observe("StaleZombieAck")
+		seqZombieAckIdx = len(h.observations) - 1
+
+		// e2 acks item 1 -> sequential pointer automatically re-activates ready state!
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[0].hash,
+			LeaseToken:       tok2,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease e2 item 1: %v", err)
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("AckLease")
+
+		// Refill item 2 from real ODirectFIFOWheelStore into HeadWindow.
+		if err := h.tbl.refillPointerFromCold(ctx, h.ptr, 2, 1); err != nil {
+			t.Fatalf("refillPointerFromCold: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 0 || st.BacklogSize != 1 {
+			t.Fatalf("expected item 2 refilled to hot, got %+v", st)
+		}
+		if cs := h.cold.Stats(); cs.LiveItems != 0 {
+			t.Fatalf("expected cold LiveItems=0 after refill, got %+v", cs)
+		}
+		h.observe("RefillColdToHead")
+
+		// Claim & Ack item 2 by e2.
+		_, tok3, _ := h.claimObserved(ctx, "e2", 2, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			Provisional: false,
+			LeaseTTLMS:  qsLeaseTTLMS,
+			ClientID:    "e2",
+		})
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[1].hash,
+			LeaseToken:       tok3,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease item 2: %v", err)
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("AckLease")
+
+		if st := h.tbl.Stats(); st.BacklogSize != 0 || st.InProgCount != 0 || st.AllocatedHotChunks != 0 {
+			t.Fatalf("expected quiescent empty table, got %+v", st)
+		}
+
+		seqObs = h.observations
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 2: Renewal vs. Scavenge in BOTH commit orders using sim.SetPointHook
+	// on "queue.scavenge.before_stage":
+	//   Order A: ExtendLease commits BEFORE ApplyScavenge -> renewed lease survives
+	//            untouched (NoEvictionOfRenewedLease)!
+	//   Order B: ApplyScavenge commits BEFORE ExtendLease -> stale extend rejected
+	//            with ErrInvalidLease (NoStaleTokenMutation)!
+	t.Run("renewal_vs_scavenge_both_orders", func(t *testing.T) {
+		h := newQSHarness(t, 5002, true)
+		defer h.close()
+
+		h.observe("") // Init (sequential = TRUE)
+
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+
+		// Confirmed claim item 1 by e1 (expiresAt = 2).
+		_, tok1, specTok1 := h.claimObserved(ctx, "e1", 1, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			Provisional: false,
+			LeaseTTLMS:  qsLeaseTTLMS,
+			ClientID:    "e1",
+		})
+
+		// Advance clock to lease expiry (now = 2 >= expiresAt = 2).
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		// Order A: Scavenge observes expiry at queue.scavenge.before_stage,
+		// ExtendLease commits FIRST (expiresAt = 4 > now = 2), then ApplyScavenge
+		// re-checks and drops the stale scavenge cleanly!
+		var orderAFired atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.scavenge.before_stage" && orderAFired.CompareAndSwap(false, true) {
+				h.pendingScavenge = qsPendingScavenge{Active: true, Item: 1, Token: specTok1}
+				h.observe("ObserveScavenge")
+
+				if eErr := h.tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+					ItemIDHash:    h.items[0].hash,
+					LeaseToken:    tok1,
+					NewLeaseTTLMS: qsLeaseTTLMS,
+					ClientID:      "e1",
+				}); eErr != nil {
+					t.Errorf("racing ExtendLease failed: %v", eErr)
+					return
+				}
+				h.observe("ExtendLease")
+			}
+		})
+		scavA, err := h.tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
+		sim.SetPointHook(nil)
+		if err != nil {
+			t.Fatalf("Scavenge (Order A): %v", err)
+		}
+		if !orderAFired.Load() {
+			t.Fatalf("expected queue.scavenge.before_stage hook to fire in Order A")
+		}
+		if scavA.Requeued != 0 || scavA.ConfirmedRequeued != 0 {
+			t.Fatalf("Order A: stale Scavenge evicted renewed lease! got %+v", scavA)
+		}
+		if st := h.tbl.Stats(); st.InProgCount != 1 || st.BacklogSize != 0 {
+			t.Fatalf("Order A: renewed lease must survive untouched, got %+v", st)
+		}
+		h.pendingScavenge = qsNoPendingScavenge()
+		h.observe("ApplyScavenge")
+		renewApplyScavIdx = len(h.observations) - 1
+
+		// Order B: Advance clock to renewed expiry (now = 4 >= expiresAt = 4);
+		// ApplyScavenge commits FIRST, then stale ExtendLease returns ErrInvalidLease!
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		var orderBFired atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.scavenge.before_stage" && orderBFired.CompareAndSwap(false, true) {
+				h.pendingScavenge = qsPendingScavenge{Active: true, Item: 1, Token: specTok1}
+				h.observe("ObserveScavenge")
+			}
+		})
+		scavB, err := h.tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
+		sim.SetPointHook(nil)
+		if err != nil {
+			t.Fatalf("Scavenge (Order B): %v", err)
+		}
+		if !orderBFired.Load() {
+			t.Fatalf("expected queue.scavenge.before_stage hook to fire in Order B")
+		}
+		if scavB.Requeued != 1 || scavB.ConfirmedRequeued != 1 || scavB.ProvisionalRequeued != 0 {
+			t.Fatalf("Order B: expected 1 confirmed requeue, got %+v", scavB)
+		}
+		h.pendingScavenge = qsNoPendingScavenge()
+		h.execs["e1"] = qsSpecExec{Item: 1, Token: specTok1, Paused: true}
+		h.observe("ApplyScavenge")
+
+		if err := h.tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+			ItemIDHash:    h.items[0].hash,
+			LeaseToken:    tok1,
+			NewLeaseTTLMS: qsLeaseTTLMS,
+			ClientID:      "e1",
+		}); !errors.Is(err, queue.ErrInvalidLease) {
+			t.Fatalf("Order B: stale ExtendLease must fail with ErrInvalidLease, got %v", err)
+		}
+		cdE1, ok := findClientDeathEntry(h.tbl.ClientDeathStats(), "e1")
+		if !ok || cdE1.ConfirmedDeaths != 1 || cdE1.StaleTokenRejects != 1 {
+			t.Fatalf("Order B: expected e1 ConfirmedDeaths=1 StaleTokenRejects=1, got %+v ok=%v", cdE1, ok)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.observe("StaleZombieExtend")
+
+		// Drain item 1 via e2 and verify ScavengeCount==1, ProvisionalExpiries==0.
+		claim2, tok2, _ := h.claimObserved(ctx, "e2", 1, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			Provisional: false,
+			LeaseTTLMS:  qsLeaseTTLMS,
+			ClientID:    "e2",
+		})
+		if claim2.Items[0].ScavengeCount != 1 || claim2.Items[0].ProvisionalExpiries != 0 {
+			t.Fatalf("expected ScavengeCount=1 ProvisionalExpiries=0, got %+v", claim2.Items[0])
+		}
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[0].hash,
+			LeaseToken:       tok2,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease item 1: %v", err)
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("AckLease")
+
+		if st := h.tbl.Stats(); st.BacklogSize != 0 || st.InProgCount != 0 || st.AllocatedHotChunks != 0 {
+			t.Fatalf("expected quiescent empty table, got %+v", st)
+		}
+
+		renewObs = h.observations
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 3: Park vs. Claim AND Fresh Park vs. Expired-Park Conditional Unpark
+	// using sim.SetPointHook on "queue.claim.before_stage":
+	//   Race 1: ParkBucket commits BEFORE ApplyClaim -> claim aborts cleanly (NoClaimWhileParked)!
+	//   Race 2: Fresh ParkBucket commits BEFORE expired-park ApplyConditionalUnpark ->
+	//           fresh park survives untouched (NoPrematureUnpark)!
+	t.Run("park_vs_claim_and_expired_unpark_race", func(t *testing.T) {
+		h := newQSHarness(t, 5003, false)
+		defer h.close()
+
+		h.observe("") // Init (sequential = FALSE)
+
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+
+		// Race 1: ClaimBatch observes unparked eligibility at queue.claim.before_stage,
+		// ParkBucket(+1 tick) commits FIRST, then ApplyClaim aborts cleanly!
+		var race1Fired atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.claim.before_stage" && race1Fired.CompareAndSwap(false, true) {
+				h.pendingClaim = qsPendingClaim{
+					Active:      true,
+					Exec:        "e1",
+					Item:        1,
+					Provisional: false,
+				}
+				h.observe("ObserveClaim")
+
+				if pErr := h.tbl.ParkBucket(ctx, queue.ParkBucketReq{
+					Pointer: h.ptr,
+					TTLMS:   qsTickMS, // park until tick 1
+				}); pErr != nil {
+					t.Errorf("racing ParkBucket (Race 1) failed: %v", pErr)
+					return
+				}
+				h.parkStart = h.nowTick()
+				h.observe("ParkPointer")
+			}
+		})
+		abortedClaim, err := h.tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		sim.SetPointHook(nil)
+		if err != nil {
+			t.Fatalf("ClaimBatch (Race 1): %v", err)
+		}
+		if !race1Fired.Load() {
+			t.Fatalf("expected queue.claim.before_stage hook to fire in Race 1")
+		}
+		if len(abortedClaim.Items) != 0 || !abortedClaim.Parked || abortedClaim.WakeAtMS != h.baseMS+qsTickMS {
+			t.Fatalf("Race 1: ClaimBatch must abort cleanly while parked, got %+v", abortedClaim)
+		}
+		if st := h.tbl.Stats(); st.InProgCount != 0 || st.BacklogSize != 1 {
+			t.Fatalf("Race 1: unexpected stats after aborted claim: %+v", st)
+		}
+		h.pendingClaim = qsNoPendingClaim()
+		h.observe("ApplyClaim")
+		parkApplyClaimIdx = len(h.observations) - 1
+
+		// Race 2: Advance clock to tick 1 (now == parkedUntil == 1).
+		// ClaimBatch observes expired park, builds [OpUnparkBucket(ConditionalOnExpiry:true), OpClaim],
+		// and pauses at queue.claim.before_stage while a FRESH ParkBucket(+2 ticks -> wakeAt=3) commits!
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		freshWakeMS := h.clk.NowMS() + qsMaxParkTTLMS // tick 3
+		var race2Fired atomic.Bool
+		sim.SetPointHook(func(point string) {
+			if point == "queue.claim.before_stage" && race2Fired.CompareAndSwap(false, true) {
+				h.pendingUnpark = true
+				h.observe("ObserveExpiredPark")
+
+				if pErr := h.tbl.ParkBucket(ctx, queue.ParkBucketReq{
+					Pointer: h.ptr,
+					TTLMS:   qsMaxParkTTLMS, // fresh park until tick 3
+				}); pErr != nil {
+					t.Errorf("fresh ParkBucket (Race 2) failed: %v", pErr)
+					return
+				}
+				h.parkStart = h.nowTick()
+				h.observe("ParkPointer")
+			}
+		})
+		staleUnparkResp, err := h.tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		sim.SetPointHook(nil)
+		if err != nil {
+			t.Fatalf("ClaimBatch (Race 2): %v", err)
+		}
+		if !race2Fired.Load() {
+			t.Fatalf("expected queue.claim.before_stage hook to fire in Race 2")
+		}
+		if len(staleUnparkResp.Items) != 0 || !staleUnparkResp.Parked || staleUnparkResp.WakeAtMS != freshWakeMS {
+			t.Fatalf("Race 2: stale conditional unpark wiped out fresh park! got %+v want WakeAtMS=%d",
+				staleUnparkResp, freshWakeMS)
+		}
+		h.pendingUnpark = false
+		h.observe("ApplyConditionalUnpark")
+		freshParkApplyUnparkIdx = len(h.observations) - 1
+
+		// Advance clock past fresh park (now = 3 >= parkedUntil = 3), unpark cleanly,
+		// then claim & ack item 1 to quiescence.
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		h.pendingUnpark = true
+		h.observe("ObserveExpiredPark")
+		unparked, err := h.tbl.UnparkExpired(ctx, h.clk.NowMS())
+		if err != nil || unparked != 1 {
+			t.Fatalf("UnparkExpired after fresh park: n=%d err=%v", unparked, err)
+		}
+		h.pendingUnpark = false
+		h.observe("ApplyConditionalUnpark")
+
+		_, tok1, _ := h.claimObserved(ctx, "e1", 1, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[0].hash,
+			LeaseToken:       tok1,
+			ClientID:         "e1",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease item 1: %v", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.observe("AckLease")
+
+		if st := h.tbl.Stats(); st.BacklogSize != 0 || st.InProgCount != 0 || st.AllocatedHotChunks != 0 {
+			t.Fatalf("expected quiescent empty table, got %+v", st)
+		}
+
+		parkObs = h.observations
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 4: Parallel pointer -> 2 concurrent claims (e1, e2) -> e1 calls
+	// UnclaimAndPark clamped to MaxParkTTL -> ObserveExpiredPark/ApplyConditionalUnpark ->
+	// CancelItem on in-flight item leased by e2 -> ObserveScavenge/ApplyScavenge discards
+	// without re-enqueue and preserves exact BacklogSize -> drain remaining item!
+	t.Run("parallel_unclaim_park_maxttl_cancel_inflight", func(t *testing.T) {
+		h := newQSHarness(t, 6002, false)
+		defer h.close()
+
+		h.observe("") // Init (sequential = FALSE)
+
+		// Enqueue 2 due items at tick 0.
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+
+		// HeadWindow orders equal-AtMS items by ascending ItemIDHash.
+		idx1, idx2 := 1, 2
+		if h.items[1].hash.Less(h.items[0].hash) {
+			idx1, idx2 = 2, 1
+		}
+
+		// Claim both concurrently via ObserveClaim/ApplyClaim (e1 gets idx1, e2 gets idx2).
+		_, tok1, _ := h.claimObserved(ctx, "e1", idx1, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		_, tok2, specTok2 := h.claimObserved(ctx, "e2", idx2, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e2",
+		})
+
+		// e1 calls UnclaimAndPark requesting 10x MaxParkTTL -> must clamp to now + MaxParkTTL (tick 2)!
+		if err := h.tbl.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+			Pointer:   h.ptr,
+			Items:     []queue.AckLeaseReq{{ItemIDHash: h.items[idx1-1].hash, LeaseToken: tok1, ClientID: "e1"}},
+			ParkTTLMS: 10 * qsMaxParkTTLMS,
+			ClientID:  "e1",
+		}); err != nil {
+			t.Fatalf("UnclaimAndPark e1: %v", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.parkStart = h.nowTick()
+		// Verify parked claim is refused and WakeAtMS is clamped to baseMS + qsMaxParkTTLMS.
+		parkedResp, err := h.tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: h.ptr, MaxItems: 1, ClientID: "e1"})
+		if err != nil || !parkedResp.Parked || len(parkedResp.Items) != 0 || parkedResp.WakeAtMS != h.baseMS+qsMaxParkTTLMS {
+			t.Fatalf("expected clamped park wakeAt=%d, got %+v err=%v", h.baseMS+qsMaxParkTTLMS, parkedResp, err)
+		}
+		h.observe("UnclaimAndPark")
+		unclaimParkIdx = len(h.observations) - 1
+
+		// Advance SimClock by 2 ticks (now = 2 >= parkedUntil = 2 and >= expiresAt = 2).
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+		h.clk.Advance(time.Duration(qsTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		// ObserveExpiredPark / ApplyConditionalUnpark unparks the pointer now that now >= parkedUntil.
+		h.pendingUnpark = true
+		h.observe("ObserveExpiredPark")
+		unparked, err := h.tbl.UnparkExpired(ctx, h.clk.NowMS())
+		if err != nil || unparked != 1 {
+			t.Fatalf("UnparkExpired: n=%d err=%v", unparked, err)
+		}
+		h.pendingUnpark = false
+		h.observe("ApplyConditionalUnpark")
+
+		// CancelItem on in-flight item leased by e2, then Scavenge expires e2:
+		// canceled item MUST be discarded without re-enqueue, preserving exact BacklogSize == 1!
+		if err := h.tbl.CancelItem(ctx, queue.CancelItemReq{
+			Pointer:    h.ptr,
+			ItemIDHash: h.items[idx2-1].hash,
+			GroupID:    h.items[idx2-1].gid,
+		}); err != nil {
+			t.Fatalf("CancelItem in-flight item %d: %v", idx2, err)
+		}
+		h.items[idx2-1].canceledInFlt = true
+
+		scav, err := h.tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
+		if err != nil {
+			t.Fatalf("Scavenge: %v", err)
+		}
+		if scav.Requeued != 0 {
+			t.Fatalf("canceled in-flight item must NOT be requeued, got %+v", scav)
+		}
+		if st := h.tbl.Stats(); st.BacklogSize != 1 || st.InProgCount != 0 {
+			t.Fatalf("expected exact BacklogSize=1 InProgCount=0 after in-flight cancel+scavenge, got %+v", st)
+		}
+		h.pendingScavenge = qsNoPendingScavenge()
+		h.execs["e2"] = qsSpecExec{Item: idx2, Token: specTok2, Paused: true}
+		h.observe("ApplyScavenge")
+
+		// Zombie e2 attempts AckLease on canceled item -> rejected with ErrInvalidLease!
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: h.items[idx2-1].hash,
+			LeaseToken: tok2,
+			ClientID:   "e2",
+		}); !errors.Is(err, queue.ErrInvalidLease) {
+			t.Fatalf("zombie e2 AckLease on canceled item must fail with ErrInvalidLease, got %v", err)
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("StaleZombieAck")
+
+		// Drain remaining item (idx1) via e1.
+		_, tokRem, _ := h.claimObserved(ctx, "e1", idx1, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   4,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[idx1-1].hash,
+			LeaseToken:       tokRem,
+			ClientID:         "e1",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("drain AckLease: %v", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.observe("AckLease")
+
+		if st := h.tbl.Stats(); st.BacklogSize != 0 || st.InProgCount != 0 || st.AllocatedHotChunks != 0 {
+			t.Fatalf("expected quiescent empty table, got %+v", st)
+		}
+
+		parObs = h.observations
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Negative Controls: mutate valid traces and assert everystate conform REJECTS ALL 6!
+	t.Run("negative_controls", func(t *testing.T) {
+		if len(seqObs) == 0 || len(renewObs) == 0 || len(parkObs) == 0 || len(parObs) == 0 {
+			t.Fatalf("expected all positive scenario traces to be recorded: seq=%d renew=%d park=%d par=%d",
+				len(seqObs), len(renewObs), len(parkObs), len(parObs))
+		}
+
+		cloneQSObs := func(src []qsObs) []qsObs {
+			raw, err := json.Marshal(src)
+			if err != nil {
+				t.Fatalf("marshal clone: %v", err)
+			}
+			var out []qsObs
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatalf("unmarshal clone: %v", err)
+			}
+			return out
+		}
+
+		assertRejected := func(t *testing.T, name string, mutated []qsObs) {
+			t.Helper()
+			tracePath := writeQueueTrace(t, name, mutated)
+			out, err := runQueueConform(t, everystateBin, "QueueSemantics.tla", "QueueSemantics_Conformance.cfg", tracePath, qsConformHiddenSteps)
+			if err == nil {
+				t.Fatalf("expected everystate conform to REJECT mutated trace %s, but it succeeded:\n%s", name, out)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("expected *exec.ExitError for %s, got %v", name, err)
+			}
+			code := exitErr.ExitCode()
+			if code != 12 && code != 20 {
+				t.Fatalf("expected exit 12 or 20 for %s, got %d:\n%s", name, code, out)
+			}
+			t.Logf("negative control %s rejected as expected (exit %d): %s", name, code, strings.TrimSpace(out))
+		}
+
+		t.Run("sequential_overlap_two_inprog", func(t *testing.T) {
+			// Take sequential trace through ApplyClaim of item 1, then illegally put
+			// item 2 into "inprog" concurrently while item 1 is still "inprog"!
+			mut := cloneQSObs(seqObs[:seqClaim1Idx+1])
+			last := &mut[seqClaim1Idx]
+			items := last.State["item"].([]any)
+			item2 := items[1].(map[string]any)
+			item2["loc"] = "inprog"
+			item2["inColdSeg"] = false
+			item2["owner"] = "e2"
+			item2["token"] = 2
+			item2["expiresAt"] = 2
+			last.Action = ""
+			last.State["backlogSize"] = 0
+			assertRejected(t, "qs_mut_sequential_overlap", mut)
+		})
+
+		t.Run("stale_token_ack_succeeds", func(t *testing.T) {
+			// Take sequential trace through StaleZombieAck and mutate item 1
+			// to "done" with staleMutationOccurred = true!
+			mut := cloneQSObs(seqObs[:seqZombieAckIdx+1])
+			last := &mut[seqZombieAckIdx]
+			items := last.State["item"].([]any)
+			item1 := items[0].(map[string]any)
+			item1["loc"] = "done"
+			item1["token"] = 0
+			item1["owner"] = "none"
+			last.State["staleMutationOccurred"] = true
+			assertRejected(t, "qs_mut_stale_token_ack", mut)
+		})
+
+		t.Run("scavenge_evicts_renewed_lease", func(t *testing.T) {
+			// Take renewal trace through Order A's ApplyScavenge (after ExtendLease raised
+			// expiresAt to 4 > now=2) and mutate ApplyScavenge to illegally evict item 1 back
+			// to "head" with renewedLeaseEvicted = true!
+			mut := cloneQSObs(renewObs[:renewApplyScavIdx+1])
+			last := &mut[renewApplyScavIdx]
+			items := last.State["item"].([]any)
+			item1 := items[0].(map[string]any)
+			item1["loc"] = "head"
+			item1["provisional"] = false
+			item1["token"] = 0
+			item1["expiresAt"] = 0
+			item1["owner"] = "none"
+			item1["confirmedScavenges"] = 1
+			execs := last.State["execLease"].(map[string]any)
+			e1 := execs["e1"].(map[string]any)
+			e1["paused"] = true
+			last.State["backlogSize"] = 1
+			last.State["pointerReady"] = true
+			last.State["renewedLeaseEvicted"] = true
+			assertRejected(t, "qs_mut_scavenge_evicts_renewed", mut)
+		})
+
+		t.Run("claim_while_parked", func(t *testing.T) {
+			// Take park-vs-claim trace through Race 1's ApplyClaim (after ParkPointer
+			// committed) and mutate ApplyClaim to illegally commit item 1 into "inprog"
+			// while parked == true with claimedWhileParked = true!
+			mut := cloneQSObs(parkObs[:parkApplyClaimIdx+1])
+			last := &mut[parkApplyClaimIdx]
+			items := last.State["item"].([]any)
+			item1 := items[0].(map[string]any)
+			item1["loc"] = "inprog"
+			item1["token"] = 1
+			item1["expiresAt"] = 2
+			item1["owner"] = "e1"
+			item1["confirmedClaims"] = 1
+			execs := last.State["execLease"].(map[string]any)
+			e1 := execs["e1"].(map[string]any)
+			e1["item"] = 1
+			e1["token"] = 1
+			e1["paused"] = false
+			last.State["nextToken"] = 2
+			last.State["backlogSize"] = 0
+			last.State["claimedWhileParked"] = true
+			assertRejected(t, "qs_mut_claim_while_parked", mut)
+		})
+
+		t.Run("conditional_unpark_wipes_fresh_park", func(t *testing.T) {
+			// Take park-vs-claim trace through Race 2's ApplyConditionalUnpark (after
+			// fresh ParkPointer set parkedUntil = 3 > now = 1) and mutate it to illegally
+			// wipe out the fresh park with prematureUnparkOccurred = true!
+			mut := cloneQSObs(parkObs[:freshParkApplyUnparkIdx+1])
+			last := &mut[freshParkApplyUnparkIdx]
+			last.State["parked"] = false
+			last.State["parkStart"] = 0
+			last.State["parkedUntil"] = 0
+			last.State["pointerReady"] = true
+			last.State["prematureUnparkOccurred"] = true
+			assertRejected(t, "qs_mut_unpark_wipes_fresh_park", mut)
+		})
+
+		t.Run("unbounded_park_exceeds_max_ttl", func(t *testing.T) {
+			// Take parallel trace through UnclaimAndPark and mutate parkedUntil
+			// from 2 to 5 (> parkStart + MaxParkTTL = 2)!
+			mut := cloneQSObs(parObs[:unclaimParkIdx+1])
+			mut[unclaimParkIdx].State["parkedUntil"] = 5
+			assertRejected(t, "qs_mut_unbounded_park", mut)
+		})
+	})
+
+	// scenario 5 checks that ClaimBatch claims no item on a pointer under a
+	// paused scope (InvPausedScopeNeverClaimed).
+	t.Run("scope_pause_blocks_claim_batch", func(t *testing.T) {
+		h := newQSHarness(t, 7001, false)
+		defer h.close()
+
+		h.observe("") // Init
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+
+		if err := h.tbl.PauseScope(ctx, queue.PauseScopeReq{
+			Level:   queue.ScopeLevelL4,
+			ScopeID: h.ptr.Scope.L4,
+		}); err != nil {
+			t.Fatalf("PauseScope: %v", err)
+		}
+		h.observe("PauseScope")
+
+		resp, err := h.tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		if err != nil {
+			t.Fatalf("ClaimBatch while scope paused: %v", err)
+		}
+		if len(resp.Items) != 0 {
+			h.claimedWhilePaused = true
+			h.observe("")
+			t.Fatalf("InvPausedScopeNeverClaimed violated: ClaimBatch claimed %d item(s) while L4 scope is paused!", len(resp.Items))
+		}
+
+		// Once unpaused, ClaimBatch must succeed cleanly and conform to QueueSemantics.tla.
+		if err := h.tbl.UnpauseScope(ctx, queue.PauseScopeReq{
+			Level:   queue.ScopeLevelL4,
+			ScopeID: h.ptr.Scope.L4,
+		}); err != nil {
+			t.Fatalf("UnpauseScope: %v", err)
+		}
+		h.observe("UnpauseScope")
+
+		_, tok1, _ := h.claimObserved(ctx, "e1", 1, queue.ClaimBatchReq{
+			Pointer:    h.ptr,
+			MaxItems:   1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		})
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[0].hash,
+			LeaseToken:       tok1,
+			ClientID:         "e1",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease: %v", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.observe("AckLease")
+
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// an unleased MutateItemByID(Delete) keeps its seen ring entry across a
+	// restart.  item 1 is deleted before the checkpoint and item 2 after it, so
+	// the restart rebuilds one entry from the checkpoint and one from the WAL.
+	// a retry Enqueue of either ID after the restart must fail.
+	t.Run("unleased_delete_seen_ring_idempotency", func(t *testing.T) {
+		h := newQSHarness(t, 7002, false)
+		defer h.close()
+
+		deleteUnleased := func(idx int) {
+			t.Helper()
+			if err := h.tbl.MutateItemByID(ctx, queue.MutateItemByIDReq{
+				ItemIDHash:       h.items[idx-1].hash,
+				Delete:           true,
+				IdempotencyTTLMS: 60_000,
+			}); err != nil {
+				t.Fatalf("MutateItemByID(Delete) item %d: %v", idx, err)
+			}
+			h.unleasedDeleted[idx] = true
+			h.observe("UnleasedDelete")
+		}
+
+		h.observe("") // Init
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		deleteUnleased(1)
+
+		ckpt := h.checkpoint(ctx)
+		h.observe("TakeCheckpoint")
+
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		deleteUnleased(2)
+
+		h.restart(ctx, ckpt)
+		h.observe("CrashRestart")
+
+		for idx := 1; idx <= 2; idx++ {
+			if h.retryEnqueue(ctx, idx) {
+				h.dupEnqSucceeded = true
+				t.Errorf("InvIdempotencySurvivesCrash violated: retry Enqueue of deleted item %d succeeded after restart", idx)
+			}
+			h.observe("RetryDuplicateEnqueue")
+		}
+
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 7: Single-accounting-point cold cancel & O(1) CancelPointer.
+	// Verifies:
+	//   - DRAM tracker holds Hot + L0 + InProg only (zero cold items).
+	//   - CancelItem on a cold item does NOT decrement coldCount/BacklogSize
+	//     (stays an upper bound while the dead record sits in coldqueue).
+	//   - MaintainCold (TrimDeadHead) decrements coldCount/BacklogSize once,
+	//     converging to exact count at quiescence.
+	//   - CancelPointer zeros hot + cold counts in O(1).
+	t.Run("cold_cancel_single_accounting_point_and_cancel_pointer", func(t *testing.T) {
+		h := newQSHarness(t, 7003, false)
+		defer h.close()
+
+		h.observe("") // Init
+
+		// Enqueue item 1 (at=0) and item 2 (at=1), then spill item 2 to cold.
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		h.enqueue(ctx, 1)
+		h.observe("Enqueue")
+
+		h.tbl.spillPointerUpTo(h.ptr, 1, h.tbl.Stats().PersistedCommitLSN)
+		if err := h.cold.FlushUpTo(ctx, 1, h.tbl.Stats().PersistedCommitLSN); err != nil {
+			t.Fatalf("FlushUpTo: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || st.BacklogSize != 2 {
+			t.Fatalf("expected 1 hot + 1 cold after spill, got %+v", st)
+		}
+		h.observe("SpillHeadToCold")
+
+		// Cancel cold item 2: BacklogSize MUST stay 2 (upper bound) until trimmed!
+		if err := h.tbl.CancelItem(ctx, queue.CancelItemReq{
+			Pointer:    h.ptr,
+			ItemIDHash: h.items[1].hash,
+			GroupID:    h.items[1].gid,
+		}); err != nil {
+			t.Fatalf("CancelItem cold item 2: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 1 || st.BacklogSize != 2 {
+			t.Fatalf("single-accounting-point violated on cold cancel: want hot=1 cold=1 backlog=2, got %+v", st)
+		}
+		h.observe("CancelItem")
+
+		// MaintainCold (TrimDeadHead) consumes the dead cold item and performs
+		// the single decrement (BacklogSize 2 -> 1, ColdItemCount 1 -> 0).
+		if _, err := h.tbl.MaintainCold(ctx, h.clk.NowMS(), 0, 0); err != nil {
+			t.Fatalf("MaintainCold: %v", err)
+		}
+		if st := h.tbl.Stats(); st.HotItemCount != 1 || st.ColdItemCount != 0 || st.BacklogSize != 1 {
+			t.Fatalf("expected exact backlog after MaintainCold trim: want hot=1 cold=0 backlog=1, got %+v", st)
+		}
+		h.observe("RefillColdToHead")
+
+		// Enqueue item 3 (at=1), spill to cold, then CancelPointer -> O(1) zeroing!
+		h.enqueue(ctx, 1)
+		h.observe("Enqueue")
+		h.tbl.spillPointerUpTo(h.ptr, 1, h.tbl.Stats().PersistedCommitLSN)
+		if err := h.cold.FlushUpTo(ctx, 1, h.tbl.Stats().PersistedCommitLSN); err != nil {
+			t.Fatalf("FlushUpTo item 3: %v", err)
+		}
+		h.observe("SpillHeadToCold")
+
+		if err := h.tbl.CancelPointer(ctx, h.ptr); err != nil {
+			t.Fatalf("CancelPointer: %v", err)
+		}
+		h.tbl.tryDrainPendingColdOps()
+		if st := h.tbl.Stats(); st.HotItemCount != 0 || st.ColdItemCount != 0 || st.BacklogSize != 0 {
+			t.Fatalf("expected O(1) zeroed counts after CancelPointer, got %+v", st)
+		}
+		h.observe("CancelPointer")
+
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+}

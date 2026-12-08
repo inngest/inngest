@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
 	"github.com/zeebo/xxh3"
 )
 
@@ -17,9 +16,9 @@ const (
 	// Must be a power of two (256).
 	StripeCount = 256
 
-	// pointerKeyWireLen is the fixed canonical byte length of PointerKey:
+	// PointerKeyWireLen is the fixed canonical byte length of PointerKey:
 	// 4×16 (ScopePath) + 4 (BucketVer) + 8 (BucketID) + 8 (KeyHash) = 84 bytes.
-	pointerKeyWireLen = 64 + 4 + 8 + 8
+	PointerKeyWireLen = 64 + 4 + 8 + 8
 
 	// PointerFlagSequential opts a pointer into strict sequential FIFO mode:
 	// at most 1 item may be in-progress at a time for that pointer.
@@ -65,9 +64,9 @@ type PointerKey struct {
 	KeyHash   uint64
 }
 
-// appendCanonical writes the fixed 84-byte little-endian canonical form of p
+// EncodeCanonical writes the fixed 84-byte little-endian canonical form of p
 // into buf without allocating.
-func (p PointerKey) encodeCanonical(buf *[pointerKeyWireLen]byte) {
+func (p PointerKey) EncodeCanonical(buf *[PointerKeyWireLen]byte) {
 	copy(buf[0:16], p.Scope.L1[:])
 	copy(buf[16:32], p.Scope.L2[:])
 	copy(buf[32:48], p.Scope.L3[:])
@@ -77,8 +76,8 @@ func (p PointerKey) encodeCanonical(buf *[pointerKeyWireLen]byte) {
 	binary.LittleEndian.PutUint64(buf[76:84], p.KeyHash)
 }
 
-// decodePointerKey reads a PointerKey from an 84-byte canonical slice.
-func decodePointerKey(b []byte) PointerKey {
+// DecodePointerKey reads a PointerKey from an 84-byte canonical slice.
+func DecodePointerKey(b []byte) PointerKey {
 	var p PointerKey
 	copy(p.Scope.L1[:], b[0:16])
 	copy(p.Scope.L2[:], b[16:32])
@@ -93,8 +92,8 @@ func decodePointerKey(b []byte) PointerKey {
 // RouteHash returns the deterministic 64-bit xxhash64 routing hash of p with
 // zero heap allocations.
 func (p PointerKey) RouteHash() uint64 {
-	var buf [pointerKeyWireLen]byte
-	p.encodeCanonical(&buf)
+	var buf [PointerKeyWireLen]byte
+	p.EncodeCanonical(&buf)
 	return xxhash.Sum64(buf[:])
 }
 
@@ -103,13 +102,13 @@ func (p PointerKey) Slot() uint16 {
 	return uint16(p.RouteHash() & (SlotCount - 1))
 }
 
-// PointerHash returns the deterministic 128-bit coldqueue.PointerHash for p
+// PointerHash returns the deterministic 128-bit PointerHash for p
 // (xxh3.Hash128 over the canonical 84-byte encoding, zero heap allocations).
-func (p PointerKey) PointerHash() coldqueue.PointerHash {
-	var buf [pointerKeyWireLen]byte
-	p.encodeCanonical(&buf)
+func (p PointerKey) PointerHash() PointerHash {
+	var buf [PointerKeyWireLen]byte
+	p.EncodeCanonical(&buf)
 	h := xxh3.Hash128(buf[:])
-	var out coldqueue.PointerHash
+	var out PointerHash
 	binary.BigEndian.PutUint64(out[0:8], h.Hi)
 	binary.BigEndian.PutUint64(out[8:16], h.Lo)
 	return out
@@ -119,14 +118,6 @@ func (p PointerKey) PointerHash() coldqueue.PointerHash {
 // bits uncorrelated with the low 12 routing slot bits.
 func (p PointerKey) StripeIndex() uint8 {
 	return uint8((p.RouteHash() >> 32) & (StripeCount - 1))
-}
-
-// ItemKey is a fixed-size, pointer-free 128-bit item identifier (xxh3.Hash128).
-type ItemKey = coldqueue.ItemKey
-
-// HashItemID computes the 128-bit xxh3 ItemKey of an opaque item identifier.
-func HashItemID(itemID []byte) ItemKey {
-	return coldqueue.HashItemKey(itemID)
 }
 
 // ReadyEventKind identifies a pointer readiness state transition.

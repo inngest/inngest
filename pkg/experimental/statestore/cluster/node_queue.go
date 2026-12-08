@@ -14,9 +14,10 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -25,7 +26,7 @@ import (
 const (
 	// DefaultQueueColdIndexMemTableBytes is the default Pebble memtable size
 	// for each mounted queue shard's PebbleColdIndex (4 MiB).
-	DefaultQueueColdIndexMemTableBytes int = stqueue.DefaultColdIndexMemTableBytes
+	DefaultQueueColdIndexMemTableBytes int = queueengine.DefaultColdIndexMemTableBytes
 	// MinQueueColdIndexMemTableBytes is the minimum allowed per-shard queue
 	// PebbleColdIndex memtable size (1 MiB) when explicitly configured.
 	MinQueueColdIndexMemTableBytes int64 = 1 << 20
@@ -34,7 +35,7 @@ const (
 	MaxQueueColdIndexMemTableBytes int64 = (4 << 30) - 1
 	// DefaultQueueOverlayBytes is the default per-shard queue overlay memory
 	// budget (64 MiB).
-	DefaultQueueOverlayBytes int64 = stqueue.DefaultOverlayBytes
+	DefaultQueueOverlayBytes int64 = queueengine.DefaultOverlayBytes
 	// DefaultQueueLeaderInterval is the default interval between primary queue
 	// promotion, unpark, scavenge, and ReadyHub deferral passes.
 	DefaultQueueLeaderInterval = 50 * time.Millisecond
@@ -185,7 +186,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	}
 
 	var (
-		coldIdx  stqueue.ColdIndex
+		coldIdx  queueengine.ColdIndex
 		isPebble bool
 	)
 	if useMemColdIdx {
@@ -196,7 +197,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 				"data_dir", n.cfg.DataDir,
 			)
 		}
-		coldIdx = stqueue.NewMemColdIndex()
+		coldIdx = queueengine.NewMemColdIndex()
 	} else {
 		pfs := n.cfg.QueuePebbleFS
 		if pfs == nil {
@@ -224,7 +225,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 			}
 		}
 		sharedCache := n.getOrCreateKVCache()
-		coldIdx, err = stqueue.OpenPebbleColdIndex(stqueue.PebbleColdIndexOptions{
+		coldIdx, err = queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
 			Dir:           idxDir,
 			FS:            pfs,
 			Cache:         sharedCache,
@@ -419,7 +420,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			shardCtx, cancel := context.WithTimeout(ctx, queueLeaderShardTimeout)
 			defer cancel()
 			nowMS := ms.queue.EffectiveNowMS(n.clock.NowMS())
-			err := ms.queue.WithTable(func(tbl *stqueue.Table) error {
+			err := ms.queue.WithTable(func(tbl *queueengine.Table) error {
 				if _, pErr := tbl.PromoteDue(shardCtx, nowMS); pErr != nil && !isIgnorableQueueLoopErr(pErr) {
 					slog.Warn("cluster: queue PromoteDue failed",
 						"node_id", n.cfg.NodeID,
@@ -722,7 +723,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var res stqueue.EnqueueResp
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.Enqueue(ctx, req.Req)
 			return opErr
@@ -748,7 +749,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var res stqueue.ClaimBatchResp
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.ClaimBatch(ctx, req.Req)
 			return opErr
@@ -772,7 +773,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var expMS int64
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			expMS, opErr = qTbl.ConfirmLeaseWithExpiry(ctx, req.Req)
 			return opErr
@@ -796,7 +797,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var expMS int64
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			expMS, opErr = qTbl.ExtendLeaseWithExpiry(ctx, req.Req)
 			return opErr
@@ -819,7 +820,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.AckLease(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -848,7 +849,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 				return msgID, b, encErr
 			}
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.Requeue(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -868,7 +869,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.UnclaimAndPark(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -912,7 +913,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			cwReq.ShardID = req.Header.ShardID
 		}
 
-		res, err := stqueue.RunClaimWork(ctx, stqueue.ClaimWorkDeps{
+		res, err := queueengine.RunClaimWork(ctx, queueengine.ClaimWorkDeps{
 			Clock:             n.clock,
 			Hub:               ms.queue.ReadyHub(),
 			WithTable:         ms.queue.WithTable,
@@ -968,7 +969,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			}
 		}
 		var results []stqueue.EnqueueResp
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			results, opErr = qTbl.CommitLease(ctx, req.Req)
 			return opErr
@@ -1002,7 +1003,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.CancelItem(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1020,7 +1021,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.CancelPointer(ctx, req.Pointer)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1046,7 +1047,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.CancelGroup(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1072,7 +1073,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.BulkCancel(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1090,7 +1091,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.ParkBucket(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1113,7 +1114,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.WakeGroup(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1132,7 +1133,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var res stqueue.ScavengeResp
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.Scavenge(ctx, req.Req)
 			return opErr
@@ -1168,7 +1169,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var res stqueue.ItemsByGroupResp
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			res, opErr = qTbl.ItemsByGroup(ctx, req.Req.GroupID)
 			return opErr
@@ -1201,7 +1202,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var stats stqueue.QueueStats
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			stats = qTbl.Stats()
 			return nil
 		})
@@ -1230,7 +1231,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			snap  stqueue.GroupSketchesSnapshot
 			found bool
 		)
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			snap, found = qTbl.GroupSketches(req.GroupScope)
 			return nil
 		})
@@ -1258,7 +1259,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var snap stqueue.TopKSnapshot
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			snap = qTbl.TelemetrySnapshot(req.NowMS, req.Opts)
 			return nil
 		})
@@ -1286,7 +1287,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var snap stqueue.ClientDeathSnapshot
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			snap = qTbl.ClientDeathStats()
 			return nil
 		})
@@ -1317,7 +1318,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			ins   stqueue.BucketInspection
 			found bool
 		)
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			ins, found = qTbl.InspectBucket(req.Pointer)
 			return nil
 		})
@@ -1347,7 +1348,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var ins stqueue.ItemInspection
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			ins, opErr = qTbl.InspectItemByReq(ctx, req.Req)
 			return opErr
@@ -1384,7 +1385,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.SetScopePriority(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1410,7 +1411,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.PauseScope(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1436,7 +1437,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.UnpauseScope(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1464,7 +1465,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var paused bool
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			paused = qTbl.IsScopePaused(req.Level, req.ScopeID)
 			return nil
 		})
@@ -1490,7 +1491,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var item stqueue.StoredItem
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			item, opErr = qTbl.GetItemByReq(ctx, req.Req)
 			return opErr
@@ -1517,7 +1518,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var items []stqueue.StoredItem
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var opErr error
 			items, opErr = qTbl.PeekPointer(ctx, req.Req)
 			return opErr
@@ -1557,7 +1558,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var stats stqueue.ScopeStatsResp
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			stats = qTbl.ScopeStats(req.Scope, req.Level)
 			return nil
 		})
@@ -1592,7 +1593,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var ptrs []stqueue.PointerSummary
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			ptrs = qTbl.ListPointers(req.Scope, req.Level)
 			return nil
 		})
@@ -1623,7 +1624,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			return msgID, b, encErr
 		}
 		var events []stqueue.ReadyEvent
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			events = qTbl.ReadyPointers()
 			return nil
 		})
@@ -1653,7 +1654,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
 			return msgID, b, encErr
 		}
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			return qTbl.MutateItemByID(ctx, req.Req)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1675,7 +1676,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			gid   [16]byte
 			found bool
 		)
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			gid, found = qTbl.GetSingletonRunID(req.ScopeL4, req.KeyHash)
 			return nil
 		})
@@ -1706,7 +1707,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 			prevGID  [16]byte
 			released bool
 		)
-		err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 			var rErr error
 			prevGID, released, rErr = qTbl.ReleaseSingleton(ctx, req.Req)
 			return rErr
@@ -1749,7 +1750,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		var res stqueue.InspectRunResp
 		err = recheckRead(ms, termBefore, nil)
 		if err == nil {
-			err = ms.queue.WithTable(func(qTbl *stqueue.Table) error {
+			err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
 				var inspErr error
 				res, inspErr = qTbl.InspectTrackedRun(req.ScopeL4, req.GroupID)
 				return inspErr

@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -869,9 +870,9 @@ func TestObservabilityHardening_ColdHistogramsAndErrorCounters(t *testing.T) {
 	createRun := func(id ulid.ULID, payloadSize int) {
 		t.Helper()
 		payload := bytes.Repeat([]byte("x"), payloadSize)
-		_, err := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, err := eng.CreateRecord(ctx, record.CreateRecordReq{
 			ID:     id,
-			Meta:   statestore.RecordMeta{Body: []byte(`{"ok":true}`)},
+			Meta:   record.RecordMeta{Body: []byte(`{"ok":true}`)},
 			Events: [][]byte{payload},
 		})
 		if err != nil {
@@ -909,13 +910,13 @@ func TestObservabilityHardening_ColdHistogramsAndErrorCounters(t *testing.T) {
 	}
 
 	// Trigger a cold read OK on a flushed run.
-	if _, err := eng.LoadSections(ctx, flushedIDs[0], statestore.SectionEvents); err != nil {
+	if _, err := eng.LoadSections(ctx, flushedIDs[0], record.SectionEvents); err != nil {
 		t.Fatalf("LoadSections(cold ok): %v", err)
 	}
 
 	// Delete most runs in the sealed block so it becomes eligible for defragmentation.
 	for i := 1; i < numRuns-4; i++ {
-		if err := eng.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: flushedIDs[i]}); err != nil {
+		if err := eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: flushedIDs[i]}); err != nil {
 			t.Fatalf("DeleteRecord(%s): %v", flushedIDs[i], err)
 		}
 	}
@@ -979,7 +980,7 @@ func TestObservabilityHardening_ColdHistogramsAndErrorCounters(t *testing.T) {
 
 	// 2. Inject a read error on coldFS and trigger a cold read error.
 	coldFS.InjectReadError(sim.ErrInjectedIO, 1)
-	if _, err := eng.LoadSections(ctx, flushedIDs[0], statestore.SectionEvents); err == nil {
+	if _, err := eng.LoadSections(ctx, flushedIDs[0], record.SectionEvents); err == nil {
 		t.Fatalf("expected cold read error after InjectReadError")
 	}
 

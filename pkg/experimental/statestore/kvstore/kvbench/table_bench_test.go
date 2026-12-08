@@ -10,7 +10,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -134,7 +134,7 @@ func openBenchTable(tb testing.TB, cacheSize int64, useRealWAL bool, walDelay ti
 	return tr, eng, cfs
 }
 
-// BenchmarkTableLoopLifecycle benchmarks kvstore.Table on kvpebble.Engine
+// BenchmarkTableLoopLifecycle benchmarks kvengine.Table on kvpebble.Engine
 // across Mixed, 512 B, 64 KiB, and 8 MiB loop lifecycle workloads, reporting
 // allocs/op, latency quantiles, and write amplification.
 //
@@ -325,7 +325,7 @@ func fmtShortDur(d time.Duration) string {
 	}
 }
 
-// TestMeasureTableWorkload runs the no-cluster kvstore.Table on kvpebble.Engine
+// TestMeasureTableWorkload runs the no-cluster kvengine.Table on kvpebble.Engine
 // loop lifecycle measurements across Mixed, 512 B, 64 KiB, and 8 MiB workloads
 // under both LocalLog and RealWAL (group commit T_wal=2ms, LZ4).
 //

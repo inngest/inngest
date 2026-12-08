@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	execstatestore "github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	execstatestore "github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -479,7 +480,7 @@ func runMigratedDeleteOwnerCheck(t *testing.T, wantSameShard bool) {
 
 	// 3. Delete Run A -> Run A's shard emits global tombstone carrying Run A's ID.
 	beforeRPCs := tc.tombstoneRPCsDone.Load()
-	if err := tc.client.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: runA.RunID}); err != nil {
+	if err := tc.client.DeleteRecord(ctx, record.DeleteRecordReq{ID: runA.RunID}); err != nil {
 		t.Fatalf("Delete(runA): %v", err)
 	}
 
@@ -501,14 +502,14 @@ func runMigratedDeleteOwnerCheck(t *testing.T, wantSameShard bool) {
 
 	// 5. Verify Client.LookupKey returns Run B as live (Status=TTLKeyExists).
 	keysB := execstatestore.RecordKeysForCreate(runB, idemKey)
-	res, err := tc.client.LookupKey(ctx, *keysB.GlobalKey, &statestore.LocalKeyFallback{
+	res, err := tc.client.LookupKey(ctx, *keysB.GlobalKey, &record.LocalKeyFallback{
 		RouteID: runB.RunID,
 		Key:     keysB.LocalKeys[0],
 	})
 	if err != nil {
 		t.Fatalf("LookupKey after Delete(runA): %v", err)
 	}
-	if res.Status != statestore.TTLKeyExists || res.Value != runB.RunID {
+	if res.Status != record.TTLKeyExists || res.Value != runB.RunID {
 		t.Fatalf("LookupKey = %+v, want Status=TTLKeyExists Value=%v", res, runB.RunID)
 	}
 

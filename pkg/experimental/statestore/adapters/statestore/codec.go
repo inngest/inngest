@@ -12,7 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
-	rootstatestore "github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -31,22 +31,22 @@ const (
 )
 
 type recordMetaBody struct {
-	FunctionID            uuid.UUID                       `json:"fn,omitempty"`
-	AppID                 uuid.UUID                       `json:"ap,omitempty"`
-	EnvID                 uuid.UUID                       `json:"en,omitempty"`
-	AccountID             uuid.UUID                       `json:"ac,omitempty"`
-	FunctionVersion       int                             `json:"fv,omitempty"`
-	SpanID                string                          `json:"sp,omitempty"`
-	BatchID               *ulid.ULID                      `json:"bi,omitempty"`
-	ScheduledAtMS         *int64                          `json:"sa,omitempty"`
-	EventIDs              *[]ulid.ULID                    `json:"ei,omitempty"`
-	Idempotency           string                          `json:"id,omitempty"`
-	ReplayID              *uuid.UUID                      `json:"ri,omitempty"`
-	OriginalRunID         *ulid.ULID                      `json:"or,omitempty"`
-	PriorityFactor        *int64                          `json:"pf,omitempty"`
-	CustomConcurrencyKeys *[]statev2.CustomConcurrency    `json:"cc,omitempty"`
-	Context               *map[string]any                 `json:"cx,omitempty"`
-	Semaphores            *[]constraintapi.Semaphore      `json:"sm,omitempty"`
+	FunctionID            uuid.UUID                    `json:"fn,omitempty"`
+	AppID                 uuid.UUID                    `json:"ap,omitempty"`
+	EnvID                 uuid.UUID                    `json:"en,omitempty"`
+	AccountID             uuid.UUID                    `json:"ac,omitempty"`
+	FunctionVersion       int                          `json:"fv,omitempty"`
+	SpanID                string                       `json:"sp,omitempty"`
+	BatchID               *ulid.ULID                   `json:"bi,omitempty"`
+	ScheduledAtMS         *int64                       `json:"sa,omitempty"`
+	EventIDs              *[]ulid.ULID                 `json:"ei,omitempty"`
+	Idempotency           string                       `json:"id,omitempty"`
+	ReplayID              *uuid.UUID                   `json:"ri,omitempty"`
+	OriginalRunID         *ulid.ULID                   `json:"or,omitempty"`
+	PriorityFactor        *int64                       `json:"pf,omitempty"`
+	CustomConcurrencyKeys *[]statev2.CustomConcurrency `json:"cc,omitempty"`
+	Context               *map[string]any              `json:"cx,omitempty"`
+	Semaphores            *[]constraintapi.Semaphore   `json:"sm,omitempty"`
 }
 
 // ExecutionState holds the composite subset of run state requested by
@@ -59,11 +59,11 @@ type ExecutionState struct {
 	StepInputs     map[string]json.RawMessage
 	Stack          []string
 	Pending        []string
-	SubRecordsMeta map[string]rootstatestore.SubRecordMeta
-	MailboxWaits   rootstatestore.MailboxWaitSet
+	SubRecordsMeta map[string]record.SubRecordMeta
+	MailboxWaits   record.MailboxWaitSet
 }
 
-func encodeRecordMeta(md statev2.Metadata) (rootstatestore.RecordMeta, error) {
+func encodeRecordMeta(md statev2.Metadata) (record.RecordMeta, error) {
 	b := recordMetaBody{
 		FunctionID:      md.ID.FunctionID,
 		AppID:           md.ID.Tenant.AppID,
@@ -100,7 +100,7 @@ func encodeRecordMeta(md statev2.Metadata) (rootstatestore.RecordMeta, error) {
 
 	body, err := json.Marshal(b)
 	if err != nil {
-		return rootstatestore.RecordMeta{}, fmt.Errorf("statestore: marshal record metadata body: %w", err)
+		return record.RecordMeta{}, fmt.Errorf("statestore: marshal record metadata body: %w", err)
 	}
 
 	var uflags uint8
@@ -116,7 +116,7 @@ func encodeRecordMeta(md statev2.Metadata) (rootstatestore.RecordMeta, error) {
 		startedAtMS = md.Config.StartedAt.UTC().UnixMilli()
 	}
 
-	return rootstatestore.RecordMeta{
+	return record.RecordMeta{
 		ID:           md.ID.RunID,
 		Body:         body,
 		MetaSize:     int64(md.Metrics.MetadataSize),
@@ -130,7 +130,7 @@ func encodeRecordMeta(md statev2.Metadata) (rootstatestore.RecordMeta, error) {
 	}, nil
 }
 
-func decodeRecordMeta(rm rootstatestore.RecordMeta, order []string, omitStackAndMetrics bool) (statev2.Metadata, error) {
+func decodeRecordMeta(rm record.RecordMeta, order []string, omitStackAndMetrics bool) (statev2.Metadata, error) {
 	var b recordMetaBody
 	if len(rm.Body) > 0 {
 		if err := json.Unmarshal(rm.Body, &b); err != nil {
@@ -199,9 +199,9 @@ func decodeRecordMeta(rm rootstatestore.RecordMeta, order []string, omitStackAnd
 	return md, nil
 }
 
-func mutableConfigToMetaPatch(cfg statev2.MutableConfig) rootstatestore.MetaPatch {
+func mutableConfigToMetaPatch(cfg statev2.MutableConfig) record.MetaPatch {
 	reqVer := int64(cfg.RequestVersion)
-	patch := rootstatestore.MetaPatch{
+	patch := record.MetaPatch{
 		AuxVersion:    &reqVer,
 		UserFlagsMask: userFlagForceStepPlan,
 	}
@@ -267,31 +267,31 @@ func byteMapToRawMessageMap(in map[string][]byte) map[string]json.RawMessage {
 	return out
 }
 
-func createStateToRecordReq(st statev2.CreateState) (rootstatestore.CreateRecordReq, error) {
+func createStateToRecordReq(st statev2.CreateState) (record.CreateRecordReq, error) {
 	if len(st.Events) > 0 && st.SerializedEvents.Len() > 0 {
-		return rootstatestore.CreateRecordReq{}, errors.New("statestore: CreateState must not specify both Events and SerializedEvents")
+		return record.CreateRecordReq{}, errors.New("statestore: CreateState must not specify both Events and SerializedEvents")
 	}
 	cs := st
 	cs.MaterializeEvents()
 
 	evts, eventSize, err := normalizeEvents(cs.Events)
 	if err != nil {
-		return rootstatestore.CreateRecordReq{}, err
+		return record.CreateRecordReq{}, err
 	}
 	rm, err := encodeRecordMeta(cs.Metadata)
 	if err != nil {
-		return rootstatestore.CreateRecordReq{}, err
+		return record.CreateRecordReq{}, err
 	}
 
-	var items []rootstatestore.KeyedBlob
+	var items []record.KeyedBlob
 	if len(cs.Steps) > 0 {
-		items = make([]rootstatestore.KeyedBlob, len(cs.Steps))
+		items = make([]record.KeyedBlob, len(cs.Steps))
 		for i, step := range cs.Steps {
 			raw, err := json.Marshal(step.Data)
 			if err != nil {
-				return rootstatestore.CreateRecordReq{}, fmt.Errorf("statestore: marshal create step %q: %w", step.ID, err)
+				return record.CreateRecordReq{}, fmt.Errorf("statestore: marshal create step %q: %w", step.ID, err)
 			}
-			items[i] = rootstatestore.KeyedBlob{
+			items[i] = record.KeyedBlob{
 				ID:   step.ID,
 				Data: raw,
 				Tag:  extractInboxTag(raw),
@@ -299,22 +299,22 @@ func createStateToRecordReq(st statev2.CreateState) (rootstatestore.CreateRecord
 		}
 	}
 
-	var itemInputs []rootstatestore.KeyedBlob
+	var itemInputs []record.KeyedBlob
 	if len(cs.StepInputs) > 0 {
-		itemInputs = make([]rootstatestore.KeyedBlob, len(cs.StepInputs))
+		itemInputs = make([]record.KeyedBlob, len(cs.StepInputs))
 		for i, inp := range cs.StepInputs {
 			raw, err := json.Marshal(inp.Data)
 			if err != nil {
-				return rootstatestore.CreateRecordReq{}, fmt.Errorf("statestore: marshal create step input %q: %w", inp.ID, err)
+				return record.CreateRecordReq{}, fmt.Errorf("statestore: marshal create step input %q: %w", inp.ID, err)
 			}
-			itemInputs[i] = rootstatestore.KeyedBlob{
+			itemInputs[i] = record.KeyedBlob{
 				ID:   inp.ID,
 				Data: raw,
 			}
 		}
 	}
 
-	return rootstatestore.CreateRecordReq{
+	return record.CreateRecordReq{
 		ID:         cs.Metadata.ID.RunID,
 		Meta:       rm,
 		Events:     evts,
@@ -325,25 +325,25 @@ func createStateToRecordReq(st statev2.CreateState) (rootstatestore.CreateRecord
 	}, nil
 }
 
-func migrateStateToRecordReq(st statev2.MigrateState) (rootstatestore.CreateRecordReq, error) {
+func migrateStateToRecordReq(st statev2.MigrateState) (record.CreateRecordReq, error) {
 	evts, eventSize, err := normalizeEvents(st.Events)
 	if err != nil {
-		return rootstatestore.CreateRecordReq{}, err
+		return record.CreateRecordReq{}, err
 	}
 	rm, err := encodeRecordMeta(st.Metadata)
 	if err != nil {
-		return rootstatestore.CreateRecordReq{}, err
+		return record.CreateRecordReq{}, err
 	}
 	mailboxWaits, err := inboxWaitSetToMailboxWaitSet(st.InboxWaits)
 	if err != nil {
-		return rootstatestore.CreateRecordReq{}, err
+		return record.CreateRecordReq{}, err
 	}
 
 	// Build Items in Stack order first, followed by any remaining step keys
 	// sorted deterministically.
-	var items []rootstatestore.KeyedBlob
+	var items []record.KeyedBlob
 	if len(st.Steps) > 0 {
-		items = make([]rootstatestore.KeyedBlob, 0, len(st.Steps))
+		items = make([]record.KeyedBlob, 0, len(st.Steps))
 		seen := make(map[string]struct{}, len(st.Steps))
 		for _, sid := range st.Stack {
 			if raw, ok := st.Steps[sid]; ok {
@@ -351,7 +351,7 @@ func migrateStateToRecordReq(st statev2.MigrateState) (rootstatestore.CreateReco
 					continue
 				}
 				seen[sid] = struct{}{}
-				items = append(items, rootstatestore.KeyedBlob{
+				items = append(items, record.KeyedBlob{
 					ID:   sid,
 					Data: raw,
 					Tag:  extractInboxTag(raw),
@@ -368,7 +368,7 @@ func migrateStateToRecordReq(st statev2.MigrateState) (rootstatestore.CreateReco
 			sort.Strings(extra)
 			for _, sid := range extra {
 				raw := st.Steps[sid]
-				items = append(items, rootstatestore.KeyedBlob{
+				items = append(items, record.KeyedBlob{
 					ID:   sid,
 					Data: raw,
 					Tag:  extractInboxTag(raw),
@@ -377,23 +377,23 @@ func migrateStateToRecordReq(st statev2.MigrateState) (rootstatestore.CreateReco
 		}
 	}
 
-	var itemInputs []rootstatestore.KeyedBlob
+	var itemInputs []record.KeyedBlob
 	if len(st.StepInputs) > 0 {
 		keys := make([]string, 0, len(st.StepInputs))
 		for k := range st.StepInputs {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		itemInputs = make([]rootstatestore.KeyedBlob, len(keys))
+		itemInputs = make([]record.KeyedBlob, len(keys))
 		for i, k := range keys {
-			itemInputs[i] = rootstatestore.KeyedBlob{
+			itemInputs[i] = record.KeyedBlob{
 				ID:   k,
 				Data: st.StepInputs[k],
 			}
 		}
 	}
 
-	return rootstatestore.CreateRecordReq{
+	return record.CreateRecordReq{
 		ID:              st.Metadata.ID.RunID,
 		Meta:            rm,
 		Events:          evts,
@@ -409,7 +409,7 @@ func migrateStateToRecordReq(st statev2.MigrateState) (rootstatestore.CreateReco
 	}, nil
 }
 
-func sectionsToState(sec rootstatestore.RecordSections) (statev2.State, error) {
+func sectionsToState(sec record.RecordSections) (statev2.State, error) {
 	md, err := decodeRecordMeta(sec.Meta, sec.Order, false)
 	if err != nil {
 		return statev2.State{}, err
@@ -425,13 +425,13 @@ func sectionsToState(sec rootstatestore.RecordSections) (statev2.State, error) {
 	}, nil
 }
 
-func sectionsToExecutionState(sec rootstatestore.RecordSections, mask rootstatestore.SectionMask) (ExecutionState, error) {
+func sectionsToExecutionState(sec record.RecordSections, mask record.SectionMask) (ExecutionState, error) {
 	es := ExecutionState{
 		RunLSN: sec.RunLSN,
 	}
-	if mask&rootstatestore.SectionMeta != 0 {
+	if mask&record.SectionMeta != 0 {
 		var order []string
-		if mask&rootstatestore.SectionOrder != 0 {
+		if mask&record.SectionOrder != 0 {
 			order = sec.Order
 		}
 		md, err := decodeRecordMeta(sec.Meta, order, false)
@@ -440,29 +440,29 @@ func sectionsToExecutionState(sec rootstatestore.RecordSections, mask rootstates
 		}
 		es.Metadata = md
 	}
-	if mask&rootstatestore.SectionEvents != 0 {
+	if mask&record.SectionEvents != 0 {
 		es.Events = bytesToRawMessages(sec.Events)
 	}
-	if mask&rootstatestore.SectionItems != 0 {
+	if mask&record.SectionItems != 0 {
 		es.Steps = byteMapToRawMessageMap(sec.Items)
 	}
-	if mask&rootstatestore.SectionItemInputs != 0 {
+	if mask&record.SectionItemInputs != 0 {
 		es.StepInputs = byteMapToRawMessageMap(sec.ItemInputs)
 	}
-	if mask&rootstatestore.SectionOrder != 0 {
+	if mask&record.SectionOrder != 0 {
 		es.Stack = sec.Order
 	}
-	if mask&rootstatestore.SectionPending != 0 {
+	if mask&record.SectionPending != 0 {
 		es.Pending = sec.Pending
 	}
-	if mask&rootstatestore.SectionSubRecordsMeta != 0 {
-		out := make(map[string]rootstatestore.SubRecordMeta, len(sec.SubRecordsMeta))
+	if mask&record.SectionSubRecordsMeta != 0 {
+		out := make(map[string]record.SubRecordMeta, len(sec.SubRecordsMeta))
 		for _, sm := range sec.SubRecordsMeta {
 			out[sm.Key] = sm
 		}
 		es.SubRecordsMeta = out
 	}
-	if mask&rootstatestore.SectionMailboxWaits != 0 {
+	if mask&record.SectionMailboxWaits != 0 {
 		es.MailboxWaits = sec.MailboxWaits
 	}
 	return es, nil
@@ -564,7 +564,7 @@ func tombstoneState(md statev2.Metadata, origRunID ulid.ULID) statev2.State {
 //     aborted defers immediately reclaim their Input slab chain and aggregate
 //     byte budget while keeping Meta intact.
 
-func deferToSubRecord(d statev2.Defer) rootstatestore.SubRecord {
+func deferToSubRecord(d statev2.Defer) record.SubRecord {
 	var meta, payload []byte
 	if len(d.Meta) > 0 {
 		meta = []byte(d.Meta)
@@ -572,7 +572,7 @@ func deferToSubRecord(d statev2.Defer) rootstatestore.SubRecord {
 	if len(d.Input) > 0 {
 		payload = []byte(d.Input)
 	}
-	return rootstatestore.SubRecord{
+	return record.SubRecord{
 		Key:     d.HashedID,
 		Label:   d.FnSlug,
 		Status:  uint8(d.ScheduleStatus),
@@ -581,7 +581,7 @@ func deferToSubRecord(d statev2.Defer) rootstatestore.SubRecord {
 	}
 }
 
-func subRecordToDefer(sr rootstatestore.SubRecord) statev2.Defer {
+func subRecordToDefer(sr record.SubRecord) statev2.Defer {
 	var input, meta json.RawMessage
 	if len(sr.Payload) > 0 {
 		input = json.RawMessage(sr.Payload)
@@ -598,7 +598,7 @@ func subRecordToDefer(sr rootstatestore.SubRecord) statev2.Defer {
 	}
 }
 
-func subRecordMetaToDeferMeta(sm rootstatestore.SubRecordMeta) statev2.DeferMeta {
+func subRecordMetaToDeferMeta(sm record.SubRecordMeta) statev2.DeferMeta {
 	var meta json.RawMessage
 	if sm.HasMeta && len(sm.Meta) > 0 {
 		meta = json.RawMessage(sm.Meta)
@@ -611,11 +611,11 @@ func subRecordMetaToDeferMeta(sm rootstatestore.SubRecordMeta) statev2.DeferMeta
 	}
 }
 
-func defersMapToSubRecords(defers map[string]statev2.Defer) []rootstatestore.SubRecord {
+func defersMapToSubRecords(defers map[string]statev2.Defer) []record.SubRecord {
 	if len(defers) == 0 {
 		return nil
 	}
-	out := make([]rootstatestore.SubRecord, 0, len(defers))
+	out := make([]record.SubRecord, 0, len(defers))
 	for k, d := range defers {
 		sr := deferToSubRecord(d)
 		if sr.Key == "" {
@@ -687,7 +687,7 @@ type inboxWaitMeta struct {
 	ParallelCoalesceKey string `json:"pck,omitempty"`
 }
 
-func inboxWaitToMailboxWait(w statev2.InboxWait) (rootstatestore.MailboxWait, error) {
+func inboxWaitToMailboxWait(w statev2.InboxWait) (record.MailboxWait, error) {
 	var meta []byte
 	if w.Timer || w.Incoming != "" || w.GroupID != "" || w.MaxAttempts != nil || w.ParallelMode != 0 || w.ParallelCoalesceKey != "" {
 		var err error
@@ -700,12 +700,12 @@ func inboxWaitToMailboxWait(w statev2.InboxWait) (rootstatestore.MailboxWait, er
 			ParallelCoalesceKey: w.ParallelCoalesceKey,
 		})
 		if err != nil {
-			return rootstatestore.MailboxWait{}, fmt.Errorf("statestore: marshal inbox wait meta: %w", err)
+			return record.MailboxWait{}, fmt.Errorf("statestore: marshal inbox wait meta: %w", err)
 		}
 	}
-	var batch *rootstatestore.MailboxBatch
+	var batch *record.MailboxBatch
 	if w.Batch != nil {
-		b := &rootstatestore.MailboxBatch{
+		b := &record.MailboxBatch{
 			Drain:  w.Batch.Drain,
 			Unread: w.Batch.Unread,
 		}
@@ -715,7 +715,7 @@ func inboxWaitToMailboxWait(w statev2.InboxWait) (rootstatestore.MailboxWait, er
 		}
 		batch = b
 	}
-	return rootstatestore.MailboxWait{
+	return record.MailboxWait{
 		Mailbox:        w.Inbox,
 		WaitID:         w.ID,
 		SeenItemID:     w.Seen,
@@ -725,7 +725,7 @@ func inboxWaitToMailboxWait(w statev2.InboxWait) (rootstatestore.MailboxWait, er
 	}, nil
 }
 
-func mailboxWaitToInboxWait(mw rootstatestore.MailboxWait) (statev2.InboxWait, error) {
+func mailboxWaitToInboxWait(mw record.MailboxWait) (statev2.InboxWait, error) {
 	w := statev2.InboxWait{
 		ID:    mw.WaitID,
 		Inbox: mw.Mailbox,
@@ -757,7 +757,7 @@ func mailboxWaitToInboxWait(mw rootstatestore.MailboxWait) (statev2.InboxWait, e
 	return w, nil
 }
 
-func mailboxWakeToInboxWake(wake *rootstatestore.MailboxWake) (*statev2.InboxWake, error) {
+func mailboxWakeToInboxWake(wake *record.MailboxWake) (*statev2.InboxWake, error) {
 	if wake == nil {
 		return nil, nil
 	}
@@ -775,14 +775,14 @@ func mailboxWakeToInboxWake(wake *rootstatestore.MailboxWake) (*statev2.InboxWak
 	}, nil
 }
 
-func inboxWaitSetToMailboxWaitSet(ws statev2.InboxWaitSet) (rootstatestore.MailboxWaitSet, error) {
-	var out rootstatestore.MailboxWaitSet
+func inboxWaitSetToMailboxWaitSet(ws statev2.InboxWaitSet) (record.MailboxWaitSet, error) {
+	var out record.MailboxWaitSet
 	if len(ws.Waits) > 0 {
-		out.Waits = make([]rootstatestore.MailboxWait, len(ws.Waits))
+		out.Waits = make([]record.MailboxWait, len(ws.Waits))
 		for i, w := range ws.Waits {
 			mw, err := inboxWaitToMailboxWait(w)
 			if err != nil {
-				return rootstatestore.MailboxWaitSet{}, err
+				return record.MailboxWaitSet{}, err
 			}
 			out.Waits[i] = mw
 		}
@@ -791,9 +791,9 @@ func inboxWaitSetToMailboxWaitSet(ws statev2.InboxWaitSet) (rootstatestore.Mailb
 		out.Closed = append([]string(nil), ws.Closed...)
 	}
 	if len(ws.Answered) > 0 {
-		out.Answered = make([]rootstatestore.MailboxAnswer, len(ws.Answered))
+		out.Answered = make([]record.MailboxAnswer, len(ws.Answered))
 		for i, a := range ws.Answered {
-			out.Answered[i] = rootstatestore.MailboxAnswer{
+			out.Answered[i] = record.MailboxAnswer{
 				Mailbox: a.Inbox,
 				WaitID:  a.WaitID,
 				ItemID:  a.MessageStep,
@@ -803,7 +803,7 @@ func inboxWaitSetToMailboxWaitSet(ws statev2.InboxWaitSet) (rootstatestore.Mailb
 	return out, nil
 }
 
-func mailboxWaitSetToInboxWaitSet(ws rootstatestore.MailboxWaitSet) (statev2.InboxWaitSet, error) {
+func mailboxWaitSetToInboxWaitSet(ws record.MailboxWaitSet) (statev2.InboxWaitSet, error) {
 	var out statev2.InboxWaitSet
 	if len(ws.Waits) > 0 {
 		out.Waits = make([]statev2.InboxWait, len(ws.Waits))

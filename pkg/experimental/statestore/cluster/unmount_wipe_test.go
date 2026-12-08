@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -66,9 +66,9 @@ func TestUnmountKeepsShardWhenWipeFails(t *testing.T) {
 	}))
 	eng.Unfence(1)
 	id := ulid.MustNew(1_766_000_000_000, nil)
-	_, err = eng.CreateRecord(ctx, statestore.CreateRecordReq{
+	_, err = eng.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     id,
-		Meta:   statestore.RecordMeta{ID: id},
+		Meta:   record.RecordMeta{ID: id},
 		Events: [][]byte{[]byte(`{"name":"test/event","data":{}}`)},
 	})
 	require.NoError(t, err)

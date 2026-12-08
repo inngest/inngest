@@ -12,8 +12,9 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 )
 
 const (
@@ -1580,7 +1581,7 @@ func (c *Client) QueueTelemetrySnapshot(ctx context.Context, nowMS int64, opts s
 	if err != nil {
 		return stqueue.TopKSnapshot{}, err
 	}
-	return stqueue.MergeTopKSnapshots(perShard...), nil
+	return queueengine.MergeTopKSnapshots(perShard...), nil
 }
 
 // QueueClientDeathStats fans out across all queue shards and merges snapshots
@@ -1621,7 +1622,7 @@ func (c *Client) QueueClientDeathStats(ctx context.Context) (stqueue.ClientDeath
 	if err != nil {
 		return stqueue.ClientDeathSnapshot{}, err
 	}
-	return stqueue.MergeClientDeathSnapshots(perShard...), nil
+	return queueengine.MergeClientDeathSnapshots(perShard...), nil
 }
 
 // QueueInspectBucket inspects ptr on the queue shard owning ptr.Scope.L4.

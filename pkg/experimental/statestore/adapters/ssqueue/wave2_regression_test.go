@@ -13,9 +13,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/queue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -31,10 +32,10 @@ func TestScannerClusterSkewedShardsZeroStarvation(t *testing.T) {
 	defer cancel()
 
 	const (
-		numShards   = 16
-		hotShardID  = uint32(16)
-		totalItems  = 30
-		semCap      = 4 // intentionally much smaller than numShards (4 < 16)
+		numShards  = 16
+		hotShardID = uint32(16)
+		totalItems = 30
+		semCap     = 4 // intentionally much smaller than numShards (4 < 16)
 	)
 
 	shardIDs := make([]uint32, numShards)
@@ -142,12 +143,12 @@ func TestScannerClusterSkewedShardsZeroStarvation(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, sh.Close()) })
 
 	var (
-		completed  atomic.Int32
-		seenIDsMu  sync.Mutex
-		seenIDs    = make(map[string]int, totalItems)
-		allDone    = make(chan struct{})
-		workerWG   sync.WaitGroup
-		startTime  = time.Now()
+		completed atomic.Int32
+		seenIDsMu sync.Mutex
+		seenIDs   = make(map[string]int, totalItems)
+		allDone   = make(chan struct{})
+		workerWG  sync.WaitGroup
+		startTime = time.Now()
 	)
 
 	rt := queue.QueueScannerRuntime{
@@ -591,7 +592,7 @@ func TestAtomicSingletonLifecycleAndAmbiguousRetries(t *testing.T) {
 		sh, err := ssqueue.NewEmbedded(dir,
 			ssqueue.WithClock(clk),
 			ssqueue.WithMaintenanceInterval(time.Hour),
-			ssqueue.WithTableOptions(stqueue.TableOptions{
+			ssqueue.WithTableOptions(queueengine.TableOptions{
 				MaxKHot: 1,
 				MinKHot: 1,
 			}),

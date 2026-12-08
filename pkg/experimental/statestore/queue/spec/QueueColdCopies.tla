@@ -1,6 +1,6 @@
 ---------------------------- MODULE QueueColdCopies ----------------------------
 (*
- * Physical cold copies of queue items across pkg/statestore/coldqueue blocks,
+ * Physical cold copies of queue items across pkg/experimental/statestore/queue/engine/cold blocks,
  * leaf-locked tombstones + coldSuperseded, and MVCC-epoch ColdIndex.
  *
  * Architecture modeled (Commit 4/5):

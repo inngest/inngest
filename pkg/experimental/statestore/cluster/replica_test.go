@@ -16,10 +16,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/enums"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -288,8 +288,8 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("UpdateMetadata id1: %v", err)
 			}
-			if err := primary.eng.PutSubRecord(ctx, id1.RunID, statestore.PutSubRecordReq{
-				Record: statestore.SubRecord{
+			if err := primary.eng.PutSubRecord(ctx, id1.RunID, record.PutSubRecordReq{
+				Record: record.SubRecord{
 					Label:   "fn-slug",
 					Key:     "defer-1",
 					Payload: []byte(`{"x":1}`),
@@ -301,14 +301,14 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 			if err := primary.eng.SetSubRecordStatus(ctx, id1.RunID, "defer-1", uint8(enums.DeferStatusScheduled), false); err != nil {
 				t.Fatalf("SetSubRecordStatus: %v", err)
 			}
-			if _, err := primary.eng.SaveMailboxItem(ctx, id1.RunID, statestore.MailboxAppendReq{
+			if _, err := primary.eng.SaveMailboxItem(ctx, id1.RunID, record.MailboxAppendReq{
 				Mailbox: "inbox-1",
 				ItemID:  "msg-1",
 				Value:   []byte(`"hello"`),
 			}); err != nil {
 				t.Fatalf("SaveMailboxItem: %v", err)
 			}
-			if _, err := primary.eng.RecordMailboxWait(ctx, id1.RunID, statestore.MailboxWait{
+			if _, err := primary.eng.RecordMailboxWait(ctx, id1.RunID, record.MailboxWait{
 				Mailbox: "inbox-2",
 				WaitID:  "wait-1",
 			}); err != nil {
@@ -355,7 +355,7 @@ func TestReplicaReplicationParityCommitLevelsAndDeferReclaim(t *testing.T) {
 				if err != nil || !md.Config.ForceStepPlan || md.Config.RequestVersion != 3 {
 					t.Fatalf("follower %s metadata mismatch: %+v err=%v", f.id, md.Config, err)
 				}
-				sec, err := f.eng.LoadSections(ctx, id1.RunID, statestore.SectionSubRecordsMeta|statestore.SectionMailboxWaits)
+				sec, err := f.eng.LoadSections(ctx, id1.RunID, record.SectionSubRecordsMeta|record.SectionMailboxWaits)
 				if err != nil || len(sec.SubRecordsMeta) != 1 || sec.SubRecordsMeta[0].Key != "defer-1" || sec.SubRecordsMeta[0].Status != uint8(enums.DeferStatusScheduled) {
 					t.Fatalf("follower %s sub-records mismatch: %+v err=%v", f.id, sec.SubRecordsMeta, err)
 				}

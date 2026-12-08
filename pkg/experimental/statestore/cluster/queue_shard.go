@@ -10,16 +10,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 const defaultQueueReclaimTimeout = 10 * time.Second
 
-// QueueShardConfig configures a QueueShard adapter over a *stqueue.Shard.
+// QueueShardConfig configures a QueueShard adapter over a *queueengine.Shard.
 type QueueShardConfig struct {
 	ShardID    uint32
 	VShard     coldqueue.VShardID
@@ -27,7 +28,7 @@ type QueueShardConfig struct {
 	WALCoord   *wal.NodeWALCoordinator
 	WAL        *wal.WAL
 	ColdStore  coldqueue.ColdQueueStore
-	ColdIndex  stqueue.ColdIndex
+	ColdIndex  queueengine.ColdIndex
 	Observer   stqueue.ReadyObserver
 	RecordType wal.RecordType
 	Term       uint64
@@ -38,7 +39,7 @@ type QueueShardConfig struct {
 	AutoPersist      bool
 	AutoPersistInWAL bool
 
-	// DeferApply enables off-ack-path follower apply via stqueue.Shard's
+	// DeferApply enables off-ack-path follower apply via queueengine.Shard's
 	// background applier goroutine.
 	DeferApply bool
 	// OnOverlayPressure is invoked (non-blocking) when overlay usage reaches
@@ -50,7 +51,7 @@ type QueueShardConfig struct {
 	// stqueue.LeaseTokenPrefixForShard(ShardID).
 	LeaseTokenPrefix uint64
 
-	// Table tuning options forwarded to stqueue.ShardOptions.
+	// Table tuning options forwarded to queueengine.ShardOptions.
 	OverlayBytes            int64
 	MaxHotDRAMBytes         int64
 	ArenaMaxBytes           int64
@@ -81,14 +82,14 @@ const (
 
 var errQueueResyncAborted = errors.New("cluster: queue ReadyHub resync aborted")
 
-// QueueShard is a thin cluster adapter over *stqueue.Shard that exposes queue
+// QueueShard is a thin cluster adapter over *queueengine.Shard that exposes queue
 // shards through the cluster Replica, Follower, WAL reclamation, and 2-family
-// file snapshot catchup interfaces without reaching into queue.Table locks.
+// file snapshot catchup interfaces without reaching into queueengine.Table locks.
 type QueueShard struct {
-	shard       *stqueue.Shard
+	shard       *queueengine.Shard
 	clock       sys.Clock
-	hub         *stqueue.ReadyHub
-	claimReplay *stqueue.ClaimWorkReplayCache
+	hub         *queueengine.ReadyHub
+	claimReplay *queueengine.ClaimWorkReplayCache
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -96,7 +97,7 @@ type QueueShard struct {
 	// D6 off-actor ReadyHub resync coordination. resyncMu serializes lifecycle
 	// updates to resyncGen, resyncClosed, resyncRunning, and hub.SetResyncing /
 	// hub.SetPriorityResolver without ever being held while calling into
-	// stqueue.Shard, stqueue.Table, or waiting on resyncWG.
+	// queueengine.Shard, queueengine.Table, or waiting on resyncWG.
 	resyncGen     atomic.Uint64
 	resyncMu      sync.Mutex
 	resyncClosed  bool
@@ -106,7 +107,7 @@ type QueueShard struct {
 
 	// legacyPinMu tracks pins opened via the handle-free PinSnapshot API so
 	// ReadSnapshotChunk can route to ReadSnapshotChunkForPin. Never held while
-	// calling into stqueue.Shard.
+	// calling into queueengine.Shard.
 	legacyPinMu sync.Mutex
 	legacyPins  []queueLegacyPin
 }
@@ -124,7 +125,7 @@ var (
 	_ io.Closer                = (*QueueShard)(nil)
 )
 
-// OpenQueueShard opens the underlying *stqueue.Shard and wraps it in a
+// OpenQueueShard opens the underlying *queueengine.Shard and wraps it in a
 // QueueShard adapter ready to mount on a cluster Replica or Node.
 func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 	clk := cfg.Clock
@@ -136,11 +137,11 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		vshard = coldqueue.VShardID(cfg.ShardID)
 	}
 
-	var hub *stqueue.ReadyHub
-	if h, ok := cfg.Observer.(*stqueue.ReadyHub); ok {
+	var hub *queueengine.ReadyHub
+	if h, ok := cfg.Observer.(*queueengine.ReadyHub); ok {
 		hub = h
 	} else {
-		hub = stqueue.NewReadyHub(clk, 0, 0)
+		hub = queueengine.NewReadyHub(clk, 0, 0)
 	}
 	obs := cfg.Observer
 	if obs == nil {
@@ -148,7 +149,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	sh, err := stqueue.OpenShard(ctx, stqueue.ShardOptions{
+	sh, err := queueengine.OpenShard(ctx, queueengine.ShardOptions{
 		ShardID:                 cfg.ShardID,
 		VShard:                  vshard,
 		WAL:                     cfg.WAL,
@@ -188,7 +189,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		shard:       sh,
 		clock:       clk,
 		hub:         hub,
-		claimReplay: stqueue.NewClaimWorkReplayCache(0),
+		claimReplay: queueengine.NewClaimWorkReplayCache(0),
 		ctx:         ctx,
 		cancel:      cancel,
 		resyncWake:  make(chan struct{}, 1),
@@ -257,8 +258,8 @@ func (a queueLocalSyncRepHookAdapter) OnMutationWithLocalSync(ctx context.Contex
 }
 
 var (
-	_ stqueue.ReplicationHook          = queueRepHookAdapter{}
-	_ stqueue.LocalSyncReplicationHook = queueLocalSyncRepHookAdapter{}
+	_ queueengine.ReplicationHook          = queueRepHookAdapter{}
+	_ queueengine.LocalSyncReplicationHook = queueLocalSyncRepHookAdapter{}
 )
 
 // ============================================================================
@@ -270,31 +271,31 @@ func (s *QueueShard) ShardID() uint32 {
 	return s.shard.ShardID()
 }
 
-// Shard returns the underlying *stqueue.Shard.
-func (s *QueueShard) Shard() *stqueue.Shard {
+// Shard returns the underlying *queueengine.Shard.
+func (s *QueueShard) Shard() *queueengine.Shard {
 	return s.shard
 }
 
-// Table returns the underlying shard's active *stqueue.Table.
-func (s *QueueShard) Table() *stqueue.Table {
+// Table returns the underlying shard's active *queueengine.Table.
+func (s *QueueShard) Table() *queueengine.Table {
 	return s.shard.Table()
 }
 
-// ReadyHub returns the *stqueue.ReadyHub attached to this queue shard.
-func (s *QueueShard) ReadyHub() *stqueue.ReadyHub {
+// ReadyHub returns the *queueengine.ReadyHub attached to this queue shard.
+func (s *QueueShard) ReadyHub() *queueengine.ReadyHub {
 	return s.hub
 }
 
 // ClaimWorkReplay returns the primary-local (OwnerID, Seq) replay cache used
 // to deduplicate retried ClaimWork RPCs (Stage 5 D5).
-func (s *QueueShard) ClaimWorkReplay() *stqueue.ClaimWorkReplayCache {
+func (s *QueueShard) ClaimWorkReplay() *queueengine.ClaimWorkReplayCache {
 	return s.claimReplay
 }
 
-// WithTable runs fn against the shard's active *stqueue.Table while pinning it
+// WithTable runs fn against the shard's active *queueengine.Table while pinning it
 // open against concurrent snapshot installs or Close, mapping lifecycle errors
 // to cluster/engine sentinels.
-func (s *QueueShard) WithTable(fn func(*stqueue.Table) error) error {
+func (s *QueueShard) WithTable(fn func(*queueengine.Table) error) error {
 	return mapQueueError(s.shard.WithTable(fn))
 }
 
@@ -312,7 +313,7 @@ func (s *QueueShard) NotifyPersistedCommit() {
 
 // MaintainCold runs one bounded step of cold storage maintenance using the
 // shard's store-side active snapshot pin watermark.
-func (s *QueueShard) MaintainCold(ctx context.Context, nowMS int64) (stqueue.ColdMaintStats, error) {
+func (s *QueueShard) MaintainCold(ctx context.Context, nowMS int64) (queueengine.ColdMaintStats, error) {
 	stats, err := s.shard.MaintainCold(ctx, nowMS, s.shard.MinActiveSnapLSN())
 	return stats, mapQueueError(err)
 }
@@ -653,7 +654,7 @@ func (s *QueueShard) runReadyHubResync(gen uint64) {
 		}
 
 		synced := false
-		err := s.shard.WithTable(func(tbl *stqueue.Table) error {
+		err := s.shard.WithTable(func(tbl *queueengine.Table) error {
 			if s.ctx.Err() != nil || s.resyncGen.Load() != gen || s.shard.IsFenced() {
 				return errQueueResyncAborted
 			}
@@ -821,29 +822,29 @@ func (s *QueueShard) ReclaimWALContext(ctx context.Context) error {
 // FileSnapshotStore & PinnedSnapshotStore
 // ============================================================================
 
-func toQueueSnapshotFamily(f SnapshotFileFamily) (stqueue.SnapshotFileFamily, error) {
+func toQueueSnapshotFamily(f SnapshotFileFamily) (queueengine.SnapshotFileFamily, error) {
 	switch f {
 	case SnapshotFamilyBlock:
-		return stqueue.SnapshotFamilyBlock, nil
+		return queueengine.SnapshotFamilyBlock, nil
 	case SnapshotFamilyAux:
-		return stqueue.SnapshotFamilyAux, nil
+		return queueengine.SnapshotFamilyAux, nil
 	default:
 		return 0, fmt.Errorf("cluster: unknown queue snapshot file family %d", f)
 	}
 }
 
-func fromQueueSnapshotFamily(f stqueue.SnapshotFileFamily) (SnapshotFileFamily, error) {
+func fromQueueSnapshotFamily(f queueengine.SnapshotFileFamily) (SnapshotFileFamily, error) {
 	switch f {
-	case stqueue.SnapshotFamilyBlock:
+	case queueengine.SnapshotFamilyBlock:
 		return SnapshotFamilyBlock, nil
-	case stqueue.SnapshotFamilyAux:
+	case queueengine.SnapshotFamilyAux:
 		return SnapshotFamilyAux, nil
 	default:
 		return 0, fmt.Errorf("cluster: unknown queue snapshot file family %d", f)
 	}
 }
 
-func fromQueueSnapshotFiles(in []stqueue.SnapshotFile) ([]SnapshotFile, error) {
+func fromQueueSnapshotFiles(in []queueengine.SnapshotFile) ([]SnapshotFile, error) {
 	out := make([]SnapshotFile, 0, len(in))
 	for _, f := range in {
 		fam, err := fromQueueSnapshotFamily(f.Family)
@@ -1049,7 +1050,7 @@ func (s *QueueShard) AbortSnapshotInstall() {
 }
 
 // Close cancels the shard lifecycle context and closes the underlying
-// *stqueue.Shard (closing Table, ColdQueueStore, and ColdIndex, and
+// *queueengine.Shard (closing Table, ColdQueueStore, and ColdIndex, and
 // unregistering from WALCoord without closing the shared WAL).
 func (s *QueueShard) Close() error {
 	s.resyncMu.Lock()

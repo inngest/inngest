@@ -21,8 +21,8 @@ import (
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )

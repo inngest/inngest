@@ -9,8 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -120,15 +121,15 @@ func abaMakeRunID(ms uint64, seq byte) ulid.ULID {
 	return id
 }
 
-func abaRunCreateReq(id ulid.ULID, stepVal string) statestore.CreateRecordReq {
-	return statestore.CreateRecordReq{
+func abaRunCreateReq(id ulid.ULID, stepVal string) record.CreateRecordReq {
+	return record.CreateRecordReq{
 		ID: id,
-		Meta: statestore.RecordMeta{
+		Meta: record.RecordMeta{
 			ID:   id,
 			Body: []byte(`{"term1":"meta"}`),
 		},
 		Events: [][]byte{[]byte(`{"ev":"term1-secret-ev"}`)},
-		Items: []statestore.KeyedBlob{
+		Items: []record.KeyedBlob{
 			{ID: "s1", Data: []byte(stepVal)},
 		},
 		Order: []string{"s1"},
@@ -368,7 +369,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 
 		stageErrCh := make(chan error, 1)
 		go func() {
-			_, err := eng1.AppendItem(ctx, statestore.AppendItemReq{
+			_, err := eng1.AppendItem(ctx, record.AppendItemReq{
 				ID:     runID,
 				ItemID: "s1b",
 				Data:   []byte(`"term1-pending-s1b"`),
@@ -405,7 +406,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		loadStateCh := launchRead(MsgLoadExecutionState, EncodeLoadSectionsReq(LoadSectionsReq{
 			Header: hdr,
 			ID:     runID,
-			Mask:   statestore.SectionMeta | statestore.SectionEvents | statestore.SectionItems | statestore.SectionOrder,
+			Mask:   record.SectionMeta | record.SectionEvents | record.SectionItems | record.SectionOrder,
 		}))
 
 		select {
@@ -432,7 +433,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		_ = abaTransferAndWaitOpen(t, ctx, tc, sid, p2, 2)
 		eng2 := tc.nodes[p2].Engine(sid)
 		abaRunOp(t, ctx, tc, "commit term 2 step on p2", func() error {
-			_, err := eng2.AppendItem(ctx, statestore.AppendItemReq{
+			_, err := eng2.AppendItem(ctx, record.AppendItemReq{
 				ID:     runID,
 				ItemID: "s2",
 				Data:   []byte(`"term2-committed-s2"`),
@@ -479,7 +480,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		require.NoError(t, stateRes.err)
 		sec, wireErr := DecodeLoadSectionsResp(stateRes.body)
 		abaAssertTermABANotPrimary(t, wireErr, sid, p1, 1, 3)
-		require.Equal(t, statestore.RecordSections{}, sec, "MsgLoadExecutionState must return empty sections on Term-ABA rejection")
+		require.Equal(t, record.RecordSections{}, sec, "MsgLoadExecutionState must return empty sections on Term-ABA rejection")
 		require.False(t, bytes.Contains(stateRes.body, []byte("term1-secret")), "MsgLoadExecutionState leaked stale payload")
 		require.False(t, bytes.Contains(stateRes.body, []byte("term2-committed")), "MsgLoadExecutionState leaked cross-term payload")
 
@@ -488,7 +489,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		_, freshBody, err := tc.nodes[p1].HandleRPC(ctx, MsgLoadExecutionState, EncodeLoadSectionsReq(LoadSectionsReq{
 			Header: hdr3,
 			ID:     runID,
-			Mask:   statestore.SectionItems,
+			Mask:   record.SectionItems,
 		}))
 		require.NoError(t, err)
 		freshSec, wireErr := DecodeLoadSectionsResp(freshBody)
@@ -691,7 +692,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		stageValErr := make(chan error, 1)
 		stageListErr := make(chan error, 1)
 		go func() {
-			stageValErr <- kv1.WithTable(func(kvTbl *kvstore.Table) error {
+			stageValErr <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Set(ctx, kvstore.SetReq{
 					Key:   valKey,
 					Value: []byte("term1-secret-kv-value"),
@@ -701,7 +702,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 			})
 		}()
 		go func() {
-			stageListErr <- kv1.WithTable(func(kvTbl *kvstore.Table) error {
+			stageListErr <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Push(ctx, kvstore.PushReq{
 					Key:  listKey,
 					Item: kvstore.Item{ID: "t1-item", Value: []byte("term1-secret-list-item")},
@@ -763,7 +764,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		_ = abaTransferAndWaitOpen(t, ctx, tc, sid, p2, 2)
 		kv2 := tc.nodes[p2].KVShard(sid)
 		abaRunOp(t, ctx, tc, "commit term 2 KV value overwrite on p2", func() error {
-			return kv2.WithTable(func(kvTbl *kvstore.Table) error {
+			return kv2.WithTable(func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Set(ctx, kvstore.SetReq{
 					Key:   valKey,
 					Value: []byte("term2-committed-kv-value"),
@@ -773,7 +774,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 			})
 		})
 		abaRunOp(t, ctx, tc, "commit term 2 KV list push on p2", func() error {
-			return kv2.WithTable(func(kvTbl *kvstore.Table) error {
+			return kv2.WithTable(func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Push(ctx, kvstore.PushReq{
 					Key:  listKey,
 					Item: kvstore.Item{ID: "t2-item", Value: []byte("term2-committed-list-item")},
@@ -910,7 +911,7 @@ func TestReadTermABA_UnplannedFailoverPartition(t *testing.T) {
 
 	stageErrCh := make(chan error, 1)
 	go func() {
-		stageErrCh <- kv1.WithTable(func(kvTbl *kvstore.Table) error {
+		stageErrCh <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
 			_, err := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   valKey,
 				Value: []byte("term1-partition-secret"),
@@ -994,7 +995,7 @@ func TestReadTermABA_UnplannedFailoverPartition(t *testing.T) {
 	kv2 := tc.nodes[p2].KVShard(kvSID)
 	writeDone := make(chan error, 1)
 	go func() {
-		writeDone <- kv2.WithTable(func(kvTbl *kvstore.Table) error {
+		writeDone <- kv2.WithTable(func(kvTbl *kvengine.Table) error {
 			_, err := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   valKey,
 				Value: []byte("term2-failover-committed"),

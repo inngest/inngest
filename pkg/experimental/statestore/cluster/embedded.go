@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 

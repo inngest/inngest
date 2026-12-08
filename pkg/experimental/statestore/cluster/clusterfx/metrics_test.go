@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/logger"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
@@ -541,10 +541,10 @@ func TestStoreKVMetricsEmission(t *testing.T) {
 
 func TestRecordQueueFinalizeRearmsSwapAndUnconditionalPrune(t *testing.T) {
 	var s Store
-	tblA := new(stqueue.Table)
-	tblB := new(stqueue.Table)
-	tbl2 := new(stqueue.Table)
-	tbl3 := new(stqueue.Table)
+	tblA := new(queueengine.Table)
+	tblB := new(queueengine.Table)
+	tbl2 := new(queueengine.Table)
+	tbl3 := new(queueengine.Table)
 
 	// the first sample of a mount only sets the baseline.  shard 3 is a
 	// follower.

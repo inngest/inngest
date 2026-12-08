@@ -1,9 +1,9 @@
 --------------------------- MODULE SharedWALReclaim ---------------------------
 (*
  * WAL reclaim on one node, where many shards write to one shared WAL.  the
- * code is WAL.reclaim and segCanReclaim in pkg/statestore/wal/wal.go,
- * NodeWALCoordinator.Reclaim in pkg/statestore/wal/coordinator.go,
- * Engine.ReclaimWAL in pkg/statestore/engine/wal_codec.go, and ReclaimWAL of
+ * code is WAL.reclaim and segCanReclaim in pkg/experimental/statestore/wal/wal.go,
+ * NodeWALCoordinator.Reclaim in pkg/experimental/statestore/wal/coordinator.go,
+ * Engine.ReclaimWAL in pkg/experimental/statestore/record/engine/wal_codec.go, and ReclaimWAL of
  * KVShard and IdemStore in pkg/statestore/cluster.
  *
  * the WAL.

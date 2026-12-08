@@ -16,9 +16,10 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -140,7 +141,7 @@ func kvEvalVisible(eng kvSpecEntry, overlay []kvSpecRec) kvSpecEntry {
 	return cur
 }
 
-func readKVSpecEng(t *testing.T, eng kvstore.Engine, trackedKey kvstore.Key, baseMS int64) kvSpecEng {
+func readKVSpecEng(t *testing.T, eng kvengine.Engine, trackedKey kvstore.Key, baseMS int64) kvSpecEng {
 	t.Helper()
 	if eng == nil {
 		return kvEmptyEng()
@@ -292,7 +293,7 @@ func (r *kvPipelineRecorder) readWAL(t *testing.T, w *wal.WAL) []kvSpecRec {
 		case wal.RecShardReset, wal.RecShardTruncate:
 			return nil
 		case wal.RecKVOp:
-			muts, decErr := kvstore.DecodeMutations(nil, rec.Payload)
+			muts, decErr := kvengine.DecodeMutations(nil, rec.Payload)
 			if decErr != nil {
 				return decErr
 			}
@@ -302,16 +303,16 @@ func (r *kvPipelineRecorder) readWAL(t *testing.T, w *wal.WAL) []kvSpecRec {
 					continue
 				}
 				switch m.Op {
-				case kvstore.OpPut:
+				case kvengine.OpPut:
 					specRec = kvSpecRec{
 						Op:  "Put",
 						Ver: int(m.Meta.Version),
 						Val: kvDecodeVal(t, m.Value),
 						Exp: kvDecodeExp(t, m.Meta.ExpiresAtMS, r.baseMS),
 					}
-				case kvstore.OpDelete:
+				case kvengine.OpDelete:
 					specRec = kvSpecRec{Op: "Del"}
-				case kvstore.OpSetMeta:
+				case kvengine.OpSetMeta:
 					specRec = kvSpecRec{
 						Op:  "Meta",
 						Ver: int(m.Meta.Version),
@@ -761,7 +762,7 @@ func generateKVConformPrimaryRecords(
 	baseTime time.Time,
 	kind kvBackendKind,
 	seed uint64,
-	ops func(ctx context.Context, tbl *kvstore.Table),
+	ops func(ctx context.Context, tbl *kvengine.Table),
 ) []wal.Record {
 	t.Helper()
 	ctx := context.Background()
@@ -1213,7 +1214,7 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
 			otherKey := kvTestKey(t, kvstore.KindValue, "ns", "other")
 
-			runPrefix := func(ctx context.Context, tbl *kvstore.Table) {
+			runPrefix := func(ctx context.Context, tbl *kvengine.Table) {
 				// LSN 1: Put(K)
 				_, err := tbl.Set(ctx, kvstore.SetReq{
 					Key:   trackedKey,
@@ -1241,7 +1242,7 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			recsA := generateKVConformPrimaryRecords(t, baseTime, kind, 9700, func(ctx context.Context, tbl *kvstore.Table) {
+			recsA := generateKVConformPrimaryRecords(t, baseTime, kind, 9700, func(ctx context.Context, tbl *kvengine.Table) {
 				runPrefix(ctx, tbl)
 				// LSN 6 (diverged uncommitted tail): Put(K)
 				_, err := tbl.Set(ctx, kvstore.SetReq{
@@ -1253,7 +1254,7 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			})
 			require.Len(t, recsA, 6)
 
-			recsB := generateKVConformPrimaryRecords(t, baseTime, kind, 9702, func(ctx context.Context, tbl *kvstore.Table) {
+			recsB := generateKVConformPrimaryRecords(t, baseTime, kind, 9702, func(ctx context.Context, tbl *kvengine.Table) {
 				runPrefix(ctx, tbl)
 				// LSN 6 (replacement after truncation): Put(K)
 				_, err := tbl.Set(ctx, kvstore.SetReq{

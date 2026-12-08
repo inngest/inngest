@@ -17,9 +17,10 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -75,7 +76,7 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 			k1 := kvstore.Key{Kind: kvstore.KindValue}
 			k1.NSLen = uint8(copy(k1.NS[:], "ns"))
 			k1.NameLen = uint8(copy(k1.Name[:], fmt.Sprintf("s1-%03d", i)))
-			require.NoError(t, kv1.WithTable(func(tbl *kvstore.Table) error {
+			require.NoError(t, kv1.WithTable(func(tbl *kvengine.Table) error {
 				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: val})
 				return setErr
 			}))
@@ -83,7 +84,7 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 			k2 := kvstore.Key{Kind: kvstore.KindValue}
 			k2.NSLen = uint8(copy(k2.NS[:], "ns"))
 			k2.NameLen = uint8(copy(k2.Name[:], fmt.Sprintf("s2-%03d", i)))
-			require.NoError(t, kv2.WithTable(func(tbl *kvstore.Table) error {
+			require.NoError(t, kv2.WithTable(func(tbl *kvengine.Table) error {
 				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: val})
 				return setErr
 			}))
@@ -153,7 +154,7 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 		kAfter := kvstore.Key{Kind: kvstore.KindValue}
 		kAfter.NSLen = uint8(copy(kAfter.NS[:], "ns"))
 		kAfter.NameLen = uint8(copy(kAfter.Name[:], "after-reset"))
-		require.NoError(t, kv2.WithTable(func(tbl *kvstore.Table) error {
+		require.NoError(t, kv2.WithTable(func(tbl *kvengine.Table) error {
 			_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: kAfter, Value: []byte("recovered")})
 			return setErr
 		}))
@@ -435,7 +436,7 @@ func TestIdemSweepExpiredIsBoundedPerPass(t *testing.T) {
 // slowFlushOnlyEngine wraps kvstore.MemEngine without implementing
 // flushContextEngine so KVShard.flushEngineContext takes the async Flush() path.
 type slowFlushOnlyEngine struct {
-	*kvstore.MemEngine
+	*kvengine.MemEngine
 	blockCh      chan struct{}
 	flushStarted chan struct{}
 	startOnce    sync.Once
@@ -461,10 +462,10 @@ func (e *slowFlushOnlyEngine) Flush() (uint64, error) {
 
 type slowFlushBackend struct {
 	KVSnapshotEngine
-	eng kvstore.Engine
+	eng kvengine.Engine
 }
 
-func (b *slowFlushBackend) Open() (kvstore.Engine, error) {
+func (b *slowFlushBackend) Open() (kvengine.Engine, error) {
 	return b.eng, nil
 }
 
@@ -482,7 +483,7 @@ func TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout(t *testing.T) {
 	coord := wal.NewNodeWALCoordinator(w, clk)
 
 	slowEng := &slowFlushOnlyEngine{
-		MemEngine:    kvstore.NewMemEngine(),
+		MemEngine:    kvengine.NewMemEngine(),
 		blockCh:      make(chan struct{}),
 		flushStarted: make(chan struct{}),
 	}
@@ -506,7 +507,7 @@ func TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout(t *testing.T) {
 	k := kvstore.Key{Kind: kvstore.KindValue}
 	k.NSLen = uint8(copy(k.NS[:], "ns"))
 	k.NameLen = uint8(copy(k.Name[:], "k1"))
-	require.NoError(t, kv.WithTable(func(tbl *kvstore.Table) error {
+	require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
 		_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("v1")})
 		return setErr
 	}))
@@ -534,14 +535,14 @@ func TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout(t *testing.T) {
 // failingApplyFlushEngine wraps MemEngine and injects configurable Apply, Flush,
 // and PebbleHealthStats values for HealthStats observability testing.
 type failingApplyFlushEngine struct {
-	*kvstore.MemEngine
+	*kvengine.MemEngine
 	mu       sync.Mutex
 	applyErr error
 	flushErr error
 	pebble   kvpebble.PebbleHealthStats
 }
 
-func (e *failingApplyFlushEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+func (e *failingApplyFlushEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	e.mu.Lock()
 	err := e.applyErr
 	e.mu.Unlock()
@@ -600,7 +601,7 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 	coord := wal.NewNodeWALCoordinator(w, clk)
 
 	eng := &failingApplyFlushEngine{
-		MemEngine: kvstore.NewMemEngine(),
+		MemEngine: kvengine.NewMemEngine(),
 		applyErr:  errors.New("injected kv apply disk fault"),
 		flushErr:  errors.New("injected kv flush io error"),
 		pebble: kvpebble.PebbleHealthStats{
@@ -626,7 +627,7 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 	k := kvstore.Key{Kind: kvstore.KindValue}
 	k.NSLen = uint8(copy(k.NS[:], "ns"))
 	k.NameLen = uint8(copy(k.Name[:], "obs-key"))
-	require.NoError(t, kv.WithTable(func(tbl *kvstore.Table) error {
+	require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
 		_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("val")})
 		return setErr
 	}))
@@ -785,7 +786,7 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 		sk := kvstore.Key{Kind: kvstore.KindValue}
 		sk.NSLen = uint8(copy(sk.NS[:], "sw"))
 		sk.NameLen = uint8(copy(sk.Name[:], fmt.Sprintf("k-%04d", i)))
-		require.NoError(t, kvSweep.WithTable(func(tbl *kvstore.Table) error {
+		require.NoError(t, kvSweep.WithTable(func(tbl *kvengine.Table) error {
 			_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: sk, Value: []byte("x"), TTL: time.Minute})
 			return setErr
 		}))
@@ -892,14 +893,14 @@ func TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker(t *testing
 			k1 := kvstore.Key{Kind: kvstore.KindValue}
 			k1.NSLen = uint8(copy(k1.NS[:], "ns"))
 			k1.NameLen = uint8(copy(k1.Name[:], fmt.Sprintf("k1-%03d", i)))
-			require.NoError(t, kv1.WithTable(func(tbl *kvstore.Table) error {
+			require.NoError(t, kv1.WithTable(func(tbl *kvengine.Table) error {
 				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: val})
 				return setErr
 			}))
 			k2 := kvstore.Key{Kind: kvstore.KindValue}
 			k2.NSLen = uint8(copy(k2.NS[:], "ns"))
 			k2.NameLen = uint8(copy(k2.Name[:], fmt.Sprintf("k2-%03d", i)))
-			require.NoError(t, kv2.WithTable(func(tbl *kvstore.Table) error {
+			require.NoError(t, kv2.WithTable(func(tbl *kvengine.Table) error {
 				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: val})
 				return setErr
 			}))
@@ -1208,7 +1209,7 @@ func TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim(t 
 // fallback goroutine. It supports blocking the first Flush() at the pre-block
 // applied LSN and detecting any Close() racing with an active Flush().
 type fallbackFlushTestEngine struct {
-	*kvstore.MemEngine
+	*kvengine.MemEngine
 	blockFirst   chan struct{}
 	firstEntered chan struct{}
 	firstOnce    sync.Once
@@ -1269,7 +1270,7 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 				coord := wal.NewNodeWALCoordinator(w, clk)
 
 				eng := &fallbackFlushTestEngine{
-					MemEngine:    kvstore.NewMemEngine(),
+					MemEngine:    kvengine.NewMemEngine(),
 					blockFirst:   make(chan struct{}),
 					firstEntered: make(chan struct{}),
 				}
@@ -1285,7 +1286,7 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 				k := kvstore.Key{Kind: kvstore.KindValue}
 				k.NSLen = uint8(copy(k.NS[:], "ns"))
 				k.NameLen = uint8(copy(k.Name[:], "k1"))
-				require.NoError(t, kv.WithTable(func(tbl *kvstore.Table) error {
+				require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
 					_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("v1")})
 					return setErr
 				}))
@@ -1335,7 +1336,7 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 		coord := wal.NewNodeWALCoordinator(w, clk)
 
 		eng := &fallbackFlushTestEngine{
-			MemEngine:    kvstore.NewMemEngine(),
+			MemEngine:    kvengine.NewMemEngine(),
 			blockFirst:   make(chan struct{}),
 			firstEntered: make(chan struct{}),
 			lagFirstLSN:  true,
@@ -1354,7 +1355,7 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 			k := kvstore.Key{Kind: kvstore.KindValue}
 			k.NSLen = uint8(copy(k.NS[:], "ns"))
 			k.NameLen = uint8(copy(k.Name[:], name))
-			require.NoError(t, kv.WithTable(func(tbl *kvstore.Table) error {
+			require.NoError(t, kv.WithTable(func(tbl *kvengine.Table) error {
 				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte(val)})
 				return setErr
 			}))

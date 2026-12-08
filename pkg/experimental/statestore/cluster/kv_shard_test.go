@@ -18,10 +18,11 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -188,7 +189,7 @@ func kvPrimaryRecords(
 	t *testing.T,
 	clk *sim.SimClock,
 	kind kvBackendKind,
-	ops func(ctx context.Context, tbl *kvstore.Table),
+	ops func(ctx context.Context, tbl *kvengine.Table),
 ) []wal.Record {
 	t.Helper()
 	ctx := context.Background()
@@ -296,7 +297,7 @@ func TestKVShardRestartAndWALReplayPreservesUncommittedOverlay(t *testing.T) {
 		k2 := kvTestKey(t, kvstore.KindValue, "ns", "k2")
 		k3 := kvTestKey(t, kvstore.KindValue, "ns", "k3")
 
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
 			require.NoError(t, err)
 			_, err = tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("v2")})
@@ -391,7 +392,7 @@ func TestKVShardSuffixTruncationDropsOverlayWithoutTouchingEngine(t *testing.T) 
 		k2 := kvTestKey(t, kvstore.KindValue, "ns", "k2")
 		k3 := kvTestKey(t, kvstore.KindValue, "ns", "k3")
 
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("committed-1")})
 			require.NoError(t, err)
 			_, err = tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("committed-2")})
@@ -441,7 +442,7 @@ func TestKVShardSuffixTruncationDropsOverlayWithoutTouchingEngine(t *testing.T) 
 		require.ErrorIs(t, err, kvstore.ErrNotFound)
 
 		// Also verify TruncateWAL + RebuildFromWAL path on a second uncommitted tail.
-		newRecs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		newRecs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("committed-1")})
 			require.NoError(t, err)
 			_, err = tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("committed-2")})
@@ -468,9 +469,9 @@ func TestKVShardSuffixTruncationDropsOverlayWithoutTouchingEngine(t *testing.T) 
 	})
 }
 
-// flushHookEngine wraps a kvstore.Engine to run a hook during Flush.
+// flushHookEngine wraps a kvengine.Engine to run a hook during Flush.
 type flushHookEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	onFlush func()
 }
 
@@ -488,7 +489,7 @@ type flushHookBackend struct {
 	onFlush func()
 }
 
-func (b *flushHookBackend) Open() (kvstore.Engine, error) {
+func (b *flushHookBackend) Open() (kvengine.Engine, error) {
 	eng, err := b.KVSnapshotEngine.Open()
 	if err != nil {
 		return nil, err
@@ -514,7 +515,7 @@ func TestKVShardReclaimWALGuardsAndFlushConcurrency(t *testing.T) {
 		k2 := kvTestKey(t, kvstore.KindValue, "ns", "k2")
 		k3 := kvTestKey(t, kvstore.KindValue, "ns", "k3")
 
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
 			require.NoError(t, err)
 			_, err = tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("v2")})
@@ -756,7 +757,7 @@ func TestKVShardQuarantineMarkerAndEngineAheadOfWAL(t *testing.T) {
 				c.CommitTracking = true
 				c.StartFenced = true
 			})
-			recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+			recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 				_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("persisted")})
 				require.NoError(t, err)
 			})
@@ -1301,13 +1302,13 @@ func TestKVShardReplicaFullCatchupAndEngineTagMismatch(t *testing.T) {
 	})
 }
 
-// applyHookEngine wraps a kvstore.Engine to run a hook during Apply.
+// applyHookEngine wraps a kvengine.Engine to run a hook during Apply.
 type applyHookEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	onApply func()
 }
 
-func (e *applyHookEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+func (e *applyHookEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	if fn := e.onApply; fn != nil {
 		e.onApply = nil
 		fn()
@@ -1321,7 +1322,7 @@ type applyHookBackend struct {
 	onApply func()
 }
 
-func (b *applyHookBackend) Open() (kvstore.Engine, error) {
+func (b *applyHookBackend) Open() (kvengine.Engine, error) {
 	eng, err := b.KVSnapshotEngine.Open()
 	if err != nil {
 		return nil, err
@@ -1346,7 +1347,7 @@ func TestKVShardAdvanceCommitUnblocksReadsBeforePersist(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 		k1 := kvTestKey(t, kvstore.KindValue, "ns", "k1")
 
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("fast-read")})
 			require.NoError(t, err)
 		})
@@ -1745,12 +1746,12 @@ func TestKVShardInFlightApplyDrainedBeforeReplicatedReset(t *testing.T) {
 }
 
 type errInjectApplyEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	mu      *sync.Mutex
 	failErr *error
 }
 
-func (e *errInjectApplyEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+func (e *errInjectApplyEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	e.mu.Lock()
 	err := *e.failErr
 	e.mu.Unlock()
@@ -1766,7 +1767,7 @@ type errInjectApplyBackend struct {
 	failErr error
 }
 
-func (b *errInjectApplyBackend) Open() (kvstore.Engine, error) {
+func (b *errInjectApplyBackend) Open() (kvengine.Engine, error) {
 	eng, err := b.KVSnapshotEngine.Open()
 	if err != nil {
 		return nil, err
@@ -2315,8 +2316,8 @@ func TestKVShardFinishFailsAfterFenceTruncateAndLSNReuse(t *testing.T) {
 	curTbl := sh.Table()
 	log := &kvShardLog{shard: sh}
 	log.table.Store(curTbl)
-	staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
-		Op:    kvstore.OpPut,
+	staged, err := log.Stage(kvengine.AppendMutation(nil, kvengine.Mutation{
+		Op:    kvengine.OpPut,
 		Key:   k2,
 		Meta:  kvstore.Meta{Version: 2, ValueLen: 9},
 		Value: []byte("truncated"),
@@ -2628,7 +2629,7 @@ func TestKVShardWithTableConcurrentInstallAndClosePebble(t *testing.T) {
 				switch (id + i) % 4 {
 				case 0:
 					k := valKeys[(id+i)%len(valKeys)]
-					err := sh.WithTable(func(tbl *kvstore.Table) error {
+					err := sh.WithTable(func(tbl *kvengine.Table) error {
 						_, sErr := tbl.Set(ctx, kvstore.SetReq{
 							Key:   k,
 							Value: []byte(fmt.Sprintf("val-%d-%d", id, i)),
@@ -2638,7 +2639,7 @@ func TestKVShardWithTableConcurrentInstallAndClosePebble(t *testing.T) {
 					recordErr(err)
 				case 1:
 					k := valKeys[(id+i)%len(valKeys)]
-					err := sh.WithTable(func(tbl *kvstore.Table) error {
+					err := sh.WithTable(func(tbl *kvengine.Table) error {
 						_, got, gErr := tbl.Get(ctx, k, buf[:0])
 						buf = got[:0]
 						return gErr
@@ -2646,13 +2647,13 @@ func TestKVShardWithTableConcurrentInstallAndClosePebble(t *testing.T) {
 					recordErr(err)
 				case 2:
 					k := listKeys[(id+i)%len(listKeys)]
-					err := sh.WithTable(func(tbl *kvstore.Table) error {
+					err := sh.WithTable(func(tbl *kvengine.Table) error {
 						_, pErr := tbl.Peek(ctx, k, 4, kvstore.NoMaxSeq)
 						return pErr
 					})
 					recordErr(err)
 				default:
-					err := sh.WithTable(func(tbl *kvstore.Table) error {
+					err := sh.WithTable(func(tbl *kvengine.Table) error {
 						_, _, sErr := tbl.Sweep(ctx, nil, 4)
 						return sErr
 					})
@@ -2700,7 +2701,7 @@ func TestKVShardWithTableConcurrentInstallAndClosePebble(t *testing.T) {
 	wg.Wait()
 
 	// Post-close WithTable must return ErrEngineClosed.
-	err = sh.WithTable(func(_ *kvstore.Table) error { return nil })
+	err = sh.WithTable(func(_ *kvengine.Table) error { return nil })
 	require.ErrorIs(t, err, engine.ErrEngineClosed)
 
 	select {
@@ -2716,7 +2717,7 @@ type openCountingBackend struct {
 	wipeCalls atomic.Int64
 }
 
-func (b *openCountingBackend) Open() (kvstore.Engine, error) {
+func (b *openCountingBackend) Open() (kvengine.Engine, error) {
 	b.openCalls.Add(1)
 	return b.KVSnapshotEngine.Open()
 }
@@ -2933,13 +2934,13 @@ func TestKVShardFirstOpenCrashRetryOnEmptyShard(t *testing.T) {
 }
 
 type applySpyEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	mu        sync.Mutex
 	batchLSNs []uint64
 	batchSize []int
 }
 
-func (e *applySpyEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+func (e *applySpyEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	var sz int
 	for i := range muts {
 		sz += len(muts[i].Value)
@@ -2957,7 +2958,7 @@ type applySpyBackend struct {
 	spy *applySpyEngine
 }
 
-func (b *applySpyBackend) Open() (kvstore.Engine, error) {
+func (b *applySpyBackend) Open() (kvengine.Engine, error) {
 	eng, err := b.KVSnapshotEngine.Open()
 	if err != nil {
 		return nil, err
@@ -3052,7 +3053,7 @@ func TestKVShardFollowerOverlayBudgetBackpressure(t *testing.T) {
 		k3 := kvTestKey(t, kvstore.KindValue, "bp", "k3")
 		k4 := kvTestKey(t, kvstore.KindValue, "bp", "k4")
 
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			for _, k := range []kvstore.Key{k1, k2, k3, k4} {
 				_, err := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: bytes.Repeat([]byte("z"), 1500)})
 				require.NoError(t, err)
@@ -3110,7 +3111,7 @@ func TestKVShardFollowerOverlayExactCostBackpressureNoDivergence(t *testing.T) {
 		// Generate small 64B Set + multi-mutation list Push records where raw
 		// payload length is far smaller than actual overlay cost (recCost=512
 		// per mutation + power-of-two buffer per value).
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			for i := range 6 {
 				k := kvTestKey(t, kvstore.KindValue, "bp_exact", fmt.Sprintf("k-%d", i))
 				_, err := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: bytes.Repeat([]byte("a"), 64)})
@@ -3338,7 +3339,7 @@ func TestKVShardOverlappingPinnedSnapshotReads(t *testing.T) {
 }
 
 type stalledHealthEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	flushBlockCh chan struct{}
 	applyBlockCh chan struct{}
 	applyEntered chan struct{}
@@ -3363,7 +3364,7 @@ func (e *stalledHealthEngine) FlushContext(ctx context.Context) (uint64, error) 
 	return e.Engine.Flush()
 }
 
-func (e *stalledHealthEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+func (e *stalledHealthEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	if e.applyBlockCh != nil {
 		if e.applyEntered != nil {
 			select {
@@ -3391,7 +3392,7 @@ type stalledHealthBackend struct {
 	eng *stalledHealthEngine
 }
 
-func (b *stalledHealthBackend) Open() (kvstore.Engine, error) {
+func (b *stalledHealthBackend) Open() (kvengine.Engine, error) {
 	inner, err := b.KVSnapshotEngine.Open()
 	if err != nil {
 		return nil, err
@@ -3745,8 +3746,8 @@ func TestKVShardFinishRejectsTermMismatch(t *testing.T) {
 		curTbl := sh.Table()
 		log := &kvShardLog{shard: sh}
 		log.table.Store(curTbl)
-		staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
-			Op:    kvstore.OpPut,
+		staged, err := log.Stage(kvengine.AppendMutation(nil, kvengine.Mutation{
+			Op:    kvengine.OpPut,
 			Key:   k1,
 			Meta:  kvstore.Meta{Version: 1, ValueLen: 2},
 			Value: []byte("v1"),
@@ -3782,8 +3783,8 @@ func TestKVShardFinishRejectsTermMismatch(t *testing.T) {
 		curTbl := sh.Table()
 		log := &kvShardLog{shard: sh}
 		log.table.Store(curTbl)
-		staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
-			Op:    kvstore.OpPut,
+		staged, err := log.Stage(kvengine.AppendMutation(nil, kvengine.Mutation{
+			Op:    kvengine.OpPut,
 			Key:   k2,
 			Meta:  kvstore.Meta{Version: 1, ValueLen: 2},
 			Value: []byte("v2"),
@@ -3918,8 +3919,8 @@ func TestKVShardStageGenDetectsResetTruncateAndInstall(t *testing.T) {
 			curTbl := sh.Table()
 			log := &kvShardLog{shard: sh}
 			log.table.Store(curTbl)
-			staged, err := log.Stage(kvstore.AppendMutation(nil, kvstore.Mutation{
-				Op:    kvstore.OpPut,
+			staged, err := log.Stage(kvengine.AppendMutation(nil, kvengine.Mutation{
+				Op:    kvengine.OpPut,
 				Key:   kStale,
 				Meta:  kvstore.Meta{Version: 1, ValueLen: 5},
 				Value: []byte("stale"),
@@ -4049,7 +4050,7 @@ func TestKVShardOverlayFullCommitDeadlockBreaksAndDrains(t *testing.T) {
 		k3 := kvTestKey(t, kvstore.KindValue, "ov_deadlock", "k3")
 		k4 := kvTestKey(t, kvstore.KindValue, "ov_deadlock", "k4")
 
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			for _, k := range []kvstore.Key{k1, k2, k3, k4} {
 				_, err := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: bytes.Repeat([]byte("d"), 1500)})
 				require.NoError(t, err)
@@ -4116,7 +4117,7 @@ func TestKVShardOverlayFullCommitDeadlockBreaksAndDrains(t *testing.T) {
 // can deterministically pause right before applyPersistedWithGen acquires
 // applyStateMu to publish appliedLSN and release applyInFlight.
 type appliedLSNHookEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	backend *appliedLSNHookBackend
 }
 
@@ -4137,7 +4138,7 @@ type appliedLSNHookBackend struct {
 	onAppliedLSN func()
 }
 
-func (b *appliedLSNHookBackend) Open() (kvstore.Engine, error) {
+func (b *appliedLSNHookBackend) Open() (kvengine.Engine, error) {
 	eng, err := b.KVSnapshotEngine.Open()
 	if err != nil {
 		return nil, err
@@ -4339,7 +4340,7 @@ type transientOpenErrBackend struct {
 	wipeCalls     atomic.Int64
 }
 
-func (b *transientOpenErrBackend) Open() (kvstore.Engine, error) {
+func (b *transientOpenErrBackend) Open() (kvengine.Engine, error) {
 	b.openCalls.Add(1)
 	if b.failRemaining.Add(-1) >= 0 {
 		return nil, b.openErr
@@ -4526,7 +4527,7 @@ func TestKVShardApplyReplicatedWithTruncateRespectsOverlayBudgetBeforeWAL(t *tes
 		for i := range keys {
 			keys[i] = kvTestKey(t, kvstore.KindValue, "trunc_bp", fmt.Sprintf("k%d", i+1))
 		}
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			for i, k := range keys {
 				val := bytes.Repeat([]byte{byte('a' + i)}, 1500)
 				_, err := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: val})
@@ -4535,8 +4536,8 @@ func TestKVShardApplyReplicatedWithTruncateRespectsOverlayBudgetBeforeWAL(t *tes
 		})
 		require.Len(t, recs, 7)
 
-		probeEng := kvstore.NewMemEngine()
-		probeTbl, err := kvstore.NewTable(kvstore.TableOptions{Engine: probeEng, Log: &kvShardLog{}, Clock: clk})
+		probeEng := kvengine.NewMemEngine()
+		probeTbl, err := kvengine.NewTable(kvengine.TableOptions{Engine: probeEng, Log: &kvShardLog{}, Clock: clk})
 		require.NoError(t, err)
 		oneCost, err := probeTbl.ReplicatedBatchOverlayCost([][]byte{recs[0].Payload})
 		require.NoError(t, err)
@@ -4630,7 +4631,7 @@ func TestKVShardApplyReplicatedWithTruncateRespectsOverlayBudgetBeforeWAL(t *tes
 		badRec := recs[1]
 		badRec.Payload = []byte{0xff, 0x01, 0x02}
 		err = standalone.ApplyReplicatedWithCommit([]wal.Record{badRec}, badRec.LSN)
-		require.ErrorIs(t, err, kvstore.ErrBadPayload)
+		require.ErrorIs(t, err, kvengine.ErrBadPayload)
 		require.Equal(t, beforeBad, standalone.DurableLSN(), "corrupt payload must not be appended to WAL")
 	})
 }
@@ -4785,7 +4786,7 @@ func TestKVShardFlushForSnapshotRefusesUncommittedLSN(t *testing.T) {
 		k1 := kvTestKey(t, kvstore.KindValue, "flush_guard", "k1")
 		k2 := kvTestKey(t, kvstore.KindValue, "flush_guard", "k2")
 
-		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvstore.Table) {
+		recs := kvPrimaryRecords(t, clk, kind, func(ctx context.Context, tbl *kvengine.Table) {
 			_, err := tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
 			require.NoError(t, err)
 			_, err = tbl.Set(ctx, kvstore.SetReq{Key: k2, Value: []byte("v2")})

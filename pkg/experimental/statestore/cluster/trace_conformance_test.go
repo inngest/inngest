@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -1645,7 +1645,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 		isolateNode(gc, rec, p0)
 		stageErrCh := make(chan error, 1)
 		go func() {
-			_, err := eng0.AppendItem(ctx, statestore.AppendItemReq{
+			_, err := eng0.AppendItem(ctx, record.AppendItemReq{
 				ID:     runID.RunID,
 				ItemID: "aba-s1",
 				Data:   []byte(`"term1-aba-secret"`),
@@ -1672,7 +1672,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 					TableVersion: tbl1.Version,
 				},
 				ID:   runID.RunID,
-				Mask: statestore.SectionItems,
+				Mask: record.SectionItems,
 			}))
 			readCh <- readRes{body: b, err: err}
 		}()
@@ -1742,7 +1742,7 @@ func TestEverystateTraceConformance(t *testing.T) {
 		require.ErrorAs(t, wireErr, &npe)
 		require.Equal(t, uint64(3), npe.Term)
 		require.Contains(t, npe.Reason, "read term changed from 1 to 3")
-		require.Equal(t, statestore.RecordSections{}, sec)
+		require.Equal(t, record.RecordSections{}, sec)
 
 		// 7. Verify the entire Term 1 -> Term 2 -> Term 3 trace conforms to
 		// spec/StateStoreProtocol.tla via everystate conform.

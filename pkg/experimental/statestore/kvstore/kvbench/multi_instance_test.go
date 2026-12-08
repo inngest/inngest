@@ -16,7 +16,8 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 )
 
 type instanceSnapshot struct {
@@ -205,14 +206,14 @@ func runMultiInstanceScenario(t *testing.T, shards, memTableMiB, cacheMiB int, w
 	}
 
 	// State 2: Light active writes (100 x 2 KiB per shard, unflushed).
-	muts := make([]kvstore.Mutation, 10)
+	muts := make([]kvengine.Mutation, 10)
 	for s, e := range engines {
 		lsn := e.AppliedLSN()
 		for b := 0; b < keysPerShard; b += len(muts) {
 			for j := range muts {
 				idx := b + j
-				muts[j] = kvstore.Mutation{
-					Op:  kvstore.OpPut,
+				muts[j] = kvengine.Mutation{
+					Op:  kvengine.OpPut,
 					Key: shardKeys[s][idx],
 					Meta: kvstore.Meta{
 						Version:  1,
@@ -301,8 +302,8 @@ func runMultiInstanceScenario(t *testing.T, shards, memTableMiB, cacheMiB int, w
 					t.Fatalf("warm NewKey: %v", err)
 				}
 				lsn++
-				if err := e.Apply([]kvstore.Mutation{{
-					Op:  kvstore.OpPut,
+				if err := e.Apply([]kvengine.Mutation{{
+					Op:  kvengine.OpPut,
 					Key: k,
 					Meta: kvstore.Meta{
 						Version:  1,

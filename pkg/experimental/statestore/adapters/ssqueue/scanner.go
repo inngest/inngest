@@ -516,7 +516,7 @@ func (s *Shard) processClaimedBatch(
 		// In cluster mode ClaimWork is always provisional (D5), so every item is
 		// confirmed even when CapacityManager is nil.  in embedded mode with
 		// CapacityManager == nil, non-provisional FinalizeOnEmpty Start items must
-		// still run ConfirmLease so stqueue.Table opts the run into runTracker.
+		// still run ConfirmLease so queueengine.Table opts the run into runTracker.
 		// use the server-committed lease expiry rather than recomputing from the
 		// local clock (D11).
 		needsConfirm := ci.Provisional || isCluster ||

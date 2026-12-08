@@ -10,8 +10,9 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -490,9 +491,9 @@ func TestWave2CatchupConcurrencySemaphore(t *testing.T) {
 				break
 			}
 		}
-		_, err := client.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, err := client.CreateRecord(ctx, record.CreateRecordReq{
 			ID:   runID,
-			Meta: statestore.RecordMeta{ID: runID, Body: []byte(fmt.Sprintf(`{"shard":%d}`, sid))},
+			Meta: record.RecordMeta{ID: runID, Body: []byte(fmt.Sprintf(`{"shard":%d}`, sid))},
 		})
 		require.NoError(t, err)
 		require.NoError(t, n1.Engine(sid).FlushRun(runID))
@@ -662,7 +663,7 @@ type slowResetKVSnapshotEngine struct {
 	enterOnce    sync.Once
 }
 
-func (s *slowResetKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvstore.Engine, error) {
+func (s *slowResetKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
 	s.inReset.Store(true)
 	defer s.inReset.Store(false)
 	s.enterOnce.Do(func() {

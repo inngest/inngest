@@ -6,6 +6,7 @@ import (
 	"time"
 
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -90,10 +91,10 @@ func TestQueueFinalizeReconcileRepairsMissingJobOnEveryReplica(t *testing.T) {
 		require.NotNil(t, qs)
 		qt := qs.Table()
 		require.NoError(t, qt.CheckRunTrackerAgainstTable(context.Background()), "node %s", nid)
-		require.Equal(t, uint64(1), qt.RunTrackerStats().Repairs[stqueue.ReconcileKindDropMissing], "node %s drop_missing repairs", nid)
+		require.Equal(t, uint64(1), qt.RunTrackerStats().Repairs[queueengine.ReconcileKindDropMissing], "node %s drop_missing repairs", nid)
 		require.NoError(t, qs.UnhealthyError(), "node %s", nid)
 	}
 	primary := fc.primaryQueueShard(fc.sid0)
 	require.NotNil(t, primary)
-	require.Equal(t, uint64(1), primary.Table().RunTrackerStats().Found[stqueue.ReconcileKindDropMissing])
+	require.Equal(t, uint64(1), primary.Table().RunTrackerStats().Found[queueengine.ReconcileKindDropMissing])
 }

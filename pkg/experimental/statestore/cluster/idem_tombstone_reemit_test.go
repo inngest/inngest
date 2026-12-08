@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 )
@@ -51,9 +51,9 @@ func TestIdemShardRecoveryResendsRecentTombstones(t *testing.T) {
 	n.transport = tr
 	c := emb.Client()
 
-	keyStatus := func(key string) statestore.TTLKeyStatus {
+	keyStatus := func(key string) record.TTLKeyStatus {
 		t.Helper()
-		res, err := c.LookupKey(ctx, statestore.GlobalKeyRef{
+		res, err := c.LookupKey(ctx, record.GlobalKeyRef{
 			Namespace: "acct",
 			Key:       key,
 		}, nil)
@@ -67,15 +67,15 @@ func TestIdemShardRecoveryResendsRecentTombstones(t *testing.T) {
 	deleteWhileIdemDown := func(key string) ulid.ULID {
 		t.Helper()
 		id := rng.NewULID(uint64(clk.NowMS()))
-		req := statestore.CreateRecordReq{
+		req := record.CreateRecordReq{
 			ID: id,
-			Meta: statestore.RecordMeta{
+			Meta: record.RecordMeta{
 				ID:   id,
 				Body: []byte(`{}`),
 			},
 			Events: [][]byte{[]byte(`{}`)},
-			Keys: statestore.RecordKeys{
-				GlobalKey: &statestore.GlobalKeyRef{
+			Keys: record.RecordKeys{
+				GlobalKey: &record.GlobalKeyRef{
 					Namespace: "acct",
 					Key:       key,
 				},
@@ -85,7 +85,7 @@ func TestIdemShardRecoveryResendsRecentTombstones(t *testing.T) {
 			t.Fatalf("CreateRecord(%s): %v", key, err)
 		}
 		tr.down.Store(true)
-		if err := c.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}); err != nil {
+		if err := c.DeleteRecord(ctx, record.DeleteRecordReq{ID: id}); err != nil {
 			t.Fatalf("DeleteRecord(%s): %v", key, err)
 		}
 		// the retry backoff sleeps on the sim clock.
@@ -96,7 +96,7 @@ func TestIdemShardRecoveryResendsRecentTombstones(t *testing.T) {
 		if p := n.tombstonePending.Load(); p != 0 {
 			t.Fatalf("outbox still has %d tombstones pending for %s", p, key)
 		}
-		if st := keyStatus(key); st != statestore.TTLKeyExists {
+		if st := keyStatus(key); st != record.TTLKeyExists {
 			t.Fatalf("key %s after failed delivery = %v, want it still live", key, st)
 		}
 		return id
@@ -126,13 +126,13 @@ func TestIdemShardRecoveryResendsRecentTombstones(t *testing.T) {
 	n.noteRecoveredIdemShards(prev, cur)
 
 	deadline := time.Now().Add(5 * time.Second)
-	for keyStatus("k-recent") != statestore.TTLKeyTombstone {
+	for keyStatus("k-recent") != record.TTLKeyTombstone {
 		if time.Now().After(deadline) {
 			t.Fatal("the Idem tombstone of the recent delete was not resent after the Idem shard recovered")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if st := keyStatus("k-old"); st != statestore.TTLKeyExists {
+	if st := keyStatus("k-old"); st != record.TTLKeyExists {
 		t.Fatalf("key of a delete older than the resend window = %v, want it still live", st)
 	}
 }

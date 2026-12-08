@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -15,7 +15,7 @@ import (
 // error that the client decodes.  the node does not touch a shard for it.
 func TestFinalizationClaimRenewSubOpIsReserved(t *testing.T) {
 	routeID := ulid.MustNew(1_766_000_000_000, nil)
-	key := statestore.Key128{1, 2, 3, 4}
+	key := record.Key128{1, 2, 3, 4}
 	full, err := EncodeFinalizationClaimReq(FinalizationClaimReq{
 		Header:   ClientHeader{ShardID: 3},
 		SubOp:    FinalizationClaimRenew,

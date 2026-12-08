@@ -14,12 +14,13 @@ import (
 	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/execution/state/kv"
-	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/kvstatestore"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvtest"
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/kvstatestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -1103,16 +1104,16 @@ type testImmediateKVLog struct {
 	next uint64
 }
 
-func (l *testImmediateKVLog) Stage([]byte) (kvstore.Staged, error) {
+func (l *testImmediateKVLog) Stage([]byte) (kvengine.Staged, error) {
 	l.mu.Lock()
 	l.next++
 	lsn := l.next
 	l.mu.Unlock()
-	return kvstore.Staged{LSN: lsn}, nil
+	return kvengine.Staged{LSN: lsn}, nil
 }
 
-func (l *testImmediateKVLog) Finish(context.Context, kvstore.Staged) error { return nil }
-func (l *testImmediateKVLog) WaitCommitted(context.Context, uint64) error  { return nil }
+func (l *testImmediateKVLog) Finish(context.Context, kvengine.Staged) error { return nil }
+func (l *testImmediateKVLog) WaitCommitted(context.Context, uint64) error   { return nil }
 
 func TestStorePeekRetriesOnClearAndRecreateAcrossPages(t *testing.T) {
 	ctx := context.Background()
@@ -1159,9 +1160,9 @@ func TestStorePeekRetriesOnClearAndRecreateAcrossPages(t *testing.T) {
 	})
 
 	t.Run("real kvstore.Table Clear and Push between pages never returns mixed old1 and new1", func(t *testing.T) {
-		eng := kvstore.NewMemEngine()
+		eng := kvengine.NewMemEngine()
 		log := &testImmediateKVLog{}
-		tbl, err := kvstore.NewTable(kvstore.TableOptions{
+		tbl, err := kvengine.NewTable(kvengine.TableOptions{
 			Engine: eng,
 			Log:    log,
 			Clock:  sys.NewRealClock(),
@@ -1249,9 +1250,9 @@ func TestStorePeekRetriesOnClearAndRecreateAcrossPages(t *testing.T) {
 	})
 
 	t.Run("concurrent Clear vs paginated Peek linearizability probe never returns partial prefix", func(t *testing.T) {
-		eng := kvstore.NewMemEngine()
+		eng := kvengine.NewMemEngine()
 		log := &testImmediateKVLog{}
-		tbl, err := kvstore.NewTable(kvstore.TableOptions{
+		tbl, err := kvengine.NewTable(kvengine.TableOptions{
 			Engine: eng,
 			Log:    log,
 			Clock:  sys.NewRealClock(),

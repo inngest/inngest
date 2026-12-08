@@ -16,10 +16,11 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -864,7 +865,7 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		}
 		if !initialized[ms.shardID] {
 			seed := kvSweepSeed(ms.shardID, n.cfg.BootID, clk.Now().UnixNano())
-			cursors[ms.shardID] = kvstore.SweepStartCursor(seed)
+			cursors[ms.shardID] = kvengine.SweepStartCursor(seed)
 			initialized[ms.shardID] = true
 		}
 		shardStartMono := clk.MonoNow()
@@ -884,7 +885,7 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				next    []byte
 				deleted int
 			)
-			err := ms.kv.WithTable(func(tbl *kvstore.Table) error {
+			err := ms.kv.WithTable(func(tbl *kvengine.Table) error {
 				var sweepErr error
 				next, deleted, sweepErr = tbl.Sweep(ctx, cursors[ms.shardID], batchLimit)
 				return sweepErr
@@ -1045,7 +1046,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			valLen   int64
 			tooLarge bool
 		)
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			getErr := kvTbl.GetViewWithMaxBytes(ctx, req.Key, maxValBytes, func(meta kvstore.Meta, val []byte) error {
 				valLen = int64(len(val))
 				if maxResp > 0 && kvGetRespEncodedLen(len(val)) > maxResp {
@@ -1094,7 +1095,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var meta kvstore.Meta
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			var setErr error
 			meta, setErr = kvTbl.Set(ctx, kvstore.SetReq{
 				Key:         req.Key,
@@ -1128,7 +1129,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVDeleteResp(KVDeleteResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			return kvTbl.Delete(ctx, kvstore.DeleteReq{
 				Key:                 req.Key,
 				Expected:            req.Expected,
@@ -1157,7 +1158,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVExtendResp(KVExtendResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			return kvTbl.Extend(ctx, req.Key, req.ExpiresAtMS)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1183,7 +1184,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var pushed bool
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			var pushErr error
 			pushed, pushErr = kvTbl.Push(ctx, kvstore.PushReq{
 				Key:         req.Key,
@@ -1230,7 +1231,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			meta      kvstore.Meta
 			truncated bool
 		)
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			var peekErr error
 			items, meta, truncated, peekErr = kvTbl.PeekRangeBoundedWithMeta(
 				ctx,
@@ -1281,7 +1282,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			return kvTbl.Remove(ctx, kvstore.RemoveReq{
 				Key:         req.Key,
 				IDs:         req.IDs,
@@ -1311,7 +1312,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			b, encErr := EncodeKVListClearResp(KVListClearResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			return kvTbl.Clear(ctx, req.Key)
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1336,7 +1337,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var stat kvstore.ListStat
-		err = ms.kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
 			var statErr error
 			stat, statErr = kvTbl.Stat(ctx, req.Key)
 			return statErr

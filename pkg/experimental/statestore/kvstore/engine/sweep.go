@@ -1,0 +1,160 @@
+package engine
+
+import (
+	"context"
+	"encoding/binary"
+	"sync"
+	"sync/atomic"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+)
+
+const maxSweepFinishWorkers = 32
+
+// SweepStartCursor builds a ScanMeta cursor positioned at a deterministic
+// point across the routing slot and tenant keyspace derived from seed.  A
+// primary can seed its first sweep cursor randomly and reset to nil once
+// Sweep returns a nil cursor so wrap-around covers every key without starving
+// high-numbered slots across restarts or primary changes.
+func SweepStartCursor(seed uint64) []byte {
+	// Match the physical meta key layout (slot, kind, 32-byte tenant, 1-byte
+	// namespace + NUL, 1-byte name + NUL, meta suffix) so both pebble and
+	// in-memory engines accept the cursor and start at the same slot/tenant.
+	buf := make([]byte, 2+1+32+1+1+1+1+1)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(seed%kvstore.SlotCount))
+	buf[2] = byte(kvstore.KindValue)
+	binary.BigEndian.PutUint64(buf[3:11], seed)
+	buf[35] = '-'
+	buf[36] = 0
+	buf[37] = '-'
+	buf[38] = 0
+	buf[39] = 0
+	return buf
+}
+
+// sweepStaged is one delete record of a Sweep that waits for its commit.
+type sweepStaged struct {
+	r *rec
+	s Staged
+}
+
+// Sweep reads up to limit meta records from the engine, starting at cursor,
+// and deletes each entry whose expiry has passed.  it returns the cursor
+// for the next call and the number of entries it deleted.  a nil cursor
+// starts at the first key, and a nil result means the scan reached the last
+// key.  on an error it returns the cursor it was given, so the next call
+// reads the same records again.
+//
+// only the primary calls it, from one goroutine.  followers get the delete
+// records from the WAL and never use their own clocks to expire a key.
+func (t *Table) Sweep(ctx context.Context, cursor []byte, limit int) (next []byte, deleted int, err error) {
+	t.smu.Lock()
+	defer t.smu.Unlock()
+
+	now := t.clock.NowMS()
+	t.sweepKeys = t.sweepKeys[:0]
+	next, err = t.eng.ScanMeta(cursor, limit, func(k kvstore.Key, m kvstore.Meta) bool {
+		if expired(m.ExpiresAtMS, now) {
+			t.sweepKeys = append(t.sweepKeys, k)
+		}
+		return true
+	})
+	if err != nil {
+		return cursor, 0, err
+	}
+
+	// every delete is staged before the first commit wait, so the waits
+	// share WAL syncs.
+	t.sweepStaged = t.sweepStaged[:0]
+	for i := range t.sweepKeys {
+		k := &t.sweepKeys[i]
+		st := t.stripeOf(k)
+		st.mu.Lock()
+		// the engine can be behind the overlay.  a write after the scan
+		// can have set a later expiry, and its record is the newest state.
+		_, cur, ok, serr := t.newestLocked(st, k)
+		if serr == nil && ok && expired(cur.ExpiresAtMS, now) {
+			var r *rec
+			var s Staged
+			if k.Kind == kvstore.KindList {
+				muts := [2]Mutation{
+					{Op: OpDeleteListItems, Key: *k},
+					{Op: OpDelete, Key: *k},
+				}
+				r, s, serr = t.stageBatchLocked(st, muts[:])
+			} else if r, serr = t.newRec(OpDelete, k, &kvstore.Meta{}, 0); serr == nil {
+				s, serr = t.stageLocked(st, r)
+			}
+			if serr == nil {
+				t.sweepStaged = append(t.sweepStaged, sweepStaged{
+					r: r,
+					s: s,
+				})
+			}
+		}
+		st.mu.Unlock()
+		if serr != nil {
+			err = serr
+			break
+		}
+	}
+
+	switch len(t.sweepStaged) {
+	case 0:
+	case 1:
+		ferr := t.log.Finish(ctx, t.sweepStaged[0].s)
+		t.release(t.sweepStaged[0].r)
+		if ferr == nil {
+			deleted++
+		} else if err == nil {
+			err = ferr
+		}
+	default:
+		// Finish staged deletes concurrently up to maxSweepFinishWorkers so
+		// replication/sync waits pipeline instead of serializing per key.
+		workers := min(len(t.sweepStaged), maxSweepFinishWorkers)
+		finishCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		staged := t.sweepStaged
+		var (
+			nextIdx  atomic.Int64
+			delCount atomic.Int64
+			errOnce  sync.Once
+			firstErr error
+			wg       sync.WaitGroup
+		)
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(staged) {
+						return
+					}
+					ferr := t.log.Finish(finishCtx, staged[i].s)
+					t.release(staged[i].r)
+					if ferr == nil {
+						delCount.Add(1)
+					} else {
+						errOnce.Do(func() {
+							firstErr = ferr
+							cancel()
+						})
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		deleted += int(delCount.Load())
+		if err == nil && firstErr != nil {
+			err = firstErr
+		}
+	}
+	clear(t.sweepStaged)
+	if err != nil {
+		return cursor, deleted, err
+	}
+	return next, deleted, nil
+}

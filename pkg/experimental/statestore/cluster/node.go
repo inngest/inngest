@@ -23,10 +23,12 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -237,7 +239,7 @@ type NodeConfig struct {
 	QueuePebbleFS               vfs.FS
 	QueueOverlayBytes           int64
 	QueueOverlayPressureBytes   int64
-	QueueTableOpts              func(shardID uint32) stqueue.TableOptions
+	QueueTableOpts              func(shardID uint32) queueengine.TableOptions
 	QueueLeaderInterval         time.Duration
 	QueueMaintInterval          time.Duration
 	ClaimWorkLimit              int
@@ -3737,23 +3739,23 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		out.wireErr = createErr
 		var (
 			hasSections bool
-			respMask    statestore.SectionMask
+			respMask    record.SectionMask
 		)
 		switch {
 		case createErr == nil:
 			hasSections = true
-			respMask = statestore.SectionMeta | statestore.SectionEvents | statestore.SectionItems | statestore.SectionOrder
+			respMask = record.SectionMeta | record.SectionEvents | record.SectionItems | record.SectionOrder
 		case errors.Is(createErr, statestore.ErrAlreadyExists):
 			// Return only Meta + Order on duplicate collisions so small
 			// control-lane retries against large records (>256 KiB of events or
 			// items) never overflow MaxSmallFrameBytes.
 			hasSections = true
-			respMask = statestore.SectionMeta | statestore.SectionOrder
-			sec = statestore.RecordSections{Meta: sec.Meta, Order: sec.Order}
+			respMask = record.SectionMeta | record.SectionOrder
+			sec = record.RecordSections{Meta: sec.Meta, Order: sec.Order}
 		case errors.Is(createErr, statestore.ErrTombstoned):
 			hasSections = true
 			respMask = 0
-			sec = statestore.RecordSections{TombstoneID: sec.TombstoneID}
+			sec = record.RecordSections{TombstoneID: sec.TombstoneID}
 		}
 		b, encErr := EncodeCreateRunResp(CreateRunResp{
 			Err:         EncodeWireError(createErr),
@@ -3809,13 +3811,13 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 			out.wireErr = err
 			return msgID, EncodeByteMapResp(nil, err), out, nil
 		}
-		sec, err := ms.eng.LoadSections(ctx, req.ID, statestore.SectionItems)
+		sec, err := ms.eng.LoadSections(ctx, req.ID, record.SectionItems)
 		if errors.Is(err, statestore.ErrNotFound) {
 			sec.Items = map[string][]byte{}
 			err = nil
 		}
 		if err = recheckRead(ms, termBefore, err); err != nil {
-			sec = statestore.RecordSections{}
+			sec = record.RecordSections{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
@@ -3857,7 +3859,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 	case MsgLoadExecutionState:
 		req, err := DecodeLoadSectionsReq(payload)
 		if err != nil {
-			return msgID, EncodeLoadSectionsResp(0, statestore.RecordSections{}, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
+			return msgID, EncodeLoadSectionsResp(0, record.RecordSections{}, err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
 		}
 		out := clientRPCOutcome{
 			shardKind: ShardKindRun,
@@ -3869,11 +3871,11 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			return msgID, EncodeLoadSectionsResp(req.Mask, statestore.RecordSections{}, err), out, nil
+			return msgID, EncodeLoadSectionsResp(req.Mask, record.RecordSections{}, err), out, nil
 		}
 		sec, err := ms.eng.LoadSections(ctx, req.ID, req.Mask)
 		if err = recheckRead(ms, termBefore, err); err != nil {
-			sec = statestore.RecordSections{}
+			sec = record.RecordSections{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
@@ -4727,7 +4729,7 @@ func (n *Node) reemitIdemTombstonesForShard(idemShardID uint32) {
 
 	for _, eng := range engines {
 		for _, info := range eng.ScanRecentDeletedTombstones(since) {
-			keys := make([]statestore.GlobalKeyRef, 0, 1+len(info.PrevGlobalKeys))
+			keys := make([]record.GlobalKeyRef, 0, 1+len(info.PrevGlobalKeys))
 			if info.GlobalKey.Key != "" {
 				keys = append(keys, info.GlobalKey)
 			}

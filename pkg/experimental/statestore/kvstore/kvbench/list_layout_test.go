@@ -14,7 +14,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -738,7 +738,7 @@ func runScopeIdxPerItem(t *testing.T, items, overwrites, itemBytes int) listBenc
 	}
 }
 
-// TestPerItemListSmoke verifies kvstore.Table Push and Remove achieve
+// TestPerItemListSmoke verifies kvengine.Table Push and Remove achieve
 // per-item WAL write amplification (<= 1.25x logical bytes, matching the
 // 1.0x-1.1x per-item model) on both loop_inbox and loop_scope_idx workloads.
 func TestPerItemListSmoke(t *testing.T) {
@@ -774,7 +774,7 @@ func fmtDurPair(s LatencySummary) string {
 	return fmt.Sprintf("%s / %s", s.P50.Round(time.Microsecond), s.P99.Round(time.Microsecond))
 }
 
-// TestMeasureListLayout compares whole-value lists (kvstore.Table + listcodec
+// TestMeasureListLayout compares whole-value lists (kvengine.Table + listcodec
 // on kvpebble.Engine) vs per-item Pebble sub-keys across loop_inbox (4 MiB)
 // and loop_scope_idx (1,000 items x 1 KiB and 4 KiB).
 //

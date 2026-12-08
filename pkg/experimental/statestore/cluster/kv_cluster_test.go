@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -1997,9 +1997,9 @@ func TestRunAndIdemDeltaCatchupWithTrailingCommit(t *testing.T) {
 		createRun := func(idx int) {
 			id := testRunULID(nowMS, byte(idx+1))
 			body := fmt.Appendf(nil, "run-meta-%d", idx)
-			_, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+			_, err := c.CreateRecord(ctx, record.CreateRecordReq{
 				ID:     id,
-				Meta:   statestore.RecordMeta{ID: id, Body: body},
+				Meta:   record.RecordMeta{ID: id, Body: body},
 				Events: [][]byte{fmt.Appendf(nil, `{"idx":%d}`, idx)},
 			})
 			require.NoError(t, err)
@@ -2045,7 +2045,7 @@ func TestRunAndIdemDeltaCatchupWithTrailingCommit(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, exists, "run %s missing after delta catchup", rec.id)
 
-			sec, err := c.LoadSections(ctx, rec.id, statestore.SectionMeta|statestore.SectionEvents)
+			sec, err := c.LoadSections(ctx, rec.id, record.SectionMeta|record.SectionEvents)
 			require.NoError(t, err)
 			require.Equal(t, rec.body, sec.Meta.Body)
 			require.Len(t, sec.Events, 1)
@@ -2146,12 +2146,12 @@ func TestRunAndIdemDeltaCatchupWithTrailingCommit(t *testing.T) {
 
 		require.NoError(t, tc.nodes[primaryID].executeTransferPrimary(ctx, idemSID, followerID))
 		for _, rec := range records {
-			lk, err := c.LookupKey(ctx, statestore.GlobalKeyRef{
+			lk, err := c.LookupKey(ctx, record.GlobalKeyRef{
 				Namespace: "acct-delta",
 				Key:       rec.idemKey,
 			}, nil)
 			require.NoError(t, err)
-			require.Equal(t, statestore.TTLKeyExists, lk.Status, "idem key %s missing after delta catchup", rec.idemKey)
+			require.Equal(t, record.TTLKeyExists, lk.Status, "idem key %s missing after delta catchup", rec.idemKey)
 			require.Equal(t, rec.id, lk.Value)
 		}
 	})
@@ -2310,9 +2310,9 @@ func TestKVClusterForgetShardReclaimsWALAfterRestart(t *testing.T) {
 		rsr, _ := tc.coord.Table().Shard(rsid)
 		if slices.Contains(rsr.Replicas, targetNode) {
 			id := testRunULID(uint64(time.Now().UnixMilli()), 99)
-			_, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+			_, err := c.CreateRecord(ctx, record.CreateRecordReq{
 				ID:     id,
-				Meta:   statestore.RecordMeta{ID: id, Body: []byte("advance-run-ckpt")},
+				Meta:   record.RecordMeta{ID: id, Body: []byte("advance-run-ckpt")},
 				Events: [][]byte{[]byte(`{"ok":true}`)},
 			})
 			require.NoError(t, err)
@@ -2359,12 +2359,12 @@ func TestNodeWithoutKVShardsSkipsKVCommitPersist(t *testing.T) {
 	nowMS := uint64(time.Now().UnixMilli())
 	for i := range 3 {
 		id := testRunULID(nowMS, byte(i+1))
-		_, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, err := c.CreateRecord(ctx, record.CreateRecordReq{
 			ID:     id,
-			Meta:   statestore.RecordMeta{ID: id, Body: fmt.Appendf(nil, "no-kv-%d", i)},
+			Meta:   record.RecordMeta{ID: id, Body: fmt.Appendf(nil, "no-kv-%d", i)},
 			Events: [][]byte{[]byte(`{"e":1}`)},
-			Keys: statestore.RecordKeys{
-				GlobalKey: &statestore.GlobalKeyRef{
+			Keys: record.RecordKeys{
+				GlobalKey: &record.GlobalKeyRef{
 					Namespace: "acct-nokv",
 					Key:       fmt.Sprintf("nokv-key-%d", i),
 				},

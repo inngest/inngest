@@ -50,7 +50,7 @@ type (
 	QueueColdGate [17]struct{}
 	// QueueCommit serializes overlay commit and truncation drains.
 	QueueCommit [18]struct{}
-	// QueueStripe is one of the 256 per-pointer stripe locks in queue.Table.
+	// QueueStripe is one of the 256 per-pointer stripe locks in queueengine.Table.
 	// A goroutine never holds two QueueStripe locks simultaneously.
 	QueueStripe [19]struct{}
 	// QueueInProg protects active lease maps and the 100ms in-progress wheel.
@@ -59,7 +59,7 @@ type (
 	QueueTracker [21]struct{}
 	// QueueWheel protects the DRAM L0 timing wheel and parked-bucket wakeups.
 	QueueWheel [22]struct{}
-	// QueueOrder is queue.Table.qmu, held across Log.Stage and overlay enqueue.
+	// QueueOrder is queueengine.Table.qmu, held across Log.Stage and overlay enqueue.
 	QueueOrder [23]struct{}
 	// QueueStage is the queue WAL staging lock.
 	QueueStage [24]struct{}

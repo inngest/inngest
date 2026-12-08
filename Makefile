@@ -275,7 +275,7 @@ statestore-tla-bugs: ## Verify all statestore TLA+ *_Bug*.cfg models fail with t
 statestore-tla-conform: ## Run Go trace conformance tests against cluster & queue TLA+ specs
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	CGO_ENABLED=0 go test -v -count=1 -run 'TestEverystateTraceConformance|TestActorConform|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform' ./pkg/experimental/statestore/cluster
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/experimental/statestore/queue
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-tla-conform-chaos
 statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
@@ -289,10 +289,10 @@ statestore-tla-all: statestore-tla statestore-tla-bugs statestore-tla-conform ##
 
 .PHONY: statestore-queue-oracles-long
 statestore-queue-oracles-long: ## Run the three randomized queue oracles for seeds 1 to 40 at 1000 steps each, with the coldqueue placement points on
-	QUEUE_ORACLE_LONG=1 QUEUE_PLACEMENT_BUGGIFY=1 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestConformanceDifferentialOracleAndQuiescence|TestConformanceRealColdOracleExactOrderAndCounters|TestEndToEndSimFSFaultAndQuiescence|TestColdCopyPlacement_' ./pkg/experimental/statestore/queue
+	QUEUE_ORACLE_LONG=1 QUEUE_PLACEMENT_BUGGIFY=1 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestConformanceDifferentialOracleAndQuiescence|TestConformanceRealColdOracleExactOrderAndCounters|TestEndToEndSimFSFaultAndQuiescence|TestColdCopyPlacement_' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV & queue tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank
-	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/kvstore/
+	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/kvstore/engine/
 	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueShard|TestQueuePrereq' ./pkg/experimental/statestore/cluster/
-	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/ ./pkg/experimental/statestore/coldqueue/
+	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/engine/ ./pkg/experimental/statestore/queue/engine/cold/

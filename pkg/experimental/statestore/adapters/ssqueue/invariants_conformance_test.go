@@ -10,9 +10,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
-	"github.com/inngest/inngest/pkg/inngest"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -418,7 +419,7 @@ func TestInvariant_ProvisionalLeaseNeverLeaksOnScavengeOrDelete(t *testing.T) {
 // hubSelectCount returns how many times ReadyHub.SelectNext returned a
 // pointer.  ClaimWork sends one ClaimBatch for each of those passes, so the
 // count is the number of ClaimBatch calls on the pointer.
-func hubSelectCount(h *stqueue.ReadyHub) uint64 {
+func hubSelectCount(h *queueengine.ReadyHub) uint64 {
 	return h.SelectSeq()
 }
 
@@ -436,7 +437,7 @@ func TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer(t *testing.T) {
 		t.Helper()
 		callCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		defer cancel()
-		before := hubSelectCount(lb.hub)
+		before := hubSelectCount(lb.ReadyHub())
 		resp, err := cli.ClaimWork(callCtx, ClaimWorkReq{
 			MaxItems:   1,
 			LeaseTTLMS: 5000,
@@ -445,7 +446,7 @@ func TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Empty(t, resp.Items)
-		return hubSelectCount(lb.hub) - before
+		return hubSelectCount(lb.ReadyHub()) - before
 	}
 
 	t.Run("l0_only_pointer_in_ready_hub", func(t *testing.T) {
@@ -475,7 +476,7 @@ func TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer(t *testing.T) {
 			Payload: []byte("p"),
 		})
 		require.NoError(t, err)
-		lb.hub.OnPointerReady(ptr, baseTime.UnixMilli(), 1)
+		lb.ReadyHub().OnPointerReady(ptr, baseTime.UnixMilli(), 1)
 
 		// the first call evicts the stale entry.  later calls find no entry.
 		require.Equal(t, uint64(1), claimPasses(t, cli, lb, "w1"),
@@ -527,7 +528,7 @@ func TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer(t *testing.T) {
 
 		// the OnPointerReady call puts a stale entry in readyHub, as a ready event
 		// that arrives after the empty event from the claim does.
-		lb.hub.OnPointerReady(ptr, baseTime.UnixMilli(), 1)
+		lb.ReadyHub().OnPointerReady(ptr, baseTime.UnixMilli(), 1)
 
 		// each 10 ms transient wait allows one ClaimBatch.  without the wait,
 		// ClaimWork calls ClaimBatch in a loop until its 50 ms timeout.
@@ -575,7 +576,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		gotPtr, _, _, snapVer, ok := lb.hub.SelectNext(clk.NowMS(), 0)
+		gotPtr, _, _, snapVer, ok := lb.ReadyHub().SelectNext(clk.NowMS(), 0)
 		require.True(t, ok)
 		require.Equal(t, ptr, gotPtr)
 
@@ -595,7 +596,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 		require.NoError(t, err)
 
 		// Stale ClaimWork applies EvictIfVersion with old snapVer -> MUST be a no-op!
-		require.False(t, lb.hub.EvictIfVersion(ptr, snapVer), "stale EvictIfVersion must not evict concurrently re-enqueued pointer")
+		require.False(t, lb.ReadyHub().EvictIfVersion(ptr, snapVer), "stale EvictIfVersion must not evict concurrently re-enqueued pointer")
 
 		// ClaimWork MUST immediately claim the newly enqueued item (not stranded).
 		resp, err := lb.ClaimWork(ctx, ClaimWorkReq{
@@ -621,7 +622,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		gotPtr, _, _, snapVer, ok := lb.hub.SelectNext(clk.NowMS(), 0)
+		gotPtr, _, _, snapVer, ok := lb.ReadyHub().SelectNext(clk.NowMS(), 0)
 		require.True(t, ok)
 		require.Equal(t, ptr, gotPtr)
 
@@ -636,7 +637,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 			ScopeID: ptr.Scope.L4,
 		}))
 
-		require.False(t, lb.hub.ParkIfVersion(ptr, 0, snapVer), "stale ParkIfVersion must not park concurrently unpaused pointer")
+		require.False(t, lb.ReadyHub().ParkIfVersion(ptr, 0, snapVer), "stale ParkIfVersion must not park concurrently unpaused pointer")
 
 		resp, err := lb.ClaimWork(ctx, ClaimWorkReq{
 			MaxItems:   1,
@@ -661,7 +662,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		gotPtr, _, _, snapVer, ok := lb.hub.SelectNext(clk.NowMS(), 0)
+		gotPtr, _, _, snapVer, ok := lb.ReadyHub().SelectNext(clk.NowMS(), 0)
 		require.True(t, ok)
 		require.Equal(t, ptr, gotPtr)
 
@@ -674,7 +675,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 			GroupScope: ptr.Scope.L4,
 		}))
 
-		require.False(t, lb.hub.ParkIfVersion(ptr, wakeAt, snapVer), "stale ParkIfVersion must not park concurrently woken pointer")
+		require.False(t, lb.ReadyHub().ParkIfVersion(ptr, wakeAt, snapVer), "stale ParkIfVersion must not park concurrently woken pointer")
 
 		resp, err := lb.ClaimWork(ctx, ClaimWorkReq{
 			MaxItems:   1,
@@ -701,7 +702,7 @@ func TestInvariant_StaleClaimWorkNeverStrandsReadyPointer(t *testing.T) {
 		require.NoError(t, err)
 
 		// WaitForReady with lookaheadMS=1000 MUST return immediately (nil), not block!
-		err = lb.hub.WaitForReady(ctx, 1000, clk.NowMS()+5000, 5*time.Second)
+		err = lb.ReadyHub().WaitForReady(ctx, 1000, clk.NowMS()+5000, 5*time.Second)
 		require.NoError(t, err)
 
 		resp, err := lb.ClaimWork(ctx, ClaimWorkReq{
@@ -869,7 +870,7 @@ func TestInvariant_ClaimWorkSecondWaiterWakesOnRemainingDueWork(t *testing.T) {
 
 	// Wait until both goroutines are parked in ReadyHub waiters.
 	require.Eventually(t, func() bool {
-		return lb.hub.WaiterCount() == 2
+		return lb.ReadyHub().WaiterCount() == 2
 	}, time.Second, 2*time.Millisecond)
 
 	// Enqueue two items with the exact same AtMS on the same pointer.

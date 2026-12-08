@@ -6,11 +6,11 @@ import (
 	"fmt"
 
 	"github.com/inngest/inngest/pkg/execution/state"
-	execstatestore "github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	execstatestore "github.com/inngest/inngest/pkg/experimental/statestore/adapters/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 )
 
 func extUnmapCreateErr(err error) error {

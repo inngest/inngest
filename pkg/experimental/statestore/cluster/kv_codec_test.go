@@ -16,8 +16,9 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -990,21 +991,21 @@ func TestKVCodecListPeekRespSinglePassAndSizeBound(t *testing.T) {
 
 	// Verify PeekRangeBounded + EncodeKVListPeekResp exact budget alignment on 4 x 8 MiB items.
 	t.Run("peek_range_bounded_matches_wire_budget_4x8MiB", func(t *testing.T) {
-		eng := kvstore.NewMemEngine()
+		eng := kvengine.NewMemEngine()
 		k := testKVKey(t, kvstore.KindList, 77, "align_ns", "four_8mib")
 		val8MiB := bytes.Repeat([]byte{0x3C}, kvstore.MaxValueBytes)
-		muts := make([]kvstore.Mutation, 5)
+		muts := make([]kvengine.Mutation, 5)
 		for i := range 4 {
-			muts[i] = kvstore.Mutation{
-				Op:      kvstore.OpPutListItem,
+			muts[i] = kvengine.Mutation{
+				Op:      kvengine.OpPutListItem,
 				Key:     k,
 				ItemSeq: uint64(i + 1),
 				Value:   val8MiB,
 			}
 			muts[i].SetItemID(fmt.Sprintf("i%d", i))
 		}
-		muts[4] = kvstore.Mutation{
-			Op:  kvstore.OpSetMeta,
+		muts[4] = kvengine.Mutation{
+			Op:  kvengine.OpSetMeta,
 			Key: k,
 			Meta: kvstore.Meta{
 				Version: 1,
@@ -1016,7 +1017,7 @@ func TestKVCodecListPeekRespSinglePassAndSizeBound(t *testing.T) {
 		if err := eng.Apply(muts, 1); err != nil {
 			t.Fatalf("eng.Apply: %v", err)
 		}
-		tbl, err := kvstore.NewTable(kvstore.TableOptions{
+		tbl, err := kvengine.NewTable(kvengine.TableOptions{
 			Engine: eng,
 			Log:    codecStubKVLog{},
 			Clock:  sys.NewRealClock(),
@@ -1101,9 +1102,9 @@ func TestKVCodecListPeekRespSinglePassAndSizeBound(t *testing.T) {
 
 type codecStubKVLog struct{}
 
-func (codecStubKVLog) Stage([]byte) (kvstore.Staged, error)         { return kvstore.Staged{}, nil }
-func (codecStubKVLog) Finish(context.Context, kvstore.Staged) error { return nil }
-func (codecStubKVLog) WaitCommitted(context.Context, uint64) error  { return nil }
+func (codecStubKVLog) Stage([]byte) (kvengine.Staged, error)         { return kvengine.Staged{}, nil }
+func (codecStubKVLog) Finish(context.Context, kvengine.Staged) error { return nil }
+func (codecStubKVLog) WaitCommitted(context.Context, uint64) error   { return nil }
 
 // TestKVCodecGoldenWireLayout asserts exact byte-for-byte wire encodings for
 // every KV request and response codec using distinct non-repeating values per

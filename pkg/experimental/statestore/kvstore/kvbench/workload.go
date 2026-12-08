@@ -1,6 +1,6 @@
 // Package kvbench provides a deterministic, reusable loop lifecycle workload
 // generator, latency/throughput reporting, local Table runners, and a counting
-// Pebble VFS wrapper for benchmarking kvstore.Table and future cluster clients.
+// Pebble VFS wrapper for benchmarking kvengine.Table and future cluster clients.
 package kvbench
 
 import (
@@ -22,12 +22,13 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 // Runner is the minimal KV operation interface exercised by the loop lifecycle
-// workload generator. *kvstore.Table satisfies Runner directly, and future
+// workload generator. *kvengine.Table satisfies Runner directly, and future
 // cluster clients can wrap their RPC methods behind the same interface.
 type Runner interface {
 	Get(ctx context.Context, k kvstore.Key, dst []byte) (kvstore.Meta, []byte, error)
@@ -41,7 +42,7 @@ type Runner interface {
 	Clear(ctx context.Context, k kvstore.Key) error
 }
 
-var _ Runner = (*kvstore.Table)(nil)
+var _ Runner = (*kvengine.Table)(nil)
 
 // SizeMode controls how loop state value sizes are chosen.
 type SizeMode int
@@ -717,7 +718,7 @@ func (wk *Worker) RunOneOnLoop(ctx context.Context, r Runner, idx int) error {
 	return nil
 }
 
-// LocalLog is a standalone kvstore.Log implementation for no-cluster Table
+// LocalLog is a standalone kvengine.Log implementation for no-cluster Table
 // benchmarks. When WAL is nil it operates purely in memory while counting
 // logical WAL payload bytes; when WAL is non-nil it writes every record through
 // the real segmented WAL with AppendStaged and WaitDurable.
@@ -731,7 +732,7 @@ type LocalLog struct {
 	walBytes  atomic.Int64
 	staged    atomic.Int64
 
-	committer kvstore.Committer
+	committer kvengine.Committer
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -747,7 +748,7 @@ type LocalLogOptions struct {
 	Term uint64
 }
 
-// NewLocalLog constructs a LocalLog. Call BindCommitter with the *kvstore.Table
+// NewLocalLog constructs a LocalLog. Call BindCommitter with the *kvengine.Table
 // after NewTable so Finish drives Table.Commit.
 func NewLocalLog(opts LocalLogOptions) *LocalLog {
 	if opts.Term == 0 {
@@ -764,12 +765,12 @@ func NewLocalLog(opts LocalLogOptions) *LocalLog {
 
 // BindCommitter attaches the Table whose Commit method is invoked as records
 // become durable.
-func (l *LocalLog) BindCommitter(c kvstore.Committer) {
+func (l *LocalLog) BindCommitter(c kvengine.Committer) {
 	l.committer = c
 }
 
-// Stage implements kvstore.Log.
-func (l *LocalLog) Stage(payload []byte) (kvstore.Staged, error) {
+// Stage implements kvengine.Log.
+func (l *LocalLog) Stage(payload []byte) (kvengine.Staged, error) {
 	l.walBytes.Add(int64(len(payload)))
 	l.staged.Add(1)
 	if l.wal != nil {
@@ -780,19 +781,19 @@ func (l *LocalLog) Stage(payload []byte) (kvstore.Staged, error) {
 			Payload: payload,
 		}, false)
 		if err != nil {
-			return kvstore.Staged{}, err
+			return kvengine.Staged{}, err
 		}
-		return kvstore.Staged{
+		return kvengine.Staged{
 			LSN:    sa.LSN,
 			Append: sa,
 		}, nil
 	}
 	lsn := l.nextLSN.Add(1)
-	return kvstore.Staged{LSN: lsn}, nil
+	return kvengine.Staged{LSN: lsn}, nil
 }
 
-// Finish implements kvstore.Log.
-func (l *LocalLog) Finish(ctx context.Context, s kvstore.Staged) error {
+// Finish implements kvengine.Log.
+func (l *LocalLog) Finish(ctx context.Context, s kvengine.Staged) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -810,7 +811,7 @@ func (l *LocalLog) Finish(ctx context.Context, s kvstore.Staged) error {
 	return nil
 }
 
-// WaitCommitted implements kvstore.Log.
+// WaitCommitted implements kvengine.Log.
 func (l *LocalLog) WaitCommitted(ctx context.Context, lsn uint64) error {
 	if l.committed.Load() >= lsn {
 		return nil
@@ -853,17 +854,17 @@ func (l *LocalLog) ResetCounters() {
 	l.staged.Store(0)
 }
 
-// TableRunner wraps a *kvstore.Table and its LocalLog (plus optional *wal.WAL)
+// TableRunner wraps a *kvengine.Table and its LocalLog (plus optional *wal.WAL)
 // and implements Runner.
 type TableRunner struct {
-	table *kvstore.Table
+	table *kvengine.Table
 	log   *LocalLog
 	wal   *wal.WAL
 }
 
 // TableRunnerOptions configures a TableRunner.
 type TableRunnerOptions struct {
-	Engine          kvstore.Engine
+	Engine          kvengine.Engine
 	Clock           sys.Clock
 	OverlayBytes    int64
 	ApplyBatchBytes int
@@ -895,7 +896,7 @@ func NewTableRunner(opts TableRunnerOptions) (*TableRunner, error) {
 		}
 	}
 	ll := NewLocalLog(LocalLogOptions{WAL: w, ShardID: 1, Term: 1})
-	tbl, err := kvstore.NewTable(kvstore.TableOptions{
+	tbl, err := kvengine.NewTable(kvengine.TableOptions{
 		Engine:          opts.Engine,
 		Log:             ll,
 		Clock:           clk,
@@ -916,8 +917,8 @@ func NewTableRunner(opts TableRunnerOptions) (*TableRunner, error) {
 	}, nil
 }
 
-// Table returns the underlying *kvstore.Table.
-func (tr *TableRunner) Table() *kvstore.Table { return tr.table }
+// Table returns the underlying *kvengine.Table.
+func (tr *TableRunner) Table() *kvengine.Table { return tr.table }
 
 // Log returns the underlying *LocalLog.
 func (tr *TableRunner) Log() *LocalLog { return tr.log }

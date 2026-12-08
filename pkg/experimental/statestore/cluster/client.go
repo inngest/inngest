@@ -14,8 +14,9 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 )
@@ -29,7 +30,7 @@ const (
 )
 
 var (
-	_ statestore.Store = (*Client)(nil)
+	_ record.Store = (*Client)(nil)
 
 	clientOwnerFallbackSeq atomic.Uint64
 
@@ -637,8 +638,7 @@ func (c *Client) routeIdemFunc(accountID, idemKey string) func(*Table) (ShardRow
 	}
 }
 
-// Close satisfies statestore.Store. The Client does not own its underlying
-// Transport or Coordinator, so Close is a no-op.
+// Close leaves the transport and coordinator open for their owner to close.
 func (c *Client) Close() error {
 	return nil
 }
@@ -654,7 +654,7 @@ func (c *Client) Close() error {
 // ReplaceIfExists is true, CreateRecord claims the global key for req.ID,
 // returns ErrTombstoned when the key belongs to a deleted run, and installs
 // the full record snapshot over the bulk lane.
-func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordReq) (statestore.RecordSections, error) {
+func (c *Client) CreateRecord(ctx context.Context, req record.CreateRecordReq) (record.RecordSections, error) {
 	if req.ID == (ulid.ULID{}) {
 		req.ID = req.Meta.ID
 	}
@@ -662,12 +662,12 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 
 	tbl, err := c.ensureTable(ctx)
 	if err != nil {
-		return statestore.RecordSections{}, err
+		return record.RecordSections{}, err
 	}
 
 	hasGlobalKey := req.Keys.GlobalKey != nil && req.Keys.GlobalKey.Key != ""
 	if hasGlobalKey && len(tbl.IdemShardIDs) == 0 {
-		return statestore.RecordSections{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
+		return record.RecordSections{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
 	}
 
 	if req.ReplaceIfExists {
@@ -698,16 +698,16 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 				},
 			)
 			if err != nil {
-				return statestore.RecordSections{}, err
+				return record.RecordSections{}, err
 			}
 			if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
-				return statestore.RecordSections{}, claimErr
+				return record.RecordSections{}, claimErr
 			}
 			// a Migrate onto a tombstoned key brings a deleted run back.  a key
 			// that another live run owns stays with that run, and deleting the
 			// migrated run does not tombstone it.
 			if claimResp.Status == IdemClaimTombstone {
-				return statestore.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
+				return record.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
 			}
 		}
 
@@ -729,9 +729,9 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 			},
 		)
 		if err != nil {
-			return statestore.RecordSections{}, err
+			return record.RecordSections{}, err
 		}
-		return statestore.RecordSections{}, outErr
+		return record.RecordSections{}, outErr
 	}
 
 	forceBulk := false
@@ -762,15 +762,15 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 			},
 		)
 		if err != nil {
-			return statestore.RecordSections{}, err
+			return record.RecordSections{}, err
 		}
 		if claimErr := DecodeWireError(claimResp.Err); claimErr != nil {
-			return statestore.RecordSections{}, claimErr
+			return record.RecordSections{}, claimErr
 		}
 
 		switch claimResp.Status {
 		case IdemClaimTombstone:
-			return statestore.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
+			return record.RecordSections{TombstoneID: claimResp.RunID}, statestore.ErrTombstoned
 		case IdemClaimExists:
 			// Switch target ID to the previously claimed ID and proceed to
 			// RunShard CreateRecord so phantom claims are recovered and
@@ -808,7 +808,7 @@ func (c *Client) CreateRecord(ctx context.Context, req statestore.CreateRecordRe
 		},
 	)
 	if err != nil {
-		return statestore.RecordSections{}, err
+		return record.RecordSections{}, err
 	}
 	return resp.Sections, DecodeWireError(resp.Err)
 }
@@ -840,10 +840,10 @@ func (c *Client) RecordExists(ctx context.Context, id ulid.ULID) (bool, error) {
 
 // LoadSections fetches the sections selected by mask alongside the shard's
 // observed RunLSN in a single round trip.
-func (c *Client) LoadSections(ctx context.Context, id ulid.ULID, mask statestore.SectionMask) (statestore.RecordSections, error) {
-	forceBulk := mask&(statestore.SectionEvents|statestore.SectionItems|statestore.SectionItemInputs|statestore.SectionSubRecords|statestore.SectionSubRecordsMeta) != 0
+func (c *Client) LoadSections(ctx context.Context, id ulid.ULID, mask record.SectionMask) (record.RecordSections, error) {
+	forceBulk := mask&(record.SectionEvents|record.SectionItems|record.SectionItemInputs|record.SectionSubRecords|record.SectionSubRecordsMeta) != 0
 	var (
-		out    statestore.RecordSections
+		out    record.RecordSections
 		outErr error
 	)
 	_, err := c.routeAndCall(
@@ -864,7 +864,7 @@ func (c *Client) LoadSections(ctx context.Context, id ulid.ULID, mask statestore
 		},
 	)
 	if err != nil {
-		return statestore.RecordSections{}, err
+		return record.RecordSections{}, err
 	}
 	return out, outErr
 }
@@ -900,7 +900,7 @@ func (c *Client) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []stri
 
 // AppendItem persists an item for req.ID. Payloads exceeding MaxSmallFrameBytes
 // automatically travel over CallBulk.
-func (c *Client) AppendItem(ctx context.Context, req statestore.AppendItemReq) (statestore.AppendItemResult, error) {
+func (c *Client) AppendItem(ctx context.Context, req record.AppendItemReq) (record.AppendItemResult, error) {
 	forceBulk := len(req.Data) > MaxSmallFrameBytes
 	var (
 		out    bool
@@ -923,9 +923,9 @@ func (c *Client) AppendItem(ctx context.Context, req statestore.AppendItemReq) (
 		},
 	)
 	if err != nil {
-		return statestore.AppendItemResult{}, err
+		return record.AppendItemResult{}, err
 	}
-	return statestore.AppendItemResult{HasPending: out}, outErr
+	return record.AppendItemResult{HasPending: out}, outErr
 }
 
 // SetPending replaces the pending item IDs for id.
@@ -955,7 +955,7 @@ func (c *Client) SetPending(ctx context.Context, id ulid.ULID, pending []string)
 }
 
 // UpdateRecordMeta applies a MetaPatch to id.
-func (c *Client) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch statestore.MetaPatch) error {
+func (c *Client) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch record.MetaPatch) error {
 	forceBulk := len(patch.Body) > MaxSmallFrameBytes
 	var outErr error
 	_, err := c.routeAndCall(
@@ -1011,7 +1011,7 @@ func (c *Client) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int6
 
 // DeleteRecord removes record state for req.ID and triggers asynchronous global
 // key tombstone propagation when req.SkipOutbox is false.
-func (c *Client) DeleteRecord(ctx context.Context, req statestore.DeleteRecordReq) error {
+func (c *Client) DeleteRecord(ctx context.Context, req record.DeleteRecordReq) error {
 	var outErr error
 	_, err := c.routeAndCall(
 		ctx,
@@ -1037,16 +1037,16 @@ func (c *Client) DeleteRecord(ctx context.Context, req statestore.DeleteRecordRe
 
 // LookupKey queries the authoritative IdemShard (when configured) for ref to
 // return any active TTL key entry or tombstone.
-func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, _ *statestore.LocalKeyFallback) (statestore.TTLKeyResult, error) {
+func (c *Client) LookupKey(ctx context.Context, ref record.GlobalKeyRef, _ *record.LocalKeyFallback) (record.TTLKeyResult, error) {
 	if ref.Key == "" {
-		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+		return record.TTLKeyResult{Status: record.TTLKeyNotFound}, nil
 	}
 	tbl, err := c.ensureTable(ctx)
 	if err != nil {
-		return statestore.TTLKeyResult{}, err
+		return record.TTLKeyResult{}, err
 	}
 	if len(tbl.IdemShardIDs) == 0 {
-		return statestore.TTLKeyResult{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
+		return record.TTLKeyResult{}, fmt.Errorf("%w: %w", ErrNoIdemShards, statestore.ErrInvalidArg)
 	}
 
 	var resp IdemClaimResp
@@ -1072,18 +1072,18 @@ func (c *Client) LookupKey(ctx context.Context, ref statestore.GlobalKeyRef, _ *
 		},
 	)
 	if err != nil {
-		return statestore.TTLKeyResult{}, err
+		return record.TTLKeyResult{}, err
 	}
 	if wErr := DecodeWireError(resp.Err); wErr != nil {
-		return statestore.TTLKeyResult{}, wErr
+		return record.TTLKeyResult{}, wErr
 	}
 	switch resp.Status {
 	case IdemClaimExists:
-		return statestore.TTLKeyResult{Status: statestore.TTLKeyExists, Value: resp.RunID}, nil
+		return record.TTLKeyResult{Status: record.TTLKeyExists, Value: resp.RunID}, nil
 	case IdemClaimTombstone:
-		return statestore.TTLKeyResult{Status: statestore.TTLKeyTombstone, Value: resp.RunID}, nil
+		return record.TTLKeyResult{Status: record.TTLKeyTombstone, Value: resp.RunID}, nil
 	default:
-		return statestore.TTLKeyResult{Status: statestore.TTLKeyNotFound}, nil
+		return record.TTLKeyResult{Status: record.TTLKeyNotFound}, nil
 	}
 }
 
@@ -1117,7 +1117,7 @@ func (c *Client) callSubRecordOp(ctx context.Context, req SubRecordOpReq, forceB
 }
 
 // PutSubRecord persists a sub-record on the owning record shard under explicit caps.
-func (c *Client) PutSubRecord(ctx context.Context, id ulid.ULID, req statestore.PutSubRecordReq) error {
+func (c *Client) PutSubRecord(ctx context.Context, id ulid.ULID, req record.PutSubRecordReq) error {
 	resp, err := c.callSubRecordOp(ctx, SubRecordOpReq{
 		SubOp: SubRecordOpPut,
 		ID:    id,
@@ -1176,7 +1176,7 @@ func (c *Client) callMailboxOp(ctx context.Context, req MailboxOpReq, forceBulk 
 }
 
 // SaveMailboxItem appends an item to a mailbox and returns any satisfied wait.
-func (c *Client) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statestore.MailboxAppendReq) (*statestore.MailboxWake, error) {
+func (c *Client) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.MailboxAppendReq) (*record.MailboxWake, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp:  MailboxOpSaveItem,
 		ID:     id,
@@ -1189,7 +1189,7 @@ func (c *Client) SaveMailboxItem(ctx context.Context, id ulid.ULID, req statesto
 }
 
 // RecordMailboxWait records a single-reader mailbox wait and returns any immediate wake.
-func (c *Client) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait statestore.MailboxWait) (*statestore.MailboxWake, error) {
+func (c *Client) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait record.MailboxWait) (*record.MailboxWake, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp: MailboxOpRecordWait,
 		ID:    id,
@@ -1202,7 +1202,7 @@ func (c *Client) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait state
 }
 
 // TimeoutMailboxWait times out a mailbox wait and saves its timeout payload.
-func (c *Client) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string, data []byte) (*statestore.MailboxWake, error) {
+func (c *Client) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox string, waitID string, data []byte) (*record.MailboxWake, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp:   MailboxOpTimeoutWait,
 		ID:      id,
@@ -1217,7 +1217,7 @@ func (c *Client) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 }
 
 // CloseMailbox closes a mailbox and returns any satisfied wait and remaining pending flag.
-func (c *Client) CloseMailbox(ctx context.Context, id ulid.ULID, closing statestore.MailboxClose) (*statestore.MailboxWake, bool, error) {
+func (c *Client) CloseMailbox(ctx context.Context, id ulid.ULID, closing record.MailboxClose) (*record.MailboxWake, bool, error) {
 	resp, err := c.callMailboxOp(ctx, MailboxOpReq{
 		SubOp:   MailboxOpClose,
 		ID:      id,
@@ -1249,12 +1249,12 @@ func (c *Client) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 // Finalization is at-least-once and durable per-run claim leases
 // (claimStore/auxSpill) were removed from the Run engine to eliminate off-heap
 // memory bloat and WAL checkpoint complexity.
-func (c *Client) AcquireLease(_ context.Context, _ ulid.ULID, _ statestore.Key128) (statestore.Lease, error) {
-	return statestore.Lease{Acquired: true}, nil
+func (c *Client) AcquireLease(_ context.Context, _ ulid.ULID, _ record.Key128) (record.Lease, error) {
+	return record.Lease{Acquired: true}, nil
 }
 
 // ReleaseLease is a documented no-op paired with AcquireLease.
-func (c *Client) ReleaseLease(_ context.Context, _ ulid.ULID, _ statestore.Key128, _ uint64) error {
+func (c *Client) ReleaseLease(_ context.Context, _ ulid.ULID, _ record.Key128, _ uint64) error {
 	return nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -827,11 +828,11 @@ type slowApplyKVSnapshotEngine struct {
 }
 
 type slowApplyKVEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	owner *slowApplyKVSnapshotEngine
 }
 
-func (e *slowApplyKVEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+func (e *slowApplyKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	if e.owner.delayEnabled.Load() && e.owner.applyDelay > 0 {
 		e.owner.applyCalls.Add(1)
 		time.Sleep(e.owner.applyDelay)
@@ -839,7 +840,7 @@ func (e *slowApplyKVEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
 	return e.Engine.Apply(muts, lsn)
 }
 
-func (e *slowApplyKVSnapshotEngine) Open() (kvstore.Engine, error) {
+func (e *slowApplyKVSnapshotEngine) Open() (kvengine.Engine, error) {
 	eng, err := e.MemKVSnapshotter.Open()
 	if err != nil {
 		return nil, err
@@ -847,7 +848,7 @@ func (e *slowApplyKVSnapshotEngine) Open() (kvstore.Engine, error) {
 	return &slowApplyKVEngine{Engine: eng, owner: e}, nil
 }
 
-func (e *slowApplyKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvstore.Engine, error) {
+func (e *slowApplyKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
 	eng, err := e.MemKVSnapshotter.CommitInstall(snapLSN)
 	if err != nil {
 		return nil, err

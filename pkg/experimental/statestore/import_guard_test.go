@@ -19,7 +19,7 @@ var forbiddenImportPrefixes = []string{
 	"github.com/inngest/inngest/pkg/consts",
 	"github.com/inngest/inngest/pkg/enums",
 	"github.com/inngest/inngest/pkg/constraintapi",
-	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/",
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters",
 }
 
 // nonTestAllowlist maps a package directory (relative to

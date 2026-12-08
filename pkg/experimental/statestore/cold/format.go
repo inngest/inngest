@@ -116,7 +116,7 @@ const (
 	SegFlagSpanCont uint8 = 1 << 2
 )
 
-// Sentinel errors returned by pkg/statestore/cold.
+// Sentinel errors returned by pkg/experimental/statestore/cold.
 var (
 	// ErrColdHalted is latched on any Fdatasync or SyncDir error (Linux fsyncgate
 	// semantics: never retry Fdatasync after dirty pages may have been dropped).

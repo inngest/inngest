@@ -7,8 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -18,17 +19,17 @@ import (
 // ============================================================================
 
 type b1Params struct {
-	numPointers   int
-	coldPointers  int
-	cycles        int
-	payloadSize   int
-	maxKHot       int
-	seed          uint64
-	useLocalLog   bool
-	walDir        string
-	coldDir       string
-	ioWorkers     int
-	syncIO        bool
+	numPointers  int
+	coldPointers int
+	cycles       int
+	payloadSize  int
+	maxKHot      int
+	seed         uint64
+	useLocalLog  bool
+	walDir       string
+	coldDir      string
+	ioWorkers    int
+	syncIO       bool
 }
 
 type b1Result struct {
@@ -378,24 +379,24 @@ func runB1SteadyStateMixed(tb testing.TB, p b1Params) b1Result {
 // ============================================================================
 
 type b2Params struct {
-	numItems        int
-	payloadSize     int
-	maxKHot         int
-	promoteBytes    int64
-	seed            uint64
-	useLocalLog     bool
+	numItems     int
+	payloadSize  int
+	maxKHot      int
+	promoteBytes int64
+	seed         uint64
+	useLocalLog  bool
 }
 
 type b2Result struct {
-	hist               *OpHistograms
-	mem                MemDelta
-	coldIO             IOStats
-	logicalBytes       int64
-	ingestDur          time.Duration
-	drainDur           time.Duration
-	peakDedicatedBlks  int64
-	blocksFreed        int64
-	conservation       ConservationReport
+	hist              *OpHistograms
+	mem               MemDelta
+	coldIO            IOStats
+	logicalBytes      int64
+	ingestDur         time.Duration
+	drainDur          time.Duration
+	peakDedicatedBlks int64
+	blocksFreed       int64
+	conservation      ConservationReport
 }
 
 func runB2BurstAndDrain(tb testing.TB, p b2Params) b2Result {
@@ -700,12 +701,12 @@ func runB3ManyMediumPointers(tb testing.TB, p b3Params) b3Result {
 // ============================================================================
 
 type b4Params struct {
-	numJobs       int
-	numPointers   int
-	payloadSize   int
-	promoteBytes  int64
-	stormBytes    int64
-	seed          uint64
+	numJobs      int
+	numPointers  int
+	payloadSize  int
+	promoteBytes int64
+	stormBytes   int64
+	seed         uint64
 }
 
 type b4Result struct {
@@ -860,25 +861,25 @@ func runB4MidnightCronStorm(tb testing.TB, p b4Params) b4Result {
 // ============================================================================
 
 type b5Params struct {
-	numGroups       int // must be divisible by 4 (25% bulk cancel, 25% group cancel, 50% live)
-	itemsPerGroup   int
-	singleCancels   int
-	payloadSize     int
-	maxKHot         int
-	promoteBytes    int64
-	seed            uint64
+	numGroups     int // must be divisible by 4 (25% bulk cancel, 25% group cancel, 50% live)
+	itemsPerGroup int
+	singleCancels int
+	payloadSize   int
+	maxKHot       int
+	promoteBytes  int64
+	seed          uint64
 }
 
 type b5Result struct {
-	hist            *OpHistograms
-	mem             MemDelta
-	coldIO          IOStats
-	logicalLive     int64
-	drainDur        time.Duration
-	expectedLive    int
-	drainedLive     int
-	blocksFreed     int64
-	conservation    ConservationReport
+	hist         *OpHistograms
+	mem          MemDelta
+	coldIO       IOStats
+	logicalLive  int64
+	drainDur     time.Duration
+	expectedLive int
+	drainedLive  int
+	blocksFreed  int64
+	conservation ConservationReport
 }
 
 func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
@@ -1065,7 +1066,7 @@ func runB5LazyCancelAndPop(tb testing.TB, p b5Params) b5Result {
 
 // --- Shared Drain / Reclamation Helpers ---
 
-func drainAllPointers(tb testing.TB, ctx context.Context, tbl *queue.Table, ptrs []queue.PointerKey, batchSize int) int {
+func drainAllPointers(tb testing.TB, ctx context.Context, tbl *queueengine.Table, ptrs []queue.PointerKey, batchSize int) int {
 	tb.Helper()
 	total := 0
 	for _, ptr := range ptrs {

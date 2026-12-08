@@ -9,7 +9,8 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -267,7 +268,7 @@ func TestKVGetLargeReadSinglePebbleValueLoadOverTCP(t *testing.T) {
 	drainDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(drainDeadline) {
 		var overlayBytes int64
-		_ = ms.kv.WithTable(func(tbl *kvstore.Table) error {
+		_ = ms.kv.WithTable(func(tbl *kvengine.Table) error {
 			overlayBytes = tbl.OverlayBytes()
 			return nil
 		})

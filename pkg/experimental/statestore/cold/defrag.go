@@ -43,7 +43,7 @@ type BlockMeta struct {
 }
 
 // DefragCallbacks integrates Store defragmentation with the caller's RunIndex
-// (e.g., pkg/statestore/engine) to verify liveness and atomically relocate
+// (e.g., pkg/experimental/statestore/record/engine) to verify liveness and atomically relocate
 // ColdLoc pointers without holding Store locks across callbacks.
 type DefragCallbacks struct {
 	// IsLive reports whether (runID, gen, oldLoc) is still the live cold record

@@ -17,9 +17,10 @@ import (
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -654,7 +655,7 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 		defer func() { _ = cold.Close() }()
 
 		const shardID uint32 = 1
-		sh, err := stqueue.OpenShard(ctx, stqueue.ShardOptions{
+		sh, err := queueengine.OpenShard(ctx, queueengine.ShardOptions{
 			ShardID:          shardID,
 			VShard:           coldqueue.VShardID(shardID),
 			WAL:              w,

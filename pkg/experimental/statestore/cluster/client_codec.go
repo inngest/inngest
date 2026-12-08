@@ -7,9 +7,10 @@ import (
 	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -18,20 +19,20 @@ const (
 	MsgIncrementMetadataSize uint8 = 55
 )
 
-// ExecutionStateMask is an alias for statestore.SectionMask selecting which
+// ExecutionStateMask is an alias for record.SectionMask selecting which
 // record sections a composite LoadSections call populates in a single round trip.
-type ExecutionStateMask = statestore.SectionMask
+type ExecutionStateMask = record.SectionMask
 
 const (
-	MaskMetadata       ExecutionStateMask = statestore.SectionMeta
-	MaskEvents         ExecutionStateMask = statestore.SectionEvents
-	MaskSteps          ExecutionStateMask = statestore.SectionItems
-	MaskStepInputs     ExecutionStateMask = statestore.SectionItemInputs
-	MaskStack          ExecutionStateMask = statestore.SectionOrder
-	MaskPending        ExecutionStateMask = statestore.SectionPending
-	MaskSubRecordsMeta ExecutionStateMask = statestore.SectionSubRecordsMeta
-	MaskMailboxWaits   ExecutionStateMask = statestore.SectionMailboxWaits
-	MaskSubRecords     ExecutionStateMask = statestore.SectionSubRecords
+	MaskMetadata       ExecutionStateMask = record.SectionMeta
+	MaskEvents         ExecutionStateMask = record.SectionEvents
+	MaskSteps          ExecutionStateMask = record.SectionItems
+	MaskStepInputs     ExecutionStateMask = record.SectionItemInputs
+	MaskStack          ExecutionStateMask = record.SectionOrder
+	MaskPending        ExecutionStateMask = record.SectionPending
+	MaskSubRecordsMeta ExecutionStateMask = record.SectionSubRecordsMeta
+	MaskMailboxWaits   ExecutionStateMask = record.SectionMailboxWaits
+	MaskSubRecords     ExecutionStateMask = record.SectionSubRecords
 
 	MaskAll ExecutionStateMask = MaskMetadata | MaskEvents | MaskSteps | MaskStepInputs | MaskStack | MaskPending | MaskSubRecordsMeta | MaskMailboxWaits
 )
@@ -699,7 +700,7 @@ func (r *binReader) getByteMap() (map[string][]byte, error) {
 	return out, nil
 }
 
-func (w *binWriter) putKeyedBlobs(blobs []statestore.KeyedBlob) {
+func (w *binWriter) putKeyedBlobs(blobs []record.KeyedBlob) {
 	w.putUint32(uint32(len(blobs)))
 	for _, b := range blobs {
 		w.putString(b.ID)
@@ -708,7 +709,7 @@ func (w *binWriter) putKeyedBlobs(blobs []statestore.KeyedBlob) {
 	}
 }
 
-func (r *binReader) getKeyedBlobs() ([]statestore.KeyedBlob, error) {
+func (r *binReader) getKeyedBlobs() ([]record.KeyedBlob, error) {
 	n, err := r.getUint32()
 	if err != nil {
 		return nil, err
@@ -719,7 +720,7 @@ func (r *binReader) getKeyedBlobs() ([]statestore.KeyedBlob, error) {
 	if uint64(n) > uint64(r.remaining()/12+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible keyed blob count %d", ErrInvalidMessage, n)
 	}
-	out := make([]statestore.KeyedBlob, n)
+	out := make([]record.KeyedBlob, n)
 	for i := range n {
 		id, err := r.getString()
 		if err != nil {
@@ -733,12 +734,12 @@ func (r *binReader) getKeyedBlobs() ([]statestore.KeyedBlob, error) {
 		if err != nil {
 			return nil, err
 		}
-		out[i] = statestore.KeyedBlob{ID: id, Data: data, Tag: tag}
+		out[i] = record.KeyedBlob{ID: id, Data: data, Tag: tag}
 	}
 	return out, nil
 }
 
-func (w *binWriter) putRecordMeta(rm statestore.RecordMeta) {
+func (w *binWriter) putRecordMeta(rm record.RecordMeta) {
 	w.putULID(rm.ID)
 	w.putBytes(rm.Body)
 	w.putInt64(rm.MetaSize)
@@ -753,8 +754,8 @@ func (w *binWriter) putRecordMeta(rm statestore.RecordMeta) {
 	w.putInt32(int32(rm.StepCount))
 }
 
-func (r *binReader) getRecordMeta() (statestore.RecordMeta, error) {
-	var rm statestore.RecordMeta
+func (r *binReader) getRecordMeta() (record.RecordMeta, error) {
+	var rm record.RecordMeta
 	var err error
 	if rm.ID, err = r.getULID(); err != nil {
 		return rm, err
@@ -797,7 +798,7 @@ func (r *binReader) getRecordMeta() (statestore.RecordMeta, error) {
 	return rm, nil
 }
 
-func (w *binWriter) putMetaPatch(p statestore.MetaPatch) {
+func (w *binWriter) putMetaPatch(p record.MetaPatch) {
 	var flags uint8
 	if p.ReplaceBody {
 		flags |= 1 << 0
@@ -822,8 +823,8 @@ func (w *binWriter) putMetaPatch(p statestore.MetaPatch) {
 	}
 }
 
-func (r *binReader) getMetaPatch() (statestore.MetaPatch, error) {
-	var p statestore.MetaPatch
+func (r *binReader) getMetaPatch() (record.MetaPatch, error) {
+	var p record.MetaPatch
 	flags, err := r.getUint8()
 	if err != nil {
 		return p, err
@@ -857,7 +858,7 @@ func (r *binReader) getMetaPatch() (statestore.MetaPatch, error) {
 	return p, nil
 }
 
-func (w *binWriter) putRecordSections(mask statestore.SectionMask, sec statestore.RecordSections) {
+func (w *binWriter) putRecordSections(mask record.SectionMask, sec record.RecordSections) {
 	w.putUint32(uint32(mask))
 	w.putUint64(sec.RunLSN)
 	hasTomb := sec.TombstoneID != (ulid.ULID{})
@@ -865,42 +866,42 @@ func (w *binWriter) putRecordSections(mask statestore.SectionMask, sec statestor
 	if hasTomb {
 		w.putULID(sec.TombstoneID)
 	}
-	if mask&statestore.SectionMeta != 0 {
+	if mask&record.SectionMeta != 0 {
 		w.putRecordMeta(sec.Meta)
 	}
-	if mask&statestore.SectionEvents != 0 {
+	if mask&record.SectionEvents != 0 {
 		w.putByteSlices(sec.Events)
 	}
-	if mask&statestore.SectionItems != 0 {
+	if mask&record.SectionItems != 0 {
 		w.putByteMap(sec.Items)
 	}
-	if mask&statestore.SectionItemInputs != 0 {
+	if mask&record.SectionItemInputs != 0 {
 		w.putByteMap(sec.ItemInputs)
 	}
-	if mask&statestore.SectionOrder != 0 {
+	if mask&record.SectionOrder != 0 {
 		w.putStringSlice(sec.Order)
 	}
-	if mask&statestore.SectionPending != 0 {
+	if mask&record.SectionPending != 0 {
 		w.putStringSlice(sec.Pending)
 	}
-	if mask&statestore.SectionSubRecords != 0 {
+	if mask&record.SectionSubRecords != 0 {
 		w.putSubRecordSlice(sec.SubRecords)
 	}
-	if mask&statestore.SectionSubRecordsMeta != 0 {
+	if mask&record.SectionSubRecordsMeta != 0 {
 		w.putSubRecordMetaSlice(sec.SubRecordsMeta)
 	}
-	if mask&statestore.SectionMailboxWaits != 0 {
+	if mask&record.SectionMailboxWaits != 0 {
 		w.putMailboxWaitSet(sec.MailboxWaits)
 	}
 }
 
-func (r *binReader) getRecordSections() (statestore.RecordSections, error) {
-	var sec statestore.RecordSections
+func (r *binReader) getRecordSections() (record.RecordSections, error) {
+	var sec record.RecordSections
 	m, err := r.getUint32()
 	if err != nil {
 		return sec, err
 	}
-	mask := statestore.SectionMask(m)
+	mask := record.SectionMask(m)
 	if sec.RunLSN, err = r.getUint64(); err != nil {
 		return sec, err
 	}
@@ -913,47 +914,47 @@ func (r *binReader) getRecordSections() (statestore.RecordSections, error) {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionMeta != 0 {
+	if mask&record.SectionMeta != 0 {
 		if sec.Meta, err = r.getRecordMeta(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionEvents != 0 {
+	if mask&record.SectionEvents != 0 {
 		if sec.Events, err = r.getByteSlices(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionItems != 0 {
+	if mask&record.SectionItems != 0 {
 		if sec.Items, err = r.getByteMap(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionItemInputs != 0 {
+	if mask&record.SectionItemInputs != 0 {
 		if sec.ItemInputs, err = r.getByteMap(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionOrder != 0 {
+	if mask&record.SectionOrder != 0 {
 		if sec.Order, err = r.getStringSlice(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionPending != 0 {
+	if mask&record.SectionPending != 0 {
 		if sec.Pending, err = r.getStringSlice(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionSubRecords != 0 {
+	if mask&record.SectionSubRecords != 0 {
 		if sec.SubRecords, err = r.getSubRecordSlice(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionSubRecordsMeta != 0 {
+	if mask&record.SectionSubRecordsMeta != 0 {
 		if sec.SubRecordsMeta, err = r.getSubRecordMetaSlice(); err != nil {
 			return sec, err
 		}
 	}
-	if mask&statestore.SectionMailboxWaits != 0 {
+	if mask&record.SectionMailboxWaits != 0 {
 		if sec.MailboxWaits, err = r.getMailboxWaitSet(); err != nil {
 			return sec, err
 		}
@@ -961,7 +962,7 @@ func (r *binReader) getRecordSections() (statestore.RecordSections, error) {
 	return sec, nil
 }
 
-func (w *binWriter) putSubRecord(sr statestore.SubRecord) {
+func (w *binWriter) putSubRecord(sr record.SubRecord) {
 	w.putString(sr.Key)
 	w.putString(sr.Label)
 	w.putUint8(sr.Status)
@@ -969,8 +970,8 @@ func (w *binWriter) putSubRecord(sr statestore.SubRecord) {
 	w.putBytes(sr.Payload)
 }
 
-func (r *binReader) getSubRecord() (statestore.SubRecord, error) {
-	var sr statestore.SubRecord
+func (r *binReader) getSubRecord() (record.SubRecord, error) {
+	var sr record.SubRecord
 	var err error
 	if sr.Key, err = r.getString(); err != nil {
 		return sr, err
@@ -990,14 +991,14 @@ func (r *binReader) getSubRecord() (statestore.SubRecord, error) {
 	return sr, nil
 }
 
-func (w *binWriter) putSubRecordSlice(recs []statestore.SubRecord) {
+func (w *binWriter) putSubRecordSlice(recs []record.SubRecord) {
 	w.putUint32(uint32(len(recs)))
 	for _, sr := range recs {
 		w.putSubRecord(sr)
 	}
 }
 
-func (r *binReader) getSubRecordSlice() ([]statestore.SubRecord, error) {
+func (r *binReader) getSubRecordSlice() ([]record.SubRecord, error) {
 	n, err := r.getUint32()
 	if err != nil {
 		return nil, err
@@ -1008,7 +1009,7 @@ func (r *binReader) getSubRecordSlice() ([]statestore.SubRecord, error) {
 	if uint64(n) > uint64(r.remaining()/17+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible sub-record slice len %d", ErrInvalidMessage, n)
 	}
-	out := make([]statestore.SubRecord, n)
+	out := make([]record.SubRecord, n)
 	for i := range n {
 		sr, err := r.getSubRecord()
 		if err != nil {
@@ -1019,7 +1020,7 @@ func (r *binReader) getSubRecordSlice() ([]statestore.SubRecord, error) {
 	return out, nil
 }
 
-func (w *binWriter) putSubRecordMetaSlice(recs []statestore.SubRecordMeta) {
+func (w *binWriter) putSubRecordMetaSlice(recs []record.SubRecordMeta) {
 	w.putUint32(uint32(len(recs)))
 	for _, v := range recs {
 		w.putString(v.Key)
@@ -1030,7 +1031,7 @@ func (w *binWriter) putSubRecordMetaSlice(recs []statestore.SubRecordMeta) {
 	}
 }
 
-func (r *binReader) getSubRecordMetaSlice() ([]statestore.SubRecordMeta, error) {
+func (r *binReader) getSubRecordMetaSlice() ([]record.SubRecordMeta, error) {
 	n, err := r.getUint32()
 	if err != nil {
 		return nil, err
@@ -1041,9 +1042,9 @@ func (r *binReader) getSubRecordMetaSlice() ([]statestore.SubRecordMeta, error) 
 	if uint64(n) > uint64(r.remaining()/14+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible sub-record meta slice len %d", ErrInvalidMessage, n)
 	}
-	out := make([]statestore.SubRecordMeta, n)
+	out := make([]record.SubRecordMeta, n)
 	for i := range n {
-		var sm statestore.SubRecordMeta
+		var sm record.SubRecordMeta
 		if sm.Key, err = r.getString(); err != nil {
 			return nil, err
 		}
@@ -1064,7 +1065,7 @@ func (r *binReader) getSubRecordMetaSlice() ([]statestore.SubRecordMeta, error) 
 	return out, nil
 }
 
-func (w *binWriter) putMailboxWait(mw statestore.MailboxWait) {
+func (w *binWriter) putMailboxWait(mw record.MailboxWait) {
 	w.putString(mw.Mailbox)
 	w.putString(mw.WaitID)
 	w.putString(mw.SeenItemID)
@@ -1091,8 +1092,8 @@ func (w *binWriter) putMailboxWait(mw statestore.MailboxWait) {
 	w.putBytes(mw.Meta)
 }
 
-func (r *binReader) getMailboxWait() (statestore.MailboxWait, error) {
-	var mw statestore.MailboxWait
+func (r *binReader) getMailboxWait() (record.MailboxWait, error) {
+	var mw record.MailboxWait
 	var err error
 	if mw.Mailbox, err = r.getString(); err != nil {
 		return mw, err
@@ -1109,7 +1110,7 @@ func (r *binReader) getMailboxWait() (statestore.MailboxWait, error) {
 	}
 	mw.RequirePending = flags&(1<<0) != 0
 	if flags&(1<<1) != 0 {
-		b := &statestore.MailboxBatch{
+		b := &record.MailboxBatch{
 			Drain:  flags&(1<<2) != 0,
 			Unread: flags&(1<<3) != 0,
 		}
@@ -1129,7 +1130,7 @@ func (r *binReader) getMailboxWait() (statestore.MailboxWait, error) {
 	return mw, nil
 }
 
-func (w *binWriter) putMailboxWake(wake *statestore.MailboxWake) {
+func (w *binWriter) putMailboxWake(wake *record.MailboxWake) {
 	if wake == nil {
 		w.putBool(false)
 		return
@@ -1153,12 +1154,12 @@ func (w *binWriter) putMailboxWake(wake *statestore.MailboxWake) {
 	w.putUint8(flags)
 }
 
-func (r *binReader) getMailboxWake() (*statestore.MailboxWake, error) {
+func (r *binReader) getMailboxWake() (*record.MailboxWake, error) {
 	has, err := r.getBool()
 	if err != nil || !has {
 		return nil, err
 	}
-	var wake statestore.MailboxWake
+	var wake record.MailboxWake
 	if wake.Wait, err = r.getMailboxWait(); err != nil {
 		return nil, err
 	}
@@ -1176,7 +1177,7 @@ func (r *binReader) getMailboxWake() (*statestore.MailboxWake, error) {
 	return &wake, nil
 }
 
-func (w *binWriter) putMailboxWaitSet(ws statestore.MailboxWaitSet) {
+func (w *binWriter) putMailboxWaitSet(ws record.MailboxWaitSet) {
 	w.putUint32(uint32(len(ws.Waits)))
 	for _, mw := range ws.Waits {
 		w.putMailboxWait(mw)
@@ -1190,8 +1191,8 @@ func (w *binWriter) putMailboxWaitSet(ws statestore.MailboxWaitSet) {
 	}
 }
 
-func (r *binReader) getMailboxWaitSet() (statestore.MailboxWaitSet, error) {
-	var ws statestore.MailboxWaitSet
+func (r *binReader) getMailboxWaitSet() (record.MailboxWaitSet, error) {
+	var ws record.MailboxWaitSet
 	nWaits, err := r.getUint32()
 	if err != nil {
 		return ws, err
@@ -1200,7 +1201,7 @@ func (r *binReader) getMailboxWaitSet() (statestore.MailboxWaitSet, error) {
 		return ws, fmt.Errorf("%w: implausible mailbox waits len %d", ErrInvalidMessage, nWaits)
 	}
 	if nWaits > 0 {
-		ws.Waits = make([]statestore.MailboxWait, nWaits)
+		ws.Waits = make([]record.MailboxWait, nWaits)
 		for i := range nWaits {
 			mw, err := r.getMailboxWait()
 			if err != nil {
@@ -1220,9 +1221,9 @@ func (r *binReader) getMailboxWaitSet() (statestore.MailboxWaitSet, error) {
 		return ws, fmt.Errorf("%w: implausible mailbox answers len %d", ErrInvalidMessage, nAns)
 	}
 	if nAns > 0 {
-		ws.Answered = make([]statestore.MailboxAnswer, nAns)
+		ws.Answered = make([]record.MailboxAnswer, nAns)
 		for i := range nAns {
-			var a statestore.MailboxAnswer
+			var a record.MailboxAnswer
 			if a.Mailbox, err = r.getString(); err != nil {
 				return ws, err
 			}
@@ -1268,12 +1269,12 @@ func (r *binReader) getClientHeader() (ClientHeader, error) {
 	return h, nil
 }
 
-func (w *binWriter) putKey128(k statestore.Key128) {
+func (w *binWriter) putKey128(k record.Key128) {
 	w.buf = append(w.buf, k[:]...)
 }
 
-func (r *binReader) getKey128() (statestore.Key128, error) {
-	var k statestore.Key128
+func (r *binReader) getKey128() (record.Key128, error) {
+	var k record.Key128
 	if len(r.b)-r.off < 16 {
 		return k, fmt.Errorf("%w: truncated key128", ErrInvalidMessage)
 	}
@@ -1282,7 +1283,7 @@ func (r *binReader) getKey128() (statestore.Key128, error) {
 	return k, nil
 }
 
-func (w *binWriter) putRecordKeys(keys statestore.RecordKeys) {
+func (w *binWriter) putRecordKeys(keys record.RecordKeys) {
 	w.putUint16(uint16(len(keys.LocalKeys)))
 	for _, k := range keys.LocalKeys {
 		w.putKey128(k)
@@ -1296,8 +1297,8 @@ func (w *binWriter) putRecordKeys(keys statestore.RecordKeys) {
 	}
 }
 
-func (r *binReader) getRecordKeys() (statestore.RecordKeys, error) {
-	var keys statestore.RecordKeys
+func (r *binReader) getRecordKeys() (record.RecordKeys, error) {
+	var keys record.RecordKeys
 	n, err := r.getUint16()
 	if err != nil {
 		return keys, err
@@ -1306,7 +1307,7 @@ func (r *binReader) getRecordKeys() (statestore.RecordKeys, error) {
 		return keys, fmt.Errorf("%w: implausible local key count %d", ErrInvalidMessage, n)
 	}
 	if n > 0 {
-		keys.LocalKeys = make([]statestore.Key128, n)
+		keys.LocalKeys = make([]record.Key128, n)
 		for i := range keys.LocalKeys {
 			if keys.LocalKeys[i], err = r.getKey128(); err != nil {
 				return keys, err
@@ -1326,7 +1327,7 @@ func (r *binReader) getRecordKeys() (statestore.RecordKeys, error) {
 		if err != nil {
 			return keys, err
 		}
-		keys.GlobalKey = &statestore.GlobalKeyRef{Namespace: ns, Key: k}
+		keys.GlobalKey = &record.GlobalKeyRef{Namespace: ns, Key: k}
 	}
 	return keys, nil
 }
@@ -1335,7 +1336,7 @@ func (r *binReader) getRecordKeys() (statestore.RecordKeys, error) {
 // owning record shard.
 type CreateRunReq struct {
 	Header ClientHeader
-	Req    statestore.CreateRecordReq
+	Req    record.CreateRecordReq
 }
 
 // CreateRunResp carries the resulting RecordSections and structured error for
@@ -1344,8 +1345,8 @@ type CreateRunReq struct {
 type CreateRunResp struct {
 	Err         WireError
 	HasSections bool
-	Mask        statestore.SectionMask
-	Sections    statestore.RecordSections
+	Mask        record.SectionMask
+	Sections    record.RecordSections
 }
 
 // EncodeCreateRunReq encodes CreateRunReq to compact binary form.
@@ -1639,7 +1640,7 @@ func DecodeLoadStepsWithIDsReq(b []byte) (LoadStepsWithIDsReq, error) {
 type LoadSectionsReq struct {
 	Header ClientHeader
 	ID     ulid.ULID
-	Mask   statestore.SectionMask
+	Mask   record.SectionMask
 }
 
 // EncodeLoadSectionsReq encodes LoadSectionsReq.
@@ -1670,7 +1671,7 @@ func DecodeLoadSectionsReq(b []byte) (LoadSectionsReq, error) {
 	if err != nil {
 		return req, err
 	}
-	req.Mask = statestore.SectionMask(m)
+	req.Mask = record.SectionMask(m)
 	if err := r.checkDone(); err != nil {
 		return req, err
 	}
@@ -1678,25 +1679,25 @@ func DecodeLoadSectionsReq(b []byte) (LoadSectionsReq, error) {
 }
 
 // EncodeLoadSectionsResp encodes a LoadSections response using pure binary framing.
-func EncodeLoadSectionsResp(mask statestore.SectionMask, sec statestore.RecordSections, err error) []byte {
+func EncodeLoadSectionsResp(mask record.SectionMask, sec record.RecordSections, err error) []byte {
 	we := EncodeWireError(err)
 	hint := 64
 	if we.Code == WireErrNone {
 		hint = 128
-		if mask&statestore.SectionMeta != 0 {
+		if mask&record.SectionMeta != 0 {
 			hint += 64 + len(sec.Meta.Body)
 		}
-		if mask&statestore.SectionEvents != 0 {
+		if mask&record.SectionEvents != 0 {
 			for _, ev := range sec.Events {
 				hint += 4 + len(ev)
 			}
 		}
-		if mask&statestore.SectionItems != 0 {
+		if mask&record.SectionItems != 0 {
 			for k, v := range sec.Items {
 				hint += 8 + len(k) + len(v)
 			}
 		}
-		if mask&statestore.SectionItemInputs != 0 {
+		if mask&record.SectionItemInputs != 0 {
 			for k, v := range sec.ItemInputs {
 				hint += 8 + len(k) + len(v)
 			}
@@ -1712,24 +1713,24 @@ func EncodeLoadSectionsResp(mask statestore.SectionMask, sec statestore.RecordSe
 }
 
 // DecodeLoadSectionsResp decodes a LoadSections response.
-func DecodeLoadSectionsResp(b []byte) (statestore.RecordSections, error) {
+func DecodeLoadSectionsResp(b []byte) (record.RecordSections, error) {
 	r := newBinReader(b)
 	we, err := r.getWireError()
 	if err != nil {
-		return statestore.RecordSections{}, err
+		return record.RecordSections{}, err
 	}
 	if we.Code != WireErrNone {
 		if err := r.checkDone(); err != nil {
-			return statestore.RecordSections{}, err
+			return record.RecordSections{}, err
 		}
-		return statestore.RecordSections{}, DecodeWireError(we)
+		return record.RecordSections{}, DecodeWireError(we)
 	}
 	sec, err := r.getRecordSections()
 	if err != nil {
-		return statestore.RecordSections{}, err
+		return record.RecordSections{}, err
 	}
 	if err := r.checkDone(); err != nil {
-		return statestore.RecordSections{}, err
+		return record.RecordSections{}, err
 	}
 	return sec, nil
 }
@@ -1737,7 +1738,7 @@ func DecodeLoadSectionsResp(b []byte) (statestore.RecordSections, error) {
 // SaveStepReq carries an item append request to the record shard primary.
 type SaveStepReq struct {
 	Header ClientHeader
-	Req    statestore.AppendItemReq
+	Req    record.AppendItemReq
 }
 
 // EncodeSaveStepReq encodes SaveStepReq using pure binary framing so large
@@ -1826,7 +1827,7 @@ func DecodeSavePendingReq(b []byte) (SavePendingReq, error) {
 type UpdateMetadataReq struct {
 	Header ClientHeader
 	ID     ulid.ULID
-	Patch  statestore.MetaPatch
+	Patch  record.MetaPatch
 }
 
 // EncodeUpdateMetadataReq encodes UpdateMetadataReq.
@@ -1933,7 +1934,7 @@ func DecodeUpdateStackReq(b []byte) (UpdateStackReq, error) {
 // DeleteRunReq deletes a record from the owning record shard.
 type DeleteRunReq struct {
 	Header ClientHeader
-	Req    statestore.DeleteRecordReq
+	Req    record.DeleteRecordReq
 }
 
 // EncodeDeleteRunReq encodes DeleteRunReq.
@@ -1982,7 +1983,7 @@ type SubRecordOpReq struct {
 	Header      ClientHeader
 	SubOp       SubRecordSubOp
 	ID          ulid.ULID
-	Put         statestore.PutSubRecordReq
+	Put         record.PutSubRecordReq
 	Key         string
 	Status      uint8
 	DropPayload bool
@@ -2112,9 +2113,9 @@ type MailboxOpReq struct {
 	Header  ClientHeader
 	SubOp   MailboxSubOp
 	ID      ulid.ULID
-	Append  statestore.MailboxAppendReq
-	Wait    statestore.MailboxWait
-	Closing statestore.MailboxClose
+	Append  record.MailboxAppendReq
+	Wait    record.MailboxWait
+	Closing record.MailboxClose
 	Mailbox string
 	WaitID  string
 	Data    []byte
@@ -2124,7 +2125,7 @@ type MailboxOpReq struct {
 type MailboxOpResp struct {
 	Err        WireError
 	SubOp      MailboxSubOp
-	Wake       *statestore.MailboxWake
+	Wake       *record.MailboxWake
 	HasPending bool
 }
 
@@ -2304,7 +2305,7 @@ type FinalizationClaimReq struct {
 	Header   ClientHeader
 	SubOp    FinalizationClaimSubOp
 	RouteID  ulid.ULID
-	Key      statestore.Key128
+	Key      record.Key128
 	HandleID uint64
 	// TTLMS stays in the encoding so that requests from older clients decode.
 	TTLMS int64
@@ -2482,7 +2483,7 @@ func DecodeIdemClaimResp(b []byte) (IdemClaimResp, error) {
 type IdemLookupReq struct {
 	Header    ClientHeader
 	RouteID   ulid.ULID
-	LocalKey  statestore.Key128
+	LocalKey  record.Key128
 	Namespace string
 	Key       string
 }

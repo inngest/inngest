@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -91,11 +91,11 @@ func TestTopKAndInspectTenantClusterFanoutMerge(t *testing.T) {
 
 	// 4. Run + Idem traffic for tenant-run-idem.
 	runID := ulid.Make()
-	_, err = tc.storeClient.CreateRecord(ctx, statestore.CreateRecordReq{
+	_, err = tc.storeClient.CreateRecord(ctx, record.CreateRecordReq{
 		ID:   runID,
-		Meta: statestore.RecordMeta{ID: runID, Body: []byte(`{"state":"ok"}`)},
-		Keys: statestore.RecordKeys{
-			GlobalKey: &statestore.GlobalKeyRef{Namespace: "tenant-run-idem", Key: "idem-key-1"},
+		Meta: record.RecordMeta{ID: runID, Body: []byte(`{"state":"ok"}`)},
+		Keys: record.RecordKeys{
+			GlobalKey: &record.GlobalKeyRef{Namespace: "tenant-run-idem", Key: "idem-key-1"},
 		},
 	})
 	require.NoError(t, err)

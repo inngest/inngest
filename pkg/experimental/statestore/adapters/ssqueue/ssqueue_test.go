@@ -19,13 +19,14 @@ import (
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution/debounce"
 	"github.com/inngest/inngest/pkg/execution/queue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	"github.com/inngest/inngest/pkg/execution/singleton"
 	"github.com/inngest/inngest/pkg/execution/state"
-	"github.com/inngest/inngest/pkg/inngest"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/util/errs"
 	"github.com/jonboulle/clockwork"
 	"github.com/oklog/ulid/v2"
@@ -1180,10 +1181,10 @@ func TestNewClusterWithKVStoreBackend(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
 
-	// Build a real in-memory pkg/statestore/kvstore.Table to verify
+	// Build a real in-memory pkg/statestore/kvengine.Table to verify
 	// NewKVStoreBackend + NewCluster wiring.
-	memEng := kvstore.NewMemEngine()
-	var kvTbl *kvstore.Table
+	memEng := kvengine.NewMemEngine()
+	var kvTbl *kvengine.Table
 	var lsn uint64
 	log := kvTestLog{
 		stage: func() uint64 { lsn++; return lsn },
@@ -1193,7 +1194,7 @@ func TestNewClusterWithKVStoreBackend(t *testing.T) {
 		},
 	}
 	var err error
-	kvTbl, err = kvstore.NewTable(kvstore.TableOptions{
+	kvTbl, err = kvengine.NewTable(kvengine.TableOptions{
 		Engine: memEng,
 		Log:    log,
 		Clock:  clk,
@@ -1225,11 +1226,11 @@ type kvTestLog struct {
 	finish func(uint64)
 }
 
-func (l kvTestLog) Stage(_ []byte) (kvstore.Staged, error) {
-	return kvstore.Staged{LSN: l.stage()}, nil
+func (l kvTestLog) Stage(_ []byte) (kvengine.Staged, error) {
+	return kvengine.Staged{LSN: l.stage()}, nil
 }
 
-func (l kvTestLog) Finish(_ context.Context, s kvstore.Staged) error {
+func (l kvTestLog) Finish(_ context.Context, s kvengine.Staged) error {
 	l.finish(s.LSN)
 	return nil
 }
@@ -1249,7 +1250,7 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 	shard, err := ssqueue.NewEmbedded(dir,
 		ssqueue.WithClock(clk),
 		ssqueue.WithMaintenanceInterval(time.Hour),
-		ssqueue.WithTableOptions(stqueue.TableOptions{
+		ssqueue.WithTableOptions(queueengine.TableOptions{
 			MaxKHot: 4,
 			MinKHot: 4,
 		}),
@@ -1425,7 +1426,7 @@ func TestSSQueue_UnleasedMutateItemByID_HotAndCold(t *testing.T) {
 	shard, err := ssqueue.NewEmbedded(dir,
 		ssqueue.WithClock(clk),
 		ssqueue.WithMaintenanceInterval(time.Hour),
-		ssqueue.WithTableOptions(stqueue.TableOptions{
+		ssqueue.WithTableOptions(queueengine.TableOptions{
 			MaxKHot: 4,
 			MinKHot: 4,
 		}),

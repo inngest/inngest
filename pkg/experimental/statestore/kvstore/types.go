@@ -5,7 +5,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storeerr"
 )
 
 const (
@@ -31,7 +31,9 @@ const (
 
 var (
 	// ErrNotFound means the key has no entry, or its entry is expired.
-	ErrNotFound = statestore.ErrNotFound
+	ErrNotFound = storeerr.ErrNotFound
+	// ErrInvalidArg means the request has a value outside the supported range.
+	ErrInvalidArg = storeerr.ErrInvalidArg
 	// ErrConflict means the expected version did not match.  nothing is
 	// written.
 	ErrConflict = errors.New("statestore/kvstore: version conflict")
@@ -111,7 +113,7 @@ type SetReq struct {
 	TTL time.Duration
 	// ExpiresAtMS is an absolute expiry in unix milliseconds.  when positive,
 	// it is used directly instead of TTL.  zero falls back to TTL.  a
-	// negative value is rejected with statestore.ErrInvalidArg.
+	// negative value is rejected with ErrInvalidArg.
 	ExpiresAtMS int64
 }
 
@@ -153,7 +155,7 @@ type PushReq struct {
 	TTL time.Duration
 	// ExpiresAtMS is an absolute expiry in unix milliseconds.  when positive,
 	// it is used directly instead of TTL.  zero falls back to TTL.  a
-	// negative value is rejected with statestore.ErrInvalidArg.
+	// negative value is rejected with ErrInvalidArg.
 	ExpiresAtMS int64
 }
 
@@ -167,7 +169,7 @@ type RemoveReq struct {
 	TTL time.Duration
 	// ExpiresAtMS is an absolute expiry in unix milliseconds.  when positive,
 	// it is used directly instead of TTL.  zero falls back to TTL.  a
-	// negative value is rejected with statestore.ErrInvalidArg.
+	// negative value is rejected with ErrInvalidArg.
 	ExpiresAtMS int64
 }
 

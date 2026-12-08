@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -552,16 +552,16 @@ func (w *livenessWriter) write(large bool) {
 	ctx, cancel := context.WithTimeout(w.cl.ctx, livenessStallTimeout)
 	defer cancel()
 	eng := w.cl.primary.eng
-	if _, err := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+	if _, err := eng.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     id,
-		Meta:   statestore.RecordMeta{ID: id},
+		Meta:   record.RecordMeta{ID: id},
 		Events: [][]byte{ev},
 	}); err != nil {
 		w.fail(fmt.Errorf("create run %d: %w", w.nextID, err))
 		return
 	}
 	if large {
-		if err := eng.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}); err != nil {
+		if err := eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: id}); err != nil {
 			w.fail(fmt.Errorf("delete run %d: %w", w.nextID, err))
 			return
 		}

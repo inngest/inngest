@@ -8,22 +8,23 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 )
 
-func embeddedCreateReq(id ulid.ULID, ns, key string) statestore.CreateRecordReq {
-	req := statestore.CreateRecordReq{
+func embeddedCreateReq(id ulid.ULID, ns, key string) record.CreateRecordReq {
+	req := record.CreateRecordReq{
 		ID: id,
-		Meta: statestore.RecordMeta{
+		Meta: record.RecordMeta{
 			ID:   id,
 			Body: []byte(`{"v":1}`),
 		},
 		Events: [][]byte{[]byte(`{"name":"embedded/test"}`)},
 	}
 	if key != "" {
-		req.Keys.GlobalKey = &statestore.GlobalKeyRef{
+		req.Keys.GlobalKey = &record.GlobalKeyRef{
 			Namespace: ns,
 			Key:       key,
 		}
@@ -70,19 +71,19 @@ func TestEmbedded_InMemoryRunAndIdemLifecycleAndSweep(t *testing.T) {
 	}
 
 	// LookupKey must find the active key on the Idem shard.
-	lk, err := c.LookupKey(ctx, statestore.GlobalKeyRef{Namespace: "acct-1", Key: "k-emb-1"}, nil)
-	if err != nil || lk.Status != statestore.TTLKeyExists || lk.Value != id1 {
+	lk, err := c.LookupKey(ctx, record.GlobalKeyRef{Namespace: "acct-1", Key: "k-emb-1"}, nil)
+	if err != nil || lk.Status != record.TTLKeyExists || lk.Value != id1 {
 		t.Fatalf("LookupKey = (%+v, %v), want Exists(%s)", lk, err, id1)
 	}
 
 	// Delete id1 and wait for async outbox tombstone propagation to Idem shard.
-	if err := c.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id1}); err != nil {
+	if err := c.DeleteRecord(ctx, record.DeleteRecordReq{ID: id1}); err != nil {
 		t.Fatalf("DeleteRecord(id1): %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		res, lErr := c.LookupKey(ctx, statestore.GlobalKeyRef{Namespace: "acct-1", Key: "k-emb-1"}, nil)
-		if lErr == nil && res.Status == statestore.TTLKeyTombstone && res.Value == id1 {
+		res, lErr := c.LookupKey(ctx, record.GlobalKeyRef{Namespace: "acct-1", Key: "k-emb-1"}, nil)
+		if lErr == nil && res.Status == record.TTLKeyTombstone && res.Value == id1 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -145,7 +146,7 @@ func TestEmbedded_PersistedRestartPreservesRunAndIdemTombstone(t *testing.T) {
 	if _, err := emb1.Client().CreateRecord(ctx, embeddedCreateReq(idLive, "acct-p", "k-live")); err != nil {
 		t.Fatalf("CreateRecord(idLive): %v", err)
 	}
-	if _, err := emb1.Client().AppendItem(ctx, statestore.AppendItemReq{
+	if _, err := emb1.Client().AppendItem(ctx, record.AppendItemReq{
 		ID:     idLive,
 		ItemID: "step-1",
 		Data:   []byte(`"persisted"`),
@@ -155,13 +156,13 @@ func TestEmbedded_PersistedRestartPreservesRunAndIdemTombstone(t *testing.T) {
 	if _, err := emb1.Client().CreateRecord(ctx, embeddedCreateReq(idDel, "acct-p", "k-del")); err != nil {
 		t.Fatalf("CreateRecord(idDel): %v", err)
 	}
-	if err := emb1.Client().DeleteRecord(ctx, statestore.DeleteRecordReq{ID: idDel}); err != nil {
+	if err := emb1.Client().DeleteRecord(ctx, record.DeleteRecordReq{ID: idDel}); err != nil {
 		t.Fatalf("DeleteRecord(idDel): %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		res, lErr := emb1.Client().LookupKey(ctx, statestore.GlobalKeyRef{Namespace: "acct-p", Key: "k-del"}, nil)
-		if lErr == nil && res.Status == statestore.TTLKeyTombstone {
+		res, lErr := emb1.Client().LookupKey(ctx, record.GlobalKeyRef{Namespace: "acct-p", Key: "k-del"}, nil)
+		if lErr == nil && res.Status == record.TTLKeyTombstone {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -177,7 +178,7 @@ func TestEmbedded_PersistedRestartPreservesRunAndIdemTombstone(t *testing.T) {
 	emb2 := openEmb()
 	defer func() { _ = emb2.Close() }()
 
-	sec, err := emb2.Client().LoadSections(ctx, idLive, statestore.SectionItems)
+	sec, err := emb2.Client().LoadSections(ctx, idLive, record.SectionItems)
 	if err != nil || string(sec.Items["step-1"]) != `"persisted"` {
 		t.Fatalf("LoadSections(idLive) after restart = (%v, %v), want step-1=\"persisted\"", sec.Items, err)
 	}
@@ -210,14 +211,14 @@ func TestEmbedded_MigrateChecksGlobalKeyClaim(t *testing.T) {
 	defer func() { _ = emb.Close() }()
 	c := emb.Client()
 
-	migrateReq := func(id ulid.ULID, key string) statestore.CreateRecordReq {
+	migrateReq := func(id ulid.ULID, key string) record.CreateRecordReq {
 		req := embeddedCreateReq(id, "acct", key)
 		req.ReplaceIfExists = true
 		return req
 	}
-	lookup := func(key string) statestore.TTLKeyResult {
+	lookup := func(key string) record.TTLKeyResult {
 		t.Helper()
-		res, err := c.LookupKey(ctx, statestore.GlobalKeyRef{
+		res, err := c.LookupKey(ctx, record.GlobalKeyRef{
 			Namespace: "acct",
 			Key:       key,
 		}, nil)
@@ -238,7 +239,7 @@ func TestEmbedded_MigrateChecksGlobalKeyClaim(t *testing.T) {
 		if _, err := c.CreateRecord(ctx, migrateReq(id, "k-free")); err != nil {
 			t.Fatalf("Migrate onto a free key: %v", err)
 		}
-		if res := lookup("k-free"); res.Status != statestore.TTLKeyExists || res.Value != id {
+		if res := lookup("k-free"); res.Status != record.TTLKeyExists || res.Value != id {
 			t.Fatalf("LookupKey(k-free) = %+v, want Exists(%s)", res, id)
 		}
 	})
@@ -248,7 +249,7 @@ func TestEmbedded_MigrateChecksGlobalKeyClaim(t *testing.T) {
 		if _, err := c.CreateRecord(ctx, embeddedCreateReq(id, "acct", "k-deleted")); err != nil {
 			t.Fatalf("CreateRecord: %v", err)
 		}
-		if err := c.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}); err != nil {
+		if err := c.DeleteRecord(ctx, record.DeleteRecordReq{ID: id}); err != nil {
 			t.Fatalf("DeleteRecord: %v", err)
 		}
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -256,7 +257,7 @@ func TestEmbedded_MigrateChecksGlobalKeyClaim(t *testing.T) {
 		if err := emb.Node().DrainTombstones(dctx); err != nil {
 			t.Fatalf("DrainTombstones: %v", err)
 		}
-		if res := lookup("k-deleted"); res.Status != statestore.TTLKeyTombstone {
+		if res := lookup("k-deleted"); res.Status != record.TTLKeyTombstone {
 			t.Fatalf("LookupKey(k-deleted) = %+v, want a tombstone", res)
 		}
 
@@ -286,7 +287,7 @@ func TestEmbedded_MigrateChecksGlobalKeyClaim(t *testing.T) {
 		if _, err := c.CreateRecord(ctx, migrateReq(other, "k-taken")); err != nil {
 			t.Fatalf("Migrate onto another run's key: %v", err)
 		}
-		if res := lookup("k-taken"); res.Status != statestore.TTLKeyExists || res.Value != owner {
+		if res := lookup("k-taken"); res.Status != record.TTLKeyExists || res.Value != owner {
 			t.Fatalf("LookupKey(k-taken) = %+v, want Exists(%s)", res, owner)
 		}
 	})

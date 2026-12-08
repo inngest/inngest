@@ -9,8 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
 )
@@ -944,7 +945,7 @@ func TestQueueFanoutPartialFailureConvergence(t *testing.T) {
 		qs := tc.nodes[sr.Primary].QueueShard(sid)
 		require.NotNil(t, qs)
 		var paused bool
-		require.NoError(t, qs.WithTable(func(qTbl *stqueue.Table) error {
+		require.NoError(t, qs.WithTable(func(qTbl *queueengine.Table) error {
 			paused = qTbl.IsScopePaused(stqueue.ScopeLevelL1, acctID)
 			return nil
 		}))

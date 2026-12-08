@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
@@ -223,7 +223,7 @@ func TestIdemOutboxRetrySurvivesTenSecondFailover(t *testing.T) {
 
 	info := engine.DeletedTombstoneInfo{
 		RunID:       rng.NewULID(uint64(clk.NowMS())),
-		GlobalKey:   statestore.GlobalKeyRef{Namespace: "acct", Key: "failover-10s-key"},
+		GlobalKey:   record.GlobalKeyRef{Namespace: "acct", Key: "failover-10s-key"},
 		ExpiresAtMS: clk.NowMS() + int64((24 * time.Hour).Milliseconds()),
 	}
 
@@ -301,19 +301,19 @@ func TestIdemOutboxEndToEndTenSecondOutage(t *testing.T) {
 	c := emb.Client()
 
 	id := rng.NewULID(uint64(clk.NowMS()))
-	if _, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+	if _, err := c.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     id,
-		Meta:   statestore.RecordMeta{ID: id, Body: []byte(`{}`)},
+		Meta:   record.RecordMeta{ID: id, Body: []byte(`{}`)},
 		Events: [][]byte{[]byte(`{}`)},
-		Keys: statestore.RecordKeys{
-			GlobalKey: &statestore.GlobalKeyRef{Namespace: "acct", Key: "e2e-10s-key"},
+		Keys: record.RecordKeys{
+			GlobalKey: &record.GlobalKeyRef{Namespace: "acct", Key: "e2e-10s-key"},
 		},
 	}); err != nil {
 		t.Fatalf("CreateRecord: %v", err)
 	}
 
 	tr.down.Store(true)
-	if err := c.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}); err != nil {
+	if err := c.DeleteRecord(ctx, record.DeleteRecordReq{ID: id}); err != nil {
 		t.Fatalf("DeleteRecord: %v", err)
 	}
 
@@ -336,11 +336,11 @@ func TestIdemOutboxEndToEndTenSecondOutage(t *testing.T) {
 		t.Fatalf("tombstone still pending after outage ended: pending=%d", p)
 	}
 
-	res, err := c.LookupKey(ctx, statestore.GlobalKeyRef{Namespace: "acct", Key: "e2e-10s-key"}, nil)
+	res, err := c.LookupKey(ctx, record.GlobalKeyRef{Namespace: "acct", Key: "e2e-10s-key"}, nil)
 	if err != nil {
 		t.Fatalf("LookupKey: %v", err)
 	}
-	if res.Status != statestore.TTLKeyTombstone {
+	if res.Status != record.TTLKeyTombstone {
 		t.Fatalf("key status = %v, want TTLKeyTombstone", res.Status)
 	}
 	if errLogs := logs.countMatching(slog.LevelError, "idem tombstone delivery failed"); errLogs != 0 {
@@ -388,7 +388,7 @@ func TestIdemOutboxRetryAbortsImmediatelyOnCancelAndClose(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		info := engine.DeletedTombstoneInfo{
 			RunID:       rng.NewULID(uint64(clk.NowMS())),
-			GlobalKey:   statestore.GlobalKeyRef{Namespace: "acct", Key: "cancel-key"},
+			GlobalKey:   record.GlobalKeyRef{Namespace: "acct", Key: "cancel-key"},
 			ExpiresAtMS: clk.NowMS() + int64(time.Hour.Milliseconds()),
 		}
 
@@ -447,19 +447,19 @@ func TestIdemOutboxRetryAbortsImmediatelyOnCancelAndClose(t *testing.T) {
 		// Enqueue outbox items AND launch a direct caller-context retry so both
 		// worker loops and direct callers are mid-sleep on a frozen SimClock.
 		id1 := rng.NewULID(uint64(clk.NowMS()))
-		if _, err := emb.Client().CreateRecord(context.Background(), statestore.CreateRecordReq{
+		if _, err := emb.Client().CreateRecord(context.Background(), record.CreateRecordReq{
 			ID:     id1,
-			Meta:   statestore.RecordMeta{ID: id1, Body: []byte(`{}`)},
+			Meta:   record.RecordMeta{ID: id1, Body: []byte(`{}`)},
 			Events: [][]byte{[]byte(`{}`)},
-			Keys: statestore.RecordKeys{
-				GlobalKey: &statestore.GlobalKeyRef{Namespace: "acct", Key: "close-worker-key"},
+			Keys: record.RecordKeys{
+				GlobalKey: &record.GlobalKeyRef{Namespace: "acct", Key: "close-worker-key"},
 			},
 		}); err != nil {
 			t.Fatalf("CreateRecord: %v", err)
 		}
 
 		tr.down.Store(true)
-		if err := emb.Client().DeleteRecord(context.Background(), statestore.DeleteRecordReq{ID: id1}); err != nil {
+		if err := emb.Client().DeleteRecord(context.Background(), record.DeleteRecordReq{ID: id1}); err != nil {
 			t.Fatalf("DeleteRecord: %v", err)
 		}
 
@@ -467,7 +467,7 @@ func TestIdemOutboxRetryAbortsImmediatelyOnCancelAndClose(t *testing.T) {
 		go func() {
 			directDone <- n.deliverIdemTombstoneWithRetry(context.Background(), engine.DeletedTombstoneInfo{
 				RunID:       rng.NewULID(uint64(clk.NowMS() + 1)),
-				GlobalKey:   statestore.GlobalKeyRef{Namespace: "acct", Key: "close-direct-key"},
+				GlobalKey:   record.GlobalKeyRef{Namespace: "acct", Key: "close-direct-key"},
 				ExpiresAtMS: clk.NowMS() + int64(time.Hour.Milliseconds()),
 			})
 		}()
@@ -613,7 +613,7 @@ func TestIdemOutboxPerShardLanesPreventCrossShardStarvation(t *testing.T) {
 	for i, k := range failingKeys {
 		n.enqueueSingleTombstone(engine.DeletedTombstoneInfo{
 			RunID:       rng.NewULID(uint64(clk.NowMS() + int64(i))),
-			GlobalKey:   statestore.GlobalKeyRef{Namespace: "acct", Key: k},
+			GlobalKey:   record.GlobalKeyRef{Namespace: "acct", Key: k},
 			ExpiresAtMS: clk.NowMS() + int64(time.Hour.Milliseconds()),
 		})
 	}
@@ -630,7 +630,7 @@ func TestIdemOutboxPerShardLanesPreventCrossShardStarvation(t *testing.T) {
 	for i, k := range healthyKeys {
 		n.enqueueSingleTombstone(engine.DeletedTombstoneInfo{
 			RunID:       rng.NewULID(uint64(clk.NowMS() + 100 + int64(i))),
-			GlobalKey:   statestore.GlobalKeyRef{Namespace: "acct", Key: k},
+			GlobalKey:   record.GlobalKeyRef{Namespace: "acct", Key: k},
 			ExpiresAtMS: clk.NowMS() + int64(time.Hour.Milliseconds()),
 		})
 	}

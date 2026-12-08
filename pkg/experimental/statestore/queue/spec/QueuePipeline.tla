@@ -3,7 +3,7 @@
  * the stage, commit, immediate volatile DRAM promotion, cold-tier spill/pop,
  * rotating 0x13 checkpoint, WAL reclaim, snapshot export, truncate,
  * crash-recovery, quarantine, and install pipeline of one Queue shard across
- * pkg/statestore/queue/, pkg/statestore/queue/cold/, and pkg/statestore/wal/.
+ * pkg/statestore/queue/, pkg/experimental/statestore/queue/engine/cold/, and pkg/experimental/statestore/wal/.
  *
  * one shard WAL contains records for one tracked queue item and for other
  * items / non-queue records.  each WAL record is an atomic, resolved,

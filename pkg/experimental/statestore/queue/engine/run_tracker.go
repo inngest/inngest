@@ -1,0 +1,1836 @@
+package engine
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"sort"
+	"sync"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+)
+
+// finalizeArenaAllocBytes returns the exact off-heap arena chunk bytes consumed
+// by a payload-free queue-generated finalize job F.
+func finalizeArenaAllocBytes() int64 {
+	return arenaChunkBytes(packedItemHeaderLen + 24)
+}
+
+type singletonLockKey struct {
+	ScopeL4 [16]byte
+	KeyHash [16]byte
+}
+
+// FinalizeSpec identifies a run whose NormalJobs count reached 0 and requires
+// a finalize job F to be enqueued in the same WAL apply.
+type FinalizeSpec struct {
+	GroupID [16]byte
+	Scope   queue.ScopePath
+}
+
+// SingletonSnapshotItem is one live non-system queue item tracked under a
+// singleton lock in a test or compatibility snapshot.
+type SingletonSnapshotItem struct {
+	ItemIDHash  queue.ItemKey
+	Scope       queue.ScopePath
+	PointerHash coldqueue.PointerHash
+	AtMS        int64
+	EnqueueLSN  uint64
+}
+
+// SingletonSnapshotEntry is one deterministically ordered singleton lock entry
+// exposed for replica parity checks and singleton tests.
+type SingletonSnapshotEntry struct {
+	ScopeL4 [16]byte
+	KeyHash [16]byte
+	GroupID [16]byte
+	Items   []SingletonSnapshotItem
+}
+
+// RunTrackerSnapshotItem is one counted normal item of a tracked run serialized
+// in 0x13 checkpoints.
+type RunTrackerSnapshotItem struct {
+	ItemIDHash  queue.ItemKey
+	PointerHash coldqueue.PointerHash
+}
+
+// RunTrackerSnapshotEntry is one deterministically ordered tracked run entry
+// serialized in 0x13 checkpoints and compared across replicas.
+type RunTrackerSnapshotEntry struct {
+	GroupID                   [16]byte
+	Scope                     queue.ScopePath
+	FinalizeOnEmpty           bool
+	Finalizing                bool
+	SawEnqueueWhileFinalizing bool
+	HasSingleton              bool
+	SingletonKey              [16]byte
+	Items                     []RunTrackerSnapshotItem
+}
+
+// Zero-GC-scan (100% scalar / noscan) slab slots.  all indices are 1-based;
+// 0 is the nil sentinel.
+
+type scopeSlot struct {
+	Scope    queue.ScopePath // 64 B (L1..L4 interned once per function)
+	HeadRun  uint32          //  4 B -> intrusive DLL of tracked runs under this L4
+	RefCnt   uint32          //  4 B -> active tracked runs referencing this scope
+	NextFree uint32          //  4 B -> free-list link when RefCnt == 0
+	_        uint32          //  4 B alignment (80 B flat, noscan)
+}
+
+type ptrSlot struct {
+	Hash     coldqueue.PointerHash // 16 B
+	HeadItem uint32                //  4 B -> intrusive DLL of counted items on this pointer
+	Count    uint32                //  4 B -> active items on this pointer
+	NextFree uint32                //  4 B -> free-list link when Count == 0
+	_        uint32                //  4 B alignment (32 B flat, noscan)
+}
+
+type trackedRun struct {
+	GroupID                   [16]byte // 16 B
+	ScopeIdx                  uint32   //  4 B -> 1-based index into scopes[]
+	ScopePrev                 uint32   //  4 B -> intrusive DLL per L4 scope
+	ScopeNext                 uint32   //  4 B -> intrusive DLL per L4 scope (reused as NextFree when !inUse)
+	HeadItem                  uint32   //  4 B -> intrusive DLL into items[] (0 = no normal jobs)
+	NormalJobs                uint32   //  4 B -> exact live normal counted jobs (excluding F)
+	LockIdx                   uint32   //  4 B -> 0 if no singleton lock; else 1-based index into locks[]
+	FinalizeOnEmpty           bool     //  1 B -> enqueue F when NormalJobs reaches 0
+	Finalizing                bool     //  1 B -> F is currently live in the queue
+	inUse                     bool     //  1 B -> true while allocated
+	SawEnqueueWhileFinalizing bool     //  1 B -> real normal-item add occurred while Finalizing (44 B flat, noscan)
+}
+
+type itemNode struct {
+	ItemHash queue.ItemKey // 16 B
+	RunIdx   uint32        //  4 B -> 1-based owner runs[RunIdx] (0 when on free list)
+	PtrIdx   uint32        //  4 B -> 1-based ptrs[PtrIdx]
+	RunPrev  uint32        //  4 B -> intrusive DLL within owner run
+	RunNext  uint32        //  4 B -> intrusive DLL within owner run (reused as NextFree when RunIdx == 0)
+	PtrPrev  uint32        //  4 B -> intrusive DLL within pointer
+	PtrNext  uint32        //  4 B -> intrusive DLL within pointer (40 B flat, noscan)
+}
+
+type singletonLockSlot struct {
+	ScopeL4  [16]byte // 16 B
+	KeyHash  [16]byte // 16 B
+	RunIdx   uint32   //  4 B -> 1-based owner run (0 when on free list)
+	NextFree uint32   //  4 B -> free-list link when RunIdx == 0 (40 B flat, noscan)
+}
+
+// runTracker maintains deterministic, WAL-replicated run membership for both
+// FinalizeOnEmpty runs and atomic singleton locks per queue shard.  it is NEVER
+// modified by non-WAL cold tiering operations (spill, refill, TrimDeadHead,
+// TrimDeadWheel, Defrag, Scrub).
+//
+// every slice element and map key/value is 100% scalar (noscan), so Go's GC
+// performs zero pointer scanning on the slabs or maps.
+//
+// runTracker.mu is a strict leaf RWMutex (never acquires any other lock).
+type runTracker struct {
+	mu sync.RWMutex
+
+	scopes        []scopeSlot
+	scopeFreeHead uint32
+	scopeActive   uint32
+	scopeIdx      map[[16]byte]uint32
+
+	ptrs        []ptrSlot
+	ptrFreeHead uint32
+	ptrActive   uint32
+	ptrIdx      map[coldqueue.PointerHash]uint32
+
+	runs        []trackedRun
+	runFreeHead uint32
+	runActive   uint32
+	runIdx      map[[16]byte]uint32
+
+	items        []itemNode
+	itemFreeHead uint32
+	itemActive   uint32
+	itemToIdx    map[queue.ItemKey]uint32
+
+	locks        []singletonLockSlot
+	lockFreeHead uint32
+	lockActive   uint32
+	lockIdx      map[singletonLockKey]uint32
+
+	// unfinalizedCount is the exact count of tracked runs with
+	// FinalizeOnEmpty && !Finalizing.
+	unfinalizedCount uint32
+
+	// foeCount is the exact count of tracked runs with FinalizeOnEmpty.
+	foeCount uint32
+
+	// digest is the sum of one hash per tracked run and one hash per counted
+	// job.  it depends only on the tracked state and not on slab layout, so
+	// replicas that applied the same records have the same digest.
+	digest trackerDigest
+
+	// digestLSN is the LSN of the last applied OpTrackerDigest record and
+	// digestAt is the digest at that record.  Clear and Restore reset them, so
+	// a replica compares digests only at records it applied itself.
+	digestLSN uint64
+	digestAt  trackerDigest
+
+	// onCorrupt receives each anomaly that the tracker finds during apply.
+	// the Table sets it to count the anomaly.  it runs with mu locked and must
+	// not take a lock.
+	onCorrupt func(kind uint8, groupID [16]byte, err error)
+}
+
+// trackerDigest is a 128-bit multiset hash of the run tracker state.
+type trackerDigest [2]uint64
+
+func (d *trackerDigest) add(h trackerDigest) {
+	d[0] += h[0]
+	d[1] += h[1]
+}
+
+func (d *trackerDigest) sub(h trackerDigest) {
+	d[0] -= h[0]
+	d[1] -= h[1]
+}
+
+func digestMix(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+func digestOf(tag uint64, a, b, c [16]byte, flags uint64) trackerDigest {
+	words := [8]uint64{
+		binary.LittleEndian.Uint64(a[0:8]),
+		binary.LittleEndian.Uint64(a[8:16]),
+		binary.LittleEndian.Uint64(b[0:8]),
+		binary.LittleEndian.Uint64(b[8:16]),
+		binary.LittleEndian.Uint64(c[0:8]),
+		binary.LittleEndian.Uint64(c[8:16]),
+		flags,
+		tag,
+	}
+	h0 := uint64(0x9e3779b97f4a7c15)
+	h1 := uint64(0xc2b2ae3d27d4eb4f)
+	for _, w := range words {
+		h0 = digestMix(h0 ^ w)
+		h1 = digestMix(h1 + w*0xff51afd7ed558ccd)
+	}
+	return trackerDigest{h0, h1}
+}
+
+// runDigestLocked returns the digest term of run rIdx.  it covers GroupID,
+// Scope.L4, the run flags, and the singleton lock key.
+func (r *runTracker) runDigestLocked(rIdx uint32) trackerDigest {
+	run := r.runAt(rIdx)
+	var flags uint64
+	if run.FinalizeOnEmpty {
+		flags |= 1
+	}
+	if run.Finalizing {
+		flags |= 2
+	}
+	if run.SawEnqueueWhileFinalizing {
+		flags |= 4
+	}
+	var lockKey [16]byte
+	if run.LockIdx != 0 {
+		flags |= 8
+		lockKey = r.lockAt(run.LockIdx).KeyHash
+	}
+	return digestOf(1, run.GroupID, r.scopeAt(run.ScopeIdx).Scope.L4, lockKey, flags)
+}
+
+// itemDigestLocked returns the digest term of counted job iIdx.  it covers the
+// job key, the owning GroupID, and the job's pointer.
+func (r *runTracker) itemDigestLocked(iIdx uint32) trackerDigest {
+	it := r.itemAt(iIdx)
+	return digestOf(2, it.ItemHash, r.runAt(it.RunIdx).GroupID, [16]byte(r.ptrAt(it.PtrIdx).Hash), 0)
+}
+
+// updateRunLocked applies fn to run rIdx and keeps the digest in step with
+// the run's flags.
+func (r *runTracker) updateRunLocked(rIdx uint32, fn func(run *trackedRun)) {
+	r.digest.sub(r.runDigestLocked(rIdx))
+	fn(r.runAt(rIdx))
+	r.digest.add(r.runDigestLocked(rIdx))
+}
+
+func newRunTracker() *runTracker {
+	return &runTracker{
+		scopeIdx:  make(map[[16]byte]uint32),
+		ptrIdx:    make(map[coldqueue.PointerHash]uint32),
+		runIdx:    make(map[[16]byte]uint32),
+		itemToIdx: make(map[queue.ItemKey]uint32),
+		lockIdx:   make(map[singletonLockKey]uint32),
+	}
+}
+
+func (r *runTracker) scopeAt(idx uint32) *scopeSlot        { return &r.scopes[idx-1] }
+func (r *runTracker) ptrAt(idx uint32) *ptrSlot            { return &r.ptrs[idx-1] }
+func (r *runTracker) runAt(idx uint32) *trackedRun         { return &r.runs[idx-1] }
+func (r *runTracker) itemAt(idx uint32) *itemNode          { return &r.items[idx-1] }
+func (r *runTracker) lockAt(idx uint32) *singletonLockSlot { return &r.locks[idx-1] }
+
+func (r *runTracker) internScopeLocked(scope queue.ScopePath) uint32 {
+	if sIdx, ok := r.scopeIdx[scope.L4]; ok {
+		sl := r.scopeAt(sIdx)
+		sl.RefCnt++
+		var zero [16]byte
+		if sl.Scope.L1 == zero && scope.L1 != zero {
+			sl.Scope.L1 = scope.L1
+		}
+		if sl.Scope.L2 == zero && scope.L2 != zero {
+			sl.Scope.L2 = scope.L2
+		}
+		if sl.Scope.L3 == zero && scope.L3 != zero {
+			sl.Scope.L3 = scope.L3
+		}
+		return sIdx
+	}
+	var sIdx uint32
+	if r.scopeFreeHead != 0 {
+		sIdx = r.scopeFreeHead
+		r.scopeFreeHead = r.scopes[sIdx-1].NextFree
+		r.scopes[sIdx-1] = scopeSlot{Scope: scope, RefCnt: 1}
+	} else {
+		r.scopes = append(r.scopes, scopeSlot{Scope: scope, RefCnt: 1})
+		sIdx = uint32(len(r.scopes))
+	}
+	r.scopeActive++
+	r.scopeIdx[scope.L4] = sIdx
+	return sIdx
+}
+
+func (r *runTracker) releaseScopeRefLocked(sIdx uint32) {
+	sl := r.scopeAt(sIdx)
+	sl.RefCnt--
+	if sl.RefCnt == 0 {
+		delete(r.scopeIdx, sl.Scope.L4)
+		r.scopes[sIdx-1] = scopeSlot{NextFree: r.scopeFreeHead}
+		r.scopeFreeHead = sIdx
+		r.scopeActive--
+	}
+}
+
+func (r *runTracker) internPtrLocked(hash coldqueue.PointerHash) uint32 {
+	if pIdx, ok := r.ptrIdx[hash]; ok {
+		return pIdx
+	}
+	var pIdx uint32
+	if r.ptrFreeHead != 0 {
+		pIdx = r.ptrFreeHead
+		r.ptrFreeHead = r.ptrs[pIdx-1].NextFree
+		r.ptrs[pIdx-1] = ptrSlot{Hash: hash}
+	} else {
+		r.ptrs = append(r.ptrs, ptrSlot{Hash: hash})
+		pIdx = uint32(len(r.ptrs))
+	}
+	r.ptrActive++
+	r.ptrIdx[hash] = pIdx
+	return pIdx
+}
+
+func (r *runTracker) freePtrLocked(pIdx uint32) {
+	pl := r.ptrAt(pIdx)
+	delete(r.ptrIdx, pl.Hash)
+	r.ptrs[pIdx-1] = ptrSlot{NextFree: r.ptrFreeHead}
+	r.ptrFreeHead = pIdx
+	r.ptrActive--
+}
+
+func (r *runTracker) allocRunLocked(groupID [16]byte, scope queue.ScopePath, finalizeOnEmpty bool) uint32 {
+	sIdx := r.internScopeLocked(scope)
+	var rIdx uint32
+	if r.runFreeHead != 0 {
+		rIdx = r.runFreeHead
+		r.runFreeHead = r.runs[rIdx-1].ScopeNext
+		r.runs[rIdx-1] = trackedRun{}
+	} else {
+		r.runs = append(r.runs, trackedRun{})
+		rIdx = uint32(len(r.runs))
+	}
+	r.runActive++
+	run := r.runAt(rIdx)
+	run.GroupID = groupID
+	run.ScopeIdx = sIdx
+	run.FinalizeOnEmpty = finalizeOnEmpty
+	run.inUse = true
+
+	// link at head of scopes[sIdx].HeadRun DLL.
+	sl := r.scopeAt(sIdx)
+	oldHead := sl.HeadRun
+	run.ScopePrev = 0
+	run.ScopeNext = oldHead
+	if oldHead != 0 {
+		r.runAt(oldHead).ScopePrev = rIdx
+	}
+	sl.HeadRun = rIdx
+
+	r.runIdx[groupID] = rIdx
+	if finalizeOnEmpty {
+		r.unfinalizedCount++
+		r.foeCount++
+	}
+	r.digest.add(r.runDigestLocked(rIdx))
+	return rIdx
+}
+
+func (r *runTracker) freeRunLocked(rIdx uint32) {
+	run := r.runAt(rIdx)
+	r.digest.sub(r.runDigestLocked(rIdx))
+	if run.FinalizeOnEmpty {
+		r.foeCount--
+	}
+	sIdx := run.ScopeIdx
+	sl := r.scopeAt(sIdx)
+
+	// unlink from scopes[sIdx].HeadRun DLL.
+	if run.ScopePrev != 0 {
+		r.runAt(run.ScopePrev).ScopeNext = run.ScopeNext
+	} else {
+		sl.HeadRun = run.ScopeNext
+	}
+	if run.ScopeNext != 0 {
+		r.runAt(run.ScopeNext).ScopePrev = run.ScopePrev
+	}
+
+	delete(r.runIdx, run.GroupID)
+	r.runs[rIdx-1] = trackedRun{ScopeNext: r.runFreeHead}
+	r.runFreeHead = rIdx
+	r.runActive--
+	r.releaseScopeRefLocked(sIdx)
+}
+
+func (r *runTracker) allocLockLocked(lk singletonLockKey, rIdx uint32) uint32 {
+	r.digest.sub(r.runDigestLocked(rIdx))
+	var lIdx uint32
+	if r.lockFreeHead != 0 {
+		lIdx = r.lockFreeHead
+		r.lockFreeHead = r.locks[lIdx-1].NextFree
+		r.locks[lIdx-1] = singletonLockSlot{ScopeL4: lk.ScopeL4, KeyHash: lk.KeyHash, RunIdx: rIdx}
+	} else {
+		r.locks = append(r.locks, singletonLockSlot{ScopeL4: lk.ScopeL4, KeyHash: lk.KeyHash, RunIdx: rIdx})
+		lIdx = uint32(len(r.locks))
+	}
+	r.lockActive++
+	r.lockIdx[lk] = lIdx
+	r.runAt(rIdx).LockIdx = lIdx
+	r.digest.add(r.runDigestLocked(rIdx))
+	return lIdx
+}
+
+func (r *runTracker) releaseLockOnlyLocked(rIdx uint32) {
+	run := r.runAt(rIdx)
+	lIdx := run.LockIdx
+	if lIdx == 0 {
+		return
+	}
+	r.digest.sub(r.runDigestLocked(rIdx))
+	ls := r.lockAt(lIdx)
+	lk := singletonLockKey{ScopeL4: ls.ScopeL4, KeyHash: ls.KeyHash}
+	if cur, ok := r.lockIdx[lk]; ok && cur == lIdx {
+		delete(r.lockIdx, lk)
+	}
+	r.locks[lIdx-1] = singletonLockSlot{NextFree: r.lockFreeHead}
+	r.lockFreeHead = lIdx
+	r.lockActive--
+	run.LockIdx = 0
+	r.digest.add(r.runDigestLocked(rIdx))
+}
+
+func (r *runTracker) addItemLocked(rIdx uint32, itemHash queue.ItemKey, ptrHash coldqueue.PointerHash) bool {
+	if existingIdx, ok := r.itemToIdx[itemHash]; ok {
+		it := r.itemAt(existingIdx)
+		if it.RunIdx == rIdx {
+			r.relinkItemPtrLocked(existingIdx, ptrHash)
+			return false
+		}
+		// a job counted under another run means the tracker missed a removal.
+		// the job moves to rIdx.  an old FinalizeOnEmpty run left with no jobs
+		// stays tracked with no F, and the reconcile pass enqueues its F.
+		oldRIdx := r.unlinkItemFromBothLocked(existingIdx, true)
+		oldRun := r.runAt(oldRIdx)
+		if r.onCorrupt != nil {
+			r.onCorrupt(RunTrackerAnomalyCrossRunAdd, oldRun.GroupID, fmt.Errorf("job %x counted under run %x was added to run %x", itemHash, oldRun.GroupID, r.runAt(rIdx).GroupID))
+		}
+		if oldRun.NormalJobs == 0 {
+			if oldRun.LockIdx != 0 {
+				r.releaseLockOnlyLocked(oldRIdx)
+			}
+			if !oldRun.Finalizing && !oldRun.FinalizeOnEmpty {
+				r.freeRunLocked(oldRIdx)
+			}
+		}
+	}
+
+	pIdx := r.internPtrLocked(ptrHash)
+	var iIdx uint32
+	if r.itemFreeHead != 0 {
+		iIdx = r.itemFreeHead
+		r.itemFreeHead = r.items[iIdx-1].RunNext
+		r.items[iIdx-1] = itemNode{}
+	} else {
+		r.items = append(r.items, itemNode{})
+		iIdx = uint32(len(r.items))
+	}
+	r.itemActive++
+
+	it := r.itemAt(iIdx)
+	it.ItemHash = itemHash
+	it.RunIdx = rIdx
+	it.PtrIdx = pIdx
+
+	// link at head of run.HeadItem DLL.
+	run := r.runAt(rIdx)
+	oldRunHead := run.HeadItem
+	it.RunPrev = 0
+	it.RunNext = oldRunHead
+	if oldRunHead != 0 {
+		r.itemAt(oldRunHead).RunPrev = iIdx
+	}
+	run.HeadItem = iIdx
+	run.NormalJobs++
+
+	// link at head of ptr.HeadItem DLL.
+	pl := r.ptrAt(pIdx)
+	oldPtrHead := pl.HeadItem
+	it.PtrPrev = 0
+	it.PtrNext = oldPtrHead
+	if oldPtrHead != 0 {
+		r.itemAt(oldPtrHead).PtrPrev = iIdx
+	}
+	pl.HeadItem = iIdx
+	pl.Count++
+
+	r.itemToIdx[itemHash] = iIdx
+	r.digest.add(r.itemDigestLocked(iIdx))
+	return true
+}
+
+func (r *runTracker) relinkItemPtrLocked(iIdx uint32, newPtrHash coldqueue.PointerHash) {
+	it := r.itemAt(iIdx)
+	oldPIdx := it.PtrIdx
+	oldPL := r.ptrAt(oldPIdx)
+	if oldPL.Hash == newPtrHash {
+		return
+	}
+	r.digest.sub(r.itemDigestLocked(iIdx))
+	// unlink from old ptr DLL.
+	if it.PtrPrev != 0 {
+		r.itemAt(it.PtrPrev).PtrNext = it.PtrNext
+	} else {
+		oldPL.HeadItem = it.PtrNext
+	}
+	if it.PtrNext != 0 {
+		r.itemAt(it.PtrNext).PtrPrev = it.PtrPrev
+	}
+	oldPL.Count--
+	if oldPL.Count == 0 {
+		r.freePtrLocked(oldPIdx)
+	}
+
+	// link into new ptr DLL.
+	newPIdx := r.internPtrLocked(newPtrHash)
+	newPL := r.ptrAt(newPIdx)
+	oldHead := newPL.HeadItem
+	it.PtrIdx = newPIdx
+	it.PtrPrev = 0
+	it.PtrNext = oldHead
+	if oldHead != 0 {
+		r.itemAt(oldHead).PtrPrev = iIdx
+	}
+	newPL.HeadItem = iIdx
+	newPL.Count++
+	r.digest.add(r.itemDigestLocked(iIdx))
+}
+
+// unlinkItemFromBothLocked removes iIdx from its run DLL, its ptr DLL,
+// itemToIdx, and frees the itemNode slot.  returns the owning rIdx.
+func (r *runTracker) unlinkItemFromBothLocked(iIdx uint32, unlinkPtr bool) uint32 {
+	r.digest.sub(r.itemDigestLocked(iIdx))
+	it := r.itemAt(iIdx)
+	rIdx := it.RunIdx
+	pIdx := it.PtrIdx
+	itemHash := it.ItemHash
+
+	// unlink from run DLL.
+	run := r.runAt(rIdx)
+	if it.RunPrev != 0 {
+		r.itemAt(it.RunPrev).RunNext = it.RunNext
+	} else {
+		run.HeadItem = it.RunNext
+	}
+	if it.RunNext != 0 {
+		r.itemAt(it.RunNext).RunPrev = it.RunPrev
+	}
+	run.NormalJobs--
+
+	// unlink from ptr DLL when requested (OnCancelPointer frees the whole ptrSlot in bulk).
+	if unlinkPtr {
+		pl := r.ptrAt(pIdx)
+		if it.PtrPrev != 0 {
+			r.itemAt(it.PtrPrev).PtrNext = it.PtrNext
+		} else {
+			pl.HeadItem = it.PtrNext
+		}
+		if it.PtrNext != 0 {
+			r.itemAt(it.PtrNext).PtrPrev = it.PtrPrev
+		}
+		pl.Count--
+		if pl.Count == 0 {
+			r.freePtrLocked(pIdx)
+		}
+	}
+
+	delete(r.itemToIdx, itemHash)
+	r.items[iIdx-1] = itemNode{RunNext: r.itemFreeHead}
+	r.itemFreeHead = iIdx
+	r.itemActive--
+	return rIdx
+}
+
+func (r *runTracker) clearRunItemsLocked(rIdx uint32) {
+	run := r.runAt(rIdx)
+	cur := run.HeadItem
+	for cur != 0 {
+		r.digest.sub(r.itemDigestLocked(cur))
+		it := r.itemAt(cur)
+		next := it.RunNext
+		pIdx := it.PtrIdx
+		pl := r.ptrAt(pIdx)
+		if it.PtrPrev != 0 {
+			r.itemAt(it.PtrPrev).PtrNext = it.PtrNext
+		} else {
+			pl.HeadItem = it.PtrNext
+		}
+		if it.PtrNext != 0 {
+			r.itemAt(it.PtrNext).PtrPrev = it.PtrPrev
+		}
+		pl.Count--
+		if pl.Count == 0 {
+			r.freePtrLocked(pIdx)
+		}
+		delete(r.itemToIdx, it.ItemHash)
+		r.items[cur-1] = itemNode{RunNext: r.itemFreeHead}
+		r.itemFreeHead = cur
+		r.itemActive--
+		cur = next
+	}
+	run.HeadItem = 0
+	run.NormalJobs = 0
+}
+
+// onRunReachedZeroLocked runs when NormalJobs reaches 0.
+//   - releases singleton lock immediately (decoupled from F).
+//   - if FinalizeOnEmpty && !Finalizing: sets Finalizing = true, decrements
+//     unfinalizedCount, and appends a FinalizeSpec to toFinalize.
+//   - if !FinalizeOnEmpty && !Finalizing: frees the trackedRun immediately.
+func (r *runTracker) onRunReachedZeroLocked(rIdx uint32, toFinalize *[]FinalizeSpec) {
+	run := r.runAt(rIdx)
+	if run.LockIdx != 0 {
+		r.releaseLockOnlyLocked(rIdx)
+	}
+	if run.FinalizeOnEmpty {
+		if !run.Finalizing {
+			r.updateRunLocked(rIdx, func(run *trackedRun) {
+				run.Finalizing = true
+				run.SawEnqueueWhileFinalizing = false
+			})
+			r.unfinalizedCount--
+			*toFinalize = append(*toFinalize, FinalizeSpec{
+				GroupID: run.GroupID,
+				Scope:   r.scopeAt(run.ScopeIdx).Scope,
+			})
+		}
+		return
+	}
+	if !run.Finalizing {
+		r.freeRunLocked(rIdx)
+	}
+}
+
+func (r *runTracker) compactIfEmptyLocked() {
+	if r.runActive != 0 || r.itemActive != 0 || r.lockActive != 0 || r.scopeActive != 0 || r.ptrActive != 0 {
+		return
+	}
+	if cap(r.runs) <= 1024 && cap(r.items) <= 1024 && cap(r.locks) <= 1024 && cap(r.scopes) <= 1024 && cap(r.ptrs) <= 1024 {
+		return
+	}
+	r.resetLocked()
+}
+
+func (r *runTracker) resetLocked() {
+	r.scopes = nil
+	r.scopeFreeHead = 0
+	r.scopeActive = 0
+	r.scopeIdx = make(map[[16]byte]uint32)
+
+	r.ptrs = nil
+	r.ptrFreeHead = 0
+	r.ptrActive = 0
+	r.ptrIdx = make(map[coldqueue.PointerHash]uint32)
+
+	r.runs = nil
+	r.runFreeHead = 0
+	r.runActive = 0
+	r.runIdx = make(map[[16]byte]uint32)
+
+	r.items = nil
+	r.itemFreeHead = 0
+	r.itemActive = 0
+	r.itemToIdx = make(map[queue.ItemKey]uint32)
+
+	r.locks = nil
+	r.lockFreeHead = 0
+	r.lockActive = 0
+	r.lockIdx = make(map[singletonLockKey]uint32)
+
+	r.unfinalizedCount = 0
+	r.foeCount = 0
+	r.digest = trackerDigest{}
+	r.digestLSN = 0
+	r.digestAt = trackerDigest{}
+}
+
+// runTrackerCompactMaxActive is the largest number of live runs plus counted
+// jobs that CompactIfSparse rebuilds.  the rebuild locks mu, and apply waits
+// on mu, so a larger rebuild adds its whole duration to apply latency.  above
+// this size the slabs keep their capacity until the tracker gets smaller.
+const runTrackerCompactMaxActive = 1 << 15
+
+// CompactIfSparse shrinks backing slabs and maps after burst peaks when empty
+// or when active counts fall below 1/8 of slab capacity (> 1024).  it does not
+// rebuild a tracker with more than runTrackerCompactMaxActive live runs and
+// jobs, so the time it locks mu stays bounded.
+func (r *runTracker) CompactIfSparse() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.runActive == 0 && r.itemActive == 0 && r.lockActive == 0 && r.scopeActive == 0 && r.ptrActive == 0 {
+		r.compactIfEmptyLocked()
+		return
+	}
+	if int(r.runActive)+int(r.itemActive) > runTrackerCompactMaxActive {
+		return
+	}
+	sparse := (cap(r.runs) > 1024 && int(r.runActive)*8 < cap(r.runs)) ||
+		(cap(r.items) > 1024 && int(r.itemActive)*8 < cap(r.items)) ||
+		(cap(r.locks) > 1024 && int(r.lockActive)*8 < cap(r.locks)) ||
+		(cap(r.scopes) > 1024 && int(r.scopeActive)*8 < cap(r.scopes)) ||
+		(cap(r.ptrs) > 1024 && int(r.ptrActive)*8 < cap(r.ptrs))
+	if !sparse {
+		return
+	}
+	r.compactRebuildLocked()
+}
+
+// compactRebuildLocked rebuilds every slab and map at its live size.  it
+// takes time in proportion to n log n for n live runs and jobs.
+func (r *runTracker) compactRebuildLocked() {
+	snap := r.snapshotLocked()
+	tmp := newRunTracker()
+	if err := tmp.restoreLocked(snap); err != nil {
+		return
+	}
+	r.scopes = tmp.scopes
+	r.scopeFreeHead = tmp.scopeFreeHead
+	r.scopeActive = tmp.scopeActive
+	r.scopeIdx = tmp.scopeIdx
+
+	r.ptrs = tmp.ptrs
+	r.ptrFreeHead = tmp.ptrFreeHead
+	r.ptrActive = tmp.ptrActive
+	r.ptrIdx = tmp.ptrIdx
+
+	r.runs = tmp.runs
+	r.runFreeHead = tmp.runFreeHead
+	r.runActive = tmp.runActive
+	r.runIdx = tmp.runIdx
+
+	r.items = tmp.items
+	r.itemFreeHead = tmp.itemFreeHead
+	r.itemActive = tmp.itemActive
+	r.itemToIdx = tmp.itemToIdx
+
+	r.locks = tmp.locks
+	r.lockFreeHead = tmp.lockFreeHead
+	r.lockActive = tmp.lockActive
+	r.lockIdx = tmp.lockIdx
+
+	r.unfinalizedCount = tmp.unfinalizedCount
+	r.foeCount = tmp.foeCount
+	r.digest = tmp.digest
+}
+
+// UnfinalizedCount returns the number of tracked runs with
+// FinalizeOnEmpty && !Finalizing.
+func (r *runTracker) UnfinalizedCount() uint32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.unfinalizedCount
+}
+
+// HasFinalizeOnEmpty reports whether groupID is already tracked with
+// FinalizeOnEmpty set.
+func (r *runTracker) HasFinalizeOnEmpty(groupID [16]byte) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return false
+	}
+	return r.runAt(rIdx).FinalizeOnEmpty
+}
+
+// InspectRun returns the tracked run state for groupID (optionally filtered by
+// non-zero scopeL4).
+func (r *runTracker) InspectRun(scopeL4, groupID [16]byte) queue.InspectRunResp {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return queue.InspectRunResp{}
+	}
+	run := r.runAt(rIdx)
+	var zero [16]byte
+	if scopeL4 != zero && r.scopeAt(run.ScopeIdx).Scope.L4 != scopeL4 {
+		return queue.InspectRunResp{}
+	}
+	return queue.InspectRunResp{
+		NormalJobs:   run.NormalJobs,
+		Finalizing:   run.Finalizing,
+		Tracked:      true,
+		HasSingleton: run.LockIdx != 0,
+	}
+}
+
+// CheckCanAcquire checks whether groupID can take lk without mutating state.
+// returns ErrInvalidArg if groupID is already tracked under a different Scope.L4,
+// or ErrSingletonExists if a different groupID owns lk, or if groupID already
+// owns a different singleton lock key.
+func (r *runTracker) CheckCanAcquire(lk singletonLockKey, groupID [16]byte) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if rIdx, ok := r.runIdx[groupID]; ok {
+		run := r.runAt(rIdx)
+		if r.scopeAt(run.ScopeIdx).Scope.L4 != lk.ScopeL4 {
+			return queue.ErrInvalidArg
+		}
+	}
+	if lIdx, ok := r.lockIdx[lk]; ok {
+		owner := r.runAt(r.lockAt(lIdx).RunIdx).GroupID
+		if owner != groupID {
+			return queue.ErrSingletonExists
+		}
+		return nil
+	}
+	if rIdx, ok := r.runIdx[groupID]; ok {
+		run := r.runAt(rIdx)
+		if run.LockIdx != 0 {
+			ls := r.lockAt(run.LockIdx)
+			if ls.ScopeL4 != lk.ScopeL4 || ls.KeyHash != lk.KeyHash {
+				return queue.ErrSingletonExists
+			}
+		}
+	}
+	return nil
+}
+
+// commitLeaseKeepsRunAliveLocked reports whether at least one successor in
+// succs will be counted into run by OnEnqueue, keeping run alive across an
+// atomic CommitLease without dropping NormalJobs through 0.
+func (r *runTracker) commitLeaseKeepsRunAliveLocked(run *trackedRun, succs []Mutation) bool {
+	owner := run.GroupID
+	ownerL4 := r.scopeAt(run.ScopeIdx).Scope.L4
+	for i := range succs {
+		s := &succs[i]
+		if s.Flags&queue.ItemFlagFinalize != 0 {
+			continue
+		}
+		if s.GroupID == owner &&
+			s.Pointer.Scope.L4 == ownerL4 &&
+			(run.FinalizeOnEmpty || s.HasSingletonKey || s.TrackSingleton) {
+			return true
+		}
+	}
+	return false
+}
+
+// CommitLeaseKeepsRunAlive reports whether ackItem is currently tracked and at
+// least one successor in succs will be counted into ackItem's run on enqueue,
+// keeping the run alive across an atomic CommitLease.
+func (r *runTracker) CommitLeaseKeepsRunAlive(ackItem queue.ItemKey, succs []Mutation) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	iIdx, ok := r.itemToIdx[ackItem]
+	if !ok {
+		return false
+	}
+	run := r.runAt(r.itemAt(iIdx).RunIdx)
+	return r.commitLeaseKeepsRunAliveLocked(run, succs)
+}
+
+// ValidateCommitLease checks whether all successor mutations in an atomic
+// CommitLease can acquire their requested singleton locks, accounting for
+// whether acking ackItem will release its lock and checking intra-batch
+// conflicts between successors.
+func (r *runTracker) ValidateCommitLease(ackItem queue.ItemKey, ackGroupID [16]byte, succs []Mutation) error {
+	hasAny := false
+	for i := range succs {
+		if succs[i].HasSingletonKey {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	// determine whether acking ackItem releases its owning run's singleton lock
+	// and/or frees its trackedRun before successors are enqueued.
+	ackReleasesLock := false
+	ackFreesRun := false
+	var ackReleasedLK singletonLockKey
+	if iIdx, ok := r.itemToIdx[ackItem]; ok {
+		rIdx := r.itemAt(iIdx).RunIdx
+		run := r.runAt(rIdx)
+		if run.NormalJobs == 1 && !r.commitLeaseKeepsRunAliveLocked(run, succs) {
+			ackGroupID = run.GroupID
+			if run.LockIdx != 0 {
+				ls := r.lockAt(run.LockIdx)
+				ackReleasesLock = true
+				ackReleasedLK = singletonLockKey{ScopeL4: ls.ScopeL4, KeyHash: ls.KeyHash}
+			}
+			if !run.FinalizeOnEmpty && !run.Finalizing {
+				ackFreesRun = true
+			}
+		}
+	}
+
+	batchLocks := make(map[singletonLockKey][16]byte)
+	batchRunToLock := make(map[[16]byte]singletonLockKey)
+
+	for i := range succs {
+		if !succs[i].HasSingletonKey {
+			continue
+		}
+		lk := singletonLockKey{
+			ScopeL4: succs[i].Pointer.Scope.L4,
+			KeyHash: succs[i].SingletonKeyHash,
+		}
+		gid := succs[i].GroupID
+
+		// reject acquiring a singleton lock under a different Scope.L4 than an
+		// already-tracked run (unless acking ackItem frees that run first).
+		if rIdx, ok := r.runIdx[gid]; ok && !(ackFreesRun && gid == ackGroupID) {
+			if r.scopeAt(r.runAt(rIdx).ScopeIdx).Scope.L4 != lk.ScopeL4 {
+				return queue.ErrInvalidArg
+			}
+		}
+
+		// Check effective current owner of lk.
+		if bOwner, ok := batchLocks[lk]; ok {
+			if bOwner != gid {
+				return queue.ErrSingletonExists
+			}
+		} else if lIdx, ok := r.lockIdx[lk]; ok && !(ackReleasesLock && lk == ackReleasedLK) {
+			owner := r.runAt(r.lockAt(lIdx).RunIdx).GroupID
+			if owner != gid {
+				return queue.ErrSingletonExists
+			}
+		}
+
+		// check the effective current lock that gid owns.
+		if bLK, ok := batchRunToLock[gid]; ok {
+			if bLK.ScopeL4 != lk.ScopeL4 {
+				return queue.ErrInvalidArg
+			}
+			if bLK != lk {
+				return queue.ErrSingletonExists
+			}
+		} else if rIdx, ok := r.runIdx[gid]; ok && !(ackReleasesLock && gid == ackGroupID) {
+			run := r.runAt(rIdx)
+			if run.LockIdx != 0 {
+				ls := r.lockAt(run.LockIdx)
+				existingLK := singletonLockKey{ScopeL4: ls.ScopeL4, KeyHash: ls.KeyHash}
+				if existingLK != lk {
+					return queue.ErrSingletonExists
+				}
+			}
+		}
+
+		batchLocks[lk] = gid
+		batchRunToLock[gid] = lk
+	}
+	return nil
+}
+
+// OnConfirmFinalizeOnEmpty opts groupID into FinalizeOnEmpty tracking on
+// ConfirmLease of a flagged Start job.  idempotent if FinalizeOnEmpty is
+// already set.  returns newlyReserved == true iff this call transitioned
+// FinalizeOnEmpty from false to true (so caller reserves F's arena bytes).
+func (r *runTracker) OnConfirmFinalizeOnEmpty(
+	groupID [16]byte,
+	scope queue.ScopePath,
+	ptrHash coldqueue.PointerHash,
+	startItemHash queue.ItemKey,
+) (newlyReserved bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if rIdx, ok := r.runIdx[groupID]; ok {
+		run := r.runAt(rIdx)
+		if run.FinalizeOnEmpty {
+			return false
+		}
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.FinalizeOnEmpty = true
+		})
+		r.foeCount++
+		if !run.Finalizing {
+			r.unfinalizedCount++
+			newlyReserved = true
+		}
+		// fill full L1..L3 scope if previously partial.
+		sl := r.scopeAt(run.ScopeIdx)
+		var zero [16]byte
+		if sl.Scope.L1 == zero && scope.L1 != zero {
+			sl.Scope.L1 = scope.L1
+		}
+		if sl.Scope.L2 == zero && scope.L2 != zero {
+			sl.Scope.L2 = scope.L2
+		}
+		if sl.Scope.L3 == zero && scope.L3 != zero {
+			sl.Scope.L3 = scope.L3
+		}
+		if _, alreadyCounted := r.itemToIdx[startItemHash]; !alreadyCounted {
+			r.addItemLocked(rIdx, startItemHash, ptrHash)
+		}
+		return newlyReserved
+	}
+
+	rIdx := r.allocRunLocked(groupID, scope, true)
+	r.addItemLocked(rIdx, startItemHash, ptrHash)
+	return true
+}
+
+// OnEnqueue records a newly admitted live normal item.  Caller MUST only invoke
+// this AFTER duplicate, seenRing, tombstone, and CheckCanAcquire checks pass
+// AND the item is inserted into the queue, and NEVER for ItemFlagFinalize (F).
+func (r *runTracker) OnEnqueue(
+	lk singletonLockKey,
+	hasKey, trackSingleton bool,
+	groupID [16]byte,
+	itemHash queue.ItemKey,
+	scope queue.ScopePath,
+	ptrHash coldqueue.PointerHash,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !hasKey && r.runActive == 0 {
+		return
+	}
+
+	if hasKey {
+		if lk.ScopeL4 != scope.L4 {
+			return
+		}
+		if lIdx, ok := r.lockIdx[lk]; ok {
+			owner := r.runAt(r.lockAt(lIdx).RunIdx).GroupID
+			if owner != groupID {
+				return
+			}
+		} else {
+			if rIdx, exists := r.runIdx[groupID]; exists {
+				run := r.runAt(rIdx)
+				if scope.L4 != r.scopeAt(run.ScopeIdx).Scope.L4 {
+					return
+				}
+				if run.LockIdx != 0 {
+					ls := r.lockAt(run.LockIdx)
+					if ls.ScopeL4 != lk.ScopeL4 || ls.KeyHash != lk.KeyHash {
+						return
+					}
+				} else {
+					r.allocLockLocked(lk, rIdx)
+				}
+			} else {
+				rIdx := r.allocRunLocked(groupID, scope, false)
+				r.allocLockLocked(lk, rIdx)
+			}
+		}
+	}
+
+	rIdx, tracked := r.runIdx[groupID]
+	if !tracked {
+		return
+	}
+	run := r.runAt(rIdx)
+	// system jobs have a different Scope.L4 and NEVER count toward the run.
+	if scope.L4 != r.scopeAt(run.ScopeIdx).Scope.L4 {
+		return
+	}
+	// for FinalizeOnEmpty runs, every non-F job under the run's L4 counts
+	// automatically without requiring TrackSingleton.  for singleton-only runs,
+	// preserve the explicit HasSingletonKey / TrackSingleton opt-in.
+	if !run.FinalizeOnEmpty && !hasKey && !trackSingleton {
+		return
+	}
+	if r.addItemLocked(rIdx, itemHash, ptrHash) && run.Finalizing && !run.SawEnqueueWhileFinalizing {
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.SawEnqueueWhileFinalizing = true
+		})
+	}
+}
+
+// OnItemMoved relinks a counted item into newPtrHash in O(1).  never changes
+// NormalJobs or releases a lock.
+func (r *runTracker) OnItemMoved(itemHash queue.ItemKey, newPtrHash coldqueue.PointerHash) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	iIdx, ok := r.itemToIdx[itemHash]
+	if !ok {
+		return
+	}
+	r.relinkItemPtrLocked(iIdx, newPtrHash)
+}
+
+// OnItemRemoved idempotently removes itemHash from tracking and runs
+// onRunReachedZeroLocked when NormalJobs reaches 0.
+func (r *runTracker) OnItemRemoved(itemHash queue.ItemKey) (toFinalize []FinalizeSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	iIdx, ok := r.itemToIdx[itemHash]
+	if !ok {
+		return nil
+	}
+	rIdx := r.unlinkItemFromBothLocked(iIdx, true)
+	if r.runAt(rIdx).NormalJobs == 0 {
+		r.onRunReachedZeroLocked(rIdx, &toFinalize)
+		r.compactIfEmptyLocked()
+	}
+	return toFinalize
+}
+
+// PeekFinalizeOnItemRemoved returns the FinalizeSpec that OnItemRemoved(itemHash)
+// will emit without mutating tracker state, allowing callers to pre-allocate F's
+// arena chunk before modifying any queue state.
+func (r *runTracker) PeekFinalizeOnItemRemoved(itemHash queue.ItemKey) (FinalizeSpec, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	iIdx, ok := r.itemToIdx[itemHash]
+	if !ok {
+		return FinalizeSpec{}, false
+	}
+	run := r.runAt(r.itemAt(iIdx).RunIdx)
+	if run.NormalJobs != 1 || !run.FinalizeOnEmpty || run.Finalizing {
+		return FinalizeSpec{}, false
+	}
+	return FinalizeSpec{
+		GroupID: run.GroupID,
+		Scope:   r.scopeAt(run.ScopeIdx).Scope,
+	}, true
+}
+
+// PeekFinalizeOnCancelGroup returns the FinalizeSpec that OnCancelGroup(groupID)
+// will emit without mutating tracker state.
+func (r *runTracker) PeekFinalizeOnCancelGroup(groupID [16]byte) (FinalizeSpec, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return FinalizeSpec{}, false
+	}
+	run := r.runAt(rIdx)
+	if !run.FinalizeOnEmpty || run.Finalizing {
+		return FinalizeSpec{}, false
+	}
+	return FinalizeSpec{
+		GroupID: run.GroupID,
+		Scope:   r.scopeAt(run.ScopeIdx).Scope,
+	}, true
+}
+
+// PeekFinalizeOnCancelPointer returns the exact FinalizeSpecs that
+// OnCancelPointer(ptrHash) will emit without mutating tracker state.
+func (r *runTracker) PeekFinalizeOnCancelPointer(ptrHash coldqueue.PointerHash) []FinalizeSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	pIdx, ok := r.ptrIdx[ptrHash]
+	if !ok {
+		return nil
+	}
+	var counts map[uint32]uint32
+	for cur := r.ptrAt(pIdx).HeadItem; cur != 0; cur = r.itemAt(cur).PtrNext {
+		rIdx := r.itemAt(cur).RunIdx
+		if counts == nil {
+			counts = make(map[uint32]uint32)
+		}
+		counts[rIdx]++
+	}
+	var out []FinalizeSpec
+	for rIdx, cnt := range counts {
+		run := r.runAt(rIdx)
+		if cnt == run.NormalJobs && run.FinalizeOnEmpty && !run.Finalizing {
+			out = append(out, FinalizeSpec{
+				GroupID: run.GroupID,
+				Scope:   r.scopeAt(run.ScopeIdx).Scope,
+			})
+		}
+	}
+	return out
+}
+
+// PeekFinalizeOnBulkCancel returns the exact FinalizeSpecs that
+// OnBulkCancel(groupScope, startMS, endMS) will emit without mutating tracker state.
+func (r *runTracker) PeekFinalizeOnBulkCancel(groupScope [16]byte, startMS, endMS int64) []FinalizeSpec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	sIdx, ok := r.scopeIdx[groupScope]
+	if !ok {
+		return nil
+	}
+	var out []FinalizeSpec
+	for cur := r.scopeAt(sIdx).HeadRun; cur != 0; cur = r.runAt(cur).ScopeNext {
+		run := r.runAt(cur)
+		ts := coldqueue.GroupTimestampMS(run.GroupID)
+		if ts >= startMS && ts <= endMS && run.FinalizeOnEmpty && !run.Finalizing {
+			out = append(out, FinalizeSpec{
+				GroupID: run.GroupID,
+				Scope:   r.scopeAt(run.ScopeIdx).Scope,
+			})
+		}
+	}
+	return out
+}
+
+// OnFinalizeAcked handles AckLease of the finalize job F:
+//   - untrack (NormalJobs == 0 && !SawEnqueueWhileFinalizing): untracks the run
+//     and returns rearmed = false, reEnqueue = nil.
+//   - re-finalize (NormalJobs == 0 && SawEnqueueWhileFinalizing): a normal
+//     job J was newly added while F_1 was live and already exited before
+//     AckLease(F_1) applied.  keeps Finalizing = true, clears the bit, and
+//     returns reEnqueue != nil so the caller immediately re-enqueues F_2 by
+//     reusing F_1's arena handle directly (zero allocation, infallible).
+//   - re-arm (NormalJobs > 0): clears Finalizing and SawEnqueueWhileFinalizing,
+//     increments unfinalizedCount, and returns rearmed = true so the caller
+//     increments FinalizeRearmCount and re-reserves F's arena bytes.
+func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue *FinalizeSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return false, nil
+	}
+	run := r.runAt(rIdx)
+	if !run.Finalizing {
+		return false, nil
+	}
+	sawEnqueue := run.SawEnqueueWhileFinalizing
+	if sawEnqueue {
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.SawEnqueueWhileFinalizing = false
+		})
+	}
+	if run.NormalJobs == 0 {
+		if sawEnqueue && run.FinalizeOnEmpty {
+			spec := FinalizeSpec{
+				GroupID: run.GroupID,
+				Scope:   r.scopeAt(run.ScopeIdx).Scope,
+			}
+			return false, &spec
+		}
+		r.updateRunLocked(rIdx, func(run *trackedRun) {
+			run.Finalizing = false
+		})
+		if run.LockIdx != 0 {
+			r.releaseLockOnlyLocked(rIdx)
+		}
+		r.freeRunLocked(rIdx)
+		r.compactIfEmptyLocked()
+		return false, nil
+	}
+	r.updateRunLocked(rIdx, func(run *trackedRun) {
+		run.Finalizing = false
+	})
+	if run.FinalizeOnEmpty {
+		r.unfinalizedCount++
+		return true, nil
+	}
+	if run.LockIdx == 0 {
+		r.clearRunItemsLocked(rIdx)
+		r.freeRunLocked(rIdx)
+		r.compactIfEmptyLocked()
+	}
+	return false, nil
+}
+
+// OnCancelGroup removes all tracked normal items of groupID in O(jobs in run)
+// and runs onRunReachedZeroLocked (leaving any live F untouched).
+func (r *runTracker) OnCancelGroup(groupID [16]byte) (toFinalize []FinalizeSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return nil
+	}
+	r.clearRunItemsLocked(rIdx)
+	r.onRunReachedZeroLocked(rIdx, &toFinalize)
+	r.compactIfEmptyLocked()
+	return toFinalize
+}
+
+// OnCancelPointer removes all tracked normal items on ptrHash in O(k) and
+// runs onRunReachedZeroLocked for every run whose NormalJobs hits 0.
+func (r *runTracker) OnCancelPointer(ptrHash coldqueue.PointerHash) (toFinalize []FinalizeSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pIdx, ok := r.ptrIdx[ptrHash]
+	if !ok {
+		return nil
+	}
+	cur := r.ptrAt(pIdx).HeadItem
+	for cur != 0 {
+		next := r.itemAt(cur).PtrNext
+		rIdx := r.unlinkItemFromBothLocked(cur, false)
+		if r.runAt(rIdx).NormalJobs == 0 {
+			r.onRunReachedZeroLocked(rIdx, &toFinalize)
+		}
+		cur = next
+	}
+	r.freePtrLocked(pIdx)
+	r.compactIfEmptyLocked()
+	return toFinalize
+}
+
+// OnBulkCancel walks scopes[groupScope].HeadRun in O(tracked runs of function),
+// removing all tracked normal items of runs whose GroupTimestampMS(GroupID)
+// lies in [startMS, endMS] inclusive, and runs onRunReachedZeroLocked for each.
+func (r *runTracker) OnBulkCancel(groupScope [16]byte, startMS, endMS int64) (toFinalize []FinalizeSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sIdx, ok := r.scopeIdx[groupScope]
+	if !ok {
+		return nil
+	}
+	cur := r.scopeAt(sIdx).HeadRun
+	for cur != 0 {
+		run := r.runAt(cur)
+		next := run.ScopeNext
+		ts := coldqueue.GroupTimestampMS(run.GroupID)
+		if ts >= startMS && ts <= endMS {
+			r.clearRunItemsLocked(cur)
+			r.onRunReachedZeroLocked(cur, &toFinalize)
+		}
+		cur = next
+	}
+	r.compactIfEmptyLocked()
+	return toFinalize
+}
+
+// GetRunID returns the GroupID that currently owns singleton lock lk, if any.
+func (r *runTracker) GetRunID(lk singletonLockKey) ([16]byte, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	lIdx, ok := r.lockIdx[lk]
+	if !ok {
+		return [16]byte{}, false
+	}
+	return r.runAt(r.lockAt(lIdx).RunIdx).GroupID, true
+}
+
+// ReleaseRunID atomically releases singleton lock lk if a run owns it (and if
+// expectedGroupID is zero or matches the current owner).  if the run is not
+// tracked for FinalizeOnEmpty/Finalizing, frees its trackedRun and items.
+func (r *runTracker) ReleaseRunID(lk singletonLockKey, expectedGroupID [16]byte) ([16]byte, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	lIdx, ok := r.lockIdx[lk]
+	if !ok {
+		return [16]byte{}, false
+	}
+	rIdx := r.lockAt(lIdx).RunIdx
+	run := r.runAt(rIdx)
+	var zero [16]byte
+	if expectedGroupID != zero && run.GroupID != expectedGroupID {
+		return [16]byte{}, false
+	}
+	owner := run.GroupID
+	r.releaseLockOnlyLocked(rIdx)
+	if !run.FinalizeOnEmpty && !run.Finalizing {
+		r.clearRunItemsLocked(rIdx)
+		r.freeRunLocked(rIdx)
+		r.compactIfEmptyLocked()
+	}
+	return owner, true
+}
+
+// Clear resets all tracker state.
+func (r *runTracker) Clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resetLocked()
+}
+
+// Snapshot returns a deterministically sorted, lossless copy of all tracked
+// runs (FinalizeOnEmpty, Finalizing, and singleton locks) for 0x13 checkpoints.
+// never mutates or filters state.
+func (r *runTracker) Snapshot() []RunTrackerSnapshotEntry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.snapshotLocked()
+}
+
+func (r *runTracker) snapshotLocked() []RunTrackerSnapshotEntry {
+	if r.runActive == 0 {
+		return nil
+	}
+	out := make([]RunTrackerSnapshotEntry, 0, r.runActive)
+	for _, rIdx := range r.runIdx {
+		run := r.runAt(rIdx)
+		scope := r.scopeAt(run.ScopeIdx).Scope
+		var hasSgl bool
+		var sglKey [16]byte
+		if run.LockIdx != 0 {
+			hasSgl = true
+			sglKey = r.lockAt(run.LockIdx).KeyHash
+		}
+		var items []RunTrackerSnapshotItem
+		if run.NormalJobs > 0 {
+			items = make([]RunTrackerSnapshotItem, 0, run.NormalJobs)
+			for cur := run.HeadItem; cur != 0; cur = r.itemAt(cur).RunNext {
+				it := r.itemAt(cur)
+				items = append(items, RunTrackerSnapshotItem{
+					ItemIDHash:  it.ItemHash,
+					PointerHash: r.ptrAt(it.PtrIdx).Hash,
+				})
+			}
+			sort.Slice(items, func(i, j int) bool {
+				return bytes.Compare(items[i].ItemIDHash[:], items[j].ItemIDHash[:]) < 0
+			})
+		}
+		out = append(out, RunTrackerSnapshotEntry{
+			GroupID:                   run.GroupID,
+			Scope:                     scope,
+			FinalizeOnEmpty:           run.FinalizeOnEmpty,
+			Finalizing:                run.Finalizing,
+			SawEnqueueWhileFinalizing: run.SawEnqueueWhileFinalizing,
+			HasSingleton:              hasSgl,
+			SingletonKey:              sglKey,
+			Items:                     items,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return bytes.Compare(out[i].GroupID[:], out[j].GroupID[:]) < 0
+	})
+	return out
+}
+
+// SingletonSnapshot returns a deterministically sorted projection of active
+// singleton locks for compatibility with existing singleton verification tests.
+func (r *runTracker) SingletonSnapshot() []SingletonSnapshotEntry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.lockActive == 0 {
+		return nil
+	}
+	out := make([]SingletonSnapshotEntry, 0, r.lockActive)
+	for lk, lIdx := range r.lockIdx {
+		rIdx := r.lockAt(lIdx).RunIdx
+		run := r.runAt(rIdx)
+		scope := r.scopeAt(run.ScopeIdx).Scope
+		items := make([]SingletonSnapshotItem, 0, run.NormalJobs)
+		for cur := run.HeadItem; cur != 0; cur = r.itemAt(cur).RunNext {
+			it := r.itemAt(cur)
+			items = append(items, SingletonSnapshotItem{
+				ItemIDHash:  it.ItemHash,
+				Scope:       scope,
+				PointerHash: r.ptrAt(it.PtrIdx).Hash,
+			})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			return bytes.Compare(items[i].ItemIDHash[:], items[j].ItemIDHash[:]) < 0
+		})
+		out = append(out, SingletonSnapshotEntry{
+			ScopeL4: lk.ScopeL4,
+			KeyHash: lk.KeyHash,
+			GroupID: run.GroupID,
+			Items:   items,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if c := bytes.Compare(out[i].ScopeL4[:], out[j].ScopeL4[:]); c != 0 {
+			return c < 0
+		}
+		return bytes.Compare(out[i].KeyHash[:], out[j].KeyHash[:]) < 0
+	})
+	return out
+}
+
+// Restore replaces all runTracker state from a 0x13 checkpoint snapshot and
+// verifies full structural bijection and secondary index invariants.
+func (r *runTracker) Restore(entries []RunTrackerSnapshotEntry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resetLocked()
+	if err := r.restoreLocked(entries); err != nil {
+		r.resetLocked()
+		return err
+	}
+	return nil
+}
+
+func (r *runTracker) restoreLocked(entries []RunTrackerSnapshotEntry) error {
+	for i := range entries {
+		e := &entries[i]
+		if e.Finalizing && !e.FinalizeOnEmpty {
+			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has Finalizing without FinalizeOnEmpty: %w", i, errBadCheckpoint)
+		}
+		if e.SawEnqueueWhileFinalizing && !e.Finalizing {
+			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has SawEnqueueWhileFinalizing without Finalizing: %w", i, errBadCheckpoint)
+		}
+		if !e.FinalizeOnEmpty && !e.Finalizing && !e.HasSingleton {
+			return fmt.Errorf("statestore/queue: runTracker snapshot entry %d has no tracking reason: %w", i, errBadCheckpoint)
+		}
+		if e.HasSingleton && len(e.Items) == 0 {
+			return fmt.Errorf("statestore/queue: runTracker singleton entry %d has 0 items: %w", i, errBadCheckpoint)
+		}
+		if !e.Finalizing && len(e.Items) == 0 {
+			return fmt.Errorf("statestore/queue: runTracker non-finalizing entry %d has 0 items: %w", i, errBadCheckpoint)
+		}
+		if _, dup := r.runIdx[e.GroupID]; dup {
+			return fmt.Errorf("statestore/queue: duplicate runTracker groupID in snapshot: %w", errBadCheckpoint)
+		}
+		if e.HasSingleton {
+			lk := singletonLockKey{ScopeL4: e.Scope.L4, KeyHash: e.SingletonKey}
+			if _, dup := r.lockIdx[lk]; dup {
+				return fmt.Errorf("statestore/queue: duplicate singleton lock key in snapshot: %w", errBadCheckpoint)
+			}
+		}
+		rIdx := r.allocRunLocked(e.GroupID, e.Scope, e.FinalizeOnEmpty)
+		if e.Finalizing {
+			r.updateRunLocked(rIdx, func(run *trackedRun) {
+				run.Finalizing = true
+				run.SawEnqueueWhileFinalizing = e.SawEnqueueWhileFinalizing
+			})
+			if e.FinalizeOnEmpty {
+				r.unfinalizedCount--
+			}
+		}
+		if e.HasSingleton {
+			lk := singletonLockKey{ScopeL4: e.Scope.L4, KeyHash: e.SingletonKey}
+			r.allocLockLocked(lk, rIdx)
+		}
+		for j := range e.Items {
+			it := &e.Items[j]
+			if _, dup := r.itemToIdx[it.ItemIDHash]; dup {
+				return fmt.Errorf("statestore/queue: duplicate runTracker item in snapshot: %w", errBadCheckpoint)
+			}
+			r.addItemLocked(rIdx, it.ItemIDHash, it.PointerHash)
+		}
+	}
+	return nil
+}
+
+// Equal reports whether r and other have bit-for-bit identical tracked run state.
+func (r *runTracker) Equal(other *runTracker) bool {
+	if r == other {
+		return true
+	}
+	if r == nil || other == nil {
+		return false
+	}
+	return RunTrackerSnapshotsEqual(r.Snapshot(), other.Snapshot())
+}
+
+// RunTrackerSnapshotsEqual reports whether two sorted RunTrackerSnapshotEntry
+// slices are bit-for-bit identical.
+func RunTrackerSnapshotsEqual(a, b []RunTrackerSnapshotEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].GroupID != b[i].GroupID ||
+			a[i].Scope != b[i].Scope ||
+			a[i].FinalizeOnEmpty != b[i].FinalizeOnEmpty ||
+			a[i].Finalizing != b[i].Finalizing ||
+			a[i].SawEnqueueWhileFinalizing != b[i].SawEnqueueWhileFinalizing ||
+			a[i].HasSingleton != b[i].HasSingleton ||
+			a[i].SingletonKey != b[i].SingletonKey {
+			return false
+		}
+		if len(a[i].Items) != len(b[i].Items) {
+			return false
+		}
+		for j := range a[i].Items {
+			if a[i].Items[j] != b[i].Items[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// SingletonSnapshotsEqual reports whether two sorted SingletonSnapshotEntry
+// slices are bit-for-bit identical.
+func SingletonSnapshotsEqual(a, b []SingletonSnapshotEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ScopeL4 != b[i].ScopeL4 || a[i].KeyHash != b[i].KeyHash || a[i].GroupID != b[i].GroupID {
+			return false
+		}
+		if len(a[i].Items) != len(b[i].Items) {
+			return false
+		}
+		for j := range a[i].Items {
+			if a[i].Items[j] != b[i].Items[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// VerifyInvariants checks exact slab/map bijections, intrusive DLL integrity,
+// singleton lock coupling, unfinalizedCount conservation, and free-list bounds.
+func (r *runTracker) VerifyInvariants() error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if int(r.scopeActive) != len(r.scopeIdx) {
+		return fmt.Errorf("runTracker scopeActive=%d != len(scopeIdx)=%d", r.scopeActive, len(r.scopeIdx))
+	}
+	if int(r.ptrActive) != len(r.ptrIdx) {
+		return fmt.Errorf("runTracker ptrActive=%d != len(ptrIdx)=%d", r.ptrActive, len(r.ptrIdx))
+	}
+	if int(r.runActive) != len(r.runIdx) {
+		return fmt.Errorf("runTracker runActive=%d != len(runIdx)=%d", r.runActive, len(r.runIdx))
+	}
+	if int(r.itemActive) != len(r.itemToIdx) {
+		return fmt.Errorf("runTracker itemActive=%d != len(itemToIdx)=%d", r.itemActive, len(r.itemToIdx))
+	}
+	if int(r.lockActive) != len(r.lockIdx) {
+		return fmt.Errorf("runTracker lockActive=%d != len(lockIdx)=%d", r.lockActive, len(r.lockIdx))
+	}
+
+	// verify scope slabs and per-scope run DLLs.
+	var totalScopeRuns uint32
+	for l4, sIdx := range r.scopeIdx {
+		if sIdx == 0 || int(sIdx) > len(r.scopes) {
+			return fmt.Errorf("runTracker invalid scopeIdx %d", sIdx)
+		}
+		sl := r.scopeAt(sIdx)
+		if sl.Scope.L4 != l4 || sl.RefCnt == 0 {
+			return fmt.Errorf("runTracker scope slot %d mismatch (ref=%d)", sIdx, sl.RefCnt)
+		}
+		var seen uint32
+		var prev uint32
+		for cur := sl.HeadRun; cur != 0; {
+			if cur == 0 || int(cur) > len(r.runs) || seen > sl.RefCnt {
+				return fmt.Errorf("runTracker corrupt scope DLL at scope %d", sIdx)
+			}
+			run := r.runAt(cur)
+			if !run.inUse || run.ScopeIdx != sIdx || run.ScopePrev != prev {
+				return fmt.Errorf("runTracker scope DLL link mismatch at run %d", cur)
+			}
+			prev = cur
+			cur = run.ScopeNext
+			seen++
+		}
+		if seen != sl.RefCnt {
+			return fmt.Errorf("runTracker scope %d RefCnt=%d != DLL len=%d", sIdx, sl.RefCnt, seen)
+		}
+		totalScopeRuns += seen
+	}
+	if totalScopeRuns != r.runActive {
+		return fmt.Errorf("runTracker total scope runs=%d != runActive=%d", totalScopeRuns, r.runActive)
+	}
+
+	// verify ptr slabs and per-pointer item DLLs.
+	var totalPtrItems uint32
+	for ph, pIdx := range r.ptrIdx {
+		if pIdx == 0 || int(pIdx) > len(r.ptrs) {
+			return fmt.Errorf("runTracker invalid ptrIdx %d", pIdx)
+		}
+		pl := r.ptrAt(pIdx)
+		if pl.Hash != ph || pl.Count == 0 {
+			return fmt.Errorf("runTracker ptr slot %d mismatch (count=%d)", pIdx, pl.Count)
+		}
+		var seen uint32
+		var prev uint32
+		for cur := pl.HeadItem; cur != 0; {
+			if cur == 0 || int(cur) > len(r.items) || seen > pl.Count {
+				return fmt.Errorf("runTracker corrupt ptr DLL at ptr %d", pIdx)
+			}
+			it := r.itemAt(cur)
+			if it.RunIdx == 0 || it.PtrIdx != pIdx || it.PtrPrev != prev {
+				return fmt.Errorf("runTracker ptr DLL link mismatch at item %d", cur)
+			}
+			if gotIdx, ok := r.itemToIdx[it.ItemHash]; !ok || gotIdx != cur {
+				return fmt.Errorf("runTracker ptr DLL item %x missing from itemToIdx", it.ItemHash)
+			}
+			prev = cur
+			cur = it.PtrNext
+			seen++
+		}
+		if seen != pl.Count {
+			return fmt.Errorf("runTracker ptr %d Count=%d != DLL len=%d", pIdx, pl.Count, seen)
+		}
+		totalPtrItems += seen
+	}
+	if totalPtrItems != r.itemActive {
+		return fmt.Errorf("runTracker total ptr items=%d != itemActive=%d", totalPtrItems, r.itemActive)
+	}
+
+	// verify runs, per-run item DLLs, singleton locks, and unfinalizedCount.
+	var totalRunItems uint32
+	var wantUnfinalized uint32
+	var lockedRuns uint32
+	for gid, rIdx := range r.runIdx {
+		if rIdx == 0 || int(rIdx) > len(r.runs) {
+			return fmt.Errorf("runTracker invalid runIdx %d", rIdx)
+		}
+		run := r.runAt(rIdx)
+		if !run.inUse || run.GroupID != gid {
+			return fmt.Errorf("runTracker run slot %d mismatch", rIdx)
+		}
+		if run.Finalizing && !run.FinalizeOnEmpty {
+			return fmt.Errorf("runTracker run %x has Finalizing=true without FinalizeOnEmpty", gid)
+		}
+		if run.SawEnqueueWhileFinalizing && !run.Finalizing {
+			return fmt.Errorf("runTracker run %x has SawEnqueueWhileFinalizing=true while Finalizing=false", gid)
+		}
+		if !run.FinalizeOnEmpty && !run.Finalizing && run.LockIdx == 0 {
+			return fmt.Errorf("runTracker orphaned run %x with no tracking flags or lock", gid)
+		}
+		if !run.Finalizing && run.NormalJobs == 0 {
+			return fmt.Errorf("runTracker non-finalizing run %x has NormalJobs=0", gid)
+		}
+		if run.FinalizeOnEmpty && !run.Finalizing {
+			wantUnfinalized++
+		}
+		if run.LockIdx != 0 {
+			lockedRuns++
+			if run.NormalJobs == 0 {
+				return fmt.Errorf("runTracker singleton lock held with NormalJobs=0 for run %x", gid)
+			}
+			if int(run.LockIdx) > len(r.locks) {
+				return fmt.Errorf("runTracker invalid lockIdx %d for run %x", run.LockIdx, gid)
+			}
+			ls := r.lockAt(run.LockIdx)
+			if ls.RunIdx != rIdx {
+				return fmt.Errorf("runTracker lock %d RunIdx=%d != %d", run.LockIdx, ls.RunIdx, rIdx)
+			}
+			if ls.ScopeL4 != r.scopeAt(run.ScopeIdx).Scope.L4 {
+				return fmt.Errorf("runTracker lock %d ScopeL4 mismatch with run %x scope", run.LockIdx, gid)
+			}
+			lk := singletonLockKey{ScopeL4: ls.ScopeL4, KeyHash: ls.KeyHash}
+			if gotLIdx, ok := r.lockIdx[lk]; !ok || gotLIdx != run.LockIdx {
+				return fmt.Errorf("runTracker lockIdx bijection violated for run %x", gid)
+			}
+		}
+		var seen uint32
+		var prev uint32
+		for cur := run.HeadItem; cur != 0; {
+			if cur == 0 || int(cur) > len(r.items) || seen > run.NormalJobs {
+				return fmt.Errorf("runTracker corrupt run DLL at run %d", rIdx)
+			}
+			it := r.itemAt(cur)
+			if it.RunIdx != rIdx || it.RunPrev != prev {
+				return fmt.Errorf("runTracker run DLL link mismatch at item %d", cur)
+			}
+			if gotIdx, ok := r.itemToIdx[it.ItemHash]; !ok || gotIdx != cur {
+				return fmt.Errorf("runTracker run DLL item %x missing from itemToIdx", it.ItemHash)
+			}
+			prev = cur
+			cur = it.RunNext
+			seen++
+		}
+		if seen != run.NormalJobs {
+			return fmt.Errorf("runTracker run %x NormalJobs=%d != DLL len=%d", gid, run.NormalJobs, seen)
+		}
+		totalRunItems += seen
+	}
+	if totalRunItems != r.itemActive {
+		return fmt.Errorf("runTracker total run items=%d != itemActive=%d", totalRunItems, r.itemActive)
+	}
+	if lockedRuns != r.lockActive {
+		return fmt.Errorf("runTracker lockedRuns=%d != lockActive=%d", lockedRuns, r.lockActive)
+	}
+	if wantUnfinalized != r.unfinalizedCount {
+		return fmt.Errorf("runTracker unfinalizedCount=%d != want=%d", r.unfinalizedCount, wantUnfinalized)
+	}
+	var wantFOE uint32
+	var wantDigest trackerDigest
+	for _, rIdx := range r.runIdx {
+		if r.runAt(rIdx).FinalizeOnEmpty {
+			wantFOE++
+		}
+		wantDigest.add(r.runDigestLocked(rIdx))
+	}
+	for _, iIdx := range r.itemToIdx {
+		wantDigest.add(r.itemDigestLocked(iIdx))
+	}
+	if wantFOE != r.foeCount {
+		return fmt.Errorf("runTracker foeCount=%d != want=%d", r.foeCount, wantFOE)
+	}
+	if wantDigest != r.digest {
+		return fmt.Errorf("runTracker digest=%x != recomputed %x", r.digest, wantDigest)
+	}
+
+	// verify lockIdx bijection.
+	for lk, lIdx := range r.lockIdx {
+		if lIdx == 0 || int(lIdx) > len(r.locks) {
+			return fmt.Errorf("runTracker invalid lockIdx %d", lIdx)
+		}
+		ls := r.lockAt(lIdx)
+		if ls.ScopeL4 != lk.ScopeL4 || ls.KeyHash != lk.KeyHash || ls.RunIdx == 0 {
+			return fmt.Errorf("runTracker lock slot %d mismatch", lIdx)
+		}
+		if r.runAt(ls.RunIdx).LockIdx != lIdx {
+			return fmt.Errorf("runTracker lock %d reverse mismatch with run %d", lIdx, ls.RunIdx)
+		}
+	}
+
+	// verify free-list accounting across all 5 slabs.
+	checkFree := func(name string, total int, active uint32, head uint32, nextFn func(uint32) uint32) error {
+		var freeCnt uint32
+		limit := uint32(total)
+		for cur := head; cur != 0; {
+			if cur > limit || freeCnt > limit {
+				return fmt.Errorf("runTracker %s free list corrupt", name)
+			}
+			freeCnt++
+			cur = nextFn(cur)
+		}
+		if active+freeCnt != limit {
+			return fmt.Errorf("runTracker %s active(%d)+free(%d) != len(%d)", name, active, freeCnt, limit)
+		}
+		return nil
+	}
+	if err := checkFree("scopes", len(r.scopes), r.scopeActive, r.scopeFreeHead, func(i uint32) uint32 { return r.scopes[i-1].NextFree }); err != nil {
+		return err
+	}
+	if err := checkFree("ptrs", len(r.ptrs), r.ptrActive, r.ptrFreeHead, func(i uint32) uint32 { return r.ptrs[i-1].NextFree }); err != nil {
+		return err
+	}
+	if err := checkFree("runs", len(r.runs), r.runActive, r.runFreeHead, func(i uint32) uint32 { return r.runs[i-1].ScopeNext }); err != nil {
+		return err
+	}
+	if err := checkFree("items", len(r.items), r.itemActive, r.itemFreeHead, func(i uint32) uint32 { return r.items[i-1].RunNext }); err != nil {
+		return err
+	}
+	if err := checkFree("locks", len(r.locks), r.lockActive, r.lockFreeHead, func(i uint32) uint32 { return r.locks[i-1].NextFree }); err != nil {
+		return err
+	}
+
+	return nil
+}

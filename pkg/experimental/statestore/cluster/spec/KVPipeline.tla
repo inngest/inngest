@@ -2,8 +2,8 @@
 (*
  * the stage, commit, apply, flush, reclaim, snapshot, truncate, crash-recovery,
  * quarantine, and install pipeline of one KV shard across
- * pkg/statestore/kvstore/, pkg/statestore/kvstore/kvpebble/, and
- * pkg/statestore/wal/.
+ * pkg/statestore/kvstore/, pkg/experimental/statestore/kvstore/engine/kvpebble/, and
+ * pkg/experimental/statestore/wal/.
  *
  * one shard WAL contains records for one tracked key and for other keys.  each
  * WAL record is one atomic wal.RecKVOp containing resolved mutations computed

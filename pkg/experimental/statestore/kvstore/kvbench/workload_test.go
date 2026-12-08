@@ -11,8 +11,8 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/golang/snappy"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -153,7 +153,7 @@ func TestPayloadSliceZeroAlloc(t *testing.T) {
 
 func TestWorkloadEndToEndMemEngine(t *testing.T) {
 	ctx := context.Background()
-	eng := kvstore.NewMemEngine()
+	eng := kvengine.NewMemEngine()
 	tr, err := NewTableRunner(TableRunnerOptions{
 		Engine: eng,
 		Clock:  sys.NewRealClock(),

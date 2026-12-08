@@ -1,8 +1,8 @@
 ---------------------------- MODULE EnginePipeline ----------------------------
 (*
  * the commit, flush, spill, snapshot, reclaim, crash-recovery, truncate, and
- * quarantine pipeline of one shard across pkg/statestore/engine/,
- * pkg/statestore/wal/, and pkg/statestore/cluster/idem_shard.go.
+ * quarantine pipeline of one shard across pkg/experimental/statestore/record/engine/,
+ * pkg/experimental/statestore/wal/, and pkg/statestore/cluster/idem_shard.go.
  *
  * one shard WAL holds records for one tracked run, one tracked finalization
  * claim, and one tracked idempotency key.  each op's payload/token is its LSN

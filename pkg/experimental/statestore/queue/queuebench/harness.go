@@ -12,9 +12,10 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -283,7 +284,7 @@ func ComputeMemDelta(before, after MemSnapshot) MemDelta {
 	}
 }
 
-// BenchLog implements queue.Log in three modes:
+// BenchLog implements queueengine.Log in three modes:
 //   - Real *wal.WAL mode (when WAL != nil): stages via wal.AppendStaged and
 //     waits for durability via wal.WaitDurable before promoting commit on Table.
 //   - Retaining *queue.LocalLog mode (when UseLocalLog is true and WAL == nil):
@@ -298,10 +299,10 @@ type BenchLog struct {
 	wal      *wal.WAL
 	shardID  uint32
 	term     uint64
-	localLog *queue.LocalLog
+	localLog *queueengine.LocalLog
 
 	mu        sync.Mutex
-	table     *queue.Table
+	table     *queueengine.Table
 	nextLSN   uint64
 	committed atomic.Uint64
 
@@ -309,7 +310,7 @@ type BenchLog struct {
 	stagedOps atomic.Int64
 }
 
-var _ queue.Log = (*BenchLog)(nil)
+var _ queueengine.Log = (*BenchLog)(nil)
 
 // BenchLogOptions configures a BenchLog.
 type BenchLogOptions struct {
@@ -337,13 +338,13 @@ func NewBenchLog(opts BenchLogOptions) *BenchLog {
 		term:    opts.Term,
 	}
 	if opts.WAL == nil && opts.UseLocalLog {
-		l.localLog = queue.NewLocalLog()
+		l.localLog = queueengine.NewLocalLog()
 	}
 	return l
 }
 
 // BindTable attaches t so Finish promotes commits and updates PersistedCommitLSN.
-func (l *BenchLog) BindTable(t *queue.Table) {
+func (l *BenchLog) BindTable(t *queueengine.Table) {
 	l.mu.Lock()
 	l.table = t
 	l.mu.Unlock()
@@ -353,7 +354,7 @@ func (l *BenchLog) BindTable(t *queue.Table) {
 }
 
 // LocalLog returns the underlying *queue.LocalLog when running in UseLocalLog mode, or nil.
-func (l *BenchLog) LocalLog() *queue.LocalLog { return l.localLog }
+func (l *BenchLog) LocalLog() *queueengine.LocalLog { return l.localLog }
 
 // WAL returns the underlying *wal.WAL when running in real WAL mode, or nil.
 func (l *BenchLog) WAL() *wal.WAL { return l.wal }
@@ -373,8 +374,8 @@ func (l *BenchLog) ResetCounters() {
 	l.stagedOps.Store(0)
 }
 
-// Stage implements queue.Log.
-func (l *BenchLog) Stage(payload []byte) (queue.Staged, error) {
+// Stage implements queueengine.Log.
+func (l *BenchLog) Stage(payload []byte) (queueengine.Staged, error) {
 	l.walBytes.Add(int64(len(payload)))
 	l.stagedOps.Add(1)
 
@@ -393,9 +394,9 @@ func (l *BenchLog) Stage(payload []byte) (queue.Staged, error) {
 			Payload: payload,
 		}, false)
 		if err != nil {
-			return queue.Staged{}, err
+			return queueengine.Staged{}, err
 		}
-		return queue.Staged{
+		return queueengine.Staged{
 			LSN:    sa.LSN,
 			Append: sa,
 		}, nil
@@ -405,12 +406,12 @@ func (l *BenchLog) Stage(payload []byte) (queue.Staged, error) {
 	l.nextLSN++
 	lsn := l.nextLSN
 	l.mu.Unlock()
-	return queue.Staged{LSN: lsn}, nil
+	return queueengine.Staged{LSN: lsn}, nil
 }
 
-// Finish implements queue.Log. Always calls Table.AdvanceCommit and
+// Finish implements queueengine.Log. Always calls Table.AdvanceCommit and
 // Table.SetPersistedCommitLSN with zero BenchLog locks taken.
-func (l *BenchLog) Finish(ctx context.Context, s queue.Staged) error {
+func (l *BenchLog) Finish(ctx context.Context, s queueengine.Staged) error {
 	if l.localLog != nil {
 		err := l.localLog.Finish(ctx, s)
 		if err == nil {
@@ -441,7 +442,7 @@ func (l *BenchLog) Finish(ctx context.Context, s queue.Staged) error {
 	return nil
 }
 
-// WaitCommitted implements queue.Log.
+// WaitCommitted implements queueengine.Log.
 func (l *BenchLog) WaitCommitted(ctx context.Context, lsn uint64) error {
 	if l.localLog != nil {
 		return l.localLog.WaitCommitted(ctx, lsn)
@@ -518,7 +519,7 @@ type HarnessOptions struct {
 }
 
 // Harness wires a complete end-to-end queue stack:
-// queue.Table + coldqueue.ODirectFIFOWheelStore + cold.IOPool + CountingFileStore + BenchLog (LocalLog or *wal.WAL).
+// queueengine.Table + coldqueue.ODirectFIFOWheelStore + cold.IOPool + CountingFileStore + BenchLog (LocalLog or *wal.WAL).
 type Harness struct {
 	VShard  coldqueue.VShardID
 	Clock   sys.Clock
@@ -530,7 +531,7 @@ type Harness struct {
 	WAL     *wal.WAL
 	ownsWAL bool
 	Log     *BenchLog
-	Table   *queue.Table
+	Table   *queueengine.Table
 	Hist    *OpHistograms
 
 	closeOnce sync.Once
@@ -626,7 +627,7 @@ func NewHarness(opts HarnessOptions) (*Harness, error) {
 		UseLocalLog: opts.UseLocalLog,
 	})
 
-	tbl, err := queue.NewTable(queue.TableOptions{
+	tbl, err := queueengine.NewTable(queueengine.TableOptions{
 		VShard:                  opts.VShard,
 		Log:                     benchLog,
 		Clock:                   clk,
@@ -708,7 +709,7 @@ func (h *Harness) ResetMetrics() {
 	h.Hist.Reset()
 }
 
-// QueueStats returns exact hot-queue accounting from queue.Table.
+// QueueStats returns exact hot-queue accounting from queueengine.Table.
 func (h *Harness) QueueStats() queue.QueueStats {
 	return h.Table.Stats()
 }

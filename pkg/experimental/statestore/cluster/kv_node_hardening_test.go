@@ -15,8 +15,10 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -174,7 +176,7 @@ func TestKVNodeHardeningStalledApplyNoCkptStorm(t *testing.T) {
 	// Write enough bytes to cross the 8 KiB overlay pressure threshold and kick
 	// off one apply attempt (which then blocks on releaseApply).
 	key := findHardeningKVKey(t, tbl, kvSID, kvstore.KindValue, "storm", 0)
-	err = kv.WithTable(func(kvTbl *kvstore.Table) error {
+	err = kv.WithTable(func(kvTbl *kvengine.Table) error {
 		for i := range 4 {
 			_, setErr := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   key,
@@ -200,7 +202,7 @@ func TestKVNodeHardeningStalledApplyNoCkptStorm(t *testing.T) {
 	// wal.ckpt rewrites at 10ms intervals if unguarded).
 	beforeRenames := walFS.ckptRenames.Load()
 	for i := range 20 {
-		err = kv.WithTable(func(kvTbl *kvstore.Table) error {
+		err = kv.WithTable(func(kvTbl *kvengine.Table) error {
 			_, setErr := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   key,
 				Value: makeHardeningBytes(uint64(100+i), 1<<10),
@@ -445,9 +447,9 @@ func TestKVNodeHardeningBulkLaneIsolation300StalledReads(t *testing.T) {
 	bigEvent := makeHardeningBytes(99, 300<<10)
 	runStart := time.Now()
 	runCtx, runCancel := context.WithTimeout(ctx, 2*time.Second)
-	_, err = client.CreateRecord(runCtx, statestore.CreateRecordReq{
+	_, err = client.CreateRecord(runCtx, record.CreateRecordReq{
 		ID:     runID,
-		Meta:   statestore.RecordMeta{ID: runID},
+		Meta:   record.RecordMeta{ID: runID},
 		Events: [][]byte{bigEvent},
 	})
 	runCancel()
@@ -566,7 +568,7 @@ func TestKVNodeHardeningOrphanShardWALCleanup(t *testing.T) {
 	kv1 := node1.KVShard(s1)
 	require.NotNil(t, kv1)
 	k1 := findHardeningKVKey(t, tbl1, s1, kvstore.KindValue, "orphan", 0)
-	err = kv1.WithTable(func(kvTbl *kvstore.Table) error {
+	err = kv1.WithTable(func(kvTbl *kvengine.Table) error {
 		for i := range 12 {
 			_, setErr := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   k1,
@@ -626,7 +628,7 @@ func TestKVNodeHardeningOrphanShardWALCleanup(t *testing.T) {
 	kv2 := node1Restarted.KVShard(s2)
 	require.NotNil(t, kv2)
 	k2 := findHardeningKVKey(t, tbl2, s2, kvstore.KindValue, "stay", 0)
-	err = kv2.WithTable(func(kvTbl *kvstore.Table) error {
+	err = kv2.WithTable(func(kvTbl *kvengine.Table) error {
 		for i := range 8 {
 			_, setErr := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   k2,
@@ -756,7 +758,7 @@ type failingSweepBackend struct {
 }
 
 type failingSweepEngine struct {
-	kvstore.Engine
+	kvengine.Engine
 	err error
 }
 
@@ -764,7 +766,7 @@ func (e *failingSweepEngine) ScanMeta(cursor []byte, _ int, _ func(k kvstore.Key
 	return cursor, e.err
 }
 
-func (b *failingSweepBackend) Open() (kvstore.Engine, error) {
+func (b *failingSweepBackend) Open() (kvengine.Engine, error) {
 	eng, err := b.KVSnapshotEngine.Open()
 	if err != nil {
 		return nil, err

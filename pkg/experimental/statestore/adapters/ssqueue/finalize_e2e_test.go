@@ -15,8 +15,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/util"
@@ -128,8 +129,8 @@ func newSSQueueFinalizeProdCluster(t *testing.T, arenaMaxBytes int64) *ssqueueTC
 			QueueUseMemCold:             false, // real ODirectFIFOWheelStore
 			QueueUseMemColdIndex:        false, // real PebbleColdIndex
 			QueueColdIndexMemTableBytes: 4 << 20,
-			QueueTableOpts: func(_ uint32) stqueue.TableOptions {
-				return stqueue.TableOptions{
+			QueueTableOpts: func(_ uint32) queueengine.TableOptions {
+				return queueengine.TableOptions{
 					OverlayBytes:  4 << 20,
 					ArenaMaxBytes: arenaMaxBytes,
 				}
@@ -1123,7 +1124,7 @@ func TestSSQueueFinalize_ScannerConfirmLeaseAmbiguity(t *testing.T) {
 
 // TestSSQueueFinalize_EmbeddedScannerNilCapacityManager verifies that an
 // embedded ssqueue.Shard.Run with CapacityManager == nil still runs ConfirmLease
-// for FinalizeOnEmpty Start jobs so stqueue.Table opts the run into runTracker
+// for FinalizeOnEmpty Start jobs so queueengine.Table opts the run into runTracker
 // and emits KindFinalize upon completion.
 func TestSSQueueFinalize_EmbeddedScannerNilCapacityManager(t *testing.T) {
 	ctx := context.Background()
@@ -1530,7 +1531,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 		require.True(t, exists, "provisional expiries must never drop Start")
 
 		// 2. confirm and expire the Start lease ScavengeDropLimit (20) times.
-		for attempt := 1; attempt <= stqueue.ScavengeDropLimit; attempt++ {
+		for attempt := 1; attempt <= queueengine.ScavengeDropLimit; attempt++ {
 			var ci stqueue.ClaimedItem
 			waitClusterCond(t, 5*time.Second, fmt.Sprintf("claim Start for confirmed expiry %d", attempt), func() bool {
 				cb, err := shard.Client().ClaimBatch(ctx, stqueue.ClaimBatchReq{
@@ -1567,7 +1568,7 @@ func TestSSQueueFinalize_3NodeTCP_ConcurrencyCapAndLostRun(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			waitClusterCond(t, 5*time.Second, fmt.Sprintf("scavenge confirmed expiry %d", attempt), func() bool {
 				_, _ = shard.Client().Scavenge(ctx, stqueue.ScavengeReq{MaxItems: 32})
-				if attempt < stqueue.ScavengeDropLimit {
+				if attempt < queueengine.ScavengeDropLimit {
 					stored, gErr := shard.Client().GetItem(ctx, stqueue.GetItemReq{
 						ItemIDHash: ci.ItemIDHash,
 						Pointer:    &startPtr,

@@ -13,11 +13,12 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -145,7 +146,7 @@ type KVShardConfig struct {
 	TraceSink func(TraceEvent)
 }
 
-// KVShard connects a kvstore.Table and kvstore.Engine (kvpebble.Engine or
+// KVShard connects a kvengine.Table and kvengine.Engine (kvpebble.Engine or
 // kvstore.MemEngine) to the shared node WAL, fencing, replication, WAL
 // reclamation, quarantine, and FileSnapshotStore catchup lifecycle.
 type KVShard struct {
@@ -162,7 +163,7 @@ type KVShard struct {
 	onOverlayPressure    func()
 	overlayPressureBytes int64
 
-	// the order of these locks and of the kvstore.Table locks is the rank
+	// the order of these locks and of the kvengine.Table locks is the rank
 	// table in pkg/statestore/internal/lockrank/ranks.go.  a build with the
 	// tag lockrank panics when a goroutine locks them out of that order.
 	reclaimMu lockrank.Mutex[lockrank.KVReclaim]
@@ -189,8 +190,8 @@ type KVShard struct {
 	beforeApplyHook atomic.Pointer[func()]
 	afterApplyHook  atomic.Pointer[func()]
 
-	eng   kvstore.Engine
-	table atomic.Pointer[kvstore.Table]
+	eng   kvengine.Engine
+	table atomic.Pointer[kvengine.Table]
 
 	hookMu     lockrank.RWMutex[lockrank.KVHook]
 	repHook    engine.ReplicationHook
@@ -241,7 +242,7 @@ type KVHealthStats struct {
 }
 
 type kvAsyncFlush struct {
-	eng  kvstore.Engine
+	eng  kvengine.Engine
 	done chan struct{}
 	lsn  uint64
 	err  error
@@ -277,7 +278,7 @@ var (
 	_ FileSnapshotStore        = (*KVShard)(nil)
 	_ PinnedSnapshotStore      = (*KVShard)(nil)
 	_ ReusableSnapshotStore    = (*KVShard)(nil)
-	_ kvstore.Log              = (*kvShardLog)(nil)
+	_ kvengine.Log             = (*kvShardLog)(nil)
 )
 
 // OpenKVShard opens a KVShard, checks for leftover install markers or an engine
@@ -300,7 +301,7 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 	}
 	overlayLimit := cfg.OverlayBytes
 	if overlayLimit == 0 {
-		overlayLimit = kvstore.DefaultOverlayBytes
+		overlayLimit = kvengine.DefaultOverlayBytes
 	}
 	pressureBytes := cfg.OverlayPressureBytes
 	if pressureBytes == 0 {
@@ -349,9 +350,9 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 	return s, nil
 }
 
-func (s *KVShard) newTable(eng kvstore.Engine) (*kvstore.Table, error) {
+func (s *KVShard) newTable(eng kvengine.Engine) (*kvengine.Table, error) {
 	log := &kvShardLog{shard: s}
-	tbl, err := kvstore.NewTable(kvstore.TableOptions{
+	tbl, err := kvengine.NewTable(kvengine.TableOptions{
 		Engine:          eng,
 		Log:             log,
 		Clock:           s.clock,
@@ -735,15 +736,15 @@ func (s *KVShard) emitKVTrace(action string, params []any, extra map[string]any)
 	})
 }
 
-// Table returns the active kvstore.Table backed by this shard's engine and WAL.
-func (s *KVShard) Table() *kvstore.Table {
+// Table returns the active kvengine.Table backed by this shard's engine and WAL.
+func (s *KVShard) Table() *kvengine.Table {
 	return s.table.Load()
 }
 
-// WithTable runs fn against the shard's active kvstore.Table while pinning the
+// WithTable runs fn against the shard's active kvengine.Table while pinning the
 // underlying engine open so concurrent snapshot installs or Close wait for fn
 // to return before closing the engine.
-func (s *KVShard) WithTable(fn func(tbl *kvstore.Table) error) error {
+func (s *KVShard) WithTable(fn func(tbl *kvengine.Table) error) error {
 	s.applyStateMu.Lock()
 	if s.closed.Load() || s.closing.Load() {
 		s.applyStateMu.Unlock()
@@ -791,7 +792,7 @@ func (s *KVShard) resumeOps() {
 	s.applyStateMu.Unlock()
 }
 
-// EngineAppliedLSN returns the underlying kvstore.Engine's AppliedLSN (the
+// EngineAppliedLSN returns the underlying kvengine.Engine's AppliedLSN (the
 // highest LSN applied to the engine, which is always <= persistedCommitted).
 func (s *KVShard) EngineAppliedLSN() uint64 {
 	s.applyMu.Lock()
@@ -888,12 +889,12 @@ func (s *KVShard) clientWritesBlocked() bool {
 }
 
 // -----------------------------------------------------------------------------
-// kvstore.Log adapter
+// kvengine.Log adapter
 // -----------------------------------------------------------------------------
 
 type kvShardLog struct {
 	shard *KVShard
-	table atomic.Pointer[kvstore.Table]
+	table atomic.Pointer[kvengine.Table]
 }
 
 func (l *kvShardLog) isCurrentTable() bool {
@@ -901,19 +902,19 @@ func (l *kvShardLog) isCurrentTable() bool {
 	return tbl != nil && l.shard.table.Load() == tbl
 }
 
-func (l *kvShardLog) Stage(payload []byte) (kvstore.Staged, error) {
+func (l *kvShardLog) Stage(payload []byte) (kvengine.Staged, error) {
 	s := l.shard
 	if s.closed.Load() || s.closing.Load() {
-		return kvstore.Staged{}, engine.ErrEngineClosed
+		return kvengine.Staged{}, engine.ErrEngineClosed
 	}
 	s.stageMu.RLock()
 	if s.closed.Load() || s.closing.Load() {
 		s.stageMu.RUnlock()
-		return kvstore.Staged{}, engine.ErrEngineClosed
+		return kvengine.Staged{}, engine.ErrEngineClosed
 	}
 	if s.clientWritesBlocked() || !l.isCurrentTable() {
 		s.stageMu.RUnlock()
-		return kvstore.Staged{}, engine.ErrFenced
+		return kvengine.Staged{}, engine.ErrFenced
 	}
 	gen := s.stageGen.Load()
 	if s.wal == nil {
@@ -921,7 +922,7 @@ func (l *kvShardLog) Stage(payload []byte) (kvstore.Staged, error) {
 		term := s.term.Load()
 		s.stageMu.RUnlock()
 		s.advanceWALLastLSN(lsn)
-		return kvstore.Staged{
+		return kvengine.Staged{
 			LSN: lsn,
 			Gen: gen,
 			Record: wal.Record{
@@ -945,13 +946,13 @@ func (l *kvShardLog) Stage(payload []byte) (kvstore.Staged, error) {
 	sa, err := s.wal.AppendStagedSync(rec, forceSync)
 	s.stageMu.RUnlock()
 	if err != nil {
-		return kvstore.Staged{}, err
+		return kvengine.Staged{}, err
 	}
 	rec.LSN = sa.LSN
 	rec.Term = sa.Term
 	rec.PrefixHash = sa.PrefixHash
 	s.advanceWALLastLSN(sa.LSN)
-	return kvstore.Staged{
+	return kvengine.Staged{
 		LSN:    sa.LSN,
 		Gen:    gen,
 		Append: sa,
@@ -959,7 +960,7 @@ func (l *kvShardLog) Stage(payload []byte) (kvstore.Staged, error) {
 	}, nil
 }
 
-func (l *kvShardLog) Finish(ctx context.Context, st kvstore.Staged) error {
+func (l *kvShardLog) Finish(ctx context.Context, st kvengine.Staged) error {
 	s := l.shard
 	if st.LSN == 0 {
 		return nil
@@ -1473,7 +1474,7 @@ func (s *KVShard) applyPersistedCurrent() error {
 
 // ApplyPersisted applies committed overlay records up to
 // min(CommittedLSN(), persistedLSN, wal.PersistedCommittedLSN(shardID)) into
-// the underlying kvstore.Engine. Intended to be driven by a single node-wide
+// the underlying kvengine.Engine. Intended to be driven by a single node-wide
 // commit-persist loop (or directly by tests) after wal.ckpt durability
 // advances. Gated by the shard's reset generation and apply pause/drain
 // barrier so an apply started before a reset/install or close can never write
@@ -2554,7 +2555,7 @@ func (s *KVShard) releaseWALForNeedsCatchupLocked() {
 
 // drainInFlightFlushFor detaches and waits for any async fallback Flush()
 // goroutine running against eng to exit before eng.Close() is invoked.
-func (s *KVShard) drainInFlightFlushFor(eng kvstore.Engine) {
+func (s *KVShard) drainInFlightFlushFor(eng kvengine.Engine) {
 	if eng == nil {
 		return
 	}
@@ -2570,7 +2571,7 @@ func (s *KVShard) drainInFlightFlushFor(eng kvstore.Engine) {
 	}
 }
 
-func (s *KVShard) flushEngineContext(ctx context.Context, eng kvstore.Engine) (uint64, error) {
+func (s *KVShard) flushEngineContext(ctx context.Context, eng kvengine.Engine) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2617,7 +2618,7 @@ func (s *KVShard) flushEngineContext(ctx context.Context, eng kvstore.Engine) (u
 	}
 }
 
-// ReclaimWAL flushes the underlying kvstore.Engine to disk with a bounded
+// ReclaimWAL flushes the underlying kvengine.Engine to disk with a bounded
 // timeout, persists the committed LSN watermark, and advances the shard's WAL
 // coordinator checkpoint to at most flushedLSN+1.
 func (s *KVShard) ReclaimWAL() error {
@@ -2626,7 +2627,7 @@ func (s *KVShard) ReclaimWAL() error {
 	return s.ReclaimWALContext(ctx)
 }
 
-// ReclaimWALContext flushes the underlying kvstore.Engine to disk while
+// ReclaimWALContext flushes the underlying kvengine.Engine to disk while
 // respecting ctx cancellation, persists the committed LSN watermark, and
 // advances the shard's WAL coordinator checkpoint to at most flushedLSN+1. It
 // enforces fenced, NeedsCatchup, and WAL/coordinator reset-generation guards
@@ -2756,7 +2757,7 @@ func (s *KVShard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 
-	var eng kvstore.Engine
+	var eng kvengine.Engine
 	if err := func() error {
 		s.applyMu.Lock()
 		defer s.applyMu.Unlock()
@@ -3021,7 +3022,7 @@ func (s *KVShard) PruneSnapshotInstall(keep map[string]struct{}) error {
 }
 
 // ResetFromSnapshot atomically installs the downloaded snapshot, resets the
-// shard's WAL anchor to (term, snapLSN, prefixHash), rebuilds the kvstore.Table
+// shard's WAL anchor to (term, snapLSN, prefixHash), rebuilds the kvengine.Table
 // on the newly opened engine, and removes install.inprogress.
 func (s *KVShard) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	s.stageGen.Add(1)

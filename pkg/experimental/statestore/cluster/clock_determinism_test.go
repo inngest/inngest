@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -468,7 +469,7 @@ func TestClockDeterminismNodeKVSweepTick(t *testing.T) {
 			sk := kvstore.Key{Kind: kvstore.KindValue}
 			sk.NSLen = uint8(copy(sk.NS[:], "cd"))
 			sk.NameLen = uint8(copy(sk.Name[:], fmt.Sprintf("%s-%04d", prefix, i)))
-			require.NoError(t, kvShard.WithTable(func(tbl *kvstore.Table) error {
+			require.NoError(t, kvShard.WithTable(func(tbl *kvengine.Table) error {
 				_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: sk, Value: []byte("v"), TTL: time.Minute})
 				return setErr
 			}))

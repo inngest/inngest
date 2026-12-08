@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/oklog/ulid/v2"
@@ -158,11 +158,11 @@ func TestNodeTopKHeavyHittersAndMerge(t *testing.T) {
 
 	// 4. Run + Idem traffic.
 	runID := ulid.Make()
-	if _, err := client.CreateRecord(ctx, statestore.CreateRecordReq{
+	if _, err := client.CreateRecord(ctx, record.CreateRecordReq{
 		ID:   runID,
-		Meta: statestore.RecordMeta{ID: runID, Body: []byte(`{"ok":true}`)},
-		Keys: statestore.RecordKeys{
-			GlobalKey: &statestore.GlobalKeyRef{Namespace: "acct-run-idem", Key: "idem-k1"},
+		Meta: record.RecordMeta{ID: runID, Body: []byte(`{"ok":true}`)},
+		Keys: record.RecordKeys{
+			GlobalKey: &record.GlobalKeyRef{Namespace: "acct-run-idem", Key: "idem-k1"},
 		},
 	}); err != nil {
 		t.Fatalf("CreateRecord: %v", err)
@@ -583,9 +583,9 @@ func TestShardDebugIncludesRunEngineStats(t *testing.T) {
 	id1 := ulid.Make()
 	id2 := ulid.Make()
 	for _, id := range []ulid.ULID{id1, id2} {
-		req := statestore.CreateRecordReq{
+		req := record.CreateRecordReq{
 			ID: id,
-			Meta: statestore.RecordMeta{
+			Meta: record.RecordMeta{
 				ID:           id,
 				AuxVersion:   1,
 				StartedAtSet: true,
@@ -598,7 +598,7 @@ func TestShardDebugIncludesRunEngineStats(t *testing.T) {
 			t.Fatalf("CreateRecord(%s): %v", id, err)
 		}
 	}
-	if err := cli.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id2}); err != nil {
+	if err := cli.DeleteRecord(ctx, record.DeleteRecordReq{ID: id2}); err != nil {
 		t.Fatalf("DeleteRecord(%s): %v", id2, err)
 	}
 

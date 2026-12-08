@@ -15,8 +15,9 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
@@ -211,7 +212,7 @@ type queueSimClusterOpts struct {
 	numQueueShards int
 	rf             int
 	useMemColdIdx  bool
-	tableOpts      func(nodeID string, shardID uint32) stqueue.TableOptions
+	tableOpts      func(nodeID string, shardID uint32) queueengine.TableOptions
 }
 
 type queueSimTestCluster struct {
@@ -336,7 +337,7 @@ func newQueueSimTestCluster(t *testing.T, opts queueSimClusterOpts) *queueSimTes
 			ncfg.QueuePebbleFS = vfs.NewMem()
 		}
 		if opts.tableOpts != nil {
-			ncfg.QueueTableOpts = func(shardID uint32) stqueue.TableOptions {
+			ncfg.QueueTableOpts = func(shardID uint32) queueengine.TableOptions {
 				return opts.tableOpts(nodeID, shardID)
 			}
 		}
@@ -518,7 +519,7 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 	nowMS := tc.clk.NowMS()
 
 	// Enqueue 3 due items on ptr1, 1 due item on ptr2, and 1 future item on ptr2.
-	require.NoError(t, primaryQS.WithTable(func(qt *stqueue.Table) error {
+	require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
 		for i := range 3 {
 			if _, err := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
 				Pointer: ptr1,
@@ -558,7 +559,7 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 	// Claim 2 items provisionally from ptr1, verify LeaseToken >> 44 == shardID,
 	// confirm both, ack the first, and leave the second actively leased.
 	var claimed []stqueue.ClaimedItem
-	require.NoError(t, primaryQS.WithTable(func(qt *stqueue.Table) error {
+	require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
 		resp, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
 			Pointer:     ptr1,
 			MaxItems:    2,
@@ -577,7 +578,7 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 		require.Equal(t, uint64(targetSID), it.LeaseToken>>44, "LeaseToken top 20 bits must encode shardID")
 	}
 
-	require.NoError(t, primaryQS.WithTable(func(qt *stqueue.Table) error {
+	require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
 		for _, it := range claimed {
 			if err := qt.ConfirmLease(tc.ctx, stqueue.ConfirmLeaseReq{
 				ItemIDHash: it.ItemIDHash,
@@ -622,7 +623,7 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 
 	// Actively leased item survived failover; ExtendLease and AckLease succeed
 	// with the original LeaseToken on the new primary.
-	require.NoError(t, newPrimaryQS.WithTable(func(qt *stqueue.Table) error {
+	require.NoError(t, newPrimaryQS.WithTable(func(qt *queueengine.Table) error {
 		got, err := qt.GetItem(tc.ctx, activeLease.ItemIDHash)
 		if err != nil {
 			return err
@@ -648,7 +649,7 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 
 	// Remaining due items on ptr1 (1 item) and ptr2 (1 item) are claimable and ackable.
 	var rem1, rem2 []stqueue.ClaimedItem
-	require.NoError(t, newPrimaryQS.WithTable(func(qt *stqueue.Table) error {
+	require.NoError(t, newPrimaryQS.WithTable(func(qt *queueengine.Table) error {
 		r1, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
 			Pointer:    ptr1,
 			MaxItems:   10,
@@ -691,7 +692,7 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 	tc.clk.Advance(10 * time.Second)
 	tc.waitUntil(5*time.Second, "queueLeaderLoop promotes future item on new primary", func() bool {
 		var claimedFuture []stqueue.ClaimedItem
-		err := newPrimaryQS.WithTable(func(qt *stqueue.Table) error {
+		err := newPrimaryQS.WithTable(func(qt *queueengine.Table) error {
 			resp, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
 				Pointer:    ptr2,
 				MaxItems:   10,
@@ -735,16 +736,16 @@ func TestQueueCluster3NodeFollowerArenaPressure(t *testing.T) {
 		numQueueShards: 1,
 		rf:             2,
 		useMemColdIdx:  true,
-		tableOpts: func(nodeID string, _ uint32) stqueue.TableOptions {
+		tableOpts: func(nodeID string, _ uint32) queueengine.TableOptions {
 			if nodeID == "n1" {
-				return stqueue.TableOptions{
+				return queueengine.TableOptions{
 					OverlayBytes:  4 << 20,
 					ArenaMaxBytes: 8 << 20,
 					MaxKHot:       64,
 					MinKHot:       4,
 				}
 			}
-			return stqueue.TableOptions{
+			return queueengine.TableOptions{
 				OverlayBytes:   4 << 20,
 				ArenaMaxBytes:  16 << 10, // Tight arena to force ErrArenaFull on follower.
 				MaxKHot:        2,
@@ -793,7 +794,7 @@ func TestQueueCluster3NodeFollowerArenaPressure(t *testing.T) {
 	for i := range totalItems {
 		itemID := fmt.Sprintf("arena-item-%03d", i)
 		expectedIDs[itemID] = true
-		require.NoError(t, primaryQS.WithTable(func(qt *stqueue.Table) error {
+		require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
 			_, err := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
 				Pointer: ptr,
 				ItemID:  []byte(itemID),
@@ -848,7 +849,7 @@ func TestQueueCluster3NodeFollowerArenaPressure(t *testing.T) {
 		if len(seenIDs) == totalItems {
 			return true
 		}
-		_ = followerQS.WithTable(func(qt *stqueue.Table) error {
+		_ = followerQS.WithTable(func(qt *queueengine.Table) error {
 			resp, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
 				Pointer:     ptr,
 				MaxItems:    2,

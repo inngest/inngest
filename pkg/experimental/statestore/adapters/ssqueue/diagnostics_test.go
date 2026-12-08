@@ -11,9 +11,10 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/queue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -55,7 +56,7 @@ func TestDiagnostics_NoisyNeighborAcmeFlow(t *testing.T) {
 		ssqueue.WithClock(clk),
 		ssqueue.WithMaintenanceInterval(time.Hour),
 		ssqueue.WithBucketCountFunc(free4Buckets),
-		ssqueue.WithTableOptions(stqueue.TableOptions{
+		ssqueue.WithTableOptions(queueengine.TableOptions{
 			MaxKHot: 4,
 			MinKHot: 4,
 		}),

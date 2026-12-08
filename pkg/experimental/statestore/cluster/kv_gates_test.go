@@ -19,8 +19,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -32,13 +33,13 @@ import (
 // -----------------------------------------------------------------------------
 
 type faultKVEngine struct {
-	inner        kvstore.Engine
-	onApply      func(inner kvstore.Engine, muts []kvstore.Mutation, lsn uint64) error
-	onFlush      func(inner kvstore.Engine) (uint64, error)
-	onAppliedLSN func(inner kvstore.Engine) uint64
+	inner        kvengine.Engine
+	onApply      func(inner kvengine.Engine, muts []kvengine.Mutation, lsn uint64) error
+	onFlush      func(inner kvengine.Engine) (uint64, error)
+	onAppliedLSN func(inner kvengine.Engine) uint64
 }
 
-func (f *faultKVEngine) Apply(muts []kvstore.Mutation, lsn uint64) error {
+func (f *faultKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	if f.onApply != nil {
 		return f.onApply(f.inner, muts, lsn)
 	}
@@ -63,7 +64,7 @@ func (f *faultKVEngine) GetMeta(k kvstore.Key) (kvstore.Meta, bool, error) {
 	return f.inner.GetMeta(k)
 }
 
-func (f *faultKVEngine) Get(k kvstore.Key) (kvstore.Meta, kvstore.Pinned, bool, error) {
+func (f *faultKVEngine) Get(k kvstore.Key) (kvstore.Meta, kvengine.Pinned, bool, error) {
 	return f.inner.Get(k)
 }
 
@@ -85,11 +86,11 @@ func (f *faultKVEngine) Close() error {
 
 type faultKVSnapshotBackend struct {
 	*MemKVSnapshotter
-	wrapEngine    func(kvstore.Engine) kvstore.Engine
-	onPinSnapshot func(inner *MemKVSnapshotter, eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error)
+	wrapEngine    func(kvengine.Engine) kvengine.Engine
+	onPinSnapshot func(inner *MemKVSnapshotter, eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error)
 }
 
-func (b *faultKVSnapshotBackend) Open() (kvstore.Engine, error) {
+func (b *faultKVSnapshotBackend) Open() (kvengine.Engine, error) {
 	eng, err := b.MemKVSnapshotter.Open()
 	if err != nil {
 		return nil, err
@@ -100,14 +101,14 @@ func (b *faultKVSnapshotBackend) Open() (kvstore.Engine, error) {
 	return eng, nil
 }
 
-func (b *faultKVSnapshotBackend) PinSnapshot(eng kvstore.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+func (b *faultKVSnapshotBackend) PinSnapshot(eng kvengine.Engine, minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
 	if b.onPinSnapshot != nil {
 		return b.onPinSnapshot(b.MemKVSnapshotter, eng, minSnapLSN)
 	}
 	return b.MemKVSnapshotter.PinSnapshot(eng, minSnapLSN)
 }
 
-func (b *faultKVSnapshotBackend) CommitInstall(snapLSN uint64) (kvstore.Engine, error) {
+func (b *faultKVSnapshotBackend) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
 	eng, err := b.MemKVSnapshotter.CommitInstall(snapLSN)
 	if err != nil {
 		return nil, err
@@ -174,7 +175,7 @@ func evalKVWALPrefix(t *testing.T, w *wal.WAL, shardID uint32, trackedKey kvstor
 		if rec.Type != wal.RecKVOp {
 			return nil
 		}
-		muts, decErr := kvstore.DecodeMutations(nil, rec.Payload)
+		muts, decErr := kvengine.DecodeMutations(nil, rec.Payload)
 		if decErr != nil {
 			return decErr
 		}
@@ -183,15 +184,15 @@ func evalKVWALPrefix(t *testing.T, w *wal.WAL, shardID uint32, trackedKey kvstor
 				continue
 			}
 			switch m.Op {
-			case kvstore.OpPut:
+			case kvengine.OpPut:
 				meta = m.Meta
 				val = bytes.Clone(m.Value)
 				present = true
-			case kvstore.OpDelete:
+			case kvengine.OpDelete:
 				meta = kvstore.Meta{}
 				val = nil
 				present = false
-			case kvstore.OpSetMeta:
+			case kvengine.OpSetMeta:
 				if present {
 					meta = m.Meta
 				}
@@ -205,7 +206,7 @@ func evalKVWALPrefix(t *testing.T, w *wal.WAL, shardID uint32, trackedKey kvstor
 
 func checkEngineMatchesWALPrefix(
 	t *testing.T,
-	eng kvstore.Engine,
+	eng kvengine.Engine,
 	w *wal.WAL,
 	shardID uint32,
 	trackedKey kvstore.Key,
@@ -290,10 +291,10 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				// ReclaimWAL advances walCkpt past engDisk.marker.
 				backend = &faultKVSnapshotBackend{
 					MemKVSnapshotter: baseBackend,
-					wrapEngine: func(inner kvstore.Engine) kvstore.Engine {
+					wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
 						return &faultKVEngine{
 							inner: inner,
-							onFlush: func(in kvstore.Engine) (uint64, error) {
+							onFlush: func(in kvengine.Engine) (uint64, error) {
 								return in.AppliedLSN(), nil
 							},
 						}
@@ -434,10 +435,10 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				// apply the staged uncommitted LSN 2 above PersistedCommittedLSN.
 				backend = &faultKVSnapshotBackend{
 					MemKVSnapshotter: baseBackend,
-					wrapEngine: func(inner kvstore.Engine) kvstore.Engine {
+					wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
 						return &faultKVEngine{
 							inner: inner,
-							onApply: func(in kvstore.Engine, muts []kvstore.Mutation, lsn uint64) error {
+							onApply: func(in kvengine.Engine, muts []kvengine.Mutation, lsn uint64) error {
 								if err := in.Apply(muts, lsn); err != nil {
 									return err
 								}
@@ -446,7 +447,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 								uncommittedRec = nil
 								uncommittedRecMu.Unlock()
 								if recCopy != nil && recCopy.LSN > lsn {
-									extra, decErr := kvstore.DecodeMutations(nil, recCopy.Payload)
+									extra, decErr := kvengine.DecodeMutations(nil, recCopy.Payload)
 									if decErr != nil {
 										return decErr
 									}
@@ -596,10 +597,10 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				// LSN in memory or in the persisted snapshot header.
 				backend = &faultKVSnapshotBackend{
 					MemKVSnapshotter: baseBackend,
-					wrapEngine: func(inner kvstore.Engine) kvstore.Engine {
+					wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
 						return &faultKVEngine{
 							inner: inner,
-							onApply: func(in kvstore.Engine, muts []kvstore.Mutation, lsn uint64) error {
+							onApply: func(in kvengine.Engine, muts []kvengine.Mutation, lsn uint64) error {
 								if freezeActive.Load() && len(muts) == 0 && lsn <= in.AppliedLSN() {
 									// Ignore marker-only catchup calls once marker advancement is disabled.
 									return nil
@@ -610,13 +611,13 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 								}
 								return in.Apply(muts, lsn)
 							},
-							onAppliedLSN: func(in kvstore.Engine) uint64 {
+							onAppliedLSN: func(in kvengine.Engine) uint64 {
 								if freezeActive.Load() {
 									return frozenMarker.Load()
 								}
 								return in.AppliedLSN()
 							},
-							onFlush: func(in kvstore.Engine) (uint64, error) {
+							onFlush: func(in kvengine.Engine) (uint64, error) {
 								if _, err := in.Flush(); err != nil {
 									return 0, err
 								}
@@ -815,7 +816,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			return sh, coord, h, rec
 		}
 
-		checkSnapMatchesCommitted := func(t *testing.T, snapLSN uint64, snapEng kvstore.Engine, committedLSN uint64, w *wal.WAL) error {
+		checkSnapMatchesCommitted := func(t *testing.T, snapLSN uint64, snapEng kvengine.Engine, committedLSN uint64, w *wal.WAL) error {
 			t.Helper()
 			if snapLSN > committedLSN {
 				return fmt.Errorf("snapshot LSN %d exceeds committed LSN %d", snapLSN, committedLSN)
@@ -862,7 +863,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		)
 		mutBackend := &faultKVSnapshotBackend{
 			MemKVSnapshotter: NewMemKVSnapshotter(nil),
-			onPinSnapshot: func(_ *MemKVSnapshotter, eng kvstore.Engine, _ uint64) (uint64, []SnapshotFile, func(), error) {
+			onPinSnapshot: func(_ *MemKVSnapshotter, eng kvengine.Engine, _ uint64) (uint64, []SnapshotFile, func(), error) {
 				// Build an isolated copy of the engine with uncommitted LSN 2
 				// applied so we simulate a snapshotter exporting past commitLSN.
 				baseBlob, err := encodeMemEngineSnapshot(eng, eng.AppliedLSN())
@@ -881,7 +882,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				if r == nil {
 					return 0, nil, nil, errors.New("missing captured uncommitted record")
 				}
-				muts, err := kvstore.DecodeMutations(nil, r.Payload)
+				muts, err := kvengine.DecodeMutations(nil, r.Payload)
 				if err != nil {
 					return 0, nil, nil, err
 				}
@@ -3499,7 +3500,7 @@ func observeClusterKVShard(
 		st["overlay"] = kvEmptyOverlay()
 	default:
 		// Non-KV WAL records (such as RecTermBarrier) occupy WAL slots without
-		// entering kvstore.Table's overlay; verify every unapplied record is
+		// entering kvengine.Table's overlay; verify every unapplied record is
 		// non-tracked ("Other") before omitting overlay from this observation.
 		for i := engMem.Marker; i < len(walRecs); i++ {
 			require.Equal(t, "Other", walRecs[i].Op)

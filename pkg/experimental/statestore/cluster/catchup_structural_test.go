@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -143,9 +143,9 @@ func makeStructuralRunID(n uint64) ulid.ULID {
 func structuralCreateRun(ctx context.Context, eng *engine.Engine, n uint64, label string) (ulid.ULID, error) {
 	id := makeStructuralRunID(n)
 	ev := []byte(fmt.Sprintf(`{"name":"ev","data":{"label":%q}}`, label))
-	_, err := eng.CreateRecord(ctx, statestore.CreateRecordReq{
+	_, err := eng.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     id,
-		Meta:   statestore.RecordMeta{ID: id},
+		Meta:   record.RecordMeta{ID: id},
 		Events: [][]byte{ev},
 	})
 	return id, err

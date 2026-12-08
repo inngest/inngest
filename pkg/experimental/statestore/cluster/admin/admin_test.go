@@ -12,8 +12,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
 )

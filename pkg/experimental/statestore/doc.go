@@ -1,5 +1,6 @@
-// Package statestore implements a replicated, WAL-backed execution state and
-// key-value store designed for low-latency NVMe clusters.
+// Package statestore provides replicated record, queue, and key-value storage.
+// [StateStore], [QueueStore], and [KVStore] name the three storage interfaces.
+// the clients connect callers to local or cluster stores.
 //
 // # Operational Guide
 //

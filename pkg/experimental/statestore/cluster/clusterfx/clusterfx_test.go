@@ -27,13 +27,13 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/service/servicefx"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/service/servicefx"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
 )

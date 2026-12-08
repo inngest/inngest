@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
@@ -18,7 +18,7 @@ const (
 )
 
 type queueRearmSample struct {
-	tbl     *stqueue.Table
+	tbl     *queueengine.Table
 	count   uint64
 	primary bool
 	term    uint64
@@ -306,10 +306,10 @@ func shardKindLabel(k cluster.ShardKind) string {
 
 // queueRunTrackerSample is one shard's run tracker stats at one metrics flush.
 type queueRunTrackerSample struct {
-	tbl     *stqueue.Table
+	tbl     *queueengine.Table
 	primary bool
 	term    uint64
-	stats   stqueue.RunTrackerStats
+	stats   queueengine.RunTrackerStats
 }
 
 // queueRunTrackerTotals contains the run tracker values that one flush emits.
@@ -335,9 +335,9 @@ type queueRunTrackerTotals struct {
 func (s *Store) flushQueueRunTrackerMetrics(ctx context.Context, open bool) {
 	samples := make(map[uint32]queueRunTrackerSample)
 	totals := queueRunTrackerTotals{
-		repairs:       make(map[uint8]int64, len(stqueue.ReconcileKinds)),
-		anomalies:     make(map[uint8]int64, len(stqueue.RunTrackerAnomalyKinds)),
-		checkFailures: make(map[uint8]int64, len(stqueue.ReconcileKinds)),
+		repairs:       make(map[uint8]int64, len(queueengine.ReconcileKinds)),
+		anomalies:     make(map[uint8]int64, len(queueengine.RunTrackerAnomalyKinds)),
+		checkFailures: make(map[uint8]int64, len(queueengine.ReconcileKinds)),
 	}
 	if node := s.nodePtr.Load(); node != nil && s.coord != nil {
 		if tbl := s.coord.Table(); tbl != nil {
@@ -411,13 +411,13 @@ func (s *Store) flushQueueRunTrackerMetrics(ctx context.Context, open bool) {
 		Description: "Time since the earliest due time of a queued finalize job at the last full scan, across primary queue shards",
 		Unit:        "ms",
 	})
-	for _, kind := range stqueue.ReconcileKinds {
+	for _, kind := range queueengine.ReconcileKinds {
 		metrics.RecordCounterMetric(ctx, totals.repairs[kind], metrics.CounterOpt{
 			PkgName:     metricsPkgName,
 			MetricName:  "statestore_queue_run_tracker_repairs_total",
 			Description: "Total number of run tracker repairs applied by reconcile records, by repair kind",
 			Tags: map[string]any{
-				"kind": stqueue.ReconcileKindName(kind),
+				"kind": queueengine.ReconcileKindName(kind),
 			},
 		})
 		metrics.RecordCounterMetric(ctx, totals.checkFailures[kind], metrics.CounterOpt{
@@ -425,17 +425,17 @@ func (s *Store) flushQueueRunTrackerMetrics(ctx context.Context, open bool) {
 			MetricName:  "statestore_queue_run_tracker_check_failures_total",
 			Description: "Total number of run tracker and table disagreements found by the reconcile pass, by repair kind",
 			Tags: map[string]any{
-				"kind": stqueue.ReconcileKindName(kind),
+				"kind": queueengine.ReconcileKindName(kind),
 			},
 		})
 	}
-	for _, kind := range stqueue.RunTrackerAnomalyKinds {
+	for _, kind := range queueengine.RunTrackerAnomalyKinds {
 		metrics.RecordCounterMetric(ctx, totals.anomalies[kind], metrics.CounterOpt{
 			PkgName:     metricsPkgName,
 			MetricName:  "statestore_queue_run_tracker_anomalies_total",
 			Description: "Total number of run tracker anomalies found in apply, by anomaly kind",
 			Tags: map[string]any{
-				"kind": stqueue.RunTrackerAnomalyName(kind),
+				"kind": queueengine.RunTrackerAnomalyName(kind),
 			},
 		})
 	}
@@ -478,7 +478,7 @@ func (s *Store) recordQueueRunTrackerDeltas(samples map[uint32]queueRunTrackerSa
 		if !cur.primary || !prev.primary || prev.term != cur.term {
 			continue
 		}
-		for _, kind := range stqueue.ReconcileKinds {
+		for _, kind := range queueengine.ReconcileKinds {
 			if c, p := cur.stats.Repairs[kind], prev.stats.Repairs[kind]; c >= p {
 				totals.repairs[kind] += int64(c - p)
 			}
@@ -486,7 +486,7 @@ func (s *Store) recordQueueRunTrackerDeltas(samples map[uint32]queueRunTrackerSa
 				totals.checkFailures[kind] += int64(c - p)
 			}
 		}
-		for _, kind := range stqueue.RunTrackerAnomalyKinds {
+		for _, kind := range queueengine.RunTrackerAnomalyKinds {
 			if c, p := cur.stats.Anomalies[kind], prev.stats.Anomalies[kind]; c >= p {
 				totals.anomalies[kind] += int64(c - p)
 			}

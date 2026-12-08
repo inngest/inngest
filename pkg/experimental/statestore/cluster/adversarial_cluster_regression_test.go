@@ -9,7 +9,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -260,23 +261,23 @@ func TestClientRejectsGlobalKeyAndLookupWithoutIdemShards(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	gk := &statestore.GlobalKeyRef{Namespace: "acct", Key: "idem-no-shard"}
+	gk := &record.GlobalKeyRef{Namespace: "acct", Key: "idem-no-shard"}
 	id := ulid.Make()
-	_, err = client.CreateRecord(ctx, statestore.CreateRecordReq{
+	_, err = client.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     id,
-		Meta:   statestore.RecordMeta{ID: id, Body: []byte(`{}`)},
+		Meta:   record.RecordMeta{ID: id, Body: []byte(`{}`)},
 		Events: [][]byte{[]byte(`{"e":1}`)},
-		Keys:   statestore.RecordKeys{GlobalKey: gk},
+		Keys:   record.RecordKeys{GlobalKey: gk},
 	})
 	if !errors.Is(err, ErrNoIdemShards) {
 		t.Fatalf("CreateRecord(GlobalKey, 0 idem shards) = %v, want ErrNoIdemShards", err)
 	}
 
-	_, err = client.CreateRecord(ctx, statestore.CreateRecordReq{
+	_, err = client.CreateRecord(ctx, record.CreateRecordReq{
 		ID:              id,
-		Meta:            statestore.RecordMeta{ID: id, Body: []byte(`{}`)},
+		Meta:            record.RecordMeta{ID: id, Body: []byte(`{}`)},
 		Events:          [][]byte{[]byte(`{"e":1}`)},
-		Keys:            statestore.RecordKeys{GlobalKey: gk},
+		Keys:            record.RecordKeys{GlobalKey: gk},
 		ReplaceIfExists: true,
 	})
 	if !errors.Is(err, ErrNoIdemShards) {
@@ -309,13 +310,13 @@ func TestMigrateRegistersGlobalKeyOnIdemShard(t *testing.T) {
 
 	c := emb.Client()
 	r1 := ulid.Make()
-	gk := statestore.GlobalKeyRef{Namespace: "acct-mig", Key: "mig-key-1"}
+	gk := record.GlobalKeyRef{Namespace: "acct-mig", Key: "mig-key-1"}
 
-	if _, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+	if _, err := c.CreateRecord(ctx, record.CreateRecordReq{
 		ID:              r1,
-		Meta:            statestore.RecordMeta{ID: r1, Body: []byte(`{"m":1}`)},
+		Meta:            record.RecordMeta{ID: r1, Body: []byte(`{"m":1}`)},
 		Events:          [][]byte{[]byte(`{"e":1}`)},
-		Keys:            statestore.RecordKeys{GlobalKey: &gk},
+		Keys:            record.RecordKeys{GlobalKey: &gk},
 		ReplaceIfExists: true,
 	}); err != nil {
 		t.Fatalf("Migrate r1: %v", err)
@@ -323,28 +324,28 @@ func TestMigrateRegistersGlobalKeyOnIdemShard(t *testing.T) {
 
 	// LookupKey must find the migrated GlobalKey pointing to r1.
 	lk, err := c.LookupKey(ctx, gk, nil)
-	if err != nil || lk.Status != statestore.TTLKeyExists || lk.Value != r1 {
+	if err != nil || lk.Status != record.TTLKeyExists || lk.Value != r1 {
 		t.Fatalf("LookupKey after Migrate = (%+v, %v), want Exists(%s)", lk, err, r1)
 	}
 
 	// Duplicate Create with a different RunID and the same GlobalKey must fail with ErrAlreadyExists.
 	r2 := ulid.Make()
-	sec, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+	sec, err := c.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     r2,
-		Meta:   statestore.RecordMeta{ID: r2, Body: []byte(`{"m":2}`)},
+		Meta:   record.RecordMeta{ID: r2, Body: []byte(`{"m":2}`)},
 		Events: [][]byte{[]byte(`{"e":2}`)},
-		Keys:   statestore.RecordKeys{GlobalKey: &gk},
+		Keys:   record.RecordKeys{GlobalKey: &gk},
 	})
 	if !errors.Is(err, statestore.ErrAlreadyExists) || sec.Meta.ID != r1 {
 		t.Fatalf("Create(r2, same GlobalKey) = (ID=%s, err=%v), want (ID=%s, ErrAlreadyExists)", sec.Meta.ID, err, r1)
 	}
 
 	// Idempotent second Migrate of r1 succeeds.
-	if _, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+	if _, err := c.CreateRecord(ctx, record.CreateRecordReq{
 		ID:              r1,
-		Meta:            statestore.RecordMeta{ID: r1, Body: []byte(`{"m":3}`)},
+		Meta:            record.RecordMeta{ID: r1, Body: []byte(`{"m":3}`)},
 		Events:          [][]byte{[]byte(`{"e":1}`)},
-		Keys:            statestore.RecordKeys{GlobalKey: &gk},
+		Keys:            record.RecordKeys{GlobalKey: &gk},
 		ReplaceIfExists: true,
 	}); err != nil {
 		t.Fatalf("idempotent Migrate r1: %v", err)
@@ -370,19 +371,19 @@ func TestEmbeddedCloseDrainsQueuedTombstonesBeforeShutdown(t *testing.T) {
 		t.Fatalf("NewEmbedded(1): %v", err)
 	}
 
-	gk := statestore.GlobalKeyRef{Namespace: "acct-drain", Key: "k-drain-on-close"}
+	gk := record.GlobalKeyRef{Namespace: "acct-drain", Key: "k-drain-on-close"}
 	r1 := ulid.Make()
-	if _, err := emb1.Client().CreateRecord(ctx, statestore.CreateRecordReq{
+	if _, err := emb1.Client().CreateRecord(ctx, record.CreateRecordReq{
 		ID:     r1,
-		Meta:   statestore.RecordMeta{ID: r1, Body: []byte(`{"v":1}`)},
+		Meta:   record.RecordMeta{ID: r1, Body: []byte(`{"v":1}`)},
 		Events: [][]byte{[]byte(`{"e":1}`)},
-		Keys:   statestore.RecordKeys{GlobalKey: &gk},
+		Keys:   record.RecordKeys{GlobalKey: &gk},
 	}); err != nil {
 		t.Fatalf("CreateRecord: %v", err)
 	}
 
 	// Delete and IMMEDIATELY close without any wait loop.
-	if err := emb1.Client().DeleteRecord(ctx, statestore.DeleteRecordReq{ID: r1}); err != nil {
+	if err := emb1.Client().DeleteRecord(ctx, record.DeleteRecordReq{ID: r1}); err != nil {
 		t.Fatalf("DeleteRecord: %v", err)
 	}
 	if err := emb1.Close(); err != nil {
@@ -404,7 +405,7 @@ func TestEmbeddedCloseDrainsQueuedTombstonesBeforeShutdown(t *testing.T) {
 	defer func() { _ = emb2.Close() }()
 
 	lk, err := emb2.Client().LookupKey(ctx, gk, nil)
-	if err != nil || lk.Status != statestore.TTLKeyTombstone || lk.Value != r1 {
+	if err != nil || lk.Status != record.TTLKeyTombstone || lk.Value != r1 {
 		t.Fatalf("LookupKey after immediate Delete+Close+Reopen = (%+v, %v), want Tombstone(%s)", lk, err, r1)
 	}
 }
@@ -432,14 +433,14 @@ func TestFlushMetricsCreditsPostResetEarlyTombEvictionDelta(t *testing.T) {
 	c := emb.Client()
 	for i := 0; i < 20; i++ {
 		id := ulid.Make()
-		if _, err := c.CreateRecord(ctx, statestore.CreateRecordReq{
+		if _, err := c.CreateRecord(ctx, record.CreateRecordReq{
 			ID:     id,
-			Meta:   statestore.RecordMeta{ID: id, Body: []byte(`{}`)},
+			Meta:   record.RecordMeta{ID: id, Body: []byte(`{}`)},
 			Events: [][]byte{[]byte(`{"e":1}`)},
 		}); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
-		if err := c.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}); err != nil {
+		if err := c.DeleteRecord(ctx, record.DeleteRecordReq{ID: id}); err != nil {
 			t.Fatalf("Delete %d: %v", i, err)
 		}
 	}

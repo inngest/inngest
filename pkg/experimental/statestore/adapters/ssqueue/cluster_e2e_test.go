@@ -15,9 +15,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/util"
@@ -845,8 +845,8 @@ func TestKVBackend_DeleteZeroCASParity_LocalBackends(t *testing.T) {
 	})
 
 	t.Run("KVStoreBackend", func(t *testing.T) {
-		memEng := kvstore.NewMemEngine()
-		var tbl *kvstore.Table
+		memEng := kvengine.NewMemEngine()
+		var tbl *kvengine.Table
 		var lsn uint64
 		log := kvTestLog{
 			stage: func() uint64 { lsn++; return lsn },
@@ -856,7 +856,7 @@ func TestKVBackend_DeleteZeroCASParity_LocalBackends(t *testing.T) {
 			},
 		}
 		var err error
-		tbl, err = kvstore.NewTable(kvstore.TableOptions{
+		tbl, err = kvengine.NewTable(kvengine.TableOptions{
 			Engine: memEng,
 			Log:    log,
 			Clock:  clk,

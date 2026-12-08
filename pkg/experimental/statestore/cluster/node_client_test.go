@@ -20,7 +20,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -477,22 +478,22 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// AppendItem small + idempotent retry + duplicate conflict + bulk (>256 KiB).
-	smallRes, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"ok"}`)})
+	smallRes, err := c.AppendItem(ctx, record.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"ok"}`)})
 	if err != nil || !smallRes.HasPending {
 		t.Fatalf("SaveStep small: got (%v, %v), want (true, nil)", smallRes.HasPending, err)
 	}
-	dupRes, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"ok"}`)})
+	dupRes, err := c.AppendItem(ctx, record.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"ok"}`)})
 	if !errors.Is(err, statestore.ErrIdempotentItem) || !dupRes.HasPending {
 		t.Fatalf("SaveStep idempotent retry: got (%v, %v), want (true, ErrIdempotentItem)", dupRes.HasPending, err)
 	}
-	if _, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"conflict"}`)}); !errors.Is(err, statestore.ErrDuplicateItem) {
+	if _, err := c.AppendItem(ctx, record.AppendItemReq{ID: id.RunID, ItemID: "step-small", Data: []byte(`{"result":"conflict"}`)}); !errors.Is(err, statestore.ErrDuplicateItem) {
 		t.Fatalf("SaveStep duplicate conflict: got %v, want ErrDuplicateItem", err)
 	}
 
 	// Bulk step (>256 KiB) exercises CallBulk over TCP.
 	bigText := bytes.Repeat([]byte("A"), 300<<10)
 	bulkJSON := append(append([]byte(`{"blob":"`), bigText...), []byte(`"}`)...)
-	bulkRes, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-bulk", Data: bulkJSON})
+	bulkRes, err := c.AppendItem(ctx, record.AppendItemReq{ID: id.RunID, ItemID: "step-bulk", Data: bulkJSON})
 	if err != nil || bulkRes.HasPending {
 		t.Fatalf("SaveStep bulk: got (%v, %v), want (false, nil)", bulkRes.HasPending, err)
 	}
@@ -553,8 +554,8 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// SubRecord lifecycle.
-	if err := c.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
-		Record: statestore.SubRecord{
+	if err := c.PutSubRecord(ctx, id.RunID, record.PutSubRecordReq{
+		Record: record.SubRecord{
 			Label:   "app-on-defer",
 			Key:     "defer-hash-1",
 			Status:  uint8(enums.DeferStatusAfterRun),
@@ -568,15 +569,15 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PutSubRecord: %v", err)
 	}
-	subSec, err := c.LoadSections(ctx, id.RunID, statestore.SectionSubRecords)
+	subSec, err := c.LoadSections(ctx, id.RunID, record.SectionSubRecords)
 	if err != nil || len(subSec.SubRecords) != 1 || subSec.SubRecords[0].Key != "defer-hash-1" || string(subSec.SubRecords[0].Payload) != `{"x":1}` {
 		t.Fatalf("LoadSubRecords: got %+v err=%v", subSec.SubRecords, err)
 	}
 	if err := c.SetSubRecordStatus(ctx, id.RunID, "defer-hash-1", uint8(enums.DeferStatusAborted), true); err != nil {
 		t.Fatalf("SetSubRecordStatus: %v", err)
 	}
-	if err := c.PutSubRecord(ctx, id.RunID, statestore.PutSubRecordReq{
-		Record: statestore.SubRecord{
+	if err := c.PutSubRecord(ctx, id.RunID, record.PutSubRecordReq{
+		Record: record.SubRecord{
 			Label:  "app-on-defer",
 			Key:    "defer-hash-rej",
 			Status: uint8(enums.DeferStatusRejected),
@@ -585,8 +586,8 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PutSubRecord rejected: %v", err)
 	}
-	subMetaSec, err := c.LoadSections(ctx, id.RunID, statestore.SectionSubRecordsMeta)
-	subsMeta := make(map[string]statestore.SubRecordMeta, len(subMetaSec.SubRecordsMeta))
+	subMetaSec, err := c.LoadSections(ctx, id.RunID, record.SectionSubRecordsMeta)
+	subsMeta := make(map[string]record.SubRecordMeta, len(subMetaSec.SubRecordsMeta))
 	for _, sm := range subMetaSec.SubRecordsMeta {
 		subsMeta[sm.Key] = sm
 	}
@@ -597,7 +598,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	}
 
 	// Mailbox lifecycle.
-	wake, err := c.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{
+	wake, err := c.RecordMailboxWait(ctx, id.RunID, record.MailboxWait{
 		WaitID:     "wait-1",
 		Mailbox:    "inbox-1",
 		SeenItemID: "pause-step-1",
@@ -606,11 +607,11 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 	if err != nil || wake != nil {
 		t.Fatalf("RecordMailboxWait: got (%+v, %v), want (nil, nil)", wake, err)
 	}
-	waitSec, err := c.LoadSections(ctx, id.RunID, statestore.SectionMailboxWaits)
+	waitSec, err := c.LoadSections(ctx, id.RunID, record.SectionMailboxWaits)
 	if err != nil || len(waitSec.MailboxWaits.Waits) != 1 {
 		t.Fatalf("LoadMailboxWaits: got %+v err=%v", waitSec.MailboxWaits, err)
 	}
-	msgWake, err := c.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{
+	msgWake, err := c.SaveMailboxItem(ctx, id.RunID, record.MailboxAppendReq{
 		ItemID:  "inbox-msg-1",
 		Mailbox: "inbox-1",
 		Value:   []byte(`{"inngest/inbox":"inbox-1","event":{"name":"ping"}}`),
@@ -623,7 +624,7 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		t.Fatalf("DeleteMailboxWait: %v", err)
 	}
 	// TimeoutMailboxWait on a fresh wait.
-	if _, err := c.RecordMailboxWait(ctx, id.RunID, statestore.MailboxWait{
+	if _, err := c.RecordMailboxWait(ctx, id.RunID, record.MailboxWait{
 		WaitID:     "wait-2",
 		Mailbox:    "inbox-2",
 		SeenItemID: "inbox-msg-1",
@@ -636,10 +637,10 @@ func TestTCPClusterRunServiceParity(t *testing.T) {
 		t.Fatalf("TimeoutMailboxWait: got (%+v, %v)", toWake, err)
 	}
 	// CloseMailbox + ErrMailboxClosed parity.
-	if _, _, err := c.CloseMailbox(ctx, id.RunID, statestore.MailboxClose{ItemID: "close-inbox-1", Mailbox: "inbox-1"}); err != nil {
+	if _, _, err := c.CloseMailbox(ctx, id.RunID, record.MailboxClose{ItemID: "close-inbox-1", Mailbox: "inbox-1"}); err != nil {
 		t.Fatalf("CloseMailbox: %v", err)
 	}
-	if _, err := c.SaveMailboxItem(ctx, id.RunID, statestore.MailboxAppendReq{
+	if _, err := c.SaveMailboxItem(ctx, id.RunID, record.MailboxAppendReq{
 		ItemID:  "inbox-msg-after-close",
 		Mailbox: "inbox-1",
 		Value:   []byte(`{"late":true}`),
@@ -1126,7 +1127,7 @@ func TestTCPAdminTransferPrimaryAndMoveShard(t *testing.T) {
 				clientErrs = append(clientErrs, fmt.Errorf("LoadMetadata #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
 			}
-			if _, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: targetRun.RunID, ItemID: fmt.Sprintf("transfer-step-%d", stepNum), Data: []byte(`{"ok":true}`)}); err != nil && !errors.Is(err, statestore.ErrIdempotentItem) {
+			if _, err := c.AppendItem(ctx, record.AppendItemReq{ID: targetRun.RunID, ItemID: fmt.Sprintf("transfer-step-%d", stepNum), Data: []byte(`{"ok":true}`)}); err != nil && !errors.Is(err, statestore.ErrIdempotentItem) {
 				clientErrMu.Lock()
 				clientErrs = append(clientErrs, fmt.Errorf("SaveStep #%d: %w", stepNum, err))
 				clientErrMu.Unlock()
@@ -1443,7 +1444,7 @@ func TestSaveStepMetadataSizeDeltaAndOversizedResponseBulkFallback(t *testing.T)
 	}
 
 	const delta = 1234
-	if _, err := c.AppendItem(ctx, statestore.AppendItemReq{ID: id.RunID, ItemID: "step-delta", Data: []byte(`{"ok":true}`), MetaSizeDelta: delta}); err != nil {
+	if _, err := c.AppendItem(ctx, record.AppendItemReq{ID: id.RunID, ItemID: "step-delta", Data: []byte(`{"ok":true}`), MetaSizeDelta: delta}); err != nil {
 		t.Fatalf("SaveStep with MetadataSizeDelta: %v", err)
 	}
 

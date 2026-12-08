@@ -13,8 +13,9 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel"
@@ -370,25 +371,25 @@ func TestNodeMetricsRunIdemKVAndTransport(t *testing.T) {
 
 	// 1. Run + Idem operations.
 	runID := ulid.Make()
-	_, err := c.client.CreateRecord(ctx, statestore.CreateRecordReq{
+	_, err := c.client.CreateRecord(ctx, record.CreateRecordReq{
 		ID:     runID,
-		Meta:   statestore.RecordMeta{ID: runID, Body: []byte(`{"status":"running"}`)},
+		Meta:   record.RecordMeta{ID: runID, Body: []byte(`{"status":"running"}`)},
 		Events: [][]byte{[]byte(`{"name":"test/ev"}`)},
-		Keys: statestore.RecordKeys{
-			GlobalKey: &statestore.GlobalKeyRef{Namespace: "acct-metrics", Key: "idem-key-1"},
+		Keys: record.RecordKeys{
+			GlobalKey: &record.GlobalKeyRef{Namespace: "acct-metrics", Key: "idem-key-1"},
 		},
 	})
 	if err != nil {
 		t.Fatalf("CreateRecord: %v", err)
 	}
-	if _, err := c.client.AppendItem(ctx, statestore.AppendItemReq{
+	if _, err := c.client.AppendItem(ctx, record.AppendItemReq{
 		ID:     runID,
 		ItemID: "step-1",
 		Data:   bytes.Repeat([]byte("a"), 2048),
 	}); err != nil {
 		t.Fatalf("AppendItem: %v", err)
 	}
-	if _, err := c.client.LoadSections(ctx, runID, statestore.SectionMeta|statestore.SectionItems); err != nil {
+	if _, err := c.client.LoadSections(ctx, runID, record.SectionMeta|record.SectionItems); err != nil {
 		t.Fatalf("LoadSections: %v", err)
 	}
 	if ok, err := c.client.RecordExists(ctx, runID); err != nil || !ok {

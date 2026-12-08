@@ -10,9 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -4590,7 +4590,7 @@ func (r *Replica) spawnRecentTombstoneReemit() {
 				cancel()
 				continue
 			}
-			keys := make([]statestore.GlobalKeyRef, 0, 1+len(info.PrevGlobalKeys))
+			keys := make([]record.GlobalKeyRef, 0, 1+len(info.PrevGlobalKeys))
 			if info.GlobalKey.Key != "" {
 				keys = append(keys, info.GlobalKey)
 			}

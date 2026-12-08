@@ -18,7 +18,8 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -283,7 +284,7 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 	return r.readEngState(eng)
 }
 
-func (r *kvClusterTraceRecorder) readEngState(eng kvstore.Engine) (kvSpecEng, bool) {
+func (r *kvClusterTraceRecorder) readEngState(eng kvengine.Engine) (kvSpecEng, bool) {
 	if eng == nil {
 		return kvEmptyEng(), true
 	}
@@ -346,7 +347,7 @@ func (r *kvClusterTraceRecorder) decodeWALRecord(rec wal.Record) (kvSpecRec, err
 	if rec.Type != wal.RecKVOp {
 		return kvSpecRec{Op: "Other"}, nil
 	}
-	muts, err := kvstore.DecodeMutations(nil, rec.Payload)
+	muts, err := kvengine.DecodeMutations(nil, rec.Payload)
 	if err != nil {
 		return kvSpecRec{}, err
 	}
@@ -356,7 +357,7 @@ func (r *kvClusterTraceRecorder) decodeWALRecord(rec wal.Record) (kvSpecRec, err
 			continue
 		}
 		switch m.Op {
-		case kvstore.OpPut:
+		case kvengine.OpPut:
 			val, err := kvDecodeValSafe(m.Value)
 			if err != nil {
 				return kvSpecRec{}, err
@@ -371,9 +372,9 @@ func (r *kvClusterTraceRecorder) decodeWALRecord(rec wal.Record) (kvSpecRec, err
 				Val: val,
 				Exp: exp,
 			}
-		case kvstore.OpDelete:
+		case kvengine.OpDelete:
 			specRec = kvSpecRec{Op: "Del"}
-		case kvstore.OpSetMeta:
+		case kvengine.OpSetMeta:
 			exp, err := kvDecodeExpSafe(m.Meta.ExpiresAtMS, r.baseMS)
 			if err != nil {
 				return kvSpecRec{}, err

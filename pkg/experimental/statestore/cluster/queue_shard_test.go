@@ -12,9 +12,10 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldqueue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -49,8 +50,8 @@ func queueTestEnqueueRecord(
 	atMS, nowMS int64,
 	payload []byte,
 ) wal.Record {
-	enc := stqueue.AppendMutations(nil, []stqueue.Mutation{{
-		Op:         stqueue.OpEnqueue,
+	enc := queueengine.AppendMutations(nil, []queueengine.Mutation{{
+		Op:         queueengine.OpEnqueue,
 		Pointer:    ptr,
 		ItemIDHash: stqueue.HashItemID([]byte(itemID)),
 		ItemID:     []byte(itemID),
@@ -95,9 +96,9 @@ func openTestQueueShard(
 	})
 	require.NoError(t, err)
 
-	var coldIdx stqueue.ColdIndex
+	var coldIdx queueengine.ColdIndex
 	if usePebbleIdx {
-		pIdx, err := stqueue.OpenPebbleColdIndex(stqueue.PebbleColdIndexOptions{
+		pIdx, err := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
 			Dir:           fmt.Sprintf("/queue-idx-%d-%d", shardID, seed),
 			FS:            vfs.NewMem(),
 			MemTableBytes: 512 << 10,
@@ -105,7 +106,7 @@ func openTestQueueShard(
 		require.NoError(t, err)
 		coldIdx = pIdx
 	} else {
-		coldIdx = stqueue.NewMemColdIndex()
+		coldIdx = queueengine.NewMemColdIndex()
 	}
 
 	cfg := QueueShardConfig{
@@ -237,7 +238,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 
 	// Full primary lifecycle through WithTable: Enqueue -> Claim -> Confirm -> Ack.
 	var enqResp stqueue.EnqueueResp
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		var opErr error
 		enqResp, opErr = tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
@@ -251,7 +252,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 	require.NotZero(t, enqResp.LSN)
 
 	var claimed stqueue.ClaimBatchResp
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		var opErr error
 		claimed, opErr = tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
 			Pointer:     ptr,
@@ -264,7 +265,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 	require.Len(t, claimed.Items, 1)
 	require.Equal(t, shardID, stqueue.ShardIDFromLeaseToken(claimed.Items[0].LeaseToken))
 
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		return tbl.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 			ItemIDHash: claimed.Items[0].ItemIDHash,
 			LeaseToken: claimed.Items[0].LeaseToken,
@@ -273,7 +274,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 		})
 	}))
 
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		return tbl.AckLease(ctx, stqueue.AckLeaseReq{
 			ItemIDHash: claimed.Items[0].ItemIDHash,
 			LeaseToken: claimed.Items[0].LeaseToken,
@@ -282,7 +283,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 	}))
 
 	// Enqueue one more item so state is non-empty for WAL reclaim.
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("job-2"),
@@ -320,7 +321,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 	}
 
 	// Primary write while fenced is rejected with engine.ErrFenced.
-	err = qs.WithTable(func(tbl *stqueue.Table) error {
+	err = qs.WithTable(func(tbl *queueengine.Table) error {
 		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("blocked-fenced"),
@@ -346,7 +347,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 	// UnfenceFollower clears IsFenced while keeping primary writes blocked.
 	qs.UnfenceFollower(newTerm)
 	require.False(t, qs.IsFenced())
-	err = qs.WithTable(func(tbl *stqueue.Table) error {
+	err = qs.WithTable(func(tbl *queueengine.Table) error {
 		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("blocked-follower"),
@@ -395,7 +396,7 @@ func TestQueueShardReplicaLifecycle(t *testing.T) {
 	qs.Unfence(newTerm + 1)
 	require.False(t, qs.IsFenced())
 	require.Equal(t, newTerm+1, qs.Term())
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("job-after-unfence"),
@@ -426,7 +427,7 @@ func TestQueueShardErrorMapping(t *testing.T) {
 	now := clk.NowMS()
 
 	// 1. stqueue.ErrFenced -> engine.ErrFenced.
-	err := qs.WithTable(func(tbl *stqueue.Table) error {
+	err := qs.WithTable(func(tbl *queueengine.Table) error {
 		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("fenced-item"),
@@ -453,7 +454,7 @@ func TestQueueShardErrorMapping(t *testing.T) {
 	qs.SetReplicationHook(lsHook)
 	qs.Unfence(2)
 
-	err = qs.WithTable(func(tbl *stqueue.Table) error {
+	err = qs.WithTable(func(tbl *queueengine.Table) error {
 		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("unknown-item"),
@@ -474,7 +475,7 @@ func TestQueueShardErrorMapping(t *testing.T) {
 		return nil
 	}))
 	var okResp stqueue.EnqueueResp
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		var opErr error
 		okResp, opErr = tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
@@ -509,7 +510,7 @@ func TestQueueShardErrorMapping(t *testing.T) {
 
 	// 5. stqueue.ErrClosed -> engine.ErrEngineClosed.
 	require.NoError(t, qs.Close())
-	err = qs.WithTable(func(*stqueue.Table) error { return nil })
+	err = qs.WithTable(func(*queueengine.Table) error { return nil })
 	require.ErrorIs(t, err, engine.ErrEngineClosed)
 	require.ErrorIs(t, err, stqueue.ErrClosed)
 	require.ErrorIs(t, qs.FlushWAL(), engine.ErrEngineClosed)
@@ -566,12 +567,12 @@ func TestQueueShardFollowerReplicaCatchupInstall(t *testing.T) {
 		{
 			name:         "PebbleColdIndex",
 			usePebbleIdx: true,
-			wantTag:      stqueue.SnapshotEngineTagColdIndex,
+			wantTag:      queueengine.SnapshotEngineTagColdIndex,
 		},
 		{
 			name:         "MemColdIndex",
 			usePebbleIdx: false,
-			wantTag:      stqueue.SnapshotEngineTagODirectMemIdx,
+			wantTag:      queueengine.SnapshotEngineTagODirectMemIdx,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -647,7 +648,7 @@ func TestQueueShardFollowerReplicaCatchupInstall(t *testing.T) {
 			const totalItems = 18
 			for i := 1; i <= totalItems; i++ {
 				itemID := fmt.Sprintf("catchup-item-%03d", i)
-				require.NoError(t, pQS.WithTable(func(tbl *stqueue.Table) error {
+				require.NoError(t, pQS.WithTable(func(tbl *queueengine.Table) error {
 					_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 						Pointer: ptr,
 						ItemID:  []byte(itemID),
@@ -728,7 +729,7 @@ func TestQueueShardFollowerReplicaCatchupInstall(t *testing.T) {
 				itemID := fmt.Sprintf("catchup-item-%03d", i)
 				hash := stqueue.HashItemID([]byte(itemID))
 				var got stqueue.StoredItem
-				require.NoError(t, fQS.WithTable(func(tbl *stqueue.Table) error {
+				require.NoError(t, fQS.WithTable(func(tbl *queueengine.Table) error {
 					var gErr error
 					got, gErr = tbl.GetItem(ctx, hash)
 					return gErr
@@ -827,7 +828,7 @@ func TestQueueShardFollowerArenaFullRecoveryThroughFollower(t *testing.T) {
 		return nil
 	}))
 	qs.Unfence(3)
-	require.NoError(t, qs.WithTable(func(tbl *stqueue.Table) error {
+	require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
 		_, opErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte("post-promote-item"),
@@ -864,7 +865,7 @@ func TestQueueShardResyncSerializationLegacyPinCloseAndFollowerClosedNoLatch(t *
 		WALCoord:       wc,
 		WAL:            w,
 		ColdStore:      cold,
-		ColdIndex:      stqueue.NewMemColdIndex(),
+		ColdIndex:      queueengine.NewMemColdIndex(),
 		StartFenced:    true,
 		CommitTracking: true,
 		DeferApply:     true,
@@ -968,7 +969,7 @@ func TestQueueShardUnfenceClearsClaimReplayCache(t *testing.T) {
 		WALCoord:       wc,
 		WAL:            w,
 		ColdStore:      cold,
-		ColdIndex:      stqueue.NewMemColdIndex(),
+		ColdIndex:      queueengine.NewMemColdIndex(),
 		StartFenced:    false,
 		CommitTracking: true,
 		DeferApply:     true,
@@ -976,7 +977,7 @@ func TestQueueShardUnfenceClearsClaimReplayCache(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = qs.Close() }()
 
-	nonce := stqueue.ClaimWorkNonceKey{
+	nonce := queueengine.ClaimWorkNonceKey{
 		OwnerID: testBytes16(0xA5),
 		Seq:     77,
 	}

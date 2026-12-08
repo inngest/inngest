@@ -7,7 +7,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
-	rootstatestore "github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -35,7 +35,7 @@ const (
 // an explicit key: SHA-256(domain || accountID[16] || keyBytes)[:16] with
 // 2-bit domain tag 0x00 in digest[0].
 // Zero heap allocations for keys up to 256 bytes.
-func digestExplicitKey(domain byte, accountID uuid.UUID, key string) rootstatestore.Key128 {
+func digestExplicitKey(domain byte, accountID uuid.UUID, key string) record.Key128 {
 	needed := 1 + 16 + len(key)
 	var sum [32]byte
 	if needed <= auxDigestStackBufSize {
@@ -51,7 +51,7 @@ func digestExplicitKey(domain byte, accountID uuid.UUID, key string) rootstatest
 		copy(buf[17:], key)
 		sum = sha256.Sum256(buf)
 	}
-	var out rootstatestore.Key128
+	var out record.Key128
 	copy(out[:], sum[:16])
 	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagExplicit
 	return out
@@ -61,7 +61,7 @@ func digestExplicitKey(domain byte, accountID uuid.UUID, key string) rootstatest
 // empty-key run namespace using 2-pass xxhash.Sum64 over
 // (domain || accountID[16] || fnID[16] || runID[16]) with 2-bit domain tag
 // 0x01 in digest[0]. Always zero heap allocations.
-func digestImplicitKey(domain byte, accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID) rootstatestore.Key128 {
+func digestImplicitKey(domain byte, accountID uuid.UUID, fnID uuid.UUID, runID ulid.ULID) record.Key128 {
 	var buf [1 + 16 + 16 + 16]byte
 	buf[0] = domain
 	copy(buf[1:17], accountID[:])
@@ -70,7 +70,7 @@ func digestImplicitKey(domain byte, accountID uuid.UUID, fnID uuid.UUID, runID u
 	h1 := xxhash.Sum64(buf[:])
 	buf[0] = domain ^ 0x80
 	h2 := xxhash.Sum64(buf[:])
-	var out rootstatestore.Key128
+	var out record.Key128
 	binary.LittleEndian.PutUint64(out[0:8], h1)
 	binary.LittleEndian.PutUint64(out[8:16], h2)
 	out[0] = (out[0] & auxDigestTagMask) | auxDigestTagImplicit
@@ -79,19 +79,19 @@ func digestImplicitKey(domain byte, accountID uuid.UUID, fnID uuid.UUID, runID u
 
 // ExplicitIdemKey derives the 128-bit local idempotency key for an explicit
 // (accountID, key) pair.
-func ExplicitIdemKey(accountID uuid.UUID, key string) rootstatestore.Key128 {
+func ExplicitIdemKey(accountID uuid.UUID, key string) record.Key128 {
 	return digestExplicitKey(auxDomainIdemExplicit, accountID, key)
 }
 
 // ImplicitIdemKey derives the 128-bit local idempotency key for a run with an
 // empty Config.Idempotency string.
-func ImplicitIdemKey(accountID, fnID uuid.UUID, runID ulid.ULID) rootstatestore.Key128 {
+func ImplicitIdemKey(accountID, fnID uuid.UUID, runID ulid.ULID) record.Key128 {
 	return digestImplicitKey(auxDomainIdemImplicit, accountID, fnID, runID)
 }
 
 // ClaimKeyForMetadata derives the 128-bit lease key for a run's finalization
 // claim, matching Redis Identifier.IdempotencyKey() scoping.
-func ClaimKeyForMetadata(md statev2.Metadata) rootstatestore.Key128 {
+func ClaimKeyForMetadata(md statev2.Metadata) record.Key128 {
 	if md.Config.Idempotency != "" {
 		return digestExplicitKey(auxDomainClaimExplicit, md.ID.Tenant.AccountID, md.Config.Idempotency)
 	}
@@ -100,17 +100,17 @@ func ClaimKeyForMetadata(md statev2.Metadata) rootstatestore.Key128 {
 
 // RecordKeysForCreate constructs the local and optional global TTL keys for
 // creating or migrating a run.
-func RecordKeysForCreate(id statev2.ID, idemKey string) rootstatestore.RecordKeys {
+func RecordKeysForCreate(id statev2.ID, idemKey string) record.RecordKeys {
 	if idemKey != "" {
-		return rootstatestore.RecordKeys{
-			LocalKeys: []rootstatestore.Key128{ExplicitIdemKey(id.Tenant.AccountID, idemKey)},
-			GlobalKey: &rootstatestore.GlobalKeyRef{
+		return record.RecordKeys{
+			LocalKeys: []record.Key128{ExplicitIdemKey(id.Tenant.AccountID, idemKey)},
+			GlobalKey: &record.GlobalKeyRef{
 				Namespace: id.Tenant.AccountID.String(),
 				Key:       idemKey,
 			},
 		}
 	}
-	return rootstatestore.RecordKeys{
-		LocalKeys: []rootstatestore.Key128{ImplicitIdemKey(id.Tenant.AccountID, id.FunctionID, id.RunID)},
+	return record.RecordKeys{
+		LocalKeys: []record.Key128{ImplicitIdemKey(id.Tenant.AccountID, id.FunctionID, id.RunID)},
 	}
 }

@@ -2,7 +2,7 @@ package ssqueue
 
 import (
 	"context"
-	"time"
+	"github.com/inngest/inngest/pkg/experimental/statestore/clients/queue"
 
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
@@ -106,95 +106,11 @@ func (r SetScopePriorityReq) toStoreReq() (stqueue.SetScopePriorityReq, error) {
 // PriorityHint / PriorityVersion / PriorityScopeLevel with pre-stage dedup).
 type EnqueueReq = stqueue.EnqueueReq
 
-// ClaimWorkReq asks [QueueClient.ClaimWork] to lease due items from one
-// key-queue bucket.  [stqueue.ReadyHub.SelectNext] chooses the bucket by
-// weight or due time.  if no bucket has eligible work before the wait ends,
-// the call returns an empty batch.
-//
-// the scanner builds one request per poll and limits MaxItems to the
-// configured batch size and available worker slots.  it uses a new Seq for
-// each claim.  in a cluster it polls each queue shard separately.
-//
-// for an immediate local claim of up to eight items due now, set MaxItems to
-// 8 and leave LookaheadMS and Timeout at zero.  set Timeout to
-// 100 * time.Millisecond to wait up to 100 milliseconds for work.
-type ClaimWorkReq struct {
-	// MaxItems limits the number of items leased from the chosen bucket.
-	// zero or less requests one item.  a sequential bucket leases at most
-	// one item at a time.
-	//
-	// the scanner uses defaultClaimBatchSize (16) unless WithClaimBatchSize
-	// sets a different limit.
-	//
-	// [stqueue.Table.ClaimBatch] budgets 16 MiB for the encoded claim records,
-	// including item payloads, IDs, and lease metadata.  after the first item,
-	// it stops before the next item would exceed that budget and leaves the
-	// rest queued.  a request for 100 items with 3 MiB payloads returns at
-	// most five items in one claim.
-	MaxItems int
-	// LookaheadMS adds milliseconds to the current time when checking which
-	// items are due.  zero includes only items due now or earlier, and 250
-	// also includes items due up to 250 milliseconds from now.
-	LookaheadMS int64
-	// LeaseTTLMS sets the initial lease duration in milliseconds.  zero or
-	// less uses the local backend's default for the lease type, or the
-	// millisecond value of [stqueue.DefaultProvisionalLeaseTTL] in a cluster.
-	LeaseTTLMS int64
-	// Provisional reserves items so another worker cannot claim them during
-	// the capacity check.  the worker calls [QueueClient.ConfirmLease] before
-	// running the items.
-	//
-	// the scanner defaults to a 2-second provisional lease
-	// ([stqueue.DefaultProvisionalLeaseTTL]) and a 30-second confirmed lease.
-	// [WithProvisionalLeaseTTL] and [WithLeaseTTL] set those durations.
-	//
-	// a local claim with Provisional false starts with a confirmed lease.
-	// cluster claims are always provisional so items from a lost reply are
-	// eligible for requeue when the initial lease expires.
-	Provisional bool
-	// OwnerID is the ID a scanner reuses across claims.  the queue saves it on
-	// each lease and uses it with Seq to identify a claim on retry.  the
-	// cluster client supplies its own ID when OwnerID is zero.
-	OwnerID [16]byte
-	// Seq is the request number for a cluster claim.  use a higher number
-	// for each new claim with the same OwnerID.  if a call times out or its
-	// reply is lost, retry with the same OwnerID, Seq, and ShardID so the
-	// queue can return the original items and leases.
-	//
-	// the tuple (OwnerID, Seq, ShardID) acts as an idempotency key while the
-	// original primary has the cached reply and each lease in it has at least
-	// 200 milliseconds left ([stqueue.DefaultClaimWorkReplayMinRemainingMS]).
-	//
-	// the cache uses the expiry from ClaimWork even after ConfirmLease.
-	// a 2-second initial lease gives up to 1.8 seconds of replay, and a
-	// 30-second initial lease gives up to 29.8 seconds.
-	//
-	// with Seq zero, the cluster client assigns a number and keeps it for
-	// its own retries.  a separate call with Seq zero gets a new number.
-	// to retry a call yourself, set nonzero OwnerID and Seq on the first call.
-	Seq uint64
-	// ClientID is an optional worker label recorded on the leases for
-	// diagnostics such as expired leases.  workers with the same label appear
-	// together in those stats.  the limit is [stqueue.MaxClientIDBytes] bytes.
-	ClientID string
-	// Timeout is how long to wait for due work.  zero or less skips that wait.
-	// the context deadline can shorten the wait, and the cluster caps each
-	// server wait at [stqueue.MaxClaimWorkParkSlice].
-	Timeout time.Duration
-	// ShardID selects one queue shard from [ClusterQueueClient.QueueShardIDs].
-	// the local backend uses its own shard and ignores ShardID.
-	ShardID uint32
-}
+// ClaimWorkReq sets the item limit and wait time for a queue claim.
+type ClaimWorkReq = queueclient.ClaimWorkReq
 
-// ClaimWorkResp is returned by ClaimWork. Items is empty when Timeout elapses
-// without any due work becoming available.
-type ClaimWorkResp struct {
-	Pointer        stqueue.PointerKey
-	Items          []stqueue.ClaimedItem
-	RemainingCount int64
-	NextAtMS       int64
-	Priority       uint16
-}
+// ClaimWorkResp returns the selected bucket and its leases.
+type ClaimWorkResp = queueclient.ClaimWorkResp
 
 // QueueClient is the queue backend used by Shard.  [NewEmbedded] uses
 // [LocalBackend] in the same process.  [NewClusterQueueClient] wraps a cluster
@@ -208,9 +124,9 @@ type QueueClient interface {
 	// duplicate returns ErrDuplicateItem and the existing item's GroupID in
 	// ExistingGroupID.
 	Enqueue(ctx context.Context, req EnqueueReq) (stqueue.EnqueueResp, error)
-	// ClaimWork waits for the scheduler to select a bucket and leases up to
-	// MaxItems from that bucket.  if the wait ends without eligible work,
-	// the response has no items.
+	// ClaimWork waits for the scheduler to select a bucket and leases a
+	// batch from that bucket.  if the wait ends without eligible work, the
+	// response has no items.
 	ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWorkResp, error)
 	// ClaimBatch leases eligible items from the specified bucket without
 	// waiting for more work to become due.
@@ -238,18 +154,18 @@ type QueueClient interface {
 	// CancelItem cancels one item by ItemIDHash, including one in cold storage.
 	CancelItem(ctx context.Context, req stqueue.CancelItemReq) error
 	// CancelPointer cancels the jobs in one bucket, including cold jobs.
+	// finalize buckets are exempt so their jobs can release run resources.
 	CancelPointer(ctx context.Context, ptr stqueue.PointerKey) error
 	// CancelGroup cancels a run's jobs by GroupID and preserves its finalize
 	// job.  set GroupScope to the run's L4 ID to route to a single shard.
 	CancelGroup(ctx context.Context, req stqueue.CancelGroupReq) error
-	// BulkCancel cancels jobs whose GroupID timestamp is within the given
-	// inclusive time range.  GroupScope narrows the cancellation to one L4
-	// scope when set.
+	// BulkCancel cancels jobs in GroupScope whose GroupID timestamp is
+	// within the given time range, including both endpoints.
 	BulkCancel(ctx context.Context, req stqueue.BulkCancelReq) error
 	// ParkBucket stops new claims from one bucket until its wake time or a
 	// call to WakeGroup.
 	ParkBucket(ctx context.Context, req stqueue.ParkBucketReq) error
-	// WakeGroup makes work eligible for dispatch again if it is due.
+	// WakeGroup clears a park so the scheduler can claim due items.
 	// set Pointer to wake one parked bucket or GroupScope to wake parked
 	// buckets in an L4 scope.
 	WakeGroup(ctx context.Context, req stqueue.WakeGroupReq) error
@@ -278,7 +194,7 @@ type QueueClient interface {
 	// start and finish times.
 	InspectItem(ctx context.Context, req stqueue.InspectItemReq) (stqueue.ItemInspection, error)
 	// SetScopePriority sets or clears the scheduling weight for a scope or
-	// exact bucket.  see [SetScopePriorityReq] for the target and weight rules.
+	// exact bucket.  use ScopeID to target a scope or Pointer to target a bucket.
 	SetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error
 	// PauseScope blocks new claims for buckets under the scope.  workers with
 	// existing leases can still finish.
@@ -305,19 +221,19 @@ type QueueClient interface {
 	// ReadyPointers returns a snapshot of buckets marked ready with their
 	// next due times and effective priorities.
 	ReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error)
-	// MutateItemByID reschedules, resets the attempt count for, or deletes
-	// an item by its ID hash.  UnleasedOnly protects work another caller has
+	// MutateItemByID changes an item's due time or attempt count, or deletes
+	// it, using its ID hash.  UnleasedOnly protects work another caller has
 	// already leased.
 	MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error
 	// GetSingleton returns the GroupID that owns the key within an L4 scope.
 	// the boolean reports whether the lock exists.
 	GetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error)
-	// ReleaseSingleton releases the lock and returns the former owner's
-	// GroupID.  set ExpectedGroupID to release only that run's lock.
+	// ReleaseSingleton returns the former owner's GroupID and true when it
+	// releases the lock.  set ExpectedGroupID to release only that run's lock.
 	ReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error)
-	// InspectRun reads a run's tracked queue state.  ErrRunNotTracked reports
-	// a failed lookup, so callers cannot use it to conclude the run has
-	// finished all its work.
+	// InspectRun reads a run's tracked queue state.  ErrRunNotTracked means
+	// the queue has no tracked state for that run, so its remaining work is
+	// unknown.
 	InspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error)
 	// Close shuts down a local backend and closes its storage.  the cluster
 	// adapter leaves the shared client open for its owner to close.

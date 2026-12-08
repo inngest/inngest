@@ -15,7 +15,8 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -647,19 +648,19 @@ func (w *continuousRunIdemWriter) seedInitialRuns(t *testing.T, ctx context.Cont
 		gKey := fmt.Sprintf("seed-idem-%04d", i)
 		metaBody := fmt.Appendf(nil, `{"seed":%d,"kind":"initial"}`, i)
 		evPayload := fmt.Appendf(nil, `{"name":"seed.ev","seq":%d,"pad":"%s"}`, i, bigPad)
-		_, err := w.client.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, err := w.client.CreateRecord(ctx, record.CreateRecordReq{
 			ID:     runID,
-			Meta:   statestore.RecordMeta{ID: runID, Body: metaBody},
+			Meta:   record.RecordMeta{ID: runID, Body: metaBody},
 			Events: [][]byte{evPayload},
-			Keys: statestore.RecordKeys{
-				GlobalKey: &statestore.GlobalKeyRef{Namespace: w.namespace, Key: gKey},
+			Keys: record.RecordKeys{
+				GlobalKey: &record.GlobalKeyRef{Namespace: w.namespace, Key: gKey},
 			},
 		})
 		require.NoError(t, err, "seed CreateRecord %d", i)
 
 		stepID := "step-seed-0"
 		stepData := fmt.Appendf(nil, `{"step":"seed-0","run":%d,"pad":"%s"}`, i, strings.Repeat("T", 4<<10))
-		_, err = w.client.AppendItem(ctx, statestore.AppendItemReq{
+		_, err = w.client.AppendItem(ctx, record.AppendItemReq{
 			ID:     runID,
 			ItemID: stepID,
 			Data:   stepData,
@@ -749,7 +750,7 @@ func (w *continuousRunIdemWriter) step(ctx context.Context, rng *rand.Rand, seq 
 		}
 		w.mu.Unlock()
 
-		secs, err := w.client.LoadSections(opCtx, targetID, statestore.SectionAll)
+		secs, err := w.client.LoadSections(opCtx, targetID, record.SectionAll)
 		if err != nil {
 			if isRunIdemChaosTransientErr(err) {
 				return
@@ -820,7 +821,7 @@ func (w *continuousRunIdemWriter) step(ctx context.Context, rng *rand.Rand, seq 
 		w.mu.Unlock()
 
 		recordWriteAttempt()
-		err := w.client.DeleteRecord(opCtx, statestore.DeleteRecordReq{ID: targetID})
+		err := w.client.DeleteRecord(opCtx, record.DeleteRecordReq{ID: targetID})
 		if err != nil && !errors.Is(err, statestore.ErrNotFound) {
 			if isRunIdemChaosTransientErr(err) {
 				w.mu.Lock()
@@ -852,7 +853,7 @@ func (w *continuousRunIdemWriter) step(ctx context.Context, rng *rand.Rand, seq 
 		stepData := fmt.Appendf(nil, `{"step":%d,"run":%q,"pad":"%s"}`, seq, targetID.String(), pad)
 
 		recordWriteAttempt()
-		_, err := w.client.AppendItem(opCtx, statestore.AppendItemReq{
+		_, err := w.client.AppendItem(opCtx, record.AppendItemReq{
 			ID:     targetID,
 			ItemID: stepID,
 			Data:   stepData,
@@ -881,12 +882,12 @@ func (w *continuousRunIdemWriter) step(ctx context.Context, rng *rand.Rand, seq 
 		evPayload := fmt.Appendf(nil, `{"name":"cw.ev","seq":%d,"pad":"%s"}`, seq, pad)
 
 		recordWriteAttempt()
-		secs, err := w.client.CreateRecord(opCtx, statestore.CreateRecordReq{
+		secs, err := w.client.CreateRecord(opCtx, record.CreateRecordReq{
 			ID:     runID,
-			Meta:   statestore.RecordMeta{ID: runID, Body: metaBody},
+			Meta:   record.RecordMeta{ID: runID, Body: metaBody},
 			Events: [][]byte{evPayload},
-			Keys: statestore.RecordKeys{
-				GlobalKey: &statestore.GlobalKeyRef{Namespace: w.namespace, Key: gKey},
+			Keys: record.RecordKeys{
+				GlobalKey: &record.GlobalKeyRef{Namespace: w.namespace, Key: gKey},
 			},
 		})
 		alreadyCommittedSelf := errors.Is(err, statestore.ErrAlreadyExists) && secs.Meta.ID == runID
@@ -925,7 +926,7 @@ func (w *continuousRunIdemWriter) verifySettled(t *testing.T, ctx context.Contex
 	dupChecked := 0
 	for i, id := range w.liveOrder {
 		tr := w.liveRuns[id]
-		secs, err := w.client.LoadSections(ctx, tr.id, statestore.SectionAll)
+		secs, err := w.client.LoadSections(ctx, tr.id, record.SectionAll)
 		require.NoError(t, err, "%s: acked live run %s lost", phase, tr.id)
 		require.Equal(t, tr.id, secs.Meta.ID, "%s: run %s meta ID mismatch", phase, tr.id)
 		require.Equal(t, tr.metaBody, secs.Meta.Body, "%s: run %s meta body mismatch", phase, tr.id)
@@ -950,23 +951,23 @@ func (w *continuousRunIdemWriter) verifySettled(t *testing.T, ctx context.Contex
 		clear(tr.uncertainSteps)
 
 		// Verify GlobalKey idempotency entry survives and maps to exact RunID.
-		lk, err := w.client.LookupKey(ctx, statestore.GlobalKeyRef{
+		lk, err := w.client.LookupKey(ctx, record.GlobalKeyRef{
 			Namespace: w.namespace,
 			Key:       tr.globalKey,
 		}, nil)
 		require.NoError(t, err, "%s: LookupKey(%s) failed", phase, tr.globalKey)
-		require.Equal(t, statestore.TTLKeyExists, lk.Status, "%s: live GlobalKey %s status mismatch", phase, tr.globalKey)
+		require.Equal(t, record.TTLKeyExists, lk.Status, "%s: live GlobalKey %s status mismatch", phase, tr.globalKey)
 		require.Equal(t, tr.id, lk.Value, "%s: live GlobalKey %s runID mismatch", phase, tr.globalKey)
 
 		// Verify duplicate CreateRecord on live GlobalKey dedups cleanly.
 		if checkDupCreate && (i%5 == 0 || dupChecked < 20) {
 			dupID := ulid.Make()
-			existing, dupErr := w.client.CreateRecord(ctx, statestore.CreateRecordReq{
+			existing, dupErr := w.client.CreateRecord(ctx, record.CreateRecordReq{
 				ID:     dupID,
-				Meta:   statestore.RecordMeta{ID: dupID, Body: []byte(`{"dup":true}`)},
+				Meta:   record.RecordMeta{ID: dupID, Body: []byte(`{"dup":true}`)},
 				Events: [][]byte{[]byte(`{"name":"dup"}`)},
-				Keys: statestore.RecordKeys{
-					GlobalKey: &statestore.GlobalKeyRef{Namespace: w.namespace, Key: tr.globalKey},
+				Keys: record.RecordKeys{
+					GlobalKey: &record.GlobalKeyRef{Namespace: w.namespace, Key: tr.globalKey},
 				},
 			})
 			require.ErrorIs(t, dupErr, statestore.ErrAlreadyExists,
@@ -979,7 +980,7 @@ func (w *continuousRunIdemWriter) verifySettled(t *testing.T, ctx context.Contex
 
 	// 2. Verify every acknowledged DeleteRecord returns ErrNotFound.
 	for _, tr := range w.deletedRuns {
-		_, err := w.client.LoadSections(ctx, tr.id, statestore.SectionAll)
+		_, err := w.client.LoadSections(ctx, tr.id, record.SectionAll)
 		require.ErrorIs(t, err, statestore.ErrNotFound,
 			"%s: acknowledged deleted run %s resurrected", phase, tr.id)
 	}
@@ -987,7 +988,7 @@ func (w *continuousRunIdemWriter) verifySettled(t *testing.T, ctx context.Contex
 	// 3. Reconcile any uncertain deletes (may be ErrNotFound or intact, never corrupted).
 	remainingUncertain := w.uncertainDelete[:0]
 	for _, tr := range w.uncertainDelete {
-		secs, err := w.client.LoadSections(ctx, tr.id, statestore.SectionAll)
+		secs, err := w.client.LoadSections(ctx, tr.id, record.SectionAll)
 		if errors.Is(err, statestore.ErrNotFound) {
 			w.deletedRuns = append(w.deletedRuns, tr)
 			continue

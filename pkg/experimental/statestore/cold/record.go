@@ -21,7 +21,7 @@ const (
 )
 
 // ColdStep is a neutral representation of an immutable step stored in the cold
-// tier, decoupled from pkg/statestore/engine internals.
+// tier, decoupled from pkg/experimental/statestore/record/engine internals.
 type ColdStep struct {
 	ID         string
 	Data       []byte

@@ -18,8 +18,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -1109,7 +1110,7 @@ func (w *kvLifecycleWriter) set(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 
 	gen := r.installGen.Load()
 	var meta kvstore.Meta
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		var sErr error
 		meta, sErr = tbl.Set(r.ctx, req)
 		return sErr
@@ -1193,7 +1194,7 @@ func (w *kvLifecycleWriter) del(r *kvLifecycleRun, v *kvLifecycleValue, conditio
 	}
 
 	gen := r.installGen.Load()
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		return tbl.Delete(r.ctx, req)
 	})
 	if r.duringInstall(gen) {
@@ -1251,7 +1252,7 @@ func (w *kvLifecycleWriter) extend(r *kvLifecycleRun, v *kvLifecycleValue) {
 	}
 
 	gen := r.installGen.Load()
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		return tbl.Extend(r.ctx, v.key, exp)
 	})
 	if r.duringInstall(gen) {
@@ -1320,7 +1321,7 @@ func (w *kvLifecycleWriter) readValue(r *kvLifecycleRun, v *kvLifecycleValue) {
 		meta kvstore.Meta
 		val  []byte
 	)
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		var gErr error
 		meta, val, gErr = tbl.Get(r.ctx, v.key, w.buf[:0])
 		return gErr
@@ -1400,7 +1401,7 @@ func (w *kvLifecycleWriter) push(r *kvLifecycleRun, l *kvLifecycleList) {
 
 	gen := r.installGen.Load()
 	var wrote bool
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		var pErr error
 		wrote, pErr = tbl.Push(r.ctx, kvstore.PushReq{
 			Key: l.key,
@@ -1485,7 +1486,7 @@ func (w *kvLifecycleWriter) remove(r *kvLifecycleRun, l *kvLifecycleList) {
 	}
 
 	gen := r.installGen.Load()
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		return tbl.Remove(r.ctx, kvstore.RemoveReq{
 			Key: l.key,
 			IDs: ids,
@@ -1530,7 +1531,7 @@ func (w *kvLifecycleWriter) remove(r *kvLifecycleRun, l *kvLifecycleList) {
 
 func (w *kvLifecycleWriter) clear(r *kvLifecycleRun, l *kvLifecycleList) {
 	gen := r.installGen.Load()
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		return tbl.Clear(r.ctx, l.key)
 	})
 	if r.duringInstall(gen) {
@@ -1569,7 +1570,7 @@ func (w *kvLifecycleWriter) readList(r *kvLifecycleRun, l *kvLifecycleList) {
 		items []kvstore.Item
 		st    kvstore.ListStat
 	)
-	err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+	err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 		var pErr error
 		items, pErr = tbl.Peek(r.ctx, l.key, 0, kvstore.NoMaxSeq)
 		if pErr != nil {
@@ -1648,7 +1649,7 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 				meta kvstore.Meta
 				val  []byte
 			)
-			err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+			err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 				var gErr error
 				meta, val, gErr = tbl.Get(r.ctx, k.key, buf[:0])
 				return gErr
@@ -1665,7 +1666,7 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 			k := r.listKeys[w][rng.IntN(len(r.listKeys[w]))]
 			limit := rng.IntN(3)
 			var items []kvstore.Item
-			err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+			err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 				var pErr error
 				items, pErr = tbl.Peek(r.ctx, k.key, limit, kvstore.NoMaxSeq)
 				return pErr
@@ -1688,7 +1689,7 @@ func (r *kvLifecycleRun) reader(rng *sim.Rand) {
 		default:
 			k := r.listKeys[w][rng.IntN(len(r.listKeys[w]))]
 			var st kvstore.ListStat
-			err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+			err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 				var sErr error
 				st, sErr = tbl.Stat(r.ctx, k.key)
 				return sErr
@@ -1717,7 +1718,7 @@ func (r *kvLifecycleRun) sweeper(rng *sim.Rand) {
 			k := r.sweepKeys[rng.IntN(len(r.sweepKeys))]
 			var err error
 			if k.Kind == kvstore.KindList {
-				err = r.sh.WithTable(func(tbl *kvstore.Table) error {
+				err = r.sh.WithTable(func(tbl *kvengine.Table) error {
 					_, pErr := tbl.Push(r.ctx, kvstore.PushReq{
 						Key:         k,
 						Item:        kvstore.Item{ID: "exp", Value: []byte("sweep-item")},
@@ -1727,7 +1728,7 @@ func (r *kvLifecycleRun) sweeper(rng *sim.Rand) {
 					return pErr
 				})
 			} else {
-				err = r.sh.WithTable(func(tbl *kvstore.Table) error {
+				err = r.sh.WithTable(func(tbl *kvengine.Table) error {
 					_, sErr := tbl.Set(r.ctx, kvstore.SetReq{
 						Key:         k,
 						Value:       []byte("sweep-val"),
@@ -1745,7 +1746,7 @@ func (r *kvLifecycleRun) sweeper(rng *sim.Rand) {
 			next    []byte
 			deleted int
 		)
-		err := r.sh.WithTable(func(tbl *kvstore.Table) error {
+		err := r.sh.WithTable(func(tbl *kvengine.Table) error {
 			var sErr error
 			next, deleted, sErr = tbl.Sweep(r.ctx, cursor, 8)
 			return sErr

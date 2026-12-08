@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -159,9 +159,9 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 	for i := 0; i < 600 && !budget.SoftPressure(); i++ {
 		targetShard := runShardIDs[i%2]
 		runID := nextRunIDForShard(targetShard)
-		_, cErr := client.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, cErr := client.CreateRecord(ctx, record.CreateRecordReq{
 			ID:   runID,
-			Meta: statestore.RecordMeta{ID: runID, Body: []byte(`{"status":"running"}`)},
+			Meta: record.RecordMeta{ID: runID, Body: []byte(`{"status":"running"}`)},
 		})
 		if errors.Is(cErr, engine.ErrIndexBudgetSoftLimit) {
 			break
@@ -186,9 +186,9 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 	)
 	for i := 0; i < runMaxRuns && shedErr == nil; i++ {
 		shedID = nextRunIDForShard(runShardIDs[0])
-		_, shedErr = client.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, shedErr = client.CreateRecord(ctx, record.CreateRecordReq{
 			ID:   shedID,
-			Meta: statestore.RecordMeta{ID: shedID, Body: []byte(`{"status":"shed"}`)},
+			Meta: record.RecordMeta{ID: shedID, Body: []byte(`{"status":"shed"}`)},
 		})
 		if shedErr == nil {
 			shard1Runs = append(shard1Runs, shedID)
@@ -198,7 +198,7 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 	require.GreaterOrEqual(t, budget.SoftRejects(), uint64(1))
 
 	// 2. Existing-run mutations (AppendItem / SaveStep) MUST still succeed under soft pressure!
-	_, stepErr := client.AppendItem(ctx, statestore.AppendItemReq{
+	_, stepErr := client.AppendItem(ctx, record.AppendItemReq{
 		ID:     shard1Runs[0],
 		ItemID: "step-1",
 		Data:   []byte(`{"ok":true}`),
@@ -243,7 +243,7 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 	// and after tombstone TTL elapses, expired tombstones are reclaimed and
 	// ShrinkIdleSprigs returns bytes to the shared budget.
 	for _, id := range shard2Runs {
-		require.NoError(t, client.DeleteRecord(ctx, statestore.DeleteRecordReq{ID: id}))
+		require.NoError(t, client.DeleteRecord(ctx, record.DeleteRecordReq{ID: id}))
 	}
 	clk.Advance(10 * time.Second)
 	eng2 := node.Engine(runShardIDs[1])
@@ -255,9 +255,9 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 			break
 		}
 		probeID := nextRunIDForShard(runShardIDs[1])
-		_, _ = client.CreateRecord(ctx, statestore.CreateRecordReq{
+		_, _ = client.CreateRecord(ctx, record.CreateRecordReq{
 			ID:   probeID,
-			Meta: statestore.RecordMeta{ID: probeID, Body: []byte(`{"probe":true}`)},
+			Meta: record.RecordMeta{ID: probeID, Body: []byte(`{"probe":true}`)},
 		})
 	}
 	require.Zero(t, eng2.IndexStats().Tombstones, "expired tombstones on shard 2 should be reclaimed")
@@ -273,9 +273,9 @@ func TestRunIndexBudgetNodeSoftWatermarkRPCMetricsAndShrink(t *testing.T) {
 	require.False(t, budget.SoftPressure(), "budget should drop below 85%% soft watermark after shrink (used=%d limit=%d)", budget.UsedBytes(), budget.LimitBytes())
 
 	// 6. After shrink, CreateRecord RPC succeeds again!
-	_, okErr := client.CreateRecord(ctx, statestore.CreateRecordReq{
+	_, okErr := client.CreateRecord(ctx, record.CreateRecordReq{
 		ID:   shedID,
-		Meta: statestore.RecordMeta{ID: shedID, Body: []byte(`{"status":"recovered"}`)},
+		Meta: record.RecordMeta{ID: shedID, Body: []byte(`{"status":"recovered"}`)},
 	})
 	require.NoError(t, okErr)
 

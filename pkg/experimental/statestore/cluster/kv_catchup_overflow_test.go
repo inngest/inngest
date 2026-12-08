@@ -14,7 +14,8 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/kvpebble"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -141,7 +142,7 @@ func writeKVLoopState(t *testing.T, ctx context.Context, sh *KVShard, key string
 	t.Helper()
 	k := kvTestKey(t, kvstore.KindValue, "acct-loops", key)
 	val := makeIncompressibleLoopState(key, size, uint64(fill)*2654435761+uint64(len(key)))
-	err := sh.WithTable(func(tbl *kvstore.Table) error {
+	err := sh.WithTable(func(tbl *kvengine.Table) error {
 		_, err := tbl.Set(ctx, kvstore.SetReq{
 			Key:   k,
 			Value: val,
@@ -156,7 +157,7 @@ func readKVLoopState(t *testing.T, ctx context.Context, sh *KVShard, key string)
 	t.Helper()
 	k := kvTestKey(t, kvstore.KindValue, "acct-loops", key)
 	var got []byte
-	err := sh.WithTable(func(tbl *kvstore.Table) error {
+	err := sh.WithTable(func(tbl *kvengine.Table) error {
 		_, val, err := tbl.Get(ctx, k, nil)
 		if err != nil {
 			return err
@@ -491,20 +492,20 @@ func TestKVCatchupLiveOverflowInstanceIDRotationInvalidatesReuseCache(t *testing
 
 	const shardID uint32 = 1
 	var (
-		mu             sync.Mutex
-		round1SID      uint64
-		finalLiveSID   uint64
-		finalLiveSSTs  = make(map[string]int)
-		rotated        atomic.Bool
-		burstStarted   = make(chan struct{})
-		burstOnce      sync.Once
-		burstDone      = make(chan struct{})
-		liveBlocked    = make(chan struct{})
-		blockLiveOnce  sync.Once
-		releaseLive    = make(chan struct{})
-		releaseOnce    sync.Once
-		overflowArmed  atomic.Bool
-		expected       = make(map[string][]byte)
+		mu            sync.Mutex
+		round1SID     uint64
+		finalLiveSID  uint64
+		finalLiveSSTs = make(map[string]int)
+		rotated       atomic.Bool
+		burstStarted  = make(chan struct{})
+		burstOnce     sync.Once
+		burstDone     = make(chan struct{})
+		liveBlocked   = make(chan struct{})
+		blockLiveOnce sync.Once
+		releaseLive   = make(chan struct{})
+		releaseOnce   sync.Once
+		overflowArmed atomic.Bool
+		expected      = make(map[string][]byte)
 	)
 	unblockLive := func() { releaseOnce.Do(func() { close(releaseLive) }) }
 	defer unblockLive()
@@ -782,7 +783,7 @@ func TestKVCatchupPersistentSlowLinkContinuousWritesConverges(t *testing.T) {
 			k := fmt.Sprintf("sim-live-%03d", seq)
 			seq++
 			val := makeIncompressibleLoopState(k, loopPayloadSize, uint64(seq)*1000003+7)
-			err := primary.shard.WithTable(func(tbl *kvstore.Table) error {
+			err := primary.shard.WithTable(func(tbl *kvengine.Table) error {
 				_, err := tbl.Set(ctx, kvstore.SetReq{
 					Key:   kvTestKey(t, kvstore.KindValue, "acct-loops", k),
 					Value: val,
@@ -1325,23 +1326,23 @@ func TestIdemPebbleCatchupLiveOverflowDuringColdCopyPrewarmsAndConverges(t *test
 	}
 
 	var (
-		mu              sync.Mutex
-		round1SID       uint64
-		prewarmSIDs     = make(map[uint64]bool)
-		finalLiveSID    uint64
-		prewarmSSTs     = make(map[string]struct{})
-		finalManifest   = make(map[string]struct{})
-		finalReqSSTs    = make(map[string]struct{})
-		prewarmSeen     atomic.Int32
-		burstStarted    = make(chan struct{})
-		burstOnce       sync.Once
-		burstDone       = make(chan struct{})
-		liveBlocked     = make(chan struct{})
-		blockLiveOnce   sync.Once
-		releaseLive     = make(chan struct{})
-		releaseOnce     sync.Once
-		overflowDone    atomic.Bool
-		expectedClaims  = make(map[string]ulid.ULID)
+		mu             sync.Mutex
+		round1SID      uint64
+		prewarmSIDs    = make(map[uint64]bool)
+		finalLiveSID   uint64
+		prewarmSSTs    = make(map[string]struct{})
+		finalManifest  = make(map[string]struct{})
+		finalReqSSTs   = make(map[string]struct{})
+		prewarmSeen    atomic.Int32
+		burstStarted   = make(chan struct{})
+		burstOnce      sync.Once
+		burstDone      = make(chan struct{})
+		liveBlocked    = make(chan struct{})
+		blockLiveOnce  sync.Once
+		releaseLive    = make(chan struct{})
+		releaseOnce    sync.Once
+		overflowDone   atomic.Bool
+		expectedClaims = make(map[string]ulid.ULID)
 	)
 	unblockLive := func() { releaseOnce.Do(func() { close(releaseLive) }) }
 	defer unblockLive()

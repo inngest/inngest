@@ -16,9 +16,10 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -382,9 +383,9 @@ func (n *stuckWALNode) heartbeat(sid uint32) {
 
 func (n *stuckWALNode) writeRun(sid uint32) error {
 	id := ulid.MustNew(uint64(n.clk.NowMS()), bytes.NewReader(n.rng.Bytes(10)))
-	_, err := n.node.Engine(sid).CreateRecord(n.ctx, statestore.CreateRecordReq{
+	_, err := n.node.Engine(sid).CreateRecord(n.ctx, record.CreateRecordReq{
 		ID: id,
-		Meta: statestore.RecordMeta{
+		Meta: record.RecordMeta{
 			ID: id,
 		},
 		Events: [][]byte{n.rng.Bytes(stuckNodeBlobBytes)},
@@ -416,7 +417,7 @@ func (n *stuckWALNode) nextKVKey(sid uint32) kvstore.Key {
 func (n *stuckWALNode) writeKV(sid uint32) error {
 	key := n.nextKVKey(sid)
 	val := n.rng.Bytes(stuckNodeBlobBytes)
-	err := n.node.KVShard(sid).WithTable(func(tbl *kvstore.Table) error {
+	err := n.node.KVShard(sid).WithTable(func(tbl *kvengine.Table) error {
 		_, setErr := tbl.Set(n.ctx, kvstore.SetReq{
 			Key:   key,
 			Value: val,
@@ -561,7 +562,7 @@ func (n *stuckWALNode) requireData(src *stuckWALNode, sids []uint32) {
 			kv := n.node.KVShard(sid)
 			for key, want := range src.kvVals[sid] {
 				var got []byte
-				require.NoError(n.t, kv.WithTable(func(tbl *kvstore.Table) error {
+				require.NoError(n.t, kv.WithTable(func(tbl *kvengine.Table) error {
 					_, v, err := tbl.Get(n.ctx, key, nil)
 					got = v
 					return err
@@ -1346,9 +1347,9 @@ func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
 	var created []ulid.ULID
 	for i := range 4 {
 		id := ulid.MustNew(uint64(clk.NowMS()+int64(i)), bytes.NewReader(rng.Bytes(10)))
-		_, err := n1.Engine(sid).CreateRecord(ctx, statestore.CreateRecordReq{
+		_, err := n1.Engine(sid).CreateRecord(ctx, record.CreateRecordReq{
 			ID:     id,
-			Meta:   statestore.RecordMeta{ID: id},
+			Meta:   record.RecordMeta{ID: id},
 			Events: [][]byte{rng.Bytes(stuckNodeBlobBytes)},
 		})
 		require.NoError(t, err)
@@ -1360,9 +1361,9 @@ func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
 	var healthyCreated []ulid.ULID
 	for i := range 10 {
 		id := ulid.MustNew(uint64(clk.NowMS()+100+int64(i)), bytes.NewReader(rng.Bytes(10)))
-		_, err := n1.Engine(healthyRun).CreateRecord(ctx, statestore.CreateRecordReq{
+		_, err := n1.Engine(healthyRun).CreateRecord(ctx, record.CreateRecordReq{
 			ID:     id,
-			Meta:   statestore.RecordMeta{ID: id},
+			Meta:   record.RecordMeta{ID: id},
 			Events: [][]byte{rng.Bytes(stuckNodeBlobBytes)},
 		})
 		require.NoError(t, err)
@@ -1718,9 +1719,9 @@ func TestNodeStartupWALReclaimAcrossQuickRestarts(t *testing.T) {
 		// segments without advancing the SimClock anywhere near 30s.
 		for i := range 24 {
 			id := ulid.MustNew(uint64(clk.NowMS()+int64(restart*1000+i)), bytes.NewReader(rng.Bytes(10)))
-			_, err := nd.Engine(runSID).CreateRecord(ctx, statestore.CreateRecordReq{
+			_, err := nd.Engine(runSID).CreateRecord(ctx, record.CreateRecordReq{
 				ID:     id,
-				Meta:   statestore.RecordMeta{ID: id},
+				Meta:   record.RecordMeta{ID: id},
 				Events: [][]byte{rng.Bytes(stuckNodeBlobBytes)},
 			})
 			require.NoError(t, err)
@@ -1835,9 +1836,9 @@ func TestNodeParallelMountPreReservesRunIndexBudget(t *testing.T) {
 			heavyShard := shardIDs[0]
 			for i := range 64 {
 				id := ulid.MustNew(uint64(clk.NowMS()+int64(i)), bytes.NewReader(rng.Bytes(10)))
-				_, err := seedNode.Engine(heavyShard).CreateRecord(ctx, statestore.CreateRecordReq{
+				_, err := seedNode.Engine(heavyShard).CreateRecord(ctx, record.CreateRecordReq{
 					ID:     id,
-					Meta:   statestore.RecordMeta{ID: id},
+					Meta:   record.RecordMeta{ID: id},
 					Events: [][]byte{[]byte("payload")},
 				})
 				require.NoError(t, err)

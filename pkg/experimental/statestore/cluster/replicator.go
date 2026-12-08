@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -628,17 +628,17 @@ type Replicator struct {
 	// lock r.mu or p.mu after it, and do not wait while it is locked.
 	// pacingNextMono is the next free write slot.  each paced write takes the
 	// next slot in arrival order.
-	pacingActive     atomic.Bool
-	pacingWaitCount  atomic.Uint64
-	pacingMu         sync.Mutex
+	pacingActive            atomic.Bool
+	pacingWaitCount         atomic.Uint64
+	pacingMu                sync.Mutex
 	pacingSessions          map[uint64]catchupPaceEntry
 	pacingExpanding         map[string]catchupPaceEntry
 	needCatchupPaced        map[string]bool
 	needCatchupPaceInterval map[string]time.Duration
 	pacingInterval          time.Duration
-	pacingNextMono   time.Duration
-	pacingOffCh      chan struct{}
-	pacingTimer      sys.Timer
+	pacingNextMono          time.Duration
+	pacingOffCh             chan struct{}
+	pacingTimer             sys.Timer
 }
 
 // NewReplicator constructs and starts a Replicator for a primary shard.
@@ -648,15 +648,15 @@ func NewReplicator(cfg ReplicatorConfig) *Replicator {
 		cfg.Tail = NewTail(0, 0)
 	}
 	r := &Replicator{
-		cfg:              cfg,
-		epoch:            cfg.Epoch,
-		term:             cfg.Term,
-		headLSN:          cfg.BaseLSN,
-		localDurableLSN:  cfg.BaseLSN,
-		peers:            make(map[string]*peerState),
-		commitWaitCh:     make(chan struct{}),
-		peerFailCh:       make(chan struct{}),
-		stopCh:           make(chan struct{}),
+		cfg:                     cfg,
+		epoch:                   cfg.Epoch,
+		term:                    cfg.Term,
+		headLSN:                 cfg.BaseLSN,
+		localDurableLSN:         cfg.BaseLSN,
+		peers:                   make(map[string]*peerState),
+		commitWaitCh:            make(chan struct{}),
+		peerFailCh:              make(chan struct{}),
+		stopCh:                  make(chan struct{}),
 		pacingSessions:          make(map[uint64]catchupPaceEntry),
 		pacingExpanding:         make(map[string]catchupPaceEntry),
 		needCatchupPaced:        make(map[string]bool),
