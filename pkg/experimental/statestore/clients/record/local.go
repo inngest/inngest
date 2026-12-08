@@ -1,4 +1,4 @@
-// Package recordclient connects callers to a local record engine.
+// Package recordclient connects callers to local and cluster record stores.
 package recordclient
 
 import (
