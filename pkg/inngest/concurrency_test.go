@@ -24,6 +24,40 @@ func TestConcurrencyLimits_Unmarshal(t *testing.T) {
 			expected: ConcurrencyLimits{},
 		},
 		{
+			input: []byte("5"),
+			expected: ConcurrencyLimits{
+				Step: []StepConcurrency{
+					{
+						Limit: 5,
+						Scope: enums.ConcurrencyScopeFn,
+					},
+				},
+				Limits: []StepConcurrency{
+					{
+						Limit: 5,
+						Scope: enums.ConcurrencyScopeFn,
+					},
+				},
+			},
+		},
+		{
+			input: []byte("0"),
+			expected: ConcurrencyLimits{
+				Step: []StepConcurrency{
+					{
+						Limit: 0,
+						Scope: enums.ConcurrencyScopeFn,
+					},
+				},
+				Limits: []StepConcurrency{
+					{
+						Limit: 0,
+						Scope: enums.ConcurrencyScopeFn,
+					},
+				},
+			},
+		},
+		{
 			input: []byte("{}"),
 			expected: ConcurrencyLimits{
 				Step: []StepConcurrency{
@@ -199,6 +233,25 @@ func TestConcurrencyLimits_Unmarshal(t *testing.T) {
 			require.EqualValues(t, test.expected, *actual)
 		})
 	}
+}
+
+func TestConcurrencyLimits_UnmarshalNumericMatchesArray(t *testing.T) {
+	var direct ConcurrencyLimits
+	require.NoError(t, direct.UnmarshalJSON([]byte("5")))
+
+	var fromNumeric ConcurrencyLimits
+	require.NoError(t, json.Unmarshal([]byte("5"), &fromNumeric))
+
+	var fromArray ConcurrencyLimits
+	require.NoError(t, json.Unmarshal([]byte(`[{"limit": 5}]`), &fromArray))
+
+	require.Equal(t, direct.Limits, direct.Step)
+	require.Len(t, direct.Step, 1)
+	require.Equal(t, 5, direct.Step[0].Limit)
+	require.Equal(t, enums.ConcurrencyScopeFn, direct.Step[0].Scope)
+	require.Equal(t, fromArray.Step[0].Hash, direct.Step[0].Hash)
+	require.Equal(t, fromArray, direct)
+	require.Equal(t, fromArray, fromNumeric)
 }
 
 func TestConcurrencyEvaluate(t *testing.T) {
