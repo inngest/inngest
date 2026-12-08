@@ -357,7 +357,9 @@ func (s *svc) handleMessage(ctx context.Context, m pubsub.Message) error {
 		go func() {
 			defer wg.Done()
 			if err := s.invokes(ctx, tracked); err != nil {
-				if err == state.ErrInvokePauseNotFound || err == state.ErrPauseNotFound {
+				if errors.Is(err, state.ErrInvokePauseNotFound) ||
+					errors.Is(err, state.ErrPauseNotFound) ||
+					sv2.IsRunNotFound(err) {
 					l.Warn("can't find paused function to resume after invoke", "error", err)
 					return
 				}
