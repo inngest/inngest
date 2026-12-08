@@ -64,11 +64,11 @@ it('records a visible impression once and distinguishes actions from deployment 
   vi.stubGlobal('inngest', { send });
   window.dispatchEvent(new Event(trackingReadyEvent));
   intersect([{ isIntersecting: true }]);
-  const intro = screen.getByRole('link', {
-    name: 'Connect an app you host elsewhere',
-  });
-  expect(intro.getAttribute('href')).toBe('/env/production/apps/sync-new');
-  fireEvent.click(intro);
+  expect(
+    screen
+      .getByText('Sync an app you host elsewhere or deploy on Inngest Compute.')
+      .closest('a'),
+  ).toBeNull();
   const buttons = screen.getAllByRole('button', { name: 'Copy' });
   fireEvent.click(buttons[0]);
   fireEvent.click(buttons[1]);
@@ -89,7 +89,6 @@ it('records a visible impression once and distinguishes actions from deployment 
       .filter((event) => event.name === 'app/compute.discovery.action')
       .map((event) => event.data.action),
   ).toEqual([
-    'sync_intro_clicked',
     'login_copy_clicked',
     'deploy_copy_clicked',
     'sync_button_clicked',

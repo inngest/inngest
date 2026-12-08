@@ -91,14 +91,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
           Add your first app
         </h1>
         <p className="text-subtle mt-2 text-sm">
-          <Link
-            className="inline-block"
-            to={syncPath}
-            onClick={() => track('sync_intro_clicked')}
-          >
-            Connect an app you host elsewhere
-          </Link>{' '}
-          or deploy on Inngest Compute.
+          Sync an app you host elsewhere or deploy on Inngest Compute.
         </p>
       </div>
       <Card>
