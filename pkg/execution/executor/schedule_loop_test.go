@@ -62,7 +62,7 @@ func newLoopHarness(t *testing.T, queueOpts ...queue.QueueOpt) *loopHarness {
 		QueueDefaultKey:        redis_state.QueueDefaultKey,
 		FnRunIsSharded:         redis_state.AlwaysShardOnRun,
 	})
-	mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(sc), redis_state.WithPauseDeleter(redis_state.NewPauseStore(uc)))
+	mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(sc), redis_state.WithPauseDeleter(redis_state.NewPauseStore(uc.Pauses())))
 	require.NoError(t, err)
 	shard := redis_state.NewQueueShard("local", redis_state.NewQueueClient(rc, redis_state.QueueDefaultKey), queueOpts...)
 	registry, err := queue.NewSingleShardRegistry(shard)

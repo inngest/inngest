@@ -65,14 +65,14 @@ func TestPauseKeyLayouts(t *testing.T) {
 	}
 	for _, scoped := range []bool{false, true} {
 		name := "legacy"
-		var opts []redis_state.UnshardedClientOpt
+		var opts []redis_state.PauseClientOpt
 		if scoped {
 			name = "workspace"
 			opts = append(opts, redis_state.WithWorkspaceScopedPauseKeys())
 		}
 		t.Run(name, func(t *testing.T) {
 			client := redis_state.NewUnshardedClient(rc, "estate", "queue", opts...)
-			buffer := StateBufferer(redis_state.NewPauseStore(client))
+			buffer := StateBufferer(redis_state.NewPauseStore(client.Pauses()))
 			bucket := memblob.OpenBucket(nil)
 			t.Cleanup(func() { require.NoError(t, bucket.Close()) })
 			leaser := NewRedisBlockLeaser(rc, "test-pause-layout-"+name, time.Minute)
@@ -247,8 +247,8 @@ func TestPauseKeyLayouts(t *testing.T) {
 	t.Run("coexisting layouts and workspace isolation", func(t *testing.T) {
 		legacyClient := redis_state.NewUnshardedClient(rc, "estate", "queue")
 		scopedClient := redis_state.NewUnshardedClient(rc, "estate", "queue", redis_state.WithWorkspaceScopedPauseKeys())
-		legacy := NewManager(StateBufferer(redis_state.NewPauseStore(legacyClient)), nil)
-		scoped := NewManager(StateBufferer(redis_state.NewPauseStore(scopedClient)), nil)
+		legacy := NewManager(StateBufferer(redis_state.NewPauseStore(legacyClient.Pauses())), nil)
+		scoped := NewManager(StateBufferer(redis_state.NewPauseStore(scopedClient.Pauses())), nil)
 		signal := "isolated-signal"
 		p := state.Pause{
 			ID: uuid.New(), WorkspaceID: workspaces[0], SignalID: &signal,

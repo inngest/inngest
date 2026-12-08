@@ -44,7 +44,7 @@ func TestV2Adapter(t *testing.T) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	mgr, err := New(
 		ctx,
@@ -584,7 +584,7 @@ func TestV2AdapterClaimFinalization(t *testing.T) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	mgr, err := New(
 		ctx,
@@ -680,7 +680,7 @@ func TestV2AdapterFinalizationReleaseDoesNotDeleteNewerClaim(t *testing.T) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	mgr, err := New(
 		ctx,
@@ -772,7 +772,7 @@ func TestV2AdapterWithDisabledRetries(t *testing.T) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	mgr, err := New(
 		ctx,
@@ -866,7 +866,7 @@ func mustV2Service(t *testing.T, ctx context.Context) (statev2.RunService, *mini
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	mgr, err := New(ctx,
 		WithShardedClient(shardedClient),
