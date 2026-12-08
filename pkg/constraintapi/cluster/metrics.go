@@ -155,6 +155,7 @@ type nodeMetrics struct {
 	frameSizeHist    *metrics.PreparedHistogram
 	lagRecordsHist   *metrics.PreparedHistogram
 	lagHist          *metrics.PreparedHistogram
+	replicationDelay *metrics.PreparedHistogram
 	transferDuration *metrics.PreparedHistogram
 }
 
@@ -176,6 +177,7 @@ func (m *nodeMetrics) prepare(ctx context.Context) {
 	m.frameSizeHist, _ = metrics.PrepareConstraintStoreServerFrameRequests(ctx, opt(nil))
 	m.lagRecordsHist, _ = metrics.PrepareConstraintStoreFollowerLagRecords(ctx, opt(nil))
 	m.lagHist, _ = metrics.PrepareConstraintStoreFollowerLag(ctx, opt(nil))
+	m.replicationDelay, _ = metrics.PrepareConstraintStoreReplicationDelay(ctx, opt(nil))
 	m.transferDuration, _ = metrics.PrepareConstraintStoreStateTransferDuration(ctx, opt(nil))
 }
 
