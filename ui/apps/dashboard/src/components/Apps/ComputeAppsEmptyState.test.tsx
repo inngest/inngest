@@ -56,9 +56,8 @@ it('records a visible impression once and distinguishes actions from deployment 
   );
   render(
     <ComputeAppsEmptyState
-      accountID="acct"
+      tracking={{ accountID: 'acct', status: 'REQUIRED' }}
       envSlug="production"
-      status="REQUIRED"
     />,
   );
   intersect([{ isIntersecting: true }]);
@@ -103,4 +102,13 @@ it('records a visible impression once and distinguishes actions from deployment 
         event.data.surface === 'apps_empty',
     ),
   ).toBe(true);
+});
+
+it('allows UI review without sending discovery events', () => {
+  const send = vi.fn();
+  vi.stubGlobal('inngest', { send });
+  render(<ComputeAppsEmptyState envSlug="production" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Sync app' }));
+  expect(navigate).toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
 });

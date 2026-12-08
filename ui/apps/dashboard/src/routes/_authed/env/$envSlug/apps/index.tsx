@@ -16,25 +16,34 @@ import { AppInfo } from './route';
 
 export type AppsSearchParams = {
   archived?: string;
+  preview?: 'compute';
 };
 
 export const Route = createFileRoute('/_authed/env/$envSlug/apps/')({
   component: AppsPage,
   validateSearch: (search: Record<string, unknown>): AppsSearchParams => {
     return {
+      preview:
+        import.meta.env.VITE_VERCEL_ENV === 'preview' &&
+        search.preview === 'compute'
+          ? 'compute'
+          : undefined,
       archived: search?.archived as string | undefined,
     };
   },
 });
 
 function AppsPage() {
-  const { archived: archivedParam } = Route.useSearch();
+  const { archived: archivedParam, preview } = Route.useSearch();
   const { envSlug } = Route.useParams();
   const isArchived = archivedParam === 'true';
   const { isLoading, displayOnboarding, compute } = useAppsEmptyState(
     envSlug,
     isArchived,
   );
+
+  const reviewingCompute =
+    preview === 'compute' && displayOnboarding && !isArchived;
 
   return (
     <>
@@ -62,12 +71,11 @@ function AppsPage() {
           </div>
         ) : (
           <>
-            {compute ? (
+            {reviewingCompute || compute ? (
               <ComputeAppsEmptyState
-                key={compute.accountID}
-                accountID={compute.accountID}
+                key={reviewingCompute ? 'preview' : compute?.accountID}
                 envSlug={envSlug}
-                status={compute.status}
+                tracking={reviewingCompute ? undefined : compute ?? undefined}
               />
             ) : displayOnboarding ? (
               <>

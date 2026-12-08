@@ -13,12 +13,12 @@ import {
 import { pathCreator } from '@/utils/urls';
 
 type Props = {
-  accountID: string;
   envSlug: string;
-  status: 'REQUIRED' | 'VERIFIED';
+  tracking?: { accountID: string; status: 'REQUIRED' | 'VERIFIED' };
 };
 
-export function ComputeAppsEmptyState({ accountID, envSlug, status }: Props) {
+export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
+  const { accountID, status } = tracking ?? {};
   const navigate = useNavigate();
   const user = useTrackingUser();
   const section = useRef<HTMLElement>(null);
@@ -27,7 +27,13 @@ export function ComputeAppsEmptyState({ accountID, envSlug, status }: Props) {
 
   useEffect(() => {
     const element = section.current;
-    if (!element || !user || user.account_id !== accountID || seen.current)
+    if (
+      !accountID ||
+      !element ||
+      !user ||
+      user.account_id !== accountID ||
+      seen.current
+    )
       return;
     let visible = false;
     function recordImpression() {
@@ -59,7 +65,7 @@ export function ComputeAppsEmptyState({ accountID, envSlug, status }: Props) {
   }, [accountID, envSlug, status, user]);
 
   function track(action: string) {
-    if (!user || user.account_id !== accountID) return;
+    if (!accountID || !user || user.account_id !== accountID) return;
     trackEvent({
       name: 'app/compute.discovery.action',
       user,
