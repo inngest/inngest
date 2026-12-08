@@ -97,7 +97,11 @@ func (q *queueProcessor) ProcessItem(
 
 	// Allow the main runner to block until this work is done
 	q.wg.Add(1)
-	defer q.wg.Done()
+	q.inProgress.Add(1)
+	defer func() {
+		q.inProgress.Add(-1)
+		q.wg.Done()
+	}()
 
 	errCh := make(chan error, 1)
 	sendErr := func(err error) {
@@ -651,7 +655,7 @@ func (q *queueProcessor) ProcessItem(
 				return ProcessItemResult{}, requeueErr
 			}
 			if _, ok := err.(QuitError); ok {
-				q.quit <- err
+				q.signalQuit(err)
 				return ProcessItemResult{}, err
 			}
 			return ProcessItemResult{}, nil
@@ -669,7 +673,7 @@ func (q *queueProcessor) ProcessItem(
 
 		if _, ok := err.(QuitError); ok {
 			l.Warn("received queue quit error", "error", err)
-			q.quit <- err
+			q.signalQuit(err)
 			return ProcessItemResult{}, err
 		}
 	case <-jobCtx.Done():

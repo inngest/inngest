@@ -35,11 +35,13 @@ import (
 	"github.com/inngest/inngest/pkg/execution/cancellation"
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/debounce"
+	"github.com/inngest/inngest/pkg/execution/loops"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/realtime"
 	"github.com/inngest/inngest/pkg/execution/runner"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
@@ -274,6 +276,14 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 				return p.Experiments.stepMetadata
 			},
 			MissingStateLoader: scoreMetadataLoader(p.CQRS),
+		}),
+		LoopStates: loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
+		LoopInbox: apiv2.NewStateLoopInboxProvider(apiv2.StateLoopInboxProviderOptions{
+			State:     p.Devserver.State,
+			LoopInbox: loops.NewInboxStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
+			Auth: func(ctx context.Context) (uuid.UUID, error) {
+				return consts.DevServerAccountID, nil
+			},
 		}),
 	}
 }

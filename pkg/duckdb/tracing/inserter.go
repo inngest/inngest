@@ -9,96 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/duckdb/driver"
-	"github.com/oklog/ulid/v2"
+	tracingv3 "github.com/inngest/inngest/pkg/tracing/v3"
 )
-
-// Span is one run trace span, as the listener's hooks produce it (via this
-// listener's own TracerProvider and spanExportRow). It is the source for
-// both inngest.run_trace_spans and, for run-level span names, inngest.runs.
-type Span struct {
-	AccountID    string
-	EnvID        string
-	AppID        string
-	AppName      string
-	FunctionID   string
-	FunctionSlug string
-	RunID        string
-	RunQueuedAt  time.Time
-
-	TraceID      string
-	SpanID       string
-	ParentSpanID string
-	Name         string
-	StartTime    time.Time
-	EndTime      time.Time
-
-	// Attributes is always set (a JSON object).
-	Attributes json.RawMessage
-	// Output and Error are the span's output envelope split
-	// (cqrs.SplitSpanOutputEnvelope): Output is its data value and Error its
-	// error value, nil unless the span failed. Output, Error and Input are
-	// nil when the span carries none (stored as NULL).
-	Output json.RawMessage
-	Error  json.RawMessage
-	Input  json.RawMessage
-}
-
-// Event is one received event, as OnEventReceived produces it.
-type Event struct {
-	AccountID  uuid.UUID
-	EnvID      uuid.UUID
-	InternalID ulid.ULID
-	ReceivedAt time.Time
-	Source     string
-	// SourceID is nil when the event has no ingest source ID (stored as NULL).
-	SourceID  *string
-	EventID   string
-	EventName string
-	EventTS   time.Time
-	// EventData and EventMeta are always set (EventData defaults to {}).
-	EventData json.RawMessage
-	EventMeta json.RawMessage
-	EventV    string
-}
-
-// RunMetadata is one metadata emission, as OnMetadataEntry produces it.
-type RunMetadata struct {
-	AccountID   string
-	EnvID       string
-	RunID       string
-	RunQueuedAt time.Time
-	SpanID      string
-	Scope       string
-	Kind        string
-	IsUser      bool
-	Values      json.RawMessage
-	CreatedAt   time.Time
-	// Step fields are nil for run-scoped metadata.
-	StepID      *string
-	StepIndex   *int
-	StepAttempt *int
-}
-
-// Inserter persists the entities the listener produces. The listener buffers
-// each entity type in its own batcher (batch.go) and calls the matching
-// method once per flushed batch, so an Inserter only does the write. Runs are
-// not an entity of their own here: they're derived from run-level spans, and
-// it's up to the Inserter how (DuckDBInserter builds inngest.runs rows from
-// each span batch; a ClickHouse-backed one would rely on a materialized view).
-//
-// Each entity's batcher runs on its own goroutine, so implementations must
-// be safe for concurrent calls across methods. A returned error drops that
-// batch after logging, except driver.ErrDisabled, which stops every batcher
-// sharing the listener's disabled state. If an Inserter also implements
-// interface{ Close() error }, the listener's Close calls it after every
-// batcher has drained.
-type Inserter interface {
-	InsertSpans(ctx context.Context, spans []Span) error
-	InsertEvents(ctx context.Context, events []Event) error
-	InsertRunMetadata(ctx context.Context, entries []RunMetadata) error
-}
 
 // DuckDBInserter is the Inserter for the DuckDB dual-write: one literal
 // multi-row INSERT per batch into inngest.<table> (span batches also
@@ -141,7 +54,7 @@ const rollbackTimeout = 5 * time.Second
 // outright, so there spans and runs are 2 commits. If the runs commit fails
 // after the spans landed, the error is a partialFlushError so a retry only
 // redoes the runs insert.
-func (d *DuckDBInserter) InsertSpans(ctx context.Context, spans []Span) error {
+func (d *DuckDBInserter) InsertSpans(ctx context.Context, spans []tracingv3.Span) error {
 	if len(spans) == 0 {
 		return nil
 	}
@@ -167,7 +80,7 @@ func (d *DuckDBInserter) InsertSpans(ctx context.Context, spans []Span) error {
 	}
 	insertSpans := []string{fmt.Sprintf("INSERT INTO inngest.run_trace_spans (%s) SELECT %s FROM %s;", cols, cols, spanBatchTable)}
 	var insertRuns []string
-	if slices.ContainsFunc(spans, func(s Span) bool { return slices.Contains(runsMaterializingSpanNames, s.Name) }) {
+	if slices.ContainsFunc(spans, func(s tracingv3.Span) bool { return slices.Contains(runsMaterializingSpanNames, s.Name) }) {
 		insertRuns = []string{runsInsertSQL(spanBatchTable)}
 	}
 	drop := []string{"DROP TABLE " + spanBatchTable + ";"}
@@ -216,7 +129,7 @@ var eventColumns = []string{
 	"event_name", "event_ts", "event_data", "event_v", "event_meta", "bucket_at",
 }
 
-func (d *DuckDBInserter) InsertEvents(ctx context.Context, events []Event) error {
+func (d *DuckDBInserter) InsertEvents(ctx context.Context, events []tracingv3.Event) error {
 	bucketAt := bucketAtNow()
 	rows := make([][]any, len(events))
 	for i, e := range events {
@@ -229,17 +142,17 @@ func (d *DuckDBInserter) InsertEvents(ctx context.Context, events []Event) error
 }
 
 var runMetadataColumns = []string{
-	"account_id", "env_id", "run_id", "run_queued_at", "span_id", "scope", "kind",
-	"is_user", "values", "created_at", "step_id", "step_index", "step_attempt", "bucket_at",
+	"account_id", "env_id", "app_id", "app_name", "function_id", "function_slug", "run_id", "run_queued_at", "span_id", "scope", "kind",
+	"is_user", "values", "created_at", "step_id", "step_index", "step_attempt", "step_type", "bucket_at",
 }
 
-func (d *DuckDBInserter) InsertRunMetadata(ctx context.Context, entries []RunMetadata) error {
+func (d *DuckDBInserter) InsertRunMetadata(ctx context.Context, entries []tracingv3.RunMetadata) error {
 	bucketAt := bucketAtNow()
 	rows := make([][]any, len(entries))
 	for i, m := range entries {
 		rows[i] = []any{
-			m.AccountID, m.EnvID, m.RunID, m.RunQueuedAt, m.SpanID, m.Scope, m.Kind,
-			m.IsUser, m.Values, m.CreatedAt, nullable(m.StepID), nullable(m.StepIndex), nullable(m.StepAttempt), bucketAt,
+			m.AccountID, m.EnvID, m.AppID, m.AppName, m.FunctionID, m.FunctionSlug, m.RunID, m.RunQueuedAt, m.SpanID, m.Scope, m.Kind,
+			m.IsUser, m.Values, m.CreatedAt, nullable(m.StepID), nullable(m.StepIndex), nullable(m.StepAttempt), nullable(m.StepType), bucketAt,
 		}
 	}
 	return d.insert(ctx, "inngest.run_metadata", runMetadataColumns, rows)

@@ -47,6 +47,48 @@ const (
 	// DefaultMaxStateSizeLimit is the maximum number of bytes of output state per function run allowed.
 	DefaultMaxStateSizeLimit = 1024 * 1024 * 32 // 32MB
 
+	// MaxLoopStateSize is the largest loop state a LoopReturn can commit.
+	// a larger state fails the run without retry and commits nothing.
+	MaxLoopStateSize = 512 * 1024
+
+	// MaxLoopCardSize is the largest public status card a LoopReturn can commit.
+	// a larger card fails the run without retry and commits nothing.
+	MaxLoopCardSize = 4 * 1024
+
+	// MaxLoopsPerScope is the most active loop instances one scope index can hold.
+	MaxLoopsPerScope = 1000
+
+	// MaxLoopScopeIndexBytes is the most bytes of index entries one scope index can hold.
+	MaxLoopScopeIndexBytes = 4 * 1024 * 1024
+
+	// MaxLoopInboxEvents is the most unread events one loop inbox can
+	// contain.  an event that arrives for a full inbox is dropped.
+	MaxLoopInboxEvents = 50
+
+	// MaxLoopInboxSize is the most bytes of unread events one loop inbox can
+	// contain.  an event that takes the inbox past it is dropped.
+	MaxLoopInboxSize = 4 * 1024 * 1024
+
+	// MaxLoopSubscriptions is the most inboxes one loop instance can subscribe
+	// to.  every run copies the unread events of each inbox into its state.
+	MaxLoopSubscriptions = 20
+
+	// MinLoopIdleTTL is the shortest idle_ttl a loop can sync with.
+	MinLoopIdleTTL = 5 * time.Minute
+
+	// MaxLoopIdleTTL is the longest idle_ttl a loop can sync with.  it is
+	// also the longest wake a LoopReturn can schedule.  a loop that waits
+	// longer wakes again from the wake run.
+	MaxLoopIdleTTL = 7 * 24 * time.Hour
+
+	// MinLoopTickTTLGap is how much shorter than the idle_ttl a loop tick
+	// must be.  a commit sets the expiry to the idle_ttl, so this is the
+	// time the queue has to run the tick before the instance expires.
+	MinLoopTickTTLGap = time.Minute
+
+	// DefaultLoopIdleTTL is the idle_ttl of a loop that syncs without one.
+	DefaultLoopIdleTTL = 7 * 24 * time.Hour
+
 	// MaxMetadataSpanSize is the maximum size of a single metadata span in bytes (64 KB).
 	MaxMetadataSpanSize = 64 * 1024
 

@@ -19,6 +19,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -851,4 +852,45 @@ func TestTransportLoopbackOnly(t *testing.T) {
 	m, err := s.Recv()
 	require.NoError(t, err)
 	require.Equal(t, cluster.Ack{LSN: 123}, m)
+}
+
+type countingDeadlineConn struct {
+	net.Conn
+	writeDeadlines atomic.Int64
+}
+
+func (c *countingDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadlines.Add(1)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func TestStreamWriteDeadlineThrottled(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	wrapped := &countingDeadlineConn{Conn: c1}
+	sender := newStream(wrapped, 80*time.Millisecond, 0, nil)
+	receiver := newStream(c2, 80*time.Millisecond, 0, nil)
+
+	const burst = 25
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range burst + 1 {
+			_, _ = receiver.Recv()
+		}
+	}()
+
+	// Rapid burst within writeTimeout/4 (20ms) should only set the deadline once.
+	for i := range burst {
+		require.NoError(t, sender.Send(cluster.Ack{LSN: uint64(i + 1)}))
+	}
+	require.Equal(t, int64(1), wrapped.writeDeadlines.Load(), "rapid sends must throttle SetWriteDeadline")
+
+	// After writeTimeout/4 elapses, the next Send refreshes the write deadline.
+	time.Sleep(25 * time.Millisecond)
+	require.NoError(t, sender.Send(cluster.Ack{LSN: burst + 1}))
+	require.Equal(t, int64(2), wrapped.writeDeadlines.Load(), "send after writeTimeout/4 must refresh SetWriteDeadline")
+	<-done
 }

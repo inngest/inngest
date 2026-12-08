@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
 	"sort"
 	"sync/atomic"
@@ -62,7 +63,7 @@ type constraintSet struct {
 // it, so there is no request ID lookup.  it is garbage collected when the
 // last slot that references it is taken.
 type requestState struct {
-	set *constraintSet
+	set atomic.Pointer[constraintSet]
 
 	requestedAmount int32
 	grantedAmount   int32
@@ -100,12 +101,12 @@ type resolvedConstraint struct {
 	// release is the semaphore release mode.  auto for concurrency.
 	release constraintapi.SemaphoreReleaseMode
 
-	// gcra is the TAT cell for rate limits and throttles.  period is in the
-	// helper's unit, nanoseconds for rate limits and milliseconds for
-	// throttles.  burst is what the helper takes: limit/10 for rate limits and
-	// limit + burst - 1 for throttles, so one request can take every unit.
+	// stateKey identifies the TAT entry in m.gcra for rate limits and
+	// throttles.  period is in the helper's unit, nanoseconds for rate limits
+	// and milliseconds for throttles.  burst is what the helper takes:
+	// limit/10 for rate limits and limit + burst - 1 for throttles, so one
+	// request can take every unit.
 	stateKey cellKey
-	gcra     atomic.Pointer[gcraCell]
 	period   float64
 	burst    int
 
@@ -205,7 +206,7 @@ func setKeyFromDef(def *SetDef) (cellKey, bool) {
 	if def == nil || len(def.Items) != len(def.Limits) {
 		return cellKey{}, false
 	}
-	var arr [512]byte
+	var arr [1024]byte
 	b := appendUUID(arr[:0], def.AccountID)
 	b = appendUUID(b, def.EnvID)
 	b = appendUUID(b, def.FunctionID)
@@ -222,50 +223,80 @@ func setKeyFromDef(def *SetDef) (cellKey, bool) {
 	return cellKey{a: xxhash.Sum64(b), b: sumSeeded(b, cellSeed)}, true
 }
 
+func hashU64(d *xxhash.Digest, v uint64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], v)
+	_, _ = d.Write(buf[:])
+}
+
+func hashInt(d *xxhash.Digest, v int) {
+	hashU64(d, uint64(v))
+}
+
+func hashStr(d *xxhash.Digest, s string) {
+	hashU64(d, uint64(len(s)))
+	_, _ = d.WriteString(s)
+}
+
+func hashBytes(d *xxhash.Digest, p []byte) {
+	hashU64(d, uint64(len(p)))
+	_, _ = d.Write(p)
+}
+
 // resolve hashes the request into its set key and its acquire idempotency
 // key, and returns the set, building it on first use.  the acquire key adds
 // the request fields to the set identity, so a retry with anything changed is
 // a new request.
 func (m *Manager) resolve(req *constraintapi.CapacityAcquireRequest) (*constraintSet, uint64, errs.InternalError) {
-	var arr [512]byte
+	var arr [1024]byte
 	b, ierr := appendSetIdentity(arr[:0], req.AccountID, req.EnvID, req.FunctionID, req.AppID, req.Configuration, req.Constraints)
 	if ierr != nil {
 		return nil, 0, ierr
 	}
 	setKey := cellKey{a: xxhash.Sum64(b), b: sumSeeded(b, cellSeed)}
 
-	b = appendStr(b, "acq")
-	b = appendStr(b, req.IdempotencyKey)
-	b = appendInt(b, req.Amount)
-	b = appendU64(b, uint64(req.MaximumLifetime.Milliseconds()))
-	b = appendInt(b, int(req.Source.Service))
-	b = appendInt(b, int(req.Source.Location))
-	b = appendInt(b, int(req.Source.RunProcessingMode))
-	b = appendInt(b, len(req.LeaseIdempotencyKeys))
+	// Stream the acquire-key fields into a stack-allocated Digest so batch
+	// requests with many LeaseIdempotencyKeys / LeaseRunIDs never overflow the
+	// scratch buffer onto the heap.
+	var d xxhash.Digest
+	d.Reset()
+	_, _ = d.Write(b)
+	hashStr(&d, "acq")
+	hashStr(&d, req.IdempotencyKey)
+	hashInt(&d, req.Amount)
+	hashU64(&d, uint64(req.MaximumLifetime.Milliseconds()))
+	hashInt(&d, int(req.Source.Service))
+	hashInt(&d, int(req.Source.Location))
+	hashInt(&d, int(req.Source.RunProcessingMode))
+	hashInt(&d, len(req.LeaseIdempotencyKeys))
 	for _, k := range req.LeaseIdempotencyKeys {
-		b = appendStr(b, k)
+		hashStr(&d, k)
 	}
-	b = appendInt(b, len(req.LeaseRunIDs))
+	hashInt(&d, len(req.LeaseRunIDs))
 	switch len(req.LeaseRunIDs) {
 	case 0:
 	case 1:
 		for k, v := range req.LeaseRunIDs {
-			b = appendStr(b, k)
-			b = appendBytes(b, v[:])
+			hashStr(&d, k)
+			hashBytes(&d, v[:])
 		}
 	default:
-		keys := make([]string, 0, len(req.LeaseRunIDs))
+		var stackKeys [8]string
+		keys := stackKeys[:0]
+		if len(req.LeaseRunIDs) > len(stackKeys) {
+			keys = make([]string, 0, len(req.LeaseRunIDs))
+		}
 		for k := range req.LeaseRunIDs {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
 			v := req.LeaseRunIDs[k]
-			b = appendStr(b, k)
-			b = appendBytes(b, v[:])
+			hashStr(&d, k)
+			hashBytes(&d, v[:])
 		}
 	}
-	acqKey := xxhash.Sum64(b)
+	acqKey := d.Sum64()
 
 	set := m.set(setKey, func() *constraintSet {
 		return m.buildSet(req.AccountID, req.EnvID, req.FunctionID, req.AppID, req.Configuration, req.Constraints)
@@ -430,7 +461,6 @@ func (m *Manager) buildSetFrom(def *SetDef) *constraintSet {
 				kind:       ci.Kind,
 				keyHash:    keyHash,
 			}
-			rc.gcra.Store(m.gcraCell(rc.stateKey))
 		case constraintapi.ConstraintKindThrottle:
 			var entity uuid.UUID
 			var hotEnv, hotFn uuid.UUID
@@ -465,7 +495,6 @@ func (m *Manager) buildSetFrom(def *SetDef) *constraintSet {
 				kind:       ci.Kind,
 				keyHash:    keyHash,
 			}
-			rc.gcra.Store(m.gcraCell(rc.stateKey))
 		}
 	}
 	return s
@@ -510,7 +539,7 @@ func (m *Manager) Acquire(ctx context.Context, req *constraintapi.CapacityAcquir
 	if hit {
 		batch = m.replayBatch()
 	}
-	if ierr := m.awaitCommit(ctx, batch, req.CommitLevel, constraintapi.CommitLevelAll); ierr != nil {
+	if ierr := m.awaitCommit(ctx, batch, req.CommitLevel, constraintapi.CommitLevelTwo); ierr != nil {
 		return nil, ierr
 	}
 
@@ -644,7 +673,8 @@ type view struct {
 	has     bool
 	// tat is the last rate limit or throttle state this acquire stored, nil
 	// when it stored none.
-	tat *gcraState
+	tat    gcraState
+	hasTAT bool
 	// short is how much a rollback could not give back because the counter
 	// was already at zero.  the log carries it so a follower, which adds the
 	// grant and nothing else, ends at the same value.
@@ -760,7 +790,7 @@ func (m *Manager) acquire(pc passCtx, leaseExpiryMS int64, req *constraintapi.Ca
 	}
 
 	reqID, rs := m.reqs.alloc()
-	rs.set = set
+	rs.set.Store(set)
 	rs.requestedAmount = int32(req.Amount)
 	rs.grantedAmount = int32(granted)
 	rs.maximumLifetime = req.MaximumLifetime
@@ -822,7 +852,7 @@ func (m *Manager) logAcquire(l *Log, route uint8, set *constraintSet, st *acquir
 	if grant == nil {
 		wrote := false
 		for i := range set.constraints {
-			if st.views[i].tat != nil || st.views[i].short != 0 {
+			if st.views[i].hasTAT || st.views[i].short != 0 {
 				wrote = true
 				break
 			}
@@ -845,7 +875,7 @@ func (m *Manager) logAcquire(l *Log, route uint8, set *constraintSet, st *acquir
 				Value: v.short,
 			})
 		}
-		if v.tat == nil {
+		if !v.hasTAT {
 			continue
 		}
 		b.buf = append(b.buf, Record{
@@ -1014,7 +1044,7 @@ func (m *Manager) snapshot(pc passCtx, rc *resolvedConstraint, v *view, availabl
 			*v = view{units: max(available, 1)}
 			return
 		}
-		tat, present := m.loadGCRA(&rc.gcra, rc.stateKey, pc.nowMS)
+		tat, present := m.gcra.load(rc.stateKey, pc.nowMS)
 		res, _, _, _ := rc.gcraStep(pc, tat, present, 0)
 		rc.gcraView(res, v)
 	}
@@ -1050,19 +1080,16 @@ func (m *Manager) commit(pc passCtx, rc *resolvedConstraint, q int, v *view) int
 func (m *Manager) commitGCRA(pc passCtx, rc *resolvedConstraint, q int, v *view) int {
 	for {
 		var res gcra.Result
-		stored, ok := rc.gcra.Load().update(pc.nowMS, func(tat float64, present bool) (float64, bool, int64) {
+		stored, didStore := m.gcra.update(rc.stateKey, pc.nowMS, m.gcraExpiry, func(tat float64, present bool) (float64, bool, int64) {
 			var newTAT float64
 			var ttl int64
 			var store bool
 			res, newTAT, ttl, store = rc.gcraStep(pc, tat, present, q)
 			return newTAT, store, ttl
 		})
-		if !ok {
-			rc.gcra.Store(m.gcraCell(rc.stateKey))
-			continue
-		}
-		if stored != nil {
+		if didStore {
 			v.tat = stored
+			v.hasTAT = true
 		}
 		rc.gcraView(res, v)
 		if !res.Limited {
@@ -1112,23 +1139,18 @@ func (m *Manager) rollbackGCRA(pc passCtx, rc *resolvedConstraint, units int, v 
 		perSecond = 1_000_000_000
 	}
 	var after float64
-	for {
-		stored, ok := rc.gcra.Load().update(pc.nowMS, func(tat float64, present bool) (float64, bool, int64) {
-			if !present {
-				after = now
-				return 0, false, 0
-			}
-			emission := rc.period / float64(max(rc.limits.Limit, 1))
-			after = tat - float64(units)*emission
-			return after, true, int64(math.Max((after-now)/perSecond, 1))
-		})
-		if ok {
-			if stored != nil {
-				v.tat = stored
-			}
-			break
+	stored, didStore := m.gcra.update(rc.stateKey, pc.nowMS, m.gcraExpiry, func(tat float64, present bool) (float64, bool, int64) {
+		if !present {
+			after = now
+			return 0, false, 0
 		}
-		rc.gcra.Store(m.gcraCell(rc.stateKey))
+		emission := rc.period / float64(max(rc.limits.Limit, 1))
+		after = tat - float64(units)*emission
+		return after, true, int64(math.Max((after-now)/perSecond, 1))
+	})
+	if didStore {
+		v.tat = stored
+		v.hasTAT = true
 	}
 	res, _, _, _ := rc.gcraStep(pc, after, true, 0)
 	rc.gcraView(res, v)
@@ -1155,17 +1177,5 @@ func (m *Manager) giveCell(p *atomic.Pointer[semaphoreCell], key cellKey, w int6
 			return v, applied
 		}
 		p.Store(m.sem(key))
-	}
-}
-
-// loadGCRA reads a TAT cell through its pointer, replacing the pointer when
-// housekeeping dropped the cell.
-func (m *Manager) loadGCRA(p *atomic.Pointer[gcraCell], key cellKey, nowMS int64) (float64, bool) {
-	for {
-		c := p.Load()
-		if c.alive() {
-			return c.load(nowMS)
-		}
-		p.Store(m.gcraCell(key))
 	}
 }

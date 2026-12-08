@@ -86,26 +86,9 @@ func (m *Manager) peekSemCell(p *atomic.Pointer[semaphoreCell], key cellKey) int
 	return m.peekSem(key)
 }
 
-// peekGCRACell reads a GCRA cell without allocating or replacing dead pointers.
-func (m *Manager) peekGCRACell(p *atomic.Pointer[gcraCell], key cellKey, nowMS int64) (tat float64, expiresAtMS int64, present bool) {
-	if c := p.Load(); c != nil {
-		st := c.state.Load()
-		if st != deadGCRA {
-			if st == nil || st.expiresAt <= nowMS {
-				return 0, 0, false
-			}
-			return st.tat, st.expiresAt, true
-		}
-	}
-	v, ok := m.gcra.Load(key)
-	if !ok {
-		return 0, 0, false
-	}
-	st := v.(*gcraCell).state.Load()
-	if st == nil || st == deadGCRA || st.expiresAt <= nowMS {
-		return 0, 0, false
-	}
-	return st.tat, st.expiresAt, true
+// peekGCRACell reads a GCRA entry without allocating.
+func (m *Manager) peekGCRACell(key cellKey, nowMS int64) (tat float64, expiresAtMS int64, present bool) {
+	return m.gcra.peek(key, nowMS)
 }
 
 func (m *Manager) buildCounterInspectEntry(pc passCtx, rc *resolvedConstraint) CounterInspectEntry {
@@ -150,7 +133,7 @@ func (m *Manager) buildCounterInspectEntry(pc passCtx, rc *resolvedConstraint) C
 			entry.PeriodMS = int64(rc.limits.Period)
 		}
 
-		tat, expiresAtMS, present := m.peekGCRACell(&rc.gcra, rc.stateKey, pc.nowMS)
+		tat, expiresAtMS, present := m.peekGCRACell(rc.stateKey, pc.nowMS)
 		res, _, _, _ := rc.gcraStep(pc, tat, present, 0)
 		entry.Usage = max(res.Usage, 0)
 		entry.Capacity = int64(rc.limits.Limit)

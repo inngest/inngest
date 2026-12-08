@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/constraintapi/memory"
@@ -40,6 +41,12 @@ type follower struct {
 	// buf is where the follower goroutine decodes records.  Apply does not
 	// keep the slice, so every message uses it again.
 	buf []memory.Record
+
+	// hkRunning coalesces asynchronous cell-reaping passes so at most one
+	// runs per follower at a time; hkWg lets stop() wait for it to finish
+	// before the replica can be promoted or closed.
+	hkRunning atomic.Bool
+	hkWg      sync.WaitGroup
 }
 
 func newFollower(r *replica, primary string, term uint64) *follower {
@@ -88,6 +95,7 @@ func (f *follower) sleep() {
 
 func (f *follower) run() {
 	defer close(f.done)
+	defer f.hkWg.Wait()
 	n := f.r.n
 	for f.ctx.Err() == nil {
 		// a primary takes a follower that dials again back into the in-sync
@@ -213,9 +221,23 @@ func (f *follower) serve(s Stream) error {
 
 		if now := time.Now(); now.Sub(housekept) > followerHousekeepEvery {
 			housekept = now
-			mgr.FollowerHousekeep()
+			// page cleanup shares the slab and request arena with Apply.
+			mgr.FollowerHousekeepPages()
+			f.scheduleCellHousekeep(mgr)
 		}
 	}
+}
+
+func (f *follower) scheduleCellHousekeep(mgr *memory.Manager) {
+	if !f.hkRunning.CompareAndSwap(false, true) {
+		return
+	}
+	f.hkWg.Add(1)
+	go func() {
+		defer f.hkWg.Done()
+		defer f.hkRunning.Store(false)
+		mgr.FollowerHousekeepCells()
+	}()
 }
 
 // decode decodes count records from data into the follower's buffer.  the

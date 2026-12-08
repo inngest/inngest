@@ -615,12 +615,16 @@ func (sw *sqlWriter) parameter(p *Parameter) {
 	}
 }
 
-// requireOp refuses an empty operator: printing one would put its operands
-// (or operand and neighbor) side by side, e.g. `f  (x)`, which DuckDB
-// reparses as a function call rather than the expression the AST holds.
+// requireOp refuses an empty operator (printing one would put its operands
+// side by side, e.g. `f  (x)`, which DuckDB reparses as a function call)
+// or one containing comment syntax (`--`, `/*`), which DuckDB would lex as
+// a comment rather than an operator.
 func requireOp(op string) {
 	if op == "" {
 		panic("duckdb/parser: Write: empty operator")
+	}
+	if strings.Contains(op, "--") || strings.Contains(op, "/*") {
+		panic(fmt.Sprintf("duckdb/parser: Write: operator %q contains comment syntax", op))
 	}
 }
 
@@ -639,7 +643,11 @@ func (sw *sqlWriter) unaryExpr(u *UnaryExpr) {
 		return
 	}
 	sw.str(u.Op)
-	if startsWithLetter(u.Op) || nested && !inner.Postfix && !startsWithLetter(inner.Op) {
+	signedNum := false
+	if lit, ok := u.X.(*Literal); ok && lit.Kind == LitNumber && (strings.HasPrefix(lit.Text, "-") || strings.HasPrefix(lit.Text, "+")) {
+		signedNum = true
+	}
+	if startsWithLetter(u.Op) || nested && !inner.Postfix && !startsWithLetter(inner.Op) || signedNum {
 		sw.str(" ")
 	}
 	sw.exprAtLeast(u.X, prec(u))

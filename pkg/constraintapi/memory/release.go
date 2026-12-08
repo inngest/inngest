@@ -92,13 +92,16 @@ func (m *Manager) release(nowMS int64, req *constraintapi.CapacityReleaseRequest
 	}
 	reqID := sl.req.Load()
 	rs := m.reqs.get(reqID)
-	if rs == nil || rs.set.accountID != req.AccountID {
+	if rs == nil {
+		return res, false, nil
+	}
+	set := rs.set.Load()
+	if set == nil || set.accountID != req.AccountID {
 		return res, false, nil
 	}
 	if !m.slab.take(seq, sl) {
 		return res, false, nil
 	}
-	set := rs.set
 	set.activeLeases.Add(-1)
 
 	// the sweeper reclaims a lease whose holder is gone, and callers can set

@@ -38,9 +38,13 @@ func (m *Manager) scavenge(ctx context.Context) (int, error) {
 			// taken by a release between get and here
 			return
 		}
+		set := rs.set.Load()
+		if set == nil {
+			return
+		}
 		expired++
 		leaseID := encodeLeaseID(sl.expiresAtMS, seq, m.nonce)
-		accountID := rs.set.accountID
+		accountID := set.accountID
 
 		m.stats.record(metricEvent{kind: histLeaseAge, value: now.Sub(time.UnixMilli(sl.expiresAtMS))})
 
@@ -167,12 +171,7 @@ func (m *Manager) housekeep(nowMS int64) {
 		}
 		return true
 	})
-	m.gcra.Range(func(k, v any) bool {
-		if v.(*gcraCell).kill(nowMS) {
-			m.gcra.CompareAndDelete(k, v)
-		}
-		return true
-	})
+	m.reapGCRA(nowMS)
 }
 
 // run is the sweeper goroutine.  every tick reclaims expired leases and

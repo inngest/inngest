@@ -70,16 +70,17 @@ type Manager struct {
 	checkIdempotencyTTL           time.Duration
 	sweepInterval                 time.Duration
 
-	// sems maps a usage or capacity key to its counter.  gcra maps a rate
-	// limit or throttle state key to its TAT cell.  sets maps a request shape
-	// to its interned constraint set.
+	// sems maps a usage or capacity key to its counter.  gcra stores rate
+	// limit and throttle TAT states in pointer-free sharded maps.  sets maps a
+	// request shape to its interned constraint set.
 	sems sync.Map // cellKey -> *semaphoreCell
-	gcra sync.Map // cellKey -> *gcraCell
+	gcra gcraTable
 	sets sync.Map // cellKey -> *constraintSet
 
-	slab   slab
-	reqs   reqArena
-	expiry *expiryIndex
+	slab       slab
+	reqs       reqArena
+	expiry     *expiryIndex
+	gcraExpiry *gcraExpiryIndex
 
 	acqIdem *ttlMap[*acquireRecord]
 	extIdem *ttlMap[*constraintapi.CapacityExtendLeaseResponse]
@@ -114,8 +115,9 @@ type Manager struct {
 	// so a state export never runs in the middle of a sweep.  capMu makes a
 	// capacity write and its log append one step.  an operation takes its
 	// stripe lock first and capMu second.
-	hkMu  sync.Mutex
-	capMu sync.Mutex
+	hkMu    sync.Mutex
+	capMu   sync.Mutex
+	applyMu sync.Mutex
 
 	// setSeq issues constraint set IDs.  setDrops is the sets that left the
 	// sets map and whose RecSetDrop is not logged yet; the housekeeping
@@ -231,10 +233,12 @@ func NewManager(opts ...Option) (*Manager, error) {
 		}
 		m.nonce = nonce
 	}
-	m.expiry = newExpiryIndex(m.nowMS())
+	nowMS := m.nowMS()
+	m.expiry = newExpiryIndex(nowMS)
+	m.gcraExpiry = newGCRAExpiryIndex(nowMS)
 	m.stats = newStats(m.metricShard)
 	if !m.follower {
-		m.topk.Store(newTopKTracker(m.nowMS()))
+		m.topk.Store(newTopKTracker(nowMS))
 	}
 
 	m.wg.Add(1)
@@ -301,7 +305,7 @@ type cellKey struct {
 const cellSeed = 0x9E3779B97F4A7C15
 
 func cellKeyOf(kind byte, accountID uuid.UUID, p1, p2 string) cellKey {
-	var arr [128]byte
+	var arr [512]byte
 	b := arr[:0]
 	b = append(b, kind)
 	b = appendUUID(b, accountID)
@@ -319,7 +323,7 @@ func scopedKey(kind byte, accountID uuid.UUID, scope int, entity uuid.UUID, expr
 	if exprHash == "" {
 		evaluatedHash = ""
 	}
-	var arr [128]byte
+	var arr [512]byte
 	b := arr[:0]
 	b = append(b, kind)
 	b = appendUUID(b, accountID)
@@ -349,22 +353,6 @@ func (m *Manager) sem(key cellKey) *semaphoreCell {
 			return c
 		}
 		m.sems.CompareAndDelete(key, c)
-	}
-}
-
-// gcraCell returns the live TAT cell for key, creating it on first use.  a
-// dead cell left behind by housekeeping is dropped and replaced.
-func (m *Manager) gcraCell(key cellKey) *gcraCell {
-	for {
-		v, ok := m.gcra.Load(key)
-		if !ok {
-			v, _ = m.gcra.LoadOrStore(key, &gcraCell{})
-		}
-		c := v.(*gcraCell)
-		if c.alive() {
-			return c
-		}
-		m.gcra.CompareAndDelete(key, c)
 	}
 }
 
@@ -417,7 +405,7 @@ func sumSeeded(b []byte, seed uint64) uint64 {
 // part of the hash, so two accounts using the same key never collide, the
 // way Redis keys embed the account scope.
 func opKey(accountID uuid.UUID, op, key string) uint64 {
-	var arr [128]byte
+	var arr [512]byte
 	b := arr[:0]
 	b = appendUUID(b, accountID)
 	b = appendStr(b, op)

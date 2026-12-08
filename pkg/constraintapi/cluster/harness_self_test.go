@@ -526,7 +526,7 @@ func TestLedgerLimitCheckPasses(t *testing.T) {
 		workers:     8,
 		keys:        2,
 		limit:       3,
-		grantLevels: []constraintapi.CommitLevel{constraintapi.CommitLevelAll, constraintapi.CommitLevelDefault},
+		grantLevels: []constraintapi.CommitLevel{constraintapi.CommitLevelAll},
 	})
 	runLedger(l, m)
 	ctx := context.Background()

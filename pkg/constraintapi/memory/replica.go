@@ -27,6 +27,11 @@ func (m *Manager) Fence() {
 	m.Freeze(func() {})
 }
 
+// Unfence lifts a Fence, for a primary whose move failed.
+func (m *Manager) Unfence() {
+	m.fenced.Store(false)
+}
+
 // SetLog replaces the log of a primary and clears the fenced state.  a
 // primary that lost its seat and got it back uses it, because the log it had
 // was ended with Fail.  nothing may run an operation on the manager at the
@@ -64,10 +69,12 @@ func WithFollower() Option {
 	return func(m *Manager) { m.follower = true }
 }
 
-// Apply applies records in order.  one goroutine calls it, and nothing else
-// may change the manager at the same time.  an error means this manager no
-// longer matches the primary and must be rebuilt from a state export.
+// Apply applies one batch of records in order from the follower goroutine.
+// expired GCRA cells keep their versions until the batch ends so an older
+// record in the batch cannot revive them.  an error requires a state export.
 func (m *Manager) Apply(recs []Record) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
 	for i := range recs {
 		if err := m.apply(&recs[i]); err != nil {
 			return err
@@ -104,7 +111,7 @@ func (m *Manager) apply(r *Record) error {
 		}
 		m.keepAcquire(r, set)
 		reqID, rs := m.reqs.alloc()
-		rs.set = set
+		rs.set.Store(set)
 		rs.requestedAmount = r.Requested
 		rs.grantedAmount = r.Granted
 		rs.maximumLifetime = r.MaximumLifetime
@@ -141,8 +148,11 @@ func (m *Manager) apply(r *Record) error {
 		if rs == nil || !m.slab.take(r.Seq, sl) {
 			return nil
 		}
-		rs.set.activeLeases.Add(-1)
-		m.takeBack(rs.set, r.Force)
+		set := rs.set.Load()
+		if set != nil {
+			set.activeLeases.Add(-1)
+			m.takeBack(set, r.Force)
+		}
 		if rs.active.Add(-1) == 0 {
 			m.reqs.release(reqID)
 		}
@@ -158,21 +168,25 @@ func (m *Manager) apply(r *Record) error {
 		if rs == nil || !m.slab.take(r.Seq, sl) {
 			return nil
 		}
+		set := rs.set.Load()
 		newReqID, _ := m.reqs.clone(rs)
 		if !m.slab.allocAt(r.NewSeq, r.ExpiresAtMS, newReqID) {
 			m.reqs.release(newReqID)
-			rs.set.activeLeases.Add(-1)
+			if set != nil {
+				set.activeLeases.Add(-1)
+			}
 		}
 		if rs.active.Add(-1) == 0 {
 			m.reqs.release(reqID)
 		}
 		sl.req.Store(0)
-		m.keepExtend(r, rs.set)
+		if set != nil {
+			m.keepExtend(r, set)
+		}
 
 	case RecTAT:
 		key := cellKey{a: r.KeyA, b: r.KeyB}
-		for c := m.gcraCell(key); !c.apply(r.TAT, r.ExpiresAtMS, r.Version); c = m.gcraCell(key) {
-		}
+		m.gcra.apply(key, r.TAT, r.ExpiresAtMS, r.Version, m.gcraExpiry)
 
 	case RecCell:
 		key := cellKey{a: r.KeyA, b: r.KeyB}
@@ -264,24 +278,38 @@ func (m *Manager) addCell(p *atomic.Pointer[semaphoreCell], key cellKey, delta i
 // keeps every constraint set, because the primary logs a definition once and
 // may use it again.  call it from the goroutine that calls Apply.
 func (m *Manager) FollowerHousekeep() {
+	m.FollowerHousekeepPages()
+	m.FollowerHousekeepCells()
+}
+
+// FollowerHousekeepPages performs the fast, O(pages) part of follower
+// housekeeping that must run on the goroutine calling Apply: rotating expired
+// idempotency buckets and freeing idle slab/request pages.
+func (m *Manager) FollowerHousekeepPages() {
 	nowMS := m.nowMS()
 	m.acqIdem.rotate(nowMS)
 	m.extIdem.rotate(nowMS)
 	m.semIdem.rotate(nowMS)
 	m.slab.freeIdlePages()
 	m.reqs.freePages()
+}
+
+// FollowerHousekeepCells drops zero counters and expired GCRA cells.
+// it runs alongside Apply and retires each GCRA cell between batches.
+func (m *Manager) FollowerHousekeepCells() {
+	m.hkMu.Lock()
+	defer m.hkMu.Unlock()
+	if m.fenced.Load() || !m.follower {
+		return
+	}
+	nowMS := m.nowMS()
 	m.sems.Range(func(k, v any) bool {
 		if v.(*semaphoreCell).kill() {
 			m.sems.CompareAndDelete(k, v)
 		}
 		return true
 	})
-	m.gcra.Range(func(k, v any) bool {
-		if v.(*gcraCell).kill(nowMS) {
-			m.gcra.CompareAndDelete(k, v)
-		}
-		return true
-	})
+	m.reapGCRA(nowMS)
 }
 
 // Freeze stops every change to the manager, runs fn, and lets changes go on.
@@ -290,6 +318,7 @@ func (m *Manager) FollowerHousekeep() {
 // to.
 func (m *Manager) Freeze(fn func()) {
 	m.hkMu.Lock()
+	m.applyMu.Lock()
 	for i := range m.locks {
 		m.locks[i].Lock()
 	}
@@ -301,6 +330,7 @@ func (m *Manager) Freeze(fn func()) {
 	for i := range m.locks {
 		m.locks[i].Unlock()
 	}
+	m.applyMu.Unlock()
 	m.hkMu.Unlock()
 }
 
@@ -359,7 +389,9 @@ func (m *Manager) Export(emit func(Record)) {
 	}
 	m.slab.each(func(_ uint64, sl *slot) {
 		if rs := m.reqs.get(sl.req.Load()); rs != nil {
-			emitSet(rs.set)
+			if set := rs.set.Load(); set != nil {
+				emitSet(set)
+			}
 		}
 	})
 	for _, d := range m.setDrops {
@@ -375,9 +407,13 @@ func (m *Manager) Export(emit func(Record)) {
 		if rs == nil {
 			return
 		}
+		set := rs.set.Load()
+		if set == nil {
+			return
+		}
 		emit(Record{
 			Kind:            RecGrant,
-			SetID:           rs.set.id,
+			SetID:           set.id,
 			Seqs:            []uint64{seq},
 			ExpiresAtMS:     sl.expiresAtMS,
 			Requested:       rs.requestedAmount,
@@ -385,8 +421,8 @@ func (m *Manager) Export(emit func(Record)) {
 			MaximumLifetime: rs.maximumLifetime,
 			Source:          rs.source,
 		})
-		for i := range rs.set.constraints {
-			rc := &rs.set.constraints[i]
+		for i := range set.constraints {
+			rc := &set.constraints[i]
 			switch rc.item.Kind {
 			case constraintapi.ConstraintKindConcurrency, constraintapi.ConstraintKindSemaphore:
 				usage[rc.usageKey] = struct{}{}
@@ -394,12 +430,10 @@ func (m *Manager) Export(emit func(Record)) {
 		}
 	})
 
-	m.gcra.Range(func(k, v any) bool {
-		st := v.(*gcraCell).state.Load()
-		if st == nil || st == deadGCRA || st.expiresAt <= nowMS {
-			return true
+	m.gcra.each(func(key cellKey, st gcraEntry) {
+		if st.expiresAt <= nowMS {
+			return
 		}
-		key := k.(cellKey)
 		emit(Record{
 			Kind:        RecTAT,
 			KeyA:        key.a,
@@ -408,7 +442,6 @@ func (m *Manager) Export(emit func(Record)) {
 			ExpiresAtMS: st.expiresAt,
 			Version:     st.version,
 		})
-		return true
 	})
 
 	m.sems.Range(func(k, v any) bool {
@@ -533,13 +566,17 @@ func (m *Manager) recount() {
 		if rs == nil {
 			return
 		}
-		if _, ok := seenSets[rs.set]; !ok {
-			seenSets[rs.set] = struct{}{}
-			rs.set.activeLeases.Store(0)
+		set := rs.set.Load()
+		if set == nil {
+			return
 		}
-		rs.set.activeLeases.Add(1)
-		for i := range rs.set.constraints {
-			rc := &rs.set.constraints[i]
+		if _, ok := seenSets[set]; !ok {
+			seenSets[set] = struct{}{}
+			set.activeLeases.Store(0)
+		}
+		set.activeLeases.Add(1)
+		for i := range set.constraints {
+			rc := &set.constraints[i]
 			switch rc.item.Kind {
 			case constraintapi.ConstraintKindConcurrency:
 				sum[rc.usageKey]++
