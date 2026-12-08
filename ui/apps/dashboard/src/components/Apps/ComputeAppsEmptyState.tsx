@@ -1,0 +1,154 @@
+import { useEffect, useRef } from 'react';
+import { Button } from '@inngest/components/Button';
+import { Card } from '@inngest/components/Card';
+import { CodeLine } from '@inngest/components/CodeLine';
+import { Link } from '@inngest/components/Link';
+import { RiCloudLine } from '@remixicon/react';
+import { useNavigate } from '@tanstack/react-router';
+import {
+  trackEvent,
+  trackingReadyEvent,
+  useTrackingUser,
+} from '@/utils/tracking';
+import { pathCreator } from '@/utils/urls';
+
+type Props = {
+  accountID: string;
+  envSlug: string;
+  status: 'REQUIRED' | 'VERIFIED';
+};
+
+export function ComputeAppsEmptyState({ accountID, envSlug, status }: Props) {
+  const navigate = useNavigate();
+  const user = useTrackingUser();
+  const section = useRef<HTMLElement>(null);
+  const seen = useRef(false);
+  const syncPath = pathCreator.createApp({ envSlug });
+
+  useEffect(() => {
+    const element = section.current;
+    if (!element || !user || user.account_id !== accountID || seen.current)
+      return;
+    let visible = false;
+    function recordImpression() {
+      if (!visible || seen.current || !window.inngest) return;
+      seen.current = true;
+      trackEvent({
+        name: 'app/compute.discovery.viewed',
+        user,
+        data: {
+          surface: 'apps_empty',
+          environment: envSlug,
+          verification_status: status,
+        },
+        v: '2026-12-08.1',
+      });
+      observer.disconnect();
+    }
+    const observer = new IntersectionObserver((entries) => {
+      visible = entries.some((entry) => entry.isIntersecting);
+      recordImpression();
+    });
+    observer.observe(element);
+    window.addEventListener(trackingReadyEvent, recordImpression);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener(trackingReadyEvent, recordImpression);
+    };
+  }, [accountID, envSlug, status, user]);
+
+  function track(action: string) {
+    if (!user || user.account_id !== accountID) return;
+    trackEvent({
+      name: 'app/compute.discovery.action',
+      user,
+      data: {
+        surface: 'apps_empty',
+        environment: envSlug,
+        verification_status: status,
+        action,
+      },
+      v: '2026-12-08.1',
+    });
+  }
+
+  return (
+    <section
+      ref={section}
+      aria-labelledby="first-app-heading"
+      className="text-basis mx-auto w-full max-w-[732px] space-y-6"
+    >
+      <div>
+        <h1 id="first-app-heading" className="text-2xl font-medium">
+          Add your first app
+        </h1>
+        <p className="text-subtle mt-2 text-sm">
+          <Link
+            className="inline-block"
+            to={syncPath}
+            onClick={() => track('sync_intro_clicked')}
+          >
+            Connect an app you host elsewhere
+          </Link>{' '}
+          or deploy on Inngest Compute.
+        </p>
+      </div>
+      <Card>
+        <Card.Header className="bg-primary-moderate/10">
+          <h2 className="flex items-center gap-2 text-base font-medium">
+            <RiCloudLine className="h-5 w-5" aria-hidden="true" />
+            Deploy on Inngest Compute
+          </h2>
+        </Card.Header>
+        <Card.Content className="space-y-5 py-5">
+          <div>
+            <h3 className="font-medium">1. Log in</h3>
+            <p className="text-subtle mb-3 text-sm">
+              Choose Production in the browser.
+            </p>
+            <CodeLine
+              code="npx inngest-cli@latest login"
+              onCopyClick={() => track('login_copy_clicked')}
+            />
+          </div>
+          <div>
+            <h3 className="font-medium">2. Deploy your app</h3>
+            <p className="text-subtle mb-3 text-sm">
+              Start Docker and open your app folder.{' '}
+              <Link
+                className="inline-block"
+                href="https://github.com/inngest/inngest/blob/main/ui/apps/dashboard/docs/compute-app-setup.md"
+                onClick={() => track('setup_guide_clicked')}
+              >
+                Set up your Dockerfile and inngest.toml
+              </Link>
+            </p>
+            <CodeLine
+              code="npx inngest-cli@latest deploy"
+              onCopyClick={() => track('deploy_copy_clicked')}
+            />
+          </div>
+        </Card.Content>
+        <Card.Footer>
+          <p className="text-subtle text-sm">
+            Your app will appear here after it syncs.
+          </p>
+        </Card.Footer>
+      </Card>
+      <Card>
+        <Card.Content className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm font-medium">Hosting on another platform?</p>
+          <Button
+            kind="secondary"
+            appearance="outlined"
+            label="Sync app"
+            onClick={() => {
+              track('sync_button_clicked');
+              void navigate({ to: syncPath });
+            }}
+          />
+        </Card.Content>
+      </Card>
+    </section>
+  );
+}

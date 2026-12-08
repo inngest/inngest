@@ -5,10 +5,16 @@ import { cn } from '@inngest/components/utils/classNames';
 type CodeLineProps = {
   code: string;
   className?: string;
+  onCopyClick?: () => void;
 };
 
-export function CodeLine({ code, className }: CodeLineProps) {
+export function CodeLine({ code, className, onCopyClick }: CodeLineProps) {
   const { handleCopyClick, isCopying } = useCopyToClipboard();
+
+  function copy(value: string) {
+    void handleCopyClick(value);
+    onCopyClick?.();
+  }
 
   return (
     <div
@@ -19,16 +25,11 @@ export function CodeLine({ code, className }: CodeLineProps) {
     >
       <code
         className="text-codeDelimiterBracketJson flex-1 cursor-pointer px-4 py-2"
-        onClick={() => handleCopyClick(code)}
+        onClick={() => copy(code)}
       >
         {code}
       </code>
-      <CopyButton
-        code={code}
-        iconOnly={true}
-        isCopying={isCopying}
-        handleCopyClick={handleCopyClick}
-      />
+      <CopyButton code={code} iconOnly={true} isCopying={isCopying} handleCopyClick={copy} />
     </div>
   );
 }

@@ -1,0 +1,104 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { PropsWithChildren } from 'react';
+import { ComputeAppsEmptyState } from './ComputeAppsEmptyState';
+import { trackingReadyEvent } from '@/utils/tracking';
+
+const navigate = vi.hoisted(() => vi.fn());
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({
+    children,
+    to,
+    onClick,
+  }: PropsWithChildren<{ to: string; onClick: () => void }>) => (
+    <a
+      href={to}
+      onClick={(event) => {
+        event.preventDefault();
+        onClick();
+      }}
+    >
+      {children}
+    </a>
+  ),
+  useNavigate: () => navigate,
+}));
+vi.mock('@clerk/tanstack-react-start', () => ({
+  useUser: () => ({ user: { externalId: 'user' } }),
+  useOrganization: () => ({
+    organization: { publicMetadata: { accountID: 'acct' } },
+  }),
+}));
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+it('records a visible impression once and distinguishes actions from deployment outcomes', () => {
+  const send = vi.fn();
+  const copy = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: copy },
+  });
+  let intersect: (entries: { isIntersecting: boolean }[]) => void = () => {};
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      constructor(callback: typeof intersect) {
+        intersect = callback;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  render(
+    <ComputeAppsEmptyState
+      accountID="acct"
+      envSlug="production"
+      status="REQUIRED"
+    />,
+  );
+  intersect([{ isIntersecting: true }]);
+  vi.stubGlobal('inngest', { send });
+  window.dispatchEvent(new Event(trackingReadyEvent));
+  intersect([{ isIntersecting: true }]);
+  const intro = screen.getByRole('link', {
+    name: 'Connect an app you host elsewhere',
+  });
+  expect(intro.getAttribute('href')).toBe('/env/production/apps/sync-new');
+  fireEvent.click(intro);
+  const buttons = screen.getAllByRole('button', { name: 'Copy' });
+  fireEvent.click(buttons[0]);
+  fireEvent.click(buttons[1]);
+  fireEvent.click(screen.getByRole('button', { name: 'Sync app' }));
+  expect(copy.mock.calls.flat()).toEqual([
+    'npx inngest-cli@latest login',
+    'npx inngest-cli@latest deploy',
+  ]);
+  expect(navigate).toHaveBeenCalledWith({
+    to: '/env/production/apps/sync-new',
+  });
+  const events = send.mock.calls.map(([event]) => event);
+  expect(
+    events.filter((event) => event.name === 'app/compute.discovery.viewed'),
+  ).toHaveLength(1);
+  expect(
+    events
+      .filter((event) => event.name === 'app/compute.discovery.action')
+      .map((event) => event.data.action),
+  ).toEqual([
+    'sync_intro_clicked',
+    'login_copy_clicked',
+    'deploy_copy_clicked',
+    'sync_button_clicked',
+  ]);
+  expect(
+    events.every(
+      (event) =>
+        event.user.account_id === 'acct' && event.data.surface === 'apps_empty',
+    ),
+  ).toBe(true);
+});
