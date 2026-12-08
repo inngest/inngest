@@ -191,6 +191,7 @@ func TestReplicaRecExtendCollisionReleasesArenaEntry(t *testing.T) {
 	p := m.reqs.page(reqID)
 	require.NotNil(t, p)
 	require.Equal(t, slotTaken, p.slots[reqID&(reqPageSize-1)].state.Load())
+	require.Nil(t, p.slots[reqID&(reqPageSize-1)].rs.set.Load(), "releasing an arena slot must clear its constraintSet pointer")
 }
 
 func TestExtendFreesOldArenaPages(t *testing.T) {

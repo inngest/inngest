@@ -441,9 +441,10 @@ const (
 	retryNoPrimary
 	retryNoTable
 	retryQueueFull
+	retryFastSwitch
 )
 
-var retryNames = [...]string{"not_primary", "send_failed", "no_primary", "no_table", "queue_full"}
+var retryNames = [...]string{"not_primary", "send_failed", "no_primary", "no_table", "queue_full", "fast_switch"}
 
 const (
 	refreshUpdated = iota

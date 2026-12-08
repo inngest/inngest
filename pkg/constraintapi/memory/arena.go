@@ -7,8 +7,10 @@ import (
 )
 
 const (
-	// reqPageBits sizes a requestState arena page at 4096 entries.
-	reqPageBits = 12
+	// reqPageBits sizes a requestState arena page at 512 entries (~40 KB).
+	// Smaller pages keep per-shard currentPage overhead modest across 256-shard
+	// nodes and let housekeeping reclaim pages sooner.
+	reqPageBits = 9
 	reqPageSize = 1 << reqPageBits
 )
 
@@ -35,10 +37,10 @@ func (p *reqPage) allTaken() bool {
 // of a *requestState pointer, making slab pages pointer-free (noscan) so the
 // Go garbage collector never scans live lease pages.
 //
-// An entry's requestState fields (including rs.set) are never mutated after
-// publication; releasing an entry only marks its state as slotTaken, and
-// housekeeping drops whole pages once every entry in them is taken.  This
-// keeps concurrent readers race-free without locks.
+// An entry's non-pointer requestState fields are never mutated after
+// publication.  rs.set is stored atomically and cleared to nil on release so
+// taken slots in long-lived current pages do not pin evicted constraintSet
+// trees in heap while concurrent readers stay race-free without locks.
 type reqArena struct {
 	shards [slabShards]seqShard
 	pages  sync.Map // uint64 page index -> *reqPage
@@ -60,7 +62,7 @@ func (a *reqArena) alloc() (uint64, *requestState) {
 // lease moves off its original arena page and allows old pages to be freed.
 func (a *reqArena) clone(src *requestState) (uint64, *requestState) {
 	id, dst := a.alloc()
-	dst.set = src.set
+	dst.set.Store(src.set.Load())
 	dst.requestedAmount = src.requestedAmount
 	dst.grantedAmount = src.grantedAmount
 	dst.maximumLifetime = src.maximumLifetime
@@ -91,15 +93,18 @@ func (a *reqArena) get(id uint64) *requestState {
 	return &p.slots[id&(reqPageSize-1)].rs
 }
 
-// release marks the requestState for id as taken so its page can be reclaimed
-// by housekeeping once all entries in the page are taken.
+// release clears the constraintSet pointer and marks the requestState for id
+// as taken so evicted constraintSets can be collected immediately and the page
+// can be reclaimed by housekeeping once all entries in it are taken.
 func (a *reqArena) release(id uint64) {
 	if id == 0 {
 		return
 	}
 	p := a.page(id)
 	if p != nil {
-		p.slots[id&(reqPageSize-1)].state.Store(slotTaken)
+		sl := &p.slots[id&(reqPageSize-1)]
+		sl.rs.set.Store(nil)
+		sl.state.Store(slotTaken)
 	}
 }
 

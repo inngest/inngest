@@ -25,6 +25,9 @@ type runInstance struct {
 	edge       inngest.Edge
 	resp       *state.DriverResponse
 	httpClient exechttp.RequestExecutor
+	// loop is what loopRequest found for this request of a loop run.  the
+	// LoopReturn handler reads it.  it is zero for any other function.
+	loop       loopRequestInfo
 	stackIndex int
 	requestID  string
 	jobID      string

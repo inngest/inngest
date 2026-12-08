@@ -614,6 +614,12 @@ func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return *p, nil
+	case KindLoopWake, KindLoopTick, KindLoopExpire, KindLoopInbox, KindLoopSubscriptionExpire:
+		p := &PayloadLoop{}
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
+		}
+		return *p, nil
 	case KindLatencyTrack:
 		// No payload for latency tracking items.
 		return nil, nil
@@ -660,6 +666,30 @@ type PayloadPauseTimeout struct {
 	// Pause is the full pause struct for the timeout job.  Note that the identifier
 	// should not exist in the pause, as it already exists in the queue item.
 	Pause state.Pause `json:"pause"`
+}
+
+// PayloadLoop names the loop instance and the input a timer item delivers.
+// the item has no run id.  the run is created when the item is handled.
+type PayloadLoop struct {
+	// Scope is the optional sub-tenant scope the instance was opened with.
+	Scope string `json:"scope,omitempty"`
+	// Key is the loop key the instance was opened with.
+	Key string `json:"key"`
+	// Kind is one of the loops package input kinds.  it is empty for a
+	// KindLoopExpire item, which starts no run.
+	Kind string `json:"kind"`
+	// ID is the wake id or the inbox id.  it is empty for a tick.
+	ID string `json:"id,omitempty"`
+	// LoopID is the LoopID of the loop record the item was enqueued for.
+	// the item is dropped when the record in the store has another loop id,
+	// so a timer of an ended instance does not start a run on a new instance
+	// of the same key.  an item without it is dropped.
+	LoopID ulid.ULID `json:"loop_id"`
+	// PauseID is the pause id of the subscription a
+	// KindLoopSubscriptionExpire item was enqueued for.  the item does
+	// nothing when the subscription in the index has another pause id, so
+	// the item of a replaced subscription does not remove the new one.
+	PauseID uuid.UUID `json:"pause_id,omitempty"`
 }
 
 // PayloadPauseFunction represents the queue item payload for the internal system queue for

@@ -208,8 +208,9 @@ func TestSemaphoreCellDead(t *testing.T) {
 	require.False(t, ok, "no operation revives a dead cell")
 }
 
-func TestGCRACellUpdateUnderContention(t *testing.T) {
-	var c gcraCell
+func TestGCRATableUpdateUnderContention(t *testing.T) {
+	var tbl gcraTable
+	key := cellKey{a: 1, b: 2}
 	const now = int64(1_000)
 
 	var wg sync.WaitGroup
@@ -218,7 +219,7 @@ func TestGCRACellUpdateUnderContention(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 100; i++ {
-				c.update(now, func(tat float64, present bool) (float64, bool, int64) {
+				tbl.update(key, now, nil, func(tat float64, present bool) (float64, bool, int64) {
 					if !present {
 						tat = 0
 					}
@@ -229,43 +230,44 @@ func TestGCRACellUpdateUnderContention(t *testing.T) {
 	}
 	wg.Wait()
 
-	tat, present := c.load(now)
+	tat, present := tbl.load(key, now)
 	require.True(t, present)
 	require.Equal(t, 1600.0, tat, "every update lands exactly once")
 }
 
-func TestGCRACellExpiry(t *testing.T) {
-	var c gcraCell
+func TestGCRATableExpiry(t *testing.T) {
+	var tbl gcraTable
+	key := cellKey{a: 3, b: 4}
 
-	_, present := c.load(0)
-	require.False(t, present, "a fresh cell is absent")
+	_, present := tbl.load(key, 0)
+	require.False(t, present, "a fresh entry is absent")
 
 	var sawPresent bool
-	c.update(0, func(tat float64, present bool) (float64, bool, int64) {
+	tbl.update(key, 0, nil, func(tat float64, present bool) (float64, bool, int64) {
 		sawPresent = present
 		return 12.5, true, 1
 	})
 	require.False(t, sawPresent)
 
-	tat, present := c.load(999)
+	tat, present := tbl.load(key, 999)
 	require.True(t, present)
 	require.Equal(t, 12.5, tat)
 
-	_, present = c.load(1_000)
+	_, present = tbl.load(key, 1_000)
 	require.False(t, present, "expiry is exclusive like Redis EX")
 
-	c.update(500, func(tat float64, present bool) (float64, bool, int64) {
+	tbl.update(key, 500, nil, func(tat float64, present bool) (float64, bool, int64) {
 		return 99, false, 1
 	})
-	tat, present = c.load(500)
+	tat, present = tbl.load(key, 500)
 	require.True(t, present)
 	require.Equal(t, 12.5, tat, "store false writes nothing")
 
-	c.update(2_000, func(tat float64, present bool) (float64, bool, int64) {
-		require.False(t, present, "an expired cell reads as absent inside update")
+	tbl.update(key, 2_000, nil, func(tat float64, present bool) (float64, bool, int64) {
+		require.False(t, present, "an expired entry reads as absent inside update")
 		return 7, true, 1
 	})
-	tat, present = c.load(2_500)
+	tat, present = tbl.load(key, 2_500)
 	require.True(t, present)
 	require.Equal(t, 7.0, tat)
 }

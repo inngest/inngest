@@ -43,6 +43,7 @@ const (
 	V2_CancelRun_FullMethodName                  = "/api.v2.V2/CancelRun"
 	V2_GetApp_FullMethodName                     = "/api.v2.V2/GetApp"
 	V2_GetApps_FullMethodName                    = "/api.v2.V2/GetApps"
+	V2_DeleteApp_FullMethodName                  = "/api.v2.V2/DeleteApp"
 	V2_CreateBuild_FullMethodName                = "/api.v2.V2/CreateBuild"
 	V2_CommitBuild_FullMethodName                = "/api.v2.V2/CommitBuild"
 	V2_GetBuild_FullMethodName                   = "/api.v2.V2/GetBuild"
@@ -103,6 +104,8 @@ const (
 	V2_ListSessions_FullMethodName               = "/api.v2.V2/ListSessions"
 	V2_ListSessionRuns_FullMethodName            = "/api.v2.V2/ListSessionRuns"
 	V2_SubmitFeedback_FullMethodName             = "/api.v2.V2/SubmitFeedback"
+	V2_GetLoopInbox_FullMethodName               = "/api.v2.V2/GetLoopInbox"
+	V2_GetLoopState_FullMethodName               = "/api.v2.V2/GetLoopState"
 )
 
 // V2Client is the client API for V2 service.
@@ -135,6 +138,7 @@ type V2Client interface {
 	CancelRun(ctx context.Context, in *CancelRunRequest, opts ...grpc.CallOption) (*CancelRunResponse, error)
 	GetApp(ctx context.Context, in *GetAppRequest, opts ...grpc.CallOption) (*GetAppResponse, error)
 	GetApps(ctx context.Context, in *GetAppsRequest, opts ...grpc.CallOption) (*GetAppsResponse, error)
+	DeleteApp(ctx context.Context, in *DeleteAppRequest, opts ...grpc.CallOption) (*DeleteAppResponse, error)
 	CreateBuild(ctx context.Context, in *CreateBuildRequest, opts ...grpc.CallOption) (*CreateBuildResponse, error)
 	CommitBuild(ctx context.Context, in *CommitBuildRequest, opts ...grpc.CallOption) (*BuildResponse, error)
 	GetBuild(ctx context.Context, in *GetBuildRequest, opts ...grpc.CallOption) (*BuildResponse, error)
@@ -195,6 +199,8 @@ type V2Client interface {
 	ListSessions(ctx context.Context, in *ListSessionsRequest, opts ...grpc.CallOption) (*ListSessionsResponse, error)
 	ListSessionRuns(ctx context.Context, in *ListSessionRunsRequest, opts ...grpc.CallOption) (*ListSessionRunsResponse, error)
 	SubmitFeedback(ctx context.Context, in *SubmitFeedbackRequest, opts ...grpc.CallOption) (*SubmitFeedbackResponse, error)
+	GetLoopInbox(ctx context.Context, in *GetLoopInboxRequest, opts ...grpc.CallOption) (*GetLoopInboxResponse, error)
+	GetLoopState(ctx context.Context, in *GetLoopStateRequest, opts ...grpc.CallOption) (*GetLoopStateResponse, error)
 }
 
 type v2Client struct {
@@ -429,6 +435,16 @@ func (c *v2Client) GetApps(ctx context.Context, in *GetAppsRequest, opts ...grpc
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetAppsResponse)
 	err := c.cc.Invoke(ctx, V2_GetApps_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *v2Client) DeleteApp(ctx context.Context, in *DeleteAppRequest, opts ...grpc.CallOption) (*DeleteAppResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteAppResponse)
+	err := c.cc.Invoke(ctx, V2_DeleteApp_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1062,6 +1078,26 @@ func (c *v2Client) SubmitFeedback(ctx context.Context, in *SubmitFeedbackRequest
 	return out, nil
 }
 
+func (c *v2Client) GetLoopInbox(ctx context.Context, in *GetLoopInboxRequest, opts ...grpc.CallOption) (*GetLoopInboxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLoopInboxResponse)
+	err := c.cc.Invoke(ctx, V2_GetLoopInbox_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *v2Client) GetLoopState(ctx context.Context, in *GetLoopStateRequest, opts ...grpc.CallOption) (*GetLoopStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLoopStateResponse)
+	err := c.cc.Invoke(ctx, V2_GetLoopState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // V2Server is the server API for V2 service.
 // All implementations must embed UnimplementedV2Server
 // for forward compatibility.
@@ -1092,6 +1128,7 @@ type V2Server interface {
 	CancelRun(context.Context, *CancelRunRequest) (*CancelRunResponse, error)
 	GetApp(context.Context, *GetAppRequest) (*GetAppResponse, error)
 	GetApps(context.Context, *GetAppsRequest) (*GetAppsResponse, error)
+	DeleteApp(context.Context, *DeleteAppRequest) (*DeleteAppResponse, error)
 	CreateBuild(context.Context, *CreateBuildRequest) (*CreateBuildResponse, error)
 	CommitBuild(context.Context, *CommitBuildRequest) (*BuildResponse, error)
 	GetBuild(context.Context, *GetBuildRequest) (*BuildResponse, error)
@@ -1152,6 +1189,8 @@ type V2Server interface {
 	ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error)
 	ListSessionRuns(context.Context, *ListSessionRunsRequest) (*ListSessionRunsResponse, error)
 	SubmitFeedback(context.Context, *SubmitFeedbackRequest) (*SubmitFeedbackResponse, error)
+	GetLoopInbox(context.Context, *GetLoopInboxRequest) (*GetLoopInboxResponse, error)
+	GetLoopState(context.Context, *GetLoopStateRequest) (*GetLoopStateResponse, error)
 	mustEmbedUnimplementedV2Server()
 }
 
@@ -1230,6 +1269,9 @@ func (UnimplementedV2Server) GetApp(context.Context, *GetAppRequest) (*GetAppRes
 }
 func (UnimplementedV2Server) GetApps(context.Context, *GetAppsRequest) (*GetAppsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetApps not implemented")
+}
+func (UnimplementedV2Server) DeleteApp(context.Context, *DeleteAppRequest) (*DeleteAppResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteApp not implemented")
 }
 func (UnimplementedV2Server) CreateBuild(context.Context, *CreateBuildRequest) (*CreateBuildResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateBuild not implemented")
@@ -1410,6 +1452,12 @@ func (UnimplementedV2Server) ListSessionRuns(context.Context, *ListSessionRunsRe
 }
 func (UnimplementedV2Server) SubmitFeedback(context.Context, *SubmitFeedbackRequest) (*SubmitFeedbackResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SubmitFeedback not implemented")
+}
+func (UnimplementedV2Server) GetLoopInbox(context.Context, *GetLoopInboxRequest) (*GetLoopInboxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLoopInbox not implemented")
+}
+func (UnimplementedV2Server) GetLoopState(context.Context, *GetLoopStateRequest) (*GetLoopStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLoopState not implemented")
 }
 func (UnimplementedV2Server) mustEmbedUnimplementedV2Server() {}
 func (UnimplementedV2Server) testEmbeddedByValue()            {}
@@ -1842,6 +1890,24 @@ func _V2_GetApps_Handler(srv interface{}, ctx context.Context, dec func(interfac
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(V2Server).GetApps(ctx, req.(*GetAppsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _V2_DeleteApp_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteAppRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(V2Server).DeleteApp(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: V2_DeleteApp_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(V2Server).DeleteApp(ctx, req.(*DeleteAppRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2905,6 +2971,42 @@ func _V2_SubmitFeedback_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _V2_GetLoopInbox_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLoopInboxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(V2Server).GetLoopInbox(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: V2_GetLoopInbox_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(V2Server).GetLoopInbox(ctx, req.(*GetLoopInboxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _V2_GetLoopState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLoopStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(V2Server).GetLoopState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: V2_GetLoopState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(V2Server).GetLoopState(ctx, req.(*GetLoopStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // V2_ServiceDesc is the grpc.ServiceDesc for V2 service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -3003,6 +3105,10 @@ var V2_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetApps",
 			Handler:    _V2_GetApps_Handler,
+		},
+		{
+			MethodName: "DeleteApp",
+			Handler:    _V2_DeleteApp_Handler,
 		},
 		{
 			MethodName: "CreateBuild",
@@ -3231,6 +3337,14 @@ var V2_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SubmitFeedback",
 			Handler:    _V2_SubmitFeedback_Handler,
+		},
+		{
+			MethodName: "GetLoopInbox",
+			Handler:    _V2_GetLoopInbox_Handler,
+		},
+		{
+			MethodName: "GetLoopState",
+			Handler:    _V2_GetLoopState_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

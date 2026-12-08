@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	cliauth "github.com/inngest/inngest/cmd/internal/auth"
@@ -33,7 +32,7 @@ func requireComputeAccess(ctx context.Context, stdin io.Reader, stdout io.Writer
 	access, err := api.computeAccess(ctx)
 	var apiErr *apiError
 	if errors.As(err, &apiErr) && (apiErr.statusCode == http.StatusNotImplemented ||
-		apiErr.statusCode == http.StatusNotFound && !strings.Contains(apiErr.msg, "env_not_found")) {
+		apiErr.statusCode == http.StatusNotFound && apiErr.code != "env_not_found") {
 		// the server doesn't have the check yet.  the deploy itself still
 		// refuses an account that can't deploy.
 		return nil

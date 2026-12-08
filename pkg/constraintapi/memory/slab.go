@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	// pageBits sizes a page at 8192 slots, about 200 KB.  a page is freed once
-	// every slot in it is taken, so smaller pages return memory sooner.
-	pageBits = 13
+	// pageBits sizes a page at 1024 slots, about 24 KB.  a page is freed once
+	// every slot in it is taken, so smaller pages keep per-shard currentPage
+	// overhead low across 256-shard nodes and return memory sooner.
+	pageBits = 10
 	pageSize = 1 << pageBits
 
 	// slabShards is the number of independent sequence counters.  an alloc

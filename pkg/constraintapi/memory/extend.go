@@ -35,7 +35,7 @@ func (m *Manager) ExtendLease(ctx context.Context, req *constraintapi.CapacityEx
 	if hit {
 		batch = m.replayBatch()
 	}
-	if ierr := m.awaitCommit(ctx, batch, req.CommitLevel, constraintapi.CommitLevelAll); ierr != nil {
+	if ierr := m.awaitCommit(ctx, batch, req.CommitLevel, constraintapi.CommitLevelTwo); ierr != nil {
 		return nil, ierr
 	}
 
@@ -87,7 +87,11 @@ func (m *Manager) extend(nowMS, leaseExpiryMS int64, req *constraintapi.Capacity
 	}
 	reqID := sl.req.Load()
 	rs := m.reqs.get(reqID)
-	if rs == nil || rs.set.accountID != req.AccountID {
+	if rs == nil {
+		return res, nil
+	}
+	set := rs.set.Load()
+	if set == nil || set.accountID != req.AccountID {
 		return res, nil
 	}
 	if !m.slab.take(seq, sl) {
@@ -121,14 +125,14 @@ func (m *Manager) extend(nowMS, leaseExpiryMS int64, req *constraintapi.Capacity
 
 	newID := encodeLeaseID(leaseExpiryMS, newSeq, m.nonce)
 	res.LeaseID = &newID
-	res.EnvID = rs.set.envID
-	res.FunctionID = rs.set.functionID
-	res.AppID = rs.set.appID
+	res.EnvID = set.envID
+	res.FunctionID = set.functionID
+	res.AppID = set.appID
 
 	// usage reports concurrency only, with the limit stored at acquire time,
 	// like extend.lua.  the count does not change on extend.
-	for i := range rs.set.constraints {
-		rc := &rs.set.constraints[i]
+	for i := range set.constraints {
+		rc := &set.constraints[i]
 		if rc.item.Kind == constraintapi.ConstraintKindConcurrency {
 			res.Usage = append(res.Usage, constraintapi.ConstraintUsage{
 				Constraint: rc.item,

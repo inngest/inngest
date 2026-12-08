@@ -10,11 +10,12 @@ import "context"
 
 var (
 	// ConstraintStoreLatencyBoundaries are the buckets of the request
-	// latency of the store, in microseconds.
+	// latency of the store, in microseconds.  Fine steps across 10 µs–10 ms
+	// avoid DDSketch/histogram quantization of P50–P99.9 in Datadog.
 	ConstraintStoreLatencyBoundaries = []float64{
-		25, 50, 100, 250, 500, // < 1ms
-		1000, 2500, 5000, 10_000, 25_000, 50_000, // < 100ms
-		100_000, 250_000, 1_000_000, 5_000_000,
+		10, 25, 50, 75, 100, 150, 200, 300, 400, 500, 750, // < 1ms
+		1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10_000, // 1ms–10ms
+		15_000, 25_000, 50_000, 100_000, 250_000, 1_000_000, 5_000_000,
 	}
 
 	// ConstraintStoreFrameBoundaries are the buckets of the number of

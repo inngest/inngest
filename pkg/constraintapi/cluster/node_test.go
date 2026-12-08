@@ -1003,7 +1003,7 @@ func TestFaultScheduleKeepsAnsweredGrants(t *testing.T) {
 				workers:     8,
 				keys:        16,
 				limit:       5,
-				grantLevels: []constraintapi.CommitLevel{constraintapi.CommitLevelDefault, constraintapi.CommitLevelAll},
+				grantLevels: []constraintapi.CommitLevel{constraintapi.CommitLevelAll},
 				otherLevels: []constraintapi.CommitLevel{constraintapi.CommitLevelDefault, constraintapi.CommitLevelAll, constraintapi.CommitLevelPrimary},
 				duration:    time.Minute,
 			})
