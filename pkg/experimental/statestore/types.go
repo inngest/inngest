@@ -2,39 +2,41 @@ package statestore
 
 import "github.com/oklog/ulid/v2"
 
-// Key128 is an opaque 128-bit digest used for local TTL-keyed dedup/tombstone
-// entries and token-fenced leases.
+// Key128 is a 128-bit digest for a record's local expiring key.
 type Key128 [16]byte
 
-// GlobalKeyRef identifies a cluster-wide TTL key routed to an authoritative
-// key shard by (Namespace, Key).
+// GlobalKeyRef identifies an expiring key across the cluster.  the client uses
+// Namespace and Key together to find the shard that owns the key.
 type GlobalKeyRef struct {
 	Namespace string
 	Key       string
 }
 
-// LocalKeyFallback identifies a local TTL key on a specific record shard when a
-// global key lookup misses or no global key shards are configured.
+// LocalKeyFallback identifies a local key by a record ID and a key digest.
+// the cluster client and single-shard adapter ignore it in LookupKey.
 type LocalKeyFallback struct {
 	RouteID ulid.ULID
 	Key     Key128
 }
 
-// RecordKeys carries the caller-derived local and optional global TTL keys
-// associated with a record on Create or Migrate.
+// RecordKeys lists the local keys and optional cluster-wide key the caller
+// supplies to CreateRecord, including when replacing a record during migration.
 type RecordKeys struct {
 	LocalKeys []Key128
 	GlobalKey *GlobalKeyRef
 }
 
-// Lease is the outcome of a first-writer-wins AcquireLease operation.
+// Lease is the result of AcquireLease.  the cluster client and single-shard
+// adapter return Acquired as true and leave Token and ExpiresAtMS at zero, so
+// callers get no exclusive access.
 type Lease struct {
 	Token       uint64
 	Acquired    bool
 	ExpiresAtMS int64
 }
 
-// TTLKeyStatus classifies the state of a TTL-keyed entry.
+// TTLKeyStatus reports whether an expiring key is missing, was just claimed,
+// was already claimed, or marks a deleted record.
 type TTLKeyStatus uint8
 
 const (
@@ -44,7 +46,8 @@ const (
 	TTLKeyTombstone TTLKeyStatus = 3
 )
 
-// TTLKeyResult is the outcome of looking up or claiming a TTL key.
+// TTLKeyResult reports the outcome of looking up or claiming an expiring key.
+// for an existing key or a tombstone, Value is the associated record ID.
 type TTLKeyResult struct {
 	Status      TTLKeyStatus
 	Value       ulid.ULID
@@ -53,49 +56,47 @@ type TTLKeyResult struct {
 
 // --- SubRecord ---
 
-// SubRecord is a keyed child entry attached to a parent record that splits
-// small, hot metadata from an optional large payload.
+// SubRecord is a child entry with its own key, status, metadata, and optional
+// payload.  the execution adapter uses it to save a deferred function call and
+// its input.
 //
-// Storage layout and performance:
-//   - All sub-records for a parent record share a compact directory blob
-//     (storing Key, Label, Status, inline Meta, Payload length, and an
-//     independent off-heap slab handle for Payload).
-//   - Each non-empty Payload is stored in its own slab chain in hot memory and
-//     isolated in the cold sub-record section on disk. Metadata-only reads
-//     (LoadSubRecordsMeta and masked composite snapshots) read only the
-//     directory and skip multi-MiB payloads entirely.
-//   - Status transitions via SetSubRecordStatus(..., dropPayload=true)
-//     immediately free the Payload slab chain and decrement the parent record's
-//     aggregate payload byte counter while preserving inline Meta.
+// in memory, a parent record has one directory for its sub-records.  each
+// entry stores Key, Label, Status, and Meta, plus the length and handle of any
+// nonempty Payload.  each payload has its own off-heap slab chain, so
+// SectionSubRecordsMeta reads only the directory for a record in memory.
 //
-// Limits, idempotency, and lifecycle:
-//   - Sub-records are scoped to and share the lifecycle of their parent record:
-//     deleting the parent record atomically reclaims all sub-record directories
-//     and payload chains, and migrating or tiering a record moves its
-//     sub-records with it.
-//   - PutSubRecord checks duplicate Key first (idempotent no-op returning nil),
-//     then enforces PutSubRecordReq.MaxCount (ErrLimitExceeded), then enforces
-//     PutSubRecordReq.MaxAggPayload against the parent record's live aggregate
-//     payload bytes (ErrAggregateExceeded).
+// on disk, the record's sub-record section contains both the entry fields
+// and payload bytes, so a metadata-only read still reads that section.
+// SetSubRecordStatus with dropPayload set frees the payload's slab chain and
+// reduces the parent's payload byte count in the same write, preserving Meta.
+//
+// deleting a parent record removes its sub-record directory and payloads.
+// moving a record between shards or from memory to disk moves its sub-records
+// with it.
+//
+// PutSubRecord checks Key first and returns nil without changing an existing
+// entry.  for a new key, it checks MaxCount before MaxAggPayload and returns
+// ErrLimitExceeded or ErrAggregateExceeded when the corresponding limit is
+// exceeded.
 type SubRecord struct {
 	// Key uniquely identifies this sub-record within its parent record.
 	Key string
-	// Label is an opaque caller-defined namespace or classifier stored with the
-	// sub-record directory entry.
+	// Label is a caller-defined name for grouping entries.  the execution
+	// adapter stores the deferred function's slug here.
 	Label string
-	// Status is an opaque caller-defined status byte updated atomically via
-	// SetSubRecordStatus.
+	// Status is a caller-defined byte.  the execution adapter uses it for
+	// deferred call states such as scheduled, aborted, and rejected.
 	Status uint8
-	// Meta is small hot metadata kept inline in the sub-record directory. It is
-	// not counted toward MaxAggPayload and is preserved when Payload is dropped.
+	// Meta contains caller-defined bytes that do not count toward MaxAggPayload.
 	Meta []byte
-	// Payload is an optional large opaque body stored in a separate slab chain
-	// and counted toward the parent record's aggregate payload budget.
+	// Payload contains optional data in the caller's format and counts toward
+	// MaxAggPayload.
 	Payload []byte
 }
 
-// SubRecordMeta is the metadata-only view of a SubRecord returned by
-// LoadSubRecordsMeta and composite snapshots without reading Payload chains.
+// SubRecordMeta is the view returned by LoadSections with SectionSubRecordsMeta.
+// it includes the sub-record's key, label, status, and metadata so callers can
+// inspect entries without receiving their payloads.
 type SubRecordMeta struct {
 	Key     string
 	Label   string
@@ -104,169 +105,160 @@ type SubRecordMeta struct {
 	Meta    []byte
 }
 
-// PutSubRecordReq writes a SubRecord onto an existing parent record under
-// explicit per-request count and aggregate-payload caps.
+// PutSubRecordReq supplies a child entry and limits for a write to an existing
+// parent record.  PutSubRecord keeps the parent record locked from the checks
+// through the write so another insert cannot change the count or byte total.
 //
-// Evaluation order under the parent record's exclusive lock:
-//  1. Duplicate Key check: if a sub-record with Record.Key already exists
-//     (including a previously persisted overflow sentinel), returns nil without
-//     modifying state.
-//  2. Count cap: if MaxCount > 0 and the parent record already holds at least
-//     MaxCount sub-records, returns ErrLimitExceeded.
-//  3. Aggregate payload cap: if len(Record.Payload) > 0, MaxAggPayload > 0, and
-//     (live aggregate payload bytes + len(Record.Payload)) > MaxAggPayload:
-//     - When RejectOnOverflow is true, storage atomically persists a
-//     zero-payload sentinel entry (same Key and Label, Status set to
-//     OverflowStatus, empty Meta and Payload, consuming 1 count slot and 0
-//     payload bytes) to WAL and memory, then returns ErrAggregateExceeded.
-//     - When RejectOnOverflow is false, storage leaves the record unchanged
-//     and returns ErrAggregateExceeded.
+// if adding a payload would exceed MaxAggPayload with RejectOnOverflow set,
+// the store saves the rejected entry before returning ErrAggregateExceeded.
+// the entry counts as one sub-record and uses zero payload bytes.  when the
+// WAL is enabled, it records the request so replay restores the rejected entry.
 type PutSubRecordReq struct {
-	Record           SubRecord
-	MaxCount         int
-	MaxAggPayload    int64
-	OverflowStatus   uint8
+	Record SubRecord
+	// MaxCount limits the number of sub-records on the parent.  if the parent
+	// is at or above a positive limit, PutSubRecord returns ErrLimitExceeded
+	// before checking MaxAggPayload.  zero or less disables the count limit.
+	MaxCount int
+	// MaxAggPayload limits the total payload bytes on the parent.  adding a
+	// nonempty payload that takes the total above a positive limit returns
+	// ErrAggregateExceeded.  zero or less disables the byte limit.
+	MaxAggPayload  int64
+	OverflowStatus uint8
+	// RejectOnOverflow tells PutSubRecord to save the rejected entry's key and
+	// label with OverflowStatus and empty Meta and Payload.  a retry of the
+	// same key returns nil because the entry already exists.  when false,
+	// ErrAggregateExceeded leaves the parent record unchanged.
 	RejectOnOverflow bool
 }
 
 // --- Mailbox ---
 
-// MailboxAppendReq appends an item to a parent record and evaluates whether it
-// satisfies an active single-reader MailboxWait on Mailbox.
+// MailboxAppendReq describes an item to save on a parent record and names the
+// mailbox to check for a wait in the same write.  a mailbox has a name within
+// that record and one reader.  it uses the record's item order, pending set,
+// and WAL, and moves or is deleted with the record.
 //
-// Mailbox overview and relationship to the parent record:
-//   - A Mailbox is a named, single-reader coordination channel scoped to a
-//     parent record. It shares the parent record's ordered item stack, pending
-//     set, WAL stream, cold tiering, and deletion lifecycle.
-//   - Rather than inspecting item payload bytes, storage tracks an opaque
-//     caller-supplied ItemTag string per item (persisted inside the record's
-//     mailbox state blob only when non-empty, adding zero overhead for untagged
-//     items). When scanning the parent record's item stack after a waiter's
-//     SeenItemID, an item matches Mailbox iff its recorded ItemTag == Mailbox.
-//   - SaveMailboxItem enforces closed-mailbox rejection (ErrMailboxClosed),
-//     duplicate/idempotent ItemID checks (ErrDuplicateItem on payload mismatch;
-//     idempotent wait re-evaluation on identical payload), and explicit
-//     MaxItems (ErrLimitExceeded) and MaxStateSize (ErrAggregateExceeded) caps
-//     in a single atomic critical section.
+// a wait matches an item when its ItemTag equals the mailbox name.  this
+// lets the store check for matches without decoding the item payloads.
 type MailboxAppendReq struct {
-	// Mailbox names the target mailbox within the parent record.
+	// Mailbox names the target mailbox.  a closed mailbox returns
+	// ErrMailboxClosed before the store checks the item.
 	Mailbox string
-	// ItemID is the unique item key written to the parent record's item map and
-	// ordered stack.
+	// ItemID is the key added to the parent record's item map and order.
+	// reusing the ID with the same bytes checks the wait again without
+	// saving a second item.  different bytes return ErrDuplicateItem.
 	ItemID string
-	// Value is the opaque item payload stored under ItemID.
+	// Value is the caller's payload stored under ItemID.
 	Value []byte
-	// ItemTag is an opaque mailbox tag associated with ItemID for mailbox stack
-	// matching. Empty means the item is stored normally but does not match any
-	// mailbox scan.
+	// ItemTag names the mailbox that can match this item.  the store saves
+	// only nonempty tags in the record's mailbox state, since untagged
+	// items cannot match a wait.
 	ItemTag string
-	// MaxItems bounds the parent record's total item count before inserting a
-	// new item. Values <= 0 mean unlimited.
+	// MaxItems limits the parent record's item count.  if the record is at or
+	// above a positive limit, an append with a new ID returns ErrLimitExceeded.
+	// zero or less disables the item limit.
 	MaxItems int
-	// MaxStateSize bounds the parent record's aggregate item payload byte size
-	// after inserting a new item. Values <= 0 mean unlimited.
+	// MaxStateSize limits the parent record's StateSize after adding Value.
+	// exceeding a positive limit returns ErrAggregateExceeded.  zero or less
+	// disables the size limit.
 	MaxStateSize int
 }
 
-// MailboxBatch configures batch-cut semantics on a MailboxWait.
-//
-// Unlike single-item waits (which return the first matching ItemID and record a
-// MailboxAnswer), a batch wait computes a cutoff ItemID along the parent
-// record's stack and atomically persists a cutoff item under MailboxWait.WaitID
-// containing {"cut":"<itemID>"} (or {"cut":null} when no matching item exists).
+// MailboxBatch sets how a mailbox wait marks a group of matching items.
+// the store saves the batch result under MailboxWait.WaitID.  the result is a
+// JSON object whose cut field contains the last matching item ID in the batch,
+// or null for an empty batch.
 type MailboxBatch struct {
-	// Drain wakes immediately even when no matching unread items exist, writing
-	// a {"cut":null} item under WaitID.
+	// Drain completes the wait at registration even if the batch is empty.
 	Drain bool
-	// Unread indicates the caller already holds unread items; if no matching
-	// items appear after SeenItemID, storage falls back to scanning from the
-	// start of the stack and wakes immediately.
+	// Unread tells the store the reader already has unread items, so
+	// RecordMailboxWait completes the wait at registration.  if no item
+	// matches after SeenItemID, it scans from the start without a Max limit.
 	Unread bool
-	// Max caps the number of matching items covered by the batch cutoff. Nil
-	// covers all matching items after SeenItemID.
+	// Max limits the number of matches after SeenItemID in the batch.
+	// a nil Max includes all matches, and zero or less selects none.
 	Max *int
 }
 
-// MailboxWait registers at most one active single-reader wait for Mailbox on a
-// parent record.
+// MailboxWait describes one reader's wait on a named mailbox.  RecordMailboxWait
+// saves the wait and checks for matching items in one operation so an item
+// saved before registration can still wake the reader.  if the mailbox is
+// closed, it removes WaitID from the pending set and returns a wake with Closed
+// set to true.
 //
-// Atomic 1-RTT semantics (RecordMailboxWait):
-//   - If Mailbox is already closed, WaitID is removed from the parent record's
-//     pending set and a MailboxWake with Closed=true is returned immediately.
-//   - If RequirePending is true and WaitID is no longer in the parent record's
-//     pending set, the wait is not registered; storage returns any already-saved
-//     batch cut or MailboxAnswer, or a MailboxWake with Ended=true.
-//   - Otherwise, storage records the wait under Mailbox and immediately scans
-//     the parent record's stack after SeenItemID for items tagged with Mailbox.
-//     If satisfied immediately, storage removes WaitID from pending, records
-//     the cutoff item (batch) or MailboxAnswer (single-item), and returns the
-//     MailboxWake in the same round trip.
+// when matching items satisfy the wait at registration, the store removes
+// WaitID from the pending set and saves the result in the same write.  a
+// batch wait saves the cutoff item under WaitID, and a single-item wait saves
+// the first matching item ID as a MailboxAnswer.
 type MailboxWait struct {
-	// Mailbox names the mailbox being waited on (at most one active wait per
-	// mailbox on a parent record).
+	// Mailbox names the mailbox.  the store registers one wait per mailbox.
 	Mailbox string
-	// WaitID identifies this wait operation in the parent record's pending set,
-	// cutoff/timeout item key, and answered-wait table.
+	// WaitID identifies the wait in the pending set and in a saved answer.
+	// it is also the key for a batch result or timeout item.
 	WaitID string
-	// SeenItemID is the last stack item ID already observed by the reader. Only
-	// items appearing strictly after SeenItemID in stack order are considered
-	// unread (empty scans from the beginning of the stack).
+	// SeenItemID is the last item the reader saw.  scans begin after that
+	// ID, or at the start if it is empty or missing from the item order.
 	SeenItemID string
-	// RequirePending guards wait registration against concurrent completion by
-	// requiring WaitID to still be present in the parent record's pending set.
+	// RequirePending requires WaitID in the pending set before registration.
+	// if the ID is missing, RecordMailboxWait returns a wake for a saved batch
+	// result or MailboxAnswer if present.  otherwise it returns a wake with
+	// Ended set to true.
 	RequirePending bool
-	// Batch enables batch-cut mode when non-nil; nil selects single-item mode.
+	// Batch selects a batch wait when set.  a nil Batch selects one item.
 	Batch *MailboxBatch
-	// Meta is opaque caller-owned metadata persisted with the wait and echoed
-	// back verbatim on MailboxWake and LoadMailboxWaits.
+	// Meta contains bytes supplied by the caller.  the store returns them
+	// with MailboxWake and with the wait in SectionMailboxWaits.
 	Meta []byte
 }
 
-// MailboxClose permanently closes Mailbox on a parent record and records a
-// cutoff item under ItemID covering the last matching item on the stack.
-// Subsequent SaveMailboxItem calls for Mailbox fail with ErrMailboxClosed, and
-// any active wait on Mailbox is woken with Closed=true.
+// MailboxClose permanently closes a named mailbox on a parent record.
+// CloseMailbox saves the last matching item ID, or null if no item matches,
+// as the cutoff under ItemID if that key is free.  later appends to the
+// mailbox return ErrMailboxClosed, and a wait registered when the mailbox
+// closes receives a wake with Closed set.
 type MailboxClose struct {
 	Mailbox string
 	ItemID  string
 }
 
-// MailboxAnswer records the matching ItemID that satisfied a single-item wait.
-// It is retained in the parent record's mailbox state until DeleteMailboxWait
-// so retries after a lost response receive the same ItemID rather than Ended.
+// MailboxAnswer records the item ID that RecordMailboxWait found for a
+// single-item wait.  the record keeps the answer until DeleteMailboxWait so a
+// retry after a lost response can return the same item ID.
 type MailboxAnswer struct {
 	Mailbox string
 	WaitID  string
 	ItemID  string
 }
 
-// MailboxWaitSet is the persisted mailbox coordination snapshot for a parent
-// record (active waits, closed mailbox names, and pending single-item answers).
-// Internal item tags are omitted from MailboxWaitSet.
+// MailboxWaitSet contains the registered waits, closed mailbox names, and
+// saved single-item answers from LoadSections with SectionMailboxWaits.
+// item tags stay with the record and are omitted from this result.
 type MailboxWaitSet struct {
 	Waits    []MailboxWait
 	Closed   []string
 	Answered []MailboxAnswer
 }
 
-// MailboxWake describes a MailboxWait satisfied by SaveMailboxItem,
-// RecordMailboxWait, TimeoutMailboxWait, or CloseMailbox.
+// MailboxWake reports why a mailbox wait ended or what item woke the reader.
+// SaveMailboxItem, RecordMailboxWait, TimeoutMailboxWait, and CloseMailbox
+// return it when the caller has a wait result to act on.
 type MailboxWake struct {
-	// Wait is a deep copy of the satisfied MailboxWait (including opaque Meta).
+	// Wait is a copy of the wait, including its batch settings and Meta bytes.
 	Wait MailboxWait
-	// ItemID is the matching item ID that satisfied a single-item wait (empty
-	// for batch cuts, timeouts, closures, and Ended wakes).
+	// ItemID is the item ID passed to SaveMailboxItem or the first match
+	// returned by RecordMailboxWait for a single-item wait.  a batch result
+	// from RecordMailboxWait, a timeout, a close, or an Ended wake leaves
+	// ItemID empty.
 	ItemID string
-	// TimedOut is true when TimeoutMailboxWait satisfied the wait.
+	// TimedOut is true when TimeoutMailboxWait completed the wait.
 	TimedOut bool
-	// Closed is true when CloseMailbox (or registering on an already-closed
-	// mailbox) satisfied the wait.
+	// Closed is true when the mailbox closed or was already closed at
+	// registration.
 	Closed bool
-	// HasPending reports whether the parent record still has other items in its
-	// pending set after WaitID was removed.
+	// HasPending reports whether the record has pending IDs after a wait
+	// completes.  a wake with Ended set leaves HasPending false.
 	HasPending bool
-	// Ended is true when RecordMailboxWait with RequirePending=true observed
-	// that WaitID had already left the pending set via another path without a
-	// recorded cutoff or MailboxAnswer.
+	// Ended is true when RecordMailboxWait requires a pending WaitID and
+	// finds that the ID is gone and there is no saved result for the wait.
 	Ended bool
 }

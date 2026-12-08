@@ -6,6 +6,80 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
+// Store reads and writes records through the statestore cluster client or a
+// single-shard adapter.  a record groups data into sections such as metadata,
+// events, and items so callers can read them together or separately.  callers
+// choose the byte format for payloads such as RecordMeta.Body and event data.
+type Store interface {
+	// CreateRecord returns the record's Meta, Events, Items, and Order on
+	// creation or with ErrAlreadyExists.  a successful call with ReplaceIfExists
+	// returns empty RecordSections.  ErrTombstoned includes the deleted record's
+	// ID in TombstoneID.
+	CreateRecord(ctx context.Context, req CreateRecordReq) (RecordSections, error)
+	DeleteRecord(ctx context.Context, req DeleteRecordReq) error
+	RecordExists(ctx context.Context, id ulid.ULID) (bool, error)
+	// UpdateRecordMeta applies the fields selected by MetaPatch in one write.
+	// a missing or deleted record returns ErrNotFound.
+	UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch MetaPatch) error
+	// IncrementMetaSize adds a positive or negative byte count to
+	// RecordMeta.MetaSize.  the checkpoint handler and metadata API use it to
+	// save the byte count for new metadata spans.  later requests use the saved
+	// total to check the run's metadata limit.
+	IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int64) error
+	// LoadSections reads the sections selected by mask from one snapshot of the
+	// record.  SectionMeta | SectionPending returns metadata and pending item
+	// IDs together.  a zero mask returns only RunLSN for a live record, and a
+	// missing or deleted record returns ErrNotFound for any mask.
+	//
+	// this allows you to query for single or many parts of a run's data in one
+	// rtt call
+	LoadSections(ctx context.Context, id ulid.ULID, mask SectionMask) (RecordSections, error)
+	// LoadItemsByID reads saved payloads such as step results and mailbox
+	// messages for the requested IDs.  it skips IDs without a saved payload,
+	// including IDs with only an input.  a missing or deleted record returns
+	// an empty map.
+	LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []string) (map[string][]byte, error)
+	// AppendItem saves the item and removes its ID from the pending set in one
+	// write.  an existing ID with matching bytes returns ErrIdempotentItem with
+	// the current HasPending value.  different bytes return ErrDuplicateItem.
+	AppendItem(ctx context.Context, req AppendItemReq) (AppendItemResult, error)
+	// SetPending replaces the entire pending set.  an empty list clears it.
+	// a missing or deleted record returns nil.
+	SetPending(ctx context.Context, id ulid.ULID, pending []string) error
+	// PutSubRecord adds a child entry with its own key, status, metadata, and
+	// optional payload to an existing record.  the execution adapter uses a
+	// sub-record for each deferred function call and stores its input in Payload.
+	// if the key already exists on that parent, the call returns nil and leaves
+	// the entry unchanged.
+	PutSubRecord(ctx context.Context, id ulid.ULID, req PutSubRecordReq) error
+	// SetSubRecordStatus removes Payload with the status update when dropPayload
+	// is true.  Meta remains available, and the removed bytes no longer count
+	// toward MaxAggPayload.
+	SetSubRecordStatus(ctx context.Context, id ulid.ULID, key string, status uint8, dropPayload bool) error
+	// SaveMailboxItem returns a nil wake when no wait is ready.
+	SaveMailboxItem(ctx context.Context, id ulid.ULID, req MailboxAppendReq) (*MailboxWake, error)
+	// RecordMailboxWait returns a nil wake when the new wait stays active.
+	RecordMailboxWait(ctx context.Context, id ulid.ULID, wait MailboxWait) (*MailboxWake, error)
+	// TimeoutMailboxWait returns a nil wake if the mailbox has no wait with
+	// waitID.  this protects a newer wait on the same mailbox from a late timeout.
+	TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox, waitID string, data []byte) (*MailboxWake, error)
+	// CloseMailbox returns whether the record has pending item IDs after the
+	// close, even when the wake is nil.
+	CloseMailbox(ctx context.Context, id ulid.ULID, closing MailboxClose) (*MailboxWake, bool, error)
+	DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox, waitID string) error
+	// AcquireLease sets Acquired to true for every caller, so callers can run
+	// concurrently for the same key.  ReleaseLease changes no state.
+	AcquireLease(ctx context.Context, routeID ulid.ULID, key Key128) (Lease, error)
+	ReleaseLease(ctx context.Context, routeID ulid.ULID, key Key128, token uint64) error
+	// LookupKey ignores fallback in both implementations.  the cluster client
+	// requires a key shard for a non-empty key.  the single-shard adapter always
+	// returns TTLKeyNotFound.
+	LookupKey(ctx context.Context, ref GlobalKeyRef, fallback *LocalKeyFallback) (TTLKeyResult, error)
+	// Close shuts down the engine in a single-shard adapter.  the cluster client
+	// leaves its transport and coordinator open for their owner to close.
+	Close() error
+}
+
 // KeyedBlob is an opaque byte value associated with a string item ID and an
 // optional opaque mailbox tag.
 type KeyedBlob struct {
@@ -16,23 +90,34 @@ type KeyedBlob struct {
 	Tag string
 }
 
-// RecordMeta holds a record's storage-managed header fields alongside an opaque
-// caller-encoded metadata body.
-//
-// Hot scalar fields (AuxVersion, UserFlags, StartedAtMS, MetaSize, EventSize,
-// StateSize, StepCount) stay typed in off-heap headers and cold Page 0 so
-// hot-path metadata reads and updates avoid decoding Body.
+// RecordMeta contains the fields returned in a record's Meta section.  the
+// store keeps the counters, version, flags, and start time outside Body so it
+// can update them without decoding the caller's metadata.  a replacement
+// keeps the caller's nonzero EventSize, StateSize, and StepCount.
 type RecordMeta struct {
-	ID           ulid.ULID
-	Body         []byte // opaque caller-encoded metadata
-	MetaSize     int64
-	AuxVersion   int64 // caller-defined mutable version
-	UserFlags    uint8 // caller-defined hot flags bitmask
+	ID ulid.ULID
+	// Body contains metadata bytes in the caller's format.
+	Body []byte
+	// MetaSize is the cumulative metadata byte count supplied by callers.  the
+	// tracing code uses it to check the run's metadata limit.
+	MetaSize int64
+	// AuxVersion is a caller-defined version.  the execution adapter stores
+	// the SDK request version here.
+	AuxVersion int64
+	// UserFlags stores caller-defined bits that MetaPatch can update separately.
+	UserFlags uint8
+	// StartedAtSet marks StartedAtMS as set, including when its value is zero.
 	StartedAtSet bool
-	StartedAtMS  int64 // write-once unix milliseconds
-	// Storage-computed metrics populated on read:
+	// StartedAtMS is the start time in milliseconds since the unix epoch.
+	// UpdateRecordMeta sets it only once.
+	StartedAtMS int64
+	// EventSize is the byte count for the record's events.
 	EventSize int
+	// StateSize tracks event and item bytes.  when AppendItem saves a payload,
+	// it counts the payload bytes in place of the matching input bytes.
 	StateSize int
+	// StepCount counts saved item payloads such as step results and mailbox
+	// messages.
 	StepCount int
 }
 
@@ -51,17 +136,23 @@ type MetaPatch struct {
 	StartedAtMS *int64
 }
 
-// SectionMask selects which sections of a record LoadSections populates in a
-// single tear-free snapshot.
+// SectionMask selects the record sections that LoadSections returns in one
+// snapshot.  combine section flags with |, or use SectionAll to select every
+// section.  a zero mask returns only RunLSN for a live record.
 type SectionMask uint32
 
 const (
 	SectionMeta SectionMask = 1 << iota
 	SectionEvents
+	// SectionItems includes inputs for IDs without a saved item payload.
+	// each input appears in the input field of a JSON object.
 	SectionItems
 	SectionItemInputs
+	// SectionOrder selects the list of item IDs in their stored order.
 	SectionOrder
 	SectionPending
+	// SectionSubRecordsMeta selects child entry details such as status and
+	// metadata while leaving out the payload bytes.
 	SectionSubRecordsMeta
 	SectionMailboxWaits
 	SectionSubRecords
@@ -70,7 +161,10 @@ const (
 	SectionAll SectionMask = SectionMeta | SectionEvents | SectionItems | SectionItemInputs | SectionOrder | SectionPending | SectionSubRecordsMeta | SectionMailboxWaits | SectionSubRecords
 )
 
-// RecordSections holds a tear-free subset of a record's stored sections.
+// RecordSections contains data from one record, grouped into sections such as
+// metadata, events, and item payloads.  LoadSections fills the section fields
+// selected by SectionMask and leaves the other section fields at their zero
+// values.  all requested sections show the record at the same point in time.
 type RecordSections struct {
 	// RunLSN is the shard WAL LSN observed atomically under the record's lock.
 	RunLSN         uint64
@@ -141,31 +235,4 @@ type AppendItemReq struct {
 // AppendItemResult is the outcome of AppendItem.
 type AppendItemResult struct {
 	HasPending bool
-}
-
-// Store is the record-oriented storage interface implemented by the statestore
-// cluster client and single-shard adapters. All payloads (RecordMeta.Body,
-// Events, Items, ItemInputs, SubRecord Meta/Payload, Mailbox items/wait Meta)
-// are opaque byte slices to storage.
-type Store interface {
-	CreateRecord(ctx context.Context, req CreateRecordReq) (RecordSections, error)
-	DeleteRecord(ctx context.Context, req DeleteRecordReq) error
-	RecordExists(ctx context.Context, id ulid.ULID) (bool, error)
-	UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch MetaPatch) error
-	IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int64) error
-	LoadSections(ctx context.Context, id ulid.ULID, mask SectionMask) (RecordSections, error)
-	LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []string) (map[string][]byte, error)
-	AppendItem(ctx context.Context, req AppendItemReq) (AppendItemResult, error)
-	SetPending(ctx context.Context, id ulid.ULID, pending []string) error
-	PutSubRecord(ctx context.Context, id ulid.ULID, req PutSubRecordReq) error
-	SetSubRecordStatus(ctx context.Context, id ulid.ULID, key string, status uint8, dropPayload bool) error
-	SaveMailboxItem(ctx context.Context, id ulid.ULID, req MailboxAppendReq) (*MailboxWake, error)
-	RecordMailboxWait(ctx context.Context, id ulid.ULID, wait MailboxWait) (*MailboxWake, error)
-	TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox, waitID string, data []byte) (*MailboxWake, error)
-	CloseMailbox(ctx context.Context, id ulid.ULID, closing MailboxClose) (*MailboxWake, bool, error)
-	DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox, waitID string) error
-	AcquireLease(ctx context.Context, routeID ulid.ULID, key Key128) (Lease, error)
-	ReleaseLease(ctx context.Context, routeID ulid.ULID, key Key128, token uint64) error
-	LookupKey(ctx context.Context, ref GlobalKeyRef, fallback *LocalKeyFallback) (TTLKeyResult, error)
-	Close() error
 }

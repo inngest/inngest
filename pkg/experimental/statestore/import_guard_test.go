@@ -37,19 +37,10 @@ var nonTestAllowlist = map[string][]string{}
 // pkg/experimental/statestore/adapters/... packages end-to-end.
 var internalTestAllowlist = map[string][]string{}
 
-func isForbiddenImport(imp string) bool {
-	for _, prefix := range forbiddenImportPrefixes {
-		if strings.HasSuffix(prefix, "/") {
-			if strings.HasPrefix(imp, prefix) {
-				return true
-			}
-		} else if imp == prefix || strings.HasPrefix(imp, prefix+"/") {
-			return true
-		}
-	}
-	return false
-}
-
+// TestImportGuard rejects forbidden imports in core statestore source files
+// and internal tests unless an allowlist permits them.  this keeps the core
+// store usable without Inngest domain packages or adapters.  unused allowlist
+// entries fail the test so an old exception cannot let a removed import back in.
 func TestImportGuard(t *testing.T) {
 	fset := token.NewFileSet()
 
@@ -117,6 +108,19 @@ func TestImportGuard(t *testing.T) {
 
 	checkStaleAllowlist(t, "non-test", nonTestAllowlist, nonTestSeen)
 	checkStaleAllowlist(t, "internal-test", internalTestAllowlist, internalTestSeen)
+}
+
+func isForbiddenImport(imp string) bool {
+	for _, prefix := range forbiddenImportPrefixes {
+		if strings.HasSuffix(prefix, "/") {
+			if strings.HasPrefix(imp, prefix) {
+				return true
+			}
+		} else if imp == prefix || strings.HasPrefix(imp, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func toNestedSet(m map[string][]string) map[string]map[string]bool {
