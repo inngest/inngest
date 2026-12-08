@@ -673,6 +673,17 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	cfg = cfg.withDefaults()
 
+	if cfg.DataDir != "" {
+		if _, err := EnsureDataDirFormat(cfg.DataDir); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.WALDir != "" {
+		if _, err := EnsureDataDirFormat(cfg.WALDir); err != nil {
+			return nil, err
+		}
+	}
+
 	var walCoord *wal.NodeWALCoordinator
 	pureInMemory := cfg.InMemory && cfg.WALFS == nil && cfg.WALDir == "" && cfg.DataDir == ""
 	if !pureInMemory {
@@ -1222,7 +1233,8 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 				existing.BootID == n.cfg.BootID &&
 				existing.AZ == n.cfg.AZ &&
 				existing.ShardKinds == n.cfg.ShardKinds &&
-				(!n.cfg.Voter || existing.Voter) {
+				(!n.cfg.Voter || existing.Voter) &&
+				(existing.FormatVersion == CurrentFormatVersion || (existing.FormatVersion == 0 && tbl.MinFormatVersion == 0)) {
 				n.registered.Store(true)
 				return true
 			}
@@ -1231,12 +1243,13 @@ func (n *Node) maybeRegisterNode(ctx context.Context) bool {
 	cmd := Command{
 		Type: CmdRegisterNode,
 		Node: NodeRow{
-			ID:         n.cfg.NodeID,
-			Addr:       n.cfg.Addr,
-			AZ:         n.cfg.AZ,
-			BootID:     n.cfg.BootID,
-			Voter:      n.cfg.Voter,
-			ShardKinds: n.cfg.ShardKinds,
+			ID:            n.cfg.NodeID,
+			Addr:          n.cfg.Addr,
+			AZ:            n.cfg.AZ,
+			BootID:        n.cfg.BootID,
+			Voter:         n.cfg.Voter,
+			ShardKinds:    n.cfg.ShardKinds,
+			FormatVersion: CurrentFormatVersion,
 		},
 	}
 	if _, err := n.proposeForward(ctx, cmd); err != nil {
@@ -2189,6 +2202,11 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 	if n.closed {
 		n.mu.Unlock()
 		return ErrReplicaClosed
+	}
+	if tbl.MinFormatVersion > CurrentFormatVersion {
+		n.mu.Unlock()
+		return fmt.Errorf("%w: cluster requires format version >= %d, node binary supports %d",
+			ErrIncompatibleFormat, tbl.MinFormatVersion, CurrentFormatVersion)
 	}
 	if tbl.Version > 0 && n.reconciledVer > 0 && tbl.Version < n.reconciledVer {
 		n.mu.Unlock()

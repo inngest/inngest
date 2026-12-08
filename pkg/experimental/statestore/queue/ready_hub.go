@@ -16,8 +16,15 @@ import (
 )
 
 const (
-	// DefaultReadySelectorTopN is the default number of earliest-due L4 scopes
-	// considered in ReadyHub's 75% weighted-priority selection pool.
+	// EarliestDuePickInterval is the number of picks in a scheduling cycle.
+	// the first pick takes the bucket with the earliest due work.
+	//
+	// this means that 1 in N picks use the earliest partitions/buckets first,
+	// ensuring oldest buckets always get a fair chance of being scheduled.
+	EarliestDuePickInterval = 4
+
+	// DefaultReadySelectorTopN is the default limit on the number of L4 scopes
+	// considered for a weighted pick.
 	DefaultReadySelectorTopN = 64
 	// DefaultReadySelectorScopeCap is the default per-L4-scope pointer weight
 	// cap in ReadyHub's 2-level weighted-priority selector.
@@ -61,16 +68,19 @@ func (h readyMinHeap) Less(i, j int) bool {
 	}
 	return h[i].routeHash < h[j].routeHash
 }
+
 func (h readyMinHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].heapIdx = i
 	h[j].heapIdx = j
 }
+
 func (h *readyMinHeap) Push(x any) {
 	e := x.(*readyEntry)
 	e.heapIdx = len(*h)
 	*h = append(*h, e)
 }
+
 func (h *readyMinHeap) Pop() any {
 	old := *h
 	n := len(old)
@@ -97,16 +107,19 @@ func (h l4ScopeHeap) Less(i, j int) bool {
 	}
 	return bytes.Compare(h[i].l4[:], h[j].l4[:]) < 0
 }
+
 func (h l4ScopeHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].heapIdx = i
 	h[j].heapIdx = j
 }
+
 func (h *l4ScopeHeap) Push(x any) {
 	g := x.(*l4ReadyGroup)
 	g.heapIdx = len(*h)
 	*h = append(*h, g)
 }
+
 func (h *l4ScopeHeap) Pop() any {
 	old := *h
 	n := len(old)
@@ -132,16 +145,19 @@ func (h deferredEntryHeap) Less(i, j int) bool {
 	}
 	return h[i].ptr.KeyHash < h[j].ptr.KeyHash
 }
+
 func (h deferredEntryHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].deferredIdx = i
 	h[j].deferredIdx = j
 }
+
 func (h *deferredEntryHeap) Push(x any) {
 	e := x.(*readyEntry)
 	e.deferredIdx = len(*h)
 	*h = append(*h, e)
 }
+
 func (h *deferredEntryHeap) Pop() any {
 	old := *h
 	n := len(old)
@@ -170,10 +186,9 @@ type readyWaiter struct {
 	next   *readyWaiter
 }
 
-// ReadyHub maintains push-based pointer readiness, Table-driven provisional
-// awaitingConfirm deferrals, hierarchical scope priority resolution, a 25%
-// earliest-due / 75% scope-capped top-N weighted-priority selector, and a FIFO
-// idle waiter queue.
+// ReadyHub tracks ready pointers and wakes waiting callers in order.  it
+// defers pointers while a provisional lease awaits confirmation.  SelectNext
+// uses scope priorities and EarliestDuePickInterval to choose a pointer.
 //
 // All time measurements and timers use the injected sys.Clock (no direct wall
 // clock calls). ReadyHub.mu has lockrank.QueueReady [36] and is a strict leaf
@@ -844,9 +859,10 @@ func (h *ReadyHub) WaiterCount() int {
 	return h.waitCount
 }
 
-// SelectNext picks the next due ready pointer using the 25% earliest-due /
-// 75% scope-capped top-N weighted-priority shuffle policy and returns its
-// current readiness version for version-gated ClaimWork synchronization.
+// SelectNext picks the next due ready pointer and returns the readiness
+// version for ClaimWork.  the first pick in each EarliestDuePickInterval
+// cycle takes the bucket with the earliest due work.  the other picks use
+// weights among a limited set of scopes and buckets.
 func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (PointerKey, uint16, int64, uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -872,14 +888,11 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (PointerKey, uint16, int
 	seq := h.selectSeq
 	h.selectSeq++
 
-	// 25% of selections: global earliest-due SLA (prevents starvation of
-	// low-priority functions and guarantees oldest-work tail latency).
-	if seq%4 == 0 {
+	if seq%EarliestDuePickInterval == 0 {
 		e := h.scopeHeap[0].ptrs[0]
 		return e.ptr, h.entryPriorityLocked(e), 0, e.ver, true
 	}
 
-	// 75% of selections: 2-level scope-capped top-N weighted-priority shuffle.
 	var winG *l4ReadyGroup
 	if len(h.scopeHeap) == 1 {
 		winG = h.scopeHeap[0]

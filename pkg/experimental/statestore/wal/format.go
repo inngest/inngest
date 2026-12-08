@@ -27,7 +27,7 @@ const (
 	// SegmentTrailerSize is the fixed 24-byte trailer at EOF of every sealed segment.
 	SegmentTrailerSize = 24
 
-	segmentVersion uint16 = 2
+	segmentVersion uint16 = 1
 	batchVersion   uint8  = 1
 	trailerVersion uint16 = 1
 
@@ -35,7 +35,6 @@ const (
 	batchFlagLZ4             uint8  = 1 << 0
 	batchFlagPerShardLSN     uint8  = 1 << 1
 	batchFlagHasCommits      uint8  = 1 << 2
-	batchFlagPrefixHashV2    uint8  = 1 << 3
 	trailerFlagPerShardLSN   uint16 = 1 << 0
 	trailerFlagHasShardReset uint16 = 1 << 1
 	trailerFlagHasCommits    uint16 = 1 << 2
@@ -72,8 +71,10 @@ var (
 
 	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
-	errUnsupportedBatchFormat = errors.New("unsupported batch format")
-	errBatchCRCMismatch       = errors.New("batch crc mismatch")
+	errUnsupportedSegmentFormat = errors.New("unsupported segment format")
+	errUnsupportedTrailerFormat = errors.New("unsupported trailer format")
+	errUnsupportedBatchFormat   = errors.New("unsupported batch format")
+	errBatchCRCMismatch         = errors.New("batch crc mismatch")
 )
 
 // ShardSpan records the byte range, LSN bounds, and latest shard state for a
@@ -444,11 +445,11 @@ func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 	}
 	ver := binary.LittleEndian.Uint16(buf[4:6])
 	if ver != segmentVersion {
-		return segmentHeader{}, fmt.Errorf("unsupported segment version %d", ver)
+		return segmentHeader{}, fmt.Errorf("%w: unsupported segment version %d", errUnsupportedSegmentFormat, ver)
 	}
 	flags := binary.LittleEndian.Uint16(buf[6:8])
 	if flags & ^segmentFlagPerShardLSN != 0 {
-		return segmentHeader{}, fmt.Errorf("unsupported segment flags 0x%x", flags)
+		return segmentHeader{}, fmt.Errorf("%w: unsupported segment flags 0x%x", errUnsupportedSegmentFormat, flags)
 	}
 	stateBytes := buf[SegmentHeaderSize:]
 	if len(stateBytes)%shardStateSize != 0 {
@@ -486,7 +487,7 @@ func decodeSegmentHeader(buf []byte) (segmentHeader, error) {
 //
 //	[0..4)   BatchMagic    "IBAT"
 //	[4..5)   Version       uint8 (1)
-//	[5..6)   Flags         uint8 (bit0 = LZ4, bit1 = PerShardLSN, bit2 = HasCommits, bit3 = PrefixHashV2)
+//	[5..6)   Flags         uint8 (bit0 = LZ4, bit1 = PerShardLSN, bit2 = HasCommits)
 //	[6..8)   Reserved      uint16 LE (0)
 //	[8..12)  CompressedLen uint32 LE
 //	[12..16) RawLen        uint32 LE
@@ -592,10 +593,10 @@ func computeBatchCRC32C(segID uint64, hdrFields []byte, payload []byte) uint32 {
 }
 
 func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
-	return encodeBatchFrameFullWithScratch(segID, recs, nil, useLZ4, false, false, sc)
+	return encodeBatchFrameFullWithScratch(segID, recs, nil, useLZ4, false, sc)
 }
 
-func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []checkpointEntry, useLZ4 bool, perShardMode bool, emitPrefixHashV2Flag bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
+func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []checkpointEntry, useLZ4 bool, perShardMode bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
 	if len(recs) == 0 {
 		return nil, 0, false, errors.New("empty batch")
 	}
@@ -664,9 +665,6 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 
 	var payloadLen int
 	var flags uint8
-	if emitPrefixHashV2Flag {
-		flags |= batchFlagPrefixHashV2
-	}
 	if perShardMode || hasReset {
 		flags |= batchFlagPerShardLSN
 	}
@@ -740,7 +738,7 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 	if h.Version != batchVersion {
 		return batchHeader{}, fmt.Errorf("%w: unsupported batch version %d", errUnsupportedBatchFormat, h.Version)
 	}
-	if h.Flags & ^(batchFlagLZ4|batchFlagPerShardLSN|batchFlagHasCommits|batchFlagPrefixHashV2) != 0 {
+	if h.Flags & ^(batchFlagLZ4|batchFlagPerShardLSN|batchFlagHasCommits) != 0 {
 		return batchHeader{}, fmt.Errorf("%w: unknown batch flags 0x%x", errUnsupportedBatchFormat, h.Flags)
 	}
 	if h.Reserved != 0 {
@@ -1021,28 +1019,34 @@ func encodeFooterAndTrailer(segID, sealNonce uint64, footerOff uint64, minLSN, m
 	return buf, nil
 }
 
-func decodeSegmentTrailer(tr []byte) (segmentTrailer, error) {
+func parseSegmentTrailerRaw(tr []byte) (segmentTrailer, error) {
 	if len(tr) < SegmentTrailerSize {
 		return segmentTrailer{}, errors.New("short segment trailer")
 	}
 	if tr[16] != trailerMagic[0] || tr[17] != trailerMagic[1] || tr[18] != trailerMagic[2] || tr[19] != trailerMagic[3] {
 		return segmentTrailer{}, errors.New("bad trailer magic")
 	}
-	ver := binary.LittleEndian.Uint16(tr[20:22])
-	if ver != trailerVersion {
-		return segmentTrailer{}, fmt.Errorf("unsupported trailer version %d", ver)
-	}
-	flags := binary.LittleEndian.Uint16(tr[22:24])
-	if flags & ^(trailerFlagPerShardLSN|trailerFlagHasShardReset|trailerFlagHasCommits) != 0 {
-		return segmentTrailer{}, fmt.Errorf("unsupported trailer flags 0x%x", flags)
-	}
 	return segmentTrailer{
 		FooterOff:    binary.LittleEndian.Uint64(tr[0:8]),
 		FooterLen:    binary.LittleEndian.Uint32(tr[8:12]),
 		FooterCRC32C: binary.LittleEndian.Uint32(tr[12:16]),
-		Version:      ver,
-		Flags:        flags,
+		Version:      binary.LittleEndian.Uint16(tr[20:22]),
+		Flags:        binary.LittleEndian.Uint16(tr[22:24]),
 	}, nil
+}
+
+func decodeSegmentTrailer(tr []byte) (segmentTrailer, error) {
+	parsed, err := parseSegmentTrailerRaw(tr)
+	if err != nil {
+		return segmentTrailer{}, err
+	}
+	if parsed.Version != trailerVersion {
+		return segmentTrailer{}, fmt.Errorf("%w: unsupported trailer version %d", errUnsupportedTrailerFormat, parsed.Version)
+	}
+	if parsed.Flags & ^(trailerFlagPerShardLSN|trailerFlagHasShardReset|trailerFlagHasCommits) != 0 {
+		return segmentTrailer{}, fmt.Errorf("%w: unsupported trailer flags 0x%x", errUnsupportedTrailerFormat, parsed.Flags)
+	}
+	return parsed, nil
 }
 
 // decodeSegmentFooter decodes the footer of a segment salted with

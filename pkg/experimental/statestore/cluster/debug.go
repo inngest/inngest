@@ -19,6 +19,8 @@ type NodeStatus struct {
 	Addr                       string                        `json:"addr"`
 	AZ                         string                        `json:"az,omitempty"`
 	BootID                     string                        `json:"boot_id,omitempty"`
+	FormatVersion              uint32                        `json:"format_version,omitempty"`
+	MinFormatVersion           uint32                        `json:"min_format_version,omitempty"`
 	Voter                      bool                          `json:"voter"`
 	Closed                     bool                          `json:"closed"`
 	TableVersion               uint64                        `json:"table_version"`
@@ -175,6 +177,7 @@ func (n *Node) Status() NodeStatus {
 		Addr:                    n.cfg.Addr,
 		AZ:                      n.cfg.AZ,
 		BootID:                  n.cfg.BootID,
+		FormatVersion:           CurrentFormatVersion,
 		Voter:                   n.cfg.Voter,
 		Closed:                  closed,
 		ReconciledVersion:       n.reconciledVersion.Load(),
@@ -206,6 +209,7 @@ func (n *Node) Status() NodeStatus {
 	}
 	if tbl != nil {
 		out.TableVersion = tbl.Version
+		out.MinFormatVersion = tbl.MinFormatVersion
 		out.TotalShards = len(tbl.Shards)
 	}
 

@@ -408,7 +408,6 @@ func TestOpenClampsStaleBatchAndFooterCommitsAfterShardReset(t *testing.T) {
 					[]checkpointEntry{{ShardID: 1, LSN: 10}},
 					false,
 					true,
-					false,
 					&scratch,
 				)
 				if err != nil {

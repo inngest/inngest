@@ -25,7 +25,9 @@ Targets:
 - Loop state up to 512 KiB today (`consts.MaxLoopStateSize`), and up to 8 MB in the future.
 - Storage nodes can be added for one workload at a time, for example loops only or runs only.
 - No domain imports in `pkg/statestore`. `import_guard_test.go` stays empty.
-- No change to the PacificA protocol, the WAL format, or the Raft table rules.
+- No change to the PacificA protocol or the Raft table rules. The initial v1 launch build is the
+  oldest supported rollback floor (`FormatVersion = 1`, WAL `segmentVersion = 1`, `wal.ckpt` v1–v3,
+  batch commit watermarks).
 
 ## Decisions taken
 
@@ -1086,11 +1088,14 @@ Open, in code. The most severe is first:
       `kvpebble.Engine.FlushContext` returns before the clear when nothing was applied. A
       follower with the error refuses each batch, so nothing is applied. One passing
       compaction error costs a failover and a full install.
-- [ ] **A rollback to `73469b7d8` loses acknowledged records** (test). `batchFlagHasCommits`
+- [x] **A rollback to `73469b7d8` loses acknowledged records** (test). `batchFlagHasCommits`
       came with `batchVersion` still 1. The old code takes a new batch at the tail as torn and
       drops it, and refuses a sealed segment with commits and a `wal.ckpt` of version 3. The
       TCP cancel frame has no version either. The goal line "no change to the WAL format" is
-      not true.
+      not true. *(Resolved: never deployed prior to v1 launch; removed pre-launch WAL shims,
+      reset WAL `segmentVersion = 1`, fixed fail-closed segment-header and pre-recovery
+      `wal.ckpt` validation, and added `<data-dir>/format.json` + `Table.MinFormatVersion`
+      with `FormatVersion = 1` as the oldest supported rollback floor.)*
 - [x] **The catchup replay batch has no byte bound** (test, on `KVShard`). `runCatchup`
       sends 256 records as one batch, and the follower refuses a batch above its 128 MiB
       overlay. 256 records of 600 KiB: none applied, and the catchup has no retry (read).
@@ -1313,7 +1318,7 @@ borrowed request decoders for 238,972 executions in 15 seconds.
 | 1069 | Verified | Page accounting includes ID and wire overhead and reports truncation. The 4 × 8 MiB mounted-node probe and 1-byte item table bound test passed. |
 | 1075 | Verified | TestKVNodeHardeningBulkLaneIsolation300StalledReads and the shedding retry test passed three times. |
 | 1080 | Verified | TestBackgroundErrorClearsAfterRecoveredCompactionAndIdleFlush passed on Pebble. |
-| 1084 | Open | The newer v2 rollback tests passed. Commit batches and checkpoint v3 are still possible on HEAD and are unsupported by 73469b7d8. The exact rollback target was checked against its committed decoder. |
+| 1084 | Verified | Pre-launch `73469b7d8` / `1890a9753` binaries were never deployed. Removed dead pre-launch WAL shims, reset WAL `segmentVersion = 1`, fixed fail-closed future segment-header and pre-recovery `wal.ckpt` validation (`TestFutureSegmentHeaderFailsClosedWithoutOrphanDeletion`, `TestFutureCheckpointFailsClosedWithoutMutatingSegments`), and added `<data-dir>/format.json` + `Table.MinFormatVersion` (`FormatVersion = 1` launch floor). |
 | 1089 | Verified | Full-snapshot and delta replay are byte-bounded and drain the overlay before retry. TestKVCatchupFullSnapshotLargeLiveStreamExceedsOverlay and TestKVCatchupDeltaReplayExceedsOverlay passed. |
 | 1092 | Verified | The reset race that could leave the inconsistent watermark is covered by the concurrent WAL reset/flush regression. Reclaim tests for persisting piggybacked watermarks and concurrent reset passed. |
 | 1095 | Verified | TestKVShardTransientOpenErrorPreservesSurvivingPebbleData passed three times. A temporary open failure preserves the engine. The next successful open after WAL loss quarantines it. |

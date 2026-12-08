@@ -313,6 +313,11 @@ func uniqueShardIDs(ids []uint32) []uint32 {
 	return out
 }
 
+// processClaimedBatch checks constraint capacity after ClaimWork leases the
+// items.  if a constraint blocks an item, it calls UnclaimAndPark to return
+// that item and the rest of the batch and set the bucket's retry time.
+// without a capacity manager, it skips the capacity check and still confirms
+// provisional leases before dispatch.
 func (s *Shard) processClaimedBatch(
 	ctx context.Context,
 	rt queue.QueueScannerRuntime,

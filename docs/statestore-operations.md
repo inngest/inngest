@@ -509,6 +509,15 @@ Restart **one node at a time** (never two simultaneously on `RF=3`):
 3. Wait until `/ready == 200` AND cluster-wide `inngest_statestore_shards_under_replicated == 0` before advancing to the next node.
    - *Soak timing benchmark:* Full 6-node rolling restart under `140–250k ops/s` completes in **`96–212s`** (`loops`/`state`, up to `~460s` on heavy 3-AZ cold workloads) with `0` consistency violations.
 
+#### Rollback Floor & Format Compatibility
+
+- **Oldest supported rollback build:** The initial production launch build (`FormatVersion = 1`, WAL `segmentVersion = 1`, TCP `protocolVersion = 1`) is the minimum supported rollback floor. Never roll back a node to pre-launch development builds.
+- **Enforcement:**
+  - Each node persists `<data-dir>/format.json` (`{"format_version":1,"min_reader_version":1}`) atomically before opening the WAL or Pebble and fails closed (`ErrIncompatibleFormat`) if `min_reader_version` exceeds the binary's `CurrentFormatVersion`.
+  - WAL `Open` validates `wal.ckpt` before segment recovery and fails closed on CRC-valid unsupported segment versions/flags, batch versions/flags, or checkpoint versions without truncating or deleting segments.
+  - `Table.MinFormatVersion` (initialized via `CmdInit` and exposed with each node's `format_version` on `GET /debug/status`) rejects `CmdRegisterNode` from nodes below the cluster floor.
+- **Future format changes (v2+):** Use a two-phase rollout — ship readers that understand the new format first while keeping `min_reader_version` at the previous version, then raise `min_reader_version` / `Table.MinFormatVersion` (via `CmdSetMinFormatVersion`) only after all nodes are upgraded and rollback to the old version is no longer needed.
+
 ### 6.5 Admin Tooling Surface (CLI vs. Wire RPC / Go API)
 
 | Capability | CLI (`inngest statestore ...`) | HTTP Endpoint | Wire RPC / Go API |

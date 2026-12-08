@@ -125,6 +125,8 @@ type NodeRow struct {
 	// node sends it in each CmdRegisterNode, and the zero value accepts
 	// every kind.
 	ShardKinds ShardKindSet `json:"shard_kinds,omitempty"`
+	// FormatVersion advertises the node binary's storage format version.
+	FormatVersion uint32 `json:"format_version,omitempty"`
 }
 
 // ShardRow records the authoritative ownership and replication membership of
@@ -205,6 +207,9 @@ type Table struct {
 	// TargetVoters is the Raft voter count that each Raft leader restores.
 	// CmdInit sets it, so every leader uses the same count.
 	TargetVoters int `json:"target_voters,omitempty"`
+	// MinFormatVersion is the oldest node storage format version permitted to
+	// register in this cluster. Zero disables the floor check.
+	MinFormatVersion uint32 `json:"min_format_version,omitempty"`
 }
 
 // LeaseTTL returns the cluster-authoritative monotonic lease duration, falling
@@ -237,22 +242,23 @@ func NewTable() *Table {
 type CommandType string
 
 const (
-	CmdInit               CommandType = "init"
-	CmdRegisterNode       CommandType = "register_node"
-	CmdAddEpoch           CommandType = "add_epoch"
-	CmdAddShards          CommandType = "add_shards"
-	CmdElectPrimary       CommandType = "elect_primary"
-	CmdConfirmTermBarrier CommandType = "confirm_term_barrier"
-	CmdTransferPrimary    CommandType = "transfer_primary"
-	CmdShrinkInSync       CommandType = "shrink_in_sync"
-	CmdBeginExpand        CommandType = "begin_expand"
-	CmdAbortExpand        CommandType = "abort_expand"
-	CmdExpandInSync       CommandType = "expand_in_sync"
-	CmdAddReplica         CommandType = "add_replica"
-	CmdRemoveReplica      CommandType = "remove_replica"
-	CmdSetNodeDegraded    CommandType = "set_node_degraded"
-	CmdRemoveNode         CommandType = "remove_node"
-	CmdMarkNodesSeen      CommandType = "mark_nodes_seen"
+	CmdInit                CommandType = "init"
+	CmdRegisterNode        CommandType = "register_node"
+	CmdAddEpoch            CommandType = "add_epoch"
+	CmdAddShards           CommandType = "add_shards"
+	CmdElectPrimary        CommandType = "elect_primary"
+	CmdConfirmTermBarrier  CommandType = "confirm_term_barrier"
+	CmdTransferPrimary     CommandType = "transfer_primary"
+	CmdShrinkInSync        CommandType = "shrink_in_sync"
+	CmdBeginExpand         CommandType = "begin_expand"
+	CmdAbortExpand         CommandType = "abort_expand"
+	CmdExpandInSync        CommandType = "expand_in_sync"
+	CmdAddReplica          CommandType = "add_replica"
+	CmdRemoveReplica       CommandType = "remove_replica"
+	CmdSetNodeDegraded     CommandType = "set_node_degraded"
+	CmdRemoveNode          CommandType = "remove_node"
+	CmdMarkNodesSeen       CommandType = "mark_nodes_seen"
+	CmdSetMinFormatVersion CommandType = "set_min_format_version"
 )
 
 // Command is a tagged, JSON-serializable state-machine command applied to Table.
@@ -272,6 +278,8 @@ type Command struct {
 	// TargetVoters is the Raft voter count that the Raft leader restores.
 	// the Raft coordinator sets it from its own config.
 	TargetVoters int `json:"target_voters,omitempty"`
+	// MinFormatVersion sets Table.MinFormatVersion on CmdInit.
+	MinFormatVersion uint32 `json:"min_format_version,omitempty"`
 
 	// CmdRegisterNode fields.
 	Node NodeRow `json:"node,omitempty"`
@@ -388,24 +396,25 @@ func (t *Table) Clone() *Table {
 		return NewTable()
 	}
 	c := &Table{
-		Version:        t.Version,
-		RF:             t.RF,
-		LeaseTTLMS:     t.LeaseTTLMS,
-		MaxDriftMS:     t.MaxDriftMS,
-		NextNonce:      t.NextNonce,
-		NextShardID:    t.NextShardID,
-		MaxLeaderNowMS: t.MaxLeaderNowMS,
-		TargetVoters:   t.TargetVoters,
-		Nodes:          make(map[string]NodeRow, len(t.Nodes)),
-		Shards:         make(map[uint32]ShardRow, len(t.Shards)),
-		RunShardIDs:    slices.Clone(t.RunShardIDs),
-		IdemShardIDs:   slices.Clone(t.IdemShardIDs),
-		IdemSlots:      t.IdemSlots.Clone(),
-		KVShardIDs:     slices.Clone(t.KVShardIDs),
-		KVSlots:        t.KVSlots.Clone(),
-		QueueShardIDs:  slices.Clone(t.QueueShardIDs),
-		QueueSlots:     t.QueueSlots.Clone(),
-		Epochs:         make([]PlacementEpoch, len(t.Epochs)),
+		Version:          t.Version,
+		RF:               t.RF,
+		LeaseTTLMS:       t.LeaseTTLMS,
+		MaxDriftMS:       t.MaxDriftMS,
+		NextNonce:        t.NextNonce,
+		NextShardID:      t.NextShardID,
+		MaxLeaderNowMS:   t.MaxLeaderNowMS,
+		TargetVoters:     t.TargetVoters,
+		MinFormatVersion: t.MinFormatVersion,
+		Nodes:            make(map[string]NodeRow, len(t.Nodes)),
+		Shards:           make(map[uint32]ShardRow, len(t.Shards)),
+		RunShardIDs:      slices.Clone(t.RunShardIDs),
+		IdemShardIDs:     slices.Clone(t.IdemShardIDs),
+		IdemSlots:        t.IdemSlots.Clone(),
+		KVShardIDs:       slices.Clone(t.KVShardIDs),
+		KVSlots:          t.KVSlots.Clone(),
+		QueueShardIDs:    slices.Clone(t.QueueShardIDs),
+		QueueSlots:       t.QueueSlots.Clone(),
+		Epochs:           make([]PlacementEpoch, len(t.Epochs)),
 	}
 	for id, n := range t.Nodes {
 		n.RetiredBootIDs = slices.Clone(n.RetiredBootIDs)
@@ -746,6 +755,8 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		err = next.applySetNodeDegraded(cmd)
 	case CmdRemoveNode:
 		err = next.applyRemoveNode(cmd)
+	case CmdSetMinFormatVersion:
+		err = next.applySetMinFormatVersion(cmd)
 	default:
 		return nil, fmt.Errorf("%w: unknown command type %q", ErrInvalidCommand, cmd.Type)
 	}
@@ -833,6 +844,14 @@ func (t *Table) applyInit(cmd Command) error {
 	}
 
 	eligible := t.eligibleNodes()
+	if cmd.MinFormatVersion > 0 {
+		for _, n := range eligible {
+			if n.FormatVersion < cmd.MinFormatVersion {
+				return fmt.Errorf("%w: node %q format version %d is below cluster minimum %d",
+					ErrIncompatibleFormat, n.ID, n.FormatVersion, cmd.MinFormatVersion)
+			}
+		}
+	}
 	if len(eligible) < rf {
 		return fmt.Errorf("%w: need at least %d eligible nodes for RF=%d, have %d", ErrInvalidCommand, rf, rf, len(eligible))
 	}
@@ -855,6 +874,7 @@ func (t *Table) applyInit(cmd Command) error {
 
 	t.RF = rf
 	t.TargetVoters = cmd.TargetVoters
+	t.MinFormatVersion = cmd.MinFormatVersion
 	if cmd.LeaseTTLMS > 0 {
 		t.LeaseTTLMS = cmd.LeaseTTLMS
 	} else {
@@ -1096,6 +1116,10 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 	if !cmd.Node.ShardKinds.Valid() {
 		return fmt.Errorf("%w: node %q has unknown shard kinds in set %#x", ErrInvalidCommand, cmd.Node.ID, uint32(cmd.Node.ShardKinds))
 	}
+	if t.MinFormatVersion > 0 && cmd.Node.FormatVersion < t.MinFormatVersion {
+		return fmt.Errorf("%w: node %q format version %d is below cluster minimum %d",
+			ErrIncompatibleFormat, cmd.Node.ID, cmd.Node.FormatVersion, t.MinFormatVersion)
+	}
 	old, exists := t.Nodes[cmd.Node.ID]
 	if exists && old.Removed && !cmd.Force {
 		return fmt.Errorf("%w: removed node %q cannot re-register without Force", ErrInvalidCommand, cmd.Node.ID)
@@ -1148,6 +1172,10 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 			}
 		}
 	}
+	formatVersion := cmd.Node.FormatVersion
+	if formatVersion == 0 && exists {
+		formatVersion = old.FormatVersion
+	}
 	t.Nodes[cmd.Node.ID] = NodeRow{
 		ID:             cmd.Node.ID,
 		Addr:           addr,
@@ -1163,7 +1191,8 @@ func (t *Table) applyRegisterNode(cmd Command) error {
 		// the set comes from the flags of the process that registers, so a
 		// restart without the flag makes the node accept every kind again.
 		// the replicas that are on the node at that time stay there.
-		ShardKinds: cmd.Node.ShardKinds,
+		ShardKinds:    cmd.Node.ShardKinds,
+		FormatVersion: formatVersion,
 	}
 
 	if rebooted {
@@ -2013,6 +2042,33 @@ func (t *Table) applyRemoveNode(cmd Command) error {
 	}
 	node.Removed = true
 	t.Nodes[cmd.NodeID] = node
+	return nil
+}
+
+func (t *Table) applySetMinFormatVersion(cmd Command) error {
+	if cmd.MinFormatVersion == 0 {
+		return fmt.Errorf("%w: MinFormatVersion must be > 0", ErrInvalidCommand)
+	}
+	if cmd.MinFormatVersion < t.MinFormatVersion {
+		return fmt.Errorf("%w: cannot lower MinFormatVersion from %d to %d",
+			ErrInvalidCommand, t.MinFormatVersion, cmd.MinFormatVersion)
+	}
+	ids := make([]string, 0, len(t.Nodes))
+	for id, n := range t.Nodes {
+		if n.Removed {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		n := t.Nodes[id]
+		if n.FormatVersion < cmd.MinFormatVersion {
+			return fmt.Errorf("%w: active node %q format version %d is below requested minimum %d",
+				ErrIncompatibleFormat, n.ID, n.FormatVersion, cmd.MinFormatVersion)
+		}
+	}
+	t.MinFormatVersion = cmd.MinFormatVersion
 	return nil
 }
 

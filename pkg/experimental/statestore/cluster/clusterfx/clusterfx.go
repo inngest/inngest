@@ -21,8 +21,6 @@ import (
 
 	"github.com/hashicorp/raft"
 	"github.com/inngest/inngest/pkg/clusternet"
-	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/service/servicefx"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
@@ -30,6 +28,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/service/servicefx"
 	"go.uber.org/fx"
 )
 
@@ -912,6 +912,17 @@ func (s *Store) startLocked(ctx context.Context) error {
 	}
 
 	cfg := s.cfg
+	if cfg.DataDir != "" {
+		if _, err := cluster.EnsureDataDirFormat(cfg.DataDir); err != nil {
+			return fmt.Errorf("clusterfx: validate data dir format: %w", err)
+		}
+	}
+	if cfg.WALDir != "" {
+		if _, err := cluster.EnsureDataDirFormat(cfg.WALDir); err != nil {
+			return fmt.Errorf("clusterfx: validate wal dir format: %w", err)
+		}
+	}
+
 	tcpCfg := cfg.transportConfig(s.logr.With("component", "transport"))
 	s.trCfg = tcpCfg
 	tr := tcp.New(tcpCfg)
@@ -1192,12 +1203,13 @@ func (s *Store) bootstrapLoop(ctx context.Context) {
 			}
 			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodesForCounts(tbl, rf, s.cfg.ShardCount, s.cfg.IdemShardCount, s.cfg.KVShardCount, s.cfg.QueueShardCount) {
 				cmd := cluster.Command{
-					Type:           cluster.CmdInit,
-					RF:             rf,
-					NumRunShards:   s.cfg.ShardCount,
-					NumIdemShards:  s.cfg.IdemShardCount,
-					NumKVShards:    s.cfg.KVShardCount,
-					NumQueueShards: s.cfg.QueueShardCount,
+					Type:             cluster.CmdInit,
+					RF:               rf,
+					NumRunShards:     s.cfg.ShardCount,
+					NumIdemShards:    s.cfg.IdemShardCount,
+					NumKVShards:      s.cfg.KVShardCount,
+					NumQueueShards:   s.cfg.QueueShardCount,
+					MinFormatVersion: cluster.MinSupportedFormatVersion,
 				}
 				if s.cfg.LeaseTTL > 0 {
 					cmd.LeaseTTLMS = s.cfg.LeaseTTL.Milliseconds()

@@ -60,15 +60,14 @@ const lockName = "wal.lock"
 type Option func(*walConfig)
 
 type walConfig struct {
-	clock                sys.Clock
-	segmentBytes         int64
-	maxBatchBytes        int
-	lz4Enabled           bool
-	lz4MaxBatchBytes     int
-	walDelay             time.Duration
-	perShardLSN          bool
-	emitPrefixHashV2Flag bool
-	disableSync          bool
+	clock            sys.Clock
+	segmentBytes     int64
+	maxBatchBytes    int
+	lz4Enabled       bool
+	lz4MaxBatchBytes int
+	walDelay         time.Duration
+	perShardLSN      bool
+	disableSync      bool
 }
 
 func defaultConfig() walConfig {
@@ -168,18 +167,6 @@ func WithStripes(int) Option {
 func WithPerShardLSN(enabled bool) Option {
 	return func(cfg *walConfig) {
 		cfg.perShardLSN = enabled
-	}
-}
-
-// WithEmitPrefixHashV2Flag controls whether newly encoded batch frames set
-// batchFlagPrefixHashV2 (bit 3) in the batch header flags. Defaults to false
-// for safe two-phase rollouts: newly written batches always compute v2 prefix
-// hashes while leaving bit 3 clear so older binaries that only accept flags
-// 0x07 can cleanly reopen the active segment on rollback without truncating its
-// tip. Enable once all deployed binaries understand bit 3.
-func WithEmitPrefixHashV2Flag(enabled bool) Option {
-	return func(cfg *walConfig) {
-		cfg.emitPrefixHashV2Flag = enabled
 	}
 }
 
@@ -413,17 +400,16 @@ type WAL struct {
 	activeReplays  int
 	closing        bool
 
-	fs                   sys.FileStore
-	lock                 io.Closer // lockName on fs, nil when fs is not a sys.Locker
-	clock                sys.Clock
-	segmentBytes         int64
-	maxBatchBytes        int
-	lz4Enabled           bool
-	lz4MaxBatchBytes     int
-	perShardLSN          bool
-	emitPrefixHashV2Flag bool
-	disableSync          bool
-	walDelayNS           atomic.Int64
+	fs               sys.FileStore
+	lock             io.Closer // lockName on fs, nil when fs is not a sys.Locker
+	clock            sys.Clock
+	segmentBytes     int64
+	maxBatchBytes    int
+	lz4Enabled       bool
+	lz4MaxBatchBytes int
+	perShardLSN      bool
+	disableSync      bool
+	walDelayNS       atomic.Int64
 
 	segments  []*segmentMeta
 	active    *segmentMeta
@@ -573,33 +559,46 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 	})
 
 	w := &WAL{
-		fs:                   fs,
-		lock:                 lock,
-		clock:                cfg.clock,
-		segmentBytes:         cfg.segmentBytes,
-		maxBatchBytes:        cfg.maxBatchBytes,
-		lz4Enabled:           cfg.lz4Enabled,
-		lz4MaxBatchBytes:     cfg.lz4MaxBatchBytes,
-		perShardLSN:          cfg.perShardLSN,
-		emitPrefixHashV2Flag: cfg.emitPrefixHashV2Flag,
-		disableSync:          cfg.disableSync,
-		nextSegID:            1,
-		durableShards:        make(map[uint32]ShardState),
-		stagedShards:         make(map[uint32]ShardState),
-		shardResetPos:        make(map[uint32]shardResetLoc),
-		shardResetAnchors:    make(map[uint32]Record),
-		shardResetGen:        make(map[uint32]uint64),
-		shardTruncates:       make(map[uint32][]shardTruncateRule),
-		shardRetainedBytes:   make(map[uint32]int64),
-		forgotten:            make(map[uint32]uint64),
-		ckpts:                make(map[uint32]uint64),
-		committed:            make(map[uint32]uint64),
-		persistedCommitted:   make(map[uint32]uint64),
-		ckptCommitted:        make(map[uint32]uint64),
-		dirtyCommitted:       make(map[uint32]struct{}),
+		fs:                 fs,
+		lock:               lock,
+		clock:              cfg.clock,
+		segmentBytes:       cfg.segmentBytes,
+		maxBatchBytes:      cfg.maxBatchBytes,
+		lz4Enabled:         cfg.lz4Enabled,
+		lz4MaxBatchBytes:   cfg.lz4MaxBatchBytes,
+		perShardLSN:        cfg.perShardLSN,
+		disableSync:        cfg.disableSync,
+		nextSegID:          1,
+		durableShards:      make(map[uint32]ShardState),
+		stagedShards:       make(map[uint32]ShardState),
+		shardResetPos:      make(map[uint32]shardResetLoc),
+		shardResetAnchors:  make(map[uint32]Record),
+		shardResetGen:      make(map[uint32]uint64),
+		shardTruncates:     make(map[uint32][]shardTruncateRule),
+		shardRetainedBytes: make(map[uint32]int64),
+		forgotten:          make(map[uint32]uint64),
+		ckpts:              make(map[uint32]uint64),
+		committed:          make(map[uint32]uint64),
+		persistedCommitted: make(map[uint32]uint64),
+		ckptCommitted:      make(map[uint32]uint64),
+		dirtyCommitted:     make(map[uint32]struct{}),
 	}
 	w.leaderCond = sync.NewCond(&w.mu)
 	w.walDelayNS.Store(int64(cfg.walDelay))
+
+	// Validate wal.ckpt before recovering segments so a newer/corrupt
+	// checkpoint file fails closed without truncating or removing any segment.
+	var (
+		ckptEntries   []checkpointEntry
+		ckptCommits   []checkpointEntry
+		ckptForgotten []checkpointEntry
+	)
+	if hasCheckpoint {
+		ckptEntries, ckptCommits, ckptForgotten, err = w.readCheckpointFile()
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	hasOriginSegment := len(segFiles) > 0 && segFiles[0].id == 1
 	for i, sf := range segFiles {
@@ -610,7 +609,7 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 		}
 	}
 	if hasCheckpoint {
-		if err := w.loadCheckpoint(); err != nil {
+		if err := w.applyCheckpoint(ckptEntries, ckptCommits, ckptForgotten); err != nil {
 			_ = w.closeActiveHandle()
 			return nil, err
 		}
@@ -657,7 +656,14 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 		return fmt.Errorf("statestore/wal: stat %s: %w", sf.name, err)
 	}
 
-	hdr, headerValid := readSegmentHeader(f, sf.id, size)
+	hdr, headerValid, hdrErr := readSegmentHeader(f, sf.id, size)
+	if hdrErr != nil {
+		// A CRC-valid segment header with an unsupported version or unknown
+		// flags was written by a newer format; fail closed and never treat it
+		// as an orphan segment to delete.
+		_ = f.Close()
+		return fmt.Errorf("%w: %s: %v", ErrCorruptSegment, sf.name, hdrErr)
+	}
 	if !headerValid {
 		// A trailing segment after a prior segment with no valid batch is an
 		// orphan left by a crash mid-rotation. A post-Reclaim sole remaining
@@ -701,7 +707,14 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 	}
 
 	// Fast path: check for a valid trailing SegmentTrailer + SegmentFooter.
-	footer, footerOff, sealedOK := readSealedFooter(f, sf.id, hdr.SealNonce, dataOff, size, isPerShard)
+	footer, footerOff, sealedOK, footerErr := readSealedFooter(f, sf.id, hdr.SealNonce, dataOff, size, isPerShard)
+	if footerErr != nil {
+		// A (SegmentID, SealNonce)-salted CRC32C-verified trailer with an
+		// unsupported version or unknown flags was written by a newer format;
+		// fail closed rather than truncating or discarding the footer.
+		_ = f.Close()
+		return fmt.Errorf("%w: %s: %v", ErrCorruptSegment, sf.name, footerErr)
+	}
 	if sealedOK {
 		if footer.HasShardReset {
 			// Segment contains at least one RecShardReset; scan its batch frames
@@ -854,7 +867,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 
 		// Verify per-shard PrefixHash continuity for all records in this batch
 		// before committing the batch to recovered state.
-		if !w.verifyBatchPrefixHashes(recs, bhdr.Flags, hasOriginSegment) {
+		if !w.verifyBatchPrefixHashes(recs, hasOriginSegment) {
 			_ = f.Close()
 			return fmt.Errorf("%w: %s@%d prefix hash mismatch", ErrCorruptBatch, sf.name, off)
 		}
@@ -1179,7 +1192,7 @@ func (w *WAL) recoverSealedSegmentWithReset(f sys.File, sf segFileInfo, dataOff,
 		if !w.verifyBatchPerShardLSNs(recs) {
 			return nil, nil, nil, fmt.Errorf("%w: %s@%d non-monotonic per-shard LSN", ErrCorruptBatch, sf.name, off)
 		}
-		if !w.verifyBatchPrefixHashes(recs, bhdr.Flags, hasOriginSegment) {
+		if !w.verifyBatchPrefixHashes(recs, hasOriginSegment) {
 			return nil, nil, nil, fmt.Errorf("%w: %s@%d prefix hash mismatch", ErrCorruptBatch, sf.name, off)
 		}
 		batchHasTruncate := false
@@ -1285,30 +1298,36 @@ func (w *WAL) recoverSealedSegmentWithReset(f sys.File, sf segFileInfo, dataOff,
 
 // readSegmentHeader reads the segment header and the shard states after it.
 // It returns false when they are torn, corrupt or belong to another segment.
-func readSegmentHeader(f sys.File, segID uint64, size int64) (segmentHeader, bool) {
+func readSegmentHeader(f sys.File, segID uint64, size int64) (segmentHeader, bool, error) {
 	var fixed [SegmentHeaderSize]byte
 	if size < SegmentHeaderSize {
-		return segmentHeader{}, false
+		return segmentHeader{}, false, nil
 	}
 	if _, err := readFullAt(f, fixed[:], 0); err != nil {
-		return segmentHeader{}, false
+		return segmentHeader{}, false, nil
 	}
 	buf := fixed[:]
 	if stateLen := headerStateLen(fixed[:]); stateLen > 0 {
 		if stateLen > size-SegmentHeaderSize {
-			return segmentHeader{}, false
+			return segmentHeader{}, false, nil
 		}
 		buf = make([]byte, SegmentHeaderSize+stateLen)
 		copy(buf, fixed[:])
 		if _, err := readFullAt(f, buf[SegmentHeaderSize:], SegmentHeaderSize); err != nil {
-			return segmentHeader{}, false
+			return segmentHeader{}, false, nil
 		}
 	}
 	hdr, err := decodeSegmentHeader(buf)
-	if err != nil || hdr.SegmentID != segID {
-		return segmentHeader{}, false
+	if err != nil {
+		if errors.Is(err, errUnsupportedSegmentFormat) {
+			return segmentHeader{}, false, err
+		}
+		return segmentHeader{}, false, nil
 	}
-	return hdr, true
+	if hdr.SegmentID != segID {
+		return segmentHeader{}, false, nil
+	}
+	return hdr, true, nil
 }
 
 // readSealedFooter reads the footer of a sealed segment and returns it with
@@ -1323,68 +1342,84 @@ func readSegmentHeader(f sys.File, segID uint64, size int64) (segmentHeader, boo
 // a reused LSN, and obsolete sealed segments below the checkpoint can be
 // reclaimed cleanly even if bit-rot occurs, while Replay and ReplayShard still
 // verify every batch CRC32C and fail closed with ErrCorruptBatch.
-func readSealedFooter(f sys.File, segID, sealNonce uint64, dataOff, size int64, isPerShard bool) (segmentFooter, int64, bool) {
+func readSealedFooter(f sys.File, segID, sealNonce uint64, dataOff, size int64, isPerShard bool) (segmentFooter, int64, bool, error) {
 	if size < dataOff+BatchHeaderSize+footerHeaderSize+SegmentTrailerSize {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	var trBuf [SegmentTrailerSize]byte
 	if _, err := readFullAt(f, trBuf[:], size-SegmentTrailerSize); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	tr, err := decodeSegmentTrailer(trBuf[:])
-	if err != nil ||
-		tr.FooterLen < footerHeaderSize ||
+	if err != nil {
+		if errors.Is(err, errUnsupportedTrailerFormat) {
+			if trRaw, rawErr := parseSegmentTrailerRaw(trBuf[:]); rawErr == nil &&
+				trRaw.FooterLen >= footerHeaderSize &&
+				trRaw.FooterLen <= maxDecodableBatchRawBytes &&
+				trRaw.FooterOff >= uint64(dataOff) &&
+				trRaw.FooterOff <= uint64(size-SegmentTrailerSize) &&
+				uint64(trRaw.FooterLen) == uint64(size-SegmentTrailerSize)-trRaw.FooterOff {
+				footerBuf := make([]byte, trRaw.FooterLen)
+				if _, rErr := readFullAt(f, footerBuf, int64(trRaw.FooterOff)); rErr == nil &&
+					computeFooterCRC32C(segID, sealNonce, footerBuf, trBuf[:]) == trRaw.FooterCRC32C {
+					return segmentFooter{}, 0, false, err
+				}
+			}
+		}
+		return segmentFooter{}, 0, false, nil
+	}
+	if tr.FooterLen < footerHeaderSize ||
 		tr.FooterOff > uint64(size-SegmentTrailerSize) ||
 		uint64(tr.FooterLen) != uint64(size-SegmentTrailerSize)-tr.FooterOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	footerOff := int64(tr.FooterOff)
 	footerBuf := make([]byte, tr.FooterLen)
 	if _, err := readFullAt(f, footerBuf, footerOff); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	footer, err := decodeSegmentFooter(segID, sealNonce, dataOff, footerBuf, trBuf[:], tr)
 	if err != nil || footer.LastBatchOff < dataOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	if footer.HasShardReset {
 		// A shard reset advances that shard's FirstOff to the reset batch, so
 		// the minimum span FirstOff can be after dataOff when all shards in the
 		// segment were reset.
 		if footer.FirstBatchOff < dataOff || footer.FirstBatchOff > footer.LastBatchOff {
-			return segmentFooter{}, 0, false
+			return segmentFooter{}, 0, false, nil
 		}
 	} else if footer.FirstBatchOff != dataOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	var firstHdrRaw [BatchHeaderSize]byte
 	if _, err := readFullAt(f, firstHdrRaw[:], dataOff); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	firstHdr, err := decodeBatchHeader(firstHdrRaw[:])
 	if err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	firstEnd := dataOff + BatchHeaderSize + int64(firstHdr.CompressedLen)
 	if firstEnd < dataOff || firstEnd > footerOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	var bhdrRaw [BatchHeaderSize]byte
 	if _, err := readFullAt(f, bhdrRaw[:], footer.LastBatchOff); err != nil {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	bhdr, err := decodeBatchHeader(bhdrRaw[:])
 	if err != nil || footer.LastBatchOff+BatchHeaderSize+int64(bhdr.CompressedLen) != footerOff {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
 	if isPerShard || footer.PerShardLSN || footer.HasShardReset {
 		if bhdr.LastLSN > footer.MaxLSN {
-			return segmentFooter{}, 0, false
+			return segmentFooter{}, 0, false, nil
 		}
 	} else if bhdr.LastLSN != footer.MaxLSN {
-		return segmentFooter{}, 0, false
+		return segmentFooter{}, 0, false, nil
 	}
-	return footer, footerOff, true
+	return footer, footerOff, true, nil
 }
 
 // redirtyFileRange reads [0 .. endOff) from f and writes it back in bounded
@@ -1441,20 +1476,7 @@ func (w *WAL) verifyBatchPerShardLSNs(recs []Record) bool {
 	return true
 }
 
-func (w *WAL) verifyBatchPrefixHashes(recs []Record, batchFlags uint8, isFirstEverSegment bool) bool {
-	if batchFlags&batchFlagPrefixHashV2 != 0 {
-		return w.verifyBatchPrefixHashesWithVersion(recs, true, isFirstEverSegment)
-	}
-	// Batches without batchFlagPrefixHashV2 may come from either pre-flag v2
-	// writers (which emitted v2 prefix hashes with bit 3 clear) or legacy v1
-	// writers. Require every verifiable non-anchor record in the batch to match
-	// a single consistent formula (all v2 or all v1); mixed or corrupt hashes
-	// fail closed.
-	return w.verifyBatchPrefixHashesWithVersion(recs, true, isFirstEverSegment) ||
-		w.verifyBatchPrefixHashesWithVersion(recs, false, isFirstEverSegment)
-}
-
-func (w *WAL) verifyBatchPrefixHashesWithVersion(recs []Record, useV2 bool, isFirstEverSegment bool) bool {
+func (w *WAL) verifyBatchPrefixHashes(recs []Record, isFirstEverSegment bool) bool {
 	local := make(map[uint32]uint64, len(recs))
 	for i := range recs {
 		rec := &recs[i]
@@ -1470,12 +1492,7 @@ func (w *WAL) verifyBatchPrefixHashesWithVersion(recs []Record, useV2 bool, isFi
 			}
 		}
 		if known || isFirstEverSegment {
-			var want uint64
-			if useV2 {
-				want = NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
-			} else {
-				want = LegacyNextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
-			}
+			want := NextPrefixHash(prevHash, rec.Term, rec.LSN, rec.Type, rec.Payload)
 			if rec.PrefixHash != want {
 				return false
 			}
@@ -3017,7 +3034,6 @@ func (w *WAL) leadFlushLocked() error {
 	lz4Enabled := w.lz4Enabled
 	lz4MaxBatchBytes := w.lz4MaxBatchBytes
 	perShardLSN := w.perShardLSN
-	emitPrefixHashV2Flag := w.emitPrefixHashV2Flag
 
 	// store commit watermarks in the same WAL batch as the records so foreground
 	// writes can skip rewriting wal.ckpt.  skip shards with a reset or truncate
@@ -3100,7 +3116,7 @@ func (w *WAL) leadFlushLocked() error {
 	var ioErr error
 	ioOp := "write"
 	w.encScratch.lz4MaxBatchBytes = lz4MaxBatchBytes
-	frame, rawLen, compressed, encErr := encodeBatchFrameFullWithScratch(activeSegID, batch, batchCommits, lz4Enabled, perShardLSN, emitPrefixHashV2Flag, &w.encScratch)
+	frame, rawLen, compressed, encErr := encodeBatchFrameFullWithScratch(activeSegID, batch, batchCommits, lz4Enabled, perShardLSN, &w.encScratch)
 	if len(batchPooled) > 0 {
 		// Payloads are now copied into encScratch.rawBuf (or encoding failed).
 		// Drop payload refs and return pooled buffers off-lock before Pwrite /
@@ -4095,34 +4111,41 @@ func (w *WAL) reclaim(minCheckpointLSN func(shardID uint32) uint64, keepReplayBy
 	return reclaimed, nil
 }
 
-// loadCheckpoint reads the multi-shard checkpoint file during Open. For each
-// entry with LSN > 0 it raises durableLSN (and the shard's DurableLSN in
-// per-shard mode) to at least LSN-1 so the WAL never assigns an LSN that the
-// next recovery skips.
-func (w *WAL) loadCheckpoint() error {
+// readCheckpointFile reads and validates the multi-shard checkpoint file before
+// segment recovery runs so a corrupt or unsupported checkpoint fails closed
+// without mutating any segment file.
+func (w *WAL) readCheckpointFile() (entries, commitEntries, forgottenEntries []checkpointEntry, err error) {
 	f, err := w.fs.Open(checkpointFilename)
 	if err != nil {
-		return fmt.Errorf("statestore/wal: open %s: %w", checkpointFilename, err)
+		return nil, nil, nil, fmt.Errorf("statestore/wal: open %s: %w", checkpointFilename, err)
 	}
 	size, err := f.Size()
 	if err != nil {
 		_ = f.Close()
-		return fmt.Errorf("statestore/wal: stat %s: %w", checkpointFilename, err)
+		return nil, nil, nil, fmt.Errorf("statestore/wal: stat %s: %w", checkpointFilename, err)
 	}
 	if size < checkpointHeaderSize+checkpointCRCSize || size > maxDecodableBatchRawBytes {
 		_ = f.Close()
-		return fmt.Errorf("%w: %s size %d", ErrCorruptSegment, checkpointFilename, size)
+		return nil, nil, nil, fmt.Errorf("%w: %s size %d", ErrCorruptSegment, checkpointFilename, size)
 	}
 	buf := make([]byte, size)
 	_, readErr := readFullAt(f, buf, 0)
 	_ = f.Close()
 	if readErr != nil {
-		return fmt.Errorf("%w: %s read: %v", ErrCorruptSegment, checkpointFilename, readErr)
+		return nil, nil, nil, fmt.Errorf("%w: %s read: %v", ErrCorruptSegment, checkpointFilename, readErr)
 	}
 	entries, commitEntries, forgottenEntries, ok := decodeCheckpointV3(buf)
 	if !ok {
-		return fmt.Errorf("%w: %s fails its checksum", ErrCorruptSegment, checkpointFilename)
+		return nil, nil, nil, fmt.Errorf("%w: %s fails its checksum or has an unsupported version", ErrCorruptSegment, checkpointFilename)
 	}
+	return entries, commitEntries, forgottenEntries, nil
+}
+
+// applyCheckpoint applies validated checkpoint entries after segment recovery.
+// For each entry with LSN > 0 it raises durableLSN (and the shard's DurableLSN
+// in per-shard mode) to at least LSN-1 so the WAL never assigns an LSN that the
+// next recovery skips.
+func (w *WAL) applyCheckpoint(entries, commitEntries, forgottenEntries []checkpointEntry) error {
 	clamped := false
 	for _, fe := range forgottenEntries {
 		if st, hasDurable := w.durableShards[fe.ShardID]; hasDurable && st.DurableLSN > fe.LSN {
