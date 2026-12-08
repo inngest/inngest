@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -92,4 +95,41 @@ func TestRunReturnsWhenQuitErrorsExceedBufferWithCustomScanner(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after shutdown: an in-progress job is blocked sending on quit")
 	}
+}
+
+//go:noinline
+func blockForStackReport(release <-chan struct{}, _ int) {
+	<-release
+}
+
+// TestGoroutineStacksGroupsSameCallAcrossCreators: goroutines blocked at the
+// same call, started by different goroutines with different arguments, are
+// reported as one stack with their total count.
+func TestGoroutineStacksGroupsSameCallAcrossCreators(t *testing.T) {
+	const creators, perCreator = 3, 4
+	release := make(chan struct{})
+	defer close(release)
+
+	var started sync.WaitGroup
+	started.Add(creators * perCreator)
+	for c := range creators {
+		go func() {
+			for i := range perCreator {
+				go func() {
+					started.Done()
+					blockForStackReport(release, c*perCreator+i)
+				}()
+			}
+		}()
+	}
+	started.Wait()
+
+	var stacks []string
+	require.Eventually(t, func() bool {
+		stacks = goroutineStacks("queue.blockForStackReport", 10)
+		return len(stacks) == 1 && strings.HasPrefix(stacks[0], strconv.Itoa(creators*perCreator)+" goroutines:\n")
+	}, 5*time.Second, 10*time.Millisecond, "stacks: %v", stacks)
+	require.Contains(t, stacks[0], "queue.blockForStackReport ")
+	require.Contains(t, stacks[0], "shutdown_test.go:")
+	require.NotContains(t, stacks[0], "0x")
 }
