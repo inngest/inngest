@@ -180,12 +180,12 @@ function pipeBinaryToInstallLocation(
     const strategies: Record<KnownExtension, () => void> = {
       [KnownExtension.Tar]: () => {
         debug("unpacking using tar strategy");
-        const untar = tar.extract({ cwd: targetPath });
-
-        untar.on("error", reject);
-        untar.on("end", () => resolve());
-
-        res.body?.pipe(untar);
+        tar
+          .extract({
+            cwd: targetPath,
+            input: res.body as AsyncIterable<Uint8Array>,
+          })
+          .then(() => resolve(), reject);
       },
       [KnownExtension.Zip]: () => {
         debug("unpacking using zip strategy");
