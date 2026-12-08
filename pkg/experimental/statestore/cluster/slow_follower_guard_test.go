@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"

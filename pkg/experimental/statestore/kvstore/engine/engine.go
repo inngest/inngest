@@ -88,8 +88,9 @@ type ValueGetterWithMaxBytes interface {
 	GetWithMaxBytes(k kvstore.Key, maxValBytes int) (kvstore.Meta, Pinned, bool, error)
 }
 
-// Pinned is a value that the engine keeps valid until Release.  Bytes must
-// not be changed and must not be used after Release.
+// Pinned lets Pebble return a value directly from its iterator without a
+// copy.  Bytes is read-only and is valid until Release.  call Release when
+// finished so the iterator and the files it references can be released.
 type Pinned struct {
 	Bytes  []byte
 	closer io.Closer

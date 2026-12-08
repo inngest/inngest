@@ -1,13 +1,9 @@
-// Package coldqueue defines the pluggable ColdQueueStore contract and the
-// no-LSM 4 MiB O_DIRECT FIFO-segment + disk-backed hierarchical timing wheel
-// implementation (ODirectFIFOWheelStore).
-//
-// ColdQueueStore is 100% domain-agnostic: it operates on opaque item payloads,
-// opaque constraint-key blobs, opaque 16-byte GroupIDs (ULID timestamps used
-// for O(1) time-range block drops), and 128-bit pointer hashes. All disk I/O
-// flows through pkg/statestore/sys.FileStore and pkg/experimental/statestore/cold.IOPool so
-// deterministic SimFS power-loss, torn-page, and EIO tests run with zero
-// extra goroutines.
+// Package coldqueue stores large queue backlogs and distant timers on disk
+// so the queue can keep memory for jobs that are due soon.  the
+// ODirectFIFOWheelStore uses 4 MiB O_DIRECT blocks for FIFO segments and for
+// timer buckets grouped by due time.  it uses sys.FileStore and sys.IOPool
+// so tests can run the same recovery code against power loss, torn pages,
+// and I/O errors from a simulated disk without scheduling I/O workers.
 package coldqueue
 
 import (
@@ -105,8 +101,10 @@ const (
 
 type ColdLocHint = queue.ColdLocHint
 
-// ColdItem is a single queue item stored in ColdQueueStore.
-// All byte slices are opaque to ColdQueueStore.
+// ColdItem stores a queue item with a 128-bit pointer hash, a 16-byte GroupID,
+// and opaque byte slices for the item ID, constraint keys, and payload.  the
+// ULID timestamp in GroupID lets the store drop whole blocks covered by a time
+// range without scanning individual items.
 type ColdItem struct {
 	ItemIDHash          ItemKey
 	GroupID             [16]byte // ULID bytes; top 48 bits encode big-endian unix ms timestamp
@@ -287,9 +285,13 @@ type LiveBlockCut struct {
 	ValidLimit uint16
 }
 
-// CheckpointData is stored durably inside a rotating 0x13 QueueCheckpointMeta
-// block. Payload is opaque caller-owned bytes (e.g. active tombstones,
-// BulkCancelRules, InProg leases, parked buckets).
+// CheckpointData records the queue state in a rotating QueueCheckpointMeta
+// block (0x13), including what the queue has read from cold blocks and which
+// parts of each block belong to the checkpoint.  recovery uses this boundary
+// to discard later cold writes before replaying the WAL, so an item is not
+// restored twice.  Payload is opaque to the cold store and carries queue
+// state such as active tombstones, bulk cancel rules, in-progress leases,
+// and parked buckets.
 type CheckpointData struct {
 	CheckpointLSN      uint64
 	PersistedCommitLSN uint64
@@ -382,10 +384,12 @@ type ColdQueueStore interface {
 	Close() error
 }
 
-// InstallPhasedColdStore is an optional extension interface implemented by
-// ODirectFIFOWheelStore that splits ResetFromSnapshot into two phases so a
-// caller (such as queueengine.Shard) can durably commit WAL reset metadata before
-// removing the coldqueue.install.inprogress crash-safety marker.
+// InstallPhasedColdStore lets a queue shard reload snapshot files before
+// writing the matching WAL reset to disk.  the shard calls
+// CompleteSnapshotInstall to remove coldqueue.install.inprogress after the
+// reset is durable.  if the process crashes earlier, the marker forces
+// catchup on restart so the shard does not open the new snapshot files with
+// the old WAL state.
 type InstallPhasedColdStore interface {
 	ReloadSnapshotFiles(ctx context.Context) error
 	CompleteSnapshotInstall() error

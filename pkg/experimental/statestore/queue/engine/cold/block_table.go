@@ -8,7 +8,6 @@ import (
 	"os"
 	"sync"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -26,7 +25,7 @@ const (
 type Options struct {
 	FS                    sys.FileStore
 	Clock                 sys.Clock
-	IOPool                *cold.IOPool
+	IOPool                *sys.IOPool
 	IOWorkers             int
 	SyncIO                bool
 	MaxStagingBytes       int64
@@ -331,7 +330,7 @@ type snapshotPin struct {
 type ODirectFIFOWheelStore struct {
 	fs         sys.FileStore
 	clock      sys.Clock
-	io         *cold.IOPool
+	io         *sys.IOPool
 	ownsIOPool bool
 	dirLock    io.Closer
 
@@ -471,7 +470,7 @@ func Open(opts Options) (*ODirectFIFOWheelStore, error) {
 	ownsPool := false
 	if ioPool == nil {
 		syncMode := opts.SyncIO || opts.IOWorkers <= 0
-		ioPool = cold.NewIOPool(opts.IOWorkers, syncMode)
+		ioPool = sys.NewIOPool(opts.IOWorkers, syncMode)
 		ownsPool = true
 	}
 

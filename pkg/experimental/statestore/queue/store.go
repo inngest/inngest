@@ -175,8 +175,9 @@ type AckLeaseReq struct {
 	IdempotencyTTLMS int64
 }
 
-// CommitLeaseReq atomically acknowledges an active lease and enqueues zero or
-// more follow-up items in a single WAL record.
+// CommitLeaseReq acknowledges an active lease and enqueues zero or more
+// follow-up items in one WAL record.  one commit keeps a crash from recording
+// completion of the current item without its follow-up work.
 type CommitLeaseReq struct {
 	Ack  AckLeaseReq
 	Next []EnqueueReq

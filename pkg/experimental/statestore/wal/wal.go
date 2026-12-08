@@ -180,9 +180,10 @@ func WithDisableSync(disable bool) Option {
 	}
 }
 
-// StagedAppend is returned by AppendStaged after atomically assigning an LSN
-// and staging the record in memory (without blocking on disk Fdatasync).
-// Call WaitDurable(sa) AFTER releasing caller shard/sprig locks.
+// StagedAppend identifies the WAL record and LSN that AppendStaged put in
+// memory.  release shard and index locks before calling WaitDurable so a slow
+// flush does not block other work that needs those locks.  wait for success
+// before reporting the append as durable.
 type StagedAppend struct {
 	LSN          uint64
 	Term         uint64
@@ -376,8 +377,6 @@ func (s *segmentMeta) findSpan(shardID uint32) (ShardSpan, bool) {
 	return *sp, true
 }
 
-// WAL is an LZ4-compressed, segmented, CRC32C-protected write-ahead log
-// backed exclusively by sys.FileStore and sys.Clock.
 const (
 	// walScratchMaxCap caps idle heap retained by reusable WAL staging and
 	// batch-encoding scratch buffers after flushing; oversized bursts (e.g. a
@@ -391,6 +390,11 @@ const (
 	walInlineArenaThreshold = 4 << 10
 )
 
+// WAL writes CRC32C-checked segments with optional LZ4 compression through
+// sys.FileStore.  sealed segments keep per-shard index footers so startup can
+// find record ranges without scanning their payloads.  the configurable
+// group-commit delay lets writes share one flush, but AppendTermBarrier syncs
+// immediately so the start of the new term survives a restart.
 type WAL struct {
 	mu             sync.RWMutex
 	leaderCond     *sync.Cond
@@ -500,18 +504,13 @@ type segFileInfo struct {
 	name string
 }
 
-// Open opens or recovers a WAL stored in fs.
-//
-// Sealed segments are loaded via their trailing per-shard index footer (fast
-// path without scanning batch payloads). An active or mid-seal trailing segment
-// is scanned forward from its first batch frame, truncating any torn or corrupt
-// tail, re-dirtying all recovered pages via Pwrite, and calling Fdatasync
-// before resuming appends.
-//
-// When fs implements sys.Locker, Open takes the lock "wal.lock" until Close.
-// A second Open on the same directory returns an error that wraps
-// sys.ErrLocked, because two writers truncate and overwrite each other's
-// segments.
+// Open opens or recovers a WAL, using per-shard index footers to load sealed
+// segments without scanning their payloads.  it scans the active or partly
+// sealed trailing segment, cuts a torn tail, and rewrites recovered pages
+// before Fdatasync so bytes left in the Linux page cache after a failed sync
+// reach disk before appends resume.  on a sys.Locker filesystem, Open keeps
+// wal.lock until Close and a second Open returns an error wrapping
+// sys.ErrLocked so two writers cannot overwrite each other's segments.
 func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 	if fs == nil {
 		return nil, errors.New("statestore/wal: nil FileStore")

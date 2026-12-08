@@ -1,7 +1,8 @@
-// Package tcp implements a dual-lane, framed binary TCP transport for cluster
-// communication. Small latency-sensitive RPCs use dedicated control streams
-// while large payloads use isolated bulk streams with automatic chunking so
-// bulk transfers never head-of-line block control traffic.
+// Package tcp sends framed cluster messages over separate control and bulk
+// TCP connections.  this lets node reports and other small control requests
+// proceed without waiting for a snapshot or large replication batch to finish
+// on the same connection.  large bulk messages are sent in chunks to limit
+// the memory used by each connection's frame buffers.
 package tcp
 
 import (

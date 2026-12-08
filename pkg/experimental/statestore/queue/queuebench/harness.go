@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
@@ -519,14 +518,14 @@ type HarnessOptions struct {
 }
 
 // Harness wires a complete end-to-end queue stack:
-// queueengine.Table + coldqueue.ODirectFIFOWheelStore + cold.IOPool + CountingFileStore + BenchLog (LocalLog or *wal.WAL).
+// queueengine.Table + coldqueue.ODirectFIFOWheelStore + sys.IOPool + CountingFileStore + BenchLog (LocalLog or *wal.WAL).
 type Harness struct {
 	VShard  coldqueue.VShardID
 	Clock   sys.Clock
 	simClk  *sim.SimClock
 	ColdFS  *CountingFileStore
 	WALFS   *CountingFileStore
-	IOPool  *cold.IOPool
+	IOPool  *sys.IOPool
 	Cold    *coldqueue.ODirectFIFOWheelStore
 	WAL     *wal.WAL
 	ownsWAL bool
@@ -572,9 +571,9 @@ func NewHarness(opts HarnessOptions) (*Harness, error) {
 	}
 	countingColdFS := NewCountingFileStore(baseColdFS)
 
-	// Build real cold.IOPool and wire into coldqueue.ODirectFIFOWheelStore.
+	// Build real sys.IOPool and wire into coldqueue.ODirectFIFOWheelStore.
 	syncIO := opts.SyncIO || opts.IOWorkers <= 0
-	ioPool := cold.NewIOPool(opts.IOWorkers, syncIO)
+	ioPool := sys.NewIOPool(opts.IOWorkers, syncIO)
 
 	coldStore, err := coldqueue.Open(coldqueue.Options{
 		FS:                    countingColdFS,

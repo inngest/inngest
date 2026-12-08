@@ -1,7 +1,8 @@
-// Package wal implements the LZ4-compressed segmented NVMe write-ahead log
-// for pkg/statestore, with per-shard segment index footers, configurable T_wal
-// group-commit delay, mandatory RecTermBarrier durability, checkpointLSN
-// reclamation guards, and fsyncgate-hardened crash recovery.
+// Package wal keeps a write-ahead log of changes to records, queues, and KV
+// data.  after a restart the engines replay durable changes after their
+// checkpoints in log sequence number (LSN) order.  replicas use the same
+// order to catch up, and a node keeps each segment until its shards no longer
+// need the records for recovery or catchup.
 package wal
 
 import (

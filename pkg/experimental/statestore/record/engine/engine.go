@@ -1,3 +1,7 @@
+// Package engine stores execution records for one shard.  it keeps active run
+// state in off-heap memory and, when cold storage is configured, moves older
+// records to disk so new runs can use that memory.  on restart it uses the cold
+// records and replays the WAL to recover changes after the last durable state.
 package engine
 
 import (
@@ -14,8 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"

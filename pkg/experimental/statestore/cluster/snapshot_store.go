@@ -88,10 +88,11 @@ type PinnedSnapshotStore interface {
 	ReadSnapshotChunkForPin(pinID uint64, family SnapshotFileFamily, name string, off int64, buf []byte) (int, error)
 }
 
-// ReusableSnapshotStore is an optional extension of FileSnapshotStore for
-// engines with write-once immutable snapshot files (such as Pebble SSTs) whose
-// finalized files can be safely reused across multi-round catchup copy passes
-// when the live stream overflows during a large cold copy.
+// ReusableSnapshotStore lets a follower keep completed copies of immutable
+// snapshot files such as Pebble SSTs between catchup attempts.  during a long
+// copy, new writes can fill the buffer of WAL records needed after the
+// snapshot.  reusing files from the same database instance shortens the next
+// copy so the follower spends less time accumulating new writes in its buffer.
 type ReusableSnapshotStore interface {
 	// SnapshotInstanceID returns a non-zero opaque identifier unique to the
 	// current live database instance on a primary. It rotates whenever the

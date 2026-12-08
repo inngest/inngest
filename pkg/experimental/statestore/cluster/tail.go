@@ -43,10 +43,11 @@ type tailSubscriber struct {
 	closed      bool
 }
 
-// Tail is a per-shard bounded DRAM ring buffer of WAL records indexed by
-// monotonic shard LSN. Primaries serve normal follower replication and live
-// catchup streams from Tail without reading back from disk WAL or pinning the
-// shared node WAL.
+// Tail keeps a bounded window of recent WAL records in memory for one shard,
+// in shard LSN order.  primaries use it for replication and live catchup so
+// they can send recent writes without reading or pinning a shared WAL segment.
+// a follower that falls behind this window needs catchup to recover the
+// missing records.
 type Tail struct {
 	mu         sync.Mutex
 	maxBytes   int

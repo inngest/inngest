@@ -1,6 +1,8 @@
-// Package cluster implements the State Store control plane: an immutable
-// deterministic shard routing table, monotonic lease tracking, coordinator
-// abstractions, and an autonomous reconciliation controller.
+// Package cluster places shards on storage nodes, routes requests to their
+// primaries, and keeps replicas up to date.  nodes and clients use an immutable
+// routing table to agree on where each shard belongs and which primary can
+// accept writes.  the coordinator tracks leases and the controller updates
+// placement so replicas can take over after a node fails.
 package cluster
 
 import (

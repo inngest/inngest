@@ -1,5 +1,5 @@
 // Package cold implements the 4 MiB O_DIRECT-aligned cold write-block storage
-// tier for pkg/statestore, supporting NormalRun (<=256 KiB) and Manifest +
+// tier for record storage, supporting NormalRun (<=256 KiB) and Manifest +
 // multi-block spanned Jumbo/DeltaSegment layouts (up to 32 MiB runs, 16 MiB
 // single-step cap), variable trailing block footers, unsealed-block forward
 // scan crash recovery, P99.9-safe defragmentation with DeltaSegment
@@ -13,6 +13,8 @@ import (
 	"hash/crc32"
 	"strconv"
 	"strings"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 
 	"github.com/oklog/ulid/v2"
 )
@@ -116,13 +118,13 @@ const (
 	SegFlagSpanCont uint8 = 1 << 2
 )
 
-// Sentinel errors returned by pkg/experimental/statestore/cold.
+// Sentinel errors returned by pkg/experimental/statestore/record/engine/cold.
 var (
 	// ErrColdHalted is latched on any Fdatasync or SyncDir error (Linux fsyncgate
 	// semantics: never retry Fdatasync after dirty pages may have been dropped).
 	ErrColdHalted = errors.New("cold: store halted after sync failure")
 	// ErrStoreClosed is returned when operating on a closed cold store.
-	ErrStoreClosed = errors.New("cold: store closed")
+	ErrStoreClosed = sys.ErrIOPoolClosed
 	// ErrInvalidColdLoc is returned when a ColdLoc is zero or references an
 	// out-of-range block/page or stale block generation.
 	ErrInvalidColdLoc = errors.New("cold: invalid or stale cold location")

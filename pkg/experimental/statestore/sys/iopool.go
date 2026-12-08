@@ -1,12 +1,14 @@
-package cold
+package sys
 
 import (
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
-
-	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
+
+// ErrIOPoolClosed reports an I/O request after the pool closes.
+var ErrIOPoolClosed = errors.New("cold: store closed")
 
 type ioOpKind uint8
 
@@ -25,16 +27,18 @@ type ioResp struct {
 
 type ioReq struct {
 	kind ioOpKind
-	file sys.File
-	fs   sys.FileStore
+	file File
+	fs   FileStore
 	buf  []byte
 	off  int64
 	resp chan ioResp
 }
 
-// IOPool dispatches page-aligned block I/O either synchronously (for 100%
-// deterministic simulation with zero extra goroutines) or across a fixed pool
-// of runtime.LockOSThread()-pinned worker goroutines.
+// IOPool uses a fixed number of workers to cap how many cold reads and writes
+// compete with WAL flushes on a shared disk.  slow WAL flushes delay write
+// responses and are a source of high P99 write latency for clients.  tests use
+// workers to exercise concurrent reads and shutdown, and run I/O inline to
+// keep worker scheduling out of disk simulations.
 type IOPool struct {
 	syncMode bool
 	mu       sync.RWMutex
@@ -106,7 +110,7 @@ func (p *IOPool) submit(req ioReq) (int, error) {
 	p.mu.RLock()
 	if p.closed {
 		p.mu.RUnlock()
-		return 0, ErrStoreClosed
+		return 0, ErrIOPoolClosed
 	}
 	if p.syncMode {
 		n, err := p.exec(req)
@@ -121,29 +125,29 @@ func (p *IOPool) submit(req ioReq) (int, error) {
 }
 
 // Pread reads len(buf) bytes from f at off through the I/O pool.
-func (p *IOPool) Pread(f sys.File, buf []byte, off int64) (int, error) {
+func (p *IOPool) Pread(f File, buf []byte, off int64) (int, error) {
 	return p.submit(ioReq{kind: ioOpPread, file: f, buf: buf, off: off})
 }
 
 // Pwrite writes buf to f at off through the I/O pool.
-func (p *IOPool) Pwrite(f sys.File, buf []byte, off int64) (int, error) {
+func (p *IOPool) Pwrite(f File, buf []byte, off int64) (int, error) {
 	return p.submit(ioReq{kind: ioOpPwrite, file: f, buf: buf, off: off})
 }
 
 // Fdatasync flushes pending writes on f through the I/O pool.
-func (p *IOPool) Fdatasync(f sys.File) error {
+func (p *IOPool) Fdatasync(f File) error {
 	_, err := p.submit(ioReq{kind: ioOpFdatasync, file: f})
 	return err
 }
 
 // Truncate resizes f to size through the I/O pool.
-func (p *IOPool) Truncate(f sys.File, size int64) error {
+func (p *IOPool) Truncate(f File, size int64) error {
 	_, err := p.submit(ioReq{kind: ioOpTruncate, file: f, off: size})
 	return err
 }
 
 // SyncDir persists directory entries on fs through the I/O pool.
-func (p *IOPool) SyncDir(fs sys.FileStore) error {
+func (p *IOPool) SyncDir(fs FileStore) error {
 	_, err := p.submit(ioReq{kind: ioOpSyncDir, fs: fs})
 	return err
 }

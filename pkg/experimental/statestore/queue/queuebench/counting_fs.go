@@ -1,6 +1,6 @@
 // Package queuebench provides an end-to-end benchmark and workload harness
 // for pkg/statestore/queueengine.Table wired with pkg/experimental/statestore/queue/engine/cold.ODirectFIFOWheelStore,
-// pkg/experimental/statestore/cold.IOPool, and either queue.LocalLog or a real segmented *wal.WAL.
+// pkg/experimental/statestore/sys.IOPool, and either queue.LocalLog or a real segmented *wal.WAL.
 package queuebench
 
 import (

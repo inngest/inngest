@@ -99,13 +99,11 @@ type simInode struct {
 	bitRots map[int64]byte
 }
 
-// SimFS is a deterministic, fault-injecting in-memory FileStore modeled after
-// TigerBeetle VOPR and Pillai et al. (OSDI '14).
-//
-// Directory entries are split into liveDir (immediately visible) and durableDir
-// (persisted as of the last SyncDir), pointing to simInodes whose bytes are
-// similarly split into live and durable (as of the last Fdatasync). This models
-// POSIX create, remove, and atomic rename crash semantics faithfully.
+// SimFS is an in-memory FileStore that lets tests reproduce disk errors and
+// power loss.  it tracks the file bytes synced by Fdatasync separately from
+// the created, removed, or renamed directory entries synced by SyncDir.
+// a crash test can show that a file's bytes were saved but its name was lost
+// because the directory was not synced.
 type SimFS struct {
 	mu             sync.Mutex
 	rng            *Rand

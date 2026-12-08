@@ -150,14 +150,11 @@ type shardCoordState struct {
 	pins          map[uint64]uint64 // pinID -> fromLSN
 }
 
-// NodeWALCoordinator coordinates one shared per-node WAL (opened with
-// WithPerShardLSN(true)) across many shard engines on a single host.
-//
-// It aggregates per-shard checkpoint LSNs and catchup/rejoin pins so sealed
-// segments are reclaimed only when every shard present in a segment has made
-// its records durable elsewhere and no active pin requires them. Any shard
-// present in a segment span that is neither registered nor explicitly forgotten
-// keeps that segment pinned so unmounted shards are never truncated.
+// NodeWALCoordinator controls which sealed segments can be removed from a
+// node's shared WAL opened with WithPerShardLSN(true).  it checks each shard's
+// durable checkpoint and catchup pins so one shard cannot remove records that
+// another still needs to restart or catch up.  an unregistered shard keeps
+// its segments until it registers or is explicitly forgotten.
 type NodeWALCoordinator struct {
 	wal   *WAL
 	clock sys.Clock

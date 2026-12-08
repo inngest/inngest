@@ -1,8 +1,7 @@
-// Package sys defines the minimal production runtime interfaces (Clock,
-// FileStore, OSFileStore, ResourceStats, PauseDeleteRecorder, and slab poison
-// helpers) shared by pkg/statestore/{engine,wal,cold,cluster} and
-// pkg/statestore/sim without dragging test dependencies (such as the stdlib
-// testing package) into production binaries.
+// Package sys provides clock and file interfaces and checks for reads of
+// freed memory.  the storage engines use the same interfaces with the OS and
+// with sim, so crash tests can exercise the production recovery code with a
+// simulated clock and disk.
 package sys
 
 import (
@@ -110,8 +109,10 @@ type PageCacheAdviser interface {
 	AdviseDontNeed(off, length int64) error
 }
 
-// FileStore abstracts directory-scoped file management for WAL segments,
-// checkpoints, Raft snapshots, and 4 MB O_DIRECT block files.
+// FileStore manages the files in one directory, such as WAL segments,
+// checkpoints, Raft snapshots, or 4 MiB O_DIRECT blocks.  File.Fdatasync saves
+// file bytes and FileStore.SyncDir saves directory entries, so callers need
+// both when a new file and its name must survive a power loss.
 type FileStore interface {
 	Open(name string) (File, error)
 	Remove(name string) error

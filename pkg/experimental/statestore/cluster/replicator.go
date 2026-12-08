@@ -345,9 +345,11 @@ func (w *latencyWindow) slowStats(nowMono time.Duration, slowThresholdUS uint64)
 	return st
 }
 
-// ReplByteBudget bounds total in-flight encoded replication buffer bytes across
-// all Replicators on a Node, plus a separately bounded semaphore for oversized
-// single records (> MaxInFlightBytes) so they neither deadlock nor bypass caps.
+// ReplByteBudget limits the memory that all shards on one node spend on
+// encoded replication batches awaiting responses.  a shared limit keeps
+// batches for slow followers on many shards from exhausting node memory.
+// single records that exceed MaxInFlightBytes or the remaining node budget
+// get separate, limited slots so those records can still reach a follower.
 type ReplByteBudget struct {
 	limit        int64
 	used         atomic.Int64

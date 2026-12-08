@@ -33,7 +33,7 @@ func goldenColdSummary() Summary {
 	return s
 }
 
-// Frozen on-disk binary format fixtures for pkg/experimental/statestore/cold.
+// Frozen on-disk binary format fixtures for pkg/experimental/statestore/record/engine/cold.
 // Any intentional wire/disk format change requires explicit migration review.
 const (
 	goldenColdBlockHeaderHex = "49434c44020003002a000000080706050403020100f15365101112131415161718191a1b1c1d1e1f070000000100030000200000efbeadde07a70606"

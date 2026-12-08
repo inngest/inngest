@@ -299,18 +299,16 @@ type blockSlot struct {
 	recycling bool
 }
 
-// Store manages 4 MiB O_DIRECT-aligned cold write-blocks and Jumbo blocks over
-// a sys.FileStore.
-//
-// Canonical lock order: closeMu -> opMu -> writeMu -> mu -> handleMu.
-// Disk I/O (Pread, Pwrite, Fdatasync, Truncate, SyncDir) is NEVER performed
-// while holding mu so readers, pins, and stats never stall behind writes or
-// defragmentation fsyncs.
+// Store keeps run state on disk so the record engine can free memory used by
+// idle runs or make room when memory is tight.  it writes 4 MiB O_DIRECT-aligned
+// blocks through a [sys.FileStore] and uses jumbo blocks for larger runs.
+// the engine reads metadata and selected step results from these blocks and
+// uses them to recover run state after a restart.
 type Store struct {
 	fs                   sys.FileStore
 	lock                 io.Closer // lockName on fs, nil when fs is not a sys.Locker
 	clock                sys.Clock
-	io                   *IOPool
+	io                   *sys.IOPool
 	defragMaxBytesPerSec int64
 	durableLSN           func() uint64
 	onTombstonesFlushed  func([]TombstoneEntry)
@@ -337,6 +335,9 @@ type Store struct {
 	defragBucketsCum    [14]atomic.Uint64
 	defragBucketsDelta  [14]atomic.Uint64
 
+	// take closeMu, opMu, writeMu, mu, and handleMu in that order.  keep mu
+	// unlocked during Pread, Pwrite, Fdatasync, Truncate, and SyncDir so reads,
+	// pins, and stats can proceed during writes and defragmentation.
 	closeMu       sync.Mutex
 	opMu          sync.Mutex
 	closing       bool
@@ -442,7 +443,7 @@ func Open(fs sys.FileStore, opts ...Option) (*Store, error) {
 		fs:                   fs,
 		lock:                 lock,
 		clock:                cfg.clock,
-		io:                   NewIOPool(cfg.ioWorkers, syncMode),
+		io:                   sys.NewIOPool(cfg.ioWorkers, syncMode),
 		defragMaxBytesPerSec: cfg.defragMaxBytesPerSec,
 		durableLSN:           cfg.durableLSN,
 		onTombstonesFlushed:  cfg.onTombstonesFlushed,

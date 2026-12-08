@@ -1,10 +1,8 @@
-// Package sim provides a single-threaded, seed-reproducible deterministic
-// simulation framework for pkg/statestore.
-//
-// Design rule: engine and cluster code under test must never call time.Now,
-// os.OpenFile, net.Dial, or crypto/rand directly. Injecting Clock, Rand,
-// FileStore, and SimNet ensures any failure reproduces identically from a
-// single uint64 seed.
+// Package sim gives storage tests a clock, a filesystem, a network, and
+// random choices they can control.  the same seed repeats the random choices
+// when events run in the same order, so tests can replay a crash or a lost
+// message.  tests use the injected interfaces so real time, disk, and network
+// activity do not set that order.
 package sim
 
 import (

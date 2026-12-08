@@ -15,6 +15,7 @@ var _ record.Store = (*localStore)(nil)
 // leases always succeed without fencing another caller.  global TTL key
 // lookups return TTLKeyNotFound because the engine has no idempotency shard.
 func NewLocal(eng *engine.Engine) record.Store {
+	// TODO: use a cluster.NewEmbedded() for the idempotency shard in-mem
 	return &localStore{Engine: eng}
 }
 
