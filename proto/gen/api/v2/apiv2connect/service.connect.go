@@ -82,6 +82,8 @@ const (
 	V2GetAppProcedure = "/api.v2.V2/GetApp"
 	// V2GetAppsProcedure is the fully-qualified name of the V2's GetApps RPC.
 	V2GetAppsProcedure = "/api.v2.V2/GetApps"
+	// V2DeleteAppProcedure is the fully-qualified name of the V2's DeleteApp RPC.
+	V2DeleteAppProcedure = "/api.v2.V2/DeleteApp"
 	// V2CreateBuildProcedure is the fully-qualified name of the V2's CreateBuild RPC.
 	V2CreateBuildProcedure = "/api.v2.V2/CreateBuild"
 	// V2CommitBuildProcedure is the fully-qualified name of the V2's CommitBuild RPC.
@@ -239,6 +241,7 @@ type V2Client interface {
 	CancelRun(context.Context, *connect.Request[v2.CancelRunRequest]) (*connect.Response[v2.CancelRunResponse], error)
 	GetApp(context.Context, *connect.Request[v2.GetAppRequest]) (*connect.Response[v2.GetAppResponse], error)
 	GetApps(context.Context, *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error)
+	DeleteApp(context.Context, *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error)
 	CreateBuild(context.Context, *connect.Request[v2.CreateBuildRequest]) (*connect.Response[v2.CreateBuildResponse], error)
 	CommitBuild(context.Context, *connect.Request[v2.CommitBuildRequest]) (*connect.Response[v2.BuildResponse], error)
 	GetBuild(context.Context, *connect.Request[v2.GetBuildRequest]) (*connect.Response[v2.BuildResponse], error)
@@ -449,6 +452,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			httpClient,
 			baseURL+V2GetAppsProcedure,
 			connect.WithSchema(v2Methods.ByName("GetApps")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteApp: connect.NewClient[v2.DeleteAppRequest, v2.DeleteAppResponse](
+			httpClient,
+			baseURL+V2DeleteAppProcedure,
+			connect.WithSchema(v2Methods.ByName("DeleteApp")),
 			connect.WithClientOptions(opts...),
 		),
 		createBuild: connect.NewClient[v2.CreateBuildRequest, v2.CreateBuildResponse](
@@ -845,6 +854,7 @@ type v2Client struct {
 	cancelRun                  *connect.Client[v2.CancelRunRequest, v2.CancelRunResponse]
 	getApp                     *connect.Client[v2.GetAppRequest, v2.GetAppResponse]
 	getApps                    *connect.Client[v2.GetAppsRequest, v2.GetAppsResponse]
+	deleteApp                  *connect.Client[v2.DeleteAppRequest, v2.DeleteAppResponse]
 	createBuild                *connect.Client[v2.CreateBuildRequest, v2.CreateBuildResponse]
 	commitBuild                *connect.Client[v2.CommitBuildRequest, v2.BuildResponse]
 	getBuild                   *connect.Client[v2.GetBuildRequest, v2.BuildResponse]
@@ -1021,6 +1031,11 @@ func (c *v2Client) GetApp(ctx context.Context, req *connect.Request[v2.GetAppReq
 // GetApps calls api.v2.V2.GetApps.
 func (c *v2Client) GetApps(ctx context.Context, req *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error) {
 	return c.getApps.CallUnary(ctx, req)
+}
+
+// DeleteApp calls api.v2.V2.DeleteApp.
+func (c *v2Client) DeleteApp(ctx context.Context, req *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error) {
+	return c.deleteApp.CallUnary(ctx, req)
 }
 
 // CreateBuild calls api.v2.V2.CreateBuild.
@@ -1356,6 +1371,7 @@ type V2Handler interface {
 	CancelRun(context.Context, *connect.Request[v2.CancelRunRequest]) (*connect.Response[v2.CancelRunResponse], error)
 	GetApp(context.Context, *connect.Request[v2.GetAppRequest]) (*connect.Response[v2.GetAppResponse], error)
 	GetApps(context.Context, *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error)
+	DeleteApp(context.Context, *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error)
 	CreateBuild(context.Context, *connect.Request[v2.CreateBuildRequest]) (*connect.Response[v2.CreateBuildResponse], error)
 	CommitBuild(context.Context, *connect.Request[v2.CommitBuildRequest]) (*connect.Response[v2.BuildResponse], error)
 	GetBuild(context.Context, *connect.Request[v2.GetBuildRequest]) (*connect.Response[v2.BuildResponse], error)
@@ -1562,6 +1578,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		V2GetAppsProcedure,
 		svc.GetApps,
 		connect.WithSchema(v2Methods.ByName("GetApps")),
+		connect.WithHandlerOptions(opts...),
+	)
+	v2DeleteAppHandler := connect.NewUnaryHandler(
+		V2DeleteAppProcedure,
+		svc.DeleteApp,
+		connect.WithSchema(v2Methods.ByName("DeleteApp")),
 		connect.WithHandlerOptions(opts...),
 	)
 	v2CreateBuildHandler := connect.NewUnaryHandler(
@@ -1978,6 +2000,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2GetAppHandler.ServeHTTP(w, r)
 		case V2GetAppsProcedure:
 			v2GetAppsHandler.ServeHTTP(w, r)
+		case V2DeleteAppProcedure:
+			v2DeleteAppHandler.ServeHTTP(w, r)
 		case V2CreateBuildProcedure:
 			v2CreateBuildHandler.ServeHTTP(w, r)
 		case V2CommitBuildProcedure:
@@ -2199,6 +2223,10 @@ func (UnimplementedV2Handler) GetApp(context.Context, *connect.Request[v2.GetApp
 
 func (UnimplementedV2Handler) GetApps(context.Context, *connect.Request[v2.GetAppsRequest]) (*connect.Response[v2.GetAppsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetApps is not implemented"))
+}
+
+func (UnimplementedV2Handler) DeleteApp(context.Context, *connect.Request[v2.DeleteAppRequest]) (*connect.Response[v2.DeleteAppResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.DeleteApp is not implemented"))
 }
 
 func (UnimplementedV2Handler) CreateBuild(context.Context, *connect.Request[v2.CreateBuildRequest]) (*connect.Response[v2.CreateBuildResponse], error) {
