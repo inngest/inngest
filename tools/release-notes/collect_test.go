@@ -52,7 +52,8 @@ func TestCollectCommandFromInput(t *testing.T) {
 	}
 }
 
-func TestCollectMissingPR(t *testing.T) {
+func setupMissingPR(t *testing.T) func(...string) string {
+	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -74,11 +75,17 @@ printf '%s\n' '{"number":5215,"title":"from GitHub","body":"## Release note\n\nL
 		}
 		return strings.TrimSpace(out)
 	}
-	git("init", "-q")
+	git("init", "-q", "-b", "main")
 	git("config", "user.email", "test@example.com")
 	git("config", "user.name", "Test")
 	git("config", "commit.gpgsign", "false")
 	git("commit", "--allow-empty", "-qm", "base")
+	t.Setenv("GH_ERROR", "GraphQL: Could not resolve to a PullRequest with the number of 5214. (repository.pullRequest)")
+	return git
+}
+
+func TestCollectMissingPR(t *testing.T) {
+	git := setupMissingPR(t)
 	if err := os.WriteFile("file with spaces", nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +96,6 @@ printf '%s\n' '{"number":5215,"title":"from GitHub","body":"## Release note\n\nL
 	if err := os.WriteFile("cliff.toml", []byte("exclude_paths = [\n  \"file with spaces\",\n]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GH_ERROR", "GraphQL: Could not resolve to a PullRequest with the number of 5214. (repository.pullRequest)")
 	if err := collectNotesCommand("", "notes.json", "cliff.toml", "HEAD~2..HEAD", "owner/repo"); err != nil {
 		t.Fatal(err)
 	}
@@ -117,5 +123,37 @@ printf '%s\n' '{"number":5215,"title":"from GitHub","body":"## Release note\n\nL
 				t.Fatalf("expected %q, got %v", msg, err)
 			}
 		})
+	}
+}
+
+func TestCollectMissingMergePR(t *testing.T) {
+	git := setupMissingPR(t)
+	commitFile := func(path string) {
+		t.Helper()
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", path)
+		git("commit", "-qm", "add "+path)
+	}
+	git("checkout", "-qb", "feature")
+	commitFile("feature.txt")
+	git("checkout", "-q", "main")
+	commitFile("base.txt")
+	git("merge", "--no-ff", "feature", "-m", "Merge pull request #5214 from owner/feature",
+		"-m", "feat: add feature", "-m", "## Release note\n\nNew feature.\n\n## Migration note\n\nEnable feature.")
+
+	prs, err := collectFromGitHub("HEAD^..HEAD", "owner/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prs) != 1 {
+		t.Fatalf("got %d PRs", len(prs))
+	}
+	pr := prs[0]
+	sections := ParsePRBody(pr.Body)
+	if pr.Title != "feat: add feature" || len(pr.Files) != 1 || pr.Files[0] != "feature.txt" ||
+		sections["release note"] != "New feature." || sections["migration note"] != "Enable feature." {
+		t.Fatalf("unexpected merge fallback: %+v", pr)
 	}
 }
