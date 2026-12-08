@@ -3638,6 +3638,13 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 			Attributes: tracing.ResumeAttrs(&pause, &r),
 		})
 
+		// If we did not consume the pause, another handler raced to consume it
+		// first (or a duplicate response was ignored). Exit before enqueuing
+		// discovery so we do not wedge parallel WAIT rounds.
+		if !consumeResult.DidConsume {
+			return nil
+		}
+
 		if shouldEnqueueDiscovery(consumeResult.HasPendingSteps, pause.ParallelMode) {
 			if err := e.maybeResetForceStepPlan(ctx, &md); err != nil {
 				return fmt.Errorf("error resetting force step plan: %w", err)
@@ -3693,12 +3700,6 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 			}
 
 			err = e.queue.Enqueue(ctx, nextItem, e.now(), queue.EnqueueOpts{})
-			// if we did not consume the pause, it implies another handler raced to consume
-			// the pause first. Drop the span and exit and let the other handler write spans.
-			if !consumeResult.DidConsume {
-				nextStepSpan.Drop()
-				return nil
-			}
 
 			if err != nil {
 				if errors.Is(err, queue.ErrQueueItemExists) {
