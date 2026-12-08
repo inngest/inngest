@@ -212,7 +212,7 @@ func (b *LocalBackend) maintenanceLoop() {
 			}
 			nowMS := b.clk.NowMS()
 			_, _ = b.table.PromoteDue(context.Background(), nowMS)
-			_, _ = b.table.UnparkExpired(context.Background(), nowMS)
+			_, _ = b.table.UnparkExpiredLimit(context.Background(), nowMS, 4096)
 			_, _ = b.table.Scavenge(context.Background(), stqueue.ScavengeReq{MaxItems: 128})
 			// the reconcile tick repairs runs whose tracker state disagrees with
 			// the table.  without it a run with an uncounted job keeps its

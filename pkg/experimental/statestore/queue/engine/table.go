@@ -229,7 +229,7 @@ func (st *stripe) markColdDirtyLocked(ptrHash coldqueue.PointerHash) {
 type inTransitColdItem struct {
 	Pointer   queue.PointerKey
 	Item      coldqueue.ColdItem
-	FromSpill bool // true while spillPointerUpToLocked is writing AppendFIFO + ColdIndex off st.mu
+	FromSpill bool // true while spillPointerUpToLocked or spillFutureBatch is writing cold + ColdIndex off st.mu
 }
 
 type pendingColdOpKind uint8
@@ -341,7 +341,7 @@ type Table struct {
 	pendingIdxRetiredMu sync.RWMutex
 	pendingIdxRetired   map[queue.ItemKey][]retiredIdxMask
 	// stormPromotedInFlight tracks items physically written to ColdFIFO by a
-	// storm-mode insertPromotedColdBatchLocked call that subsequently returned
+	// storm-mode insertPromotedColdBatch call that subsequently returned
 	// an error (partial AppendFIFO or PutBatch failure) so retrying PromoteDue
 	// skips them even if they were already claimed+acked or ColdIndex PutBatch
 	// failed. Guarded by coldGateMu; cleared on clean PromoteDue and restore.
@@ -1131,7 +1131,12 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 		t.pendingIdxRetired = make(map[queue.ItemKey][]retiredIdxMask, len(cp))
 	}
 	for _, k := range cp {
-		t.pendingIdxRetired[k.ItemIDHash] = append(t.pendingIdxRetired[k.ItemIDHash], retiredIdxMask{
+		masks := t.pendingIdxRetired[k.ItemIDHash]
+		if n := len(masks); n > 0 && masks[n-1].maxMutLSN == k.MaxMutLSN && masks[n-1].upToEpoch <= retireEpoch {
+			masks[n-1].upToEpoch = retireEpoch
+			continue
+		}
+		t.pendingIdxRetired[k.ItemIDHash] = append(masks, retiredIdxMask{
 			upToEpoch: retireEpoch,
 			maxMutLSN: k.MaxMutLSN,
 		})

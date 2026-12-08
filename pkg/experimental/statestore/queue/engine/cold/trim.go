@@ -3,7 +3,7 @@ package coldqueue
 import (
 	"context"
 	"fmt"
-	"sort"
+	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
@@ -514,33 +514,12 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 		return stats, err
 	}
 
-	s.mu.Lock()
-	if err := s.checkOpenLocked(); err != nil {
+	if isDead == nil {
+		s.mu.Lock()
+		err := s.checkOpenLocked()
 		s.mu.Unlock()
 		return stats, err
 	}
-	if isDead == nil {
-		s.mu.Unlock()
-		return stats, nil
-	}
-	var buckets []wheelBucketKey
-	for wk := range s.wheel {
-		if wk.vshard == vshard && wk.bucketTimeSec <= maxBucketTimeSec {
-			buckets = append(buckets, wk)
-		}
-	}
-	s.mu.Unlock()
-
-	if len(buckets) == 0 {
-		return stats, nil
-	}
-
-	sort.Slice(buckets, func(i, j int) bool {
-		if buckets[i].bucketTimeSec != buckets[j].bucketTimeSec {
-			return buckets[i].bucketTimeSec < buckets[j].bucketTimeSec
-		}
-		return buckets[i].level < buckets[j].level
-	})
 
 	var trimmedBytes int64
 	byteBudgetHit := false
@@ -571,8 +550,38 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 		}
 	}
 
-	for _, wk := range buckets {
-		if budgetHit() {
+	const numWheelLevels = 4
+	minSecs := [numWheelLevels]int64{math.MinInt64, math.MinInt64, math.MinInt64, math.MinInt64}
+	var levelDone [numWheelLevels]bool
+
+	for !budgetHit() {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			s.mu.Unlock()
+			return stats, err
+		}
+		var wk wheelBucketKey
+		found := false
+		for lvl := uint8(0); lvl < numWheelLevels; lvl++ {
+			if levelDone[lvl] {
+				continue
+			}
+			bsec, ok := s.wheelIndexNextLocked(vshard, lvl, minSecs[lvl], maxBucketTimeSec)
+			if !ok {
+				levelDone[lvl] = true
+				continue
+			}
+			if !found || bsec < wk.bucketTimeSec || (bsec == wk.bucketTimeSec && lvl < wk.level) {
+				wk = wheelBucketKey{vshard: vshard, level: lvl, bucketTimeSec: bsec}
+				found = true
+			}
+		}
+		s.mu.Unlock()
+		if !found {
 			break
 		}
 
@@ -920,6 +929,12 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 			s.maybePruneWheelBucketLocked(wb)
 			s.mu.Unlock()
 			break
+		}
+
+		if wk.bucketTimeSec == math.MaxInt64 {
+			levelDone[wk.level] = true
+		} else {
+			minSecs[wk.level] = wk.bucketTimeSec + 1
 		}
 	}
 

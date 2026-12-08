@@ -86,14 +86,30 @@ func (t *Table) spillPointerUpTo(ptr queue.PointerKey, kHot int, persistedLSN ui
 	if t.cold == nil || persistedLSN == 0 {
 		return nil
 	}
+	startGen := t.restoreGen.Load()
 	t.coldGateMu.Lock()
 	defer t.coldGateMu.Unlock()
+	if t.closed.Load() || t.restoreGen.Load() != startGen {
+		return nil
+	}
+	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
+		persistedLSN = cur
+	}
+	if persistedLSN == 0 {
+		return nil
+	}
 	t.drainPendingColdOpsUpToUnderGateLocked(persistedLSN)
 	return t.spillPointerUpToLocked(ptr, kHot, persistedLSN)
 }
 
 func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persistedLSN uint64) error {
-	if t.cold == nil || persistedLSN == 0 {
+	if t.cold == nil || t.closed.Load() || persistedLSN == 0 {
+		return nil
+	}
+	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
+		persistedLSN = cur
+	}
+	if persistedLSN == 0 {
 		return nil
 	}
 	// finalize jobs F stay in the arena.  their bytes come from the F
@@ -1071,133 +1087,293 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 
 // spillFutureUpTo spills far-future / overflow L0 entries with
 // max(EnqueueLSN, LastMutLSN) <= persistedLSN into ColdQueueStore.PutFuture.
-// Serializes each batch with SpillAndCheckpoint and Cancel* via QueueCommit
-// (rank 17) while keeping popped entries in l0.inTransit until PutFuture
-// succeeds so nothing is ever invisible or double-counted.
+// Runs strictly OFF QueueCommit (t.cmu), serializing each batch with
+// SpillAndCheckpoint / RestoreFromCheckpoint / PromoteDue via QueueColdGate
+// (rank 17) and staging items in inTransitCold (FromSpill=true) before
+// PutFuture (mirroring spillPointerUpToLocked) so concurrent Cancel*/Mutate*
+// preserve exact single-accounting-point counts and never cause UAF or
+// double-decrements.
 func (t *Table) spillFutureUpTo(persistedLSN uint64) error {
 	if t.cold == nil || persistedLSN == 0 {
 		return nil
 	}
+	startGen := t.restoreGen.Load()
 	for {
-		t.coldGateMu.Lock()
-		t.cmu.Lock()
-		batch := t.l0.CollectSpillableFuture(256, persistedLSN)
-		if len(batch) == 0 {
-			t.cmu.Unlock()
-			t.coldGateMu.Unlock()
-			return nil
-		}
-		coldItems := make([]coldqueue.ColdItem, 0, len(batch))
-		kept := make([]l0Entry, 0, len(batch))
-		for _, ent := range batch {
-			idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ent.Entry.ArenaHandle, ent.Entry.EncodedLen)
-			if err != nil {
-				t.l0.PutBackInTransit(ent)
-				continue
-			}
-			coldItems = append(coldItems, coldqueue.ColdItem{
-				ItemIDHash:          ent.Entry.ItemIDHash,
-				GroupID:             ent.Entry.GroupID,
-				PointerHash:         ent.Pointer.PointerHash(),
-				AtMS:                ent.Entry.AtMS,
-				EnqueueLSN:          ent.Entry.EnqueueLSN,
-				LastMutLSN:          ent.Entry.mutLSN(),
-				Flags:               ent.Entry.Flags,
-				Attempt:             ent.Entry.Attempt,
-				ScavengeCount:       ent.Entry.ScavengeCount,
-				ProvisionalExpiries: ent.Entry.ProvisionalExpiries,
-				ItemID:              idB,
-				ConstraintKeys:      ckB,
-				Payload:             plB,
-			})
-			kept = append(kept, ent)
-		}
-		if len(coldItems) == 0 {
-			t.cmu.Unlock()
-			t.coldGateMu.Unlock()
-			return nil
-		}
-		hints, err := t.cold.PutFuture(t.vshard, coldItems)
+		err, done := t.spillFutureBatch(persistedLSN, startGen)
 		if err != nil {
-			t.recordColdFatalErr(err)
-			for _, ent := range kept {
-				t.l0.PutBackInTransit(ent)
-			}
-			t.cmu.Unlock()
-			t.coldGateMu.Unlock()
 			return err
 		}
-		t.hasEverSpilled.Store(true)
-		var idxEntries []ColdIndexEntry
-		for i, ent := range kept {
+		if done {
+			return nil
+		}
+	}
+}
+
+func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, bool) {
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	if t.closed.Load() || t.restoreGen.Load() != startGen {
+		return nil, true
+	}
+	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
+		persistedLSN = cur
+	}
+	if persistedLSN == 0 {
+		return nil, true
+	}
+
+	batch := t.l0.CollectSpillableFuture(256, persistedLSN)
+	if len(batch) == 0 {
+		return nil, true
+	}
+
+	type stagedFuture struct {
+		ent l0Entry
+		ci  coldqueue.ColdItem
+	}
+	staged := make([]stagedFuture, 0, len(batch))
+	coldItems := make([]coldqueue.ColdItem, 0, len(batch))
+	var droppedHandles []ArenaHandle
+	hadReadErr := false
+
+	// Return any un-staged l0.inTransit entries back to l0.farFuture on panic.
+	// PutBackInTransit is a no-op for entries already removed by TakeInTransit.
+	allStaged := false
+	defer func() {
+		if allStaged {
+			return
+		}
+		for i := range batch {
+			t.l0.PutBackInTransit(batch[i])
+		}
+	}()
+
+	for _, ent := range batch {
+		ptr := ent.Pointer
+		ptrHash := ptr.PointerHash()
+		st := t.stripeOf(ptr)
+		st.mu.Lock()
+		t.trackerMu.Lock()
+		claimedEnt, stillInTransit := t.l0.TakeInTransit(ent.Entry.ItemIDHash)
+		if !stillInTransit {
+			t.trackerMu.Unlock()
+			st.mu.Unlock()
+			continue
+		}
+		_, _, stillTracked := t.tracker.RemoveItem(claimedEnt.Entry.ItemIDHash)
+		mutLSN := claimedEnt.Entry.mutLSN()
+		canceled := !stillTracked || t.tombstones.IsColdItemDead(
+			ptr.Scope.L4,
+			ptrHash,
+			claimedEnt.Entry.GroupID,
+			claimedEnt.Entry.ItemIDHash,
+			claimedEnt.Entry.EnqueueLSN,
+			mutLSN,
+		)
+		if canceled {
+			t.trackerMu.Unlock()
+			if ps := st.ptrs[ptr]; ps != nil {
+				if ps.l0Count > 0 {
+					ps.l0Count--
+				}
+				t.maybePrunePointerLocked(st, ps)
+			}
+			t.l0ItemCount.Add(-1)
+			t.backlogSize.Add(-1)
+			st.mu.Unlock()
+			droppedHandles = append(droppedHandles, claimedEnt.Entry.ArenaHandle)
+			continue
+		}
+		idB, ckB, plB, readErr := t.arena.ReadPackedItemCopy(claimedEnt.Entry.ArenaHandle, claimedEnt.Entry.EncodedLen)
+		if readErr != nil {
+			hadReadErr = true
+			t.l0.Add(ptr, claimedEnt.Entry, true)
+			_ = t.tracker.Upsert(claimedEnt.Entry.GroupID, JobRef{
+				ItemIDHash:  claimedEnt.Entry.ItemIDHash,
+				PointerHash: ptrHash,
+				AtMS:        claimedEnt.Entry.AtMS,
+				EnqueueLSN:  claimedEnt.Entry.EnqueueLSN,
+				LastMutLSN:  mutLSN,
+				StateFlags:  jobFlagInL0,
+			})
+			t.trackerMu.Unlock()
+			st.mu.Unlock()
+			continue
+		}
+		ci := coldqueue.ColdItem{
+			ItemIDHash:          claimedEnt.Entry.ItemIDHash,
+			GroupID:             claimedEnt.Entry.GroupID,
+			PointerHash:         ptrHash,
+			AtMS:                claimedEnt.Entry.AtMS,
+			EnqueueLSN:          claimedEnt.Entry.EnqueueLSN,
+			LastMutLSN:          mutLSN,
+			Flags:               claimedEnt.Entry.Flags,
+			Attempt:             claimedEnt.Entry.Attempt,
+			ScavengeCount:       claimedEnt.Entry.ScavengeCount,
+			ProvisionalExpiries: claimedEnt.Entry.ProvisionalExpiries,
+			ItemID:              idB,
+			ConstraintKeys:      ckB,
+			Payload:             plB,
+		}
+		ps := t.getOrCreatePointerLocked(st, ptr)
+		if ps.l0Count > 0 {
+			ps.l0Count--
+		}
+		t.l0ItemCount.Add(-1)
+		ps.coldCount++
+		ps.coldWheelCount++
+		if claimedEnt.Entry.AtMS < ps.coldWheelMinAtMS {
+			ps.coldWheelMinAtMS = claimedEnt.Entry.AtMS
+		}
+		t.coldItemCount.Add(1)
+		t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
+			Pointer:   ptr,
+			Item:      ci,
+			FromSpill: true,
+		}
+		t.trackerMu.Unlock()
+		st.mu.Unlock()
+
+		staged = append(staged, stagedFuture{ent: claimedEnt, ci: ci})
+		coldItems = append(coldItems, ci)
+	}
+	allStaged = true
+	for _, h := range droppedHandles {
+		_ = t.arena.Free(h)
+	}
+	if len(coldItems) == 0 {
+		return nil, len(batch) < 256 || hadReadErr
+	}
+
+	rollbackStaged := func() {
+		for _, sf := range staged {
+			ptr := sf.ent.Pointer
+			ptrHash := ptr.PointerHash()
+			ci := sf.ci
+			mutLSN := coldItemMutLSN(&ci)
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			t.trackerMu.Lock()
+			if it, ok := t.inTransitCold[ci.ItemIDHash]; ok && it.FromSpill {
+				delete(t.inTransitCold, ci.ItemIDHash)
+			}
+			dead := t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) ||
+				t.tracker.HasItem(ci.ItemIDHash)
+			if dead {
+				if psCur := st.ptrs[ptr]; psCur != nil {
+					t.decPointerColdCountLocked(psCur, 0, 1, true)
+					t.maybePrunePointerLocked(st, psCur)
+				}
+				t.trackerMu.Unlock()
+				st.mu.Unlock()
+				_ = t.arena.Free(sf.ent.Entry.ArenaHandle)
+				continue
+			}
+			_ = t.tracker.EnsureCapacity(1)
+			psCur := t.getOrCreatePointerLocked(st, ptr)
+			if added, _ := t.l0.Add(ptr, sf.ent.Entry, true); added {
+				t.decPointerColdCountLocked(psCur, 0, 1, false)
+				psCur.l0Count++
+				t.l0ItemCount.Add(1)
+				_ = t.tracker.Upsert(ci.GroupID, JobRef{
+					ItemIDHash:  ci.ItemIDHash,
+					PointerHash: ptrHash,
+					AtMS:        ci.AtMS,
+					EnqueueLSN:  ci.EnqueueLSN,
+					LastMutLSN:  mutLSN,
+					StateFlags:  jobFlagInL0,
+				})
+				t.trackerMu.Unlock()
+				st.mu.Unlock()
+			} else {
+				t.decPointerColdCountLocked(psCur, 0, 1, true)
+				t.maybePrunePointerLocked(st, psCur)
+				t.trackerMu.Unlock()
+				st.mu.Unlock()
+				_ = t.arena.Free(sf.ent.Entry.ArenaHandle)
+			}
+		}
+	}
+	cleanupStaged := func() {
+		t.trackerMu.Lock()
+		for i := range staged {
+			id := staged[i].ci.ItemIDHash
+			if it, ok := t.inTransitCold[id]; ok && it.FromSpill {
+				delete(t.inTransitCold, id)
+			}
+		}
+		t.trackerMu.Unlock()
+		var dirtyPtrs map[queue.PointerKey]struct{}
+		for i := range staged {
+			_ = t.arena.Free(staged[i].ent.Entry.ArenaHandle)
+			ptr := staged[i].ent.Pointer
+			ci := &staged[i].ci
+			if t.tombstones.IsColdItemDead(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci)) {
+				if dirtyPtrs == nil {
+					dirtyPtrs = make(map[queue.PointerKey]struct{}, 4)
+				}
+				dirtyPtrs[ptr] = struct{}{}
+			}
+		}
+		for ptr := range dirtyPtrs {
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			st.markColdDirtyLocked(ptr.PointerHash())
+			st.mu.Unlock()
+		}
+	}
+
+	putAppended := false
+	putDone := false
+	defer func() {
+		if !putDone {
+			if putAppended {
+				cleanupStaged()
+			} else {
+				rollbackStaged()
+			}
+		}
+	}()
+
+	hints, err := t.cold.PutFuture(t.vshard, coldItems)
+	if err != nil {
+		t.recordColdFatalErr(err)
+		rollbackStaged()
+		putDone = true
+		return err, true
+	}
+	putAppended = true
+	t.hasEverSpilled.Store(true)
+
+	var putErr error
+	if t.coldIdx != nil {
+		idxEntries := make([]ColdIndexEntry, len(staged))
+		for i := range staged {
+			ci := &staged[i].ci
 			var hint coldqueue.ColdLocHint
 			if i < len(hints) {
 				hint = hints[i]
 			}
-			ptrHash := ent.Pointer.PointerHash()
-			st := t.stripeOf(ent.Pointer)
-			st.mu.Lock()
-			t.trackerMu.Lock()
-			claimedEnt, stillInTransit := t.l0.TakeInTransit(ent.Entry.ItemIDHash)
-			if !stillInTransit {
-				t.trackerMu.Unlock()
-				st.mu.Unlock()
-				continue
-			}
-			_, _, stillTracked := t.tracker.RemoveItem(claimedEnt.Entry.ItemIDHash)
-			ps := t.getOrCreatePointerLocked(st, claimedEnt.Pointer)
-			if ps.l0Count > 0 {
-				ps.l0Count--
-			}
-			t.l0ItemCount.Add(-1)
-			mutLSN := claimedEnt.Entry.mutLSN()
-			canceled := !stillTracked || t.tombstones.IsColdItemDead(
-				claimedEnt.Pointer.Scope.L4,
-				ptrHash,
-				claimedEnt.Entry.GroupID,
-				claimedEnt.Entry.ItemIDHash,
-				claimedEnt.Entry.EnqueueLSN,
-				mutLSN,
-			)
-			if canceled {
-				t.trackerMu.Unlock()
-				t.backlogSize.Add(-1)
-				st.markColdDirtyLocked(ptrHash)
-				t.maybePrunePointerLocked(st, ps)
-				st.mu.Unlock()
-				_ = t.arena.Free(claimedEnt.Entry.ArenaHandle)
-				continue
-			}
-			ps.coldCount++
-			ps.coldWheelCount++
-			if claimedEnt.Entry.AtMS < ps.coldWheelMinAtMS {
-				ps.coldWheelMinAtMS = claimedEnt.Entry.AtMS
-			}
-			t.coldItemCount.Add(1)
-			idxEntries = append(idxEntries, ColdIndexEntry{
-				ItemIDHash:  claimedEnt.Entry.ItemIDHash,
-				GroupID:     claimedEnt.Entry.GroupID,
-				PointerHash: ptrHash,
-				AtMS:        claimedEnt.Entry.AtMS,
-				EnqueueLSN:  claimedEnt.Entry.EnqueueLSN,
-				MutLSN:      mutLSN,
+			idxEntries[i] = ColdIndexEntry{
+				ItemIDHash:  ci.ItemIDHash,
+				GroupID:     ci.GroupID,
+				PointerHash: ci.PointerHash,
+				AtMS:        ci.AtMS,
+				EnqueueLSN:  ci.EnqueueLSN,
+				MutLSN:      coldItemMutLSN(ci),
 				ColdLoc:     hint,
 				IsWheel:     true,
-				ItemID:      coldItems[i].ItemID,
-			})
-			t.trackerMu.Unlock()
-			st.mu.Unlock()
-			_ = t.arena.Free(claimedEnt.Entry.ArenaHandle)
-		}
-		if t.coldIdx != nil && len(idxEntries) > 0 {
-			if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries); putErr != nil {
-				t.recordColdIdxFatalErr(putErr)
-				t.cmu.Unlock()
-				t.coldGateMu.Unlock()
-				return putErr
+				ItemID:      ci.ItemID,
 			}
 		}
-		t.cmu.Unlock()
-		t.coldGateMu.Unlock()
+		if putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries); putErr != nil {
+			t.recordColdIdxFatalErr(putErr)
+		}
 	}
+	cleanupStaged()
+	putDone = true
+	if putErr != nil {
+		return putErr, true
+	}
+	return nil, len(batch) < 256 || hadReadErr
 }

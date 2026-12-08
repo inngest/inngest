@@ -431,7 +431,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 				if shardCtx.Err() != nil || ms.queue.IsFenced() {
 					return nil
 				}
-				if _, uErr := tbl.UnparkExpired(shardCtx, nowMS); uErr != nil && !isIgnorableQueueLoopErr(uErr) {
+				if _, uErr := tbl.UnparkExpiredLimit(shardCtx, nowMS, 4096); uErr != nil && !isIgnorableQueueLoopErr(uErr) {
 					slog.Warn("cluster: queue UnparkExpired failed",
 						"node_id", n.cfg.NodeID,
 						"shard_id", ms.shardID,

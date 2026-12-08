@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sort"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
@@ -70,6 +69,7 @@ func (s *ODirectFIFOWheelStore) getOrCreateWheelBucketLocked(vshard VShardID, le
 			nextSeqNum:    nextSeq,
 		}
 		s.wheel[wk] = wb
+		s.wheelIndexInsertLocked(vshard, level, bucketSec)
 	}
 	return wb
 }
@@ -99,6 +99,7 @@ func (s *ODirectFIFOWheelStore) maybePruneWheelBucketLocked(wb *wheelBucketState
 			}
 		}
 		delete(s.wheel, wk)
+		s.wheelIndexDeleteLocked(wb.vshard, wb.level, wb.bucketTimeSec)
 	}
 }
 
@@ -538,22 +539,19 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 		return false
 	}
 
-	// Collect eligible bucket keys sorted ascending.
-	s.mu.Lock()
-	if err := s.checkOpenLocked(); err != nil {
-		s.mu.Unlock()
-		return cascadedItems, cascadedBytes, false, err
-	}
-	var bucketSecs []int64
-	for wk := range s.wheel {
-		if wk.vshard == vshard && wk.level == srcLevel && wk.bucketTimeSec <= maxBucketSec {
-			bucketSecs = append(bucketSecs, wk.bucketTimeSec)
+	minSec := int64(math.MinInt64)
+	for {
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			s.mu.Unlock()
+			return cascadedItems, cascadedBytes, false, err
 		}
-	}
-	s.mu.Unlock()
-	sort.Slice(bucketSecs, func(i, j int) bool { return bucketSecs[i] < bucketSecs[j] })
+		bsec, ok := s.wheelIndexNextLocked(vshard, srcLevel, minSec, maxBucketSec)
+		s.mu.Unlock()
+		if !ok {
+			return cascadedItems, cascadedBytes, false, nil
+		}
 
-	for _, bsec := range bucketSecs {
 		for {
 			if err := ctx.Err(); err != nil {
 				return cascadedItems, cascadedBytes, false, err
@@ -1025,8 +1023,12 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 			s.mu.Unlock()
 			break
 		}
+
+		if bsec == math.MaxInt64 {
+			return cascadedItems, cascadedBytes, false, nil
+		}
+		minSec = bsec + 1
 	}
-	return cascadedItems, cascadedBytes, false, nil
 }
 
 func (s *ODirectFIFOWheelStore) promoteDueLevel(
@@ -1057,32 +1059,39 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 		return false
 	}
 
-	s.mu.Lock()
-	if err := s.checkOpenLocked(); err != nil {
-		s.mu.Unlock()
-		return 0, false, err
-	}
-	type bucketInfo struct {
-		sec       int64
-		stormMode bool
-	}
-	var buckets []bucketInfo
-	for wk, wb := range s.wheel {
-		if wk.vshard == vshard && wk.level == level && wk.bucketTimeSec <= deadlineSec {
-			totalBytes := computeWheelTier2BytesLocked(wb)
-			buckets = append(buckets, bucketInfo{
-				sec:       wk.bucketTimeSec,
-				stormMode: level == WheelLevelL1 && totalBytes >= s.stormThresholdBytes,
-			})
-		}
-	}
-	s.mu.Unlock()
-	sort.Slice(buckets, func(i, j int) bool { return buckets[i].sec < buckets[j].sec })
-
-	for _, binfo := range buckets {
-		if budgetHit() {
+	minSec := int64(math.MinInt64)
+	first := true
+	for {
+		if !first && budgetHit() {
 			break
 		}
+		s.mu.Lock()
+		if err := s.checkOpenLocked(); err != nil {
+			s.mu.Unlock()
+			return promotedBytes, byteBudgetHit, err
+		}
+		if budgetHit() {
+			s.mu.Unlock()
+			break
+		}
+		first = false
+		bsec, ok := s.wheelIndexNextLocked(vshard, level, minSec, deadlineSec)
+		if !ok {
+			s.mu.Unlock()
+			break
+		}
+		wb := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bsec}]
+		if wb == nil {
+			s.mu.Unlock()
+			if bsec == math.MaxInt64 {
+				break
+			}
+			minSec = bsec + 1
+			continue
+		}
+		stormMode := level == WheelLevelL1 && computeWheelTier2BytesLocked(wb) >= s.stormThresholdBytes
+		s.mu.Unlock()
+
 		if err := func() (retErr error) {
 			var deferredSameBucket []ColdItem
 			reinsertDeferred := func() error {
@@ -1121,7 +1130,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					s.mu.Unlock()
 					return err
 				}
-				wb := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: binfo.sec}]
+				wb := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bsec}]
 				if wb == nil {
 					s.mu.Unlock()
 					break
@@ -1254,7 +1263,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 
 					// Invoke onDue OUTSIDE s.mu so callbacks can safely call AppendFIFO!
 					if len(dueBatch) > 0 {
-						if err := onDue(dueBatch, binfo.stormMode); err != nil {
+						if err := onDue(dueBatch, stormMode); err != nil {
 							s.mu.Lock()
 							if s.resetGen == snapGen {
 								if m, ok := s.blocks[blockID]; ok && m == origMeta {
@@ -1294,7 +1303,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					// Re-insert any items whose AtMS > deadlineMS into L0 (1s buckets).
 					for _, fit := range futureItems {
 						fsec := bucketTimeSecFor(WheelLevelL0, fit.AtMS)
-						if level == WheelLevelL0 && fsec == binfo.sec {
+						if level == WheelLevelL0 && fsec == bsec {
 							deferredSameBucket = append(deferredSameBucket, fit)
 							continue
 						}
@@ -1384,7 +1393,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					}
 
 					if len(dueBatch) > 0 {
-						if err := onDue(dueBatch, binfo.stormMode); err != nil {
+						if err := onDue(dueBatch, stormMode); err != nil {
 							s.mu.Lock()
 							slab.popping = false
 							slab.popDone = nil
@@ -1408,7 +1417,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					}
 					for _, fit := range futureItems {
 						fsec := bucketTimeSecFor(WheelLevelL0, fit.AtMS)
-						if level == WheelLevelL0 && fsec == binfo.sec {
+						if level == WheelLevelL0 && fsec == bsec {
 							deferredSameBucket = append(deferredSameBucket, fit)
 							continue
 						}
@@ -1418,7 +1427,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 							return err
 						}
 					}
-					if curWB := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: binfo.sec}]; curWB != nil && curWB.staging == slab {
+					if curWB := s.wheel[wheelBucketKey{vshard: vshard, level: level, bucketTimeSec: bsec}]; curWB != nil && curWB.staging == slab {
 						if newConsumedIdx > slab.consumedIdx {
 							slab.consumedIdx = newConsumedIdx
 						}
@@ -1441,6 +1450,13 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 		}(); err != nil {
 			return promotedBytes, byteBudgetHit, err
 		}
+
+		// Advancing strictly past bsec ensures deferredSameBucket items
+		// re-inserted into L0 bucket bsec never cause promoteDueLevel to loop.
+		if bsec == math.MaxInt64 {
+			break
+		}
+		minSec = bsec + 1
 	}
 
 	return promotedBytes, byteBudgetHit, nil

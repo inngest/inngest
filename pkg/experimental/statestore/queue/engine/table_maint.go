@@ -161,6 +161,12 @@ func (t *Table) CollectExpiredParks(nowMS int64) []queue.PointerKey {
 	return t.l0.CollectExpiredParks(nowMS)
 }
 
+// CollectExpiredParksLimit returns up to maxItems earliest parked pointers
+// whose WakeAtMS <= nowMS (all if maxItems <= 0) without mutating state (pure read).
+func (t *Table) CollectExpiredParksLimit(nowMS int64, maxItems int) []queue.PointerKey {
+	return t.l0.CollectExpiredParksLimit(nowMS, maxItems)
+}
+
 // maxUnparkExpiredBatch bounds the number of OpUnparkBucket mutations per WAL
 // record so huge expired-park sweeps stay well below the 32 MiB WAL record cap.
 const maxUnparkExpiredBatch = 4096
@@ -169,6 +175,14 @@ const maxUnparkExpiredBatch = 4096
 // pointer whose WakeAtMS <= nowMS, chunking large sweeps into bounded WAL
 // batches of at most maxUnparkExpiredBatch pointers each.
 func (t *Table) UnparkExpired(ctx context.Context, nowMS int64) (int, error) {
+	return t.UnparkExpiredLimit(ctx, nowMS, 0)
+}
+
+// UnparkExpiredLimit stages explicit OpUnparkBucket WAL records for up to
+// maxPointers earliest parked pointers whose WakeAtMS <= nowMS (all expired
+// pointers when maxPointers <= 0), chunking large sweeps into bounded WAL
+// batches of at most maxUnparkExpiredBatch pointers each.
+func (t *Table) UnparkExpiredLimit(ctx context.Context, nowMS int64, maxPointers int) (int, error) {
 	if t.closed.Load() {
 		return 0, queue.ErrClosed
 	}
@@ -180,7 +194,7 @@ func (t *Table) UnparkExpired(ctx context.Context, nowMS int64) (int, error) {
 	if floor := t.lastAppliedNowMS.Load(); floor > nowMS {
 		nowMS = floor
 	}
-	expired := t.l0.CollectExpiredParks(nowMS)
+	expired := t.l0.CollectExpiredParksLimit(nowMS, maxPointers)
 	if len(expired) == 0 {
 		return 0, nil
 	}

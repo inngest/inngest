@@ -549,6 +549,8 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 		}
 	}
 
+	s.rebuildWheelIndexLocked()
+
 	return nil
 }
 
@@ -564,6 +566,7 @@ func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
 	s.popWatermarkBlockEpoch = make(map[ptrLaneKey]uint64)
 	s.popWatermarkSharedEpoch = make(map[ptrLaneKey]uint64)
 	s.wheel = make(map[wheelBucketKey]*wheelBucketState)
+	s.wheelIndex = make(map[wheelLevelKey]*wheelSecTree)
 	s.wheelSeqWatermarks = make(map[wheelBucketKey]uint64)
 	s.wheelSeqWatermarkBlockEpoch = make(map[wheelBucketKey]uint64)
 	s.activeSharedFIFO = make(map[sharedActiveKey]*sharedBlockWriter)

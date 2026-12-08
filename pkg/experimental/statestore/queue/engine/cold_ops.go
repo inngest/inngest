@@ -228,8 +228,9 @@ func (t *Table) tryDrainPendingColdOps() {
 // L0 Promotion, Cold Spill/Refill & Checkpoint/Restore
 // ============================================================================
 
-// PromoteDue promotes all due L0 items (AtMS <= nowMS + 5s) into their pointer
-// HeadWindows and advances ColdQueueStore's disk timing wheel when configured.
+// PromoteDue promotes up to DefaultMaxL0PromoteBatch due L0 items
+// (AtMS <= nowMS + 5s) into their pointer HeadWindows and advances
+// ColdQueueStore's disk timing wheel when configured.
 func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 	if t.closed.Load() {
 		return 0, queue.ErrClosed
@@ -238,30 +239,34 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		nowMS = floor
 	}
 	horizonMS := nowMS + L0ImmediateHorizonMS
-	due := t.l0.CollectDueL0(horizonMS)
+	due := t.l0.CollectDueL0Limit(horizonMS, DefaultMaxL0PromoteBatch)
 	if len(due) > 0 {
 		sim.BuggifyYield("queue.l0.after_detach")
 	}
 	promoted := 0
-	for _, ent := range due {
-		if t.insertPromotedL0Entry(ent) {
-			promoted++
+	if len(due) > 0 {
+		n, err := t.insertPromotedL0Batch(ctx, due)
+		promoted += n
+		if err != nil {
+			return promoted, err
 		}
 	}
 
 	if t.cold != nil {
-		var coldEvents []queue.ReadyEvent
 		var promotedDelKeys []ColdIndexDeleteKey
 		t.coldGateMu.Lock()
+		if t.closed.Load() {
+			t.coldGateMu.Unlock()
+			return promoted, queue.ErrClosed
+		}
 		t.drainPendingColdOpsUnderGateLocked()
-		t.cmu.Lock()
 		tombCheck := t.makeWheelCopyCheck()
 		if len(t.stormPromotedInFlight) > 0 {
 			baseCheck := tombCheck
 			tombCheck = func(ci *coldqueue.ColdItem) bool {
 				if prevMut, inFlight := t.stormPromotedInFlight[ci.ItemIDHash]; inFlight && prevMut >= coldItemMutLSN(ci) {
 					// Already moved to ColdFIFO on a prior failed storm attempt;
-					// let insertPromotedColdBatchLocked skip it cleanly without
+					// let insertPromotedColdBatch skip it cleanly without
 					// double-decrementing coldWheelCount/coldCount/backlogSize.
 					return false
 				}
@@ -274,7 +279,7 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 			PromoteDeadlineMS: horizonMS,
 		}
 		onDue := func(batch []coldqueue.ColdItem, stormMode bool) error {
-			n, bErr := t.insertPromotedColdBatchLocked(batch, stormMode, &coldEvents, &promotedDelKeys)
+			n, bErr := t.insertPromotedColdBatch(batch, stormMode, &promotedDelKeys)
 			promoted += n
 			return bErr
 		}
@@ -282,20 +287,26 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		if ms, ok := t.cold.(coldqueue.ColdMaintenanceStore); ok {
 			awStats, awErr := ms.AdvanceWheelWithStats(ctx, t.vshard, nowMS, budget, tombCheck, onDue)
 			err = awErr
-			for ptrHash, skippedN := range awStats.SkippedByPtr {
-				if skippedN <= 0 {
-					continue
-				}
-				if ptr, hasPtr := t.ptrReg.Lookup(ptrHash); hasPtr {
-					st := t.stripeOf(ptr)
-					st.mu.Lock()
-					if ps := st.ptrs[ptr]; ps != nil {
-						t.decPointerColdCountLocked(ps, 0, skippedN, true)
-						t.updatePointerReadinessLocked(ps, &coldEvents)
-						t.maybePrunePointerLocked(st, ps)
+			if len(awStats.SkippedByPtr) > 0 {
+				var skipEvents []queue.ReadyEvent
+				t.cmu.Lock()
+				for ptrHash, skippedN := range awStats.SkippedByPtr {
+					if skippedN <= 0 {
+						continue
 					}
-					st.mu.Unlock()
+					if ptr, hasPtr := t.ptrReg.Lookup(ptrHash); hasPtr {
+						st := t.stripeOf(ptr)
+						st.mu.Lock()
+						if ps := st.ptrs[ptr]; ps != nil {
+							t.decPointerColdCountLocked(ps, 0, skippedN, true)
+							t.updatePointerReadinessLocked(ps, &skipEvents)
+							t.maybePrunePointerLocked(st, ps)
+						}
+						st.mu.Unlock()
+					}
 				}
+				t.emitEvents(skipEvents)
+				t.cmu.Unlock()
 			}
 			if len(awStats.SkippedKeys) > 0 {
 				promotedDelKeys = append(promotedDelKeys, coldIndexDeleteKeysFromColdKeys(awStats.SkippedKeys)...)
@@ -306,9 +317,7 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		if err == nil && len(t.stormPromotedInFlight) > 0 {
 			clear(t.stormPromotedInFlight)
 		}
-		t.cmu.Unlock()
 		t.queuePendingIdxDeletesLocked(promotedDelKeys)
-		t.emitEvents(coldEvents)
 		t.coldGateMu.Unlock()
 		if err != nil {
 			t.recordColdFatalErr(err)
@@ -318,100 +327,302 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 	return promoted, nil
 }
 
+const maxL0PromoteStripeChunk = 256
+
 func (t *Table) promoteDueForPointer(ptr queue.PointerKey, horizonMS int64) int {
 	due := t.l0.CollectDueForPointer(ptr, horizonMS)
 	if len(due) > 0 {
 		sim.BuggifyYield("queue.l0.after_detach")
 	}
-	promoted := 0
-	for _, ent := range due {
-		if t.insertPromotedL0Entry(ent) {
-			promoted++
-		}
+	if len(due) == 0 {
+		return 0
 	}
+	promoted, _ := t.insertPromotedL0Batch(nil, due)
 	return promoted
 }
 
-func (t *Table) insertPromotedL0Entry(ent l0Entry) bool {
-	var events []queue.ReadyEvent
+// insertPromotedL0Batch groups detached L0 entries by stripe and promotes them
+// in bounded chunks (<= maxL0PromoteStripeChunk) per QueueCommit hold. If ctx
+// cancels between chunks, any remaining unclaimed in-transit entries are
+// returned to L0 so nothing is stranded.
+func (t *Table) insertPromotedL0Batch(ctx context.Context, due []l0Entry) (int, error) {
+	if len(due) == 0 {
+		return 0, nil
+	}
+	if len(due) == 1 {
+		if ctx != nil && ctx.Err() != nil {
+			t.l0.PutBackInTransitToL0(due[0])
+			return 0, ctx.Err()
+		}
+		var idsArr [1]queue.ItemKey
+		var claimedArr [1]l0Entry
+		var eventsArr [1]queue.ReadyEvent
+		idsBuf := idsArr[:0]
+		claimedBuf := claimedArr[:0]
+		eventsBuf := eventsArr[:0]
+		n := t.insertPromotedL0StripeChunk(due[0].Pointer.StripeIndex(), due, &idsBuf, &claimedBuf, &eventsBuf)
+		return n, nil
+	}
+
+	var counts [queue.StripeCount]int
+	activeStripes := 0
+	for i := range due {
+		si := due[i].Pointer.StripeIndex()
+		if counts[si] == 0 {
+			activeStripes++
+		}
+		counts[si]++
+	}
+
+	bufCap := len(due)
+	if bufCap > maxL0PromoteStripeChunk {
+		bufCap = maxL0PromoteStripeChunk
+	}
+	idsBuf := make([]queue.ItemKey, 0, bufCap)
+	claimedBuf := make([]l0Entry, 0, bufCap)
+	eventsBuf := make([]queue.ReadyEvent, 0, 8)
+
+	promoted := 0
+	if activeStripes == 1 {
+		si := due[0].Pointer.StripeIndex()
+		for off := 0; off < len(due); off += maxL0PromoteStripeChunk {
+			if ctx != nil && ctx.Err() != nil {
+				t.l0.PutBackInTransitToL0Batch(due[off:])
+				return promoted, ctx.Err()
+			}
+			end := off + maxL0PromoteStripeChunk
+			if end > len(due) {
+				end = len(due)
+			}
+			promoted += t.insertPromotedL0StripeChunk(si, due[off:end], &idsBuf, &claimedBuf, &eventsBuf)
+		}
+		return promoted, nil
+	}
+
+	var offsets [queue.StripeCount]int
+	var ends [queue.StripeCount]int
+	var stripeOrder [queue.StripeCount]uint8
+	numStripes := 0
+	pos := 0
+	for s := 0; s < queue.StripeCount; s++ {
+		if counts[s] > 0 {
+			offsets[s] = pos
+			ends[s] = pos + counts[s]
+			pos += counts[s]
+			stripeOrder[numStripes] = uint8(s)
+			numStripes++
+		}
+	}
+	grouped := make([]l0Entry, len(due))
+	writePos := offsets
+	for i := range due {
+		si := due[i].Pointer.StripeIndex()
+		grouped[writePos[si]] = due[i]
+		writePos[si]++
+	}
+
+	for k := 0; k < numStripes; k++ {
+		si := stripeOrder[k]
+		start, stop := offsets[si], ends[si]
+		for off := start; off < stop; off += maxL0PromoteStripeChunk {
+			if ctx != nil && ctx.Err() != nil {
+				t.l0.PutBackInTransitToL0Batch(grouped[off:])
+				return promoted, ctx.Err()
+			}
+			end := off + maxL0PromoteStripeChunk
+			if end > stop {
+				end = stop
+			}
+			promoted += t.insertPromotedL0StripeChunk(si, grouped[off:end], &idsBuf, &claimedBuf, &eventsBuf)
+		}
+	}
+	return promoted, nil
+}
+
+func (t *Table) insertPromotedL0StripeChunk(
+	stripeIdx uint8,
+	chunk []l0Entry,
+	idsBuf *[]queue.ItemKey,
+	claimedBuf *[]l0Entry,
+	eventsBuf *[]queue.ReadyEvent,
+) int {
+	ids := (*idsBuf)[:0]
+	for i := range chunk {
+		ids = append(ids, chunk[i].Entry.ItemIDHash)
+	}
+	*idsBuf = ids
+
+	claimed := (*claimedBuf)[:0]
+	events := (*eventsBuf)[:0]
+
 	t.cmu.Lock()
-	st := t.stripeOf(ent.Pointer)
+	if t.closed.Load() {
+		t.cmu.Unlock()
+		return 0
+	}
+	st := &t.stripes[stripeIdx]
 	st.mu.Lock()
 
-	// Atomically claim the in-transit L0 entry under QueueCommit -> QueueStripe -> QueueTracker -> QueueWheel.
-	// If a concurrent Cancel or Claim already removed it during queue.l0.after_detach,
-	// TakeInTransit returns false and we must NOT double-free or double-decrement.
+	// Atomically claim all in-transit L0 entries in this stripe chunk under
+	// QueueCommit [18] -> QueueStripe [19] -> QueueTracker [21] -> QueueWheel [22].
+	// If a concurrent Cancel or Claim already removed an item during
+	// queue.l0.after_detach, TakeInTransitBatch skips it so we never double-free
+	// or double-decrement.
 	t.trackerMu.Lock()
-	claimedEnt, stillInTransit := t.l0.TakeInTransit(ent.Entry.ItemIDHash)
-	if !stillInTransit {
+	claimed = t.l0.TakeInTransitBatch(ids, claimed)
+	*claimedBuf = claimed
+	if len(claimed) == 0 {
 		t.trackerMu.Unlock()
 		st.mu.Unlock()
 		t.cmu.Unlock()
-		return false
+		return 0
 	}
-	ps := t.getOrCreatePointerLocked(st, claimedEnt.Pointer)
-	if ps.l0Count > 0 {
-		ps.l0Count--
-	}
-	t.l0ItemCount.Add(-1)
 
-	_, _, stillTracked := t.tracker.GetByItem(claimedEnt.Entry.ItemIDHash)
-	canceled := !stillTracked
-	if !canceled && t.tombstones.HasAny() {
-		canceled = t.tombstones.IsColdItemCanceled(
-			claimedEnt.Pointer.Scope.L4,
-			claimedEnt.Pointer.PointerHash(),
-			claimedEnt.Entry.GroupID,
-			claimedEnt.Entry.ItemIDHash,
-			claimedEnt.Entry.EnqueueLSN,
-		)
-	}
-	if canceled {
-		if stillTracked {
-			t.tracker.RemoveItem(claimedEnt.Entry.ItemIDHash)
+	hasTombstones := t.tombstones.HasAny()
+	var (
+		promoted    int
+		l0Dec       int64
+		hotInc      int64
+		backlogDec  int64
+		needsPrune  bool
+		toFree      []ArenaHandle
+		touchedArr  [8]*pointerState
+		touchedList = touchedArr[:0]
+		touchedSet  map[*pointerState]struct{}
+	)
+	markTouched := func(ps *pointerState) {
+		if touchedSet != nil {
+			if _, ok := touchedSet[ps]; !ok {
+				touchedSet[ps] = struct{}{}
+				touchedList = append(touchedList, ps)
+			}
+			return
 		}
-		t.trackerMu.Unlock()
-		_ = t.arena.Free(claimedEnt.Entry.ArenaHandle)
-		t.backlogSize.Add(-1)
-		t.updatePointerReadinessLocked(ps, &events)
-		t.maybePrunePointerLocked(st, ps)
-		st.mu.Unlock()
-		t.emitEvents(events)
-		t.cmu.Unlock()
-		return false
+		for _, existing := range touchedList {
+			if existing == ps {
+				return
+			}
+		}
+		if len(touchedList) < len(touchedArr) {
+			touchedList = append(touchedList, ps)
+			return
+		}
+		touchedSet = make(map[*pointerState]struct{}, 16)
+		for _, existing := range touchedList {
+			touchedSet[existing] = struct{}{}
+		}
+		touchedSet[ps] = struct{}{}
+		touchedList = append(touchedList, ps)
 	}
 
-	if !ps.hw.Insert(claimedEnt.Entry) {
-		t.trackerMu.Unlock()
-		_ = t.arena.Free(claimedEnt.Entry.ArenaHandle)
-		t.backlogSize.Add(-1)
-		t.maybePrunePointerLocked(st, ps)
-		st.mu.Unlock()
-		t.cmu.Unlock()
-		return false
+	for i := range claimed {
+		claimedEnt := claimed[i]
+		ps := t.getOrCreatePointerLocked(st, claimedEnt.Pointer)
+		if ps.l0Count > 0 {
+			ps.l0Count--
+		}
+		l0Dec++
+
+		_, _, stillTracked := t.tracker.GetByItem(claimedEnt.Entry.ItemIDHash)
+		canceled := !stillTracked
+		if !canceled && hasTombstones && !isFinalizeJob(claimedEnt.Entry.Flags, claimedEnt.Pointer, claimedEnt.Entry.GroupID, claimedEnt.Entry.ItemIDHash) {
+			canceled = t.tombstones.IsColdItemCanceled(
+				claimedEnt.Pointer.Scope.L4,
+				claimedEnt.Pointer.PointerHash(),
+				claimedEnt.Entry.GroupID,
+				claimedEnt.Entry.ItemIDHash,
+				claimedEnt.Entry.EnqueueLSN,
+			)
+		}
+		if canceled {
+			if stillTracked {
+				t.tracker.RemoveItem(claimedEnt.Entry.ItemIDHash)
+			}
+			toFree = append(toFree, claimedEnt.Entry.ArenaHandle)
+			backlogDec++
+			needsPrune = true
+			markTouched(ps)
+			continue
+		}
+
+		if !ps.hw.Insert(claimedEnt.Entry) {
+			toFree = append(toFree, claimedEnt.Entry.ArenaHandle)
+			backlogDec++
+			needsPrune = true
+			markTouched(ps)
+			continue
+		}
+		hotInc++
+		promoted++
+		t.tracker.UpdateItem(claimedEnt.Entry.ItemIDHash, func(ref *JobRef) {
+			ref.StateFlags = jobFlagInHot
+		})
+		markTouched(ps)
 	}
-	t.hotItemCount.Add(1)
-	t.tracker.UpdateItem(claimedEnt.Entry.ItemIDHash, func(ref *JobRef) {
-		ref.StateFlags = jobFlagInHot
-	})
+	if l0Dec != 0 {
+		t.l0ItemCount.Add(-l0Dec)
+	}
+	if hotInc != 0 {
+		t.hotItemCount.Add(hotInc)
+	}
 	t.trackerMu.Unlock()
 
-	t.updatePointerReadinessLocked(ps, &events)
+	for _, h := range toFree {
+		_ = t.arena.Free(h)
+	}
+	if backlogDec != 0 {
+		t.backlogSize.Add(-backlogDec)
+	}
+	for _, ps := range touchedList {
+		t.updatePointerReadinessLocked(ps, &events)
+		if needsPrune {
+			t.maybePrunePointerLocked(st, ps)
+		}
+	}
 	st.mu.Unlock()
 	t.emitEvents(events)
 	t.cmu.Unlock()
-	return true
+	*eventsBuf = events
+	return promoted
 }
 
-// insertPromotedColdBatchLocked promotes due wheel items into hot HeadWindows
+// retirePendingIdxMasksLocked masks ColdIndex entries in memory while cmu is
+// still held so a freshly-promoted hot item that is immediately claimed and
+// acked before PromoteDue finishes calling queuePendingIdxDeletesLocked can
+// never reappear as a ghost item in ColdIndex lookups. Caller locks coldGateMu
+// and cmu.
+func (t *Table) retirePendingIdxMasksLocked(keys []ColdIndexDeleteKey) {
+	if t.coldIdx == nil || len(keys) == 0 {
+		return
+	}
+	curEpoch := t.currentSpillEpoch.Load()
+	t.pendingIdxRetiredMu.Lock()
+	if t.pendingIdxRetired == nil {
+		t.pendingIdxRetired = make(map[queue.ItemKey][]retiredIdxMask, len(keys))
+	}
+	for _, k := range keys {
+		t.pendingIdxRetired[k.ItemIDHash] = append(t.pendingIdxRetired[k.ItemIDHash], retiredIdxMask{
+			upToEpoch: curEpoch,
+			maxMutLSN: k.MaxMutLSN,
+		})
+	}
+	t.pendingIdxRetiredMu.Unlock()
+	t.hasPendingIdxDeletes.Store(true)
+}
+
+// insertPromotedColdBatch promotes due wheel items into hot HeadWindows
 // (and, when stormMode is true, caps per-pointer HeadWindow insertions at K_hot
 // while streaming excess due items directly into ColdFIFO via AppendFIFO with
 // zero hot Arena allocations).
 //
+// All disk I/O (ColdIndex lookups, storm-mode AppendFIFO + PutBatch) and Arena
+// pre-allocations run strictly OFF QueueCommit (t.cmu); t.cmu is acquired only
+// for the fast RAM HeadWindow/accounting/ReadyEvent commit phase.
+//
 // In non-storm mode, returning ErrArenaFull before any mutation ensures
 // ColdQueueStore.AdvanceWheel does NOT consume or retire the wheel segment.
-// Caller locks coldGateMu and cmu (QueueCommit).
-func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormMode bool, events *[]queue.ReadyEvent, delKeys *[]ColdIndexDeleteKey) (int, error) {
+// Caller locks coldGateMu (QueueColdGate) and MUST NOT lock cmu (QueueCommit).
+func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bool, delKeys *[]ColdIndexDeleteKey) (int, error) {
 	type livePromo struct {
 		ptr    queue.PointerKey
 		ci     *coldqueue.ColdItem
@@ -422,7 +633,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 		ptr queue.PointerKey
 		ci  *coldqueue.ColdItem
 	}
-	live := make([]livePromo, 0, len(batch))
+	cands := make([]livePromo, 0, len(batch))
 	var deadItems []deadPromo
 	t.trackerMu.Lock()
 	for i := range batch {
@@ -447,30 +658,36 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			// retry after a partial AppendFIFO error); skip without double-decrementing.
 			continue
 		}
-		ent, _, ok, err := t.lookupLiveColdItemErr(ci.ItemIDHash)
-		if err != nil {
-			t.trackerMu.Unlock()
-			return 0, err
-		}
-		if ok && !ent.IsWheel {
-			// Already moved from Cold Wheel -> Cold FIFO on an earlier storm-mode retry.
-			continue
-		}
-		live = append(live, livePromo{ptr: ptr, ci: ci})
+		cands = append(cands, livePromo{ptr: ptr, ci: ci})
 	}
 	t.trackerMu.Unlock()
 
-	applyDead := func() {
+	// Filter out items already moved from Cold Wheel -> Cold FIFO on an earlier
+	// storm-mode retry strictly OFF trackerMu and cmu so ColdIndex reads never
+	// stall foreground WAL commits.
+	live := cands[:0]
+	for _, lp := range cands {
+		ent, _, ok, err := t.lookupLiveColdItemErr(lp.ci.ItemIDHash)
+		if err != nil {
+			return 0, err
+		}
+		if ok && !ent.IsWheel {
+			continue
+		}
+		live = append(live, lp)
+	}
+
+	applyDeadLocked := func(batchEvents *[]queue.ReadyEvent, batchDelKeys *[]ColdIndexDeleteKey) {
 		for _, dp := range deadItems {
 			st := t.stripeOf(dp.ptr)
 			st.mu.Lock()
 			if ps := st.ptrs[dp.ptr]; ps != nil {
 				t.decPointerColdCountLocked(ps, 0, 1, true)
-				t.updatePointerReadinessLocked(ps, events)
+				t.updatePointerReadinessLocked(ps, batchEvents)
 				t.maybePrunePointerLocked(st, ps)
 			}
 			st.mu.Unlock()
-			*delKeys = append(*delKeys, ColdIndexDeleteKey{
+			*batchDelKeys = append(*batchDelKeys, ColdIndexDeleteKey{
 				ItemIDHash: dp.ci.ItemIDHash,
 				GroupID:    dp.ci.GroupID,
 				MaxMutLSN:  coldItemMutLSN(dp.ci),
@@ -479,7 +696,16 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 	}
 
 	if len(live) == 0 {
-		applyDead()
+		if len(deadItems) > 0 {
+			var batchEvents []queue.ReadyEvent
+			var batchDelKeys []ColdIndexDeleteKey
+			t.cmu.Lock()
+			applyDeadLocked(&batchEvents, &batchDelKeys)
+			t.retirePendingIdxMasksLocked(batchDelKeys)
+			t.emitEvents(batchEvents)
+			t.cmu.Unlock()
+			*delKeys = append(*delKeys, batchDelKeys...)
+		}
 		return 0, nil
 	}
 
@@ -488,10 +714,11 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 		// earliest items fill HeadWindow up to K_hot and excess items stream
 		// directly into ColdFIFO without allocating hot arena pages.
 		//
-		// Two-phase commit: execute ALL ColdFIFO AppendFIFO calls across ALL
-		// pointers BEFORE committing ANY item into ANY HeadWindow so a partial
-		// AppendFIFO failure on pointer B can NEVER expose pointer A's
-		// HeadWindow items to workers before AdvanceWheel retries the segment.
+		// Two-phase commit: execute ALL ColdFIFO AppendFIFO + ColdIndex PutBatch
+		// writes across ALL pointers strictly OFF cmu BEFORE acquiring cmu to
+		// commit ANY HeadWindow items, so foreground commits never stall behind
+		// cold I/O and a partial AppendFIFO failure on pointer B can NEVER
+		// expose pointer A's HeadWindow items before AdvanceWheel retries.
 		byPtr := make(map[queue.PointerKey][]livePromo)
 		ptrOrder := make([]queue.PointerKey, 0, 8)
 		for _, lp := range live {
@@ -521,7 +748,8 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			prioWritten bool
 			normWritten bool
 		}
-		plans := make([]stormPtrPlan, len(ptrOrder))
+		plans := make([]stormPtrPlan, 0, len(ptrOrder))
+		var unregDelKeys []ColdIndexDeleteKey
 		freeAllPlanHandles := func() {
 			for i := range plans {
 				for j := range plans[i].hotSlice {
@@ -534,7 +762,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 		}
 
 		totalHot := 0
-		for pi, ptr := range ptrOrder {
+		for _, ptr := range ptrOrder {
 			items := byPtr[ptr]
 			sort.Slice(items, func(i, j int) bool {
 				if items[i].ci.AtMS != items[j].ci.AtMS {
@@ -543,14 +771,34 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 				return items[i].ci.ItemIDHash.Less(items[j].ci.ItemIDHash)
 			})
 
+			ptrHash := ptr.PointerHash()
 			st := t.stripeOf(ptr)
 			st.mu.Lock()
-			ps := t.getOrCreatePointerLocked(st, ptr)
-			hwLen := ps.hw.Len()
-			parked := ps.parked
-			coldFloor := ps.hw.coldFloorMS
-			coldTailMax := ps.hw.coldTailMaxAtMS
-			normPoppedMax := ps.normPoppedMaxAtMS
+			_, ptrRegistered := t.ptrReg.Lookup(ptrHash)
+			if !ptrRegistered {
+				st.mu.Unlock()
+				for i := range items {
+					ci := items[i].ci
+					unregDelKeys = append(unregDelKeys, ColdIndexDeleteKey{
+						ItemIDHash: ci.ItemIDHash,
+						GroupID:    ci.GroupID,
+						MaxMutLSN:  coldItemMutLSN(ci),
+					})
+				}
+				continue
+			}
+			var hwLen int
+			var parked bool
+			coldFloor := coldqueue.EmptyWatermarkMS
+			coldTailMax := emptyColdTailMaxMS
+			normPoppedMax := emptyColdTailMaxMS
+			if ps := st.ptrs[ptr]; ps != nil {
+				hwLen = ps.hw.Len()
+				parked = ps.parked
+				coldFloor = ps.hw.coldFloorMS
+				coldTailMax = ps.hw.coldTailMaxAtMS
+				normPoppedMax = ps.normPoppedMaxAtMS
+			}
 			st.mu.Unlock()
 
 			hotRoom := kHot - hwLen
@@ -578,7 +826,9 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 						coldSlice = rem
 						break
 					}
-					plans[pi].hotSlice = hotSlice[:i]
+					for j := 0; j < i; j++ {
+						_ = t.arena.Free(hotSlice[j].handle)
+					}
 					freeAllPlanHandles()
 					return 0, err
 				}
@@ -589,7 +839,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 
 			plan := stormPtrPlan{
 				ptr:         ptr,
-				ptrHash:     ptr.PointerHash(),
+				ptrHash:     ptrHash,
 				parked:      parked,
 				hotSlice:    hotSlice,
 				coldSlice:   coldSlice,
@@ -619,7 +869,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					coldFloor = ci.AtMS
 				}
 			}
-			plans[pi] = plan
+			plans = append(plans, plan)
 		}
 
 		if totalHot > 0 {
@@ -648,7 +898,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			}
 		}
 
-		commitWrittenColdPlan := func(p *stormPtrPlan, markDirty bool) error {
+		commitWrittenColdPlan := func(p *stormPtrPlan, writeIdx bool, markDirty bool) error {
 			var idxEntries []ColdIndexEntry
 			var moved int64
 			minAt := coldqueue.EmptyWatermarkMS
@@ -664,7 +914,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					if isNorm && ci.AtMS > maxNorm {
 						maxNorm = ci.AtMS
 					}
-					if t.coldIdx != nil {
+					if writeIdx && t.coldIdx != nil {
 						var hint coldqueue.ColdLocHint
 						if i < len(hints) {
 							hint = hints[i]
@@ -693,12 +943,14 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 				return nil
 			}
 			var putErr error
-			if t.coldIdx != nil && len(idxEntries) > 0 {
+			if writeIdx && t.coldIdx != nil && len(idxEntries) > 0 {
 				putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries)
 				if putErr != nil {
 					t.recordColdIdxFatalErr(putErr)
 				}
 			}
+			var rollbackEvents []queue.ReadyEvent
+			t.cmu.Lock()
 			st := t.stripeOf(p.ptr)
 			st.mu.Lock()
 			if psCur := st.ptrs[p.ptr]; psCur != nil {
@@ -710,22 +962,29 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 				if psCur.coldWheelCount == 0 {
 					psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
 				}
-				if minAt < psCur.hw.coldFloorMS {
-					psCur.hw.coldFloorMS = minAt
+				if psCur.coldCount > psCur.coldWheelCount {
+					if minAt < psCur.hw.coldFloorMS {
+						psCur.hw.coldFloorMS = minAt
+					}
+					if maxNorm > psCur.hw.coldTailMaxAtMS {
+						psCur.hw.coldTailMaxAtMS = maxNorm
+					}
 				}
-				if maxNorm > psCur.hw.coldTailMaxAtMS {
-					psCur.hw.coldTailMaxAtMS = maxNorm
-				}
-				t.updatePointerReadinessLocked(psCur, events)
+				t.updatePointerReadinessLocked(psCur, &rollbackEvents)
+			} else {
+				markDirty = true
 			}
 			if markDirty {
 				st.markColdDirtyLocked(p.ptrHash)
 			}
 			st.mu.Unlock()
+			t.emitEvents(rollbackEvents)
+			t.cmu.Unlock()
 			return putErr
 		}
 
-		// Phase 1: execute ALL ColdFIFO AppendFIFO writes across ALL pointers.
+		// Phase 1 (strictly OFF cmu): execute ALL ColdFIFO AppendFIFO writes
+		// across ALL pointers.
 		for pi := range plans {
 			p := &plans[pi]
 			if len(p.prioItems) > 0 {
@@ -734,7 +993,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					t.recordColdFatalErr(err)
 					freeAllPlanHandles()
 					for pj := 0; pj < pi; pj++ {
-						_ = commitWrittenColdPlan(&plans[pj], true)
+						_ = commitWrittenColdPlan(&plans[pj], true, true)
 					}
 					return 0, err
 				}
@@ -748,7 +1007,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					t.recordColdFatalErr(err)
 					freeAllPlanHandles()
 					for pj := 0; pj <= pi; pj++ {
-						_ = commitWrittenColdPlan(&plans[pj], true)
+						_ = commitWrittenColdPlan(&plans[pj], true, true)
 					}
 					return 0, err
 				}
@@ -758,8 +1017,8 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			}
 		}
 
-		// Write ColdIndex entries for all ColdFIFO-appended items BEFORE
-		// committing any HeadWindow items.
+		// Write ColdIndex entries for all ColdFIFO-appended items strictly OFF
+		// cmu BEFORE acquiring cmu to commit any HeadWindow items.
 		if t.coldIdx != nil {
 			var allEntries []ColdIndexEntry
 			for pi := range plans {
@@ -796,68 +1055,58 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					t.recordColdIdxFatalErr(putErr)
 					freeAllPlanHandles()
 					for pi := range plans {
-						p := &plans[pi]
-						if !p.prioWritten && !p.normWritten {
-							continue
-						}
-						var moved int64
-						if p.prioWritten {
-							recordStormInFlight(p.prioItems)
-							moved += int64(len(p.prioItems))
-						}
-						if p.normWritten {
-							recordStormInFlight(p.normItems)
-							moved += int64(len(p.normItems))
-						}
-						st := t.stripeOf(p.ptr)
-						st.mu.Lock()
-						if psCur := st.ptrs[p.ptr]; psCur != nil {
-							if psCur.coldWheelCount >= moved {
-								psCur.coldWheelCount -= moved
-							} else {
-								psCur.coldWheelCount = 0
-							}
-							if psCur.coldWheelCount == 0 {
-								psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
-							}
-							if p.minColdAtMS < psCur.hw.coldFloorMS {
-								psCur.hw.coldFloorMS = p.minColdAtMS
-							}
-							if p.maxNormAtMS > psCur.hw.coldTailMaxAtMS {
-								psCur.hw.coldTailMaxAtMS = p.maxNormAtMS
-							}
-							t.updatePointerReadinessLocked(psCur, events)
-						}
-						st.markColdDirtyLocked(p.ptrHash)
-						st.mu.Unlock()
+						_ = commitWrittenColdPlan(&plans[pi], false, true)
 					}
 					return 0, putErr
 				}
 			}
 		}
 
-		// Phase 2: all ColdFIFO and ColdIndex writes succeeded — commit
-		// HeadWindow insertions and wheel->FIFO accounting across all pointers.
+		// Phase 2 (under cmu, fast RAM commit ONLY): all ColdFIFO and ColdIndex
+		// writes succeeded — commit HeadWindow insertions, wheel->FIFO
+		// accounting, dead item cleanup, and ReadyEvent emission atomically.
+		t.cmu.Lock()
+		if totalHot > 0 {
+			t.trackerMu.Lock()
+			capErr := t.tracker.EnsureCapacity(totalHot)
+			t.trackerMu.Unlock()
+			if capErr != nil {
+				t.cmu.Unlock()
+				freeAllPlanHandles()
+				for pi := range plans {
+					_ = commitWrittenColdPlan(&plans[pi], false, true)
+				}
+				return 0, capErr
+			}
+		}
+
+		var batchEvents []queue.ReadyEvent
+		var batchDelKeys []ColdIndexDeleteKey
 		promoted := 0
 		for pi := range plans {
 			p := &plans[pi]
 			st := t.stripeOf(p.ptr)
 			st.mu.Lock()
-			ps := t.getOrCreatePointerLocked(st, p.ptr)
 
 			for i := range p.hotSlice {
 				hp := &p.hotSlice[i]
 				ci := hp.ci
 				mutLSN := coldItemMutLSN(ci)
 				t.trackerMu.Lock()
-				if t.tracker.HasItem(ci.ItemIDHash) ||
-					t.tombstones.IsColdItemDead(p.ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
+				_, ptrRegistered := t.ptrReg.Lookup(ci.PointerHash)
+				deadOrTracked := !ptrRegistered ||
+					t.tracker.HasItem(ci.ItemIDHash) ||
+					t.tombstones.IsColdItemDead(p.ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN)
+				if deadOrTracked {
 					t.trackerMu.Unlock()
 					_ = t.arena.Free(hp.handle)
-					t.decPointerColdCountLocked(ps, 0, 1, true)
-					*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
+					if psCur := st.ptrs[p.ptr]; psCur != nil {
+						t.decPointerColdCountLocked(psCur, 0, 1, true)
+					}
+					batchDelKeys = append(batchDelKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 					continue
 				}
+				ps := t.getOrCreatePointerLocked(st, p.ptr)
 				if !ps.hw.Insert(hotEntry{
 					AtMS:                ci.AtMS,
 					ItemIDHash:          ci.ItemIDHash,
@@ -874,7 +1123,7 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					t.trackerMu.Unlock()
 					_ = t.arena.Free(hp.handle)
 					t.decPointerColdCountLocked(ps, 0, 1, true)
-					*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
+					batchDelKeys = append(batchDelKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 					continue
 				}
 				t.decPointerColdCountLocked(ps, 0, 1, false)
@@ -888,39 +1137,71 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 					StateFlags:  jobFlagInHot,
 				})
 				t.trackerMu.Unlock()
-				*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
+				batchDelKeys = append(batchDelKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 				promoted++
 			}
 
 			if len(p.coldSlice) > 0 {
-				moved := int64(len(p.coldSlice))
-				if ps.coldWheelCount >= moved {
-					ps.coldWheelCount -= moved
+				liveCold := 0
+				hadDead := false
+				for i := range p.coldSlice {
+					ci := p.coldSlice[i].ci
+					if t.tombstones.IsColdItemDead(p.ptr.Scope.L4, p.ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci)) {
+						hadDead = true
+					} else {
+						liveCold++
+					}
+				}
+				if psCur := st.ptrs[p.ptr]; psCur != nil {
+					moved := int64(len(p.coldSlice))
+					if psCur.coldWheelCount >= moved {
+						psCur.coldWheelCount -= moved
+					} else {
+						psCur.coldWheelCount = 0
+					}
+					if psCur.coldWheelCount == 0 {
+						psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
+					}
+					if psCur.coldCount > psCur.coldWheelCount {
+						if p.minColdAtMS < psCur.hw.coldFloorMS {
+							psCur.hw.coldFloorMS = p.minColdAtMS
+						}
+						if p.maxNormAtMS > psCur.hw.coldTailMaxAtMS {
+							psCur.hw.coldTailMaxAtMS = p.maxNormAtMS
+						}
+					}
+					promoted += liveCold
 				} else {
-					ps.coldWheelCount = 0
+					// Pointer was canceled/pruned concurrently during Phase 1;
+					// do not resurrect ps — mark dirty so coldOpDropPtr drops
+					// the newly appended FIFO blocks.
+					hadDead = true
 				}
-				if ps.coldWheelCount == 0 {
-					ps.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
+				if hadDead {
+					st.markColdDirtyLocked(p.ptrHash)
 				}
-				if p.minColdAtMS < ps.hw.coldFloorMS {
-					ps.hw.coldFloorMS = p.minColdAtMS
-				}
-				if p.maxNormAtMS > ps.hw.coldTailMaxAtMS {
-					ps.hw.coldTailMaxAtMS = p.maxNormAtMS
-				}
-				promoted += len(p.coldSlice)
 			}
 
-			t.updatePointerReadinessLocked(ps, events)
-			t.maybePrunePointerLocked(st, ps)
+			if psCur := st.ptrs[p.ptr]; psCur != nil {
+				t.updatePointerReadinessLocked(psCur, &batchEvents)
+				t.maybePrunePointerLocked(st, psCur)
+			}
 			st.mu.Unlock()
 		}
-		applyDead()
+		applyDeadLocked(&batchEvents, &batchDelKeys)
+		if len(unregDelKeys) > 0 {
+			batchDelKeys = append(batchDelKeys, unregDelKeys...)
+		}
+		t.retirePendingIdxMasksLocked(batchDelKeys)
+		t.emitEvents(batchEvents)
+		t.cmu.Unlock()
+		*delKeys = append(*delKeys, batchDelKeys...)
 		return promoted, nil
 	}
 
-	// Pre-allocate ALL arena handles before mutating ANY item, honoring bytes
-	// pre-reserved for staged primary Enqueue/CommitLease/Requeue mutations.
+	// Non-storm path: pre-allocate ALL arena handles strictly OFF cmu before
+	// mutating ANY item, honoring bytes pre-reserved for staged primary
+	// Enqueue/CommitLease/Requeue mutations.
 	for i := range live {
 		ci := live[i].ci
 		h, encLen, err := t.arena.AllocPackedItemRespectingReserved(ci.ItemID, ci.ConstraintKeys, ci.Payload)
@@ -937,17 +1218,22 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 		live[i].encLen = encLen
 	}
 
+	// Acquire cmu ONLY for the fast RAM commit + ReadyEvent emission phase.
+	t.cmu.Lock()
 	t.trackerMu.Lock()
 	capErr := t.tracker.EnsureCapacity(len(live))
 	t.trackerMu.Unlock()
 	if capErr != nil {
+		t.cmu.Unlock()
 		for j := range live {
 			_ = t.arena.Free(live[j].handle)
 		}
 		return 0, capErr
 	}
 
-	applyDead()
+	var batchEvents []queue.ReadyEvent
+	var batchDelKeys []ColdIndexDeleteKey
+	applyDeadLocked(&batchEvents, &batchDelKeys)
 
 	promoted := 0
 	for i := range live {
@@ -956,21 +1242,26 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 		mutLSN := coldItemMutLSN(ci)
 		st := t.stripeOf(p.ptr)
 		st.mu.Lock()
-		ps := t.getOrCreatePointerLocked(st, p.ptr)
 
 		t.trackerMu.Lock()
-		if t.tracker.HasItem(ci.ItemIDHash) ||
-			t.tombstones.IsColdItemDead(p.ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
+		_, ptrRegistered := t.ptrReg.Lookup(ci.PointerHash)
+		deadOrTracked := !ptrRegistered ||
+			t.tracker.HasItem(ci.ItemIDHash) ||
+			t.tombstones.IsColdItemDead(p.ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN)
+		if deadOrTracked {
 			t.trackerMu.Unlock()
 			_ = t.arena.Free(p.handle)
-			t.decPointerColdCountLocked(ps, 0, 1, true)
-			*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
-			t.updatePointerReadinessLocked(ps, events)
-			t.maybePrunePointerLocked(st, ps)
+			if ps := st.ptrs[p.ptr]; ps != nil {
+				t.decPointerColdCountLocked(ps, 0, 1, true)
+				t.updatePointerReadinessLocked(ps, &batchEvents)
+				t.maybePrunePointerLocked(st, ps)
+			}
 			st.mu.Unlock()
+			batchDelKeys = append(batchDelKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 			continue
 		}
 
+		ps := t.getOrCreatePointerLocked(st, p.ptr)
 		inserted := ps.hw.Insert(hotEntry{
 			AtMS:                ci.AtMS,
 			ItemIDHash:          ci.ItemIDHash,
@@ -988,10 +1279,10 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			t.trackerMu.Unlock()
 			_ = t.arena.Free(p.handle)
 			t.decPointerColdCountLocked(ps, 0, 1, true)
-			*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
-			t.updatePointerReadinessLocked(ps, events)
+			t.updatePointerReadinessLocked(ps, &batchEvents)
 			t.maybePrunePointerLocked(st, ps)
 			st.mu.Unlock()
+			batchDelKeys = append(batchDelKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
 			continue
 		}
 		t.decPointerColdCountLocked(ps, 0, 1, false)
@@ -1005,11 +1296,15 @@ func (t *Table) insertPromotedColdBatchLocked(batch []coldqueue.ColdItem, stormM
 			StateFlags:  jobFlagInHot,
 		})
 		t.trackerMu.Unlock()
-		*delKeys = append(*delKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
-		t.updatePointerReadinessLocked(ps, events)
+		batchDelKeys = append(batchDelKeys, ColdIndexDeleteKey{ItemIDHash: ci.ItemIDHash, GroupID: ci.GroupID, MaxMutLSN: mutLSN})
+		t.updatePointerReadinessLocked(ps, &batchEvents)
 		st.mu.Unlock()
 		promoted++
 	}
+	t.retirePendingIdxMasksLocked(batchDelKeys)
+	t.emitEvents(batchEvents)
+	t.cmu.Unlock()
+	*delKeys = append(*delKeys, batchDelKeys...)
 	return promoted, nil
 }
 

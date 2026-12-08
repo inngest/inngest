@@ -370,6 +370,7 @@ type ODirectFIFOWheelStore struct {
 
 	// Wheel state
 	wheel                       map[wheelBucketKey]*wheelBucketState
+	wheelIndex                  map[wheelLevelKey]*wheelSecTree
 	wheelSeqWatermarks          map[wheelBucketKey]uint64
 	wheelSeqWatermarkBlockEpoch map[wheelBucketKey]uint64
 
@@ -494,6 +495,7 @@ func Open(opts Options) (*ODirectFIFOWheelStore, error) {
 		popWatermarkBlockEpoch:      make(map[ptrLaneKey]uint64),
 		popWatermarkSharedEpoch:     make(map[ptrLaneKey]uint64),
 		wheel:                       make(map[wheelBucketKey]*wheelBucketState),
+		wheelIndex:                  make(map[wheelLevelKey]*wheelSecTree),
 		wheelSeqWatermarks:          make(map[wheelBucketKey]uint64),
 		wheelSeqWatermarkBlockEpoch: make(map[wheelBucketKey]uint64),
 		activeSharedFIFO:            make(map[sharedActiveKey]*sharedBlockWriter),

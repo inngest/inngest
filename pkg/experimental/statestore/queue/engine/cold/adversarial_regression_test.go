@@ -2355,6 +2355,7 @@ func TestMixedSharedBlockRecoveryBitmaskProtectsBothWatermarks(t *testing.T) {
 			delete(s.wheelSeqWatermarkBlockEpoch, wheelKey)
 			delete(s.fifos, ptrLaneKey{vshard: vshard, ptr: PointerHashFromUint64(8801), lane: LaneNormal})
 			delete(s.wheel, wheelBucketKey{vshard: vshard, level: WheelLevelL2, bucketTimeSec: (now/3600000 + 2) * 3600})
+			s.wheelIndexDeleteLocked(vshard, WheelLevelL2, (now/3600000+2)*3600)
 		})
 	}
 }
