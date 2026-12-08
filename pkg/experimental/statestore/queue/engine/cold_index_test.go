@@ -654,16 +654,35 @@ func TestColdIndex_PebbleComparerInvariants(t *testing.T) {
 	}
 	encodeColdIdxGroupKey(&grpFF, allFFGroup, allFFKey, 1)
 
+	var hashFF [coldIdxHashKeyLen]byte
+	var allFFHash coldqueue.PointerHash
+	for i := range allFFHash {
+		allFFHash[i] = 0xff
+	}
+	encodeColdIdxHashKey(&hashFF, allFFHash, 1)
+
+	var ptrFF [coldIdxPtrKeyLen]byte
+	encodeColdIdxPtrKey(&ptrFF, allFFGroup, allFFHash, 1)
+
+	var queueFF [coldIdxQueueKeyLen]byte
+	encodeColdIdxQueueKey(&queueFF, allFFHash, coldqueue.LaneNormal, math.MaxInt64, allFFKey, 1)
+
 	require.Equal(t, 17, cmp.Split(itemZero[:]))
 	require.Equal(t, 17, cmp.Split(itemFF[:]))
 	require.Equal(t, 17, cmp.Split(grpFF[:]))
+	require.Equal(t, 17, cmp.Split(hashFF[:]))
+	require.Equal(t, 17, cmp.Split(ptrFF[:]))
+	require.Equal(t, 17, cmp.Split(queueFF[:]))
 	require.Equal(t, 1, cmp.Split(coldIdxMetaKey))
 
-	// Check ImmediateSuccessor invariants on prefix keys.
+	// Check ImmediateSuccessor invariants on prefix keys across all 5 prefixes.
 	prefixes := [][]byte{
 		itemZero[:17],
 		itemFF[:17],
 		grpFF[:17],
+		hashFF[:17],
+		ptrFF[:17],
+		queueFF[:17],
 		coldIdxMetaKey,
 		{coldIdxPrefixItem, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
 	}
@@ -677,6 +696,9 @@ func TestColdIndex_PebbleComparerInvariants(t *testing.T) {
 	// Verify a full key with prefix p sorts strictly before ImmediateSuccessor(p).
 	require.Less(t, cmp.Compare(itemFF[:], cmp.ImmediateSuccessor(nil, itemFF[:17])), 0)
 	require.Less(t, cmp.Compare(grpFF[:], cmp.ImmediateSuccessor(nil, grpFF[:17])), 0)
+	require.Less(t, cmp.Compare(hashFF[:], cmp.ImmediateSuccessor(nil, hashFF[:17])), 0)
+	require.Less(t, cmp.Compare(ptrFF[:], cmp.ImmediateSuccessor(nil, ptrFF[:17])), 0)
+	require.Less(t, cmp.Compare(queueFF[:], cmp.ImmediateSuccessor(nil, queueFF[:17])), 0)
 }
 
 func TestColdIndex_ConcurrentReadsAndWrites(t *testing.T) {
@@ -1259,7 +1281,7 @@ func TestColdIndex_ScrubStepDeletesDeadAbortedAndMarkers(t *testing.T) {
 				require.Less(t, steps, 100, "ScrubStep did not terminate")
 			}
 			require.GreaterOrEqual(t, steps, 6, "expected multi-step pagination across 'i' and 'g'")
-			require.Equal(t, uint8(2), cur.Phase)
+			require.Equal(t, coldIdxScrubPhaseDone, cur.Phase)
 			require.Nil(t, cur.NextKey)
 			// 10 dead/aborted/marker keys per prefix ('i' and 'g') = 20 total deletions:
 			// live(ep3=1), deadPred(ep1,ep4=2), markedAll(ep1,ep2,ep4,ep5=4),
