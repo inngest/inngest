@@ -35,22 +35,50 @@ const (
 	coldIdxBloomBitsPerKey = 10
 
 	coldIdxPrefixGroup byte = 'g' // 0x67
+	coldIdxPrefixHash  byte = 'h' // 0x68
 	coldIdxPrefixItem  byte = 'i' // 0x69
 	coldIdxPrefixMeta  byte = 'm' // 0x6D
+	coldIdxPrefixPtr   byte = 'p' // 0x70
+	coldIdxPrefixQueue byte = 'q' // 0x71
 
-	coldIdxPrefixLen         = 1 + 16          // 17 B: prefix byte + 16-byte ItemKey or GroupID
-	coldIdxItemKeyLen        = 1 + 16 + 8      // 25 B: 'i' + ItemKey + ^SpillEpoch
-	coldIdxGroupKeyLen       = 1 + 16 + 16 + 8 // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
-	coldIdxItemValFixedLen   = 74              // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
+	coldIdxPrefixLen         = 1 + 16                 // 17 B: prefix byte + 16-byte hash/scope
+	coldIdxItemKeyLen        = 1 + 16 + 8             // 25 B: 'i' + ItemKey + ^SpillEpoch
+	coldIdxGroupKeyLen       = 1 + 16 + 16 + 8        // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
+	coldIdxHashKeyLen        = 1 + 16 + 8             // 25 B: 'h' + PointerHash + ^SpillEpoch
+	coldIdxPtrKeyLen         = 1 + 16 + 16 + 8        // 41 B: 'p' + ScopeL4 + PointerHash + ^SpillEpoch
+	coldIdxQueueKeyLen       = 1 + 16 + 1 + 8 + 16 + 8 // 50 B: 'q' + PointerHash + Lane + orderInt64(AtMS) + ItemKey + ^SpillEpoch
+	coldIdxItemValFixedLen   = 74                     // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
 	coldIdxItemValMutLSNOff  = 48
 	coldIdxGroupValLen       = 56 // PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
 	coldIdxGroupValMutLSNOff = 32
-	coldIdxMetaValLen        = 16 // MaxWrittenEpoch(8)+CommittedEpoch(8)
+	coldIdxHashLiveValLen    = 1 + queue.PointerKeyWireLen // 85 B: flags(1)+PointerKey(84)
+	coldIdxPtrLiveValLen     = 74                          // flags(1)+ver(1)+9*int64(72)
+	coldIdxPtrValVersion     = uint8(1)
+	coldIdxQueueDelValLen    = 9  // flags(1)+MaxMutLSN(8)
+	coldIdxQueueValFixedLen  = 57 // flags(1)+GroupID(16)+EnqLSN(8)+LastMutLSN(8)+ItemFlags(2)+Attempt(4)+Scav(4)+Prov(4)+IDLen(2)+CKLen(4)+PLLen(4)
+	coldIdxMetaValLenV1      = 16 // MaxWrittenEpoch(8)+CommittedEpoch(8)
+	coldIdxMetaValLenV2      = 25 // MaxWrittenEpoch(8)+CommittedEpoch(8)+FormatVersion(1=2)+ScrubSealedEpoch(8)
+	coldIdxFormatV1          = uint8(1)
+	coldIdxFormatV2          = uint8(2)
 
 	coldIdxFlagIsWheel      uint8 = 1 << 0
 	coldIdxFlagColdLocValid uint8 = 1 << 1
 	coldIdxFlagDeleted      uint8 = 1 << 2
+
+	coldIdxPtrFlagParked     uint8 = 1 << 0
+	coldIdxPtrFlagSequential uint8 = 1 << 1
+	coldIdxPtrFlagDeleted    uint8 = coldIdxFlagDeleted
+	coldIdxPtrFlagTierShift        = 3
+	coldIdxPtrFlagTierMask   uint8 = 0x3 << coldIdxPtrFlagTierShift
 )
+
+func isColdIdxPrefixedKey(prefix byte) bool {
+	return prefix == coldIdxPrefixItem ||
+		prefix == coldIdxPrefixGroup ||
+		prefix == coldIdxPrefixHash ||
+		prefix == coldIdxPrefixPtr ||
+		prefix == coldIdxPrefixQueue
+}
 
 var (
 	coldIdxMetaKey     = []byte{coldIdxPrefixMeta}
@@ -59,10 +87,10 @@ var (
 	}
 )
 
-// coldIndexComparer configures Pebble with a 17-byte prefix Split for 'i' and
-// 'g' records so Pebble builds 10-bit prefix Bloom filters over 'i'/<ItemKey>
-// and 'g'/<GroupID>.
-var coldIndexComparer = &pebble.Comparer{
+// coldIndexComparerV1 matches the legacy on-disk comparer ("statestore.queue.coldidx/v1")
+// whose 17-byte prefix Split covered only 'i' and 'g'. Used solely to open
+// pre-existing v1 directories read-only during one-way v1 -> v2 migration.
+var coldIndexComparerV1 = &pebble.Comparer{
 	Name:                 "statestore.queue.coldidx/v1",
 	Compare:              bytes.Compare,
 	Equal:                bytes.Equal,
@@ -80,6 +108,44 @@ var coldIndexComparer = &pebble.Comparer{
 	},
 	ImmediateSuccessor: func(dst, a []byte) []byte {
 		if len(a) == coldIdxPrefixLen && (a[0] == coldIdxPrefixItem || a[0] == coldIdxPrefixGroup) {
+			for i := coldIdxPrefixLen - 1; i >= 0; i-- {
+				if a[i] != 0xff {
+					dst = append(dst, a[:i]...)
+					return append(dst, a[i]+1)
+				}
+			}
+		}
+		return append(append(dst, a...), 0x00)
+	},
+}
+
+// coldIndexComparer configures Pebble ("statestore.queue.coldidx/v2") with a
+// 17-byte prefix Split for 'i', 'g', 'h', 'p', and 'q' records so Pebble builds
+// 10-bit prefix Bloom filters over each family's 17-byte routing prefix.
+//
+// Downgrade safety: using a distinct comparer name (".../v2") ensures Pebble's
+// versionSet.load rejects an older v1 binary BEFORE scheduling background
+// compaction or mutating any SST, preventing Bloom-filter corruption on a
+// failed downgrade. Pre-existing v1 directories are migrated read-only to v2
+// on open.
+var coldIndexComparer = &pebble.Comparer{
+	Name:                 "statestore.queue.coldidx/v2",
+	Compare:              bytes.Compare,
+	Equal:                bytes.Equal,
+	ComparePointSuffixes: bytes.Compare,
+	CompareRangeSuffixes: bytes.Compare,
+	AbbreviatedKey:       pebble.DefaultComparer.AbbreviatedKey,
+	Separator:            pebble.DefaultComparer.Separator,
+	Successor:            pebble.DefaultComparer.Successor,
+	FormatKey:            pebble.DefaultComparer.FormatKey,
+	Split: func(key []byte) int {
+		if len(key) >= coldIdxPrefixLen && isColdIdxPrefixedKey(key[0]) {
+			return coldIdxPrefixLen
+		}
+		return len(key)
+	},
+	ImmediateSuccessor: func(dst, a []byte) []byte {
+		if len(a) == coldIdxPrefixLen && isColdIdxPrefixedKey(a[0]) {
 			for i := coldIdxPrefixLen - 1; i >= 0; i-- {
 				if a[i] != 0xff {
 					dst = append(dst, a[:i]...)
@@ -128,14 +194,18 @@ type PebbleColdIndex struct {
 	// mu (lockrank.QueueColdIndex) guards db/batch lifecycle, epoch metadata,
 	// snapshot pins, and install staging state. Concurrent point/group reads
 	// take RLock; writes and lifecycle swaps take Lock.
-	mu              lockrank.RWMutex[lockrank.QueueColdIndex]
-	db              *pebble.DB
-	batch           *pebble.Batch
-	closed          bool
-	maxWrittenEpoch uint64
-	committedEpoch  uint64
-	writeSeq        uint64
-	flushedSeq      uint64
+	mu               lockrank.RWMutex[lockrank.QueueColdIndex]
+	db               *pebble.DB
+	batch            *pebble.Batch
+	itemValBuf       []byte
+	queueValBuf      []byte
+	closed           bool
+	maxWrittenEpoch  uint64
+	committedEpoch   uint64
+	formatVersion    uint8
+	scrubSealedEpoch uint64
+	writeSeq         uint64
+	flushedSeq       uint64
 
 	nextPinID       uint64
 	pins            []*pebbleColdIdxPin
@@ -148,6 +218,9 @@ type PebbleColdIndex struct {
 	activeIO        int
 	activeInstallIO int
 	activePinReads  int
+	readDrainers    int
+	drainingReadIO  atomic.Bool
+	activeReadIO    atomic.Int64
 
 	maxWrittenEpochAtomic atomic.Uint64
 
@@ -184,7 +257,7 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 	_, statErr := p.fs.Stat(p.opts.Dir)
 	created := errors.Is(statErr, os.ErrNotExist)
 
-	db, maxEp, commEp, err := p.openDB(false)
+	db, maxEp, commEp, fmtVer, sealedEp, err := p.openDB(false)
 	if err != nil {
 		return nil, err
 	}
@@ -199,74 +272,250 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 	p.batch = db.NewBatch()
 	p.maxWrittenEpoch = maxEp
 	p.committedEpoch = commEp
+	p.formatVersion = fmtVer
+	p.scrubSealedEpoch = sealedEp
 	p.maxWrittenEpochAtomic.Store(maxEp)
 	return p, nil
 }
 
-func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, error) {
-	po := &pebble.Options{
-		FS:                 p.fs,
-		Cache:              p.opts.Cache,
-		Comparer:           coldIndexComparer,
-		DisableWAL:         true,
-		ErrorIfNotExists:   mustExist,
-		FormatMajorVersion: pebble.FormatNewest,
-		Logger:             quietColdIndexLogger{},
-		MemTableSize:       p.opts.MemTableBytes,
-		EventListener: &pebble.EventListener{
-			FlushEnd: func(info pebble.FlushInfo) {
-				// Pebble reports an unexported "pebble: empty table" sentinel to
-				// FlushEnd when flushing an empty/fully-shadowed memtable (it is
-				// never passed to BackgroundError and is not a storage error).
-				if info.Err != nil && info.Err.Error() != "pebble: empty table" {
-					errCopy := info.Err
-					p.lastFlushErr.Store(&errCopy)
-					select {
-					case p.bgErr <- info.Err:
-					default:
-					}
-				} else {
-					p.lastFlushErr.Store(nil)
-				}
-			},
-			CompactionEnd: func(info pebble.CompactionInfo) {
-				if info.Err != nil {
-					if !errors.Is(info.Err, pebble.ErrCancelledCompaction) {
+func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, uint8, uint64, error) {
+	newOpts := func(cmp *pebble.Comparer, readOnly bool) *pebble.Options {
+		po := &pebble.Options{
+			FS:                 p.fs,
+			Cache:              p.opts.Cache,
+			Comparer:           cmp,
+			DisableWAL:         true,
+			ErrorIfNotExists:   mustExist || readOnly,
+			ReadOnly:           readOnly,
+			FormatMajorVersion: pebble.FormatNewest,
+			Logger:             quietColdIndexLogger{},
+			MemTableSize:       p.opts.MemTableBytes,
+		}
+		if !readOnly {
+			po.EventListener = &pebble.EventListener{
+				FlushEnd: func(info pebble.FlushInfo) {
+					// Pebble reports an unexported "pebble: empty table" sentinel to
+					// FlushEnd when flushing an empty/fully-shadowed memtable (it is
+					// never passed to BackgroundError and is not a storage error).
+					if info.Err != nil && info.Err.Error() != "pebble: empty table" {
 						errCopy := info.Err
-						p.lastCompactionErr.Store(&errCopy)
+						p.lastFlushErr.Store(&errCopy)
+						select {
+						case p.bgErr <- info.Err:
+						default:
+						}
+					} else {
+						p.lastFlushErr.Store(nil)
 					}
-				} else {
-					p.lastCompactionErr.Store(nil)
-				}
-			},
-			BackgroundError: func(err error) {
-				if err != nil {
-					errCopy := err
-					p.lastBgErr.Store(&errCopy)
-					select {
-					case p.bgErr <- err:
-					default:
+				},
+				CompactionEnd: func(info pebble.CompactionInfo) {
+					if info.Err != nil {
+						if !errors.Is(info.Err, pebble.ErrCancelledCompaction) {
+							errCopy := info.Err
+							p.lastCompactionErr.Store(&errCopy)
+						}
+					} else {
+						p.lastCompactionErr.Store(nil)
 					}
-				}
-			},
-		},
+				},
+				BackgroundError: func(err error) {
+					if err != nil {
+						errCopy := err
+						p.lastBgErr.Store(&errCopy)
+						select {
+						case p.bgErr <- err:
+						default:
+						}
+					}
+				},
+			}
+		}
+		po.Levels[0].BlockSize = coldIdxDataBlockBytes
+		po.Levels[0].IndexBlockSize = coldIdxIndexBlockBytes
+		po.Levels[0].FilterPolicy = bloom.FilterPolicy(coldIdxBloomBitsPerKey)
+		// Index values ('i'/'g'/'h'/'p') are compact (~56-108 B) and shallow FIFO
+		// ('q') holds bounded payloads (< ShallowColdMaxBytes); keep values inline
+		// in sstables for fast single-seek refills.
+		return po
 	}
-	po.Levels[0].BlockSize = coldIdxDataBlockBytes
-	po.Levels[0].IndexBlockSize = coldIdxIndexBlockBytes
-	po.Levels[0].FilterPolicy = bloom.FilterPolicy(coldIdxBloomBitsPerKey)
-	// Values are compact (~74-108 B); leave ValueSeparationPolicy nil so values
-	// remain inline in sstables.
 
-	db, err := pebble.Open(p.opts.Dir, po)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("statestore/queue: open cold index %s: %w", p.opts.Dir, err)
+	db, err := pebble.Open(p.opts.Dir, newOpts(coldIndexComparer, false))
+	if err != nil && strings.Contains(err.Error(), coldIndexComparerV1.Name) {
+		// One-way migration of a legacy v1 directory ("statestore.queue.coldidx/v1")
+		// opened strictly ReadOnly so v1 SSTs are never mutated in place.
+		if migErr := p.migrateV1ToV2(newOpts); migErr != nil {
+			return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: migrate cold index %s v1->v2: %w", p.opts.Dir, migErr)
+		}
+		db, err = pebble.Open(p.opts.Dir, newOpts(coldIndexComparer, false))
 	}
-	maxEp, commEp, err := readColdIdxMeta(db)
+	if err != nil {
+		return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: open cold index %s: %w", p.opts.Dir, err)
+	}
+	maxEp, commEp, fmtVer, sealedEp, err := readColdIdxMeta(db)
 	if err != nil {
 		_ = db.Close()
-		return nil, 0, 0, fmt.Errorf("statestore/queue: read cold index meta %s: %w", p.opts.Dir, err)
+		return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: read cold index meta %s: %w", p.opts.Dir, err)
 	}
-	return db, maxEp, commEp, nil
+	return db, maxEp, commEp, fmtVer, sealedEp, nil
+}
+
+func (p *PebbleColdIndex) migrateDirPath() string {
+	return p.opts.Dir + ".migrate-v2"
+}
+
+func (p *PebbleColdIndex) migrateBackupDirPath() string {
+	return p.opts.Dir + ".migrate-v1-bak"
+}
+
+// migrateV1ToV2 opens an existing v1 PebbleColdIndex directory read-only,
+// copies all keys into a fresh v2 Pebble directory with coldIndexComparer,
+// flushes it durably, and swaps it into p.opts.Dir.
+func (p *PebbleColdIndex) migrateV1ToV2(newOpts func(cmp *pebble.Comparer, readOnly bool) *pebble.Options) error {
+	src, err := pebble.Open(p.opts.Dir, newOpts(coldIndexComparerV1, true))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if src != nil {
+			_ = src.Close()
+		}
+	}()
+
+	maxEp, commEp, _, _, err := readColdIdxMeta(src)
+	if err != nil {
+		return err
+	}
+
+	migDir := p.migrateDirPath()
+	bakDir := p.migrateBackupDirPath()
+	_ = p.fs.RemoveAll(migDir)
+	_ = p.fs.RemoveAll(bakDir)
+
+	dstOpts := newOpts(coldIndexComparer, false)
+	dstOpts.ErrorIfNotExists = false
+	dst, err := pebble.Open(migDir, dstOpts)
+	if err != nil {
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	closeDst := func() error {
+		if dst == nil {
+			return nil
+		}
+		err := dst.Close()
+		dst = nil
+		return err
+	}
+
+	it, err := src.NewIter(nil)
+	if err != nil {
+		_ = closeDst()
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	b := dst.NewBatch()
+	const batchFlushKeys = 1024
+	pending := 0
+	for ok := it.First(); ok; ok = it.Next() {
+		k := it.Key()
+		if bytes.Equal(k, coldIdxMetaKey) {
+			continue
+		}
+		v, vErr := it.ValueAndErr()
+		if vErr != nil {
+			_ = b.Close()
+			_ = it.Close()
+			_ = closeDst()
+			_ = p.fs.RemoveAll(migDir)
+			return vErr
+		}
+		if err := b.Set(k, v, nil); err != nil {
+			_ = b.Close()
+			_ = it.Close()
+			_ = closeDst()
+			_ = p.fs.RemoveAll(migDir)
+			return err
+		}
+		pending++
+		if pending >= batchFlushKeys {
+			if err := dst.Apply(b, pebble.NoSync); err != nil {
+				_ = b.Close()
+				_ = it.Close()
+				_ = closeDst()
+				_ = p.fs.RemoveAll(migDir)
+				return err
+			}
+			b.Reset()
+			pending = 0
+		}
+	}
+	if err := it.Error(); err != nil {
+		_ = b.Close()
+		_ = it.Close()
+		_ = closeDst()
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := it.Close(); err != nil {
+		_ = b.Close()
+		_ = closeDst()
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+
+	var metaBuf [coldIdxMetaValLenV2]byte
+	metaVal := encodeColdIdxMeta(&metaBuf, maxEp, commEp, coldIdxFormatV2, 0)
+	if err := b.Set(coldIdxMetaKey, metaVal, nil); err != nil {
+		_ = b.Close()
+		_ = closeDst()
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := dst.Apply(b, pebble.NoSync); err != nil {
+		_ = b.Close()
+		_ = closeDst()
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := b.Close(); err != nil {
+		_ = closeDst()
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := dst.Flush(); err != nil {
+		_ = closeDst()
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := closeDst(); err != nil {
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := src.Close(); err != nil {
+		src = nil
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	src = nil
+
+	if err := syncColdIdxVFSDir(p.fs, migDir); err != nil {
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := p.fs.Rename(p.opts.Dir, bakDir); err != nil {
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	if err := p.fs.Rename(migDir, p.opts.Dir); err != nil {
+		_ = p.fs.Rename(bakDir, p.opts.Dir)
+		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	_ = p.fs.RemoveAll(bakDir)
+	if err := syncColdIdxVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 type quietColdIndexLogger struct{}
@@ -337,7 +586,9 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 	}
 	p.installing = false
 	p.installDir = ""
-	for p.activeIO > 0 || p.activeInstallIO > 0 {
+	p.beginReadDrainLocked()
+	defer p.endReadDrainLocked()
+	for p.activeIO > 0 || p.activeInstallIO > 0 || p.activeReadIO.Load() > 0 {
 		p.ioCond.Wait()
 	}
 	if p.closed {
@@ -349,6 +600,8 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 	}
 	p.maxWrittenEpoch = 0
 	p.committedEpoch = 0
+	p.formatVersion = coldIdxFormatV1
+	p.scrubSealedEpoch = 0
 	p.maxWrittenEpochAtomic.Store(0)
 	p.writeSeq = 0
 	p.flushedSeq = 0
@@ -418,6 +671,15 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 
 func (p *PebbleColdIndex) cleanupLeftoverCheckpoints() {
 	_ = p.fs.RemoveAll(p.installDirPath())
+	_ = p.fs.RemoveAll(p.migrateDirPath())
+	// Recover interrupted v1->v2 migration swap if opts.Dir was moved aside.
+	if _, statErr := p.fs.Stat(p.opts.Dir); errors.Is(statErr, os.ErrNotExist) {
+		if _, bakErr := p.fs.Stat(p.migrateBackupDirPath()); bakErr == nil {
+			_ = p.fs.Rename(p.migrateBackupDirPath(), p.opts.Dir)
+		}
+	} else {
+		_ = p.fs.RemoveAll(p.migrateBackupDirPath())
+	}
 	parent := p.parentDir()
 	prefix := p.baseName() + ".ckpt-"
 	names, err := p.fs.List(parent)
@@ -460,24 +722,37 @@ func syncColdIdxParentDir(fs vfs.FS, dir string) error {
 	return syncColdIdxVFSDir(fs, dir)
 }
 
-func readColdIdxMeta(db *pebble.DB) (maxWritten, committed uint64, err error) {
+func readColdIdxMeta(db *pebble.DB) (maxWritten, committed uint64, formatVer uint8, scrubSealed uint64, err error) {
 	v, closer, err := db.Get(coldIdxMetaKey)
 	if errors.Is(err, pebble.ErrNotFound) {
-		return 0, 0, nil
+		return 0, 0, coldIdxFormatV1, 0, nil
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	defer func() { _ = closer.Close() }()
-	if len(v) != coldIdxMetaValLen {
-		return 0, 0, fmt.Errorf("%w: meta value length %d", ErrColdIndexCorrupt, len(v))
+	switch len(v) {
+	case coldIdxMetaValLenV1:
+		return binary.LittleEndian.Uint64(v[0:8]), binary.LittleEndian.Uint64(v[8:16]), coldIdxFormatV1, 0, nil
+	case coldIdxMetaValLenV2:
+		if v[16] != coldIdxFormatV2 {
+			return 0, 0, 0, 0, fmt.Errorf("%w: unsupported cold index meta format version %d", ErrColdIndexCorrupt, v[16])
+		}
+		return binary.LittleEndian.Uint64(v[0:8]), binary.LittleEndian.Uint64(v[8:16]), coldIdxFormatV2, binary.LittleEndian.Uint64(v[17:25]), nil
+	default:
+		return 0, 0, 0, 0, fmt.Errorf("%w: meta value length %d", ErrColdIndexCorrupt, len(v))
 	}
-	return binary.LittleEndian.Uint64(v[0:8]), binary.LittleEndian.Uint64(v[8:16]), nil
 }
 
-func encodeColdIdxMeta(dst *[coldIdxMetaValLen]byte, maxWritten, committed uint64) {
+func encodeColdIdxMeta(dst *[coldIdxMetaValLenV2]byte, maxWritten, committed uint64, formatVer uint8, scrubSealed uint64) []byte {
 	binary.LittleEndian.PutUint64(dst[0:8], maxWritten)
 	binary.LittleEndian.PutUint64(dst[8:16], committed)
+	if formatVer >= coldIdxFormatV2 || scrubSealed > 0 {
+		dst[16] = coldIdxFormatV2
+		binary.LittleEndian.PutUint64(dst[17:25], scrubSealed)
+		return dst[:coldIdxMetaValLenV2]
+	}
+	return dst[:coldIdxMetaValLenV1]
 }
 
 func encodeColdIdxItemKey(dst *[coldIdxItemKeyLen]byte, itemKey queue.ItemKey, spillEpoch uint64) {
@@ -601,6 +876,16 @@ func decodeColdIdxGroupVal(groupID [16]byte, itemKey queue.ItemKey, spillEpoch u
 	}, nil
 }
 
+func (p *PebbleColdIndex) checkWritableEpochLocked(epoch uint64) error {
+	if epoch == 0 {
+		return fmt.Errorf("statestore/queue: cold index epoch must be > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if epoch <= p.scrubSealedEpoch {
+		return fmt.Errorf("statestore/queue: cold index epoch %d <= scrub-sealed epoch %d: %w", epoch, p.scrubSealedEpoch, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
 // PutBatch writes 'i' and 'g' records for entries under spillEpoch and bumps
 // MaxWrittenEpoch in 'm' within a single un-synced Pebble batch.
 func (p *PebbleColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) error {
@@ -618,26 +903,53 @@ func (p *PebbleColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) 
 	if p.closed || p.db == nil {
 		return ErrColdIndexClosed
 	}
+	if err := p.checkWritableEpochLocked(spillEpoch); err != nil {
+		return err
+	}
 	if len(entries) == 0 {
 		return nil
 	}
 
 	b := p.batch
 	b.Reset()
+	defer b.Reset()
 	var itemKeyBuf [coldIdxItemKeyLen]byte
 	var groupKeyBuf [coldIdxGroupKeyLen]byte
 	var groupValBuf [coldIdxGroupValLen]byte
-	var itemValBuf []byte
+	itemValBuf := p.itemValBuf
+	defer func() {
+		if cap(itemValBuf) <= 64<<10 {
+			p.itemValBuf = itemValBuf[:0]
+		} else {
+			p.itemValBuf = nil
+		}
+	}()
+	// Since every write updates MaxWrittenEpoch in the same atomic Pebble batch,
+	// no record can already exist at spillEpoch when spillEpoch > p.maxWrittenEpoch.
+	checkExistingSameEpoch := spillEpoch <= p.maxWrittenEpoch
 
 	for i := range entries {
-		e := &entries[i]
+		e := entries[i]
+		e.deleted = false
 		encodeColdIdxItemKey(&itemKeyBuf, e.ItemIDHash, spillEpoch)
-		itemValBuf = encodeColdIdxItemVal(itemValBuf, e)
+		encodeColdIdxGroupKey(&groupKeyBuf, e.GroupID, e.ItemIDHash, spillEpoch)
+		if checkExistingSameEpoch {
+			if exists, isDel, _, gErr := p.inspectExistingItemOrGroupLocked(itemKeyBuf[:], false); gErr != nil {
+				return gErr
+			} else if exists && isDel {
+				return fmt.Errorf("statestore/queue: cannot overwrite item delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+			if exists, isDel, _, gErr := p.inspectExistingItemOrGroupLocked(groupKeyBuf[:], true); gErr != nil {
+				return gErr
+			} else if exists && isDel {
+				return fmt.Errorf("statestore/queue: cannot overwrite group delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		itemValBuf = encodeColdIdxItemVal(itemValBuf, &e)
 		if err := b.Set(itemKeyBuf[:], itemValBuf, nil); err != nil {
 			return err
 		}
-		encodeColdIdxGroupKey(&groupKeyBuf, e.GroupID, e.ItemIDHash, spillEpoch)
-		encodeColdIdxGroupVal(&groupValBuf, e)
+		encodeColdIdxGroupVal(&groupValBuf, &e)
 		if err := b.Set(groupKeyBuf[:], groupValBuf[:], nil); err != nil {
 			return err
 		}
@@ -646,9 +958,9 @@ func (p *PebbleColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) 
 	newMax := p.maxWrittenEpoch
 	if spillEpoch > newMax {
 		newMax = spillEpoch
-		var metaBuf [coldIdxMetaValLen]byte
-		encodeColdIdxMeta(&metaBuf, newMax, p.committedEpoch)
-		if err := b.Set(coldIdxMetaKey, metaBuf[:], nil); err != nil {
+		var metaBuf [coldIdxMetaValLenV2]byte
+		metaVal := encodeColdIdxMeta(&metaBuf, newMax, p.committedEpoch, p.formatVersion, p.scrubSealedEpoch)
+		if err := b.Set(coldIdxMetaKey, metaVal, nil); err != nil {
 			return err
 		}
 	}
@@ -677,19 +989,42 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 	if p.closed || p.db == nil {
 		return ErrColdIndexClosed
 	}
+	if err := p.checkWritableEpochLocked(retireEpoch); err != nil {
+		return err
+	}
 	if len(itemMarkers) == 0 && len(groupMarkers) == 0 {
 		return nil
 	}
 
 	b := p.batch
 	b.Reset()
+	defer b.Reset()
 	var itemKeyBuf [coldIdxItemKeyLen]byte
 	var groupKeyBuf [coldIdxGroupKeyLen]byte
 	var groupValBuf [coldIdxGroupValLen]byte
-	var itemValBuf []byte
+	itemValBuf := p.itemValBuf
+	defer func() {
+		if cap(itemValBuf) <= 64<<10 {
+			p.itemValBuf = itemValBuf[:0]
+		} else {
+			p.itemValBuf = nil
+		}
+	}()
+	checkExistingSameEpoch := retireEpoch <= p.maxWrittenEpoch
 
 	for i := range itemMarkers {
-		im := &itemMarkers[i]
+		im := itemMarkers[i]
+		encodeColdIdxItemKey(&itemKeyBuf, im.ItemIDHash, retireEpoch)
+		if checkExistingSameEpoch {
+			if exists, isDel, existingMut, gErr := p.inspectExistingItemOrGroupLocked(itemKeyBuf[:], false); gErr != nil {
+				return gErr
+			} else if exists {
+				if !isDel {
+					return fmt.Errorf("statestore/queue: cannot overwrite live item record with delete marker at epoch %d: %w", retireEpoch, ErrColdIndexInvalidArg)
+				}
+				im.MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(existingMut, im.MaxMutLSN)
+			}
+		}
 		marker := ColdIndexEntry{
 			ItemIDHash: im.ItemIDHash,
 			GroupID:    im.GroupID,
@@ -697,14 +1032,24 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 			SpillEpoch: retireEpoch,
 			deleted:    true,
 		}
-		encodeColdIdxItemKey(&itemKeyBuf, im.ItemIDHash, retireEpoch)
 		itemValBuf = encodeColdIdxItemVal(itemValBuf, &marker)
 		if err := b.Set(itemKeyBuf[:], itemValBuf, nil); err != nil {
 			return err
 		}
 	}
 	for i := range groupMarkers {
-		gm := &groupMarkers[i]
+		gm := groupMarkers[i]
+		encodeColdIdxGroupKey(&groupKeyBuf, gm.GroupID, gm.ItemIDHash, retireEpoch)
+		if checkExistingSameEpoch {
+			if exists, isDel, existingMut, gErr := p.inspectExistingItemOrGroupLocked(groupKeyBuf[:], true); gErr != nil {
+				return gErr
+			} else if exists {
+				if !isDel {
+					return fmt.Errorf("statestore/queue: cannot overwrite live group record with delete marker at epoch %d: %w", retireEpoch, ErrColdIndexInvalidArg)
+				}
+				gm.MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(existingMut, gm.MaxMutLSN)
+			}
+		}
 		marker := ColdIndexEntry{
 			ItemIDHash: gm.ItemIDHash,
 			GroupID:    gm.GroupID,
@@ -712,7 +1057,6 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 			SpillEpoch: retireEpoch,
 			deleted:    true,
 		}
-		encodeColdIdxGroupKey(&groupKeyBuf, gm.GroupID, gm.ItemIDHash, retireEpoch)
 		encodeColdIdxGroupVal(&groupValBuf, &marker)
 		if err := b.Set(groupKeyBuf[:], groupValBuf[:], nil); err != nil {
 			return err
@@ -722,9 +1066,9 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 	newMax := p.maxWrittenEpoch
 	if retireEpoch > newMax {
 		newMax = retireEpoch
-		var metaBuf [coldIdxMetaValLen]byte
-		encodeColdIdxMeta(&metaBuf, newMax, p.committedEpoch)
-		if err := b.Set(coldIdxMetaKey, metaBuf[:], nil); err != nil {
+		var metaBuf [coldIdxMetaValLenV2]byte
+		metaVal := encodeColdIdxMeta(&metaBuf, newMax, p.committedEpoch, p.formatVersion, p.scrubSealedEpoch)
+		if err := b.Set(coldIdxMetaKey, metaVal, nil); err != nil {
 			return err
 		}
 	}
@@ -785,7 +1129,13 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 						iterErr = fmt.Errorf("%w: item value length %d", ErrColdIndexCorrupt, len(val))
 						break
 					}
-					if binary.LittleEndian.Uint64(val[coldIdxItemValMutLSNOff:coldIdxItemValMutLSNOff+8]) > k.MaxMutLSN {
+					entMut := binary.LittleEndian.Uint64(val[coldIdxItemValMutLSNOff : coldIdxItemValMutLSNOff+8])
+					if (val[71] & coldIdxFlagDeleted) != 0 {
+						// Never let a narrow physical delete strip a broader (or delete-all) marker.
+						if entMut == 0 || entMut > k.MaxMutLSN {
+							continue
+						}
+					} else if entMut > k.MaxMutLSN {
 						continue
 					}
 				}
@@ -824,7 +1174,12 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 						iterErr = fmt.Errorf("%w: group value length %d", ErrColdIndexCorrupt, len(val))
 						break
 					}
-					if binary.LittleEndian.Uint64(val[coldIdxGroupValMutLSNOff:coldIdxGroupValMutLSNOff+8]) > k.MaxMutLSN {
+					entMut := binary.LittleEndian.Uint64(val[coldIdxGroupValMutLSNOff : coldIdxGroupValMutLSNOff+8])
+					if (val[55] & coldIdxFlagDeleted) != 0 {
+						if entMut == 0 || entMut > k.MaxMutLSN {
+							continue
+						}
+					} else if entMut > k.MaxMutLSN {
 						continue
 					}
 				}
@@ -890,26 +1245,48 @@ func (p *PebbleColdIndex) ScrubStep(
 		p.mu.Unlock()
 		return ColdIndexScrubStats{}, ErrColdIndexClosed
 	}
-	if cursor.Phase >= 2 {
+	if cursor.Phase >= coldIdxScrubPhaseDone {
 		p.mu.Unlock()
 		return ColdIndexScrubStats{Done: true}, nil
 	}
 	if maxEpoch == 0 {
 		p.mu.Unlock()
-		cursor.Phase = 2
+		cursor.Phase = coldIdxScrubPhaseDone
 		cursor.NextKey = nil
 		return ColdIndexScrubStats{Done: true}, nil
+	}
+	// Seal epochs <= maxEpoch against any subsequent writes once scrub begins
+	// against the caller-supplied durable 0x13 cut, persisting scrubSealedEpoch
+	// into 'm' (upgrading to v2) so sealing survives reopen and snapshot install.
+	if maxEpoch > p.scrubSealedEpoch {
+		newFmtVer := p.formatVersion
+		if newFmtVer < coldIdxFormatV2 {
+			newFmtVer = coldIdxFormatV2
+		}
+		var metaBuf [coldIdxMetaValLenV2]byte
+		metaVal := encodeColdIdxMeta(&metaBuf, p.maxWrittenEpoch, p.committedEpoch, newFmtVer, maxEpoch)
+		p.batch.Reset()
+		if err := p.batch.Set(coldIdxMetaKey, metaVal, nil); err != nil {
+			p.batch.Reset()
+			p.mu.Unlock()
+			return ColdIndexScrubStats{}, err
+		}
+		if err := p.db.Apply(p.batch, pebble.NoSync); err != nil {
+			p.batch.Reset()
+			p.mu.Unlock()
+			return ColdIndexScrubStats{}, err
+		}
+		p.batch.Reset()
+		p.scrubSealedEpoch = maxEpoch
+		p.formatVersion = newFmtVer
+		p.writeSeq++
 	}
 	db := p.db
 	p.activeIO++
 	p.mu.Unlock()
 
-	appliedDeletes := false
 	defer func() {
 		p.mu.Lock()
-		if appliedDeletes && !p.closed && p.db == db {
-			p.writeSeq++
-		}
 		p.activeIO--
 		if p.activeIO == 0 {
 			p.ioCond.Broadcast()
@@ -931,14 +1308,29 @@ func (p *PebbleColdIndex) ScrubStep(
 			keyLen      int
 			groupPreLen int
 		)
-		if phase == 0 {
+		switch phase {
+		case coldIdxScrubPhaseItem:
 			prefixByte = coldIdxPrefixItem
 			keyLen = coldIdxItemKeyLen
 			groupPreLen = 1 + 16
-		} else {
+		case coldIdxScrubPhaseGroup:
 			prefixByte = coldIdxPrefixGroup
 			keyLen = coldIdxGroupKeyLen
 			groupPreLen = 1 + 16 + 16
+		case coldIdxScrubPhaseHash:
+			prefixByte = coldIdxPrefixHash
+			keyLen = coldIdxHashKeyLen
+			groupPreLen = 1 + 16
+		case coldIdxScrubPhasePtr:
+			prefixByte = coldIdxPrefixPtr
+			keyLen = coldIdxPtrKeyLen
+			groupPreLen = 1 + 16 + 16
+		case coldIdxScrubPhaseQueue:
+			prefixByte = coldIdxPrefixQueue
+			keyLen = coldIdxQueueKeyLen
+			groupPreLen = 1 + 16 + 1 + 8 + 16
+		default:
+			return false, nil
 		}
 
 		it, err := db.NewIter(&pebble.IterOptions{
@@ -962,10 +1354,12 @@ func (p *PebbleColdIndex) ScrubStep(
 			ok = it.First()
 		}
 
-		var curGroupPrefix [33]byte
+		var curGroupPrefix [42]byte
 		hasCurGroup := false
 		var deleteAll bool
 		var maxDeletedMut uint64
+		var sawValidInRange bool
+		var maxSeenLiveMut uint64
 		var groupDeletes [][]byte
 
 		flushGroup := func() error {
@@ -979,6 +1373,8 @@ func (p *PebbleColdIndex) ScrubStep(
 			hasCurGroup = false
 			deleteAll = false
 			maxDeletedMut = 0
+			sawValidInRange = false
+			maxSeenLiveMut = 0
 			return nil
 		}
 
@@ -1012,16 +1408,13 @@ func (p *PebbleColdIndex) ScrubStep(
 				hasCurGroup = true
 				deleteAll = false
 				maxDeletedMut = 0
+				sawValidInRange = false
+				maxSeenLiveMut = 0
 				groupDeletes = groupDeletes[:0]
 			}
 
 			stats.Scanned++
-			var ep uint64
-			if phase == 0 {
-				ep = ^binary.BigEndian.Uint64(pk[17:25])
-			} else {
-				ep = ^binary.BigEndian.Uint64(pk[33:41])
-			}
+			ep := ^binary.BigEndian.Uint64(pk[groupPreLen:keyLen])
 
 			if ep <= maxEpoch {
 				if IsEpochAborted(ep, aborted) {
@@ -1031,33 +1424,117 @@ func (p *PebbleColdIndex) ScrubStep(
 					if valErr != nil {
 						return false, valErr
 					}
-					var entry ColdIndexEntry
-					var decErr error
-					if phase == 0 {
-						var itemKey queue.ItemKey
-						copy(itemKey[:], pk[1:17])
-						entry, decErr = decodeColdIdxItemVal(itemKey, ep, val)
-					} else {
-						var groupID [16]byte
-						var itemKey queue.ItemKey
-						copy(groupID[:], pk[1:17])
-						copy(itemKey[:], pk[17:33])
-						entry, decErr = decodeColdIdxGroupVal(groupID, itemKey, ep, val)
-					}
-					if decErr != nil {
-						return false, decErr
-					}
-					if entry.deleted {
-						if entry.MutLSN == 0 {
-							deleteAll = true
-						} else if entry.MutLSN > maxDeletedMut {
-							maxDeletedMut = entry.MutLSN
+					switch phase {
+					case coldIdxScrubPhaseItem, coldIdxScrubPhaseGroup:
+						var entry ColdIndexEntry
+						var decErr error
+						if phase == coldIdxScrubPhaseItem {
+							var itemKey queue.ItemKey
+							copy(itemKey[:], pk[1:17])
+							entry, decErr = decodeColdIdxItemVal(itemKey, ep, val)
+						} else {
+							var groupID [16]byte
+							var itemKey queue.ItemKey
+							copy(groupID[:], pk[1:17])
+							copy(itemKey[:], pk[17:33])
+							entry, decErr = decodeColdIdxGroupVal(groupID, itemKey, ep, val)
 						}
-						groupDeletes = append(groupDeletes, bytes.Clone(pk))
-					} else {
-						masked := deleteAll || (maxDeletedMut > 0 && entry.MutLSN <= maxDeletedMut)
-						if masked || (isDead != nil && isDead(entry)) {
+						if decErr != nil {
+							return false, decErr
+						}
+						if entry.deleted {
+							if entry.MutLSN == 0 {
+								deleteAll = true
+							} else if entry.MutLSN > maxDeletedMut {
+								maxDeletedMut = entry.MutLSN
+							}
 							groupDeletes = append(groupDeletes, bytes.Clone(pk))
+						} else {
+							masked := deleteAll || (maxDeletedMut > 0 && entry.MutLSN <= maxDeletedMut)
+							if masked || (isDead != nil && isDead(entry)) {
+								groupDeletes = append(groupDeletes, bytes.Clone(pk))
+							}
+						}
+
+					case coldIdxScrubPhaseHash:
+						_, isDel, decErr := decodeColdIdxHashVal(val)
+						if decErr != nil {
+							return false, decErr
+						}
+						if sawValidInRange {
+							// Older version superseded by a newer committed live record
+							// or masked by a newer committed delete marker.
+							groupDeletes = append(groupDeletes, bytes.Clone(pk))
+						} else {
+							sawValidInRange = true
+							if isDel {
+								groupDeletes = append(groupDeletes, bytes.Clone(pk))
+							}
+						}
+
+					case coldIdxScrubPhasePtr:
+						var ptrHash coldqueue.PointerHash
+						copy(ptrHash[:], pk[17:33])
+						meta, decErr := decodeColdIdxPtrVal(ptrHash, ep, val)
+						if decErr != nil {
+							return false, decErr
+						}
+						if sawValidInRange {
+							groupDeletes = append(groupDeletes, bytes.Clone(pk))
+						} else {
+							sawValidInRange = true
+							if meta.deleted {
+								groupDeletes = append(groupDeletes, bytes.Clone(pk))
+							}
+						}
+
+					case coldIdxScrubPhaseQueue:
+						var ptrHash coldqueue.PointerHash
+						copy(ptrHash[:], pk[1:17])
+						lane := coldqueue.LaneID(pk[17])
+						atMS := decodeOrderInt64(pk[18:26])
+						var itemKey queue.ItemKey
+						copy(itemKey[:], pk[26:42])
+						qItem, delMaxMut, isDel, decErr := decodeColdIdxQueueVal(ptrHash, lane, atMS, itemKey, ep, val)
+						if decErr != nil {
+							return false, decErr
+						}
+						if isDel {
+							if delMaxMut == 0 {
+								deleteAll = true
+							} else if delMaxMut > maxDeletedMut {
+								maxDeletedMut = delMaxMut
+							}
+							groupDeletes = append(groupDeletes, bytes.Clone(pk))
+						} else {
+							effMut := effectiveColdItemMutLSN(qItem.Item.EnqueueLSN, qItem.Item.LastMutLSN)
+							masked := deleteAll || (maxDeletedMut > 0 && effMut <= maxDeletedMut)
+							// An older live copy is safely shadowed iff a newer non-aborted,
+							// unmasked live version had effMut >= this copy's effMut.
+							// If an older copy has strictly higher effMut than every newer
+							// version seen so far, a later finite retirement marker could
+							// expose it, so we must preserve it unless isDead kills it.
+							shadowed := sawValidInRange && effMut <= maxSeenLiveMut
+							if masked || shadowed {
+								groupDeletes = append(groupDeletes, bytes.Clone(pk))
+							} else {
+								if !sawValidInRange || effMut > maxSeenLiveMut {
+									maxSeenLiveMut = effMut
+								}
+								sawValidInRange = true
+								if isDead != nil && isDead(ColdIndexEntry{
+									ItemIDHash:  qItem.Item.ItemIDHash,
+									GroupID:     qItem.Item.GroupID,
+									PointerHash: qItem.Item.PointerHash,
+									AtMS:        qItem.Item.AtMS,
+									EnqueueLSN:  qItem.Item.EnqueueLSN,
+									MutLSN:      effMut,
+									SpillEpoch:  ep,
+									ItemID:      qItem.Item.ItemID,
+								}) {
+									groupDeletes = append(groupDeletes, bytes.Clone(pk))
+								}
+							}
 						}
 					}
 				}
@@ -1081,33 +1558,39 @@ func (p *PebbleColdIndex) ScrubStep(
 		return false, nil
 	}
 
-	if nextPhase == 0 {
-		hitBudget, err := scrubPhase(0)
+	for nextPhase < coldIdxScrubPhaseDone && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		hitBudget, err := scrubPhase(nextPhase)
 		if err != nil {
 			return ColdIndexScrubStats{}, err
 		}
-		if !hitBudget {
-			nextPhase = 1
-			nextKey = nil
+		if hitBudget {
+			break
 		}
-	}
-	if nextPhase == 1 && stats.Scanned < maxKeys {
-		hitBudget, err := scrubPhase(1)
-		if err != nil {
-			return ColdIndexScrubStats{}, err
-		}
-		if !hitBudget {
-			nextPhase = 2
-			nextKey = nil
+		nextPhase++
+		nextKey = nil
+		if nextPhase >= coldIdxScrubPhaseDone {
 			stats.Done = true
+			break
+		}
+		if stats.Scanned >= maxKeys {
+			break
 		}
 	}
 
 	if deletedInBatch > 0 {
+		// Apply scrub tombstones and advance writeSeq atomically under p.mu so
+		// concurrent Flush / PinSnapshotWithHandle can never observe stale writeSeq.
+		p.mu.Lock()
+		if p.closed || p.db != db {
+			p.mu.Unlock()
+			return ColdIndexScrubStats{}, ErrColdIndexClosed
+		}
 		if err := db.Apply(b, pebble.NoSync); err != nil {
+			p.mu.Unlock()
 			return ColdIndexScrubStats{}, err
 		}
-		appliedDeletes = true
+		p.writeSeq++
+		p.mu.Unlock()
 		stats.Deleted = deletedInBatch
 	}
 	cursor.Phase = nextPhase
@@ -1115,18 +1598,67 @@ func (p *PebbleColdIndex) ScrubStep(
 	return stats, nil
 }
 
+// beginReadDrainLocked / endReadDrainLocked coordinate lifecycle drainers
+// (Quarantine, WipeForInstall, CommitSnapshotInstall, Close) with lock-free
+// concurrent readers tracked by activeReadIO. Caller must hold p.mu.Lock().
+func (p *PebbleColdIndex) beginReadDrainLocked() {
+	p.readDrainers++
+	p.drainingReadIO.Store(true)
+}
+
+func (p *PebbleColdIndex) endReadDrainLocked() {
+	p.readDrainers--
+	if p.readDrainers == 0 {
+		p.drainingReadIO.Store(false)
+		p.ioCond.Broadcast()
+	}
+}
+
+// enterReadIO pins an activeReadIO lease and returns the current *pebble.DB
+// without holding p.mu across Pebble I/O so slow disk reads or scans never
+// block writers (p.mu.Lock) or trigger Go sync.RWMutex reader convoys.
+//
+// While a lifecycle drain (WipeForInstall, Quarantine, CommitSnapshotInstall)
+// is active, new reads fail fast with retryable ErrColdIndexDraining instead of
+// blocking on ioCond.Wait(). Blocking here would deadlock if an activeIO holder
+// such as ScrubStep invokes a callback that reads the index while a drainer is
+// waiting for activeIO to reach zero.
+func (p *PebbleColdIndex) enterReadIO() (*pebble.DB, error) {
+	p.mu.RLock()
+	if p.closed || p.db == nil {
+		p.mu.RUnlock()
+		return nil, ErrColdIndexClosed
+	}
+	if p.drainingReadIO.Load() {
+		p.mu.RUnlock()
+		return nil, ErrColdIndexDraining
+	}
+	db := p.db
+	p.activeReadIO.Add(1)
+	p.mu.RUnlock()
+	return db, nil
+}
+
+func (p *PebbleColdIndex) leaveReadIO() {
+	if p.activeReadIO.Add(-1) == 0 && p.drainingReadIO.Load() {
+		p.mu.Lock()
+		p.ioCond.Broadcast()
+		p.mu.Unlock()
+	}
+}
+
 // GetItem looks up the newest valid entry for itemKey under (maxValidEpoch, aborted).
 func (p *PebbleColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.closed || p.db == nil {
-		return ColdIndexEntry{}, false, ErrColdIndexClosed
+	db, err := p.enterReadIO()
+	if err != nil {
+		return ColdIndexEntry{}, false, err
 	}
+	defer p.leaveReadIO()
 	if maxValidEpoch == 0 {
 		return ColdIndexEntry{}, false, nil
 	}
 
-	it, err := p.db.NewIter(&coldIdxIterOptions)
+	it, err := db.NewIter(&coldIdxIterOptions)
 	if err != nil {
 		return ColdIndexEntry{}, false, err
 	}
@@ -1180,16 +1712,16 @@ func (p *PebbleColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, a
 // ItemsByGroup scans the 'g' prefix for groupID and returns the newest valid
 // entry for each distinct ItemIDHash.
 func (p *PebbleColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([]ColdIndexEntry, error) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.closed || p.db == nil {
-		return nil, ErrColdIndexClosed
+	db, err := p.enterReadIO()
+	if err != nil {
+		return nil, err
 	}
+	defer p.leaveReadIO()
 	if maxValidEpoch == 0 {
 		return nil, nil
 	}
 
-	it, err := p.db.NewIter(&coldIdxIterOptions)
+	it, err := db.NewIter(&coldIdxIterOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -1273,9 +1805,10 @@ func (p *PebbleColdIndex) RecordCommittedEpoch(committedEpoch uint64) error {
 
 	b := p.batch
 	b.Reset()
-	var metaBuf [coldIdxMetaValLen]byte
-	encodeColdIdxMeta(&metaBuf, p.maxWrittenEpoch, committedEpoch)
-	if err := b.Set(coldIdxMetaKey, metaBuf[:], nil); err != nil {
+	defer b.Reset()
+	var metaBuf [coldIdxMetaValLenV2]byte
+	metaVal := encodeColdIdxMeta(&metaBuf, p.maxWrittenEpoch, committedEpoch, p.formatVersion, p.scrubSealedEpoch)
+	if err := b.Set(coldIdxMetaKey, metaVal, nil); err != nil {
 		return err
 	}
 	if err := p.db.Apply(b, pebble.NoSync); err != nil {
@@ -1644,7 +2177,9 @@ func (p *PebbleColdIndex) WipeForInstall() error {
 	}
 	p.installing = false
 	p.installDir = ""
-	for p.activeIO > 0 || p.activeInstallIO > 0 {
+	p.beginReadDrainLocked()
+	defer p.endReadDrainLocked()
+	for p.activeIO > 0 || p.activeInstallIO > 0 || p.activeReadIO.Load() > 0 {
 		p.ioCond.Wait()
 	}
 	if p.closed {
@@ -1673,6 +2208,8 @@ func (p *PebbleColdIndex) WipeForInstall() error {
 	p.installDir = installDir
 	p.maxWrittenEpoch = 0
 	p.committedEpoch = 0
+	p.formatVersion = coldIdxFormatV1
+	p.scrubSealedEpoch = 0
 	p.maxWrittenEpochAtomic.Store(0)
 	p.writeSeq = 0
 	p.flushedSeq = 0
@@ -1783,8 +2320,12 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 	}
 	dir := p.installDir
 	p.installDraining = true
-	defer func() { p.installDraining = false }()
-	for p.activeIO > 0 || p.activeInstallIO > 0 {
+	p.beginReadDrainLocked()
+	defer func() {
+		p.installDraining = false
+		p.endReadDrainLocked()
+	}()
+	for p.activeIO > 0 || p.activeInstallIO > 0 || p.activeReadIO.Load() > 0 {
 		p.ioCond.Wait()
 	}
 	if p.closed {
@@ -1814,7 +2355,7 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 		return err
 	}
 
-	newDB, maxEp, commEp, err := p.openDB(true)
+	newDB, maxEp, commEp, fmtVer, sealedEp, err := p.openDB(true)
 	if err != nil {
 		return err
 	}
@@ -1823,6 +2364,8 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 	p.batch = newDB.NewBatch()
 	p.maxWrittenEpoch = maxEp
 	p.committedEpoch = commEp
+	p.formatVersion = fmtVer
+	p.scrubSealedEpoch = sealedEp
 	p.maxWrittenEpochAtomic.Store(maxEp)
 	p.writeSeq = 0
 	p.flushedSeq = 0
@@ -1899,9 +2442,10 @@ func (p *PebbleColdIndex) Close() error {
 	dir := p.installDir
 	p.installing = false
 	p.installDir = ""
+	p.beginReadDrainLocked()
 	p.ioCond.Broadcast()
 
-	for p.activeIO > 0 || p.activeInstallIO > 0 || p.activePinReads > 0 {
+	for p.activeIO > 0 || p.activeInstallIO > 0 || p.activePinReads > 0 || p.activeReadIO.Load() > 0 {
 		p.ioCond.Wait()
 	}
 
@@ -1909,6 +2453,7 @@ func (p *PebbleColdIndex) Close() error {
 	p.batch = nil
 	db := p.db
 	p.db = nil
+	p.endReadDrainLocked()
 	p.mu.Unlock()
 
 	var firstErr error

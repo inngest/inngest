@@ -447,6 +447,7 @@ func isFatalShardError(err error) bool {
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, queue.ErrClosed) ||
 		errors.Is(err, ErrColdIndexClosed) ||
+		errors.Is(err, ErrColdIndexDraining) ||
 		errors.Is(err, coldqueue.ErrStoreClosed) ||
 		errors.Is(err, queue.ErrNeedCatchup) ||
 		errors.Is(err, coldqueue.ErrNeedsCatchup) ||

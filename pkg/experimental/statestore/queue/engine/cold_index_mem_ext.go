@@ -1,0 +1,1190 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"sort"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+)
+
+func validateMemPointerHashScopeMatchesLocked(byEp map[uint64]memPtrKeyEntry, expectedScopeL4 [16]byte) error {
+	for _, ent := range byEp {
+		if !ent.deleted && ent.ptr.Scope.L4 != expectedScopeL4 {
+			return fmt.Errorf("statestore/queue: pointer hash belongs to different ScopeL4: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	return nil
+}
+
+// PutPointerMeta writes 'h' and 'p' records under spillEpoch and advances
+// MaxWrittenEpoch.
+func (m *MemColdIndex) PutPointerMeta(spillEpoch uint64, metas []ColdPointerMeta) error {
+	return m.WriteSpillBatch(spillEpoch, ColdSpillBatch{PtrMetas: metas})
+}
+
+// MarkPointerMetaDeleted writes MVCC delete markers at retireEpoch for 'p'
+// (and 'h' when includeHash is true) and advances MaxWrittenEpoch.
+func (m *MemColdIndex) MarkPointerMetaDeleted(retireEpoch uint64, refs []ColdPointerKeyRef, includeHash bool) error {
+	return m.WriteSpillBatch(retireEpoch, ColdSpillBatch{
+		RetirePtrRefs: refs,
+		RetirePtrHash: includeHash,
+	})
+}
+
+// PutShallowFIFO writes shallow cold FIFO items into 'q' under spillEpoch.
+func (m *MemColdIndex) PutShallowFIFO(spillEpoch uint64, items []ShallowFIFOItem) error {
+	return m.WriteSpillBatch(spillEpoch, ColdSpillBatch{ShallowItems: items})
+}
+
+// MarkShallowFIFODeleted writes MVCC delete markers at retireEpoch for 'q' slots.
+func (m *MemColdIndex) MarkShallowFIFODeleted(retireEpoch uint64, keys []ShallowFIFOKey) error {
+	return m.WriteSpillBatch(retireEpoch, ColdSpillBatch{RetireShallowKeys: keys})
+}
+
+// WriteSpillBatch atomically validates and applies mixed live writes and
+// retirement markers across 'i', 'g', 'h', 'p', and 'q' at spillEpoch.
+func (m *MemColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) error {
+	if spillEpoch == 0 {
+		return fmt.Errorf("statestore/queue: cold index spillEpoch must be > 0: %w", ErrColdIndexInvalidArg)
+	}
+	derivedPtrHashes, itemMarkers, groupMarkers, shallowMarkers, err := validateColdSpillBatch(&batch)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrColdIndexClosed
+	}
+	if err := m.checkWritableEpochLocked(spillEpoch); err != nil {
+		return err
+	}
+	if batch.isEmpty() {
+		return nil
+	}
+
+	// Pre-validate ALL same-epoch live-vs-retire collisions BEFORE mutating any
+	// map or maxWrittenEpoch so invalid batches are 100% atomic no-ops.
+	for i := range batch.Items {
+		e := &batch.Items[i]
+		if byEp := m.items[e.ItemIDHash]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite item delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		if gItems := m.groups[e.GroupID]; gItems != nil {
+			if byEp := gItems[e.ItemIDHash]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite group delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+	}
+	for i := range itemMarkers {
+		if byEp := m.items[itemMarkers[i].ItemIDHash]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && !cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite live item record with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+	}
+	for i := range groupMarkers {
+		if gItems := m.groups[groupMarkers[i].GroupID]; gItems != nil {
+			if byEp := gItems[groupMarkers[i].ItemIDHash]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && !cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite live group record with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+	}
+	for i := range batch.PtrMetas {
+		ptrHash := derivedPtrHashes[i]
+		scopeL4 := batch.PtrMetas[i].Pointer.Scope.L4
+		if byEp := m.ptrKeys[ptrHash]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite pointer hash delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		if byPtr := m.ptrMetas[scopeL4]; byPtr != nil {
+			if byEp := byPtr[ptrHash]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite pointer meta delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+	}
+	for i := range batch.RetirePtrRefs {
+		ref := batch.RetirePtrRefs[i]
+		if byPtr := m.ptrMetas[ref.ScopeL4]; byPtr != nil {
+			if byEp := byPtr[ref.PointerHash]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && !cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite live pointer meta with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+		if batch.RetirePtrHash {
+			if err := validateMemPointerHashScopeMatchesLocked(m.ptrKeys[ref.PointerHash], ref.ScopeL4); err != nil {
+				return err
+			}
+			if byEp := m.ptrKeys[ref.PointerHash]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && !cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite live pointer hash with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+	}
+	for i := range batch.ShallowItems {
+		sk := shallowSlotKeyOfItem(&batch.ShallowItems[i])
+		if byEp := m.shallow[sk]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite shallow FIFO delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+	}
+	for i := range shallowMarkers {
+		sk := shallowSlotKeyOfDelete(&shallowMarkers[i])
+		if byEp := m.shallow[sk]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && !cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite live shallow FIFO record with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+	}
+
+	// All checks passed; apply mutations atomically under m.mu.
+	for i := range batch.Items {
+		e := cloneColdIndexEntry(batch.Items[i], true)
+		e.SpillEpoch = spillEpoch
+		e.deleted = false
+		byEp := m.items[e.ItemIDHash]
+		if byEp == nil {
+			byEp = make(map[uint64]ColdIndexEntry)
+			m.items[e.ItemIDHash] = byEp
+		}
+		byEp[spillEpoch] = e
+
+		gItems := m.groups[e.GroupID]
+		if gItems == nil {
+			gItems = make(map[queue.ItemKey]map[uint64]ColdIndexEntry)
+			m.groups[e.GroupID] = gItems
+		}
+		gByEp := gItems[e.ItemIDHash]
+		if gByEp == nil {
+			gByEp = make(map[uint64]ColdIndexEntry)
+			gItems[e.ItemIDHash] = gByEp
+		}
+		gByEp[spillEpoch] = cloneColdIndexEntry(e, false)
+	}
+
+	for i := range itemMarkers {
+		im := itemMarkers[i]
+		byEp := m.items[im.ItemIDHash]
+		if byEp == nil {
+			byEp = make(map[uint64]ColdIndexEntry)
+			m.items[im.ItemIDHash] = byEp
+		}
+		if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+			im.MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(cur.MutLSN, im.MaxMutLSN)
+		}
+		byEp[spillEpoch] = ColdIndexEntry{
+			ItemIDHash: im.ItemIDHash,
+			GroupID:    im.GroupID,
+			MutLSN:     im.MaxMutLSN,
+			SpillEpoch: spillEpoch,
+			deleted:    true,
+		}
+	}
+
+	for i := range groupMarkers {
+		gm := groupMarkers[i]
+		gItems := m.groups[gm.GroupID]
+		if gItems == nil {
+			gItems = make(map[queue.ItemKey]map[uint64]ColdIndexEntry)
+			m.groups[gm.GroupID] = gItems
+		}
+		gByEp := gItems[gm.ItemIDHash]
+		if gByEp == nil {
+			gByEp = make(map[uint64]ColdIndexEntry)
+			gItems[gm.ItemIDHash] = gByEp
+		}
+		if cur, exists := gByEp[spillEpoch]; exists && cur.deleted {
+			gm.MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(cur.MutLSN, gm.MaxMutLSN)
+		}
+		gByEp[spillEpoch] = ColdIndexEntry{
+			ItemIDHash: gm.ItemIDHash,
+			GroupID:    gm.GroupID,
+			MutLSN:     gm.MaxMutLSN,
+			SpillEpoch: spillEpoch,
+			deleted:    true,
+		}
+	}
+
+	for i := range batch.PtrMetas {
+		pm := batch.PtrMetas[i]
+		ptrHash := derivedPtrHashes[i]
+		pm.PointerHash = ptrHash
+		pm.SpillEpoch = spillEpoch
+		pm.deleted = false
+
+		hByEp := m.ptrKeys[ptrHash]
+		if hByEp == nil {
+			hByEp = make(map[uint64]memPtrKeyEntry)
+			m.ptrKeys[ptrHash] = hByEp
+		}
+		hByEp[spillEpoch] = memPtrKeyEntry{ptr: pm.Pointer}
+
+		scopeL4 := pm.Pointer.Scope.L4
+		byPtr := m.ptrMetas[scopeL4]
+		if byPtr == nil {
+			byPtr = make(map[coldqueue.PointerHash]map[uint64]ColdPointerMeta)
+			m.ptrMetas[scopeL4] = byPtr
+		}
+		pByEp := byPtr[ptrHash]
+		if pByEp == nil {
+			pByEp = make(map[uint64]ColdPointerMeta)
+			byPtr[ptrHash] = pByEp
+		}
+		// Keep Pointer zeroed inside 'p' map so reads always verify against 'h'
+		// for exact parity with PebbleColdIndex.
+		pmStored := pm
+		pmStored.Pointer = queue.PointerKey{}
+		pByEp[spillEpoch] = pmStored
+	}
+
+	for i := range batch.RetirePtrRefs {
+		ref := batch.RetirePtrRefs[i]
+		byPtr := m.ptrMetas[ref.ScopeL4]
+		if byPtr == nil {
+			byPtr = make(map[coldqueue.PointerHash]map[uint64]ColdPointerMeta)
+			m.ptrMetas[ref.ScopeL4] = byPtr
+		}
+		pByEp := byPtr[ref.PointerHash]
+		if pByEp == nil {
+			pByEp = make(map[uint64]ColdPointerMeta)
+			byPtr[ref.PointerHash] = pByEp
+		}
+		pByEp[spillEpoch] = ColdPointerMeta{
+			PointerHash: ref.PointerHash,
+			SpillEpoch:  spillEpoch,
+			deleted:     true,
+		}
+		if batch.RetirePtrHash {
+			hByEp := m.ptrKeys[ref.PointerHash]
+			if hByEp == nil {
+				hByEp = make(map[uint64]memPtrKeyEntry)
+				m.ptrKeys[ref.PointerHash] = hByEp
+			}
+			hByEp[spillEpoch] = memPtrKeyEntry{deleted: true}
+		}
+	}
+
+	for i := range batch.ShallowItems {
+		it := batch.ShallowItems[i]
+		it.Item = cloneColdQueueItem(it.Item)
+		it.Item.LastMutLSN = effectiveColdItemMutLSN(it.Item.EnqueueLSN, it.Item.LastMutLSN)
+		it.SpillEpoch = spillEpoch
+		it.deleted = false
+		sk := shallowSlotKeyOfItem(&it)
+		byEp := m.shallow[sk]
+		if byEp == nil {
+			byEp = make(map[uint64]memShallowEntry)
+			m.shallow[sk] = byEp
+		}
+		byEp[spillEpoch] = memShallowEntry{item: it}
+	}
+
+	for i := range shallowMarkers {
+		sm := shallowMarkers[i]
+		sk := shallowSlotKeyOfDelete(&sm)
+		byEp := m.shallow[sk]
+		if byEp == nil {
+			byEp = make(map[uint64]memShallowEntry)
+			m.shallow[sk] = byEp
+		}
+		if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+			sm.MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(cur.delMaxMut, sm.MaxMutLSN)
+		}
+		byEp[spillEpoch] = memShallowEntry{
+			delMaxMut: sm.MaxMutLSN,
+			deleted:   true,
+		}
+	}
+
+	if spillEpoch > m.maxWrittenEpoch {
+		m.maxWrittenEpoch = spillEpoch
+		m.maxWrittenEpochAtomic.Store(spillEpoch)
+	}
+	return nil
+}
+
+// DeletePointerMetaKeys physically removes 'p' (and optionally 'h') records
+// with spillEpoch <= maxSpillEpoch without modifying MaxWrittenEpoch.
+func (m *MemColdIndex) DeletePointerMetaKeys(maxSpillEpoch uint64, refs []ColdPointerKeyRef, includeHash bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrColdIndexClosed
+	}
+	if maxSpillEpoch == 0 || len(refs) == 0 {
+		return nil
+	}
+	if includeHash {
+		for i := range refs {
+			if err := validateMemPointerHashScopeMatchesLocked(m.ptrKeys[refs[i].PointerHash], refs[i].ScopeL4); err != nil {
+				return err
+			}
+		}
+	}
+
+	for i := range refs {
+		ref := &refs[i]
+		if byPtr := m.ptrMetas[ref.ScopeL4]; byPtr != nil {
+			if byEp := byPtr[ref.PointerHash]; byEp != nil {
+				for ep := range byEp {
+					if ep <= maxSpillEpoch {
+						delete(byEp, ep)
+					}
+				}
+				if len(byEp) == 0 {
+					delete(byPtr, ref.PointerHash)
+				}
+			}
+			if len(byPtr) == 0 {
+				delete(m.ptrMetas, ref.ScopeL4)
+			}
+		}
+		if includeHash {
+			if byEp := m.ptrKeys[ref.PointerHash]; byEp != nil {
+				for ep := range byEp {
+					if ep <= maxSpillEpoch {
+						delete(byEp, ep)
+					}
+				}
+				if len(byEp) == 0 {
+					delete(m.ptrKeys, ref.PointerHash)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// DeleteShallowFIFOKeys physically removes 'q' records with
+// spillEpoch <= maxSpillEpoch without modifying MaxWrittenEpoch.
+func (m *MemColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []ShallowFIFOKey) error {
+	for i := range keys {
+		if err := validateShallowFIFOKey(&keys[i]); err != nil {
+			return err
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrColdIndexClosed
+	}
+	if maxSpillEpoch == 0 || len(keys) == 0 {
+		return nil
+	}
+
+	for i := range keys {
+		k := &keys[i]
+		sk := shallowSlotKeyOfDelete(k)
+		if byEp := m.shallow[sk]; byEp != nil {
+			for ep, ent := range byEp {
+				if ep > maxSpillEpoch {
+					continue
+				}
+				if k.MaxMutLSN > 0 {
+					if ent.deleted {
+						if ent.delMaxMut == 0 || ent.delMaxMut > k.MaxMutLSN {
+							continue
+						}
+					} else if effectiveColdItemMutLSN(ent.item.Item.EnqueueLSN, ent.item.Item.LastMutLSN) > k.MaxMutLSN {
+						continue
+					}
+				}
+				delete(byEp, ep)
+			}
+			if len(byEp) == 0 {
+				delete(m.shallow, sk)
+			}
+		}
+	}
+	return nil
+}
+
+func resolveMemPointerKeyLocked(byEp map[uint64]memPtrKeyEntry, maxValidEpoch uint64, aborted []EpochRange) (queue.PointerKey, bool) {
+	if len(byEp) == 0 {
+		return queue.PointerKey{}, false
+	}
+	var bestEp uint64
+	var best memPtrKeyEntry
+	found := false
+	for ep, ent := range byEp {
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		if !found || ep > bestEp {
+			bestEp = ep
+			best = ent
+			found = true
+		}
+	}
+	if !found || best.deleted {
+		return queue.PointerKey{}, false
+	}
+	return best.ptr, true
+}
+
+func resolveMemPointerMetaLocked(byEp map[uint64]ColdPointerMeta, maxValidEpoch uint64, aborted []EpochRange) (ColdPointerMeta, bool) {
+	if len(byEp) == 0 {
+		return ColdPointerMeta{}, false
+	}
+	var bestEp uint64
+	var best ColdPointerMeta
+	found := false
+	for ep, ent := range byEp {
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		if !found || ep > bestEp {
+			bestEp = ep
+			best = ent
+			found = true
+		}
+	}
+	if !found || best.deleted {
+		return ColdPointerMeta{}, false
+	}
+	return best, true
+}
+
+func resolveMemShallowLocked(byEp map[uint64]memShallowEntry, maxValidEpoch uint64, aborted []EpochRange) (ShallowFIFOItem, bool) {
+	if len(byEp) == 0 {
+		return ShallowFIFOItem{}, false
+	}
+	epochs := make([]uint64, 0, len(byEp))
+	for ep := range byEp {
+		if IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			epochs = append(epochs, ep)
+		}
+	}
+	if len(epochs) == 0 {
+		return ShallowFIFOItem{}, false
+	}
+	sort.Slice(epochs, func(i, j int) bool { return epochs[i] > epochs[j] })
+	var maxDeletedMut uint64
+	for _, ep := range epochs {
+		ent := byEp[ep]
+		if ent.deleted {
+			if ent.delMaxMut == 0 {
+				return ShallowFIFOItem{}, false
+			}
+			if ent.delMaxMut > maxDeletedMut {
+				maxDeletedMut = ent.delMaxMut
+			}
+			continue
+		}
+		effMut := effectiveColdItemMutLSN(ent.item.Item.EnqueueLSN, ent.item.Item.LastMutLSN)
+		if maxDeletedMut > 0 && effMut <= maxDeletedMut {
+			continue
+		}
+		out := ent.item
+		out.Item = cloneColdQueueItem(out.Item)
+		return out, true
+	}
+	return ShallowFIFOItem{}, false
+}
+
+// GetPointerKey resolves ptrHash -> PointerKey under (maxValidEpoch, aborted).
+func (m *MemColdIndex) GetPointerKey(ptrHash coldqueue.PointerHash, maxValidEpoch uint64, aborted []EpochRange) (queue.PointerKey, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return queue.PointerKey{}, false, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 {
+		return queue.PointerKey{}, false, nil
+	}
+	ptr, ok := resolveMemPointerKeyLocked(m.ptrKeys[ptrHash], maxValidEpoch, aborted)
+	return ptr, ok, nil
+}
+
+// GetPointerMeta resolves 'p' and 'h' atomically under m.mu.
+func (m *MemColdIndex) GetPointerMeta(scopeL4 [16]byte, ptrHash coldqueue.PointerHash, maxValidEpoch uint64, aborted []EpochRange) (ColdPointerMeta, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ColdPointerMeta{}, false, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 {
+		return ColdPointerMeta{}, false, nil
+	}
+	byPtr := m.ptrMetas[scopeL4]
+	if byPtr == nil {
+		return ColdPointerMeta{}, false, nil
+	}
+	meta, ok := resolveMemPointerMetaLocked(byPtr[ptrHash], maxValidEpoch, aborted)
+	if !ok {
+		return ColdPointerMeta{}, false, nil
+	}
+	ptrKey, hasHash := resolveMemPointerKeyLocked(m.ptrKeys[ptrHash], maxValidEpoch, aborted)
+	if !hasHash {
+		return ColdPointerMeta{}, false, fmt.Errorf("%w: live pointer meta %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
+	}
+	if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != ptrHash {
+		return ColdPointerMeta{}, false, fmt.Errorf("%w: pointer meta %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
+	}
+	meta.Pointer = ptrKey
+	return meta, true, nil
+}
+
+// ListPointerMetaByScope returns up to opts.Limit live ColdPointerMeta records
+// under opts.ScopeL4 ordered by PointerHash ascending.
+func (m *MemColdIndex) ListPointerMetaByScope(opts ColdPointerListOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ColdPointerMeta, bool, error) {
+	if err := validateColdPointerListOptions(&opts); err != nil {
+		return nil, false, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, false, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 {
+		return nil, false, nil
+	}
+
+	byPtr := m.ptrMetas[opts.ScopeL4]
+	if len(byPtr) == 0 {
+		return nil, false, nil
+	}
+	hashes := make([]coldqueue.PointerHash, 0, len(byPtr))
+	for h := range byPtr {
+		if opts.HasCursor && h.Compare(opts.CursorAfter) <= 0 {
+			continue
+		}
+		hashes = append(hashes, h)
+	}
+	sort.Slice(hashes, func(i, j int) bool { return hashes[i].Compare(hashes[j]) < 0 })
+
+	var out []ColdPointerMeta
+	for _, ptrHash := range hashes {
+		meta, ok := resolveMemPointerMetaLocked(byPtr[ptrHash], maxValidEpoch, aborted)
+		if !ok {
+			continue
+		}
+		ptrKey, hasHash := resolveMemPointerKeyLocked(m.ptrKeys[ptrHash], maxValidEpoch, aborted)
+		if !hasHash {
+			return nil, false, fmt.Errorf("%w: live pointer meta %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
+		}
+		if ptrKey.Scope.L4 != opts.ScopeL4 || ptrKey.PointerHash() != ptrHash {
+			return nil, false, fmt.Errorf("%w: pointer meta %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
+		}
+		if opts.ScopeLevel != 0 && !pointerMatchesScopePath(ptrKey, opts.ScopeFilter, opts.ScopeLevel) {
+			continue
+		}
+		if len(out) == opts.Limit {
+			return out, true, nil
+		}
+		meta.Pointer = ptrKey
+		out = append(out, meta)
+	}
+	return out, false, nil
+}
+
+// ScanShallowFIFO returns up to opts.Limit live shallow cold FIFO items in
+// strict (AtMS ASC, ItemIDHash ASC) order for (opts.PointerHash, opts.Lane).
+func (m *MemColdIndex) ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ShallowFIFOItem, error) {
+	if err := validateShallowFIFOScanOptions(&opts); err != nil {
+		return nil, err
+	}
+	if opts.HasFromMS && opts.HasUntilMS && opts.FromMS > opts.UntilMS {
+		return nil, nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 {
+		return nil, nil
+	}
+
+	var slots []shallowSlotKey
+	for sk := range m.shallow {
+		if sk.PointerHash != opts.PointerHash || sk.Lane != opts.Lane {
+			continue
+		}
+		if opts.HasFromMS && sk.AtMS < opts.FromMS {
+			continue
+		}
+		if opts.HasUntilMS && sk.AtMS > opts.UntilMS {
+			continue
+		}
+		slots = append(slots, sk)
+	}
+	sort.Slice(slots, func(i, j int) bool {
+		if slots[i].AtMS != slots[j].AtMS {
+			return slots[i].AtMS < slots[j].AtMS
+		}
+		return slots[i].ItemIDHash.Less(slots[j].ItemIDHash)
+	})
+
+	var out []ShallowFIFOItem
+	for _, sk := range slots {
+		if item, ok := resolveMemShallowLocked(m.shallow[sk], maxValidEpoch, aborted); ok {
+			out = append(out, item)
+			if len(out) >= opts.Limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *MemColdIndex) scrubV2PhasesLocked(
+	ctx context.Context,
+	nextPhase uint8,
+	nextKey []byte,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry) bool,
+	stats *ColdIndexScrubStats,
+) (uint8, []byte, error) {
+	// Phase 2: 'h'
+	if nextPhase == coldIdxScrubPhaseHash && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var hashes []coldqueue.PointerHash
+		var keyBuf [1 + 16]byte
+		keyBuf[0] = coldIdxPrefixHash
+		for h := range m.ptrKeys {
+			if len(nextKey) > 0 {
+				copy(keyBuf[1:17], h[:])
+				if bytes.Compare(keyBuf[:], nextKey) < 0 {
+					continue
+				}
+			}
+			hashes = append(hashes, h)
+		}
+		sort.Slice(hashes, func(i, j int) bool { return hashes[i].Compare(hashes[j]) < 0 })
+
+		hitBudget := false
+		for i, h := range hashes {
+			if err := ctx.Err(); err != nil {
+				return nextPhase, nextKey, err
+			}
+			byEp := m.ptrKeys[h]
+			epochs := make([]uint64, 0, len(byEp))
+			for ep := range byEp {
+				epochs = append(epochs, ep)
+			}
+			sort.Slice(epochs, func(a, b int) bool { return epochs[a] > epochs[b] })
+			sawValid := false
+			for _, ep := range epochs {
+				stats.Scanned++
+				if ep > maxEpoch {
+					continue
+				}
+				if IsEpochAborted(ep, aborted) {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				if sawValid {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				sawValid = true
+				if byEp[ep].deleted {
+					delete(byEp, ep)
+					stats.Deleted++
+				}
+			}
+			if len(byEp) == 0 {
+				delete(m.ptrKeys, h)
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(hashes) {
+					nk := make([]byte, 1+16)
+					nk[0] = coldIdxPrefixHash
+					copy(nk[1:17], hashes[i+1][:])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
+			nextPhase = coldIdxScrubPhasePtr
+			nextKey = nil
+		}
+	}
+
+	// Phase 3: 'p'
+	if nextPhase == coldIdxScrubPhasePtr && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var refs []ColdPointerKeyRef
+		var keyBuf [1 + 16 + 16]byte
+		keyBuf[0] = coldIdxPrefixPtr
+		for scopeL4, byPtr := range m.ptrMetas {
+			for h := range byPtr {
+				if len(nextKey) > 0 {
+					copy(keyBuf[1:17], scopeL4[:])
+					copy(keyBuf[17:33], h[:])
+					if bytes.Compare(keyBuf[:], nextKey) < 0 {
+						continue
+					}
+				}
+				refs = append(refs, ColdPointerKeyRef{ScopeL4: scopeL4, PointerHash: h})
+			}
+		}
+		sort.Slice(refs, func(i, j int) bool {
+			if c := bytes.Compare(refs[i].ScopeL4[:], refs[j].ScopeL4[:]); c != 0 {
+				return c < 0
+			}
+			return refs[i].PointerHash.Compare(refs[j].PointerHash) < 0
+		})
+
+		hitBudget := false
+		for i, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return nextPhase, nextKey, err
+			}
+			byPtr := m.ptrMetas[ref.ScopeL4]
+			byEp := byPtr[ref.PointerHash]
+			epochs := make([]uint64, 0, len(byEp))
+			for ep := range byEp {
+				epochs = append(epochs, ep)
+			}
+			sort.Slice(epochs, func(a, b int) bool { return epochs[a] > epochs[b] })
+			sawValid := false
+			for _, ep := range epochs {
+				stats.Scanned++
+				if ep > maxEpoch {
+					continue
+				}
+				if IsEpochAborted(ep, aborted) {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				if sawValid {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				sawValid = true
+				if byEp[ep].deleted {
+					delete(byEp, ep)
+					stats.Deleted++
+				}
+			}
+			if len(byEp) == 0 {
+				delete(byPtr, ref.PointerHash)
+				if len(byPtr) == 0 {
+					delete(m.ptrMetas, ref.ScopeL4)
+				}
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(refs) {
+					nk := make([]byte, 1+16+16)
+					nk[0] = coldIdxPrefixPtr
+					copy(nk[1:17], refs[i+1].ScopeL4[:])
+					copy(nk[17:33], refs[i+1].PointerHash[:])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
+			nextPhase = coldIdxScrubPhaseQueue
+			nextKey = nil
+		}
+	}
+
+	// Phase 4: 'q'
+	if nextPhase == coldIdxScrubPhaseQueue && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var slots []shallowSlotKey
+		var keyBuf [42]byte
+		keyBuf[0] = coldIdxPrefixQueue
+		for sk := range m.shallow {
+			if len(nextKey) > 0 {
+				copy(keyBuf[1:17], sk.PointerHash[:])
+				keyBuf[17] = byte(sk.Lane)
+				encodeOrderInt64(keyBuf[18:26], sk.AtMS)
+				copy(keyBuf[26:42], sk.ItemIDHash[:])
+				if bytes.Compare(keyBuf[:], nextKey) < 0 {
+					continue
+				}
+			}
+			slots = append(slots, sk)
+		}
+		sort.Slice(slots, func(i, j int) bool {
+			if c := slots[i].PointerHash.Compare(slots[j].PointerHash); c != 0 {
+				return c < 0
+			}
+			if slots[i].Lane != slots[j].Lane {
+				return slots[i].Lane < slots[j].Lane
+			}
+			if slots[i].AtMS != slots[j].AtMS {
+				return slots[i].AtMS < slots[j].AtMS
+			}
+			return slots[i].ItemIDHash.Less(slots[j].ItemIDHash)
+		})
+
+		hitBudget := false
+		for i, sk := range slots {
+			if err := ctx.Err(); err != nil {
+				return nextPhase, nextKey, err
+			}
+			byEp := m.shallow[sk]
+			epochs := make([]uint64, 0, len(byEp))
+			for ep := range byEp {
+				epochs = append(epochs, ep)
+			}
+			sort.Slice(epochs, func(a, b int) bool { return epochs[a] > epochs[b] })
+			var deleteAll bool
+			var maxDeletedMut uint64
+			sawLive := false
+			var maxSeenLiveMut uint64
+			for _, ep := range epochs {
+				stats.Scanned++
+				if ep > maxEpoch {
+					continue
+				}
+				if IsEpochAborted(ep, aborted) {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				ent := byEp[ep]
+				if ent.deleted {
+					if ent.delMaxMut == 0 {
+						deleteAll = true
+					} else if ent.delMaxMut > maxDeletedMut {
+						maxDeletedMut = ent.delMaxMut
+					}
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				effMut := effectiveColdItemMutLSN(ent.item.Item.EnqueueLSN, ent.item.Item.LastMutLSN)
+				masked := deleteAll || (maxDeletedMut > 0 && effMut <= maxDeletedMut)
+				shadowed := sawLive && effMut <= maxSeenLiveMut
+				if masked || shadowed {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				// Record highest seen live effectiveMutLSN unconditionally so older
+				// shadowed versions (effMut <= maxSeenLiveMut) are never resurrected
+				// if isDead kills this version, while strictly higher older effMut
+				// versions that a later finite fence could expose are preserved.
+				if !sawLive || effMut > maxSeenLiveMut {
+					maxSeenLiveMut = effMut
+				}
+				sawLive = true
+				if isDead != nil && isDead(ColdIndexEntry{
+					ItemIDHash:  ent.item.Item.ItemIDHash,
+					GroupID:     ent.item.Item.GroupID,
+					PointerHash: ent.item.Item.PointerHash,
+					AtMS:        ent.item.Item.AtMS,
+					EnqueueLSN:  ent.item.Item.EnqueueLSN,
+					MutLSN:      effMut,
+					SpillEpoch:  ep,
+					ItemID:      ent.item.Item.ItemID,
+				}) {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+			}
+			if len(byEp) == 0 {
+				delete(m.shallow, sk)
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(slots) {
+					nk := make([]byte, 42)
+					nk[0] = coldIdxPrefixQueue
+					copy(nk[1:17], slots[i+1].PointerHash[:])
+					nk[17] = byte(slots[i+1].Lane)
+					encodeOrderInt64(nk[18:26], slots[i+1].AtMS)
+					copy(nk[26:42], slots[i+1].ItemIDHash[:])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
+			nextPhase = coldIdxScrubPhaseDone
+			nextKey = nil
+			stats.Done = true
+		}
+	}
+
+	return nextPhase, nextKey, nil
+}
+
+func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte) []byte {
+	buf = binary.LittleEndian.AppendUint64(buf, m.scrubSealedEpoch)
+
+	// 1. 'h' records
+	type hashRec struct {
+		h     coldqueue.PointerHash
+		epoch uint64
+		ent   memPtrKeyEntry
+	}
+	var hRecs []hashRec
+	for h, byEp := range m.ptrKeys {
+		for ep, ent := range byEp {
+			hRecs = append(hRecs, hashRec{h: h, epoch: ep, ent: ent})
+		}
+	}
+	sort.Slice(hRecs, func(i, j int) bool {
+		if c := hRecs[i].h.Compare(hRecs[j].h); c != 0 {
+			return c < 0
+		}
+		return hRecs[i].epoch > hRecs[j].epoch
+	})
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(hRecs)))
+	var hVal [coldIdxHashLiveValLen]byte
+	for i := range hRecs {
+		r := &hRecs[i]
+		buf = append(buf, r.h[:]...)
+		buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
+		v := encodeColdIdxHashVal(&hVal, r.ent.ptr, r.ent.deleted)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
+		buf = append(buf, v...)
+	}
+
+	// 2. 'p' records
+	type ptrRec struct {
+		scopeL4 [16]byte
+		h       coldqueue.PointerHash
+		epoch   uint64
+		meta    ColdPointerMeta
+	}
+	var pRecs []ptrRec
+	for scopeL4, byPtr := range m.ptrMetas {
+		for h, byEp := range byPtr {
+			for ep, meta := range byEp {
+				pRecs = append(pRecs, ptrRec{scopeL4: scopeL4, h: h, epoch: ep, meta: meta})
+			}
+		}
+	}
+	sort.Slice(pRecs, func(i, j int) bool {
+		if c := bytes.Compare(pRecs[i].scopeL4[:], pRecs[j].scopeL4[:]); c != 0 {
+			return c < 0
+		}
+		if c := pRecs[i].h.Compare(pRecs[j].h); c != 0 {
+			return c < 0
+		}
+		return pRecs[i].epoch > pRecs[j].epoch
+	})
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(pRecs)))
+	var pVal [coldIdxPtrLiveValLen]byte
+	for i := range pRecs {
+		r := &pRecs[i]
+		buf = append(buf, r.scopeL4[:]...)
+		buf = append(buf, r.h[:]...)
+		buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
+		v := encodeColdIdxPtrVal(&pVal, &r.meta)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
+		buf = append(buf, v...)
+	}
+
+	// 3. 'q' records
+	type qRec struct {
+		sk    shallowSlotKey
+		epoch uint64
+		ent   memShallowEntry
+	}
+	var qRecs []qRec
+	for sk, byEp := range m.shallow {
+		for ep, ent := range byEp {
+			qRecs = append(qRecs, qRec{sk: sk, epoch: ep, ent: ent})
+		}
+	}
+	sort.Slice(qRecs, func(i, j int) bool {
+		if c := qRecs[i].sk.PointerHash.Compare(qRecs[j].sk.PointerHash); c != 0 {
+			return c < 0
+		}
+		if qRecs[i].sk.Lane != qRecs[j].sk.Lane {
+			return qRecs[i].sk.Lane < qRecs[j].sk.Lane
+		}
+		if qRecs[i].sk.AtMS != qRecs[j].sk.AtMS {
+			return qRecs[i].sk.AtMS < qRecs[j].sk.AtMS
+		}
+		if c := qRecs[i].sk.ItemIDHash.Compare(qRecs[j].sk.ItemIDHash); c != 0 {
+			return c < 0
+		}
+		return qRecs[i].epoch > qRecs[j].epoch
+	})
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(qRecs)))
+	var qDel [coldIdxQueueDelValLen]byte
+	var qLive []byte
+	for i := range qRecs {
+		r := &qRecs[i]
+		buf = append(buf, r.sk.PointerHash[:]...)
+		buf = append(buf, byte(r.sk.Lane))
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(r.sk.AtMS))
+		buf = append(buf, r.sk.ItemIDHash[:]...)
+		buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
+		var v []byte
+		if r.ent.deleted {
+			v = encodeColdIdxQueueDeleteVal(&qDel, r.ent.delMaxMut)
+		} else {
+			qLive = encodeColdIdxQueueLiveVal(qLive, &r.ent.item.Item)
+			v = qLive
+		}
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
+		buf = append(buf, v...)
+	}
+	return buf
+}
+
+func decodeMemSnapshotV2Sections(
+	payload []byte,
+	off int,
+	ptrKeys map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry,
+	ptrMetas map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta,
+	shallow map[shallowSlotKey]map[uint64]memShallowEntry,
+) (int, uint64, error) {
+	if len(payload)-off < 8 {
+		return 0, 0, fmt.Errorf("%w: truncated scrubSealedEpoch", ErrColdIndexCorrupt)
+	}
+	scrubSealed := binary.LittleEndian.Uint64(payload[off : off+8])
+	off += 8
+
+	// 1. 'h'
+	if len(payload)-off < 4 {
+		return 0, 0, fmt.Errorf("%w: truncated hash count", ErrColdIndexCorrupt)
+	}
+	hCount := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	for range hCount {
+		if len(payload)-off < 16+8+4 {
+			return 0, 0, fmt.Errorf("%w: truncated hash record header", ErrColdIndexCorrupt)
+		}
+		var h coldqueue.PointerHash
+		copy(h[:], payload[off:off+16])
+		off += 16
+		ep := binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return 0, 0, fmt.Errorf("%w: truncated hash record value", ErrColdIndexCorrupt)
+		}
+		vLen := int(vLenU)
+		ptr, isDel, err := decodeColdIdxHashVal(payload[off : off+vLen])
+		if err != nil {
+			return 0, 0, err
+		}
+		off += vLen
+		byEp := ptrKeys[h]
+		if byEp == nil {
+			byEp = make(map[uint64]memPtrKeyEntry)
+			ptrKeys[h] = byEp
+		}
+		byEp[ep] = memPtrKeyEntry{ptr: ptr, deleted: isDel}
+	}
+
+	// 2. 'p'
+	if len(payload)-off < 4 {
+		return 0, 0, fmt.Errorf("%w: truncated ptr meta count", ErrColdIndexCorrupt)
+	}
+	pCount := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	for range pCount {
+		if len(payload)-off < 16+16+8+4 {
+			return 0, 0, fmt.Errorf("%w: truncated ptr meta record header", ErrColdIndexCorrupt)
+		}
+		var scopeL4 [16]byte
+		copy(scopeL4[:], payload[off:off+16])
+		off += 16
+		var h coldqueue.PointerHash
+		copy(h[:], payload[off:off+16])
+		off += 16
+		ep := binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return 0, 0, fmt.Errorf("%w: truncated ptr meta record value", ErrColdIndexCorrupt)
+		}
+		vLen := int(vLenU)
+		meta, err := decodeColdIdxPtrVal(h, ep, payload[off:off+vLen])
+		if err != nil {
+			return 0, 0, err
+		}
+		off += vLen
+		byPtr := ptrMetas[scopeL4]
+		if byPtr == nil {
+			byPtr = make(map[coldqueue.PointerHash]map[uint64]ColdPointerMeta)
+			ptrMetas[scopeL4] = byPtr
+		}
+		byEp := byPtr[h]
+		if byEp == nil {
+			byEp = make(map[uint64]ColdPointerMeta)
+			byPtr[h] = byEp
+		}
+		byEp[ep] = meta
+	}
+
+	// 3. 'q'
+	if len(payload)-off < 4 {
+		return 0, 0, fmt.Errorf("%w: truncated shallow FIFO count", ErrColdIndexCorrupt)
+	}
+	qCount := binary.LittleEndian.Uint32(payload[off : off+4])
+	off += 4
+	for range qCount {
+		if len(payload)-off < 16+1+8+16+8+4 {
+			return 0, 0, fmt.Errorf("%w: truncated shallow FIFO record header", ErrColdIndexCorrupt)
+		}
+		var sk shallowSlotKey
+		copy(sk.PointerHash[:], payload[off:off+16])
+		off += 16
+		sk.Lane = coldqueue.LaneID(payload[off])
+		off++
+		if err := validateShallowLane(sk.Lane); err != nil {
+			return 0, 0, fmt.Errorf("%w: invalid lane in shallow FIFO snapshot", ErrColdIndexCorrupt)
+		}
+		sk.AtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
+		off += 8
+		copy(sk.ItemIDHash[:], payload[off:off+16])
+		off += 16
+		ep := binary.LittleEndian.Uint64(payload[off : off+8])
+		off += 8
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return 0, 0, fmt.Errorf("%w: truncated shallow FIFO record value", ErrColdIndexCorrupt)
+		}
+		vLen := int(vLenU)
+		qItem, delMaxMut, isDel, err := decodeColdIdxQueueVal(sk.PointerHash, sk.Lane, sk.AtMS, sk.ItemIDHash, ep, payload[off:off+vLen])
+		if err != nil {
+			return 0, 0, err
+		}
+		off += vLen
+		byEp := shallow[sk]
+		if byEp == nil {
+			byEp = make(map[uint64]memShallowEntry)
+			shallow[sk] = byEp
+		}
+		byEp[ep] = memShallowEntry{
+			item:      qItem,
+			delMaxMut: delMaxMut,
+			deleted:   isDel,
+		}
+	}
+	return off, scrubSealed, nil
+}

@@ -16,13 +16,26 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 )
 
 const (
-	memColdIndexSnapFilename = "coldidx.mem"
-	memColdIndexSnapMagic    = uint32(0x43494458) // "CIDX"
-	memColdIndexSnapVersion  = uint8(1)
+	memColdIndexSnapFilename  = "coldidx.mem"
+	memColdIndexSnapMagic     = uint32(0x43494458) // "CIDX"
+	memColdIndexSnapVersionV1 = uint8(1)
+	memColdIndexSnapVersionV2 = uint8(2)
 )
+
+type memPtrKeyEntry struct {
+	ptr     queue.PointerKey
+	deleted bool
+}
+
+type memShallowEntry struct {
+	item      ShallowFIFOItem
+	delMaxMut uint64
+	deleted   bool
+}
 
 var memColdIndexCRC32Table = crc32.MakeTable(crc32.Castagnoli)
 
@@ -33,14 +46,21 @@ var memColdIndexCRC32Table = crc32.MakeTable(crc32.Castagnoli)
 type MemColdIndex struct {
 	mu lockrank.Mutex[lockrank.QueueColdIndex]
 
-	closed          bool
-	maxWrittenEpoch uint64
-	committedEpoch  uint64
+	closed           bool
+	maxWrittenEpoch  uint64
+	committedEpoch   uint64
+	scrubSealedEpoch uint64
 
 	// items[itemKey][spillEpoch] -> full ColdIndexEntry (including ItemID)
 	items map[queue.ItemKey]map[uint64]ColdIndexEntry
 	// groups[groupID][itemKey][spillEpoch] -> compact ColdIndexEntry (ItemID == nil)
 	groups map[[16]byte]map[queue.ItemKey]map[uint64]ColdIndexEntry
+	// ptrKeys[ptrHash][spillEpoch] -> PointerKey or delete marker ('h')
+	ptrKeys map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry
+	// ptrMetas[scopeL4][ptrHash][spillEpoch] -> ColdPointerMeta or delete marker ('p')
+	ptrMetas map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta
+	// shallow[slot][spillEpoch] -> ShallowFIFOItem or delete marker ('q')
+	shallow map[shallowSlotKey]map[uint64]memShallowEntry
 
 	nextPinID  uint64
 	pinsByID   map[uint64][]byte
@@ -66,8 +86,12 @@ func (m *MemColdIndex) Quarantine(_ uint64, _ time.Time, _ slog.Level, _ ...any)
 	}
 	m.items = make(map[queue.ItemKey]map[uint64]ColdIndexEntry)
 	m.groups = make(map[[16]byte]map[queue.ItemKey]map[uint64]ColdIndexEntry)
+	m.ptrKeys = make(map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry)
+	m.ptrMetas = make(map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta)
+	m.shallow = make(map[shallowSlotKey]map[uint64]memShallowEntry)
 	m.maxWrittenEpoch = 0
 	m.committedEpoch = 0
+	m.scrubSealedEpoch = 0
 	m.maxWrittenEpochAtomic.Store(0)
 	m.installing = false
 	m.incoming = nil
@@ -80,8 +104,21 @@ func NewMemColdIndex() *MemColdIndex {
 	return &MemColdIndex{
 		items:    make(map[queue.ItemKey]map[uint64]ColdIndexEntry),
 		groups:   make(map[[16]byte]map[queue.ItemKey]map[uint64]ColdIndexEntry),
+		ptrKeys:  make(map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry),
+		ptrMetas: make(map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta),
+		shallow:  make(map[shallowSlotKey]map[uint64]memShallowEntry),
 		pinsByID: make(map[uint64][]byte),
 	}
+}
+
+func (m *MemColdIndex) checkWritableEpochLocked(epoch uint64) error {
+	if epoch == 0 {
+		return fmt.Errorf("statestore/queue: cold index epoch must be > 0: %w", ErrColdIndexInvalidArg)
+	}
+	if epoch <= m.scrubSealedEpoch {
+		return fmt.Errorf("statestore/queue: cold index epoch %d <= scrub-sealed epoch %d: %w", epoch, m.scrubSealedEpoch, ErrColdIndexInvalidArg)
+	}
+	return nil
 }
 
 func cloneColdIndexEntry(e ColdIndexEntry, includeItemID bool) ColdIndexEntry {
@@ -109,13 +146,34 @@ func (m *MemColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) err
 	if m.closed {
 		return ErrColdIndexClosed
 	}
+	if err := m.checkWritableEpochLocked(spillEpoch); err != nil {
+		return err
+	}
 	if len(entries) == 0 {
 		return nil
+	}
+
+	// Pre-validate same-epoch live-vs-delete collisions before mutating any map.
+	for i := range entries {
+		e := &entries[i]
+		if byEp := m.items[e.ItemIDHash]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite item delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		if gItems := m.groups[e.GroupID]; gItems != nil {
+			if byEp := gItems[e.ItemIDHash]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite group delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
 	}
 
 	for i := range entries {
 		e := cloneColdIndexEntry(entries[i], true)
 		e.SpillEpoch = spillEpoch
+		e.deleted = false
 
 		byEpoch := m.items[e.ItemIDHash]
 		if byEpoch == nil {
@@ -156,35 +214,51 @@ func (m *MemColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteKey
 	if m.closed {
 		return ErrColdIndexClosed
 	}
+	if err := m.checkWritableEpochLocked(retireEpoch); err != nil {
+		return err
+	}
 	if len(itemMarkers) == 0 && len(groupMarkers) == 0 {
 		return nil
 	}
 
+	// Pre-validate same-epoch live-vs-delete collisions before mutating any map.
 	for i := range itemMarkers {
-		im := &itemMarkers[i]
-		marker := ColdIndexEntry{
+		if byEp := m.items[itemMarkers[i].ItemIDHash]; byEp != nil {
+			if cur, exists := byEp[retireEpoch]; exists && !cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite live item record with delete marker at epoch %d: %w", retireEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+	}
+	for i := range groupMarkers {
+		if gItems := m.groups[groupMarkers[i].GroupID]; gItems != nil {
+			if byEp := gItems[groupMarkers[i].ItemIDHash]; byEp != nil {
+				if cur, exists := byEp[retireEpoch]; exists && !cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite live group record with delete marker at epoch %d: %w", retireEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+	}
+
+	for i := range itemMarkers {
+		im := itemMarkers[i]
+		byEpoch := m.items[im.ItemIDHash]
+		if byEpoch == nil {
+			byEpoch = make(map[uint64]ColdIndexEntry)
+			m.items[im.ItemIDHash] = byEpoch
+		}
+		if cur, exists := byEpoch[retireEpoch]; exists && cur.deleted {
+			im.MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(cur.MutLSN, im.MaxMutLSN)
+		}
+		byEpoch[retireEpoch] = ColdIndexEntry{
 			ItemIDHash: im.ItemIDHash,
 			GroupID:    im.GroupID,
 			MutLSN:     im.MaxMutLSN,
 			SpillEpoch: retireEpoch,
 			deleted:    true,
 		}
-		byEpoch := m.items[im.ItemIDHash]
-		if byEpoch == nil {
-			byEpoch = make(map[uint64]ColdIndexEntry)
-			m.items[im.ItemIDHash] = byEpoch
-		}
-		byEpoch[retireEpoch] = marker
 	}
 	for i := range groupMarkers {
-		gm := &groupMarkers[i]
-		marker := ColdIndexEntry{
-			ItemIDHash: gm.ItemIDHash,
-			GroupID:    gm.GroupID,
-			MutLSN:     gm.MaxMutLSN,
-			SpillEpoch: retireEpoch,
-			deleted:    true,
-		}
+		gm := groupMarkers[i]
 		gItems := m.groups[gm.GroupID]
 		if gItems == nil {
 			gItems = make(map[queue.ItemKey]map[uint64]ColdIndexEntry)
@@ -195,7 +269,16 @@ func (m *MemColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteKey
 			gByEpoch = make(map[uint64]ColdIndexEntry)
 			gItems[gm.ItemIDHash] = gByEpoch
 		}
-		gByEpoch[retireEpoch] = marker
+		if cur, exists := gByEpoch[retireEpoch]; exists && cur.deleted {
+			gm.MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(cur.MutLSN, gm.MaxMutLSN)
+		}
+		gByEpoch[retireEpoch] = ColdIndexEntry{
+			ItemIDHash: gm.ItemIDHash,
+			GroupID:    gm.GroupID,
+			MutLSN:     gm.MaxMutLSN,
+			SpillEpoch: retireEpoch,
+			deleted:    true,
+		}
 	}
 
 	if retireEpoch > m.maxWrittenEpoch {
@@ -221,9 +304,19 @@ func (m *MemColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKe
 		k := &keys[i]
 		if byEpoch := m.items[k.ItemIDHash]; byEpoch != nil {
 			for ep, ent := range byEpoch {
-				if ep <= maxSpillEpoch && (k.MaxMutLSN == 0 || ent.MutLSN <= k.MaxMutLSN) {
-					delete(byEpoch, ep)
+				if ep > maxSpillEpoch {
+					continue
 				}
+				if k.MaxMutLSN > 0 {
+					if ent.deleted {
+						if ent.MutLSN == 0 || ent.MutLSN > k.MaxMutLSN {
+							continue
+						}
+					} else if ent.MutLSN > k.MaxMutLSN {
+						continue
+					}
+				}
+				delete(byEpoch, ep)
 			}
 			if len(byEpoch) == 0 {
 				delete(m.items, k.ItemIDHash)
@@ -232,9 +325,19 @@ func (m *MemColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKe
 		if gItems := m.groups[k.GroupID]; gItems != nil {
 			if gByEpoch := gItems[k.ItemIDHash]; gByEpoch != nil {
 				for ep, ent := range gByEpoch {
-					if ep <= maxSpillEpoch && (k.MaxMutLSN == 0 || ent.MutLSN <= k.MaxMutLSN) {
-						delete(gByEpoch, ep)
+					if ep > maxSpillEpoch {
+						continue
 					}
+					if k.MaxMutLSN > 0 {
+						if ent.deleted {
+							if ent.MutLSN == 0 || ent.MutLSN > k.MaxMutLSN {
+								continue
+							}
+						} else if ent.MutLSN > k.MaxMutLSN {
+							continue
+						}
+					}
+					delete(gByEpoch, ep)
 				}
 				if len(gByEpoch) == 0 {
 					delete(gItems, k.ItemIDHash)
@@ -276,13 +379,16 @@ func (m *MemColdIndex) ScrubStep(
 	if m.closed {
 		return ColdIndexScrubStats{}, ErrColdIndexClosed
 	}
-	if cursor.Phase >= 2 {
+	if cursor.Phase >= coldIdxScrubPhaseDone {
 		return ColdIndexScrubStats{Done: true}, nil
 	}
 	if maxEpoch == 0 {
-		cursor.Phase = 2
+		cursor.Phase = coldIdxScrubPhaseDone
 		cursor.NextKey = nil
 		return ColdIndexScrubStats{Done: true}, nil
+	}
+	if maxEpoch > m.scrubSealedEpoch {
+		m.scrubSealedEpoch = maxEpoch
 	}
 
 	var stats ColdIndexScrubStats
@@ -425,9 +531,16 @@ func (m *MemColdIndex) ScrubStep(
 			}
 		}
 		if !hitBudget {
-			nextPhase = 2
+			nextPhase = coldIdxScrubPhaseHash
 			nextKey = nil
-			stats.Done = true
+		}
+	}
+
+	if nextPhase >= coldIdxScrubPhaseHash && nextPhase < coldIdxScrubPhaseDone && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var err error
+		nextPhase, nextKey, err = m.scrubV2PhasesLocked(ctx, nextPhase, nextKey, maxKeys, maxEpoch, aborted, isDead, &stats)
+		if err != nil {
+			return ColdIndexScrubStats{}, err
 		}
 	}
 
@@ -624,8 +737,12 @@ func (m *MemColdIndex) WipeForInstall() error {
 	}
 	m.items = make(map[queue.ItemKey]map[uint64]ColdIndexEntry)
 	m.groups = make(map[[16]byte]map[queue.ItemKey]map[uint64]ColdIndexEntry)
+	m.ptrKeys = make(map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry)
+	m.ptrMetas = make(map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta)
+	m.shallow = make(map[shallowSlotKey]map[uint64]memShallowEntry)
 	m.maxWrittenEpoch = 0
 	m.committedEpoch = 0
+	m.scrubSealedEpoch = 0
 	m.maxWrittenEpochAtomic.Store(0)
 	m.installing = true
 	m.incoming = make(map[string][]byte)
@@ -704,14 +821,18 @@ func (m *MemColdIndex) CommitSnapshotInstall() error {
 		return fmt.Errorf("statestore/queue: mem cold index snapshot missing finalized %q", memColdIndexSnapFilename)
 	}
 	blob := m.incoming[memColdIndexSnapFilename]
-	items, groups, maxEp, commEp, err := decodeMemColdIndexSnapshot(blob)
+	items, groups, ptrKeys, ptrMetas, shallow, maxEp, commEp, sealedEp, err := decodeMemColdIndexSnapshot(blob)
 	if err != nil {
 		return err
 	}
 	m.items = items
 	m.groups = groups
+	m.ptrKeys = ptrKeys
+	m.ptrMetas = ptrMetas
+	m.shallow = shallow
 	m.maxWrittenEpoch = maxEp
 	m.committedEpoch = commEp
+	m.scrubSealedEpoch = sealedEp
 	m.maxWrittenEpochAtomic.Store(maxEp)
 	m.installing = false
 	m.incoming = nil
@@ -735,7 +856,11 @@ func (m *MemColdIndex) Close() error {
 	m.closed = true
 	m.items = nil
 	m.groups = nil
+	m.ptrKeys = nil
+	m.ptrMetas = nil
+	m.shallow = nil
 	m.pinsByID = nil
+	m.scrubSealedEpoch = 0
 	m.installing = false
 	m.incoming = nil
 	m.finalized = nil
@@ -787,9 +912,15 @@ func (m *MemColdIndex) encodeSnapshotLocked() []byte {
 		return gRecs[i].epoch > gRecs[j].epoch
 	})
 
+	hasV2 := len(m.ptrKeys) > 0 || len(m.ptrMetas) > 0 || len(m.shallow) > 0 || m.scrubSealedEpoch > 0
+	snapVer := memColdIndexSnapVersionV1
+	if hasV2 {
+		snapVer = memColdIndexSnapVersionV2
+	}
+
 	buf := make([]byte, 0, 32+len(iRecs)*128+len(gRecs)*96)
 	buf = binary.LittleEndian.AppendUint32(buf, memColdIndexSnapMagic)
-	buf = append(buf, memColdIndexSnapVersion)
+	buf = append(buf, snapVer)
 	buf = binary.LittleEndian.AppendUint64(buf, m.maxWrittenEpoch)
 	buf = binary.LittleEndian.AppendUint64(buf, m.committedEpoch)
 
@@ -815,6 +946,10 @@ func (m *MemColdIndex) encodeSnapshotLocked() []byte {
 		buf = append(buf, gVal[:]...)
 	}
 
+	if hasV2 {
+		buf = m.appendSnapshotV2SectionsLocked(buf)
+	}
+
 	sum := crc32.Checksum(buf, memColdIndexCRC32Table)
 	buf = binary.LittleEndian.AppendUint32(buf, sum)
 	return buf
@@ -823,31 +958,35 @@ func (m *MemColdIndex) encodeSnapshotLocked() []byte {
 func decodeMemColdIndexSnapshot(blob []byte) (
 	items map[queue.ItemKey]map[uint64]ColdIndexEntry,
 	groups map[[16]byte]map[queue.ItemKey]map[uint64]ColdIndexEntry,
+	ptrKeys map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry,
+	ptrMetas map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta,
+	shallow map[shallowSlotKey]map[uint64]memShallowEntry,
 	maxWritten uint64,
 	committed uint64,
+	scrubSealed uint64,
 	err error,
 ) {
 	// Header: magic(4)+ver(1)+maxWritten(8)+committed(8)+itemCount(4)+groupCount(4)+crc(4) = 33 min
 	if len(blob) < 33 {
-		return nil, nil, 0, 0, fmt.Errorf("%w: mem cold index snapshot too short (%d bytes)", ErrColdIndexCorrupt, len(blob))
+		return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: mem cold index snapshot too short (%d bytes)", ErrColdIndexCorrupt, len(blob))
 	}
 	payload := blob[:len(blob)-4]
 	wantCRC := binary.LittleEndian.Uint32(blob[len(blob)-4:])
 	gotCRC := crc32.Checksum(payload, memColdIndexCRC32Table)
 	if gotCRC != wantCRC {
-		return nil, nil, 0, 0, fmt.Errorf("%w: mem cold index snapshot crc mismatch", ErrColdIndexCorrupt)
+		return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: mem cold index snapshot crc mismatch", ErrColdIndexCorrupt)
 	}
 
 	off := 0
 	magic := binary.LittleEndian.Uint32(payload[off : off+4])
 	off += 4
 	if magic != memColdIndexSnapMagic {
-		return nil, nil, 0, 0, fmt.Errorf("%w: mem cold index snapshot bad magic %#x", ErrColdIndexCorrupt, magic)
+		return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: mem cold index snapshot bad magic %#x", ErrColdIndexCorrupt, magic)
 	}
 	ver := payload[off]
 	off++
-	if ver != memColdIndexSnapVersion {
-		return nil, nil, 0, 0, fmt.Errorf("%w: mem cold index snapshot unsupported version %d", ErrColdIndexCorrupt, ver)
+	if ver != memColdIndexSnapVersionV1 && ver != memColdIndexSnapVersionV2 {
+		return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: mem cold index snapshot unsupported version %d", ErrColdIndexCorrupt, ver)
 	}
 	maxWritten = binary.LittleEndian.Uint64(payload[off : off+8])
 	off += 8
@@ -856,29 +995,33 @@ func decodeMemColdIndexSnapshot(blob []byte) (
 
 	items = make(map[queue.ItemKey]map[uint64]ColdIndexEntry)
 	groups = make(map[[16]byte]map[queue.ItemKey]map[uint64]ColdIndexEntry)
+	ptrKeys = make(map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry)
+	ptrMetas = make(map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta)
+	shallow = make(map[shallowSlotKey]map[uint64]memShallowEntry)
 
-	if off+4 > len(payload) {
-		return nil, nil, 0, 0, fmt.Errorf("%w: truncated item count", ErrColdIndexCorrupt)
+	if len(payload)-off < 4 {
+		return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: truncated item count", ErrColdIndexCorrupt)
 	}
-	itemCount := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+	itemCount := binary.LittleEndian.Uint32(payload[off : off+4])
 	off += 4
 	for range itemCount {
-		if off+16+8+4 > len(payload) {
-			return nil, nil, 0, 0, fmt.Errorf("%w: truncated item record header", ErrColdIndexCorrupt)
+		if len(payload)-off < 16+8+4 {
+			return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: truncated item record header", ErrColdIndexCorrupt)
 		}
 		var itemKey queue.ItemKey
 		copy(itemKey[:], payload[off:off+16])
 		off += 16
 		ep := binary.LittleEndian.Uint64(payload[off : off+8])
 		off += 8
-		vLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+		vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
-		if vLen < 0 || off+vLen > len(payload) {
-			return nil, nil, 0, 0, fmt.Errorf("%w: truncated item record value", ErrColdIndexCorrupt)
+		if uint64(vLenU) > uint64(len(payload)-off) {
+			return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: truncated item record value", ErrColdIndexCorrupt)
 		}
+		vLen := int(vLenU)
 		entry, err := decodeColdIdxItemVal(itemKey, ep, payload[off:off+vLen])
 		if err != nil {
-			return nil, nil, 0, 0, err
+			return nil, nil, nil, nil, nil, 0, 0, 0, err
 		}
 		off += vLen
 
@@ -890,14 +1033,14 @@ func decodeMemColdIndexSnapshot(blob []byte) (
 		byEp[ep] = entry
 	}
 
-	if off+4 > len(payload) {
-		return nil, nil, 0, 0, fmt.Errorf("%w: truncated group count", ErrColdIndexCorrupt)
+	if len(payload)-off < 4 {
+		return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: truncated group count", ErrColdIndexCorrupt)
 	}
-	groupCount := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+	groupCount := binary.LittleEndian.Uint32(payload[off : off+4])
 	off += 4
 	for range groupCount {
-		if off+16+16+8+coldIdxGroupValLen > len(payload) {
-			return nil, nil, 0, 0, fmt.Errorf("%w: truncated group record", ErrColdIndexCorrupt)
+		if len(payload)-off < 16+16+8+coldIdxGroupValLen {
+			return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: truncated group record", ErrColdIndexCorrupt)
 		}
 		var gid [16]byte
 		copy(gid[:], payload[off:off+16])
@@ -909,7 +1052,7 @@ func decodeMemColdIndexSnapshot(blob []byte) (
 		off += 8
 		entry, err := decodeColdIdxGroupVal(gid, itemKey, ep, payload[off:off+coldIdxGroupValLen])
 		if err != nil {
-			return nil, nil, 0, 0, err
+			return nil, nil, nil, nil, nil, 0, 0, 0, err
 		}
 		off += coldIdxGroupValLen
 
@@ -926,8 +1069,15 @@ func decodeMemColdIndexSnapshot(blob []byte) (
 		byEp[ep] = entry
 	}
 
-	if off != len(payload) {
-		return nil, nil, 0, 0, fmt.Errorf("%w: trailing bytes in mem cold index snapshot (%d)", ErrColdIndexCorrupt, len(payload)-off)
+	if ver == memColdIndexSnapVersionV2 {
+		off, scrubSealed, err = decodeMemSnapshotV2Sections(payload, off, ptrKeys, ptrMetas, shallow)
+		if err != nil {
+			return nil, nil, nil, nil, nil, 0, 0, 0, err
+		}
 	}
-	return items, groups, maxWritten, committed, nil
+
+	if off != len(payload) {
+		return nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: trailing bytes in mem cold index snapshot (%d)", ErrColdIndexCorrupt, len(payload)-off)
+	}
+	return items, groups, ptrKeys, ptrMetas, shallow, maxWritten, committed, scrubSealed, nil
 }

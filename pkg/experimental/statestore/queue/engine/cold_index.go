@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -12,6 +14,7 @@ import (
 // Common sentinel errors returned by ColdIndex implementations.
 var (
 	ErrColdIndexClosed           = errors.New("statestore/queue: cold index closed")
+	ErrColdIndexDraining         = errors.New("statestore/queue: cold index draining for lifecycle transition")
 	ErrColdIndexCorrupt          = errors.New("statestore/queue: corrupt cold index record")
 	ErrColdIndexInvalidArg       = errors.New("statestore/queue: invalid cold index argument")
 	ErrColdIndexInstallNotActive = errors.New("statestore/queue: cold index snapshot install is not active")
@@ -82,10 +85,123 @@ type ColdIndexSnapshotFile struct {
 }
 
 // ColdIndexScrubCursor tracks resumable scan progress across bounded ScrubStep
-// calls over the item ('i') and group ('g') index prefixes.
+// calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q').
 type ColdIndexScrubCursor struct {
-	Phase   uint8  // 0 = 'i' prefix, 1 = 'g' prefix, 2 = done
+	Phase   uint8  // coldIdxScrubPhaseItem..coldIdxScrubPhaseDone
 	NextKey []byte // inclusive seek key for next logical key group
+}
+
+const (
+	coldIdxScrubPhaseItem  uint8 = 0
+	coldIdxScrubPhaseGroup uint8 = 1
+	coldIdxScrubPhaseHash  uint8 = 2
+	coldIdxScrubPhasePtr   uint8 = 3
+	coldIdxScrubPhaseQueue uint8 = 4
+	coldIdxScrubPhaseDone  uint8 = 5
+)
+
+// ColdStorageTier identifies where a cold pointer's FIFO backlog resides.
+type ColdStorageTier uint8
+
+const (
+	// ColdStorageTierNone indicates the pointer has no cold FIFO items (e.g. cold timing wheel only).
+	ColdStorageTierNone ColdStorageTier = 0
+	// ColdStorageTierPebble indicates shallow cold FIFO items live in ColdIndex ('q').
+	ColdStorageTierPebble ColdStorageTier = 1
+	// ColdStorageTierODirect indicates deep cold FIFO items live in ODirectFIFOWheelStore.
+	ColdStorageTierODirect ColdStorageTier = 2
+)
+
+// ColdPointerKeyRef uniquely identifies one cold pointer metadata record ('p').
+type ColdPointerKeyRef struct {
+	ScopeL4     [16]byte
+	PointerHash coldqueue.PointerHash
+}
+
+// ColdPointerKeyRefOf derives a canonical ColdPointerKeyRef from ptr.
+func ColdPointerKeyRefOf(ptr queue.PointerKey) ColdPointerKeyRef {
+	return ColdPointerKeyRef{
+		ScopeL4:     ptr.Scope.L4,
+		PointerHash: ptr.PointerHash(),
+	}
+}
+
+// ColdPointerMeta stores MVCC-versioned cold metadata for one evicted or
+// cold-backed pointer ('p' + 'h').
+type ColdPointerMeta struct {
+	Pointer           queue.PointerKey
+	PointerHash       coldqueue.PointerHash // optional on write (derived from Pointer if zero; validated if non-zero)
+	ColdCount         int64
+	ColdWheelCount    int64
+	ColdFloorMS       int64
+	ColdTailMaxAtMS   int64
+	ColdWheelMinAtMS  int64
+	Parked            bool
+	WakeAtMS          int64
+	LastUnparkedAtMS  int64
+	Sequential        bool
+	StorageTier       ColdStorageTier
+	ShallowFIFOBytes  int64 // logically live item bytes stored in 'q'
+	NormPoppedMaxAtMS int64
+	SpillEpoch        uint64
+	deleted           bool
+}
+
+// ShallowFIFOKey identifies one MVCC shallow cold FIFO slot ('q').
+// When used in retirement markers or physical deletes, MaxMutLSN == 0 means
+// delete-all; MaxMutLSN > 0 masks/deletes copies with effectiveMutLSN <= MaxMutLSN.
+type ShallowFIFOKey struct {
+	PointerHash coldqueue.PointerHash
+	Lane        coldqueue.LaneID
+	AtMS        int64
+	ItemIDHash  queue.ItemKey
+	MaxMutLSN   uint64
+}
+
+// ShallowFIFOItem stores one shallow cold FIFO ColdItem in 'q'.
+type ShallowFIFOItem struct {
+	Lane       coldqueue.LaneID
+	Item       coldqueue.ColdItem
+	SpillEpoch uint64
+	deleted    bool
+}
+
+// ColdPointerListOptions configures paginated ListPointerMetaByScope scans.
+type ColdPointerListOptions struct {
+	ScopeL4     [16]byte
+	HasCursor   bool
+	CursorAfter coldqueue.PointerHash
+	Limit       int
+	// Optional ancestor filter (L1..L3) applied against resolved PointerKey.
+	// When ScopeLevel is 0, only ScopeL4 is matched.
+	ScopeFilter queue.ScopePath
+	ScopeLevel  uint8
+}
+
+// ShallowFIFOScanOptions configures ordered ScanShallowFIFO reads over 'q'.
+// Items are returned in strict (AtMS ASC, ItemIDHash ASC) order for one
+// (PointerHash, Lane). Time bounds are inclusive [FromMS, UntilMS].
+type ShallowFIFOScanOptions struct {
+	PointerHash coldqueue.PointerHash
+	Lane        coldqueue.LaneID
+	HasFromMS   bool
+	FromMS      int64
+	HasUntilMS  bool
+	UntilMS     int64
+	Limit       int
+}
+
+// ColdSpillBatch groups live writes and retirement markers across all ColdIndex
+// key families ('i', 'g', 'h', 'p', 'q') so spills, evictions, and shallow-FIFO
+// moves commit in a single atomic batch at spillEpoch.
+type ColdSpillBatch struct {
+	Items             []ColdIndexEntry
+	PtrMetas          []ColdPointerMeta
+	ShallowItems      []ShallowFIFOItem
+	RetireItemKeys    []ColdIndexDeleteKey
+	RetirePtrRefs     []ColdPointerKeyRef
+	RetirePtrHash     bool // when true, RetirePtrRefs also writes 'h' delete markers
+	RetireShallowKeys []ShallowFIFOKey
 }
 
 // ColdIndexScrubStats reports work performed by one bounded ScrubStep call.
@@ -157,6 +273,62 @@ type ColdIndex interface {
 	// BackgroundError returns the most recent asynchronous storage error (e.g.
 	// Pebble flush/compaction error), or nil if none is active.
 	BackgroundError() error
+
+	// PutPointerMeta writes 'h' (PointerHash -> PointerKey) and 'p'
+	// ((ScopeL4, PointerHash) -> ColdPointerMeta) records under spillEpoch in
+	// one atomic un-synced batch and updates MaxWrittenEpoch.
+	PutPointerMeta(spillEpoch uint64, metas []ColdPointerMeta) error
+
+	// MarkPointerMetaDeleted writes MVCC delete markers at retireEpoch for 'p'
+	// (and 'h' when includeHash is true) and advances MaxWrittenEpoch.
+	// Rejects colliding with an existing live record at the same epoch.
+	MarkPointerMetaDeleted(retireEpoch uint64, refs []ColdPointerKeyRef, includeHash bool) error
+
+	// DeletePointerMetaKeys physically removes 'p' (and 'h' when includeHash is
+	// true) records with spillEpoch <= maxSpillEpoch without modifying
+	// MaxWrittenEpoch.
+	DeletePointerMetaKeys(maxSpillEpoch uint64, refs []ColdPointerKeyRef, includeHash bool) error
+
+	// GetPointerKey resolves ptrHash -> PointerKey under (maxValidEpoch, aborted).
+	GetPointerKey(ptrHash coldqueue.PointerHash, maxValidEpoch uint64, aborted []EpochRange) (queue.PointerKey, bool, error)
+
+	// GetPointerMeta resolves 'p' and 'h' from a single consistent read view
+	// under (maxValidEpoch, aborted). Returns ErrColdIndexCorrupt if a live 'p'
+	// record has a missing or mismatched 'h' record.
+	GetPointerMeta(scopeL4 [16]byte, ptrHash coldqueue.PointerHash, maxValidEpoch uint64, aborted []EpochRange) (ColdPointerMeta, bool, error)
+
+	// ListPointerMetaByScope returns up to opts.Limit live ColdPointerMeta
+	// records under opts.ScopeL4 ordered by PointerHash ascending, resolving
+	// each record's canonical PointerKey from 'h' in the same read view.
+	// Returns (metas, hasMore, err). opts.Limit <= 0 returns ErrColdIndexInvalidArg.
+	ListPointerMetaByScope(opts ColdPointerListOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ColdPointerMeta, bool, error)
+
+	// PutShallowFIFO writes shallow cold FIFO items into 'q' under spillEpoch
+	// and updates MaxWrittenEpoch.
+	PutShallowFIFO(spillEpoch uint64, items []ShallowFIFOItem) error
+
+	// MarkShallowFIFODeleted writes MVCC delete markers at retireEpoch for 'q'
+	// slots and updates MaxWrittenEpoch. Rejects colliding with an existing
+	// live record at the same epoch and merges retries at the same retireEpoch
+	// using the broadest MaxMutLSN bound (0 absorbs any finite bound).
+	MarkShallowFIFODeleted(retireEpoch uint64, keys []ShallowFIFOKey) error
+
+	// DeleteShallowFIFOKeys physically removes 'q' records with
+	// spillEpoch <= maxSpillEpoch (respecting MaxMutLSN against effectiveMutLSN)
+	// without modifying MaxWrittenEpoch.
+	DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []ShallowFIFOKey) error
+
+	// ScanShallowFIFO returns up to opts.Limit live shallow cold FIFO items for
+	// (opts.PointerHash, opts.Lane) in strict (AtMS ASC, ItemIDHash ASC) order,
+	// honoring inclusive [FromMS, UntilMS] bounds and MVCC visibility.
+	// opts.Limit <= 0 returns ErrColdIndexInvalidArg.
+	ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ShallowFIFOItem, error)
+
+	// WriteSpillBatch atomically applies mixed live writes and retirement
+	// markers across 'i', 'g', 'h', 'p', and 'q' at spillEpoch. Validates every
+	// entry and checks intra-batch and same-epoch collisions before mutating
+	// any key family or MaxWrittenEpoch.
+	WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) error
 
 	// PinSnapshotWithHandle flushes and pins an immutable point-in-time snapshot
 	// of the index for catchup transfer (SnapshotFamilyAux). Multiple pins may
@@ -283,4 +455,270 @@ func mergeDeleteKeysForMark(keys []ColdIndexDeleteKey) ([]coldIdxItemDeleteMarke
 		}
 	}
 	return itemMarkers, groupMarkers
+}
+
+type shallowSlotKey struct {
+	PointerHash coldqueue.PointerHash
+	Lane        coldqueue.LaneID
+	AtMS        int64
+	ItemIDHash  queue.ItemKey
+}
+
+func shallowSlotKeyOfItem(it *ShallowFIFOItem) shallowSlotKey {
+	return shallowSlotKey{
+		PointerHash: it.Item.PointerHash,
+		Lane:        it.Lane,
+		AtMS:        it.Item.AtMS,
+		ItemIDHash:  it.Item.ItemIDHash,
+	}
+}
+
+func shallowSlotKeyOfDelete(k *ShallowFIFOKey) shallowSlotKey {
+	return shallowSlotKey{
+		PointerHash: k.PointerHash,
+		Lane:        k.Lane,
+		AtMS:        k.AtMS,
+		ItemIDHash:  k.ItemIDHash,
+	}
+}
+
+func effectiveColdItemMutLSN(enqueueLSN, lastMutLSN uint64) uint64 {
+	if lastMutLSN > enqueueLSN {
+		return lastMutLSN
+	}
+	return enqueueLSN
+}
+
+func cloneColdQueueItem(ci coldqueue.ColdItem) coldqueue.ColdItem {
+	if len(ci.ItemID) > 0 {
+		ci.ItemID = bytes.Clone(ci.ItemID)
+	} else {
+		ci.ItemID = nil
+	}
+	if len(ci.ConstraintKeys) > 0 {
+		ci.ConstraintKeys = bytes.Clone(ci.ConstraintKeys)
+	} else {
+		ci.ConstraintKeys = nil
+	}
+	if len(ci.Payload) > 0 {
+		ci.Payload = bytes.Clone(ci.Payload)
+	} else {
+		ci.Payload = nil
+	}
+	return ci
+}
+
+func validateColdIndexEntryForBatch(e *ColdIndexEntry) error {
+	if len(e.ItemID) > queue.MaxItemIDBytes {
+		return fmt.Errorf("statestore/queue: cold index ItemID length %d exceeds max %d: %w", len(e.ItemID), queue.MaxItemIDBytes, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdPointerMeta(m *ColdPointerMeta) (coldqueue.PointerHash, error) {
+	if m.StorageTier > ColdStorageTierODirect {
+		return coldqueue.PointerHash{}, fmt.Errorf("statestore/queue: invalid cold storage tier %d: %w", m.StorageTier, ErrColdIndexInvalidArg)
+	}
+	if m.ColdCount < 0 || m.ColdWheelCount < 0 || m.ShallowFIFOBytes < 0 {
+		return coldqueue.PointerHash{}, fmt.Errorf("statestore/queue: negative cold pointer count/bytes: %w", ErrColdIndexInvalidArg)
+	}
+	if m.ColdWheelCount > m.ColdCount {
+		return coldqueue.PointerHash{}, fmt.Errorf("statestore/queue: coldWheelCount %d exceeds coldCount %d: %w", m.ColdWheelCount, m.ColdCount, ErrColdIndexInvalidArg)
+	}
+	derived := m.Pointer.PointerHash()
+	var zeroHash coldqueue.PointerHash
+	if m.PointerHash != zeroHash && m.PointerHash != derived {
+		return coldqueue.PointerHash{}, fmt.Errorf("statestore/queue: pointerHash mismatch for pointer: %w", ErrColdIndexInvalidArg)
+	}
+	return derived, nil
+}
+
+func validateShallowLane(lane coldqueue.LaneID) error {
+	if lane != coldqueue.LanePriority && lane != coldqueue.LaneNormal {
+		return fmt.Errorf("statestore/queue: invalid shallow FIFO lane %d: %w", lane, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateShallowFIFOItem(it *ShallowFIFOItem) error {
+	if err := validateShallowLane(it.Lane); err != nil {
+		return err
+	}
+	if len(it.Item.ItemID) > queue.MaxItemIDBytes {
+		return fmt.Errorf("statestore/queue: shallow FIFO ItemID length %d exceeds max %d: %w", len(it.Item.ItemID), queue.MaxItemIDBytes, ErrColdIndexInvalidArg)
+	}
+	if len(it.Item.ConstraintKeys) > queue.MaxConstraintKeysBytes {
+		return fmt.Errorf("statestore/queue: shallow FIFO ConstraintKeys length %d exceeds max %d: %w", len(it.Item.ConstraintKeys), queue.MaxConstraintKeysBytes, ErrColdIndexInvalidArg)
+	}
+	if len(it.Item.Payload) > queue.MaxItemPayloadBytes {
+		return fmt.Errorf("statestore/queue: shallow FIFO Payload length %d exceeds max %d: %w", len(it.Item.Payload), queue.MaxItemPayloadBytes, ErrColdIndexInvalidArg)
+	}
+	totalRec := coldqueue.ItemRecordOverhead + len(it.Item.ItemID) + len(it.Item.ConstraintKeys) + len(it.Item.Payload)
+	if totalRec > coldqueue.MaxColdItemRecordBytes {
+		return fmt.Errorf("statestore/queue: shallow FIFO record size %d exceeds max %d: %w", totalRec, coldqueue.MaxColdItemRecordBytes, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateShallowFIFOKey(k *ShallowFIFOKey) error {
+	return validateShallowLane(k.Lane)
+}
+
+func validateColdPointerListOptions(opts *ColdPointerListOptions) error {
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ListPointerMetaByScope limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	if opts.ScopeLevel != 0 && !isValidScopeLevel(opts.ScopeLevel) {
+		return fmt.Errorf("statestore/queue: invalid scope filter level %d: %w", opts.ScopeLevel, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateShallowFIFOScanOptions(opts *ShallowFIFOScanOptions) error {
+	if err := validateShallowLane(opts.Lane); err != nil {
+		return err
+	}
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ScanShallowFIFO limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func mergeShallowDeleteKeysForMark(keys []ShallowFIFOKey) ([]ShallowFIFOKey, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	out := make([]ShallowFIFOKey, 0, len(keys))
+	bySlot := make(map[shallowSlotKey]int, len(keys))
+	for i := range keys {
+		k := &keys[i]
+		if err := validateShallowFIFOKey(k); err != nil {
+			return nil, err
+		}
+		sk := shallowSlotKeyOfDelete(k)
+		if idx, dup := bySlot[sk]; dup {
+			out[idx].MaxMutLSN = mergeColdIdxDeleteMaxMutLSN(out[idx].MaxMutLSN, k.MaxMutLSN)
+		} else {
+			bySlot[sk] = len(out)
+			out = append(out, *k)
+		}
+	}
+	return out, nil
+}
+
+func validateColdSpillBatch(batch *ColdSpillBatch) (
+	derivedPtrHashes []coldqueue.PointerHash,
+	itemMarkers []coldIdxItemDeleteMarker,
+	groupMarkers []coldIdxGroupDeleteMarker,
+	shallowMarkers []ShallowFIFOKey,
+	err error,
+) {
+	hasRetireItems := len(batch.RetireItemKeys) > 0
+	var liveItems map[queue.ItemKey][16]byte
+	var liveGroups map[coldIdxGroupItemKey]struct{}
+	if len(batch.Items) > 1 || hasRetireItems {
+		liveItems = make(map[queue.ItemKey][16]byte, len(batch.Items))
+	}
+	if hasRetireItems && len(batch.Items) > 0 {
+		liveGroups = make(map[coldIdxGroupItemKey]struct{}, len(batch.Items))
+	}
+	for i := range batch.Items {
+		e := &batch.Items[i]
+		if err := validateColdIndexEntryForBatch(e); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if liveItems != nil {
+			if prevGID, dup := liveItems[e.ItemIDHash]; dup && prevGID != e.GroupID {
+				return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate item with conflicting GroupIDs: %w", ErrColdIndexInvalidArg)
+			}
+			liveItems[e.ItemIDHash] = e.GroupID
+		}
+		if liveGroups != nil {
+			liveGroups[coldIdxGroupItemKey{GroupID: e.GroupID, ItemIDHash: e.ItemIDHash}] = struct{}{}
+		}
+	}
+
+	if len(batch.PtrMetas) > 0 {
+		derivedPtrHashes = make([]coldqueue.PointerHash, len(batch.PtrMetas))
+	}
+	hasRetirePtrs := len(batch.RetirePtrRefs) > 0
+	var livePtrs map[ColdPointerKeyRef]struct{}
+	var liveHashes map[coldqueue.PointerHash]struct{}
+	if hasRetirePtrs && len(batch.PtrMetas) > 0 {
+		livePtrs = make(map[ColdPointerKeyRef]struct{}, len(batch.PtrMetas))
+		if batch.RetirePtrHash {
+			liveHashes = make(map[coldqueue.PointerHash]struct{}, len(batch.PtrMetas))
+		}
+	}
+	for i := range batch.PtrMetas {
+		h, vErr := validateColdPointerMeta(&batch.PtrMetas[i])
+		if vErr != nil {
+			return nil, nil, nil, nil, vErr
+		}
+		derivedPtrHashes[i] = h
+		if livePtrs != nil {
+			livePtrs[ColdPointerKeyRef{ScopeL4: batch.PtrMetas[i].Pointer.Scope.L4, PointerHash: h}] = struct{}{}
+		}
+		if liveHashes != nil {
+			liveHashes[h] = struct{}{}
+		}
+	}
+
+	hasRetireShallow := len(batch.RetireShallowKeys) > 0
+	var liveShallow map[shallowSlotKey]struct{}
+	if hasRetireShallow && len(batch.ShallowItems) > 0 {
+		liveShallow = make(map[shallowSlotKey]struct{}, len(batch.ShallowItems))
+	}
+	for i := range batch.ShallowItems {
+		if err := validateShallowFIFOItem(&batch.ShallowItems[i]); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if liveShallow != nil {
+			liveShallow[shallowSlotKeyOfItem(&batch.ShallowItems[i])] = struct{}{}
+		}
+	}
+
+	itemMarkers, groupMarkers = mergeDeleteKeysForMark(batch.RetireItemKeys)
+	for i := range itemMarkers {
+		if _, dup := liveItems[itemMarkers[i].ItemIDHash]; dup {
+			return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch item live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	for i := range groupMarkers {
+		gk := coldIdxGroupItemKey{GroupID: groupMarkers[i].GroupID, ItemIDHash: groupMarkers[i].ItemIDHash}
+		if _, dup := liveGroups[gk]; dup {
+			return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch group live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	for i := range batch.RetirePtrRefs {
+		ref := batch.RetirePtrRefs[i]
+		if _, dup := livePtrs[ref]; dup {
+			return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch pointer meta live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
+		}
+		if batch.RetirePtrHash {
+			if _, dup := liveHashes[ref.PointerHash]; dup {
+				return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch pointer hash live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
+			}
+		}
+	}
+
+	shallowMarkers, err = mergeShallowDeleteKeysForMark(batch.RetireShallowKeys)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	for i := range shallowMarkers {
+		if _, dup := liveShallow[shallowSlotKeyOfDelete(&shallowMarkers[i])]; dup {
+			return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch shallow FIFO live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
+		}
+	}
+	return derivedPtrHashes, itemMarkers, groupMarkers, shallowMarkers, nil
+}
+
+func (b *ColdSpillBatch) isEmpty() bool {
+	return len(b.Items) == 0 &&
+		len(b.PtrMetas) == 0 &&
+		len(b.ShallowItems) == 0 &&
+		len(b.RetireItemKeys) == 0 &&
+		len(b.RetirePtrRefs) == 0 &&
+		len(b.RetireShallowKeys) == 0
 }
