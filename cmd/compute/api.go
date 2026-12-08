@@ -133,14 +133,19 @@ func (c *client) do(ctx context.Context, method, path string, in, out proto.Mess
 		return err
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		return newAPIError(method, path, resp.Status, respBody)
+		e := newAPIError(method, path, resp.Status, respBody)
+		e.statusCode = resp.StatusCode
+		return e
 	}
 	return protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(respBody, out)
 }
 
 // apiError is an error response from the API.
 type apiError struct {
-	msg string
+	statusCode int
+	// code is the first error code of a v2 error response.
+	code string
+	msg  string
 }
 
 func (e *apiError) Error() string { return e.msg }
@@ -157,6 +162,7 @@ func newAPIError(method, path, status string, body []byte) *apiError {
 		e.msg = fmt.Sprintf("%s %s: %s: %s", method, path, status, strings.TrimSpace(string(body)))
 		return e
 	}
+	e.code = resp.GetErrors()[0].GetCode()
 	messages := make([]string, 0, len(resp.GetErrors()))
 	for _, item := range resp.GetErrors() {
 		msg := item.GetMessage()
