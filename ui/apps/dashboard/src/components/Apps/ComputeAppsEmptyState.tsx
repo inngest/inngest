@@ -85,7 +85,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
     <section
       ref={section}
       aria-labelledby="first-app-heading"
-      className="text-basis mx-auto w-full max-w-[836px] space-y-8"
+      className="text-basis mx-auto w-full max-w-[836px] space-y-8 font-medium"
     >
       <div>
         <h1 id="first-app-heading" className="text-2xl font-medium">
@@ -95,30 +95,33 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
           Sync an app you host elsewhere or deploy on Inngest Compute.
         </p>
       </div>
-      <Card>
-        <Card.Header className="bg-canvasSubtle min-h-[50px] justify-center pl-4">
-          <h2 className="text-subtle flex items-center gap-2 text-sm font-normal">
+      <Card
+        className="bg-canvasSubtle rounded-lg"
+        contentClassName="border-0 p-0.5"
+      >
+        <Card.Header className="bg-canvasSubtle min-h-12 justify-center border-b-0 pl-4">
+          <h2 className="text-subtle flex items-center gap-3 text-sm">
             <span aria-hidden="true">
               <AppsIcon className="text-muted h-4 w-4" />
             </span>
             Deploy on Inngest Compute
           </h2>
         </Card.Header>
-        <Card.Content className="space-y-5 pb-5 pt-6">
+        <Card.Content className="border-subtle space-y-5 rounded-md border pb-5 pt-6">
           <div>
-            <h3 className="font-medium">1. Log in</h3>
-            <p className="text-subtle mb-3 mt-1 text-sm">
+            <h3 className="text-base leading-6">1. Log in</h3>
+            <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
               Choose Production in the browser.
             </p>
             <CodeLine
-              className="min-h-14"
+              variant="outlined"
               code="npx inngest-cli@latest login"
               onCopyClick={() => track('login_copy_clicked')}
             />
           </div>
           <div>
-            <h3 className="font-medium">2. Deploy your app</h3>
-            <p className="text-subtle mb-3 mt-1 text-sm">
+            <h3 className="text-base leading-6">2. Deploy your app</h3>
+            <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
               Start Docker and open your app folder.{' '}
               <Link
                 className="inline-block"
@@ -129,7 +132,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
               </Link>
             </p>
             <CodeLine
-              className="min-h-14"
+              variant="outlined"
               code="npx inngest-cli@latest deploy"
               onCopyClick={() => track('deploy_copy_clicked')}
             />
@@ -153,7 +156,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
               Learn more
             </Link>
             <Button
-              kind="secondary"
+              kind="primary"
               appearance="outlined"
               label="Sync app"
               onClick={() => {
