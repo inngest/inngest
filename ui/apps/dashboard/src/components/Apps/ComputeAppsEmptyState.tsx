@@ -37,6 +37,7 @@ export function ComputeAppsEmptyState({ accountID, envSlug, status }: Props) {
         name: 'app/compute.discovery.viewed',
         user,
         data: {
+          account_id: accountID,
           surface: 'apps_empty',
           environment: envSlug,
           verification_status: status,
@@ -63,6 +64,7 @@ export function ComputeAppsEmptyState({ accountID, envSlug, status }: Props) {
       name: 'app/compute.discovery.action',
       user,
       data: {
+        account_id: accountID,
         surface: 'apps_empty',
         environment: envSlug,
         verification_status: status,

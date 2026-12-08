@@ -98,7 +98,9 @@ it('records a visible impression once and distinguishes actions from deployment 
   expect(
     events.every(
       (event) =>
-        event.user.account_id === 'acct' && event.data.surface === 'apps_empty',
+        event.user.account_id === 'acct' &&
+        event.data.account_id === 'acct' &&
+        event.data.surface === 'apps_empty',
     ),
   ).toBe(true);
 });
