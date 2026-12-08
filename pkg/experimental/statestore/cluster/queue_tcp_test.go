@@ -327,7 +327,7 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	otherGroupID := testBytes16(0x77)
 	ownerID := testBytes16(0x99)
 
-	// 2. Enqueue + duplicate item returning ExistingGroupID (D7).
+	// 2. Enqueue + duplicate item returning ExistingGroupID.
 	largePayload := bytes.Repeat([]byte("Q"), MaxSmallFrameBytes+8192)
 	enq1, err := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
 		Pointer:        ptr0,
@@ -384,7 +384,7 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	require.True(t, claimed.Provisional)
 	require.Equal(t, shardIDs[0], stqueue.ShardIDFromLeaseToken(claimed.LeaseToken))
 
-	// 4. ConfirmLease (routed by LeaseToken >> 44) returns server expiry > 0 (D11).
+	// 4. ConfirmLease (routed by LeaseToken >> 44) returns server expiry > 0.
 	confExp, err := c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
 		ItemIDHash: claimed.ItemIDHash,
 		LeaseToken: claimed.LeaseToken,
@@ -404,7 +404,7 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, extExp, confExp)
 
-	// 6. Requeue: cross-shard NewPointer rejected with ErrInvalidArg (D7); same-shard succeeds.
+	// 6. Requeue: cross-shard NewPointer rejected with ErrInvalidArg; same-shard succeeds.
 	crossErr := c.QueueRequeue(ctx, stqueue.RequeueReq{
 		ItemIDHash: claimed.ItemIDHash,
 		LeaseToken: claimed.LeaseToken,
@@ -532,7 +532,7 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 		ClientID:   "tcp-worker-s1",
 	}))
 
-	// 8. Oversized request local size check (> tcp.MaxBulkFrameBytes) rejects locally (D12).
+	// 8. Oversized request local size check (> tcp.MaxBulkFrameBytes) rejects locally.
 	oversizedPayload := make([]byte, tcp.MaxBulkFrameBytes+1)
 	_, oversizeErr := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
 		Pointer: ptr0,

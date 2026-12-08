@@ -28,7 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestNeedsCatchupKVAndIdemDoNotPinSharedWAL verifies P0-3:
+// TestNeedsCatchupKVAndIdemDoNotPinSharedWAL verifies
 //   - A merely fenced healthy shard keeps its WAL floor pinned.
 //   - A shard explicitly latched needsCatchup releases its shared WAL floor via
 //     walCoord.ForgetShard on ReclaimWAL so sealed WAL segments shared with
@@ -323,7 +323,7 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 	})
 }
 
-// TestIdemSweepExpiredIsBoundedPerPass verifies P1-3:
+// TestIdemSweepExpiredIsBoundedPerPass verifies
 //   - Inserting 10,000 expired keys into Pebble-backed IdemStore and calling
 //     SweepExpired processes <= defaultIdemSweepBatchLimit keys per pass and
 //     resumes cleanly across subsequent passes until all 10,000 are drained.
@@ -469,7 +469,7 @@ func (b *slowFlushBackend) Open() (kvengine.Engine, error) {
 	return b.eng, nil
 }
 
-// TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout verifies P2-3:
+// TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout verifies
 // 5 consecutive short-timeout ReclaimWALContext calls against an engine whose
 // Flush() blocks must share a single in-flight async flush goroutine instead of
 // spawning and leaking a new goroutine on every timeout.
@@ -848,7 +848,8 @@ func (f *failMarkerVFS) Create(name string, category vfs.DiskWriteCategory) (vfs
 }
 
 // TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker is a
-// structural regression test for CRITICAL #2 across KVShard and IdemStore:
+// regression test for snapshot installation across KVShard and IdemStore.
+//
 //   - Neither KVShard nor IdemStore may call walCoord.ForgetShard while
 //     needsCatchup is set unless a durable install.inprogress marker exists on
 //     disk (writing one first if missing, and keeping WAL pinned if persisting
@@ -1048,8 +1049,9 @@ func TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker(t *testing
 	})
 }
 
-// TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim is a
-// structural regression test for CRITICAL #3:
+// TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim
+// checks that restoring a snapshot registers the shard with the WAL again.
+//
 //   - Put a Pebble-backed IdemStore into needsCatchup and trigger WAL reclaim
 //     so it gets ForgetSharded.
 //   - Complete full Pebble snapshot catchup (ResetFromSnapshot via idem-pebble/1)
@@ -1250,8 +1252,9 @@ func (e *fallbackFlushTestEngine) Close() error {
 	return e.MemEngine.Close()
 }
 
-// TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN is a structural
-// regression test for LOW #7:
+// TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN checks how close,
+// install, and snapshot operations wait for a running flush.
+//
 //   - Close() and WipeForInstall() MUST wait for any in-flight async fallback
 //     Flush() goroutine to exit BEFORE calling oldEng.Close().
 //   - FlushForSnapshot MUST verify the returned flushedLSN >= snapLSN and run
@@ -1395,11 +1398,10 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 	})
 }
 
-// TestIdemPebbleSweepExpiredApplyErrorRecordsHealthAndCount is a structural
-// regression test for LOW #8: when p.db.Apply(batch, pebble.NoSync) fails in
-// sweepPebbleExpired, removed MUST NOT include the failed batch's keys,
-// p.recordPersistErr(err) MUST record the error in HealthStats(), and the error
-// MUST be returned to the caller.
+// TestIdemPebbleSweepExpiredApplyErrorRecordsHealthAndCount checks a failed
+// p.db.Apply(batch, pebble.NoSync) in sweepPebbleExpired.  removed excludes
+// the failed batch.  p.recordPersistErr records the error in HealthStats
+// and the caller receives the error.
 func TestIdemPebbleSweepExpiredApplyErrorRecordsHealthAndCount(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))

@@ -40,11 +40,11 @@
  * whole behaviour.  MaxBurst is the most writes per follower step that does
  * real work (an RPC, a copy chunk, or a replay batch of ReplayBatch records).
  * with ReplayCreditByRecords a replay step of k records gives k * MaxBurst /
- * ReplayBatch writes, rounded up.  without DesignA3 the ASSUME requires
+ * ReplayBatch writes, rounded up.  without write pacing the ASSUME requires
  * MaxBurst < ReplayBatch.  with a larger MaxBurst a replay pass does not make
  * the catchupWAL backlog smaller.
  *
- * design A3 (revised), with DesignA3.  the primary measures the gap as
+ * when write pacing is enabled, the primary measures the gap as
  * head - applied (= appliedLag) and phase 3a keeps the live stream open
  * until appliedLag <= CloseAt (clause a).  when Budget3a replay steps run
  * without converging, pacing starts instead of closing (clause b).  a session
@@ -70,14 +70,14 @@
  *     small Tail.  it fails EventuallyInSync.
  *   - CatchupSession_BugNoUnsubscribeOnClosing.cfg must fail EventuallyInSync.
  *   - CatchupSession_BugCloseBeforeReplay.cfg must fail EventuallyInSync.
- *   - CatchupSession_DesignA3.cfg adds design A3 (revised) at slow replay
+ *   - CatchupSession_WritePacing.cfg adds write pacing at slow replay
  *     rates.  it passes.
- *   - CatchupSession_DesignA3_BudgetExpires.cfg has a smaller Budget3a.
- *     with revised A3 budget expiry activates pacing instead of closing, so
+ *   - CatchupSession_PaceOnReplayBudgetExpiry.cfg has a smaller Budget3a.
+ *     budget expiry activates write pacing, which keeps the live stream open so
  *     it passes EventuallyInSync.
- *   - CatchupSession_DesignA3_FalsePacing.cfg verifies NoPacingWhenReplayFaster
+ *   - CatchupSession_ReplayFasterThanWrites.cfg verifies NoPacingWhenReplayFaster
  *     with primary-measured gap (head - applied).  it passes.
- *   - CatchupSession_DesignA3_WriteGeReplay.cfg tests write rate >= replay
+ *   - CatchupSession_WritesKeepUpWithReplay.cfg tests write rate >= replay
  *     rate (MaxBurst = ReplayBatch).  it passes EventuallyInSync.
  *
  * run.
@@ -102,10 +102,10 @@ CONSTANTS
     LagCap,                       \* lags at or above LagCap are stored as LagCap
     BugNoUnsubscribeOnClosing,    \* the stream stops on closing and keeps the subscriber
     BugCloseBeforeReplay,         \* phase 3b starts with no phase 3a replay
-    DesignA3,                     \* the close rule and write pacing of design A3
-    CloseAt,                      \* A3 closes when primary gap (head - applied) <= CloseAt
-    Budget3a,                     \* A3 starts pacing after this many phase 3a replay steps
-    PaceAfter,                    \* A3 paces after this many passes with no smaller gap
+    DesignA3,                     \* enable the close rule based on the gap and write pacing
+    CloseAt,                      \* the primary closes when primary gap (head - applied) <= CloseAt
+    Budget3a,                     \* the primary starts pacing after this many phase 3a replay steps
+    PaceAfter,                    \* the primary paces after this many passes with no smaller gap
     PacedBurst,                   \* client writes per follower work step while paced
     ReplayCreditByRecords,        \* a replay step of fewer records gives fewer writes
     PrewarmOnOverflow,            \* copy-only prewarm + SST reuse + overflow pacing
@@ -164,12 +164,12 @@ VARIABLES
     rejects,      \* CatchupDone rejects for a stall or a lost role
     stalls,       \* follower pauses so far
     gap,          \* the follower applied a record past one that it did not get
-    steps3a,      \* A3 phase 3a replay steps in this session
-    prevGap,      \* A3 primary-measured gap (head - applied) at the previous pass
-    noShrink,     \* A3 passes in a row with no smaller primary-measured gap
-    paced,        \* A3 paces the client writes of the shard
-    pacedEver,    \* A3 paced the client at least once
-    needCatchup,  \* A3 previous session ended in need_catchup or live overflow
+    steps3a,      \* phase 3a replay steps in this session
+    prevGap,      \* primary gap (head - applied) at the previous pass
+    noShrink,     \* consecutive passes with no smaller primary gap
+    paced,        \* the primary paces the client writes of the shard
+    pacedEver,    \* the primary paced the client at least once
+    needCatchup,  \* the previous session ended in need_catchup or live overflow
     prewarmed     \* PrewarmOnOverflow: immutable SSTs cached from a prewarm pass
 
 vars == <<credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
@@ -253,7 +253,7 @@ Init ==
     /\ needCatchup = FALSE
     /\ prewarmed = FALSE
 
-\* A3 per-session replay counters reset at session start or stream teardown.
+\* reset replay counters when the session starts or the stream closes.
 ResetReplayState ==
     /\ steps3a' = 0
     /\ prevGap' = LagCap
@@ -390,7 +390,7 @@ StreamSeesOverflow ==
 \* copy-only SkipLiveStream session (unless BugPrewarmDoneWithoutLive disables
 \* that guard), or for a stall or a lost primary role.  closeAndUnpin cancels a
 \* running stream, which aborts the session when its channel overflowed.  with
-\* DesignA3, pacing stays active into expanding until InSync or need_catchup
+\* write pacing enabled, it stays active during expansion until InSync or need_catchup
 \* (clause d), and ends immediately on reject/abort.
 HandleDone ==
     /\ fPhase = "doneSent"
@@ -436,7 +436,7 @@ ExpandSend ==
 
 \* CatchupStart subscribes at the head.  a delta session applies the missing
 \* records at once.  a full session copies the snapshot of the head.  with
-\* DesignA3, a session following need_catchup starts paced (clause c).
+\* write pacing enabled, a session following need_catchup starts paced.
 Start ==
     LET startPaced == (DesignA3 \/ PrewarmOnOverflow) /\ needCatchup
         fullSteps == IF PrewarmOnOverflow /\ prewarmed /\ copyLeft > 0 THEN copyLeft ELSE CopySteps
@@ -574,9 +574,9 @@ Install ==
     /\ UNCHANGED <<bursts, stalls>>
     /\ UNCHANGED a3vars
 
-\* the start of a phase 3a pass.  without DesignA3 it closes the receiver when
+\* the start of a phase 3a pass.  without write pacing it closes the receiver when
 \* catchupWAL has nothing new, when a later pass finds at most Converged
-\* records, or after MaxPasses passes.  with DesignA3 (revised):
+\* records, or after MaxPasses passes.  with write pacing:
 \*   (a) primary measures gap = head - applied (= appliedLag) and closes only
 \*       when appliedLag <= CloseAt.
 \*   (b) Budget3a expiry activates pacing instead of closing.
@@ -782,11 +782,11 @@ LagsExact ==
 \* a prewarm pass never attaches a live Tail subscriber.
 NoLiveSubDuringPrewarm == (fPhase = "prewarm") => (sub = "skipped" /\ ~streamOn /\ buf = 0)
 
-\* A3 pacing ends at InSync or abort/need_catchup, so an idle or InSync
+\* pacing ends at InSync, abort, or need_catchup, so an idle or InSync
 \* follower never slows the client.
 PacingOffWhenInSync == (fPhase = "idle" \/ InSync) => ~paced
 
-\* A3 pacing never starts while the follower replays faster than the client
+\* write pacing stays off while the follower replays faster than the client
 \* writes.  without this a normal catchup slows the client for no reason.
 NoPacingWhenReplayFaster == (MaxBurst < ReplayBatch) => ~pacedEver
 

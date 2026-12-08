@@ -15,7 +15,7 @@ import (
 // permitted to call Shard.table.Load() directly. Every other reader or
 // maintenance helper MUST go through Shard.WithTable or Shard.withTablePinned
 // so concurrent WipeForInstall / ResetFromSnapshot / Close cannot unmap Table
-// arenas while an operation is in flight (C-P0-1, A-P2-10).
+// arenas while an operation is in flight.
 var tableLoadAllowlist = map[string]string{
 	// Pinning helpers and explicit raw accessor:
 	"Shard.Table":           "explicit raw *Table accessor",

@@ -3524,7 +3524,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		expectedDel  = make(map[ulid.ULID]expectedDeleted)
 	)
 
-	// Wave 1: 8 concurrent workers exercising Create, SaveStep, Delete, Migrate, ClaimFinalization.
+	// batch 1: 8 concurrent workers exercising Create, SaveStep, Delete, Migrate, ClaimFinalization.
 	const (
 		workers  = 8
 		perGroup = 12
@@ -3640,7 +3640,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		t.Fatalf("expected WAL segment files on disk, got %v", walNames)
 	}
 
-	// Age Wave 1 runs, flush them to cold, and reclaim sealed WAL segments across all stripes!
+	// Age batch 1 runs, flush them to cold, and reclaim sealed WAL segments across all stripes!
 	clock.Advance(5 * time.Second)
 	flushed, err := eng1.FlushAgedRuns()
 	if err != nil {
@@ -3657,7 +3657,7 @@ func TestTieredStripedWALHardCrashAndReclaim(t *testing.T) {
 		t.Fatalf("expected ReclaimWAL(0) to reclaim sealed striped segments, got 0 (stats=%+v)", eng1.WALStats())
 	}
 
-	// Wave 2: hot mutations + cold-delta wakeups + hot deletes under T_wal=2ms,
+	// batch 2: hot mutations + cold-delta wakeups + hot deletes under T_wal=2ms,
 	// drained via SetWALDelay(0) right before hardCrash.
 	for i := 0; i < 16; i++ {
 		id := makeTieredID(rng, clock, acct, env, app, fn)

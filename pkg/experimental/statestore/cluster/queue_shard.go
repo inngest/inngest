@@ -94,7 +94,7 @@ type QueueShard struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// D6 off-actor ReadyHub resync coordination. resyncMu serializes lifecycle
+	// off-actor ReadyHub resync coordination. resyncMu serializes lifecycle
 	// updates to resyncGen, resyncClosed, resyncRunning, and hub.SetResyncing /
 	// hub.SetPriorityResolver without ever being held while calling into
 	// queueengine.Shard, queueengine.Table, or waiting on resyncWG.
@@ -287,7 +287,7 @@ func (s *QueueShard) ReadyHub() *queueengine.ReadyHub {
 }
 
 // ClaimWorkReplay returns the primary-local (OwnerID, Seq) replay cache used
-// to deduplicate retried ClaimWork RPCs (Stage 5 D5).
+// to deduplicate retried ClaimWork RPCs.
 func (s *QueueShard) ClaimWorkReplay() *queueengine.ClaimWorkReplayCache {
 	return s.claimReplay
 }
@@ -569,7 +569,7 @@ func (s *QueueShard) Fence() (term, lastLSN, prefixHash uint64, err error) {
 }
 
 // Unfence sets the replication term, re-enables primary writes, and starts an
-// off-actor atomic ReadyHub resync (D6) without blocking the replica actor.
+// off-actor atomic ReadyHub resync without blocking the replica actor.
 func (s *QueueShard) Unfence(newTerm uint64) {
 	s.resyncMu.Lock()
 	if s.resyncClosed || s.ctx.Err() != nil {

@@ -900,7 +900,7 @@ func TestCatchupLivenessGapAboveDeltaCapConverges(t *testing.T) {
 
 // TestCatchupLivenessReplayPaceAboveHalf writes one 1 MiB record and its
 // delete (2 WAL records) for each three records that the follower replays, so
-// each replay pass shrinks the backlog by one third only. With Design A3
+// each replay pass shrinks the backlog by one third only. With write pacing
 // (revised), Phase 3a keeps Stream 0 open until the primary measures
 // (head - applied) <= CloseAt, so the follower converges to InSync with a
 // single full snapshot.

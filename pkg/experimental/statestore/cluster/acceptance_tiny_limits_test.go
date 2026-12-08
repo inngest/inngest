@@ -3603,7 +3603,7 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 		t.Errorf("seed %d: reach: run index never reached the soft watermark", seed)
 	}
 	// The slow replay follower must enter Phase 3 with a real replay backlog
-	// above 2*acceptPreCloseRecords while its disk is slow; Design A3 primary
+	// above 2*acceptPreCloseRecords while its disk is slow; write pacing primary
 	// catchup pacing then intentionally bounds closeGap below the Tail window
 	// before CatchupDone rather than letting unpaced writes accumulate past
 	// acceptReplaySyncDelay/acceptOpInterval.

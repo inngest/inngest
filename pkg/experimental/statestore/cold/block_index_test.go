@@ -1110,9 +1110,9 @@ func BenchmarkColdRunBlockIndex500K(b *testing.B) {
 	})
 }
 
-// TestColdStoreAbandonAfterCrashReleasesMmapsAndPreservesDisk is a regression
-// test for MEDIUM #10: AbandonAfterCrash must unmap runBlockIdx/tombBlockIdx
-// and close open handles WITHOUT flushing pending tombstones or touching disk.
+// TestColdStoreAbandonAfterCrashReleasesMmapsAndPreservesDisk checks that
+// AbandonAfterCrash unmaps runBlockIdx and tombBlockIdx and closes open
+// handles without flushing pending tombstones or writing to disk.
 func TestColdStoreAbandonAfterCrashReleasesMmapsAndPreservesDisk(t *testing.T) {
 	fs := sim.NewSimFS(sim.NewRand(7710))
 	st, err := Open(fs)
@@ -1217,10 +1217,10 @@ func TestColdStoreAbandonAfterCrashReleasesMmapsAndPreservesDisk(t *testing.T) {
 	}
 }
 
-// TestRecoverPresizeBoundedWithSparseFreeBlocks is a regression test for MEDIUM
-// #11: when a cold store has a dense sealed standard block followed by many
-// empty/free/uncommitted block files, presizeRunMaps must cap its initial
-// capacity conservatively and never overflow or abort RecoverInto.
+// TestRecoverPresizeBoundedWithSparseFreeBlocks checks a cold store with a
+// dense sealed block followed by many empty, free, or uncommitted files.
+// presizeRunMaps caps its initial capacity so RecoverInto can finish without
+// overflowing.
 func TestRecoverPresizeBoundedWithSparseFreeBlocks(t *testing.T) {
 	fs := sim.NewSimFS(sim.NewRand(7711))
 	st, err := Open(fs)

@@ -855,7 +855,7 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 	}
 	rng.Shuffle(len(kinds), func(i, j int) { kinds[i], kinds[j] = kinds[j], kinds[i] })
 
-	// Pin two scavenge-drop runs to predictable wave positions (wave 0 and wave 4) so
+	// Pin two scavenge-drop runs to predictable wave positions (batch 0 and batch 4) so
 	// both pre-failover and post-failover scavenge drops are exercised deterministically.
 	scavIndices := []int{}
 	for i, k := range kinds {
@@ -1290,14 +1290,14 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		}
 	}
 
-	// --- Phase 1: Wave 0 (runs 0..11) including pre-failover scavenge-drop run 2 ---
+	// --- Phase 1: batch 0 (runs 0..11) including pre-failover scavenge-drop run 2 ---
 	enqueueWave(0, 12)
 	driveScavengeDrop(runs[2])
 	drainWave(0, 12)
 	fc.assertReplicaRunTrackerParity(fc.sid0, 2, "after_wave_0_sid0")
 	fc.assertReplicaRunTrackerParity(fc.sid1, 2, "after_wave_0_sid1")
 
-	// --- Phase 2: Wave 1 (runs 12..19) + mid-run primary kill & PacificA failover ---
+	// --- Phase 2: batch 1 (runs 12..19) + mid-run primary kill & PacificA failover ---
 	enqueueWave(12, 20)
 	// Confirm a few Starts on sid0 so active tracked FinalizeOnEmpty runs exist right
 	// across the primary crash and failover!
@@ -1367,12 +1367,12 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary && qs != nil && !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
 	})
 
-	// Finish draining Wave 1 on the new primary!
+	// Finish draining batch 1 on the new primary!
 	drainWave(12, 20)
 
 	// --- Phase 3: Advance WAL & create active tracked state, then wipe & restart origPrimary
 	//              for a real 2-family (Block + Pebble Aux) TCP snapshot catchup! ---
-	// Enqueue Wave 2 (runs 20..27) and confirm a few runs so RunTrackerSnapshot is NON-EMPTY
+	// Enqueue batch 2 (runs 20..27) and confirm a few runs so RunTrackerSnapshot is NON-EMPTY
 	// when the wiped follower catches up via 2-family snapshot!
 	enqueueWave(20, 28)
 	// Also pump enough WAL bytes on new primary of sid0 to roll past segment 1.
@@ -1429,10 +1429,10 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 	// Assert mid-run parity right after 2-family catchup!
 	fc.assertReplicaRunTrackerParity(fc.sid0, 2, "mid_run_post_2family_catchup_sid0")
 
-	// Drain Wave 2 (runs 20..27).
+	// Drain batch 2 (runs 20..27).
 	drainWave(20, 28)
 
-	// --- Phase 4: Wave 3 (runs 28..35) including post-failover scavenge-drop run 30 ---
+	// --- Phase 4: batch 3 (runs 28..35) including post-failover scavenge-drop run 30 ---
 	enqueueWave(28, totalRuns)
 	driveScavengeDrop(runs[30])
 	drainWave(28, totalRuns)

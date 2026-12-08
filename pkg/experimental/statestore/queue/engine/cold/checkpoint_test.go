@@ -157,7 +157,7 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 			}
 		}
 
-		// 1. Append wave 1 to ptr=10 and flush.
+		// 1. Append batch 1 to ptr=10 and flush.
 		wave1 := []ColdItem{
 			makeTestItem(10, PointerHashFromUint64(10), now+1, now, 10, 512),
 			makeTestItem(11, PointerHashFromUint64(10), now+2, now, 11, 512),
@@ -169,14 +169,14 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 			t.Fatalf("FlushUpTo wave1: %v", err)
 		}
 
-		// 2. Drain wave 1 completely.
+		// 2. Drain batch 1 completely.
 		var drained1 []ColdItem
 		ps, err := s.PopFIFO(ctx, 1, PointerHashFromUint64(10), LaneNormal, 10, 0, nil, &drained1)
 		if err != nil || !ps.ColdEmpty || len(drained1) != len(wave1) {
 			t.Fatalf("PopFIFO wave1: len=%d empty=%v err=%v", len(drained1), ps.ColdEmpty, err)
 		}
 
-		// 3. Re-append wave 2 to the SAME ptr=10, flush, and checkpoint!
+		// 3. Re-append batch 2 to the SAME ptr=10, flush, and checkpoint!
 		wave2 := []ColdItem{
 			makeTestItem(20, PointerHashFromUint64(10), now+10, now, 20, 512),
 			makeTestItem(21, PointerHashFromUint64(10), now+11, now, 21, 512),
@@ -199,7 +199,7 @@ func TestDrainReappendCheckpointRecover(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 
-		// 4. Reopen & Recover (zero faults): ALL wave2 items MUST survive (and wave1 MUST NOT resurrect)!
+		// 4. Reopen & Recover (zero faults): ALL batch 2 items MUST survive (and batch 1 MUST NOT resurrect)!
 		s2, err := Open(Options{FS: fs, Clock: clk, SyncIO: true})
 		if err != nil {
 			t.Fatalf("Reopen: %v", err)

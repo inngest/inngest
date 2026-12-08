@@ -482,7 +482,7 @@ type InspectItemReq struct {
 
 // MutateItemByIDReq mutates or deletes an item by ItemIDHash without requiring
 // a LeaseToken or PointerKey, across HeadWindow, L0, Cold, or InProg.
-// Optional Pointer / GroupScope hints allow Stage 5 cluster routing without
+// Optional Pointer / GroupScope hints allow cluster routing without
 // scatter-gather.
 //
 // MutateItemByID intentionally does NOT support payload replacement; callers

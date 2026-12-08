@@ -203,9 +203,10 @@ func TestRunIndexBudgetReserveAllowOverdraftUnit(t *testing.T) {
 	}
 }
 
-// TestWALReplayTransientPeakOverdraft verifies Bug C Test 1:
-// creates in sprig A grow it -> deletes + shrink release budget -> creates in
-// sprig B fill budget -> crash & reopen with the same budget. WAL replay hits a
+// TestWALReplayTransientPeakOverdraft checks recovery when replay briefly
+// exceeds the index budget.  writes grow sprig A, deletes and shrink release
+// its budget, and writes to sprig B fill the budget again.  after a crash,
+// reopening with the same budget hits a
 // transient peak (sprig A grows again before its deletes, then sprig B grows),
 // succeeds via overdraft with warning + metric, preserves all committed runs,
 // enforces SoftPressure shedding on new client creates, and drains cleanly back
@@ -507,9 +508,9 @@ func TestWALReplayTransientPeakOverdraft(t *testing.T) {
 	})
 }
 
-// TestReopenWithLoweredRunIndexBudget verifies Bug C Test 2:
-// reopening committed runs under a lowered RunIndexBudget (both smaller than
-// committed run footprint and even smaller than the initial index footprint,
+// TestReopenWithLoweredRunIndexBudget checks that reopening committed runs
+// under a lower RunIndexBudget (smaller than the committed run footprint
+// and even smaller than the initial index footprint,
 // plus multi-shard restart where shard 1's replay overdrafts before shard 2 opens)
 // succeeds cleanly under soft pressure, preserves all committed runs, sheds new
 // creates, and releases exact bytes on Close().
@@ -744,11 +745,10 @@ type sysFileStorePair struct {
 	cold *sim.SimFS
 }
 
-// TestResetFromColdSnapshotUnderTightBudget verifies Bug C Test 3:
-// ResetFromColdSnapshot succeeds cleanly when the cold snapshot contains more
-// live runs than fit in the tight RunIndexBudget, emits the overdraft metric &
-// warning, preserves all cold runs, sheds new creates, and releases exact bytes
-// on Close().
+// TestResetFromColdSnapshotUnderTightBudget checks a snapshot with more live
+// runs than fit in RunIndexBudget.  recovery emits the overdraft metric and
+// warning, preserves the cold runs, and rejects new creates.  Close releases
+// all accounted bytes.
 func TestResetFromColdSnapshotUnderTightBudget(t *testing.T) {
 	ctx := context.Background()
 	logs := captureOverdraftWarns(t)

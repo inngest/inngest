@@ -1297,12 +1297,13 @@ func TestFinalizeScenario_CombinedSingletonAndCheckpointParity(t *testing.T) {
 }
 
 // ============================================================================
-// 2b. adversarial Audit Regression Tests
+// run tracker regressions
 // ============================================================================
 
-// TestAuditP0_1_CommitLeaseKeepAliveUnified verifies that ValidateCommitLease
-// and applyCommitLeaseLocked use the exact same keep-alive predicate in both
-// directions:
+// ValidateCommitLease and applyCommitLeaseLocked agree on when a successor
+// keeps a run active, so validation and apply transfer singleton locks in
+// the same order.
+//
 //   - (a) G1 (!FinalizeOnEmpty) owns (L4, K); CommitLease(I1, [S1(G1, L4, untracked), S2(G2, L4, HasSingletonKey: K)])
 //     releases G1's lock first so G2 acquires (L4, K) and G3 is rejected with ErrSingletonExists.
 //   - (b) G1 (!FinalizeOnEmpty) owns (L4, K); CommitLease(I1, [S1(G1, L4_other, TrackSingleton: true), S2(G2, L4, HasSingletonKey: K)])
@@ -1462,7 +1463,9 @@ func TestAuditP0_1_CommitLeaseKeepAliveUnified(t *testing.T) {
 	})
 }
 
-// TestAuditP0_2_MismatchedScopeL4SingletonAndTransactionalCompact verifies:
+// the run tracker rejects singleton locks for another L4 scope and preserves
+// tracked runs during checkpoint restore and compaction.
+//
 //   - acquiring a singleton lock for an already-tracked run under a different
 //     Scope.L4 is rejected with ErrInvalidArg in both NormalJobs > 0 and
 //     Finalizing == true / NormalJobs == 0 states, across Enqueue & CommitLease.
@@ -1625,8 +1628,8 @@ func TestAuditP0_2_MismatchedScopeL4SingletonAndTransactionalCompact(t *testing.
 	}
 }
 
-// TestAuditP0_3_ProtectFinalizeFlagAndPointer verifies that ItemFlagFinalize
-// and FinalizePointer are protected across Enqueue, CommitLease, Table.Requeue,
+// ItemFlagFinalize and FinalizePointer are protected across Enqueue,
+// CommitLease, Table.Requeue,
 // applyRequeueLocked, and reinsertFromInProgLocked.
 func TestAuditP0_3_ProtectFinalizeFlagAndPointer(t *testing.T) {
 	ctx := context.Background()
@@ -1828,8 +1831,7 @@ func TestAuditP0_3_ProtectFinalizeFlagAndPointer(t *testing.T) {
 	}
 }
 
-// TestAuditP1_1_FinalizeAllocFailurePreallocPreservesState verifies that a
-// failed AllocPackedFinalizeItem stops the apply before it changes queue,
+// a failed AllocPackedFinalizeItem stops the apply before it changes queue,
 // tombstone or runTracker state.  the job stays, NormalJobs stays above 0,
 // VerifyInvariants passes, the 0x13 checkpoint restores, and
 // ReservedFinalizeBytes does not change.
@@ -1969,9 +1971,8 @@ func TestAuditP1_1_FinalizeAllocFailurePreallocPreservesState(t *testing.T) {
 	}
 }
 
-// TestAuditP1_2_RejectFinalizingWithoutFinalizeOnEmpty verifies that
-// Finalizing && !FinalizeOnEmpty is rejected in Restore, VerifyInvariants, and
-// handled safely without bogus rearming in OnFinalizeAcked.
+// Restore and VerifyInvariants reject Finalizing with FinalizeOnEmpty unset.
+// OnFinalizeAcked leaves that run unarmed.
 func TestAuditP1_2_RejectFinalizingWithoutFinalizeOnEmpty(t *testing.T) {
 	sc := makeFullScope(14, 1, 1, 901)
 	p1 := makeRunTestPtr(sc, 1).PointerHash()
@@ -2033,9 +2034,8 @@ func TestAuditP1_2_RejectFinalizingWithoutFinalizeOnEmpty(t *testing.T) {
 	}
 }
 
-// TestAuditP1_3_AddItemCrossRunDetachKeepsInvariants verifies that
-// runTracker.addItemLocked detaching an existing itemHash from a different run
-// never orphans oldRun or violates VerifyInvariants across all oldRun states.
+// runTracker.addItemLocked moves an existing itemHash to another run while
+// keeping the old run valid in each state checked by VerifyInvariants.
 func TestAuditP1_3_AddItemCrossRunDetachKeepsInvariants(t *testing.T) {
 	sc := makeFullScope(15, 1, 1, 1001)
 	p1 := makeRunTestPtr(sc, 1).PointerHash()
@@ -2131,8 +2131,8 @@ func TestAuditP1_3_AddItemCrossRunDetachKeepsInvariants(t *testing.T) {
 	})
 }
 
-// TestAuditT2P1_2_ParkBucketExemptsFinalizePointer verifies that ParkBucket and
-// UnclaimAndPark never park FinalizePointer, leaving F immediately claimable.
+// ParkBucket and UnclaimAndPark skip FinalizePointer, so workers can still
+// claim the finalize job immediately.
 func TestAuditT2P1_2_ParkBucketExemptsFinalizePointer(t *testing.T) {
 	ctx := context.Background()
 	tbl, _, clk, _ := newFinalizeTestTable(t, false, 0)
@@ -2196,7 +2196,8 @@ func TestAuditT2P1_2_ParkBucketExemptsFinalizePointer(t *testing.T) {
 	}
 }
 
-// TestAuditP2_ArenaCloseAdaptiveKHotColdCancelF verifies three things.
+// these cases cover arena close, the adaptive hot-item limit, and cold finalize
+// jobs during cancellation.
 //   - Arena.Close() resets finalizeReserved to 0.
 //   - Table.AdaptiveKHot() accounts for FinalizeReservedBytes().
 //   - CancelItem with zero Pointer & zero GroupID on a cold-spilled F

@@ -32,7 +32,7 @@ const (
 )
 
 // DiagnosticsClient is the 5-RPC point-in-time diagnostic API designed for
-// operator UIs, debugging agents / MCP tools, and Stage 5 cluster.Client wire
+// operator UIs, debugging agents / MCP tools, and cluster.Client wire
 // RPCs. All request and response structs are pure JSON-serializable values.
 type DiagnosticsClient interface {
 	GetQueueOverview(ctx context.Context, req QueueOverviewReq) (QueueOverviewResp, error)

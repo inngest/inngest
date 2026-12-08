@@ -1169,10 +1169,9 @@ func BenchmarkIdemPebble1MKeys(b *testing.B) {
 	})
 }
 
-// TestIdemPebbleReclaimWALSweepsExpiredKeys is a regression test for CRITICAL
-// #3: production ReclaimWAL() must actively sweep expired keys out of Pebble
-// SSTs (without manual SweepExpired calls) so expired keys do not accumulate
-// forever or leak into PinSnapshot checkpoints.
+// TestIdemPebbleReclaimWALSweepsExpiredKeys checks that ReclaimWAL sweeps
+// expired keys from Pebble SSTs.  this prevents expired keys from accumulating
+// or appearing in PinSnapshot checkpoints without a separate SweepExpired call.
 func TestIdemPebbleReclaimWALSweepsExpiredKeys(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -1251,8 +1250,8 @@ func TestIdemPebbleReclaimWALSweepsExpiredKeys(t *testing.T) {
 	}
 }
 
-// TestIdemPebbleRebuildFromWALDoesNotAdvanceCheckpointPastPersistedLSN is a
-// regression test for CRITICAL #4: when overlay entries have been drained into
+// TestIdemPebbleRebuildFromWALDoesNotAdvanceCheckpointPastPersistedLSN
+// checks recovery after the overlay drains into
 // Pebble's volatile memtable (syncFlush=false, DisableWAL=true) so
 // appliedMemLSN > 0 while persistedLSN == 0, RebuildFromWALAll MUST NOT advance
 // the WAL coordinator checkpoint past persistedLSN, so WAL segments are not
@@ -1334,10 +1333,9 @@ func TestIdemPebbleRebuildFromWALDoesNotAdvanceCheckpointPastPersistedLSN(t *tes
 	}
 }
 
-// TestIdemPebblePersistCommittedDoesNotResurrectSweptOrTombstonedKeys is a
-// regression test for CRITICAL #5: racing persistCommitted against
-// TombstoneWithRunID (shortening expiry) + SweepExpired must NEVER resurrect
-// a deleted/expired key in Pebble.
+// TestIdemPebblePersistCommittedDoesNotResurrectSweptOrTombstonedKeys checks
+// persistCommitted racing with TombstoneWithRunID and SweepExpired.
+// shortening the expiry and sweeping the key removes it from Pebble.
 func TestIdemPebblePersistCommittedDoesNotResurrectSweptOrTombstonedKeys(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -1403,10 +1401,10 @@ func TestIdemPebblePersistCommittedDoesNotResurrectSweptOrTombstonedKeys(t *test
 	}
 }
 
-// TestIdemPebbleAsyncOverlayFlusherDoesNotStallApply is a regression test for
-// HIGH #8: ApplyReplicatedWithCommit crossing overlayMaxItems must return
-// immediately without blocking even when reclaimMu is held, and the background
-// flusher drains the overlay once reclaimMu is released.
+// TestIdemPebbleAsyncOverlayFlusherDoesNotStallApply checks that
+// ApplyReplicatedWithCommit returns when the overlay crosses overlayMaxItems
+// even while reclaimMu is locked.  the background flusher drains the overlay
+// after reclaimMu unlocks.
 func TestIdemPebbleAsyncOverlayFlusherDoesNotStallApply(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(6301))
@@ -1460,10 +1458,10 @@ func TestIdemPebbleAsyncOverlayFlusherDoesNotStallApply(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond, "background overlay flusher should drain overlay")
 }
 
-// TestIdemPebblePersistedTermAndHashSyncAfterMemtableDrain is a regression test
-// for HIGH #9: after a non-flushing memtable drain (syncFlush=false) followed by
-// ReclaimWAL() (syncFlush=true) with no new writes, persistedTerm, persistedLSN,
-// and persistedHash must all match the WAL metadata.
+// TestIdemPebblePersistedTermAndHashSyncAfterMemtableDrain checks a memtable
+// drain with syncFlush=false followed by ReclaimWAL with syncFlush=true and
+// no new writes.  persistedTerm, persistedLSN, and persistedHash must match
+// the WAL metadata.
 func TestIdemPebblePersistedTermAndHashSyncAfterMemtableDrain(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -1508,9 +1506,8 @@ func TestIdemPebblePersistedTermAndHashSyncAfterMemtableDrain(t *testing.T) {
 	require.Equal(t, wantHash, s.pebble.persistedHash.Load())
 }
 
-// TestNodeMountIdemPebbleFSWithoutDataDir is a regression test for MEDIUM #14:
-// NodeConfig.IdemPebbleFS must be usable even when DataDir == "" and
-// ShardFSFactory == nil.
+// TestNodeMountIdemPebbleFSWithoutDataDir checks that NodeConfig.IdemPebbleFS
+// works with an empty DataDir and nil ShardFSFactory.
 func TestNodeMountIdemPebbleFSWithoutDataDir(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -1571,9 +1568,9 @@ func TestNodeMountIdemPebbleFSWithoutDataDir(t *testing.T) {
 	}
 }
 
-// TestIdemPebblePropagatesErrorsOnClosedDB is a regression test for MEDIUM #15:
+// TestIdemPebblePropagatesErrorsOnClosedDB checks that
 // deleteKeysFromPebbleStripeLocked, TombstoneWithRunID, and applyRecordMemory
-// must propagate Pebble errors instead of silently returning nil or dropping state.
+// return Pebble errors to the caller.
 func TestIdemPebblePropagatesErrorsOnClosedDB(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))

@@ -328,7 +328,7 @@ func TestQueueFanoutScatterGatherFallbackAndErrorPrecedence(t *testing.T) {
 	_, err = c.QueueGetItem(ctx, stqueue.GetItemReq{ItemIDHash: enq2.ItemIDHash})
 	require.ErrorIs(t, err, stqueue.ErrNotFound)
 
-	// 5. D7 scatter-gather error precedence: ErrMutationOutcomeUnknown / transport error wins over ErrNotFound.
+	// 5. scatter-gather error precedence: ErrMutationOutcomeUnknown / transport error wins over ErrNotFound.
 	t.Run("error_precedence_wins_over_not_found", func(t *testing.T) {
 		clk := sys.NewRealClock()
 		coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
@@ -455,7 +455,7 @@ func TestQueueFanoutMergesAndScopeRouting(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// 1. QueueStats merges counts across all 3 shards and zeros per-shard LSNs & AdaptiveKHot (D7).
+	// 1. QueueStats merges counts across all 3 shards and zeros per-shard LSNs & AdaptiveKHot.
 	stats, err := c.QueueStats(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(9), stats.BacklogSize)
@@ -682,7 +682,7 @@ func TestQueueFanoutBulkTruncationPagination(t *testing.T) {
 	require.GreaterOrEqual(t, pages, 3, "must paginate across multiple truncated pages")
 	require.Equal(t, wantIDs, collected)
 
-	// Verify forward progress even when 1 single item exceeds the ceiling (D12: always return >= 1 item).
+	// Verify forward progress even when 1 single item exceeds the ceiling (always return >= 1 item).
 	queueBulkResponseMaxBytesOverride.Store(512)
 	singlePage, err := c.QueuePeekPointer(ctx, stqueue.PeekPointerReq{
 		Pointer:  ptr0,
@@ -853,10 +853,10 @@ func TestQueueFanoutAutoPaginationComplete(t *testing.T) {
 	require.False(t, singleGrp.Truncated)
 	require.Len(t, singleGrp.Items, len(firstScopeHashes))
 
-	// 5. S-P1-6: QueueWakeGroup rejects zero Pointer == nil && GroupScope == zero with ErrInvalidArg.
+	// 5. QueueWakeGroup rejects zero Pointer == nil && GroupScope == zero with ErrInvalidArg.
 	require.ErrorIs(t, c.QueueWakeGroup(ctx, stqueue.WakeGroupReq{}), stqueue.ErrInvalidArg)
 
-	// 6. H4 scatterGatherQueue immediate-hit short-circuiting: QueueGetItem
+	// 6. scatterGatherQueue immediate-hit short-circuiting: QueueGetItem
 	// without a hint succeeds immediately when the item lives on healthy shard A
 	// even while shard B is blackholed/failing over!
 	targetItemHash := firstScopeHashes[0]
@@ -955,7 +955,7 @@ func TestQueueFanoutPartialFailureConvergence(t *testing.T) {
 	require.True(t, shardPaused(shardIDs[1]), "healthy shard 1 should have applied pause")
 	require.False(t, shardPaused(shardIDs[2]), "failed shard 2 should not be paused yet")
 
-	// QueueIsScopePaused returns true if ANY shard is paused (D7).
+	// QueueIsScopePaused returns true if ANY shard is paused.
 	anyPaused, err := c.QueueIsScopePaused(ctx, stqueue.ScopeLevelL1, acctID)
 	require.NoError(t, err)
 	require.True(t, anyPaused)

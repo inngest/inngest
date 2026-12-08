@@ -300,7 +300,7 @@ func findUUIDForQueueShard(t *testing.T, tbl *cluster.Table, shardID uint32, sal
 }
 
 // -----------------------------------------------------------------------------
-// Unit tests for D11 safety & contract guarantees
+// Queue lease and request validation tests
 // -----------------------------------------------------------------------------
 
 func TestNewClusterRejectsNilKV(t *testing.T) {

@@ -1108,7 +1108,7 @@ func TestScale_FollowerMaintainColdReclaimsWithoutClaim(t *testing.T) {
 	}
 }
 
-// TestScale_ClusterTwoFamilyCatchupSnapshot verifies Stage-5 cluster-ready
+// TestScale_ClusterTwoFamilyCatchupSnapshot verifies cluster-ready
 // 2-family (SnapshotFamilyBlock + SnapshotFamilyAux) catchup snapshots on real
 // Shard + WAL + ODirectFIFOWheelStore + PebbleColdIndex (shared *pebble.Cache):
 // overlapping pins under concurrent live mutations, full follower install &

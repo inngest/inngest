@@ -639,7 +639,7 @@ func (c Config) transportConfig(logr logger.Logger) tcp.Config {
 	}
 	// Reserve headroom above ClaimWorkLimit on the bulk lane so parked
 	// ClaimWork long-polls cannot starve snapshots, catchup, or KV/Queue bulk
-	// reads (Stage 5 D8). Only enable when queue shards are configured or the
+	// reads. Only enable when queue shards are configured or the
 	// node explicitly advertises Queue in a non-zero ShardKinds set so
 	// Run/Idem/KV-only clusters with zero-valued ShardKinds keep the default
 	// bulk handler concurrency.

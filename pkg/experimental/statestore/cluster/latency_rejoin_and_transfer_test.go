@@ -17,8 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestLatencyTransferAndRebalanceRejectSlowFollowerByPrimaryAck verifies Item #5
-// (Bug A cluster side):
+// TestLatencyTransferAndRebalanceRejectSlowFollowerByPrimaryAck checks how
+// transfer and rebalance use follower ack latency measured by the primary.
+//
 //   - isHealthyFollowerForTransfer rejects a follower whose primary-observed
 //     FollowerAckP99US >= healthyLimit even when the follower self-reports 0.
 //   - pickHealthyFollowerForTransfer refuses the slow follower and breaks ties
@@ -236,8 +237,8 @@ func TestLatencyTransferAndRebalanceRejectSlowFollowerByPrimaryAck(t *testing.T)
 	require.Equal(t, "n3", cmdN3.ToNode)
 }
 
-// TestLatencyDemotedPrimaryDoesNotCarryOverPrimaryApplyP99 verifies Item #6
-// (Bug B — primary carryover): a replica that recorded high primary
+// TestLatencyDemotedPrimaryDoesNotCarryOverPrimaryApplyP99 checks a replica
+// that recorded high primary
 // eng.Telemetry().LocalApplyP99US immediately reports follower-only apply
 // latency upon demotion to ModeFollower, never max(primary, follower).
 func TestLatencyDemotedPrimaryDoesNotCarryOverPrimaryApplyP99(t *testing.T) {

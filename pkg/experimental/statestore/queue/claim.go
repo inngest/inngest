@@ -6,16 +6,15 @@ const (
 	// DefaultClaimWorkMargin is the safety margin subtracted from the caller's
 	// context deadline before stopping pointer selection / parking so the
 	// primary has time to finish an in-flight ClaimBatch and write the reply
-	// before the client times out (Stage 5 D5).
+	// before the client times out.
 	DefaultClaimWorkMargin = 25 * time.Millisecond
 
 	// MaxClaimWorkParkSlice caps a single server-side ClaimWork park slice so
-	// long-poll RPCs periodically refresh deadlines and leadership checks
-	// (Stage 5 D5).
+	// long-poll RPCs periodically refresh deadlines and leadership checks.
 	MaxClaimWorkParkSlice = 5 * time.Second
 
 	// DefaultProvisionalLeaseTTL is the default provisional lease duration
-	// matching Table's DefaultProvisionalTTLMS (2 seconds, Stage 5 D5).
+	// matching Table's DefaultProvisionalTTLMS of 2 seconds.
 	DefaultProvisionalLeaseTTL = time.Duration(DefaultProvisionalTTLMS) * time.Millisecond
 
 	// DefaultClaimWorkReplayMaxEntries bounds memory usage of
@@ -36,11 +35,11 @@ const (
 // or earliest-due ready pointer selected by ReadyHub's 25/75 policy.
 type ClaimWorkReq struct {
 	OwnerID     [16]byte
-	Seq         uint64        // D5: per-owner monotonic nonce for idempotent retries on ErrMutationOutcomeUnknown
+	Seq         uint64        // request number per OwnerID for idempotent retries on ErrMutationOutcomeUnknown
 	ClientID    string        // opaque worker identifier forwarded to ClaimBatch
 	MaxItems    int           // batch size (defaults to 1 if <= 0)
 	LeaseTTLMS  int64         // provisional or direct lease TTL in ms
-	Provisional bool          // true for provisional claims (always true on cluster wire per D5)
+	Provisional bool          // cluster claims always start with a provisional lease
 	LookaheadMS int64         // claim items due up to nowMS + LookaheadMS
 	MaxWait     time.Duration // requested park duration (capped by ctx deadline - margin and MaxClaimWorkParkSlice)
 	ShardID     uint32        // optional shard identifier (used in cluster mode)

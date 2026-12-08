@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestProposeForTermFencedDeterministicallyInFSM verifies HIGH #3:
+// TestProposeForTermFencedDeterministicallyInFSM verifies
 // ExpectedRaftTerm is stamped by ProposeForTerm and deterministically checked
 // in fsm.Apply against log.Term before mutating Table.
 func TestProposeForTermFencedDeterministicallyInFSM(t *testing.T) {
@@ -126,7 +126,7 @@ func TestProposeForTermFencedDeterministicallyInFSM(t *testing.T) {
 	require.True(t, exists)
 }
 
-// TestDiscoverFailsClosedOnPartialSeedVisibility verifies CRITICAL #1:
+// TestDiscoverFailsClosedOnPartialSeedVisibility verifies
 // when any resolved peer seed fails to respond (or any seed fails resolution)
 // during initial discovery, unclustered nodes fail closed and NEVER call
 // BootstrapCluster even if BootstrapExpect fresh peers are visible.
@@ -175,7 +175,7 @@ func TestDiscoverFailsClosedOnPartialSeedVisibility(t *testing.T) {
 	h.waitLeader()
 }
 
-// TestAcquireVoterOpHonorsContextCancelAndClose verifies HIGH #4:
+// TestAcquireVoterOpHonorsContextCancelAndClose verifies
 // HandleJoin and RemoveServer honor caller context cancellation instead of
 // blocking indefinitely while voterOpSem is held by a slow catch-up, and
 // Close() exits promptly without stalling on voterOpSem.
@@ -265,7 +265,7 @@ func TestAcquireVoterOpHonorsContextCancelAndClose(t *testing.T) {
 	}
 }
 
-// TestAutoVoterReplaceSkipsBrokenRaftNonvoterCandidate verifies HIGH #5:
+// TestAutoVoterReplaceSkipsBrokenRaftNonvoterCandidate verifies
 // a non-voter with live app heartbeats but broken Raft transport is cooled down
 // after failing catch-up and skipped in favor of a healthy second non-voter,
 // preventing a single broken non-voter from permanently wedging 2-voter recovery.
@@ -388,7 +388,7 @@ func TestAutoVoterReplaceSkipsBrokenRaftNonvoterCandidate(t *testing.T) {
 	require.GreaterOrEqual(t, dbg.AutoReplacementsOK, int64(1), "healthy fallback non-voter promotion must succeed")
 }
 
-// TestProgressTrackerClearedOnLoseLeadership verifies MEDIUM #6:
+// TestProgressTrackerClearedOnLoseLeadership verifies
 // stepping down from leadership clears progressTracker.matched so stale match
 // indices from an old term can never fool waitLearnerCaughtUp in a later term.
 func TestProgressTrackerClearedOnLoseLeadership(t *testing.T) {

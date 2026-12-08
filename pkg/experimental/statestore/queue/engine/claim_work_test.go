@@ -496,7 +496,7 @@ func TestClaimWorkResyncingWaitsForSyncDone(t *testing.T) {
 		},
 	}
 
-	// Mark hub as resyncing (D6 promotion state).
+	// Mark hub as resyncing (during promotion).
 	hub.SetResyncing(true)
 
 	type result struct {

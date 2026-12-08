@@ -1683,12 +1683,11 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 }
 
 // ============================================================================
-// 2. Stage 5 Mutation Gates (matches TestQueuePrereq in make statestore-lockrank)
+// 2. Mutation Gates (matches TestQueuePrereq in make statestore-lockrank)
 // ============================================================================
 
-// TestQueuePrereqMutationGates enforces all 6 Stage 5 mutation gates from
-// Section 5 of stage5_implementation_plan.md. Reverting any one of these 6
-// invariants must fail its corresponding subtest.
+// TestQueuePrereqMutationGates checks six invariants for replicated queue
+// mutations.  each subtest checks one invariant.
 func TestQueuePrereqMutationGates(t *testing.T) {
 	t.Run("SpillNeverExceedsFollowerPersistedCommit", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
@@ -1895,7 +1894,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 
 		tc.stopNode(origPrimary)
 
-		// Wait for promotion AND automatic D6 ReadyHub resync completion.
+		// Wait for promotion AND automatic ReadyHub resync completion.
 		queueTCPWaitUntil(t, 10*time.Second, "follower promoted and ReadyHub resynced", func() bool {
 			cur, exists := tc.coord.Table().Shard(sid)
 			if !exists || cur.Primary != survivingFollower || cur.MinCommittedTerm < cur.Term {

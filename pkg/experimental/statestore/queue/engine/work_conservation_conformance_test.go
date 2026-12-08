@@ -769,7 +769,7 @@ func TestQueueWorkConservationConform(t *testing.T) {
 		requireQueueWorkConservationConform(t, everystateBin, t.Name(), h.observations)
 	})
 
-	// Negative Controls: mutate the valid trace to inject each P0 failure mode
+	// Negative Controls: mutate the valid trace to inject each failure mode
 	// and assert everystate conform REJECTS every single one!
 	t.Run("negative_controls", func(t *testing.T) {
 		if len(baselineObs) < 5 {

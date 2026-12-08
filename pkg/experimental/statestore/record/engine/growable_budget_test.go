@@ -1294,11 +1294,10 @@ func BenchmarkMaintenanceTick5MColdRuns(b *testing.B) {
 	})
 }
 
-// TestCreateRecordReuseExpiredTombstoneUnderSoftPressure is a regression test
-// for CRITICAL #1: reusing an expired tombstone slot in CreateRecord while the
-// shared RunIndexBudget is under SoftPressure (>=85%) must NOT invoke
-// reclaimExpiredLocked on reuseSlot (which would unlink reuseSlot onto
-// freeHead and corrupt the free list / generation).
+// TestCreateRecordReuseExpiredTombstoneUnderSoftPressure checks slot reuse
+// at 85% or more of the shared RunIndexBudget.  reclaimExpiredLocked must
+// skip reuseSlot because adding it to freeHead corrupts the free list and
+// slot generation.
 func TestCreateRecordReuseExpiredTombstoneUnderSoftPressure(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
@@ -1413,11 +1412,10 @@ func TestCreateRecordReuseExpiredTombstoneUnderSoftPressure(t *testing.T) {
 	}
 }
 
-// TestResetInMemoryStateAtomicBudgetConcurrentGrowth is a regression test for
-// CRITICAL #2: resetting a grown shard via RebuildFromWALAll under a tight
-// shared RunIndexBudget must reset in-place without leaving e.index == nil,
-// without double-counting budget bytes, and without letting sibling shards
-// steal its initial budget floor.
+// TestResetInMemoryStateAtomicBudgetConcurrentGrowth checks RebuildFromWALAll
+// on a grown shard under a tight shared RunIndexBudget.  the reset reuses
+// the index, counts its bytes once, and reserves its initial budget so
+// sibling shards cannot take it.
 func TestResetInMemoryStateAtomicBudgetConcurrentGrowth(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
@@ -1513,9 +1511,9 @@ func TestResetInMemoryStateAtomicBudgetConcurrentGrowth(t *testing.T) {
 	}
 }
 
-// TestShrinkIdleSprigsReclaimsExpiredTombstonesWithoutCreateTraffic is a
-// regression test for HIGH #6: after a burst grows a shard into SoftPressure
-// and all runs are deleted and expire, ShrinkIdleSprigs() alone (including on
+// TestShrinkIdleSprigsReclaimsExpiredTombstonesWithoutCreateTraffic checks
+// a shard that grows into SoftPressure and then deletes and expires its runs.
+// ShrinkIdleSprigs alone (including on
 // fenced followers, with zero CreateRecord traffic) must reclaim expired
 // tombstones, shrink sprigs back to initial floor, and clear SoftPressure.
 func TestShrinkIdleSprigsReclaimsExpiredTombstonesWithoutCreateTraffic(t *testing.T) {
@@ -1596,16 +1594,16 @@ func TestShrinkIdleSprigsReclaimsExpiredTombstonesWithoutCreateTraffic(t *testin
 	}
 }
 
-// TestEmptySparseMapsResetToNilAndNegativeInitialRunsRejected verifies MEDIUM
-// #12 (empty hotSlots/tombMeta/coldVer reset to nil) and LOW #17 (negative
-// InitialRuns rejected even when Budget == nil).
+// TestEmptySparseMapsResetToNilAndNegativeInitialRunsRejected checks that
+// empty hotSlots, tombMeta, and coldVer reset to nil.  negative InitialRuns
+// fails even when Budget is nil.
 func TestEmptySparseMapsResetToNilAndNegativeInitialRunsRejected(t *testing.T) {
-	// LOW #17: negative InitialRuns must fail even with Budget == nil.
+	// negative InitialRuns must fail even with Budget == nil.
 	if _, err := NewRunIndexWithConfig(RunIndexConfig{MaxRuns: 64, InitialRuns: -1}); err == nil {
 		t.Fatal("expected error for negative InitialRuns with nil Budget")
 	}
 
-	// MEDIUM #12: hotSlots, tombMeta, and coldVer reset to nil when empty.
+	// hotSlots, tombMeta, and coldVer reset to nil when empty.
 	idx, err := NewRunIndex(64, 1, 5)
 	if err != nil {
 		t.Fatalf("NewRunIndex: %v", err)

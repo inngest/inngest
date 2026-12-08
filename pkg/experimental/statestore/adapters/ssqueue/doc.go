@@ -10,8 +10,8 @@
 //	shard, err := ssqueue.NewEmbedded("")        // zero-disk in-memory
 //	shard, err := ssqueue.NewEmbedded(dataDir)   // durable WAL + coldqueue
 //
-// Use NewCluster to attach the same domain adapter to a replicated Stage 5
-// cluster client implementing QueueClient and KVBackend:
+// use NewCluster with a replicated queue client that implements QueueClient
+// and a store that implements KVBackend.
 //
 //	shard, err := ssqueue.NewCluster(queueClient, kvBackend, opts...)
 //

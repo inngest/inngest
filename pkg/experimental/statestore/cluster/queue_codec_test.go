@@ -177,7 +177,7 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 				},
 			},
 			{
-				// D7: ExistingGroupID and ItemIDHash MUST be preserved with WireErrQueueDuplicateItem.
+				// ExistingGroupID and ItemIDHash MUST be preserved with WireErrQueueDuplicateItem.
 				name: "duplicate_item_preserves_existing_group_id",
 				in: QueueEnqueueResp{
 					Err:             EncodeWireError(stqueue.ErrDuplicateItem),

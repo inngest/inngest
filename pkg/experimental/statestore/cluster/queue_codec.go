@@ -317,7 +317,7 @@ func DecodeQueueEnqueueReq(b []byte) (QueueEnqueueReq, error) {
 }
 
 // EncodeQueueEnqueueResp encodes QueueEnqueueResp to compact binary form.
-// Per D7, ExistingGroupID and ItemIDHash are preserved even when Err.Code ==
+// ExistingGroupID and ItemIDHash are preserved even when Err.Code ==
 // WireErrQueueDuplicateItem.
 func EncodeQueueEnqueueResp(resp QueueEnqueueResp) ([]byte, error) {
 	hint := wireErrHint(resp.Err)

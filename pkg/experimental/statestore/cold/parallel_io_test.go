@@ -90,7 +90,7 @@ func cloneSimFS(t *testing.T, src *sim.SimFS, seed uint64) *sim.SimFS {
 	return dst
 }
 
-// TestWave2_ParallelRecoveryMatchesSequentialBitForBit populates a cold store
+// this test populates a cold store
 // with >100 sealed blocks, multiple unsealed blocks (including a torn tail),
 // live + orphan + corrupt Jumbo blocks, tombstones, recycled free blocks, and
 // an uncommitted <PageSize file, then recovers cloned copies with

@@ -15,7 +15,8 @@ import (
 )
 
 // ============================================================================
-// B1: Steady-State Mixed (hot DRAM + ~5% cold spill + leases + futures + cancel)
+// steady-state workload with hot items, about 5% cold spill, leases,
+// scheduled items, and cancellations
 // ============================================================================
 
 type b1Params struct {
@@ -375,7 +376,7 @@ func runB1SteadyStateMixed(tb testing.TB, p b1Params) b1Result {
 }
 
 // ============================================================================
-// B2: Burst and Drain (1 heavy pointer -> Tier-1 -> Tier-2 0x10 4 MiB blocks)
+// enqueue and drain a burst on one pointer that spills to 4 MiB 0x10 blocks
 // ============================================================================
 
 type b2Params struct {
@@ -517,7 +518,8 @@ func runB2BurstAndDrain(tb testing.TB, p b2Params) b2Result {
 }
 
 // ============================================================================
-// B3: Many Medium Pointers (Tier-1 64 KiB staging slabs -> 0x11 shared blocks)
+// enqueue across many pointers that spill from 64 KiB staging slabs to
+// shared 0x11 blocks
 // ============================================================================
 
 type b3Params struct {
@@ -697,7 +699,8 @@ func runB3ManyMediumPointers(tb testing.TB, p b3Params) b3Result {
 }
 
 // ============================================================================
-// B4: Midnight Cron Storm (L2 0x12 wheel -> zero-copy fast-forward -> storm promote -> drain)
+// fast-forward the L2 wheel without copying, then promote and drain the
+// scheduled burst from 0x12 blocks
 // ============================================================================
 
 type b4Params struct {
@@ -857,7 +860,8 @@ func runB4MidnightCronStorm(tb testing.TB, p b4Params) b4Result {
 }
 
 // ============================================================================
-// B5: Lazy Cancel and Pop (cold backlog + 50% group/bulk cancels + item cancels)
+// drain a cold backlog after group and bulk operations cancel half of it
+// and individual items are canceled
 // ============================================================================
 
 type b5Params struct {

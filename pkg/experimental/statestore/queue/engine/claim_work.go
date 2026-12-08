@@ -33,7 +33,7 @@ type claimWorkReplayEntry struct {
 }
 
 // ClaimWorkReplayCache is a bounded, thread-safe, primary-local cache of recent
-// non-empty ClaimWork responses keyed by (OwnerID, Seq) (Stage 5 D5).
+// non-empty ClaimWork responses keyed by (OwnerID, Seq).
 //
 // A retry with the same nonce on the same primary returns the exact same
 // claimed items and LeaseTokens while the provisional lease has sufficient
@@ -352,10 +352,10 @@ type ClaimWorkDeps struct {
 	WallAbortCh       <-chan struct{}                   // optional wall-clock safety abort for frozen SimClock local tests
 }
 
-// RunClaimWork executes the shared Stage 5 D5/D6 ClaimWork long-poll loop:
+// RunClaimWork executes the shared ClaimWork long-poll loop:
 //   - optional (OwnerID, Seq) nonce replay lookup/recording for idempotent retries;
 //   - deadline margin and MaxClaimWorkParkSlice capping driven solely by deps.Clock;
-//   - D6 resyncing gate (waits on ReadyHub.ResyncDoneCh without selecting stale state);
+//   - resyncing gate (waits on ReadyHub.ResyncDoneCh without selecting stale state);
 //   - ReadyHub.SelectNext -> inline PromoteDue/UnparkExpired -> pause check ->
 //     Table.ClaimBatch -> version-gated ReadyHub fixups -> WakeOne ->
 //     ReadyHub.WaitForReadyWithAbort.
@@ -520,7 +520,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			return queue.ClaimWorkResp{}, queue.ErrClosed
 		}
 
-		// D6 resync gate: never select from a half-synced ReadyHub during
+		// resync gate: never select from a half-synced ReadyHub during
 		// promotion. Park within the remaining slice until ResyncDoneCh closes.
 		if deps.Hub.IsResyncing() {
 			if noPark || finalCheck {

@@ -335,7 +335,7 @@ type CatchupStartReqMsg struct {
 	// slow link so bulk immutable snapshot files (such as Pebble SSTs) can
 	// transfer without overflowing the live buffer before the final live round.
 	SkipLiveStream bool
-	// PacePrewarm requests Design A3 write pacing during a SkipLiveStream
+	// PacePrewarm requests write pacing during a SkipLiveStream
 	// prewarm pass (used after an unpaced prewarm round was not enough to
 	// shrink the delta below the live-buffer window).
 	PacePrewarm bool

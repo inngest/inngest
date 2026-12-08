@@ -21,7 +21,7 @@
  *     that converges to exact live cold count once dead copies are popped or
  *     trimmed via TrimDeadCold.
  *
- * Five P0 bug classes are encoded as negative-control Bug* constants:
+ * Five bug classes are encoded as negative-control Bug* constants:
  *   1. BugMutateColdOverwritesNewerState
  *      Cold MutateItemByID apply uses a stale pre-stage snapshot without an
  *      ExpectedMutLSN fence, rolling back newer payloadVer/attempt written by
@@ -400,7 +400,7 @@ FinishRefill(r, i) ==
             !.refillArmed   = FALSE]]
        /\ coldCount' = [coldCount EXCEPT ![r] = @ - 1]
      ELSE IF BugRefillResurrectsDeletedItem THEN
-       \* BUG (P0 #3a): ignores concurrent delete/superseded watermark,
+       \* BUG: ignores concurrent delete/superseded watermark,
        \* resurrects into Hot with inTracker = FALSE and double-decrements
        \* coldCount!
        /\ ArenaUsed(r) < MaxArenaCap
@@ -582,7 +582,7 @@ ApplyMutate(r, lsn, rec) ==
       /\ UNCHANGED <<rep, coldCount, deadColdCount, droppedCommittedMutate>>
     ELSE IF isCold THEN
       IF BugRefillDropsCommittedMutate /\ st.inTransitCold THEN
-        \* BUG (P0 #3b): concurrent refill moved item Cold -> Hot between
+        \* BUG: concurrent refill moved item Cold -> Hot between
         \* lookup and st.mu.Lock; apply returns ErrNotFound and silently drops
         \* the committed WAL mutation!
         /\ appliedLSN' = [appliedLSN EXCEPT ![r] = lsn]
@@ -594,7 +594,7 @@ ApplyMutate(r, lsn, rec) ==
                newAt   == IF rec.hasAtMS THEN rec.atMS ELSE st.atMS
                newTier == IF newAt > L0Cutoff THEN "L0" ELSE "Hot"
                newSup  == IF lsn > 1 THEN Max(st.supersededLSN, lsn - 1) ELSE st.supersededLSN
-               \* BUG (P0 #1): when BugMutateColdOverwritesNewerState is TRUE,
+               \* BUG: when BugMutateColdOverwritesNewerState is TRUE,
                \* Cold apply builds the promoted entry from the stale pre-stage
                \* snapshot instead of live state when ReplacePayload is FALSE!
                newVer ==

@@ -2773,7 +2773,7 @@ func TestQueuePipelineConform(t *testing.T) {
 }
 
 // ============================================================================
-// TestQueuePipelineConformFollower: Stage 5 D2/D3 primary + follower conform
+// TestQueuePipelineConformFollower: primary + follower conform
 // ============================================================================
 
 type qpFollowerNode struct {
@@ -3744,7 +3744,7 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 		requireQueuePipelineFollowerConform(t, everystateBin, t.Name(), h.observations)
 	})
 
-	// Follower negative controls: mutate valid Stage 5 follower traces and verify
+	// Follower negative controls: mutate valid follower traces and verify
 	// everystate conform REJECTS each mutation (exit 12 or 20).
 	t.Run("negative_controls", func(t *testing.T) {
 		if len(failoverObs) < 12 || len(installObs) < 8 {

@@ -150,12 +150,12 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"EnginePipeline.cfg:EnginePipeline.tla" \
 		"KVPipeline.cfg:KVPipeline.tla" \
 		"CatchupSession.cfg:CatchupSession.tla" \
-		"CatchupSession_DesignA3_FalsePacing.cfg:CatchupSession.tla:-lncheck final" \
+		"CatchupSession_ReplayFasterThanWrites.cfg:CatchupSession.tla:-lncheck final" \
 		"CatchupSession_PrewarmOnOverflow.cfg:CatchupSession.tla:-lncheck final" \
 		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
 		"RaftMembership_DiscoveryExpect2.cfg:RaftMembership.tla" \
-		"RaftMembership_DesignF1F2Join.cfg:RaftMembership.tla" \
-		"RaftMembership_DesignF3.cfg:RaftMembership.tla" \
+		"RaftMembership_JoinWithFreshID.cfg:RaftMembership.tla" \
+		"RaftMembership_JoinWithExistingID.cfg:RaftMembership.tla" \
 		"RaftMembership_AddressReuse.cfg:RaftMembership.tla" \
 		"RaftMembership_DiscoveryLiveness.cfg:RaftMembership.tla:-lncheck final" \
 		"RaftMembership_DesignNoVoteGuard.cfg:RaftMembership.tla" \
@@ -205,11 +205,11 @@ statestore-tla-slow: ## Model-check the statestore TLA+ specs that take more tha
 	@set -e; cd $(STATESTORE_SPEC_DIR); \
 	for pair in \
 		"SharedWALReclaim_IfFollowerFenceEnds.cfg:SharedWALReclaim.tla" \
-		"SharedWALReclaim_DesignA1.cfg:SharedWALReclaim.tla" \
-		"SharedWALReclaim_DesignA1_ShrinkStuckInSync.cfg:SharedWALReclaim.tla" \
-		"CatchupSession_DesignA3.cfg:CatchupSession.tla:-deadlock -lncheck final" \
-		"CatchupSession_DesignA3_BudgetExpires.cfg:CatchupSession.tla:-deadlock -lncheck final" \
-		"CatchupSession_DesignA3_WriteGeReplay.cfg:CatchupSession.tla:-deadlock -lncheck final" \
+		"SharedWALReclaim_FencedFollowerEscalation.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_ShrinkStuckInSyncFollower.cfg:SharedWALReclaim.tla" \
+		"CatchupSession_WritePacing.cfg:CatchupSession.tla:-deadlock -lncheck final" \
+		"CatchupSession_PaceOnReplayBudgetExpiry.cfg:CatchupSession.tla:-deadlock -lncheck final" \
+		"CatchupSession_WritesKeepUpWithReplay.cfg:CatchupSession.tla:-deadlock -lncheck final" \
 		"StateStoreProtocol_DiskLossNoPromoteCheck.cfg:StateStoreProtocol.tla" \
 		"RaftMembership.cfg:RaftMembership.tla" \
 		"RaftMembership_Liveness.cfg:RaftMembership.tla:-lncheck final" \
@@ -234,7 +234,7 @@ statestore-tla-known: ## Verify each statestore TLA+ known-limitation cfg still 
 		"CatchupSession_LiveStreamRate.cfg:CatchupSession.tla" \
 		"CatchupSession_SlowReplay.cfg:CatchupSession.tla" \
 		"SharedWALReclaim_OpenFencedForever.cfg:SharedWALReclaim.tla" \
-		"SharedWALReclaim_DesignA1_InSyncFenceForever.cfg:SharedWALReclaim.tla" \
+		"SharedWALReclaim_InSyncFenceForever.cfg:SharedWALReclaim.tla" \
 		"RaftMembership_OpenRemovedRejoin.cfg:RaftMembership.tla" \
 		"RaftMembership_OpenJoinRemoveRace.cfg:RaftMembership.tla"; do \
 		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \

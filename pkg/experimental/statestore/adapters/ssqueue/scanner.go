@@ -248,7 +248,7 @@ func (s *Shard) runClusterShardLoop(
 			maxItems = min(batchCap, max(1, int(avail)))
 		}
 
-		// Cluster ClaimWork is always provisional on the wire (Stage 5 D5) so
+		// Cluster ClaimWork is always provisional on the wire so
 		// lost responses expire within the 2s provisional TTL even when
 		// CapacityManager is nil.
 		resp, err := s.client.ClaimWork(ctx, ClaimWorkReq{
@@ -430,7 +430,7 @@ func (s *Shard) processClaimedBatch(
 		// 2a. Check replicated scope pause (unclaim without parking so
 		// UnpauseScope resumes immediately; fail closed on RPC error). In
 		// cluster mode, ClaimBatch apply on the primary already enforces scope
-		// pauses (D11), avoiding 4 extra client-side IsScopePaused RPCs per item.
+		// pauses, avoiding 4 extra client-side IsScopePaused RPCs per item.
 		// finalize pointers are immune to scope pause.
 		if !isCluster && !stqueue.IsFinalizePointer(ptr) {
 			paused, pauseErr := s.isPointerScopePaused(ctx, ptr)
@@ -513,12 +513,12 @@ func (s *Shard) processClaimedBatch(
 		}
 
 		// 6. Confirm the provisional lease (clears awaitingConfirm deferral on readyHub).
-		// In cluster mode ClaimWork is always provisional (D5), so every item is
+		// In cluster mode ClaimWork is always provisional, so every item is
 		// confirmed even when CapacityManager is nil.  in embedded mode with
 		// CapacityManager == nil, non-provisional FinalizeOnEmpty Start items must
 		// still run ConfirmLease so queueengine.Table opts the run into runTracker.
 		// use the server-committed lease expiry rather than recomputing from the
-		// local clock (D11).
+		// local clock.
 		needsConfirm := ci.Provisional || isCluster ||
 			(ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && ci.Flags&stqueue.ItemFlagFinalize == 0)
 		if needsConfirm {

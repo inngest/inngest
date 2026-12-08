@@ -410,7 +410,7 @@ func TestReadyHub_TableSyncReadyHubConcurrent(t *testing.T) {
 	var resyncCount atomic.Int64
 	var wg sync.WaitGroup
 
-	// Concurrent D6 resync loop: hammers Table.SyncReadyHub(hub) under
+	// Concurrent resync loop: hammers Table.SyncReadyHub(hub) under
 	// coldGateMu [17] -> cmu [18] -> QueueStripe [19] / QueueReady [36]
 	// while writers concurrently enqueue and emit ReadyEvents under cmu [18] -> QueueReady [36].
 	wg.Add(1)

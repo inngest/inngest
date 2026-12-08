@@ -18,12 +18,11 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-// TestRunIndexBudgetSoftPressureAllowsFreeSlotReuse is a structural regression
-// test for P0-5: when the shared RunIndexBudget is >= 85% (SoftPressure),
-// deleting runs down to ~40% occupancy (above ShrinkIdleSprigs's 25% shrink
-// threshold) MUST NOT permanently lock out CreateRecord into sprigs that
-// already have free slots (0 new budget bytes), while attempting to grow past
-// already-allocated sprig capacity still rejects with ErrIndexBudgetSoftLimit.
+// TestRunIndexBudgetSoftPressureAllowsFreeSlotReuse checks CreateRecord with
+// the shared RunIndexBudget at 85% or more.  deleting runs to about 40%
+// occupancy leaves sprigs above the 25% shrink threshold, but CreateRecord
+// can reuse free slots that need no new budget bytes.  growth past the
+// allocated capacity still returns ErrIndexBudgetSoftLimit.
 func TestRunIndexBudgetSoftPressureAllowsFreeSlotReuse(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
@@ -125,7 +124,8 @@ func TestRunIndexBudgetSoftPressureAllowsFreeSlotReuse(t *testing.T) {
 	verifyRunIndexInvariants(t, eng.index)
 }
 
-// TestColdDefragSustainsMultiBlockChurn is a structural regression test for P1-1:
+// TestColdDefragSustainsMultiBlockChurn checks cold defrag under sustained writes.
+//
 //   - runMaintenanceOnce defrags multiple eligible sealed cold blocks per tick
 //     (bounded by defaultMaxDefragBlocksPerTick and defaultDefragTickTimeBudget)
 //     so sustained churn stays bounded instead of leaking at 0.8 MiB/s.
@@ -332,12 +332,10 @@ func TestColdDefragSustainsMultiBlockChurn(t *testing.T) {
 	})
 }
 
-// TestNeedsCatchupShardDoesNotPinSharedWAL is a structural regression test for
-// P0-3 (Engine side): when Shard A and Shard B share a NodeWALCoordinator +
-// WAL, latching Shard A needsCatchup=true MUST release Shard A's shared WAL
-// floor so sealed WAL segments are reclaimed for Shard B instead of pinning
-// the node WAL until ENOSPC. Once Shard A later completes ResetFromColdSnapshot,
-// it MUST re-register cleanly so its new post-catchup WAL segments ARE pinned.
+// TestNeedsCatchupShardDoesNotPinSharedWAL checks two shards on the same
+// NodeWALCoordinator and WAL.  setting needsCatchup on shard A releases its
+// WAL floor so shard B can reclaim sealed segments before the disk fills.
+// ResetFromColdSnapshot registers shard A again and pins its new WAL segments.
 func TestNeedsCatchupShardDoesNotPinSharedWAL(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
@@ -493,11 +491,10 @@ func TestNeedsCatchupShardDoesNotPinSharedWAL(t *testing.T) {
 	}
 }
 
-// TestTombFlushPassReleasesWaitersBeforeRecycleFreedBlocks is a structural
-// regression test for P2-4: foreground DeleteRecord waiters blocked in
-// waitTombFlushPass() MUST be released as soon as tombstones are flushed,
-// BEFORE RecycleFreedBlocks() finishes potentially slow Jumbo block truncation
-// / recycling I/O.
+// TestTombFlushPassReleasesWaitersBeforeRecycleFreedBlocks checks that
+// waitTombFlushPass releases DeleteRecord callers when the tombstones are
+// flushed.  the callers can finish while RecycleFreedBlocks truncates and
+// recycles jumbo blocks.
 func TestTombFlushPassReleasesWaitersBeforeRecycleFreedBlocks(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
@@ -649,8 +646,9 @@ func (f *failInstallMarkerFS) Open(name string) (sys.File, error) {
 	return f.FileStore.Open(name)
 }
 
-// TestEngineStructuralReleaseWALRequiresDurableInstallMarker is a structural
-// regression test for CRITICAL #2:
+// TestEngineStructuralReleaseWALRequiresDurableInstallMarker checks when
+// releaseSharedWALForCatchup can forget a shard.
+//
 //   - releaseSharedWALForCatchup MUST verify install.inprogress is durably on
 //     disk before calling walCoord.ForgetShard.
 //   - If needsCatchup is latched while install.inprogress is missing,

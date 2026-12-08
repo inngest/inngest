@@ -8,7 +8,7 @@ import (
 
 // MaxQueueBulkResponseBytes is the maximum encoded wire payload size (32 MiB)
 // for bulk list/peek queue responses (PeekPointer, ListPointers, ReadyPointers,
-// ItemsByGroup), kept strictly below tcp.MaxBulkFrameBytes (40 MiB) per D12.
+// ItemsByGroup), kept below tcp.MaxBulkFrameBytes (40 MiB).
 // Responses stop before exceeding this ceiling while always returning at least
 // one item for forward progress.
 const MaxQueueBulkResponseBytes = 32 << 20
@@ -39,7 +39,7 @@ type QueueEnqueueReq struct {
 	Req    stqueue.EnqueueReq
 }
 
-// QueueEnqueueResp carries the enqueue result. Per D7, ExistingGroupID (and
+// QueueEnqueueResp carries the enqueue result. ExistingGroupID (and
 // ItemIDHash) are preserved on the wire even when Err.Code ==
 // WireErrQueueDuplicateItem.
 type QueueEnqueueResp struct {

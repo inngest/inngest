@@ -873,7 +873,7 @@ func TestQueueShardResyncSerializationLegacyPinCloseAndFollowerClosedNoLatch(t *
 	require.NoError(t, err)
 
 	// 1. Rapid concurrent Fence/Unfence/UnfenceFollower flapping must never
-	// leave ReadyHub stuck resyncing or spawn unbounded resync goroutines (A-P1-7 / H2).
+	// leave ReadyHub stuck resyncing or spawn unbounded resync goroutines.
 	var flapWG sync.WaitGroup
 	for g := range 4 {
 		flapWG.Add(1)
@@ -915,13 +915,13 @@ func TestQueueShardResyncSerializationLegacyPinCloseAndFollowerClosedNoLatch(t *
 	require.NoError(t, qs.FlushPendingReplicatedContext(ctx))
 
 	// 2. PinSnapshot via legacy API without calling unpin; Close() MUST invoke
-	// all remaining legacy pin unpin callbacks (C-P1-8).
+	// all remaining legacy pin unpin callbacks.
 	require.NoError(t, qs.FlushForSnapshot(ctx, barrierLSN, 0))
 	_, _, _, pinErr := qs.PinSnapshot(barrierLSN)
 	require.NoError(t, pinErr)
 	require.NotZero(t, qs.MinActiveSnapLSN())
 
-	// 3. S-P1-3: Follower.HandleBatch on a closed QueueShard must NOT latch
+	// 3. Follower.HandleBatch on a closed QueueShard must NOT latch
 	// applyDiverged or needsCatchup on heartbeat/overlap ApplyReplicatedWithCommit(nil, commitLSN).
 	f := NewFollower(shardID, qs, clk)
 	f.mu.Lock()

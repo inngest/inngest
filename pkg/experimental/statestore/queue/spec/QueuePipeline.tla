@@ -81,7 +81,7 @@
  *   primaryAppliedLSN
  *                    primary Table.AppliedLSN() (equals commitLSN in normal mode;
  *                    checked on failover to ensure new primary drained pending apply)
- *   fol              Stage 5 D2/D3 replicated follower QueueShard state:
+ *   fol              replicated follower QueueShard state:
  *                    durable WAL suffix (wal), followerCommittedLSN (commitLSN),
  *                    followerPersistedCommitLSN (persistedCommit),
  *                    followerAppliedLSN (appliedLSN), volatile DRAM (dramHot),
@@ -168,7 +168,7 @@
  * each Bug constant TRUE adds one wrong behaviour.  with every Bug constant
  * FALSE the spec is the intended design, and everystate must find no error.
  *   QueuePipeline.cfg            single-shard pipeline, every Bug constant FALSE.
- *   QueuePipeline_Follower.cfg   Stage 5 D2/D3 follower + failover, every Bug FALSE.
+ *   QueuePipeline_Follower.cfg   follower + failover, every Bug FALSE.
  *   QueuePipeline_Bug<Name>.cfg  one Bug constant TRUE.  everystate must fail (exit 12).
  *
  * run model checks with everystate
@@ -184,7 +184,7 @@ EXTENDS Naturals, Integers, Sequences, FiniteSets
 
 CONSTANTS
   MaxLSN,
-  EnableFollower,                          \* enable Stage 5 D2/D3 follower + failover actions
+  EnableFollower,                          \* enable follower + failover actions
   MaxFailovers,                            \* max primary->follower promotions (0 when ~EnableFollower)
   BugClaimUncommitted,                     \* StageClaim claims an uncommitted item from overlay
   BugColdSpillAbovePersistedCommit,        \* SpillToCold writes an item with enqLSN > persistedCommit
@@ -1169,7 +1169,7 @@ CompleteSnapshotInstall ==
                  failoverCount, committedLog>>
 
 -----------------------------------------------------------------------------
-\* Stage 5 D2/D3 replicated follower, off-ack arena pressure, independent cold
+\* replicated follower, off-ack arena pressure, independent cold
 \* persist/spill/checkpoint, snapshot install from different cold layout,
 \* follower startup quarantine, and failover promotion.
 
@@ -1287,7 +1287,7 @@ FollowerSpillToCold ==
                !.dramHot = [fol.dramHot EXCEPT !.inCold = TRUE]]
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
-\* FollowerApplierRecover models Shard.runApplierStep (D2 background applier):
+\* FollowerApplierRecover models Shard.runApplierStep (background applier):
 \* when ErrArenaFull blocks DRAM apply (or appliedLSN < commitLSN), the applier
 \* (1) persists min(commitLSN, Len(fol.wal)), (2) spills committed hot item for
 \* arena headroom (strictly <= fol.persistedCommit), and (3) retries Table.Apply
@@ -1551,7 +1551,7 @@ FollowerCrashAndRecover ==
   /\ UNCHANGED <<primaryNonFolVars, failoverCount, committedLog>>
 
 \* FollowerWALExternalLoss models follower WAL loss or reset while local cold
-\* files remain on disk (fol.cold.maxLSN > 0), triggering Stage 5 D3 startup
+\* files remain on disk (fol.cold.maxLSN > 0), triggering startup
 \* quarantine.
 FollowerWALExternalLoss ==
   /\ EnableFollower
@@ -1810,7 +1810,7 @@ ColdIndexMatchesCommittedCold ==
    /\ coldDisk.segHasItem /\ ~coldDisk.ckptPopped) =>
     coldDisk.idxState = "committed"
 
-\* 15. (Stage 5 D2/D3) follower cold segments and 0x13 checkpoints never hold
+\* 15. follower cold segments and 0x13 checkpoints never hold
 \*     an LSN above follower's OWN persistedCommit or above follower's WAL tip
 \*     (ColdHighLSN <= DurableLSN after recovery/quarantine).
 FollowerNothingOutsideWALAbovePersistedCommit ==
@@ -1820,7 +1820,7 @@ FollowerNothingOutsideWALAbovePersistedCommit ==
     /\ fol.cold.ckptLSN <= fol.persistedCommit
     /\ fol.cold.ckptLSN <= Len(fol.wal)
 
-\* 16. (Stage 5 D2) follower applies committed records strictly in LSN order
+\* 16. follower applies committed records strictly in LSN order
 \*     with no double-apply and no out-of-order apply; follower DRAM matches
 \*     Eval(fol.wal, fol.appliedLSN) and watermarks stay ordered.
 FollowerAppliedEqualsLogPrefix ==
@@ -1830,13 +1830,13 @@ FollowerAppliedEqualsLogPrefix ==
     /\ fol.persistedCommit <= fol.commitLSN
     /\ ItemMatchesEval(fol.dramHot, Eval(fol.wal, fol.appliedLSN))
 
-\* 17. (Stage 5 D2) transient ErrArenaFull on the follower never marks the
+\* 17. transient ErrArenaFull on the follower never marks the
 \*     follower diverged / needing catchup; the follower keeps acking off the
 \*     disk-spill path while the background applier persists + spills + retries.
 FollowerArenaFullNeverDiverges ==
   EnableFollower => ~fol.applyDiverged
 
-\* 18. (Stage 5 D2) an unfenced primary (including immediately after failover
+\* 18. an unfenced primary (including immediately after failover
 \*     promotion) ALWAYS has AppliedLSN >= committedLSN and matches the
 \*     committed WAL prefix (FlushPendingReplicated drained before unfence).
 PrimaryAppliedCoversCommitted ==
@@ -1844,7 +1844,7 @@ PrimaryAppliedCoversCommitted ==
     /\ primaryAppliedLSN = commitLSN
     /\ ItemMatchesEval(dramHot, Eval(wal, commitLSN))
 
-\* 19. (Stage 5 failover) committed items are never lost across failover: the
+\* 19. committed items are never lost across failover: the
 \*     active primary's WAL always contains the full cluster committed prefix.
 CommittedPrefixNeverLostAcrossFailover ==
   (EnableFollower /\ ~mustCatchup /\ quarPhase = "none") =>
@@ -1852,7 +1852,7 @@ CommittedPrefixNeverLostAcrossFailover ==
     /\ Len(wal) >= quorumCommit
     /\ SubSeq(wal, 1, quorumCommit) = committedLog
 
-\* 20. (Stage 5 D3) once the follower enters startup quarantine (coldHighLSN >
+\* 20. once the follower enters startup quarantine (coldHighLSN >
 \*     durableLSN on WAL loss or reset), repeated crashes never clear
 \*     fol.needsCatchup until snapshot install completes.
 FollowerInstallMarkerSurvivesCrash ==

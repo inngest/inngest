@@ -176,7 +176,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			t.Fatalf("seed AppendFIFO: %v", err)
 		}
 
-		// Wave 1: unflushed 0x10 dedicated RAM buffer (multi-page + partial open page).
+		// batch 1: unflushed 0x10 dedicated RAM buffer (multi-page + partial open page).
 		var wave1 []ColdItem
 		for i := 0; i < 6; i++ {
 			wave1 = append(wave1, makeTestItem(uint64(10+i), ptr, now+int64(10+i), now, uint64(10+i), 3000))
@@ -208,7 +208,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			assertItemsEqual(t, got, want)
 		}
 
-		// Partially flush wave 1 (incremental 4 KiB pages, NOT sealed).
+		// Partially flush batch 1 (incremental 4 KiB pages, NOT sealed).
 		if err := s.FlushUpTo(ctx, 1, 100); err != nil {
 			t.Fatalf("FlushUpTo wave1: %v", err)
 		}
@@ -220,7 +220,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 		}
 		s.mu.Unlock()
 
-		// Read wave1 immediately after partial flush (curPageOff == 0).
+		// Read batch 1 immediately after partial flush (curPageOff == 0).
 		for i, want := range wave1 {
 			got, ok, err := s.ReadItemAt(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, 0, 0, hints1[i])
 			if err != nil || !ok {
@@ -229,7 +229,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			assertItemsEqual(t, got, want)
 		}
 
-		// Wave 2: append more unflushed items onto the SAME partially flushed 0x10 dedicated RAM buffer.
+		// batch 2: append more unflushed items onto the SAME partially flushed 0x10 dedicated RAM buffer.
 		var wave2 []ColdItem
 		for i := 0; i < 5; i++ {
 			wave2 = append(wave2, makeTestItem(uint64(20+i), ptr, now+int64(20+i), now, uint64(20+i), 2500))
@@ -242,7 +242,7 @@ func TestReadItemAtAllStorageStates(t *testing.T) {
 			t.Fatalf("expected wave2 in same 0x10 block %d, got %d", hints1[0].BlockID, hints2[0].BlockID)
 		}
 
-		// Verify BOTH flushed-page items (wave1) and unflushed-page items (wave2) read cleanly.
+		// Verify BOTH flushed-page items (batch 1) and unflushed-page items (batch 2) read cleanly.
 		for i, want := range wave1 {
 			got, ok, err := s.ReadItemAt(ctx, 1, ptr, want.ItemIDHash, want.EnqueueLSN, 0, 0, hints1[i])
 			if err != nil || !ok {
@@ -880,7 +880,7 @@ func TestPeekFIFONonDestructiveAndConservation(t *testing.T) {
 			var ptr = PointerHashFromUint64(44)
 
 			var all []ColdItem
-			// Wave 1: flushed disk 0x11
+			// batch 1: flushed disk 0x11
 			var w1 []ColdItem
 			for i := 0; i < 6; i++ {
 				at := now + int64(500-i*20)
@@ -898,7 +898,7 @@ func TestPeekFIFONonDestructiveAndConservation(t *testing.T) {
 				t.Fatalf("FlushUpTo w1: %v", err)
 			}
 
-			// Wave 2: open RAM 0x10 dedicated buffer (partially flushed + unflushed)
+			// batch 2: open RAM 0x10 dedicated buffer (partially flushed + unflushed)
 			var w2 []ColdItem
 			for i := 0; i < 4; i++ {
 				at := now + int64(300-i*40)

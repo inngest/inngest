@@ -167,7 +167,7 @@ CONSTANTS
   BugScavengeIgnoresRenewal,                  \* ApplyScavenge skips now >= expiresAt re-check, evicting renewed lease
   BugClaimIgnoresConcurrentPark,              \* ApplyClaim skips ~parked re-check, claiming while parked
   BugUnparkWipesFreshPark,                    \* ApplyConditionalUnpark skips now >= parkedUntil re-check, wiping a fresh park
-  BugClaimIgnoresPausedScope,                 \* ClaimBatch ignores scopePaused and claims items from a paused scope (P0 #4)
+  BugClaimIgnoresPausedScope,                 \* ClaimBatch ignores scopePaused and claims items from a paused scope
   BugReadyOnlyHidesNonReadyWork,              \* ListPointers lists only ready pointers and hides parked, leased, and future work
   BugUnleasedDeleteLosesIdempotency,          \* unleased Delete adds its seen ring entry in memory only, so a restart loses it
   BugProvisionalLeaseLeaksOnCancelOrScavenge, \* provisional lease count leaks when a provisional lease is scavenged or canceled
@@ -2271,7 +2271,7 @@ NoClaimWhileParked ==
 NoPrematureUnpark ==
   ~prematureUnparkOccurred
 
-\* 13. ApplyClaim never commits a claim while any ancestor scope is paused (P0 #4).
+\* 13. ApplyClaim never commits a claim while any ancestor scope is paused.
 InvPausedScopeNeverClaimed ==
   ~claimedWhilePaused
 

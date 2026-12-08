@@ -22,7 +22,7 @@ import (
 )
 
 // ============================================================================
-// 1. [S-P0-1] NotifyPersistedCommit & PersistCommit pin Table safely
+// 1. NotifyPersistedCommit & PersistCommit pin Table safely
 // ============================================================================
 
 func TestAuditWave2_NotifyAndPersistCommitPinTable(t *testing.T) {
@@ -107,7 +107,7 @@ func TestAuditWave2_NotifyAndPersistCommitPinTable(t *testing.T) {
 }
 
 // ============================================================================
-// 2. [S-P0-2] PopFIFO & AdvanceWheel* latch Table.LastColdError & Shard.UnhealthyError
+// 2. PopFIFO & AdvanceWheel* latch Table.LastColdError & Shard.UnhealthyError
 // ============================================================================
 
 type failingColdStore struct {
@@ -250,7 +250,7 @@ func TestAuditWave2_ColdPopAndAdvanceWheelLatchErrors(t *testing.T) {
 }
 
 // ============================================================================
-// 4. [S-P0-4] drainCommittedLocked never skips undecodable replicated records
+// 4. drainCommittedLocked never skips undecodable replicated records
 // ============================================================================
 
 func TestAuditWave2_DrainCommittedUndecodableRecordDoesNotSkip(t *testing.T) {
@@ -316,7 +316,7 @@ func TestAuditWave2_DrainCommittedUndecodableRecordDoesNotSkip(t *testing.T) {
 }
 
 // ============================================================================
-// 5. [S-P0-5 + S-P2-4] Checkpoint fails on arena read error & restores sentinels
+// 5. Checkpoint fails on arena read error & restores sentinels
 // ============================================================================
 
 func TestAuditWave2_CheckpointFailsOnArenaReadErrorAndRestoresSentinels(t *testing.T) {
@@ -718,7 +718,7 @@ func TestAuditWave2_LeaseToken44BitWraparoundGuard(t *testing.T) {
 }
 
 // ============================================================================
-// 8. [S-P1-7] Server-side NowMS clamping across reads, maint, and RunClaimWork
+// 8. Server-side NowMS clamping across reads, maint, and RunClaimWork
 // ============================================================================
 
 func TestAuditWave2_ServerNowMSClampingAcrossReadsMaintAndClaimWork(t *testing.T) {
@@ -954,7 +954,7 @@ func (s *selectiveQuarSizeVFS) Stat(name string) (vfs.FileInfo, error) {
 }
 
 // ============================================================================
-// 10. [F1] Transient ColdIndex GetItem error inside Apply retries without
+// 10. Transient ColdIndex GetItem error inside Apply retries without
 //          permanently fencing or poisoning UnhealthyError, while persistent
 //          failures still escalate to fatal after bounded retries.
 // ============================================================================

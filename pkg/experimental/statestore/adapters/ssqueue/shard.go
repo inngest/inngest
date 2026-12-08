@@ -116,7 +116,7 @@ func NewEmbedded(dir string, opts ...Option) (*Shard, error) {
 	return s, nil
 }
 
-// NewCluster creates an ssqueue.Shard over a replicated Stage 5 QueueClient
+// NewCluster creates an ssqueue.Shard over a replicated QueueClient
 // and KVBackend. Both a queue client and a KV backend (either passed directly
 // or via WithKV) are required; NewCluster never falls back to a local MemKV.
 func NewCluster(qClient QueueClient, kvBackend KVBackend, opts ...Option) (*Shard, error) {
@@ -795,7 +795,7 @@ func isMutationOutcomeUnknown(err error) bool {
 // single item was concurrently canceled or scavenged, this falls back to
 // per-item UnclaimAndPark (ignoring individual ErrInvalidLease) followed by
 // ParkBucket so healthy sibling leases never leak. On ErrMutationOutcomeUnknown
-// it stops immediately and lets the 2s provisional lease TTL clean up (D11).
+// it stops immediately and lets the 2s provisional lease TTL clean up.
 func (s *Shard) unclaimItemsBestEffort(ctx context.Context, ptr stqueue.PointerKey, items []stqueue.AckLeaseReq, parkWakeAtMS, parkTTLMS int64) {
 	if len(items) == 0 {
 		if parkWakeAtMS > 0 || parkTTLMS > 0 {
@@ -1818,10 +1818,10 @@ func (s *Shard) peekPartitionItems(ctx context.Context, scope queue.Scope, parti
 	return out, nil
 }
 
-// forEachPointerStoredItem paginates through every stored item on ptr within
-// [fromMS, untilMS] using PeekPointer keyset cursors (AfterAtMS, AfterItemIDHash),
-// without truncating at AbsoluteQueuePeekMax or at <32 MiB wire response caps
-// (D11/D12), and with O(1) cursor state even across large tied-timestamp runs.
+// forEachPointerStoredItem reads every item on ptr within [fromMS, untilMS].
+// AbsoluteQueuePeekMax and the wire response cap of less than 32 MiB limit
+// each page.  the PeekPointer cursor uses AfterAtMS and AfterItemIDHash to
+// keep O(1) cursor state even when many items have the same timestamp.
 func (s *Shard) forEachPointerStoredItem(
 	ctx context.Context,
 	ptr stqueue.PointerKey,

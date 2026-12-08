@@ -986,7 +986,7 @@ func TestAutoVoterReplacePrunesRemovedNonvoter(t *testing.T) {
 }
 
 // TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters verifies
-// CRITICAL #1: voterOpMu serializes ReplaceVoter against voterAutoReplaceLoop's
+// voterOpMu serializes ReplaceVoter against voterAutoReplaceLoop's
 // degraded-2-voter promotion so even when ReplaceVoter pauses at the 2-voter
 // window ("old_removed") and autoReplaceWake fires repeatedly, voter count
 // NEVER exceeds 3 (never creates a 4-voter quorum) and Election Safety holds.
@@ -1131,7 +1131,7 @@ func TestConcurrentReplaceVoterAndAutoPromoteNeverExceedsThreeVoters(t *testing.
 }
 
 // TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster verifies
-// CRITICAL #1: when Raft is already degraded to 2 voters, discover.go
+// when Raft is already degraded to 2 voters, discover.go
 // addJoiningMember MUST refuse to evict a voter on Raft address reuse so Raft
 // can NEVER drop from 2 voters to 1 voter.
 func TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster(t *testing.T) {
@@ -1221,7 +1221,7 @@ func TestDiscoverAddressReuseRefusesEvictionOnDegradedTwoVoterCluster(t *testing
 	require.Equal(t, 2, voters)
 }
 
-// TestAutoVoterReplaceReconcilesStaleVoterMetadata verifies MEDIUM #4: when an
+// TestAutoVoterReplaceReconcilesStaleVoterMetadata verifies when an
 // active Raft voter has Table.Nodes[id].Voter == false (for example after a
 // pre-registration promotion or transient Propose failure during promotion),
 // checkAutoVoterReplace idempotently reconciles Table.Nodes[id].Voter to true.

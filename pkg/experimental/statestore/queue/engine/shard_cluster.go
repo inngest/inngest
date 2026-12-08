@@ -1450,7 +1450,7 @@ func (s *Shard) TruncateWALAnchor(targetTerm, targetLSN, targetHash uint64) erro
 }
 
 // ============================================================================
-// Snapshot Flush & Checkpoint Cut Fallback (D9)
+// Snapshot Flush & Checkpoint Cut Fallback
 // ============================================================================
 
 func (s *Shard) persistForCheckpointCut(applied uint64) (uint64, error) {
@@ -1613,7 +1613,7 @@ func (s *Shard) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64) e
 }
 
 // ============================================================================
-// Startup Quarantine Helpers (D3)
+// Startup Quarantine Helpers
 // ============================================================================
 
 // handleMarkedStartupLocked finishes quarantining any remaining cold blocks

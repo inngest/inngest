@@ -189,7 +189,7 @@ func TestRequeueLastMutLSNSafeSpill_SnapshotLSN_And_TruncateFloor(t *testing.T) 
 		}
 		// PinSnapshotWithHandle(ckpt1) with a concurrent spill (coldMax > hotCkptLSN
 		// and coldMax <= durableLSN) cuts a checkpoint under coldGateMu instead of
-		// flaking with ErrSnapshotTooNew (D9)!
+		// flaking with ErrSnapshotTooNew!
 		_, actualLSN, files, unpin, err := env.sh.PinSnapshotWithHandle(ckpt1)
 		if err != nil {
 			t.Fatalf("PinSnapshotWithHandle(ckpt1) with concurrent spill: %v", err)

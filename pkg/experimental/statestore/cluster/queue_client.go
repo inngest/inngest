@@ -82,7 +82,7 @@ func (c *Client) QueueShardIDs() []uint32 {
 }
 
 // callQueue routes a queue shard RPC via routeFn, enforcing the local
-// tcp.MaxBulkFrameBytes size check before sending (D12), mapping
+// tcp.MaxBulkFrameBytes size check before sending, mapping
 // ErrWrongShard && routeMissing to ErrShardNotFound, and retrying transient
 // stqueue.ErrOverlayFull responses with backoff because overlay rejection
 // happens before WAL staging and leaves no side effects.
@@ -187,7 +187,7 @@ func (c *Client) callQueueLease(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// QueueShardIDs is fixed at cluster init (D4). Validate the embedded
+	// QueueShardIDs is fixed at cluster init. Validate the embedded
 	// 20-bit shard ID against the cached table (performing at most one refresh
 	// if the table is not yet cached) so forged or corrupted lease tokens never
 	// thrash the coordinator on every call.
@@ -220,7 +220,7 @@ func (c *Client) callQueueLease(
 
 // QueueEnqueue enqueues one item on the queue shard owning req.Pointer.Scope.L4.
 // When the item is a live duplicate, QueueEnqueue returns both the existing
-// item's ExistingGroupID (and ItemIDHash) and stqueue.ErrDuplicateItem (D7).
+// item's ExistingGroupID (and ItemIDHash) and stqueue.ErrDuplicateItem.
 func (c *Client) QueueEnqueue(ctx context.Context, req stqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
 	var resp QueueEnqueueResp
 	err := c.callQueueRoute(
@@ -303,7 +303,7 @@ func (c *Client) QueueClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq)
 }
 
 // QueueClaimWork long-polls shardID for ready work from the highest-priority
-// or earliest-due ready pointer on that shard (Stage 5 D5/D8).
+// or earliest-due ready pointer on that shard.
 //
 // It always routes over the bulk transport lane (CallBulk), forces provisional
 // claims with a 2s default TTL, assigns a stable (OwnerID, Seq) nonce preserved
@@ -530,7 +530,7 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 }
 
 // QueueConfirmLease confirms a provisional lease on the shard encoded in
-// req.LeaseToken >> 44 and returns the server-committed LeaseExpiresAtMS (D11).
+// req.LeaseToken >> 44 and returns the server-committed LeaseExpiresAtMS.
 // ConfirmLease is strictly idempotent for a fixed LeaseToken, so retries across
 // a primary failover safely confirm the same active lease (or return
 // ErrInvalidLease if expired/acked) without cancelling in-flight work.
@@ -568,7 +568,7 @@ func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLease
 
 // QueueExtendLease extends (and optionally confirms) an active lease on the
 // shard encoded in req.LeaseToken >> 44 and returns the server-committed
-// LeaseExpiresAtMS (D11). ExtendLease is strictly idempotent for a fixed
+// LeaseExpiresAtMS. ExtendLease is strictly idempotent for a fixed
 // LeaseToken, so retries across a primary failover safely extend the same
 // active lease (or return ErrInvalidLease if expired/acked) without cancelling
 // in-flight work.
@@ -637,7 +637,7 @@ func (c *Client) QueueAckLease(ctx context.Context, req stqueue.AckLeaseReq) err
 
 // QueueRequeue returns a leased item back into the queue on the shard encoded
 // in req.LeaseToken >> 44. Moving to a NewPointer on a different shard fails
-// with stqueue.ErrInvalidArg (D7).
+// with stqueue.ErrInvalidArg.
 func (c *Client) QueueRequeue(ctx context.Context, req stqueue.RequeueReq) error {
 	var resp QueueRequeueResp
 	err := c.callQueueLease(
@@ -756,7 +756,7 @@ func (c *Client) callQueueShardID(
 // (queueFanoutConcurrency). When cancelOnErr is true (reads), the first shard
 // error cancels sibling RPCs. When cancelOnErr is false (idempotent writes),
 // all shards are attempted so healthy shards converge immediately and any
-// failed shard errors are returned via errors.Join for retry convergence (D7).
+// failed shard errors are returned via errors.Join for retry convergence.
 func fanoutQueueShards[T any](
 	ctx context.Context,
 	shardIDs []uint32,
@@ -843,7 +843,7 @@ func hintGroupScope(ptr *stqueue.PointerKey, groupScope [16]byte) ([16]byte, boo
 // first; on stqueue.ErrNotFound (or when no hint is provided) it falls back to
 // bounded-concurrency scatter-gather across all remaining queue shards.
 //
-// Per D7 error precedence: if no shard finds the item, any transport error,
+// error precedence: if no shard finds the item, any transport error,
 // ErrMutationOutcomeUnknown, or other non-ErrNotFound error wins over
 // stqueue.ErrNotFound from sibling shards.
 func scatterGatherQueue[T any](
@@ -946,7 +946,7 @@ func scatterGatherQueue[T any](
 	return zero, stqueue.ErrNotFound
 }
 
-// --- Extended Queue Client RPCs (D7/D11/D12) ---
+// --- Extended Queue Client RPCs ---
 
 // QueueCommitLease atomically acknowledges req.Ack and enqueues all same-shard
 // follow-up items in req.Next on the shard encoded in req.Ack.LeaseToken >> 44.
@@ -984,7 +984,7 @@ func (c *Client) QueueCommitLease(ctx context.Context, req stqueue.CommitLeaseRe
 
 // QueueCancelItem cancels one item. When req.Pointer.Scope.L4 is non-zero, it
 // routes to the owning queue shard; otherwise it fans out idempotently to all
-// queue shards (D7).
+// queue shards.
 func (c *Client) QueueCancelItem(ctx context.Context, req stqueue.CancelItemReq) error {
 	var zeroScope [16]byte
 	if req.Pointer.Scope.L4 != zeroScope {
@@ -1083,7 +1083,7 @@ func (c *Client) QueueCancelPointer(ctx context.Context, ptr stqueue.PointerKey)
 
 // QueueCancelGroup cancels all items belonging to req.GroupID. When
 // req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
-// when zero, it fans out across all queue shards (D7/D11).
+// when zero, it fans out across all queue shards.
 func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupReq) error {
 	var zeroScope [16]byte
 	if req.GroupScope != zeroScope {
@@ -1152,7 +1152,7 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 
 // QueueBulkCancel installs a BulkCancelRule for [req.StartMS, req.EndMS]. When
 // req.GroupScope is non-zero, it routes to that L4 shard; when zero, it fans
-// out to all queue shards (D7).
+// out to all queue shards.
 func (c *Client) QueueBulkCancel(ctx context.Context, req stqueue.BulkCancelReq) error {
 	if req.EndMS < req.StartMS {
 		return stqueue.ErrInvalidArg
@@ -1253,7 +1253,7 @@ func (c *Client) QueueParkBucket(ctx context.Context, req stqueue.ParkBucketReq)
 }
 
 // QueueWakeGroup unparks req.Pointer or all parked pointers under req.GroupScope
-// on the single queue shard owning that L4 group scope (D7).
+// on the single queue shard owning that L4 group scope.
 func (c *Client) QueueWakeGroup(ctx context.Context, req stqueue.WakeGroupReq) error {
 	var zeroScope [16]byte
 	if req.Pointer == nil && req.GroupScope == zeroScope {
@@ -1342,7 +1342,7 @@ func (c *Client) QueueScavenge(ctx context.Context, req stqueue.ScavengeReq) (st
 // QueueItemsByGroup returns tracked live items for req.GroupID, transparently
 // auto-paginating per shard when a shard response hits MaxQueueBulkResponseBytes.
 // When req.GroupScope is non-zero (authoritative L4 hint), it routes to 1 shard;
-// when zero, it fans out across all queue shards and concatenates items (D7/D11).
+// when zero, it fans out across all queue shards and concatenates items.
 func (c *Client) QueueItemsByGroup(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error) {
 	fetchPages := func(
 		callPage func(ctx context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error,
@@ -1447,7 +1447,7 @@ func (c *Client) QueueItemsByGroup(ctx context.Context, req stqueue.ItemsByGroup
 }
 
 // QueueStats fans out across every queue shard and sums count/byte fields ONLY,
-// leaving per-shard LSNs and AdaptiveKHot zero (D7).
+// leaving per-shard LSNs and AdaptiveKHot zero.
 func (c *Client) QueueStats(ctx context.Context) (stqueue.QueueStats, error) {
 	shardIDs, err := c.queueShardIDs(ctx)
 	if err != nil {
@@ -1506,7 +1506,7 @@ func (c *Client) QueueStats(ctx context.Context) (stqueue.QueueStats, error) {
 }
 
 // QueueGroupSketches fetches DRAM observability sketches for groupScope (L4)
-// from its single owning queue shard (D7).
+// from its single owning queue shard.
 func (c *Client) QueueGroupSketches(ctx context.Context, groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool, error) {
 	var resp QueueGroupSketchesResp
 	err := c.callQueueRoute(
@@ -1540,7 +1540,7 @@ func (c *Client) QueueGroupSketches(ctx context.Context, groupScope [16]byte) (s
 }
 
 // QueueTelemetrySnapshot fans out across all queue shards and merges snapshots
-// via stqueue.MergeTopKSnapshots (D7).
+// via stqueue.MergeTopKSnapshots.
 func (c *Client) QueueTelemetrySnapshot(ctx context.Context, nowMS int64, opts stqueue.TopKOptions) (stqueue.TopKSnapshot, error) {
 	shardIDs, err := c.queueShardIDs(ctx)
 	if err != nil {
@@ -1585,7 +1585,7 @@ func (c *Client) QueueTelemetrySnapshot(ctx context.Context, nowMS int64, opts s
 }
 
 // QueueClientDeathStats fans out across all queue shards and merges snapshots
-// via stqueue.MergeClientDeathSnapshots (D7).
+// via stqueue.MergeClientDeathSnapshots.
 func (c *Client) QueueClientDeathStats(ctx context.Context) (stqueue.ClientDeathSnapshot, error) {
 	shardIDs, err := c.queueShardIDs(ctx)
 	if err != nil {
@@ -1660,7 +1660,7 @@ func (c *Client) QueueInspectBucket(ctx context.Context, ptr stqueue.PointerKey)
 
 // QueueInspectItem inspects one item by ItemIDHash, trying the optional
 // Pointer/GroupScope hint shard first and falling back to scatter-gather on
-// stqueue.ErrNotFound (D7/D11).
+// stqueue.ErrNotFound.
 func (c *Client) QueueInspectItem(ctx context.Context, req stqueue.InspectItemReq) (stqueue.ItemInspection, error) {
 	return scatterGatherQueue(ctx, c, req.Pointer, req.GroupScope, func(sctx context.Context, shardID uint32) (stqueue.ItemInspection, error) {
 		var resp QueueInspectItemResp
@@ -1696,7 +1696,7 @@ func (c *Client) QueueInspectItem(ctx context.Context, req stqueue.InspectItemRe
 }
 
 // QueueSetScopePriority sets or clears dispatch priority. Pointer and L4 forms
-// route to 1 shard; L1..L3 forms fan out idempotently across all shards (D7).
+// route to 1 shard; L1..L3 forms fan out idempotently across all shards.
 func (c *Client) QueueSetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error {
 	var zeroScope [16]byte
 	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelPointer ||
@@ -1775,7 +1775,7 @@ func (c *Client) QueueSetScopePriority(ctx context.Context, req stqueue.SetScope
 }
 
 // QueuePauseScope pauses readiness dispatch for (req.Level, req.ScopeID).
-// ScopeLevelL4 routes to 1 shard; L1..L3 fan out idempotently across all shards (D7).
+// ScopeLevelL4 routes to 1 shard; L1..L3 fan out idempotently across all shards.
 func (c *Client) QueuePauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
 	var zeroScope [16]byte
 	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelL4 || req.ScopeID == zeroScope {
@@ -1849,7 +1849,7 @@ func (c *Client) QueuePauseScope(ctx context.Context, req stqueue.PauseScopeReq)
 }
 
 // QueueUnpauseScope unpauses readiness dispatch for (req.Level, req.ScopeID).
-// ScopeLevelL4 routes to 1 shard; L1..L3 fan out idempotently across all shards (D7).
+// ScopeLevelL4 routes to 1 shard; L1..L3 fan out idempotently across all shards.
 func (c *Client) QueueUnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
 	var zeroScope [16]byte
 	if req.Level < stqueue.ScopeLevelL1 || req.Level > stqueue.ScopeLevelL4 || req.ScopeID == zeroScope {
@@ -1924,7 +1924,7 @@ func (c *Client) QueueUnpauseScope(ctx context.Context, req stqueue.PauseScopeRe
 
 // QueueIsScopePaused reports whether (level, scopeID) is paused. ScopeLevelL4
 // queries 1 shard; L1..L3 fan out across all shards and return true if ANY
-// shard reports paused (D7).
+// shard reports paused.
 func (c *Client) QueueIsScopePaused(ctx context.Context, level uint8, scopeID [16]byte) (bool, error) {
 	var zeroScope [16]byte
 	if level < stqueue.ScopeLevelL1 || level > stqueue.ScopeLevelL4 || scopeID == zeroScope {
@@ -2012,7 +2012,7 @@ func (c *Client) QueueIsScopePaused(ctx context.Context, level uint8, scopeID [1
 
 // QueueGetItem fetches one live item by ItemIDHash, trying the optional
 // Pointer/GroupScope hint shard first and falling back to scatter-gather on
-// stqueue.ErrNotFound (D7/D11).
+// stqueue.ErrNotFound.
 func (c *Client) QueueGetItem(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
 	return scatterGatherQueue(ctx, c, req.Pointer, req.GroupScope, func(sctx context.Context, shardID uint32) (stqueue.StoredItem, error) {
 		var resp QueueGetItemResp
@@ -2049,7 +2049,7 @@ func (c *Client) QueueGetItem(ctx context.Context, req stqueue.GetItemReq) (stqu
 
 // QueuePeekPointer non-destructively reads a bounded sorted slice of items for
 // req.Pointer from its single owning queue shard, returning Truncated when the
-// response hit the < 32 MiB wire ceiling (D7/D12).
+// response hit the < 32 MiB wire ceiling.
 func (c *Client) QueuePeekPointer(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error) {
 	var resp QueuePeekPointerResp
 	err := c.callQueueRoute(
@@ -2086,7 +2086,7 @@ func (c *Client) QueuePeekPointer(ctx context.Context, req stqueue.PeekPointerRe
 }
 
 // QueueScopeStats aggregates per-scope queue counts. ScopeLevelL4 with non-zero
-// scope.L4 routes to 1 shard; L1..L3 fan out across all shards and sum counts (D7).
+// scope.L4 routes to 1 shard; L1..L3 fan out across all shards and sum counts.
 func (c *Client) QueueScopeStats(ctx context.Context, scope stqueue.ScopePath, level uint8) (stqueue.ScopeStatsResp, error) {
 	if level < stqueue.ScopeLevelL1 || level > stqueue.ScopeLevelL4 {
 		return stqueue.ScopeStatsResp{}, nil
@@ -2179,7 +2179,7 @@ func (c *Client) QueueScopeStats(ctx context.Context, scope stqueue.ScopePath, l
 // QueueListPointers lists active pointer summaries matching (scope, level),
 // transparently auto-paginating per shard when a response hits
 // MaxQueueBulkResponseBytes. ScopeLevelL4 with non-zero scope.L4 routes to 1
-// shard; level 0 and L1..L3 fan out across all shards and concatenate summaries (D7).
+// shard; level 0 and L1..L3 fan out across all shards and concatenate summaries.
 func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error) {
 	if level != 0 && (level < stqueue.ScopeLevelL1 || level > stqueue.ScopeLevelL4) {
 		return nil, nil
@@ -2282,7 +2282,7 @@ func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath,
 
 // QueueReadyPointers fans out across all queue shards, transparently
 // auto-paginating per shard when a response hits MaxQueueBulkResponseBytes,
-// and concatenates ready pointer snapshots (D7).
+// and concatenates ready pointer snapshots.
 func (c *Client) QueueReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error) {
 	shardIDs, err := c.queueShardIDs(ctx)
 	if err != nil {
@@ -2348,7 +2348,7 @@ func (c *Client) QueueReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, 
 
 // QueueMutateItemByID mutates or deletes an item by ItemIDHash, trying the
 // optional Pointer/GroupScope hint shard first and falling back to
-// scatter-gather on stqueue.ErrNotFound (D7).
+// scatter-gather on stqueue.ErrNotFound.
 func (c *Client) QueueMutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error {
 	_, err := scatterGatherQueue(ctx, c, req.Pointer, req.GroupScope, func(sctx context.Context, shardID uint32) (struct{}, error) {
 		var resp QueueMutateItemByIDResp

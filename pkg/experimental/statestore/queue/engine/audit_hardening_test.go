@@ -943,7 +943,7 @@ func TestPeekPointer_KeysetCursorTiedTimestampsHotAndCold(t *testing.T) {
 }
 
 // ============================================================================
-// 9. Table.PromoteDue monotonic NowMS clamp (A-P2-9)
+// 9. Table.PromoteDue monotonic NowMS clamp
 // ============================================================================
 
 func TestPromoteDue_MonotonicNowMSClamp(t *testing.T) {

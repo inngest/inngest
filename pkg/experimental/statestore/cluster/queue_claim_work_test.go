@@ -428,8 +428,8 @@ func TestQueueClaimWorkProvisionalExpiryAndFailover(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// 1. ClaimWork with short provisional TTL (even if caller passes Provisional=false,
-	// wire/client forces Provisional=true per D5) and do NOT confirm.
+	// claim with a short lease and leave it unconfirmed.  the cluster client
+	// sends Provisional=true even if the caller passes Provisional=false.
 	firstClaim, err := c.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
 		ClientID:    "prov-worker-1",
 		MaxItems:    2,
@@ -977,7 +977,7 @@ func TestQueueClientNonIdempotentPostSendWrapsOutcomeUnknown(t *testing.T) {
 		require.ErrorIs(t, enqErr, io.ErrUnexpectedEOF)
 		require.Equal(t, int32(1), calls.Load(), "non-idempotent Enqueue must never retry post-send EOF")
 
-		// S-P1-5: CancelPointer and ParkBucket are also non-idempotent.
+		// CancelPointer and ParkBucket are also non-idempotent.
 		calls.Store(0)
 		cpErr := c.QueueCancelPointer(ctx, ptr0)
 		require.ErrorIs(t, cpErr, engine.ErrMutationOutcomeUnknown)

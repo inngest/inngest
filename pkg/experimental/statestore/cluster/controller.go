@@ -829,11 +829,9 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 		return failed
 	}
 
-	// Stuck fenced WAL-pinning follower ShrinkInSync (Item #9).
-	// A fenced InSync follower cannot locally escalate via A1 while still in
-	// InSync; shrink it out of InSync (when len(InSync) > 1 and the primary is
-	// live/open with commit coverage) so A1 local escalation can free the
-	// shared WAL and trigger snapshot recovery.
+	// remove a stuck fenced follower from InSync when another member remains
+	// and the primary is serving and covers the commit point.  once out of
+	// InSync, the follower can release its WAL records and recover by snapshot.
 	for _, shardID := range sortedShardIDs(t) {
 		if syncBudgetExceeded() {
 			break

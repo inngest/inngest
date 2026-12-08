@@ -511,7 +511,7 @@ func benchCreateStateWithEvent(id statev2.ID, eventPayload json.RawMessage) stat
 // BenchmarkCluster2NodeTCPQueueMix mirrors BenchmarkCluster2NodeTCPHotWrite with
 // a 4-replicated-writes-per-job queue lifecycle (Enqueue ~1.2 KiB payload,
 // ClaimWork ~192 B, ConfirmLease ~64 B, AckLease/Delete) over a real 2-node
-// loopback TCP cluster (RF=2, OS WAL with T_wal=2ms) to establish the Stage 5
+// loopback TCP cluster (RF=2, OS WAL with T_wal=2ms) to measure the
 // replicated commit ceiling, logical jobs/s, and p99 latency baseline.
 func BenchmarkCluster2NodeTCPQueueMix(b *testing.B) {
 	// ~1.2 KiB job payload (matching prod ~1,321 B/item proxy).
@@ -620,11 +620,12 @@ func BenchmarkCluster2NodeTCPQueueMix(b *testing.B) {
 	b.Run("1Shard_P512", func(b *testing.B) { runCase(b, 32, true) })
 }
 
-// BenchmarkQueueFlushForSnapshotLockedCut measures the Stage 5 D9 FlushForSnapshot
+// BenchmarkQueueFlushForSnapshotLockedCut measures the FlushForSnapshot
 // locked-cut cost on real OS disk + WAL under continuous concurrent queue load:
 //   - ClusterMode_PersistCommit: AutoPersist=false, measuring wal.PersistCommittedLSN
-//     (the exact wal.ckpt fsync behind WAL-wide ckptMu that D9 holds coldGateMu+cmu
-//     across when the yield loop cannot converge under continuous writes) and
+//     (the wal.ckpt fsync under the WAL-wide ckptMu).  FlushForSnapshot keeps
+//     coldGateMu and cmu locked across that fsync if continuous writes prevent
+//     the yield loop from converging.  this case also measures
 //     observing how often the unlocked FlushAndCheckpoint yield loop gives up.
 //   - AutoPersist_Checkpoint: AutoPersist=true, measuring full FlushAndCheckpoint
 //     (0x13 SyncIO checkpoint) latency and foreground latency under continuous load.

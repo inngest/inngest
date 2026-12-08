@@ -169,7 +169,7 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	ensureTestMeterProvider()
 
-	// Verify D8 bulk handler sizing across default, custom, and non-queue configs.
+	// check the bulk handler count for default, custom, and non-queue configs.
 	defaultQueueTCP := (Config{
 		QueueShardCount: 2,
 	}).transportConfig(logger.VoidLogger())

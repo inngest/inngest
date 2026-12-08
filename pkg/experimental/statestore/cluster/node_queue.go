@@ -43,7 +43,7 @@ const (
 	// cold storage maintenance passes.
 	DefaultQueueMaintInterval = 1 * time.Second
 	// DefaultClaimWorkLimit is the default node-wide concurrent ClaimWork
-	// long-poll admission limit (D8).
+	// long-poll admission limit.
 	DefaultClaimWorkLimit = 512
 
 	queueLoopConcurrency    = 8
@@ -128,7 +128,7 @@ func (n *Node) ClaimWorkActive() int64 {
 }
 
 // ClaimWorkLimitRejected returns the total number of ClaimWork RPCs rejected
-// because the node-wide ClaimWorkLimit was reached (Stage 5 D8).
+// because the node-wide ClaimWorkLimit was reached.
 func (n *Node) ClaimWorkLimitRejected() uint64 {
 	return n.claimWorkRejected.Load()
 }
@@ -481,9 +481,9 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 	wg.Wait()
 }
 
-// queueMaintLoop periodically runs bounded cold-storage maintenance
-// (MaintainCold using the store-side MinActiveSnapLSN pin watermark per D9) on
-// ALL mounted queue shards (both primaries and followers).
+// queueMaintLoop runs bounded cold storage maintenance on mounted primary and
+// follower queue shards.  MaintainCold uses MinActiveSnapLSN so maintenance
+// preserves files that active snapshots still reference.
 func (n *Node) queueMaintLoop(ctx context.Context) {
 	tickCh := make(chan struct{}, 1)
 	var timerMu sync.Mutex
@@ -905,7 +905,7 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		}
 
 		cwReq := req.Req
-		cwReq.Provisional = true // D5: ClaimWork is always provisional on the wire.
+		cwReq.Provisional = true // ClaimWork is always provisional on the wire.
 		if cwReq.LeaseTTLMS <= 0 {
 			cwReq.LeaseTTLMS = stqueue.DefaultProvisionalLeaseTTL.Milliseconds()
 		}

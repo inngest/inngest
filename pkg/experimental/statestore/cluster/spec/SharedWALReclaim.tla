@@ -40,24 +40,24 @@
  * durable install marker, latch needsCatchup and call ForgetShard.  the code
  * does not do this.
  *
- * design A1, with DesignA1.  the reclaim pass escalates a fenced follower that
+ * the reclaim pass escalates a fenced follower that
  * is not InSync when it keeps PinTrigger sealed segments, or when TimeTrigger
  * passes in a row find it fenced.  it writes the durable install marker,
  * latches needsCatchup and then calls ForgetShard.  a primary in a planned
  * transfer and an InSync follower do not escalate.  InSyncFenceBound bounds the
  * fence of an InSync follower.
  *
- * primary contact, with DesignA1.  contact[s] is true while the follower of s
+ * contact[s] is true while the fenced follower of s
  * hears from its primary within the lease TTL.  the network can cut it or
  * heal it in any write phase, so a cut can last for ever.  the time trigger
  * escalates only with contact, so the controller can still elect the
  * follower if the primary failed.  the byte trigger escalates without
  * contact, so a long partition does not fill the WAL disk.
  *
- * item #9, with ShrinkStuckInSync.  when an InSync fenced follower crosses
- * A1Trigger, it reports ShardReport.Stuck (stuck[s] = TRUE).  the controller
+ * with ShrinkStuckInSync enabled, when an InSync fenced follower crosses
+ * the escalation threshold, it reports ShardReport.Stuck (stuck[s] = TRUE).  the controller
  * then shrinks it out of InSync via CmdShrinkInSync (ShrinkStuckInSyncFollower)
- * before the next segment seals, allowing A1 local escalation on the next
+ * before the next segment seals, allowing local escalation on the next
  * reclaim pass without any exogenous InSyncFenceBound.
  *
  * restarts.  with MaxCrashes > 0 the node can restart in the write phase.  a
@@ -85,21 +85,21 @@
  *   - SharedWALReclaim_BugStuckShardPinsWAL.cfg must fail SegmentsBounded.
  *   - SharedWALReclaim_BugFencedShardForgets.cfg must fail
  *     NoNeededRecordReclaimed.
- *   - SharedWALReclaim_DesignA1.cfg adds design A1.  it passes with
- *     MaxSealed = PinTrigger + 1.
- *   - SharedWALReclaim_BugA1IgnoreInSync.cfg and
- *     SharedWALReclaim_BugA1IgnoreTransfer.cfg drop an exclusion.  they
+ *   - SharedWALReclaim_FencedFollowerEscalation.cfg enables escalation.  it
+ *     passes with MaxSealed = PinTrigger + 1.
+ *   - SharedWALReclaim_BugIgnoreInSync.cfg and
+ *     SharedWALReclaim_BugIgnoreTransfer.cfg drop an exclusion.  they
  *     fail NoNeededRecordReclaimed.
- *   - SharedWALReclaim_BugA1ForgetBeforeMarker.cfg fails
+ *   - SharedWALReclaim_BugForgetBeforeMarker.cfg fails
  *     NeededRecordsRetained after a restart.
- *   - SharedWALReclaim_DesignA1_InSyncFenceForever.cfg fails
+ *   - SharedWALReclaim_InSyncFenceForever.cfg fails
  *     SegmentsBounded.
  *   - SharedWALReclaim_BugByteTriggerNeedsLivePrimary.cfg escalates on the
  *     byte trigger only with contact.  it fails SegmentsBounded.
  *   - SharedWALReclaim_BugTimeTriggerIgnoresContact.cfg escalates on the time
  *     trigger without contact.  it fails NoTimeEscalationWithoutContact.
- *   - SharedWALReclaim_DesignA1_ShrinkStuckInSync.cfg enables Item #9
- *     (ShrinkStuckInSync = TRUE) with InSyncFenceBound = 0 and MaxCrashes = 0.
+ *   - SharedWALReclaim_ShrinkStuckInSyncFollower.cfg sets ShrinkStuckInSync
+ *     to TRUE with InSyncFenceBound = 0 and MaxCrashes = 0.
  *     it passes with MaxSealed = PinTrigger + MaxTransferRounds + 1.
  *
  * run.
@@ -118,17 +118,17 @@ CONSTANTS
     MaxSealed,              \* bound on sealed segments that SegmentsBounded checks
     BugStuckShardPinsWAL,   \* a needsCatchup shard does not call ForgetShard
     BugFencedShardForgets,  \* a fenced shard calls ForgetShard and stays fenced
-    DesignA1,               \* the local escalation of design A1
-    PinTrigger,             \* A1 escalates at this many pinned segments, 0 means off
-    TimeTrigger,            \* A1 escalates after this many fenced passes, 0 means off
+    DesignA1,               \* enable local escalation of fenced followers
+    PinTrigger,             \* pinned segments that trigger escalation.  0 means off.
+    TimeTrigger,            \* fenced passes that trigger escalation.  0 means off.
     InSyncFenceBound,       \* passes in a row that find an InSync follower fenced, 0 means no bound
     MaxCrashes,             \* node restarts in the whole behaviour
-    A1IgnoreInSync,         \* A1 also escalates an InSync follower
-    A1IgnoreTransfer,       \* A1 also escalates a shard in a planned transfer
-    A1ForgetBeforeMarker,   \* A1 calls ForgetShard before the install marker is durable
-    ShrinkStuckInSync,      \* Item #9: stuck InSync follower is shrunk by controller
-    ByteTriggerNeedsContact,  \* A1 escalates on PinTrigger only with primary contact
-    TimeTriggerIgnoresContact \* A1 escalates on TimeTrigger also without primary contact
+    A1IgnoreInSync,         \* also escalate an InSync follower
+    A1IgnoreTransfer,       \* also escalate a shard in a planned transfer
+    A1ForgetBeforeMarker,   \* call ForgetShard before the install marker is durable
+    ShrinkStuckInSync,      \* the controller removes a stuck follower from InSync
+    ByteTriggerNeedsContact,  \* PinTrigger needs contact with the primary
+    TimeTriggerIgnoresContact \* TimeTrigger can fire without contact with the primary
 
 ASSUME
     /\ IsFiniteSet(Shards) /\ Shards # {}
@@ -173,9 +173,9 @@ VARIABLES
     marker,       \* the durable install marker of the shard
     markerLater,  \* the shard forgot its WAL and the marker is not yet durable
     crashes,      \* node restarts so far
-    stuck,        \* Item #9: fenced InSync follower reported ShardReport.Stuck
+    stuck,        \* a fenced InSync follower reported ShardReport.Stuck
     contact,      \* the follower heard from its primary within the lease TTL
-    quietEscalated \* A1 escalated a shard below PinTrigger without contact
+    quietEscalated \* escalation occurred below PinTrigger without primary contact
 
 vars == <<segs, active, nextId, lsn, gen, flushed, ckpt, mode, fenceKind,
           forgotten, resetSeg, fenceRounds, phase, maintDone, lost,
@@ -271,7 +271,7 @@ Write(s) ==
     /\ UNCHANGED contactVars
 
 \* a follower fence, or the fence of a primary in a planned transfer.  with
-\* DesignA1 the table can list a fenced follower as InSync.
+\* escalation enabled, the table can list a fenced follower as InSync.
 Fence(s) ==
     /\ phase = "write"
     /\ mode[s] = "normal"
@@ -299,8 +299,8 @@ SetInSync(s) ==
     /\ UNCHANGED <<keepCopy, marker, markerLater, crashes, stuck>>
     /\ UNCHANGED contactVars
 
-\* Item #9: the controller observes ShardReport.Stuck on a fenced InSync
-\* follower and proposes CmdShrinkInSync so A1 local escalation can run.
+\* the controller observes ShardReport.Stuck on a fenced InSync
+\* follower and proposes CmdShrinkInSync so local escalation can run.
 \* stuck stays set until ShardReclaim(normal) flushes or FencedReclaim escalates
 \* so a Shrink -> Unfence -> Fence(inSync) flap in one write phase cannot erase
 \* stuck without reclaiming the WAL.
@@ -381,7 +381,7 @@ Install(s) ==
     /\ UNCHANGED <<inSync, crashes, stuck>>
     /\ UNCHANGED contactVars
 
-\* with A1ForgetBeforeMarker the install marker becomes durable after
+\* if the node forgets the shard early, the install marker becomes durable after
 \* ForgetShard.
 WriteMarkerLate(s) ==
     /\ markerLater[s]
@@ -448,7 +448,7 @@ SpanFree(seg, s) ==
     \/ seg.span[s].hi < ckpt[s]
 
 \* the sealed segments that shard s keeps, from the oldest one it keeps to the
-\* newest one.  this stands for the pinned WAL bytes of A1.
+\* newest one.  this count represents the pinned WAL bytes used for escalation.
 Pinned(s) ==
     IF \A i \in 1..Len(segs) : SpanFree(segs[i], s)
       THEN 0
@@ -462,7 +462,7 @@ Counted(s) ==
     \/ fenceKind[s] = "transfer"
     \/ fenceKind[s] = "follower" /\ inSync[s]
 
-\* A1 escalates a fenced follower that is not InSync.  a primary is fenced
+\* escalation applies to a fenced follower that is out of InSync.  a primary is fenced
 \* only for a planned transfer.
 A1Eligible(s) ==
     \/ fenceKind[s] = "follower" /\ (~inSync[s] \/ A1IgnoreInSync)
@@ -474,7 +474,7 @@ TimeDue(rounds) == TimeTrigger > 0 /\ rounds >= TimeTrigger
 
 A1Trigger(s, rounds) == BytesDue(s) \/ TimeDue(rounds)
 
-\* A1 escalates on the byte trigger with or without contact, and on the time
+\* the follower escalates on the byte trigger with or without contact, and on the time
 \* trigger only with contact.  a follower that escalates on the time trigger
 \* without contact needs catchup, so the controller cannot elect it when the
 \* primary failed.
@@ -631,7 +631,7 @@ SegmentsBounded == Len(segs) <= MaxSealed
 \* this a restart loses acknowledged writes of that shard.
 NoNeededRecordReclaimed == ~lost
 
-\* A1 never escalates a follower on the time trigger while it has no contact
+\* the time trigger cannot escalate a follower while it has no contact
 \* with its primary and keeps fewer than PinTrigger segments.  without this
 \* the controller cannot elect that follower when the primary failed.
 NoTimeEscalationWithoutContact == ~quietEscalated

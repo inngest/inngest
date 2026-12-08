@@ -325,7 +325,7 @@ func TestReplicaRebalanceStuckMoveTimesOutAndDoesNotWedgeOtherShards(t *testing.
 }
 
 // TestReplicaRebalanceFailoverFallbackIdentifiesStuckNonInSyncTarget verifies
-// MEDIUM #5: after controller leader failover mid-voluntary-RF+1-move, when
+// after controller leader failover mid-voluntary-RF+1-move, when
 // rawCounts give the stuck non-InSync target equal or higher replica count than
 // an InSync peer, pickFallbackReplicaMove prefers the !inSync replica as toNode
 // so the new controller cleanly aborts it back to RF=3 after DefaultReplicaMoveTimeout.

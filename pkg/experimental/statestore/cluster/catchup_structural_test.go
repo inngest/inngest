@@ -216,11 +216,11 @@ func setupRF1PrimaryAndCatchupFollower(
 	return primary, follower
 }
 
-// TestCatchupPhase3DoesNotSelfAbortOnLiveWrites verifies the P0-1 structural
-// invariant: once the follower closes Stream 0 for Phase 3 replay/done and
-// returns catchupClosingReason, the primary detaches the tail subscriber
-// immediately so a burst of 500+ primary writes (>> CatchupLiveBufSize=8)
-// produces 0 tail overflows, 0 aborts, and cleanly expands the follower to InSync.
+// TestCatchupPhase3DoesNotSelfAbortOnLiveWrites checks that the primary detaches
+// the tail subscriber when the follower closes Stream 0 for final replay and
+// returns catchupClosingReason.  a burst of more than 500 writes with an
+// 8-record live buffer causes no tail overflows or aborts.  the follower
+// reaches InSync.
 func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -228,7 +228,7 @@ func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 	defer func() { _ = coord.Close() }()
 	mt := NewMemTransport(clk)
 
-	// Tiny live buffer (8 records) amplifies the P0-1 unread-channel overflow bug.
+	// an unread live channel overflows quickly with an 8-record buffer.
 	primary, follower := setupRF1PrimaryAndCatchupFollower(
 		t, clk, coord, mt,
 		structuralNodeOpts{shardID: 1, catchupLiveBufSize: 8, tailMaxRecords: 4096},
@@ -255,11 +255,11 @@ func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 	)
 	nextID.Store(1000)
 
-	// Hook after recv.closing=true (before CatchupDone): trigger one live write
-	// so primary receives catchupClosingReason, then immediately burst 550+
-	// primary writes (>> buffer size 8). Without P0-1's detach-on-closing fix,
-	// primary leaves sub.ch attached with no reader and overflows on write #10,
-	// guaranteeing HandleCatchupDone aborts with ErrCatchupStalled.
+	// send one live write after recv.closing becomes true and before CatchupDone
+	// so the primary receives catchupClosingReason, then send more than 550
+	// writes.  if the primary leaves sub.ch attached without a reader, the
+	// 8-record buffer overflows on write 10 and HandleCatchupDone returns
+	// ErrCatchupStalled.
 	sim.SetPointHook(func(point string) {
 		if point != "replica.catchup.before_done_rpc" {
 			return
@@ -320,12 +320,11 @@ func TestCatchupPhase3DoesNotSelfAbortOnLiveWrites(t *testing.T) {
 	}
 }
 
-// TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding verifies the
-// P0-2 structural invariant: with a tiny primary TailMaxRecords=64, heavy live
-// writes arriving during Phase 2 and Phase 3 replay are iteratively drained
-// while Stream 0 remains open, keeping appliedLSN+1 inside primary's Tail when
-// RegisterExpanding runs so the follower expands to InSync on the first try
-// with zero NeedCatchup retries.
+// TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding checks that
+// the follower drains live writes from snapshot copy and replay while Stream 0
+// remains open.  the 64-record primary Tail still contains appliedLSN+1
+// when RegisterExpanding runs, so the follower reaches InSync on the first
+// attempt without a NeedCatchup retry.
 func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -370,10 +369,9 @@ func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T)
 
 	// 1) During Phase 2 (before_install), burst 120 live writes (> TailMaxRecords=64)
 	//    so catchupWAL holds a large backlog.
-	// 2) Once Phase 3 replay begins, each replayed record triggers a concurrent
-	//    primary write (up to 90 writes > TailMaxRecords=64). Without P0-2's
-	//    iterative pre-close replay while Stream 0 stays open, those 90 writes
-	//    would evict appliedLSN+1 from the 64-record Tail before CatchupDone!
+	// 2. during replay, each replayed record triggers a primary write, up to
+	//    90 writes.  the follower must replay while Stream 0 is open or those
+	//    writes evict appliedLSN+1 from the 64-record Tail before CatchupDone.
 	sim.SetPointHook(func(point string) {
 		switch point {
 		case "replica.catchup.before_install":
@@ -451,7 +449,7 @@ func TestCatchupLargeReplayDoesNotEvictTailBeforeRegisterExpanding(t *testing.T)
 	}
 }
 
-// TestCatchupRPCTimeoutUnblocksStalledPrimary verifies P2-2 and MEDIUM #6:
+// TestCatchupRPCTimeoutUnblocksStalledPrimary verifies
 // hung CatchupStart (4*CatchupStallTimeout), CatchupBlockChunk (1x), and
 // CatchupDone (1x) RPCs each time out cleanly at their bound with
 // context.DeadlineExceeded, release CatchupSem, and emit the matching follower
@@ -838,7 +836,7 @@ func TestCatchupDisableSyncAndFailureMetrics(t *testing.T) {
 	})
 }
 
-// TestCatchupStartSlowFlushSucceedsWithinWidenedTimeout verifies MEDIUM #6:
+// TestCatchupStartSlowFlushSucceedsWithinWidenedTimeout verifies
 // MsgCatchupStartReq uses 4 * CatchupStallTimeout so a legitimate slow
 // FlushForSnapshot or large WAL delta scan (> 1x stall timeout, < 4x) completes
 // cleanly instead of spuriously timing out.
@@ -917,7 +915,7 @@ func TestCatchupStartSlowFlushSucceedsWithinWidenedTimeout(t *testing.T) {
 	})
 }
 
-// TestCatchupDoneDetachesSubscriptionBeforeOverflowCheck verifies LOW #9:
+// TestCatchupDoneDetachesSubscriptionBeforeOverflowCheck verifies
 // HandleCatchupDone calls sess.stopLiveSubscription(r.tail) BEFORE checking
 // r.tail.IsOverflowed(sess.subID), both eliminating post-arrival overflow races
 // during shutdown and preserving genuine prior overflow marks.

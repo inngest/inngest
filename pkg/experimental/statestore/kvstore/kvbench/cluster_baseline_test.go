@@ -1636,7 +1636,7 @@ func measureOperationalTimings(t *testing.T) operationalTimingsReport {
 		bc.close()
 	}
 
-	// C2: Full catchup throughput (MiB/s & s/GB) + primary 8 MiB write latency
+	// measure full catchup throughput in MiB/s and s/GB and primary 8 MiB write latency
 	// before vs during catchup flush under live 8 MiB writes.
 	{
 		ctx := context.Background()
@@ -1802,7 +1802,7 @@ func measureOperationalTimings(t *testing.T) operationalTimingsReport {
 		bc.close()
 	}
 
-	// C3: Primary Table.Sweep pass cost over expired keys flushed to Pebble.
+	// measure a primary Table.Sweep pass over expired keys flushed to Pebble.
 	{
 		ctx := context.Background()
 		bc := newBenchPebbleCluster(t, benchClusterOpts{

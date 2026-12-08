@@ -240,13 +240,10 @@ func (cl *pacingCluster) assertParity() {
 	}
 }
 
-// TestCatchupPacingSlowReplayConvergesWithoutLivelock verifies Design A3
-// (revised) clauses (a), (d), and (e) plus strict per-shard isolation:
-// when primary write rate exceeds follower replay rate under sustained writes,
-// primary-side gap measurement detects non-shrinking passes while the follower
-// keeps replaying, enables per-shard write pacing on that shard only (leaving
-// unrelated shards unpaced), drains to InSync in a single session without
-// livelock, and releases pacing immediately at InSync.
+// TestCatchupPacingSlowReplayConvergesWithoutLivelock checks sustained writes
+// that arrive faster than the follower can replay them.  the primary detects
+// passes where the replay gap stays the same and paces writes to that shard.
+// the follower reaches InSync in one session, which releases the pacing.
 func TestCatchupPacingSlowReplayConvergesWithoutLivelock(t *testing.T) {
 	const (
 		tailMax   = 32
@@ -407,10 +404,9 @@ func TestCatchupPacingSlowReplayConvergesWithoutLivelock(t *testing.T) {
 	cl.assertParity()
 }
 
-// TestCatchupPacingFastReplayNeverFalselyPaced verifies Design A3 (revised)
-// clause (e): when follower replay rate strictly exceeds primary write rate
-// and (head - applied) shrinks each pass, primary write pacing must NEVER
-// activate.
+// TestCatchupPacingFastReplayNeverFalselyPaced checks that writes stay unpaced
+// when the follower replays faster than the primary writes and the gap
+// between head and applied shrinks on each pass.
 func TestCatchupPacingFastReplayNeverFalselyPaced(t *testing.T) {
 	const (
 		tailMax   = 64
@@ -529,14 +525,10 @@ func TestCatchupPacingFastReplayNeverFalselyPaced(t *testing.T) {
 	cl.assertParity()
 }
 
-// TestCatchupPacingStalledFollowerAbortsAndReleasesPacing verifies Design A3
-// (revised) clause (d) critical guardrails:
-//   - A stalled follower while paced trips CatchupStallTimeout promptly (1x
-//     window), aborts the session, and releases pacing immediately (unblocking
-//     waiting primary writers).
-//   - A disconnected follower whose live stream fails aborts immediately and
-//     releases pacing.
-//   - Paced writes respect context cancellation and Replicator.Stop() promptly.
+// TestCatchupPacingStalledFollowerAbortsAndReleasesPacing checks that one
+// CatchupStallTimeout window or a failed live stream aborts the session and
+// releases waiting primary writers.  context cancellation and Replicator.Stop
+// also unblock paced writes.
 func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 	t.Run("stall_timeout_releases_pacing", func(t *testing.T) {
 		const stallTimeout = 200 * time.Millisecond
@@ -747,11 +739,9 @@ func TestCatchupPacingStalledFollowerAbortsAndReleasesPacing(t *testing.T) {
 	})
 }
 
-// TestCatchupPacingNeedCatchupSessionStartsPaced verifies Design A3 (revised)
-// clauses (c) and (d): when an expanding follower is evicted from Tail
-// (need_catchup), pacing stays off while idle, the retry catchup session starts
-// with pacing active immediately at HandleCatchupStart, and pacing releases as
-// soon as the follower reaches InSync.
+// TestCatchupPacingNeedCatchupSessionStartsPaced checks a follower that falls
+// behind Tail during expansion.  writes stay unpaced while idle, then
+// HandleCatchupStart paces the retry until the follower reaches InSync.
 func TestCatchupPacingNeedCatchupSessionStartsPaced(t *testing.T) {
 	const (
 		tailMax   = 32
@@ -864,11 +854,10 @@ func TestCatchupPacingNeedCatchupSessionStartsPaced(t *testing.T) {
 	cl.assertParity()
 }
 
-// TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing verifies Design A3
-// (revised) clause (b): when Phase 3a exhausts its pass budget while gap is
-// still shrinking (noShrinkPasses == 0) but > CloseAt, the primary keeps
-// Stream 0 open (EOF=false) and activates write pacing instead of closing into
-// a guaranteed Tail miss.
+// TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing checks a replay
+// budget that expires while the gap is shrinking (noShrinkPasses == 0)
+// and still exceeds CloseAt.  the primary keeps Stream 0 open with EOF=false
+// and paces writes so the follower can catch up before Tail evicts its records.
 func TestCatchupPacingBudgetExpiryStartsPacingInsteadOfClosing(t *testing.T) {
 	cl := newPacingCluster(t, 32, 128, 5*time.Second)
 	cl.seedCold(2)

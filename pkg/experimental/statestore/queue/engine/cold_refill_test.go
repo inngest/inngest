@@ -154,7 +154,7 @@ func TestDrainedLaneReappendCheckpointRecover(t *testing.T) {
 	now := env.clk.NowMS()
 	gid := makeGroupIDWithTS(now, 1)
 
-	// Wave 1: enqueue 5 items (4 spill to cold) and drain ALL 5 completely!
+	// batch 1: enqueue 5 items (4 spill to cold) and drain ALL 5 completely!
 	for i := 1; i <= 5; i++ {
 		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 			Pointer: ptr,
@@ -183,7 +183,7 @@ func TestDrainedLaneReappendCheckpointRecover(t *testing.T) {
 		t.Fatalf("expected fully drained lane, got %+v", tbl.Stats())
 	}
 
-	// Wave 2: re-append 5 fresh items to the SAME pointer, checkpoint, power-loss crash, reopen!
+	// batch 2: re-append 5 fresh items to the SAME pointer, checkpoint, power-loss crash, reopen!
 	now2 := env.clk.NowMS()
 	for i := 1; i <= 5; i++ {
 		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{

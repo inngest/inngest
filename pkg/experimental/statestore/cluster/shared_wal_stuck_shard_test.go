@@ -945,7 +945,7 @@ func TestNodeSharedWALStuckShardMarkerWriteFault(t *testing.T) {
 	}
 }
 
-// TestNodeSharedWALFencedShardTimeTriggerAndMarkerFault verifies the Design A1
+// TestNodeSharedWALFencedShardTimeTriggerAndMarkerFault checks fenced follower escalation
 // time trigger (StuckFenceEscalateAfter with byte trigger disabled) across all
 // shard kinds, plus marker-write-fault safety (never forgetting the shard when
 // persisting install.inprogress fails).
@@ -1197,14 +1197,15 @@ func TestNodeStuckFenceByteTriggerIgnoresQuietPrimary(t *testing.T) {
 	}
 }
 
-// TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover verifies Item #9 end to
-// end on a 2-node RF=2 cluster:
+// TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover checks how a 2-node
+// RF=2 cluster removes a stuck follower and lets it rejoin.
+//
 //  1. ShardReport.Stuck round-trips cleanly over JSON/RPC wire encoding.
 //  2. A fenced InSync follower hitting the stuck trigger reports Stuck=true
 //     and does NOT escalate locally while still in InSync.
 //  3. Controller observes Stuck=true with len(InSync) > 1 and healthy primary,
 //     and proposes CmdShrinkInSync.
-//  4. Once the follower observes removal from InSync, A1 local escalation
+//  4. Once the follower observes removal from InSync, local escalation
 //     writes durable install.inprogress, latches NeedsCatchup, forgets the
 //     shard, reclaims pinned WAL segments, catches up via snapshot from the
 //     primary, and rejoins InSync with all data intact.
@@ -1433,7 +1434,7 @@ func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
 	require.Equal(t, []string{"n1"}, afterShrink.Shards[sid].InSync,
 		"controller must shrink stuck InSync follower out of InSync")
 
-	// n2 observes removal from InSync in ReconcileTable -> A1 escalates locally,
+	// n2 observes removal from InSync in ReconcileTable and escalates locally,
 	// persists durable install.inprogress, forgets shard, reclaims pinned WAL,
 	// and kicks off snapshot catchup!
 	require.NoError(t, n1.ReconcileTable(ctx, afterShrink))
@@ -1473,8 +1474,9 @@ func TestNodeSharedWALFencedInSyncFollowerShrinkAndRecover(t *testing.T) {
 	}
 }
 
-// TestNodeSharedWALFencedEscalationSafetyExclusions verifies that Design A1 and
-// Item #9 never escalate or shrink:
+// TestNodeSharedWALFencedEscalationSafetyExclusions checks which replicas
+// keep their WAL records during follower escalation and removal.
+//
 //  1. A serving primary (even if fenced past byte and time triggers).
 //  2. A shard with no primary or with node in PreBarrierInSync / Expanding.
 //  3. The sole remaining InSync member (len(InSync) == 1).
@@ -1499,7 +1501,7 @@ func TestNodeSharedWALFencedEscalationSafetyExclusions(t *testing.T) {
 	require.False(t, n.wal().IsShardForgotten(sid), "primary must NEVER be forgotten")
 	require.False(t, n.mounted(sid).stuckFenced.Load(), "primary must NEVER report Stuck")
 
-	// Exclude PreBarrierInSync and Expanding members from local A1 escalation.
+	// keep PreBarrierInSync and Expanding members out of local escalation.
 	for _, tc := range []struct {
 		name  string
 		setup func(sr *ShardRow)
@@ -1639,8 +1641,8 @@ func TestNodeSharedWALFencedEscalationSafetyExclusions(t *testing.T) {
 	require.Equal(t, []string{primary}, coord.Table().Shards[s0].InSync, "sole InSync member must NEVER be shrunk")
 }
 
-// TestNodeStartupWALReclaimAcrossQuickRestarts verifies Bug E (Item #7):
-// walReclaimLoop runs an immediate startup reclaim pass right after initial
+// TestNodeStartupWALReclaimAcrossQuickRestarts checks startup reclaim.
+// walReclaimLoop runs a reclaim pass right after initial
 // ReconcileTable mounts local shards, so obsolete sealed WAL segments are
 // reclaimed across quick restarts (<30s) without waiting for the 30s ticker.
 func TestNodeStartupWALReclaimAcrossQuickRestarts(t *testing.T) {
@@ -1748,8 +1750,8 @@ func TestNodeStartupWALReclaimAcrossQuickRestarts(t *testing.T) {
 	}
 }
 
-// TestNodeParallelMountPreReservesRunIndexBudget verifies Item #4:
-// mountShardsParallel pre-reserves each planned Run shard's initial RunIndex
+// TestNodeParallelMountPreReservesRunIndexBudget checks that mountShardsParallel
+// reserves each planned Run shard's initial RunIndex
 // footprint from n.runIndexBudget BEFORE launching workers, so an early shard
 // whose cold/WAL recovery grows its RunIndex cannot starve sibling Run shards'
 // initial RunIndex allocations.
@@ -2086,7 +2088,7 @@ func TestNodeSharedWALEscalateRaceWithPromotionAndCatchup(t *testing.T) {
 			}()
 			wg.Wait()
 
-			// Core Design A1 safety invariant: NEVER both serving/unfenced AND
+			// Core fenced follower escalation safety invariant: NEVER both serving/unfenced AND
 			// escalated/forgotten!
 			if rep.Mode() == ModePrimary || !eng.IsFenced() {
 				require.False(t, eng.NeedsCatchup(),

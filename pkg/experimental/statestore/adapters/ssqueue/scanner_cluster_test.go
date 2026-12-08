@@ -689,7 +689,7 @@ func TestScannerClusterDropsClientSidePauseChecksAndCachesMigrationLock(t *testi
 	cancel()
 	require.NoError(t, <-runDone)
 
-	// 1. Client-side IsScopePaused MUST NOT be called in cluster mode (D11).
+	// 1. Client-side IsScopePaused MUST NOT be called in cluster mode.
 	require.Zero(t, isScopePausedCnt.Load(), "cluster mode must skip client-side IsScopePaused calls")
 
 	// 2. ConfirmLease MUST still run cleanly for every item in the batch.
