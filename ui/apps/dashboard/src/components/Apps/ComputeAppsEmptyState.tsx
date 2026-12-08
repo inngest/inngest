@@ -91,7 +91,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
         <h1 id="first-app-heading" className="text-2xl font-medium">
           Sync your first app
         </h1>
-        <p className="text-subtle mt-2 text-base">
+        <p className="text-subtle mt-2 text-base font-normal">
           Sync an app you host elsewhere or deploy on Inngest Compute.
         </p>
       </div>
