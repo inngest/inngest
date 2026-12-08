@@ -156,6 +156,8 @@ type queueProcessor struct {
 	quit chan error
 	// wg stores a waitgroup for all in-progress jobs
 	wg *sync.WaitGroup
+	// inProgress counts the jobs held in wg, for shutdown reporting.
+	inProgress atomic.Int64
 
 	// workers is a buffered channel which allows scanners to send queue items
 	// to workers to be processed
@@ -302,7 +304,7 @@ func (q *queueProcessor) Run(ctx context.Context, f RunFunc) error {
 	stopHints()
 
 	l.Info("queue waiting to quit", "err", err)
-	q.wg.Wait()
+	q.waitInProgress(l)
 	l.Info("in-progress jobs finished, exiting queue processor", "err", err)
 
 	return err
