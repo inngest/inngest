@@ -89,7 +89,7 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
     >
       <div>
         <h1 id="first-app-heading" className="text-2xl font-medium">
-          Add your first app
+          Sync your first app
         </h1>
         <p className="text-subtle mt-2 text-sm">
           Sync an app you host elsewhere or deploy on Inngest Compute.
@@ -132,12 +132,10 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
               onCopyClick={() => track('deploy_copy_clicked')}
             />
           </div>
-        </Card.Content>
-        <Card.Footer>
           <p className="text-subtle text-sm">
             Your app will appear here after it syncs.
           </p>
-        </Card.Footer>
+        </Card.Content>
       </Card>
       <Card>
         <Card.Content className="bg-canvasSubtle flex flex-wrap items-center justify-between gap-3 py-2">
