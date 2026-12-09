@@ -1,10 +1,16 @@
 import { useState } from 'react';
 import { Card } from '@inngest/components/Card/Card';
+import { defaultLinkStyles } from '@inngest/components/Link';
+import { cn } from '@inngest/components/utils/classNames';
 import { RiArrowDownSFill, RiArrowRightSFill } from '@remixicon/react';
+import { useRouter } from '@tanstack/react-router';
+import { capitalCase } from 'change-case';
 
+import UpdateCardModal from '@/components/Billing/BillingDetails/UpdateCardModal';
 import {
   InvoiceCreditKind,
   InvoiceLineKind,
+  type GetBillingDetailsQuery,
   type GetUpcomingInvoiceQuery,
 } from '@/gql/graphql';
 
@@ -82,12 +88,31 @@ const chargeDate = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'UTC',
 });
 
-export function CurrentBill({ invoice }: { invoice: UpcomingInvoice | null }) {
+type PaymentMethod = NonNullable<
+  GetBillingDetailsQuery['account']['paymentMethods']
+>[number];
+
+type Props = {
+  invoice: UpcomingInvoice | null;
+  paymentMethod: PaymentMethod | null;
+  canManageBilling: boolean;
+};
+
+export function CurrentBill({
+  invoice,
+  paymentMethod,
+  canManageBilling,
+}: Props) {
   if (!invoice) {
     return (
       <Card>
         <Card.Content>
           <p className="text-muted text-sm">No upcoming invoice.</p>
+          <Payment
+            chargeAt={null}
+            paymentMethod={paymentMethod}
+            canManageBilling={canManageBilling}
+          />
         </Card.Content>
       </Card>
     );
@@ -183,13 +208,64 @@ export function CurrentBill({ invoice }: { invoice: UpcomingInvoice | null }) {
             {formatCents(bill.totalCents)}
           </p>
         </div>
-        {invoice.chargeAt && (
-          <p className="text-muted mt-3 text-sm">
-            Will be charged on {chargeDate.format(new Date(invoice.chargeAt))}.
-          </p>
-        )}
+        <div className="border-subtle mt-4 border-t pt-4">
+          <Payment
+            chargeAt={invoice.chargeAt}
+            paymentMethod={paymentMethod}
+            canManageBilling={canManageBilling}
+          />
+        </div>
       </div>
     </Card>
+  );
+}
+
+// Payment says which card will be charged and when, and changes the card
+// with the same modal as the allowance overview. Like that page, it shows the
+// first card (EXE-2499).
+function Payment({
+  chargeAt,
+  paymentMethod,
+  canManageBilling,
+}: Omit<Props, 'invoice'> & { chargeAt: string | null }) {
+  const [isEditing, setIsEditing] = useState(false);
+  const router = useRouter();
+
+  const card =
+    paymentMethod &&
+    `${capitalCase(paymentMethod.brand)} ••••${
+      canManageBilling ? paymentMethod.last4 : '••••'
+    }`;
+  const when = chargeAt && `on ${chargeDate.format(new Date(chargeAt))}`;
+  const sentence =
+    card && when
+      ? `${card} will be charged ${when}.`
+      : when
+        ? `Will be charged ${when}.`
+        : card;
+
+  return (
+    <div className="text-basis text-sm">
+      {sentence && <p>{sentence}</p>}
+      {canManageBilling && (
+        <button
+          type="button"
+          className={cn(defaultLinkStyles, 'mt-1')}
+          onClick={() => setIsEditing(true)}
+        >
+          {paymentMethod ? 'Change payment method' : 'Add payment method'}
+        </button>
+      )}
+      {isEditing && (
+        <UpdateCardModal
+          onCancel={() => setIsEditing(false)}
+          onSuccess={() => {
+            setIsEditing(false);
+            void router.invalidate();
+          }}
+        />
+      )}
+    </div>
   );
 }
 

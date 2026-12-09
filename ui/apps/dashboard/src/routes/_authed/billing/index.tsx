@@ -53,11 +53,16 @@ export const Route = createFileRoute('/_authed/billing/')({
     // Credit plans get their own overview, which doesn't use the
     // allowance-based entitlement usage below.
     if (currentPlan.billingModel === BillingModel.Credits) {
+      const [upcomingInvoice, billing] = await Promise.all([
+        getUpcomingInvoice(),
+        getBillingDetails(),
+      ]);
       return {
         billingModel: BillingModel.Credits as const,
         currentPlan,
         currentSubscription,
-        upcomingInvoice: await getUpcomingInvoice(),
+        upcomingInvoice,
+        paymentMethod: billing.paymentMethods?.[0] ?? null,
       };
     }
 
@@ -173,6 +178,7 @@ function BillingComponent() {
         plan={data.currentPlan}
         subscription={data.currentSubscription}
         invoice={data.upcomingInvoice}
+        paymentMethod={data.paymentMethod}
       />
     );
   }
