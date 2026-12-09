@@ -346,6 +346,9 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			ps.coldCount = 0
 			ps.coldWheelCount = 0
 			ps.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
+			ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+			ps.shallowFIFOBytes = 0
+			ps.shallowTombSafeLSN = 0
 			ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 			ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
 			ps.normPoppedMaxAtMS = emptyColdTailMaxMS

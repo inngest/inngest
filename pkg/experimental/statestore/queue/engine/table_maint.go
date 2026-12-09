@@ -256,8 +256,11 @@ func (t *Table) GCTombstones(minLiveColdSegLSN, walOldestRetainedLSN, minCatchup
 	t.reclaimMu.Lock()
 	defer t.reclaimMu.Unlock()
 
-	if walOldestRetainedLSN == 0 || t.hasPendingIdxDeletes.Load() {
+	if walOldestRetainedLSN == 0 || t.hasPendingIdxDeletes.Load() || t.shallowSpillInFlight.Load() > 0 {
 		return 0
+	}
+	if minShallow := t.minShallowTombSafeLSN(); minShallow > 0 && (minLiveColdSegLSN == 0 || minShallow < minLiveColdSegLSN) {
+		minLiveColdSegLSN = minShallow
 	}
 	var maxPtrRuleSafe uint64
 	if t.unscrubbedDropLSN.Load() > 0 {
@@ -369,6 +372,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	}
 	const maxDirtyPtrsPerPass = 64
 	var dirty []dirtyPtr
+	needShallowBarrierScan := t.shallowColdPtrCount.Load() > 0 && t.tombstones.HasAny() && walOldestRetainedLSN > 0
 	for i := range t.stripes {
 		if len(dirty) >= maxDirtyPtrsPerPass {
 			break
@@ -381,12 +385,30 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				break
 			}
 		}
+		if needShallowBarrierScan && len(dirty) < maxDirtyPtrsPerPass {
+			for ptr, ps := range st.ptrs {
+				if ps.coldStorageTier != ColdStorageTierPebble || ps.coldFIFOCount() == 0 {
+					continue
+				}
+				if ps.shallowTombSafeLSN > 0 && ps.shallowTombSafeLSN >= walOldestRetainedLSN {
+					continue
+				}
+				ph := ptr.PointerHash()
+				if _, alreadyDirty := st.coldDirtyPtrs[ph]; alreadyDirty {
+					continue
+				}
+				dirty = append(dirty, dirtyPtr{stripeIdx: i, ptrHash: ph, dirtyGen: st.coldDirtyGen})
+				if len(dirty) >= maxDirtyPtrsPerPass {
+					break
+				}
+			}
+		}
 		st.mu.Unlock()
 	}
 
 	// 1. Trim dead head prefixes on dirty cold FIFO pointers (strictly gated on
 	//    persistedCommitLSN so unpersisted commits never physically drop data).
-	if hasMaint && persistedLSN > 0 && len(dirty) > 0 {
+	if (hasMaint || t.shallowColdEnabled || t.shallowColdPtrCount.Load() > 0) && persistedLSN > 0 && len(dirty) > 0 {
 		for _, dp := range dirty {
 			if err := ctx.Err(); err != nil {
 				recordErr(err)
@@ -430,6 +452,14 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				bf, dropErr := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64)
 				t.recordColdFatalErr(dropErr)
 				recordErr(dropErr)
+				if _, sErr := t.dropShallowFIFOPointerUnderColdGateLocked(dp.ptrHash, math.MaxUint64); sErr != nil {
+					if isRetryableColdIdxErr(sErr) {
+						t.recordColdIdxRetryErr(sErr)
+					} else {
+						t.recordColdIdxFatalErr(sErr)
+					}
+					recordErr(sErr)
+				}
 				if dropErr == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), t.appliedLSN.Load()))
 					if bf > 0 {
@@ -444,6 +474,69 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				continue
 			}
 
+			st.mu.Lock()
+			var curTier ColdStorageTier
+			if ps := st.ptrs[ptr]; ps != nil {
+				curTier = ps.coldStorageTier
+			}
+			st.mu.Unlock()
+
+			if curTier == ColdStorageTierPebble && t.coldIdx != nil {
+				// Clamp trim/advance watermark to appliedLSN captured BEFORE
+				// scanning 'q' so unapplied persisted tombstones (when
+				// persistedCommitLSN > appliedLSN) never advance
+				// shallowTombSafeLSN past a tombstone not yet in tombstones.
+				safeTrimLSN := min(persistedLSN, t.appliedLSN.Load())
+				if safeTrimLSN == 0 {
+					continue
+				}
+				trimmed, trimmedBytes, newFloorMS, shallowEmpty, sErr := t.trimDeadShallowFIFOUnderColdGateLocked(ptr, dp.ptrHash, safeTrimLSN)
+				if sErr != nil {
+					if isRetryableColdIdxErr(sErr) {
+						t.recordColdIdxRetryErr(sErr)
+					} else {
+						t.recordColdIdxFatalErr(sErr)
+					}
+					recordErr(sErr)
+					continue
+				}
+				stats.FIFOItemsTrimmed += int(trimmed)
+				st.mu.Lock()
+				if ps := st.ptrs[ptr]; ps != nil {
+					if trimmed > 0 {
+						t.decPointerColdCountLocked(ps, trimmed, 0, true)
+					}
+					if ps.coldStorageTier == ColdStorageTierPebble {
+						if shallowEmpty || ps.coldFIFOCount() == 0 {
+							ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+							ps.shallowFIFOBytes = 0
+							ps.shallowTombSafeLSN = 0
+							ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+							ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+							ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+						} else {
+							ps.shallowFIFOBytes = max(int64(0), ps.shallowFIFOBytes-trimmedBytes)
+							ps.hw.coldFloorMS = newFloorMS
+							if nextSafe := safeTrimLSN + 1; nextSafe > ps.shallowTombSafeLSN {
+								ps.shallowTombSafeLSN = nextSafe
+							}
+						}
+					}
+					ps.stateRev++
+					t.updatePointerReadinessLocked(ps, &allEvents)
+					t.maybePrunePointerLocked(st, ps)
+				}
+				if st.coldDirtyGen == dp.dirtyGen &&
+					(shallowEmpty || (trimmed == 0 && t.tombstones.MaxDeadLSN() <= safeTrimLSN)) {
+					delete(st.coldDirtyPtrs, dp.ptrHash)
+				}
+				st.mu.Unlock()
+				continue
+			}
+
+			if !hasMaint {
+				continue
+			}
 			isDead := t.makePointerCopyCheckUpTo(ptr, persistedLSN)
 			ts0, err0 := maintStore.TrimDeadHead(ctx, t.vshard, dp.ptrHash, coldqueue.LanePriority, 4096, isDead)
 			recordMaintErr(err0)
@@ -660,6 +753,27 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 					ptr = ptrInfo.Pointer
 					hasPtr = true
 				}
+				// Pointer was live in cold at the pinned checkpoint cut (either
+				// DRAM-owned in pinnedCkptLive or Pebble-owned in 'p' at
+				// coldScrubMaxEpoch).
+				_, liveInDRAMCkpt := pinnedCkptLive[e.PointerHash]
+				if ptrInfo.IsShallowQueue {
+					// Never delete an un-retired 'q' primary record solely due to
+					// an item/group/bulk tombstone while its pointer still had
+					// ColdCount > 0 at the pinned checkpoint cut: TrimDeadHead,
+					// refill, and BulkCancel retire 'q' and decrement ps.coldCount
+					// together so counts never drift across power loss or quiescence.
+					if ptrInfo.HasLivePtrMeta {
+						return false
+					}
+					if liveInDRAMCkpt {
+						if !hasPtr {
+							t.coldScrubDeferred = true
+						}
+						return false
+					}
+					return true
+				}
 				if hasPtr {
 					if t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN) {
 						return true
@@ -667,10 +781,6 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				} else if t.tombstones.IsColdItemDeadUpTo([16]byte{}, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN) {
 					return true
 				}
-				// Pointer was live in cold at the pinned checkpoint cut (either
-				// DRAM-owned in pinnedCkptLive or Pebble-owned in 'p' at
-				// coldScrubMaxEpoch).
-				_, liveInDRAMCkpt := pinnedCkptLive[e.PointerHash]
 				if ptrInfo.HasLivePtrMeta {
 					return false
 				}

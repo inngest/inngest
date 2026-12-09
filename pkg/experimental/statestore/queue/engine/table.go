@@ -23,6 +23,11 @@ const (
 	// blocks (e.g. long-lived L3 wheel segments) with ScrubBarrierLSN so they
 	// cannot pin MinLiveSegmentLSN and block tombstone GC indefinitely.
 	DefaultDefragAgeRewriteLSNWindow uint64 = 100_000
+	// DefaultShallowColdMaxBytes is the per-pointer byte threshold below which
+	// cold FIFO backlogs live in ColdIndex ('q') instead of allocating ODirect
+	// FIFO blocks. Pointers whose cumulative cold FIFO bytes reach or exceed
+	// this threshold bypass 'q' or atomically promote to ODirectFIFOWheelStore.
+	DefaultShallowColdMaxBytes int64 = 32 << 10
 )
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when
@@ -75,6 +80,13 @@ type TableOptions struct {
 	// pointerState / ptrReg entries into ColdIndex ('h'/'p'). Defaults to false
 	// (enabled whenever ColdIndex != nil).
 	DisableColdPointerEviction bool
+	// ShallowColdMaxBytes sets the per-pointer byte threshold for storing
+	// shallow cold FIFO backlogs in ColdIndex ('q') before promoting/bypassing
+	// to ODirectFIFOWheelStore. Defaults to DefaultShallowColdMaxBytes (32 KiB).
+	ShallowColdMaxBytes int64
+	// DisableShallowColdFIFO disables storing shallow cold FIFO backlogs in
+	// ColdIndex ('q'), routing all cold FIFO spills straight to ColdQueueStore.
+	DisableShallowColdFIFO bool
 }
 
 type pointerState struct {
@@ -84,7 +96,10 @@ type pointerState struct {
 	coldCount               int64
 	coldWheelCount          int64 // subset of coldCount residing in Cold Timing Wheel (not Cold FIFO)
 	coldWheelMinAtMS        int64 // lower bound on AtMS for items in Cold Timing Wheel (EmptyWatermarkMS when empty)
-	inTransitCount          int64 // items popped from Cold FIFO awaiting insertion into HeadWindow
+	coldStorageTier         ColdStorageTier
+	shallowFIFOBytes        int64  // exact encoded 'q' bytes for live shallow cold FIFO items
+	shallowTombSafeLSN      uint64 // minimum tombstone LSN still potentially needed by 'q' copies (0 when no shallow items)
+	inTransitCount          int64  // items popped from Cold FIFO awaiting insertion into HeadWindow
 	inProgCount             int64
 	provisionalCount        int64 // subset of inProgCount with Provisional == true
 	provisionalLeaseUntilMS int64 // max LeaseExpiresAtMS across active provisional leases on ptr
@@ -185,6 +200,41 @@ func (ps *pointerState) effectiveNormalWatermarkMS(rawWM1 int64) int64 {
 	return rawWM1
 }
 
+func (ps *pointerState) coldFIFOCount() int64 {
+	if ps.coldCount <= ps.coldWheelCount {
+		return 0
+	}
+	return ps.coldCount - ps.coldWheelCount
+}
+
+// setColdStorageTierLocked transitions ps.coldStorageTier while keeping
+// t.shallowColdPtrCount exact. Caller locks st.mu.
+func (ps *pointerState) setColdStorageTierLocked(t *Table, next ColdStorageTier) {
+	if ps.coldStorageTier == next {
+		return
+	}
+	if ps.coldStorageTier == ColdStorageTierPebble {
+		t.shallowColdPtrCount.Add(-1)
+	}
+	if next == ColdStorageTierPebble {
+		t.shallowColdPtrCount.Add(1)
+		t.hasEverUsedShallowCold.Store(true)
+	}
+	ps.coldStorageTier = next
+}
+
+// noteShallowWriteLocked lowers ps.shallowTombSafeLSN to cover newly written
+// 'q' copies so tombstone GC never drops a tombstone still required by 'q'.
+// Caller locks st.mu.
+func (ps *pointerState) noteShallowWriteLocked(minMutLSN uint64) {
+	if minMutLSN == 0 {
+		minMutLSN = 1
+	}
+	if ps.shallowTombSafeLSN == 0 || minMutLSN < ps.shallowTombSafeLSN {
+		ps.shallowTombSafeLSN = minMutLSN
+	}
+}
+
 func (ps *pointerState) backlog() int64 {
 	return int64(ps.hw.Len()) + ps.l0Count + ps.coldCount + ps.inTransitCount
 }
@@ -265,8 +315,9 @@ type pendingColdOp struct {
 }
 
 type pendingIdxDeleteBatch struct {
-	upToEpoch uint64
-	keys      []ColdIndexDeleteKey
+	upToEpoch   uint64
+	keys        []ColdIndexDeleteKey
+	shallowKeys []ShallowFIFOKey
 }
 
 type retiredIdxMask struct {
@@ -295,6 +346,8 @@ type Table struct {
 	defragAgeRewriteLSNWindow uint64
 	leaseTokenPrefix          uint64
 	coldPtrEvictionEnabled    bool
+	shallowColdMaxBytes       int64
+	shallowColdEnabled        bool
 
 	arena     *Arena
 	l0        *l0Wheel
@@ -346,6 +399,9 @@ type Table struct {
 	evictedColdItemCount      atomic.Int64
 	evictedColdWheelCount     atomic.Int64
 	unhydratedDeltaCount      atomic.Int64
+	shallowColdPtrCount       atomic.Int64
+	shallowSpillInFlight      atomic.Int64
+	hasEverUsedShallowCold    atomic.Bool
 	coldPtrVersionWriteSeq    atomic.Uint64
 	coldPtrVersionScrubbedSeq uint64 // guarded by coldGateMu
 	// evictedCancelMu is a strict leaf mutex (never held across any other lock)
@@ -474,7 +530,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	if o.Log == nil || o.Clock == nil {
 		return nil, fmt.Errorf("statestore/queue: TableOptions requires Log and Clock: %w", queue.ErrInvalidArg)
 	}
-	if o.OverlayBytes < 0 || o.MaxHotDRAMBytes < 0 || o.MaxKHot < 0 || o.MinKHot < 0 {
+	if o.OverlayBytes < 0 || o.MaxHotDRAMBytes < 0 || o.MaxKHot < 0 || o.MinKHot < 0 || o.ShallowColdMaxBytes < 0 {
 		return nil, fmt.Errorf("statestore/queue: negative option value: %w", queue.ErrInvalidArg)
 	}
 	if o.LeaseTokenPrefix&queue.LeaseTokenSeqMask != 0 {
@@ -509,6 +565,10 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 	if o.DefragAgeRewriteLSNWindow == 0 {
 		o.DefragAgeRewriteLSNWindow = DefaultDefragAgeRewriteLSNWindow
+	}
+	shallowMaxBytes := o.ShallowColdMaxBytes
+	if shallowMaxBytes == 0 {
+		shallowMaxBytes = DefaultShallowColdMaxBytes
 	}
 
 	tracker, err := newGroupJobTracker()
@@ -545,7 +605,9 @@ func NewTable(o TableOptions) (*Table, error) {
 		defaultLeaseTTL:           o.DefaultLeaseTTLMS,
 		defragAgeRewriteLSNWindow: o.DefragAgeRewriteLSNWindow,
 		leaseTokenPrefix:          o.LeaseTokenPrefix,
-		coldPtrEvictionEnabled:    coldIdx != nil && !o.DisableColdPointerEviction,
+		coldPtrEvictionEnabled:    o.ColdIndex != nil && !o.DisableColdPointerEviction,
+		shallowColdMaxBytes:       shallowMaxBytes,
+		shallowColdEnabled:        o.Cold != nil && o.ColdIndex != nil && !o.DisableShallowColdFIFO && shallowMaxBytes > 0,
 		arena:                     NewArena(o.ArenaMaxBytes, o.PoisonOnFree),
 		l0:                        newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:                    newInProgStore(),
@@ -947,6 +1009,9 @@ func (t *Table) decPointerColdCountLocked(ps *pointerState, fifoDec, wheelDec in
 		ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 		ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
 		ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+		ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+		ps.shallowFIFOBytes = 0
+		ps.shallowTombSafeLSN = 0
 	}
 	return total
 }
@@ -1181,6 +1246,44 @@ func dedupColdIndexDeleteKeys(keys []ColdIndexDeleteKey) []ColdIndexDeleteKey {
 	return out
 }
 
+// recordPendingIdxDeleteBatchLocked registers already-written MVCC retirement
+// markers (at retireEpoch) for in-memory read masking and post-checkpoint
+// physical key purging. Caller locks coldGateMu.
+func (t *Table) recordPendingIdxDeleteBatchLocked(retireEpoch uint64, keys []ColdIndexDeleteKey, shallowKeys []ShallowFIFOKey) {
+	if len(keys) == 0 && len(shallowKeys) == 0 {
+		return
+	}
+	cpKeys := dedupColdIndexDeleteKeys(keys)
+	var cpShallow []ShallowFIFOKey
+	if len(shallowKeys) > 0 {
+		cpShallow = append([]ShallowFIFOKey(nil), shallowKeys...)
+	}
+	t.pendingIdxDeletes = append(t.pendingIdxDeletes, pendingIdxDeleteBatch{
+		upToEpoch:   retireEpoch,
+		keys:        cpKeys,
+		shallowKeys: cpShallow,
+	})
+	if len(cpKeys) > 0 {
+		t.pendingIdxRetiredMu.Lock()
+		if t.pendingIdxRetired == nil {
+			t.pendingIdxRetired = make(map[queue.ItemKey][]retiredIdxMask, len(cpKeys))
+		}
+		for _, k := range cpKeys {
+			masks := t.pendingIdxRetired[k.ItemIDHash]
+			if n := len(masks); n > 0 && masks[n-1].maxMutLSN == k.MaxMutLSN && masks[n-1].upToEpoch <= retireEpoch {
+				masks[n-1].upToEpoch = retireEpoch
+				continue
+			}
+			t.pendingIdxRetired[k.ItemIDHash] = append(masks, retiredIdxMask{
+				upToEpoch: retireEpoch,
+				maxMutLSN: k.MaxMutLSN,
+			})
+		}
+		t.pendingIdxRetiredMu.Unlock()
+	}
+	t.hasPendingIdxDeletes.Store(true)
+}
+
 // queuePendingIdxDeletesLocked writes MVCC-epoch delete markers into ColdIndex
 // at retireEpoch = currentSpillEpoch+1 (flushed durably BEFORE the next 0x13
 // checkpoint commit, and ignored via abortedEpochs on crashes before that
@@ -1196,27 +1299,7 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 	if err := t.coldIdx.MarkDeleted(retireEpoch, cp); err != nil {
 		t.recordColdIdxFatalErr(err)
 	}
-	t.pendingIdxDeletes = append(t.pendingIdxDeletes, pendingIdxDeleteBatch{
-		upToEpoch: retireEpoch,
-		keys:      cp,
-	})
-	t.pendingIdxRetiredMu.Lock()
-	if t.pendingIdxRetired == nil {
-		t.pendingIdxRetired = make(map[queue.ItemKey][]retiredIdxMask, len(cp))
-	}
-	for _, k := range cp {
-		masks := t.pendingIdxRetired[k.ItemIDHash]
-		if n := len(masks); n > 0 && masks[n-1].maxMutLSN == k.MaxMutLSN && masks[n-1].upToEpoch <= retireEpoch {
-			masks[n-1].upToEpoch = retireEpoch
-			continue
-		}
-		t.pendingIdxRetired[k.ItemIDHash] = append(masks, retiredIdxMask{
-			upToEpoch: retireEpoch,
-			maxMutLSN: k.MaxMutLSN,
-		})
-	}
-	t.pendingIdxRetiredMu.Unlock()
-	t.hasPendingIdxDeletes.Store(true)
+	t.recordPendingIdxDeleteBatchLocked(retireEpoch, cp, nil)
 	nextEp := t.allocStagedEpochLocked()
 	t.currentSpillEpoch.Store(nextEp)
 }
@@ -1231,9 +1314,26 @@ func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
 	hadErr := false
 	for _, b := range t.pendingIdxDeletes {
 		if b.upToEpoch <= cutEpoch {
-			if err := t.coldIdx.DeleteKeys(b.upToEpoch, b.keys); err != nil {
-				t.recordColdIdxRetryErr(err)
-				hadErr = true
+			var batchErr error
+			if len(b.keys) > 0 {
+				if err := t.coldIdx.DeleteKeys(b.upToEpoch, b.keys); err != nil {
+					t.recordColdIdxRetryErr(err)
+					hadErr = true
+					batchErr = err
+				} else {
+					b.keys = nil
+				}
+			}
+			if len(b.shallowKeys) > 0 {
+				if err := t.coldIdx.DeleteShallowFIFOKeys(b.upToEpoch, b.shallowKeys); err != nil {
+					t.recordColdIdxRetryErr(err)
+					hadErr = true
+					batchErr = err
+				} else {
+					b.shallowKeys = nil
+				}
+			}
+			if batchErr != nil {
 				t.pendingIdxDeletes[writeIdx] = b
 				writeIdx++
 			}

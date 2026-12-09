@@ -141,6 +141,15 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 					retryOps = append(retryOps, op)
 					continue
 				}
+				if _, sErr := t.dropShallowFIFOPointerUnderColdGateLocked(op.ptrHash, op.lsn); sErr != nil {
+					if isRetryableColdIdxErr(sErr) {
+						t.recordColdIdxRetryErr(sErr)
+					} else {
+						t.recordColdIdxFatalErr(sErr)
+					}
+					retryOps = append(retryOps, op)
+					continue
+				}
 				if _, err := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn); err == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
 				} else {
@@ -148,13 +157,33 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 					retryOps = append(retryOps, op)
 				}
 			case coldOpDropGroupTS:
+				var shallowDropped, shallowBytes int64
+				var shallowFloorMS int64 = coldqueue.EmptyWatermarkMS
+				var shallowEmpty bool
+				if t.coldIdx != nil && (t.shallowColdEnabled || t.hasEverUsedShallowCold.Load()) {
+					var sErr error
+					shallowDropped, shallowBytes, shallowFloorMS, shallowEmpty, sErr = t.dropShallowFIFOGroupTSUnderColdGateLocked(op.ptrHash, op.startMS, op.endMS, op.lsn)
+					if sErr != nil {
+						if isRetryableColdIdxErr(sErr) {
+							t.recordColdIdxRetryErr(sErr)
+						} else {
+							t.recordColdIdxFatalErr(sErr)
+						}
+						retryOps = append(retryOps, op)
+						continue
+					}
+					if shallowDropped > 0 {
+						t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+					}
+				}
 				_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS, op.lsn)
 				if err == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
 				} else {
 					t.recordColdFatalErr(err)
 				}
-				if itemsDropped > 0 {
+				totalDropped := itemsDropped + shallowDropped
+				if totalDropped > 0 {
 					ptr := op.ptr
 					ok := ptr != (queue.PointerKey{})
 					if !ok {
@@ -170,9 +199,21 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 						st := t.stripeOf(ptr)
 						st.mu.Lock()
 						if ps := st.ptrs[ptr]; ps != nil && ps.coldMetaLoaded {
-							t.decPointerColdCountLocked(ps, itemsDropped, 0, true)
+							t.decPointerColdCountLocked(ps, totalDropped, 0, true)
 							ps.stateRev++
-							if ps.coldCount > ps.coldWheelCount {
+							if shallowDropped > 0 && ps.coldStorageTier == ColdStorageTierPebble {
+								if shallowEmpty || ps.coldFIFOCount() == 0 {
+									ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+									ps.shallowFIFOBytes = 0
+									ps.shallowTombSafeLSN = 0
+									ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+									ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+									ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+								} else {
+									ps.shallowFIFOBytes = max(int64(0), ps.shallowFIFOBytes-shallowBytes)
+									ps.hw.coldFloorMS = shallowFloorMS
+								}
+							} else if itemsDropped > 0 && ps.coldCount > ps.coldWheelCount {
 								if refreshFn != nil {
 									needRefresh = true
 								} else {
@@ -215,6 +256,17 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 						for _, pm := range metas {
 							if queue.IsFinalizePointer(pm.Pointer) {
 								continue
+							}
+							if pm.StorageTier == ColdStorageTierPebble && t.coldIdx != nil {
+								if _, _, _, _, sErr := t.dropShallowFIFOGroupTSUnderColdGateLocked(pm.PointerHash, op.startMS, op.endMS, op.lsn); sErr != nil {
+									if isRetryableColdIdxErr(sErr) {
+										t.recordColdIdxRetryErr(sErr)
+									} else {
+										t.recordColdIdxFatalErr(sErr)
+									}
+									scopeErr = sErr
+									continue
+								}
 							}
 							if _, _, dErr := t.cold.DropBlocksInGroupTSRange(t.vshard, pm.PointerHash, op.startMS, op.endMS, op.lsn); dErr == nil {
 								t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
@@ -870,19 +922,29 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 		}
 
 		type stormPtrPlan struct {
-			ptr         queue.PointerKey
-			ptrHash     coldqueue.PointerHash
-			parked      bool
-			hotSlice    []livePromo
-			coldSlice   []livePromo
-			prioItems   []coldqueue.ColdItem
-			normItems   []coldqueue.ColdItem
-			prioHints   []coldqueue.ColdLocHint
-			normHints   []coldqueue.ColdLocHint
-			minColdAtMS int64
-			maxNormAtMS int64
-			prioWritten bool
-			normWritten bool
+			ptr              queue.PointerKey
+			ptrHash          coldqueue.PointerHash
+			parked           bool
+			curTier          ColdStorageTier
+			curShallowBytes  int64
+			targetTier          ColdStorageTier
+			addedShallow        int64
+			shadowedShallow     int64
+			shadowedShallowByts int64
+			shallowMinMutLSN    uint64
+			promoDeadSkipped    int64
+			hotSlice         []livePromo
+			coldSlice        []livePromo
+			prioItems        []coldqueue.ColdItem
+			normItems        []coldqueue.ColdItem
+			prioHints        []coldqueue.ColdLocHint
+			normHints        []coldqueue.ColdLocHint
+			minColdAtMS      int64
+			maxNormAtMS      int64
+			prioWritten      bool
+			normWritten      bool
+			shallowWritten   bool
+			promotedWritten  bool
 		}
 		plans := make([]stormPtrPlan, 0, len(ptrOrder))
 		var unregDelKeys []ColdIndexDeleteKey
@@ -925,19 +987,27 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			}
 			var hwLen int
 			var parked bool
+			var curTier ColdStorageTier
+			var curShallowBytes int64
 			coldFloor := coldqueue.EmptyWatermarkMS
 			coldTailMax := emptyColdTailMaxMS
 			normPoppedMax := emptyColdTailMaxMS
 			if ps := st.ptrs[ptr]; ps != nil {
 				hwLen = ps.hw.Len()
 				parked = ps.parked
+				curTier = ps.coldStorageTier
+				curShallowBytes = ps.shallowFIFOBytes
 				coldFloor = ps.hw.coldFloorMS
 				coldTailMax = ps.hw.coldTailMaxAtMS
 				normPoppedMax = ps.normPoppedMaxAtMS
 			}
 			st.mu.Unlock()
 
-			hotRoom := kHot - hwLen
+			ptrKHot := kHot
+			if parked {
+				ptrKHot = 0
+			}
+			hotRoom := ptrKHot - hwLen
 			if hotRoom < 0 {
 				hotRoom = 0
 			}
@@ -974,13 +1044,15 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			totalHot += len(hotSlice)
 
 			plan := stormPtrPlan{
-				ptr:         ptr,
-				ptrHash:     ptrHash,
-				parked:      parked,
-				hotSlice:    hotSlice,
-				coldSlice:   coldSlice,
-				minColdAtMS: coldqueue.EmptyWatermarkMS,
-				maxNormAtMS: emptyColdTailMaxMS,
+				ptr:             ptr,
+				ptrHash:         ptrHash,
+				parked:          parked,
+				curTier:         curTier,
+				curShallowBytes: curShallowBytes,
+				hotSlice:        hotSlice,
+				coldSlice:       coldSlice,
+				minColdAtMS:     coldqueue.EmptyWatermarkMS,
+				maxNormAtMS:     emptyColdTailMaxMS,
 			}
 			for i := range coldSlice {
 				ci := *coldSlice[i].ci
@@ -1069,11 +1141,21 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 					}
 				}
 			}
-			if p.prioWritten {
-				appendWritten(p.prioItems, p.prioHints, false)
-			}
-			if p.normWritten {
-				appendWritten(p.normItems, p.normHints, true)
+			if p.shallowWritten || p.promotedWritten {
+				allCold := make([]coldqueue.ColdItem, 0, len(p.prioItems)+len(p.normItems))
+				allCold = append(allCold, p.prioItems...)
+				allCold = append(allCold, p.normItems...)
+				recordStormInFlight(allCold)
+				moved = int64(len(allCold))
+				minAt = p.minColdAtMS
+				maxNorm = p.maxNormAtMS
+			} else {
+				if p.prioWritten {
+					appendWritten(p.prioItems, p.prioHints, false)
+				}
+				if p.normWritten {
+					appendWritten(p.normItems, p.normHints, true)
+				}
 			}
 			if moved == 0 {
 				return nil
@@ -1092,6 +1174,12 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			st := t.stripeOf(p.ptr)
 			st.mu.Lock()
 			if psCur := st.ptrs[p.ptr]; psCur != nil {
+				if p.promoDeadSkipped > 0 {
+					t.decPointerColdCountLocked(psCur, p.promoDeadSkipped, 0, true)
+				}
+				if p.shadowedShallow > 0 {
+					t.decPointerColdCountLocked(psCur, p.shadowedShallow, 0, true)
+				}
 				if psCur.coldWheelCount >= moved {
 					psCur.coldWheelCount -= moved
 				} else {
@@ -1101,13 +1189,36 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 					psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
 				}
 				if psCur.coldCount > psCur.coldWheelCount {
-					if minAt < psCur.hw.coldFloorMS {
-						psCur.hw.coldFloorMS = minAt
+					if p.targetTier != ColdStorageTierNone {
+						psCur.setColdStorageTierLocked(t, p.targetTier)
+						if p.targetTier == ColdStorageTierPebble {
+							psCur.shallowFIFOBytes = max(int64(0), psCur.shallowFIFOBytes-p.shadowedShallowByts) + p.addedShallow
+							psCur.noteShallowWriteLocked(p.shallowMinMutLSN)
+						} else {
+							psCur.shallowFIFOBytes = 0
+							psCur.shallowTombSafeLSN = 0
+							if p.promotedWritten {
+								psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
+							}
+						}
 					}
-					if maxNorm > psCur.hw.coldTailMaxAtMS {
-						psCur.hw.coldTailMaxAtMS = maxNorm
+					if p.promotedWritten {
+						if minAt != coldqueue.EmptyWatermarkMS {
+							psCur.hw.coldFloorMS = minAt
+						}
+						if maxNorm != emptyColdTailMaxMS {
+							psCur.hw.coldTailMaxAtMS = maxNorm
+						}
+					} else {
+						if minAt < psCur.hw.coldFloorMS {
+							psCur.hw.coldFloorMS = minAt
+						}
+						if maxNorm > psCur.hw.coldTailMaxAtMS {
+							psCur.hw.coldTailMaxAtMS = maxNorm
+						}
 					}
 				}
+				psCur.stateRev++
 				t.updatePointerReadinessLocked(psCur, &rollbackEvents)
 			} else {
 				markDirty = true
@@ -1121,10 +1232,82 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			return putErr
 		}
 
-		// Phase 1 (strictly OFF cmu): execute ALL ColdFIFO AppendFIFO writes
-		// across ALL pointers.
+		// Phase 1 (strictly OFF cmu): execute ALL Cold FIFO writes (shallow
+		// Pebble 'q', atomic Pebble->ODirect promotion, or direct ODirect
+		// AppendFIFO) across ALL pointers.
+		stormShallowPinned := false
+		defer func() {
+			if stormShallowPinned {
+				t.shallowSpillInFlight.Add(-1)
+			}
+		}()
 		for pi := range plans {
 			p := &plans[pi]
+			if len(p.prioItems) == 0 && len(p.normItems) == 0 {
+				continue
+			}
+			if t.coldIdx != nil && p.curTier != ColdStorageTierODirect {
+				coldBytes := shallowBatchBytes(p.prioItems, p.normItems)
+				canStayShallow := t.shallowColdEnabled &&
+					((p.curTier == ColdStorageTierNone && coldBytes < t.shallowColdMaxBytes && t.odirectFIFOEmptyLocked(p.ptrHash)) ||
+						(p.curTier == ColdStorageTierPebble && p.curShallowBytes+coldBytes < t.shallowColdMaxBytes))
+				if canStayShallow {
+					if !stormShallowPinned {
+						t.shallowSpillInFlight.Add(1)
+						stormShallowPinned = true
+					}
+					allCold := make([]coldqueue.ColdItem, 0, len(p.prioItems)+len(p.normItems))
+					allCold = append(allCold, p.prioItems...)
+					allCold = append(allCold, p.normItems...)
+					wRes, wErr := t.writeShallowSpillUnderColdGateLocked(p.ptrHash, allCold, p.curTier == ColdStorageTierPebble)
+					if wErr != nil {
+						freeAllPlanHandles()
+						for pj := 0; pj < pi; pj++ {
+							_ = commitWrittenColdPlan(&plans[pj], true, true)
+						}
+						return 0, wErr
+					}
+					p.shallowWritten = true
+					p.addedShallow = wRes.addedBytes
+					p.shadowedShallow = wRes.shadowedCount
+					p.shadowedShallowByts = wRes.shadowedBytes
+					p.shallowMinMutLSN = wRes.minMutLSN
+					p.targetTier = ColdStorageTierPebble
+					t.hasEverSpilled.Store(true)
+					continue
+				}
+				if p.curTier == ColdStorageTierPebble {
+					allCold := make([]coldqueue.ColdItem, 0, len(p.prioItems)+len(p.normItems))
+					allCold = append(allCold, p.prioItems...)
+					allCold = append(allCold, p.normItems...)
+					pRes, pErr := t.promoteShallowAndAppendODirectUnderColdGateLocked(p.ptr, p.parked, allCold)
+					if pRes.appendedODirect {
+						p.promotedWritten = true
+						p.promoDeadSkipped = pRes.deadSkipped
+						p.targetTier = ColdStorageTierODirect
+						if pRes.minAtMS < p.minColdAtMS {
+							p.minColdAtMS = pRes.minAtMS
+						}
+						if pRes.maxAtMS > p.maxNormAtMS {
+							p.maxNormAtMS = pRes.maxAtMS
+						}
+						t.hasEverSpilled.Store(true)
+					}
+					if pErr != nil {
+						freeAllPlanHandles()
+						endIdx := pi
+						if pRes.appendedODirect {
+							endIdx = pi + 1
+						}
+						for pj := 0; pj < endIdx; pj++ {
+							_ = commitWrittenColdPlan(&plans[pj], true, true)
+						}
+						return 0, pErr
+					}
+					continue
+				}
+			}
+			p.targetTier = ColdStorageTierODirect
 			if len(p.prioItems) > 0 {
 				hints, err := t.cold.AppendFIFO(t.vshard, p.ptrHash, coldqueue.LanePriority, p.parked, p.prioItems)
 				if err != nil {
@@ -1292,6 +1475,12 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 					}
 				}
 				if psCur := st.ptrs[p.ptr]; psCur != nil {
+					if p.promoDeadSkipped > 0 {
+						t.decPointerColdCountLocked(psCur, p.promoDeadSkipped, 0, true)
+					}
+					if p.shadowedShallow > 0 {
+						t.decPointerColdCountLocked(psCur, p.shadowedShallow, 0, true)
+					}
 					moved := int64(len(p.coldSlice))
 					if psCur.coldWheelCount >= moved {
 						psCur.coldWheelCount -= moved
@@ -1302,13 +1491,36 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 						psCur.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
 					}
 					if psCur.coldCount > psCur.coldWheelCount {
-						if p.minColdAtMS < psCur.hw.coldFloorMS {
-							psCur.hw.coldFloorMS = p.minColdAtMS
+						if p.targetTier != ColdStorageTierNone {
+							psCur.setColdStorageTierLocked(t, p.targetTier)
+							if p.targetTier == ColdStorageTierPebble {
+								psCur.shallowFIFOBytes = max(int64(0), psCur.shallowFIFOBytes-p.shadowedShallowByts) + p.addedShallow
+								psCur.noteShallowWriteLocked(p.shallowMinMutLSN)
+							} else {
+								psCur.shallowFIFOBytes = 0
+								psCur.shallowTombSafeLSN = 0
+								if p.promotedWritten {
+									psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
+								}
+							}
 						}
-						if p.maxNormAtMS > psCur.hw.coldTailMaxAtMS {
-							psCur.hw.coldTailMaxAtMS = p.maxNormAtMS
+						if p.promotedWritten {
+							if p.minColdAtMS != coldqueue.EmptyWatermarkMS {
+								psCur.hw.coldFloorMS = p.minColdAtMS
+							}
+							if p.maxNormAtMS != emptyColdTailMaxMS {
+								psCur.hw.coldTailMaxAtMS = p.maxNormAtMS
+							}
+						} else {
+							if p.minColdAtMS < psCur.hw.coldFloorMS {
+								psCur.hw.coldFloorMS = p.minColdAtMS
+							}
+							if p.maxNormAtMS > psCur.hw.coldTailMaxAtMS {
+								psCur.hw.coldTailMaxAtMS = p.maxNormAtMS
+							}
 						}
 					}
+					psCur.stateRev++
 					promoted += liveCold
 				} else {
 					// Pointer was canceled/pruned concurrently during Phase 1;

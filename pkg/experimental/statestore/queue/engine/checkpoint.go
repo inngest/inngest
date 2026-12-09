@@ -11,6 +11,7 @@ const (
 	ckptMagic     uint32 = 0x51434B50 // "QCKP"
 	ckptVersion   uint16 = 1
 	ckptVersionV2 uint16 = 2
+	ckptVersionV3 uint16 = 3
 
 	ckptPtrMetaWireLen    = queue.PointerKeyWireLen + 1 + 7*8
 	ckptHotItemMinWireLen = queue.PointerKeyWireLen + 81
@@ -30,6 +31,8 @@ type ckptPointerMeta struct {
 	WakeAtMS         int64
 	LastUnparkedAtMS int64
 	Sequential       bool
+	StorageTier      ColdStorageTier
+	ShallowFIFOBytes int64
 }
 
 type ckptHotItem struct {
@@ -104,7 +107,15 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 	var ptrBuf [queue.PointerKeyWireLen]byte
 
 	ver := ckptVersion
-	if s.EvictedColdPtrCount > 0 || s.EvictedColdItemCount > 0 || s.EvictedColdWheelCount > 0 {
+	var shallowPtrIndices []int
+	for i := range s.Pointers {
+		if s.Pointers[i].StorageTier == ColdStorageTierPebble || s.Pointers[i].ShallowFIFOBytes > 0 {
+			shallowPtrIndices = append(shallowPtrIndices, i)
+		}
+	}
+	if len(shallowPtrIndices) > 0 {
+		ver = ckptVersionV3
+	} else if s.EvictedColdPtrCount > 0 || s.EvictedColdItemCount > 0 || s.EvictedColdWheelCount > 0 {
 		ver = ckptVersionV2
 	}
 	dst = binary.LittleEndian.AppendUint32(dst, ckptMagic)
@@ -167,6 +178,9 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		}
 		if p.Sequential {
 			bits |= 1 << 1
+		}
+		if ver >= ckptVersionV3 {
+			bits |= (uint8(p.StorageTier) & 0x3) << 2
 		}
 		dst = append(dst, bits)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.WakeAtMS))
@@ -324,10 +338,17 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		}
 	}
 
-	if ver == ckptVersionV2 {
+	if ver >= ckptVersionV2 {
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdItemCount))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdWheelCount))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdPtrCount))
+	}
+	if ver >= ckptVersionV3 {
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(shallowPtrIndices)))
+		for _, idx := range shallowPtrIndices {
+			dst = binary.LittleEndian.AppendUint32(dst, uint32(idx))
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.Pointers[idx].ShallowFIFOBytes))
+		}
 	}
 
 	return dst
@@ -341,7 +362,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	ver := binary.LittleEndian.Uint16(p[4:6])
-	if ver != ckptVersion && ver != ckptVersionV2 {
+	if ver != ckptVersion && ver != ckptVersionV2 && ver != ckptVersionV3 {
 		return nil, errBadCheckpoint
 	}
 	off := 6
@@ -553,6 +574,13 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			s.Pointers[i].ColdFloorMS = int64(cf)
 			s.Pointers[i].Parked = bitsB[0]&(1<<0) != 0
 			s.Pointers[i].Sequential = bitsB[0]&(1<<1) != 0
+			if ver >= ckptVersionV3 {
+				tier := ColdStorageTier((bitsB[0] >> 2) & 0x3)
+				if tier > ColdStorageTierODirect {
+					return nil, errBadCheckpoint
+				}
+				s.Pointers[i].StorageTier = tier
+			}
 			s.Pointers[i].WakeAtMS = int64(wk)
 			s.Pointers[i].LastUnparkedAtMS = int64(lu)
 			s.Pointers[i].ColdTailMaxAtMS = int64(ctm)
@@ -944,7 +972,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		}
 	}
 
-	if ver == ckptVersionV2 {
+	if ver >= ckptVersionV2 {
 		evItemsU, ok := readU64()
 		if !ok {
 			return nil, errBadCheckpoint
@@ -964,6 +992,27 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			s.EvictedColdWheelCount > s.EvictedColdItemCount ||
 			(s.EvictedColdPtrCount == 0 && s.EvictedColdItemCount > 0) {
 			return nil, errBadCheckpoint
+		}
+	}
+	if ver >= ckptVersionV3 {
+		sc, ok := readU32()
+		if !ok || uint64(sc)*12 > uint64(len(p)-off) {
+			return nil, errBadCheckpoint
+		}
+		for range sc {
+			idxU, ok := readU32()
+			if !ok || int(idxU) >= len(s.Pointers) {
+				return nil, errBadCheckpoint
+			}
+			sbU, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			sb := int64(sbU)
+			if sb < 0 {
+				return nil, errBadCheckpoint
+			}
+			s.Pointers[idxU].ShallowFIFOBytes = sb
 		}
 	}
 

@@ -295,7 +295,8 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 		WakeAtMS:          ps.wakeAtMS,
 		LastUnparkedAtMS:  ps.lastUnparkedAtMS,
 		Sequential:        ps.sequential,
-		StorageTier:       ColdStorageTierODirect,
+		StorageTier:       ps.coldStorageTier,
+		ShallowFIFOBytes:  ps.shallowFIFOBytes,
 		NormPoppedMaxAtMS: ps.normPoppedMaxAtMS,
 	}
 	st.mu.Unlock()
@@ -315,6 +316,7 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 	}
 	// Atomically publish the staged epoch and hand ownership from DRAM -> Pebble.
 	t.publishStagedEpochLocked(stageEp)
+	cur.setColdStorageTierLocked(t, ColdStorageTierNone)
 	delete(st.ptrs, ptr)
 	t.ptrReg.Unregister(ptr)
 	t.coldEvictedPtrCount.Add(1)
@@ -447,6 +449,15 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	// Merge cold base fields into ps while preserving any newer DRAM changes.
 	ps.coldCount += meta.ColdCount
 	ps.coldWheelCount += meta.ColdWheelCount
+	if ps.coldStorageTier == ColdStorageTierNone && meta.StorageTier != ColdStorageTierNone {
+		ps.setColdStorageTierLocked(t, meta.StorageTier)
+		if meta.StorageTier == ColdStorageTierPebble && ps.shallowTombSafeLSN == 0 {
+			ps.shallowTombSafeLSN = 1
+		}
+	}
+	if meta.ShallowFIFOBytes > 0 {
+		ps.shallowFIFOBytes += meta.ShallowFIFOBytes
+	}
 	if meta.ColdWheelMinAtMS != coldqueue.EmptyWatermarkMS && (ps.coldWheelMinAtMS == coldqueue.EmptyWatermarkMS || meta.ColdWheelMinAtMS < ps.coldWheelMinAtMS) {
 		ps.coldWheelMinAtMS = meta.ColdWheelMinAtMS
 	}

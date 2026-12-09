@@ -351,13 +351,29 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 			return queue.StoredItem{}, 0, coldErr
 		}
 		if !ok {
+			// If a concurrent refill moved the item out of ColdIndex into
+			// inTransitCold/HeadWindow between the tracker check above and
+			// lookupLiveColdItemErr, it is now present in tracker/inTransitCold.
+			if attempt < 5 && t.hasEverSpilled.Load() {
+				t.trackerMu.Lock()
+				moved := t.tracker.HasItem(itemIDHash)
+				if !moved {
+					_, moved = t.inTransitCold[itemIDHash]
+				}
+				t.trackerMu.Unlock()
+				if moved {
+					unlockAll()
+					runtime.Gosched()
+					continue
+				}
+			}
 			return queue.StoredItem{}, 0, queue.ErrNotFound
 		}
 		if t.cold == nil {
 			return queue.StoredItem{}, 0, queue.ErrNotFound
 		}
-		ciStore, ok := t.cold.(coldInspectionStore)
-		if !ok {
+		ciStore, hasCIStore := t.cold.(coldInspectionStore)
+		if !hasCIStore && (!ent.IsShallow || t.coldIdx == nil) {
 			return queue.StoredItem{}, 0, queue.ErrNotFound
 		}
 
@@ -407,7 +423,15 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 			ent = ent2
 			ptr = ptr2
 		}
-		coldItem, found, err := ciStore.ReadItemAt(ctx, t.vshard, ent.PointerHash, itemIDHash, ent.EnqueueLSN, ent.MutLSN, ent.AtMS, ent.ColdLoc)
+		var coldItem coldqueue.ColdItem
+		var found bool
+		var err error
+		if ent.IsShallow && t.coldIdx != nil {
+			coldItem, found, err = t.readShallowFIFOItemUnderColdGateLocked(ent.PointerHash, itemIDHash, ent.EnqueueLSN, ent.MutLSN, ent.AtMS)
+		}
+		if err == nil && !found && hasCIStore {
+			coldItem, found, err = ciStore.ReadItemAt(ctx, t.vshard, ent.PointerHash, itemIDHash, ent.EnqueueLSN, ent.MutLSN, ent.AtMS, ent.ColdLoc)
+		}
 		unlockAll()
 		if err != nil {
 			return queue.StoredItem{}, 0, err
@@ -609,7 +633,8 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 	}
 	t.trackerMu.Unlock()
 
-	// 3. Collect from ColdQueueStore (LanePriority + LaneNormal + Cold Wheel) under coldGateMu.
+	// 3. Collect from Cold FIFO (Pebble 'q' or ODirect LanePriority+LaneNormal)
+	//    and Cold Wheel under coldGateMu.
 	if hasCold && t.cold != nil {
 		// isStale drops canceled, superseded, and pre-cursor copies inside
 		// PeekFIFO/PeekWheel so they do not consume maxItems and the returned
@@ -620,14 +645,22 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 			}
 			return t.tombstones.IsColdItemDead(req.Pointer.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
 		}
-		var prioItems, normItems, wheelItems []coldqueue.ColdItem
+		var shallowItems, prioItems, normItems, wheelItems []coldqueue.ColdItem
 		var err error
 		normLimit := maxItems
 		if normLimit < math.MaxInt {
 			normLimit++
 		}
 		t.coldGateMu.Lock()
-		if ciStore, ok := t.cold.(coldInspectionStore); ok {
+		st.mu.Lock()
+		var curTier ColdStorageTier
+		if psCur := st.ptrs[req.Pointer]; psCur != nil {
+			curTier = psCur.coldStorageTier
+		}
+		st.mu.Unlock()
+		if curTier == ColdStorageTierPebble && t.coldIdx != nil {
+			shallowItems, err = t.peekShallowFIFOUnderColdGateLocked(ptrHash, coldFromMS, req.UntilMS)
+		} else if ciStore, ok := t.cold.(coldInspectionStore); ok {
 			prioItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LanePriority, coldFromMS, req.UntilMS, maxItems, isStale)
 			if err == nil {
 				normItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LaneNormal, coldFromMS, req.UntilMS, normLimit, isStale)
@@ -681,6 +714,7 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 			}
 			t.trackerMu.Unlock()
 		}
+		appendCold(shallowItems)
 		appendCold(prioItems)
 		appendCold(normItems)
 		appendCold(wheelItems)
@@ -963,17 +997,14 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 			var coldExact, found bool
 			var estErr error
 			if t.cold != nil {
-				if ciStore, ok := t.cold.(coldInspectionStore); ok {
+				ciStore, hasCIStore := t.cold.(coldInspectionStore)
+				if hasCIStore || t.coldIdx != nil {
 					t.coldGateMu.Lock()
 					var hint coldqueue.ColdLocHint
 					ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemIDHash)
 					if coldErr != nil {
 						estErr = coldErr
 					} else {
-						if ok && ent.ColdLoc.Valid {
-							hint = ent.ColdLoc
-						}
-
 						// Filter against leaf-locked tombstones + coldSuperseded
 						// whenever this pointer may contain unpopped dead/mutated/canceled
 						// cold copies. When clean, pass nil so EstimatePositionFIFO stays O(1) exact.
@@ -984,9 +1015,22 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 								return t.tombstones.IsColdItemDead(scope, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci))
 							}
 						}
-						coldAhead, coldExact, found, estErr = ciStore.EstimatePositionFIFO(
-							ctx, t.vshard, ptrHash, item.ItemIDHash, item.EnqueueLSN, hint, isCanceledFn,
-						)
+						if ok && ent.IsShallow && t.coldIdx != nil {
+							coldAhead, found, estErr = t.estimateShallowFIFOPositionUnderColdGateLocked(
+								ptrHash, item.ItemIDHash, item.EnqueueLSN, item.AtMS, isCanceledFn,
+							)
+							if found {
+								coldExact = true
+							}
+						}
+						if estErr == nil && !found && hasCIStore {
+							if ok && ent.ColdLoc.Valid {
+								hint = ent.ColdLoc
+							}
+							coldAhead, coldExact, found, estErr = ciStore.EstimatePositionFIFO(
+								ctx, t.vshard, ptrHash, item.ItemIDHash, item.EnqueueLSN, hint, isCanceledFn,
+							)
+						}
 					}
 					t.coldGateMu.Unlock()
 				}

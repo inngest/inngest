@@ -63,7 +63,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 			st := &t.stripes[i]
 			st.mu.Lock()
 			for ptr, ps := range st.ptrs {
-				if ps.hw.Len() > kHot {
+				if ps.hw.Len() > effectivePointerKHotLocked(ps, kHot) {
 					activePtrs = append(activePtrs, ptr)
 				}
 			}
@@ -320,6 +320,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 				WakeAtMS:         ps.wakeAtMS,
 				LastUnparkedAtMS: ps.lastUnparkedAtMS,
 				Sequential:       ps.sequential,
+				StorageTier:      ps.coldStorageTier,
+				ShallowFIFOBytes: ps.shallowFIFOBytes,
 			})
 			ps.hw.ForEach(func(e hotEntry) bool {
 				idB, ckB, plB, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
@@ -488,6 +490,16 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 				}
 			}
 			if _, err := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64); err == nil {
+				if retEp, sErr := t.dropShallowFIFOPointerUnderColdGateLocked(dp.ptrHash, math.MaxUint64); sErr != nil {
+					t.recordColdIdxRetryErr(sErr)
+				} else if retEp > cutEpoch {
+					// Include the dead-pointer shallow retirement inside this
+					// 0x13 cut (coldGateMu is held exclusively so no other cold
+					// writes occurred) so crash recovery preserves the retirement
+					// and post-checkpoint Drain deletes it immediately.
+					cutEpoch = retEp
+					snap.ColdIdxCommittedEpoch = cutEpoch
+				}
 				t.raiseUnscrubbedDropLSN(max(uint64(1), applied))
 				st := &t.stripes[dp.stripeIdx]
 				st.mu.Lock()
@@ -513,12 +525,22 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		}
 	}
 	if t.coldIdx != nil {
+		var shallowPtrCount, shallowItemCount int64
+		for i := range snap.Pointers {
+			pm := &snap.Pointers[i]
+			if pm.StorageTier == ColdStorageTierPebble && pm.ColdCount > pm.ColdWheelCount {
+				shallowPtrCount++
+				shallowItemCount += pm.ColdCount - pm.ColdWheelCount
+			}
+		}
 		cutBinding := ColdCheckpointCutBinding{
-			CutEpoch:          cutEpoch,
-			CheckpointLSN:     applied,
-			EvictedPtrCount:   snap.EvictedColdPtrCount,
-			EvictedItemCount:  snap.EvictedColdItemCount,
-			EvictedWheelCount: snap.EvictedColdWheelCount,
+			CutEpoch:             cutEpoch,
+			CheckpointLSN:        applied,
+			EvictedPtrCount:      snap.EvictedColdPtrCount,
+			EvictedItemCount:     snap.EvictedColdItemCount,
+			EvictedWheelCount:    snap.EvictedColdWheelCount,
+			ShallowFIFOPtrCount:  shallowPtrCount,
+			ShallowFIFOItemCount: shallowItemCount,
 		}
 		if err := t.coldIdx.RecordCheckpointCut(cutBinding); err != nil {
 			t.recordColdIdxRetryErr(err)
@@ -602,34 +624,52 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.coldGateMu.Lock()
 	defer t.coldGateMu.Unlock()
 
-	// Pre-validate Aux ColdIndex compatibility when restoring a slim v2 0x13
-	// checkpoint containing evicted cold pointers BEFORE locking cmu or
-	// mutating DRAM state:
+	// Pre-validate Aux ColdIndex compatibility when restoring a checkpoint
+	// containing evicted cold pointers or Pebble-backed shallow cold FIFO
+	// pointers BEFORE locking cmu or mutating DRAM state:
 	//  1. Verify a durable ColdCheckpointCutBinding exists for cutEpoch and
-	//     matches CheckpointLSN and all evicted totals exactly.
-	//  2. Verify at least one live 'p'+'h' record exists at (cutEpoch, aborted)
-	//     when EvictedColdPtrCount > 0 (rejects empty/mismatched Aux indices).
-	if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 {
+	//     matches CheckpointLSN, evicted totals, and shallow FIFO totals.
+	//  2. Verify at least one live 'p'+'h' record exists when
+	//     EvictedColdPtrCount > 0, and at least one live 'q' record exists when
+	//     ShallowFIFOItemCount > 0 (rejects empty/mismatched Aux indices).
+	var shallowPtrCount, shallowItemCount int64
+	var sampleShallowPtr coldqueue.PointerHash
+	hasSampleShallow := false
+	for i := range snap.Pointers {
+		pm := &snap.Pointers[i]
+		if pm.StorageTier == ColdStorageTierPebble && pm.ColdCount > pm.ColdWheelCount {
+			shallowPtrCount++
+			shallowItemCount += pm.ColdCount - pm.ColdWheelCount
+			if !hasSampleShallow {
+				sampleShallowPtr = pm.Pointer.PointerHash()
+				hasSampleShallow = true
+			}
+		}
+	}
+	if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
+		shallowPtrCount > 0 || shallowItemCount > 0 {
 		if t.coldIdx == nil {
-			return fmt.Errorf("statestore/queue: checkpoint has %d evicted pointers without ColdIndex: %w", snap.EvictedColdPtrCount, errBadCheckpoint)
+			return fmt.Errorf("statestore/queue: checkpoint requires ColdIndex (evicted=%d shallow=%d): %w", snap.EvictedColdPtrCount, shallowPtrCount, errBadCheckpoint)
 		}
 		if snap.ColdIdxCommittedEpoch == 0 {
-			return fmt.Errorf("statestore/queue: slim checkpoint has zero ColdIdxCommittedEpoch: %w", errBadCheckpoint)
+			return fmt.Errorf("statestore/queue: Aux-backed checkpoint has zero ColdIdxCommittedEpoch: %w", errBadCheckpoint)
 		}
 		binding, found, err := t.coldIdx.GetCheckpointCut(snap.ColdIdxCommittedEpoch)
 		if err != nil {
 			return fmt.Errorf("statestore/queue: read ColdIndex cut binding for epoch %d: %w", snap.ColdIdxCommittedEpoch, err)
 		}
 		if !found {
-			return fmt.Errorf("statestore/queue: ColdIndex missing durable cut binding for slim checkpoint epoch %d: %w",
+			return fmt.Errorf("statestore/queue: ColdIndex missing durable cut binding for checkpoint epoch %d: %w",
 				snap.ColdIdxCommittedEpoch, errBadCheckpoint)
 		}
 		if binding.CheckpointLSN != ckpt.CheckpointLSN ||
 			binding.EvictedPtrCount != snap.EvictedColdPtrCount ||
 			binding.EvictedItemCount != snap.EvictedColdItemCount ||
-			binding.EvictedWheelCount != snap.EvictedColdWheelCount {
-			return fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d ptrs=%d items=%d wheel=%d): %w",
-				snap.ColdIdxCommittedEpoch, binding, ckpt.CheckpointLSN, snap.EvictedColdPtrCount, snap.EvictedColdItemCount, snap.EvictedColdWheelCount, errBadCheckpoint)
+			binding.EvictedWheelCount != snap.EvictedColdWheelCount ||
+			binding.ShallowFIFOPtrCount != shallowPtrCount ||
+			binding.ShallowFIFOItemCount != shallowItemCount {
+			return fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d ptrs=%d items=%d wheel=%d shallowPtrs=%d shallowItems=%d): %w",
+				snap.ColdIdxCommittedEpoch, binding, ckpt.CheckpointLSN, snap.EvictedColdPtrCount, snap.EvictedColdItemCount, snap.EvictedColdWheelCount, shallowPtrCount, shallowItemCount, errBadCheckpoint)
 		}
 		if snap.EvictedColdPtrCount > 0 {
 			page, _, lErr := t.coldIdx.ListPointerMetaAll(ColdPointerListAllOptions{Limit: 1}, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
@@ -637,8 +677,22 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 				return fmt.Errorf("statestore/queue: verify ColdIndex evicted pointer records for epoch %d: %w", snap.ColdIdxCommittedEpoch, lErr)
 			}
 			if len(page) == 0 {
-				return fmt.Errorf("statestore/queue: ColdIndex has zero live evicted pointer records for slim checkpoint epoch %d (want %d): %w",
+				return fmt.Errorf("statestore/queue: ColdIndex has zero live evicted pointer records for checkpoint epoch %d (want %d): %w",
 					snap.ColdIdxCommittedEpoch, snap.EvictedColdPtrCount, errBadCheckpoint)
+			}
+		}
+		if hasSampleShallow {
+			qItems, qErr := t.coldIdx.ScanShallowFIFO(ShallowFIFOScanOptions{
+				PointerHash: sampleShallowPtr,
+				Lane:        coldqueue.LaneNormal,
+				Limit:       1,
+			}, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
+			if qErr != nil {
+				return fmt.Errorf("statestore/queue: verify ColdIndex shallow FIFO records for epoch %d: %w", snap.ColdIdxCommittedEpoch, qErr)
+			}
+			if len(qItems) == 0 {
+				return fmt.Errorf("statestore/queue: ColdIndex has zero live shallow FIFO records for checkpoint epoch %d (want %d): %w",
+					snap.ColdIdxCommittedEpoch, shallowItemCount, errBadCheckpoint)
 			}
 		}
 	}
@@ -733,6 +787,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.evictedColdItemCount.Store(0)
 	t.evictedColdWheelCount.Store(0)
 	t.unhydratedDeltaCount.Store(0)
+	t.shallowColdPtrCount.Store(0)
+	t.hasEverUsedShallowCold.Store(false)
 	t.coldPtrVersionWriteSeq.Store(0)
 	t.coldPtrVersionScrubbedSeq = 0
 	t.ptrOwnerSeq.Add(1)
@@ -907,10 +963,20 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			}
 			ps.coldWheelMinAtMS = coldqueue.EmptyWatermarkMS
 		}
-		if hasFIFOSummaries {
+		if pm.StorageTier == ColdStorageTierPebble && pm.ColdCount > pm.ColdWheelCount {
+			ps.setColdStorageTierLocked(t, ColdStorageTierPebble)
+			ps.shallowFIFOBytes = pm.ShallowFIFOBytes
+			ps.shallowTombSafeLSN = 1
+			ps.coldCount = pm.ColdCount
+			ps.hw.coldFloorMS = pm.ColdFloorMS
+			ps.hw.coldTailMaxAtMS = pm.ColdTailMaxAtMS
+		} else if hasFIFOSummaries {
 			sum, hasFIFO := fifoByPtr[pm.Pointer.PointerHash()]
 			ps.coldCount = sum.UnconsumedCount + ps.coldWheelCount
 			if hasFIFO && sum.UnconsumedCount > 0 {
+				ps.setColdStorageTierLocked(t, ColdStorageTierODirect)
+				ps.shallowFIFOBytes = 0
+				ps.shallowTombSafeLSN = 0
 				ps.hw.coldFloorMS = sum.MinAtMS
 				if sum.LaneNormalMaxAtMS != math.MinInt64 {
 					ps.hw.coldTailMaxAtMS = sum.LaneNormalMaxAtMS
@@ -918,6 +984,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 					ps.hw.coldTailMaxAtMS = pm.ColdTailMaxAtMS
 				}
 			} else {
+				ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+				ps.shallowFIFOBytes = 0
+				ps.shallowTombSafeLSN = 0
 				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
 			}
@@ -925,6 +994,23 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			ps.coldCount = pm.ColdCount
 			ps.hw.coldFloorMS = pm.ColdFloorMS
 			ps.hw.coldTailMaxAtMS = pm.ColdTailMaxAtMS
+			if ps.coldCount > ps.coldWheelCount {
+				if pm.StorageTier != ColdStorageTierNone {
+					ps.setColdStorageTierLocked(t, pm.StorageTier)
+				} else {
+					ps.setColdStorageTierLocked(t, ColdStorageTierODirect)
+				}
+				ps.shallowFIFOBytes = pm.ShallowFIFOBytes
+				if ps.coldStorageTier == ColdStorageTierPebble {
+					ps.shallowTombSafeLSN = 1
+				} else {
+					ps.shallowTombSafeLSN = 0
+				}
+			} else {
+				ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+				ps.shallowFIFOBytes = 0
+				ps.shallowTombSafeLSN = 0
+			}
 		}
 		ps.parked = pm.Parked
 		ps.wakeAtMS = pm.WakeAtMS

@@ -1258,6 +1258,9 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 	}
 	if (req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0) && !queue.IsFinalizePointer(req.Pointer) {
 		t.telemetry.RecordPark(nowMS, req.Pointer)
+		if t.cold != nil {
+			t.maybeSpillPointer(req.Pointer)
+		}
 	}
 	return nil
 }
@@ -1537,6 +1540,9 @@ func (t *Table) ParkBucket(ctx context.Context, req queue.ParkBucketReq) error {
 		return out.err
 	}
 	t.telemetry.RecordPark(nowMS, req.Pointer)
+	if t.cold != nil {
+		t.maybeSpillPointer(req.Pointer)
+	}
 	return nil
 }
 

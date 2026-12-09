@@ -32,7 +32,7 @@ func (t *Table) spillForArenaHeadroom() error {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
-			if ps.hw.Len() > kHot {
+			if ps.hw.Len() > effectivePointerKHotLocked(ps, kHot) {
 				activePtrs = append(activePtrs, ptr)
 			}
 		}
@@ -64,10 +64,11 @@ func (t *Table) maybeSpillPointer(ptr queue.PointerKey) {
 	}
 	kHot := t.AdaptiveKHot()
 	// Fast path: skip coldGateMu/cmu entirely when HeadWindow is within K_hot.
+	// Parked pointers spill aggressively to K_hot = 0.
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
 	ps := st.ptrs[ptr]
-	needSpill := ps != nil && ps.hw.Len() > kHot
+	needSpill := ps != nil && ps.hw.Len() > effectivePointerKHotLocked(ps, kHot)
 	st.mu.Unlock()
 	if !needSpill {
 		return
@@ -146,16 +147,16 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 		return nil
 	}
 	hwLen := ps.hw.Len()
-	// Priority Flood Guard & strict NormalColdFIFO ordering: when cold already
-	// has items (coldCount > 0), keep earlier items (AtMS < coldFloorMS or
-	// AtMS < coldTailMaxAtMS) in HeadWindow up to 2*kHot before overflowing
-	// them to LanePriority, so NormalColdFIFO remains strictly non-decreasing.
-	limit := kHot
-	if ps.coldCount > ps.coldWheelCount && hwLen > kHot && hwLen <= 2*kHot {
+	// Parked pointers spill aggressively to K_hot = 0 to free hot Arena chunks.
+	// For runnable pointers, the Priority Flood Guard keeps earlier items
+	// (AtMS < coldFloorMS or AtMS < coldTailMaxAtMS) in HeadWindow up to 2*kHot
+	// before overflowing to LanePriority so NormalColdFIFO stays monotonic.
+	limit := effectivePointerKHotLocked(ps, kHot)
+	if !ps.parked && ps.coldCount > ps.coldWheelCount && hwLen > limit && hwLen <= 2*limit {
 		if maxEnt, ok := ps.hw.PeekMax(); ok &&
 			((ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && maxEnt.AtMS < ps.hw.coldFloorMS) ||
 				(ps.hw.coldTailMaxAtMS != emptyColdTailMaxMS && maxEnt.AtMS < ps.hw.coldTailMaxAtMS)) {
-			limit = 2 * kHot
+			limit = 2 * limit
 		}
 	}
 	if hwLen <= limit {
@@ -171,6 +172,8 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 	coldFloor := ps.hw.coldFloorMS
 	hadCold := ps.coldCount > ps.coldWheelCount
 	parked := ps.parked
+	curTier := ps.coldStorageTier
+	curShallowBytes := ps.shallowFIFOBytes
 
 	// PopEvictableTail returns entries in descending (AtMS, ItemIDHash) order;
 	// reverse in place into ascending order so NormalColdFIFO receives strictly
@@ -267,7 +270,18 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 		t.updatePointerReadinessLocked(ps, &dropEvents)
 		t.maybePrunePointerLocked(st, ps)
 	}
+	// Pin tombstone GC before releasing st.mu whenever this spill may write to
+	// Pebble 'q' so concurrent GCTombstones cannot drop a tombstone applied
+	// while the spilled items are in-flight before shallowTombSafeLSN is set.
+	shallowSpillPinned := false
+	if (len(prioItems) > 0 || len(normItems) > 0) && t.shallowColdEnabled && curTier != ColdStorageTierODirect {
+		t.shallowSpillInFlight.Add(1)
+		shallowSpillPinned = true
+	}
 	st.mu.Unlock()
+	if shallowSpillPinned {
+		defer t.shallowSpillInFlight.Add(-1)
+	}
 
 	for _, h := range droppedHandles {
 		_ = t.arena.Free(h)
@@ -356,6 +370,10 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 			}
 		}
 		t.trackerMu.Unlock()
+		// Bump coldSpillSeq strictly AFTER removing items from inTransitCold so
+		// an apply preflight that observed inTransit==true before cleanup sees
+		// coldSpillSeq change if apply subsequently misses inTransitCold.
+		t.coldSpillSeq.Add(1)
 		for _, h := range handles {
 			_ = t.arena.Free(h)
 		}
@@ -382,6 +400,140 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 		}
 	}()
 
+	// Two-Tier Cold FIFO routing (strictly OFF QueueStripe, under coldGateMu):
+	//   1. Shallow spill (< ShallowColdMaxBytes, ODirect FIFO empty): write
+	//      'i'/'g' + 'q' atomically in ColdIndex with zero ODirect FIFO blocks.
+	//   2. Atomic tier promotion (previously Pebble 'q', now >= ShallowColdMaxBytes):
+	//      promote live 'q' items + new batch together into ODirect LaneNormal
+	//      and retire old 'q' keys atomically.
+	//   3. Direct-to-ODirect whale bypass (already ODirect, or first batch >=
+	//      ShallowColdMaxBytes, or shallow cold FIFO disabled): append straight
+	//      to ODirectFIFOWheelStore with zero Pebble 'q' writes.
+	markDeadDirtyIfNeeded := func(items []coldqueue.ColdItem) {
+		for i := range items {
+			ci := &items[i]
+			if t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci)) {
+				st.mu.Lock()
+				st.markColdDirtyLocked(ptrHash)
+				st.mu.Unlock()
+				return
+			}
+		}
+	}
+
+	if t.coldIdx != nil && curTier != ColdStorageTierODirect {
+		batchBytes := shallowBatchBytes(prioItems, normItems)
+		canStayShallow := t.shallowColdEnabled &&
+			((curTier == ColdStorageTierNone && batchBytes < t.shallowColdMaxBytes && t.odirectFIFOEmptyLocked(ptrHash)) ||
+				(curTier == ColdStorageTierPebble && curShallowBytes+batchBytes < t.shallowColdMaxBytes))
+		if canStayShallow {
+			allItems := make([]coldqueue.ColdItem, 0, len(prioItems)+len(normItems))
+			allItems = append(allItems, prioItems...)
+			allItems = append(allItems, normItems...)
+			wRes, wErr := t.writeShallowSpillUnderColdGateLocked(ptrHash, allItems, curTier == ColdStorageTierPebble)
+			if wErr != nil {
+				rollbackLane(prioItems, prioHandles)
+				rollbackLane(normItems, normHandles)
+				prioDone = true
+				normDone = true
+				return wErr
+			}
+			prioAppended = true
+			normAppended = true
+			var shadowEvents []queue.ReadyEvent
+			st.mu.Lock()
+			if psCur := st.ptrs[ptr]; psCur != nil {
+				if wRes.shadowedCount > 0 {
+					t.decPointerColdCountLocked(psCur, wRes.shadowedCount, 0, true)
+				}
+				if psCur.coldFIFOCount() > 0 {
+					psCur.setColdStorageTierLocked(t, ColdStorageTierPebble)
+					psCur.shallowFIFOBytes = max(int64(0), psCur.shallowFIFOBytes-wRes.shadowedBytes) + wRes.addedBytes
+					psCur.noteShallowWriteLocked(wRes.minMutLSN)
+					psCur.stateRev++
+				}
+				if wRes.shadowedCount > 0 {
+					t.updatePointerReadinessLocked(psCur, &shadowEvents)
+					t.maybePrunePointerLocked(st, psCur)
+				}
+			}
+			st.mu.Unlock()
+			t.emitEvents(shadowEvents)
+			cleanupAppendedLane(prioItems, prioHandles)
+			cleanupAppendedLane(normItems, normHandles)
+			prioDone = true
+			normDone = true
+			markDeadDirtyIfNeeded(allItems)
+			return nil
+		}
+		if curTier == ColdStorageTierPebble {
+			allItems := make([]coldqueue.ColdItem, 0, len(prioItems)+len(normItems))
+			allItems = append(allItems, prioItems...)
+			allItems = append(allItems, normItems...)
+			pRes, pErr := t.promoteShallowAndAppendODirectUnderColdGateLocked(ptr, parked, allItems)
+			if pErr != nil {
+				if pRes.appendedODirect {
+					prioAppended = true
+					normAppended = true
+					st.mu.Lock()
+					if psCur := st.ptrs[ptr]; psCur != nil {
+						if pRes.deadSkipped > 0 {
+							t.decPointerColdCountLocked(psCur, pRes.deadSkipped, 0, true)
+						}
+						if psCur.coldFIFOCount() > 0 {
+							psCur.setColdStorageTierLocked(t, ColdStorageTierODirect)
+							psCur.shallowFIFOBytes = 0
+							psCur.shallowTombSafeLSN = 0
+							psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
+							psCur.stateRev++
+						}
+					}
+					st.mu.Unlock()
+					cleanupAppendedLane(prioItems, prioHandles)
+					cleanupAppendedLane(normItems, normHandles)
+				} else {
+					rollbackLane(prioItems, prioHandles)
+					rollbackLane(normItems, normHandles)
+				}
+				prioDone = true
+				normDone = true
+				return pErr
+			}
+			prioAppended = true
+			normAppended = true
+			var promoEvents []queue.ReadyEvent
+			st.mu.Lock()
+			if psCur := st.ptrs[ptr]; psCur != nil {
+				if pRes.deadSkipped > 0 {
+					t.decPointerColdCountLocked(psCur, pRes.deadSkipped, 0, true)
+				}
+				if psCur.coldFIFOCount() > 0 {
+					psCur.setColdStorageTierLocked(t, ColdStorageTierODirect)
+					psCur.shallowFIFOBytes = 0
+					psCur.shallowTombSafeLSN = 0
+					if pRes.minAtMS != coldqueue.EmptyWatermarkMS {
+						psCur.hw.coldFloorMS = pRes.minAtMS
+					}
+					if pRes.maxAtMS != emptyColdTailMaxMS {
+						psCur.hw.coldTailMaxAtMS = pRes.maxAtMS
+					}
+					psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
+					psCur.stateRev++
+				}
+				t.updatePointerReadinessLocked(psCur, &promoEvents)
+				t.maybePrunePointerLocked(st, psCur)
+			}
+			st.mu.Unlock()
+			t.emitEvents(promoEvents)
+			cleanupAppendedLane(prioItems, prioHandles)
+			cleanupAppendedLane(normItems, normHandles)
+			prioDone = true
+			normDone = true
+			markDeadDirtyIfNeeded(allItems)
+			return nil
+		}
+	}
+
 	appendLane := func(lane coldqueue.LaneID, items []coldqueue.ColdItem, handles []ArenaHandle, appendedFlag, doneFlag *bool) error {
 		if len(items) == 0 {
 			*doneFlag = true
@@ -395,6 +547,14 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 			return err
 		}
 		*appendedFlag = true
+		st.mu.Lock()
+		if psCur := st.ptrs[ptr]; psCur != nil && psCur.coldFIFOCount() > 0 {
+			psCur.setColdStorageTierLocked(t, ColdStorageTierODirect)
+			psCur.shallowFIFOBytes = 0
+			psCur.shallowTombSafeLSN = 0
+			psCur.stateRev++
+		}
+		st.mu.Unlock()
 		if t.coldIdx != nil {
 			entries := make([]ColdIndexEntry, len(items))
 			for i := range items {
@@ -423,19 +583,7 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 		}
 		cleanupAppendedLane(items, handles)
 		*doneFlag = true
-		hadDead := false
-		for i := range items {
-			ci := &items[i]
-			if t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(ci)) {
-				hadDead = true
-				break
-			}
-		}
-		if hadDead {
-			st.mu.Lock()
-			st.markColdDirtyLocked(ptrHash)
-			st.mu.Unlock()
-		}
+		markDeadDirtyIfNeeded(items)
 		return nil
 	}
 
@@ -764,30 +912,25 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 			rem = 1
 		}
 		var roundPopped []coldqueue.ColdItem
-		var newWM0, newWM1 int64
+		var validPopped []coldqueue.ColdItem
+		staleSkipped := 0
+		var popErr error
+		var stats coldqueue.PopStats
+		var batchSize int
+		var coldEmpty bool
+		var isShallowRound bool
+		var shallowHitByteBudget bool
 
-		// Serialize (single-lane PopFIFO + watermark update + inTransitCold
-		// registration) with SpillAndCheckpoint / RestoreFromCheckpoint /
+		// Serialize (single-lane PopFIFO / shallow 'q' pop + watermark update +
+		// inTransitCold registration) with SpillAndCheckpoint / RestoreFromCheckpoint /
 		// spillPointerUpToLocked / drainPendingColdOps strictly via coldGateMu
 		// (QueueColdGate) WITHOUT locking QueueCommit (t.cmu), so foreground WAL
 		// commits never stall on cold PopFIFO disk I/O!
 		t.coldGateMu.Lock()
-		wm0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
-		wm1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
-		if wm0 == coldqueue.EmptyWatermarkMS && wm1 == coldqueue.EmptyWatermarkMS {
-			st.mu.Lock()
-			if psCur := st.ptrs[ptr]; psCur != nil {
-				psCur.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
-				psCur.hw.coldTailMaxAtMS = emptyColdTailMaxMS
-				psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
-			}
-			st.mu.Unlock()
-			t.coldGateMu.Unlock()
-			return nil
-		}
+		t.drainPendingColdOpsUnderGateLocked()
 
-		// Read normPoppedMaxAtMS and parked fresh on every round inside
-		// coldGateMu + st.mu (never cache across unlocked windows).
+		// Read current tier, normPoppedMaxAtMS, and parked fresh on every round
+		// inside coldGateMu + st.mu (never cache across unlocked windows).
 		st.mu.Lock()
 		psCur := st.ptrs[ptr]
 		if psCur == nil || psCur.coldCount <= 0 {
@@ -795,144 +938,244 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 			t.coldGateMu.Unlock()
 			return nil
 		}
+		curTier := psCur.coldStorageTier
 		normPoppedMax := psCur.normPoppedMaxAtMS
 		parked = psCur.parked
 		st.mu.Unlock()
-
-		effWM1 := wm1
-		if effWM1 != coldqueue.EmptyWatermarkMS && normPoppedMax != emptyColdTailMaxMS && normPoppedMax > effWM1 {
-			effWM1 = normPoppedMax
-		}
-
-		// Pick strictly ONE lane per iteration so already-popped items from
-		// Lane 0 are always registered and inserted before attempting Lane 1.
-		// When BOTH lanes are non-empty, pop 1 item per iteration and re-check
-		// wm0 vs effWM1 after each pop so skipping a canceled head item in
-		// LaneNormal never jumps past an earlier item in LanePriority.
-		var lane coldqueue.LaneID
-		batchSize := rem
-		if wm0 != coldqueue.EmptyWatermarkMS && wm1 != coldqueue.EmptyWatermarkMS {
-			batchSize = 1
-			if wm0 <= effWM1 {
-				lane = coldqueue.LanePriority
-			} else {
-				lane = coldqueue.LaneNormal
-			}
-		} else if wm0 != coldqueue.EmptyWatermarkMS {
-			lane = coldqueue.LanePriority
-		} else {
-			lane = coldqueue.LaneNormal
-		}
 
 		remBytes := maxRefillBytes - refillBytes
 		if remBytes <= 0 {
 			remBytes = maxRefillBytes
 		}
 
-		stats, popErr := t.cold.PopFIFO(ctx, t.vshard, ptrHash, lane, batchSize, remBytes, tombCheck, &roundPopped)
-		if popErr != nil {
-			t.recordColdFatalErr(popErr)
-		}
-		if popErr != nil && len(roundPopped) == 0 && stats.ItemsSkipped == 0 && len(stats.SkippedKeys) == 0 {
-			t.coldGateMu.Unlock()
-			return popErr
-		}
-
-		newWM0 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
-		newWM1 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
-
-		var delKeys []ColdIndexDeleteKey
-		if len(stats.SkippedKeys) > 0 {
-			delKeys = append(delKeys, coldIndexDeleteKeysFromColdKeys(stats.SkippedKeys)...)
-		}
-		for i := range roundPopped {
-			delKeys = append(delKeys, ColdIndexDeleteKey{
-				ItemIDHash: roundPopped[i].ItemIDHash,
-				GroupID:    roundPopped[i].GroupID,
-				MaxMutLSN:  coldItemMutLSN(&roundPopped[i]),
-			})
-		}
-
-		// Atomically register live popped items in inTransitCold, decrement
-		// coldCount for consumed (popped + skipped) items, increment
-		// inTransitCount for live popped items, and update watermarks under
-		// coldGateMu -> st.mu -> trackerMu BEFORE queue.pop.after_detach.
-		var validPopped []coldqueue.ColdItem
-		staleSkipped := 0
-		var popEvents []queue.ReadyEvent
-		st.mu.Lock()
-		psCur = st.ptrs[ptr]
-		if len(roundPopped) > 0 {
-			validPopped = make([]coldqueue.ColdItem, 0, len(roundPopped))
-			t.trackerMu.Lock()
-			for i := range roundPopped {
-				ci := roundPopped[i]
-				refillBytes += int64(coldqueue.ItemRecordOverhead + len(ci.ItemID) + len(ci.ConstraintKeys) + len(ci.Payload))
-				if psCur == nil {
-					staleSkipped++
-					continue
-				}
-				if _, alreadyInTransit := t.inTransitCold[ci.ItemIDHash]; alreadyInTransit {
-					staleSkipped++
-					continue
-				}
-				if t.tracker.HasItem(ci.ItemIDHash) || t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci)) {
-					staleSkipped++
-					continue
-				}
-				validPopped = append(validPopped, ci)
-				t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
-					Pointer:   ptr,
-					Item:      ci,
-					FromSpill: false,
-				}
+		if curTier == ColdStorageTierPebble && t.coldIdx != nil {
+			isShallowRound = true
+			batchSize = rem
+			var sRes shallowPopResult
+			sRes, popErr = t.popShallowFIFOForRefillUnderColdGateLocked(ptr, rem, remBytes)
+			if popErr != nil {
+				t.coldGateMu.Unlock()
+				return popErr
 			}
-			t.trackerMu.Unlock()
-		}
-		consumed := int64(stats.ItemsPopped + stats.ItemsSkipped)
-		if psCur != nil {
-			if consumed > 0 {
-				t.decPointerColdCountLocked(psCur, consumed, 0, true)
+			roundPopped = sRes.popped
+			stats.ItemsPopped = len(sRes.popped)
+			stats.ItemsSkipped = int(sRes.skippedCount)
+			stats.ColdEmpty = sRes.shallowEmpty
+			coldEmpty = sRes.shallowEmpty
+			shallowHitByteBudget = sRes.hitByteBudget
+
+			var popEvents []queue.ReadyEvent
+			st.mu.Lock()
+			psCur = st.ptrs[ptr]
+			if len(roundPopped) > 0 {
+				validPopped = make([]coldqueue.ColdItem, 0, len(roundPopped))
+				t.trackerMu.Lock()
+				for i := range roundPopped {
+					ci := roundPopped[i]
+					refillBytes += int64(coldqueue.ItemRecordOverhead + len(ci.ItemID) + len(ci.ConstraintKeys) + len(ci.Payload))
+					if psCur == nil {
+						staleSkipped++
+						continue
+					}
+					if _, alreadyInTransit := t.inTransitCold[ci.ItemIDHash]; alreadyInTransit {
+						staleSkipped++
+						continue
+					}
+					if t.tracker.HasItem(ci.ItemIDHash) || t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci)) {
+						staleSkipped++
+						continue
+					}
+					validPopped = append(validPopped, ci)
+					t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
+						Pointer:   ptr,
+						Item:      ci,
+						FromSpill: false,
+					}
+				}
+				t.trackerMu.Unlock()
 			}
-			if v := int64(len(validPopped)); v > 0 {
-				psCur.inTransitCount += v
-				t.inTransitCount.Add(v)
-				t.backlogSize.Add(v)
-			}
-			if psCur.coldCount > psCur.coldWheelCount {
-				updatedNormPoppedMax := psCur.normPoppedMaxAtMS
-				if newWM1 == coldqueue.EmptyWatermarkMS {
-					updatedNormPoppedMax = emptyColdTailMaxMS
+			if psCur != nil {
+				if sRes.consumedCount > 0 {
+					t.decPointerColdCountLocked(psCur, sRes.consumedCount, 0, true)
+				}
+				if v := int64(len(validPopped)); v > 0 {
+					psCur.inTransitCount += v
+					t.inTransitCount.Add(v)
+					t.backlogSize.Add(v)
+				}
+				if sRes.shallowEmpty || psCur.coldFIFOCount() == 0 {
+					psCur.setColdStorageTierLocked(t, ColdStorageTierNone)
+					psCur.shallowFIFOBytes = 0
+					psCur.shallowTombSafeLSN = 0
+					psCur.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
 					psCur.hw.coldTailMaxAtMS = emptyColdTailMaxMS
 					psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
-				} else if lane == coldqueue.LaneNormal && len(roundPopped) > 0 {
-					for i := range roundPopped {
-						if roundPopped[i].AtMS > updatedNormPoppedMax {
-							updatedNormPoppedMax = roundPopped[i].AtMS
+				} else {
+					psCur.shallowFIFOBytes = max(int64(0), psCur.shallowFIFOBytes-sRes.consumedBytes)
+					psCur.hw.coldFloorMS = sRes.newFloorMS
+				}
+				psCur.stateRev++
+				if len(validPopped) == 0 {
+					t.updatePointerReadinessLocked(psCur, &popEvents)
+					t.maybePrunePointerLocked(st, psCur)
+				}
+			}
+			if sRes.shallowEmpty && st.coldDirtyPtrs != nil {
+				delete(st.coldDirtyPtrs, ptrHash)
+			}
+			st.mu.Unlock()
+			t.commitShallowPopRetirementUnderColdGateLocked(&sRes)
+			t.emitEvents(popEvents)
+			t.coldGateMu.Unlock()
+		} else {
+			wm0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+			wm1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+			if wm0 == coldqueue.EmptyWatermarkMS && wm1 == coldqueue.EmptyWatermarkMS {
+				st.mu.Lock()
+				if psCur := st.ptrs[ptr]; psCur != nil {
+					psCur.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+					psCur.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+					psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
+					if psCur.coldFIFOCount() == 0 {
+						psCur.setColdStorageTierLocked(t, ColdStorageTierNone)
+						psCur.shallowFIFOBytes = 0
+						psCur.shallowTombSafeLSN = 0
+					}
+				}
+				st.mu.Unlock()
+				t.coldGateMu.Unlock()
+				return nil
+			}
+
+			effWM1 := wm1
+			if effWM1 != coldqueue.EmptyWatermarkMS && normPoppedMax != emptyColdTailMaxMS && normPoppedMax > effWM1 {
+				effWM1 = normPoppedMax
+			}
+
+			// Pick strictly ONE lane per iteration so already-popped items from
+			// Lane 0 are always registered and inserted before attempting Lane 1.
+			// When BOTH lanes are non-empty, pop 1 item per iteration and re-check
+			// wm0 vs effWM1 after each pop so skipping a canceled head item in
+			// LaneNormal never jumps past an earlier item in LanePriority.
+			var lane coldqueue.LaneID
+			batchSize = rem
+			if wm0 != coldqueue.EmptyWatermarkMS && wm1 != coldqueue.EmptyWatermarkMS {
+				batchSize = 1
+				if wm0 <= effWM1 {
+					lane = coldqueue.LanePriority
+				} else {
+					lane = coldqueue.LaneNormal
+				}
+			} else if wm0 != coldqueue.EmptyWatermarkMS {
+				lane = coldqueue.LanePriority
+			} else {
+				lane = coldqueue.LaneNormal
+			}
+
+			stats, popErr = t.cold.PopFIFO(ctx, t.vshard, ptrHash, lane, batchSize, remBytes, tombCheck, &roundPopped)
+			if popErr != nil {
+				t.recordColdFatalErr(popErr)
+			}
+			if popErr != nil && len(roundPopped) == 0 && stats.ItemsSkipped == 0 && len(stats.SkippedKeys) == 0 {
+				t.coldGateMu.Unlock()
+				return popErr
+			}
+
+			newWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+			newWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+			coldEmpty = newWM0 == coldqueue.EmptyWatermarkMS && newWM1 == coldqueue.EmptyWatermarkMS
+
+			var delKeys []ColdIndexDeleteKey
+			if len(stats.SkippedKeys) > 0 {
+				delKeys = append(delKeys, coldIndexDeleteKeysFromColdKeys(stats.SkippedKeys)...)
+			}
+			for i := range roundPopped {
+				delKeys = append(delKeys, ColdIndexDeleteKey{
+					ItemIDHash: roundPopped[i].ItemIDHash,
+					GroupID:    roundPopped[i].GroupID,
+					MaxMutLSN:  coldItemMutLSN(&roundPopped[i]),
+				})
+			}
+
+			// Atomically register live popped items in inTransitCold, decrement
+			// coldCount for consumed (popped + skipped) items, increment
+			// inTransitCount for live popped items, and update watermarks under
+			// coldGateMu -> st.mu -> trackerMu BEFORE queue.pop.after_detach.
+			var popEvents []queue.ReadyEvent
+			st.mu.Lock()
+			psCur = st.ptrs[ptr]
+			if len(roundPopped) > 0 {
+				validPopped = make([]coldqueue.ColdItem, 0, len(roundPopped))
+				t.trackerMu.Lock()
+				for i := range roundPopped {
+					ci := roundPopped[i]
+					refillBytes += int64(coldqueue.ItemRecordOverhead + len(ci.ItemID) + len(ci.ConstraintKeys) + len(ci.Payload))
+					if psCur == nil {
+						staleSkipped++
+						continue
+					}
+					if _, alreadyInTransit := t.inTransitCold[ci.ItemIDHash]; alreadyInTransit {
+						staleSkipped++
+						continue
+					}
+					if t.tracker.HasItem(ci.ItemIDHash) || t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, coldItemMutLSN(&ci)) {
+						staleSkipped++
+						continue
+					}
+					validPopped = append(validPopped, ci)
+					t.inTransitCold[ci.ItemIDHash] = inTransitColdItem{
+						Pointer:   ptr,
+						Item:      ci,
+						FromSpill: false,
+					}
+				}
+				t.trackerMu.Unlock()
+			}
+			consumed := int64(stats.ItemsPopped + stats.ItemsSkipped)
+			if psCur != nil {
+				if consumed > 0 {
+					t.decPointerColdCountLocked(psCur, consumed, 0, true)
+				}
+				if v := int64(len(validPopped)); v > 0 {
+					psCur.inTransitCount += v
+					t.inTransitCount.Add(v)
+					t.backlogSize.Add(v)
+				}
+				if psCur.coldCount > psCur.coldWheelCount {
+					updatedNormPoppedMax := psCur.normPoppedMaxAtMS
+					if newWM1 == coldqueue.EmptyWatermarkMS {
+						updatedNormPoppedMax = emptyColdTailMaxMS
+						psCur.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+						psCur.normPoppedMaxAtMS = emptyColdTailMaxMS
+					} else if lane == coldqueue.LaneNormal && len(roundPopped) > 0 {
+						for i := range roundPopped {
+							if roundPopped[i].AtMS > updatedNormPoppedMax {
+								updatedNormPoppedMax = roundPopped[i].AtMS
+							}
+						}
+						if updatedNormPoppedMax > psCur.normPoppedMaxAtMS {
+							psCur.normPoppedMaxAtMS = updatedNormPoppedMax
 						}
 					}
-					if updatedNormPoppedMax > psCur.normPoppedMaxAtMS {
-						psCur.normPoppedMaxAtMS = updatedNormPoppedMax
+					effNewWM1 := newWM1
+					if effNewWM1 != coldqueue.EmptyWatermarkMS && updatedNormPoppedMax != emptyColdTailMaxMS && updatedNormPoppedMax > effNewWM1 {
+						effNewWM1 = updatedNormPoppedMax
 					}
+					psCur.hw.coldFloorMS = min(newWM0, effNewWM1)
 				}
-				effNewWM1 := newWM1
-				if effNewWM1 != coldqueue.EmptyWatermarkMS && updatedNormPoppedMax != emptyColdTailMaxMS && updatedNormPoppedMax > effNewWM1 {
-					effNewWM1 = updatedNormPoppedMax
+				if len(validPopped) == 0 {
+					t.updatePointerReadinessLocked(psCur, &popEvents)
+					t.maybePrunePointerLocked(st, psCur)
 				}
-				psCur.hw.coldFloorMS = min(newWM0, effNewWM1)
 			}
-			if len(validPopped) == 0 {
-				t.updatePointerReadinessLocked(psCur, &popEvents)
-				t.maybePrunePointerLocked(st, psCur)
+			if coldEmpty && st.coldDirtyPtrs != nil {
+				delete(st.coldDirtyPtrs, ptrHash)
 			}
+			st.mu.Unlock()
+			t.queuePendingIdxDeletesLocked(delKeys)
+			t.emitEvents(popEvents)
+			t.coldGateMu.Unlock()
 		}
-		if newWM0 == coldqueue.EmptyWatermarkMS && newWM1 == coldqueue.EmptyWatermarkMS && st.coldDirtyPtrs != nil {
-			delete(st.coldDirtyPtrs, ptrHash)
-		}
-		st.mu.Unlock()
-		t.queuePendingIdxDeletesLocked(delKeys)
-		t.emitEvents(popEvents)
-		t.coldGateMu.Unlock()
 
 		activePopped = validPopped
 
@@ -960,7 +1203,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 		}
 
 		if full {
-			// Re-append uninserted items back to LanePriority (preserving order
+			// Re-append uninserted items back to cold FIFO (preserving order
 			// and keeping them in inTransitCold if cold append fails). Acquire
 			// coldGateMu BEFORE inspecting inTransitCold so concurrent restore,
 			// close, or checkpoint cannot interleave.
@@ -983,55 +1226,109 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 					if len(stillLive) == 0 {
 						return
 					}
-					hints, err := t.cold.AppendFIFO(t.vshard, ptrHash, coldqueue.LanePriority, parked, stillLive)
-					if err != nil {
-						t.recordColdFatalErr(err)
-						// Items stay safely preserved in inTransitCold for Step 0
-						// retry / checkpointing; surface the cold I/O error.
-						reappendErr = err
-						return
+
+					st.mu.Lock()
+					var reTier ColdStorageTier
+					var reShallowBytes int64
+					if ps2 := st.ptrs[ptr]; ps2 != nil {
+						reTier = ps2.coldStorageTier
+						reShallowBytes = ps2.shallowFIFOBytes
+						parked = ps2.parked
 					}
-					t.hasEverSpilled.Store(true)
-					if t.coldIdx != nil {
-						var entries []ColdIndexEntry
-						t.trackerMu.Lock()
-						for i := range stillLive {
-							ci := &stillLive[i]
-							it, inT := t.inTransitCold[ci.ItemIDHash]
-							if !inT || it.FromSpill {
-								continue
+					st.mu.Unlock()
+
+					var targetTier ColdStorageTier
+					var wShallowRes shallowWriteResult
+					var promoDeadSkipped int64
+					var promoMinAtMS int64 = coldqueue.EmptyWatermarkMS
+					var promoMaxAtMS int64 = emptyColdTailMaxMS
+
+					if t.coldIdx != nil && reTier != ColdStorageTierODirect {
+						uninsBytes := shallowBatchBytes(stillLive)
+						canShallow := t.shallowColdEnabled &&
+							((reTier == ColdStorageTierNone && uninsBytes < t.shallowColdMaxBytes && t.odirectFIFOEmptyLocked(ptrHash)) ||
+								(reTier == ColdStorageTierPebble && reShallowBytes+uninsBytes < t.shallowColdMaxBytes))
+						if canShallow {
+							t.shallowSpillInFlight.Add(1)
+							defer t.shallowSpillInFlight.Add(-1)
+							var wErr error
+							wShallowRes, wErr = t.writeShallowSpillUnderColdGateLocked(ptrHash, stillLive, reTier == ColdStorageTierPebble)
+							if wErr != nil {
+								reappendErr = wErr
+								return
 							}
-							mutLSN := coldItemMutLSN(ci)
-							if t.tracker.HasItem(ci.ItemIDHash) ||
-								t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
-								continue
+							t.hasEverSpilled.Store(true)
+							targetTier = ColdStorageTierPebble
+						} else if reTier == ColdStorageTierPebble {
+							pRes, pErr := t.promoteShallowAndAppendODirectUnderColdGateLocked(ptr, parked, stillLive)
+							if pErr != nil {
+								if !pRes.appendedODirect {
+									reappendErr = pErr
+									return
+								}
+								reappendErr = pErr
 							}
-							var hint coldqueue.ColdLocHint
-							if i < len(hints) {
-								hint = hints[i]
-							}
-							entries = append(entries, ColdIndexEntry{
-								ItemIDHash:  ci.ItemIDHash,
-								GroupID:     ci.GroupID,
-								PointerHash: ptrHash,
-								AtMS:        ci.AtMS,
-								EnqueueLSN:  ci.EnqueueLSN,
-								MutLSN:      mutLSN,
-								ColdLoc:     hint,
-								IsWheel:     false,
-								ItemID:      ci.ItemID,
-							})
+							t.hasEverSpilled.Store(true)
+							targetTier = ColdStorageTierODirect
+							promoDeadSkipped = pRes.deadSkipped
+							promoMinAtMS = pRes.minAtMS
+							promoMaxAtMS = pRes.maxAtMS
 						}
-						t.trackerMu.Unlock()
-						if len(entries) > 0 {
-							if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
-								t.recordColdIdxFatalErr(putErr)
-							} else {
-								t.coldSpillSeq.Add(1)
+					}
+
+					if targetTier == ColdStorageTierNone {
+						hints, err := t.cold.AppendFIFO(t.vshard, ptrHash, coldqueue.LanePriority, parked, stillLive)
+						if err != nil {
+							t.recordColdFatalErr(err)
+							// Items stay safely preserved in inTransitCold for Step 0
+							// retry / checkpointing; surface the cold I/O error.
+							reappendErr = err
+							return
+						}
+						t.hasEverSpilled.Store(true)
+						targetTier = ColdStorageTierODirect
+						if t.coldIdx != nil {
+							var entries []ColdIndexEntry
+							t.trackerMu.Lock()
+							for i := range stillLive {
+								ci := &stillLive[i]
+								it, inT := t.inTransitCold[ci.ItemIDHash]
+								if !inT || it.FromSpill {
+									continue
+								}
+								mutLSN := coldItemMutLSN(ci)
+								if t.tracker.HasItem(ci.ItemIDHash) ||
+									t.tombstones.IsColdItemDead(ptr.Scope.L4, ptrHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
+									continue
+								}
+								var hint coldqueue.ColdLocHint
+								if i < len(hints) {
+									hint = hints[i]
+								}
+								entries = append(entries, ColdIndexEntry{
+									ItemIDHash:  ci.ItemIDHash,
+									GroupID:     ci.GroupID,
+									PointerHash: ptrHash,
+									AtMS:        ci.AtMS,
+									EnqueueLSN:  ci.EnqueueLSN,
+									MutLSN:      mutLSN,
+									ColdLoc:     hint,
+									IsWheel:     false,
+									ItemID:      ci.ItemID,
+								})
+							}
+							t.trackerMu.Unlock()
+							if len(entries) > 0 {
+								if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
+									t.recordColdIdxFatalErr(putErr)
+								} else {
+									t.coldSpillSeq.Add(1)
+								}
 							}
 						}
 					}
-					minAt := coldqueue.EmptyWatermarkMS
+
+					minAt := promoMinAtMS
 					var reEvents []queue.ReadyEvent
 					hadDead := false
 					st.mu.Lock()
@@ -1051,7 +1348,7 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 						} else {
 							hadDead = true
 							// If CancelPointer canceled this pointer during
-							// AppendFIFO, coldOpDropPtr will drop the FIFO
+							// re-append, coldOpDropPtr will drop the FIFO
 							// without decrementing coldCount; avoid inflating
 							// coldCount for that case.
 							if ptrCanceled && ci.EnqueueLSN <= ptrCancelLSN {
@@ -1076,8 +1373,34 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 						}
 					}
 					t.trackerMu.Unlock()
-					if ps2 != nil && minAt < ps2.hw.coldFloorMS {
-						ps2.hw.coldFloorMS = minAt
+					// Bump coldSpillSeq strictly AFTER deleting re-appended items
+					// from inTransitCold so concurrent apply preflights retry on
+					// the inTransitCold -> ColdIndex transition.
+					t.coldSpillSeq.Add(1)
+					if ps2 != nil {
+						if promoDeadSkipped > 0 {
+							t.decPointerColdCountLocked(ps2, promoDeadSkipped, 0, true)
+						}
+						if wShallowRes.shadowedCount > 0 {
+							t.decPointerColdCountLocked(ps2, wShallowRes.shadowedCount, 0, true)
+						}
+						if ps2.coldFIFOCount() > 0 {
+							ps2.setColdStorageTierLocked(t, targetTier)
+							if targetTier == ColdStorageTierPebble {
+								ps2.shallowFIFOBytes = max(int64(0), ps2.shallowFIFOBytes-wShallowRes.shadowedBytes) + wShallowRes.addedBytes
+								ps2.noteShallowWriteLocked(wShallowRes.minMutLSN)
+							} else {
+								ps2.shallowFIFOBytes = 0
+								ps2.shallowTombSafeLSN = 0
+								if promoMaxAtMS != emptyColdTailMaxMS && promoMaxAtMS > ps2.hw.coldTailMaxAtMS {
+									ps2.hw.coldTailMaxAtMS = promoMaxAtMS
+								}
+							}
+							if minAt < ps2.hw.coldFloorMS {
+								ps2.hw.coldFloorMS = minAt
+							}
+						}
+						ps2.stateRev++
 					}
 					if hadDead {
 						st.markColdDirtyLocked(ptrHash)
@@ -1105,9 +1428,13 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 			zeroInsertRounds = 0
 		}
 
-		coldEmpty := newWM0 == coldqueue.EmptyWatermarkMS && newWM1 == coldqueue.EmptyWatermarkMS
 		zeroProgress := stats.ItemsPopped == 0 && stats.ItemsSkipped == 0
-		stoppedByByteBudget := insertedTotal > 0 && (refillBytes >= maxRefillBytes || (stats.ItemsPopped > 0 && stats.ItemsPopped < batchSize && !stats.ColdEmpty))
+		var stoppedByByteBudget bool
+		if isShallowRound {
+			stoppedByByteBudget = insertedTotal > 0 && (refillBytes >= maxRefillBytes || shallowHitByteBudget)
+		} else {
+			stoppedByByteBudget = insertedTotal > 0 && (refillBytes >= maxRefillBytes || (stats.ItemsPopped > 0 && stats.ItemsPopped < batchSize && !stats.ColdEmpty))
+		}
 		if (coldEmpty && !coldEarlierThanTarget) || zeroProgress || stoppedByByteBudget || (len(validPopped) == 0 && stats.ItemsSkipped == 0 && staleSkipped == 0 && !coldEarlierThanTarget) {
 			break
 		}
@@ -1353,6 +1680,9 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 			}
 		}
 		t.trackerMu.Unlock()
+		// Bump coldSpillSeq strictly AFTER removing wheel-spilled items from
+		// inTransitCold so concurrent apply preflights retry cleanly.
+		t.coldSpillSeq.Add(1)
 		var dirtyPtrs map[queue.PointerKey]struct{}
 		for i := range staged {
 			_ = t.arena.Free(staged[i].ent.Entry.ArenaHandle)

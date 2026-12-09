@@ -117,9 +117,12 @@ type ShardOptions struct {
 	MinKHot                 int
 	L0SlotMaxBytes          int64
 	MaxParkTTLMS            int64
-	DefaultProvisionalTTLMS int64
-	DefaultLeaseTTLMS       int64
-	PoisonOnFree            bool
+	DefaultProvisionalTTLMS    int64
+	DefaultLeaseTTLMS          int64
+	PoisonOnFree               bool
+	DisableColdPointerEviction bool
+	ShallowColdMaxBytes        int64
+	DisableShallowColdFIFO     bool
 }
 
 // Shard is the single lifecycle owner for one queue shard, owning its *wal.WAL
@@ -297,8 +300,11 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 			MaxParkTTLMS:            opts.MaxParkTTLMS,
 			DefaultProvisionalTTLMS: opts.DefaultProvisionalTTLMS,
 			DefaultLeaseTTLMS:       opts.DefaultLeaseTTLMS,
-			LeaseTokenPrefix:        leaseTokenPrefix,
-			PoisonOnFree:            opts.PoisonOnFree,
+			LeaseTokenPrefix:           leaseTokenPrefix,
+			PoisonOnFree:               opts.PoisonOnFree,
+			DisableColdPointerEviction: opts.DisableColdPointerEviction,
+			ShallowColdMaxBytes:        opts.ShallowColdMaxBytes,
+			DisableShallowColdFIFO:     opts.DisableShallowColdFIFO,
 		},
 	}
 	s.applyCond = sync.NewCond(&s.applyStateMu)
