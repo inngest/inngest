@@ -151,11 +151,7 @@ function SyncMethods({
             <TabCards.Content value="compute" className="space-y-5">
               <ComputeSetupInstructions track={track} />
               <p className="text-subtle">
-                After your app syncs, you’ll find it in{' '}
-                <Link to={appsURL} className="inline-block">
-                  Apps
-                </Link>
-                .
+                After your app syncs, you’ll find it in Apps.
               </p>
             </TabCards.Content>
           )}
