@@ -10,8 +10,8 @@ export function bulkPermissionLevels(
       level === 'write' && group.write.length > 0
         ? 'write'
         : level !== 'none' && group.read.length > 0
-        ? 'read'
-        : 'none',
+          ? 'read'
+          : 'none',
     ]),
   );
 }
@@ -41,9 +41,17 @@ export function requestedPermissionLevels({
   const requested = new Set(scopes);
   return Object.fromEntries(
     groups.flatMap<[string, PermissionLevel]>((group) => {
-      if (group.write.some((scope) => requested.has(scope)))
+      if (
+        group.write.length &&
+        (requested.has(`${group.resource}:write:*`) ||
+          group.write.some((scope) => requested.has(scope)))
+      )
         return [[group.resource, 'write']];
-      if (group.read.some((scope) => requested.has(scope)))
+      if (
+        group.read.length &&
+        (requested.has(`${group.resource}:read:*`) ||
+          group.read.some((scope) => requested.has(scope)))
+      )
         return [[group.resource, 'read']];
       return [];
     }),

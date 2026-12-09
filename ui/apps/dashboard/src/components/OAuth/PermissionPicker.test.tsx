@@ -63,3 +63,22 @@ describe('webhook consent', () => {
     },
   );
 });
+
+it('lists the operations available for partial access', () => {
+  const html = renderToStaticMarkup(
+    <PermissionPicker
+      groups={[
+        {
+          resource: 'insights',
+          read: ['insights:read:query', 'insights:read:list_tables'],
+          write: [],
+        },
+      ]}
+      levels={{ insights: 'read' }}
+      onChange={() => {}}
+    />,
+  );
+  expect(html).toContain('read query');
+  expect(html).toContain('read list tables');
+  expect(html).not.toContain('prompt');
+});

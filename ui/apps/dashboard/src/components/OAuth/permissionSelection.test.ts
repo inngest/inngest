@@ -70,3 +70,17 @@ describe('permission selection', () => {
     ).toEqual({ apps: 'read' });
   });
 });
+
+it('selects only the concrete reads offered for a requested wildcard', () => {
+  const read = ['insights:read:query', 'insights:read:list_tables'];
+  const groups = [{ resource: 'insights', read, write: [] }];
+  const levels = requestedPermissionLevels({
+    groups,
+    scopes: ['insights:read:*', 'insights:write:*'],
+  });
+  expect(levels).toEqual({ insights: 'read' });
+  expect(selectedPermissionGrants(groups, levels)).toEqual([...read].sort());
+  expect(
+    requestedPermissionLevels({ groups, scopes: ['insights:read:prompt'] }),
+  ).toEqual({});
+});
