@@ -14,7 +14,6 @@ import {
   type BugSeverity,
   type TicketType,
 } from './ticketOptions';
-import { useOrganization, useUser } from '@clerk/tanstack-react-start';
 import type { RequestBody } from '@/routes/api/support-tickets';
 
 const instructions: { [K in Exclude<TicketType, null>]: string } = {
@@ -47,8 +46,6 @@ export function SupportForm({
   );
   const [isFetching, setIsFetching] = useState<boolean>(false);
   const [result, setResult] = useState<{ ok?: boolean; message?: string }>({});
-  const { user, isSignedIn } = useUser();
-  const { organization } = useOrganization();
   const isPaidOrEnterprise = isPaid || isEnterprise;
 
   const availableSeverityOptions = severityOptions.map((o) => ({
@@ -66,8 +63,8 @@ export function SupportForm({
     disabled: o.enterpriseOnly
       ? !isEnterprise
       : o.paidOnly
-      ? !isPaidOrEnterprise
-      : false,
+        ? !isPaidOrEnterprise
+        : false,
   }));
 
   function clearForm() {
@@ -85,26 +82,7 @@ export function SupportForm({
     setIsFetching(true);
 
     try {
-      // The following exceptions aren't user errors and should never happen.
-      if (!isSignedIn)
-        throw new Error('User must be signed in to create a support ticket.');
-      if (!user.primaryEmailAddress)
-        throw new Error('User must have a primary email address.');
-      if (!user.externalId) throw new Error('User must have an external ID.');
-      if (
-        !organization?.publicMetadata.accountID ||
-        typeof organization.publicMetadata.accountID !== 'string'
-      ) {
-        throw new Error('Organization is missing an account ID.');
-      }
-
       const reqBody: RequestBody = {
-        user: {
-          id: user.externalId,
-          email: user.primaryEmailAddress.emailAddress,
-          name: user.fullName ?? undefined,
-          accountId: organization.publicMetadata.accountID,
-        },
         ticket: {
           type: ticketType,
           body,
