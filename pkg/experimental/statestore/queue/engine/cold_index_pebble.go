@@ -34,32 +34,41 @@ const (
 	coldIdxIndexBlockBytes = 256 << 10
 	coldIdxBloomBitsPerKey = 10
 
-	coldIdxPrefixGroup byte = 'g' // 0x67
-	coldIdxPrefixHash  byte = 'h' // 0x68
-	coldIdxPrefixItem  byte = 'i' // 0x69
-	coldIdxPrefixMeta  byte = 'm' // 0x6D
-	coldIdxPrefixPtr   byte = 'p' // 0x70
-	coldIdxPrefixQueue byte = 'q' // 0x71
+	coldIdxPrefixGroup      byte = 'g' // 0x67
+	coldIdxPrefixHash       byte = 'h' // 0x68
+	coldIdxPrefixItem       byte = 'i' // 0x69
+	coldIdxPrefixMeta       byte = 'm' // 0x6D
+	coldIdxPrefixPtr        byte = 'p' // 0x70
+	coldIdxPrefixQueue      byte = 'q' // 0x71
+	coldIdxPrefixReadyScope byte = 'r' // 0x72
+	coldIdxPrefixReadyPtr   byte = 's' // 0x73
 
-	coldIdxPrefixLen         = 1 + 16                 // 17 B: prefix byte + 16-byte hash/scope
-	coldIdxItemKeyLen        = 1 + 16 + 8             // 25 B: 'i' + ItemKey + ^SpillEpoch
-	coldIdxGroupKeyLen       = 1 + 16 + 16 + 8        // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
-	coldIdxHashKeyLen        = 1 + 16 + 8             // 25 B: 'h' + PointerHash + ^SpillEpoch
-	coldIdxPtrKeyLen         = 1 + 16 + 16 + 8        // 41 B: 'p' + ScopeL4 + PointerHash + ^SpillEpoch
-	coldIdxQueueKeyLen       = 1 + 16 + 1 + 8 + 16 + 8 // 50 B: 'q' + PointerHash + Lane + orderInt64(AtMS) + ItemKey + ^SpillEpoch
-	coldIdxItemValFixedLen   = 74                     // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
-	coldIdxItemValMutLSNOff  = 48
-	coldIdxGroupValLen       = 56 // PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
-	coldIdxGroupValMutLSNOff = 32
-	coldIdxHashLiveValLen    = 1 + queue.PointerKeyWireLen // 85 B: flags(1)+PointerKey(84)
-	coldIdxPtrLiveValLen     = 74                          // flags(1)+ver(1)+9*int64(72)
-	coldIdxPtrValVersion     = uint8(1)
-	coldIdxQueueDelValLen    = 9  // flags(1)+MaxMutLSN(8)
-	coldIdxQueueValFixedLen  = 57 // flags(1)+GroupID(16)+EnqLSN(8)+LastMutLSN(8)+ItemFlags(2)+Attempt(4)+Scav(4)+Prov(4)+IDLen(2)+CKLen(4)+PLLen(4)
-	coldIdxMetaValLenV1      = 16 // MaxWrittenEpoch(8)+CommittedEpoch(8)
-	coldIdxMetaValLenV2      = 25 // MaxWrittenEpoch(8)+CommittedEpoch(8)+FormatVersion(1=2)+ScrubSealedEpoch(8)
-	coldIdxFormatV1          = uint8(1)
-	coldIdxFormatV2          = uint8(2)
+	coldIdxPrefixLen            = 1 + 16                  // 17 B: prefix byte + 16-byte hash/scope
+	coldIdxItemKeyLen           = 1 + 16 + 8              // 25 B: 'i' + ItemKey + ^SpillEpoch
+	coldIdxGroupKeyLen          = 1 + 16 + 16 + 8         // 41 B: 'g' + GroupID + ItemKey + ^SpillEpoch
+	coldIdxHashKeyLen           = 1 + 16 + 8              // 25 B: 'h' + PointerHash + ^SpillEpoch
+	coldIdxPtrKeyLen            = 1 + 16 + 16 + 8         // 41 B: 'p' + ScopeL4 + PointerHash + ^SpillEpoch
+	coldIdxQueueKeyLen          = 1 + 16 + 1 + 8 + 16 + 8 // 50 B: 'q' + PointerHash + Lane + orderInt64(AtMS) + ItemKey + ^SpillEpoch
+	coldIdxReadyPtrKeyLen       = 1 + 16 + 8 + 16 + 8     // 49 B: 's' + ScopeL4 + orderInt64(MinAtMS) + PointerHash + ^SpillEpoch
+	coldIdxReadyScopeKeyLen     = 1 + 8 + 16 + 8          // 33 B: 'r' + orderInt64(MinAtMS) + ScopeL4 + ^SpillEpoch
+	coldIdxItemValFixedLen      = 74                      // GroupID(16)+PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)+ItemIDLen(2)
+	coldIdxItemValMutLSNOff     = 48
+	coldIdxGroupValLen          = 56 // PtrHash(16)+AtMS(8)+EnqLSN(8)+MutLSN(8)+BlkID(4)+BlkEpoch(8)+Slot(2)+BlkType(1)+Flags(1)
+	coldIdxGroupValMutLSNOff    = 32
+	coldIdxHashLiveValLen       = 1 + queue.PointerKeyWireLen // 85 B: flags(1)+PointerKey(84)
+	coldIdxPtrLiveValLenV1      = 74                          // flags(1)+ver(1)+9*int64(72)
+	coldIdxPtrLiveValLen        = 82                          // flags(1)+ver(1)+9*int64(72)+ShallowTombSafeLSN(8)
+	coldIdxPtrValVersionV1      = uint8(1)
+	coldIdxPtrValVersion        = uint8(2)
+	coldIdxQueueDelValLen       = 9  // flags(1)+MaxMutLSN(8)
+	coldIdxQueueValFixedLen     = 57 // flags(1)+GroupID(16)+EnqLSN(8)+LastMutLSN(8)+ItemFlags(2)+Attempt(4)+Scav(4)+Prov(4)+IDLen(2)+CKLen(4)+PLLen(4)
+	coldIdxReadyPtrLiveValLen   = 9  // flags(1)+ColdCount(8)
+	coldIdxReadyScopeLiveValLen = 49 // flags(1)+L1(16)+L2(16)+L3(16)
+	coldIdxMetaValLenV1         = 16 // MaxWrittenEpoch(8)+CommittedEpoch(8)
+	coldIdxMetaValLenV2         = 25 // MaxWrittenEpoch(8)+CommittedEpoch(8)+FormatVersion(1)+ScrubSealedEpoch(8)
+	coldIdxFormatV1             = uint8(1)
+	coldIdxFormatV2             = uint8(2)
+	coldIdxFormatV3             = uint8(3)
 
 	coldIdxFlagIsWheel      uint8 = 1 << 0
 	coldIdxFlagColdLocValid uint8 = 1 << 1
@@ -73,12 +82,16 @@ const (
 	coldIdxPtrFlagTierMask   uint8 = 0x3 << coldIdxPtrFlagTierShift
 )
 
-func isColdIdxPrefixedKey(prefix byte) bool {
+func isColdIdxPrefixedKeyV2(prefix byte) bool {
 	return prefix == coldIdxPrefixItem ||
 		prefix == coldIdxPrefixGroup ||
 		prefix == coldIdxPrefixHash ||
 		prefix == coldIdxPrefixPtr ||
 		prefix == coldIdxPrefixQueue
+}
+
+func isColdIdxPrefixedKey(prefix byte) bool {
+	return isColdIdxPrefixedKeyV2(prefix) || prefix == coldIdxPrefixReadyPtr
 }
 
 var (
@@ -90,7 +103,7 @@ var (
 
 // coldIndexComparerV1 matches the legacy on-disk comparer ("statestore.queue.coldidx/v1")
 // whose 17-byte prefix Split covered only 'i' and 'g'. Used solely to open
-// pre-existing v1 directories read-only during one-way v1 -> v2 migration.
+// pre-existing v1 directories read-only during one-way migration to v3.
 var coldIndexComparerV1 = &pebble.Comparer{
 	Name:                 "statestore.queue.coldidx/v1",
 	Compare:              bytes.Compare,
@@ -120,17 +133,50 @@ var coldIndexComparerV1 = &pebble.Comparer{
 	},
 }
 
-// coldIndexComparer configures Pebble ("statestore.queue.coldidx/v2") with a
-// 17-byte prefix Split for 'i', 'g', 'h', 'p', and 'q' records so Pebble builds
-// 10-bit prefix Bloom filters over each family's 17-byte routing prefix.
-//
-// Downgrade safety: using a distinct comparer name (".../v2") ensures Pebble's
-// versionSet.load rejects an older v1 binary BEFORE scheduling background
-// compaction or mutating any SST, preventing Bloom-filter corruption on a
-// failed downgrade. Pre-existing v1 directories are migrated read-only to v2
-// on open.
-var coldIndexComparer = &pebble.Comparer{
+// coldIndexComparerV2 matches the legacy on-disk comparer ("statestore.queue.coldidx/v2")
+// whose 17-byte prefix Split covered 'i', 'g', 'h', 'p', and 'q'. Used solely
+// to open pre-existing v2 directories read-only during one-way migration to v3.
+var coldIndexComparerV2 = &pebble.Comparer{
 	Name:                 "statestore.queue.coldidx/v2",
+	Compare:              bytes.Compare,
+	Equal:                bytes.Equal,
+	ComparePointSuffixes: bytes.Compare,
+	CompareRangeSuffixes: bytes.Compare,
+	AbbreviatedKey:       pebble.DefaultComparer.AbbreviatedKey,
+	Separator:            pebble.DefaultComparer.Separator,
+	Successor:            pebble.DefaultComparer.Successor,
+	FormatKey:            pebble.DefaultComparer.FormatKey,
+	Split: func(key []byte) int {
+		if len(key) >= coldIdxPrefixLen && isColdIdxPrefixedKeyV2(key[0]) {
+			return coldIdxPrefixLen
+		}
+		return len(key)
+	},
+	ImmediateSuccessor: func(dst, a []byte) []byte {
+		if len(a) == coldIdxPrefixLen && isColdIdxPrefixedKeyV2(a[0]) {
+			for i := coldIdxPrefixLen - 1; i >= 0; i-- {
+				if a[i] != 0xff {
+					dst = append(dst, a[:i]...)
+					return append(dst, a[i]+1)
+				}
+			}
+		}
+		return append(append(dst, a...), 0x00)
+	},
+}
+
+// coldIndexComparer configures Pebble ("statestore.queue.coldidx/v3") with a
+// 17-byte prefix Split for 'i', 'g', 'h', 'p', 'q', and 's' records so Pebble
+// builds 10-bit prefix Bloom filters over each family's 17-byte routing prefix.
+// Ready-scope keys ('r') are range-scanned so Split returns len(key).
+//
+// Downgrade safety: using a distinct comparer name (".../v3") ensures Pebble's
+// versionSet.load rejects an older v1 or v2 binary BEFORE scheduling background
+// compaction or mutating any SST, preventing Bloom-filter corruption on a
+// failed downgrade. Pre-existing v1 and v2 directories are migrated read-only
+// to v3 on open.
+var coldIndexComparer = &pebble.Comparer{
+	Name:                 "statestore.queue.coldidx/v3",
 	Compare:              bytes.Compare,
 	Equal:                bytes.Equal,
 	ComparePointSuffixes: bytes.Compare,
@@ -341,13 +387,22 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 	}
 
 	db, err := pebble.Open(p.opts.Dir, newOpts(coldIndexComparer, false))
-	if err != nil && strings.Contains(err.Error(), coldIndexComparerV1.Name) {
-		// One-way migration of a legacy v1 directory ("statestore.queue.coldidx/v1")
-		// opened strictly ReadOnly so v1 SSTs are never mutated in place.
-		if migErr := p.migrateV1ToV2(newOpts); migErr != nil {
-			return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: migrate cold index %s v1->v2: %w", p.opts.Dir, migErr)
+	if err != nil {
+		var srcCmp *pebble.Comparer
+		switch {
+		case strings.Contains(err.Error(), coldIndexComparerV1.Name):
+			srcCmp = coldIndexComparerV1
+		case strings.Contains(err.Error(), coldIndexComparerV2.Name):
+			srcCmp = coldIndexComparerV2
 		}
-		db, err = pebble.Open(p.opts.Dir, newOpts(coldIndexComparer, false))
+		if srcCmp != nil {
+			// One-way migration of a legacy v1 or v2 directory opened strictly
+			// ReadOnly so legacy SSTs are never mutated in place.
+			if migErr := p.migrateToV3(srcCmp, newOpts); migErr != nil {
+				return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: migrate cold index %s (%s->%s): %w", p.opts.Dir, srcCmp.Name, coldIndexComparer.Name, migErr)
+			}
+			db, err = pebble.Open(p.opts.Dir, newOpts(coldIndexComparer, false))
+		}
 	}
 	if err != nil {
 		return nil, 0, 0, 0, 0, fmt.Errorf("statestore/queue: open cold index %s: %w", p.opts.Dir, err)
@@ -361,18 +416,19 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 }
 
 func (p *PebbleColdIndex) migrateDirPath() string {
-	return p.opts.Dir + ".migrate-v2"
+	return p.opts.Dir + ".migrate-v3"
 }
 
 func (p *PebbleColdIndex) migrateBackupDirPath() string {
-	return p.opts.Dir + ".migrate-v1-bak"
+	return p.opts.Dir + ".migrate-bak"
 }
 
-// migrateV1ToV2 opens an existing v1 PebbleColdIndex directory read-only,
-// copies all keys into a fresh v2 Pebble directory with coldIndexComparer,
-// flushes it durably, and swaps it into p.opts.Dir.
-func (p *PebbleColdIndex) migrateV1ToV2(newOpts func(cmp *pebble.Comparer, readOnly bool) *pebble.Options) error {
-	src, err := pebble.Open(p.opts.Dir, newOpts(coldIndexComparerV1, true))
+// migrateToV3 opens an existing legacy v1 or v2 PebbleColdIndex directory
+// read-only, copies all keys and metadata (including ScrubSealedEpoch) into a
+// fresh v3 Pebble directory with coldIndexComparer, flushes it durably, and
+// swaps it into p.opts.Dir.
+func (p *PebbleColdIndex) migrateToV3(srcCmp *pebble.Comparer, newOpts func(cmp *pebble.Comparer, readOnly bool) *pebble.Options) error {
+	src, err := pebble.Open(p.opts.Dir, newOpts(srcCmp, true))
 	if err != nil {
 		return err
 	}
@@ -382,7 +438,7 @@ func (p *PebbleColdIndex) migrateV1ToV2(newOpts func(cmp *pebble.Comparer, readO
 		}
 	}()
 
-	maxEp, commEp, _, _, err := readColdIdxMeta(src)
+	maxEp, commEp, _, sealedEp, err := readColdIdxMeta(src)
 	if err != nil {
 		return err
 	}
@@ -465,7 +521,7 @@ func (p *PebbleColdIndex) migrateV1ToV2(newOpts func(cmp *pebble.Comparer, readO
 	}
 
 	var metaBuf [coldIdxMetaValLenV2]byte
-	metaVal := encodeColdIdxMeta(&metaBuf, maxEp, commEp, coldIdxFormatV2, 0)
+	metaVal := encodeColdIdxMeta(&metaBuf, maxEp, commEp, coldIdxFormatV3, sealedEp)
 	if err := b.Set(coldIdxMetaKey, metaVal, nil); err != nil {
 		_ = b.Close()
 		_ = closeDst()
@@ -673,13 +729,18 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 func (p *PebbleColdIndex) cleanupLeftoverCheckpoints() {
 	_ = p.fs.RemoveAll(p.installDirPath())
 	_ = p.fs.RemoveAll(p.migrateDirPath())
-	// Recover interrupted v1->v2 migration swap if opts.Dir was moved aside.
+	_ = p.fs.RemoveAll(p.opts.Dir + ".migrate-v2")
+	legacyBak := p.opts.Dir + ".migrate-v1-bak"
+	// Recover interrupted migration swap if opts.Dir was moved aside.
 	if _, statErr := p.fs.Stat(p.opts.Dir); errors.Is(statErr, os.ErrNotExist) {
 		if _, bakErr := p.fs.Stat(p.migrateBackupDirPath()); bakErr == nil {
 			_ = p.fs.Rename(p.migrateBackupDirPath(), p.opts.Dir)
+		} else if _, legErr := p.fs.Stat(legacyBak); legErr == nil {
+			_ = p.fs.Rename(legacyBak, p.opts.Dir)
 		}
 	} else {
 		_ = p.fs.RemoveAll(p.migrateBackupDirPath())
+		_ = p.fs.RemoveAll(legacyBak)
 	}
 	parent := p.parentDir()
 	prefix := p.baseName() + ".ckpt-"
@@ -736,10 +797,10 @@ func readColdIdxMeta(db *pebble.DB) (maxWritten, committed uint64, formatVer uin
 	case coldIdxMetaValLenV1:
 		return binary.LittleEndian.Uint64(v[0:8]), binary.LittleEndian.Uint64(v[8:16]), coldIdxFormatV1, 0, nil
 	case coldIdxMetaValLenV2:
-		if v[16] != coldIdxFormatV2 {
+		if v[16] != coldIdxFormatV2 && v[16] != coldIdxFormatV3 {
 			return 0, 0, 0, 0, fmt.Errorf("%w: unsupported cold index meta format version %d", ErrColdIndexCorrupt, v[16])
 		}
-		return binary.LittleEndian.Uint64(v[0:8]), binary.LittleEndian.Uint64(v[8:16]), coldIdxFormatV2, binary.LittleEndian.Uint64(v[17:25]), nil
+		return binary.LittleEndian.Uint64(v[0:8]), binary.LittleEndian.Uint64(v[8:16]), v[16], binary.LittleEndian.Uint64(v[17:25]), nil
 	default:
 		return 0, 0, 0, 0, fmt.Errorf("%w: meta value length %d", ErrColdIndexCorrupt, len(v))
 	}
@@ -749,7 +810,11 @@ func encodeColdIdxMeta(dst *[coldIdxMetaValLenV2]byte, maxWritten, committed uin
 	binary.LittleEndian.PutUint64(dst[0:8], maxWritten)
 	binary.LittleEndian.PutUint64(dst[8:16], committed)
 	if formatVer >= coldIdxFormatV2 || scrubSealed > 0 {
-		dst[16] = coldIdxFormatV2
+		ver := formatVer
+		if ver < coldIdxFormatV2 {
+			ver = coldIdxFormatV2
+		}
+		dst[16] = ver
 		binary.LittleEndian.PutUint64(dst[17:25], scrubSealed)
 		return dst[:coldIdxMetaValLenV2]
 	}
@@ -1466,6 +1531,14 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 			prefixByte = coldIdxPrefixQueue
 			keyLen = coldIdxQueueKeyLen
 			groupPreLen = 1 + 16 + 1 + 8 + 16
+		case coldIdxScrubPhaseReadyPtr:
+			prefixByte = coldIdxPrefixReadyPtr
+			keyLen = coldIdxReadyPtrKeyLen
+			groupPreLen = 1 + 16 + 8 + 16
+		case coldIdxScrubPhaseReadyScope:
+			prefixByte = coldIdxPrefixReadyScope
+			keyLen = coldIdxReadyScopeKeyLen
+			groupPreLen = 1 + 8 + 16
 		default:
 			return false, nil
 		}
@@ -1686,6 +1759,36 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 										groupDeletes = append(groupDeletes, bytes.Clone(pk))
 									}
 								}
+							}
+						}
+
+					case coldIdxScrubPhaseReadyPtr:
+						_, isDel, decErr := decodeColdIdxReadyPtrVal(val)
+						if decErr != nil {
+							return false, decErr
+						}
+						if sawValidInRange {
+							groupDeletes = append(groupDeletes, bytes.Clone(pk))
+						} else {
+							sawValidInRange = true
+							if isDel {
+								groupDeletes = append(groupDeletes, bytes.Clone(pk))
+							}
+						}
+
+					case coldIdxScrubPhaseReadyScope:
+						var scopeL4 [16]byte
+						copy(scopeL4[:], pk[9:25])
+						_, isDel, decErr := decodeColdIdxReadyScopeVal(scopeL4, val)
+						if decErr != nil {
+							return false, decErr
+						}
+						if sawValidInRange {
+							groupDeletes = append(groupDeletes, bytes.Clone(pk))
+						} else {
+							sawValidInRange = true
+							if isDel {
+								groupDeletes = append(groupDeletes, bytes.Clone(pk))
 							}
 						}
 					}

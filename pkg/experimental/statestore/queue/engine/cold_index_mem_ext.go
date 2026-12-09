@@ -153,6 +153,42 @@ func (m *MemColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) 
 			}
 		}
 	}
+	for i := range batch.ReadyPtrs {
+		rk := readyPtrKeyOfEntry(&batch.ReadyPtrs[i])
+		if byKey := m.readyPtrs[rk.ScopeL4]; byKey != nil {
+			if byEp := byKey[rk]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite ready pointer delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+	}
+	for i := range batch.RetireReadyPtrKeys {
+		rk := batch.RetireReadyPtrKeys[i]
+		if byKey := m.readyPtrs[rk.ScopeL4]; byKey != nil {
+			if byEp := byKey[rk]; byEp != nil {
+				if cur, exists := byEp[spillEpoch]; exists && !cur.deleted {
+					return fmt.Errorf("statestore/queue: cannot overwrite live ready pointer with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+				}
+			}
+		}
+	}
+	for i := range batch.ReadyScopes {
+		rk := readyScopeKeyOfEntry(&batch.ReadyScopes[i])
+		if byEp := m.readyScopes[rk]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite ready scope delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+	}
+	for i := range batch.RetireReadyScopeKeys {
+		rk := batch.RetireReadyScopeKeys[i]
+		if byEp := m.readyScopes[rk]; byEp != nil {
+			if cur, exists := byEp[spillEpoch]; exists && !cur.deleted {
+				return fmt.Errorf("statestore/queue: cannot overwrite live ready scope with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+	}
 
 	// All checks passed; apply mutations atomically under m.mu.
 	for i := range batch.Items {
@@ -311,6 +347,70 @@ func (m *MemColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) 
 			delMaxMut: sm.MaxMutLSN,
 			deleted:   true,
 		}
+	}
+
+	for i := range batch.ReadyPtrs {
+		rp := &batch.ReadyPtrs[i]
+		rk := readyPtrKeyOfEntry(rp)
+		if m.readyPtrs == nil {
+			m.readyPtrs = make(map[[16]byte]map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry)
+		}
+		byKey := m.readyPtrs[rk.ScopeL4]
+		if byKey == nil {
+			byKey = make(map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry)
+			m.readyPtrs[rk.ScopeL4] = byKey
+		}
+		byEp := byKey[rk]
+		if byEp == nil {
+			byEp = make(map[uint64]memReadyPtrEntry)
+			byKey[rk] = byEp
+		}
+		byEp[spillEpoch] = memReadyPtrEntry{coldCount: rp.ColdCount}
+	}
+
+	for i := range batch.RetireReadyPtrKeys {
+		rk := batch.RetireReadyPtrKeys[i]
+		if m.readyPtrs == nil {
+			m.readyPtrs = make(map[[16]byte]map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry)
+		}
+		byKey := m.readyPtrs[rk.ScopeL4]
+		if byKey == nil {
+			byKey = make(map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry)
+			m.readyPtrs[rk.ScopeL4] = byKey
+		}
+		byEp := byKey[rk]
+		if byEp == nil {
+			byEp = make(map[uint64]memReadyPtrEntry)
+			byKey[rk] = byEp
+		}
+		byEp[spillEpoch] = memReadyPtrEntry{deleted: true}
+	}
+
+	for i := range batch.ReadyScopes {
+		rs := &batch.ReadyScopes[i]
+		rk := readyScopeKeyOfEntry(rs)
+		if m.readyScopes == nil {
+			m.readyScopes = make(map[ColdReadyScopeKey]map[uint64]memReadyScopeEntry)
+		}
+		byEp := m.readyScopes[rk]
+		if byEp == nil {
+			byEp = make(map[uint64]memReadyScopeEntry)
+			m.readyScopes[rk] = byEp
+		}
+		byEp[spillEpoch] = memReadyScopeEntry{scope: rs.Scope}
+	}
+
+	for i := range batch.RetireReadyScopeKeys {
+		rk := batch.RetireReadyScopeKeys[i]
+		if m.readyScopes == nil {
+			m.readyScopes = make(map[ColdReadyScopeKey]map[uint64]memReadyScopeEntry)
+		}
+		byEp := m.readyScopes[rk]
+		if byEp == nil {
+			byEp = make(map[uint64]memReadyScopeEntry)
+			m.readyScopes[rk] = byEp
+		}
+		byEp[spillEpoch] = memReadyScopeEntry{deleted: true}
 	}
 
 	if spillEpoch > m.maxWrittenEpoch {
@@ -712,6 +812,435 @@ func (m *MemColdIndex) ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidEpoc
 	return out, nil
 }
 
+// DeleteReadyKeys physically removes 's' and 'r' records with
+// spillEpoch <= maxEpoch without modifying MaxWrittenEpoch.
+func (m *MemColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtrKey, scopeKeys []ColdReadyScopeKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrColdIndexClosed
+	}
+	if maxEpoch == 0 || (len(ptrKeys) == 0 && len(scopeKeys) == 0) {
+		return nil
+	}
+
+	for i := range ptrKeys {
+		k := ptrKeys[i]
+		if byKey := m.readyPtrs[k.ScopeL4]; byKey != nil {
+			if byEp := byKey[k]; byEp != nil {
+				for ep := range byEp {
+					if ep <= maxEpoch {
+						delete(byEp, ep)
+					}
+				}
+				if len(byEp) == 0 {
+					delete(byKey, k)
+				}
+			}
+			if len(byKey) == 0 {
+				delete(m.readyPtrs, k.ScopeL4)
+			}
+		}
+	}
+
+	for i := range scopeKeys {
+		k := scopeKeys[i]
+		if byEp := m.readyScopes[k]; byEp != nil {
+			for ep := range byEp {
+				if ep <= maxEpoch {
+					delete(byEp, ep)
+				}
+			}
+			if len(byEp) == 0 {
+				delete(m.readyScopes, k)
+			}
+		}
+	}
+	return nil
+}
+
+type memReadyPtrVer struct {
+	epoch uint64
+	ent   memReadyPtrEntry
+}
+
+type memReadyPtrSlotSnap struct {
+	key      ColdReadyPtrKey
+	versions []memReadyPtrVer // sorted by epoch DESC
+}
+
+type memReadyScopeVer struct {
+	epoch uint64
+	ent   memReadyScopeEntry
+}
+
+type memReadyScopeSlotSnap struct {
+	key      ColdReadyScopeKey
+	versions []memReadyScopeVer // sorted by epoch DESC
+}
+
+type memPtrKeyVer struct {
+	epoch uint64
+	ent   memPtrKeyEntry
+}
+
+type memReadyScanSnapshot struct {
+	rSlots   []memReadyScopeSlotSnap
+	sByScope map[[16]byte][]memReadyPtrSlotSnap
+	hByHash  map[coldqueue.PointerHash][]memPtrKeyVer
+}
+
+// ScanReadyPointersByScope returns live 's' entries for opts.ScopeL4 in
+// ascending (MinAtMS, PointerHash) order within one read view, bounded by
+// opts.Limit and opts.MaxPhysicalKeys.
+func (m *MemColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdReadyPtrListResult, error) {
+	if err := validateColdReadyPtrListOptions(&opts); err != nil {
+		return ColdReadyPtrListResult{}, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ColdReadyPtrListResult{}, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 {
+		return ColdReadyPtrListResult{}, nil
+	}
+
+	byKey := m.readyPtrs[opts.ScopeL4]
+	if len(byKey) == 0 {
+		return ColdReadyPtrListResult{}, nil
+	}
+
+	keys := make([]ColdReadyPtrKey, 0, len(byKey))
+	for k := range byKey {
+		if opts.HasCursor && compareReadyPtrSlot(k.MinAtMS, k.PointerHash, opts.AfterMinAtMS, opts.AfterPointerHash) <= 0 {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return compareReadyPtrSlot(keys[i].MinAtMS, keys[i].PointerHash, keys[j].MinAtMS, keys[j].PointerHash) < 0
+	})
+
+	var res ColdReadyPtrListResult
+	for _, k := range keys {
+		byEp := byKey[k]
+		epochs := make([]uint64, 0, len(byEp))
+		for ep := range byEp {
+			epochs = append(epochs, ep)
+		}
+		sort.Slice(epochs, func(i, j int) bool { return epochs[i] > epochs[j] })
+
+		resolvedCur := false
+		for _, ep := range epochs {
+			if res.PhysicalKeysExamined >= opts.MaxPhysicalKeys {
+				res.HitPhysicalBudget = true
+				res.HasMore = true
+				return res, nil
+			}
+			res.PhysicalKeysExamined++
+			if resolvedCur {
+				continue
+			}
+			if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+				continue
+			}
+			ent := byEp[ep]
+			resolvedCur = true
+			if ent.deleted {
+				continue
+			}
+			if len(res.Entries) == opts.Limit {
+				res.HasMore = true
+				return res, nil
+			}
+			res.Entries = append(res.Entries, ColdReadyPtrEntry{
+				ScopeL4:     k.ScopeL4,
+				MinAtMS:     k.MinAtMS,
+				PointerHash: k.PointerHash,
+				ColdCount:   ent.coldCount,
+				SpillEpoch:  ep,
+			})
+		}
+	}
+	return res, nil
+}
+
+func (m *MemColdIndex) buildReadyScanSnapshotLocked(opts *ColdReadyScanOptions) memReadyScanSnapshot {
+	var snap memReadyScanSnapshot
+	if len(m.readyScopes) == 0 {
+		return snap
+	}
+
+	rKeys := make([]ColdReadyScopeKey, 0, len(m.readyScopes))
+	for rk := range m.readyScopes {
+		if opts.HasCursor && compareReadyScopeSlot(rk.MinAtMS, rk.ScopeL4, opts.AfterMinAtMS, opts.AfterScopeL4) <= 0 {
+			continue
+		}
+		rKeys = append(rKeys, rk)
+	}
+	if len(rKeys) == 0 {
+		return snap
+	}
+	sort.Slice(rKeys, func(i, j int) bool {
+		return compareReadyScopeSlot(rKeys[i].MinAtMS, rKeys[i].ScopeL4, rKeys[j].MinAtMS, rKeys[j].ScopeL4) < 0
+	})
+
+	snap.rSlots = make([]memReadyScopeSlotSnap, 0, len(rKeys))
+	snap.sByScope = make(map[[16]byte][]memReadyPtrSlotSnap)
+	snap.hByHash = make(map[coldqueue.PointerHash][]memPtrKeyVer)
+
+	for _, rk := range rKeys {
+		byEp := m.readyScopes[rk]
+		vers := make([]memReadyScopeVer, 0, len(byEp))
+		for ep, ent := range byEp {
+			vers = append(vers, memReadyScopeVer{epoch: ep, ent: ent})
+		}
+		sort.Slice(vers, func(i, j int) bool { return vers[i].epoch > vers[j].epoch })
+		snap.rSlots = append(snap.rSlots, memReadyScopeSlotSnap{key: rk, versions: vers})
+
+		if _, seen := snap.sByScope[rk.ScopeL4]; !seen {
+			byKey := m.readyPtrs[rk.ScopeL4]
+			sSlots := make([]memReadyPtrSlotSnap, 0, len(byKey))
+			for sk, sByEp := range byKey {
+				sVers := make([]memReadyPtrVer, 0, len(sByEp))
+				for ep, ent := range sByEp {
+					sVers = append(sVers, memReadyPtrVer{epoch: ep, ent: ent})
+				}
+				sort.Slice(sVers, func(i, j int) bool { return sVers[i].epoch > sVers[j].epoch })
+				sSlots = append(sSlots, memReadyPtrSlotSnap{key: sk, versions: sVers})
+
+				if _, hSeen := snap.hByHash[sk.PointerHash]; !hSeen {
+					if hByEp := m.ptrKeys[sk.PointerHash]; len(hByEp) > 0 {
+						hVers := make([]memPtrKeyVer, 0, len(hByEp))
+						for ep, ent := range hByEp {
+							hVers = append(hVers, memPtrKeyVer{epoch: ep, ent: ent})
+						}
+						sort.Slice(hVers, func(i, j int) bool { return hVers[i].epoch > hVers[j].epoch })
+						snap.hByHash[sk.PointerHash] = hVers
+					} else {
+						snap.hByHash[sk.PointerHash] = nil
+					}
+				}
+			}
+			sort.Slice(sSlots, func(i, j int) bool {
+				return compareReadyPtrSlot(sSlots[i].key.MinAtMS, sSlots[i].key.PointerHash, sSlots[j].key.MinAtMS, sSlots[j].key.PointerHash) < 0
+			})
+			snap.sByScope[rk.ScopeL4] = sSlots
+		}
+	}
+	return snap
+}
+
+// ScanReadyCandidates snapshots 'r', 's', and 'h' atomically under m.mu,
+// releases m.mu BEFORE scanning or invoking opts.SkipScope (so caller
+// callbacks never run under lockrank.QueueColdIndex), and enforces both live
+// and physical-key budgets matching PebbleColdIndex.
+func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdReadyScanResult, error) {
+	if err := validateColdReadyScanOptions(&opts); err != nil {
+		return ColdReadyScanResult{}, err
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ColdReadyScanResult{}, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 {
+		m.mu.Unlock()
+		return ColdReadyScanResult{Exhausted: true}, nil
+	}
+	snap := m.buildReadyScanSnapshotLocked(&opts)
+	m.mu.Unlock()
+
+	var res ColdReadyScanResult
+	consumePhysicalKey := func() bool {
+		if res.PhysicalKeysExamined >= opts.MaxPhysicalKeys {
+			res.HitPhysicalBudget = true
+			return false
+		}
+		res.PhysicalKeysExamined++
+		return true
+	}
+
+	resolveHashBudgeted := func(ptrHash coldqueue.PointerHash) (ptr queue.PointerKey, found bool, hitBudget bool) {
+		hVers := snap.hByHash[ptrHash]
+		for _, hv := range hVers {
+			// Match Pebble SeekPrefixGE(..., maxValidEpoch): epochs > maxValidEpoch are skipped before inspection.
+			if hv.epoch > maxValidEpoch {
+				continue
+			}
+			if !consumePhysicalKey() {
+				return queue.PointerKey{}, false, true
+			}
+			if !IsValidColdIdxEpoch(hv.epoch, maxValidEpoch, aborted) {
+				continue
+			}
+			if hv.ent.deleted {
+				return queue.PointerKey{}, false, false
+			}
+			return hv.ent.ptr, true, false
+		}
+		return queue.PointerKey{}, false, false
+	}
+
+	var (
+		hasCur           bool
+		curMinAtMS       int64
+		curScopeL4       [16]byte
+		hasLastCompleted bool
+		lastCompMinAtMS  int64
+		lastCompScopeL4  [16]byte
+		scopesAccepted   int
+		stoppedEarly     bool
+	)
+	setCursorFromLastCompleted := func() {
+		if hasLastCompleted {
+			res.HasNextCursor = true
+			res.NextAfterMinAtMS = lastCompMinAtMS
+			res.NextAfterScopeL4 = lastCompScopeL4
+		} else if opts.HasCursor {
+			res.HasNextCursor = true
+			res.NextAfterMinAtMS = opts.AfterMinAtMS
+			res.NextAfterScopeL4 = opts.AfterScopeL4
+		}
+	}
+
+	for _, rSlot := range snap.rSlots {
+		rMinAtMS := rSlot.key.MinAtMS
+		scopeL4 := rSlot.key.ScopeL4
+		if hasCur && (rMinAtMS != curMinAtMS || scopeL4 != curScopeL4) {
+			hasLastCompleted = true
+			lastCompMinAtMS = curMinAtMS
+			lastCompScopeL4 = curScopeL4
+		}
+		curMinAtMS = rMinAtMS
+		curScopeL4 = scopeL4
+		hasCur = true
+		resolvedCur := false
+
+		for _, rv := range rSlot.versions {
+			if !consumePhysicalKey() {
+				setCursorFromLastCompleted()
+				stoppedEarly = true
+				break
+			}
+			if resolvedCur {
+				continue
+			}
+			if !IsValidColdIdxEpoch(rv.epoch, maxValidEpoch, aborted) {
+				continue
+			}
+			resolvedCur = true
+			if rv.ent.deleted {
+				hasLastCompleted = true
+				lastCompMinAtMS = rMinAtMS
+				lastCompScopeL4 = scopeL4
+				continue
+			}
+			if opts.SkipScope != nil && opts.SkipScope(rv.ent.scope) {
+				hasLastCompleted = true
+				lastCompMinAtMS = rMinAtMS
+				lastCompScopeL4 = scopeL4
+				continue
+			}
+			if opts.HasCutoffMS && rMinAtMS > opts.CutoffMS {
+				res.NextWakeAtMS = rMinAtMS
+				res.Exhausted = true
+				res.HasNextCursor = false
+				stoppedEarly = true
+				break
+			}
+			if scopesAccepted >= opts.MaxScopes || len(res.Candidates) >= opts.MaxTotalPointers {
+				setCursorFromLastCompleted()
+				stoppedEarly = true
+				break
+			}
+
+			var (
+				scopePtrs  int
+				sHitBudget bool
+			)
+			for _, sSlot := range snap.sByScope[scopeL4] {
+				sMinAtMS := sSlot.key.MinAtMS
+				if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS {
+					break
+				}
+				ptrHash := sSlot.key.PointerHash
+				resolvedSCur := false
+				stopS := false
+				for _, sv := range sSlot.versions {
+					if !consumePhysicalKey() {
+						sHitBudget = true
+						stopS = true
+						break
+					}
+					if resolvedSCur {
+						continue
+					}
+					if !IsValidColdIdxEpoch(sv.epoch, maxValidEpoch, aborted) {
+						continue
+					}
+					resolvedSCur = true
+					if sv.ent.deleted {
+						continue
+					}
+					ptrKey, hasHash, hHitBudget := resolveHashBudgeted(ptrHash)
+					if hHitBudget {
+						sHitBudget = true
+						stopS = true
+						break
+					}
+					if !hasHash {
+						return ColdReadyScanResult{}, fmt.Errorf("%w: live ready pointer %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
+					}
+					if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != ptrHash {
+						return ColdReadyScanResult{}, fmt.Errorf("%w: ready pointer %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
+					}
+					res.Candidates = append(res.Candidates, ColdReadyCandidate{
+						Pointer:     ptrKey,
+						PointerHash: ptrHash,
+						MinAtMS:     sMinAtMS,
+						ColdCount:   sv.ent.coldCount,
+						SpillEpoch:  sv.epoch,
+					})
+					scopePtrs++
+					if scopePtrs >= opts.MaxPointersPerScope || len(res.Candidates) >= opts.MaxTotalPointers {
+						stopS = true
+						break
+					}
+				}
+				if stopS {
+					break
+				}
+			}
+			if sHitBudget {
+				if scopePtrs > 0 {
+					hasLastCompleted = true
+					lastCompMinAtMS = rMinAtMS
+					lastCompScopeL4 = scopeL4
+				}
+				setCursorFromLastCompleted()
+				stoppedEarly = true
+				break
+			}
+			scopesAccepted++
+			hasLastCompleted = true
+			lastCompMinAtMS = rMinAtMS
+			lastCompScopeL4 = scopeL4
+		}
+		if stoppedEarly {
+			break
+		}
+	}
+
+	if !stoppedEarly {
+		res.Exhausted = true
+	}
+	return res, nil
+}
+
 func (m *MemColdIndex) scrubV2PhasesLocked(
 	ctx context.Context,
 	nextPhase uint8,
@@ -993,12 +1522,169 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 			}
 		}
 		if !hitBudget {
+			nextPhase = coldIdxScrubPhaseReadyPtr
+			nextKey = nil
+		}
+	}
+
+	// Ready pointers ('s')
+	if nextPhase == coldIdxScrubPhaseReadyPtr && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var keys []ColdReadyPtrKey
+		var keyBuf [1 + 16 + 8 + 16]byte
+		keyBuf[0] = coldIdxPrefixReadyPtr
+		for scopeL4, byKey := range m.readyPtrs {
+			for k := range byKey {
+				if len(nextKey) > 0 {
+					copy(keyBuf[1:17], scopeL4[:])
+					encodeOrderInt64(keyBuf[17:25], k.MinAtMS)
+					copy(keyBuf[25:41], k.PointerHash[:])
+					if bytes.Compare(keyBuf[:], nextKey) < 0 {
+						continue
+					}
+				}
+				keys = append(keys, k)
+			}
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if c := bytes.Compare(keys[i].ScopeL4[:], keys[j].ScopeL4[:]); c != 0 {
+				return c < 0
+			}
+			return compareReadyPtrSlot(keys[i].MinAtMS, keys[i].PointerHash, keys[j].MinAtMS, keys[j].PointerHash) < 0
+		})
+
+		hitBudget := false
+		for i, k := range keys {
+			if err := ctx.Err(); err != nil {
+				return nextPhase, nextKey, err
+			}
+			byKey := m.readyPtrs[k.ScopeL4]
+			byEp := byKey[k]
+			epochs := make([]uint64, 0, len(byEp))
+			for ep := range byEp {
+				epochs = append(epochs, ep)
+			}
+			sort.Slice(epochs, func(a, b int) bool { return epochs[a] > epochs[b] })
+			sawValid := false
+			for _, ep := range epochs {
+				stats.Scanned++
+				if ep > maxEpoch {
+					continue
+				}
+				if IsEpochAborted(ep, aborted) {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				if sawValid {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				sawValid = true
+				if byEp[ep].deleted {
+					delete(byEp, ep)
+					stats.Deleted++
+				}
+			}
+			if len(byEp) == 0 {
+				delete(byKey, k)
+				if len(byKey) == 0 {
+					delete(m.readyPtrs, k.ScopeL4)
+				}
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(keys) {
+					nk := make([]byte, 1+16+8+16)
+					nk[0] = coldIdxPrefixReadyPtr
+					copy(nk[1:17], keys[i+1].ScopeL4[:])
+					encodeOrderInt64(nk[17:25], keys[i+1].MinAtMS)
+					copy(nk[25:41], keys[i+1].PointerHash[:])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
+			nextPhase = coldIdxScrubPhaseReadyScope
+			nextKey = nil
+		}
+	}
+
+	// Ready scope heads ('r')
+	if nextPhase == coldIdxScrubPhaseReadyScope && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var keys []ColdReadyScopeKey
+		var keyBuf [1 + 8 + 16]byte
+		keyBuf[0] = coldIdxPrefixReadyScope
+		for k := range m.readyScopes {
+			if len(nextKey) > 0 {
+				encodeOrderInt64(keyBuf[1:9], k.MinAtMS)
+				copy(keyBuf[9:25], k.ScopeL4[:])
+				if bytes.Compare(keyBuf[:], nextKey) < 0 {
+					continue
+				}
+			}
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			return compareReadyScopeSlot(keys[i].MinAtMS, keys[i].ScopeL4, keys[j].MinAtMS, keys[j].ScopeL4) < 0
+		})
+
+		hitBudget := false
+		for i, k := range keys {
+			if err := ctx.Err(); err != nil {
+				return nextPhase, nextKey, err
+			}
+			byEp := m.readyScopes[k]
+			epochs := make([]uint64, 0, len(byEp))
+			for ep := range byEp {
+				epochs = append(epochs, ep)
+			}
+			sort.Slice(epochs, func(a, b int) bool { return epochs[a] > epochs[b] })
+			sawValid := false
+			for _, ep := range epochs {
+				stats.Scanned++
+				if ep > maxEpoch {
+					continue
+				}
+				if IsEpochAborted(ep, aborted) {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				if sawValid {
+					delete(byEp, ep)
+					stats.Deleted++
+					continue
+				}
+				sawValid = true
+				if byEp[ep].deleted {
+					delete(byEp, ep)
+					stats.Deleted++
+				}
+			}
+			if len(byEp) == 0 {
+				delete(m.readyScopes, k)
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(keys) {
+					nk := make([]byte, 1+8+16)
+					nk[0] = coldIdxPrefixReadyScope
+					encodeOrderInt64(nk[1:9], keys[i+1].MinAtMS)
+					copy(nk[9:25], keys[i+1].ScopeL4[:])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
 			nextPhase = coldIdxScrubPhaseCutBinding
 			nextKey = nil
 		}
 	}
 
-	// Phase 5: 'b' (checkpoint cut bindings)
+	// Checkpoint cut bindings ('b')
 	if nextPhase == coldIdxScrubPhaseCutBinding && (stats.Scanned < maxKeys || stats.Scanned == 0) {
 		var epochs []uint64
 		var keyBuf [coldIdxCutBindingKeyLen]byte
@@ -1159,9 +1845,9 @@ func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte, snapVer uint8)
 		buf = append(buf, v...)
 	}
 
-	// 4. Optional 'b' checkpoint cut bindings (appended only when non-empty to
-	//    keep v2 fixtures without cut bindings byte-identical).
-	if len(m.cutBindings) > 0 {
+	// 4. 'b' checkpoint cut bindings: optional in v2/v3 when empty (preserving
+	//    v2 fixtures byte-for-byte); always written (count may be 0) in v4+.
+	if snapVer >= memColdIndexSnapVersionV4 || len(m.cutBindings) > 0 {
 		epochs := make([]uint64, 0, len(m.cutBindings))
 		for ep := range m.cutBindings {
 			epochs = append(epochs, ep)
@@ -1178,6 +1864,73 @@ func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte, snapVer uint8)
 			buf = append(buf, bVal[:]...)
 		}
 	}
+
+	// 5 & 6. 's' (per-scope ready pointers) and 'r' (per-L4 ready scope heads) in v4+.
+	if snapVer >= memColdIndexSnapVersionV4 {
+		type sRec struct {
+			key   ColdReadyPtrKey
+			epoch uint64
+			ent   memReadyPtrEntry
+		}
+		var sRecs []sRec
+		for _, byKey := range m.readyPtrs {
+			for k, byEp := range byKey {
+				for ep, ent := range byEp {
+					sRecs = append(sRecs, sRec{key: k, epoch: ep, ent: ent})
+				}
+			}
+		}
+		sort.Slice(sRecs, func(i, j int) bool {
+			if c := bytes.Compare(sRecs[i].key.ScopeL4[:], sRecs[j].key.ScopeL4[:]); c != 0 {
+				return c < 0
+			}
+			if c := compareReadyPtrSlot(sRecs[i].key.MinAtMS, sRecs[i].key.PointerHash, sRecs[j].key.MinAtMS, sRecs[j].key.PointerHash); c != 0 {
+				return c < 0
+			}
+			return sRecs[i].epoch > sRecs[j].epoch
+		})
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sRecs)))
+		var sVal [coldIdxReadyPtrLiveValLen]byte
+		for i := range sRecs {
+			r := &sRecs[i]
+			buf = append(buf, r.key.ScopeL4[:]...)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(r.key.MinAtMS))
+			buf = append(buf, r.key.PointerHash[:]...)
+			buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
+			v := encodeColdIdxReadyPtrVal(&sVal, r.ent.coldCount, r.ent.deleted)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
+			buf = append(buf, v...)
+		}
+
+		type rRec struct {
+			key   ColdReadyScopeKey
+			epoch uint64
+			ent   memReadyScopeEntry
+		}
+		var rRecs []rRec
+		for k, byEp := range m.readyScopes {
+			for ep, ent := range byEp {
+				rRecs = append(rRecs, rRec{key: k, epoch: ep, ent: ent})
+			}
+		}
+		sort.Slice(rRecs, func(i, j int) bool {
+			if c := compareReadyScopeSlot(rRecs[i].key.MinAtMS, rRecs[i].key.ScopeL4, rRecs[j].key.MinAtMS, rRecs[j].key.ScopeL4); c != 0 {
+				return c < 0
+			}
+			return rRecs[i].epoch > rRecs[j].epoch
+		})
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(rRecs)))
+		var rVal [coldIdxReadyScopeLiveValLen]byte
+		for i := range rRecs {
+			r := &rRecs[i]
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(r.key.MinAtMS))
+			buf = append(buf, r.key.ScopeL4[:]...)
+			buf = binary.LittleEndian.AppendUint64(buf, r.epoch)
+			v := encodeColdIdxReadyScopeVal(&rVal, r.ent.scope, r.ent.deleted)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
+			buf = append(buf, v...)
+		}
+	}
 	return buf
 }
 
@@ -1188,6 +1941,8 @@ func decodeMemSnapshotV2Sections(
 	ptrKeys map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry,
 	ptrMetas map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta,
 	shallow map[shallowSlotKey]map[uint64]memShallowEntry,
+	readyPtrs map[[16]byte]map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry,
+	readyScopes map[ColdReadyScopeKey]map[uint64]memReadyScopeEntry,
 	cutBindings map[uint64]ColdCheckpointCutBinding,
 ) (int, uint64, error) {
 	if len(payload)-off < 8 {
@@ -1319,8 +2074,8 @@ func decodeMemSnapshotV2Sections(
 		}
 	}
 
-	// 4. Optional 'b' checkpoint cut bindings.
-	if off < len(payload) {
+	// 4. 'b' checkpoint cut bindings (mandatory in v4+, optional in v2/v3).
+	if ver >= memColdIndexSnapVersionV4 || off < len(payload) {
 		if len(payload)-off < 4 {
 			return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding count", ErrColdIndexCorrupt)
 		}
@@ -1369,14 +2124,92 @@ func decodeMemSnapshotV2Sections(
 			}
 		}
 	}
+
+	// 5 & 6. 's' and 'r' sections in v4+.
+	if ver >= memColdIndexSnapVersionV4 {
+		if len(payload)-off < 4 {
+			return 0, 0, fmt.Errorf("%w: truncated ready pointer count", ErrColdIndexCorrupt)
+		}
+		sCount := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		for range sCount {
+			if len(payload)-off < 16+8+16+8+4 {
+				return 0, 0, fmt.Errorf("%w: truncated ready pointer record header", ErrColdIndexCorrupt)
+			}
+			var k ColdReadyPtrKey
+			copy(k.ScopeL4[:], payload[off:off+16])
+			off += 16
+			k.MinAtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
+			off += 8
+			copy(k.PointerHash[:], payload[off:off+16])
+			off += 16
+			ep := binary.LittleEndian.Uint64(payload[off : off+8])
+			off += 8
+			vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+			off += 4
+			if uint64(vLenU) > uint64(len(payload)-off) {
+				return 0, 0, fmt.Errorf("%w: truncated ready pointer record value", ErrColdIndexCorrupt)
+			}
+			vLen := int(vLenU)
+			coldCount, isDel, err := decodeColdIdxReadyPtrVal(payload[off : off+vLen])
+			if err != nil {
+				return 0, 0, err
+			}
+			off += vLen
+			byKey := readyPtrs[k.ScopeL4]
+			if byKey == nil {
+				byKey = make(map[ColdReadyPtrKey]map[uint64]memReadyPtrEntry)
+				readyPtrs[k.ScopeL4] = byKey
+			}
+			byEp := byKey[k]
+			if byEp == nil {
+				byEp = make(map[uint64]memReadyPtrEntry)
+				byKey[k] = byEp
+			}
+			byEp[ep] = memReadyPtrEntry{coldCount: coldCount, deleted: isDel}
+		}
+
+		if len(payload)-off < 4 {
+			return 0, 0, fmt.Errorf("%w: truncated ready scope count", ErrColdIndexCorrupt)
+		}
+		rCount := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		for range rCount {
+			if len(payload)-off < 8+16+8+4 {
+				return 0, 0, fmt.Errorf("%w: truncated ready scope record header", ErrColdIndexCorrupt)
+			}
+			var k ColdReadyScopeKey
+			k.MinAtMS = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
+			off += 8
+			copy(k.ScopeL4[:], payload[off:off+16])
+			off += 16
+			ep := binary.LittleEndian.Uint64(payload[off : off+8])
+			off += 8
+			vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+			off += 4
+			if uint64(vLenU) > uint64(len(payload)-off) {
+				return 0, 0, fmt.Errorf("%w: truncated ready scope record value", ErrColdIndexCorrupt)
+			}
+			vLen := int(vLenU)
+			scope, isDel, err := decodeColdIdxReadyScopeVal(k.ScopeL4, payload[off:off+vLen])
+			if err != nil {
+				return 0, 0, err
+			}
+			off += vLen
+			byEp := readyScopes[k]
+			if byEp == nil {
+				byEp = make(map[uint64]memReadyScopeEntry)
+				readyScopes[k] = byEp
+			}
+			byEp[ep] = memReadyScopeEntry{scope: scope, deleted: isDel}
+		}
+	}
 	return off, scrubSealed, nil
 }
 
 // RecordCheckpointCut records a durable cut binding and advances committedEpoch.
 func (m *MemColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) error {
-	if binding.CutEpoch == 0 || binding.EvictedPtrCount < 0 || binding.EvictedItemCount < 0 || binding.EvictedWheelCount < 0 ||
-		binding.EvictedWheelCount > binding.EvictedItemCount ||
-		binding.ShallowFIFOPtrCount < 0 || binding.ShallowFIFOItemCount < 0 {
+	if binding.CutEpoch == 0 || !validateColdCheckpointCutBindingCounts(&binding) {
 		return fmt.Errorf("statestore/queue: invalid cold index checkpoint cut binding: %w", ErrColdIndexInvalidArg)
 	}
 	m.mu.Lock()

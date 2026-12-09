@@ -41,6 +41,71 @@ func encodeColdIdxQueueKey(dst *[coldIdxQueueKeyLen]byte, ptrHash coldqueue.Poin
 	binary.BigEndian.PutUint64(dst[42:50], ^spillEpoch)
 }
 
+func encodeColdIdxReadyPtrKey(dst *[coldIdxReadyPtrKeyLen]byte, scopeL4 [16]byte, minAtMS int64, ptrHash coldqueue.PointerHash, spillEpoch uint64) {
+	dst[0] = coldIdxPrefixReadyPtr
+	copy(dst[1:17], scopeL4[:])
+	encodeOrderInt64(dst[17:25], minAtMS)
+	copy(dst[25:41], ptrHash[:])
+	binary.BigEndian.PutUint64(dst[41:49], ^spillEpoch)
+}
+
+func encodeColdIdxReadyScopeKey(dst *[coldIdxReadyScopeKeyLen]byte, minAtMS int64, scopeL4 [16]byte, spillEpoch uint64) {
+	dst[0] = coldIdxPrefixReadyScope
+	encodeOrderInt64(dst[1:9], minAtMS)
+	copy(dst[9:25], scopeL4[:])
+	binary.BigEndian.PutUint64(dst[25:33], ^spillEpoch)
+}
+
+func encodeColdIdxReadyPtrVal(dst *[coldIdxReadyPtrLiveValLen]byte, coldCount int64, deleted bool) []byte {
+	if deleted {
+		dst[0] = coldIdxFlagDeleted
+		return dst[:1]
+	}
+	dst[0] = 0
+	binary.LittleEndian.PutUint64(dst[1:9], uint64(coldCount))
+	return dst[:coldIdxReadyPtrLiveValLen]
+}
+
+func decodeColdIdxReadyPtrVal(v []byte) (coldCount int64, deleted bool, err error) {
+	if len(v) == 1 && (v[0]&coldIdxFlagDeleted) != 0 {
+		return 0, true, nil
+	}
+	if len(v) != coldIdxReadyPtrLiveValLen || v[0] != 0 {
+		return 0, false, fmt.Errorf("%w: ready pointer value length %d", ErrColdIndexCorrupt, len(v))
+	}
+	coldCount = int64(binary.LittleEndian.Uint64(v[1:9]))
+	if coldCount <= 0 {
+		return 0, false, fmt.Errorf("%w: ready pointer ColdCount %d must be > 0", ErrColdIndexCorrupt, coldCount)
+	}
+	return coldCount, false, nil
+}
+
+func encodeColdIdxReadyScopeVal(dst *[coldIdxReadyScopeLiveValLen]byte, scope queue.ScopePath, deleted bool) []byte {
+	if deleted {
+		dst[0] = coldIdxFlagDeleted
+		return dst[:1]
+	}
+	dst[0] = 0
+	copy(dst[1:17], scope.L1[:])
+	copy(dst[17:33], scope.L2[:])
+	copy(dst[33:49], scope.L3[:])
+	return dst[:coldIdxReadyScopeLiveValLen]
+}
+
+func decodeColdIdxReadyScopeVal(scopeL4 [16]byte, v []byte) (scope queue.ScopePath, deleted bool, err error) {
+	if len(v) == 1 && (v[0]&coldIdxFlagDeleted) != 0 {
+		return queue.ScopePath{}, true, nil
+	}
+	if len(v) != coldIdxReadyScopeLiveValLen || v[0] != 0 {
+		return queue.ScopePath{}, false, fmt.Errorf("%w: ready scope value length %d", ErrColdIndexCorrupt, len(v))
+	}
+	copy(scope.L1[:], v[1:17])
+	copy(scope.L2[:], v[17:33])
+	copy(scope.L3[:], v[33:49])
+	scope.L4 = scopeL4
+	return scope, false, nil
+}
+
 func encodeColdIdxHashVal(dst *[coldIdxHashLiveValLen]byte, ptr queue.PointerKey, deleted bool) []byte {
 	if deleted {
 		dst[0] = coldIdxFlagDeleted
@@ -87,6 +152,7 @@ func encodeColdIdxPtrVal(dst *[coldIdxPtrLiveValLen]byte, m *ColdPointerMeta) []
 	binary.LittleEndian.PutUint64(dst[50:58], uint64(m.LastUnparkedAtMS))
 	binary.LittleEndian.PutUint64(dst[58:66], uint64(m.ShallowFIFOBytes))
 	binary.LittleEndian.PutUint64(dst[66:74], uint64(m.NormPoppedMaxAtMS))
+	binary.LittleEndian.PutUint64(dst[74:82], m.ShallowTombSafeLSN)
 	return dst[:coldIdxPtrLiveValLen]
 }
 
@@ -98,10 +164,21 @@ func decodeColdIdxPtrVal(ptrHash coldqueue.PointerHash, spillEpoch uint64, v []b
 			deleted:     true,
 		}, nil
 	}
-	if len(v) != coldIdxPtrLiveValLen || (v[0]&coldIdxPtrFlagDeleted) != 0 {
+	if len(v) < 2 || (v[0]&coldIdxPtrFlagDeleted) != 0 {
 		return ColdPointerMeta{}, fmt.Errorf("%w: pointer meta value length %d", ErrColdIndexCorrupt, len(v))
 	}
-	if v[1] != coldIdxPtrValVersion {
+	var shallowTombSafeLSN uint64
+	switch v[1] {
+	case coldIdxPtrValVersionV1:
+		if len(v) != coldIdxPtrLiveValLenV1 {
+			return ColdPointerMeta{}, fmt.Errorf("%w: pointer meta v1 value length %d", ErrColdIndexCorrupt, len(v))
+		}
+	case coldIdxPtrValVersion:
+		if len(v) != coldIdxPtrLiveValLen {
+			return ColdPointerMeta{}, fmt.Errorf("%w: pointer meta v2 value length %d", ErrColdIndexCorrupt, len(v))
+		}
+		shallowTombSafeLSN = binary.LittleEndian.Uint64(v[74:82])
+	default:
 		return ColdPointerMeta{}, fmt.Errorf("%w: unsupported pointer meta value version %d", ErrColdIndexCorrupt, v[1])
 	}
 	flags := v[0]
@@ -110,20 +187,21 @@ func decodeColdIdxPtrVal(ptrHash coldqueue.PointerHash, spillEpoch uint64, v []b
 		return ColdPointerMeta{}, fmt.Errorf("%w: invalid cold storage tier %d", ErrColdIndexCorrupt, tier)
 	}
 	return ColdPointerMeta{
-		PointerHash:       ptrHash,
-		ColdCount:         int64(binary.LittleEndian.Uint64(v[2:10])),
-		ColdWheelCount:    int64(binary.LittleEndian.Uint64(v[10:18])),
-		ColdFloorMS:       int64(binary.LittleEndian.Uint64(v[18:26])),
-		ColdTailMaxAtMS:   int64(binary.LittleEndian.Uint64(v[26:34])),
-		ColdWheelMinAtMS:  int64(binary.LittleEndian.Uint64(v[34:42])),
-		Parked:            (flags & coldIdxPtrFlagParked) != 0,
-		WakeAtMS:          int64(binary.LittleEndian.Uint64(v[42:50])),
-		LastUnparkedAtMS:  int64(binary.LittleEndian.Uint64(v[50:58])),
-		Sequential:        (flags & coldIdxPtrFlagSequential) != 0,
-		StorageTier:       tier,
-		ShallowFIFOBytes:  int64(binary.LittleEndian.Uint64(v[58:66])),
-		NormPoppedMaxAtMS: int64(binary.LittleEndian.Uint64(v[66:74])),
-		SpillEpoch:        spillEpoch,
+		PointerHash:        ptrHash,
+		ColdCount:          int64(binary.LittleEndian.Uint64(v[2:10])),
+		ColdWheelCount:     int64(binary.LittleEndian.Uint64(v[10:18])),
+		ColdFloorMS:        int64(binary.LittleEndian.Uint64(v[18:26])),
+		ColdTailMaxAtMS:    int64(binary.LittleEndian.Uint64(v[26:34])),
+		ColdWheelMinAtMS:   int64(binary.LittleEndian.Uint64(v[34:42])),
+		Parked:             (flags & coldIdxPtrFlagParked) != 0,
+		WakeAtMS:           int64(binary.LittleEndian.Uint64(v[42:50])),
+		LastUnparkedAtMS:   int64(binary.LittleEndian.Uint64(v[50:58])),
+		Sequential:         (flags & coldIdxPtrFlagSequential) != 0,
+		StorageTier:        tier,
+		ShallowFIFOBytes:   int64(binary.LittleEndian.Uint64(v[58:66])),
+		NormPoppedMaxAtMS:  int64(binary.LittleEndian.Uint64(v[66:74])),
+		ShallowTombSafeLSN: shallowTombSafeLSN,
+		SpillEpoch:         spillEpoch,
 	}, nil
 }
 
@@ -373,15 +451,19 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 	defer b.Reset()
 
 	var (
-		itemKeyBuf  [coldIdxItemKeyLen]byte
-		groupKeyBuf [coldIdxGroupKeyLen]byte
-		groupValBuf [coldIdxGroupValLen]byte
-		hashKeyBuf  [coldIdxHashKeyLen]byte
-		hashValBuf  [coldIdxHashLiveValLen]byte
-		ptrKeyBuf   [coldIdxPtrKeyLen]byte
-		ptrValBuf   [coldIdxPtrLiveValLen]byte
-		queueKeyBuf [coldIdxQueueKeyLen]byte
-		queueDelBuf [coldIdxQueueDelValLen]byte
+		itemKeyBuf       [coldIdxItemKeyLen]byte
+		groupKeyBuf      [coldIdxGroupKeyLen]byte
+		groupValBuf      [coldIdxGroupValLen]byte
+		hashKeyBuf       [coldIdxHashKeyLen]byte
+		hashValBuf       [coldIdxHashLiveValLen]byte
+		ptrKeyBuf        [coldIdxPtrKeyLen]byte
+		ptrValBuf        [coldIdxPtrLiveValLen]byte
+		queueKeyBuf      [coldIdxQueueKeyLen]byte
+		queueDelBuf      [coldIdxQueueDelValLen]byte
+		readyPtrKeyBuf   [coldIdxReadyPtrKeyLen]byte
+		readyPtrValBuf   [coldIdxReadyPtrLiveValLen]byte
+		readyScopeKeyBuf [coldIdxReadyScopeKeyLen]byte
+		readyScopeValBuf [coldIdxReadyScopeLiveValLen]byte
 	)
 	itemValBuf := p.itemValBuf
 	queueLiveBuf := p.queueValBuf
@@ -483,6 +565,7 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 	}
 
 	touchedV2 := len(batch.PtrMetas) > 0 || len(batch.RetirePtrRefs) > 0 || len(batch.ShallowItems) > 0 || len(shallowMarkers) > 0
+	touchedV3 := len(batch.ReadyPtrs) > 0 || len(batch.RetireReadyPtrKeys) > 0 || len(batch.ReadyScopes) > 0 || len(batch.RetireReadyScopeKeys) > 0 || len(batch.PtrMetas) > 0
 
 	// 3. Live 'h' & 'p' records.
 	for i := range batch.PtrMetas {
@@ -588,12 +671,82 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 		}
 	}
 
+	// 7. Live 's' ready pointer records.
+	for i := range batch.ReadyPtrs {
+		rp := &batch.ReadyPtrs[i]
+		encodeColdIdxReadyPtrKey(&readyPtrKeyBuf, rp.ScopeL4, rp.MinAtMS, rp.PointerHash, spillEpoch)
+		if checkExistingSameEpoch {
+			if exists, isDel, _, gErr := p.inspectExistingFlag0Locked(readyPtrKeyBuf[:], false); gErr != nil {
+				return gErr
+			} else if exists && isDel {
+				return fmt.Errorf("statestore/queue: cannot overwrite ready pointer delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		sv := encodeColdIdxReadyPtrVal(&readyPtrValBuf, rp.ColdCount, false)
+		if err := b.Set(readyPtrKeyBuf[:], sv, nil); err != nil {
+			return err
+		}
+	}
+
+	// 8. Retire 's' ready pointer markers.
+	for i := range batch.RetireReadyPtrKeys {
+		rk := &batch.RetireReadyPtrKeys[i]
+		encodeColdIdxReadyPtrKey(&readyPtrKeyBuf, rk.ScopeL4, rk.MinAtMS, rk.PointerHash, spillEpoch)
+		if checkExistingSameEpoch {
+			if exists, isDel, _, gErr := p.inspectExistingFlag0Locked(readyPtrKeyBuf[:], false); gErr != nil {
+				return gErr
+			} else if exists && !isDel {
+				return fmt.Errorf("statestore/queue: cannot overwrite live ready pointer with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		sv := encodeColdIdxReadyPtrVal(&readyPtrValBuf, 0, true)
+		if err := b.Set(readyPtrKeyBuf[:], sv, nil); err != nil {
+			return err
+		}
+	}
+
+	// 9. Live 'r' ready scope records.
+	for i := range batch.ReadyScopes {
+		rs := &batch.ReadyScopes[i]
+		encodeColdIdxReadyScopeKey(&readyScopeKeyBuf, rs.MinAtMS, rs.Scope.L4, spillEpoch)
+		if checkExistingSameEpoch {
+			if exists, isDel, _, gErr := p.inspectExistingFlag0Locked(readyScopeKeyBuf[:], false); gErr != nil {
+				return gErr
+			} else if exists && isDel {
+				return fmt.Errorf("statestore/queue: cannot overwrite ready scope delete marker with live record at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		rv := encodeColdIdxReadyScopeVal(&readyScopeValBuf, rs.Scope, false)
+		if err := b.Set(readyScopeKeyBuf[:], rv, nil); err != nil {
+			return err
+		}
+	}
+
+	// 10. Retire 'r' ready scope markers.
+	for i := range batch.RetireReadyScopeKeys {
+		rk := &batch.RetireReadyScopeKeys[i]
+		encodeColdIdxReadyScopeKey(&readyScopeKeyBuf, rk.MinAtMS, rk.ScopeL4, spillEpoch)
+		if checkExistingSameEpoch {
+			if exists, isDel, _, gErr := p.inspectExistingFlag0Locked(readyScopeKeyBuf[:], false); gErr != nil {
+				return gErr
+			} else if exists && !isDel {
+				return fmt.Errorf("statestore/queue: cannot overwrite live ready scope with delete marker at epoch %d: %w", spillEpoch, ErrColdIndexInvalidArg)
+			}
+		}
+		rv := encodeColdIdxReadyScopeVal(&readyScopeValBuf, queue.ScopePath{}, true)
+		if err := b.Set(readyScopeKeyBuf[:], rv, nil); err != nil {
+			return err
+		}
+	}
+
 	newMax := p.maxWrittenEpoch
 	if spillEpoch > newMax {
 		newMax = spillEpoch
 	}
 	newFmtVer := p.formatVersion
-	if touchedV2 && newFmtVer < coldIdxFormatV2 {
+	if touchedV3 && newFmtVer < coldIdxFormatV3 {
+		newFmtVer = coldIdxFormatV3
+	} else if touchedV2 && newFmtVer < coldIdxFormatV2 {
 		newFmtVer = coldIdxFormatV2
 	}
 	if newMax != p.maxWrittenEpoch || newFmtVer != p.formatVersion {
@@ -1356,12 +1509,563 @@ func (p *PebbleColdIndex) ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidE
 	return out, nil
 }
 
+func resolvePebblePointerKeyWithIterBudgeted(
+	it *pebble.Iterator,
+	seekKey *[coldIdxHashKeyLen]byte,
+	ptrHash coldqueue.PointerHash,
+	maxValidEpoch uint64,
+	aborted []EpochRange,
+	consumePhysicalKey func() bool,
+) (ptr queue.PointerKey, found bool, hitBudget bool, err error) {
+	encodeColdIdxHashKey(seekKey, ptrHash, maxValidEpoch)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		if !consumePhysicalKey() {
+			return queue.PointerKey{}, false, true, nil
+		}
+		pk := it.Key()
+		if len(pk) != coldIdxHashKeyLen || pk[0] != coldIdxPrefixHash || !bytes.Equal(pk[1:17], ptrHash[:]) {
+			return queue.PointerKey{}, false, false, fmt.Errorf("%w: unexpected pointer hash key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		val, valErr := it.ValueAndErr()
+		if valErr != nil {
+			return queue.PointerKey{}, false, false, valErr
+		}
+		ptrKey, isDel, decErr := decodeColdIdxHashVal(val)
+		if decErr != nil {
+			return queue.PointerKey{}, false, false, decErr
+		}
+		if isDel {
+			return queue.PointerKey{}, false, false, nil
+		}
+		if err := it.Error(); err != nil {
+			return queue.PointerKey{}, false, false, err
+		}
+		return ptrKey, true, false, nil
+	}
+	if err := it.Error(); err != nil {
+		return queue.PointerKey{}, false, false, err
+	}
+	return queue.PointerKey{}, false, false, nil
+}
+
+// DeleteReadyKeys physically removes 's' and 'r' records with
+// spillEpoch <= maxEpoch without modifying MaxWrittenEpoch.
+func (p *PebbleColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtrKey, scopeKeys []ColdReadyScopeKey) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.db == nil {
+		return ErrColdIndexClosed
+	}
+	if maxEpoch == 0 || (len(ptrKeys) == 0 && len(scopeKeys) == 0) {
+		return nil
+	}
+
+	b := p.batch
+	b.Reset()
+	defer b.Reset()
+
+	if len(ptrKeys) > 0 {
+		it, err := p.db.NewIter(&coldIdxIterOptions)
+		if err != nil {
+			return err
+		}
+		var seekPtr [coldIdxReadyPtrKeyLen]byte
+		var iterErr error
+		for i := range ptrKeys {
+			k := &ptrKeys[i]
+			encodeColdIdxReadyPtrKey(&seekPtr, k.ScopeL4, k.MinAtMS, k.PointerHash, maxEpoch)
+			for ok := it.SeekPrefixGE(seekPtr[:]); ok; ok = it.Next() {
+				pk := it.Key()
+				if len(pk) != coldIdxReadyPtrKeyLen || pk[0] != coldIdxPrefixReadyPtr || !bytes.Equal(pk[1:17], k.ScopeL4[:]) {
+					iterErr = fmt.Errorf("%w: unexpected ready pointer key length %d", ErrColdIndexCorrupt, len(pk))
+					break
+				}
+				if !bytes.Equal(pk[17:41], seekPtr[17:41]) {
+					break
+				}
+				ep := ^binary.BigEndian.Uint64(pk[41:49])
+				if ep <= maxEpoch {
+					if err := b.Delete(pk, nil); err != nil {
+						iterErr = err
+						break
+					}
+				}
+			}
+			if iterErr == nil {
+				iterErr = it.Error()
+			}
+			if iterErr != nil {
+				break
+			}
+		}
+		closeErr := it.Close()
+		if iterErr != nil {
+			return iterErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+
+	if len(scopeKeys) > 0 {
+		// Ready-scope keys ('r') are unprefixed (Split returns len(key)), so
+		// use a bounded range iterator with SeekGE rather than SeekPrefixGE.
+		rIt, err := p.db.NewIter(&pebble.IterOptions{
+			LowerBound: []byte{coldIdxPrefixReadyScope},
+			UpperBound: []byte{coldIdxPrefixReadyScope + 1},
+		})
+		if err != nil {
+			return err
+		}
+		var seekScope [coldIdxReadyScopeKeyLen]byte
+		var iterErr error
+		for i := range scopeKeys {
+			k := &scopeKeys[i]
+			encodeColdIdxReadyScopeKey(&seekScope, k.MinAtMS, k.ScopeL4, maxEpoch)
+			for ok := rIt.SeekGE(seekScope[:]); ok; ok = rIt.Next() {
+				pk := rIt.Key()
+				if len(pk) != coldIdxReadyScopeKeyLen || pk[0] != coldIdxPrefixReadyScope {
+					iterErr = fmt.Errorf("%w: unexpected ready scope key length %d", ErrColdIndexCorrupt, len(pk))
+					break
+				}
+				if !bytes.Equal(pk[1:25], seekScope[1:25]) {
+					break
+				}
+				ep := ^binary.BigEndian.Uint64(pk[25:33])
+				if ep <= maxEpoch {
+					if err := b.Delete(pk, nil); err != nil {
+						iterErr = err
+						break
+					}
+				}
+			}
+			if iterErr == nil {
+				iterErr = rIt.Error()
+			}
+			if iterErr != nil {
+				break
+			}
+		}
+		closeErr := rIt.Close()
+		if iterErr != nil {
+			return iterErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+
+	if b.Empty() {
+		return nil
+	}
+	if err := p.db.Apply(b, pebble.NoSync); err != nil {
+		return err
+	}
+	p.writeSeq++
+	return nil
+}
+
+// ScanReadyPointersByScope returns live 's' entries for opts.ScopeL4 in
+// ascending (MinAtMS, PointerHash) order within one read view, bounded by
+// opts.Limit and opts.MaxPhysicalKeys.
+func (p *PebbleColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdReadyPtrListResult, error) {
+	if err := validateColdReadyPtrListOptions(&opts); err != nil {
+		return ColdReadyPtrListResult{}, err
+	}
+
+	db, err := p.enterReadIO()
+	if err != nil {
+		return ColdReadyPtrListResult{}, err
+	}
+	defer p.leaveReadIO()
+	if maxValidEpoch == 0 {
+		return ColdReadyPtrListResult{}, nil
+	}
+
+	it, err := db.NewIter(&coldIdxIterOptions)
+	if err != nil {
+		return ColdReadyPtrListResult{}, err
+	}
+	defer func() { _ = it.Close() }()
+
+	var seekKey []byte
+	if opts.HasCursor {
+		var buf [coldIdxReadyPtrKeyLen]byte
+		encodeColdIdxReadyPtrKey(&buf, opts.ScopeL4, opts.AfterMinAtMS, opts.AfterPointerHash, 0)
+		seekKey = buf[:]
+	} else {
+		var buf [coldIdxPrefixLen]byte
+		buf[0] = coldIdxPrefixReadyPtr
+		copy(buf[1:17], opts.ScopeL4[:])
+		seekKey = buf[:]
+	}
+
+	initCap := opts.Limit
+	if initCap > 64 {
+		initCap = 64
+	}
+	res := ColdReadyPtrListResult{
+		Entries: make([]ColdReadyPtrEntry, 0, initCap),
+	}
+	var (
+		curMinAtMS  int64
+		curPtrHash  coldqueue.PointerHash
+		hasCur      bool
+		resolvedCur bool
+	)
+
+	for ok := it.SeekPrefixGE(seekKey); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxReadyPtrKeyLen || pk[0] != coldIdxPrefixReadyPtr || !bytes.Equal(pk[1:17], opts.ScopeL4[:]) {
+			return ColdReadyPtrListResult{}, fmt.Errorf("%w: unexpected ready pointer key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		minAtMS := decodeOrderInt64(pk[17:25])
+		var ptrHash coldqueue.PointerHash
+		copy(ptrHash[:], pk[25:41])
+		if opts.HasCursor && compareReadyPtrSlot(minAtMS, ptrHash, opts.AfterMinAtMS, opts.AfterPointerHash) <= 0 {
+			continue
+		}
+		if res.PhysicalKeysExamined >= opts.MaxPhysicalKeys {
+			res.HitPhysicalBudget = true
+			res.HasMore = true
+			break
+		}
+		res.PhysicalKeysExamined++
+
+		if !hasCur || minAtMS != curMinAtMS || ptrHash != curPtrHash {
+			curMinAtMS = minAtMS
+			curPtrHash = ptrHash
+			hasCur = true
+			resolvedCur = false
+		}
+		if resolvedCur {
+			continue
+		}
+		ep := ^binary.BigEndian.Uint64(pk[41:49])
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		val, valErr := it.ValueAndErr()
+		if valErr != nil {
+			return ColdReadyPtrListResult{}, valErr
+		}
+		coldCount, isDel, decErr := decodeColdIdxReadyPtrVal(val)
+		if decErr != nil {
+			return ColdReadyPtrListResult{}, decErr
+		}
+		resolvedCur = true
+		if isDel {
+			continue
+		}
+		if len(res.Entries) == opts.Limit {
+			res.HasMore = true
+			break
+		}
+		res.Entries = append(res.Entries, ColdReadyPtrEntry{
+			ScopeL4:     opts.ScopeL4,
+			MinAtMS:     minAtMS,
+			PointerHash: ptrHash,
+			ColdCount:   coldCount,
+			SpillEpoch:  ep,
+		})
+	}
+	if err := it.Error(); err != nil {
+		return ColdReadyPtrListResult{}, err
+	}
+	if len(res.Entries) == 0 {
+		res.Entries = nil
+	}
+	return res, nil
+}
+
+// ScanReadyCandidates scans 'r', 's', and 'h' within a single Pebble Snapshot
+// outside p.mu (guarded by activeReadIO), applying optional SkipScope and
+// CutoffMS filters and enforcing both live and physical-key budgets.
+func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdReadyScanResult, error) {
+	if err := validateColdReadyScanOptions(&opts); err != nil {
+		return ColdReadyScanResult{}, err
+	}
+
+	db, err := p.enterReadIO()
+	if err != nil {
+		return ColdReadyScanResult{}, err
+	}
+	defer p.leaveReadIO()
+	if maxValidEpoch == 0 {
+		return ColdReadyScanResult{Exhausted: true}, nil
+	}
+
+	snap := db.NewSnapshot()
+	defer func() { _ = snap.Close() }()
+
+	rIt, err := snap.NewIter(&pebble.IterOptions{
+		LowerBound: []byte{coldIdxPrefixReadyScope},
+		UpperBound: []byte{coldIdxPrefixReadyScope + 1},
+	})
+	if err != nil {
+		return ColdReadyScanResult{}, err
+	}
+	defer func() { _ = rIt.Close() }()
+
+	var sIt *pebble.Iterator
+	var hIt *pebble.Iterator
+	defer func() {
+		if sIt != nil {
+			_ = sIt.Close()
+		}
+		if hIt != nil {
+			_ = hIt.Close()
+		}
+	}()
+	var hashSeek [coldIdxHashKeyLen]byte
+
+	var ok bool
+	if opts.HasCursor {
+		var seekBuf [coldIdxReadyScopeKeyLen]byte
+		encodeColdIdxReadyScopeKey(&seekBuf, opts.AfterMinAtMS, opts.AfterScopeL4, 0)
+		ok = rIt.SeekGE(seekBuf[:])
+	} else {
+		ok = rIt.First()
+	}
+
+	initCap := opts.MaxTotalPointers
+	if initCap > 64 {
+		initCap = 64
+	}
+	res := ColdReadyScanResult{
+		Candidates: make([]ColdReadyCandidate, 0, initCap),
+	}
+	consumePhysicalKey := func() bool {
+		if res.PhysicalKeysExamined >= opts.MaxPhysicalKeys {
+			res.HitPhysicalBudget = true
+			return false
+		}
+		res.PhysicalKeysExamined++
+		return true
+	}
+
+	var (
+		curMinAtMS       int64
+		curScopeL4       [16]byte
+		hasCur           bool
+		resolvedCur      bool
+		hasLastCompleted bool
+		lastCompMinAtMS  int64
+		lastCompScopeL4  [16]byte
+		scopesAccepted   int
+		stoppedEarly     bool
+	)
+	setCursorFromLastCompleted := func() {
+		if hasLastCompleted {
+			res.HasNextCursor = true
+			res.NextAfterMinAtMS = lastCompMinAtMS
+			res.NextAfterScopeL4 = lastCompScopeL4
+		} else if opts.HasCursor {
+			res.HasNextCursor = true
+			res.NextAfterMinAtMS = opts.AfterMinAtMS
+			res.NextAfterScopeL4 = opts.AfterScopeL4
+		}
+	}
+
+	for ; ok; ok = rIt.Next() {
+		pk := rIt.Key()
+		if len(pk) != coldIdxReadyScopeKeyLen || pk[0] != coldIdxPrefixReadyScope {
+			return ColdReadyScanResult{}, fmt.Errorf("%w: unexpected ready scope key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		rMinAtMS := decodeOrderInt64(pk[1:9])
+		var scopeL4 [16]byte
+		copy(scopeL4[:], pk[9:25])
+		if opts.HasCursor && compareReadyScopeSlot(rMinAtMS, scopeL4, opts.AfterMinAtMS, opts.AfterScopeL4) <= 0 {
+			continue
+		}
+		if hasCur && (rMinAtMS != curMinAtMS || scopeL4 != curScopeL4) {
+			hasLastCompleted = true
+			lastCompMinAtMS = curMinAtMS
+			lastCompScopeL4 = curScopeL4
+		}
+		if !consumePhysicalKey() {
+			setCursorFromLastCompleted()
+			stoppedEarly = true
+			break
+		}
+		if !hasCur || rMinAtMS != curMinAtMS || scopeL4 != curScopeL4 {
+			curMinAtMS = rMinAtMS
+			curScopeL4 = scopeL4
+			hasCur = true
+			resolvedCur = false
+		}
+		if resolvedCur {
+			continue
+		}
+		ep := ^binary.BigEndian.Uint64(pk[25:33])
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		val, valErr := rIt.ValueAndErr()
+		if valErr != nil {
+			return ColdReadyScanResult{}, valErr
+		}
+		scope, isDel, decErr := decodeColdIdxReadyScopeVal(scopeL4, val)
+		if decErr != nil {
+			return ColdReadyScanResult{}, decErr
+		}
+		resolvedCur = true
+		if isDel {
+			hasLastCompleted = true
+			lastCompMinAtMS = rMinAtMS
+			lastCompScopeL4 = scopeL4
+			continue
+		}
+		if opts.SkipScope != nil && opts.SkipScope(scope) {
+			hasLastCompleted = true
+			lastCompMinAtMS = rMinAtMS
+			lastCompScopeL4 = scopeL4
+			continue
+		}
+		if opts.HasCutoffMS && rMinAtMS > opts.CutoffMS {
+			res.NextWakeAtMS = rMinAtMS
+			res.Exhausted = true
+			res.HasNextCursor = false
+			stoppedEarly = true
+			break
+		}
+		if scopesAccepted >= opts.MaxScopes || len(res.Candidates) >= opts.MaxTotalPointers {
+			setCursorFromLastCompleted()
+			stoppedEarly = true
+			break
+		}
+
+		if sIt == nil {
+			sIt, err = snap.NewIter(&coldIdxIterOptions)
+			if err != nil {
+				return ColdReadyScanResult{}, err
+			}
+		}
+		var sPrefix [coldIdxPrefixLen]byte
+		sPrefix[0] = coldIdxPrefixReadyPtr
+		copy(sPrefix[1:17], scopeL4[:])
+
+		var (
+			curSMinAtMS  int64
+			curSPtrHash  coldqueue.PointerHash
+			hasSCur      bool
+			resolvedSCur bool
+			scopePtrs    int
+			sHitBudget   bool
+		)
+		for sOK := sIt.SeekPrefixGE(sPrefix[:]); sOK; sOK = sIt.Next() {
+			spk := sIt.Key()
+			if len(spk) != coldIdxReadyPtrKeyLen || spk[0] != coldIdxPrefixReadyPtr || !bytes.Equal(spk[1:17], scopeL4[:]) {
+				return ColdReadyScanResult{}, fmt.Errorf("%w: unexpected ready pointer key length %d", ErrColdIndexCorrupt, len(spk))
+			}
+			sMinAtMS := decodeOrderInt64(spk[17:25])
+			if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS {
+				break
+			}
+			if !consumePhysicalKey() {
+				sHitBudget = true
+				break
+			}
+			var ptrHash coldqueue.PointerHash
+			copy(ptrHash[:], spk[25:41])
+			if !hasSCur || sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash {
+				curSMinAtMS = sMinAtMS
+				curSPtrHash = ptrHash
+				hasSCur = true
+				resolvedSCur = false
+			}
+			if resolvedSCur {
+				continue
+			}
+			sEp := ^binary.BigEndian.Uint64(spk[41:49])
+			if !IsValidColdIdxEpoch(sEp, maxValidEpoch, aborted) {
+				continue
+			}
+			sVal, sValErr := sIt.ValueAndErr()
+			if sValErr != nil {
+				return ColdReadyScanResult{}, sValErr
+			}
+			coldCount, sDel, sDecErr := decodeColdIdxReadyPtrVal(sVal)
+			if sDecErr != nil {
+				return ColdReadyScanResult{}, sDecErr
+			}
+			resolvedSCur = true
+			if sDel {
+				continue
+			}
+			if hIt == nil {
+				hIt, err = snap.NewIter(&coldIdxIterOptions)
+				if err != nil {
+					return ColdReadyScanResult{}, err
+				}
+			}
+			ptrKey, hasHash, hHitBudget, hErr := resolvePebblePointerKeyWithIterBudgeted(hIt, &hashSeek, ptrHash, maxValidEpoch, aborted, consumePhysicalKey)
+			if hErr != nil {
+				return ColdReadyScanResult{}, hErr
+			}
+			if hHitBudget {
+				sHitBudget = true
+				break
+			}
+			if !hasHash {
+				return ColdReadyScanResult{}, fmt.Errorf("%w: live ready pointer %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
+			}
+			if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != ptrHash {
+				return ColdReadyScanResult{}, fmt.Errorf("%w: ready pointer %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
+			}
+			res.Candidates = append(res.Candidates, ColdReadyCandidate{
+				Pointer:     ptrKey,
+				PointerHash: ptrHash,
+				MinAtMS:     sMinAtMS,
+				ColdCount:   coldCount,
+				SpillEpoch:  sEp,
+			})
+			scopePtrs++
+			if scopePtrs >= opts.MaxPointersPerScope || len(res.Candidates) >= opts.MaxTotalPointers {
+				break
+			}
+		}
+		if err := sIt.Error(); err != nil {
+			return ColdReadyScanResult{}, err
+		}
+		if sHitBudget {
+			if scopePtrs > 0 {
+				hasLastCompleted = true
+				lastCompMinAtMS = rMinAtMS
+				lastCompScopeL4 = scopeL4
+			}
+			setCursorFromLastCompleted()
+			stoppedEarly = true
+			break
+		}
+		scopesAccepted++
+		hasLastCompleted = true
+		lastCompMinAtMS = rMinAtMS
+		lastCompScopeL4 = scopeL4
+	}
+	if err := rIt.Error(); err != nil {
+		return ColdReadyScanResult{}, err
+	}
+	if !stoppedEarly {
+		res.Exhausted = true
+	}
+	if len(res.Candidates) == 0 {
+		res.Candidates = nil
+	}
+	return res, nil
+}
+
 const (
 	coldIdxPrefixCutBinding   byte = 'b'
 	coldIdxCutBindingKeyLen        = 1 + 8 // 'b'(1) + ^CutEpoch(8, BE)
 	coldIdxCutBindingValLenV1      = 32    // CheckpointLSN(8) + EvictedPtrs(8) + EvictedItems(8) + EvictedWheel(8)
 	coldIdxCutBindingValLenV2      = 48    // + ShallowFIFOPtrs(8) + ShallowFIFOItems(8)
-	coldIdxCutBindingValLen        = 64    // + CutID(16)
+	coldIdxCutBindingValLenV3      = 64    // + CutID(16)
+	coldIdxCutBindingValLen        = 88    // + EvictedReadyPtrs(8) + EvictedShallowPtrs(8) + EvictedShallowItems(8)
 )
 
 func encodeColdIdxCutBindingKey(dst *[coldIdxCutBindingKeyLen]byte, cutEpoch uint64) {
@@ -1377,10 +2081,16 @@ func encodeColdIdxCutBindingVal(dst *[coldIdxCutBindingValLen]byte, b ColdCheckp
 	binary.LittleEndian.PutUint64(dst[32:40], uint64(b.ShallowFIFOPtrCount))
 	binary.LittleEndian.PutUint64(dst[40:48], uint64(b.ShallowFIFOItemCount))
 	copy(dst[48:64], b.CutID[:])
+	binary.LittleEndian.PutUint64(dst[64:72], uint64(b.EvictedReadyPtrCount))
+	binary.LittleEndian.PutUint64(dst[72:80], uint64(b.EvictedShallowPtrCount))
+	binary.LittleEndian.PutUint64(dst[80:88], uint64(b.EvictedShallowItemCount))
 }
 
 func decodeColdIdxCutBindingVal(cutEpoch uint64, val []byte) (ColdCheckpointCutBinding, error) {
-	if len(val) != coldIdxCutBindingValLen && len(val) != coldIdxCutBindingValLenV2 && len(val) != coldIdxCutBindingValLenV1 {
+	if len(val) != coldIdxCutBindingValLen &&
+		len(val) != coldIdxCutBindingValLenV3 &&
+		len(val) != coldIdxCutBindingValLenV2 &&
+		len(val) != coldIdxCutBindingValLenV1 {
 		return ColdCheckpointCutBinding{}, fmt.Errorf("%w: checkpoint cut binding length %d", ErrColdIndexCorrupt, len(val))
 	}
 	b := ColdCheckpointCutBinding{
@@ -1394,11 +2104,15 @@ func decodeColdIdxCutBindingVal(cutEpoch uint64, val []byte) (ColdCheckpointCutB
 		b.ShallowFIFOPtrCount = int64(binary.LittleEndian.Uint64(val[32:40]))
 		b.ShallowFIFOItemCount = int64(binary.LittleEndian.Uint64(val[40:48]))
 	}
-	if len(val) == coldIdxCutBindingValLen {
+	if len(val) >= coldIdxCutBindingValLenV3 {
 		copy(b.CutID[:], val[48:64])
 	}
-	if b.EvictedPtrCount < 0 || b.EvictedItemCount < 0 || b.EvictedWheelCount < 0 || b.EvictedWheelCount > b.EvictedItemCount ||
-		b.ShallowFIFOPtrCount < 0 || b.ShallowFIFOItemCount < 0 {
+	if len(val) == coldIdxCutBindingValLen {
+		b.EvictedReadyPtrCount = int64(binary.LittleEndian.Uint64(val[64:72]))
+		b.EvictedShallowPtrCount = int64(binary.LittleEndian.Uint64(val[72:80]))
+		b.EvictedShallowItemCount = int64(binary.LittleEndian.Uint64(val[80:88]))
+	}
+	if !validateColdCheckpointCutBindingCounts(&b) {
 		return ColdCheckpointCutBinding{}, fmt.Errorf("%w: invalid checkpoint cut binding counts", ErrColdIndexCorrupt)
 	}
 	return b, nil
@@ -1408,9 +2122,7 @@ func decodeColdIdxCutBindingVal(cutEpoch uint64, val []byte) (ColdCheckpointCutB
 // committedEpoch to at least binding.CutEpoch in one atomic batch (made durable
 // by the subsequent Flush).
 func (p *PebbleColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) error {
-	if binding.CutEpoch == 0 || binding.EvictedPtrCount < 0 || binding.EvictedItemCount < 0 || binding.EvictedWheelCount < 0 ||
-		binding.EvictedWheelCount > binding.EvictedItemCount ||
-		binding.ShallowFIFOPtrCount < 0 || binding.ShallowFIFOItemCount < 0 {
+	if binding.CutEpoch == 0 || !validateColdCheckpointCutBindingCounts(&binding) {
 		return fmt.Errorf("statestore/queue: invalid cold index checkpoint cut binding: %w", ErrColdIndexInvalidArg)
 	}
 	p.mu.Lock()

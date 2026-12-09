@@ -86,7 +86,7 @@ type ColdIndexSnapshotFile struct {
 }
 
 // ColdIndexScrubCursor tracks resumable scan progress across bounded ScrubStep
-// calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q', 'b').
+// calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q', 's', 'r', 'b').
 type ColdIndexScrubCursor struct {
 	Phase   uint8  // coldIdxScrubPhaseItem..coldIdxScrubPhaseDone
 	NextKey []byte // inclusive seek key for next logical key group
@@ -98,8 +98,10 @@ const (
 	coldIdxScrubPhaseHash       uint8 = 2
 	coldIdxScrubPhasePtr        uint8 = 3
 	coldIdxScrubPhaseQueue      uint8 = 4
-	coldIdxScrubPhaseCutBinding uint8 = 5
-	coldIdxScrubPhaseDone       uint8 = 6
+	coldIdxScrubPhaseReadyPtr   uint8 = 5
+	coldIdxScrubPhaseReadyScope uint8 = 6
+	coldIdxScrubPhaseCutBinding uint8 = 7
+	coldIdxScrubPhaseDone       uint8 = 8
 )
 
 // ColdStorageTier identifies where a cold pointer's FIFO backlog resides.
@@ -142,11 +144,100 @@ type ColdPointerMeta struct {
 	WakeAtMS          int64
 	LastUnparkedAtMS  int64
 	Sequential        bool
-	StorageTier       ColdStorageTier
-	ShallowFIFOBytes  int64 // logically live item bytes stored in 'q'
-	NormPoppedMaxAtMS int64
-	SpillEpoch        uint64
-	deleted           bool
+	StorageTier        ColdStorageTier
+	ShallowFIFOBytes   int64 // logically live item bytes stored in 'q'
+	NormPoppedMaxAtMS  int64
+	ShallowTombSafeLSN uint64
+	SpillEpoch         uint64
+	deleted            bool
+}
+
+// ColdReadyPtrKey identifies one MVCC per-scope ready pointer slot ('s').
+type ColdReadyPtrKey struct {
+	ScopeL4     [16]byte
+	MinAtMS     int64
+	PointerHash coldqueue.PointerHash
+}
+
+// ColdReadyPtrEntry stores one live per-scope ready pointer record ('s').
+type ColdReadyPtrEntry struct {
+	ScopeL4     [16]byte
+	MinAtMS     int64
+	PointerHash coldqueue.PointerHash
+	ColdCount   int64
+	SpillEpoch  uint64
+}
+
+// ColdReadyScopeKey identifies one MVCC per-L4 ready scope head slot ('r').
+type ColdReadyScopeKey struct {
+	MinAtMS int64
+	ScopeL4 [16]byte
+}
+
+// ColdReadyScopeEntry stores one live per-L4 earliest-due ready scope record ('r').
+type ColdReadyScopeEntry struct {
+	Scope      queue.ScopePath
+	MinAtMS    int64
+	SpillEpoch uint64
+}
+
+// ColdReadyPtrListOptions configures paginated ScanReadyPointersByScope scans
+// over 's' in ascending (MinAtMS, PointerHash) order for one ScopeL4.
+type ColdReadyPtrListOptions struct {
+	ScopeL4          [16]byte
+	HasCursor        bool
+	AfterMinAtMS     int64
+	AfterPointerHash coldqueue.PointerHash
+	Limit            int
+	MaxPhysicalKeys  int
+}
+
+// ColdReadyPtrListResult holds the output and budget state of one
+// ScanReadyPointersByScope call.
+type ColdReadyPtrListResult struct {
+	Entries              []ColdReadyPtrEntry
+	HasMore              bool
+	HitPhysicalBudget    bool
+	PhysicalKeysExamined int
+}
+
+// ColdReadyScanOptions configures a single-view ready candidate scan across
+// 'r' (per-L4 earliest due), 's' (per-scope ready pointers), and 'h'
+// (pointer hash -> PointerKey).
+type ColdReadyScanOptions struct {
+	HasCutoffMS         bool
+	CutoffMS            int64
+	HasCursor           bool
+	AfterMinAtMS        int64
+	AfterScopeL4        [16]byte
+	MaxScopes           int
+	MaxPointersPerScope int
+	MaxTotalPointers    int
+	MaxPhysicalKeys     int
+	SkipScope           func(scope queue.ScopePath) bool
+}
+
+// ColdReadyCandidate describes one live ready cold pointer returned by
+// ScanReadyCandidates.
+type ColdReadyCandidate struct {
+	Pointer     queue.PointerKey
+	PointerHash coldqueue.PointerHash
+	MinAtMS     int64
+	ColdCount   int64
+	SpillEpoch  uint64
+}
+
+// ColdReadyScanResult holds the output, cursor, wake hint, and budget state of
+// one ScanReadyCandidates call.
+type ColdReadyScanResult struct {
+	Candidates           []ColdReadyCandidate
+	HasNextCursor        bool
+	NextAfterMinAtMS     int64
+	NextAfterScopeL4     [16]byte
+	Exhausted            bool
+	HitPhysicalBudget    bool
+	PhysicalKeysExamined int
+	NextWakeAtMS         int64
 }
 
 // ShallowFIFOKey identifies one MVCC shallow cold FIFO slot ('q').
@@ -217,16 +308,21 @@ type ShallowFIFOScanOptions struct {
 }
 
 // ColdSpillBatch groups live writes and retirement markers across all ColdIndex
-// key families ('i', 'g', 'h', 'p', 'q') so spills, evictions, and shallow-FIFO
-// moves commit in a single atomic batch at spillEpoch.
+// key families ('i', 'g', 'h', 'p', 'q', 's', 'r') so spills, evictions,
+// ready-head updates, and shallow-FIFO moves commit in a single atomic batch at
+// spillEpoch.
 type ColdSpillBatch struct {
-	Items             []ColdIndexEntry
-	PtrMetas          []ColdPointerMeta
-	ShallowItems      []ShallowFIFOItem
-	RetireItemKeys    []ColdIndexDeleteKey
-	RetirePtrRefs     []ColdPointerKeyRef
-	RetirePtrHash     bool // when true, RetirePtrRefs also writes 'h' delete markers
-	RetireShallowKeys []ShallowFIFOKey
+	Items                []ColdIndexEntry
+	PtrMetas             []ColdPointerMeta
+	ShallowItems         []ShallowFIFOItem
+	ReadyPtrs            []ColdReadyPtrEntry
+	ReadyScopes          []ColdReadyScopeEntry
+	RetireItemKeys       []ColdIndexDeleteKey
+	RetirePtrRefs        []ColdPointerKeyRef
+	RetirePtrHash        bool // when true, RetirePtrRefs also writes 'h' delete markers
+	RetireShallowKeys    []ShallowFIFOKey
+	RetireReadyPtrKeys   []ColdReadyPtrKey
+	RetireReadyScopeKeys []ColdReadyScopeKey
 }
 
 // ColdIndexScrubStats reports work performed by one bounded ScrubStep call.
@@ -240,14 +336,17 @@ type ColdIndexScrubStats struct {
 // ColdIndex state flushed for that cut so slim/shallow restores verify Aux
 // compatibility beyond an epoch high-water mark.
 type ColdCheckpointCutBinding struct {
-	CutEpoch             uint64
-	CheckpointLSN        uint64
-	EvictedPtrCount      int64
-	EvictedItemCount     int64
-	EvictedWheelCount    int64
-	ShallowFIFOPtrCount  int64
-	ShallowFIFOItemCount int64
-	CutID                [16]byte
+	CutEpoch                uint64
+	CheckpointLSN           uint64
+	EvictedPtrCount         int64
+	EvictedItemCount        int64
+	EvictedWheelCount       int64
+	ShallowFIFOPtrCount     int64
+	ShallowFIFOItemCount    int64
+	CutID                   [16]byte
+	EvictedReadyPtrCount    int64
+	EvictedShallowPtrCount  int64
+	EvictedShallowItemCount int64
 }
 
 // ColdIndex is a durable secondary index for cold-spilled queue items, keyed
@@ -396,10 +495,24 @@ type ColdIndex interface {
 	// opts.Limit <= 0 returns ErrColdIndexInvalidArg.
 	ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ShallowFIFOItem, error)
 
+	// DeleteReadyKeys physically removes 's' and 'r' records with
+	// spillEpoch <= maxEpoch without modifying MaxWrittenEpoch.
+	DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtrKey, scopeKeys []ColdReadyScopeKey) error
+
+	// ScanReadyPointersByScope returns live 's' entries for opts.ScopeL4 in
+	// ascending (MinAtMS, PointerHash) order within one read view, bounded by
+	// both opts.Limit and opts.MaxPhysicalKeys.
+	ScanReadyPointersByScope(opts ColdReadyPtrListOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdReadyPtrListResult, error)
+
+	// ScanReadyCandidates scans 'r' -> 's' -> 'h' within one consistent read
+	// view under (maxValidEpoch, aborted), filtering optional SkipScope and
+	// CutoffMS and enforcing live and physical-key budgets.
+	ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEpoch uint64, aborted []EpochRange) (ColdReadyScanResult, error)
+
 	// WriteSpillBatch atomically applies mixed live writes and retirement
-	// markers across 'i', 'g', 'h', 'p', and 'q' at spillEpoch. Validates every
-	// entry and checks intra-batch and same-epoch collisions before mutating
-	// any key family or MaxWrittenEpoch.
+	// markers across 'i', 'g', 'h', 'p', 'q', 's', and 'r' at spillEpoch.
+	// Validates every entry and checks intra-batch and same-epoch collisions
+	// before mutating any key family or MaxWrittenEpoch.
 	WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) error
 
 	// PinSnapshotWithHandle flushes and pins an immutable point-in-time snapshot
@@ -666,6 +779,92 @@ func validateShallowFIFOScanOptions(opts *ShallowFIFOScanOptions) error {
 	return nil
 }
 
+func validateColdReadyPtrEntry(e *ColdReadyPtrEntry) error {
+	if e.ColdCount <= 0 {
+		return fmt.Errorf("statestore/queue: ready pointer ColdCount %d must be > 0: %w", e.ColdCount, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdReadyPtrListOptions(opts *ColdReadyPtrListOptions) error {
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ScanReadyPointersByScope limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	if opts.MaxPhysicalKeys <= 0 {
+		return fmt.Errorf("statestore/queue: ScanReadyPointersByScope MaxPhysicalKeys %d must be > 0: %w", opts.MaxPhysicalKeys, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdReadyScanOptions(opts *ColdReadyScanOptions) error {
+	if opts.MaxScopes <= 0 {
+		return fmt.Errorf("statestore/queue: ScanReadyCandidates MaxScopes %d must be > 0: %w", opts.MaxScopes, ErrColdIndexInvalidArg)
+	}
+	if opts.MaxPointersPerScope <= 0 {
+		return fmt.Errorf("statestore/queue: ScanReadyCandidates MaxPointersPerScope %d must be > 0: %w", opts.MaxPointersPerScope, ErrColdIndexInvalidArg)
+	}
+	if opts.MaxTotalPointers <= 0 {
+		return fmt.Errorf("statestore/queue: ScanReadyCandidates MaxTotalPointers %d must be > 0: %w", opts.MaxTotalPointers, ErrColdIndexInvalidArg)
+	}
+	if opts.MaxPhysicalKeys <= 0 {
+		return fmt.Errorf("statestore/queue: ScanReadyCandidates MaxPhysicalKeys %d must be > 0: %w", opts.MaxPhysicalKeys, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdCheckpointCutBindingCounts(b *ColdCheckpointCutBinding) bool {
+	if b.EvictedPtrCount < 0 || b.EvictedItemCount < 0 || b.EvictedWheelCount < 0 ||
+		b.EvictedWheelCount > b.EvictedItemCount ||
+		b.ShallowFIFOPtrCount < 0 || b.ShallowFIFOItemCount < 0 ||
+		b.EvictedReadyPtrCount < 0 || b.EvictedShallowPtrCount < 0 || b.EvictedShallowItemCount < 0 {
+		return false
+	}
+	if b.EvictedReadyPtrCount > b.EvictedPtrCount ||
+		b.EvictedShallowPtrCount > b.EvictedPtrCount ||
+		b.EvictedShallowItemCount > b.EvictedItemCount {
+		return false
+	}
+	if b.EvictedShallowPtrCount == 0 && b.EvictedShallowItemCount > 0 {
+		return false
+	}
+	return true
+}
+
+func readyPtrKeyOfEntry(e *ColdReadyPtrEntry) ColdReadyPtrKey {
+	return ColdReadyPtrKey{
+		ScopeL4:     e.ScopeL4,
+		MinAtMS:     e.MinAtMS,
+		PointerHash: e.PointerHash,
+	}
+}
+
+func readyScopeKeyOfEntry(e *ColdReadyScopeEntry) ColdReadyScopeKey {
+	return ColdReadyScopeKey{
+		MinAtMS: e.MinAtMS,
+		ScopeL4: e.Scope.L4,
+	}
+}
+
+func compareReadyPtrSlot(aMinAtMS int64, aHash coldqueue.PointerHash, bMinAtMS int64, bHash coldqueue.PointerHash) int {
+	if aMinAtMS < bMinAtMS {
+		return -1
+	}
+	if aMinAtMS > bMinAtMS {
+		return 1
+	}
+	return aHash.Compare(bHash)
+}
+
+func compareReadyScopeSlot(aMinAtMS int64, aL4 [16]byte, bMinAtMS int64, bL4 [16]byte) int {
+	if aMinAtMS < bMinAtMS {
+		return -1
+	}
+	if aMinAtMS > bMinAtMS {
+		return 1
+	}
+	return bytes.Compare(aL4[:], bL4[:])
+}
+
 func mergeShallowDeleteKeysForMark(keys []ShallowFIFOKey) ([]ShallowFIFOKey, error) {
 	if len(keys) == 0 {
 		return nil, nil
@@ -793,6 +992,47 @@ func validateColdSpillBatch(batch *ColdSpillBatch) (
 			return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch shallow FIFO live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
 		}
 	}
+
+	hasRetireReadyPtrs := len(batch.RetireReadyPtrKeys) > 0
+	var liveReadyPtrs map[ColdReadyPtrKey]struct{}
+	if hasRetireReadyPtrs && len(batch.ReadyPtrs) > 0 {
+		liveReadyPtrs = make(map[ColdReadyPtrKey]struct{}, len(batch.ReadyPtrs))
+	}
+	for i := range batch.ReadyPtrs {
+		if err := validateColdReadyPtrEntry(&batch.ReadyPtrs[i]); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if liveReadyPtrs != nil {
+			liveReadyPtrs[readyPtrKeyOfEntry(&batch.ReadyPtrs[i])] = struct{}{}
+		}
+	}
+	for i := range batch.RetireReadyPtrKeys {
+		if _, dup := liveReadyPtrs[batch.RetireReadyPtrKeys[i]]; dup {
+			return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch ready pointer live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
+		}
+	}
+
+	hasRetireReadyScopes := len(batch.RetireReadyScopeKeys) > 0
+	var liveReadyScopes map[ColdReadyScopeKey]queue.ScopePath
+	if len(batch.ReadyScopes) > 1 || (hasRetireReadyScopes && len(batch.ReadyScopes) > 0) {
+		liveReadyScopes = make(map[ColdReadyScopeKey]queue.ScopePath, len(batch.ReadyScopes))
+	}
+	for i := range batch.ReadyScopes {
+		rs := &batch.ReadyScopes[i]
+		rk := readyScopeKeyOfEntry(rs)
+		if liveReadyScopes != nil {
+			if prev, dup := liveReadyScopes[rk]; dup && prev != rs.Scope {
+				return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch duplicate ready scope with conflicting parents: %w", ErrColdIndexInvalidArg)
+			}
+			liveReadyScopes[rk] = rs.Scope
+		}
+	}
+	for i := range batch.RetireReadyScopeKeys {
+		if _, dup := liveReadyScopes[batch.RetireReadyScopeKeys[i]]; dup {
+			return nil, nil, nil, nil, fmt.Errorf("statestore/queue: ColdSpillBatch ready scope live/retire collision at same epoch: %w", ErrColdIndexInvalidArg)
+		}
+	}
+
 	return derivedPtrHashes, itemMarkers, groupMarkers, shallowMarkers, nil
 }
 
@@ -800,7 +1040,11 @@ func (b *ColdSpillBatch) isEmpty() bool {
 	return len(b.Items) == 0 &&
 		len(b.PtrMetas) == 0 &&
 		len(b.ShallowItems) == 0 &&
+		len(b.ReadyPtrs) == 0 &&
+		len(b.ReadyScopes) == 0 &&
 		len(b.RetireItemKeys) == 0 &&
 		len(b.RetirePtrRefs) == 0 &&
-		len(b.RetireShallowKeys) == 0
+		len(b.RetireShallowKeys) == 0 &&
+		len(b.RetireReadyPtrKeys) == 0 &&
+		len(b.RetireReadyScopeKeys) == 0
 }
