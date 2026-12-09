@@ -26,7 +26,7 @@ import (
 func TestSavePauseWithPastDeadline(t *testing.T) {
 	_, rc := initRedis(t)
 	t.Cleanup(rc.Close)
-	store := NewPauseStore(NewUnshardedClient(rc, StateDefaultKey, QueueDefaultKey, WithPauseEventBodyExpiry()))
+	store := NewPauseStore(NewPauseClient(rc, StateDefaultKey, WithPauseEventBodyExpiry()))
 	ctx := t.Context()
 	event := "test/expired"
 	p := state.Pause{
@@ -51,11 +51,11 @@ func TestPauseEventBodyExpiry(t *testing.T) {
 			rc, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r.Addr()}, DisableCache: true})
 			require.NoError(t, err)
 			t.Cleanup(rc.Close)
-			opts := []UnshardedClientOpt{WithWorkspaceScopedPauseKeys()}
+			opts := []PauseClientOpt{WithWorkspaceScopedPauseKeys()}
 			if enabled {
 				opts = append(opts, WithPauseEventBodyExpiry())
 			}
-			store := NewPauseStore(NewUnshardedClient(rc, "estate", "queue", opts...))
+			store := NewPauseStore(NewPauseClient(rc, "estate", opts...))
 			ctx := t.Context()
 			ws, event := uuid.New(), "test/expiry"
 			first := state.Pause{
@@ -334,7 +334,7 @@ func TestStateHarness(t *testing.T) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	sm, err := New(
 		context.Background(),
@@ -445,7 +445,7 @@ func TestLoadStackStepInputsStepsWithIDs(t *testing.T) {
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
 
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	sm, err := New(
 		ctx,
@@ -591,7 +591,7 @@ func TestPauseCreatedAt(t *testing.T) {
 	defer rc.Close()
 
 	unshardedClient := NewUnshardedClient(rc, StateDefaultKey, QueueDefaultKey)
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	ctx := context.Background()
 
@@ -637,7 +637,7 @@ func TestPausesByEventSinceWithCreatedAt(t *testing.T) {
 	defer rc.Close()
 
 	unshardedClient := NewUnshardedClient(rc, StateDefaultKey, QueueDefaultKey)
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	ctx := context.Background()
 	workspaceID := uuid.New()
@@ -727,7 +727,7 @@ func TestDeletePause(t *testing.T) {
 	defer rc.Close()
 
 	unshardedClient := NewUnshardedClient(rc, StateDefaultKey, QueueDefaultKey)
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	workspaceID := uuid.New()
 	eventName := "test.event"
@@ -772,7 +772,7 @@ func TestDeletePauseWithBlockIndex(t *testing.T) {
 	defer rc.Close()
 
 	unshardedClient := NewUnshardedClient(rc, StateDefaultKey, QueueDefaultKey)
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	workspaceID := uuid.New()
 	eventName := "test.event"
@@ -848,7 +848,7 @@ func TestDeleteCleansUpAllKeys(t *testing.T) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	sm, err := New(ctx, WithShardedClient(shardedClient), WithPauseDeleter(pauseStore))
 	require.NoError(t, err)
@@ -931,7 +931,7 @@ func TestDeleteCleansUpAllKeysWithPauseManager(t *testing.T) {
 	})
 
 	// Create pause store for deleting pauses
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	sm, err := New(ctx, WithShardedClient(shardedClient), WithPauseDeleter(pauseStore))
 	require.NoError(t, err)
@@ -1018,7 +1018,7 @@ func TestDeleteStoresRunIDInIdempotencyTombstone(t *testing.T) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	sm, err := New(ctx, WithShardedClient(shardedClient), WithPauseDeleter(pauseStore))
 	require.NoError(t, err)
@@ -1071,7 +1071,7 @@ func BenchmarkNew(b *testing.B) {
 		QueueDefaultKey:        QueueDefaultKey,
 		FnRunIsSharded:         AlwaysShardOnRun,
 	})
-	pauseStore := NewPauseStore(unshardedClient)
+	pauseStore := NewPauseStore(unshardedClient.Pauses())
 
 	sm, err := New(
 		context.Background(),

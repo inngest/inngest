@@ -58,7 +58,7 @@ func TestCheckpointAsyncSteps_UsageAgainstRedisState(t *testing.T) {
 	mgr, err := redis_state.New(
 		ctx,
 		redis_state.WithShardedClient(shardedClient),
-		redis_state.WithPauseDeleter(redis_state.NewPauseStore(unshardedClient)),
+		redis_state.WithPauseDeleter(redis_state.NewPauseStore(unshardedClient.Pauses())),
 	)
 	r.NoError(err)
 	runService := redis_state.MustRunServiceV2(mgr)
