@@ -105,7 +105,7 @@ function SyncMethods({
             aria-label="Syncing method"
           >
             <TabCards.Button
-              className="w-36"
+              className="shrink-0 whitespace-nowrap px-3"
               value="manual"
               onClick={() => setChoice('manual')}
             >
@@ -114,18 +114,27 @@ function SyncMethods({
               </div>
             </TabCards.Button>
             {showCompute && (
-              <TabCards.Button className="w-36" value="compute">
-                <div className="flex items-center gap-1.5 whitespace-nowrap">
+              <TabCards.Button
+                className="shrink-0 whitespace-nowrap px-3"
+                value="compute"
+              >
+                <div className="flex items-center gap-1.5">
                   <RiBox3Line className="h-4 w-4 shrink-0" /> Inngest Compute
                 </div>
               </TabCards.Button>
             )}
-            <TabCards.Button className="w-36" value="vercel">
+            <TabCards.Button
+              className="shrink-0 whitespace-nowrap px-3"
+              value="vercel"
+            >
               <div className="flex items-center gap-1.5">
                 <IconVercel className="h-4 w-4" /> Sync with Vercel
               </div>
             </TabCards.Button>
-            <TabCards.Button className="w-36" value="curl">
+            <TabCards.Button
+              className="shrink-0 whitespace-nowrap px-3"
+              value="curl"
+            >
               <div className="flex items-center gap-1.5">
                 <RiCodeLine className="h-5 w-5" /> Curl command
               </div>
