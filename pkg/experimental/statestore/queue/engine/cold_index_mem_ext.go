@@ -923,9 +923,37 @@ func (m *MemColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions, ma
 		return compareReadyPtrSlot(keys[i].MinAtMS, keys[i].PointerHash, keys[j].MinAtMS, keys[j].PointerHash) < 0
 	})
 
-	var res ColdReadyPtrListResult
+	var (
+		res              ColdReadyPtrListResult
+		curMinAtMS       int64
+		curPtrHash       coldqueue.PointerHash
+		hasCur           bool
+		hasLastCompleted bool
+		lastCompMinAtMS  int64
+		lastCompPtrHash  coldqueue.PointerHash
+	)
+	setNextCursor := func() {
+		if hasLastCompleted {
+			res.HasNextCursor = true
+			res.NextAfterMinAtMS = lastCompMinAtMS
+			res.NextAfterPointerHash = lastCompPtrHash
+		} else if opts.HasCursor {
+			res.HasNextCursor = true
+			res.NextAfterMinAtMS = opts.AfterMinAtMS
+			res.NextAfterPointerHash = opts.AfterPointerHash
+		}
+	}
+
 	for _, k := range keys {
 		byEp := byKey[k]
+		if len(byEp) == 0 {
+			continue
+		}
+		if hasCur && (k.MinAtMS != curMinAtMS || k.PointerHash != curPtrHash) {
+			hasLastCompleted = true
+			lastCompMinAtMS = curMinAtMS
+			lastCompPtrHash = curPtrHash
+		}
 		epochs := make([]uint64, 0, len(byEp))
 		for ep := range byEp {
 			epochs = append(epochs, ep)
@@ -937,9 +965,15 @@ func (m *MemColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions, ma
 			if res.PhysicalKeysExamined >= opts.MaxPhysicalKeys {
 				res.HitPhysicalBudget = true
 				res.HasMore = true
+				setNextCursor()
 				return res, nil
 			}
 			res.PhysicalKeysExamined++
+			if !hasCur || k.MinAtMS != curMinAtMS || k.PointerHash != curPtrHash {
+				curMinAtMS = k.MinAtMS
+				curPtrHash = k.PointerHash
+				hasCur = true
+			}
 			if resolvedCur {
 				continue
 			}
@@ -949,10 +983,14 @@ func (m *MemColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions, ma
 			ent := byEp[ep]
 			resolvedCur = true
 			if ent.deleted {
+				hasLastCompleted = true
+				lastCompMinAtMS = k.MinAtMS
+				lastCompPtrHash = k.PointerHash
 				continue
 			}
 			if len(res.Entries) == opts.Limit {
 				res.HasMore = true
+				setNextCursor()
 				return res, nil
 			}
 			res.Entries = append(res.Entries, ColdReadyPtrEntry{
@@ -962,6 +1000,9 @@ func (m *MemColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions, ma
 				ColdCount:   ent.coldCount,
 				SpillEpoch:  ep,
 			})
+			hasLastCompleted = true
+			lastCompMinAtMS = k.MinAtMS
+			lastCompPtrHash = k.PointerHash
 		}
 	}
 	return res, nil
@@ -975,8 +1016,15 @@ func (m *MemColdIndex) buildReadyScanSnapshotLocked(opts *ColdReadyScanOptions) 
 
 	rKeys := make([]ColdReadyScopeKey, 0, len(m.readyScopes))
 	for rk := range m.readyScopes {
-		if opts.HasCursor && compareReadyScopeSlot(rk.MinAtMS, rk.ScopeL4, opts.AfterMinAtMS, opts.AfterScopeL4) <= 0 {
-			continue
+		if opts.HasCursor {
+			cmp := compareReadyScopeSlot(rk.MinAtMS, rk.ScopeL4, opts.AfterMinAtMS, opts.AfterScopeL4)
+			if opts.HasPtrCursor {
+				if cmp < 0 {
+					continue
+				}
+			} else if cmp <= 0 {
+				continue
+			}
 		}
 		rKeys = append(rKeys, rk)
 	}
@@ -1100,14 +1148,23 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 			res.HasNextCursor = true
 			res.NextAfterMinAtMS = lastCompMinAtMS
 			res.NextAfterScopeL4 = lastCompScopeL4
+			res.HasNextPtrCursor = false
+			res.NextAfterPtrMinAtMS = 0
+			res.NextAfterPointerHash = coldqueue.PointerHash{}
 		} else if opts.HasCursor {
 			res.HasNextCursor = true
 			res.NextAfterMinAtMS = opts.AfterMinAtMS
 			res.NextAfterScopeL4 = opts.AfterScopeL4
+			res.HasNextPtrCursor = opts.HasPtrCursor
+			res.NextAfterPtrMinAtMS = opts.AfterPtrMinAtMS
+			res.NextAfterPointerHash = opts.AfterPointerHash
 		}
 	}
 
 	for _, rSlot := range snap.rSlots {
+		if len(rSlot.versions) == 0 {
+			continue
+		}
 		rMinAtMS := rSlot.key.MinAtMS
 		scopeL4 := rSlot.key.ScopeL4
 		if hasCur && (rMinAtMS != curMinAtMS || scopeL4 != curScopeL4) {
@@ -1147,8 +1204,10 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 			}
 			if opts.HasCutoffMS && rMinAtMS > opts.CutoffMS {
 				res.NextWakeAtMS = rMinAtMS
+				res.HasNextWakeAtMS = true
 				res.Exhausted = true
 				res.HasNextCursor = false
+				res.HasNextPtrCursor = false
 				stoppedEarly = true
 				break
 			}
@@ -1158,16 +1217,40 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 				break
 			}
 
+			resumingMidScope := opts.HasCursor && opts.HasPtrCursor && rMinAtMS == opts.AfterMinAtMS && scopeL4 == opts.AfterScopeL4
 			var (
-				scopePtrs  int
-				sHitBudget bool
+				curSMinAtMS       int64
+				curSPtrHash       coldqueue.PointerHash
+				hasSCur           bool
+				hasLastSCompleted bool
+				lastSCompMinAtMS  int64
+				lastSCompPtrHash  coldqueue.PointerHash
+				scopePtrs         int
+				sHitBudget        bool
+				stoppedMidScope   bool
 			)
 			for _, sSlot := range snap.sByScope[scopeL4] {
+				if len(sSlot.versions) == 0 {
+					continue
+				}
 				sMinAtMS := sSlot.key.MinAtMS
+				ptrHash := sSlot.key.PointerHash
+				if resumingMidScope {
+					if compareReadyPtrSlot(sMinAtMS, ptrHash, opts.AfterPtrMinAtMS, opts.AfterPointerHash) <= 0 {
+						continue
+					}
+				} else if sMinAtMS < rMinAtMS {
+					// Match Pebble SeekPrefixGE(..., rMinAtMS): pre-scrub retired 's' tombstones < rMinAtMS are bypassed without consuming budget.
+					continue
+				}
 				if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS {
 					break
 				}
-				ptrHash := sSlot.key.PointerHash
+				if hasSCur && (sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash) {
+					hasLastSCompleted = true
+					lastSCompMinAtMS = curSMinAtMS
+					lastSCompPtrHash = curSPtrHash
+				}
 				resolvedSCur := false
 				stopS := false
 				for _, sv := range sSlot.versions {
@@ -1175,6 +1258,11 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 						sHitBudget = true
 						stopS = true
 						break
+					}
+					if !hasSCur || sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash {
+						curSMinAtMS = sMinAtMS
+						curSPtrHash = ptrHash
+						hasSCur = true
 					}
 					if resolvedSCur {
 						continue
@@ -1184,6 +1272,9 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 					}
 					resolvedSCur = true
 					if sv.ent.deleted {
+						hasLastSCompleted = true
+						lastSCompMinAtMS = sMinAtMS
+						lastSCompPtrHash = ptrHash
 						continue
 					}
 					ptrKey, hasHash, hHitBudget := resolveHashBudgeted(ptrHash)
@@ -1206,7 +1297,23 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 						SpillEpoch:  sv.epoch,
 					})
 					scopePtrs++
-					if scopePtrs >= opts.MaxPointersPerScope || len(res.Candidates) >= opts.MaxTotalPointers {
+					hasLastSCompleted = true
+					lastSCompMinAtMS = sMinAtMS
+					lastSCompPtrHash = ptrHash
+					if len(res.Candidates) >= opts.MaxTotalPointers {
+						if scopePtrs < opts.MaxPointersPerScope {
+							res.HasNextCursor = true
+							res.NextAfterMinAtMS = rMinAtMS
+							res.NextAfterScopeL4 = scopeL4
+							res.HasNextPtrCursor = true
+							res.NextAfterPtrMinAtMS = sMinAtMS
+							res.NextAfterPointerHash = ptrHash
+							stoppedMidScope = true
+						}
+						stopS = true
+						break
+					}
+					if scopePtrs >= opts.MaxPointersPerScope {
 						stopS = true
 						break
 					}
@@ -1215,13 +1322,21 @@ func (m *MemColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValidEp
 					break
 				}
 			}
+			if stoppedMidScope {
+				stoppedEarly = true
+				break
+			}
 			if sHitBudget {
-				if scopePtrs > 0 {
-					hasLastCompleted = true
-					lastCompMinAtMS = rMinAtMS
-					lastCompScopeL4 = scopeL4
+				if hasLastSCompleted {
+					res.HasNextCursor = true
+					res.NextAfterMinAtMS = rMinAtMS
+					res.NextAfterScopeL4 = scopeL4
+					res.HasNextPtrCursor = true
+					res.NextAfterPtrMinAtMS = lastSCompMinAtMS
+					res.NextAfterPointerHash = lastSCompPtrHash
+				} else {
+					setCursorFromLastCompleted()
 				}
-				setCursorFromLastCompleted()
 				stoppedEarly = true
 				break
 			}

@@ -197,6 +197,9 @@ type ColdReadyPtrListOptions struct {
 type ColdReadyPtrListResult struct {
 	Entries              []ColdReadyPtrEntry
 	HasMore              bool
+	HasNextCursor        bool
+	NextAfterMinAtMS     int64
+	NextAfterPointerHash coldqueue.PointerHash
 	HitPhysicalBudget    bool
 	PhysicalKeysExamined int
 }
@@ -210,6 +213,9 @@ type ColdReadyScanOptions struct {
 	HasCursor           bool
 	AfterMinAtMS        int64
 	AfterScopeL4        [16]byte
+	HasPtrCursor        bool
+	AfterPtrMinAtMS     int64
+	AfterPointerHash    coldqueue.PointerHash
 	MaxScopes           int
 	MaxPointersPerScope int
 	MaxTotalPointers    int
@@ -234,9 +240,13 @@ type ColdReadyScanResult struct {
 	HasNextCursor        bool
 	NextAfterMinAtMS     int64
 	NextAfterScopeL4     [16]byte
+	HasNextPtrCursor     bool
+	NextAfterPtrMinAtMS  int64
+	NextAfterPointerHash coldqueue.PointerHash
 	Exhausted            bool
 	HitPhysicalBudget    bool
 	PhysicalKeysExamined int
+	HasNextWakeAtMS      bool
 	NextWakeAtMS         int64
 }
 
@@ -797,6 +807,9 @@ func validateColdReadyPtrListOptions(opts *ColdReadyPtrListOptions) error {
 }
 
 func validateColdReadyScanOptions(opts *ColdReadyScanOptions) error {
+	if opts.HasPtrCursor && !opts.HasCursor {
+		return fmt.Errorf("statestore/queue: ScanReadyCandidates HasPtrCursor requires HasCursor: %w", ErrColdIndexInvalidArg)
+	}
 	if opts.MaxScopes <= 0 {
 		return fmt.Errorf("statestore/queue: ScanReadyCandidates MaxScopes %d must be > 0: %w", opts.MaxScopes, ErrColdIndexInvalidArg)
 	}
@@ -821,7 +834,7 @@ func validateColdCheckpointCutBindingCounts(b *ColdCheckpointCutBinding) bool {
 	}
 	if b.EvictedReadyPtrCount > b.EvictedPtrCount ||
 		b.EvictedShallowPtrCount > b.EvictedPtrCount ||
-		b.EvictedShallowItemCount > b.EvictedItemCount {
+		b.EvictedShallowItemCount > b.EvictedItemCount-b.EvictedWheelCount {
 		return false
 	}
 	if b.EvictedShallowPtrCount == 0 && b.EvictedShallowItemCount > 0 {

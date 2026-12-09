@@ -75,11 +75,12 @@ const (
 	coldIdxFlagDeleted      uint8 = 1 << 2
 	coldIdxFlagIsShallow    uint8 = 1 << 3
 
-	coldIdxPtrFlagParked     uint8 = 1 << 0
-	coldIdxPtrFlagSequential uint8 = 1 << 1
-	coldIdxPtrFlagDeleted    uint8 = coldIdxFlagDeleted
-	coldIdxPtrFlagTierShift        = 3
-	coldIdxPtrFlagTierMask   uint8 = 0x3 << coldIdxPtrFlagTierShift
+	coldIdxPtrFlagParked      uint8 = 1 << 0
+	coldIdxPtrFlagSequential  uint8 = 1 << 1
+	coldIdxPtrFlagDeleted     uint8 = coldIdxFlagDeleted
+	coldIdxPtrFlagTierShift         = 3
+	coldIdxPtrFlagTierMask    uint8 = 0x3 << coldIdxPtrFlagTierShift
+	coldIdxPtrLiveFlagsMask   uint8 = coldIdxPtrFlagParked | coldIdxPtrFlagSequential | coldIdxPtrFlagTierMask
 )
 
 func isColdIdxPrefixedKeyV2(prefix byte) bool {
@@ -566,6 +567,11 @@ func (p *PebbleColdIndex) migrateToV3(srcCmp *pebble.Comparer, newOpts func(cmp 
 	if err := p.fs.Rename(migDir, p.opts.Dir); err != nil {
 		_ = p.fs.Rename(bakDir, p.opts.Dir)
 		_ = p.fs.RemoveAll(migDir)
+		return err
+	}
+	// Persist the directory swap before removing bakDir so a crash cannot lose
+	// both the backup and the newly renamed directory entry.
+	if err := syncColdIdxVFSDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	_ = p.fs.RemoveAll(bakDir)
