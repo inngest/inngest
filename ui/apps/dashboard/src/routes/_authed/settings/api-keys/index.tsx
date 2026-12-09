@@ -10,7 +10,7 @@ import {
 } from '@inngest/components/Tooltip';
 import { useOrganization } from '@clerk/tanstack-react-start';
 import { RiAddLine } from '@remixicon/react';
-import { createFileRoute } from '@tanstack/react-router';
+import { createFileRoute, getRouteApi } from '@tanstack/react-router';
 
 import LoadingIcon from '@/components/Icons/LoadingIcon';
 import {
@@ -21,7 +21,7 @@ import { CreateAPIKeyModal } from '@/components/APIKeys/CreateAPIKeyModal';
 import { DeleteAPIKeyModal } from '@/components/APIKeys/DeleteAPIKeyModal';
 import { RenameAPIKeyModal } from '@/components/APIKeys/RenameAPIKeyModal';
 import { useAPIKeys } from '@/components/APIKeys/useAPIKeys';
-
+import { canManageAPIKeys } from '@/components/APIKeys/permissions';
 import { RestrictedAPIKeys } from '@/components/APIKeys/RestrictedAPIKeys';
 
 export const Route = createFileRoute('/_authed/settings/api-keys/')({
@@ -29,20 +29,26 @@ export const Route = createFileRoute('/_authed/settings/api-keys/')({
 });
 
 const ADMIN_TOOLTIP = 'Only organization admins can manage API keys.';
+const authedRoute = getRouteApi('/_authed');
 
 function APIKeysPage() {
   const can = usePermissions();
   if (!can('api_keys:read:list'))
-    return <p>Your role doesn't allow access to API keys.</p>;
+    return <p>Your role does not allow access to API keys.</p>;
   return <Keys />;
 }
 
 function Keys() {
   const res = useAPIKeys();
-  const { organization } = useOrganization();
+  const { profile } = authedRoute.useLoaderData();
+  const { organization, membership, isLoaded: orgLoaded } = useOrganization();
   const can = usePermissions();
-  const canManage = can('api_keys:write:manage');
+  const legacy = canManageAPIKeys({
+    marketplace: profile.marketplace,
+    organizationRole: membership?.role,
+  });
 
+  const canManage = can('api_keys:write:manage', legacy);
   const [createOpen, setCreateOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<APIKeyRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<APIKeyRow | null>(null);
@@ -50,7 +56,7 @@ function Keys() {
   if (res.error) {
     throw res.error;
   }
-  if (res.isLoading && !res.data) {
+  if ((res.isLoading && !res.data) || (!canManage && !orgLoaded)) {
     return (
       <div className="flex h-full w-full items-center justify-center">
         <LoadingIcon />
@@ -79,7 +85,7 @@ function Keys() {
 
   return (
     <div className="mx-auto flex w-full max-w-[900px] flex-col gap-12 px-4 py-12">
-      {can('api_credentials:write:manage') ? (
+      {can('api_credentials:write:manage', legacy) ? (
         <RestrictedAPIKeys key={organization?.id ?? 'marketplace'} />
       ) : (
         <div className="flex flex-col gap-4">

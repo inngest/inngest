@@ -1,5 +1,6 @@
 import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
+import { useOrganization } from '@clerk/tanstack-react-start';
 import { Button } from '@inngest/components/Button';
 import { useRouter } from '@tanstack/react-router';
 import { toast } from 'sonner';
@@ -34,8 +35,10 @@ export default function UpgradeButton({
   label?: string;
 }) {
   const router = useRouter();
+  const { isLoaded: orgLoaded, membership } = useOrganization();
   const can = usePermissions();
-  const canChangePlan = can('billing:write:manage');
+  const canChangePlan =
+    orgLoaded && can('billing:write:manage', membership?.role === 'org:admin');
   const [checkoutData, setCheckoutData] = useState<{
     action: 'upgrade' | 'downgrade' | 'cancel';
     items: CheckoutItem[];

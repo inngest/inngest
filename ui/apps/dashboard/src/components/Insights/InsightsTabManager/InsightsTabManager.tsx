@@ -529,9 +529,10 @@ function InsightsTabManagerInternal({
     [activeHelper],
   );
 
-  const isHelperPanelOpen = activeHelper !== null;
-
-  const canPrompt = usePermissions()('insights:read:prompt');
+  const can = usePermissions();
+  const canPrompt = can('insights:read:prompt');
+  const visibleHelper =
+    !canPrompt && activeHelper === INSIGHTS_AI ? null : activeHelper;
   const helperItems = useMemo<HelperItem[]>(() => {
     const items: HelperItem[] = [];
 
@@ -566,10 +567,9 @@ function InsightsTabManagerInternal({
     tabs,
     activeTabId,
     actions,
-    activeHelper:
-      !canPrompt && activeHelper === INSIGHTS_AI ? null : activeHelper,
+    activeHelper: visibleHelper,
     setActiveHelper,
-    isHelperPanelOpen,
+    isHelperPanelOpen: visibleHelper !== null,
     getAgentThreadIdForTab,
     helperItems,
     historyWindow,

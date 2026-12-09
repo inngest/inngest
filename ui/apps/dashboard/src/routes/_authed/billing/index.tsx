@@ -4,6 +4,7 @@ import { Button } from '@inngest/components/Button';
 import { Card } from '@inngest/components/Card/Card';
 import { formatDayString } from '@inngest/components/utils/date';
 import { createFileRoute } from '@tanstack/react-router';
+import { useOrganization } from '@clerk/tanstack-react-start';
 
 import EntitlementListItem from '@/components/Billing/Addons/EntitlementListItem';
 import BillingInformation from '@/components/Billing/BillingDetails/BillingInformation';
@@ -169,8 +170,10 @@ function BillingComponent() {
     await getEntitlementUsage();
     await getBillingDetails();
   };
+  const { isLoaded: orgLoaded, membership } = useOrganization();
   const can = usePermissions();
-  const canManageBilling = can('billing:write:manage');
+  const canManageBilling =
+    orgLoaded && can('billing:write:manage', membership?.role === 'org:admin');
 
   const nextInvoiceDate = currentSubscription?.nextInvoiceDate
     ? formatDayString(new Date(currentSubscription.nextInvoiceDate))

@@ -1,3 +1,4 @@
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { toast } from 'sonner';
 import { useEffect, useMemo, useRef } from 'react';
 import { authExchange } from '@urql/exchange-auth';
@@ -50,6 +51,7 @@ export default function URQLProviderWrapper({
 export function URQLProvider({ children }: { children: React.ReactNode }) {
   const { getToken, signOut } = useAuth();
   const navigate = useNavigate();
+  const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac-ui');
 
   const client = useMemo(() => {
     return createClient({
@@ -71,12 +73,13 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
         mapExchange({
           onError(error) {
             if (
-              error.response?.status === 403 ||
-              error.graphQLErrors.some(
-                (e) =>
-                  e.message === 'forbidden' ||
-                  e.extensions.code === 'FORBIDDEN',
-              )
+              showPermissionErrors &&
+              (error.response?.status === 403 ||
+                error.graphQLErrors.some(
+                  (e) =>
+                    e.message === 'forbidden' ||
+                    e.extensions.code === 'FORBIDDEN',
+                ))
             ) {
               toast.error("Your role doesn't allow this action.", {
                 id: 'permission-denied',
@@ -121,7 +124,7 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
         fetchExchange,
       ],
     });
-  }, [getToken, navigate, signOut]);
+  }, [getToken, navigate, signOut, showPermissionErrors]);
 
   return <Provider value={client}>{children}</Provider>;
 }

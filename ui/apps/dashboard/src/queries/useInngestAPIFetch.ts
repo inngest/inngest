@@ -1,3 +1,4 @@
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { toast } from 'sonner';
 import { useMemo } from 'react';
 import { useAuth } from '@clerk/tanstack-react-start';
@@ -14,6 +15,7 @@ export type InngestAPIFetch = (
 export function createInngestAPIFetch(
   getToken: GetSessionToken,
   environmentSlug?: string,
+  showPermissionErrors = false,
 ): InngestAPIFetch {
   return async (pathname, init = {}) => {
     const request = async (skipTokenCache = false) => {
@@ -39,7 +41,7 @@ export function createInngestAPIFetch(
 
     const first = await request();
     const response = first.status === 401 ? await request(true) : first;
-    if (response.status === 403) {
+    if (showPermissionErrors && response.status === 403) {
       toast.error("Your role doesn't allow this action.", {
         id: 'permission-denied',
       });
@@ -50,9 +52,11 @@ export function createInngestAPIFetch(
 
 export function useInngestAPIFetch(environmentSlug?: string): InngestAPIFetch {
   const { getToken } = useAuth();
+  const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac-ui');
 
   return useMemo(
-    () => createInngestAPIFetch(getToken, environmentSlug),
-    [environmentSlug, getToken],
+    () =>
+      createInngestAPIFetch(getToken, environmentSlug, showPermissionErrors),
+    [environmentSlug, getToken, showPermissionErrors],
   );
 }

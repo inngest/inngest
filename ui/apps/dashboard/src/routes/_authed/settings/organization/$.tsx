@@ -1,6 +1,9 @@
 import { usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState, type FormEvent } from 'react';
-import { OrganizationProfile } from '@clerk/tanstack-react-start';
+import {
+  OrganizationProfile,
+  useOrganization,
+} from '@clerk/tanstack-react-start';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
@@ -65,8 +68,12 @@ function SecurityEmailSettings() {
   const [{ fetching: isSaving }, updateSecurityEmail] = useMutation(
     UpdateSecurityEmailDocument,
   );
+  const { isLoaded: orgLoaded, membership } = useOrganization();
   const can = usePermissions();
-  const canEdit = can('accounts:write:update');
+  const canEdit = can(
+    'accounts:write:update',
+    orgLoaded && membership?.role === 'org:admin',
+  );
   const currentSecurityEmail = data?.account.securityEmail ?? '';
   const [securityEmail, setSecurityEmail] = useState(currentSecurityEmail);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -123,7 +130,7 @@ function SecurityEmailSettings() {
                 onChange={(event) => setSecurityEmail(event.target.value)}
                 readOnly={!canEdit || fetching || isSaving}
               />
-              {!canEdit && (
+              {!canEdit && orgLoaded && (
                 <p className="text-subtle text-sm">
                   Only organization admins can update the security email.
                 </p>

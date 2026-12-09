@@ -1,5 +1,6 @@
 import { usePermissions } from '@/queries/usePermissions';
 import { useCallback, useMemo, useState } from 'react';
+import { useOrganization } from '@clerk/tanstack-react-start';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -324,8 +325,10 @@ function InfraPlanDropdown({
   selectedPlan: InfraPlan;
 }) {
   const router = useRouter();
+  const { isLoaded: orgLoaded, membership } = useOrganization();
   const can = usePermissions();
-  const canChangePlan = can('billing:write:manage');
+  const canChangePlan =
+    orgLoaded && can('billing:write:manage', membership?.role === 'org:admin');
   const [open, setOpen] = useState(false);
   const [checkoutData, setCheckoutData] = useState<{
     followUpAddonUpdate: InfraPlanAddonUpdate | null;
