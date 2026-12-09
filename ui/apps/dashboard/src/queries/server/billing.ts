@@ -9,6 +9,7 @@ import {
   type GetBillingDetailsQuery,
   type GetCurrentPlanQuery,
   type GetPlansQuery,
+  type GetUpcomingInvoiceQuery,
 } from '@/gql/graphql';
 import graphqlAPI from '@/queries/graphqlAPI';
 import { createServerFn } from '@tanstack/react-start';
@@ -446,6 +447,41 @@ export const billingModel = createServerFn({
     billingModelDocument,
   );
   return res.account.plan?.billingModel ?? BillingModel.Allowance;
+});
+
+const upcomingInvoiceDocument = graphql(`
+  query GetUpcomingInvoice {
+    account {
+      upcomingInvoice {
+        chargeAt
+        taxCents
+        balanceAppliedCents
+        amountDueCents
+        credits {
+          kind
+          amountCents
+        }
+        lines {
+          kind
+          name
+          quantity
+          unitAmountDecimal
+          amountCents
+        }
+      }
+    }
+  }
+`);
+
+// upcomingInvoice is Stripe's preview of the next subscription invoice, or
+// null for accounts without a Stripe subscription.
+export const upcomingInvoice = createServerFn({
+  method: 'GET',
+}).handler(async () => {
+  const res = await graphqlAPI.request<GetUpcomingInvoiceQuery>(
+    upcomingInvoiceDocument,
+  );
+  return res.account.upcomingInvoice ?? null;
 });
 
 export const billingDetailsDocument = graphql(`
