@@ -87,12 +87,6 @@ function SyncMethods({
           >
             Learn more about syncs
           </Link>
-          {showCompute && (
-            <span className="mt-2 block">
-              When you deploy to Inngest Compute, your app syncs automatically
-              and appears on the Apps page.
-            </span>
-          )}
         </p>
 
         <h4 className="mb-4 text-sm font-medium">Choose syncing method:</h4>
