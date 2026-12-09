@@ -1360,7 +1360,8 @@ const (
 	coldIdxPrefixCutBinding   byte = 'b'
 	coldIdxCutBindingKeyLen        = 1 + 8 // 'b'(1) + ^CutEpoch(8, BE)
 	coldIdxCutBindingValLenV1      = 32    // CheckpointLSN(8) + EvictedPtrs(8) + EvictedItems(8) + EvictedWheel(8)
-	coldIdxCutBindingValLen        = 48    // + ShallowFIFOPtrs(8) + ShallowFIFOItems(8)
+	coldIdxCutBindingValLenV2      = 48    // + ShallowFIFOPtrs(8) + ShallowFIFOItems(8)
+	coldIdxCutBindingValLen        = 64    // + CutID(16)
 )
 
 func encodeColdIdxCutBindingKey(dst *[coldIdxCutBindingKeyLen]byte, cutEpoch uint64) {
@@ -1375,10 +1376,11 @@ func encodeColdIdxCutBindingVal(dst *[coldIdxCutBindingValLen]byte, b ColdCheckp
 	binary.LittleEndian.PutUint64(dst[24:32], uint64(b.EvictedWheelCount))
 	binary.LittleEndian.PutUint64(dst[32:40], uint64(b.ShallowFIFOPtrCount))
 	binary.LittleEndian.PutUint64(dst[40:48], uint64(b.ShallowFIFOItemCount))
+	copy(dst[48:64], b.CutID[:])
 }
 
 func decodeColdIdxCutBindingVal(cutEpoch uint64, val []byte) (ColdCheckpointCutBinding, error) {
-	if len(val) != coldIdxCutBindingValLen && len(val) != coldIdxCutBindingValLenV1 {
+	if len(val) != coldIdxCutBindingValLen && len(val) != coldIdxCutBindingValLenV2 && len(val) != coldIdxCutBindingValLenV1 {
 		return ColdCheckpointCutBinding{}, fmt.Errorf("%w: checkpoint cut binding length %d", ErrColdIndexCorrupt, len(val))
 	}
 	b := ColdCheckpointCutBinding{
@@ -1388,9 +1390,12 @@ func decodeColdIdxCutBindingVal(cutEpoch uint64, val []byte) (ColdCheckpointCutB
 		EvictedItemCount:  int64(binary.LittleEndian.Uint64(val[16:24])),
 		EvictedWheelCount: int64(binary.LittleEndian.Uint64(val[24:32])),
 	}
-	if len(val) == coldIdxCutBindingValLen {
+	if len(val) >= coldIdxCutBindingValLenV2 {
 		b.ShallowFIFOPtrCount = int64(binary.LittleEndian.Uint64(val[32:40]))
 		b.ShallowFIFOItemCount = int64(binary.LittleEndian.Uint64(val[40:48]))
+	}
+	if len(val) == coldIdxCutBindingValLen {
+		copy(b.CutID[:], val[48:64])
 	}
 	if b.EvictedPtrCount < 0 || b.EvictedItemCount < 0 || b.EvictedWheelCount < 0 || b.EvictedWheelCount > b.EvictedItemCount ||
 		b.ShallowFIFOPtrCount < 0 || b.ShallowFIFOItemCount < 0 {

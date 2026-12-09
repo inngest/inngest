@@ -1002,7 +1002,7 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 	return nextPhase, nextKey, nil
 }
 
-func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte) []byte {
+func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte, snapVer uint8) []byte {
 	buf = binary.LittleEndian.AppendUint64(buf, m.scrubSealedEpoch)
 
 	// 1. 'h' records
@@ -1131,6 +1131,9 @@ func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte) []byte {
 		for _, ep := range epochs {
 			buf = binary.LittleEndian.AppendUint64(buf, ep)
 			encodeColdIdxCutBindingVal(&bVal, m.cutBindings[ep])
+			if snapVer >= memColdIndexSnapVersionV3 {
+				buf = binary.LittleEndian.AppendUint32(buf, uint32(len(bVal)))
+			}
 			buf = append(buf, bVal[:]...)
 		}
 	}
@@ -1140,6 +1143,7 @@ func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte) []byte {
 func decodeMemSnapshotV2Sections(
 	payload []byte,
 	off int,
+	ver uint8,
 	ptrKeys map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry,
 	ptrMetas map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta,
 	shallow map[shallowSlotKey]map[uint64]memShallowEntry,
@@ -1281,18 +1285,47 @@ func decodeMemSnapshotV2Sections(
 		}
 		bCount := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
-		for range bCount {
-			if len(payload)-off < 8+coldIdxCutBindingValLen {
+		if ver >= memColdIndexSnapVersionV3 {
+			for range bCount {
+				if len(payload)-off < 8+4 {
+					return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding record header", ErrColdIndexCorrupt)
+				}
+				ep := binary.LittleEndian.Uint64(payload[off : off+8])
+				off += 8
+				vLenU := binary.LittleEndian.Uint32(payload[off : off+4])
+				off += 4
+				if uint64(vLenU) > uint64(len(payload)-off) {
+					return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding record value", ErrColdIndexCorrupt)
+				}
+				vLen := int(vLenU)
+				b, err := decodeColdIdxCutBindingVal(ep, payload[off:off+vLen])
+				if err != nil {
+					return 0, 0, err
+				}
+				off += vLen
+				cutBindings[ep] = b
+			}
+		} else if bCount > 0 {
+			rem := uint64(len(payload) - off)
+			var valLen int
+			switch rem {
+			case uint64(bCount) * (8 + coldIdxCutBindingValLenV1):
+				valLen = coldIdxCutBindingValLenV1
+			case uint64(bCount) * (8 + coldIdxCutBindingValLenV2):
+				valLen = coldIdxCutBindingValLenV2
+			default:
 				return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding record", ErrColdIndexCorrupt)
 			}
-			ep := binary.LittleEndian.Uint64(payload[off : off+8])
-			off += 8
-			b, err := decodeColdIdxCutBindingVal(ep, payload[off:off+coldIdxCutBindingValLen])
-			if err != nil {
-				return 0, 0, err
+			for range bCount {
+				ep := binary.LittleEndian.Uint64(payload[off : off+8])
+				off += 8
+				b, err := decodeColdIdxCutBindingVal(ep, payload[off:off+valLen])
+				if err != nil {
+					return 0, 0, err
+				}
+				off += valLen
+				cutBindings[ep] = b
 			}
-			off += coldIdxCutBindingValLen
-			cutBindings[ep] = b
 		}
 	}
 	return off, scrubSealed, nil

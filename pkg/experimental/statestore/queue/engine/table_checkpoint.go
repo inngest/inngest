@@ -2,15 +2,29 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"runtime"
+	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
+
+func newCheckpointCutID(vshard coldqueue.VShardID, cutEpoch, applied uint64) [16]byte {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err == nil && id != ([16]byte{}) {
+		return id
+	}
+	binary.LittleEndian.PutUint32(id[0:4], uint32(vshard))
+	binary.LittleEndian.PutUint64(id[4:12], cutEpoch^uint64(time.Now().UnixNano()))
+	binary.LittleEndian.PutUint32(id[12:16], uint32(applied)|1)
+	return id
+}
 
 // SpillAndCheckpoint flushes cold-eligible items (LSN <= persistedCommitLSN),
 // calls ColdQueueStore.FlushUpTo, and writes a consistent 0x13 checkpoint
@@ -123,6 +137,7 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		applied = t.appliedLSN.Load()
 		curPersisted = effectivePersisted()
 		if applied <= curPersisted &&
+			t.partialApplyLSN == 0 &&
 			!t.hasPendingColdOpsUpToLocked(applied) &&
 			t.unhydratedDeltaCount.Load() == 0 &&
 			t.pendingWheelDecCount.Load() == 0 {
@@ -189,6 +204,13 @@ func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn 
 		if t.closed.Load() {
 			t.cmu.Unlock()
 			return coldqueue.CheckpointData{}, false, queue.ErrClosed
+		}
+		if t.partialApplyLSN != 0 {
+			// A multi-mutation record has already mutated DRAM ahead of
+			// appliedLSN. Defer capture immediately (caller holds coldGateMu,
+			// which apply retry may need to complete).
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, nil
 		}
 		applied = t.appliedLSN.Load()
 		curPersisted = t.persistedCommitLSN.Load()
@@ -533,6 +555,11 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 				shallowItemCount += pm.ColdCount - pm.ColdWheelCount
 			}
 		}
+		cutID := newCheckpointCutID(t.vshard, cutEpoch, applied)
+		if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
+			shallowPtrCount > 0 || shallowItemCount > 0 {
+			snap.ColdIdxCutID = cutID
+		}
 		cutBinding := ColdCheckpointCutBinding{
 			CutEpoch:             cutEpoch,
 			CheckpointLSN:        applied,
@@ -541,6 +568,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 			EvictedWheelCount:    snap.EvictedColdWheelCount,
 			ShallowFIFOPtrCount:  shallowPtrCount,
 			ShallowFIFOItemCount: shallowItemCount,
+			CutID:                cutID,
 		}
 		if err := t.coldIdx.RecordCheckpointCut(cutBinding); err != nil {
 			t.recordColdIdxRetryErr(err)
@@ -618,6 +646,28 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		snap = &ckptSnapshot{}
 	}
 
+	// Quiesce any in-flight drainCommittedLocked strictly OFF coldGateMu so an
+	// apply retry waiting on coldGateMu can finish without deadlocking, while
+	// applyQuiesceWaiters prevents new drains from starting during restore.
+	t.cmu.Lock()
+	if t.closed.Load() {
+		t.cmu.Unlock()
+		return queue.ErrClosed
+	}
+	t.applyQuiesceWaiters++
+	for t.applyDraining {
+		t.applyCond.Wait()
+	}
+	t.cmu.Unlock()
+	defer func() {
+		t.cmu.Lock()
+		t.applyQuiesceWaiters--
+		if t.applyQuiesceWaiters == 0 {
+			t.applyCond.Broadcast()
+		}
+		t.cmu.Unlock()
+	}()
+
 	// Acquire coldGateMu (rank 17) before cmu (rank 18) so any in-flight
 	// off-cmu cold spill/refill completes before DRAM state is wiped, and so
 	// Aux ColdIndex cut validation runs strictly OFF cmu.
@@ -628,7 +678,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	// containing evicted cold pointers or Pebble-backed shallow cold FIFO
 	// pointers BEFORE locking cmu or mutating DRAM state:
 	//  1. Verify a durable ColdCheckpointCutBinding exists for cutEpoch and
-	//     matches CheckpointLSN, evicted totals, and shallow FIFO totals.
+	//     matches CheckpointLSN, evicted totals, shallow FIFO totals, and the
+	//     shared 128-bit CutID persisted in both snapshot families.
 	//  2. Verify at least one live 'p'+'h' record exists when
 	//     EvictedColdPtrCount > 0, and at least one live 'q' record exists when
 	//     ShallowFIFOItemCount > 0 (rejects empty/mismatched Aux indices).
@@ -647,7 +698,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		}
 	}
 	if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
-		shallowPtrCount > 0 || shallowItemCount > 0 {
+		shallowPtrCount > 0 || shallowItemCount > 0 || snap.ColdIdxCutID != ([16]byte{}) {
 		if t.coldIdx == nil {
 			return fmt.Errorf("statestore/queue: checkpoint requires ColdIndex (evicted=%d shallow=%d): %w", snap.EvictedColdPtrCount, shallowPtrCount, errBadCheckpoint)
 		}
@@ -667,9 +718,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			binding.EvictedItemCount != snap.EvictedColdItemCount ||
 			binding.EvictedWheelCount != snap.EvictedColdWheelCount ||
 			binding.ShallowFIFOPtrCount != shallowPtrCount ||
-			binding.ShallowFIFOItemCount != shallowItemCount {
-			return fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d ptrs=%d items=%d wheel=%d shallowPtrs=%d shallowItems=%d): %w",
-				snap.ColdIdxCommittedEpoch, binding, ckpt.CheckpointLSN, snap.EvictedColdPtrCount, snap.EvictedColdItemCount, snap.EvictedColdWheelCount, shallowPtrCount, shallowItemCount, errBadCheckpoint)
+			binding.ShallowFIFOItemCount != shallowItemCount ||
+			binding.CutID != snap.ColdIdxCutID {
+			return fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d ptrs=%d items=%d wheel=%d shallowPtrs=%d shallowItems=%d cutID=%x): %w",
+				snap.ColdIdxCommittedEpoch, binding, ckpt.CheckpointLSN, snap.EvictedColdPtrCount, snap.EvictedColdItemCount, snap.EvictedColdWheelCount, shallowPtrCount, shallowItemCount, snap.ColdIdxCutID, errBadCheckpoint)
 		}
 		if snap.EvictedColdPtrCount > 0 {
 			page, _, lErr := t.coldIdx.ListPointerMetaAll(ColdPointerListAllOptions{Limit: 1}, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
@@ -699,8 +751,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
-	for t.applyDraining {
-		t.applyCond.Wait()
+	if t.closed.Load() {
+		return queue.ErrClosed
 	}
 	t.restoreGen.Add(1)
 
@@ -764,6 +816,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		t.releaseOverlayRec(r)
 		r = next
 	}
+	t.partialApplyLSN = 0
 	t.lastApplyErr.Store(nil)
 	t.lastColdFatalErr.Store(nil)
 	t.lastColdMaintErr.Store(nil)

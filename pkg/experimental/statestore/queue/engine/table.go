@@ -415,10 +415,18 @@ type Table struct {
 	// exactly-once under coldGateMu and blocks 0x13 checkpoint capture until empty.
 	pendingEvictedWheelDecs map[coldqueue.PointerHash]pendingWheelDec
 	pendingWheelDecCount    atomic.Int64
-	// applyDraining + applyCond serialize drainCommittedLocked while allowing it
-	// to temporarily release cmu during off-lock ColdIndex pre-resolution.
-	applyDraining bool
-	applyCond     *sync.Cond
+	// applyDraining, applyQuiesceWaiters, partialApplyLSN, and applyCond
+	// (guarded by cmu) coordinate drainCommittedLocked with lifecycle
+	// operations (Close / RestoreFromCheckpoint / Truncate) and checkpoints:
+	//  - applyQuiesceWaiters blocks new drains from starting while an in-flight
+	//    drain finishes without lifecycle ops holding coldGateMu.
+	//  - partialApplyLSN is non-zero whenever a multi-mutation record has
+	//    already mutated live DRAM state ahead of appliedLSN (whether mid-retry
+	//    or re-attached to overlayHead awaiting retry), deferring checkpoints.
+	applyDraining       bool
+	applyQuiesceWaiters int
+	partialApplyLSN     uint64
+	applyCond           *sync.Cond
 	// Cursor-resumable ColdIndex background scrub pass state (guarded by coldGateMu).
 	// ckptLiveColdPtrs records the exact set of DRAM PointerHashes with
 	// ColdCount > 0 at the latest committed 0x13 checkpoint.
@@ -1530,13 +1538,21 @@ func (t *Table) Close() error {
 	if !t.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	// Release any remaining uncommitted overlay records under coldGateMu -> cmu
-	// so any in-flight off-cmu spill/refill completes before teardown.
-	t.coldGateMu.Lock()
+	// Quiesce any in-flight drainCommittedLocked strictly OFF coldGateMu so an
+	// apply retry that needs coldGateMu to resume can observe closed and exit
+	// without deadlocking, while applyQuiesceWaiters blocks new drains.
 	t.cmu.Lock()
+	t.applyQuiesceWaiters++
+	t.applyCond.Broadcast()
 	for t.applyDraining {
 		t.applyCond.Wait()
 	}
+	t.cmu.Unlock()
+
+	// Acquire coldGateMu -> cmu so any in-flight off-cmu spill/refill completes
+	// before teardown.
+	t.coldGateMu.Lock()
+	t.cmu.Lock()
 	t.qmu.Lock()
 	r := t.overlayHead
 	t.overlayHead = nil
@@ -1549,6 +1565,7 @@ func (t *Table) Close() error {
 		t.releaseOverlayRec(r)
 		r = next
 	}
+	t.partialApplyLSN = 0
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
 	t.pendingIdxDeletes = nil
@@ -1566,6 +1583,8 @@ func (t *Table) Close() error {
 	t.evictedColdWheelCount.Store(0)
 	t.unhydratedDeltaCount.Store(0)
 	t.resetColdScrubLocked()
+	t.applyQuiesceWaiters--
+	t.applyCond.Broadcast()
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
 

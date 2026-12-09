@@ -12,6 +12,7 @@ const (
 	ckptVersion   uint16 = 1
 	ckptVersionV2 uint16 = 2
 	ckptVersionV3 uint16 = 3
+	ckptVersionV4 uint16 = 4
 
 	ckptPtrMetaWireLen    = queue.PointerKeyWireLen + 1 + 7*8
 	ckptHotItemMinWireLen = queue.PointerKeyWireLen + 81
@@ -100,6 +101,8 @@ type ckptSnapshot struct {
 	EvictedColdItemCount  int64
 	EvictedColdWheelCount int64
 	EvictedColdPtrCount   int64
+	// V4 shared 128-bit cut identity linking 0x13 with Aux ColdIndex cut bindings.
+	ColdIdxCutID [16]byte
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -113,7 +116,9 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 			shallowPtrIndices = append(shallowPtrIndices, i)
 		}
 	}
-	if len(shallowPtrIndices) > 0 {
+	if s.ColdIdxCutID != ([16]byte{}) {
+		ver = ckptVersionV4
+	} else if len(shallowPtrIndices) > 0 {
 		ver = ckptVersionV3
 	} else if s.EvictedColdPtrCount > 0 || s.EvictedColdItemCount > 0 || s.EvictedColdWheelCount > 0 {
 		ver = ckptVersionV2
@@ -350,6 +355,9 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.Pointers[idx].ShallowFIFOBytes))
 		}
 	}
+	if ver >= ckptVersionV4 {
+		dst = append(dst, s.ColdIdxCutID[:]...)
+	}
 
 	return dst
 }
@@ -362,7 +370,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	ver := binary.LittleEndian.Uint16(p[4:6])
-	if ver != ckptVersion && ver != ckptVersionV2 && ver != ckptVersionV3 {
+	if ver != ckptVersion && ver != ckptVersionV2 && ver != ckptVersionV3 && ver != ckptVersionV4 {
 		return nil, errBadCheckpoint
 	}
 	off := 6
@@ -1013,6 +1021,16 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 				return nil, errBadCheckpoint
 			}
 			s.Pointers[idxU].ShallowFIFOBytes = sb
+		}
+	}
+	if ver >= ckptVersionV4 {
+		cid, ok := readBytes(16)
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		copy(s.ColdIdxCutID[:], cid)
+		if s.ColdIdxCutID == ([16]byte{}) {
+			return nil, errBadCheckpoint
 		}
 	}
 

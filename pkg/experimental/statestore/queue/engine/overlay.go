@@ -609,6 +609,9 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 	}
 	t.clearPendingAboveLSN(lsn)
 	t.truncatePendingColdOpsLocked(lsn)
+	if t.partialApplyLSN > lsn {
+		t.partialApplyLSN = 0
+	}
 	return nil
 }
 
@@ -633,8 +636,14 @@ func (t *Table) SetPersistedCommitLSN(lsn uint64) {
 // head of the overlay list and appliedLSN is NOT advanced, preserving 100% WAL
 // replayability.
 func (t *Table) drainCommittedLocked(target uint64) error {
-	for t.applyDraining {
+	for t.applyDraining || t.applyQuiesceWaiters > 0 {
+		if t.closed.Load() {
+			return queue.ErrClosed
+		}
 		t.applyCond.Wait()
+	}
+	if t.closed.Load() {
+		return queue.ErrClosed
 	}
 	t.applyDraining = true
 	defer func() {
@@ -704,6 +713,9 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 			out := r.partialOut
 			var applyErr error
 			resumeIdx := r.resumeIdx
+			if resumeIdx > 0 {
+				t.partialApplyLSN = r.lsn
+			}
 			const maxOptimisticRetries = 4
 			for attempt := 0; ; attempt++ {
 				if resumeIdx > 0 || attempt >= maxOptimisticRetries {
@@ -742,9 +754,14 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 					}
 					var nextIdx int
 					out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, muts, resumeIdx, out, r.hasCaller, r, &coldCache)
+					if applyErr != nil && nextIdx > resumeIdx {
+						resumeIdx = nextIdx
+					}
+					if applyErr != nil && resumeIdx > 0 {
+						t.partialApplyLSN = r.lsn
+					}
 					t.coldGateMu.Unlock()
 					if errors.Is(applyErr, errApplyColdCacheStale) {
-						resumeIdx = nextIdx
 						continue
 					}
 					break
@@ -786,8 +803,13 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				}
 				var nextIdx int
 				out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, muts, resumeIdx, out, r.hasCaller, r, &coldCache)
-				if errors.Is(applyErr, errApplyColdCacheStale) {
+				if applyErr != nil && nextIdx > resumeIdx {
 					resumeIdx = nextIdx
+				}
+				if applyErr != nil && resumeIdx > 0 {
+					t.partialApplyLSN = r.lsn
+				}
+				if errors.Is(applyErr, errApplyColdCacheStale) {
 					continue
 				}
 				break
@@ -797,6 +819,7 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				r.resumeIdx = resumeIdx
 				if resumeIdx > 0 {
 					r.partialOut = out
+					t.partialApplyLSN = r.lsn
 				}
 				if r.hasCaller {
 					if out == nil {
@@ -816,6 +839,7 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 			}
 			r.resumeIdx = 0
 			r.partialOut = nil
+			t.partialApplyLSN = 0
 			t.lastApplyErr.Store(nil)
 			if r.hasCaller {
 				if out == nil {

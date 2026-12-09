@@ -246,6 +246,7 @@ type ColdCheckpointCutBinding struct {
 	EvictedWheelCount    int64
 	ShallowFIFOPtrCount  int64
 	ShallowFIFOItemCount int64
+	CutID                [16]byte
 }
 
 // ColdIndex is a durable secondary index for cold-spilled queue items, keyed

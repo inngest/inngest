@@ -24,6 +24,7 @@ const (
 	memColdIndexSnapMagic     = uint32(0x43494458) // "CIDX"
 	memColdIndexSnapVersionV1 = uint8(1)
 	memColdIndexSnapVersionV2 = uint8(2)
+	memColdIndexSnapVersionV3 = uint8(3)
 )
 
 type memPtrKeyEntry struct {
@@ -965,9 +966,10 @@ func (m *MemColdIndex) encodeSnapshotLocked() []byte {
 		return gRecs[i].epoch > gRecs[j].epoch
 	})
 
-	hasV2 := len(m.ptrKeys) > 0 || len(m.ptrMetas) > 0 || len(m.shallow) > 0 || len(m.cutBindings) > 0 || m.scrubSealedEpoch > 0
 	snapVer := memColdIndexSnapVersionV1
-	if hasV2 {
+	if len(m.cutBindings) > 0 {
+		snapVer = memColdIndexSnapVersionV3
+	} else if len(m.ptrKeys) > 0 || len(m.ptrMetas) > 0 || len(m.shallow) > 0 || m.scrubSealedEpoch > 0 {
 		snapVer = memColdIndexSnapVersionV2
 	}
 
@@ -999,8 +1001,8 @@ func (m *MemColdIndex) encodeSnapshotLocked() []byte {
 		buf = append(buf, gVal[:]...)
 	}
 
-	if hasV2 {
-		buf = m.appendSnapshotV2SectionsLocked(buf)
+	if snapVer >= memColdIndexSnapVersionV2 {
+		buf = m.appendSnapshotV2SectionsLocked(buf, snapVer)
 	}
 
 	sum := crc32.Checksum(buf, memColdIndexCRC32Table)
@@ -1039,7 +1041,7 @@ func decodeMemColdIndexSnapshot(blob []byte) (
 	}
 	ver := payload[off]
 	off++
-	if ver != memColdIndexSnapVersionV1 && ver != memColdIndexSnapVersionV2 {
+	if ver != memColdIndexSnapVersionV1 && ver != memColdIndexSnapVersionV2 && ver != memColdIndexSnapVersionV3 {
 		return nil, nil, nil, nil, nil, nil, 0, 0, 0, fmt.Errorf("%w: mem cold index snapshot unsupported version %d", ErrColdIndexCorrupt, ver)
 	}
 	maxWritten = binary.LittleEndian.Uint64(payload[off : off+8])
@@ -1124,8 +1126,8 @@ func decodeMemColdIndexSnapshot(blob []byte) (
 		byEp[ep] = entry
 	}
 
-	if ver == memColdIndexSnapVersionV2 {
-		off, scrubSealed, err = decodeMemSnapshotV2Sections(payload, off, ptrKeys, ptrMetas, shallow, cutBindings)
+	if ver >= memColdIndexSnapVersionV2 {
+		off, scrubSealed, err = decodeMemSnapshotV2Sections(payload, off, ver, ptrKeys, ptrMetas, shallow, cutBindings)
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, 0, 0, 0, err
 		}
