@@ -112,3 +112,39 @@ it('requires sign-in to create or read tickets', async () => {
   expect((await GET()).status).toBe(401);
   expect(mocks.getUser).not.toHaveBeenCalled();
 });
+
+it.each([
+  { existing: true, customerId: 'existing' },
+  { existing: false, customerId: 'created-by-email' },
+])(
+  'recovers from a Plain identity conflict ($customerId)',
+  async ({ existing, customerId }) => {
+    mocks.upsertCustomer.mockResolvedValueOnce({
+      error: { message: 'External ID already in use' },
+    });
+    if (existing) {
+      mocks.getCustomerByEmail.mockResolvedValueOnce({
+        data: { id: customerId },
+      });
+    } else {
+      mocks.upsertCustomer.mockResolvedValueOnce({
+        data: { customer: { id: customerId } },
+      });
+    }
+    expect((await post()).status).toBe(200);
+    expect(mocks.getCustomerByEmail).toHaveBeenCalledWith({
+      email: 'me@example.com',
+    });
+    expect(mocks.upsertCustomer).toHaveBeenCalledTimes(existing ? 1 : 2);
+    if (!existing) {
+      const fallback = mocks.upsertCustomer.mock.calls[1]?.[0];
+      expect(fallback.identifier).toEqual({ emailAddress: 'me@example.com' });
+      expect(fallback.onCreate).not.toHaveProperty('externalId');
+      expect(fallback.onUpdate).not.toHaveProperty('externalId');
+    }
+    expect(mocks.createThread).toHaveBeenCalledTimes(1);
+    expect(mocks.createThread).toHaveBeenCalledWith(
+      expect.objectContaining({ customerIdentifier: { customerId } }),
+    );
+  },
+);
