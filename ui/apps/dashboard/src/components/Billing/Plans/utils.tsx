@@ -12,7 +12,12 @@ import { pathCreator } from '@/utils/urls';
 
 export type Plan = Omit<
   BillingPlan,
-  'entitlements' | 'ents' | 'features' | 'availableAddons' | 'addons'
+  | 'entitlements'
+  | 'ents'
+  | 'features'
+  | 'availableAddons'
+  | 'addons'
+  | 'billingModel'
 > & {
   entitlements: {
     concurrency: Pick<EntitlementConcurrencyValue, 'limit'>;
