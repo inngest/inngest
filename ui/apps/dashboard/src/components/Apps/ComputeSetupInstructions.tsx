@@ -3,8 +3,10 @@ import { Link } from '@inngest/components/Link';
 
 export function ComputeSetupInstructions({
   track,
+  guideHref = 'https://github.com/inngest/inngest/blob/main/ui/apps/dashboard/docs/compute-app-setup.md',
 }: {
   track: (action: string) => void;
+  guideHref?: string;
 }) {
   return (
     <>
@@ -25,7 +27,7 @@ export function ComputeSetupInstructions({
           Start Docker and open your app folder.{' '}
           <Link
             className="inline-block"
-            href="https://github.com/inngest/inngest/blob/main/ui/apps/dashboard/docs/compute-app-setup.md"
+            href={guideHref}
             onClick={() => track('setup_guide_clicked')}
           >
             Set up your Dockerfile and inngest.toml

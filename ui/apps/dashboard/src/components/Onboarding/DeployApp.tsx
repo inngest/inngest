@@ -1,3 +1,9 @@
+import { useState } from 'react';
+import { useOrganization } from '@clerk/tanstack-react-start';
+import { ComputeSetupInstructions } from '@/components/Apps/ComputeSetupInstructions';
+import { useComputeAccess } from '@/components/Apps/useComputeAccess';
+import { useComputeDiscovery } from '@/components/Apps/useComputeDiscovery';
+import { staticSlugs } from '@/utils/environments';
 import { useNavigate } from '@tanstack/react-router';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
@@ -8,7 +14,11 @@ import { IconSpinner } from '@inngest/components/icons/Spinner';
 import { IconCloudflare } from '@inngest/components/icons/platforms/Cloudflare';
 import { IconFlyIo } from '@inngest/components/icons/platforms/FlyIo';
 import { IconVercel } from '@inngest/components/icons/platforms/Vercel';
-import { RiCheckboxCircleFill, RiCloudLine } from '@remixicon/react';
+import {
+  RiBox3Line,
+  RiCheckboxCircleFill,
+  RiCloudLine,
+} from '@remixicon/react';
 import useLocalStorage from 'react-use/esm/useLocalStorage';
 
 import { Secret } from '@/components/Secret';
@@ -22,7 +32,39 @@ import { getNextStepName } from './utils';
 import { useVercelIntegration } from '@/queries/useVercelIntegration';
 import { Card } from '@inngest/components/Card';
 
-export default function DeployApp() {
+type DeployProps = { envSlug: string; preview: boolean };
+export default function DeployApp(props: DeployProps) {
+  const { organization } = useOrganization();
+  return (
+    <DeploymentMethods
+      key={organization?.id}
+      {...props}
+      accountID={organization?.publicMetadata.accountID}
+    />
+  );
+}
+
+function DeploymentMethods({
+  envSlug,
+  preview,
+  accountID,
+}: DeployProps & { accountID: unknown }) {
+  const production = envSlug === staticSlugs.production;
+  const access = useComputeAccess(production && !preview, accountID);
+  const showCompute = Boolean(access) || (production && preview);
+  const [choice, setChoice] = useState<string>();
+  const provider =
+    choice === 'compute' && !showCompute
+      ? 'vercel'
+      : choice ?? (showCompute ? 'compute' : 'vercel');
+  const { section, track } = useComputeDiscovery(
+    'cloud_onboarding',
+    envSlug,
+    access ?? undefined,
+    { step: 'deploy-app', provider },
+  );
+
+  const tabClass = showCompute ? 'whitespace-nowrap px-3' : 'w-32';
   const currentStepName = OnboardingSteps.DeployApp;
   const nextStepName = getNextStepName(currentStepName);
   const { updateCompletedSteps } = useOnboardingStep();
@@ -44,38 +86,109 @@ export default function DeployApp() {
     vercelProjects?.filter((project) => project.isEnabled) ?? [];
 
   return (
-    <div className="text-subtle">
+    <section ref={section} className="text-subtle">
       <p className="mb-6 text-sm">
-        Once your app is created, merge your changes and prepare your
-        environment to deploy. Choose your preferred hosting provider below and
-        learn how to configure environment variables for a secure production
-        setup.
+        {showCompute
+          ? 'Choose where to host your app.'
+          : 'Once your app is created, merge your changes and prepare your environment to deploy. Choose your preferred hosting provider below and learn how to configure environment variables for a secure production setup.'}
       </p>
-
-      <h4 className="mb-4 text-sm font-medium">Choosing hosting provider:</h4>
-      <TabCards defaultValue="vercel">
-        <TabCards.ButtonList>
-          <TabCards.Button className="w-32" value="all">
+      {showCompute && (
+        <Card className="mb-8">
+          <Card.Content className="flex flex-wrap items-center justify-between gap-3 px-4 py-2">
+            <span className="text-basis text-sm font-medium">
+              Already deployed on another platform?
+            </span>
+            <Button
+              kind="secondary"
+              appearance="outlined"
+              label="Go to sync"
+              onClick={() => {
+                track('go_to_sync_clicked');
+                if (!preview)
+                  updateCompletedSteps(currentStepName, {
+                    metadata: {
+                      completionSource: 'manual',
+                      hostingProvider: 'external',
+                    },
+                  });
+                void navigate({
+                  to: pathCreator.onboardingSteps({
+                    envSlug,
+                    step: nextStepName,
+                  }),
+                  search: { nonVercel: 'true' },
+                });
+              }}
+            />
+          </Card.Content>
+        </Card>
+      )}
+      <h4 className="mb-4 text-sm font-medium">
+        {showCompute
+          ? 'Choose a hosting provider:'
+          : 'Choosing hosting provider:'}
+      </h4>
+      <TabCards
+        value={provider}
+        onValueChange={(next) => {
+          setChoice(next);
+          track('provider_selected', {
+            provider: next,
+            previous_provider: provider,
+          });
+        }}
+      >
+        <TabCards.ButtonList
+          className="flex-wrap"
+          aria-label="Hosting provider"
+        >
+          {showCompute && (
+            <TabCards.Button value="compute" className="whitespace-nowrap px-3">
+              <div className="flex items-center gap-1.5">
+                <RiBox3Line className="h-4 w-4" /> Inngest Compute
+              </div>
+            </TabCards.Button>
+          )}
+          <TabCards.Button className={tabClass} value="all">
             <div className="flex items-center gap-1.5">
               <RiCloudLine className="h-5 w-5" /> All providers
             </div>
           </TabCards.Button>
-          <TabCards.Button className="w-32" value="vercel">
+          <TabCards.Button
+            className={tabClass}
+            value="vercel"
+            onClick={() => setChoice('vercel')}
+          >
             <div className="flex items-center gap-1.5">
               <IconVercel className="h-4 w-4" /> Vercel
             </div>
           </TabCards.Button>
-          <TabCards.Button className="w-32" value="cloudflare">
+          <TabCards.Button className={tabClass} value="cloudflare">
             <div className="flex items-center gap-1.5">
               <IconCloudflare className="h-5 w-5" /> Cloudflare
             </div>
           </TabCards.Button>
-          <TabCards.Button className="w-32" value="flyio">
+          <TabCards.Button className={tabClass} value="flyio">
             <div className="flex items-center gap-1.5">
               <IconFlyIo className="h-4 w-4" /> Fly.io
             </div>
           </TabCards.Button>
         </TabCards.ButtonList>
+        {showCompute && (
+          <TabCards.Content value="compute" className="space-y-5">
+            <ComputeSetupInstructions
+              track={track}
+              guideHref={
+                preview
+                  ? 'https://website-git-docs-inngest-deploy-inngest.vercel.app/docs/durable-execution/deploying-functions/inngest-compute/quick-start'
+                  : undefined
+              }
+            />
+            <p className="text-subtle text-sm">
+              Once your app syncs, continue to invoke your function.
+            </p>
+          </TabCards.Content>
+        )}
         <TabCards.Content value="all">
           <div className="mb-4 flex items-center gap-2">
             <div className="bg-canvasMuted flex h-9 w-9 items-center justify-center rounded">
@@ -363,25 +476,27 @@ export default function DeployApp() {
           />
         </TabCards.Content>
       </TabCards>
-      <Card className="mt-6">
-        <Card.Content className="text-sm">
-          <p className="font-semibold">
-            Before you go live, review security best practices.
-          </p>
-          <p>
-            Covers signing keys, end-to-end encryption, IP allowlisting, and
-            SAML for enterprise accounts.
-          </p>
-          <Link
-            size="small"
-            href="https://www.inngest.com/docs/learn/security?ref=app-onboarding"
-            className="block"
-            target="_blank"
-          >
-            Read security docs
-          </Link>
-        </Card.Content>
-      </Card>
-    </div>
+      {provider !== 'compute' && (
+        <Card className="mt-6">
+          <Card.Content className="text-sm">
+            <p className="font-semibold">
+              Before you go live, review security best practices.
+            </p>
+            <p>
+              Covers signing keys, end-to-end encryption, IP allowlisting, and
+              SAML for enterprise accounts.
+            </p>
+            <Link
+              size="small"
+              href="https://www.inngest.com/docs/learn/security?ref=app-onboarding"
+              className="block"
+              target="_blank"
+            >
+              Read security docs
+            </Link>
+          </Card.Content>
+        </Card>
+      )}
+    </section>
   );
 }
