@@ -37,12 +37,13 @@ export function ComputeHostingCard({
       aria-label="Inngest Compute"
       className="bg-canvasSubtle mb-6 flex flex-wrap items-center gap-3 rounded-md border border-subtle py-4 pl-4 pr-3"
     >
-      <div
-        aria-hidden="true"
-        className="bg-contrast text-onContrast flex h-16 w-[92px] shrink-0 items-center justify-center rounded-md"
-      >
-        <span className="h-14 w-20 bg-current [mask:url('/images/compute-module.svg')_center/contain_no-repeat]" />
-      </div>
+      <img
+        src="/images/compute-module.svg"
+        alt=""
+        width="92"
+        height="64"
+        className="object-contain dark:invert"
+      />
       <div className="flex min-w-40 flex-1 flex-col gap-1">
         <h2 className="text-basis text-base font-medium">
           Host your next app on Inngest
