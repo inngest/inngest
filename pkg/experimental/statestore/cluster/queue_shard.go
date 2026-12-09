@@ -120,8 +120,9 @@ var (
 	_ shardStore               = (*QueueShard)(nil)
 	_ reclaimableStore         = (*QueueShard)(nil)
 	_ contextReclaimableStore  = (*QueueShard)(nil)
-	_ FileSnapshotStore        = (*QueueShard)(nil)
-	_ PinnedSnapshotStore      = (*QueueShard)(nil)
+	_ FileSnapshotStore         = (*QueueShard)(nil)
+	_ SnapshotEngineTagAcceptor = (*QueueShard)(nil)
+	_ PinnedSnapshotStore       = (*QueueShard)(nil)
 	_ io.Closer                = (*QueueShard)(nil)
 )
 
@@ -863,6 +864,12 @@ func fromQueueSnapshotFiles(in []queueengine.SnapshotFile) ([]SnapshotFile, erro
 // SnapshotEngineTag returns the snapshot format tag for this queue shard.
 func (s *QueueShard) SnapshotEngineTag() string {
 	return s.shard.SnapshotEngineTag()
+}
+
+// AcceptsSnapshotEngineTag reports whether this queue shard can safely install
+// a catchup snapshot advertised with remoteTag.
+func (s *QueueShard) AcceptsSnapshotEngineTag(remoteTag string) bool {
+	return s.shard.AcceptsSnapshotEngineTag(remoteTag)
 }
 
 // NeedsCatchup reports whether local files require a full snapshot catchup

@@ -300,9 +300,14 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 	}
 	p.ioCond = sync.NewCond(&p.mu)
 
-	p.cleanupLeftoverCheckpoints()
+	if err := p.recoverLeftoverMigration(); err != nil {
+		return nil, err
+	}
 
 	_, statErr := p.fs.Stat(p.opts.Dir)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("statestore/queue: stat cold index dir %s: %w", p.opts.Dir, statErr)
+	}
 	created := errors.Is(statErr, os.ErrNotExist)
 
 	db, maxEp, commEp, fmtVer, sealedEp, err := p.openDB(false)
@@ -315,6 +320,7 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 			return nil, fmt.Errorf("statestore/queue: sync parent dir after creating cold index dir: %w", err)
 		}
 	}
+	p.cleanupMigrationBackups()
 
 	p.db = db
 	p.batch = db.NewBatch()
@@ -732,32 +738,60 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 	return syncColdIdxVFSDir(p.fs, quarRoot)
 }
 
-func (p *PebbleColdIndex) cleanupLeftoverCheckpoints() {
+func (p *PebbleColdIndex) recoverLeftoverMigration() error {
 	_ = p.fs.RemoveAll(p.installDirPath())
 	_ = p.fs.RemoveAll(p.migrateDirPath())
 	_ = p.fs.RemoveAll(p.opts.Dir + ".migrate-v2")
-	legacyBak := p.opts.Dir + ".migrate-v1-bak"
-	// Recover interrupted migration swap if opts.Dir was moved aside.
-	if _, statErr := p.fs.Stat(p.opts.Dir); errors.Is(statErr, os.ErrNotExist) {
-		if _, bakErr := p.fs.Stat(p.migrateBackupDirPath()); bakErr == nil {
-			_ = p.fs.Rename(p.migrateBackupDirPath(), p.opts.Dir)
-		} else if _, legErr := p.fs.Stat(legacyBak); legErr == nil {
-			_ = p.fs.Rename(legacyBak, p.opts.Dir)
-		}
-	} else {
-		_ = p.fs.RemoveAll(p.migrateBackupDirPath())
-		_ = p.fs.RemoveAll(legacyBak)
-	}
 	parent := p.parentDir()
 	prefix := p.baseName() + ".ckpt-"
-	names, err := p.fs.List(parent)
-	if err != nil {
-		return
-	}
-	for _, name := range names {
-		if strings.HasPrefix(name, prefix) {
-			_ = p.fs.RemoveAll(p.fs.PathJoin(parent, name))
+	if names, err := p.fs.List(parent); err == nil {
+		for _, name := range names {
+			if strings.HasPrefix(name, prefix) {
+				_ = p.fs.RemoveAll(p.fs.PathJoin(parent, name))
+			}
 		}
+	}
+
+	_, statErr := p.fs.Stat(p.opts.Dir)
+	if statErr == nil {
+		// Keep any migration backup intact until openDB(false) succeeds.
+		return nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("statestore/queue: stat cold index dir %s: %w", p.opts.Dir, statErr)
+	}
+
+	// Recover an interrupted migration swap when opts.Dir was moved aside.
+	for _, bakDir := range []string{p.migrateBackupDirPath(), p.opts.Dir + ".migrate-v1-bak"} {
+		_, bakErr := p.fs.Stat(bakDir)
+		if errors.Is(bakErr, os.ErrNotExist) {
+			continue
+		}
+		if bakErr != nil {
+			return fmt.Errorf("statestore/queue: stat migration backup %s: %w", bakDir, bakErr)
+		}
+		if err := p.fs.Rename(bakDir, p.opts.Dir); err != nil {
+			return fmt.Errorf("statestore/queue: restore migration backup %s -> %s: %w", bakDir, p.opts.Dir, err)
+		}
+		if err := syncColdIdxParentDir(p.fs, p.parentDir()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("statestore/queue: sync parent dir after restoring migration backup %s: %w", bakDir, err)
+		}
+		return nil
+	}
+	return nil
+}
+
+func (p *PebbleColdIndex) cleanupMigrationBackups() {
+	removed := false
+	for _, bakDir := range []string{p.migrateBackupDirPath(), p.opts.Dir + ".migrate-v1-bak"} {
+		if _, err := p.fs.Stat(bakDir); err == nil {
+			if rmErr := p.fs.RemoveAll(bakDir); rmErr == nil {
+				removed = true
+			}
+		}
+	}
+	if removed {
+		_ = syncColdIdxParentDir(p.fs, p.parentDir())
 	}
 }
 
@@ -2627,6 +2661,7 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 	if err != nil {
 		return err
 	}
+	p.cleanupMigrationBackups()
 
 	p.db = newDB
 	p.batch = newDB.NewBatch()

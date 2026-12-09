@@ -2655,7 +2655,13 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		// the check is before the wipe, so a refused snapshot leaves the
 		// local files as they were.
 		tag := r.snap.SnapshotEngineTag()
-		if startResp.EngineTag != tag {
+		acceptsEngineTag := func(remoteTag string) bool {
+			if acceptor, ok := r.snap.(SnapshotEngineTagAcceptor); ok {
+				return acceptor.AcceptsSnapshotEngineTag(remoteTag)
+			}
+			return remoteTag == tag
+		}
+		if !acceptsEngineTag(startResp.EngineTag) {
 			failReason = catchupFailInstall
 			return fmt.Errorf("%w: primary sent %q, local store is %q", ErrSnapshotEngineMismatch, startResp.EngineTag, tag)
 		}
@@ -2739,7 +2745,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			if !roundResp.OK {
 				return CatchupStartRespMsg{}, fmt.Errorf("%w: %s", ErrCatchupAborted, roundResp.ErrMsg)
 			}
-			if roundResp.EngineTag != tag {
+			if !acceptsEngineTag(roundResp.EngineTag) {
 				abortRemoteSession(roundResp.SessionID)
 				return CatchupStartRespMsg{}, fmt.Errorf("%w: primary sent %q, local store is %q", ErrSnapshotEngineMismatch, roundResp.EngineTag, tag)
 			}

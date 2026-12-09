@@ -188,6 +188,8 @@ type ColdReadyPtrListOptions struct {
 	HasCursor        bool
 	AfterMinAtMS     int64
 	AfterPointerHash coldqueue.PointerHash
+	HasEpochCursor   bool
+	BeforeEpoch      uint64
 	Limit            int
 	MaxPhysicalKeys  int
 }
@@ -200,9 +202,22 @@ type ColdReadyPtrListResult struct {
 	HasNextCursor        bool
 	NextAfterMinAtMS     int64
 	NextAfterPointerHash coldqueue.PointerHash
+	HasNextEpochCursor   bool
+	NextBeforeEpoch      uint64
 	HitPhysicalBudget    bool
 	PhysicalKeysExamined int
 }
+
+// ColdReadyScanStage identifies which intra-slot MVCC lookup stage a bounded
+// ScanReadyCandidates cursor resumes from after hitting MaxPhysicalKeys.
+type ColdReadyScanStage uint8
+
+const (
+	ColdReadyScanStageNone       ColdReadyScanStage = iota
+	ColdReadyScanStageReadyScope                    // resume inside unresolved 'r' slot at ep < BeforeEpoch
+	ColdReadyScanStageReadyPtr                      // resume inside unresolved 's' slot at ep < BeforeEpoch
+	ColdReadyScanStagePtrHash                       // resume inside unresolved 'h' lookup for live 's' slot at ep < BeforeEpoch (0 = start from maxValidEpoch)
+)
 
 // ColdReadyScanOptions configures a single-view ready candidate scan across
 // 'r' (per-L4 earliest due), 's' (per-scope ready pointers), and 'h'
@@ -216,6 +231,10 @@ type ColdReadyScanOptions struct {
 	HasPtrCursor        bool
 	AfterPtrMinAtMS     int64
 	AfterPointerHash    coldqueue.PointerHash
+	ResumeStage         ColdReadyScanStage
+	BeforeEpoch         uint64
+	ResumeColdCount     int64
+	ResumeSpillEpoch    uint64
 	MaxScopes           int
 	MaxPointersPerScope int
 	MaxTotalPointers    int
@@ -243,6 +262,10 @@ type ColdReadyScanResult struct {
 	HasNextPtrCursor     bool
 	NextAfterPtrMinAtMS  int64
 	NextAfterPointerHash coldqueue.PointerHash
+	NextResumeStage      ColdReadyScanStage
+	NextBeforeEpoch      uint64
+	NextResumeColdCount  int64
+	NextResumeSpillEpoch uint64
 	Exhausted            bool
 	HitPhysicalBudget    bool
 	PhysicalKeysExamined int
@@ -797,6 +820,9 @@ func validateColdReadyPtrEntry(e *ColdReadyPtrEntry) error {
 }
 
 func validateColdReadyPtrListOptions(opts *ColdReadyPtrListOptions) error {
+	if opts.HasEpochCursor && (!opts.HasCursor || opts.BeforeEpoch == 0) {
+		return fmt.Errorf("statestore/queue: ScanReadyPointersByScope HasEpochCursor requires HasCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+	}
 	if opts.Limit <= 0 {
 		return fmt.Errorf("statestore/queue: ScanReadyPointersByScope limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
 	}
@@ -807,8 +833,28 @@ func validateColdReadyPtrListOptions(opts *ColdReadyPtrListOptions) error {
 }
 
 func validateColdReadyScanOptions(opts *ColdReadyScanOptions) error {
+	if opts.ResumeStage > ColdReadyScanStagePtrHash {
+		return fmt.Errorf("statestore/queue: ScanReadyCandidates unknown ResumeStage %d: %w", opts.ResumeStage, ErrColdIndexInvalidArg)
+	}
+	if opts.ResumeStage != ColdReadyScanStageNone && !opts.HasCursor {
+		return fmt.Errorf("statestore/queue: ScanReadyCandidates ResumeStage %d requires HasCursor: %w", opts.ResumeStage, ErrColdIndexInvalidArg)
+	}
 	if opts.HasPtrCursor && !opts.HasCursor {
 		return fmt.Errorf("statestore/queue: ScanReadyCandidates HasPtrCursor requires HasCursor: %w", ErrColdIndexInvalidArg)
+	}
+	switch opts.ResumeStage {
+	case ColdReadyScanStageReadyScope:
+		if opts.HasPtrCursor || opts.BeforeEpoch == 0 {
+			return fmt.Errorf("statestore/queue: ScanReadyCandidates ReadyScope resume requires !HasPtrCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+		}
+	case ColdReadyScanStageReadyPtr:
+		if !opts.HasPtrCursor || opts.BeforeEpoch == 0 {
+			return fmt.Errorf("statestore/queue: ScanReadyCandidates ReadyPtr resume requires HasPtrCursor and BeforeEpoch > 0: %w", ErrColdIndexInvalidArg)
+		}
+	case ColdReadyScanStagePtrHash:
+		if !opts.HasPtrCursor || opts.ResumeColdCount <= 0 || opts.ResumeSpillEpoch == 0 {
+			return fmt.Errorf("statestore/queue: ScanReadyCandidates PtrHash resume requires HasPtrCursor, ResumeColdCount > 0, and ResumeSpillEpoch > 0: %w", ErrColdIndexInvalidArg)
+		}
 	}
 	if opts.MaxScopes <= 0 {
 		return fmt.Errorf("statestore/queue: ScanReadyCandidates MaxScopes %d must be > 0: %w", opts.MaxScopes, ErrColdIndexInvalidArg)

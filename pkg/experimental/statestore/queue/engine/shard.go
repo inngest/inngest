@@ -46,13 +46,19 @@ type SnapshotFile struct {
 const (
 	// SnapshotEngineTagColdIndex is the snapshot engine tag returned when a
 	// Shard is backed by ODirectFIFOWheelStore and PebbleColdIndex.
-	SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v2"
+	SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v3"
 	// SnapshotEngineTagODirectMemIdx is returned when a Shard is backed by
 	// ODirectFIFOWheelStore and MemColdIndex.
-	SnapshotEngineTagODirectMemIdx = "coldqueue-odirect+memidx/v2"
+	SnapshotEngineTagODirectMemIdx = "coldqueue-odirect+memidx/v3"
 	// SnapshotEngineTagMemMemIdx is returned when a Shard is backed by an
 	// in-memory cold store and MemColdIndex (test stores).
-	SnapshotEngineTagMemMemIdx = "coldqueue-mem+memidx/v2"
+	SnapshotEngineTagMemMemIdx = "coldqueue-mem+memidx/v3"
+
+	// Legacy v2 snapshot engine tags accepted by v3 followers during rolling
+	// upgrades because CommitSnapshotInstall migrates v2 snapshots read-only to v3.
+	SnapshotEngineTagColdIndexV2     = "coldqueue-odirect+pebbleidx/v2"
+	SnapshotEngineTagODirectMemIdxV2 = "coldqueue-odirect+memidx/v2"
+	SnapshotEngineTagMemMemIdxV2     = "coldqueue-mem+memidx/v2"
 )
 
 type shardSnapPin struct {
@@ -1579,9 +1585,9 @@ func (s *Shard) ReclaimWAL(ctx context.Context) error {
 // SnapshotEngineTag returns the catchup snapshot format tag for this shard,
 // distinguishing ODirect vs in-memory cold storage and Pebble vs in-memory cold
 // index:
-//   - "coldqueue-odirect+pebbleidx/v2"
-//   - "coldqueue-odirect+memidx/v2"
-//   - "coldqueue-mem+memidx/v2"
+//   - "coldqueue-odirect+pebbleidx/v3"
+//   - "coldqueue-odirect+memidx/v3"
+//   - "coldqueue-mem+memidx/v3"
 //   - "coldqueue-odirect/v1" (or cold.SnapshotEngineTag()) when ColdIndex == nil.
 func (s *Shard) SnapshotEngineTag() string {
 	coldTag := ""
@@ -1596,7 +1602,7 @@ func (s *Shard) SnapshotEngineTag() string {
 		idxTag = tagger.snapshotIndexTag()
 	}
 	base := "coldqueue-odirect"
-	const version = "v2"
+	const version = "v3"
 	if coldTag != "" {
 		if b, _, ok := strings.Cut(coldTag, "/"); ok {
 			base = b
@@ -1607,6 +1613,27 @@ func (s *Shard) SnapshotEngineTag() string {
 		base = "coldqueue-mem"
 	}
 	return base + "+" + idxTag + "/" + version
+}
+
+// AcceptsSnapshotEngineTag reports whether this shard can safely install a
+// catchup snapshot advertised with remoteTag. Exact tag matches and the v2
+// predecessor for the same storage and index backend pair are accepted for
+// rolling upgrades; mismatched backends and unknown or future versions are
+// rejected.
+func (s *Shard) AcceptsSnapshotEngineTag(remoteTag string) bool {
+	localTag := s.SnapshotEngineTag()
+	if remoteTag == localTag {
+		return true
+	}
+	if s.coldIdx == nil {
+		return false
+	}
+	localBase, localVer, okLocal := strings.Cut(localTag, "/")
+	remoteBase, remoteVer, okRemote := strings.Cut(remoteTag, "/")
+	if !okLocal || !okRemote || localBase != remoteBase {
+		return false
+	}
+	return localVer == "v3" && remoteVer == "v2"
 }
 
 // BackgroundError returns the most recent asynchronous storage or commit-apply

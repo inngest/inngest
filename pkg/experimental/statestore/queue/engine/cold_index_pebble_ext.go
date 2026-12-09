@@ -1524,42 +1524,56 @@ func resolvePebblePointerKeyWithIterBudgeted(
 	seekKey *[coldIdxHashKeyLen]byte,
 	ptrHash coldqueue.PointerHash,
 	maxValidEpoch uint64,
+	beforeEpoch uint64,
 	aborted []EpochRange,
 	consumePhysicalKey func() bool,
-) (ptr queue.PointerKey, found bool, hitBudget bool, err error) {
-	encodeColdIdxHashKey(seekKey, ptrHash, maxValidEpoch)
+) (ptr queue.PointerKey, found bool, hitBudget bool, lastExaminedEpoch uint64, err error) {
+	startMaxEpoch := maxValidEpoch
+	if beforeEpoch > 0 {
+		if beforeEpoch <= 1 {
+			return queue.PointerKey{}, false, false, 0, nil
+		}
+		if beforeEpoch-1 < startMaxEpoch {
+			startMaxEpoch = beforeEpoch - 1
+		}
+	}
+	if startMaxEpoch == 0 {
+		return queue.PointerKey{}, false, false, 0, nil
+	}
+	encodeColdIdxHashKey(seekKey, ptrHash, startMaxEpoch)
 	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
 		if !consumePhysicalKey() {
-			return queue.PointerKey{}, false, true, nil
+			return queue.PointerKey{}, false, true, lastExaminedEpoch, nil
 		}
 		pk := it.Key()
 		if len(pk) != coldIdxHashKeyLen || pk[0] != coldIdxPrefixHash || !bytes.Equal(pk[1:17], ptrHash[:]) {
-			return queue.PointerKey{}, false, false, fmt.Errorf("%w: unexpected pointer hash key length %d", ErrColdIndexCorrupt, len(pk))
+			return queue.PointerKey{}, false, false, 0, fmt.Errorf("%w: unexpected pointer hash key length %d", ErrColdIndexCorrupt, len(pk))
 		}
 		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		lastExaminedEpoch = ep
 		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
 			continue
 		}
 		val, valErr := it.ValueAndErr()
 		if valErr != nil {
-			return queue.PointerKey{}, false, false, valErr
+			return queue.PointerKey{}, false, false, 0, valErr
 		}
 		ptrKey, isDel, decErr := decodeColdIdxHashVal(val)
 		if decErr != nil {
-			return queue.PointerKey{}, false, false, decErr
+			return queue.PointerKey{}, false, false, 0, decErr
 		}
 		if isDel {
-			return queue.PointerKey{}, false, false, nil
+			return queue.PointerKey{}, false, false, ep, nil
 		}
 		if err := it.Error(); err != nil {
-			return queue.PointerKey{}, false, false, err
+			return queue.PointerKey{}, false, false, 0, err
 		}
-		return ptrKey, true, false, nil
+		return ptrKey, true, false, ep, nil
 	}
 	if err := it.Error(); err != nil {
-		return queue.PointerKey{}, false, false, err
+		return queue.PointerKey{}, false, false, 0, err
 	}
-	return queue.PointerKey{}, false, false, nil
+	return queue.PointerKey{}, false, false, lastExaminedEpoch, nil
 }
 
 // DeleteReadyKeys physically removes 's' and 'r' records with
@@ -1705,7 +1719,11 @@ func (p *PebbleColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions,
 	var seekKey []byte
 	if opts.HasCursor {
 		var buf [coldIdxReadyPtrKeyLen]byte
-		encodeColdIdxReadyPtrKey(&buf, opts.ScopeL4, opts.AfterMinAtMS, opts.AfterPointerHash, 0)
+		if opts.HasEpochCursor && opts.BeforeEpoch > 1 {
+			encodeColdIdxReadyPtrKey(&buf, opts.ScopeL4, opts.AfterMinAtMS, opts.AfterPointerHash, opts.BeforeEpoch-1)
+		} else {
+			encodeColdIdxReadyPtrKey(&buf, opts.ScopeL4, opts.AfterMinAtMS, opts.AfterPointerHash, 0)
+		}
 		seekKey = buf[:]
 	} else {
 		var buf [coldIdxPrefixLen]byte
@@ -1722,23 +1740,28 @@ func (p *PebbleColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions,
 		Entries: make([]ColdReadyPtrEntry, 0, initCap),
 	}
 	var (
-		curMinAtMS       int64
-		curPtrHash       coldqueue.PointerHash
-		hasCur           bool
-		resolvedCur      bool
-		hasLastCompleted bool
-		lastCompMinAtMS  int64
-		lastCompPtrHash  coldqueue.PointerHash
+		curMinAtMS        int64
+		curPtrHash        coldqueue.PointerHash
+		hasCur            bool
+		resolvedCur       bool
+		lastExaminedEpoch uint64
+		hasLastCompleted  bool
+		lastCompMinAtMS   int64
+		lastCompPtrHash   coldqueue.PointerHash
 	)
 	setNextCursor := func() {
 		if hasLastCompleted {
 			res.HasNextCursor = true
 			res.NextAfterMinAtMS = lastCompMinAtMS
 			res.NextAfterPointerHash = lastCompPtrHash
+			res.HasNextEpochCursor = false
+			res.NextBeforeEpoch = 0
 		} else if opts.HasCursor {
 			res.HasNextCursor = true
 			res.NextAfterMinAtMS = opts.AfterMinAtMS
 			res.NextAfterPointerHash = opts.AfterPointerHash
+			res.HasNextEpochCursor = false
+			res.NextBeforeEpoch = 0
 		}
 	}
 
@@ -1750,18 +1773,45 @@ func (p *PebbleColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions,
 		minAtMS := decodeOrderInt64(pk[17:25])
 		var ptrHash coldqueue.PointerHash
 		copy(ptrHash[:], pk[25:41])
-		if opts.HasCursor && compareReadyPtrSlot(minAtMS, ptrHash, opts.AfterMinAtMS, opts.AfterPointerHash) <= 0 {
-			continue
+		ep := ^binary.BigEndian.Uint64(pk[41:49])
+		if opts.HasCursor {
+			cmp := compareReadyPtrSlot(minAtMS, ptrHash, opts.AfterMinAtMS, opts.AfterPointerHash)
+			if cmp < 0 {
+				continue
+			}
+			if cmp == 0 {
+				if !opts.HasEpochCursor || opts.BeforeEpoch <= 1 || ep >= opts.BeforeEpoch {
+					continue
+				}
+			}
 		}
 		if hasCur && (minAtMS != curMinAtMS || ptrHash != curPtrHash) {
 			hasLastCompleted = true
 			lastCompMinAtMS = curMinAtMS
 			lastCompPtrHash = curPtrHash
+			hasCur = false
+			resolvedCur = false
+			lastExaminedEpoch = 0
 		}
 		if res.PhysicalKeysExamined >= opts.MaxPhysicalKeys {
 			res.HitPhysicalBudget = true
 			res.HasMore = true
-			setNextCursor()
+			if hasCur && !resolvedCur {
+				if lastExaminedEpoch > 1 {
+					res.HasNextCursor = true
+					res.NextAfterMinAtMS = curMinAtMS
+					res.NextAfterPointerHash = curPtrHash
+					res.HasNextEpochCursor = true
+					res.NextBeforeEpoch = lastExaminedEpoch
+				} else {
+					hasLastCompleted = true
+					lastCompMinAtMS = curMinAtMS
+					lastCompPtrHash = curPtrHash
+					setNextCursor()
+				}
+			} else {
+				setNextCursor()
+			}
 			break
 		}
 		res.PhysicalKeysExamined++
@@ -1771,11 +1821,12 @@ func (p *PebbleColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions,
 			curPtrHash = ptrHash
 			hasCur = true
 			resolvedCur = false
+			lastExaminedEpoch = 0
 		}
 		if resolvedCur {
 			continue
 		}
-		ep := ^binary.BigEndian.Uint64(pk[41:49])
+		lastExaminedEpoch = ep
 		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
 			continue
 		}
@@ -1839,18 +1890,13 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 	snap := db.NewSnapshot()
 	defer func() { _ = snap.Close() }()
 
-	rIt, err := snap.NewIter(&pebble.IterOptions{
-		LowerBound: []byte{coldIdxPrefixReadyScope},
-		UpperBound: []byte{coldIdxPrefixReadyScope + 1},
-	})
-	if err != nil {
-		return ColdReadyScanResult{}, err
-	}
-	defer func() { _ = rIt.Close() }()
-
+	var rIt *pebble.Iterator
 	var sIt *pebble.Iterator
 	var hIt *pebble.Iterator
 	defer func() {
+		if rIt != nil {
+			_ = rIt.Close()
+		}
 		if sIt != nil {
 			_ = sIt.Close()
 		}
@@ -1859,20 +1905,6 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 		}
 	}()
 	var hashSeek [coldIdxHashKeyLen]byte
-
-	var ok bool
-	if opts.HasCursor {
-		var seekBuf [coldIdxReadyScopeKeyLen]byte
-		if opts.HasPtrCursor {
-			// Resuming mid-scope: seek inclusively at (AfterMinAtMS, AfterScopeL4).
-			encodeColdIdxReadyScopeKey(&seekBuf, opts.AfterMinAtMS, opts.AfterScopeL4, math.MaxUint64)
-		} else {
-			encodeColdIdxReadyScopeKey(&seekBuf, opts.AfterMinAtMS, opts.AfterScopeL4, 0)
-		}
-		ok = rIt.SeekGE(seekBuf[:])
-	} else {
-		ok = rIt.First()
-	}
 
 	initCap := opts.MaxTotalPointers
 	if initCap > 64 {
@@ -1891,15 +1923,16 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 	}
 
 	var (
-		curMinAtMS       int64
-		curScopeL4       [16]byte
-		hasCur           bool
-		resolvedCur      bool
-		hasLastCompleted bool
-		lastCompMinAtMS  int64
-		lastCompScopeL4  [16]byte
-		scopesAccepted   int
-		stoppedEarly     bool
+		curMinAtMS        int64
+		curScopeL4        [16]byte
+		hasCur            bool
+		resolvedCur       bool
+		lastRExaminedEp   uint64
+		hasLastCompleted  bool
+		lastCompMinAtMS   int64
+		lastCompScopeL4   [16]byte
+		scopesAccepted    int
+		stoppedEarly      bool
 	)
 	setCursorFromLastCompleted := func() {
 		if hasLastCompleted {
@@ -1909,6 +1942,10 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			res.HasNextPtrCursor = false
 			res.NextAfterPtrMinAtMS = 0
 			res.NextAfterPointerHash = coldqueue.PointerHash{}
+			res.NextResumeStage = ColdReadyScanStageNone
+			res.NextBeforeEpoch = 0
+			res.NextResumeColdCount = 0
+			res.NextResumeSpillEpoch = 0
 		} else if opts.HasCursor {
 			res.HasNextCursor = true
 			res.NextAfterMinAtMS = opts.AfterMinAtMS
@@ -1916,7 +1953,361 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			res.HasNextPtrCursor = opts.HasPtrCursor
 			res.NextAfterPtrMinAtMS = opts.AfterPtrMinAtMS
 			res.NextAfterPointerHash = opts.AfterPointerHash
+			res.NextResumeStage = opts.ResumeStage
+			res.NextBeforeEpoch = opts.BeforeEpoch
+			res.NextResumeColdCount = opts.ResumeColdCount
+			res.NextResumeSpillEpoch = opts.ResumeSpillEpoch
 		}
+	}
+
+	ensureHashIter := func() error {
+		if hIt == nil {
+			var iterErr error
+			hIt, iterErr = snap.NewIter(&coldIdxIterOptions)
+			if iterErr != nil {
+				return iterErr
+			}
+		}
+		return nil
+	}
+
+	scanScope := func(
+		rMinAtMS int64,
+		scopeL4 [16]byte,
+		midScopeResume bool,
+		resumeStage ColdReadyScanStage,
+		resumePtrMinAtMS int64,
+		resumePtrHash coldqueue.PointerHash,
+		resumeBeforeEpoch uint64,
+		resumeColdCount int64,
+		resumeSpillEpoch uint64,
+	) (bool, error) {
+		var (
+			scopePtrs         int
+			hasLastSCompleted bool
+			lastSCompMinAtMS  int64
+			lastSCompPtrHash  coldqueue.PointerHash
+		)
+
+		if midScopeResume && resumeStage == ColdReadyScanStagePtrHash {
+			if err := ensureHashIter(); err != nil {
+				return false, err
+			}
+			ptrKey, hasHash, hHitBudget, lastHEp, hErr := resolvePebblePointerKeyWithIterBudgeted(
+				hIt, &hashSeek, resumePtrHash, maxValidEpoch, resumeBeforeEpoch, aborted, consumePhysicalKey,
+			)
+			if hErr != nil {
+				return false, hErr
+			}
+			if hHitBudget {
+				if lastHEp == 1 {
+					return false, fmt.Errorf("%w: live ready pointer %x missing 'h' record", ErrColdIndexCorrupt, resumePtrHash)
+				}
+				nextBefore := resumeBeforeEpoch
+				if lastHEp > 0 {
+					nextBefore = lastHEp
+				}
+				res.HasNextCursor = true
+				res.NextAfterMinAtMS = rMinAtMS
+				res.NextAfterScopeL4 = scopeL4
+				res.HasNextPtrCursor = true
+				res.NextAfterPtrMinAtMS = resumePtrMinAtMS
+				res.NextAfterPointerHash = resumePtrHash
+				res.NextResumeStage = ColdReadyScanStagePtrHash
+				res.NextBeforeEpoch = nextBefore
+				res.NextResumeColdCount = resumeColdCount
+				res.NextResumeSpillEpoch = resumeSpillEpoch
+				return true, nil
+			}
+			if !hasHash {
+				return false, fmt.Errorf("%w: live ready pointer %x missing 'h' record", ErrColdIndexCorrupt, resumePtrHash)
+			}
+			if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != resumePtrHash {
+				return false, fmt.Errorf("%w: ready pointer %x mismatched 'h' record", ErrColdIndexCorrupt, resumePtrHash)
+			}
+			res.Candidates = append(res.Candidates, ColdReadyCandidate{
+				Pointer:     ptrKey,
+				PointerHash: resumePtrHash,
+				MinAtMS:     resumePtrMinAtMS,
+				ColdCount:   resumeColdCount,
+				SpillEpoch:  resumeSpillEpoch,
+			})
+			scopePtrs++
+			hasLastSCompleted = true
+			lastSCompMinAtMS = resumePtrMinAtMS
+			lastSCompPtrHash = resumePtrHash
+			if len(res.Candidates) >= opts.MaxTotalPointers {
+				if scopePtrs < opts.MaxPointersPerScope {
+					res.HasNextCursor = true
+					res.NextAfterMinAtMS = rMinAtMS
+					res.NextAfterScopeL4 = scopeL4
+					res.HasNextPtrCursor = true
+					res.NextAfterPtrMinAtMS = resumePtrMinAtMS
+					res.NextAfterPointerHash = resumePtrHash
+					res.NextResumeStage = ColdReadyScanStageNone
+					return true, nil
+				}
+				return false, nil
+			}
+			if scopePtrs >= opts.MaxPointersPerScope {
+				return false, nil
+			}
+			// Continue scanning 's' strictly after the completed pointer.
+			resumeStage = ColdReadyScanStageNone
+			resumeBeforeEpoch = 0
+		}
+
+		if sIt == nil {
+			var iterErr error
+			sIt, iterErr = snap.NewIter(&coldIdxIterOptions)
+			if iterErr != nil {
+				return false, iterErr
+			}
+		}
+
+		resumingSAtEpoch := midScopeResume && resumeStage == ColdReadyScanStageReadyPtr && resumeBeforeEpoch > 1
+		var sSeek [coldIdxReadyPtrKeyLen]byte
+		if midScopeResume {
+			if resumingSAtEpoch {
+				encodeColdIdxReadyPtrKey(&sSeek, scopeL4, resumePtrMinAtMS, resumePtrHash, resumeBeforeEpoch-1)
+			} else {
+				// Seek strictly after (resumePtrMinAtMS, resumePtrHash).
+				encodeColdIdxReadyPtrKey(&sSeek, scopeL4, resumePtrMinAtMS, resumePtrHash, 0)
+				hasLastSCompleted = true
+				lastSCompMinAtMS = resumePtrMinAtMS
+				lastSCompPtrHash = resumePtrHash
+			}
+		} else {
+			// Seek directly to rMinAtMS so pre-scrub retired 's' tombstones < rMinAtMS are bypassed.
+			var zeroPtrHash coldqueue.PointerHash
+			encodeColdIdxReadyPtrKey(&sSeek, scopeL4, rMinAtMS, zeroPtrHash, math.MaxUint64)
+		}
+
+		var (
+			curSMinAtMS     int64
+			curSPtrHash     coldqueue.PointerHash
+			hasSCur         bool
+			resolvedSCur    bool
+			lastSExaminedEp uint64
+		)
+		for sOK := sIt.SeekPrefixGE(sSeek[:]); sOK; sOK = sIt.Next() {
+			spk := sIt.Key()
+			if len(spk) != coldIdxReadyPtrKeyLen || spk[0] != coldIdxPrefixReadyPtr || !bytes.Equal(spk[1:17], scopeL4[:]) {
+				return false, fmt.Errorf("%w: unexpected ready pointer key length %d", ErrColdIndexCorrupt, len(spk))
+			}
+			sMinAtMS := decodeOrderInt64(spk[17:25])
+			var ptrHash coldqueue.PointerHash
+			copy(ptrHash[:], spk[25:41])
+			sEp := ^binary.BigEndian.Uint64(spk[41:49])
+			if midScopeResume {
+				cmp := compareReadyPtrSlot(sMinAtMS, ptrHash, resumePtrMinAtMS, resumePtrHash)
+				if cmp < 0 {
+					continue
+				}
+				if cmp == 0 {
+					if !resumingSAtEpoch || sEp >= resumeBeforeEpoch {
+						continue
+					}
+				}
+			} else if sMinAtMS < rMinAtMS {
+				continue
+			}
+			if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS {
+				break
+			}
+			if hasSCur && (sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash) {
+				hasLastSCompleted = true
+				lastSCompMinAtMS = curSMinAtMS
+				lastSCompPtrHash = curSPtrHash
+				hasSCur = false
+				resolvedSCur = false
+				lastSExaminedEp = 0
+			}
+			if !consumePhysicalKey() {
+				if hasSCur && !resolvedSCur {
+					if lastSExaminedEp > 1 {
+						res.HasNextCursor = true
+						res.NextAfterMinAtMS = rMinAtMS
+						res.NextAfterScopeL4 = scopeL4
+						res.HasNextPtrCursor = true
+						res.NextAfterPtrMinAtMS = curSMinAtMS
+						res.NextAfterPointerHash = curSPtrHash
+						res.NextResumeStage = ColdReadyScanStageReadyPtr
+						res.NextBeforeEpoch = lastSExaminedEp
+					} else {
+						res.HasNextCursor = true
+						res.NextAfterMinAtMS = rMinAtMS
+						res.NextAfterScopeL4 = scopeL4
+						res.HasNextPtrCursor = true
+						res.NextAfterPtrMinAtMS = curSMinAtMS
+						res.NextAfterPointerHash = curSPtrHash
+						res.NextResumeStage = ColdReadyScanStageNone
+					}
+				} else if hasLastSCompleted {
+					res.HasNextCursor = true
+					res.NextAfterMinAtMS = rMinAtMS
+					res.NextAfterScopeL4 = scopeL4
+					res.HasNextPtrCursor = true
+					res.NextAfterPtrMinAtMS = lastSCompMinAtMS
+					res.NextAfterPointerHash = lastSCompPtrHash
+					res.NextResumeStage = ColdReadyScanStageNone
+				} else {
+					// Budget exhausted right after resolving 'r' before inspecting the first 's' key:
+					// resume directly at this 's' slot without re-scanning 'r'.
+					res.HasNextCursor = true
+					res.NextAfterMinAtMS = rMinAtMS
+					res.NextAfterScopeL4 = scopeL4
+					res.HasNextPtrCursor = true
+					res.NextAfterPtrMinAtMS = sMinAtMS
+					res.NextAfterPointerHash = ptrHash
+					res.NextResumeStage = ColdReadyScanStageReadyPtr
+					res.NextBeforeEpoch = math.MaxUint64
+				}
+				return true, nil
+			}
+			if !hasSCur || sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash {
+				curSMinAtMS = sMinAtMS
+				curSPtrHash = ptrHash
+				hasSCur = true
+				resolvedSCur = false
+				lastSExaminedEp = 0
+			}
+			if resolvedSCur {
+				continue
+			}
+			lastSExaminedEp = sEp
+			if !IsValidColdIdxEpoch(sEp, maxValidEpoch, aborted) {
+				continue
+			}
+			sVal, sValErr := sIt.ValueAndErr()
+			if sValErr != nil {
+				return false, sValErr
+			}
+			coldCount, sDel, sDecErr := decodeColdIdxReadyPtrVal(sVal)
+			if sDecErr != nil {
+				return false, sDecErr
+			}
+			resolvedSCur = true
+			if sDel {
+				hasLastSCompleted = true
+				lastSCompMinAtMS = sMinAtMS
+				lastSCompPtrHash = ptrHash
+				continue
+			}
+			if err := ensureHashIter(); err != nil {
+				return false, err
+			}
+			ptrKey, hasHash, hHitBudget, lastHEp, hErr := resolvePebblePointerKeyWithIterBudgeted(
+				hIt, &hashSeek, ptrHash, maxValidEpoch, 0, aborted, consumePhysicalKey,
+			)
+			if hErr != nil {
+				return false, hErr
+			}
+			if hHitBudget {
+				if lastHEp == 1 {
+					return false, fmt.Errorf("%w: live ready pointer %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
+				}
+				res.HasNextCursor = true
+				res.NextAfterMinAtMS = rMinAtMS
+				res.NextAfterScopeL4 = scopeL4
+				res.HasNextPtrCursor = true
+				res.NextAfterPtrMinAtMS = sMinAtMS
+				res.NextAfterPointerHash = ptrHash
+				res.NextResumeStage = ColdReadyScanStagePtrHash
+				res.NextBeforeEpoch = lastHEp
+				res.NextResumeColdCount = coldCount
+				res.NextResumeSpillEpoch = sEp
+				return true, nil
+			}
+			if !hasHash {
+				return false, fmt.Errorf("%w: live ready pointer %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
+			}
+			if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != ptrHash {
+				return false, fmt.Errorf("%w: ready pointer %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
+			}
+			res.Candidates = append(res.Candidates, ColdReadyCandidate{
+				Pointer:     ptrKey,
+				PointerHash: ptrHash,
+				MinAtMS:     sMinAtMS,
+				ColdCount:   coldCount,
+				SpillEpoch:  sEp,
+			})
+			scopePtrs++
+			hasLastSCompleted = true
+			lastSCompMinAtMS = sMinAtMS
+			lastSCompPtrHash = ptrHash
+			if len(res.Candidates) >= opts.MaxTotalPointers {
+				if scopePtrs < opts.MaxPointersPerScope {
+					res.HasNextCursor = true
+					res.NextAfterMinAtMS = rMinAtMS
+					res.NextAfterScopeL4 = scopeL4
+					res.HasNextPtrCursor = true
+					res.NextAfterPtrMinAtMS = sMinAtMS
+					res.NextAfterPointerHash = ptrHash
+					res.NextResumeStage = ColdReadyScanStageNone
+					return true, nil
+				}
+				break
+			}
+			if scopePtrs >= opts.MaxPointersPerScope {
+				break
+			}
+		}
+		if err := sIt.Error(); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+
+	// Mid-scope resume jumps directly into 's' or 'h' without re-scanning 'r',
+	// then continues 'r' strictly after (AfterMinAtMS, AfterScopeL4).
+	if opts.HasCursor && opts.HasPtrCursor {
+		early, scanErr := scanScope(
+			opts.AfterMinAtMS,
+			opts.AfterScopeL4,
+			true,
+			opts.ResumeStage,
+			opts.AfterPtrMinAtMS,
+			opts.AfterPointerHash,
+			opts.BeforeEpoch,
+			opts.ResumeColdCount,
+			opts.ResumeSpillEpoch,
+		)
+		if scanErr != nil {
+			return ColdReadyScanResult{}, scanErr
+		}
+		if early {
+			if len(res.Candidates) == 0 {
+				res.Candidates = nil
+			}
+			return res, nil
+		}
+		scopesAccepted++
+		hasLastCompleted = true
+		lastCompMinAtMS = opts.AfterMinAtMS
+		lastCompScopeL4 = opts.AfterScopeL4
+	}
+
+	rIt, err = snap.NewIter(&pebble.IterOptions{
+		LowerBound: []byte{coldIdxPrefixReadyScope},
+		UpperBound: []byte{coldIdxPrefixReadyScope + 1},
+	})
+	if err != nil {
+		return ColdReadyScanResult{}, err
+	}
+
+	resumingRAtEpoch := opts.HasCursor && !opts.HasPtrCursor && opts.ResumeStage == ColdReadyScanStageReadyScope && opts.BeforeEpoch > 1
+	var ok bool
+	if opts.HasCursor {
+		var seekBuf [coldIdxReadyScopeKeyLen]byte
+		if resumingRAtEpoch {
+			encodeColdIdxReadyScopeKey(&seekBuf, opts.AfterMinAtMS, opts.AfterScopeL4, opts.BeforeEpoch-1)
+		} else {
+			encodeColdIdxReadyScopeKey(&seekBuf, opts.AfterMinAtMS, opts.AfterScopeL4, 0)
+		}
+		ok = rIt.SeekGE(seekBuf[:])
+	} else {
+		ok = rIt.First()
 	}
 
 	for ; ok; ok = rIt.Next() {
@@ -1927,23 +2318,46 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 		rMinAtMS := decodeOrderInt64(pk[1:9])
 		var scopeL4 [16]byte
 		copy(scopeL4[:], pk[9:25])
+		ep := ^binary.BigEndian.Uint64(pk[25:33])
 		if opts.HasCursor {
 			cmp := compareReadyScopeSlot(rMinAtMS, scopeL4, opts.AfterMinAtMS, opts.AfterScopeL4)
-			if opts.HasPtrCursor {
-				if cmp < 0 {
+			if cmp < 0 {
+				continue
+			}
+			if cmp == 0 {
+				if !resumingRAtEpoch || ep >= opts.BeforeEpoch {
 					continue
 				}
-			} else if cmp <= 0 {
-				continue
 			}
 		}
 		if hasCur && (rMinAtMS != curMinAtMS || scopeL4 != curScopeL4) {
 			hasLastCompleted = true
 			lastCompMinAtMS = curMinAtMS
 			lastCompScopeL4 = curScopeL4
+			hasCur = false
+			resolvedCur = false
+			lastRExaminedEp = 0
 		}
 		if !consumePhysicalKey() {
-			setCursorFromLastCompleted()
+			if hasCur && !resolvedCur {
+				if lastRExaminedEp > 1 {
+					res.HasNextCursor = true
+					res.NextAfterMinAtMS = curMinAtMS
+					res.NextAfterScopeL4 = curScopeL4
+					res.HasNextPtrCursor = false
+					res.NextAfterPtrMinAtMS = 0
+					res.NextAfterPointerHash = coldqueue.PointerHash{}
+					res.NextResumeStage = ColdReadyScanStageReadyScope
+					res.NextBeforeEpoch = lastRExaminedEp
+				} else {
+					hasLastCompleted = true
+					lastCompMinAtMS = curMinAtMS
+					lastCompScopeL4 = curScopeL4
+					setCursorFromLastCompleted()
+				}
+			} else {
+				setCursorFromLastCompleted()
+			}
 			stoppedEarly = true
 			break
 		}
@@ -1952,11 +2366,12 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			curScopeL4 = scopeL4
 			hasCur = true
 			resolvedCur = false
+			lastRExaminedEp = 0
 		}
 		if resolvedCur {
 			continue
 		}
-		ep := ^binary.BigEndian.Uint64(pk[25:33])
+		lastRExaminedEp = ep
 		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
 			continue
 		}
@@ -1996,155 +2411,11 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			break
 		}
 
-		if sIt == nil {
-			sIt, err = snap.NewIter(&coldIdxIterOptions)
-			if err != nil {
-				return ColdReadyScanResult{}, err
-			}
+		early, scanErr := scanScope(rMinAtMS, scopeL4, false, ColdReadyScanStageNone, 0, coldqueue.PointerHash{}, 0, 0, 0)
+		if scanErr != nil {
+			return ColdReadyScanResult{}, scanErr
 		}
-		resumingMidScope := opts.HasCursor && opts.HasPtrCursor && rMinAtMS == opts.AfterMinAtMS && scopeL4 == opts.AfterScopeL4
-		var sSeek [coldIdxReadyPtrKeyLen]byte
-		if resumingMidScope {
-			// Seek strictly after (AfterPtrMinAtMS, AfterPointerHash).
-			encodeColdIdxReadyPtrKey(&sSeek, scopeL4, opts.AfterPtrMinAtMS, opts.AfterPointerHash, 0)
-		} else {
-			// Seek directly to rMinAtMS so pre-scrub retired 's' tombstones < rMinAtMS are bypassed.
-			var zeroPtrHash coldqueue.PointerHash
-			encodeColdIdxReadyPtrKey(&sSeek, scopeL4, rMinAtMS, zeroPtrHash, math.MaxUint64)
-		}
-
-		var (
-			curSMinAtMS       int64
-			curSPtrHash       coldqueue.PointerHash
-			hasSCur           bool
-			resolvedSCur      bool
-			hasLastSCompleted bool
-			lastSCompMinAtMS  int64
-			lastSCompPtrHash  coldqueue.PointerHash
-			scopePtrs         int
-			sHitBudget        bool
-			stoppedMidScope   bool
-		)
-		for sOK := sIt.SeekPrefixGE(sSeek[:]); sOK; sOK = sIt.Next() {
-			spk := sIt.Key()
-			if len(spk) != coldIdxReadyPtrKeyLen || spk[0] != coldIdxPrefixReadyPtr || !bytes.Equal(spk[1:17], scopeL4[:]) {
-				return ColdReadyScanResult{}, fmt.Errorf("%w: unexpected ready pointer key length %d", ErrColdIndexCorrupt, len(spk))
-			}
-			sMinAtMS := decodeOrderInt64(spk[17:25])
-			var ptrHash coldqueue.PointerHash
-			copy(ptrHash[:], spk[25:41])
-			if resumingMidScope {
-				if compareReadyPtrSlot(sMinAtMS, ptrHash, opts.AfterPtrMinAtMS, opts.AfterPointerHash) <= 0 {
-					continue
-				}
-			} else if sMinAtMS < rMinAtMS {
-				continue
-			}
-			if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS {
-				break
-			}
-			if hasSCur && (sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash) {
-				hasLastSCompleted = true
-				lastSCompMinAtMS = curSMinAtMS
-				lastSCompPtrHash = curSPtrHash
-			}
-			if !consumePhysicalKey() {
-				sHitBudget = true
-				break
-			}
-			if !hasSCur || sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash {
-				curSMinAtMS = sMinAtMS
-				curSPtrHash = ptrHash
-				hasSCur = true
-				resolvedSCur = false
-			}
-			if resolvedSCur {
-				continue
-			}
-			sEp := ^binary.BigEndian.Uint64(spk[41:49])
-			if !IsValidColdIdxEpoch(sEp, maxValidEpoch, aborted) {
-				continue
-			}
-			sVal, sValErr := sIt.ValueAndErr()
-			if sValErr != nil {
-				return ColdReadyScanResult{}, sValErr
-			}
-			coldCount, sDel, sDecErr := decodeColdIdxReadyPtrVal(sVal)
-			if sDecErr != nil {
-				return ColdReadyScanResult{}, sDecErr
-			}
-			resolvedSCur = true
-			if sDel {
-				hasLastSCompleted = true
-				lastSCompMinAtMS = sMinAtMS
-				lastSCompPtrHash = ptrHash
-				continue
-			}
-			if hIt == nil {
-				hIt, err = snap.NewIter(&coldIdxIterOptions)
-				if err != nil {
-					return ColdReadyScanResult{}, err
-				}
-			}
-			ptrKey, hasHash, hHitBudget, hErr := resolvePebblePointerKeyWithIterBudgeted(hIt, &hashSeek, ptrHash, maxValidEpoch, aborted, consumePhysicalKey)
-			if hErr != nil {
-				return ColdReadyScanResult{}, hErr
-			}
-			if hHitBudget {
-				sHitBudget = true
-				break
-			}
-			if !hasHash {
-				return ColdReadyScanResult{}, fmt.Errorf("%w: live ready pointer %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
-			}
-			if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != ptrHash {
-				return ColdReadyScanResult{}, fmt.Errorf("%w: ready pointer %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
-			}
-			res.Candidates = append(res.Candidates, ColdReadyCandidate{
-				Pointer:     ptrKey,
-				PointerHash: ptrHash,
-				MinAtMS:     sMinAtMS,
-				ColdCount:   coldCount,
-				SpillEpoch:  sEp,
-			})
-			scopePtrs++
-			hasLastSCompleted = true
-			lastSCompMinAtMS = sMinAtMS
-			lastSCompPtrHash = ptrHash
-			if len(res.Candidates) >= opts.MaxTotalPointers {
-				if scopePtrs < opts.MaxPointersPerScope {
-					res.HasNextCursor = true
-					res.NextAfterMinAtMS = rMinAtMS
-					res.NextAfterScopeL4 = scopeL4
-					res.HasNextPtrCursor = true
-					res.NextAfterPtrMinAtMS = sMinAtMS
-					res.NextAfterPointerHash = ptrHash
-					stoppedMidScope = true
-				}
-				break
-			}
-			if scopePtrs >= opts.MaxPointersPerScope {
-				break
-			}
-		}
-		if err := sIt.Error(); err != nil {
-			return ColdReadyScanResult{}, err
-		}
-		if stoppedMidScope {
-			stoppedEarly = true
-			break
-		}
-		if sHitBudget {
-			if hasLastSCompleted {
-				res.HasNextCursor = true
-				res.NextAfterMinAtMS = rMinAtMS
-				res.NextAfterScopeL4 = scopeL4
-				res.HasNextPtrCursor = true
-				res.NextAfterPtrMinAtMS = lastSCompMinAtMS
-				res.NextAfterPointerHash = lastSCompPtrHash
-			} else {
-				setCursorFromLastCompleted()
-			}
+		if early {
 			stoppedEarly = true
 			break
 		}

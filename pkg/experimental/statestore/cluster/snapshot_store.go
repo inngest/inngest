@@ -74,6 +74,15 @@ type FileSnapshotStore interface {
 	AbortSnapshotInstall()
 }
 
+// SnapshotEngineTagAcceptor is an optional extension of FileSnapshotStore for
+// stores that accept backward-compatible predecessor snapshot formats during
+// rolling upgrades while still advertising their current format tag.
+type SnapshotEngineTagAcceptor interface {
+	// AcceptsSnapshotEngineTag reports whether the local store can safely
+	// install and recover a snapshot whose primary advertised remoteTag.
+	AcceptsSnapshotEngineTag(remoteTag string) bool
+}
+
 // PinnedSnapshotStore is an optional extension of FileSnapshotStore that binds
 // each pinned snapshot to a unique pinID so overlapping catchup sessions always
 // read chunks from their own pinned snapshot files.
