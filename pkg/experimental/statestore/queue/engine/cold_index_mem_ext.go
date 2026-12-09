@@ -597,6 +597,70 @@ func (m *MemColdIndex) ListPointerMetaByScope(opts ColdPointerListOptions, maxVa
 	return out, false, nil
 }
 
+// ListPointerMetaAll returns up to opts.Limit live ColdPointerMeta records
+// across all ScopeL4 values in canonical (ScopeL4 ASC, PointerHash ASC) order.
+func (m *MemColdIndex) ListPointerMetaAll(opts ColdPointerListAllOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ColdPointerMeta, bool, error) {
+	if err := validateColdPointerListAllOptions(&opts); err != nil {
+		return nil, false, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, false, ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 {
+		return nil, false, nil
+	}
+
+	type ptrPair struct {
+		scopeL4 [16]byte
+		ptrHash coldqueue.PointerHash
+	}
+	var pairs []ptrPair
+	for scopeL4, byPtr := range m.ptrMetas {
+		if opts.HasCursor && bytes.Compare(scopeL4[:], opts.CursorAfterScopeL4[:]) < 0 {
+			continue
+		}
+		for h := range byPtr {
+			if opts.HasCursor && scopeL4 == opts.CursorAfterScopeL4 && h.Compare(opts.CursorAfterPointerHash) <= 0 {
+				continue
+			}
+			pairs = append(pairs, ptrPair{scopeL4: scopeL4, ptrHash: h})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if c := bytes.Compare(pairs[i].scopeL4[:], pairs[j].scopeL4[:]); c != 0 {
+			return c < 0
+		}
+		return pairs[i].ptrHash.Compare(pairs[j].ptrHash) < 0
+	})
+
+	var out []ColdPointerMeta
+	for _, pp := range pairs {
+		meta, ok := resolveMemPointerMetaLocked(m.ptrMetas[pp.scopeL4][pp.ptrHash], maxValidEpoch, aborted)
+		if !ok {
+			continue
+		}
+		ptrKey, hasHash := resolveMemPointerKeyLocked(m.ptrKeys[pp.ptrHash], maxValidEpoch, aborted)
+		if !hasHash {
+			return nil, false, fmt.Errorf("%w: live pointer meta %x missing 'h' record", ErrColdIndexCorrupt, pp.ptrHash)
+		}
+		if ptrKey.Scope.L4 != pp.scopeL4 || ptrKey.PointerHash() != pp.ptrHash {
+			return nil, false, fmt.Errorf("%w: pointer meta %x mismatched 'h' record", ErrColdIndexCorrupt, pp.ptrHash)
+		}
+		if opts.ScopeLevel != 0 && !pointerMatchesScopePath(ptrKey, opts.ScopeFilter, opts.ScopeLevel) {
+			continue
+		}
+		if len(out) == opts.Limit {
+			return out, true, nil
+		}
+		meta.Pointer = ptrKey
+		out = append(out, meta)
+	}
+	return out, false, nil
+}
+
 // ScanShallowFIFO returns up to opts.Limit live shallow cold FIFO items in
 // strict (AtMS ASC, ItemIDHash ASC) order for (opts.PointerHash, opts.Lane).
 func (m *MemColdIndex) ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ShallowFIFOItem, error) {
@@ -655,7 +719,8 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 	maxKeys int,
 	maxEpoch uint64,
 	aborted []EpochRange,
-	isDead func(ColdIndexEntry) bool,
+	resolvePtrInfo func(coldqueue.PointerHash) ColdIndexScrubPtrInfo,
+	isDead func(ColdIndexEntry, ColdIndexScrubPtrInfo) bool,
 	stats *ColdIndexScrubStats,
 ) (uint8, []byte, error) {
 	// Phase 2: 'h'
@@ -900,7 +965,7 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 					MutLSN:      effMut,
 					SpillEpoch:  ep,
 					ItemID:      ent.item.Item.ItemID,
-				}) {
+				}, resolvePtrInfo(ent.item.Item.PointerHash)) {
 					delete(byEp, ep)
 					stats.Deleted++
 					continue
@@ -1048,6 +1113,23 @@ func (m *MemColdIndex) appendSnapshotV2SectionsLocked(buf []byte) []byte {
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
 		buf = append(buf, v...)
 	}
+
+	// 4. Optional 'b' checkpoint cut bindings (appended only when non-empty to
+	//    keep v2 fixtures without cut bindings byte-identical).
+	if len(m.cutBindings) > 0 {
+		epochs := make([]uint64, 0, len(m.cutBindings))
+		for ep := range m.cutBindings {
+			epochs = append(epochs, ep)
+		}
+		sort.Slice(epochs, func(i, j int) bool { return epochs[i] < epochs[j] })
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(epochs)))
+		var bVal [coldIdxCutBindingValLen]byte
+		for _, ep := range epochs {
+			buf = binary.LittleEndian.AppendUint64(buf, ep)
+			encodeColdIdxCutBindingVal(&bVal, m.cutBindings[ep])
+			buf = append(buf, bVal[:]...)
+		}
+	}
 	return buf
 }
 
@@ -1057,6 +1139,7 @@ func decodeMemSnapshotV2Sections(
 	ptrKeys map[coldqueue.PointerHash]map[uint64]memPtrKeyEntry,
 	ptrMetas map[[16]byte]map[coldqueue.PointerHash]map[uint64]ColdPointerMeta,
 	shallow map[shallowSlotKey]map[uint64]memShallowEntry,
+	cutBindings map[uint64]ColdCheckpointCutBinding,
 ) (int, uint64, error) {
 	if len(payload)-off < 8 {
 		return 0, 0, fmt.Errorf("%w: truncated scrubSealedEpoch", ErrColdIndexCorrupt)
@@ -1186,5 +1269,62 @@ func decodeMemSnapshotV2Sections(
 			deleted:   isDel,
 		}
 	}
+
+	// 4. Optional 'b' checkpoint cut bindings.
+	if off < len(payload) {
+		if len(payload)-off < 4 {
+			return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding count", ErrColdIndexCorrupt)
+		}
+		bCount := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		for range bCount {
+			if len(payload)-off < 8+coldIdxCutBindingValLen {
+				return 0, 0, fmt.Errorf("%w: truncated checkpoint cut binding record", ErrColdIndexCorrupt)
+			}
+			ep := binary.LittleEndian.Uint64(payload[off : off+8])
+			off += 8
+			b, err := decodeColdIdxCutBindingVal(ep, payload[off:off+coldIdxCutBindingValLen])
+			if err != nil {
+				return 0, 0, err
+			}
+			off += coldIdxCutBindingValLen
+			cutBindings[ep] = b
+		}
+	}
 	return off, scrubSealed, nil
+}
+
+// RecordCheckpointCut records a durable cut binding and advances committedEpoch.
+func (m *MemColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) error {
+	if binding.CutEpoch == 0 || binding.EvictedPtrCount < 0 || binding.EvictedItemCount < 0 || binding.EvictedWheelCount < 0 ||
+		binding.EvictedWheelCount > binding.EvictedItemCount {
+		return fmt.Errorf("statestore/queue: invalid cold index checkpoint cut binding: %w", ErrColdIndexInvalidArg)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrColdIndexClosed
+	}
+	if m.cutBindings == nil {
+		m.cutBindings = make(map[uint64]ColdCheckpointCutBinding)
+	}
+	m.cutBindings[binding.CutEpoch] = binding
+	if binding.CutEpoch > m.committedEpoch {
+		m.committedEpoch = binding.CutEpoch
+	}
+	return nil
+}
+
+// GetCheckpointCut returns the durable cut binding recorded for cutEpoch.
+func (m *MemColdIndex) GetCheckpointCut(cutEpoch uint64) (ColdCheckpointCutBinding, bool, error) {
+	if cutEpoch == 0 {
+		return ColdCheckpointCutBinding{}, false, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ColdCheckpointCutBinding{}, false, ErrColdIndexClosed
+	}
+	b, ok := m.cutBindings[cutEpoch]
+	return b, ok, nil
 }

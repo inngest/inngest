@@ -178,6 +178,28 @@ type ColdPointerListOptions struct {
 	ScopeLevel  uint8
 }
 
+// ColdPointerListAllOptions configures paginated cross-L4 scans over 'p'
+// ordered by (ScopeL4 ASC, PointerHash ASC).
+type ColdPointerListAllOptions struct {
+	HasCursor              bool
+	CursorAfterScopeL4     [16]byte
+	CursorAfterPointerHash coldqueue.PointerHash
+	Limit                  int
+	// Optional scope filter (L1..L4) applied against resolved PointerKey.
+	// When ScopeLevel is 0, all live pointers across the shard are returned.
+	ScopeFilter queue.ScopePath
+	ScopeLevel  uint8
+}
+
+// ColdIndexScrubPtrInfo conveys pointer identity and checkpoint-cut liveness
+// resolved from the scrub step's own read view at (maxEpoch, aborted) without
+// re-entering ColdIndex locks.
+type ColdIndexScrubPtrInfo struct {
+	Pointer        queue.PointerKey
+	HasPointerKey  bool
+	HasLivePtrMeta bool // live 'p' record at (maxEpoch, aborted) with ColdCount > 0
+}
+
 // ShallowFIFOScanOptions configures ordered ScanShallowFIFO reads over 'q'.
 // Items are returned in strict (AtMS ASC, ItemIDHash ASC) order for one
 // (PointerHash, Lane). Time bounds are inclusive [FromMS, UntilMS].
@@ -209,6 +231,17 @@ type ColdIndexScrubStats struct {
 	Scanned int
 	Deleted int
 	Done    bool
+}
+
+// ColdCheckpointCutBinding binds a durable 0x13 checkpoint cut to the exact
+// ColdIndex state flushed for that cut so slim v2 restores verify Aux
+// compatibility beyond an epoch high-water mark.
+type ColdCheckpointCutBinding struct {
+	CutEpoch          uint64
+	CheckpointLSN     uint64
+	EvictedPtrCount   int64
+	EvictedItemCount  int64
+	EvictedWheelCount int64
 }
 
 // ColdIndex is a durable secondary index for cold-spilled queue items, keyed
@@ -247,6 +280,19 @@ type ColdIndex interface {
 		isDead func(ColdIndexEntry) bool,
 	) (ColdIndexScrubStats, error)
 
+	// ScrubStepWithPtrMeta behaves like ScrubStep but resolves pointer identity
+	// ('h') and pointer metadata liveness ('p') at (maxEpoch, aborted) from the
+	// scrub step's own read view before invoking isDead, avoiding re-entrant
+	// ColdIndex calls (which would deadlock MemColdIndex or hit draining errors).
+	ScrubStepWithPtrMeta(
+		ctx context.Context,
+		cursor *ColdIndexScrubCursor,
+		maxKeys int,
+		maxEpoch uint64,
+		aborted []EpochRange,
+		isDead func(ColdIndexEntry, ColdIndexScrubPtrInfo) bool,
+	) (ColdIndexScrubStats, error)
+
 	// GetItem returns the newest valid entry for itemKey with
 	// IsValidColdIdxEpoch(entry.SpillEpoch, maxValidEpoch, aborted).
 	// Callers always pass an explicit maxValidEpoch (0 means no valid epochs).
@@ -269,6 +315,20 @@ type ColdIndex interface {
 	// RecordCommittedEpoch records the latest checkpoint-committed spill epoch
 	// in index metadata (made durable by the subsequent Flush).
 	RecordCommittedEpoch(committedEpoch uint64) error
+
+	// CommittedEpoch returns the latest checkpoint-committed spill epoch
+	// recorded via RecordCommittedEpoch (persisted across reopens/snapshots).
+	CommittedEpoch() uint64
+
+	// RecordCheckpointCut durably binds a 0x13 checkpoint cut (CutEpoch,
+	// CheckpointLSN, and evicted pointer/item/wheel counts) in index storage
+	// and advances CommittedEpoch to at least binding.CutEpoch (made durable
+	// by the subsequent Flush).
+	RecordCheckpointCut(binding ColdCheckpointCutBinding) error
+
+	// GetCheckpointCut returns the durable cut binding recorded for cutEpoch,
+	// or (_, false, nil) if none exists.
+	GetCheckpointCut(cutEpoch uint64) (ColdCheckpointCutBinding, bool, error)
 
 	// BackgroundError returns the most recent asynchronous storage error (e.g.
 	// Pebble flush/compaction error), or nil if none is active.
@@ -302,6 +362,12 @@ type ColdIndex interface {
 	// each record's canonical PointerKey from 'h' in the same read view.
 	// Returns (metas, hasMore, err). opts.Limit <= 0 returns ErrColdIndexInvalidArg.
 	ListPointerMetaByScope(opts ColdPointerListOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ColdPointerMeta, bool, error)
+
+	// ListPointerMetaAll returns up to opts.Limit live ColdPointerMeta records
+	// across all ScopeL4 values in canonical (ScopeL4 ASC, PointerHash ASC)
+	// order, resolving each PointerKey from 'h' in the same read view and
+	// applying optional L1..L4 scope filtering.
+	ListPointerMetaAll(opts ColdPointerListAllOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ColdPointerMeta, bool, error)
 
 	// PutShallowFIFO writes shallow cold FIFO items into 'q' under spillEpoch
 	// and updates MaxWrittenEpoch.
@@ -567,6 +633,16 @@ func validateShallowFIFOKey(k *ShallowFIFOKey) error {
 func validateColdPointerListOptions(opts *ColdPointerListOptions) error {
 	if opts.Limit <= 0 {
 		return fmt.Errorf("statestore/queue: ListPointerMetaByScope limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
+	}
+	if opts.ScopeLevel != 0 && !isValidScopeLevel(opts.ScopeLevel) {
+		return fmt.Errorf("statestore/queue: invalid scope filter level %d: %w", opts.ScopeLevel, ErrColdIndexInvalidArg)
+	}
+	return nil
+}
+
+func validateColdPointerListAllOptions(opts *ColdPointerListAllOptions) error {
+	if opts.Limit <= 0 {
+		return fmt.Errorf("statestore/queue: ListPointerMetaAll limit %d must be > 0: %w", opts.Limit, ErrColdIndexInvalidArg)
 	}
 	if opts.ScopeLevel != 0 && !isValidScopeLevel(opts.ScopeLevel) {
 		return fmt.Errorf("statestore/queue: invalid scope filter level %d: %w", opts.ScopeLevel, ErrColdIndexInvalidArg)

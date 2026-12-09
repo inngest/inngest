@@ -814,6 +814,42 @@ func (p *PebbleColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []Sha
 	return nil
 }
 
+func resolvePebblePtrMetaWithIter(it *pebble.Iterator, seekKey *[coldIdxPtrKeyLen]byte, scopeL4 [16]byte, ptrHash coldqueue.PointerHash, maxValidEpoch uint64, aborted []EpochRange) (ColdPointerMeta, bool, error) {
+	encodeColdIdxPtrKey(seekKey, scopeL4, ptrHash, maxValidEpoch)
+	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxPtrKeyLen || pk[0] != coldIdxPrefixPtr || !bytes.Equal(pk[1:17], scopeL4[:]) {
+			return ColdPointerMeta{}, false, fmt.Errorf("%w: unexpected pointer meta key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		if !bytes.Equal(pk[17:33], ptrHash[:]) {
+			break
+		}
+		ep := ^binary.BigEndian.Uint64(pk[33:41])
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		val, valErr := it.ValueAndErr()
+		if valErr != nil {
+			return ColdPointerMeta{}, false, valErr
+		}
+		meta, decErr := decodeColdIdxPtrVal(ptrHash, ep, val)
+		if decErr != nil {
+			return ColdPointerMeta{}, false, decErr
+		}
+		if meta.deleted {
+			return ColdPointerMeta{}, false, nil
+		}
+		if err := it.Error(); err != nil {
+			return ColdPointerMeta{}, false, err
+		}
+		return meta, true, nil
+	}
+	if err := it.Error(); err != nil {
+		return ColdPointerMeta{}, false, err
+	}
+	return ColdPointerMeta{}, false, nil
+}
+
 func resolvePebblePointerKeyWithIter(it *pebble.Iterator, seekKey *[coldIdxHashKeyLen]byte, ptrHash coldqueue.PointerHash, maxValidEpoch uint64, aborted []EpochRange) (queue.PointerKey, bool, error) {
 	encodeColdIdxHashKey(seekKey, ptrHash, maxValidEpoch)
 	for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
@@ -1074,6 +1110,143 @@ func (p *PebbleColdIndex) ListPointerMetaByScope(opts ColdPointerListOptions, ma
 	return out, false, nil
 }
 
+// ListPointerMetaAll returns up to opts.Limit live ColdPointerMeta records
+// across all ScopeL4 values in canonical (ScopeL4 ASC, PointerHash ASC) order,
+// resolving each canonical PointerKey from 'h' within a single Pebble Snapshot
+// outside p.mu (guarded by activeReadIO).
+func (p *PebbleColdIndex) ListPointerMetaAll(opts ColdPointerListAllOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ColdPointerMeta, bool, error) {
+	if err := validateColdPointerListAllOptions(&opts); err != nil {
+		return nil, false, err
+	}
+
+	db, err := p.enterReadIO()
+	if err != nil {
+		return nil, false, err
+	}
+	defer p.leaveReadIO()
+	if maxValidEpoch == 0 {
+		return nil, false, nil
+	}
+
+	snap := db.NewSnapshot()
+	defer func() { _ = snap.Close() }()
+
+	it, err := snap.NewIter(&pebble.IterOptions{
+		LowerBound: []byte{coldIdxPrefixPtr},
+		UpperBound: []byte{coldIdxPrefixPtr + 1},
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = it.Close() }()
+
+	var hashIt *pebble.Iterator
+	defer func() {
+		if hashIt != nil {
+			_ = hashIt.Close()
+		}
+	}()
+	var hashSeek [coldIdxHashKeyLen]byte
+
+	var ok bool
+	if opts.HasCursor {
+		var seekBuf [coldIdxPtrKeyLen]byte
+		seekBuf[0] = coldIdxPrefixPtr
+		copy(seekBuf[1:17], opts.CursorAfterScopeL4[:])
+		copy(seekBuf[17:33], opts.CursorAfterPointerHash[:])
+		// ^uint64(0) (0xFF*8) sorts strictly after all valid epochs > 0 for this pointer.
+		binary.BigEndian.PutUint64(seekBuf[33:41], ^uint64(0))
+		ok = it.SeekGE(seekBuf[:])
+	} else {
+		ok = it.First()
+	}
+
+	initCap := opts.Limit
+	if initCap > 64 {
+		initCap = 64
+	}
+	out := make([]ColdPointerMeta, 0, initCap)
+	var curScopeL4 [16]byte
+	var curHash coldqueue.PointerHash
+	hasCur := false
+	resolvedCur := false
+
+	for ; ok; ok = it.Next() {
+		pk := it.Key()
+		if len(pk) != coldIdxPtrKeyLen || pk[0] != coldIdxPrefixPtr {
+			return nil, false, fmt.Errorf("%w: unexpected pointer meta key length %d", ErrColdIndexCorrupt, len(pk))
+		}
+		var scopeL4 [16]byte
+		var ptrHash coldqueue.PointerHash
+		copy(scopeL4[:], pk[1:17])
+		copy(ptrHash[:], pk[17:33])
+		if opts.HasCursor {
+			if c := bytes.Compare(scopeL4[:], opts.CursorAfterScopeL4[:]); c < 0 || (c == 0 && ptrHash.Compare(opts.CursorAfterPointerHash) <= 0) {
+				continue
+			}
+		}
+		if !hasCur || scopeL4 != curScopeL4 || ptrHash != curHash {
+			curScopeL4 = scopeL4
+			curHash = ptrHash
+			hasCur = true
+			resolvedCur = false
+		}
+		if resolvedCur {
+			continue
+		}
+		ep := ^binary.BigEndian.Uint64(pk[33:41])
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		val, valErr := it.ValueAndErr()
+		if valErr != nil {
+			return nil, false, valErr
+		}
+		meta, decErr := decodeColdIdxPtrVal(ptrHash, ep, val)
+		if decErr != nil {
+			return nil, false, decErr
+		}
+		resolvedCur = true
+		if meta.deleted {
+			continue
+		}
+		if hashIt == nil {
+			hashIt, err = snap.NewIter(&coldIdxIterOptions)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		ptrKey, hasHash, hErr := resolvePebblePointerKeyWithIter(hashIt, &hashSeek, ptrHash, maxValidEpoch, aborted)
+		if hErr != nil {
+			return nil, false, hErr
+		}
+		if !hasHash {
+			return nil, false, fmt.Errorf("%w: live pointer meta %x missing 'h' record", ErrColdIndexCorrupt, ptrHash)
+		}
+		if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != ptrHash {
+			return nil, false, fmt.Errorf("%w: pointer meta %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
+		}
+		if opts.ScopeLevel != 0 && !pointerMatchesScopePath(ptrKey, opts.ScopeFilter, opts.ScopeLevel) {
+			continue
+		}
+		if len(out) == opts.Limit {
+			if err := it.Error(); err != nil {
+				return nil, false, err
+			}
+			return out, true, nil
+		}
+		meta.Pointer = ptrKey
+		out = append(out, meta)
+	}
+	if err := it.Error(); err != nil {
+		return nil, false, err
+	}
+	if len(out) == 0 {
+		return nil, false, nil
+	}
+	return out, false, nil
+}
+
 // ScanShallowFIFO returns up to opts.Limit live shallow cold FIFO items in
 // strict (AtMS ASC, ItemIDHash ASC) order for (opts.PointerHash, opts.Lane).
 func (p *PebbleColdIndex) ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidEpoch uint64, aborted []EpochRange) ([]ShallowFIFOItem, error) {
@@ -1181,4 +1354,113 @@ func (p *PebbleColdIndex) ScanShallowFIFO(opts ShallowFIFOScanOptions, maxValidE
 		return nil, err
 	}
 	return out, nil
+}
+
+const (
+	coldIdxPrefixCutBinding byte = 'b'
+	coldIdxCutBindingKeyLen      = 1 + 8 // 'b'(1) + ^CutEpoch(8, BE)
+	coldIdxCutBindingValLen      = 32    // CheckpointLSN(8) + EvictedPtrs(8) + EvictedItems(8) + EvictedWheel(8)
+)
+
+func encodeColdIdxCutBindingKey(dst *[coldIdxCutBindingKeyLen]byte, cutEpoch uint64) {
+	dst[0] = coldIdxPrefixCutBinding
+	binary.BigEndian.PutUint64(dst[1:9], ^cutEpoch)
+}
+
+func encodeColdIdxCutBindingVal(dst *[coldIdxCutBindingValLen]byte, b ColdCheckpointCutBinding) {
+	binary.LittleEndian.PutUint64(dst[0:8], b.CheckpointLSN)
+	binary.LittleEndian.PutUint64(dst[8:16], uint64(b.EvictedPtrCount))
+	binary.LittleEndian.PutUint64(dst[16:24], uint64(b.EvictedItemCount))
+	binary.LittleEndian.PutUint64(dst[24:32], uint64(b.EvictedWheelCount))
+}
+
+func decodeColdIdxCutBindingVal(cutEpoch uint64, val []byte) (ColdCheckpointCutBinding, error) {
+	if len(val) != coldIdxCutBindingValLen {
+		return ColdCheckpointCutBinding{}, fmt.Errorf("%w: checkpoint cut binding length %d", ErrColdIndexCorrupt, len(val))
+	}
+	b := ColdCheckpointCutBinding{
+		CutEpoch:          cutEpoch,
+		CheckpointLSN:     binary.LittleEndian.Uint64(val[0:8]),
+		EvictedPtrCount:   int64(binary.LittleEndian.Uint64(val[8:16])),
+		EvictedItemCount:  int64(binary.LittleEndian.Uint64(val[16:24])),
+		EvictedWheelCount: int64(binary.LittleEndian.Uint64(val[24:32])),
+	}
+	if b.EvictedPtrCount < 0 || b.EvictedItemCount < 0 || b.EvictedWheelCount < 0 || b.EvictedWheelCount > b.EvictedItemCount {
+		return ColdCheckpointCutBinding{}, fmt.Errorf("%w: invalid checkpoint cut binding counts", ErrColdIndexCorrupt)
+	}
+	return b, nil
+}
+
+// RecordCheckpointCut durably records a 'b' cut binding key and advances
+// committedEpoch to at least binding.CutEpoch in one atomic batch (made durable
+// by the subsequent Flush).
+func (p *PebbleColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) error {
+	if binding.CutEpoch == 0 || binding.EvictedPtrCount < 0 || binding.EvictedItemCount < 0 || binding.EvictedWheelCount < 0 ||
+		binding.EvictedWheelCount > binding.EvictedItemCount {
+		return fmt.Errorf("statestore/queue: invalid cold index checkpoint cut binding: %w", ErrColdIndexInvalidArg)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.db == nil {
+		return ErrColdIndexClosed
+	}
+
+	var k [coldIdxCutBindingKeyLen]byte
+	var v [coldIdxCutBindingValLen]byte
+	encodeColdIdxCutBindingKey(&k, binding.CutEpoch)
+	encodeColdIdxCutBindingVal(&v, binding)
+
+	p.batch.Reset()
+	if err := p.batch.Set(k[:], v[:], nil); err != nil {
+		p.batch.Reset()
+		return err
+	}
+	newCommitted := p.committedEpoch
+	if binding.CutEpoch > newCommitted {
+		newCommitted = binding.CutEpoch
+	}
+	if newCommitted != p.committedEpoch {
+		var metaBuf [coldIdxMetaValLenV2]byte
+		metaVal := encodeColdIdxMeta(&metaBuf, p.maxWrittenEpoch, newCommitted, p.formatVersion, p.scrubSealedEpoch)
+		if err := p.batch.Set(coldIdxMetaKey, metaVal, nil); err != nil {
+			p.batch.Reset()
+			return err
+		}
+	}
+	if err := p.db.Apply(p.batch, pebble.NoSync); err != nil {
+		p.batch.Reset()
+		return err
+	}
+	p.batch.Reset()
+	p.committedEpoch = newCommitted
+	p.writeSeq++
+	return nil
+}
+
+// GetCheckpointCut returns the durable cut binding recorded for cutEpoch.
+func (p *PebbleColdIndex) GetCheckpointCut(cutEpoch uint64) (ColdCheckpointCutBinding, bool, error) {
+	if cutEpoch == 0 {
+		return ColdCheckpointCutBinding{}, false, nil
+	}
+	db, err := p.enterReadIO()
+	if err != nil {
+		return ColdCheckpointCutBinding{}, false, err
+	}
+	defer p.leaveReadIO()
+
+	var k [coldIdxCutBindingKeyLen]byte
+	encodeColdIdxCutBindingKey(&k, cutEpoch)
+	val, closer, getErr := db.Get(k[:])
+	if errors.Is(getErr, pebble.ErrNotFound) {
+		return ColdCheckpointCutBinding{}, false, nil
+	}
+	if getErr != nil {
+		return ColdCheckpointCutBinding{}, false, getErr
+	}
+	binding, decErr := decodeColdIdxCutBindingVal(cutEpoch, val)
+	_ = closer.Close()
+	if decErr != nil {
+		return ColdCheckpointCutBinding{}, false, decErr
+	}
+	return binding, true, nil
 }

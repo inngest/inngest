@@ -1227,6 +1227,22 @@ func (p *PebbleColdIndex) ScrubStep(
 	aborted []EpochRange,
 	isDead func(ColdIndexEntry) bool,
 ) (ColdIndexScrubStats, error) {
+	if isDead == nil {
+		return p.ScrubStepWithPtrMeta(ctx, cursor, maxKeys, maxEpoch, aborted, nil)
+	}
+	return p.ScrubStepWithPtrMeta(ctx, cursor, maxKeys, maxEpoch, aborted, func(e ColdIndexEntry, _ ColdIndexScrubPtrInfo) bool {
+		return isDead(e)
+	})
+}
+
+func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry, ColdIndexScrubPtrInfo) bool,
+) (ColdIndexScrubStats, error) {
 	if cursor == nil {
 		return ColdIndexScrubStats{}, fmt.Errorf("statestore/queue: nil cold index scrub cursor: %w", ErrColdIndexInvalidArg)
 	}
@@ -1296,6 +1312,60 @@ func (p *PebbleColdIndex) ScrubStep(
 
 	b := db.NewBatch()
 	defer func() { _ = b.Close() }()
+
+	// Pin a single Pebble snapshot for the scrub step so 'h'/'p' resolution for
+	// isDead reads a consistent view at (maxEpoch, aborted) without calling any
+	// public ColdIndex getter (avoiding ErrColdIndexDraining re-entry).
+	var metaSnap *pebble.Snapshot
+	var metaIt *pebble.Iterator
+	var ptrCache map[coldqueue.PointerHash]ColdIndexScrubPtrInfo
+	var metaHashSeek [coldIdxHashKeyLen]byte
+	var metaPtrSeek [coldIdxPtrKeyLen]byte
+	defer func() {
+		if metaIt != nil {
+			_ = metaIt.Close()
+		}
+		if metaSnap != nil {
+			_ = metaSnap.Close()
+		}
+	}()
+	resolvePtrInfo := func(ptrHash coldqueue.PointerHash) (ColdIndexScrubPtrInfo, error) {
+		if ptrCache != nil {
+			if cached, ok := ptrCache[ptrHash]; ok {
+				return cached, nil
+			}
+		} else {
+			ptrCache = make(map[coldqueue.PointerHash]ColdIndexScrubPtrInfo)
+		}
+		if metaSnap == nil {
+			metaSnap = db.NewSnapshot()
+		}
+		if metaIt == nil {
+			var itErr error
+			metaIt, itErr = metaSnap.NewIter(&coldIdxIterOptions)
+			if itErr != nil {
+				return ColdIndexScrubPtrInfo{}, itErr
+			}
+		}
+		var info ColdIndexScrubPtrInfo
+		ptrKey, hasHash, hErr := resolvePebblePointerKeyWithIter(metaIt, &metaHashSeek, ptrHash, maxEpoch, aborted)
+		if hErr != nil {
+			return ColdIndexScrubPtrInfo{}, hErr
+		}
+		if hasHash {
+			info.Pointer = ptrKey
+			info.HasPointerKey = true
+			meta, hasMeta, mErr := resolvePebblePtrMetaWithIter(metaIt, &metaPtrSeek, ptrKey.Scope.L4, ptrHash, maxEpoch, aborted)
+			if mErr != nil {
+				return ColdIndexScrubPtrInfo{}, mErr
+			}
+			if hasMeta && meta.ColdCount > 0 {
+				info.HasLivePtrMeta = true
+			}
+		}
+		ptrCache[ptrHash] = info
+		return info, nil
+	}
 
 	var stats ColdIndexScrubStats
 	nextPhase := cursor.Phase
@@ -1451,8 +1521,16 @@ func (p *PebbleColdIndex) ScrubStep(
 							groupDeletes = append(groupDeletes, bytes.Clone(pk))
 						} else {
 							masked := deleteAll || (maxDeletedMut > 0 && entry.MutLSN <= maxDeletedMut)
-							if masked || (isDead != nil && isDead(entry)) {
+							if masked {
 								groupDeletes = append(groupDeletes, bytes.Clone(pk))
+							} else if isDead != nil {
+								ptrInfo, pErr := resolvePtrInfo(entry.PointerHash)
+								if pErr != nil {
+									return false, pErr
+								}
+								if isDead(entry, ptrInfo) {
+									groupDeletes = append(groupDeletes, bytes.Clone(pk))
+								}
 							}
 						}
 
@@ -1522,17 +1600,23 @@ func (p *PebbleColdIndex) ScrubStep(
 									maxSeenLiveMut = effMut
 								}
 								sawValidInRange = true
-								if isDead != nil && isDead(ColdIndexEntry{
-									ItemIDHash:  qItem.Item.ItemIDHash,
-									GroupID:     qItem.Item.GroupID,
-									PointerHash: qItem.Item.PointerHash,
-									AtMS:        qItem.Item.AtMS,
-									EnqueueLSN:  qItem.Item.EnqueueLSN,
-									MutLSN:      effMut,
-									SpillEpoch:  ep,
-									ItemID:      qItem.Item.ItemID,
-								}) {
-									groupDeletes = append(groupDeletes, bytes.Clone(pk))
+								if isDead != nil {
+									ptrInfo, pErr := resolvePtrInfo(qItem.Item.PointerHash)
+									if pErr != nil {
+										return false, pErr
+									}
+									if isDead(ColdIndexEntry{
+										ItemIDHash:  qItem.Item.ItemIDHash,
+										GroupID:     qItem.Item.GroupID,
+										PointerHash: qItem.Item.PointerHash,
+										AtMS:        qItem.Item.AtMS,
+										EnqueueLSN:  qItem.Item.EnqueueLSN,
+										MutLSN:      effMut,
+										SpillEpoch:  ep,
+										ItemID:      qItem.Item.ItemID,
+									}, ptrInfo) {
+										groupDeletes = append(groupDeletes, bytes.Clone(pk))
+									}
 								}
 							}
 						}
@@ -1790,6 +1874,13 @@ func (p *PebbleColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, a
 // MaxWrittenEpoch returns the highest spill epoch written to this index.
 func (p *PebbleColdIndex) MaxWrittenEpoch() uint64 {
 	return p.maxWrittenEpochAtomic.Load()
+}
+
+func (p *PebbleColdIndex) CommittedEpoch() uint64 {
+	p.mu.RLock()
+	ep := p.committedEpoch
+	p.mu.RUnlock()
+	return ep
 }
 
 // RecordCommittedEpoch updates the persisted committedEpoch field in meta key 'm'.
