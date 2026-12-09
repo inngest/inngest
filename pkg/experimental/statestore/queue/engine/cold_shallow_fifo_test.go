@@ -1556,3 +1556,127 @@ func TestColdShallowFIFO_InspectItemMutatedPositionIgnoresStaleCopy(t *testing.T
 		t.Fatalf("InspectItem(mutated) pos=(%d, exact=%v), want (4, true)", insp.Position, insp.PositionExact)
 	}
 }
+
+// Verifies that GCTombstones uses max(maxDeadLSN, commitLSN) for superseded
+// entries so a replicated cold claim recorded via AddSupersededAt(k, lsn-1, lsn)
+// is never GC'd after MaintainCold advances shallowTombSafeLSN to lsn while
+// persistedCommitLSN was still lsn-1.
+func TestColdShallowFIFO_SupersededGCRespectsCommitLSN(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC))
+	coldFS := sim.NewSimFS(sim.NewRand(1601))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	cold, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+	if err != nil {
+		t.Fatalf("coldqueue.Open: %v", err)
+	}
+	defer func() { _ = cold.Close() }()
+	coldIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/superseded-gc-commitlsn",
+		FS:            vfs.NewMem(),
+		MemTableBytes: 2 << 20,
+	})
+	if err != nil {
+		t.Fatalf("OpenPebbleColdIndex: %v", err)
+	}
+	defer func() { _ = coldIdx.Close() }()
+
+	log := NewLocalLog()
+	log.AutoCommit = true
+	log.AutoPersist = true
+	tbl, err := NewTable(TableOptions{
+		VShard:              16,
+		Log:                 log,
+		Clock:               clk,
+		Cold:                cold,
+		ColdIndex:           coldIdx,
+		MaxKHot:             1,
+		MinKHot:             1,
+		ShallowColdMaxBytes: 32 << 10,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	now := clk.NowMS()
+	ptr := makeScopedPtr(1, 2, 3, 4, 1, 161)
+	gid := makeGroupIDWithTS(now, 16)
+
+	var resps [3]queue.EnqueueResp
+	for i := range 3 {
+		r, enqErr := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			GroupID: gid,
+			ItemID:  []byte(fmt.Sprintf("sgc-%d", i)),
+			AtMS:    now + int64(i+1),
+			Payload: []byte("payload"),
+		})
+		if enqErr != nil {
+			t.Fatalf("Enqueue %d: %v", i, enqErr)
+		}
+		resps[i] = r
+	}
+	// Spill items 1 and 2 into shallow 'q' (item 0 stays hot).
+	if err := tbl.spillPointerUpTo(ptr, 1, tbl.Stats().AppliedLSN); err != nil {
+		t.Fatalf("spillPointerUpTo: %v", err)
+	}
+	if tbl.Stats().ColdItemCount != 2 {
+		t.Fatalf("ColdItemCount = %d, want 2", tbl.Stats().ColdItemCount)
+	}
+
+	// Simulate follower applying replicated cold claim for item 1 at LSN 4
+	// while persistedCommitLSN is still 3: applyClaimLocked records
+	// AddSupersededAt(item1, maxDeadLSN=3, commitLSN=4).
+	claimLSN := tbl.Stats().AppliedLSN + 1 // 4
+	claimMut := Mutation{
+		Op:             OpClaim,
+		Pointer:        ptr,
+		ItemIDHash:     resps[1].ItemIDHash,
+		GroupID:        gid,
+		AtMS:           now + 2,
+		EnqueueLSN:     resps[1].LSN,
+		ExpectedMutLSN: resps[1].LSN,
+		NowMS:          now + 100,
+		LeaseToken:     tbl.leaseTokenPrefix | 1,
+		LeaseExpiresAt: now + 30_000,
+		OwnerID:        [16]byte{1},
+		ItemID:         []byte("sgc-1"),
+		Payload:        []byte("payload"),
+	}
+	if err := tbl.AddReplicated(claimLSN, AppendMutations(nil, []Mutation{claimMut})); err != nil {
+		t.Fatalf("AddReplicated: %v", err)
+	}
+	tbl.committed.Store(claimLSN)
+	// Keep persistedCommitLSN at claimLSN-1 (3) during MaintainCold pass 1.
+	if err := tbl.Apply(claimLSN); err != nil {
+		t.Fatalf("Apply(claim): %v", err)
+	}
+
+	// MaintainCold pass 1 with persisted=3: item 1 has commitLSN=4 > 3 so it is
+	// NOT trimmed yet, and shallowTombSafeLSN advances to 4.
+	if _, err := tbl.MaintainCold(ctx, now+200, claimLSN, 0); err != nil {
+		t.Fatalf("MaintainCold pass 1: %v", err)
+	}
+
+	// GCTombstones with walOldest=claimLSN+10 MUST NOT drop superseded[item1]
+	// (commitLSN=4 == safeLSN=4, NOT < 4).
+	if removed := tbl.GCTombstones(0, claimLSN+10, 0); removed != 0 {
+		t.Fatalf("GCTombstones prematurely removed %d entries", removed)
+	}
+
+	// Advance persistedCommitLSN to claimLSN (4): MaintainCold pass 2 must trim
+	// item 1 cleanly from shallow 'q' (never resurrecting it).
+	tbl.SetPersistedCommitLSN(claimLSN)
+	stats, err := tbl.MaintainCold(ctx, now+300, claimLSN, 0)
+	if err != nil {
+		t.Fatalf("MaintainCold pass 2: %v", err)
+	}
+	if stats.FIFOItemsTrimmed != 1 {
+		t.Fatalf("FIFOItemsTrimmed = %d, want 1", stats.FIFOItemsTrimmed)
+	}
+	if got := tbl.Stats().ColdItemCount; got != 1 {
+		t.Fatalf("ColdItemCount = %d, want 1", got)
+	}
+}

@@ -3,8 +3,11 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -392,6 +395,28 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
 		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasPtrCursor: true, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
 		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyPointersByScope(ColdReadyPtrListOptions{HasEpochCursor: true, BeforeEpoch: 2, Limit: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyPointersByScope(ColdReadyPtrListOptions{HasCursor: true, HasEpochCursor: true, BeforeEpoch: 0, Limit: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, ResumeStage: ColdReadyScanStage(99), MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{ResumeStage: ColdReadyScanStageReadyScope, BeforeEpoch: 2, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, HasPtrCursor: true, ResumeStage: ColdReadyScanStageReadyScope, BeforeEpoch: 2, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, ResumeStage: ColdReadyScanStageReadyScope, BeforeEpoch: 0, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, ResumeStage: ColdReadyScanStageReadyPtr, BeforeEpoch: 2, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, HasPtrCursor: true, ResumeStage: ColdReadyScanStageReadyPtr, BeforeEpoch: 0, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, ResumeStage: ColdReadyScanStagePtrHash, ResumeColdCount: 1, ResumeSpillEpoch: 1, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, HasPtrCursor: true, ResumeStage: ColdReadyScanStagePtrHash, ResumeColdCount: 0, ResumeSpillEpoch: 1, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+		_, err = idx.ScanReadyCandidates(ColdReadyScanOptions{HasCursor: true, HasPtrCursor: true, ResumeStage: ColdReadyScanStagePtrHash, ResumeColdCount: 1, ResumeSpillEpoch: 0, MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, maxValid, aborted)
+		require.ErrorIs(t, err, ErrColdIndexInvalidArg)
 
 		zeroRes, err := idx.ScanReadyCandidates(ColdReadyScanOptions{MaxScopes: 1, MaxPointersPerScope: 1, MaxTotalPointers: 1, MaxPhysicalKeys: 1}, 0, aborted)
 		require.NoError(t, err)
@@ -534,6 +559,10 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 					var hasPtrCursor bool
 					var afterPtrMS int64
 					var afterPtrHash coldqueue.PointerHash
+					var resumeStage ColdReadyScanStage
+					var beforeEpoch uint64
+					var resumeColdCount int64
+					var resumeSpillEpoch uint64
 					var hasWake bool
 					var wakeMS int64
 					for step := 0; step < 32; step++ {
@@ -546,6 +575,10 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 							HasPtrCursor:        hasPtrCursor,
 							AfterPtrMinAtMS:     afterPtrMS,
 							AfterPointerHash:    afterPtrHash,
+							ResumeStage:         resumeStage,
+							BeforeEpoch:         beforeEpoch,
+							ResumeColdCount:     resumeColdCount,
+							ResumeSpillEpoch:    resumeSpillEpoch,
 							MaxScopes:           cfg.maxScopes,
 							MaxPointersPerScope: cfg.maxPtrsPerScope,
 							MaxTotalPointers:    cfg.maxTotal,
@@ -568,6 +601,10 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 						hasPtrCursor = res.HasNextPtrCursor
 						afterPtrMS = res.NextAfterPtrMinAtMS
 						afterPtrHash = res.NextAfterPointerHash
+						resumeStage = res.NextResumeStage
+						beforeEpoch = res.NextBeforeEpoch
+						resumeColdCount = res.NextResumeColdCount
+						resumeSpillEpoch = res.NextResumeSpillEpoch
 					}
 					require.True(t, hasWake)
 					require.Equal(t, int64(3000), wakeMS)
@@ -1552,14 +1589,18 @@ func TestColdIndexReady_PreScrubTombstonesSeekAndCursorProgress(t *testing.T) {
 			var candPages []ColdReadyScanResult
 			var gotCands []ColdReadyCandidate
 			var (
-				hasCur    bool
-				afterMS   int64
-				afterL4   [16]byte
-				hasPtrCur bool
-				afterPMS  int64
-				afterPH   coldqueue.PointerHash
-				sawBudget bool
-				exhausted bool
+				hasCur           bool
+				afterMS          int64
+				afterL4          [16]byte
+				hasPtrCur        bool
+				afterPMS         int64
+				afterPH          coldqueue.PointerHash
+				resumeStage      ColdReadyScanStage
+				beforeEp         uint64
+				resumeColdCount  int64
+				resumeSpillEpoch uint64
+				sawBudget        bool
+				exhausted        bool
 			)
 			for step := 0; step < 32; step++ {
 				res, err := idx.ScanReadyCandidates(ColdReadyScanOptions{
@@ -1569,6 +1610,10 @@ func TestColdIndexReady_PreScrubTombstonesSeekAndCursorProgress(t *testing.T) {
 					HasPtrCursor:        hasPtrCur,
 					AfterPtrMinAtMS:     afterPMS,
 					AfterPointerHash:    afterPH,
+					ResumeStage:         resumeStage,
+					BeforeEpoch:         beforeEp,
+					ResumeColdCount:     resumeColdCount,
+					ResumeSpillEpoch:    resumeSpillEpoch,
 					MaxScopes:           10,
 					MaxPointersPerScope: 10,
 					MaxTotalPointers:    10,
@@ -1592,6 +1637,10 @@ func TestColdIndexReady_PreScrubTombstonesSeekAndCursorProgress(t *testing.T) {
 				hasPtrCur = res.HasNextPtrCursor
 				afterPMS = res.NextAfterPtrMinAtMS
 				afterPH = res.NextAfterPointerHash
+				resumeStage = res.NextResumeStage
+				beforeEp = res.NextBeforeEpoch
+				resumeColdCount = res.NextResumeColdCount
+				resumeSpillEpoch = res.NextResumeSpillEpoch
 			}
 			require.True(t, exhausted, "ScanReadyCandidates must terminate without livelock")
 			require.True(t, sawBudget, "tight MaxPhysicalKeys should trigger HitPhysicalBudget")
@@ -1605,11 +1654,13 @@ func TestColdIndexReady_PreScrubTombstonesSeekAndCursorProgress(t *testing.T) {
 			var listPages []ColdReadyPtrListResult
 			var gotList []ColdReadyPtrEntry
 			var (
-				listHasCur    bool
-				listAfterMS   int64
-				listAfterHash coldqueue.PointerHash
-				listSawBudget bool
-				listDone      bool
+				listHasCur      bool
+				listAfterMS     int64
+				listAfterHash   coldqueue.PointerHash
+				listHasEpochCur bool
+				listBeforeEp    uint64
+				listSawBudget   bool
+				listDone        bool
 			)
 			for step := 0; step < 32; step++ {
 				res, err := idx.ScanReadyPointersByScope(ColdReadyPtrListOptions{
@@ -1617,6 +1668,8 @@ func TestColdIndexReady_PreScrubTombstonesSeekAndCursorProgress(t *testing.T) {
 					HasCursor:        listHasCur,
 					AfterMinAtMS:     listAfterMS,
 					AfterPointerHash: listAfterHash,
+					HasEpochCursor:   listHasEpochCur,
+					BeforeEpoch:      listBeforeEp,
 					Limit:            10,
 					MaxPhysicalKeys:  4,
 				}, 2, nil)
@@ -1635,6 +1688,8 @@ func TestColdIndexReady_PreScrubTombstonesSeekAndCursorProgress(t *testing.T) {
 				listHasCur = true
 				listAfterMS = res.NextAfterMinAtMS
 				listAfterHash = res.NextAfterPointerHash
+				listHasEpochCur = res.HasNextEpochCursor
+				listBeforeEp = res.NextBeforeEpoch
 			}
 			require.True(t, listDone, "ScanReadyPointersByScope must terminate without livelock")
 			require.True(t, listSawBudget)
@@ -2364,5 +2419,424 @@ func TestColdIndexReady_EdgeCasesConcurrencyAndPebbleSnapshot(t *testing.T) {
 		require.Len(t, gotReady.Candidates, 1)
 		require.Equal(t, ptr1, gotReady.Candidates[0].Pointer)
 		require.Equal(t, int64(5), gotReady.Candidates[0].ColdCount)
+	})
+}
+
+type migrationFaultVFS struct {
+	vfs.FS
+	failRenameOnce   bool
+	failRenameSrc    string
+	failRenameDst    string
+	failStatPath     string
+	failStatErr      error
+	renameFaultCount int
+}
+
+func (f *migrationFaultVFS) Rename(oldname, newname string) error {
+	if f.failRenameOnce && oldname == f.failRenameSrc && newname == f.failRenameDst {
+		f.failRenameOnce = false
+		f.renameFaultCount++
+		return errors.New("injected rename fault")
+	}
+	return f.FS.Rename(oldname, newname)
+}
+
+func (f *migrationFaultVFS) Stat(name string) (vfs.FileInfo, error) {
+	if f.failStatErr != nil && name == f.failStatPath {
+		return nil, f.failStatErr
+	}
+	return f.FS.Stat(name)
+}
+
+func TestColdIndex_MigrationBackupRecoveryFaults(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("RenameFailurePreservesBackupAndNextOpenRecoversCommittedEpoch", func(t *testing.T) {
+		baseFS := vfs.NewMem()
+		const dir = "/coldidx-mig-fault"
+		bakDir := dir + ".migrate-bak"
+
+		ptr := makeTestPointerKey(1, 10, 100, 4100, 1, 1, 1)
+		ph := ptr.PointerHash()
+
+		// Create a valid Pebble DB at committed epoch 7 with ready and pointer data.
+		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            baseFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.NoError(t, err)
+		require.NoError(t, idx.WriteSpillBatch(7, ColdSpillBatch{
+			PtrMetas: []ColdPointerMeta{{
+				Pointer:            ptr,
+				ColdCount:          4,
+				ColdFloorMS:        1200,
+				StorageTier:        ColdStorageTierPebble,
+				ShallowTombSafeLSN: 77,
+			}},
+			ReadyPtrs:   []ColdReadyPtrEntry{{ScopeL4: ptr.Scope.L4, MinAtMS: 1200, PointerHash: ph, ColdCount: 4}},
+			ReadyScopes: []ColdReadyScopeEntry{{Scope: ptr.Scope, MinAtMS: 1200}},
+		}))
+		require.NoError(t, idx.RecordCommittedEpoch(7))
+		require.NoError(t, idx.Flush(ctx))
+		require.NoError(t, idx.Close())
+
+		// Simulate an interrupted migration where the live directory is absent
+		// and the valid database sits in .migrate-bak.
+		require.NoError(t, baseFS.Rename(dir, bakDir))
+
+		faultFS := &migrationFaultVFS{
+			FS:             baseFS,
+			failRenameOnce: true,
+			failRenameSrc:  bakDir,
+			failRenameDst:  dir,
+		}
+
+		// First open must propagate the rename failure rather than creating an
+		// empty live DB at epoch 0, and must leave .migrate-bak intact.
+		_, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            faultFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.Error(t, err)
+		require.Equal(t, 1, faultFS.renameFaultCount)
+
+		_, liveStatErr := baseFS.Stat(dir)
+		require.True(t, errors.Is(liveStatErr, os.ErrNotExist), "failed backup restore must not create an empty live directory")
+		_, bakStatErr := baseFS.Stat(bakDir)
+		require.NoError(t, bakStatErr, "migration backup must remain intact after failed restore")
+
+		// Second open (with fault cleared) must restore .migrate-bak and open at
+		// committed epoch 7 with all data intact.
+		recovered, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            faultFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.NoError(t, err)
+		defer func() { _ = recovered.Close() }()
+
+		require.Equal(t, uint64(7), recovered.CommittedEpoch())
+		require.Equal(t, uint64(7), recovered.MaxWrittenEpoch())
+
+		gotMeta, ok, err := recovered.GetPointerMeta(ptr.Scope.L4, ph, 7, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint64(77), gotMeta.ShallowTombSafeLSN)
+
+		gotReady, err := recovered.ScanReadyCandidates(ColdReadyScanOptions{
+			MaxScopes: 4, MaxPointersPerScope: 4, MaxTotalPointers: 4, MaxPhysicalKeys: 32,
+		}, 7, nil)
+		require.NoError(t, err)
+		require.Len(t, gotReady.Candidates, 1)
+		require.Equal(t, ptr, gotReady.Candidates[0].Pointer)
+		require.Equal(t, int64(4), gotReady.Candidates[0].ColdCount)
+
+		_, bakAfterErr := baseFS.Stat(bakDir)
+		require.True(t, errors.Is(bakAfterErr, os.ErrNotExist), "backup should be gone after clean open")
+	})
+
+	t.Run("LiveOpenFailurePreservesBackupUntilOpenSucceeds", func(t *testing.T) {
+		baseFS := vfs.NewMem()
+		const dir = "/coldidx-live-corrupt"
+		bakDir := dir + ".migrate-bak"
+
+		// Create a valid DB at committed epoch 5 and stash it temporarily.
+		idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            baseFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.NoError(t, err)
+		require.NoError(t, idx.RecordCommittedEpoch(5))
+		require.NoError(t, idx.Flush(ctx))
+		require.NoError(t, idx.Close())
+		savedBak := dir + ".saved"
+		require.NoError(t, baseFS.Rename(dir, savedBak))
+
+		// Create a second live DB at dir and corrupt its MANIFEST so openDB fails,
+		// then place the valid backup at .migrate-bak alongside it.
+		liveDB, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            baseFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.NoError(t, err)
+		require.NoError(t, liveDB.Close())
+		liveNames, err := baseFS.List(dir)
+		require.NoError(t, err)
+		corruptedManifest := false
+		for _, name := range liveNames {
+			if len(name) >= len("MANIFEST-") && name[:len("MANIFEST-")] == "MANIFEST-" {
+				mf, cErr := baseFS.Create(baseFS.PathJoin(dir, name), vfs.WriteCategoryUnspecified)
+				require.NoError(t, cErr)
+				_, wErr := mf.Write([]byte("corrupt-manifest-bytes"))
+				require.NoError(t, wErr)
+				require.NoError(t, mf.Close())
+				corruptedManifest = true
+			}
+		}
+		require.True(t, corruptedManifest, "expected MANIFEST file in live Pebble dir")
+		require.NoError(t, baseFS.Rename(savedBak, bakDir))
+
+		// Open must fail AND preserve .migrate-bak untouched.
+		_, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            baseFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.Error(t, err)
+
+		_, bakStatErr := baseFS.Stat(bakDir)
+		require.NoError(t, bakStatErr, "backup must not be deleted when opening live dir fails")
+
+		// Non-ErrNotExist Stat error on live dir must also propagate without deleting backup.
+		statFaultFS := &migrationFaultVFS{
+			FS:           baseFS,
+			failStatPath: dir,
+			failStatErr:  errors.New("injected stat io error"),
+		}
+		_, err = OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            statFaultFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.Error(t, err)
+		_, bakStatErr = baseFS.Stat(bakDir)
+		require.NoError(t, bakStatErr, "backup must not be deleted on live dir Stat error")
+
+		// Removing the broken live dir lets the next open recover .migrate-bak cleanly.
+		require.NoError(t, baseFS.RemoveAll(dir))
+		recovered, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           dir,
+			FS:            baseFS,
+			MemTableBytes: 1 << 20,
+		})
+		require.NoError(t, err)
+		defer func() { _ = recovered.Close() }()
+		require.Equal(t, uint64(5), recovered.CommittedEpoch())
+	})
+}
+
+func TestColdIndexReady_BoundedSubSlotAbortedVersionResume(t *testing.T) {
+	sharedCache := pebble.NewCache(4 << 20)
+	defer sharedCache.Unref()
+
+	const (
+		liveEpoch       uint64 = 1
+		maxAbortedEpoch uint64 = 10
+	)
+	aborted := []EpochRange{{From: 2, To: maxAbortedEpoch}}
+
+	t.Run("ScanReadyPointersByScope_AbortedStackParity", func(t *testing.T) {
+		backends := coldIndexBackends(sharedCache)
+
+		ptrLive := makeTestPointerKey(1, 10, 100, 4200, 1, 1, 1)
+		ptrAllAborted := makeTestPointerKey(1, 10, 100, 4200, 1, 1, 2)
+		ptrAfter := makeTestPointerKey(1, 10, 100, 4200, 1, 1, 3)
+		scopeL4 := ptrLive.Scope.L4
+
+		for _, budget := range []int{1, 2, 3} {
+			t.Run(fmt.Sprintf("MaxPhysicalKeys_%d", budget), func(t *testing.T) {
+				var basePages []ColdReadyPtrListResult
+
+				for bi, b := range backends {
+					idx := b.open(t)
+
+					// Epoch 1: live version for ptrLive (1000) and ptrAfter (1200).
+					require.NoError(t, idx.WriteSpillBatch(liveEpoch, ColdSpillBatch{
+						PtrMetas: []ColdPointerMeta{
+							{Pointer: ptrLive, ColdCount: 7, ColdFloorMS: 1000},
+							{Pointer: ptrAfter, ColdCount: 9, ColdFloorMS: 1200},
+						},
+						ReadyPtrs: []ColdReadyPtrEntry{
+							{ScopeL4: scopeL4, MinAtMS: 1000, PointerHash: ptrLive.PointerHash(), ColdCount: 7},
+							{ScopeL4: scopeL4, MinAtMS: 1200, PointerHash: ptrAfter.PointerHash(), ColdCount: 9},
+						},
+					}))
+
+					// Epochs 2..10 (9 aborted versions ahead of epoch 1 on ptrLive,
+					// plus an all-aborted intermediate slot ptrAllAborted at 1100).
+					for ep := uint64(2); ep <= maxAbortedEpoch; ep++ {
+						require.NoError(t, idx.WriteSpillBatch(ep, ColdSpillBatch{
+							ReadyPtrs: []ColdReadyPtrEntry{
+								{ScopeL4: scopeL4, MinAtMS: 1000, PointerHash: ptrLive.PointerHash(), ColdCount: int64(ep * 10)},
+								{ScopeL4: scopeL4, MinAtMS: 1100, PointerHash: ptrAllAborted.PointerHash(), ColdCount: 1},
+							},
+						}))
+					}
+
+					var (
+						pages          []ColdReadyPtrListResult
+						got            []ColdReadyPtrEntry
+						hasCur         bool
+						afterMS        int64
+						afterHash      coldqueue.PointerHash
+						hasEpochCur    bool
+						beforeEp       uint64
+						totalPhysKeys  int
+						sawEpochCursor bool
+						done           bool
+					)
+					for step := 0; step < 64; step++ {
+						res, err := idx.ScanReadyPointersByScope(ColdReadyPtrListOptions{
+							ScopeL4:          scopeL4,
+							HasCursor:        hasCur,
+							AfterMinAtMS:     afterMS,
+							AfterPointerHash: afterHash,
+							HasEpochCursor:   hasEpochCur,
+							BeforeEpoch:      beforeEp,
+							Limit:            10,
+							MaxPhysicalKeys:  budget,
+						}, maxAbortedEpoch, aborted)
+						require.NoError(t, err)
+						require.LessOrEqual(t, res.PhysicalKeysExamined, budget)
+						totalPhysKeys += res.PhysicalKeysExamined
+						pages = append(pages, res)
+						got = append(got, res.Entries...)
+						if res.HasNextEpochCursor {
+							sawEpochCursor = true
+						}
+						if !res.HasMore {
+							done = true
+							break
+						}
+						require.True(t, res.HasNextCursor, "HasMore=true must emit resume cursor")
+						hasCur = true
+						afterMS = res.NextAfterMinAtMS
+						afterHash = res.NextAfterPointerHash
+						hasEpochCur = res.HasNextEpochCursor
+						beforeEp = res.NextBeforeEpoch
+					}
+					require.True(t, done, "ScanReadyPointersByScope must terminate without livelock")
+					require.True(t, sawEpochCursor, "aborted MVCC stack must trigger intra-slot epoch cursor")
+					require.Len(t, got, 2)
+					require.Equal(t, ptrLive.PointerHash(), got[0].PointerHash)
+					require.Equal(t, int64(7), got[0].ColdCount)
+					require.Equal(t, liveEpoch, got[0].SpillEpoch)
+					require.Equal(t, ptrAfter.PointerHash(), got[1].PointerHash)
+					require.Equal(t, int64(9), got[1].ColdCount)
+					require.Equal(t, liveEpoch, got[1].SpillEpoch)
+					// 10 keys on ptrLive + 9 keys on ptrAllAborted + 1 key on ptrAfter = 20 physical keys total.
+					require.Equal(t, 20, totalPhysKeys, "every physical key must be examined at most once")
+
+					if bi == 0 {
+						basePages = pages
+					} else {
+						require.Equal(t, basePages, pages, "backend %s diverged on ScanReadyPointersByScope", b.name)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("ScanReadyCandidates_AbortedStacksAcrossRSHParity", func(t *testing.T) {
+		backends := coldIndexBackends(sharedCache)
+
+		ptrLive := makeTestPointerKey(1, 10, 100, 4300, 1, 1, 1)
+		ph := ptrLive.PointerHash()
+
+		for _, budget := range []int{1, 2, 3} {
+			t.Run(fmt.Sprintf("MaxPhysicalKeys_%d", budget), func(t *testing.T) {
+				var basePages []ColdReadyScanResult
+
+				for bi, b := range backends {
+					idx := b.open(t)
+
+					// Epoch 1: live versions on 'h'/'p', 's', and 'r'.
+					require.NoError(t, idx.WriteSpillBatch(liveEpoch, ColdSpillBatch{
+						PtrMetas:    []ColdPointerMeta{{Pointer: ptrLive, ColdCount: 11, ColdFloorMS: 1000}},
+						ReadyPtrs:   []ColdReadyPtrEntry{{ScopeL4: ptrLive.Scope.L4, MinAtMS: 1000, PointerHash: ph, ColdCount: 11}},
+						ReadyScopes: []ColdReadyScopeEntry{{Scope: ptrLive.Scope, MinAtMS: 1000}},
+					}))
+
+					// Epochs 2..10: 9 aborted versions on 'h', 9 aborted versions on 's',
+					// AND 9 aborted versions on 'r'.
+					for ep := uint64(2); ep <= maxAbortedEpoch; ep++ {
+						require.NoError(t, idx.WriteSpillBatch(ep, ColdSpillBatch{
+							PtrMetas:    []ColdPointerMeta{{Pointer: ptrLive, ColdCount: int64(ep * 10), ColdFloorMS: 1000}},
+							ReadyPtrs:   []ColdReadyPtrEntry{{ScopeL4: ptrLive.Scope.L4, MinAtMS: 1000, PointerHash: ph, ColdCount: int64(ep * 10)}},
+							ReadyScopes: []ColdReadyScopeEntry{{Scope: ptrLive.Scope, MinAtMS: 1000}},
+						}))
+					}
+
+					var (
+						pages            []ColdReadyScanResult
+						got              []ColdReadyCandidate
+						hasCur           bool
+						afterMS          int64
+						afterL4          [16]byte
+						hasPtrCur        bool
+						afterPMS         int64
+						afterPH          coldqueue.PointerHash
+						resumeStage      ColdReadyScanStage
+						beforeEp         uint64
+						resumeColdCount  int64
+						resumeSpillEpoch uint64
+						totalPhysKeys    int
+						sawStages        = make(map[ColdReadyScanStage]bool)
+						exhausted        bool
+					)
+					for step := 0; step < 64; step++ {
+						res, err := idx.ScanReadyCandidates(ColdReadyScanOptions{
+							HasCursor:           hasCur,
+							AfterMinAtMS:        afterMS,
+							AfterScopeL4:        afterL4,
+							HasPtrCursor:        hasPtrCur,
+							AfterPtrMinAtMS:     afterPMS,
+							AfterPointerHash:    afterPH,
+							ResumeStage:         resumeStage,
+							BeforeEpoch:         beforeEp,
+							ResumeColdCount:     resumeColdCount,
+							ResumeSpillEpoch:    resumeSpillEpoch,
+							MaxScopes:           4,
+							MaxPointersPerScope: 4,
+							MaxTotalPointers:    4,
+							MaxPhysicalKeys:     budget,
+						}, maxAbortedEpoch, aborted)
+						require.NoError(t, err)
+						require.LessOrEqual(t, res.PhysicalKeysExamined, budget)
+						totalPhysKeys += res.PhysicalKeysExamined
+						pages = append(pages, res)
+						got = append(got, res.Candidates...)
+						if res.NextResumeStage != ColdReadyScanStageNone {
+							sawStages[res.NextResumeStage] = true
+						}
+						if res.Exhausted {
+							exhausted = true
+							break
+						}
+						require.True(t, res.HasNextCursor, "non-exhausted scan must emit resume cursor")
+						hasCur = true
+						afterMS = res.NextAfterMinAtMS
+						afterL4 = res.NextAfterScopeL4
+						hasPtrCur = res.HasNextPtrCursor
+						afterPMS = res.NextAfterPtrMinAtMS
+						afterPH = res.NextAfterPointerHash
+						resumeStage = res.NextResumeStage
+						beforeEp = res.NextBeforeEpoch
+						resumeColdCount = res.NextResumeColdCount
+						resumeSpillEpoch = res.NextResumeSpillEpoch
+					}
+					require.True(t, exhausted, "ScanReadyCandidates must terminate without livelock")
+					require.True(t, sawStages[ColdReadyScanStageReadyScope], "expected ReadyScope sub-slot resume")
+					require.True(t, sawStages[ColdReadyScanStageReadyPtr], "expected ReadyPtr sub-slot resume")
+					require.True(t, sawStages[ColdReadyScanStagePtrHash], "expected PtrHash sub-slot resume")
+					require.Len(t, got, 1)
+					require.Equal(t, ptrLive, got[0].Pointer)
+					require.Equal(t, int64(11), got[0].ColdCount)
+					require.Equal(t, liveEpoch, got[0].SpillEpoch)
+					// 10 'r' + 10 's' + 10 'h' = 30 physical keys examined across all pages, zero re-scans!
+					require.Equal(t, 30, totalPhysKeys, "every physical key across 'r', 's', 'h' must be examined at most once")
+
+					if bi == 0 {
+						basePages = pages
+					} else {
+						require.Equal(t, basePages, pages, "backend %s diverged on ScanReadyCandidates", b.name)
+					}
+				}
+			})
+		}
 	})
 }

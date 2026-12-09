@@ -1016,3 +1016,345 @@ func TestQueueShardUnfenceClearsClaimReplayCache(t *testing.T) {
 		return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
 	}, "ReadyHub resync completion after Unfence")
 }
+
+// legacyTagQueueStore wraps a QueueShard without implementing
+// SnapshotEngineTagAcceptor so Replica catchup exercises the exact equality
+// check of an older v2 follower binary while spying on WipeForInstall calls.
+type legacyTagQueueStore struct {
+	shardStore
+	snap      FileSnapshotStore
+	tag       string
+	wipeCalls atomic.Int32
+}
+
+func (s *legacyTagQueueStore) SnapshotEngineTag() string { return s.tag }
+func (s *legacyTagQueueStore) NeedsCatchup() bool        { return s.snap.NeedsCatchup() }
+func (s *legacyTagQueueStore) FlushForSnapshot(ctx context.Context, snapLSN uint64, maxBytesPerSec int64) error {
+	return s.snap.FlushForSnapshot(ctx, snapLSN, maxBytesPerSec)
+}
+func (s *legacyTagQueueStore) PinSnapshot(minSnapLSN uint64) (uint64, []SnapshotFile, func(), error) {
+	return s.snap.PinSnapshot(minSnapLSN)
+}
+func (s *legacyTagQueueStore) ReadSnapshotChunk(family SnapshotFileFamily, name string, off int64, buf []byte) (int, error) {
+	return s.snap.ReadSnapshotChunk(family, name, off, buf)
+}
+func (s *legacyTagQueueStore) WipeForInstall() error {
+	s.wipeCalls.Add(1)
+	return s.snap.WipeForInstall()
+}
+func (s *legacyTagQueueStore) WriteSnapshotChunk(family SnapshotFileFamily, name string, off int64, data []byte) error {
+	return s.snap.WriteSnapshotChunk(family, name, off, data)
+}
+func (s *legacyTagQueueStore) FinalizeSnapshotFile(family SnapshotFileFamily, name string) error {
+	return s.snap.FinalizeSnapshotFile(family, name)
+}
+func (s *legacyTagQueueStore) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
+	return s.snap.ResetFromSnapshot(term, snapLSN, prefixHash)
+}
+func (s *legacyTagQueueStore) AbortSnapshotInstall() {
+	s.snap.AbortSnapshotInstall()
+}
+
+// tagOverrideQueueStore wraps *QueueShard while overriding SnapshotEngineTag
+// and tracking WipeForInstall calls (preserving SnapshotEngineTagAcceptor).
+type tagOverrideQueueStore struct {
+	*QueueShard
+	tag       string
+	wipeCalls atomic.Int32
+}
+
+func (s *tagOverrideQueueStore) SnapshotEngineTag() string {
+	if s.tag != "" {
+		return s.tag
+	}
+	return s.QueueShard.SnapshotEngineTag()
+}
+
+func (s *tagOverrideQueueStore) WipeForInstall() error {
+	s.wipeCalls.Add(1)
+	return s.QueueShard.WipeForInstall()
+}
+
+func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
+	// Ensure legacyTagQueueStore does not implement SnapshotEngineTagAcceptor.
+	var _ FileSnapshotStore = (*legacyTagQueueStore)(nil)
+	if _, ok := any(&legacyTagQueueStore{}).(SnapshotEngineTagAcceptor); ok {
+		t.Fatal("legacyTagQueueStore must not implement SnapshotEngineTagAcceptor")
+	}
+
+	setupPrimaryWithItems := func(
+		t *testing.T,
+		ctx context.Context,
+		clk *sim.SimClock,
+		coord Coordinator,
+		tbl *Table,
+		mt *MemTransport,
+		shardID uint32,
+		primaryID, pAddr string,
+		seed uint64,
+		usePebble bool,
+		tagOverride string,
+	) (*QueueShard, *Replica, []string) {
+		t.Helper()
+		pQS, _, pWC := openTestQueueShard(t, clk, shardID, seed, usePebble, func(cfg *QueueShardConfig) {
+			cfg.MaxKHot = 2
+			cfg.MinKHot = 1
+			cfg.OverlayBytes = 2 << 20
+		})
+		var store shardStore = pQS
+		if tagOverride != "" {
+			store = &tagOverrideQueueStore{QueueShard: pQS, tag: tagOverride}
+		}
+		pRep, err := NewReplica(ReplicaConfig{
+			ShardID:           shardID,
+			Kind:              ShardKindQueue,
+			NodeID:            primaryID,
+			BootID:            "boot-" + primaryID,
+			SelfAddr:          pAddr,
+			Clock:             clk,
+			WALCoord:          pWC,
+			Coordinator:       coord,
+			Transport:         mt.Client(pAddr),
+			Store:             store,
+			CatchupChunkBytes: 16 << 10,
+		})
+		require.NoError(t, err)
+		t.Cleanup(pRep.Stop)
+		mt.Register(pAddr, pRep.HandleRPC)
+
+		require.NoError(t, pRep.ApplyTable(ctx, tbl))
+		pRep.OnReportAck(clk.MonoNow(), 30*time.Second, clk.NowMS())
+		require.Equal(t, ModePrimary, pRep.Mode())
+
+		ptr := queueTestPtr(7, 70, 700)
+		gid := queueTestGroupID(7)
+		now := clk.NowMS()
+		payload := make([]byte, 256)
+		for i := range payload {
+			payload[i] = byte((i % 251) + 1)
+		}
+		itemIDs := make([]string, 0, 8)
+		for i := 1; i <= 8; i++ {
+			id := fmt.Sprintf("primary-item-%03d", i)
+			itemIDs = append(itemIDs, id)
+			require.NoError(t, pQS.WithTable(func(qTbl *queueengine.Table) error {
+				_, opErr := qTbl.Enqueue(ctx, stqueue.EnqueueReq{
+					Pointer: ptr,
+					ItemID:  []byte(id),
+					GroupID: gid,
+					AtMS:    now + int64(i)*1000,
+					Payload: payload,
+				})
+				return opErr
+			}))
+		}
+		_, pDur, _, _ := pQS.WALState()
+		require.NoError(t, pQS.FlushForSnapshot(ctx, pDur, 0))
+		return pQS, pRep, itemIDs
+	}
+
+	t.Run("LegacyV2FollowerRejectsV3PrimaryBeforeWipe", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_766_100_000, 0))
+		coord, tbl, shardID, primaryID, followerID := prereqTwoNodeKVTable(t, clk)
+		mt := NewMemTransport(clk)
+		pAddr := primaryID + ":9000"
+		fAddr := followerID + ":9000"
+
+		pQS, _, _ := setupPrimaryWithItems(t, ctx, clk, coord, tbl, mt, shardID, primaryID, pAddr, 9601, true, "")
+		require.Equal(t, queueengine.SnapshotEngineTagColdIndex, pQS.SnapshotEngineTag())
+
+		// Open follower with a dedicated coldFS and seed local flushed data so
+		// we verify local files and items remain completely untouched on refusal.
+		walFS := sim.NewSimFS(sim.NewRand(96021))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.Close() })
+		fWC := wal.NewNodeWALCoordinator(w, clk)
+		t.Cleanup(func() { _ = fWC.Close() })
+
+		coldFS := sim.NewSimFS(sim.NewRand(96022))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+		coldStore, err := coldqueue.Open(coldqueue.Options{
+			FS:                    coldFS,
+			Clock:                 clk,
+			SyncIO:                true,
+			PromoteThresholdBytes: 64 << 10,
+			MaxStagingBytes:       256 << 10,
+		})
+		require.NoError(t, err)
+		idxFS := vfs.NewMem()
+		pIdx, err := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
+			Dir:           "/legacy-v2-follower-idx",
+			FS:            idxFS,
+			MemTableBytes: 512 << 10,
+		})
+		require.NoError(t, err)
+
+		fQS, err := OpenQueueShard(QueueShardConfig{
+			ShardID:        shardID,
+			VShard:         coldqueue.VShardID(shardID),
+			Clock:          clk,
+			WALCoord:       fWC,
+			WAL:            w,
+			ColdStore:      coldStore,
+			ColdIndex:      pIdx,
+			StartFenced:    false,
+			CommitTracking: false,
+			MaxKHot:        2,
+			MinKHot:        1,
+			OverlayBytes:   2 << 20,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = fQS.Close() })
+
+		// Seed local items and flush them to cold files + PebbleColdIndex before catchup.
+		localPtr := queueTestPtr(9, 90, 900)
+		localGID := queueTestGroupID(9)
+		localItemID := "local-follower-item-001"
+		for i := 1; i <= 4; i++ {
+			id := fmt.Sprintf("local-follower-item-%03d", i)
+			require.NoError(t, fQS.WithTable(func(qTbl *queueengine.Table) error {
+				_, opErr := qTbl.Enqueue(ctx, stqueue.EnqueueReq{
+					Pointer: localPtr,
+					ItemID:  []byte(id),
+					GroupID: localGID,
+					AtMS:    clk.NowMS() + int64(i)*1000,
+					Payload: []byte("local-follower-payload"),
+				})
+				return opErr
+			}))
+		}
+		_, fDur, _, _ := fQS.WALState()
+		require.NoError(t, fQS.FlushForSnapshot(ctx, fDur, 0))
+		coldFilesBefore, err := coldFS.List()
+		require.NoError(t, err)
+		require.NotEmpty(t, coldFilesBefore)
+
+		legacyStore := &legacyTagQueueStore{
+			shardStore: fQS,
+			snap:       fQS,
+			tag:        queueengine.SnapshotEngineTagColdIndexV2,
+		}
+		fRep, err := NewReplica(ReplicaConfig{
+			ShardID:           shardID,
+			Kind:              ShardKindQueue,
+			NodeID:            followerID,
+			BootID:            "boot-" + followerID,
+			SelfAddr:          fAddr,
+			Clock:             clk,
+			WALCoord:          fWC,
+			Coordinator:       coord,
+			Transport:         mt.Client(fAddr),
+			Store:             legacyStore,
+			CatchupChunkBytes: 16 << 10,
+		})
+		require.NoError(t, err)
+		t.Cleanup(fRep.Stop)
+		mt.Register(fAddr, fRep.HandleRPC)
+		require.NoError(t, fRep.ApplyTable(ctx, tbl))
+
+		catchupFS := sim.NewSimFS(sim.NewRand(96023))
+		err = fRep.RunFullCatchup(ctx, pAddr, catchupFS)
+		require.ErrorIs(t, err, ErrSnapshotEngineMismatch)
+		require.Zero(t, legacyStore.wipeCalls.Load(), "legacy v2 follower must reject v3 snapshot before WipeForInstall")
+
+		// Local cold files and items must remain untouched.
+		coldFilesAfter, err := coldFS.List()
+		require.NoError(t, err)
+		require.Equal(t, coldFilesBefore, coldFilesAfter)
+		require.False(t, fQS.NeedsCatchup())
+		var got stqueue.StoredItem
+		require.NoError(t, fQS.WithTable(func(qTbl *queueengine.Table) error {
+			var gErr error
+			got, gErr = qTbl.GetItem(ctx, stqueue.HashItemID([]byte(localItemID)))
+			return gErr
+		}))
+		require.Equal(t, []byte(localItemID), got.ItemID)
+	})
+
+	t.Run("V3FollowerAcceptsV2PrimaryAndRejectsV4OrMismatchedBackendBeforeWipe", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
+		coord, tbl, shardID, primaryID, followerID := prereqTwoNodeKVTable(t, clk)
+		mt := NewMemTransport(clk)
+		pAddr := primaryID + ":9000"
+		fAddr := followerID + ":9000"
+
+		// Primary advertises v2 tag (rolling upgrade v2 primary -> v3 follower).
+		_, _, itemIDs := setupPrimaryWithItems(
+			t, ctx, clk, coord, tbl, mt, shardID, primaryID, pAddr, 9611, true, queueengine.SnapshotEngineTagColdIndexV2,
+		)
+
+		fQS, _, fWC := openTestQueueShard(t, clk, shardID, 9612, true, func(cfg *QueueShardConfig) {
+			cfg.MaxKHot = 2
+			cfg.MinKHot = 1
+			cfg.OverlayBytes = 2 << 20
+		})
+		require.Equal(t, queueengine.SnapshotEngineTagColdIndex, fQS.SnapshotEngineTag())
+		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndex))
+		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndexV2))
+		require.False(t, fQS.AcceptsSnapshotEngineTag("coldqueue-odirect+pebbleidx/v4"))
+		require.False(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagODirectMemIdx))
+
+		fRep, err := NewReplica(ReplicaConfig{
+			ShardID:           shardID,
+			NodeID:            followerID,
+			BootID:            "boot-" + followerID,
+			SelfAddr:          fAddr,
+			Clock:             clk,
+			WALCoord:          fWC,
+			Coordinator:       coord,
+			Transport:         mt.Client(fAddr),
+			Store:             fQS,
+			CatchupChunkBytes: 16 << 10,
+		})
+		require.NoError(t, err)
+		t.Cleanup(fRep.Stop)
+		mt.Register(fAddr, fRep.HandleRPC)
+		require.NoError(t, fRep.ApplyTable(ctx, tbl))
+
+		catchupFS := sim.NewSimFS(sim.NewRand(9613))
+		require.NoError(t, fRep.RunFullCatchup(ctx, pAddr, catchupFS))
+		require.False(t, fQS.NeedsCatchup())
+		require.Equal(t, int64(len(itemIDs)), fQS.Table().Stats().BacklogSize)
+
+		// Now test incompatible tags (unknown v4 and mismatched memidx) are rejected BEFORE WipeForInstall.
+		for idx, badPrimaryTag := range []string{
+			"coldqueue-odirect+pebbleidx/v4",
+			queueengine.SnapshotEngineTagODirectMemIdx,
+		} {
+			clkBad := sim.NewSimClock(time.Unix(1_766_300_000+int64(idx)*1000, 0))
+			cBad, tblBad, sidBad, pIDBad, fIDBad := prereqTwoNodeKVTable(t, clkBad)
+			mtBad := NewMemTransport(clkBad)
+			pAddrBad := pIDBad + ":9000"
+			fAddrBad := fIDBad + ":9000"
+
+			setupPrimaryWithItems(t, ctx, clkBad, cBad, tblBad, mtBad, sidBad, pIDBad, pAddrBad, uint64(9620+idx*2), true, badPrimaryTag)
+
+			fQSBad, _, fWCBad := openTestQueueShard(t, clkBad, sidBad, uint64(9621+idx*2), true, nil)
+			spyFollower := &tagOverrideQueueStore{QueueShard: fQSBad}
+			fRepBad, err := NewReplica(ReplicaConfig{
+				ShardID:           sidBad,
+				Kind:              ShardKindQueue,
+				NodeID:            fIDBad,
+				BootID:            "boot-" + fIDBad,
+				SelfAddr:          fAddrBad,
+				Clock:             clkBad,
+				WALCoord:          fWCBad,
+				Coordinator:       cBad,
+				Transport:         mtBad.Client(fAddrBad),
+				Store:             spyFollower,
+				CatchupChunkBytes: 16 << 10,
+			})
+			require.NoError(t, err)
+			t.Cleanup(fRepBad.Stop)
+			mtBad.Register(fAddrBad, fRepBad.HandleRPC)
+			require.NoError(t, fRepBad.ApplyTable(ctx, tblBad))
+
+			err = fRepBad.RunFullCatchup(ctx, pAddrBad, sim.NewSimFS(sim.NewRand(uint64(9630+idx))))
+			require.ErrorIs(t, err, ErrSnapshotEngineMismatch, "expected mismatch for primary tag %q", badPrimaryTag)
+			require.Zero(t, spyFollower.wipeCalls.Load(), "incompatible primary tag %q must be rejected before WipeForInstall", badPrimaryTag)
+		}
+	})
+}

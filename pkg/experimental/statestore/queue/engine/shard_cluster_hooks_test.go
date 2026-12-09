@@ -973,8 +973,27 @@ func TestQueueShard_FlushForSnapshotPinConcurrentSpillAndEngineTags(t *testing.T
 		if err != nil {
 			t.Fatalf("OpenShard pebble: %v", err)
 		}
-		if got := shPebble.SnapshotEngineTag(); got != SnapshotEngineTagColdIndex {
-			t.Fatalf("odirect+pebble tag = %q, want %q", got, SnapshotEngineTagColdIndex)
+		if got := shPebble.SnapshotEngineTag(); got != SnapshotEngineTagColdIndex || !strings.HasSuffix(got, "/v3") {
+			t.Fatalf("odirect+pebble tag = %q, want %q (v3)", got, SnapshotEngineTagColdIndex)
+		}
+		if !shPebble.AcceptsSnapshotEngineTag(SnapshotEngineTagColdIndex) {
+			t.Fatalf("pebble v3 shard must accept matching v3 tag")
+		}
+		if !shPebble.AcceptsSnapshotEngineTag(SnapshotEngineTagColdIndexV2) {
+			t.Fatalf("pebble v3 shard must accept matching v2 predecessor tag")
+		}
+		for _, badTag := range []string{
+			SnapshotEngineTagODirectMemIdx,
+			SnapshotEngineTagODirectMemIdxV2,
+			SnapshotEngineTagMemMemIdx,
+			"coldqueue-odirect+pebbleidx/v4",
+			"coldqueue-odirect+pebbleidx/v1",
+			coldqueue.SnapshotEngineTagODirect,
+			"",
+		} {
+			if shPebble.AcceptsSnapshotEngineTag(badTag) {
+				t.Fatalf("pebble v3 shard must reject incompatible tag %q", badTag)
+			}
 		}
 		_ = shPebble.Close()
 
@@ -986,8 +1005,14 @@ func TestQueueShard_FlushForSnapshotPinConcurrentSpillAndEngineTags(t *testing.T
 		if err != nil {
 			t.Fatalf("OpenShard memidx: %v", err)
 		}
-		if got := shMemIdx.SnapshotEngineTag(); got != SnapshotEngineTagODirectMemIdx {
-			t.Fatalf("odirect+memidx tag = %q, want %q", got, SnapshotEngineTagODirectMemIdx)
+		if got := shMemIdx.SnapshotEngineTag(); got != SnapshotEngineTagODirectMemIdx || !strings.HasSuffix(got, "/v3") {
+			t.Fatalf("odirect+memidx tag = %q, want %q (v3)", got, SnapshotEngineTagODirectMemIdx)
+		}
+		if !shMemIdx.AcceptsSnapshotEngineTag(SnapshotEngineTagODirectMemIdx) || !shMemIdx.AcceptsSnapshotEngineTag(SnapshotEngineTagODirectMemIdxV2) {
+			t.Fatalf("odirect+memidx v3 shard must accept v3 and v2 matching tags")
+		}
+		if shMemIdx.AcceptsSnapshotEngineTag(SnapshotEngineTagColdIndex) || shMemIdx.AcceptsSnapshotEngineTag(SnapshotEngineTagColdIndexV2) || shMemIdx.AcceptsSnapshotEngineTag("coldqueue-odirect+memidx/v4") {
+			t.Fatalf("odirect+memidx v3 shard must reject mismatched backend or unknown v4 tag")
 		}
 		_ = shMemIdx.Close()
 
@@ -996,8 +1021,14 @@ func TestQueueShard_FlushForSnapshotPinConcurrentSpillAndEngineTags(t *testing.T
 		if err != nil {
 			t.Fatalf("OpenShard mem+memidx: %v", err)
 		}
-		if got := shMemBoth.SnapshotEngineTag(); got != SnapshotEngineTagMemMemIdx {
-			t.Fatalf("mem+memidx tag = %q, want %q", got, SnapshotEngineTagMemMemIdx)
+		if got := shMemBoth.SnapshotEngineTag(); got != SnapshotEngineTagMemMemIdx || !strings.HasSuffix(got, "/v3") {
+			t.Fatalf("mem+memidx tag = %q, want %q (v3)", got, SnapshotEngineTagMemMemIdx)
+		}
+		if !shMemBoth.AcceptsSnapshotEngineTag(SnapshotEngineTagMemMemIdx) || !shMemBoth.AcceptsSnapshotEngineTag(SnapshotEngineTagMemMemIdxV2) {
+			t.Fatalf("mem+memidx v3 shard must accept v3 and v2 matching tags")
+		}
+		if shMemBoth.AcceptsSnapshotEngineTag(SnapshotEngineTagODirectMemIdxV2) || shMemBoth.AcceptsSnapshotEngineTag("coldqueue-mem+memidx/v4") {
+			t.Fatalf("mem+memidx v3 shard must reject mismatched backend or unknown v4 tag")
 		}
 		_ = shMemBoth.Close()
 
@@ -1011,6 +1042,12 @@ func TestQueueShard_FlushForSnapshotPinConcurrentSpillAndEngineTags(t *testing.T
 		}
 		if got := shNoIdx.SnapshotEngineTag(); got != coldqueue.SnapshotEngineTagODirect {
 			t.Fatalf("odirect-only tag = %q, want %q", got, coldqueue.SnapshotEngineTagODirect)
+		}
+		if !shNoIdx.AcceptsSnapshotEngineTag(coldqueue.SnapshotEngineTagODirect) {
+			t.Fatalf("odirect-only shard must accept its own tag")
+		}
+		if shNoIdx.AcceptsSnapshotEngineTag(SnapshotEngineTagColdIndex) || shNoIdx.AcceptsSnapshotEngineTag(SnapshotEngineTagColdIndexV2) {
+			t.Fatalf("odirect-only shard must reject coldidx tags")
 		}
 		_ = shNoIdx.Close()
 	})

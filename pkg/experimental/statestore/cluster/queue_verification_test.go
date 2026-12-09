@@ -1696,6 +1696,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		walFS := sim.NewSimFS(sim.NewRand(8801))
 		coldFS := sim.NewSimFS(sim.NewRand(8802))
 		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+		coldIdxDir := t.TempDir()
 
 		openFollower := func(wFS, cFS *sim.SimFS) (*QueueShard, *wal.WAL, *wal.NodeWALCoordinator, coldqueue.ColdQueueStore) {
 			w, err := wal.Open(wFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
@@ -1709,13 +1710,18 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 				MaxStagingBytes:       128 << 10,
 			})
 			require.NoError(t, err)
+			coldIdx, err := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
+				Dir:           coldIdxDir,
+				MemTableBytes: 2 << 20,
+			})
+			require.NoError(t, err)
 			qs, err := OpenQueueShard(QueueShardConfig{
 				ShardID:        shardID,
 				VShard:         coldqueue.VShardID(shardID),
 				Clock:          clk,
 				WALCoord:       wc,
 				ColdStore:      coldStore,
-				ColdIndex:      queueengine.NewMemColdIndex(),
+				ColdIndex:      coldIdx,
 				StartFenced:    true,
 				CommitTracking: true,
 				DeferApply:     true,

@@ -1839,3 +1839,135 @@ func TestColdIndex_ScrubPrunesSupersededCutBindings(t *testing.T) {
 		})
 	}
 }
+
+type preResolveSpillColdIndex struct {
+	ColdIndex
+	onGetItem func(itemKey queue.ItemKey)
+}
+
+func (w *preResolveSpillColdIndex) GetItem(itemKey queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) (ColdIndexEntry, bool, error) {
+	if w.onGetItem != nil {
+		w.onGetItem(itemKey)
+	}
+	return w.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
+}
+
+// Verifies that when an item in a multi-claim replicated batch is still hot
+// during collectApplyColdNeedsLocked and spills to ColdIndex before
+// resolveApplyColdOffLock samples spillSeq, the optimistic apply path detects
+// resolved.spillSeq != spillSeqBefore, retries, and leases every item instead
+// of silently skipping the newly spilled item.
+func TestApply_OptimisticPreflightDetectsConcurrentSpillBeforeResolve(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC))
+
+	coldFS := sim.NewSimFS(sim.NewRand(9901))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	cold, err := coldqueue.Open(coldqueue.Options{
+		FS:                    coldFS,
+		Clock:                 clk,
+		SyncIO:                true,
+		PromoteThresholdBytes: 4 << 10,
+		MaxStagingBytes:       128 << 10,
+	})
+	require.NoError(t, err)
+	defer func() { _ = cold.Close() }()
+
+	baseIdx := NewMemColdIndex()
+	defer func() { _ = baseIdx.Close() }()
+
+	var (
+		tbl          *Table
+		ptr          queue.PointerKey
+		spilledOnce  atomic.Bool
+		resolveCalls atomic.Int32
+	)
+	wrappedIdx := &preResolveSpillColdIndex{
+		ColdIndex: baseIdx,
+		onGetItem: func(_ queue.ItemKey) {
+			// On the very first off-lock GetItem inside resolveApplyColdOffLock,
+			// spill ptr's remaining hot tail to ColdIndex so items omitted from
+			// needItems (still hot during collectApplyColdNeedsLocked) move to
+			// ColdIndex right as resolveApplyColdOffLock runs.
+			if resolveCalls.Add(1) == 1 && spilledOnce.CompareAndSwap(false, true) {
+				require.NoError(t, tbl.spillPointerUpTo(ptr, 1, tbl.Stats().AppliedLSN))
+			}
+		},
+	}
+
+	log := NewLocalLog()
+	log.AutoCommit = true
+	log.AutoPersist = true
+	tbl, err = NewTable(TableOptions{
+		VShard:    22,
+		Log:       log,
+		Clock:     clk,
+		Cold:      cold,
+		ColdIndex: wrappedIdx,
+		MaxKHot:   4,
+		MinKHot:   1,
+	})
+	require.NoError(t, err)
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	now := clk.NowMS()
+	ptr = makeTestPointerKey(1, 2, 3, 4, 1, 77, 1)
+	gid := makeGroupIDWithTS(now, 77)
+
+	// Enqueue 4 items; spill item 3 to ColdIndex so items 0..2 stay hot and
+	// item 3 is cold (ensuring collectApplyColdNeedsLocked populates needItems
+	// with item 3 while omitting hot items 0..2).
+	var enqResps [4]queue.EnqueueResp
+	for i := range 4 {
+		r, enqErr := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			GroupID: gid,
+			ItemID:  []byte(fmt.Sprintf("opt-spill-item-%d", i)),
+			AtMS:    now + int64(i+1),
+			Payload: []byte("payload"),
+		})
+		require.NoError(t, enqErr)
+		enqResps[i] = r
+	}
+	require.NoError(t, tbl.spillPointerUpTo(ptr, 3, tbl.Stats().AppliedLSN))
+	require.Equal(t, int64(3), tbl.Stats().HotItemCount)
+	require.Equal(t, int64(1), tbl.Stats().ColdItemCount)
+
+	// Build a replicated 4-claim batch covering hot items 0..2 and cold item 3.
+	// During the first resolveApplyColdOffLock call (for item 3), the hook spills
+	// items 1..2 to ColdIndex. Apply must detect spillSeq != spillSeqBefore,
+	// re-resolve, and lease all 4 items cleanly.
+	clk.Advance(time.Second)
+	claimNow := clk.NowMS()
+	muts := make([]Mutation, 4)
+	for i := range 4 {
+		muts[i] = Mutation{
+			Op:             OpClaim,
+			Pointer:        ptr,
+			ItemIDHash:     enqResps[i].ItemIDHash,
+			GroupID:        gid,
+			AtMS:           now + int64(i+1),
+			EnqueueLSN:     enqResps[i].LSN,
+			ExpectedMutLSN: enqResps[i].LSN,
+			NowMS:          claimNow,
+			LeaseToken:     tbl.leaseTokenPrefix | uint64(i+100),
+			LeaseExpiresAt: claimNow + 30_000,
+			OwnerID:        [16]byte{1},
+			ItemID:         []byte(fmt.Sprintf("opt-spill-item-%d", i)),
+			Payload:        []byte("payload"),
+		}
+	}
+	payload := AppendMutations(nil, muts)
+	nextLSN := tbl.Stats().AppliedLSN + 1
+	require.NoError(t, tbl.AddReplicated(nextLSN, payload))
+	tbl.committed.Store(nextLSN)
+	tbl.SetPersistedCommitLSN(nextLSN)
+	require.NoError(t, tbl.Apply(nextLSN))
+
+	require.True(t, spilledOnce.Load(), "hook must have triggered concurrent spill")
+	require.GreaterOrEqual(t, resolveCalls.Load(), int32(2), "apply must have retried cold resolution after concurrent spill")
+	st := tbl.Stats()
+	require.Equal(t, int64(4), st.InProgCount, "all 4 items (including items spilled between preflight and resolve) must be leased")
+	require.Equal(t, int64(0), st.HotItemCount)
+}
