@@ -184,6 +184,11 @@ type Pause struct {
 	Incoming string `json:"incoming"`
 	// StepName is the readable step name of the step to save within history.
 	StepName string `json:"stepName"`
+	// StepUserlandID is the SDK-facing userland step ID (op.Userland.ID),
+	// preserved through pause resume so finalized pause spans carry it.
+	StepUserlandID string `json:"suid,omitempty"`
+	// StepUserlandIndex is the SDK-facing userland step index (op.Userland.Index).
+	StepUserlandIndex int `json:"suidx,omitempty"`
 	// Opcode is the opcode of the step to save within history.  This is needed because
 	// a pause can belong to `WaitForEvent` or `Invoke`;  it's used in both methods.
 	Opcode *string `json:"opcode,omitempty"`

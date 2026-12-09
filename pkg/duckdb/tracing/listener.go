@@ -70,22 +70,25 @@ func (l *listener) sendMetadata(ctx context.Context, m tracingv3.RunMetadata) {
 	l.sink.SendRunMetadata(ctx, m)
 }
 
-// scanTriggerEvents collects every triggering event's Meta.Sessions into the
-// run-level session list, deduped and sorted by (Key, ID) for determinism,
-// and capped at consts.MaxRunSessions. A malformed entry is skipped rather
-// than failing the whole span.
-func scanTriggerEvents(evts []json.RawMessage) (sessions meta.EventSessions) {
+// scanTriggerEvents collects the first triggering event's name and every
+// triggering event's Meta.Sessions into the run-level session list, deduped
+// and sorted by (Key, ID) for determinism, and capped at consts.MaxRunSessions.
+// A malformed entry is skipped rather than failing the whole span.
+func scanTriggerEvents(evts []json.RawMessage) (triggerEventName string, sessions meta.EventSessions) {
 	for _, raw := range evts {
 		var evt event.Event
 		if err := json.Unmarshal(raw, &evt); err != nil {
 			continue
+		}
+		if triggerEventName == "" && evt.Name != "" {
+			triggerEventName = evt.Name
 		}
 		for name, id := range evt.Meta.Sessions {
 			sessions = append(sessions, meta.EventSession{Key: name, ID: id})
 		}
 	}
 	if len(sessions) == 0 {
-		return nil
+		return triggerEventName, nil
 	}
 
 	slices.SortFunc(sessions, func(a, b meta.EventSession) int {
@@ -99,13 +102,13 @@ func scanTriggerEvents(evts []json.RawMessage) (sessions meta.EventSessions) {
 	if len(sessions) > consts.MaxRunSessions {
 		sessions = sessions[:consts.MaxRunSessions]
 	}
-	return sessions
+	return triggerEventName, sessions
 }
 
-// addRunEventAttrs sets the run-level, event-derived span attributes
-// tracing.go's runsInsertSQL reads: event.ids and event.sessions. Both are
-// omitted entirely rather than set empty when not applicable (e.g. a
-// cron-only run has no triggering event).
+// addRunEventAttrs sets the run-level, event-derived span attributes:
+// event.ids, event.trigger.name, and event.sessions. Each is omitted
+// entirely rather than set empty when not applicable (e.g. a cron-only run
+// has no triggering event).
 func addRunEventAttrs(attrs *meta.SerializableAttrs, md sv2.Metadata, evts []json.RawMessage) {
 	if len(md.Config.EventIDs) > 0 {
 		ids := make([]string, len(md.Config.EventIDs))
@@ -114,7 +117,11 @@ func addRunEventAttrs(attrs *meta.SerializableAttrs, md sv2.Metadata, evts []jso
 		}
 		meta.AddAttr(attrs, meta.Attrs.EventIDs, &ids)
 	}
-	if sessions := scanTriggerEvents(evts); len(sessions) > 0 {
+	triggerEventName, sessions := scanTriggerEvents(evts)
+	if triggerEventName != "" {
+		meta.AddAttr(attrs, meta.Attrs.TriggeringEventName, &triggerEventName)
+	}
+	if len(sessions) > 0 {
 		meta.AddAttr(attrs, meta.Attrs.Sessions, &sessions)
 	}
 }
@@ -809,6 +816,10 @@ func resumeAttrs(pause statev1.Pause, r execution.ResumeRequest) *meta.Serializa
 	if pause.Outgoing != "" {
 		meta.AddAttr(attrs, meta.Attrs.StepID, &pause.Outgoing)
 	}
+	if pause.StepUserlandID != "" {
+		meta.AddAttr(attrs, meta.Attrs.StepUserlandID, &pause.StepUserlandID)
+		meta.AddAttr(attrs, meta.Attrs.StepUserlandIndex, &pause.StepUserlandIndex)
+	}
 
 	switch {
 	case pause.IsWaitForEvent():
@@ -889,10 +900,12 @@ func (l *listener) OnStepGatewayRequestFinished(ctx context.Context, md sv2.Meta
 // (tracing.FinalizedStepDynamicSeed(gen.ID)).
 func (l *listener) OnStepRunFinished(ctx context.Context, md sv2.Metadata, item queue.Item, _ inngest.Edge, gen statev1.GeneratorOpcode, now time.Time) {
 	// tracing.GeneratorAttrs already sets StepOutput, so only DynamicStatus
-	// needs setting here.
+	// and StepAttempt need setting here.
 	attrs, startedAt, endedAt := stepAttrs(&gen, item, md, now)
 	status := enums.StepStatusCompleted
 	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, &status)
+	attempt := item.Attempt
+	meta.AddAttr(attrs, meta.Attrs.StepAttempt, &attempt)
 
 	mdPtr := safeMetadata(md)
 	_, _ = l.createSpan(ctx, tracingv3.SpanNameStep, &tracing.CreateSpanOptions{
