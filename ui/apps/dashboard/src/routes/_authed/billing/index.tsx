@@ -25,6 +25,7 @@ import {
   billingDetails as getBillingDetails,
   currentPlan as getCurrentPlan,
   entitlementUsage as getEntitlementUsage,
+  upcomingInvoice as getUpcomingInvoice,
 } from '@/queries/server/billing';
 import { pathCreator } from '@/utils/urls';
 
@@ -56,6 +57,7 @@ export const Route = createFileRoute('/_authed/billing/')({
         billingModel: BillingModel.Credits as const,
         currentPlan,
         currentSubscription,
+        upcomingInvoice: await getUpcomingInvoice(),
       };
     }
 
@@ -170,6 +172,7 @@ function BillingComponent() {
       <CreditsOverview
         plan={data.currentPlan}
         subscription={data.currentSubscription}
+        invoice={data.upcomingInvoice}
       />
     );
   }
