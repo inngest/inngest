@@ -77,17 +77,22 @@ function SyncMethods({
       <section ref={section} className="mx-auto mt-16 max-w-screen-md text-sm">
         <h2 className="text-basis mb-4 text-xl">Sync your app to Inngest</h2>
         <p className="mb-6 text-sm">
-          {showCompute
-            ? 'Sync functions from your existing host, or host your app on Inngest Compute.'
-            : 'Sync your app so Inngest knows where to run your functions.'}{' '}
+          If you host your app on another platform, sync it to tell Inngest
+          where to find your functions.{' '}
           <Link
-            className="block w-fit"
+            className="inline-block"
             size="small"
             href="https://www.inngest.com/docs/apps/cloud?ref=app-onboarding-sync-app"
             target="_blank"
           >
             Learn more about syncs
           </Link>
+          {showCompute && (
+            <span className="mt-2 block">
+              When you deploy to Inngest Compute, your app syncs automatically
+              and appears on the Apps page.
+            </span>
+          )}
         </p>
 
         <h4 className="mb-4 text-sm font-medium">Choose syncing method:</h4>
