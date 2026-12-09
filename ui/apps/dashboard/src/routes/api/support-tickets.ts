@@ -26,12 +26,6 @@ const client = new PlainClient({
 });
 
 export type RequestBody = {
-  user: {
-    id: string;
-    email: string;
-    name?: string;
-    accountId: string;
-  };
   ticket: {
     type: Exclude<TicketType, null>;
     body: string;
@@ -71,14 +65,14 @@ const getCustomerId = async (email: string, name?: string) => {
     onCreate: {
       fullName: name || email,
       email: {
-        email: email,
+        email,
         isVerified: true,
       },
     },
     onUpdate: {
       fullName: { value: name || email },
       email: {
-        email: email,
+        email,
         isVerified: true,
       },
     },
@@ -102,25 +96,40 @@ export const Route = createFileRoute('/api/support-tickets')({
           );
         }
 
+        const user = await clerkClient().users.getUser(userId);
+        const primary = user.emailAddresses.find(
+          (email) => email.id === user.primaryEmailAddressId,
+        );
+        if (primary?.verification?.status !== 'verified') {
+          return Response.json(
+            { error: 'A verified primary email is required' },
+            { status: 403 },
+          );
+        }
+
+        const email = primary.emailAddress;
+        const name = user.fullName || undefined;
         const body = (await request.json()) as RequestBody;
 
         const upsertedCustomer = await client.upsertCustomer({
           identifier: {
-            emailAddress: body.user.email,
+            emailAddress: email,
           },
           onCreate: {
-            externalId: body.user.id,
-            fullName: body.user.name || body.user.email,
+            externalId: user.externalId ?? undefined,
+            fullName: name || email,
             email: {
-              email: body.user.email,
+              email,
               isVerified: true,
             },
           },
           onUpdate: {
-            externalId: { value: body.user.id },
-            fullName: body.user.name ? { value: body.user.name } : undefined,
+            externalId: user.externalId
+              ? { value: user.externalId }
+              : undefined,
+            fullName: name ? { value: name } : undefined,
             email: {
-              email: body.user.email,
+              email,
               isVerified: true,
             },
           },
@@ -128,7 +137,7 @@ export const Route = createFileRoute('/api/support-tickets')({
 
         const customerId = upsertedCustomer.data?.customer.id
           ? upsertedCustomer.data.customer.id
-          : await getCustomerId(body.user.email, body.user.name);
+          : await getCustomerId(email, name);
 
         const thread: CreateThreadInput = {
           title: ticketTypeTitles[body.ticket.type],
@@ -199,7 +208,9 @@ export const Route = createFileRoute('/api/support-tickets')({
           });
         }
 
-        const emails = user.emailAddresses.map((email) => email.emailAddress);
+        const emails = user.emailAddresses
+          .filter((email) => email.verification?.status === 'verified')
+          .map((email) => email.emailAddress);
         let threads: ThreadPartsFragment[] = [];
 
         for (const email of emails) {
