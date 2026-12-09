@@ -1319,7 +1319,7 @@ func (s *Shard) FlushPendingReplicatedContext(ctx context.Context) error {
 func (s *Shard) minNonTruncatableLSNLocked() uint64 {
 	minAllowed := max(s.committedLSN.Load(), s.lastCheckpointLSN.Load())
 	if tbl := s.table.Load(); tbl != nil {
-		minAllowed = max(minAllowed, tbl.appliedLSN.Load(), tbl.persistedCommitLSN.Load(), tbl.checkpointLSN.Load())
+		minAllowed = max(minAllowed, tbl.appliedLSN.Load(), tbl.persistedCommitLSN.Load(), tbl.checkpointLSN.Load(), tbl.PartialApplyLSN())
 	}
 	if s.wal != nil {
 		minAllowed = max(minAllowed, s.wal.PersistedCommittedLSN(s.shardID), s.wal.CommittedLSN(s.shardID))

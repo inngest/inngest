@@ -1009,7 +1009,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		}
 		for range sc {
 			idxU, ok := readU32()
-			if !ok || int(idxU) >= len(s.Pointers) {
+			if !ok || uint64(idxU) >= uint64(len(s.Pointers)) {
 				return nil, errBadCheckpoint
 			}
 			sbU, ok := readU64()

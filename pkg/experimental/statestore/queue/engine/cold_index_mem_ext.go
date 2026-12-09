@@ -993,6 +993,47 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 			}
 		}
 		if !hitBudget {
+			nextPhase = coldIdxScrubPhaseCutBinding
+			nextKey = nil
+		}
+	}
+
+	// Phase 5: 'b' (checkpoint cut bindings)
+	if nextPhase == coldIdxScrubPhaseCutBinding && (stats.Scanned < maxKeys || stats.Scanned == 0) {
+		var epochs []uint64
+		var keyBuf [coldIdxCutBindingKeyLen]byte
+		for ep := range m.cutBindings {
+			if len(nextKey) > 0 {
+				encodeColdIdxCutBindingKey(&keyBuf, ep)
+				if bytes.Compare(keyBuf[:], nextKey) < 0 {
+					continue
+				}
+			}
+			epochs = append(epochs, ep)
+		}
+		sort.Slice(epochs, func(i, j int) bool { return epochs[i] > epochs[j] })
+
+		hitBudget := false
+		for i, ep := range epochs {
+			if err := ctx.Err(); err != nil {
+				return nextPhase, nextKey, err
+			}
+			stats.Scanned++
+			if ep < maxEpoch {
+				delete(m.cutBindings, ep)
+				stats.Deleted++
+			}
+			if stats.Scanned >= maxKeys {
+				if i+1 < len(epochs) {
+					nk := make([]byte, coldIdxCutBindingKeyLen)
+					encodeColdIdxCutBindingKey((*[coldIdxCutBindingKeyLen]byte)(nk), epochs[i+1])
+					nextKey = nk
+					hitBudget = true
+				}
+				break
+			}
+		}
+		if !hitBudget {
 			nextPhase = coldIdxScrubPhaseDone
 			nextKey = nil
 			stats.Done = true

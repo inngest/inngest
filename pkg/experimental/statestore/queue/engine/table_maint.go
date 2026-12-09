@@ -359,6 +359,10 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	}
 
 	t.coldGateMu.Lock()
+	if t.closed.Load() {
+		t.coldGateMu.Unlock()
+		return stats, queue.ErrClosed
+	}
 	t.drainPendingColdOpsUnderGateLocked()
 	if wErr := t.drainPendingWheelDecsUnderColdGateLocked(&allEvents); wErr != nil {
 		recordErr(wErr)

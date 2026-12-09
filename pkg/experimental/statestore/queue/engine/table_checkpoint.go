@@ -113,6 +113,10 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	var applied, curPersisted uint64
 	for attempt := 0; ; attempt++ {
 		t.coldGateMu.Lock()
+		if t.closed.Load() {
+			t.coldGateMu.Unlock()
+			return coldqueue.CheckpointData{}, false, queue.ErrClosed
+		}
 		if attempt == 0 {
 			if _, err := t.evictEligibleColdPointersUnderColdGateLocked(0); err != nil {
 				t.coldGateMu.Unlock()
@@ -134,6 +138,11 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 			return coldqueue.CheckpointData{}, false, err
 		}
 		t.cmu.Lock()
+		if t.closed.Load() {
+			t.cmu.Unlock()
+			t.coldGateMu.Unlock()
+			return coldqueue.CheckpointData{}, false, queue.ErrClosed
+		}
 		applied = t.appliedLSN.Load()
 		curPersisted = effectivePersisted()
 		if applied <= curPersisted &&
@@ -512,7 +521,8 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 				}
 			}
 			if _, err := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64); err == nil {
-				if retEp, sErr := t.dropShallowFIFOPointerUnderColdGateLocked(dp.ptrHash, math.MaxUint64); sErr != nil {
+				retEp, sErr := t.dropShallowFIFOPointerUnderColdGateLocked(dp.ptrHash, math.MaxUint64)
+				if sErr != nil {
 					t.recordColdIdxRetryErr(sErr)
 				} else if retEp > cutEpoch {
 					// Include the dead-pointer shallow retirement inside this
@@ -523,12 +533,14 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 					snap.ColdIdxCommittedEpoch = cutEpoch
 				}
 				t.raiseUnscrubbedDropLSN(max(uint64(1), applied))
-				st := &t.stripes[dp.stripeIdx]
-				st.mu.Lock()
-				if st.coldDirtyGen == dp.dirtyGen {
-					delete(st.coldDirtyPtrs, dp.ptrHash)
+				if sErr == nil {
+					st := &t.stripes[dp.stripeIdx]
+					st.mu.Lock()
+					if st.coldDirtyGen == dp.dirtyGen {
+						delete(st.coldDirtyPtrs, dp.ptrHash)
+					}
+					st.mu.Unlock()
 				}
-				st.mu.Unlock()
 			} else {
 				t.recordColdFatalErr(err)
 			}
@@ -547,17 +559,23 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		}
 	}
 	if t.coldIdx != nil {
-		var shallowPtrCount, shallowItemCount int64
+		var shallowPtrCount, shallowItemCount, totalColdItems int64
 		for i := range snap.Pointers {
 			pm := &snap.Pointers[i]
+			totalColdItems += pm.ColdCount
 			if pm.StorageTier == ColdStorageTierPebble && pm.ColdCount > pm.ColdWheelCount {
 				shallowPtrCount++
 				shallowItemCount += pm.ColdCount - pm.ColdWheelCount
 			}
 		}
+		totalColdItems += snap.EvictedColdItemCount
 		cutID := newCheckpointCutID(t.vshard, cutEpoch, applied)
+		// Stamp shared 128-bit CutID for all checkpoints backed by an external
+		// ColdIndex with any live cold items (evicted, shallow FIFO, or ODirect
+		// FIFO/wheel), and for any evicted/shallow checkpoint.
 		if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
-			shallowPtrCount > 0 || shallowItemCount > 0 {
+			shallowPtrCount > 0 || shallowItemCount > 0 ||
+			(!t.ownsColdIdx && totalColdItems > 0) {
 			snap.ColdIdxCutID = cutID
 		}
 		cutBinding := ColdCheckpointCutBinding{
@@ -700,7 +718,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 ||
 		shallowPtrCount > 0 || shallowItemCount > 0 || snap.ColdIdxCutID != ([16]byte{}) {
 		if t.coldIdx == nil {
-			return fmt.Errorf("statestore/queue: checkpoint requires ColdIndex (evicted=%d shallow=%d): %w", snap.EvictedColdPtrCount, shallowPtrCount, errBadCheckpoint)
+			return fmt.Errorf("statestore/queue: checkpoint requires ColdIndex (evicted=%d shallow=%d cutID=%x): %w", snap.EvictedColdPtrCount, shallowPtrCount, snap.ColdIdxCutID, errBadCheckpoint)
 		}
 		if snap.ColdIdxCommittedEpoch == 0 {
 			return fmt.Errorf("statestore/queue: Aux-backed checkpoint has zero ColdIdxCommittedEpoch: %w", errBadCheckpoint)
@@ -816,7 +834,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		t.releaseOverlayRec(r)
 		r = next
 	}
-	t.partialApplyLSN = 0
+	t.setPartialApplyLSNLocked(0)
 	t.lastApplyErr.Store(nil)
 	t.lastColdFatalErr.Store(nil)
 	t.lastColdMaintErr.Store(nil)

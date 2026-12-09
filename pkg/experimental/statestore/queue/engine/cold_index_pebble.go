@@ -1379,6 +1379,67 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 	deletedInBatch := 0
 
 	scrubPhase := func(phase uint8) (bool, error) {
+		if phase == coldIdxScrubPhaseCutBinding {
+			it, err := db.NewIter(&pebble.IterOptions{
+				LowerBound: []byte{coldIdxPrefixCutBinding},
+				UpperBound: []byte{coldIdxPrefixCutBinding + 1},
+			})
+			if err != nil {
+				return false, err
+			}
+			iterClosed := false
+			defer func() {
+				if !iterClosed {
+					_ = it.Close()
+				}
+			}()
+
+			var ok bool
+			if len(nextKey) > 0 {
+				ok = it.SeekGE(nextKey)
+			} else {
+				ok = it.First()
+			}
+
+			for ok {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				pk := it.Key()
+				if len(pk) != coldIdxCutBindingKeyLen || pk[0] != coldIdxPrefixCutBinding {
+					return false, fmt.Errorf("%w: unexpected cut binding key length %d", ErrColdIndexCorrupt, len(pk))
+				}
+				stats.Scanned++
+				ep := ^binary.BigEndian.Uint64(pk[1:9])
+				if ep < maxEpoch {
+					if err := b.Delete(pk, nil); err != nil {
+						return false, err
+					}
+					deletedInBatch++
+				}
+				ok = it.Next()
+				if stats.Scanned >= maxKeys && ok {
+					nextKey = bytes.Clone(it.Key())
+					if err := it.Error(); err != nil {
+						return false, err
+					}
+					iterClosed = true
+					if err := it.Close(); err != nil {
+						return false, err
+					}
+					return true, nil
+				}
+			}
+			if err := it.Error(); err != nil {
+				return false, err
+			}
+			iterClosed = true
+			if err := it.Close(); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+
 		var (
 			prefixByte  byte
 			keyLen      int

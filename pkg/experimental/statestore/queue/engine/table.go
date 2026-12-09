@@ -423,10 +423,11 @@ type Table struct {
 	//  - partialApplyLSN is non-zero whenever a multi-mutation record has
 	//    already mutated live DRAM state ahead of appliedLSN (whether mid-retry
 	//    or re-attached to overlayHead awaiting retry), deferring checkpoints.
-	applyDraining       bool
-	applyQuiesceWaiters int
-	partialApplyLSN     uint64
-	applyCond           *sync.Cond
+	applyDraining         bool
+	applyQuiesceWaiters   int
+	partialApplyLSN       uint64
+	partialApplyLSNAtomic atomic.Uint64
+	applyCond             *sync.Cond
 	// Cursor-resumable ColdIndex background scrub pass state (guarded by coldGateMu).
 	// ckptLiveColdPtrs records the exact set of DRAM PointerHashes with
 	// ColdCount > 0 at the latest committed 0x13 checkpoint.
@@ -660,6 +661,17 @@ func (t *Table) CheckpointLSN() uint64 {
 // AppliedLSN returns the latest WAL LSN applied to volatile DRAM.
 func (t *Table) AppliedLSN() uint64 {
 	return t.appliedLSN.Load()
+}
+
+// PartialApplyLSN returns the LSN of any partially applied multi-mutation
+// record that has already mutated DRAM ahead of AppliedLSN, or 0 if none.
+func (t *Table) PartialApplyLSN() uint64 {
+	return t.partialApplyLSNAtomic.Load()
+}
+
+func (t *Table) setPartialApplyLSNLocked(lsn uint64) {
+	t.partialApplyLSN = lsn
+	t.partialApplyLSNAtomic.Store(lsn)
 }
 
 // OverlayBudget returns the configured overlay memory budget in bytes.
@@ -1565,7 +1577,14 @@ func (t *Table) Close() error {
 		t.releaseOverlayRec(r)
 		r = next
 	}
-	t.partialApplyLSN = 0
+	for i := range t.stripes {
+		st := &t.stripes[i]
+		st.mu.Lock()
+		clear(st.coldDirtyPtrs)
+		st.coldDirtyGen++
+		st.mu.Unlock()
+	}
+	t.setPartialApplyLSNLocked(0)
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
 	t.pendingIdxDeletes = nil

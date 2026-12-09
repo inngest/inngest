@@ -662,6 +662,10 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 		// so Table.SyncReadyHub (17 -> 18 -> 36) can never interleave and drop
 		// or overwrite an emitted ready event.
 		t.cmu.Lock()
+		if t.closed.Load() || t.restoreGen.Load() != restoreGen {
+			t.cmu.Unlock()
+			return 0, false, false, nil
+		}
 		cmuLocked := true
 		stLocked := false
 		defer func() {
@@ -927,6 +931,14 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 		// (QueueColdGate) WITHOUT locking QueueCommit (t.cmu), so foreground WAL
 		// commits never stall on cold PopFIFO disk I/O!
 		t.coldGateMu.Lock()
+		if t.closed.Load() {
+			t.coldGateMu.Unlock()
+			return queue.ErrClosed
+		}
+		if t.restoreGen.Load() != restoreGen {
+			t.coldGateMu.Unlock()
+			return nil
+		}
 		t.drainPendingColdOpsUnderGateLocked()
 
 		// Read current tier, normPoppedMaxAtMS, and parked fresh on every round

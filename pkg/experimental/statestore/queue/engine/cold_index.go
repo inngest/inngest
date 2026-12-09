@@ -86,19 +86,20 @@ type ColdIndexSnapshotFile struct {
 }
 
 // ColdIndexScrubCursor tracks resumable scan progress across bounded ScrubStep
-// calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q').
+// calls over all ColdIndex key prefixes ('i', 'g', 'h', 'p', 'q', 'b').
 type ColdIndexScrubCursor struct {
 	Phase   uint8  // coldIdxScrubPhaseItem..coldIdxScrubPhaseDone
 	NextKey []byte // inclusive seek key for next logical key group
 }
 
 const (
-	coldIdxScrubPhaseItem  uint8 = 0
-	coldIdxScrubPhaseGroup uint8 = 1
-	coldIdxScrubPhaseHash  uint8 = 2
-	coldIdxScrubPhasePtr   uint8 = 3
-	coldIdxScrubPhaseQueue uint8 = 4
-	coldIdxScrubPhaseDone  uint8 = 5
+	coldIdxScrubPhaseItem       uint8 = 0
+	coldIdxScrubPhaseGroup      uint8 = 1
+	coldIdxScrubPhaseHash       uint8 = 2
+	coldIdxScrubPhasePtr        uint8 = 3
+	coldIdxScrubPhaseQueue      uint8 = 4
+	coldIdxScrubPhaseCutBinding uint8 = 5
+	coldIdxScrubPhaseDone       uint8 = 6
 )
 
 // ColdStorageTier identifies where a cold pointer's FIFO backlog resides.
