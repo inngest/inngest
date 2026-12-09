@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { Button } from '@inngest/components/Button';
 
 import { pathCreator } from '@/utils/urls';
@@ -15,6 +16,7 @@ export function ExpandedRowActions({
   onReplay,
   envSlug,
 }: ExpandedRowProps) {
+  const can = usePermissions();
   const isInternalEvent = eventName?.startsWith('inngest/');
 
   return (
@@ -33,7 +35,9 @@ export function ExpandedRowActions({
         onClick={() => eventName && payload && onReplay(eventName, payload)}
         appearance="outlined"
         size="small"
-        disabled={!eventName || isInternalEvent || !payload}
+        disabled={
+          !can('events:write:send') || !eventName || isInternalEvent || !payload
+        }
       />
     </div>
   );

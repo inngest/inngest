@@ -1,8 +1,6 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState, type FormEvent } from 'react';
-import {
-  OrganizationProfile,
-  useOrganization,
-} from '@clerk/tanstack-react-start';
+import { OrganizationProfile } from '@clerk/tanstack-react-start';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Input } from '@inngest/components/Forms/Input';
@@ -67,8 +65,8 @@ function SecurityEmailSettings() {
   const [{ fetching: isSaving }, updateSecurityEmail] = useMutation(
     UpdateSecurityEmailDocument,
   );
-  const { isLoaded: orgLoaded, membership } = useOrganization();
-  const isAdmin = membership?.role === 'org:admin';
+  const can = usePermissions();
+  const canEdit = can('accounts:write:update');
   const currentSecurityEmail = data?.account.securityEmail ?? '';
   const [securityEmail, setSecurityEmail] = useState(currentSecurityEmail);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -79,7 +77,7 @@ function SecurityEmailSettings() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!isAdmin) return;
+    if (!canEdit) return;
 
     const trimmedSecurityEmail = securityEmail.trim();
     setSaveError(null);
@@ -98,7 +96,6 @@ function SecurityEmailSettings() {
     toast.success('Security email updated');
   }
 
-  const canEdit = orgLoaded && isAdmin;
   const trimmedSecurityEmail = securityEmail.trim();
   const isDirty = trimmedSecurityEmail !== currentSecurityEmail;
 
@@ -126,7 +123,7 @@ function SecurityEmailSettings() {
                 onChange={(event) => setSecurityEmail(event.target.value)}
                 readOnly={!canEdit || fetching || isSaving}
               />
-              {!canEdit && orgLoaded && (
+              {!canEdit && (
                 <p className="text-subtle text-sm">
                   Only organization admins can update the security email.
                 </p>

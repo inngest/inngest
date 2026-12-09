@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import {
   RiAddLine,
   RiChat2Line,
@@ -22,6 +23,7 @@ export default function Shortcuts({
   onClose: () => void;
   envSlug: string;
 }) {
+  const can = usePermissions();
   const { theme, setTheme } = useTheme();
   return (
     <>
@@ -62,13 +64,15 @@ export default function Shortcuts({
         heading="Actions"
         className="text-muted mb-4 text-xs [&_[cmdk-group-heading]]:mb-1"
       >
-        <ResultItem
-          onClick={onClose}
-          path={pathCreator.createApp({ envSlug })}
-          text="Sync new app"
-          value="sync-new-app"
-          icon={<RiAddLine />}
-        />
+        {can('apps:write:sync') && (
+          <ResultItem
+            onClick={onClose}
+            path={pathCreator.createApp({ envSlug })}
+            text="Sync new app"
+            value="sync-new-app"
+            icon={<RiAddLine />}
+          />
+        )}
         {theme !== 'dark' && (
           <ResultItem
             onClick={() => {

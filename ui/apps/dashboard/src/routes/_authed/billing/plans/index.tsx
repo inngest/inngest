@@ -1,4 +1,4 @@
-import { useOrganization } from '@clerk/tanstack-react-start';
+import { usePermissions } from '@/queries/usePermissions';
 import { Alert } from '@inngest/components/Alert';
 import { Link } from '@inngest/components/Link';
 import { createFileRoute } from '@tanstack/react-router';
@@ -42,8 +42,8 @@ export const Route = createFileRoute('/_authed/billing/plans/')({
 
 function BillingPlansPage() {
   const { availableSelfServePlans, currentPlan } = Route.useLoaderData();
-  const { isLoaded: orgLoaded, membership } = useOrganization();
-  const isAdmin = membership?.role === 'org:admin';
+  const can = usePermissions();
+  const canManageBilling = can('billing:write:manage');
 
   const refetchCurrentPlan = async () => {
     return await getCurrentPlan();
@@ -69,7 +69,7 @@ function BillingPlansPage() {
 
   return (
     <>
-      {orgLoaded && !isAdmin && (
+      {!canManageBilling && (
         <Alert severity="info" showIcon className="mb-8">
           Only organization admins can change your plan. Ask an admin to upgrade
           your account.
@@ -90,8 +90,8 @@ function BillingPlansPage() {
           plans.length === 4
             ? 'xl:grid-cols-4'
             : plans.length === 3
-            ? 'xl:grid-cols-3'
-            : 'xl:grid-cols-2'
+              ? 'xl:grid-cols-3'
+              : 'xl:grid-cols-2'
         }`}
       >
         {plans.map((plan) => (

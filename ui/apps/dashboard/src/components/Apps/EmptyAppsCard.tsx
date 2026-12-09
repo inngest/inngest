@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import EmptyCard from '@inngest/components/Apps/EmptyCard';
 import { Button } from '@inngest/components/Button';
 import { RiAddLine, RiExternalLinkLine } from '@remixicon/react';
@@ -39,6 +40,7 @@ export function EmptyOnboardingCard() {
 
 export function EmptyActiveCard({ envSlug }: { envSlug: string }) {
   const navigate = useNavigate();
+  const can = usePermissions();
 
   return (
     <EmptyCard
@@ -61,6 +63,7 @@ export function EmptyActiveCard({ envSlug }: { envSlug: string }) {
           />
           <Button
             label="Sync new app"
+            disabled={!can('apps:write:sync')}
             icon={<RiAddLine />}
             iconSide="left"
             onClick={() => navigate({ to: pathCreator.createApp({ envSlug }) })}

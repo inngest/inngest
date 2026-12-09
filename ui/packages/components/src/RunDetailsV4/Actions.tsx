@@ -23,12 +23,14 @@ export const Actions = ({ allowCancel, runID, fnID, isDurableEndpoint }: RunActi
   const [cancelOpen, setCancelOpen] = useState(false);
   const { rerun } = useRerun();
   const { cancelRun } = useCancelRun();
-  const { cloud } = useShared();
+  const { cloud, can } = useShared();
+  const canRerun = !cloud || can?.('runs:write:rerun');
+  const canCancel = !cloud || can?.('runs:write:cancel');
 
   return (
     <div className="flex flex-row items-center justify-end gap-2">
       <CancelModal runID={runID} open={cancelOpen} onClose={() => setCancelOpen(false)} />
-      {!isDurableEndpoint && (
+      {canRerun && !isDurableEndpoint && (
         <Button
           kind="primary"
           appearance="outlined"
@@ -63,35 +65,37 @@ export const Actions = ({ allowCancel, runID, fnID, isDurableEndpoint }: RunActi
           }}
         />
       )}
-      <OptionalTooltip tooltip={!allowCancel && 'Only active runs can be cancelled'}>
-        <Button
-          kind="danger"
-          appearance="outlined"
-          size="medium"
-          iconSide="left"
-          label="Cancel"
-          loading={cancelLoading}
-          disabled={!allowCancel || cancelLoading}
-          onClick={async () => {
-            if (cloud) {
-              setCancelOpen(true);
-              return;
-            }
+      {canCancel && (
+        <OptionalTooltip tooltip={!allowCancel && 'Only active runs can be cancelled'}>
+          <Button
+            kind="danger"
+            appearance="outlined"
+            size="medium"
+            iconSide="left"
+            label="Cancel"
+            loading={cancelLoading}
+            disabled={!allowCancel || cancelLoading}
+            onClick={async () => {
+              if (cloud) {
+                setCancelOpen(true);
+                return;
+              }
 
-            setCancelLoading(true);
+              setCancelLoading(true);
 
-            const { data, error } = await cancelRun({ runID });
-            if (error) {
-              toast.error('Failed to cancel run');
-            }
-            if (data?.cancelRun?.id) {
-              toast.success('Run cancelled!');
-            }
+              const { data, error } = await cancelRun({ runID });
+              if (error) {
+                toast.error('Failed to cancel run');
+              }
+              if (data?.cancelRun?.id) {
+                toast.success('Run cancelled!');
+              }
 
-            setCancelLoading(false);
-          }}
-        />
-      </OptionalTooltip>
+              setCancelLoading(false);
+            }}
+          />
+        </OptionalTooltip>
+      )}
     </div>
   );
 };

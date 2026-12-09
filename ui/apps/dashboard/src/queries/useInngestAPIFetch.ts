@@ -1,3 +1,4 @@
+import { toast } from 'sonner';
 import { useMemo } from 'react';
 import { useAuth } from '@clerk/tanstack-react-start';
 
@@ -36,8 +37,14 @@ export function createInngestAPIFetch(
       });
     };
 
-    const response = await request();
-    return response.status === 401 ? request(true) : response;
+    const first = await request();
+    const response = first.status === 401 ? await request(true) : first;
+    if (response.status === 403) {
+      toast.error("Your role doesn't allow this action.", {
+        id: 'permission-denied',
+      });
+    }
+    return response;
   };
 }
 

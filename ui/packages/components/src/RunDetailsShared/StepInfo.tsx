@@ -137,7 +137,7 @@ export const StepInfo = ({
   debug?: boolean;
   newStack?: boolean;
 }) => {
-  const { cloud } = useShared();
+  const { cloud, can } = useShared();
   const [expanded, setExpanded] = useState(true);
   const [rerunModalOpen, setRerunModalOpen] = useState(false);
   const { runID, trace } = selectedStep;
@@ -207,7 +207,7 @@ export const StepInfo = ({
         {!debug &&
           runID &&
           trace.stepID &&
-          (!cloud || prettyInput) &&
+          (!cloud || (prettyInput && can?.('runs:write:rerun'))) &&
           (newStack ? (
             <>
               <NewButton

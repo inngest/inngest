@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { createFileRoute } from '@tanstack/react-router';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { CreateSigningKeyButton } from '@/components/SigningKey/CreateSigningKeyButton';
@@ -17,6 +18,13 @@ export const Route = createFileRoute(
 });
 
 function SigningKeyComponent() {
+  const can = usePermissions();
+  if (!can('signing_keys:read:list'))
+    return <p>Your role does not allow access to signing keys.</p>;
+  return <SigningKeys />;
+}
+
+function SigningKeys() {
   const env = useEnvironment();
 
   const { data, error, isLoading } = useSigningKeys({ envID: env.id });

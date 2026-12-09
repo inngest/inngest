@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { staticSlugs } from '@/utils/environments';
 
 import { EmptyOnboardingCard } from '@/components/Apps/EmptyAppsCard';
@@ -52,6 +53,7 @@ function AppsPage() {
   const { archived: archivedParam } = Route.useSearch();
   const { envSlug } = Route.useParams();
 
+  const can = usePermissions();
   const isArchived = archivedParam === 'true';
 
   const displayOnboarding =
@@ -63,6 +65,7 @@ function AppsPage() {
         breadcrumb={[{ text: 'Apps' }]}
         infoIcon={<AppInfo />}
         action={
+          can('apps:write:sync') &&
           (!isArchived || displayOnboarding) && (
             <Button
               kind="primary"

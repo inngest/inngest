@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Resizable } from '@inngest/components/Resizable/Resizable';
@@ -424,7 +425,7 @@ interface TabsWithAIHelperProps {
   historyWindow?: number;
 }
 
-function TabsWithAIHelper({
+function QueryTabs({
   tabs,
   activeTabId,
   actions,
@@ -435,6 +436,29 @@ function TabsWithAIHelper({
   helperItems,
   historyWindow,
 }: TabsWithAIHelperProps) {
+  return (
+    <div className="h-full w-full">
+      {tabs.map((tab) => (
+        <SingleTabRenderer
+          key={tab.id}
+          tab={tab}
+          activeTabId={activeTabId}
+          actions={actions}
+          activeHelper={activeHelper}
+          setActiveHelper={setActiveHelper}
+          isHelperPanelOpen={isHelperPanelOpen}
+          getAgentThreadIdForTab={getAgentThreadIdForTab}
+          helperItems={helperItems}
+          historyWindow={historyWindow}
+        />
+      ))}
+    </div>
+  );
+}
+
+function TabsWithAIHelper(props: TabsWithAIHelperProps) {
+  const { activeTabId, activeHelper, setActiveHelper, getAgentThreadIdForTab } =
+    props;
   // Access the chat provider context to send messages to AI helper
   const chatProvider = useInsightsChatProvider();
 
@@ -468,22 +492,7 @@ function TabsWithAIHelper({
 
   return (
     <InsightsAIHelperProvider openAIHelperWithPrompt={openAIHelperWithPrompt}>
-      <div className="h-full w-full">
-        {tabs.map((tab) => (
-          <SingleTabRenderer
-            key={tab.id}
-            tab={tab}
-            activeTabId={activeTabId}
-            actions={actions}
-            activeHelper={activeHelper}
-            setActiveHelper={setActiveHelper}
-            isHelperPanelOpen={isHelperPanelOpen}
-            getAgentThreadIdForTab={getAgentThreadIdForTab}
-            helperItems={helperItems}
-            historyWindow={historyWindow}
-          />
-        ))}
-      </div>
+      <QueryTabs {...props} />
     </InsightsAIHelperProvider>
   );
 }
@@ -522,15 +531,17 @@ function InsightsTabManagerInternal({
 
   const isHelperPanelOpen = activeHelper !== null;
 
+  const canPrompt = usePermissions()('insights:read:prompt');
   const helperItems = useMemo<HelperItem[]>(() => {
     const items: HelperItem[] = [];
 
-    items.push({
-      title: INSIGHTS_AI,
-      label: 'INSIGHTS AI',
-      icon: <InsightsHelperPanelIcon title={INSIGHTS_AI} />,
-      action: () => handleSelectHelper(INSIGHTS_AI),
-    });
+    if (canPrompt)
+      items.push({
+        title: INSIGHTS_AI,
+        label: 'INSIGHTS AI',
+        icon: <InsightsHelperPanelIcon title={INSIGHTS_AI} />,
+        action: () => handleSelectHelper(INSIGHTS_AI),
+      });
 
     if (SHOW_DOCS_CONTROL_PANEL_BUTTON) {
       items.push({
@@ -548,14 +559,15 @@ function InsightsTabManagerInternal({
     });
 
     return items;
-  }, [handleSelectHelper]);
+  }, [handleSelectHelper, canPrompt]);
   const { user } = useUser();
 
   const tabsProps = {
     tabs,
     activeTabId,
     actions,
-    activeHelper,
+    activeHelper:
+      !canPrompt && activeHelper === INSIGHTS_AI ? null : activeHelper,
     setActiveHelper,
     isHelperPanelOpen,
     getAgentThreadIdForTab,
@@ -571,13 +583,17 @@ function InsightsTabManagerInternal({
         tabs={tabs}
       />
       <div className="flex h-full w-full flex-1 overflow-hidden">
-        <InsightsChatProvider userId={user?.id || undefined}>
-          <ActiveThreadBridge
-            activeTabId={activeTabId}
-            getAgentThreadIdForTab={getAgentThreadIdForTab}
-          />
-          <TabsWithAIHelper {...tabsProps} />
-        </InsightsChatProvider>
+        {canPrompt ? (
+          <InsightsChatProvider userId={user?.id || undefined}>
+            <ActiveThreadBridge
+              activeTabId={activeTabId}
+              getAgentThreadIdForTab={getAgentThreadIdForTab}
+            />
+            <TabsWithAIHelper {...tabsProps} />
+          </InsightsChatProvider>
+        ) : (
+          <QueryTabs {...tabsProps} />
+        )}
       </div>
     </div>
   );

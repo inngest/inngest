@@ -26,6 +26,9 @@ export type ProfileDisplayType = {
 
 const ProfileQuery = graphql(`
   query Profile {
+    session {
+      permissions
+    }
     account {
       name
       marketplace
@@ -55,12 +58,13 @@ export const getProfileDisplay = createServerFn({
     displayName =
       user.firstName || user.lastName
         ? `${user.firstName ?? ''} ${user.lastName ?? ''}`.trim()
-        : user.username ?? '';
+        : (user.username ?? '');
     orgProfilePic = org?.hasImage ? org.imageUrl : null;
     userProfilePic = user.hasImage ? user.imageUrl : null;
   }
 
   return {
+    permissions: res.session?.permissions ?? [],
     isMarketplace: Boolean(res.account.marketplace),
     marketplace: res.account.marketplace,
     orgName,

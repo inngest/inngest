@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { menuDangerItemClassName } from '@inngest/components/DropdownMenu/menuStyles';
 import { Button } from '@inngest/components/Button';
 import {
@@ -33,6 +34,15 @@ export const ActionsMenu = ({
   archived,
   paused,
 }: FunctionActions) => {
+  const can = usePermissions();
+  const invoke = can('functions:write:invoke');
+  const pause = can(
+    paused ? 'functions:write:resume' : 'functions:write:pause',
+  );
+  const replay = can('runs:write:replay');
+  const cancel = can('runs:write:bulk_cancel');
+  if (!invoke && !pause && !replay && !cancel) return null;
+
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -57,7 +67,10 @@ export const ActionsMenu = ({
             }.`
           }
         >
-          <DropdownMenuItem onSelect={showInvoke} disabled={archived || paused}>
+          <DropdownMenuItem
+            onSelect={showInvoke}
+            disabled={!invoke || archived || paused}
+          >
             <RiFlashlightFill className="h-4 w-4" />
             Invoke
           </DropdownMenuItem>
@@ -65,7 +78,7 @@ export const ActionsMenu = ({
         <OptionalTooltip
           tooltip={archived && 'Pause not available, function is archived.'}
         >
-          <DropdownMenuItem onSelect={showPause} disabled={archived}>
+          <DropdownMenuItem onSelect={showPause} disabled={!pause || archived}>
             {paused ? (
               <RiPlayCircleLine className="h-4 w-4" />
             ) : (
@@ -82,13 +95,17 @@ export const ActionsMenu = ({
             }.`
           }
         >
-          <DropdownMenuItem onSelect={showReplay} disabled={archived || paused}>
+          <DropdownMenuItem
+            onSelect={showReplay}
+            disabled={!replay || archived || paused}
+          >
             <IconReplay className="h-4 w-4" />
             Replay
           </DropdownMenuItem>
         </OptionalTooltip>
         <DropdownMenuItem
           onSelect={showCancel}
+          disabled={!cancel}
           className={menuDangerItemClassName}
         >
           <RiCloseCircleLine className="h-4 w-4" />

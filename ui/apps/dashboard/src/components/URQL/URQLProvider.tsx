@@ -1,3 +1,4 @@
+import { toast } from 'sonner';
 import { useEffect, useMemo, useRef } from 'react';
 import { authExchange } from '@urql/exchange-auth';
 import { requestPolicyExchange } from '@urql/exchange-request-policy';
@@ -69,6 +70,19 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
         cacheExchange,
         mapExchange({
           onError(error) {
+            if (
+              error.response?.status === 403 ||
+              error.graphQLErrors.some(
+                (e) =>
+                  e.message === 'forbidden' ||
+                  e.extensions.code === 'FORBIDDEN',
+              )
+            ) {
+              toast.error("Your role doesn't allow this action.", {
+                id: 'permission-denied',
+              });
+              return;
+            }
             // Handle unauthenticated errors after (1) trying to refresh the token and (2) retrying the operation.
             if (isUnauthenticatedError(error)) {
               // Log to Sentry if it still fails after trying to refresh the token and retrying the operation.
