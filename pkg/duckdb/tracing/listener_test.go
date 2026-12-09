@@ -1368,3 +1368,219 @@ func TestListenerOnFunctionScheduledOmitsIsDeferredForNormalRuns(t *testing.T) {
 	// NULL, so a normal run's row always carries a concrete false, not NULL.
 	require.Equal(t, false, rows[0]["is_deferred"], "a normal (non-deferred) run must leave is_deferred false")
 }
+
+func TestListenerSetsTriggeringEventNameOnRunSpans(t *testing.T) {
+	evt1, err := json.Marshal(event.Event{Name: "app/order.created"})
+	require.NoError(t, err)
+	evt2, err := json.Marshal(event.Event{Name: "app/order.updated"})
+	require.NoError(t, err)
+	evts := []json.RawMessage{evt1, evt2}
+
+	tests := []struct {
+		name     string
+		spanName string
+		evts     []json.RawMessage
+		want     string
+		fire     func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage)
+	}{
+		{
+			name:     "scheduled",
+			spanName: tracingv3.SpanNameRunQueued,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionScheduled(context.Background(), md, queue.Item{}, evts)
+			},
+		},
+		{
+			name:     "started",
+			spanName: tracingv3.SpanNameRunStarted,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				md.Config.StartedAt = time.Now()
+				l.OnFunctionStarted(context.Background(), md, queue.Item{}, evts)
+			},
+		},
+		{
+			name:     "finished",
+			spanName: tracingv3.SpanNameRun,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionFinished(context.Background(), md, queue.Item{}, evts, statev1.DriverResponse{}, time.Now())
+			},
+		},
+		{
+			name:     "cancelled",
+			spanName: tracingv3.SpanNameRun,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionCancelled(context.Background(), md, execution.CancelRequest{}, evts, time.Now())
+			},
+		},
+		{
+			name:     "skipped",
+			spanName: tracingv3.SpanNameRun,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionSkipped(context.Background(), md, execution.SkipState{Reason: enums.SkipReasonFunctionPaused, Events: evts}, time.Now())
+			},
+		},
+		{
+			name:     "cron omitted",
+			spanName: tracingv3.SpanNameRunQueued,
+			evts:     nil,
+			want:     "",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionScheduled(context.Background(), md, queue.Item{}, evts)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+			md := testMetadata(t)
+
+			tt.fire(l, md, tt.evts)
+
+			require.Eventually(t, func() bool {
+				var count int
+				row := db.QueryRowContext(context.Background(),
+					"SELECT count(*) FROM inngest.run_trace_spans WHERE name = ? AND run_id = ?;",
+					tt.spanName, md.ID.RunID.String())
+				_ = row.Scan(&count)
+				return count == 1
+			}, 2*time.Second, 20*time.Millisecond)
+
+			rows := selectRows(t, db,
+				"SELECT attributes FROM inngest.run_trace_spans WHERE name = ? AND run_id = ?;",
+				tt.spanName, md.ID.RunID.String())
+			require.Len(t, rows, 1)
+			attrs, ok := rows[0]["attributes"].(map[string]any)
+			require.True(t, ok)
+
+			if tt.want == "" {
+				_, exists := attrs[meta.Attrs.TriggeringEventName.Key()]
+				require.False(t, exists)
+			} else {
+				require.Equal(t, tt.want, attrs[meta.Attrs.TriggeringEventName.Key()])
+			}
+		})
+	}
+}
+
+func TestListenerSetsUserlandAttrsOnResumedPauseSpans(t *testing.T) {
+	waitForEvent := enums.OpcodeWaitForEvent.String()
+	invoke := enums.OpcodeInvokeFunction.String()
+	signal := enums.OpcodeWaitForSignal.String()
+
+	tests := []struct {
+		name  string
+		pause statev1.Pause
+		fire  func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause)
+	}{
+		{
+			name: "wait_for_event with index 0",
+			pause: statev1.Pause{
+				Outgoing:          "hash-wait",
+				Opcode:            &waitForEvent,
+				StepUserlandID:    "wait-approval",
+				StepUserlandIndex: 0,
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForEventResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "invoke with non-zero index",
+			pause: statev1.Pause{
+				Outgoing:          "hash-invoke",
+				Opcode:            &invoke,
+				StepUserlandID:    "invoke-child",
+				StepUserlandIndex: 2,
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnInvokeFunctionResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "wait_for_signal with userland",
+			pause: statev1.Pause{
+				Outgoing:          "hash-signal",
+				Opcode:            &signal,
+				StepUserlandID:    "wait-signal",
+				StepUserlandIndex: 1,
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForSignalResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "legacy pause without userland",
+			pause: statev1.Pause{
+				Outgoing: "hash-legacy",
+				Opcode:   &waitForEvent,
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForEventResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Also verify JSON round-trip preserves userland fields (and omits when empty).
+			raw, err := json.Marshal(tt.pause)
+			require.NoError(t, err)
+			var roundTripped statev1.Pause
+			require.NoError(t, json.Unmarshal(raw, &roundTripped))
+			require.Equal(t, tt.pause.StepUserlandID, roundTripped.StepUserlandID)
+			require.Equal(t, tt.pause.StepUserlandIndex, roundTripped.StepUserlandIndex)
+
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+
+			attrs := singleSpanAttrs(t, db, func() {
+				tt.fire(l, testMetadata(t), roundTripped)
+			})
+
+			if tt.pause.StepUserlandID == "" {
+				_, hasID := attrs[meta.Attrs.StepUserlandID.Key()]
+				_, hasIdx := attrs[meta.Attrs.StepUserlandIndex.Key()]
+				require.False(t, hasID)
+				require.False(t, hasIdx)
+			} else {
+				require.Equal(t, tt.pause.StepUserlandID, attrs[meta.Attrs.StepUserlandID.Key()])
+				require.EqualValues(t, tt.pause.StepUserlandIndex, attrs[meta.Attrs.StepUserlandIndex.Key()])
+			}
+		})
+	}
+}
+
+func TestListenerOnStepRunFinishedSetsStepAttempt(t *testing.T) {
+	for _, attempt := range []int{0, 2} {
+		t.Run("attempt_"+strconv.Itoa(attempt), func(t *testing.T) {
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+
+			md := testMetadata(t)
+			gen := statev1.GeneratorOpcode{ID: "step-1", Name: "my-step", Op: enums.OpcodeStepRun}
+			item := queue.Item{Attempt: attempt}
+
+			attrs := singleSpanAttrs(t, db, func() {
+				l.OnStepRunFinished(context.Background(), md, item, inngest.Edge{}, gen, time.Now())
+			})
+
+			require.Equal(t, enums.StepStatusCompleted.String(), attrs[meta.Attrs.DynamicStatus.Key()])
+			require.EqualValues(t, attempt, attrs[meta.Attrs.StepAttempt.Key()])
+		})
+	}
+}
