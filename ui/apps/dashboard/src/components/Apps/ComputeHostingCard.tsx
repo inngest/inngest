@@ -35,7 +35,7 @@ export function ComputeHostingCard({
     <aside
       ref={section}
       aria-label="Inngest Compute"
-      className="bg-canvasSubtle mb-6 flex flex-wrap items-center gap-3 rounded py-4 pl-4 pr-3"
+      className="bg-canvasSubtle mb-6 flex flex-wrap items-center gap-3 rounded-md border border-subtle py-4 pl-4 pr-3"
     >
       <img
         src="/images/compute-module.svg"
