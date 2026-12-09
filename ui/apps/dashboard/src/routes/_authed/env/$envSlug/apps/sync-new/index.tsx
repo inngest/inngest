@@ -58,10 +58,8 @@ function SyncMethods({
   const production = envSlug === staticSlugs.production;
   const access = useComputeAccess(production && !preview, accountID);
   const showCompute = Boolean(access) || (production && preview);
-  const [choice, setChoice] = useState<string>();
-  const defaultMethod = showCompute && !externalHost ? 'compute' : 'manual';
-  const method =
-    choice === 'compute' && !showCompute ? 'manual' : choice ?? defaultMethod;
+  const [choice, setChoice] = useState('manual');
+  const method = choice === 'compute' && !showCompute ? 'manual' : choice;
   const { section, track } = useComputeDiscovery(
     'sync_new',
     envSlug,
@@ -80,10 +78,10 @@ function SyncMethods({
         <h2 className="text-basis mb-4 text-xl">Sync your app to Inngest</h2>
         <p className="mb-6 text-sm">
           {showCompute
-            ? 'Deploy on Inngest Compute or sync an app you host elsewhere.'
-            : 'Since your code is hosted on another platform, you need to register where your functions are hosted with Inngest.'}{' '}
+            ? 'Sync functions from your existing host, or host your app on Inngest Compute.'
+            : 'Sync your app so Inngest knows where to run your functions.'}{' '}
           <Link
-            className="inline-block"
+            className="block w-fit"
             size="small"
             href="https://www.inngest.com/docs/apps/cloud?ref=app-onboarding-sync-app"
             target="_blank"
@@ -105,46 +103,42 @@ function SyncMethods({
             aria-label="Syncing method"
           >
             <TabCards.Button
-              className="shrink-0 whitespace-nowrap px-3"
+              className="min-w-36 shrink-0 whitespace-nowrap px-3"
               value="manual"
-              onClick={() => setChoice('manual')}
             >
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center justify-center gap-1.5">
                 <RiInputCursorMove className="h-5 w-5" /> Sync manually
               </div>
             </TabCards.Button>
             {showCompute && (
               <TabCards.Button
-                className="shrink-0 whitespace-nowrap px-3"
+                className="min-w-36 shrink-0 whitespace-nowrap px-3"
                 value="compute"
               >
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center justify-center gap-1.5">
                   <RiBox3Line className="h-4 w-4 shrink-0" /> Inngest Compute
                 </div>
               </TabCards.Button>
             )}
             <TabCards.Button
-              className="shrink-0 whitespace-nowrap px-3"
+              className="min-w-36 shrink-0 whitespace-nowrap px-3"
               value="vercel"
             >
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center justify-center gap-1.5">
                 <IconVercel className="h-4 w-4" /> Sync with Vercel
               </div>
             </TabCards.Button>
             <TabCards.Button
-              className="shrink-0 whitespace-nowrap px-3"
+              className="min-w-36 shrink-0 whitespace-nowrap px-3"
               value="curl"
             >
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center justify-center gap-1.5">
                 <RiCodeLine className="h-5 w-5" /> Curl command
               </div>
             </TabCards.Button>
           </TabCards.ButtonList>
 
-          <TabCards.Content
-            value="manual"
-            onFocusCapture={() => setChoice('manual')}
-          >
+          <TabCards.Content value="manual">
             <ManualSync appsURL={appsURL} />
           </TabCards.Content>
           {showCompute && (
@@ -157,9 +151,8 @@ function SyncMethods({
           )}
           <TabCards.Content value="vercel">
             <p>
-              Inngest enables you to host your apps on Vercel using their
-              serverless functions platform. By using Inngest&apos;s official
-              Vercel integration, your apps will be synced automatically.
+              Connect your Vercel project to sync your functions automatically
+              when you deploy.
             </p>
             <div className="flex items-center justify-between pt-6">
               <Link

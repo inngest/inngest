@@ -89,7 +89,7 @@ it('shows four methods in order and records the default only as a view', () => {
     'Curl command',
   ]);
   expect(screen.getByRole('tab', { selected: true }).textContent?.trim()).toBe(
-    'Inngest Compute',
+    'Sync manually',
   );
   expect(
     state.send.mock.calls.map(([event]) => [event.name, event.data]),
@@ -100,7 +100,7 @@ it('shows four methods in order and records the default only as a view', () => {
         account_id: 'acct',
         surface: 'sync_new',
         entry_source: 'general',
-        method: 'compute',
+        method: 'manual',
       }),
     ],
   ]);
@@ -110,7 +110,7 @@ it('shows four methods in order and records the default only as a view', () => {
   expect(state.send.mock.lastCall?.[0].data).toMatchObject({
     action: 'method_selected',
     method: 'vercel',
-    previous_method: 'compute',
+    previous_method: 'manual',
   });
 });
 it('opens the manual form from external hosting and allows keyboard method selection', async () => {
@@ -136,18 +136,21 @@ it('preserves a manual form in use when access arrives and resets on account swi
   expect(screen.getByRole('tab', { selected: true }).textContent?.trim()).toBe(
     'Sync manually',
   );
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Inngest Compute' }), {
+    button: 0,
+  });
   state.account = 'second';
   eligible();
   view.rerender(<Page />);
   expect(screen.getByRole('tab', { selected: true }).textContent?.trim()).toBe(
-    'Inngest Compute',
+    'Sync manually',
   );
 });
 it('shows the Production preview without collecting discovery events', () => {
   state.search = { preview: 'compute' };
   const view = render(<Page />);
   expect(screen.getByRole('tab', { selected: true }).textContent?.trim()).toBe(
-    'Inngest Compute',
+    'Sync manually',
   );
   fireEvent.mouseDown(screen.getByRole('tab', { name: 'Curl command' }), {
     button: 0,
