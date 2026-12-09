@@ -4,8 +4,11 @@ import { Route } from './token';
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(),
+  request: vi.fn(),
   getClientSubscriptionToken: vi.fn(),
 }));
+
+vi.mock('graphql-request', () => ({ request: mocks.request }));
 
 vi.mock('@clerk/tanstack-react-start/server', () => ({
   auth: mocks.auth,
@@ -37,7 +40,14 @@ afterEach(() => {
 
 describe('POST /api/realtime/token', () => {
   it('signs only the authenticated user channel', async () => {
-    mocks.auth.mockResolvedValue({ userId: 'user_authenticated' });
+    mocks.auth.mockResolvedValue({
+      userId: 'user_authenticated',
+      orgId: 'org',
+      getToken: async () => 'clerk',
+    });
+    mocks.request.mockResolvedValue({
+      session: { permissions: ['insights:read:prompt'] },
+    });
     mocks.getClientSubscriptionToken.mockResolvedValue({ token: 'token' });
 
     const response = await post({

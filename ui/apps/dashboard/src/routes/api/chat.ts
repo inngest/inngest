@@ -1,5 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { auth } from '@clerk/tanstack-react-start/server';
+import { requireInsightsPrompt } from '@/lib/insightsAccess.server';
 import { z } from 'zod/v3';
 import { inngest } from '@/lib/inngest/client';
 import { insightsUserChannelKey } from '@/lib/inngest/realtime';
@@ -28,18 +28,9 @@ export const Route = createFileRoute('/api/chat')({
     handlers: {
       POST: async ({ request }) => {
         try {
-          //
-          // Authenticate the user using Clerk
-          const { userId } = await auth();
-          if (!userId) {
-            return new Response(
-              JSON.stringify({ error: 'Please sign in to create a token' }),
-              {
-                status: 401,
-                headers: { 'Content-Type': 'application/json' },
-              },
-            );
-          }
+          const access = await requireInsightsPrompt();
+          if (access instanceof Response) return access;
+          const { userId } = access;
 
           const body = await request.json();
 
