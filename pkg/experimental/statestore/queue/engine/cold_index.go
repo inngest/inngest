@@ -61,6 +61,7 @@ type ColdIndexEntry struct {
 	MutLSN      uint64
 	ColdLoc     coldqueue.ColdLocHint
 	IsWheel     bool
+	IsShallow   bool
 	SpillEpoch  uint64
 	ItemID      []byte
 	deleted     bool // MVCC-epoch delete marker (coldIdxFlagDeleted); never returned to callers
@@ -198,6 +199,7 @@ type ColdIndexScrubPtrInfo struct {
 	Pointer        queue.PointerKey
 	HasPointerKey  bool
 	HasLivePtrMeta bool // live 'p' record at (maxEpoch, aborted) with ColdCount > 0
+	IsShallowQueue bool // true when ScrubStep is evaluating a 'q' shallow FIFO primary record
 }
 
 // ShallowFIFOScanOptions configures ordered ScanShallowFIFO reads over 'q'.
@@ -234,14 +236,16 @@ type ColdIndexScrubStats struct {
 }
 
 // ColdCheckpointCutBinding binds a durable 0x13 checkpoint cut to the exact
-// ColdIndex state flushed for that cut so slim v2 restores verify Aux
+// ColdIndex state flushed for that cut so slim/shallow restores verify Aux
 // compatibility beyond an epoch high-water mark.
 type ColdCheckpointCutBinding struct {
-	CutEpoch          uint64
-	CheckpointLSN     uint64
-	EvictedPtrCount   int64
-	EvictedItemCount  int64
-	EvictedWheelCount int64
+	CutEpoch             uint64
+	CheckpointLSN        uint64
+	EvictedPtrCount      int64
+	EvictedItemCount     int64
+	EvictedWheelCount    int64
+	ShallowFIFOPtrCount  int64
+	ShallowFIFOItemCount int64
 }
 
 // ColdIndex is a durable secondary index for cold-spilled queue items, keyed

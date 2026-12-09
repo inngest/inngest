@@ -956,19 +956,23 @@ func (m *MemColdIndex) scrubV2PhasesLocked(
 					maxSeenLiveMut = effMut
 				}
 				sawLive = true
-				if isDead != nil && isDead(ColdIndexEntry{
-					ItemIDHash:  ent.item.Item.ItemIDHash,
-					GroupID:     ent.item.Item.GroupID,
-					PointerHash: ent.item.Item.PointerHash,
-					AtMS:        ent.item.Item.AtMS,
-					EnqueueLSN:  ent.item.Item.EnqueueLSN,
-					MutLSN:      effMut,
-					SpillEpoch:  ep,
-					ItemID:      ent.item.Item.ItemID,
-				}, resolvePtrInfo(ent.item.Item.PointerHash)) {
-					delete(byEp, ep)
-					stats.Deleted++
-					continue
+				if isDead != nil {
+					pInfo := resolvePtrInfo(ent.item.Item.PointerHash)
+					pInfo.IsShallowQueue = true
+					if isDead(ColdIndexEntry{
+						ItemIDHash:  ent.item.Item.ItemIDHash,
+						GroupID:     ent.item.Item.GroupID,
+						PointerHash: ent.item.Item.PointerHash,
+						AtMS:        ent.item.Item.AtMS,
+						EnqueueLSN:  ent.item.Item.EnqueueLSN,
+						MutLSN:      effMut,
+						SpillEpoch:  ep,
+						ItemID:      ent.item.Item.ItemID,
+					}, pInfo) {
+						delete(byEp, ep)
+						stats.Deleted++
+						continue
+					}
 				}
 			}
 			if len(byEp) == 0 {
@@ -1297,7 +1301,8 @@ func decodeMemSnapshotV2Sections(
 // RecordCheckpointCut records a durable cut binding and advances committedEpoch.
 func (m *MemColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) error {
 	if binding.CutEpoch == 0 || binding.EvictedPtrCount < 0 || binding.EvictedItemCount < 0 || binding.EvictedWheelCount < 0 ||
-		binding.EvictedWheelCount > binding.EvictedItemCount {
+		binding.EvictedWheelCount > binding.EvictedItemCount ||
+		binding.ShallowFIFOPtrCount < 0 || binding.ShallowFIFOItemCount < 0 {
 		return fmt.Errorf("statestore/queue: invalid cold index checkpoint cut binding: %w", ErrColdIndexInvalidArg)
 	}
 	m.mu.Lock()

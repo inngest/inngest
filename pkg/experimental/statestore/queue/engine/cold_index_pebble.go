@@ -64,6 +64,7 @@ const (
 	coldIdxFlagIsWheel      uint8 = 1 << 0
 	coldIdxFlagColdLocValid uint8 = 1 << 1
 	coldIdxFlagDeleted      uint8 = 1 << 2
+	coldIdxFlagIsShallow    uint8 = 1 << 3
 
 	coldIdxPtrFlagParked     uint8 = 1 << 0
 	coldIdxPtrFlagSequential uint8 = 1 << 1
@@ -779,6 +780,9 @@ func encodeColdIdxFlags(e *ColdIndexEntry) uint8 {
 	if e.deleted {
 		flags |= coldIdxFlagDeleted
 	}
+	if e.IsShallow {
+		flags |= coldIdxFlagIsShallow
+	}
 	return flags
 }
 
@@ -828,6 +832,7 @@ func decodeColdIdxItemVal(itemKey queue.ItemKey, spillEpoch uint64, v []byte) (C
 		Valid:      (flags & coldIdxFlagColdLocValid) != 0,
 	}
 	e.IsWheel = (flags & coldIdxFlagIsWheel) != 0
+	e.IsShallow = (flags & coldIdxFlagIsShallow) != 0
 	e.deleted = (flags & coldIdxFlagDeleted) != 0
 	e.SpillEpoch = spillEpoch
 	if itemIDLen > 0 {
@@ -871,6 +876,7 @@ func decodeColdIdxGroupVal(groupID [16]byte, itemKey queue.ItemKey, spillEpoch u
 			Valid:      (flags & coldIdxFlagColdLocValid) != 0,
 		},
 		IsWheel:    (flags & coldIdxFlagIsWheel) != 0,
+		IsShallow:  (flags & coldIdxFlagIsShallow) != 0,
 		SpillEpoch: spillEpoch,
 		deleted:    (flags & coldIdxFlagDeleted) != 0,
 	}, nil
@@ -1605,6 +1611,7 @@ func (p *PebbleColdIndex) ScrubStepWithPtrMeta(
 									if pErr != nil {
 										return false, pErr
 									}
+									ptrInfo.IsShallowQueue = true
 									if isDead(ColdIndexEntry{
 										ItemIDHash:  qItem.Item.ItemIDHash,
 										GroupID:     qItem.Item.GroupID,
