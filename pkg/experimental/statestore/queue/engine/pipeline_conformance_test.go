@@ -3861,6 +3861,33 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		t.Logf("%s (%s): exit=%d OK", tlaFile, cfgFile, gotExit)
 	}
 
+	runDeadlockCheck := func(t *testing.T, tlaFile, cfgFile string, wantExit int) {
+		t.Helper()
+		cmd := exec.Command(
+			everystateBin,
+			"-workers", "auto",
+			"-config", filepath.Join(specDir, cfgFile),
+			filepath.Join(specDir, tlaFile),
+		)
+		out, err := cmd.CombinedOutput()
+		gotExit := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("everystate %s (%s) exec error: %v\n%s", tlaFile, cfgFile, err, string(out))
+			}
+			gotExit = exitErr.ExitCode()
+		}
+		text := string(out)
+		if gotExit != wantExit {
+			t.Fatalf("everystate %s (%s): exit=%d want=%d\n%s", tlaFile, cfgFile, gotExit, wantExit, text)
+		}
+		if wantExit == 11 && !strings.Contains(text, "Error: Deadlock reached") {
+			t.Fatalf("everystate %s (%s): expected deadlock report\n%s", tlaFile, cfgFile, text)
+		}
+		t.Logf("%s (%s): exit=%d OK", tlaFile, cfgFile, gotExit)
+	}
+
 	// runBugCheck runs a bug cfg and checks that everystate reports the
 	// violation on the cfg's EXPECT line.  a bug cfg without that line only
 	// needs exit 12.  everystate does not name a failed temporal property, so
@@ -3938,6 +3965,18 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runModelCheck(t, "CommitLeaseAtomicity.tla", "CommitLeaseAtomicity.cfg", 0)
 	})
 
+	t.Run("QueueApplyLifecycle_clean", func(t *testing.T) {
+		runDeadlockCheck(t, "QueueApplyLifecycle.tla", "QueueApplyLifecycle.cfg", 0)
+	})
+
+	t.Run("QueueApplyLifecycle_BugLifecycleHoldsColdGateWhileQuiescing", func(t *testing.T) {
+		runDeadlockCheck(t, "QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugLifecycleHoldsColdGateWhileQuiescing.cfg", 11)
+	})
+
+	t.Run("QueueCutIdentity_clean", func(t *testing.T) {
+		runDeadlockCheck(t, "QueueCutIdentity.tla", "QueueCutIdentity.cfg", 0)
+	})
+
 	bugSpotChecks := []struct {
 		tla string
 		cfg string
@@ -3986,6 +4025,8 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeRestoreDropsSawEnqueue.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugPartialCommitLease.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg"},
+		{"QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugCheckpointIgnoresPartialApply.cfg"},
+		{"QueueCutIdentity.tla", "QueueCutIdentity_BugRestoreIgnoresCutID.cfg"},
 	}
 	for _, bc := range bugSpotChecks {
 		bc := bc
