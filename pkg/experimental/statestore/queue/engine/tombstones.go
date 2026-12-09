@@ -432,6 +432,33 @@ func (m *offheapKey16TombTable) GC(safeLSN uint64) int {
 	return removed
 }
 
+// GCByEffectiveCommitLSN purges superseded entries only when max(maxDeadLSN,
+// commitLSN) < safeLSN, matching IsColdItemDeadUpTo's effCommit predicate so a
+// claim/mutate entry recorded via AddSupersededAt(k, lsn-1, lsn) is never GC'd
+// before trimming at safeTrimLSN >= lsn has observed it.
+func (m *offheapKey16TombTable) GCByEffectiveCommitLSN(safeLSN uint64) int {
+	if m.tbl == nil || m.occupied == 0 || safeLSN == 0 {
+		return 0
+	}
+	removed := 0
+	for i := 0; i < m.tbl.slots; i++ {
+		sl := m.tbl.slot(i)
+		if sl[0] != tombSlotOccupied {
+			continue
+		}
+		maxDeadLSN := binary.LittleEndian.Uint64(sl[24:32])
+		commitLSN := binary.LittleEndian.Uint64(sl[32:40])
+		if max(maxDeadLSN, commitLSN) < safeLSN {
+			clear(sl)
+			sl[0] = tombSlotDeleted
+			m.occupied--
+			m.deleted++
+			removed++
+		}
+	}
+	return removed
+}
+
 func (m *offheapKey16TombTable) Snapshot() []ItemTombstone {
 	if m.tbl == nil || m.occupied == 0 {
 		return nil
@@ -947,7 +974,7 @@ func (ts *tombstoneStore) GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, 
 
 	removed := ts.groups.GC(safeLSN)
 	removed += ts.items.GC(safeLSN)
-	removed += ts.superseded.GC(safeLSN)
+	removed += ts.superseded.GCByEffectiveCommitLSN(safeLSN)
 
 	if maxPointerRuleSafeLSN != math.MaxUint64 {
 		prSafe := safeLSN

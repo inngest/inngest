@@ -795,8 +795,10 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 						curMax, curAborted := t.coldIdxReadState()
 						if curMax != resolved.maxValid ||
 							!epochRangesEqual(curAborted, resolved.aborted) ||
-							t.ptrOwnerSeq.Load() != resolved.ownerSeq ||
-							t.coldSpillSeq.Load() != resolved.spillSeq {
+							resolved.ownerSeq != ownerSeqBefore ||
+							resolved.spillSeq != spillSeqBefore ||
+							t.ptrOwnerSeq.Load() != ownerSeqBefore ||
+							t.coldSpillSeq.Load() != spillSeqBefore {
 							continue
 						}
 						coldCache = resolved
