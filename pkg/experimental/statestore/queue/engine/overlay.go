@@ -99,6 +99,8 @@ type overlayRec struct {
 	refs               int32
 	hasCaller          bool
 	outcome            atomic.Pointer[applyOutcome]
+	resumeIdx          int
+	partialOut         *applyOutcome
 	next               *overlayRec
 
 	// Non-replicated DRAM sideband for per-bucket observeRawKeyLocked (0 on WAL replay).
@@ -555,6 +557,9 @@ func (t *Table) TruncateStrict(lsn uint64) error {
 func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
+	for t.applyDraining {
+		t.applyCond.Wait()
+	}
 
 	floor := max(t.persistedCommitLSN.Load(), t.appliedLSN.Load(), t.checkpointLSN.Load())
 	if lsn < floor {
@@ -628,6 +633,15 @@ func (t *Table) SetPersistedCommitLSN(lsn uint64) {
 // head of the overlay list and appliedLSN is NOT advanced, preserving 100% WAL
 // replayability.
 func (t *Table) drainCommittedLocked(target uint64) error {
+	for t.applyDraining {
+		t.applyCond.Wait()
+	}
+	t.applyDraining = true
+	defer func() {
+		t.applyDraining = false
+		t.applyCond.Broadcast()
+	}()
+
 	for {
 		t.qmu.Lock()
 		if t.overlayHead == nil || t.overlayHead.lsn > target {
@@ -646,6 +660,18 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 		last.next = nil
 		t.qmu.Unlock()
 
+		reattach := func(cur *overlayRec) {
+			t.qmu.Lock()
+			if t.overlayHead == nil {
+				t.overlayHead = cur
+				t.overlayTail = last
+			} else {
+				last.next = t.overlayHead
+				t.overlayHead = cur
+			}
+			t.qmu.Unlock()
+		}
+
 		for r := first; r != nil; {
 			next := r.next
 			r.next = nil
@@ -660,21 +686,118 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				// replicated record is never silently skipped and appliedLSN
 				// never advances past it.
 				r.next = next
-				t.qmu.Lock()
-				if t.overlayHead == nil {
-					t.overlayHead = r
-					t.overlayTail = last
-				} else {
-					last.next = t.overlayHead
-					t.overlayHead = r
-				}
-				t.qmu.Unlock()
+				reattach(r)
 				return decErr
 			}
 			t.applyDecode = muts
-			out, applyErr := t.applyRecordLocked(r.lsn, muts, r.hasCaller, r)
+
+			// Pre-resolve any ColdIndex lookups strictly OFF cmu, st.mu, and
+			// trackerMu, then revalidate epoch/ownership/spill consistency under
+			// cmu before mutating state. If an off-cmu spill or ownership move
+			// races before apply mutates a mutation (including later OpClaims in
+			// a multi-claim batch), applyRecordLockedFrom returns
+			// (out, resumeIdx, errApplyColdCacheStale) so we resume cleanly at
+			// resumeIdx without re-applying earlier mutations. Once a mid-record
+			// resume occurs (or optimistic retries contend), acquire coldGateMu
+			// strictly off cmu (rank 17 -> 18) to quiesce spills/evictions across
+			// resolution + apply so completion is guaranteed without livelock.
+			out := r.partialOut
+			var applyErr error
+			resumeIdx := r.resumeIdx
+			const maxOptimisticRetries = 4
+			for attempt := 0; ; attempt++ {
+				if resumeIdx > 0 || attempt >= maxOptimisticRetries {
+					t.cmu.Unlock()
+					t.coldGateMu.Lock()
+					t.cmu.Lock()
+					if t.closed.Load() {
+						t.coldGateMu.Unlock()
+						applyErr = queue.ErrClosed
+						break
+					}
+					spillSeqBefore := t.coldSpillSeq.Load()
+					ownerSeqBefore := t.ptrOwnerSeq.Load()
+					needItems, needPtrs := t.collectApplyColdNeedsLocked(muts[resumeIdx:])
+					var coldCache applyColdCache
+					if len(needItems) == 0 && len(needPtrs) == 0 {
+						coldCache = applyColdCache{
+							ownerSeq: ownerSeqBefore,
+							spillSeq: spillSeqBefore,
+						}
+					} else {
+						t.cmu.Unlock()
+						resolved, rErr := t.resolveApplyColdOffLock(needItems, needPtrs)
+						t.cmu.Lock()
+						if t.closed.Load() {
+							t.coldGateMu.Unlock()
+							applyErr = queue.ErrClosed
+							break
+						}
+						if rErr != nil {
+							t.coldGateMu.Unlock()
+							applyErr = rErr
+							break
+						}
+						coldCache = resolved
+					}
+					var nextIdx int
+					out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, muts, resumeIdx, out, r.hasCaller, r, &coldCache)
+					t.coldGateMu.Unlock()
+					if errors.Is(applyErr, errApplyColdCacheStale) {
+						resumeIdx = nextIdx
+						continue
+					}
+					break
+				}
+
+				var coldCache applyColdCache
+				var preErr error
+				spillSeqBefore := t.coldSpillSeq.Load()
+				ownerSeqBefore := t.ptrOwnerSeq.Load()
+				needItems, needPtrs := t.collectApplyColdNeedsLocked(muts[resumeIdx:])
+				if len(needItems) == 0 && len(needPtrs) == 0 {
+					coldCache = applyColdCache{
+						ownerSeq: ownerSeqBefore,
+						spillSeq: spillSeqBefore,
+					}
+				} else {
+					t.cmu.Unlock()
+					resolved, rErr := t.resolveApplyColdOffLock(needItems, needPtrs)
+					t.cmu.Lock()
+					if t.closed.Load() {
+						preErr = queue.ErrClosed
+					} else if rErr != nil {
+						preErr = rErr
+					} else {
+						curMax, curAborted := t.coldIdxReadState()
+						if curMax != resolved.maxValid ||
+							!epochRangesEqual(curAborted, resolved.aborted) ||
+							t.ptrOwnerSeq.Load() != resolved.ownerSeq ||
+							t.coldSpillSeq.Load() != resolved.spillSeq {
+							continue
+						}
+						coldCache = resolved
+					}
+				}
+
+				if preErr != nil {
+					applyErr = preErr
+					break
+				}
+				var nextIdx int
+				out, nextIdx, applyErr = t.applyRecordLockedFrom(r.lsn, muts, resumeIdx, out, r.hasCaller, r, &coldCache)
+				if errors.Is(applyErr, errApplyColdCacheStale) {
+					resumeIdx = nextIdx
+					continue
+				}
+				break
+			}
 			clear(muts)
 			if applyErr != nil {
+				r.resumeIdx = resumeIdx
+				if resumeIdx > 0 {
+					r.partialOut = out
+				}
 				if r.hasCaller {
 					if out == nil {
 						out = &applyOutcome{err: applyErr}
@@ -688,17 +811,11 @@ func (t *Table) drainCommittedLocked(target uint64) error {
 				// Re-attach r..last at the front of the overlay so a later
 				// Apply / AdvanceCommit retries them in exact LSN order.
 				r.next = next
-				t.qmu.Lock()
-				if t.overlayHead == nil {
-					t.overlayHead = r
-					t.overlayTail = last
-				} else {
-					last.next = t.overlayHead
-					t.overlayHead = r
-				}
-				t.qmu.Unlock()
+				reattach(r)
 				return applyErr
 			}
+			r.resumeIdx = 0
+			r.partialOut = nil
 			t.lastApplyErr.Store(nil)
 			if r.hasCaller {
 				if out == nil {

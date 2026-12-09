@@ -17,7 +17,7 @@ func claimCutoffMS(nowMS, lookaheadMS int64) int64 {
 	return nowMS + lookaheadMS
 }
 
-func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, preAllocHandle ArenaHandle, preAllocLen uint32) error {
+func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, preAllocHandle ArenaHandle, preAllocLen uint32, coldCache *applyColdCache) error {
 	freePreAlloc := func() {
 		if preAllocHandle != InvalidArenaHandle {
 			_ = t.arena.Free(preAllocHandle)
@@ -33,36 +33,79 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	if pLSN, ok := st.pendingSeqClaim[m.Pointer]; ok && pLSN <= lsn {
 		delete(st.pendingSeqClaim, m.Pointer)
 	}
-	ps := st.ptrs[m.Pointer]
-	if ps == nil {
-		st.mu.Unlock()
-		freePreAlloc()
-		return nil
-	}
-	if m.Sequential {
-		ps.sequential = true
-	}
-	// Re-check parking, scope pause, and sequential exclusivity at commit/apply
-	// time (guards against racing ParkBucket, PauseScope, or competing ClaimBatch).
-	if ps.parked || t.scopeCtrl.IsPointerPaused(m.Pointer) {
-		st.mu.Unlock()
-		freePreAlloc()
-		return nil
-	}
-	if ps.sequential && ps.inProgCount > 0 {
-		st.mu.Unlock()
-		freePreAlloc()
-		return nil
-	}
-
 	cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)
+
+	ps := st.ptrs[m.Pointer]
+	var evictedMeta ColdPointerMeta
+	hasEvictedMeta := false
+	isSequential := m.Sequential
+	if ps == nil {
+		// Follower/WAL replay path: the leader may have promoted an item from
+		// an evicted Cold Wheel pointer and claimed it while this follower still
+		// has only 'p' and the wheel record. Validate against pre-resolved
+		// coldCache BEFORE creating a delta pointerState so rejected/failed
+		// claims never leave a stray unhydrated delta in st.ptrs.
+		if t.scopeCtrl.IsPointerPaused(m.Pointer) {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+		if coldCache != nil && (t.coldSpillSeq.Load() != coldCache.spillSeq || t.ptrOwnerSeq.Load() != coldCache.ownerSeq) {
+			st.mu.Unlock()
+			freePreAlloc()
+			return errApplyColdCacheStale
+		}
+		ent, ptr, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
+		if !ok || ptr != m.Pointer ||
+			(m.ExpectedMutLSN != 0 && ent.MutLSN != m.ExpectedMutLSN) ||
+			ent.AtMS > cutoffMS {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+		if meta, hasMeta := coldCache.lookupEvictedPtr(m.Pointer.PointerHash()); hasMeta {
+			if meta.Parked {
+				st.mu.Unlock()
+				freePreAlloc()
+				return nil
+			}
+			evictedMeta = meta
+			hasEvictedMeta = true
+			if meta.Sequential {
+				isSequential = true
+			}
+		}
+	} else {
+		if m.Sequential {
+			ps.sequential = true
+		}
+		isSequential = ps.sequential
+		// Re-check parking, scope pause, and sequential exclusivity at commit/apply
+		// time (guards against racing ParkBucket, PauseScope, or competing ClaimBatch).
+		if ps.parked || t.scopeCtrl.IsPointerPaused(m.Pointer) {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+		if ps.sequential && ps.inProgCount > 0 {
+			st.mu.Unlock()
+			freePreAlloc()
+			return nil
+		}
+	}
 
 	// Validate item strictly inside ps.hw of m.Pointer (or matching pointer/
 	// revision/schedule/sequential-head in L0/Cold strictly for deterministic
 	// follower/WAL replay where volatile L0 promotion or cold refill did not run).
 	var entry hotEntry
 	var fromL0, fromCold, fromInTransit bool
-	if cand, ok := ps.hw.GetByID(m.ItemIDHash); ok {
+	var hwCand hotEntry
+	var inHW bool
+	if ps != nil {
+		hwCand, inHW = ps.hw.GetByID(m.ItemIDHash)
+	}
+	if inHW {
+		cand := hwCand
 		if m.ExpectedMutLSN != 0 && cand.mutLSN() != m.ExpectedMutLSN {
 			st.mu.Unlock()
 			freePreAlloc()
@@ -97,7 +140,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	} else {
 		var l0Ent l0Entry
 		var gotL0 bool
-		if ps.l0Count > 0 {
+		if ps != nil && ps.l0Count > 0 {
 			hwMin, hasHWMin := ps.hw.PeekMin()
 			l0Ent, gotL0 = t.l0.RemoveIf(m.ItemIDHash, ps.sequential, func(ent l0Entry) bool {
 				if ent.Pointer != m.Pointer {
@@ -147,16 +190,18 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					return nil
 				}
 			} else {
-				ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
-				if coldErr != nil {
+				ent, ptr, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
+				if !ok {
+					if coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
+						st.mu.Unlock()
+						freePreAlloc()
+						return errApplyColdCacheStale
+					}
 					st.mu.Unlock()
 					freePreAlloc()
-					if out != nil {
-						out.err = coldErr
-					}
-					return coldErr
+					return nil
 				}
-				if !ok || ptr != m.Pointer ||
+				if ptr != m.Pointer ||
 					(m.ExpectedMutLSN != 0 && ent.MutLSN != m.ExpectedMutLSN) ||
 					ent.AtMS > cutoffMS {
 					st.mu.Unlock()
@@ -164,7 +209,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					return nil
 				}
 			}
-			if ps.sequential {
+			if ps != nil && ps.sequential {
 				if minEntry, hasMin := ps.hw.PeekMin(); hasMin && hotEntryCompareKey(minEntry, m.AtMS, m.ItemIDHash) < 0 {
 					st.mu.Unlock()
 					freePreAlloc()
@@ -214,6 +259,15 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					return err
 				}
 			}
+			if ps == nil {
+				ps = t.getOrCreatePointerLocked(st, m.Pointer)
+				if isSequential {
+					ps.sequential = true
+				}
+				if hasEvictedMeta && evictedMeta.LastUnparkedAtMS > ps.lastUnparkedAtMS {
+					ps.lastUnparkedAtMS = evictedMeta.LastUnparkedAtMS
+				}
+			}
 			entry = hotEntry{
 				AtMS:                m.AtMS,
 				ItemIDHash:          m.ItemIDHash,
@@ -260,6 +314,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		t.backlogSize.Add(-1)
 	}
 	ps.inProgCount++
+	ps.stateRev++
 	if m.Provisional {
 		ps.addProvisionalLocked(m.LeaseExpiresAt)
 	}

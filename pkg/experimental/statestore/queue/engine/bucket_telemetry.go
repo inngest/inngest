@@ -371,29 +371,32 @@ func (ps *pointerState) completionRateLocked(nowMS int64) float64 {
 	return weightedCount / (float64(bucketAckWindowMS) / 1000.0)
 }
 
-// computeBurndownLocked estimates seconds required to drain ps's current backlog
-// using bucket-level rate/exec time first and falling back to function-level
-// rolling telemetry. Caller locks st.mu.
-func (ps *pointerState) computeBurndownLocked(nowMS int64, funcMeanExecMS float64, funcCompletionRate float64) (burndownSec float64, known bool, source string) {
-	depth := ps.backlog()
+func computeBurndown(depth, inProgCount int64, bucketRate, bucketExecMS, funcMeanExecMS, funcCompletionRate float64) (burndownSec float64, known bool, source string) {
 	if depth <= 0 {
 		return 0, true, "empty"
 	}
-	if rate := ps.completionRateLocked(nowMS); rate > 0 {
-		return float64(depth) / rate, true, "bucket_rate"
+	if bucketRate > 0 {
+		return float64(depth) / bucketRate, true, "bucket_rate"
 	}
-	if ps.emaExecMS > 0 {
-		conc := max(int64(1), ps.inProgCount)
-		return (float64(depth) * ps.emaExecMS / 1000.0) / float64(conc), true, "bucket_exec_time"
+	if bucketExecMS > 0 {
+		conc := max(int64(1), inProgCount)
+		return (float64(depth) * bucketExecMS / 1000.0) / float64(conc), true, "bucket_exec_time"
 	}
 	if funcCompletionRate > 0 {
 		return float64(depth) / funcCompletionRate, true, "function_rate"
 	}
 	if funcMeanExecMS > 0 {
-		conc := max(int64(1), ps.inProgCount)
+		conc := max(int64(1), inProgCount)
 		return (float64(depth) * funcMeanExecMS / 1000.0) / float64(conc), true, "function_exec_time"
 	}
 	return 0, false, "unknown"
+}
+
+// computeBurndownLocked estimates seconds required to drain ps's current backlog
+// using bucket-level rate/exec time first and falling back to function-level
+// rolling telemetry. Caller locks st.mu.
+func (ps *pointerState) computeBurndownLocked(nowMS int64, funcMeanExecMS float64, funcCompletionRate float64) (burndownSec float64, known bool, source string) {
+	return computeBurndown(ps.backlog(), ps.inProgCount, ps.completionRateLocked(nowMS), ps.emaExecMS, funcMeanExecMS, funcCompletionRate)
 }
 
 // bucketRankingEntryLocked builds a BucketRankingEntry snapshot for ps.

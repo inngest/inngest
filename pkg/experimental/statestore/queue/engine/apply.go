@@ -18,8 +18,13 @@ import (
 // Local capacity failures (ErrArenaFull) return non-nil infraErr without
 // mutating state so drainCommittedLocked retains the record and does NOT
 // advance appliedLSN.
-func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool, rec *overlayRec) (*applyOutcome, error) {
-	out, infraErr := t.applyRecordLockedBody(lsn, muts, wantOutcome, rec)
+func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool, rec *overlayRec, coldCache *applyColdCache) (*applyOutcome, error) {
+	out, _, err := t.applyRecordLockedFrom(lsn, muts, 0, nil, wantOutcome, rec, coldCache)
+	return out, err
+}
+
+func (t *Table) applyRecordLockedFrom(lsn uint64, muts []Mutation, startIdx int, out *applyOutcome, wantOutcome bool, rec *overlayRec, coldCache *applyColdCache) (*applyOutcome, int, error) {
+	out, resumeIdx, infraErr := t.applyRecordLockedBody(lsn, muts, startIdx, out, wantOutcome, rec, coldCache)
 	if infraErr == nil {
 		for i := range muts {
 			if muts[i].NowMS > 0 {
@@ -27,68 +32,69 @@ func (t *Table) applyRecordLocked(lsn uint64, muts []Mutation, wantOutcome bool,
 			}
 		}
 	}
-	return out, infraErr
+	return out, resumeIdx, infraErr
 }
 
-func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome bool, rec *overlayRec) (*applyOutcome, error) {
-	var out *applyOutcome
-	if wantOutcome {
+func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int, out *applyOutcome, wantOutcome bool, rec *overlayRec, coldCache *applyColdCache) (*applyOutcome, int, error) {
+	if wantOutcome && out == nil {
 		out = &applyOutcome{}
 	}
-	if len(muts) == 0 {
-		return out, nil
+	if len(muts) == 0 || startIdx >= len(muts) {
+		return out, len(muts), nil
 	}
 
-	// Atomic all-or-nothing CommitLease ([OpAckLease, OpEnqueue...]).
-	if len(muts) > 1 && muts[0].Op == OpAckLease && muts[1].Op == OpEnqueue {
-		err := t.applyCommitLeaseLocked(lsn, muts, out, rec)
-		return out, err
-	}
-
-	// Atomic Enqueue with piggybacked priority hint ([OpSetScopePriority, OpEnqueue]
-	// or [OpEnqueue, OpSetScopePriority]): OpSetScopePriority must ONLY take effect
-	// if OpEnqueue passes all validation (duplicate/idempotent/canceled) and arena
-	// allocation succeeds!
-	if len(muts) == 2 {
-		obsHash, obsSample := rec.enqueueObsAt(0)
-		if muts[0].Op == OpSetScopePriority && muts[1].Op == OpEnqueue {
-			err := t.applyEnqueueLocked(lsn, &muts[1], &muts[0], out, obsHash, obsSample)
-			return out, err
+	if startIdx == 0 {
+		// Atomic all-or-nothing CommitLease ([OpAckLease, OpEnqueue...]).
+		if len(muts) > 1 && muts[0].Op == OpAckLease && muts[1].Op == OpEnqueue {
+			err := t.applyCommitLeaseLocked(lsn, muts, out, rec, coldCache)
+			return out, 0, err
 		}
-		if muts[0].Op == OpEnqueue && muts[1].Op == OpSetScopePriority {
-			err := t.applyEnqueueLocked(lsn, &muts[0], &muts[1], out, obsHash, obsSample)
-			return out, err
-		}
-	}
 
-	// Atomic UnclaimAndPark ([OpUnclaim..., OpParkBucket?]): validate all
-	// LeaseTokens, pointer ownership, and uniqueness before mutating any lease
-	// or parking the pointer.
-	if muts[0].Op == OpUnclaim {
-		seenUnclaim := make(map[queue.ItemKey]struct{}, len(muts))
-		for i := range muts {
-			if muts[i].Op != OpUnclaim {
-				continue
+		// Atomic Enqueue with piggybacked priority hint ([OpSetScopePriority, OpEnqueue]
+		// or [OpEnqueue, OpSetScopePriority]): OpSetScopePriority must ONLY take effect
+		// if OpEnqueue passes all validation (duplicate/idempotent/canceled) and arena
+		// allocation succeeds!
+		if len(muts) == 2 {
+			obsHash, obsSample := rec.enqueueObsAt(0)
+			if muts[0].Op == OpSetScopePriority && muts[1].Op == OpEnqueue {
+				err := t.applyEnqueueLocked(lsn, &muts[1], &muts[0], out, obsHash, obsSample, coldCache)
+				return out, 0, err
 			}
-			if _, dup := seenUnclaim[muts[i].ItemIDHash]; dup {
-				if out != nil {
-					out.err = queue.ErrInvalidArg
-				}
-				return out, nil
+			if muts[0].Op == OpEnqueue && muts[1].Op == OpSetScopePriority {
+				err := t.applyEnqueueLocked(lsn, &muts[0], &muts[1], out, obsHash, obsSample, coldCache)
+				return out, 0, err
 			}
-			seenUnclaim[muts[i].ItemIDHash] = struct{}{}
-			cur, ok := t.inProg.Validate(muts[i].ItemIDHash, muts[i].LeaseToken)
-			if !ok {
-				if out != nil {
-					out.err = queue.ErrInvalidLease
+		}
+
+		// Atomic UnclaimAndPark ([OpUnclaim..., OpParkBucket?]): validate all
+		// LeaseTokens, pointer ownership, and uniqueness before mutating any lease
+		// or parking the pointer.
+		if muts[0].Op == OpUnclaim {
+			seenUnclaim := make(map[queue.ItemKey]struct{}, len(muts))
+			for i := range muts {
+				if muts[i].Op != OpUnclaim {
+					continue
 				}
-				return out, nil
-			}
-			if cur.Pointer != muts[i].Pointer {
-				if out != nil {
-					out.err = queue.ErrInvalidArg
+				if _, dup := seenUnclaim[muts[i].ItemIDHash]; dup {
+					if out != nil {
+						out.err = queue.ErrInvalidArg
+					}
+					return out, 0, nil
 				}
-				return out, nil
+				seenUnclaim[muts[i].ItemIDHash] = struct{}{}
+				cur, ok := t.inProg.Validate(muts[i].ItemIDHash, muts[i].LeaseToken)
+				if !ok {
+					if out != nil {
+						out.err = queue.ErrInvalidLease
+					}
+					return out, 0, nil
+				}
+				if cur.Pointer != muts[i].Pointer {
+					if out != nil {
+						out.err = queue.ErrInvalidArg
+					}
+					return out, 0, nil
+				}
 			}
 		}
 	}
@@ -102,14 +108,14 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 	}
 	var preClaimHandles map[int]preAllocClaim
 	hasClaimOp := false
-	for i := range muts {
+	for i := startIdx; i < len(muts); i++ {
 		if muts[i].Op == OpClaim {
 			hasClaimOp = true
 			break
 		}
 	}
 	if hasClaimOp {
-		for i := range muts {
+		for i := startIdx; i < len(muts); i++ {
 			m := &muts[i]
 			if m.Op != OpClaim {
 				continue
@@ -121,7 +127,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 			st.mu.Lock()
 			ps := st.ptrs[m.Pointer]
 			needColdAlloc := false
-			if ps != nil && !ps.hw.HasID(m.ItemIDHash) && !t.l0.Has(m.ItemIDHash) {
+			if (ps == nil || !ps.hw.HasID(m.ItemIDHash)) && !t.l0.Has(m.ItemIDHash) {
 				cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)
 				t.trackerMu.Lock()
 				alreadyTracked := t.tracker.HasItem(m.ItemIDHash)
@@ -134,25 +140,29 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				if !alreadyTracked {
 					if inTransit {
 						itMutLSN := coldItemMutLSN(&it.Item)
-						if it.Pointer == m.Pointer &&
+						if ps != nil && it.Pointer == m.Pointer &&
 							!t.tombstones.IsColdItemDead(m.Pointer.Scope.L4, m.Pointer.PointerHash(), it.Item.GroupID, m.ItemIDHash, it.Item.EnqueueLSN, itMutLSN) &&
 							(m.ExpectedMutLSN == 0 || itMutLSN == m.ExpectedMutLSN) &&
 							it.Item.AtMS <= cutoffMS {
 							needColdAlloc = true
 						}
 					} else {
-						ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
-						if coldErr != nil {
+						ent, ptr, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
+						if coldCache != nil && (t.coldSpillSeq.Load() != coldCache.spillSeq || (ps == nil && t.ptrOwnerSeq.Load() != coldCache.ownerSeq)) {
 							st.mu.Unlock()
 							for _, pa := range preClaimHandles {
 								_ = t.arena.Free(pa.handle)
 							}
-							if out != nil {
-								out.err = coldErr
+							return out, startIdx, errApplyColdCacheStale
+						}
+						evictedParked := false
+						if ps == nil {
+							if meta, hasMeta := coldCache.lookupEvictedPtr(m.Pointer.PointerHash()); hasMeta && meta.Parked {
+								evictedParked = true
 							}
-							return out, coldErr
 						}
 						if ok &&
+							!evictedParked &&
 							ptr == m.Pointer &&
 							(m.ExpectedMutLSN == 0 || ent.MutLSN == m.ExpectedMutLSN) &&
 							ent.AtMS <= cutoffMS {
@@ -174,7 +184,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 					if out != nil {
 						out.err = err
 					}
-					return out, err
+					return out, startIdx, err
 				}
 				if preClaimHandles == nil {
 					preClaimHandles = make(map[int]preAllocClaim)
@@ -205,14 +215,19 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 	}
 
 	enqIdx := 0
-	for i := range muts {
+	for i := 0; i < startIdx; i++ {
+		if muts[i].Op == OpEnqueue {
+			enqIdx++
+		}
+	}
+	for i := startIdx; i < len(muts); i++ {
 		m := &muts[i]
 		switch m.Op {
 		case OpEnqueue:
 			obsHash, obsSample := rec.enqueueObsAt(enqIdx)
 			enqIdx++
-			if err := t.applyEnqueueLocked(lsn, m, nil, out, obsHash, obsSample); err != nil {
-				return out, err
+			if err := t.applyEnqueueLocked(lsn, m, nil, out, obsHash, obsSample, coldCache); err != nil {
+				return out, i, err
 			}
 		case OpClaim:
 			var paHandle ArenaHandle
@@ -222,12 +237,12 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				paLen = pa.encLen
 				delete(preClaimHandles, i)
 			}
-			if err := t.applyClaimLocked(lsn, m, out, paHandle, paLen); err != nil {
-				return out, err
+			if err := t.applyClaimLocked(lsn, m, out, paHandle, paLen, coldCache); err != nil {
+				return out, i, err
 			}
 		case OpExtendLease:
 			if err := t.applyExtendLeaseLocked(lsn, m, out); err != nil {
-				return out, err
+				return out, i, err
 			}
 		case OpAckLease:
 			acked, _, _, _, err := t.applyAckLeaseLocked(lsn, m, false, false)
@@ -235,7 +250,7 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				if out != nil {
 					out.err = err
 				}
-				return out, err
+				return out, i, err
 			}
 			if out != nil {
 				if acked {
@@ -251,39 +266,39 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				if out != nil {
 					out.err = err
 				}
-				return out, err
+				return out, i, err
 			}
 		case OpRequeue:
 			if err := t.applyRequeueLocked(lsn, m, out); err != nil {
-				return out, err
+				return out, i, err
 			}
 		case OpCancelGroup:
 			if err := t.applyCancelGroupLocked(lsn, m); err != nil {
 				if out != nil {
 					out.err = err
 				}
-				return out, err
+				return out, i, err
 			}
 		case OpCancelItem:
 			if err := t.applyCancelItemLocked(lsn, m); err != nil {
 				if out != nil {
 					out.err = err
 				}
-				return out, err
+				return out, i, err
 			}
 		case OpCancelPointer:
 			if err := t.applyCancelPointerLocked(lsn, m); err != nil {
 				if out != nil {
 					out.err = err
 				}
-				return out, err
+				return out, i, err
 			}
 		case OpBulkCancel:
 			if err := t.applyBulkCancelLocked(lsn, m); err != nil {
 				if out != nil {
 					out.err = err
 				}
-				return out, err
+				return out, i, err
 			}
 		case OpParkBucket:
 			t.applyParkBucketLocked(m)
@@ -296,8 +311,8 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 		case OpUnpauseScope:
 			t.applyUnpauseScopeLocked(m)
 		case OpMutateItemByID:
-			if err := t.applyMutateItemByIDLocked(lsn, m, out); err != nil {
-				return out, err
+			if err := t.applyMutateItemByIDLocked(lsn, m, out, coldCache); err != nil {
+				return out, i, err
 			}
 		case OpReleaseSingleton:
 			t.applyReleaseSingletonLocked(m, out)
@@ -306,13 +321,13 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, wantOutcome b
 				if out != nil {
 					out.err = err
 				}
-				return out, err
+				return out, i, err
 			}
 		case OpTrackerDigest:
 			t.applyTrackerDigestLocked(lsn, m)
 		}
 	}
-	return out, nil
+	return out, len(muts), nil
 }
 
 func (t *Table) applyReleaseSingletonLocked(m *Mutation, out *applyOutcome) {
@@ -541,7 +556,7 @@ func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSp
 //     If arena allocation fails, free all pre-allocated handles and return
 //     ErrArenaFull WITHOUT mutating P or advancing appliedLSN.
 //  4. Only when all validations and allocations succeed, commit Ack(P) + Enqueue(S1..Sn).
-func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOutcome, rec *overlayRec) error {
+func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOutcome, rec *overlayRec, coldCache *applyColdCache) error {
 	ackMut := &muts[0]
 	rest := muts[1:]
 	splitIdx := 0
@@ -698,16 +713,13 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	if logicalErr == nil && t.coldItemCount.Load() > 0 {
 		for i := range succs {
 			s := &succs[i]
-			ent, _, ok, coldErr := t.lookupLiveColdItemErr(s.ItemIDHash)
-			if coldErr != nil {
-				if out != nil {
-					out.err = coldErr
-				}
-				return coldErr
-			}
+			ent, _, ok := coldCache.lookupLiveItem(t, s.ItemIDHash)
 			if ok && bytes.Equal(ent.ItemID, s.ItemID) {
 				logicalErr = queue.ErrDuplicateItem
 				break
+			}
+			if !ok && coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
+				return errApplyColdCacheStale
 			}
 		}
 	}
@@ -918,6 +930,7 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 			return
 		}
 		ps.l0Count++
+		ps.stateRev++
 		t.l0ItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
@@ -936,6 +949,7 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 			st.mu.Unlock()
 			return
 		}
+		ps.stateRev++
 		t.hotItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
@@ -967,7 +981,7 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 	t.emitEvents(events)
 }
 
-func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, out *applyOutcome, obsRawKeyHash uint64, obsKeySample []byte) error {
+func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, out *applyOutcome, obsRawKeyHash uint64, obsKeySample []byte, coldCache *applyColdCache) error {
 	if queue.IsFinalizeItemID(m.ItemID) || queue.IsFinalizePointer(m.Pointer) {
 		// staging rejects these.  only apply enqueues F, through
 		// insertFinalizeItemLocked.
@@ -1103,14 +1117,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 		}
 		t.trackerMu.Unlock()
 	}
-	ent, _, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
-	if coldErr != nil {
-		st.mu.Unlock()
-		if out != nil {
-			out.err = coldErr
-		}
-		return coldErr
-	}
+	ent, _, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
 	if ok && bytes.Equal(ent.ItemID, m.ItemID) {
 		st.mu.Unlock()
 		if out != nil {
@@ -1118,6 +1125,10 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			out.existingGroupID = ent.GroupID
 		}
 		return nil
+	}
+	if !ok && coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
+		st.mu.Unlock()
+		return errApplyColdCacheStale
 	}
 	t.seenRing.Prune(msToSec(m.NowMS))
 	if t.seenRing.Contains(m.ItemIDHash, msToSec(m.NowMS)) {
@@ -1217,6 +1228,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			return nil
 		}
 		ps.l0Count++
+		ps.stateRev++
 		t.l0ItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
@@ -1242,6 +1254,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			}
 			return nil
 		}
+		ps.stateRev++
 		t.hotItemCount.Add(1)
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()

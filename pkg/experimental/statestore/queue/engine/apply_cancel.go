@@ -286,6 +286,15 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 	t.trackerMu.Unlock()
 
 	ps := st.ptrs[m.Pointer]
+	if ps == nil || !ps.coldMetaLoaded {
+		// Pointer is evicted in Pebble 'p' (or an unhydrated delta whose cold
+		// base still lives in Pebble 'p'): record pending cancel under st.mu so
+		// whichever runs first under coldGateMu (coldOpDropPtr or hydrate)
+		// retires 'p' and subtracts the pre-cancel count exactly once.
+		if t.cold != nil && t.coldEvictedPtrCount.Load() > 0 {
+			t.markEvictedPtrCancelPending(ptrHash, lsn)
+		}
+	}
 	var oldDepth int64
 	if ps != nil {
 		oldDepth = ps.backlog()
@@ -344,6 +353,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			t.backlogSize.Add(-oldCold)
 			st.markColdDirtyLocked(ptrHash)
 		}
+		ps.stateRev++
 		if ps.parked {
 			ps.parked = false
 			ps.wakeAtMS = 0
@@ -363,6 +373,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 		t.enqueuePendingColdOpLocked(pendingColdOp{
 			lsn:     lsn,
 			kind:    coldOpDropPtr,
+			ptr:     m.Pointer,
 			ptrHash: ptrHash,
 		})
 	}
@@ -561,7 +572,20 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 			t.enqueuePendingColdOpLocked(pendingColdOp{
 				lsn:        lsn,
 				kind:       coldOpDropGroupTS,
+				ptr:        ptr,
 				ptrHash:    ptr.PointerHash(),
+				groupScope: m.GroupScope,
+				startMS:    m.StartMS,
+				endMS:      m.EndMS,
+			})
+		}
+		// Always enqueue a scope-level drop op when eviction is enabled so
+		// BulkCancel covers both already-evicted pointers and any pointer
+		// evicted concurrently during hot fan-out.
+		if t.coldPtrEvictionEnabled && t.coldIdx != nil {
+			t.enqueuePendingColdOpLocked(pendingColdOp{
+				lsn:        lsn,
+				kind:       coldOpDropScopeGroupTS,
 				groupScope: m.GroupScope,
 				startMS:    m.StartMS,
 				endMS:      m.EndMS,
@@ -589,6 +613,7 @@ func (t *Table) applyParkBucketLocked(m *Mutation) {
 	}
 	ps.parked = true
 	ps.wakeAtMS = m.WakeAtMS
+	ps.stateRev++
 	t.l0.SetParked(m.Pointer, m.WakeAtMS)
 	if t.observer != nil {
 		events = append(events, queue.ReadyEvent{
@@ -628,6 +653,7 @@ func (t *Table) applyUnparkBucketLocked(m *Mutation) {
 			ps.parked = false
 			ps.wakeAtMS = 0
 			ps.lastUnparkedAtMS = m.NowMS
+			ps.stateRev++
 			t.l0.ClearParked(ptr)
 			t.updatePointerReadinessLocked(ps, &events)
 			t.maybePrunePointerLocked(st, ps)

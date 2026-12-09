@@ -99,13 +99,33 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	var applied, curPersisted uint64
 	for attempt := 0; ; attempt++ {
 		t.coldGateMu.Lock()
+		if attempt == 0 {
+			if _, err := t.evictEligibleColdPointersUnderColdGateLocked(0); err != nil {
+				t.coldGateMu.Unlock()
+				return coldqueue.CheckpointData{}, false, err
+			}
+		}
 		if p := effectivePersisted(); p > 0 {
 			t.drainPendingColdOpsUpToUnderGateLocked(p)
+		}
+		var wheelEvents []queue.ReadyEvent
+		if err := t.drainPendingWheelDecsUnderColdGateLocked(&wheelEvents); err != nil {
+			t.emitEvents(wheelEvents)
+			t.coldGateMu.Unlock()
+			return coldqueue.CheckpointData{}, false, err
+		}
+		t.emitEvents(wheelEvents)
+		if err := t.hydrateAllPendingDeltasUnderColdGateLocked(); err != nil {
+			t.coldGateMu.Unlock()
+			return coldqueue.CheckpointData{}, false, err
 		}
 		t.cmu.Lock()
 		applied = t.appliedLSN.Load()
 		curPersisted = effectivePersisted()
-		if applied <= curPersisted {
+		if applied <= curPersisted &&
+			!t.hasPendingColdOpsUpToLocked(applied) &&
+			t.unhydratedDeltaCount.Load() == 0 &&
+			t.pendingWheelDecCount.Load() == 0 {
 			break
 		}
 		t.cmu.Unlock()
@@ -120,136 +140,98 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 	return t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
 }
 
+func (t *Table) hasPendingColdOpsUpToLocked(lsn uint64) bool {
+	if t.cold == nil || len(t.pendingColdOps) == 0 {
+		return false
+	}
+	for i := range t.pendingColdOps {
+		if t.pendingColdOps[i].lsn <= lsn {
+			return true
+		}
+	}
+	return false
+}
+
 // checkpointCutUnderColdGateLocked cuts a single consistent 0x13 checkpoint at
 // the current appliedLSN while the caller ALREADY holds reclaimMu (rank 15) and
 // coldGateMu (rank 17). When appliedLSN > persistedCommitLSN and persistFn is
 // non-nil, persistFn is invoked while cmu (rank 18) is locked so appliedLSN
 // cannot advance ahead of the persisted barrier before snapshot capture.
+// Pending cold ops and unhydrated deltas are always prepared strictly OFF cmu
+// and re-verified under cmu before capture.
 // Leaves coldGateMu locked on return (and cmu unlocked).
 func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn func(lsn uint64) (uint64, error)) (coldqueue.CheckpointData, bool, error) {
 	if t.closed.Load() {
 		return coldqueue.CheckpointData{}, false, queue.ErrClosed
 	}
-	t.cmu.Lock()
-	applied := t.appliedLSN.Load()
-	curPersisted := t.persistedCommitLSN.Load()
-	if applied > curPersisted {
-		if persistFn == nil {
-			t.cmu.Unlock()
-			return coldqueue.CheckpointData{}, false, nil
+	const maxCutPrepRetries = 16
+	var applied, curPersisted uint64
+	for attempt := 0; ; attempt++ {
+		if attempt == 0 {
+			if _, err := t.evictEligibleColdPointersUnderColdGateLocked(0); err != nil {
+				return coldqueue.CheckpointData{}, false, err
+			}
 		}
-		p, err := persistFn(applied)
-		if err != nil {
-			t.cmu.Unlock()
+		if p := t.persistedCommitLSN.Load(); p > 0 {
+			t.drainPendingColdOpsUpToUnderGateLocked(p)
+		}
+		var wheelEvents []queue.ReadyEvent
+		if err := t.drainPendingWheelDecsUnderColdGateLocked(&wheelEvents); err != nil {
+			t.emitEvents(wheelEvents)
 			return coldqueue.CheckpointData{}, false, err
 		}
-		for {
-			cur := t.persistedCommitLSN.Load()
-			if p <= cur || t.persistedCommitLSN.CompareAndSwap(cur, p) {
-				break
-			}
+		t.emitEvents(wheelEvents)
+		if err := t.hydrateAllPendingDeltasUnderColdGateLocked(); err != nil {
+			return coldqueue.CheckpointData{}, false, err
 		}
+
+		t.cmu.Lock()
+		if t.closed.Load() {
+			t.cmu.Unlock()
+			return coldqueue.CheckpointData{}, false, queue.ErrClosed
+		}
+		applied = t.appliedLSN.Load()
 		curPersisted = t.persistedCommitLSN.Load()
 		if applied > curPersisted {
-			t.cmu.Unlock()
-			return coldqueue.CheckpointData{}, false, nil
-		}
-	}
-
-	// Drain any pendingColdOps <= applied directly under the already-held cmu
-	// (every op acquires only ranks 19, 25, 27, 28 > 18).
-	if t.cold != nil && len(t.pendingColdOps) > 0 {
-		var ready []pendingColdOp
-		writeIdx := 0
-		for _, op := range t.pendingColdOps {
-			if op.lsn <= applied {
-				ready = append(ready, op)
-			} else {
-				t.pendingColdOps[writeIdx] = op
-				writeIdx++
+			if persistFn == nil {
+				t.cmu.Unlock()
+				return coldqueue.CheckpointData{}, false, nil
+			}
+			p, err := persistFn(applied)
+			if err != nil {
+				t.cmu.Unlock()
+				return coldqueue.CheckpointData{}, false, err
+			}
+			for {
+				cur := t.persistedCommitLSN.Load()
+				if p <= cur || t.persistedCommitLSN.CompareAndSwap(cur, p) {
+					break
+				}
+			}
+			curPersisted = t.persistedCommitLSN.Load()
+			if applied > curPersisted {
+				t.cmu.Unlock()
+				return coldqueue.CheckpointData{}, false, nil
 			}
 		}
-		clear(t.pendingColdOps[writeIdx:])
-		if writeIdx == 0 && cap(t.pendingColdOps) > 1024 {
-			t.pendingColdOps = nil
-		} else {
-			t.pendingColdOps = t.pendingColdOps[:writeIdx]
+
+		if !t.hasPendingColdOpsUpToLocked(applied) &&
+			t.unhydratedDeltaCount.Load() == 0 &&
+			t.pendingWheelDecCount.Load() == 0 {
+			break
 		}
-		t.hasPendingColdOps.Store(writeIdx > 0)
-		t.execPendingColdOpsLocked(ready)
+		// A new cancel op <= applied or an enqueue delta arrived between
+		// off-lock prep and cmu.Lock() (or persistFn raised persistedCommitLSN
+		// across queued ops). Release cmu and complete prep off-lock.
+		t.cmu.Unlock()
+		if attempt >= maxCutPrepRetries {
+			return coldqueue.CheckpointData{}, false, nil
+		}
+		runtime.Gosched()
 	}
 
 	restoreGen := t.restoreGen.Load()
 	return t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
-}
-
-// execPendingColdOpsLocked executes popped deferred cold ops while caller holds
-// coldGateMu (17) and cmu (18). Every lock acquired here has rank > 18 and is
-// released before taking any lower-ranked lock.
-func (t *Table) execPendingColdOpsLocked(ops []pendingColdOp) {
-	for _, op := range ops {
-		switch op.kind {
-		case coldOpDropPtr:
-			if _, err := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn); err == nil {
-				t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
-			} else {
-				t.recordColdFatalErr(err)
-			}
-		case coldOpDropGroupTS:
-			_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS, op.lsn)
-			if err == nil {
-				t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
-			} else {
-				t.recordColdFatalErr(err)
-			}
-			if itemsDropped > 0 {
-				if ptr, ok := t.ptrReg.Lookup(op.ptrHash); ok {
-					var events []queue.ReadyEvent
-					needRefresh := false
-					st := t.stripeOf(ptr)
-					st.mu.Lock()
-					if ps := st.ptrs[ptr]; ps != nil {
-						t.decPointerColdCountLocked(ps, itemsDropped, 0, true)
-						if ps.coldCount > ps.coldWheelCount {
-							needRefresh = true
-						}
-						t.updatePointerReadinessLocked(ps, &events)
-						t.maybePrunePointerLocked(st, ps)
-					}
-					st.mu.Unlock()
-					t.emitEvents(events)
-					if needRefresh {
-						t.refreshColdPointerWatermarks(ptr, op.ptrHash)
-					}
-				}
-			}
-		case coldOpMarkGroupDirty:
-			if t.coldItemCount.Load() > 0 && t.coldIdx != nil {
-				maxValid, aborted := t.coldIdxReadState()
-				ents, err := t.coldIdx.ItemsByGroup(op.groupID, maxValid, aborted)
-				if err != nil {
-					if !(t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
-						t.recordColdIdxRetryErr(err)
-					}
-				} else if len(ents) > 0 {
-					seenPtrs := make(map[coldqueue.PointerHash]struct{})
-					for i := range ents {
-						ph := ents[i].PointerHash
-						if _, dup := seenPtrs[ph]; dup {
-							continue
-						}
-						seenPtrs[ph] = struct{}{}
-						if ptr, ok := t.ptrReg.Lookup(ph); ok {
-							st := t.stripeOf(ptr)
-							st.mu.Lock()
-							st.markColdDirtyLocked(ph)
-							st.mu.Unlock()
-						}
-					}
-				}
-			}
-		}
-	}
 }
 
 // captureAndWriteCheckpointUnderColdGateLocked captures a deep copy of DRAM
@@ -259,7 +241,8 @@ func (t *Table) execPendingColdOpsLocked(ops []pendingColdOp) {
 // on return cmu is unlocked and coldGateMu remains locked.
 func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context, applied, curPersisted, restoreGen uint64) (coldqueue.CheckpointData, bool, error) {
 	cutEpoch := t.currentSpillEpoch.Load()
-	t.currentSpillEpoch.Store(cutEpoch + 1)
+	nextEp := t.allocStagedEpochLocked()
+	t.currentSpillEpoch.Store(nextEp)
 	_, abortedEpochs := t.coldIdxReadState()
 
 	seenEntries, seenMaxSec := t.seenRing.Snapshot()
@@ -271,6 +254,9 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		UnscrubbedDropLSN:     t.unscrubbedDropLSN.Load(),
 		SeenMaxSec:            seenMaxSec,
 		SeenEntries:           seenEntries,
+		EvictedColdItemCount:  t.evictedColdItemCount.Load(),
+		EvictedColdWheelCount: t.evictedColdWheelCount.Load(),
+		EvictedColdPtrCount:   t.coldEvictedPtrCount.Load(),
 	}
 	snap.ScopePriorities, snap.PausedScopes = t.scopeCtrl.Snapshot()
 	snap.TrackedRuns = t.runs.Snapshot()
@@ -483,7 +469,24 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	//    slots before FlushUpTo), then durably flush all cold blocks up to
 	//    applied (<= curPersisted) BEFORE committing 0x13.
 	if t.cold != nil && len(deadColdPtrs) > 0 {
+		hasEvicted := t.coldEvictedPtrCount.Load() > 0 && t.coldIdx != nil
+		var maxValid uint64
+		var aborted []EpochRange
+		if hasEvicted {
+			maxValid, aborted = t.coldIdxReadState()
+		}
 		for _, dp := range deadColdPtrs {
+			if hasEvicted {
+				if ptr, ok, rErr := t.resolvePointerKeyAt(dp.ptrHash, maxValid, aborted); rErr != nil {
+					// Transient error: skip dropping conservatively.
+					continue
+				} else if ok {
+					if meta, hasMeta, mErr := t.coldIdx.GetPointerMeta(ptr.Scope.L4, dp.ptrHash, maxValid, aborted); mErr != nil || (hasMeta && meta.ColdCount > 0) {
+						// Live evicted pointer (or transient error): do NOT drop!
+						continue
+					}
+				}
+			}
 			if _, err := t.cold.DropPointerFIFO(t.vshard, dp.ptrHash, math.MaxUint64); err == nil {
 				t.raiseUnscrubbedDropLSN(max(uint64(1), applied))
 				st := &t.stripes[dp.stripeIdx]
@@ -510,14 +513,21 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		}
 	}
 	if t.coldIdx != nil {
-		if err := t.coldIdx.RecordCommittedEpoch(cutEpoch); err != nil {
+		cutBinding := ColdCheckpointCutBinding{
+			CutEpoch:          cutEpoch,
+			CheckpointLSN:     applied,
+			EvictedPtrCount:   snap.EvictedColdPtrCount,
+			EvictedItemCount:  snap.EvictedColdItemCount,
+			EvictedWheelCount: snap.EvictedColdWheelCount,
+		}
+		if err := t.coldIdx.RecordCheckpointCut(cutBinding); err != nil {
 			t.recordColdIdxRetryErr(err)
 			return coldqueue.CheckpointData{}, false, err
 		}
 		if err := t.coldIdx.Flush(ctx); err != nil {
 			return coldqueue.CheckpointData{}, false, err
 		}
-		if !t.hasPendingIdxDeletes.Load() {
+		if !t.hasPendingIdxDeletes.Load() && t.pendingWheelDecCount.Load() == 0 {
 			t.lastColdIdxRetryErr.Store(nil)
 		}
 	}
@@ -538,15 +548,19 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		t.committedSpillEpoch.Store(cutEpoch)
 	}
 	var ckptLiveColdPtrs map[coldqueue.PointerHash]struct{}
+	var ckptColdItems int64
 	for i := range snap.Pointers {
 		if snap.Pointers[i].ColdCount > 0 {
 			if ckptLiveColdPtrs == nil {
 				ckptLiveColdPtrs = make(map[coldqueue.PointerHash]struct{})
 			}
 			ckptLiveColdPtrs[snap.Pointers[i].Pointer.PointerHash()] = struct{}{}
+			ckptColdItems += snap.Pointers[i].ColdCount
 		}
 	}
+	ckptColdItems += snap.EvictedColdItemCount
 	t.ckptLiveColdPtrs = ckptLiveColdPtrs
+	t.ckptColdItemCount = ckptColdItems
 
 	t.cmu.Lock()
 	if !t.closed.Load() && t.restoreGen.Load() == restoreGen && applied > t.checkpointLSN.Load() {
@@ -571,14 +585,6 @@ func (t *Table) RestoreFromCheckpoint(ckpt coldqueue.CheckpointData) error {
 }
 
 func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) error {
-	// Acquire coldGateMu (rank 17) before cmu (rank 18) so any in-flight
-	// off-cmu cold spill/refill completes before DRAM state is wiped.
-	t.coldGateMu.Lock()
-	defer t.coldGateMu.Unlock()
-	t.cmu.Lock()
-	defer t.cmu.Unlock()
-	t.restoreGen.Add(1)
-
 	var snap *ckptSnapshot
 	if len(ckpt.Payload) > 0 {
 		var err error
@@ -589,6 +595,60 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	} else {
 		snap = &ckptSnapshot{}
 	}
+
+	// Acquire coldGateMu (rank 17) before cmu (rank 18) so any in-flight
+	// off-cmu cold spill/refill completes before DRAM state is wiped, and so
+	// Aux ColdIndex cut validation runs strictly OFF cmu.
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+
+	// Pre-validate Aux ColdIndex compatibility when restoring a slim v2 0x13
+	// checkpoint containing evicted cold pointers BEFORE locking cmu or
+	// mutating DRAM state:
+	//  1. Verify a durable ColdCheckpointCutBinding exists for cutEpoch and
+	//     matches CheckpointLSN and all evicted totals exactly.
+	//  2. Verify at least one live 'p'+'h' record exists at (cutEpoch, aborted)
+	//     when EvictedColdPtrCount > 0 (rejects empty/mismatched Aux indices).
+	if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 {
+		if t.coldIdx == nil {
+			return fmt.Errorf("statestore/queue: checkpoint has %d evicted pointers without ColdIndex: %w", snap.EvictedColdPtrCount, errBadCheckpoint)
+		}
+		if snap.ColdIdxCommittedEpoch == 0 {
+			return fmt.Errorf("statestore/queue: slim checkpoint has zero ColdIdxCommittedEpoch: %w", errBadCheckpoint)
+		}
+		binding, found, err := t.coldIdx.GetCheckpointCut(snap.ColdIdxCommittedEpoch)
+		if err != nil {
+			return fmt.Errorf("statestore/queue: read ColdIndex cut binding for epoch %d: %w", snap.ColdIdxCommittedEpoch, err)
+		}
+		if !found {
+			return fmt.Errorf("statestore/queue: ColdIndex missing durable cut binding for slim checkpoint epoch %d: %w",
+				snap.ColdIdxCommittedEpoch, errBadCheckpoint)
+		}
+		if binding.CheckpointLSN != ckpt.CheckpointLSN ||
+			binding.EvictedPtrCount != snap.EvictedColdPtrCount ||
+			binding.EvictedItemCount != snap.EvictedColdItemCount ||
+			binding.EvictedWheelCount != snap.EvictedColdWheelCount {
+			return fmt.Errorf("statestore/queue: ColdIndex cut binding mismatch for epoch %d (aux=%+v, ckpt lsn=%d ptrs=%d items=%d wheel=%d): %w",
+				snap.ColdIdxCommittedEpoch, binding, ckpt.CheckpointLSN, snap.EvictedColdPtrCount, snap.EvictedColdItemCount, snap.EvictedColdWheelCount, errBadCheckpoint)
+		}
+		if snap.EvictedColdPtrCount > 0 {
+			page, _, lErr := t.coldIdx.ListPointerMetaAll(ColdPointerListAllOptions{Limit: 1}, snap.ColdIdxCommittedEpoch, snap.ColdIdxAbortedEpochs)
+			if lErr != nil {
+				return fmt.Errorf("statestore/queue: verify ColdIndex evicted pointer records for epoch %d: %w", snap.ColdIdxCommittedEpoch, lErr)
+			}
+			if len(page) == 0 {
+				return fmt.Errorf("statestore/queue: ColdIndex has zero live evicted pointer records for slim checkpoint epoch %d (want %d): %w",
+					snap.ColdIdxCommittedEpoch, snap.EvictedColdPtrCount, errBadCheckpoint)
+			}
+		}
+	}
+
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+	for t.applyDraining {
+		t.applyCond.Wait()
+	}
+	t.restoreGen.Add(1)
 
 	// Pre-validate lease token shard prefix BEFORE mutating DRAM state.
 	// Allow NextLeaseToken == 0 for fresh/empty snapshots.
@@ -663,6 +723,19 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.hasPendingIdxDeletes.Store(false)
 	t.committedSpillEpoch.Store(0)
 	t.ckptLiveColdPtrs = nil
+	t.ckptColdItemCount = 0
+	t.evictedCancelMu.Lock()
+	t.evictedCancelPending = nil
+	t.evictedCancelMu.Unlock()
+	t.pendingEvictedWheelDecs = nil
+	t.pendingWheelDecCount.Store(0)
+	t.coldEvictedPtrCount.Store(0)
+	t.evictedColdItemCount.Store(0)
+	t.evictedColdWheelCount.Store(0)
+	t.unhydratedDeltaCount.Store(0)
+	t.coldPtrVersionWriteSeq.Store(0)
+	t.coldPtrVersionScrubbedSeq = 0
+	t.ptrOwnerSeq.Add(1)
 	t.resetColdScrubLocked()
 	t.unscrubbedDropLSN.Store(0)
 
@@ -865,6 +938,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 				t.ckptLiveColdPtrs = make(map[coldqueue.PointerHash]struct{})
 			}
 			t.ckptLiveColdPtrs[pm.Pointer.PointerHash()] = struct{}{}
+			t.ckptColdItemCount += ps.coldCount
 			st.markColdDirtyLocked(pm.Pointer.PointerHash())
 			t.coldItemCount.Add(ps.coldCount)
 			t.backlogSize.Add(ps.coldCount)
@@ -1011,6 +1085,20 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		})
 		t.trackerMu.Unlock()
 		st.mu.Unlock()
+	}
+
+	// 7b. Restore evicted cold pointer totals AFTER all hot/L0/InProg pointers
+	//     have been created in st.ptrs so restored DRAM pointers keep coldMetaLoaded=true.
+	if snap.EvictedColdPtrCount > 0 || snap.EvictedColdItemCount > 0 || snap.EvictedColdWheelCount > 0 {
+		t.coldEvictedPtrCount.Store(snap.EvictedColdPtrCount)
+		t.evictedColdItemCount.Store(snap.EvictedColdItemCount)
+		t.evictedColdWheelCount.Store(snap.EvictedColdWheelCount)
+		if snap.EvictedColdItemCount > 0 {
+			t.coldItemCount.Add(snap.EvictedColdItemCount)
+			t.backlogSize.Add(snap.EvictedColdItemCount)
+			t.ckptColdItemCount += snap.EvictedColdItemCount
+		}
+		t.hasEverSpilled.Store(true)
 	}
 
 	// 8. Only after all items, tombstones, and leases are cleanly restored,

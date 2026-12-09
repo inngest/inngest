@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	ckptMagic   uint32 = 0x51434B50 // "QCKP"
-	ckptVersion uint16 = 1
+	ckptMagic     uint32 = 0x51434B50 // "QCKP"
+	ckptVersion   uint16 = 1
+	ckptVersionV2 uint16 = 2
 
 	ckptPtrMetaWireLen    = queue.PointerKeyWireLen + 1 + 7*8
 	ckptHotItemMinWireLen = queue.PointerKeyWireLen + 81
@@ -92,14 +93,22 @@ type ckptSnapshot struct {
 	ScopePriorities       []ckptScopePriority
 	PausedScopes          []ckptPausedScope
 	TrackedRuns           []RunTrackerSnapshotEntry
+	// V2 slim-checkpoint totals for pointers evicted to ColdIndex ('h'/'p').
+	EvictedColdItemCount  int64
+	EvictedColdWheelCount int64
+	EvictedColdPtrCount   int64
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 	var dst []byte
 	var ptrBuf [queue.PointerKeyWireLen]byte
 
+	ver := ckptVersion
+	if s.EvictedColdPtrCount > 0 || s.EvictedColdItemCount > 0 || s.EvictedColdWheelCount > 0 {
+		ver = ckptVersionV2
+	}
 	dst = binary.LittleEndian.AppendUint32(dst, ckptMagic)
-	dst = binary.LittleEndian.AppendUint16(dst, ckptVersion)
+	dst = binary.LittleEndian.AppendUint16(dst, ver)
 	dst = binary.LittleEndian.AppendUint64(dst, s.NextLeaseToken)
 	dst = binary.LittleEndian.AppendUint64(dst, s.TombEpochSeq)
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.LastAppliedNowMS))
@@ -315,6 +324,12 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		}
 	}
 
+	if ver == ckptVersionV2 {
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdItemCount))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdWheelCount))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdPtrCount))
+	}
+
 	return dst
 }
 
@@ -326,7 +341,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	ver := binary.LittleEndian.Uint16(p[4:6])
-	if ver != ckptVersion {
+	if ver != ckptVersion && ver != ckptVersionV2 {
 		return nil, errBadCheckpoint
 	}
 	off := 6
@@ -926,6 +941,29 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 				}
 				s.TrackedRuns[i].Items = items
 			}
+		}
+	}
+
+	if ver == ckptVersionV2 {
+		evItemsU, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		evWheelU, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		evPtrsU, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		s.EvictedColdItemCount = int64(evItemsU)
+		s.EvictedColdWheelCount = int64(evWheelU)
+		s.EvictedColdPtrCount = int64(evPtrsU)
+		if s.EvictedColdItemCount < 0 || s.EvictedColdWheelCount < 0 || s.EvictedColdPtrCount < 0 ||
+			s.EvictedColdWheelCount > s.EvictedColdItemCount ||
+			(s.EvictedColdPtrCount == 0 && s.EvictedColdItemCount > 0) {
+			return nil, errBadCheckpoint
 		}
 	}
 

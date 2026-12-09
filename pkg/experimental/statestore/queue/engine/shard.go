@@ -746,12 +746,38 @@ func (s *Shard) Table() *Table {
 // ListPointers delegates active pointer enumeration to the shard's active Table
 // while pinning the Table against concurrent snapshot installs and Close.
 func (s *Shard) ListPointers(scope queue.ScopePath, level uint8) []queue.PointerSummary {
-	var out []queue.PointerSummary
-	_ = s.WithTable(func(tbl *Table) error {
-		out = tbl.ListPointers(scope, level)
-		return nil
-	})
+	out, _ := s.ListPointersErr(scope, level)
 	return out
+}
+
+// ListPointersErr delegates active pointer enumeration to the shard's active
+// Table and surfaces ColdIndex read errors instead of returning partial results.
+func (s *Shard) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.PointerSummary, error) {
+	var out []queue.PointerSummary
+	err := s.WithTable(func(tbl *Table) error {
+		var lErr error
+		out, lErr = tbl.ListPointersErr(scope, level)
+		return lErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ScopeStatsErr delegates scope stats aggregation to the shard's active Table
+// and surfaces ColdIndex read errors instead of returning partial counts.
+func (s *Shard) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeStatsResp, error) {
+	var out queue.ScopeStatsResp
+	err := s.WithTable(func(tbl *Table) error {
+		var sErr error
+		out, sErr = tbl.ScopeStatsErr(scope, level)
+		return sErr
+	})
+	if err != nil {
+		return queue.ScopeStatsResp{}, err
+	}
+	return out, nil
 }
 
 // InspectBucket delegates point bucket inspection to the shard's active Table

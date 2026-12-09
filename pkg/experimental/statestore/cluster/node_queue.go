@@ -1559,8 +1559,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		}
 		var stats stqueue.ScopeStatsResp
 		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
-			stats = qTbl.ScopeStats(req.Scope, req.Level)
-			return nil
+			var sErr error
+			stats, sErr = qTbl.ScopeStatsErr(req.Scope, req.Level)
+			return sErr
 		})
 		if err = recheckRead(ms, termBefore, err); err != nil {
 			stats = stqueue.ScopeStatsResp{}
@@ -1594,8 +1595,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		}
 		var ptrs []stqueue.PointerSummary
 		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
-			ptrs = qTbl.ListPointers(req.Scope, req.Level)
-			return nil
+			var lErr error
+			ptrs, lErr = qTbl.ListPointersErr(req.Scope, req.Level)
+			return lErr
 		})
 		var truncated bool
 		if err = recheckRead(ms, termBefore, err); err != nil {

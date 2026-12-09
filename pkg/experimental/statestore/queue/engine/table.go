@@ -71,6 +71,10 @@ type TableOptions struct {
 	DefragAgeRewriteLSNWindow uint64
 	LeaseTokenPrefix          uint64
 	PoisonOnFree              bool
+	// DisableColdPointerEviction disables automatic eviction of Cold-Wheel-only
+	// pointerState / ptrReg entries into ColdIndex ('h'/'p'). Defaults to false
+	// (enabled whenever ColdIndex != nil).
+	DisableColdPointerEviction bool
 }
 
 type pointerState struct {
@@ -89,6 +93,13 @@ type pointerState struct {
 	wakeAtMS                int64
 	lastUnparkedAtMS        int64
 	sequential              bool
+	// coldMetaLoaded is true when this pointerState owns its cold metadata (or
+	// has none). It is false for a lightweight delta pointerState created by
+	// foreground Enqueue/Claim while evicted cold pointers exist in ColdIndex.
+	coldMetaLoaded bool
+	// stateRev increments on every mutation to ps under st.mu so staged
+	// eviction can detect concurrent foreground changes before publishing.
+	stateRev uint64
 
 	isReady               bool
 	lastReadyMinAt        int64
@@ -154,6 +165,7 @@ func newPointerState(ptr queue.PointerKey) *pointerState {
 		hw:                newHeadWindow(),
 		coldWheelMinAtMS:  coldqueue.EmptyWatermarkMS,
 		normPoppedMaxAtMS: emptyColdTailMaxMS,
+		coldMetaLoaded:    true,
 	}
 }
 
@@ -238,11 +250,13 @@ const (
 	coldOpDropPtr pendingColdOpKind = iota + 1
 	coldOpDropGroupTS
 	coldOpMarkGroupDirty
+	coldOpDropScopeGroupTS
 )
 
 type pendingColdOp struct {
 	lsn        uint64
 	kind       pendingColdOpKind
+	ptr        queue.PointerKey
 	ptrHash    coldqueue.PointerHash
 	groupID    [16]byte
 	groupScope [16]byte
@@ -280,6 +294,7 @@ type Table struct {
 	defaultLeaseTTL           int64
 	defragAgeRewriteLSNWindow uint64
 	leaseTokenPrefix          uint64
+	coldPtrEvictionEnabled    bool
 
 	arena     *Arena
 	l0        *l0Wheel
@@ -317,23 +332,58 @@ type Table struct {
 
 	// ColdIndex epoch & deferred-delete state (mutated strictly under coldGateMu).
 	currentSpillEpoch    atomic.Uint64
+	maxStagedEpoch       uint64 // highest staged/written epoch (guarded by coldGateMu; >= currentSpillEpoch)
 	committedSpillEpoch  atomic.Uint64
 	coldIdxAborted       atomic.Pointer[[]EpochRange]
 	pendingIdxDeletes    []pendingIdxDeleteBatch
 	hasPendingIdxDeletes atomic.Bool
+	// Cold pointer eviction & ownership state.
+	// ptrOwnerSeq increments on every atomic DRAM <-> Pebble ownership change so
+	// multi-scan readers (ListPointers, ScopeStats, InspectBucket) can detect
+	// concurrent moves and retry on a consistent view.
+	ptrOwnerSeq               atomic.Uint64
+	coldEvictedPtrCount       atomic.Int64
+	evictedColdItemCount      atomic.Int64
+	evictedColdWheelCount     atomic.Int64
+	unhydratedDeltaCount      atomic.Int64
+	coldPtrVersionWriteSeq    atomic.Uint64
+	coldPtrVersionScrubbedSeq uint64 // guarded by coldGateMu
+	// evictedCancelMu is a strict leaf mutex (never held across any other lock)
+	// recording CancelPointer LSNs that targeted an evicted/delta pointer whose
+	// Pebble 'p' coldCount has not yet been retired and subtracted from gauges.
+	evictedCancelMu      sync.Mutex
+	evictedCancelPending map[coldqueue.PointerHash]uint64
+	// pendingEvictedWheelDecs retains wheel removal deltas whose ColdQueueStore
+	// records were already consumed (PromoteDue / TrimDeadWheel / DefragStepItems)
+	// when Pebble metadata update failed with a retryable error. Retried
+	// exactly-once under coldGateMu and blocks 0x13 checkpoint capture until empty.
+	pendingEvictedWheelDecs map[coldqueue.PointerHash]pendingWheelDec
+	pendingWheelDecCount    atomic.Int64
+	// applyDraining + applyCond serialize drainCommittedLocked while allowing it
+	// to temporarily release cmu during off-lock ColdIndex pre-resolution.
+	applyDraining bool
+	applyCond     *sync.Cond
 	// Cursor-resumable ColdIndex background scrub pass state (guarded by coldGateMu).
-	// ckptLiveColdPtrs records the exact set of PointerHashes with ColdCount > 0
-	// at the latest committed 0x13 checkpoint so ScrubStep never deletes keys for
-	// pointers pruned after the checkpoint, while immediately reclaiming keys
-	// for pointers already empty/dropped at the checkpoint under continuous load.
-	ckptLiveColdPtrs       map[coldqueue.PointerHash]struct{}
-	coldScrubActive        bool
-	coldScrubDeferred      bool
-	coldScrubTargetDropLSN uint64
-	coldScrubMaxEpoch      uint64
-	coldScrubPersistedLSN  uint64
-	coldScrubCursor        ColdIndexScrubCursor
-	coldScrubAborted       []EpochRange
+	// ckptLiveColdPtrs records the exact set of DRAM PointerHashes with
+	// ColdCount > 0 at the latest committed 0x13 checkpoint.
+	// ckptColdItemCount records the total cold items (DRAM + evicted) live at
+	// the latest committed 0x13 checkpoint so MaintainCold O(1) drop clearance
+	// never aborts epochs that are still live at the durable 0x13 cut.
+	// coldScrubCkptLivePtrs pins the exact map matching coldScrubMaxEpoch for
+	// the entire scrub pass so a newer checkpoint moving ownership to Pebble
+	// cannot create a mismatched liveness view mid-pass.
+	ckptLiveColdPtrs          map[coldqueue.PointerHash]struct{}
+	ckptColdItemCount         int64
+	coldScrubCkptLivePtrs     map[coldqueue.PointerHash]struct{}
+	coldSpillSeq              atomic.Uint64
+	coldScrubStartPtrVerSeq   uint64
+	coldScrubActive           bool
+	coldScrubDeferred         bool
+	coldScrubTargetDropLSN    uint64
+	coldScrubMaxEpoch         uint64
+	coldScrubPersistedLSN     uint64
+	coldScrubCursor           ColdIndexScrubCursor
+	coldScrubAborted          []EpochRange
 	// pendingIdxRetired mirrors pendingIdxDeletes in memory under a strict leaf
 	// RWMutex so readers never observe ColdIndex records that were already popped
 	// from coldqueue (e.g. refilled -> claimed -> acked) before the next
@@ -495,6 +545,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		defaultLeaseTTL:           o.DefaultLeaseTTLMS,
 		defragAgeRewriteLSNWindow: o.DefragAgeRewriteLSNWindow,
 		leaseTokenPrefix:          o.LeaseTokenPrefix,
+		coldPtrEvictionEnabled:    coldIdx != nil && !o.DisableColdPointerEviction,
 		arena:                     NewArena(o.ArenaMaxBytes, o.PoisonOnFree),
 		l0:                        newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:                    newInProgStore(),
@@ -508,6 +559,8 @@ func NewTable(o TableOptions) (*Table, error) {
 		inTransitCold:             make(map[queue.ItemKey]inTransitColdItem),
 	}
 	t.currentSpillEpoch.Store(1)
+	t.maxStagedEpoch = 1
+	t.applyCond = sync.NewCond(&t.cmu)
 	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
 	t.runs.onCorrupt = t.recordRunTrackerAnomaly
 	for i := range t.stripes {
@@ -818,6 +871,10 @@ func (t *Table) getOrCreatePointerLocked(st *stripe, ptr queue.PointerKey) *poin
 	ps, ok := st.ptrs[ptr]
 	if !ok {
 		ps = newPointerState(ptr)
+		if t.coldEvictedPtrCount.Load() > 0 {
+			ps.coldMetaLoaded = false
+			t.unhydratedDeltaCount.Add(1)
+		}
 		st.ptrs[ptr] = ps
 		t.ptrReg.Register(ptr)
 	}
@@ -829,6 +886,9 @@ func (t *Table) getOrCreatePointerLocked(st *stripe, ptr queue.PointerKey) *poin
 // unboundedly in DRAM. Caller locks st.mu.
 func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 	if ps == nil {
+		return false
+	}
+	if !ps.coldMetaLoaded {
 		return false
 	}
 	if ps.backlog() != 0 || ps.inProgCount != 0 || ps.provisionalCount != 0 || ps.l0Count != 0 || ps.coldCount != 0 || ps.inTransitCount != 0 {
@@ -951,6 +1011,8 @@ func (t *Table) resetColdScrubLocked() {
 	t.coldScrubPersistedLSN = 0
 	t.coldScrubCursor = ColdIndexScrubCursor{}
 	t.coldScrubAborted = nil
+	t.coldScrubCkptLivePtrs = nil
+	t.coldScrubStartPtrVerSeq = 0
 }
 
 func hasAbortedUpTo(aborted []EpochRange, maxEpoch uint64) bool {
@@ -1039,13 +1101,22 @@ func (t *Table) isColdIdxEntryRetired(key queue.ItemKey, spillEpoch, mutLSN uint
 var errTransientColdIdxRead = errors.New("queue: transient cold index read error")
 
 // lookupLiveColdItemErr queries ColdIndex for itemKey (only when coldItemCount > 0)
-// and filters through pendingIdxRetired, pointerRegistry, and leaf-locked
-// tombstones + coldSuperseded, surfacing any ColdIndex storage error.
+// and filters through pendingIdxRetired, pointerRegistry (falling back to
+// ColdIndex 'h' for evicted pointers), and leaf-locked tombstones +
+// coldSuperseded, surfacing any ColdIndex storage error.
+// Caller MUST NOT hold cmu, st.mu, or trackerMu.
 func (t *Table) lookupLiveColdItemErr(itemKey queue.ItemKey) (ColdIndexEntry, queue.PointerKey, bool, error) {
 	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
 		return ColdIndexEntry{}, queue.PointerKey{}, false, nil
 	}
 	maxValid, aborted := t.coldIdxReadState()
+	return t.lookupLiveColdItemErrAt(itemKey, maxValid, aborted)
+}
+
+func (t *Table) lookupLiveColdItemErrAt(itemKey queue.ItemKey, maxValid uint64, aborted []EpochRange) (ColdIndexEntry, queue.PointerKey, bool, error) {
+	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
+		return ColdIndexEntry{}, queue.PointerKey{}, false, nil
+	}
 	ent, found, err := t.coldIdx.GetItem(itemKey, maxValid, aborted)
 	if err != nil {
 		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
@@ -1062,7 +1133,10 @@ func (t *Table) lookupLiveColdItemErr(itemKey queue.ItemKey) (ColdIndexEntry, qu
 	if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
 		return ColdIndexEntry{}, queue.PointerKey{}, false, nil
 	}
-	ptr, hasPtr := t.ptrReg.Lookup(ent.PointerHash)
+	ptr, hasPtr, pErr := t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
+	if pErr != nil {
+		return ColdIndexEntry{}, queue.PointerKey{}, false, pErr
+	}
 	if !hasPtr {
 		return ColdIndexEntry{}, queue.PointerKey{}, false, nil
 	}
@@ -1117,7 +1191,7 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 	if t.coldIdx == nil || len(keys) == 0 {
 		return
 	}
-	retireEpoch := t.currentSpillEpoch.Load() + 1
+	retireEpoch := t.allocStagedEpochLocked()
 	cp := dedupColdIndexDeleteKeys(keys)
 	if err := t.coldIdx.MarkDeleted(retireEpoch, cp); err != nil {
 		t.recordColdIdxFatalErr(err)
@@ -1143,7 +1217,8 @@ func (t *Table) queuePendingIdxDeletesLocked(keys []ColdIndexDeleteKey) {
 	}
 	t.pendingIdxRetiredMu.Unlock()
 	t.hasPendingIdxDeletes.Store(true)
-	t.currentSpillEpoch.Store(retireEpoch + 1)
+	nextEp := t.allocStagedEpochLocked()
+	t.currentSpillEpoch.Store(nextEp)
 }
 
 // drainPendingIdxDeletesUpToLocked applies all deferred ColdIndex deletes whose
@@ -1217,6 +1292,7 @@ func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAbort
 			nextEpoch = 1
 		}
 		t.currentSpillEpoch.Store(nextEpoch)
+		t.maxStagedEpoch = nextEpoch
 		t.setColdIdxAborted(aborted)
 		return
 	}
@@ -1225,6 +1301,7 @@ func (t *Table) reconcileColdIndexOnOpenLocked(committedEpoch uint64, savedAbort
 		nextEpoch = 1
 	}
 	t.currentSpillEpoch.Store(nextEpoch)
+	t.maxStagedEpoch = nextEpoch
 	t.setColdIdxAborted(aborted)
 }
 
@@ -1357,6 +1434,9 @@ func (t *Table) Close() error {
 	// so any in-flight off-cmu spill/refill completes before teardown.
 	t.coldGateMu.Lock()
 	t.cmu.Lock()
+	for t.applyDraining {
+		t.applyCond.Wait()
+	}
 	t.qmu.Lock()
 	r := t.overlayHead
 	t.overlayHead = nil
@@ -1378,6 +1458,13 @@ func (t *Table) Close() error {
 	t.hasPendingIdxDeletes.Store(false)
 	t.stormPromotedInFlight = nil
 	t.ckptLiveColdPtrs = nil
+	t.evictedCancelMu.Lock()
+	t.evictedCancelPending = nil
+	t.evictedCancelMu.Unlock()
+	t.coldEvictedPtrCount.Store(0)
+	t.evictedColdItemCount.Store(0)
+	t.evictedColdWheelCount.Store(0)
+	t.unhydratedDeltaCount.Store(0)
 	t.resetColdScrubLocked()
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()

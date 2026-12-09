@@ -53,7 +53,7 @@ func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *apply
 	return nil
 }
 
-func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome) error {
+func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome, coldCache *applyColdCache) error {
 	if m.MutateDelete {
 		// pre-allocate F before mutating queue or runTracker state.
 		var preFin []preallocFinalize
@@ -242,14 +242,60 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 
 			if mutateDeleteBeforeColdLookupHook != nil {
 				mutateDeleteBeforeColdLookupHook()
-			}
-			ent, ptr, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
-			if coldErr != nil {
-				if out != nil {
-					out.err = coldErr
+				// Re-check inTransitCold in case the test hook raced a refill
+				// that detached the item from cold into inTransitCold.
+				t.trackerMu.Lock()
+				if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit {
+					t.trackerMu.Unlock()
+					if isFinalizeJob(it.Item.Flags, it.Pointer, it.Item.GroupID, m.ItemIDHash) {
+						if out != nil {
+							out.err = queue.ErrNotFound
+						}
+						return nil
+					}
+					if err := t.tombstones.AddSupersededAt(m.ItemIDHash, lsn, lsn); err != nil {
+						if out != nil {
+							out.err = err
+						}
+						return err
+					}
+					t.trackerMu.Lock()
+					delete(t.inTransitCold, m.ItemIDHash)
+					toFinalize := t.runs.OnItemRemoved(m.ItemIDHash)
+					if expSec, ok := seenExpirySec(m.NowMS, m.IdempotencyTTLMS); ok {
+						t.seenRing.Add(m.ItemIDHash, expSec, msToSec(m.NowMS))
+					} else {
+						t.seenRing.Prune(msToSec(m.NowMS))
+					}
+					t.trackerMu.Unlock()
+					st := t.stripeOf(it.Pointer)
+					st.mu.Lock()
+					if !it.FromSpill {
+						if ps := st.ptrs[it.Pointer]; ps != nil {
+							var events []queue.ReadyEvent
+							if ps.inTransitCount > 0 {
+								ps.inTransitCount--
+								ps.stateRev++
+								t.inTransitCount.Add(-1)
+								t.backlogSize.Add(-1)
+							}
+							t.updatePointerReadinessLocked(ps, &events)
+							t.maybePrunePointerLocked(st, ps)
+							st.mu.Unlock()
+							t.emitEvents(events)
+						} else {
+							st.mu.Unlock()
+						}
+					} else {
+						st.markColdDirtyLocked(it.Pointer.PointerHash())
+						st.mu.Unlock()
+					}
+					t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+					return nil
 				}
-				return coldErr
+				t.trackerMu.Unlock()
 			}
+			ent, ptr, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
 			if ok {
 				if isFinalizeJob(0, ptr, ent.GroupID, m.ItemIDHash) {
 					if out != nil {
@@ -284,6 +330,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			t.trackerMu.Unlock()
 			if moved {
 				continue
+			}
+			if coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
+				return errApplyColdCacheStale
 			}
 			absent = true
 			break
@@ -335,13 +384,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				}
 			}
 			if !foundCold {
-				ent, p, ok, coldErr := t.lookupLiveColdItemErr(m.ItemIDHash)
-				if coldErr != nil {
-					if out != nil {
-						out.err = coldErr
-					}
-					return coldErr
-				}
+				ent, p, ok := coldCache.lookupLiveItem(t, m.ItemIDHash)
 				if ok {
 					curPtr = p
 					curGID = ent.GroupID
@@ -352,6 +395,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				}
 			}
 			if !foundCold {
+				if coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
+					return errApplyColdCacheStale
+				}
 				if out != nil {
 					out.err = queue.ErrNotFound
 				}

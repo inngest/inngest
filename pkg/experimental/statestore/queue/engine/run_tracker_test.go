@@ -1904,7 +1904,7 @@ func TestAuditP1_1_FinalizeAllocFailurePreallocPreservesState(t *testing.T) {
 		ItemIDHash:   startResp.ItemIDHash,
 		NowMS:        clk.NowMS(),
 		MutateDelete: true,
-	}, nil)
+	}, nil, nil)
 	tbl.cmu.Unlock()
 	if !errors.Is(mutDelErr, errArenaClosed) {
 		t.Fatalf("expected applyMutateItemByIDLocked(Delete) to fail pre-alloc with %v, got %v", errArenaClosed, mutDelErr)

@@ -357,6 +357,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 	t.coldGateMu.Lock()
 	t.drainPendingColdOpsUnderGateLocked()
+	if wErr := t.drainPendingWheelDecsUnderColdGateLocked(&allEvents); wErr != nil {
+		recordErr(wErr)
+	}
 	persistedLSN := t.persistedCommitLSN.Load()
 
 	type dirtyPtr struct {
@@ -392,6 +395,32 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			st := &t.stripes[dp.stripeIdx]
 			ptr, hasPtr := t.ptrReg.Lookup(dp.ptrHash)
 			if !hasPtr {
+				if t.coldEvictedPtrCount.Load() > 0 && t.coldIdx != nil {
+					maxValid, aborted := t.coldIdxReadState()
+					if ePtr, ok, rErr := t.resolvePointerKeyAt(dp.ptrHash, maxValid, aborted); rErr != nil {
+						recordErr(rErr)
+						continue
+					} else if ok {
+						if meta, hasMeta, mErr := t.coldIdx.GetPointerMeta(ePtr.Scope.L4, dp.ptrHash, maxValid, aborted); mErr != nil {
+							recordErr(mErr)
+							continue
+						} else if hasMeta && meta.ColdCount > 0 {
+							// Live evicted Cold-Wheel-only pointer: skip FIFO drop.
+							// Clear its coldDirtyPtrs entry once no Cold-FIFO lanes exist so
+							// dirty evicted wheel pointers cannot starve TrimDeadHead's 64-ptr cap.
+							if meta.ColdCount == meta.ColdWheelCount &&
+								t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LanePriority) == coldqueue.EmptyWatermarkMS &&
+								t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LaneNormal) == coldqueue.EmptyWatermarkMS {
+								st.mu.Lock()
+								if st.coldDirtyGen == dp.dirtyGen {
+									delete(st.coldDirtyPtrs, dp.ptrHash)
+								}
+								st.mu.Unlock()
+							}
+							continue
+						}
+					}
+				}
 				if t.committed.Load() > persistedLSN || t.appliedLSN.Load() > persistedLSN {
 					// An unpersisted CancelPointer (in-flight in drainCommittedLocked
 					// or already applied) may have unregistered ptr; defer physical
@@ -471,18 +500,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			if n <= 0 {
 				continue
 			}
-			ptr, ok := t.ptrReg.Lookup(ptrHash)
-			if !ok {
-				continue
+			if dErr := t.applyConsumedWheelRemovalUnderColdGateLocked(ptrHash, n, &allEvents); dErr != nil {
+				recordErr(dErr)
 			}
-			st := t.stripeOf(ptr)
-			st.mu.Lock()
-			if ps := st.ptrs[ptr]; ps != nil {
-				t.decPointerColdCountLocked(ps, 0, n, true)
-				t.updatePointerReadinessLocked(ps, &allEvents)
-				t.maybePrunePointerLocked(st, ps)
-			}
-			st.mu.Unlock()
 		}
 	}
 
@@ -524,7 +544,11 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			if n <= 0 {
 				continue
 			}
-			ptr, ok := t.ptrReg.Lookup(ptrHash)
+			ptr, ok, rErr := t.resolvePointerKey(ptrHash)
+			if rErr != nil {
+				recordErr(rErr)
+				continue
+			}
 			if !ok {
 				continue
 			}
@@ -532,8 +556,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			newWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
 			st := t.stripeOf(ptr)
 			st.mu.Lock()
-			if ps := st.ptrs[ptr]; ps != nil {
+			if ps := st.ptrs[ptr]; ps != nil && ps.coldMetaLoaded {
 				t.decPointerColdCountLocked(ps, n, 0, true)
+				ps.stateRev++
 				if ps.coldCount > ps.coldWheelCount {
 					if newWM1 == coldqueue.EmptyWatermarkMS {
 						ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
@@ -550,18 +575,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			if n <= 0 {
 				continue
 			}
-			ptr, ok := t.ptrReg.Lookup(ptrHash)
-			if !ok {
-				continue
+			if dErr := t.applyConsumedWheelRemovalUnderColdGateLocked(ptrHash, n, &allEvents); dErr != nil {
+				recordErr(dErr)
 			}
-			st := t.stripeOf(ptr)
-			st.mu.Lock()
-			if ps := st.ptrs[ptr]; ps != nil {
-				t.decPointerColdCountLocked(ps, 0, n, true)
-				t.updatePointerReadinessLocked(ps, &allEvents)
-				t.maybePrunePointerLocked(st, ps)
-			}
-			st.mu.Unlock()
 		}
 	}
 
@@ -571,12 +587,17 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 	t.queuePendingIdxDeletesLocked(allDelKeys)
 
-	// 4. O(1) unscrubbed drop clearance when cold is completely empty past checkpoint.
-	if dropLSN := t.unscrubbedDropLSN.Load(); dropLSN > 0 && t.coldItemCount.Load() == 0 && t.cold.Stats().LiveItems == 0 && t.checkpointLSN.Load() >= dropLSN {
-		curEpoch := t.currentSpillEpoch.Load()
-		if curEpoch > 0 {
-			t.setColdIdxAborted([]EpochRange{{From: 1, To: curEpoch}})
-			t.currentSpillEpoch.Store(curEpoch + 1)
+	// 4. O(1) unscrubbed drop clearance when cold is completely empty BOTH now
+	//    AND at the latest durable 0x13 checkpoint cut (t.ckptColdItemCount == 0).
+	//    Never abort epochs <= committedSpillEpoch while the durable 0x13 cut
+	//    still references live cold items, and abort through max(curEpoch,
+	//    maxStagedEpoch) so failed staged epochs > curEpoch stay invisible.
+	if dropLSN := t.unscrubbedDropLSN.Load(); dropLSN > 0 && t.ckptColdItemCount == 0 && t.coldItemCount.Load() == 0 && t.cold.Stats().LiveItems == 0 && t.checkpointLSN.Load() >= dropLSN {
+		maxEp := max(t.currentSpillEpoch.Load(), t.maxStagedEpoch)
+		if maxEp > 0 {
+			t.setColdIdxAborted([]EpochRange{{From: 1, To: maxEp}})
+			nextEp := t.allocStagedEpochLocked()
+			t.currentSpillEpoch.Store(nextEp)
 		}
 		t.unscrubbedDropLSN.CompareAndSwap(dropLSN, 0)
 		t.resetColdScrubLocked()
@@ -584,7 +605,8 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 	// 4b. Cursor-resumable ColdIndex background scrub pass (under coldGateMu,
 	//     off cmu) to physically reclaim dead keys (from DropPointerFIFO /
-	//     BulkCancel, aborted epochs, and committed MarkDeleted markers), clear
+	//     BulkCancel, aborted epochs, committed MarkDeleted markers, and
+	//     superseded 'h'/'p' pointer-metadata versions), clear
 	//     unscrubbedDropLSN, and prune scrubbed abortedEpochs even while other
 	//     cold items stay live.
 	if t.coldIdx != nil && ctx.Err() == nil {
@@ -599,7 +621,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			scrubSafeLSN := min(persistedLSN, ckptLSN)
 			canScrubDrop := dropLSN > 0 && scrubSafeLSN >= dropLSN
 			canScrubAborted := hasAbortedUpTo(aborted, committedEpoch)
-			if ckptLSN > 0 && committedEpoch > 0 && scrubSafeLSN > 0 && (canScrubDrop || canScrubAborted) {
+			ptrVerSeq := t.coldPtrVersionWriteSeq.Load()
+			canScrubPtrVersions := ptrVerSeq >= t.coldPtrVersionScrubbedSeq+coldPtrVersionScrubThreshold
+			if ckptLSN > 0 && committedEpoch > 0 && scrubSafeLSN > 0 && (canScrubDrop || canScrubAborted || canScrubPtrVersions) {
 				t.coldScrubActive = true
 				t.coldScrubDeferred = false
 				if canScrubDrop {
@@ -610,6 +634,11 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				t.coldScrubMaxEpoch = committedEpoch
 				t.coldScrubPersistedLSN = scrubSafeLSN
 				t.coldScrubCursor = ColdIndexScrubCursor{}
+				// Pin the exact DRAM checkpoint liveness map matching
+				// committedEpoch so resuming this pass after a newer checkpoint
+				// moves a pointer to Pebble never mixes liveness views.
+				t.coldScrubCkptLivePtrs = t.ckptLiveColdPtrs
+				t.coldScrubStartPtrVerSeq = ptrVerSeq
 				if len(aborted) > 0 {
 					t.coldScrubAborted = append([]EpochRange(nil), aborted...)
 				} else {
@@ -620,31 +649,47 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 		if t.coldScrubActive {
 			scrubSafeLSN := t.coldScrubPersistedLSN
-			isDead := func(e ColdIndexEntry) bool {
+			pinnedCkptLive := t.coldScrubCkptLivePtrs
+			isDead := func(e ColdIndexEntry, ptrInfo ColdIndexScrubPtrInfo) bool {
 				mutLSN := e.MutLSN
 				if mutLSN < e.EnqueueLSN {
 					mutLSN = e.EnqueueLSN
 				}
-				if ptr, ok := t.ptrReg.Lookup(e.PointerHash); ok {
-					return t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN)
+				ptr, hasPtr := t.ptrReg.Lookup(e.PointerHash)
+				if !hasPtr && ptrInfo.HasPointerKey {
+					ptr = ptrInfo.Pointer
+					hasPtr = true
 				}
-				if t.tombstones.IsColdItemDeadUpTo([16]byte{}, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN) {
+				if hasPtr {
+					if t.tombstones.IsColdItemDeadUpTo(ptr.Scope.L4, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN) {
+						return true
+					}
+				} else if t.tombstones.IsColdItemDeadUpTo([16]byte{}, e.PointerHash, e.GroupID, e.ItemIDHash, e.EnqueueLSN, mutLSN, scrubSafeLSN) {
 					return true
 				}
-				if _, liveAtCkpt := t.ckptLiveColdPtrs[e.PointerHash]; !liveAtCkpt {
-					// Pointer had zero cold items at the latest committed 0x13
-					// checkpoint (e.g. BulkCancel/CancelPointer/drained before
-					// ckptLSN), so deleting its ep <= committedEpoch key is
-					// crash-safe even while foreground traffic advances appliedLSN.
-					return true
+				// Pointer was live in cold at the pinned checkpoint cut (either
+				// DRAM-owned in pinnedCkptLive or Pebble-owned in 'p' at
+				// coldScrubMaxEpoch).
+				_, liveInDRAMCkpt := pinnedCkptLive[e.PointerHash]
+				if ptrInfo.HasLivePtrMeta {
+					return false
 				}
-				// Pointer was live in cold at ckptLSN and pruned afterwards;
-				// defer deletion until the next 0x13 checkpoint commits.
-				t.coldScrubDeferred = true
-				return false
+				if liveInDRAMCkpt {
+					if !hasPtr {
+						// Live in cold at ckptLSN and pruned afterwards; defer
+						// deletion until the next 0x13 checkpoint commits.
+						t.coldScrubDeferred = true
+					}
+					return false
+				}
+				// Pointer had zero cold items at the pinned committed 0x13 cut
+				// (neither in DRAM checkpoint nor in Pebble 'p' at
+				// coldScrubMaxEpoch), so deleting its ep <= coldScrubMaxEpoch
+				// key is crash-safe.
+				return true
 			}
 
-			sStats, sErr := t.coldIdx.ScrubStep(
+			sStats, sErr := t.coldIdx.ScrubStepWithPtrMeta(
 				ctx,
 				&t.coldScrubCursor,
 				maintainColdIdxScrubBudget,
@@ -672,6 +717,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 					} else {
 						if t.coldScrubTargetDropLSN > 0 && !t.coldScrubDeferred {
 							t.unscrubbedDropLSN.CompareAndSwap(t.coldScrubTargetDropLSN, 0)
+						}
+						if !t.coldScrubDeferred && t.coldScrubStartPtrVerSeq > t.coldPtrVersionScrubbedSeq {
+							t.coldPtrVersionScrubbedSeq = t.coldScrubStartPtrVerSeq
 						}
 						if len(t.coldScrubAborted) > 0 {
 							_, curAborted := t.coldIdxReadState()

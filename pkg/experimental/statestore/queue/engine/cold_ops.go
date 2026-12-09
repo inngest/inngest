@@ -132,13 +132,20 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 		t.hasPendingColdOps.Store(writeIdx > 0)
 		t.cmu.Unlock()
 
+		var retryOps []pendingColdOp
 		for _, op := range ready {
 			switch op.kind {
 			case coldOpDropPtr:
+				if err := t.cancelEvictedPointerUnderColdGateLocked(op.ptr, op.ptrHash, op.lsn); err != nil {
+					t.recordColdIdxRetryErr(err)
+					retryOps = append(retryOps, op)
+					continue
+				}
 				if _, err := t.cold.DropPointerFIFO(t.vshard, op.ptrHash, op.lsn); err == nil {
 					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
 				} else {
 					t.recordColdFatalErr(err)
+					retryOps = append(retryOps, op)
 				}
 			case coldOpDropGroupTS:
 				_, itemsDropped, err := t.cold.DropBlocksInGroupTSRange(t.vshard, op.ptrHash, op.startMS, op.endMS, op.lsn)
@@ -148,13 +155,23 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 					t.recordColdFatalErr(err)
 				}
 				if itemsDropped > 0 {
-					if ptr, ok := t.ptrReg.Lookup(op.ptrHash); ok {
+					ptr := op.ptr
+					ok := ptr != (queue.PointerKey{})
+					if !ok {
+						var rErr error
+						ptr, ok, rErr = t.resolvePointerKey(op.ptrHash)
+						if rErr != nil {
+							t.recordColdIdxRetryErr(rErr)
+						}
+					}
+					if ok {
 						var events []queue.ReadyEvent
 						needRefresh := false
 						st := t.stripeOf(ptr)
 						st.mu.Lock()
-						if ps := st.ptrs[ptr]; ps != nil {
+						if ps := st.ptrs[ptr]; ps != nil && ps.coldMetaLoaded {
 							t.decPointerColdCountLocked(ps, itemsDropped, 0, true)
+							ps.stateRev++
 							if ps.coldCount > ps.coldWheelCount {
 								if refreshFn != nil {
 									needRefresh = true
@@ -170,6 +187,49 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 						if needRefresh {
 							refreshFn(ptr, op.ptrHash)
 						}
+					}
+				}
+			case coldOpDropScopeGroupTS:
+				if t.coldItemCount.Load() > 0 {
+					t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+				}
+				if t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0 {
+					maxValid, aborted := t.coldIdxReadState()
+					var cursor coldqueue.PointerHash
+					hasCursor := false
+					var scopeErr error
+					for {
+						metas, hasMore, lErr := t.coldIdx.ListPointerMetaByScope(ColdPointerListOptions{
+							ScopeL4:     op.groupScope,
+							HasCursor:   hasCursor,
+							CursorAfter: cursor,
+							Limit:       256,
+						}, maxValid, aborted)
+						if lErr != nil {
+							if !(t.closed.Load() && errors.Is(lErr, ErrColdIndexClosed)) {
+								t.recordColdIdxRetryErr(lErr)
+								scopeErr = lErr
+							}
+							break
+						}
+						for _, pm := range metas {
+							if queue.IsFinalizePointer(pm.Pointer) {
+								continue
+							}
+							if _, _, dErr := t.cold.DropBlocksInGroupTSRange(t.vshard, pm.PointerHash, op.startMS, op.endMS, op.lsn); dErr == nil {
+								t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+							} else {
+								t.recordColdFatalErr(dErr)
+							}
+						}
+						if !hasMore || len(metas) == 0 {
+							break
+						}
+						cursor = metas[len(metas)-1].PointerHash
+						hasCursor = true
+					}
+					if scopeErr != nil {
+						retryOps = append(retryOps, op)
 					}
 				}
 			case coldOpMarkGroupDirty:
@@ -188,7 +248,7 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 								continue
 							}
 							seenPtrs[ph] = struct{}{}
-							if ptr, ok := t.ptrReg.Lookup(ph); ok {
+							if ptr, ok, _ := t.resolvePointerKey(ph); ok {
 								st := t.stripeOf(ptr)
 								st.mu.Lock()
 								st.markColdDirtyLocked(ph)
@@ -198,6 +258,13 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 					}
 				}
 			}
+		}
+		if len(retryOps) > 0 {
+			t.cmu.Lock()
+			t.pendingColdOps = append(retryOps, t.pendingColdOps...)
+			t.hasPendingColdOps.Store(true)
+			t.cmu.Unlock()
+			return
 		}
 
 		// Re-check once if persistedCommitLSN advanced concurrently while we
@@ -260,6 +327,9 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 			return promoted, queue.ErrClosed
 		}
 		t.drainPendingColdOpsUnderGateLocked()
+		var preWheelEvents []queue.ReadyEvent
+		_ = t.drainPendingWheelDecsUnderColdGateLocked(&preWheelEvents)
+		t.emitEvents(preWheelEvents)
 		tombCheck := t.makeWheelCopyCheck()
 		if len(t.stormPromotedInFlight) > 0 {
 			baseCheck := tombCheck
@@ -289,24 +359,13 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 			err = awErr
 			if len(awStats.SkippedByPtr) > 0 {
 				var skipEvents []queue.ReadyEvent
-				t.cmu.Lock()
 				for ptrHash, skippedN := range awStats.SkippedByPtr {
 					if skippedN <= 0 {
 						continue
 					}
-					if ptr, hasPtr := t.ptrReg.Lookup(ptrHash); hasPtr {
-						st := t.stripeOf(ptr)
-						st.mu.Lock()
-						if ps := st.ptrs[ptr]; ps != nil {
-							t.decPointerColdCountLocked(ps, 0, skippedN, true)
-							t.updatePointerReadinessLocked(ps, &skipEvents)
-							t.maybePrunePointerLocked(st, ps)
-						}
-						st.mu.Unlock()
-					}
+					_ = t.applyConsumedWheelRemovalUnderColdGateLocked(ptrHash, skippedN, &skipEvents)
 				}
 				t.emitEvents(skipEvents)
-				t.cmu.Unlock()
 			}
 			if len(awStats.SkippedKeys) > 0 {
 				promotedDelKeys = append(promotedDelKeys, coldIndexDeleteKeysFromColdKeys(awStats.SkippedKeys)...)
@@ -318,9 +377,18 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 			clear(t.stormPromotedInFlight)
 		}
 		t.queuePendingIdxDeletesLocked(promotedDelKeys)
+		if t.hasPendingColdOps.Load() {
+			// Drain any persisted CancelPointer/BulkCancel ops that raced while
+			// coldGateMu was held (whose tryDrainPendingColdOps TryLock skipped).
+			t.drainPendingColdOpsUnderGateLocked()
+		}
 		t.coldGateMu.Unlock()
 		if err != nil {
-			t.recordColdFatalErr(err)
+			if isRetryableColdIdxErr(err) || (t.closed.Load() && errors.Is(err, ErrColdIndexClosed)) {
+				t.recordColdIdxRetryErr(err)
+			} else {
+				t.recordColdFatalErr(err)
+			}
 			return promoted, err
 		}
 	}
@@ -633,6 +701,19 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 		ptr queue.PointerKey
 		ci  *coldqueue.ColdItem
 	}
+	// Resolve PointerKey for every item in batch strictly OFF trackerMu/cmu
+	// (falling back to ColdIndex 'h' for evicted pointers).
+	resolvedPtrs := make([]queue.PointerKey, len(batch))
+	resolvedOK := make([]bool, len(batch))
+	for i := range batch {
+		ptr, ok, rErr := t.resolvePointerKey(batch[i].PointerHash)
+		if rErr != nil {
+			return 0, rErr
+		}
+		resolvedPtrs[i] = ptr
+		resolvedOK[i] = ok
+	}
+
 	cands := make([]livePromo, 0, len(batch))
 	var deadItems []deadPromo
 	t.trackerMu.Lock()
@@ -645,10 +726,10 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			// without resurrecting acked items or double-decrementing counters.
 			continue
 		}
-		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
-		if !ok {
+		if !resolvedOK[i] {
 			continue
 		}
+		ptr := resolvedPtrs[i]
 		if t.tombstones.IsColdItemDead(ptr.Scope.L4, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN) {
 			deadItems = append(deadItems, deadPromo{ptr: ptr, ci: ci})
 			continue
@@ -677,36 +758,91 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 		live = append(live, lp)
 	}
 
-	applyDeadLocked := func(batchEvents *[]queue.ReadyEvent, batchDelKeys *[]ColdIndexDeleteKey) {
-		for _, dp := range deadItems {
-			st := t.stripeOf(dp.ptr)
-			st.mu.Lock()
-			if ps := st.ptrs[dp.ptr]; ps != nil {
-				t.decPointerColdCountLocked(ps, 0, 1, true)
-				t.updatePointerReadinessLocked(ps, batchEvents)
-				t.maybePrunePointerLocked(st, ps)
+	// Decrement dead wheel items against whichever layer currently owns each
+	// pointer (DRAM ps or Pebble 'p') strictly OFF cmu, retaining any failed
+	// pointer deltas in pendingEvictedWheelDecs for exactly-once retry so
+	// AdvanceWheel consumption can never lose or double-decrement accounting.
+	finishEvictedDeadOffCmu := func(evictedDead []deadPromo) {
+		if len(evictedDead) == 0 {
+			return
+		}
+		var postEvents []queue.ReadyEvent
+		var postDelKeys []ColdIndexDeleteKey
+		deadByPtr := make(map[queue.PointerKey]int64, len(evictedDead))
+		var deadOrder []queue.PointerKey
+		for _, dp := range evictedDead {
+			if _, seen := deadByPtr[dp.ptr]; !seen {
+				deadOrder = append(deadOrder, dp.ptr)
 			}
-			st.mu.Unlock()
-			*batchDelKeys = append(*batchDelKeys, ColdIndexDeleteKey{
+			deadByPtr[dp.ptr]++
+			postDelKeys = append(postDelKeys, ColdIndexDeleteKey{
 				ItemIDHash: dp.ci.ItemIDHash,
 				GroupID:    dp.ci.GroupID,
 				MaxMutLSN:  coldItemMutLSN(dp.ci),
 			})
 		}
+		for _, ptr := range deadOrder {
+			cnt := deadByPtr[ptr]
+			if err := t.decEvictedWheelCountUnderColdGateLocked(ptr, cnt, &postEvents); err != nil {
+				t.recordPendingWheelDecLocked(ptr.PointerHash(), ptr, true, cnt)
+				t.recordColdIdxRetryErr(err)
+			}
+		}
+		t.cmu.Lock()
+		t.retirePendingIdxMasksLocked(postDelKeys)
+		t.emitEvents(postEvents)
+		t.cmu.Unlock()
+		*delKeys = append(*delKeys, postDelKeys...)
 	}
 
 	if len(live) == 0 {
-		if len(deadItems) > 0 {
-			var batchEvents []queue.ReadyEvent
-			var batchDelKeys []ColdIndexDeleteKey
-			t.cmu.Lock()
-			applyDeadLocked(&batchEvents, &batchDelKeys)
-			t.retirePendingIdxMasksLocked(batchDelKeys)
-			t.emitEvents(batchEvents)
-			t.cmu.Unlock()
-			*delKeys = append(*delKeys, batchDelKeys...)
-		}
+		finishEvictedDeadOffCmu(deadItems)
 		return 0, nil
+	}
+
+	// Hydrate any evicted or unhydrated-delta pointers for live promoted items
+	// strictly OFF cmu before inserting into HeadWindow or ColdFIFO so ptrReg
+	// and st.ptrs have authoritative cold counts and watermarks.
+	if t.coldEvictedPtrCount.Load() > 0 || t.unhydratedDeltaCount.Load() > 0 {
+		seenHyd := make(map[queue.PointerKey]struct{}, len(live))
+		for _, lp := range live {
+			if _, dup := seenHyd[lp.ptr]; dup {
+				continue
+			}
+			seenHyd[lp.ptr] = struct{}{}
+			if _, hErr := t.hydratePointerUnderColdGateLocked(lp.ptr); hErr != nil {
+				return 0, hErr
+			}
+		}
+	}
+
+	// applyDeadLocked decrements dead wheel items whose pointers are currently
+	// DRAM-owned under cmu, returning any dead items still belonging to evicted
+	// (or unhydrated-delta) pointers so they are applied strictly OFF cmu AFTER
+	// live commits and never before fallible allocations/appends.
+	applyDeadLocked := func(batchEvents *[]queue.ReadyEvent, batchDelKeys *[]ColdIndexDeleteKey) []deadPromo {
+		var evictedDead []deadPromo
+		for _, dp := range deadItems {
+			st := t.stripeOf(dp.ptr)
+			st.mu.Lock()
+			ps := st.ptrs[dp.ptr]
+			if ps != nil && ps.coldMetaLoaded {
+				t.decPointerColdCountLocked(ps, 0, 1, true)
+				ps.stateRev++
+				t.updatePointerReadinessLocked(ps, batchEvents)
+				t.maybePrunePointerLocked(st, ps)
+				st.mu.Unlock()
+				*batchDelKeys = append(*batchDelKeys, ColdIndexDeleteKey{
+					ItemIDHash: dp.ci.ItemIDHash,
+					GroupID:    dp.ci.GroupID,
+					MaxMutLSN:  coldItemMutLSN(dp.ci),
+				})
+				continue
+			}
+			st.mu.Unlock()
+			evictedDead = append(evictedDead, dp)
+		}
+		return evictedDead
 	}
 
 	if stormMode && t.cold != nil {
@@ -947,6 +1083,8 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 				putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries)
 				if putErr != nil {
 					t.recordColdIdxFatalErr(putErr)
+				} else {
+					t.coldSpillSeq.Add(1)
 				}
 			}
 			var rollbackEvents []queue.ReadyEvent
@@ -1059,6 +1197,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 					}
 					return 0, putErr
 				}
+				t.coldSpillSeq.Add(1)
 			}
 		}
 
@@ -1188,7 +1327,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			}
 			st.mu.Unlock()
 		}
-		applyDeadLocked(&batchEvents, &batchDelKeys)
+		evictedDead := applyDeadLocked(&batchEvents, &batchDelKeys)
 		if len(unregDelKeys) > 0 {
 			batchDelKeys = append(batchDelKeys, unregDelKeys...)
 		}
@@ -1196,6 +1335,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 		t.emitEvents(batchEvents)
 		t.cmu.Unlock()
 		*delKeys = append(*delKeys, batchDelKeys...)
+		finishEvictedDeadOffCmu(evictedDead)
 		return promoted, nil
 	}
 
@@ -1233,7 +1373,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 
 	var batchEvents []queue.ReadyEvent
 	var batchDelKeys []ColdIndexDeleteKey
-	applyDeadLocked(&batchEvents, &batchDelKeys)
+	evictedDead := applyDeadLocked(&batchEvents, &batchDelKeys)
 
 	promoted := 0
 	for i := range live {
@@ -1305,14 +1445,20 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 	t.emitEvents(batchEvents)
 	t.cmu.Unlock()
 	*delKeys = append(*delKeys, batchDelKeys...)
+	finishEvictedDeadOffCmu(evictedDead)
 	return promoted, nil
 }
 
-// makeWheelCopyCheck returns the leaf-locked tombstone/superseded check used
-// by AdvanceWheel, TrimDeadWheel, and DefragStepItems.
+// makeWheelCopyCheck returns the tombstone/superseded check used by
+// AdvanceWheel, TrimDeadWheel, and DefragStepItems (resolving evicted pointers
+// via ColdIndex 'h', lock rank 25/26 -> 27/28).
 func (t *Table) makeWheelCopyCheck() coldqueue.ItemTombstoneCheck {
 	return func(ci *coldqueue.ColdItem) bool {
-		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
+		ptr, ok, err := t.resolvePointerKey(ci.PointerHash)
+		if err != nil {
+			// Conservative on transient read error: never drop a live item.
+			return false
+		}
 		if !ok {
 			return true
 		}
@@ -1344,7 +1490,13 @@ func (t *Table) makeWheelCopyCheckUpToTracked(maxTombLSN uint64, inconclusive *a
 	}
 	return func(ci *coldqueue.ColdItem) bool {
 		mutLSN := coldItemMutLSN(ci)
-		ptr, ok := t.ptrReg.Lookup(ci.PointerHash)
+		ptr, ok, err := t.resolvePointerKey(ci.PointerHash)
+		if err != nil {
+			if inconclusive != nil {
+				inconclusive.Store(true)
+			}
+			return false
+		}
 		if !ok {
 			if t.tombstones.IsColdItemDeadUpTo([16]byte{}, ci.PointerHash, ci.GroupID, ci.ItemIDHash, ci.EnqueueLSN, mutLSN, maxTombLSN) {
 				return true

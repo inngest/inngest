@@ -324,7 +324,7 @@ func (b *LocalBackend) ScopeStats(ctx context.Context, scope stqueue.ScopePath, 
 			return stqueue.ScopeStatsResp{}, err
 		}
 	}
-	return b.table.ScopeStats(scope, level), nil
+	return b.table.ScopeStatsErr(scope, level)
 }
 
 func (b *LocalBackend) ListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error) {
@@ -333,7 +333,7 @@ func (b *LocalBackend) ListPointers(ctx context.Context, scope stqueue.ScopePath
 			return nil, err
 		}
 	}
-	return b.table.ListPointers(scope, level), nil
+	return b.table.ListPointersErr(scope, level)
 }
 
 func (b *LocalBackend) ReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error) {

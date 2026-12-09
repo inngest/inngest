@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -476,89 +477,119 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		coldFromMS = req.AfterAtMS
 	}
 
-	seen := make(map[queue.ItemKey]struct{})
-	var out []queue.StoredItem
-
-	// 1. Collect from HeadWindow and L0 under QueueStripe so ArenaHandles stay pinned.
+	// 1. Collect from HeadWindow and L0 under QueueStripe so ArenaHandles stay pinned,
+	//    retrying if pointer ownership moves between DRAM and Pebble mid-read.
 	st := t.stripeOf(req.Pointer)
-	st.mu.Lock()
-	ps := st.ptrs[req.Pointer]
-	hasCold := ps != nil && ps.coldCount > 0
-	hasColdWheel := ps != nil && ps.coldWheelCount > 0
-	var arenaReadErr error
-	if ps != nil {
-		hwCollected := 0
-		ps.hw.ForEach(func(e hotEntry) bool {
-			if req.UntilMS != 0 && e.AtMS > req.UntilMS {
-				return false
-			}
-			if !inRange(e.AtMS) || !afterCursor(e.AtMS, e.ItemIDHash) {
-				return true
-			}
-			idB, ckB, plB, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
-			if err != nil {
-				arenaReadErr = err
-				return false
-			}
-			seen[e.ItemIDHash] = struct{}{}
-			out = append(out, queue.StoredItem{
-				Pointer:             req.Pointer,
-				ItemID:              idB,
-				ItemIDHash:          e.ItemIDHash,
-				GroupID:             e.GroupID,
-				AtMS:                e.AtMS,
-				EnqueueLSN:          e.EnqueueLSN,
-				Flags:               e.Flags,
-				ConstraintKeys:      ckB,
-				Payload:             plB,
-				Attempt:             e.Attempt,
-				ScavengeCount:       e.ScavengeCount,
-				ProvisionalExpiries: e.ProvisionalExpiries,
-				Location:            queue.ItemLocHot,
-			})
-			hwCollected++
-			return hwCollected < maxItems
-		})
-	}
-	if arenaReadErr == nil {
-		l0Ents := t.l0.PeekForPointer(req.Pointer, coldFromMS, req.UntilMS)
-		for _, ent := range l0Ents {
-			if _, dup := seen[ent.Entry.ItemIDHash]; dup {
-				continue
-			}
-			if !inRange(ent.Entry.AtMS) || !afterCursor(ent.Entry.AtMS, ent.Entry.ItemIDHash) {
-				continue
-			}
-			idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ent.Entry.ArenaHandle, ent.Entry.EncodedLen)
-			if err != nil {
-				arenaReadErr = err
-				break
-			}
-			seen[ent.Entry.ItemIDHash] = struct{}{}
-			out = append(out, queue.StoredItem{
-				Pointer:             req.Pointer,
-				ItemID:              idB,
-				ItemIDHash:          ent.Entry.ItemIDHash,
-				GroupID:             ent.Entry.GroupID,
-				AtMS:                ent.Entry.AtMS,
-				EnqueueLSN:          ent.Entry.EnqueueLSN,
-				Flags:               ent.Entry.Flags,
-				ConstraintKeys:      ckB,
-				Payload:             plB,
-				Attempt:             ent.Entry.Attempt,
-				ScavengeCount:       ent.Entry.ScavengeCount,
-				ProvisionalExpiries: ent.Entry.ProvisionalExpiries,
-				Location:            queue.ItemLocL0,
+	ptrHash := req.Pointer.PointerHash()
+	var seen map[queue.ItemKey]struct{}
+	var out []queue.StoredItem
+	var hasCold, hasColdWheel bool
+	const maxOwnerRetries = 4
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		seen = make(map[queue.ItemKey]struct{})
+		out = out[:0]
+		st.mu.Lock()
+		ps := st.ptrs[req.Pointer]
+		hasCold = ps != nil && ps.coldCount > 0
+		hasColdWheel = ps != nil && ps.coldWheelCount > 0
+		needColdBase := (ps == nil || !ps.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
+		var arenaReadErr error
+		if ps != nil {
+			hwCollected := 0
+			ps.hw.ForEach(func(e hotEntry) bool {
+				if req.UntilMS != 0 && e.AtMS > req.UntilMS {
+					return false
+				}
+				if !inRange(e.AtMS) || !afterCursor(e.AtMS, e.ItemIDHash) {
+					return true
+				}
+				idB, ckB, plB, err := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
+				if err != nil {
+					arenaReadErr = err
+					return false
+				}
+				seen[e.ItemIDHash] = struct{}{}
+				out = append(out, queue.StoredItem{
+					Pointer:             req.Pointer,
+					ItemID:              idB,
+					ItemIDHash:          e.ItemIDHash,
+					GroupID:             e.GroupID,
+					AtMS:                e.AtMS,
+					EnqueueLSN:          e.EnqueueLSN,
+					Flags:               e.Flags,
+					ConstraintKeys:      ckB,
+					Payload:             plB,
+					Attempt:             e.Attempt,
+					ScavengeCount:       e.ScavengeCount,
+					ProvisionalExpiries: e.ProvisionalExpiries,
+					Location:            queue.ItemLocHot,
+				})
+				hwCollected++
+				return hwCollected < maxItems
 			})
 		}
-	}
-	st.mu.Unlock()
-	if arenaReadErr != nil {
-		return nil, arenaReadErr
+		if arenaReadErr == nil {
+			l0Ents := t.l0.PeekForPointer(req.Pointer, coldFromMS, req.UntilMS)
+			for _, ent := range l0Ents {
+				if _, dup := seen[ent.Entry.ItemIDHash]; dup {
+					continue
+				}
+				if !inRange(ent.Entry.AtMS) || !afterCursor(ent.Entry.AtMS, ent.Entry.ItemIDHash) {
+					continue
+				}
+				idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ent.Entry.ArenaHandle, ent.Entry.EncodedLen)
+				if err != nil {
+					arenaReadErr = err
+					break
+				}
+				seen[ent.Entry.ItemIDHash] = struct{}{}
+				out = append(out, queue.StoredItem{
+					Pointer:             req.Pointer,
+					ItemID:              idB,
+					ItemIDHash:          ent.Entry.ItemIDHash,
+					GroupID:             ent.Entry.GroupID,
+					AtMS:                ent.Entry.AtMS,
+					EnqueueLSN:          ent.Entry.EnqueueLSN,
+					Flags:               ent.Entry.Flags,
+					ConstraintKeys:      ckB,
+					Payload:             plB,
+					Attempt:             ent.Entry.Attempt,
+					ScavengeCount:       ent.Entry.ScavengeCount,
+					ProvisionalExpiries: ent.Entry.ProvisionalExpiries,
+					Location:            queue.ItemLocL0,
+				})
+			}
+		}
+		st.mu.Unlock()
+		if arenaReadErr != nil {
+			return nil, arenaReadErr
+		}
+
+		if needColdBase {
+			maxValid, aborted := t.coldIdxReadState()
+			meta, found, mErr := t.coldIdx.GetPointerMeta(req.Pointer.Scope.L4, ptrHash, maxValid, aborted)
+			if mErr != nil {
+				if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
+					return nil, queue.ErrClosed
+				}
+				return nil, mErr
+			}
+			if found {
+				if meta.ColdCount > 0 {
+					hasCold = true
+				}
+				if meta.ColdWheelCount > 0 {
+					hasColdWheel = true
+				}
+			}
+		}
+		if t.ptrOwnerSeq.Load() == verBefore {
+			break
+		}
 	}
 
 	// 2. Collect any live inTransitCold items for req.Pointer.
-	ptrHash := req.Pointer.PointerHash()
 	t.trackerMu.Lock()
 	for id, it := range t.inTransitCold {
 		if it.Pointer != req.Pointer {
@@ -669,7 +700,9 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 
 // InspectBucket returns a point-in-time diagnostic snapshot for ptr including
 // depth, cardinality, heavy-hitter keys, burndown, resolved priority, and
-// pause state. Returns (zero, false) when ptr is empty/pruned or table closed.
+// pause state. Combines an unhydrated DRAM delta with its evicted Pebble 'p'
+// base (retrying on concurrent ownership moves). Returns (zero, false) when
+// ptr is empty/pruned or table closed.
 func (t *Table) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection, bool) {
 	if t.closed.Load() {
 		return queue.BucketInspection{}, false
@@ -678,22 +711,86 @@ func (t *Table) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection, boo
 	funcMeanExecMS, funcCompRate := t.telemetry.FunctionRates(nowMS, ptr.Scope)
 	prio := t.scopeCtrl.ResolvePriority(ptr)
 	paused := t.scopeCtrl.IsPointerPaused(ptr)
-
+	ptrHash := ptr.PointerHash()
 	st := t.stripeOf(ptr)
-	st.mu.Lock()
-	ps := st.ptrs[ptr]
-	if ps == nil {
-		st.mu.Unlock()
-		return queue.BucketInspection{}, false
-	}
-	entry := ps.bucketRankingEntryLocked(nowMS, funcMeanExecMS, funcCompRate, bucketTopKCap)
-	st.mu.Unlock()
 
-	return queue.BucketInspection{
-		BucketRankingEntry: entry,
-		Priority:           prio,
-		Paused:             paused,
-	}, true
+	const maxOwnerRetries = 4
+	var lastResp queue.BucketInspection
+	var lastOK bool
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		st.mu.Lock()
+		ps := st.ptrs[ptr]
+		hasHot := ps != nil
+		needColdBase := (ps == nil || !ps.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
+		var entry queue.BucketRankingEntry
+		if ps != nil {
+			entry = ps.bucketRankingEntryLocked(nowMS, funcMeanExecMS, funcCompRate, bucketTopKCap)
+		}
+		st.mu.Unlock()
+
+		var hasColdBase bool
+		var coldMeta ColdPointerMeta
+		if needColdBase {
+			maxValid, aborted := t.coldIdxReadState()
+			if meta, found, err := t.coldIdx.GetPointerMeta(ptr.Scope.L4, ptrHash, maxValid, aborted); err == nil && found && (meta.ColdCount > 0 || meta.Parked) {
+				hasColdBase = true
+				coldMeta = meta
+			}
+		}
+
+		if !hasHot && !hasColdBase {
+			lastResp = queue.BucketInspection{}
+			lastOK = false
+		} else if !hasHot && hasColdBase {
+			bSec, bKnown, bSrc := computeBurndown(coldMeta.ColdCount, 0, 0, 0, funcMeanExecMS, funcCompRate)
+			entry = queue.BucketRankingEntry{
+				Pointer:        ptr,
+				Depth:          coldMeta.ColdCount,
+				ColdCount:      coldMeta.ColdCount,
+				Parked:         coldMeta.Parked,
+				EstBurndownSec: bSec,
+				BurndownKnown:  bKnown,
+				BurndownSource: bSrc,
+			}
+			if coldMeta.Parked {
+				entry.ParkWakeAtMS = coldMeta.WakeAtMS
+			}
+			lastResp = queue.BucketInspection{
+				BucketRankingEntry: entry,
+				Priority:           prio,
+				Paused:             paused,
+			}
+			lastOK = true
+		} else {
+			if hasColdBase {
+				entry.ColdCount += coldMeta.ColdCount
+				entry.Depth += coldMeta.ColdCount
+				if coldMeta.Parked && !entry.Parked {
+					entry.Parked = true
+					entry.ParkWakeAtMS = coldMeta.WakeAtMS
+				}
+				entry.EstBurndownSec, entry.BurndownKnown, entry.BurndownSource = computeBurndown(
+					entry.Depth, entry.InProgCount, entry.CompletionRate, entry.MeanExecTimeMS, funcMeanExecMS, funcCompRate,
+				)
+			}
+			if needColdBase && !hasColdBase && entry.Depth == 0 && entry.InProgCount == 0 && !entry.Parked {
+				lastResp = queue.BucketInspection{}
+				lastOK = false
+			} else {
+				lastResp = queue.BucketInspection{
+					BucketRankingEntry: entry,
+					Priority:           prio,
+					Paused:             paused,
+				}
+				lastOK = true
+			}
+		}
+		if t.ptrOwnerSeq.Load() == verBefore {
+			return lastResp, lastOK
+		}
+	}
+	return lastResp, lastOK
 }
 
 // InspectItem returns a point-in-time diagnostic snapshot of the live item
@@ -806,20 +903,36 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 	case queue.ItemLocCold:
 		st := t.stripeOf(item.Pointer)
 		ptrHash := item.Pointer.PointerHash()
-		st.mu.Lock()
 		var hotAhead, coldCount int64
-		_, coldDirty := st.coldDirtyPtrs[ptrHash]
-		if ps := st.ptrs[item.Pointer]; ps != nil {
-			coldCount = ps.coldCount
-			ps.hw.ForEach(func(e hotEntry) bool {
-				if hotEntryCompareKey(e, item.AtMS, item.ItemIDHash) < 0 {
-					hotAhead++
-					return true
+		var coldDirty bool
+		for attempt := 0; attempt < 4; attempt++ {
+			verBefore := t.ptrOwnerSeq.Load()
+			hotAhead, coldCount = 0, 0
+			st.mu.Lock()
+			_, coldDirty = st.coldDirtyPtrs[ptrHash]
+			ps := st.ptrs[item.Pointer]
+			needColdBase := (ps == nil || !ps.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
+			if ps != nil {
+				coldCount = ps.coldCount
+				ps.hw.ForEach(func(e hotEntry) bool {
+					if hotEntryCompareKey(e, item.AtMS, item.ItemIDHash) < 0 {
+						hotAhead++
+						return true
+					}
+					return false
+				})
+			}
+			st.mu.Unlock()
+			if needColdBase {
+				maxValid, aborted := t.coldIdxReadState()
+				if meta, found, mErr := t.coldIdx.GetPointerMeta(item.Pointer.Scope.L4, ptrHash, maxValid, aborted); mErr == nil && found {
+					coldCount += meta.ColdCount
 				}
-				return false
-			})
+			}
+			if t.ptrOwnerSeq.Load() == verBefore {
+				break
+			}
 		}
-		st.mu.Unlock()
 
 		// Account for any inTransitCold items belonging to item.Pointer (already
 		// popped from Cold FIFO and landing into HeadWindow).
@@ -894,30 +1007,45 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 
 	case queue.ItemLocL0:
 		st := t.stripeOf(item.Pointer)
-		st.mu.Lock()
 		var hotAhead, coldFIFOCount, l0Ahead int64
-		if ps := st.ptrs[item.Pointer]; ps != nil {
-			coldFIFOCount = max(int64(0), ps.coldCount-ps.coldWheelCount)
-			ps.hw.ForEach(func(e hotEntry) bool {
-				if hotEntryCompareKey(e, item.AtMS, item.ItemIDHash) < 0 {
-					hotAhead++
-					return true
+		for attempt := 0; attempt < 4; attempt++ {
+			verBefore := t.ptrOwnerSeq.Load()
+			hotAhead, coldFIFOCount, l0Ahead = 0, 0, 0
+			st.mu.Lock()
+			ps := st.ptrs[item.Pointer]
+			needColdBase := (ps == nil || !ps.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
+			if ps != nil {
+				coldFIFOCount = max(int64(0), ps.coldCount-ps.coldWheelCount)
+				ps.hw.ForEach(func(e hotEntry) bool {
+					if hotEntryCompareKey(e, item.AtMS, item.ItemIDHash) < 0 {
+						hotAhead++
+						return true
+					}
+					return false
+				})
+			}
+			l0Ents := t.l0.PeekForPointer(item.Pointer, 0, item.AtMS)
+			for _, ent := range l0Ents {
+				if ent.Entry.ItemIDHash == item.ItemIDHash {
+					continue
 				}
-				return false
-			})
-		}
-		l0Ents := t.l0.PeekForPointer(item.Pointer, 0, item.AtMS)
-		for _, ent := range l0Ents {
-			if ent.Entry.ItemIDHash == item.ItemIDHash {
-				continue
+				if ent.Entry.AtMS < item.AtMS ||
+					(ent.Entry.AtMS == item.AtMS && (ent.Entry.EnqueueLSN < item.EnqueueLSN ||
+						(ent.Entry.EnqueueLSN == item.EnqueueLSN && ent.Entry.ItemIDHash.Less(item.ItemIDHash)))) {
+					l0Ahead++
+				}
 			}
-			if ent.Entry.AtMS < item.AtMS ||
-				(ent.Entry.AtMS == item.AtMS && (ent.Entry.EnqueueLSN < item.EnqueueLSN ||
-					(ent.Entry.EnqueueLSN == item.EnqueueLSN && ent.Entry.ItemIDHash.Less(item.ItemIDHash)))) {
-				l0Ahead++
+			st.mu.Unlock()
+			if needColdBase {
+				maxValid, aborted := t.coldIdxReadState()
+				if meta, found, mErr := t.coldIdx.GetPointerMeta(item.Pointer.Scope.L4, item.Pointer.PointerHash(), maxValid, aborted); mErr == nil && found {
+					coldFIFOCount += max(int64(0), meta.ColdCount-meta.ColdWheelCount)
+				}
+			}
+			if t.ptrOwnerSeq.Load() == verBefore {
+				break
 			}
 		}
-		st.mu.Unlock()
 		resp.Position = hotAhead + coldFIFOCount + l0Ahead
 		resp.PositionExact = (coldFIFOCount == 0)
 	}
@@ -971,109 +1099,419 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 	return resp, nil
 }
 
-// ScopeStats walks the 256 stripes (locking one stripe at a time) and sums
-// queue accounting metrics for all active pointers matching scope at level (L1..L4).
-func (t *Table) ScopeStats(scope queue.ScopePath, level uint8) queue.ScopeStatsResp {
-	if !isValidScopeLevel(level) {
-		return queue.ScopeStatsResp{}
+// listEvictedPointerMetas collects all evicted Pebble 'p' records matching
+// (scope, level) in canonical order using ListPointerMetaByScope (L4 fast path)
+// or ListPointerMetaAll (L1..L3 and shard-wide level==0), retrying briefly on
+// transient ErrColdIndexDraining before surfacing the error.
+func (t *Table) listEvictedPointerMetas(scope queue.ScopePath, level uint8) ([]ColdPointerMeta, error) {
+	if t.coldIdx == nil {
+		return nil, nil
 	}
-	nowMS := t.EffectiveNowMS(t.clock.NowMS())
-	var resp queue.ScopeStatsResp
-	for i := range t.stripes {
-		st := &t.stripes[i]
-		st.mu.Lock()
-		for ptr, ps := range st.ptrs {
-			if !pointerMatchesScopePath(ptr, scope, level) {
-				continue
+	const maxDrainRetries = 4
+	const pageLimit = 256
+	for drainAttempt := 0; ; drainAttempt++ {
+		maxValid, aborted := t.coldIdxReadState()
+		var out []ColdPointerMeta
+		var err error
+		if level == queue.ScopeLevelL4 {
+			var cursor coldqueue.PointerHash
+			hasCursor := false
+			for {
+				var page []ColdPointerMeta
+				var hasMore bool
+				page, hasMore, err = t.coldIdx.ListPointerMetaByScope(ColdPointerListOptions{
+					ScopeL4:     scope.L4,
+					HasCursor:   hasCursor,
+					CursorAfter: cursor,
+					Limit:       pageLimit,
+				}, maxValid, aborted)
+				if err != nil {
+					break
+				}
+				out = append(out, page...)
+				if !hasMore || len(page) == 0 {
+					break
+				}
+				cursor = page[len(page)-1].PointerHash
+				hasCursor = true
 			}
-			if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked {
-				continue
-			}
-			resp.PointerCount++
-			resp.InProgCount += ps.inProgCount
-			resp.ColdCount += ps.coldCount
-			resp.FutureCount += ps.l0Count
-			if ps.parked {
-				resp.ParkedCount++
-			}
-			if ps.hw.Len() > 0 {
-				var hwReady, hwFuture int64
-				ps.hw.ForEach(func(e hotEntry) bool {
-					if e.AtMS <= nowMS {
-						hwReady++
-					} else {
-						hwFuture++
-					}
-					return true
-				})
-				resp.ReadyCount += hwReady
-				resp.FutureCount += hwFuture
+		} else {
+			var cursorL4 [16]byte
+			var cursorHash coldqueue.PointerHash
+			hasCursor := false
+			for {
+				var page []ColdPointerMeta
+				var hasMore bool
+				page, hasMore, err = t.coldIdx.ListPointerMetaAll(ColdPointerListAllOptions{
+					HasCursor:              hasCursor,
+					CursorAfterScopeL4:     cursorL4,
+					CursorAfterPointerHash: cursorHash,
+					Limit:                  pageLimit,
+					ScopeFilter:            scope,
+					ScopeLevel:             level,
+				}, maxValid, aborted)
+				if err != nil {
+					break
+				}
+				out = append(out, page...)
+				if !hasMore || len(page) == 0 {
+					break
+				}
+				last := page[len(page)-1]
+				cursorL4 = last.Pointer.Scope.L4
+				cursorHash = last.PointerHash
+				hasCursor = true
 			}
 		}
-		st.mu.Unlock()
+		if err == nil {
+			return out, nil
+		}
+		if errors.Is(err, ErrColdIndexDraining) && drainAttempt+1 < maxDrainRetries {
+			runtime.Gosched()
+			continue
+		}
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return nil, queue.ErrClosed
+		}
+		return nil, err
 	}
+}
+
+// ScopeStats walks the 256 stripes and merges evicted Pebble 'p' pointers.
+// Callers that can handle transient ColdIndex read errors should prefer ScopeStatsErr.
+func (t *Table) ScopeStats(scope queue.ScopePath, level uint8) queue.ScopeStatsResp {
+	resp, _ := t.ScopeStatsErr(scope, level)
 	return resp
 }
 
-// ListPointers walks all 256 stripes (locking one stripe at a time, zero lock
-// nesting) and returns summaries of ALL active live pointers matching scope at
-// level (level == 0 returns all active pointers on the shard), including
-// L0-only future pointers, parked pointers, paused pointers, and sequential-busy
-// pointers.
-func (t *Table) ListPointers(scope queue.ScopePath, level uint8) []queue.PointerSummary {
-	if level != 0 && !isValidScopeLevel(level) {
-		return nil
+// ScopeStatsErr walks the 256 stripes (locking one stripe at a time) and merges
+// evicted Pebble 'p' pointers (retrying on ownership transitions) to sum queue
+// accounting metrics for all active pointers matching scope at level (L1..L4).
+// Returns an error instead of partial counts when evicted ColdIndex reads fail.
+func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeStatsResp, error) {
+	if !isValidScopeLevel(level) {
+		return queue.ScopeStatsResp{}, nil
 	}
-	var out []queue.PointerSummary
-	for i := range t.stripes {
-		st := &t.stripes[i]
-		st.mu.Lock()
-		for ptr, ps := range st.ptrs {
-			if level != 0 && !pointerMatchesScopePath(ptr, scope, level) {
+	nowMS := t.EffectiveNowMS(t.clock.NowMS())
+	// Sample ptrOwnerSeq BEFORE checking evicted/delta counts so an eviction
+	// racing the fast-path decision cannot slip past verBefore.
+	fastVerBefore := t.ptrOwnerSeq.Load()
+	if t.coldIdx == nil || (t.coldEvictedPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0) {
+		var resp queue.ScopeStatsResp
+		for i := range t.stripes {
+			st := &t.stripes[i]
+			st.mu.Lock()
+			for ptr, ps := range st.ptrs {
+				if !pointerMatchesScopePath(ptr, scope, level) {
+					continue
+				}
+				if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked {
+					continue
+				}
+				resp.PointerCount++
+				resp.InProgCount += ps.inProgCount
+				resp.ColdCount += ps.coldCount
+				resp.FutureCount += ps.l0Count
+				if ps.parked {
+					resp.ParkedCount++
+				}
+				if ps.hw.Len() > 0 {
+					var hwReady, hwFuture int64
+					ps.hw.ForEach(func(e hotEntry) bool {
+						if e.AtMS <= nowMS {
+							hwReady++
+						} else {
+							hwFuture++
+						}
+						return true
+					})
+					resp.ReadyCount += hwReady
+					resp.FutureCount += hwFuture
+				}
+			}
+			st.mu.Unlock()
+		}
+		if t.coldIdx == nil || t.ptrOwnerSeq.Load() == fastVerBefore {
+			return resp, nil
+		}
+	}
+
+	const maxOwnerRetries = 4
+	var lastResp queue.ScopeStatsResp
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		type hotDelta struct {
+			counted        bool
+			coldMetaLoaded bool
+		}
+		hotSeen := make(map[queue.PointerKey]hotDelta)
+		var resp queue.ScopeStatsResp
+		for i := range t.stripes {
+			st := &t.stripes[i]
+			st.mu.Lock()
+			for ptr, ps := range st.ptrs {
+				if !pointerMatchesScopePath(ptr, scope, level) {
+					continue
+				}
+				activeHot := ps.backlog() > 0 || ps.inProgCount > 0 || ps.parked
+				hotSeen[ptr] = hotDelta{counted: activeHot, coldMetaLoaded: ps.coldMetaLoaded}
+				if !activeHot {
+					continue
+				}
+				resp.PointerCount++
+				resp.InProgCount += ps.inProgCount
+				resp.ColdCount += ps.coldCount
+				resp.FutureCount += ps.l0Count
+				if ps.parked {
+					resp.ParkedCount++
+				}
+				if ps.hw.Len() > 0 {
+					var hwReady, hwFuture int64
+					ps.hw.ForEach(func(e hotEntry) bool {
+						if e.AtMS <= nowMS {
+							hwReady++
+						} else {
+							hwFuture++
+						}
+						return true
+					})
+					resp.ReadyCount += hwReady
+					resp.FutureCount += hwFuture
+				}
+			}
+			st.mu.Unlock()
+		}
+
+		evicted, err := t.listEvictedPointerMetas(scope, level)
+		if err != nil {
+			return queue.ScopeStatsResp{}, err
+		}
+		for _, pm := range evicted {
+			if pm.ColdCount <= 0 && !pm.Parked {
 				continue
 			}
-			if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked {
+			if hs, inHot := hotSeen[pm.Pointer]; inHot {
+				if hs.coldMetaLoaded {
+					// Already DRAM-owned.
+					continue
+				}
+				// Combine cold base with its unhydrated DRAM delta,
+				// counting the pointer ONCE.
+				resp.ColdCount += pm.ColdCount
+				if !hs.counted {
+					resp.PointerCount++
+				}
 				continue
 			}
-			minAt, hasMin := ps.minHotOrColdAtMS()
-			if ps.l0Count > 0 {
-				for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
-					if !hasMin || ent.Entry.AtMS < minAt {
-						minAt = ent.Entry.AtMS
+			resp.PointerCount++
+			resp.ColdCount += pm.ColdCount
+			if pm.Parked {
+				resp.ParkedCount++
+			}
+		}
+		lastResp = resp
+		if t.ptrOwnerSeq.Load() == verBefore {
+			return resp, nil
+		}
+	}
+	return lastResp, nil
+}
+
+// ListPointers walks all 256 stripes and merges evicted Pebble 'p' pointers.
+// Callers that can handle transient ColdIndex read errors should prefer ListPointersErr.
+func (t *Table) ListPointers(scope queue.ScopePath, level uint8) []queue.PointerSummary {
+	out, _ := t.ListPointersErr(scope, level)
+	return out
+}
+
+// ListPointersErr walks all 256 stripes (locking one stripe at a time, zero lock
+// nesting) and merges evicted Pebble 'p' pointers (retrying on ownership
+// transitions) to return summaries of ALL active live pointers matching scope
+// at level (level == 0 returns all active pointers on the shard).
+// Returns an error instead of partial/empty results when evicted ColdIndex reads fail.
+func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.PointerSummary, error) {
+	if level != 0 && !isValidScopeLevel(level) {
+		return nil, nil
+	}
+	// Sample ptrOwnerSeq BEFORE checking evicted/delta counts so an eviction
+	// racing the fast-path decision cannot slip past verBefore.
+	fastVerBefore := t.ptrOwnerSeq.Load()
+	if t.coldIdx == nil || (t.coldEvictedPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0) {
+		var out []queue.PointerSummary
+		for i := range t.stripes {
+			st := &t.stripes[i]
+			st.mu.Lock()
+			for ptr, ps := range st.ptrs {
+				if level != 0 && !pointerMatchesScopePath(ptr, scope, level) {
+					continue
+				}
+				if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked {
+					continue
+				}
+				minAt, hasMin := ps.minHotOrColdAtMS()
+				if ps.l0Count > 0 {
+					for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
+						if !hasMin || ent.Entry.AtMS < minAt {
+							minAt = ent.Entry.AtMS
+							hasMin = true
+						}
+					}
+				}
+				if ps.coldWheelCount > 0 && ps.coldWheelMinAtMS != coldqueue.EmptyWatermarkMS {
+					if !hasMin || ps.coldWheelMinAtMS < minAt {
+						minAt = ps.coldWheelMinAtMS
 						hasMin = true
 					}
 				}
+				var parkWake int64
+				if ps.parked {
+					parkWake = ps.wakeAtMS
+				}
+				out = append(out, queue.PointerSummary{
+					Pointer:                 ptr,
+					MinAtMS:                 minAt,
+					HotCount:                int64(ps.hw.Len()),
+					L0Count:                 ps.l0Count,
+					ColdCount:               ps.coldCount,
+					ColdWheelCount:          ps.coldWheelCount,
+					InProgCount:             ps.inProgCount,
+					ProvisionalCount:        ps.provisionalCount,
+					AwaitingConfirm:         ps.provisionalCount > 0,
+					ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+					Parked:                  ps.parked,
+					ParkWakeAtMS:            parkWake,
+					Paused:                  t.scopeCtrl.IsPointerPaused(ptr),
+					Sequential:              ps.sequential,
+				})
 			}
-			if ps.coldWheelCount > 0 && ps.coldWheelMinAtMS != coldqueue.EmptyWatermarkMS {
-				if !hasMin || ps.coldWheelMinAtMS < minAt {
-					minAt = ps.coldWheelMinAtMS
-					hasMin = true
+			st.mu.Unlock()
+		}
+		if t.coldIdx == nil || t.ptrOwnerSeq.Load() == fastVerBefore {
+			return out, nil
+		}
+	}
+
+	const maxOwnerRetries = 4
+	var lastOut []queue.PointerSummary
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		type hotEntryRec struct {
+			idx            int // -1 if not yet appended to out
+			coldMetaLoaded bool
+			hasMin         bool
+		}
+		var out []queue.PointerSummary
+		hotIdx := make(map[queue.PointerKey]hotEntryRec)
+		for i := range t.stripes {
+			st := &t.stripes[i]
+			st.mu.Lock()
+			for ptr, ps := range st.ptrs {
+				if level != 0 && !pointerMatchesScopePath(ptr, scope, level) {
+					continue
+				}
+				activeHot := ps.backlog() > 0 || ps.inProgCount > 0 || ps.parked
+				if !activeHot {
+					hotIdx[ptr] = hotEntryRec{idx: -1, coldMetaLoaded: ps.coldMetaLoaded}
+					continue
+				}
+				minAt, hasMin := ps.minHotOrColdAtMS()
+				if ps.l0Count > 0 {
+					for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
+						if !hasMin || ent.Entry.AtMS < minAt {
+							minAt = ent.Entry.AtMS
+							hasMin = true
+						}
+					}
+				}
+				if ps.coldWheelCount > 0 && ps.coldWheelMinAtMS != coldqueue.EmptyWatermarkMS {
+					if !hasMin || ps.coldWheelMinAtMS < minAt {
+						minAt = ps.coldWheelMinAtMS
+						hasMin = true
+					}
+				}
+				var parkWake int64
+				if ps.parked {
+					parkWake = ps.wakeAtMS
+				}
+				hotIdx[ptr] = hotEntryRec{idx: len(out), coldMetaLoaded: ps.coldMetaLoaded, hasMin: hasMin}
+				out = append(out, queue.PointerSummary{
+					Pointer:                 ptr,
+					MinAtMS:                 minAt,
+					HotCount:                int64(ps.hw.Len()),
+					L0Count:                 ps.l0Count,
+					ColdCount:               ps.coldCount,
+					ColdWheelCount:          ps.coldWheelCount,
+					InProgCount:             ps.inProgCount,
+					ProvisionalCount:        ps.provisionalCount,
+					AwaitingConfirm:         ps.provisionalCount > 0,
+					ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+					Parked:                  ps.parked,
+					ParkWakeAtMS:            parkWake,
+					Paused:                  t.scopeCtrl.IsPointerPaused(ptr),
+					Sequential:              ps.sequential,
+				})
+			}
+			st.mu.Unlock()
+		}
+
+		evicted, err := t.listEvictedPointerMetas(scope, level)
+		if err != nil {
+			return nil, err
+		}
+		for _, pm := range evicted {
+			if pm.ColdCount <= 0 && !pm.Parked {
+				continue
+			}
+			coldMinAt := int64(0)
+			hasColdMin := false
+			if pm.ColdCount > pm.ColdWheelCount && pm.ColdFloorMS != coldqueue.EmptyWatermarkMS {
+				coldMinAt = pm.ColdFloorMS
+				hasColdMin = true
+			}
+			if pm.ColdWheelCount > 0 && pm.ColdWheelMinAtMS != coldqueue.EmptyWatermarkMS {
+				if !hasColdMin || pm.ColdWheelMinAtMS < coldMinAt {
+					coldMinAt = pm.ColdWheelMinAtMS
+					hasColdMin = true
+				}
+			}
+			if rec, inHot := hotIdx[pm.Pointer]; inHot {
+				if rec.coldMetaLoaded {
+					continue
+				}
+				if rec.idx >= 0 {
+					s := &out[rec.idx]
+					s.ColdCount += pm.ColdCount
+					s.ColdWheelCount += pm.ColdWheelCount
+					if hasColdMin && (!rec.hasMin || coldMinAt < s.MinAtMS) {
+						s.MinAtMS = coldMinAt
+					}
+					if pm.Sequential {
+						s.Sequential = true
+					}
+					continue
 				}
 			}
 			var parkWake int64
-			if ps.parked {
-				parkWake = ps.wakeAtMS
+			if pm.Parked {
+				parkWake = pm.WakeAtMS
 			}
 			out = append(out, queue.PointerSummary{
-				Pointer:                 ptr,
-				MinAtMS:                 minAt,
-				HotCount:                int64(ps.hw.Len()),
-				L0Count:                 ps.l0Count,
-				ColdCount:               ps.coldCount,
-				ColdWheelCount:          ps.coldWheelCount,
-				InProgCount:             ps.inProgCount,
-				ProvisionalCount:        ps.provisionalCount,
-				AwaitingConfirm:         ps.provisionalCount > 0,
-				ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
-				Parked:                  ps.parked,
-				ParkWakeAtMS:            parkWake,
-				Paused:                  t.scopeCtrl.IsPointerPaused(ptr),
-				Sequential:              ps.sequential,
+				Pointer:        pm.Pointer,
+				MinAtMS:        coldMinAt,
+				ColdCount:      pm.ColdCount,
+				ColdWheelCount: pm.ColdWheelCount,
+				Parked:         pm.Parked,
+				ParkWakeAtMS:   parkWake,
+				Paused:         t.scopeCtrl.IsPointerPaused(pm.Pointer),
+				Sequential:     pm.Sequential,
 			})
 		}
-		st.mu.Unlock()
+		lastOut = out
+		if t.ptrOwnerSeq.Load() == verBefore {
+			return out, nil
+		}
 	}
-	return out
+	return lastOut, nil
 }
 
 // ReadyPointers returns a snapshot of all currently ready, non-parked,
@@ -1240,7 +1678,10 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 			if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
 				continue
 			}
-			ptr, hasPtr := t.ptrReg.Lookup(ent.PointerHash)
+			ptr, hasPtr, pErr := t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
+			if pErr != nil {
+				return queue.ItemsByGroupResp{}, pErr
+			}
 			if !hasPtr {
 				continue
 			}

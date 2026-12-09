@@ -478,6 +478,8 @@ func (r *runTracker) reconcileRetrack(groupID [16]byte, scope queue.ScopePath) b
 type reconcileAdd struct {
 	Key     queue.ItemKey
 	PtrHash coldqueue.PointerHash
+	Ptr     queue.PointerKey
+	HasPtr  bool
 }
 
 // notCountedUnder returns the jobs of adds that are not counted under run
@@ -883,7 +885,7 @@ func (t *Table) reconcileOneRun(ctx context.Context, v *reconcileRunView, stats 
 		var order []*stripe
 		for _, it := range suspects {
 			var st *stripe
-			if ptr, ok := t.ptrReg.Lookup(it.PointerHash); ok {
+			if ptr, ok, _ := t.resolvePointerKey(it.PointerHash); ok {
 				st = t.stripeOf(ptr)
 			}
 			if _, seen := byStripe[st]; !seen {
@@ -960,19 +962,20 @@ func (t *Table) confirmFinalizeState(groupID [16]byte) (reconcileRunView, bool, 
 
 // reconcileDropMissing checks keys again and stages one ReconcileKindDropMissing
 // record with the keys that are still counted and still missing.  the
-// in-memory check runs under cmu, the cold check under coldGateMu, and the
-// record is staged under the keys' stripe lock, which keeps out an enqueue of
-// the same keys into that stripe.  st is nil when the pointer is unknown.
+// in-memory check runs under cmu, the cold check runs strictly off cmu/st.mu
+// under coldGateMu, and the record is staged under the keys' stripe lock after
+// re-verifying in-memory/pending state, which keeps out an enqueue of the same
+// keys into that stripe.  st is nil when the pointer is unknown.
 func (t *Table) reconcileDropMissing(ctx context.Context, v *reconcileRunView, st *stripe, keys []queue.ItemKey, stats *ReconcileStats) error {
-	t.coldGateMu.Lock()
-	t.cmu.Lock()
-	if st != nil {
-		st.mu.Lock()
-	}
 	unlockStripe := func() {
 		if st != nil {
 			st.mu.Unlock()
 		}
+	}
+	t.coldGateMu.Lock()
+	t.cmu.Lock()
+	if st != nil {
+		st.mu.Lock()
 	}
 	confirmed := make([]queue.ItemKey, 0, len(keys))
 	for _, k := range keys {
@@ -986,12 +989,13 @@ func (t *Table) reconcileDropMissing(ctx context.Context, v *reconcileRunView, s
 		}
 		confirmed = append(confirmed, k)
 	}
+	unlockStripe()
 	t.cmu.Unlock()
+
 	missing := confirmed[:0]
 	for _, k := range confirmed {
 		_, _, ok, err := t.lookupLiveColdItemErr(k)
 		if err != nil {
-			unlockStripe()
 			t.coldGateMu.Unlock()
 			return err
 		}
@@ -999,7 +1003,33 @@ func (t *Table) reconcileDropMissing(ctx context.Context, v *reconcileRunView, s
 			missing = append(missing, k)
 		}
 	}
+	if len(missing) == 0 {
+		t.coldGateMu.Unlock()
+		return nil
+	}
+
+	// Re-acquire cmu -> st.mu (zero ColdIndex I/O) to re-check against any
+	// foreground enqueue/apply that raced while st.mu was unlocked during the
+	// ColdIndex lookups, keeping st.mu locked across staging.
+	t.cmu.Lock()
+	if st != nil {
+		st.mu.Lock()
+	}
+	stillMissing := missing[:0]
+	for _, k := range missing {
+		if !t.runs.countedUnder(v.GroupID, k) || t.jobInMemoryLive(k) {
+			continue
+		}
+		if st != nil {
+			if _, pending := st.pendingEnqueues[k]; pending {
+				continue
+			}
+		}
+		stillMissing = append(stillMissing, k)
+	}
+	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
+	missing = stillMissing
 	if len(missing) == 0 {
 		unlockStripe()
 		return nil
@@ -1233,6 +1263,8 @@ func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
 		live = append(live, reconcileAdd{
 			Key:     ref.ItemIDHash,
 			PtrHash: ref.PointerHash,
+			Ptr:     ptr,
+			HasPtr:  true,
 		})
 	}
 	for _, it := range transit {
@@ -1251,6 +1283,8 @@ func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
 		live = append(live, reconcileAdd{
 			Key:     key,
 			PtrHash: ptrHash,
+			Ptr:     it.Pointer,
+			HasPtr:  true,
 		})
 	}
 	missing := t.runs.notCountedUnder(groupID, live)
@@ -1272,7 +1306,10 @@ func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
 		if t.isColdIdxEntryRetired(ent.ItemIDHash, ent.SpillEpoch, ent.MutLSN) {
 			continue
 		}
-		ptr, ok := t.ptrReg.Lookup(ent.PointerHash)
+		ptr, ok, pErr := t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
+		if pErr != nil {
+			return nil, pErr
+		}
 		if !ok || ptr.Scope.L4 != l4 || queue.IsFinalizePointer(ptr) {
 			continue
 		}
@@ -1283,6 +1320,8 @@ func (t *Table) uncountedRunJobs(groupID, l4 [16]byte) ([]reconcileAdd, error) {
 		cold = append(cold, reconcileAdd{
 			Key:     ent.ItemIDHash,
 			PtrHash: ent.PointerHash,
+			Ptr:     ptr,
+			HasPtr:  true,
 		})
 	}
 	return append(missing, t.runs.notCountedUnder(groupID, cold)...), nil
@@ -1299,7 +1338,9 @@ func (t *Table) reconcileAddMissingRun(ctx context.Context, v *reconcileRunView,
 	var order []*stripe
 	for _, a := range missing {
 		var st *stripe
-		if ptr, ok := t.ptrReg.Lookup(a.PtrHash); ok {
+		if a.HasPtr {
+			st = t.stripeOf(a.Ptr)
+		} else if ptr, ok := t.ptrReg.Lookup(a.PtrHash); ok {
 			st = t.stripeOf(ptr)
 		}
 		if _, seen := byStripe[st]; !seen {
@@ -1326,21 +1367,21 @@ func (t *Table) reconcileAddMissingRun(ctx context.Context, v *reconcileRunView,
 // a job that an overlay record not yet applied removes.
 func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st *stripe, adds []reconcileAdd, stats *ReconcileStats) error {
 	fKey := queue.FinalizeItemKey(v.GroupID)
-	t.coldGateMu.Lock()
-	t.cmu.Lock()
-	if st != nil {
-		st.mu.Lock()
-	}
 	unlockStripe := func() {
 		if st != nil {
 			st.mu.Unlock()
 		}
 	}
+	t.coldGateMu.Lock()
+	t.cmu.Lock()
+	if st != nil {
+		st.mu.Lock()
+	}
 	cur, ok := t.runs.reconcileRunState(v.GroupID)
 	if !ok || !cur.FinalizeOnEmpty || cur.Scope.L4 != v.Scope.L4 {
+		unlockStripe()
 		t.cmu.Unlock()
 		t.coldGateMu.Unlock()
-		unlockStripe()
 		return nil
 	}
 	var confirmed, coldCheck []reconcileAdd
@@ -1348,7 +1389,12 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 		if a.Key == fKey {
 			continue
 		}
-		if ptr, ok := t.ptrReg.Lookup(a.PtrHash); !ok || ptr.Scope.L4 != v.Scope.L4 || queue.IsFinalizePointer(ptr) {
+		ptr := a.Ptr
+		hasPtr := a.HasPtr
+		if !hasPtr {
+			ptr, hasPtr = t.ptrReg.Lookup(a.PtrHash)
+		}
+		if !hasPtr || ptr.Scope.L4 != v.Scope.L4 || queue.IsFinalizePointer(ptr) {
 			continue
 		}
 		if st != nil {
@@ -1362,18 +1408,51 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 			coldCheck = append(coldCheck, a)
 		}
 	}
-	t.cmu.Unlock()
-	for _, a := range coldCheck {
-		ent, _, ok, err := t.lookupLiveColdItemErr(a.Key)
-		if err != nil {
+	if len(coldCheck) > 0 {
+		// Release st.mu and cmu before ColdIndex I/O (keeping coldGateMu so
+		// cold items cannot move across tiers mid-check), then re-acquire
+		// cmu -> st.mu to re-verify pending/run state before staging.
+		unlockStripe()
+		t.cmu.Unlock()
+		var coldLive []reconcileAdd
+		for _, a := range coldCheck {
+			ent, _, ok, err := t.lookupLiveColdItemErr(a.Key)
+			if err != nil {
+				t.coldGateMu.Unlock()
+				return err
+			}
+			if ok && ent.GroupID == v.GroupID {
+				coldLive = append(coldLive, a)
+			}
+		}
+		if len(confirmed) == 0 && len(coldLive) == 0 {
 			t.coldGateMu.Unlock()
+			return nil
+		}
+		t.cmu.Lock()
+		if st != nil {
+			st.mu.Lock()
+		}
+		cur, ok = t.runs.reconcileRunState(v.GroupID)
+		if !ok || !cur.FinalizeOnEmpty || cur.Scope.L4 != v.Scope.L4 {
 			unlockStripe()
-			return err
+			t.cmu.Unlock()
+			t.coldGateMu.Unlock()
+			return nil
 		}
-		if ok && ent.GroupID == v.GroupID {
-			confirmed = append(confirmed, a)
+		allCands := append(confirmed, coldLive...)
+		reconfirmed := allCands[:0]
+		for _, a := range t.runs.notCountedUnder(v.GroupID, allCands) {
+			if st != nil {
+				if _, pending := st.pendingEnqueues[a.Key]; pending {
+					continue
+				}
+			}
+			reconfirmed = append(reconfirmed, a)
 		}
+		confirmed = reconfirmed
 	}
+	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
 
 	// the stripe stays locked until the record is staged.  it is unlocked
@@ -1626,7 +1705,10 @@ func (t *Table) liveRunJobs(groupID [16]byte, l4 [16]byte) (map[queue.ItemKey]st
 		if !live {
 			continue
 		}
-		ptr, ok := t.ptrReg.Lookup(ent.PointerHash)
+		ptr, ok, pErr := t.resolvePointerKey(ent.PointerHash)
+		if pErr != nil {
+			return nil, pErr
+		}
 		if !ok || ptr.Scope.L4 != l4 || queue.IsFinalizePointer(ptr) {
 			continue
 		}

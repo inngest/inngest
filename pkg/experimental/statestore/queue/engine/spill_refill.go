@@ -132,6 +132,19 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 		st.mu.Unlock()
 		return nil
 	}
+	needHydrate := !ps.coldMetaLoaded
+	st.mu.Unlock()
+	if needHydrate {
+		if _, err := t.hydratePointerUnderColdGateLocked(ptr); err != nil {
+			return err
+		}
+	}
+	st.mu.Lock()
+	ps = st.ptrs[ptr]
+	if ps == nil {
+		st.mu.Unlock()
+		return nil
+	}
 	hwLen := ps.hw.Len()
 	// Priority Flood Guard & strict NormalColdFIFO ordering: when cold already
 	// has items (coldCount > 0), keep earlier items (AtMS < coldFloorMS or
@@ -236,6 +249,7 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 			}
 			t.hotItemCount.Add(-1)
 			ps.coldCount++
+			ps.stateRev++
 			hadCold = true
 			t.coldItemCount.Add(1)
 			if e.AtMS < ps.hw.coldFloorMS {
@@ -403,6 +417,8 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 			}
 			if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
 				t.recordColdIdxFatalErr(putErr)
+			} else {
+				t.coldSpillSeq.Add(1)
 			}
 		}
 		cleanupAppendedLane(items, handles)
@@ -453,6 +469,18 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
 	ps := st.ptrs[ptr]
+	needHydrate := (ps == nil || !ps.coldMetaLoaded) && t.coldEvictedPtrCount.Load() > 0
+	st.mu.Unlock()
+	if needHydrate {
+		t.coldGateMu.Lock()
+		if !t.closed.Load() && t.restoreGen.Load() == restoreGen {
+			_, _ = t.hydratePointerUnderColdGateLocked(ptr)
+		}
+		t.coldGateMu.Unlock()
+	}
+
+	st.mu.Lock()
+	ps = st.ptrs[ptr]
 	if ps == nil || (ps.coldCount <= 0 && ps.inTransitCount <= 0) {
 		st.mu.Unlock()
 		return nil
@@ -998,6 +1026,8 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 						if len(entries) > 0 {
 							if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
 								t.recordColdIdxFatalErr(putErr)
+							} else {
+								t.coldSpillSeq.Add(1)
 							}
 						}
 					}
@@ -1148,6 +1178,25 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 		}
 	}()
 
+	if t.unhydratedDeltaCount.Load() > 0 {
+		seenHydrate := make(map[queue.PointerKey]struct{})
+		for _, ent := range batch {
+			if _, dup := seenHydrate[ent.Pointer]; dup {
+				continue
+			}
+			seenHydrate[ent.Pointer] = struct{}{}
+			st := t.stripeOf(ent.Pointer)
+			st.mu.Lock()
+			needHyd := st.ptrs[ent.Pointer] != nil && !st.ptrs[ent.Pointer].coldMetaLoaded
+			st.mu.Unlock()
+			if needHyd {
+				if _, err := t.hydratePointerUnderColdGateLocked(ent.Pointer); err != nil {
+					return err, true
+				}
+			}
+		}
+	}
+
 	for _, ent := range batch {
 		ptr := ent.Pointer
 		ptrHash := ptr.PointerHash()
@@ -1222,6 +1271,7 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 		t.l0ItemCount.Add(-1)
 		ps.coldCount++
 		ps.coldWheelCount++
+		ps.stateRev++
 		if claimedEnt.Entry.AtMS < ps.coldWheelMinAtMS {
 			ps.coldWheelMinAtMS = claimedEnt.Entry.AtMS
 		}
@@ -1368,12 +1418,27 @@ func (t *Table) spillFutureBatch(persistedLSN uint64, startGen uint64) (error, b
 		}
 		if putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries); putErr != nil {
 			t.recordColdIdxFatalErr(putErr)
+		} else {
+			t.coldSpillSeq.Add(1)
 		}
 	}
 	cleanupStaged()
 	putDone = true
 	if putErr != nil {
 		return putErr, true
+	}
+	if t.coldPtrEvictionEnabled && t.coldIdx != nil {
+		seenEvict := make(map[queue.PointerKey]struct{})
+		for i := range staged {
+			ptr := staged[i].ent.Pointer
+			if _, dup := seenEvict[ptr]; dup {
+				continue
+			}
+			seenEvict[ptr] = struct{}{}
+			if _, evErr := t.tryEvictPointerUnderColdGateLocked(ptr); evErr != nil {
+				t.recordColdIdxRetryErr(evErr)
+			}
+		}
 	}
 	return nil, len(batch) < 256 || hadReadErr
 }

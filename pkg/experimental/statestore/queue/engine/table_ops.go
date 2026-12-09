@@ -244,18 +244,31 @@ func (t *Table) Enqueue(ctx context.Context, req queue.EnqueueReq) (queue.Enqueu
 		t.releaseOverlayRec(rec)
 		return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existingGID}, queue.ErrDuplicateItem
 	}
-	ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
-	if coldErr != nil {
+	if t.coldIdx != nil && t.coldItemCount.Load() > 0 {
+		// Never perform ColdIndex I/O while holding a stripe mutex.
 		st.mu.Unlock()
-		rec.refs = 1
-		t.releaseOverlayRec(rec)
-		return queue.EnqueueResp{}, coldErr
-	}
-	if ok && bytes.Equal(ent.ItemID, req.ItemID) {
-		st.mu.Unlock()
-		rec.refs = 1
-		t.releaseOverlayRec(rec)
-		return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ent.GroupID}, queue.ErrDuplicateItem
+		ent, _, ok, coldErr := t.lookupLiveColdItemErr(itemHash)
+		if coldErr != nil {
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return queue.EnqueueResp{}, coldErr
+		}
+		if ok && bytes.Equal(ent.ItemID, req.ItemID) {
+			rec.refs = 1
+			t.releaseOverlayRec(rec)
+			return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: ent.GroupID}, queue.ErrDuplicateItem
+		}
+		st.mu.Lock()
+		// Re-check hot pointer state after re-acquiring st.mu so a concurrent
+		// commit during the ColdIndex lookup still fast-fails with ExistingGroupID.
+		if ps, ok := st.ptrs[req.Pointer]; ok {
+			if existing, dup := ps.hw.GetByID(itemHash); dup && t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID) {
+				st.mu.Unlock()
+				rec.refs = 1
+				t.releaseOverlayRec(rec)
+				return queue.EnqueueResp{ItemIDHash: itemHash, ExistingGroupID: existing.GroupID}, queue.ErrDuplicateItem
+			}
+		}
 	}
 	if pe, dup := st.pendingEnqueues[itemHash]; dup {
 		st.mu.Unlock()
