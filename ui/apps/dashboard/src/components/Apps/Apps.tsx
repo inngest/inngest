@@ -1,5 +1,6 @@
 import { SkeletonCard } from '@inngest/components/Apps/AppCard';
 
+import { useComputeAccess } from './useComputeAccess';
 import { ComputeHostingCard } from './ComputeHostingCard';
 import AppCards from '@/components/Apps/AppCards';
 import AppFAQ from '@/components/Apps/AppFAQ';
@@ -11,14 +12,20 @@ import { UnattachedSyncsCard } from '@/components/Apps/UnattachedSyncsCard';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useApps } from './useApps';
 import { useLatestUnattachedSync } from './useUnattachedSyncs';
-import { useAuth } from '@clerk/tanstack-react-start';
+import { useAuth, useOrganization } from '@clerk/tanstack-react-start';
 
 type Props = {
   isArchived?: boolean;
   previewComputeCard?: boolean;
+  // Supply only a complete, account-wide result from the backend.
+  computeInventory?: { accountID: string; hasComputeHostedApps: boolean };
 };
 
-export function Apps({ isArchived = false, previewComputeCard = false }: Props) {
+export function Apps({
+  isArchived = false,
+  previewComputeCard = false,
+  computeInventory,
+}: Props) {
   const env = useEnvironment();
   const { userId, orgId } = useAuth();
   const unattachedSyncRes = useLatestUnattachedSync({
@@ -31,6 +38,15 @@ export function Apps({ isArchived = false, previewComputeCard = false }: Props) 
   }
 
   const appsRes = useApps({ envID: env.id, isArchived, userId });
+  const { organization } = useOrganization();
+  const accountID = organization?.publicMetadata.accountID;
+  const externalAppsOnly =
+    computeInventory?.hasComputeHostedApps === false &&
+    computeInventory.accountID === accountID;
+  const access = useComputeAccess(
+    externalAppsOnly && !isArchived && !!appsRes.data?.length,
+    accountID,
+  );
   if (appsRes.error) {
     throw appsRes.error;
   }
@@ -58,9 +74,20 @@ export function Apps({ isArchived = false, previewComputeCard = false }: Props) 
           </>
         )}
         {!hasApps && isArchived && <EmptyArchivedCard />}
-        {previewComputeCard && hasApps && !isArchived && userId && orgId && (
-          <ComputeHostingCard key={orgId + userId} dismissalKey={`compute-card-preview:${orgId}:${userId}`} />
-        )}
+        {(previewComputeCard || access) &&
+          hasApps &&
+          !isArchived &&
+          userId &&
+          orgId && (
+            <ComputeHostingCard
+              key={`${orgId}:${userId}:${previewComputeCard}`}
+              envSlug={env.slug}
+              tracking={previewComputeCard ? undefined : access ?? undefined}
+              dismissalKey={`compute-card${
+                previewComputeCard ? '-preview' : ''
+              }:${orgId}:${userId}`}
+            />
+          )}
         {hasApps && <AppCards apps={apps} envSlug={env.slug} />}
         {unattachedSyncRes.data && !isArchived && (
           <>

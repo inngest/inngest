@@ -75,7 +75,7 @@ function AppsPage() {
               <ComputeAppsEmptyState
                 key={reviewingCompute ? 'preview' : compute?.accountID}
                 envSlug={envSlug}
-                preview={preview}
+                preview={preview === 'compute' ? preview : undefined}
                 tracking={reviewingCompute ? undefined : compute ?? undefined}
               />
             ) : displayOnboarding ? (
@@ -88,7 +88,10 @@ function AppsPage() {
                 <div className="relative flex w-full flex-row justify-start">
                   <StatusMenu archived={isArchived} envSlug={envSlug} />
                 </div>
-                <Apps isArchived={isArchived} previewComputeCard={preview === 'compute-card'} />
+                <Apps
+                  isArchived={isArchived}
+                  previewComputeCard={preview === 'compute-card'}
+                />
               </>
             )}
           </>
