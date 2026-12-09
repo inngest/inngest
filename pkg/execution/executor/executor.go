@@ -5273,8 +5273,10 @@ func (e *executor) handleGeneratorWaitForSignal(ctx context.Context, runCtx exec
 		CreatedAt:           now,
 	}
 	if gen.Userland != nil {
-		pause.StepUserlandID = gen.Userland.ID
-		pause.StepUserlandIndex = gen.Userland.Index
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// Enqueue a job that will timeout the pause.
@@ -5511,8 +5513,10 @@ func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx exe
 		CreatedAt:           now,
 	}
 	if gen.Userland != nil {
-		pause.StepUserlandID = gen.Userland.ID
-		pause.StepUserlandIndex = gen.Userland.Index
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// Enqueue a job that will timeout the pause.
@@ -5758,8 +5762,10 @@ func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execu
 		CreatedAt:           now,
 	}
 	if gen.Userland != nil {
-		pause.StepUserlandID = gen.Userland.ID
-		pause.StepUserlandIndex = gen.Userland.Index
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// SDK-based event coordination is called both when an event is received

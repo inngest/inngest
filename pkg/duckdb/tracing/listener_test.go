@@ -1488,10 +1488,20 @@ func TestListenerSetsUserlandAttrsOnResumedPauseSpans(t *testing.T) {
 		{
 			name: "wait_for_event with index 0",
 			pause: statev1.Pause{
-				Outgoing:          "hash-wait",
-				Opcode:            &waitForEvent,
-				StepUserlandID:    "wait-approval",
-				StepUserlandIndex: 0,
+				Outgoing:     "hash-wait",
+				Opcode:       &waitForEvent,
+				StepUserland: &statev1.PauseStepUserland{ID: "wait-approval", Index: 0},
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForEventResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "wait_for_event with empty id and non-zero index",
+			pause: statev1.Pause{
+				Outgoing:     "hash-wait-empty-id",
+				Opcode:       &waitForEvent,
+				StepUserland: &statev1.PauseStepUserland{ID: "", Index: 3},
 			},
 			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
 				l.OnWaitForEventResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
@@ -1500,10 +1510,9 @@ func TestListenerSetsUserlandAttrsOnResumedPauseSpans(t *testing.T) {
 		{
 			name: "invoke with non-zero index",
 			pause: statev1.Pause{
-				Outgoing:          "hash-invoke",
-				Opcode:            &invoke,
-				StepUserlandID:    "invoke-child",
-				StepUserlandIndex: 2,
+				Outgoing:     "hash-invoke",
+				Opcode:       &invoke,
+				StepUserland: &statev1.PauseStepUserland{ID: "invoke-child", Index: 2},
 			},
 			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
 				l.OnInvokeFunctionResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
@@ -1512,10 +1521,9 @@ func TestListenerSetsUserlandAttrsOnResumedPauseSpans(t *testing.T) {
 		{
 			name: "wait_for_signal with userland",
 			pause: statev1.Pause{
-				Outgoing:          "hash-signal",
-				Opcode:            &signal,
-				StepUserlandID:    "wait-signal",
-				StepUserlandIndex: 1,
+				Outgoing:     "hash-signal",
+				Opcode:       &signal,
+				StepUserland: &statev1.PauseStepUserland{ID: "wait-signal", Index: 1},
 			},
 			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
 				l.OnWaitForSignalResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
@@ -1535,13 +1543,12 @@ func TestListenerSetsUserlandAttrsOnResumedPauseSpans(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Also verify JSON round-trip preserves userland fields (and omits when empty).
+			// Also verify JSON round-trip preserves userland fields (and omits when nil).
 			raw, err := json.Marshal(tt.pause)
 			require.NoError(t, err)
 			var roundTripped statev1.Pause
 			require.NoError(t, json.Unmarshal(raw, &roundTripped))
-			require.Equal(t, tt.pause.StepUserlandID, roundTripped.StepUserlandID)
-			require.Equal(t, tt.pause.StepUserlandIndex, roundTripped.StepUserlandIndex)
+			require.Equal(t, tt.pause.StepUserland, roundTripped.StepUserland)
 
 			db, cleanup := newTestDuckDB(t)
 			defer cleanup()
@@ -1551,14 +1558,14 @@ func TestListenerSetsUserlandAttrsOnResumedPauseSpans(t *testing.T) {
 				tt.fire(l, testMetadata(t), roundTripped)
 			})
 
-			if tt.pause.StepUserlandID == "" {
+			if tt.pause.StepUserland == nil {
 				_, hasID := attrs[meta.Attrs.StepUserlandID.Key()]
 				_, hasIdx := attrs[meta.Attrs.StepUserlandIndex.Key()]
 				require.False(t, hasID)
 				require.False(t, hasIdx)
 			} else {
-				require.Equal(t, tt.pause.StepUserlandID, attrs[meta.Attrs.StepUserlandID.Key()])
-				require.EqualValues(t, tt.pause.StepUserlandIndex, attrs[meta.Attrs.StepUserlandIndex.Key()])
+				require.Equal(t, tt.pause.StepUserland.ID, attrs[meta.Attrs.StepUserlandID.Key()])
+				require.EqualValues(t, tt.pause.StepUserland.Index, attrs[meta.Attrs.StepUserlandIndex.Key()])
 			}
 		})
 	}
