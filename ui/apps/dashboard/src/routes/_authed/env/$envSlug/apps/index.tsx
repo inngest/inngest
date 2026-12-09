@@ -16,7 +16,7 @@ import { AppInfo } from './route';
 
 export type AppsSearchParams = {
   archived?: string;
-  preview?: 'compute';
+  preview?: 'compute' | 'compute-card';
 };
 
 export const Route = createFileRoute('/_authed/env/$envSlug/apps/')({
@@ -25,8 +25,8 @@ export const Route = createFileRoute('/_authed/env/$envSlug/apps/')({
     return {
       preview:
         import.meta.env.VITE_VERCEL_ENV === 'preview' &&
-        search.preview === 'compute'
-          ? 'compute'
+        (search.preview === 'compute' || search.preview === 'compute-card')
+          ? search.preview
           : undefined,
       archived: search?.archived as string | undefined,
     };
@@ -88,7 +88,7 @@ function AppsPage() {
                 <div className="relative flex w-full flex-row justify-start">
                   <StatusMenu archived={isArchived} envSlug={envSlug} />
                 </div>
-                <Apps isArchived={isArchived} />
+                <Apps isArchived={isArchived} previewComputeCard={preview === 'compute-card'} />
               </>
             )}
           </>

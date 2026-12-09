@@ -1,5 +1,6 @@
 import { SkeletonCard } from '@inngest/components/Apps/AppCard';
 
+import { ComputeHostingCard } from './ComputeHostingCard';
 import AppCards from '@/components/Apps/AppCards';
 import AppFAQ from '@/components/Apps/AppFAQ';
 import {
@@ -14,11 +15,12 @@ import { useAuth } from '@clerk/tanstack-react-start';
 
 type Props = {
   isArchived?: boolean;
+  previewComputeCard?: boolean;
 };
 
-export function Apps({ isArchived = false }: Props) {
+export function Apps({ isArchived = false, previewComputeCard = false }: Props) {
   const env = useEnvironment();
-  const { userId } = useAuth();
+  const { userId, orgId } = useAuth();
   const unattachedSyncRes = useLatestUnattachedSync({
     envID: env.id,
     userId,
@@ -56,6 +58,9 @@ export function Apps({ isArchived = false }: Props) {
           </>
         )}
         {!hasApps && isArchived && <EmptyArchivedCard />}
+        {previewComputeCard && hasApps && !isArchived && userId && orgId && (
+          <ComputeHostingCard key={orgId + userId} dismissalKey={`compute-card-preview:${orgId}:${userId}`} />
+        )}
         {hasApps && <AppCards apps={apps} envSlug={env.slug} />}
         {unattachedSyncRes.data && !isArchived && (
           <>
