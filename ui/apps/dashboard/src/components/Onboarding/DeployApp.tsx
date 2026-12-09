@@ -85,6 +85,15 @@ function DeploymentMethods({
   const enabledProjects =
     vercelProjects?.filter((project) => project.isEnabled) ?? [];
 
+  const generalProviderTab = (
+    <TabCards.Button className={tabClass} value="all">
+      <div className="flex items-center gap-1.5">
+        <RiCloudLine className="h-5 w-5" />{' '}
+        {showCompute ? 'Other providers' : 'All providers'}
+      </div>
+    </TabCards.Button>
+  );
+
   return (
     <section ref={section} className="text-subtle">
       <p className="mb-6 text-sm">
@@ -149,11 +158,7 @@ function DeploymentMethods({
               </div>
             </TabCards.Button>
           )}
-          <TabCards.Button className={tabClass} value="all">
-            <div className="flex items-center gap-1.5">
-              <RiCloudLine className="h-5 w-5" /> All providers
-            </div>
-          </TabCards.Button>
+          {!showCompute && generalProviderTab}
           <TabCards.Button
             className={tabClass}
             value="vercel"
@@ -173,6 +178,7 @@ function DeploymentMethods({
               <IconFlyIo className="h-4 w-4" /> Fly.io
             </div>
           </TabCards.Button>
+          {showCompute && generalProviderTab}
         </TabCards.ButtonList>
         {showCompute && (
           <TabCards.Content value="compute" className="space-y-5">
@@ -195,7 +201,10 @@ function DeploymentMethods({
               <RiCloudLine className="text-basis h-4 w-4" />
             </div>
             <p className="text-basis">
-              All hosting providers (AWS, GCP, Azure, etc.)
+              {showCompute
+                ? 'Other hosting providers'
+                : 'All hosting providers'}{' '}
+              (AWS, GCP, Azure, etc.)
             </p>
           </div>
           <p className="mb-4 text-sm">

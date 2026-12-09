@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import {
+  waitFor,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import DeployApp from './DeployApp';
 const mocks = vi.hoisted(() => ({
@@ -72,10 +78,10 @@ it('shows Compute first, records exposure, and goes directly to manual sync', ()
     screen.getAllByRole('tab').map((tab) => tab.textContent?.trim()),
   ).toEqual([
     'Inngest Compute',
-    'All providers',
     'Vercel',
     'Cloudflare',
     'Fly.io',
+    'Other providers',
   ]);
   expect(screen.getByRole('tab', { selected: true }).textContent).toContain(
     'Inngest Compute',
@@ -129,4 +135,17 @@ it('lets reviewers follow the shortcut without recording exposure or completion'
   expect(mocks.navigate).toHaveBeenCalled();
   expect(mocks.complete).not.toHaveBeenCalled();
   expect(mocks.send).not.toHaveBeenCalled();
+});
+
+it('reaches Other providers by keyboard after Fly.io', async () => {
+  render(<DeployApp envSlug="production" preview />);
+  const fly = screen.getByRole('tab', { name: 'Fly.io' });
+  fireEvent.mouseDown(fly, { button: 0 });
+  fly.focus();
+  fireEvent.keyDown(fly, { key: 'ArrowRight' });
+  await waitFor(() =>
+    expect(screen.getByRole('tab', { selected: true }).textContent).toContain(
+      'Other providers',
+    ),
+  );
 });
