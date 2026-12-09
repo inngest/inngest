@@ -1036,8 +1036,9 @@ func TestQueueShard_FlushForSnapshotPinConcurrentSpillAndEngineTags(t *testing.T
 			Cold:      c,
 			ColdIndex: idx,
 			Clock:     clk,
-			MaxKHot:   2,
-			MinKHot:   1,
+			MaxKHot:                2,
+			MinKHot:                1,
+			DisableShallowColdFIFO: true,
 			// AutoPersist=false intentionally so continuous writers push appliedLSN ahead of persistedCommitLSN!
 		})
 		if err != nil {

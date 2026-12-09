@@ -559,7 +559,7 @@ func TestListPointers_AllStatesAndScopeLevels(t *testing.T) {
 	if s := byPtr[ptrL0Only]; s.L0Count != 1 || s.HotCount != 0 || s.MinAtMS != futureAt {
 		t.Fatalf("ptrL0Only summary unexpected: %+v", s)
 	}
-	if s := byPtr[ptrParked]; !s.Parked || s.ParkWakeAtMS != now+3_000 || s.HotCount != 1 {
+	if s := byPtr[ptrParked]; !s.Parked || s.ParkWakeAtMS != now+3_000 || s.HotCount+s.ColdCount != 1 {
 		t.Fatalf("ptrParked summary unexpected: %+v", s)
 	}
 	if s := byPtr[ptrPaused]; !s.Paused || s.HotCount != 1 {

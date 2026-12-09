@@ -1905,10 +1905,11 @@ func TestAdversarial_UnscrubbedDropLSNPersistsAcrossRestart(t *testing.T) {
 		VShard:    vshard,
 		Log:       log,
 		Clock:     clk,
-		Cold:      cold,
-		ColdIndex: coldIdx,
-		MaxKHot:   1,
-		MinKHot:   1,
+		Cold:                   cold,
+		ColdIndex:              coldIdx,
+		MaxKHot:                1,
+		MinKHot:                1,
+		DisableShallowColdFIFO: true,
 	})
 	if err != nil {
 		_ = coldIdx.Close()
@@ -2112,10 +2113,11 @@ func TestAdversarial_MaintainColdRespectsPersistedCommitLSN(t *testing.T) {
 		VShard:    22,
 		Log:       log,
 		Clock:     clk,
-		Cold:      cold,
-		ColdIndex: coldIdx,
-		MaxKHot:   1,
-		MinKHot:   1,
+		Cold:                   cold,
+		ColdIndex:              coldIdx,
+		MaxKHot:                1,
+		MinKHot:                1,
+		DisableShallowColdFIFO: true,
 	})
 	if err != nil {
 		t.Fatalf("NewTable: %v", err)

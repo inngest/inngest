@@ -1193,6 +1193,7 @@ func openRealColdOracleEnv(t *testing.T, seed int64, maxParkTTLMS int64) *realCo
 		Clock:                   clk,
 		MaxKHot:                 2, // tiny K_hot forces constant Tier-1 0x11 & LanePriority/LaneNormal spills
 		MinKHot:                 1,
+		ShallowColdMaxBytes:     384, // exercises both Pebble 'q' shallow FIFO and promotion to ODirect lanes
 		L0SlotMaxBytes:          512,
 		MaxParkTTLMS:            maxParkTTLMS,
 		DefaultProvisionalTTLMS: 1000,

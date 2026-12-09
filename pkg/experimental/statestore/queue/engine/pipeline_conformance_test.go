@@ -433,8 +433,9 @@ func newQPHarness(t *testing.T, seed uint64) *qpHarness {
 		StageOnly:    true,
 		MaxKHot:      4,
 		MinKHot:      1,
-		MaxParkTTLMS: 5000,
-		PoisonOnFree: true,
+		MaxParkTTLMS:           5000,
+		PoisonOnFree:           true,
+		DisableShallowColdFIFO: true,
 	})
 	if err != nil {
 		_ = coldIdx.Close()
@@ -1087,12 +1088,13 @@ func (h *qpHarness) crashAndReopen(ctx context.Context, mode sim.PowerLossMode) 
 		Clock:        h.clk,
 		RecordType:   DefaultQueueRecordType,
 		Term:         queueConformTerm,
-		StartFenced:  true,
-		StageOnly:    true,
-		MaxKHot:      4,
-		MinKHot:      1,
-		MaxParkTTLMS: 5000,
-		PoisonOnFree: true,
+		StartFenced:            true,
+		StageOnly:              true,
+		MaxKHot:                4,
+		MinKHot:                1,
+		MaxParkTTLMS:           5000,
+		PoisonOnFree:           true,
+		DisableShallowColdFIFO: true,
 	})
 	if err != nil {
 		h.t.Fatalf("OpenShard after crash: %v", err)
@@ -1873,11 +1875,12 @@ func TestQueuePipelineConform(t *testing.T) {
 			Clock:        h.clk,
 			RecordType:   DefaultQueueRecordType,
 			Term:         queueConformTerm,
-			StartFenced:  true,
-			StageOnly:    true,
-			MaxKHot:      4,
-			MinKHot:      1,
-			MaxParkTTLMS: 5000,
+			StartFenced:            true,
+			StageOnly:              true,
+			MaxKHot:                4,
+			MinKHot:                1,
+			MaxParkTTLMS:           5000,
+			DisableShallowColdFIFO: true,
 		})
 		if err != nil {
 			t.Fatalf("OpenShard quarantine: %v", err)
@@ -2880,10 +2883,11 @@ func newQPFollowerNode(
 		StartFenced:   startFenced,
 		StageOnly:     true,
 		DeferApply:    deferApply,
-		ArenaMaxBytes: arenaMaxBytes,
-		MaxKHot:       4,
-		MinKHot:       1,
-		MaxParkTTLMS:  5000,
+		ArenaMaxBytes:          arenaMaxBytes,
+		MaxKHot:                4,
+		MinKHot:                1,
+		MaxParkTTLMS:           5000,
+		DisableShallowColdFIFO: true,
 		PoisonOnFree:  true,
 	})
 	if err != nil {
@@ -3549,10 +3553,11 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 			Term:         queueConformTerm,
 			StartFenced:  true,
 			StageOnly:    true,
-			DeferApply:   true,
-			MaxKHot:      4,
-			MinKHot:      1,
-			MaxParkTTLMS: 5000,
+			DeferApply:             true,
+			MaxKHot:                4,
+			MinKHot:                1,
+			MaxParkTTLMS:           5000,
+			DisableShallowColdFIFO: true,
 		})
 		if err != nil {
 			t.Fatalf("OpenShard follower quarantine: %v", err)

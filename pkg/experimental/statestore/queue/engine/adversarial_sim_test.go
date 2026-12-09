@@ -62,6 +62,16 @@ func (f *faultColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteK
 	return f.MemColdIndex.MarkDeleted(retireEpoch, keys)
 }
 
+func (f *faultColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) error {
+	if f.failPutBatch.Load() && (len(batch.Items) > 0 || len(batch.ShallowItems) > 0) {
+		return errSimInjectedColdIdx
+	}
+	if f.failMarkDeleted.Load() && (len(batch.RetireItemKeys) > 0 || len(batch.RetireShallowKeys) > 0) {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.WriteSpillBatch(spillEpoch, batch)
+}
+
 func (f *faultColdIndex) RecordCommittedEpoch(committedEpoch uint64) error {
 	if f.failRecordCommitted.Load() {
 		return errSimInjectedColdIdx
@@ -895,7 +905,7 @@ func TestSim_ColdIndexErrorHaltsApplyAndBlocksCheckpoint(t *testing.T) {
 		}
 
 		fIdx.failMarkDeleted.Store(true)
-		if _, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1}); err != nil {
+		if _, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1}); err != nil && !errors.Is(err, errSimInjectedColdIdx) {
 			t.Fatalf("Claim refill: %v", err)
 		}
 
@@ -1111,10 +1121,11 @@ func TestSim_RefillArenaFullConcurrentCancelAndMutate(t *testing.T) {
 		Clock:         clk,
 		Cold:          cold,
 		ColdIndex:     coldIdx,
-		MaxKHot:       1,
-		MinKHot:       1,
-		ArenaMaxBytes: 12 << 10,
-		PoisonOnFree:  true,
+		MaxKHot:                1,
+		MinKHot:                1,
+		ArenaMaxBytes:          12 << 10,
+		PoisonOnFree:           true,
+		DisableShallowColdFIFO: true,
 	})
 	if err != nil {
 		t.Fatalf("NewTable: %v", err)
@@ -1433,10 +1444,11 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 			VShard:    1,
 			Log:       log,
 			Clock:     clk,
-			Cold:      cold,
-			ColdIndex: coldIdx,
-			MaxKHot:   2,
-			MinKHot:   2,
+			Cold:                   cold,
+			ColdIndex:              coldIdx,
+			MaxKHot:                2,
+			MinKHot:                2,
+			DisableShallowColdFIFO: true,
 		})
 		if err != nil {
 			t.Fatalf("NewTable: %v", err)
@@ -1695,10 +1707,11 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 			VShard:    1,
 			Log:       log,
 			Clock:     clk,
-			Cold:      cold,
-			ColdIndex: coldIdx,
-			MaxKHot:   2,
-			MinKHot:   2,
+			Cold:                   cold,
+			ColdIndex:              coldIdx,
+			MaxKHot:                2,
+			MinKHot:                2,
+			DisableShallowColdFIFO: true,
 		})
 		if err != nil {
 			t.Fatalf("NewTable: %v", err)
@@ -1887,10 +1900,11 @@ func TestSim_StormPromotePartialAppendFIFOFailureNoResurrection(t *testing.T) {
 			VShard:    1,
 			Log:       log,
 			Clock:     clk,
-			Cold:      cold,
-			ColdIndex: fIdx,
-			MaxKHot:   2,
-			MinKHot:   2,
+			Cold:                   cold,
+			ColdIndex:              fIdx,
+			MaxKHot:                2,
+			MinKHot:                2,
+			DisableShallowColdFIFO: true,
 		})
 		if err != nil {
 			t.Fatalf("NewTable: %v", err)
@@ -2528,10 +2542,11 @@ func TestSim_CancelGroupOffCmuZeroPebbleIOUnderCommitLock(t *testing.T) {
 		VShard:    vshard,
 		Log:       log,
 		Clock:     clk,
-		Cold:      cold,
-		ColdIndex: countingIdx,
-		MaxKHot:   2,
-		MinKHot:   2,
+		Cold:                   cold,
+		ColdIndex:              countingIdx,
+		MaxKHot:                2,
+		MinKHot:                2,
+		DisableShallowColdFIFO: true,
 	})
 	if err != nil {
 		t.Fatalf("NewTable: %v", err)
@@ -2757,10 +2772,11 @@ func TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC(t *t
 		VShard:    vshard,
 		Log:       log1,
 		Clock:     clk,
-		Cold:      cold1,
-		ColdIndex: coldIdx1,
-		MaxKHot:   2,
-		MinKHot:   2,
+		Cold:                   cold1,
+		ColdIndex:              coldIdx1,
+		MaxKHot:                2,
+		MinKHot:                2,
+		DisableShallowColdFIFO: true,
 	})
 	if err != nil {
 		_ = coldIdx1.Close()
@@ -3653,10 +3669,11 @@ func TestSim_ColdIndexScrubPreservesPostCkptMutateAndClearsBulkCancelUnderLoad(t
 			VShard:    vshard,
 			Log:       ll,
 			Clock:     clk,
-			Cold:      cold,
-			ColdIndex: cappedIdx,
-			MaxKHot:   2,
-			MinKHot:   2,
+			Cold:                   cold,
+			ColdIndex:              cappedIdx,
+			MaxKHot:                2,
+			MinKHot:                2,
+			DisableShallowColdFIFO: true,
 		})
 		if err != nil {
 			t.Fatalf("NewTable: %v", err)

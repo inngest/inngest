@@ -93,6 +93,7 @@ func TestSim_LiveLoadMaintenanceConvergence_BulkCancelAndCancelPointer(t *testin
 		DefaultProvisionalTTLMS: 2000,
 		DefaultLeaseTTLMS:       30_000,
 		PoisonOnFree:            true,
+		DisableShallowColdFIFO:  true,
 	})
 	if err != nil {
 		t.Fatalf("OpenShard: %v", err)

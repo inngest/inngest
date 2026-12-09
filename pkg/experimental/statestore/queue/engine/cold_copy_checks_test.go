@@ -71,8 +71,15 @@ func checkColdCopies(ctx context.Context, tbl *Table) (coldCopyStats, error) {
 	}
 	stats.ColdRefs = len(entries)
 	_, isFake := tbl.cold.(*fakeColdQueueStore)
+	var odirectEntries []ColdIndexEntry
+	var shallowEntries []ColdIndexEntry
 	byBlock := map[coldCopyBlockKey][]ColdIndexEntry{}
 	for _, e := range entries {
+		if e.IsShallow {
+			shallowEntries = append(shallowEntries, e)
+			continue
+		}
+		odirectEntries = append(odirectEntries, e)
 		if e.ColdLoc.Valid {
 			stats.Located++
 			// In ODirectFIFOWheelStore, wheel items may cascade to a lower
@@ -88,19 +95,46 @@ func checkColdCopies(ctx context.Context, tbl *Table) (coldCopyStats, error) {
 		}
 	}
 
+	if len(shallowEntries) > 0 {
+		if err := checkShallowColdCopiesLocked(tbl, shallowEntries); err != nil {
+			return stats, err
+		}
+	}
+
 	switch cold := tbl.cold.(type) {
 	case *fakeColdQueueStore:
-		if err := checkFakeColdCopies(cold, tbl.vshard, entries, byBlock, &stats); err != nil {
+		if err := checkFakeColdCopies(cold, tbl.vshard, odirectEntries, byBlock, &stats); err != nil {
 			return stats, err
 		}
 	case *coldqueue.ODirectFIFOWheelStore:
-		if err := checkStoreColdCopies(ctx, cold, tbl.vshard, entries, byBlock, &stats); err != nil {
+		if err := checkStoreColdCopies(ctx, cold, tbl.vshard, odirectEntries, byBlock, &stats); err != nil {
 			return stats, err
 		}
 	default:
 		return stats, fmt.Errorf("checkColdCopies: cold store %T has no block inspection", tbl.cold)
 	}
 	return stats, nil
+}
+
+func checkShallowColdCopiesLocked(tbl *Table, shallowEntries []ColdIndexEntry) error {
+	checkedPtrs := make(map[coldqueue.PointerHash]struct{})
+	for _, e := range shallowEntries {
+		got, found, err := tbl.readShallowFIFOItemUnderColdGateLocked(e.PointerHash, e.ItemIDHash, e.EnqueueLSN, e.MutLSN, e.AtMS)
+		if err != nil {
+			return fmt.Errorf("cold copy check: read shallow item %x: %w", e.ItemIDHash, err)
+		}
+		if !found || coldItemMutLSN(&got) != e.MutLSN {
+			return fmt.Errorf("cold copy check: cold index names shallow FIFO item %x (enqLSN=%d mutLSN=%d atMS=%d) but 'q' has no matching live copy (found=%v copyMutLSN=%d)",
+				e.ItemIDHash, e.EnqueueLSN, e.MutLSN, e.AtMS, found, coldItemMutLSN(&got))
+		}
+		if _, done := checkedPtrs[e.PointerHash]; !done {
+			checkedPtrs[e.PointerHash] = struct{}{}
+			if !tbl.odirectFIFOEmptyLocked(e.PointerHash) {
+				return fmt.Errorf("cold copy check: pointer %x has live shallow 'q' items while ODirect FIFO lanes are non-empty", e.PointerHash)
+			}
+		}
+	}
+	return nil
 }
 
 // coldCopyIndexEntriesLocked returns the live cold entries in tbl.coldIdx,
