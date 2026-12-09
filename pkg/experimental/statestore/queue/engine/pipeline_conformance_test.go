@@ -4026,6 +4026,9 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugPartialCommitLease.cfg"},
 		{"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg"},
 		{"QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugCheckpointIgnoresPartialApply.cfg"},
+		{"QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugTruncateDropsPartialApply.cfg"},
+		{"QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugStaleOutcomeErrOnRetry.cfg"},
+		{"QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugCheckpointIgnoresClose.cfg"},
 		{"QueueCutIdentity.tla", "QueueCutIdentity_BugRestoreIgnoresCutID.cfg"},
 	}
 	for _, bc := range bugSpotChecks {

@@ -8,13 +8,14 @@
  * evictedItemCount, evictedWheelCount, shallowPtrCount, shallowItemCount)
  * while their Aux ColdIndex stores disjoint live pointers ("ptrA" vs "ptrB").
  *
- * Both evicted-pointer cuts and shallow-FIFO cuts are modeled:
+ * All three cold-indexed tiers (evicted pointers, shallow FIFO, and ODirect
+ * cold items backed by ColdIndex) are modeled:
  *   - CutA: v4 0x13 + Aux with cutID = "cutA", livePtr = "ptrA"
  *   - CutB: v4 0x13 + Aux with cutID = "cutB", livePtr = "ptrB"
  *   - CutL: legacy v2/v3 0x13 + legacy Aux with cutID = "none", livePtr = "ptrL"
  *
  * RestoreFromCheckpoint pairs a 0x13 family (ckptSrc) with an Aux ColdIndex
- * family (auxSrc) for the same tier (evicted or shallow) and identical
+ * family (auxSrc) for the same tier (evicted, shallow, or odirect) and identical
  * (cutEpoch, ckptLSN, counts). Without verifying the shared 128-bit cutID
  * persisted in both 0x13 (v4) and Aux ('b' cut binding), RestoreFromCheckpoint
  * can accept CutA's 0x13 paired with CutB's Aux (passing count and non-empty
@@ -30,7 +31,7 @@ CONSTANTS
   BugRestoreIgnoresCutID \* RestoreFromCheckpoint validates counts/non-empty Aux but skips cutID equality
 
 VARIABLES
-  tier,                \* "evicted" | "shallow"
+  tier,                \* "evicted" | "shallow" | "odirect"
   ckptSrc,             \* "none" | "A" | "B" | "L"
   auxSrc,              \* "none" | "A" | "B" | "L"
   restored,            \* TRUE iff RestoreFromCheckpoint accepted (ckptSrc, auxSrc)
@@ -44,7 +45,7 @@ vars == <<tier, ckptSrc, auxSrc, restored, rejected, restoredExpectedPtr,
           restoredAuxPtr, restoredCkptCutID, restoredAuxCutID>>
 
 Sources == {"A", "B", "L"}
-Tiers == {"evicted", "shallow"}
+Tiers == {"evicted", "shallow", "odirect"}
 
 CutIDOf(src) ==
   CASE src = "A" -> "cutA"
@@ -58,7 +59,7 @@ LivePtrOf(src) ==
 
 \* All three sources share identical (cutEpoch=1, ckptLSN=2, counts=1) for a
 \* given tier, and every source has a non-empty live Aux record ('p'+'h' for
-\* evicted, 'q' for shallow).
+\* evicted, 'q' for shallow, 'i'+'g' for odirect).
 MetadataCountsMatch(cSrc, aSrc) ==
   /\ cSrc \in Sources
   /\ aSrc \in Sources

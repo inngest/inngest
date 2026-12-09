@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -745,6 +746,152 @@ func TestCheckpoint_SharedCutIdentityRejectsUnrelatedAux(t *testing.T) {
 		require.Equal(t, []byte("shallow-a-1"), c2.Items[0].ItemID)
 	})
 
+	t.Run("ODirectColdItems", func(t *testing.T) {
+		ctx := context.Background()
+		baseTime := time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC)
+
+		makeODirectStack := func(seed uint64, name string, ptr queue.PointerKey, prefix string) (
+			*sim.SimClock, *coldqueue.ODirectFIFOWheelStore, *PebbleColdIndex, coldqueue.CheckpointData, *ckptSnapshot,
+		) {
+			clk := sim.NewSimClock(baseTime)
+			coldFS := sim.NewSimFS(sim.NewRand(seed))
+			coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+			cq, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = cq.Close() })
+
+			peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+				Dir:           "/" + name,
+				FS:            vfs.NewMem(),
+				Cache:         pebble.NewCache(4 << 20),
+				MemTableBytes: 2 << 20,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = peb.Close() })
+
+			log := NewLocalLog()
+			tbl, err := NewTable(TableOptions{
+				VShard:                     1,
+				Log:                        log,
+				Clock:                      clk,
+				Cold:                       cq,
+				ColdIndex:                  peb,
+				MaxKHot:                    1,
+				MinKHot:                    1,
+				DisableColdPointerEviction: true,
+				DisableShallowColdFIFO:     true,
+			})
+			require.NoError(t, err)
+			log.BindTable(tbl)
+			t.Cleanup(func() { _ = tbl.Close() })
+
+			now := clk.NowMS()
+			enqueueFutureJob(t, tbl, ptr, prefix+"-0", 1, now)
+			enqueueFutureJob(t, tbl, ptr, prefix+"-1", 2, now+1)
+			tbl.SetPersistedCommitLSN(tbl.AppliedLSN())
+			ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.AppliedLSN())
+			require.NoError(t, err)
+			require.True(t, wrote)
+			snap, err := decodeCheckpointPayload(ckpt.Payload)
+			require.NoError(t, err)
+			return clk, cq, peb, ckpt, snap
+		}
+
+		ptrA := makeTestPointerKey(1, 2, 3, 4, 1, 1, 501)
+		ptrB := makeTestPointerKey(1, 2, 3, 4, 1, 1, 502)
+
+		clkA, cqA, idxA, ckptA, snapA := makeODirectStack(7501, "cutid-odirect-a", ptrA, "odirect-a")
+		_, _, idxB, ckptB, snapB := makeODirectStack(7502, "cutid-odirect-b", ptrB, "odirect-b")
+
+		// Both cuts have zero evicted pointers and zero shallow FIFO pointers,
+		// live ODirect cold items, identical (CutEpoch, CheckpointLSN, counts),
+		// and distinct non-zero 128-bit CutIDs.
+		require.Equal(t, ckptA.CheckpointLSN, ckptB.CheckpointLSN)
+		require.Equal(t, snapA.ColdIdxCommittedEpoch, snapB.ColdIdxCommittedEpoch)
+		require.Equal(t, int64(0), snapA.EvictedColdPtrCount)
+		require.Equal(t, int64(0), snapB.EvictedColdPtrCount)
+		require.NotEqual(t, [16]byte{}, snapA.ColdIdxCutID)
+		require.NotEqual(t, [16]byte{}, snapB.ColdIdxCutID)
+		require.NotEqual(t, snapA.ColdIdxCutID, snapB.ColdIdxCutID)
+		require.Equal(t, ckptVersionV4, binary.LittleEndian.Uint16(ckptA.Payload[4:6]))
+
+		bA, okA, err := idxA.GetCheckpointCut(snapA.ColdIdxCommittedEpoch)
+		require.NoError(t, err)
+		require.True(t, okA)
+		require.Equal(t, int64(0), bA.ShallowFIFOPtrCount)
+		require.Equal(t, int64(0), bA.ShallowFIFOItemCount)
+		require.Equal(t, snapA.ColdIdxCutID, bA.CutID)
+
+		// Restoring Table A's ODirect-indexed 0x13 against unrelated Table B's Aux MUST fail.
+		badLog := NewLocalLog()
+		badTbl, err := NewTable(TableOptions{
+			VShard:                     1,
+			Log:                        badLog,
+			Clock:                      clkA,
+			Cold:                       cqA,
+			ColdIndex:                  idxB,
+			MaxKHot:                    1,
+			MinKHot:                    1,
+			DisableColdPointerEviction: true,
+			DisableShallowColdFIFO:     true,
+		})
+		require.NoError(t, err)
+		badLog.BindTable(badTbl)
+		defer func() { _ = badTbl.Close() }()
+		require.ErrorIs(t, badTbl.RestoreFromCheckpoint(ckptA), errBadCheckpoint)
+
+		// Restoring Table A's ODirect-indexed 0x13 onto a Table with no matching Aux MUST fail.
+		noAuxLog := NewLocalLog()
+		noAuxTbl, err := NewTable(TableOptions{
+			VShard:                     1,
+			Log:                        noAuxLog,
+			Clock:                      clkA,
+			Cold:                       cqA,
+			MaxKHot:                    1,
+			MinKHot:                    1,
+			DisableColdPointerEviction: true,
+			DisableShallowColdFIFO:     true,
+		})
+		require.NoError(t, err)
+		noAuxLog.BindTable(noAuxTbl)
+		defer func() { _ = noAuxTbl.Close() }()
+		require.ErrorIs(t, noAuxTbl.RestoreFromCheckpoint(ckptA), errBadCheckpoint)
+
+		// Restoring Table A's ODirect-indexed 0x13 against Table A's Aux succeeds,
+		// deduplicates the cold item, and serves it cleanly on GetItem.
+		goodLog := NewLocalLog()
+		goodTbl, err := NewTable(TableOptions{
+			VShard:                     1,
+			Log:                        goodLog,
+			Clock:                      clkA,
+			Cold:                       cqA,
+			ColdIndex:                  idxA,
+			MaxKHot:                    1,
+			MinKHot:                    1,
+			DisableColdPointerEviction: true,
+			DisableShallowColdFIFO:     true,
+		})
+		require.NoError(t, err)
+		goodLog.BindTable(goodTbl)
+		defer func() { _ = goodTbl.Close() }()
+		require.NoError(t, goodTbl.RestoreFromCheckpoint(ckptA))
+
+		// Cold item "odirect-a-1" must be visible via GetItem and deduplicated on Enqueue.
+		coldKey := queue.HashItemID([]byte("odirect-a-1"))
+		got, err := goodTbl.GetItem(ctx, coldKey)
+		require.NoError(t, err)
+		require.Equal(t, []byte("odirect-a-1"), got.ItemID)
+
+		_, dupErr := goodTbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptrA,
+			GroupID: makeGroupIDWithTS(clkA.NowMS(), 2),
+			ItemID:  []byte("odirect-a-1"),
+			AtMS:    clkA.NowMS() + 1,
+			Payload: []byte("dup"),
+		})
+		require.ErrorIs(t, dupErr, queue.ErrDuplicateItem)
+	})
+
 	t.Run("V4PayloadRejectsZeroCutID", func(t *testing.T) {
 		snap := ckptSnapshot{
 			NextLeaseToken: 10,
@@ -975,4 +1122,720 @@ func TestColdIndex_MemSnapshotCutBindingCompatV2AndV3(t *testing.T) {
 		defer func() { _ = dstBad.Close() }()
 		require.ErrorIs(t, installMemColdIndexBlob(dstBad, buildMemColdIndexSnapBlob(memColdIndexSnapVersionV3, 5, 5, 0, truncV3)), ErrColdIndexCorrupt)
 	})
+}
+
+func TestTruncate_RefusesDroppingPartiallyAppliedRecord(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC))
+
+	coldFS := sim.NewSimFS(sim.NewRand(7601))
+	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	cq, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+	require.NoError(t, err)
+	defer func() { _ = cq.Close() }()
+
+	peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           "/truncate-partial-apply",
+		FS:            vfs.NewMem(),
+		Cache:         pebble.NewCache(4 << 20),
+		MemTableBytes: 2 << 20,
+	})
+	require.NoError(t, err)
+	defer func() { _ = peb.Close() }()
+
+	transientErr := errors.New("transient cold index lookup error")
+	idx := &transientGetItemColdIndex{
+		ColdIndex: peb,
+		err:       transientErr,
+	}
+
+	ptr0 := makeTestPointerKey(1, 2, 3, 4, 1, 1, 601)
+	ptr1 := makeTestPointerKey(1, 2, 3, 4, 1, 1, 602)
+
+	triggerSpillCh := make(chan struct{})
+	spilledCh := make(chan struct{})
+	obs := &emptyPointerHookObserver{
+		target: ptr0,
+		onEmpty: func() {
+			close(triggerSpillCh)
+			<-spilledCh
+		},
+	}
+
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{
+		VShard:    1,
+		Log:       log,
+		Clock:     clk,
+		Cold:      cq,
+		ColdIndex: idx,
+		Observer:  obs,
+		MaxKHot:   4,
+		MinKHot:   2,
+	})
+	require.NoError(t, err)
+	log.BindTable(tbl)
+	defer func() { _ = tbl.Close() }()
+
+	now := clk.NowMS()
+	r0 := enqueueFutureJob(t, tbl, ptr0, "trunc-item-0", 1, now)
+	r1 := enqueueFutureJob(t, tbl, ptr1, "trunc-item-1", 2, now+1)
+	require.Equal(t, uint64(2), tbl.AppliedLSN())
+	// Keep persistedCommitLSN at 2 so only partialApplyLSN guards LSN 3.
+	tbl.SetPersistedCommitLSN(2)
+
+	claimLSN := uint64(3)
+	muts := []Mutation{
+		{
+			Op:             OpClaim,
+			Pointer:        ptr0,
+			ItemIDHash:     r0.ItemIDHash,
+			GroupID:        makeGroupIDWithTS(now, 1),
+			AtMS:           now,
+			EnqueueLSN:     r0.LSN,
+			ExpectedMutLSN: r0.LSN,
+			ItemID:         []byte("trunc-item-0"),
+			Payload:        []byte("payload-trunc-item-0"),
+			LeaseToken:     tbl.leaseTokenPrefix | 30,
+			LeaseExpiresAt: now + 30_000,
+			NowMS:          now + 100,
+			OwnerID:        [16]byte{3},
+		},
+		{
+			Op:             OpClaim,
+			Pointer:        ptr1,
+			ItemIDHash:     r1.ItemIDHash,
+			GroupID:        makeGroupIDWithTS(now+1, 2),
+			AtMS:           now + 1,
+			EnqueueLSN:     r1.LSN,
+			ExpectedMutLSN: r1.LSN,
+			ItemID:         []byte("trunc-item-1"),
+			Payload:        []byte("payload-trunc-item-1"),
+			LeaseToken:     tbl.leaseTokenPrefix | 31,
+			LeaseExpiresAt: now + 30_000,
+			NowMS:          now + 100,
+			OwnerID:        [16]byte{3},
+		},
+	}
+	require.NoError(t, tbl.AddReplicated(claimLSN, AppendMutations(nil, muts)))
+	tbl.committed.Store(claimLSN)
+
+	coordDone := make(chan struct{})
+	go func() {
+		defer close(coordDone)
+		<-triggerSpillCh
+		tbl.coldGateMu.Lock()
+		spillSingleHotItemUnderColdGateLocked(t, tbl, cq, peb, ptr1, r1.ItemIDHash)
+		close(spilledCh)
+
+		waitForTableCondition(t, tbl, 5*time.Second, func() bool {
+			return tbl.partialApplyLSN == claimLSN && tbl.applyDraining
+		})
+		idx.failRemaining.Store(1)
+		tbl.coldGateMu.Unlock()
+	}()
+
+	applyErr := tbl.Apply(claimLSN)
+	require.ErrorIs(t, applyErr, transientErr)
+	<-coordDone
+
+	require.Equal(t, uint64(2), tbl.AppliedLSN())
+	require.Equal(t, claimLSN, tbl.PartialApplyLSN())
+
+	// TruncateStrict(2) MUST reject dropping partially applied LSN 3.
+	require.ErrorIs(t, tbl.TruncateStrict(2), queue.ErrTruncateBelowCommitted)
+
+	// Truncate(2) MUST clamp to LSN 3 without dropping the record or clearing partialApplyLSN.
+	tbl.Truncate(2)
+	require.Equal(t, claimLSN, tbl.PartialApplyLSN())
+	require.Equal(t, claimLSN, tbl.lastLSN.Load())
+	require.Equal(t, claimLSN, tbl.committed.Load())
+
+	tbl.cmu.Lock()
+	tbl.qmu.Lock()
+	require.NotNil(t, tbl.overlayHead)
+	require.Equal(t, claimLSN, tbl.overlayHead.lsn)
+	require.Equal(t, 1, tbl.overlayHead.resumeIdx)
+	tbl.qmu.Unlock()
+	tbl.cmu.Unlock()
+
+	// Checkpoint at LSN 2 must still defer while LSN 3 is partially applied.
+	_, wrote, err := tbl.SpillAndCheckpoint(ctx, 2)
+	require.NoError(t, err)
+	require.False(t, wrote)
+
+	// Subsequent retry completes cleanly and advances AppliedLSN to 3.
+	require.NoError(t, tbl.Apply(claimLSN))
+	require.Equal(t, claimLSN, tbl.AppliedLSN())
+	require.Equal(t, uint64(0), tbl.PartialApplyLSN())
+	_, leased0 := tbl.inProg.Get(r0.ItemIDHash)
+	_, leased1 := tbl.inProg.Get(r1.ItemIDHash)
+	require.True(t, leased0)
+	require.True(t, leased1)
+}
+
+func TestApply_CallerPartialRetryNoOutcomeRaceOrStaleErr(t *testing.T) {
+	setupPartialCallerRecord := func(t *testing.T, name string, seed uint64) (
+		*Table, *overlayRec, uint64, error,
+	) {
+		t.Helper()
+		clk := sim.NewSimClock(time.Date(2026, 9, 16, 0, 0, 0, 0, time.UTC))
+
+		coldFS := sim.NewSimFS(sim.NewRand(seed))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+		cq, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cq.Close() })
+
+		peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/" + name,
+			FS:            vfs.NewMem(),
+			Cache:         pebble.NewCache(4 << 20),
+			MemTableBytes: 2 << 20,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = peb.Close() })
+
+		transientErr := errors.New("transient cold lookup failure")
+		idx := &transientGetItemColdIndex{
+			ColdIndex: peb,
+			err:       transientErr,
+		}
+
+		ptr0 := makeTestPointerKey(1, 2, 3, 4, 1, 1, 701)
+		ptr1 := makeTestPointerKey(1, 2, 3, 4, 1, 1, 702)
+
+		triggerSpillCh := make(chan struct{})
+		spilledCh := make(chan struct{})
+		obs := &emptyPointerHookObserver{
+			target: ptr0,
+			onEmpty: func() {
+				close(triggerSpillCh)
+				<-spilledCh
+			},
+		}
+
+		log := NewLocalLog()
+		tbl, err := NewTable(TableOptions{
+			VShard:    1,
+			Log:       log,
+			Clock:     clk,
+			Cold:      cq,
+			ColdIndex: idx,
+			Observer:  obs,
+			MaxKHot:   4,
+			MinKHot:   2,
+		})
+		require.NoError(t, err)
+		log.BindTable(tbl)
+		t.Cleanup(func() { _ = tbl.Close() })
+
+		now := clk.NowMS()
+		r0 := enqueueFutureJob(t, tbl, ptr0, "caller-item-0", 1, now)
+		r1 := enqueueFutureJob(t, tbl, ptr1, "caller-item-1", 2, now+1)
+		require.Equal(t, uint64(2), tbl.AppliedLSN())
+
+		muts := []Mutation{
+			{
+				Op:             OpClaim,
+				Pointer:        ptr0,
+				ItemIDHash:     r0.ItemIDHash,
+				GroupID:        makeGroupIDWithTS(now, 1),
+				AtMS:           now,
+				EnqueueLSN:     r0.LSN,
+				ExpectedMutLSN: r0.LSN,
+				ItemID:         []byte("caller-item-0"),
+				Payload:        []byte("payload-caller-item-0"),
+				LeaseToken:     tbl.leaseTokenPrefix | 40,
+				LeaseExpiresAt: now + 30_000,
+				NowMS:          now + 100,
+				OwnerID:        [16]byte{4},
+			},
+			{
+				Op:             OpClaim,
+				Pointer:        ptr1,
+				ItemIDHash:     r1.ItemIDHash,
+				GroupID:        makeGroupIDWithTS(now+1, 2),
+				AtMS:           now + 1,
+				EnqueueLSN:     r1.LSN,
+				ExpectedMutLSN: r1.LSN,
+				ItemID:         []byte("caller-item-1"),
+				Payload:        []byte("payload-caller-item-1"),
+				LeaseToken:     tbl.leaseTokenPrefix | 41,
+				LeaseExpiresAt: now + 30_000,
+				NowMS:          now + 100,
+				OwnerID:        [16]byte{4},
+			},
+		}
+
+		// Stage a caller-owned overlayRec (hasCaller = true) without auto-committing.
+		log.AutoCommit = false
+		rec, err := tbl.prepareOverlayRec(muts, true)
+		require.NoError(t, err)
+		staged, err := tbl.stagePreparedLocked(rec)
+		require.NoError(t, err)
+		claimLSN := staged.LSN
+		require.Equal(t, uint64(3), claimLSN)
+		tbl.committed.Store(claimLSN)
+
+		coordDone := make(chan struct{})
+		go func() {
+			defer close(coordDone)
+			<-triggerSpillCh
+			tbl.coldGateMu.Lock()
+			spillSingleHotItemUnderColdGateLocked(t, tbl, cq, peb, ptr1, r1.ItemIDHash)
+			close(spilledCh)
+
+			waitForTableCondition(t, tbl, 5*time.Second, func() bool {
+				return tbl.partialApplyLSN == claimLSN && tbl.applyDraining
+			})
+			idx.failRemaining.Store(1)
+			tbl.coldGateMu.Unlock()
+		}()
+
+		err = tbl.Apply(claimLSN)
+		require.ErrorIs(t, err, transientErr)
+		<-coordDone
+
+		// Verify r.outcome holds a fresh immutable error outcome distinct from r.partialOut,
+		// and r.partialOut.err was cleared so retry cannot inherit a stale error.
+		published := rec.outcome.Load()
+		require.NotNil(t, published)
+		require.ErrorIs(t, published.err, transientErr)
+		tbl.cmu.Lock()
+		require.NotNil(t, rec.partialOut)
+		require.True(t, published != rec.partialOut, "r.outcome must never alias mutable r.partialOut")
+		require.NoError(t, rec.partialOut.err, "r.partialOut.err must be nil when re-attached for retry")
+		require.Len(t, rec.partialOut.claimed, 1)
+		tbl.cmu.Unlock()
+
+		return tbl, rec, claimLSN, transientErr
+	}
+
+	t.Run("RetrySuccessClearsStaleTransientErr", func(t *testing.T) {
+		tbl, rec, claimLSN, _ := setupPartialCallerRecord(t, "caller-retry-clean", 7701)
+		defer tbl.releaseOverlayRec(rec)
+
+		// Retry completes claim 1 cleanly and replaces r.outcome with the full outcome.
+		require.NoError(t, tbl.Apply(claimLSN))
+		require.Equal(t, claimLSN, tbl.AppliedLSN())
+
+		out := tbl.waitOverlayOutcome(claimLSN, rec)
+		require.NotNil(t, out)
+		require.NoError(t, out.err, "successful retry must not leak stale transient error in out.err")
+		require.Len(t, out.claimed, 2)
+		require.Equal(t, []byte("caller-item-0"), out.claimed[0].ItemID)
+		require.Equal(t, []byte("caller-item-1"), out.claimed[1].ItemID)
+	})
+
+	t.Run("ConcurrentWaitOverlayOutcomeAndRetryRaceFree", func(t *testing.T) {
+		for iter := 0; iter < 8; iter++ {
+			tbl, rec, claimLSN, transientErr := setupPartialCallerRecord(t, fmt.Sprintf("caller-retry-race-%d", iter), uint64(7710+iter))
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var applyErr error
+			var observed *applyOutcome
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				applyErr = tbl.Apply(claimLSN)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				observed = tbl.waitOverlayOutcome(claimLSN, rec)
+			}()
+			close(start)
+			wg.Wait()
+
+			require.NoError(t, applyErr)
+			require.NotNil(t, observed)
+			if observed.err != nil {
+				require.ErrorIs(t, observed.err, queue.ErrMutationOutcomeUnknown)
+				require.ErrorContains(t, observed.err, transientErr.Error())
+			} else {
+				require.Len(t, observed.claimed, 2)
+			}
+			// After retry finishes, waitOverlayOutcome must always see the clean 2-item outcome.
+			finalOut := tbl.waitOverlayOutcome(claimLSN, rec)
+			require.NotNil(t, finalOut)
+			require.NoError(t, finalOut.err)
+			require.Len(t, finalOut.claimed, 2)
+			tbl.releaseOverlayRec(rec)
+		}
+	})
+}
+
+func TestClose_RacesWithSpillAndCheckpointAndMaintainCold(t *testing.T) {
+	t.Run("DeterministicCloseBeforeCheckpointAcquiresColdGate", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 9, 17, 0, 0, 0, 0, time.UTC))
+
+		coldFS := sim.NewSimFS(sim.NewRand(7801))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+		cq, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+		require.NoError(t, err)
+		defer func() { _ = cq.Close() }()
+
+		peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/close-race-ckpt",
+			FS:            vfs.NewMem(),
+			Cache:         pebble.NewCache(4 << 20),
+			MemTableBytes: 2 << 20,
+		})
+		require.NoError(t, err)
+		defer func() { _ = peb.Close() }()
+
+		log := NewLocalLog()
+		tbl, err := NewTable(TableOptions{
+			VShard:                     1,
+			Log:                        log,
+			Clock:                      clk,
+			Cold:                       cq,
+			ColdIndex:                  peb,
+			MaxKHot:                    1,
+			MinKHot:                    1,
+			DisableColdPointerEviction: true,
+			DisableShallowColdFIFO:     true,
+		})
+		require.NoError(t, err)
+		log.BindTable(tbl)
+
+		ptr := makeTestPointerKey(1, 2, 3, 4, 1, 1, 801)
+		now := clk.NowMS()
+		enqueueFutureJob(t, tbl, ptr, "close-ckpt-0", 1, now)
+		enqueueFutureJob(t, tbl, ptr, "close-ckpt-1", 2, now+1)
+		tbl.SetPersistedCommitLSN(tbl.AppliedLSN())
+		baseCkpt, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.AppliedLSN())
+		require.NoError(t, err)
+		require.True(t, wrote)
+		require.Equal(t, uint64(2), baseCkpt.CheckpointLSN)
+
+		// Enqueue another item and mark pointer dirty so Close must clear coldDirtyPtrs.
+		enqueueFutureJob(t, tbl, ptr, "close-ckpt-2", 3, now+2)
+		tbl.SetPersistedCommitLSN(tbl.AppliedLSN())
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		st.markColdDirtyLocked(ptr.PointerHash())
+		st.mu.Unlock()
+
+		// Deterministically close tbl AFTER SpillAndCheckpoint passed its initial
+		// closed check and right before it acquires coldGateMu.
+		beforeCaptureCh := make(chan struct{})
+		closeDoneCh := make(chan struct{})
+		var once sync.Once
+		sim.SetPointHook(func(point string) {
+			if point == "queue.checkpoint.before_capture" {
+				once.Do(func() {
+					close(beforeCaptureCh)
+					<-closeDoneCh
+				})
+			}
+		})
+		defer sim.SetPointHook(nil)
+
+		ckptDone := make(chan struct {
+			wrote bool
+			err   error
+		}, 1)
+		go func() {
+			_, w, cErr := tbl.SpillAndCheckpoint(ctx, tbl.AppliedLSN())
+			ckptDone <- struct {
+				wrote bool
+				err   error
+			}{wrote: w, err: cErr}
+		}()
+
+		<-beforeCaptureCh
+		require.NoError(t, tbl.Close())
+		close(closeDoneCh)
+
+		res := <-ckptDone
+		require.ErrorIs(t, res.err, queue.ErrClosed)
+		require.False(t, res.wrote)
+
+		// No checkpoint may have been written after Close (latest stays at LSN 2).
+		latest, hasLatest := cq.LatestCheckpoint(1)
+		require.True(t, hasLatest)
+		require.Equal(t, uint64(2), latest.CheckpointLSN)
+
+		// Close must have cleared st.coldDirtyPtrs across stripes.
+		st.mu.Lock()
+		require.Empty(t, st.coldDirtyPtrs)
+		st.mu.Unlock()
+	})
+
+	t.Run("DeterministicCloseBeforeMaintainColdAcquiresColdGate", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 9, 17, 1, 0, 0, 0, time.UTC))
+
+		coldFS := sim.NewSimFS(sim.NewRand(7802))
+		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+		cq, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+		require.NoError(t, err)
+		defer func() { _ = cq.Close() }()
+
+		peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+			Dir:           "/close-race-maint",
+			FS:            vfs.NewMem(),
+			Cache:         pebble.NewCache(4 << 20),
+			MemTableBytes: 2 << 20,
+		})
+		require.NoError(t, err)
+		defer func() { _ = peb.Close() }()
+
+		log := NewLocalLog()
+		tbl, err := NewTable(TableOptions{
+			VShard:                     1,
+			Log:                        log,
+			Clock:                      clk,
+			Cold:                       cq,
+			ColdIndex:                  peb,
+			MaxKHot:                    1,
+			MinKHot:                    1,
+			DisableColdPointerEviction: true,
+			DisableShallowColdFIFO:     true,
+		})
+		require.NoError(t, err)
+		log.BindTable(tbl)
+
+		ptr := makeTestPointerKey(1, 2, 3, 4, 1, 1, 802)
+		now := clk.NowMS()
+		enqueueFutureJob(t, tbl, ptr, "close-maint-0", 1, now)
+		enqueueFutureJob(t, tbl, ptr, "close-maint-1", 2, now+1)
+		tbl.SetPersistedCommitLSN(tbl.AppliedLSN())
+		ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.AppliedLSN())
+		require.NoError(t, err)
+		require.True(t, wrote)
+
+		// Mark pointer dirty while holding coldGateMu so MaintainCold would drop
+		// live FIFO data if it ran after Close cleared ptrReg.
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		st.markColdDirtyLocked(ptr.PointerHash())
+		st.mu.Unlock()
+
+		tbl.coldGateMu.Lock()
+		maintStarted := make(chan struct{})
+		maintErrCh := make(chan error, 1)
+		go func() {
+			close(maintStarted)
+			_, mErr := tbl.MaintainCold(ctx, clk.NowMS(), 1, 0)
+			maintErrCh <- mErr
+		}()
+		<-maintStarted
+		// Yield briefly so MaintainCold enters past its initial closed check and blocks on coldGateMu.
+		runtime.Gosched()
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- tbl.Close()
+		}()
+
+		// Wait deterministically until Close has set tbl.closed = true before unlocking coldGateMu.
+		deadline := time.Now().Add(5 * time.Second)
+		for !tbl.closed.Load() {
+			require.True(t, time.Now().Before(deadline), "timed out waiting for Close to mark table closed")
+			runtime.Gosched()
+		}
+		tbl.coldGateMu.Unlock()
+
+		require.NoError(t, <-closeErrCh)
+		require.ErrorIs(t, <-maintErrCh, queue.ErrClosed)
+
+		// Verify live cold FIFO item was NOT dropped: restoring onto a fresh Table
+		// recovers both items cleanly.
+		restLog := NewLocalLog()
+		restTbl, err := NewTable(TableOptions{
+			VShard:                     1,
+			Log:                        restLog,
+			Clock:                      clk,
+			Cold:                       cq,
+			ColdIndex:                  peb,
+			MaxKHot:                    1,
+			MinKHot:                    1,
+			DisableColdPointerEviction: true,
+			DisableShallowColdFIFO:     true,
+		})
+		require.NoError(t, err)
+		restLog.BindTable(restTbl)
+		defer func() { _ = restTbl.Close() }()
+		require.NoError(t, restTbl.RestoreFromCheckpoint(ckpt))
+
+		c1, err := restTbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 30_000, OwnerID: [16]byte{5}})
+		require.NoError(t, err)
+		require.Len(t, c1.Items, 1)
+		require.NoError(t, restTbl.refillPointerFromCold(ctx, ptr, 1, 1))
+		clk.Advance(time.Second)
+		c2, err := restTbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 30_000, OwnerID: [16]byte{5}})
+		require.NoError(t, err)
+		require.Len(t, c2.Items, 1)
+		require.Equal(t, []byte("close-maint-1"), c2.Items[0].ItemID)
+	})
+}
+
+func TestColdIndex_ScrubPrunesSupersededCutBindings(t *testing.T) {
+	ctx := context.Background()
+
+	type idxCase struct {
+		name   string
+		open   func(t *testing.T) (idx ColdIndex, reopen func() ColdIndex, newDest func() ColdIndex)
+	}
+
+	cases := []idxCase{
+		{
+			name: "Pebble",
+			open: func(t *testing.T) (ColdIndex, func() ColdIndex, func() ColdIndex) {
+				memFS := vfs.NewMem()
+				cache := pebble.NewCache(4 << 20)
+				openDB := func(dir string, fs vfs.FS) *PebbleColdIndex {
+					p, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+						Dir:           dir,
+						FS:            fs,
+						Cache:         cache,
+						MemTableBytes: 2 << 20,
+					})
+					require.NoError(t, err)
+					return p
+				}
+				p := openDB("/scrub-cut-bindings", memFS)
+				reopen := func() ColdIndex {
+					require.NoError(t, p.Close())
+					p = openDB("/scrub-cut-bindings", memFS)
+					return p
+				}
+				newDest := func() ColdIndex {
+					return openDB("/scrub-cut-bindings-dest", vfs.NewMem())
+				}
+				t.Cleanup(func() {
+					_ = p.Close()
+					cache.Unref()
+				})
+				return p, reopen, newDest
+			},
+		},
+		{
+			name: "Mem",
+			open: func(t *testing.T) (ColdIndex, func() ColdIndex, func() ColdIndex) {
+				m := NewMemColdIndex()
+				t.Cleanup(func() { _ = m.Close() })
+				return m, nil, func() ColdIndex { return NewMemColdIndex() }
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idx, reopen, newDest := tc.open(t)
+
+			makeBinding := func(ep, lsn uint64, tag byte) ColdCheckpointCutBinding {
+				return ColdCheckpointCutBinding{
+					CutEpoch:             ep,
+					CheckpointLSN:        lsn,
+					EvictedPtrCount:      1,
+					EvictedItemCount:     2,
+					EvictedWheelCount:    1,
+					ShallowFIFOPtrCount:  1,
+					ShallowFIFOItemCount: 3,
+					CutID:                [16]byte{tag, byte(ep), byte(lsn)},
+				}
+			}
+
+			b2 := makeBinding(2, 20, 0x22)
+			b4 := makeBinding(4, 40, 0x44)
+			b6 := makeBinding(6, 60, 0x66)
+			b8 := makeBinding(8, 80, 0x88)
+
+			for _, b := range []ColdCheckpointCutBinding{b2, b4, b6, b8} {
+				require.NoError(t, idx.RecordCheckpointCut(b))
+			}
+			require.NoError(t, idx.Flush(ctx))
+
+			// Before ScrubStep runs, ALL prior cut bindings must still be retained
+			// (crash-safe before WriteCheckpoint commits a newer cut).
+			for _, want := range []ColdCheckpointCutBinding{b2, b4, b6, b8} {
+				got, ok, err := idx.GetCheckpointCut(want.CutEpoch)
+				require.NoError(t, err)
+				require.True(t, ok, "binding for epoch %d must exist before scrub", want.CutEpoch)
+				require.Equal(t, want, got)
+			}
+
+			// Pin a snapshot BEFORE scrubbing so we verify active snapshot pins keep older bindings.
+			pinID, files, unpin, err := idx.PinSnapshotWithHandle()
+			require.NoError(t, err)
+			defer unpin()
+
+			// Run bounded ScrubStep with maxKeys=1 (testing cursor resumption across 'b' keys)
+			// up to maxEpoch=6.
+			var cur ColdIndexScrubCursor
+			totalDeleted := 0
+			steps := 0
+			for {
+				stats, sErr := idx.ScrubStep(ctx, &cur, 1, 6, nil, nil)
+				require.NoError(t, sErr)
+				totalDeleted += stats.Deleted
+				steps++
+				require.Less(t, steps, 32, "scrub did not converge")
+				if stats.Done {
+					break
+				}
+			}
+			require.Equal(t, coldIdxScrubPhaseDone, cur.Phase)
+			require.Equal(t, 2, totalDeleted, "expected epochs 2 and 4 to be pruned")
+			require.NoError(t, idx.Flush(ctx))
+
+			verifyPostScrub := func(checkIdx ColdIndex) {
+				for _, ep := range []uint64{2, 4} {
+					_, ok, gErr := checkIdx.GetCheckpointCut(ep)
+					require.NoError(t, gErr)
+					require.False(t, ok, "binding for superseded epoch %d must be pruned", ep)
+				}
+				for _, want := range []ColdCheckpointCutBinding{b6, b8} {
+					got, ok, gErr := checkIdx.GetCheckpointCut(want.CutEpoch)
+					require.NoError(t, gErr)
+					require.True(t, ok, "binding for epoch %d >= maxEpoch must be preserved", want.CutEpoch)
+					require.Equal(t, want, got)
+				}
+			}
+			verifyPostScrub(idx)
+
+			// Verify the pinned snapshot taken before scrub STILL contains all 4 bindings.
+			dest := newDest()
+			defer func() { _ = dest.Close() }()
+			require.NoError(t, dest.WipeForInstall())
+			for _, f := range files {
+				var off int64
+				buf := make([]byte, 4096)
+				for {
+					n, rErr := idx.ReadSnapshotChunkForPin(pinID, f.Name, off, buf)
+					if n > 0 {
+						require.NoError(t, dest.WriteSnapshotChunk(f.Name, off, buf[:n]))
+						off += int64(n)
+					}
+					if errors.Is(rErr, io.EOF) {
+						break
+					}
+					require.NoError(t, rErr)
+				}
+				require.NoError(t, dest.FinalizeSnapshotFile(f.Name))
+			}
+			require.NoError(t, dest.CommitSnapshotInstall())
+
+			for _, want := range []ColdCheckpointCutBinding{b2, b4, b6, b8} {
+				got, ok, gErr := dest.GetCheckpointCut(want.CutEpoch)
+				require.NoError(t, gErr)
+				require.True(t, ok, "pinned snapshot must retain epoch %d", want.CutEpoch)
+				require.Equal(t, want, got)
+			}
+
+			// For Pebble, reopen after unpinning to confirm pruning persisted durably.
+			unpin()
+			if reopen != nil {
+				reopened := reopen()
+				verifyPostScrub(reopened)
+			}
+		})
+	}
 }
