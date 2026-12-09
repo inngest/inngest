@@ -667,15 +667,28 @@ func TestColdIndex_PebbleComparerInvariants(t *testing.T) {
 	var queueFF [coldIdxQueueKeyLen]byte
 	encodeColdIdxQueueKey(&queueFF, allFFHash, coldqueue.LaneNormal, math.MaxInt64, allFFKey, 1)
 
+	var readyPtrFF [coldIdxReadyPtrKeyLen]byte
+	encodeColdIdxReadyPtrKey(&readyPtrFF, allFFGroup, math.MaxInt64, allFFHash, 1)
+
+	var readyScopeFF [coldIdxReadyScopeKeyLen]byte
+	encodeColdIdxReadyScopeKey(&readyScopeFF, math.MaxInt64, allFFGroup, 1)
+
 	require.Equal(t, 17, cmp.Split(itemZero[:]))
 	require.Equal(t, 17, cmp.Split(itemFF[:]))
 	require.Equal(t, 17, cmp.Split(grpFF[:]))
 	require.Equal(t, 17, cmp.Split(hashFF[:]))
 	require.Equal(t, 17, cmp.Split(ptrFF[:]))
 	require.Equal(t, 17, cmp.Split(queueFF[:]))
+	require.Equal(t, 17, cmp.Split(readyPtrFF[:]))
+	require.Equal(t, len(readyScopeFF), cmp.Split(readyScopeFF[:]))
 	require.Equal(t, 1, cmp.Split(coldIdxMetaKey))
 
-	// Check ImmediateSuccessor invariants on prefix keys across all 5 prefixes.
+	// Verify v2 comparer splits 'i'/'g'/'h'/'p'/'q' at 17 B and leaves 's'/'r' unprefixed.
+	require.Equal(t, 17, coldIndexComparerV2.Split(queueFF[:]))
+	require.Equal(t, len(readyPtrFF), coldIndexComparerV2.Split(readyPtrFF[:]))
+	require.Equal(t, len(readyScopeFF), coldIndexComparerV2.Split(readyScopeFF[:]))
+
+	// Check ImmediateSuccessor invariants on prefix keys across all 6 prefixes and unprefixed keys.
 	prefixes := [][]byte{
 		itemZero[:17],
 		itemFF[:17],
@@ -683,6 +696,8 @@ func TestColdIndex_PebbleComparerInvariants(t *testing.T) {
 		hashFF[:17],
 		ptrFF[:17],
 		queueFF[:17],
+		readyPtrFF[:17],
+		readyScopeFF[:],
 		coldIdxMetaKey,
 		{coldIdxPrefixItem, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
 	}
@@ -699,6 +714,7 @@ func TestColdIndex_PebbleComparerInvariants(t *testing.T) {
 	require.Less(t, cmp.Compare(hashFF[:], cmp.ImmediateSuccessor(nil, hashFF[:17])), 0)
 	require.Less(t, cmp.Compare(ptrFF[:], cmp.ImmediateSuccessor(nil, ptrFF[:17])), 0)
 	require.Less(t, cmp.Compare(queueFF[:], cmp.ImmediateSuccessor(nil, queueFF[:17])), 0)
+	require.Less(t, cmp.Compare(readyPtrFF[:], cmp.ImmediateSuccessor(nil, readyPtrFF[:17])), 0)
 }
 
 func TestColdIndex_ConcurrentReadsAndWrites(t *testing.T) {

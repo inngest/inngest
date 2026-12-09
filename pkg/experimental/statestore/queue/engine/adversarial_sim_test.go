@@ -63,10 +63,10 @@ func (f *faultColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDeleteK
 }
 
 func (f *faultColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatch) error {
-	if f.failPutBatch.Load() && (len(batch.Items) > 0 || len(batch.ShallowItems) > 0) {
+	if f.failPutBatch.Load() && (len(batch.Items) > 0 || len(batch.ShallowItems) > 0 || len(batch.ReadyPtrs) > 0 || len(batch.ReadyScopes) > 0) {
 		return errSimInjectedColdIdx
 	}
-	if f.failMarkDeleted.Load() && (len(batch.RetireItemKeys) > 0 || len(batch.RetireShallowKeys) > 0) {
+	if f.failMarkDeleted.Load() && (len(batch.RetireItemKeys) > 0 || len(batch.RetireShallowKeys) > 0 || len(batch.RetireReadyPtrKeys) > 0 || len(batch.RetireReadyScopeKeys) > 0) {
 		return errSimInjectedColdIdx
 	}
 	return f.MemColdIndex.WriteSpillBatch(spillEpoch, batch)
@@ -91,6 +91,13 @@ func (f *faultColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelete
 		return errSimInjectedColdIdx
 	}
 	return f.MemColdIndex.DeleteKeys(maxSpillEpoch, keys)
+}
+
+func (f *faultColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtrKey, scopeKeys []ColdReadyScopeKey) error {
+	if f.failDeleteKeys.Load() {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.DeleteReadyKeys(maxEpoch, ptrKeys, scopeKeys)
 }
 
 func (f *faultColdIndex) ScrubStep(

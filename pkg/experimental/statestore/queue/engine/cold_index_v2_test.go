@@ -1046,26 +1046,29 @@ func TestColdIndexV2_FormatFixturesAndDowngradePolicy(t *testing.T) {
 		require.NoError(t, idx2.Flush(ctx))
 		require.NoError(t, idx2.Close())
 
-		// Simulate a failed downgrade: an old v1 binary attempts a WRITABLE pebble.Open
-		// with coldIndexComparerV1. Pebble MUST reject it inside Open BEFORE compaction!
-		badV1DB, openErr := pebble.Open(dir, &pebble.Options{
-			Comparer:           coldIndexComparerV1,
-			DisableWAL:         true,
-			FormatMajorVersion: pebble.FormatNewest,
-			Logger:             quietColdIndexLogger{},
-		})
-		require.Error(t, openErr, "legacy v1 binary must be rejected inside pebble.Open before compaction")
-		if badV1DB != nil {
-			_ = badV1DB.Close()
+		// Simulate a failed downgrade: an old v1 or v2 binary attempts a WRITABLE
+		// pebble.Open with its legacy comparer. Pebble MUST reject both inside Open
+		// BEFORE compaction!
+		for _, legacyCmp := range []*pebble.Comparer{coldIndexComparerV1, coldIndexComparerV2} {
+			badDB, openErr := pebble.Open(dir, &pebble.Options{
+				Comparer:           legacyCmp,
+				DisableWAL:         true,
+				FormatMajorVersion: pebble.FormatNewest,
+				Logger:             quietColdIndexLogger{},
+			})
+			require.Error(t, openErr, "legacy %s binary must be rejected inside pebble.Open before compaction", legacyCmp.Name)
+			if badDB != nil {
+				_ = badDB.Close()
+			}
 		}
 
-		// Inspect raw 'm' key with v2 comparer: must be 25-byte v2 format.
+		// Inspect raw 'm' key with current v3 comparer: must be 25-byte v3 format.
 		rawDB2, err := pebble.Open(dir, &pebble.Options{Comparer: coldIndexComparer, DisableWAL: true, Logger: quietColdIndexLogger{}})
 		require.NoError(t, err)
 		mVal2, closer2, err := rawDB2.Get(coldIdxMetaKey)
 		require.NoError(t, err)
 		require.Len(t, mVal2, coldIdxMetaValLenV2)
-		require.Equal(t, coldIdxFormatV2, mVal2[16])
+		require.Equal(t, coldIdxFormatV3, mVal2[16])
 		require.NoError(t, closer2.Close())
 		require.NoError(t, rawDB2.Close())
 

@@ -104,6 +104,26 @@ func (l *lockAssertingColdIndex) GetCheckpointCut(cutEpoch uint64) (ColdCheckpoi
 	return l.ColdIndex.GetCheckpointCut(cutEpoch)
 }
 
+func (l *lockAssertingColdIndex) WriteSpillBatch(ep uint64, batch ColdSpillBatch) error {
+	l.checkLocks("WriteSpillBatch")
+	return l.ColdIndex.WriteSpillBatch(ep, batch)
+}
+
+func (l *lockAssertingColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtrKey, scopeKeys []ColdReadyScopeKey) error {
+	l.checkLocks("DeleteReadyKeys")
+	return l.ColdIndex.DeleteReadyKeys(maxEpoch, ptrKeys, scopeKeys)
+}
+
+func (l *lockAssertingColdIndex) ScanReadyPointersByScope(opts ColdReadyPtrListOptions, maxValid uint64, aborted []EpochRange) (ColdReadyPtrListResult, error) {
+	l.checkLocks("ScanReadyPointersByScope")
+	return l.ColdIndex.ScanReadyPointersByScope(opts, maxValid, aborted)
+}
+
+func (l *lockAssertingColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxValid uint64, aborted []EpochRange) (ColdReadyScanResult, error) {
+	l.checkLocks("ScanReadyCandidates")
+	return l.ColdIndex.ScanReadyCandidates(opts, maxValid, aborted)
+}
+
 func openColdPtrEvictTestStack(
 	t *testing.T,
 	seed uint64,
