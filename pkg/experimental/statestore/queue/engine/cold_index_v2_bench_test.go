@@ -276,7 +276,7 @@ func BenchmarkColdIndexV2_ShallowTier_BeforeVsAfter(b *testing.B) {
 	})
 }
 
-// BenchmarkColdIndexV2_NewOps measures the new Phase 1 'h', 'p', and 'q'
+// BenchmarkColdIndexV2_NewOps measures the v2 'h', 'p', and 'q'
 // operations over flushed Pebble SSTs.
 func BenchmarkColdIndexV2_NewOps(b *testing.B) {
 	const numScopes = 16

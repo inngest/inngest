@@ -69,6 +69,13 @@ func (f *faultColdIndex) RecordCommittedEpoch(committedEpoch uint64) error {
 	return f.MemColdIndex.RecordCommittedEpoch(committedEpoch)
 }
 
+func (f *faultColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) error {
+	if f.failRecordCommitted.Load() {
+		return errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.RecordCheckpointCut(binding)
+}
+
 func (f *faultColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error {
 	if f.failDeleteKeys.Load() {
 		return errSimInjectedColdIdx
@@ -88,6 +95,20 @@ func (f *faultColdIndex) ScrubStep(
 		return ColdIndexScrubStats{}, errSimInjectedColdIdx
 	}
 	return f.MemColdIndex.ScrubStep(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
+}
+
+func (f *faultColdIndex) ScrubStepWithPtrMeta(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry, ColdIndexScrubPtrInfo) bool,
+) (ColdIndexScrubStats, error) {
+	if f.failScrubStep.Load() {
+		return ColdIndexScrubStats{}, errSimInjectedColdIdx
+	}
+	return f.MemColdIndex.ScrubStepWithPtrMeta(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
 }
 
 // simHookColdStore wraps *coldqueue.ODirectFIFOWheelStore while preserving
@@ -147,12 +168,20 @@ func (w *simHookColdStore) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uin
 func pointerColdWheelCount(tbl *Table, ptr queue.PointerKey) (int64, bool) {
 	st := tbl.stripeOf(ptr)
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	ps := st.ptrs[ptr]
-	if ps == nil {
-		return 0, false
+	if ps != nil && ps.coldMetaLoaded {
+		cnt := ps.coldWheelCount
+		st.mu.Unlock()
+		return cnt, true
 	}
-	return ps.coldWheelCount, true
+	st.mu.Unlock()
+	if tbl.coldIdx != nil {
+		maxValid, aborted := tbl.coldIdxReadState()
+		if meta, ok, err := tbl.coldIdx.GetPointerMeta(ptr.Scope.L4, ptr.PointerHash(), maxValid, aborted); err == nil && ok {
+			return meta.ColdWheelCount, true
+		}
+	}
+	return 0, false
 }
 
 // ============================================================================
@@ -2439,6 +2468,17 @@ func (c *countingColdIndex) ScrubStep(
 	return c.ColdIndex.ScrubStep(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
 }
 
+func (c *countingColdIndex) ScrubStepWithPtrMeta(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry, ColdIndexScrubPtrInfo) bool,
+) (ColdIndexScrubStats, error) {
+	return c.ColdIndex.ScrubStepWithPtrMeta(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
+}
+
 // TestSim_CancelGroupOffCmuZeroPebbleIOUnderCommitLock proves that
 // applyCancelGroupLocked performs ZERO ColdIndex.ItemsByGroup Pebble scans
 // under Table.cmu (QueueCommit), deferring cold dirty-marking to
@@ -2645,6 +2685,21 @@ func (c *cappedScrubColdIndex) ScrubStep(
 		maxKeys = c.maxKeys
 	}
 	return c.ColdIndex.ScrubStep(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
+}
+
+func (c *cappedScrubColdIndex) ScrubStepWithPtrMeta(
+	ctx context.Context,
+	cursor *ColdIndexScrubCursor,
+	maxKeys int,
+	maxEpoch uint64,
+	aborted []EpochRange,
+	isDead func(ColdIndexEntry, ColdIndexScrubPtrInfo) bool,
+) (ColdIndexScrubStats, error) {
+	c.scrubCalls.Add(1)
+	if c.maxKeys > 0 && (maxKeys <= 0 || maxKeys > c.maxKeys) {
+		maxKeys = c.maxKeys
+	}
+	return c.ColdIndex.ScrubStepWithPtrMeta(ctx, cursor, maxKeys, maxEpoch, aborted, isDead)
 }
 
 // TestSim_ColdIndexScrubberClearsUnscrubbedDropLSNAndUnblocksTombstoneGC proves

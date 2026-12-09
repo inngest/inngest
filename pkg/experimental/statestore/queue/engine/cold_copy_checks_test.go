@@ -226,6 +226,20 @@ func coldCopyIndexEntriesLocked(tbl *Table) ([]ColdIndexEntry, error) {
 
 	sort.Slice(raw, func(i, j int) bool { return raw[i].ItemIDHash.Less(raw[j].ItemIDHash) })
 
+	// Pre-resolve any evicted pointers via ColdIndex 'h' strictly off trackerMu.
+	evictedPtrKeys := make(map[coldqueue.PointerHash]queue.PointerKey)
+	for _, ent := range raw {
+		if _, ok := tbl.ptrReg.Lookup(ent.PointerHash); ok {
+			continue
+		}
+		if _, cached := evictedPtrKeys[ent.PointerHash]; cached {
+			continue
+		}
+		if ptr, ok, err := tbl.coldIdx.GetPointerKey(ent.PointerHash, maxValid, aborted); err == nil && ok {
+			evictedPtrKeys[ent.PointerHash] = ptr
+		}
+	}
+
 	tbl.trackerMu.Lock()
 	defer tbl.trackerMu.Unlock()
 
@@ -242,7 +256,10 @@ func coldCopyIndexEntriesLocked(tbl *Table) ([]ColdIndexEntry, error) {
 		}
 		ptr, ok := tbl.ptrReg.Lookup(ent.PointerHash)
 		if !ok {
-			continue
+			ptr, ok = evictedPtrKeys[ent.PointerHash]
+			if !ok {
+				continue
+			}
 		}
 		if tbl.tombstones.IsColdItemDead(ptr.Scope.L4, ent.PointerHash, ent.GroupID, ent.ItemIDHash, ent.EnqueueLSN, ent.MutLSN) {
 			continue
