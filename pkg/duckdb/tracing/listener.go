@@ -816,9 +816,9 @@ func resumeAttrs(pause statev1.Pause, r execution.ResumeRequest) *meta.Serializa
 	if pause.Outgoing != "" {
 		meta.AddAttr(attrs, meta.Attrs.StepID, &pause.Outgoing)
 	}
-	if pause.StepUserlandID != "" {
-		meta.AddAttr(attrs, meta.Attrs.StepUserlandID, &pause.StepUserlandID)
-		meta.AddAttr(attrs, meta.Attrs.StepUserlandIndex, &pause.StepUserlandIndex)
+	if pause.StepUserland != nil {
+		meta.AddAttr(attrs, meta.Attrs.StepUserlandID, &pause.StepUserland.ID)
+		meta.AddAttr(attrs, meta.Attrs.StepUserlandIndex, &pause.StepUserland.Index)
 	}
 
 	switch {
