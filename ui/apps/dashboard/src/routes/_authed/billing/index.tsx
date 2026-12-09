@@ -19,6 +19,8 @@ import { usageKind } from '@/components/ExecutionLimit/executionLimit';
 import { useExecutionLimit } from '@/components/ExecutionLimit/useExecutionLimit';
 import { ClientFeatureFlag } from '@/components/FeatureFlags/ClientFeatureFlag';
 import { BillingPaymentStatusBanner } from '@/components/PaymentStatusBanner/BillingPaymentStatusBanner';
+import { CreditsOverview } from '@/components/Billing/Credits/CreditsOverview';
+import { BillingModel } from '@/gql/graphql';
 import {
   billingDetails as getBillingDetails,
   currentPlan as getCurrentPlan,
@@ -40,15 +42,25 @@ export const Route = createFileRoute('/_authed/billing/')({
   component: BillingComponent,
   ssr: true,
   loader: async () => {
-    const { addons, entitlements } = await getEntitlementUsage();
-
     const { plan: currentPlan, subscription: currentSubscription } =
       await getCurrentPlan();
-    const billing = await getBillingDetails();
 
     if (!currentPlan) {
       throw new Error('Failed to fetch current plan');
     }
+
+    // Credit plans get their own overview, which doesn't use the
+    // allowance-based entitlement usage below.
+    if (currentPlan.billingModel === BillingModel.Credits) {
+      return {
+        billingModel: BillingModel.Credits as const,
+        currentPlan,
+        currentSubscription,
+      };
+    }
+
+    const { addons, entitlements } = await getEntitlementUsage();
+    const billing = await getBillingDetails();
 
     let runs: Data | null = null;
     let steps: Data | null = null;
@@ -126,6 +138,7 @@ export const Route = createFileRoute('/_authed/billing/')({
     }
 
     return {
+      billingModel: BillingModel.Allowance as const,
       addons,
       entitlements,
       currentPlan,
@@ -148,7 +161,26 @@ const kbyteDisplayValue = (kibibytes: number): string => {
   return `${kibibytes} KiB`;
 };
 
+type LoaderData = ReturnType<typeof Route.useLoaderData>;
+
 function BillingComponent() {
+  const data = Route.useLoaderData();
+  if (data.billingModel === BillingModel.Credits) {
+    return (
+      <CreditsOverview
+        plan={data.currentPlan}
+        subscription={data.currentSubscription}
+      />
+    );
+  }
+  return <AllowanceOverview data={data} />;
+}
+
+function AllowanceOverview({
+  data,
+}: {
+  data: Extract<LoaderData, { billingModel: BillingModel.Allowance }>;
+}) {
   const {
     addons,
     entitlements,
@@ -161,7 +193,7 @@ function BillingComponent() {
     executions,
     isCurrentHobbyPlan,
     legacyNoRunsPlan,
-  } = Route.useLoaderData();
+  } = data;
   const executionLimit = useExecutionLimit();
 
   const refetch = async () => {
