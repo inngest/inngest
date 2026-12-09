@@ -59,6 +59,19 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 	case "PauseFunction", "ResumeFunction", "ArchiveFunction", "UnarchiveFunction", "PauseFunctions", "ResumeFunctions", "UpdateWebhook":
 		idempotent = true
 	}
+
+	destructive := endpoint.HTTPMethod == http.MethodDelete
+	switch endpoint.MethodName {
+	case "CancelRun", "CreateCancellation":
+		destructive = true
+	}
+
+	openWorld := false
+	switch endpoint.MethodName {
+	case "SendEvent", "InvokeFunction", "CreateReplay":
+		openWorld = true
+	}
+
 	return &mcp.Tool{
 		Name:        endpoint.ToolName,
 		Title:       endpoint.Summary,
@@ -66,9 +79,9 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 		InputSchema: inputSchema(endpoint, includeEnv),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    readOnly,
-			DestructiveHint: new(!readOnly),
+			DestructiveHint: new(destructive),
 			IdempotentHint:  idempotent,
-			OpenWorldHint:   new(false),
+			OpenWorldHint:   new(openWorld),
 		},
 	}
 }

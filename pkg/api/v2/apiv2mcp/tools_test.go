@@ -92,7 +92,7 @@ func TestFunctionStateActionRequest(t *testing.T) {
 			tool := Tool(endpoint)
 			require.Equal(t, action.name+"_function", tool.Name)
 			require.NotNil(t, tool.Annotations.DestructiveHint)
-			require.True(t, *tool.Annotations.DestructiveHint)
+			require.False(t, *tool.Annotations.DestructiveHint)
 			require.True(t, tool.Annotations.IdempotentHint)
 			require.False(t, tool.Annotations.ReadOnlyHint)
 		})
@@ -105,7 +105,7 @@ func TestReplayTool(t *testing.T) {
 	require.Equal(t, "create_replay", tool.Name)
 	require.False(t, tool.Annotations.ReadOnlyHint)
 	require.False(t, tool.Annotations.IdempotentHint)
-	require.True(t, *tool.Annotations.DestructiveHint)
+	require.False(t, *tool.Annotations.DestructiveHint)
 	schema := tool.InputSchema.(map[string]any)
 	require.ElementsMatch(t, []string{"appId", "name", "functionId", "from", "until", "statuses"}, schema["required"])
 	properties := schema["properties"].(map[string]any)
@@ -213,16 +213,22 @@ func TestToolAnnotations(t *testing.T) {
 		method      string
 		readOnly    bool
 		destructive bool
+		openWorld   bool
 	}{
-		{method: "GetFunctions", readOnly: true, destructive: false},
-		{method: "SendEvent", readOnly: false, destructive: true},
-		{method: "InvokeFunction", readOnly: false, destructive: true},
-		{method: "CancelRun", readOnly: false, destructive: true},
+		{method: "GetFunctions", readOnly: true, destructive: false, openWorld: false},
+		{method: "SendEvent", readOnly: false, destructive: false, openWorld: true},
+		{method: "InvokeFunction", readOnly: false, destructive: false, openWorld: true},
+		{method: "CreateReplay", readOnly: false, destructive: false, openWorld: true},
+		{method: "CancelRun", readOnly: false, destructive: true, openWorld: false},
+		{method: "PauseFunction", readOnly: false, destructive: false, openWorld: false},
+		{method: "ResumeFunction", readOnly: false, destructive: false, openWorld: false},
+		{method: "CreateCancellation", readOnly: false, destructive: true, openWorld: false},
 	} {
 		t.Run(tt.method, func(t *testing.T) {
 			annotations := Tool(endpointByMethod(t, tt.method)).Annotations
 			require.Equal(t, tt.readOnly, annotations.ReadOnlyHint)
 			require.Equal(t, tt.destructive, *annotations.DestructiveHint)
+			require.Equal(t, tt.openWorld, *annotations.OpenWorldHint)
 		})
 	}
 }
@@ -434,7 +440,7 @@ func TestUpdateWebhookTool(t *testing.T) {
 	require.Equal(t, "update_webhook", tool.Name)
 	require.False(t, tool.Annotations.ReadOnlyHint)
 	require.True(t, tool.Annotations.IdempotentHint)
-	require.True(t, *tool.Annotations.DestructiveHint)
+	require.False(t, *tool.Annotations.DestructiveHint)
 	require.Equal(t, []string{"id"}, InputSchema(endpoint)["required"])
 
 	for _, tc := range []struct {
