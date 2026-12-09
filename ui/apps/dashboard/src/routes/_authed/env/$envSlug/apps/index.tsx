@@ -75,6 +75,7 @@ function AppsPage() {
               <ComputeAppsEmptyState
                 key={reviewingCompute ? 'preview' : compute?.accountID}
                 envSlug={envSlug}
+                preview={preview}
                 tracking={reviewingCompute ? undefined : compute ?? undefined}
               />
             ) : displayOnboarding ? (

@@ -79,6 +79,7 @@ it('records a visible impression once and distinguishes actions from deployment 
   ]);
   expect(navigate).toHaveBeenCalledWith({
     to: '/env/production/apps/sync-new',
+    search: { entry: 'external_host', preview: undefined },
   });
   const events = send.mock.calls.map(([event]) => event);
   expect(

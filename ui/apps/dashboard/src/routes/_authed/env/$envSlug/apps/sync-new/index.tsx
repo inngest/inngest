@@ -1,9 +1,15 @@
+import { useState } from 'react';
+import { useOrganization } from '@clerk/tanstack-react-start';
+import { ComputeSetupInstructions } from '@/components/Apps/ComputeSetupInstructions';
+import { useComputeAccess } from '@/components/Apps/useComputeAccess';
+import { useComputeDiscovery } from '@/components/Apps/useComputeDiscovery';
+import { staticSlugs } from '@/utils/environments';
 import { Button } from '@inngest/components/Button';
 import { CodeLine } from '@inngest/components/CodeLine';
 import { Link } from '@inngest/components/Link';
 import TabCards from '@inngest/components/TabCards/TabCards';
 import { IconVercel } from '@inngest/components/icons/platforms/Vercel';
-import { RiCodeLine, RiInputCursorMove } from '@remixicon/react';
+import { RiBox3Line, RiCodeLine, RiInputCursorMove } from '@remixicon/react';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 
 import { ManualSync } from '@/components/Apps/SyncNew/ManualSync';
@@ -11,20 +17,71 @@ import { pathCreator } from '@/utils/urls';
 
 export const Route = createFileRoute('/_authed/env/$envSlug/apps/sync-new/')({
   component: SyncNewPage,
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { entry?: 'external_host'; preview?: 'compute' } => ({
+    entry: search.entry === 'external_host' ? 'external_host' : undefined,
+    preview:
+      import.meta.env.VITE_VERCEL_ENV === 'preview' &&
+      search.preview === 'compute'
+        ? 'compute'
+        : undefined,
+  }),
 });
 
 function SyncNewPage() {
   const { envSlug } = Route.useParams();
+  const { entry, preview } = Route.useSearch();
+  const { organization } = useOrganization();
+  return (
+    <SyncMethods
+      key={JSON.stringify([organization?.id, envSlug, entry, preview])}
+      envSlug={envSlug}
+      accountID={organization?.publicMetadata.accountID}
+      externalHost={entry === 'external_host'}
+      preview={preview === 'compute'}
+    />
+  );
+}
+
+function SyncMethods({
+  envSlug,
+  accountID,
+  externalHost,
+  preview,
+}: {
+  envSlug: string;
+  accountID: unknown;
+  externalHost: boolean;
+  preview: boolean;
+}) {
+  const production = envSlug === staticSlugs.production;
+  const access = useComputeAccess(production && !preview, accountID);
+  const showCompute = Boolean(access) || (production && preview);
+  const [choice, setChoice] = useState<string>();
+  const defaultMethod = showCompute && !externalHost ? 'compute' : 'manual';
+  const method =
+    choice === 'compute' && !showCompute ? 'manual' : choice ?? defaultMethod;
+  const { section, track } = useComputeDiscovery(
+    'sync_new',
+    envSlug,
+    access ?? undefined,
+    {
+      entry_source: externalHost ? 'external_host' : 'general',
+      method,
+    },
+  );
   const navigate = useNavigate();
   const appsURL = pathCreator.apps({ envSlug });
 
   return (
-    <div className="bg-canvasBase text-basis h-full overflow-y-auto">
-      <section className="mx-auto mt-16 max-w-screen-md text-sm">
+    <div className="bg-canvasBase text-basis h-full overflow-y-auto px-4">
+      <section ref={section} className="mx-auto mt-16 max-w-screen-md text-sm">
         <h2 className="text-basis mb-4 text-xl">Sync your app to Inngest</h2>
         <p className="mb-6 text-sm">
-          Since your code is hosted on another platform, you need to register
-          where your functions are hosted with Inngest.{' '}
+          {showCompute
+            ? 'Deploy on Inngest Compute or sync an app you host elsewhere.'
+            : 'Since your code is hosted on another platform, you need to register where your functions are hosted with Inngest.'}{' '}
           <Link
             className="inline-block"
             size="small"
@@ -36,29 +93,64 @@ function SyncNewPage() {
         </p>
 
         <h4 className="mb-4 text-sm font-medium">Choose syncing method:</h4>
-        <TabCards defaultValue="tab1">
-          <TabCards.ButtonList>
-            <TabCards.Button className="w-36" value="tab1">
+        <TabCards
+          value={method}
+          onValueChange={(next) => {
+            setChoice(next);
+            track('method_selected', { method: next, previous_method: method });
+          }}
+        >
+          <TabCards.ButtonList
+            className="flex-wrap"
+            aria-label="Syncing method"
+          >
+            <TabCards.Button
+              className="w-36"
+              value="manual"
+              onClick={() => setChoice('manual')}
+            >
               <div className="flex items-center gap-1.5">
                 <RiInputCursorMove className="h-5 w-5" /> Sync manually
               </div>
             </TabCards.Button>
-            <TabCards.Button className="w-36" value="tab2">
+            {showCompute && (
+              <TabCards.Button className="w-36" value="compute">
+                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                  <RiBox3Line className="h-4 w-4 shrink-0" /> Inngest Compute
+                </div>
+              </TabCards.Button>
+            )}
+            <TabCards.Button className="w-36" value="vercel">
               <div className="flex items-center gap-1.5">
                 <IconVercel className="h-4 w-4" /> Sync with Vercel
               </div>
             </TabCards.Button>
-            <TabCards.Button className="w-36" value="tab3">
+            <TabCards.Button className="w-36" value="curl">
               <div className="flex items-center gap-1.5">
                 <RiCodeLine className="h-5 w-5" /> Curl command
               </div>
             </TabCards.Button>
           </TabCards.ButtonList>
 
-          <TabCards.Content value="tab1">
+          <TabCards.Content
+            value="manual"
+            onFocusCapture={() => setChoice('manual')}
+          >
             <ManualSync appsURL={appsURL} />
           </TabCards.Content>
-          <TabCards.Content value="tab2">
+          {showCompute && (
+            <TabCards.Content value="compute" className="space-y-5">
+              <ComputeSetupInstructions track={track} />
+              <p className="text-subtle">
+                After your app syncs, you’ll find it in{' '}
+                <Link to={appsURL} className="inline-block">
+                  Apps
+                </Link>
+                .
+              </p>
+            </TabCards.Content>
+          )}
+          <TabCards.Content value="vercel">
             <p>
               Inngest enables you to host your apps on Vercel using their
               serverless functions platform. By using Inngest&apos;s official
@@ -89,7 +181,7 @@ function SyncNewPage() {
               </div>
             </div>
           </TabCards.Content>
-          <TabCards.Content value="tab3">
+          <TabCards.Content value="curl">
             <div className="">
               <p>
                 You can sync from your machine or automate this within a CI/CD
