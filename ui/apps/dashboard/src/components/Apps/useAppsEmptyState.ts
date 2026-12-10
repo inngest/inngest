@@ -1,7 +1,8 @@
+import { useEffect } from 'react';
 import { useOrganization } from '@clerk/tanstack-react-start';
 import { useQuery } from '@tanstack/react-query';
 import { useClient } from 'urql';
-import { useComputeAccess } from './useComputeAccess';
+import { useComputeAccessState } from './useComputeAccess';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { GetProductionAppsDocument } from '@/components/Onboarding/data';
 import { staticSlugs } from '@/utils/environments';
@@ -28,12 +29,25 @@ export function useAppsEmptyState(envSlug: string, isArchived: boolean) {
       const { apps, unattachedSyncs } = result.data.environment;
       return apps.length === 0 && unattachedSyncs.length === 0;
     },
-    refetchInterval: (query) => (query.state.data === true ? 5000 : false),
   });
   const displayOnboarding =
     isProduction && inventory.isSuccess && inventory.data;
-  const compute = useComputeAccess(displayOnboarding && !isArchived, accountID);
-  const isLoading = isProduction && inventory.isPending;
+  const { compute, isPending } = useComputeAccessState(
+    displayOnboarding && !isArchived,
+    accountID,
+  );
+  const isLoading = (isProduction && inventory.isPending) || isPending;
+
+  const { refetch } = inventory;
+  const shouldPoll = Boolean(compute);
+  useEffect(() => {
+    if (!shouldPoll) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible')
+        void refetch({ cancelRefetch: false });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [shouldPoll, refetch]);
 
   return { isLoading, displayOnboarding, compute };
 }

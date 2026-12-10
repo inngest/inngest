@@ -38,7 +38,9 @@ vi.mock('@clerk/tanstack-react-start', () => ({
 }));
 vi.mock('urql', () => ({ useQuery: state.access }));
 vi.mock('./ManualSync', () => ({
-  ManualSync: () => <input aria-label="App URL" />,
+  ManualSync: ({ showCompute }: { showCompute: boolean }) => (
+    <input data-compute={showCompute} aria-label="App URL" />
+  ),
 }));
 const Page = Route.options.component!;
 function eligible() {
@@ -159,4 +161,30 @@ it('shows the Production preview without collecting discovery events', () => {
   state.envSlug = 'branch';
   view.rerender(<Page />);
   expect(screen.queryByRole('tab', { name: 'Inngest Compute' })).toBeNull();
+});
+
+it.each([
+  { fetching: true },
+  { error: true },
+  {
+    data: {
+      account: { id: 'acct', computeVerification: { status: 'NOT_ELIGIBLE' } },
+    },
+  },
+])('keeps the original Sync screen without confirmed access', (access) => {
+  state.access.mockReturnValue([access]);
+  render(<Page />);
+  expect(screen.getAllByRole('tab')).toHaveLength(3);
+  expect(screen.getByText(/Since your code is hosted/)).toBeTruthy();
+  expect(screen.getByLabelText('App URL').dataset.compute).toBe('false');
+  expect(
+    screen
+      .getByRole('tab', { name: 'Sync manually' })
+      .classList.contains('w-36'),
+  ).toBe(true);
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Sync with Vercel' }), {
+    button: 0,
+  });
+  expect(screen.getByText(/Inngest enables you to host/)).toBeTruthy();
+  expect(state.send).not.toHaveBeenCalled();
 });
