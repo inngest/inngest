@@ -3836,12 +3836,13 @@ func TestQueuePipelineConformFollower(t *testing.T) {
 func TestQueueSpecModelChecks(t *testing.T) {
 	everystateBin := lookupQueueEverystateBinary(t)
 	specDir := queueSpecDir(t)
+	workers := fmt.Sprintf("%d", max(1, runtime.NumCPU()-2))
 
 	runModelCheck := func(t *testing.T, tlaFile, cfgFile string, wantExit int) {
 		t.Helper()
 		cmd := exec.Command(
 			everystateBin,
-			"-workers", "auto",
+			"-workers", workers,
 			"-deadlock",
 			"-config", filepath.Join(specDir, cfgFile),
 			filepath.Join(specDir, tlaFile),
@@ -3865,7 +3866,7 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(
 			everystateBin,
-			"-workers", "auto",
+			"-workers", workers,
 			"-config", filepath.Join(specDir, cfgFile),
 			filepath.Join(specDir, tlaFile),
 		)
@@ -3911,7 +3912,7 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		}
 		cmd := exec.Command(
 			everystateBin,
-			"-workers", "auto",
+			"-workers", workers,
 			"-deadlock",
 			"-config", filepath.Join(specDir, cfgFile),
 			filepath.Join(specDir, tlaFile),
@@ -3977,6 +3978,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runDeadlockCheck(t, "QueueCutIdentity.tla", "QueueCutIdentity.cfg", 0)
 	})
 
+	t.Run("QueueColdReadyOwnership_clean", func(t *testing.T) {
+		runModelCheck(t, "QueueColdReadyOwnership.tla", "QueueColdReadyOwnership.cfg", 0)
+	})
+
 	bugSpotChecks := []struct {
 		tla string
 		cfg string
@@ -4030,6 +4035,12 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugStaleOutcomeErrOnRetry.cfg"},
 		{"QueueApplyLifecycle.tla", "QueueApplyLifecycle_BugCheckpointIgnoresClose.cfg"},
 		{"QueueCutIdentity.tla", "QueueCutIdentity_BugRestoreIgnoresCutID.cfg"},
+		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugRetireScopeHeadIgnoresTie.cfg"},
+		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugDeltaClobbersEarlierColdBase.cfg"},
+		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugDeltaCancelEmitsEmpty.cfg"},
+		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugEvictDropsShallowTombSafeLSN.cfg"},
+		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugUnparkDeltaMissesReadyWake.cfg"},
+		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugClaimWorkSkipsExternalProbeWhenOtherDue.cfg"},
 	}
 	for _, bc := range bugSpotChecks {
 		bc := bc
