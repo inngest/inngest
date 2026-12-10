@@ -1,9 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Button } from '@inngest/components/Button';
-import { Card } from '@inngest/components/Card';
 import { CodeLine } from '@inngest/components/CodeLine';
 import { Link } from '@inngest/components/Link';
-import { AppsIcon } from '@inngest/components/icons/sections/Apps';
 import { RiCloudLine } from '@remixicon/react';
 import { useNavigate } from '@tanstack/react-router';
 import {
@@ -85,88 +83,81 @@ export function ComputeAppsEmptyState({ envSlug, tracking }: Props) {
     <section
       ref={section}
       aria-labelledby="first-app-heading"
-      className="text-basis mx-auto w-full max-w-[836px] space-y-8 font-medium"
+      className="text-basis mx-auto w-full max-w-[800px] space-y-8"
     >
       <div>
-        <h1 id="first-app-heading" className="text-2xl font-medium">
+        <h1 id="first-app-heading" className="text-2xl">
           Sync your first app
         </h1>
-        <p className="text-subtle mt-2 text-base font-normal">
-          Sync an app you host elsewhere or deploy on Inngest Compute.
+        <p className="text-subtle mt-1.5 text-sm leading-[21px]">
+          An app is a group of functions you deploy together. Inngest Compute
+          hosts your app and automatically syncs it on deploy.{' '}
+          <Link
+            className="inline-block"
+            href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute"
+            onClick={() => track('deployment_guide_clicked')}
+          >
+            View deployment guide
+          </Link>
         </p>
       </div>
-      <Card
-        className="bg-canvasSubtle rounded-lg"
-        contentClassName="border-0 p-0.5"
-      >
-        <Card.Header className="bg-canvasSubtle min-h-12 justify-center border-b-0 pl-4">
-          <h2 className="text-subtle flex items-center gap-3 text-sm">
-            <span aria-hidden="true">
-              <AppsIcon className="text-muted h-4 w-4" />
-            </span>
-            Deploy on Inngest Compute
-          </h2>
-        </Card.Header>
-        <Card.Content className="border-subtle space-y-5 rounded-md border pb-5 pt-6">
-          <div>
-            <h3 className="text-base leading-6">1. Log in</h3>
-            <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
-              Choose Production in the browser.
-            </p>
-            <CodeLine
-              variant="outlined"
-              code="npx inngest-cli@latest login"
-              onCopyClick={() => track('login_copy_clicked')}
-            />
-          </div>
-          <div>
-            <h3 className="text-base leading-6">2. Deploy your app</h3>
-            <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
-              Start Docker and open your app folder.{' '}
-              <Link
-                className="inline-block"
-                href="https://github.com/inngest/inngest/blob/main/ui/apps/dashboard/docs/compute-app-setup.md"
-                onClick={() => track('setup_guide_clicked')}
-              >
-                Set up your Dockerfile and inngest.toml
-              </Link>
-            </p>
-            <CodeLine
-              variant="outlined"
-              code="npx inngest-cli@latest deploy"
-              onCopyClick={() => track('deploy_copy_clicked')}
-            />
-          </div>
-          <p className="text-subtle text-sm">
-            Your app will appear here after it syncs.
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-base leading-6">1. Log in</h2>
+          <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
+            Choose only Production in the browser.
           </p>
-        </Card.Content>
-      </Card>
-      <Card>
-        <Card.Content className="bg-canvasSubtle flex flex-wrap items-center justify-between gap-3 px-4 py-2">
-          <p className="text-subtle flex items-center gap-2 text-sm">
-            <RiCloudLine className="h-4 w-4" aria-hidden="true" />
-            Hosting on another platform?
-          </p>
-          <div className="flex items-center gap-3">
+          <CodeLine
+            variant="outlined"
+            code="npx inngest-cli@latest login --force"
+            onCopyClick={() => track('login_copy_clicked')}
+          />
+        </div>
+        <div>
+          <h2 className="text-base leading-6">2. Deploy your app</h2>
+          <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
+            Start Docker and open your app folder.{' '}
             <Link
-              href="https://www.inngest.com/docs/platform-and-operations/apps-and-syncs#sync-an-app"
-              onClick={() => track('sync_docs_clicked')}
+              className="inline-block"
+              href="https://github.com/inngest/inngest/blob/main/ui/apps/dashboard/docs/compute-app-setup.md"
+              onClick={() => track('setup_guide_clicked')}
             >
-              Learn more
+              Set up your Dockerfile and inngest.toml
             </Link>
-            <Button
-              kind="primary"
-              appearance="outlined"
-              label="Sync app"
-              onClick={() => {
-                track('sync_button_clicked');
-                void navigate({ to: syncPath });
-              }}
-            />
-          </div>
-        </Card.Content>
-      </Card>
+          </p>
+          <CodeLine
+            variant="outlined"
+            code="npx inngest-cli@latest deploy"
+            onCopyClick={() => track('deploy_copy_clicked')}
+          />
+        </div>
+        <p className="text-subtle text-sm">
+          Your app will appear here after it syncs.
+        </p>
+      </div>
+      <div className="border-subtle flex flex-wrap items-center justify-between gap-3 border-t pt-5">
+        <p className="text-subtle flex items-center gap-2 text-sm">
+          <RiCloudLine className="h-4 w-4" aria-hidden="true" />
+          Already hosting your app elsewhere?
+        </p>
+        <div className="flex items-center gap-3">
+          <Link
+            href="https://www.inngest.com/docs/platform-and-operations/apps-and-syncs#sync-an-app"
+            onClick={() => track('sync_docs_clicked')}
+          >
+            View sync docs
+          </Link>
+          <Button
+            kind="primary"
+            appearance="outlined"
+            label="Sync app"
+            onClick={() => {
+              track('sync_button_clicked');
+              void navigate({ to: syncPath });
+            }}
+          />
+        </div>
+      </div>
     </section>
   );
 }

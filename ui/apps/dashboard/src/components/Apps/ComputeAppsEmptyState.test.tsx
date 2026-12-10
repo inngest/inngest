@@ -64,17 +64,19 @@ it('records a visible impression once and distinguishes actions from deployment 
   vi.stubGlobal('inngest', { send });
   window.dispatchEvent(new Event(trackingReadyEvent));
   intersect([{ isIntersecting: true }]);
-  expect(
-    screen
-      .getByText('Sync an app you host elsewhere or deploy on Inngest Compute.')
-      .closest('a'),
-  ).toBeNull();
+  expect(screen.getByText(/An app is a group/).closest('a')).toBeNull();
   const buttons = screen.getAllByRole('button', { name: 'Copy' });
+  expect(buttons[0].querySelector('svg')).toBeTruthy();
+  expect(
+    screen.getByText('Choose only Production in the browser.'),
+  ).toBeTruthy();
+  expect(screen.getByText('View deployment guide')).toBeTruthy();
+  expect(screen.getByText('View sync docs')).toBeTruthy();
   fireEvent.click(buttons[0]);
   fireEvent.click(buttons[1]);
   fireEvent.click(screen.getByRole('button', { name: 'Sync app' }));
   expect(copy.mock.calls.flat()).toEqual([
-    'npx inngest-cli@latest login',
+    'npx inngest-cli@latest login --force',
     'npx inngest-cli@latest deploy',
   ]);
   expect(navigate).toHaveBeenCalledWith({
