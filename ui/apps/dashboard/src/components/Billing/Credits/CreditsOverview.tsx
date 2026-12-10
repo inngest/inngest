@@ -1,8 +1,10 @@
 import { Button } from '@inngest/components/Button';
 import { Card } from '@inngest/components/Card/Card';
+import { useOrganization } from '@clerk/tanstack-react-start';
 
 import { displayPlanName } from '@/components/Billing/Plans/utils';
 import { pathCreator } from '@/utils/urls';
+import { CurrentBill } from './CurrentBill';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -12,11 +14,18 @@ type Props = {
     currentPeriodStart: string | null;
     currentPeriodEnd: string | null;
   } | null;
-};
+} & Pick<React.ComponentProps<typeof CurrentBill>, 'invoice' | 'paymentMethod'>;
 
-// CreditsOverview is the billing overview for credit-based plans. Its usage,
-// bill, and add-on sections are filled in by later milestones.
-export function CreditsOverview({ plan, subscription }: Props) {
+// CreditsOverview is the billing overview for credit-based plans. Its usage
+// and add-on sections are filled in by later milestones.
+export function CreditsOverview({
+  plan,
+  subscription,
+  invoice,
+  paymentMethod,
+}: Props) {
+  const { isLoaded: orgLoaded, membership } = useOrganization();
+  const canManageBilling = orgLoaded && membership?.role === 'org:admin';
   const start = subscription?.currentPeriodStart;
   const end = subscription?.currentPeriodEnd;
 
@@ -51,24 +60,40 @@ export function CreditsOverview({ plan, subscription }: Props) {
           <Section title="Organization usage" />
           <Section title="Platform add-ons" />
         </div>
-        <Section title="Current bill" />
+        <Section title="Current bill">
+          <CurrentBill
+            invoice={invoice}
+            paymentMethod={paymentMethod}
+            canManageBilling={canManageBilling}
+          />
+        </Section>
       </div>
     </div>
   );
 }
 
-function Section({ title, className }: { title: string; className?: string }) {
+function Section({
+  title,
+  className,
+  children,
+}: {
+  title: string;
+  className?: string;
+  children?: React.ReactNode;
+}) {
   return (
     <section className={className}>
       <div className="mb-4 flex items-center gap-3">
         <h3 className="text-basis text-sm font-medium uppercase">{title}</h3>
         <div className="border-subtle flex-1 border-t" />
       </div>
-      <Card>
-        <Card.Content>
-          <p className="text-muted text-sm">Coming soon.</p>
-        </Card.Content>
-      </Card>
+      {children ?? (
+        <Card>
+          <Card.Content>
+            <p className="text-muted text-sm">Coming soon.</p>
+          </Card.Content>
+        </Card>
+      )}
     </section>
   );
 }
