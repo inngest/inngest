@@ -95,8 +95,8 @@ func hotEntryCompareKey(a hotEntry, atMS int64, itemIDHash queue.ItemKey) int {
 // computeAdaptiveKHot shrinks K_hot smoothly from maxK down to minK once hot
 // DRAM usage exceeds 75% of maxBytes.
 func computeAdaptiveKHot(usedBytes, maxBytes int64, minK, maxK int) int {
-	if minK < 1 {
-		minK = 1
+	if minK < 0 {
+		minK = 0
 	}
 	if maxK < minK {
 		maxK = minK
@@ -354,6 +354,41 @@ func (hw *headWindow) PopEvictableTail(maxCount int, maxLSN uint64, dst []hotEnt
 	// Collect eligible tail keys in reverse order.
 	var toDelete []hotEntry
 	hw.root.forEachReverse(func(e hotEntry) bool {
+		if e.mutLSN() <= maxLSN {
+			toDelete = append(toDelete, e)
+			if len(toDelete) >= maxCount {
+				return false
+			}
+		}
+		return true
+	})
+	for _, e := range toDelete {
+		if popped, ok := hw.DeleteByID(e.ItemIDHash); ok {
+			dst = append(dst, popped)
+		}
+	}
+	return dst
+}
+
+// PopEvictableTailAfter pops up to maxCount persisted tail entries (largest
+// AtMS first) that sort strictly after minAtMS (or strictly after
+// (minAtMS, minID) when hasMinID is true). Entries at or before that boundary
+// are preserved so self-spilling for Arena headroom never evicts an item
+// earlier than the cold head being loaded.
+func (hw *headWindow) PopEvictableTailAfter(maxCount int, maxLSN uint64, minAtMS int64, minID queue.ItemKey, hasMinID bool, dst []hotEntry) []hotEntry {
+	if hw.root == nil || maxCount <= 0 {
+		return dst
+	}
+	var toDelete []hotEntry
+	hw.root.forEachReverse(func(e hotEntry) bool {
+		if e.AtMS < minAtMS {
+			return false
+		}
+		if e.AtMS == minAtMS {
+			if !hasMinID || !minID.Less(e.ItemIDHash) {
+				return false
+			}
+		}
 		if e.mutLSN() <= maxLSN {
 			toDelete = append(toDelete, e)
 			if len(toDelete) >= maxCount {

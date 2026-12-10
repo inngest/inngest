@@ -13,6 +13,7 @@ const (
 	ckptVersionV2 uint16 = 2
 	ckptVersionV3 uint16 = 3
 	ckptVersionV4 uint16 = 4
+	ckptVersionV5 uint16 = 5
 
 	ckptPtrMetaWireLen    = queue.PointerKeyWireLen + 1 + 7*8
 	ckptHotItemMinWireLen = queue.PointerKeyWireLen + 81
@@ -103,6 +104,11 @@ type ckptSnapshot struct {
 	EvictedColdPtrCount   int64
 	// V4 shared 128-bit cut identity linking 0x13 with Aux ColdIndex cut bindings.
 	ColdIdxCutID [16]byte
+	// V5 evicted ready/shallow totals and conservative evicted shallow tombstone floor.
+	EvictedReadyPtrCount      int64
+	EvictedShallowPtrCount    int64
+	EvictedShallowItemCount   int64
+	EvictedShallowTombSafeLSN uint64
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
@@ -116,7 +122,9 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 			shallowPtrIndices = append(shallowPtrIndices, i)
 		}
 	}
-	if s.ColdIdxCutID != ([16]byte{}) {
+	if s.EvictedReadyPtrCount > 0 || s.EvictedShallowPtrCount > 0 || s.EvictedShallowItemCount > 0 || s.EvictedShallowTombSafeLSN > 0 {
+		ver = ckptVersionV5
+	} else if s.ColdIdxCutID != ([16]byte{}) {
 		ver = ckptVersionV4
 	} else if len(shallowPtrIndices) > 0 {
 		ver = ckptVersionV3
@@ -358,6 +366,12 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 	if ver >= ckptVersionV4 {
 		dst = append(dst, s.ColdIdxCutID[:]...)
 	}
+	if ver >= ckptVersionV5 {
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedReadyPtrCount))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedShallowPtrCount))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedShallowItemCount))
+		dst = binary.LittleEndian.AppendUint64(dst, s.EvictedShallowTombSafeLSN)
+	}
 
 	return dst
 }
@@ -370,7 +384,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	ver := binary.LittleEndian.Uint16(p[4:6])
-	if ver != ckptVersion && ver != ckptVersionV2 && ver != ckptVersionV3 && ver != ckptVersionV4 {
+	if ver != ckptVersion && ver != ckptVersionV2 && ver != ckptVersionV3 && ver != ckptVersionV4 && ver != ckptVersionV5 {
 		return nil, errBadCheckpoint
 	}
 	off := 6
@@ -1029,7 +1043,40 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			return nil, errBadCheckpoint
 		}
 		copy(s.ColdIdxCutID[:], cid)
-		if s.ColdIdxCutID == ([16]byte{}) {
+		if ver == ckptVersionV4 && s.ColdIdxCutID == ([16]byte{}) {
+			return nil, errBadCheckpoint
+		}
+	}
+	if ver >= ckptVersionV5 {
+		evReadyU, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		evShallowPtrsU, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		evShallowItemsU, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		evShallowSafeLSN, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		s.EvictedReadyPtrCount = int64(evReadyU)
+		s.EvictedShallowPtrCount = int64(evShallowPtrsU)
+		s.EvictedShallowItemCount = int64(evShallowItemsU)
+		s.EvictedShallowTombSafeLSN = evShallowSafeLSN
+		evictedFIFOItems := s.EvictedColdItemCount - s.EvictedColdWheelCount
+		if s.EvictedReadyPtrCount < 0 || s.EvictedShallowPtrCount < 0 || s.EvictedShallowItemCount < 0 ||
+			s.EvictedReadyPtrCount > s.EvictedColdPtrCount ||
+			s.EvictedReadyPtrCount > evictedFIFOItems ||
+			s.EvictedShallowPtrCount > s.EvictedColdPtrCount ||
+			s.EvictedShallowPtrCount > s.EvictedShallowItemCount ||
+			s.EvictedShallowItemCount > evictedFIFOItems ||
+			(s.EvictedShallowPtrCount == 0 && s.EvictedShallowItemCount > 0) ||
+			((s.EvictedColdPtrCount > 0 || s.EvictedReadyPtrCount > 0 || s.EvictedShallowPtrCount > 0) && s.ColdIdxCutID == ([16]byte{})) {
 			return nil, errBadCheckpoint
 		}
 	}

@@ -293,6 +293,7 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 		// retires 'p' and subtracts the pre-cancel count exactly once.
 		if t.cold != nil && t.coldEvictedPtrCount.Load() > 0 {
 			t.markEvictedPtrCancelPending(ptrHash, lsn)
+			t.readyGen.Add(1)
 		}
 	}
 	var oldDepth int64
@@ -362,8 +363,24 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			ps.wakeAtMS = 0
 			t.l0.ClearParked(m.Pointer)
 		}
+		wasReady := ps.isReady
+		wasUnhydrated := !ps.coldMetaLoaded
 		t.updatePointerReadinessLocked(ps, &events)
+		// CancelPointer cancels both hot and evicted cold base, so emit
+		// ReadyEventEmpty even when ps was an unhydrated delta whose hot items
+		// were just drained.
+		if t.observer != nil && wasUnhydrated && (wasReady || t.evictedReadyPtrCount.Load() > 0) {
+			events = append(events, queue.ReadyEvent{
+				Kind:    queue.ReadyEventEmpty,
+				Pointer: m.Pointer,
+			})
+		}
 		t.maybePrunePointerLocked(st, ps)
+	} else if t.observer != nil && t.evictedReadyPtrCount.Load() > 0 {
+		events = append(events, queue.ReadyEvent{
+			Kind:    queue.ReadyEventEmpty,
+			Pointer: m.Pointer,
+		})
 	}
 	st.mu.Unlock()
 
@@ -612,8 +629,10 @@ func (t *Table) applyParkBucketLocked(m *Mutation) {
 		ps.isReady = false
 		ps.lastReadyAwaiting = false
 		ps.lastReadyLeaseUntilMS = 0
+		delete(st.readyPtrs, m.Pointer)
 		t.readyPointerCount.Add(-1)
 	}
+	t.readyGen.Add(1)
 	ps.parked = true
 	ps.wakeAtMS = m.WakeAtMS
 	ps.stateRev++
@@ -644,6 +663,7 @@ func (t *Table) applyUnparkBucketLocked(m *Mutation) {
 	for _, ptr := range targets {
 		var events []queue.ReadyEvent
 		unparked := false
+		unparkedUnhydrated := false
 		st := t.stripeOf(ptr)
 		st.mu.Lock()
 		if ps := st.ptrs[ptr]; ps != nil && ps.parked {
@@ -653,6 +673,7 @@ func (t *Table) applyUnparkBucketLocked(m *Mutation) {
 				st.mu.Unlock()
 				continue
 			}
+			unparkedUnhydrated = !ps.coldMetaLoaded
 			ps.parked = false
 			ps.wakeAtMS = 0
 			ps.lastUnparkedAtMS = m.NowMS
@@ -667,6 +688,12 @@ func (t *Table) applyUnparkBucketLocked(m *Mutation) {
 			t.cold.SetPointerParked(t.vshard, ptr.PointerHash(), false)
 		}
 		t.emitEvents(events)
+		if unparkedUnhydrated {
+			t.readyGen.Add(1)
+			if t.evictedReadyPtrCount.Load() > 0 {
+				t.notifyExternalReady()
+			}
+		}
 	}
 }
 
@@ -690,6 +717,7 @@ func (t *Table) applyPauseScopeLocked(m *Mutation) {
 				ps.isReady = false
 				ps.lastReadyAwaiting = false
 				ps.lastReadyLeaseUntilMS = 0
+				delete(st.readyPtrs, ptr)
 				t.readyPointerCount.Add(-1)
 				if t.observer != nil {
 					events = append(events, queue.ReadyEvent{
@@ -702,6 +730,7 @@ func (t *Table) applyPauseScopeLocked(m *Mutation) {
 		}
 		st.mu.Unlock()
 	}
+	t.readyGen.Add(1)
 	t.emitEvents(events)
 }
 
@@ -721,5 +750,9 @@ func (t *Table) applyUnpauseScopeLocked(m *Mutation) {
 		}
 		st.mu.Unlock()
 	}
+	t.readyGen.Add(1)
 	t.emitEvents(events)
+	if t.evictedReadyPtrCount.Load() > 0 {
+		t.notifyExternalReady()
+	}
 }

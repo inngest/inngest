@@ -995,6 +995,14 @@ func (h *hookPutPtrMetaColdIndex) PutPointerMeta(epoch uint64, metas []ColdPoint
 	return err
 }
 
+func (h *hookPutPtrMetaColdIndex) WriteSpillBatch(epoch uint64, batch ColdSpillBatch) error {
+	err := h.ColdIndex.WriteSpillBatch(epoch, batch)
+	if err == nil && h.onPutPtrMeta != nil && len(batch.PtrMetas) > 0 {
+		h.onPutPtrMeta(epoch, batch.PtrMetas)
+	}
+	return err
+}
+
 // TestColdPtrEvict_StagedEvictionRevalidationAbort verifies that if foreground
 // apply mutates a pointer (bumping stateRev) after PutPointerMeta has staged
 // 'p' at an unpublished epoch, tryEvictPointerUnderColdGateLocked aborts the

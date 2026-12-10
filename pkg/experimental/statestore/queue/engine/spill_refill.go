@@ -19,21 +19,53 @@ func (t *Table) replaySpillPressureBytes() int64 {
 }
 
 func (t *Table) spillForArenaHeadroom() error {
+	return t.spillForArenaHeadroomExcluding(queue.PointerKey{}, false)
+}
+
+// spillForArenaHeadroomForApply frees Arena headroom after a replicated Apply
+// or WAL replay Commit hit ErrArenaFull. It first spills down to MinKHot; if
+// that frees no Arena space (e.g. every resident pointer is already at MinKHot
+// while a replicated OpClaim batch needs chunks for cold items), it falls back
+// to spilling persisted hot items down to 0 so followers never deadlock behind
+// a primary that held fewer resident pointers.
+func (t *Table) spillForArenaHeadroomForApply() error {
+	before := t.arena.AvailableBytes()
+	err := t.spillForArenaHeadroomExcluding(queue.PointerKey{}, false)
+	if err != nil {
+		return err
+	}
+	if t.arena.AvailableBytes() <= before && t.minKHot > 0 {
+		return t.spillForArenaHeadroomAtKHot(0, queue.PointerKey{}, false)
+	}
+	return nil
+}
+
+func (t *Table) spillForArenaHeadroomExcluding(exclude queue.PointerKey, hasExclude bool) error {
+	kHot := t.minKHot
+	if !t.allowZeroMinKHot && kHot < 1 {
+		kHot = 1
+	}
+	return t.spillForArenaHeadroomAtKHot(kHot, exclude, hasExclude)
+}
+
+func (t *Table) spillForArenaHeadroomAtKHot(kHot int, exclude queue.PointerKey, hasExclude bool) error {
 	persistedLSN := t.persistedCommitLSN.Load()
 	if t.cold == nil || persistedLSN == 0 {
 		return nil
 	}
-	kHot := t.minKHot
-	if kHot < 1 {
-		kHot = 1
-	}
 	var activePtrs []queue.PointerKey
+	var evictPtrs []queue.PointerKey
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
+			if (hasExclude && ptr == exclude) || ps.evictPinCount > 0 {
+				continue
+			}
 			if ps.hw.Len() > effectivePointerKHotLocked(ps, kHot) {
 				activePtrs = append(activePtrs, ptr)
+			} else if kHot == 0 && t.allowZeroMinKHot && t.coldPtrEvictionEnabled && ps.hw.Len() == 0 && t.isPointerEvictableLocked(st, ps) {
+				evictPtrs = append(evictPtrs, ptr)
 			}
 		}
 		st.mu.Unlock()
@@ -44,10 +76,43 @@ func (t *Table) spillForArenaHeadroom() error {
 			firstErr = err
 		}
 	}
+	if kHot == 0 && t.allowZeroMinKHot && t.coldPtrEvictionEnabled && len(evictPtrs) > 0 {
+		startGen := t.restoreGen.Load()
+		t.coldGateMu.Lock()
+		if !t.closed.Load() && t.restoreGen.Load() == startGen {
+			for _, ptr := range evictPtrs {
+				if _, evErr := t.tryEvictPointerUnderColdGateLocked(ptr); evErr != nil {
+					t.recordColdIdxRetryErr(evErr)
+				}
+			}
+		}
+		t.coldGateMu.Unlock()
+	}
 	if err := t.spillFutureUpTo(persistedLSN); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
+}
+
+// tryEvictAfterSpillUnderColdGateLocked opportunistically evicts ptr after a
+// cold spill reduced its HeadWindow to 0 items while cold items remain.
+// Transient eviction errors are recorded non-fatally so spills never fail.
+// Caller locks coldGateMu (off cmu and st.mu).
+func (t *Table) tryEvictAfterSpillUnderColdGateLocked(ptr queue.PointerKey) {
+	if !t.coldPtrEvictionEnabled || t.coldIdx == nil {
+		return
+	}
+	st := t.stripeOf(ptr)
+	st.mu.Lock()
+	ps := st.ptrs[ptr]
+	canEvict := ps != nil && ps.hw.Len() == 0 && ps.coldCount > 0 && t.isPointerEvictableLocked(st, ps)
+	st.mu.Unlock()
+	if !canEvict {
+		return
+	}
+	if _, evErr := t.tryEvictPointerUnderColdGateLocked(ptr); evErr != nil {
+		t.recordColdIdxRetryErr(evErr)
+	}
 }
 
 // maybeSpillPointer spills excess HeadWindow items (with EnqueueLSN <=
@@ -68,7 +133,7 @@ func (t *Table) maybeSpillPointer(ptr queue.PointerKey) {
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
 	ps := st.ptrs[ptr]
-	needSpill := ps != nil && ps.hw.Len() > effectivePointerKHotLocked(ps, kHot)
+	needSpill := ps != nil && ps.evictPinCount == 0 && ps.hw.Len() > effectivePointerKHotLocked(ps, kHot)
 	st.mu.Unlock()
 	if !needSpill {
 		return
@@ -103,21 +168,55 @@ func (t *Table) spillPointerUpTo(ptr queue.PointerKey, kHot int, persistedLSN ui
 	return t.spillPointerUpToLocked(ptr, kHot, persistedLSN)
 }
 
-func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persistedLSN uint64) error {
-	if t.cold == nil || t.closed.Load() || persistedLSN == 0 {
-		return nil
+func (t *Table) spillPointerSelfTail(ptr queue.PointerKey, persistedLSN uint64, minAtMS int64, minID queue.ItemKey, hasMinID bool) (int, error) {
+	if t.cold == nil || persistedLSN == 0 {
+		return 0, nil
+	}
+	startGen := t.restoreGen.Load()
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	if t.closed.Load() || t.restoreGen.Load() != startGen {
+		return 0, nil
 	}
 	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
 		persistedLSN = cur
 	}
 	if persistedLSN == 0 {
-		return nil
+		return 0, nil
+	}
+	t.drainPendingColdOpsUpToUnderGateLocked(persistedLSN)
+	return t.spillPointerUpToInternalLocked(ptr, 0, persistedLSN, true, true, minAtMS, minID, hasMinID)
+}
+
+func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persistedLSN uint64) error {
+	_, err := t.spillPointerUpToInternalLocked(ptr, kHot, persistedLSN, false, false, 0, queue.ItemKey{}, false)
+	return err
+}
+
+func (t *Table) spillPointerUpToInternalLocked(
+	ptr queue.PointerKey,
+	kHot int,
+	persistedLSN uint64,
+	allowPinned bool,
+	selfTailOnly bool,
+	tailMinAtMS int64,
+	tailMinID queue.ItemKey,
+	hasTailMinID bool,
+) (int, error) {
+	if t.cold == nil || t.closed.Load() || persistedLSN == 0 {
+		return 0, nil
+	}
+	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
+		persistedLSN = cur
+	}
+	if persistedLSN == 0 {
+		return 0, nil
 	}
 	// finalize jobs F stay in the arena.  their bytes come from the F
 	// reservation, and a refill or a claim from cold allocates against the
 	// full arena limit, so a spilled F could fail to come back.
 	if queue.IsFinalizePointer(ptr) {
-		return nil
+		return 0, nil
 	}
 
 	// Caller locks coldGateMu (QueueColdGate), which serializes with
@@ -129,45 +228,64 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
 	ps := st.ptrs[ptr]
-	if ps == nil {
+	if ps == nil || (!allowPinned && ps.evictPinCount > 0) {
 		st.mu.Unlock()
-		return nil
+		return 0, nil
 	}
 	needHydrate := !ps.coldMetaLoaded
 	st.mu.Unlock()
 	if needHydrate {
 		if _, err := t.hydratePointerUnderColdGateLocked(ptr); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	st.mu.Lock()
 	ps = st.ptrs[ptr]
-	if ps == nil {
+	if ps == nil || (!allowPinned && ps.evictPinCount > 0) {
 		st.mu.Unlock()
-		return nil
+		return 0, nil
 	}
 	hwLen := ps.hw.Len()
-	// Parked pointers spill aggressively to K_hot = 0 to free hot Arena chunks.
-	// For runnable pointers, the Priority Flood Guard keeps earlier items
-	// (AtMS < coldFloorMS or AtMS < coldTailMaxAtMS) in HeadWindow up to 2*kHot
-	// before overflowing to LanePriority so NormalColdFIFO stays monotonic.
-	limit := effectivePointerKHotLocked(ps, kHot)
-	if !ps.parked && ps.coldCount > ps.coldWheelCount && hwLen > limit && hwLen <= 2*limit {
-		if maxEnt, ok := ps.hw.PeekMax(); ok &&
-			((ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && maxEnt.AtMS < ps.hw.coldFloorMS) ||
-				(ps.hw.coldTailMaxAtMS != emptyColdTailMaxMS && maxEnt.AtMS < ps.hw.coldTailMaxAtMS)) {
-			limit = 2 * limit
+	var evicted []hotEntry
+	if selfTailOnly {
+		if hwLen == 0 {
+			st.mu.Unlock()
+			return 0, nil
 		}
-	}
-	if hwLen <= limit {
-		st.mu.Unlock()
-		return nil
-	}
-	excess := hwLen - limit
-	evicted := ps.hw.PopEvictableTail(excess, persistedLSN, nil)
-	if len(evicted) == 0 {
-		st.mu.Unlock()
-		return nil
+		evicted = ps.hw.PopEvictableTailAfter(hwLen, persistedLSN, tailMinAtMS, tailMinID, hasTailMinID, nil)
+		if len(evicted) == 0 {
+			st.mu.Unlock()
+			return 0, nil
+		}
+	} else {
+		// Parked pointers spill aggressively to K_hot = 0 to free hot Arena chunks.
+		// For runnable pointers, the Priority Flood Guard keeps earlier items
+		// (AtMS < coldFloorMS or AtMS < coldTailMaxAtMS) in HeadWindow up to 2*kHot
+		// before overflowing to LanePriority so NormalColdFIFO stays monotonic.
+		limit := effectivePointerKHotLocked(ps, kHot)
+		if !ps.parked && ps.coldCount > ps.coldWheelCount && hwLen > limit && hwLen <= 2*limit {
+			if maxEnt, ok := ps.hw.PeekMax(); ok &&
+				((ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && maxEnt.AtMS < ps.hw.coldFloorMS) ||
+					(ps.hw.coldTailMaxAtMS != emptyColdTailMaxMS && maxEnt.AtMS < ps.hw.coldTailMaxAtMS)) {
+				limit = 2 * limit
+			}
+		}
+		if hwLen <= limit {
+			canEvict := limit == 0 && hwLen == 0 && ps.coldCount > 0 && t.isPointerEvictableLocked(st, ps)
+			st.mu.Unlock()
+			if canEvict {
+				if _, evErr := t.tryEvictPointerUnderColdGateLocked(ptr); evErr != nil {
+					t.recordColdIdxRetryErr(evErr)
+				}
+			}
+			return 0, nil
+		}
+		excess := hwLen - limit
+		evicted = ps.hw.PopEvictableTail(excess, persistedLSN, nil)
+		if len(evicted) == 0 {
+			st.mu.Unlock()
+			return 0, nil
+		}
 	}
 	coldFloor := ps.hw.coldFloorMS
 	hadCold := ps.coldCount > ps.coldWheelCount
@@ -288,7 +406,7 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 	}
 	t.emitEvents(dropEvents)
 	if len(prioItems) == 0 && len(normItems) == 0 {
-		return nil
+		return 0, nil
 	}
 	t.hasEverSpilled.Store(true)
 
@@ -436,7 +554,7 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 				rollbackLane(normItems, normHandles)
 				prioDone = true
 				normDone = true
-				return wErr
+				return 0, wErr
 			}
 			prioAppended = true
 			normAppended = true
@@ -464,7 +582,10 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 			prioDone = true
 			normDone = true
 			markDeadDirtyIfNeeded(allItems)
-			return nil
+			if !selfTailOnly {
+				t.tryEvictAfterSpillUnderColdGateLocked(ptr)
+			}
+			return len(allItems), nil
 		}
 		if curTier == ColdStorageTierPebble {
 			allItems := make([]coldqueue.ColdItem, 0, len(prioItems)+len(normItems))
@@ -497,7 +618,7 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 				}
 				prioDone = true
 				normDone = true
-				return pErr
+				return 0, pErr
 			}
 			prioAppended = true
 			normAppended = true
@@ -530,7 +651,10 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 			prioDone = true
 			normDone = true
 			markDeadDirtyIfNeeded(allItems)
-			return nil
+			if !selfTailOnly {
+				t.tryEvictAfterSpillUnderColdGateLocked(ptr)
+			}
+			return len(allItems), nil
 		}
 	}
 
@@ -588,13 +712,25 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 	}
 
 	var firstErr error
-	if err := appendLane(coldqueue.LanePriority, prioItems, prioHandles, &prioAppended, &prioDone); err != nil && firstErr == nil {
-		firstErr = err
+	spilled := 0
+	if err := appendLane(coldqueue.LanePriority, prioItems, prioHandles, &prioAppended, &prioDone); err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
+	} else {
+		spilled += len(prioItems)
 	}
-	if err := appendLane(coldqueue.LaneNormal, normItems, normHandles, &normAppended, &normDone); err != nil && firstErr == nil {
-		firstErr = err
+	if err := appendLane(coldqueue.LaneNormal, normItems, normHandles, &normAppended, &normDone); err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
+	} else {
+		spilled += len(normItems)
 	}
-	return firstErr
+	if firstErr == nil && !selfTailOnly {
+		t.tryEvictAfterSpillUnderColdGateLocked(ptr)
+	}
+	return spilled, firstErr
 }
 
 // refillPointerFromCold pops from ColdQueueStore (merge-popping min(Lane0, Lane1))
@@ -607,32 +743,36 @@ func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persisted
 // fills during refill, uninserted items are cleanly preserved (re-appended to
 // LanePriority or retained in inTransitCold) with zero item loss.
 func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey, kHot, minNeed int) error {
+	return t.refillPointerFromColdOpts(ctx, ptr, kHot, minNeed, false)
+}
+
+func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.PointerKey, kHot, minNeed int, strictOrder bool) error {
 	if t.cold == nil {
 		return nil
 	}
 	restoreGen := t.restoreGen.Load()
 	ptrHash := ptr.PointerHash()
 
-	// Determine how many items to refill.
+	// Hydrate and pin ptr in DRAM so concurrent eviction or spilling cannot
+	// race refillPointerFromCold while unlocked PopFIFO/insertBatch run.
 	st := t.stripeOf(ptr)
-	st.mu.Lock()
-	ps := st.ptrs[ptr]
-	needHydrate := (ps == nil || !ps.coldMetaLoaded) && t.coldEvictedPtrCount.Load() > 0
-	st.mu.Unlock()
-	if needHydrate {
-		t.coldGateMu.Lock()
-		if !t.closed.Load() && t.restoreGen.Load() == restoreGen {
-			_, _ = t.hydratePointerUnderColdGateLocked(ptr)
+	if t.coldIdx != nil || t.cold != nil {
+		_, unpin, pinErr := t.pinResidentPointer(ptr, restoreGen)
+		if pinErr != nil {
+			return pinErr
 		}
-		t.coldGateMu.Unlock()
+		if unpin != nil {
+			defer unpin()
+		}
 	}
 
 	st.mu.Lock()
-	ps = st.ptrs[ptr]
+	ps := st.ptrs[ptr]
 	if ps == nil || (ps.coldCount <= 0 && ps.inTransitCount <= 0) {
 		st.mu.Unlock()
 		return nil
 	}
+	strictOrder = strictOrder || ps.sequential
 	need := kHot - ps.hw.Len()
 	if need < minNeed {
 		need = minNeed
@@ -641,7 +781,74 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 		need = 1
 	}
 	parked := ps.parked
+	hwLen := ps.hw.Len()
+	coldFloor := ps.hw.coldFloorMS
+	hasColdFIFO := ps.coldCount > ps.coldWheelCount
 	st.mu.Unlock()
+
+	// Ensure off-heap Arena headroom before popping from cold by spilling OTHER
+	// pointers first, then (if Arena is still tight) spilling ptr's own newer
+	// persisted hot tail strictly after the cold floor while evictPinCount
+	// keeps ptr resident.
+	if t.arena.maxBytes > 0 {
+		minHeadroom := int64(min(need, 16)) * int64(arenaClassSizes[0])
+		if t.arena.AvailableBytes() < minHeadroom {
+			_ = t.spillForArenaHeadroomExcluding(ptr, true)
+			if t.arena.AvailableBytes() < int64(arenaClassSizes[0]) && hwLen > 0 {
+				targetFloor := coldFloor
+				if targetFloor == coldqueue.EmptyWatermarkMS && hasColdFIFO {
+					wm0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+					wm1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+					targetFloor = min(wm0, wm1)
+				}
+				if targetFloor != coldqueue.EmptyWatermarkMS {
+					_, _ = t.spillPointerSelfTail(ptr, t.persistedCommitLSN.Load(), targetFloor, queue.ItemKey{}, false)
+				}
+			}
+		}
+	}
+
+	minUninsertedItem := func(items []coldqueue.ColdItem) (coldqueue.ColdItem, bool) {
+		if len(items) == 0 {
+			return coldqueue.ColdItem{}, false
+		}
+		best := items[0]
+		for i := 1; i < len(items); i++ {
+			ci := items[i]
+			if ci.AtMS < best.AtMS || (ci.AtMS == best.AtMS && ci.ItemIDHash.Less(best.ItemIDHash)) {
+				best = ci
+			}
+		}
+		return best, true
+	}
+
+	isBlockedByArenaLocked := func(psCur *pointerState, inserted int, unins []coldqueue.ColdItem) bool {
+		if psCur == nil {
+			return false
+		}
+		head, hasHead := psCur.hw.PeekMin()
+		if !hasHead {
+			return inserted == 0
+		}
+		if !strictOrder {
+			return false
+		}
+		if psCur.inTransitCount > 0 {
+			return true
+		}
+		if psCur.coldCount > psCur.coldWheelCount && psCur.hw.coldFloorMS != coldqueue.EmptyWatermarkMS {
+			if psCur.hw.coldFloorMS < head.AtMS {
+				return true
+			}
+			if psCur.hw.coldFloorMS == head.AtMS {
+				if best, ok := minUninsertedItem(unins); ok &&
+					(best.AtMS < head.AtMS || (best.AtMS == head.AtMS && best.ItemIDHash.Less(head.ItemIDHash))) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 
 	insertedTotal := 0
 
@@ -890,10 +1097,38 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 			}
 			return pendingInTransit[i].ItemIDHash.Less(pendingInTransit[j].ItemIDHash)
 		})
-		n, full, earlier, _ := insertBatch(pendingInTransit, true)
+		n, full, earlier, uninserted := insertBatch(pendingInTransit, true)
 		insertedTotal += n
 		coldEarlierThanTarget = earlier
-		if full || (insertedTotal >= need && !coldEarlierThanTarget) {
+		if full && len(uninserted) > 0 && t.arena.maxBytes > 0 {
+			_ = t.spillForArenaHeadroomExcluding(ptr, true)
+			n2, full2, earlier2, uninserted2 := insertBatch(uninserted, true)
+			insertedTotal += n2
+			full = full2
+			coldEarlierThanTarget = earlier2
+			uninserted = uninserted2
+			if full && len(uninserted) > 0 && (insertedTotal == 0 || strictOrder) {
+				if best, ok := minUninsertedItem(uninserted); ok {
+					if spilled, _ := t.spillPointerSelfTail(ptr, t.persistedCommitLSN.Load(), best.AtMS, best.ItemIDHash, strictOrder); spilled > 0 {
+						n3, full3, earlier3, uninserted3 := insertBatch(uninserted, true)
+						insertedTotal += n3
+						full = full3
+						coldEarlierThanTarget = earlier3
+						uninserted = uninserted3
+					}
+				}
+			}
+		}
+		if full {
+			st.mu.Lock()
+			blocked := isBlockedByArenaLocked(st.ptrs[ptr], insertedTotal, uninserted)
+			st.mu.Unlock()
+			if blocked {
+				return queue.ErrArenaFull
+			}
+			return nil
+		}
+		if insertedTotal >= need && !coldEarlierThanTarget {
 			return nil
 		}
 	}
@@ -1205,6 +1440,25 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 		n, full, earlier, uninserted := insertBatch(validPopped, true)
 		insertedTotal += n
 		coldEarlierThanTarget = earlier
+		if full && len(uninserted) > 0 && popErr == nil && t.arena.maxBytes > 0 {
+			_ = t.spillForArenaHeadroomExcluding(ptr, true)
+			n2, full2, earlier2, uninserted2 := insertBatch(uninserted, true)
+			insertedTotal += n2
+			full = full2
+			coldEarlierThanTarget = earlier2
+			uninserted = uninserted2
+			if full && len(uninserted) > 0 && (insertedTotal == 0 || strictOrder) {
+				if best, ok := minUninsertedItem(uninserted); ok {
+					if spilled, _ := t.spillPointerSelfTail(ptr, t.persistedCommitLSN.Load(), best.AtMS, best.ItemIDHash, strictOrder); spilled > 0 {
+						n3, full3, earlier3, uninserted3 := insertBatch(uninserted, true)
+						insertedTotal += n3
+						full = full3
+						coldEarlierThanTarget = earlier3
+						uninserted = uninserted3
+					}
+				}
+			}
+		}
 
 		if popErr != nil {
 			// Every popped item from this interrupted PopFIFO has been registered
@@ -1424,9 +1678,17 @@ func (t *Table) refillPointerFromCold(ctx context.Context, ptr queue.PointerKey,
 					t.emitEvents(reEvents)
 				}()
 				activePopped = nil
-				return reappendErr
+				if reappendErr != nil {
+					return reappendErr
+				}
 			}
 			activePopped = nil
+			st.mu.Lock()
+			blocked := isBlockedByArenaLocked(st.ptrs[ptr], insertedTotal, uninserted)
+			st.mu.Unlock()
+			if blocked {
+				return queue.ErrArenaFull
+			}
 			return nil
 		}
 		activePopped = nil

@@ -153,29 +153,45 @@ func (t *Table) writeShallowSpillUnderColdGateLocked(ptrHash coldqueue.PointerHa
 }
 
 // minShallowTombSafeLSN returns the minimum tombstone LSN still potentially
-// needed by any live Pebble 'q' shallow cold FIFO pointer across all stripes,
-// or 0 when zero shallow cold FIFO pointers exist.
+// needed by any live Pebble 'q' shallow cold FIFO pointer across both resident
+// stripes and evicted pointers, or 0 when zero shallow cold FIFO pointers exist
+// and the conservative evicted floor has been cleared.
 func (t *Table) minShallowTombSafeLSN() uint64 {
-	if t.shallowColdPtrCount.Load() <= 0 {
-		return 0
-	}
 	var minLSN uint64
-	for i := range t.stripes {
-		st := &t.stripes[i]
-		st.mu.Lock()
-		for _, ps := range st.ptrs {
-			if ps.coldStorageTier == ColdStorageTierPebble && ps.coldFIFOCount() > 0 {
-				lsn := ps.shallowTombSafeLSN
-				if lsn == 0 {
-					lsn = 1
-				}
-				if minLSN == 0 || lsn < minLSN {
-					minLSN = lsn
+	fold := func(v uint64) {
+		if v > 0 && (minLSN == 0 || v < minLSN) {
+			minLSN = v
+		}
+	}
+	readEvicted := func() uint64 {
+		v := t.evictedShallowTombSafeLSNAtomic.Load()
+		if v == 0 && t.evictedShallowPtrCount.Load() > 0 {
+			v = 1
+		}
+		return v
+	}
+	// Sample the evicted floor BEFORE scanning DRAM stripes (guards against
+	// hydration moving the sole shallow pointer into DRAM followed by a reset)
+	// and again AFTER scanning DRAM stripes (guards against eviction moving
+	// the sole shallow pointer out of DRAM).
+	fold(readEvicted())
+	if t.shallowColdPtrCount.Load() > 0 {
+		for i := range t.stripes {
+			st := &t.stripes[i]
+			st.mu.Lock()
+			for _, ps := range st.ptrs {
+				if ps.coldStorageTier == ColdStorageTierPebble && ps.coldFIFOCount() > 0 {
+					lsn := ps.shallowTombSafeLSN
+					if lsn == 0 {
+						lsn = 1
+					}
+					fold(lsn)
 				}
 			}
+			st.mu.Unlock()
 		}
-		st.mu.Unlock()
 	}
+	fold(readEvicted())
 	return minLSN
 }
 
@@ -740,7 +756,7 @@ func (t *Table) dropShallowFIFOGroupTSUnderColdGateLocked(
 		qi := &qItems[i]
 		ci := &qi.Item
 		ts := coldqueue.GroupTimestampMS(ci.GroupID)
-		preCancel := ptrCanceled && ci.EnqueueLSN <= ptrCancelLSN
+		preCancel := ptrCanceled && ptrCancelLSN <= maxLSN && ci.EnqueueLSN <= ptrCancelLSN
 		if preCancel || (ci.EnqueueLSN <= maxLSN && ts >= startMS && ts <= endMS) {
 			effMut := coldItemMutLSN(ci)
 			if !preCancel {
@@ -818,7 +834,7 @@ func (t *Table) trimDeadShallowFIFOUnderColdGateLocked(
 	for i := range qItems {
 		qi := &qItems[i]
 		ci := qi.Item
-		preCancel := ptrCanceled && ci.EnqueueLSN <= ptrCancelLSN
+		preCancel := ptrCanceled && ptrCancelLSN <= safeLSN && ci.EnqueueLSN <= ptrCancelLSN
 		if preCancel || isDead(&ci) {
 			effMut := coldItemMutLSN(&ci)
 			if !preCancel {

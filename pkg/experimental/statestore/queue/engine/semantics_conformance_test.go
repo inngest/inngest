@@ -1128,7 +1128,10 @@ func TestQueueSemanticsConform(t *testing.T) {
 		if err != nil || !parkedResp.Parked || len(parkedResp.Items) != 0 || parkedResp.WakeAtMS != h.baseMS+qsMaxParkTTLMS {
 			t.Fatalf("expected clamped park wakeAt=%d, got %+v err=%v", h.baseMS+qsMaxParkTTLMS, parkedResp, err)
 		}
-		h.observe("UnclaimAndPark")
+		// UnclaimAndPark commits [OpUnclaim, OpParkBucket] and then spills the
+		// parked pointer's HeadWindow to K_hot = 0 via maybeSpillPointer, so the
+		// observed post-call state follows UnclaimAndPark -> SpillHeadToCold.
+		h.observe("SpillHeadToCold")
 		unclaimParkIdx = len(h.observations) - 1
 
 		// Advance SimClock by 2 ticks (now = 2 >= parkedUntil = 2 and >= expiresAt = 2).

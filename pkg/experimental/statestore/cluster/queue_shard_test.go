@@ -1231,33 +1231,38 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, coldFilesBefore)
 
-		legacyStore := &legacyTagQueueStore{
-			shardStore: fQS,
-			snap:       fQS,
-			tag:        queueengine.SnapshotEngineTagColdIndexV2,
-		}
-		fRep, err := NewReplica(ReplicaConfig{
-			ShardID:           shardID,
-			Kind:              ShardKindQueue,
-			NodeID:            followerID,
-			BootID:            "boot-" + followerID,
-			SelfAddr:          fAddr,
-			Clock:             clk,
-			WALCoord:          fWC,
-			Coordinator:       coord,
-			Transport:         mt.Client(fAddr),
-			Store:             legacyStore,
-			CatchupChunkBytes: 16 << 10,
-		})
-		require.NoError(t, err)
-		t.Cleanup(fRep.Stop)
-		mt.Register(fAddr, fRep.HandleRPC)
-		require.NoError(t, fRep.ApplyTable(ctx, tbl))
+		for _, legacyTag := range []string{
+			queueengine.SnapshotEngineTagColdIndexV2,
+			queueengine.SnapshotEngineTagColdIndexV3,
+		} {
+			legacyStore := &legacyTagQueueStore{
+				shardStore: fQS,
+				snap:       fQS,
+				tag:        legacyTag,
+			}
+			fRep, err := NewReplica(ReplicaConfig{
+				ShardID:           shardID,
+				Kind:              ShardKindQueue,
+				NodeID:            followerID,
+				BootID:            "boot-" + followerID,
+				SelfAddr:          fAddr,
+				Clock:             clk,
+				WALCoord:          fWC,
+				Coordinator:       coord,
+				Transport:         mt.Client(fAddr),
+				Store:             legacyStore,
+				CatchupChunkBytes: 16 << 10,
+			})
+			require.NoError(t, err)
+			mt.Register(fAddr, fRep.HandleRPC)
+			require.NoError(t, fRep.ApplyTable(ctx, tbl))
 
-		catchupFS := sim.NewSimFS(sim.NewRand(96023))
-		err = fRep.RunFullCatchup(ctx, pAddr, catchupFS)
-		require.ErrorIs(t, err, ErrSnapshotEngineMismatch)
-		require.Zero(t, legacyStore.wipeCalls.Load(), "legacy v2 follower must reject v3 snapshot before WipeForInstall")
+			catchupFS := sim.NewSimFS(sim.NewRand(96023))
+			err = fRep.RunFullCatchup(ctx, pAddr, catchupFS)
+			require.ErrorIs(t, err, ErrSnapshotEngineMismatch)
+			require.Zero(t, legacyStore.wipeCalls.Load(), "legacy %s follower must reject v4 snapshot before WipeForInstall", legacyTag)
+			fRep.Stop()
+		}
 
 		// Local cold files and items must remain untouched.
 		coldFilesAfter, err := coldFS.List()
@@ -1273,7 +1278,7 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		require.Equal(t, []byte(localItemID), got.ItemID)
 	})
 
-	t.Run("V3FollowerAcceptsV2PrimaryAndRejectsV4OrMismatchedBackendBeforeWipe", func(t *testing.T) {
+	t.Run("V4FollowerAcceptsV2AndV3PrimaryAndRejectsV5OrMismatchedBackendBeforeWipe", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
 		coord, tbl, shardID, primaryID, followerID := prereqTwoNodeKVTable(t, clk)
@@ -1281,9 +1286,9 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		pAddr := primaryID + ":9000"
 		fAddr := followerID + ":9000"
 
-		// Primary advertises v2 tag (rolling upgrade v2 primary -> v3 follower).
+		// Primary advertises v3 tag (rolling upgrade v3 primary -> v4 follower).
 		_, _, itemIDs := setupPrimaryWithItems(
-			t, ctx, clk, coord, tbl, mt, shardID, primaryID, pAddr, 9611, true, queueengine.SnapshotEngineTagColdIndexV2,
+			t, ctx, clk, coord, tbl, mt, shardID, primaryID, pAddr, 9611, true, queueengine.SnapshotEngineTagColdIndexV3,
 		)
 
 		fQS, _, fWC := openTestQueueShard(t, clk, shardID, 9612, true, func(cfg *QueueShardConfig) {
@@ -1293,8 +1298,9 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		})
 		require.Equal(t, queueengine.SnapshotEngineTagColdIndex, fQS.SnapshotEngineTag())
 		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndex))
+		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndexV3))
 		require.True(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagColdIndexV2))
-		require.False(t, fQS.AcceptsSnapshotEngineTag("coldqueue-odirect+pebbleidx/v4"))
+		require.False(t, fQS.AcceptsSnapshotEngineTag("coldqueue-odirect+pebbleidx/v5"))
 		require.False(t, fQS.AcceptsSnapshotEngineTag(queueengine.SnapshotEngineTagODirectMemIdx))
 
 		fRep, err := NewReplica(ReplicaConfig{
@@ -1319,9 +1325,9 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 		require.False(t, fQS.NeedsCatchup())
 		require.Equal(t, int64(len(itemIDs)), fQS.Table().Stats().BacklogSize)
 
-		// Now test incompatible tags (unknown v4 and mismatched memidx) are rejected BEFORE WipeForInstall.
+		// Now test incompatible tags (unknown v5 and mismatched memidx) are rejected BEFORE WipeForInstall.
 		for idx, badPrimaryTag := range []string{
-			"coldqueue-odirect+pebbleidx/v4",
+			"coldqueue-odirect+pebbleidx/v5",
 			queueengine.SnapshotEngineTagODirectMemIdx,
 		} {
 			clkBad := sim.NewSimClock(time.Unix(1_766_300_000+int64(idx)*1000, 0))
@@ -1357,4 +1363,154 @@ func TestQueueShardCatchupSnapshotEngineTagNegotiation(t *testing.T) {
 			require.Zero(t, spyFollower.wipeCalls.Load(), "incompatible primary tag %q must be rejected before WipeForInstall", badPrimaryTag)
 		}
 	})
+}
+
+// TestQueueShard_FullCatchupV5EvictedReadyAndShallow verifies end-to-end
+// cluster snapshot catchup installing a real v5 0x13 checkpoint containing
+// evicted ready pointers across both ShallowFIFO and ODirect cold tiers.
+func TestQueueShard_FullCatchupV5EvictedReadyAndShallow(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		usePebbleIdx bool
+	}{
+		{name: "PebbleColdIndex", usePebbleIdx: true},
+		{name: "MemColdIndex", usePebbleIdx: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_400_000, 0))
+			coord, tbl, shardID, primaryID, followerID := prereqTwoNodeKVTable(t, clk)
+			mt := NewMemTransport(clk)
+
+			zeroHotCfg := func(cfg *QueueShardConfig) {
+				cfg.MaxKHot = 2
+				cfg.MinKHot = 0
+				cfg.AllowZeroMinKHot = true
+				cfg.MaxHotDRAMBytes = 4 << 10
+				cfg.OverlayBytes = 2 << 20
+			}
+
+			pQS, _, pWC := openTestQueueShard(t, clk, shardID, 9701, tc.usePebbleIdx, zeroHotCfg)
+			fQS, _, fWC := openTestQueueShard(t, clk, shardID, 9702, tc.usePebbleIdx, zeroHotCfg)
+
+			pAddr := primaryID + ":9000"
+			fAddr := followerID + ":9000"
+
+			pRep, err := NewReplica(ReplicaConfig{
+				ShardID:           shardID,
+				NodeID:            primaryID,
+				BootID:            "boot-" + primaryID,
+				SelfAddr:          pAddr,
+				Clock:             clk,
+				WALCoord:          pWC,
+				Coordinator:       coord,
+				Transport:         mt.Client(pAddr),
+				Store:             pQS,
+				CatchupChunkBytes: 16 << 10,
+			})
+			require.NoError(t, err)
+			t.Cleanup(pRep.Stop)
+			mt.Register(pAddr, pRep.HandleRPC)
+
+			fRep, err := NewReplica(ReplicaConfig{
+				ShardID:           shardID,
+				NodeID:            followerID,
+				BootID:            "boot-" + followerID,
+				SelfAddr:          fAddr,
+				Clock:             clk,
+				WALCoord:          fWC,
+				Coordinator:       coord,
+				Transport:         mt.Client(fAddr),
+				Store:             fQS,
+				CatchupChunkBytes: 16 << 10,
+			})
+			require.NoError(t, err)
+			t.Cleanup(fRep.Stop)
+			mt.Register(fAddr, fRep.HandleRPC)
+
+			require.NoError(t, fRep.ApplyTable(ctx, tbl))
+			require.NoError(t, pRep.ApplyTable(ctx, tbl))
+			pRep.OnReportAck(clk.MonoNow(), 30*time.Second, clk.NowMS())
+			require.Equal(t, ModePrimary, pRep.Mode())
+
+			now := clk.NowMS()
+			gid := queueTestGroupID(7)
+
+			// Populate both small (ShallowFIFO) pointers and a large (ODirect) pointer.
+			pShallow1 := queueTestPtr(7, 70, 701)
+			pShallow2 := queueTestPtr(7, 70, 702)
+			pODirect := queueTestPtr(7, 71, 703)
+			smallPayload := []byte("shallow-v5-payload")
+			largePayload := make([]byte, 20<<10) // exceeds DefaultShallowColdMaxBytes (16 KiB)
+			for i := range largePayload {
+				largePayload[i] = byte((i % 251) + 1)
+			}
+
+			type enqSpec struct {
+				ptr     stqueue.PointerKey
+				id      string
+				atMS    int64
+				payload []byte
+			}
+			specs := []enqSpec{
+				{ptr: pShallow1, id: "v5-shallow-1a", atMS: now - 300, payload: smallPayload},
+				{ptr: pShallow1, id: "v5-shallow-1b", atMS: now - 250, payload: smallPayload},
+				{ptr: pShallow2, id: "v5-shallow-2a", atMS: now - 200, payload: smallPayload},
+				{ptr: pODirect, id: "v5-odirect-1a", atMS: now - 100, payload: largePayload},
+			}
+			for _, sp := range specs {
+				require.NoError(t, pQS.WithTable(func(t *queueengine.Table) error {
+					_, opErr := t.Enqueue(ctx, stqueue.EnqueueReq{
+						Pointer: sp.ptr,
+						ItemID:  []byte(sp.id),
+						GroupID: gid,
+						AtMS:    sp.atMS,
+						Payload: sp.payload,
+					})
+					return opErr
+				}))
+			}
+
+			// Flush a real v5 0x13 checkpoint on primary: MinKHot=0 spills all pointers
+			// to cold (both ShallowFIFO and ODirect) and evicts all 3 ready pointers!
+			_, pDur, _, _ := pQS.WALState()
+			require.NoError(t, pQS.FlushForSnapshot(ctx, pDur, 0))
+			pStats := pQS.Table().Stats()
+			require.Equal(t, int64(len(specs)), pStats.BacklogSize)
+			require.Equal(t, int64(0), pStats.HotItemCount)
+			require.Equal(t, int64(len(specs)), pStats.ColdItemCount)
+			require.Equal(t, int64(3), pStats.ReadyPointerCount)
+			require.True(t, pQS.Table().HasEvictedReadyPointers())
+
+			// Run full 2-family snapshot catchup onto follower.
+			catchupFS := sim.NewSimFS(sim.NewRand(9703))
+			require.NoError(t, fRep.RunFullCatchup(ctx, pAddr, catchupFS))
+			require.False(t, fQS.NeedsCatchup())
+			require.GreaterOrEqual(t, fQS.AppliedLSN(), pDur)
+
+			fStats := fQS.Table().Stats()
+			require.Equal(t, pStats.BacklogSize, fStats.BacklogSize)
+			require.Equal(t, pStats.HotItemCount, fStats.HotItemCount)
+			require.Equal(t, pStats.ColdItemCount, fStats.ColdItemCount)
+			require.Equal(t, pStats.ReadyPointerCount, fStats.ReadyPointerCount)
+			require.True(t, fQS.Table().HasEvictedReadyPointers())
+
+			fReady, err := fQS.Table().ReadyPointersErr()
+			require.NoError(t, err)
+			require.Len(t, fReady, 3)
+
+			// Verify every single item (shallow + ODirect) is readable via GetItem on follower.
+			for _, sp := range specs {
+				hash := stqueue.HashItemID([]byte(sp.id))
+				var got stqueue.StoredItem
+				require.NoError(t, fQS.WithTable(func(t *queueengine.Table) error {
+					var gErr error
+					got, gErr = t.GetItem(ctx, hash)
+					return gErr
+				}))
+				require.Equal(t, sp.id, string(got.ItemID))
+				require.Equal(t, sp.payload, got.Payload)
+			}
+		})
+	}
 }

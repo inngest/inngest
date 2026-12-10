@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -128,6 +129,20 @@ func (t *Table) recordPendingWheelDecLocked(ptrHash coldqueue.PointerHash, ptr q
 	t.pendingWheelDecCount.Store(int64(len(t.pendingEvictedWheelDecs)))
 }
 
+// clearPendingEvictedDecsLocked removes any retained FIFO/wheel removal deltas
+// for ptrHash after a pointer cancellation so post-cancel spills are never
+// double-decremented when pending decs later drain. Caller locks coldGateMu.
+func (t *Table) clearPendingEvictedDecsLocked(ptrHash coldqueue.PointerHash) {
+	if t.pendingEvictedFIFODecs != nil {
+		delete(t.pendingEvictedFIFODecs, ptrHash)
+		t.pendingFIFODecCount.Store(int64(len(t.pendingEvictedFIFODecs)))
+	}
+	if t.pendingEvictedWheelDecs != nil {
+		delete(t.pendingEvictedWheelDecs, ptrHash)
+		t.pendingWheelDecCount.Store(int64(len(t.pendingEvictedWheelDecs)))
+	}
+}
+
 // drainPendingWheelDecsUnderColdGateLocked retries all retained wheel removal
 // deltas exactly-once. Entries are deleted only after decEvictedWheelCount
 // succeeds. Caller locks coldGateMu (and MUST NOT hold cmu).
@@ -136,8 +151,16 @@ func (t *Table) drainPendingWheelDecsUnderColdGateLocked(events *[]queue.ReadyEv
 		t.pendingWheelDecCount.Store(0)
 		return nil
 	}
+	keys := make([]coldqueue.PointerHash, 0, len(t.pendingEvictedWheelDecs))
+	for ptrHash := range t.pendingEvictedWheelDecs {
+		keys = append(keys, ptrHash)
+	}
 	var firstErr error
-	for ptrHash, rec := range t.pendingEvictedWheelDecs {
+	for _, ptrHash := range keys {
+		rec, ok := t.pendingEvictedWheelDecs[ptrHash]
+		if !ok {
+			continue
+		}
 		if rec.count <= 0 {
 			delete(t.pendingEvictedWheelDecs, ptrHash)
 			continue
@@ -159,14 +182,18 @@ func (t *Table) drainPendingWheelDecsUnderColdGateLocked(events *[]queue.ReadyEv
 			rec.hasPtr = true
 			t.pendingEvictedWheelDecs[ptrHash] = rec
 		}
+		// Pop before applying so an internal hydratePointerUnderColdGateLocked
+		// on an unhydrated delta cannot reconcile the same delta twice.
+		delete(t.pendingEvictedWheelDecs, ptrHash)
+		t.pendingWheelDecCount.Store(int64(len(t.pendingEvictedWheelDecs)))
 		if dErr := t.decEvictedWheelCountUnderColdGateLocked(rec.ptr, rec.count, events); dErr != nil {
+			t.recordPendingWheelDecLocked(ptrHash, rec.ptr, rec.hasPtr, rec.count)
 			t.recordColdIdxRetryErr(dErr)
 			if firstErr == nil {
 				firstErr = dErr
 			}
 			continue
 		}
-		delete(t.pendingEvictedWheelDecs, ptrHash)
 	}
 	t.pendingWheelDecCount.Store(int64(len(t.pendingEvictedWheelDecs)))
 	return firstErr
@@ -230,9 +257,219 @@ func (t *Table) resolvePointerKeyAt(ptrHash coldqueue.PointerHash, maxValid uint
 	return ptr, ok, nil
 }
 
+// isColdMetaReady reports whether an evicted ColdPointerMeta has ready cold
+// FIFO work that should be indexed in the 's'/'r' ready index.
+func isColdMetaReady(m ColdPointerMeta) bool {
+	return !m.Parked && m.ColdCount > m.ColdWheelCount && m.ColdFloorMS != coldqueue.EmptyWatermarkMS
+}
+
+// isColdMetaShallow reports whether an evicted ColdPointerMeta has live shallow
+// cold FIFO items stored in Pebble 'q'.
+func isColdMetaShallow(m ColdPointerMeta) bool {
+	return m.StorageTier == ColdStorageTierPebble && m.ColdCount > m.ColdWheelCount
+}
+
+func coldMetaFIFOCount(m ColdPointerMeta) int64 {
+	if m.ColdCount <= m.ColdWheelCount {
+		return 0
+	}
+	return m.ColdCount - m.ColdWheelCount
+}
+
+func (t *Table) setEvictedShallowTombSafeLSNLocked(v uint64) {
+	t.evictedShallowTombSafeLSN = v
+	t.evictedShallowTombSafeLSNAtomic.Store(v)
+}
+
+// foldEvictedShallowTombSafeLSNLocked conservatively lowers the table's evicted
+// shallow tombstone GC bound (and any active sweep's minimum) whenever a shallow
+// pointer is evicted to Pebble 'p'. Caller locks coldGateMu.
+func (t *Table) foldEvictedShallowTombSafeLSNLocked(lsn uint64) {
+	if lsn == 0 {
+		lsn = 1
+	}
+	if t.evictedShallowTombSafeLSN == 0 || lsn < t.evictedShallowTombSafeLSN {
+		t.setEvictedShallowTombSafeLSNLocked(lsn)
+	}
+	if t.evictedShallowSweepActive {
+		if t.evictedShallowSweepMinSafeLSN == 0 || lsn < t.evictedShallowSweepMinSafeLSN {
+			t.evictedShallowSweepMinSafeLSN = lsn
+		}
+	}
+}
+
+func (t *Table) resetEvictedShallowSweepLocked() {
+	t.evictedShallowSweepActive = false
+	t.evictedShallowSweepReadyToFlush = false
+	t.evictedShallowSweepHasCursor = false
+	t.evictedShallowSweepCursorL4 = [16]byte{}
+	t.evictedShallowSweepCursorHash = coldqueue.PointerHash{}
+	t.evictedShallowSweepMinSafeLSN = 0
+	t.evictedShallowSweepTargetLSN = 0
+}
+
+type readyIndexTransition struct {
+	readyPtrs            []ColdReadyPtrEntry
+	retireReadyPtrKeys   []ColdReadyPtrKey
+	readyScopes          []ColdReadyScopeEntry
+	retireReadyScopeKeys []ColdReadyScopeKey
+}
+
+// buildReadyIndexTransitionLocked computes the exact single-batch 's' and 'r'
+// writes and retirements for one pointer transition under coldGateMu at
+// (maxValid, aborted), preserving equal-timestamp 'r' ties and never colliding
+// live and retire keys at the same epoch.
+func (t *Table) buildReadyIndexTransitionLocked(
+	scope queue.ScopePath,
+	ptrHash coldqueue.PointerHash,
+	hadOldReady bool,
+	oldMinAtMS int64,
+	hasNewReady bool,
+	newMinAtMS int64,
+	newFIFOCount int64,
+	maxValid uint64,
+	aborted []EpochRange,
+) (readyIndexTransition, error) {
+	if !hadOldReady && !hasNewReady {
+		return readyIndexTransition{}, nil
+	}
+	// In-place count update with unchanged MinAtMS: write ONLY ReadyPtrs so
+	// validateColdSpillBatch never sees the same 's' key in both live and retire
+	// sets at the same epoch, and leave 'r' untouched.
+	if hadOldReady && hasNewReady && newMinAtMS == oldMinAtMS {
+		return readyIndexTransition{
+			readyPtrs: []ColdReadyPtrEntry{{
+				ScopeL4:     scope.L4,
+				MinAtMS:     newMinAtMS,
+				PointerHash: ptrHash,
+				ColdCount:   newFIFOCount,
+			}},
+		}, nil
+	}
+
+	res, err := t.coldIdx.ScanReadyPointersByScope(ColdReadyPtrListOptions{
+		ScopeL4:         scope.L4,
+		Limit:           2,
+		MaxPhysicalKeys: math.MaxInt,
+	}, maxValid, aborted)
+	if err != nil {
+		return readyIndexTransition{}, err
+	}
+	top := res.Entries
+	var tr readyIndexTransition
+
+	switch {
+	case !hadOldReady && hasNewReady:
+		// Insert 's' (eviction): update 'r' only when scope had no live 's' or
+		// newMinAtMS strictly precedes the current scope head.
+		tr.readyPtrs = []ColdReadyPtrEntry{{
+			ScopeL4:     scope.L4,
+			MinAtMS:     newMinAtMS,
+			PointerHash: ptrHash,
+			ColdCount:   newFIFOCount,
+		}}
+		if len(top) == 0 {
+			tr.readyScopes = []ColdReadyScopeEntry{{
+				Scope:   scope,
+				MinAtMS: newMinAtMS,
+			}}
+		} else if newMinAtMS < top[0].MinAtMS {
+			tr.retireReadyScopeKeys = []ColdReadyScopeKey{{
+				MinAtMS: top[0].MinAtMS,
+				ScopeL4: scope.L4,
+			}}
+			tr.readyScopes = []ColdReadyScopeEntry{{
+				Scope:   scope,
+				MinAtMS: newMinAtMS,
+			}}
+		}
+
+	case hadOldReady && !hasNewReady:
+		// Retire 's' (hydrate / cancel / FIFO-emptied): retire 'r' if sole live
+		// 's'; advance 'r' if removing the unique earliest 's'; leave 'r'
+		// untouched on equal-timestamp ties or non-head removals.
+		tr.retireReadyPtrKeys = []ColdReadyPtrKey{{
+			ScopeL4:     scope.L4,
+			MinAtMS:     oldMinAtMS,
+			PointerHash: ptrHash,
+		}}
+		if len(top) == 1 {
+			if top[0].PointerHash == ptrHash && top[0].MinAtMS == oldMinAtMS {
+				tr.retireReadyScopeKeys = []ColdReadyScopeKey{{
+					MinAtMS: top[0].MinAtMS,
+					ScopeL4: scope.L4,
+				}}
+			}
+		} else if len(top) >= 2 {
+			s0, s1 := top[0], top[1]
+			if s0.PointerHash == ptrHash && s0.MinAtMS == oldMinAtMS && s1.MinAtMS > s0.MinAtMS {
+				tr.retireReadyScopeKeys = []ColdReadyScopeKey{{
+					MinAtMS: s0.MinAtMS,
+					ScopeL4: scope.L4,
+				}}
+				tr.readyScopes = []ColdReadyScopeEntry{{
+					Scope:   scope,
+					MinAtMS: s1.MinAtMS,
+				}}
+			}
+		}
+
+	case hadOldReady && hasNewReady:
+		// Move 's' to a strictly different newMinAtMS: retire old 's', write new
+		// 's', and retire+rewrite 'r' only when the scope's minimum changes.
+		tr.retireReadyPtrKeys = []ColdReadyPtrKey{{
+			ScopeL4:     scope.L4,
+			MinAtMS:     oldMinAtMS,
+			PointerHash: ptrHash,
+		}}
+		tr.readyPtrs = []ColdReadyPtrEntry{{
+			ScopeL4:     scope.L4,
+			MinAtMS:     newMinAtMS,
+			PointerHash: ptrHash,
+			ColdCount:   newFIFOCount,
+		}}
+		if len(top) == 0 {
+			tr.readyScopes = []ColdReadyScopeEntry{{
+				Scope:   scope,
+				MinAtMS: newMinAtMS,
+			}}
+		} else {
+			oldHead := top[0].MinAtMS
+			var hasOther bool
+			var otherMin int64
+			if top[0].PointerHash == ptrHash && top[0].MinAtMS == oldMinAtMS {
+				if len(top) >= 2 {
+					hasOther = true
+					otherMin = top[1].MinAtMS
+				}
+			} else {
+				hasOther = true
+				otherMin = top[0].MinAtMS
+			}
+			newHead := newMinAtMS
+			if hasOther && otherMin < newHead {
+				newHead = otherMin
+			}
+			if newHead != oldHead {
+				tr.retireReadyScopeKeys = []ColdReadyScopeKey{{
+					MinAtMS: oldHead,
+					ScopeL4: scope.L4,
+				}}
+				tr.readyScopes = []ColdReadyScopeEntry{{
+					Scope:   scope,
+					MinAtMS: newHead,
+				}}
+			}
+		}
+	}
+
+	return tr, nil
+}
+
 // isPointerEvictableLocked reports whether ps can be evicted from DRAM st.ptrs
-// & ptrReg into ColdIndex ('h'/'p'). Evicts only Cold-Wheel-only non-ready,
-// non-parked, non-sequential pointers with zero hot/in-flight work and no
+// & ptrReg into ColdIndex ('h'/'p', and 's'/'r' when ready cold FIFO exists).
+// Evicts cold-backed (wheel, shallow 'q', ODirect FIFO, or mixed) non-parked,
+// non-sequential, non-finalize pointers with zero hot/in-flight work and no
 // pending sequential claims or pending cancellations.
 // Caller locks st.mu.
 func (t *Table) isPointerEvictableLocked(st *stripe, ps *pointerState) bool {
@@ -242,13 +479,19 @@ func (t *Table) isPointerEvictableLocked(st *stripe, ps *pointerState) bool {
 	if !ps.coldMetaLoaded {
 		return false
 	}
-	if ps.coldCount <= 0 || ps.coldCount != ps.coldWheelCount {
+	if ps.evictPinCount != 0 {
+		return false
+	}
+	if ps.coldCount <= 0 {
 		return false
 	}
 	if ps.hw.Len() != 0 || ps.l0Count != 0 || ps.inProgCount != 0 || ps.provisionalCount != 0 || ps.inTransitCount != 0 {
 		return false
 	}
-	if ps.parked || ps.isReady || ps.sequential {
+	if ps.parked || ps.sequential {
+		return false
+	}
+	if queue.IsFinalizePointer(ps.ptr) {
 		return false
 	}
 	if _, hasPendingSeq := st.pendingSeqClaim[ps.ptr]; hasPendingSeq {
@@ -261,13 +504,15 @@ func (t *Table) isPointerEvictableLocked(st *stripe, ps *pointerState) bool {
 }
 
 // tryEvictPointerUnderColdGateLocked attempts to evict ptr from DRAM into
-// ColdIndex ('h'/'p') as a single atomic ownership change:
+// ColdIndex ('h'/'p' plus 's'/'r' when ready cold FIFO exists) as a single
+// atomic ownership change:
 //  1. Snapshot ps and its stateRev under st.mu.
-//  2. Stage 'h'+'p' at an unpublished epoch (> currentSpillEpoch).
+//  2. Stage 'h'+'p' (+ 's'/'r' when ready) via one WriteSpillBatch at an
+//     unpublished epoch (> currentSpillEpoch).
 //  3. Re-acquire st.mu and verify the exact pointer instance, stateRev, full
 //     eligibility, and zero pending cancellation.
 //  4. On match, publish stagedEpoch and move ownership + gauges in one critical
-//     section; on mismatch, abort stagedEpoch so the staged record stays invisible.
+//     section (without emitting ReadyEventEmpty); on mismatch, abort stagedEpoch.
 //
 // Caller locks coldGateMu (and MUST NOT hold cmu or st.mu).
 func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, error) {
@@ -283,26 +528,55 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 	}
 	snapPS := ps
 	snapRev := ps.stateRev
+	shallowSafeLSN := ps.shallowTombSafeLSN
+	if ps.coldStorageTier == ColdStorageTierPebble && ps.coldFIFOCount() > 0 && shallowSafeLSN == 0 {
+		shallowSafeLSN = 1
+	}
 	meta := ColdPointerMeta{
-		Pointer:           ptr,
-		PointerHash:       ptr.PointerHash(),
-		ColdCount:         ps.coldCount,
-		ColdWheelCount:    ps.coldWheelCount,
-		ColdFloorMS:       ps.hw.coldFloorMS,
-		ColdTailMaxAtMS:   ps.hw.coldTailMaxAtMS,
-		ColdWheelMinAtMS:  ps.coldWheelMinAtMS,
-		Parked:            ps.parked,
-		WakeAtMS:          ps.wakeAtMS,
-		LastUnparkedAtMS:  ps.lastUnparkedAtMS,
-		Sequential:        ps.sequential,
-		StorageTier:       ps.coldStorageTier,
-		ShallowFIFOBytes:  ps.shallowFIFOBytes,
-		NormPoppedMaxAtMS: ps.normPoppedMaxAtMS,
+		Pointer:            ptr,
+		PointerHash:        ptr.PointerHash(),
+		ColdCount:          ps.coldCount,
+		ColdWheelCount:     ps.coldWheelCount,
+		ColdFloorMS:        ps.hw.coldFloorMS,
+		ColdTailMaxAtMS:    ps.hw.coldTailMaxAtMS,
+		ColdWheelMinAtMS:   ps.coldWheelMinAtMS,
+		Parked:             ps.parked,
+		WakeAtMS:           ps.wakeAtMS,
+		LastUnparkedAtMS:   ps.lastUnparkedAtMS,
+		Sequential:         ps.sequential,
+		StorageTier:        ps.coldStorageTier,
+		ShallowFIFOBytes:   ps.shallowFIFOBytes,
+		NormPoppedMaxAtMS:  ps.normPoppedMaxAtMS,
+		ShallowTombSafeLSN: shallowSafeLSN,
 	}
 	st.mu.Unlock()
 
+	metaReady := isColdMetaReady(meta)
+	metaShallow := isColdMetaShallow(meta)
+	metaFIFOCount := coldMetaFIFOCount(meta)
+
+	batch := ColdSpillBatch{
+		PtrMetas: []ColdPointerMeta{meta},
+	}
+	if metaReady {
+		maxValid, aborted := t.coldIdxReadState()
+		tr, trErr := t.buildReadyIndexTransitionLocked(
+			ptr.Scope,
+			meta.PointerHash,
+			false, 0,
+			true, meta.ColdFloorMS, metaFIFOCount,
+			maxValid, aborted,
+		)
+		if trErr != nil {
+			return false, trErr
+		}
+		batch.ReadyPtrs = tr.readyPtrs
+		batch.ReadyScopes = tr.readyScopes
+		batch.RetireReadyScopeKeys = tr.retireReadyScopeKeys
+	}
+
 	stageEp := t.allocStagedEpochLocked()
-	if err := t.coldIdx.PutPointerMeta(stageEp, []ColdPointerMeta{meta}); err != nil {
+	if err := t.coldIdx.WriteSpillBatch(stageEp, batch); err != nil {
 		t.abortStagedEpochLocked(stageEp)
 		return false, err
 	}
@@ -315,30 +589,53 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 		return false, nil
 	}
 	// Atomically publish the staged epoch and hand ownership from DRAM -> Pebble.
+	// Do NOT emit ReadyEventEmpty: the pointer remains ready in 's'/'r' on disk.
 	t.publishStagedEpochLocked(stageEp)
+	if cur.isReady {
+		cur.isReady = false
+		cur.lastReadyAwaiting = false
+		cur.lastReadyLeaseUntilMS = 0
+		delete(st.readyPtrs, ptr)
+		t.readyPointerCount.Add(-1)
+	}
+	// Publish evicted shallow tombstone floor and evicted shallow gauges BEFORE
+	// clearing resident tier / deleting st.ptrs[ptr] so a concurrent lock-free
+	// minShallowTombSafeLSN() can never observe both resident and evicted
+	// shallow counts at zero while the pointer is still live.
+	if metaShallow {
+		t.foldEvictedShallowTombSafeLSNLocked(max(uint64(1), meta.ShallowTombSafeLSN))
+		t.evictedShallowPtrCount.Add(1)
+		t.evictedShallowItemCount.Add(metaFIFOCount)
+	}
 	cur.setColdStorageTierLocked(t, ColdStorageTierNone)
 	delete(st.ptrs, ptr)
 	t.ptrReg.Unregister(ptr)
 	t.coldEvictedPtrCount.Add(1)
 	t.evictedColdItemCount.Add(meta.ColdCount)
 	t.evictedColdWheelCount.Add(meta.ColdWheelCount)
+	if metaReady {
+		t.evictedReadyPtrCount.Add(1)
+	}
 	t.ptrOwnerSeq.Add(1)
 	t.coldPtrVersionWriteSeq.Add(1)
+	t.readyGen.Add(1)
 	st.mu.Unlock()
+
+	if len(batch.RetireReadyScopeKeys) > 0 {
+		t.recordPendingReadyIdxDeletesLocked(stageEp, nil, batch.RetireReadyScopeKeys)
+	}
 	return true, nil
 }
 
 // hydratePointerUnderColdGateLocked moves an evicted pointer (or an unhydrated
-// DRAM delta pointerState) from Pebble 'p' ownership back to DRAM ownership as
-// one atomic transition:
+// DRAM delta pointerState) from Pebble 'p' (and 's'/'r' when ready) ownership
+// back to DRAM ownership as one atomic transition:
 //  1. Read 'p' at the current published read view.
-//  2. If a CancelPointer targeted ptr while evicted (evictedCancelPending),
-//     retire 'p' (keeping 'h' for wheel records/tombstones), decrement cold
-//     gauges by the canceled pre-cancel count, and preserve any post-cancel
-//     DRAM hot items in ps.
-//  3. Otherwise, stage retirement of 'p' (includeHash=false) at an unpublished
-//     epoch, then publish and merge cold metadata into ps under st.mu while
-//     preserving newer DRAM fields (e.g. LastUnparkedAtMS, hw, l0Count).
+//  2. Stage retirement of 'p' (includeHash=false) plus 's'/'r' retirement/head
+//     shift in ONE WriteSpillBatch at an unpublished epoch.
+//  3. Under st.mu, check evictedCancelPending, publish stageEp, adjust all
+//     evicted gauges, merge cold metadata (preserving newer DRAM fields and
+//     restoring ShallowTombSafeLSN), update readiness, and emit ReadyEvents.
 //
 // Caller locks coldGateMu (and MUST NOT hold cmu or st.mu).
 func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, error) {
@@ -372,26 +669,54 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 		return false, err
 	}
 	if !found {
+		var events []queue.ReadyEvent
 		st.mu.Lock()
 		if ps := st.ptrs[ptr]; ps != nil && !ps.coldMetaLoaded {
 			ps.coldMetaLoaded = true
 			ps.stateRev++
 			t.unhydratedDeltaCount.Add(-1)
+			t.updatePointerReadinessLocked(ps, &events)
 			t.maybePrunePointerLocked(st, ps)
 		}
 		st.mu.Unlock()
+		t.emitEvents(events)
 		return false, nil
 	}
 
+	metaReady := isColdMetaReady(meta)
+	metaShallow := isColdMetaShallow(meta)
+	metaFIFOCount := coldMetaFIFOCount(meta)
+
 	// Stage retirement of 'p' (keep 'h' alive so wheel records & tombstones can
-	// still resolve ptrHash until scrub).
+	// still resolve ptrHash until scrub) together with 's'/'r' retirement in ONE
+	// WriteSpillBatch.
+	batch := ColdSpillBatch{
+		RetirePtrRefs: []ColdPointerKeyRef{{ScopeL4: ptr.Scope.L4, PointerHash: ptrHash}},
+		RetirePtrHash: false,
+	}
+	if metaReady {
+		tr, trErr := t.buildReadyIndexTransitionLocked(
+			ptr.Scope,
+			ptrHash,
+			true, meta.ColdFloorMS,
+			false, 0, 0,
+			maxValid, aborted,
+		)
+		if trErr != nil {
+			return false, trErr
+		}
+		batch.RetireReadyPtrKeys = tr.retireReadyPtrKeys
+		batch.ReadyScopes = tr.readyScopes
+		batch.RetireReadyScopeKeys = tr.retireReadyScopeKeys
+	}
+
 	stageEp := t.allocStagedEpochLocked()
-	ref := ColdPointerKeyRef{ScopeL4: ptr.Scope.L4, PointerHash: ptrHash}
-	if err := t.coldIdx.MarkPointerMetaDeleted(stageEp, []ColdPointerKeyRef{ref}, false); err != nil {
+	if err := t.coldIdx.WriteSpillBatch(stageEp, batch); err != nil {
 		t.abortStagedEpochLocked(stageEp)
 		return false, err
 	}
 
+	var events []queue.ReadyEvent
 	st.mu.Lock()
 	ps := st.ptrs[ptr]
 	if ps != nil && ps.coldMetaLoaded {
@@ -409,9 +734,16 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	t.coldEvictedPtrCount.Add(-1)
 	t.evictedColdItemCount.Add(-meta.ColdCount)
 	t.evictedColdWheelCount.Add(-meta.ColdWheelCount)
+	if metaReady {
+		t.evictedReadyPtrCount.Add(-1)
+	}
 	t.coldPtrVersionWriteSeq.Add(1)
 
 	if hasPendingCancel {
+		if metaShallow {
+			t.evictedShallowPtrCount.Add(-1)
+			t.evictedShallowItemCount.Add(-metaFIFOCount)
+		}
 		// All meta.ColdCount items in 'p' predate cancelLSN (an unhydrated delta
 		// cannot spill before hydration), so subtract them from global gauges and
 		// keep any post-cancel hot/inProg items already in ps untouched.
@@ -428,10 +760,17 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 			if wasUnhydrated {
 				t.unhydratedDeltaCount.Add(-1)
 			}
+			t.updatePointerReadinessLocked(ps, &events)
 			t.maybePrunePointerLocked(st, ps)
 		}
 		t.ptrOwnerSeq.Add(1)
+		t.readyGen.Add(1)
 		st.mu.Unlock()
+		t.clearPendingEvictedDecsLocked(ptrHash)
+		if len(batch.RetireReadyPtrKeys) > 0 || len(batch.RetireReadyScopeKeys) > 0 {
+			t.recordPendingReadyIdxDeletesLocked(stageEp, batch.RetireReadyPtrKeys, batch.RetireReadyScopeKeys)
+		}
+		t.emitEvents(events)
 		return true, nil
 	}
 
@@ -447,13 +786,20 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	}
 
 	// Merge cold base fields into ps while preserving any newer DRAM changes.
+	// Restore resident shallowTombSafeLSN and increment shallowColdPtrCount
+	// BEFORE decrementing evictedShallowPtrCount so concurrent lock-free
+	// minShallowTombSafeLSN() never sees both counts at zero.
 	ps.coldCount += meta.ColdCount
 	ps.coldWheelCount += meta.ColdWheelCount
 	if ps.coldStorageTier == ColdStorageTierNone && meta.StorageTier != ColdStorageTierNone {
-		ps.setColdStorageTierLocked(t, meta.StorageTier)
-		if meta.StorageTier == ColdStorageTierPebble && ps.shallowTombSafeLSN == 0 {
-			ps.shallowTombSafeLSN = 1
+		if meta.StorageTier == ColdStorageTierPebble {
+			ps.shallowTombSafeLSN = max(uint64(1), meta.ShallowTombSafeLSN)
 		}
+		ps.setColdStorageTierLocked(t, meta.StorageTier)
+	}
+	if metaShallow {
+		t.evictedShallowPtrCount.Add(-1)
+		t.evictedShallowItemCount.Add(-metaFIFOCount)
 	}
 	if meta.ShallowFIFOBytes > 0 {
 		ps.shallowFIFOBytes += meta.ShallowFIFOBytes
@@ -480,6 +826,58 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 		ps.parked = true
 		ps.wakeAtMS = meta.WakeAtMS
 	}
+	// Reconcile any retained evicted FIFO/wheel decrements atomically under
+	// st.mu (coldGateMu is already held) BEFORE publishing ps.coldMetaLoaded
+	// and updating readiness so concurrent ClaimBatch/refill/readers never
+	// observe stale counts or shallowFIFOBytes.
+	if rec, ok := t.pendingEvictedFIFODecs[ptrHash]; ok {
+		delete(t.pendingEvictedFIFODecs, ptrHash)
+		t.pendingFIFODecCount.Store(int64(len(t.pendingEvictedFIFODecs)))
+		if rec.itemsDropped > 0 {
+			t.decPointerColdCountLocked(ps, rec.itemsDropped, 0, true)
+		}
+		if ps.coldStorageTier == ColdStorageTierPebble {
+			if rec.shallowEmpty || ps.coldFIFOCount() == 0 {
+				ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+				ps.shallowFIFOBytes = 0
+				ps.shallowTombSafeLSN = 0
+				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+			} else {
+				if rec.shallowBytes > 0 {
+					ps.shallowFIFOBytes = max(int64(0), ps.shallowFIFOBytes-rec.shallowBytes)
+				}
+				if rec.hasShallowFloor {
+					ps.hw.coldFloorMS = rec.shallowFloorMS
+				}
+				if rec.shallowTombSafeTo > ps.shallowTombSafeLSN {
+					ps.shallowTombSafeLSN = rec.shallowTombSafeTo
+				}
+			}
+		} else if ps.coldCount > ps.coldWheelCount {
+			if rec.hasODirectWM {
+				if rec.odirectWM1 == coldqueue.EmptyWatermarkMS {
+					ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+					ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+				}
+				effWM1 := rec.odirectWM1
+				if effWM1 != coldqueue.EmptyWatermarkMS && ps.normPoppedMaxAtMS != emptyColdTailMaxMS && ps.normPoppedMaxAtMS > effWM1 {
+					effWM1 = ps.normPoppedMaxAtMS
+				}
+				ps.hw.coldFloorMS = min(rec.odirectWM0, effWM1)
+			} else if rec.odirectDropped > 0 {
+				st.markColdDirtyLocked(ptrHash)
+			}
+		}
+	}
+	if wrec, ok := t.pendingEvictedWheelDecs[ptrHash]; ok {
+		delete(t.pendingEvictedWheelDecs, ptrHash)
+		t.pendingWheelDecCount.Store(int64(len(t.pendingEvictedWheelDecs)))
+		if wrec.count > 0 {
+			t.decPointerColdCountLocked(ps, 0, wrec.count, true)
+		}
+	}
 	if ps.coldCount > 0 {
 		st.markColdDirtyLocked(ptrHash)
 	}
@@ -487,9 +885,85 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	if wasUnhydrated {
 		t.unhydratedDeltaCount.Add(-1)
 	}
+	t.updatePointerReadinessLocked(ps, &events)
+	t.maybePrunePointerLocked(st, ps)
 	t.ptrOwnerSeq.Add(1)
+	t.readyGen.Add(1)
 	st.mu.Unlock()
+
+	if len(batch.RetireReadyPtrKeys) > 0 || len(batch.RetireReadyScopeKeys) > 0 {
+		t.recordPendingReadyIdxDeletesLocked(stageEp, batch.RetireReadyPtrKeys, batch.RetireReadyScopeKeys)
+	}
+	t.emitEvents(events)
 	return true, nil
+}
+
+// pinResidentPointer ensures ptr is hydrated (if evicted or an unhydrated DRAM
+// delta) and increments ps.evictPinCount under st.mu so concurrent background
+// eviction or pruning cannot remove st.ptrs[ptr] across unlocked L0 promotion,
+// cold refill, and claim staging. Callers MUST NOT hold coldGateMu, cmu, or
+// st.mu, and MUST invoke the returned unpin func (when non-nil) via defer.
+func (t *Table) pinResidentPointer(ptr queue.PointerKey, restoreGen uint64) (*pointerState, func(), error) {
+	st := t.stripeOf(ptr)
+	makeUnpin := func(pinnedPS *pointerState) func() {
+		return func() {
+			st.mu.Lock()
+			if pinnedPS.evictPinCount > 0 {
+				pinnedPS.evictPinCount--
+			}
+			if st.ptrs[ptr] == pinnedPS {
+				t.maybePrunePointerLocked(st, pinnedPS)
+			}
+			st.mu.Unlock()
+		}
+	}
+
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		st.mu.Lock()
+		ps := st.ptrs[ptr]
+		if ps != nil && ps.coldMetaLoaded {
+			ps.evictPinCount++
+			st.mu.Unlock()
+			return ps, makeUnpin(ps), nil
+		}
+		needHydrate := t.coldIdx != nil && ((ps == nil && t.coldEvictedPtrCount.Load() > 0) || (ps != nil && !ps.coldMetaLoaded))
+		st.mu.Unlock()
+		if !needHydrate {
+			return nil, nil, nil
+		}
+
+		t.coldGateMu.Lock()
+		var hydErr error
+		if t.closed.Load() || t.restoreGen.Load() != restoreGen {
+			t.coldGateMu.Unlock()
+			return nil, nil, nil
+		}
+		_, hydErr = t.hydratePointerUnderColdGateLocked(ptr)
+		if hydErr == nil && !t.closed.Load() && t.restoreGen.Load() == restoreGen {
+			// Acquire the pin under coldGateMu -> st.mu so no concurrent
+			// eviction can re-evict ptr between hydration and pinning.
+			st.mu.Lock()
+			ps = st.ptrs[ptr]
+			if ps != nil && ps.coldMetaLoaded {
+				ps.evictPinCount++
+				st.mu.Unlock()
+				t.coldGateMu.Unlock()
+				return ps, makeUnpin(ps), nil
+			}
+			stillUnhydrated := ps != nil && !ps.coldMetaLoaded
+			st.mu.Unlock()
+			if !stillUnhydrated {
+				t.coldGateMu.Unlock()
+				return nil, nil, nil
+			}
+		}
+		t.coldGateMu.Unlock()
+		if hydErr != nil {
+			return nil, nil, hydErr
+		}
+	}
+	return nil, nil, nil
 }
 
 // hydrateAllPendingDeltasUnderColdGateLocked hydrates every DRAM pointerState
@@ -519,7 +993,8 @@ func (t *Table) hydrateAllPendingDeltasUnderColdGateLocked() error {
 }
 
 // evictEligibleColdPointersUnderColdGateLocked sweeps DRAM stripes and evicts
-// up to maxCount eligible Cold-Wheel-only pointers into ColdIndex ('h'/'p').
+// up to maxCount eligible cold-backed pointers (wheel, shallow FIFO, ODirect
+// FIFO, or mixed) into ColdIndex ('h'/'p', plus 's'/'r' when ready).
 // When maxCount <= 0, all eligible pointers are evicted.
 // Caller locks coldGateMu (off cmu).
 func (t *Table) evictEligibleColdPointersUnderColdGateLocked(maxCount int) (int, error) {
@@ -690,13 +1165,15 @@ func (t *Table) decEvictedWheelCountUnderColdGateLocked(ptr queue.PointerKey, de
 }
 
 // cancelEvictedPointerUnderColdGateLocked retires Pebble 'p' (keeping 'h' for
-// wheel records/tombstones) and decrements cold gauges for a CancelPointer that
-// targeted an evicted/delta pointer. Safe to retry and race-safe against
-// concurrent hydration or post-cancel enqueues.
+// wheel records/tombstones) and 's'/'r' ready-index records in ONE atomic
+// WriteSpillBatch and decrements cold gauges for a CancelPointer that targeted
+// an evicted/delta pointer. Safe to retry and race-safe against concurrent
+// hydration or post-cancel enqueues.
 // Caller locks coldGateMu (off cmu).
 func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, ptrHash coldqueue.PointerHash, cancelLSN uint64) error {
 	if t.coldIdx == nil {
 		t.clearEvictedPtrCancelPendingIfAtMost(ptrHash, cancelLSN)
+		t.clearPendingEvictedDecsLocked(ptrHash)
 		return nil
 	}
 	pendingLSN, hasPending := t.peekEvictedPtrCancelPending(ptrHash)
@@ -713,6 +1190,7 @@ func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, pt
 		}
 		if !ok {
 			t.clearEvictedPtrCancelPendingIfAtMost(ptrHash, pendingLSN)
+			t.clearPendingEvictedDecsLocked(ptrHash)
 			return nil
 		}
 		ptr = resolved
@@ -729,6 +1207,7 @@ func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, pt
 	if !found {
 		// 'p' was already retired or never evicted; clear pending cancel and
 		// mark any post-cancel delta as loaded.
+		var events []queue.ReadyEvent
 		st := t.stripeOf(ptr)
 		st.mu.Lock()
 		t.clearEvictedPtrCancelPendingIfAtMost(ptrHash, pendingLSN)
@@ -736,25 +1215,59 @@ func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, pt
 			ps.coldMetaLoaded = true
 			ps.stateRev++
 			t.unhydratedDeltaCount.Add(-1)
+			t.updatePointerReadinessLocked(ps, &events)
 			t.maybePrunePointerLocked(st, ps)
 		}
 		st.mu.Unlock()
+		t.clearPendingEvictedDecsLocked(ptrHash)
+		t.emitEvents(events)
 		return nil
 	}
 
+	metaReady := isColdMetaReady(meta)
+	metaShallow := isColdMetaShallow(meta)
+	metaFIFOCount := coldMetaFIFOCount(meta)
+
+	batch := ColdSpillBatch{
+		RetirePtrRefs: []ColdPointerKeyRef{{ScopeL4: ptr.Scope.L4, PointerHash: ptrHash}},
+		RetirePtrHash: false,
+	}
+	if metaReady {
+		tr, trErr := t.buildReadyIndexTransitionLocked(
+			ptr.Scope,
+			ptrHash,
+			true, meta.ColdFloorMS,
+			false, 0, 0,
+			maxValid, aborted,
+		)
+		if trErr != nil {
+			return trErr
+		}
+		batch.RetireReadyPtrKeys = tr.retireReadyPtrKeys
+		batch.ReadyScopes = tr.readyScopes
+		batch.RetireReadyScopeKeys = tr.retireReadyScopeKeys
+	}
+
 	stageEp := t.allocStagedEpochLocked()
-	ref := ColdPointerKeyRef{ScopeL4: ptr.Scope.L4, PointerHash: ptrHash}
-	if err := t.coldIdx.MarkPointerMetaDeleted(stageEp, []ColdPointerKeyRef{ref}, false); err != nil {
+	if err := t.coldIdx.WriteSpillBatch(stageEp, batch); err != nil {
 		t.abortStagedEpochLocked(stageEp)
 		return err
 	}
 
+	var events []queue.ReadyEvent
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
 	t.publishStagedEpochLocked(stageEp)
 	t.coldEvictedPtrCount.Add(-1)
 	t.evictedColdItemCount.Add(-meta.ColdCount)
 	t.evictedColdWheelCount.Add(-meta.ColdWheelCount)
+	if metaReady {
+		t.evictedReadyPtrCount.Add(-1)
+	}
+	if metaShallow {
+		t.evictedShallowPtrCount.Add(-1)
+		t.evictedShallowItemCount.Add(-metaFIFOCount)
+	}
 	t.coldItemCount.Add(-meta.ColdCount)
 	t.backlogSize.Add(-meta.ColdCount)
 	t.coldPtrVersionWriteSeq.Add(1)
@@ -767,10 +1280,454 @@ func (t *Table) cancelEvictedPointerUnderColdGateLocked(ptr queue.PointerKey, pt
 		}
 		ps.stateRev++
 		t.unhydratedDeltaCount.Add(-1)
+		t.updatePointerReadinessLocked(ps, &events)
 		t.maybePrunePointerLocked(st, ps)
 	}
 	t.ptrOwnerSeq.Add(1)
+	t.readyGen.Add(1)
 	st.mu.Unlock()
+	t.clearPendingEvictedDecsLocked(ptrHash)
+
+	if len(batch.RetireReadyPtrKeys) > 0 || len(batch.RetireReadyScopeKeys) > 0 {
+		t.recordPendingReadyIdxDeletesLocked(stageEp, batch.RetireReadyPtrKeys, batch.RetireReadyScopeKeys)
+	}
+	t.emitEvents(events)
+	return nil
+}
+
+type droppedColdFIFODelta struct {
+	ptr               queue.PointerKey
+	hasPtr            bool
+	itemsDropped      int64
+	shallowDropped    int64
+	shallowBytes      int64
+	hasShallowFloor   bool
+	shallowFloorMS    int64
+	shallowEmpty      bool
+	odirectDropped    int64
+	hasODirectWM      bool
+	odirectWM0        int64
+	odirectWM1        int64
+	shallowTombSafeTo uint64
+}
+
+func (t *Table) recordPendingFIFODecLocked(ptrHash coldqueue.PointerHash, delta droppedColdFIFODelta) {
+	if delta.itemsDropped <= 0 {
+		return
+	}
+	if t.pendingEvictedFIFODecs == nil {
+		t.pendingEvictedFIFODecs = make(map[coldqueue.PointerHash]droppedColdFIFODelta)
+	}
+	cur := t.pendingEvictedFIFODecs[ptrHash]
+	cur.itemsDropped += delta.itemsDropped
+	cur.shallowDropped += delta.shallowDropped
+	cur.shallowBytes += delta.shallowBytes
+	cur.odirectDropped += delta.odirectDropped
+	if delta.hasPtr {
+		cur.ptr = delta.ptr
+		cur.hasPtr = true
+	}
+	if delta.hasShallowFloor {
+		cur.hasShallowFloor = true
+		cur.shallowFloorMS = delta.shallowFloorMS
+		cur.shallowEmpty = delta.shallowEmpty
+	}
+	if delta.hasODirectWM {
+		cur.hasODirectWM = true
+		cur.odirectWM0 = delta.odirectWM0
+		cur.odirectWM1 = delta.odirectWM1
+	}
+	if delta.shallowTombSafeTo > cur.shallowTombSafeTo {
+		cur.shallowTombSafeTo = delta.shallowTombSafeTo
+	}
+	t.pendingEvictedFIFODecs[ptrHash] = cur
+	t.pendingFIFODecCount.Store(int64(len(t.pendingEvictedFIFODecs)))
+}
+
+// drainPendingFIFODecsUnderColdGateLocked retries all retained FIFO removal
+// deltas whose underlying 'q' or ODirect records were already consumed when
+// evicted metadata update failed with a retryable error. Caller locks coldGateMu.
+func (t *Table) drainPendingFIFODecsUnderColdGateLocked(events *[]queue.ReadyEvent) error {
+	if len(t.pendingEvictedFIFODecs) == 0 {
+		t.pendingFIFODecCount.Store(0)
+		return nil
+	}
+	keys := make([]coldqueue.PointerHash, 0, len(t.pendingEvictedFIFODecs))
+	for ptrHash := range t.pendingEvictedFIFODecs {
+		keys = append(keys, ptrHash)
+	}
+	var firstErr error
+	for _, ptrHash := range keys {
+		rec, ok := t.pendingEvictedFIFODecs[ptrHash]
+		if !ok {
+			continue
+		}
+		if rec.itemsDropped <= 0 {
+			delete(t.pendingEvictedFIFODecs, ptrHash)
+			continue
+		}
+		if !rec.hasPtr {
+			ptr, ok, rErr := t.resolvePointerKey(ptrHash)
+			if rErr != nil {
+				t.recordColdIdxRetryErr(rErr)
+				if firstErr == nil {
+					firstErr = rErr
+				}
+				continue
+			}
+			if !ok {
+				delete(t.pendingEvictedFIFODecs, ptrHash)
+				continue
+			}
+			rec.ptr = ptr
+			rec.hasPtr = true
+			t.pendingEvictedFIFODecs[ptrHash] = rec
+		}
+		// Refresh live watermarks before applying the retained delta.
+		if rec.odirectDropped > 0 && t.cold != nil {
+			rec.odirectWM0 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+			rec.odirectWM1 = t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+			rec.hasODirectWM = true
+		}
+		if rec.shallowDropped > 0 && t.coldIdx != nil {
+			maxValid, aborted := t.coldIdxReadState()
+			peek, pErr := t.coldIdx.ScanShallowFIFO(ShallowFIFOScanOptions{
+				PointerHash: ptrHash,
+				Lane:        coldqueue.LaneNormal,
+				Limit:       1,
+			}, maxValid, aborted)
+			if pErr != nil {
+				t.recordColdIdxRetryErr(pErr)
+				if firstErr == nil {
+					firstErr = pErr
+				}
+				continue
+			}
+			rec.hasShallowFloor = true
+			if len(peek) == 0 {
+				rec.shallowEmpty = true
+				rec.shallowFloorMS = coldqueue.EmptyWatermarkMS
+			} else {
+				rec.shallowEmpty = false
+				rec.shallowFloorMS = peek[0].Item.AtMS
+			}
+		}
+		// Pop before applying so an internal hydratePointerUnderColdGateLocked
+		// on an unhydrated delta cannot reconcile the same delta twice.
+		delete(t.pendingEvictedFIFODecs, ptrHash)
+		t.pendingFIFODecCount.Store(int64(len(t.pendingEvictedFIFODecs)))
+		if dErr := t.applyDroppedColdFIFOToOwnerUnderColdGateLocked(ptrHash, rec, events); dErr != nil {
+			t.recordPendingFIFODecLocked(ptrHash, rec)
+			t.recordColdIdxRetryErr(dErr)
+			if firstErr == nil {
+				firstErr = dErr
+			}
+			continue
+		}
+	}
+	t.pendingFIFODecCount.Store(int64(len(t.pendingEvictedFIFODecs)))
+	return firstErr
+}
+
+// applyConsumedFIFORemovalUnderColdGateLocked applies a cold FIFO removal delta
+// whose 'q' or ODirect records were already consumed, retaining the delta in
+// pendingEvictedFIFODecs on any ColdIndex error so counts never drift across
+// transient failures or checkpoints. Caller locks coldGateMu.
+func (t *Table) applyConsumedFIFORemovalUnderColdGateLocked(
+	ptrHash coldqueue.PointerHash,
+	delta droppedColdFIFODelta,
+	events *[]queue.ReadyEvent,
+) error {
+	if delta.itemsDropped <= 0 && delta.shallowTombSafeTo == 0 && !delta.hasODirectWM {
+		return nil
+	}
+	err := t.applyDroppedColdFIFOToOwnerUnderColdGateLocked(ptrHash, delta, events)
+	if err != nil {
+		if delta.itemsDropped > 0 {
+			t.recordPendingFIFODecLocked(ptrHash, delta)
+		}
+		t.recordColdIdxRetryErr(err)
+		return err
+	}
+	return nil
+}
+
+// applyDroppedColdFIFOToOwnerUnderColdGateLocked reconciles cold FIFO item
+// drops/trims against whichever tier currently owns ptrHash (DRAM-owned ps,
+// unhydrated delta hydrated first, or Pebble-owned 'p'+'s'+'r').
+// Caller locks coldGateMu (off cmu and st.mu).
+func (t *Table) applyDroppedColdFIFOToOwnerUnderColdGateLocked(
+	ptrHash coldqueue.PointerHash,
+	delta droppedColdFIFODelta,
+	events *[]queue.ReadyEvent,
+) error {
+	if delta.itemsDropped <= 0 && delta.shallowTombSafeTo == 0 && !delta.hasODirectWM {
+		return nil
+	}
+	ptr := delta.ptr
+	if !delta.hasPtr {
+		resolved, ok, rErr := t.resolvePointerKey(ptrHash)
+		if rErr != nil {
+			return rErr
+		}
+		if !ok {
+			return nil
+		}
+		ptr = resolved
+	}
+
+	applyToDRAMLocked := func(st *stripe, ps *pointerState) {
+		if delta.itemsDropped > 0 {
+			t.decPointerColdCountLocked(ps, delta.itemsDropped, 0, true)
+		}
+		if ps.coldStorageTier == ColdStorageTierPebble {
+			if delta.shallowEmpty || ps.coldFIFOCount() == 0 {
+				ps.setColdStorageTierLocked(t, ColdStorageTierNone)
+				ps.shallowFIFOBytes = 0
+				ps.shallowTombSafeLSN = 0
+				ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
+				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+			} else {
+				if delta.shallowBytes > 0 {
+					ps.shallowFIFOBytes = max(int64(0), ps.shallowFIFOBytes-delta.shallowBytes)
+				}
+				if delta.hasShallowFloor {
+					ps.hw.coldFloorMS = delta.shallowFloorMS
+				}
+				if delta.shallowTombSafeTo > ps.shallowTombSafeLSN {
+					ps.shallowTombSafeLSN = delta.shallowTombSafeTo
+				}
+			}
+		} else if ps.coldCount > ps.coldWheelCount {
+			if delta.hasODirectWM {
+				if delta.odirectWM1 == coldqueue.EmptyWatermarkMS {
+					ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
+					ps.normPoppedMaxAtMS = emptyColdTailMaxMS
+				}
+				effWM1 := delta.odirectWM1
+				if effWM1 != coldqueue.EmptyWatermarkMS && ps.normPoppedMaxAtMS != emptyColdTailMaxMS && ps.normPoppedMaxAtMS > effWM1 {
+					effWM1 = ps.normPoppedMaxAtMS
+				}
+				ps.hw.coldFloorMS = min(delta.odirectWM0, effWM1)
+			} else if delta.odirectDropped > 0 {
+				st.markColdDirtyLocked(ptrHash)
+			}
+		}
+		ps.stateRev++
+		t.updatePointerReadinessLocked(ps, events)
+		t.maybePrunePointerLocked(st, ps)
+	}
+
+	st := t.stripeOf(ptr)
+	st.mu.Lock()
+	ps := st.ptrs[ptr]
+	if ps != nil && ps.coldMetaLoaded {
+		applyToDRAMLocked(st, ps)
+		st.mu.Unlock()
+		return nil
+	}
+	hasDelta := ps != nil
+	st.mu.Unlock()
+
+	// Unhydrated DRAM delta: hydrate first, then apply cleanly to DRAM ps.
+	if hasDelta {
+		if _, err := t.hydratePointerUnderColdGateLocked(ptr); err != nil {
+			return err
+		}
+		st.mu.Lock()
+		if ps := st.ptrs[ptr]; ps != nil && ps.coldMetaLoaded {
+			applyToDRAMLocked(st, ps)
+		}
+		st.mu.Unlock()
+		return nil
+	}
+
+	// Pebble-owned (evicted) pointer: update or retire 'p' + 's' + 'r' in ONE
+	// atomic WriteSpillBatch.
+	if t.coldIdx == nil {
+		return nil
+	}
+	if t.hasEvictedPtrCancelPending(ptrHash) {
+		return nil
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	meta, found, err := t.coldIdx.GetPointerMeta(ptr.Scope.L4, ptrHash, maxValid, aborted)
+	if err != nil || !found || meta.ColdCount <= 0 {
+		return err
+	}
+
+	oldReady := isColdMetaReady(meta)
+	oldShallow := isColdMetaShallow(meta)
+	oldFIFOCount := coldMetaFIFOCount(meta)
+	actualFIFO := min(delta.itemsDropped, oldFIFOCount)
+	if actualFIFO < 0 {
+		actualFIFO = 0
+	}
+
+	updated := meta
+	updated.ColdCount -= actualFIFO
+	newFIFOCount := coldMetaFIFOCount(updated)
+	if newFIFOCount <= 0 {
+		updated.ColdCount = updated.ColdWheelCount
+		updated.StorageTier = ColdStorageTierNone
+		updated.ShallowFIFOBytes = 0
+		updated.ShallowTombSafeLSN = 0
+		updated.ColdFloorMS = coldqueue.EmptyWatermarkMS
+		updated.ColdTailMaxAtMS = emptyColdTailMaxMS
+		updated.NormPoppedMaxAtMS = emptyColdTailMaxMS
+	} else if updated.StorageTier == ColdStorageTierPebble {
+		if delta.shallowEmpty {
+			// Defensive: if 'q' is physically empty while ColdCount > ColdWheelCount,
+			// clamp FIFO count to zero so no phantom non-ready count can remain and
+			// 'p' retires cleanly when no wheel items remain.
+			actualFIFO = oldFIFOCount
+			updated.ColdCount = updated.ColdWheelCount
+			newFIFOCount = 0
+			updated.StorageTier = ColdStorageTierNone
+			updated.ShallowFIFOBytes = 0
+			updated.ShallowTombSafeLSN = 0
+			updated.ColdFloorMS = coldqueue.EmptyWatermarkMS
+			updated.ColdTailMaxAtMS = emptyColdTailMaxMS
+			updated.NormPoppedMaxAtMS = emptyColdTailMaxMS
+		} else {
+			if delta.shallowBytes > 0 {
+				updated.ShallowFIFOBytes = max(int64(0), updated.ShallowFIFOBytes-delta.shallowBytes)
+			}
+			if delta.hasShallowFloor {
+				updated.ColdFloorMS = delta.shallowFloorMS
+			}
+			if delta.shallowTombSafeTo > updated.ShallowTombSafeLSN {
+				updated.ShallowTombSafeLSN = delta.shallowTombSafeTo
+			}
+		}
+	} else if delta.hasODirectWM {
+		wm0, wm1 := delta.odirectWM0, delta.odirectWM1
+		if wm1 == coldqueue.EmptyWatermarkMS {
+			updated.ColdTailMaxAtMS = emptyColdTailMaxMS
+			updated.NormPoppedMaxAtMS = emptyColdTailMaxMS
+		}
+		effWM1 := wm1
+		if effWM1 != coldqueue.EmptyWatermarkMS && updated.NormPoppedMaxAtMS != emptyColdTailMaxMS && updated.NormPoppedMaxAtMS > effWM1 {
+			effWM1 = updated.NormPoppedMaxAtMS
+		}
+		updated.ColdFloorMS = min(wm0, effWM1)
+	}
+	if actualFIFO == 0 && updated == meta {
+		return nil
+	}
+
+	retiring := updated.ColdCount <= 0
+	newReady := !retiring && isColdMetaReady(updated)
+	newShallow := !retiring && isColdMetaShallow(updated)
+	var oldShallowItems, newShallowItems int64
+	if oldShallow {
+		oldShallowItems = oldFIFOCount
+	}
+	if newShallow {
+		newShallowItems = newFIFOCount
+	}
+
+	var batch ColdSpillBatch
+	if retiring {
+		batch.RetirePtrRefs = []ColdPointerKeyRef{{ScopeL4: ptr.Scope.L4, PointerHash: ptrHash}}
+		batch.RetirePtrHash = false
+	} else {
+		batch.PtrMetas = []ColdPointerMeta{updated}
+	}
+	tr, trErr := t.buildReadyIndexTransitionLocked(
+		ptr.Scope,
+		ptrHash,
+		oldReady, meta.ColdFloorMS,
+		newReady, updated.ColdFloorMS, newFIFOCount,
+		maxValid, aborted,
+	)
+	if trErr != nil {
+		return trErr
+	}
+	batch.ReadyPtrs = tr.readyPtrs
+	batch.RetireReadyPtrKeys = tr.retireReadyPtrKeys
+	batch.ReadyScopes = tr.readyScopes
+	batch.RetireReadyScopeKeys = tr.retireReadyScopeKeys
+
+	stageEp := t.allocStagedEpochLocked()
+	if err := t.coldIdx.WriteSpillBatch(stageEp, batch); err != nil {
+		t.abortStagedEpochLocked(stageEp)
+		return err
+	}
+
+	st.mu.Lock()
+	if t.hasEvictedPtrCancelPending(ptrHash) {
+		st.mu.Unlock()
+		t.abortStagedEpochLocked(stageEp)
+		return nil
+	}
+	if psCur := st.ptrs[ptr]; psCur != nil && psCur.coldMetaLoaded {
+		// Defensive: became DRAM-owned concurrently (cannot happen under coldGateMu).
+		applyToDRAMLocked(st, psCur)
+		st.mu.Unlock()
+		t.abortStagedEpochLocked(stageEp)
+		return nil
+	}
+
+	t.publishStagedEpochLocked(stageEp)
+	if actualFIFO > 0 {
+		t.evictedColdItemCount.Add(-actualFIFO)
+		t.coldItemCount.Add(-actualFIFO)
+		t.backlogSize.Add(-actualFIFO)
+	}
+	if oldReady && !newReady {
+		t.evictedReadyPtrCount.Add(-1)
+		if t.observer != nil && events != nil && st.ptrs[ptr] == nil {
+			*events = append(*events, queue.ReadyEvent{
+				Kind:    queue.ReadyEventEmpty,
+				Pointer: ptr,
+			})
+		}
+	} else if !oldReady && newReady {
+		t.evictedReadyPtrCount.Add(1)
+	}
+	if oldShallow && !newShallow {
+		t.evictedShallowPtrCount.Add(-1)
+	} else if !oldShallow && newShallow {
+		t.evictedShallowPtrCount.Add(1)
+	}
+	if deltaShallowItems := newShallowItems - oldShallowItems; deltaShallowItems != 0 {
+		t.evictedShallowItemCount.Add(deltaShallowItems)
+	}
+	if retiring {
+		t.coldEvictedPtrCount.Add(-1)
+		if psCur := st.ptrs[ptr]; psCur != nil && !psCur.coldMetaLoaded {
+			if meta.LastUnparkedAtMS > psCur.lastUnparkedAtMS {
+				psCur.lastUnparkedAtMS = meta.LastUnparkedAtMS
+			}
+			if meta.Sequential {
+				psCur.sequential = true
+			}
+			if meta.Parked && !psCur.parked {
+				psCur.parked = true
+				psCur.wakeAtMS = meta.WakeAtMS
+			}
+			psCur.coldMetaLoaded = true
+			psCur.stateRev++
+			t.unhydratedDeltaCount.Add(-1)
+			t.updatePointerReadinessLocked(psCur, events)
+			t.maybePrunePointerLocked(st, psCur)
+		}
+		t.ptrOwnerSeq.Add(1)
+	}
+	if !retiring && !delta.hasODirectWM && delta.odirectDropped > 0 && newFIFOCount > 0 {
+		st.markColdDirtyLocked(ptrHash)
+	}
+	if oldReady || newReady {
+		t.readyGen.Add(1)
+	}
+	t.coldPtrVersionWriteSeq.Add(1)
+	st.mu.Unlock()
+
+	if len(batch.RetireReadyPtrKeys) > 0 || len(batch.RetireReadyScopeKeys) > 0 {
+		t.recordPendingReadyIdxDeletesLocked(stageEp, batch.RetireReadyPtrKeys, batch.RetireReadyScopeKeys)
+	}
 	return nil
 }
 

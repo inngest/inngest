@@ -166,6 +166,7 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			shOpts.ArenaMaxBytes = o.TableOptions.ArenaMaxBytes
 			shOpts.MaxKHot = o.TableOptions.MaxKHot
 			shOpts.MinKHot = o.TableOptions.MinKHot
+			shOpts.AllowZeroMinKHot = o.TableOptions.AllowZeroMinKHot
 			shOpts.L0SlotMaxBytes = o.TableOptions.L0SlotMaxBytes
 			shOpts.MaxParkTTLMS = o.TableOptions.MaxParkTTLMS
 			shOpts.PoisonOnFree = o.TableOptions.PoisonOnFree
@@ -188,7 +189,26 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 
 	// register the ready buckets before workers start so they can claim
 	// recovered work without waiting for an enqueue.
-	lb.table.SyncReadyHub(hub)
+	if err := lb.table.SyncReadyHubErr(hub); err != nil {
+		if lb.shard != nil {
+			_ = lb.shard.Close()
+		} else if lb.table != nil {
+			_ = lb.table.Close()
+		}
+		if lb.coldIdx != nil {
+			_ = lb.coldIdx.Close()
+		}
+		if lb.cold != nil {
+			_ = lb.cold.Close()
+		}
+		if lb.walCoord != nil {
+			_ = lb.walCoord.Close()
+		}
+		if lb.wal != nil {
+			_ = lb.wal.Close()
+		}
+		return nil, fmt.Errorf("ssqueue: sync ready hub: %w", err)
+	}
 
 	lb.wg.Add(1)
 	go lb.maintenanceLoop()
@@ -342,7 +362,7 @@ func (b *LocalBackend) ReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent,
 			return nil, err
 		}
 	}
-	return b.table.ReadyPointers(), nil
+	return b.table.ReadyPointersErr()
 }
 
 func (b *LocalBackend) MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error {

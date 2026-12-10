@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -190,6 +191,19 @@ func (a *Arena) ReservedBytes() int64 {
 // FinalizeOnEmpty run that is not yet Finalizing).
 func (a *Arena) FinalizeReservedBytes() int64 {
 	return a.finalizeReserved.Load()
+}
+
+// AvailableBytes returns the remaining off-heap capacity bytes available below
+// maxBytes (or math.MaxInt64 when unbounded).
+func (a *Arena) AvailableBytes() int64 {
+	if a.maxBytes <= 0 {
+		return math.MaxInt64
+	}
+	used := a.allocBytes.Load() + a.reservedBytes.Load() + a.finalizeReserved.Load()
+	if used >= a.maxBytes {
+		return 0
+	}
+	return a.maxBytes - used
 }
 
 // TryReserveFinalizeBytes atomically reserves delta bytes for a newly tracked

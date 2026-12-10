@@ -276,8 +276,11 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		if opts.MaxKHot > 0 {
 			qCfg.MaxKHot = opts.MaxKHot
 		}
-		if opts.MinKHot > 0 {
+		if opts.MinKHot > 0 || opts.AllowZeroMinKHot {
 			qCfg.MinKHot = opts.MinKHot
+		}
+		if opts.AllowZeroMinKHot {
+			qCfg.AllowZeroMinKHot = true
 		}
 		if opts.L0SlotMaxBytes > 0 {
 			qCfg.L0SlotMaxBytes = opts.L0SlotMaxBytes
@@ -1627,8 +1630,9 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		}
 		var events []stqueue.ReadyEvent
 		err = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
-			events = qTbl.ReadyPointers()
-			return nil
+			var rErr error
+			events, rErr = qTbl.ReadyPointersErr()
+			return rErr
 		})
 		var truncated bool
 		if err = recheckRead(ms, termBefore, err); err != nil {

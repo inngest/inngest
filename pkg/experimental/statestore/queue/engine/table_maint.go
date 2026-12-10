@@ -367,6 +367,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	if wErr := t.drainPendingWheelDecsUnderColdGateLocked(&allEvents); wErr != nil {
 		recordErr(wErr)
 	}
+	if fErr := t.drainPendingFIFODecsUnderColdGateLocked(&allEvents); fErr != nil {
+		recordErr(fErr)
+	}
 	persistedLSN := t.persistedCommitLSN.Load()
 
 	type dirtyPtr struct {
@@ -412,7 +415,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 
 	// 1. Trim dead head prefixes on dirty cold FIFO pointers (strictly gated on
 	//    persistedCommitLSN so unpersisted commits never physically drop data).
-	if (hasMaint || t.shallowColdEnabled || t.shallowColdPtrCount.Load() > 0) && persistedLSN > 0 && len(dirty) > 0 {
+	if (hasMaint || t.shallowColdEnabled || t.shallowColdPtrCount.Load() > 0 || t.evictedShallowPtrCount.Load() > 0) && persistedLSN > 0 && len(dirty) > 0 {
 		for _, dp := range dirty {
 			if err := ctx.Err(); err != nil {
 				recordErr(err)
@@ -420,6 +423,44 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			}
 			st := &t.stripes[dp.stripeIdx]
 			ptr, hasPtr := t.ptrReg.Lookup(dp.ptrHash)
+			var curTier ColdStorageTier
+			if hasPtr {
+				st.mu.Lock()
+				ps := st.ptrs[ptr]
+				needHydrate := ps != nil && !ps.coldMetaLoaded
+				hasDRAM := ps != nil
+				if ps != nil {
+					curTier = ps.coldStorageTier
+				}
+				st.mu.Unlock()
+				if needHydrate {
+					if _, hErr := t.hydratePointerUnderColdGateLocked(ptr); hErr != nil {
+						if isRetryableColdIdxErr(hErr) {
+							t.recordColdIdxRetryErr(hErr)
+						} else {
+							t.recordColdIdxFatalErr(hErr)
+						}
+						recordErr(hErr)
+						continue
+					}
+					st.mu.Lock()
+					ps = st.ptrs[ptr]
+					hasDRAM = ps != nil
+					stillUnhydrated := ps != nil && !ps.coldMetaLoaded
+					if ps != nil {
+						curTier = ps.coldStorageTier
+					} else {
+						curTier = ColdStorageTierNone
+					}
+					st.mu.Unlock()
+					if stillUnhydrated {
+						continue
+					}
+				}
+				if !hasDRAM {
+					hasPtr = false
+				}
+			}
 			if !hasPtr {
 				if t.coldEvictedPtrCount.Load() > 0 && t.coldIdx != nil {
 					maxValid, aborted := t.coldIdxReadState()
@@ -431,17 +472,102 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 							recordErr(mErr)
 							continue
 						} else if hasMeta && meta.ColdCount > 0 {
-							// Live evicted Cold-Wheel-only pointer: skip FIFO drop.
-							// Clear its coldDirtyPtrs entry once no Cold-FIFO lanes exist so
-							// dirty evicted wheel pointers cannot starve TrimDeadHead's 64-ptr cap.
-							if meta.ColdCount == meta.ColdWheelCount &&
-								t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LanePriority) == coldqueue.EmptyWatermarkMS &&
-								t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LaneNormal) == coldqueue.EmptyWatermarkMS {
-								st.mu.Lock()
-								if st.coldDirtyGen == dp.dirtyGen {
-									delete(st.coldDirtyPtrs, dp.ptrHash)
+							// Live evicted pointer: handle wheel-only vs FIFO tiers.
+							if meta.ColdCount == meta.ColdWheelCount {
+								// Clear its coldDirtyPtrs entry once no Cold-FIFO lanes exist so
+								// dirty evicted wheel pointers cannot starve TrimDeadHead's 64-ptr cap.
+								if t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LanePriority) == coldqueue.EmptyWatermarkMS &&
+									t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LaneNormal) == coldqueue.EmptyWatermarkMS {
+									st.mu.Lock()
+									if st.coldDirtyGen == dp.dirtyGen {
+										delete(st.coldDirtyPtrs, dp.ptrHash)
+									}
+									st.mu.Unlock()
 								}
-								st.mu.Unlock()
+								continue
+							}
+							if meta.StorageTier == ColdStorageTierPebble {
+								safeTrimLSN := min(persistedLSN, t.appliedLSN.Load())
+								if safeTrimLSN == 0 {
+									continue
+								}
+								trimmed, trimmedBytes, newFloorMS, shallowEmpty, sErr := t.trimDeadShallowFIFOUnderColdGateLocked(ePtr, dp.ptrHash, safeTrimLSN)
+								if sErr != nil {
+									if isRetryableColdIdxErr(sErr) {
+										t.recordColdIdxRetryErr(sErr)
+									} else {
+										t.recordColdIdxFatalErr(sErr)
+									}
+									recordErr(sErr)
+									continue
+								}
+								stats.FIFOItemsTrimmed += int(trimmed)
+								applyErr := t.applyConsumedFIFORemovalUnderColdGateLocked(dp.ptrHash, droppedColdFIFODelta{
+									ptr:               ePtr,
+									hasPtr:            true,
+									itemsDropped:      trimmed,
+									shallowDropped:    trimmed,
+									shallowBytes:      trimmedBytes,
+									hasShallowFloor:   true,
+									shallowFloorMS:    newFloorMS,
+									shallowEmpty:      shallowEmpty,
+									shallowTombSafeTo: safeTrimLSN + 1,
+								}, &allEvents)
+								if applyErr != nil {
+									recordErr(applyErr)
+									continue
+								}
+								if shallowEmpty || (trimmed == 0 && t.tombstones.MaxDeadLSN() <= safeTrimLSN) {
+									st.mu.Lock()
+									if st.coldDirtyGen == dp.dirtyGen {
+										delete(st.coldDirtyPtrs, dp.ptrHash)
+									}
+									st.mu.Unlock()
+								}
+								continue
+							}
+							if hasMaint {
+								isDead := t.makePointerCopyCheckUpTo(ePtr, persistedLSN)
+								ts0, err0 := maintStore.TrimDeadHead(ctx, t.vshard, dp.ptrHash, coldqueue.LanePriority, 4096, isDead)
+								recordMaintErr(err0)
+								ts1, err1 := maintStore.TrimDeadHead(ctx, t.vshard, dp.ptrHash, coldqueue.LaneNormal, 4096, isDead)
+								recordMaintErr(err1)
+								trimmed := ts0.ItemsTrimmed + ts1.ItemsTrimmed
+								stats.FIFOItemsTrimmed += trimmed
+								stats.BlocksFreed += ts0.BlocksFreed + ts1.BlocksFreed
+								allDelKeys = appendColdIndexDeleteKeys(allDelKeys, ts0.TrimmedKeys)
+								allDelKeys = appendColdIndexDeleteKeys(allDelKeys, ts1.TrimmedKeys)
+								newWM0 := t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LanePriority)
+								newWM1 := t.cold.ColdWatermarkMS(t.vshard, dp.ptrHash, coldqueue.LaneNormal)
+								effWM1 := newWM1
+								if effWM1 != coldqueue.EmptyWatermarkMS && meta.NormPoppedMaxAtMS != emptyColdTailMaxMS && meta.NormPoppedMaxAtMS > effWM1 {
+									effWM1 = meta.NormPoppedMaxAtMS
+								}
+								effFloor := min(newWM0, effWM1)
+								var applyErr error
+								if trimmed > 0 || effFloor != meta.ColdFloorMS {
+									applyErr = t.applyConsumedFIFORemovalUnderColdGateLocked(dp.ptrHash, droppedColdFIFODelta{
+										ptr:            ePtr,
+										hasPtr:         true,
+										itemsDropped:   int64(trimmed),
+										odirectDropped: int64(trimmed),
+										hasODirectWM:   true,
+										odirectWM0:     newWM0,
+										odirectWM1:     newWM1,
+									}, &allEvents)
+									if applyErr != nil {
+										recordErr(applyErr)
+									}
+								}
+								if applyErr == nil &&
+									((newWM0 == coldqueue.EmptyWatermarkMS && newWM1 == coldqueue.EmptyWatermarkMS) ||
+										(trimmed == 0 && err0 == nil && err1 == nil && t.tombstones.MaxDeadLSN() <= persistedLSN)) {
+									st.mu.Lock()
+									if st.coldDirtyGen == dp.dirtyGen {
+										delete(st.coldDirtyPtrs, dp.ptrHash)
+									}
+									st.mu.Unlock()
+								}
 							}
 							continue
 						}
@@ -477,13 +603,6 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 				}
 				continue
 			}
-
-			st.mu.Lock()
-			var curTier ColdStorageTier
-			if ps := st.ptrs[ptr]; ps != nil {
-				curTier = ps.coldStorageTier
-			}
-			st.mu.Unlock()
 
 			if curTier == ColdStorageTierPebble && t.coldIdx != nil {
 				// Clamp trim/advance watermark to appliedLSN captured BEFORE
@@ -641,32 +760,17 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 			if n <= 0 {
 				continue
 			}
-			ptr, ok, rErr := t.resolvePointerKey(ptrHash)
-			if rErr != nil {
-				recordErr(rErr)
-				continue
-			}
-			if !ok {
-				continue
-			}
 			newWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
 			newWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
-			st := t.stripeOf(ptr)
-			st.mu.Lock()
-			if ps := st.ptrs[ptr]; ps != nil && ps.coldMetaLoaded {
-				t.decPointerColdCountLocked(ps, n, 0, true)
-				ps.stateRev++
-				if ps.coldCount > ps.coldWheelCount {
-					if newWM1 == coldqueue.EmptyWatermarkMS {
-						ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
-						ps.normPoppedMaxAtMS = emptyColdTailMaxMS
-					}
-					ps.hw.coldFloorMS = min(newWM0, ps.effectiveNormalWatermarkMS(newWM1))
-				}
-				t.updatePointerReadinessLocked(ps, &allEvents)
-				t.maybePrunePointerLocked(st, ps)
+			if dErr := t.applyConsumedFIFORemovalUnderColdGateLocked(ptrHash, droppedColdFIFODelta{
+				itemsDropped:   n,
+				odirectDropped: n,
+				hasODirectWM:   true,
+				odirectWM0:     newWM0,
+				odirectWM1:     newWM1,
+			}, &allEvents); dErr != nil {
+				recordErr(dErr)
 			}
-			st.mu.Unlock()
 		}
 		for ptrHash, n := range dStats.DroppedWheelByPtr {
 			if n <= 0 {
@@ -683,6 +787,130 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	}
 
 	t.queuePendingIdxDeletesLocked(allDelKeys)
+
+	// 3b. Conservative evictedShallowTombSafeLSN reset & bounded cursor-resumable
+	//     sweep so evicted shallow 'q' pointers never pin tombstone GC forever
+	//     while strictly advancing only after a full sweep + durable Flush.
+	if t.evictedShallowPtrCount.Load() == 0 {
+		t.resetEvictedShallowSweepLocked()
+		if t.evictedShallowTombSafeLSN > 0 &&
+			t.unscrubbedDropLSN.Load() == 0 &&
+			!t.hasPendingColdOps.Load() &&
+			!t.hasPendingIdxDeletes.Load() {
+			t.setEvictedShallowTombSafeLSNLocked(0)
+		}
+	} else if t.coldIdx != nil && walOldestRetainedLSN > 0 && persistedLSN > 0 && ctx.Err() == nil &&
+		(t.evictedShallowTombSafeLSN == 0 || t.evictedShallowTombSafeLSN < walOldestRetainedLSN) {
+		safeTrimLSN := min(persistedLSN, t.appliedLSN.Load())
+		if safeTrimLSN > 0 {
+			const evictedShallowSweepBatch = 64
+			if !t.evictedShallowSweepActive {
+				t.evictedShallowSweepActive = true
+				t.evictedShallowSweepReadyToFlush = false
+				t.evictedShallowSweepHasCursor = false
+				t.evictedShallowSweepCursorL4 = [16]byte{}
+				t.evictedShallowSweepCursorHash = coldqueue.PointerHash{}
+				t.evictedShallowSweepMinSafeLSN = 0
+				t.evictedShallowSweepTargetLSN = safeTrimLSN + 1
+			}
+			if !t.evictedShallowSweepReadyToFlush {
+				maxValid, aborted := t.coldIdxReadState()
+				metas, hasMore, lErr := t.coldIdx.ListPointerMetaAll(ColdPointerListAllOptions{
+					HasCursor:              t.evictedShallowSweepHasCursor,
+					CursorAfterScopeL4:     t.evictedShallowSweepCursorL4,
+					CursorAfterPointerHash: t.evictedShallowSweepCursorHash,
+					Limit:                  evictedShallowSweepBatch,
+				}, maxValid, aborted)
+				if lErr != nil {
+					recordErr(lErr)
+					if !(t.closed.Load() && errors.Is(lErr, ErrColdIndexClosed)) {
+						t.recordColdIdxRetryErr(lErr)
+					}
+				} else {
+					var stepErr error
+					for _, pm := range metas {
+						if err := ctx.Err(); err != nil {
+							stepErr = err
+							recordErr(err)
+							break
+						}
+						if isColdMetaShallow(pm) {
+							curPtrSafe := pm.ShallowTombSafeLSN
+							targetPtrSafe := safeTrimLSN + 1
+							if curPtrSafe < targetPtrSafe {
+								trimmed, trimmedBytes, newFloorMS, shallowEmpty, sErr := t.trimDeadShallowFIFOUnderColdGateLocked(pm.Pointer, pm.PointerHash, safeTrimLSN)
+								if sErr != nil {
+									if isRetryableColdIdxErr(sErr) {
+										t.recordColdIdxRetryErr(sErr)
+									} else {
+										t.recordColdIdxFatalErr(sErr)
+									}
+									recordErr(sErr)
+									stepErr = sErr
+									break
+								}
+								stats.FIFOItemsTrimmed += int(trimmed)
+								applyErr := t.applyConsumedFIFORemovalUnderColdGateLocked(pm.PointerHash, droppedColdFIFODelta{
+									ptr:               pm.Pointer,
+									hasPtr:            true,
+									itemsDropped:      trimmed,
+									shallowDropped:    trimmed,
+									shallowBytes:      trimmedBytes,
+									hasShallowFloor:   true,
+									shallowFloorMS:    newFloorMS,
+									shallowEmpty:      shallowEmpty,
+									shallowTombSafeTo: targetPtrSafe,
+								}, &allEvents)
+								if applyErr != nil {
+									recordErr(applyErr)
+									stepErr = applyErr
+									break
+								}
+								if !shallowEmpty {
+									if t.evictedShallowSweepMinSafeLSN == 0 || targetPtrSafe < t.evictedShallowSweepMinSafeLSN {
+										t.evictedShallowSweepMinSafeLSN = targetPtrSafe
+									}
+								}
+							} else {
+								if t.evictedShallowSweepMinSafeLSN == 0 || curPtrSafe < t.evictedShallowSweepMinSafeLSN {
+									t.evictedShallowSweepMinSafeLSN = curPtrSafe
+								}
+							}
+						}
+						t.evictedShallowSweepHasCursor = true
+						t.evictedShallowSweepCursorL4 = pm.Pointer.Scope.L4
+						t.evictedShallowSweepCursorHash = pm.PointerHash
+					}
+					if stepErr == nil && (!hasMore || len(metas) == 0) {
+						t.evictedShallowSweepReadyToFlush = true
+					}
+				}
+			}
+			if t.evictedShallowSweepReadyToFlush {
+				if flushErr := t.coldIdx.Flush(ctx); flushErr != nil {
+					recordErr(flushErr)
+					if !(t.closed.Load() && errors.Is(flushErr, ErrColdIndexClosed)) {
+						t.recordColdIdxRetryErr(flushErr)
+					}
+				} else {
+					if t.evictedShallowPtrCount.Load() == 0 {
+						if t.unscrubbedDropLSN.Load() == 0 && !t.hasPendingColdOps.Load() && !t.hasPendingIdxDeletes.Load() {
+							t.setEvictedShallowTombSafeLSNLocked(0)
+						}
+					} else {
+						newBound := t.evictedShallowSweepMinSafeLSN
+						if newBound == 0 {
+							newBound = t.evictedShallowSweepTargetLSN
+						}
+						if newBound > t.evictedShallowTombSafeLSN {
+							t.setEvictedShallowTombSafeLSNLocked(newBound)
+						}
+					}
+					t.resetEvictedShallowSweepLocked()
+				}
+			}
+		}
+	}
 
 	// 4. O(1) unscrubbed drop clearance when cold is completely empty BOTH now
 	//    AND at the latest durable 0x13 checkpoint cut (t.ckptColdItemCount == 0).

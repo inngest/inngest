@@ -654,29 +654,51 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		t.coldGateMu.Lock()
 		st.mu.Lock()
 		var curTier ColdStorageTier
-		if psCur := st.ptrs[req.Pointer]; psCur != nil {
+		psCur := st.ptrs[req.Pointer]
+		needMetaTier := (psCur == nil || !psCur.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
+		if psCur != nil {
 			curTier = psCur.coldStorageTier
 		}
 		st.mu.Unlock()
-		if curTier == ColdStorageTierPebble && t.coldIdx != nil {
-			shallowItems, err = t.peekShallowFIFOUnderColdGateLocked(ptrHash, coldFromMS, req.UntilMS)
-		} else if ciStore, ok := t.cold.(coldInspectionStore); ok {
-			prioItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LanePriority, coldFromMS, req.UntilMS, maxItems, isStale)
-			if err == nil {
-				normItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LaneNormal, coldFromMS, req.UntilMS, normLimit, isStale)
+		if needMetaTier {
+			maxValid, aborted := t.coldIdxReadState()
+			meta, found, mErr := t.coldIdx.GetPointerMeta(req.Pointer.Scope.L4, ptrHash, maxValid, aborted)
+			if mErr != nil {
+				if t.closed.Load() && errors.Is(mErr, ErrColdIndexClosed) {
+					err = queue.ErrClosed
+				} else {
+					err = mErr
+				}
+			} else if found {
+				if curTier == ColdStorageTierNone {
+					curTier = meta.StorageTier
+				}
+				if meta.ColdWheelCount > 0 {
+					hasColdWheel = true
+				}
 			}
-			// LaneNormal is non-decreasing in AtMS, but separate spill batches
-			// sharing the exact same AtMS can be ordered arbitrarily by
-			// ItemIDHash. When a timestamp tie straddles the page boundary,
-			// fetch all live post-cursor items at that tied timestamp so
-			// (AtMS, ItemIDHash) keyset pagination never skips tied items.
-			if err == nil && maxItems < math.MaxInt && len(normItems) > maxItems && normItems[maxItems].AtMS == normItems[maxItems-1].AtMS {
-				tieAtMS := normItems[maxItems-1].AtMS
-				tied, tErr := ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LaneNormal, tieAtMS, tieAtMS, math.MaxInt, isStale)
-				if tErr != nil {
-					err = tErr
-				} else if len(tied) > 0 {
-					normItems = append(normItems, tied...)
+		}
+		if err == nil {
+			if curTier == ColdStorageTierPebble && t.coldIdx != nil {
+				shallowItems, err = t.peekShallowFIFOUnderColdGateLocked(ptrHash, coldFromMS, req.UntilMS)
+			} else if ciStore, ok := t.cold.(coldInspectionStore); ok {
+				prioItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LanePriority, coldFromMS, req.UntilMS, maxItems, isStale)
+				if err == nil {
+					normItems, err = ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LaneNormal, coldFromMS, req.UntilMS, normLimit, isStale)
+				}
+				// LaneNormal is non-decreasing in AtMS, but separate spill batches
+				// sharing the exact same AtMS can be ordered arbitrarily by
+				// ItemIDHash. When a timestamp tie straddles the page boundary,
+				// fetch all live post-cursor items at that tied timestamp so
+				// (AtMS, ItemIDHash) keyset pagination never skips tied items.
+				if err == nil && maxItems < math.MaxInt && len(normItems) > maxItems && normItems[maxItems].AtMS == normItems[maxItems-1].AtMS {
+					tieAtMS := normItems[maxItems-1].AtMS
+					tied, tErr := ciStore.PeekFIFO(ctx, t.vshard, ptrHash, coldqueue.LaneNormal, tieAtMS, tieAtMS, math.MaxInt, isStale)
+					if tErr != nil {
+						err = tErr
+					} else if len(tied) > 0 {
+						normItems = append(normItems, tied...)
+					}
 				}
 			}
 		}
@@ -765,7 +787,7 @@ func (t *Table) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection, boo
 
 		var hasColdBase bool
 		var coldMeta ColdPointerMeta
-		if needColdBase {
+		if needColdBase && !t.hasEvictedPtrCancelPending(ptrHash) {
 			maxValid, aborted := t.coldIdxReadState()
 			if meta, found, err := t.coldIdx.GetPointerMeta(ptr.Scope.L4, ptrHash, maxValid, aborted); err == nil && found && (meta.ColdCount > 0 || meta.Parked) {
 				hasColdBase = true
@@ -919,7 +941,9 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 		var ahead int64
 		exact := true
 		if ps := st.ptrs[item.Pointer]; ps != nil {
-			if ps.coldCount > 0 && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && ps.hw.coldFloorMS < item.AtMS {
+			if !ps.coldMetaLoaded {
+				exact = false
+			} else if ps.coldCount > 0 && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && ps.hw.coldFloorMS < item.AtMS {
 				exact = false
 			}
 			ps.hw.ForEach(func(e hotEntry) bool {
@@ -1331,7 +1355,7 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 			return queue.ScopeStatsResp{}, err
 		}
 		for _, pm := range evicted {
-			if pm.ColdCount <= 0 && !pm.Parked {
+			if (pm.ColdCount <= 0 && !pm.Parked) || t.hasEvictedPtrCancelPending(pm.PointerHash) {
 				continue
 			}
 			if hs, inHot := hotSeen[pm.Pointer]; inHot {
@@ -1503,7 +1527,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 			return nil, err
 		}
 		for _, pm := range evicted {
-			if pm.ColdCount <= 0 && !pm.Parked {
+			if (pm.ColdCount <= 0 && !pm.Parked) || t.hasEvictedPtrCancelPending(pm.PointerHash) {
 				continue
 			}
 			coldMinAt := int64(0)
@@ -1558,64 +1582,440 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 	return lastOut, nil
 }
 
-// ReadyPointers returns a snapshot of all currently ready, non-parked,
-// non-paused pointers across the 256 stripes with their MinAtMS, Count,
-// resolved hierarchical Priority, and provisional-lease state.
-func (t *Table) ReadyPointers() []queue.ReadyEvent {
+// scanAllEvictedReadyCandidates paginates ColdIndex.ScanReadyCandidates across
+// all evicted ready scopes/pointers under a consistent (maxValid, aborted) read
+// view, retrying briefly on transient ErrColdIndexDraining before surfacing
+// persistent errors. Caller MUST NOT hold cmu, st.mu, or trackerMu.
+func (t *Table) scanAllEvictedReadyCandidates(applyPauseFilter bool) ([]ColdReadyCandidate, error) {
+	if t.coldIdx == nil {
+		return nil, nil
+	}
+	const maxDrainRetries = 4
+	var skipScope func(queue.ScopePath) bool
+	if applyPauseFilter {
+		skipScope = func(sc queue.ScopePath) bool {
+			return t.scopeCtrl.IsPointerPaused(queue.PointerKey{Scope: sc})
+		}
+	}
+	for drainAttempt := 0; ; drainAttempt++ {
+		maxValid, aborted := t.coldIdxReadState()
+		var out []ColdReadyCandidate
+		opts := ColdReadyScanOptions{
+			MaxScopes:           256,
+			MaxPointersPerScope: math.MaxInt,
+			MaxTotalPointers:    256,
+			MaxPhysicalKeys:     4096,
+			SkipScope:           skipScope,
+		}
+		var err error
+		for {
+			var res ColdReadyScanResult
+			res, err = t.coldIdx.ScanReadyCandidates(opts, maxValid, aborted)
+			if err != nil {
+				break
+			}
+			out = append(out, res.Candidates...)
+			if res.Exhausted || !res.HasNextCursor {
+				break
+			}
+			opts.HasCursor = true
+			opts.AfterMinAtMS = res.NextAfterMinAtMS
+			opts.AfterScopeL4 = res.NextAfterScopeL4
+			opts.HasPtrCursor = res.HasNextPtrCursor
+			opts.AfterPtrMinAtMS = res.NextAfterPtrMinAtMS
+			opts.AfterPointerHash = res.NextAfterPointerHash
+			opts.ResumeStage = res.NextResumeStage
+			opts.BeforeEpoch = res.NextBeforeEpoch
+			opts.ResumeColdCount = res.NextResumeColdCount
+			opts.ResumeSpillEpoch = res.NextResumeSpillEpoch
+		}
+		if err == nil {
+			return out, nil
+		}
+		if errors.Is(err, ErrColdIndexDraining) && drainAttempt+1 < maxDrainRetries {
+			runtime.Gosched()
+			continue
+		}
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return nil, queue.ErrClosed
+		}
+		return nil, err
+	}
+}
+
+type readyHotEntryRec struct {
+	idx                     int // -1 if not appended to out
+	coldMetaLoaded          bool
+	suppressed              bool // parked, paused, or sequential-busy in DRAM
+	deltaBacklog            int64
+	provisionalCount        int64
+	provisionalLeaseUntilMS int64
+}
+
+func (t *Table) collectDRAMReadyAndDeltas() ([]queue.ReadyEvent, map[queue.PointerKey]readyHotEntryRec) {
 	var out []queue.ReadyEvent
+	hotIdx := make(map[queue.PointerKey]readyHotEntryRec)
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
-			if !ps.isReady || ps.parked {
+			paused := t.scopeCtrl.IsPointerPaused(ptr)
+			seqBusy := ps.sequential && ps.inProgCount > 0
+			suppressed := ps.parked || paused || seqBusy
+			if ps.isReady && !suppressed && ps.canBeReady() {
+				if minAt, hasMin := ps.minHotOrColdAtMS(); hasMin {
+					idx := len(out)
+					out = append(out, queue.ReadyEvent{
+						Kind:                    queue.ReadyEventReady,
+						Pointer:                 ptr,
+						MinAtMS:                 minAt,
+						Count:                   ps.backlog(),
+						Priority:                t.scopeCtrl.ResolvePriority(ptr),
+						ProvisionalCount:        ps.provisionalCount,
+						AwaitingConfirm:         ps.provisionalCount > 0,
+						ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+					})
+					hotIdx[ptr] = readyHotEntryRec{
+						idx:                     idx,
+						coldMetaLoaded:          ps.coldMetaLoaded,
+						deltaBacklog:            ps.backlog(),
+						provisionalCount:        ps.provisionalCount,
+						provisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+					}
+					continue
+				}
+			}
+			// Record every DRAM-owned pointer (so evicted scan deduplicates
+			// against freshly hydrated pointers) AND every unhydrated delta
+			// (including parked/paused/empty-hw deltas so cold candidates merge
+			// or suppress accurately).
+			hotIdx[ptr] = readyHotEntryRec{
+				idx:                     -1,
+				coldMetaLoaded:          ps.coldMetaLoaded,
+				suppressed:              suppressed,
+				deltaBacklog:            ps.backlog(),
+				provisionalCount:        ps.provisionalCount,
+				provisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+			}
+		}
+		st.mu.Unlock()
+	}
+	return out, hotIdx
+}
+
+func (t *Table) mergeEvictedReadyCandidates(out []queue.ReadyEvent, hotIdx map[queue.PointerKey]readyHotEntryRec, evicted []ColdReadyCandidate) []queue.ReadyEvent {
+	for _, cand := range evicted {
+		if cand.ColdCount <= 0 || t.scopeCtrl.IsPointerPaused(cand.Pointer) || t.hasEvictedPtrCancelPending(cand.Pointer.PointerHash()) {
+			continue
+		}
+		if rec, inHot := hotIdx[cand.Pointer]; inHot {
+			if rec.coldMetaLoaded || rec.suppressed {
 				continue
 			}
-			if t.scopeCtrl.IsPointerPaused(ptr) {
-				continue
-			}
-			if !ps.canBeReady() {
-				continue
-			}
-			minAt, hasMin := ps.minHotOrColdAtMS()
-			if !hasMin {
+			if rec.idx >= 0 {
+				ev := &out[rec.idx]
+				if cand.MinAtMS < ev.MinAtMS {
+					ev.MinAtMS = cand.MinAtMS
+				}
+				ev.Count += cand.ColdCount
 				continue
 			}
 			out = append(out, queue.ReadyEvent{
 				Kind:                    queue.ReadyEventReady,
-				Pointer:                 ptr,
-				MinAtMS:                 minAt,
-				Count:                   ps.backlog(),
-				Priority:                t.scopeCtrl.ResolvePriority(ptr),
-				ProvisionalCount:        ps.provisionalCount,
-				AwaitingConfirm:         ps.provisionalCount > 0,
-				ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+				Pointer:                 cand.Pointer,
+				MinAtMS:                 cand.MinAtMS,
+				Count:                   rec.deltaBacklog + cand.ColdCount,
+				Priority:                t.scopeCtrl.ResolvePriority(cand.Pointer),
+				ProvisionalCount:        rec.provisionalCount,
+				AwaitingConfirm:         rec.provisionalCount > 0,
+				ProvisionalLeaseUntilMS: rec.provisionalLeaseUntilMS,
 			})
+			continue
 		}
-		st.mu.Unlock()
+		out = append(out, queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  cand.Pointer,
+			MinAtMS:  cand.MinAtMS,
+			Count:    cand.ColdCount,
+			Priority: t.scopeCtrl.ResolvePriority(cand.Pointer),
+		})
 	}
 	return out
 }
 
-// SyncReadyHub atomically snapshots all ready pointers and seeds hub while
-// holding coldGateMu [17] -> cmu [18] so no concurrent Table ready-event
-// emission can race with SyncReady clearing hub's ready set.
+// ReadyPointers returns a snapshot of all currently ready, non-parked,
+// non-paused pointers across DRAM and evicted ColdIndex ready entries.
+// Callers that can handle transient ColdIndex read errors should prefer ReadyPointersErr.
+func (t *Table) ReadyPointers() []queue.ReadyEvent {
+	out, _ := t.ReadyPointersErr()
+	return out
+}
+
+// ReadyPointersErr returns a complete snapshot of all currently ready,
+// non-parked, non-paused pointers merging DRAM resident pointers, unhydrated
+// deltas, and evicted ColdIndex 's'/'r' ready entries under ptrOwnerSeq retry.
+// Surfaces ColdIndex read errors (e.g. persistent ErrColdIndexDraining).
+func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
+	// Fast path: sample ptrOwnerSeq BEFORE checking evicted/delta counts so a
+	// concurrent eviction racing the fast-path check cannot slip past verBefore.
+	fastVerBefore := t.ptrOwnerSeq.Load()
+	if t.coldIdx == nil || (t.evictedReadyPtrCount.Load() == 0 && t.unhydratedDeltaCount.Load() == 0) {
+		var out []queue.ReadyEvent
+		for i := range t.stripes {
+			st := &t.stripes[i]
+			st.mu.Lock()
+			for ptr := range st.readyPtrs {
+				ps := st.ptrs[ptr]
+				if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+					continue
+				}
+				minAt, hasMin := ps.minHotOrColdAtMS()
+				if !hasMin {
+					continue
+				}
+				out = append(out, queue.ReadyEvent{
+					Kind:                    queue.ReadyEventReady,
+					Pointer:                 ptr,
+					MinAtMS:                 minAt,
+					Count:                   ps.backlog(),
+					Priority:                t.scopeCtrl.ResolvePriority(ptr),
+					ProvisionalCount:        ps.provisionalCount,
+					AwaitingConfirm:         ps.provisionalCount > 0,
+					ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+				})
+			}
+			st.mu.Unlock()
+		}
+		if t.coldIdx == nil || t.ptrOwnerSeq.Load() == fastVerBefore {
+			return out, nil
+		}
+	}
+
+	const maxOwnerRetries = 4
+	var lastOut []queue.ReadyEvent
+	for attempt := 0; attempt < maxOwnerRetries; attempt++ {
+		verBefore := t.ptrOwnerSeq.Load()
+		out, hotIdx := t.collectDRAMReadyAndDeltas()
+		evicted, err := t.scanAllEvictedReadyCandidates(true)
+		if err != nil {
+			return nil, err
+		}
+		out = t.mergeEvictedReadyCandidates(out, hotIdx, evicted)
+		lastOut = out
+		if t.ptrOwnerSeq.Load() == verBefore {
+			return out, nil
+		}
+	}
+	return lastOut, nil
+}
+
+// HasEvictedReadyPointers reports whether any ready cold-FIFO pointers are
+// currently evicted to ColdIndex ('s'/'r').
+func (t *Table) HasEvictedReadyPointers() bool {
+	return t.coldIdx != nil && t.evictedReadyPtrCount.Load() > 0
+}
+
+// SeedEvictedReadyIntoHub probes ColdIndex ('r'/'s') for evicted ready pointers
+// due at or before cutoffMS (skipping paused scopes, parked/busy DRAM deltas,
+// and pending pointer cancellations) and seeds discovered entries into hub
+// without overwriting earlier hot entries. Returns the number of due evicted
+// candidates observed (foundDue), the number newly inserted or moved earlier
+// in hub (seeded), and the earliest future evicted wake timestamp when seen.
 //
-// Lock order: QueueColdGate (17) -> QueueCommit (18) -> QueueStripe (19,
-// released per stripe inside ReadyPointers) and QueueColdGate (17) ->
-// QueueCommit (18) -> QueueReady (36).
+// Caller MUST NOT hold cmu, st.mu, trackerMu, or hub.mu.
+func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int) (foundDue int, seeded int, nextWakeAtMS int64, hasNextWake bool, err error) {
+	if hub == nil || t.closed.Load() || t.coldIdx == nil || t.evictedReadyPtrCount.Load() == 0 {
+		return 0, 0, 0, false, nil
+	}
+	if limit <= 0 {
+		limit = 64
+	}
+
+	const maxDrainRetries = 4
+	const maxProbePages = 16
+	const totalPhysicalKeyBudget = 65536
+	skipScope := func(sc queue.ScopePath) bool {
+		return t.scopeCtrl.IsPointerPaused(queue.PointerKey{Scope: sc})
+	}
+
+	for drainAttempt := 0; ; drainAttempt++ {
+		maxValid, aborted := t.coldIdxReadState()
+		opts := ColdReadyScanOptions{
+			HasCutoffMS:         true,
+			CutoffMS:            cutoffMS,
+			MaxScopes:           limit,
+			MaxPointersPerScope: math.MaxInt,
+			MaxTotalPointers:    limit,
+			MaxPhysicalKeys:     4096,
+			SkipScope:           skipScope,
+		}
+		var (
+			discovered []queue.ReadyEvent
+			scanErr    error
+			wakeAt     int64
+			hasWake    bool
+		)
+		remainingKeys := totalPhysicalKeyBudget
+		for page := 0; len(discovered) < limit && remainingKeys > 0; page++ {
+			if page >= maxProbePages && len(discovered) > 0 {
+				break
+			}
+			opts.MaxPhysicalKeys = min(4096, remainingKeys)
+			var res ColdReadyScanResult
+			res, scanErr = t.coldIdx.ScanReadyCandidates(opts, maxValid, aborted)
+			if scanErr != nil {
+				break
+			}
+			if res.PhysicalKeysExamined > 0 {
+				remainingKeys -= res.PhysicalKeysExamined
+			} else {
+				remainingKeys--
+			}
+			if res.HasNextWakeAtMS && (!hasWake || res.NextWakeAtMS < wakeAt) {
+				wakeAt = res.NextWakeAtMS
+				hasWake = true
+			}
+			for _, cand := range res.Candidates {
+				if cand.ColdCount <= 0 || t.scopeCtrl.IsPointerPaused(cand.Pointer) || t.hasEvictedPtrCancelPending(cand.Pointer.PointerHash()) {
+					continue
+				}
+				minAt := cand.MinAtMS
+				count := cand.ColdCount
+				suppressed := false
+				alreadyLoaded := false
+				st := t.stripeOf(cand.Pointer)
+				st.mu.Lock()
+				if ps := st.ptrs[cand.Pointer]; ps != nil {
+					if ps.parked || (ps.sequential && ps.inProgCount > 0) {
+						suppressed = true
+					} else if ps.coldMetaLoaded {
+						alreadyLoaded = true
+					} else {
+						count += ps.backlog()
+						if hotMin, hasHot := ps.minHotOrColdAtMS(); hasHot && hotMin < minAt {
+							minAt = hotMin
+						}
+					}
+				}
+				st.mu.Unlock()
+				if suppressed || alreadyLoaded {
+					continue
+				}
+				discovered = append(discovered, queue.ReadyEvent{
+					Kind:     queue.ReadyEventReady,
+					Pointer:  cand.Pointer,
+					MinAtMS:  minAt,
+					Count:    count,
+					Priority: t.scopeCtrl.ResolvePriority(cand.Pointer),
+					IsDelta:  true,
+				})
+				if len(discovered) >= limit {
+					break
+				}
+			}
+			if res.Exhausted || !res.HasNextCursor {
+				break
+			}
+			opts.HasCursor = true
+			opts.AfterMinAtMS = res.NextAfterMinAtMS
+			opts.AfterScopeL4 = res.NextAfterScopeL4
+			opts.HasPtrCursor = res.HasNextPtrCursor
+			opts.AfterPtrMinAtMS = res.NextAfterPtrMinAtMS
+			opts.AfterPointerHash = res.NextAfterPointerHash
+			opts.ResumeStage = res.NextResumeStage
+			opts.BeforeEpoch = res.NextBeforeEpoch
+			opts.ResumeColdCount = res.NextResumeColdCount
+			opts.ResumeSpillEpoch = res.NextResumeSpillEpoch
+		}
+		if scanErr == nil {
+			n := hub.SeedColdReady(discovered)
+			return len(discovered), n, wakeAt, hasWake, nil
+		}
+		if errors.Is(scanErr, ErrColdIndexDraining) && drainAttempt+1 < maxDrainRetries {
+			runtime.Gosched()
+			continue
+		}
+		if t.closed.Load() && errors.Is(scanErr, ErrColdIndexClosed) {
+			return 0, 0, 0, false, queue.ErrClosed
+		}
+		return 0, 0, 0, false, scanErr
+	}
+}
+
+// SyncReadyHub atomically snapshots all ready pointers (DRAM + evicted ready
+// pointers) and seeds hub. Callers that need transient ColdIndex read errors
+// surfaced so they can retry without clearing resync state should call
+// SyncReadyHubErr.
 func (t *Table) SyncReadyHub(hub *ReadyHub) {
+	_ = t.SyncReadyHubErr(hub)
+}
+
+// SyncReadyHubErr atomically snapshots all ready pointers (DRAM + evicted ready
+// pointers) and seeds hub while holding coldGateMu [17] -> cmu [18] so no
+// concurrent Table ready-event emission can race with SyncReady clearing hub's
+// ready set. ColdIndex scans execute strictly OFF QueueCommit (t.cmu). If
+// scanning evicted ready pointers returns an error, SyncReadyHubErr returns
+// that error without calling hub.SyncReady so existing hub entries remain intact.
+//
+// Lock order: QueueColdGate (17) -> QueueColdIndex (27) [off cmu], then
+// QueueColdGate (17) -> QueueCommit (18) -> QueueStripe (19, released per
+// stripe) and QueueColdGate (17) -> QueueCommit (18) -> QueueReady (36).
+func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 	if hub == nil || t.closed.Load() {
-		return
+		return nil
 	}
 	t.coldGateMu.Lock()
+	var evicted []ColdReadyCandidate
+	if !t.closed.Load() && t.coldIdx != nil && t.evictedReadyPtrCount.Load() > 0 {
+		// Scan evicted ready pointers strictly OFF t.cmu (coldGateMu prevents
+		// any eviction/hydration/ready-index mutation until after cmu.Lock).
+		// Leave pause filtering for under t.cmu so scopeCtrl is exact.
+		var err error
+		evicted, err = t.scanAllEvictedReadyCandidates(false)
+		if err != nil {
+			t.coldGateMu.Unlock()
+			return err
+		}
+	}
 	t.cmu.Lock()
 	if !t.closed.Load() {
-		events := t.ReadyPointers()
+		var events []queue.ReadyEvent
+		if len(evicted) == 0 && t.unhydratedDeltaCount.Load() == 0 {
+			for i := range t.stripes {
+				st := &t.stripes[i]
+				st.mu.Lock()
+				for ptr := range st.readyPtrs {
+					ps := st.ptrs[ptr]
+					if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+						continue
+					}
+					minAt, hasMin := ps.minHotOrColdAtMS()
+					if !hasMin {
+						continue
+					}
+					events = append(events, queue.ReadyEvent{
+						Kind:                    queue.ReadyEventReady,
+						Pointer:                 ptr,
+						MinAtMS:                 minAt,
+						Count:                   ps.backlog(),
+						Priority:                t.scopeCtrl.ResolvePriority(ptr),
+						ProvisionalCount:        ps.provisionalCount,
+						AwaitingConfirm:         ps.provisionalCount > 0,
+						ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+					})
+				}
+				st.mu.Unlock()
+			}
+		} else {
+			out, hotIdx := t.collectDRAMReadyAndDeltas()
+			events = t.mergeEvictedReadyCandidates(out, hotIdx, evicted)
+		}
 		hub.SetPriorityResolver(t.ResolvePriority)
 		hub.SyncReady(events)
 	}
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
+	return nil
 }
 
 // ItemsByGroup returns all live tracked jobs for groupID across Hot, L0,
@@ -1769,7 +2169,7 @@ func (t *Table) Stats() queue.QueueStats {
 	return queue.QueueStats{
 		BacklogSize:        t.backlogSize.Load(),
 		InProgCount:        t.inProgCount.Load(),
-		ReadyPointerCount:  t.readyPointerCount.Load(),
+		ReadyPointerCount:  t.readyPointerCount.Load() + t.evictedReadyPtrCount.Load(),
 		ParkedPointerCount: t.l0.ParkedCount(),
 		HotItemCount:       t.hotItemCount.Load(),
 		L0ItemCount:        t.l0ItemCount.Load(),

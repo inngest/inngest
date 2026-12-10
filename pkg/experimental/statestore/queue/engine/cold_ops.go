@@ -59,45 +59,28 @@ func (t *Table) truncatePendingColdOpsLocked(keepLSN uint64) {
 // drainPendingColdOpsUnderGateLocked executes all deferred cold ops whose LSN
 // is <= persistedCommitLSN. Caller MUST lock coldGateMu and MUST NOT lock cmu.
 func (t *Table) drainPendingColdOpsUnderGateLocked() {
-	t.drainPendingColdOpsUpToImpl(0, t.refreshColdPointerWatermarks)
+	t.drainPendingColdOpsUpToImpl(0, t.readODirectWatermarks)
 }
 
 // drainPendingColdOpsUpToUnderGateLocked executes all deferred cold ops whose
 // LSN is <= min(persistedCommitLSN, maxLSN) (when maxLSN > 0).
 // Caller MUST lock coldGateMu and MUST NOT lock cmu.
 func (t *Table) drainPendingColdOpsUpToUnderGateLocked(maxLSN uint64) {
-	t.drainPendingColdOpsUpToImpl(maxLSN, t.refreshColdPointerWatermarks)
+	t.drainPendingColdOpsUpToImpl(maxLSN, t.readODirectWatermarks)
 }
 
-// refreshColdPointerWatermarks refreshes ps.hw.coldFloorMS, coldTailMaxAtMS,
-// and normPoppedMaxAtMS from ColdQueueStore after a cold block drop.
-// Called strictly from non-apply maintenance/spill/checkpoint paths so apply
+// readODirectWatermarks reads current ODirect Priority/Normal lane watermarks.
+// Passed strictly from non-apply maintenance/spill/checkpoint paths so apply
 // stays 100% pure (zero ColdWatermarkMS reads reachable from AdvanceCommit).
-func (t *Table) refreshColdPointerWatermarks(ptr queue.PointerKey, ptrHash coldqueue.PointerHash) {
+func (t *Table) readODirectWatermarks(ptrHash coldqueue.PointerHash) (int64, int64) {
 	if t.cold == nil {
-		return
+		return coldqueue.EmptyWatermarkMS, coldqueue.EmptyWatermarkMS
 	}
-	newWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
-	newWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
-	var events []queue.ReadyEvent
-	st := t.stripeOf(ptr)
-	st.mu.Lock()
-	if ps := st.ptrs[ptr]; ps != nil {
-		if ps.coldCount > ps.coldWheelCount {
-			if newWM1 == coldqueue.EmptyWatermarkMS {
-				ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
-				ps.normPoppedMaxAtMS = emptyColdTailMaxMS
-			}
-			ps.hw.coldFloorMS = min(newWM0, ps.effectiveNormalWatermarkMS(newWM1))
-		}
-		t.updatePointerReadinessLocked(ps, &events)
-		t.maybePrunePointerLocked(st, ps)
-	}
-	st.mu.Unlock()
-	t.emitEvents(events)
+	return t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority),
+		t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
 }
 
-func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.PointerKey, coldqueue.PointerHash)) {
+func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, readWMFn func(coldqueue.PointerHash) (int64, int64)) {
 	if t.cold == nil || !t.hasPendingColdOps.Load() {
 		return
 	}
@@ -141,6 +124,7 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 					retryOps = append(retryOps, op)
 					continue
 				}
+				t.clearPendingEvictedDecsLocked(op.ptrHash)
 				if _, sErr := t.dropShallowFIFOPointerUnderColdGateLocked(op.ptrHash, op.lsn); sErr != nil {
 					if isRetryableColdIdxErr(sErr) {
 						t.recordColdIdxRetryErr(sErr)
@@ -184,51 +168,24 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 				}
 				totalDropped := itemsDropped + shallowDropped
 				if totalDropped > 0 {
-					ptr := op.ptr
-					ok := ptr != (queue.PointerKey{})
-					if !ok {
-						var rErr error
-						ptr, ok, rErr = t.resolvePointerKey(op.ptrHash)
-						if rErr != nil {
-							t.recordColdIdxRetryErr(rErr)
-						}
+					delta := droppedColdFIFODelta{
+						ptr:             op.ptr,
+						hasPtr:          op.ptr != (queue.PointerKey{}),
+						itemsDropped:    totalDropped,
+						shallowDropped:  shallowDropped,
+						shallowBytes:    shallowBytes,
+						hasShallowFloor: shallowDropped > 0,
+						shallowFloorMS:  shallowFloorMS,
+						shallowEmpty:    shallowEmpty,
+						odirectDropped:  itemsDropped,
 					}
-					if ok {
-						var events []queue.ReadyEvent
-						needRefresh := false
-						st := t.stripeOf(ptr)
-						st.mu.Lock()
-						if ps := st.ptrs[ptr]; ps != nil && ps.coldMetaLoaded {
-							t.decPointerColdCountLocked(ps, totalDropped, 0, true)
-							ps.stateRev++
-							if shallowDropped > 0 && ps.coldStorageTier == ColdStorageTierPebble {
-								if shallowEmpty || ps.coldFIFOCount() == 0 {
-									ps.setColdStorageTierLocked(t, ColdStorageTierNone)
-									ps.shallowFIFOBytes = 0
-									ps.shallowTombSafeLSN = 0
-									ps.hw.coldFloorMS = coldqueue.EmptyWatermarkMS
-									ps.hw.coldTailMaxAtMS = emptyColdTailMaxMS
-									ps.normPoppedMaxAtMS = emptyColdTailMaxMS
-								} else {
-									ps.shallowFIFOBytes = max(int64(0), ps.shallowFIFOBytes-shallowBytes)
-									ps.hw.coldFloorMS = shallowFloorMS
-								}
-							} else if itemsDropped > 0 && ps.coldCount > ps.coldWheelCount {
-								if refreshFn != nil {
-									needRefresh = true
-								} else {
-									st.markColdDirtyLocked(op.ptrHash)
-								}
-							}
-							t.updatePointerReadinessLocked(ps, &events)
-							t.maybePrunePointerLocked(st, ps)
-						}
-						st.mu.Unlock()
-						t.emitEvents(events)
-						if needRefresh {
-							refreshFn(ptr, op.ptrHash)
-						}
+					if itemsDropped > 0 && readWMFn != nil {
+						delta.odirectWM0, delta.odirectWM1 = readWMFn(op.ptrHash)
+						delta.hasODirectWM = true
 					}
+					var events []queue.ReadyEvent
+					_ = t.applyConsumedFIFORemovalUnderColdGateLocked(op.ptrHash, delta, &events)
+					t.emitEvents(events)
 				}
 			case coldOpDropScopeGroupTS:
 				if t.coldItemCount.Load() > 0 {
@@ -239,6 +196,7 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 					var cursor coldqueue.PointerHash
 					hasCursor := false
 					var scopeErr error
+					var scopeEvents []queue.ReadyEvent
 					for {
 						metas, hasMore, lErr := t.coldIdx.ListPointerMetaByScope(ColdPointerListOptions{
 							ScopeL4:     op.groupScope,
@@ -257,8 +215,13 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 							if queue.IsFinalizePointer(pm.Pointer) {
 								continue
 							}
+							var shallowDropped, shallowBytes int64
+							var shallowFloorMS int64 = coldqueue.EmptyWatermarkMS
+							var shallowEmpty bool
 							if pm.StorageTier == ColdStorageTierPebble && t.coldIdx != nil {
-								if _, _, _, _, sErr := t.dropShallowFIFOGroupTSUnderColdGateLocked(pm.PointerHash, op.startMS, op.endMS, op.lsn); sErr != nil {
+								var sErr error
+								shallowDropped, shallowBytes, shallowFloorMS, shallowEmpty, sErr = t.dropShallowFIFOGroupTSUnderColdGateLocked(pm.PointerHash, op.startMS, op.endMS, op.lsn)
+								if sErr != nil {
 									if isRetryableColdIdxErr(sErr) {
 										t.recordColdIdxRetryErr(sErr)
 									} else {
@@ -267,11 +230,43 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 									scopeErr = sErr
 									continue
 								}
+								if shallowDropped > 0 {
+									t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
+								}
 							}
-							if _, _, dErr := t.cold.DropBlocksInGroupTSRange(t.vshard, pm.PointerHash, op.startMS, op.endMS, op.lsn); dErr == nil {
+							_, odirectDropped, dErr := t.cold.DropBlocksInGroupTSRange(t.vshard, pm.PointerHash, op.startMS, op.endMS, op.lsn)
+							if dErr == nil {
 								t.raiseUnscrubbedDropLSN(max(uint64(1), op.lsn))
 							} else {
 								t.recordColdFatalErr(dErr)
+							}
+							totalDropped := shallowDropped + odirectDropped
+							if totalDropped > 0 {
+								delta := droppedColdFIFODelta{
+									ptr:             pm.Pointer,
+									hasPtr:          true,
+									itemsDropped:    totalDropped,
+									shallowDropped:  shallowDropped,
+									shallowBytes:    shallowBytes,
+									hasShallowFloor: shallowDropped > 0,
+									shallowFloorMS:  shallowFloorMS,
+									shallowEmpty:    shallowEmpty,
+									odirectDropped:  odirectDropped,
+								}
+								if odirectDropped > 0 && readWMFn != nil {
+									delta.odirectWM0, delta.odirectWM1 = readWMFn(pm.PointerHash)
+									delta.hasODirectWM = true
+								}
+								_ = t.applyConsumedFIFORemovalUnderColdGateLocked(pm.PointerHash, delta, &scopeEvents)
+							}
+							if pm.StorageTier != ColdStorageTierPebble && pm.ColdCount > pm.ColdWheelCount && odirectDropped < coldMetaFIFOCount(pm) {
+								// Mark evicted ODirect pointers dirty whenever items remain
+								// (e.g., shared-block BulkCancel where DropBlocksInGroupTSRange
+								// dropped 0 blocks, or watermark refresh needed after tryDrainPendingColdOps).
+								st := t.stripeOf(pm.Pointer)
+								st.mu.Lock()
+								st.markColdDirtyLocked(pm.PointerHash)
+								st.mu.Unlock()
 							}
 						}
 						if !hasMore || len(metas) == 0 {
@@ -280,6 +275,7 @@ func (t *Table) drainPendingColdOpsUpToImpl(maxLSN uint64, refreshFn func(queue.
 						cursor = metas[len(metas)-1].PointerHash
 						hasCursor = true
 					}
+					t.emitEvents(scopeEvents)
 					if scopeErr != nil {
 						retryOps = append(retryOps, op)
 					}
@@ -381,6 +377,7 @@ func (t *Table) PromoteDue(ctx context.Context, nowMS int64) (int, error) {
 		t.drainPendingColdOpsUnderGateLocked()
 		var preWheelEvents []queue.ReadyEvent
 		_ = t.drainPendingWheelDecsUnderColdGateLocked(&preWheelEvents)
+		_ = t.drainPendingFIFODecsUnderColdGateLocked(&preWheelEvents)
 		t.emitEvents(preWheelEvents)
 		tombCheck := t.makeWheelCopyCheck()
 		if len(t.stormPromotedInFlight) > 0 {

@@ -786,7 +786,7 @@ func (s *Shard) runApplierStepWithCounter(transientColdRetries *int) (needRetry 
 			tbl.SetPersistedCommitLSN(targetPersist)
 		}
 
-		if sErr := tbl.spillForArenaHeadroom(); sErr != nil {
+		if sErr := tbl.spillForArenaHeadroomForApply(); sErr != nil {
 			if isFatalShardError(sErr) {
 				s.recordFatalErr(gen, sErr)
 				return false
@@ -865,7 +865,7 @@ func (s *Shard) drainTableApplyToLocked(tbl *Table, targetLSN uint64) error {
 			tbl.SetPersistedCommitLSN(persistTarget)
 		}
 		if s.cold != nil {
-			if sErr := tbl.spillForArenaHeadroom(); sErr != nil && isFatalShardError(sErr) {
+			if sErr := tbl.spillForArenaHeadroomForApply(); sErr != nil && isFatalShardError(sErr) {
 				return sErr
 			}
 		}

@@ -930,7 +930,7 @@ func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 
 	// 0. Reject mismatched checkpoint version.
 	badVer := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint16(badVer[4:6], ckptVersionV4+1)
+	binary.LittleEndian.PutUint16(badVer[4:6], ckptVersionV5+1)
 	if _, err := decodeCheckpointPayload(badVer); err == nil {
 		t.Fatalf("expected error on unsupported checkpoint version")
 	}

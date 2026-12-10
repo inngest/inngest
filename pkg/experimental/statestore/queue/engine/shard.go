@@ -46,16 +46,22 @@ type SnapshotFile struct {
 const (
 	// SnapshotEngineTagColdIndex is the snapshot engine tag returned when a
 	// Shard is backed by ODirectFIFOWheelStore and PebbleColdIndex.
-	SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v3"
+	SnapshotEngineTagColdIndex = "coldqueue-odirect+pebbleidx/v4"
 	// SnapshotEngineTagODirectMemIdx is returned when a Shard is backed by
 	// ODirectFIFOWheelStore and MemColdIndex.
-	SnapshotEngineTagODirectMemIdx = "coldqueue-odirect+memidx/v3"
+	SnapshotEngineTagODirectMemIdx = "coldqueue-odirect+memidx/v4"
 	// SnapshotEngineTagMemMemIdx is returned when a Shard is backed by an
 	// in-memory cold store and MemColdIndex (test stores).
-	SnapshotEngineTagMemMemIdx = "coldqueue-mem+memidx/v3"
+	SnapshotEngineTagMemMemIdx = "coldqueue-mem+memidx/v4"
 
-	// Legacy v2 snapshot engine tags accepted by v3 followers during rolling
-	// upgrades because CommitSnapshotInstall migrates v2 snapshots read-only to v3.
+	// Legacy v3 snapshot engine tags accepted by v4 followers during rolling
+	// upgrades because v4 decodes v1..v5 checkpoint payloads.
+	SnapshotEngineTagColdIndexV3     = "coldqueue-odirect+pebbleidx/v3"
+	SnapshotEngineTagODirectMemIdxV3 = "coldqueue-odirect+memidx/v3"
+	SnapshotEngineTagMemMemIdxV3     = "coldqueue-mem+memidx/v3"
+
+	// Legacy v2 snapshot engine tags accepted by v4 followers during rolling
+	// upgrades because CommitSnapshotInstall migrates v2 snapshots read-only.
 	SnapshotEngineTagColdIndexV2     = "coldqueue-odirect+pebbleidx/v2"
 	SnapshotEngineTagODirectMemIdxV2 = "coldqueue-odirect+memidx/v2"
 	SnapshotEngineTagMemMemIdxV2     = "coldqueue-mem+memidx/v2"
@@ -119,9 +125,10 @@ type ShardOptions struct {
 	OverlayBytes            int64
 	MaxHotDRAMBytes         int64
 	ArenaMaxBytes           int64
-	MaxKHot                 int
-	MinKHot                 int
-	L0SlotMaxBytes          int64
+	MaxKHot                    int
+	MinKHot                    int
+	AllowZeroMinKHot           bool
+	L0SlotMaxBytes             int64
 	MaxParkTTLMS            int64
 	DefaultProvisionalTTLMS    int64
 	DefaultLeaseTTLMS          int64
@@ -300,9 +307,10 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 			OverlayBytes:            opts.OverlayBytes,
 			MaxHotDRAMBytes:         opts.MaxHotDRAMBytes,
 			ArenaMaxBytes:           opts.ArenaMaxBytes,
-			MaxKHot:                 opts.MaxKHot,
-			MinKHot:                 opts.MinKHot,
-			L0SlotMaxBytes:          opts.L0SlotMaxBytes,
+			MaxKHot:                    opts.MaxKHot,
+			MinKHot:                    opts.MinKHot,
+			AllowZeroMinKHot:           opts.AllowZeroMinKHot,
+			L0SlotMaxBytes:             opts.L0SlotMaxBytes,
 			MaxParkTTLMS:            opts.MaxParkTTLMS,
 			DefaultProvisionalTTLMS: opts.DefaultProvisionalTTLMS,
 			DefaultLeaseTTLMS:       opts.DefaultLeaseTTLMS,
@@ -370,6 +378,14 @@ func (o *shardTableObserver) OnPointerEmpty(ptr queue.PointerKey) {
 func (o *shardTableObserver) OnPointerParked(ptr queue.PointerKey, wakeAtMS int64) {
 	if o.active() {
 		o.obs.OnPointerParked(ptr, wakeAtMS)
+	}
+}
+
+func (o *shardTableObserver) NotifyExternalReady() {
+	if o.active() {
+		if n, ok := o.obs.(readyExternalNotifier); ok {
+			n.NotifyExternalReady()
+		}
 	}
 }
 
@@ -644,7 +660,7 @@ func (s *Shard) openAndRecover(ctx context.Context) error {
 					}
 					tbl.SetPersistedCommitLSN(s.wal.PersistedCommittedLSN(s.shardID))
 				}
-				if sErr := tbl.spillForArenaHeadroom(); sErr != nil && isFatalShardError(sErr) {
+				if sErr := tbl.spillForArenaHeadroomForApply(); sErr != nil && isFatalShardError(sErr) {
 					return sErr
 				}
 				if err2 := tbl.Apply(limit); err2 == nil {
@@ -1585,9 +1601,9 @@ func (s *Shard) ReclaimWAL(ctx context.Context) error {
 // SnapshotEngineTag returns the catchup snapshot format tag for this shard,
 // distinguishing ODirect vs in-memory cold storage and Pebble vs in-memory cold
 // index:
-//   - "coldqueue-odirect+pebbleidx/v3"
-//   - "coldqueue-odirect+memidx/v3"
-//   - "coldqueue-mem+memidx/v3"
+//   - "coldqueue-odirect+pebbleidx/v4"
+//   - "coldqueue-odirect+memidx/v4"
+//   - "coldqueue-mem+memidx/v4"
 //   - "coldqueue-odirect/v1" (or cold.SnapshotEngineTag()) when ColdIndex == nil.
 func (s *Shard) SnapshotEngineTag() string {
 	coldTag := ""
@@ -1602,7 +1618,7 @@ func (s *Shard) SnapshotEngineTag() string {
 		idxTag = tagger.snapshotIndexTag()
 	}
 	base := "coldqueue-odirect"
-	const version = "v3"
+	const version = "v4"
 	if coldTag != "" {
 		if b, _, ok := strings.Cut(coldTag, "/"); ok {
 			base = b
@@ -1616,8 +1632,8 @@ func (s *Shard) SnapshotEngineTag() string {
 }
 
 // AcceptsSnapshotEngineTag reports whether this shard can safely install a
-// catchup snapshot advertised with remoteTag. Exact tag matches and the v2
-// predecessor for the same storage and index backend pair are accepted for
+// catchup snapshot advertised with remoteTag. Exact tag matches and the v2/v3
+// predecessors for the same storage and index backend pair are accepted for
 // rolling upgrades; mismatched backends and unknown or future versions are
 // rejected.
 func (s *Shard) AcceptsSnapshotEngineTag(remoteTag string) bool {
@@ -1633,7 +1649,7 @@ func (s *Shard) AcceptsSnapshotEngineTag(remoteTag string) bool {
 	if !okLocal || !okRemote || localBase != remoteBase {
 		return false
 	}
-	return localVer == "v3" && remoteVer == "v2"
+	return localVer == "v4" && (remoteVer == "v2" || remoteVer == "v3")
 }
 
 // BackgroundError returns the most recent asynchronous storage or commit-apply

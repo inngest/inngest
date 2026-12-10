@@ -205,9 +205,12 @@ type ReadyHub struct {
 
 	resolvePriority func(queue.PointerKey) uint16
 
-	nextVer   uint64
-	selectSeq uint64
-	rng       *rand.Rand
+	nextVer               uint64
+	selectSeq             uint64
+	rng                   *rand.Rand
+	externalGen           atomic.Uint64
+	probedExternalGen     atomic.Uint64
+	nextExternalProbeAtMS atomic.Int64
 }
 
 var (
@@ -557,8 +560,19 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 			}
 			h.ready[ev.Pointer] = e
 		} else {
-			e.minAtMS = ev.MinAtMS
-			e.count = ev.Count
+			if ev.IsDelta {
+				// Preserve an earlier cold base minAtMS; only lower minAtMS
+				// when the hot delta introduces an earlier item.
+				if ev.MinAtMS < e.minAtMS {
+					e.minAtMS = ev.MinAtMS
+				}
+				if ev.Count > e.count {
+					e.count = ev.Count
+				}
+			} else {
+				e.minAtMS = ev.MinAtMS
+				e.count = ev.Count
+			}
 			e.priority = prio
 			e.ver = h.nextVer
 		}
@@ -1005,6 +1019,133 @@ func (h *ReadyHub) WakeAll() {
 	h.mu.Unlock()
 }
 
+// NotifyExternalReady wakes parked waiters when disk-only readiness changes
+// occur outside resident DRAM pointer events (such as unpausing a scope whose
+// ready pointers are currently evicted to ColdIndex).
+// SeedColdReady inserts or updates discovered evicted ready pointers without
+// overwriting an earlier hot entry or disturbing deferred entries. Returns the
+// number of selectable pointers added or moved earlier.
+func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
+	if len(events) == 0 {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed.Load() || h.resyncing.Load() {
+		return 0
+	}
+	seeded := 0
+	for _, ev := range events {
+		if ev.Kind != queue.ReadyEventReady {
+			continue
+		}
+		prio := ev.Priority
+		if prio == 0 {
+			prio = queue.DefaultScopePriority
+		}
+		if e, ok := h.ready[ev.Pointer]; ok {
+			if e.awaitingConfirm || e.deferredIdx >= 0 {
+				// Do not un-defer a pointer awaiting confirmation or transient defer;
+				// preserve any earlier cold timestamp if present.
+				if ev.MinAtMS < e.minAtMS {
+					e.minAtMS = ev.MinAtMS
+				}
+				if ev.Count > e.count {
+					e.count = ev.Count
+				}
+				continue
+			}
+			changed := false
+			if ev.MinAtMS < e.minAtMS {
+				e.minAtMS = ev.MinAtMS
+				changed = true
+			}
+			if ev.Count > e.count {
+				e.count = ev.Count
+			}
+			if prio != e.priority {
+				e.priority = prio
+				changed = true
+			}
+			if changed {
+				h.nextVer++
+				e.ver = h.nextVer
+				h.fixSelectableLocked(e)
+				seeded++
+			}
+			continue
+		}
+		h.nextVer++
+		e := &readyEntry{
+			ptr:         ev.Pointer,
+			routeHash:   ev.Pointer.RouteHash(),
+			minAtMS:     ev.MinAtMS,
+			count:       ev.Count,
+			priority:    prio,
+			ver:         h.nextVer,
+			heapIdx:     -1,
+			deferredIdx: -1,
+		}
+		h.ready[ev.Pointer] = e
+		h.pushSelectableLocked(e)
+		seeded++
+	}
+	if seeded > 1 {
+		h.wakeOneLocked()
+	}
+	return seeded
+}
+
+// ExternalGen returns a monotonically increasing counter bumped under h.mu on
+// every NotifyExternalReady call so ClaimWork can avoid lost wakeups when
+// probing evicted ready pointers before parking.
+func (h *ReadyHub) ExternalGen() uint64 {
+	return h.externalGen.Load()
+}
+
+// HasPendingExternalProbe reports whether a Table-side external readiness
+// notification (or a previously discovered future cold-ready wake timestamp)
+// requires probing evicted ready pointers before selecting from ReadyHub.
+func (h *ReadyHub) HasPendingExternalProbe(cutoffMS int64) bool {
+	if h.externalGen.Load() != h.probedExternalGen.Load() {
+		return true
+	}
+	if nextAt := h.nextExternalProbeAtMS.Load(); nextAt > 0 && cutoffMS >= nextAt {
+		return true
+	}
+	return false
+}
+
+// MarkExternalProbeDone records that evicted ready pointers were probed at
+// seenGen (with an optional earliest future wake timestamp nextWakeAtMS).
+func (h *ReadyHub) MarkExternalProbeDone(seenGen uint64, nextWakeAtMS int64, hasNextWake bool) {
+	h.mu.Lock()
+	if seenGen > h.probedExternalGen.Load() {
+		h.probedExternalGen.Store(seenGen)
+	}
+	if h.externalGen.Load() == seenGen {
+		if hasNextWake && nextWakeAtMS > 0 {
+			h.nextExternalProbeAtMS.Store(nextWakeAtMS)
+		} else {
+			h.nextExternalProbeAtMS.Store(0)
+		}
+	}
+	h.mu.Unlock()
+}
+
+// NotifyExternalReady wakes parked ClaimWork waiters after a Table-side change
+// (such as unpausing a scope or unparking an evicted delta) may have made
+// disk-only evicted ready pointers claimable.
+func (h *ReadyHub) NotifyExternalReady() {
+	h.mu.Lock()
+	h.nextExternalProbeAtMS.Store(0)
+	h.externalGen.Add(1)
+	if !h.closed.Load() && !h.resyncing.Load() {
+		h.wakeAllLocked()
+	}
+	h.mu.Unlock()
+}
+
 func (h *ReadyHub) enqueueWaiterLocked(w *readyWaiter) {
 	w.prev = h.waitTail
 	w.next = nil
@@ -1079,6 +1220,17 @@ func (h *ReadyHub) WaitForReadyWithAbort(ctx context.Context, abortCh <-chan str
 // readiness and wakeAtMS offsets relative to caller-provided nowMS (e.g.
 // Table.EffectiveNowMS(clock.NowMS()) after failover with a lagging local clock).
 func (h *ReadyHub) WaitForReadyWithAbortAt(ctx context.Context, abortCh <-chan struct{}, nowMS, lookaheadMS, wakeAtMS int64, timeout time.Duration) error {
+	return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, false, 0)
+}
+
+// WaitForReadyWithAbortAtGen is like WaitForReadyWithAbortAt, returning
+// immediately if NotifyExternalReady ran since seenExternalGen was sampled so
+// disk-only unpause/unpark wakes racing with a cold-ready probe are never lost.
+func (h *ReadyHub) WaitForReadyWithAbortAtGen(ctx context.Context, abortCh <-chan struct{}, nowMS, lookaheadMS, wakeAtMS int64, timeout time.Duration, seenExternalGen uint64) error {
+	return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, true, seenExternalGen)
+}
+
+func (h *ReadyHub) waitForReadyWithAbortAt(ctx context.Context, abortCh <-chan struct{}, nowMS, lookaheadMS, wakeAtMS int64, timeout time.Duration, checkExtGen bool, seenExternalGen uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1095,6 +1247,10 @@ func (h *ReadyHub) WaitForReadyWithAbortAt(ctx context.Context, abortCh <-chan s
 	if h.closed.Load() {
 		h.mu.Unlock()
 		return queue.ErrClosed
+	}
+	if checkExtGen && h.externalGen.Load() != seenExternalGen {
+		h.mu.Unlock()
+		return nil
 	}
 	if cur := h.clock.NowMS(); cur > nowMS {
 		nowMS = cur

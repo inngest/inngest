@@ -382,6 +382,34 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		return resp, nil
 	}
 
+	// 0. On-demand hydration and eviction pin for evicted or unhydrated-delta
+	//    pointers (off cmu and st.mu) before L0 promotion and cold refill so
+	//    concurrent eviction or spilling cannot race ptr mid-claim.
+	if t.coldIdx != nil || t.cold != nil {
+		restoreGen := t.restoreGen.Load()
+		pinnedPS, unpin, pinErr := t.pinResidentPointer(req.Pointer, restoreGen)
+		if pinErr != nil {
+			return queue.ClaimBatchResp{}, pinErr
+		}
+		if unpin != nil {
+			defer unpin()
+		}
+		// Re-check bucket parking after hydration before doing L0/cold refill work.
+		if pinnedPS != nil {
+			st.mu.Lock()
+			if ps := st.ptrs[req.Pointer]; ps != nil && ps.parked && nowMS < ps.wakeAtMS {
+				resp := queue.ClaimBatchResp{
+					RemainingCount: ps.backlog(),
+					Parked:         true,
+					WakeAtMS:       ps.wakeAtMS,
+				}
+				st.mu.Unlock()
+				return resp, nil
+			}
+			st.mu.Unlock()
+		}
+	}
+
 	// 1. Promote any due L0 items for this pointer (off QueueOrder).
 	// Short-circuit immediately when shard or pointer has 0 L0 items without
 	// even acquiring QueueWheel.
@@ -398,6 +426,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	}
 
 	// 2. Cold refill runs strictly OFF QueueStripe and QueueOrder locks!
+	didRefill := false
+	hasRefilledHead := false
+	var refilledHeadID queue.ItemKey
 	if t.cold != nil {
 		kHot := t.AdaptiveKHot()
 		ptrHash := req.Pointer.PointerHash()
@@ -406,6 +437,10 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		st.mu.Lock()
 		ps := st.ptrs[req.Pointer]
 		needRefill := false
+		refillStrict := req.Sequential
+		if ps != nil {
+			refillStrict = refillStrict || ps.sequential
+		}
 		if ps != nil && ps.inTransitCount > 0 {
 			// Always drain pending inTransitCold items (e.g. preserved after
 			// an earlier arena-full refill + failed re-append) into HeadWindow.
@@ -413,9 +448,12 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		} else if ps != nil && ps.coldCount > 0 {
 			coldMinWM := min(coldWM0, ps.effectiveNormalWatermarkMS(coldWM1))
 			floor := min(ps.hw.coldFloorMS, coldMinWM)
+			head, hasHead := ps.hw.PeekMin()
 			if ps.hw.Len() < kHot/2 || ps.hw.Len() < req.MaxItems {
 				needRefill = true
-			} else if head, ok := ps.hw.PeekMin(); ok && coldMinWM < head.AtMS {
+			} else if hasHead && coldMinWM < head.AtMS {
+				needRefill = true
+			} else if refillStrict && ps.coldCount > ps.coldWheelCount && (!hasHead || (floor != coldqueue.EmptyWatermarkMS && floor <= head.AtMS)) {
 				needRefill = true
 			} else if floor <= claimCutoffMS {
 				// Priority Flood Guard: if cold has items at or earlier than the
@@ -436,8 +474,19 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		}
 		st.mu.Unlock()
 		if needRefill {
-			if err := t.refillPointerFromCold(ctx, req.Pointer, kHot, req.MaxItems); err != nil {
+			if err := t.refillPointerFromColdOpts(ctx, req.Pointer, kHot, req.MaxItems, refillStrict); err != nil {
 				return queue.ClaimBatchResp{}, err
+			}
+			didRefill = true
+			if refillStrict {
+				st.mu.Lock()
+				if psCur := st.ptrs[req.Pointer]; psCur != nil {
+					if h, ok := psCur.hw.PeekMin(); ok {
+						refilledHeadID = h.ItemIDHash
+						hasRefilledHead = true
+					}
+				}
+				st.mu.Unlock()
 			}
 		}
 	}
@@ -452,43 +501,23 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	}
 	leaseExpMS := nowMS + ttlMS
 
-	st.mu.Lock()
-	ps := st.ptrs[req.Pointer]
-	if ps == nil {
-		st.mu.Unlock()
-		return queue.ClaimBatchResp{}, nil
-	}
-
-	// Re-check scope pause under stripe lock before claiming or staging.
-	if t.scopeCtrl.IsPointerPaused(req.Pointer) {
-		resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
-		if minAt, ok := ps.minHotOrColdAtMS(); ok {
-			resp.NextAtMS = minAt
-		}
-		st.mu.Unlock()
-		return resp, nil
-	}
-
-	// Check bucket parking state.
-	needUnpark := false
-	lastUnparked := ps.lastUnparkedAtMS
-	if ps.parked {
-		if nowMS < ps.wakeAtMS {
-			resp := queue.ClaimBatchResp{
-				RemainingCount: ps.backlog(),
-				Parked:         true,
-				WakeAtMS:       ps.wakeAtMS,
-			}
+	var (
+		ps           *pointerState
+		needUnpark   bool
+		lastUnparked int64
+		seqMode      bool
+		due          []hotEntry
+	)
+	for eqRetry := 0; ; eqRetry++ {
+		st.mu.Lock()
+		ps = st.ptrs[req.Pointer]
+		if ps == nil {
 			st.mu.Unlock()
-			return resp, nil
+			return queue.ClaimBatchResp{}, nil
 		}
-		needUnpark = true
-		lastUnparked = nowMS
-	}
 
-	seqMode := ps.sequential || req.Sequential
-	if seqMode {
-		if ps.inProgCount > 0 {
+		// Re-check scope pause under stripe lock before claiming or staging.
+		if t.scopeCtrl.IsPointerPaused(req.Pointer) {
 			resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
 			if minAt, ok := ps.minHotOrColdAtMS(); ok {
 				resp.NextAtMS = minAt
@@ -496,25 +525,89 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 			st.mu.Unlock()
 			return resp, nil
 		}
-		if _, busy := st.pendingSeqClaim[req.Pointer]; busy {
-			resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
-			if minAt, ok := ps.minHotOrColdAtMS(); ok {
-				resp.NextAtMS = minAt
+
+		// Check bucket parking state.
+		needUnpark = false
+		lastUnparked = ps.lastUnparkedAtMS
+		if ps.parked {
+			if nowMS < ps.wakeAtMS {
+				resp := queue.ClaimBatchResp{
+					RemainingCount: ps.backlog(),
+					Parked:         true,
+					WakeAtMS:       ps.wakeAtMS,
+				}
+				st.mu.Unlock()
+				return resp, nil
 			}
-			st.mu.Unlock()
-			return resp, nil
+			needUnpark = true
+			lastUnparked = nowMS
 		}
-	}
 
-	maxTake := req.MaxItems
-	if seqMode && maxTake > 1 {
-		maxTake = 1
-	}
+		seqMode = ps.sequential || req.Sequential
+		if seqMode {
+			if ps.inProgCount > 0 {
+				resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
+				if minAt, ok := ps.minHotOrColdAtMS(); ok {
+					resp.NextAtMS = minAt
+				}
+				st.mu.Unlock()
+				return resp, nil
+			}
+			if _, busy := st.pendingSeqClaim[req.Pointer]; busy {
+				resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
+				if minAt, ok := ps.minHotOrColdAtMS(); ok {
+					resp.NextAtMS = minAt
+				}
+				st.mu.Unlock()
+				return resp, nil
+			}
+		}
 
-	due := ps.hw.PeekDue(maxTake, claimCutoffMS, func(id queue.ItemKey) bool {
-		_, pending := st.pendingClaims[id]
-		return pending
-	}, nil)
+		maxTake := req.MaxItems
+		if seqMode && maxTake > 1 {
+			maxTake = 1
+		}
+
+		due = ps.hw.PeekDue(maxTake, claimCutoffMS, func(id queue.ItemKey) bool {
+			_, pending := st.pendingClaims[id]
+			return pending
+		}, nil)
+
+		if seqMode && len(due) > 0 {
+			// Preserve strict sequential ordering under Arena pressure: never lease
+			// a newer hot item while cold FIFO or in-transit cold items precede it.
+			if ps.inTransitCount > 0 || (ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && ps.hw.coldFloorMS < due[0].AtMS) {
+				st.mu.Unlock()
+				return queue.ClaimBatchResp{}, queue.ErrArenaFull
+			}
+			// If a concurrent enqueue/cancel changed due[0] at the exact coldFloorMS
+			// boundary without a refill validating equal-AtMS ItemIDHash order,
+			// refill once before claiming.
+			if t.cold != nil && ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && ps.hw.coldFloorMS == due[0].AtMS {
+				if !didRefill || (hasRefilledHead && due[0].ItemIDHash != refilledHeadID) {
+					st.mu.Unlock()
+					if eqRetry >= 2 {
+						return queue.ClaimBatchResp{}, queue.ErrArenaFull
+					}
+					if err := t.refillPointerFromColdOpts(ctx, req.Pointer, t.AdaptiveKHot(), req.MaxItems, true); err != nil {
+						return queue.ClaimBatchResp{}, err
+					}
+					didRefill = true
+					st.mu.Lock()
+					hasRefilledHead = false
+					if psCur := st.ptrs[req.Pointer]; psCur != nil {
+						if h, ok := psCur.hw.PeekMin(); ok {
+							refilledHeadID = h.ItemIDHash
+							hasRefilledHead = true
+						}
+					}
+					st.mu.Unlock()
+					continue
+				}
+			}
+		}
+		break
+	}
 
 	if len(due) == 0 {
 		resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}

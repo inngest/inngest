@@ -548,10 +548,40 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		}
 
 		nowMS := nowMSFn()
+		extGen := deps.Hub.ExternalGen()
+		var (
+			probedCold     bool
+			coldNextWakeMS int64
+			hasColdWake    bool
+		)
+		if deps.Hub.HasPendingExternalProbe(nowMS + req.LookaheadMS) {
+			var probeErr error
+			err := deps.WithTable(func(tbl *Table) error {
+				if !tbl.HasEvictedReadyPointers() {
+					return nil
+				}
+				_, _, wakeAt, hasWake, sErr := tbl.SeedEvictedReadyIntoHub(deps.Hub, nowMS+req.LookaheadMS, 64)
+				coldNextWakeMS = wakeAt
+				hasColdWake = hasWake
+				probeErr = sErr
+				if isTerminalPromoteError(sErr) {
+					return sErr
+				}
+				return nil
+			})
+			if err != nil {
+				return queue.ClaimWorkResp{}, err
+			}
+			if probeErr == nil {
+				probedCold = true
+				deps.Hub.MarkExternalProbeDone(extGen, coldNextWakeMS, hasColdWake)
+			}
+		}
+
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
 		if !ok {
 			// Check if due L0, cold-wheel, or parked items can be promoted right
-			// now before parking.
+			// now before probing cold ready index or parking.
 			promoted := 0
 			err := deps.WithTable(func(tbl *Table) error {
 				st := tbl.Stats()
@@ -576,6 +606,53 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			}
 			if promoted > 0 {
 				ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+			}
+		}
+		if !ok {
+			// Probe disk-only evicted ready pointers ('r'/'s') so pointers
+			// previously dropped from ReadyHub (e.g. while paused or parked)
+			// are rediscovered immediately on unpause/unpark and future
+			// evicted work carries its wake timestamp into parking.
+			if !probedCold || deps.Hub.ExternalGen() != extGen {
+				var (
+					coldFoundDue int
+					coldSeeded   int
+					probeErr     error
+				)
+				probeGen := deps.Hub.ExternalGen()
+				err := deps.WithTable(func(tbl *Table) error {
+					if !tbl.HasEvictedReadyPointers() {
+						return nil
+					}
+					foundDue, n, wakeAt, hasWake, sErr := tbl.SeedEvictedReadyIntoHub(deps.Hub, nowMS+req.LookaheadMS, 64)
+					coldFoundDue = foundDue
+					coldSeeded = n
+					coldNextWakeMS = wakeAt
+					hasColdWake = hasWake
+					probeErr = sErr
+					if isTerminalPromoteError(sErr) {
+						return sErr
+					}
+					return nil
+				})
+				if err != nil {
+					return queue.ClaimWorkResp{}, err
+				}
+				if probeErr == nil {
+					deps.Hub.MarkExternalProbeDone(probeGen, coldNextWakeMS, hasColdWake)
+				}
+				if coldFoundDue > 0 || coldSeeded > 0 {
+					ptr, prio, nextWakeMS, snapVer, ok = deps.Hub.SelectNext(nowMS, req.LookaheadMS)
+				}
+			}
+			if !ok && hasColdWake {
+				coldWakeAtMS := coldNextWakeMS - req.LookaheadMS
+				if coldWakeAtMS <= 0 {
+					coldWakeAtMS = 1
+				}
+				if nextWakeMS == 0 || coldWakeAtMS < nextWakeMS {
+					nextWakeMS = coldWakeAtMS
+				}
 			}
 		}
 
@@ -679,7 +756,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			return queue.ClaimWorkResp{}, nil
 		}
 
-		err := deps.Hub.WaitForReadyWithAbortAt(ctx, ensureAbortCh(), nowMSFn(), req.LookaheadMS, nextWakeMS, rem)
+		err := deps.Hub.WaitForReadyWithAbortAtGen(ctx, ensureAbortCh(), nowMSFn(), req.LookaheadMS, nextWakeMS, rem, extGen)
 		if err != nil {
 			if errors.Is(err, ErrWaitAborted) {
 				if isClosedCh(deps.FenceCh) {

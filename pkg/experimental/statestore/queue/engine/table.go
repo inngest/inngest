@@ -69,6 +69,10 @@ type TableOptions struct {
 	ArenaMaxBytes             int64
 	MaxKHot                   int
 	MinKHot                   int
+	// AllowZeroMinKHot opts into allowing MinKHot == 0 so ready pointers can
+	// spill their entire HeadWindow to cold storage under DRAM pressure instead
+	// of clamping MinKHot == 0 to DefaultMinKHot.
+	AllowZeroMinKHot          bool
 	L0SlotMaxBytes            int64
 	MaxParkTTLMS              int64
 	DefaultProvisionalTTLMS   int64
@@ -115,6 +119,9 @@ type pointerState struct {
 	// stateRev increments on every mutation to ps under st.mu so staged
 	// eviction can detect concurrent foreground changes before publishing.
 	stateRev uint64
+	// evictPinCount prevents concurrent cold-pointer eviction or pruning while
+	// ClaimBatch / refillPointerFromCold actively uses ps across unlocked I/O.
+	evictPinCount int32
 
 	isReady               bool
 	lastReadyMinAt        int64
@@ -273,6 +280,7 @@ type pendingEnqueue struct {
 type stripe struct {
 	mu              lockrank.Mutex[lockrank.QueueStripe]
 	ptrs            map[queue.PointerKey]*pointerState
+	readyPtrs       map[queue.PointerKey]struct{}      // resident pointers with ps.isReady == true
 	pendingEnqueues map[queue.ItemKey]pendingEnqueue   // ItemIDHash -> staged LSN + GroupID
 	pendingClaims   map[queue.ItemKey]uint64           // ItemIDHash -> staged LSN
 	pendingSeqClaim map[queue.PointerKey]uint64        // sequential pointer -> staged LSN
@@ -315,9 +323,11 @@ type pendingColdOp struct {
 }
 
 type pendingIdxDeleteBatch struct {
-	upToEpoch   uint64
-	keys        []ColdIndexDeleteKey
-	shallowKeys []ShallowFIFOKey
+	upToEpoch      uint64
+	keys           []ColdIndexDeleteKey
+	shallowKeys    []ShallowFIFOKey
+	readyPtrKeys   []ColdReadyPtrKey
+	readyScopeKeys []ColdReadyScopeKey
 }
 
 type retiredIdxMask struct {
@@ -340,6 +350,7 @@ type Table struct {
 	maxHotDRAMBytes           int64
 	maxKHot                   int
 	minKHot                   int
+	allowZeroMinKHot          bool
 	maxParkTTLMS              int64
 	defaultProvTTLMS          int64
 	defaultLeaseTTL           int64
@@ -395,15 +406,31 @@ type Table struct {
 	// multi-scan readers (ListPointers, ScopeStats, InspectBucket) can detect
 	// concurrent moves and retry on a consistent view.
 	ptrOwnerSeq               atomic.Uint64
+	readyGen                  atomic.Uint64
 	coldEvictedPtrCount       atomic.Int64
 	evictedColdItemCount      atomic.Int64
 	evictedColdWheelCount     atomic.Int64
+	evictedReadyPtrCount      atomic.Int64
+	evictedShallowPtrCount    atomic.Int64
+	evictedShallowItemCount   atomic.Int64
 	unhydratedDeltaCount      atomic.Int64
 	shallowColdPtrCount       atomic.Int64
 	shallowSpillInFlight      atomic.Int64
 	hasEverUsedShallowCold    atomic.Bool
 	coldPtrVersionWriteSeq    atomic.Uint64
 	coldPtrVersionScrubbedSeq uint64 // guarded by coldGateMu
+	// Conservative minimum tombstone LSN still potentially required by any
+	// evicted Pebble 'q' shallow cold FIFO pointer (guarded by coldGateMu,
+	// mirrored in atomic for lock-free GCTombstones bounds).
+	evictedShallowTombSafeLSN       uint64
+	evictedShallowTombSafeLSNAtomic atomic.Uint64
+	evictedShallowSweepActive       bool
+	evictedShallowSweepReadyToFlush bool
+	evictedShallowSweepHasCursor    bool
+	evictedShallowSweepCursorL4     [16]byte
+	evictedShallowSweepCursorHash   coldqueue.PointerHash
+	evictedShallowSweepMinSafeLSN   uint64
+	evictedShallowSweepTargetLSN    uint64
 	// evictedCancelMu is a strict leaf mutex (never held across any other lock)
 	// recording CancelPointer LSNs that targeted an evicted/delta pointer whose
 	// Pebble 'p' coldCount has not yet been retired and subtracted from gauges.
@@ -415,6 +442,11 @@ type Table struct {
 	// exactly-once under coldGateMu and blocks 0x13 checkpoint capture until empty.
 	pendingEvictedWheelDecs map[coldqueue.PointerHash]pendingWheelDec
 	pendingWheelDecCount    atomic.Int64
+	// pendingEvictedFIFODecs retains FIFO removal deltas whose ColdQueueStore or
+	// Pebble 'q' records were already consumed when evicted metadata update failed
+	// with a retryable error. Retried under coldGateMu and blocks 0x13 checkpoints.
+	pendingEvictedFIFODecs map[coldqueue.PointerHash]droppedColdFIFODelta
+	pendingFIFODecCount    atomic.Int64
 	// applyDraining, applyQuiesceWaiters, partialApplyLSN, and applyCond
 	// (guarded by cmu) coordinate drainCommittedLocked with lifecycle
 	// operations (Close / RestoreFromCheckpoint / Truncate) and checkpoints:
@@ -554,7 +586,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	if o.MaxKHot == 0 {
 		o.MaxKHot = DefaultMaxKHot
 	}
-	if o.MinKHot == 0 {
+	if o.MinKHot == 0 && !o.AllowZeroMinKHot {
 		o.MinKHot = DefaultMinKHot
 	}
 	if o.MinKHot > o.MaxKHot {
@@ -609,6 +641,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		maxHotDRAMBytes:           o.MaxHotDRAMBytes,
 		maxKHot:                   o.MaxKHot,
 		minKHot:                   o.MinKHot,
+		allowZeroMinKHot:          o.AllowZeroMinKHot,
 		maxParkTTLMS:              o.MaxParkTTLMS,
 		defaultProvTTLMS:          o.DefaultProvisionalTTLMS,
 		defaultLeaseTTL:           o.DefaultLeaseTTLMS,
@@ -636,6 +669,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	t.runs.onCorrupt = t.recordRunTrackerAnomaly
 	for i := range t.stripes {
 		t.stripes[i].ptrs = make(map[queue.PointerKey]*pointerState)
+		t.stripes[i].readyPtrs = make(map[queue.PointerKey]struct{})
 		t.stripes[i].pendingEnqueues = make(map[queue.ItemKey]pendingEnqueue)
 		t.stripes[i].pendingClaims = make(map[queue.ItemKey]uint64)
 		t.stripes[i].pendingSeqClaim = make(map[queue.PointerKey]uint64)
@@ -661,6 +695,17 @@ func (t *Table) CheckpointLSN() uint64 {
 // AppliedLSN returns the latest WAL LSN applied to volatile DRAM.
 func (t *Table) AppliedLSN() uint64 {
 	return t.appliedLSN.Load()
+}
+
+// ReadyGen returns a monotonically increasing generation counter bumped on
+// readiness transitions, scope pause/unpause, pointer eviction/hydration, and
+// checkpoint restore.
+func (t *Table) ReadyGen() uint64 {
+	return t.readyGen.Load()
+}
+
+func (t *Table) pendingEvictedColdDecCount() int64 {
+	return t.pendingWheelDecCount.Load() + t.pendingFIFODecCount.Load()
 }
 
 // PartialApplyLSN returns the LSN of any partially applied multi-mutation
@@ -973,6 +1018,9 @@ func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 	if !ps.coldMetaLoaded {
 		return false
 	}
+	if ps.evictPinCount != 0 {
+		return false
+	}
 	if ps.backlog() != 0 || ps.inProgCount != 0 || ps.provisionalCount != 0 || ps.l0Count != 0 || ps.coldCount != 0 || ps.inTransitCount != 0 {
 		return false
 	}
@@ -983,6 +1031,7 @@ func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 		return false
 	}
 	delete(st.ptrs, ps.ptr)
+	delete(st.readyPtrs, ps.ptr)
 	t.ptrReg.Unregister(ps.ptr)
 	return true
 }
@@ -1304,6 +1353,29 @@ func (t *Table) recordPendingIdxDeleteBatchLocked(retireEpoch uint64, keys []Col
 	t.hasPendingIdxDeletes.Store(true)
 }
 
+// recordPendingReadyIdxDeletesLocked queues retired 's' and 'r' ready-index
+// keys for physical deletion once checkpoint cut >= retireEpoch is durable.
+// Caller locks coldGateMu.
+func (t *Table) recordPendingReadyIdxDeletesLocked(retireEpoch uint64, readyPtrKeys []ColdReadyPtrKey, readyScopeKeys []ColdReadyScopeKey) {
+	if len(readyPtrKeys) == 0 && len(readyScopeKeys) == 0 {
+		return
+	}
+	var cpPtrs []ColdReadyPtrKey
+	if len(readyPtrKeys) > 0 {
+		cpPtrs = append([]ColdReadyPtrKey(nil), readyPtrKeys...)
+	}
+	var cpScopes []ColdReadyScopeKey
+	if len(readyScopeKeys) > 0 {
+		cpScopes = append([]ColdReadyScopeKey(nil), readyScopeKeys...)
+	}
+	t.pendingIdxDeletes = append(t.pendingIdxDeletes, pendingIdxDeleteBatch{
+		upToEpoch:      retireEpoch,
+		readyPtrKeys:   cpPtrs,
+		readyScopeKeys: cpScopes,
+	})
+	t.hasPendingIdxDeletes.Store(true)
+}
+
 // queuePendingIdxDeletesLocked writes MVCC-epoch delete markers into ColdIndex
 // at retireEpoch = currentSpillEpoch+1 (flushed durably BEFORE the next 0x13
 // checkpoint commit, and ignored via abortedEpochs on crashes before that
@@ -1351,6 +1423,16 @@ func (t *Table) drainPendingIdxDeletesUpToLocked(cutEpoch uint64) {
 					batchErr = err
 				} else {
 					b.shallowKeys = nil
+				}
+			}
+			if len(b.readyPtrKeys) > 0 || len(b.readyScopeKeys) > 0 {
+				if err := t.coldIdx.DeleteReadyKeys(b.upToEpoch, b.readyPtrKeys, b.readyScopeKeys); err != nil {
+					t.recordColdIdxRetryErr(err)
+					hadErr = true
+					batchErr = err
+				} else {
+					b.readyPtrKeys = nil
+					b.readyScopeKeys = nil
 				}
 			}
 			if batchErr != nil {
@@ -1457,13 +1539,29 @@ func (t *Table) clearPendingAboveLSN(lsn uint64) {
 	}
 }
 
+type readyExternalNotifier interface {
+	NotifyExternalReady()
+}
+
+func (t *Table) notifyExternalReady() {
+	if t.observer == nil {
+		return
+	}
+	if n, ok := t.observer.(readyExternalNotifier); ok {
+		n.NotifyExternalReady()
+	}
+}
+
 func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.ReadyEvent) {
+	st := t.stripeOf(ps.ptr)
 	if ps.parked || t.scopeCtrl.IsPointerPaused(ps.ptr) {
 		if ps.isReady {
 			ps.isReady = false
 			ps.lastReadyAwaiting = false
 			ps.lastReadyLeaseUntilMS = 0
+			delete(st.readyPtrs, ps.ptr)
 			t.readyPointerCount.Add(-1)
+			t.readyGen.Add(1)
 		}
 		return
 	}
@@ -1471,12 +1569,15 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 		if minAt, hasMin := ps.minHotOrColdAtMS(); hasMin {
 			awaiting := ps.provisionalCount > 0
 			leaseUntil := ps.provisionalLeaseUntilMS
+			isDelta := !ps.coldMetaLoaded
 			if !ps.isReady {
 				ps.isReady = true
 				ps.lastReadyMinAt = minAt
 				ps.lastReadyAwaiting = awaiting
 				ps.lastReadyLeaseUntilMS = leaseUntil
+				st.readyPtrs[ps.ptr] = struct{}{}
 				t.readyPointerCount.Add(1)
+				t.readyGen.Add(1)
 				if t.observer != nil {
 					*events = append(*events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
@@ -1487,12 +1588,14 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 						ProvisionalCount:        ps.provisionalCount,
 						AwaitingConfirm:         awaiting,
 						ProvisionalLeaseUntilMS: leaseUntil,
+						IsDelta:                 isDelta,
 					})
 				}
 			} else if minAt != ps.lastReadyMinAt || awaiting != ps.lastReadyAwaiting || leaseUntil != ps.lastReadyLeaseUntilMS {
 				ps.lastReadyMinAt = minAt
 				ps.lastReadyAwaiting = awaiting
 				ps.lastReadyLeaseUntilMS = leaseUntil
+				t.readyGen.Add(1)
 				if t.observer != nil {
 					*events = append(*events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
@@ -1503,6 +1606,7 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 						ProvisionalCount:        ps.provisionalCount,
 						AwaitingConfirm:         awaiting,
 						ProvisionalLeaseUntilMS: leaseUntil,
+						IsDelta:                 isDelta,
 					})
 				}
 			}
@@ -1513,8 +1617,12 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 		ps.isReady = false
 		ps.lastReadyAwaiting = false
 		ps.lastReadyLeaseUntilMS = 0
+		delete(st.readyPtrs, ps.ptr)
 		t.readyPointerCount.Add(-1)
-		if t.observer != nil {
+		t.readyGen.Add(1)
+		// Never emit ReadyEventEmpty for an unhydrated delta: its evicted cold
+		// base in 's'/'r' may still hold ready items.
+		if t.observer != nil && ps.coldMetaLoaded {
 			*events = append(*events, queue.ReadyEvent{
 				Kind:    queue.ReadyEventEmpty,
 				Pointer: ps.ptr,
@@ -1580,6 +1688,7 @@ func (t *Table) Close() error {
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
+		clear(st.readyPtrs)
 		clear(st.coldDirtyPtrs)
 		st.coldDirtyGen++
 		st.mu.Unlock()
@@ -1600,7 +1709,16 @@ func (t *Table) Close() error {
 	t.coldEvictedPtrCount.Store(0)
 	t.evictedColdItemCount.Store(0)
 	t.evictedColdWheelCount.Store(0)
+	t.evictedReadyPtrCount.Store(0)
+	t.evictedShallowPtrCount.Store(0)
+	t.evictedShallowItemCount.Store(0)
 	t.unhydratedDeltaCount.Store(0)
+	t.pendingEvictedWheelDecs = nil
+	t.pendingWheelDecCount.Store(0)
+	t.pendingEvictedFIFODecs = nil
+	t.pendingFIFODecCount.Store(0)
+	t.setEvictedShallowTombSafeLSNLocked(0)
+	t.resetEvictedShallowSweepLocked()
 	t.resetColdScrubLocked()
 	t.applyQuiesceWaiters--
 	t.applyCond.Broadcast()

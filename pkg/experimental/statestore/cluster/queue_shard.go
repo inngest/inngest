@@ -57,6 +57,7 @@ type QueueShardConfig struct {
 	ArenaMaxBytes           int64
 	MaxKHot                 int
 	MinKHot                 int
+	AllowZeroMinKHot        bool
 	L0SlotMaxBytes          int64
 	MaxParkTTLMS            int64
 	DefaultProvisionalTTLMS int64
@@ -175,6 +176,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		ArenaMaxBytes:           cfg.ArenaMaxBytes,
 		MaxKHot:                 cfg.MaxKHot,
 		MinKHot:                 cfg.MinKHot,
+		AllowZeroMinKHot:        cfg.AllowZeroMinKHot,
 		L0SlotMaxBytes:          cfg.L0SlotMaxBytes,
 		MaxParkTTLMS:            cfg.MaxParkTTLMS,
 		DefaultProvisionalTTLMS: cfg.DefaultProvisionalTTLMS,
@@ -659,7 +661,9 @@ func (s *QueueShard) runReadyHubResync(gen uint64) {
 			if s.ctx.Err() != nil || s.resyncGen.Load() != gen || s.shard.IsFenced() {
 				return errQueueResyncAborted
 			}
-			tbl.SyncReadyHub(s.hub)
+			if syncErr := tbl.SyncReadyHubErr(s.hub); syncErr != nil {
+				return syncErr
+			}
 			synced = true
 			return nil
 		})
