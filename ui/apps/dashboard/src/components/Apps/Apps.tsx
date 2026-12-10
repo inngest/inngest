@@ -17,17 +17,14 @@ import { useAuth, useOrganization } from '@clerk/tanstack-react-start';
 type Props = {
   isArchived?: boolean;
   previewComputeCard?: boolean;
-  // Supply only a complete, account-wide result from the backend.
-  computeInventory?: { accountID: string; hasComputeHostedApps: boolean };
 };
 
 export function Apps({
   isArchived = false,
   previewComputeCard = false,
-  computeInventory,
 }: Props) {
   const env = useEnvironment();
-  const { userId, orgId } = useAuth();
+  const { userId } = useAuth();
   const unattachedSyncRes = useLatestUnattachedSync({
     envID: env.id,
     userId,
@@ -40,13 +37,14 @@ export function Apps({
   const appsRes = useApps({ envID: env.id, isArchived, userId });
   const { organization } = useOrganization();
   const accountID = organization?.publicMetadata.accountID;
-  const externalAppsOnly =
-    computeInventory?.hasComputeHostedApps === false &&
-    computeInventory.accountID === accountID;
+  const eligibleList = !isArchived && !!appsRes.data?.length;
   const access = useComputeAccess(
-    externalAppsOnly && !isArchived && !!appsRes.data?.length,
+    eligibleList && !previewComputeCard,
     accountID,
   );
+  const dismissalKey = previewComputeCard
+    ? `compute-card-preview:${accountID}`
+    : `compute-card:${accountID}`;
   if (appsRes.error) {
     throw appsRes.error;
   }
@@ -74,18 +72,14 @@ export function Apps({
           </>
         )}
         {!hasApps && isArchived && <EmptyArchivedCard />}
-        {(previewComputeCard || access) &&
-          hasApps &&
-          !isArchived &&
-          userId &&
-          orgId && (
+        {eligibleList &&
+          typeof accountID === 'string' &&
+          (previewComputeCard || access) && (
             <ComputeHostingCard
-              key={`${orgId}:${userId}:${previewComputeCard}`}
+              key={dismissalKey}
               envSlug={env.slug}
-              tracking={previewComputeCard ? undefined : access ?? undefined}
-              dismissalKey={`compute-card${
-                previewComputeCard ? '-preview' : ''
-              }:${orgId}:${userId}`}
+              tracking={access ?? undefined}
+              dismissalKey={dismissalKey}
             />
           )}
         {hasApps && <AppCards apps={apps} envSlug={env.slug} />}

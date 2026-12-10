@@ -1,10 +1,21 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Apps } from './Apps';
 
+const mocks = vi.hoisted(() => ({
+  accountID: 'account',
+  query: vi.fn(),
+  apps: vi.fn(),
+}));
+vi.mock('urql', () => ({ useQuery: mocks.query }));
+vi.mock('./EmptyAppsCard', () => ({
+  EmptyActiveCard: () => null,
+  EmptyArchivedCard: () => null,
+}));
+vi.mock('./AppFAQ', () => ({ default: () => null }));
 vi.mock('./useApps', () => ({
-  useApps: () => ({ data: [{ id: 'existing' }] }),
+  useApps: mocks.apps,
 }));
 vi.mock('./AppCards', () => ({ default: () => <div>Existing app</div> }));
 vi.mock('./useUnattachedSyncs', () => ({
@@ -16,48 +27,26 @@ vi.mock('../Environments/environment-context', () => ({
 vi.mock('@clerk/tanstack-react-start', () => ({
   useAuth: () => ({ userId: 'user', orgId: 'org' }),
   useOrganization: () => ({
-    organization: { publicMetadata: { accountID: 'account' } },
+    organization: { publicMetadata: { accountID: mocks.accountID } },
   }),
   useUser: () => ({ user: { externalId: 'user' } }),
 }));
-const { enabled } = vi.hoisted(() => ({ enabled: { value: true } }));
-vi.mock('./useComputeAccess', () => ({
-  useComputeAccess: (check: boolean) =>
-    check && enabled.value
-      ? { accountID: 'account', status: 'VERIFIED' }
-      : null,
-}));
-
-afterEach(() => {
-  cleanup();
-  localStorage.clear();
-  enabled.value = true;
-  vi.unstubAllGlobals();
-});
-
-it('hides the suggestion until the account inventory and rollout both allow it', () => {
-  const { rerender } = render(<Apps />);
-  const guide = () => screen.queryByRole('link', { name: /view setup guide/i });
-  expect(guide()).toBeNull();
-  rerender(
-    <Apps
-      computeInventory={{ accountID: 'account', hasComputeHostedApps: true }}
-    />,
-  );
-  expect(guide()).toBeNull();
-  rerender(
-    <Apps
-      computeInventory={{ accountID: 'different', hasComputeHostedApps: false }}
-    />,
-  );
-  expect(guide()).toBeNull();
-  const externalOnly = { accountID: 'account', hasComputeHostedApps: false };
-  rerender(<Apps isArchived computeInventory={externalOnly} />);
-  expect(guide()).toBeNull();
-  enabled.value = false;
-  rerender(<Apps computeInventory={externalOnly} />);
-  expect(guide()).toBeNull();
-  enabled.value = true;
+function result(status: string, fetching = false, error = false) {
+  return [
+    {
+      fetching,
+      error,
+      data: {
+        account: { id: mocks.accountID, computeVerification: { status } },
+      },
+    },
+  ];
+}
+const guide = () => screen.queryByRole('link', { name: /view setup guide/i });
+beforeEach(() => {
+  mocks.accountID = 'account';
+  mocks.apps.mockReturnValue({ data: [{ id: 'existing' }] });
+  mocks.query.mockReturnValue(result('VERIFIED'));
   vi.stubGlobal(
     'IntersectionObserver',
     class {
@@ -65,8 +54,60 @@ it('hides the suggestion until the account inventory and rollout both allow it',
       disconnect() {}
     },
   );
-  rerender(<Apps computeInventory={externalOnly} />);
+});
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+it.each(['REQUIRED', 'VERIFIED'])(
+  'waits for %s before showing the card above any active app',
+  (status) => {
+    mocks.query.mockReturnValue(result(status, true));
+    const { rerender } = render(<Apps />);
+    expect(guide()).toBeNull();
+    expect(screen.getByText('Existing app')).toBeTruthy();
+    mocks.query.mockReturnValue(result(status));
+    rerender(<Apps />);
+    expect(guide()).toBeTruthy();
+    rerender(<Apps isArchived />);
+    expect(guide()).toBeNull();
+    mocks.apps.mockReturnValue({ data: [] });
+    rerender(<Apps />);
+    expect(guide()).toBeNull();
+  },
+);
+
+it('hides the card for excluded, failed and mismatched accounts', () => {
+  mocks.query.mockReturnValue(result('NOT_ELIGIBLE'));
+  const { rerender } = render(<Apps />);
+  expect(guide()).toBeNull();
+  mocks.query.mockReturnValue(result('VERIFIED', false, true));
+  rerender(<Apps />);
+  expect(guide()).toBeNull();
+  mocks.query.mockReturnValue(result('REQUIRED'));
+  mocks.accountID = 'other';
+  rerender(<Apps />);
+  expect(guide()).toBeNull();
+});
+
+it('keeps dismissal scoped to the account across reloads and account switches', () => {
+  const { unmount } = render(<Apps />);
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Dismiss hosting suggestion' }),
+  );
+  unmount();
+  const { rerender } = render(<Apps />);
+  expect(guide()).toBeNull();
+  mocks.accountID = 'other';
+  mocks.query.mockReturnValue(result('VERIFIED'));
+  rerender(<Apps />);
   expect(guide()).toBeTruthy();
+  mocks.accountID = 'account';
+  mocks.query.mockReturnValue(result('VERIFIED'));
+  rerender(<Apps />);
+  expect(guide()).toBeNull();
 });
 
 it('opens the guide externally and remembers dismissal without recording preview events', () => {
