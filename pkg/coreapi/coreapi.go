@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/inngest/inngest/pkg/api"
 	"github.com/inngest/inngest/pkg/api/tel"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/config"
 	connectv0 "github.com/inngest/inngest/pkg/connect/rest/v0"
 	"github.com/inngest/inngest/pkg/consts"
@@ -39,6 +40,11 @@ type Options struct {
 	// resolvers.Resolver so insights can execute against it
 	// directly — nil unless --duckdb dual-write started successfully.
 	DuckDB *sql.DB
+
+	// ClickHouse is the dual-write ClickHouse driver handle, threaded through
+	// to resolvers.Resolver so Insights and Sessions can execute against it
+	// directly — nil unless --clickhouse dual-write started successfully.
+	ClickHouse *chdriver.Handle
 
 	AuthMiddleware func(http.Handler) http.Handler
 	Config         config.Config
@@ -104,6 +110,7 @@ func NewCoreApi(o Options) (*CoreAPI, error) {
 		a.resolver = &resolvers.Resolver{
 			Data:            o.Data,
 			DuckDB:          o.DuckDB,
+			ClickHouse:      o.ClickHouse,
 			HistoryReader:   o.HistoryReader,
 			Runner:          o.Runner,
 			QueueReader:     o.QueueReader,
