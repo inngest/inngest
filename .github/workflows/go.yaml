@@ -84,6 +84,36 @@ jobs:
       - name: Smoke
         run: scripts/duckdb-smoke.sh -race
 
+  # Installs the pinned ClickHouse binary and fails if any ClickHouse smoke test
+  # skips or fails.
+  clickhouse-smoke:
+    name: "Test / ClickHouse smoke (pinned binary, no skips)"
+    runs-on: depot-ubuntu-22.04-4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ./go.mod
+
+      - name: Cache pinned ClickHouse binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/clickhouse-state/bin
+          key: clickhouse-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pkg/clickhouse/driver/pinned.go') }}
+
+      - name: Install pinned ClickHouse binary
+        run: |
+          go run ./cmd clickhouse download --state-dir "$RUNNER_TEMP/clickhouse-state"
+          dirname "$(find "$RUNNER_TEMP/clickhouse-state/bin" -type f -name clickhouse)" >> "$GITHUB_PATH"
+
+      - name: Smoke
+        run: scripts/clickhouse-smoke.sh
+
   test-linux-race:
     strategy:
       fail-fast: false
