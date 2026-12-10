@@ -34,9 +34,10 @@ const SyncNewAppDocument = graphql(`
 
 type Props = {
   appsURL: string;
+  showCompute?: boolean;
 };
 
-export const ManualSync = ({ appsURL }: Props) => {
+export const ManualSync = ({ appsURL, showCompute = false }: Props) => {
   const [input = '', setInput] = useLocalStorage('deploymentUrl', '');
   const [failure, setFailure] = useState<CodedError>();
   const [isSyncing, setIsSyncing] = useState(false);
@@ -107,19 +108,53 @@ export const ManualSync = ({ appsURL }: Props) => {
 
   return (
     <>
-      <p>
-        Set <InlineCode>INNGEST_SIGNING_KEY</InlineCode> on your host using the
-        key below. Deploy your app, then enter the URL of its{' '}
-        <Link
-          size="small"
-          className="inline-flex"
-          href="https://www.inngest.com/docs/reference/serve#how-the-serve-api-handler-works"
-        >
-          serve endpoint
-        </Link>
-        .
-      </p>
-
+      {showCompute ? (
+        <p>
+          Set <InlineCode>INNGEST_SIGNING_KEY</InlineCode> on your host using
+          the key below. Deploy your app, then enter the URL of its{' '}
+          <Link
+            size="small"
+            className="inline-flex"
+            href="https://www.inngest.com/docs/reference/serve#how-the-serve-api-handler-works"
+          >
+            serve endpoint
+          </Link>
+          .
+        </p>
+      ) : (
+        <>
+          {' '}
+          <p>
+            To integrate your code hosted on another platform with Inngest, you
+            need to inform Inngest about the location of your app and functions.
+          </p>
+          <br />
+          <p>
+            For example, imagine that your <InlineCode>serve()</InlineCode>{' '}
+            handler (
+            <Link
+              size="small"
+              className="inline-flex"
+              href="https://www.inngest.com/docs/reference/serve#how-the-serve-api-handler-works"
+            >
+              see docs
+            </Link>
+            ) is located at /api/inngest, and your domain is myapp.com. In this
+            scenario, you&apos;ll need to inform Inngest that your apps and
+            functions are hosted at https://myapp.com/api/inngest.
+          </p>
+          <br />
+          <p>
+            After you&apos;ve set up the serve API and deployed your code,{' '}
+            <span className="font-semibold">
+              enter the URL of your project&apos;s serve endpoint to sync your
+              app with Inngest
+            </span>
+            . Verify that you assigned the signing key below to the{' '}
+            <InlineCode>INNGEST_SIGNING_KEY</InlineCode> environment variable:
+          </p>
+        </>
+      )}
       <Secret
         className="my-6"
         kind="event-key"

@@ -45,6 +45,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.clearAllMocks();
 });
 
@@ -66,7 +67,6 @@ it.each(
     access('SUSPENDED'),
     access('VERIFIED', 'previous-account'),
     [{ error: true }],
-    [{ fetching: true }],
   ].map((response) => ({ response })),
 )(
   'falls back to existing onboarding when eligibility is unconfirmed',
@@ -112,3 +112,34 @@ it.each([
     expect(result.current.compute).toBeNull();
   },
 );
+
+it('holds the skeleton while eligibility is loading', async () => {
+  mocks.access.mockReturnValue([{ fetching: true }]);
+  const { result, rerender } = setup();
+  await waitFor(() => expect(result.current.displayOnboarding).toBe(true));
+  expect(result.current.isLoading).toBe(true);
+  mocks.access.mockReturnValue(access('VERIFIED'));
+  rerender();
+  expect(result.current.isLoading).toBe(false);
+  expect(result.current.compute).toBeTruthy();
+});
+
+it('polls only while the Compute guide is shown', async () => {
+  const { result, rerender } = setup();
+  await waitFor(() => expect(result.current.compute).toBeTruthy());
+  mocks.access.mockReturnValue(access('NOT_ELIGIBLE'));
+  rerender();
+  vi.useFakeTimers();
+  mocks.access.mockReturnValue(access('VERIFIED'));
+  rerender();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(mocks.inventory).toHaveBeenCalledTimes(2);
+  mocks.access.mockReturnValue(access('NOT_ELIGIBLE'));
+  rerender();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(mocks.inventory).toHaveBeenCalledTimes(2);
+});

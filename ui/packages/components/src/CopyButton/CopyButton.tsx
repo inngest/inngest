@@ -40,6 +40,7 @@ export function CopyButton({
       onClick={code ? () => handleCopyClick(code) : undefined}
       label={iconOnly ? undefined : label}
       appearance={iconOnly ? 'ghost' : isCopying ? 'solid' : appearance}
+      iconSide={!iconOnly && showIcon ? 'left' : undefined}
       icon={(iconOnly || showIcon) && icon}
       title="Click to copy"
       aria-label={ariaLabel}

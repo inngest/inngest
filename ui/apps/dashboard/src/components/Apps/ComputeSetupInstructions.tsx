@@ -13,11 +13,11 @@ export function ComputeSetupInstructions({
       <div>
         <h3 className="text-base leading-6">1. Log in</h3>
         <p className="text-subtle mb-3 mt-0.5 text-sm leading-[21px]">
-          Choose Production in the browser.
+          Choose only Production in the browser.
         </p>
         <CodeLine
           variant="outlined"
-          code="npx inngest-cli@latest login"
+          code="npx inngest-cli@latest login --force"
           onCopyClick={() => track('login_copy_clicked')}
         />
       </div>
