@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
+	chquery "github.com/inngest/inngest/pkg/clickhouse/query"
 	"github.com/inngest/inngest/pkg/config/registration"
 	connectgrpc "github.com/inngest/inngest/pkg/connect/grpc"
 	connstate "github.com/inngest/inngest/pkg/connect/state"
@@ -119,10 +121,10 @@ func newPublisher(ctx context.Context, opts StartOpts) (pubsub.Publisher, error)
 	return pb, nil
 }
 
-// dualWrite is the opt-in DuckDB dual-write.  it runs only with
-// StartOpts.EnableDuckDB, and only when the duckdb subprocess starts.  on any
-// failure, such as a missing binary or a failed migration, the server starts
-// without it.
+// dualWrite is the opt-in DuckDB or ClickHouse dual-write.  it runs only with
+// StartOpts.EnableDuckDB or StartOpts.EnableClickHouse, and only when the
+// backing store starts.  on any failure, such as a missing binary or a failed
+// migration, the server starts without it.
 type dualWrite struct {
 	// listeners has the dual-write listener when dual-write runs.
 	listeners []execution.SyncLifecycleListener
@@ -133,17 +135,22 @@ type dualWrite struct {
 	// StartOpts.EnableDuckDBReads.
 	readDB *sql.DB
 
+	// clickHouse is the ClickHouse tracing v3 driver handle, non-nil only when
+	// StartOpts.EnableClickHouse is set and initialization succeeded.
+	clickHouse *chdriver.Handle
+
 	// data serves GQL, and the trace and run reads of the REST APIs.  it
-	// also reads runs, events, and run traces from DuckDB when dual-write
-	// runs with StartOpts.EnableDuckDBReads.  writes, and the reads of apps
-	// and functions, use the primary cqrs.Manager, because DuckDB has no
+	// also reads runs, events, and run traces from DuckDB/ClickHouse when
+	// dual-write runs with StartOpts.EnableDuckDBReads or
+	// StartOpts.EnableClickHouseReads.  writes, and the reads of apps
+	// and functions, use the primary cqrs.Manager, because neither store has
 	// apps or functions tables.
 	data cqrs.Manager
 }
 
-// newDualWrite starts the DuckDB dual-write.  when the app stops, it flushes
-// dual-write and stops the subprocess.  this hook runs after every service
-// stops, so no write comes after the flush.
+// newDualWrite starts the DuckDB or ClickHouse dual-write.  when the app stops,
+// it flushes dual-write and stops the backing store.  this hook runs after
+// every service stops, so no write comes after the flush.
 func newDualWrite(
 	ctx context.Context,
 	opts StartOpts,
@@ -154,6 +161,24 @@ func newDualWrite(
 ) *dualWrite {
 	dw := &dualWrite{
 		data: primary,
+	}
+
+	if opts.EnableClickHouse {
+		listener, h := setupClickHouseDualWrite(ctx, opts)
+		if listener == nil {
+			return dw
+		}
+
+		log.Info("dual-write enabled: syncing executions to ClickHouse", "mode", h.Mode.String(), "database", h.Database)
+		dw.listeners = []execution.SyncLifecycleListener{listener}
+		dw.clickHouse = h
+		if opts.EnableClickHouseReads {
+			log.Info("dual-write reads enabled: serving GQL/REST trace and run data from ClickHouse")
+			dw.data = chquery.Wrap(primary, h.Read)
+		}
+
+		lifecycle.Append(fx.StopHook(dw.close))
+		return dw
 	}
 
 	// --persist alone does not write an on-disk Iceberg lake.  that also
@@ -178,18 +203,20 @@ func newDualWrite(
 	return dw
 }
 
-// close flushes dual-write and stops the duckdb subprocess.  the subprocess
-// does not stop when the context of New is cancelled, so it keeps running
-// until close runs.
+// close flushes dual-write and stops the duckdb or clickhouse subprocess.  the
+// subprocess does not stop when the context of New is cancelled, so it keeps
+// running until close runs.
 func (dw *dualWrite) close(ctx context.Context) {
-	if dw.readDB == nil {
+	if dw.readDB == nil && dw.clickHouse == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, dualWriteStopTimeout)
 	defer cancel()
-	// Before stopDualWrite, which closes the write handle and with it
-	// the subprocess readDB's connections run against.
-	_ = dw.readDB.Close()
+	if dw.readDB != nil {
+		// Before stopDualWrite, which closes the write handle and with it
+		// the subprocess readDB's connections run against.
+		_ = dw.readDB.Close()
+	}
 	for _, l := range dw.listeners {
 		stopDualWrite(ctx, l)
 	}

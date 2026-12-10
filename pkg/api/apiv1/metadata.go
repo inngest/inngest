@@ -15,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/api/apiv1/apiv1auth"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
+	"github.com/inngest/inngest/pkg/execution"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/publicerr"
@@ -149,9 +150,10 @@ type AddRunMetadataRequest struct {
 }
 
 type AddRunMetadataOpts struct {
-	State          statev2.RunService
-	TracerProvider tracing.TracerProvider
-	TraceReader    cqrs.TraceReader
+	State                  statev2.RunService
+	TracerProvider         tracing.TracerProvider
+	TraceReader            cqrs.TraceReader
+	SyncLifecycleListeners []execution.SyncLifecycleListener
 }
 
 func AddRunMetadata(ctx context.Context, opts AddRunMetadataOpts, auth apiv1auth.V1Auth, runID ulid.ULID, req *AddRunMetadataRequest) error {
@@ -162,9 +164,10 @@ func AddRunMetadata(ctx context.Context, opts AddRunMetadataOpts, auth apiv1auth
 	r := router{
 		API: &API{
 			opts: Opts{
-				State:          opts.State,
-				TracerProvider: tracerProvider,
-				TraceReader:    opts.TraceReader,
+				State:                  opts.State,
+				TracerProvider:         tracerProvider,
+				TraceReader:            opts.TraceReader,
+				SyncLifecycleListeners: opts.SyncLifecycleListeners,
 			},
 		},
 	}
