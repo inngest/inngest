@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/cli"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/connect/auth"
 	v0 "github.com/inngest/inngest/pkg/connect/rest/v0"
 	"github.com/inngest/inngest/pkg/constraintapi"
@@ -74,6 +75,7 @@ func newDevserver(p devserverParams) *devserver {
 		Opts:                    opts,
 		Data:                    p.CQRS,
 		DuckDB:                  p.DualWrite.readDB,
+		ClickHouse:              p.DualWrite.clickHouse,
 		stepLimitOverrides:      p.Limits.steps,
 		stateSizeLimitOverrides: p.Limits.stateSize,
 		Runner:                  p.Runner,
@@ -105,6 +107,11 @@ type devserver struct {
 	// successfully. Used by devapi.Info to report the "duckdb-insights"
 	// feature flag.
 	DuckDB *sql.DB
+
+	// ClickHouse is the dual-write ClickHouse driver handle (see
+	// setupClickHouseDualWrite in clickhouse.go) -- nil unless --clickhouse
+	// dual-write started successfully.
+	ClickHouse *chdriver.Handle
 
 	stepLimitOverrides      map[string]int
 	stateSizeLimitOverrides map[string]int

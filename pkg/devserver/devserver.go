@@ -125,6 +125,42 @@ type StartOpts struct {
 	// default, independent of EnableDuckDB's own default.
 	EnableDuckDBReads bool `json:"enable_duckdb_reads"`
 
+	// EnableClickHouse opts into ClickHouse tracing v3 dual-write (managed local
+	// `clickhouse server` subprocess, remote ClickHouse server, or ClickHouse
+	// Cloud), gated behind `--clickhouse` (or INNGEST_CLICKHOUSE). Mutually
+	// exclusive with EnableDuckDB.
+	EnableClickHouse bool `json:"enable_clickhouse"`
+
+	// EnableClickHouseReads opts into serving GQL and REST trace/run/event
+	// reads from ClickHouse once ClickHouse dual-write is up (`--clickhouse-reads`
+	// / INNGEST_CLICKHOUSE_READS).
+	EnableClickHouseReads bool `json:"enable_clickhouse_reads"`
+
+	// ClickHouseMode selects "auto", "subprocess", "remote", or "cloud"
+	// (`--clickhouse-mode` / INNGEST_CLICKHOUSE_MODE).
+	ClickHouseMode string `json:"clickhouse_mode,omitempty"`
+
+	// ClickHouseDSN connects to a remote ClickHouse server or ClickHouse Cloud
+	// (`--clickhouse-dsn` / INNGEST_CLICKHOUSE_DSN). Implies remote/cloud mode
+	// when ClickHouseMode is empty or "auto".
+	ClickHouseDSN string `json:"clickhouse_dsn,omitempty"`
+
+	// ClickHouseReadOnlyDSN optionally sets a dedicated read-only ClickHouse DSN
+	// for Insights queries (`--clickhouse-readonly-dsn` / INNGEST_CLICKHOUSE_READONLY_DSN).
+	ClickHouseReadOnlyDSN string `json:"clickhouse_readonly_dsn,omitempty"`
+
+	// ClickHouseDatabase overrides the target ClickHouse database name (defaults
+	// to "inngest" or the database in ClickHouseDSN).
+	ClickHouseDatabase string `json:"clickhouse_database,omitempty"`
+
+	// ClickHouseBinaryPath overrides the local `clickhouse` binary path for
+	// managed subprocess mode (`--clickhouse-bin` / INNGEST_CLICKHOUSE_BIN).
+	ClickHouseBinaryPath string `json:"clickhouse_bin,omitempty"`
+
+	// ClickHouseSkipMigrations skips running embedded ClickHouse migrations at
+	// startup (`--clickhouse-skip-migrations`).
+	ClickHouseSkipMigrations bool `json:"clickhouse_skip_migrations,omitempty"`
+
 	// Debug API
 	DebugAPIPort int `json:"debugAPIPort"`
 }
@@ -142,6 +178,9 @@ func New(ctx context.Context, opts StartOpts) error {
 
 	exp := readExperiments()
 	if err := validateDuckDBPersistenceFlags(opts.Persist, opts.EnableDuckDB, exp.duckDBPersistence); err != nil {
+		return err
+	}
+	if err := validateClickHouseFlags(opts); err != nil {
 		return err
 	}
 	if err := validateInMemoryConstraintStore(exp.inMemoryConstraintStore, opts.Persist, opts.RedisURI); err != nil {
