@@ -121,6 +121,18 @@ jobs:
           go run ./cmd duckdb download --state-dir "$RUNNER_TEMP/duckdb-state"
           dirname "$(find "$RUNNER_TEMP/duckdb-state/bin" -type f -name duckdb)" >> "$GITHUB_PATH"
 
+      - name: Cache pinned ClickHouse binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/clickhouse-state/bin
+          key: clickhouse-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pkg/clickhouse/driver/pinned.go') }}
+
+      - name: Install pinned ClickHouse binary
+        run: |
+          go run ./cmd clickhouse download --state-dir "$RUNNER_TEMP/clickhouse-state"
+          dirname "$(find "$RUNNER_TEMP/clickhouse-state/bin" -type f -name clickhouse)" >> "$GITHUB_PATH"
+
       - name: Test
         run: |
           gotestsum --junitfile=junit.xml --format=standard-verbose -- \
