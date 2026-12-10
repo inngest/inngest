@@ -3,6 +3,7 @@ import { auth, clerkClient } from '@clerk/tanstack-react-start/server';
 import { getTimestampDaysAgo } from '@inngest/components/utils/date';
 import {
   PlainClient,
+  ThreadStatus,
   type CreateThreadInput,
   type ThreadPartsFragment,
   type UpsertCustomTimelineEntryInput,
@@ -25,19 +26,23 @@ const client = new PlainClient({
   apiKey,
 });
 
+// Open tickets (TODO or SNOOZED) a customer may have before we refuse new ones.
+export const MAX_OPEN_TICKETS = 3;
+
+// The requester's identity comes from the Clerk session, never from the body.
 export type RequestBody = {
-  user: {
-    id: string;
-    email: string;
-    name?: string;
-    accountId: string;
-  };
   ticket: {
     type: Exclude<TicketType, null>;
     body: string;
     severity?: BugSeverity;
   };
 };
+
+const jsonResponse = (body: unknown, status: number) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
 
 const createComponents = (
   ticket: RequestBody['ticket'],
@@ -52,10 +57,13 @@ const createComponents = (
 };
 
 //
-// brute force find or create a customer in plain to work around
-// upsert issues in the API when users change or re-use email addresses
-// across orgs
-const getCustomerId = async (email: string, name?: string) => {
+// Find or create the Plain customer for an email. Existing customers are never
+// updated here, so filing a ticket cannot rewrite another customer's identity.
+const getCustomerId = async (
+  email: string,
+  externalId: string | null,
+  name: string | null,
+) => {
   const existing = await client.getCustomerByEmail({
     email,
   });
@@ -69,22 +77,31 @@ const getCustomerId = async (email: string, name?: string) => {
       emailAddress: email,
     },
     onCreate: {
+      externalId: externalId ?? undefined,
       fullName: name || email,
       email: {
-        email: email,
+        email,
         isVerified: true,
       },
     },
-    onUpdate: {
-      fullName: { value: name || email },
-      email: {
-        email: email,
-        isVerified: true,
-      },
-    },
+    onUpdate: {},
   });
 
   return upserted.data?.customer.id;
+};
+
+const countOpenTickets = async (customerId: string) => {
+  const res = await client.getThreads({
+    filters: {
+      customerIds: [customerId],
+      statuses: [ThreadStatus.Todo, ThreadStatus.Snoozed],
+    },
+    first: MAX_OPEN_TICKETS,
+  });
+  if (res.error) {
+    throw new Error(`failed to count open tickets: ${res.error.message}`);
+  }
+  return res.data.threads.length;
 };
 
 export const Route = createFileRoute('/api/support-tickets')({
@@ -102,33 +119,37 @@ export const Route = createFileRoute('/api/support-tickets')({
           );
         }
 
+        const user = await clerkClient().users.getUser(userId);
+        const email = user.primaryEmailAddress?.emailAddress;
+        if (!email) {
+          return jsonResponse(
+            { error: 'Your user has no primary email address' },
+            400,
+          );
+        }
+
         const body = (await request.json()) as RequestBody;
 
-        const upsertedCustomer = await client.upsertCustomer({
-          identifier: {
-            emailAddress: body.user.email,
-          },
-          onCreate: {
-            externalId: body.user.id,
-            fullName: body.user.name || body.user.email,
-            email: {
-              email: body.user.email,
-              isVerified: true,
-            },
-          },
-          onUpdate: {
-            externalId: { value: body.user.id },
-            fullName: body.user.name ? { value: body.user.name } : undefined,
-            email: {
-              email: body.user.email,
-              isVerified: true,
-            },
-          },
-        });
+        const customerId = await getCustomerId(
+          email,
+          user.externalId,
+          user.fullName,
+        );
+        if (!customerId) {
+          return jsonResponse(
+            { error: 'Failed to create or find customer' },
+            500,
+          );
+        }
 
-        const customerId = upsertedCustomer.data?.customer.id
-          ? upsertedCustomer.data.customer.id
-          : await getCustomerId(body.user.email, body.user.name);
+        if ((await countOpenTickets(customerId)) >= MAX_OPEN_TICKETS) {
+          return jsonResponse(
+            {
+              error: `You already have ${MAX_OPEN_TICKETS} open support tickets. Please reply to an existing ticket or wait for one to be resolved.`,
+            },
+            429,
+          );
+        }
 
         const thread: CreateThreadInput = {
           title: ticketTypeTitles[body.ticket.type],
