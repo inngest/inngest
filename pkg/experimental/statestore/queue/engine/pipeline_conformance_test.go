@@ -3982,6 +3982,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runModelCheck(t, "QueueColdReadyOwnership.tla", "QueueColdReadyOwnership.cfg", 0)
 	})
 
+	t.Run("QueueBoundedReady_clean", func(t *testing.T) {
+		runModelCheck(t, "QueueBoundedReady.tla", "QueueBoundedReady.cfg", 0)
+	})
+
 	bugSpotChecks := []struct {
 		tla string
 		cfg string
@@ -4041,6 +4045,15 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugEvictDropsShallowTombSafeLSN.cfg"},
 		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugUnparkDeltaMissesReadyWake.cfg"},
 		{"QueueColdReadyOwnership.tla", "QueueColdReadyOwnership_BugClaimWorkSkipsExternalProbeWhenOtherDue.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugDeferredExceedsCap.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugDeferredBlocksClaimable.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugPerScopeWhaleMonopolizesHub.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugNoActiveClaimProbe.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugRotationAdmitsWithoutDispatchTurn.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugWaitMissesReadyGen.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugOnReadyEvictsRotation.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugPrematureClearDRAMOverflow.cfg"},
+		{"QueueBoundedReady.tla", "QueueBoundedReady_BugStaleProbeRedefersConfirmed.cfg"},
 	}
 	for _, bc := range bugSpotChecks {
 		bc := bc

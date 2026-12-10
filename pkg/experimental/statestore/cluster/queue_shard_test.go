@@ -1514,3 +1514,152 @@ func TestQueueShard_FullCatchupV5EvictedReadyAndShallow(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueShard_ThreeNodeBoundedAllColdFailover(t *testing.T) {
+	tc := newQueueSimTestCluster(t, queueSimClusterOpts{
+		numNodes:                         3,
+		numQueueShards:                   1,
+		rf:                               2,
+		useMemColdIdx:                    false,
+		readyHubMaxEntries:               32,
+		readyHubMaxEntriesPerScope:       4,
+		readyHubOverflowProbeInterval:    8,
+		readyHubRotationDispatchInterval: 4,
+		tableOpts: func(_ string, _ uint32) queueengine.TableOptions {
+			return queueengine.TableOptions{
+				MaxKHot:          2,
+				MinKHot:          0,
+				AllowZeroMinKHot: true,
+				ArenaMaxBytes:    512 << 10,
+				MaxHotDRAMBytes:  4 << 10,
+			}
+		},
+	})
+
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.QueueShardIDs, 1)
+	shardID := tbl.QueueShardIDs[0]
+	sr, ok := tbl.Shard(shardID)
+	require.True(t, ok)
+	oldPrimary := sr.Primary
+	var followerID string
+	for _, peer := range sr.InSync {
+		if peer != oldPrimary {
+			followerID = peer
+			break
+		}
+	}
+	require.NotEmpty(t, followerID)
+
+	// Start controller on a non-primary node so primary crash triggers clean failover.
+	ctrlNode := followerID
+	for _, nid := range tc.nodeOrder {
+		if nid != oldPrimary && nid != followerID {
+			ctrlNode = nid
+			break
+		}
+	}
+	tc.startControllerOn(ctrlNode)
+
+	pNode := tc.nodes[oldPrimary]
+	pQS := pNode.QueueShard(shardID)
+	require.NotNil(t, pQS)
+	require.Equal(t, 32, pQS.ReadyHub().MaxEntries())
+	require.Equal(t, 4, pQS.ReadyHub().MaxEntriesPerScope())
+
+	// Enqueue 64 distinct scopes (exceeding MaxEntries=32) on the primary.
+	now := tc.clk.NowMS()
+	gid := queueTestGroupID(99)
+	const totalPtrs = 64
+	for i := 0; i < totalPtrs; i++ {
+		ptr := queueTestPtr(1, uint64(i+1), uint64(i+1))
+		require.NoError(t, pQS.WithTable(func(qt *queueengine.Table) error {
+			_, err := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(fmt.Sprintf("cluster-cold-%d", i)),
+				GroupID: gid,
+				AtMS:    now - 500 + int64(i*2),
+				Payload: []byte("cluster-bounded"),
+			})
+			return err
+		}))
+		require.LessOrEqual(t, pQS.ReadyHub().Len(), 32)
+	}
+
+	// Wait for follower to replicate and apply all 64 enqueues, then checkpoint/evict on both.
+	_, targetDur, _, _ := pQS.WALState()
+	fQS := tc.nodes[followerID].QueueShard(shardID)
+	require.NotNil(t, fQS)
+	tc.waitUntil(10*time.Second, "follower catches up to primary enqueue LSN", func() bool {
+		return fQS.AppliedLSN() >= targetDur
+	})
+
+	require.NoError(t, pQS.FlushForSnapshot(tc.ctx, targetDur, 0))
+	require.NoError(t, fQS.FlushForSnapshot(tc.ctx, targetDur, 0))
+	require.True(t, fQS.Table().HasEvictedReadyPointers(), "follower should have evicted ready pointers after MinKHot=0 checkpoint")
+
+	// Crash old primary and wait for follower to promote and complete bounded ReadyHub resync.
+	tc.stopNode(oldPrimary)
+
+	var newPrimary string
+	tc.waitUntil(15*time.Second, "new primary promoted and bounded ReadyHub resynced", func() bool {
+		curTbl := tc.coord.Table()
+		curSR, exists := curTbl.Shard(shardID)
+		if !exists || curSR.Primary == "" || curSR.Primary == oldPrimary || curSR.MinCommittedTerm < curSR.Term {
+			return false
+		}
+		n := tc.nodes[curSR.Primary]
+		if n == nil {
+			return false
+		}
+		qs := n.QueueShard(shardID)
+		rep := n.Replica(shardID)
+		if qs == nil || rep == nil || !rep.IsOpen() || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+			return false
+		}
+		newPrimary = curSR.Primary
+		return true
+	})
+
+	npNode := tc.nodes[newPrimary]
+	npQS := npNode.QueueShard(shardID)
+	require.Equal(t, 32, npQS.ReadyHub().MaxEntries())
+	require.Equal(t, 4, npQS.ReadyHub().MaxEntriesPerScope())
+	require.LessOrEqual(t, npQS.ReadyHub().Len(), 32)
+	require.True(t, npQS.ReadyHub().IsOverflowed())
+	require.NoError(t, npQS.ReadyHub().VerifyInvariants())
+
+	// Public ReadyPointersErr on new primary MUST remain 100% complete (all 64 pointers).
+	allReady, err := npQS.Table().ReadyPointersErr()
+	require.NoError(t, err)
+	require.Len(t, allReady, totalPtrs)
+
+	// Drain 100% of all 64 pointers via RunClaimWork while ReadyHub stays <= 32 throughout!
+	claimDeps := queueengine.ClaimWorkDeps{
+		Clock:             tc.clk,
+		Hub:               npQS.ReadyHub(),
+		WithTable:         npQS.WithTable,
+		FenceCh:           npQS.FenceCh(),
+		CheckPrimaryWrite: npNode.Replica(shardID).CheckPrimaryWrite,
+	}
+	claimed := make(map[string]bool, totalPtrs)
+	for len(claimed) < totalPtrs {
+		require.LessOrEqual(t, npQS.ReadyHub().Len(), 32)
+		resp, cErr := queueengine.RunClaimWork(tc.ctx, claimDeps, stqueue.ClaimWorkReq{
+			MaxItems: 1,
+			MaxWait:  0,
+			OwnerID:  [16]byte{42},
+		})
+		require.NoError(t, cErr)
+		require.Len(t, resp.Items, 1, "draining stalled on new primary at %d/%d", len(claimed), totalPtrs)
+		claimed[string(resp.Items[0].ItemID)] = true
+		require.NoError(t, npQS.WithTable(func(qt *queueengine.Table) error {
+			return qt.AckLease(tc.ctx, stqueue.AckLeaseReq{
+				ItemIDHash: resp.Items[0].ItemIDHash,
+				LeaseToken: resp.Items[0].LeaseToken,
+			})
+		}))
+	}
+	require.Len(t, claimed, totalPtrs)
+	require.NoError(t, npQS.ReadyHub().VerifyInvariants())
+}

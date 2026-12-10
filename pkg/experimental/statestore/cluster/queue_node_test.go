@@ -205,14 +205,45 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		require.Equal(t, 1, kvCnt)
 		require.Equal(t, 1, qCnt)
 	})
+
+	t.Run("reject negative QueueReadyHub limits", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		_, err := NewNode(NodeConfig{
+			NodeID:                  "n-neg-max",
+			Addr:                    "n-neg-max:9000",
+			Clock:                   clk,
+			WALFS:                   sim.NewSimFS(sim.NewRand(8102)),
+			ShardFSFactory:          makeQueueSimShardFSFactory(8102),
+			KeyTTL:                  time.Hour,
+			ClaimTTL:                time.Hour,
+			QueueReadyHubMaxEntries: -1,
+		})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+
+		_, err = NewNode(NodeConfig{
+			NodeID:                          "n-neg-scope",
+			Addr:                            "n-neg-scope:9000",
+			Clock:                           clk,
+			WALFS:                           sim.NewSimFS(sim.NewRand(8103)),
+			ShardFSFactory:                  makeQueueSimShardFSFactory(8103),
+			KeyTTL:                          time.Hour,
+			ClaimTTL:                        time.Hour,
+			QueueReadyHubMaxEntriesPerScope: -1,
+		})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+	})
 }
 
 type queueSimClusterOpts struct {
-	numNodes       int
-	numQueueShards int
-	rf             int
-	useMemColdIdx  bool
-	tableOpts      func(nodeID string, shardID uint32) queueengine.TableOptions
+	numNodes                         int
+	numQueueShards                   int
+	rf                               int
+	useMemColdIdx                    bool
+	tableOpts                        func(nodeID string, shardID uint32) queueengine.TableOptions
+	readyHubMaxEntries               int
+	readyHubMaxEntriesPerScope       int
+	readyHubOverflowProbeInterval    uint64
+	readyHubRotationDispatchInterval uint64
 }
 
 type queueSimTestCluster struct {
@@ -327,10 +358,14 @@ func newQueueSimTestCluster(t *testing.T, opts queueSimClusterOpts) *queueSimTes
 			KVMemTableBytes:             4 << 20,
 			KVCommitPersistInterval:     25 * time.Millisecond,
 			KVCommitPersistMinInterval:  5 * time.Millisecond,
-			QueueUseMemCold:             false,
-			QueueUseMemColdIndex:        opts.useMemColdIdx,
-			QueueColdIndexMemTableBytes: 4 << 20,
-			QueueLeaderInterval:         40 * time.Millisecond,
+			QueueUseMemCold:                       false,
+			QueueUseMemColdIndex:                  opts.useMemColdIdx,
+			QueueColdIndexMemTableBytes:           4 << 20,
+			QueueReadyHubMaxEntries:               opts.readyHubMaxEntries,
+			QueueReadyHubMaxEntriesPerScope:       opts.readyHubMaxEntriesPerScope,
+			QueueReadyHubOverflowProbeInterval:    opts.readyHubOverflowProbeInterval,
+			QueueReadyHubRotationDispatchInterval: opts.readyHubRotationDispatchInterval,
+			QueueLeaderInterval:                   40 * time.Millisecond,
 			QueueMaintInterval:          200 * time.Millisecond,
 		}
 		if !opts.useMemColdIdx {
