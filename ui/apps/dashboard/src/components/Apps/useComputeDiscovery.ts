@@ -11,7 +11,7 @@ export type ComputeTracking = {
 };
 
 export function useComputeDiscovery(
-  surface: 'apps_empty' | 'sync_new' | 'apps_list',
+  surface: 'apps_empty' | 'sync_new' | 'cloud_onboarding' | 'apps_list',
   envSlug: string,
   tracking?: ComputeTracking,
   context?: Record<string, string>,

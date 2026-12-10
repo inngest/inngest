@@ -62,7 +62,11 @@ function AppsPage() {
           )
         }
       />
-      <div className="bg-canvasBase mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 pb-4 pt-16">
+      <div
+        className={`bg-canvasBase mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 pb-4 ${
+          reviewingCompute || compute ? 'pt-12' : 'pt-16'
+        }`}
+      >
         {isLoading ? (
           <div className="mb-4 flex items-center justify-center">
             <div className="mt-[50px] w-full max-w-4xl">

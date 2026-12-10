@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Apps } from './Apps';
 
 const mocks = vi.hoisted(() => ({
+  slug: 'production',
   accountID: 'account',
   query: vi.fn(),
   apps: vi.fn(),
@@ -22,7 +23,7 @@ vi.mock('./useUnattachedSyncs', () => ({
   useLatestUnattachedSync: () => ({}),
 }));
 vi.mock('../Environments/environment-context', () => ({
-  useEnvironment: () => ({ id: 'env', slug: 'production' }),
+  useEnvironment: () => ({ id: 'env', slug: mocks.slug }),
 }));
 vi.mock('@clerk/tanstack-react-start', () => ({
   useAuth: () => ({ userId: 'user', orgId: 'org' }),
@@ -44,6 +45,7 @@ function result(status: string, fetching = false, error = false) {
 }
 const guide = () => screen.queryByRole('link', { name: /view setup guide/i });
 beforeEach(() => {
+  mocks.slug = 'production';
   mocks.accountID = 'account';
   mocks.apps.mockReturnValue({ data: [{ id: 'existing' }] });
   mocks.query.mockReturnValue(result('VERIFIED'));
@@ -126,3 +128,14 @@ it('opens the guide externally and remembers dismissal without recording preview
   expect(screen.getByText('Existing app')).toBeTruthy();
   expect(send).not.toHaveBeenCalled();
 });
+
+it.each([false, true])(
+  'skips the card and eligibility check outside Production (preview %s)',
+  (preview) => {
+    mocks.slug = 'branch';
+    render(<Apps previewComputeCard={preview} />);
+    expect(guide()).toBeNull();
+    expect(mocks.query.mock.lastCall?.[0].pause).toBe(true);
+    expect(screen.getByText('Existing app')).toBeTruthy();
+  },
+);

@@ -9,6 +9,7 @@ import {
   EmptyArchivedCard,
 } from '@/components/Apps/EmptyAppsCard';
 import { UnattachedSyncsCard } from '@/components/Apps/UnattachedSyncsCard';
+import { staticSlugs } from '@/utils/environments';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useApps } from './useApps';
 import { useLatestUnattachedSync } from './useUnattachedSyncs';
@@ -37,7 +38,10 @@ export function Apps({
   const appsRes = useApps({ envID: env.id, isArchived, userId });
   const { organization } = useOrganization();
   const accountID = organization?.publicMetadata.accountID;
-  const eligibleList = !isArchived && !!appsRes.data?.length;
+  const eligibleList =
+    env.slug === staticSlugs.production &&
+    !isArchived &&
+    !!appsRes.data?.length;
   const access = useComputeAccess(
     eligibleList && !previewComputeCard,
     accountID,
