@@ -45,13 +45,20 @@ vi.mock('@clerk/tanstack-react-start', () => ({
   },
 }));
 vi.mock('@/queries/environments', () => ({
-  useEnvironments: () => [{ data: [] }],
+  useEnvironments: () => [
+    {
+      data: [
+        { id: activeOrg + '-prod', name: 'Production', type: 'PRODUCTION' },
+      ],
+    },
+  ],
 }));
 vi.mock('@/components/Sandboxes/SandboxUpgradeNotice', () => ({
   SandboxUpgradeNotice: () => null,
 }));
 
-const fetchDetails = vi.fn(async (url: URL, init: RequestInit) => {
+const fetchAuthorization = vi.fn(async (url: URL, init: RequestInit) => {
+  if (init.method === 'POST') return Response.json({ status: 'approved' });
   expect(url.pathname + url.search).toBe(
     '/oauth/authorization?request=cli-request&user_code=ABCD-EFGH',
   );
@@ -62,8 +69,8 @@ const fetchDetails = vi.fn(async (url: URL, init: RequestInit) => {
     client_name: 'Inngest CLI',
     default_session_name: 'Inngest CLI',
     flow: 'device',
-    permission_groups: [],
-    requested_scopes: [],
+    permission_groups: [{ resource: 'apps', read: ['apps:read:*'], write: [] }],
+    requested_scopes: ['apps:read:*'],
     user_code: 'ABCD-EFGH',
   });
 });
@@ -72,7 +79,7 @@ beforeEach(() => {
   membershipCount = 2;
   activeOrg = 'First org';
   vi.stubEnv('VITE_API_URL', 'https://api.example.test');
-  vi.stubGlobal('fetch', fetchDetails);
+  vi.stubGlobal('fetch', fetchAuthorization.mockClear());
   window.scrollTo = vi.fn();
 });
 afterEach(() => {
@@ -103,7 +110,7 @@ function renderApproval() {
   return router;
 }
 
-it('returns from the organization picker to the same pending request under the selected organization', async () => {
+it('returns to the same request and approves it only when the user confirms in the selected organization', async () => {
   const router = renderApproval();
   await screen.findByText('First org');
   fireEvent.click(screen.getByRole('link', { name: 'Switch organization' }));
@@ -113,6 +120,27 @@ it('returns from the organization picker to the same pending request under the s
   await screen.findByText('Second org', { selector: 'strong' });
   expect(router.state.location.href).toBe(approvalUrl);
   expect(screen.getByText('ABCD-EFGH')).toBeTruthy();
+
+  fireEvent.click(screen.getByText('Select an environment'));
+  fireEvent.click(await screen.findByRole('option', { name: 'Production' }));
+  const submissions = () =>
+    fetchAuthorization.mock.calls.filter(([, init]) => init.method === 'POST');
+  expect(submissions()).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+  await screen.findByRole('heading', { name: 'Access approved' });
+  expect(submissions()).toHaveLength(1);
+  const [[url, init]] = submissions();
+  expect(url.pathname).toBe('/oauth/authorization');
+  expect(new Headers(init.headers).get('Authorization')).toBe(
+    'Bearer Second org',
+  );
+  expect(JSON.parse(String(init.body))).toMatchObject({
+    request: 'cli-request',
+    permission_grants: ['apps:read:*'],
+    resource_boundary_mode: 'single_env',
+    workspace_id: 'Second org-prod',
+  });
 });
 
 it.each([undefined, 0, 1])(
@@ -128,7 +156,7 @@ it.each([undefined, 0, 1])(
 );
 
 it('offers switching when the current organization has disabled CLI login', async () => {
-  fetchDetails.mockResolvedValueOnce(
+  fetchAuthorization.mockResolvedValueOnce(
     Response.json({ error: 'CLI login disabled' }, { status: 403 }),
   );
   renderApproval();
