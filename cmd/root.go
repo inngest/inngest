@@ -9,6 +9,7 @@ import (
 
 	"github.com/inngest/inngest/cmd/apiv2cli"
 	authcmd "github.com/inngest/inngest/cmd/auth"
+	clickhousecmd "github.com/inngest/inngest/cmd/clickhouse"
 	computecmd "github.com/inngest/inngest/cmd/compute"
 	"github.com/inngest/inngest/cmd/devserver"
 	"github.com/inngest/inngest/cmd/duckdb"
@@ -127,6 +128,7 @@ func execute() {
 			computecmd.DeployCommand(),
 			apiv2cli.Command(),
 			devserver.Command(),
+			clickhousecmd.Command(),
 			duckdb.Command(),
 			version.Command(),
 			start.Command(),

@@ -1,0 +1,802 @@
+package driver
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+)
+
+const (
+	subprocessMaxPortAttempts          = 3
+	subprocessShutdownTimeout          = 10 * time.Second
+	subprocessCancelledShutdownTimeout = 2 * time.Second
+	subprocessPingPollInterval         = 25 * time.Millisecond
+	subprocessStderrTailBytes             = 16 << 10
+	subprocessErrLogTailBytes             = 4 << 10
+	subprocessMarkCacheBytes              = 64 << 20 // 64 MiB
+	defaultSubprocessMaxServerMemoryRatio = 0.5
+)
+
+type serverConfigParams struct {
+	HTTPPort             int
+	TCPPort              int
+	DataPath             string
+	TmpPath              string
+	UserFilesPath        string
+	FormatSchemas        string
+	LogPath              string
+	ErrorLogPath         string
+	UsersXMLPath         string
+	LocalAccessPath      string
+	MaxServerMemoryBytes uint64
+	MaxServerMemoryRatio float64
+}
+
+type usersConfigParams struct {
+	AdminPassword string
+	Limits        ResourceLimits
+}
+
+func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
+	dbName := opts.Database
+	if dbName == "" {
+		dbName = defaultDatabase
+	}
+	if err := validateIdentifier(dbName); err != nil {
+		return nil, err
+	}
+
+	// Always resolve cached binaries from DefaultCacheDir() (0700 per-user cache)
+	// rather than opts.StateDir (e.g. ./.inngest inside a project repository) so
+	// `inngest clickhouse download` and `inngest dev --clickhouse` share one cache
+	// and a repo cannot smuggle an executable under ./.inngest/bin/clickhouse.
+	binPath, err := ResolveBinary(ctx, opts.BinaryPath, "")
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		dataDir      string
+		ephemeralDir string
+		lockFile     *os.File
+	)
+	if opts.Persist {
+		if opts.StateDir == "" {
+			return nil, errors.New("clickhouse: StateDir is required when Persist is true")
+		}
+		dataDir = filepath.Join(opts.StateDir, "clickhouse")
+		if err := os.MkdirAll(dataDir, 0o750); err != nil {
+			return nil, fmt.Errorf("clickhouse: creating persistent data dir: %w", err)
+		}
+		lockFile, err = acquireDataDirLock(dataDir)
+		if err != nil {
+			return nil, err
+		}
+		reapStalePIDFile(filepath.Join(dataDir, "clickhouse.pid"))
+	} else {
+		sweepStaleEphemeralDirs()
+		dataDir, err = os.MkdirTemp("", "inngest-clickhouse-*")
+		if err != nil {
+			return nil, fmt.Errorf("clickhouse: creating ephemeral data dir: %w", err)
+		}
+		ephemeralDir = dataDir
+		lockFile, err = acquireDataDirLock(dataDir)
+		if err != nil {
+			_ = os.RemoveAll(dataDir)
+			return nil, err
+		}
+	}
+
+	cleanupDir := func() {
+		releaseDataDirLock(lockFile)
+		lockFile = nil
+		if !opts.Persist {
+			_ = os.RemoveAll(dataDir)
+		}
+	}
+
+	for _, sub := range []string{"data", "tmp", "user_files", "format_schemas", "logs", "access"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o750); err != nil {
+			cleanupDir()
+			return nil, fmt.Errorf("clickhouse: creating subdir %q: %w", sub, err)
+		}
+	}
+
+	adminPass, err := randomHexPassword(24)
+	if err != nil {
+		cleanupDir()
+		return nil, err
+	}
+	rwPass, err := randomHexPassword(24)
+	if err != nil {
+		cleanupDir()
+		return nil, err
+	}
+	roPass, err := randomHexPassword(24)
+	if err != nil {
+		cleanupDir()
+		return nil, err
+	}
+	insightsPass, err := randomHexPassword(24)
+	if err != nil {
+		cleanupDir()
+		return nil, err
+	}
+
+	usersXML, err := renderUsersXML(usersConfigParams{
+		AdminPassword: adminPass,
+		Limits:        opts.ResourceLimits,
+	})
+	if err != nil {
+		cleanupDir()
+		return nil, err
+	}
+	usersPath := filepath.Join(dataDir, "users.xml")
+	if err := os.WriteFile(usersPath, []byte(usersXML), 0o600); err != nil {
+		cleanupDir()
+		return nil, fmt.Errorf("clickhouse: writing users.xml: %w", err)
+	}
+
+	errLogPath := filepath.Join(dataDir, "logs", "clickhouse-server.err.log")
+
+	var (
+		proc     *managedProcess
+		tcpPort  int
+		httpPort int
+		startErr error
+	)
+	for attempt := 0; attempt < subprocessMaxPortAttempts; attempt++ {
+		tcpPort, httpPort, err = allocateFreePorts()
+		if err != nil {
+			cleanupDir()
+			return nil, err
+		}
+
+		cfgXML, err := renderServerConfigXML(serverConfigParams{
+			HTTPPort:             httpPort,
+			TCPPort:              tcpPort,
+			DataPath:             filepath.Join(dataDir, "data") + string(filepath.Separator),
+			TmpPath:              filepath.Join(dataDir, "tmp") + string(filepath.Separator),
+			UserFilesPath:        filepath.Join(dataDir, "user_files") + string(filepath.Separator),
+			FormatSchemas:        filepath.Join(dataDir, "format_schemas") + string(filepath.Separator),
+			LogPath:              filepath.Join(dataDir, "logs", "clickhouse-server.log"),
+			ErrorLogPath:         errLogPath,
+			UsersXMLPath:         usersPath,
+			LocalAccessPath:      filepath.Join(dataDir, "access") + string(filepath.Separator),
+			MaxServerMemoryBytes: opts.MaxServerMemoryBytes,
+			MaxServerMemoryRatio: opts.MaxServerMemoryRatio,
+		})
+		if err != nil {
+			cleanupDir()
+			return nil, err
+		}
+
+		cfgPath := filepath.Join(dataDir, "config.xml")
+		if err := os.WriteFile(cfgPath, []byte(cfgXML), 0o600); err != nil {
+			cleanupDir()
+			return nil, fmt.Errorf("clickhouse: writing config.xml: %w", err)
+		}
+
+		pidPath := filepath.Join(dataDir, "clickhouse.pid")
+		proc, startErr = startManagedProcess(ctx, binPath, cfgPath, pidPath, errLogPath, ephemeralDir, httpPort, opts.StartupTimeout)
+		if startErr == nil {
+			break
+		}
+		if !isPortBindError(startErr) || attempt == subprocessMaxPortAttempts-1 {
+			cleanupDir()
+			return nil, startErr
+		}
+	}
+
+	tcpAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(tcpPort))
+	httpAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(httpPort))
+
+	shutdownProc := func() {
+		_ = proc.stop(context.Background())
+		cleanupDir()
+	}
+
+	// Bootstrap database and SQL-managed users (inngest, inngest_readonly,
+	// inngest_insights) in local_directory so subsequent GRANT statements in
+	// migrations succeed (users defined in users.xml are read-only for SQL GRANTs).
+	if err := bootstrapSubprocess(ctx, tcpAddr, dbName, adminPass, rwPass, roPass, insightsPass, opts.StartupTimeout); err != nil {
+		shutdownProc()
+		return nil, err
+	}
+
+	mkOpts := func(user, pass string, maxConns int) *clickhouse.Options {
+		return &clickhouse.Options{
+			Addr: []string{tcpAddr},
+			Auth: clickhouse.Auth{
+				Database: dbName,
+				Username: user,
+				Password: pass,
+			},
+			MaxOpenConns:    maxConns,
+			MaxIdleConns:    min(maxConns, 4),
+			ConnMaxLifetime: time.Hour,
+			DialTimeout:     5 * time.Second,
+		}
+	}
+
+	writeConn, err := clickhouse.Open(mkOpts("inngest", rwPass, opts.WriteMaxConns))
+	if err != nil {
+		shutdownProc()
+		return nil, fmt.Errorf("clickhouse: opening subprocess write conn: %w", err)
+	}
+
+	readConn, err := clickhouse.Open(mkOpts("inngest", rwPass, opts.ReadMaxConns))
+	if err != nil {
+		_ = writeConn.Close()
+		shutdownProc()
+		return nil, fmt.Errorf("clickhouse: opening subprocess read conn: %w", err)
+	}
+
+	roConn, err := clickhouse.Open(mkOpts("inngest_insights", insightsPass, opts.ReadOnlyMaxConns))
+	if err != nil {
+		_ = readConn.Close()
+		_ = writeConn.Close()
+		shutdownProc()
+		return nil, fmt.Errorf("clickhouse: opening subprocess insights readonly conn: %w", err)
+	}
+
+	sqlDB := clickhouse.OpenDB(mkOpts("inngest", rwPass, 4))
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := writeConn.Ping(pingCtx); err != nil {
+		_ = sqlDB.Close()
+		_ = roConn.Close()
+		_ = readConn.Close()
+		_ = writeConn.Close()
+		shutdownProc()
+		return nil, fmt.Errorf("clickhouse: pinging subprocess write conn: %w", err)
+	}
+	if err := roConn.Ping(pingCtx); err != nil {
+		_ = sqlDB.Close()
+		_ = roConn.Close()
+		_ = readConn.Close()
+		_ = writeConn.Close()
+		shutdownProc()
+		return nil, fmt.Errorf("clickhouse: pinging subprocess readonly conn: %w", err)
+	}
+
+	return &Handle{
+		Write:    writeConn,
+		Read:     readConn,
+		ReadOnly: roConn,
+		SQLDB:    sqlDB,
+		Database: dbName,
+		Mode:     ModeSubprocess,
+		Caps: Capabilities{
+			UseAsyncInsert:      false,
+			FlushInterval:       200 * time.Millisecond,
+			IsLocal:             true,
+			ReadOnlyViaSettings: false,
+		},
+		TCPAddr:  tcpAddr,
+		HTTPAddr: httpAddr,
+		DataDir:  dataDir,
+		closeFn: func(closeCtx context.Context) error {
+			err := proc.stop(closeCtx)
+			cleanupDir()
+			return err
+		},
+	}, nil
+}
+
+func bootstrapSubprocess(ctx context.Context, tcpAddr, dbName, adminPass, rwPass, roPass, insightsPass string, timeout time.Duration) error {
+	bootCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	adminConn, err := clickhouse.Open(&clickhouse.Options{
+		Addr: []string{tcpAddr},
+		Auth: clickhouse.Auth{
+			Database: "default",
+			Username: "default",
+			Password: adminPass,
+		},
+		MaxOpenConns: 2,
+		DialTimeout:  5 * time.Second,
+	})
+	if err != nil {
+		return fmt.Errorf("clickhouse: opening bootstrap connection: %w", err)
+	}
+	defer func() { _ = adminConn.Close() }()
+
+	if err := adminConn.Ping(bootCtx); err != nil {
+		return fmt.Errorf("clickhouse: pinging bootstrap connection: %w", err)
+	}
+
+	stmts := []string{
+		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", dbName),
+		fmt.Sprintf("CREATE USER IF NOT EXISTS inngest IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'default'", rwPass),
+		fmt.Sprintf("ALTER USER inngest IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'default'", rwPass),
+		fmt.Sprintf("GRANT ALL ON %s.* TO inngest WITH GRANT OPTION", dbName),
+		"GRANT KILL QUERY ON *.* TO inngest",
+		"GRANT SELECT ON system.processes TO inngest",
+		"GRANT SELECT ON system.parts TO inngest",
+		"GRANT SELECT ON system.tables TO inngest",
+		fmt.Sprintf("CREATE USER IF NOT EXISTS inngest_readonly IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", roPass),
+		fmt.Sprintf("ALTER USER inngest_readonly IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", roPass),
+		fmt.Sprintf("CREATE USER IF NOT EXISTS inngest_insights IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", insightsPass),
+		fmt.Sprintf("ALTER USER inngest_insights IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", insightsPass),
+	}
+	for _, stmt := range stmts {
+		if err := adminConn.Exec(bootCtx, stmt); err != nil {
+			return fmt.Errorf("clickhouse: bootstrap SQL failed: %w", err)
+		}
+	}
+	return nil
+}
+
+type managedProcess struct {
+	cmd           *exec.Cmd
+	stderr        *tailBuffer
+	exitCh        chan struct{}
+	disarmWatcher func()
+
+	exitMu  sync.Mutex
+	exitErr error
+}
+
+func startManagedProcess(ctx context.Context, binPath, cfgPath, pidPath, errLogPath, ephemeralDir string, httpPort int, timeout time.Duration) (*managedProcess, error) {
+	cmd := exec.Command(binPath, "server", "--config-file="+cfgPath, "--pidfile="+pidPath)
+	configureSubprocessPlatform(cmd)
+	cmd.Env = withEnvOverride(os.Environ(), "CLICKHOUSE_WATCHDOG_ENABLE", "0")
+	stderr := newTailBuffer(subprocessStderrTailBytes)
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("clickhouse: starting server subprocess: %w", err)
+	}
+
+	disarm := startParentDeathWatcher(cmd.Process.Pid, ephemeralDir)
+
+	mp := &managedProcess{
+		cmd:           cmd,
+		stderr:        stderr,
+		exitCh:        make(chan struct{}),
+		disarmWatcher: disarm,
+	}
+	go func() {
+		err := cmd.Wait()
+		mp.exitMu.Lock()
+		mp.exitErr = err
+		mp.exitMu.Unlock()
+		disarm()
+		close(mp.exitCh)
+	}()
+
+	if err := mp.waitReady(ctx, httpPort, errLogPath, timeout); err != nil {
+		_ = mp.stop(context.Background())
+		return nil, err
+	}
+	return mp, nil
+}
+
+func (p *managedProcess) waitReady(ctx context.Context, httpPort int, errLogPath string, timeout time.Duration) error {
+	readyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	pingURL := fmt.Sprintf("http://127.0.0.1:%d/ping", httpPort)
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+
+	ticker := time.NewTicker(subprocessPingPollInterval)
+	defer ticker.Stop()
+
+	formatDiag := func() string {
+		var b strings.Builder
+		if s := strings.TrimSpace(p.stderr.String()); s != "" {
+			b.WriteString("; stderr:\n")
+			b.WriteString(s)
+		}
+		if s := strings.TrimSpace(readTailFile(errLogPath, subprocessErrLogTailBytes)); s != "" {
+			b.WriteString("; error log tail:\n")
+			b.WriteString(s)
+		}
+		return b.String()
+	}
+
+	for {
+		select {
+		case <-p.exitCh:
+			p.exitMu.Lock()
+			exitErr := p.exitErr
+			p.exitMu.Unlock()
+			return fmt.Errorf("clickhouse: server exited before becoming ready (%w)%s", exitErr, formatDiag())
+		case <-readyCtx.Done():
+			return fmt.Errorf("clickhouse: timed out waiting for server at %s (%w)%s", pingURL, readyCtx.Err(), formatDiag())
+		case <-ticker.C:
+			req, err := http.NewRequestWithContext(readyCtx, http.MethodGet, pingURL, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+func (p *managedProcess) stop(ctx context.Context) error {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return nil
+	}
+	if p.disarmWatcher != nil {
+		p.disarmWatcher()
+	}
+
+	select {
+	case <-p.exitCh:
+		return nil
+	default:
+	}
+
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+
+	waitDur := shutdownWaitDuration(ctx)
+
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	select {
+	case <-p.exitCh:
+		return nil
+	case <-timer.C:
+		killProcessGroup(p.cmd.Process.Pid)
+		_ = p.cmd.Process.Signal(syscall.SIGKILL)
+		<-p.exitCh
+		return nil
+	}
+}
+
+func shutdownWaitDuration(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return subprocessShutdownTimeout
+	}
+	if ctx.Err() != nil {
+		return subprocessCancelledShutdownTimeout
+	}
+	waitDur := subprocessShutdownTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem <= 0 {
+			return subprocessCancelledShutdownTimeout
+		} else if rem < waitDur {
+			waitDur = rem
+		}
+	}
+	return waitDur
+}
+
+func withEnvOverride(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+value)
+}
+
+func readTailFile(path string, maxBytes int64) string {
+	if path == "" || maxBytes <= 0 {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	offset := int64(0)
+	if info.Size() > maxBytes {
+		offset = info.Size() - maxBytes
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func allocateFreePorts() (tcpPort, httpPort int, err error) {
+	l1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, 0, fmt.Errorf("clickhouse: allocating tcp port: %w", err)
+	}
+	defer func() { _ = l1.Close() }()
+
+	l2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, 0, fmt.Errorf("clickhouse: allocating http port: %w", err)
+	}
+	defer func() { _ = l2.Close() }()
+
+	return l1.Addr().(*net.TCPAddr).Port, l2.Addr().(*net.TCPAddr).Port, nil
+}
+
+func isPortBindError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 210 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "cannot bind") ||
+		strings.Contains(msg, "listen failed") ||
+		strings.Contains(msg, "code: 210")
+}
+
+func randomHexPassword(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("clickhouse: generating random password: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func xmlEscape(s string) (string, error) {
+	var buf bytes.Buffer
+	if err := xml.EscapeText(&buf, []byte(s)); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+func renderServerConfigXML(cfg serverConfigParams) (string, error) {
+	fields := []string{
+		cfg.DataPath,
+		cfg.TmpPath,
+		cfg.UserFilesPath,
+		cfg.FormatSchemas,
+		cfg.LogPath,
+		cfg.ErrorLogPath,
+		cfg.UsersXMLPath,
+		cfg.LocalAccessPath,
+	}
+	esc := make([]string, len(fields))
+	for i, f := range fields {
+		var err error
+		esc[i], err = xmlEscape(f)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	var memoryLimitTag string
+	if cfg.MaxServerMemoryBytes > 0 {
+		memoryLimitTag = fmt.Sprintf("<max_server_memory_usage>%d</max_server_memory_usage>", cfg.MaxServerMemoryBytes)
+	} else {
+		ratio := cfg.MaxServerMemoryRatio
+		if !(ratio > 0 && ratio <= 1) {
+			ratio = defaultSubprocessMaxServerMemoryRatio
+		}
+		memoryLimitTag = fmt.Sprintf("<max_server_memory_usage_to_ram_ratio>%g</max_server_memory_usage_to_ram_ratio>", ratio)
+	}
+
+	return fmt.Sprintf(`<?xml version="1.0"?>
+<clickhouse>
+  <logger>
+    <level>warning</level>
+    <log>%s</log>
+    <errorlog>%s</errorlog>
+    <size>10M</size>
+    <count>2</count>
+  </logger>
+  <listen_host>127.0.0.1</listen_host>
+  <http_port>%d</http_port>
+  <tcp_port>%d</tcp_port>
+  <timezone>UTC</timezone>
+  <path>%s</path>
+  <tmp_path>%s</tmp_path>
+  <user_files_path>%s</user_files_path>
+  <format_schema_path>%s</format_schema_path>
+  <mark_cache_size>%d</mark_cache_size>
+  %s
+  <query_log remove="remove"/>
+  <query_thread_log remove="remove"/>
+  <trace_log remove="remove"/>
+  <metric_log remove="remove"/>
+  <asynchronous_metric_log remove="remove"/>
+  <processors_profile_log remove="remove"/>
+  <part_log remove="remove"/>
+  <text_log remove="remove"/>
+  <crash_log remove="remove"/>
+  <session_log remove="remove"/>
+  <opentelemetry_span_log remove="remove"/>
+  <user_directories>
+    <users_xml>
+      <path>%s</path>
+    </users_xml>
+    <local_directory>
+      <path>%s</path>
+    </local_directory>
+  </user_directories>
+</clickhouse>
+`,
+		esc[4], esc[5],
+		cfg.HTTPPort, cfg.TCPPort,
+		esc[0], esc[1], esc[2], esc[3],
+		subprocessMarkCacheBytes,
+		memoryLimitTag,
+		esc[6], esc[7],
+	), nil
+}
+
+func renderUsersXML(cfg usersConfigParams) (string, error) {
+	limits := cfg.Limits.withDefaults()
+	adminPass, err := xmlEscape(cfg.AdminPassword)
+	if err != nil {
+		return "", err
+	}
+
+	return fmt.Sprintf(`<?xml version="1.0"?>
+<clickhouse>
+  <profiles>
+    <default>
+      <use_uncompressed_cache>0</use_uncompressed_cache>
+      <load_balancing>in_order</load_balancing>
+      <log_queries>0</log_queries>
+      <json_type_escape_dots_in_keys>1</json_type_escape_dots_in_keys>
+    </default>
+    <readonly>
+      <readonly>2</readonly>
+      <max_execution_time>%d</max_execution_time>
+      <max_memory_usage>%d</max_memory_usage>
+      <max_result_rows>%d</max_result_rows>
+      <max_result_bytes>%d</max_result_bytes>
+      <max_rows_to_read>%d</max_rows_to_read>
+      <max_bytes_to_read>%d</max_bytes_to_read>
+      <max_threads>%d</max_threads>
+      <use_uncompressed_cache>0</use_uncompressed_cache>
+      <load_balancing>in_order</load_balancing>
+      <log_queries>0</log_queries>
+      <json_type_escape_dots_in_keys>1</json_type_escape_dots_in_keys>
+      <constraints>
+        <readonly>
+          <min>1</min>
+        </readonly>
+        <max_execution_time>
+          <min>1</min>
+          <max>%d</max>
+        </max_execution_time>
+        <max_memory_usage>
+          <min>1</min>
+          <max>%d</max>
+        </max_memory_usage>
+        <max_result_rows>
+          <min>1</min>
+          <max>%d</max>
+        </max_result_rows>
+        <max_result_bytes>
+          <min>1</min>
+          <max>%d</max>
+        </max_result_bytes>
+        <max_rows_to_read>
+          <min>1</min>
+          <max>%d</max>
+        </max_rows_to_read>
+        <max_bytes_to_read>
+          <min>1</min>
+          <max>%d</max>
+        </max_bytes_to_read>
+        <max_threads>
+          <min>1</min>
+          <max>%d</max>
+        </max_threads>
+      </constraints>
+    </readonly>
+  </profiles>
+  <users>
+    <default>
+      <password>%s</password>
+      <networks>
+        <ip>127.0.0.1</ip>
+        <ip>::1</ip>
+      </networks>
+      <profile>default</profile>
+      <quota>default</quota>
+      <access_management>1</access_management>
+    </default>
+  </users>
+  <quotas>
+    <default>
+      <interval>
+        <duration>3600</duration>
+        <queries>0</queries>
+        <errors>0</errors>
+        <result_rows>0</result_rows>
+        <read_rows>0</read_rows>
+        <execution_time>0</execution_time>
+      </interval>
+    </default>
+  </quotas>
+</clickhouse>
+`,
+		limits.MaxExecutionTimeSec,
+		limits.MaxMemoryUsageBytes,
+		limits.MaxResultRows,
+		limits.MaxResultBytes,
+		limits.MaxRowsToRead,
+		limits.MaxBytesToRead,
+		limits.MaxThreads,
+		// clickhouse-go/v2 automatically overrides max_execution_time with
+		// int(time.Until(deadline).Seconds() + 5) when a query context carries
+		// a deadline > 1s, so allow +5s headroom on the upper constraint while
+		// keeping the profile default at limits.MaxExecutionTimeSec.
+		limits.MaxExecutionTimeSec+5,
+		limits.MaxMemoryUsageBytes,
+		limits.MaxResultRows,
+		limits.MaxResultBytes,
+		limits.MaxRowsToRead,
+		limits.MaxBytesToRead,
+		limits.MaxThreads,
+		adminPass,
+	), nil
+}
+
+// tailBuffer is a concurrency-safe byte buffer retaining at most maxBytes of
+// the most recently written output.
+type tailBuffer struct {
+	mu       sync.Mutex
+	maxBytes int
+	buf      []byte
+}
+
+func newTailBuffer(maxBytes int) *tailBuffer {
+	return &tailBuffer{maxBytes: maxBytes}
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(p) >= t.maxBytes {
+		t.buf = append(t.buf[:0], p[len(p)-t.maxBytes:]...)
+		return len(p), nil
+	}
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.maxBytes {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.maxBytes:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}

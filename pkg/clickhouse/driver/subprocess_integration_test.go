@@ -1,0 +1,348 @@
+package driver
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+)
+
+func requireLocalClickHouse(t *testing.T) string {
+	t.Helper()
+	bin, err := exec.LookPath("clickhouse")
+	if err != nil {
+		t.Skip("local clickhouse binary not found in PATH")
+	}
+	return bin
+}
+
+func TestSubprocessLifecycleEphemeral(t *testing.T) {
+	requireLocalClickHouse(t)
+
+	ctx := context.Background()
+	start := time.Now()
+	h, err := Open(ctx, Options{
+		Mode:    ModeAuto,
+		Persist: false,
+	})
+	if err != nil {
+		t.Fatalf("Open(ephemeral subprocess): %v", err)
+	}
+	startupDur := time.Since(start)
+	t.Logf("ClickHouse subprocess started in %s (tcp=%s, http=%s, dir=%s)", startupDur, h.TCPAddr, h.HTTPAddr, h.DataDir)
+
+	if h.Mode != ModeSubprocess {
+		t.Fatalf("Mode = %v, want ModeSubprocess", h.Mode)
+	}
+	if h.Database != "inngest" {
+		t.Fatalf("Database = %q, want inngest", h.Database)
+	}
+	if !h.Caps.IsLocal || h.Caps.ReadOnlyViaSettings {
+		t.Fatalf("unexpected Caps: %+v", h.Caps)
+	}
+
+	if err := h.Write.Ping(ctx); err != nil {
+		t.Fatalf("Write.Ping: %v", err)
+	}
+	if err := h.Read.Ping(ctx); err != nil {
+		t.Fatalf("Read.Ping: %v", err)
+	}
+	if err := h.ReadOnly.Ping(ctx); err != nil {
+		t.Fatalf("ReadOnly.Ping: %v", err)
+	}
+	if err := h.SQLDB.PingContext(ctx); err != nil {
+		t.Fatalf("SQLDB.PingContext: %v", err)
+	}
+
+	// Verify heavy system log tables are disabled.
+	rows, err := h.Read.Query(ctx, "SELECT name FROM system.tables WHERE database = 'system' AND name IN ('query_log', 'query_thread_log', 'trace_log', 'metric_log', 'asynchronous_metric_log', 'processors_profile_log', 'part_log', 'text_log', 'crash_log', 'session_log', 'opentelemetry_span_log')")
+	if err != nil {
+		t.Fatalf("querying system.tables: %v", err)
+	}
+	var enabledLogs []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scanning system.tables: %v", err)
+		}
+		enabledLogs = append(enabledLogs, name)
+	}
+	_ = rows.Close()
+	if len(enabledLogs) > 0 {
+		t.Fatalf("expected heavy system logs disabled, but found: %v", enabledLogs)
+	}
+
+	// Verify json_type_escape_dots_in_keys is enabled on both Read and ReadOnly.
+	var readEscapeDots, roEscapeDots string
+	if err := h.Read.QueryRow(ctx, "SELECT value FROM system.settings WHERE name = 'json_type_escape_dots_in_keys'").Scan(&readEscapeDots); err != nil {
+		t.Fatalf("checking Read json_type_escape_dots_in_keys: %v", err)
+	}
+	if readEscapeDots != "1" {
+		t.Fatalf("Read json_type_escape_dots_in_keys = %q, want 1", readEscapeDots)
+	}
+	if err := h.ReadOnly.QueryRow(ctx, "SELECT value FROM system.settings WHERE name = 'json_type_escape_dots_in_keys'").Scan(&roEscapeDots); err != nil {
+		t.Fatalf("checking ReadOnly json_type_escape_dots_in_keys: %v", err)
+	}
+	if roEscapeDots != "1" {
+		t.Fatalf("ReadOnly json_type_escape_dots_in_keys = %q, want 1", roEscapeDots)
+	}
+
+	// Verify server timezone is pinned to UTC (independent of host TZ).
+	var tz string
+	if err := h.Read.QueryRow(ctx, "SELECT timezone()").Scan(&tz); err != nil {
+		t.Fatalf("checking server timezone(): %v", err)
+	}
+	if tz != "UTC" {
+		t.Fatalf("server timezone() = %q, want UTC", tz)
+	}
+
+	// Verify inngest_readonly constraints reject bypassing limits with 0 or
+	// raising them past the configured ceiling, while permitting normal
+	// Insights settings (>= 1 and <= max). Note: ClickHouse resolves
+	// max_threads = 0 to 'auto' (host CPU count), which is legitimately within
+	// [1, 4] on <=4-core hosts, so we verify the ceiling with max_threads = 5.
+	var one uint8
+	for _, setting := range []string{
+		"max_execution_time = 0",
+		"max_execution_time = 999",
+		"max_result_rows = 0",
+		"max_rows_to_read = 0",
+		"max_bytes_to_read = 0",
+		"max_threads = 5",
+	} {
+		if err := h.ReadOnly.QueryRow(ctx, "SELECT 1 SETTINGS "+setting).Scan(&one); err == nil {
+			t.Fatalf("expected SETTINGS %s to be rejected on inngest_readonly", setting)
+		}
+	}
+	insightsCtx := clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+		"readonly":                             "2",
+		"max_execution_time":                   30,
+		"max_memory_usage":                     512 << 20,
+		"max_result_rows":                      10_000,
+		"max_result_bytes":                     32 << 20,
+		"result_overflow_mode":                 "throw",
+		"allow_suspicious_types_in_order_by":   "1",
+		"allow_suspicious_types_in_group_by":   "1",
+		"use_skip_indexes_if_final":            "1",
+		"use_skip_indexes_if_final_exact_mode": "1",
+		"enable_analyzer":                      "1",
+	}))
+	if err := h.ReadOnly.QueryRow(insightsCtx, "SELECT 1").Scan(&one); err != nil {
+		t.Fatalf("expected normal Insights settings to succeed on inngest_readonly: %v", err)
+	}
+
+	// Verify CancelQuery works for a non-existent query_id and for a running query.
+	if err := h.CancelQuery(ctx, "no-such-query-id"); err != nil {
+		t.Fatalf("CancelQuery(non-existent): %v", err)
+	}
+
+	qid := fmt.Sprintf("test-cancel-%d", time.Now().UnixNano())
+	queryDone := make(chan error, 1)
+	go func() {
+		qctx := clickhouse.Context(ctx, clickhouse.WithQueryID(qid))
+		var dummy uint8
+		queryDone <- h.Read.QueryRow(qctx, "SELECT sleep(3)").Scan(&dummy)
+	}()
+
+	// Wait briefly until the query appears in system.processes, then cancel it.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var count uint64
+		if err := h.Write.QueryRow(ctx, "SELECT count() FROM system.processes WHERE query_id = {id:String}", clickhouse.Named("id", qid)).Scan(&count); err == nil && count > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := h.CancelQuery(ctx, qid); err != nil {
+		t.Fatalf("CancelQuery(active): %v", err)
+	}
+	select {
+	case err := <-queryDone:
+		if err == nil {
+			t.Fatal("expected cancelled query to return an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled query to return")
+	}
+
+	dataDir := h.DataDir
+	if err := h.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Idempotent second Close.
+	if err := h.Close(ctx); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral data dir %q to be deleted on Close, stat err=%v", dataDir, err)
+	}
+}
+
+func TestSubprocessPersistenceAcrossRestart(t *testing.T) {
+	requireLocalClickHouse(t)
+
+	ctx := context.Background()
+	stateDir := t.TempDir()
+
+	h1, err := Open(ctx, Options{
+		Mode:     ModeSubprocess,
+		StateDir: stateDir,
+		Persist:  true,
+	})
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	wantDir := filepath.Join(stateDir, "clickhouse")
+	if h1.DataDir != wantDir {
+		_ = h1.Close(ctx)
+		t.Fatalf("DataDir = %q, want %q", h1.DataDir, wantDir)
+	}
+
+	if err := h1.Write.Exec(ctx, "CREATE TABLE persist_test (id UInt64, val String) ENGINE = MergeTree ORDER BY id"); err != nil {
+		_ = h1.Close(ctx)
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if err := h1.Write.Exec(ctx, "INSERT INTO persist_test VALUES (1, 'hello-clickhouse')"); err != nil {
+		_ = h1.Close(ctx)
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// While h1 is running on persistent stateDir, a second Open must fail
+	// immediately due to the exclusive data-dir lock without clobbering h1.
+	if hDup, err := Open(ctx, Options{
+		Mode:     ModeSubprocess,
+		StateDir: stateDir,
+		Persist:  true,
+	}); err == nil {
+		_ = hDup.Close(ctx)
+		_ = h1.Close(ctx)
+		t.Fatal("expected concurrent Open on locked persistent StateDir to fail")
+	}
+
+	if err := h1.Close(ctx); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+
+	if _, err := os.Stat(wantDir); err != nil {
+		t.Fatalf("expected persistent data dir %q to remain after Close: %v", wantDir, err)
+	}
+
+	h2, err := Open(ctx, Options{
+		Mode:     ModeSubprocess,
+		StateDir: stateDir,
+		Persist:  true,
+	})
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	defer func() { _ = h2.Close(ctx) }()
+
+	var got string
+	if err := h2.Read.QueryRow(ctx, "SELECT val FROM persist_test WHERE id = 1").Scan(&got); err != nil {
+		t.Fatalf("SELECT after restart: %v", err)
+	}
+	if got != "hello-clickhouse" {
+		t.Fatalf("got %q after restart, want %q", got, "hello-clickhouse")
+	}
+}
+
+func TestRemoteModeAgainstSubprocess(t *testing.T) {
+	requireLocalClickHouse(t)
+
+	ctx := context.Background()
+	sub, err := Open(ctx, Options{
+		Mode:    ModeSubprocess,
+		Persist: false,
+	})
+	if err != nil {
+		t.Fatalf("Open subprocess: %v", err)
+	}
+	defer func() { _ = sub.Close(ctx) }()
+
+	if err := sub.Write.Exec(ctx, "CREATE TABLE remote_test (x UInt64) ENGINE = MergeTree ORDER BY x"); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if err := sub.Write.Exec(ctx, "INSERT INTO remote_test VALUES (7)"); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Read the bootstrap admin password from users.xml so we can exercise live
+	// ModeRemote DSN connections (including ReadOnlyViaSettings enforcement).
+	usersBytes, err := os.ReadFile(filepath.Join(sub.DataDir, "users.xml"))
+	if err != nil {
+		t.Fatalf("reading users.xml: %v", err)
+	}
+	var parsedUsers struct {
+		Users struct {
+			Default struct {
+				Password string `xml:"password"`
+			} `xml:"default"`
+		} `xml:"users"`
+	}
+	if err := xml.Unmarshal(usersBytes, &parsedUsers); err != nil {
+		t.Fatalf("parsing users.xml: %v", err)
+	}
+
+	remoteDSN := fmt.Sprintf("clickhouse://default:%s@%s/inngest", parsedUsers.Users.Default.Password, sub.TCPAddr)
+	remoteH, err := Open(ctx, Options{
+		Mode: ModeAuto,
+		DSN:  remoteDSN,
+	})
+	if err != nil {
+		t.Fatalf("Open(ModeRemote): %v", err)
+	}
+	defer func() { _ = remoteH.Close(ctx) }()
+
+	if remoteH.Mode != ModeRemote {
+		t.Fatalf("Mode = %v, want ModeRemote", remoteH.Mode)
+	}
+	if !remoteH.Caps.ReadOnlyViaSettings || remoteH.Caps.IsLocal {
+		t.Fatalf("unexpected remote Caps: %+v", remoteH.Caps)
+	}
+
+	var got uint64
+	if err := remoteH.ReadOnly.QueryRow(ctx, "SELECT x FROM remote_test").Scan(&got); err != nil {
+		t.Fatalf("remote ReadOnly SELECT: %v", err)
+	}
+	if got != 7 {
+		t.Fatalf("remote ReadOnly SELECT = %d, want 7", got)
+	}
+
+	// ReadOnlyViaSettings must reject INSERT via readonly=1 setting.
+	if err := remoteH.ReadOnly.Exec(ctx, "INSERT INTO remote_test VALUES (8)"); err == nil {
+		t.Fatal("expected remote ReadOnly INSERT to be rejected via readonly=1 setting")
+	}
+
+	// Verify ReadOnlyDSN is pinged at open time and bad password fails without leaking secret.
+	const badROPass = "super-secret-wrong-ro-pass"
+	_, err = Open(ctx, Options{
+		Mode:           ModeRemote,
+		DSN:            remoteDSN,
+		ReadOnlyDSN:    fmt.Sprintf("clickhouse://inngest_readonly:%s@%s/inngest", badROPass, sub.TCPAddr),
+		StartupTimeout: 5 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("expected error when ReadOnlyDSN has wrong credentials")
+	}
+	if strings.Contains(err.Error(), badROPass) {
+		t.Fatalf("ReadOnlyDSN error leaked password: %v", err)
+	}
+
+	// Unreachable remote DSN fails cleanly.
+	_, err = Open(ctx, Options{
+		Mode:           ModeAuto,
+		DSN:            "clickhouse://127.0.0.1:1/inngest",
+		StartupTimeout: 500 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatal("expected error connecting to closed port")
+	}
+}
