@@ -2,6 +2,73 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.55.0] - 2026-12-10
+
+### 🚀 Features
+
+- *(pauses)* Add buffer-only pause lookup (#5344)
+- *(constraintapi)* Replicated constraint store (#5346)
+- *(api)* Archive and unarchive a function via v2 api, cli & mcp (#5282)
+- *(constraintstore)* Log on statuses for clarity (#5349)
+- *(constraintstore)* Improvements to client/server handling (#5352)
+- *(tracing)* Add app/function identity and step_type to RunMetadata (#5330)
+- *(loops)* Implement interfaces for loop store (#5229)
+- *(execution)* Add loop request and return protocol (#5230)
+- *(execution)* Run loops with state commits and timers (stack #3) (#5231)
+- Manage loop TTLs (#5263)
+- *(loops)* Loop.subscribe (#5338)
+- *(loops)* Tenants (#5355)
+- *(api)* Read loop instance state (#5342)
+- *(tracing)* Add JSON struct tags to pkg/tracing/v3  types (#5357)
+- *(cli)* Report deploy syncs and progress in inngest deploy (#5288)
+- *(api)* Add DeleteApp to the v2 API (#5380)
+- *(cron)* Create a bounded number of cron queue partitions (#4422)
+
+### 🐛 Bug Fixes
+
+- *(duckdb)* Fix the Iceberg catalog's read-only check, commit cleanup and cached creds scope (#5300)
+- *(duckdb)* Always read unnest select items in federated lineage (#5301)
+- *(batch)* Don't create or schedule empty batches on duplicate events (#5309)
+- *(queue)* Support pausing key queue refills (#5315)
+- *(executor)* Skip consuming cancellation pauses (#5305)
+- *(duckdb)* Fix quack appender sessions after failed and cancelled flushes (#5303)
+- *(duckdb)* Key the metadata rollup by scope and drop id-less spans from insights_steps (#5302)
+- *(queue)* Reject stale backlog normalization writes (#5328)
+- *(realtime)* Recover interrupted Redis subscriptions (#5331)
+- *(queue)* Recover expired refill reservations without starving dispatch (#5146)
+- *(state)* Handle past pause deadlines (#5332)
+- *(queue)* Allow larger recovery batches for system queues (#5343)
+- *(duckdb/insights)* Harden operator lexing, rendered SQL guard, and AST traversal checks (#5350)
+- *(metadata)* Stop emitting the legacy step_attempt scope (#5308)
+- *(duckdb/tracing)* Plumb retry status and attempt to OnStepGatewayRequestFinished (#5354)
+- *(constraintstore)* Keep answered releases when a drain moves the primary (#5359)
+- *(cli)* Skip system trace export when unconfigured (#5379)
+- *(exechttp)* Set TCP_USER_TIMEOUT on SDK connections (#5378)
+- *(queue)* Avoid deadlock on quit channel during shutdown (#5382)
+- *(release)* Recover notes from git when a merged PR is unavailable (#5385)
+- *(executor)* Do not enqueue discovery when a pause was not consumed (#5265)
+- *(strduration)* Parse numeric durations without float64 loss or overflow (#5391)
+- *(queue)* Apply cron scavenge budget to bucketed cron partitions (#5394)
+- *(executor)* Release capacity of run jobs removed before they start (#5419)
+
+### 🚜 Refactor
+
+- *(tracing)* Move trace v3 entity and sink types into pkg/tracing/v3 (#5339)
+- *(tracing)* Drop pkg/duckdb/tracing type aliases for pkg/tracing/v3 types (#5340)
+- *(pauses)* Narrow the Redis pause store to its pause client (#5392)
+
+### ⚡ Performance
+
+- *(constraintstore)* Optimize gcra, extend, follower lag (#5369)
+- *(loops)* Improve loops kv, list storage (#5370)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(tests)* Improve tests (#5345)
+- Run PR title check on pull_request (#5366)
+- Add tests to loops (#5235)
+- *(dashboard)* Remove legacy support page (#5415)
+
 ## [v1.54.0] - 2026-11-20
 
 ### 🚀 Features
@@ -42,6 +109,7 @@ All notable changes to this project will be documented in this file.
 
 - *(execution)* Change return type of schedule with routing errors (#5251)
 - Refactor to use fx (#5252)
+- *(release)* V1.54.0 (#5250)
 
 ## [v1.53.0] - 2026-11-12
 
