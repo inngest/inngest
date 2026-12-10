@@ -62,7 +62,7 @@ it('shows both commands and tracks successful copies and external links', async 
     );
   }
   expect(writeText.mock.calls.flat()).toEqual([
-    'npx inngest-cli@latest login',
+    'npx inngest-cli@latest login --force',
     'npx inngest-cli@latest deploy',
   ]);
   const links = screen.getAllByRole('link');

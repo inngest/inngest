@@ -25,7 +25,9 @@ function Command({
   command: 'login' | 'deploy';
   onCopied: () => void;
 }) {
-  const code = `npx inngest-cli@latest ${command}`;
+  const code = `npx inngest-cli@latest ${
+    command === 'login' ? 'login --force' : command
+  }`;
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   useEffect(() => {
     if (state !== 'copied') return;
@@ -131,14 +133,17 @@ export function DeployToCloudPopover() {
             <div className="space-y-[5px]">
               <h3 className="text-basis text-[13px] font-medium">1. Log in</h3>
               <p>
-                Choose Production in your browser. New to Inngest Cloud?{' '}
-                <Link
-                  className="inline text-xs"
-                  href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
-                  onClick={() => track('signup_clicked')}
-                >
-                  Sign up
-                </Link>
+                Choose only Production in your browser.{' '}
+                <span className="inline-block">
+                  New to Inngest Cloud?{' '}
+                  <Link
+                    className="inline text-xs"
+                    href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
+                    onClick={() => track('signup_clicked')}
+                  >
+                    Sign up
+                  </Link>
+                </span>
               </p>
             </div>
             <Command command="login" onCopied={() => track('login_copied')} />
