@@ -55,12 +55,12 @@ func newFinalizeReplicaPair(t *testing.T, arenaMaxBytes int64) (leader, follower
 	return leader, follower, leaderLog, clk, replicate
 }
 
-// fillArenaTo allocates filler chunks in tbl's arena until fewer than room
-// bytes stay free under its limit.  it returns the filler handles.
+// fillArenaTo allocates filler chunks in tbl's user-data arena until fewer than
+// room bytes stay free under its limit.  it returns the filler handles.
 func fillArenaTo(t *testing.T, tbl *Table, room int64) []ArenaHandle {
 	t.Helper()
 	var hs []ArenaHandle
-	for tbl.arena.maxBytes-tbl.arena.AllocatedBytes()-tbl.arena.FinalizeReservedBytes() >= room {
+	for tbl.arena.maxBytes-tbl.arena.AllocatedBytes() >= room {
 		h, _, err := tbl.arena.Alloc(64)
 		if err != nil {
 			t.Fatalf("filler Alloc: %v", err)
@@ -116,16 +116,16 @@ func TestFinalizeApplySafety_FollowerConfirmIgnoresArenaLimit(t *testing.T) {
 	}
 	replicate()
 
-	// the follower has bytes in its arena that the leader does not, for
-	// example jobs it has not spilled yet.
-	filler := fillArenaTo(t, follower, finalizeArenaAllocBytes())
+	// the follower has bytes in its user-data arena that the leader does not,
+	// for example jobs it has not spilled yet.
+	filler := fillArenaTo(t, follower, int64(arenaClassSizes[0]))
 	defer func() {
 		for _, h := range filler {
 			_ = follower.arena.Free(h)
 		}
 	}()
-	if follower.arena.TryReserveFinalizeBytes(finalizeArenaAllocBytes()) {
-		t.Fatal("test setup: follower arena still has room for the finalize reservation")
+	if _, _, err := follower.arena.Alloc(64); !errors.Is(err, errArenaOutOfMemory) {
+		t.Fatalf("test setup: follower user-data arena still has room: err=%v", err)
 	}
 
 	if err := leader.ConfirmLease(ctx, queue.ConfirmLeaseReq{
@@ -227,7 +227,7 @@ func ackWithoutFinalizePrealloc(t *testing.T, tbl *Table, clk *sim.SimClock, key
 	if beforeCommit != nil {
 		beforeCommit()
 	}
-	tbl.commitPreallocFinalizeSpecsLocked(lsn, clk.NowMS(), specs, nil)
+	tbl.commitFinalizeSpecsLocked(lsn, clk.NowMS(), specs)
 	return specs
 }
 
@@ -264,8 +264,8 @@ func TestFinalizeApplySafety_SpecWithoutChunkStillEnqueuesF(t *testing.T) {
 	if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || !ins.Finalizing {
 		t.Fatalf("InspectRun = %+v, want Finalizing", ins)
 	}
-	if got := tbl.FinalizePreallocMissCount(); got != 1 {
-		t.Fatalf("FinalizePreallocMissCount = %d, want 1", got)
+	if got := tbl.FinalizePoolAllocatedBytes(); got != finalizeArenaAllocBytes() {
+		t.Fatalf("FinalizePoolAllocatedBytes = %d, want %d", got, finalizeArenaAllocBytes())
 	}
 	if got := tbl.RunTrackerFatalCount(); got != 0 {
 		t.Fatalf("RunTrackerFatalCount = %d, want 0", got)
@@ -273,9 +273,10 @@ func TestFinalizeApplySafety_SpecWithoutChunkStillEnqueuesF(t *testing.T) {
 	assertTrackerHealthy(t, tbl)
 }
 
-// when F cannot get an arena chunk after the run is Finalizing, the shard
-// records a fatal error.  it never leaves a stuck run without a signal.
-func TestFinalizeApplySafety_SpecWithoutChunkAllocFailureIsFatal(t *testing.T) {
+// when F cannot allocate from the finalize pool immediately, commitFinalizeSpecsLocked
+// durably stages F in pendingFinalizes without corrupting the tracker, and
+// MaterializePendingFinalizes promotes it once capacity is available.
+func TestFinalizeApplySafety_SpecWithoutChunkAllocFailureStagesPending(t *testing.T) {
 	tbl, _, clk, _ := newFinalizeTestTable(t, false, 1<<20)
 	sc := makeFullScope(23, 1, 1, 903)
 	ptr := makeRunTestPtr(sc, 1)
@@ -290,25 +291,32 @@ func TestFinalizeApplySafety_SpecWithoutChunkAllocFailureIsFatal(t *testing.T) {
 	ackWithoutFinalizePrealloc(t, tbl, clk, key, token, func() { setClosed(true) })
 	setClosed(false)
 
-	err := tbl.LastColdIdxFatalError()
-	if !errors.Is(err, ErrRunTrackerCorrupt) {
-		t.Fatalf("LastColdIdxFatalError = %v, want ErrRunTrackerCorrupt", err)
+	if err := tbl.LastColdIdxFatalError(); err != nil {
+		t.Fatalf("LastColdIdxFatalError = %v, want nil (staged in pendingFinalizes)", err)
 	}
-	if !isFatalShardError(err) {
-		t.Fatalf("isFatalShardError(%v) = false", err)
+	if got := tbl.RunTrackerFatalCount(); got != 0 {
+		t.Fatalf("RunTrackerFatalCount = %d, want 0", got)
 	}
-	if got := tbl.RunTrackerFatalCount(); got != 1 {
-		t.Fatalf("RunTrackerFatalCount = %d, want 1", got)
+	if got := tbl.PendingFinalizeCount(); got != 1 {
+		t.Fatalf("PendingFinalizeCount = %d, want 1", got)
 	}
 	if got := finalizeJobCount(t, tbl, runID); got != 0 {
-		t.Fatalf("finalize jobs = %d, want 0", got)
+		t.Fatalf("materialized finalize jobs = %d, want 0 while pending", got)
 	}
 	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
-		t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+		t.Fatalf("VerifyRunTrackerInvariants while pending: %v", err)
 	}
-	if _, _, err := tbl.SpillAndCheckpoint(context.Background(), tbl.AppliedLSN()); err == nil {
-		t.Fatal("checkpoint must fail while the run tracker corruption is latched")
+	n, err := tbl.MaterializePendingFinalizes(8)
+	if err != nil || n != 1 {
+		t.Fatalf("MaterializePendingFinalizes: n=%d err=%v, want 1", n, err)
 	}
+	if got := tbl.PendingFinalizeCount(); got != 0 {
+		t.Fatalf("PendingFinalizeCount after materialize = %d, want 0", got)
+	}
+	if got := finalizeJobCount(t, tbl, runID); got != 1 {
+		t.Fatalf("finalize jobs after materialize = %d, want 1", got)
+	}
+	assertTrackerHealthy(t, tbl)
 }
 
 // a requeue that drops a cancelled job decides the drop with the same
@@ -365,10 +373,9 @@ func TestFinalizeApplySafety_DuplicateFinalizeInsertIsAnomaly(t *testing.T) {
 	if got := finalizeJobCount(t, tbl, runID); got != 1 {
 		t.Fatalf("finalize jobs = %d, want 1", got)
 	}
-	baseBytes := tbl.arena.AllocatedBytes()
+	baseFinBytes := tbl.FinalizePoolAllocatedBytes()
 
 	tbl.cmu.Lock()
-	tbl.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
 	idBuf := queue.FinalizeItemIDBuf(runID)
 	h, encLen, err := tbl.arena.AllocPackedFinalizeItem(idBuf[:])
 	if err != nil {
@@ -390,8 +397,8 @@ func TestFinalizeApplySafety_DuplicateFinalizeInsertIsAnomaly(t *testing.T) {
 	if got := tbl.RunTrackerStats().Anomalies[RunTrackerAnomalyDuplicateFinalize]; got != 1 {
 		t.Fatalf("duplicate finalize anomalies = %d, want 1", got)
 	}
-	if got := tbl.arena.AllocatedBytes(); got != baseBytes {
-		t.Fatalf("arena AllocatedBytes = %d, want %d", got, baseBytes)
+	if got := tbl.FinalizePoolAllocatedBytes(); got != baseFinBytes {
+		t.Fatalf("FinalizePoolAllocatedBytes = %d, want %d", got, baseFinBytes)
 	}
 	if got := finalizeJobCount(t, tbl, runID); got != 1 {
 		t.Fatalf("finalize jobs = %d, want 1", got)
@@ -401,8 +408,8 @@ func TestFinalizeApplySafety_DuplicateFinalizeInsertIsAnomaly(t *testing.T) {
 	}
 }
 
-// a GroupJobTracker failure in the F insert is a fatal tracker corruption.
-// the insert changes no queue state and frees its chunk.
+// a GroupJobTracker failure in direct insertFinalizeItemLocked is a fatal
+// tracker corruption: the insert changes no queue state and frees its chunk.
 func TestFinalizeApplySafety_FinalizeInsertTrackerFailureIsFatal(t *testing.T) {
 	tbl, _, clk, _ := newFinalizeTestTable(t, false, 1<<20)
 	sc := makeFullScope(26, 1, 1, 906)
@@ -410,18 +417,36 @@ func TestFinalizeApplySafety_FinalizeInsertTrackerFailureIsFatal(t *testing.T) {
 	runID := makeGroupIDWithTS(clk.NowMS(), 6)
 	key, token := confirmedFinalizeStart(t, tbl, clk, ptr, runID, "h7-tracker")
 
-	var saved *mmapTable
-	var baseBytes int64
-	ackWithoutFinalizePrealloc(t, tbl, clk, key, token, func() {
-		baseBytes = tbl.arena.AllocatedBytes()
-		tbl.trackerMu.Lock()
-		saved = tbl.tracker.tbl
-		tbl.tracker.tbl = nil
-		tbl.trackerMu.Unlock()
-	})
+	tbl.cmu.Lock()
+	lsn := tbl.AppliedLSN() + 1
+	m := Mutation{
+		Op:         OpAckLease,
+		ItemIDHash: key,
+		LeaseToken: token,
+		NowMS:      clk.NowMS(),
+	}
+	acked, _, _, _, err := tbl.applyAckLeaseLocked(lsn, &m, false, true)
+	if err != nil || !acked {
+		tbl.cmu.Unlock()
+		t.Fatalf("applyAckLeaseLocked: acked=%v err=%v", acked, err)
+	}
+	specs := tbl.runs.OnItemRemoved(key)
+	baseFinBytes := tbl.FinalizePoolAllocatedBytes()
+	idBuf := queue.FinalizeItemIDBuf(runID)
+	h, encLen, err := tbl.arena.AllocPackedFinalizeItem(idBuf[:])
+	if err != nil {
+		tbl.cmu.Unlock()
+		t.Fatalf("AllocPackedFinalizeItem: %v", err)
+	}
+	tbl.trackerMu.Lock()
+	saved := tbl.tracker.tbl
+	tbl.tracker.tbl = nil
+	tbl.trackerMu.Unlock()
+	tbl.insertFinalizeItemLocked(lsn, clk.NowMS(), specs[0], h, encLen)
 	tbl.trackerMu.Lock()
 	tbl.tracker.tbl = saved
 	tbl.trackerMu.Unlock()
+	tbl.cmu.Unlock()
 
 	if !errors.Is(tbl.LastColdIdxFatalError(), ErrRunTrackerCorrupt) {
 		t.Fatalf("LastColdIdxFatalError = %v, want ErrRunTrackerCorrupt", tbl.LastColdIdxFatalError())
@@ -432,14 +457,14 @@ func TestFinalizeApplySafety_FinalizeInsertTrackerFailureIsFatal(t *testing.T) {
 	if got := tbl.RunTrackerFatalCount(); got != 1 {
 		t.Fatalf("RunTrackerFatalCount = %d, want 1", got)
 	}
-	if got := tbl.arena.AllocatedBytes(); got != baseBytes {
-		t.Fatalf("arena AllocatedBytes = %d, want %d", got, baseBytes)
+	if got := tbl.FinalizePoolAllocatedBytes(); got != baseFinBytes {
+		t.Fatalf("FinalizePoolAllocatedBytes = %d, want %d", got, baseFinBytes)
 	}
 	if got := finalizeJobCount(t, tbl, runID); got != 0 {
 		t.Fatalf("finalize jobs = %d, want 0", got)
 	}
-	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
-		t.Fatalf("VerifyRunTrackerInvariants: %v", err)
+	if err := tbl.runs.VerifyInvariants(); err != nil {
+		t.Fatalf("runs.VerifyInvariants: %v", err)
 	}
 }
 
@@ -542,9 +567,11 @@ func TestFinalizeApplySafety_TrackedRunFlagsRoundTrip(t *testing.T) {
 		}
 
 		if !e.HasSingleton {
-			// the flag byte comes right before the item count and one item.
+			// the flag byte comes right before the item count, one item, and the
+			// fixed 80-byte empty v1 trailer.
+			const emptyTrailerLen = 24 + 4 + 16 + 32 + 4
 			bad := append([]byte(nil), raw...)
-			bad[len(bad)-4-32-1] |= 1 << 4
+			bad[len(bad)-emptyTrailerLen-4-32-1] |= 1 << 4
 			if _, err := decodeCheckpointPayload(bad); !errors.Is(err, errBadCheckpoint) {
 				t.Fatalf("mask %04b: reserved flag bit decode = %v, want errBadCheckpoint", mask, err)
 			}

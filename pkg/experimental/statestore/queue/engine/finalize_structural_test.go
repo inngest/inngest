@@ -622,8 +622,11 @@ func TestFinalizeStructural_NonProvisionalClaimTracksRun(t *testing.T) {
 		if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || ins.NormalJobs != 1 || ins.Finalizing {
 			t.Fatalf("InspectRun after claim = %+v, want tracked with the Start", ins)
 		}
-		if got := tbl.ReservedFinalizeBytes(); got != fSize {
-			t.Fatalf("ReservedFinalizeBytes = %d, want %d", got, fSize)
+		if got := tbl.ReservedFinalizeBytes(); got != 0 {
+			t.Fatalf("ReservedFinalizeBytes = %d, want 0", got)
+		}
+		if got := tbl.FinalizePoolAllocatedBytes(); got != 0 {
+			t.Fatalf("FinalizePoolAllocatedBytes before ack = %d, want 0", got)
 		}
 	}
 	if err := leader.ConfirmLease(ctx, queue.ConfirmLeaseReq{
@@ -648,14 +651,18 @@ func TestFinalizeStructural_NonProvisionalClaimTracksRun(t *testing.T) {
 		if got := tbl.ReservedFinalizeBytes(); got != 0 {
 			t.Fatalf("ReservedFinalizeBytes after F = %d, want 0", got)
 		}
+		if got := tbl.FinalizePoolAllocatedBytes(); got != fSize {
+			t.Fatalf("FinalizePoolAllocatedBytes after F = %d, want %d", got, fSize)
+		}
 		assertTrackerHealthy(t, tbl)
 	}
 	if !RunTrackerSnapshotsEqual(leader.RunTrackerSnapshot(), follower.RunTrackerSnapshot()) {
 		t.Fatal("follower run tracker differs from leader")
 	}
 
-	// with no room for F's reservation, the claim is refused at staging and
-	// the Start stays queued.
+	// with user-data arena completely full, non-provisional claim of a
+	// FinalizeOnEmpty Start still succeeds because armed runs reserve 0 bytes
+	// of user-data Arena capacity.
 	run2 := makeGroupIDWithTS(clk.NowMS(), 2)
 	if _, err := leader.Enqueue(ctx, queue.EnqueueReq{
 		Pointer:         ptr,
@@ -666,23 +673,23 @@ func TestFinalizeStructural_NonProvisionalClaimTracksRun(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Enqueue 2: %v", err)
 	}
-	filler := fillArenaTo(t, leader, fSize)
+	filler := fillArenaTo(t, leader, int64(arenaClassSizes[0]))
 	defer func() {
 		for _, h := range filler {
 			_ = leader.arena.Free(h)
 		}
 	}()
-	_, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{
+	cl2, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   1,
 		LeaseTTLMS: 10_000,
 		ClientID:   "w1",
 	})
-	if !errors.Is(err, queue.ErrArenaFull) {
-		t.Fatalf("ClaimBatch with a full arena: err=%v, want ErrArenaFull", err)
+	if err != nil || len(cl2.Items) != 1 {
+		t.Fatalf("ClaimBatch with full user-data arena: items=%d err=%v, want 1 item", len(cl2.Items), err)
 	}
-	if ins := leader.InspectRun(sc.L4, run2); ins.Tracked {
-		t.Fatalf("InspectRun run2 = %+v, want not tracked", ins)
+	if ins := leader.InspectRun(sc.L4, run2); !ins.Tracked || ins.NormalJobs != 1 {
+		t.Fatalf("InspectRun run2 = %+v, want tracked with 1 job", ins)
 	}
 	assertTrackerHealthy(t, leader)
 }
@@ -895,29 +902,27 @@ func TestFinalizeStructural_CancelItemNoColdIndexReadInApply(t *testing.T) {
 	assertTrackerHealthy(t, follower.tbl)
 }
 
-// the replay flush threshold counts only arena bytes a spill can free.  the F
-// reservation is not allocated, so it never counts.
-func TestFinalizeStructural_ReplayFlushThresholdExcludesFinalizeReservation(t *testing.T) {
+// the replay flush threshold counts only user-data arena bytes a spill can
+// free.  armed runs and the dedicated 64-byte finalize pool never count.
+func TestFinalizeStructural_ReplayFlushThresholdExcludesFinalizePool(t *testing.T) {
+	ctx := context.Background()
 	tbl, _, clk, _ := newFinalizeTestTable(t, true, 1<<20)
 	sc := makeFullScope(47, 1, 1, 4701)
 	ptr := makeRunTestPtr(sc, 1)
 	for i := 0; i < 3; i++ {
-		confirmedFinalizeStart(t, tbl, clk, ptr, makeGroupIDWithTS(clk.NowMS(), uint64(i+1)), "m4-start-"+string(rune('a'+i)))
+		key, tok := confirmedFinalizeStart(t, tbl, clk, ptr, makeGroupIDWithTS(clk.NowMS(), uint64(i+1)), "m4-start-"+string(rune('a'+i)))
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: key, LeaseToken: tok, ClientID: "w1"}); err != nil {
+			t.Fatalf("AckLease %d: %v", i, err)
+		}
 	}
-	if tbl.ReservedFinalizeBytes() == 0 {
-		t.Fatal("test setup: no F reservation")
+	if tbl.ReservedFinalizeBytes() != 0 {
+		t.Fatalf("ReservedFinalizeBytes = %d, want 0", tbl.ReservedFinalizeBytes())
 	}
-	if got, want := tbl.replaySpillPressureBytes(), tbl.ArenaAllocatedBytes(); got != want {
-		t.Fatalf("replaySpillPressureBytes = %d, want allocated bytes %d", got, want)
+	if got := tbl.FinalizePoolAllocatedBytes(); got != 3*finalizeArenaAllocBytes() {
+		t.Fatalf("FinalizePoolAllocatedBytes = %d, want %d", got, 3*finalizeArenaAllocBytes())
 	}
-
-	// a reservation as large as the threshold alone must not cross it.
-	threshold := tbl.ArenaMaxBytes() * 3 / 4
-	tbl.arena.AddFinalizeReserved(threshold)
-	crossed := tbl.replaySpillPressureBytes() >= threshold
-	tbl.arena.AddFinalizeReserved(-threshold)
-	if crossed {
-		t.Fatalf("replaySpillPressureBytes crosses threshold %d with only the reservation", threshold)
+	if got, want := tbl.replaySpillPressureBytes(), tbl.ArenaAllocatedBytes(); got != want || got != 0 {
+		t.Fatalf("replaySpillPressureBytes = %d, want user-data allocated bytes %d (0)", got, want)
 	}
 	assertTrackerHealthy(t, tbl)
 }

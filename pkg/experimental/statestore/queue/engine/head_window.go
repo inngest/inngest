@@ -414,6 +414,15 @@ func (hw *headWindow) ForEach(fn func(hotEntry) bool) {
 	hw.root.forEach(fn)
 }
 
+// ForEachReverse visits every entry in descending (AtMS, ItemIDHash) order
+// until fn returns false.
+func (hw *headWindow) ForEachReverse(fn func(hotEntry) bool) {
+	if hw.root == nil {
+		return
+	}
+	hw.root.forEachReverse(fn)
+}
+
 func (n *hwNode) find(atMS int64, itemIDHash queue.ItemKey) (hotEntry, bool) {
 	i := n.search(atMS, itemIDHash)
 	if i < n.n && hotEntryCompareKey(n.items[i], atMS, itemIDHash) == 0 {

@@ -86,15 +86,127 @@ func (t *Table) VerifySingletonInvariants() error {
 	return t.VerifyRunTrackerInvariants()
 }
 
-// VerifyRunTrackerInvariants verifies the runTracker slab/DLL/lock invariants
-// AND exact conservation of ReservedFinalizeBytes.
+// VerifyRunTrackerInvariants verifies runTracker slab/DLL/lock invariants,
+// pendingFinalizeQueue bijection, finalizing-run conservation
+// (finalizingRuns == hotF + l0F + inProgF + pendingF), disjointness between
+// materialized F jobs and pendingFinalizes, and exact finalize pool byte
+// accounting.
 func (t *Table) VerifyRunTrackerInvariants() error {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
 	if err := t.runs.VerifyInvariants(); err != nil {
 		return err
 	}
-	wantBytes := int64(t.runs.UnfinalizedCount()) * finalizeArenaAllocBytes()
-	if got := t.ReservedFinalizeBytes(); got != wantBytes {
-		return fmt.Errorf("reservedFinalizeBytes=%d != want=%d (unfinalized=%d)", got, wantBytes, t.runs.UnfinalizedCount())
+	if err := t.pendingFinalizes.VerifyInvariants(); err != nil {
+		return err
+	}
+	if got := t.ReservedFinalizeBytes(); got != 0 {
+		return fmt.Errorf("reservedFinalizeBytes=%d != 0", got)
+	}
+
+	pendingList := t.pendingFinalizes.Snapshot()
+	pendingSet := make(map[[16]byte]struct{}, len(pendingList))
+	for _, pe := range pendingList {
+		if _, dup := pendingSet[pe.GroupID]; dup {
+			return fmt.Errorf("pendingFinalizes contains duplicate groupID %x", pe.GroupID)
+		}
+		pendingSet[pe.GroupID] = struct{}{}
+	}
+
+	var hotF, l0F, inProgF int
+	matSet := make(map[[16]byte]struct{})
+	for i := range t.stripes {
+		st := &t.stripes[i]
+		var fPtrs []queue.PointerKey
+		st.mu.Lock()
+		for ptr, ps := range st.ptrs {
+			if !queue.IsFinalizePointer(ptr) {
+				continue
+			}
+			fPtrs = append(fPtrs, ptr)
+			ps.hw.ForEach(func(e hotEntry) bool {
+				if e.Flags&queue.ItemFlagFinalize != 0 {
+					hotF++
+					matSet[e.GroupID] = struct{}{}
+				}
+				return true
+			})
+		}
+		st.mu.Unlock()
+		for _, ptr := range fPtrs {
+			for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
+				if ent.Entry.Flags&queue.ItemFlagFinalize != 0 {
+					l0F++
+					matSet[ent.Entry.GroupID] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, ip := range t.inProg.Snapshot() {
+		if ip.Flags&queue.ItemFlagFinalize != 0 {
+			inProgF++
+			matSet[ip.GroupID] = struct{}{}
+		}
+	}
+
+	finRuns := make(map[[16]byte]bool) // GroupID -> PendingFinalize
+	t.runs.mu.RLock()
+	for gid, rIdx := range t.runs.runIdx {
+		run := t.runs.runAt(rIdx)
+		if run.Finalizing {
+			finRuns[gid] = run.PendingFinalize
+		}
+	}
+	t.runs.mu.RUnlock()
+
+	for _, pe := range pendingList {
+		isPend, ok := finRuns[pe.GroupID]
+		if !ok {
+			return fmt.Errorf("pendingFinalize entry %x does not belong to a Finalizing tracked run", pe.GroupID)
+		}
+		if !isPend {
+			return fmt.Errorf("pendingFinalize entry %x has run.PendingFinalize=false", pe.GroupID)
+		}
+		if _, dup := matSet[pe.GroupID]; dup {
+			return fmt.Errorf("group %x is in both materialized queue and pendingFinalizes", pe.GroupID)
+		}
+	}
+	for gid := range matSet {
+		isPend, ok := finRuns[gid]
+		if !ok {
+			return fmt.Errorf("materialized finalize job %x does not belong to a Finalizing tracked run", gid)
+		}
+		if isPend {
+			return fmt.Errorf("materialized finalize job %x has run.PendingFinalize=true", gid)
+		}
+		if _, dup := pendingSet[gid]; dup {
+			return fmt.Errorf("group %x is in both materialized queue and pendingFinalizes", gid)
+		}
+	}
+	for gid, isPend := range finRuns {
+		_, inPend := pendingSet[gid]
+		_, inMat := matSet[gid]
+		if isPend && !inPend {
+			return fmt.Errorf("finalizing run %x has PendingFinalize=true but is missing from pendingFinalizes", gid)
+		}
+		if !isPend && inPend {
+			return fmt.Errorf("finalizing run %x is in pendingFinalizes but has PendingFinalize=false", gid)
+		}
+		if !inPend && !inMat {
+			return fmt.Errorf("finalizing run %x has no finalize job in hw/l0/inProg or pendingFinalizes", gid)
+		}
+	}
+
+	totalF := hotF + l0F + inProgF + len(pendingList)
+	if len(finRuns) != totalF {
+		return fmt.Errorf("finalizingRuns=%d != hotF(%d)+l0F(%d)+inProgF(%d)+pendingF(%d)=%d",
+			len(finRuns), hotF, l0F, inProgF, len(pendingList), totalF)
+	}
+	wantFinBytes := int64(hotF+l0F+inProgF) * finalizeArenaAllocBytes()
+	if got := t.arena.FinalizeAllocatedBytes(); got != wantFinBytes {
+		return fmt.Errorf("finalizePoolAllocatedBytes=%d != want=%d (hotF=%d l0F=%d inProgF=%d)",
+			got, wantFinBytes, hotF, l0F, inProgF)
 	}
 	return nil
 }

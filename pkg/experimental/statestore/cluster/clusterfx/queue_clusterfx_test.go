@@ -397,38 +397,49 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	primaryStore := primaryOf(queueShardIDs[0])
 	otherPrimary := primaryOf(queueShardIDs[1])
 
-	// every replica of queueShardIDs[0] contains the same reservation, but only
-	// the primary reports it.  the prometheus registry is shared by the three
-	// stores, so the gauge shows the value of the last store flushed.
-	wantReserved := primaryStore.Node().QueueShard(queueShardIDs[0]).ReservedFinalizeBytes()
-	require.Positive(t, wantReserved)
+	// Armed runs reserve 0 bytes of user-data Arena capacity across all replicas.
 	for _, st := range stores {
 		qs := st.Node().QueueShard(queueShardIDs[0])
 		require.NotNil(t, qs)
-		require.Eventually(t, func() bool {
-			return qs.ReservedFinalizeBytes() == wantReserved
-		}, 5*time.Second, 10*time.Millisecond, "store %s must apply the confirm", st.NodeID())
-
+		require.Zero(t, qs.ReservedFinalizeBytes())
 		st.FlushMetrics(ctx)
 		resBytes, ok := gaugeValue(t, "inngest_statestore_queue_finalize_reserved_bytes", nil)
 		require.True(t, ok, "expected finalize_reserved_bytes metric to be emitted")
-		want := int64(0)
-		if st == primaryStore {
-			want = wantReserved
-		} else if st == otherPrimary {
-			want = otherPrimary.Node().QueueShard(queueShardIDs[1]).ReservedFinalizeBytes()
-		}
-		require.Equal(t, want, resBytes, "store %s finalize_reserved_bytes", st.NodeID())
+		require.Zero(t, resBytes)
 	}
 	rearmsBefore, _ := gaugeValue(t, "inngest_statestore_queue_finalize_rearms_total", nil)
 
-	// ack Start -> triggers F atomically.
+	// ack Start -> triggers F atomically in the dedicated 64-byte finalize pool.
 	err = client.QueueAckLease(ctx, stqueue.AckLeaseReq{
 		ItemIDHash: claimed.ItemIDHash,
 		LeaseToken: claimed.LeaseToken,
 		ClientID:   "clusterfx-worker-1",
 	})
 	require.NoError(t, err)
+
+	// every replica of queueShardIDs[0] allocates the same 64-byte F chunk,
+	// but only the primary reports it.  the prometheus registry is shared by
+	// the three stores, so the gauge shows the value of the last store flushed.
+	wantPoolBytes := primaryStore.Node().QueueShard(queueShardIDs[0]).FinalizePoolAllocatedBytes()
+	require.Equal(t, int64(64), wantPoolBytes)
+	for _, st := range stores {
+		qs := st.Node().QueueShard(queueShardIDs[0])
+		require.NotNil(t, qs)
+		require.Eventually(t, func() bool {
+			return qs.FinalizePoolAllocatedBytes() == wantPoolBytes
+		}, 5*time.Second, 10*time.Millisecond, "store %s must apply the ack and allocate F", st.NodeID())
+
+		st.FlushMetrics(ctx)
+		poolBytes, ok := gaugeValue(t, "inngest_statestore_queue_finalize_pool_allocated_bytes", nil)
+		require.True(t, ok, "expected finalize_pool_allocated_bytes metric to be emitted")
+		want := int64(0)
+		if st == primaryStore {
+			want = wantPoolBytes
+		} else if st == otherPrimary {
+			want = otherPrimary.Node().QueueShard(queueShardIDs[1]).FinalizePoolAllocatedBytes()
+		}
+		require.Equal(t, want, poolBytes, "store %s finalize_pool_allocated_bytes", st.NodeID())
+	}
 
 	// enqueue a late job while F is live, then claim+ack F to trigger a re-arm.
 	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
@@ -507,6 +518,8 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_unhealthy_shards",
 		"inngest_statestore_queue_finalize_rearms_total",
 		"inngest_statestore_queue_finalize_reserved_bytes",
+		"inngest_statestore_queue_finalize_pool_allocated_bytes",
+		"inngest_statestore_queue_pending_finalize_jobs",
 	} {
 		_, ok := gaugeValue(t, metricName, nil)
 		require.True(t, ok, "expected queue metric %s to be emitted", metricName)
@@ -534,6 +547,8 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_checkpoint_lag_lsn",
 		"inngest_statestore_queue_unhealthy_shards",
 		"inngest_statestore_queue_finalize_reserved_bytes",
+		"inngest_statestore_queue_finalize_pool_allocated_bytes",
+		"inngest_statestore_queue_pending_finalize_jobs",
 	} {
 		val, ok := gaugeValue(t, gaugeName, nil)
 		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)

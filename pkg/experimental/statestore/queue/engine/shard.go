@@ -122,9 +122,12 @@ type ShardOptions struct {
 	LeaseTokenPrefix uint64
 
 	// Table tuning options forwarded to NewTable.
-	OverlayBytes            int64
-	MaxHotDRAMBytes         int64
-	ArenaMaxBytes           int64
+	OverlayBytes               int64
+	MaxHotDRAMBytes            int64
+	ArenaMaxBytes              int64
+	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap finalize slab
+	// pool (0 = DefaultFinalizePoolMaxBytes (16 MiB), < 0 = unlimited).
+	FinalizePoolMaxBytes       int64
 	MaxKHot                    int
 	MinKHot                    int
 	AllowZeroMinKHot           bool
@@ -304,9 +307,10 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 			Cold:                    opts.Cold,
 			ColdIndex:               opts.ColdIndex,
 			Observer:                opts.Observer,
-			OverlayBytes:            opts.OverlayBytes,
-			MaxHotDRAMBytes:         opts.MaxHotDRAMBytes,
-			ArenaMaxBytes:           opts.ArenaMaxBytes,
+			OverlayBytes:               opts.OverlayBytes,
+			MaxHotDRAMBytes:            opts.MaxHotDRAMBytes,
+			ArenaMaxBytes:              opts.ArenaMaxBytes,
+			FinalizePoolMaxBytes:       opts.FinalizePoolMaxBytes,
 			MaxKHot:                    opts.MaxKHot,
 			MinKHot:                    opts.MinKHot,
 			AllowZeroMinKHot:           opts.AllowZeroMinKHot,

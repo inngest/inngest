@@ -22,7 +22,7 @@ var mutateDeleteBeforeColdLookupHook func()
 // replica's spill timing.  a job that the run tracker counts, or that kept
 // moving, is removed from the run tracker and every copy at or below lsn is
 // marked dead, so every replica keeps the same jobs and the same tracker.
-func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *applyOutcome, exhausted bool, preFin []preallocFinalize) error {
+func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *applyOutcome, exhausted bool) error {
 	counted := t.runTrackerCountsItem(m.ItemIDHash)
 	if !exhausted && !counted {
 		if out != nil {
@@ -46,7 +46,7 @@ func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *apply
 		}
 	}
 	t.trackerMu.Unlock()
-	t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+	t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 	if !exhausted && out != nil {
 		out.err = queue.ErrNotFound
 	}
@@ -54,20 +54,15 @@ func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *apply
 }
 
 func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome, coldCache *applyColdCache) error {
-	if m.MutateDelete {
-		// pre-allocate F before mutating queue or runTracker state.
-		var preFin []preallocFinalize
-		if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
-			var preErr error
-			preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-			if preErr != nil {
-				if out != nil {
-					out.err = preErr
-				}
-				return preErr
-			}
-			defer t.freePreallocFinalize(preFin)
+	// Finalize jobs F are immune to all MutateItemByID operations (delete and
+	// non-delete), whether materialized or staged in pendingFinalizes.
+	if isFinalizeJob(m.Flags, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) {
+		if out != nil {
+			out.err = queue.ErrNotFound
 		}
+		return nil
+	}
+	if m.MutateDelete {
 		absent := false
 		for round := 0; round < mutateDeleteLocateRounds; round++ {
 			t.trackerMu.Lock()
@@ -147,7 +142,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 						t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 					}
 					t.emitEvents(events)
-					t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+					t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 					return nil
 				}
 				if t.cold != nil && t.hasEverSpilled.Load() {
@@ -180,7 +175,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					return nil
 				}
 				t.cancelSingleRef(ptr, removedRef)
-				t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+				t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 				return nil
 			}
 			if it, inTransit := t.inTransitCold[m.ItemIDHash]; inTransit &&
@@ -235,7 +230,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					st.markColdDirtyLocked(it.Pointer.PointerHash())
 					st.mu.Unlock()
 				}
-				t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+				t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 				return nil
 			}
 			t.trackerMu.Unlock()
@@ -290,7 +285,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 						st.markColdDirtyLocked(it.Pointer.PointerHash())
 						st.mu.Unlock()
 					}
-					t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+					t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 					return nil
 				}
 				t.trackerMu.Unlock()
@@ -319,7 +314,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				st.mu.Lock()
 				st.markColdDirtyLocked(ent.PointerHash)
 				st.mu.Unlock()
-				t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+				t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 				return nil
 			}
 			// a refill registers a job in inTransitCold before it retires the
@@ -337,7 +332,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			absent = true
 			break
 		}
-		return t.finishMutateDeleteNotLocated(lsn, m, out, !absent, preFin)
+		return t.finishMutateDeleteNotLocated(lsn, m, out, !absent)
 	}
 
 	// Non-delete metadata mutation: bounded re-dispatch loop handles concurrent
@@ -347,7 +342,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 	t.seenRing.Prune(msToSec(m.NowMS))
 	for retry := 0; retry < 4; retry++ {
 		t.trackerMu.Lock()
-		ref, _, tracked := t.tracker.GetByItem(m.ItemIDHash)
+		ref, curTrackedGID, tracked := t.tracker.GetByItem(m.ItemIDHash)
 		var ptr queue.PointerKey
 		var hasPtr bool
 		var inTransitItem inTransitColdItem
@@ -371,6 +366,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			var curAtMS int64
 			var curEnqLSN uint64
 			var curMutLSN uint64
+			var curFlags uint16
 			var foundCold bool
 			if hasInTransit {
 				itMut := coldItemMutLSN(&inTransitItem.Item)
@@ -380,6 +376,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					curAtMS = inTransitItem.Item.AtMS
 					curEnqLSN = inTransitItem.Item.EnqueueLSN
 					curMutLSN = itMut
+					curFlags = inTransitItem.Item.Flags
 					foundCold = true
 				}
 			}
@@ -398,6 +395,12 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				if coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
 					return errApplyColdCacheStale
 				}
+				if out != nil {
+					out.err = queue.ErrNotFound
+				}
+				return nil
+			}
+			if isFinalizeJob(curFlags, curPtr, curGID, m.ItemIDHash) {
 				if out != nil {
 					out.err = queue.ErrNotFound
 				}
@@ -539,6 +542,12 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			return nil
 		}
 
+		if isFinalizeJob(0, ptr, curTrackedGID, m.ItemIDHash) {
+			if out != nil {
+				out.err = queue.ErrNotFound
+			}
+			return nil
+		}
 		if !hasPtr {
 			if out != nil {
 				out.err = queue.ErrNotFound
@@ -572,6 +581,13 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			if !ok {
 				st.mu.Unlock()
 				continue
+			}
+			if e.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr) {
+				st.mu.Unlock()
+				if out != nil {
+					out.err = queue.ErrNotFound
+				}
+				return nil
 			}
 			if m.ExpectedMutLSN != 0 && e.mutLSN() != m.ExpectedMutLSN {
 				st.mu.Unlock()
@@ -629,6 +645,13 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				continue
 			}
 			e := l0Ent.Entry
+			if e.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr) {
+				st.mu.Unlock()
+				if out != nil {
+					out.err = queue.ErrNotFound
+				}
+				return nil
+			}
 			if m.ExpectedMutLSN != 0 && e.mutLSN() != m.ExpectedMutLSN {
 				st.mu.Unlock()
 				if out != nil {
@@ -691,6 +714,12 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			cur, ok := t.inProg.Get(m.ItemIDHash)
 			if !ok {
 				continue
+			}
+			if cur.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(cur.Pointer) {
+				if out != nil {
+					out.err = queue.ErrNotFound
+				}
+				return nil
 			}
 			curMutLSN := cur.LastMutLSN
 			if curMutLSN < cur.EnqueueLSN {

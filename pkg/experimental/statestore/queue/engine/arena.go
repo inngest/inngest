@@ -14,12 +14,30 @@ import (
 )
 
 const (
-	// arenaSlabSize is the fixed 4 MiB mmap granularity of the off-heap slab pool.
+	// arenaSlabSize is the fixed 4 MiB mmap granularity of the user-data off-heap slab pool.
 	arenaSlabSize = 4 << 20
 
-	// arenaNumClasses is the number of size-classed off-heap slab pools:
-	// 4 KiB, 16 KiB, 64 KiB, 256 KiB.
-	arenaNumClasses = 4
+	// arenaFinalizeSlabSize is the 64 KiB mmap granularity of the dedicated
+	// finalize off-heap slab pool (1024 chunks of 64 bytes per slab).
+	arenaFinalizeSlabSize      = 64 << 10
+	arenaFinalizeChunkSize     = 64
+	arenaFinalizeChunksPerSlab = 1024
+
+	// DefaultFinalizePoolMaxBytes is the default cap on off-heap finalize pool
+	// bytes (16 MiB = 262,144 concurrent live payload-free finalize jobs F).
+	DefaultFinalizePoolMaxBytes int64 = 16 << 20
+
+	// arenaNumUserClasses is the number of user-data size-classed off-heap slab
+	// pools: 4 KiB, 16 KiB, 64 KiB, 256 KiB.
+	arenaNumUserClasses = 4
+
+	// arenaFinalizeClass is the dedicated 64-byte off-heap slab class for
+	// payload-free queue-generated finalize jobs F.
+	arenaFinalizeClass = arenaNumUserClasses
+
+	// arenaNumClasses is the total number of slab-backed classes (4 user-data
+	// classes plus the dedicated 64-byte finalize class).
+	arenaNumClasses = arenaNumUserClasses + 1
 
 	// arenaJumboClass identifies an exact page-rounded off-heap mmap allocation
 	// larger than 256 KiB (up to MaxItemPayloadBytes + item header).
@@ -30,7 +48,7 @@ const (
 
 	// Handle bit layout (64 bits):
 	//   [classPlus1:4][slabIdx:20][chunkIdx:10][tag:30]
-	// classPlus1 in [1..5], ensuring every valid handle is non-zero.
+	// classPlus1 in [1..6], ensuring every valid handle is non-zero.
 	arenaTagBits   = 30
 	arenaChunkBits = 10
 	arenaSlabBits  = 20
@@ -53,12 +71,22 @@ const (
 )
 
 var (
-	// arenaClassSizes defines the 4 off-heap chunk size classes.
+	// arenaClassSizes defines the chunk byte size for every slab-backed class
+	// (classes 0..3 for user data, class 4 for payload-free finalize jobs).
 	arenaClassSizes = [arenaNumClasses]int{
-		4 << 10,   // Class 0: 4 KiB   (1024 chunks / 4 MiB slab)
-		16 << 10,  // Class 1: 16 KiB  (256 chunks / 4 MiB slab)
-		64 << 10,  // Class 2: 64 KiB  (64 chunks / 4 MiB slab)
-		256 << 10, // Class 3: 256 KiB (16 chunks / 4 MiB slab)
+		4 << 10,                // Class 0: 4 KiB   (1024 chunks / 4 MiB slab)
+		16 << 10,               // Class 1: 16 KiB  (256 chunks / 4 MiB slab)
+		64 << 10,               // Class 2: 64 KiB  (64 chunks / 4 MiB slab)
+		256 << 10,              // Class 3: 256 KiB (16 chunks / 4 MiB slab)
+		arenaFinalizeChunkSize, // Class 4: 64 B    (1024 chunks / 64 KiB slab)
+	}
+
+	arenaSlabSizes = [arenaNumClasses]int{
+		arenaSlabSize,
+		arenaSlabSize,
+		arenaSlabSize,
+		arenaSlabSize,
+		arenaFinalizeSlabSize,
 	}
 
 	arenaChunksPerSlab = [arenaNumClasses]uint16{
@@ -66,6 +94,7 @@ var (
 		256,
 		64,
 		16,
+		arenaFinalizeChunksPerSlab,
 	}
 
 	errArenaInvalidHandle = errors.New("statestore/queue: invalid or stale arena handle")
@@ -103,9 +132,17 @@ func decodeArenaHandle(h ArenaHandle) (class int, slabIdx uint32, chunkIdx uint1
 	return class, slabIdx, chunkIdx, tag, tag != 0
 }
 
+func chunkSizeForClass(class int) int {
+	return arenaClassSizes[class]
+}
+
+func slabSizeForClass(class int) int {
+	return arenaSlabSizes[class]
+}
+
 func arenaClassForSize(size int) int {
-	for i, sz := range arenaClassSizes {
-		if size <= sz {
+	for i := 0; i < arenaNumUserClasses; i++ {
+		if size <= arenaClassSizes[i] {
 			return i
 		}
 	}
@@ -114,7 +151,7 @@ func arenaClassForSize(size int) int {
 
 type arenaSlab struct {
 	class    int
-	data     []byte // 4 MiB anonymous mmap (zero Go GC pointers)
+	data     []byte // 4 MiB (user classes) or 64 KiB (finalize class) anonymous mmap (zero Go GC pointers)
 	meta     []uint32
 	freeList []uint16
 }
@@ -125,14 +162,16 @@ type arenaJumbo struct {
 	used bool
 }
 
-// Arena is a self-contained off-heap mmap slab allocator with 4 size classes
-// (4 KiB, 16 KiB, 64 KiB, 256 KiB) plus jumbo fallback. Stored item bytes live
+// Arena is a self-contained off-heap mmap slab allocator with 4 user-data size
+// classes (4 KiB, 16 KiB, 64 KiB, 256 KiB), jumbo fallback, and an independent
+// 64-byte slab pool for payload-free finalize jobs. Stored item bytes live
 // entirely outside the Go heap (zero GC scanning).
 type Arena struct {
-	mu           sync.RWMutex
-	maxBytes     int64
-	poisonOnFree bool
-	closed       bool
+	mu               sync.RWMutex
+	maxBytes         int64
+	finalizeMaxBytes int64
+	poisonOnFree     bool
+	closed           bool
 
 	slabs    [arenaNumClasses][]*arenaSlab
 	nonEmpty [arenaNumClasses][]int // slab indices with >= 1 free chunk
@@ -140,35 +179,83 @@ type Arena struct {
 	jumbos    []arenaJumbo
 	freeJumbo []int
 
-	allocChunks      atomic.Int64
-	allocBytes       atomic.Int64
-	reservedBytes    atomic.Int64
-	finalizeReserved atomic.Int64
-	mappedBytes      atomic.Int64
+	allocChunks       atomic.Int64
+	allocBytes        atomic.Int64
+	reservedBytes     atomic.Int64
+	finalizeChunks    atomic.Int64
+	finalizeAllocated atomic.Int64
+	mappedBytes       atomic.Int64
 }
 
-// NewArena constructs an off-heap Arena. If maxBytes <= 0, no hard upper bound
-// is enforced beyond virtual memory; poisonOnFree enables sys.PoisonFill on
-// every freed chunk to surface use-after-free bugs in tests and simulations.
+// NewArena constructs an off-heap Arena using DefaultFinalizePoolMaxBytes for
+// the dedicated finalize pool. If maxBytes <= 0, no hard upper bound is
+// enforced on user-data allocations beyond virtual memory; poisonOnFree enables
+// sys.PoisonFill on every freed chunk to surface use-after-free bugs in tests
+// and simulations.
 func NewArena(maxBytes int64, poisonOnFree bool) *Arena {
+	return NewArenaWithFinalizePool(maxBytes, DefaultFinalizePoolMaxBytes, poisonOnFree)
+}
+
+// NewArenaWithFinalizePool constructs an off-heap Arena with explicit user-data
+// and finalize pool caps. For finalizeMaxBytes: 0 uses
+// DefaultFinalizePoolMaxBytes (16 MiB), negative disables the finalize pool cap
+// (unlimited), and positive sets an exact byte cap.
+func NewArenaWithFinalizePool(maxBytes, finalizeMaxBytes int64, poisonOnFree bool) *Arena {
+	if finalizeMaxBytes == 0 {
+		finalizeMaxBytes = DefaultFinalizePoolMaxBytes
+	} else if finalizeMaxBytes < 0 {
+		finalizeMaxBytes = 0
+	} else if finalizeMaxBytes < arenaFinalizeChunkSize {
+		finalizeMaxBytes = arenaFinalizeChunkSize
+	}
 	return &Arena{
-		maxBytes:     maxBytes,
-		poisonOnFree: poisonOnFree,
+		maxBytes:         maxBytes,
+		finalizeMaxBytes: finalizeMaxBytes,
+		poisonOnFree:     poisonOnFree,
 	}
 }
 
-// AllocatedChunks returns the exact number of currently live chunks.
+// AllocatedChunks returns the exact number of currently live user-data chunks.
 func (a *Arena) AllocatedChunks() int64 {
 	return a.allocChunks.Load()
 }
 
-// AllocatedBytes returns the exact number of currently allocated chunk bytes.
+// AllocatedBytes returns the exact number of currently allocated user-data chunk bytes.
 func (a *Arena) AllocatedBytes() int64 {
 	return a.allocBytes.Load()
 }
 
+// FinalizeMaxBytes returns the configured finalize pool cap in bytes (0 = unlimited).
+func (a *Arena) FinalizeMaxBytes() int64 {
+	return a.finalizeMaxBytes
+}
+
+// FinalizeAllocatedChunks returns the exact number of currently live finalize chunks.
+func (a *Arena) FinalizeAllocatedChunks() int64 {
+	return a.finalizeChunks.Load()
+}
+
+// FinalizeAllocatedBytes returns the exact off-heap bytes currently allocated
+// in the dedicated 64-byte finalize slab pool.
+func (a *Arena) FinalizeAllocatedBytes() int64 {
+	return a.finalizeAllocated.Load()
+}
+
+// FinalizeAvailableBytes returns the remaining finalize pool bytes available
+// below finalizeMaxBytes (or math.MaxInt64 when unlimited).
+func (a *Arena) FinalizeAvailableBytes() int64 {
+	if a.finalizeMaxBytes <= 0 {
+		return math.MaxInt64
+	}
+	used := a.finalizeAllocated.Load()
+	if used >= a.finalizeMaxBytes {
+		return 0
+	}
+	return a.finalizeMaxBytes - used
+}
+
 // arenaChunkBytes returns the exact off-heap capacity bytes consumed by one
-// packed item of size bytes.
+// user-data packed item of size bytes.
 func arenaChunkBytes(sz int) int64 {
 	if sz <= 0 {
 		sz = 1
@@ -177,7 +264,7 @@ func arenaChunkBytes(sz int) int64 {
 	if class == arenaJumboClass {
 		return int64((sz + 4095) &^ 4095)
 	}
-	return int64(arenaClassSizes[class])
+	return int64(chunkSizeForClass(class))
 }
 
 // ReservedBytes returns the off-heap capacity bytes currently pre-reserved by
@@ -186,61 +273,17 @@ func (a *Arena) ReservedBytes() int64 {
 	return a.reservedBytes.Load()
 }
 
-// FinalizeReservedBytes returns the off-heap capacity bytes permanently
-// reserved for pending queue-generated finalize jobs F (one chunk per tracked
-// FinalizeOnEmpty run that is not yet Finalizing).
-func (a *Arena) FinalizeReservedBytes() int64 {
-	return a.finalizeReserved.Load()
-}
-
-// AvailableBytes returns the remaining off-heap capacity bytes available below
-// maxBytes (or math.MaxInt64 when unbounded).
+// AvailableBytes returns the remaining off-heap user-data capacity bytes
+// available below maxBytes (or math.MaxInt64 when unbounded).
 func (a *Arena) AvailableBytes() int64 {
 	if a.maxBytes <= 0 {
 		return math.MaxInt64
 	}
-	used := a.allocBytes.Load() + a.reservedBytes.Load() + a.finalizeReserved.Load()
+	used := a.allocBytes.Load() + a.reservedBytes.Load()
 	if used >= a.maxBytes {
 		return 0
 	}
 	return a.maxBytes - used
-}
-
-// TryReserveFinalizeBytes atomically reserves delta bytes for a newly tracked
-// FinalizeOnEmpty run if allocBytes + finalizeReserved + delta <= maxBytes
-// (when maxBytes > 0).  returns false without mutating state if full.
-func (a *Arena) TryReserveFinalizeBytes(delta int64) bool {
-	if delta <= 0 {
-		return true
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return false
-	}
-	if a.maxBytes > 0 && a.allocBytes.Load()+a.finalizeReserved.Load()+delta > a.maxBytes {
-		return false
-	}
-	a.finalizeReserved.Add(delta)
-	return true
-}
-
-// AddFinalizeReserved adjusts finalizeReserved by delta unconditionally (used
-// for a re-arm right after freeing F's chunk, or rollback on aborted apply).
-func (a *Arena) AddFinalizeReserved(delta int64) {
-	if delta == 0 {
-		return
-	}
-	a.mu.Lock()
-	a.finalizeReserved.Add(delta)
-	a.mu.Unlock()
-}
-
-// SetFinalizeReserved sets finalizeReserved directly (used by Restore/Clear).
-func (a *Arena) SetFinalizeReserved(n int64) {
-	a.mu.Lock()
-	a.finalizeReserved.Store(n)
-	a.mu.Unlock()
 }
 
 // ReserveBytes atomically pre-reserves needed bytes against maxBytes so
@@ -255,7 +298,7 @@ func (a *Arena) ReserveBytes(needed int64) (int64, bool) {
 	if a.closed {
 		return 0, false
 	}
-	if a.allocBytes.Load()+a.reservedBytes.Load()+a.finalizeReserved.Load()+needed > a.maxBytes {
+	if a.allocBytes.Load()+a.reservedBytes.Load()+needed > a.maxBytes {
 		return 0, false
 	}
 	a.reservedBytes.Add(needed)
@@ -315,20 +358,43 @@ func (a *Arena) alloc(size int, respectReserved bool) (ArenaHandle, []byte, erro
 }
 
 func (a *Arena) allocClassLocked(class, size int, respectReserved bool) (ArenaHandle, []byte, error) {
-	return a.allocClassWithLimitLocked(class, size, respectReserved, false)
+	chunkSize := chunkSizeForClass(class)
+	used := a.allocBytes.Load()
+	if respectReserved {
+		used += a.reservedBytes.Load()
+	}
+	if a.maxBytes > 0 && used+int64(chunkSize) > a.maxBytes {
+		return InvalidArenaHandle, nil, errArenaOutOfMemory
+	}
+	h, buf, err := a.allocSlabChunkLocked(class, size)
+	if err != nil {
+		return InvalidArenaHandle, nil, err
+	}
+	a.allocChunks.Add(1)
+	a.allocBytes.Add(int64(chunkSize))
+	return h, buf, nil
 }
 
-func (a *Arena) allocClassWithLimitLocked(class, size int, respectReserved bool, consumeFinalizeReserve bool) (ArenaHandle, []byte, error) {
-	chunkSize := arenaClassSizes[class]
-	if !consumeFinalizeReserve {
-		used := a.allocBytes.Load() + a.finalizeReserved.Load()
-		if respectReserved {
-			used += a.reservedBytes.Load()
-		}
-		if a.maxBytes > 0 && used+int64(chunkSize) > a.maxBytes {
-			return InvalidArenaHandle, nil, errArenaOutOfMemory
-		}
+func (a *Arena) allocFinalizeLocked(size int, force bool) (ArenaHandle, []byte, error) {
+	chunkSize := chunkSizeForClass(arenaFinalizeClass)
+	if size > chunkSize {
+		return InvalidArenaHandle, nil, errArenaTooLarge
 	}
+	if !force && a.finalizeMaxBytes > 0 && a.finalizeAllocated.Load()+int64(chunkSize) > a.finalizeMaxBytes {
+		return InvalidArenaHandle, nil, errArenaOutOfMemory
+	}
+	h, buf, err := a.allocSlabChunkLocked(arenaFinalizeClass, size)
+	if err != nil {
+		return InvalidArenaHandle, nil, err
+	}
+	a.finalizeChunks.Add(1)
+	a.finalizeAllocated.Add(int64(chunkSize))
+	return h, buf, nil
+}
+
+func (a *Arena) allocSlabChunkLocked(class, size int) (ArenaHandle, []byte, error) {
+	chunkSize := chunkSizeForClass(class)
+	slabSize := slabSizeForClass(class)
 
 	var slabIdx int
 	var sl *arenaSlab
@@ -348,7 +414,7 @@ func (a *Arena) allocClassWithLimitLocked(class, size int, respectReserved bool,
 		if len(a.slabs[class]) >= int(arenaSlabMask) {
 			return InvalidArenaHandle, nil, errArenaOutOfMemory
 		}
-		mem, err := mmapAnon(arenaSlabSize)
+		mem, err := mmapAnon(slabSize)
 		if err != nil {
 			return InvalidArenaHandle, nil, err
 		}
@@ -367,7 +433,7 @@ func (a *Arena) allocClassWithLimitLocked(class, size int, respectReserved bool,
 		slabIdx = len(a.slabs[class])
 		a.slabs[class] = append(a.slabs[class], sl)
 		a.nonEmpty[class] = append(a.nonEmpty[class], slabIdx)
-		a.mappedBytes.Add(arenaSlabSize)
+		a.mappedBytes.Add(int64(slabSize))
 	}
 
 	flLast := len(sl.freeList) - 1
@@ -389,19 +455,13 @@ func (a *Arena) allocClassWithLimitLocked(class, size int, respectReserved bool,
 
 	off := int(chunkIdx) * chunkSize
 	buf := sl.data[off : off+size : off+chunkSize]
-
-	a.allocChunks.Add(1)
-	a.allocBytes.Add(int64(chunkSize))
-	if consumeFinalizeReserve {
-		a.finalizeReserved.Add(-int64(chunkSize))
-	}
 	return encodeArenaHandle(class, uint32(slabIdx), chunkIdx, nextTag), buf, nil
 }
 
 func (a *Arena) allocJumboLocked(size int, respectReserved bool) (ArenaHandle, []byte, error) {
 	// Round up to 4 KiB page boundary.
 	mapped := (size + 4095) &^ 4095
-	used := a.allocBytes.Load() + a.finalizeReserved.Load()
+	used := a.allocBytes.Load()
 	if respectReserved {
 		used += a.reservedBytes.Load()
 	}
@@ -478,7 +538,7 @@ func (a *Arena) readLocked(h ArenaHandle, length int) ([]byte, error) {
 	if m&arenaChunkAllocBit == 0 || (m&arenaChunkTagMask) != tag {
 		return nil, errArenaInvalidHandle
 	}
-	chunkSize := arenaClassSizes[class]
+	chunkSize := chunkSizeForClass(class)
 	if length < 0 || length > chunkSize {
 		return nil, errArenaInvalidHandle
 	}
@@ -526,7 +586,7 @@ func (a *Arena) validateHandleLocked(h ArenaHandle) (class int, chunkBytes int64
 	if m&arenaChunkAllocBit == 0 || (m&arenaChunkTagMask) != tag {
 		return 0, 0, false
 	}
-	return class, int64(arenaClassSizes[class]), true
+	return class, int64(chunkSizeForClass(class)), true
 }
 
 func (a *Arena) freeLocked(h ArenaHandle) error {
@@ -569,7 +629,7 @@ func (a *Arena) freeLocked(h ArenaHandle) error {
 	if m&arenaChunkAllocBit == 0 || (m&arenaChunkTagMask) != tag {
 		return errArenaInvalidHandle
 	}
-	chunkSize := arenaClassSizes[class]
+	chunkSize := chunkSizeForClass(class)
 	off := int(chunkIdx) * chunkSize
 	if a.poisonOnFree {
 		sys.PoisonFill(sl.data[off : off+chunkSize])
@@ -581,8 +641,13 @@ func (a *Arena) freeLocked(h ArenaHandle) error {
 	if wasEmpty {
 		a.nonEmpty[class] = append(a.nonEmpty[class], int(slabIdx))
 	}
-	a.allocChunks.Add(-1)
-	a.allocBytes.Add(-int64(chunkSize))
+	if class == arenaFinalizeClass {
+		a.finalizeChunks.Add(-1)
+		a.finalizeAllocated.Add(-int64(chunkSize))
+	} else {
+		a.allocChunks.Add(-1)
+		a.allocBytes.Add(-int64(chunkSize))
+	}
 	return nil
 }
 
@@ -605,7 +670,8 @@ func (a *Arena) ensureSlabChunkLocked(class int) error {
 	if len(a.slabs[class]) >= int(arenaSlabMask) {
 		return errArenaOutOfMemory
 	}
-	mem, err := mmapAnon(arenaSlabSize)
+	slabSize := slabSizeForClass(class)
+	mem, err := mmapAnon(slabSize)
 	if err != nil {
 		return err
 	}
@@ -623,7 +689,7 @@ func (a *Arena) ensureSlabChunkLocked(class int) error {
 	slabIdx := len(a.slabs[class])
 	a.slabs[class] = append(a.slabs[class], sl)
 	a.nonEmpty[class] = append(a.nonEmpty[class], slabIdx)
-	a.mappedBytes.Add(arenaSlabSize)
+	a.mappedBytes.Add(int64(slabSize))
 	return nil
 }
 
@@ -675,6 +741,9 @@ func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, const
 		if !ok {
 			return InvalidArenaHandle, 0, errArenaInvalidHandle
 		}
+		if oldClass == arenaFinalizeClass {
+			return InvalidArenaHandle, 0, queue.ErrInvalidArg
+		}
 	}
 
 	// Fast path: allocate replacement while oldHandle is still live.
@@ -701,7 +770,7 @@ func (a *Arena) ReallocPackedItem(oldHandle ArenaHandle, _ uint32, itemID, const
 	// yields enough headroom and pre-allocate any backing mmap BEFORE freeing
 	// oldHandle so failure leaves oldHandle 100% intact.
 	newChunkBytes := arenaChunkBytes(allocSize)
-	if a.maxBytes > 0 && a.allocBytes.Load()+a.finalizeReserved.Load()-oldChunkBytes+newChunkBytes > a.maxBytes {
+	if a.maxBytes > 0 && a.allocBytes.Load()-oldChunkBytes+newChunkBytes > a.maxBytes {
 		return InvalidArenaHandle, 0, errArenaOutOfMemory
 	}
 
@@ -766,19 +835,30 @@ func (a *Arena) AllocPackedItemRespectingReserved(itemID, constraintKeys, payloa
 	return a.allocPackedItem(itemID, constraintKeys, payload, true)
 }
 
-// AllocPackedFinalizeItem atomically consumes one pre-reserved finalize chunk
-// from finalizeReserved and packs a payload-free finalize job F into the arena.
-// because its bytes were reserved on FinalizeOnEmpty opt-in (or on a re-arm),
-// this bypasses the normal maxBytes headroom check.
+// AllocPackedFinalizeItem allocates one 64-byte chunk from the dedicated
+// finalize slab class (enforcing finalizeMaxBytes) and packs a payload-free
+// finalize job F. Returns errArenaOutOfMemory (queue.ErrArenaFull) if the
+// finalize pool is at cap.
 func (a *Arena) AllocPackedFinalizeItem(itemID []byte) (ArenaHandle, uint32, error) {
+	return a.allocPackedFinalizeItem(itemID, false)
+}
+
+// AllocPackedFinalizeItemForce allocates one 64-byte chunk from the dedicated
+// finalize slab class ignoring finalizeMaxBytes. Used only for committed
+// follower OpClaim(F) replay when every finalize pool slot is already leased
+// inProg and for checkpoint restoration, so replay and restore never stall.
+func (a *Arena) AllocPackedFinalizeItemForce(itemID []byte) (ArenaHandle, uint32, error) {
+	return a.allocPackedFinalizeItem(itemID, true)
+}
+
+func (a *Arena) allocPackedFinalizeItem(itemID []byte, force bool) (ArenaHandle, uint32, error) {
 	total := packedItemHeaderLen + len(itemID)
-	class := arenaClassForSize(total)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return InvalidArenaHandle, 0, errArenaClosed
 	}
-	h, dst, err := a.allocClassWithLimitLocked(class, total, false, true)
+	h, dst, err := a.allocFinalizeLocked(total, force)
 	if err != nil {
 		return InvalidArenaHandle, 0, err
 	}
@@ -915,7 +995,8 @@ func (a *Arena) Close() error {
 	a.allocChunks.Store(0)
 	a.allocBytes.Store(0)
 	a.reservedBytes.Store(0)
-	a.finalizeReserved.Store(0)
+	a.finalizeChunks.Store(0)
+	a.finalizeAllocated.Store(0)
 	a.mappedBytes.Store(0)
 	return firstErr
 }

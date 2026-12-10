@@ -823,7 +823,7 @@ func TestEvictableReady_EvictedHeadOnlyBulkCancelAndShallowTombSafeLSN(t *testin
 				ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
 				require.NoError(t, err)
 				require.True(t, wrote)
-				require.Equal(t, ckptVersionV5, binary.LittleEndian.Uint16(ckpt.Payload[4:6]))
+				require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(ckpt.Payload[4:6]))
 
 				// Restore into a fresh Table sharing cq + rawIdx.
 				log2 := NewLocalLog()
@@ -1637,12 +1637,12 @@ func TestCheckpointV5_RoundTripAndRestoreValidation(t *testing.T) {
 		ColdIdxCutID:         [16]byte{1, 2, 3, 4},
 	}
 	rawV4 := encodeCheckpointPayload(&v4Snap)
-	require.Equal(t, ckptVersionV4, binary.LittleEndian.Uint16(rawV4[4:6]))
+	require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(rawV4[4:6]))
 	decV4, err := decodeCheckpointPayload(rawV4)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), decV4.EvictedReadyPtrCount)
 
-	// 2. Codec v5 round-trip + malformed bounds rejection.
+	// 2. Codec round-trip + malformed bounds rejection.
 	v5Snap := ckptSnapshot{
 		NextLeaseToken:            10,
 		EvictedColdPtrCount:       3,
@@ -1655,7 +1655,7 @@ func TestCheckpointV5_RoundTripAndRestoreValidation(t *testing.T) {
 		EvictedShallowTombSafeLSN: 42,
 	}
 	rawV5 := encodeCheckpointPayload(&v5Snap)
-	require.Equal(t, ckptVersionV5, binary.LittleEndian.Uint16(rawV5[4:6]))
+	require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(rawV5[4:6]))
 	decV5, err := decodeCheckpointPayload(rawV5)
 	require.NoError(t, err)
 	require.Equal(t, v5Snap.EvictedReadyPtrCount, decV5.EvictedReadyPtrCount)
@@ -1706,7 +1706,7 @@ func TestCheckpointV5_RoundTripAndRestoreValidation(t *testing.T) {
 	ckpt, wrote, err := tbl.SpillAndCheckpoint(ctx, tbl.Stats().CommittedLSN)
 	require.NoError(t, err)
 	require.True(t, wrote)
-	require.Equal(t, ckptVersionV5, binary.LittleEndian.Uint16(ckpt.Payload[4:6]))
+	require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(ckpt.Payload[4:6]))
 
 	snapDec, err := decodeCheckpointPayload(ckpt.Payload)
 	require.NoError(t, err)

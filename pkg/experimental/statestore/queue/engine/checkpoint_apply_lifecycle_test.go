@@ -580,12 +580,12 @@ func TestCheckpoint_SharedCutIdentityRejectsUnrelatedAux(t *testing.T) {
 		defer func() { _ = restoreLegacyAuxTbl.Close() }()
 		require.ErrorIs(t, restoreLegacyAuxTbl.RestoreFromCheckpoint(ckptA), errBadCheckpoint)
 
-		// Pairing a legacy v2 0x13 (zero CutID) with a v4 Aux (non-zero CutID) MUST fail.
+		// Pairing an evicted 0x13 with zero CutID MUST fail validation.
 		legacySnap := *snapA
 		legacySnap.ColdIdxCutID = [16]byte{}
 		legacyCkpt := ckptA
 		legacyCkpt.Payload = encodeCheckpointPayload(&legacySnap)
-		require.Equal(t, ckptVersionV2, binary.LittleEndian.Uint16(legacyCkpt.Payload[4:6]))
+		require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(legacyCkpt.Payload[4:6]))
 
 		restoreGoodLog := NewLocalLog()
 		restoreGoodTbl, err := NewTable(TableOptions{
@@ -813,7 +813,7 @@ func TestCheckpoint_SharedCutIdentityRejectsUnrelatedAux(t *testing.T) {
 		require.NotEqual(t, [16]byte{}, snapA.ColdIdxCutID)
 		require.NotEqual(t, [16]byte{}, snapB.ColdIdxCutID)
 		require.NotEqual(t, snapA.ColdIdxCutID, snapB.ColdIdxCutID)
-		require.Equal(t, ckptVersionV4, binary.LittleEndian.Uint16(ckptA.Payload[4:6]))
+		require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(ckptA.Payload[4:6]))
 
 		bA, okA, err := idxA.GetCheckpointCut(snapA.ColdIdxCommittedEpoch)
 		require.NoError(t, err)
@@ -892,15 +892,18 @@ func TestCheckpoint_SharedCutIdentityRejectsUnrelatedAux(t *testing.T) {
 		require.ErrorIs(t, dupErr, queue.ErrDuplicateItem)
 	})
 
-	t.Run("V4PayloadRejectsZeroCutID", func(t *testing.T) {
+	t.Run("EvictedPayloadRejectsZeroCutID", func(t *testing.T) {
 		snap := ckptSnapshot{
-			NextLeaseToken: 10,
-			ColdIdxCutID:   [16]byte{1, 2, 3},
+			NextLeaseToken:       10,
+			EvictedColdPtrCount:  1,
+			EvictedColdItemCount: 1,
+			ColdIdxCutID:         [16]byte{1, 2, 3},
 		}
 		raw := encodeCheckpointPayload(&snap)
-		require.Equal(t, ckptVersionV4, binary.LittleEndian.Uint16(raw[4:6]))
-		zeroed := append([]byte(nil), raw...)
-		clear(zeroed[len(zeroed)-16:])
+		require.Equal(t, ckptVersion, binary.LittleEndian.Uint16(raw[4:6]))
+		zeroSnap := snap
+		zeroSnap.ColdIdxCutID = [16]byte{}
+		zeroed := encodeCheckpointPayload(&zeroSnap)
 		_, err := decodeCheckpointPayload(zeroed)
 		require.ErrorIs(t, err, errBadCheckpoint)
 	})

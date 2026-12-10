@@ -264,6 +264,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		OnOverlayPressure:    n.signalCommitPersist,
 		OverlayBytes:                     n.cfg.QueueOverlayBytes,
 		OverlayPressureBytes:             n.cfg.QueueOverlayPressureBytes,
+		FinalizePoolMaxBytes:             n.cfg.QueueFinalizePoolMaxBytes,
 		ReadyHubMaxEntries:               n.cfg.QueueReadyHubMaxEntries,
 		ReadyHubMaxEntriesPerScope:       n.cfg.QueueReadyHubMaxEntriesPerScope,
 		ReadyHubOverflowProbeInterval:    n.cfg.QueueReadyHubOverflowProbeInterval,
@@ -282,6 +283,9 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		}
 		if opts.ArenaMaxBytes > 0 {
 			qCfg.ArenaMaxBytes = opts.ArenaMaxBytes
+		}
+		if opts.FinalizePoolMaxBytes != 0 {
+			qCfg.FinalizePoolMaxBytes = opts.FinalizePoolMaxBytes
 		}
 		if opts.MaxKHot > 0 {
 			qCfg.MaxKHot = opts.MaxKHot
@@ -434,6 +438,18 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			defer cancel()
 			nowMS := ms.queue.EffectiveNowMS(n.clock.NowMS())
 			err := ms.queue.WithTable(func(tbl *queueengine.Table) error {
+				if tbl.HasMaterializablePendingFinalizes() {
+					if _, mErr := tbl.MaterializePendingFinalizes(256); mErr != nil && !isIgnorableQueueLoopErr(mErr) {
+						slog.Warn("cluster: queue MaterializePendingFinalizes failed",
+							"node_id", n.cfg.NodeID,
+							"shard_id", ms.shardID,
+							"err", mErr,
+						)
+					}
+				}
+				if shardCtx.Err() != nil || ms.queue.IsFenced() {
+					return nil
+				}
 				if _, pErr := tbl.PromoteDue(shardCtx, nowMS); pErr != nil && !isIgnorableQueueLoopErr(pErr) {
 					slog.Warn("cluster: queue PromoteDue failed",
 						"node_id", n.cfg.NodeID,

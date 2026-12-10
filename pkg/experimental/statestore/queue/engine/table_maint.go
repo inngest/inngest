@@ -319,6 +319,9 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	}
 	nowMS = t.EffectiveNowMS(nowMS)
 	t.runs.CompactIfSparse()
+	if t.HasMaterializablePendingFinalizes() {
+		_, _ = t.MaterializePendingFinalizes(256)
+	}
 	if t.cold == nil {
 		return ColdMaintStats{
 			TombstonesGCd: t.GCTombstones(0, walOldestRetainedLSN, minCatchupSnapLSN),

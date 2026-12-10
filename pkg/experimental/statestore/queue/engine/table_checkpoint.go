@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -304,6 +305,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 	}
 	snap.ScopePriorities, snap.PausedScopes = t.scopeCtrl.Snapshot()
 	snap.TrackedRuns = t.runs.Snapshot()
+	snap.PendingFinalizes = t.pendingFinalizes.Snapshot()
 
 	// Snapshot L0 (including inTransit L0 promotions) BEFORE scanning stripes
 	// so any item promoted L0 -> HeadWindow during the scan is deduplicated
@@ -851,43 +853,87 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			snap.NextLeaseToken&queue.LeaseTokenShardMask, t.leaseTokenPrefix, errBadCheckpoint)
 	}
 
-	// Pre-validate item bounds and arena capacity BEFORE clearing existing
-	// state or advancing ANY LSN watermark!
+	// Pre-validate item bounds, runTracker/pendingFinalizes invariants, and
+	// user-data arena capacity BEFORE clearing existing state or advancing ANY
+	// LSN watermark! Finalize items (ItemFlagFinalize) allocate from the
+	// dedicated decoupled 64-byte finalize pool and do not count against
+	// user-data Arena.maxBytes.
 	var totalArenaNeeded int64
-	validateAndCount := func(itemID, ck, pl []byte) error {
+	var matFinGIDs map[[16]byte]struct{}
+	validateAndCount := func(ptr queue.PointerKey, flags uint16, gid [16]byte, itemIDHash queue.ItemKey, itemID, ck, pl []byte) error {
 		if len(itemID) > queue.MaxItemIDBytes || len(ck) > queue.MaxConstraintKeysBytes || len(pl) > queue.MaxItemPayloadBytes {
 			return errBadCheckpoint
+		}
+		if flags&queue.ItemFlagFinalize != 0 {
+			if len(ck) != 0 || len(pl) != 0 || packedItemSize(itemID, ck, pl) > arenaFinalizeChunkSize {
+				return errBadCheckpoint
+			}
+			if !queue.IsFinalizePointer(ptr) {
+				return fmt.Errorf("statestore/queue: finalize item on non-finalize pointer: %w", errBadCheckpoint)
+			}
+			wantID := queue.FinalizeItemIDBuf(gid)
+			if !bytes.Equal(itemID, wantID[:]) || itemIDHash != queue.FinalizeItemKey(gid) {
+				return fmt.Errorf("statestore/queue: finalize item ID mismatch for groupID %x: %w", gid, errBadCheckpoint)
+			}
+			if matFinGIDs == nil {
+				matFinGIDs = make(map[[16]byte]struct{})
+			}
+			if _, dup := matFinGIDs[gid]; dup {
+				return fmt.Errorf("statestore/queue: duplicate materialized finalize item for groupID %x: %w", gid, errBadCheckpoint)
+			}
+			matFinGIDs[gid] = struct{}{}
+			return nil
 		}
 		totalArenaNeeded += arenaChunkBytes(packedItemSize(itemID, ck, pl))
 		return nil
 	}
 	for i := range snap.HeadItems {
 		it := &snap.HeadItems[i]
-		if err := validateAndCount(it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
+		if err := validateAndCount(it.Pointer, it.Flags, it.GroupID, it.ItemIDHash, it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
 			return err
 		}
 	}
 	for i := range snap.L0Items {
 		it := &snap.L0Items[i]
-		if err := validateAndCount(it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
+		if err := validateAndCount(it.Pointer, it.Flags, it.GroupID, it.ItemIDHash, it.ItemID, it.ConstraintKeys, it.Payload); err != nil {
 			return err
 		}
 	}
 	for i := range snap.InProgItems {
 		ip := &snap.InProgItems[i]
-		if err := validateAndCount(ip.ItemID, ip.ConstraintKeys, ip.Payload); err != nil {
+		if err := validateAndCount(ip.Pointer, ip.Flags, ip.GroupID, ip.ItemIDHash, ip.ItemID, ip.ConstraintKeys, ip.Payload); err != nil {
 			return err
 		}
 	}
-	var restoredFinalizeReserved int64
-	if len(snap.TrackedRuns) > 0 {
+	if len(snap.TrackedRuns) > 0 || len(snap.PendingFinalizes) > 0 {
 		probe := newRunTracker()
 		if err := probe.Restore(snap.TrackedRuns); err != nil {
 			return err
 		}
-		restoredFinalizeReserved = int64(probe.UnfinalizedCount()) * finalizeArenaAllocBytes()
+		if len(snap.PendingFinalizes) > 0 {
+			seenPF := make(map[[16]byte]struct{}, len(snap.PendingFinalizes))
+			for i := range snap.PendingFinalizes {
+				pe := &snap.PendingFinalizes[i]
+				gid := pe.GroupID
+				if _, dup := seenPF[gid]; dup {
+					return fmt.Errorf("statestore/queue: duplicate pendingFinalize groupID in checkpoint: %w", errBadCheckpoint)
+				}
+				seenPF[gid] = struct{}{}
+				if _, dupMat := matFinGIDs[gid]; dupMat {
+					return fmt.Errorf("statestore/queue: groupID in both materialized finalize item and pendingFinalizes: %w", errBadCheckpoint)
+				}
+				rIdx, ok := probe.runIdx[gid]
+				if !ok || !probe.runAt(rIdx).Finalizing {
+					return fmt.Errorf("statestore/queue: pendingFinalize groupID %x is not a Finalizing tracked run: %w", gid, errBadCheckpoint)
+				}
+				run := probe.runAt(rIdx)
+				if probe.scopeAt(run.ScopeIdx).Scope != pe.Scope {
+					return fmt.Errorf("statestore/queue: pendingFinalize groupID %x scope mismatch: %w", gid, errBadCheckpoint)
+				}
+			}
+		}
 	}
-	if t.arena.maxBytes > 0 && totalArenaNeeded+restoredFinalizeReserved > t.arena.maxBytes {
+	if t.arena.maxBytes > 0 && totalArenaNeeded > t.arena.maxBytes {
 		return queue.ErrArenaFull
 	}
 
@@ -978,7 +1024,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.telemetry.Clear()
 	t.seenRing.Clear()
 	t.runs.Clear()
-	t.arena.SetFinalizeReserved(0)
+	t.pendingFinalizes.Clear()
 	t.finalizeRearms.Store(0)
 	t.scopeCtrl.Clear()
 
@@ -1022,9 +1068,15 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			}
 		}
 	}
+	allocRestoreItem := func(flags uint16, itemID, ck, pl []byte) (ArenaHandle, uint32, error) {
+		if flags&queue.ItemFlagFinalize != 0 {
+			return t.arena.AllocPackedFinalizeItemForce(itemID)
+		}
+		return t.arena.AllocPackedItem(itemID, ck, pl)
+	}
 	for i := range snap.HeadItems {
 		it := &snap.HeadItems[i]
-		h, encLen, err := t.arena.AllocPackedItem(it.ItemID, it.ConstraintKeys, it.Payload)
+		h, encLen, err := allocRestoreItem(it.Flags, it.ItemID, it.ConstraintKeys, it.Payload)
 		if err != nil {
 			freeAllPreAlloc()
 			if errors.Is(err, errArenaOutOfMemory) {
@@ -1036,7 +1088,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 	for i := range snap.L0Items {
 		it := &snap.L0Items[i]
-		h, encLen, err := t.arena.AllocPackedItem(it.ItemID, it.ConstraintKeys, it.Payload)
+		h, encLen, err := allocRestoreItem(it.Flags, it.ItemID, it.ConstraintKeys, it.Payload)
 		if err != nil {
 			freeAllPreAlloc()
 			if errors.Is(err, errArenaOutOfMemory) {
@@ -1048,7 +1100,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 	for i := range snap.InProgItems {
 		ip := &snap.InProgItems[i]
-		h, encLen, err := t.arena.AllocPackedItem(ip.ItemID, ip.ConstraintKeys, ip.Payload)
+		h, encLen, err := allocRestoreItem(ip.Flags, ip.ItemID, ip.ConstraintKeys, ip.Payload)
 		if err != nil {
 			freeAllPreAlloc()
 			if errors.Is(err, errArenaOutOfMemory) {
@@ -1352,11 +1404,15 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 
 	// 8. Only after all items, tombstones, and leases are cleanly restored,
-	//    restore seenRing, runTracker (+ reservedFinalizeBytes), scopeControl, LSN watermarks, and lease counter.
+	//    restore seenRing, runTracker (+ pendingFinalizes), scopeControl, LSN watermarks, and lease counter.
 	if err := t.runs.Restore(snap.TrackedRuns); err != nil {
 		return err
 	}
-	t.arena.SetFinalizeReserved(int64(t.runs.UnfinalizedCount()) * finalizeArenaAllocBytes())
+	for _, pe := range snap.PendingFinalizes {
+		if t.pendingFinalizes.PushBack(pe) {
+			t.runs.SetPendingFinalize(pe.GroupID, true)
+		}
+	}
 	t.seenRing.Restore(snap.SeenEntries, snap.SeenMaxSec)
 	t.scopeCtrl.Restore(snap.ScopePriorities, snap.PausedScopes)
 	t.checkpointLSN.Store(ckpt.CheckpointLSN)

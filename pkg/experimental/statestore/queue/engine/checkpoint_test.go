@@ -928,39 +928,50 @@ func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 		t.Fatalf("decode valid base: %v", err)
 	}
 
-	// 0. Reject mismatched checkpoint version.
+	// 0. Reject unsupported checkpoint version.
 	badVer := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint16(badVer[4:6], ckptVersionV5+1)
+	binary.LittleEndian.PutUint16(badVer[4:6], 99)
 	if _, err := decodeCheckpointPayload(badVer); err == nil {
 		t.Fatalf("expected error on unsupported checkpoint version")
 	}
 
-	// 1. Corrupt SeenEntries count (last 16 bytes are: SeenCount(4) + ScopePrioCount(4) + PausedCount(4) + SingletonsCount(4)).
+	// Fixed empty trailer after TrackedRuns count:
+	// EvictedCold(24) + ShallowCount(4) + CutID(16) + EvictedReadyShallow(32) + PendingFinalizesCount(4) = 80 bytes.
+	const emptyTrailerLen = 24 + 4 + 16 + 32 + 4
+
+	// 1. Corrupt SeenEntries count (before ScopePrioCount(4) + PausedCount(4) + TrackedRunsCount(4) + emptyTrailerLen).
 	corruptSeen := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptSeen[len(corruptSeen)-16:len(corruptSeen)-12], 0x7fffffff)
+	binary.LittleEndian.PutUint32(corruptSeen[len(corruptSeen)-emptyTrailerLen-16:len(corruptSeen)-emptyTrailerLen-12], 0x7fffffff)
 	if _, err := decodeCheckpointPayload(corruptSeen); err == nil {
 		t.Fatalf("expected error on huge SeenEntries count")
 	}
 
 	// 2. Corrupt ScopePriorities count.
 	corruptPrio := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptPrio[len(corruptPrio)-12:len(corruptPrio)-8], 0x7fffffff)
+	binary.LittleEndian.PutUint32(corruptPrio[len(corruptPrio)-emptyTrailerLen-12:len(corruptPrio)-emptyTrailerLen-8], 0x7fffffff)
 	if _, err := decodeCheckpointPayload(corruptPrio); err == nil {
 		t.Fatalf("expected error on huge ScopePriorities count")
 	}
 
 	// 3. Corrupt PausedScopes count.
 	corruptPaused := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptPaused[len(corruptPaused)-8:len(corruptPaused)-4], 0x7fffffff)
+	binary.LittleEndian.PutUint32(corruptPaused[len(corruptPaused)-emptyTrailerLen-8:len(corruptPaused)-emptyTrailerLen-4], 0x7fffffff)
 	if _, err := decodeCheckpointPayload(corruptPaused); err == nil {
 		t.Fatalf("expected error on huge PausedScopes count")
 	}
 
-	// 3b. Corrupt Singletons count.
-	corruptSingletons := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(corruptSingletons[len(corruptSingletons)-4:], 0x7fffffff)
-	if _, err := decodeCheckpointPayload(corruptSingletons); err == nil {
-		t.Fatalf("expected error on huge Singletons count")
+	// 3b. Corrupt TrackedRuns count.
+	corruptRuns := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint32(corruptRuns[len(corruptRuns)-emptyTrailerLen-4:len(corruptRuns)-emptyTrailerLen], 0x7fffffff)
+	if _, err := decodeCheckpointPayload(corruptRuns); err == nil {
+		t.Fatalf("expected error on huge TrackedRuns count")
+	}
+
+	// 3c. Corrupt PendingFinalizes count.
+	corruptPF := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint32(corruptPF[len(corruptPF)-4:], 0x7fffffff)
+	if _, err := decodeCheckpointPayload(corruptPF); err == nil {
+		t.Fatalf("expected error on huge PendingFinalizes count")
 	}
 
 	// 4. Reject Explicit byte > 1 in ScopePriorities.
@@ -973,8 +984,8 @@ func TestCheckpointV1_BoundsAndMalformedRejection(t *testing.T) {
 		Explicit: true,
 	}}
 	rawPrio := encodeCheckpointPayload(&withPrio)
-	// Layout at end: Level(1)+Priority(2)+Version(8)+Explicit(1)+ScopeID(16) + PausedCount(4) + SingletonsCount(4).
-	expIdx := len(rawPrio) - 8 - 16 - 1
+	// Layout before emptyTrailerLen: Level(1)+Priority(2)+Version(8)+Explicit(1)+ScopeID(16) + PausedCount(4) + TrackedRunsCount(4).
+	expIdx := len(rawPrio) - emptyTrailerLen - 8 - 16 - 1
 	if rawPrio[expIdx] != 1 {
 		t.Fatalf("unexpected Explicit byte offset: got %d, want 1", rawPrio[expIdx])
 	}

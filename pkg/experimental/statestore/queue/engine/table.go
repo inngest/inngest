@@ -67,6 +67,11 @@ type TableOptions struct {
 	OverlayBytes              int64
 	MaxHotDRAMBytes           int64
 	ArenaMaxBytes             int64
+	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap slab pool used
+	// for live payload-free finalize jobs F (completely independent of
+	// ArenaMaxBytes). Zero defaults to DefaultFinalizePoolMaxBytes (16 MiB =
+	// 262,144 concurrent live F jobs); negative disables the cap (unlimited).
+	FinalizePoolMaxBytes      int64
 	MaxKHot                   int
 	MinKHot                   int
 	// AllowZeroMinKHot opts into allowing MinKHot == 0 so ready pointers can
@@ -406,9 +411,10 @@ type Table struct {
 	arena     *Arena
 	l0        *l0Wheel
 	inProg    *inProgStore
-	seenRing  *seenRing
-	runs      *runTracker
-	scopeCtrl *scopeControl
+	seenRing         *seenRing
+	runs             *runTracker
+	pendingFinalizes *pendingFinalizeQueue
+	scopeCtrl        *scopeControl
 	telemetry *telemetryTracker
 	ptrReg    *pointerRegistry
 
@@ -622,6 +628,10 @@ func NewTable(o TableOptions) (*Table, error) {
 	if o.OverlayBytes < 0 || o.MaxHotDRAMBytes < 0 || o.MaxKHot < 0 || o.MinKHot < 0 || o.ShallowColdMaxBytes < 0 {
 		return nil, fmt.Errorf("statestore/queue: negative option value: %w", queue.ErrInvalidArg)
 	}
+	if o.FinalizePoolMaxBytes > 0 && o.FinalizePoolMaxBytes < arenaFinalizeChunkSize {
+		return nil, fmt.Errorf("statestore/queue: FinalizePoolMaxBytes (%d) must be 0, negative (unlimited), or >= %d: %w",
+			o.FinalizePoolMaxBytes, arenaFinalizeChunkSize, queue.ErrInvalidArg)
+	}
 	if o.LeaseTokenPrefix&queue.LeaseTokenSeqMask != 0 {
 		return nil, fmt.Errorf("statestore/queue: LeaseTokenPrefix %#x has non-zero sequence bits: %w", o.LeaseTokenPrefix, queue.ErrInvalidArg)
 	}
@@ -698,11 +708,12 @@ func NewTable(o TableOptions) (*Table, error) {
 		coldPtrEvictionEnabled:    o.ColdIndex != nil && !o.DisableColdPointerEviction,
 		shallowColdMaxBytes:       shallowMaxBytes,
 		shallowColdEnabled:        o.Cold != nil && o.ColdIndex != nil && !o.DisableShallowColdFIFO && shallowMaxBytes > 0,
-		arena:                     NewArena(o.ArenaMaxBytes, o.PoisonOnFree),
+		arena:                     NewArenaWithFinalizePool(o.ArenaMaxBytes, o.FinalizePoolMaxBytes, o.PoisonOnFree),
 		l0:                        newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:                    newInProgStore(),
 		seenRing:                  newSeenRing(),
 		runs:                      newRunTracker(),
+		pendingFinalizes:          newPendingFinalizeQueue(),
 		scopeCtrl:                 newScopeControl(),
 		telemetry:                 newTelemetryTracker(),
 		ptrReg:                    newPointerRegistry(),
@@ -788,11 +799,38 @@ func (t *Table) ArenaAllocatedBytes() int64 {
 	return t.arena.AllocatedBytes()
 }
 
-// ReservedFinalizeBytes returns the exact off-heap arena bytes permanently
-// reserved for pending queue-generated finalize jobs F (always equal to
-// fSize * count(tracked runs with FinalizeOnEmpty && !Finalizing)).
+// ReservedFinalizeBytes returns the user-data arena bytes reserved for armed
+// FinalizeOnEmpty runs. Armed runs allocate live finalize jobs from the
+// dedicated decoupled 64-byte finalize slab pool and reserve 0 bytes of
+// user-data Arena capacity.
 func (t *Table) ReservedFinalizeBytes() int64 {
-	return t.arena.FinalizeReservedBytes()
+	return 0
+}
+
+// FinalizePoolMaxBytes returns the configured cap in bytes for the dedicated
+// 64-byte finalize slab pool (0 = unlimited).
+func (t *Table) FinalizePoolMaxBytes() int64 {
+	return t.arena.FinalizeMaxBytes()
+}
+
+// FinalizePoolAllocatedBytes returns the exact off-heap bytes currently
+// allocated in the dedicated 64-byte finalize slab pool.
+func (t *Table) FinalizePoolAllocatedBytes() int64 {
+	return t.arena.FinalizeAllocatedBytes()
+}
+
+// PendingFinalizeCount returns the number of finalized runs whose F job is
+// currently staged in the durable DRAM pending-finalize queue awaiting a free
+// finalize pool slot.
+func (t *Table) PendingFinalizeCount() int {
+	return t.pendingFinalizes.Len()
+}
+
+// HasMaterializablePendingFinalizes reports without taking any lock whether at
+// least one pending finalize job is staged and the finalize slab pool has room
+// for at least one 64-byte slot.
+func (t *Table) HasMaterializablePendingFinalizes() bool {
+	return t.pendingFinalizes.Len() > 0 && t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes()
 }
 
 // FinalizeRearmCount returns the number of times a finalize job F was acked
@@ -1034,9 +1072,11 @@ func (t *Table) reserveArenaBytes(needed int64) (int64, error) {
 	return 0, queue.ErrArenaFull
 }
 
-// AdaptiveKHot returns the current per-pointer HeadWindow capacity given DRAM pressure.
+// AdaptiveKHot returns the current per-pointer HeadWindow capacity given
+// user-data DRAM pressure (independent of armed FinalizeOnEmpty runs and the
+// dedicated finalize slab pool).
 func (t *Table) AdaptiveKHot() int {
-	return computeAdaptiveKHot(t.arena.AllocatedBytes()+t.arena.FinalizeReservedBytes(), t.maxHotDRAMBytes, t.minKHot, t.maxKHot)
+	return computeAdaptiveKHot(t.arena.AllocatedBytes(), t.maxHotDRAMBytes, t.minKHot, t.maxKHot)
 }
 
 func (t *Table) stripeOf(ptr queue.PointerKey) *stripe {
@@ -1780,6 +1820,7 @@ func (t *Table) Close() error {
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
 
+	t.pendingFinalizes.Clear()
 	t.seenRing.Clear()
 	t.scopeCtrl.Clear()
 	t.ptrReg.Clear()

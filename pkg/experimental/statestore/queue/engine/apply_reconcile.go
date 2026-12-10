@@ -191,9 +191,10 @@ type RunTrackerStats struct {
 	TrackedRuns         uint64
 	FinalizeOnEmptyRuns uint64
 	FinalizingRuns      uint64
+	PendingFinalizeJobs uint64
 	CountedJobs         uint64
-	// QueuedFinalizeJobs is the number of finalize jobs in the hot window or
-	// L0 at the last full scan, or -1 before the first full scan.
+	// QueuedFinalizeJobs is the number of finalize jobs in the hot window, L0,
+	// or pendingFinalizes at the last full scan, or -1 before the first full scan.
 	QueuedFinalizeJobs int64
 	// OldestQueuedFinalizeAtMS is the earliest AtMS of those finalize jobs, or
 	// 0 when there were none.
@@ -213,6 +214,7 @@ func (t *Table) RunTrackerStats() RunTrackerStats {
 	out.TrackedRuns = uint64(t.runs.runActive)
 	out.FinalizeOnEmptyRuns = uint64(t.runs.foeCount)
 	out.FinalizingRuns = uint64(t.runs.foeCount - t.runs.unfinalizedCount)
+	out.PendingFinalizeJobs = uint64(t.PendingFinalizeCount())
 	out.CountedJobs = uint64(t.runs.itemActive)
 	t.runs.mu.RUnlock()
 	if !t.recon.scanDone.Load() {
@@ -355,39 +357,6 @@ func (r *runTracker) isTracked(groupID [16]byte) bool {
 	return ok
 }
 
-// peekReconcileDrop returns the FinalizeSpec that reconcileDropKeys(groupID,
-// keys) emits, without changing state.
-func (r *runTracker) peekReconcileDrop(groupID [16]byte, keys []queue.ItemKey) (FinalizeSpec, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	rIdx, ok := r.runIdx[groupID]
-	if !ok {
-		return FinalizeSpec{}, false
-	}
-	run := r.runAt(rIdx)
-	if !run.FinalizeOnEmpty || run.Finalizing {
-		return FinalizeSpec{}, false
-	}
-	seen := make(map[queue.ItemKey]struct{}, len(keys))
-	var n uint32
-	for _, k := range keys {
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		if iIdx, ok := r.itemToIdx[k]; ok && r.itemAt(iIdx).RunIdx == rIdx {
-			n++
-		}
-	}
-	if n == 0 || n != run.NormalJobs {
-		return FinalizeSpec{}, false
-	}
-	return FinalizeSpec{
-		GroupID: run.GroupID,
-		Scope:   r.scopeAt(run.ScopeIdx).Scope,
-	}, true
-}
-
 // reconcileDropKeys removes the keys counted under run groupID and runs the
 // same steps as OnItemRemoved when the run has no jobs left.  it returns the
 // F specs to enqueue and the number of keys it removed.
@@ -438,7 +407,7 @@ func (r *runTracker) reconcileSetFinalizing(groupID [16]byte) (FinalizeSpec, boo
 }
 
 // reconcileRearm clears Finalizing on a run that has counted jobs, so the next
-// time the run has no jobs it gets an F.  the caller adds F's reservation.
+// time the run has no jobs it gets an F.
 func (r *runTracker) reconcileRearm(groupID [16]byte) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -449,6 +418,12 @@ func (r *runTracker) reconcileRearm(groupID [16]byte) bool {
 	run := r.runAt(rIdx)
 	if !run.Finalizing || !run.FinalizeOnEmpty || run.NormalJobs == 0 {
 		return false
+	}
+	if run.PendingFinalize {
+		run.PendingFinalize = false
+		if r.pendingFinalizeCount > 0 {
+			r.pendingFinalizeCount--
+		}
 	}
 	r.updateRunLocked(rIdx, func(run *trackedRun) {
 		run.Finalizing = false
@@ -543,10 +518,20 @@ func (r *runTracker) reconcileAddKeys(groupID, l4 [16]byte, adds []reconcileAdd)
 
 // --- table presence checks ---
 
-// finalizeInMemory reports whether the F of groupID is in InProg, the hot
-// window, L0, or moving between the hot window and cold storage.  apply uses
-// it to decide repairs, so it reads no cold storage.
+// finalizeInMemory reports whether the F of groupID is in pendingFinalizes,
+// InProg, the hot window, L0, or moving between the hot window and cold
+// storage.  apply uses it to decide repairs, so it reads no cold storage.
 func (t *Table) finalizeInMemory(groupID [16]byte) bool {
+	if t.pendingFinalizes.Has(groupID) {
+		return true
+	}
+	return t.finalizeMaterializedInMemory(groupID)
+}
+
+// finalizeMaterializedInMemory reports whether the F of groupID is currently
+// materialized in InProg, the hot window, L0, or inTransitCold (excluding
+// t.pendingFinalizes).
+func (t *Table) finalizeMaterializedInMemory(groupID [16]byte) bool {
 	key := queue.FinalizeItemKey(groupID)
 	if t.inProg.WithEntry(key, func(InProgEntry) {}) {
 		return true
@@ -671,26 +656,13 @@ func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation) error {
 			Scope:   v.Scope,
 		}
 		if v.Finalizing {
-			// the run spent its F reservation when Finalizing was set, so the
-			// chunk comes from a reservation added back here.
-			t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
-			pre, err := t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-			if err != nil {
-				t.arena.AddFinalizeReserved(-finalizeArenaAllocBytes())
-				return err
-			}
-			t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, []FinalizeSpec{spec}, pre)
+			t.commitFinalizeSpecsLocked(lsn, nowMS, []FinalizeSpec{spec})
 		} else {
-			pre, err := t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-			if err != nil {
-				return err
-			}
 			got, ok := t.runs.reconcileSetFinalizing(m.GroupID)
 			if !ok {
-				t.freePreallocFinalize(pre)
 				return nil
 			}
-			t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, []FinalizeSpec{got}, pre)
+			t.commitFinalizeSpecsLocked(lsn, nowMS, []FinalizeSpec{got})
 		}
 		changed = true
 
@@ -700,7 +672,6 @@ func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation) error {
 			return nil
 		}
 		if t.runs.reconcileRearm(m.GroupID) {
-			t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
 			changed = true
 		}
 
@@ -709,16 +680,8 @@ func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation) error {
 		if len(keys) == 0 {
 			return nil
 		}
-		var pre []preallocFinalize
-		if spec, need := t.runs.peekReconcileDrop(m.GroupID, keys); need {
-			var err error
-			pre, err = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-			if err != nil {
-				return err
-			}
-		}
 		toFinalize, removed := t.runs.reconcileDropKeys(m.GroupID, keys)
-		t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, toFinalize, pre)
+		t.commitFinalizeSpecsLocked(lsn, nowMS, toFinalize)
 		changed = removed > 0
 
 	case ReconcileKindRetrackFinalize:
@@ -726,6 +689,9 @@ func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation) error {
 			return nil
 		}
 		changed = t.runs.reconcileRetrack(m.GroupID, m.Pointer.Scope)
+		if changed && t.pendingFinalizes.Has(m.GroupID) {
+			t.runs.SetPendingFinalize(m.GroupID, true)
+		}
 
 	case ReconcileKindAddMissing:
 		adds := decodeReconcileAdds(m.Payload)
@@ -1107,6 +1073,17 @@ func (t *Table) reconcileFinalizeScan(ctx context.Context, opts ReconcileOptions
 			}
 		}
 		if idx == queue.StripeCount-1 {
+			pending, pendingTotal := t.pendingFinalizes.SnapshotLimit(opts.MaxItems)
+			t.recon.scanCount += int64(pendingTotal)
+			for _, pe := range pending {
+				if pe.AtMS > 0 && (t.recon.scanOldestMS == 0 || pe.AtMS < t.recon.scanOldestMS) {
+					t.recon.scanOldestMS = pe.AtMS
+				}
+				found = append(found, seenF{
+					groupID: pe.GroupID,
+					ptr:     queue.FinalizePointer(pe.Scope),
+				})
+			}
 			t.recon.queuedFinalize.Store(t.recon.scanCount)
 			t.recon.oldestQueuedFinalizeAtMS.Store(t.recon.scanOldestMS)
 			t.recon.scanDone.Store(true)
@@ -1570,11 +1547,11 @@ func (t *Table) stageAddMissingLocked(rec *overlayRec, groupID [16]byte, adds []
 // table and returns every disagreement it finds, up to 32.  it checks that
 // every counted job is live in memory or in cold storage, that a
 // FinalizeOnEmpty run counts every live job of its GroupID and L4, that a run
-// is Finalizing exactly when its F is live, that no F in the hot window, L0 or
-// InProg lacks a tracked run, and that ReservedFinalizeBytes is F's chunk
-// size times the FinalizeOnEmpty runs with no live F.  it reads cold storage
-// and takes no cmu, so a consistent result needs a table with no writes in
-// progress.
+// is Finalizing exactly when its F is live (materialized or pending), that no
+// F in the hot window, L0, InProg, or pendingFinalizes lacks a tracked run,
+// and that finalize pool byte accounting matches materialized F jobs.  it
+// reads cold storage and takes no cmu, so a consistent result needs a table
+// with no writes in progress.
 func (t *Table) CheckRunTrackerAgainstTable(ctx context.Context) error {
 	if t.closed.Load() {
 		return queue.ErrClosed
@@ -1590,13 +1567,16 @@ func (t *Table) CheckRunTrackerAgainstTable(ctx context.Context) error {
 	}
 	snap := t.runs.Snapshot()
 	tracked := make(map[[16]byte]struct{}, len(snap))
-	var wantReserved int64
+	finalizingTracked := make(map[[16]byte]struct{})
 	for i := range snap {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		e := &snap[i]
 		tracked[e.GroupID] = struct{}{}
+		if e.Finalizing {
+			finalizingTracked[e.GroupID] = struct{}{}
+		}
 		counted := make(map[queue.ItemKey]struct{}, len(e.Items))
 		for _, it := range e.Items {
 			counted[it.ItemIDHash] = struct{}{}
@@ -1629,20 +1609,30 @@ func (t *Table) CheckRunTrackerAgainstTable(ctx context.Context) error {
 		case !e.Finalizing && fLive:
 			add(fmt.Errorf("run %x has a live finalize job and is not Finalizing", e.GroupID))
 		}
-		if e.FinalizeOnEmpty && !fLive {
-			wantReserved += finalizeArenaAllocBytes()
-		}
 		if e.FinalizeOnEmpty && !e.Finalizing && len(e.Items) == 0 {
 			add(fmt.Errorf("run %x has no jobs and no finalize job", e.GroupID))
 		}
 	}
-	for _, gid := range t.finalizeJobsInMemory() {
+	matF := t.finalizeJobsInMemory()
+	matSet := make(map[[16]byte]struct{}, len(matF))
+	for _, gid := range matF {
+		matSet[gid] = struct{}{}
 		if _, ok := tracked[gid]; !ok {
 			add(fmt.Errorf("finalize job of run %x has no tracked run", gid))
 		}
 	}
-	if got := t.ReservedFinalizeBytes(); got != wantReserved {
-		add(fmt.Errorf("reservedFinalizeBytes=%d != %d", got, wantReserved))
+	pendF := t.pendingFinalizes.Snapshot()
+	for _, pe := range pendF {
+		if _, ok := finalizingTracked[pe.GroupID]; !ok {
+			add(fmt.Errorf("pending finalize job of run %x has no Finalizing tracked run", pe.GroupID))
+		}
+		if _, dup := matSet[pe.GroupID]; dup {
+			add(fmt.Errorf("run %x has finalize job in both materialized queue and pendingFinalizes", pe.GroupID))
+		}
+	}
+	wantFinBytes := int64(len(matF)) * finalizeArenaAllocBytes()
+	if got := t.arena.FinalizeAllocatedBytes(); got != wantFinBytes {
+		add(fmt.Errorf("finalizePoolAllocatedBytes=%d != %d", got, wantFinBytes))
 	}
 	return errors.Join(errs...)
 }

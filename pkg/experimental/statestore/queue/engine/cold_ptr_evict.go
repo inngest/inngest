@@ -1837,6 +1837,9 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 		case OpEnqueue:
 			addItem(m.ItemIDHash)
 		case OpClaim:
+			if queue.IsFinalizePointer(m.Pointer) || m.Flags&queue.ItemFlagFinalize != 0 {
+				continue
+			}
 			if t.scopeCtrl.IsPointerPaused(m.Pointer) {
 				continue
 			}

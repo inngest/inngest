@@ -623,7 +623,7 @@ func (h *finHarness) observe(action string, params map[string]any) {
 		State: map[string]any{
 			"job":       jobs,
 			"run":       runs,
-			"reserved":  int(h.tbl.ReservedFinalizeBytes() / finalizeArenaAllocBytes()),
+			"reserved":  int(h.tbl.runs.UnfinalizedCount()),
 			"tombItem":  sortedKeys(tombItem),
 			"tombGroup": sortedKeys(tombGroup),
 			"tombPtr":   sortedKeys(tombPtr),

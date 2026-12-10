@@ -39,7 +39,8 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	var evictedMeta ColdPointerMeta
 	hasEvictedMeta := false
 	isSequential := m.Sequential
-	if ps == nil {
+	isFinalizeClaim := queue.IsFinalizePointer(m.Pointer) || m.Flags&queue.ItemFlagFinalize != 0
+	if ps == nil && !isFinalizeClaim {
 		// Follower/WAL replay path: the leader may have promoted an item from
 		// an evicted Cold Wheel pointer and claimed it while this follower still
 		// has only 'p' and the wheel record. Validate against pre-resolved
@@ -75,7 +76,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				isSequential = true
 			}
 		}
-	} else {
+	} else if ps != nil {
 		if m.Sequential {
 			ps.sequential = true
 		}
@@ -95,10 +96,11 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	}
 
 	// Validate item strictly inside ps.hw of m.Pointer (or matching pointer/
-	// revision/schedule/sequential-head in L0/Cold strictly for deterministic
-	// follower/WAL replay where volatile L0 promotion or cold refill did not run).
+	// revision/schedule/sequential-head in L0/Cold/pendingFinalizes strictly for
+	// deterministic follower/WAL replay where volatile L0 promotion, cold
+	// refill, or finalize materialization did not run).
 	var entry hotEntry
-	var fromL0, fromCold, fromInTransit bool
+	var fromL0, fromCold, fromInTransit, fromPendingFin bool
 	var hwCand hotEntry
 	var inHW bool
 	if ps != nil {
@@ -162,6 +164,81 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			entry = l0Ent.Entry
 			fromL0 = true
 			freePreAlloc()
+		} else if isFinalizeClaim {
+			// Follower OpClaim(F) replay while F is still staged in
+			// t.pendingFinalizes: release st.mu (holding cmu) so we can safely
+			// spill an unleased hot F from any stripe if the finalize pool is
+			// at cap, falling back to AllocPackedFinalizeItemForce when every
+			// finalize pool slot is already leased inProg.
+			gid := m.GroupID
+			if gid == ([16]byte{}) && len(m.ItemID) > 0 {
+				if parsed, ok := queue.FinalizeGroupIDFromItemID(m.ItemID); ok {
+					gid = parsed
+				}
+			}
+			pe, hasPending := t.pendingFinalizes.PeekByGroupID(gid)
+			if !hasPending ||
+				queue.FinalizeItemKey(pe.GroupID) != m.ItemIDHash ||
+				queue.FinalizePointer(pe.Scope) != m.Pointer ||
+				(m.ExpectedMutLSN != 0 && pe.EnqueueLSN != m.ExpectedMutLSN) ||
+				pe.AtMS > cutoffMS {
+				st.mu.Unlock()
+				freePreAlloc()
+				return nil
+			}
+			st.mu.Unlock()
+			freePreAlloc()
+
+			t.trackerMu.Lock()
+			growErr := t.tracker.EnsureCapacity(1)
+			t.trackerMu.Unlock()
+			if growErr != nil {
+				if out != nil {
+					out.err = growErr
+				}
+				return growErr
+			}
+			idBuf := queue.FinalizeItemIDBuf(pe.GroupID)
+			h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
+			if errors.Is(err, errArenaOutOfMemory) {
+				if t.spillOneHotFinalizeLocked(m.Pointer, pe.GroupID) {
+					h, encLen, err = t.arena.AllocPackedFinalizeItem(idBuf[:])
+				}
+				if errors.Is(err, errArenaOutOfMemory) {
+					h, encLen, err = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+				}
+			}
+			if err != nil {
+				if out != nil {
+					out.err = err
+				}
+				return err
+			}
+			if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); !popped {
+				_ = t.arena.Free(h)
+				return nil
+			}
+			t.runs.SetPendingFinalize(pe.GroupID, false)
+
+			st.mu.Lock()
+			ps = t.getOrCreatePointerLocked(st, m.Pointer)
+			if isSequential {
+				ps.sequential = true
+			}
+			entry = hotEntry{
+				AtMS:                pe.AtMS,
+				ItemIDHash:          m.ItemIDHash,
+				GroupID:             pe.GroupID,
+				EnqueueLSN:          pe.EnqueueLSN,
+				LastMutLSN:          lsn,
+				Flags:               queue.ItemFlagFinalize,
+				Attempt:             m.Attempt,
+				ScavengeCount:       m.ScavengeCount,
+				ProvisionalExpiries: m.ProvisionalExpiries,
+				ArenaHandle:         h,
+				EncodedLen:          encLen,
+			}
+			fromPendingFin = true
 		} else {
 			// Check if live in inTransitCold or ColdIndex on m.Pointer (e.g.,
 			// follower independently spilled or replay after checkpoint where
@@ -295,6 +372,8 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		}
 		t.l0ItemCount.Add(-1)
 		t.backlogSize.Add(-1)
+	case fromPendingFin:
+		// Pending finalize entries are not counted in hotItemCount or backlogSize.
 	case fromCold:
 		if fromInTransit {
 			if ps.inTransitCount > 0 {
@@ -358,7 +437,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	}
 
 	t.trackerMu.Lock()
-	if fromCold {
+	if fromCold || fromPendingFin {
 		if fromInTransit {
 			delete(t.inTransitCold, entry.ItemIDHash)
 		}
@@ -380,11 +459,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 
 	// a claim that is not provisional confirms the lease at once, and no
 	// ConfirmLease follows.  the run is tracked here, so a worker that takes a
-	// concurrency slot for this Start job always gets F later.  staging checked
-	// the arena limit for F's reservation, and apply adds it with no check.
-	if !m.Provisional && entry.Flags&queue.ItemFlagFinalizeOnEmpty != 0 && entry.Flags&queue.ItemFlagFinalize == 0 &&
-		t.runs.OnConfirmFinalizeOnEmpty(entry.GroupID, m.Pointer.Scope, m.Pointer.PointerHash(), entry.ItemIDHash) {
-		t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+	// concurrency slot for this Start job always gets F later.
+	if !m.Provisional && entry.Flags&queue.ItemFlagFinalizeOnEmpty != 0 && entry.Flags&queue.ItemFlagFinalize == 0 {
+		t.runs.OnConfirmFinalizeOnEmpty(entry.GroupID, m.Pointer.Scope, m.Pointer.PointerHash(), entry.ItemIDHash)
 	}
 
 	if out != nil {
@@ -448,10 +525,6 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 		return nil
 	}
 
-	// the arena limit for F's reservation is checked only when the confirm is
-	// staged.  apply adds the reservation with no limit check, because a
-	// follower or a replay can have a fuller arena than the primary, and a
-	// failed apply there forces a full catchup.
 	needFinalizeOptIn := m.Confirm &&
 		(cur.Flags&queue.ItemFlagFinalizeOnEmpty != 0) &&
 		(cur.Flags&queue.ItemFlagFinalize == 0) &&
@@ -460,9 +533,7 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 	found, matched, ptr, wasProvisional, stillProvisional := t.inProg.Extend(m.ItemIDHash, m.LeaseToken, m.LeaseExpiresAt, m.Confirm, lsn)
 	if found && matched {
 		if needFinalizeOptIn {
-			if t.runs.OnConfirmFinalizeOnEmpty(cur.GroupID, cur.Pointer.Scope, cur.Pointer.PointerHash(), cur.ItemIDHash) {
-				t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
-			}
+			t.runs.OnConfirmFinalizeOnEmpty(cur.GroupID, cur.Pointer.Scope, cur.Pointer.PointerHash(), cur.ItemIDHash)
 		}
 		t.trackerMu.Lock()
 		t.tracker.UpdateItem(m.ItemIDHash, func(ref *JobRef) {
@@ -534,21 +605,6 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		}
 	}
 
-	// pre-allocate F's arena chunk BEFORE mutating any queue or runTracker
-	// state.  when F_1 is acked, the next F (F_2) reuses F_1's existing
-	// ArenaHandle directly with zero allocation.
-	var preFin []preallocFinalize
-	if !isFinalize && !deferRunRemove {
-		if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
-			var preErr error
-			preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-			if preErr != nil {
-				return false, queue.PointerKey{}, InvalidArenaHandle, 0, preErr
-			}
-			defer t.freePreallocFinalize(preFin)
-		}
-	}
-
 	var events []queue.ReadyEvent
 	var unparkCold bool
 	ptr := cur.Pointer
@@ -571,6 +627,7 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 	var reEnqueue *FinalizeSpec
 	var keptHandle = InvalidArenaHandle
 	var keptEncLen uint32
+	freedFinalizeSlot := false
 
 	if isFinalize {
 		if deferRunRemove {
@@ -588,9 +645,9 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 				t.finalizeRearms.Add(1)
 			} else {
 				_ = t.arena.Free(removed.ArenaHandle)
+				freedFinalizeSlot = true
 				if rearmed {
 					t.finalizeRearms.Add(1)
-					t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
 				}
 			}
 		}
@@ -649,11 +706,18 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		t.notifyExternalReady()
 	}
 	if reEnqueue != nil {
-		t.insertFinalizeItemLocked(lsn, m.NowMS, *reEnqueue, keptHandle, keptEncLen)
+		reAtMS := m.NowMS
+		if reAtMS <= 0 {
+			reAtMS = t.lastAppliedNowMS.Load()
+		}
+		t.insertFinalizeItemLocked(lsn, reAtMS, *reEnqueue, keptHandle, keptEncLen)
 		keptHandle = InvalidArenaHandle
 		keptEncLen = 0
 	} else if len(toFinalize) > 0 {
-		t.commitPreallocFinalizeSpecsLocked(lsn, m.NowMS, toFinalize, preFin)
+		t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
+	}
+	if freedFinalizeSlot && t.pendingFinalizes.Len() > 0 {
+		t.materializePendingFinalizesLocked(16)
 	}
 	return true, ptr, keptHandle, keptEncLen, nil
 }
@@ -805,26 +869,12 @@ func (t *Table) reinsertFromInProgLocked(
 	provisionalExpiry bool,
 	confirmedScavenge bool,
 ) (requeued bool, droppedCanceled bool, err error) {
-	// pre-ensure tracker capacity and pre-allocate F if this in-flight item is
-	// canceled and dropping it will reach NormalJobs == 0.
+	// pre-ensure tracker capacity before removing the item from inProg.
 	t.trackerMu.Lock()
 	growErr := t.tracker.EnsureCapacity(1)
 	t.trackerMu.Unlock()
 	if growErr != nil {
 		return false, false, growErr
-	}
-	var preFin []preallocFinalize
-	if cur, ok := t.inProg.Validate(itemIDHash, leaseToken); ok {
-		if t.inFlightCanceledLocked(&cur, oldPtr, movePtr, newPtr) {
-			if spec, need := t.runs.PeekFinalizeOnItemRemoved(itemIDHash); need {
-				var preErr error
-				preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-				if preErr != nil {
-					return false, false, preErr
-				}
-				defer t.freePreallocFinalize(preFin)
-			}
-		}
 	}
 
 	// Step 1: remove from old pointer's stripe (never lock two QueueStripe mutexes at once!).
@@ -863,14 +913,16 @@ func (t *Table) reinsertFromInProgLocked(
 		stOld.mu.Unlock()
 		t.emitEvents(events)
 		if len(toFinalize) > 0 {
-			t.commitPreallocFinalizeSpecsLocked(lsn, nowMS, toFinalize, preFin)
+			t.commitFinalizeSpecsLocked(lsn, nowMS, toFinalize)
 		}
 		return false, true, nil
 	}
 
 	handle := removed.ArenaHandle
 	encLen := removed.EncodedLen
-	if replacePayload {
+	// Finalize jobs are payload-free and live strictly in arenaFinalizeClass;
+	// never reallocate a finalize chunk into user-data classes during replay.
+	if replacePayload && removed.Flags&queue.ItemFlagFinalize == 0 {
 		idBytes, ckBytes, _, rErr := t.arena.ReadPackedItemCopy(handle, encLen)
 		if rErr != nil {
 			// Restore original lease untouched on unexpected read failure.

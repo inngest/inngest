@@ -589,12 +589,32 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			}
 		}
 
+		if err := deps.WithTable(func(tbl *Table) error {
+			if !tbl.HasMaterializablePendingFinalizes() {
+				return nil
+			}
+			_, mErr := tbl.MaterializePendingFinalizes(256)
+			if isTerminalPromoteError(mErr) {
+				return mErr
+			}
+			return nil
+		}); err != nil {
+			return queue.ClaimWorkResp{}, err
+		}
+
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
 		if !ok {
 			// Check if due L0, cold-wheel, or parked items can be promoted right
 			// now before probing overflowed DRAM / cold ready index or parking.
 			promoted := 0
 			err := deps.WithTable(func(tbl *Table) error {
+				if tbl.HasMaterializablePendingFinalizes() {
+					n, mErr := tbl.MaterializePendingFinalizes(256)
+					promoted += n
+					if isTerminalPromoteError(mErr) {
+						return mErr
+					}
+				}
 				st := tbl.Stats()
 				if st.L0ItemCount > 0 || st.ColdItemCount > 0 {
 					n, pErr := tbl.PromoteDue(ctx, nowMS)

@@ -108,8 +108,9 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		maxPersistLagLSN       uint64
 		maxCheckpointLagLSN    uint64
 		unhealthyShards        int64
-		finalizeRearmsDelta    int64
-		finalizeReservedBytes  int64
+		finalizeRearmsDelta        int64
+		finalizeReservedBytes      int64
+		finalizePoolAllocatedBytes int64
 	)
 
 	if node := s.nodePtr.Load(); node != nil {
@@ -163,6 +164,7 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 					overlayBudgetBytes += qs.OverlayBudget()
 					if primary {
 						finalizeReservedBytes += qs.ReservedFinalizeBytes()
+						finalizePoolAllocatedBytes += qs.FinalizePoolAllocatedBytes()
 					}
 
 					committed := qs.CommittedLSN()
@@ -251,7 +253,13 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 	metrics.RecordGaugeMetric(ctx, finalizeReservedBytes, metrics.GaugeOpt{
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_finalize_reserved_bytes",
-		Description: "Current total off-heap arena bytes reserved for pending finalize jobs across mounted queue shards",
+		Description: "Current total user-data off-heap arena bytes reserved for pending finalize jobs across mounted queue shards",
+		Unit:        "By",
+	})
+	metrics.RecordGaugeMetric(ctx, finalizePoolAllocatedBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_finalize_pool_allocated_bytes",
+		Description: "Current total off-heap finalize slab pool bytes allocated for live finalize jobs across mounted queue shards",
 		Unit:        "By",
 	})
 }
@@ -314,16 +322,17 @@ type queueRunTrackerSample struct {
 
 // queueRunTrackerTotals contains the run tracker values that one flush emits.
 type queueRunTrackerTotals struct {
-	trackedRuns       int64
-	finalizeOnEmpty   int64
-	finalizingRuns    int64
-	queuedFinalize    int64
-	oldestQueuedAgeMS int64
-	repairs           map[uint8]int64
-	anomalies         map[uint8]int64
-	checkFailures     map[uint8]int64
-	digestMismatches  int64
-	undercounts       int64
+	trackedRuns         int64
+	finalizeOnEmpty     int64
+	finalizingRuns      int64
+	pendingFinalizeJobs int64
+	queuedFinalize      int64
+	oldestQueuedAgeMS   int64
+	repairs             map[uint8]int64
+	anomalies           map[uint8]int64
+	checkFailures       map[uint8]int64
+	digestMismatches    int64
+	undercounts         int64
 }
 
 // flushQueueRunTrackerMetrics emits the run tracker gauges and counters.
@@ -371,6 +380,7 @@ func (s *Store) flushQueueRunTrackerMetrics(ctx context.Context, open bool) {
 				totals.trackedRuns += int64(st.TrackedRuns)
 				totals.finalizeOnEmpty += int64(st.FinalizeOnEmptyRuns)
 				totals.finalizingRuns += int64(st.FinalizingRuns)
+				totals.pendingFinalizeJobs += int64(st.PendingFinalizeJobs)
 				if st.QueuedFinalizeJobs > 0 {
 					totals.queuedFinalize += st.QueuedFinalizeJobs
 					if st.OldestQueuedFinalizeAtMS > 0 {
@@ -399,6 +409,11 @@ func (s *Store) flushQueueRunTrackerMetrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_finalizing_runs",
 		Description: "Current number of tracked runs with a live finalize job across primary queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, totals.pendingFinalizeJobs, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_pending_finalize_jobs",
+		Description: "Current number of finalized runs staged in the pending-finalize queue awaiting finalize slab pool slots across primary queue shards",
 	})
 	metrics.RecordGaugeMetric(ctx, totals.queuedFinalize, metrics.GaugeOpt{
 		PkgName:     metricsPkgName,

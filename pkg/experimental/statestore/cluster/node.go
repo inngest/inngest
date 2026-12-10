@@ -239,6 +239,9 @@ type NodeConfig struct {
 	QueuePebbleFS               vfs.FS
 	QueueOverlayBytes           int64
 	QueueOverlayPressureBytes   int64
+	// QueueFinalizePoolMaxBytes caps each mounted queue shard's dedicated
+	// 64-byte off-heap finalize slab pool (0 = 16 MiB default, < 0 = unlimited).
+	QueueFinalizePoolMaxBytes             int64
 	QueueTableOpts                        func(shardID uint32) queueengine.TableOptions
 	QueueReadyHubMaxEntries               int
 	QueueReadyHubMaxEntriesPerScope       int

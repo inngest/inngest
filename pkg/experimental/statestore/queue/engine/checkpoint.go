@@ -8,16 +8,13 @@ import (
 )
 
 const (
-	ckptMagic     uint32 = 0x51434B50 // "QCKP"
-	ckptVersion   uint16 = 1
-	ckptVersionV2 uint16 = 2
-	ckptVersionV3 uint16 = 3
-	ckptVersionV4 uint16 = 4
-	ckptVersionV5 uint16 = 5
+	ckptMagic   uint32 = 0x51434B50 // "QCKP"
+	ckptVersion uint16 = 1
 
-	ckptPtrMetaWireLen    = queue.PointerKeyWireLen + 1 + 7*8
-	ckptHotItemMinWireLen = queue.PointerKeyWireLen + 81
-	ckptInProgMinWireLen  = queue.PointerKeyWireLen + 126
+	ckptPtrMetaWireLen        = queue.PointerKeyWireLen + 1 + 7*8
+	ckptHotItemMinWireLen     = queue.PointerKeyWireLen + 81
+	ckptInProgMinWireLen      = queue.PointerKeyWireLen + 126
+	ckptPendingFinalizeWireLen = 16 + 64 + 8 + 8
 )
 
 var errBadCheckpoint = errors.New("statestore/queue: corrupt checkpoint payload")
@@ -97,42 +94,30 @@ type ckptSnapshot struct {
 	SeenEntries           []seenRingEntry
 	ScopePriorities       []ckptScopePriority
 	PausedScopes          []ckptPausedScope
-	TrackedRuns           []RunTrackerSnapshotEntry
-	// V2 slim-checkpoint totals for pointers evicted to ColdIndex ('h'/'p').
-	EvictedColdItemCount  int64
-	EvictedColdWheelCount int64
-	EvictedColdPtrCount   int64
-	// V4 shared 128-bit cut identity linking 0x13 with Aux ColdIndex cut bindings.
-	ColdIdxCutID [16]byte
-	// V5 evicted ready/shallow totals and conservative evicted shallow tombstone floor.
+	TrackedRuns               []RunTrackerSnapshotEntry
+	EvictedColdItemCount      int64
+	EvictedColdWheelCount     int64
+	EvictedColdPtrCount       int64
+	ColdIdxCutID              [16]byte
 	EvictedReadyPtrCount      int64
 	EvictedShallowPtrCount    int64
 	EvictedShallowItemCount   int64
 	EvictedShallowTombSafeLSN uint64
+	PendingFinalizes          []PendingFinalizeEntry
 }
 
 func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 	var dst []byte
 	var ptrBuf [queue.PointerKeyWireLen]byte
 
-	ver := ckptVersion
 	var shallowPtrIndices []int
 	for i := range s.Pointers {
 		if s.Pointers[i].StorageTier == ColdStorageTierPebble || s.Pointers[i].ShallowFIFOBytes > 0 {
 			shallowPtrIndices = append(shallowPtrIndices, i)
 		}
 	}
-	if s.EvictedReadyPtrCount > 0 || s.EvictedShallowPtrCount > 0 || s.EvictedShallowItemCount > 0 || s.EvictedShallowTombSafeLSN > 0 {
-		ver = ckptVersionV5
-	} else if s.ColdIdxCutID != ([16]byte{}) {
-		ver = ckptVersionV4
-	} else if len(shallowPtrIndices) > 0 {
-		ver = ckptVersionV3
-	} else if s.EvictedColdPtrCount > 0 || s.EvictedColdItemCount > 0 || s.EvictedColdWheelCount > 0 {
-		ver = ckptVersionV2
-	}
 	dst = binary.LittleEndian.AppendUint32(dst, ckptMagic)
-	dst = binary.LittleEndian.AppendUint16(dst, ver)
+	dst = binary.LittleEndian.AppendUint16(dst, ckptVersion)
 	dst = binary.LittleEndian.AppendUint64(dst, s.NextLeaseToken)
 	dst = binary.LittleEndian.AppendUint64(dst, s.TombEpochSeq)
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.LastAppliedNowMS))
@@ -192,9 +177,7 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		if p.Sequential {
 			bits |= 1 << 1
 		}
-		if ver >= ckptVersionV3 {
-			bits |= (uint8(p.StorageTier) & 0x3) << 2
-		}
+		bits |= (uint8(p.StorageTier) & 0x3) << 2
 		dst = append(dst, bits)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.WakeAtMS))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(p.LastUnparkedAtMS))
@@ -351,26 +334,30 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		}
 	}
 
-	if ver >= ckptVersionV2 {
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdItemCount))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdWheelCount))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdPtrCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdItemCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdWheelCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedColdPtrCount))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(shallowPtrIndices)))
+	for _, idx := range shallowPtrIndices {
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(idx))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.Pointers[idx].ShallowFIFOBytes))
 	}
-	if ver >= ckptVersionV3 {
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(shallowPtrIndices)))
-		for _, idx := range shallowPtrIndices {
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(idx))
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.Pointers[idx].ShallowFIFOBytes))
-		}
-	}
-	if ver >= ckptVersionV4 {
-		dst = append(dst, s.ColdIdxCutID[:]...)
-	}
-	if ver >= ckptVersionV5 {
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedReadyPtrCount))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedShallowPtrCount))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedShallowItemCount))
-		dst = binary.LittleEndian.AppendUint64(dst, s.EvictedShallowTombSafeLSN)
+	dst = append(dst, s.ColdIdxCutID[:]...)
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedReadyPtrCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedShallowPtrCount))
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(s.EvictedShallowItemCount))
+	dst = binary.LittleEndian.AppendUint64(dst, s.EvictedShallowTombSafeLSN)
+
+	// Pending finalizes (96 bytes/entry: groupID(16) + scope(64) + enqueueLSN(8) + atMS(8))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s.PendingFinalizes)))
+	for _, pe := range s.PendingFinalizes {
+		dst = append(dst, pe.GroupID[:]...)
+		dst = append(dst, pe.Scope.L1[:]...)
+		dst = append(dst, pe.Scope.L2[:]...)
+		dst = append(dst, pe.Scope.L3[:]...)
+		dst = append(dst, pe.Scope.L4[:]...)
+		dst = binary.LittleEndian.AppendUint64(dst, pe.EnqueueLSN)
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(pe.AtMS))
 	}
 
 	return dst
@@ -384,7 +371,7 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		return nil, errBadCheckpoint
 	}
 	ver := binary.LittleEndian.Uint16(p[4:6])
-	if ver != ckptVersion && ver != ckptVersionV2 && ver != ckptVersionV3 && ver != ckptVersionV4 && ver != ckptVersionV5 {
+	if ver != ckptVersion {
 		return nil, errBadCheckpoint
 	}
 	off := 6
@@ -596,13 +583,11 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 			s.Pointers[i].ColdFloorMS = int64(cf)
 			s.Pointers[i].Parked = bitsB[0]&(1<<0) != 0
 			s.Pointers[i].Sequential = bitsB[0]&(1<<1) != 0
-			if ver >= ckptVersionV3 {
-				tier := ColdStorageTier((bitsB[0] >> 2) & 0x3)
-				if tier > ColdStorageTierODirect {
-					return nil, errBadCheckpoint
-				}
-				s.Pointers[i].StorageTier = tier
+			tier := ColdStorageTier((bitsB[0] >> 2) & 0x3)
+			if tier > ColdStorageTierODirect {
+				return nil, errBadCheckpoint
 			}
+			s.Pointers[i].StorageTier = tier
 			s.Pointers[i].WakeAtMS = int64(wk)
 			s.Pointers[i].LastUnparkedAtMS = int64(lu)
 			s.Pointers[i].ColdTailMaxAtMS = int64(ctm)
@@ -994,90 +979,126 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 		}
 	}
 
-	if ver >= ckptVersionV2 {
-		evItemsU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		evWheelU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		evPtrsU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.EvictedColdItemCount = int64(evItemsU)
-		s.EvictedColdWheelCount = int64(evWheelU)
-		s.EvictedColdPtrCount = int64(evPtrsU)
-		if s.EvictedColdItemCount < 0 || s.EvictedColdWheelCount < 0 || s.EvictedColdPtrCount < 0 ||
-			s.EvictedColdWheelCount > s.EvictedColdItemCount ||
-			(s.EvictedColdPtrCount == 0 && s.EvictedColdItemCount > 0) {
-			return nil, errBadCheckpoint
-		}
+	evItemsU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
 	}
-	if ver >= ckptVersionV3 {
-		sc, ok := readU32()
-		if !ok || uint64(sc)*12 > uint64(len(p)-off) {
+	evWheelU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evPtrsU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	s.EvictedColdItemCount = int64(evItemsU)
+	s.EvictedColdWheelCount = int64(evWheelU)
+	s.EvictedColdPtrCount = int64(evPtrsU)
+	if s.EvictedColdItemCount < 0 || s.EvictedColdWheelCount < 0 || s.EvictedColdPtrCount < 0 ||
+		s.EvictedColdWheelCount > s.EvictedColdItemCount ||
+		(s.EvictedColdPtrCount == 0 && s.EvictedColdItemCount > 0) {
+		return nil, errBadCheckpoint
+	}
+
+	sc, ok := readU32()
+	if !ok || uint64(sc)*12 > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	for range sc {
+		idxU, ok := readU32()
+		if !ok || uint64(idxU) >= uint64(len(s.Pointers)) {
 			return nil, errBadCheckpoint
 		}
-		for range sc {
-			idxU, ok := readU32()
-			if !ok || uint64(idxU) >= uint64(len(s.Pointers)) {
-				return nil, errBadCheckpoint
-			}
-			sbU, ok := readU64()
+		sbU, ok := readU64()
+		if !ok {
+			return nil, errBadCheckpoint
+		}
+		sb := int64(sbU)
+		if sb < 0 {
+			return nil, errBadCheckpoint
+		}
+		s.Pointers[idxU].ShallowFIFOBytes = sb
+	}
+
+	cid, ok := readBytes(16)
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	copy(s.ColdIdxCutID[:], cid)
+
+	evReadyU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evShallowPtrsU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evShallowItemsU, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	evShallowSafeLSN, ok := readU64()
+	if !ok {
+		return nil, errBadCheckpoint
+	}
+	s.EvictedReadyPtrCount = int64(evReadyU)
+	s.EvictedShallowPtrCount = int64(evShallowPtrsU)
+	s.EvictedShallowItemCount = int64(evShallowItemsU)
+	s.EvictedShallowTombSafeLSN = evShallowSafeLSN
+	evictedFIFOItems := s.EvictedColdItemCount - s.EvictedColdWheelCount
+	if s.EvictedReadyPtrCount < 0 || s.EvictedShallowPtrCount < 0 || s.EvictedShallowItemCount < 0 ||
+		s.EvictedReadyPtrCount > s.EvictedColdPtrCount ||
+		s.EvictedReadyPtrCount > evictedFIFOItems ||
+		s.EvictedShallowPtrCount > s.EvictedColdPtrCount ||
+		s.EvictedShallowPtrCount > s.EvictedShallowItemCount ||
+		s.EvictedShallowItemCount > evictedFIFOItems ||
+		(s.EvictedShallowPtrCount == 0 && s.EvictedShallowItemCount > 0) ||
+		((s.EvictedColdPtrCount > 0 || s.EvictedReadyPtrCount > 0 || s.EvictedShallowPtrCount > 0) && s.ColdIdxCutID == ([16]byte{})) {
+		return nil, errBadCheckpoint
+	}
+
+	// Pending finalizes (96 bytes/entry)
+	pfCnt, ok := readU32()
+	if !ok || uint64(pfCnt)*ckptPendingFinalizeWireLen > uint64(len(p)-off) {
+		return nil, errBadCheckpoint
+	}
+	if pfCnt > 0 {
+		s.PendingFinalizes = make([]PendingFinalizeEntry, pfCnt)
+		for i := range s.PendingFinalizes {
+			gid, ok := readBytes(16)
 			if !ok {
 				return nil, errBadCheckpoint
 			}
-			sb := int64(sbU)
-			if sb < 0 {
+			copy(s.PendingFinalizes[i].GroupID[:], gid)
+			l1, ok := readBytes(16)
+			if !ok {
 				return nil, errBadCheckpoint
 			}
-			s.Pointers[idxU].ShallowFIFOBytes = sb
-		}
-	}
-	if ver >= ckptVersionV4 {
-		cid, ok := readBytes(16)
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		copy(s.ColdIdxCutID[:], cid)
-		if ver == ckptVersionV4 && s.ColdIdxCutID == ([16]byte{}) {
-			return nil, errBadCheckpoint
-		}
-	}
-	if ver >= ckptVersionV5 {
-		evReadyU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		evShallowPtrsU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		evShallowItemsU, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		evShallowSafeLSN, ok := readU64()
-		if !ok {
-			return nil, errBadCheckpoint
-		}
-		s.EvictedReadyPtrCount = int64(evReadyU)
-		s.EvictedShallowPtrCount = int64(evShallowPtrsU)
-		s.EvictedShallowItemCount = int64(evShallowItemsU)
-		s.EvictedShallowTombSafeLSN = evShallowSafeLSN
-		evictedFIFOItems := s.EvictedColdItemCount - s.EvictedColdWheelCount
-		if s.EvictedReadyPtrCount < 0 || s.EvictedShallowPtrCount < 0 || s.EvictedShallowItemCount < 0 ||
-			s.EvictedReadyPtrCount > s.EvictedColdPtrCount ||
-			s.EvictedReadyPtrCount > evictedFIFOItems ||
-			s.EvictedShallowPtrCount > s.EvictedColdPtrCount ||
-			s.EvictedShallowPtrCount > s.EvictedShallowItemCount ||
-			s.EvictedShallowItemCount > evictedFIFOItems ||
-			(s.EvictedShallowPtrCount == 0 && s.EvictedShallowItemCount > 0) ||
-			((s.EvictedColdPtrCount > 0 || s.EvictedReadyPtrCount > 0 || s.EvictedShallowPtrCount > 0) && s.ColdIdxCutID == ([16]byte{})) {
-			return nil, errBadCheckpoint
+			copy(s.PendingFinalizes[i].Scope.L1[:], l1)
+			l2, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.PendingFinalizes[i].Scope.L2[:], l2)
+			l3, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.PendingFinalizes[i].Scope.L3[:], l3)
+			l4, ok := readBytes(16)
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			copy(s.PendingFinalizes[i].Scope.L4[:], l4)
+			if s.PendingFinalizes[i].EnqueueLSN, ok = readU64(); !ok {
+				return nil, errBadCheckpoint
+			}
+			atU, ok := readU64()
+			if !ok {
+				return nil, errBadCheckpoint
+			}
+			s.PendingFinalizes[i].AtMS = int64(atU)
 		}
 	}
 

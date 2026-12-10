@@ -53,6 +53,10 @@ type LocalOptions struct {
 	ShardID               uint32
 	VShard                coldqueue.VShardID
 	WALDelay              time.Duration
+	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap finalize slab
+	// pool (0 = DefaultFinalizePoolMaxBytes (16 MiB), < 0 = unlimited).
+	// Overridden by TableOptions.FinalizePoolMaxBytes when non-zero.
+	FinalizePoolMaxBytes  int64
 	TableOptions          *queueengine.TableOptions
 }
 
@@ -95,6 +99,7 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			Observer:                hub,
 			DefaultProvisionalTTLMS: o.ProvisionalLeaseTTL.Milliseconds(),
 			DefaultLeaseTTLMS:       o.LeaseTTL.Milliseconds(),
+			FinalizePoolMaxBytes:    o.FinalizePoolMaxBytes,
 		}
 		if o.TableOptions != nil {
 			tOpts = *o.TableOptions
@@ -109,6 +114,9 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			}
 			if tOpts.DefaultLeaseTTLMS <= 0 {
 				tOpts.DefaultLeaseTTLMS = o.LeaseTTL.Milliseconds()
+			}
+			if tOpts.FinalizePoolMaxBytes == 0 {
+				tOpts.FinalizePoolMaxBytes = o.FinalizePoolMaxBytes
 			}
 		}
 		tbl, err := queueengine.NewTable(tOpts)
@@ -171,11 +179,15 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 			AutoPersistInWAL:        true,
 			DefaultProvisionalTTLMS: o.ProvisionalLeaseTTL.Milliseconds(),
 			DefaultLeaseTTLMS:       o.LeaseTTL.Milliseconds(),
+			FinalizePoolMaxBytes:    o.FinalizePoolMaxBytes,
 		}
 		if o.TableOptions != nil {
 			shOpts.OverlayBytes = o.TableOptions.OverlayBytes
 			shOpts.MaxHotDRAMBytes = o.TableOptions.MaxHotDRAMBytes
 			shOpts.ArenaMaxBytes = o.TableOptions.ArenaMaxBytes
+			if o.TableOptions.FinalizePoolMaxBytes != 0 {
+				shOpts.FinalizePoolMaxBytes = o.TableOptions.FinalizePoolMaxBytes
+			}
 			shOpts.MaxKHot = o.TableOptions.MaxKHot
 			shOpts.MinKHot = o.TableOptions.MinKHot
 			shOpts.AllowZeroMinKHot = o.TableOptions.AllowZeroMinKHot

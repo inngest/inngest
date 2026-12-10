@@ -26,7 +26,7 @@ import (
 // Production 3-Node TCP Cluster Harness for FinalizeOnEmpty Verification
 // ============================================================================
 
-const finalizeArenaChunkBytes int64 = 4 << 10 // Class-0 arena chunk size for payload-free F
+const finalizeArenaChunkBytes int64 = 64 // Dedicated finalize slab chunk size for payload-free F
 
 type finalizeProdCluster struct {
 	t                 *testing.T
@@ -1937,7 +1937,7 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 				require.True(t, ins.Tracked)
 				require.Equal(t, uint32(1), ins.NormalJobs)
 				require.False(t, ins.Finalizing)
-				require.Equal(t, finalizeArenaChunkBytes, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
+				require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 			}
 
 			time.Sleep(30 * time.Millisecond)
@@ -2412,18 +2412,19 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			}
 		}
 
-		// Verify memory bound: ONLY 10 tracked runs and ReservedFinalizeBytes == 10 * fSize!
+		// Verify memory bound: ONLY 10 tracked runs and 0 user-data arena bytes reserved!
 		trackedSnap := fc.assertReplicaRunTrackerParity(fc.sid0, 2, "sc4_10_of_2000_confirmed")
 		require.Len(t, trackedSnap, confirmCount, "only the 10 confirmed Starts may be tracked, NOT 2,000")
-		require.Equal(t, int64(confirmCount)*finalizeArenaChunkBytes, pQS.ReservedFinalizeBytes(),
-			"ReservedFinalizeBytes must equal 10 * fSize")
+		require.Zero(t, pQS.ReservedFinalizeBytes(), "armed runs must reserve 0 bytes of user-data Arena")
 
 		// CancelPointer on ptrQueued2K clears the remaining 1,990 cold Starts in O(1)
-		// AND atomically enqueues all 10 F jobs from ReservedFinalizeBytes without ErrArenaFull!
+		// AND atomically enqueues all 10 F jobs into the 64-byte finalize pool without ErrArenaFull!
 		lsnBefore2K := pQS.CommittedLSN()
 		require.NoError(t, c.QueueCancelPointer(ctx, ptrQueued2K))
 		require.Equal(t, uint64(1), pQS.CommittedLSN()-lsnBefore2K,
 			"CancelPointer on 2,000 cold Starts must be O(1) (1 WAL record)")
+		require.Equal(t, int64(confirmCount)*finalizeArenaChunkBytes, pQS.FinalizePoolAllocatedBytes(),
+			"FinalizePoolAllocatedBytes must equal 10 * 64 B")
 
 		// Claim & ack all 10 F jobs cleanly.
 		fAcked := make(map[[16]byte]int, confirmCount)

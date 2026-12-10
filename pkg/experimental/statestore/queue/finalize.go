@@ -73,3 +73,14 @@ type InspectRunResp struct {
 func IsFinalizeItemID(itemID []byte) bool {
 	return len(itemID) == len(finalizeIDPrefix)+16 && bytes.Equal(itemID[:len(finalizeIDPrefix)], finalizeIDPrefix[:])
 }
+
+// FinalizeGroupIDFromItemID extracts the 16-byte GroupID from a finalize job
+// ItemID ("finalize" || groupID).
+func FinalizeGroupIDFromItemID(itemID []byte) ([16]byte, bool) {
+	if !IsFinalizeItemID(itemID) {
+		return [16]byte{}, false
+	}
+	var gid [16]byte
+	copy(gid[:], itemID[len(finalizeIDPrefix):])
+	return gid, true
+}

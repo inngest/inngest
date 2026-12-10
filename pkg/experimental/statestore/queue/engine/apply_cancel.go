@@ -6,16 +6,6 @@ import (
 )
 
 func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
-	// pre-allocate F before mutating tombstones, tracker, or runTracker.
-	var preFin []preallocFinalize
-	if spec, need := t.runs.PeekFinalizeOnCancelGroup(m.GroupID); need {
-		var preErr error
-		preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-		if preErr != nil {
-			return preErr
-		}
-		defer t.freePreallocFinalize(preFin)
-	}
 	// 1. Install group tombstone (leaf-locked) and detach live Hot/L0/InProg
 	//    JobRefs + popped inTransitCold entries under QueueTracker (skipping F).
 	if err := t.tombstones.AddGroup(m.GroupID, lsn); err != nil {
@@ -97,15 +87,16 @@ func (t *Table) applyCancelGroupLocked(lsn uint64, m *Mutation) error {
 			groupID: m.GroupID,
 		})
 	}
-	t.commitPreallocFinalizeSpecsLocked(lsn, 0, toFinalize, preFin)
+	t.commitFinalizeSpecsLocked(lsn, 0, toFinalize)
 	return nil
 }
 
 func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 	// finalize jobs F are immune to CancelItem.  F never spills, so it is
-	// always in the group job tracker, and the decision needs no cold index
-	// read.  every replica installs the same item tombstone.
-	if isFinalizeJob(0, m.Pointer, m.GroupID, m.ItemIDHash) {
+	// always in either pendingFinalizes or the group job tracker, and the
+	// decision needs no cold index read.  every replica installs the same item
+	// tombstone.
+	if isFinalizeJob(0, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) {
 		return nil
 	}
 	t.trackerMu.Lock()
@@ -123,17 +114,6 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 		}
 	}
 	t.trackerMu.Unlock()
-
-	// pre-allocate F before mutating tombstones, tracker, or runTracker.
-	var preFin []preallocFinalize
-	if spec, need := t.runs.PeekFinalizeOnItemRemoved(m.ItemIDHash); need {
-		var preErr error
-		preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-		if preErr != nil {
-			return preErr
-		}
-		defer t.freePreallocFinalize(preFin)
-	}
 
 	if err := t.tombstones.AddItem(m.ItemIDHash, lsn); err != nil {
 		return err
@@ -194,7 +174,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation) error {
 			})
 		}
 	}
-	t.commitPreallocFinalizeSpecsLocked(lsn, 0, toFinalize, preFin)
+	t.commitFinalizeSpecsLocked(lsn, 0, toFinalize)
 	return nil
 }
 
@@ -255,16 +235,6 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 		return nil
 	}
 	ptrHash := m.Pointer.PointerHash()
-	// pre-allocate all F chunks before mutating tombstones, queue, or runTracker.
-	var preFin []preallocFinalize
-	if specs := t.runs.PeekFinalizeOnCancelPointer(ptrHash); len(specs) > 0 {
-		var preErr error
-		preFin, preErr = t.preallocFinalizeSpecs(specs)
-		if preErr != nil {
-			return preErr
-		}
-		defer t.freePreallocFinalize(preFin)
-	}
 	if err := t.tombstones.AddPointer(ptrHash, lsn); err != nil {
 		return err
 	}
@@ -397,21 +367,11 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 			ptrHash: ptrHash,
 		})
 	}
-	t.commitPreallocFinalizeSpecsLocked(lsn, 0, toFinalize, preFin)
+	t.commitFinalizeSpecsLocked(lsn, 0, toFinalize)
 	return nil
 }
 
 func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
-	// pre-allocate all F chunks before mutating tombstones, queue, or runTracker.
-	var preFin []preallocFinalize
-	if specs := t.runs.PeekFinalizeOnBulkCancel(m.GroupScope, m.StartMS, m.EndMS); len(specs) > 0 {
-		var preErr error
-		preFin, preErr = t.preallocFinalizeSpecs(specs)
-		if preErr != nil {
-			return preErr
-		}
-		defer t.freePreallocFinalize(preFin)
-	}
 	// 1. Install BulkCancelRule (leaf-locked) and resolve affected pointers.
 	t.tombstones.AddBulkRule(BulkCancelRule{
 		GroupScope: m.GroupScope,
@@ -612,7 +572,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 			})
 		}
 	}
-	t.commitPreallocFinalizeSpecsLocked(lsn, 0, toFinalize, preFin)
+	t.commitFinalizeSpecsLocked(lsn, 0, toFinalize)
 	return nil
 }
 

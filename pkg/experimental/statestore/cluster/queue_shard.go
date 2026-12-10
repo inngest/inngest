@@ -55,6 +55,9 @@ type QueueShardConfig struct {
 	OverlayBytes            int64
 	MaxHotDRAMBytes         int64
 	ArenaMaxBytes           int64
+	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap finalize slab
+	// pool (0 = DefaultFinalizePoolMaxBytes (16 MiB), < 0 = unlimited).
+	FinalizePoolMaxBytes    int64
 	MaxKHot                 int
 	MinKHot                 int
 	AllowZeroMinKHot        bool
@@ -184,6 +187,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		OverlayBytes:            cfg.OverlayBytes,
 		MaxHotDRAMBytes:         cfg.MaxHotDRAMBytes,
 		ArenaMaxBytes:           cfg.ArenaMaxBytes,
+		FinalizePoolMaxBytes:    cfg.FinalizePoolMaxBytes,
 		MaxKHot:                 cfg.MaxKHot,
 		MinKHot:                 cfg.MinKHot,
 		AllowZeroMinKHot:        cfg.AllowZeroMinKHot,
@@ -371,14 +375,38 @@ func (s *QueueShard) FinalizeRearmCount() uint64 {
 	return 0
 }
 
-// ReservedFinalizeBytes returns the exact off-heap arena bytes currently
-// reserved for pending queue-generated finalize jobs F.
+// ReservedFinalizeBytes returns the user-data arena bytes reserved for armed
+// FinalizeOnEmpty runs (0 under the decoupled 64-byte finalize slab pool).
 func (s *QueueShard) ReservedFinalizeBytes() int64 {
 	if s == nil || s.shard == nil {
 		return 0
 	}
 	if tbl := s.shard.Table(); tbl != nil {
 		return tbl.ReservedFinalizeBytes()
+	}
+	return 0
+}
+
+// FinalizePoolAllocatedBytes returns the exact off-heap bytes currently
+// allocated in this shard's dedicated 64-byte finalize slab pool.
+func (s *QueueShard) FinalizePoolAllocatedBytes() int64 {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	if tbl := s.shard.Table(); tbl != nil {
+		return tbl.FinalizePoolAllocatedBytes()
+	}
+	return 0
+}
+
+// PendingFinalizeCount returns the number of finalized runs whose F job is
+// staged in the durable DRAM pending-finalize queue awaiting a free pool slot.
+func (s *QueueShard) PendingFinalizeCount() int {
+	if s == nil || s.shard == nil {
+		return 0
+	}
+	if tbl := s.shard.Table(); tbl != nil {
+		return tbl.PendingFinalizeCount()
 	}
 	return 0
 }

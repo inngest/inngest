@@ -345,8 +345,11 @@ func TestFinalizeScenario_20ParallelSteps(t *testing.T) {
 	if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || ins.NormalJobs != 1 || ins.Finalizing {
 		t.Fatalf("after ConfirmLease want Tracked=true NormalJobs=1, got %+v", ins)
 	}
-	if got := tbl.ReservedFinalizeBytes(); got != fSize {
-		t.Fatalf("want ReservedFinalizeBytes=%d, got %d", fSize, got)
+	if got := tbl.ReservedFinalizeBytes(); got != 0 {
+		t.Fatalf("want ReservedFinalizeBytes=0, got %d", got)
+	}
+	if got := tbl.FinalizePoolAllocatedBytes(); got != 0 {
+		t.Fatalf("want FinalizePoolAllocatedBytes=0 before F, got %d", got)
 	}
 
 	// Enqueue 20 parallel steps + 1 system job on a different L4 (must NOT count!).
@@ -420,7 +423,10 @@ func TestFinalizeScenario_20ParallelSteps(t *testing.T) {
 		t.Fatalf("after 20/20 steps want Tracked=true NormalJobs=0 Finalizing=true, got %+v", ins)
 	}
 	if tbl.ReservedFinalizeBytes() != 0 {
-		t.Fatalf("reservation must be consumed when F enqueued, got %d", tbl.ReservedFinalizeBytes())
+		t.Fatalf("ReservedFinalizeBytes must stay 0, got %d", tbl.ReservedFinalizeBytes())
+	}
+	if got := tbl.FinalizePoolAllocatedBytes(); got != fSize {
+		t.Fatalf("FinalizePoolAllocatedBytes when F enqueued = %d, want %d", got, fSize)
 	}
 
 	// claim & verify F (empty payload, ItemFlagFinalize, FinalizeItemID, FinalizePointer).
@@ -611,8 +617,8 @@ func TestFinalizeScenario_20ConfirmedExpiryScavengeDropSingleF(t *testing.T) {
 		if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || ins.NormalJobs != 1 || ins.Finalizing {
 			t.Fatalf("after ConfirmLease %d: want Tracked=true NormalJobs=1 Finalizing=false, got %+v", c, ins)
 		}
-		if got := tbl.ReservedFinalizeBytes(); got != fSize {
-			t.Fatalf("after ConfirmLease %d: want ReservedFinalizeBytes=%d, got %d", c, fSize, got)
+		if got := tbl.ReservedFinalizeBytes(); got != 0 {
+			t.Fatalf("after ConfirmLease %d: want ReservedFinalizeBytes=0, got %d", c, got)
 		}
 
 		clk.Advance(3 * time.Second)
@@ -641,6 +647,9 @@ func TestFinalizeScenario_20ConfirmedExpiryScavengeDropSingleF(t *testing.T) {
 			}
 			if got := tbl.ReservedFinalizeBytes(); got != 0 {
 				t.Fatalf("after 20th scavenge: want ReservedFinalizeBytes=0, got %d", got)
+			}
+			if got := tbl.FinalizePoolAllocatedBytes(); got != fSize {
+				t.Fatalf("after 20th scavenge: want FinalizePoolAllocatedBytes=%d, got %d", fSize, got)
 			}
 		}
 		if err := tbl.VerifyRunTrackerInvariants(); err != nil {
@@ -948,6 +957,9 @@ func TestFinalizeScenario_Step3RearmNoSeenRingCollision(t *testing.T) {
 	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: clStart.Items[0].LeaseToken, ClientID: "w1"}); err != nil {
 		t.Fatalf("Ack Start: %v", err)
 	}
+	if got := tbl.FinalizePoolAllocatedBytes(); got != fSize {
+		t.Fatalf("while F1 live want FinalizePoolAllocatedBytes=%d, got %d", fSize, got)
+	}
 
 	// late step arrives while F1 is live.
 	lateResp, err := tbl.Enqueue(ctx, queue.EnqueueReq{
@@ -980,8 +992,11 @@ func TestFinalizeScenario_Step3RearmNoSeenRingCollision(t *testing.T) {
 	if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || ins.NormalJobs != 1 || ins.Finalizing {
 		t.Fatalf("after Step 3 want Tracked=true NormalJobs=1 Finalizing=false, got %+v", ins)
 	}
-	if got := tbl.ReservedFinalizeBytes(); got != fSize {
-		t.Fatalf("after Step 3 want ReservedFinalizeBytes=%d, got %d", fSize, got)
+	if got := tbl.ReservedFinalizeBytes(); got != 0 {
+		t.Fatalf("after Step 3 want ReservedFinalizeBytes=0, got %d", got)
+	}
+	if got := tbl.FinalizePoolAllocatedBytes(); got != 0 {
+		t.Fatalf("after Step 3 rearm want FinalizePoolAllocatedBytes=0, got %d", got)
 	}
 	if tbl.seenRing.Contains(queue.FinalizeItemKey(runID), msToSec(clk.NowMS())) {
 		t.Fatal("F must NEVER be added to seenRing")
@@ -1014,14 +1029,10 @@ func TestFinalizeScenario_BulkCancel10KRunsNearArenaLimit(t *testing.T) {
 	ctx := context.Background()
 	const numRuns = 10_000
 	fSize := finalizeArenaAllocBytes()
-	// exact arena budget:
-	//   numRuns Start items (numRuns * 4 KiB)
-	// + numRuns reserved F chunks (numRuns * 4 KiB)
-	// + 1 extra chunk for testing ErrArenaFull on normal Enqueue / new ConfirmLease!
-	// Wait: make budget = (2*numRuns + 1) * fSize so after 10K confirmed runs
-	// (each using 4 KiB active + 4 KiB reserved = 20,000 chunks) + 1 extra normal
-	// item (1 chunk), arena is 100.0% full!
-	arenaLimit := int64(2*numRuns+1) * fSize
+	userChunkSize := int64(arenaClassSizes[0])
+	// exact user-data arena budget: numRuns Start items + 1 extra normal Start.
+	// Armed FinalizeOnEmpty runs reserve 0 bytes of user-data Arena capacity.
+	arenaLimit := int64(numRuns+1) * userChunkSize
 	tbl, _, clk, _ := newFinalizeTestTable(t, false, arenaLimit)
 
 	sc := makeFullScope(7, 2, 3, 107)
@@ -1067,8 +1078,8 @@ func TestFinalizeScenario_BulkCancel10KRunsNearArenaLimit(t *testing.T) {
 		}
 	}
 
-	if got := tbl.ReservedFinalizeBytes(); got != int64(numRuns)*fSize {
-		t.Fatalf("want ReservedFinalizeBytes=%d, got %d", int64(numRuns)*fSize, got)
+	if got := tbl.ReservedFinalizeBytes(); got != 0 {
+		t.Fatalf("want ReservedFinalizeBytes=0, got %d", got)
 	}
 
 	// Enqueue one more FinalizeOnEmpty Start (takes the last remaining 4 KiB chunk!).
@@ -1085,7 +1096,7 @@ func TestFinalizeScenario_BulkCancel10KRunsNearArenaLimit(t *testing.T) {
 		t.Fatalf("Enqueue extra-start: %v", err)
 	}
 
-	// Now arena is 100% full (AllocatedBytes + ReservedFinalizeBytes == ArenaMaxBytes)!
+	// Now user-data arena is 100% full (AllocatedBytes == ArenaMaxBytes)!
 	// 1) Normal Enqueue MUST fail with ErrArenaFull!
 	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptrStep,
@@ -1097,7 +1108,8 @@ func TestFinalizeScenario_BulkCancel10KRunsNearArenaLimit(t *testing.T) {
 		t.Fatalf("normal Enqueue at limit must return ErrArenaFull, got %v", err)
 	}
 
-	// 2) ConfirmLease on extra-start MUST fail with ErrArenaFull (lease stays provisional)!
+	// 2) ConfirmLease on extra-start SUCCEEDS even at 100% full user-data Arena
+	//    because armed runs reserve 0 bytes of user-data Arena capacity!
 	clExtra, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, Provisional: true, LeaseTTLMS: 10_000, ClientID: "w-extra"})
 	if err != nil || len(clExtra.Items) != 1 || clExtra.Items[0].ItemIDHash != extraResp.ItemIDHash {
 		t.Fatalf("Claim extra-start: items=%d err=%v", len(clExtra.Items), err)
@@ -1107,18 +1119,15 @@ func TestFinalizeScenario_BulkCancel10KRunsNearArenaLimit(t *testing.T) {
 		LeaseToken: clExtra.Items[0].LeaseToken,
 		LeaseTTLMS: 60_000,
 		ClientID:   "w-extra",
-	}); !errors.Is(err, queue.ErrArenaFull) {
-		t.Fatalf("ConfirmLease at ArenaMaxBytes must return ErrArenaFull, got %v", err)
+	}); err != nil {
+		t.Fatalf("ConfirmLease at user-data ArenaMaxBytes must succeed, got %v", err)
 	}
-	if ip, ok := tbl.inProg.Get(extraResp.ItemIDHash); !ok || !ip.Provisional {
-		t.Fatalf("failed ConfirmLease must leave lease provisional: ok=%v ip=%+v", ok, ip)
-	}
-	if ins := tbl.InspectRun(sc.L4, extraGID); ins.Tracked {
-		t.Fatalf("failed ConfirmLease must not track extra run: %+v", ins)
+	if ins := tbl.InspectRun(sc.L4, extraGID); !ins.Tracked || ins.NormalJobs != 1 {
+		t.Fatalf("ConfirmLease must track extra run: %+v", ins)
 	}
 
-	// 3) Single BulkCancel empties ALL 10,000 runs right at ArenaMaxBytes ->
-	//    ALL 10,000 F jobs MUST enqueue atomically with ZERO ErrArenaFull!
+	// 3) Single BulkCancel empties ALL 10,000 runs right at user-data ArenaMaxBytes ->
+	//    ALL 10,000 F jobs MUST enqueue atomically into the 64-byte finalize pool with ZERO ErrArenaFull!
 	if err := tbl.BulkCancel(ctx, queue.BulkCancelReq{
 		GroupScope: sc.L4,
 		StartMS:    baseMS - 1,
@@ -1126,8 +1135,8 @@ func TestFinalizeScenario_BulkCancel10KRunsNearArenaLimit(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("BulkCancel 10K runs: %v", err)
 	}
-	if got := tbl.ReservedFinalizeBytes(); got != 0 {
-		t.Fatalf("after BulkCancel 10K want ReservedFinalizeBytes=0, got %d", got)
+	if got := tbl.FinalizePoolAllocatedBytes(); got != int64(numRuns)*fSize {
+		t.Fatalf("after BulkCancel 10K want FinalizePoolAllocatedBytes=%d, got %d", int64(numRuns)*fSize, got)
 	}
 	if st := tbl.Stats(); st.HotItemCount != numRuns {
 		t.Fatalf("expected %d F jobs in HeadWindow, got HotItemCount=%d", numRuns, st.HotItemCount)
@@ -1153,7 +1162,6 @@ func TestFinalizeScenario_CombinedSingletonAndCheckpointParity(t *testing.T) {
 	sglKey := queue.HashSingletonKey("combined-k1")
 	run1 := makeGroupIDWithTS(clk.NowMS(), 1)
 	run2 := makeGroupIDWithTS(clk.NowMS(), 2)
-	fSize := finalizeArenaAllocBytes()
 
 	// 1. Enqueue Start with BOTH HasSingletonKey AND FinalizeOnEmpty!
 	startResp, err := tbl.Enqueue(ctx, queue.EnqueueReq{
@@ -1189,8 +1197,8 @@ func TestFinalizeScenario_CombinedSingletonAndCheckpointParity(t *testing.T) {
 	if ins := tbl.InspectRun(sc.L4, run1); !ins.Tracked || ins.NormalJobs != 1 || !ins.HasSingleton || ins.Finalizing {
 		t.Fatalf("after ConfirmLease must not double-count Start: %+v", ins)
 	}
-	if tbl.ReservedFinalizeBytes() != fSize {
-		t.Fatalf("want ReservedFinalizeBytes=%d, got %d", fSize, tbl.ReservedFinalizeBytes())
+	if tbl.ReservedFinalizeBytes() != 0 {
+		t.Fatalf("want ReservedFinalizeBytes=0, got %d", tbl.ReservedFinalizeBytes())
 	}
 
 	// Checkpoint & Restore round-trip parity BEFORE Ack!
@@ -1216,8 +1224,8 @@ func TestFinalizeScenario_CombinedSingletonAndCheckpointParity(t *testing.T) {
 	if !SingletonSnapshotsEqual(sglBefore, tbl2.SingletonSnapshot()) {
 		t.Fatalf("checkpoint/restore SingletonSnapshot mismatch")
 	}
-	if tbl2.ReservedFinalizeBytes() != fSize {
-		t.Fatalf("restored ReservedFinalizeBytes=%d, want %d", tbl2.ReservedFinalizeBytes(), fSize)
+	if tbl2.ReservedFinalizeBytes() != 0 {
+		t.Fatalf("restored ReservedFinalizeBytes=%d, want 0", tbl2.ReservedFinalizeBytes())
 	}
 	if err := tbl2.VerifyRunTrackerInvariants(); err != nil {
 		t.Fatalf("tbl2 VerifyRunTrackerInvariants: %v", err)
@@ -1831,143 +1839,205 @@ func TestAuditP0_3_ProtectFinalizeFlagAndPointer(t *testing.T) {
 	}
 }
 
-// a failed AllocPackedFinalizeItem stops the apply before it changes queue,
-// tombstone or runTracker state.  the job stays, NormalJobs stays above 0,
-// VerifyInvariants passes, the 0x13 checkpoint restores, and
-// ReservedFinalizeBytes does not change.
-func TestAuditP1_1_FinalizeAllocFailurePreallocPreservesState(t *testing.T) {
+// When the finalize slab pool is at FinalizePoolMaxBytes (1-slot pool), every
+// finalize-producing operation (AckLease, CancelItem, CancelGroup,
+// CancelPointer, BulkCancel, MutateItemByID(Delete)) stages overflow F jobs in
+// pendingFinalizes without stalling apply, keeps all invariants intact, and
+// drains every F job cleanly once pool slots are freed.
+func TestFinalizeAllocFallbackStagesPendingWithoutStalling(t *testing.T) {
 	ctx := context.Background()
-	tbl, _, clk, _ := newFinalizeTestTable(t, false, 0)
-
-	sc := makeFullScope(13, 1, 1, 801)
-	ptrStep := makeRunTestPtr(sc, 1)
-	runID := makeGroupIDWithTS(clk.NowMS(), 41)
-	fSize := finalizeArenaAllocBytes()
-
-	startResp, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-		Pointer:         ptrStep,
-		ItemID:          []byte("p11-start"),
-		GroupID:         runID,
-		AtMS:            clk.NowMS(),
-		Payload:         []byte("start"),
-		FinalizeOnEmpty: true,
+	clk := sim.NewSimClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{
+		VShard:               1,
+		Log:                  log,
+		Clock:                clk,
+		FinalizePoolMaxBytes: arenaFinalizeChunkSize, // exact 1-slot pool (64 B)
+		PoisonOnFree:         true,
 	})
 	if err != nil {
-		t.Fatalf("Enqueue start: %v", err)
+		t.Fatalf("NewTable: %v", err)
 	}
-	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrStep, MaxItems: 1, Provisional: true, LeaseTTLMS: 2000, ClientID: "w1"})
-	if err != nil || len(cl.Items) != 1 {
-		t.Fatalf("Claim start: items=%d err=%v", len(cl.Items), err)
-	}
-	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: startResp.ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, LeaseTTLMS: 10_000, ClientID: "w1"}); err != nil {
-		t.Fatalf("ConfirmLease: %v", err)
-	}
-	if tbl.ReservedFinalizeBytes() != fSize || tbl.runs.UnfinalizedCount() != 1 {
-		t.Fatalf("pre-failure reservation mismatch: res=%d unfin=%d", tbl.ReservedFinalizeBytes(), tbl.runs.UnfinalizedCount())
+	log.BindTable(tbl)
+	defer func() { _ = tbl.Close() }()
+
+	sc := makeFullScope(13, 1, 1, 801)
+	ptrMain := makeRunTestPtr(sc, 1)
+	ptrCancelPtr := makeRunTestPtr(sc, 2)
+	ptrBulk := makeRunTestPtr(sc, 3)
+	ptrFin := queue.FinalizePointer(sc)
+	baseMS := clk.NowMS()
+
+	armRun := func(ptr queue.PointerKey, gid [16]byte, itemID string) (queue.ItemKey, uint64) {
+		t.Helper()
+		resp, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer:         ptr,
+			ItemID:          []byte(itemID),
+			GroupID:         gid,
+			AtMS:            baseMS,
+			Payload:         []byte("start"),
+			FinalizeOnEmpty: true,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue %s: %v", itemID, err)
+		}
+		cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  2000,
+			ClientID:    "w1",
+		})
+		if err != nil || len(cl.Items) != 1 || cl.Items[0].ItemIDHash != resp.ItemIDHash {
+			t.Fatalf("Claim %s: items=%+v err=%v", itemID, cl.Items, err)
+		}
+		if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+			ItemIDHash: resp.ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			LeaseTTLMS: 30_000,
+			ClientID:   "w1",
+		}); err != nil {
+			t.Fatalf("ConfirmLease %s: %v", itemID, err)
+		}
+		return resp.ItemIDHash, cl.Items[0].LeaseToken
 	}
 
-	// simulate AllocPackedFinalizeItem infrastructure failure without clearing
-	// finalizeReserved (mimics OS mmapAnon failure / slab limit exhaustion).
-	tbl.arena.mu.Lock()
-	tbl.arena.closed = true
-	tbl.arena.mu.Unlock()
-
-	ackErr := tbl.AckLease(ctx, queue.AckLeaseReq{
-		ItemIDHash: startResp.ItemIDHash,
-		LeaseToken: cl.Items[0].LeaseToken,
-		ClientID:   "w1",
-	})
-	if !postCommitUnknownWith(ackErr, errArenaClosed) {
-		t.Fatalf("expected AckLease to surface AllocPackedFinalizeItem error (%v), got %v", errArenaClosed, ackErr)
+	// Pin the single 64-byte finalize pool slot with an already-materialized F.
+	pinGID := makeGroupIDWithTS(baseMS, 1)
+	pinKey, pinTok := armRun(ptrMain, pinGID, "pin-start")
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: pinKey, LeaseToken: pinTok, ClientID: "w1"}); err != nil {
+		t.Fatalf("AckLease pin: %v", err)
 	}
-	if got := tbl.LastApplyError(); !errors.Is(got, errArenaClosed) {
-		t.Fatalf("expected LastApplyError=%v, got %v", errArenaClosed, got)
+	if tbl.FinalizePoolAllocatedBytes() != arenaFinalizeChunkSize || tbl.PendingFinalizeCount() != 0 {
+		t.Fatalf("after pin: pool=%d pending=%d, want 64 / 0", tbl.FinalizePoolAllocatedBytes(), tbl.PendingFinalizeCount())
 	}
 
-	// CancelItem / CancelGroup / CancelPointer / BulkCancel / MutateItemByID(Delete)
-	// must ALSO abort BEFORE mutating any state when pre-allocation fails.
-	if err := tbl.CancelItem(ctx, queue.CancelItemReq{Pointer: ptrStep, ItemIDHash: startResp.ItemIDHash, GroupID: runID}); !postCommitUnknownWith(err, errArenaClosed) {
-		t.Fatalf("expected CancelItem to fail pre-alloc with %v, got %v", errArenaClosed, err)
-	}
-	if err := tbl.CancelGroup(ctx, queue.CancelGroupReq{GroupID: runID}); !postCommitUnknownWith(err, errArenaClosed) {
-		t.Fatalf("expected CancelGroup to fail pre-alloc with %v, got %v", errArenaClosed, err)
-	}
-	if err := tbl.CancelPointer(ctx, ptrStep); !postCommitUnknownWith(err, errArenaClosed) {
-		t.Fatalf("expected CancelPointer to fail pre-alloc with %v, got %v", errArenaClosed, err)
-	}
-	if err := tbl.BulkCancel(ctx, queue.BulkCancelReq{GroupScope: sc.L4, StartMS: clk.NowMS() - 1000, EndMS: clk.NowMS() + 1000}); !postCommitUnknownWith(err, errArenaClosed) {
-		t.Fatalf("expected BulkCancel to fail pre-alloc with %v, got %v", errArenaClosed, err)
-	}
-	tbl.cmu.Lock()
-	mutDelErr := tbl.applyMutateItemByIDLocked(tbl.AppliedLSN()+1, &Mutation{
-		Op:           OpMutateItemByID,
-		ItemIDHash:   startResp.ItemIDHash,
-		NowMS:        clk.NowMS(),
-		MutateDelete: true,
-	}, nil, nil)
-	tbl.cmu.Unlock()
-	if !errors.Is(mutDelErr, errArenaClosed) {
-		t.Fatalf("expected applyMutateItemByIDLocked(Delete) to fail pre-alloc with %v, got %v", errArenaClosed, mutDelErr)
+	checkPending := func(opName string, gid [16]byte, wantPending int) {
+		t.Helper()
+		if err := tbl.LastApplyError(); err != nil {
+			t.Fatalf("%s: LastApplyError = %v", opName, err)
+		}
+		if ins := tbl.InspectRun(sc.L4, gid); !ins.Tracked || !ins.Finalizing || ins.NormalJobs != 0 {
+			t.Fatalf("%s: InspectRun = %+v, want Finalizing=true NormalJobs=0", opName, ins)
+		}
+		if got := tbl.PendingFinalizeCount(); got != wantPending {
+			t.Fatalf("%s: PendingFinalizeCount = %d, want %d", opName, got, wantPending)
+		}
+		if got := tbl.FinalizePoolAllocatedBytes(); got != arenaFinalizeChunkSize {
+			t.Fatalf("%s: FinalizePoolAllocatedBytes = %d, want %d", opName, got, arenaFinalizeChunkSize)
+		}
+		if err := tbl.VerifyRunTrackerInvariants(); err != nil {
+			t.Fatalf("%s: VerifyRunTrackerInvariants: %v", opName, err)
+		}
+		if err := tbl.CheckRunTrackerAgainstTable(ctx); err != nil {
+			t.Fatalf("%s: CheckRunTrackerAgainstTable: %v", opName, err)
+		}
 	}
 
-	// verify ZERO state was mutated: job still in inProg, NormalJobs == 1,
-	// no tombstones installed, VerifyInvariants green, and 0x13 checkpoint restores!
-	if _, ok := tbl.inProg.Validate(startResp.ItemIDHash, cl.Items[0].LeaseToken); !ok {
-		t.Fatal("B3 violation: lease was removed from inProg despite pre-alloc failure")
-	}
-	if tbl.tombstones.HasAny() {
-		t.Fatal("B3 violation: tombstone was installed despite pre-alloc failure")
-	}
-	if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || ins.Finalizing || ins.NormalJobs != 1 {
-		t.Fatalf("B3 violation: expected Tracked=true Finalizing=false NormalJobs=1, got %+v", ins)
-	}
-	if err := tbl.runs.VerifyInvariants(); err != nil {
-		t.Fatalf("B3 violation: VerifyInvariants failed after alloc failure: %v", err)
-	}
-	snap := tbl.runs.Snapshot()
-	rtRestored := newRunTracker()
-	if err := rtRestored.Restore(snap); err != nil {
-		t.Fatalf("B3 violation: 0x13 checkpoint Restore failed after alloc failure: %v", err)
-	}
-	if !rtRestored.Equal(tbl.runs) {
-		t.Fatal("B3 violation: restored runTracker mismatch")
-	}
-	if got := tbl.runs.UnfinalizedCount(); got != 1 {
-		t.Fatalf("expected unfinalizedCount=1, got %d", got)
-	}
-	if got := tbl.ReservedFinalizeBytes(); got != fSize {
-		t.Fatalf("expected ReservedFinalizeBytes=%d, got %d", fSize, got)
-	}
+	expectedGIDs := map[[16]byte]int{pinGID: 0}
 
-	// re-open arena: the queued committed WAL record (AckLease at LSN N) now
-	// replays cleanly on drain, acking the original lease and enqueuing F;
-	// a second AckLease therefore returns ErrInvalidLease, and F is live and
-	// claimable (even with CancelItem/CancelGroup/CancelPointer/BulkCancel
-	// replaying behind it in the WAL!).
-	tbl.arena.mu.Lock()
-	tbl.arena.closed = false
-	tbl.arena.mu.Unlock()
-	if err := tbl.AckLease(ctx, queue.AckLeaseReq{
-		ItemIDHash: startResp.ItemIDHash,
-		LeaseToken: cl.Items[0].LeaseToken,
-		ClientID:   "w1",
-	}); !errors.Is(err, queue.ErrInvalidLease) {
-		t.Fatalf("expected second AckLease after original WAL replay to return ErrInvalidLease, got %v", err)
+	// 1. AckLease while 1-slot pool is full -> stages pending F.
+	ackGID := makeGroupIDWithTS(baseMS, 2)
+	expectedGIDs[ackGID] = 0
+	ackKey, ackTok := armRun(ptrMain, ackGID, "op-ack")
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: ackKey, LeaseToken: ackTok, ClientID: "w1"}); err != nil {
+		t.Fatalf("AckLease: %v", err)
 	}
-	if ins := tbl.InspectRun(sc.L4, runID); !ins.Tracked || !ins.Finalizing || ins.NormalJobs != 0 {
-		t.Fatalf("expected Finalizing=true NormalJobs=0 after WAL replay recovery, got %+v", ins)
+	checkPending("AckLease", ackGID, 1)
+
+	// 2. CancelItem while 1-slot pool is full -> stages pending F.
+	cancelItemGID := makeGroupIDWithTS(baseMS, 3)
+	expectedGIDs[cancelItemGID] = 0
+	ciKey, _ := armRun(ptrMain, cancelItemGID, "op-cancel-item")
+	if err := tbl.CancelItem(ctx, queue.CancelItemReq{Pointer: ptrMain, GroupID: cancelItemGID, ItemIDHash: ciKey}); err != nil {
+		t.Fatalf("CancelItem: %v", err)
+	}
+	checkPending("CancelItem", cancelItemGID, 2)
+
+	// 3. CancelGroup while 1-slot pool is full -> stages pending F.
+	cancelGroupGID := makeGroupIDWithTS(baseMS, 4)
+	expectedGIDs[cancelGroupGID] = 0
+	_, _ = armRun(ptrMain, cancelGroupGID, "op-cancel-group")
+	if err := tbl.CancelGroup(ctx, queue.CancelGroupReq{GroupID: cancelGroupGID}); err != nil {
+		t.Fatalf("CancelGroup: %v", err)
+	}
+	checkPending("CancelGroup", cancelGroupGID, 3)
+
+	// 4. CancelPointer while 1-slot pool is full -> stages pending F.
+	cancelPtrGID := makeGroupIDWithTS(baseMS, 5)
+	expectedGIDs[cancelPtrGID] = 0
+	_, _ = armRun(ptrCancelPtr, cancelPtrGID, "op-cancel-pointer")
+	if err := tbl.CancelPointer(ctx, ptrCancelPtr); err != nil {
+		t.Fatalf("CancelPointer: %v", err)
+	}
+	checkPending("CancelPointer", cancelPtrGID, 4)
+
+	// 5. BulkCancel while 1-slot pool is full -> stages pending F.
+	bulkTS := baseMS + 50_000
+	bulkGID := makeGroupIDWithTS(bulkTS, 6)
+	expectedGIDs[bulkGID] = 0
+	_, _ = armRun(ptrBulk, bulkGID, "op-bulk-cancel")
+	if err := tbl.BulkCancel(ctx, queue.BulkCancelReq{
+		GroupScope: sc.L4,
+		StartMS:    bulkTS - 1,
+		EndMS:      bulkTS + 1,
+	}); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
+	}
+	checkPending("BulkCancel", bulkGID, 5)
+
+	// 6. MutateItemByID(Delete) while 1-slot pool is full -> stages pending F.
+	mutateDelGID := makeGroupIDWithTS(baseMS, 7)
+	expectedGIDs[mutateDelGID] = 0
+	mdKey, _ := armRun(ptrMain, mutateDelGID, "op-mutate-delete")
+	if err := tbl.MutateItemByID(ctx, queue.MutateItemByIDReq{
+		ItemIDHash: mdKey,
+		Delete:     true,
+	}); err != nil {
+		t.Fatalf("MutateItemByID(Delete): %v", err)
+	}
+	checkPending("MutateItemByID(Delete)", mutateDelGID, 6)
+
+	// Drain all 7 finalize jobs (1 initially hot + 6 pending) via ClaimBatch + AckLease.
+	drained := 0
+	for drained < len(expectedGIDs) {
+		clF, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:    ptrFin,
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			ClientID:   "w-drain",
+		})
+		if err != nil || len(clF.Items) != 1 {
+			t.Fatalf("ClaimBatch F at drained=%d: items=%+v err=%v", drained, clF.Items, err)
+		}
+		f := clF.Items[0]
+		if _, ok := expectedGIDs[f.GroupID]; !ok {
+			t.Fatalf("unexpected finalize GroupID %x", f.GroupID)
+		}
+		expectedGIDs[f.GroupID]++
+		if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash: f.ItemIDHash,
+			LeaseToken: f.LeaseToken,
+			ClientID:   "w-drain",
+		}); err != nil {
+			t.Fatalf("AckLease F %x: %v", f.GroupID, err)
+		}
+		drained++
+	}
+	for gid, cnt := range expectedGIDs {
+		if cnt != 1 {
+			t.Fatalf("run %x finalized %d times, want 1", gid, cnt)
+		}
+	}
+	if tbl.PendingFinalizeCount() != 0 || tbl.FinalizePoolAllocatedBytes() != 0 || len(tbl.RunTrackerSnapshot()) != 0 {
+		t.Fatalf("expected clean quiescence: pending=%d pool=%d runs=%d",
+			tbl.PendingFinalizeCount(), tbl.FinalizePoolAllocatedBytes(), len(tbl.RunTrackerSnapshot()))
 	}
 	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
-		t.Fatalf("VerifyRunTrackerInvariants after WAL replay recovery: %v", err)
+		t.Fatalf("final VerifyRunTrackerInvariants: %v", err)
 	}
-	clF, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
-		Pointer:    queue.FinalizePointer(sc),
-		MaxItems:   1,
-		LeaseTTLMS: 10_000,
-		ClientID:   "wf-b3",
-	})
-	if err != nil || len(clF.Items) != 1 || clF.Items[0].ItemIDHash != queue.FinalizeItemKey(runID) {
-		t.Fatalf("expected F claimable after B3 WAL replay recovery, got items=%+v err=%v", clF.Items, err)
+	if err := tbl.CheckRunTrackerAgainstTable(ctx); err != nil {
+		t.Fatalf("final CheckRunTrackerAgainstTable: %v", err)
 	}
 }
 
@@ -2198,39 +2268,47 @@ func TestAuditT2P1_2_ParkBucketExemptsFinalizePointer(t *testing.T) {
 
 // these cases cover arena close, the adaptive hot-item limit, and cold finalize
 // jobs during cancellation.
-//   - Arena.Close() resets finalizeReserved to 0.
-//   - Table.AdaptiveKHot() accounts for FinalizeReservedBytes().
+//   - Arena.Close() resets FinalizeAllocatedBytes and FinalizeAllocatedChunks to 0.
+//   - Table.AdaptiveKHot() depends strictly on user-data Arena.AllocatedBytes()
+//     and is unaffected by live finalize pool allocations.
 //   - CancelItem with zero Pointer & zero GroupID on a cold-spilled F
 //     does NOT pollute tombstones.items.
-func TestAuditP2_ArenaCloseAdaptiveKHotColdCancelF(t *testing.T) {
+func TestArenaCloseAdaptiveKHotColdCancelF(t *testing.T) {
 	ctx := context.Background()
 
-	// Arena.Close() resets finalizeReserved.
+	// Arena.Close() resets finalizeAllocated and finalizeChunks.
 	fSize := finalizeArenaAllocBytes()
-	a := NewArena(fSize*10, false)
-	if !a.TryReserveFinalizeBytes(fSize * 3) {
-		t.Fatal("TryReserveFinalizeBytes failed")
+	a := NewArenaWithFinalizePool(40<<10, fSize*10, false)
+	for i := 0; i < 3; i++ {
+		idBuf := queue.FinalizeItemIDBuf(makeGroupIDWithTS(1000, uint64(i+1)))
+		if _, _, err := a.AllocPackedFinalizeItem(idBuf[:]); err != nil {
+			t.Fatalf("AllocPackedFinalizeItem %d: %v", i, err)
+		}
 	}
-	if got := a.FinalizeReservedBytes(); got != fSize*3 {
-		t.Fatalf("want FinalizeReservedBytes=%d, got %d", fSize*3, got)
+	if got := a.FinalizeAllocatedBytes(); got != fSize*3 {
+		t.Fatalf("want FinalizeAllocatedBytes=%d, got %d", fSize*3, got)
 	}
 	if err := a.Close(); err != nil {
 		t.Fatalf("Arena.Close: %v", err)
 	}
-	if got := a.FinalizeReservedBytes(); got != 0 {
-		t.Fatalf("Arena.Close must reset finalizeReserved to 0, got %d", got)
+	if got := a.FinalizeAllocatedBytes(); got != 0 {
+		t.Fatalf("Arena.Close must reset finalizeAllocated to 0, got %d", got)
+	}
+	if got := a.FinalizeAllocatedChunks(); got != 0 {
+		t.Fatalf("Arena.Close must reset finalizeChunks to 0, got %d", got)
 	}
 
-	// AdaptiveKHot includes FinalizeReservedBytes.
+	// AdaptiveKHot ignores finalize pool allocations and depends only on user-data AllocatedBytes().
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	logK := NewLocalLog()
 	tblK, err := NewTable(TableOptions{
-		VShard:          1,
-		Log:             logK,
-		Clock:           clk,
-		MaxHotDRAMBytes: fSize * 10,
-		MinKHot:         1,
-		MaxKHot:         64,
+		VShard:               1,
+		Log:                  logK,
+		Clock:                clk,
+		MaxHotDRAMBytes:      fSize * 10,
+		FinalizePoolMaxBytes: fSize * 10,
+		MinKHot:              1,
+		MaxKHot:              64,
 	})
 	if err != nil {
 		t.Fatalf("NewTable tblK: %v", err)
@@ -2238,10 +2316,15 @@ func TestAuditP2_ArenaCloseAdaptiveKHotColdCancelF(t *testing.T) {
 	logK.BindTable(tblK)
 	defer func() { _ = tblK.Close() }()
 	baseK := tblK.AdaptiveKHot()
-	tblK.arena.AddFinalizeReserved(fSize * 10) // 100% of MaxHotDRAMBytes reserved for F
-	pressuredK := tblK.AdaptiveKHot()
-	if pressuredK >= baseK || pressuredK != 1 {
-		t.Fatalf("AdaptiveKHot must drop to minKHot=1 under FinalizeReservedBytes pressure: base=%d pressured=%d", baseK, pressuredK)
+	for i := 0; i < 10; i++ {
+		idBuf := queue.FinalizeItemIDBuf(makeGroupIDWithTS(1000, uint64(100+i)))
+		if _, _, err := tblK.arena.AllocPackedFinalizeItem(idBuf[:]); err != nil {
+			t.Fatalf("AllocPackedFinalizeItem %d: %v", i, err)
+		}
+	}
+	afterFinK := tblK.AdaptiveKHot()
+	if afterFinK != baseK {
+		t.Fatalf("AdaptiveKHot must be unaffected by finalize pool allocations: base=%d after=%d", baseK, afterFinK)
 	}
 
 	// CancelItem(zero Pointer, zero GroupID) on cold-spilled F must not pollute tombstones.items.

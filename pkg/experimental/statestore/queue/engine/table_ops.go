@@ -382,6 +382,12 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		return resp, nil
 	}
 
+	// Materialize pending finalize jobs before inspecting an empty or sparse
+	// FinalizePointer so explicit ClaimBatch(FinalizePointer) drains smoothly.
+	if queue.IsFinalizePointer(req.Pointer) && t.PendingFinalizeCount() > 0 {
+		_, _ = t.MaterializePendingFinalizes(max(req.MaxItems, 64))
+	}
+
 	// 0. On-demand hydration and eviction pin for evicted or unhydrated-delta
 	//    pointers (off cmu and st.mu) before L0 promotion and cold refill so
 	//    concurrent eviction or spilling cannot race ptr mid-claim.
@@ -716,45 +722,10 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	// keep st.mu locked unnecessarily.
 	st.mu.Unlock()
 
-	// a claim that is not provisional tracks a FinalizeOnEmpty run in apply,
-	// which adds F's reservation with no arena limit check.  this is the only
-	// limit check.  the batch stops before the first job that does not fit.
-	var reservedFinalize int64
-	if !req.Provisional {
-		mutOff := len(muts) - len(claimed)
-		var optIn map[[16]byte]struct{}
-		for i := range claimed {
-			c := &claimed[i]
-			if c.Flags&queue.ItemFlagFinalizeOnEmpty == 0 || c.Flags&queue.ItemFlagFinalize != 0 || t.runs.HasFinalizeOnEmpty(c.GroupID) {
-				continue
-			}
-			if _, dup := optIn[c.GroupID]; dup {
-				continue
-			}
-			n, rErr := t.reserveArenaBytes(finalizeArenaAllocBytes())
-			if rErr != nil {
-				if i == 0 {
-					t.arena.ReleaseReserved(reservedFinalize)
-					return queue.ClaimBatchResp{}, rErr
-				}
-				claimed = claimed[:i]
-				muts = muts[:mutOff+i]
-				break
-			}
-			reservedFinalize += n
-			if optIn == nil {
-				optIn = make(map[[16]byte]struct{})
-			}
-			optIn[c.GroupID] = struct{}{}
-		}
-	}
-
 	rec, err := t.prepareOverlayRec(muts, true)
 	if err != nil {
-		t.arena.ReleaseReserved(reservedFinalize)
 		return queue.ClaimBatchResp{}, err
 	}
-	rec.reservedArenaBytes.Store(reservedFinalize)
 	sim.BuggifyYield("queue.claim.before_stage")
 
 	st.mu.Lock()
@@ -901,17 +872,6 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 		}
 	}
 
-	// this is the only arena limit check for F's reservation.  apply adds the
-	// reservation with no check, so every replica applies the same confirm.
-	var reservedFinalize int64
-	if req.Confirm && cur.Flags&queue.ItemFlagFinalizeOnEmpty != 0 && cur.Flags&queue.ItemFlagFinalize == 0 && !t.runs.HasFinalizeOnEmpty(cur.GroupID) {
-		var rErr error
-		reservedFinalize, rErr = t.reserveArenaBytes(finalizeArenaAllocBytes())
-		if rErr != nil {
-			return 0, rErr
-		}
-	}
-
 	leaseExpiresAt := nowMS + req.NewLeaseTTLMS
 	mut := Mutation{
 		Op:             OpExtendLease,
@@ -922,10 +882,8 @@ func (t *Table) ExtendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 	}
 	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
 	if err != nil {
-		t.arena.ReleaseReserved(reservedFinalize)
 		return 0, err
 	}
-	rec.reservedArenaBytes.Store(reservedFinalize)
 	s, err := t.stagePreparedLocked(rec)
 	if err != nil {
 		return 0, err
@@ -1376,6 +1334,9 @@ func (t *Table) Requeue(ctx context.Context, req queue.RequeueReq) error {
 	if req.ReplacePayload {
 		ok = t.inProg.WithValidatedEntry(req.ItemIDHash, req.LeaseToken, func(e InProgEntry) {
 			cur = e
+			if e.Flags&queue.ItemFlagFinalize != 0 {
+				return
+			}
 			if idB, ckB, _, rErr := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen); rErr == nil {
 				newPacked := packedItemSize(idB, ckB, req.Payload)
 				extraArena = arenaChunkBytes(newPacked) - arenaChunkBytes(int(e.EncodedLen))
@@ -1387,6 +1348,9 @@ func (t *Table) Requeue(ctx context.Context, req queue.RequeueReq) error {
 	if !ok {
 		t.telemetry.RecordStaleTokenReject(nowMS, req.ClientID)
 		return queue.ErrInvalidLease
+	}
+	if req.ReplacePayload && cur.Flags&queue.ItemFlagFinalize != 0 {
+		return fmt.Errorf("statestore/queue: Requeue cannot replace payload of finalize job: %w", queue.ErrInvalidArg)
 	}
 	if req.NewPointer != nil {
 		if cur.Flags&queue.ItemFlagFinalize != 0 {
@@ -1799,12 +1763,18 @@ func (t *Table) MutateItemByID(ctx context.Context, req queue.MutateItemByIDReq)
 	if !req.Delete && !req.HasAtMS && !req.ResetAttempt {
 		return queue.ErrInvalidArg
 	}
+	if t.pendingFinalizes.HasItemKey(req.ItemIDHash) {
+		return queue.ErrNotFound
+	}
 
 	const maxMutateRetries = 16
 	for attempt := 0; attempt < maxMutateRetries; attempt++ {
 		cur, curMutLSN, err := t.getItemWithMutLSN(ctx, req.ItemIDHash)
 		if err != nil {
 			return err
+		}
+		if cur.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(cur.Pointer) {
+			return queue.ErrNotFound
 		}
 		if req.UnleasedOnly && (cur.InProgress || cur.Location == queue.ItemLocInProg) {
 			return queue.ErrItemLeased

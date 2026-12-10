@@ -120,6 +120,9 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 			if m.Op != OpClaim {
 				continue
 			}
+			if queue.IsFinalizePointer(m.Pointer) || m.Flags&queue.ItemFlagFinalize != 0 {
+				continue
+			}
 			if t.scopeCtrl.IsPointerPaused(m.Pointer) {
 				continue
 			}
@@ -341,58 +344,6 @@ func (t *Table) applyReleaseSingletonLocked(m *Mutation, out *applyOutcome) {
 	}
 }
 
-type preallocFinalize struct {
-	spec   FinalizeSpec
-	handle ArenaHandle
-	encLen uint32
-}
-
-// preallocFinalizeSpecs allocates arena chunks and ensures GroupJobTracker
-// capacity for every predicted FinalizeSpec BEFORE any queue or runTracker
-// state is mutated.  if any allocation fails, all already-allocated chunks are
-// freed and the error is returned with zero state modified.
-func (t *Table) preallocFinalizeSpecs(specs []FinalizeSpec) ([]preallocFinalize, error) {
-	if len(specs) == 0 {
-		return nil, nil
-	}
-	t.trackerMu.Lock()
-	growErr := t.tracker.EnsureCapacity(len(specs))
-	t.trackerMu.Unlock()
-	if growErr != nil {
-		return nil, growErr
-	}
-	out := make([]preallocFinalize, 0, len(specs))
-	for i := range specs {
-		idBuf := queue.FinalizeItemIDBuf(specs[i].GroupID)
-		h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
-		if err != nil {
-			t.freePreallocFinalize(out)
-			if errors.Is(err, errArenaOutOfMemory) {
-				return nil, queue.ErrArenaFull
-			}
-			return nil, err
-		}
-		out = append(out, preallocFinalize{
-			spec:   specs[i],
-			handle: h,
-			encLen: encLen,
-		})
-	}
-	return out, nil
-}
-
-// freePreallocFinalize frees any unconsumed pre-allocated finalize chunks and
-// restores the finalizeReserved bytes consumed by AllocPackedFinalizeItem.
-func (t *Table) freePreallocFinalize(pre []preallocFinalize) {
-	for i := range pre {
-		if pre[i].handle != InvalidArenaHandle {
-			_ = t.arena.Free(pre[i].handle)
-			t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
-			pre[i].handle = InvalidArenaHandle
-		}
-	}
-}
-
 // ErrRunTrackerCorrupt marks an apply step that found the run tracker and the
 // queue out of agreement after the op had already changed state.
 var ErrRunTrackerCorrupt = errors.New("statestore/queue: run tracker corrupt")
@@ -427,71 +378,237 @@ func (t *Table) recordRunTrackerAnomaly(kind uint8, groupID [16]byte, err error)
 	}
 }
 
-// commitPreallocFinalizeSpecsLocked inserts queue-generated finalize jobs F
-// using chunks already allocated by preallocFinalizeSpecs.  a spec with no
-// chunk gets one from F's reservation with no arena limit check.  if that
-// allocation fails, the run keeps Finalizing set with no F, so the shard
-// records a fatal error.  the caller locks cmu and must not lock any
-// QueueStripe or QueueTracker.
-func (t *Table) commitPreallocFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec, pre []preallocFinalize) {
-	defer t.freePreallocFinalize(pre)
+// commitFinalizeSpecsLocked materializes queue-generated finalize jobs F into
+// FinalizePointer.hw whenever the dedicated 64-byte finalize pool has headroom,
+// and durably stages any overflow into t.pendingFinalizes so apply never stalls
+// with ErrArenaFull even when a wide cancel exceeds FinalizePoolMaxBytes.
+// The caller locks cmu and must not lock any QueueStripe or QueueTracker.
+func (t *Table) commitFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []FinalizeSpec) {
 	if len(specs) == 0 {
 		return
 	}
 	if nowMS <= 0 {
 		nowMS = t.lastAppliedNowMS.Load()
 	}
-	var byGID map[[16]byte]int
-	if len(pre) > 1 {
-		byGID = make(map[[16]byte]int, len(pre))
-		for i := range pre {
-			if pre[i].handle != InvalidArenaHandle {
-				byGID[pre[i].spec.GroupID] = i
+	for i := range specs {
+		spec := specs[i]
+		if t.pendingFinalizes.Has(spec.GroupID) || t.finalizeMaterializedInMemory(spec.GroupID) {
+			t.recordRunTrackerAnomaly(RunTrackerAnomalyDuplicateFinalize, spec.GroupID, fmt.Errorf("finalize job of run %x is already live", spec.GroupID))
+			continue
+		}
+		if t.pendingFinalizes.Len() == 0 {
+			idBuf := queue.FinalizeItemIDBuf(spec.GroupID)
+			h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
+			if err == nil {
+				t.trackerMu.Lock()
+				growErr := t.tracker.EnsureCapacity(1)
+				t.trackerMu.Unlock()
+				if growErr == nil {
+					t.insertFinalizeItemLocked(lsn, nowMS, spec, h, encLen)
+					continue
+				}
+				_ = t.arena.Free(h)
 			}
+		}
+		pe := PendingFinalizeEntry{
+			GroupID:    spec.GroupID,
+			Scope:      spec.Scope,
+			EnqueueLSN: lsn,
+			AtMS:       nowMS,
+		}
+		if t.pendingFinalizes.PushBack(pe) {
+			t.runs.SetPendingFinalize(spec.GroupID, true)
 		}
 	}
-	for i := range specs {
-		idx := -1
-		if byGID != nil {
-			if j, ok := byGID[specs[i].GroupID]; ok {
-				idx = j
-				delete(byGID, specs[i].GroupID)
-			}
-		} else if len(pre) == 1 && pre[0].handle != InvalidArenaHandle && pre[0].spec.GroupID == specs[i].GroupID {
-			idx = 0
+	if t.pendingFinalizes.Len() > 0 && t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes() {
+		t.materializePendingFinalizesLocked(len(specs))
+	}
+}
+
+// MaterializePendingFinalizes drains up to maxBatch pending finalize entries
+// from t.pendingFinalizes into FinalizePointer.hw as 64-byte finalize pool
+// slots become available, emitting ReadyEventReady transitions for ClaimWork.
+func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
+	if t.closed.Load() {
+		return 0, queue.ErrClosed
+	}
+	if t.pendingFinalizes.Len() == 0 {
+		return 0, nil
+	}
+	if t.arena.FinalizeAvailableBytes() < finalizeArenaAllocBytes() {
+		return 0, nil
+	}
+	t.cmu.Lock()
+	defer t.unlockCommit()
+	if t.closed.Load() {
+		return 0, queue.ErrClosed
+	}
+	return t.materializePendingFinalizesLocked(maxBatch), nil
+}
+
+// materializePendingFinalizesLocked streams up to maxBatch pending finalize
+// entries into FinalizePointer.hw while finalize pool headroom is available.
+// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+func (t *Table) materializePendingFinalizesLocked(maxBatch int) int {
+	if maxBatch <= 0 {
+		maxBatch = 256
+	}
+	materialized := 0
+	for materialized < maxBatch {
+		pe, ok := t.pendingFinalizes.PeekFront()
+		if !ok {
+			break
 		}
-		var h ArenaHandle
-		var encLen uint32
-		if idx >= 0 {
-			h, encLen = pre[idx].handle, pre[idx].encLen
-			pre[idx].handle = InvalidArenaHandle
-		} else {
-			t.finalizePreallocMisses.Add(1)
-			t.recordRunTrackerAnomaly(RunTrackerAnomalyPreallocMiss, specs[i].GroupID, errors.New("finalize job had no pre-allocated arena chunk"))
-			idBuf := queue.FinalizeItemIDBuf(specs[i].GroupID)
-			var err error
-			h, encLen, err = t.arena.AllocPackedFinalizeItem(idBuf[:])
-			if err != nil {
-				// the run is Finalizing, so its reservation is spent even
-				// though no F exists.
-				t.arena.AddFinalizeReserved(-finalizeArenaAllocBytes())
-				t.recordRunTrackerFatal(fmt.Errorf("no arena chunk for the finalize job of run %x: %v", specs[i].GroupID, err))
+		idBuf := queue.FinalizeItemIDBuf(pe.GroupID)
+		h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
+		if err != nil {
+			break
+		}
+		t.trackerMu.Lock()
+		growErr := t.tracker.EnsureCapacity(1)
+		t.trackerMu.Unlock()
+		if growErr != nil {
+			_ = t.arena.Free(h)
+			break
+		}
+		popped, ok := t.pendingFinalizes.PopFront()
+		if !ok || popped.GroupID != pe.GroupID {
+			_ = t.arena.Free(h)
+			break
+		}
+		t.runs.SetPendingFinalize(popped.GroupID, false)
+		t.insertFinalizeItemLocked(popped.EnqueueLSN, popped.AtMS, FinalizeSpec{
+			GroupID: popped.GroupID,
+			Scope:   popped.Scope,
+		}, h, encLen)
+		materialized++
+	}
+	return materialized
+}
+
+const maxSpillHotFinalizeProbes = 64
+
+// spillOneHotFinalizeLocked evicts one unleased, unmodified hot finalize job F
+// from FinalizePointer.hw back to the front of t.pendingFinalizes to free one
+// 64-byte finalize pool slot for a committed follower OpClaim(F). Probes are
+// capped at maxSpillHotFinalizeProbes total entries examined across stripes; on
+// exhaustion callers fall back immediately to AllocPackedFinalizeItemForce.
+// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, excludeGID [16]byte) bool {
+	probes := 0
+	spillFromPSLocked := func(st *stripe, ptr queue.PointerKey, ps *pointerState) bool {
+		var cand hotEntry
+		var found bool
+		ps.hw.ForEachReverse(func(e hotEntry) bool {
+			probes++
+			if e.Flags&queue.ItemFlagFinalize == 0 || e.GroupID == excludeGID {
+				return probes < maxSpillHotFinalizeProbes
+			}
+			if e.Attempt != 0 || e.ScavengeCount != 0 || e.ProvisionalExpiries != 0 || e.LastMutLSN > e.EnqueueLSN {
+				return probes < maxSpillHotFinalizeProbes
+			}
+			if _, pending := st.pendingClaims[e.ItemIDHash]; pending {
+				return probes < maxSpillHotFinalizeProbes
+			}
+			cand = e
+			found = true
+			return false
+		})
+		if !found {
+			return false
+		}
+		oldDepth := ps.backlog()
+		deleted, ok := ps.hw.DeleteByID(cand.ItemIDHash)
+		if !ok {
+			return false
+		}
+		t.hotItemCount.Add(-1)
+		t.backlogSize.Add(-1)
+		t.trackerMu.Lock()
+		t.tracker.RemoveItem(deleted.ItemIDHash)
+		t.trackerMu.Unlock()
+		_ = t.arena.Free(deleted.ArenaHandle)
+		pe := PendingFinalizeEntry{
+			GroupID:    deleted.GroupID,
+			Scope:      ptr.Scope,
+			EnqueueLSN: deleted.EnqueueLSN,
+			AtMS:       deleted.AtMS,
+		}
+		if t.pendingFinalizes.PushFront(pe) {
+			t.runs.SetPendingFinalize(deleted.GroupID, true)
+		}
+		var events []queue.ReadyEvent
+		newDepth := ps.backlog()
+		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
+		st.mu.Unlock()
+		t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+		t.emitEvents(events)
+		return true
+	}
+
+	if queue.IsFinalizePointer(preferredPtr) {
+		st := t.stripeOf(preferredPtr)
+		st.mu.Lock()
+		if ps := st.ptrs[preferredPtr]; ps != nil && ps.hw.Len() > 0 {
+			if spillFromPSLocked(st, preferredPtr, ps) {
+				return true
+			}
+		}
+		st.mu.Unlock()
+	}
+
+	tryStripe := func(idx int) bool {
+		if probes >= maxSpillHotFinalizeProbes {
+			return false
+		}
+		st := &t.stripes[idx]
+		st.mu.Lock()
+		for ptr, ps := range st.ptrs {
+			if probes >= maxSpillHotFinalizeProbes {
+				break
+			}
+			if ptr == preferredPtr {
 				continue
 			}
+			if !queue.IsFinalizePointer(ptr) || ps.hw.Len() == 0 {
+				probes++
+				continue
+			}
+			if spillFromPSLocked(st, ptr, ps) {
+				return true
+			}
 		}
-		t.insertFinalizeItemLocked(lsn, nowMS, specs[i], h, encLen)
+		st.mu.Unlock()
+		return false
 	}
+
+	prefIdx := -1
+	if queue.IsFinalizePointer(preferredPtr) {
+		prefIdx = int(preferredPtr.StripeIndex())
+		if tryStripe(prefIdx) {
+			return true
+		}
+	}
+	for i := 0; i < queue.StripeCount && probes < maxSpillHotFinalizeProbes; i++ {
+		if i == prefIdx {
+			continue
+		}
+		if tryStripe(i) {
+			return true
+		}
+	}
+	return false
 }
 
 // insertFinalizeItemLocked inserts a finalize job F into its dedicated
 // FinalizePointer using an already-allocated (or reused from F_1) arena handle.
-// it never allocates arena bytes.  the caller has already set Finalizing on
-// the run.  a GroupJobTracker failure records a fatal shard error and frees h.
-// an F that is already in the hot window is an anomaly, and h is freed.
+// it never allocates arena bytes and preserves atMS verbatim (creation sites
+// resolve nowMS <= 0 beforehand so materialization from pendingFinalizes keeps
+// the original AtMS).  the caller has already set Finalizing on the run.  a
+// GroupJobTracker failure records a fatal shard error and frees h.  an F that
+// is already in the hot window is an anomaly, and h is freed.
 func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec, h ArenaHandle, encLen uint32) {
-	if atMS <= 0 {
-		atMS = t.lastAppliedNowMS.Load()
-	}
 	ptr := queue.FinalizePointer(spec.Scope)
 	itemKey := queue.FinalizeItemKey(spec.GroupID)
 
@@ -806,37 +923,6 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 	// passes through 0 and singleton locks are never transiently dropped.
 	deferRunRemove := ackEntry.Flags&queue.ItemFlagFinalize != 0 ||
 		t.runs.CommitLeaseKeepsRunAlive(ackMut.ItemIDHash, succs)
-	var preFin []preallocFinalize
-	if deferRunRemove && ackEntry.Flags&queue.ItemFlagFinalize == 0 {
-		// only pre-allocate defensively if every keeping-alive successor
-		// shares ackMut.ItemIDHash (so OnItemRemoved could still hit 0).
-		distinctKeeper := false
-		for i := range succs {
-			if succs[i].ItemIDHash != ackMut.ItemIDHash &&
-				succs[i].GroupID == ackEntry.GroupID &&
-				succs[i].Pointer.Scope.L4 == ackEntry.Pointer.Scope.L4 &&
-				succs[i].Flags&queue.ItemFlagFinalize == 0 {
-				distinctKeeper = true
-				break
-			}
-		}
-		if !distinctKeeper {
-			if spec, need := t.runs.PeekFinalizeOnItemRemoved(ackMut.ItemIDHash); need {
-				var preErr error
-				preFin, preErr = t.preallocFinalizeSpecs([]FinalizeSpec{spec})
-				if preErr != nil {
-					for _, h := range handles {
-						_ = t.arena.Free(h)
-					}
-					if out != nil {
-						out.err = preErr
-					}
-					return preErr
-				}
-				defer t.freePreallocFinalize(preFin)
-			}
-		}
-	}
 	acked, ackedPtr, keptFinHandle, keptFinLen, ackErr := t.applyAckLeaseLocked(lsn, ackMut, true, deferRunRemove)
 	if ackErr != nil {
 		for _, h := range handles {
@@ -871,19 +957,25 @@ func (t *Table) applyCommitLeaseLocked(lsn uint64, muts []Mutation, out *applyOu
 			rearmed, reEnqueue := t.runs.OnFinalizeAcked(ackEntry.GroupID)
 			if reEnqueue != nil {
 				t.finalizeRearms.Add(1)
-				t.insertFinalizeItemLocked(lsn, ackMut.NowMS, *reEnqueue, keptFinHandle, keptFinLen)
+				reAtMS := ackMut.NowMS
+				if reAtMS <= 0 {
+					reAtMS = t.lastAppliedNowMS.Load()
+				}
+				t.insertFinalizeItemLocked(lsn, reAtMS, *reEnqueue, keptFinHandle, keptFinLen)
 			} else {
 				if keptFinHandle != InvalidArenaHandle {
 					_ = t.arena.Free(keptFinHandle)
 				}
 				if rearmed {
 					t.finalizeRearms.Add(1)
-					t.arena.AddFinalizeReserved(finalizeArenaAllocBytes())
+				}
+				if t.pendingFinalizes.Len() > 0 {
+					t.materializePendingFinalizesLocked(16)
 				}
 			}
 		} else {
 			toFin := t.runs.OnItemRemoved(ackMut.ItemIDHash)
-			t.commitPreallocFinalizeSpecsLocked(lsn, ackMut.NowMS, toFin, preFin)
+			t.commitFinalizeSpecsLocked(lsn, ackMut.NowMS, toFin)
 		}
 	}
 	ackSt := t.stripeOf(ackedPtr)

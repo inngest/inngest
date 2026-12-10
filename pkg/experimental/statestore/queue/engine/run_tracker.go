@@ -6,15 +6,261 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 )
 
-// finalizeArenaAllocBytes returns the exact off-heap arena chunk bytes consumed
-// by a payload-free queue-generated finalize job F.
+// finalizeArenaAllocBytes returns the exact off-heap finalize slab chunk bytes
+// consumed by a payload-free queue-generated finalize job F (64 bytes).
 func finalizeArenaAllocBytes() int64 {
-	return arenaChunkBytes(packedItemHeaderLen + 24)
+	return int64(arenaFinalizeChunkSize)
+}
+
+// PendingFinalizeEntry represents a finalized run's deferred F job waiting for
+// a free 64-byte slot in the finalize arena pool before being materialized into
+// FinalizePointer.hw.
+type PendingFinalizeEntry struct {
+	GroupID    [16]byte
+	Scope      queue.ScopePath
+	EnqueueLSN uint64
+	AtMS       int64
+}
+
+type pendingFinalizeNode struct {
+	entry PendingFinalizeEntry
+	prev  *pendingFinalizeNode
+	next  *pendingFinalizeNode
+}
+
+// pendingFinalizeQueue is a FIFO queue with O(1) push, front pop, lookup, and
+// targeted pop-by-GroupID. mu is a strict leaf RWMutex (never acquires any
+// other lock).
+type pendingFinalizeQueue struct {
+	mu        sync.RWMutex
+	head      *pendingFinalizeNode
+	tail      *pendingFinalizeNode
+	byGID     map[[16]byte]*pendingFinalizeNode
+	byItemKey map[queue.ItemKey]*pendingFinalizeNode
+	count     atomic.Int64
+}
+
+func newPendingFinalizeQueue() *pendingFinalizeQueue {
+	return &pendingFinalizeQueue{
+		byGID:     make(map[[16]byte]*pendingFinalizeNode),
+		byItemKey: make(map[queue.ItemKey]*pendingFinalizeNode),
+	}
+}
+
+func (q *pendingFinalizeQueue) Len() int {
+	return int(q.count.Load())
+}
+
+func (q *pendingFinalizeQueue) Has(gid [16]byte) bool {
+	if q.count.Load() == 0 {
+		return false
+	}
+	q.mu.RLock()
+	_, ok := q.byGID[gid]
+	q.mu.RUnlock()
+	return ok
+}
+
+func (q *pendingFinalizeQueue) HasItemKey(key queue.ItemKey) bool {
+	if q.count.Load() == 0 {
+		return false
+	}
+	q.mu.RLock()
+	_, ok := q.byItemKey[key]
+	q.mu.RUnlock()
+	return ok
+}
+
+func (q *pendingFinalizeQueue) PushBack(e PendingFinalizeEntry) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, dup := q.byGID[e.GroupID]; dup {
+		return false
+	}
+	n := &pendingFinalizeNode{entry: e, prev: q.tail}
+	if q.tail != nil {
+		q.tail.next = n
+	} else {
+		q.head = n
+	}
+	q.tail = n
+	q.byGID[e.GroupID] = n
+	q.byItemKey[queue.FinalizeItemKey(e.GroupID)] = n
+	q.count.Add(1)
+	return true
+}
+
+func (q *pendingFinalizeQueue) PushFront(e PendingFinalizeEntry) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, dup := q.byGID[e.GroupID]; dup {
+		return false
+	}
+	n := &pendingFinalizeNode{entry: e, next: q.head}
+	if q.head != nil {
+		q.head.prev = n
+	} else {
+		q.tail = n
+	}
+	q.head = n
+	q.byGID[e.GroupID] = n
+	q.byItemKey[queue.FinalizeItemKey(e.GroupID)] = n
+	q.count.Add(1)
+	return true
+}
+
+func (q *pendingFinalizeQueue) PeekFront() (PendingFinalizeEntry, bool) {
+	if q.count.Load() == 0 {
+		return PendingFinalizeEntry{}, false
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.head == nil {
+		return PendingFinalizeEntry{}, false
+	}
+	return q.head.entry, true
+}
+
+func (q *pendingFinalizeQueue) PeekByGroupID(gid [16]byte) (PendingFinalizeEntry, bool) {
+	if q.count.Load() == 0 {
+		return PendingFinalizeEntry{}, false
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	n, ok := q.byGID[gid]
+	if !ok {
+		return PendingFinalizeEntry{}, false
+	}
+	return n.entry, true
+}
+
+func (q *pendingFinalizeQueue) unlinkLocked(n *pendingFinalizeNode) PendingFinalizeEntry {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		q.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		q.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+	delete(q.byGID, n.entry.GroupID)
+	delete(q.byItemKey, queue.FinalizeItemKey(n.entry.GroupID))
+	q.count.Add(-1)
+	return n.entry
+}
+
+func (q *pendingFinalizeQueue) PopFront() (PendingFinalizeEntry, bool) {
+	if q.count.Load() == 0 {
+		return PendingFinalizeEntry{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.head == nil {
+		return PendingFinalizeEntry{}, false
+	}
+	return q.unlinkLocked(q.head), true
+}
+
+func (q *pendingFinalizeQueue) PopByGroupID(gid [16]byte) (PendingFinalizeEntry, bool) {
+	if q.count.Load() == 0 {
+		return PendingFinalizeEntry{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n, ok := q.byGID[gid]
+	if !ok {
+		return PendingFinalizeEntry{}, false
+	}
+	return q.unlinkLocked(n), true
+}
+
+func (q *pendingFinalizeQueue) Snapshot() []PendingFinalizeEntry {
+	if q.count.Load() == 0 {
+		return nil
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if len(q.byGID) == 0 {
+		return nil
+	}
+	out := make([]PendingFinalizeEntry, 0, len(q.byGID))
+	for cur := q.head; cur != nil; cur = cur.next {
+		out = append(out, cur.entry)
+	}
+	return out
+}
+
+func (q *pendingFinalizeQueue) SnapshotLimit(limit int) (entries []PendingFinalizeEntry, total int) {
+	if q.count.Load() == 0 {
+		return nil, 0
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	total = len(q.byGID)
+	if total == 0 {
+		return nil, 0
+	}
+	n := total
+	if limit > 0 && n > limit {
+		n = limit
+	}
+	out := make([]PendingFinalizeEntry, 0, n)
+	for cur := q.head; cur != nil && len(out) < n; cur = cur.next {
+		out = append(out, cur.entry)
+	}
+	return out, total
+}
+
+func (q *pendingFinalizeQueue) Clear() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.head = nil
+	q.tail = nil
+	q.byGID = make(map[[16]byte]*pendingFinalizeNode)
+	q.byItemKey = make(map[queue.ItemKey]*pendingFinalizeNode)
+	q.count.Store(0)
+}
+
+func (q *pendingFinalizeQueue) VerifyInvariants() error {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	var seen int
+	var prev *pendingFinalizeNode
+	for cur := q.head; cur != nil; cur = cur.next {
+		if cur.prev != prev {
+			return fmt.Errorf("pendingFinalizeQueue prev link mismatch at %x", cur.entry.GroupID)
+		}
+		if got, ok := q.byGID[cur.entry.GroupID]; !ok || got != cur {
+			return fmt.Errorf("pendingFinalizeQueue byGID bijection mismatch at %x", cur.entry.GroupID)
+		}
+		itemKey := queue.FinalizeItemKey(cur.entry.GroupID)
+		if got, ok := q.byItemKey[itemKey]; !ok || got != cur {
+			return fmt.Errorf("pendingFinalizeQueue byItemKey bijection mismatch at %x", cur.entry.GroupID)
+		}
+		prev = cur
+		seen++
+		if seen > len(q.byGID) {
+			return fmt.Errorf("pendingFinalizeQueue cycle detected")
+		}
+	}
+	if prev != q.tail {
+		return fmt.Errorf("pendingFinalizeQueue tail mismatch")
+	}
+	if seen != len(q.byGID) || seen != len(q.byItemKey) || int64(seen) != q.count.Load() {
+		return fmt.Errorf("pendingFinalizeQueue count mismatch: list=%d byGID=%d byItemKey=%d atomic=%d",
+			seen, len(q.byGID), len(q.byItemKey), q.count.Load())
+	}
+	return nil
 }
 
 type singletonLockKey struct {
@@ -98,7 +344,8 @@ type trackedRun struct {
 	FinalizeOnEmpty           bool     //  1 B -> enqueue F when NormalJobs reaches 0
 	Finalizing                bool     //  1 B -> F is currently live in the queue
 	inUse                     bool     //  1 B -> true while allocated
-	SawEnqueueWhileFinalizing bool     //  1 B -> real normal-item add occurred while Finalizing (44 B flat, noscan)
+	SawEnqueueWhileFinalizing bool     //  1 B -> real normal-item add occurred while Finalizing
+	PendingFinalize           bool     //  1 B -> physical location: F is queued in Table.pendingFinalizes (excluded from digest)
 }
 
 type itemNode struct {
@@ -161,6 +408,10 @@ type runTracker struct {
 
 	// foeCount is the exact count of tracked runs with FinalizeOnEmpty.
 	foeCount uint32
+
+	// pendingFinalizeCount is the exact count of tracked runs with
+	// PendingFinalize == true (physical location only; excluded from digest).
+	pendingFinalizeCount uint32
 
 	// digest is the sum of one hash per tracked run and one hash per counted
 	// job.  it depends only on the tracked state and not on slab layout, so
@@ -383,6 +634,9 @@ func (r *runTracker) freeRunLocked(rIdx uint32) {
 	r.digest.sub(r.runDigestLocked(rIdx))
 	if run.FinalizeOnEmpty {
 		r.foeCount--
+	}
+	if run.PendingFinalize && r.pendingFinalizeCount > 0 {
+		r.pendingFinalizeCount--
 	}
 	sIdx := run.ScopeIdx
 	sl := r.scopeAt(sIdx)
@@ -690,6 +944,7 @@ func (r *runTracker) resetLocked() {
 
 	r.unfinalizedCount = 0
 	r.foeCount = 0
+	r.pendingFinalizeCount = 0
 	r.digest = trackerDigest{}
 	r.digestLSN = 0
 	r.digestAt = trackerDigest{}
@@ -729,10 +984,28 @@ func (r *runTracker) CompactIfSparse() {
 // compactRebuildLocked rebuilds every slab and map at its live size.  it
 // takes time in proportion to n log n for n live runs and jobs.
 func (r *runTracker) compactRebuildLocked() {
+	var pendingGIDs [][16]byte
+	if r.pendingFinalizeCount > 0 {
+		pendingGIDs = make([][16]byte, 0, r.pendingFinalizeCount)
+		for gid, rIdx := range r.runIdx {
+			if r.runAt(rIdx).PendingFinalize {
+				pendingGIDs = append(pendingGIDs, gid)
+			}
+		}
+	}
 	snap := r.snapshotLocked()
 	tmp := newRunTracker()
 	if err := tmp.restoreLocked(snap); err != nil {
 		return
+	}
+	for _, gid := range pendingGIDs {
+		if rIdx, ok := tmp.runIdx[gid]; ok {
+			run := tmp.runAt(rIdx)
+			if run.Finalizing && !run.PendingFinalize {
+				run.PendingFinalize = true
+				tmp.pendingFinalizeCount++
+			}
+		}
 	}
 	r.scopes = tmp.scopes
 	r.scopeFreeHead = tmp.scopeFreeHead
@@ -761,7 +1034,31 @@ func (r *runTracker) compactRebuildLocked() {
 
 	r.unfinalizedCount = tmp.unfinalizedCount
 	r.foeCount = tmp.foeCount
+	r.pendingFinalizeCount = tmp.pendingFinalizeCount
 	r.digest = tmp.digest
+}
+
+// SetPendingFinalize updates the physical-location flag indicating whether
+// groupID's finalize job F is staged in Table.pendingFinalizes. It does not
+// touch r.digest because pending vs materialized is a physical-location bit.
+func (r *runTracker) SetPendingFinalize(groupID [16]byte, pending bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rIdx, ok := r.runIdx[groupID]
+	if !ok {
+		return false
+	}
+	run := r.runAt(rIdx)
+	if run.PendingFinalize == pending {
+		return true
+	}
+	run.PendingFinalize = pending
+	if pending {
+		r.pendingFinalizeCount++
+	} else if r.pendingFinalizeCount > 0 {
+		r.pendingFinalizeCount--
+	}
+	return true
 }
 
 // UnfinalizedCount returns the number of tracked runs with
@@ -1118,98 +1415,6 @@ func (r *runTracker) OnItemRemoved(itemHash queue.ItemKey) (toFinalize []Finaliz
 	return toFinalize
 }
 
-// PeekFinalizeOnItemRemoved returns the FinalizeSpec that OnItemRemoved(itemHash)
-// will emit without mutating tracker state, allowing callers to pre-allocate F's
-// arena chunk before modifying any queue state.
-func (r *runTracker) PeekFinalizeOnItemRemoved(itemHash queue.ItemKey) (FinalizeSpec, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	iIdx, ok := r.itemToIdx[itemHash]
-	if !ok {
-		return FinalizeSpec{}, false
-	}
-	run := r.runAt(r.itemAt(iIdx).RunIdx)
-	if run.NormalJobs != 1 || !run.FinalizeOnEmpty || run.Finalizing {
-		return FinalizeSpec{}, false
-	}
-	return FinalizeSpec{
-		GroupID: run.GroupID,
-		Scope:   r.scopeAt(run.ScopeIdx).Scope,
-	}, true
-}
-
-// PeekFinalizeOnCancelGroup returns the FinalizeSpec that OnCancelGroup(groupID)
-// will emit without mutating tracker state.
-func (r *runTracker) PeekFinalizeOnCancelGroup(groupID [16]byte) (FinalizeSpec, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	rIdx, ok := r.runIdx[groupID]
-	if !ok {
-		return FinalizeSpec{}, false
-	}
-	run := r.runAt(rIdx)
-	if !run.FinalizeOnEmpty || run.Finalizing {
-		return FinalizeSpec{}, false
-	}
-	return FinalizeSpec{
-		GroupID: run.GroupID,
-		Scope:   r.scopeAt(run.ScopeIdx).Scope,
-	}, true
-}
-
-// PeekFinalizeOnCancelPointer returns the exact FinalizeSpecs that
-// OnCancelPointer(ptrHash) will emit without mutating tracker state.
-func (r *runTracker) PeekFinalizeOnCancelPointer(ptrHash coldqueue.PointerHash) []FinalizeSpec {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	pIdx, ok := r.ptrIdx[ptrHash]
-	if !ok {
-		return nil
-	}
-	var counts map[uint32]uint32
-	for cur := r.ptrAt(pIdx).HeadItem; cur != 0; cur = r.itemAt(cur).PtrNext {
-		rIdx := r.itemAt(cur).RunIdx
-		if counts == nil {
-			counts = make(map[uint32]uint32)
-		}
-		counts[rIdx]++
-	}
-	var out []FinalizeSpec
-	for rIdx, cnt := range counts {
-		run := r.runAt(rIdx)
-		if cnt == run.NormalJobs && run.FinalizeOnEmpty && !run.Finalizing {
-			out = append(out, FinalizeSpec{
-				GroupID: run.GroupID,
-				Scope:   r.scopeAt(run.ScopeIdx).Scope,
-			})
-		}
-	}
-	return out
-}
-
-// PeekFinalizeOnBulkCancel returns the exact FinalizeSpecs that
-// OnBulkCancel(groupScope, startMS, endMS) will emit without mutating tracker state.
-func (r *runTracker) PeekFinalizeOnBulkCancel(groupScope [16]byte, startMS, endMS int64) []FinalizeSpec {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	sIdx, ok := r.scopeIdx[groupScope]
-	if !ok {
-		return nil
-	}
-	var out []FinalizeSpec
-	for cur := r.scopeAt(sIdx).HeadRun; cur != 0; cur = r.runAt(cur).ScopeNext {
-		run := r.runAt(cur)
-		ts := coldqueue.GroupTimestampMS(run.GroupID)
-		if ts >= startMS && ts <= endMS && run.FinalizeOnEmpty && !run.Finalizing {
-			out = append(out, FinalizeSpec{
-				GroupID: run.GroupID,
-				Scope:   r.scopeAt(run.ScopeIdx).Scope,
-			})
-		}
-	}
-	return out
-}
-
 // OnFinalizeAcked handles AckLease of the finalize job F:
 //   - untrack (NormalJobs == 0 && !SawEnqueueWhileFinalizing): untracks the run
 //     and returns rearmed = false, reEnqueue = nil.
@@ -1220,7 +1425,7 @@ func (r *runTracker) PeekFinalizeOnBulkCancel(groupScope [16]byte, startMS, endM
 //     reusing F_1's arena handle directly (zero allocation, infallible).
 //   - re-arm (NormalJobs > 0): clears Finalizing and SawEnqueueWhileFinalizing,
 //     increments unfinalizedCount, and returns rearmed = true so the caller
-//     increments FinalizeRearmCount and re-reserves F's arena bytes.
+//     increments FinalizeRearmCount.
 func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue *FinalizeSpec) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1231,6 +1436,12 @@ func (r *runTracker) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reEnqueue 
 	run := r.runAt(rIdx)
 	if !run.Finalizing {
 		return false, nil
+	}
+	if run.PendingFinalize {
+		run.PendingFinalize = false
+		if r.pendingFinalizeCount > 0 {
+			r.pendingFinalizeCount--
+		}
 	}
 	sawEnqueue := run.SawEnqueueWhileFinalizing
 	if sawEnqueue {
@@ -1693,6 +1904,7 @@ func (r *runTracker) VerifyInvariants() error {
 	// verify runs, per-run item DLLs, singleton locks, and unfinalizedCount.
 	var totalRunItems uint32
 	var wantUnfinalized uint32
+	var wantPendingFinalize uint32
 	var lockedRuns uint32
 	for gid, rIdx := range r.runIdx {
 		if rIdx == 0 || int(rIdx) > len(r.runs) {
@@ -1707,6 +1919,12 @@ func (r *runTracker) VerifyInvariants() error {
 		}
 		if run.SawEnqueueWhileFinalizing && !run.Finalizing {
 			return fmt.Errorf("runTracker run %x has SawEnqueueWhileFinalizing=true while Finalizing=false", gid)
+		}
+		if run.PendingFinalize && !run.Finalizing {
+			return fmt.Errorf("runTracker run %x has PendingFinalize=true while Finalizing=false", gid)
+		}
+		if run.PendingFinalize {
+			wantPendingFinalize++
 		}
 		if !run.FinalizeOnEmpty && !run.Finalizing && run.LockIdx == 0 {
 			return fmt.Errorf("runTracker orphaned run %x with no tracking flags or lock", gid)
@@ -1767,6 +1985,9 @@ func (r *runTracker) VerifyInvariants() error {
 	}
 	if wantUnfinalized != r.unfinalizedCount {
 		return fmt.Errorf("runTracker unfinalizedCount=%d != want=%d", r.unfinalizedCount, wantUnfinalized)
+	}
+	if wantPendingFinalize != r.pendingFinalizeCount {
+		return fmt.Errorf("runTracker pendingFinalizeCount=%d != want=%d", r.pendingFinalizeCount, wantPendingFinalize)
 	}
 	var wantFOE uint32
 	var wantDigest trackerDigest
