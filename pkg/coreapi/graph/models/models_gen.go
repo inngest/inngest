@@ -425,6 +425,34 @@ type SDKFeatureStatus struct {
 	Reason *int `json:"reason,omitempty"`
 }
 
+type Score struct {
+	Name string    `json:"name"`
+	Kind ScoreKind `json:"kind"`
+}
+
+type ScoreBucket struct {
+	BucketStart time.Time `json:"bucketStart"`
+	RunCount    int       `json:"runCount"`
+	Avg         *float64  `json:"avg,omitempty"`
+	Max         *float64  `json:"max,omitempty"`
+	P50         *float64  `json:"p50,omitempty"`
+	P90         *float64  `json:"p90,omitempty"`
+	P99         *float64  `json:"p99,omitempty"`
+	TrueCount   *int      `json:"trueCount,omitempty"`
+	FalseCount  *int      `json:"falseCount,omitempty"`
+}
+
+type ScoreFilter struct {
+	TimeRange *TimeRangeInput `json:"timeRange"`
+}
+
+type ScoreSeries struct {
+	ScoreName     string         `json:"scoreName"`
+	Kind          ScoreKind      `json:"kind"`
+	BucketSeconds int            `json:"bucketSeconds"`
+	Buckets       []*ScoreBucket `json:"buckets"`
+}
+
 type SessionFunction struct {
 	Slug string `json:"slug"`
 	Name string `json:"name"`
@@ -1345,6 +1373,47 @@ func (e *RunsV2OrderByField) UnmarshalGQL(v interface{}) error {
 }
 
 func (e RunsV2OrderByField) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+type ScoreKind string
+
+const (
+	ScoreKindNumeric ScoreKind = "NUMERIC"
+	ScoreKindBoolean ScoreKind = "BOOLEAN"
+)
+
+var AllScoreKind = []ScoreKind{
+	ScoreKindNumeric,
+	ScoreKindBoolean,
+}
+
+func (e ScoreKind) IsValid() bool {
+	switch e {
+	case ScoreKindNumeric, ScoreKindBoolean:
+		return true
+	}
+	return false
+}
+
+func (e ScoreKind) String() string {
+	return string(e)
+}
+
+func (e *ScoreKind) UnmarshalGQL(v interface{}) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = ScoreKind(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid ScoreKind", str)
+	}
+	return nil
+}
+
+func (e ScoreKind) MarshalGQL(w io.Writer) {
 	fmt.Fprint(w, strconv.Quote(e.String()))
 }
 
