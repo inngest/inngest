@@ -140,14 +140,18 @@ export function CurrentBill({
 
       <Group
         title="Usage"
-        details={bill.usage.map((l, i) => (
-          <Row
-            key={i}
-            label={l.name}
-            detail={usageDetail(l)}
-            amountCents={l.amountCents}
-          />
-        ))}
+        details={
+          bill.usage.length > 0
+            ? bill.usage.map((l, i) => (
+                <Row
+                  key={i}
+                  label={l.name}
+                  detail={usageDetail(l)}
+                  amountCents={l.amountCents}
+                />
+              ))
+            : undefined
+        }
       >
         <Row label="Usage subtotal" amountCents={bill.usageSubtotalCents} />
         {bill.includedUsageCents > 0 && (
