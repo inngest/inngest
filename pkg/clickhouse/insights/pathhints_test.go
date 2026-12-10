@@ -1,0 +1,175 @@
+package insights
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestPathHintPropagation(t *testing.T) {
+	t.Run("dotted Nested column sessions.id and table-qualified r.sessions.id", func(t *testing.T) {
+		tr, err := Transpile("SELECT sessions.id, r.sessions.id, sessions.id[1] FROM runs AS r", testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 3)
+		require.Equal(t, []PathHint{hint(HintSession, wc)}, tr.ColumnPathHints[0])
+		require.Equal(t, []PathHint{hint(HintSession, wc)}, tr.ColumnPathHints[1])
+		require.Equal(t, rootHint(HintSession), tr.ColumnPathHints[2])
+	})
+
+	t.Run("map and array indexing into attributes, event_ids, defer_parent_run_ids, inputs", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT
+				attributes['_inngest.run.id'],
+				attributes['_inngest.defer.parent_run_ids'],
+				event_ids[1],
+				defer_parent_run_ids[1],
+				inputs[1]
+			FROM runs
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 5)
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[0])
+		require.Equal(t, []PathHint{hint(HintRunID, wc)}, tr.ColumnPathHints[1])
+		require.Equal(t, rootHint(HintEventID), tr.ColumnPathHints[2])
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[3])
+		// inputs[1] strips leading wc so nested event hints remain addressable.
+		require.Equal(t, HintEventID, lookupPathIn(tr.ColumnPathHints[4], []PathSegment{seg("id")}))
+		require.Equal(t, HintRunID, lookupPathIn(tr.ColumnPathHints[4], []PathSegment{seg("data"), seg("_inngest"), seg("parent_run_id")}))
+	})
+
+	t.Run("ClickHouse JSONExtract and JSON_VALUE path projection", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT
+				JSONExtractString(data, '_inngest', 'parent_run_id'),
+				JSONExtractString(data, '_inngest', 'fn_slug'),
+				JSON_VALUE(data, '$._inngest.parent_app_name')
+			FROM events
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 3)
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[0])
+		require.Equal(t, rootHint(HintFunctionID), tr.ColumnPathHints[1])
+		require.Equal(t, rootHint(HintAppID), tr.ColumnPathHints[2])
+
+		tr2, err := Transpile(`
+			SELECT
+				JSONExtractString(inputs[1], 'id'),
+				JSONExtractString(inputs[1], 'data', '_inngest', 'parent_run_id'),
+				JSONExtract(attributes['_inngest.event.ids'], 'Array(String)')
+			FROM runs
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr2.ColumnPathHints, 3)
+		require.Equal(t, rootHint(HintEventID), tr2.ColumnPathHints[0])
+		require.Equal(t, rootHint(HintRunID), tr2.ColumnPathHints[1])
+		require.Equal(t, []PathHint{hint(HintEventID, wc)}, tr2.ColumnPathHints[2])
+	})
+
+	t.Run("ARRAY JOIN unwraps element hints for aliased and unaliased columns", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT
+				id,
+				eid,
+				sid,
+				JSONExtractString(inp, 'data', '_inngest', 'parent_run_id') AS parent_run
+			FROM runs
+			ARRAY JOIN event_ids AS eid, sessions.id AS sid, inputs AS inp
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 4)
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[0])
+		require.Equal(t, rootHint(HintEventID), tr.ColumnPathHints[1])
+		require.Equal(t, rootHint(HintSession), tr.ColumnPathHints[2])
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[3])
+	})
+
+	t.Run("aggregates, combinators, casts, and array functions", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT
+				groupArray(id),
+				groupUniqArrayIf(app_id, status = 'Failed'),
+				arrayJoin(event_ids),
+				arrayDistinct(event_ids),
+				any(function_slug),
+				argMax(id, queued_at),
+				toString(app_id),
+				CAST(app_id AS String),
+				app_id::String,
+				coalesce(defer_parent_fn_slug, function_slug),
+				if(status = 'Failed', id, NULL)
+			FROM runs
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 11)
+		require.Equal(t, []PathHint{hint(HintRunID, wc)}, tr.ColumnPathHints[0])
+		require.Equal(t, []PathHint{hint(HintAppID, wc)}, tr.ColumnPathHints[1])
+		require.Equal(t, rootHint(HintEventID), tr.ColumnPathHints[2])
+		require.Equal(t, []PathHint{hint(HintEventID, wc)}, tr.ColumnPathHints[3])
+		require.Equal(t, rootHint(HintFunctionID), tr.ColumnPathHints[4])
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[5])
+		require.Equal(t, rootHint(HintAppID), tr.ColumnPathHints[6])
+		require.Equal(t, rootHint(HintAppID), tr.ColumnPathHints[7])
+		require.Equal(t, rootHint(HintAppID), tr.ColumnPathHints[8])
+		require.Equal(t, rootHint(HintFunctionID), tr.ColumnPathHints[9])
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[10])
+	})
+
+	t.Run("CTEs and FROM subqueries propagate column path hints", func(t *testing.T) {
+		tr, err := Transpile(`
+			WITH failed (run_ref, app_ref, evts) AS (
+				SELECT id, app_id, event_ids FROM runs WHERE status = 'Failed'
+			)
+			SELECT run_ref, groupArray(app_ref), arrayJoin(evts) FROM failed
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 3)
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[0])
+		require.Equal(t, []PathHint{hint(HintAppID, wc)}, tr.ColumnPathHints[1])
+		require.Equal(t, rootHint(HintEventID), tr.ColumnPathHints[2])
+
+		trSub, err := Transpile(`
+			SELECT sub.rid, sub.eid
+			FROM (SELECT id AS rid, event_ids[1] AS eid FROM runs) AS sub
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, trSub.ColumnPathHints, 2)
+		require.Equal(t, rootHint(HintRunID), trSub.ColumnPathHints[0])
+		require.Equal(t, rootHint(HintEventID), trSub.ColumnPathHints[1])
+	})
+
+	t.Run("star EXCEPT and REPLACE keep positional hint alignment", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT * EXCEPT (output, error) REPLACE (toString(app_id) AS app_id)
+			FROM runs
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		// runs has 22 columns; dropping output & error leaves 20.
+		require.Len(t, tr.ColumnPathHints, 20)
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[0])      // id
+		require.Equal(t, rootHint(HintAppID), tr.ColumnPathHints[1])      // app_id (replaced)
+		require.Equal(t, rootHint(HintFunctionID), tr.ColumnPathHints[2]) // function_id
+		require.Equal(t, []PathHint{hint(HintSession, wc)}, tr.ColumnPathHints[19]) // sessions.id
+	})
+
+	t.Run("UNION reconciles matching hints and clears mismatches", func(t *testing.T) {
+		tr, err := Transpile(`
+			SELECT id, app_id, status FROM runs
+			UNION ALL
+			SELECT run_id, app_id, name FROM steps
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnPathHints, 3)
+		require.Equal(t, rootHint(HintRunID), tr.ColumnPathHints[0])
+		require.Equal(t, rootHint(HintAppID), tr.ColumnPathHints[1])
+		require.Nil(t, tr.ColumnPathHints[2])
+
+		trMismatch, err := Transpile(`
+			SELECT id FROM runs
+			UNION ALL
+			SELECT id FROM events
+		`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, trMismatch.ColumnPathHints, 1)
+		require.Nil(t, trMismatch.ColumnPathHints[0], "HintRunID vs HintEventID mismatch must clear to HintNone")
+	})
+}
