@@ -112,6 +112,27 @@ describe('POST /api/support-tickets', () => {
     );
   });
 
+  it('falls back to an email-only customer when the externalId is taken', async () => {
+    mocks.getCustomerByEmail.mockResolvedValue({ data: null });
+    mocks.upsertCustomer
+      .mockResolvedValueOnce({ error: { message: 'duplicate externalId' } })
+      .mockResolvedValueOnce({ data: { customer: { id: 'c_new' } } });
+
+    const response = await post({ request: request({ ticket }) });
+
+    expect(response.status).toBe(200);
+    expect(mocks.upsertCustomer).toHaveBeenCalledTimes(2);
+    expect(mocks.upsertCustomer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        onCreate: expect.objectContaining({ externalId: undefined }),
+        onUpdate: {},
+      }),
+    );
+    expect(mocks.createThread).toHaveBeenCalledWith(
+      expect.objectContaining({ customerIdentifier: { customerId: 'c_new' } }),
+    );
+  });
+
   it.each([
     { open: 0, status: 200 },
     { open: MAX_OPEN_TICKETS - 1, status: 200 },

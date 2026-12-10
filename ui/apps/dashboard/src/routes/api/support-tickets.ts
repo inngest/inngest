@@ -72,22 +72,32 @@ const getCustomerId = async (
     return existing.data.id;
   }
 
-  const upserted = await client.upsertCustomer({
-    identifier: {
-      emailAddress: email,
-    },
-    onCreate: {
-      externalId: externalId ?? undefined,
-      fullName: name || email,
-      email: {
-        email,
-        isVerified: true,
+  const create = (externalId?: string) =>
+    client.upsertCustomer({
+      identifier: {
+        emailAddress: email,
       },
-    },
-    onUpdate: {},
-  });
+      onCreate: {
+        externalId,
+        fullName: name || email,
+        email: {
+          email,
+          isVerified: true,
+        },
+      },
+      onUpdate: {},
+    });
 
-  return upserted.data?.customer.id;
+  const upserted = await create(externalId ?? undefined);
+  if (upserted.data?.customer.id) {
+    return upserted.data.customer.id;
+  }
+
+  //
+  // externalId is unique in Plain, so creation fails if the user's previous
+  // email's customer still holds it. Fall back to an email-only customer.
+  const emailOnly = await create();
+  return emailOnly.data?.customer.id;
 };
 
 const countOpenTickets = async (customerId: string) => {
