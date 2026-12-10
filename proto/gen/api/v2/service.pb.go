@@ -13424,7 +13424,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\xb0\xca\x02\n" +
+	"\x04INFO\x10\x032\x88\xce\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -13855,7 +13855,13 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04Beta\x12\x1bCancel an unfinished deployb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:cancel\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/deploys/{deploy_id}/cancel\x12\xb9\x01\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:cancel\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/deploys/{deploy_id}/cancel\x12\xd5\x03\n" +
+	"\x10GetComputeAccess\x12\x1f.api.v2.GetComputeAccessRequest\x1a\x1d.api.v2.ComputeAccessResponse\"\x80\x03\x92A\xca\x02\n" +
+	"\aDeploys\n" +
+	"\x04Beta\x12 Check whether a deploy can start\x1a\x84\x02Returns whether the account can deploy to hosted compute now and, when it can't, the error code and message a deploy would get. When code is verification_required, an account admin verifies the account at verify_url. inngest deploy calls this before it builds.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:create\x82\xd3\xe4\x93\x02\x11\x12\x0f/compute/access\x12\xb9\x01\n" +
 	"\rCreateSandbox\x12\x1c.api.v2.CreateSandboxRequest\x1a\x1d.api.v2.CreateSandboxResponse\"k\x92A5\n" +
 	"\tSandboxes\n" +
 	"\x04Beta\x12\x10Create a sandboxb\x10\n" +
@@ -14635,54 +14641,56 @@ var file_api_v2_service_proto_goTypes = []any{
 	(*GetDeployRequest)(nil),                      // 210: api.v2.GetDeployRequest
 	(*ListDeploysRequest)(nil),                    // 211: api.v2.ListDeploysRequest
 	(*CancelDeployRequest)(nil),                   // 212: api.v2.CancelDeployRequest
-	(*CreateSandboxRequest)(nil),                  // 213: api.v2.CreateSandboxRequest
-	(*ListSandboxesRequest)(nil),                  // 214: api.v2.ListSandboxesRequest
-	(*GetSandboxRequest)(nil),                     // 215: api.v2.GetSandboxRequest
-	(*DestroySandboxRequest)(nil),                 // 216: api.v2.DestroySandboxRequest
-	(*PauseSandboxRequest)(nil),                   // 217: api.v2.PauseSandboxRequest
-	(*ResumeSandboxRequest)(nil),                  // 218: api.v2.ResumeSandboxRequest
-	(*CreateSandboxSnapshotRequest)(nil),          // 219: api.v2.CreateSandboxSnapshotRequest
-	(*ListSandboxSnapshotsRequest)(nil),           // 220: api.v2.ListSandboxSnapshotsRequest
-	(*GetSandboxSnapshotRequest)(nil),             // 221: api.v2.GetSandboxSnapshotRequest
-	(*DeleteSandboxSnapshotRequest)(nil),          // 222: api.v2.DeleteSandboxSnapshotRequest
-	(*ExecSandboxRequest)(nil),                    // 223: api.v2.ExecSandboxRequest
-	(*StreamSandboxLogsRequest)(nil),              // 224: api.v2.StreamSandboxLogsRequest
-	(*WriteSandboxFileRequest)(nil),               // 225: api.v2.WriteSandboxFileRequest
-	(*ReadSandboxFileRequest)(nil),                // 226: api.v2.ReadSandboxFileRequest
-	(*StartSandboxProcessRequest)(nil),            // 227: api.v2.StartSandboxProcessRequest
-	(*ListSandboxProcessesRequest)(nil),           // 228: api.v2.ListSandboxProcessesRequest
-	(*GetSandboxProcessRequest)(nil),              // 229: api.v2.GetSandboxProcessRequest
-	(*SignalSandboxProcessRequest)(nil),           // 230: api.v2.SignalSandboxProcessRequest
-	(*WaitSandboxProcessRequest)(nil),             // 231: api.v2.WaitSandboxProcessRequest
-	(*GetSandboxProcessOutputRequest)(nil),        // 232: api.v2.GetSandboxProcessOutputRequest
-	(*StreamSandboxProcessOutputRequest)(nil),     // 233: api.v2.StreamSandboxProcessOutputRequest
-	(*CreateBuildResponse)(nil),                   // 234: api.v2.CreateBuildResponse
-	(*BuildResponse)(nil),                         // 235: api.v2.BuildResponse
-	(*ListBuildsResponse)(nil),                    // 236: api.v2.ListBuildsResponse
-	(*CreateDeployResponse)(nil),                  // 237: api.v2.CreateDeployResponse
-	(*DeployResponse)(nil),                        // 238: api.v2.DeployResponse
-	(*ListDeploysResponse)(nil),                   // 239: api.v2.ListDeploysResponse
-	(*CreateSandboxResponse)(nil),                 // 240: api.v2.CreateSandboxResponse
-	(*ListSandboxesResponse)(nil),                 // 241: api.v2.ListSandboxesResponse
-	(*GetSandboxResponse)(nil),                    // 242: api.v2.GetSandboxResponse
-	(*DestroySandboxResponse)(nil),                // 243: api.v2.DestroySandboxResponse
-	(*PauseSandboxResponse)(nil),                  // 244: api.v2.PauseSandboxResponse
-	(*ResumeSandboxResponse)(nil),                 // 245: api.v2.ResumeSandboxResponse
-	(*CreateSandboxSnapshotResponse)(nil),         // 246: api.v2.CreateSandboxSnapshotResponse
-	(*ListSandboxSnapshotsResponse)(nil),          // 247: api.v2.ListSandboxSnapshotsResponse
-	(*GetSandboxSnapshotResponse)(nil),            // 248: api.v2.GetSandboxSnapshotResponse
-	(*DeleteSandboxSnapshotResponse)(nil),         // 249: api.v2.DeleteSandboxSnapshotResponse
-	(*ExecSandboxResponse)(nil),                   // 250: api.v2.ExecSandboxResponse
-	(*StreamSandboxLogsResponse)(nil),             // 251: api.v2.StreamSandboxLogsResponse
-	(*WriteSandboxFileResponse)(nil),              // 252: api.v2.WriteSandboxFileResponse
-	(*httpbody.HttpBody)(nil),                     // 253: google.api.HttpBody
-	(*StartSandboxProcessResponse)(nil),           // 254: api.v2.StartSandboxProcessResponse
-	(*ListSandboxProcessesResponse)(nil),          // 255: api.v2.ListSandboxProcessesResponse
-	(*GetSandboxProcessResponse)(nil),             // 256: api.v2.GetSandboxProcessResponse
-	(*SignalSandboxProcessResponse)(nil),          // 257: api.v2.SignalSandboxProcessResponse
-	(*WaitSandboxProcessResponse)(nil),            // 258: api.v2.WaitSandboxProcessResponse
-	(*GetSandboxProcessOutputResponse)(nil),       // 259: api.v2.GetSandboxProcessOutputResponse
-	(*StreamSandboxProcessOutputResponse)(nil),    // 260: api.v2.StreamSandboxProcessOutputResponse
+	(*GetComputeAccessRequest)(nil),               // 213: api.v2.GetComputeAccessRequest
+	(*CreateSandboxRequest)(nil),                  // 214: api.v2.CreateSandboxRequest
+	(*ListSandboxesRequest)(nil),                  // 215: api.v2.ListSandboxesRequest
+	(*GetSandboxRequest)(nil),                     // 216: api.v2.GetSandboxRequest
+	(*DestroySandboxRequest)(nil),                 // 217: api.v2.DestroySandboxRequest
+	(*PauseSandboxRequest)(nil),                   // 218: api.v2.PauseSandboxRequest
+	(*ResumeSandboxRequest)(nil),                  // 219: api.v2.ResumeSandboxRequest
+	(*CreateSandboxSnapshotRequest)(nil),          // 220: api.v2.CreateSandboxSnapshotRequest
+	(*ListSandboxSnapshotsRequest)(nil),           // 221: api.v2.ListSandboxSnapshotsRequest
+	(*GetSandboxSnapshotRequest)(nil),             // 222: api.v2.GetSandboxSnapshotRequest
+	(*DeleteSandboxSnapshotRequest)(nil),          // 223: api.v2.DeleteSandboxSnapshotRequest
+	(*ExecSandboxRequest)(nil),                    // 224: api.v2.ExecSandboxRequest
+	(*StreamSandboxLogsRequest)(nil),              // 225: api.v2.StreamSandboxLogsRequest
+	(*WriteSandboxFileRequest)(nil),               // 226: api.v2.WriteSandboxFileRequest
+	(*ReadSandboxFileRequest)(nil),                // 227: api.v2.ReadSandboxFileRequest
+	(*StartSandboxProcessRequest)(nil),            // 228: api.v2.StartSandboxProcessRequest
+	(*ListSandboxProcessesRequest)(nil),           // 229: api.v2.ListSandboxProcessesRequest
+	(*GetSandboxProcessRequest)(nil),              // 230: api.v2.GetSandboxProcessRequest
+	(*SignalSandboxProcessRequest)(nil),           // 231: api.v2.SignalSandboxProcessRequest
+	(*WaitSandboxProcessRequest)(nil),             // 232: api.v2.WaitSandboxProcessRequest
+	(*GetSandboxProcessOutputRequest)(nil),        // 233: api.v2.GetSandboxProcessOutputRequest
+	(*StreamSandboxProcessOutputRequest)(nil),     // 234: api.v2.StreamSandboxProcessOutputRequest
+	(*CreateBuildResponse)(nil),                   // 235: api.v2.CreateBuildResponse
+	(*BuildResponse)(nil),                         // 236: api.v2.BuildResponse
+	(*ListBuildsResponse)(nil),                    // 237: api.v2.ListBuildsResponse
+	(*CreateDeployResponse)(nil),                  // 238: api.v2.CreateDeployResponse
+	(*DeployResponse)(nil),                        // 239: api.v2.DeployResponse
+	(*ListDeploysResponse)(nil),                   // 240: api.v2.ListDeploysResponse
+	(*ComputeAccessResponse)(nil),                 // 241: api.v2.ComputeAccessResponse
+	(*CreateSandboxResponse)(nil),                 // 242: api.v2.CreateSandboxResponse
+	(*ListSandboxesResponse)(nil),                 // 243: api.v2.ListSandboxesResponse
+	(*GetSandboxResponse)(nil),                    // 244: api.v2.GetSandboxResponse
+	(*DestroySandboxResponse)(nil),                // 245: api.v2.DestroySandboxResponse
+	(*PauseSandboxResponse)(nil),                  // 246: api.v2.PauseSandboxResponse
+	(*ResumeSandboxResponse)(nil),                 // 247: api.v2.ResumeSandboxResponse
+	(*CreateSandboxSnapshotResponse)(nil),         // 248: api.v2.CreateSandboxSnapshotResponse
+	(*ListSandboxSnapshotsResponse)(nil),          // 249: api.v2.ListSandboxSnapshotsResponse
+	(*GetSandboxSnapshotResponse)(nil),            // 250: api.v2.GetSandboxSnapshotResponse
+	(*DeleteSandboxSnapshotResponse)(nil),         // 251: api.v2.DeleteSandboxSnapshotResponse
+	(*ExecSandboxResponse)(nil),                   // 252: api.v2.ExecSandboxResponse
+	(*StreamSandboxLogsResponse)(nil),             // 253: api.v2.StreamSandboxLogsResponse
+	(*WriteSandboxFileResponse)(nil),              // 254: api.v2.WriteSandboxFileResponse
+	(*httpbody.HttpBody)(nil),                     // 255: google.api.HttpBody
+	(*StartSandboxProcessResponse)(nil),           // 256: api.v2.StartSandboxProcessResponse
+	(*ListSandboxProcessesResponse)(nil),          // 257: api.v2.ListSandboxProcessesResponse
+	(*GetSandboxProcessResponse)(nil),             // 258: api.v2.GetSandboxProcessResponse
+	(*SignalSandboxProcessResponse)(nil),          // 259: api.v2.SignalSandboxProcessResponse
+	(*WaitSandboxProcessResponse)(nil),            // 260: api.v2.WaitSandboxProcessResponse
+	(*GetSandboxProcessOutputResponse)(nil),       // 261: api.v2.GetSandboxProcessOutputResponse
+	(*StreamSandboxProcessOutputResponse)(nil),    // 262: api.v2.StreamSandboxProcessOutputResponse
 }
 var file_api_v2_service_proto_depIdxs = []int32{
 	15,  // 0: api.v2.HealthResponse.data:type_name -> api.v2.HealthData
@@ -14986,144 +14994,146 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	210, // 298: api.v2.V2.GetDeploy:input_type -> api.v2.GetDeployRequest
 	211, // 299: api.v2.V2.ListDeploys:input_type -> api.v2.ListDeploysRequest
 	212, // 300: api.v2.V2.CancelDeploy:input_type -> api.v2.CancelDeployRequest
-	213, // 301: api.v2.V2.CreateSandbox:input_type -> api.v2.CreateSandboxRequest
-	214, // 302: api.v2.V2.ListSandboxes:input_type -> api.v2.ListSandboxesRequest
-	215, // 303: api.v2.V2.GetSandbox:input_type -> api.v2.GetSandboxRequest
-	216, // 304: api.v2.V2.DestroySandbox:input_type -> api.v2.DestroySandboxRequest
-	217, // 305: api.v2.V2.PauseSandbox:input_type -> api.v2.PauseSandboxRequest
-	218, // 306: api.v2.V2.ResumeSandbox:input_type -> api.v2.ResumeSandboxRequest
-	219, // 307: api.v2.V2.CreateSandboxSnapshot:input_type -> api.v2.CreateSandboxSnapshotRequest
-	220, // 308: api.v2.V2.ListSandboxSnapshots:input_type -> api.v2.ListSandboxSnapshotsRequest
-	221, // 309: api.v2.V2.GetSandboxSnapshot:input_type -> api.v2.GetSandboxSnapshotRequest
-	222, // 310: api.v2.V2.DeleteSandboxSnapshot:input_type -> api.v2.DeleteSandboxSnapshotRequest
-	223, // 311: api.v2.V2.ExecSandbox:input_type -> api.v2.ExecSandboxRequest
-	224, // 312: api.v2.V2.StreamSandboxLogs:input_type -> api.v2.StreamSandboxLogsRequest
-	225, // 313: api.v2.V2.WriteSandboxFile:input_type -> api.v2.WriteSandboxFileRequest
-	226, // 314: api.v2.V2.ReadSandboxFile:input_type -> api.v2.ReadSandboxFileRequest
-	227, // 315: api.v2.V2.StartSandboxProcess:input_type -> api.v2.StartSandboxProcessRequest
-	228, // 316: api.v2.V2.ListSandboxProcesses:input_type -> api.v2.ListSandboxProcessesRequest
-	229, // 317: api.v2.V2.GetSandboxProcess:input_type -> api.v2.GetSandboxProcessRequest
-	230, // 318: api.v2.V2.SignalSandboxProcess:input_type -> api.v2.SignalSandboxProcessRequest
-	231, // 319: api.v2.V2.WaitSandboxProcess:input_type -> api.v2.WaitSandboxProcessRequest
-	232, // 320: api.v2.V2.GetSandboxProcessOutput:input_type -> api.v2.GetSandboxProcessOutputRequest
-	233, // 321: api.v2.V2.StreamSandboxProcessOutput:input_type -> api.v2.StreamSandboxProcessOutputRequest
-	104, // 322: api.v2.V2.CreateScore:input_type -> api.v2.CreateScoreRequest
-	109, // 323: api.v2.V2.SyncApp:input_type -> api.v2.SyncAppRequest
-	113, // 324: api.v2.V2.ListAppSyncs:input_type -> api.v2.ListAppSyncsRequest
-	115, // 325: api.v2.V2.GetAppSync:input_type -> api.v2.GetAppSyncRequest
-	49,  // 326: api.v2.V2.GetFunctionTrace:input_type -> api.v2.GetFunctionTraceRequest
-	51,  // 327: api.v2.V2.GetFunction:input_type -> api.v2.GetFunctionRequest
-	186, // 328: api.v2.V2.CreateCancellation:input_type -> api.v2.CreateCancellationRequest
-	164, // 329: api.v2.V2.PauseFunction:input_type -> api.v2.PauseFunctionRequest
-	166, // 330: api.v2.V2.ResumeFunction:input_type -> api.v2.ResumeFunctionRequest
-	168, // 331: api.v2.V2.ArchiveFunction:input_type -> api.v2.ArchiveFunctionRequest
-	170, // 332: api.v2.V2.UnarchiveFunction:input_type -> api.v2.UnarchiveFunctionRequest
-	172, // 333: api.v2.V2.PauseFunctions:input_type -> api.v2.PauseFunctionsRequest
-	174, // 334: api.v2.V2.ResumeFunctions:input_type -> api.v2.ResumeFunctionsRequest
-	61,  // 335: api.v2.V2.GetFunctions:input_type -> api.v2.GetFunctionsRequest
-	177, // 336: api.v2.V2.ListEvents:input_type -> api.v2.ListEventsRequest
-	178, // 337: api.v2.V2.GetEvent:input_type -> api.v2.GetEventRequest
-	98,  // 338: api.v2.V2.SendEvent:input_type -> api.v2.SendEventRequest
-	101, // 339: api.v2.V2.InvokeFunction:input_type -> api.v2.InvokeFunctionRequest
-	128, // 340: api.v2.V2.ListInsightsTables:input_type -> api.v2.ListInsightsTablesRequest
-	135, // 341: api.v2.V2.ListInsightsEventSchemas:input_type -> api.v2.ListInsightsEventSchemasRequest
-	132, // 342: api.v2.V2.QueryInsightsPrompt:input_type -> api.v2.QueryInsightsPromptRequest
-	118, // 343: api.v2.V2.QueryInsights:input_type -> api.v2.QueryInsightsRequest
-	138, // 344: api.v2.V2.ListExperiments:input_type -> api.v2.ListExperimentsRequest
-	141, // 345: api.v2.V2.GetExperiment:input_type -> api.v2.GetExperimentRequest
-	147, // 346: api.v2.V2.ListSessionKeys:input_type -> api.v2.ListSessionKeysRequest
-	150, // 347: api.v2.V2.ListSessions:input_type -> api.v2.ListSessionsRequest
-	153, // 348: api.v2.V2.ListSessionRuns:input_type -> api.v2.ListSessionRunsRequest
-	189, // 349: api.v2.V2.SubmitFeedback:input_type -> api.v2.SubmitFeedbackRequest
-	192, // 350: api.v2.V2.GetLoopInbox:input_type -> api.v2.GetLoopInboxRequest
-	195, // 351: api.v2.V2.GetLoopState:input_type -> api.v2.GetLoopStateRequest
-	14,  // 352: api.v2.V2.Health:output_type -> api.v2.HealthResponse
-	17,  // 353: api.v2.V2._SchemaOnly:output_type -> api.v2.ErrorResponse
-	64,  // 354: api.v2.V2.CreatePartnerAccount:output_type -> api.v2.CreateAccountResponse
-	66,  // 355: api.v2.V2.CreateEnv:output_type -> api.v2.CreateEnvResponse
-	70,  // 356: api.v2.V2.FetchPartnerAccounts:output_type -> api.v2.FetchAccountsResponse
-	71,  // 357: api.v2.V2.FetchAccount:output_type -> api.v2.FetchAccountResponse
-	77,  // 358: api.v2.V2.GetAccountUsage:output_type -> api.v2.GetAccountUsageResponse
-	84,  // 359: api.v2.V2.FetchAccountEnvs:output_type -> api.v2.FetchAccountEnvsResponse
-	81,  // 360: api.v2.V2.FetchAccountEventKeys:output_type -> api.v2.FetchAccountEventKeysResponse
-	86,  // 361: api.v2.V2.FetchAccountSigningKeys:output_type -> api.v2.FetchAccountSigningKeysResponse
-	89,  // 362: api.v2.V2.CreateWebhook:output_type -> api.v2.CreateWebhookResponse
-	92,  // 363: api.v2.V2.ListWebhooks:output_type -> api.v2.ListWebhooksResponse
-	94,  // 364: api.v2.V2.UpdateWebhook:output_type -> api.v2.UpdateWebhookResponse
-	97,  // 365: api.v2.V2.PatchEnv:output_type -> api.v2.PatchEnvsResponse
-	39,  // 366: api.v2.V2.GetFunctionRun:output_type -> api.v2.GetFunctionRunResponse
-	158, // 367: api.v2.V2.ListRuns:output_type -> api.v2.ListRunsResponse
-	159, // 368: api.v2.V2.ListFunctionRuns:output_type -> api.v2.ListFunctionRunsResponse
-	41,  // 369: api.v2.V2.GetEventRuns:output_type -> api.v2.GetEventRunsResponse
-	184, // 370: api.v2.V2.CreateReplay:output_type -> api.v2.CreateReplayResponse
-	44,  // 371: api.v2.V2.Rerun:output_type -> api.v2.RerunResponse
-	161, // 372: api.v2.V2.CancelRun:output_type -> api.v2.CancelRunResponse
-	56,  // 373: api.v2.V2.GetApp:output_type -> api.v2.GetAppResponse
-	60,  // 374: api.v2.V2.GetApps:output_type -> api.v2.GetAppsResponse
-	58,  // 375: api.v2.V2.DeleteApp:output_type -> api.v2.DeleteAppResponse
-	234, // 376: api.v2.V2.CreateBuild:output_type -> api.v2.CreateBuildResponse
-	235, // 377: api.v2.V2.CommitBuild:output_type -> api.v2.BuildResponse
-	235, // 378: api.v2.V2.GetBuild:output_type -> api.v2.BuildResponse
-	236, // 379: api.v2.V2.ListBuilds:output_type -> api.v2.ListBuildsResponse
-	235, // 380: api.v2.V2.CancelBuild:output_type -> api.v2.BuildResponse
-	237, // 381: api.v2.V2.CreateDeploy:output_type -> api.v2.CreateDeployResponse
-	238, // 382: api.v2.V2.CommitDeploy:output_type -> api.v2.DeployResponse
-	238, // 383: api.v2.V2.GetDeploy:output_type -> api.v2.DeployResponse
-	239, // 384: api.v2.V2.ListDeploys:output_type -> api.v2.ListDeploysResponse
-	238, // 385: api.v2.V2.CancelDeploy:output_type -> api.v2.DeployResponse
-	240, // 386: api.v2.V2.CreateSandbox:output_type -> api.v2.CreateSandboxResponse
-	241, // 387: api.v2.V2.ListSandboxes:output_type -> api.v2.ListSandboxesResponse
-	242, // 388: api.v2.V2.GetSandbox:output_type -> api.v2.GetSandboxResponse
-	243, // 389: api.v2.V2.DestroySandbox:output_type -> api.v2.DestroySandboxResponse
-	244, // 390: api.v2.V2.PauseSandbox:output_type -> api.v2.PauseSandboxResponse
-	245, // 391: api.v2.V2.ResumeSandbox:output_type -> api.v2.ResumeSandboxResponse
-	246, // 392: api.v2.V2.CreateSandboxSnapshot:output_type -> api.v2.CreateSandboxSnapshotResponse
-	247, // 393: api.v2.V2.ListSandboxSnapshots:output_type -> api.v2.ListSandboxSnapshotsResponse
-	248, // 394: api.v2.V2.GetSandboxSnapshot:output_type -> api.v2.GetSandboxSnapshotResponse
-	249, // 395: api.v2.V2.DeleteSandboxSnapshot:output_type -> api.v2.DeleteSandboxSnapshotResponse
-	250, // 396: api.v2.V2.ExecSandbox:output_type -> api.v2.ExecSandboxResponse
-	251, // 397: api.v2.V2.StreamSandboxLogs:output_type -> api.v2.StreamSandboxLogsResponse
-	252, // 398: api.v2.V2.WriteSandboxFile:output_type -> api.v2.WriteSandboxFileResponse
-	253, // 399: api.v2.V2.ReadSandboxFile:output_type -> google.api.HttpBody
-	254, // 400: api.v2.V2.StartSandboxProcess:output_type -> api.v2.StartSandboxProcessResponse
-	255, // 401: api.v2.V2.ListSandboxProcesses:output_type -> api.v2.ListSandboxProcessesResponse
-	256, // 402: api.v2.V2.GetSandboxProcess:output_type -> api.v2.GetSandboxProcessResponse
-	257, // 403: api.v2.V2.SignalSandboxProcess:output_type -> api.v2.SignalSandboxProcessResponse
-	258, // 404: api.v2.V2.WaitSandboxProcess:output_type -> api.v2.WaitSandboxProcessResponse
-	259, // 405: api.v2.V2.GetSandboxProcessOutput:output_type -> api.v2.GetSandboxProcessOutputResponse
-	260, // 406: api.v2.V2.StreamSandboxProcessOutput:output_type -> api.v2.StreamSandboxProcessOutputResponse
-	107, // 407: api.v2.V2.CreateScore:output_type -> api.v2.CreateScoreResponse
-	110, // 408: api.v2.V2.SyncApp:output_type -> api.v2.SyncAppResponse
-	114, // 409: api.v2.V2.ListAppSyncs:output_type -> api.v2.ListAppSyncsResponse
-	116, // 410: api.v2.V2.GetAppSync:output_type -> api.v2.GetAppSyncResponse
-	50,  // 411: api.v2.V2.GetFunctionTrace:output_type -> api.v2.GetFunctionTraceResponse
-	52,  // 412: api.v2.V2.GetFunction:output_type -> api.v2.GetFunctionResponse
-	187, // 413: api.v2.V2.CreateCancellation:output_type -> api.v2.CreateCancellationResponse
-	165, // 414: api.v2.V2.PauseFunction:output_type -> api.v2.PauseFunctionResponse
-	167, // 415: api.v2.V2.ResumeFunction:output_type -> api.v2.ResumeFunctionResponse
-	169, // 416: api.v2.V2.ArchiveFunction:output_type -> api.v2.ArchiveFunctionResponse
-	171, // 417: api.v2.V2.UnarchiveFunction:output_type -> api.v2.UnarchiveFunctionResponse
-	173, // 418: api.v2.V2.PauseFunctions:output_type -> api.v2.PauseFunctionsResponse
-	175, // 419: api.v2.V2.ResumeFunctions:output_type -> api.v2.ResumeFunctionsResponse
-	62,  // 420: api.v2.V2.GetFunctions:output_type -> api.v2.GetFunctionsResponse
-	179, // 421: api.v2.V2.ListEvents:output_type -> api.v2.ListEventsResponse
-	180, // 422: api.v2.V2.GetEvent:output_type -> api.v2.GetEventResponse
-	99,  // 423: api.v2.V2.SendEvent:output_type -> api.v2.SendEventResponse
-	102, // 424: api.v2.V2.InvokeFunction:output_type -> api.v2.InvokeFunctionResponse
-	129, // 425: api.v2.V2.ListInsightsTables:output_type -> api.v2.ListInsightsTablesResponse
-	136, // 426: api.v2.V2.ListInsightsEventSchemas:output_type -> api.v2.ListInsightsEventSchemasResponse
-	133, // 427: api.v2.V2.QueryInsightsPrompt:output_type -> api.v2.QueryInsightsPromptResponse
-	119, // 428: api.v2.V2.QueryInsights:output_type -> api.v2.QueryInsightsResponse
-	139, // 429: api.v2.V2.ListExperiments:output_type -> api.v2.ListExperimentsResponse
-	142, // 430: api.v2.V2.GetExperiment:output_type -> api.v2.GetExperimentResponse
-	148, // 431: api.v2.V2.ListSessionKeys:output_type -> api.v2.ListSessionKeysResponse
-	151, // 432: api.v2.V2.ListSessions:output_type -> api.v2.ListSessionsResponse
-	154, // 433: api.v2.V2.ListSessionRuns:output_type -> api.v2.ListSessionRunsResponse
-	190, // 434: api.v2.V2.SubmitFeedback:output_type -> api.v2.SubmitFeedbackResponse
-	194, // 435: api.v2.V2.GetLoopInbox:output_type -> api.v2.GetLoopInboxResponse
-	197, // 436: api.v2.V2.GetLoopState:output_type -> api.v2.GetLoopStateResponse
-	352, // [352:437] is the sub-list for method output_type
-	267, // [267:352] is the sub-list for method input_type
+	213, // 301: api.v2.V2.GetComputeAccess:input_type -> api.v2.GetComputeAccessRequest
+	214, // 302: api.v2.V2.CreateSandbox:input_type -> api.v2.CreateSandboxRequest
+	215, // 303: api.v2.V2.ListSandboxes:input_type -> api.v2.ListSandboxesRequest
+	216, // 304: api.v2.V2.GetSandbox:input_type -> api.v2.GetSandboxRequest
+	217, // 305: api.v2.V2.DestroySandbox:input_type -> api.v2.DestroySandboxRequest
+	218, // 306: api.v2.V2.PauseSandbox:input_type -> api.v2.PauseSandboxRequest
+	219, // 307: api.v2.V2.ResumeSandbox:input_type -> api.v2.ResumeSandboxRequest
+	220, // 308: api.v2.V2.CreateSandboxSnapshot:input_type -> api.v2.CreateSandboxSnapshotRequest
+	221, // 309: api.v2.V2.ListSandboxSnapshots:input_type -> api.v2.ListSandboxSnapshotsRequest
+	222, // 310: api.v2.V2.GetSandboxSnapshot:input_type -> api.v2.GetSandboxSnapshotRequest
+	223, // 311: api.v2.V2.DeleteSandboxSnapshot:input_type -> api.v2.DeleteSandboxSnapshotRequest
+	224, // 312: api.v2.V2.ExecSandbox:input_type -> api.v2.ExecSandboxRequest
+	225, // 313: api.v2.V2.StreamSandboxLogs:input_type -> api.v2.StreamSandboxLogsRequest
+	226, // 314: api.v2.V2.WriteSandboxFile:input_type -> api.v2.WriteSandboxFileRequest
+	227, // 315: api.v2.V2.ReadSandboxFile:input_type -> api.v2.ReadSandboxFileRequest
+	228, // 316: api.v2.V2.StartSandboxProcess:input_type -> api.v2.StartSandboxProcessRequest
+	229, // 317: api.v2.V2.ListSandboxProcesses:input_type -> api.v2.ListSandboxProcessesRequest
+	230, // 318: api.v2.V2.GetSandboxProcess:input_type -> api.v2.GetSandboxProcessRequest
+	231, // 319: api.v2.V2.SignalSandboxProcess:input_type -> api.v2.SignalSandboxProcessRequest
+	232, // 320: api.v2.V2.WaitSandboxProcess:input_type -> api.v2.WaitSandboxProcessRequest
+	233, // 321: api.v2.V2.GetSandboxProcessOutput:input_type -> api.v2.GetSandboxProcessOutputRequest
+	234, // 322: api.v2.V2.StreamSandboxProcessOutput:input_type -> api.v2.StreamSandboxProcessOutputRequest
+	104, // 323: api.v2.V2.CreateScore:input_type -> api.v2.CreateScoreRequest
+	109, // 324: api.v2.V2.SyncApp:input_type -> api.v2.SyncAppRequest
+	113, // 325: api.v2.V2.ListAppSyncs:input_type -> api.v2.ListAppSyncsRequest
+	115, // 326: api.v2.V2.GetAppSync:input_type -> api.v2.GetAppSyncRequest
+	49,  // 327: api.v2.V2.GetFunctionTrace:input_type -> api.v2.GetFunctionTraceRequest
+	51,  // 328: api.v2.V2.GetFunction:input_type -> api.v2.GetFunctionRequest
+	186, // 329: api.v2.V2.CreateCancellation:input_type -> api.v2.CreateCancellationRequest
+	164, // 330: api.v2.V2.PauseFunction:input_type -> api.v2.PauseFunctionRequest
+	166, // 331: api.v2.V2.ResumeFunction:input_type -> api.v2.ResumeFunctionRequest
+	168, // 332: api.v2.V2.ArchiveFunction:input_type -> api.v2.ArchiveFunctionRequest
+	170, // 333: api.v2.V2.UnarchiveFunction:input_type -> api.v2.UnarchiveFunctionRequest
+	172, // 334: api.v2.V2.PauseFunctions:input_type -> api.v2.PauseFunctionsRequest
+	174, // 335: api.v2.V2.ResumeFunctions:input_type -> api.v2.ResumeFunctionsRequest
+	61,  // 336: api.v2.V2.GetFunctions:input_type -> api.v2.GetFunctionsRequest
+	177, // 337: api.v2.V2.ListEvents:input_type -> api.v2.ListEventsRequest
+	178, // 338: api.v2.V2.GetEvent:input_type -> api.v2.GetEventRequest
+	98,  // 339: api.v2.V2.SendEvent:input_type -> api.v2.SendEventRequest
+	101, // 340: api.v2.V2.InvokeFunction:input_type -> api.v2.InvokeFunctionRequest
+	128, // 341: api.v2.V2.ListInsightsTables:input_type -> api.v2.ListInsightsTablesRequest
+	135, // 342: api.v2.V2.ListInsightsEventSchemas:input_type -> api.v2.ListInsightsEventSchemasRequest
+	132, // 343: api.v2.V2.QueryInsightsPrompt:input_type -> api.v2.QueryInsightsPromptRequest
+	118, // 344: api.v2.V2.QueryInsights:input_type -> api.v2.QueryInsightsRequest
+	138, // 345: api.v2.V2.ListExperiments:input_type -> api.v2.ListExperimentsRequest
+	141, // 346: api.v2.V2.GetExperiment:input_type -> api.v2.GetExperimentRequest
+	147, // 347: api.v2.V2.ListSessionKeys:input_type -> api.v2.ListSessionKeysRequest
+	150, // 348: api.v2.V2.ListSessions:input_type -> api.v2.ListSessionsRequest
+	153, // 349: api.v2.V2.ListSessionRuns:input_type -> api.v2.ListSessionRunsRequest
+	189, // 350: api.v2.V2.SubmitFeedback:input_type -> api.v2.SubmitFeedbackRequest
+	192, // 351: api.v2.V2.GetLoopInbox:input_type -> api.v2.GetLoopInboxRequest
+	195, // 352: api.v2.V2.GetLoopState:input_type -> api.v2.GetLoopStateRequest
+	14,  // 353: api.v2.V2.Health:output_type -> api.v2.HealthResponse
+	17,  // 354: api.v2.V2._SchemaOnly:output_type -> api.v2.ErrorResponse
+	64,  // 355: api.v2.V2.CreatePartnerAccount:output_type -> api.v2.CreateAccountResponse
+	66,  // 356: api.v2.V2.CreateEnv:output_type -> api.v2.CreateEnvResponse
+	70,  // 357: api.v2.V2.FetchPartnerAccounts:output_type -> api.v2.FetchAccountsResponse
+	71,  // 358: api.v2.V2.FetchAccount:output_type -> api.v2.FetchAccountResponse
+	77,  // 359: api.v2.V2.GetAccountUsage:output_type -> api.v2.GetAccountUsageResponse
+	84,  // 360: api.v2.V2.FetchAccountEnvs:output_type -> api.v2.FetchAccountEnvsResponse
+	81,  // 361: api.v2.V2.FetchAccountEventKeys:output_type -> api.v2.FetchAccountEventKeysResponse
+	86,  // 362: api.v2.V2.FetchAccountSigningKeys:output_type -> api.v2.FetchAccountSigningKeysResponse
+	89,  // 363: api.v2.V2.CreateWebhook:output_type -> api.v2.CreateWebhookResponse
+	92,  // 364: api.v2.V2.ListWebhooks:output_type -> api.v2.ListWebhooksResponse
+	94,  // 365: api.v2.V2.UpdateWebhook:output_type -> api.v2.UpdateWebhookResponse
+	97,  // 366: api.v2.V2.PatchEnv:output_type -> api.v2.PatchEnvsResponse
+	39,  // 367: api.v2.V2.GetFunctionRun:output_type -> api.v2.GetFunctionRunResponse
+	158, // 368: api.v2.V2.ListRuns:output_type -> api.v2.ListRunsResponse
+	159, // 369: api.v2.V2.ListFunctionRuns:output_type -> api.v2.ListFunctionRunsResponse
+	41,  // 370: api.v2.V2.GetEventRuns:output_type -> api.v2.GetEventRunsResponse
+	184, // 371: api.v2.V2.CreateReplay:output_type -> api.v2.CreateReplayResponse
+	44,  // 372: api.v2.V2.Rerun:output_type -> api.v2.RerunResponse
+	161, // 373: api.v2.V2.CancelRun:output_type -> api.v2.CancelRunResponse
+	56,  // 374: api.v2.V2.GetApp:output_type -> api.v2.GetAppResponse
+	60,  // 375: api.v2.V2.GetApps:output_type -> api.v2.GetAppsResponse
+	58,  // 376: api.v2.V2.DeleteApp:output_type -> api.v2.DeleteAppResponse
+	235, // 377: api.v2.V2.CreateBuild:output_type -> api.v2.CreateBuildResponse
+	236, // 378: api.v2.V2.CommitBuild:output_type -> api.v2.BuildResponse
+	236, // 379: api.v2.V2.GetBuild:output_type -> api.v2.BuildResponse
+	237, // 380: api.v2.V2.ListBuilds:output_type -> api.v2.ListBuildsResponse
+	236, // 381: api.v2.V2.CancelBuild:output_type -> api.v2.BuildResponse
+	238, // 382: api.v2.V2.CreateDeploy:output_type -> api.v2.CreateDeployResponse
+	239, // 383: api.v2.V2.CommitDeploy:output_type -> api.v2.DeployResponse
+	239, // 384: api.v2.V2.GetDeploy:output_type -> api.v2.DeployResponse
+	240, // 385: api.v2.V2.ListDeploys:output_type -> api.v2.ListDeploysResponse
+	239, // 386: api.v2.V2.CancelDeploy:output_type -> api.v2.DeployResponse
+	241, // 387: api.v2.V2.GetComputeAccess:output_type -> api.v2.ComputeAccessResponse
+	242, // 388: api.v2.V2.CreateSandbox:output_type -> api.v2.CreateSandboxResponse
+	243, // 389: api.v2.V2.ListSandboxes:output_type -> api.v2.ListSandboxesResponse
+	244, // 390: api.v2.V2.GetSandbox:output_type -> api.v2.GetSandboxResponse
+	245, // 391: api.v2.V2.DestroySandbox:output_type -> api.v2.DestroySandboxResponse
+	246, // 392: api.v2.V2.PauseSandbox:output_type -> api.v2.PauseSandboxResponse
+	247, // 393: api.v2.V2.ResumeSandbox:output_type -> api.v2.ResumeSandboxResponse
+	248, // 394: api.v2.V2.CreateSandboxSnapshot:output_type -> api.v2.CreateSandboxSnapshotResponse
+	249, // 395: api.v2.V2.ListSandboxSnapshots:output_type -> api.v2.ListSandboxSnapshotsResponse
+	250, // 396: api.v2.V2.GetSandboxSnapshot:output_type -> api.v2.GetSandboxSnapshotResponse
+	251, // 397: api.v2.V2.DeleteSandboxSnapshot:output_type -> api.v2.DeleteSandboxSnapshotResponse
+	252, // 398: api.v2.V2.ExecSandbox:output_type -> api.v2.ExecSandboxResponse
+	253, // 399: api.v2.V2.StreamSandboxLogs:output_type -> api.v2.StreamSandboxLogsResponse
+	254, // 400: api.v2.V2.WriteSandboxFile:output_type -> api.v2.WriteSandboxFileResponse
+	255, // 401: api.v2.V2.ReadSandboxFile:output_type -> google.api.HttpBody
+	256, // 402: api.v2.V2.StartSandboxProcess:output_type -> api.v2.StartSandboxProcessResponse
+	257, // 403: api.v2.V2.ListSandboxProcesses:output_type -> api.v2.ListSandboxProcessesResponse
+	258, // 404: api.v2.V2.GetSandboxProcess:output_type -> api.v2.GetSandboxProcessResponse
+	259, // 405: api.v2.V2.SignalSandboxProcess:output_type -> api.v2.SignalSandboxProcessResponse
+	260, // 406: api.v2.V2.WaitSandboxProcess:output_type -> api.v2.WaitSandboxProcessResponse
+	261, // 407: api.v2.V2.GetSandboxProcessOutput:output_type -> api.v2.GetSandboxProcessOutputResponse
+	262, // 408: api.v2.V2.StreamSandboxProcessOutput:output_type -> api.v2.StreamSandboxProcessOutputResponse
+	107, // 409: api.v2.V2.CreateScore:output_type -> api.v2.CreateScoreResponse
+	110, // 410: api.v2.V2.SyncApp:output_type -> api.v2.SyncAppResponse
+	114, // 411: api.v2.V2.ListAppSyncs:output_type -> api.v2.ListAppSyncsResponse
+	116, // 412: api.v2.V2.GetAppSync:output_type -> api.v2.GetAppSyncResponse
+	50,  // 413: api.v2.V2.GetFunctionTrace:output_type -> api.v2.GetFunctionTraceResponse
+	52,  // 414: api.v2.V2.GetFunction:output_type -> api.v2.GetFunctionResponse
+	187, // 415: api.v2.V2.CreateCancellation:output_type -> api.v2.CreateCancellationResponse
+	165, // 416: api.v2.V2.PauseFunction:output_type -> api.v2.PauseFunctionResponse
+	167, // 417: api.v2.V2.ResumeFunction:output_type -> api.v2.ResumeFunctionResponse
+	169, // 418: api.v2.V2.ArchiveFunction:output_type -> api.v2.ArchiveFunctionResponse
+	171, // 419: api.v2.V2.UnarchiveFunction:output_type -> api.v2.UnarchiveFunctionResponse
+	173, // 420: api.v2.V2.PauseFunctions:output_type -> api.v2.PauseFunctionsResponse
+	175, // 421: api.v2.V2.ResumeFunctions:output_type -> api.v2.ResumeFunctionsResponse
+	62,  // 422: api.v2.V2.GetFunctions:output_type -> api.v2.GetFunctionsResponse
+	179, // 423: api.v2.V2.ListEvents:output_type -> api.v2.ListEventsResponse
+	180, // 424: api.v2.V2.GetEvent:output_type -> api.v2.GetEventResponse
+	99,  // 425: api.v2.V2.SendEvent:output_type -> api.v2.SendEventResponse
+	102, // 426: api.v2.V2.InvokeFunction:output_type -> api.v2.InvokeFunctionResponse
+	129, // 427: api.v2.V2.ListInsightsTables:output_type -> api.v2.ListInsightsTablesResponse
+	136, // 428: api.v2.V2.ListInsightsEventSchemas:output_type -> api.v2.ListInsightsEventSchemasResponse
+	133, // 429: api.v2.V2.QueryInsightsPrompt:output_type -> api.v2.QueryInsightsPromptResponse
+	119, // 430: api.v2.V2.QueryInsights:output_type -> api.v2.QueryInsightsResponse
+	139, // 431: api.v2.V2.ListExperiments:output_type -> api.v2.ListExperimentsResponse
+	142, // 432: api.v2.V2.GetExperiment:output_type -> api.v2.GetExperimentResponse
+	148, // 433: api.v2.V2.ListSessionKeys:output_type -> api.v2.ListSessionKeysResponse
+	151, // 434: api.v2.V2.ListSessions:output_type -> api.v2.ListSessionsResponse
+	154, // 435: api.v2.V2.ListSessionRuns:output_type -> api.v2.ListSessionRunsResponse
+	190, // 436: api.v2.V2.SubmitFeedback:output_type -> api.v2.SubmitFeedbackResponse
+	194, // 437: api.v2.V2.GetLoopInbox:output_type -> api.v2.GetLoopInboxResponse
+	197, // 438: api.v2.V2.GetLoopState:output_type -> api.v2.GetLoopStateResponse
+	353, // [353:439] is the sub-list for method output_type
+	267, // [267:353] is the sub-list for method input_type
 	267, // [267:267] is the sub-list for extension type_name
 	267, // [267:267] is the sub-list for extension extendee
 	0,   // [0:267] is the sub-list for field type_name
