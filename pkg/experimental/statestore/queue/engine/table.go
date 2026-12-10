@@ -127,6 +127,7 @@ type pointerState struct {
 	lastReadyMinAt        int64
 	lastReadyAwaiting     bool
 	lastReadyLeaseUntilMS int64
+	readyEventSeq         uint64
 
 	// Lazy per-bucket cardinality & heavy-hitter tracking (pure DRAM; sketch is
 	// nil for single-key buckets and cleaned up on maybePrunePointerLocked).
@@ -280,12 +281,54 @@ type pendingEnqueue struct {
 type stripe struct {
 	mu              lockrank.Mutex[lockrank.QueueStripe]
 	ptrs            map[queue.PointerKey]*pointerState
-	readyPtrs       map[queue.PointerKey]struct{}      // resident pointers with ps.isReady == true
+	readyList       []queue.PointerKey                 // resident pointers with ps.isReady == true
+	readyIdx        map[queue.PointerKey]int           // pointer -> index in readyList
+	readyRemoveGen  *atomic.Uint64                     // shared Table counter bumped on readyList swap/remove
 	pendingEnqueues map[queue.ItemKey]pendingEnqueue   // ItemIDHash -> staged LSN + GroupID
 	pendingClaims   map[queue.ItemKey]uint64           // ItemIDHash -> staged LSN
 	pendingSeqClaim map[queue.PointerKey]uint64        // sequential pointer -> staged LSN
 	coldDirtyPtrs   map[coldqueue.PointerHash]struct{} // pointers that may have unpopped dead/mutated cold copies
 	coldDirtyGen    uint64                             // incremented on every markColdDirtyLocked
+}
+
+func (st *stripe) addReadyLocked(ptr queue.PointerKey) {
+	if _, ok := st.readyIdx[ptr]; ok {
+		return
+	}
+	if st.readyIdx == nil {
+		st.readyIdx = make(map[queue.PointerKey]int)
+	}
+	st.readyIdx[ptr] = len(st.readyList)
+	st.readyList = append(st.readyList, ptr)
+}
+
+func (st *stripe) removeReadyLocked(ptr queue.PointerKey) {
+	idx, ok := st.readyIdx[ptr]
+	if !ok {
+		return
+	}
+	lastIdx := len(st.readyList) - 1
+	if idx != lastIdx {
+		lastPtr := st.readyList[lastIdx]
+		st.readyList[idx] = lastPtr
+		st.readyIdx[lastPtr] = idx
+	}
+	st.readyList[lastIdx] = queue.PointerKey{}
+	st.readyList = st.readyList[:lastIdx]
+	delete(st.readyIdx, ptr)
+	if st.readyRemoveGen != nil {
+		st.readyRemoveGen.Add(1)
+	}
+}
+
+func (st *stripe) clearReadyLocked() {
+	hadAny := len(st.readyList) > 0
+	clear(st.readyList)
+	st.readyList = st.readyList[:0]
+	clear(st.readyIdx)
+	if hadAny && st.readyRemoveGen != nil {
+		st.readyRemoveGen.Add(1)
+	}
 }
 
 func (st *stripe) markColdDirtyLocked(ptrHash coldqueue.PointerHash) {
@@ -529,6 +572,7 @@ type Table struct {
 	inTransitCount    atomic.Int64
 	inProgCount       atomic.Int64
 	readyPointerCount atomic.Int64
+	readyRemoveGen    atomic.Uint64
 
 	// scavengeDropped counts items that a confirmed scavenge deleted at
 	// ScavengeDropLimit since this table opened.  it is not in the checkpoint.
@@ -550,6 +594,10 @@ type Table struct {
 	// recon contains the run tracker anomaly and repair counters and the
 	// state of the primary reconcile pass.
 	recon reconcileState
+
+	// coldProbePhysicalKeyBudget overrides the per-call physical key scan budget
+	// in ProbeOverflowIntoHub when positive (primarily for deterministic budget tests).
+	coldProbePhysicalKeyBudget atomic.Int64
 
 	closed atomic.Bool
 }
@@ -669,7 +717,8 @@ func NewTable(o TableOptions) (*Table, error) {
 	t.runs.onCorrupt = t.recordRunTrackerAnomaly
 	for i := range t.stripes {
 		t.stripes[i].ptrs = make(map[queue.PointerKey]*pointerState)
-		t.stripes[i].readyPtrs = make(map[queue.PointerKey]struct{})
+		t.stripes[i].readyIdx = make(map[queue.PointerKey]int)
+		t.stripes[i].readyRemoveGen = &t.readyRemoveGen
 		t.stripes[i].pendingEnqueues = make(map[queue.ItemKey]pendingEnqueue)
 		t.stripes[i].pendingClaims = make(map[queue.ItemKey]uint64)
 		t.stripes[i].pendingSeqClaim = make(map[queue.PointerKey]uint64)
@@ -1031,7 +1080,7 @@ func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 		return false
 	}
 	delete(st.ptrs, ps.ptr)
-	delete(st.readyPtrs, ps.ptr)
+	st.removeReadyLocked(ps.ptr)
 	t.ptrReg.Unregister(ps.ptr)
 	return true
 }
@@ -1559,9 +1608,9 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 			ps.isReady = false
 			ps.lastReadyAwaiting = false
 			ps.lastReadyLeaseUntilMS = 0
-			delete(st.readyPtrs, ps.ptr)
+			st.removeReadyLocked(ps.ptr)
 			t.readyPointerCount.Add(-1)
-			t.readyGen.Add(1)
+			ps.readyEventSeq = t.readyGen.Add(1)
 		}
 		return
 	}
@@ -1575,9 +1624,10 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 				ps.lastReadyMinAt = minAt
 				ps.lastReadyAwaiting = awaiting
 				ps.lastReadyLeaseUntilMS = leaseUntil
-				st.readyPtrs[ps.ptr] = struct{}{}
+				st.addReadyLocked(ps.ptr)
 				t.readyPointerCount.Add(1)
-				t.readyGen.Add(1)
+				seq := t.readyGen.Add(1)
+				ps.readyEventSeq = seq
 				if t.observer != nil {
 					*events = append(*events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
@@ -1589,13 +1639,15 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 						AwaitingConfirm:         awaiting,
 						ProvisionalLeaseUntilMS: leaseUntil,
 						IsDelta:                 isDelta,
+						EventSeq:                seq,
 					})
 				}
 			} else if minAt != ps.lastReadyMinAt || awaiting != ps.lastReadyAwaiting || leaseUntil != ps.lastReadyLeaseUntilMS {
 				ps.lastReadyMinAt = minAt
 				ps.lastReadyAwaiting = awaiting
 				ps.lastReadyLeaseUntilMS = leaseUntil
-				t.readyGen.Add(1)
+				seq := t.readyGen.Add(1)
+				ps.readyEventSeq = seq
 				if t.observer != nil {
 					*events = append(*events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
@@ -1607,6 +1659,7 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 						AwaitingConfirm:         awaiting,
 						ProvisionalLeaseUntilMS: leaseUntil,
 						IsDelta:                 isDelta,
+						EventSeq:                seq,
 					})
 				}
 			}
@@ -1617,15 +1670,17 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 		ps.isReady = false
 		ps.lastReadyAwaiting = false
 		ps.lastReadyLeaseUntilMS = 0
-		delete(st.readyPtrs, ps.ptr)
+		st.removeReadyLocked(ps.ptr)
 		t.readyPointerCount.Add(-1)
-		t.readyGen.Add(1)
+		seq := t.readyGen.Add(1)
+		ps.readyEventSeq = seq
 		// Never emit ReadyEventEmpty for an unhydrated delta: its evicted cold
 		// base in 's'/'r' may still hold ready items.
 		if t.observer != nil && ps.coldMetaLoaded {
 			*events = append(*events, queue.ReadyEvent{
-				Kind:    queue.ReadyEventEmpty,
-				Pointer: ps.ptr,
+				Kind:     queue.ReadyEventEmpty,
+				Pointer:  ps.ptr,
+				EventSeq: seq,
 			})
 		}
 	}
@@ -1688,7 +1743,7 @@ func (t *Table) Close() error {
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
-		clear(st.readyPtrs)
+		st.clearReadyLocked()
 		clear(st.coldDirtyPtrs)
 		st.coldDirtyGen++
 		st.mu.Unlock()

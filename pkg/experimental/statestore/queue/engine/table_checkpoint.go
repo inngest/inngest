@@ -956,7 +956,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			}
 		}
 		clear(st.ptrs)
-		clear(st.readyPtrs)
+		st.clearReadyLocked()
 		clear(st.pendingEnqueues)
 		clear(st.pendingClaims)
 		clear(st.pendingSeqClaim)

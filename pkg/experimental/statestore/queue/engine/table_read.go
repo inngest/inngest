@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -1764,7 +1765,7 @@ func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
 		for i := range t.stripes {
 			st := &t.stripes[i]
 			st.mu.Lock()
-			for ptr := range st.readyPtrs {
+			for _, ptr := range st.readyList {
 				ps := st.ptrs[ptr]
 				if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
 					continue
@@ -1815,6 +1816,701 @@ func (t *Table) HasEvictedReadyPointers() bool {
 	return t.coldIdx != nil && t.evictedReadyPtrCount.Load() > 0
 }
 
+// EvictedReadyPointerCount returns the number of ready cold-FIFO pointers
+// currently evicted to ColdIndex ('s'/'r').
+func (t *Table) EvictedReadyPointerCount() int64 {
+	return t.evictedReadyPtrCount.Load()
+}
+
+// EvictedShallowPointerCount returns the number of evicted ready pointers
+// backed by ShallowFIFO ('q') rather than ODirect lanes.
+func (t *Table) EvictedShallowPointerCount() int64 {
+	return t.evictedShallowPtrCount.Load()
+}
+
+// OverflowProbeResult summarizes one bounded DRAM and/or ColdIndex overflow
+// discovery pass into ReadyHub. Item wake hints (NextItemWakeAtMS) are subject
+// to ClaimWork lookahead, whereas confirmation deadlines (NextConfirmWakeAtMS)
+// are exact wall/SimClock timestamps that must never have lookahead subtracted.
+type OverflowProbeResult struct {
+	FoundDue            int
+	Seeded              int
+	NextItemWakeAtMS    int64
+	HasNextItemWake     bool
+	NextConfirmWakeAtMS int64
+	HasNextConfirmWake  bool
+	NeedsRetry          bool
+}
+
+func (r *OverflowProbeResult) foldItemWake(atMS int64) {
+	if atMS > 0 && (!r.HasNextItemWake || atMS < r.NextItemWakeAtMS) {
+		r.NextItemWakeAtMS = atMS
+		r.HasNextItemWake = true
+	}
+}
+
+func (r *OverflowProbeResult) foldConfirmWake(atMS int64) {
+	if atMS > 0 && (!r.HasNextConfirmWake || atMS < r.NextConfirmWakeAtMS) {
+		r.NextConfirmWakeAtMS = atMS
+		r.HasNextConfirmWake = true
+	}
+}
+
+func applyColdProbeCursorToScanOpts(opts *ColdReadyScanOptions, cur coldProbeCursor, maxValid uint64, aborted []EpochRange) {
+	if !cur.hasCursor {
+		return
+	}
+	opts.HasCursor = true
+	opts.AfterMinAtMS = cur.afterMinAtMS
+	opts.AfterScopeL4 = cur.afterScopeL4
+	opts.HasPtrCursor = cur.hasPtrCursor
+	opts.AfterPtrMinAtMS = cur.afterPtrMinAtMS
+	opts.AfterPointerHash = cur.afterPointerHash
+
+	sameView := cur.snapshotMaxValid == maxValid && slices.Equal(cur.snapshotAborted, aborted)
+	if sameView {
+		opts.ResumeStage = cur.resumeStage
+		opts.BeforeEpoch = cur.beforeEpoch
+		opts.ResumeColdCount = cur.resumeColdCount
+		opts.ResumeSpillEpoch = cur.resumeSpillEpoch
+		return
+	}
+
+	// MVCC view advanced since this cursor was captured: discard cached
+	// intra-slot ColdCount/SpillEpoch/BeforeEpoch and re-read any unresolved
+	// 'r' or 's' slot at the fresh (maxValid, aborted) view so stale partially
+	// decoded records are never emitted while preserving logical rotation.
+	freshBefore := maxValid + 1
+	if maxValid == math.MaxUint64 {
+		freshBefore = math.MaxUint64
+	}
+	opts.ResumeColdCount = 0
+	opts.ResumeSpillEpoch = 0
+	switch cur.resumeStage {
+	case ColdReadyScanStageNone:
+		opts.ResumeStage = ColdReadyScanStageNone
+		opts.BeforeEpoch = 0
+	case ColdReadyScanStageReadyScope:
+		opts.HasPtrCursor = false
+		opts.AfterPtrMinAtMS = 0
+		opts.AfterPointerHash = coldqueue.PointerHash{}
+		opts.ResumeStage = ColdReadyScanStageReadyScope
+		opts.BeforeEpoch = freshBefore
+	case ColdReadyScanStageReadyPtr, ColdReadyScanStagePtrHash:
+		opts.HasPtrCursor = true
+		opts.ResumeStage = ColdReadyScanStageReadyPtr
+		opts.BeforeEpoch = freshBefore
+	default:
+		opts.ResumeStage = ColdReadyScanStageNone
+		opts.BeforeEpoch = 0
+	}
+}
+
+func coldProbeCursorFromResult(res ColdReadyScanResult, maxValid uint64, aborted []EpochRange) coldProbeCursor {
+	if res.Exhausted || !res.HasNextCursor {
+		return coldProbeCursor{}
+	}
+	return coldProbeCursor{
+		hasCursor:        true,
+		afterMinAtMS:     res.NextAfterMinAtMS,
+		afterScopeL4:     res.NextAfterScopeL4,
+		hasPtrCursor:     res.HasNextPtrCursor,
+		afterPtrMinAtMS:  res.NextAfterPtrMinAtMS,
+		afterPointerHash: res.NextAfterPointerHash,
+		resumeStage:      res.NextResumeStage,
+		beforeEpoch:      res.NextBeforeEpoch,
+		resumeColdCount:  res.NextResumeColdCount,
+		resumeSpillEpoch: res.NextResumeSpillEpoch,
+		snapshotMaxValid: maxValid,
+		snapshotAborted:  slices.Clone(aborted),
+	}
+}
+
+type coldOverflowPassResult struct {
+	foundDue         int
+	seeded           int
+	nextItemWakeAt   int64
+	hasItemWake      bool
+	nextConfirmAt    int64
+	hasConfirmWake   bool
+	nextCursor       coldProbeCursor
+	exhausted        bool
+	hitBudget        bool
+	keysConsumed     int
+}
+
+func (t *Table) scanColdOverflowPass(
+	hub *ReadyHub,
+	nowMS int64,
+	lookaheadMS int64,
+	startCursor coldProbeCursor,
+	targetDue int,
+	perScopeQuota int,
+	totalKeyBudget int,
+	pageKeyBudget int,
+	rotateAdmit bool,
+	maxRotAdd int,
+) (coldOverflowPassResult, error) {
+	var out coldOverflowPassResult
+	if t.coldIdx == nil || t.evictedReadyPtrCount.Load() == 0 || targetDue <= 0 || totalKeyBudget <= 0 {
+		out.exhausted = true
+		return out, nil
+	}
+	maxValid, aborted := t.coldIdxReadState()
+	if maxValid == 0 {
+		out.exhausted = true
+		return out, nil
+	}
+
+	cutoffMS := nowMS + lookaheadMS
+	passEvictGen := hub.OverflowEvictGen()
+	skipScope := func(sc queue.ScopePath) bool {
+		return t.scopeCtrl.IsPointerPaused(queue.PointerKey{Scope: sc})
+	}
+	opts := ColdReadyScanOptions{
+		HasCutoffMS:         true,
+		CutoffMS:            cutoffMS,
+		MaxPointersPerScope: math.MaxInt,
+		SkipScope:           skipScope,
+	}
+	applyColdProbeCursorToScanOpts(&opts, startCursor, maxValid, aborted)
+
+	var (
+		discovered       []queue.ReadyEvent
+		deferredEvents   []queue.ReadyEvent
+		eligiblePerScope map[[16]byte]int
+	)
+	if perScopeQuota > 0 {
+		eligiblePerScope = make(map[[16]byte]int)
+	}
+
+	remainingKeys := totalKeyBudget
+	curCursor := startCursor
+	for len(discovered) < targetDue && remainingKeys > 0 {
+		need := targetDue - len(discovered)
+		if need > 16 {
+			need = 16
+		}
+		opts.MaxTotalPointers = need
+		opts.MaxScopes = max(need, 16)
+		opts.MaxPhysicalKeys = min(pageKeyBudget, remainingKeys)
+
+		res, scanErr := t.coldIdx.ScanReadyCandidates(opts, maxValid, aborted)
+		if scanErr != nil {
+			if t.closed.Load() && errors.Is(scanErr, ErrColdIndexClosed) {
+				return out, queue.ErrClosed
+			}
+			return out, scanErr
+		}
+
+		consumed := res.PhysicalKeysExamined
+		if consumed <= 0 {
+			consumed = 1
+		}
+		remainingKeys -= consumed
+		out.keysConsumed += consumed
+
+		if res.HasNextWakeAtMS && (!out.hasItemWake || res.NextWakeAtMS < out.nextItemWakeAt) {
+			out.nextItemWakeAt = res.NextWakeAtMS
+			out.hasItemWake = true
+		}
+
+		for _, cand := range res.Candidates {
+			if cand.ColdCount <= 0 || t.scopeCtrl.IsPointerPaused(cand.Pointer) || t.hasEvictedPtrCancelPending(cand.Pointer.PointerHash()) {
+				continue
+			}
+			minAt := cand.MinAtMS
+			count := cand.ColdCount
+			suppressed := false
+			alreadyLoaded := false
+			var provCount int64
+			var provUntilMS int64
+			var eventSeq uint64
+
+			st := t.stripeOf(cand.Pointer)
+			st.mu.Lock()
+			if ps := st.ptrs[cand.Pointer]; ps != nil {
+				if ps.parked || (ps.sequential && ps.inProgCount > 0) {
+					suppressed = true
+				} else if ps.coldMetaLoaded {
+					alreadyLoaded = true
+				} else {
+					count += ps.backlog()
+					if hotMin, hasHot := ps.minHotOrColdAtMS(); hasHot && hotMin < minAt {
+						minAt = hotMin
+					}
+					provCount = ps.provisionalCount
+					provUntilMS = ps.provisionalLeaseUntilMS
+					eventSeq = ps.readyEventSeq
+				}
+			} else {
+				eventSeq = t.readyGen.Load()
+			}
+			st.mu.Unlock()
+			if suppressed || alreadyLoaded {
+				continue
+			}
+			if provCount > 0 && provUntilMS > nowMS {
+				if !out.hasConfirmWake || provUntilMS < out.nextConfirmAt {
+					out.nextConfirmAt = provUntilMS
+					out.hasConfirmWake = true
+				}
+				deferredEvents = append(deferredEvents, queue.ReadyEvent{
+					Kind:                    queue.ReadyEventReady,
+					Pointer:                 cand.Pointer,
+					MinAtMS:                 minAt,
+					Count:                   count,
+					Priority:                t.scopeCtrl.ResolvePriority(cand.Pointer),
+					ProvisionalCount:        provCount,
+					AwaitingConfirm:         true,
+					ProvisionalLeaseUntilMS: provUntilMS,
+					IsDelta:                 true,
+					EventSeq:                eventSeq,
+				})
+				continue
+			}
+			if minAt > cutoffMS {
+				if !out.hasItemWake || minAt < out.nextItemWakeAt {
+					out.nextItemWakeAt = minAt
+					out.hasItemWake = true
+				}
+				continue
+			}
+			l4 := cand.Pointer.Scope.L4
+			if perScopeQuota > 0 && eligiblePerScope[l4] >= perScopeQuota {
+				continue
+			}
+			if perScopeQuota > 0 {
+				eligiblePerScope[l4]++
+			}
+			discovered = append(discovered, queue.ReadyEvent{
+				Kind:     queue.ReadyEventReady,
+				Pointer:  cand.Pointer,
+				MinAtMS:  minAt,
+				Count:    count,
+				Priority: t.scopeCtrl.ResolvePriority(cand.Pointer),
+				IsDelta:  true,
+				EventSeq: eventSeq,
+			})
+		}
+
+		if res.Exhausted || !res.HasNextCursor {
+			out.exhausted = true
+			curCursor = coldProbeCursor{}
+			break
+		}
+
+		curCursor = coldProbeCursorFromResult(res, maxValid, aborted)
+		if perScopeQuota > 0 && curCursor.hasPtrCursor && eligiblePerScope[curCursor.afterScopeL4] >= perScopeQuota {
+			// Advance past the remainder of this scope once perScopeQuota
+			// eligible pointers have been accepted from it.
+			curCursor.hasPtrCursor = false
+			curCursor.afterPtrMinAtMS = 0
+			curCursor.afterPointerHash = coldqueue.PointerHash{}
+			curCursor.resumeStage = ColdReadyScanStageNone
+			curCursor.beforeEpoch = 0
+			curCursor.resumeColdCount = 0
+			curCursor.resumeSpillEpoch = 0
+		}
+
+		if len(discovered) >= targetDue {
+			break
+		}
+		if remainingKeys <= 0 {
+			out.hitBudget = true
+			break
+		}
+
+		opts.HasCursor = curCursor.hasCursor
+		opts.AfterMinAtMS = curCursor.afterMinAtMS
+		opts.AfterScopeL4 = curCursor.afterScopeL4
+		opts.HasPtrCursor = curCursor.hasPtrCursor
+		opts.AfterPtrMinAtMS = curCursor.afterPtrMinAtMS
+		opts.AfterPointerHash = curCursor.afterPointerHash
+		opts.ResumeStage = curCursor.resumeStage
+		opts.BeforeEpoch = curCursor.beforeEpoch
+		opts.ResumeColdCount = curCursor.resumeColdCount
+		opts.ResumeSpillEpoch = curCursor.resumeSpillEpoch
+	}
+
+	out.nextCursor = curCursor
+	out.foundDue = len(discovered)
+	if len(deferredEvents) > 0 {
+		hub.seedOverflowReady(deferredEvents, false, cutoffMS, 0, true, passEvictGen)
+	}
+	if len(discovered) > 0 {
+		out.seeded = hub.seedOverflowReady(discovered, rotateAdmit, cutoffMS, maxRotAdd, false, 0)
+	}
+	return out, nil
+}
+
+// ProbeOverflowIntoHub performs a bounded, resumable discovery pass over
+// overflowed resident DRAM ready lists (st.readyList) and evicted ColdIndex
+// ready entries ('r'/'s'), recovering authoritative AwaitingConfirm and
+// ProvisionalLeaseUntilMS state from Table and seeding due candidates into hub.
+//
+// Item eligibility uses cutoffMS = nowMS + lookaheadMS, while provisional
+// lease deferral compares provisionalLeaseUntilMS strictly against nowMS so
+// expired-but-unscavenged provisional leases are rediscovered as claimable.
+//
+// When rotate is true (active-claim probing), runs a small anchor pass from
+// the earliest cold scopes followed by rotating cold and DRAM passes that split
+// the bounded rotation queue fairly between DRAM overflow and evicted cold
+// scopes. When rotate is false (pre-park / external probing), scans for
+// earliest due work and reports exact item vs. confirmation wake hints plus
+// NeedsRetry when budgets ran out before finding due items or a transient
+// ColdIndex read error occurred.
+//
+// Caller MUST NOT hold cmu, st.mu, trackerMu, or hub.mu.
+func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, rotate bool) (OverflowProbeResult, error) {
+	var out OverflowProbeResult
+	if hub == nil || t.closed.Load() {
+		return out, nil
+	}
+
+	cutoffMS := nowMS + lookaheadMS
+	maxEntries := hub.MaxEntries()
+	maxPerScope := hub.MaxEntriesPerScope()
+	perScopeQuota := 4
+	if maxPerScope > 0 && maxPerScope < perScopeQuota {
+		perScopeQuota = maxPerScope
+	}
+	targetDue := 64
+	if maxEntries > 0 {
+		if rotate {
+			targetDue = min(max(maxEntries/2, 1), 16)
+		} else {
+			targetDue = min(max(maxEntries, 8), 64)
+		}
+	} else if rotate {
+		targetDue = 16
+	}
+
+	dramCur, coldCur, startEvictGen := hub.TakeProbeCursors()
+	var (
+		dramScanned    bool
+		dramExhausted  bool
+		dramNeedsRetry bool
+		nextDRAMCur    = dramCur
+
+		coldScanned    bool
+		coldExhausted  bool
+		coldNeedsRetry bool
+		nextColdCur    = coldCur
+		coldReadErr    error
+	)
+
+	runDRAMScan := func(maxRot int) {
+		if !hub.IsDRAMOverflowed() {
+			return
+		}
+		dramScanned = true
+		startRemoveGen := t.readyRemoveGen.Load()
+		dramPassEvictGen := hub.OverflowEvictGen()
+		const perStripeSlice = 64
+		maxDRAMExamined := 256
+		if maxEntries > 0 {
+			maxDRAMExamined = max(maxEntries*4, 128)
+		}
+		startS := dramCur.stripe
+		startOff := dramCur.offset
+		if startS < 0 || startS >= len(t.stripes) {
+			startS = 0
+			startOff = 0
+		}
+		startedFromZero := startS == 0 && startOff == 0
+		curS := startS
+		curOff := startOff
+		examined := 0
+		stripesCompleted := 0
+		wrappingTail := startOff > 0
+		dramSkippedAny := false
+		finishedAllStripes := false
+		var dramDue []queue.ReadyEvent
+		var dramDeferred []queue.ReadyEvent
+		var dramScopeCount map[[16]byte]int
+		if rotate {
+			dramScopeCount = make(map[[16]byte]int)
+		}
+
+		for examined < maxDRAMExamined && len(dramDue) < targetDue {
+			st := &t.stripes[curS]
+			st.mu.Lock()
+			limit := len(st.readyList)
+			if wrappingTail && stripesCompleted == len(t.stripes) && startOff < limit {
+				limit = startOff
+			}
+			if curOff >= limit {
+				st.mu.Unlock()
+				curOff = 0
+				stripesCompleted++
+				if (!wrappingTail && stripesCompleted >= len(t.stripes)) || (wrappingTail && stripesCompleted > len(t.stripes)) {
+					finishedAllStripes = true
+					curS = 0
+					curOff = 0
+					break
+				}
+				curS = (curS + 1) % len(t.stripes)
+				continue
+			}
+
+			end := min(limit, curOff+perStripeSlice)
+			if remain := maxDRAMExamined - examined; end-curOff > remain {
+				end = curOff + remain
+			}
+			brokeForTarget := false
+			for i := curOff; i < end; i++ {
+				ptr := st.readyList[i]
+				examined++
+				ps := st.ptrs[ptr]
+				if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+					continue
+				}
+				minAt, hasMin := ps.minHotOrColdAtMS()
+				if !hasMin {
+					continue
+				}
+				if ps.provisionalCount > 0 && ps.provisionalLeaseUntilMS > nowMS {
+					dramSkippedAny = true
+					out.foldConfirmWake(ps.provisionalLeaseUntilMS)
+					dramDeferred = append(dramDeferred, queue.ReadyEvent{
+						Kind:                    queue.ReadyEventReady,
+						Pointer:                 ptr,
+						MinAtMS:                 minAt,
+						Count:                   ps.backlog(),
+						Priority:                t.scopeCtrl.ResolvePriority(ptr),
+						ProvisionalCount:        ps.provisionalCount,
+						AwaitingConfirm:         true,
+						ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+						EventSeq:                ps.readyEventSeq,
+					})
+					continue
+				}
+				if minAt > cutoffMS {
+					dramSkippedAny = true
+					out.foldItemWake(minAt)
+					continue
+				}
+				if rotate {
+					l4 := ptr.Scope.L4
+					if dramScopeCount[l4] >= perScopeQuota {
+						dramSkippedAny = true
+						continue
+					}
+					dramScopeCount[l4]++
+				}
+				dramDue = append(dramDue, queue.ReadyEvent{
+					Kind:     queue.ReadyEventReady,
+					Pointer:  ptr,
+					MinAtMS:  minAt,
+					Count:    ps.backlog(),
+					Priority: t.scopeCtrl.ResolvePriority(ptr),
+					EventSeq: ps.readyEventSeq,
+				})
+				if len(dramDue) >= targetDue {
+					curOff = i + 1
+					brokeForTarget = true
+					if curOff < limit {
+						dramSkippedAny = true
+					}
+					break
+				}
+			}
+			if !brokeForTarget {
+				curOff = end
+			}
+			finishedSlice := curOff >= limit
+			st.mu.Unlock()
+
+			if finishedSlice {
+				curOff = 0
+				stripesCompleted++
+				if (!wrappingTail && stripesCompleted >= len(t.stripes)) || (wrappingTail && stripesCompleted > len(t.stripes)) {
+					finishedAllStripes = true
+					curS = 0
+					curOff = 0
+					break
+				}
+				curS = (curS + 1) % len(t.stripes)
+			}
+			if brokeForTarget {
+				break
+			}
+		}
+		if !finishedAllStripes {
+			dramSkippedAny = true
+			if len(dramDue) == 0 && examined >= maxDRAMExamined {
+				dramNeedsRetry = true
+			}
+		}
+		nextDRAMCur = dramProbeCursor{stripe: curS, offset: curOff}
+
+		if len(dramDeferred) > 0 {
+			hub.seedOverflowReady(dramDeferred, false, cutoffMS, 0, true, dramPassEvictGen)
+		}
+		if len(dramDue) > 0 {
+			out.FoundDue += len(dramDue)
+			out.Seeded += hub.seedOverflowReady(dramDue, rotate, cutoffMS, maxRot, false, 0)
+		}
+		dramExhausted = startedFromZero && finishedAllStripes && !dramSkippedAny && t.readyRemoveGen.Load() == startRemoveGen
+	}
+
+	runColdScan := func(maxRot int) {
+		if !t.HasEvictedReadyPointers() {
+			return
+		}
+		coldScanned = true
+		totalKeyBudget := 65536
+		pageKeyBudget := 4096
+		if override := int(t.coldProbePhysicalKeyBudget.Load()); override > 0 {
+			totalKeyBudget = override
+			pageKeyBudget = min(pageKeyBudget, override)
+		}
+
+		if rotate {
+			// Anchor pass: admit earliest-due evicted work by timestamp order.
+			anchorKeys := min(totalKeyBudget/4, 4096)
+			if anchorKeys < 1 {
+				anchorKeys = 1
+			}
+			anchorRes, aErr := t.scanColdOverflowPass(
+				hub, nowMS, lookaheadMS, coldProbeCursor{}, min(4, targetDue), min(2, perScopeQuota),
+				anchorKeys, min(pageKeyBudget, anchorKeys), false, 0,
+			)
+			if aErr != nil {
+				coldReadErr = aErr
+				return
+			}
+			out.FoundDue += anchorRes.foundDue
+			out.Seeded += anchorRes.seeded
+			if anchorRes.hasItemWake {
+				out.foldItemWake(anchorRes.nextItemWakeAt)
+			}
+			if anchorRes.hasConfirmWake {
+				out.foldConfirmWake(anchorRes.nextConfirmAt)
+			}
+			remKeys := totalKeyBudget - anchorRes.keysConsumed
+			if remKeys < 1 {
+				remKeys = 1
+			}
+			// Rotating pass: resume from persistent coldCursor and give
+			// discovered due pointers rotation dispatch turns.
+			rotRes, rErr := t.scanColdOverflowPass(
+				hub, nowMS, lookaheadMS, coldCur, targetDue, perScopeQuota,
+				remKeys, min(pageKeyBudget, remKeys), true, maxRot,
+			)
+			if rErr != nil {
+				coldReadErr = rErr
+				return
+			}
+			out.FoundDue += rotRes.foundDue
+			out.Seeded += rotRes.seeded
+			if rotRes.hasItemWake {
+				out.foldItemWake(rotRes.nextItemWakeAt)
+			}
+			if rotRes.hasConfirmWake {
+				out.foldConfirmWake(rotRes.nextConfirmAt)
+			}
+			nextColdCur = rotRes.nextCursor
+			coldExhausted = rotRes.exhausted && !coldCur.hasCursor
+			return
+		}
+
+		// Pre-park / external probe: resume saved cursor (to make forward
+		// progress past budget-exhausting tombstones) and wrap to the
+		// beginning of 'r' if we started mid-way and reached exhaustion
+		// with zero due pointers found.
+		startedMidway := coldCur.hasCursor
+		pass1, pErr := t.scanColdOverflowPass(
+			hub, nowMS, lookaheadMS, coldCur, targetDue, 0,
+			totalKeyBudget, pageKeyBudget, false, 0,
+		)
+		if pErr != nil {
+			coldReadErr = pErr
+			return
+		}
+		out.FoundDue += pass1.foundDue
+		out.Seeded += pass1.seeded
+		if pass1.hasItemWake {
+			out.foldItemWake(pass1.nextItemWakeAt)
+		}
+		if pass1.hasConfirmWake {
+			out.foldConfirmWake(pass1.nextConfirmAt)
+		}
+		nextColdCur = pass1.nextCursor
+		coldExhausted = pass1.exhausted && !startedMidway
+		if pass1.hitBudget && pass1.foundDue == 0 {
+			coldNeedsRetry = true
+		} else if startedMidway && pass1.exhausted && pass1.foundDue == 0 {
+			remKeys := totalKeyBudget - pass1.keysConsumed
+			if remKeys <= 0 {
+				nextColdCur = coldProbeCursor{}
+				coldNeedsRetry = true
+			} else {
+				pass2, p2Err := t.scanColdOverflowPass(
+					hub, nowMS, lookaheadMS, coldProbeCursor{}, targetDue, 0,
+					remKeys, min(pageKeyBudget, remKeys), false, 0,
+				)
+				if p2Err != nil {
+					coldReadErr = p2Err
+					return
+				}
+				out.FoundDue += pass2.foundDue
+				out.Seeded += pass2.seeded
+				if pass2.hasItemWake {
+					out.foldItemWake(pass2.nextItemWakeAt)
+				}
+				if pass2.hasConfirmWake {
+					out.foldConfirmWake(pass2.nextConfirmAt)
+				}
+				nextColdCur = pass2.nextCursor
+				coldExhausted = pass2.exhausted
+				if pass2.hitBudget && pass2.foundDue == 0 {
+					coldNeedsRetry = true
+				}
+			}
+		}
+	}
+
+	rotCap := hub.RotationQueueCap()
+	hasDRAM := hub.IsDRAMOverflowed()
+	hasCold := t.HasEvictedReadyPointers()
+	if rotate && hasDRAM && hasCold {
+		// Split the bounded rotation queue fairly between DRAM overflow and
+		// evicted cold scopes, alternating which side gets first turn so
+		// neither hot DRAM nor cold scopes can saturate the rotation queue.
+		half := max(1, rotCap/2)
+		if hub.nextRotationProbeTurn()%2 == 0 {
+			runColdScan(half)
+			if coldReadErr != nil && isTerminalPromoteError(coldReadErr) {
+				return out, coldReadErr
+			}
+			runDRAMScan(rotCap)
+		} else {
+			runDRAMScan(half)
+			runColdScan(rotCap)
+		}
+	} else {
+		runDRAMScan(rotCap)
+		runColdScan(rotCap)
+	}
+
+	residentReadyCount := t.readyPointerCount.Load()
+	if coldReadErr != nil {
+		if isTerminalPromoteError(coldReadErr) {
+			return out, coldReadErr
+		}
+		// Persist any DRAM cursor progress without clobbering coldCursor.
+		hub.CommitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, coldCur, false, false, startEvictGen)
+		out.NeedsRetry = out.FoundDue == 0
+		return out, coldReadErr
+	}
+
+	hub.CommitProbeCursors(nextDRAMCur, dramScanned, dramExhausted, residentReadyCount, nextColdCur, coldScanned, coldExhausted, startEvictGen)
+	out.NeedsRetry = out.FoundDue == 0 && (dramNeedsRetry || coldNeedsRetry)
+	return out, nil
+}
+
 // SeedEvictedReadyIntoHub probes ColdIndex ('r'/'s') for evicted ready pointers
 // due at or before cutoffMS (skipping paused scopes, parked/busy DRAM deltas,
 // and pending pointer cancellations) and seeds discovered entries into hub
@@ -1838,7 +2534,9 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 		return t.scopeCtrl.IsPointerPaused(queue.PointerKey{Scope: sc})
 	}
 
+	nowMS := t.EffectiveNowMS(t.clock.NowMS())
 	for drainAttempt := 0; ; drainAttempt++ {
+		passEvictGen := hub.OverflowEvictGen()
 		maxValid, aborted := t.coldIdxReadState()
 		opts := ColdReadyScanOptions{
 			HasCutoffMS:         true,
@@ -1850,10 +2548,11 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 			SkipScope:           skipScope,
 		}
 		var (
-			discovered []queue.ReadyEvent
-			scanErr    error
-			wakeAt     int64
-			hasWake    bool
+			discovered     []queue.ReadyEvent
+			deferredEvents []queue.ReadyEvent
+			scanErr        error
+			wakeAt         int64
+			hasWake        bool
 		)
 		remainingKeys := totalPhysicalKeyBudget
 		for page := 0; len(discovered) < limit && remainingKeys > 0; page++ {
@@ -1883,6 +2582,9 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 				count := cand.ColdCount
 				suppressed := false
 				alreadyLoaded := false
+				var provCount int64
+				var provUntilMS int64
+				var eventSeq uint64
 				st := t.stripeOf(cand.Pointer)
 				st.mu.Lock()
 				if ps := st.ptrs[cand.Pointer]; ps != nil {
@@ -1895,10 +2597,30 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 						if hotMin, hasHot := ps.minHotOrColdAtMS(); hasHot && hotMin < minAt {
 							minAt = hotMin
 						}
+						provCount = ps.provisionalCount
+						provUntilMS = ps.provisionalLeaseUntilMS
+						eventSeq = ps.readyEventSeq
 					}
+				} else {
+					eventSeq = t.readyGen.Load()
 				}
 				st.mu.Unlock()
 				if suppressed || alreadyLoaded {
+					continue
+				}
+				if provCount > 0 && provUntilMS > nowMS {
+					deferredEvents = append(deferredEvents, queue.ReadyEvent{
+						Kind:                    queue.ReadyEventReady,
+						Pointer:                 cand.Pointer,
+						MinAtMS:                 minAt,
+						Count:                   count,
+						Priority:                t.scopeCtrl.ResolvePriority(cand.Pointer),
+						ProvisionalCount:        provCount,
+						AwaitingConfirm:         true,
+						ProvisionalLeaseUntilMS: provUntilMS,
+						IsDelta:                 true,
+						EventSeq:                eventSeq,
+					})
 					continue
 				}
 				discovered = append(discovered, queue.ReadyEvent{
@@ -1908,6 +2630,7 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 					Count:    count,
 					Priority: t.scopeCtrl.ResolvePriority(cand.Pointer),
 					IsDelta:  true,
+					EventSeq: eventSeq,
 				})
 				if len(discovered) >= limit {
 					break
@@ -1928,6 +2651,9 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 			opts.ResumeSpillEpoch = res.NextResumeSpillEpoch
 		}
 		if scanErr == nil {
+			if len(deferredEvents) > 0 {
+				hub.seedOverflowReady(deferredEvents, false, cutoffMS, 0, true, passEvictGen)
+			}
 			n := hub.SeedColdReady(discovered)
 			return len(discovered), n, wakeAt, hasWake, nil
 		}
@@ -1942,7 +2668,96 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 	}
 }
 
-// SyncReadyHub atomically snapshots all ready pointers (DRAM + evicted ready
+// scanBoundedEvictedReadyCandidates scans up to maxCandidates evicted ready
+// pointers within maxPhysicalKeys off cmu, returning the candidates, whether
+// more cold entries remain (coldOverflowed), and the exact MVCC-tagged resume
+// cursor to hand off to ReadyHub.
+func (t *Table) scanBoundedEvictedReadyCandidates(maxCandidates, maxPhysicalKeys int) ([]ColdReadyCandidate, bool, coldProbeCursor, int64, error) {
+	if t.coldIdx == nil || maxCandidates <= 0 || maxPhysicalKeys <= 0 {
+		return nil, false, coldProbeCursor{}, 0, nil
+	}
+	const maxDrainRetries = 4
+	skipScope := func(sc queue.ScopePath) bool {
+		return t.scopeCtrl.IsPointerPaused(queue.PointerKey{Scope: sc})
+	}
+	for drainAttempt := 0; ; drainAttempt++ {
+		maxValid, aborted := t.coldIdxReadState()
+		if maxValid == 0 {
+			return nil, false, coldProbeCursor{}, 0, nil
+		}
+		var (
+			out           []ColdReadyCandidate
+			err           error
+			nextCursor    coldProbeCursor
+			overflowed    bool
+			nextWakeAtMS  int64
+			remainingKeys = maxPhysicalKeys
+		)
+		opts := ColdReadyScanOptions{
+			MaxScopes:           min(maxCandidates, 256),
+			MaxPointersPerScope: math.MaxInt,
+			MaxTotalPointers:    min(maxCandidates, 256),
+			MaxPhysicalKeys:     min(4096, remainingKeys),
+			SkipScope:           skipScope,
+		}
+		for len(out) < maxCandidates && remainingKeys > 0 {
+			need := maxCandidates - len(out)
+			if need > 256 {
+				need = 256
+			}
+			opts.MaxTotalPointers = need
+			opts.MaxScopes = need
+			opts.MaxPhysicalKeys = min(4096, remainingKeys)
+			var res ColdReadyScanResult
+			res, err = t.coldIdx.ScanReadyCandidates(opts, maxValid, aborted)
+			if err != nil {
+				break
+			}
+			consumed := res.PhysicalKeysExamined
+			if consumed <= 0 {
+				consumed = 1
+			}
+			remainingKeys -= consumed
+			out = append(out, res.Candidates...)
+			if res.HasNextWakeAtMS && (nextWakeAtMS == 0 || res.NextWakeAtMS < nextWakeAtMS) {
+				nextWakeAtMS = res.NextWakeAtMS
+			}
+			if res.Exhausted || !res.HasNextCursor {
+				overflowed = false
+				nextCursor = coldProbeCursor{}
+				break
+			}
+			overflowed = true
+			nextCursor = coldProbeCursorFromResult(res, maxValid, aborted)
+			if len(out) >= maxCandidates || remainingKeys <= 0 {
+				break
+			}
+			opts.HasCursor = true
+			opts.AfterMinAtMS = res.NextAfterMinAtMS
+			opts.AfterScopeL4 = res.NextAfterScopeL4
+			opts.HasPtrCursor = res.HasNextPtrCursor
+			opts.AfterPtrMinAtMS = res.NextAfterPtrMinAtMS
+			opts.AfterPointerHash = res.NextAfterPointerHash
+			opts.ResumeStage = res.NextResumeStage
+			opts.BeforeEpoch = res.NextBeforeEpoch
+			opts.ResumeColdCount = res.NextResumeColdCount
+			opts.ResumeSpillEpoch = res.NextResumeSpillEpoch
+		}
+		if err == nil {
+			return out, overflowed, nextCursor, nextWakeAtMS, nil
+		}
+		if errors.Is(err, ErrColdIndexDraining) && drainAttempt+1 < maxDrainRetries {
+			runtime.Gosched()
+			continue
+		}
+		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+			return nil, false, coldProbeCursor{}, 0, queue.ErrClosed
+		}
+		return nil, false, coldProbeCursor{}, 0, err
+	}
+}
+
+// SyncReadyHub atomically snapshots ready pointers (DRAM + evicted ready
 // pointers) and seeds hub. Callers that need transient ColdIndex read errors
 // surfaced so they can retry without clearing resync state should call
 // SyncReadyHubErr.
@@ -1950,12 +2765,14 @@ func (t *Table) SyncReadyHub(hub *ReadyHub) {
 	_ = t.SyncReadyHubErr(hub)
 }
 
-// SyncReadyHubErr atomically snapshots all ready pointers (DRAM + evicted ready
+// SyncReadyHubErr atomically snapshots ready pointers (DRAM + evicted ready
 // pointers) and seeds hub while holding coldGateMu [17] -> cmu [18] so no
 // concurrent Table ready-event emission can race with SyncReady clearing hub's
-// ready set. ColdIndex scans execute strictly OFF QueueCommit (t.cmu). If
-// scanning evicted ready pointers returns an error, SyncReadyHubErr returns
-// that error without calling hub.SyncReady so existing hub entries remain intact.
+// ready set. When hub.MaxEntries() > 0, both the off-cmu ColdIndex scan and
+// the resident st.readyList scan execute under independent hard budgets and
+// hand off exact resumable cursors and overflow flags to hub, using direct
+// O(1) st.ptrs lookups to revalidate/merge every cold candidate against
+// resident deltas (including parked deltas absent from st.readyList).
 //
 // Lock order: QueueColdGate (17) -> QueueColdIndex (27) [off cmu], then
 // QueueColdGate (17) -> QueueCommit (18) -> QueueStripe (19, released per
@@ -1964,27 +2781,63 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 	if hub == nil || t.closed.Load() {
 		return nil
 	}
+	maxEntries := hub.MaxEntries()
 	t.coldGateMu.Lock()
-	var evicted []ColdReadyCandidate
+
+	var (
+		evicted        []ColdReadyCandidate
+		coldOverflowed bool
+		coldCursor     coldProbeCursor
+		coldNextWakeMS int64
+	)
 	if !t.closed.Load() && t.coldIdx != nil && t.evictedReadyPtrCount.Load() > 0 {
 		// Scan evicted ready pointers strictly OFF t.cmu (coldGateMu prevents
 		// any eviction/hydration/ready-index mutation until after cmu.Lock).
-		// Leave pause filtering for under t.cmu so scopeCtrl is exact.
 		var err error
-		evicted, err = t.scanAllEvictedReadyCandidates(false)
+		if maxEntries > 0 {
+			maxColdKeys := max(4096, maxEntries*16)
+			evicted, coldOverflowed, coldCursor, coldNextWakeMS, err = t.scanBoundedEvictedReadyCandidates(maxEntries, maxColdKeys)
+		} else {
+			evicted, err = t.scanAllEvictedReadyCandidates(false)
+		}
 		if err != nil {
 			t.coldGateMu.Unlock()
 			return err
 		}
 	}
+
 	t.cmu.Lock()
 	if !t.closed.Load() {
-		var events []queue.ReadyEvent
-		if len(evicted) == 0 && t.unhydratedDeltaCount.Load() == 0 {
-			for i := range t.stripes {
-				st := &t.stripes[i]
+		nowMS := t.EffectiveNowMS(t.clock.NowMS())
+		if maxEntries > 0 {
+			maxResidentExamined := max(maxEntries*4, 1024)
+			perStripeCap := max(maxResidentExamined/len(t.stripes), 4)
+			var (
+				events             []queue.ReadyEvent
+				dramEventIdx       = make(map[queue.PointerKey]int, min(maxResidentExamined, 256))
+				examined           int
+				dramOverflowed     bool
+				hasFirstUnfinished bool
+				dramCursor         dramProbeCursor
+				nextConfirmWake    int64
+			)
+			for sIdx := range t.stripes {
+				st := &t.stripes[sIdx]
 				st.mu.Lock()
-				for ptr := range st.readyPtrs {
+				limit := min(len(st.readyList), perStripeCap)
+				if remain := maxResidentExamined - examined; limit > remain {
+					limit = remain
+				}
+				if limit < len(st.readyList) {
+					dramOverflowed = true
+					if !hasFirstUnfinished {
+						hasFirstUnfinished = true
+						dramCursor = dramProbeCursor{stripe: sIdx, offset: limit}
+					}
+				}
+				for off := 0; off < limit; off++ {
+					ptr := st.readyList[off]
+					examined++
 					ps := st.ptrs[ptr]
 					if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
 						continue
@@ -1993,6 +2846,15 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					if !hasMin {
 						continue
 					}
+					awaiting := ps.provisionalCount > 0 && ps.provisionalLeaseUntilMS > nowMS
+					var leaseUntil int64
+					if awaiting {
+						leaseUntil = ps.provisionalLeaseUntilMS
+						if nextConfirmWake == 0 || leaseUntil < nextConfirmWake {
+							nextConfirmWake = leaseUntil
+						}
+					}
+					dramEventIdx[ptr] = len(events)
 					events = append(events, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ptr,
@@ -2000,18 +2862,147 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 						Count:                   ps.backlog(),
 						Priority:                t.scopeCtrl.ResolvePriority(ptr),
 						ProvisionalCount:        ps.provisionalCount,
-						AwaitingConfirm:         ps.provisionalCount > 0,
-						ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
+						AwaitingConfirm:         awaiting,
+						ProvisionalLeaseUntilMS: leaseUntil,
+						EventSeq:                ps.readyEventSeq,
 					})
 				}
 				st.mu.Unlock()
 			}
+
+			// Direct O(1) resident-delta revalidation for every cold candidate
+			// so parked, paused, sequential-busy, or hydrated pointers suppress
+			// or merge accurately even when absent from st.readyList.
+			for _, cand := range evicted {
+				if cand.ColdCount <= 0 || t.scopeCtrl.IsPointerPaused(cand.Pointer) || t.hasEvictedPtrCancelPending(cand.Pointer.PointerHash()) {
+					continue
+				}
+				var (
+					hasPS          bool
+					coldMetaLoaded bool
+					suppressed     bool
+					deltaBacklog   int64
+					hotMinAt       int64
+					hasHotMin      bool
+					provCount      int64
+					provUntilMS    int64
+					eventSeq       uint64
+				)
+				st := t.stripeOf(cand.Pointer)
+				st.mu.Lock()
+				if ps := st.ptrs[cand.Pointer]; ps != nil {
+					hasPS = true
+					coldMetaLoaded = ps.coldMetaLoaded
+					suppressed = ps.parked || (ps.sequential && ps.inProgCount > 0)
+					deltaBacklog = ps.backlog()
+					hotMinAt, hasHotMin = ps.minHotOrColdAtMS()
+					provCount = ps.provisionalCount
+					provUntilMS = ps.provisionalLeaseUntilMS
+					eventSeq = ps.readyEventSeq
+				} else {
+					eventSeq = t.readyGen.Load()
+				}
+				st.mu.Unlock()
+
+				if hasPS {
+					if coldMetaLoaded || suppressed {
+						continue
+					}
+					awaiting := provCount > 0 && provUntilMS > nowMS
+					var leaseUntil int64
+					if awaiting {
+						leaseUntil = provUntilMS
+					}
+					if idx, inDram := dramEventIdx[cand.Pointer]; inDram {
+						ev := &events[idx]
+						if cand.MinAtMS < ev.MinAtMS {
+							ev.MinAtMS = cand.MinAtMS
+						}
+						ev.Count += cand.ColdCount
+						if awaiting {
+							ev.ProvisionalCount = provCount
+							ev.AwaitingConfirm = true
+							ev.ProvisionalLeaseUntilMS = leaseUntil
+						}
+						if eventSeq > ev.EventSeq {
+							ev.EventSeq = eventSeq
+						}
+						continue
+					}
+					minAt := cand.MinAtMS
+					if hasHotMin && hotMinAt < minAt {
+						minAt = hotMinAt
+					}
+					if awaiting && (nextConfirmWake == 0 || leaseUntil < nextConfirmWake) {
+						nextConfirmWake = leaseUntil
+					}
+					events = append(events, queue.ReadyEvent{
+						Kind:                    queue.ReadyEventReady,
+						Pointer:                 cand.Pointer,
+						MinAtMS:                 minAt,
+						Count:                   deltaBacklog + cand.ColdCount,
+						Priority:                t.scopeCtrl.ResolvePriority(cand.Pointer),
+						ProvisionalCount:        provCount,
+						AwaitingConfirm:         awaiting,
+						ProvisionalLeaseUntilMS: leaseUntil,
+						EventSeq:                eventSeq,
+					})
+					continue
+				}
+
+				events = append(events, queue.ReadyEvent{
+					Kind:     queue.ReadyEventReady,
+					Pointer:  cand.Pointer,
+					MinAtMS:  cand.MinAtMS,
+					Count:    cand.ColdCount,
+					Priority: t.scopeCtrl.ResolvePriority(cand.Pointer),
+					EventSeq: eventSeq,
+				})
+			}
+
+			hub.SetPriorityResolver(t.ResolvePriority)
+			hub.SyncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, coldNextWakeMS, nextConfirmWake)
 		} else {
-			out, hotIdx := t.collectDRAMReadyAndDeltas()
-			events = t.mergeEvictedReadyCandidates(out, hotIdx, evicted)
+			var events []queue.ReadyEvent
+			if len(evicted) == 0 && t.unhydratedDeltaCount.Load() == 0 {
+				for i := range t.stripes {
+					st := &t.stripes[i]
+					st.mu.Lock()
+					for _, ptr := range st.readyList {
+						ps := st.ptrs[ptr]
+						if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+							continue
+						}
+						minAt, hasMin := ps.minHotOrColdAtMS()
+						if !hasMin {
+							continue
+						}
+						awaiting := ps.provisionalCount > 0 && ps.provisionalLeaseUntilMS > nowMS
+						var leaseUntil int64
+						if awaiting {
+							leaseUntil = ps.provisionalLeaseUntilMS
+						}
+						events = append(events, queue.ReadyEvent{
+							Kind:                    queue.ReadyEventReady,
+							Pointer:                 ptr,
+							MinAtMS:                 minAt,
+							Count:                   ps.backlog(),
+							Priority:                t.scopeCtrl.ResolvePriority(ptr),
+							ProvisionalCount:        ps.provisionalCount,
+							AwaitingConfirm:         awaiting,
+							ProvisionalLeaseUntilMS: leaseUntil,
+							EventSeq:                ps.readyEventSeq,
+						})
+					}
+					st.mu.Unlock()
+				}
+			} else {
+				out, hotIdx := t.collectDRAMReadyAndDeltas()
+				events = t.mergeEvictedReadyCandidates(out, hotIdx, evicted)
+			}
+			hub.SetPriorityResolver(t.ResolvePriority)
+			hub.SyncReady(events)
 		}
-		hub.SetPriorityResolver(t.ResolvePriority)
-		hub.SyncReady(events)
 	}
 	t.cmu.Unlock()
 	t.coldGateMu.Unlock()

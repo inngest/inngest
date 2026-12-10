@@ -60,9 +60,13 @@ type QueueShardConfig struct {
 	AllowZeroMinKHot        bool
 	L0SlotMaxBytes          int64
 	MaxParkTTLMS            int64
-	DefaultProvisionalTTLMS int64
-	DefaultLeaseTTLMS       int64
-	PoisonOnFree            bool
+	DefaultProvisionalTTLMS          int64
+	DefaultLeaseTTLMS                int64
+	PoisonOnFree                     bool
+	ReadyHubMaxEntries               int
+	ReadyHubMaxEntriesPerScope       int
+	ReadyHubOverflowProbeInterval    uint64
+	ReadyHubRotationDispatchInterval uint64
 }
 
 type queueLegacyPinKey struct {
@@ -143,7 +147,13 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 	if h, ok := cfg.Observer.(*queueengine.ReadyHub); ok {
 		hub = h
 	} else {
-		hub = queueengine.NewReadyHub(clk, 0, 0)
+		hub = queueengine.NewReadyHubWithOptions(queueengine.ReadyHubOptions{
+			Clock:                    clk,
+			MaxEntries:               cfg.ReadyHubMaxEntries,
+			MaxEntriesPerScope:       cfg.ReadyHubMaxEntriesPerScope,
+			OverflowProbeInterval:    cfg.ReadyHubOverflowProbeInterval,
+			RotationDispatchInterval: cfg.ReadyHubRotationDispatchInterval,
+		})
 	}
 	obs := cfg.Observer
 	if obs == nil {

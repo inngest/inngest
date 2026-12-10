@@ -7,13 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+)
+
+const (
+	// DefaultReadyHubOverflowProbeInterval is the default number of successful
+	// claims between active-claim overflow probes when ReadyHub is overflowed
+	// or evicted ready pointers exist.
+	DefaultReadyHubOverflowProbeInterval uint64 = 16
+	// DefaultReadyHubRotationDispatchInterval is the default number of
+	// SelectNext picks between guaranteed dispatch turns for queued rotation
+	// candidates.
+	DefaultReadyHubRotationDispatchInterval uint64 = 8
 )
 
 var (
@@ -31,6 +44,50 @@ var (
 	}()
 )
 
+// ReadyHubOptions configures ReadyHub's selector weights, memory bounds, and
+// overflow rotation cadence. Zero MaxEntries and MaxEntriesPerScope leave the
+// hub unbounded (matching NewReadyHub).
+type ReadyHubOptions struct {
+	Clock                    sys.Clock
+	TopN                     int
+	ScopeCap                 int
+	MaxEntries               int    // 0 = unbounded total ready+deferred entries
+	MaxEntriesPerScope       int    // 0 = unbounded per-L4 ready+deferred entries
+	OverflowProbeInterval    uint64 // default DefaultReadyHubOverflowProbeInterval (16)
+	RotationDispatchInterval uint64 // default DefaultReadyHubRotationDispatchInterval (8)
+}
+
+type dramProbeCursor struct {
+	stripe int
+	offset int
+}
+
+type coldProbeCursor struct {
+	hasCursor        bool
+	afterMinAtMS     int64
+	afterScopeL4     [16]byte
+	hasPtrCursor     bool
+	afterPtrMinAtMS  int64
+	afterPointerHash coldqueue.PointerHash
+	resumeStage      ColdReadyScanStage
+	beforeEpoch      uint64
+	resumeColdCount  int64
+	resumeSpillEpoch uint64
+	// MVCC snapshot identity captured with this cursor so intra-slot epoch
+	// fields are revalidated cleanly if writes advance the epoch between calls.
+	snapshotMaxValid uint64
+	snapshotAborted  []EpochRange
+}
+
+func cloneColdProbeCursor(c coldProbeCursor) coldProbeCursor {
+	if len(c.snapshotAborted) > 0 {
+		c.snapshotAborted = slices.Clone(c.snapshotAborted)
+	} else {
+		c.snapshotAborted = nil
+	}
+	return c
+}
+
 type readyEntry struct {
 	ptr               queue.PointerKey
 	routeHash         uint64
@@ -40,8 +97,36 @@ type readyEntry struct {
 	awaitingConfirm   bool
 	confirmDeadlineMS int64
 	ver               uint64
-	heapIdx           int // index in owning l4ReadyGroup.ptrs (-1 if not in heap)
-	deferredIdx       int // index in ReadyHub.deferredHeap (-1 if not in heap)
+	authSeq           uint64
+	heapIdx           int  // index in owning l4ReadyGroup.ptrs (min-heap, -1 if not in heap)
+	scopeMaxHeapIdx   int  // index in owning l4ReadyGroup.ptrsMax (max-heap, -1 if not in heap)
+	maxHeapIdx        int  // index in ReadyHub.selectableMaxHeap (max-heap, -1 if not in heap)
+	deferredIdx       int  // index in ReadyHub.deferredHeap (min-heap, -1 if not in heap)
+	deferredMaxIdx    int  // index in ReadyHub.deferredMaxHeap (max-heap, -1 if not in heap)
+	scopeDefMaxIdx    int  // index in ReadyHub.scopeDeferredMax[l4] (max-heap, -1 if not in heap)
+	inRotationQueue   bool // true iff linked into ReadyHub's intrusive rotation FIFO
+	rotPrev           *readyEntry
+	rotNext           *readyEntry
+}
+
+func newReadyEntry(ev queue.ReadyEvent, prio uint16, ver uint64) *readyEntry {
+	return &readyEntry{
+		ptr:               ev.Pointer,
+		routeHash:         ev.Pointer.RouteHash(),
+		minAtMS:           ev.MinAtMS,
+		count:             ev.Count,
+		priority:          prio,
+		awaitingConfirm:   ev.AwaitingConfirm,
+		confirmDeadlineMS: ev.ProvisionalLeaseUntilMS,
+		ver:               ver,
+		authSeq:           ev.EventSeq,
+		heapIdx:           -1,
+		scopeMaxHeapIdx:   -1,
+		maxHeapIdx:        -1,
+		deferredIdx:       -1,
+		deferredMaxIdx:    -1,
+		scopeDefMaxIdx:    -1,
+	}
 }
 
 type readyMinHeap []*readyEntry
@@ -76,11 +161,76 @@ func (h *readyMinHeap) Pop() any {
 	return e
 }
 
+type scopeReadyMaxHeap []*readyEntry
+
+func (h scopeReadyMaxHeap) Len() int { return len(h) }
+func (h scopeReadyMaxHeap) Less(i, j int) bool {
+	if h[i].minAtMS != h[j].minAtMS {
+		return h[i].minAtMS > h[j].minAtMS
+	}
+	return h[i].routeHash > h[j].routeHash
+}
+
+func (h scopeReadyMaxHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].scopeMaxHeapIdx = i
+	h[j].scopeMaxHeapIdx = j
+}
+
+func (h *scopeReadyMaxHeap) Push(x any) {
+	e := x.(*readyEntry)
+	e.scopeMaxHeapIdx = len(*h)
+	*h = append(*h, e)
+}
+
+func (h *scopeReadyMaxHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.scopeMaxHeapIdx = -1
+	*h = old[:n-1]
+	return e
+}
+
+type globalReadyMaxHeap []*readyEntry
+
+func (h globalReadyMaxHeap) Len() int { return len(h) }
+func (h globalReadyMaxHeap) Less(i, j int) bool {
+	if h[i].minAtMS != h[j].minAtMS {
+		return h[i].minAtMS > h[j].minAtMS
+	}
+	return h[i].routeHash > h[j].routeHash
+}
+
+func (h globalReadyMaxHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].maxHeapIdx = i
+	h[j].maxHeapIdx = j
+}
+
+func (h *globalReadyMaxHeap) Push(x any) {
+	e := x.(*readyEntry)
+	e.maxHeapIdx = len(*h)
+	*h = append(*h, e)
+}
+
+func (h *globalReadyMaxHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.maxHeapIdx = -1
+	*h = old[:n-1]
+	return e
+}
+
 type l4ReadyGroup struct {
 	l4      [16]byte
-	ptrs    readyMinHeap // min-heap of selectable *readyEntry for this L4 scope
-	minAtMS int64        // cached ptrs[0].minAtMS
-	heapIdx int          // index in ReadyHub.scopeHeap (-1 if not in heap)
+	ptrs    readyMinHeap      // min-heap of selectable *readyEntry for this L4 scope
+	ptrsMax scopeReadyMaxHeap // max-heap of selectable *readyEntry for O(log N) scope eviction
+	minAtMS int64             // cached ptrs[0].minAtMS
+	heapIdx int               // index in ReadyHub.scopeHeap (-1 if not in heap)
 }
 
 type l4ScopeHeap []*l4ReadyGroup
@@ -115,21 +265,23 @@ func (h *l4ScopeHeap) Pop() any {
 	return g
 }
 
+func deferredEntryLessMin(a, b *readyEntry) bool {
+	if a.confirmDeadlineMS != b.confirmDeadlineMS {
+		return a.confirmDeadlineMS < b.confirmDeadlineMS
+	}
+	if a.routeHash != b.routeHash {
+		return a.routeHash < b.routeHash
+	}
+	if a.ptr.BucketID != b.ptr.BucketID {
+		return a.ptr.BucketID < b.ptr.BucketID
+	}
+	return a.ptr.KeyHash < b.ptr.KeyHash
+}
+
 type deferredEntryHeap []*readyEntry
 
-func (h deferredEntryHeap) Len() int { return len(h) }
-func (h deferredEntryHeap) Less(i, j int) bool {
-	if h[i].confirmDeadlineMS != h[j].confirmDeadlineMS {
-		return h[i].confirmDeadlineMS < h[j].confirmDeadlineMS
-	}
-	if h[i].routeHash != h[j].routeHash {
-		return h[i].routeHash < h[j].routeHash
-	}
-	if h[i].ptr.BucketID != h[j].ptr.BucketID {
-		return h[i].ptr.BucketID < h[j].ptr.BucketID
-	}
-	return h[i].ptr.KeyHash < h[j].ptr.KeyHash
-}
+func (h deferredEntryHeap) Len() int           { return len(h) }
+func (h deferredEntryHeap) Less(i, j int) bool { return deferredEntryLessMin(h[i], h[j]) }
 
 func (h deferredEntryHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
@@ -153,6 +305,60 @@ func (h *deferredEntryHeap) Pop() any {
 	return e
 }
 
+type deferredEntryMaxHeap []*readyEntry
+
+func (h deferredEntryMaxHeap) Len() int           { return len(h) }
+func (h deferredEntryMaxHeap) Less(i, j int) bool { return deferredEntryLessMin(h[j], h[i]) }
+
+func (h deferredEntryMaxHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].deferredMaxIdx = i
+	h[j].deferredMaxIdx = j
+}
+
+func (h *deferredEntryMaxHeap) Push(x any) {
+	e := x.(*readyEntry)
+	e.deferredMaxIdx = len(*h)
+	*h = append(*h, e)
+}
+
+func (h *deferredEntryMaxHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.deferredMaxIdx = -1
+	*h = old[:n-1]
+	return e
+}
+
+type scopeDeferredMaxHeap []*readyEntry
+
+func (h scopeDeferredMaxHeap) Len() int           { return len(h) }
+func (h scopeDeferredMaxHeap) Less(i, j int) bool { return deferredEntryLessMin(h[j], h[i]) }
+
+func (h scopeDeferredMaxHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].scopeDefMaxIdx = i
+	h[j].scopeDefMaxIdx = j
+}
+
+func (h *scopeDeferredMaxHeap) Push(x any) {
+	e := x.(*readyEntry)
+	e.scopeDefMaxIdx = len(*h)
+	*h = append(*h, e)
+}
+
+func (h *scopeDeferredMaxHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.scopeDefMaxIdx = -1
+	*h = old[:n-1]
+	return e
+}
+
 type scopeCandidate struct {
 	group  *l4ReadyGroup
 	weight uint64
@@ -171,9 +377,11 @@ type readyWaiter struct {
 	next   *readyWaiter
 }
 
-// ReadyHub tracks ready pointers and wakes waiting callers in order.  it
-// defers pointers while a provisional lease awaits confirmation.  SelectNext
-// uses scope priorities and EarliestDuePickInterval to choose a pointer.
+// ReadyHub tracks ready pointers and wakes waiting callers in order. It defers
+// pointers while a provisional lease awaits confirmation. SelectNext uses scope
+// priorities, EarliestDuePickInterval, and periodic rotation dispatch turns to
+// choose a pointer while enforcing optional memory bounds across selectable and
+// deferred entries combined.
 //
 // All time measurements and timers use the injected sys.Clock (no direct wall
 // clock calls). ReadyHub.mu has lockrank.QueueReady [36] and is a strict leaf
@@ -185,18 +393,36 @@ type ReadyHub struct {
 	topN     int
 	scopeCap int
 
+	maxEntries               atomic.Int64
+	maxEntriesPerScope       atomic.Int64
+	overflowProbeInterval    uint64
+	rotationDispatchInterval uint64
+
 	resyncing  atomic.Bool
 	resyncDone chan struct{}
 
-	ready           map[queue.PointerKey]*readyEntry
-	deferred        map[queue.PointerKey]*readyEntry
-	deferredHeap    deferredEntryHeap
-	groups          map[[16]byte]*l4ReadyGroup
-	scopeHeap       l4ScopeHeap
-	selectableCount int
-	waitHead        *readyWaiter
-	waitTail        *readyWaiter
-	waitCount       int
+	ready             map[queue.PointerKey]*readyEntry
+	deferred          map[queue.PointerKey]*readyEntry
+	deferredHeap      deferredEntryHeap
+	deferredMaxHeap   deferredEntryMaxHeap
+	scopeDeferredMax  map[[16]byte]*scopeDeferredMaxHeap
+	scopeTotalCount   map[[16]byte]int
+	groups            map[[16]byte]*l4ReadyGroup
+	scopeHeap         l4ScopeHeap
+	selectableMaxHeap globalReadyMaxHeap
+	selectableCount   int
+
+	// Intrusive FIFO queue of selectable entries admitted or refreshed by
+	// rotating overflow probes. Every entry in this list is already inside
+	// h.ready (zero extra capacity beyond maxEntries/maxEntriesPerScope).
+	rotHead               *readyEntry
+	rotTail               *readyEntry
+	rotLen                int
+	dispatchesSinceRotate uint64
+
+	waitHead  *readyWaiter
+	waitTail  *readyWaiter
+	waitCount int
 
 	// Reusable scratch buffers for zero-alloc SelectNext (guarded by mu).
 	selectPoppedGroups []*l4ReadyGroup
@@ -205,12 +431,24 @@ type ReadyHub struct {
 
 	resolvePriority func(queue.PointerKey) uint16
 
-	nextVer               uint64
-	selectSeq             uint64
-	rng                   *rand.Rand
-	externalGen           atomic.Uint64
-	probedExternalGen     atomic.Uint64
-	nextExternalProbeAtMS atomic.Int64
+	nextVer   uint64
+	selectSeq uint64
+	rng       *rand.Rand
+
+	// Overflow tracking and resumable probe cursors (mutated under mu).
+	overflowed       atomic.Bool
+	dramOverflowed   atomic.Bool
+	coldOverflowed   atomic.Bool
+	overflowEvictGen uint64
+	dramCursor       dramProbeCursor
+	coldCursor       coldProbeCursor
+	claimsSinceProbe atomic.Uint64
+	rotProbeSeq      atomic.Uint64
+
+	externalGen             atomic.Uint64
+	probedExternalGen       atomic.Uint64
+	nextExternalProbeAtMS   atomic.Int64
+	nextExternalConfirmAtMS atomic.Int64
 }
 
 var (
@@ -218,36 +456,177 @@ var (
 	_ queue.ReadyEventObserver = (*ReadyHub)(nil)
 )
 
-// NewReadyHub constructs a ReadyHub driven by clock (defaults to
+// NewReadyHub constructs an unbounded ReadyHub driven by clock (defaults to
 // sys.NewRealClock() if nil). Non-positive topN or scopeCap fall back to
 // DefaultReadySelectorTopN and DefaultReadySelectorScopeCap.
 func NewReadyHub(clock sys.Clock, topN, scopeCap int) *ReadyHub {
-	if clock == nil {
-		clock = sys.NewRealClock()
+	return NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:    clock,
+		TopN:     topN,
+		ScopeCap: scopeCap,
+	})
+}
+
+// NewReadyHubWithOptions constructs a ReadyHub with optional global and
+// per-L4 entry bounds and overflow rotation intervals.
+func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
+	clk := opts.Clock
+	if clk == nil {
+		clk = sys.NewRealClock()
 	}
+	topN := opts.TopN
 	if topN <= 0 {
 		topN = queue.DefaultReadySelectorTopN
 	}
+	scopeCap := opts.ScopeCap
 	if scopeCap <= 0 {
 		scopeCap = queue.DefaultReadySelectorScopeCap
 	}
-	return &ReadyHub{
-		clock:              clock,
-		topN:               topN,
-		scopeCap:           scopeCap,
-		ready:              make(map[queue.PointerKey]*readyEntry),
-		deferred:           make(map[queue.PointerKey]*readyEntry),
-		groups:             make(map[[16]byte]*l4ReadyGroup),
-		selectPoppedGroups: make([]*l4ReadyGroup, 0, topN),
-		selectCandidates:   make([]scopeCandidate, 0, topN),
-		selectPoppedPtrs:   make([]ptrCandidate, 0, scopeCap),
-		rng:                rand.New(rand.NewPCG(0x5eed1234, 0x9e3779b9)),
+	maxEntries := opts.MaxEntries
+	if maxEntries < 0 {
+		maxEntries = 0
 	}
+	maxPerScope := opts.MaxEntriesPerScope
+	if maxPerScope < 0 {
+		maxPerScope = 0
+	}
+	probeInterval := opts.OverflowProbeInterval
+	if probeInterval == 0 {
+		probeInterval = DefaultReadyHubOverflowProbeInterval
+	}
+	rotInterval := opts.RotationDispatchInterval
+	if rotInterval == 0 {
+		rotInterval = DefaultReadyHubRotationDispatchInterval
+	}
+	h := &ReadyHub{
+		clock:                    clk,
+		topN:                     topN,
+		scopeCap:                 scopeCap,
+		overflowProbeInterval:    probeInterval,
+		rotationDispatchInterval: rotInterval,
+		ready:                    make(map[queue.PointerKey]*readyEntry),
+		deferred:                 make(map[queue.PointerKey]*readyEntry),
+		scopeDeferredMax:         make(map[[16]byte]*scopeDeferredMaxHeap),
+		scopeTotalCount:          make(map[[16]byte]int),
+		groups:                   make(map[[16]byte]*l4ReadyGroup),
+		selectPoppedGroups:       make([]*l4ReadyGroup, 0, topN),
+		selectCandidates:         make([]scopeCandidate, 0, topN),
+		selectPoppedPtrs:         make([]ptrCandidate, 0, scopeCap),
+		rng:                      rand.New(rand.NewPCG(0x5eed1234, 0x9e3779b9)),
+	}
+	h.maxEntries.Store(int64(maxEntries))
+	h.maxEntriesPerScope.Store(int64(maxPerScope))
+	return h
 }
 
 // Clock returns the sys.Clock bound to this ReadyHub.
 func (h *ReadyHub) Clock() sys.Clock {
 	return h.clock
+}
+
+// MaxEntries returns the configured global cap on selectable + deferred entries
+// (0 means unbounded).
+func (h *ReadyHub) MaxEntries() int {
+	return int(h.maxEntries.Load())
+}
+
+// MaxEntriesPerScope returns the configured per-L4 cap on selectable + deferred
+// entries (0 means unbounded).
+func (h *ReadyHub) MaxEntriesPerScope() int {
+	return int(h.maxEntriesPerScope.Load())
+}
+
+// OverflowProbeInterval returns the number of successful claims between
+// active-claim overflow probes.
+func (h *ReadyHub) OverflowProbeInterval() uint64 {
+	return h.overflowProbeInterval
+}
+
+// RotationDispatchInterval returns the number of SelectNext picks between
+// guaranteed dispatch turns for queued rotation candidates.
+func (h *ReadyHub) RotationDispatchInterval() uint64 {
+	return h.rotationDispatchInterval
+}
+
+// Len returns the total number of entries (selectable + deferred) currently
+// tracked in ReadyHub.
+func (h *ReadyHub) Len() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.ready)
+}
+
+// IsOverflowed reports whether ReadyHub has dropped or evicted entries (or
+// received a bounded sync with unfinished DRAM/cold work) requiring overflow
+// probing to rediscover unseen ready pointers.
+func (h *ReadyHub) IsOverflowed() bool {
+	return h.overflowed.Load()
+}
+
+// IsDRAMOverflowed reports whether resident DRAM stripes may contain ready
+// pointers not currently held in ReadyHub.
+func (h *ReadyHub) IsDRAMOverflowed() bool {
+	return h.dramOverflowed.Load()
+}
+
+// SetLimits dynamically updates MaxEntries and MaxEntriesPerScope (0 =
+// unbounded) and evicts excess entries immediately while favoring claimable
+// entries over deferred entries.
+func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
+	if maxEntries < 0 {
+		maxEntries = 0
+	}
+	if maxEntriesPerScope < 0 {
+		maxEntriesPerScope = 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.maxEntries.Store(int64(maxEntries))
+	h.maxEntriesPerScope.Store(int64(maxEntriesPerScope))
+
+	evictedAny := false
+	if maxEntriesPerScope > 0 {
+		for l4, count := range h.scopeTotalCount {
+			for count > maxEntriesPerScope {
+				var victim *readyEntry
+				if sd := h.scopeDeferredMax[l4]; sd != nil && len(*sd) > 0 {
+					victim = (*sd)[0]
+				} else if g := h.groups[l4]; g != nil && len(g.ptrsMax) > 0 {
+					victim = g.ptrsMax[0]
+				}
+				if victim == nil {
+					break
+				}
+				h.evictCapVictimLocked(victim)
+				evictedAny = true
+				count = h.scopeTotalCount[l4]
+			}
+		}
+	}
+	if maxEntries > 0 {
+		for len(h.ready) > maxEntries {
+			var victim *readyEntry
+			if len(h.deferredMaxHeap) > 0 {
+				victim = h.deferredMaxHeap[0]
+			} else if len(h.selectableMaxHeap) > 0 {
+				victim = h.selectableMaxHeap[0]
+			}
+			if victim == nil {
+				break
+			}
+			h.evictCapVictimLocked(victim)
+			evictedAny = true
+		}
+	}
+	if evictedAny {
+		h.externalGen.Add(1)
+		if !h.closed.Load() && !h.resyncing.Load() {
+			h.wakeOneLocked()
+		}
+	}
+	for rotCap := h.rotationQueueCapLocked(); h.rotLen > rotCap && h.rotTail != nil; {
+		h.removeFromRotationQueueLocked(h.rotTail)
+	}
 }
 
 // SetResyncing marks the hub as resyncing (e.g. during primary promotion).
@@ -294,6 +673,117 @@ func (h *ReadyHub) ResyncDoneCh() <-chan struct{} {
 	return closedReadyChan
 }
 
+func (h *ReadyHub) rotationQueueCapLocked() int {
+	maxG := int(h.maxEntries.Load())
+	if maxG <= 0 {
+		return 32
+	}
+	if maxG == 1 {
+		return 1
+	}
+	return max(1, min(maxG/4, 8))
+}
+
+// RotationQueueCap returns the maximum number of selectable entries allowed in
+// the rotation dispatch queue under the current MaxEntries limit.
+func (h *ReadyHub) RotationQueueCap() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.rotationQueueCapLocked()
+}
+
+// OverflowEvictGen returns the current overflow eviction generation counter.
+func (h *ReadyHub) OverflowEvictGen() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.overflowEvictGen
+}
+
+func (h *ReadyHub) nextRotationProbeTurn() uint64 {
+	return h.rotProbeSeq.Add(1)
+}
+
+func (h *ReadyHub) enqueueRotationLocked(e *readyEntry) {
+	if e == nil || e.inRotationQueue || e.heapIdx < 0 {
+		return
+	}
+	e.rotPrev = h.rotTail
+	e.rotNext = nil
+	e.inRotationQueue = true
+	if h.rotTail != nil {
+		h.rotTail.rotNext = e
+	} else {
+		h.rotHead = e
+	}
+	h.rotTail = e
+	h.rotLen++
+}
+
+func (h *ReadyHub) insertRotationAfterLocked(prev, e *readyEntry) {
+	if e == nil || e.inRotationQueue || e.heapIdx < 0 {
+		return
+	}
+	var next *readyEntry
+	if prev != nil {
+		next = prev.rotNext
+		prev.rotNext = e
+	} else {
+		next = h.rotHead
+		h.rotHead = e
+	}
+	e.rotPrev = prev
+	e.rotNext = next
+	if next != nil {
+		next.rotPrev = e
+	} else {
+		h.rotTail = e
+	}
+	e.inRotationQueue = true
+	h.rotLen++
+}
+
+func (h *ReadyHub) removeFromRotationQueueLocked(e *readyEntry) {
+	if e == nil || !e.inRotationQueue {
+		return
+	}
+	if e.rotPrev != nil {
+		e.rotPrev.rotNext = e.rotNext
+	} else {
+		h.rotHead = e.rotNext
+	}
+	if e.rotNext != nil {
+		e.rotNext.rotPrev = e.rotPrev
+	} else {
+		h.rotTail = e.rotPrev
+	}
+	e.rotPrev = nil
+	e.rotNext = nil
+	e.inRotationQueue = false
+	h.rotLen--
+}
+
+func (h *ReadyHub) popRotationLocked() *readyEntry {
+	e := h.rotHead
+	if e == nil {
+		return nil
+	}
+	h.removeFromRotationQueueLocked(e)
+	return e
+}
+
+func (h *ReadyHub) clearRotationQueueLocked() {
+	for cur := h.rotHead; cur != nil; {
+		next := cur.rotNext
+		cur.rotPrev = nil
+		cur.rotNext = nil
+		cur.inRotationQueue = false
+		cur = next
+	}
+	h.rotHead = nil
+	h.rotTail = nil
+	h.rotLen = 0
+}
+
 func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 	if e.heapIdx >= 0 {
 		h.fixSelectableLocked(e)
@@ -309,11 +799,15 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 		}
 		h.groups[l4] = g
 		heap.Push(&g.ptrs, e)
+		heap.Push(&g.ptrsMax, e)
+		heap.Push(&h.selectableMaxHeap, e)
 		heap.Push(&h.scopeHeap, g)
 		h.selectableCount++
 		return
 	}
 	heap.Push(&g.ptrs, e)
+	heap.Push(&g.ptrsMax, e)
+	heap.Push(&h.selectableMaxHeap, e)
 	h.selectableCount++
 	if newMin := g.ptrs[0].minAtMS; newMin != g.minAtMS {
 		g.minAtMS = newMin
@@ -330,6 +824,12 @@ func (h *ReadyHub) fixSelectableLocked(e *readyEntry) {
 		return
 	}
 	heap.Fix(&g.ptrs, e.heapIdx)
+	if e.scopeMaxHeapIdx >= 0 {
+		heap.Fix(&g.ptrsMax, e.scopeMaxHeapIdx)
+	}
+	if e.maxHeapIdx >= 0 {
+		heap.Fix(&h.selectableMaxHeap, e.maxHeapIdx)
+	}
 	if newMin := g.ptrs[0].minAtMS; newMin != g.minAtMS {
 		g.minAtMS = newMin
 		heap.Fix(&h.scopeHeap, g.heapIdx)
@@ -337,15 +837,26 @@ func (h *ReadyHub) fixSelectableLocked(e *readyEntry) {
 }
 
 func (h *ReadyHub) removeSelectableLocked(e *readyEntry) {
+	h.removeFromRotationQueueLocked(e)
 	if e.heapIdx < 0 {
 		return
 	}
 	g := h.groups[e.ptr.Scope.L4]
 	if g == nil {
 		e.heapIdx = -1
+		e.scopeMaxHeapIdx = -1
+		if e.maxHeapIdx >= 0 {
+			heap.Remove(&h.selectableMaxHeap, e.maxHeapIdx)
+		}
 		return
 	}
 	heap.Remove(&g.ptrs, e.heapIdx)
+	if e.scopeMaxHeapIdx >= 0 {
+		heap.Remove(&g.ptrsMax, e.scopeMaxHeapIdx)
+	}
+	if e.maxHeapIdx >= 0 {
+		heap.Remove(&h.selectableMaxHeap, e.maxHeapIdx)
+	}
 	h.selectableCount--
 	if len(g.ptrs) == 0 {
 		if g.heapIdx >= 0 {
@@ -361,16 +872,31 @@ func (h *ReadyHub) removeSelectableLocked(e *readyEntry) {
 }
 
 func (h *ReadyHub) addOrUpdateDeferredLocked(e *readyEntry) {
+	h.removeFromRotationQueueLocked(e)
 	if existing, ok := h.deferred[e.ptr]; ok && existing != e {
-		if existing.deferredIdx >= 0 {
-			heap.Remove(&h.deferredHeap, existing.deferredIdx)
-		}
+		h.removeDeferredLocked(existing)
 	}
 	h.deferred[e.ptr] = e
 	if e.deferredIdx >= 0 {
 		heap.Fix(&h.deferredHeap, e.deferredIdx)
 	} else {
 		heap.Push(&h.deferredHeap, e)
+	}
+	if e.deferredMaxIdx >= 0 {
+		heap.Fix(&h.deferredMaxHeap, e.deferredMaxIdx)
+	} else {
+		heap.Push(&h.deferredMaxHeap, e)
+	}
+	l4 := e.ptr.Scope.L4
+	sd := h.scopeDeferredMax[l4]
+	if sd == nil {
+		sd = &scopeDeferredMaxHeap{}
+		h.scopeDeferredMax[l4] = sd
+	}
+	if e.scopeDefMaxIdx >= 0 {
+		heap.Fix(sd, e.scopeDefMaxIdx)
+	} else {
+		heap.Push(sd, e)
 	}
 }
 
@@ -384,6 +910,20 @@ func (h *ReadyHub) removeDeferredLocked(e *readyEntry) {
 	if e.deferredIdx >= 0 {
 		heap.Remove(&h.deferredHeap, e.deferredIdx)
 	}
+	if e.deferredMaxIdx >= 0 {
+		heap.Remove(&h.deferredMaxHeap, e.deferredMaxIdx)
+	}
+	if e.scopeDefMaxIdx >= 0 {
+		l4 := e.ptr.Scope.L4
+		if sd := h.scopeDeferredMax[l4]; sd != nil {
+			heap.Remove(sd, e.scopeDefMaxIdx)
+			if len(*sd) == 0 {
+				delete(h.scopeDeferredMax, l4)
+			}
+		} else {
+			e.scopeDefMaxIdx = -1
+		}
+	}
 }
 
 func (h *ReadyHub) removeDeferredByPtrLocked(ptr queue.PointerKey) {
@@ -392,14 +932,287 @@ func (h *ReadyHub) removeDeferredByPtrLocked(ptr queue.PointerKey) {
 	}
 }
 
+func (h *ReadyHub) insertReadyMapLocked(e *readyEntry) {
+	h.ready[e.ptr] = e
+	h.scopeTotalCount[e.ptr.Scope.L4]++
+}
+
+func (h *ReadyHub) deleteEntryLocked(e *readyEntry) {
+	if e == nil {
+		return
+	}
+	h.removeFromRotationQueueLocked(e)
+	h.removeSelectableLocked(e)
+	h.removeDeferredLocked(e)
+	if cur, ok := h.ready[e.ptr]; ok && cur == e {
+		delete(h.ready, e.ptr)
+		l4 := e.ptr.Scope.L4
+		if n := h.scopeTotalCount[l4] - 1; n <= 0 {
+			delete(h.scopeTotalCount, l4)
+		} else {
+			h.scopeTotalCount[l4] = n
+		}
+	}
+}
+
+func (h *ReadyHub) markOverflowedLocked(itemMinAtMS int64, isDeferred bool, confirmDeadlineMS int64) {
+	h.overflowEvictGen++
+	h.overflowed.Store(true)
+	h.dramOverflowed.Store(true)
+	if isDeferred {
+		if confirmDeadlineMS > 0 {
+			if cur := h.nextExternalConfirmAtMS.Load(); cur == 0 || confirmDeadlineMS < cur {
+				h.nextExternalConfirmAtMS.Store(confirmDeadlineMS)
+			}
+		}
+		return
+	}
+	if itemMinAtMS > 0 {
+		if cur := h.nextExternalProbeAtMS.Load(); cur == 0 || itemMinAtMS < cur {
+			h.nextExternalProbeAtMS.Store(itemMinAtMS)
+		}
+	}
+}
+
+func (h *ReadyHub) evictCapVictimLocked(victim *readyEntry) {
+	if victim == nil {
+		return
+	}
+	isDef := victim.awaitingConfirm || victim.deferredIdx >= 0
+	itemMin := victim.minAtMS
+	confDL := victim.confirmDeadlineMS
+	h.deleteEntryLocked(victim)
+	h.markOverflowedLocked(itemMin, isDef, confDL)
+}
+
+func (h *ReadyHub) pickSelectableVictimLocked(
+	incomingL4 [16]byte,
+	incomingMinAtMS int64,
+	rotateAdmit bool,
+	cutoffMS int64,
+	scopeOnly bool,
+) *readyEntry {
+	if scopeOnly {
+		g := h.groups[incomingL4]
+		if g == nil || len(g.ptrsMax) == 0 {
+			return nil
+		}
+		// Inspect at most rotLen+1 entries from g.ptrsMax in O(rotCap log K)
+		// to prefer evicting a non-rotation entry before replacing a rotating
+		// entry in the same scope.
+		var popped [40]*readyEntry
+		poppedSlice := popped[:0]
+		var nonRotVictim *readyEntry
+		var rotVictim *readyEntry
+		rotDue := rotateAdmit && incomingMinAtMS <= cutoffMS
+		for len(g.ptrsMax) > 0 {
+			top := g.ptrsMax[0]
+			if !rotDue && top.minAtMS <= incomingMinAtMS {
+				break
+			}
+			if !top.inRotationQueue {
+				nonRotVictim = top
+				break
+			}
+			if rotVictim == nil && top.minAtMS > incomingMinAtMS {
+				rotVictim = top
+			}
+			poppedSlice = append(poppedSlice, heap.Pop(&g.ptrsMax).(*readyEntry))
+		}
+		for _, e := range poppedSlice {
+			heap.Push(&g.ptrsMax, e)
+		}
+		if nonRotVictim != nil {
+			return nonRotVictim
+		}
+		return rotVictim
+	}
+
+	if len(h.selectableMaxHeap) == 0 {
+		return nil
+	}
+	if !rotateAdmit || incomingMinAtMS > cutoffMS {
+		top := h.selectableMaxHeap[0]
+		if top.minAtMS <= incomingMinAtMS {
+			return nil
+		}
+		if !top.inRotationQueue {
+			return top
+		}
+		// Never evict an inRotationQueue entry for a non-rotating arrival at
+		// any MaxEntries >= 1. Pop at most rotLen entries in O(rotCap log N)
+		// to find the latest-due non-rotation victim.
+		var popped [40]*readyEntry
+		poppedSlice := popped[:0]
+		var victim *readyEntry
+		for len(h.selectableMaxHeap) > 0 {
+			cur := h.selectableMaxHeap[0]
+			if cur.minAtMS <= incomingMinAtMS {
+				break
+			}
+			if !cur.inRotationQueue {
+				victim = cur
+				break
+			}
+			poppedSlice = append(poppedSlice, heap.Pop(&h.selectableMaxHeap).(*readyEntry))
+		}
+		for _, e := range poppedSlice {
+			heap.Push(&h.selectableMaxHeap, e)
+		}
+		return victim
+	}
+
+	// Rotating admission of a due candidate at global cap: inspect a bounded
+	// prefix of selectableMaxHeap in O(log N) (at most rotLen + 4 pops),
+	// skipping inRotationQueue entries and preferring a multi-entry other
+	// scope, then any other scope, then any non-rotation entry.
+	maxInspect := h.rotLen + 4
+	if maxInspect > 40 {
+		maxInspect = 40
+	}
+	var popped [40]*readyEntry
+	poppedSlice := popped[:0]
+	var bestMultiOther, bestOther, bestAny *readyEntry
+	for len(h.selectableMaxHeap) > 0 && len(poppedSlice) < maxInspect {
+		cur := heap.Pop(&h.selectableMaxHeap).(*readyEntry)
+		poppedSlice = append(poppedSlice, cur)
+		if cur.inRotationQueue {
+			continue
+		}
+		if bestAny == nil {
+			bestAny = cur
+		}
+		if cur.ptr.Scope.L4 != incomingL4 {
+			if bestOther == nil {
+				bestOther = cur
+			}
+			if g := h.groups[cur.ptr.Scope.L4]; g != nil && len(g.ptrs) > 1 {
+				bestMultiOther = cur
+				break
+			}
+		}
+	}
+	for _, e := range poppedSlice {
+		heap.Push(&h.selectableMaxHeap, e)
+	}
+	if bestMultiOther != nil {
+		return bestMultiOther
+	}
+	if bestOther != nil {
+		return bestOther
+	}
+	return bestAny
+}
+
+// admitNewEntryLocked enforces MaxEntries and MaxEntriesPerScope for a pointer
+// not currently in h.ready, strictly favoring claimable entries over deferred
+// entries. Returns (entry, true) if admitted, or (nil, false) if rejected by
+// cap. When notifyCapReject is true and a live claimable entry is dropped by
+// cap, bumps externalGen and wakes a parked waiter so no wakeup is lost.
+func (h *ReadyHub) admitNewEntryLocked(
+	ev queue.ReadyEvent,
+	prio uint16,
+	rotateAdmit bool,
+	cutoffMS int64,
+	notifyCapReject bool,
+) (*readyEntry, bool) {
+	l4 := ev.Pointer.Scope.L4
+	maxGlobal := int(h.maxEntries.Load())
+	maxScope := int(h.maxEntriesPerScope.Load())
+	atScopeCap := maxScope > 0 && h.scopeTotalCount[l4] >= maxScope
+	atGlobalCap := maxGlobal > 0 && len(h.ready) >= maxGlobal
+
+	if ev.AwaitingConfirm {
+		// Incoming deferred entry: never evict a claimable selectable entry.
+		if atScopeCap {
+			sd := h.scopeDeferredMax[l4]
+			if sd != nil && len(*sd) > 0 && (*sd)[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
+				h.evictCapVictimLocked((*sd)[0])
+			} else {
+				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
+				return nil, false
+			}
+		} else if atGlobalCap {
+			if len(h.deferredMaxHeap) > 0 && h.deferredMaxHeap[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
+				h.evictCapVictimLocked(h.deferredMaxHeap[0])
+			} else {
+				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
+				return nil, false
+			}
+		}
+		h.nextVer++
+		e := newReadyEntry(ev, prio, h.nextVer)
+		h.insertReadyMapLocked(e)
+		h.addOrUpdateDeferredLocked(e)
+		return e, true
+	}
+
+	// Incoming claimable entry (!ev.AwaitingConfirm): always prefer evicting a
+	// deferred entry before evicting a claimable selectable entry.
+	var (
+		transferRot bool
+		rotPrev     *readyEntry
+	)
+	if atScopeCap {
+		if sd := h.scopeDeferredMax[l4]; sd != nil && len(*sd) > 0 {
+			h.evictCapVictimLocked((*sd)[0])
+		} else if victim := h.pickSelectableVictimLocked(l4, ev.MinAtMS, rotateAdmit, cutoffMS, true); victim != nil {
+			if victim.inRotationQueue {
+				transferRot = true
+				rotPrev = victim.rotPrev
+			}
+			h.evictCapVictimLocked(victim)
+		} else {
+			h.markOverflowedLocked(ev.MinAtMS, false, 0)
+			if notifyCapReject {
+				h.externalGen.Add(1)
+				if !h.resyncing.Load() {
+					h.wakeOneLocked()
+				}
+			}
+			return nil, false
+		}
+	} else if atGlobalCap {
+		if len(h.deferredMaxHeap) > 0 {
+			h.evictCapVictimLocked(h.deferredMaxHeap[0])
+		} else if victim := h.pickSelectableVictimLocked(l4, ev.MinAtMS, rotateAdmit, cutoffMS, false); victim != nil {
+			h.evictCapVictimLocked(victim)
+		} else {
+			h.markOverflowedLocked(ev.MinAtMS, false, 0)
+			if notifyCapReject {
+				h.externalGen.Add(1)
+				if !h.resyncing.Load() {
+					h.wakeOneLocked()
+				}
+			}
+			return nil, false
+		}
+	}
+
+	h.nextVer++
+	e := newReadyEntry(ev, prio, h.nextVer)
+	e.awaitingConfirm = false
+	e.confirmDeadlineMS = 0
+	h.insertReadyMapLocked(e)
+	h.pushSelectableLocked(e)
+	if transferRot {
+		h.insertRotationAfterLocked(rotPrev, e)
+	}
+	return e, true
+}
+
 // VerifyInvariants checks internal consistency of ReadyHub's two-level scope
-// heap and deferred-entry min-heap. Intended for white-box tests and diagnostics.
+// heap, selectable/deferred eviction max-heaps, per-scope caps, and intrusive
+// rotation queue. Intended for white-box tests and diagnostics.
 func (h *ReadyHub) VerifyInvariants() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if len(h.deferred) != len(h.deferredHeap) {
 		return fmt.Errorf("readyHub: deferred map len (%d) != deferredHeap len (%d)", len(h.deferred), len(h.deferredHeap))
+	}
+	if len(h.deferred) != len(h.deferredMaxHeap) {
+		return fmt.Errorf("readyHub: deferred map len (%d) != deferredMaxHeap len (%d)", len(h.deferred), len(h.deferredMaxHeap))
 	}
 	for i, e := range h.deferredHeap {
 		if e.deferredIdx != i {
@@ -408,8 +1221,14 @@ func (h *ReadyHub) VerifyInvariants() error {
 		if cur, ok := h.deferred[e.ptr]; !ok || cur != e {
 			return fmt.Errorf("readyHub: deferredHeap[%d] not in deferred map", i)
 		}
-		if e.heapIdx >= 0 {
-			return fmt.Errorf("readyHub: deferred entry also has heapIdx=%d", e.heapIdx)
+		if cur, ok := h.ready[e.ptr]; !ok || cur != e {
+			return fmt.Errorf("readyHub: deferredHeap[%d] not in ready map", i)
+		}
+		if e.heapIdx >= 0 || e.scopeMaxHeapIdx >= 0 || e.maxHeapIdx >= 0 {
+			return fmt.Errorf("readyHub: deferred entry also has selectable heap idx (%d,%d,%d)", e.heapIdx, e.scopeMaxHeapIdx, e.maxHeapIdx)
+		}
+		if e.inRotationQueue {
+			return fmt.Errorf("readyHub: deferred entry is in rotation queue")
 		}
 		if i > 0 {
 			parent := (i - 1) / 2
@@ -417,6 +1236,48 @@ func (h *ReadyHub) VerifyInvariants() error {
 				return fmt.Errorf("readyHub: deferredHeap order violated at %d < parent %d", i, parent)
 			}
 		}
+	}
+	for i, e := range h.deferredMaxHeap {
+		if e.deferredMaxIdx != i {
+			return fmt.Errorf("readyHub: deferredMaxHeap[%d].deferredMaxIdx = %d", i, e.deferredMaxIdx)
+		}
+		if cur, ok := h.deferred[e.ptr]; !ok || cur != e {
+			return fmt.Errorf("readyHub: deferredMaxHeap[%d] not in deferred map", i)
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if h.deferredMaxHeap.Less(i, parent) {
+				return fmt.Errorf("readyHub: deferredMaxHeap order violated at %d < parent %d", i, parent)
+			}
+		}
+	}
+
+	totalScopeDef := 0
+	for l4, sd := range h.scopeDeferredMax {
+		if sd == nil || len(*sd) == 0 {
+			return fmt.Errorf("readyHub: empty scopeDeferredMax bucket for %x", l4)
+		}
+		for i, e := range *sd {
+			if e.ptr.Scope.L4 != l4 {
+				return fmt.Errorf("readyHub: scopeDeferredMax[%x][%d] has wrong L4 %x", l4, i, e.ptr.Scope.L4)
+			}
+			if e.scopeDefMaxIdx != i {
+				return fmt.Errorf("readyHub: scopeDeferredMax[%x][%d].scopeDefMaxIdx = %d", l4, i, e.scopeDefMaxIdx)
+			}
+			if cur, ok := h.deferred[e.ptr]; !ok || cur != e {
+				return fmt.Errorf("readyHub: scopeDeferredMax[%x][%d] not in deferred map", l4, i)
+			}
+			if i > 0 {
+				parent := (i - 1) / 2
+				if sd.Less(i, parent) {
+					return fmt.Errorf("readyHub: scopeDeferredMax[%x] order violated at %d < parent %d", l4, i, parent)
+				}
+			}
+		}
+		totalScopeDef += len(*sd)
+	}
+	if totalScopeDef != len(h.deferred) {
+		return fmt.Errorf("readyHub: sum(scopeDeferredMax) (%d) != deferred (%d)", totalScopeDef, len(h.deferred))
 	}
 
 	if len(h.groups) != len(h.scopeHeap) {
@@ -433,6 +1294,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 		if len(g.ptrs) == 0 {
 			return fmt.Errorf("readyHub: empty l4ReadyGroup %x still in scopeHeap", g.l4)
 		}
+		if len(g.ptrs) != len(g.ptrsMax) {
+			return fmt.Errorf("readyHub: group %x ptrs (%d) != ptrsMax (%d)", g.l4, len(g.ptrs), len(g.ptrsMax))
+		}
 		if g.minAtMS != g.ptrs[0].minAtMS {
 			return fmt.Errorf("readyHub: group minAtMS (%d) != ptrs[0].minAtMS (%d)", g.minAtMS, g.ptrs[0].minAtMS)
 		}
@@ -446,8 +1310,8 @@ func (h *ReadyHub) VerifyInvariants() error {
 			if e.heapIdx != j {
 				return fmt.Errorf("readyHub: group ptrs[%d].heapIdx = %d", j, e.heapIdx)
 			}
-			if e.deferredIdx >= 0 {
-				return fmt.Errorf("readyHub: selectable entry has deferredIdx=%d", e.deferredIdx)
+			if e.deferredIdx >= 0 || e.deferredMaxIdx >= 0 || e.scopeDefMaxIdx >= 0 {
+				return fmt.Errorf("readyHub: selectable entry has deferred idx (%d,%d,%d)", e.deferredIdx, e.deferredMaxIdx, e.scopeDefMaxIdx)
 			}
 			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
 				return fmt.Errorf("readyHub: group ptrs[%d] not in ready map", j)
@@ -459,13 +1323,105 @@ func (h *ReadyHub) VerifyInvariants() error {
 				}
 			}
 		}
+		for j, e := range g.ptrsMax {
+			if e.scopeMaxHeapIdx != j {
+				return fmt.Errorf("readyHub: group ptrsMax[%d].scopeMaxHeapIdx = %d", j, e.scopeMaxHeapIdx)
+			}
+			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
+				return fmt.Errorf("readyHub: group ptrsMax[%d] not in ready map", j)
+			}
+			if j > 0 {
+				parent := (j - 1) / 2
+				if g.ptrsMax.Less(j, parent) {
+					return fmt.Errorf("readyHub: group ptrsMax order violated at %d < parent %d", j, parent)
+				}
+			}
+		}
 		totalSelectable += len(g.ptrs)
 	}
 	if totalSelectable != h.selectableCount {
 		return fmt.Errorf("readyHub: selectableCount (%d) != sum(group.ptrs) (%d)", h.selectableCount, totalSelectable)
 	}
+	if len(h.selectableMaxHeap) != h.selectableCount {
+		return fmt.Errorf("readyHub: selectableMaxHeap len (%d) != selectableCount (%d)", len(h.selectableMaxHeap), h.selectableCount)
+	}
+	for i, e := range h.selectableMaxHeap {
+		if e.maxHeapIdx != i {
+			return fmt.Errorf("readyHub: selectableMaxHeap[%d].maxHeapIdx = %d", i, e.maxHeapIdx)
+		}
+		if cur, ok := h.ready[e.ptr]; !ok || cur != e {
+			return fmt.Errorf("readyHub: selectableMaxHeap[%d] not in ready map", i)
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if h.selectableMaxHeap.Less(i, parent) {
+				return fmt.Errorf("readyHub: selectableMaxHeap order violated at %d < parent %d", i, parent)
+			}
+		}
+	}
 	if totalSelectable+len(h.deferred) != len(h.ready) {
 		return fmt.Errorf("readyHub: selectable (%d) + deferred (%d) != ready (%d)", totalSelectable, len(h.deferred), len(h.ready))
+	}
+
+	if maxG := int(h.maxEntries.Load()); maxG > 0 && len(h.ready) > maxG {
+		return fmt.Errorf("readyHub: len(ready) (%d) exceeds maxEntries (%d)", len(h.ready), maxG)
+	}
+
+	countedPerScope := make(map[[16]byte]int, len(h.scopeTotalCount))
+	rotCountInReady := 0
+	for ptr, e := range h.ready {
+		if e.ptr != ptr {
+			return fmt.Errorf("readyHub: ready map key mismatch")
+		}
+		countedPerScope[ptr.Scope.L4]++
+		if e.inRotationQueue {
+			rotCountInReady++
+		}
+	}
+	if len(countedPerScope) != len(h.scopeTotalCount) {
+		return fmt.Errorf("readyHub: scopeTotalCount len (%d) != actual scopes (%d)", len(h.scopeTotalCount), len(countedPerScope))
+	}
+	maxS := int(h.maxEntriesPerScope.Load())
+	for l4, want := range countedPerScope {
+		got, ok := h.scopeTotalCount[l4]
+		if !ok || got != want {
+			return fmt.Errorf("readyHub: scopeTotalCount[%x] = %d, want %d", l4, got, want)
+		}
+		if maxS > 0 && got > maxS {
+			return fmt.Errorf("readyHub: scope %x count (%d) exceeds maxEntriesPerScope (%d)", l4, got, maxS)
+		}
+	}
+
+	// Verify intrusive rotation FIFO bijection.
+	walked := 0
+	var prev *readyEntry
+	for cur := h.rotHead; cur != nil; cur = cur.rotNext {
+		if cur.rotPrev != prev {
+			return fmt.Errorf("readyHub: rotation queue prev pointer mismatch at %d", walked)
+		}
+		if !cur.inRotationQueue {
+			return fmt.Errorf("readyHub: rotation queue node has inRotationQueue=false")
+		}
+		if mapped, ok := h.ready[cur.ptr]; !ok || mapped != cur {
+			return fmt.Errorf("readyHub: rotation queue node not in ready map")
+		}
+		if cur.heapIdx < 0 {
+			return fmt.Errorf("readyHub: rotation queue node is not selectable")
+		}
+		prev = cur
+		walked++
+		if walked > len(h.ready) {
+			return fmt.Errorf("readyHub: rotation queue cycle detected")
+		}
+	}
+	if prev != h.rotTail {
+		return fmt.Errorf("readyHub: rotation queue tail mismatch")
+	}
+	if walked != h.rotLen || walked != rotCountInReady {
+		return fmt.Errorf("readyHub: rotation queue len=%d walked=%d inReady=%d", h.rotLen, walked, rotCountInReady)
+	}
+	if h.rotLen > h.rotationQueueCapLocked() {
+		return fmt.Errorf("readyHub: rotation queue len (%d) exceeds cap (%d)", h.rotLen, h.rotationQueueCapLocked())
 	}
 	return nil
 }
@@ -480,21 +1436,62 @@ func (h *ReadyHub) SetPriorityResolver(fn func(queue.PointerKey) uint16) {
 
 // SyncReady replaces the ready set with the authoritative snapshot returned by
 // Table.ReadyPointers() (used on startup, crash recovery, and primary
-// promotion), honoring Table-owned AwaitingConfirm provisional leases.
+// promotion), honoring Table-owned AwaitingConfirm provisional leases and any
+// configured memory bounds.
 func (h *ReadyHub) SyncReady(events []queue.ReadyEvent) {
+	h.SyncReadyBounded(events, false, dramProbeCursor{}, false, coldProbeCursor{}, 0, 0)
+}
+
+// SyncReadyBounded replaces ReadyHub's contents with a bounded seed slice and
+// records unfinished DRAM/cold overflow flags, resumable cursors, and wake
+// hints from Table.SyncReadyHubErr.
+func (h *ReadyHub) SyncReadyBounded(
+	events []queue.ReadyEvent,
+	dramOverflowed bool,
+	dramCursor dramProbeCursor,
+	coldOverflowed bool,
+	coldCursor coldProbeCursor,
+	nextItemWakeAtMS int64,
+	nextConfirmWakeAtMS int64,
+) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed.Load() {
 		return
 	}
+	h.clearRotationQueueLocked()
 	clear(h.ready)
 	clear(h.deferred)
+	clear(h.scopeDeferredMax)
+	clear(h.scopeTotalCount)
 	clear(h.groups)
 	clear(h.scopeHeap)
 	h.scopeHeap = h.scopeHeap[:0]
+	clear(h.selectableMaxHeap)
+	h.selectableMaxHeap = h.selectableMaxHeap[:0]
 	clear(h.deferredHeap)
 	h.deferredHeap = h.deferredHeap[:0]
+	clear(h.deferredMaxHeap)
+	h.deferredMaxHeap = h.deferredMaxHeap[:0]
 	h.selectableCount = 0
+	h.dispatchesSinceRotate = 0
+	h.claimsSinceProbe.Store(0)
+
+	if nextItemWakeAtMS > 0 {
+		h.nextExternalProbeAtMS.Store(nextItemWakeAtMS)
+	} else {
+		h.nextExternalProbeAtMS.Store(0)
+	}
+	if nextConfirmWakeAtMS > 0 {
+		h.nextExternalConfirmAtMS.Store(nextConfirmWakeAtMS)
+	} else {
+		h.nextExternalConfirmAtMS.Store(0)
+	}
+	h.dramCursor = dramCursor
+	h.coldCursor = cloneColdProbeCursor(coldCursor)
+	h.overflowed.Store(false)
+	h.dramOverflowed.Store(false)
+	h.coldOverflowed.Store(false)
 
 	resyncing := h.resyncing.Load()
 	for _, ev := range events {
@@ -505,29 +1502,97 @@ func (h *ReadyHub) SyncReady(events []queue.ReadyEvent) {
 		if prio == 0 {
 			prio = queue.DefaultScopePriority
 		}
-		h.nextVer++
-		e := &readyEntry{
-			ptr:               ev.Pointer,
-			routeHash:         ev.Pointer.RouteHash(),
-			minAtMS:           ev.MinAtMS,
-			count:             ev.Count,
-			priority:          prio,
-			awaitingConfirm:   ev.AwaitingConfirm,
-			confirmDeadlineMS: ev.ProvisionalLeaseUntilMS,
-			ver:               h.nextVer,
-			heapIdx:           -1,
-			deferredIdx:       -1,
-		}
-		h.ready[ev.Pointer] = e
-		if ev.AwaitingConfirm {
-			h.addOrUpdateDeferredLocked(e)
+		if e, exists := h.ready[ev.Pointer]; exists {
+			h.nextVer++
+			e.minAtMS = ev.MinAtMS
+			e.count = ev.Count
+			e.priority = prio
+			e.ver = h.nextVer
+			if ev.EventSeq > e.authSeq {
+				e.authSeq = ev.EventSeq
+			}
+			if ev.AwaitingConfirm {
+				e.awaitingConfirm = true
+				e.confirmDeadlineMS = ev.ProvisionalLeaseUntilMS
+				h.removeSelectableLocked(e)
+				h.addOrUpdateDeferredLocked(e)
+			} else {
+				h.removeDeferredLocked(e)
+				e.awaitingConfirm = false
+				e.confirmDeadlineMS = 0
+				if e.heapIdx >= 0 {
+					h.fixSelectableLocked(e)
+				} else {
+					h.pushSelectableLocked(e)
+				}
+			}
 			continue
 		}
-		h.pushSelectableLocked(e)
-		if !resyncing {
+		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, false)
+		if admitted && !e.awaitingConfirm && !resyncing {
 			h.wakeOneLocked()
 		}
 	}
+
+	if dramOverflowed {
+		h.dramOverflowed.Store(true)
+	}
+	if coldOverflowed {
+		h.coldOverflowed.Store(true)
+	}
+	if h.dramOverflowed.Load() || h.coldOverflowed.Load() {
+		h.overflowed.Store(true)
+		h.externalGen.Add(1)
+	}
+}
+
+// TakeProbeCursors returns a consistent copy of the saved DRAM and cold
+// overflow cursors along with the current overflow eviction generation.
+func (h *ReadyHub) TakeProbeCursors() (dramProbeCursor, coldProbeCursor, uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.dramCursor, cloneColdProbeCursor(h.coldCursor), h.overflowEvictGen
+}
+
+// CommitProbeCursors persists updated DRAM and cold probe cursors and clears
+// overflow flags once a full scan finishes with no intervening cap evictions
+// and ReadyHub holds at least tableResidentReadyCount entries.
+func (h *ReadyHub) CommitProbeCursors(
+	dramCursor dramProbeCursor,
+	dramScanned bool,
+	dramExhausted bool,
+	tableResidentReadyCount int64,
+	coldCursor coldProbeCursor,
+	coldScanned bool,
+	coldExhausted bool,
+	startEvictGen uint64,
+) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if dramScanned {
+		h.dramCursor = dramCursor
+		if dramExhausted && h.overflowEvictGen == startEvictGen && tableResidentReadyCount <= int64(len(h.ready)) {
+			h.dramOverflowed.Store(false)
+		}
+	}
+	if coldScanned {
+		h.coldCursor = cloneColdProbeCursor(coldCursor)
+		if coldExhausted && h.overflowEvictGen == startEvictGen {
+			h.coldOverflowed.Store(false)
+		}
+	}
+	h.overflowed.Store(h.dramOverflowed.Load() || h.coldOverflowed.Load())
+}
+
+// ShouldActiveClaimProbe increments the successful-claim counter and reports
+// whether this claim should trigger an active-claim overflow rotation probe.
+func (h *ReadyHub) ShouldActiveClaimProbe() bool {
+	n := h.claimsSinceProbe.Add(1)
+	interval := h.overflowProbeInterval
+	if interval == 0 {
+		interval = DefaultReadyHubOverflowProbeInterval
+	}
+	return n%interval == 0
 }
 
 // OnReadyEvent implements ReadyEventObserver, applying Table-owned readiness
@@ -545,21 +1610,8 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 		if prio == 0 {
 			prio = queue.DefaultScopePriority
 		}
-		h.nextVer++
-		e, ok := h.ready[ev.Pointer]
-		if !ok {
-			e = &readyEntry{
-				ptr:         ev.Pointer,
-				routeHash:   ev.Pointer.RouteHash(),
-				minAtMS:     ev.MinAtMS,
-				count:       ev.Count,
-				priority:    prio,
-				ver:         h.nextVer,
-				heapIdx:     -1,
-				deferredIdx: -1,
-			}
-			h.ready[ev.Pointer] = e
-		} else {
+		if e, ok := h.ready[ev.Pointer]; ok {
+			h.nextVer++
 			if ev.IsDelta {
 				// Preserve an earlier cold base minAtMS; only lower minAtMS
 				// when the hot delta introduces an earlier item.
@@ -575,34 +1627,43 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 			}
 			e.priority = prio
 			e.ver = h.nextVer
-		}
+			if ev.EventSeq > e.authSeq {
+				e.authSeq = ev.EventSeq
+			}
 
-		if ev.AwaitingConfirm {
-			e.awaitingConfirm = true
-			e.confirmDeadlineMS = ev.ProvisionalLeaseUntilMS
-			h.removeSelectableLocked(e)
-			h.addOrUpdateDeferredLocked(e)
+			if ev.AwaitingConfirm {
+				e.awaitingConfirm = true
+				e.confirmDeadlineMS = ev.ProvisionalLeaseUntilMS
+				h.removeSelectableLocked(e)
+				h.addOrUpdateDeferredLocked(e)
+				return
+			}
+
+			h.removeDeferredLocked(e)
+			e.awaitingConfirm = false
+			e.confirmDeadlineMS = 0
+			if e.heapIdx >= 0 {
+				h.fixSelectableLocked(e)
+			} else {
+				h.pushSelectableLocked(e)
+			}
+			if !h.resyncing.Load() {
+				h.wakeOneLocked()
+			}
 			return
 		}
 
-		h.removeDeferredByPtrLocked(ev.Pointer)
-		e.awaitingConfirm = false
-		e.confirmDeadlineMS = 0
-		if e.heapIdx >= 0 {
-			h.fixSelectableLocked(e)
-		} else {
-			h.pushSelectableLocked(e)
-		}
-		if !h.resyncing.Load() {
+		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, true)
+		if admitted && !e.awaitingConfirm && !h.resyncing.Load() {
 			h.wakeOneLocked()
 		}
 
 	case queue.ReadyEventEmpty, queue.ReadyEventParked:
 		if e, ok := h.ready[ev.Pointer]; ok {
-			h.removeSelectableLocked(e)
-			delete(h.ready, ev.Pointer)
+			h.deleteEntryLocked(e)
+		} else {
+			h.removeDeferredByPtrLocked(ev.Pointer)
 		}
-		h.removeDeferredByPtrLocked(ev.Pointer)
 	}
 }
 
@@ -614,45 +1675,33 @@ func (h *ReadyHub) OnPointerReady(ptr queue.PointerKey, minAtMS int64, count int
 		return
 	}
 
-	h.nextVer++
-	e, ok := h.ready[ptr]
-	if !ok {
-		e = &readyEntry{
-			ptr:         ptr,
-			routeHash:   ptr.RouteHash(),
-			minAtMS:     minAtMS,
-			count:       count,
-			ver:         h.nextVer,
-			heapIdx:     -1,
-			deferredIdx: -1,
-		}
-		if deferred, isDeferred := h.deferred[ptr]; isDeferred {
-			e.awaitingConfirm = deferred.awaitingConfirm
-			e.confirmDeadlineMS = deferred.confirmDeadlineMS
-			h.addOrUpdateDeferredLocked(e)
-			h.ready[ptr] = e
-			return
-		}
-		h.ready[ptr] = e
-		h.pushSelectableLocked(e)
-		if !h.resyncing.Load() {
-			h.wakeOneLocked()
+	if e, ok := h.ready[ptr]; ok {
+		h.nextVer++
+		e.minAtMS = minAtMS
+		e.count = count
+		e.ver = h.nextVer
+		if _, isDeferred := h.deferred[ptr]; !isDeferred {
+			if e.heapIdx >= 0 {
+				h.fixSelectableLocked(e)
+			} else {
+				h.pushSelectableLocked(e)
+			}
+			if !h.resyncing.Load() {
+				h.wakeOneLocked()
+			}
 		}
 		return
 	}
 
-	e.minAtMS = minAtMS
-	e.count = count
-	e.ver = h.nextVer
-	if _, isDeferred := h.deferred[ptr]; !isDeferred {
-		if e.heapIdx >= 0 {
-			h.fixSelectableLocked(e)
-		} else {
-			h.pushSelectableLocked(e)
-		}
-		if !h.resyncing.Load() {
-			h.wakeOneLocked()
-		}
+	ev := queue.ReadyEvent{
+		Kind:    queue.ReadyEventReady,
+		Pointer: ptr,
+		MinAtMS: minAtMS,
+		Count:   count,
+	}
+	e, admitted := h.admitNewEntryLocked(ev, 0, false, 0, true)
+	if admitted && !e.awaitingConfirm && !h.resyncing.Load() {
+		h.wakeOneLocked()
 	}
 }
 
@@ -661,10 +1710,10 @@ func (h *ReadyHub) OnPointerEmpty(ptr queue.PointerKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.ready[ptr]; ok {
-		h.removeSelectableLocked(e)
-		delete(h.ready, ptr)
+		h.deleteEntryLocked(e)
+	} else {
+		h.removeDeferredByPtrLocked(ptr)
 	}
-	h.removeDeferredByPtrLocked(ptr)
 }
 
 // OnPointerParked implements ReadyObserver.
@@ -672,10 +1721,10 @@ func (h *ReadyHub) OnPointerParked(ptr queue.PointerKey, _ int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.ready[ptr]; ok {
-		h.removeSelectableLocked(e)
-		delete(h.ready, ptr)
+		h.deleteEntryLocked(e)
+	} else {
+		h.removeDeferredByPtrLocked(ptr)
 	}
-	h.removeDeferredByPtrLocked(ptr)
 }
 
 // EvictIfVersion removes ptr from the ready set only if its current version
@@ -688,9 +1737,7 @@ func (h *ReadyHub) EvictIfVersion(ptr queue.PointerKey, snapVer uint64) bool {
 	if !ok || e.ver != snapVer {
 		return false
 	}
-	h.removeSelectableLocked(e)
-	delete(h.ready, ptr)
-	h.removeDeferredByPtrLocked(ptr)
+	h.deleteEntryLocked(e)
 	return true
 }
 
@@ -787,8 +1834,8 @@ func (h *ReadyHub) ReleaseExpiredDeferrals(nowMS int64) {
 
 func (h *ReadyHub) releaseExpiredDeferralsLocked(nowMS int64) int64 {
 	for len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
-		e := heap.Pop(&h.deferredHeap).(*readyEntry)
-		delete(h.deferred, e.ptr)
+		e := h.deferredHeap[0]
+		h.removeDeferredLocked(e)
 		e.awaitingConfirm = false
 		e.confirmDeadlineMS = 0
 		if cur, stillReady := h.ready[e.ptr]; stillReady && cur == e && e.heapIdx < 0 {
@@ -859,9 +1906,16 @@ func (h *ReadyHub) WaiterCount() int {
 }
 
 // SelectNext picks the next due ready pointer and returns the readiness
-// version for ClaimWork.  the first pick in each EarliestDuePickInterval
-// cycle takes the bucket with the earliest due work.  the other picks use
-// weights among a limited set of scopes and buckets.
+// version for ClaimWork. Every rotationDispatchInterval picks, when due
+// candidates from rotating overflow probes are queued, SelectNext dispatches
+// a live rotation candidate directly so scopes beyond TopN cannot starve under
+// sustained load. Otherwise the first pick in each EarliestDuePickInterval
+// cycle takes the earliest due bucket and the other picks use weighted
+// selection among TopN scopes.
+//
+// When no pointer is currently due, nextWakeMS applies lookaheadMS strictly to
+// future item due times and never to confirmation or transient deferral
+// deadlines.
 func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint16, int64, uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -877,6 +1931,9 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 		var nextWakeMS int64
 		if len(h.scopeHeap) > 0 {
 			nextWakeMS = h.scopeHeap[0].minAtMS - lookaheadMS
+			if nextWakeMS <= 0 {
+				nextWakeMS = 1
+			}
 		}
 		if earliestDeferralMS > 0 && (nextWakeMS == 0 || earliestDeferralMS < nextWakeMS) {
 			nextWakeMS = earliestDeferralMS
@@ -886,10 +1943,28 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 
 	seq := h.selectSeq
 	h.selectSeq++
+	h.dispatchesSinceRotate++
 
 	if seq%queue.EarliestDuePickInterval == 0 {
 		e := h.scopeHeap[0].ptrs[0]
+		h.removeFromRotationQueueLocked(e)
 		return e.ptr, h.entryPriorityLocked(e), 0, e.ver, true
+	}
+
+	if h.rotLen > 0 && h.rotationDispatchInterval > 0 && h.dispatchesSinceRotate >= h.rotationDispatchInterval {
+		for h.rotLen > 0 {
+			e := h.popRotationLocked()
+			if e == nil {
+				break
+			}
+			if cur, ok := h.ready[e.ptr]; !ok || cur != e || e.heapIdx < 0 {
+				continue
+			}
+			if e.minAtMS <= cutoffMS {
+				h.dispatchesSinceRotate = 0
+				return e.ptr, h.entryPriorityLocked(e), 0, e.ver, true
+			}
+		}
 	}
 
 	var winG *l4ReadyGroup
@@ -944,6 +2019,7 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 
 	if len(winG.ptrs) == 1 || h.scopeCap <= 1 {
 		e := winG.ptrs[0]
+		h.removeFromRotationQueueLocked(e)
 		w := h.entryPriorityLocked(e)
 		if w == 0 {
 			w = 1
@@ -990,6 +2066,7 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 	clear(poppedPtrs)
 	h.selectPoppedPtrs = poppedPtrs[:0]
 
+	h.removeFromRotationQueueLocked(chosen.entry)
 	return chosen.entry.ptr, chosen.weight, 0, chosen.entry.ver, true
 }
 
@@ -1019,13 +2096,31 @@ func (h *ReadyHub) WakeAll() {
 	h.mu.Unlock()
 }
 
-// NotifyExternalReady wakes parked waiters when disk-only readiness changes
-// occur outside resident DRAM pointer events (such as unpausing a scope whose
-// ready pointers are currently evicted to ColdIndex).
 // SeedColdReady inserts or updates discovered evicted ready pointers without
 // overwriting an earlier hot entry or disturbing deferred entries. Returns the
 // number of selectable pointers added or moved earlier.
 func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
+	return h.SeedOverflowReady(events, false, 0)
+}
+
+// SeedOverflowReady inserts or refreshes discovered DRAM or cold ready
+// pointers while honoring MaxEntries, MaxEntriesPerScope, and Table-owned
+// AwaitingConfirm state. When rotateAdmit is true, newly admitted due selectable
+// candidates (minAtMS <= cutoffMS) are enqueued in the bounded rotation queue
+// so SelectNext gives them a guaranteed dispatch turn. Returns the number of
+// selectable pointers added or moved earlier.
+func (h *ReadyHub) SeedOverflowReady(events []queue.ReadyEvent, rotateAdmit bool, cutoffMS int64) int {
+	return h.seedOverflowReady(events, rotateAdmit, cutoffMS, 0, false, 0)
+}
+
+func (h *ReadyHub) seedOverflowReady(
+	events []queue.ReadyEvent,
+	rotateAdmit bool,
+	cutoffMS int64,
+	maxRotAdd int,
+	checkEvictGen bool,
+	startEvictGen uint64,
+) int {
 	if len(events) == 0 {
 		return 0
 	}
@@ -1034,7 +2129,13 @@ func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
 	if h.closed.Load() || h.resyncing.Load() {
 		return 0
 	}
+	rotCap := h.rotationQueueCapLocked()
+	if maxRotAdd <= 0 || maxRotAdd > rotCap {
+		maxRotAdd = rotCap
+	}
+	intervenedEvict := checkEvictGen && h.overflowEvictGen != startEvictGen
 	seeded := 0
+	rotAdded := 0
 	for _, ev := range events {
 		if ev.Kind != queue.ReadyEventReady {
 			continue
@@ -1044,9 +2145,64 @@ func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
 			prio = queue.DefaultScopePriority
 		}
 		if e, ok := h.ready[ev.Pointer]; ok {
-			if e.awaitingConfirm || e.deferredIdx >= 0 {
-				// Do not un-defer a pointer awaiting confirmation or transient defer;
-				// preserve any earlier cold timestamp if present.
+			if ev.EventSeq > 0 && e.authSeq > 0 && ev.EventSeq < e.authSeq {
+				// Reject stale probe snapshot strictly older than the last
+				// authoritative Table transition applied to this entry.
+				continue
+			}
+			if ev.AwaitingConfirm {
+				if !e.awaitingConfirm && e.deferredIdx < 0 {
+					// Never re-defer an already selectable entry from a probe.
+					continue
+				}
+				if ev.MinAtMS < e.minAtMS {
+					e.minAtMS = ev.MinAtMS
+				}
+				if ev.Count > e.count {
+					e.count = ev.Count
+				}
+				e.awaitingConfirm = true
+				if ev.ProvisionalLeaseUntilMS > e.confirmDeadlineMS {
+					e.confirmDeadlineMS = ev.ProvisionalLeaseUntilMS
+				}
+				if ev.EventSeq > e.authSeq {
+					e.authSeq = ev.EventSeq
+				}
+				h.removeSelectableLocked(e)
+				h.addOrUpdateDeferredLocked(e)
+				continue
+			}
+			if e.awaitingConfirm {
+				if ev.EventSeq > 0 && ev.EventSeq > e.authSeq {
+					// Authoritative Table transition cleared provisional state
+					// (for example ConfirmLease on an unhydrated delta).
+					h.removeDeferredLocked(e)
+					e.awaitingConfirm = false
+					e.confirmDeadlineMS = 0
+					e.authSeq = ev.EventSeq
+					if ev.MinAtMS < e.minAtMS {
+						e.minAtMS = ev.MinAtMS
+					}
+					if ev.Count > e.count {
+						e.count = ev.Count
+					}
+					e.priority = prio
+					h.nextVer++
+					e.ver = h.nextVer
+					h.pushSelectableLocked(e)
+					seeded++
+					continue
+				}
+				if ev.MinAtMS < e.minAtMS {
+					e.minAtMS = ev.MinAtMS
+				}
+				if ev.Count > e.count {
+					e.count = ev.Count
+				}
+				continue
+			}
+			if e.deferredIdx >= 0 {
+				// Preserve transient deferral while folding any earlier cold timestamp.
 				if ev.MinAtMS < e.minAtMS {
 					e.minAtMS = ev.MinAtMS
 				}
@@ -1067,28 +2223,38 @@ func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
 				e.priority = prio
 				changed = true
 			}
+			if ev.EventSeq > e.authSeq {
+				e.authSeq = ev.EventSeq
+			}
 			if changed {
 				h.nextVer++
 				e.ver = h.nextVer
 				h.fixSelectableLocked(e)
 				seeded++
 			}
+			// Do not re-queue entries that are already selectable in h.ready.
 			continue
 		}
-		h.nextVer++
-		e := &readyEntry{
-			ptr:         ev.Pointer,
-			routeHash:   ev.Pointer.RouteHash(),
-			minAtMS:     ev.MinAtMS,
-			count:       ev.Count,
-			priority:    prio,
-			ver:         h.nextVer,
-			heapIdx:     -1,
-			deferredIdx: -1,
+
+		if ev.AwaitingConfirm && intervenedEvict {
+			// Skip inserting a potentially stale deferred probe snapshot after
+			// an intervening cap eviction; keep overflowed set for a fresh probe.
+			h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
+			continue
 		}
-		h.ready[ev.Pointer] = e
-		h.pushSelectableLocked(e)
-		seeded++
+
+		canRotate := rotateAdmit && !ev.AwaitingConfirm && ev.MinAtMS <= cutoffMS && h.rotLen < rotCap && rotAdded < maxRotAdd
+		e, admitted := h.admitNewEntryLocked(ev, prio, canRotate, cutoffMS, false)
+		if !admitted {
+			continue
+		}
+		if !e.awaitingConfirm {
+			if canRotate && !e.inRotationQueue {
+				h.enqueueRotationLocked(e)
+				rotAdded++
+			}
+			seeded++
+		}
 	}
 	if seeded > 1 {
 		h.wakeOneLocked()
@@ -1097,37 +2263,65 @@ func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
 }
 
 // ExternalGen returns a monotonically increasing counter bumped under h.mu on
-// every NotifyExternalReady call so ClaimWork can avoid lost wakeups when
-// probing evicted ready pointers before parking.
+// every NotifyExternalReady call or cap-rejection so ClaimWork avoids lost
+// wakeups when probing overflowed or evicted ready pointers before parking.
 func (h *ReadyHub) ExternalGen() uint64 {
 	return h.externalGen.Load()
 }
 
 // HasPendingExternalProbe reports whether a Table-side external readiness
-// notification (or a previously discovered future cold-ready wake timestamp)
-// requires probing evicted ready pointers before selecting from ReadyHub.
+// notification (or a previously discovered future wake timestamp) requires
+// probing overflowed/evicted ready pointers before selecting from ReadyHub.
 func (h *ReadyHub) HasPendingExternalProbe(cutoffMS int64) bool {
+	return h.HasPendingExternalProbeAt(cutoffMS, 0)
+}
+
+// HasPendingExternalProbeAt checks externalGen changes, item due wake hints
+// (using nowMS + lookaheadMS), and confirmation deadline wake hints (using
+// nowMS verbatim without lookahead).
+func (h *ReadyHub) HasPendingExternalProbeAt(nowMS, lookaheadMS int64) bool {
 	if h.externalGen.Load() != h.probedExternalGen.Load() {
 		return true
 	}
-	if nextAt := h.nextExternalProbeAtMS.Load(); nextAt > 0 && cutoffMS >= nextAt {
+	if nextAt := h.nextExternalProbeAtMS.Load(); nextAt > 0 && nowMS+lookaheadMS >= nextAt {
+		return true
+	}
+	if nextConfirm := h.nextExternalConfirmAtMS.Load(); nextConfirm > 0 && nowMS >= nextConfirm {
 		return true
 	}
 	return false
 }
 
-// MarkExternalProbeDone records that evicted ready pointers were probed at
-// seenGen (with an optional earliest future wake timestamp nextWakeAtMS).
+// MarkExternalProbeDone records that overflowed/evicted ready pointers were
+// probed at seenGen with an optional earliest future item wake timestamp.
 func (h *ReadyHub) MarkExternalProbeDone(seenGen uint64, nextWakeAtMS int64, hasNextWake bool) {
+	h.MarkExternalProbeDoneWithConfirm(seenGen, nextWakeAtMS, hasNextWake, 0, false)
+}
+
+// MarkExternalProbeDoneWithConfirm records that overflowed/evicted ready
+// pointers were probed at seenGen with separate item due time and confirmation
+// deadline wake hints.
+func (h *ReadyHub) MarkExternalProbeDoneWithConfirm(
+	seenGen uint64,
+	nextItemWakeAtMS int64,
+	hasItemWake bool,
+	nextConfirmWakeAtMS int64,
+	hasConfirmWake bool,
+) {
 	h.mu.Lock()
 	if seenGen > h.probedExternalGen.Load() {
 		h.probedExternalGen.Store(seenGen)
 	}
 	if h.externalGen.Load() == seenGen {
-		if hasNextWake && nextWakeAtMS > 0 {
-			h.nextExternalProbeAtMS.Store(nextWakeAtMS)
+		if hasItemWake && nextItemWakeAtMS > 0 {
+			h.nextExternalProbeAtMS.Store(nextItemWakeAtMS)
 		} else {
 			h.nextExternalProbeAtMS.Store(0)
+		}
+		if hasConfirmWake && nextConfirmWakeAtMS > 0 {
+			h.nextExternalConfirmAtMS.Store(nextConfirmWakeAtMS)
+		} else {
+			h.nextExternalConfirmAtMS.Store(0)
 		}
 	}
 	h.mu.Unlock()
@@ -1139,6 +2333,7 @@ func (h *ReadyHub) MarkExternalProbeDone(seenGen uint64, nextWakeAtMS int64, has
 func (h *ReadyHub) NotifyExternalReady() {
 	h.mu.Lock()
 	h.nextExternalProbeAtMS.Store(0)
+	h.nextExternalConfirmAtMS.Store(0)
 	h.externalGen.Add(1)
 	if !h.closed.Load() && !h.resyncing.Load() {
 		h.wakeAllLocked()
@@ -1220,17 +2415,41 @@ func (h *ReadyHub) WaitForReadyWithAbort(ctx context.Context, abortCh <-chan str
 // readiness and wakeAtMS offsets relative to caller-provided nowMS (e.g.
 // Table.EffectiveNowMS(clock.NowMS()) after failover with a lagging local clock).
 func (h *ReadyHub) WaitForReadyWithAbortAt(ctx context.Context, abortCh <-chan struct{}, nowMS, lookaheadMS, wakeAtMS int64, timeout time.Duration) error {
-	return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, false, 0)
+	return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, false, 0, nil)
 }
 
 // WaitForReadyWithAbortAtGen is like WaitForReadyWithAbortAt, returning
-// immediately if NotifyExternalReady ran since seenExternalGen was sampled so
-// disk-only unpause/unpark wakes racing with a cold-ready probe are never lost.
+// immediately if NotifyExternalReady or cap-rejection ran since seenExternalGen
+// was sampled.
 func (h *ReadyHub) WaitForReadyWithAbortAtGen(ctx context.Context, abortCh <-chan struct{}, nowMS, lookaheadMS, wakeAtMS int64, timeout time.Duration, seenExternalGen uint64) error {
-	return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, true, seenExternalGen)
+	return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, true, seenExternalGen, nil)
 }
 
-func (h *ReadyHub) waitForReadyWithAbortAt(ctx context.Context, abortCh <-chan struct{}, nowMS, lookaheadMS, wakeAtMS int64, timeout time.Duration, checkExtGen bool, seenExternalGen uint64) error {
+// WaitForReadyWithAbortAtGenCheck behaves like WaitForReadyWithAbortAtGen and
+// additionally invokes readyGenChanged (a lock-free atomic check such as
+// tbl.ReadyGen() != sampledGen) under h.mu before registering the waiter so
+// concurrent Table readiness transitions racing an overflow probe never cause
+// a lost wakeup.
+func (h *ReadyHub) WaitForReadyWithAbortAtGenCheck(
+	ctx context.Context,
+	abortCh <-chan struct{},
+	nowMS, lookaheadMS, wakeAtMS int64,
+	timeout time.Duration,
+	seenExternalGen uint64,
+	readyGenChanged func() bool,
+) error {
+	return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, true, seenExternalGen, readyGenChanged)
+}
+
+func (h *ReadyHub) waitForReadyWithAbortAt(
+	ctx context.Context,
+	abortCh <-chan struct{},
+	nowMS, lookaheadMS, wakeAtMS int64,
+	timeout time.Duration,
+	checkExtGen bool,
+	seenExternalGen uint64,
+	readyGenChanged func() bool,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1249,6 +2468,10 @@ func (h *ReadyHub) waitForReadyWithAbortAt(ctx context.Context, abortCh <-chan s
 		return queue.ErrClosed
 	}
 	if checkExtGen && h.externalGen.Load() != seenExternalGen {
+		h.mu.Unlock()
+		return nil
+	}
+	if readyGenChanged != nil && readyGenChanged() {
 		h.mu.Unlock()
 		return nil
 	}

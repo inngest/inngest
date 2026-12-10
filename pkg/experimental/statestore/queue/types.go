@@ -142,6 +142,7 @@ type ReadyEvent struct {
 	AwaitingConfirm         bool
 	ProvisionalLeaseUntilMS int64
 	IsDelta                 bool
+	EventSeq                uint64
 }
 
 // ReadyObserver receives synchronous DRAM notifications when pointers become

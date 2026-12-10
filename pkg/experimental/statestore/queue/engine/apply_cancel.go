@@ -629,10 +629,11 @@ func (t *Table) applyParkBucketLocked(m *Mutation) {
 		ps.isReady = false
 		ps.lastReadyAwaiting = false
 		ps.lastReadyLeaseUntilMS = 0
-		delete(st.readyPtrs, m.Pointer)
+		st.removeReadyLocked(m.Pointer)
 		t.readyPointerCount.Add(-1)
 	}
-	t.readyGen.Add(1)
+	seq := t.readyGen.Add(1)
+	ps.readyEventSeq = seq
 	ps.parked = true
 	ps.wakeAtMS = m.WakeAtMS
 	ps.stateRev++
@@ -642,6 +643,7 @@ func (t *Table) applyParkBucketLocked(m *Mutation) {
 			Kind:     queue.ReadyEventParked,
 			Pointer:  m.Pointer,
 			WakeAtMS: m.WakeAtMS,
+			EventSeq: seq,
 		})
 	}
 	st.mu.Unlock()
@@ -717,13 +719,16 @@ func (t *Table) applyPauseScopeLocked(m *Mutation) {
 				ps.isReady = false
 				ps.lastReadyAwaiting = false
 				ps.lastReadyLeaseUntilMS = 0
-				delete(st.readyPtrs, ptr)
+				st.removeReadyLocked(ptr)
 				t.readyPointerCount.Add(-1)
+				seq := t.readyGen.Add(1)
+				ps.readyEventSeq = seq
 				if t.observer != nil {
 					events = append(events, queue.ReadyEvent{
 						Kind:     queue.ReadyEventParked,
 						Pointer:  ptr,
 						WakeAtMS: 0,
+						EventSeq: seq,
 					})
 				}
 			}

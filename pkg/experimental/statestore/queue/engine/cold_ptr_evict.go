@@ -595,7 +595,7 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 		cur.isReady = false
 		cur.lastReadyAwaiting = false
 		cur.lastReadyLeaseUntilMS = 0
-		delete(st.readyPtrs, ptr)
+		st.removeReadyLocked(ptr)
 		t.readyPointerCount.Add(-1)
 	}
 	// Publish evicted shallow tombstone floor and evicted shallow gauges BEFORE

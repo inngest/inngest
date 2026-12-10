@@ -473,20 +473,34 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation, out *applyOutcom
 		t.trackerMu.Unlock()
 		if wasProvisional {
 			var events []queue.ReadyEvent
+			var notifyExternal bool
 			st := t.stripeOf(ptr)
 			st.mu.Lock()
 			if ps := st.ptrs[ptr]; ps != nil {
 				if !stillProvisional {
 					ps.decProvisionalLocked()
+					if !ps.coldMetaLoaded && ps.provisionalCount == 0 {
+						ps.readyEventSeq = t.readyGen.Add(1)
+						notifyExternal = true
+					}
 				} else if m.LeaseExpiresAt > ps.provisionalLeaseUntilMS {
 					ps.provisionalLeaseUntilMS = m.LeaseExpiresAt
+					if !ps.coldMetaLoaded {
+						ps.readyEventSeq = t.readyGen.Add(1)
+					}
 				} else if m.LeaseExpiresAt < ps.provisionalLeaseUntilMS && ps.provisionalCount <= 1 {
 					ps.provisionalLeaseUntilMS = m.LeaseExpiresAt
+					if !ps.coldMetaLoaded {
+						ps.readyEventSeq = t.readyGen.Add(1)
+					}
 				}
 				t.updatePointerReadinessLocked(ps, &events)
 			}
 			st.mu.Unlock()
 			t.emitEvents(events)
+			if notifyExternal {
+				t.notifyExternalReady()
+			}
 		}
 		return nil
 	}
@@ -601,7 +615,9 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		t.seenRing.Prune(msToSec(m.NowMS))
 	}
 
+	var notifyExternal bool
 	if ps := st.ptrs[ptr]; ps != nil {
+		wasProv := removed.Provisional
 		ps.releaseInProgLocked(removed)
 		if !m.IsScavenge {
 			ps.recordAckLocked(m.NowMS, m.NowMS-removed.ClaimedAtMS)
@@ -614,6 +630,10 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 			t.l0.ClearParked(ptr)
 			unparkCold = true
 		}
+		if wasProv && !ps.coldMetaLoaded && ps.provisionalCount == 0 {
+			ps.readyEventSeq = t.readyGen.Add(1)
+			notifyExternal = true
+		}
 		t.updatePointerReadinessLocked(ps, &events)
 		if !deferPrune {
 			t.maybePrunePointerLocked(st, ps)
@@ -625,6 +645,9 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		t.cold.SetPointerParked(t.vshard, ptr.PointerHash(), false)
 	}
 	t.emitEvents(events)
+	if notifyExternal {
+		t.notifyExternalReady()
+	}
 	if reEnqueue != nil {
 		t.insertFinalizeItemLocked(lsn, m.NowMS, *reEnqueue, keptHandle, keptEncLen)
 		keptHandle = InvalidArenaHandle

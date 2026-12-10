@@ -239,8 +239,12 @@ type NodeConfig struct {
 	QueuePebbleFS               vfs.FS
 	QueueOverlayBytes           int64
 	QueueOverlayPressureBytes   int64
-	QueueTableOpts              func(shardID uint32) queueengine.TableOptions
-	QueueLeaderInterval         time.Duration
+	QueueTableOpts                        func(shardID uint32) queueengine.TableOptions
+	QueueReadyHubMaxEntries               int
+	QueueReadyHubMaxEntriesPerScope       int
+	QueueReadyHubOverflowProbeInterval    uint64
+	QueueReadyHubRotationDispatchInterval uint64
+	QueueLeaderInterval                   time.Duration
 	QueueMaintInterval          time.Duration
 	ClaimWorkLimit              int
 

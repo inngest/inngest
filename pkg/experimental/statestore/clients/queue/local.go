@@ -43,9 +43,13 @@ type LocalOptions struct {
 	Clock                 sys.Clock
 	LeaseTTL              time.Duration
 	ProvisionalLeaseTTL   time.Duration
-	ReadySelectorTopN     int
-	ReadySelectorScopeCap int
-	MaintenanceInterval   time.Duration
+	ReadySelectorTopN                int
+	ReadySelectorScopeCap            int
+	ReadyHubMaxEntries               int
+	ReadyHubMaxEntriesPerScope       int
+	ReadyHubOverflowProbeInterval    uint64
+	ReadyHubRotationDispatchInterval uint64
+	MaintenanceInterval              time.Duration
 	ShardID               uint32
 	VShard                coldqueue.VShardID
 	WALDelay              time.Duration
@@ -60,7 +64,15 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 		ctx = context.Background()
 	}
 
-	hub := queueengine.NewReadyHub(o.Clock, o.ReadySelectorTopN, o.ReadySelectorScopeCap)
+	hub := queueengine.NewReadyHubWithOptions(queueengine.ReadyHubOptions{
+		Clock:                    o.Clock,
+		TopN:                     o.ReadySelectorTopN,
+		ScopeCap:                 o.ReadySelectorScopeCap,
+		MaxEntries:               o.ReadyHubMaxEntries,
+		MaxEntriesPerScope:       o.ReadyHubMaxEntriesPerScope,
+		OverflowProbeInterval:    o.ReadyHubOverflowProbeInterval,
+		RotationDispatchInterval: o.ReadyHubRotationDispatchInterval,
+	})
 	opened := false
 	defer func() {
 		if !opened {

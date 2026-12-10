@@ -84,6 +84,12 @@ func (c NodeConfig) validateQueueConfig() error {
 	if c.ClaimWorkLimit < 0 {
 		return fmt.Errorf("cluster: NodeConfig.ClaimWorkLimit must be >= 0 (got %d): %w", c.ClaimWorkLimit, statestore.ErrInvalidArg)
 	}
+	if c.QueueReadyHubMaxEntries < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadyHubMaxEntries must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntries, statestore.ErrInvalidArg)
+	}
+	if c.QueueReadyHubMaxEntriesPerScope < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadyHubMaxEntriesPerScope must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntriesPerScope, statestore.ErrInvalidArg)
+	}
 	return nil
 }
 
@@ -256,8 +262,12 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		DeferApply:           true,
 		LeaseTokenPrefix:     stqueue.LeaseTokenPrefixForShard(sr.ShardID),
 		OnOverlayPressure:    n.signalCommitPersist,
-		OverlayBytes:         n.cfg.QueueOverlayBytes,
-		OverlayPressureBytes: n.cfg.QueueOverlayPressureBytes,
+		OverlayBytes:                     n.cfg.QueueOverlayBytes,
+		OverlayPressureBytes:             n.cfg.QueueOverlayPressureBytes,
+		ReadyHubMaxEntries:               n.cfg.QueueReadyHubMaxEntries,
+		ReadyHubMaxEntriesPerScope:       n.cfg.QueueReadyHubMaxEntriesPerScope,
+		ReadyHubOverflowProbeInterval:    n.cfg.QueueReadyHubOverflowProbeInterval,
+		ReadyHubRotationDispatchInterval: n.cfg.QueueReadyHubRotationDispatchInterval,
 	}
 	if n.cfg.QueueTableOpts != nil {
 		opts := n.cfg.QueueTableOpts(sr.ShardID)
