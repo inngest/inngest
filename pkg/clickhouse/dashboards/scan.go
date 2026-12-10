@@ -323,6 +323,40 @@ func asFloat64(v any, col string) (float64, error) {
 	return 0, fmt.Errorf("expected float for column %q, got %T (%v)", col, v, v)
 }
 
+// asUint64 converts a non-negative integer column value to uint64.
+func asUint64(v any, col string) (uint64, error) {
+	if u, ok := v.(uint64); ok {
+		return u, nil
+	}
+	n, err := asInt64(v, col)
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("expected non-negative integer for column %q, got %d", col, n)
+	}
+	return uint64(n), nil
+}
+
+// asNullableFloat64 converts a scanned Float64/numeric column value to
+// *float64, returning nil for SQL NULL.
+func asNullableFloat64(v any, col string) (*float64, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if p, ok := v.(*float64); ok && p == nil {
+		return nil, nil
+	}
+	if p, ok := v.(*float32); ok && p == nil {
+		return nil, nil
+	}
+	f, err := asFloat64(v, col)
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
 // asWeights decodes variant weights selected as raw JSON object text (variant
 // -> weight), ignoring non-numeric/non-finite entries and sorting by variant so
 // the order is stable.
