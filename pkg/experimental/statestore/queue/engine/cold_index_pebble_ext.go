@@ -1990,6 +1990,13 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 		)
 
 		if midScopeResume && resumeStage == ColdReadyScanStagePtrHash {
+			if opts.HasCutoffMS && resumePtrMinAtMS > opts.CutoffMS {
+				if !res.HasNextWakeAtMS || resumePtrMinAtMS < res.NextWakeAtMS {
+					res.NextWakeAtMS = resumePtrMinAtMS
+					res.HasNextWakeAtMS = true
+				}
+				return false, nil
+			}
 			if err := ensureHashIter(); err != nil {
 				return false, err
 			}
@@ -2024,6 +2031,9 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			}
 			if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != resumePtrHash {
 				return false, fmt.Errorf("%w: ready pointer %x mismatched 'h' record", ErrColdIndexCorrupt, resumePtrHash)
+			}
+			if opts.SkipScope != nil && opts.SkipScope(ptrKey.Scope) {
+				return false, nil
 			}
 			res.Candidates = append(res.Candidates, ColdReadyCandidate{
 				Pointer:     ptrKey,
@@ -2112,7 +2122,7 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			} else if sMinAtMS < rMinAtMS {
 				continue
 			}
-			if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS {
+			if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS && res.HasNextWakeAtMS && res.NextWakeAtMS <= sMinAtMS {
 				break
 			}
 			if hasSCur && (sMinAtMS != curSMinAtMS || ptrHash != curSPtrHash) {
@@ -2194,6 +2204,13 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 				lastSCompPtrHash = ptrHash
 				continue
 			}
+			if opts.HasCutoffMS && sMinAtMS > opts.CutoffMS {
+				if !res.HasNextWakeAtMS || sMinAtMS < res.NextWakeAtMS {
+					res.NextWakeAtMS = sMinAtMS
+					res.HasNextWakeAtMS = true
+				}
+				break
+			}
 			if err := ensureHashIter(); err != nil {
 				return false, err
 			}
@@ -2224,6 +2241,9 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			}
 			if ptrKey.Scope.L4 != scopeL4 || ptrKey.PointerHash() != ptrHash {
 				return false, fmt.Errorf("%w: ready pointer %x mismatched 'h' record", ErrColdIndexCorrupt, ptrHash)
+			}
+			if midScopeResume && opts.SkipScope != nil && opts.SkipScope(ptrKey.Scope) {
+				return false, nil
 			}
 			res.Candidates = append(res.Candidates, ColdReadyCandidate{
 				Pointer:     ptrKey,
@@ -2260,40 +2280,92 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 	}
 
 	// Mid-scope resume jumps directly into 's' or 'h' without re-scanning 'r',
-	// then continues 'r' strictly after (AfterMinAtMS, AfterScopeL4).
+	// then continues 'r' strictly after (AfterMinAtMS, AfterScopeL4). Re-check
+	// opts.SkipScope on the resumed scope before reading 's'/'h' so a scope
+	// paused between pages is skipped immediately.
 	if opts.HasCursor && opts.HasPtrCursor {
-		early, scanErr := scanScope(
-			opts.AfterMinAtMS,
-			opts.AfterScopeL4,
-			true,
-			opts.ResumeStage,
-			opts.AfterPtrMinAtMS,
-			opts.AfterPointerHash,
-			opts.BeforeEpoch,
-			opts.ResumeColdCount,
-			opts.ResumeSpillEpoch,
-		)
-		if scanErr != nil {
-			return ColdReadyScanResult{}, scanErr
-		}
-		if early {
-			if len(res.Candidates) == 0 {
-				res.Candidates = nil
+		resumedScopeSkipped := false
+		if opts.SkipScope != nil && res.PhysicalKeysExamined+1 < opts.MaxPhysicalKeys {
+			rIt, err = snap.NewIter(&pebble.IterOptions{
+				LowerBound: []byte{coldIdxPrefixReadyScope},
+				UpperBound: []byte{coldIdxPrefixReadyScope + 1},
+			})
+			if err != nil {
+				return ColdReadyScanResult{}, err
 			}
-			return res, nil
+			var rSeek [coldIdxReadyScopeKeyLen]byte
+			encodeColdIdxReadyScopeKey(&rSeek, opts.AfterMinAtMS, opts.AfterScopeL4, maxValidEpoch)
+			for ok := rIt.SeekGE(rSeek[:]); ok && res.PhysicalKeysExamined+1 < opts.MaxPhysicalKeys; ok = rIt.Next() {
+				pk := rIt.Key()
+				if len(pk) != coldIdxReadyScopeKeyLen || pk[0] != coldIdxPrefixReadyScope {
+					return ColdReadyScanResult{}, fmt.Errorf("%w: unexpected ready scope key length %d", ErrColdIndexCorrupt, len(pk))
+				}
+				if decodeOrderInt64(pk[1:9]) != opts.AfterMinAtMS || !bytes.Equal(pk[9:25], opts.AfterScopeL4[:]) {
+					break
+				}
+				if !consumePhysicalKey() {
+					break
+				}
+				ep := ^binary.BigEndian.Uint64(pk[25:33])
+				if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+					continue
+				}
+				val, valErr := rIt.ValueAndErr()
+				if valErr != nil {
+					return ColdReadyScanResult{}, valErr
+				}
+				scope, isDel, decErr := decodeColdIdxReadyScopeVal(opts.AfterScopeL4, val)
+				if decErr != nil {
+					return ColdReadyScanResult{}, decErr
+				}
+				if !isDel && opts.SkipScope(scope) {
+					resumedScopeSkipped = true
+				}
+				break
+			}
+			if err := rIt.Error(); err != nil {
+				return ColdReadyScanResult{}, err
+			}
 		}
-		scopesAccepted++
+		if !resumedScopeSkipped {
+			beforeCands := len(res.Candidates)
+			early, scanErr := scanScope(
+				opts.AfterMinAtMS,
+				opts.AfterScopeL4,
+				true,
+				opts.ResumeStage,
+				opts.AfterPtrMinAtMS,
+				opts.AfterPointerHash,
+				opts.BeforeEpoch,
+				opts.ResumeColdCount,
+				opts.ResumeSpillEpoch,
+			)
+			if scanErr != nil {
+				return ColdReadyScanResult{}, scanErr
+			}
+			if early {
+				if len(res.Candidates) == 0 {
+					res.Candidates = nil
+				}
+				return res, nil
+			}
+			if len(res.Candidates) > beforeCands {
+				scopesAccepted++
+			}
+		}
 		hasLastCompleted = true
 		lastCompMinAtMS = opts.AfterMinAtMS
 		lastCompScopeL4 = opts.AfterScopeL4
 	}
 
-	rIt, err = snap.NewIter(&pebble.IterOptions{
-		LowerBound: []byte{coldIdxPrefixReadyScope},
-		UpperBound: []byte{coldIdxPrefixReadyScope + 1},
-	})
-	if err != nil {
-		return ColdReadyScanResult{}, err
+	if rIt == nil {
+		rIt, err = snap.NewIter(&pebble.IterOptions{
+			LowerBound: []byte{coldIdxPrefixReadyScope},
+			UpperBound: []byte{coldIdxPrefixReadyScope + 1},
+		})
+		if err != nil {
+			return ColdReadyScanResult{}, err
+		}
 	}
 
 	resumingRAtEpoch := opts.HasCursor && !opts.HasPtrCursor && opts.ResumeStage == ColdReadyScanStageReadyScope && opts.BeforeEpoch > 1
@@ -2397,8 +2469,10 @@ func (p *PebbleColdIndex) ScanReadyCandidates(opts ColdReadyScanOptions, maxVali
 			continue
 		}
 		if opts.HasCutoffMS && rMinAtMS > opts.CutoffMS {
-			res.NextWakeAtMS = rMinAtMS
-			res.HasNextWakeAtMS = true
+			if !res.HasNextWakeAtMS || rMinAtMS < res.NextWakeAtMS {
+				res.NextWakeAtMS = rMinAtMS
+				res.HasNextWakeAtMS = true
+			}
 			res.Exhausted = true
 			res.HasNextCursor = false
 			res.HasNextPtrCursor = false

@@ -512,7 +512,7 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 			require.False(t, res.HasNextCursor)
 			require.False(t, res.HasNextPtrCursor)
 			require.True(t, res.HasNextWakeAtMS)
-			require.Equal(t, int64(3000), res.NextWakeAtMS, "paused future scope 2000 must be skipped for NextWakeAtMS")
+			require.Equal(t, int64(2500), res.NextWakeAtMS, "paused future scope 2000 must be skipped and unpaused scope 1007 future ptr 2500 preserved for NextWakeAtMS")
 
 			// Expected candidates: scope 0 (2 ptrs due to MaxPointersPerScope=2),
 			// scope 1006 (2 ptrs), scope 1007 (1 ptr <= 1500; second ptr at 2500 filtered).
@@ -589,9 +589,11 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 						require.LessOrEqual(t, res.PhysicalKeysExamined, cfg.maxPhysical)
 						pages = append(pages, res)
 						all = append(all, res.Candidates...)
-						if res.Exhausted {
-							hasWake = res.HasNextWakeAtMS
+						if res.HasNextWakeAtMS && (!hasWake || res.NextWakeAtMS < wakeMS) {
+							hasWake = true
 							wakeMS = res.NextWakeAtMS
+						}
+						if res.Exhausted {
 							break
 						}
 						require.True(t, res.HasNextCursor, "non-exhausted scan must return cursor")
@@ -607,7 +609,7 @@ func TestColdIndexReady_SingleViewScanBudgetsPaginationAndFilters(t *testing.T) 
 						resumeSpillEpoch = res.NextResumeSpillEpoch
 					}
 					require.True(t, hasWake)
-					require.Equal(t, int64(3000), wakeMS)
+					require.Equal(t, int64(2500), wakeMS)
 					// Verify no duplicate and no dropped pointers across pages.
 					seen := make(map[queue.PointerKey]bool, len(all))
 					for _, c := range all {
