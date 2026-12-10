@@ -1,6 +1,8 @@
 import { getBooleanFlag } from '@/components/FeatureFlags/ServerFeatureFlag';
 import { graphql } from '@/gql';
 import {
+  BillingModel,
+  type GetBillingModelQuery,
   type EntitlementUsageQuery,
   type EntitlementUsageWithMetricsQuery,
   EntitlementUsageWithMetricsDocument,
@@ -314,6 +316,7 @@ export const currentPlanDocument = graphql(`
         name
         amount
         billingPeriod
+        billingModel
         entitlements: ents {
           concurrency {
             limit
@@ -397,6 +400,8 @@ export const currentPlanDocument = graphql(`
       }
       subscription {
         nextInvoiceDate
+        currentPeriodStart
+        currentPeriodEnd
       }
     }
   }
@@ -420,6 +425,28 @@ export const currentPlan = createServerFn({
     } as TransformBillingPeriod<GetCurrentPlanQuery['account']>;
   },
 );
+
+const billingModelDocument = graphql(`
+  query GetBillingModel {
+    account {
+      plan {
+        billingModel
+      }
+    }
+  }
+`);
+
+// billingModel picks the billing pages to show: CREDITS gets the credits
+// billing pages; everything else, including accounts without a plan, gets the
+// existing ones.
+export const billingModel = createServerFn({
+  method: 'GET',
+}).handler(async (): Promise<BillingModel> => {
+  const res = await graphqlAPI.request<GetBillingModelQuery>(
+    billingModelDocument,
+  );
+  return res.account.plan?.billingModel ?? BillingModel.Allowance;
+});
 
 export const billingDetailsDocument = graphql(`
   query GetBillingDetails {
