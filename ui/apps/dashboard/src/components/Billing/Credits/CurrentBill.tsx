@@ -207,12 +207,9 @@ export function CurrentBill({
 
       <div className="bg-canvasSubtle px-4 py-4">
         <div className="flex items-center justify-between">
-          <div>
-            <p className="text-basis text-xs font-medium uppercase">
-              Total so far
-            </p>
-            <p className="text-muted text-xs">Plan + Usage + Add-ons</p>
-          </div>
+          <p className="text-basis text-xs font-medium uppercase">
+            Total so far
+          </p>
           <p className="text-subtle text-2xl font-medium">
             {formatCents(bill.totalCents)}
           </p>
