@@ -48,6 +48,26 @@ func TestResubscribeAfterSlowUnsubscribe(t *testing.T) {
 	// Last subscriber leaves (refCount 0), and a client resubscribes at once.
 	require.NoError(t, b.Unsubscribe(ctx, s1.ID(), []Topic{topic}))
 	s2 := NewInmemorySubscription(uuid.New(), func([]byte) error { return nil })
+	// Topic workers and keepalives outlive ctx: stop them and wait before the
+	// Redis clients close (registered later, so this cleanup runs first).
+	t.Cleanup(func() {
+		lag.Store(0)
+		bc := b.(*broadcaster)
+		_ = bc.CloseSubscription(context.Background(), s1.ID())
+		_ = bc.CloseSubscription(context.Background(), s2.ID())
+		bc.l.Lock()
+		for _, w := range bc.topicWorkers {
+			w.cancel()
+		}
+		bc.l.Unlock()
+		stopped := make(chan struct{})
+		go func() { bc.wg.Wait(); close(stopped) }()
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Error("broadcaster goroutines still running after cleanup")
+		}
+	})
 	err := b.Subscribe(ctx, s2, []Topic{topic})
 	require.NoError(t, err, "resubscribe after a slow UNSUBSCRIBE should confirm")
 }
