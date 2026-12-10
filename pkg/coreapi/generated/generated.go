@@ -385,6 +385,8 @@ type ComplexityRoot struct {
 		RunTraceSpanOutputByID func(childComplexity int, outputID string) int
 		RunTrigger             func(childComplexity int, runID string) int
 		Runs                   func(childComplexity int, first int, after *string, orderBy []*models.RunsV2OrderBy, filter models.RunsFilterV2) int
+		ScoreNames             func(childComplexity int, functionIDs []uuid.UUID, filter models.ScoreFilter) int
+		ScoreTimeSeries        func(childComplexity int, functionIDs []uuid.UUID, filter models.ScoreFilter, scoreNames []string, bucketSeconds *int) int
 		SessionKeys            func(childComplexity int, search *string, first int, after *string) int
 		SessionRuns            func(childComplexity int, sessionKey string, sessionID string, timeRange *models.TimeRangeInput, first int, after *string) int
 		Sessions               func(childComplexity int, sessionKey string, sessionIDSearch *string, timeRange *models.TimeRangeInput, first int, after *string) int
@@ -576,6 +578,30 @@ type ComplexityRoot struct {
 	SDKFeatureStatus struct {
 		Ready  func(childComplexity int) int
 		Reason func(childComplexity int) int
+	}
+
+	Score struct {
+		Kind func(childComplexity int) int
+		Name func(childComplexity int) int
+	}
+
+	ScoreBucket struct {
+		Avg         func(childComplexity int) int
+		BucketStart func(childComplexity int) int
+		FalseCount  func(childComplexity int) int
+		Max         func(childComplexity int) int
+		P50         func(childComplexity int) int
+		P90         func(childComplexity int) int
+		P99         func(childComplexity int) int
+		RunCount    func(childComplexity int) int
+		TrueCount   func(childComplexity int) int
+	}
+
+	ScoreSeries struct {
+		BucketSeconds func(childComplexity int) int
+		Buckets       func(childComplexity int) int
+		Kind          func(childComplexity int) int
+		ScoreName     func(childComplexity int) int
 	}
 
 	SessionFunction struct {
@@ -812,6 +838,8 @@ type QueryResolver interface {
 	SessionKeys(ctx context.Context, search *string, first int, after *string) (*models.SessionKeysConnection, error)
 	Sessions(ctx context.Context, sessionKey string, sessionIDSearch *string, timeRange *models.TimeRangeInput, first int, after *string) (*models.SessionGroupsConnection, error)
 	SessionRuns(ctx context.Context, sessionKey string, sessionID string, timeRange *models.TimeRangeInput, first int, after *string) (*models.SessionRunsConnection, error)
+	ScoreNames(ctx context.Context, functionIDs []uuid.UUID, filter models.ScoreFilter) ([]*models.Score, error)
+	ScoreTimeSeries(ctx context.Context, functionIDs []uuid.UUID, filter models.ScoreFilter, scoreNames []string, bucketSeconds *int) ([]*models.ScoreSeries, error)
 	WorkerConnections(ctx context.Context, first int, after *string, orderBy []*models.ConnectV1WorkerConnectionsOrderBy, filter models.ConnectV1WorkerConnectionsFilter) (*models.WorkerConnectionsConnection, error)
 	WorkerConnection(ctx context.Context, connectionID ulid.ULID) (*models.ConnectV1WorkerConnection, error)
 }
@@ -2492,6 +2520,30 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.Query.Runs(childComplexity, args["first"].(int), args["after"].(*string), args["orderBy"].([]*models.RunsV2OrderBy), args["filter"].(models.RunsFilterV2)), true
 
+	case "Query.scoreNames":
+		if e.complexity.Query.ScoreNames == nil {
+			break
+		}
+
+		args, err := ec.field_Query_scoreNames_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.ScoreNames(childComplexity, args["functionIDs"].([]uuid.UUID), args["filter"].(models.ScoreFilter)), true
+
+	case "Query.scoreTimeSeries":
+		if e.complexity.Query.ScoreTimeSeries == nil {
+			break
+		}
+
+		args, err := ec.field_Query_scoreTimeSeries_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.ScoreTimeSeries(childComplexity, args["functionIDs"].([]uuid.UUID), args["filter"].(models.ScoreFilter), args["scoreNames"].([]string), args["bucketSeconds"].(*int)), true
+
 	case "Query.sessionKeys":
 		if e.complexity.Query.SessionKeys == nil {
 			break
@@ -3397,6 +3449,111 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.SDKFeatureStatus.Reason(childComplexity), true
 
+	case "Score.kind":
+		if e.complexity.Score.Kind == nil {
+			break
+		}
+
+		return e.complexity.Score.Kind(childComplexity), true
+
+	case "Score.name":
+		if e.complexity.Score.Name == nil {
+			break
+		}
+
+		return e.complexity.Score.Name(childComplexity), true
+
+	case "ScoreBucket.avg":
+		if e.complexity.ScoreBucket.Avg == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.Avg(childComplexity), true
+
+	case "ScoreBucket.bucketStart":
+		if e.complexity.ScoreBucket.BucketStart == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.BucketStart(childComplexity), true
+
+	case "ScoreBucket.falseCount":
+		if e.complexity.ScoreBucket.FalseCount == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.FalseCount(childComplexity), true
+
+	case "ScoreBucket.max":
+		if e.complexity.ScoreBucket.Max == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.Max(childComplexity), true
+
+	case "ScoreBucket.p50":
+		if e.complexity.ScoreBucket.P50 == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.P50(childComplexity), true
+
+	case "ScoreBucket.p90":
+		if e.complexity.ScoreBucket.P90 == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.P90(childComplexity), true
+
+	case "ScoreBucket.p99":
+		if e.complexity.ScoreBucket.P99 == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.P99(childComplexity), true
+
+	case "ScoreBucket.runCount":
+		if e.complexity.ScoreBucket.RunCount == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.RunCount(childComplexity), true
+
+	case "ScoreBucket.trueCount":
+		if e.complexity.ScoreBucket.TrueCount == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.TrueCount(childComplexity), true
+
+	case "ScoreSeries.bucketSeconds":
+		if e.complexity.ScoreSeries.BucketSeconds == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.BucketSeconds(childComplexity), true
+
+	case "ScoreSeries.buckets":
+		if e.complexity.ScoreSeries.Buckets == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.Buckets(childComplexity), true
+
+	case "ScoreSeries.kind":
+		if e.complexity.ScoreSeries.Kind == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.Kind(childComplexity), true
+
+	case "ScoreSeries.scoreName":
+		if e.complexity.ScoreSeries.ScoreName == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.ScoreName(childComplexity), true
+
 	case "SessionFunction.name":
 		if e.complexity.SessionFunction.Name == nil {
 			break
@@ -3965,6 +4122,7 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 		ec.unmarshalInputRerunFromStepInput,
 		ec.unmarshalInputRunsFilterV2,
 		ec.unmarshalInputRunsV2OrderBy,
+		ec.unmarshalInputScoreFilter,
 		ec.unmarshalInputStreamQuery,
 		ec.unmarshalInputTimeRangeInput,
 		ec.unmarshalInputUpdateAppInput,
@@ -4132,6 +4290,17 @@ input RerunFromStepInput {
     first: Int! = 20
     after: String
   ): SessionRunsConnection!
+
+  scoreNames(
+    functionIDs: [UUID!]
+    filter: ScoreFilter!
+  ): [Score!]!
+  scoreTimeSeries(
+    functionIDs: [UUID!]
+    filter: ScoreFilter!
+    scoreNames: [String!]
+    bucketSeconds: Int
+  ): [ScoreSeries!]!
 
   workerConnections(
     first: Int! = 100
@@ -5172,6 +5341,39 @@ type SessionRunsConnection {
   # Every run in the session for the time range, across all pages.
   totalCount: Int!
 }
+
+input ScoreFilter {
+  timeRange: TimeRangeInput!
+}
+
+enum ScoreKind {
+  NUMERIC
+  BOOLEAN
+}
+
+type Score {
+  name: String!
+  kind: ScoreKind!
+}
+
+type ScoreSeries {
+  scoreName: String!
+  kind: ScoreKind!
+  bucketSeconds: Int!
+  buckets: [ScoreBucket!]!
+}
+
+type ScoreBucket {
+  bucketStart: Time!
+  runCount: Int!
+  avg: Float
+  max: Float
+  p50: Float
+  p90: Float
+  p99: Float
+  trueCount: Int
+  falseCount: Int
+}
 `, BuiltIn: false},
 }
 var parsedSchema = gqlparser.MustLoadSchema(sources...)
@@ -5639,6 +5841,72 @@ func (ec *executionContext) field_Query_runs_args(ctx context.Context, rawArgs m
 		}
 	}
 	args["filter"] = arg3
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_scoreNames_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 []uuid.UUID
+	if tmp, ok := rawArgs["functionIDs"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("functionIDs"))
+		arg0, err = ec.unmarshalOUUID2ᚕgithubᚗcomᚋgoogleᚋuuidᚐUUIDᚄ(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["functionIDs"] = arg0
+	var arg1 models.ScoreFilter
+	if tmp, ok := rawArgs["filter"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("filter"))
+		arg1, err = ec.unmarshalNScoreFilter2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreFilter(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["filter"] = arg1
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_scoreTimeSeries_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 []uuid.UUID
+	if tmp, ok := rawArgs["functionIDs"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("functionIDs"))
+		arg0, err = ec.unmarshalOUUID2ᚕgithubᚗcomᚋgoogleᚋuuidᚐUUIDᚄ(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["functionIDs"] = arg0
+	var arg1 models.ScoreFilter
+	if tmp, ok := rawArgs["filter"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("filter"))
+		arg1, err = ec.unmarshalNScoreFilter2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreFilter(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["filter"] = arg1
+	var arg2 []string
+	if tmp, ok := rawArgs["scoreNames"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("scoreNames"))
+		arg2, err = ec.unmarshalOString2ᚕstringᚄ(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["scoreNames"] = arg2
+	var arg3 *int
+	if tmp, ok := rawArgs["bucketSeconds"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("bucketSeconds"))
+		arg3, err = ec.unmarshalOInt2ᚖint(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["bucketSeconds"] = arg3
 	return args, nil
 }
 
@@ -17122,6 +17390,132 @@ func (ec *executionContext) fieldContext_Query_sessionRuns(ctx context.Context, 
 	return fc, nil
 }
 
+func (ec *executionContext) _Query_scoreNames(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_scoreNames(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.Query().ScoreNames(rctx, fc.Args["functionIDs"].([]uuid.UUID), fc.Args["filter"].(models.ScoreFilter))
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.Score)
+	fc.Result = res
+	return ec.marshalNScore2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_scoreNames(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "name":
+				return ec.fieldContext_Score_name(ctx, field)
+			case "kind":
+				return ec.fieldContext_Score_kind(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type Score", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_scoreNames_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_scoreTimeSeries(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_scoreTimeSeries(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.Query().ScoreTimeSeries(rctx, fc.Args["functionIDs"].([]uuid.UUID), fc.Args["filter"].(models.ScoreFilter), fc.Args["scoreNames"].([]string), fc.Args["bucketSeconds"].(*int))
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.ScoreSeries)
+	fc.Result = res
+	return ec.marshalNScoreSeries2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeriesᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_scoreTimeSeries(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "scoreName":
+				return ec.fieldContext_ScoreSeries_scoreName(ctx, field)
+			case "kind":
+				return ec.fieldContext_ScoreSeries_kind(ctx, field)
+			case "bucketSeconds":
+				return ec.fieldContext_ScoreSeries_bucketSeconds(ctx, field)
+			case "buckets":
+				return ec.fieldContext_ScoreSeries_buckets(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type ScoreSeries", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_scoreTimeSeries_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Query_workerConnections(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_Query_workerConnections(ctx, field)
 	if err != nil {
@@ -22961,6 +23355,665 @@ func (ec *executionContext) fieldContext_SDKFeatureStatus_reason(ctx context.Con
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Score_name(ctx context.Context, field graphql.CollectedField, obj *models.Score) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Score_name(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Name, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Score_name(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Score",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Score_kind(ctx context.Context, field graphql.CollectedField, obj *models.Score) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Score_kind(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Kind, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(models.ScoreKind)
+	fc.Result = res
+	return ec.marshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Score_kind(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Score",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type ScoreKind does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_bucketStart(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_bucketStart(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.BucketStart, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_bucketStart(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_runCount(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_runCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.RunCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_runCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_avg(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_avg(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Avg, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_avg(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_max(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_max(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Max, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_max(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_p50(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_p50(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.P50, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_p50(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_p90(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_p90(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.P90, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_p90(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_p99(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_p99(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.P99, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_p99(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_trueCount(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_trueCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.TrueCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*int)
+	fc.Result = res
+	return ec.marshalOInt2ᚖint(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_trueCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_falseCount(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_falseCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.FalseCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*int)
+	fc.Result = res
+	return ec.marshalOInt2ᚖint(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_falseCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_scoreName(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_scoreName(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ScoreName, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_scoreName(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_kind(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_kind(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Kind, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(models.ScoreKind)
+	fc.Result = res
+	return ec.marshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_kind(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type ScoreKind does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_bucketSeconds(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_bucketSeconds(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.BucketSeconds, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_bucketSeconds(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_buckets(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_buckets(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Buckets, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.ScoreBucket)
+	fc.Result = res
+	return ec.marshalNScoreBucket2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucketᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_buckets(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "bucketStart":
+				return ec.fieldContext_ScoreBucket_bucketStart(ctx, field)
+			case "runCount":
+				return ec.fieldContext_ScoreBucket_runCount(ctx, field)
+			case "avg":
+				return ec.fieldContext_ScoreBucket_avg(ctx, field)
+			case "max":
+				return ec.fieldContext_ScoreBucket_max(ctx, field)
+			case "p50":
+				return ec.fieldContext_ScoreBucket_p50(ctx, field)
+			case "p90":
+				return ec.fieldContext_ScoreBucket_p90(ctx, field)
+			case "p99":
+				return ec.fieldContext_ScoreBucket_p99(ctx, field)
+			case "trueCount":
+				return ec.fieldContext_ScoreBucket_trueCount(ctx, field)
+			case "falseCount":
+				return ec.fieldContext_ScoreBucket_falseCount(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type ScoreBucket", field.Name)
 		},
 	}
 	return fc, nil
@@ -28856,6 +29909,34 @@ func (ec *executionContext) unmarshalInputRunsV2OrderBy(ctx context.Context, obj
 	return it, nil
 }
 
+func (ec *executionContext) unmarshalInputScoreFilter(ctx context.Context, obj interface{}) (models.ScoreFilter, error) {
+	var it models.ScoreFilter
+	asMap := map[string]interface{}{}
+	for k, v := range obj.(map[string]interface{}) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"timeRange"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "timeRange":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("timeRange"))
+			it.TimeRange, err = ec.unmarshalNTimeRangeInput2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐTimeRangeInput(ctx, v)
+			if err != nil {
+				return it, err
+			}
+		}
+	}
+
+	return it, nil
+}
+
 func (ec *executionContext) unmarshalInputStreamQuery(ctx context.Context, obj interface{}) (models.StreamQuery, error) {
 	var it models.StreamQuery
 	asMap := map[string]interface{}{}
@@ -31845,6 +32926,52 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 			out.Concurrently(i, func() graphql.Marshaler {
 				return rrm(innerCtx)
 			})
+		case "scoreNames":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_scoreNames(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx, innerFunc)
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return rrm(innerCtx)
+			})
+		case "scoreTimeSeries":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_scoreTimeSeries(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx, innerFunc)
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return rrm(innerCtx)
+			})
 		case "workerConnections":
 			field := field
 
@@ -33086,6 +34213,153 @@ func (ec *executionContext) _SDKFeatureStatus(ctx context.Context, sel ast.Selec
 
 			out.Values[i] = ec._SDKFeatureStatus_reason(ctx, field, obj)
 
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var scoreImplementors = []string{"Score"}
+
+func (ec *executionContext) _Score(ctx context.Context, sel ast.SelectionSet, obj *models.Score) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, scoreImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("Score")
+		case "name":
+
+			out.Values[i] = ec._Score_name(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "kind":
+
+			out.Values[i] = ec._Score_kind(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var scoreBucketImplementors = []string{"ScoreBucket"}
+
+func (ec *executionContext) _ScoreBucket(ctx context.Context, sel ast.SelectionSet, obj *models.ScoreBucket) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, scoreBucketImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("ScoreBucket")
+		case "bucketStart":
+
+			out.Values[i] = ec._ScoreBucket_bucketStart(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "runCount":
+
+			out.Values[i] = ec._ScoreBucket_runCount(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "avg":
+
+			out.Values[i] = ec._ScoreBucket_avg(ctx, field, obj)
+
+		case "max":
+
+			out.Values[i] = ec._ScoreBucket_max(ctx, field, obj)
+
+		case "p50":
+
+			out.Values[i] = ec._ScoreBucket_p50(ctx, field, obj)
+
+		case "p90":
+
+			out.Values[i] = ec._ScoreBucket_p90(ctx, field, obj)
+
+		case "p99":
+
+			out.Values[i] = ec._ScoreBucket_p99(ctx, field, obj)
+
+		case "trueCount":
+
+			out.Values[i] = ec._ScoreBucket_trueCount(ctx, field, obj)
+
+		case "falseCount":
+
+			out.Values[i] = ec._ScoreBucket_falseCount(ctx, field, obj)
+
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var scoreSeriesImplementors = []string{"ScoreSeries"}
+
+func (ec *executionContext) _ScoreSeries(ctx context.Context, sel ast.SelectionSet, obj *models.ScoreSeries) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, scoreSeriesImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("ScoreSeries")
+		case "scoreName":
+
+			out.Values[i] = ec._ScoreSeries_scoreName(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "kind":
+
+			out.Values[i] = ec._ScoreSeries_kind(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "bucketSeconds":
+
+			out.Values[i] = ec._ScoreSeries_bucketSeconds(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "buckets":
+
+			out.Values[i] = ec._ScoreSeries_buckets(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -35885,6 +37159,183 @@ func (ec *executionContext) marshalNSDKFeatureReadiness2ᚖgithubᚗcomᚋinnges
 	return ec._SDKFeatureReadiness(ctx, sel, v)
 }
 
+func (ec *executionContext) marshalNScore2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.Score) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNScore2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScore(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNScore2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScore(ctx context.Context, sel ast.SelectionSet, v *models.Score) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._Score(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNScoreBucket2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucketᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.ScoreBucket) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNScoreBucket2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucket(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNScoreBucket2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucket(ctx context.Context, sel ast.SelectionSet, v *models.ScoreBucket) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._ScoreBucket(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalNScoreFilter2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreFilter(ctx context.Context, v interface{}) (models.ScoreFilter, error) {
+	res, err := ec.unmarshalInputScoreFilter(ctx, v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) unmarshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx context.Context, v interface{}) (models.ScoreKind, error) {
+	var res models.ScoreKind
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx context.Context, sel ast.SelectionSet, v models.ScoreKind) graphql.Marshaler {
+	return v
+}
+
+func (ec *executionContext) marshalNScoreSeries2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeriesᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.ScoreSeries) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNScoreSeries2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeries(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNScoreSeries2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeries(ctx context.Context, sel ast.SelectionSet, v *models.ScoreSeries) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._ScoreSeries(ctx, sel, v)
+}
+
 func (ec *executionContext) marshalNSessionFunction2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionFunctionᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.SessionFunction) graphql.Marshaler {
 	ret := make(graphql.Array, len(v))
 	var wg sync.WaitGroup
@@ -36432,6 +37883,11 @@ func (ec *executionContext) marshalNTime2timeᚐTime(ctx context.Context, sel as
 		}
 	}
 	return res
+}
+
+func (ec *executionContext) unmarshalNTimeRangeInput2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐTimeRangeInput(ctx context.Context, v interface{}) (*models.TimeRangeInput, error) {
+	res, err := ec.unmarshalInputTimeRangeInput(ctx, v)
+	return &res, graphql.ErrorOnPath(ctx, err)
 }
 
 func (ec *executionContext) unmarshalNULID2githubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx context.Context, v interface{}) (ulid.ULID, error) {
@@ -37079,6 +38535,22 @@ func (ec *executionContext) marshalOEventsBatchConfiguration2ᚖgithubᚗcomᚋi
 		return graphql.Null
 	}
 	return ec._EventsBatchConfiguration(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalOFloat2ᚖfloat64(ctx context.Context, v interface{}) (*float64, error) {
+	if v == nil {
+		return nil, nil
+	}
+	res, err := graphql.UnmarshalFloatContext(ctx, v)
+	return &res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalOFloat2ᚖfloat64(ctx context.Context, sel ast.SelectionSet, v *float64) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	res := graphql.MarshalFloatContext(*v)
+	return graphql.WrapContextMarshaler(ctx, res)
 }
 
 func (ec *executionContext) marshalOFunction2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐFunctionᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.Function) graphql.Marshaler {
