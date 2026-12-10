@@ -4158,7 +4158,7 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 			e.log.Debug("error creating span for next step after Step", "error", err)
 		}
 
-		err = e.queue.Enqueue(ctx, nextItem, now, queue.EnqueueOpts{})
+		err = e.enqueueDiscoveryItem(ctx, nextItem, now)
 		if err != nil {
 			span.Drop()
 
@@ -4198,14 +4198,85 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 	return nil
 }
 
+// discoveryEnqueueBackoffs are the waits before each in-place retry of a
+// failed discovery enqueue, so there are len(discoveryEnqueueBackoffs)+1
+// attempts in total.  The executor holds the job's queue lease (and a worker)
+// while these run, so the backoff is kept to 250ms in total.
+var discoveryEnqueueBackoffs = []time.Duration{
+	50 * time.Millisecond,
+	200 * time.Millisecond,
+}
+
+// enqueueDiscoveryItem enqueues a run's next discovery item, retrying in place
+// a few times if the enqueue fails.  By this point the step's output and span
+// are already written, so giving up and requeueing the whole job means
+// invoking the SDK again just to redo this enqueue.
+//
+// It returns nil once an attempt succeeds, queue.ErrQueueItemExists as soon as
+// any attempt reports the item as already enqueued (callers treat that as a
+// dedupe), and otherwise the last enqueue error once every attempt has failed.
+//
+// Every attempt uses ctx as is, and the backoffs wait on it.  If ctx is done
+// (eg. the job lost its queue lease, or the executor is shutting down) we stop
+// waiting and return the last enqueue error right away, so the caller requeues
+// the job as it did before in-place retries existed.
+func (e *executor) enqueueDiscoveryItem(ctx context.Context, item queue.Item, at time.Time) error {
+	err := e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{})
+	if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
+		return err
+	}
+
+	for n, backoff := range discoveryEnqueueBackoffs {
+		if ctx.Err() != nil {
+			return err
+		}
+
+		logger.StdlibLogger(ctx).Warn("error enqueueing discovery step, retrying in place",
+			"error", err,
+			"attempt", n+1,
+			"backoff_ms", backoff.Milliseconds(),
+		)
+		if e.sleep(ctx, backoff) != nil {
+			return err
+		}
+
+		err = e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{})
+		if err == nil || errors.Is(err, queue.ErrQueueItemExists) {
+			return err
+		}
+	}
+
+	return err
+}
+
+// sleep waits for d on the executor's clock.  It returns early w/ ctx's error
+// if ctx is done first.
+func (e *executor) sleep(ctx context.Context, d time.Duration) error {
+	clock := e.clock
+	if clock == nil {
+		clock = clockwork.NewRealClock()
+	}
+
+	timer := clock.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.Chan():
+		return nil
+	}
+}
+
 // retryableEnqueueError marks a failure to enqueue a run's next discovery item
-// as always retryable.  The step's output is already saved by this point, so
-// the failure is ours (eg. a canceled context while selecting a queue shard)
-// and must not consume the function's retry budget.  If it did, functions w/
-// low retry counts permanently fail the edge job and the run is left Running
-// w/ nothing in the queue.  Retrying is safe as discovery job IDs are
-// deterministic, so a retry after a partially successful enqueue dedupes via
-// ErrQueueItemExists.
+// as always retryable.  It is only returned once the in-place retries in
+// enqueueDiscoveryItem are exhausted.  The step's output is already saved by
+// this point, so the failure is ours (eg. a canceled context while selecting a
+// queue shard) and must not consume the function's retry budget.  If it did,
+// functions w/ low retry counts permanently fail the edge job and the run is
+// left Running w/ nothing in the queue.  Requeueing the job is safe as
+// discovery job IDs are deterministic, so a retry after a partially successful
+// enqueue dedupes via ErrQueueItemExists, but it does invoke the SDK again.
 func retryableEnqueueError(err error) error {
 	return queue.AlwaysRetryError(fmt.Errorf("error enqueueing discovery step: %w", err))
 }
@@ -4550,7 +4621,7 @@ func (e *executor) handleStepFailed(ctx context.Context, runCtx execution.RunCon
 			e.log.Debug("error creating span for next step after StepFailed", "error", err)
 		}
 
-		err = e.queue.Enqueue(ctx, nextItem, now, queue.EnqueueOpts{})
+		err = e.enqueueDiscoveryItem(ctx, nextItem, now)
 		if errors.Is(err, queue.ErrQueueItemExists) {
 			span.Drop()
 			return nil
