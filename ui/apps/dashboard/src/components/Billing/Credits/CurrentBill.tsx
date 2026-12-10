@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Alert } from '@inngest/components/Alert';
 import { Card } from '@inngest/components/Card/Card';
 import { defaultLinkStyles } from '@inngest/components/Link';
 import { cn } from '@inngest/components/utils/classNames';
@@ -93,7 +94,9 @@ type PaymentMethod = NonNullable<
 >[number];
 
 type Props = {
-  invoice: UpcomingInvoice | null;
+  // null when the account has no Stripe subscription; 'failed' when the
+  // invoice preview couldn't be loaded.
+  invoice: UpcomingInvoice | null | 'failed';
   paymentMethod: PaymentMethod | null;
   canManageBilling: boolean;
 };
@@ -103,11 +106,17 @@ export function CurrentBill({
   paymentMethod,
   canManageBilling,
 }: Props) {
-  if (!invoice) {
+  if (invoice === null || invoice === 'failed') {
     return (
       <Card>
         <Card.Content>
-          <p className="text-muted text-sm">No upcoming invoice.</p>
+          {invoice === 'failed' ? (
+            <Alert severity="error" className="mb-3 text-sm">
+              Couldn't load your current bill. Refresh to try again.
+            </Alert>
+          ) : (
+            <p className="text-muted text-sm">No upcoming invoice.</p>
+          )}
           <Payment
             chargeAt={null}
             paymentMethod={paymentMethod}
@@ -241,8 +250,8 @@ function Payment({
     card && when
       ? `${card} will be charged ${when}.`
       : when
-        ? `Will be charged ${when}.`
-        : card;
+      ? `Will be charged ${when}.`
+      : card;
 
   return (
     <div className="text-basis text-sm">

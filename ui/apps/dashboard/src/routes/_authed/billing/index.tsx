@@ -54,7 +54,13 @@ export const Route = createFileRoute('/_authed/billing/')({
     // allowance-based entitlement usage below.
     if (currentPlan.billingModel === BillingModel.Credits) {
       const [upcomingInvoice, billing] = await Promise.all([
-        getUpcomingInvoice(),
+        // The invoice preview calls Stripe, so it's slower and less reliable
+        // than the rest of the page. When it fails, only the Current bill
+        // card says so.
+        getUpcomingInvoice().catch((error: unknown) => {
+          console.error('Failed to fetch upcoming invoice', error);
+          return 'failed' as const;
+        }),
         getBillingDetails(),
       ]);
       return {
