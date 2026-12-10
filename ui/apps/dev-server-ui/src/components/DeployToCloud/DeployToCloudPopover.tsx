@@ -46,7 +46,7 @@ function Command({
 
   return (
     <>
-      <div className="bg-canvasSubtle border-subtle text-basis flex items-center justify-between gap-2 rounded-md border py-1 pl-2.5 pr-1">
+      <div className="bg-codeEditor border-subtle text-basis flex items-center justify-between gap-2 rounded-md border py-[5px] pl-2.5 pr-[5px]">
         <code className="min-w-0 select-all break-words">{code}</code>
         <Button
           kind="secondary"
@@ -114,47 +114,51 @@ export function DeployToCloudPopover() {
         align="end"
         sideOffset={8}
         collisionPadding={12}
-        className="border-subtle text-subtle w-[369px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg p-4 text-xs leading-[18px] shadow-lg"
+        className="border-subtle text-muted w-[369px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg p-4 text-xs leading-[18px] shadow-lg"
         aria-labelledby={titleID}
         aria-describedby={descriptionID}
       >
-        <div className="border-subtle space-y-1 border-b pb-3">
+        <div className="border-subtle space-y-[5px] border-b pb-3">
           <h2 id={titleID} className="text-basis text-lg font-medium leading-6">
             Move to cloud
           </h2>
-          <p id={descriptionID}>Compute is available to select accounts.</p>
-        </div>
-        <div className="space-y-1.5">
-          <h3 className="text-basis font-medium">1. Log in</h3>
-          <p>Choose Production in your browser.</p>
-          <Command command="login" onCopied={() => track('login_copied')} />
-          <p>
-            New to Inngest Cloud?{' '}
-            <Link
-              className="inline text-xs"
-              href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
-              onClick={() => track('signup_clicked')}
-            >
-              Sign up
-            </Link>
+          <p id={descriptionID} className="text-[13px]">
+            Compute is available to select accounts.
           </p>
         </div>
-        <div className="space-y-1.5">
-          <h3 className="text-basis font-medium">
-            2. Deploy to Inngest Compute
-          </h3>
-          <p>
-            Open your app folder and start Docker.{' '}
-            <Link
-              className="inline text-xs"
-              href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud"
-              onClick={() => track('setup_guide_clicked')}
-            >
-              Set up your Dockerfile and inngest.toml
-            </Link>
-          </p>
-          <Command command="deploy" onCopied={() => track('deploy_copied')} />
-          <p>Your deployed app will appear in Apps in Cloud.</p>
+        <div className="space-y-4">
+          <div className="space-y-[5px]">
+            <h3 className="text-basis text-[13px] font-medium">1. Log in</h3>
+            <p>Choose Production in your browser.</p>
+            <Command command="login" onCopied={() => track('login_copied')} />
+            <p>
+              New to Inngest Cloud?{' '}
+              <Link
+                className="inline text-xs"
+                href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
+                onClick={() => track('signup_clicked')}
+              >
+                Sign up
+              </Link>
+            </p>
+          </div>
+          <div className="space-y-[5px]">
+            <h3 className="text-basis text-[13px] font-medium">
+              2. Deploy to Inngest Compute
+            </h3>
+            <p>
+              Open your app folder and start Docker.{' '}
+              <Link
+                className="inline text-xs"
+                href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud"
+                onClick={() => track('setup_guide_clicked')}
+              >
+                Set up your Dockerfile and inngest.toml
+              </Link>
+            </p>
+            <Command command="deploy" onCopied={() => track('deploy_copied')} />
+            <p>Your deployed app will appear in Apps in Cloud.</p>
+          </div>
         </div>
         <div className="border-subtle border-t pt-3">
           <Link
