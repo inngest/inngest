@@ -114,11 +114,11 @@ export function DeployToCloudPopover() {
         align="end"
         sideOffset={8}
         collisionPadding={12}
-        className="border-subtle text-muted w-[369px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg p-4 text-xs leading-[18px] shadow-lg"
+        className="border-subtle text-muted w-[400px] max-w-[calc(100vw-24px)] space-y-3 rounded-lg py-4 text-xs leading-[18px] shadow-lg"
         aria-labelledby={titleID}
         aria-describedby={descriptionID}
       >
-        <div className="border-subtle space-y-[5px] border-b pb-3">
+        <div className="border-subtle space-y-[5px] border-b px-4 pb-3">
           <h2 id={titleID} className="text-basis text-lg font-medium leading-6">
             Move to cloud
           </h2>
@@ -126,41 +126,43 @@ export function DeployToCloudPopover() {
             Compute is available to select accounts.
           </p>
         </div>
-        <div className="space-y-4">
-          <div className="space-y-[5px]">
-            <h3 className="text-basis text-[13px] font-medium">1. Log in</h3>
-            <p>Choose Production in your browser.</p>
+        <div className="space-y-6 px-4">
+          <div className="space-y-3">
+            <div className="space-y-[5px]">
+              <h3 className="text-basis text-[13px] font-medium">1. Log in</h3>
+              <p>
+                Choose Production in your browser. New to Inngest Cloud?{' '}
+                <Link
+                  className="inline text-xs"
+                  href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
+                  onClick={() => track('signup_clicked')}
+                >
+                  Sign up
+                </Link>
+              </p>
+            </div>
             <Command command="login" onCopied={() => track('login_copied')} />
-            <p>
-              New to Inngest Cloud?{' '}
-              <Link
-                className="inline text-xs"
-                href="https://app.inngest.com/sign-up?utm_source=dev_server&utm_medium=product&utm_campaign=move_to_cloud"
-                onClick={() => track('signup_clicked')}
-              >
-                Sign up
-              </Link>
-            </p>
           </div>
-          <div className="space-y-[5px]">
-            <h3 className="text-basis text-[13px] font-medium">
-              2. Deploy to Inngest Compute
-            </h3>
-            <p>
-              Open your app folder and start Docker.{' '}
-              <Link
-                className="inline text-xs"
-                href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud"
-                onClick={() => track('setup_guide_clicked')}
-              >
-                Set up your Dockerfile and inngest.toml
-              </Link>
-            </p>
+          <div className="space-y-3">
+            <div className="space-y-[5px]">
+              <h3 className="text-basis text-[13px] font-medium">
+                2. Deploy to Inngest Compute
+              </h3>
+              <p>
+                Start Docker and open your app folder.{' '}
+                <Link
+                  className="inline text-xs"
+                  href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=dev-server-move-to-cloud"
+                  onClick={() => track('setup_guide_clicked')}
+                >
+                  View setup guide
+                </Link>
+              </p>
+            </div>
             <Command command="deploy" onCopied={() => track('deploy_copied')} />
-            <p>Your deployed app will appear in Apps in Cloud.</p>
           </div>
         </div>
-        <div className="border-subtle border-t pt-3">
+        <div className="border-subtle border-t px-4 pt-3">
           <Link
             className="inline text-xs"
             href="https://www.inngest.com/docs/durable-execution/deploying-functions/platforms?ref=dev-server-move-to-cloud"
