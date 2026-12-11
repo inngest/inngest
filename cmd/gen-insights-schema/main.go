@@ -1,6 +1,6 @@
 // Command gen-insights-schema dumps the Insights static schema registry
-// (pkg/duckdb/insights by default, or pkg/clickhouse/insights with
-// -backend=clickhouse) -- the six logical tables (with their columns, types,
+// (pkg/clickhouse/insights by default, or pkg/duckdb/insights with
+// -backend=duckdb) -- the six logical tables (with their columns, types,
 // hints, and descriptions) and the allowed SQL function list (with descriptions
 // and docs links) -- as a single JSON document, embedded into the dev-server
 // UI's SQL editor at build time rather than fetched live over GQL.
@@ -9,6 +9,7 @@
 //
 //	go run ./cmd/gen-insights-schema -o path/to/output.json
 //	go run ./cmd/gen-insights-schema -backend=clickhouse [-o path/to/output.json]
+//	go run ./cmd/gen-insights-schema -backend=duckdb [-o path/to/output.json]
 package main
 
 import (
@@ -49,7 +50,7 @@ type functionDump struct {
 
 func main() {
 	output := flag.String("o", "", "output JSON file path (writes to stdout when omitted or '-')")
-	backend := flag.String("backend", "duckdb", "insights backend schema to emit: duckdb or clickhouse")
+	backend := flag.String("backend", "clickhouse", "insights backend schema to emit: clickhouse or duckdb")
 	flag.Parse()
 
 	var (
