@@ -35,17 +35,17 @@ export const workflow: NavGroupConfig = {
   ],
 };
 
-// Only shown when the "duckdb-insights" feature flag is enabled (devserver
-// started with --duckdb) -- see Navigation.tsx.
+// Only shown when "duckdb-insights" or "clickhouse-insights" is enabled
+// (devserver started with --duckdb or --clickhouse) -- see Navigation.tsx.
 export const insightsNavItem: NavItemConfig = {
   label: 'Insights',
   href: '/insights',
   Icon: InsightsIcon,
 };
 
-// Sessions reads from the same DuckDB dual-write store as Insights
-// (pkg/duckdb/dashboards), so it's gated behind the same "duckdb-insights"
-// flag -- see Navigation.tsx.
+// Sessions reads from the same analytics dual-write store as Insights
+// (pkg/duckdb/dashboards or pkg/clickhouse/dashboards), so it's gated behind
+// the same insights flags -- see Navigation.tsx.
 export const sessionsNavItem: NavItemConfig = {
   label: 'Sessions',
   href: '/sessions',

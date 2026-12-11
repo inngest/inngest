@@ -7,7 +7,15 @@ import { ai, insightsNavItem, sessionsNavItem, workflow } from './navItems';
 export default function Navigation({ collapsed }: { collapsed: boolean }) {
   const hasSyncingError = useAppsSyncingError();
   const { booleanFlag } = useBooleanFlag();
-  const { value: insightsEnabled } = booleanFlag('duckdb-insights', false);
+  const { value: duckdbInsightsEnabled } = booleanFlag(
+    'duckdb-insights',
+    false,
+  );
+  const { value: clickhouseInsightsEnabled } = booleanFlag(
+    'clickhouse-insights',
+    false,
+  );
+  const insightsEnabled = duckdbInsightsEnabled || clickhouseInsightsEnabled;
 
   const workflowGroup = insightsEnabled
     ? {

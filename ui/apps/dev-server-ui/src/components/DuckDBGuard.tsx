@@ -3,17 +3,19 @@ import { useBooleanFlag } from '@inngest/components/SharedContext/useBooleanFlag
 import { Navigate } from '@tanstack/react-router';
 
 // DuckDBGuard renders its children only when the dev server runs w/ --duckdb
-// (the "duckdb-insights" flag). The Insights and Sessions resolvers reject
-// every request w/o it, so a direct link to those pages redirects to the runs
-// page instead of mounting a page that can only error.
+// ("duckdb-insights") or --clickhouse ("clickhouse-insights"). The Insights
+// and Sessions resolvers reject every request w/o one of them, so a direct
+// link to those pages redirects to the runs page instead of mounting a page
+// that can only error.
 export function DuckDBGuard({ children }: { children: ReactNode }) {
   const { booleanFlag } = useBooleanFlag();
-  const { value: enabled, isReady } = booleanFlag('duckdb-insights', false);
+  const duckdb = booleanFlag('duckdb-insights', false);
+  const clickhouse = booleanFlag('clickhouse-insights', false);
 
-  if (!isReady) {
+  if (!duckdb.isReady || !clickhouse.isReady) {
     return null;
   }
-  if (!enabled) {
+  if (!duckdb.value && !clickhouse.value) {
     return <Navigate to="/runs" replace />;
   }
   return <>{children}</>;

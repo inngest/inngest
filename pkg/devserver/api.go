@@ -175,6 +175,9 @@ func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
 	// DuckDB (--duckdb-reads on top of a started dual-write), which is what
 	// gates CEL event search.
 	features["duckdb-reads"] = a.devserver.DuckDB != nil && a.devserver.Opts.EnableDuckDBReads
+	// ClickHouse counterparts to duckdb-insights / duckdb-reads.
+	features["clickhouse-insights"] = a.devserver.ClickHouse != nil
+	features["clickhouse-reads"] = a.devserver.ClickHouse != nil && a.devserver.Opts.EnableClickHouseReads
 
 	//
 	// inngest feature flags are a map of arbitrary key value
