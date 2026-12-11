@@ -207,10 +207,10 @@ const (
 	V2ListSessionRunsProcedure = "/api.v2.V2/ListSessionRuns"
 	// V2SubmitFeedbackProcedure is the fully-qualified name of the V2's SubmitFeedback RPC.
 	V2SubmitFeedbackProcedure = "/api.v2.V2/SubmitFeedback"
-	// V2GetLoopInboxProcedure is the fully-qualified name of the V2's GetLoopInbox RPC.
-	V2GetLoopInboxProcedure = "/api.v2.V2/GetLoopInbox"
-	// V2GetLoopStateProcedure is the fully-qualified name of the V2's GetLoopState RPC.
-	V2GetLoopStateProcedure = "/api.v2.V2/GetLoopState"
+	// V2GetObjectInboxProcedure is the fully-qualified name of the V2's GetObjectInbox RPC.
+	V2GetObjectInboxProcedure = "/api.v2.V2/GetObjectInbox"
+	// V2GetObjectStateProcedure is the fully-qualified name of the V2's GetObjectState RPC.
+	V2GetObjectStateProcedure = "/api.v2.V2/GetObjectState"
 )
 
 // V2Client is a client for the api.v2.V2 service.
@@ -301,8 +301,8 @@ type V2Client interface {
 	ListSessions(context.Context, *connect.Request[v2.ListSessionsRequest]) (*connect.Response[v2.ListSessionsResponse], error)
 	ListSessionRuns(context.Context, *connect.Request[v2.ListSessionRunsRequest]) (*connect.Response[v2.ListSessionRunsResponse], error)
 	SubmitFeedback(context.Context, *connect.Request[v2.SubmitFeedbackRequest]) (*connect.Response[v2.SubmitFeedbackResponse], error)
-	GetLoopInbox(context.Context, *connect.Request[v2.GetLoopInboxRequest]) (*connect.Response[v2.GetLoopInboxResponse], error)
-	GetLoopState(context.Context, *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error)
+	GetObjectInbox(context.Context, *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error)
+	GetObjectState(context.Context, *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error)
 }
 
 // NewV2Client constructs a client for the api.v2.V2 service. By default, it uses the Connect
@@ -814,16 +814,16 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("SubmitFeedback")),
 			connect.WithClientOptions(opts...),
 		),
-		getLoopInbox: connect.NewClient[v2.GetLoopInboxRequest, v2.GetLoopInboxResponse](
+		getObjectInbox: connect.NewClient[v2.GetObjectInboxRequest, v2.GetObjectInboxResponse](
 			httpClient,
-			baseURL+V2GetLoopInboxProcedure,
-			connect.WithSchema(v2Methods.ByName("GetLoopInbox")),
+			baseURL+V2GetObjectInboxProcedure,
+			connect.WithSchema(v2Methods.ByName("GetObjectInbox")),
 			connect.WithClientOptions(opts...),
 		),
-		getLoopState: connect.NewClient[v2.GetLoopStateRequest, v2.GetLoopStateResponse](
+		getObjectState: connect.NewClient[v2.GetObjectStateRequest, v2.GetObjectStateResponse](
 			httpClient,
-			baseURL+V2GetLoopStateProcedure,
-			connect.WithSchema(v2Methods.ByName("GetLoopState")),
+			baseURL+V2GetObjectStateProcedure,
+			connect.WithSchema(v2Methods.ByName("GetObjectState")),
 			connect.WithClientOptions(opts...),
 		),
 	}
@@ -914,8 +914,8 @@ type v2Client struct {
 	listSessions               *connect.Client[v2.ListSessionsRequest, v2.ListSessionsResponse]
 	listSessionRuns            *connect.Client[v2.ListSessionRunsRequest, v2.ListSessionRunsResponse]
 	submitFeedback             *connect.Client[v2.SubmitFeedbackRequest, v2.SubmitFeedbackResponse]
-	getLoopInbox               *connect.Client[v2.GetLoopInboxRequest, v2.GetLoopInboxResponse]
-	getLoopState               *connect.Client[v2.GetLoopStateRequest, v2.GetLoopStateResponse]
+	getObjectInbox             *connect.Client[v2.GetObjectInboxRequest, v2.GetObjectInboxResponse]
+	getObjectState             *connect.Client[v2.GetObjectStateRequest, v2.GetObjectStateResponse]
 }
 
 // Health calls api.v2.V2.Health.
@@ -1333,14 +1333,14 @@ func (c *v2Client) SubmitFeedback(ctx context.Context, req *connect.Request[v2.S
 	return c.submitFeedback.CallUnary(ctx, req)
 }
 
-// GetLoopInbox calls api.v2.V2.GetLoopInbox.
-func (c *v2Client) GetLoopInbox(ctx context.Context, req *connect.Request[v2.GetLoopInboxRequest]) (*connect.Response[v2.GetLoopInboxResponse], error) {
-	return c.getLoopInbox.CallUnary(ctx, req)
+// GetObjectInbox calls api.v2.V2.GetObjectInbox.
+func (c *v2Client) GetObjectInbox(ctx context.Context, req *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error) {
+	return c.getObjectInbox.CallUnary(ctx, req)
 }
 
-// GetLoopState calls api.v2.V2.GetLoopState.
-func (c *v2Client) GetLoopState(ctx context.Context, req *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error) {
-	return c.getLoopState.CallUnary(ctx, req)
+// GetObjectState calls api.v2.V2.GetObjectState.
+func (c *v2Client) GetObjectState(ctx context.Context, req *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error) {
+	return c.getObjectState.CallUnary(ctx, req)
 }
 
 // V2Handler is an implementation of the api.v2.V2 service.
@@ -1431,8 +1431,8 @@ type V2Handler interface {
 	ListSessions(context.Context, *connect.Request[v2.ListSessionsRequest]) (*connect.Response[v2.ListSessionsResponse], error)
 	ListSessionRuns(context.Context, *connect.Request[v2.ListSessionRunsRequest]) (*connect.Response[v2.ListSessionRunsResponse], error)
 	SubmitFeedback(context.Context, *connect.Request[v2.SubmitFeedbackRequest]) (*connect.Response[v2.SubmitFeedbackResponse], error)
-	GetLoopInbox(context.Context, *connect.Request[v2.GetLoopInboxRequest]) (*connect.Response[v2.GetLoopInboxResponse], error)
-	GetLoopState(context.Context, *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error)
+	GetObjectInbox(context.Context, *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error)
+	GetObjectState(context.Context, *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error)
 }
 
 // NewV2Handler builds an HTTP handler from the service implementation. It returns the path on which
@@ -1940,16 +1940,16 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("SubmitFeedback")),
 		connect.WithHandlerOptions(opts...),
 	)
-	v2GetLoopInboxHandler := connect.NewUnaryHandler(
-		V2GetLoopInboxProcedure,
-		svc.GetLoopInbox,
-		connect.WithSchema(v2Methods.ByName("GetLoopInbox")),
+	v2GetObjectInboxHandler := connect.NewUnaryHandler(
+		V2GetObjectInboxProcedure,
+		svc.GetObjectInbox,
+		connect.WithSchema(v2Methods.ByName("GetObjectInbox")),
 		connect.WithHandlerOptions(opts...),
 	)
-	v2GetLoopStateHandler := connect.NewUnaryHandler(
-		V2GetLoopStateProcedure,
-		svc.GetLoopState,
-		connect.WithSchema(v2Methods.ByName("GetLoopState")),
+	v2GetObjectStateHandler := connect.NewUnaryHandler(
+		V2GetObjectStateProcedure,
+		svc.GetObjectState,
+		connect.WithSchema(v2Methods.ByName("GetObjectState")),
 		connect.WithHandlerOptions(opts...),
 	)
 	return "/api.v2.V2/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2120,10 +2120,10 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ListSessionRunsHandler.ServeHTTP(w, r)
 		case V2SubmitFeedbackProcedure:
 			v2SubmitFeedbackHandler.ServeHTTP(w, r)
-		case V2GetLoopInboxProcedure:
-			v2GetLoopInboxHandler.ServeHTTP(w, r)
-		case V2GetLoopStateProcedure:
-			v2GetLoopStateHandler.ServeHTTP(w, r)
+		case V2GetObjectInboxProcedure:
+			v2GetObjectInboxHandler.ServeHTTP(w, r)
+		case V2GetObjectStateProcedure:
+			v2GetObjectStateHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2465,10 +2465,10 @@ func (UnimplementedV2Handler) SubmitFeedback(context.Context, *connect.Request[v
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.SubmitFeedback is not implemented"))
 }
 
-func (UnimplementedV2Handler) GetLoopInbox(context.Context, *connect.Request[v2.GetLoopInboxRequest]) (*connect.Response[v2.GetLoopInboxResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetLoopInbox is not implemented"))
+func (UnimplementedV2Handler) GetObjectInbox(context.Context, *connect.Request[v2.GetObjectInboxRequest]) (*connect.Response[v2.GetObjectInboxResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetObjectInbox is not implemented"))
 }
 
-func (UnimplementedV2Handler) GetLoopState(context.Context, *connect.Request[v2.GetLoopStateRequest]) (*connect.Response[v2.GetLoopStateResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetLoopState is not implemented"))
+func (UnimplementedV2Handler) GetObjectState(context.Context, *connect.Request[v2.GetObjectStateRequest]) (*connect.Response[v2.GetObjectStateResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetObjectState is not implemented"))
 }

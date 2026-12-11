@@ -87,10 +87,10 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 		}
 	}
 
-	// a loop run that finishes as failed or cancelled still ticks, so the
+	// an object run that finishes as failed or cancelled still ticks, so the
 	// instance does not stall.  the key comes from the run's events, which
 	// are gone once the state is deleted below.
-	e.finalizeFailedLoopRun(ctx, opts.Metadata, status, opts.Optional.InputEvents)
+	e.finalizeFailedObjectRun(ctx, opts.Metadata, status, opts.Optional.InputEvents)
 
 	// release the function concurrency slot of a run that has StartedAt in
 	// run metadata.  a run that was cancelled while queued has no StartedAt

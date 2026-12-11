@@ -35,7 +35,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/driver"
 	"github.com/inngest/inngest/pkg/execution/exechttp"
 	"github.com/inngest/inngest/pkg/execution/executor/queueref"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/ratelimit"
@@ -83,21 +83,21 @@ var (
 	ErrFunctionRateLimited        = fmt.Errorf("function rate-limited")
 	ErrFunctionSkipped            = fmt.Errorf("function skipped")
 	ErrFunctionSkippedIdempotency = fmt.Errorf("function skipped due to idempotency")
-	// ErrLoopEnded means a tick, a wake, or a subscription arrived for a
-	// loop instance that no longer exists.  no run is created.
-	ErrLoopEnded   = fmt.Errorf("loop instance ended")
-	ErrNoLoopStore = fmt.Errorf("loop function scheduled without executor.WithLoopStore")
-	// errLoopSubscriptionRenewed means an expired run found its subscription
+	// ErrObjectEnded means a tick, a wake, or a subscription arrived for an
+	// object instance that no longer exists.  no run is created.
+	ErrObjectEnded   = fmt.Errorf("object instance ended")
+	ErrNoObjectStore = fmt.Errorf("object function scheduled without executor.WithObjectStore")
+	// errObjectSubscriptionRenewed means an expired run found its subscription
 	// in the index again.  a run that was in progress at the ttl subscribed
 	// again, so the subscription did not end and the run is cancelled.
-	errLoopSubscriptionRenewed = fmt.Errorf("loop subscription subscribed again after its ttl")
-	// ErrNoLoopSemaphore means the function was synced before the keyed
+	errObjectSubscriptionRenewed = fmt.Errorf("object subscription subscribed again after its ttl")
+	// ErrNoObjectSemaphore means the function was synced before the keyed
 	// semaphore was injected.  no run is created.
-	ErrNoLoopSemaphore = fmt.Errorf("loop function has no keyed semaphore, sync the app again")
-	// ErrLoopRerunFromStep rejects a rerun of a loop function from a step.
-	// the original run saved its step results against an older loop state,
+	ErrNoObjectSemaphore = fmt.Errorf("object function has no keyed semaphore, sync the app again")
+	// ErrObjectRerunFromStep rejects a rerun of an object function from a step.
+	// the original run saved its step results against an older object state,
 	// and a commit of those results writes over the current state.
-	ErrLoopRerunFromStep = fmt.Errorf("a loop run cannot be rerun from a step, rerun the whole run instead")
+	ErrObjectRerunFromStep = fmt.Errorf("an object run cannot be rerun from a step, rerun the whole run instead")
 
 	ErrFunctionEnded   = fmt.Errorf("function already ended")
 	ErrNoCorrelationID = fmt.Errorf("no correlation ID found in event when trying to resume invoke parent")
@@ -123,7 +123,7 @@ func ScheduleStatus(err error) string {
 		return "rate_limited"
 	case errors.Is(err, ErrFunctionDebounced):
 		return "debounced"
-	case errors.Is(err, ErrFunctionSkipped), errors.Is(err, ErrLoopEnded):
+	case errors.Is(err, ErrFunctionSkipped), errors.Is(err, ErrObjectEnded):
 		return "skipped"
 	case errors.Is(err, queue.ErrQueueItemExists), errors.Is(err, ErrFunctionSkippedIdempotency), errors.Is(err, state.ErrIdentifierExists):
 		return "idempotency"
@@ -182,14 +182,14 @@ type executor struct {
 	// using trees.
 	exprAggregator expragg.Aggregator
 
-	pm        pauses.Manager
-	smv2      sv2.RunService
-	loops     loops.Store
-	loopInbox loops.InboxStore
-	loopIndex loops.Index
-	// loopSubscriptionMaxTTL returns the longest ttl of a tenant's loop
+	pm          pauses.Manager
+	smv2        sv2.RunService
+	objects     objects.Store
+	objectInbox objects.InboxStore
+	objectIndex objects.Index
+	// objectSubscriptionMaxTTL returns the longest ttl of a tenant's object
 	// subscriptions.
-	loopSubscriptionMaxTTL func(context.Context, domain.Tenant) time.Duration
+	objectSubscriptionMaxTTL func(context.Context, domain.Tenant) time.Duration
 
 	rateLimiter  ratelimit.RateLimiter
 	queue        queue.Queue
@@ -761,7 +761,7 @@ func (e *executor) Schedule(ctx context.Context, req execution.ScheduleRequest) 
 		e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
 			l.OnFunctionSkippedIdempotency(ctx, callbackReq, skip)
 		})
-	case errors.Is(err, ErrLoopEnded):
+	case errors.Is(err, ErrObjectEnded):
 		// a tick or a wake on an ended instance fires no hook.
 	case errors.Is(err, ErrFunctionDebounced), errors.Is(err, ErrFunctionSkipped), err == nil:
 		// Handled by more specific lifecycle hooks inside schedule.
@@ -869,11 +869,11 @@ func (e *executor) schedule(
 	if req.AppID == uuid.Nil {
 		return nil, nil, fmt.Errorf("app ID is required to schedule a run")
 	}
-	if req.Function.Loop != nil && e.loops == nil {
-		return nil, nil, ErrNoLoopStore
+	if req.Function.Object != nil && e.objects == nil {
+		return nil, nil, ErrNoObjectStore
 	}
-	if req.Function.Loop != nil && req.FromStep != nil {
-		return nil, nil, ErrLoopRerunFromStep
+	if req.Function.Object != nil && req.FromStep != nil {
+		return nil, nil, ErrObjectRerunFromStep
 	}
 
 	req = cloneScheduleRequest(req)
@@ -1187,23 +1187,23 @@ func (e *executor) schedule(
 		metadata.Config.Semaphores = e.evaluateFnConcurrency(ctx, req.AccountID, req.Function.ID, req.Function.Concurrency.Fn, evtMap)
 	}
 
-	// a loop run names its instance by the key in the first event.  the
+	// an object run names its instance by the key in the first event.  the
 	// keyed semaphore gets the same key, so the semaphore bucket and the
 	// store record agree for a trigger, a tick, a wake, and a subscription
-	// alike.  nothing about the loop is stored on the run.
-	var loopInput loops.Input
-	if req.Function.Loop != nil {
-		loopInput, err = loops.InputFromEvent(ctx, *req.Function.Loop, evtMap)
+	// alike.  nothing about the object is stored on the run.
+	var objectInput objects.Input
+	if req.Function.Object != nil {
+		objectInput, err = objects.InputFromEvent(ctx, *req.Function.Object, evtMap)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err = setLoopSemaphoreKey(metadata.Config.Semaphores, req.Function, loopInput.Scope, loopInput.Key); err != nil {
+		if err = setObjectSemaphoreKey(metadata.Config.Semaphores, req.Function, objectInput.Scope, objectInput.Key); err != nil {
 			return nil, nil, err
 		}
 		// this runs before the skip checks.  a skipped tick is run again one
 		// tick interval later, and without this order a tick of an ended
 		// instance is skipped and run again for as long as the skip lasts.
-		if err = e.checkLoopInstance(ctx, req, loopInput); err != nil {
+		if err = e.checkObjectInstance(ctx, req, objectInput); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -2333,16 +2333,16 @@ func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 	})
 
 	if i.resp.Err == nil {
-		// a loop response is checked before any opcode is handled.  a bad one
+		// an object response is checked before any opcode is handled.  a bad one
 		// fails the run below, with the message as the run output.
-		serr := validateLoopResponse(i.f, i.resp)
+		serr := validateObjectResponse(i.f, i.resp)
 		if serr == nil && i.resp.IsOpResponse() {
 			// Handle generator op responses then return.
 			serr = e.HandleGeneratorResponse(ctx, i, i.resp)
 		}
 		if serr != nil {
 			// If this is an error compiling async expressions, fail the function.
-			shouldFailEarly := errors.Is(serr, &expressions.CompileError{}) || errors.Is(serr, state.ErrStateOverflowed) || errors.Is(serr, state.ErrFunctionOverflowed) || errors.Is(serr, state.ErrSignalConflict) || errors.Is(serr, state.ErrTimeoutTooLong) || errors.Is(serr, state.ErrLoopInvalid)
+			shouldFailEarly := errors.Is(serr, &expressions.CompileError{}) || errors.Is(serr, state.ErrStateOverflowed) || errors.Is(serr, state.ErrFunctionOverflowed) || errors.Is(serr, state.ErrSignalConflict) || errors.Is(serr, state.ErrTimeoutTooLong) || errors.Is(serr, state.ErrObjectInvalid)
 
 			if shouldFailEarly {
 				var gracefulErr *state.WrappedStandardError
@@ -2651,16 +2651,16 @@ func (e *executor) run(ctx context.Context, i *runInstance) (*state.DriverRespon
 		}
 	}
 
-	// a loop run whose return already took effect gets a replay in place
+	// an object run whose return already took effect gets a replay in place
 	// of a request.  no step starts and the SDK is not called.  a tick or
 	// a wake whose instance ended before the run started is cancelled, and
 	// so is an expired run whose subscription was subscribed again.
-	loop, replay, err := e.loopRequest(ctx, i)
-	if errors.Is(err, ErrLoopEnded) {
-		return nil, e.cancelLoopRun(ctx, i, "loop-ended")
+	object, replay, err := e.objectRequest(ctx, i)
+	if errors.Is(err, ErrObjectEnded) {
+		return nil, e.cancelObjectRun(ctx, i, "object-ended")
 	}
-	if errors.Is(err, errLoopSubscriptionRenewed) {
-		return nil, e.cancelLoopRun(ctx, i, "loop-subscription-renewed")
+	if errors.Is(err, errObjectSubscriptionRenewed) {
+		return nil, e.cancelObjectRun(ctx, i, "object-subscription-renewed")
 	}
 	if err != nil {
 		return nil, err
@@ -2668,8 +2668,8 @@ func (e *executor) run(ctx context.Context, i *runInstance) (*state.DriverRespon
 	if replay != nil {
 		return replay, nil
 	}
-	if loop != nil {
-		ctx = driver.WithLoop(ctx, loop)
+	if object != nil {
+		ctx = driver.WithObject(ctx, object)
 	}
 
 	for _, e := range e.lifecycles {
@@ -2681,8 +2681,8 @@ func (e *executor) run(ctx context.Context, i *runInstance) (*state.DriverRespon
 
 	switch d := e.fnDriver(ctx, i.f).(type) {
 	case driver.DriverV2:
-		if loop != nil {
-			return nil, queue.NeverRetryError(fmt.Errorf("loop function %s runs on a sync endpoint, which does not carry loop state", i.f.Slug))
+		if object != nil {
+			return nil, queue.NeverRetryError(fmt.Errorf("object function %s runs on a sync endpoint, which does not carry object state", i.f.Slug))
 		}
 		return e.executeDriverV2(ctx, i, d, endpoint.String())
 	case driver.DriverV1:
@@ -3805,8 +3805,8 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 }
 
 func (e *executor) HandleGeneratorResponse(ctx context.Context, i *runInstance, resp *state.DriverResponse) error {
-	if hasLoopReturn(resp.Generator) {
-		return e.handleLoopReturnResponse(ctx, i, resp)
+	if hasObjectReturn(resp.Generator) {
+		return e.handleObjectReturnResponse(ctx, i, resp)
 	}
 
 	nonLazy := nonLazyOpCount(resp.Generator)
@@ -4024,8 +4024,8 @@ func (e *executor) handleGeneratorOp(ctx context.Context, runCtx execution.RunCo
 		return e.handleGeneratorWaitForSignal(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeRunComplete:
 		return e.handleGeneratorFunctionFinished(ctx, runCtx, gen, edge)
-	case enums.OpcodeLoopReturn:
-		return e.handleGeneratorLoopReturn(ctx, runCtx, gen, edge)
+	case enums.OpcodeObjectReturn:
+		return e.handleGeneratorObjectReturn(ctx, runCtx, gen, edge)
 	case enums.OpcodeSyncRunComplete:
 		// This is an API-based function executed synchronously that had
 		// an async conversion.  The result must always be in the shape of
@@ -4381,20 +4381,20 @@ func (e *executor) saveGeneratorStep(ctx context.Context, runCtx execution.RunCo
 	return ctx, hasPendingSteps, nil
 }
 
-// hasLoopReturn returns whether ops holds a LoopReturn.
-func hasLoopReturn(ops []*state.GeneratorOpcode) bool {
+// hasObjectReturn returns whether ops holds an ObjectReturn.
+func hasObjectReturn(ops []*state.GeneratorOpcode) bool {
 	for _, op := range ops {
-		if op != nil && op.Op == enums.OpcodeLoopReturn {
+		if op != nil && op.Op == enums.OpcodeObjectReturn {
 			return true
 		}
 	}
 	return false
 }
 
-// handleLoopReturnResponse handles a response that holds a LoopReturn.  the
-// run ends with the LoopReturn, so no discovery item is enqueued.  every step
+// handleObjectReturnResponse handles a response that holds an ObjectReturn.  the
+// run ends with the ObjectReturn, so no discovery item is enqueued.  every step
 // output is saved first, so a retry after a failed commit memoizes the steps.
-func (e *executor) handleLoopReturnResponse(ctx context.Context, i *runInstance, resp *state.DriverResponse) error {
+func (e *executor) handleObjectReturnResponse(ctx context.Context, i *runInstance, resp *state.DriverResponse) error {
 	edge, ok := i.LifecycleItem().Payload.(queue.PayloadEdge)
 	if !ok {
 		return fmt.Errorf("unknown queue item type handling generator: %T", i.LifecycleItem().Payload)
@@ -4403,7 +4403,7 @@ func (e *executor) handleLoopReturnResponse(ctx context.Context, i *runInstance,
 	for _, op := range resp.Generator {
 		switch {
 		case op == nil:
-		case op.Op == enums.OpcodeLoopReturn:
+		case op.Op == enums.OpcodeObjectReturn:
 			ret = op
 		default:
 			if _, _, err := e.saveGeneratorStep(ctx, i, *op, edge); err != nil {

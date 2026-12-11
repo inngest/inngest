@@ -1,4 +1,4 @@
-package loops
+package objects
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 
 const (
 	// InboxNamespace is the kv namespace that prefixes every inbox list.
-	InboxNamespace = "loop_inbox"
+	InboxNamespace = "object_inbox"
 
 	// InboxTTL is the ttl that every write to an inbox sets.  it removes an
 	// inbox that nothing deletes, for example the inbox of an instance that
@@ -25,26 +25,26 @@ const (
 
 	// SubscriptionNamespace is the kv namespace that prefixes every
 	// subscription index.  every write to an index sets InboxTTL.
-	SubscriptionNamespace = "loop_subs"
+	SubscriptionNamespace = "object_subs"
 
 	// SnapshotNamespace is the kv namespace that prefixes every per-run inbox
 	// snapshot.  every write sets InboxTTL, and Finalize deletes the snapshot
 	// when the run finishes.
-	SnapshotNamespace = "loop_inbox_snap"
+	SnapshotNamespace = "object_inbox_snap"
 )
 
 var (
 	// ErrInboxFull means the inbox has no room for the event.  the event is
 	// dropped and nothing is written.
-	ErrInboxFull = errors.New("loop: inbox full")
+	ErrInboxFull = errors.New("object: inbox full")
 	// ErrEmptyInboxName means the Inbox has no Name.
-	ErrEmptyInboxName = errors.New("loop: inbox name must not be empty")
-	// ErrNoLoopID means the Inbox has a zero LoopID.  every instance
-	// record has a loop id, so no run reads an inbox without one.
-	ErrNoLoopID = errors.New("loop: inbox has no loop id")
+	ErrEmptyInboxName = errors.New("object: inbox name must not be empty")
+	// ErrNoObjectID means the Inbox has a zero ObjectID.  every instance
+	// record has an object id, so no run reads an inbox without one.
+	ErrNoObjectID = errors.New("object: inbox has no object id")
 	// ErrInvalidInboxEvent means the event has a zero ID or is not valid
 	// JSON.  nothing is written.
-	ErrInvalidInboxEvent = errors.New("loop: invalid inbox event")
+	ErrInvalidInboxEvent = errors.New("object: invalid inbox event")
 )
 
 // InboxStat describes an inbox without reading its event payloads.
@@ -54,15 +54,15 @@ type InboxStat struct {
 	LastSeq uint64
 }
 
-// InboxStore stores the unread events of loop inboxes.  each call is atomic
+// InboxStore stores the unread events of object inboxes.  each call is atomic
 // for one inbox, so pushes and removes that run at the same time do not lose
 // events.
 type InboxStore interface {
 	// Push adds the event to the end of the inbox.  an event with an ID that
 	// is already in the inbox writes nothing and returns nil.  after the
 	// event is removed, a push with the same ID adds it again.  ErrInboxFull
-	// means the event would take the inbox past consts.MaxLoopInboxEvents
-	// events or consts.MaxLoopInboxSize bytes, and the event is dropped.
+	// means the event would take the inbox past consts.MaxObjectInboxEvents
+	// events or consts.MaxObjectInboxSize bytes, and the event is dropped.
 	Push(context.Context, Inbox, InboxEvent) error
 	// Peek returns the first limit events in the order they arrived, or all
 	// of them when limit is 0 or less.  it does not write.  a missing inbox
@@ -87,23 +87,23 @@ type InboxStore interface {
 	Delete(context.Context, Inbox) error
 
 	// AddSubscription adds the inbox name to the subscription index of the
-	// instance with the inbox's LoopID, with the event name, the expression,
+	// instance with the inbox's ObjectID, with the event name, the expression,
 	// and the id of the pause that fill the inbox.  the cleanup of the
 	// instance deletes only the inboxes the index names.  a name that is
 	// already in the index writes nothing and keeps its first entry.
 	AddSubscription(ctx context.Context, in Inbox, event string, expr string, pauseID uuid.UUID) error
 	// Subscriptions returns the subscription index of the instance with
-	// loopID, in the order the names were added.  a missing index returns no
+	// objectID, in the order the names were added.  a missing index returns no
 	// subscriptions and no error.
-	Subscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) ([]Subscription, error)
+	Subscriptions(ctx context.Context, tenant domain.Tenant, objectID ulid.ULID) ([]Subscription, error)
 	// RemoveSubscription removes the inbox name from the subscription index.
 	// it does not delete the inbox.  a name or an index that is missing is
 	// not an error.
 	RemoveSubscription(context.Context, Inbox) error
 	// ClearSubscriptions deletes the subscription index of the instance with
-	// loopID.  it does not delete the inboxes.  a missing index is not an
+	// objectID.  it does not delete the inboxes.  a missing index is not an
 	// error.
-	ClearSubscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) error
+	ClearSubscriptions(ctx context.Context, tenant domain.Tenant, objectID ulid.ULID) error
 
 	// SaveSnapshot writes snap for runID only when no snapshot exists yet.
 	// if a snapshot is already saved, it returns the saved snapshot and no
@@ -117,14 +117,14 @@ type InboxStore interface {
 	DeleteSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID) error
 }
 
-// Inbox represents an inbox of events for a specific loop instance.
+// Inbox represents an inbox of events for a specific object instance.
 type Inbox struct {
 	Tenant domain.Tenant
-	// LoopID is the LoopID of the instance record that subscribed.  a later
-	// instance of the same key has another loop id, so it does not read the
+	// ObjectID is the ObjectID of the instance record that subscribed.  a later
+	// instance of the same key has another object id, so it does not read the
 	// events of an earlier instance.
-	LoopID ulid.ULID
-	// Name is the inbox id that the SDK passed to loop.Subscribe.
+	ObjectID ulid.ULID
+	// Name is the inbox id that the SDK passed to object.Subscribe.
 	Name string
 }
 
@@ -140,15 +140,15 @@ type InboxEvent struct {
 }
 
 // kvKey returns the kv key for the inbox.  the key part is
-// uuid5(LoopID, Name) as 32 hex characters.
+// uuid5(ObjectID, Name) as 32 hex characters.
 func (in Inbox) kvKey() (kv.Key, error) {
 	if in.Name == "" {
 		return kv.Key{}, ErrEmptyInboxName
 	}
-	if in.LoopID == (ulid.ULID{}) {
-		return kv.Key{}, ErrNoLoopID
+	if in.ObjectID == (ulid.ULID{}) {
+		return kv.Key{}, ErrNoObjectID
 	}
-	id := uuid.NewSHA1(uuid.UUID(in.LoopID), []byte(in.Name))
+	id := uuid.NewSHA1(uuid.UUID(in.ObjectID), []byte(in.Name))
 	return kv.Key{
 		Tenant:    in.Tenant,
 		Namespace: InboxNamespace,
@@ -193,8 +193,8 @@ func (s *inboxStore) Push(ctx context.Context, in Inbox, ev InboxEvent) error {
 		ctx,
 		key,
 		item,
-		kv.WithMaxItems(consts.MaxLoopInboxEvents),
-		kv.WithMaxBytes(consts.MaxLoopInboxSize),
+		kv.WithMaxItems(consts.MaxObjectInboxEvents),
+		kv.WithMaxBytes(consts.MaxObjectInboxSize),
 		kv.WithTTL(InboxTTL),
 	)
 	if errors.Is(err, kv.ErrFull) {
@@ -248,7 +248,7 @@ func decodeInboxEvents(items []kv.Item) ([]InboxEvent, error) {
 	for i, it := range items {
 		id, err := ulid.ParseStrict(it.ID)
 		if err != nil {
-			return nil, fmt.Errorf("loop: decoding inbox event id %q: %w", it.ID, err)
+			return nil, fmt.Errorf("object: decoding inbox event id %q: %w", it.ID, err)
 		}
 		events[i] = InboxEvent{
 			ID:    id,
@@ -292,31 +292,31 @@ type Subscription struct {
 }
 
 // subscriptionsKey returns the kv key of the subscription index of the
-// instance with loopID.
-func subscriptionsKey(tenant domain.Tenant, loopID ulid.ULID) (kv.Key, error) {
-	if loopID == (ulid.ULID{}) {
-		return kv.Key{}, ErrNoLoopID
+// instance with objectID.
+func subscriptionsKey(tenant domain.Tenant, objectID ulid.ULID) (kv.Key, error) {
+	if objectID == (ulid.ULID{}) {
+		return kv.Key{}, ErrNoObjectID
 	}
 	return kv.Key{
 		Tenant:    tenant,
 		Namespace: SubscriptionNamespace,
-		Key:       loopID.String(),
+		Key:       objectID.String(),
 	}, nil
 }
 
 // subscriptionItemID returns the item id of an inbox name in a subscription
-// index.  it is uuid5(LoopID, name) as 32 hex characters, so any name gives
+// index.  it is uuid5(ObjectID, name) as 32 hex characters, so any name gives
 // a valid item id.
 func subscriptionItemID(in Inbox) (string, error) {
 	if in.Name == "" {
 		return "", ErrEmptyInboxName
 	}
-	id := uuid.NewSHA1(uuid.UUID(in.LoopID), []byte(in.Name))
+	id := uuid.NewSHA1(uuid.UUID(in.ObjectID), []byte(in.Name))
 	return hex.EncodeToString(id[:]), nil
 }
 
 func (s *inboxStore) AddSubscription(ctx context.Context, in Inbox, event string, expr string, pauseID uuid.UUID) error {
-	key, err := subscriptionsKey(in.Tenant, in.LoopID)
+	key, err := subscriptionsKey(in.Tenant, in.ObjectID)
 	if err != nil {
 		return err
 	}
@@ -331,7 +331,7 @@ func (s *inboxStore) AddSubscription(ctx context.Context, in Inbox, event string
 		PauseID: pauseID,
 	})
 	if err != nil {
-		return fmt.Errorf("loop: encoding subscription: %w", err)
+		return fmt.Errorf("object: encoding subscription: %w", err)
 	}
 	item := kv.Item{
 		ID:    itemID,
@@ -341,8 +341,8 @@ func (s *inboxStore) AddSubscription(ctx context.Context, in Inbox, event string
 	return err
 }
 
-func (s *inboxStore) Subscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) ([]Subscription, error) {
-	key, err := subscriptionsKey(tenant, loopID)
+func (s *inboxStore) Subscriptions(ctx context.Context, tenant domain.Tenant, objectID ulid.ULID) ([]Subscription, error) {
+	key, err := subscriptionsKey(tenant, objectID)
 	if err != nil {
 		return nil, err
 	}
@@ -353,14 +353,14 @@ func (s *inboxStore) Subscriptions(ctx context.Context, tenant domain.Tenant, lo
 	subs := make([]Subscription, len(items))
 	for i, it := range items {
 		if err := json.Unmarshal(it.Value, &subs[i]); err != nil {
-			return nil, fmt.Errorf("loop: decoding subscription %q: %w", it.ID, err)
+			return nil, fmt.Errorf("object: decoding subscription %q: %w", it.ID, err)
 		}
 	}
 	return subs, nil
 }
 
 func (s *inboxStore) RemoveSubscription(ctx context.Context, in Inbox) error {
-	key, err := subscriptionsKey(in.Tenant, in.LoopID)
+	key, err := subscriptionsKey(in.Tenant, in.ObjectID)
 	if err != nil {
 		return err
 	}
@@ -371,8 +371,8 @@ func (s *inboxStore) RemoveSubscription(ctx context.Context, in Inbox) error {
 	return s.lists.Remove(ctx, key, []string{itemID}, kv.WithTTL(InboxTTL))
 }
 
-func (s *inboxStore) ClearSubscriptions(ctx context.Context, tenant domain.Tenant, loopID ulid.ULID) error {
-	key, err := subscriptionsKey(tenant, loopID)
+func (s *inboxStore) ClearSubscriptions(ctx context.Context, tenant domain.Tenant, objectID ulid.ULID) error {
+	key, err := subscriptionsKey(tenant, objectID)
 	if err != nil {
 		return err
 	}
@@ -388,12 +388,12 @@ func snapshotKVKey(tenant domain.Tenant, runID ulid.ULID) kv.Key {
 }
 
 func (s *inboxStore) SaveSnapshot(ctx context.Context, tenant domain.Tenant, runID ulid.ULID, snap InboxSnapshot) (InboxSnapshot, error) {
-	if snap.LoopID == (ulid.ULID{}) {
-		return InboxSnapshot{}, ErrNoLoopID
+	if snap.ObjectID == (ulid.ULID{}) {
+		return InboxSnapshot{}, ErrNoObjectID
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {
-		return InboxSnapshot{}, fmt.Errorf("loop: encoding inbox snapshot: %w", err)
+		return InboxSnapshot{}, fmt.Errorf("object: encoding inbox snapshot: %w", err)
 	}
 	_, err = s.kv.Set(
 		ctx,
@@ -423,7 +423,7 @@ func (s *inboxStore) LoadSnapshot(ctx context.Context, tenant domain.Tenant, run
 	}
 	var snap InboxSnapshot
 	if err := json.Unmarshal(entry.Value, &snap); err != nil {
-		return InboxSnapshot{}, fmt.Errorf("loop: decoding inbox snapshot: %w", err)
+		return InboxSnapshot{}, fmt.Errorf("object: decoding inbox snapshot: %w", err)
 	}
 	return snap, nil
 }

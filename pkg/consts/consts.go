@@ -47,47 +47,47 @@ const (
 	// DefaultMaxStateSizeLimit is the maximum number of bytes of output state per function run allowed.
 	DefaultMaxStateSizeLimit = 1024 * 1024 * 32 // 32MB
 
-	// MaxLoopStateSize is the largest loop state a LoopReturn can commit.
+	// MaxObjectStateSize is the largest object state an ObjectReturn can commit.
 	// a larger state fails the run without retry and commits nothing.
-	MaxLoopStateSize = 512 * 1024
+	MaxObjectStateSize = 512 * 1024
 
-	// MaxLoopCardSize is the largest public status card a LoopReturn can commit.
+	// MaxObjectCardSize is the largest public status card an ObjectReturn can commit.
 	// a larger card fails the run without retry and commits nothing.
-	MaxLoopCardSize = 4 * 1024
+	MaxObjectCardSize = 4 * 1024
 
-	// MaxLoopsPerScope is the most active loop instances one scope index can hold.
-	MaxLoopsPerScope = 1000
+	// MaxObjectsPerScope is the most active object instances one scope index can hold.
+	MaxObjectsPerScope = 1000
 
-	// MaxLoopScopeIndexBytes is the most bytes of index entries one scope index can hold.
-	MaxLoopScopeIndexBytes = 4 * 1024 * 1024
+	// MaxObjectScopeIndexBytes is the most bytes of index entries one scope index can hold.
+	MaxObjectScopeIndexBytes = 4 * 1024 * 1024
 
-	// MaxLoopInboxEvents is the most unread events one loop inbox can
+	// MaxObjectInboxEvents is the most unread events one object inbox can
 	// contain.  an event that arrives for a full inbox is dropped.
-	MaxLoopInboxEvents = 50
+	MaxObjectInboxEvents = 50
 
-	// MaxLoopInboxSize is the most bytes of unread events one loop inbox can
+	// MaxObjectInboxSize is the most bytes of unread events one object inbox can
 	// contain.  an event that takes the inbox past it is dropped.
-	MaxLoopInboxSize = 4 * 1024 * 1024
+	MaxObjectInboxSize = 4 * 1024 * 1024
 
-	// MaxLoopSubscriptions is the most inboxes one loop instance can subscribe
+	// MaxObjectSubscriptions is the most inboxes one object instance can subscribe
 	// to.  every run copies the unread events of each inbox into its state.
-	MaxLoopSubscriptions = 20
+	MaxObjectSubscriptions = 20
 
-	// MinLoopIdleTTL is the shortest idle_ttl a loop can sync with.
-	MinLoopIdleTTL = 5 * time.Minute
+	// MinObjectIdleTTL is the shortest idle_ttl an object can sync with.
+	MinObjectIdleTTL = 5 * time.Minute
 
-	// MaxLoopIdleTTL is the longest idle_ttl a loop can sync with.  it is
-	// also the longest wake a LoopReturn can schedule.  a loop that waits
+	// MaxObjectIdleTTL is the longest idle_ttl an object can sync with.  it is
+	// also the longest wake an ObjectReturn can schedule.  an object that waits
 	// longer wakes again from the wake run.
-	MaxLoopIdleTTL = 7 * 24 * time.Hour
+	MaxObjectIdleTTL = 7 * 24 * time.Hour
 
-	// MinLoopTickTTLGap is how much shorter than the idle_ttl a loop tick
+	// MinObjectTickTTLGap is how much shorter than the idle_ttl an object tick
 	// must be.  a commit sets the expiry to the idle_ttl, so this is the
 	// time the queue has to run the tick before the instance expires.
-	MinLoopTickTTLGap = time.Minute
+	MinObjectTickTTLGap = time.Minute
 
-	// DefaultLoopIdleTTL is the idle_ttl of a loop that syncs without one.
-	DefaultLoopIdleTTL = 7 * 24 * time.Hour
+	// DefaultObjectIdleTTL is the idle_ttl of an object that syncs without one.
+	DefaultObjectIdleTTL = 7 * 24 * time.Hour
 
 	// MaxMetadataSpanSize is the maximum size of a single metadata span in bytes (64 KB).
 	MaxMetadataSpanSize = 64 * 1024
