@@ -43,7 +43,7 @@ func TestValkeyStateHarness(t *testing.T) {
 			})
 			mgr, err := redis_state.New(ctx,
 				redis_state.WithShardedClient(sharded),
-				redis_state.WithPauseDeleter(redis_state.NewPauseStore(unsharded)),
+				redis_state.WithPauseDeleter(redis_state.NewPauseStore(unsharded.Pauses())),
 			)
 			require.NoError(t, err)
 

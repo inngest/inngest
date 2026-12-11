@@ -48,7 +48,7 @@ func TestStateOperationsAcrossBackends(t *testing.T) {
 		QueueDefaultKey:        redis_state.QueueDefaultKey,
 		FnRunIsSharded:         redis_state.AlwaysShardOnRun,
 	})
-	valkeyPauseMgr := redis_state.NewPauseStore(valkeyUnsharded)
+	valkeyPauseMgr := redis_state.NewPauseStore(valkeyUnsharded.Pauses())
 	valkeyMgr, err := redis_state.New(ctx, redis_state.WithShardedClient(valkeySharded), redis_state.WithPauseDeleter(valkeyPauseMgr))
 	require.NoError(t, err)
 	svc := redis_state.MustRunServiceV2(valkeyMgr)

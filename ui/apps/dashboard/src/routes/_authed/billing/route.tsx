@@ -3,19 +3,24 @@ import { createFileRoute, Outlet } from '@tanstack/react-router';
 
 import PageTitle from '@/components/Billing/PageTitle';
 import { MarketplaceAccessControl } from '@/components/Billing/MarketplaceAccessControl';
+import { BillingModel } from '@/gql/graphql';
+import { billingModel } from '@/queries/server/billing';
 import { getProfileDisplay } from '@/queries/server/profile';
 import { pathCreator } from '@/utils/urls';
 
 export const Route = createFileRoute('/_authed/billing')({
   component: BillingLayout,
   loader: async () => {
-    const profile = await getProfileDisplay();
-    return { profile };
+    const [profile, model] = await Promise.all([
+      getProfileDisplay(),
+      billingModel(),
+    ]);
+    return { profile, isCredits: model === BillingModel.Credits };
   },
 });
 
 function BillingLayout() {
-  const { profile } = Route.useLoaderData();
+  const { profile, isCredits } = Route.useLoaderData();
 
   let tabs = [
     {
@@ -28,7 +33,8 @@ function BillingLayout() {
       href: pathCreator.billing({ tab: 'usage' }),
     },
     {
-      children: 'Payments',
+      // The credits billing design names this tab Invoices.
+      children: isCredits ? 'Invoices' : 'Payments',
       href: pathCreator.billing({ tab: 'payments' }),
     },
     {
@@ -54,7 +60,7 @@ function BillingLayout() {
       <div className="bg-canvasSubtle no-scrollbar min-h-0 flex-1 overflow-y-auto">
         <MarketplaceAccessControl isMarketplace={profile.isMarketplace}>
           <div className="mx-auto w-full max-w-[1200px] px-6 pb-16">
-            <PageTitle />
+            <PageTitle isCredits={isCredits} />
             <Outlet />
           </div>
         </MarketplaceAccessControl>

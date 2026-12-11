@@ -3,14 +3,21 @@ import { Link } from '@inngest/components/Link';
 
 import { WEBSITE_PRICING_URL, pathCreator } from '@/utils/urls';
 
-export default function PageTitle() {
+export default function PageTitle({ isCredits }: { isCredits: boolean }) {
   const location = useLocation();
   const pathname = location.pathname;
+
+  // The credits overview has its own plan header in place of a title.
+  if (isCredits && pathname === pathCreator.billing()) {
+    return null;
+  }
 
   const routeTitles: { [key: string]: string } = {
     [pathCreator.billing()]: 'Overview',
     [pathCreator.billing({ tab: 'usage' })]: 'Usage',
-    [pathCreator.billing({ tab: 'payments' })]: 'Payments',
+    [pathCreator.billing({ tab: 'payments' })]: isCredits
+      ? 'Invoices'
+      : 'Payments',
     [pathCreator.billing({ tab: 'plans' })]: 'Plans',
   };
   const pageTitle = routeTitles[pathname] || '';

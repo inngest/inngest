@@ -33,14 +33,14 @@ func TestBlockMetadataCustomPrefix(t *testing.T) {
 			rc, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r.Addr()}, DisableCache: true})
 			require.NoError(t, err)
 			t.Cleanup(rc.Close)
-			var opts []redis_state.UnshardedClientOpt
+			var opts []redis_state.PauseClientOpt
 			if scoped {
 				opts = append(opts, redis_state.WithWorkspaceScopedPauseKeys())
 			}
 			client := redis_state.NewUnshardedClient(rc, "custom", "queue", opts...)
 			leaser := NewRedisBlockLeaser(rc, "test", time.Minute)
 			store, err := NewBlockstore(BlockstoreOpts{
-				PauseClient: client.Pauses(), Bufferer: StateBufferer(redis_state.NewPauseStore(client)),
+				PauseClient: client.Pauses(), Bufferer: StateBufferer(redis_state.NewPauseStore(client.Pauses())),
 				Leaser: leaser, CompactionLeaser: leaser,
 			})
 			require.NoError(t, err)
@@ -1153,7 +1153,7 @@ func TestBlockFlushOrderingBug(t *testing.T) {
 
 	// Create Redis state manager with actual Redis backend
 	unshardedClient := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-	pauseStore := redis_state.NewPauseStore(unshardedClient)
+	pauseStore := redis_state.NewPauseStore(unshardedClient.Pauses())
 
 	baseTime := time.Now()
 	workspaceID := uuid.New()
@@ -1588,7 +1588,7 @@ func TestPauseByIDAfterFlush(t *testing.T) {
 	pauseClient := redis_state.NewPauseClient(rc, redis_state.StateDefaultKey)
 
 	unshardedClient := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-	pauseStore := redis_state.NewPauseStore(unshardedClient)
+	pauseStore := redis_state.NewPauseStore(unshardedClient.Pauses())
 
 	now := time.Now()
 	workspaceID := uuid.New()
@@ -1719,7 +1719,7 @@ func TestCompactionCleansUpBlockIndexWhenAllPausesDeleted(t *testing.T) {
 	pauseClient := redis_state.NewPauseClient(rc, redis_state.StateDefaultKey)
 
 	unshardedClient := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-	pauseStore := redis_state.NewPauseStore(unshardedClient)
+	pauseStore := redis_state.NewPauseStore(unshardedClient.Pauses())
 
 	store, err := NewBlockstore(BlockstoreOpts{
 		PauseClient:            pauseClient,
@@ -1819,7 +1819,7 @@ func TestCompactionCleansUpBlockIndexWhenSomePausesDeleted(t *testing.T) {
 	pauseClient := redis_state.NewPauseClient(rc, redis_state.StateDefaultKey)
 
 	unshardedClient := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-	pauseStore := redis_state.NewPauseStore(unshardedClient)
+	pauseStore := redis_state.NewPauseStore(unshardedClient.Pauses())
 
 	store, err := NewBlockstore(BlockstoreOpts{
 		PauseClient:            pauseClient,
@@ -1948,7 +1948,7 @@ func TestBlockstoreDeleteByID(t *testing.T) {
 		FnRunIsSharded:         redis_state.AlwaysShardOnRun,
 	})
 
-	pauseStore := redis_state.NewPauseStore(unshardedClient)
+	pauseStore := redis_state.NewPauseStore(unshardedClient.Pauses())
 
 	sm, err := redis_state.New(ctx, redis_state.WithShardedClient(shardedClient), redis_state.WithPauseDeleter(pauseStore))
 	require.NoError(t, err)
@@ -2089,7 +2089,7 @@ func TestLoadEvaluablesSinceExpiredPauseCleanup(t *testing.T) {
 	defer bucket.Close()
 
 	unshardedClient := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-	pauseStore := redis_state.NewPauseStore(unshardedClient)
+	pauseStore := redis_state.NewPauseStore(unshardedClient.Pauses())
 
 	ctx := context.Background()
 	now := time.Now()
@@ -2275,7 +2275,7 @@ func TestCleanBlock(t *testing.T) {
 
 	unshardedClient := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
 
-	pauseStore := redis_state.NewPauseStore(unshardedClient)
+	pauseStore := redis_state.NewPauseStore(unshardedClient.Pauses())
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -2428,7 +2428,7 @@ func TestDualIteratorBlockRefresh(t *testing.T) {
 
 	ctx := context.Background()
 	unshardedClient := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-	sm := redis_state.NewPauseStore(unshardedClient)
+	sm := redis_state.NewPauseStore(unshardedClient.Pauses())
 	require.NoError(t, err)
 
 	index := Index{WorkspaceID: uuid.New(), EventName: "test.event"}

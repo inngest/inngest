@@ -42,7 +42,7 @@ func TestGetLoopInboxHTTP(t *testing.T) {
 		QueueDefaultKey:        redis_state.QueueDefaultKey,
 		FnRunIsSharded:         redis_state.AlwaysShardOnRun,
 	})
-	sm, err := redis_state.New(ctx, redis_state.WithShardedClient(sc), redis_state.WithPauseDeleter(redis_state.NewPauseStore(uc)))
+	sm, err := redis_state.New(ctx, redis_state.WithShardedClient(sc), redis_state.WithPauseDeleter(redis_state.NewPauseStore(uc.Pauses())))
 	require.NoError(t, err)
 
 	inboxStore := loops.NewInboxStore(kvredis.New(rc, "{kv}:"))
