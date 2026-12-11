@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useCallback, useMemo, useState } from 'react';
 import { useOrganization } from '@clerk/tanstack-react-start';
 import {
@@ -193,8 +194,8 @@ export function InfraDashboard({
           data.isEnterprisePlan
             ? 'dedicated'
             : data.billingPlanReady && data.currentInfraPlan.isCurrent
-            ? getCurrentInfraTierId(data.currentInfraPlanSku)
-            : undefined
+              ? getCurrentInfraTierId(data.currentInfraPlanSku)
+              : undefined
         }
         eventsReceived={data.eventsReceived}
         eventsFetching={loading.eventsReceived}
@@ -325,7 +326,9 @@ function InfraPlanDropdown({
 }) {
   const router = useRouter();
   const { isLoaded: orgLoaded, membership } = useOrganization();
-  const canChangePlan = orgLoaded && membership?.role === 'org:admin';
+  const can = usePermissions();
+  const canChangePlan =
+    orgLoaded && can('billing:write:manage', membership?.role === 'org:admin');
   const [open, setOpen] = useState(false);
   const [checkoutData, setCheckoutData] = useState<{
     followUpAddonUpdate: InfraPlanAddonUpdate | null;
@@ -558,8 +561,8 @@ function InfraPlanDropdown({
                       !canChangePlan
                         ? 'Only organization admins can change plans.'
                         : action.type === 'unavailable'
-                        ? action.reason
-                        : undefined
+                          ? action.reason
+                          : undefined
                     }
                     type="button"
                   >
@@ -992,10 +995,10 @@ function FlowNode({
     progressPercent !== null && progressPercent >= 90
       ? 'bg-errorContrast'
       : progressPercent !== null && progressPercent >= 75
-      ? 'bg-warning'
-      : accent
-      ? 'bg-secondary-moderate'
-      : 'bg-primary-moderate';
+        ? 'bg-warning'
+        : accent
+          ? 'bg-secondary-moderate'
+          : 'bg-primary-moderate';
   const limitLabel =
     typeof limit === 'number' ? formatCompactNumber(limit) : 'Unlimited';
 

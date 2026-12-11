@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState, type ReactNode } from 'react';
 import { Alert } from '@inngest/components/Alert';
 import {
@@ -19,6 +20,7 @@ import {
 export function SandboxesLayout({ children }: { children: ReactNode }) {
   const environment = useEnvironment();
   const { membership, isLoaded } = useOrganization();
+  const can = usePermissions();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<SecretsView>({ kind: 'list' });
   const [dirty, setDirty] = useState(false);
@@ -64,7 +66,10 @@ export function SandboxesLayout({ children }: { children: ReactNode }) {
               <div className="flex justify-center p-8">
                 <LoadingIcon />
               </div>
-            ) : membership?.role !== 'org:admin' ? (
+            ) : !can(
+                'env_secrets:read:list',
+                membership?.role === 'org:admin',
+              ) ? (
               <div className="p-4">
                 <Alert severity="info">
                   Only organization admins can view and manage secrets.

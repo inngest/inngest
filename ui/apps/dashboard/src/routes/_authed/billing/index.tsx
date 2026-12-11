@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Card } from '@inngest/components/Card/Card';
@@ -217,7 +218,9 @@ function AllowanceOverview({
     await getBillingDetails();
   };
   const { isLoaded: orgLoaded, membership } = useOrganization();
-  const canManageBilling = orgLoaded && membership?.role === 'org:admin';
+  const can = usePermissions();
+  const canManageBilling =
+    orgLoaded && can('billing:write:manage', membership?.role === 'org:admin');
 
   const nextInvoiceDate = currentSubscription?.nextInvoiceDate
     ? formatDayString(new Date(currentSubscription.nextInvoiceDate))

@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { Link } from '@inngest/components/Link';
@@ -31,14 +32,23 @@ const ADMIN_TOOLTIP = 'Only organization admins can manage API keys.';
 const authedRoute = getRouteApi('/_authed');
 
 function APIKeysPage() {
+  const can = usePermissions();
+  if (!can('api_keys:read:list'))
+    return <p>Your role does not allow access to API keys.</p>;
+  return <Keys />;
+}
+
+function Keys() {
   const res = useAPIKeys();
   const { profile } = authedRoute.useLoaderData();
   const { organization, membership, isLoaded: orgLoaded } = useOrganization();
-  const canManage = canManageAPIKeys({
+  const can = usePermissions();
+  const legacy = canManageAPIKeys({
     marketplace: profile.marketplace,
     organizationRole: membership?.role,
   });
 
+  const canManage = can('api_keys:write:manage', legacy);
   const [createOpen, setCreateOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<APIKeyRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<APIKeyRow | null>(null);
@@ -75,7 +85,7 @@ function APIKeysPage() {
 
   return (
     <div className="mx-auto flex w-full max-w-[900px] flex-col gap-12 px-4 py-12">
-      {canManage ? (
+      {can('api_credentials:write:manage', legacy) ? (
         <RestrictedAPIKeys key={organization?.id ?? 'marketplace'} />
       ) : (
         <div className="flex flex-col gap-4">

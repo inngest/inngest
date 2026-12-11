@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import {
@@ -16,6 +17,7 @@ import ArchiveEventModal from '../Events/ArchiveEventModal';
 import { SendEventModal } from '../Events/SendEventModal';
 
 export const ActionsMenu = (row: Row<EventType>) => {
+  const can = usePermissions();
   const { isArchived } = useEnvironment();
 
   const [isSendEventModalVisible, setIsSendEventModalVisible] = useState(false);
@@ -43,7 +45,7 @@ export const ActionsMenu = (row: Row<EventType>) => {
                 e.stopPropagation();
               }}
               onSelect={() => setIsSendEventModalVisible(true)}
-              disabled={isArchived}
+              disabled={isArchived || !can('events:write:send')}
             >
               <RiPlayLine className="h-4 w-4" />
               Send test event
@@ -57,7 +59,7 @@ export const ActionsMenu = (row: Row<EventType>) => {
                 e.stopPropagation();
               }}
               onSelect={() => setIsArchiveEventModalVisible(true)}
-              disabled={row.original.archived}
+              disabled={row.original.archived || !can('events:write:archive')}
               className="text-error"
             >
               <RiArchive2Line className="h-4 w-4" />

@@ -115,9 +115,9 @@ function RootComponent() {
         forcedTheme={forcedTheme}
       >
         <InngestClerkProvider>
-          <URQLProviderWrapper>
-            <SentryUserIdentification />
-            <ClientFeatureFlagProvider>
+          <ClientFeatureFlagProvider>
+            <URQLProviderWrapper>
+              <SentryUserIdentification />
               <TooltipProvider delayDuration={0}>
                 <Outlet />
               </TooltipProvider>
@@ -128,8 +128,8 @@ function RootComponent() {
               <React.Suspense>
                 <PageViewTracker />
               </React.Suspense>
-            </ClientFeatureFlagProvider>
-          </URQLProviderWrapper>
+            </URQLProviderWrapper>
+          </ClientFeatureFlagProvider>
         </InngestClerkProvider>
       </ThemeProvider>
     </RootDocument>

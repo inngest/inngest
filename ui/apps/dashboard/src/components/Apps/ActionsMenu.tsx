@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { menuDangerItemClassName } from '@inngest/components/DropdownMenu/menuStyles';
 import { Button } from '@inngest/components/Button';
 import {
@@ -36,6 +37,7 @@ export const ActionsMenu = ({
   disableValidate = false,
   disableResync = false,
 }: AppActions) => {
+  const can = usePermissions();
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -48,7 +50,7 @@ export const ActionsMenu = ({
         />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        {!disableResync && (
+        {can('apps:write:sync') && !disableResync && (
           <DropdownMenuItem disabled={disableResync} onSelect={showResync}>
             <RiRefreshLine className="h-4 w-4" />
             Resync app
@@ -59,12 +61,15 @@ export const ActionsMenu = ({
             disableValidate ? 'App health check not available.' : undefined
           }
         >
-          <DropdownMenuItem disabled={disableValidate} onSelect={showValidate}>
+          <DropdownMenuItem
+            disabled={disableValidate || !can('apps:read:check')}
+            onSelect={showValidate}
+          >
             <RiFirstAidKitLine className="h-4 w-4" />
             Check app health
           </DropdownMenuItem>
         </OptionalTooltip>
-        {(!isArchived || showUnarchive) && (
+        {can('apps:write:archive') && (!isArchived || showUnarchive) && (
           <>
             <DropdownMenuSeparator />
             <OptionalTooltip

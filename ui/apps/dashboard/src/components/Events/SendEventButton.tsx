@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState, lazy, Suspense } from 'react';
 import { Button } from '@inngest/components/Button';
 import { OptionalTooltip } from '@inngest/components/Tooltip/OptionalTooltip';
@@ -16,6 +17,9 @@ export default function SendEventButton({ eventName }: SendEventButtonProps) {
   const { isArchived } = useEnvironment();
 
   const [isModalVisible, setIsModalVisible] = useState(false);
+
+  const can = usePermissions();
+  if (!can('events:write:send')) return null;
 
   return (
     <>

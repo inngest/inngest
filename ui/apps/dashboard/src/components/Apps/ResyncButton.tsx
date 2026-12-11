@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { methodTypes } from '@inngest/components/types/app';
@@ -21,6 +22,9 @@ export function ResyncButton({
   appMethod,
 }: Props) {
   const [isModalVisible, setIsModalVisible] = useState(false);
+
+  const can = usePermissions();
+  if (!can('apps:write:sync')) return null;
 
   return (
     <>

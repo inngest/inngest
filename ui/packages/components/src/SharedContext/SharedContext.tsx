@@ -29,6 +29,7 @@ export type SharedDefinitions = {
   inngestStatus: InngestStatus | null;
   pathCreator: PathCreator;
   cloud: boolean;
+  can?: (permission: string) => boolean;
 };
 
 export type SharedHandlers = SharedDefinitions;

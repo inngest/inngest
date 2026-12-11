@@ -1,3 +1,4 @@
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { useId, type ReactNode } from 'react';
 import { Button } from '@inngest/components/Button';
 import { Table } from '@inngest/components/Table';
@@ -35,6 +36,7 @@ const permissionOptions = [
 ] as const;
 
 type PermissionRow = {
+  operations: string[];
   resource: string;
   choices: Record<string, ReactNode>;
 };
@@ -49,6 +51,11 @@ const columns: ColumnDef<PermissionRow>[] = [
       return (
         <div className="flex flex-col gap-1 py-2">
           <span className="text-basis text-sm">{copy.label}</span>
+          {row.original.operations.length > 0 && (
+            <span className="text-subtle text-xs">
+              {row.original.operations.join(' · ')}
+            </span>
+          )}
           {copy.description && (
             <span className="text-subtle text-xs">{copy.description}</span>
           )}
@@ -86,10 +93,16 @@ export function PermissionPicker({
   onChange,
 }: Props) {
   const id = useId();
+  const { value: showOperations } = useBooleanFlag('dashboard-rbac-ui');
   const rows: PermissionRow[] = [...groups]
     .sort((a, b) => a.resource.localeCompare(b.resource))
     .map((group) => ({
       resource: group.resource,
+      operations: showOperations
+        ? [...group.read, ...group.write]
+            .filter((id) => !id.endsWith(':*'))
+            .map((id) => id.split(':').slice(1).join(' ').replaceAll('_', ' '))
+        : [],
       choices: Object.fromEntries(
         permissionOptions.map(({ level, label }) => [
           level,
