@@ -186,7 +186,7 @@ export function FunctionsTable({
         ref={containerRef}
         className={cn(
           // Keep the frame on the scroll viewport so loading another page never moves its edges.
-          'border-subtle mx-0.5 mb-4 min-h-0 overflow-auto rounded-md border-[0.5px] ring-2 ring-[rgb(var(--color-background-canvas-subtle))]',
+          'bg-canvasSubtle mb-4 min-h-0 overflow-auto rounded-lg px-0.5 pb-0.5',
           '[&_table]:min-w-[540px] [&_table]:table-fixed [&_table]:border-separate [&_table]:border-spacing-0',
           // The rounded seam follows the sticky header, independent of which row is visible.
           '[&_thead]:after:pointer-events-none [&_thead]:after:absolute [&_thead]:after:inset-x-0 [&_thead]:after:top-full [&_thead]:after:h-1.5',
@@ -200,6 +200,7 @@ export function FunctionsTable({
           '[&_th:first-child]:w-[25%] [&_th:nth-child(2)]:w-[26%] [&_th:nth-child(3)]:w-[17%] [&_th:nth-child(4)]:w-[14%]',
           '[&_td]:bg-canvasBase [&_tr[role=link]:hover_td]:bg-canvasSubtle',
           '[&_td]:border-light [&_tbody_tr:last-child_td]:border-b-0 [&_td]:border-b',
+          '[&_td:first-child]:border-l-subtle [&_td:last-child]:border-r-subtle [&_td:first-child]:border-l-[0.5px] [&_td:last-child]:border-r-[0.5px]',
           '[&_td[colspan]]:pb-12'
         )}
       >
@@ -235,7 +236,7 @@ export function FunctionsTable({
           root={containerRef.current}
         />
         {!hasNextPage && hasFunctionsData && isScrollable && !isFetchingNextPage && !isFetching && (
-          <div className="border-light flex items-center justify-center gap-2 border-t py-3">
+          <div className="bg-canvasBase border-light flex items-center justify-center gap-2 rounded-b-md border-t py-3">
             <p className="text-muted text-sm">No additional functions found.</p>
             <Button
               label="Back to top"
@@ -246,7 +247,7 @@ export function FunctionsTable({
           </div>
         )}
         {isFetchingNextPage && (
-          <div className="border-light flex items-center justify-center border-t py-3">
+          <div className="bg-canvasBase border-light flex items-center justify-center rounded-b-md border-t py-3">
             <Button appearance="outlined" label="loading" loading={true} />
           </div>
         )}
