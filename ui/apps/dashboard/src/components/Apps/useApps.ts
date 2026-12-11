@@ -16,7 +16,7 @@ export type FlattenedApp = Omit<
   'latestSync' | 'functions'
 > & {
   __typename?: 'App';
-  /** Set from the authoritative Compute hosting signal when available. */
+  /** True for serve apps deployed on Inngest Compute (method INNGEST_SERVE). */
   isDeployedOnInngest?: boolean;
   lastSyncedAt?: Date;
   error?: string | null;
@@ -141,6 +141,10 @@ export function useApps({
             return {
               ...app,
               ...latestSyncData,
+              // Only serve apps deployed on Inngest Compute sync with this
+              // method. Hosted connect apps report CONNECT, like self-hosted
+              // ones, so they don't get the pill yet.
+              isDeployedOnInngest: app.method === methodTypes.InngestServe,
               functions: functions.map((fn) => ({
                 ...fn,
                 triggers: fn.triggers,
