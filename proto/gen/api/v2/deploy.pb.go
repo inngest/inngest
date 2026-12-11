@@ -7,6 +7,8 @@
 package apiv2
 
 import (
+	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
+	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -215,19 +217,15 @@ func (x *DeploySync) GetUrl() string {
 
 // runtime config such as ENV and CMD comes from the image archive.
 type CreateDeployRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// use a workspace-local name so the deploy stays in the selected workspace.
-	Name            string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Tag             string `protobuf:"bytes,2,opt,name=tag,proto3" json:"tag,omitempty"`
-	Architecture    string `protobuf:"bytes,3,opt,name=architecture,proto3" json:"architecture,omitempty"`
-	UploadSizeBytes int64  `protobuf:"varint,4,opt,name=upload_size_bytes,json=uploadSizeBytes,proto3" json:"upload_size_bytes,omitempty"`
-	// use lowercase SHA256 of the uploaded archive bytes.  commit fails when the
-	// uploaded bytes have a different hash.
-	UploadSha256 string `protobuf:"bytes,5,opt,name=upload_sha256,json=uploadSha256,proto3" json:"upload_sha256,omitempty"`
-	// config is required and contains the workload settings from the selected apps entry.
-	Config        *DeployConfig `protobuf:"bytes,6,opt,name=config,proto3" json:"config,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Name            string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Tag             string                 `protobuf:"bytes,2,opt,name=tag,proto3" json:"tag,omitempty"`
+	Architecture    string                 `protobuf:"bytes,3,opt,name=architecture,proto3" json:"architecture,omitempty"`
+	UploadSizeBytes int64                  `protobuf:"varint,4,opt,name=upload_size_bytes,json=uploadSizeBytes,proto3" json:"upload_size_bytes,omitempty"`
+	UploadSha256    string                 `protobuf:"bytes,5,opt,name=upload_sha256,json=uploadSha256,proto3" json:"upload_sha256,omitempty"`
+	Config          *DeployConfig          `protobuf:"bytes,6,opt,name=config,proto3" json:"config,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CreateDeployRequest) Reset() {
@@ -977,7 +975,7 @@ var File_api_v2_deploy_proto protoreflect.FileDescriptor
 
 const file_api_v2_deploy_proto_rawDesc = "" +
 	"\n" +
-	"\x13api/v2/deploy.proto\x12\x06api.v2\x1a\x1fgoogle/protobuf/timestamp.proto\"\x94\x03\n" +
+	"\x13api/v2/deploy.proto\x12\x06api.v2\x1a\x1fgoogle/protobuf/timestamp.proto\x1a+third_party/google/api/field_behavior.proto\x1a:third_party/protoc-gen-openapiv2/options/annotations.proto\"\x94\x03\n" +
 	"\x06Deploy\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x10\n" +
@@ -998,14 +996,14 @@ const file_api_v2_deploy_proto_rawDesc = "" +
 	"DeploySync\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x10\n" +
-	"\x03url\x18\x03 \x01(\tR\x03url\"\xde\x01\n" +
-	"\x13CreateDeployRequest\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
-	"\x03tag\x18\x02 \x01(\tR\x03tag\x12\"\n" +
-	"\farchitecture\x18\x03 \x01(\tR\farchitecture\x12*\n" +
-	"\x11upload_size_bytes\x18\x04 \x01(\x03R\x0fuploadSizeBytes\x12#\n" +
-	"\rupload_sha256\x18\x05 \x01(\tR\fuploadSha256\x12,\n" +
-	"\x06config\x18\x06 \x01(\v2\x14.api.v2.DeployConfigR\x06config\"\xa6\x02\n" +
+	"\x03url\x18\x03 \x01(\tR\x03url\"\xde\b\n" +
+	"\x13CreateDeployRequest\x12p\n" +
+	"\x04name\x18\x01 \x01(\tB\\\x92AV2TWorkspace-local app or image name, without an account, registry, or inngest/ prefix.\xe0A\x02R\x04name\x12\xea\x01\n" +
+	"\x03tag\x18\x02 \x01(\tB\xd7\x01\x92A\xd0\x012\xae\x01Tag only, such as v1 or local; not hello-compute:local or a registry URL. Use 1-128 lowercase letters, digits, dots, underscores, or hyphens, starting with a letter or digit.\x8a\x01\x1c^[a-z0-9][a-z0-9._-]{0,127}$\xe0A\x02R\x03tag\x12|\n" +
+	"\farchitecture\x18\x03 \x01(\tBX\x92AR2HArchitecture of the single linux/amd64 image in the docker-save archive.\xf2\x02\x05amd64\xe0A\x02R\farchitecture\x12\xbb\x01\n" +
+	"\x11upload_size_bytes\x18\x04 \x01(\x03B\x8e\x01\x92A\x87\x012sSize in bytes of the exact tar or tar.gz archive to upload, between 1 byte and 5 GiB (5368709120 bytes), inclusive.Y\x00\x00\x00\x00\x00\x00\xf4Ai\x00\x00\x00\x00\x00\x00\xf0?\xe0A\x02R\x0fuploadSizeBytes\x12\x8a\x02\n" +
+	"\rupload_sha256\x18\x05 \x01(\tB\xe4\x01\x92A\xdd\x012\xc9\x01SHA256 of the exact archive bytes to upload: 64 lowercase hexadecimal characters without a sha256: prefix. Not the Docker image or published artifact digest. Do not modify the archive after hashing it.\x8a\x01\x0e^[a-f0-9]{64}$\xe0A\x02R\fuploadSha256\x12\x9e\x01\n" +
+	"\x06config\x18\x06 \x01(\v2\x14.api.v2.DeployConfigBp\x92Aj2hWorkload settings from the selected apps entry in inngest.toml. Include exactly one of serve or connect.\xe0A\x02R\x06config\"\xa6\x02\n" +
 	"\fDeployConfig\x12%\n" +
 	"\vdescription\x18\x01 \x01(\tH\x01R\vdescription\x88\x01\x01\x12&\n" +
 	"\x04spec\x18\x02 \x01(\v2\x12.api.v2.DeploySpecR\x04spec\x127\n" +

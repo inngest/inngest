@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
+	"strings"
 	"testing"
+
+	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/inngest/inngest/pkg/api/v2/apiv2endpoint"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -459,6 +463,84 @@ func TestUpdateWebhookTool(t *testing.T) {
 			require.NoError(t, err)
 			require.JSONEq(t, tc.body, string(body))
 			require.Empty(t, req.URL.RawQuery)
+		})
+	}
+}
+
+func TestComputeUploadTools(t *testing.T) {
+	for _, method := range []string{"CreateBuild", "CreateDeploy"} {
+		t.Run(method, func(t *testing.T) {
+			tool := Tool(endpointByMethod(t, method))
+			schema := tool.InputSchema.(map[string]any)
+			required := []string{"name", "tag", "architecture", "uploadSizeBytes", "uploadSha256"}
+			if method == "CreateDeploy" {
+				required = append(required, "config")
+			}
+			require.ElementsMatch(t, required, schema["required"])
+			properties := schema["properties"].(map[string]any)
+			require.Contains(t, properties["tag"].(map[string]any)["description"], "Tag only")
+			require.Contains(t, properties["uploadSha256"].(map[string]any)["description"], "without a sha256: prefix")
+			require.Contains(t, tool.Description, "After the PUT succeeds")
+			require.Contains(t, tool.Description, "uploadHeaders")
+			if method == "CreateDeploy" {
+				require.Contains(t, tool.Description, "data.sync.status")
+			}
+
+			encoded, err := json.Marshal(schema)
+			require.NoError(t, err)
+			var input jsonschema.Schema
+			require.NoError(t, json.Unmarshal(encoded, &input))
+			resolved, err := input.Resolve(nil)
+			require.NoError(t, err)
+
+			// Keep the example callers see consistent with the generated schema.
+			_, example, ok := strings.Cut(tool.Description, "Example: ")
+			require.True(t, ok)
+			example, _, ok = strings.Cut(example, ". Use the actual size")
+			require.True(t, ok)
+			var args map[string]any
+			require.NoError(t, json.Unmarshal([]byte(example), &args))
+			require.NoError(t, resolved.Validate(args))
+
+			for _, field := range required {
+				t.Run("missing "+field, func(t *testing.T) {
+					missing := maps.Clone(args)
+					delete(missing, field)
+					err := resolved.Validate(missing)
+					require.ErrorContains(t, err, field)
+				})
+			}
+			for _, tc := range []struct {
+				name, field string
+				value       any
+			}{
+				{"image reference as tag", "tag", "hello-compute:local"},
+				{"registry URL as tag", "tag", "registry.example.com/hello-compute:local"},
+				{"empty tag", "tag", ""},
+				{"uppercase tag", "tag", "Local"},
+				{"tag too long", "tag", strings.Repeat("a", 129)},
+				{"wrong architecture", "architecture", "arm64"},
+				{"zero bytes", "uploadSizeBytes", 0},
+				{"negative bytes", "uploadSizeBytes", -1},
+				{"upload too large", "uploadSizeBytes", 5368709121},
+				{"fractional bytes", "uploadSizeBytes", 1.5},
+				{"digest prefix", "uploadSha256", "sha256:" + strings.Repeat("a", 64)},
+				{"uppercase digest", "uploadSha256", strings.Repeat("A", 64)},
+				{"short digest", "uploadSha256", strings.Repeat("a", 63)},
+				{"nonhex digest", "uploadSha256", strings.Repeat("g", 64)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					invalid := maps.Clone(args)
+					invalid[tc.field] = tc.value
+					require.ErrorContains(t, resolved.Validate(invalid), tc.field)
+				})
+			}
+			for _, size := range []int64{1, 5368709120} {
+				valid := maps.Clone(args)
+				valid["uploadSizeBytes"] = size
+				valid["tag"] = "v1._-" + strings.Repeat("a", 123)
+				require.NoError(t, resolved.Validate(valid))
+			}
 		})
 	}
 }
