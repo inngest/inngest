@@ -185,8 +185,12 @@ export function FunctionsTable({
       <div
         ref={containerRef}
         className={cn(
-          'min-h-0 flex-1 overflow-auto rounded-t-lg',
-          '[&_table]:bg-canvasSubtle [&_table]:min-w-[540px] [&_table]:table-fixed [&_table]:border-separate [&_table]:border-spacing-0 [&_table]:rounded-t-lg [&_table]:px-0.5',
+          // Keep the frame on the scroll viewport so loading another page never moves its edges.
+          'border-subtle mx-0.5 mb-4 min-h-0 overflow-auto rounded-md border-[0.5px] ring-2 ring-[rgb(var(--color-background-canvas-subtle))]',
+          '[&_table]:min-w-[540px] [&_table]:table-fixed [&_table]:border-separate [&_table]:border-spacing-0',
+          // The rounded seam follows the sticky header, independent of which row is visible.
+          '[&_thead]:after:pointer-events-none [&_thead]:after:absolute [&_thead]:after:inset-x-0 [&_thead]:after:top-full [&_thead]:after:h-1.5',
+          '[&_thead]:after:border-subtle [&_thead]:after:rounded-t-md [&_thead]:after:border-t-[0.5px] [&_thead]:after:ring-8 [&_thead]:after:ring-[rgb(var(--color-background-canvas-subtle))] [&_thead]:after:[clip-path:inset(0)]',
           '[&_thead]:bg-canvasSubtle [&_th]:whitespace-normal [&_th]:text-sm [&_th]:font-normal [&_th]:leading-4 [&_thead_tr]:h-10',
           '[&_td]:px-2 lg:[&_td]:px-3 [&_th]:px-2 lg:[&_th]:px-3',
           // Keep each trigger accessible when several pills share a narrow cell.
@@ -195,18 +199,7 @@ export function FunctionsTable({
           '[&_td>span]:max-w-full [&_td_a]:min-w-0',
           '[&_th:first-child]:w-[25%] [&_th:nth-child(2)]:w-[26%] [&_th:nth-child(3)]:w-[17%] [&_th:nth-child(4)]:w-[14%]',
           '[&_td]:bg-canvasBase [&_tr[role=link]:hover_td]:bg-canvasSubtle',
-          '[&_td]:border-light [&_td:first-child]:border-l-[0.5px] [&_td:last-child]:border-r-[0.5px] [&_td]:border-b',
-          '[&_td:first-child]:border-l-subtle [&_td:last-child]:border-r-subtle',
-          '[&_tbody_tr:first-child_td]:border-t-subtle [&_tbody_tr:first-child_td]:border-t-[0.5px]',
-          '[&_tbody_tr:first-child_td:first-child]:rounded-tl-md [&_tbody_tr:first-child_td:last-child]:rounded-tr-md',
-          // Only close the panel once the last page has loaded.
-          !hasNextPage &&
-            !isPending &&
-            cn(
-              '[&_table]:rounded-b-lg [&_table]:pb-0.5',
-              '[&_tbody_tr:last-child_td]:border-b-subtle [&_tbody_tr:last-child_td]:border-b-[0.5px]',
-              '[&_tbody_tr:last-child_td:first-child]:rounded-bl-md [&_tbody_tr:last-child_td:last-child]:rounded-br-md'
-            ),
+          '[&_td]:border-light [&_tbody_tr:last-child_td]:border-b-0 [&_td]:border-b',
           '[&_td[colspan]]:pb-12'
         )}
       >
@@ -242,7 +235,7 @@ export function FunctionsTable({
           root={containerRef.current}
         />
         {!hasNextPage && hasFunctionsData && isScrollable && !isFetchingNextPage && !isFetching && (
-          <div className="flex flex-col items-center pb-4 pt-8">
+          <div className="border-light flex items-center justify-center gap-2 border-t py-3">
             <p className="text-muted text-sm">No additional functions found.</p>
             <Button
               label="Back to top"
@@ -253,7 +246,7 @@ export function FunctionsTable({
           </div>
         )}
         {isFetchingNextPage && (
-          <div className="flex flex-col items-center">
+          <div className="border-light flex items-center justify-center border-t py-3">
             <Button appearance="outlined" label="loading" loading={true} />
           </div>
         )}
