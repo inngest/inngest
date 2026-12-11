@@ -1,5 +1,3 @@
-import { staticSlugs } from '@/utils/environments';
-
 import { EmptyOnboardingCard } from '@/components/Apps/EmptyAppsCard';
 import { SkeletonCard } from '@inngest/components/Apps/AppCard';
 import { createFileRoute } from '@tanstack/react-router';
@@ -8,7 +6,8 @@ import AppFAQ from '@/components/Apps/AppFAQ';
 import { Apps } from '@/components/Apps/Apps';
 import { StatusMenu } from '@/components/Apps/StatusMenu';
 
-import { getProdApps } from '@/queries/server/apps';
+import { useAppsEmptyState } from '@/components/Apps/useAppsEmptyState';
+import { ComputeAppsEmptyState } from '@/components/Apps/ComputeAppsEmptyState';
 import { pathCreator } from '@/utils/urls';
 import { Button } from '@inngest/components/Button';
 import { Header } from '@inngest/components/Header/Header';
@@ -17,45 +16,34 @@ import { AppInfo } from './route';
 
 export type AppsSearchParams = {
   archived?: string;
+  preview?: 'compute';
 };
 
 export const Route = createFileRoute('/_authed/env/$envSlug/apps/')({
   component: AppsPage,
   validateSearch: (search: Record<string, unknown>): AppsSearchParams => {
     return {
+      preview:
+        import.meta.env.VITE_VERCEL_ENV === 'preview' &&
+        search.preview === 'compute'
+          ? 'compute'
+          : undefined,
       archived: search?.archived as string | undefined,
     };
-  },
-  loader: async () => {
-    try {
-      const response = await getProdApps();
-      if (!response) {
-        // In case of data fetching error, we don't wanna fail the page here
-        return { hasProductionApps: true, isLoading: false };
-      }
-      const { apps, unattachedSyncs } = response.environment;
-      const hasAppsOrUnattachedSyncs =
-        apps.length > 0 || unattachedSyncs.length > 0;
-      return {
-        hasProductionApps: hasAppsOrUnattachedSyncs,
-        isLoading: false,
-      };
-    } catch (error) {
-      console.error('Error fetching production apps', error);
-      return { hasProductionApps: false, isLoading: false };
-    }
   },
 });
 
 function AppsPage() {
-  const { hasProductionApps = false, isLoading = true } = Route.useLoaderData();
-  const { archived: archivedParam } = Route.useSearch();
+  const { archived: archivedParam, preview } = Route.useSearch();
   const { envSlug } = Route.useParams();
-
   const isArchived = archivedParam === 'true';
+  const { isLoading, displayOnboarding, compute } = useAppsEmptyState(
+    envSlug,
+    isArchived,
+  );
 
-  const displayOnboarding =
-    envSlug === staticSlugs.production && !hasProductionApps;
+  const reviewingCompute =
+    preview === 'compute' && displayOnboarding && !isArchived;
 
   return (
     <>
@@ -74,7 +62,11 @@ function AppsPage() {
           )
         }
       />
-      <div className="bg-canvasBase mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 pb-4 pt-16">
+      <div
+        className={`bg-canvasBase mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 pb-4 ${
+          reviewingCompute || compute ? 'pt-12' : 'pt-16'
+        }`}
+      >
         {isLoading ? (
           <div className="mb-4 flex items-center justify-center">
             <div className="mt-[50px] w-full max-w-4xl">
@@ -83,7 +75,13 @@ function AppsPage() {
           </div>
         ) : (
           <>
-            {displayOnboarding ? (
+            {reviewingCompute || compute ? (
+              <ComputeAppsEmptyState
+                key={reviewingCompute ? 'preview' : compute?.accountID}
+                envSlug={envSlug}
+                tracking={reviewingCompute ? undefined : compute ?? undefined}
+              />
+            ) : displayOnboarding ? (
               <>
                 <EmptyOnboardingCard />
                 <AppFAQ />
