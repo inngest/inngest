@@ -970,3 +970,36 @@ type SessionRunsConnection {
   # Every run in the session for the time range, across all pages.
   totalCount: Int!
 }
+
+input ScoreFilter {
+  timeRange: TimeRangeInput!
+}
+
+enum ScoreKind {
+  NUMERIC
+  BOOLEAN
+}
+
+type Score {
+  name: String!
+  kind: ScoreKind!
+}
+
+type ScoreSeries {
+  scoreName: String!
+  kind: ScoreKind!
+  bucketSeconds: Int!
+  buckets: [ScoreBucket!]!
+}
+
+type ScoreBucket {
+  bucketStart: Time!
+  runCount: Int!
+  avg: Float
+  max: Float
+  p50: Float
+  p90: Float
+  p99: Float
+  trueCount: Int
+  falseCount: Int
+}
