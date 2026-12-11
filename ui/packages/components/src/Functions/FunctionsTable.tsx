@@ -51,7 +51,7 @@ export function FunctionsTable({
   apps?: Option[];
 }) {
   const navigate = useNavigate();
-  const columns = useColumns({ pathCreator, getFunctionVolume });
+  const columns = useColumns({ pathCreator, getFunctionVolume, fitToWidth: true });
 
   const [filteredStatus, setFilteredStatus, removeFilteredStatus] = useSearchParam('archived');
   const archived = filteredStatus === 'true';
@@ -160,13 +160,13 @@ export function FunctionsTable({
   }
 
   return (
-    <div className="bg-canvasBase text-basis no-scrollbar flex flex-1 flex-col overflow-hidden focus-visible:outline-none">
-      <div className="bg-canvasBase sticky top-0 z-10 mx-3 flex h-11 items-center gap-1.5">
+    <div className="bg-canvasBase text-basis no-scrollbar flex min-w-0 flex-1 flex-col overflow-hidden px-4 focus-visible:outline-none lg:px-6">
+      <div className="bg-canvasBase sticky top-0 z-10 flex flex-wrap items-center gap-2 py-4">
         <Search
           name="search"
           placeholder="Search by function name"
           value={searchInput}
-          className="w-[182px]"
+          className="w-56"
           onUpdate={(value) => {
             setSearchInput(value);
             debouncedSearch();
@@ -185,16 +185,28 @@ export function FunctionsTable({
       <div
         ref={containerRef}
         className={cn(
-          'mx-3 mt-2.5 flex-1 overflow-y-auto',
-          '[&_table]:bg-canvasSubtle [&_table]:border-separate [&_table]:border-spacing-0 [&_table]:rounded-lg [&_table]:p-0.5',
-          '[&_thead]:bg-canvasSubtle [&_th]:text-sm [&_th]:font-normal [&_thead_tr]:h-10',
+          'min-h-0 flex-1 overflow-auto rounded-t-lg',
+          '[&_table]:bg-canvasSubtle [&_table]:min-w-[540px] [&_table]:table-fixed [&_table]:border-separate [&_table]:border-spacing-0 [&_table]:rounded-t-lg [&_table]:px-0.5',
+          '[&_thead]:bg-canvasSubtle [&_th]:whitespace-normal [&_th]:text-sm [&_th]:font-normal [&_th]:leading-4 [&_thead_tr]:h-10',
+          '[&_td]:px-2 lg:[&_td]:px-3 [&_th]:px-2 lg:[&_th]:px-3',
+          // Keep each trigger accessible when several pills share a narrow cell.
+          '[&_td:nth-child(2)>div>div]:grow [&_td:nth-child(2)>div>div]:basis-16 [&_td:nth-child(2)>div]:flex-wrap [&_td:nth-child(2)]:py-1.5 [&_td:nth-child(2)_a]:w-fit [&_td:nth-child(2)_a]:max-w-full',
+          // Reserve space for the metrics so long names and newly loaded rows cannot widen the table.
+          '[&_td>span]:max-w-full [&_td_a]:min-w-0',
+          '[&_th:first-child]:w-[25%] [&_th:nth-child(2)]:w-[26%] [&_th:nth-child(3)]:w-[17%] [&_th:nth-child(4)]:w-[14%]',
           '[&_td]:bg-canvasBase [&_tr[role=link]:hover_td]:bg-canvasSubtle',
           '[&_td]:border-light [&_td:first-child]:border-l-[0.5px] [&_td:last-child]:border-r-[0.5px] [&_td]:border-b',
           '[&_td:first-child]:border-l-subtle [&_td:last-child]:border-r-subtle',
           '[&_tbody_tr:first-child_td]:border-t-subtle [&_tbody_tr:first-child_td]:border-t-[0.5px]',
-          '[&_tbody_tr:last-child_td]:border-b-subtle [&_tbody_tr:last-child_td]:border-b-[0.5px]',
           '[&_tbody_tr:first-child_td:first-child]:rounded-tl-md [&_tbody_tr:first-child_td:last-child]:rounded-tr-md',
-          '[&_tbody_tr:last-child_td:first-child]:rounded-bl-md [&_tbody_tr:last-child_td:last-child]:rounded-br-md',
+          // Only close the panel once the last page has loaded.
+          !hasNextPage &&
+            !isPending &&
+            cn(
+              '[&_table]:rounded-b-lg [&_table]:pb-0.5',
+              '[&_tbody_tr:last-child_td]:border-b-subtle [&_tbody_tr:last-child_td]:border-b-[0.5px]',
+              '[&_tbody_tr:last-child_td:first-child]:rounded-bl-md [&_tbody_tr:last-child_td:last-child]:rounded-br-md'
+            ),
           '[&_td[colspan]]:pb-12'
         )}
       >

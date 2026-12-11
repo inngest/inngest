@@ -61,9 +61,11 @@ function FailureRateCell({
 }
 
 function UsageCell({
+  fitToWidth,
   functionID,
   getFunctionVolume,
 }: {
+  fitToWidth: boolean;
   functionID: string;
   getFunctionVolume: React.ComponentProps<typeof FunctionsTable>['getFunctionVolume'];
 }) {
@@ -74,7 +76,7 @@ function UsageCell({
 
   return (
     <div className="flex items-center">
-      <div className="w-16">
+      <div className={fitToWidth ? 'w-14 shrink-0' : 'w-16'}>
         <NumberCell
           value={data.usage.totalVolume}
           term={data.usage.totalVolume === 1 ? 'run' : 'runs'}
@@ -82,8 +84,11 @@ function UsageCell({
       </div>
       <Tooltip delayDuration={1000}>
         <TooltipTrigger asChild>
-          <div className="[&_*]:cursor-pointer">
-            <MiniStackedBarChart data={data.usage.dailyVolumeSlots} />
+          <div className={cn('[&_*]:cursor-pointer', fitToWidth && 'min-w-0 max-w-40 flex-1')}>
+            <MiniStackedBarChart
+              className={fitToWidth ? 'w-full' : undefined}
+              data={data.usage.dailyVolumeSlots}
+            />
           </div>
         </TooltipTrigger>
         <TooltipContent className="space-y-2 p-3 text-xs" side="bottom">
@@ -116,7 +121,9 @@ function StatusIcon({ label, children }: { label: string; children: React.ReactN
 export function useColumns({
   pathCreator,
   getFunctionVolume,
+  fitToWidth = false,
 }: {
+  fitToWidth?: boolean;
   pathCreator: React.ComponentProps<typeof FunctionsTable>['pathCreator'];
   getFunctionVolume: React.ComponentProps<typeof FunctionsTable>['getFunctionVolume'];
 }) {
@@ -127,7 +134,7 @@ export function useColumns({
         const { isPaused, isArchived, isDraining } = row.original;
 
         return (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2" title={fitToWidth ? name : undefined}>
             <div
               className={cn(
                 'mx-1 h-2.5 w-2.5 shrink-0 rounded-full',
@@ -229,7 +236,13 @@ export function useColumns({
     columnHelper.accessor('usage', {
       cell: (info) => {
         const functionID = info.row.original.id;
-        return <UsageCell functionID={functionID} getFunctionVolume={getFunctionVolume} />;
+        return (
+          <UsageCell
+            fitToWidth={fitToWidth}
+            functionID={functionID}
+            getFunctionVolume={getFunctionVolume}
+          />
+        );
       },
       header: () => (
         <div className="flex items-center gap-1">
