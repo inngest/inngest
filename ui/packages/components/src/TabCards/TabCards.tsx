@@ -31,9 +31,13 @@ const TabButton = forwardRef<
 const TabList = forwardRef<
   React.ElementRef<typeof TabsPrimitive.List>,
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.List>
->(({ children, ...props }, ref) => {
+>(({ children, className, ...props }, ref) => {
   return (
-    <TabsPrimitive.List ref={ref} className="mb-4 flex items-center gap-1.5" {...props}>
+    <TabsPrimitive.List
+      ref={ref}
+      className={cn('mb-4 flex items-center gap-1.5', className)}
+      {...props}
+    >
       {children}
     </TabsPrimitive.List>
   );

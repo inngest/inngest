@@ -1,8 +1,8 @@
 import { useEffect } from 'react';
 import { useOrganization } from '@clerk/tanstack-react-start';
 import { useQuery } from '@tanstack/react-query';
-import { useClient, useQuery as useGraphQLQuery } from 'urql';
-import { ComputeVerificationDocument } from '@/components/ComputeVerification/operations';
+import { useClient } from 'urql';
+import { useComputeAccessState } from './useComputeAccess';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { GetProductionAppsDocument } from '@/components/Onboarding/data';
 import { staticSlugs } from '@/utils/environments';
@@ -32,25 +32,11 @@ export function useAppsEmptyState(envSlug: string, isArchived: boolean) {
   });
   const displayOnboarding =
     isProduction && inventory.isSuccess && inventory.data;
-  const checkAccess =
-    displayOnboarding && !isArchived && typeof accountID === 'string';
-  const [access] = useGraphQLQuery({
-    query: ComputeVerificationDocument,
-    pause: !checkAccess,
-    requestPolicy: 'network-only',
-  });
-  const account = access.data?.account;
-  const status = account?.computeVerification?.status;
-  const compute =
-    checkAccess &&
-    !access.fetching &&
-    !access.error &&
-    account?.id === accountID &&
-    (status === 'REQUIRED' || status === 'VERIFIED')
-      ? { accountID: account.id, status }
-      : null;
-  const isLoading =
-    (isProduction && inventory.isPending) || (checkAccess && !!access.fetching);
+  const { compute, isPending } = useComputeAccessState(
+    displayOnboarding && !isArchived,
+    accountID,
+  );
+  const isLoading = (isProduction && inventory.isPending) || isPending;
 
   const { refetch } = inventory;
   const shouldPoll = Boolean(compute);
