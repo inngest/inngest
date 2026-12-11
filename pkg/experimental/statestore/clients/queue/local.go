@@ -446,6 +446,12 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 		defer wallTimer.Stop()
 	}
 
+	var hasMatPending func() bool
+	if b.shard != nil {
+		hasMatPending = b.shard.HasMaterializablePendingFinalizes
+	} else {
+		hasMatPending = b.table.HasMaterializablePendingFinalizes
+	}
 	deps := queueengine.ClaimWorkDeps{
 		Clock: b.clk,
 		Hub:   b.hub,
@@ -455,8 +461,9 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 			}
 			return fn(b.table)
 		},
-		Margin:      -1, // local in-process call needs no network reply margin
-		WallAbortCh: wallAbortCh,
+		HasMaterializablePendingFinalizes: hasMatPending,
+		Margin:                            -1, // local in-process call needs no network reply margin
+		WallAbortCh:                       wallAbortCh,
 	}
 	if req.Timeout > stqueue.MaxClaimWorkParkSlice {
 		deps.MaxParkSlice = req.Timeout

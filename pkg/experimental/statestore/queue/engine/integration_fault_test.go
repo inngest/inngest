@@ -165,9 +165,9 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 	if st.InProgCount != o.inProgCount() {
 		t.Fatalf("%s: InProgCount mismatch: table=%d oracle=%d", label, st.InProgCount, o.inProgCount())
 	}
-	if st.BacklogSize != st.HotItemCount+st.L0ItemCount+st.ColdItemCount {
-		t.Fatalf("%s: BacklogSize %d != hot(%d)+l0(%d)+cold(%d)",
-			label, st.BacklogSize, st.HotItemCount, st.L0ItemCount, st.ColdItemCount)
+	if st.BacklogSize != st.HotItemCount+st.L0ItemCount+st.ColdItemCount+st.PendingFinalizeCount {
+		t.Fatalf("%s: BacklogSize %d != hot(%d)+l0(%d)+cold(%d)+pendingFin(%d)",
+			label, st.BacklogSize, st.HotItemCount, st.L0ItemCount, st.ColdItemCount, st.PendingFinalizeCount)
 	}
 	for ptr, seq := range o.sequential {
 		if seq && o.inProgForPointer(ptr) > 1 {

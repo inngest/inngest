@@ -300,8 +300,14 @@ func TestFinalizeApplySafety_SpecWithoutChunkAllocFailureStagesPending(t *testin
 	if got := tbl.PendingFinalizeCount(); got != 1 {
 		t.Fatalf("PendingFinalizeCount = %d, want 1", got)
 	}
-	if got := finalizeJobCount(t, tbl, runID); got != 0 {
-		t.Fatalf("materialized finalize jobs = %d, want 0 while pending", got)
+	if got := tbl.FinalizePoolAllocatedBytes(); got != 0 {
+		t.Fatalf("FinalizePoolAllocatedBytes = %d, want 0 while pending", got)
+	}
+	if st := tbl.Stats(); st.HotItemCount != 0 || st.PendingFinalizeCount != 1 || st.BacklogSize != 1 {
+		t.Fatalf("Stats while pending = %+v, want hot=0 pendingFin=1 backlog=1", st)
+	}
+	if got := finalizeJobCount(t, tbl, runID); got != 1 {
+		t.Fatalf("logical finalize jobs via GetItem = %d, want 1 while pending", got)
 	}
 	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
 		t.Fatalf("VerifyRunTrackerInvariants while pending: %v", err)

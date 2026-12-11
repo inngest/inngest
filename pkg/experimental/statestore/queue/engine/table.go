@@ -182,6 +182,9 @@ func (ps *pointerState) releaseInProgLocked(e *InProgEntry) {
 // gauge and from its client's active count.  the caller locks cmu.
 func (t *Table) releaseInProgCountsLocked(e *InProgEntry) {
 	t.inProgCount.Add(-1)
+	if e.Flags&queue.ItemFlagFinalize != 0 {
+		t.inProgFinCount.Add(-1)
+	}
 	if e.ClientIDLen > 0 {
 		t.bufferTelemetryLocked([16]byte{}, 0, 0, e.clientKey(), -1)
 	}
@@ -577,6 +580,11 @@ type Table struct {
 	coldItemCount     atomic.Int64
 	inTransitCount    atomic.Int64
 	inProgCount       atomic.Int64
+	hotFinCount       atomic.Int64
+	l0FinCount        atomic.Int64
+	inProgFinCount    atomic.Int64
+	hotFinMinAtMS     atomic.Int64
+	hotFinHeap        hotFinMinHeap // guarded by cmu; tracks min hw AtMS across active FinalizePointers
 	readyPointerCount atomic.Int64
 	readyRemoveGen    atomic.Uint64
 
@@ -723,6 +731,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 	t.currentSpillEpoch.Store(1)
 	t.maxStagedEpoch = 1
+	t.hotFinMinAtMS.Store(math.MaxInt64)
 	t.applyCond = sync.NewCond(&t.cmu)
 	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
 	t.runs.onCorrupt = t.recordRunTrackerAnomaly
@@ -826,11 +835,149 @@ func (t *Table) PendingFinalizeCount() int {
 	return t.pendingFinalizes.Len()
 }
 
-// HasMaterializablePendingFinalizes reports without taking any lock whether at
-// least one pending finalize job is staged and the finalize slab pool has room
-// for at least one 64-byte slot.
+// HasMaterializablePendingFinalizes reports without taking Table.cmu whether
+// at least one pending finalize job is ready to materialize either into a free
+// 64-byte finalize pool slot or via the single anti-starvation progress slot
+// when all materialized finalize jobs are sleeping future retries.
 func (t *Table) HasMaterializablePendingFinalizes() bool {
-	return t.pendingFinalizes.Len() > 0 && t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes()
+	if t.closed.Load() || t.pendingFinalizes.Len() == 0 {
+		return false
+	}
+	if t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes() {
+		return true
+	}
+	if t.inProgFinCount.Load() != 0 {
+		return false
+	}
+	nowMS := t.EffectiveNowMS(t.clock.NowMS())
+	hotFin := t.hotFinCount.Load()
+	if hotFin > 0 {
+		if t.hotFinMinAtMS.Load() <= nowMS {
+			return false
+		}
+	} else if t.l0FinCount.Load() == 0 {
+		return false
+	}
+	pe, ok := t.pendingFinalizes.PeekFront()
+	return ok && pe.AtMS <= nowMS
+}
+
+type hotFinHeapEntry struct {
+	ptr     queue.PointerKey
+	minAtMS int64
+}
+
+type hotFinMinHeap struct {
+	items []hotFinHeapEntry
+	idx   map[queue.PointerKey]int
+}
+
+func (h *hotFinMinHeap) Upsert(ptr queue.PointerKey, minAtMS int64) {
+	if h.idx == nil {
+		h.idx = make(map[queue.PointerKey]int)
+	}
+	if i, ok := h.idx[ptr]; ok {
+		old := h.items[i].minAtMS
+		if old == minAtMS {
+			return
+		}
+		h.items[i].minAtMS = minAtMS
+		if minAtMS < old {
+			h.siftUp(i)
+		} else {
+			h.siftDown(i)
+		}
+		return
+	}
+	i := len(h.items)
+	h.items = append(h.items, hotFinHeapEntry{ptr: ptr, minAtMS: minAtMS})
+	h.idx[ptr] = i
+	h.siftUp(i)
+}
+
+func (h *hotFinMinHeap) Remove(ptr queue.PointerKey) {
+	if h.idx == nil {
+		return
+	}
+	i, ok := h.idx[ptr]
+	if !ok {
+		return
+	}
+	last := len(h.items) - 1
+	delete(h.idx, ptr)
+	if i != last {
+		h.items[i] = h.items[last]
+		h.idx[h.items[i].ptr] = i
+	}
+	h.items[last] = hotFinHeapEntry{}
+	h.items = h.items[:last]
+	if i < len(h.items) {
+		h.siftUp(i)
+		h.siftDown(i)
+	}
+}
+
+func (h *hotFinMinHeap) MinAtMS() int64 {
+	if len(h.items) == 0 {
+		return math.MaxInt64
+	}
+	return h.items[0].minAtMS
+}
+
+func (h *hotFinMinHeap) Clear() {
+	clear(h.items)
+	h.items = h.items[:0]
+	clear(h.idx)
+}
+
+func (h *hotFinMinHeap) siftUp(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if h.items[p].minAtMS <= h.items[i].minAtMS {
+			break
+		}
+		h.swap(i, p)
+		i = p
+	}
+}
+
+func (h *hotFinMinHeap) siftDown(i int) {
+	n := len(h.items)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if r := l + 1; r < n && h.items[r].minAtMS < h.items[l].minAtMS {
+			smallest = r
+		}
+		if h.items[i].minAtMS <= h.items[smallest].minAtMS {
+			break
+		}
+		h.swap(i, smallest)
+		i = smallest
+	}
+}
+
+func (h *hotFinMinHeap) swap(i, j int) {
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+	h.idx[h.items[i].ptr] = i
+	h.idx[h.items[j].ptr] = j
+}
+
+// syncHotFinPointerLocked updates the hot finalize min-AtMS heap after a
+// FinalizePointer's hw changes. Caller locks cmu and st.mu.
+func (t *Table) syncHotFinPointerLocked(ps *pointerState) {
+	if !queue.IsFinalizePointer(ps.ptr) {
+		return
+	}
+	if e, ok := ps.hw.PeekMin(); ok {
+		t.hotFinHeap.Upsert(ps.ptr, e.AtMS)
+	} else {
+		t.hotFinHeap.Remove(ps.ptr)
+	}
+	t.hotFinMinAtMS.Store(t.hotFinHeap.MinAtMS())
 }
 
 // FinalizeRearmCount returns the number of times a finalize job F was acked

@@ -600,6 +600,8 @@ func (t *Table) insertPromotedL0StripeChunk(
 		promoted    int
 		l0Dec       int64
 		hotInc      int64
+		l0FinDec    int64
+		hotFinInc   int64
 		backlogDec  int64
 		needsPrune  bool
 		toFree      []ArenaHandle
@@ -639,6 +641,10 @@ func (t *Table) insertPromotedL0StripeChunk(
 			ps.l0Count--
 		}
 		l0Dec++
+		isFin := claimedEnt.Entry.Flags&queue.ItemFlagFinalize != 0
+		if isFin {
+			l0FinDec++
+		}
 
 		_, _, stillTracked := t.tracker.GetByItem(claimedEnt.Entry.ItemIDHash)
 		canceled := !stillTracked
@@ -670,6 +676,9 @@ func (t *Table) insertPromotedL0StripeChunk(
 			continue
 		}
 		hotInc++
+		if isFin {
+			hotFinInc++
+		}
 		promoted++
 		t.tracker.UpdateItem(claimedEnt.Entry.ItemIDHash, func(ref *JobRef) {
 			ref.StateFlags = jobFlagInHot
@@ -682,6 +691,12 @@ func (t *Table) insertPromotedL0StripeChunk(
 	if hotInc != 0 {
 		t.hotItemCount.Add(hotInc)
 	}
+	if l0FinDec != 0 {
+		t.l0FinCount.Add(-l0FinDec)
+	}
+	if hotFinInc != 0 {
+		t.hotFinCount.Add(hotFinInc)
+	}
 	t.trackerMu.Unlock()
 
 	for _, h := range toFree {
@@ -691,6 +706,7 @@ func (t *Table) insertPromotedL0StripeChunk(
 		t.backlogSize.Add(-backlogDec)
 	}
 	for _, ps := range touchedList {
+		t.syncHotFinPointerLocked(ps)
 		t.updatePointerReadinessLocked(ps, &events)
 		if needsPrune {
 			t.maybePrunePointerLocked(st, ps)

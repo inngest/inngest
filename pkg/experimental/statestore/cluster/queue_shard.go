@@ -298,6 +298,12 @@ func (s *QueueShard) Table() *queueengine.Table {
 	return s.shard.Table()
 }
 
+// HasMaterializablePendingFinalizes reports without acquiring shard locks
+// whether the active Table has pending finalize jobs ready to materialize.
+func (s *QueueShard) HasMaterializablePendingFinalizes() bool {
+	return s.shard.HasMaterializablePendingFinalizes()
+}
+
 // ReadyHub returns the *queueengine.ReadyHub attached to this queue shard.
 func (s *QueueShard) ReadyHub() *queueengine.ReadyHub {
 	return s.hub

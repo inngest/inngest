@@ -320,10 +320,11 @@ type QueueStats struct {
 	InProgCount        int64
 	ReadyPointerCount  int64
 	ParkedPointerCount int64
-	HotItemCount       int64
-	L0ItemCount        int64
-	ColdItemCount      int64
-	AllocatedHotChunks int64
+	HotItemCount         int64
+	L0ItemCount          int64
+	ColdItemCount        int64
+	PendingFinalizeCount int64
+	AllocatedHotChunks   int64
 	AllocatedHotBytes  int64
 	AdaptiveKHot       int
 	OverlayBytes       int64

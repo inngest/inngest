@@ -884,6 +884,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			matFinGIDs[gid] = struct{}{}
 			return nil
 		}
+		if queue.IsFinalizePointer(ptr) || queue.IsFinalizeItemID(itemID) || queue.IsFinalizeItemKey(gid, itemIDHash) {
+			return fmt.Errorf("statestore/queue: non-finalize item uses finalize pointer or item ID: %w", errBadCheckpoint)
+		}
 		totalArenaNeeded += arenaChunkBytes(packedItemSize(itemID, ck, pl))
 		return nil
 	}
@@ -912,6 +915,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		}
 		if len(snap.PendingFinalizes) > 0 {
 			seenPF := make(map[[16]byte]struct{}, len(snap.PendingFinalizes))
+			var zero [16]byte
 			for i := range snap.PendingFinalizes {
 				pe := &snap.PendingFinalizes[i]
 				gid := pe.GroupID
@@ -927,8 +931,21 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 					return fmt.Errorf("statestore/queue: pendingFinalize groupID %x is not a Finalizing tracked run: %w", gid, errBadCheckpoint)
 				}
 				run := probe.runAt(rIdx)
-				if probe.scopeAt(run.ScopeIdx).Scope != pe.Scope {
+				runScope := probe.scopeAt(run.ScopeIdx).Scope
+				if runScope.L4 != pe.Scope.L4 ||
+					(pe.Scope.L1 != zero && runScope.L1 != zero && pe.Scope.L1 != runScope.L1) ||
+					(pe.Scope.L2 != zero && runScope.L2 != zero && pe.Scope.L2 != runScope.L2) ||
+					(pe.Scope.L3 != zero && runScope.L3 != zero && pe.Scope.L3 != runScope.L3) {
 					return fmt.Errorf("statestore/queue: pendingFinalize groupID %x scope mismatch: %w", gid, errBadCheckpoint)
+				}
+				if pe.Scope.L1 == zero {
+					pe.Scope.L1 = runScope.L1
+				}
+				if pe.Scope.L2 == zero {
+					pe.Scope.L2 = runScope.L2
+				}
+				if pe.Scope.L3 == zero {
+					pe.Scope.L3 = runScope.L3
 				}
 			}
 		}
@@ -1034,6 +1051,11 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.coldItemCount.Store(0)
 	t.inTransitCount.Store(0)
 	t.inProgCount.Store(0)
+	t.hotFinCount.Store(0)
+	t.l0FinCount.Store(0)
+	t.inProgFinCount.Store(0)
+	t.hotFinHeap.Clear()
+	t.hotFinMinAtMS.Store(math.MaxInt64)
 	t.scavengeDropped.Store(0)
 	t.readyPointerCount.Store(0)
 	t.checkpointLSN.Store(0)
@@ -1068,39 +1090,19 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			}
 		}
 	}
-	allocRestoreItem := func(flags uint16, itemID, ck, pl []byte) (ArenaHandle, uint32, error) {
+	allocRestoreForceItem := func(flags uint16, itemID, ck, pl []byte) (ArenaHandle, uint32, error) {
 		if flags&queue.ItemFlagFinalize != 0 {
 			return t.arena.AllocPackedFinalizeItemForce(itemID)
 		}
 		return t.arena.AllocPackedItem(itemID, ck, pl)
 	}
-	for i := range snap.HeadItems {
-		it := &snap.HeadItems[i]
-		h, encLen, err := allocRestoreItem(it.Flags, it.ItemID, it.ConstraintKeys, it.Payload)
-		if err != nil {
-			freeAllPreAlloc()
-			if errors.Is(err, errArenaOutOfMemory) {
-				return queue.ErrArenaFull
-			}
-			return err
-		}
-		headHandles[i] = allocSlot{h: h, encLen: encLen}
-	}
-	for i := range snap.L0Items {
-		it := &snap.L0Items[i]
-		h, encLen, err := allocRestoreItem(it.Flags, it.ItemID, it.ConstraintKeys, it.Payload)
-		if err != nil {
-			freeAllPreAlloc()
-			if errors.Is(err, errArenaOutOfMemory) {
-				return queue.ErrArenaFull
-			}
-			return err
-		}
-		l0Handles[i] = allocSlot{h: h, encLen: encLen}
-	}
+	// Allocate active InProg leases FIRST, then L0 items (requeued/future with
+	// retry metadata), then HeadItems. Unmodified unleased HeadItems finalize
+	// jobs strictly respect FinalizePoolMaxBytes and overflow into
+	// t.pendingFinalizes when the finalize pool is full.
 	for i := range snap.InProgItems {
 		ip := &snap.InProgItems[i]
-		h, encLen, err := allocRestoreItem(ip.Flags, ip.ItemID, ip.ConstraintKeys, ip.Payload)
+		h, encLen, err := allocRestoreForceItem(ip.Flags, ip.ItemID, ip.ConstraintKeys, ip.Payload)
 		if err != nil {
 			freeAllPreAlloc()
 			if errors.Is(err, errArenaOutOfMemory) {
@@ -1110,11 +1112,61 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		}
 		inProgHandles[i] = allocSlot{h: h, encLen: encLen}
 	}
+	for i := range snap.L0Items {
+		it := &snap.L0Items[i]
+		h, encLen, err := allocRestoreForceItem(it.Flags, it.ItemID, it.ConstraintKeys, it.Payload)
+		if err != nil {
+			freeAllPreAlloc()
+			if errors.Is(err, errArenaOutOfMemory) {
+				return queue.ErrArenaFull
+			}
+			return err
+		}
+		l0Handles[i] = allocSlot{h: h, encLen: encLen}
+	}
+	var overflowedHeadFin []PendingFinalizeEntry
+	materializedHeadCount := 0
+	for i := range snap.HeadItems {
+		it := &snap.HeadItems[i]
+		var (
+			h      ArenaHandle
+			encLen uint32
+			err    error
+		)
+		if it.Flags&queue.ItemFlagFinalize != 0 {
+			modified := it.Attempt > 0 || it.ScavengeCount > 0 || it.ProvisionalExpiries > 0 || it.LastMutLSN > it.EnqueueLSN
+			if modified {
+				h, encLen, err = t.arena.AllocPackedFinalizeItemForce(it.ItemID)
+			} else {
+				h, encLen, err = t.arena.AllocPackedFinalizeItem(it.ItemID)
+				if errors.Is(err, errArenaOutOfMemory) {
+					overflowedHeadFin = append(overflowedHeadFin, PendingFinalizeEntry{
+						GroupID:    it.GroupID,
+						Scope:      it.Pointer.Scope,
+						EnqueueLSN: it.EnqueueLSN,
+						AtMS:       it.AtMS,
+					})
+					continue
+				}
+			}
+		} else {
+			h, encLen, err = t.arena.AllocPackedItem(it.ItemID, it.ConstraintKeys, it.Payload)
+		}
+		if err != nil {
+			freeAllPreAlloc()
+			if errors.Is(err, errArenaOutOfMemory) {
+				return queue.ErrArenaFull
+			}
+			return err
+		}
+		headHandles[i] = allocSlot{h: h, encLen: encLen}
+		materializedHeadCount++
+	}
 
-	// 3. Pre-ensure tracker capacity (Hot + L0 + InProg only), restore
-	//    tombstones + coldSuperseded, and reconcile ColdIndex epoch state.
+	// 3. Pre-ensure tracker capacity (materialized Hot + L0 + InProg only),
+	//    restore tombstones + coldSuperseded, and reconcile ColdIndex epoch state.
 	t.trackerMu.Lock()
-	if err := t.tracker.EnsureCapacity(len(snap.HeadItems) + len(snap.L0Items) + len(snap.InProgItems)); err != nil {
+	if err := t.tracker.EnsureCapacity(materializedHeadCount + len(snap.L0Items) + len(snap.InProgItems)); err != nil {
 		t.trackerMu.Unlock()
 		freeAllPreAlloc()
 		return err
@@ -1216,7 +1268,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		ps.parked = pm.Parked
 		ps.wakeAtMS = pm.WakeAtMS
 		ps.lastUnparkedAtMS = pm.LastUnparkedAtMS
-		ps.sequential = pm.Sequential
+		if !queue.IsFinalizePointer(pm.Pointer) {
+			ps.sequential = pm.Sequential
+		}
 		if pm.Parked {
 			t.l0.SetParked(pm.Pointer, pm.WakeAtMS)
 		}
@@ -1237,6 +1291,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	// 5. Restore hot HeadWindow items.
 	for i, it := range snap.HeadItems {
 		h, encLen := headHandles[i].h, headHandles[i].encLen
+		if h == InvalidArenaHandle {
+			continue
+		}
 		headHandles[i].h = InvalidArenaHandle
 		mutLSN := it.LastMutLSN
 		if mutLSN < it.EnqueueLSN {
@@ -1259,6 +1316,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			EncodedLen:          encLen,
 		}) {
 			t.hotItemCount.Add(1)
+			if it.Flags&queue.ItemFlagFinalize != 0 {
+				t.hotFinCount.Add(1)
+				t.syncHotFinPointerLocked(ps)
+			}
 			t.backlogSize.Add(1)
 			t.trackerMu.Lock()
 			_ = t.tracker.Upsert(it.GroupID, JobRef{
@@ -1303,6 +1364,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		if added {
 			ps.l0Count++
 			t.l0ItemCount.Add(1)
+			if it.Flags&queue.ItemFlagFinalize != 0 {
+				t.l0FinCount.Add(1)
+			}
 			t.backlogSize.Add(1)
 			t.trackerMu.Lock()
 			_ = t.tracker.Upsert(it.GroupID, JobRef{
@@ -1336,6 +1400,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			ps.addProvisionalLocked(ip.LeaseExpiresAtMS)
 		}
 		t.inProgCount.Add(1)
+		if ip.Flags&queue.ItemFlagFinalize != 0 {
+			t.inProgFinCount.Add(1)
+		}
 		restoredIP := &InProgEntry{
 			Pointer:             ip.Pointer,
 			ItemIDHash:          ip.ItemIDHash,
@@ -1407,6 +1474,11 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	//    restore seenRing, runTracker (+ pendingFinalizes), scopeControl, LSN watermarks, and lease counter.
 	if err := t.runs.Restore(snap.TrackedRuns); err != nil {
 		return err
+	}
+	for _, pe := range overflowedHeadFin {
+		if t.pendingFinalizes.PushBack(pe) {
+			t.runs.SetPendingFinalize(pe.GroupID, true)
+		}
 	}
 	for _, pe := range snap.PendingFinalizes {
 		if t.pendingFinalizes.PushBack(pe) {

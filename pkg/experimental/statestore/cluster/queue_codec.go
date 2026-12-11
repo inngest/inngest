@@ -2571,7 +2571,7 @@ func DecodeQueueStatsReq(b []byte) (QueueStatsReq, error) {
 func EncodeQueueStatsResp(resp QueueStatsResp) ([]byte, error) {
 	hint := wireErrHint(resp.Err)
 	if resp.Err.Code == WireErrNone {
-		hint += 20 * 8
+		hint += 21 * 8
 	}
 	w := newBinWriter(hint)
 	w.putWireError(resp.Err)
@@ -2584,6 +2584,7 @@ func EncodeQueueStatsResp(resp QueueStatsResp) ([]byte, error) {
 		w.putInt64(s.HotItemCount)
 		w.putInt64(s.L0ItemCount)
 		w.putInt64(s.ColdItemCount)
+		w.putInt64(s.PendingFinalizeCount)
 		w.putInt64(s.AllocatedHotChunks)
 		w.putInt64(s.AllocatedHotBytes)
 		w.putInt64(int64(s.AdaptiveKHot))
@@ -2629,6 +2630,9 @@ func DecodeQueueStatsResp(b []byte) (QueueStatsResp, error) {
 			return resp, err
 		}
 		if s.ColdItemCount, err = r.getInt64(); err != nil {
+			return resp, err
+		}
+		if s.PendingFinalizeCount, err = r.getInt64(); err != nil {
 			return resp, err
 		}
 		if s.AllocatedHotChunks, err = r.getInt64(); err != nil {

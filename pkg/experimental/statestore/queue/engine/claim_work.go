@@ -342,11 +342,12 @@ func cloneClaimWorkResp(resp queue.ClaimWorkResp) queue.ClaimWorkResp {
 // ssqueue backend and the replicated cluster node handler call RunClaimWork
 // with their respective Table pinning, fence, and replay cache hooks.
 type ClaimWorkDeps struct {
-	Clock             sys.Clock
-	NowMS             func() int64 // optional; defaults to Clock.NowMS() (e.g. tbl.EffectiveNowMS(clk.NowMS()))
-	Hub               *ReadyHub
-	WithTable         func(fn func(*Table) error) error // executes ClaimBatch / Inspect under Shard.WithTable (or direct Table)
-	FenceCh           <-chan struct{}                   // optional; closed when shard is fenced
+	Clock                             sys.Clock
+	NowMS                             func() int64 // optional; defaults to Clock.NowMS() (e.g. tbl.EffectiveNowMS(clk.NowMS()))
+	Hub                               *ReadyHub
+	WithTable                         func(fn func(*Table) error) error // executes ClaimBatch / Inspect under Shard.WithTable (or direct Table)
+	HasMaterializablePendingFinalizes func() bool                       // optional lock-free check to avoid entering WithTable when no pending finalizes can materialize
+	FenceCh                           <-chan struct{}                   // optional; closed when shard is fenced
 	CheckPrimaryWrite func() error                      // optional; checked before parking and on wake
 	Replay            *ClaimWorkReplayCache             // optional; enabled when req.Seq != 0 && req.OwnerID != [16]byte{}
 	Margin            time.Duration                     // defaults to DefaultClaimWorkMargin (25ms); negative disables margin
@@ -589,17 +590,18 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			}
 		}
 
-		if err := deps.WithTable(func(tbl *Table) error {
-			if !tbl.HasMaterializablePendingFinalizes() {
+		triedMaterialize := false
+		if deps.HasMaterializablePendingFinalizes != nil && deps.HasMaterializablePendingFinalizes() {
+			triedMaterialize = true
+			if err := deps.WithTable(func(tbl *Table) error {
+				_, mErr := tbl.MaterializePendingFinalizes(256)
+				if isTerminalPromoteError(mErr) {
+					return mErr
+				}
 				return nil
+			}); err != nil {
+				return queue.ClaimWorkResp{}, err
 			}
-			_, mErr := tbl.MaterializePendingFinalizes(256)
-			if isTerminalPromoteError(mErr) {
-				return mErr
-			}
-			return nil
-		}); err != nil {
-			return queue.ClaimWorkResp{}, err
 		}
 
 		ptr, prio, nextWakeMS, snapVer, ok := deps.Hub.SelectNext(nowMS, req.LookaheadMS)
@@ -608,7 +610,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			// now before probing overflowed DRAM / cold ready index or parking.
 			promoted := 0
 			err := deps.WithTable(func(tbl *Table) error {
-				if tbl.HasMaterializablePendingFinalizes() {
+				if !triedMaterialize && tbl.HasMaterializablePendingFinalizes() {
 					n, mErr := tbl.MaterializePendingFinalizes(256)
 					promoted += n
 					if isTerminalPromoteError(mErr) {

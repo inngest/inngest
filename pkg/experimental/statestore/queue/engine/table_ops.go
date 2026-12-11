@@ -359,6 +359,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	if req.MaxItems <= 0 {
 		return queue.ClaimBatchResp{}, queue.ErrInvalidArg
 	}
+	if req.Sequential && queue.IsFinalizePointer(req.Pointer) {
+		return queue.ClaimBatchResp{}, queue.ErrInvalidArg
+	}
 	if len(req.ClientID) > queue.MaxClientIDBytes {
 		return queue.ClaimBatchResp{}, fmt.Errorf("statestore/queue: ClientID exceeds %d bytes: %w", queue.MaxClientIDBytes, queue.ErrInvalidArg)
 	}
@@ -384,7 +387,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 
 	// Materialize pending finalize jobs before inspecting an empty or sparse
 	// FinalizePointer so explicit ClaimBatch(FinalizePointer) drains smoothly.
-	if queue.IsFinalizePointer(req.Pointer) && t.PendingFinalizeCount() > 0 {
+	if queue.IsFinalizePointer(req.Pointer) && t.HasMaterializablePendingFinalizes() {
 		_, _ = t.MaterializePendingFinalizes(max(req.MaxItems, 64))
 	}
 
@@ -1763,7 +1766,7 @@ func (t *Table) MutateItemByID(ctx context.Context, req queue.MutateItemByIDReq)
 	if !req.Delete && !req.HasAtMS && !req.ResetAttempt {
 		return queue.ErrInvalidArg
 	}
-	if t.pendingFinalizes.HasItemKey(req.ItemIDHash) {
+	if req.Delete && t.pendingFinalizes.HasItemKey(req.ItemIDHash) {
 		return queue.ErrNotFound
 	}
 
@@ -1773,7 +1776,7 @@ func (t *Table) MutateItemByID(ctx context.Context, req queue.MutateItemByIDReq)
 		if err != nil {
 			return err
 		}
-		if cur.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(cur.Pointer) {
+		if req.Delete && (cur.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(cur.Pointer)) {
 			return queue.ErrNotFound
 		}
 		if req.UnleasedOnly && (cur.InProgress || cur.Location == queue.ItemLocInProg) {
@@ -1816,7 +1819,7 @@ func (t *Table) MutateItemByID(ctx context.Context, req queue.MutateItemByIDReq)
 			// bytes even if the item is currently Hot/L0 so that if it spills
 			// to Cold before commit/apply, Cold->Hot promotion never fails with
 			// unreserved ErrArenaFull.
-			if cur.Location == queue.ItemLocCold || t.cold != nil {
+			if cur.Flags&queue.ItemFlagFinalize == 0 && (cur.Location == queue.ItemLocCold || t.cold != nil) {
 				newPacked := packedItemSize(cur.ItemID, cur.ConstraintKeys, cur.Payload)
 				reservedArena, err = t.reserveArenaCapacity(newPacked)
 				if err != nil {

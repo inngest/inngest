@@ -115,6 +115,7 @@ func (t *Table) VerifyRunTrackerInvariants() error {
 	}
 
 	var hotF, l0F, inProgF int
+	minHotFinAtMS := int64(math.MaxInt64)
 	matSet := make(map[[16]byte]struct{})
 	for i := range t.stripes {
 		st := &t.stripes[i]
@@ -128,6 +129,9 @@ func (t *Table) VerifyRunTrackerInvariants() error {
 			ps.hw.ForEach(func(e hotEntry) bool {
 				if e.Flags&queue.ItemFlagFinalize != 0 {
 					hotF++
+					if e.AtMS < minHotFinAtMS {
+						minHotFinAtMS = e.AtMS
+					}
 					matSet[e.GroupID] = struct{}{}
 				}
 				return true
@@ -207,6 +211,18 @@ func (t *Table) VerifyRunTrackerInvariants() error {
 	if got := t.arena.FinalizeAllocatedBytes(); got != wantFinBytes {
 		return fmt.Errorf("finalizePoolAllocatedBytes=%d != want=%d (hotF=%d l0F=%d inProgF=%d)",
 			got, wantFinBytes, hotF, l0F, inProgF)
+	}
+	if got := t.hotFinCount.Load(); got != int64(hotF) {
+		return fmt.Errorf("hotFinCount=%d != actual=%d", got, hotF)
+	}
+	if got := t.l0FinCount.Load(); got != int64(l0F) {
+		return fmt.Errorf("l0FinCount=%d != actual=%d", got, l0F)
+	}
+	if got := t.inProgFinCount.Load(); got != int64(inProgF) {
+		return fmt.Errorf("inProgFinCount=%d != actual=%d", got, inProgF)
+	}
+	if got := t.hotFinMinAtMS.Load(); got != minHotFinAtMS {
+		return fmt.Errorf("hotFinMinAtMS=%d != actual=%d", got, minHotFinAtMS)
 	}
 	return nil
 }
@@ -440,7 +456,8 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 			}
 		}
 
-		// 3. Not tracked in Hot/L0/InProg: check inTransitCold, then ColdIndex + ColdQueueStore.
+		// 3. Not tracked in Hot/L0/InProg: check inTransitCold, pendingFinalizes
+		//    (while cmu is still held on escalated attempts), then ColdIndex + ColdQueueStore.
 		if hasInTransit {
 			mutLSN := coldItemMutLSN(&inTransit.Item)
 			if !t.tombstones.IsColdItemDead(
@@ -454,6 +471,18 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 				return storedItemFromCold(inTransit.Pointer, &inTransit.Item), mutLSN, nil
 			}
 		}
+		if pe, ok := t.pendingFinalizes.PeekByItemKey(itemIDHash); ok {
+			return queue.StoredItem{
+				Pointer:    queue.FinalizePointer(pe.Scope),
+				ItemID:     queue.FinalizeItemID(pe.GroupID),
+				ItemIDHash: itemIDHash,
+				GroupID:    pe.GroupID,
+				AtMS:       pe.AtMS,
+				EnqueueLSN: pe.EnqueueLSN,
+				Flags:      queue.ItemFlagFinalize,
+				Location:   queue.ItemLocHot,
+			}, pe.EnqueueLSN, nil
+		}
 
 		// Release cmu [18] strictly BEFORE acquiring coldGateMu [17] to obey
 		// lockrank (QueueColdGate [17] < QueueCommit [18]).
@@ -464,16 +493,19 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 			return queue.StoredItem{}, 0, coldErr
 		}
 		if !ok {
-			// If a concurrent refill moved the item out of ColdIndex into
-			// inTransitCold/HeadWindow between the tracker check above and
-			// lookupLiveColdItemErr, it is now present in tracker/inTransitCold.
-			if attempt < 5 && t.hasEverSpilled.Load() {
+			// If a concurrent refill or finalize materialization/spill moved
+			// the item between tiers while we probed unlocked, retry before
+			// concluding ErrNotFound (attempt 4 serializes under cmu).
+			if attempt < 5 && (t.hasEverSpilled.Load() || t.pendingFinalizes.Len() > 0 || t.hotFinCount.Load() > 0 || t.inProgFinCount.Load() > 0) {
 				t.trackerMu.Lock()
 				moved := t.tracker.HasItem(itemIDHash)
 				if !moved {
 					_, moved = t.inTransitCold[itemIDHash]
 				}
 				t.trackerMu.Unlock()
+				if !moved {
+					moved = t.inProg.WithEntry(itemIDHash, func(InProgEntry) {}) || t.pendingFinalizes.HasItemKey(itemIDHash)
+				}
 				if moved {
 					unlockAll()
 					runtime.Gosched()
@@ -745,6 +777,75 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 		out = append(out, storedItemFromCold(req.Pointer, &it.Item))
 	}
 	t.trackerMu.Unlock()
+
+	// 2b. Collect any matching pending finalize entries for FinalizePointer in
+	//     bounded pages so pendingFinalizes.mu is never held for an O(N) scan.
+	if queue.IsFinalizePointer(req.Pointer) && t.pendingFinalizes.Len() > 0 {
+		const pageSize = 256
+		maxPages := t.pendingFinalizes.Len()/pageSize + 4
+		var (
+			cursorGID  [16]byte
+			hasCursor  bool
+			pendingOut []PendingFinalizeEntry
+			trimLimit  = max(maxItems*2, 512)
+		)
+		for page := 0; page < maxPages; page++ {
+			entries, nextGID, hasMore := t.pendingFinalizes.SnapshotPointerPage(req.Pointer, cursorGID, hasCursor, pageSize)
+			for _, pe := range entries {
+				if queue.FinalizePointer(pe.Scope) != req.Pointer {
+					continue
+				}
+				fKey := queue.FinalizeItemKey(pe.GroupID)
+				if _, dup := seen[fKey]; dup {
+					continue
+				}
+				if !inRange(pe.AtMS) || !afterCursor(pe.AtMS, fKey) {
+					continue
+				}
+				seen[fKey] = struct{}{}
+				pendingOut = append(pendingOut, pe)
+			}
+			if len(pendingOut) > trimLimit {
+				sort.Slice(pendingOut, func(i, j int) bool {
+					if pendingOut[i].AtMS != pendingOut[j].AtMS {
+						return pendingOut[i].AtMS < pendingOut[j].AtMS
+					}
+					ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
+					kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
+					return ki.Less(kj)
+				})
+				pendingOut = pendingOut[:maxItems]
+			}
+			if !hasMore {
+				break
+			}
+			cursorGID = nextGID
+			hasCursor = true
+		}
+		if len(pendingOut) > maxItems {
+			sort.Slice(pendingOut, func(i, j int) bool {
+				if pendingOut[i].AtMS != pendingOut[j].AtMS {
+					return pendingOut[i].AtMS < pendingOut[j].AtMS
+				}
+				ki := queue.FinalizeItemKey(pendingOut[i].GroupID)
+				kj := queue.FinalizeItemKey(pendingOut[j].GroupID)
+				return ki.Less(kj)
+			})
+			pendingOut = pendingOut[:maxItems]
+		}
+		for _, pe := range pendingOut {
+			out = append(out, queue.StoredItem{
+				Pointer:    req.Pointer,
+				ItemID:     queue.FinalizeItemID(pe.GroupID),
+				ItemIDHash: queue.FinalizeItemKey(pe.GroupID),
+				GroupID:    pe.GroupID,
+				AtMS:       pe.AtMS,
+				EnqueueLSN: pe.EnqueueLSN,
+				Flags:      queue.ItemFlagFinalize,
+				Location:   queue.ItemLocHot,
+			})
+		}
+	}
 
 	// 3. Collect from Cold FIFO (Pebble 'q' or ODirect LanePriority+LaneNormal)
 	//    and Cold Wheel under coldGateMu.
@@ -3131,6 +3232,29 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 	collectTrackerAndInTransit := func() ([]queue.GroupJobSummary, map[queue.ItemKey]struct{}) {
 		var seen map[queue.ItemKey]struct{}
 		var items []queue.GroupJobSummary
+		appendPendingFin := func(pe PendingFinalizeEntry) {
+			fKey := queue.FinalizeItemKey(pe.GroupID)
+			if seen != nil {
+				if _, dup := seen[fKey]; dup {
+					return
+				}
+			} else {
+				seen = make(map[queue.ItemKey]struct{}, 1)
+			}
+			seen[fKey] = struct{}{}
+			ptr := queue.FinalizePointer(pe.Scope)
+			items = append(items, queue.GroupJobSummary{
+				ItemIDHash:  fKey,
+				PointerHash: ptr.PointerHash(),
+				Pointer:     ptr,
+				AtMS:        pe.AtMS,
+				EnqueueLSN:  pe.EnqueueLSN,
+			})
+		}
+
+		// Check pendingFinalizes before AND after trackerMu so concurrent
+		// pending <-> hw moves (both overlap-ordered) never produce a miss.
+		prePE, hasPrePE := t.pendingFinalizes.PeekByGroupID(groupID)
 
 		t.trackerMu.Lock()
 		refs := t.tracker.GetGroup(groupID)
@@ -3182,6 +3306,12 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 			}
 		}
 		t.trackerMu.Unlock()
+
+		if hasPrePE {
+			appendPendingFin(prePE)
+		} else if postPE, ok := t.pendingFinalizes.PeekByGroupID(groupID); ok {
+			appendPendingFin(postPE)
+		}
 		return items, seen
 	}
 
@@ -3268,27 +3398,29 @@ func (t *Table) ClientDeathStats() queue.ClientDeathSnapshot {
 // Stats returns exact queue accounting and resource conservation metrics.
 func (t *Table) Stats() queue.QueueStats {
 	cg, ci, cp, br, _ := t.tombstones.Counts()
+	pendingFin := int64(t.pendingFinalizes.Len())
 
 	return queue.QueueStats{
-		BacklogSize:        t.backlogSize.Load(),
-		InProgCount:        t.inProgCount.Load(),
-		ReadyPointerCount:  t.readyPointerCount.Load() + t.evictedReadyPtrCount.Load(),
-		ParkedPointerCount: t.l0.ParkedCount(),
-		HotItemCount:       t.hotItemCount.Load(),
-		L0ItemCount:        t.l0ItemCount.Load(),
-		ColdItemCount:      t.coldItemCount.Load(),
-		AllocatedHotChunks: t.arena.AllocatedChunks(),
-		AllocatedHotBytes:  t.arena.AllocatedBytes(),
-		AdaptiveKHot:       t.AdaptiveKHot(),
-		OverlayBytes:       t.overlayUsed.Load(),
-		CommittedLSN:       t.committed.Load(),
-		PersistedCommitLSN: t.persistedCommitLSN.Load(),
-		AppliedLSN:         t.appliedLSN.Load(),
-		CheckpointLSN:      t.checkpointLSN.Load(),
-		CanceledGroups:     cg,
-		CanceledItems:      ci,
-		CanceledPointers:   cp,
-		BulkCancelRules:    br,
-		ScavengeDropped:    t.scavengeDropped.Load(),
+		BacklogSize:          t.backlogSize.Load() + pendingFin,
+		InProgCount:          t.inProgCount.Load(),
+		ReadyPointerCount:    t.readyPointerCount.Load() + t.evictedReadyPtrCount.Load(),
+		ParkedPointerCount:   t.l0.ParkedCount(),
+		HotItemCount:         t.hotItemCount.Load(),
+		L0ItemCount:          t.l0ItemCount.Load(),
+		ColdItemCount:        t.coldItemCount.Load(),
+		PendingFinalizeCount: pendingFin,
+		AllocatedHotChunks:   t.arena.AllocatedChunks(),
+		AllocatedHotBytes:    t.arena.AllocatedBytes(),
+		AdaptiveKHot:         t.AdaptiveKHot(),
+		OverlayBytes:         t.overlayUsed.Load(),
+		CommittedLSN:         t.committed.Load(),
+		PersistedCommitLSN:   t.persistedCommitLSN.Load(),
+		AppliedLSN:           t.appliedLSN.Load(),
+		CheckpointLSN:        t.checkpointLSN.Load(),
+		CanceledGroups:       cg,
+		CanceledItems:        ci,
+		CanceledPointers:     cp,
+		BulkCancelRules:      br,
+		ScavengeDropped:      t.scavengeDropped.Load(),
 	}
 }

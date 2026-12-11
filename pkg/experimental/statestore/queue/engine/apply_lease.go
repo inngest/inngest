@@ -38,8 +38,8 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	ps := st.ptrs[m.Pointer]
 	var evictedMeta ColdPointerMeta
 	hasEvictedMeta := false
-	isSequential := m.Sequential
 	isFinalizeClaim := queue.IsFinalizePointer(m.Pointer) || m.Flags&queue.ItemFlagFinalize != 0
+	isSequential := m.Sequential && !isFinalizeClaim
 	if ps == nil && !isFinalizeClaim {
 		// Follower/WAL replay path: the leader may have promoted an item from
 		// an evicted Cold Wheel pointer and claimed it while this follower still
@@ -77,10 +77,12 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			}
 		}
 	} else if ps != nil {
-		if m.Sequential {
-			ps.sequential = true
+		if !isFinalizeClaim {
+			if m.Sequential {
+				ps.sequential = true
+			}
+			isSequential = ps.sequential
 		}
-		isSequential = ps.sequential
 		// Re-check parking, scope pause, and sequential exclusivity at commit/apply
 		// time (guards against racing ParkBucket, PauseScope, or competing ClaimBatch).
 		if ps.parked || t.scopeCtrl.IsPointerPaused(m.Pointer) {
@@ -88,7 +90,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			freePreAlloc()
 			return nil
 		}
-		if ps.sequential && ps.inProgCount > 0 {
+		if isSequential && ps.inProgCount > 0 {
 			st.mu.Unlock()
 			freePreAlloc()
 			return nil
@@ -118,7 +120,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			freePreAlloc()
 			return nil
 		}
-		if ps.sequential {
+		if isSequential {
 			minEntry, hasMin := ps.hw.PeekMin()
 			if !hasMin || minEntry.ItemIDHash != m.ItemIDHash {
 				st.mu.Unlock()
@@ -137,6 +139,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			freePreAlloc()
 			return nil
 		}
+		t.syncHotFinPointerLocked(ps)
 		entry = deleted
 		freePreAlloc()
 	} else {
@@ -144,7 +147,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		var gotL0 bool
 		if ps != nil && ps.l0Count > 0 {
 			hwMin, hasHWMin := ps.hw.PeekMin()
-			l0Ent, gotL0 = t.l0.RemoveIf(m.ItemIDHash, ps.sequential, func(ent l0Entry) bool {
+			l0Ent, gotL0 = t.l0.RemoveIf(m.ItemIDHash, isSequential, func(ent l0Entry) bool {
 				if ent.Pointer != m.Pointer {
 					return false
 				}
@@ -154,7 +157,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				if ent.Entry.AtMS > cutoffMS {
 					return false
 				}
-				if ps.sequential && hasHWMin && hotEntryLess(hwMin, ent.Entry) {
+				if isSequential && hasHWMin && hotEntryLess(hwMin, ent.Entry) {
 					return false
 				}
 				return true
@@ -214,17 +217,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				}
 				return err
 			}
-			if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); !popped {
-				_ = t.arena.Free(h)
-				return nil
-			}
-			t.runs.SetPendingFinalize(pe.GroupID, false)
 
 			st.mu.Lock()
 			ps = t.getOrCreatePointerLocked(st, m.Pointer)
-			if isSequential {
-				ps.sequential = true
-			}
 			entry = hotEntry{
 				AtMS:                pe.AtMS,
 				ItemIDHash:          m.ItemIDHash,
@@ -371,6 +366,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			ps.l0Count--
 		}
 		t.l0ItemCount.Add(-1)
+		if entry.Flags&queue.ItemFlagFinalize != 0 {
+			t.l0FinCount.Add(-1)
+		}
 		t.backlogSize.Add(-1)
 	case fromPendingFin:
 		// Pending finalize entries are not counted in hotItemCount or backlogSize.
@@ -390,6 +388,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	default:
 		oldDepth++ // restore pre-delete backlog for sketch delta
 		t.hotItemCount.Add(-1)
+		if entry.Flags&queue.ItemFlagFinalize != 0 {
+			t.hotFinCount.Add(-1)
+		}
 		t.backlogSize.Add(-1)
 	}
 	ps.inProgCount++
@@ -398,6 +399,9 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		ps.addProvisionalLocked(m.LeaseExpiresAt)
 	}
 	t.inProgCount.Add(1)
+	if entry.Flags&queue.ItemFlagFinalize != 0 {
+		t.inProgFinCount.Add(1)
+	}
 
 	// Keep nextLeaseToken >= observed LeaseToken for post-recovery monotonicity
 	// within this shard's 44-bit sequence space (preserving the top-20-bit prefix).
@@ -456,6 +460,11 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		})
 	}
 	t.trackerMu.Unlock()
+	if fromPendingFin {
+		if _, popped := t.pendingFinalizes.PopByGroupID(entry.GroupID); popped {
+			t.runs.SetPendingFinalize(entry.GroupID, false)
+		}
+	}
 
 	// a claim that is not provisional confirms the lease at once, and no
 	// ConfirmLease follows.  the run is tracked here, so a worker that takes a
@@ -717,7 +726,7 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 	}
 	if freedFinalizeSlot && t.pendingFinalizes.Len() > 0 {
-		t.materializePendingFinalizesLocked(16)
+		_, _ = t.materializePendingFinalizesLocked(16)
 	}
 	return true, ptr, keptHandle, keptEncLen, nil
 }
@@ -1043,6 +1052,9 @@ func (t *Table) reinsertFromInProgLocked(
 		t.l0.Add(targetPtr, entry, farFuture)
 		ps.l0Count++
 		t.l0ItemCount.Add(1)
+		if entry.Flags&queue.ItemFlagFinalize != 0 {
+			t.l0FinCount.Add(1)
+		}
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
 		_ = t.tracker.Upsert(entry.GroupID, JobRef{
@@ -1057,6 +1069,10 @@ func (t *Table) reinsertFromInProgLocked(
 	} else {
 		ps.hw.Insert(entry)
 		t.hotItemCount.Add(1)
+		if entry.Flags&queue.ItemFlagFinalize != 0 {
+			t.hotFinCount.Add(1)
+			t.syncHotFinPointerLocked(ps)
+		}
 		t.backlogSize.Add(1)
 		t.trackerMu.Lock()
 		_ = t.tracker.Upsert(entry.GroupID, JobRef{

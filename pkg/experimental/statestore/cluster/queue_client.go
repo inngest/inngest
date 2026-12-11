@@ -1493,6 +1493,7 @@ func (c *Client) QueueStats(ctx context.Context) (stqueue.QueueStats, error) {
 		merged.HotItemCount += s.HotItemCount
 		merged.L0ItemCount += s.L0ItemCount
 		merged.ColdItemCount += s.ColdItemCount
+		merged.PendingFinalizeCount += s.PendingFinalizeCount
 		merged.AllocatedHotChunks += s.AllocatedHotChunks
 		merged.AllocatedHotBytes += s.AllocatedHotBytes
 		merged.OverlayBytes += s.OverlayBytes

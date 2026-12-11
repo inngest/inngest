@@ -23,6 +23,10 @@ const (
 	arenaFinalizeChunkSize     = 64
 	arenaFinalizeChunksPerSlab = 1024
 
+	// MinFinalizePoolMaxBytes is the minimum positive cap (1 slot = 64 bytes)
+	// accepted for FinalizePoolMaxBytes.
+	MinFinalizePoolMaxBytes int64 = arenaFinalizeChunkSize
+
 	// DefaultFinalizePoolMaxBytes is the default cap on off-heap finalize pool
 	// bytes (16 MiB = 262,144 concurrent live payload-free finalize jobs F).
 	DefaultFinalizePoolMaxBytes int64 = 16 << 20

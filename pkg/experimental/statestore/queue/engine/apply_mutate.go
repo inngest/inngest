@@ -54,15 +54,15 @@ func (t *Table) finishMutateDeleteNotLocated(lsn uint64, m *Mutation, out *apply
 }
 
 func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOutcome, coldCache *applyColdCache) error {
-	// Finalize jobs F are immune to all MutateItemByID operations (delete and
-	// non-delete), whether materialized or staged in pendingFinalizes.
-	if isFinalizeJob(m.Flags, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) {
-		if out != nil {
-			out.err = queue.ErrNotFound
-		}
-		return nil
-	}
 	if m.MutateDelete {
+		// Finalize jobs F are immune to delete mutations, whether materialized
+		// or staged in pendingFinalizes.
+		if isFinalizeJob(m.Flags, m.Pointer, m.GroupID, m.ItemIDHash) || t.pendingFinalizes.HasItemKey(m.ItemIDHash) {
+			if out != nil {
+				out.err = queue.ErrNotFound
+			}
+			return nil
+		}
 		absent := false
 		for round := 0; round < mutateDeleteLocateRounds; round++ {
 			t.trackerMu.Lock()
@@ -342,7 +342,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 	t.seenRing.Prune(msToSec(m.NowMS))
 	for retry := 0; retry < 4; retry++ {
 		t.trackerMu.Lock()
-		ref, curTrackedGID, tracked := t.tracker.GetByItem(m.ItemIDHash)
+		ref, _, tracked := t.tracker.GetByItem(m.ItemIDHash)
 		var ptr queue.PointerKey
 		var hasPtr bool
 		var inTransitItem inTransitColdItem
@@ -355,6 +355,103 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 		t.trackerMu.Unlock()
 
 		if !tracked {
+			if pe, inPendingFin := t.pendingFinalizes.PeekByItemKey(m.ItemIDHash); inPendingFin {
+				if m.ExpectedMutLSN != 0 && pe.EnqueueLSN != m.ExpectedMutLSN {
+					if out != nil {
+						out.err = errMutateStaleSnapshot
+					}
+					return nil
+				}
+				t.trackerMu.Lock()
+				growErr := t.tracker.EnsureCapacity(1)
+				t.trackerMu.Unlock()
+				if growErr != nil {
+					if out != nil {
+						out.err = growErr
+					}
+					return growErr
+				}
+				idBuf := queue.FinalizeItemIDBuf(pe.GroupID)
+				finPtr := queue.FinalizePointer(pe.Scope)
+				h, encLen, aErr := t.arena.AllocPackedFinalizeItem(idBuf[:])
+				if errors.Is(aErr, errArenaOutOfMemory) {
+					if t.spillOneHotFinalizeLocked(finPtr, pe.GroupID) {
+						h, encLen, aErr = t.arena.AllocPackedFinalizeItem(idBuf[:])
+					}
+					if errors.Is(aErr, errArenaOutOfMemory) {
+						h, encLen, aErr = t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+					}
+				}
+				if aErr != nil {
+					if out != nil {
+						out.err = aErr
+					}
+					return aErr
+				}
+				newAtMS := pe.AtMS
+				if m.MutateHasAtMS {
+					newAtMS = m.AtMS
+				}
+				entry := hotEntry{
+					AtMS:        newAtMS,
+					ItemIDHash:  m.ItemIDHash,
+					GroupID:     pe.GroupID,
+					EnqueueLSN:  pe.EnqueueLSN,
+					LastMutLSN:  lsn,
+					Flags:       queue.ItemFlagFinalize,
+					ArenaHandle: h,
+					EncodedLen:  encLen,
+				}
+				var events []queue.ReadyEvent
+				st := t.stripeOf(finPtr)
+				st.mu.Lock()
+				ps := t.getOrCreatePointerLocked(st, finPtr)
+				oldDepth := ps.backlog()
+				if entry.AtMS > m.NowMS+L0ImmediateHorizonMS {
+					farFuture := entry.AtMS > m.NowMS+L0MaxHorizonMS
+					t.l0.Add(finPtr, entry, farFuture)
+					ps.l0Count++
+					t.l0ItemCount.Add(1)
+					t.l0FinCount.Add(1)
+					t.backlogSize.Add(1)
+					t.trackerMu.Lock()
+					_ = t.tracker.Upsert(pe.GroupID, JobRef{
+						ItemIDHash:  m.ItemIDHash,
+						PointerHash: finPtr.PointerHash(),
+						AtMS:        entry.AtMS,
+						EnqueueLSN:  pe.EnqueueLSN,
+						LastMutLSN:  lsn,
+						StateFlags:  jobFlagInL0,
+					})
+					t.trackerMu.Unlock()
+				} else {
+					ps.hw.Insert(entry)
+					t.hotItemCount.Add(1)
+					t.hotFinCount.Add(1)
+					t.backlogSize.Add(1)
+					t.syncHotFinPointerLocked(ps)
+					t.trackerMu.Lock()
+					_ = t.tracker.Upsert(pe.GroupID, JobRef{
+						ItemIDHash:  m.ItemIDHash,
+						PointerHash: finPtr.PointerHash(),
+						AtMS:        entry.AtMS,
+						EnqueueLSN:  pe.EnqueueLSN,
+						LastMutLSN:  lsn,
+						StateFlags:  jobFlagInHot,
+					})
+					t.trackerMu.Unlock()
+				}
+				// Remove from pendingFinalizes AFTER tracker upsert so lock-free
+				// readers never observe a zero-visibility window.
+				_, _ = t.pendingFinalizes.PopByGroupID(pe.GroupID)
+				t.runs.SetPendingFinalize(pe.GroupID, false)
+				newDepth := ps.backlog()
+				t.updatePointerReadinessLocked(ps, &events)
+				st.mu.Unlock()
+				t.bufferTelemetryLocked(finPtr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
+				t.emitEvents(events)
+				return nil
+			}
 			if !m.MutateHasSnapshot {
 				if out != nil {
 					out.err = queue.ErrNotFound
@@ -542,12 +639,6 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			return nil
 		}
 
-		if isFinalizeJob(0, ptr, curTrackedGID, m.ItemIDHash) {
-			if out != nil {
-				out.err = queue.ErrNotFound
-			}
-			return nil
-		}
 		if !hasPtr {
 			if out != nil {
 				out.err = queue.ErrNotFound
@@ -582,13 +673,6 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				st.mu.Unlock()
 				continue
 			}
-			if e.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr) {
-				st.mu.Unlock()
-				if out != nil {
-					out.err = queue.ErrNotFound
-				}
-				return nil
-			}
 			if m.ExpectedMutLSN != 0 && e.mutLSN() != m.ExpectedMutLSN {
 				st.mu.Unlock()
 				if out != nil {
@@ -597,6 +681,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				return nil
 			}
 			_, _ = ps.hw.DeleteByID(m.ItemIDHash)
+			isFin := e.Flags&queue.ItemFlagFinalize != 0
 			if m.MutateHasAtMS {
 				e.AtMS = m.AtMS
 			}
@@ -604,7 +689,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				e.Attempt = 0
 			}
 			e.LastMutLSN = lsn
-			if t.cold != nil && lsn > 1 {
+			if t.cold != nil && !isFin && lsn > 1 {
 				_ = t.tombstones.AddSupersededAt(m.ItemIDHash, lsn-1, lsn)
 			}
 
@@ -614,6 +699,10 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				ps.l0Count++
 				t.hotItemCount.Add(-1)
 				t.l0ItemCount.Add(1)
+				if isFin {
+					t.hotFinCount.Add(-1)
+					t.l0FinCount.Add(1)
+				}
 				t.trackerMu.Lock()
 				t.tracker.UpdateItem(m.ItemIDHash, func(r *JobRef) {
 					r.AtMS = e.AtMS
@@ -631,6 +720,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				})
 				t.trackerMu.Unlock()
 			}
+			if isFin {
+				t.syncHotFinPointerLocked(ps)
+			}
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()
 			t.emitEvents(events)
@@ -645,13 +737,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				continue
 			}
 			e := l0Ent.Entry
-			if e.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr) {
-				st.mu.Unlock()
-				if out != nil {
-					out.err = queue.ErrNotFound
-				}
-				return nil
-			}
+			isFin := e.Flags&queue.ItemFlagFinalize != 0
 			if m.ExpectedMutLSN != 0 && e.mutLSN() != m.ExpectedMutLSN {
 				st.mu.Unlock()
 				if out != nil {
@@ -670,7 +756,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				e.Attempt = 0
 			}
 			e.LastMutLSN = lsn
-			if t.cold != nil && lsn > 1 {
+			if t.cold != nil && !isFin && lsn > 1 {
 				_ = t.tombstones.AddSupersededAt(m.ItemIDHash, lsn-1, lsn)
 			}
 			ps := t.getOrCreatePointerLocked(st, ptr)
@@ -691,6 +777,11 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				}
 				t.l0ItemCount.Add(-1)
 				t.hotItemCount.Add(1)
+				if isFin {
+					t.l0FinCount.Add(-1)
+					t.hotFinCount.Add(1)
+					t.syncHotFinPointerLocked(ps)
+				}
 				t.trackerMu.Lock()
 				t.tracker.UpdateItem(m.ItemIDHash, func(r *JobRef) {
 					r.AtMS = e.AtMS
@@ -714,12 +805,6 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			cur, ok := t.inProg.Get(m.ItemIDHash)
 			if !ok {
 				continue
-			}
-			if cur.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(cur.Pointer) {
-				if out != nil {
-					out.err = queue.ErrNotFound
-				}
-				return nil
 			}
 			curMutLSN := cur.LastMutLSN
 			if curMutLSN < cur.EnqueueLSN {
@@ -777,11 +862,15 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				ArenaHandle:         removed.ArenaHandle,
 				EncodedLen:          removed.EncodedLen,
 			}
+			isFin := removed.Flags&queue.ItemFlagFinalize != 0
 			if entry.AtMS > m.NowMS+L0ImmediateHorizonMS {
 				farFuture := entry.AtMS > m.NowMS+L0MaxHorizonMS
 				t.l0.Add(cur.Pointer, entry, farFuture)
 				ps.l0Count++
 				t.l0ItemCount.Add(1)
+				if isFin {
+					t.l0FinCount.Add(1)
+				}
 				t.backlogSize.Add(1)
 				t.trackerMu.Lock()
 				t.tracker.UpdateItem(m.ItemIDHash, func(r *JobRef) {
@@ -793,6 +882,10 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			} else {
 				ps.hw.Insert(entry)
 				t.hotItemCount.Add(1)
+				if isFin {
+					t.hotFinCount.Add(1)
+					t.syncHotFinPointerLocked(ps)
+				}
 				t.backlogSize.Add(1)
 				t.trackerMu.Lock()
 				t.tracker.UpdateItem(m.ItemIDHash, func(r *JobRef) {

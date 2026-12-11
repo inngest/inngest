@@ -775,6 +775,16 @@ func (s *Shard) Table() *Table {
 	return s.table.Load()
 }
 
+// HasMaterializablePendingFinalizes reports without acquiring Shard.applyStateMu
+// whether the active Table has pending finalize jobs ready to materialize.
+func (s *Shard) HasMaterializablePendingFinalizes() bool {
+	if s.closed.Load() || s.closing.Load() {
+		return false
+	}
+	tbl := s.table.Load()
+	return tbl != nil && tbl.HasMaterializablePendingFinalizes()
+}
+
 // ListPointers delegates active pointer enumeration to the shard's active Table
 // while pinning the Table against concurrent snapshot installs and Close.
 func (s *Shard) ListPointers(scope queue.ScopePath, level uint8) []queue.PointerSummary {

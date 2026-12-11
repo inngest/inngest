@@ -127,13 +127,15 @@ type reconcileState struct {
 	scanDone                 atomic.Bool
 
 	// mu serializes reconcile passes.  a pass uses TryLock, so it never waits.
-	mu           sync.Mutex
-	runCursor    uint32
-	stripeCursor int
-	scanCount    int64
-	scanOldestMS int64
-	lastPassMS   int64
-	lastDigestMS int64
+	mu                  sync.Mutex
+	runCursor           uint32
+	stripeCursor        int
+	pendingFinCursor    [16]byte
+	hasPendingFinCursor bool
+	scanCount           int64
+	scanOldestMS        int64
+	lastPassMS          int64
+	lastDigestMS        int64
 }
 
 // ReconcileOptions bounds one reconcile pass.  a zero field takes its default.
@@ -1073,16 +1075,9 @@ func (t *Table) reconcileFinalizeScan(ctx context.Context, opts ReconcileOptions
 			}
 		}
 		if idx == queue.StripeCount-1 {
-			pending, pendingTotal := t.pendingFinalizes.SnapshotLimit(opts.MaxItems)
-			t.recon.scanCount += int64(pendingTotal)
-			for _, pe := range pending {
-				if pe.AtMS > 0 && (t.recon.scanOldestMS == 0 || pe.AtMS < t.recon.scanOldestMS) {
-					t.recon.scanOldestMS = pe.AtMS
-				}
-				found = append(found, seenF{
-					groupID: pe.GroupID,
-					ptr:     queue.FinalizePointer(pe.Scope),
-				})
+			t.recon.scanCount += int64(t.pendingFinalizes.Len())
+			if pe, ok := t.pendingFinalizes.PeekFront(); ok && pe.AtMS > 0 && (t.recon.scanOldestMS == 0 || pe.AtMS < t.recon.scanOldestMS) {
+				t.recon.scanOldestMS = pe.AtMS
 			}
 			t.recon.queuedFinalize.Store(t.recon.scanCount)
 			t.recon.oldestQueuedFinalizeAtMS.Store(t.recon.scanOldestMS)
@@ -1115,6 +1110,78 @@ func (t *Table) reconcileFinalizeScan(ctx context.Context, opts ReconcileOptions
 			}); err != nil {
 				return err
 			}
+		}
+	}
+
+	// Walk pendingFinalizes in bounded cursored pages so orphans past
+	// opts.MaxItems are always discovered across consecutive reconcile passes.
+	if t.pendingFinalizes.Len() == 0 {
+		t.recon.pendingFinCursor = [16]byte{}
+		t.recon.hasPendingFinCursor = false
+		return nil
+	}
+	if stats.TotalStaged() >= opts.MaxRepairs {
+		return nil
+	}
+	page, nextGID, hasMore := t.pendingFinalizes.SnapshotPage(
+		t.recon.pendingFinCursor,
+		t.recon.hasPendingFinCursor,
+		opts.MaxItems,
+	)
+	if len(page) == 0 {
+		t.recon.pendingFinCursor = [16]byte{}
+		t.recon.hasPendingFinCursor = false
+		return nil
+	}
+	stoppedEarly := false
+	for j, pe := range page {
+		if stats.TotalStaged() >= opts.MaxRepairs {
+			if j > 0 {
+				t.recon.pendingFinCursor = page[j-1].GroupID
+				t.recon.hasPendingFinCursor = true
+			}
+			stoppedEarly = true
+			break
+		}
+		if t.runs.isTracked(pe.GroupID) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			if j > 0 {
+				t.recon.pendingFinCursor = page[j-1].GroupID
+				t.recon.hasPendingFinCursor = true
+			}
+			return err
+		}
+		t.cmu.Lock()
+		orphan := !t.runs.isTracked(pe.GroupID) && t.finalizeInMemory(pe.GroupID)
+		t.cmu.Unlock()
+		if !orphan {
+			continue
+		}
+		t.recon.found[ReconcileKindRetrackFinalize].Add(1)
+		stats.Staged[ReconcileKindRetrackFinalize]++
+		if err := t.stageReconcileRecord(ctx, Mutation{
+			Op:            OpReconcileRun,
+			ReconcileKind: ReconcileKindRetrackFinalize,
+			GroupID:       pe.GroupID,
+			Pointer:       queue.FinalizePointer(pe.Scope),
+			NowMS:         t.stampedNowMS(),
+		}); err != nil {
+			if j > 0 {
+				t.recon.pendingFinCursor = page[j-1].GroupID
+				t.recon.hasPendingFinCursor = true
+			}
+			return err
+		}
+	}
+	if !stoppedEarly {
+		if hasMore {
+			t.recon.pendingFinCursor = nextGID
+			t.recon.hasPendingFinCursor = true
+		} else {
+			t.recon.pendingFinCursor = [16]byte{}
+			t.recon.hasPendingFinCursor = false
 		}
 	}
 	return nil

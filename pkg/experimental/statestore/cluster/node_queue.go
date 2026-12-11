@@ -90,6 +90,10 @@ func (c NodeConfig) validateQueueConfig() error {
 	if c.QueueReadyHubMaxEntriesPerScope < 0 {
 		return fmt.Errorf("cluster: NodeConfig.QueueReadyHubMaxEntriesPerScope must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntriesPerScope, statestore.ErrInvalidArg)
 	}
+	if c.QueueFinalizePoolMaxBytes > 0 && c.QueueFinalizePoolMaxBytes < queueengine.MinFinalizePoolMaxBytes {
+		return fmt.Errorf("cluster: NodeConfig.QueueFinalizePoolMaxBytes must be 0, negative (unlimited), or >= %d (got %d): %w",
+			queueengine.MinFinalizePoolMaxBytes, c.QueueFinalizePoolMaxBytes, statestore.ErrInvalidArg)
+	}
 	return nil
 }
 
@@ -943,14 +947,15 @@ func (n *Node) handleQueueClientRPC(ctx context.Context, msgID uint8, payload []
 		}
 
 		res, err := queueengine.RunClaimWork(ctx, queueengine.ClaimWorkDeps{
-			Clock:             n.clock,
-			Hub:               ms.queue.ReadyHub(),
-			WithTable:         ms.queue.WithTable,
-			FenceCh:           ms.queue.FenceCh(),
-			CheckPrimaryWrite: ms.replica.CheckPrimaryWrite,
-			Replay:            ms.queue.ClaimWorkReplay(),
-			Margin:            stqueue.DefaultClaimWorkMargin,
-			MaxParkSlice:      stqueue.MaxClaimWorkParkSlice,
+			Clock:                             n.clock,
+			Hub:                               ms.queue.ReadyHub(),
+			WithTable:                         ms.queue.WithTable,
+			HasMaterializablePendingFinalizes: ms.queue.HasMaterializablePendingFinalizes,
+			FenceCh:                           ms.queue.FenceCh(),
+			CheckPrimaryWrite:                 ms.replica.CheckPrimaryWrite,
+			Replay:                            ms.queue.ClaimWorkReplay(),
+			Margin:                            stqueue.DefaultClaimWorkMargin,
+			MaxParkSlice:                      stqueue.MaxClaimWorkParkSlice,
 		}, cwReq)
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{

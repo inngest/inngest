@@ -29,20 +29,28 @@ type PendingFinalizeEntry struct {
 }
 
 type pendingFinalizeNode struct {
-	entry PendingFinalizeEntry
-	prev  *pendingFinalizeNode
-	next  *pendingFinalizeNode
+	entry   PendingFinalizeEntry
+	prev    *pendingFinalizeNode
+	next    *pendingFinalizeNode
+	ptrPrev *pendingFinalizeNode
+	ptrNext *pendingFinalizeNode
 }
 
-// pendingFinalizeQueue is a FIFO queue with O(1) push, front pop, lookup, and
-// targeted pop-by-GroupID. mu is a strict leaf RWMutex (never acquires any
-// other lock).
+type pendingFinalizePtrList struct {
+	head *pendingFinalizeNode
+	tail *pendingFinalizeNode
+}
+
+// pendingFinalizeQueue is a FIFO queue with O(1) push, front pop, lookup,
+// per-pointer iteration, and targeted pop-by-GroupID. mu is a strict leaf
+// RWMutex (never acquires any other lock).
 type pendingFinalizeQueue struct {
 	mu        sync.RWMutex
 	head      *pendingFinalizeNode
 	tail      *pendingFinalizeNode
 	byGID     map[[16]byte]*pendingFinalizeNode
 	byItemKey map[queue.ItemKey]*pendingFinalizeNode
+	byPtr     map[queue.PointerKey]*pendingFinalizePtrList
 	count     atomic.Int64
 }
 
@@ -50,6 +58,7 @@ func newPendingFinalizeQueue() *pendingFinalizeQueue {
 	return &pendingFinalizeQueue{
 		byGID:     make(map[[16]byte]*pendingFinalizeNode),
 		byItemKey: make(map[queue.ItemKey]*pendingFinalizeNode),
+		byPtr:     make(map[queue.PointerKey]*pendingFinalizePtrList),
 	}
 }
 
@@ -77,6 +86,19 @@ func (q *pendingFinalizeQueue) HasItemKey(key queue.ItemKey) bool {
 	return ok
 }
 
+func (q *pendingFinalizeQueue) PeekByItemKey(key queue.ItemKey) (PendingFinalizeEntry, bool) {
+	if q.count.Load() == 0 {
+		return PendingFinalizeEntry{}, false
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	n, ok := q.byItemKey[key]
+	if !ok {
+		return PendingFinalizeEntry{}, false
+	}
+	return n.entry, true
+}
+
 func (q *pendingFinalizeQueue) PushBack(e PendingFinalizeEntry) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -90,6 +112,16 @@ func (q *pendingFinalizeQueue) PushBack(e PendingFinalizeEntry) bool {
 		q.head = n
 	}
 	q.tail = n
+	ptr := queue.FinalizePointer(e.Scope)
+	pl := q.byPtr[ptr]
+	if pl == nil {
+		pl = &pendingFinalizePtrList{head: n, tail: n}
+		q.byPtr[ptr] = pl
+	} else {
+		n.ptrPrev = pl.tail
+		pl.tail.ptrNext = n
+		pl.tail = n
+	}
 	q.byGID[e.GroupID] = n
 	q.byItemKey[queue.FinalizeItemKey(e.GroupID)] = n
 	q.count.Add(1)
@@ -109,6 +141,16 @@ func (q *pendingFinalizeQueue) PushFront(e PendingFinalizeEntry) bool {
 		q.tail = n
 	}
 	q.head = n
+	ptr := queue.FinalizePointer(e.Scope)
+	pl := q.byPtr[ptr]
+	if pl == nil {
+		pl = &pendingFinalizePtrList{head: n, tail: n}
+		q.byPtr[ptr] = pl
+	} else {
+		n.ptrNext = pl.head
+		pl.head.ptrPrev = n
+		pl.head = n
+	}
 	q.byGID[e.GroupID] = n
 	q.byItemKey[queue.FinalizeItemKey(e.GroupID)] = n
 	q.count.Add(1)
@@ -153,6 +195,26 @@ func (q *pendingFinalizeQueue) unlinkLocked(n *pendingFinalizeNode) PendingFinal
 	}
 	n.prev = nil
 	n.next = nil
+
+	ptr := queue.FinalizePointer(n.entry.Scope)
+	if pl := q.byPtr[ptr]; pl != nil {
+		if n.ptrPrev != nil {
+			n.ptrPrev.ptrNext = n.ptrNext
+		} else {
+			pl.head = n.ptrNext
+		}
+		if n.ptrNext != nil {
+			n.ptrNext.ptrPrev = n.ptrPrev
+		} else {
+			pl.tail = n.ptrPrev
+		}
+		if pl.head == nil {
+			delete(q.byPtr, ptr)
+		}
+	}
+	n.ptrPrev = nil
+	n.ptrNext = nil
+
 	delete(q.byGID, n.entry.GroupID)
 	delete(q.byItemKey, queue.FinalizeItemKey(n.entry.GroupID))
 	q.count.Add(-1)
@@ -200,25 +262,85 @@ func (q *pendingFinalizeQueue) Snapshot() []PendingFinalizeEntry {
 	return out
 }
 
-func (q *pendingFinalizeQueue) SnapshotLimit(limit int) (entries []PendingFinalizeEntry, total int) {
+// SnapshotPage returns up to limit entries starting immediately after afterGID
+// (or from head when !hasCursor or afterGID was already popped). Holds mu only
+// for at most limit nodes.
+func (q *pendingFinalizeQueue) SnapshotPage(afterGID [16]byte, hasCursor bool, limit int) (entries []PendingFinalizeEntry, nextGID [16]byte, hasMore bool) {
 	if q.count.Load() == 0 {
-		return nil, 0
+		return nil, [16]byte{}, false
 	}
 	q.mu.RLock()
 	defer q.mu.RUnlock()
-	total = len(q.byGID)
-	if total == 0 {
-		return nil, 0
+	if q.head == nil {
+		return nil, [16]byte{}, false
 	}
-	n := total
-	if limit > 0 && n > limit {
-		n = limit
+	var start *pendingFinalizeNode
+	if hasCursor {
+		if cur, ok := q.byGID[afterGID]; ok {
+			start = cur.next
+		} else {
+			start = q.head
+		}
+	} else {
+		start = q.head
 	}
-	out := make([]PendingFinalizeEntry, 0, n)
-	for cur := q.head; cur != nil && len(out) < n; cur = cur.next {
+	if start == nil {
+		return nil, [16]byte{}, false
+	}
+	if limit <= 0 {
+		limit = len(q.byGID)
+	}
+	out := make([]PendingFinalizeEntry, 0, min(limit, len(q.byGID)))
+	var last *pendingFinalizeNode
+	for cur := start; cur != nil && len(out) < limit; cur = cur.next {
 		out = append(out, cur.entry)
+		last = cur
 	}
-	return out, total
+	if last == nil {
+		return nil, [16]byte{}, false
+	}
+	return out, last.entry.GroupID, last.next != nil
+}
+
+// SnapshotPointerPage returns up to limit entries belonging to ptr starting
+// immediately after afterGID (or from the pointer list head when !hasCursor or
+// afterGID is no longer on ptr). Holds mu only for at most limit nodes.
+func (q *pendingFinalizeQueue) SnapshotPointerPage(ptr queue.PointerKey, afterGID [16]byte, hasCursor bool, limit int) (entries []PendingFinalizeEntry, nextGID [16]byte, hasMore bool) {
+	if q.count.Load() == 0 {
+		return nil, [16]byte{}, false
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	pl := q.byPtr[ptr]
+	if pl == nil || pl.head == nil {
+		return nil, [16]byte{}, false
+	}
+	var start *pendingFinalizeNode
+	if hasCursor {
+		if cur, ok := q.byGID[afterGID]; ok && queue.FinalizePointer(cur.entry.Scope) == ptr {
+			start = cur.ptrNext
+		} else {
+			start = pl.head
+		}
+	} else {
+		start = pl.head
+	}
+	if start == nil {
+		return nil, [16]byte{}, false
+	}
+	if limit <= 0 {
+		limit = 256
+	}
+	out := make([]PendingFinalizeEntry, 0, min(limit, len(q.byGID)))
+	var last *pendingFinalizeNode
+	for cur := start; cur != nil && len(out) < limit; cur = cur.ptrNext {
+		out = append(out, cur.entry)
+		last = cur
+	}
+	if last == nil {
+		return nil, [16]byte{}, false
+	}
+	return out, last.entry.GroupID, last.ptrNext != nil
 }
 
 func (q *pendingFinalizeQueue) Clear() {
@@ -228,6 +350,7 @@ func (q *pendingFinalizeQueue) Clear() {
 	q.tail = nil
 	q.byGID = make(map[[16]byte]*pendingFinalizeNode)
 	q.byItemKey = make(map[queue.ItemKey]*pendingFinalizeNode)
+	q.byPtr = make(map[queue.PointerKey]*pendingFinalizePtrList)
 	q.count.Store(0)
 }
 
@@ -259,6 +382,32 @@ func (q *pendingFinalizeQueue) VerifyInvariants() error {
 	if seen != len(q.byGID) || seen != len(q.byItemKey) || int64(seen) != q.count.Load() {
 		return fmt.Errorf("pendingFinalizeQueue count mismatch: list=%d byGID=%d byItemKey=%d atomic=%d",
 			seen, len(q.byGID), len(q.byItemKey), q.count.Load())
+	}
+	ptrSeen := 0
+	for ptr, pl := range q.byPtr {
+		if pl == nil || pl.head == nil || pl.tail == nil {
+			return fmt.Errorf("pendingFinalizeQueue empty byPtr entry for %+v", ptr)
+		}
+		var pPrev *pendingFinalizeNode
+		for cur := pl.head; cur != nil; cur = cur.ptrNext {
+			if cur.ptrPrev != pPrev {
+				return fmt.Errorf("pendingFinalizeQueue byPtr prev link mismatch at %x", cur.entry.GroupID)
+			}
+			if queue.FinalizePointer(cur.entry.Scope) != ptr {
+				return fmt.Errorf("pendingFinalizeQueue byPtr scope mismatch at %x", cur.entry.GroupID)
+			}
+			pPrev = cur
+			ptrSeen++
+			if ptrSeen > seen {
+				return fmt.Errorf("pendingFinalizeQueue byPtr cycle detected")
+			}
+		}
+		if pPrev != pl.tail {
+			return fmt.Errorf("pendingFinalizeQueue byPtr tail mismatch")
+		}
+	}
+	if ptrSeen != seen {
+		return fmt.Errorf("pendingFinalizeQueue byPtr count mismatch: ptrSeen=%d total=%d", ptrSeen, seen)
 	}
 	return nil
 }

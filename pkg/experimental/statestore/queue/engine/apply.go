@@ -421,35 +421,52 @@ func (t *Table) commitFinalizeSpecsLocked(lsn uint64, nowMS int64, specs []Final
 		}
 	}
 	if t.pendingFinalizes.Len() > 0 && t.arena.FinalizeAvailableBytes() >= finalizeArenaAllocBytes() {
-		t.materializePendingFinalizesLocked(len(specs))
+		_, _ = t.materializePendingFinalizesLocked(len(specs))
 	}
 }
 
 // MaterializePendingFinalizes drains up to maxBatch pending finalize entries
 // from t.pendingFinalizes into FinalizePointer.hw as 64-byte finalize pool
 // slots become available, emitting ReadyEventReady transitions for ClaimWork.
+// When the entire finalize pool is pinned by sleeping future retries (zero
+// in-progress F and zero due hot F) while the front pending finalize is due,
+// it allows one anti-starvation progress slot so pending finalizes never starve.
 func (t *Table) MaterializePendingFinalizes(maxBatch int) (int, error) {
 	if t.closed.Load() {
 		return 0, queue.ErrClosed
 	}
-	if t.pendingFinalizes.Len() == 0 {
+	if !t.HasMaterializablePendingFinalizes() {
 		return 0, nil
 	}
-	if t.arena.FinalizeAvailableBytes() < finalizeArenaAllocBytes() {
-		return 0, nil
-	}
+	nowMS := t.EffectiveNowMS(t.clock.NowMS())
 	t.cmu.Lock()
 	defer t.unlockCommit()
 	if t.closed.Load() {
 		return 0, queue.ErrClosed
 	}
-	return t.materializePendingFinalizesLocked(maxBatch), nil
+	n, err := t.materializePendingFinalizesLocked(maxBatch)
+	if err != nil || n > 0 {
+		return n, err
+	}
+	if t.pendingFinalizes.Len() > 0 &&
+		t.arena.FinalizeAvailableBytes() < finalizeArenaAllocBytes() &&
+		t.inProgFinCount.Load() == 0 &&
+		((t.hotFinCount.Load() == 0 && t.l0FinCount.Load() > 0) || (t.hotFinCount.Load() > 0 && t.hotFinMinAtMS.Load() > nowMS)) {
+		pe, ok := t.pendingFinalizes.PeekFront()
+		if ok && pe.AtMS <= nowMS {
+			return t.materializeOnePendingFinalizeForceLocked()
+		}
+	}
+	return 0, nil
 }
 
 // materializePendingFinalizesLocked streams up to maxBatch pending finalize
 // entries into FinalizePointer.hw while finalize pool headroom is available.
+// errArenaOutOfMemory cleanly stops the batch and returns (materialized, nil);
+// infrastructure errors (e.g. closed arena or tracker capacity failure) are
+// surfaced to the caller.
 // Caller locks cmu and must not lock any QueueStripe or QueueTracker.
-func (t *Table) materializePendingFinalizesLocked(maxBatch int) int {
+func (t *Table) materializePendingFinalizesLocked(maxBatch int) (int, error) {
 	if maxBatch <= 0 {
 		maxBatch = 256
 	}
@@ -462,28 +479,70 @@ func (t *Table) materializePendingFinalizesLocked(maxBatch int) int {
 		idBuf := queue.FinalizeItemIDBuf(pe.GroupID)
 		h, encLen, err := t.arena.AllocPackedFinalizeItem(idBuf[:])
 		if err != nil {
-			break
+			if errors.Is(err, errArenaOutOfMemory) {
+				break
+			}
+			return materialized, err
 		}
 		t.trackerMu.Lock()
 		growErr := t.tracker.EnsureCapacity(1)
 		t.trackerMu.Unlock()
 		if growErr != nil {
 			_ = t.arena.Free(h)
-			break
+			return materialized, growErr
 		}
-		popped, ok := t.pendingFinalizes.PopFront()
-		if !ok || popped.GroupID != pe.GroupID {
-			_ = t.arena.Free(h)
-			break
-		}
-		t.runs.SetPendingFinalize(popped.GroupID, false)
-		t.insertFinalizeItemLocked(popped.EnqueueLSN, popped.AtMS, FinalizeSpec{
-			GroupID: popped.GroupID,
-			Scope:   popped.Scope,
+		inserted, dup, insErr := t.insertFinalizeItemLocked(pe.EnqueueLSN, pe.AtMS, FinalizeSpec{
+			GroupID: pe.GroupID,
+			Scope:   pe.Scope,
 		}, h, encLen)
-		materialized++
+		if insErr != nil {
+			return materialized, insErr
+		}
+		if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); popped {
+			t.runs.SetPendingFinalize(pe.GroupID, false)
+		}
+		if inserted && !dup {
+			materialized++
+		}
 	}
-	return materialized
+	return materialized, nil
+}
+
+// materializeOnePendingFinalizeForceLocked materializes the front pending
+// finalize entry via AllocPackedFinalizeItemForce for the anti-starvation
+// progress slot when all finalize pool slots are pinned by sleeping retries.
+// Caller locks cmu and must not lock any QueueStripe or QueueTracker.
+func (t *Table) materializeOnePendingFinalizeForceLocked() (int, error) {
+	pe, ok := t.pendingFinalizes.PeekFront()
+	if !ok {
+		return 0, nil
+	}
+	idBuf := queue.FinalizeItemIDBuf(pe.GroupID)
+	h, encLen, err := t.arena.AllocPackedFinalizeItemForce(idBuf[:])
+	if err != nil {
+		return 0, err
+	}
+	t.trackerMu.Lock()
+	growErr := t.tracker.EnsureCapacity(1)
+	t.trackerMu.Unlock()
+	if growErr != nil {
+		_ = t.arena.Free(h)
+		return 0, growErr
+	}
+	inserted, dup, insErr := t.insertFinalizeItemLocked(pe.EnqueueLSN, pe.AtMS, FinalizeSpec{
+		GroupID: pe.GroupID,
+		Scope:   pe.Scope,
+	}, h, encLen)
+	if insErr != nil {
+		return 0, insErr
+	}
+	if _, popped := t.pendingFinalizes.PopByGroupID(pe.GroupID); popped {
+		t.runs.SetPendingFinalize(pe.GroupID, false)
+	}
+	if inserted && !dup {
+		return 1, nil
+	}
+	return 0, nil
 }
 
 const maxSpillHotFinalizeProbes = 64
@@ -523,11 +582,11 @@ func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, exclude
 			return false
 		}
 		t.hotItemCount.Add(-1)
+		t.hotFinCount.Add(-1)
 		t.backlogSize.Add(-1)
-		t.trackerMu.Lock()
-		t.tracker.RemoveItem(deleted.ItemIDHash)
-		t.trackerMu.Unlock()
-		_ = t.arena.Free(deleted.ArenaHandle)
+		t.syncHotFinPointerLocked(ps)
+		// Publish into pendingFinalizes BEFORE removing from tracker so
+		// lock-free readers never observe a zero-visibility window.
 		pe := PendingFinalizeEntry{
 			GroupID:    deleted.GroupID,
 			Scope:      ptr.Scope,
@@ -537,6 +596,10 @@ func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, exclude
 		if t.pendingFinalizes.PushFront(pe) {
 			t.runs.SetPendingFinalize(deleted.GroupID, true)
 		}
+		t.trackerMu.Lock()
+		t.tracker.RemoveItem(deleted.ItemIDHash)
+		t.trackerMu.Unlock()
+		_ = t.arena.Free(deleted.ArenaHandle)
 		var events []queue.ReadyEvent
 		newDepth := ps.backlog()
 		t.updatePointerReadinessLocked(ps, &events)
@@ -608,7 +671,7 @@ func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, exclude
 // the original AtMS).  the caller has already set Finalizing on the run.  a
 // GroupJobTracker failure records a fatal shard error and frees h.  an F that
 // is already in the hot window is an anomaly, and h is freed.
-func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec, h ArenaHandle, encLen uint32) {
+func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSpec, h ArenaHandle, encLen uint32) (inserted bool, dup bool, err error) {
 	ptr := queue.FinalizePointer(spec.Scope)
 	itemKey := queue.FinalizeItemKey(spec.GroupID)
 
@@ -618,7 +681,7 @@ func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSp
 	if growErr != nil {
 		_ = t.arena.Free(h)
 		t.recordRunTrackerFatal(fmt.Errorf("group job tracker capacity for the finalize job of run %x: %v", spec.GroupID, growErr))
-		return
+		return false, false, growErr
 	}
 
 	var events []queue.ReadyEvent
@@ -641,10 +704,12 @@ func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSp
 		t.maybePrunePointerLocked(st, ps)
 		st.mu.Unlock()
 		t.recordRunTrackerAnomaly(RunTrackerAnomalyDuplicateFinalize, spec.GroupID, fmt.Errorf("finalize job of run %x is already in the hot window", spec.GroupID))
-		return
+		return false, true, nil
 	}
 	t.hotItemCount.Add(1)
+	t.hotFinCount.Add(1)
 	t.backlogSize.Add(1)
+	t.syncHotFinPointerLocked(ps)
 	t.trackerMu.Lock()
 	upErr := t.tracker.Upsert(spec.GroupID, JobRef{
 		ItemIDHash:  itemKey,
@@ -664,6 +729,7 @@ func (t *Table) insertFinalizeItemLocked(lsn uint64, atMS int64, spec FinalizeSp
 	}
 	t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
+	return true, false, upErr
 }
 
 // applyCommitLeaseLocked applies CommitLease(P, [S1..Sn]) all-or-nothing:
