@@ -47,7 +47,9 @@ export default defineConfig({
     ],
   },
   plugins: [
-    tanstackStart(),
+    tanstackStart({
+      router: { routeFileIgnorePattern: '\\.test\\.[tj]sx?$' },
+    }),
     nitroV2Plugin(),
     tsConfigPaths({
       projects: ['./tsconfig.json'],
