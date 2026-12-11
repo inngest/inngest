@@ -1374,15 +1374,15 @@ func (m *mockInngestFunction) MaxAttempts() int {
 	return 3
 }
 
-// TestCheckpointSyncSteps_RejectsLoopReturn proves a LoopReturn cannot be
-// checkpointed.  the loop state is written only from the run response.
-func TestCheckpointSyncSteps_RejectsLoopReturn(t *testing.T) {
+// TestCheckpointSyncSteps_RejectsObjectReturn proves an ObjectReturn cannot be
+// checkpointed.  the object state is written only from the run response.
+func TestCheckpointSyncSteps_RejectsObjectReturn(t *testing.T) {
 	ctx := context.Background()
 	require := require.New(t)
 
 	ops := []state.GeneratorOpcode{{
-		ID:   "loop-return",
-		Op:   enums.OpcodeLoopReturn,
+		ID:   "object-return",
+		Op:   enums.OpcodeObjectReturn,
 		Data: json.RawMessage(`{"state":{"n":1},"version":0}`),
 	}}
 	mocks, testData := setupSyncCheckpointTest(t, ops...)

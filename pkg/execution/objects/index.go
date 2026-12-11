@@ -1,4 +1,4 @@
-package loops
+package objects
 
 import (
 	"context"
@@ -18,23 +18,23 @@ import (
 
 const (
 	// ScopeIndexNamespace is the kv namespace that prefixes every per-scope
-	// loop index hash.
-	ScopeIndexNamespace = "loop_scope_idx"
+	// object index hash.
+	ScopeIndexNamespace = "object_scope_idx"
 )
 
 var (
-	// ErrScopeIndexFull means the scope index has reached MaxLoopsPerScope or
-	// MaxLoopScopeIndexBytes.
-	ErrScopeIndexFull = errors.New("loop: scope index full")
+	// ErrScopeIndexFull means the scope index has reached MaxObjectsPerScope or
+	// MaxObjectScopeIndexBytes.
+	ErrScopeIndexFull = errors.New("object: scope index full")
 )
 
-// IndexEntry is the externally readable summary of one active scoped loop
+// IndexEntry is the externally readable summary of one active scoped object
 // instance stored in a scope index.
 type IndexEntry struct {
-	LoopID     ulid.ULID       `json:"loop_id"`
+	ObjectID   ulid.ULID       `json:"object_id"`
 	FunctionID uuid.UUID       `json:"fn_id"`
 	Scope      string          `json:"scope"`
-	Key        LoopKey         `json:"key"`
+	Key        ObjectKey       `json:"key"`
 	Card       json.RawMessage `json:"card,omitempty"`
 	UpdatedAt  time.Time       `json:"updated_at"`
 	ExpiresAt  time.Time       `json:"expires_at,omitzero"`
@@ -50,11 +50,11 @@ type ListFilter struct {
 	Tenant domain.Tenant
 	// Scope is the sub-tenant scope to query.  Required for the KV-backed index.
 	Scope string
-	// FunctionID, when non-nil, returns only loops belonging to this function.
+	// FunctionID, when non-nil, returns only objects belonging to this function.
 	FunctionID *uuid.UUID
-	// Key, when non-empty, returns only loops with this exact key.
+	// Key, when non-empty, returns only objects with this exact key.
 	Key string
-	// KeyPrefix, when non-empty, returns only loops whose key starts with KeyPrefix.
+	// KeyPrefix, when non-empty, returns only objects whose key starts with KeyPrefix.
 	KeyPrefix string
 	// Limit caps the number of returned entries.  Zero or negative means no limit.
 	Limit int
@@ -62,17 +62,17 @@ type ListFilter struct {
 	Now time.Time
 }
 
-// Index stores a queryable secondary index of active scoped loop instances.
+// Index stores a queryable secondary index of active scoped object instances.
 // The interface is storage-agnostic so a SQL implementation can later replace
 // or complement the Redis KV-backed index without changing callers.
 type Index interface {
-	// Upsert adds or updates the index entry for a scoped loop instance.
+	// Upsert adds or updates the index entry for a scoped object instance.
 	// An entry with an empty Scope is a no-op and returns nil.
 	Upsert(ctx context.Context, tenant domain.Tenant, entry IndexEntry) error
-	// Delete removes the index entry for loopID from scope.
-	// An empty scope or zero loopID is a no-op and returns nil.
-	Delete(ctx context.Context, tenant domain.Tenant, scope string, loopID ulid.ULID) error
-	// List returns active (non-expired) loop instances matching filter.
+	// Delete removes the index entry for objectID from scope.
+	// An empty scope or zero objectID is a no-op and returns nil.
+	Delete(ctx context.Context, tenant domain.Tenant, scope string, objectID ulid.ULID) error
+	// List returns active (non-expired) object instances matching filter.
 	List(ctx context.Context, filter ListFilter) ([]IndexEntry, error)
 }
 
@@ -81,7 +81,7 @@ type kvIndex struct {
 }
 
 // NewIndex returns an Index backed by a kv.ListStore (one Redis hash per
-// (tenant, scope), keyed by LoopID so stale cleanups of ended instances never
+// (tenant, scope), keyed by ObjectID so stale cleanups of ended instances never
 // remove a newer instance of the same (fn, scope, key)).
 func NewIndex(lists kv.ListStore) Index {
 	return &kvIndex{lists: lists}
@@ -103,8 +103,8 @@ func (idx *kvIndex) Upsert(ctx context.Context, tenant domain.Tenant, entry Inde
 	if entry.Scope == "" {
 		return nil
 	}
-	if entry.LoopID == (ulid.ULID{}) {
-		return ErrNoLoopID
+	if entry.ObjectID == (ulid.ULID{}) {
+		return ErrNoObjectID
 	}
 	entry.UpdatedAt = entry.UpdatedAt.UTC()
 	if !entry.ExpiresAt.IsZero() {
@@ -115,10 +115,10 @@ func (idx *kvIndex) Upsert(ctx context.Context, tenant domain.Tenant, entry Inde
 	}
 	val, err := json.Marshal(entry)
 	if err != nil {
-		return fmt.Errorf("loop: encoding scope index entry: %w", err)
+		return fmt.Errorf("object: encoding scope index entry: %w", err)
 	}
 
-	ttl := consts.MaxLoopIdleTTL + ExpiredTTL
+	ttl := consts.MaxObjectIdleTTL + ExpiredTTL
 	if !entry.ExpiresAt.IsZero() {
 		if d := time.Until(entry.ExpiresAt.Add(ExpiredTTL)); d > ttl {
 			ttl = d
@@ -131,12 +131,12 @@ func (idx *kvIndex) Upsert(ctx context.Context, tenant domain.Tenant, entry Inde
 			ctx,
 			key,
 			kv.Item{
-				ID:    entry.LoopID.String(),
+				ID:    entry.ObjectID.String(),
 				Value: val,
 			},
 			kv.WithOverwrite(),
-			kv.WithMaxItems(consts.MaxLoopsPerScope),
-			kv.WithMaxBytes(consts.MaxLoopScopeIndexBytes),
+			kv.WithMaxItems(consts.MaxObjectsPerScope),
+			kv.WithMaxBytes(consts.MaxObjectScopeIndexBytes),
 			kv.WithTTL(ttl),
 		)
 		return err
@@ -163,7 +163,7 @@ func (idx *kvIndex) Upsert(ctx context.Context, tenant domain.Tenant, entry Inde
 }
 
 // sweepExpired removes expired entries and returns how many it removed.
-// Not atomic: a loop renewing at this instant can lose its entry until its next commit rewrites it.
+// Not atomic: an object renewing at this instant can lose its entry until its next commit rewrites it.
 func (idx *kvIndex) sweepExpired(ctx context.Context, key kv.Key, now time.Time) (int, error) {
 	items, err := idx.lists.Peek(ctx, key, 0)
 	if err != nil {
@@ -182,21 +182,21 @@ func (idx *kvIndex) sweepExpired(ctx context.Context, key kv.Key, now time.Time)
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	if err := idx.lists.Remove(ctx, key, ids, kv.WithTTL(consts.MaxLoopIdleTTL+ExpiredTTL)); err != nil {
+	if err := idx.lists.Remove(ctx, key, ids, kv.WithTTL(consts.MaxObjectIdleTTL+ExpiredTTL)); err != nil {
 		return 0, err
 	}
 	return len(ids), nil
 }
 
-func (idx *kvIndex) Delete(ctx context.Context, tenant domain.Tenant, scope string, loopID ulid.ULID) error {
-	if scope == "" || loopID == (ulid.ULID{}) {
+func (idx *kvIndex) Delete(ctx context.Context, tenant domain.Tenant, scope string, objectID ulid.ULID) error {
+	if scope == "" || objectID == (ulid.ULID{}) {
 		return nil
 	}
 	return idx.lists.Remove(
 		ctx,
 		scopeIndexKVKey(tenant, scope),
-		[]string{loopID.String()},
-		kv.WithTTL(consts.MaxLoopIdleTTL+ExpiredTTL),
+		[]string{objectID.String()},
+		kv.WithTTL(consts.MaxObjectIdleTTL+ExpiredTTL),
 	)
 }
 
@@ -216,7 +216,7 @@ func (idx *kvIndex) List(ctx context.Context, filter ListFilter) ([]IndexEntry, 
 	for _, it := range items {
 		var entry IndexEntry
 		if err := json.Unmarshal(it.Value, &entry); err != nil {
-			return nil, fmt.Errorf("loop: decoding scope index entry %q: %w", it.ID, err)
+			return nil, fmt.Errorf("object: decoding scope index entry %q: %w", it.ID, err)
 		}
 		if entry.IsExpired(now) {
 			continue

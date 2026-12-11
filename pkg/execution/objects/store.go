@@ -1,4 +1,4 @@
-package loops
+package objects
 
 import (
 	"context"
@@ -14,11 +14,11 @@ import (
 
 type Store interface {
 	// Open returns the instance for a declared trigger, and creates it at
-	// counter 0 with a fresh LoopID and the tenant's initial expiry when it
+	// counter 0 with a fresh ObjectID and the tenant's initial expiry when it
 	// is missing.
 	Open(context.Context, ID) (Snapshot, error)
 	// Load returns the instance for a tick, a wake, a subscription, or the
-	// API.  after loop.end it returns ErrNotFound.  the executor then
+	// API.  after object.end it returns ErrNotFound.  the executor then
 	// discards the input without starting a run, so a late timer or a late
 	// subscription match cannot recreate an ended instance.
 	Load(context.Context, ID) (Snapshot, error)
@@ -52,9 +52,9 @@ const casAttempts = 3
 // record is the value stored in the kv entry.  expiry lives in the kv entry's
 // own metadata (at logical ExpiresAt + ExpiredTTL) rather than in this JSON
 // blob, so Touch updates expiry via kv.Extend without reading or rewriting
-// the loop state.
+// the object state.
 type record struct {
-	LoopID    ulid.ULID       `json:"l"`
+	ObjectID  ulid.ULID       `json:"o"`
 	LastRunID *domain.RunID   `json:"r,omitempty"`
 	Counter   int64           `json:"c,omitempty"`
 	UpdatedAt time.Time       `json:"u"`
@@ -72,7 +72,7 @@ type store struct {
 
 type StoreOpt func(*store)
 
-// WithOpenTTL sets the initial expiry for a tenant's new loop records.
+// WithOpenTTL sets the initial expiry for a tenant's new object records.
 // a nil function or a duration of zero or less uses OpenTTL.
 func WithOpenTTL(fn func(context.Context, domain.Tenant) time.Duration) StoreOpt {
 	return func(s *store) { s.openTTL = fn }
@@ -99,7 +99,7 @@ func (s *store) Open(ctx context.Context, id ID) (Snapshot, error) {
 	for range casAttempts {
 		now := time.Now().UTC().Truncate(time.Millisecond)
 		rec := record{
-			LoopID:    ulid.Make(),
+			ObjectID:  ulid.Make(),
 			Counter:   0,
 			UpdatedAt: now,
 			State:     json.RawMessage("null"),
@@ -120,7 +120,7 @@ func (s *store) Open(ctx context.Context, id ID) (Snapshot, error) {
 		}
 		lastErr = err
 	}
-	return Snapshot{}, fmt.Errorf("loop: open gave up after %d attempts: %w", casAttempts, lastErr)
+	return Snapshot{}, fmt.Errorf("object: open gave up after %d attempts: %w", casAttempts, lastErr)
 }
 
 func (s *store) Load(ctx context.Context, id ID) (Snapshot, error) {
@@ -133,14 +133,14 @@ func (s *store) Load(ctx context.Context, id ID) (Snapshot, error) {
 	}
 	var rec record
 	if err := json.Unmarshal(e.Value, &rec); err != nil {
-		return Snapshot{}, fmt.Errorf("loop: decoding record: %w", err)
+		return Snapshot{}, fmt.Errorf("object: decoding record: %w", err)
 	}
 	return toSnapshot(id, e, rec)
 }
 
 func (s *store) Commit(ctx context.Context, c Commit) (Snapshot, error) {
 	base := c.Base
-	if base.Version <= 0 || base.LoopID == (ulid.ULID{}) {
+	if base.Version <= 0 || base.ObjectID == (ulid.ULID{}) {
 		return Snapshot{}, ErrConflict
 	}
 	state := c.State
@@ -158,7 +158,7 @@ func (s *store) Commit(ctx context.Context, c Commit) (Snapshot, error) {
 	}
 	runID := c.RunID
 	rec := record{
-		LoopID:    base.LoopID,
+		ObjectID:  base.ObjectID,
 		LastRunID: &runID,
 		Counter:   base.Counter + 1,
 		UpdatedAt: time.Now().UTC().Truncate(time.Millisecond),
@@ -179,7 +179,7 @@ func (s *store) Commit(ctx context.Context, c Commit) (Snapshot, error) {
 		}
 		return Snapshot{}, loadErr
 	}
-	if cur.LoopID == base.LoopID && cur.LastRunID != nil && *cur.LastRunID == c.RunID && cur.Counter == base.Counter+1 {
+	if cur.ObjectID == base.ObjectID && cur.LastRunID != nil && *cur.LastRunID == c.RunID && cur.Counter == base.Counter+1 {
 		return cur, nil
 	}
 	return Snapshot{}, ErrConflict
@@ -242,7 +242,7 @@ func (s *store) conflictOrGone(ctx context.Context, id ID) error {
 func (s *store) write(ctx context.Context, key kv.Key, rec record, expiresAt time.Time, opts ...kv.Option) (kv.Entry, error) {
 	val, err := json.Marshal(rec)
 	if err != nil {
-		return kv.Entry{}, fmt.Errorf("loop: encoding record: %w", err)
+		return kv.Entry{}, fmt.Errorf("object: encoding record: %w", err)
 	}
 	if !expiresAt.IsZero() {
 		opts = append(opts, kv.WithExpiresAt(expiresAt.UTC().Add(ExpiredTTL)))
@@ -259,7 +259,7 @@ func (s *store) write(ctx context.Context, key kv.Key, rec record, expiresAt tim
 // derived from the kv entry's expiry minus ExpiredTTL.
 func toSnapshot(id ID, e kv.Entry, rec record) (Snapshot, error) {
 	if e.Version < 1 {
-		return Snapshot{}, fmt.Errorf("loop: kv version %d below 1", e.Version)
+		return Snapshot{}, fmt.Errorf("object: kv version %d below 1", e.Version)
 	}
 	state := rec.State
 	if string(state) == "null" {
@@ -275,7 +275,7 @@ func toSnapshot(id ID, e kv.Entry, rec record) (Snapshot, error) {
 	}
 	return Snapshot{
 		ID:        id,
-		LoopID:    rec.LoopID,
+		ObjectID:  rec.ObjectID,
 		State:     state,
 		Card:      card,
 		LastRunID: rec.LastRunID,

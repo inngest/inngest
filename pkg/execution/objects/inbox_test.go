@@ -1,4 +1,4 @@
-package loops
+package objects
 
 import (
 	"context"
@@ -36,7 +36,7 @@ func newInboxStore(t testing.TB) (InboxStore, *miniredis.Miniredis) {
 func testInbox() Inbox {
 	return Inbox{
 		Tenant: testID().Tenant,
-		LoopID: ulid.Make(),
+		ObjectID: ulid.Make(),
 		Name:   "inbox-1",
 	}
 }
@@ -132,7 +132,7 @@ func TestInboxCountCap(t *testing.T) {
 	in := testInbox()
 
 	var first InboxEvent
-	for i := range consts.MaxLoopInboxEvents {
+	for i := range consts.MaxObjectInboxEvents {
 		ev := testEvent(i)
 		if i == 0 {
 			first = ev
@@ -143,7 +143,7 @@ func TestInboxCountCap(t *testing.T) {
 
 	// an event that is already in a full inbox is not an error.
 	require.NoError(t, s.Push(ctx, in, first))
-	require.Len(t, inboxIDs(t, s, in), consts.MaxLoopInboxEvents)
+	require.Len(t, inboxIDs(t, s, in), consts.MaxObjectInboxEvents)
 
 	// a remove makes room for one more event.
 	require.NoError(t, s.Remove(ctx, in, []ulid.ULID{first.ID}))
@@ -156,9 +156,9 @@ func TestInboxByteCap(t *testing.T) {
 	s, _ := newInboxStore(t)
 	in := testInbox()
 
-	// count events of this size are exactly MaxLoopInboxSize.
+	// count events of this size are exactly MaxObjectInboxSize.
 	const count = 4
-	const size = consts.MaxLoopInboxSize / count
+	const size = consts.MaxObjectInboxSize / count
 	big := func() InboxEvent {
 		return InboxEvent{
 			ID:    ulid.Make(),
@@ -259,7 +259,7 @@ func TestInboxKey(t *testing.T) {
 	require.NoError(t, oddKey.Validate())
 
 	otherLoop := in
-	otherLoop.LoopID = ulid.Make()
+	otherLoop.ObjectID = ulid.Make()
 	name := in
 	name.Name = "inbox-2"
 	otherTenant := in
@@ -284,8 +284,8 @@ func TestInboxInvalid(t *testing.T) {
 
 	noName := in
 	noName.Name = ""
-	noLoopID := in
-	noLoopID.LoopID = ulid.ULID{}
+	noObjectID := in
+	noObjectID.ObjectID = ulid.ULID{}
 	for _, tc := range []struct {
 		in   Inbox
 		want error
@@ -295,8 +295,8 @@ func TestInboxInvalid(t *testing.T) {
 			want: ErrEmptyInboxName,
 		},
 		{
-			in:   noLoopID,
-			want: ErrNoLoopID,
+			in:   noObjectID,
+			want: ErrNoObjectID,
 		},
 	} {
 		require.ErrorIs(t, s.Push(ctx, tc.in, testEvent(1)), tc.want)
@@ -323,7 +323,7 @@ func TestSubscriptions(t *testing.T) {
 	ctx := context.Background()
 	s, r := newInboxStore(t)
 	in := testInbox()
-	tenant, loopID := in.Tenant, in.LoopID
+	tenant, objectID := in.Tenant, in.ObjectID
 	named := func(name string) Inbox {
 		out := in
 		out.Name = name
@@ -332,11 +332,11 @@ func TestSubscriptions(t *testing.T) {
 	odd := "inbox / with spaces and ünïcode " + strings.Repeat("x", 100)
 
 	// a missing index has no names.
-	names, err := s.Subscriptions(ctx, tenant, loopID)
+	names, err := s.Subscriptions(ctx, tenant, objectID)
 	require.NoError(t, err)
 	require.Empty(t, names)
 	require.NoError(t, s.RemoveSubscription(ctx, in))
-	require.NoError(t, s.ClearSubscriptions(ctx, tenant, loopID))
+	require.NoError(t, s.ClearSubscriptions(ctx, tenant, objectID))
 
 	// a name that is added again is in the index once, and the names keep
 	// the order they were added.
@@ -347,7 +347,7 @@ func TestSubscriptions(t *testing.T) {
 	}
 	// a name that is added again keeps its first entry.
 	require.NoError(t, s.AddSubscription(ctx, named("inbox-1"), "app/other", "", uuid.New()))
-	names, err = s.Subscriptions(ctx, tenant, loopID)
+	names, err = s.Subscriptions(ctx, tenant, objectID)
 	require.NoError(t, err)
 	require.Equal(t, []Subscription{
 		{
@@ -375,15 +375,15 @@ func TestSubscriptions(t *testing.T) {
 	// a remove takes out one name and a name that is gone is ignored.
 	require.NoError(t, s.RemoveSubscription(ctx, named("inbox-2")))
 	require.NoError(t, s.RemoveSubscription(ctx, named("inbox-2")))
-	names, err = s.Subscriptions(ctx, tenant, loopID)
+	names, err = s.Subscriptions(ctx, tenant, objectID)
 	require.NoError(t, err)
 	require.Equal(t, []string{"inbox-1", odd}, subscriptionNames(names))
 
 	// the index is not an inbox, so the inbox of a name has no events.
 	require.Empty(t, inboxIDs(t, s, in))
 
-	require.NoError(t, s.ClearSubscriptions(ctx, tenant, loopID))
-	names, err = s.Subscriptions(ctx, tenant, loopID)
+	require.NoError(t, s.ClearSubscriptions(ctx, tenant, objectID))
+	names, err = s.Subscriptions(ctx, tenant, objectID)
 	require.NoError(t, err)
 	require.Empty(t, names)
 	r.FastForward(time.Hour)
@@ -418,28 +418,28 @@ func TestSubscriptionsIsolated(t *testing.T) {
 	in := testInbox()
 
 	otherLoop := in
-	otherLoop.LoopID = ulid.Make()
+	otherLoop.ObjectID = ulid.Make()
 	otherTenant := in
 	otherTenant.Tenant = domain.NewTenant(uuid.New(), uuid.New())
 	others := []Inbox{otherLoop, otherTenant}
 
 	require.NoError(t, s.AddSubscription(ctx, in, "app/inbox", "", uuid.New()))
 	for _, other := range others {
-		names, err := s.Subscriptions(ctx, other.Tenant, other.LoopID)
+		names, err := s.Subscriptions(ctx, other.Tenant, other.ObjectID)
 		require.NoError(t, err)
 		require.Empty(t, names)
 		require.NoError(t, s.AddSubscription(ctx, other, "app/inbox", "", uuid.New()))
 	}
 
 	require.NoError(t, s.RemoveSubscription(ctx, otherLoop))
-	require.NoError(t, s.ClearSubscriptions(ctx, otherTenant.Tenant, otherTenant.LoopID))
-	names, err := s.Subscriptions(ctx, in.Tenant, in.LoopID)
+	require.NoError(t, s.ClearSubscriptions(ctx, otherTenant.Tenant, otherTenant.ObjectID))
+	names, err := s.Subscriptions(ctx, in.Tenant, in.ObjectID)
 	require.NoError(t, err)
 	require.Equal(t, []string{in.Name}, subscriptionNames(names))
 
 	// the index of an instance does not share a key with its inboxes or its
 	// record.
-	idx, err := subscriptionsKey(in.Tenant, in.LoopID)
+	idx, err := subscriptionsKey(in.Tenant, in.ObjectID)
 	require.NoError(t, err)
 	require.NoError(t, idx.Validate())
 	require.Equal(t, SubscriptionNamespace, idx.Namespace)
@@ -459,25 +459,25 @@ func TestSubscriptionsInvalid(t *testing.T) {
 	require.ErrorIs(t, s.AddSubscription(ctx, noName, "app/inbox", "", uuid.New()), ErrEmptyInboxName)
 	require.ErrorIs(t, s.RemoveSubscription(ctx, noName), ErrEmptyInboxName)
 
-	noLoopID := in
-	noLoopID.LoopID = ulid.ULID{}
-	require.ErrorIs(t, s.AddSubscription(ctx, noLoopID, "app/inbox", "", uuid.New()), ErrNoLoopID)
-	require.ErrorIs(t, s.RemoveSubscription(ctx, noLoopID), ErrNoLoopID)
+	noObjectID := in
+	noObjectID.ObjectID = ulid.ULID{}
+	require.ErrorIs(t, s.AddSubscription(ctx, noObjectID, "app/inbox", "", uuid.New()), ErrNoObjectID)
+	require.ErrorIs(t, s.RemoveSubscription(ctx, noObjectID), ErrNoObjectID)
 	_, err := s.Subscriptions(ctx, in.Tenant, ulid.ULID{})
-	require.ErrorIs(t, err, ErrNoLoopID)
-	require.ErrorIs(t, s.ClearSubscriptions(ctx, in.Tenant, ulid.ULID{}), ErrNoLoopID)
+	require.ErrorIs(t, err, ErrNoObjectID)
+	require.ErrorIs(t, s.ClearSubscriptions(ctx, in.Tenant, ulid.ULID{}), ErrNoObjectID)
 	require.Empty(t, r.Keys())
 }
 
 // TestInboxConcurrentPush checks that a burst of pushes to one inbox fills
-// it to consts.MaxLoopInboxEvents and that every other push gets
+// it to consts.MaxObjectInboxEvents and that every other push gets
 // ErrInboxFull.
 func TestInboxConcurrentPush(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newInboxStore(t)
 	in := testInbox()
 
-	const pushers = 2 * consts.MaxLoopInboxEvents
+	const pushers = 2 * consts.MaxObjectInboxEvents
 	events := make([]InboxEvent, pushers)
 	errs := make([]error, pushers)
 	for i := range events {
@@ -507,11 +507,11 @@ func TestInboxConcurrentPush(t *testing.T) {
 			t.Fatalf("push %d: %v", i, err)
 		}
 	}
-	require.Len(t, added, consts.MaxLoopInboxEvents)
-	require.Equal(t, pushers-consts.MaxLoopInboxEvents, full)
+	require.Len(t, added, consts.MaxObjectInboxEvents)
+	require.Equal(t, pushers-consts.MaxObjectInboxEvents, full)
 
 	got := inboxIDs(t, s, in)
-	require.Len(t, got, consts.MaxLoopInboxEvents)
+	require.Len(t, got, consts.MaxObjectInboxEvents)
 	for _, id := range got {
 		require.True(t, added[id], "event %s is in the inbox but its push failed", id)
 	}
@@ -576,7 +576,7 @@ func TestInboxSnapshot(t *testing.T) {
 	ctx := context.Background()
 	s, r := newInboxStore(t)
 	in := testInbox()
-	tenant, loopID := in.Tenant, in.LoopID
+	tenant, objectID := in.Tenant, in.ObjectID
 	runID := ulid.Make()
 
 	_, err := s.LoadSnapshot(ctx, tenant, runID)
@@ -584,7 +584,7 @@ func TestInboxSnapshot(t *testing.T) {
 	require.NoError(t, s.DeleteSnapshot(ctx, tenant, runID))
 
 	first := InboxSnapshot{
-		LoopID: loopID,
+		ObjectID: objectID,
 		Inboxes: map[string]InboxWatermark{
 			"orders": {Count: 2, MaxSeq: 100},
 		},
@@ -598,7 +598,7 @@ func TestInboxSnapshot(t *testing.T) {
 
 	// a second SaveSnapshot for the same run keeps and returns the first one.
 	second := InboxSnapshot{
-		LoopID: loopID,
+		ObjectID: objectID,
 		Inboxes: map[string]InboxWatermark{
 			"orders": {Count: 3, MaxSeq: 101},
 		},

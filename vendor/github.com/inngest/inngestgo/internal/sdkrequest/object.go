@@ -17,63 +17,63 @@ import (
 	str2duration "github.com/xhit/go-str2duration/v2"
 )
 
-// LoopCollector gathers the wake, end, subscribe, unsubscribe, and inbox
-// read calls a loop handler makes during one run.  none of the calls hijack
+// ObjectCollector gathers the wake, end, subscribe, unsubscribe, and inbox
+// read calls an object handler makes during one run.  none of the calls hijack
 // control.
-// the SDK sends the result in the LoopReturn opcode when the loop handler
+// the SDK sends the result in the ObjectReturn opcode when the object handler
 // returns nil and no step hijacked the run.
-type LoopCollector struct {
+type ObjectCollector struct {
 	mu          sync.Mutex
-	wake        *opcode.LoopWake
+	wake        *opcode.ObjectWake
 	end         bool
-	subscribe   map[string]opcode.LoopSubscribe
+	subscribe   map[string]opcode.ObjectSubscribe
 	unsubscribe map[string]struct{}
 	// inboxes contains the events fetched from the API for each inbox,
 	// so each inbox is fetched at most once per request.
-	inboxes    map[string]*loopInbox
+	inboxes    map[string]*objectInbox
 	read       map[string][]string
 	httpClient *http.Client
 }
 
-// loopInbox is the events of one inbox and the index of the next unread
+// objectInbox is the events of one inbox and the index of the next unread
 // event.
-type loopInbox struct {
-	events []LoopInboxEvent
+type objectInbox struct {
+	events []ObjectInboxEvent
 	next   int
 }
 
-// LoopInboxEvent is one event in a loop inbox.  ID is the inbox id the
-// SDK sends back in LoopReturn.Read.  it is not the event id.
-type LoopInboxEvent struct {
+// ObjectInboxEvent is one event in an object inbox.  ID is the inbox id the
+// SDK sends back in ObjectReturn.Read.  it is not the event id.
+type ObjectInboxEvent struct {
 	ID    string          `json:"id"`
 	Event json.RawMessage `json:"event"`
 }
 
-func newLoopCollector(httpClient *http.Client) *LoopCollector {
+func newObjectCollector(httpClient *http.Client) *ObjectCollector {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	return &LoopCollector{
-		subscribe:   map[string]opcode.LoopSubscribe{},
+	return &ObjectCollector{
+		subscribe:   map[string]opcode.ObjectSubscribe{},
 		unsubscribe: map[string]struct{}{},
-		inboxes:     map[string]*loopInbox{},
+		inboxes:     map[string]*objectInbox{},
 		read:        map[string][]string{},
 		httpClient:  httpClient,
 	}
 }
 
 // Wake schedules the next run.  the last call in a run wins.
-func (c *LoopCollector) Wake(id string, after time.Duration) {
+func (c *ObjectCollector) Wake(id string, after time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.wake = &opcode.LoopWake{
+	c.wake = &opcode.ObjectWake{
 		ID:    id,
 		After: str2duration.String(after),
 	}
 }
 
 // End finishes the instance.  it drops any wake from the result.
-func (c *LoopCollector) End() {
+func (c *ObjectCollector) End() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.end = true
@@ -81,13 +81,13 @@ func (c *LoopCollector) End() {
 
 // Subscribe records a subscription to event, filtered by expr.  a repeated
 // id in one run keeps the last call.  it also drops an Unsubscribe for the
-// same id made earlier in this run.  a zero ttl sends no ttl.  loop.Subscribe
+// same id made earlier in this run.  a zero ttl sends no ttl.  object.Subscribe
 // rejects a negative ttl before this call.
-func (c *LoopCollector) Subscribe(id string, event, expr string, ttl time.Duration) {
+func (c *ObjectCollector) Subscribe(id string, event, expr string, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.unsubscribe, id)
-	sub := opcode.LoopSubscribe{
+	sub := opcode.ObjectSubscribe{
 		ID:    id,
 		Event: event,
 		If:    expr,
@@ -100,22 +100,22 @@ func (c *LoopCollector) Subscribe(id string, event, expr string, ttl time.Durati
 
 // Unsubscribe removes a subscription.  it also drops a Subscribe for the
 // same id made earlier in this run.
-func (c *LoopCollector) Unsubscribe(id string) {
+func (c *ObjectCollector) Unsubscribe(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.subscribe, id)
 	c.unsubscribe[id] = struct{}{}
 }
 
-// Result builds the LoopReturn payload for the given state.  version is
-// the version from the request's loop block and is sent back unchanged.
+// Result builds the ObjectReturn payload for the given state.  version is
+// the version from the request's object block and is sent back unchanged.
 // subscribe entries and unsubscribe ids are sorted by id so the payload
 // is stable.
-func (c *LoopCollector) Result(state json.RawMessage, version int64) opcode.LoopReturn {
+func (c *ObjectCollector) Result(state json.RawMessage, version int64) opcode.ObjectReturn {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	ret := opcode.LoopReturn{
+	ret := opcode.ObjectReturn{
 		State:   state,
 		Version: version,
 		End:     c.end,
@@ -127,7 +127,7 @@ func (c *LoopCollector) Result(state json.RawMessage, version int64) opcode.Loop
 	for _, sub := range c.subscribe {
 		ret.Subscribe = append(ret.Subscribe, sub)
 	}
-	slices.SortFunc(ret.Subscribe, func(a, b opcode.LoopSubscribe) int {
+	slices.SortFunc(ret.Subscribe, func(a, b opcode.ObjectSubscribe) int {
 		return strings.Compare(a.ID, b.ID)
 	})
 	for id := range c.unsubscribe {
@@ -143,30 +143,30 @@ func (c *LoopCollector) Result(state json.RawMessage, version int64) opcode.Loop
 	return ret
 }
 
-// ReadLoopInbox calls decode for up to n unread events from the inbox id,
+// ReadObjectInbox calls decode for up to n unread events from the inbox id,
 // or for all unread events when n is below zero.  it records each event it
 // gives to decode as read.  it stops at the first event that decode rejects
 // and returns the error.  that event is also recorded as read, so the server
 // deletes it and it does not block later reads.  the first read of an inbox
 // in a request fetches its events from the API.  it never waits for new
 // events.
-func ReadLoopInbox(ctx context.Context, mgr InvocationManager, id string, n int, decode func(json.RawMessage) error) error {
+func ReadObjectInbox(ctx context.Context, mgr InvocationManager, id string, n int, decode func(json.RawMessage) error) error {
 	req := mgr.Request()
-	if req == nil || req.Loop == nil || req.Loop.Inboxes[id].Count <= 0 {
+	if req == nil || req.Object == nil || req.Object.Inboxes[id].Count <= 0 {
 		return nil
 	}
 
-	c := mgr.Loop()
+	c := mgr.Object()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	inbox, ok := c.inboxes[id]
 	if !ok {
-		events, err := fetchLoopInbox(ctx, mgr, c.httpClient, req.CallCtx.RunID, id)
+		events, err := fetchObjectInbox(ctx, mgr, c.httpClient, req.CallCtx.RunID, id)
 		if err != nil {
 			return err
 		}
-		inbox = &loopInbox{events: events}
+		inbox = &objectInbox{events: events}
 		c.inboxes[id] = inbox
 	}
 
@@ -184,8 +184,8 @@ func ReadLoopInbox(ctx context.Context, mgr InvocationManager, id string, n int,
 	return nil
 }
 
-// fetchLoopInbox loads the events the server saved for this run's inbox.
-func fetchLoopInbox(ctx context.Context, mgr InvocationManager, client *http.Client, runID, id string) ([]LoopInboxEvent, error) {
+// fetchObjectInbox loads the events the server saved for this run's inbox.
+func fetchObjectInbox(ctx context.Context, mgr InvocationManager, client *http.Client, runID, id string) ([]ObjectInboxEvent, error) {
 	base := mgr.APIBaseURL()
 	if base == "" {
 		base = env.APIServerURL(nil)
@@ -204,12 +204,12 @@ func fetchLoopInbox(ctx context.Context, mgr InvocationManager, client *http.Cli
 		AuthToken:         key,
 		AuthTokenFallback: fallback,
 	}
-	path := fmt.Sprintf("/v2/execution/runs/%s/loop/inboxes/%s", url.PathEscape(runID), url.PathEscape(id))
+	path := fmt.Sprintf("/v2/execution/runs/%s/object/inboxes/%s", url.PathEscape(runID), url.PathEscape(id))
 	var resp struct {
-		Data []LoopInboxEvent `json:"data"`
+		Data []ObjectInboxEvent `json:"data"`
 	}
 	if err := fetchAPIData(ctx, client, opts, path, &resp); err != nil {
-		return nil, fmt.Errorf("failed to read loop inbox %q: %w", id, err)
+		return nil, fmt.Errorf("failed to read object inbox %q: %w", id, err)
 	}
 	return resp.Data, nil
 }

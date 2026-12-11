@@ -15,7 +15,7 @@ type sdkRequestIDCtxKey struct{}
 
 type sdkJobIDCtxKey struct{}
 
-type sdkLoopCtxKey struct{}
+type sdkObjectCtxKey struct{}
 
 // DispatchRequestID is the single source of truth for the per-dispatch
 // GenerationID the executor stamps on outbound SDK requests.
@@ -47,17 +47,17 @@ func JobIDFromContext(ctx context.Context) string {
 // executor that handles the inbox opcodes behind step.subscribe.
 const CapabilitySubscribe = "subscribe"
 
-// WithLoop stores the loop block for one SDK request.  MarshalV1 copies it
-// onto SDKRequest.Loop.
-func WithLoop(ctx context.Context, loop *SDKLoopRequest) context.Context {
-	return context.WithValue(ctx, sdkLoopCtxKey{}, loop)
+// WithObject stores the object block for one SDK request.  MarshalV1 copies it
+// onto SDKRequest.Object.
+func WithObject(ctx context.Context, object *SDKObjectRequest) context.Context {
+	return context.WithValue(ctx, sdkObjectCtxKey{}, object)
 }
 
-// LoopFromContext returns the loop block for this SDK request.  it is nil
-// for a function without a loop.
-func LoopFromContext(ctx context.Context) *SDKLoopRequest {
-	loop, _ := ctx.Value(sdkLoopCtxKey{}).(*SDKLoopRequest)
-	return loop
+// ObjectFromContext returns the object block for this SDK request.  it is nil
+// for a function without an object.
+func ObjectFromContext(ctx context.Context) *SDKObjectRequest {
+	object, _ := ctx.Value(sdkObjectCtxKey{}).(*SDKObjectRequest)
+	return object
 }
 
 type SDKRequest struct {
@@ -68,9 +68,9 @@ type SDKRequest struct {
 	// For the "defer" opcodes
 	Defers map[string]SDKDeferEntry `json:"defers"`
 
-	// Loop is set for loop functions only.  the SDK fails the run when a
-	// loop function gets a request without it.
-	Loop *SDKLoopRequest `json:"loop,omitempty"`
+	// Object is set for object functions only.  the SDK fails the run when an
+	// object function gets a request without it.
+	Object *SDKObjectRequest `json:"object,omitempty"`
 
 	Context *SDKRequestContext `json:"ctx"`
 	// Version indicates the version used to manage the SDK request context.
@@ -95,31 +95,31 @@ type SDKDeferEntry struct {
 	Abortable bool `json:"abortable"`
 }
 
-// SDKLoopRequest carries the committed loop state and the input that woke
+// SDKObjectRequest carries the committed object state and the input that woke
 // the run.  it is resent on every re-entry of the run, like the step memo.
-type SDKLoopRequest struct {
+type SDKObjectRequest struct {
 	// State is null until the first commit.
 	State json.RawMessage `json:"state"`
 	// Card is the committed status card, omitted when unset.
-	Card    json.RawMessage         `json:"card,omitempty"`
-	Version int64                   `json:"version"`
-	Scope   string                  `json:"scope,omitempty"`
-	Key     string                  `json:"key"`
-	Input   SDKLoopInput            `json:"input"`
-	Inboxes map[string]SDKLoopInbox `json:"inboxes,omitempty"`
+	Card    json.RawMessage           `json:"card,omitempty"`
+	Version int64                     `json:"version"`
+	Scope   string                    `json:"scope,omitempty"`
+	Key     string                    `json:"key"`
+	Input   SDKObjectInput            `json:"input"`
+	Inboxes map[string]SDKObjectInbox `json:"inboxes,omitempty"`
 }
 
-// SDKLoopInbox says how many events one inbox gives the run.  the SDK
+// SDKObjectInbox says how many events one inbox gives the run.  the SDK
 // fetches the events from the inbox API.
-type SDKLoopInbox struct {
+type SDKObjectInbox struct {
 	Count int `json:"count"`
 }
 
-// SDKLoopInput says why the run was invoked.  Kind is one of the loops
+// SDKObjectInput says why the run was invoked.  Kind is one of the objects
 // package input constants, "event", "subscription", "wake", or "tick".  ID
 // is the subscription id or the wake id for those two kinds and empty
 // otherwise.
-type SDKLoopInput struct {
+type SDKObjectInput struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
 }

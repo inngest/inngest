@@ -12,7 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/driver"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/kv/kvredis"
@@ -28,25 +28,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const loopTestKeyExpr = "event.data.id"
+const objectTestKeyExpr = "event.data.id"
 
-// loopHarness runs Schedule against real state, queue, and loop store Lua.
+// objectHarness runs Schedule against real state, queue, and object store Lua.
 // finished collects the events Finalize publishes, so a test can read the
 // run output from the function finished event.
-type loopHarness struct {
+type objectHarness struct {
 	ctx      context.Context
 	e        *executor
-	store    loops.Store
+	store    objects.Store
 	q        queue.Queue
 	shard    queue.QueueShard
 	req      execution.ScheduleRequest
 	finished []event.Event
 	// mr is the redis all the stores run on.  a test moves its time
-	// forward to expire a loop record.
+	// forward to expire an object record.
 	mr *miniredis.Miniredis
 }
 
-func newLoopHarness(t *testing.T, queueOpts ...queue.QueueOpt) *loopHarness {
+func newObjectHarness(t *testing.T, queueOpts ...queue.QueueOpt) *objectHarness {
 	t.Helper()
 	ctx := logger.WithStdlib(context.Background(), logger.VoidLogger())
 	mr := miniredis.RunT(t)
@@ -67,16 +67,16 @@ func newLoopHarness(t *testing.T, queueOpts ...queue.QueueOpt) *loopHarness {
 	shard := redis_state.NewQueueShard("local", redis_state.NewQueueClient(rc, redis_state.QueueDefaultKey), queueOpts...)
 	registry, err := queue.NewSingleShardRegistry(shard)
 	require.NoError(t, err)
-	q, err := queue.New(ctx, "loop-schedule", registry, queueOpts...)
+	q, err := queue.New(ctx, "object-schedule", registry, queueOpts...)
 	require.NoError(t, err)
-	store := loops.NewStore(kvredis.New(rc, ""))
+	store := objects.NewStore(kvredis.New(rc, ""))
 
 	req := capScheduleRequest(nil)
-	req.Function.Name = "loop-fn"
-	req.Function.Slug = "loop-fn"
-	req.Function.Loop = &inngest.Loop{
-		Kind: "loop",
-		Key:  loopTestKeyExpr,
+	req.Function.Name = "object-fn"
+	req.Function.Slug = "object-fn"
+	req.Function.Object = &inngest.Object{
+		Kind: "object",
+		Key:  objectTestKeyExpr,
 	}
 	req.Function.Steps = []inngest.Step{
 		{
@@ -85,7 +85,7 @@ func newLoopHarness(t *testing.T, queueOpts ...queue.QueueOpt) *loopHarness {
 			URI:  "http://example.com/api/inngest",
 		},
 	}
-	key := loopTestKeyExpr
+	key := objectTestKeyExpr
 	req.Function.Concurrency = &inngest.ConcurrencyLimits{
 		Fn: []inngest.FnConcurrency{
 			{
@@ -104,12 +104,12 @@ func newLoopHarness(t *testing.T, queueOpts ...queue.QueueOpt) *loopHarness {
 		smv2:              redis_state.MustRunServiceV2(mgr),
 		queue:             q,
 		shards:            registry,
-		loops:             store,
+		objects:             store,
 		fl:                singletonRetryFunctionLoader{fn: &req.Function},
 		tracerProvider:    newRecordingTracerProvider(),
 		conditionalTracer: telemetrytrace.NoopConditionalTracer(),
 	}
-	h := &loopHarness{
+	h := &objectHarness{
 		ctx:   ctx,
 		e:     e,
 		store: store,
@@ -127,8 +127,8 @@ func newLoopHarness(t *testing.T, queueOpts ...queue.QueueOpt) *loopHarness {
 
 // request returns a copy of the base request with a fresh event and run id.
 // a nil input uses the base trigger event.  a tick or wake event from the
-// loops package replaces it.
-func (h *loopHarness) request(input *event.Event) (execution.ScheduleRequest, sv2.ID) {
+// objects package replaces it.
+func (h *objectHarness) request(input *event.Event) (execution.ScheduleRequest, sv2.ID) {
 	req := cloneScheduleRequest(h.req)
 	evt := req.Events[0].(event.InternalEvent)
 	evt.ID = ulid.Make()
@@ -153,44 +153,44 @@ func (h *loopHarness) request(input *event.Event) (execution.ScheduleRequest, sv
 
 // open schedules the trigger and opens the instance.  Schedule writes no
 // record for a trigger.
-func (h *loopHarness) open(t *testing.T) (execution.ScheduleRequest, sv2.ID) {
+func (h *objectHarness) open(t *testing.T) (execution.ScheduleRequest, sv2.ID) {
 	t.Helper()
 	req, id := h.request(nil)
 	_, _, err := h.e.Schedule(h.ctx, req)
 	require.NoError(t, err)
-	_, err = h.store.Open(h.ctx, h.loopID("user-1"))
+	_, err = h.store.Open(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	return req, id
 }
 
-func (h *loopHarness) loopID(key string) loops.ID {
-	return loops.NewID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, key)
+func (h *objectHarness) objectID(key string) objects.ID {
+	return objects.NewID(domain.NewTenant(h.req.AccountID, h.req.WorkspaceID), h.req.Function.ID, key)
 }
 
-// instanceLoopID returns the LoopID of the record the harness key has now.
+// instanceObjectID returns the ObjectID of the record the harness key has now.
 // the test fails when the record is gone.
-func (h *loopHarness) instanceLoopID(t *testing.T) ulid.ULID {
+func (h *objectHarness) instanceObjectID(t *testing.T) ulid.ULID {
 	t.Helper()
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
-	return snap.LoopID
+	return snap.ObjectID
 }
 
 // tick returns a tick event for the record the harness key has now.
-func (h *loopHarness) tick(t *testing.T) *event.Event {
+func (h *objectHarness) tick(t *testing.T) *event.Event {
 	t.Helper()
-	return new(loops.NewTickEvent("user-1", h.instanceLoopID(t)))
+	return new(objects.NewTickEvent("user-1", h.instanceObjectID(t)))
 }
 
 // wake returns a wake event for the record the harness key has now.
-func (h *loopHarness) wake(t *testing.T, wakeID string) *event.Event {
+func (h *objectHarness) wake(t *testing.T, wakeID string) *event.Event {
 	t.Helper()
-	return new(loops.NewWakeEvent("user-1", wakeID, h.instanceLoopID(t)))
+	return new(objects.NewWakeEvent("user-1", wakeID, h.instanceObjectID(t)))
 }
 
 // requireStartSemaphore asserts the run's one start item carries the keyed
-// loop semaphore for key.
-func (h *loopHarness) requireStartSemaphore(t *testing.T, id sv2.ID, key string) {
+// object semaphore for key.
+func (h *objectHarness) requireStartSemaphore(t *testing.T, id sv2.ID, key string) {
 	t.Helper()
 	scope := queue.Scope{
 		AccountID:  id.Tenant.AccountID,
@@ -202,7 +202,7 @@ func (h *loopHarness) requireStartSemaphore(t *testing.T, id sv2.ID, key string)
 	require.Len(t, items, 1)
 	require.Equal(t, []constraintapi.Semaphore{
 		{
-			ID:               constraintapi.SemaphoreIDFnKey(id.FunctionID, loopTestKeyExpr),
+			ID:               constraintapi.SemaphoreIDFnKey(id.FunctionID, objectTestKeyExpr),
 			EvaluatedKeyHash: util.XXHash(key),
 			Weight:           1,
 			Release:          constraintapi.SemaphoreReleaseManual,
@@ -210,8 +210,8 @@ func (h *loopHarness) requireStartSemaphore(t *testing.T, id sv2.ID, key string)
 	}, items[0].Data.Semaphores)
 }
 
-func TestScheduleLoopTrigger(t *testing.T) {
-	h := newLoopHarness(t)
+func TestScheduleObjectTrigger(t *testing.T) {
+	h := newObjectHarness(t)
 	req, id := h.request(nil)
 
 	runID, md, err := h.e.Schedule(h.ctx, req)
@@ -221,15 +221,15 @@ func TestScheduleLoopTrigger(t *testing.T) {
 
 	// a trigger writes no record at schedule.  the first request of the
 	// run opens it.
-	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+	require.ErrorIs(t, err, objects.ErrNotFound)
 
 	_, err = h.e.smv2.LoadMetadata(h.ctx, id)
 	require.NoError(t, err)
 	h.requireStartSemaphore(t, id, "user-1")
 }
 
-func TestScheduleLoopInputs(t *testing.T) {
+func TestScheduleObjectInputs(t *testing.T) {
 	tests := []struct {
 		name string
 		open bool
@@ -246,8 +246,8 @@ func TestScheduleLoopInputs(t *testing.T) {
 	}{
 		{
 			name:    "tick on a missing instance",
-			input:   new(loops.NewTickEvent("user-1", ulid.Make())),
-			wantErr: ErrLoopEnded,
+			input:   new(objects.NewTickEvent("user-1", ulid.Make())),
+			wantErr: ErrObjectEnded,
 		},
 		{
 			name: "tick on an open instance",
@@ -260,31 +260,31 @@ func TestScheduleLoopInputs(t *testing.T) {
 			wake: "wake-1",
 		},
 		{
-			name:    "tick of another loop id on an open instance",
+			name:    "tick of another object id on an open instance",
 			open:    true,
-			input:   new(loops.NewTickEvent("user-1", ulid.Make())),
-			wantErr: ErrLoopEnded,
+			input:   new(objects.NewTickEvent("user-1", ulid.Make())),
+			wantErr: ErrObjectEnded,
 		},
 		{
-			name:    "wake of another loop id on an open instance",
+			name:    "wake of another object id on an open instance",
 			open:    true,
-			input:   new(loops.NewWakeEvent("user-1", "wake-1", ulid.Make())),
-			wantErr: ErrLoopEnded,
+			input:   new(objects.NewWakeEvent("user-1", "wake-1", ulid.Make())),
+			wantErr: ErrObjectEnded,
 		},
 		{
-			name: "tick without a loop id on an open instance",
+			name: "tick without an object id on an open instance",
 			open: true,
 			input: &event.Event{
-				Name: loops.EventTick,
+				Name: objects.EventTick,
 				Data: map[string]any{"key": "user-1"},
 			},
-			wantErr: ErrLoopEnded,
+			wantErr: ErrObjectEnded,
 		},
 		{
 			name: "tick without a key",
 			open: true,
 			input: &event.Event{
-				Name: loops.EventTick,
+				Name: objects.EventTick,
 				Data: map[string]any{},
 			},
 			wantMsg: "has no key",
@@ -293,7 +293,7 @@ func TestScheduleLoopInputs(t *testing.T) {
 			name: "wake without an id",
 			open: true,
 			input: &event.Event{
-				Name: loops.EventWake,
+				Name: objects.EventWake,
 				Data: map[string]any{"key": "user-1"},
 			},
 			wantMsg: "has no wake id",
@@ -301,7 +301,7 @@ func TestScheduleLoopInputs(t *testing.T) {
 		{
 			name:    "event without the key field",
 			data:    map[string]any{},
-			wantErr: loops.ErrNoKey,
+			wantErr: objects.ErrNoKey,
 		},
 		{
 			name:    "key expression that fails to evaluate",
@@ -311,7 +311,7 @@ func TestScheduleLoopInputs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := newLoopHarness(t)
+			h := newObjectHarness(t)
 			if tt.open {
 				h.open(t)
 			}
@@ -330,7 +330,7 @@ func TestScheduleLoopInputs(t *testing.T) {
 				req.Events[0] = evt
 			}
 			if tt.keyExpr != "" {
-				req.Function.Loop.Key = tt.keyExpr
+				req.Function.Object.Key = tt.keyExpr
 			}
 
 			runID, md, err := h.e.Schedule(h.ctx, req)
@@ -358,35 +358,35 @@ func TestScheduleLoopInputs(t *testing.T) {
 	}
 }
 
-func TestScheduleLoopWithoutSemaphore(t *testing.T) {
-	h := newLoopHarness(t)
+func TestScheduleObjectWithoutSemaphore(t *testing.T) {
+	h := newObjectHarness(t)
 	h.req.Function.Concurrency = nil
 	req, id := h.request(nil)
 
 	_, _, err := h.e.Schedule(h.ctx, req)
-	require.ErrorIs(t, err, ErrNoLoopSemaphore)
+	require.ErrorIs(t, err, ErrNoObjectSemaphore)
 	_, err = h.e.smv2.LoadMetadata(h.ctx, id)
 	require.ErrorIs(t, err, state.ErrRunNotFound)
-	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+	require.ErrorIs(t, err, objects.ErrNotFound)
 }
 
-func TestScheduleLoopWithoutStore(t *testing.T) {
-	h := newLoopHarness(t)
-	h.e.loops = nil
+func TestScheduleObjectWithoutStore(t *testing.T) {
+	h := newObjectHarness(t)
+	h.e.objects = nil
 	req, id := h.request(nil)
 
 	_, _, err := h.e.Schedule(h.ctx, req)
-	require.ErrorIs(t, err, ErrNoLoopStore)
+	require.ErrorIs(t, err, ErrNoObjectStore)
 	_, err = h.e.smv2.LoadMetadata(h.ctx, id)
 	require.ErrorIs(t, err, state.ErrRunNotFound)
-	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+	require.ErrorIs(t, err, objects.ErrNotFound)
 }
 
-func TestLoopRequest(t *testing.T) {
+func TestObjectRequest(t *testing.T) {
 	t.Run("open instance returns the block", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		req, id := h.request(nil)
 		_, _, err := h.e.Schedule(h.ctx, req)
 		require.NoError(t, err)
@@ -396,70 +396,70 @@ func TestLoopRequest(t *testing.T) {
 		require.NoError(t, err)
 
 		// the state is nil until the first commit and marshals as null.
-		loop, replay, err := h.e.loopRequest(h.ctx, &runInstance{
+		object, replay, err := h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      req.Function,
 			events: evts,
 		})
 		require.NoError(t, err)
 		require.Nil(t, replay)
-		require.Equal(t, &driver.SDKLoopRequest{
+		require.Equal(t, &driver.SDKObjectRequest{
 			State:   nil,
 			Version: 0,
 			Key:     "user-1",
-			Input: driver.SDKLoopInput{
-				Kind: loops.InputEvent,
+			Input: driver.SDKObjectInput{
+				Kind: objects.InputEvent,
 			},
-		}, loop)
+		}, object)
 
 		// a commit by an earlier run is the state the next request sees.
-		opened, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		opened, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
-		_, err = h.store.Commit(h.ctx, loops.Commit{
+		_, err = h.store.Commit(h.ctx, objects.Commit{
 			Base:  opened,
 			RunID: ulid.Make(),
 			State: json.RawMessage(`{"n":1}`),
 		})
 		require.NoError(t, err)
 
-		loop, replay, err = h.e.loopRequest(h.ctx, &runInstance{
+		object, replay, err = h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      req.Function,
 			events: evts,
 		})
 		require.NoError(t, err)
 		require.Nil(t, replay)
-		require.JSONEq(t, `{"n":1}`, string(loop.State))
-		require.Equal(t, int64(1), loop.Version)
+		require.JSONEq(t, `{"n":1}`, string(object.State))
+		require.Equal(t, int64(1), object.Version)
 	})
 
 	t.Run("a commit by the same run replays the return", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		req, id := h.open(t)
 		md, err := h.e.smv2.LoadMetadata(h.ctx, id)
 		require.NoError(t, err)
 		evts, err := h.e.smv2.LoadEvents(h.ctx, id)
 		require.NoError(t, err)
-		opened, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		opened, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
-		_, err = h.store.Commit(h.ctx, loops.Commit{
+		_, err = h.store.Commit(h.ctx, objects.Commit{
 			Base:  opened,
 			RunID: id.RunID,
 			State: json.RawMessage(`{"n":1}`),
 		})
 		require.NoError(t, err)
 
-		loop, replay, err := h.e.loopRequest(h.ctx, &runInstance{
+		object, replay, err := h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      req.Function,
 			events: evts,
 		})
 		require.NoError(t, err)
-		require.Nil(t, loop)
+		require.Nil(t, object)
 		require.NotNil(t, replay)
 		require.Len(t, replay.Generator, 1)
-		require.Equal(t, enums.OpcodeLoopReturn, replay.Generator[0].Op)
-		ret, err := replay.Generator[0].LoopReturn()
+		require.Equal(t, enums.OpcodeObjectReturn, replay.Generator[0].Op)
+		ret, err := replay.Generator[0].ObjectReturn()
 		require.NoError(t, err)
 		require.JSONEq(t, `{"n":1}`, string(ret.State))
 		require.Equal(t, int64(0), ret.Version)
@@ -468,60 +468,60 @@ func TestLoopRequest(t *testing.T) {
 	})
 
 	t.Run("a saved return replays the end", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		req, id := h.open(t)
 		evts, err := h.e.smv2.LoadEvents(h.ctx, id)
 		require.NoError(t, err)
-		saved, err := json.Marshal(savedLoopReturn{
-			Return: state.LoopReturn{
+		saved, err := json.Marshal(savedObjectReturn{
+			Return: state.ObjectReturn{
 				State:   json.RawMessage(`{"done":true}`),
 				Version: 0,
 				End:     true,
 			},
 		})
 		require.NoError(t, err)
-		_, err = h.e.smv2.SaveStep(h.ctx, id, loops.ReturnStepID, saved)
+		_, err = h.e.smv2.SaveStep(h.ctx, id, objects.ReturnStepID, saved)
 		require.NoError(t, err)
 		// the saved step is on the stack of the metadata the next attempt loads.
 		md, err := h.e.smv2.LoadMetadata(h.ctx, id)
 		require.NoError(t, err)
-		require.Contains(t, md.Stack, loops.ReturnStepID)
-		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		require.Contains(t, md.Stack, objects.ReturnStepID)
+		snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 		require.NoError(t, h.store.End(h.ctx, snap))
 
-		loop, replay, err := h.e.loopRequest(h.ctx, &runInstance{
+		object, replay, err := h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      req.Function,
 			events: evts,
 		})
 		require.NoError(t, err)
-		require.Nil(t, loop)
+		require.Nil(t, object)
 		require.NotNil(t, replay)
-		ret, err := replay.Generator[0].LoopReturn()
+		ret, err := replay.Generator[0].ObjectReturn()
 		require.NoError(t, err)
 		require.True(t, ret.End)
 		require.Equal(t, int64(0), ret.Version)
 		require.JSONEq(t, `{"done":true}`, string(ret.State))
 
 		// a fresh instance opened by a later trigger does not change that.
-		_, err = h.store.Open(h.ctx, h.loopID("user-1"))
+		_, err = h.store.Open(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
-		loop, replay, err = h.e.loopRequest(h.ctx, &runInstance{
+		object, replay, err = h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      req.Function,
 			events: evts,
 		})
 		require.NoError(t, err)
-		require.Nil(t, loop)
+		require.Nil(t, object)
 		require.NotNil(t, replay)
-		ret, err = replay.Generator[0].LoopReturn()
+		ret, err = replay.Generator[0].ObjectReturn()
 		require.NoError(t, err)
 		require.True(t, ret.End)
 	})
 
 	t.Run("a trigger on a missing instance opens a fresh one", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		req, id := h.request(nil)
 		_, _, err := h.e.Schedule(h.ctx, req)
 		require.NoError(t, err)
@@ -529,33 +529,33 @@ func TestLoopRequest(t *testing.T) {
 		require.NoError(t, err)
 		evts, err := h.e.smv2.LoadEvents(h.ctx, id)
 		require.NoError(t, err)
-		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-		require.ErrorIs(t, err, loops.ErrNotFound)
+		_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+		require.ErrorIs(t, err, objects.ErrNotFound)
 
-		loop, replay, err := h.e.loopRequest(h.ctx, &runInstance{
+		object, replay, err := h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      req.Function,
 			events: evts,
 		})
 		require.NoError(t, err)
 		require.Nil(t, replay)
-		require.Equal(t, &driver.SDKLoopRequest{
+		require.Equal(t, &driver.SDKObjectRequest{
 			State:   nil,
 			Version: 0,
 			Key:     "user-1",
-			Input: driver.SDKLoopInput{
-				Kind: loops.InputEvent,
+			Input: driver.SDKObjectInput{
+				Kind: objects.InputEvent,
 			},
-		}, loop)
-		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		}, object)
+		snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, int64(0), snap.Counter)
-		require.NotEqual(t, ulid.ULID{}, snap.LoopID)
-		require.NotEqual(t, id.RunID, snap.LoopID)
+		require.NotEqual(t, ulid.ULID{}, snap.ObjectID)
+		require.NotEqual(t, id.RunID, snap.ObjectID)
 	})
 
-	t.Run("a tick on a missing instance returns ErrLoopEnded", func(t *testing.T) {
-		h := newLoopHarness(t)
+	t.Run("a tick on a missing instance returns ErrObjectEnded", func(t *testing.T) {
+		h := newObjectHarness(t)
 		h.open(t)
 		req, id := h.request(h.tick(t))
 		_, _, err := h.e.Schedule(h.ctx, req)
@@ -564,24 +564,24 @@ func TestLoopRequest(t *testing.T) {
 		require.NoError(t, err)
 		evts, err := h.e.smv2.LoadEvents(h.ctx, id)
 		require.NoError(t, err)
-		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 		require.NoError(t, h.store.End(h.ctx, snap))
 
-		loop, replay, err := h.e.loopRequest(h.ctx, &runInstance{
+		object, replay, err := h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      req.Function,
 			events: evts,
 		})
-		require.ErrorIs(t, err, ErrLoopEnded)
-		require.Nil(t, loop)
+		require.ErrorIs(t, err, ErrObjectEnded)
+		require.Nil(t, object)
 		require.Nil(t, replay)
-		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-		require.ErrorIs(t, err, loops.ErrNotFound)
+		_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+		require.ErrorIs(t, err, objects.ErrNotFound)
 	})
 
-	t.Run("function without Loop gets nil", func(t *testing.T) {
-		h := newLoopHarness(t)
+	t.Run("function without Object gets nil", func(t *testing.T) {
+		h := newObjectHarness(t)
 		req, id := h.request(nil)
 		_, _, err := h.e.Schedule(h.ctx, req)
 		require.NoError(t, err)
@@ -591,14 +591,14 @@ func TestLoopRequest(t *testing.T) {
 		require.NoError(t, err)
 
 		fn := req.Function
-		fn.Loop = nil
-		loop, replay, err := h.e.loopRequest(h.ctx, &runInstance{
+		fn.Object = nil
+		object, replay, err := h.e.objectRequest(h.ctx, &runInstance{
 			md:     md,
 			f:      fn,
 			events: evts,
 		})
 		require.NoError(t, err)
-		require.Nil(t, loop)
+		require.Nil(t, object)
 		require.Nil(t, replay)
 	})
 }

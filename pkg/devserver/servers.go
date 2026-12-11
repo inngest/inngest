@@ -35,7 +35,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/cancellation"
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/debounce"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/realtime"
@@ -277,10 +277,10 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 			},
 			MissingStateLoader: scoreMetadataLoader(p.CQRS),
 		}),
-		LoopStates: loops.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
-		LoopInbox: apiv2.NewStateLoopInboxProvider(apiv2.StateLoopInboxProviderOptions{
-			State:     p.Devserver.State,
-			LoopInbox: loops.NewInboxStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
+		ObjectStates: objects.NewStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
+		ObjectInbox: apiv2.NewStateObjectInboxProvider(apiv2.StateObjectInboxProviderOptions{
+			State:       p.Devserver.State,
+			ObjectInbox: objects.NewInboxStore(kvredis.New(p.Clients.unsharded, "{kv}:")),
 			Auth: func(ctx context.Context) (uuid.UUID, error) {
 				return consts.DevServerAccountID, nil
 			},

@@ -1,4 +1,4 @@
-package sdkloop
+package sdkobject
 
 import (
 	"context"
@@ -13,12 +13,12 @@ import (
 	"github.com/inngest/inngest/pkg/execution/driver"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngestgo"
-	"github.com/inngest/inngestgo/loop"
+	"github.com/inngest/inngestgo/object"
 	"github.com/inngest/inngestgo/step"
 	"github.com/stretchr/testify/require"
 )
 
-// this file is the Go port of the connect rollout fsm in loop.md.  state
+// this file is the Go port of the connect rollout fsm in object.md.  state
 // holds intent.  the compute list is the truth about what runs.  every
 // input ends in the same reconcile.
 
@@ -62,7 +62,7 @@ func newRollout(t *testing.T, c inngestgo.Client, fake *compute) {
 
 	_, err := inngestgo.CreateFSM(
 		c,
-		inngestgo.LoopOpts[rolloutState]{
+		inngestgo.ObjectOpts[rolloutState]{
 			FunctionOpts: inngestgo.FunctionOpts{
 				ID: "connect-app",
 			},
@@ -77,17 +77,17 @@ func newRollout(t *testing.T, c inngestgo.Client, fake *compute) {
 			inngestgo.EventTrigger("compute/deploy.created", nil),
 			inngestgo.EventTrigger("compute/workload.terminated", nil),
 		},
-		func(ctx context.Context, in inngestgo.LoopInput[rolloutEvent], state *rolloutState) error {
-			// a tick and a wake carry no app id in their data.  the loop
+		func(ctx context.Context, in inngestgo.ObjectInput[rolloutEvent], state *rolloutState) error {
+			// a tick and a wake carry no app id in their data.  the object
 			// key is the app id for every input.
-			appID := in.Loop.Key
+			appID := in.Object.Key
 			// now is the input's timestamp.  the handler never reads the
 			// clock, so a replay sees the same time.
 			now := in.Event.Timestamp
 
 			// a new deploy sets the intent.  a terminate, a tick, and a
 			// wake change nothing here.
-			if in.Loop.Kind == inngestgo.LoopInputEvent && in.Event.Name == "compute/deploy.created" {
+			if in.Object.Kind == inngestgo.ObjectInputEvent && in.Event.Name == "compute/deploy.created" {
 				state.Build = in.Event.Data.BuildID
 				state.Desired = in.Event.Data.Replicas
 				state.Phase = "canary"
@@ -170,7 +170,7 @@ func newRollout(t *testing.T, c inngestgo.Client, fake *compute) {
 			}
 			if state.HealthyAt == 0 {
 				state.HealthyAt = now
-				return loop.Wake(ctx, "soak", soak)
+				return object.Wake(ctx, "soak", soak)
 			}
 			if now-state.HealthyAt < soak.Milliseconds() {
 				return nil
@@ -295,7 +295,7 @@ type rolloutRun struct {
 	name  string
 	data  any
 	ts    int64
-	input driver.SDKLoopInput
+	input driver.SDKObjectInput
 }
 
 // eventAt is a trigger event for the app.
@@ -304,7 +304,7 @@ func eventAt(name string, data rolloutEvent, ts int64) rolloutRun {
 		name: name,
 		data: data,
 		ts:   ts,
-		input: driver.SDKLoopInput{
+		input: driver.SDKObjectInput{
 			Kind: "event",
 		},
 	}
@@ -313,10 +313,10 @@ func eventAt(name string, data rolloutEvent, ts int64) rolloutRun {
 // tickAt is the synthesized tick event.  its data is empty.
 func tickAt(ts int64) rolloutRun {
 	return rolloutRun{
-		name: "inngest/loop.tick",
+		name: "inngest/object.tick",
 		data: map[string]any{},
 		ts:   ts,
-		input: driver.SDKLoopInput{
+		input: driver.SDKObjectInput{
 			Kind: "tick",
 		},
 	}
@@ -325,12 +325,12 @@ func tickAt(ts int64) rolloutRun {
 // wakeAt is the synthesized wake event.  its data holds the wake id only.
 func wakeAt(id string, ts int64) rolloutRun {
 	return rolloutRun{
-		name: "inngest/loop.wake",
+		name: "inngest/object.wake",
 		data: map[string]any{
 			"id": id,
 		},
 		ts: ts,
-		input: driver.SDKLoopInput{
+		input: driver.SDKObjectInput{
 			Kind: "wake",
 			ID:   id,
 		},
@@ -338,8 +338,8 @@ func wakeAt(id string, ts int64) rolloutRun {
 }
 
 // drive posts one input for the app and replays each step until the
-// LoopReturn, the way the executor does.
-func drive(t *testing.T, c inngestgo.Client, appID string, st rolloutState, run rolloutRun) (*state.LoopReturn, rolloutState) {
+// ObjectReturn, the way the executor does.
+func drive(t *testing.T, c inngestgo.Client, appID string, st rolloutState, run rolloutRun) (*state.ObjectReturn, rolloutState) {
 	t.Helper()
 
 	stateByt, err := json.Marshal(st)
@@ -349,7 +349,7 @@ func drive(t *testing.T, c inngestgo.Client, appID string, st rolloutState, run 
 		"data": run.data,
 		"ts":   run.ts,
 	}
-	loopReq := &driver.SDKLoopRequest{
+	objectReq := &driver.SDKObjectRequest{
 		State: stateByt,
 		Key:   appID,
 		Input: run.input,
@@ -357,10 +357,10 @@ func drive(t *testing.T, c inngestgo.Client, appID string, st rolloutState, run 
 
 	steps := map[string]any{}
 	for i := 0; i < 10; i++ {
-		out := ops(t, post(t, c, "connect-app", request(t, evt, loopReq, steps)))
+		out := ops(t, post(t, c, "connect-app", request(t, evt, objectReq, steps)))
 		require.Len(t, out, 1)
-		if out[0].Op == enums.OpcodeLoopReturn {
-			ret, err := out[0].LoopReturn()
+		if out[0].Op == enums.OpcodeObjectReturn {
+			ret, err := out[0].ObjectReturn()
 			require.NoError(t, err)
 			var next rolloutState
 			require.NoError(t, json.Unmarshal(ret.State, &next))
@@ -369,7 +369,7 @@ func drive(t *testing.T, c inngestgo.Client, appID string, st rolloutState, run 
 		require.Equal(t, enums.OpcodeStepRun, out[0].Op)
 		steps[out[0].ID] = out[0].Data
 	}
-	t.Fatal("run did not end in a LoopReturn")
+	t.Fatal("run did not end in an ObjectReturn")
 	return nil, rolloutState{}
 }
 
@@ -417,7 +417,7 @@ func TestRolloutExample(t *testing.T) {
 	ret, st = drive(t, c, appID, st, tickAt(at(60*time.Second)))
 	require.Equal(t, "canary", st.Phase)
 	require.Equal(t, at(60*time.Second), st.HealthyAt)
-	require.Equal(t, &state.LoopWake{
+	require.Equal(t, &state.ObjectWake{
 		ID:    "soak",
 		After: "2m",
 	}, ret.Wake)

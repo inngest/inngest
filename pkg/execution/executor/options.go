@@ -14,7 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/debounce"
 	"github.com/inngest/inngest/pkg/execution/driver"
 	"github.com/inngest/inngest/pkg/execution/exechttp"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/ratelimit"
@@ -63,30 +63,30 @@ func WithStateManager(sm sv2.RunService) ExecutorOpt {
 	return set(func(e *executor) { e.smv2 = sm })
 }
 
-// WithLoopStore sets the store that holds loop instances.  scheduling a
-// loop function without it fails with ErrNoLoopStore.
-func WithLoopStore(s loops.Store) ExecutorOpt {
-	return set(func(e *executor) { e.loops = s })
+// WithObjectStore sets the store that holds object instances.  scheduling an
+// object function without it fails with ErrNoObjectStore.
+func WithObjectStore(s objects.Store) ExecutorOpt {
+	return set(func(e *executor) { e.objects = s })
 }
 
-// WithLoopInboxStore sets the store that contains loop inboxes and their
-// subscription index.  without it the cleanup of an ended or expired loop
-// instance deletes no inbox, and each inbox stays until loops.InboxTTL.
-func WithLoopInboxStore(s loops.InboxStore) ExecutorOpt {
-	return set(func(e *executor) { e.loopInbox = s })
+// WithObjectInboxStore sets the store that contains object inboxes and their
+// subscription index.  without it the cleanup of an ended or expired object
+// instance deletes no inbox, and each inbox stays until objects.InboxTTL.
+func WithObjectInboxStore(s objects.InboxStore) ExecutorOpt {
+	return set(func(e *executor) { e.objectInbox = s })
 }
 
-// WithLoopIndex sets the secondary index that tracks active scoped loop
+// WithObjectIndex sets the secondary index that tracks active scoped object
 // instances and their status cards.
-func WithLoopIndex(idx loops.Index) ExecutorOpt {
-	return set(func(e *executor) { e.loopIndex = idx })
+func WithObjectIndex(idx objects.Index) ExecutorOpt {
+	return set(func(e *executor) { e.objectIndex = idx })
 }
 
-// WithLoopSubscriptionMaxTTL sets the longest ttl a tenant's loop
+// WithObjectSubscriptionMaxTTL sets the longest ttl a tenant's object
 // subscriptions can have.  a nil function or a duration of zero or less uses
-// loops.MaxSubscriptionTTL.
-func WithLoopSubscriptionMaxTTL(fn func(context.Context, domain.Tenant) time.Duration) ExecutorOpt {
-	return set(func(e *executor) { e.loopSubscriptionMaxTTL = fn })
+// objects.MaxSubscriptionTTL.
+func WithObjectSubscriptionMaxTTL(fn func(context.Context, domain.Tenant) time.Duration) ExecutorOpt {
+	return set(func(e *executor) { e.objectSubscriptionMaxTTL = fn })
 }
 
 // WithQueue sets which state manager to use when creating an executor.

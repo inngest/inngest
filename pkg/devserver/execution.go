@@ -25,7 +25,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/exechttp"
 	"github.com/inngest/inngest/pkg/execution/executor"
 	"github.com/inngest/inngest/pkg/execution/history"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/ratelimit"
@@ -258,16 +258,16 @@ func newExecutor(p executorParams) (execution.Executor, error) {
 	agg := expragg.NewAggregator(p.Context, 100, 100, p.Pauses, expressions.ExprEvaluator, nil, nil)
 	topic := p.Opts.Config.EventStream.Service.Concrete.TopicName()
 
-	// loop records, loop inboxes, and subscription indexes live under
+	// object records, object inboxes, and subscription indexes live under
 	// "{kv}:".  the key text after the prefix starts with the tenant.
-	loopKV := kvredis.New(p.Clients.unsharded, "{kv}:")
+	objectKV := kvredis.New(p.Clients.unsharded, "{kv}:")
 
 	return executor.NewExecutor(
 		executor.WithHTTPClient(p.HTTPClient),
 		executor.WithStateManager(p.RunService),
-		executor.WithLoopStore(loops.NewStore(loopKV)),
-		executor.WithLoopInboxStore(loops.NewInboxStore(loopKV)),
-		executor.WithLoopIndex(loops.NewIndex(loopKV)),
+		executor.WithObjectStore(objects.NewStore(objectKV)),
+		executor.WithObjectInboxStore(objects.NewInboxStore(objectKV)),
+		executor.WithObjectIndex(objects.NewIndex(objectKV)),
 		executor.WithPauseManager(p.Pauses),
 		executor.WithDriverV1(drivers...),
 		executor.WithDriverV2(httpv2.NewDriver(p.HTTPClient)),

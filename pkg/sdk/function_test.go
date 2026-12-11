@@ -8,24 +8,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSDKFunctionLoop(t *testing.T) {
-	loop := &inngest.Loop{
-		Kind:    "loop",
+func TestSDKFunctionObject(t *testing.T) {
+	object := &inngest.Object{
+		Kind:    "object",
 		Key:     "event.data.id",
 		Tick:    30 * time.Second,
 		IdleTTL: time.Hour,
 	}
 
 	s := SDKFunction{
-		Name: "loop",
+		Name: "object",
 		Triggers: []inngest.Trigger{
 			{
 				EventTrigger: &inngest.EventTrigger{
-					Event: "loop/start",
+					Event: "object/start",
 				},
 			},
 		},
-		Loop: loop,
+		Object: object,
 		Steps: map[string]SDKStep{
 			"step": {
 				ID:   "step",
@@ -39,10 +39,10 @@ func TestSDKFunctionLoop(t *testing.T) {
 
 	fn, err := s.Function()
 	require.NoError(t, err)
-	require.Equal(t, loop, fn.Loop)
+	require.Equal(t, object, fn.Object)
 
-	s.Loop = nil
+	s.Object = nil
 	fn, err = s.Function()
 	require.NoError(t, err)
-	require.Nil(t, fn.Loop)
+	require.Nil(t, fn.Object)
 }

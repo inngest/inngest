@@ -15,7 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/driver"
-	"github.com/inngest/inngest/pkg/execution/loops"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/kv"
@@ -25,25 +25,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// loopReturnDriver answers every request the way an SDK answers a loop run.
+// objectReturnDriver answers every request the way an SDK answers an object run.
 // ops are sent as a 206.  without ops the response is a plain 200 with
-// output.  with echo set, every LoopReturn carries the version from the
-// request's loop block, the way an SDK copies it.
-type loopReturnDriver struct {
+// output.  with echo set, every ObjectReturn carries the version from the
+// request's object block, the way an SDK copies it.
+type objectReturnDriver struct {
 	calls  int
 	ops    []*state.GeneratorOpcode
 	output any
 	echo   bool
-	seen   *driver.SDKLoopRequest
+	seen   *driver.SDKObjectRequest
 }
 
-func (d *loopReturnDriver) Name() string {
+func (d *objectReturnDriver) Name() string {
 	return "http"
 }
 
-func (d *loopReturnDriver) Execute(ctx context.Context, _ sv2.StateLoader, _ sv2.Metadata, _ queue.Item, _ inngest.Edge, step inngest.Step, _ int, _ int) (*state.DriverResponse, error) {
+func (d *objectReturnDriver) Execute(ctx context.Context, _ sv2.StateLoader, _ sv2.Metadata, _ queue.Item, _ inngest.Edge, step inngest.Step, _ int, _ int) (*state.DriverResponse, error) {
 	d.calls++
-	d.seen = driver.LoopFromContext(ctx)
+	d.seen = driver.ObjectFromContext(ctx)
 	resp := &state.DriverResponse{
 		Step:       step,
 		StatusCode: 200,
@@ -55,10 +55,10 @@ func (d *loopReturnDriver) Execute(ctx context.Context, _ sv2.StateLoader, _ sv2
 	}
 	if d.echo && d.seen != nil {
 		for i, op := range resp.Generator {
-			if op == nil || op.Op != enums.OpcodeLoopReturn {
+			if op == nil || op.Op != enums.OpcodeObjectReturn {
 				continue
 			}
-			ret, err := op.LoopReturn()
+			ret, err := op.ObjectReturn()
 			if err != nil {
 				return nil, err
 			}
@@ -75,11 +75,11 @@ func (d *loopReturnDriver) Execute(ctx context.Context, _ sv2.StateLoader, _ sv2
 	return resp, nil
 }
 
-// crashingStore wraps the loop store and fails the first n commits or ends
+// crashingStore wraps the object store and fails the first n commits or ends
 // after they land, the way a crash between the store write and finalize
 // looks to the executor.
 type crashingStore struct {
-	loops.Store
+	objects.Store
 	commitFails int
 	endFails    int
 	// endSkips fails the first n ends before the delete, the way a crash
@@ -89,16 +89,16 @@ type crashingStore struct {
 
 var errStoreCrashed = errors.New("store crashed after the write")
 
-func (s *crashingStore) Commit(ctx context.Context, c loops.Commit) (loops.Snapshot, error) {
+func (s *crashingStore) Commit(ctx context.Context, c objects.Commit) (objects.Snapshot, error) {
 	snap, err := s.Store.Commit(ctx, c)
 	if err == nil && s.commitFails > 0 {
 		s.commitFails--
-		return loops.Snapshot{}, errStoreCrashed
+		return objects.Snapshot{}, errStoreCrashed
 	}
 	return snap, err
 }
 
-func (s *crashingStore) End(ctx context.Context, snap loops.Snapshot) error {
+func (s *crashingStore) End(ctx context.Context, snap objects.Snapshot) error {
 	if s.endSkips > 0 {
 		s.endSkips--
 		return errStoreCrashed
@@ -111,21 +111,21 @@ func (s *crashingStore) End(ctx context.Context, snap loops.Snapshot) error {
 	return err
 }
 
-func loopReturnOp(t *testing.T, ret state.LoopReturn) *state.GeneratorOpcode {
+func objectReturnOp(t *testing.T, ret state.ObjectReturn) *state.GeneratorOpcode {
 	t.Helper()
 	data, err := json.Marshal(ret)
 	require.NoError(t, err)
 	return &state.GeneratorOpcode{
-		ID:   "loop-return",
-		Op:   enums.OpcodeLoopReturn,
+		ID:   "object-return",
+		Op:   enums.OpcodeObjectReturn,
 		Data: data,
 	}
 }
 
-// runLoop schedules one input and drives its start item through Execute.
+// runObject schedules one input and drives its start item through Execute.
 // a nil input schedules the trigger, and the first request of its run
 // opens the instance.
-func (h *loopHarness) runLoop(t *testing.T, d *loopReturnDriver, input *event.Event) (sv2.ID, *state.DriverResponse, error) {
+func (h *objectHarness) runObject(t *testing.T, d *objectReturnDriver, input *event.Event) (sv2.ID, *state.DriverResponse, error) {
 	t.Helper()
 	h.e.driverv1 = map[string]driver.DriverV1{
 		d.Name(): d,
@@ -138,7 +138,7 @@ func (h *loopHarness) runLoop(t *testing.T, d *loopReturnDriver, input *event.Ev
 }
 
 // retry drives the run's start item through Execute again as attempt n.
-func (h *loopHarness) retry(t *testing.T, id sv2.ID, attempt int) (*state.DriverResponse, error) {
+func (h *objectHarness) retry(t *testing.T, id sv2.ID, attempt int) (*state.DriverResponse, error) {
 	t.Helper()
 	scope := queue.Scope{
 		AccountID:  id.Tenant.AccountID,
@@ -155,20 +155,20 @@ func (h *loopHarness) retry(t *testing.T, id sv2.ID, attempt int) (*state.Driver
 	return h.e.Execute(h.ctx, item.Identifier, item, edge.Edge)
 }
 
-func (h *loopHarness) requireRunGone(t *testing.T, id sv2.ID) {
+func (h *objectHarness) requireRunGone(t *testing.T, id sv2.ID) {
 	t.Helper()
 	_, err := h.e.smv2.LoadMetadata(h.ctx, id)
 	require.ErrorIs(t, err, state.ErrRunNotFound)
 }
 
-// requireLoopFailed asserts the run finished as failed without retry and
+// requireObjectFailed asserts the run finished as failed without retry and
 // that the run output names msg.
-func (h *loopHarness) requireLoopFailed(t *testing.T, id sv2.ID, resp *state.DriverResponse, err error, msg string) {
+func (h *objectHarness) requireObjectFailed(t *testing.T, id sv2.ID, resp *state.DriverResponse, err error, msg string) {
 	t.Helper()
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.NotNil(t, resp.Err)
-	require.Equal(t, state.InngestErrLoopInvalid, *resp.Err)
+	require.Equal(t, state.InngestErrObjectInvalid, *resp.Err)
 	require.True(t, resp.NoRetry)
 	out, ok := resp.Output.(string)
 	require.True(t, ok, "output is %T", resp.Output)
@@ -178,7 +178,7 @@ func (h *loopHarness) requireLoopFailed(t *testing.T, id sv2.ID, resp *state.Dri
 }
 
 // lastFinished returns the last event Finalize published with the name.
-func (h *loopHarness) lastFinished(t *testing.T, name string) event.Event {
+func (h *objectHarness) lastFinished(t *testing.T, name string) event.Event {
 	t.Helper()
 	for i := len(h.finished) - 1; i >= 0; i-- {
 		if h.finished[i].Name == name {
@@ -191,7 +191,7 @@ func (h *loopHarness) lastFinished(t *testing.T, name string) event.Event {
 
 // finishedResult returns the result of the last function finished event as
 // JSON.
-func (h *loopHarness) finishedResult(t *testing.T) string {
+func (h *objectHarness) finishedResult(t *testing.T) string {
 	t.Helper()
 	evt := h.lastFinished(t, event.FnFinishedName)
 	switch v := evt.Data["result"].(type) {
@@ -206,50 +206,50 @@ func (h *loopHarness) finishedResult(t *testing.T) string {
 	}
 }
 
-// loopTTL returns the time left until the expiry of the loop record.  it
+// objectTTL returns the time left until the expiry of the object record.  it
 // also checks that the kv entry of the record in the harness redis stays
-// loops.ExpiredTTL past that expiry.
-func (h *loopHarness) loopTTL(t *testing.T) time.Duration {
+// objects.ExpiredTTL past that expiry.
+func (h *objectHarness) objectTTL(t *testing.T) time.Duration {
 	t.Helper()
-	id := h.loopID("user-1")
+	id := h.objectID("user-1")
 	iid := id.InstanceID()
 	key := kv.Key{
 		Tenant:    id.Tenant,
-		Namespace: loops.Namespace,
+		Namespace: objects.Namespace,
 		Key:       hex.EncodeToString(iid[:]),
 	}.String()
 	require.True(t, h.mr.Exists(key))
 	snap, err := h.store.Load(h.ctx, id)
 	require.NoError(t, err)
 	left := time.Until(snap.ExpiresAt)
-	require.InDelta(t, left+loops.ExpiredTTL, h.mr.TTL(key), float64(10*time.Second))
+	require.InDelta(t, left+objects.ExpiredTTL, h.mr.TTL(key), float64(10*time.Second))
 	return left
 }
 
 // loadTimer loads the tick item or the wake item of the harness key that
-// names the record with loopID.  kind is loops.InputTick or loops.InputWake.
-func (h *loopHarness) loadTimer(t *testing.T, kind string, loopID ulid.ULID, wakeID string) (*queue.QueueItem, error) {
+// names the record with objectID.  kind is objects.InputTick or objects.InputWake.
+func (h *objectHarness) loadTimer(t *testing.T, kind string, objectID ulid.ULID, wakeID string) (*queue.QueueItem, error) {
 	t.Helper()
-	jobID := loopTimerJobID(loopID, kind, wakeID)
+	jobID := objectTimerJobID(objectID, kind, wakeID)
 	return h.shard.LoadQueueItem(h.ctx, queue.HashID(h.ctx, jobID))
 }
 
 // loadWake loads the wake item of the record the harness key has now.
-func (h *loopHarness) loadWake(t *testing.T, wakeID string) (*queue.QueueItem, error) {
+func (h *objectHarness) loadWake(t *testing.T, wakeID string) (*queue.QueueItem, error) {
 	t.Helper()
-	return h.loadTimer(t, loops.InputWake, h.instanceLoopID(t), wakeID)
+	return h.loadTimer(t, objects.InputWake, h.instanceObjectID(t), wakeID)
 }
 
 // loadTick loads the tick item of the record the harness key has now.
-func (h *loopHarness) loadTick(t *testing.T) (*queue.QueueItem, error) {
+func (h *objectHarness) loadTick(t *testing.T) (*queue.QueueItem, error) {
 	t.Helper()
-	return h.loadTimer(t, loops.InputTick, h.instanceLoopID(t), "")
+	return h.loadTimer(t, objects.InputTick, h.instanceObjectID(t), "")
 }
 
 // setTick gives the harness function a tick and reloads it.
-func (h *loopHarness) setTick(t *testing.T, tick time.Duration) {
+func (h *objectHarness) setTick(t *testing.T, tick time.Duration) {
 	t.Helper()
-	h.req.Function.Loop.Tick = tick
+	h.req.Function.Object.Tick = tick
 	fn := h.req.Function
 	h.e.fl = singletonRetryFunctionLoader{fn: &fn}
 }
@@ -260,21 +260,21 @@ func requireWithin(t *testing.T, want time.Time, gotMS int64, tolerance time.Dur
 	require.WithinDuration(t, want, got, tolerance)
 }
 
-func TestLoopReturnCommit(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnCommit(t *testing.T) {
+	h := newObjectHarness(t)
 
 	// the trigger opens the instance at counter 0 and commits the first
 	// state.  the driver copies the version from the request.
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{"n":1}`),
 				Version: 99,
 			}),
 		},
 	}
-	id, resp, err := h.runLoop(t, d, nil)
+	id, resp, err := h.runObject(t, d, nil)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Nil(t, resp.Err)
@@ -282,38 +282,38 @@ func TestLoopReturnCommit(t *testing.T) {
 	require.NotNil(t, d.seen)
 	require.Equal(t, int64(0), d.seen.Version)
 
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 	require.JSONEq(t, `{"n":1}`, string(snap.State))
 	require.NotNil(t, snap.LastRunID)
 	require.Equal(t, id.RunID, *snap.LastRunID)
 	// the harness function has no idle_ttl, so the commit uses the default.
-	require.InDelta(t, consts.DefaultLoopIdleTTL, h.loopTTL(t), float64(10*time.Second))
+	require.InDelta(t, consts.DefaultObjectIdleTTL, h.objectTTL(t), float64(10*time.Second))
 
 	h.requireRunGone(t, id)
 	require.JSONEq(t, `{"n":1}`, h.finishedResult(t))
 
 	// the next input sees version 1 and the state carries over.
-	d = &loopReturnDriver{
+	d = &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{"n":2}`),
 				Version: 99,
 			}),
 		},
 	}
-	id, resp, err = h.runLoop(t, d, h.tick(t))
+	id, resp, err = h.runObject(t, d, h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	require.Equal(t, int64(1), d.seen.Version)
 	require.JSONEq(t, `{"n":1}`, string(d.seen.State))
-	require.Equal(t, driver.SDKLoopInput{
-		Kind: loops.InputTick,
+	require.Equal(t, driver.SDKObjectInput{
+		Kind: objects.InputTick,
 	}, d.seen.Input)
 
-	snap, err = h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err = h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(2), snap.Counter)
 	require.JSONEq(t, `{"n":2}`, string(snap.State))
@@ -322,37 +322,37 @@ func TestLoopReturnCommit(t *testing.T) {
 	require.JSONEq(t, `{"n":2}`, h.finishedResult(t))
 }
 
-func TestLoopReturnIdleTTL(t *testing.T) {
-	h := newLoopHarness(t)
-	h.req.Function.Loop.IdleTTL = time.Hour
+func TestObjectReturnIdleTTL(t *testing.T) {
+	h := newObjectHarness(t)
+	h.req.Function.Object.IdleTTL = time.Hour
 	fn := h.req.Function
 	h.e.fl = singletonRetryFunctionLoader{fn: &fn}
 
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{}`),
 				Version: 0,
 			}),
 		},
 	}
-	_, resp, err := h.runLoop(t, d, nil)
+	_, resp, err := h.runObject(t, d, nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 
-	require.InDelta(t, time.Hour, h.loopTTL(t), float64(10*time.Second))
+	require.InDelta(t, time.Hour, h.objectTTL(t), float64(10*time.Second))
 }
 
-func TestLoopReturnWakeIdleTTL(t *testing.T) {
-	// commit returns a driver whose LoopReturn commits version 0 and wakes
+func TestObjectReturnWakeIdleTTL(t *testing.T) {
+	// commit returns a driver whose ObjectReturn commits version 0 and wakes
 	// after the duration.
-	commit := func(after string) *loopReturnDriver {
-		return &loopReturnDriver{
+	commit := func(after string) *objectReturnDriver {
+		return &objectReturnDriver{
 			ops: []*state.GeneratorOpcode{
-				loopReturnOp(t, state.LoopReturn{
+				objectReturnOp(t, state.ObjectReturn{
 					State:   json.RawMessage(`{}`),
 					Version: 0,
-					Wake: &state.LoopWake{
+					Wake: &state.ObjectWake{
 						ID:    "w1",
 						After: after,
 					},
@@ -360,9 +360,9 @@ func TestLoopReturnWakeIdleTTL(t *testing.T) {
 			},
 		}
 	}
-	harness := func(t *testing.T, ttl time.Duration) *loopHarness {
-		h := newLoopHarness(t)
-		h.req.Function.Loop.IdleTTL = ttl
+	harness := func(t *testing.T, ttl time.Duration) *objectHarness {
+		h := newObjectHarness(t)
+		h.req.Function.Object.IdleTTL = ttl
 		fn := h.req.Function
 		h.e.fl = singletonRetryFunctionLoader{fn: &fn}
 		return h
@@ -370,8 +370,8 @@ func TestLoopReturnWakeIdleTTL(t *testing.T) {
 
 	t.Run("wake past the idle ttl rejected", func(t *testing.T) {
 		h := harness(t, time.Hour)
-		id, resp, err := h.runLoop(t, commit("61m"), nil)
-		h.requireLoopFailed(t, id, resp, err, "the limit is the idle_ttl of 1h0m0s")
+		id, resp, err := h.runObject(t, commit("61m"), nil)
+		h.requireObjectFailed(t, id, resp, err, "the limit is the idle_ttl of 1h0m0s")
 
 		_, err = h.loadWake(t, "w1")
 		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
@@ -379,7 +379,7 @@ func TestLoopReturnWakeIdleTTL(t *testing.T) {
 
 	t.Run("wake at the idle ttl expires one hour after the wake", func(t *testing.T) {
 		h := harness(t, time.Hour)
-		_, resp, err := h.runLoop(t, commit("1h"), nil)
+		_, resp, err := h.runObject(t, commit("1h"), nil)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 
@@ -387,91 +387,91 @@ func TestLoopReturnWakeIdleTTL(t *testing.T) {
 		require.NoError(t, err)
 		requireWithin(t, time.Now().Add(time.Hour), item.AtMS, 5*time.Second)
 
-		require.InDelta(t, 2*time.Hour, h.loopTTL(t), float64(10*time.Second))
+		require.InDelta(t, 2*time.Hour, h.objectTTL(t), float64(10*time.Second))
 	})
 
 	t.Run("short wake expires one idle ttl after the commit", func(t *testing.T) {
 		h := harness(t, 3*time.Hour)
-		_, resp, err := h.runLoop(t, commit("30m"), nil)
+		_, resp, err := h.runObject(t, commit("30m"), nil)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 
-		require.InDelta(t, 3*time.Hour, h.loopTTL(t), float64(10*time.Second))
+		require.InDelta(t, 3*time.Hour, h.objectTTL(t), float64(10*time.Second))
 	})
 }
 
-func TestLoopReturnVersionMismatch(t *testing.T) {
-	h := newLoopHarness(t)
-	d := &loopReturnDriver{
+func TestObjectReturnVersionMismatch(t *testing.T) {
+	h := newObjectHarness(t)
+	d := &objectReturnDriver{
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{"n":1}`),
 				Version: 7,
 			}),
 		},
 	}
-	id, resp, err := h.runLoop(t, d, nil)
-	h.requireLoopFailed(t, id, resp, err, "loop state moved under the run")
+	id, resp, err := h.runObject(t, d, nil)
+	h.requireObjectFailed(t, id, resp, err, "object state moved under the run")
 
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(0), snap.Counter)
 	require.Nil(t, snap.State)
 	require.Nil(t, snap.LastRunID)
 }
 
-func TestLoopReturnEnd(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnEnd(t *testing.T) {
+	h := newObjectHarness(t)
 	h.openAndCommit(t)
-	loopID := h.instanceLoopID(t)
+	objectID := h.instanceObjectID(t)
 
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{"done":true}`),
 				Version: 1,
 				End:     true,
-				Wake: &state.LoopWake{
+				Wake: &state.ObjectWake{
 					ID:    "w1",
 					After: "30s",
 				},
 			}),
 		},
 	}
-	id, resp, err := h.runLoop(t, d, h.wake(t, "w0"))
+	id, resp, err := h.runObject(t, d, h.wake(t, "w0"))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	require.Equal(t, "user-1", d.seen.Key)
-	require.Equal(t, driver.SDKLoopInput{
-		Kind: loops.InputWake,
+	require.Equal(t, driver.SDKObjectInput{
+		Kind: objects.InputWake,
 		ID:   "w0",
 	}, d.seen.Input)
 
-	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+	require.ErrorIs(t, err, objects.ErrNotFound)
 	h.requireRunGone(t, id)
 	require.JSONEq(t, `{"done":true}`, h.finishedResult(t))
 
-	_, err = h.loadTimer(t, loops.InputWake, loopID, "w1")
+	_, err = h.loadTimer(t, objects.InputWake, objectID, "w1")
 	require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 }
 
-func TestLoopReturnWake(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnWake(t *testing.T) {
+	h := newObjectHarness(t)
 
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{"n":1}`),
 				Version: 0,
-				Wake: &state.LoopWake{
+				Wake: &state.ObjectWake{
 					ID:    "w1",
 					After: "30s",
 				},
 			}),
 		},
 	}
-	id, resp, err := h.runLoop(t, d, nil)
+	id, resp, err := h.runObject(t, d, nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	h.requireRunGone(t, id)
@@ -479,12 +479,12 @@ func TestLoopReturnWake(t *testing.T) {
 	item, err := h.loadWake(t, "w1")
 	require.NoError(t, err)
 	requireWithin(t, time.Now().Add(30*time.Second), item.AtMS, 5*time.Second)
-	require.Equal(t, queue.KindLoopWake, item.Data.Kind)
-	require.Equal(t, queue.PayloadLoop{
+	require.Equal(t, queue.KindObjectWake, item.Data.Kind)
+	require.Equal(t, queue.PayloadObject{
 		Key:    "user-1",
-		Kind:   loops.InputWake,
+		Kind:   objects.InputWake,
 		ID:     "w1",
-		LoopID: h.instanceLoopID(t),
+		ObjectID: h.instanceObjectID(t),
 	}, item.Data.Payload)
 	require.Equal(t, id.FunctionID, item.Data.Identifier.WorkflowID)
 	require.Equal(t, id.Tenant.AccountID, item.Data.Identifier.AccountID)
@@ -495,19 +495,19 @@ func TestLoopReturnWake(t *testing.T) {
 	require.Empty(t, item.Data.CustomConcurrencyKeys)
 
 	// the same wake id from the next run moves the item to the new time.
-	d = &loopReturnDriver{
+	d = &objectReturnDriver{
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{"n":2}`),
 				Version: 1,
-				Wake: &state.LoopWake{
+				Wake: &state.ObjectWake{
 					ID:    "w1",
 					After: "5m",
 				},
 			}),
 		},
 	}
-	_, resp, err = h.runLoop(t, d, h.tick(t))
+	_, resp, err = h.runObject(t, d, h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 
@@ -517,19 +517,19 @@ func TestLoopReturnWake(t *testing.T) {
 	requireWithin(t, time.Now().Add(5*time.Minute), moved.AtMS, 5*time.Second)
 
 	// a different wake id is a second item.
-	d = &loopReturnDriver{
+	d = &objectReturnDriver{
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State:   json.RawMessage(`{"n":3}`),
 				Version: 2,
-				Wake: &state.LoopWake{
+				Wake: &state.ObjectWake{
 					ID:    "w2",
 					After: "1m",
 				},
 			}),
 		},
 	}
-	_, resp, err = h.runLoop(t, d, h.tick(t))
+	_, resp, err = h.runObject(t, d, h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	other, err := h.loadWake(t, "w2")
@@ -538,32 +538,32 @@ func TestLoopReturnWake(t *testing.T) {
 	requireWithin(t, time.Now().Add(time.Minute), other.AtMS, 5*time.Second)
 }
 
-func TestLoopReturnRetryAfterCommit(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnRetryAfterCommit(t *testing.T) {
+	h := newObjectHarness(t)
 	h.setTick(t, time.Minute)
 	cs := &crashingStore{
 		Store:       h.store,
 		commitFails: 1,
 	}
-	h.e.loops = cs
+	h.e.objects = cs
 
 	// the commit lands and the attempt fails after it.
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
-				Wake: &state.LoopWake{
+				Wake: &state.ObjectWake{
 					ID:    "w1",
 					After: "30s",
 				},
 			}),
 		},
 	}
-	id, _, err := h.runLoop(t, d, nil)
+	id, _, err := h.runObject(t, d, nil)
 	require.ErrorIs(t, err, errStoreCrashed)
 	require.Equal(t, 1, d.calls)
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 	require.Equal(t, id.RunID, *snap.LastRunID)
@@ -585,7 +585,7 @@ func TestLoopReturnRetryAfterCommit(t *testing.T) {
 	require.NotNil(t, resp)
 	require.Nil(t, resp.Err)
 	require.Equal(t, 1, d.calls)
-	snap, err = h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err = h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 	require.JSONEq(t, `{"n":1}`, string(snap.State))
@@ -601,39 +601,39 @@ func TestLoopReturnRetryAfterCommit(t *testing.T) {
 	require.JSONEq(t, `{"n":1}`, string(resp.Generator[0].Data))
 }
 
-func TestLoopReturnRetryAfterEnd(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnRetryAfterEnd(t *testing.T) {
+	h := newObjectHarness(t)
 	h.setTick(t, time.Minute)
 	h.openAndCommit(t)
-	loopID := h.instanceLoopID(t)
+	objectID := h.instanceObjectID(t)
 	cs := &crashingStore{
 		Store:    h.store,
 		endFails: 1,
 	}
-	h.e.loops = cs
+	h.e.objects = cs
 
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"done":true}`),
 				End:   true,
 			}),
 		},
 	}
-	id, _, err := h.runLoop(t, d, h.tick(t))
+	id, _, err := h.runObject(t, d, h.tick(t))
 	require.ErrorIs(t, err, errStoreCrashed)
 	require.Equal(t, 1, d.calls)
-	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+	require.ErrorIs(t, err, objects.ErrNotFound)
 
 	// the return is saved in run state before the end.
-	steps, err := h.e.smv2.LoadStepsWithIDs(h.ctx, id, []string{loops.ReturnStepID})
+	steps, err := h.e.smv2.LoadStepsWithIDs(h.ctx, id, []string{objects.ReturnStepID})
 	require.NoError(t, err)
-	require.Contains(t, steps, loops.ReturnStepID)
+	require.Contains(t, steps, objects.ReturnStepID)
 
 	// a new trigger opens a fresh instance before the retry.
-	_, err = h.store.Open(h.ctx, h.loopID("user-1"))
+	_, err = h.store.Open(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 
 	// the retry replays the saved return and never reaches the driver.
@@ -646,46 +646,46 @@ func TestLoopReturnRetryAfterEnd(t *testing.T) {
 	require.Equal(t, 1, d.calls)
 	h.requireRunGone(t, id)
 	require.JSONEq(t, `{"done":true}`, h.finishedResult(t))
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(0), snap.Counter)
-	_, err = h.loadTimer(t, loops.InputTick, loopID, "")
+	_, err = h.loadTimer(t, objects.InputTick, objectID, "")
 	require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 	_, err = h.loadTick(t)
 	require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 }
 
-// TestLoopReturnRetryBeforeEnd crashes between the saved return and the
+// TestObjectReturnRetryBeforeEnd crashes between the saved return and the
 // delete.  the retry deletes the record the run saved, and leaves a record
 // a later trigger created.
-func TestLoopReturnRetryBeforeEnd(t *testing.T) {
-	end := func(t *testing.T, h *loopHarness) sv2.ID {
+func TestObjectReturnRetryBeforeEnd(t *testing.T) {
+	end := func(t *testing.T, h *objectHarness) sv2.ID {
 		t.Helper()
 		h.openAndCommit(t)
-		h.e.loops = &crashingStore{
+		h.e.objects = &crashingStore{
 			Store:    h.store,
 			endSkips: 1,
 		}
-		d := &loopReturnDriver{
+		d := &objectReturnDriver{
 			echo: true,
 			ops: []*state.GeneratorOpcode{
-				loopReturnOp(t, state.LoopReturn{
+				objectReturnOp(t, state.ObjectReturn{
 					State: json.RawMessage(`{"done":true}`),
 					End:   true,
 				}),
 			},
 		}
-		id, _, err := h.runLoop(t, d, h.tick(t))
+		id, _, err := h.runObject(t, d, h.tick(t))
 		require.ErrorIs(t, err, errStoreCrashed)
 		require.Equal(t, 1, d.calls)
-		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 		require.Equal(t, int64(1), snap.Counter)
 		return id
 	}
 
 	t.Run("the retry deletes the record", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		id := end(t, h)
 
 		resp, err := h.retry(t, id, 0)
@@ -693,19 +693,19 @@ func TestLoopReturnRetryBeforeEnd(t *testing.T) {
 		require.Nil(t, resp.Err)
 		h.requireRunGone(t, id)
 		require.JSONEq(t, `{"done":true}`, h.finishedResult(t))
-		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-		require.ErrorIs(t, err, loops.ErrNotFound)
+		_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+		require.ErrorIs(t, err, objects.ErrNotFound)
 	})
 
 	t.Run("a reopened record is kept", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		id := end(t, h)
 
 		// a later trigger ends and reopens the instance before the retry.
-		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 		require.NoError(t, h.store.End(h.ctx, snap))
-		reopened, err := h.store.Open(h.ctx, h.loopID("user-1"))
+		reopened, err := h.store.Open(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 
 		resp, err := h.retry(t, id, 0)
@@ -713,48 +713,48 @@ func TestLoopReturnRetryBeforeEnd(t *testing.T) {
 		require.Nil(t, resp.Err)
 		h.requireRunGone(t, id)
 		require.JSONEq(t, `{"done":true}`, h.finishedResult(t))
-		fresh, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		fresh, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
-		require.Equal(t, reopened.LoopID, fresh.LoopID)
+		require.Equal(t, reopened.ObjectID, fresh.ObjectID)
 		require.Equal(t, int64(0), fresh.Counter)
 	})
 }
 
-// TestResolveLoopSnapshot covers loading the loop snapshot when the handler
+// TestResolveObjectSnapshot covers loading the object snapshot when the handler
 // has none from its run instance.
-func TestResolveLoopSnapshot(t *testing.T) {
-	h := newLoopHarness(t)
-	id := h.loopID("user-1")
+func TestResolveObjectSnapshot(t *testing.T) {
+	h := newObjectHarness(t)
+	id := h.objectID("user-1")
 
 	// a missing record gives nil.
-	got, err := h.e.resolveLoopSnapshot(h.ctx, id, nil)
+	got, err := h.e.resolveObjectSnapshot(h.ctx, id, nil)
 	require.NoError(t, err)
 	require.Nil(t, got)
 
 	// a nil snapshot is read from the record.
 	opened, err := h.store.Open(h.ctx, id)
 	require.NoError(t, err)
-	got, err = h.e.resolveLoopSnapshot(h.ctx, id, nil)
+	got, err = h.e.resolveObjectSnapshot(h.ctx, id, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, opened, *got)
 
 	// a known snapshot is kept without reading the store.
-	known := &loops.Snapshot{ID: id, LoopID: ulid.Make(), Version: 42}
-	got, err = h.e.resolveLoopSnapshot(h.ctx, id, known)
+	known := &objects.Snapshot{ID: id, ObjectID: ulid.Make(), Version: 42}
+	got, err = h.e.resolveObjectSnapshot(h.ctx, id, known)
 	require.NoError(t, err)
 	require.Equal(t, known, got)
 }
 
-// TestLoopReturnTriggerBehindEnd runs a trigger whose instance ended after
+// TestObjectReturnTriggerBehindEnd runs a trigger whose instance ended after
 // the trigger was scheduled.  the run opens a fresh instance at counter 0.
-func TestLoopReturnTriggerBehindEnd(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnTriggerBehindEnd(t *testing.T) {
+	h := newObjectHarness(t)
 	h.openAndCommit(t)
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
 			}),
 		},
@@ -765,7 +765,7 @@ func TestLoopReturnTriggerBehindEnd(t *testing.T) {
 	req, id := h.request(nil)
 	_, _, err := h.e.Schedule(h.ctx, req)
 	require.NoError(t, err)
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 	require.NoError(t, h.store.End(h.ctx, snap))
@@ -776,9 +776,9 @@ func TestLoopReturnTriggerBehindEnd(t *testing.T) {
 	require.Equal(t, 1, d.calls)
 	require.Equal(t, int64(0), d.seen.Version)
 	require.Nil(t, d.seen.State)
-	require.Equal(t, loops.InputEvent, d.seen.Input.Kind)
+	require.Equal(t, objects.InputEvent, d.seen.Input.Kind)
 
-	snap, err = h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err = h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 	require.JSONEq(t, `{"n":1}`, string(snap.State))
@@ -787,15 +787,15 @@ func TestLoopReturnTriggerBehindEnd(t *testing.T) {
 	require.JSONEq(t, `{"n":1}`, h.finishedResult(t))
 }
 
-// TestLoopReturnTickAfterEnd runs a tick whose instance ended after the
+// TestObjectReturnTickAfterEnd runs a tick whose instance ended after the
 // tick was scheduled.  the run is cancelled without a request.
-func TestLoopReturnTickAfterEnd(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnTickAfterEnd(t *testing.T) {
+	h := newObjectHarness(t)
 	h.openAndCommit(t)
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
 			}),
 		},
@@ -806,7 +806,7 @@ func TestLoopReturnTickAfterEnd(t *testing.T) {
 	req, id := h.request(h.tick(t))
 	_, _, err := h.e.Schedule(h.ctx, req)
 	require.NoError(t, err)
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.NoError(t, h.store.End(h.ctx, snap))
 
@@ -816,26 +816,26 @@ func TestLoopReturnTickAfterEnd(t *testing.T) {
 	require.Equal(t, 0, d.calls)
 	h.requireRunGone(t, id)
 	require.Equal(t, event.FnCancelledName, h.lastFinished(t, event.FnCancelledName).Name)
-	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-	require.ErrorIs(t, err, loops.ErrNotFound)
+	_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+	require.ErrorIs(t, err, objects.ErrNotFound)
 }
 
-func TestLoopReturnWakeIDReused(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnWakeIDReused(t *testing.T) {
+	h := newObjectHarness(t)
 
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
-				Wake: &state.LoopWake{
+				Wake: &state.ObjectWake{
 					ID:    "w1",
 					After: "30s",
 				},
 			}),
 		},
 	}
-	_, resp, err := h.runLoop(t, d, nil)
+	_, resp, err := h.runObject(t, d, nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	item, err := h.loadWake(t, "w1")
@@ -847,19 +847,19 @@ func TestLoopReturnWakeIDReused(t *testing.T) {
 	require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 
 	// the same wake id from the next run is a new item.
-	d = &loopReturnDriver{
+	d = &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":2}`),
-				Wake: &state.LoopWake{
+				Wake: &state.ObjectWake{
 					ID:    "w1",
 					After: "5m",
 				},
 			}),
 		},
 	}
-	_, resp, err = h.runLoop(t, d, h.wake(t, "w1"))
+	_, resp, err = h.runObject(t, d, h.wake(t, "w1"))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	again, err := h.loadWake(t, "w1")
@@ -867,38 +867,38 @@ func TestLoopReturnWakeIDReused(t *testing.T) {
 	requireWithin(t, time.Now().Add(5*time.Minute), again.AtMS, 5*time.Second)
 }
 
-// TestLoopReturnReopened ends an instance that has a pending tick and a
+// TestObjectReturnReopened ends an instance that has a pending tick and a
 // pending wake, and then opens the key again with a new trigger.  an end
 // does not delete the timers of the instance.  the new instance gets its
 // own tick item and its own wake item for the same wake id, and the items
 // of the ended instance start no run on it.
-func TestLoopReturnReopened(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnReopened(t *testing.T) {
+	h := newObjectHarness(t)
 	h.setTick(t, time.Minute)
-	wakeIn := func(after string, end bool) *loopReturnDriver {
-		ret := state.LoopReturn{
+	wakeIn := func(after string, end bool) *objectReturnDriver {
+		ret := state.ObjectReturn{
 			State: json.RawMessage(`{"n":1}`),
 			End:   end,
 		}
 		if after != "" {
-			ret.Wake = &state.LoopWake{
+			ret.Wake = &state.ObjectWake{
 				ID:    "w1",
 				After: after,
 			}
 		}
-		return &loopReturnDriver{
+		return &objectReturnDriver{
 			echo: true,
 			ops: []*state.GeneratorOpcode{
-				loopReturnOp(t, ret),
+				objectReturnOp(t, ret),
 			},
 		}
 	}
 
 	// the first instance commits with a tick and a wake pending.
-	first, resp, err := h.runLoop(t, wakeIn("30s", false), nil)
+	first, resp, err := h.runObject(t, wakeIn("30s", false), nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
-	firstLoopID := h.instanceLoopID(t)
+	firstObjectID := h.instanceObjectID(t)
 	oldTick, err := h.loadTick(t)
 	require.NoError(t, err)
 	oldWake, err := h.loadWake(t, "w1")
@@ -909,32 +909,32 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.NoError(t, err)
 
 	// a tick run ends the instance.  both timers stay in the queue.
-	_, resp, err = h.runLoop(t, wakeIn("", true), h.tick(t))
+	_, resp, err = h.runObject(t, wakeIn("", true), h.tick(t))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
-	_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-	require.ErrorIs(t, err, loops.ErrNotFound)
-	_, err = h.loadTimer(t, loops.InputTick, firstLoopID, "")
+	_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+	require.ErrorIs(t, err, objects.ErrNotFound)
+	_, err = h.loadTimer(t, objects.InputTick, firstObjectID, "")
 	require.NoError(t, err)
-	_, err = h.loadTimer(t, loops.InputWake, firstLoopID, "w1")
+	_, err = h.loadTimer(t, objects.InputWake, firstObjectID, "w1")
 	require.NoError(t, err)
 
 	// a new trigger opens the key again and asks for the same wake id.
-	second, resp, err := h.runLoop(t, wakeIn("5m", false), nil)
+	second, resp, err := h.runObject(t, wakeIn("5m", false), nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	require.NotEqual(t, first.RunID, second.RunID)
-	secondLoopID := h.instanceLoopID(t)
-	require.NotEqual(t, firstLoopID, secondLoopID)
+	secondObjectID := h.instanceObjectID(t)
+	require.NotEqual(t, firstObjectID, secondObjectID)
 
 	// the new instance has its own tick.  the old tick did not stop it.
 	newTick, err := h.loadTick(t)
 	require.NoError(t, err)
 	require.NotEqual(t, oldTick.ID, newTick.ID)
-	require.Equal(t, queue.PayloadLoop{
+	require.Equal(t, queue.PayloadObject{
 		Key:    "user-1",
-		Kind:   loops.InputTick,
-		LoopID: secondLoopID,
+		Kind:   objects.InputTick,
+		ObjectID: secondObjectID,
 	}, newTick.Data.Payload)
 
 	// the new wake is a second item.  the old item is not moved and still
@@ -943,30 +943,30 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, oldWake.ID, newWake.ID)
 	requireWithin(t, time.Now().Add(5*time.Minute), newWake.AtMS, 5*time.Second)
-	require.Equal(t, queue.PayloadLoop{
+	require.Equal(t, queue.PayloadObject{
 		Key:    "user-1",
-		Kind:   loops.InputWake,
+		Kind:   objects.InputWake,
 		ID:     "w1",
-		LoopID: secondLoopID,
+		ObjectID: secondObjectID,
 	}, newWake.Data.Payload)
-	same, err := h.loadTimer(t, loops.InputWake, firstLoopID, "w1")
+	same, err := h.loadTimer(t, objects.InputWake, firstObjectID, "w1")
 	require.NoError(t, err)
 	require.Equal(t, oldWake.AtMS, same.AtMS)
-	require.Equal(t, queue.PayloadLoop{
+	require.Equal(t, queue.PayloadObject{
 		Key:    "user-1",
-		Kind:   loops.InputWake,
+		Kind:   objects.InputWake,
 		ID:     "w1",
-		LoopID: firstLoopID,
+		ObjectID: firstObjectID,
 	}, same.Data.Payload)
 
 	// the old wake and the old tick start no run on the new instance.
 	for _, evt := range []event.Event{
-		loops.NewWakeEvent("user-1", "w1", firstLoopID),
-		loops.NewTickEvent("user-1", firstLoopID),
+		objects.NewWakeEvent("user-1", "w1", firstObjectID),
+		objects.NewTickEvent("user-1", firstObjectID),
 	} {
 		req, id := h.request(&evt)
 		_, _, err = h.e.Schedule(h.ctx, req)
-		require.ErrorIs(t, err, ErrLoopEnded)
+		require.ErrorIs(t, err, ErrObjectEnded)
 		h.requireRunGone(t, id)
 	}
 
@@ -986,34 +986,34 @@ func TestLoopReturnReopened(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, newTick.ID, kept.ID)
 	require.Equal(t, newTick.AtMS, kept.AtMS)
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
-	require.Equal(t, secondLoopID, snap.LoopID)
+	require.Equal(t, secondObjectID, snap.ObjectID)
 	require.Equal(t, int64(1), snap.Counter)
 	require.Equal(t, second.RunID, *snap.LastRunID)
 
 	// the wake of the new instance is delivered with the same wake id.
 	d = wakeIn("", false)
-	_, resp, err = h.runLoop(t, d, h.wake(t, "w1"))
+	_, resp, err = h.runObject(t, d, h.wake(t, "w1"))
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	require.Equal(t, 1, d.calls)
-	require.Equal(t, driver.SDKLoopInput{
-		Kind: loops.InputWake,
+	require.Equal(t, driver.SDKObjectInput{
+		Kind: objects.InputWake,
 		ID:   "w1",
 	}, d.seen.Input)
 	require.Equal(t, int64(1), d.seen.Version)
-	snap, err = h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err = h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
-	require.Equal(t, secondLoopID, snap.LoopID)
+	require.Equal(t, secondObjectID, snap.ObjectID)
 	require.Equal(t, int64(2), snap.Counter)
 }
 
-func TestValidateLoopResponseStepOps(t *testing.T) {
+func TestValidateObjectResponseStepOps(t *testing.T) {
 	fn := inngest.Function{
-		Loop: &inngest.Loop{
-			Kind: "loop",
-			Key:  loopTestKeyExpr,
+		Object: &inngest.Object{
+			Kind: "object",
+			Key:  objectTestKeyExpr,
 		},
 	}
 	resp := &state.DriverResponse{
@@ -1030,22 +1030,22 @@ func TestValidateLoopResponseStepOps(t *testing.T) {
 			},
 		},
 	}
-	require.NoError(t, validateLoopResponse(fn, resp))
+	require.NoError(t, validateObjectResponse(fn, resp))
 	resp.Generator = []*state.GeneratorOpcode{
 		{
 			ID: "sleep",
 			Op: enums.OpcodeSleep,
 		},
 	}
-	require.NoError(t, validateLoopResponse(fn, resp))
+	require.NoError(t, validateObjectResponse(fn, resp))
 }
 
-func TestLoopReturnTick(t *testing.T) {
-	ret := func() *loopReturnDriver {
-		return &loopReturnDriver{
+func TestObjectReturnTick(t *testing.T) {
+	ret := func() *objectReturnDriver {
+		return &objectReturnDriver{
 			echo: true,
 			ops: []*state.GeneratorOpcode{
-				loopReturnOp(t, state.LoopReturn{
+				objectReturnOp(t, state.ObjectReturn{
 					State: json.RawMessage(`{"n":1}`),
 				}),
 			},
@@ -1053,26 +1053,26 @@ func TestLoopReturnTick(t *testing.T) {
 	}
 
 	t.Run("a return without end enqueues the tick", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		h.setTick(t, time.Minute)
-		_, resp, err := h.runLoop(t, ret(), nil)
+		_, resp, err := h.runObject(t, ret(), nil)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 
 		item, err := h.loadTick(t)
 		require.NoError(t, err)
 		requireWithin(t, time.Now().Add(time.Minute), item.AtMS, 5*time.Second)
-		require.Equal(t, queue.KindLoopTick, item.Data.Kind)
-		require.Equal(t, queue.PayloadLoop{
+		require.Equal(t, queue.KindObjectTick, item.Data.Kind)
+		require.Equal(t, queue.PayloadObject{
 			Key:    "user-1",
-			Kind:   loops.InputTick,
-			LoopID: h.instanceLoopID(t),
+			Kind:   objects.InputTick,
+			ObjectID: h.instanceObjectID(t),
 		}, item.Data.Payload)
 		require.Equal(t, h.req.Function.ID, item.Data.Identifier.WorkflowID)
 		require.Equal(t, ulid.ULID{}, item.Data.Identifier.RunID)
 
 		// a pending tick is kept by the next return, at its first time.
-		_, resp, err = h.runLoop(t, ret(), h.tick(t))
+		_, resp, err = h.runObject(t, ret(), h.tick(t))
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 		same, err := h.loadTick(t)
@@ -1082,55 +1082,55 @@ func TestLoopReturnTick(t *testing.T) {
 	})
 
 	t.Run("no tick when the function has none", func(t *testing.T) {
-		h := newLoopHarness(t)
-		_, resp, err := h.runLoop(t, ret(), nil)
+		h := newObjectHarness(t)
+		_, resp, err := h.runObject(t, ret(), nil)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 		_, err = h.loadTick(t)
 		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 	})
 
-	t.Run("no tick when the return ends the loop", func(t *testing.T) {
-		h := newLoopHarness(t)
+	t.Run("no tick when the return ends the object", func(t *testing.T) {
+		h := newObjectHarness(t)
 		h.setTick(t, time.Minute)
-		d := &loopReturnDriver{
+		d := &objectReturnDriver{
 			echo: true,
 			ops: []*state.GeneratorOpcode{
-				loopReturnOp(t, state.LoopReturn{
+				objectReturnOp(t, state.ObjectReturn{
 					State: json.RawMessage(`{"n":1}`),
 					End:   true,
 				}),
 			},
 		}
 		h.open(t)
-		firstLoopID := h.instanceLoopID(t)
-		_, resp, err := h.runLoop(t, d, nil)
+		firstObjectID := h.instanceObjectID(t)
+		_, resp, err := h.runObject(t, d, nil)
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
-		_, err = h.store.Load(h.ctx, h.loopID("user-1"))
-		require.ErrorIs(t, err, loops.ErrNotFound)
-		_, err = h.loadTimer(t, loops.InputTick, firstLoopID, "")
+		_, err = h.store.Load(h.ctx, h.objectID("user-1"))
+		require.ErrorIs(t, err, objects.ErrNotFound)
+		_, err = h.loadTimer(t, objects.InputTick, firstObjectID, "")
 		require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 	})
 
 	t.Run("a run that fails validation still ticks", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		h.setTick(t, time.Minute)
-		d := &loopReturnDriver{
+		d := &objectReturnDriver{
 			output: map[string]any{"ok": true},
 		}
-		id, resp, err := h.runLoop(t, d, nil)
-		h.requireLoopFailed(t, id, resp, err, "loop run ended without a LoopReturn")
+		id, resp, err := h.runObject(t, d, nil)
+		h.requireObjectFailed(t, id, resp, err, "object run ended without an ObjectReturn")
 		item, err := h.loadTick(t)
 		require.NoError(t, err)
 		requireWithin(t, time.Now().Add(time.Minute), item.AtMS, 5*time.Second)
 	})
 
 	t.Run("a cancelled run still ticks", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		h.setTick(t, time.Minute)
 		_, id := h.open(t)
-		loopID := h.instanceLoopID(t)
+		objectID := h.instanceObjectID(t)
 
 		require.NoError(t, h.e.Cancel(h.ctx, id, execution.CancelRequest{}))
 		h.requireRunGone(t, id)
@@ -1138,15 +1138,15 @@ func TestLoopReturnTick(t *testing.T) {
 		item, err := h.loadTick(t)
 		require.NoError(t, err)
 		requireWithin(t, time.Now().Add(time.Minute), item.AtMS, 5*time.Second)
-		require.Equal(t, queue.PayloadLoop{
+		require.Equal(t, queue.PayloadObject{
 			Key:    "user-1",
-			Kind:   loops.InputTick,
-			LoopID: loopID,
+			Kind:   objects.InputTick,
+			ObjectID: objectID,
 		}, item.Data.Payload)
 	})
 
 	t.Run("a cancelled run without a record enqueues no tick", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		h.setTick(t, time.Minute)
 		req, id := h.request(nil)
 		_, _, err := h.e.Schedule(h.ctx, req)
@@ -1154,20 +1154,20 @@ func TestLoopReturnTick(t *testing.T) {
 
 		require.NoError(t, h.e.Cancel(h.ctx, id, execution.CancelRequest{}))
 		h.requireRunGone(t, id)
-		for _, loopID := range []ulid.ULID{
+		for _, objectID := range []ulid.ULID{
 			id.RunID,
 			{},
 		} {
-			_, err = h.loadTimer(t, loops.InputTick, loopID, "")
+			_, err = h.loadTimer(t, objects.InputTick, objectID, "")
 			require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 		}
 	})
 
 	t.Run("a cancelled tick run of an ended instance enqueues no tick for a reopened instance", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		h.setTick(t, time.Minute)
 		h.openAndCommit(t)
-		loopID := h.instanceLoopID(t)
+		objectID := h.instanceObjectID(t)
 		d := ret()
 		h.e.driverv1 = map[string]driver.DriverV1{
 			d.Name(): d,
@@ -1178,10 +1178,10 @@ func TestLoopReturnTick(t *testing.T) {
 
 		// the instance ends and a later trigger opens the key again before
 		// the tick run starts.
-		snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+		snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 		require.NoError(t, h.store.End(h.ctx, snap))
-		reopened, err := h.store.Open(h.ctx, h.loopID("user-1"))
+		reopened, err := h.store.Open(h.ctx, h.objectID("user-1"))
 		require.NoError(t, err)
 
 		_, err = h.execute(t, id)
@@ -1189,16 +1189,16 @@ func TestLoopReturnTick(t *testing.T) {
 		require.Equal(t, 0, d.calls)
 		h.requireRunGone(t, id)
 		for _, lid := range []ulid.ULID{
-			loopID,
-			reopened.LoopID,
+			objectID,
+			reopened.ObjectID,
 		} {
-			_, err = h.loadTimer(t, loops.InputTick, lid, "")
+			_, err = h.loadTimer(t, objects.InputTick, lid, "")
 			require.ErrorIs(t, err, queue.ErrQueueItemNotFound)
 		}
 	})
 
 	t.Run("a run that fails permanently still ticks", func(t *testing.T) {
-		h := newLoopHarness(t)
+		h := newObjectHarness(t)
 		h.setTick(t, time.Minute)
 		_, id := h.open(t)
 		scope := queue.Scope{
@@ -1218,15 +1218,15 @@ func TestLoopReturnTick(t *testing.T) {
 	})
 }
 
-func TestLoopReturnWithStepRun(t *testing.T) {
-	h := newLoopHarness(t)
+func TestObjectReturnWithStepRun(t *testing.T) {
+	h := newObjectHarness(t)
 	cs := &crashingStore{
 		Store:       h.store,
 		commitFails: 1,
 	}
-	h.e.loops = cs
+	h.e.objects = cs
 
-	d := &loopReturnDriver{
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
 			{
@@ -1235,7 +1235,7 @@ func TestLoopReturnWithStepRun(t *testing.T) {
 				Name: "count",
 				Data: json.RawMessage(`{"data":10}`),
 			},
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
 			}),
 		},
@@ -1243,7 +1243,7 @@ func TestLoopReturnWithStepRun(t *testing.T) {
 
 	// the commit lands and the attempt fails after it.  the step output is
 	// saved and no discovery item is enqueued next to the start item.
-	id, _, err := h.runLoop(t, d, nil)
+	id, _, err := h.runObject(t, d, nil)
 	require.ErrorIs(t, err, errStoreCrashed)
 	require.Equal(t, 1, d.calls)
 	steps, err := h.e.smv2.LoadStepsWithIDs(h.ctx, id, []string{"count"})
@@ -1257,7 +1257,7 @@ func TestLoopReturnWithStepRun(t *testing.T) {
 	items, err := h.q.ItemsByRunID(h.ctx, h.shard, scope, id.RunID)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 
@@ -1269,9 +1269,9 @@ func TestLoopReturnWithStepRun(t *testing.T) {
 	require.JSONEq(t, `{"n":1}`, h.finishedResult(t))
 }
 
-func TestLoopReturnWithStepRunCommit(t *testing.T) {
-	h := newLoopHarness(t)
-	d := &loopReturnDriver{
+func TestObjectReturnWithStepRunCommit(t *testing.T) {
+	h := newObjectHarness(t)
+	d := &objectReturnDriver{
 		echo: true,
 		ops: []*state.GeneratorOpcode{
 			{
@@ -1280,17 +1280,17 @@ func TestLoopReturnWithStepRunCommit(t *testing.T) {
 				Name: "count",
 				Data: json.RawMessage(`{"data":10}`),
 			},
-			loopReturnOp(t, state.LoopReturn{
+			objectReturnOp(t, state.ObjectReturn{
 				State: json.RawMessage(`{"n":1}`),
 			}),
 		},
 	}
-	id, resp, err := h.runLoop(t, d, nil)
+	id, resp, err := h.runObject(t, d, nil)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err)
 	require.Equal(t, 1, d.calls)
 
-	snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+	snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), snap.Counter)
 	require.JSONEq(t, `{"n":1}`, string(snap.State))
@@ -1301,71 +1301,71 @@ func TestLoopReturnWithStepRunCommit(t *testing.T) {
 	require.Equal(t, enums.OpcodeRunComplete, resp.Generator[1].Op)
 }
 
-func TestLoopReturnValidation(t *testing.T) {
-	bigState, err := json.Marshal(strings.Repeat("x", consts.MaxLoopStateSize))
+func TestObjectReturnValidation(t *testing.T) {
+	bigState, err := json.Marshal(strings.Repeat("x", consts.MaxObjectStateSize))
 	require.NoError(t, err)
 
 	tests := []struct {
 		name string
-		// noLoop runs the function without a loop config.
-		noLoop bool
-		driver *loopReturnDriver
+		// noObject runs the function without an object config.
+		noObject bool
+		driver *objectReturnDriver
 		want   string
 	}{
 		{
-			name: "two LoopReturns",
-			driver: &loopReturnDriver{
+			name: "two ObjectReturns",
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
 					}),
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
 					}),
 				},
 			},
-			want: "one LoopReturn",
+			want: "one ObjectReturn",
 		},
 		{
-			name: "Sleep with a LoopReturn",
-			driver: &loopReturnDriver{
+			name: "Sleep with an ObjectReturn",
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					{
 						ID:   "nap",
 						Op:   enums.OpcodeSleep,
 						Name: "nap",
 					},
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
 					}),
 				},
 			},
-			want: "a LoopReturn may only be returned with step.run outputs, got Sleep",
+			want: "an ObjectReturn may only be returned with step.run outputs, got Sleep",
 		},
 		{
-			name:   "function without Loop",
-			noLoop: true,
-			driver: &loopReturnDriver{
+			name:   "function without Object",
+			noObject: true,
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
 					}),
 				},
 			},
-			want: "is not a loop",
+			want: "is not an object",
 		},
 		{
 			name: "subscribe without an id",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Subscribe: []state.LoopSubscribe{
+						Subscribe: []state.ObjectSubscribe{
 							{
 								Event: "app/event",
 							},
@@ -1373,16 +1373,16 @@ func TestLoopReturnValidation(t *testing.T) {
 					}),
 				},
 			},
-			want: "loop subscription has no id",
+			want: "object subscription has no id",
 		},
 		{
 			name: "subscribe without an event",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Subscribe: []state.LoopSubscribe{
+						Subscribe: []state.ObjectSubscribe{
 							{
 								ID: "s1",
 							},
@@ -1394,12 +1394,12 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "subscribe with an invalid ttl",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Subscribe: []state.LoopSubscribe{
+						Subscribe: []state.ObjectSubscribe{
 							{
 								ID:    "s1",
 								Event: "app/event",
@@ -1413,12 +1413,12 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "subscribe with a ttl above the limit",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Subscribe: []state.LoopSubscribe{
+						Subscribe: []state.ObjectSubscribe{
 							{
 								ID:    "s1",
 								Event: "app/event",
@@ -1432,12 +1432,12 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "subscribe with a ttl below the minimum",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Subscribe: []state.LoopSubscribe{
+						Subscribe: []state.ObjectSubscribe{
 							{
 								ID:    "s1",
 								Event: "app/event",
@@ -1451,12 +1451,12 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "subscribe with an invalid if",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Subscribe: []state.LoopSubscribe{
+						Subscribe: []state.ObjectSubscribe{
 							{
 								ID:    "s1",
 								Event: "app/event",
@@ -1470,37 +1470,37 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "unsubscribe without an id",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:       json.RawMessage(`{}`),
 						Version:     0,
 						Unsubscribe: []string{""},
 					}),
 				},
 			},
-			want: "loop unsubscribe has no id",
+			want: "object unsubscribe has no id",
 		},
 		{
 			name: "state over the cap",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   bigState,
 						Version: 0,
 					}),
 				},
 			},
-			want: fmt.Sprintf("the limit is %d bytes", consts.MaxLoopStateSize),
+			want: fmt.Sprintf("the limit is %d bytes", consts.MaxObjectStateSize),
 		},
 		{
 			name: "wake with a zero duration",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Wake: &state.LoopWake{
+						Wake: &state.ObjectWake{
 							ID:    "w1",
 							After: "0s",
 						},
@@ -1511,12 +1511,12 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "wake with a negative duration",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Wake: &state.LoopWake{
+						Wake: &state.ObjectWake{
 							ID:    "w1",
 							After: "-5s",
 						},
@@ -1527,12 +1527,12 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "wake past the limit",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Wake: &state.LoopWake{
+						Wake: &state.ObjectWake{
 							ID:    "w1",
 							After: "169h",
 						},
@@ -1543,12 +1543,12 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "wake with a bad duration",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
-					loopReturnOp(t, state.LoopReturn{
+					objectReturnOp(t, state.ObjectReturn{
 						State:   json.RawMessage(`{}`),
 						Version: 0,
-						Wake: &state.LoopWake{
+						Wake: &state.ObjectWake{
 							ID:    "w1",
 							After: "soon",
 						},
@@ -1559,27 +1559,27 @@ func TestLoopReturnValidation(t *testing.T) {
 		},
 		{
 			name: "return without a version",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					{
-						ID:   "loop-return",
-						Op:   enums.OpcodeLoopReturn,
+						ID:   "object-return",
+						Op:   enums.OpcodeObjectReturn,
 						Data: json.RawMessage(`{"state":{}}`),
 					},
 				},
 			},
-			want: "invalid LoopReturn",
+			want: "invalid ObjectReturn",
 		},
 		{
 			name: "plain 200",
-			driver: &loopReturnDriver{
+			driver: &objectReturnDriver{
 				output: map[string]any{"ok": true},
 			},
-			want: "loop run ended without a LoopReturn",
+			want: "object run ended without an ObjectReturn",
 		},
 		{
-			name: "SyncRunComplete from a loop",
-			driver: &loopReturnDriver{
+			name: "SyncRunComplete from a object",
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					{
 						ID:   "done",
@@ -1588,11 +1588,11 @@ func TestLoopReturnValidation(t *testing.T) {
 					},
 				},
 			},
-			want: "loop run ended without a LoopReturn",
+			want: "object run ended without an ObjectReturn",
 		},
 		{
-			name: "RunComplete from a loop",
-			driver: &loopReturnDriver{
+			name: "RunComplete from a object",
+			driver: &objectReturnDriver{
 				ops: []*state.GeneratorOpcode{
 					{
 						ID:   "done",
@@ -1601,29 +1601,29 @@ func TestLoopReturnValidation(t *testing.T) {
 					},
 				},
 			},
-			want: "loop run ended without a LoopReturn",
+			want: "object run ended without an ObjectReturn",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := newLoopHarness(t)
-			if tt.noLoop {
-				h.req.Function.Loop = nil
+			h := newObjectHarness(t)
+			if tt.noObject {
+				h.req.Function.Object = nil
 				h.req.Function.Concurrency = nil
 				fn := h.req.Function
 				h.e.fl = singletonRetryFunctionLoader{fn: &fn}
 			}
 
-			id, resp, err := h.runLoop(t, tt.driver, nil)
-			h.requireLoopFailed(t, id, resp, err, tt.want)
+			id, resp, err := h.runObject(t, tt.driver, nil)
+			h.requireObjectFailed(t, id, resp, err, tt.want)
 			require.Equal(t, 1, tt.driver.calls)
 
-			if tt.noLoop {
-				_, err := h.store.Load(h.ctx, h.loopID("user-1"))
-				require.ErrorIs(t, err, loops.ErrNotFound)
+			if tt.noObject {
+				_, err := h.store.Load(h.ctx, h.objectID("user-1"))
+				require.ErrorIs(t, err, objects.ErrNotFound)
 				return
 			}
-			snap, err := h.store.Load(h.ctx, h.loopID("user-1"))
+			snap, err := h.store.Load(h.ctx, h.objectID("user-1"))
 			require.NoError(t, err)
 			require.Equal(t, int64(0), snap.Counter)
 			require.Nil(t, snap.State)

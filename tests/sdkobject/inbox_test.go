@@ -1,4 +1,4 @@
-package sdkloop
+package sdkobject
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/execution/driver"
 	"github.com/inngest/inngestgo"
-	"github.com/inngest/inngestgo/loop"
+	"github.com/inngest/inngestgo/object"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -88,43 +88,43 @@ func (headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-// newInboxLoop builds a loop whose client reads inboxes from apiURL.  a nil
+// newInboxObject builds an object whose client reads inboxes from apiURL.  a nil
 // httpClient uses the default client.
-func newInboxLoop(t *testing.T, apiURL string, httpClient *http.Client, f inngestgo.LoopFunction[counter, tickData]) inngestgo.Client {
+func newInboxObject(t *testing.T, apiURL string, httpClient *http.Client, f inngestgo.ObjectFunction[counter, tickData]) inngestgo.Client {
 	t.Helper()
 
 	c, err := inngestgo.NewClient(inngestgo.ClientOpts{
-		AppID:      "loops",
+		AppID:      "objects",
 		Dev:        new(true),
 		APIBaseURL: new(apiURL),
 		HTTPClient: httpClient,
 	})
 	require.NoError(t, err)
 
-	_, err = inngestgo.CreateLoop(
+	_, err = inngestgo.CreateObject(
 		c,
-		inngestgo.LoopOpts[counter]{
+		inngestgo.ObjectOpts[counter]{
 			FunctionOpts: inngestgo.FunctionOpts{
 				ID: "inbox",
 			},
 			Key: "event.data.id",
 		},
-		inngestgo.EventTrigger("loop/tick", nil),
+		inngestgo.EventTrigger("object/tick", nil),
 		f,
 	)
 	require.NoError(t, err)
 	return c
 }
 
-// inboxLoop is the loop block for a subscription run with count events in
+// inboxObject is the object block for a subscription run with count events in
 // the orders inbox.
-func inboxLoop(count int) *driver.SDKLoopRequest {
-	l := eventLoop()
-	l.Input = driver.SDKLoopInput{
+func inboxObject(count int) *driver.SDKObjectRequest {
+	l := eventObject()
+	l.Input = driver.SDKObjectInput{
 		Kind: "subscription",
 		ID:   "orders",
 	}
-	l.Inboxes = map[string]driver.SDKLoopInbox{
+	l.Inboxes = map[string]driver.SDKObjectInbox{
 		"orders": {
 			Count: count,
 		},
@@ -132,18 +132,18 @@ func inboxLoop(count int) *driver.SDKLoopRequest {
 	return l
 }
 
-func subscribeOrders(ctx context.Context) (*loop.Inbox[orderData], error) {
-	return loop.Subscribe[orderData](ctx, "orders", loop.SubscribeOpts{
+func subscribeOrders(ctx context.Context) (*object.Inbox[orderData], error) {
+	return object.Subscribe[orderData](ctx, "orders", object.SubscribeOpts{
 		Event: "test/order",
 	})
 }
 
-func TestLoopInbox(t *testing.T) {
+func TestObjectInbox(t *testing.T) {
 	t.Run("reads in order and records read ids", func(t *testing.T) {
 		api := newInboxAPI(t, 1, 2, 3, 4)
 		var got []int
 		var empty *inngestgo.GenericEvent[orderData]
-		c := newInboxLoop(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newInboxObject(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			inbox, err := subscribeOrders(ctx)
 			if err != nil {
 				return err
@@ -170,7 +170,7 @@ func TestLoopInbox(t *testing.T) {
 			return err
 		})
 
-		ret := loopReturn(t, post(t, c, "inbox", loopRequest(t, "a", inboxLoop(4))))
+		ret := objectReturn(t, post(t, c, "inbox", objectRequest(t, "a", inboxObject(4))))
 		require.Equal(t, []int{1, 2, 3, 4}, got)
 		require.Nil(t, empty)
 		require.Equal(t, map[string][]ulid.ULID{
@@ -185,12 +185,12 @@ func TestLoopInbox(t *testing.T) {
 		paths := api.requests()
 		require.Len(t, paths, 1)
 		require.True(t, strings.HasPrefix(paths[0], "/v2/execution/runs/"), paths[0])
-		require.True(t, strings.HasSuffix(paths[0], "/loop/inboxes/orders"), paths[0])
+		require.True(t, strings.HasSuffix(paths[0], "/object/inboxes/orders"), paths[0])
 	})
 
 	t.Run("a batch limit leaves the rest unread", func(t *testing.T) {
 		api := newInboxAPI(t, 1, 2, 3)
-		c := newInboxLoop(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newInboxObject(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			inbox, err := subscribeOrders(ctx)
 			if err != nil {
 				return err
@@ -199,7 +199,7 @@ func TestLoopInbox(t *testing.T) {
 			return err
 		})
 
-		ret := loopReturn(t, post(t, c, "inbox", loopRequest(t, "a", inboxLoop(3))))
+		ret := objectReturn(t, post(t, c, "inbox", objectRequest(t, "a", inboxObject(3))))
 		require.Equal(t, map[string][]ulid.ULID{
 			"orders": api.ids[:2],
 		}, ret.Read)
@@ -208,7 +208,7 @@ func TestLoopInbox(t *testing.T) {
 	t.Run("no events skips the API", func(t *testing.T) {
 		api := newInboxAPI(t, 1)
 		var next *inngestgo.GenericEvent[orderData]
-		c := newInboxLoop(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newInboxObject(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			inbox, err := subscribeOrders(ctx)
 			if err != nil {
 				return err
@@ -217,7 +217,7 @@ func TestLoopInbox(t *testing.T) {
 			return err
 		})
 
-		ret := loopReturn(t, post(t, c, "inbox", loopRequest(t, "a", eventLoop())))
+		ret := objectReturn(t, post(t, c, "inbox", objectRequest(t, "a", eventObject())))
 		require.Nil(t, next)
 		require.Empty(t, ret.Read)
 		require.Empty(t, api.requests())
@@ -225,7 +225,7 @@ func TestLoopInbox(t *testing.T) {
 
 	t.Run("end sends an unsubscribe", func(t *testing.T) {
 		api := newInboxAPI(t, 1)
-		c := newInboxLoop(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newInboxObject(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			inbox, err := subscribeOrders(ctx)
 			if err != nil {
 				return err
@@ -236,7 +236,7 @@ func TestLoopInbox(t *testing.T) {
 			return inbox.End(ctx)
 		})
 
-		ret := loopReturn(t, post(t, c, "inbox", loopRequest(t, "a", inboxLoop(1))))
+		ret := objectReturn(t, post(t, c, "inbox", objectRequest(t, "a", inboxObject(1))))
 		require.Empty(t, ret.Subscribe)
 		require.Equal(t, []string{"orders"}, ret.Unsubscribe)
 		require.Equal(t, map[string][]ulid.ULID{
@@ -251,7 +251,7 @@ func TestLoopInbox(t *testing.T) {
 			firstErr error
 			second   []inngestgo.GenericEvent[orderData]
 		)
-		c := newInboxLoop(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newInboxObject(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			inbox, err := subscribeOrders(ctx)
 			if err != nil {
 				return err
@@ -261,7 +261,7 @@ func TestLoopInbox(t *testing.T) {
 			return err
 		})
 
-		ret := loopReturn(t, post(t, c, "inbox", loopRequest(t, "a", inboxLoop(3))))
+		ret := objectReturn(t, post(t, c, "inbox", objectRequest(t, "a", inboxObject(3))))
 		require.Len(t, first, 1)
 		require.Equal(t, 1, first[0].Data.Order)
 		require.ErrorContains(t, firstErr, "error decoding event "+api.ids[1].String())
@@ -277,7 +277,7 @@ func TestLoopInbox(t *testing.T) {
 		httpClient := &http.Client{
 			Transport: headerTransport{},
 		}
-		c := newInboxLoop(t, api.srv.URL, httpClient, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newInboxObject(t, api.srv.URL, httpClient, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			inbox, err := subscribeOrders(ctx)
 			if err != nil {
 				return err
@@ -286,7 +286,7 @@ func TestLoopInbox(t *testing.T) {
 			return err
 		})
 
-		loopReturn(t, post(t, c, "inbox", loopRequest(t, "a", inboxLoop(1))))
+		objectReturn(t, post(t, c, "inbox", objectRequest(t, "a", inboxObject(1))))
 		api.mu.Lock()
 		defer api.mu.Unlock()
 		require.Equal(t, []string{"custom"}, api.clients)
@@ -297,7 +297,7 @@ func TestLoopInbox(t *testing.T) {
 		api.mu.Lock()
 		api.status = http.StatusInternalServerError
 		api.mu.Unlock()
-		c := newInboxLoop(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.LoopInput[tickData], state *counter) error {
+		c := newInboxObject(t, api.srv.URL, nil, func(ctx context.Context, in inngestgo.ObjectInput[tickData], state *counter) error {
 			inbox, err := subscribeOrders(ctx)
 			if err != nil {
 				return err
@@ -306,9 +306,9 @@ func TestLoopInbox(t *testing.T) {
 			return err
 		})
 
-		rec := post(t, c, "inbox", loopRequest(t, "a", inboxLoop(1)))
+		rec := post(t, c, "inbox", objectRequest(t, "a", inboxObject(1)))
 		require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 		require.Empty(t, rec.Header().Get("X-Inngest-No-Retry"))
-		require.Contains(t, rec.Body.String(), `failed to read loop inbox`)
+		require.Contains(t, rec.Body.String(), `failed to read object inbox`)
 	})
 }

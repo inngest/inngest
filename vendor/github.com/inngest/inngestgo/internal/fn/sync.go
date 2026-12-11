@@ -29,7 +29,7 @@ func GetFnSyncConfig(fn ServableFunction) *SyncConfig {
 		Cancel:      config.Cancel,
 		Retries:     config.Retries,
 		Singleton:   config.Singleton,
-		Loop:        config.Loop,
+		Object:      config.Object,
 	}
 }
 
@@ -90,9 +90,9 @@ type SyncConfig struct {
 	// the specified mode.
 	Singleton *Singleton
 
-	// Loop is set for loops, fsms, and agents.  the server rejects it when
-	// the sync did not send capabilities.loop.
-	Loop *Loop `json:"loop,omitempty"`
+	// Object is set for objects, fsms, and agents.  the server rejects it when
+	// the sync did not send capabilities.object.
+	Object *Object `json:"object,omitempty"`
 
 	Steps map[string]SDKStep `json:"steps"`
 }

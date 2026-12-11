@@ -9,47 +9,47 @@ import (
 
 	"github.com/inngest/inngest/tests/client"
 	"github.com/inngest/inngestgo"
-	"github.com/inngest/inngestgo/loop"
+	"github.com/inngest/inngestgo/object"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
 
-func TestLoop(t *testing.T) {
+func TestObject(t *testing.T) {
 	ctx := context.Background()
 	c := client.New(t)
 
-	appID := "loop-" + ulid.MustNew(ulid.Now(), nil).String()
+	appID := "object-" + ulid.MustNew(ulid.Now(), nil).String()
 	inngestClient, server, registerFuncs := NewSDKHandler(t, appID)
 	defer server.Close()
 
 	const (
-		trigger   = "test/loop"
-		tickEvent = "inngest/loop.tick"
-		wakeEvent = "inngest/loop.wake"
+		trigger   = "test/object"
+		tickEvent = "inngest/object.tick"
+		wakeEvent = "inngest/object.wake"
 		tick      = 3 * time.Second
 		wakeAfter = 2 * time.Second
 	)
 
 	rec := &recorder{}
 
-	_, err := inngestgo.CreateLoop[loopState, loopEvent](
+	_, err := inngestgo.CreateObject[objectState, objectEvent](
 		inngestClient,
-		inngestgo.LoopOpts[loopState]{
+		inngestgo.ObjectOpts[objectState]{
 			FunctionOpts: inngestgo.FunctionOpts{
-				ID:      "loop",
+				ID:      "object",
 				Retries: new(0),
 			},
 			Key:     "event.data.key",
 			Tick:    tick,
-			Initial: loopState{Age: 0},
+			Initial: objectState{Age: 0},
 		},
 		inngestgo.EventTrigger(trigger, nil),
-		func(ctx context.Context, in inngestgo.LoopInput[loopEvent], state *loopState) error {
+		func(ctx context.Context, in inngestgo.ObjectInput[objectEvent], state *objectState) error {
 			rec.add(seen{
-				Kind:      string(in.Loop.Kind),
-				ID:        in.Loop.ID,
-				Key:       in.Loop.Key,
-				Version:   in.Loop.Version,
+				Kind:      string(in.Object.Kind),
+				ID:        in.Object.ID,
+				Key:       in.Object.Key,
+				Version:   in.Object.Version,
 				AgeBefore: state.Age,
 				RunID:     in.InputCtx.RunID,
 				Event:     in.Event.Name,
@@ -59,9 +59,9 @@ func TestLoop(t *testing.T) {
 
 			switch in.Event.Data.Action {
 			case "wake":
-				return loop.Wake(ctx, "w", wakeAfter)
+				return object.Wake(ctx, "w", wakeAfter)
 			case "end":
-				return loop.End(ctx)
+				return object.End(ctx)
 			}
 			return nil
 		},
@@ -69,7 +69,7 @@ func TestLoop(t *testing.T) {
 	require.NoError(t, err)
 	registerFuncs()
 
-	// send sends one test/loop event for key and returns the send time.
+	// send sends one test/object event for key and returns the send time.
 	send := func(t *testing.T, key, action string) time.Time {
 		t.Helper()
 		_, err := inngestClient.Send(ctx, inngestgo.Event{
@@ -85,7 +85,7 @@ func TestLoop(t *testing.T) {
 
 	isEvent := func(key string) func(seen) bool {
 		return func(s seen) bool {
-			return s.Kind == string(inngestgo.LoopInputEvent) && s.Key == key && s.Event == trigger
+			return s.Kind == string(inngestgo.ObjectInputEvent) && s.Key == key && s.Event == trigger
 		}
 	}
 	isKey := func(key string) func(seen) bool {
@@ -145,7 +145,7 @@ func TestLoop(t *testing.T) {
 		// loads the state the previous run committed, so age and version
 		// both increase across ticks.
 		isTick := func(s seen) bool {
-			return s.Kind == string(inngestgo.LoopInputTick) && s.Key == "a" && s.Event == tickEvent
+			return s.Kind == string(inngestgo.ObjectInputTick) && s.Key == "a" && s.Event == tickEvent
 		}
 
 		var ticks []seen
@@ -160,11 +160,11 @@ func TestLoop(t *testing.T) {
 	})
 
 	t.Run("a wake arrives once at the requested time", func(t *testing.T) {
-		// loop.Wake schedules one input with the caller's id.  it arrives no
+		// object.Wake schedules one input with the caller's id.  it arrives no
 		// earlier than the requested duration after the run that asked for
 		// it, and it arrives exactly once.
 		isWake := func(s seen) bool {
-			return s.Kind == string(inngestgo.LoopInputWake) && s.ID == "w" && s.Key == "a" && s.Event == wakeEvent
+			return s.Kind == string(inngestgo.ObjectInputWake) && s.ID == "w" && s.Key == "a" && s.Event == wakeEvent
 		}
 
 		sent := send(t, "a", "wake")
@@ -197,7 +197,7 @@ func TestLoop(t *testing.T) {
 	})
 
 	t.Run("end deletes the instance", func(t *testing.T) {
-		// loop.End deletes the state and the pending tick after the run
+		// object.End deletes the state and the pending tick after the run
 		// commits.  no tick arrives for the key after that.  the next event
 		// for the key starts a fresh instance from Initial.
 		before := len(rec.filter(isEvent("a")))
@@ -235,17 +235,17 @@ func TestLoop(t *testing.T) {
 	})
 }
 
-func TestLoopSubscribe(t *testing.T) {
+func TestObjectSubscribe(t *testing.T) {
 	ctx := context.Background()
 	c := client.New(t)
 
-	appID := "loop-sub-" + ulid.MustNew(ulid.Now(), nil).String()
+	appID := "object-sub-" + ulid.MustNew(ulid.Now(), nil).String()
 	inngestClient, server, registerFuncs := NewSDKHandler(t, appID)
 	defer server.Close()
 
 	const (
-		trigger = "test/loop.sub"
-		order   = "test/loop.order"
+		trigger = "test/object.sub"
+		order   = "test/object.order"
 	)
 	// key keeps this test's subscription away from orders that other runs
 	// of the test send to the same dev server.
@@ -256,7 +256,7 @@ func TestLoopSubscribe(t *testing.T) {
 		End   bool `json:"end"`
 	}
 
-	// the loop has no tick, so every run after the first one comes from an
+	// the object has no tick, so every run after the first one comes from an
 	// event that matched the subscription.
 	rec := &recorder{}
 	var (
@@ -269,28 +269,28 @@ func TestLoopSubscribe(t *testing.T) {
 		return append([]int{}, reads...)
 	}
 
-	_, err := inngestgo.CreateLoop[subState, loopEvent](
+	_, err := inngestgo.CreateObject[subState, objectEvent](
 		inngestClient,
-		inngestgo.LoopOpts[subState]{
+		inngestgo.ObjectOpts[subState]{
 			FunctionOpts: inngestgo.FunctionOpts{
-				ID:      "loop-sub",
+				ID:      "object-sub",
 				Retries: new(0),
 			},
 			Key:     "event.data.key",
 			Initial: subState{},
 		},
 		inngestgo.EventTrigger(trigger, nil),
-		func(ctx context.Context, in inngestgo.LoopInput[loopEvent], state *subState) error {
+		func(ctx context.Context, in inngestgo.ObjectInput[objectEvent], state *subState) error {
 			rec.add(seen{
-				Kind:  string(in.Loop.Kind),
-				ID:    in.Loop.ID,
-				Key:   in.Loop.Key,
+				Kind:  string(in.Object.Kind),
+				ID:    in.Object.ID,
+				Key:   in.Object.Key,
 				RunID: in.InputCtx.RunID,
 				Event: in.Event.Name,
 				At:    time.Now(),
 			})
 			if in.Event.Data.Action == "stop" {
-				return loop.End(ctx)
+				return object.End(ctx)
 			}
 			if state.Ended {
 				return nil
@@ -298,7 +298,7 @@ func TestLoopSubscribe(t *testing.T) {
 
 			// every run subscribes with the same options.  the server keeps
 			// the subscription and its inbox.
-			inbox, err := loop.Subscribe[orderData](ctx, "orders", loop.SubscribeOpts{
+			inbox, err := object.Subscribe[orderData](ctx, "orders", object.SubscribeOpts{
 				Event: order,
 				If:    fmt.Sprintf("async.data.key == '%s' && async.data.ok == true", key),
 			})
@@ -352,7 +352,7 @@ func TestLoopSubscribe(t *testing.T) {
 		require.NoError(t, err)
 	}
 	isSubscription := func(s seen) bool {
-		return s.Kind == string(inngestgo.LoopInputSubscription) && s.ID == "orders"
+		return s.Kind == string(inngestgo.ObjectInputSubscription) && s.ID == "orders"
 	}
 	// waitRuns waits for n runs in total and for the last one to complete.
 	waitRuns := func(t *testing.T, n int) seen {
@@ -370,7 +370,7 @@ func TestLoopSubscribe(t *testing.T) {
 	t.Run("the first run subscribes", func(t *testing.T) {
 		sendTrigger(t, "")
 		first := waitRuns(t, 1)
-		require.Equal(t, string(inngestgo.LoopInputEvent), first.Kind)
+		require.Equal(t, string(inngestgo.ObjectInputEvent), first.Kind)
 		require.Empty(t, readOrders())
 	})
 
@@ -411,17 +411,17 @@ func TestLoopSubscribe(t *testing.T) {
 	sendTrigger(t, "stop")
 }
 
-func TestLoopSubscriptionTTL(t *testing.T) {
+func TestObjectSubscriptionTTL(t *testing.T) {
 	ctx := context.Background()
 	c := client.New(t)
 
-	appID := "loop-ttl-" + ulid.MustNew(ulid.Now(), nil).String()
+	appID := "object-ttl-" + ulid.MustNew(ulid.Now(), nil).String()
 	inngestClient, server, registerFuncs := NewSDKHandler(t, appID)
 	defer server.Close()
 
 	const (
-		trigger = "test/loop.ttl"
-		order   = "test/loop.ttl.order"
+		trigger = "test/object.ttl"
+		order   = "test/object.ttl.order"
 		inboxID = "orders"
 		ttl     = time.Minute
 	)
@@ -433,7 +433,7 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 		Order int `json:"order"`
 	}
 
-	// the loop has no tick, so every run after the first one comes from an
+	// the object has no tick, so every run after the first one comes from an
 	// event that matched the subscription or from the expiry.
 	rec := &recorder{}
 	var (
@@ -446,32 +446,32 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 		return append([]int{}, reads...)
 	}
 
-	_, err := inngestgo.CreateLoop[subState, loopEvent](
+	_, err := inngestgo.CreateObject[subState, objectEvent](
 		inngestClient,
-		inngestgo.LoopOpts[subState]{
+		inngestgo.ObjectOpts[subState]{
 			FunctionOpts: inngestgo.FunctionOpts{
-				ID:      "loop-ttl",
+				ID:      "object-ttl",
 				Retries: new(0),
 			},
 			Key:     "event.data.key",
 			Initial: subState{},
 		},
 		inngestgo.EventTrigger(trigger, nil),
-		func(ctx context.Context, in inngestgo.LoopInput[loopEvent], state *subState) error {
+		func(ctx context.Context, in inngestgo.ObjectInput[objectEvent], state *subState) error {
 			rec.add(seen{
-				Kind:  string(in.Loop.Kind),
-				ID:    in.Loop.ID,
-				Key:   in.Loop.Key,
+				Kind:  string(in.Object.Kind),
+				ID:    in.Object.ID,
+				Key:   in.Object.Key,
 				RunID: in.InputCtx.RunID,
 				Event: in.Event.Name,
 				At:    time.Now(),
 			})
 			if in.Event.Data.Action == "stop" {
-				return loop.End(ctx)
+				return object.End(ctx)
 			}
 			// the expired run does not subscribe again, so the subscription
 			// stays removed.
-			if in.Loop.Kind == inngestgo.LoopInputExpired {
+			if in.Object.Kind == inngestgo.ObjectInputExpired {
 				state.Ended = true
 				return nil
 			}
@@ -479,7 +479,7 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 				return nil
 			}
 
-			inbox, err := loop.Subscribe[orderData](ctx, inboxID, loop.SubscribeOpts{
+			inbox, err := object.Subscribe[orderData](ctx, inboxID, object.SubscribeOpts{
 				Event: order,
 				If:    fmt.Sprintf("async.data.key == '%s'", key),
 				TTL:   ttl,
@@ -541,19 +541,19 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 	t.Run("the first run subscribes with a ttl", func(t *testing.T) {
 		sendTrigger(t, "")
 		first = waitRuns(t, 1, 20*time.Second)
-		require.Equal(t, string(inngestgo.LoopInputEvent), first.Kind)
+		require.Equal(t, string(inngestgo.ObjectInputEvent), first.Kind)
 	})
 
 	t.Run("a matching event is read before the ttl", func(t *testing.T) {
 		sendOrder(t, 1)
 		run := waitRuns(t, 2, 20*time.Second)
-		require.Equal(t, string(inngestgo.LoopInputSubscription), run.Kind)
+		require.Equal(t, string(inngestgo.ObjectInputSubscription), run.Kind)
 		require.Equal(t, []int{1}, readOrders())
 	})
 
 	t.Run("the ttl starts one expired run", func(t *testing.T) {
 		run := waitRuns(t, 3, ttl+20*time.Second)
-		require.Equal(t, string(inngestgo.LoopInputExpired), run.Kind)
+		require.Equal(t, string(inngestgo.ObjectInputExpired), run.Kind)
 		require.Equal(t, inboxID, run.ID)
 		require.GreaterOrEqual(t, run.At.Sub(first.At), ttl)
 	})
@@ -568,22 +568,22 @@ func TestLoopSubscriptionTTL(t *testing.T) {
 	sendTrigger(t, "stop")
 }
 
-// subState is the per-key state of the subscribe loops.  Ended is true after
+// subState is the per-key state of the subscribe objects.  Ended is true after
 // the subscription ended, so later runs do not subscribe again.
 type subState struct {
 	Ended bool `json:"ended"`
 }
 
-// loopState is the per-key state of the loop under test.  the committed
+// objectState is the per-key state of the object under test.  the committed
 // state is the output of the run that committed it.
-type loopState struct {
+type objectState struct {
 	Name string `json:"name"`
 	Age  int    `json:"age"`
 }
 
-// loopEvent is the data of the test/loop trigger.  Key picks the instance.
+// objectEvent is the data of the test/object trigger.  Key picks the instance.
 // Action picks what the handler returns.
-type loopEvent struct {
+type objectEvent struct {
 	Key    string `json:"key"`
 	Action string `json:"action"`
 }
@@ -601,7 +601,7 @@ type seen struct {
 	At        time.Time
 }
 
-// recorder collects every invocation of the loop handler.  the handler
+// recorder collects every invocation of the object handler.  the handler
 // runs on server goroutines, so every read copies under the lock.
 type recorder struct {
 	mu      sync.Mutex

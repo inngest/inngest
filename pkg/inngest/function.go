@@ -95,8 +95,8 @@ type Function struct {
 	// Slug is the human-friendly ID for the function
 	Slug string `json:"slug"`
 
-	// Loop represents the config if this function is a loop
-	Loop *Loop `json:"loop,omitempty"`
+	// Object represents the config if this function is an object
+	Object *Object `json:"object,omitempty"`
 
 	Priority *Priority `json:"priority,omitempty"`
 
@@ -214,32 +214,32 @@ func (f *Function) DeterministicUUID() uuid.UUID {
 	return DeterministicSha1UUID(f.Name + f.URI().String())
 }
 
-// Loop is the config for a function that keeps state per key.  each input
+// Object is the config for a function that keeps state per key.  each input
 // is one run.
-type Loop struct {
-	// Kind names the SDK's type of loop, for the dashboard, docs, and
+type Object struct {
+	// Kind names the SDK's type of object, for the dashboard, docs, and
 	// validation.  the executor runs every kind the same way.
 	Kind string `json:"kind"`
-	// Scope is an optional expression over the event that partitions loop
-	// instances by sub-tenant (e.g. "event.data.user_id").  when set, loop
+	// Scope is an optional expression over the event that partitions object
+	// instances by sub-tenant (e.g. "event.data.user_id").  when set, object
 	// identity is (fn, scope, key) and instances are indexed under scope.
 	Scope string `json:"scope,omitempty"`
-	// Key is an expression over the event that picks the loop state.
+	// Key is an expression over the event that picks the object state.
 	Key     string        `json:"key"`
 	Tick    time.Duration `json:"tick,omitempty"`
 	IdleTTL time.Duration `json:"idle_ttl,omitempty"`
 }
 
-// loopKinds lists the values Loop.Kind accepts.
-var loopKinds = map[string]struct{}{
-	"loop":  {},
-	"fsm":   {},
-	"agent": {},
+// objectKinds lists the values Object.Kind accepts.
+var objectKinds = map[string]struct{}{
+	"object": {},
+	"fsm":    {},
+	"agent":  {},
 }
 
-// loopJSON is the wire shape of Loop.  tick and idle_ttl are str2duration
+// objectJSON is the wire shape of Object.  tick and idle_ttl are str2duration
 // strings such as "30s", the same as throttle.period.
-type loopJSON struct {
+type objectJSON struct {
 	Kind    string `json:"kind"`
 	Scope   string `json:"scope,omitempty"`
 	Key     string `json:"key"`
@@ -247,45 +247,45 @@ type loopJSON struct {
 	IdleTTL string `json:"idle_ttl,omitempty"`
 }
 
-func (l *Loop) UnmarshalJSON(in []byte) error {
-	input := loopJSON{}
+func (o *Object) UnmarshalJSON(in []byte) error {
+	input := objectJSON{}
 	if err := json.Unmarshal(in, &input); err != nil {
 		return err
 	}
 
-	l.Kind = input.Kind
-	l.Scope = input.Scope
-	l.Key = input.Key
-	l.Tick = 0
-	// a loop synced without idle_ttl gets the default here, so the stored
+	o.Kind = input.Kind
+	o.Scope = input.Scope
+	o.Key = input.Key
+	o.Tick = 0
+	// an object synced without idle_ttl gets the default here, so the stored
 	// config always names the TTL that commits use.
-	l.IdleTTL = consts.DefaultLoopIdleTTL
+	o.IdleTTL = consts.DefaultObjectIdleTTL
 
 	var err error
 	if input.Tick != "" {
-		if l.Tick, err = str2duration.ParseDuration(input.Tick); err != nil {
-			return fmt.Errorf("The loop tick of '%s' is invalid: %w", input.Tick, err)
+		if o.Tick, err = str2duration.ParseDuration(input.Tick); err != nil {
+			return fmt.Errorf("The object tick of '%s' is invalid: %w", input.Tick, err)
 		}
 	}
 	if input.IdleTTL != "" {
-		if l.IdleTTL, err = str2duration.ParseDuration(input.IdleTTL); err != nil {
-			return fmt.Errorf("The loop idle_ttl of '%s' is invalid: %w", input.IdleTTL, err)
+		if o.IdleTTL, err = str2duration.ParseDuration(input.IdleTTL); err != nil {
+			return fmt.Errorf("The object idle_ttl of '%s' is invalid: %w", input.IdleTTL, err)
 		}
 	}
 	return nil
 }
 
-func (l Loop) MarshalJSON() ([]byte, error) {
-	out := loopJSON{
-		Kind:  l.Kind,
-		Scope: l.Scope,
-		Key:   l.Key,
+func (o Object) MarshalJSON() ([]byte, error) {
+	out := objectJSON{
+		Kind:  o.Kind,
+		Scope: o.Scope,
+		Key:   o.Key,
 	}
-	if l.Tick != 0 {
-		out.Tick = str2duration.String(l.Tick)
+	if o.Tick != 0 {
+		out.Tick = str2duration.String(o.Tick)
 	}
-	if l.IdleTTL != 0 {
-		out.IdleTTL = str2duration.String(l.IdleTTL)
+	if o.IdleTTL != 0 {
+		out.IdleTTL = str2duration.String(o.IdleTTL)
 	}
 	return json.Marshal(out)
 }
@@ -654,89 +654,89 @@ func (f Function) Validate(ctx context.Context) error {
 		}
 	}
 
-	if f.Loop != nil {
-		if lerr := f.validateLoop(ctx); lerr != nil {
-			err = multierror.Append(err, lerr)
+	if f.Object != nil {
+		if oerr := f.validateObject(ctx); oerr != nil {
+			err = multierror.Append(err, oerr)
 		}
 	}
 
 	return err
 }
 
-// validateLoop checks the loop block against the rest of the config.  a
+// validateObject checks the object block against the rest of the config.  a
 // singleton, function concurrency, a keyed step concurrency limit, or a
-// sync endpoint is rejected.  a loop takes one input per run, so batching
+// sync endpoint is rejected.  an object takes one input per run, so batching
 // and debouncing are rejected.
-func (f Function) validateLoop(ctx context.Context) error {
+func (f Function) validateObject(ctx context.Context) error {
 	var err error
 
-	if f.Loop.Key == "" {
-		err = multierror.Append(err, fmt.Errorf("A loop key is required"))
-	} else if exprErr := expressions.Validate(ctx, nil, f.Loop.Key); exprErr != nil {
-		err = multierror.Append(err, fmt.Errorf("Loop key expression is invalid: %s", exprErr))
+	if f.Object.Key == "" {
+		err = multierror.Append(err, fmt.Errorf("An object key is required"))
+	} else if exprErr := expressions.Validate(ctx, nil, f.Object.Key); exprErr != nil {
+		err = multierror.Append(err, fmt.Errorf("Object key expression is invalid: %s", exprErr))
 	}
 
-	if f.Loop.Scope != "" {
-		if exprErr := expressions.Validate(ctx, nil, f.Loop.Scope); exprErr != nil {
-			err = multierror.Append(err, fmt.Errorf("Loop scope expression is invalid: %s", exprErr))
+	if f.Object.Scope != "" {
+		if exprErr := expressions.Validate(ctx, nil, f.Object.Scope); exprErr != nil {
+			err = multierror.Append(err, fmt.Errorf("Object scope expression is invalid: %s", exprErr))
 		}
 	}
 
-	if _, ok := loopKinds[f.Loop.Kind]; !ok {
-		err = multierror.Append(err, fmt.Errorf("The loop kind of '%s' is invalid: must be one of loop, fsm, agent", f.Loop.Kind))
+	if _, ok := objectKinds[f.Object.Kind]; !ok {
+		err = multierror.Append(err, fmt.Errorf("The object kind of '%s' is invalid: must be one of object, fsm, agent", f.Object.Kind))
 	}
 
-	if f.Loop.Tick < 0 {
-		err = multierror.Append(err, fmt.Errorf("The loop tick of '%s' must not be negative", f.Loop.Tick))
+	if f.Object.Tick < 0 {
+		err = multierror.Append(err, fmt.Errorf("The object tick of '%s' must not be negative", f.Object.Tick))
 	}
-	if f.Loop.IdleTTL < consts.MinLoopIdleTTL || f.Loop.IdleTTL > consts.MaxLoopIdleTTL {
-		err = multierror.Append(err, fmt.Errorf("The loop idle_ttl of '%s' must be between %s and %s", f.Loop.IdleTTL, consts.MinLoopIdleTTL, consts.MaxLoopIdleTTL))
+	if f.Object.IdleTTL < consts.MinObjectIdleTTL || f.Object.IdleTTL > consts.MaxObjectIdleTTL {
+		err = multierror.Append(err, fmt.Errorf("The object idle_ttl of '%s' must be between %s and %s", f.Object.IdleTTL, consts.MinObjectIdleTTL, consts.MaxObjectIdleTTL))
 	}
 	// each tick run commits and moves the expiry.  a tick that the queue
-	// runs after the instance expired finds nothing, and the loop stops.
-	if f.Loop.Tick > 0 && f.Loop.Tick > f.Loop.IdleTTL-consts.MinLoopTickTTLGap {
-		err = multierror.Append(err, fmt.Errorf("The loop tick of '%s' must be at least %s less than the idle_ttl of '%s'", f.Loop.Tick, consts.MinLoopTickTTLGap, f.Loop.IdleTTL))
+	// runs after the instance expired finds nothing, and the object stops.
+	if f.Object.Tick > 0 && f.Object.Tick > f.Object.IdleTTL-consts.MinObjectTickTTLGap {
+		err = multierror.Append(err, fmt.Errorf("The object tick of '%s' must be at least %s less than the idle_ttl of '%s'", f.Object.Tick, consts.MinObjectTickTTLGap, f.Object.IdleTTL))
 	}
 
 	// a driver metadata type of "sync" selects the httpv2 sync driver.  a
-	// sync request carries no loop block, so the run has no state to work
+	// sync request carries no object block, so the run has no state to work
 	// on.
 	if typ, _ := f.Driver.Metadata["type"].(string); typ == "sync" {
 		err = multierror.Append(err, syscode.Error{
 			Code:    syscode.CodeComboUnsupported,
-			Message: "A loop cannot run on a sync endpoint",
+			Message: "An object cannot run on a sync endpoint",
 		})
 	}
 
 	if f.Singleton != nil {
 		err = multierror.Append(err, syscode.Error{
 			Code:    syscode.CodeComboUnsupported,
-			Message: "Loops and singletons are mutually exclusive",
+			Message: "Objects and singletons are mutually exclusive",
 		})
 	}
 	if f.IsBatchEnabled() {
 		err = multierror.Append(err, syscode.Error{
 			Code:    syscode.CodeComboUnsupported,
-			Message: "Loops and batching are mutually exclusive",
+			Message: "Objects and batching are mutually exclusive",
 		})
 	}
 	if f.Debounce != nil {
 		err = multierror.Append(err, syscode.Error{
 			Code:    syscode.CodeComboUnsupported,
-			Message: "Loops and debouncing are mutually exclusive",
+			Message: "Objects and debouncing are mutually exclusive",
 		})
 	}
 
 	if f.Concurrency != nil && len(f.Concurrency.Fn) > 0 {
 		err = multierror.Append(err, syscode.Error{
 			Code:    syscode.CodeComboUnsupported,
-			Message: "A loop cannot set function concurrency.  A loop always runs one input per key",
+			Message: "An object cannot set function concurrency.  An object always runs one input per key",
 		})
 	}
 	if f.Concurrency != nil && f.Concurrency.hasKeyedStepLimit() {
 		err = multierror.Append(err, syscode.Error{
 			Code:    syscode.CodeComboUnsupported,
-			Message: "Loops and keyed step concurrency limits are mutually exclusive",
+			Message: "Objects and keyed step concurrency limits are mutually exclusive",
 		})
 	}
 
